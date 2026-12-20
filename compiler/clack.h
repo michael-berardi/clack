@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CLACK_VERSION "0.3.0"
+#define CLACK_VERSION "0.4.0"
 #define CLACK_SCHEMA_VERSION "1.0.0"
 
 /* ---- Arena Allocator ---- */
@@ -709,6 +709,7 @@ typedef struct BuildRequest {
 int clack_cmd_new(const char *name);
 int clack_cmd_build(const BuildRequest *req, char *out_bin_path, size_t out_cap);
 int clack_cmd_run(const BuildRequest *req);
+int clack_cmd_eval(const BuildRequest *req, const char *code);
 int clack_cmd_test(const BuildRequest *req);
 int clack_cmd_bench(const BuildRequest *req);
 int clack_cmd_check(const BuildRequest *req);

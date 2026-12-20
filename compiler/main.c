@@ -5,7 +5,7 @@ static void help(FILE *out) {
     fputs("Clack " CLACK_VERSION " — verified systems programming\n"
           "Usage: clack <command> [path] [options] [-- program arguments ...]\n\n"
           "  new <name>       Create a project with a contract and test\n"
-          "  build             Compile a project or a .cl, .rt or .rs file\n"
+          "  build             Compile a project or a .clack, .cl, .rt or .rs file\n  eval | -e CODE    Compile (CAS-cached) and run an inline Clack snippet\n"
           "  run               Build and run the program\n"
           "  test | bench      Build and run the test or benchmark harness\n"
           "  check | verify    Analyze without linking; verify reports proof status\n"
@@ -38,13 +38,29 @@ static int usage_error(const char *what, const char *arg) {
 
 int main(int argc, char **argv) {
     if (argc < 2) { help(stderr); return 2; }
-    const char *cmd = NULL, *path = NULL;
+    const char *cmd = NULL, *path = NULL, *eval_code = NULL;
     BuildRequest req = {0};
     bool fmt_check = false, build_opts = false;
+    /* Direct shebang/script invocation: clack path/to/file.clack [args...] */
+    if (argc >= 2 && argv[1][0] != '-') {
+        const char *ext = strrchr(argv[1], '.');
+        if (ext && (eq(ext, ".clack") || eq(ext, ".cl")) && clack_file_exists(argv[1])) {
+            req.input_path = argv[1];
+            req.run_argc = argc - 2;
+            req.run_argv = argv + 2;
+            return clack_cmd_run(&req);
+        }
+    }
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i];
         if (eq(a, "--help") || eq(a, "-h")) { help(stdout); return 0; }
         if (eq(a, "--version") || eq(a, "-V")) { puts("clack " CLACK_VERSION); return 0; }
+        if (eq(a, "-e")) {
+            if (i + 1 >= argc) return usage_error("expected Clack code after", "-e");
+            cmd = "eval";
+            eval_code = argv[++i];
+            continue;
+        }
         if (eq(a, "--")) {
             req.run_argc = argc - i - 1;
             req.run_argv = argv + i + 1;
@@ -85,7 +101,7 @@ int main(int argc, char **argv) {
     }
     if (!cmd) return usage_error("missing command", "clack");
     if (eq(cmd, "help")) { help(stdout); return 0; }
-    bool runs = eq(cmd, "run") || eq(cmd, "test") || eq(cmd, "bench");
+    bool runs = eq(cmd, "run") || eq(cmd, "test") || eq(cmd, "bench") || eq(cmd, "eval");
     bool builds = runs || eq(cmd, "build") || eq(cmd, "check") || eq(cmd, "verify");
     if (req.run_argc && !runs) return usage_error("program arguments not accepted by", cmd);
     if (fmt_check && !eq(cmd, "fmt")) return usage_error("--check is only valid for fmt", cmd);
@@ -101,6 +117,10 @@ int main(int argc, char **argv) {
     if (eq(cmd, "build")) {
         char output[4096];
         return clack_cmd_build(&req, output, sizeof(output));
+    }
+    if (eq(cmd, "eval")) {
+        const char *code = eval_code ? eval_code : path;
+        return code ? clack_cmd_eval(&req, code) : usage_error("expected Clack code for", "eval");
     }
     if (eq(cmd, "run")) return clack_cmd_run(&req);
     if (eq(cmd, "test")) return clack_cmd_test(&req);

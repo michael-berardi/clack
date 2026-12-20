@@ -69,7 +69,7 @@ static Item *find(Item **items,int n,const char *name) {
 #define FIND(k,n) find(s->p->all_##k##s,s->p->k##_count,n)
 static void collect(Sema *, ModuleAst *, Item **, int, const char *, int);
 static void load_mod(Sema *s,Item *it,const char *dir,int depth) {
-    static const char *suffix[]={".cl",".rt",".rs","/mod.cl"};
+    static const char *suffix[]={".clack",".cl",".rt",".rs","/mod.clack","/mod.cl"};
     char base[4096],path[4096];
     clack_path_join_buf(dir,it->name,base,sizeof(base));
     if (!it->mod_is_external) {
@@ -80,7 +80,7 @@ static void load_mod(Sema *s,Item *it,const char *dir,int depth) {
     for (int pass=0;pass<2 && id<0;pass++) {
         if (pass && eq(dir,s->base_dir)) break;
         if (pass) clack_path_join_buf(s->base_dir,it->name,base,sizeof(base));
-        for (int i=0;i<4;i++) {
+        for (int i=0;i<6;i++) {
             if (snprintf(path,sizeof(path),"%s%s",base,suffix[i]) >= (int)sizeof(path)) continue;
             if (!clack_file_exists(path)) continue;
             for (int j=0;j<s->ss->count;j++) if (eq(s->ss->files[j].path,path)) id=j;

@@ -4,7 +4,7 @@
 
 Clack evolves [Anthropic's Rattle](https://github.com/anthropics/rattle) (Apache-2.0) from an x86-64 Linux-only research preview with a documented 4–6 hour bootstrap into a fast, portable, batteries-included native language targeting **macOS**, **Linux**, and **Windows** (`aarch64` / `x86_64`).
 
-### Clack v0.3.0 Measured Wins (Apple Silicon ARM64, 10 Languages Tested)
+### Clack v0.4.0 Measured Wins (Apple Silicon ARM64, 10 Languages Tested)
 
 - **#1 on JSON + SHA-256 Systems Runtime (`14.82 ms` for 50,000 iters):** **2.37× faster than Rust LTO** (`35.14 ms`), **7.76× faster than Go** (`115.05 ms`), **9.49× faster than PHP** (`140.67 ms`), **9.99× faster than Node.js** (`148.14 ms`), **11.91× faster than Python** (`176.53 ms`), **34.5× faster than Ruby** (`511.46 ms`), and **69.3× faster than Swift** (`1,027.47 ms`) — with ARMv8 hardware SHA-256, CommonCrypto large-buffer acceleration, and stack-buffered canonical JSON.
 - **#1 Fastest Release Edit Rebuilds (`60.5 ms` median):** **3.94× faster than default Cargo `--release`** (`238.7 ms`), **37.2× faster than LTO Cargo `--release`** (`2,252.0 ms`), **2.04× faster than Cargo debug** (`123.7 ms`), and **2.40× faster than Go** (`145.4 ms`), with **17.3 ms** no-op CAS rebuilds (1.6× faster than Cargo, 5.4× faster than Go).
@@ -27,7 +27,7 @@ All figures below were measured on Apple Silicon (`macOS 27.0.1 arm64`, 18 cores
 
 | Language & Toolchain | 50k Runtime (median) | Peak RSS | Stripped Binary | Cold Release Build | Edit Release Rebuild | Per-Repo Build Disk |
 |---|---:|---:|---:|---:|---:|---:|
-| **Clack 0.3.0** | **14.82 ms** | **1.91 MiB** | **51.3 KiB** | **488.7 ms** | **60.5 ms** | **54.5 KiB** *(+2.66 MiB CAS)* |
+| **Clack 0.4.0** | **14.82 ms** | **1.91 MiB** | **51.3 KiB** | **488.7 ms** | **60.5 ms** | **54.5 KiB** *(+2.66 MiB CAS)* |
 | **Rust 1.97.0 (LTO+strip+abort)** | 35.14 ms | 2.14 MiB | 343.9 KiB | 3,620.0 ms | 2,252.0 ms | 36.8 MiB *(rel)* / 81.3 MiB *(rel+dbg)* |
 | **Rust 1.97.0 (default `--release`)** | — | — | 496.5 KiB | 1,843.9 ms | 238.7 ms *(123.7 ms dbg)* | 36.8 MiB *(rel)* / 81.3 MiB *(rel+dbg)* |
 | **Go 1.27.3 (`-s -w`)** | 115.05 ms | 12.66 MiB | 2,602.7 KiB | 1,911.6 ms | 145.4 ms | ~2.5 MiB |
@@ -43,7 +43,7 @@ All figures below were measured on Apple Silicon (`macOS 27.0.1 arm64`, 18 cores
 
 | Language & Toolchain | 50M Loop Runtime (median) | Hello Stripped Binary | Hello Cold Compile | Hello Startup |
 |---|---:|---:|---:|---:|
-| **Clack 0.3.0** | **21.24 ms** | 33.6 KiB *(34,408 B)* | 580.7 ms *(includes runtime)* | 3.37 ms |
+| **Clack 0.4.0** | **21.24 ms** | 33.6 KiB *(34,408 B)* | 580.7 ms *(includes runtime)* | 3.37 ms |
 | **Go 1.27.3 (`-s -w`)** | 26.77 ms | 1,550.5 KiB | 1,354.1 ms | 4.02 ms |
 | **Swift 6.4.2 (`-O`)** | 28.48 ms | 49.2 KiB | 179.7 ms | 3.52 ms |
 | **Rust 1.97.0 (`lto+strip+abort`)** | 28.90 ms | 295.3 KiB | 1,814.0 ms | 3.51 ms |
@@ -74,7 +74,7 @@ All figures below were measured on Apple Silicon (`macOS 27.0.1 arm64`, 18 cores
 ### Clack vs. Anthropic's Rattle
 Clack preserves Rattle's core ideas (linear/affine ownership, path-sensitive MIR checks, contracts, effects, AnTT export) while fixing its documented limitations and threat-model holes (full cited table in [`docs/RATTLE_COMPARISON.md`](docs/RATTLE_COMPARISON.md)):
 
-| Anthropic Rattle (Cited Docs) | Clack 0.3.0 | Verified By |
+| Anthropic Rattle (Cited Docs) | Clack 0.4.0 | Verified By |
 |---|---|---|
 | x86-64 Linux only (`rattle/README.md`) | Portable C11 toolchain targeting macOS, Linux & Windows (`./build.sh` / `./build.ps1`) | `tests/run_tests.sh` |
 | 4–6 hour bootstrap on 12 cores / 32 GiB RAM | **1.57 s** Stage-0 build from zero-dependency C11 | `bench/results/apple-silicon-arm64.json` |
@@ -140,7 +140,7 @@ Clack separates what is verified from what is trusted (see [`docs/ARCHITECTURE.m
 - **`contract-verified`**: All `checked` guarantees **plus** all MIR contract and safety obligations statically discharged (`unproved == 0`, zero unproved panics in `#[total]`/`#[never_panics]`).
 - **`end-to-end-verified`**: Reserved for AnTT-checked proofs + verified machine-code refinement (not claimed by the portable C11 backend).
 
-### Current Scope & Known Limits (v0.3.0)
+### Current Scope & Known Limits (v0.4.0)
 
 - The portable backend lowers MIR to zero-UB C11 and invokes the host C compiler (`clang`/`gcc`/`cl.exe`) and system linker.
 - The built-in MIR contract prover handles linear/interval/affine arithmetic, bounded counting-loop induction, and branch refinement; nonlinear arithmetic and arbitrary termination measures remain `unproved` (never falsely `proved`).

@@ -52,7 +52,7 @@ static const char *extension(const char *s) {
 
 static bool source_path(const char *s) {
     const char *ext = extension(s);
-    return eq(ext, ".cl") || eq(ext, ".rt") || eq(ext, ".rs");
+    return eq(ext, ".clack") || eq(ext, ".cl") || eq(ext, ".rt") || eq(ext, ".rs");
 }
 
 static char *concat(Arena *a, const char *left, const char *right) {
@@ -230,14 +230,14 @@ static bool load_project(Arena *a, Project *p, const BuildRequest *r, const char
         }
         if (p->entry) p->entry = join(a, input, p->entry);
         else {
-            const char *entries[] = { "src/main.cl", "src/main.rt", "src/lib.cl" };
+            const char *entries[] = { "src/main.clack", "src/main.cl", "src/main.rt", "src/lib.clack", "src/lib.cl" };
             for (size_t i = 0; i < COUNT(entries); ++i) {
                 const char *candidate = join(a, input, entries[i]);
                 if (clack_file_exists(candidate)) { p->entry = candidate; break; }
             }
         }
-        if (!p->entry) { complain("missing src/main.cl, src/main.rt or src/lib.cl", input); return false; }
-        if (!p->crate && eq(basename_of(p->entry), "lib.cl")) p->crate = "staticlib";
+        if (!p->entry) { complain("missing src/main.clack, src/main.cl, src/main.rt or src/lib.clack", input); return false; }
+        if (!p->crate && (eq(basename_of(p->entry), "lib.clack") || eq(basename_of(p->entry), "lib.cl"))) p->crate = "staticlib";
     } else {
         p->entry = input;
         p->root = parent_dir(a, input);
@@ -913,6 +913,37 @@ static int run_impl(const BuildRequest *req, bool test, bool bench) {
 }
 
 int clack_cmd_run(const BuildRequest *r) { return run_impl(r, false, false); }
+
+int clack_cmd_eval(const BuildRequest *req, const char *code) {
+    char cas_root[512];
+    clack_cas_root(cas_root, sizeof(cas_root));
+    if (!*cas_root) return complain("missing cache root", "set CLACK_CACHE_DIR");
+    StrBuf src;
+    sb_init(&src);
+    if (strstr(code, "fn main")) {
+        sb_push_str(&src, code);
+        sb_push_char(&src, '\n');
+    } else {
+        sb_push_str(&src, "fn main() {\n");
+        sb_push_str(&src, code);
+        sb_push_str(&src, ";\n}\n");
+    }
+    char sha[65];
+    clack_sha256_hex_buf((const uint8_t *)src.data, src.len, sha);
+    char eval_dir[PATH_CAP], script_path[PATH_CAP];
+    snprintf(eval_dir, sizeof(eval_dir), "%s/eval", cas_root);
+    if (!clack_mkdir_p(eval_dir)) { sb_free(&src); return complain("cannot create eval cache dir", eval_dir); }
+    snprintf(script_path, sizeof(script_path), "%s/e-%s.clack", eval_dir, sha);
+    if (!clack_file_exists(script_path) && !clack_write_file_atomic(script_path, src.data, src.len)) {
+        sb_free(&src);
+        return complain("cannot write eval script", script_path);
+    }
+    sb_free(&src);
+    BuildRequest r = *req;
+    r.input_path = script_path;
+    return run_impl(&r, false, false);
+}
+
 int clack_cmd_test(const BuildRequest *r) { return run_impl(r, true, false); }
 int clack_cmd_bench(const BuildRequest *r) { return run_impl(r, false, true); }
 int clack_cmd_check(const BuildRequest *req) {
@@ -962,7 +993,7 @@ int clack_cmd_new(const char *path) {
         "fn identity_preserves_value() {\n"
         "    assert_eq!(identity(42), 42);\n"
         "}\n";
-    bool ok = write_manifest(&a, path, name, false) && write_new(&a, join(&a, path, "src/main.cl"), program);
+    bool ok = write_manifest(&a, path, name, false) && write_new(&a, join(&a, path, "src/main.clack"), program);
     if (ok) printf("Created %s. Run it with `clack run %s`.\n", name, path);
     arena_free(&a);
     return ok ? 0 : 1;
@@ -1268,7 +1299,7 @@ static int migrate_file(const char *path, bool walking) {
     size_t len;
     char *input = clack_read_file_all(path, &len);
     if (!input) { arena_free(&a); return complain("cannot read source", path); }
-    const char *dest = concat(&a, arena_strndup(&a, path, strlen(path) - 3), ".cl");
+    const char *dest = concat(&a, arena_strndup(&a, path, strlen(path) - 3), ".clack");
     StrBuf text;
     sb_init(&text);
     int changes = 0, reviews = 0;

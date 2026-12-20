@@ -549,5 +549,27 @@ fn main() { let _ = sneaky(); }
 CL
 expect_diag "effects/pure-forbids-http (CL3102)" CL3102 "$CLACK" check --json "$TMP/pure_http.cl"
 
+
+# 16. Clack v0.4.0: .clack extension, #! shebang scripts, and clack -e instant eval
+if "$CLACK" -e 'println!("eval={}", 6 * 7)' | grep -q "eval=42"; then
+  pass "v04/eval-inline-snippet"
+else
+  fail "v04/eval-inline-snippet"
+fi
+
+cat << EOF > "$TMP/script.clack"
+#!$CLACK
+fn main() {
+    let args = std::env::args();
+    println!("clack_ext={} arg={}", args.len(), args[1]);
+}
+EOF
+chmod +x "$TMP/script.clack"
+if "$TMP/script.clack" ok42 | grep -q "clack_ext=2 arg=ok42"; then
+  pass "v04/clack-extension-and-shebang"
+else
+  fail "v04/clack-extension-and-shebang"
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

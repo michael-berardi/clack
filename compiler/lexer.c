@@ -320,6 +320,9 @@ bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect, TokenList 
         return false;
     }
     if (sf->len >= 3 && !memcmp(sf->data, "\xef\xbb\xbf", 3)) l->pos = 3;
+    if (l->pos + 1 < sf->len && sf->data[l->pos] == '#' && sf->data[l->pos + 1] == '!') {
+        while (l->pos < sf->len && peek(l, 0) != '\n') next(l);
+    }
     for (;;) {
         while (space(peek(l, 0))) next(l);
         l->tok = (Token){.span = {sf->id, (uint32_t)l->pos, 0, l->line, l->col}};
