@@ -476,11 +476,45 @@ static void liveness(Borrow *bc) {
         }
     } while (changed);
 }
+static int include_loan(Borrow *bc,int set,int origin,Loan kind);
+static int union_loans(Borrow *bc,int set,int other);
 static void enqueue(Borrow *bc,int b,Place *p) {
     if (b<0) return;
     size_t bytes=sizeof(Place)*bc->n;
-    for (State *s=bc->seen[b];s;s=s->next) if (!memcmp(s->places,p,bytes)) return;
-    if (++bc->states>32768) {
+    int seen_count=0;
+    for (State *s=bc->seen[b];s;s=s->next) {
+        if (!memcmp(s->places,p,bytes)) return;
+        seen_count++;
+    }
+    /* Keep exact path-sensitivity for small branch counts, then soundly widen/join per block so large functions stay O(N). */
+    if (seen_count>=4) {
+        State *w=bc->seen[b];
+        bool changed=false;
+        for (int i=0;i<bc->n;i++) {
+            Place *a=&w->places[i], *q=&p[i];
+            if (a->status!=q->status) {
+                /* Conservative join: if either path moved/uninit, mark non-INIT for non-linear; for linear keep INIT if either path might still need consumption. */
+                Status ns;
+                if (bc->l->f->locals[i].is_linear)
+                    ns=(a->status==INIT || q->status==INIT)?INIT:(a->status==MOVED || q->status==MOVED)?MOVED:UNINIT;
+                else
+                    ns=(a->status==MOVED || q->status==MOVED)?MOVED:(a->status==UNINIT || q->status==UNINIT)?UNINIT:INIT;
+                if (ns!=a->status) { a->status=ns; changed=true; }
+            }
+            int merged=union_loans(bc,a->loans,q->loans);
+            if (merged!=a->loans) { a->loans=merged; changed=true; }
+        }
+        if (!changed) return;
+        if (++bc->states>65536) {
+            diag_add(bc->d,DIAG_ERROR,"CL4005",bc->l->f->ast_item->span,"ownership analysis state limit exceeded",NULL); return;
+        }
+        State *s=arena_alloc(bc->l->a,sizeof(*s)+bytes);
+        *s=(State){.next=NULL,.block=b}; memcpy(s->places,w->places,bytes);
+        if (!bc->head) bc->head=s; else bc->tail->queue=s;
+        bc->tail=s;
+        return;
+    }
+    if (++bc->states>65536) {
         diag_add(bc->d,DIAG_ERROR,"CL4005",bc->l->f->ast_item->span,"ownership analysis state limit exceeded",NULL); return;
     }
     State *s=arena_alloc(bc->l->a,sizeof(*s)+bytes);
