@@ -396,21 +396,63 @@ static void cas_unlock(Lock lock) {
 #endif
 }
 
-#define RT_ARCHIVE "libclack_rt.a"
+#define RT_HEADER "clack_rt.h"
+#define RT_PCH RT_HEADER ".pch"
+
+/* Optional runtime modules, in link order: a module may only depend on the
+ * modules after it and on the core archive. */
+static const char *const rt_mods[CLACK_RT_MOD_COUNT] = {"http", "net", "thread"};
+
+const char *clack_runtime_mod_name(int index) {
+    return index >= 0 && index < CLACK_RT_MOD_COUNT ? rt_mods[index] : NULL;
+}
+
+/* Every symbol a module exports carries one of these prefixes, so a textual
+ * scan of the C that is about to be compiled can only over-approximate. */
+unsigned clack_runtime_mods_used(const char *c_text) {
+    static const struct { const char *needle; unsigned mod; } uses[] = {
+        {"clack_http_", CLACK_RT_MOD_HTTP}, {"clack_net_", CLACK_RT_MOD_NET},
+        {"clack_thread_", CLACK_RT_MOD_THREAD}, {"clack_mutex_", CLACK_RT_MOD_THREAD},
+        {"clack_chan_", CLACK_RT_MOD_THREAD}, {"clack_proc_run_batch", CLACK_RT_MOD_THREAD}
+    };
+    unsigned mods = 0;
+    if (!c_text) return 0;
+    for (size_t i = 0; i < sizeof(uses) / sizeof(uses[0]); ++i)
+        if (!(mods & uses[i].mod) && strstr(c_text, uses[i].needle)) mods |= uses[i].mod;
+    return mods;
+}
+
+/* rt-<key> holds the core archive; rt-<mod>-<key> holds one optional module.
+ * Module names are not hex, so the two forms cannot be confused. */
+static const char *runtime_dir_stem(const char *name) {
+    if (strncmp(name, "rt-", 3)) return NULL;
+    name += 3;
+    const char *stem = "rt";
+    for (int i = 0; i < CLACK_RT_MOD_COUNT; ++i) {
+        size_t n = strlen(rt_mods[i]);
+        if (!strncmp(name, rt_mods[i], n) && name[n] == '-') { stem = rt_mods[i]; name += n + 1; break; }
+    }
+    return valid_key(name) ? stem : NULL;
+}
 
 /* Compile exactly the bytes hashed, including the header. Publish both as one
- * directory. Generated code includes that same header, never a fresh read. */
+ * directory. Generated code includes that same header, never a fresh read.
+ * A module also keeps its object, so a staticlib can absorb it as a member. */
 static bool compile_runtime(const char *root, const char *dest, const char *cc,
-                            const char *version, const char *target, int opt,
+                            const char *version, const char *target, int opt, const char *stem,
                             const char *src, size_t slen, const char *hdr, size_t hlen) {
     char tmp[PATH_CAP], c[PATH_CAP], h[PATH_CAP], obj[PATH_CAP], lib[PATH_CAP];
-    char objarg[PATH_CAP + 8], libarg[PATH_CAP + 8];
+    char objarg[PATH_CAP + 8], libarg[PATH_CAP + 8], leaf[3][64];
     const char *args[24];
+    bool core = !strcmp(stem, "rt");
     int n = clack_cc_args(args, cc, version, target, opt, false);
     if (n < 0 || !clack_private_dir(root, tmp, sizeof(tmp))) return false;
     bool ok = false;
-    if (!join(c, sizeof(c), tmp, "clack_rt.c") || !join(h, sizeof(h), tmp, "clack_rt.h") ||
-        !join(obj, sizeof(obj), tmp, "clack_rt.o") || !join(lib, sizeof(lib), tmp, RT_ARCHIVE)) {
+    snprintf(leaf[0], sizeof(leaf[0]), "clack_%s.c", stem);
+    snprintf(leaf[1], sizeof(leaf[1]), "clack_%s.o", stem);
+    snprintf(leaf[2], sizeof(leaf[2]), "libclack_%s.a", stem);
+    if (!join(c, sizeof(c), tmp, leaf[0]) || !join(h, sizeof(h), tmp, RT_HEADER) ||
+        !join(obj, sizeof(obj), tmp, leaf[1]) || !join(lib, sizeof(lib), tmp, leaf[2])) {
         rmdir(tmp);
         return false;
     }
@@ -421,6 +463,7 @@ static bool compile_runtime(const char *root, const char *dest, const char *cc,
         args[n++] = "/c";
         args[n++] = objarg;
     } else {
+        if (!core && !strstr(target, "windows") && strcmp(stem, "net")) args[n++] = "-pthread";
         args[n++] = "-c";
         args[n++] = "-o";
         args[n++] = obj;
@@ -444,62 +487,94 @@ static bool compile_runtime(const char *root, const char *dest, const char *cc,
     ok = !clack_spawn(args, NULL, false, false) && clack_file_size_bytes(lib) > 0;
 cleanup:
     remove(c);
-    remove(obj);
+    if (core || !ok) remove(obj);
     if (ok && clack_publish(tmp, dest)) return true;
+    remove(obj);
     remove(h);
     remove(lib);
     rmdir(tmp);
     return false;
 }
 
+/* Reuse a published directory only if its archive and the exact header it
+ * was compiled against are both still present; otherwise rebuild it. */
+static bool publish_runtime(const char *root, const char *name, const char *stem, const char *cc,
+                            const char *version, const char *target, int opt,
+                            const char *src, size_t slen, const char *hdr, size_t hlen,
+                            const char *hdr_sha, char *out_lib_path, size_t out_cap) {
+    char dest[PATH_CAP], h[PATH_CAP], obj[PATH_CAP], pch[PATH_CAP], leaf[2][64];
+    bool core = !strcmp(stem, "rt"), ok = false;
+    snprintf(leaf[0], sizeof(leaf[0]), "libclack_%s.a", stem);
+    snprintf(leaf[1], sizeof(leaf[1]), "clack_%s.o", stem);
+    if (!join(dest, sizeof(dest), root, name) || !join(out_lib_path, out_cap, dest, leaf[0]) ||
+        !join(h, sizeof(h), dest, RT_HEADER) || !join(obj, sizeof(obj), dest, leaf[1]) ||
+        !join(pch, sizeof(pch), dest, RT_PCH) || !clack_mkdir_p(root)) return false;
+    Lock lock;
+    if (!cas_lock(root, &lock)) return false;
+    if (plain_file(dest, true)) {
+        char cached_sha[65];
+        ok = plain_file(out_lib_path, false) && clack_file_size_bytes(out_lib_path) > 0 &&
+             (core || (plain_file(obj, false) && clack_file_size_bytes(obj) > 0)) &&
+             plain_file(h, false) && clack_sha256_file_hex(h, cached_sha) && !strcmp(cached_sha, hdr_sha);
+        if (!ok) {
+            /* Recover an interrupted GC without removing unrelated files. */
+            if (plain_file(h, false)) remove(h);
+            if (plain_file(pch, false)) remove(pch);
+            if (plain_file(obj, false)) remove(obj);
+            if (plain_file(out_lib_path, false)) remove(out_lib_path);
+            rmdir(dest);
+        }
+    }
+    if (!ok) ok = compile_runtime(root, dest, cc, version, target, opt, stem, src, slen, hdr, hlen);
+    cas_unlock(lock);
+    return ok;
+}
+
+static void runtime_key(StrBuf *b, const char *tag, int opt, const char *src, size_t slen,
+                        const char *hdr, size_t hlen, const char *target, const char *cc,
+                        const char *version, char hdr_sha[65], char key[65]) {
+    char sha[65];
+    sb_printf(b, "%s:%d:", tag, opt);
+    key_field(b, CLACK_VERSION);
+    clack_sha256_hex_buf((const uint8_t *)src, slen, sha);
+    key_field(b, sha);
+    clack_sha256_hex_buf((const uint8_t *)hdr, hlen, hdr_sha);
+    key_field(b, hdr_sha);
+    key_field(b, target);
+    key_field(b, cc);
+    key_field(b, version);
+    clack_sha256_hex_buf((const uint8_t *)b->data, b->len, key);
+    sb_free(b);
+}
+
+/* out_cc_ver is in/out: a non-empty value is the caller's already probed
+ * `cc --version` text for this same cc and is reused instead of re-spawning. */
 bool clack_runtime_at_root(const char *root, const char *rt_dir, const char *cc,
                            const char *target, int opt_level, char *out_lib_path,
                            size_t out_cap, char *out_cc_ver, size_t cc_ver_cap) {
-    char c[PATH_CAP], h[PATH_CAP], dest[PATH_CAP], key[65], name[72];
+    char c[PATH_CAP], h[PATH_CAP], key[65], sha[65], name[72];
     if (!*root || !find_runtime(rt_dir, c, h)) {
         fprintf(stderr, "clack: missing cache root or runtime/clack_rt.{c,h}; check CLACK_CACHE_DIR and CLACK_ROOT_DIR\n");
         return false;
     }
     char version[4096];
-    if (!clack_cc_version(cc, version, sizeof(version))) return false;
-    if (out_cc_ver && cc_ver_cap) snprintf(out_cc_ver, cc_ver_cap, "%s", version);
+    if (out_cc_ver && cc_ver_cap && *out_cc_ver) {
+        if (!fit(version, sizeof(version), out_cc_ver)) return false;
+    } else {
+        if (!clack_cc_version(cc, version, sizeof(version))) return false;
+        if (out_cc_ver && cc_ver_cap) snprintf(out_cc_ver, cc_ver_cap, "%s", version);
+    }
     size_t slen = 0, hlen = 0;
     char *src = clack_read_file_all(c, &slen), *hdr = clack_read_file_all(h, &hlen);
     bool ok = false;
-    if (!src || !hdr) goto done;
-    char sha[65];
-    StrBuf b;
-    sb_init(&b);
-    sb_printf(&b, "clack-rt-v2:%d:", opt_level);
-    key_field(&b, CLACK_VERSION);
-    clack_sha256_hex_buf((uint8_t *)src, slen, sha);
-    key_field(&b, sha);
-    clack_sha256_hex_buf((uint8_t *)hdr, hlen, sha); /* retained for the hit check below */
-    key_field(&b, sha);
-    key_field(&b, target);
-    key_field(&b, cc);
-    key_field(&b, version);
-    clack_sha256_hex_buf((uint8_t *)b.data, b.len, key);
-    sb_free(&b);
-    snprintf(name, sizeof(name), "rt-%s", key);
-    if (!join(dest, sizeof(dest), root, name) || !join(out_lib_path, out_cap, dest, RT_ARCHIVE) ||
-        !join(h, sizeof(h), dest, "clack_rt.h") || !clack_mkdir_p(root)) goto done;
-    Lock lock;
-    if (!cas_lock(root, &lock)) goto done;
-    if (plain_file(dest, true)) {
-        char cached_sha[65];
-        ok = plain_file(out_lib_path, false) && clack_file_size_bytes(out_lib_path) > 0 &&
-             plain_file(h, false) && clack_sha256_file_hex(h, cached_sha) && !strcmp(cached_sha, sha);
-        if (!ok) {
-            /* Recover an interrupted GC without removing unrelated files. */
-            if (plain_file(h, false)) remove(h);
-            if (plain_file(out_lib_path, false)) remove(out_lib_path);
-            rmdir(dest);
-        }
+    if (src && hdr) {
+        StrBuf b;
+        sb_init(&b);
+        runtime_key(&b, "clack-rt-v2", opt_level, src, slen, hdr, hlen, target, cc, version, sha, key);
+        snprintf(name, sizeof(name), "rt-%s", key);
+        ok = publish_runtime(root, name, "rt", cc, version, target, opt_level, src, slen, hdr, hlen,
+                             sha, out_lib_path, out_cap);
     }
-    if (!ok) ok = compile_runtime(root, dest, cc, version, target, opt_level, src, slen, hdr, hlen);
-    cas_unlock(lock);
-done:
     free(src);
     free(hdr);
     return ok;
@@ -510,6 +585,111 @@ bool clack_cas_ensure_runtime(const char *rt_dir, const char *cc, const char *ta
     char root[PATH_CAP];
     clack_cas_root(root, sizeof(root));
     return clack_runtime_at_root(root, rt_dir, cc, target, opt_level, out_lib_path, out_cap, out_cc_ver, cc_ver_cap);
+}
+
+/* The module is compiled against the header published beside the core
+ * archive: the very bytes the generated program includes. Its source comes
+ * from the directory that provides clack_rt.c. */
+bool clack_runtime_mod_at_root(const char *root, const char *core_lib_path, int mod_index,
+                               const char *cc, const char *cc_ver, const char *target, int opt_level,
+                               char *out_lib_path, size_t out_cap, unsigned *out_deps) {
+    char c[PATH_CAP], h[PATH_CAP], dir[PATH_CAP], key[65], sha[65], leaf[64], stem[32], name[112];
+    const char *mod = clack_runtime_mod_name(mod_index);
+    if (out_deps) *out_deps = 0;
+    if (!mod || !*root || !core_lib_path || !cc_ver || !*cc_ver || !find_runtime(NULL, c, h)) return false;
+    clack_dirname(c, dir, sizeof(dir));
+    snprintf(leaf, sizeof(leaf), "clack_%s.c", mod);
+    if (!join(c, sizeof(c), dir, leaf)) return false;
+    clack_dirname(core_lib_path, dir, sizeof(dir));
+    if (!join(h, sizeof(h), dir, RT_HEADER)) return false;
+    if (!clack_file_exists(c)) {
+        fprintf(stderr, "clack: missing runtime module source %s (required by std::%s)\n", c, mod);
+        return false;
+    }
+    size_t slen = 0, hlen = 0;
+    char *src = clack_read_file_all(c, &slen), *hdr = clack_read_file_all(h, &hlen);
+    bool ok = false;
+    if (src && hdr) {
+        StrBuf b;
+        sb_init(&b);
+        key_field(&b, mod);
+        runtime_key(&b, "clack-rtmod-v1", opt_level, src, slen, hdr, hlen, target, cc, cc_ver, sha, key);
+        snprintf(name, sizeof(name), "rt-%s-%s", mod, key);
+        snprintf(stem, sizeof(stem), "%s", mod);
+        ok = publish_runtime(root, name, stem, cc, cc_ver, target, opt_level, src, slen, hdr, hlen,
+                             sha, out_lib_path, out_cap);
+        if (ok && out_deps) *out_deps = clack_runtime_mods_used(src) & ~(1u << mod_index);
+    }
+    free(src);
+    free(hdr);
+    return ok;
+}
+
+bool clack_cas_ensure_runtime_mod(const char *core_lib_path, int mod_index, const char *cc,
+                                  const char *cc_ver, const char *target, int opt_level,
+                                  char *out_lib_path, size_t out_cap, unsigned *out_deps) {
+    char root[PATH_CAP];
+    clack_cas_root(root, sizeof(root));
+    return clack_runtime_mod_at_root(root, core_lib_path, mod_index, cc, cc_ver, target, opt_level,
+                                     out_lib_path, out_cap, out_deps);
+}
+
+/* A precompiled form of the published core header, so an edit rebuild does
+ * not re-parse libc for every program. It is a pure accelerator: clang itself
+ * rejects a PCH whose inputs (including system headers) or options changed,
+ * and the driver then compiles without it. The PCH has to be produced from
+ * the header's final path, so it is added beside the archive after publish;
+ * an empty file records that this toolchain cannot use one. */
+bool clack_runtime_pch(const char *core_lib_path, const char *cc, const char *cc_ver,
+                       const char *target, int opt_level, char *out_pch_path, size_t out_cap) {
+    char dir[PATH_CAP], root[PATH_CAP], h[PATH_CAP], tmp[PATH_CAP], out[PATH_CAP];
+    const char *args[24];
+    if (!core_lib_path || !cc_ver || clack_is_msvc(cc) || !strstr(cc_ver, "clang")) return false;
+    clack_dirname(core_lib_path, dir, sizeof(dir));
+    clack_dirname(dir, root, sizeof(root));
+    if (!join(out_pch_path, out_cap, dir, RT_PCH) || !join(h, sizeof(h), dir, RT_HEADER)) return false;
+    if (plain_file(out_pch_path, false)) return clack_file_size_bytes(out_pch_path) > 0;
+    int n = clack_cc_args(args, cc, cc_ver, target, opt_level, false);
+    Lock lock;
+    if (n < 0 || !cas_lock(root, &lock)) return false;
+    bool ok = plain_file(out_pch_path, false);
+    if (!ok && plain_file(h, false) && clack_private_dir(root, tmp, sizeof(tmp))) {
+        if (join(out, sizeof(out), tmp, RT_PCH)) {
+            StrBuf text;
+            sb_init(&text);
+            args[n++] = "-x";
+            args[n++] = "c-header";
+            args[n++] = h;
+            args[n++] = "-o";
+            args[n++] = out;
+            args[n] = NULL;
+            if (clack_spawn(args, &text, true, false) || clack_file_size_bytes(out) <= 0) {
+                remove(out);
+                clack_write_file_atomic(out, "", 0);
+            }
+            sb_free(&text);
+            ok = plain_file(dir, true) && clack_publish(out, out_pch_path);
+            if (!ok) remove(out);
+        }
+        rmdir(tmp);
+    }
+    cas_unlock(lock);
+    return ok && clack_file_size_bytes(out_pch_path) > 0;
+}
+
+/* Called when a compile failed with the PCH but succeeded without it. */
+void clack_runtime_pch_disable(const char *pch_path) {
+    char dir[PATH_CAP], root[PATH_CAP], tmp[PATH_CAP], out[PATH_CAP];
+    clack_dirname(pch_path, dir, sizeof(dir));
+    clack_dirname(dir, root, sizeof(root));
+    Lock lock;
+    if (!cas_lock(root, &lock)) return;
+    if (plain_file(dir, true) && clack_private_dir(root, tmp, sizeof(tmp))) {
+        if (join(out, sizeof(out), tmp, RT_PCH) && clack_write_file_atomic(out, "", 0) &&
+            !clack_publish(out, pch_path)) remove(out);
+        rmdir(tmp);
+    }
+    cas_unlock(lock);
 }
 
 /* CLACK_CACHE_DIR can point at a directory containing unrelated files. Walk
@@ -532,14 +712,18 @@ static bool run_artifact(const char *name) {
 static void visit_entry(CasStats *stats, char *path, const char *name, bool runs, bool gc) {
     int64_t size;
     if (plain_file(path, true)) {
-        bool runtime = !strncmp(name, "rt-", 3) && valid_key(name + 3);
+        const char *stem = runtime_dir_stem(name);
+        bool runtime = stem != NULL;
         bool run_dir = !strcmp(name, "runs");
         walk_dir(stats, path, runs || run_dir, gc);
         if (!runtime) {
             if (gc && run_dir) rmdir(path);
             return;
         }
-        const char *files[] = {RT_ARCHIVE, "clack_rt.h"};
+        char archive[64], object[64];
+        snprintf(archive, sizeof(archive), "libclack_%s.a", stem);
+        snprintf(object, sizeof(object), "clack_%s.o", stem);
+        const char *files[] = {archive, RT_PCH, RT_HEADER, object};
         size = 0;
         size_t len = strlen(path);
         for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {

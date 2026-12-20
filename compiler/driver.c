@@ -32,6 +32,10 @@ bool clack_private_dir(const char *, char *, size_t);
 bool clack_install_artifact(const char *, const char *, bool);
 bool clack_runtime_at_root(const char *, const char *, const char *, const char *, int,
                            char *, size_t, char *, size_t);
+bool clack_runtime_pch(const char *, const char *, const char *, const char *, int, char *, size_t);
+void clack_runtime_pch_disable(const char *);
+bool clack_runtime_mod_at_root(const char *, const char *, int, const char *, const char *,
+                               const char *, int, char *, size_t, unsigned *);
 
 static bool eq(const char *a, const char *b) { return !strcmp(a, b); }
 
@@ -332,6 +336,7 @@ typedef struct Build {
     const char *target, *cc, *output;
     char compiler_sha[65], binary_sha[65], version[VERSION_CAP];
     char scratch[PATH_CAP], runtime[PATH_CAP];
+    char mod_libs[CLACK_RT_MOD_COUNT][PATH_CAP]; /* optional runtime archives, "" if unused */
     Strings temps;
     const char *store_path, *store_symbols, *symbols;
     char key[65];
@@ -343,10 +348,24 @@ static char *temp_path(Build *b, const char *leaf) {
     return path;
 }
 
+/* The module's object is published beside its archive (see cas.c). */
+static char *mod_object(Build *b, int i) {
+    Arena *a = &b->arena;
+    return join(a, parent_dir(a, b->mod_libs[i]), concat(a, concat(a, "clack_", clack_runtime_mod_name(i)), ".o"));
+}
+
 static void cleanup_build(Build *b) {
     for (int i = 0; i < b->temps.n; ++i) remove(b->temps.v[i]);
     if (*b->scratch) {
         if (b->req->no_cache) {
+            for (int i = 0; i < CLACK_RT_MOD_COUNT; ++i) {
+                if (!*b->mod_libs[i]) continue;
+                char *dir = parent_dir(&b->arena, b->mod_libs[i]);
+                remove(b->mod_libs[i]);
+                remove(mod_object(b, i));
+                remove(join(&b->arena, dir, "clack_rt.h"));
+                rmdir(dir);
+            }
             if (*b->runtime) {
                 char *dir = parent_dir(&b->arena, b->runtime);
                 remove(b->runtime);
@@ -403,11 +422,12 @@ static bool generate(Build *b) {
     return true;
 }
 
-static int tool(Build *b, const char **argv, int n) {
+static int tool(Build *b, const char **argv, int n, bool quiet) {
     argv[n] = NULL;
     StrBuf text;
     sb_init(&text);
     int rc = clack_spawn(argv, &text, true, b->req->verbose);
+    if (quiet && rc && !b->req->verbose) { sb_free(&text); return rc; }
     if (text.len && (rc || b->req->verbose)) fwrite(text.data, 1, text.len, stderr);
     sb_free(&text);
     if (rc) fprintf(stderr, "clack: %s exited with status %d (target %s)\n", argv[0], rc, b->target);
@@ -455,6 +475,43 @@ static bool pkg_flags(Build *b, const char *mode, Strings *flags) {
     return ok;
 }
 
+/* Append everything a link needs after the program's own objects. Runtime
+ * modules precede the core archive they depend on; a group makes the order
+ * among the archives irrelevant to single-pass linkers. */
+static int link_inputs(Build *b, const char **argv, int n, bool mods, bool darwin, bool windows,
+                       bool msvc, bool shared) {
+    Arena *a = &b->arena;
+    Project *p = &b->project;
+    bool msvc_abi = msvc || strstr(b->target, "windows-msvc") != NULL;
+    bool group = mods && !msvc_abi && !darwin;
+    if (group) argv[n++] = "-Wl,--start-group";
+    for (int i = 0; i < CLACK_RT_MOD_COUNT; ++i) if (*b->mod_libs[i]) argv[n++] = b->mod_libs[i];
+    argv[n++] = b->runtime;
+    if (group) argv[n++] = "-Wl,--end-group";
+    for (int k = 0; k < p->libs.n; ++k) {
+        const char *lib = p->libs.v[k];
+        if (strchr(lib, '/') || strchr(lib, '\\') || eq(extension(lib), ".a")) argv[n++] = join(a, p->root, lib);
+        else if (*lib == '-' || eq(extension(lib), ".lib")) argv[n++] = lib;
+        else argv[n++] = msvc_abi ? concat(a, lib, ".lib") : concat(a, "-l", lib);
+    }
+    for (int k = 0; k < p->pkg_libs.n; ++k) argv[n++] = p->pkg_libs.v[k];
+    for (int k = 0; k < p->frameworks.n; ++k) {
+        argv[n++] = "-framework";
+        argv[n++] = p->frameworks.v[k];
+    }
+    bool http = *b->mod_libs[0] != 0, net = *b->mod_libs[1] != 0, thread = *b->mod_libs[2] != 0;
+    if (http) argv[n++] = msvc_abi ? "libcurl.lib" : "-lcurl";
+    if ((http || net) && windows) argv[n++] = msvc_abi ? "ws2_32.lib" : "-lws2_32";
+    if ((http || thread) && !msvc_abi && !windows) argv[n++] = "-pthread";
+    if (!msvc_abi) argv[n++] = "-lm";
+    if (msvc && shared) {
+        argv[n++] = "/link";
+        argv[n++] = concat(a, "/IMPLIB:", temp_path(b, "import.lib"));
+        temp_path(b, "import.exp");
+    }
+    return n;
+}
+
 static bool native_compile(Build *b, const char *result, const char *rt_dir,
                            const char **sources, int opt) {
     Arena *a = &b->arena;
@@ -463,9 +520,47 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
     bool msvc = clack_is_msvc(b->cc);
     int count = 1 + p->sources.n;
     const char **objects = arena_alloc(a, count * sizeof(*objects));
-    size_t capacity = 48u + count + p->flags.n + p->libs.n + 2u * p->frameworks.n +
+    size_t capacity = 64u + count + p->flags.n + p->libs.n + 2u * p->frameworks.n +
                       p->pkg_cflags.n + p->pkg_libs.n;
     const char **argv = arena_alloc(a, capacity * sizeof(*argv));
+    bool darwin = strstr(b->target, "darwin") != NULL, windows = strstr(b->target, "windows") != NULL;
+    bool mods = false;
+    for (int i = 0; i < CLACK_RT_MOD_COUNT; ++i) mods |= *b->mod_libs[i] != 0;
+    /* A pure Clack executable is one translation unit: let the C driver
+     * compile and link it in a single process. On Darwin the debug map would
+     * name the driver's deleted temporary object (and make clang run
+     * dsymutil), so builds that install symbols keep the two-step path. */
+    bool one_shot = !p->sources.n && !archive && !shared && !msvc && !b->symbols;
+    if (one_shot) {
+        /* Release builds whose command line matches the runtime's own (no
+         * user compiler flags, no -pthread from the http/thread modules) also
+         * reuse the cached runtime's precompiled header. Should the C compiler
+         * still reject it, the second attempt is the plain build and is the
+         * one that reports. */
+        char pch[PATH_CAP];
+        bool pthread = (*b->mod_libs[0] || *b->mod_libs[2]) && !windows;
+        bool use_pch = opt >= 2 && !b->req->no_cache && !p->flags.n && !p->pkg_cflags.n && !pthread &&
+                       clack_runtime_pch(b->runtime, b->cc, b->version, b->target, opt, pch, sizeof(pch));
+        for (int attempt = use_pch ? 0 : 1; attempt < 2; ++attempt) {
+            int n = clack_cc_args(argv, b->cc, b->version, b->target, opt, true), m = 0;
+            if (n < 0) return false;
+            for (int k = 0; k < n; ++k) if (!darwin || !eq(argv[k], "-g")) argv[m++] = argv[k];
+            n = m;
+            argv[n++] = concat(a, "-I", rt_dir);
+            if (!attempt) { argv[n++] = "-include-pch"; argv[n++] = pch; }
+            for (int k = 0; k < p->flags.n; ++k) argv[n++] = p->flags.v[k];
+            for (int k = 0; k < p->pkg_cflags.n; ++k) argv[n++] = p->pkg_cflags.v[k];
+            argv[n++] = "-o";
+            argv[n++] = result;
+            argv[n++] = sources[0];
+            n = link_inputs(b, argv, n, mods, darwin, windows, false, false);
+            if (!tool(b, argv, n, !attempt)) {
+                if (attempt && use_pch) clack_runtime_pch_disable(pch);
+                return true;
+            }
+        }
+        return false;
+    }
     for (int i = 0; i < count; ++i) {
         char name[64];
         snprintf(name, sizeof(name), "unit%d.%s", i, msvc ? "obj" : "o");
@@ -484,7 +579,7 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
         argv[n++] = sources[i];
         if (msvc) argv[n++] = concat(a, "/Fo", objects[i]);
         else { argv[n++] = "-o"; argv[n++] = objects[i]; }
-        if (tool(b, argv, n)) return false;
+        if (tool(b, argv, n, false)) return false;
     }
     int n = 0;
     if (archive) {
@@ -500,6 +595,9 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
             argv[n++] = "rcs";
             argv[n++] = result;
         }
+        /* MSVC lib merges archives; ar needs each module's object. */
+        for (int i = 0; i < CLACK_RT_MOD_COUNT; ++i)
+            if (*b->mod_libs[i]) argv[n++] = msvc ? b->mod_libs[i] : mod_object(b, i);
     } else {
         n = clack_cc_args(argv, b->cc, b->version, b->target, opt, true);
         if (n < 0) return false;
@@ -514,27 +612,8 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
         for (int k = 0; k < p->flags.n; ++k) argv[n++] = p->flags.v[k];
     }
     for (int i = 0; i < count; ++i) argv[n++] = objects[i];
-    if (!archive) {
-        argv[n++] = b->runtime;
-        for (int k = 0; k < p->libs.n; ++k) {
-            const char *lib = p->libs.v[k];
-            if (strchr(lib, '/') || strchr(lib, '\\') || eq(extension(lib), ".a")) argv[n++] = join(a, p->root, lib);
-            else if (*lib == '-' || eq(extension(lib), ".lib")) argv[n++] = lib;
-            else argv[n++] = msvc ? concat(a, lib, ".lib") : concat(a, "-l", lib);
-        }
-        for (int k = 0; k < p->pkg_libs.n; ++k) argv[n++] = p->pkg_libs.v[k];
-        for (int k = 0; k < p->frameworks.n; ++k) {
-            argv[n++] = "-framework";
-            argv[n++] = p->frameworks.v[k];
-        }
-        if (!msvc && !strstr(b->target, "windows-msvc")) argv[n++] = "-lm";
-        if (msvc && shared) {
-            argv[n++] = "/link";
-            argv[n++] = concat(a, "/IMPLIB:", temp_path(b, "import.lib"));
-            temp_path(b, "import.exp");
-        }
-    }
-    return tool(b, argv, n) == 0;
+    if (!archive) n = link_inputs(b, argv, n, mods, darwin, windows, msvc, shared);
+    return tool(b, argv, n, false) == 0;
 }
 
 static void key_part(StrBuf *buf, const char *s) {
@@ -574,6 +653,27 @@ static bool compile_artifact(Build *b) {
                                  sizeof(b->runtime), b->version, sizeof(b->version));
     if (!rt) { complain("cannot prepare runtime for", b->target); return false; }
     const char *rt_dir = parent_dir(a, b->runtime);
+    /* Optional runtime modules: only those the generated C (or another
+     * needed module) refers to are built, linked and keyed. */
+    unsigned need = clack_runtime_mods_used(b->c.data), have = 0;
+    while (need & ~have) {
+        for (int i = 0; i < CLACK_RT_MOD_COUNT; ++i) {
+            unsigned bit = 1u << i, deps = 0;
+            if (!(need & ~have & bit)) continue;
+            bool ok = r->no_cache ?
+                clack_runtime_mod_at_root(b->scratch, b->runtime, i, b->cc, b->version, b->target, opt,
+                                          b->mod_libs[i], PATH_CAP, &deps) :
+                clack_cas_ensure_runtime_mod(b->runtime, i, b->cc, b->version, b->target, opt,
+                                             b->mod_libs[i], PATH_CAP, &deps);
+            if (!ok) {
+                b->mod_libs[i][0] = 0;
+                complain("cannot prepare runtime module", concat(a, "std::", clack_runtime_mod_name(i)));
+                return false;
+            }
+            have |= bit;
+            need |= deps;
+        }
+    }
     const char **sources = arena_alloc(a, (p->sources.n + 1) * sizeof(*sources));
     sources[0] = temp_path(b, "program.c");
     /* Extend the source key with backend inputs that aren't fields of the
@@ -583,6 +683,9 @@ static bool compile_artifact(Build *b) {
     key_part(&extra, b->version);
     key_part(&extra, b->cc);
     key_part(&extra, basename_of(rt_dir));
+    sb_printf(&extra, "%u:", have);
+    for (int i = 0; i < CLACK_RT_MOD_COUNT; ++i)
+        if (*b->mod_libs[i]) key_part(&extra, basename_of(parent_dir(a, b->mod_libs[i])));
     key_part(&extra, p->crate);
     if (eq(p->crate, "cdylib")) key_part(&extra, basename_of(b->output));
     char sha[65];
@@ -643,7 +746,7 @@ static bool compile_artifact(Build *b) {
         if (b->symbols) {
             const char *dwarf = temp_path(b, "artifact.dwarf");
             const char *args[] = {"dsymutil", "--flat", "-o", dwarf, result, NULL};
-            if (tool(b, args, 5) || !install_symbols(b, dwarf)) {
+            if (tool(b, args, 5, false) || !install_symbols(b, dwarf)) {
                 complain("cannot install debug symbols for", b->output); return false;
             }
             if (!r->no_cache) b->store_symbols = dwarf;

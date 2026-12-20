@@ -29,6 +29,9 @@
 #include <locale.h>
 #include <stdarg.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#endif
 #if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__ARM_FEATURE_CRYPTO) || defined(__APPLE__))
 #include <arm_neon.h>
 #define CLACK_ARM_SHA256 1
@@ -43,6 +46,9 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -800,6 +806,7 @@ static int hex_digit(char c) {
  * back here, so nested mutations can grow storage without reallocating a
  * slab pointer. Only imported (independently owned) children need traversal. */
 #define JSON_SLAB_SIZE 4096u
+#define JSON_EXTRA_SLAB_SIZE 65536u
 typedef struct JsonSlab { struct JsonSlab *next; } JsonSlab;
 struct ClackJsonArena {
     unsigned char *cursor;
@@ -824,7 +831,7 @@ static ClackJsonArena *json_arena_new(void) {
 
 static void json_arena_extend(ClackJsonArena *a, size_t need) {
     size_t offset = json_aligned(sizeof(JsonSlab)), bytes = size_add(offset, need);
-    if (bytes < JSON_SLAB_SIZE) bytes = JSON_SLAB_SIZE;
+    if (bytes < JSON_EXTRA_SLAB_SIZE) bytes = JSON_EXTRA_SLAB_SIZE;
     unsigned char *data = clack_alloc(bytes);
     JsonSlab *slab = (JsonSlab *)data;
     slab->next = a->extra;
@@ -1188,6 +1195,25 @@ fail:
 static bool json_string(JsonParser *p, ClackString *out) {
     if (!json_take(p, '"')) { json_error(p, "expected quoted string"); return false; }
     size_t start = p->pos, i = start;
+    /* Decode ordinary short strings directly into unused slab space.
+     * Commit the bump only after finding a closing quote. */
+    size_t available = p->arena->left;
+    if (available > 64) available = 64;
+    if (available > p->n - start) available = p->n - start;
+    char *dst = (char *)p->arena->cursor;
+    while (i - start < available) {
+        unsigned char c = (unsigned char)p->s[i];
+        if (c == '"') {
+            size_t len = i - start;
+            dst[len] = 0;
+            *out = (ClackString){json_alloc(p->arena, len + 1), len, len};
+            p->pos = i + 1;
+            return true;
+        }
+        if (c < 32 || c >= 128 || c == '\\') break;
+        dst[i - start] = (char)c;
+        ++i;
+    }
     while (i < p->n) {
         unsigned char c = (unsigned char)p->s[i];
         if (c == '"') {
@@ -1269,8 +1295,8 @@ static ClackJson *json_number(JsonParser *p, ClackJson *v) {
     return v;
 }
 
+/* Callers have already skipped whitespace between tokens. */
 static ClackJson *json_value(JsonParser *p, unsigned depth) {
-    json_ws(p);
     char c = json_peek(p);
     ClackJson *v = json_alloc(p->arena, sizeof *v);
     v->arena = p->arena;
@@ -1278,10 +1304,19 @@ static ClackJson *json_value(JsonParser *p, unsigned depth) {
         v->kind = CLACK_JSON_STR;
         return json_string(p, &v->u.s) ? v : NULL;
     }
+    if (digit(c) && p->pos + 1 < p->n) {
+        char next = p->s[p->pos + 1];
+        if (next == ',' || next == ']' || next == '}') {
+            v->kind = CLACK_JSON_INT;
+            v->u.i = c - '0';
+            ++p->pos;
+            return v;
+        }
+    }
     if (c == '-' || digit(c)) return json_number(p, v);
     if (c == 'n' || c == 't' || c == 'f') {
         const char *word = c == 'n' ? "null" : c == 't' ? "true" : "false";
-        size_t n = strlen(word);
+        size_t n = c == 'f' ? 5 : 4;
         if (p->n - p->pos < n || memcmp(p->s + p->pos, word, n)) return json_error(p, "invalid literal");
         p->pos += n;
         v->kind = c == 'n' ? CLACK_JSON_NULL : CLACK_JSON_BOOL;
@@ -1303,6 +1338,7 @@ static ClackJson *json_value(JsonParser *p, unsigned depth) {
             if (!json_string(p, &key)) return NULL;
             json_ws(p);
             if (!json_take(p, ':')) return json_error(p, "expected ':' after object key");
+            json_ws(p);
         }
         ClackJson *item = json_value(p, depth + 1);
         if (!item) return NULL;
@@ -1322,6 +1358,7 @@ static ClackJson *json_value(JsonParser *p, unsigned depth) {
 
 ClackJson *clack_json_parse(ClackString input, ClackString *err_out) {
     JsonParser p = {input.data, input.len, 0, NULL, json_arena_new()};
+    json_ws(&p);
     ClackJson *v = json_value(&p, 0);
     if (v) {
         json_ws(&p);
@@ -1348,7 +1385,18 @@ static uint32_t key_rank(ClackString key, size_t *i) {
 
 static inline int json_key_order(const ClackJsonPair *left, const ClackJsonPair *right) {
     ClackString a = left->key, b = right->key;
-    size_t i = 0, j = 0;
+    size_t n = a.len < b.len ? a.len : b.len;
+    if (!n) return (a.len > b.len) - (a.len < b.len);
+    unsigned char first = (unsigned char)a.data[0], other = (unsigned char)b.data[0];
+    if (first != other && (first | other) < 128) return (int)first - other;
+    /* For ASCII prefixes byte order and UTF-16 order coincide. */
+    size_t i = 0;
+    while (i < n && ((unsigned char)a.data[i] | (unsigned char)b.data[i]) < 128) ++i;
+    if (i) {
+        int cmp = memcmp(a.data, b.data, i);
+        if (cmp) return cmp;
+    }
+    size_t j = i;
     while (i < a.len && j < b.len) {
         unsigned x = (unsigned char)a.data[i], y = (unsigned char)b.data[j];
         if ((x | y) < 128) { ++i; ++j; }
@@ -1366,7 +1414,7 @@ typedef enum { JSON_COMPACT, JSON_PRETTY, JSON_CANONICAL } JsonStyle;
 typedef struct {
     char *data;
     size_t len, cap;
-    char local[4096];
+    char local[512];
 } JsonOutput;
 
 static void json_spill(JsonOutput *out, size_t extra) {
@@ -1391,6 +1439,24 @@ static inline void json_bytes(JsonOutput *out, const char *s, size_t n) {
 }
 
 static void json_quote(JsonOutput *out, ClackString s, JsonStyle style) {
+    /* Copy short, simple strings during the scan. On an escape or a
+     * non-ASCII byte, restart without committing the speculative prefix. */
+    if (s.len <= 32 && out->cap - out->len >= s.len + 2) {
+        char *dst = out->data + out->len;
+        dst[0] = '"';
+        size_t i = 0;
+        while (i < s.len) {
+            unsigned char c = (unsigned char)s.data[i];
+            if (c < 32 || c >= 128 || c == '"' || c == '\\') break;
+            dst[i + 1] = (char)c;
+            ++i;
+        }
+        if (i == s.len) {
+            dst[i + 1] = '"';
+            out->len += i + 2;
+            return;
+        }
+    }
     json_put(out, '"');
     size_t start = 0;
     for (size_t i = 0; i < s.len; ++i) {
@@ -1438,6 +1504,10 @@ static void json_write(JsonOutput *out, const ClackJson *v, JsonStyle style, uns
     }
     if (v->kind == CLACK_JSON_STR) { json_quote(out, v->u.s, style); return; }
     if (v->kind == CLACK_JSON_INT || v->kind == CLACK_JSON_FLOAT) {
+        if (v->kind == CLACK_JSON_INT && (uint64_t)v->u.i < 10) {
+            json_put(out, (char)('0' + v->u.i));
+            return;
+        }
         /* JCS serializes as binary64. Compact/pretty preserve full int64. */
         if (v->kind == CLACK_JSON_INT && (style != JSON_CANONICAL ||
             (v->u.i >= -9007199254740991LL && v->u.i <= 9007199254740991LL))) {
@@ -1667,6 +1737,20 @@ static ClackString sha256_digest(ClackSha256Ctx *ctx) {
 }
 
 ClackString clack_sha256_hex(const uint8_t *data, size_t len) {
+#ifdef __APPLE__
+    /* CommonCrypto's one-shot length is only 32 bits. On ARM the inline
+     * hardware path avoids substantial setup overhead for short inputs. */
+#ifdef CLACK_ARM_SHA256
+    bool use_commoncrypto = len >= 256 && len <= UINT32_MAX;
+#else
+    bool use_commoncrypto = len <= UINT32_MAX;
+#endif
+    if (use_commoncrypto) {
+        uint8_t hash[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(data, (CC_LONG)len, hash);
+        return clack_hex_encode(hash, sizeof hash);
+    }
+#endif
     ClackSha256Ctx ctx;
     clack_sha256_init(&ctx);
     clack_sha256_update(&ctx, data, len);
@@ -1678,8 +1762,18 @@ ClackString clack_sha256_str(ClackString s) { return clack_sha256_hex((const uin
 /* Hex and RFC 4648 base64. Reject stray padding and nonzero unused bits. */
 ClackString clack_hex_encode(const uint8_t *data, size_t len) {
     ClackString out = str_buffer(size_mul(len, 2));
-    for (size_t i = 0; i < len; ++i)
-        memcpy(out.data + 2 * i, HEX2 + 2 * data[i], 2);
+    size_t i = 0;
+#ifdef CLACK_ARM_SHA256
+    const uint8x16_t digits = vld1q_u8((const uint8_t *)"0123456789abcdef");
+    for (; len - i >= 16; i += 16) {
+        uint8x16_t bytes = vld1q_u8(data + i);
+        uint8x16x2_t hex;
+        hex.val[0] = vqtbl1q_u8(digits, vshrq_n_u8(bytes, 4));
+        hex.val[1] = vqtbl1q_u8(digits, vandq_u8(bytes, vdupq_n_u8(15)));
+        vst2q_u8((uint8_t *)out.data + 2 * i, hex);
+    }
+#endif
+    for (; i < len; ++i) memcpy(out.data + 2 * i, HEX2 + 2 * data[i], 2);
     out.len = 2 * len;
     out.data[out.len] = 0;
     return out;
@@ -1896,9 +1990,27 @@ ClackString clack_io_read_stdin(void) {
 
 void clack_io_print(ClackString s) { if (s.len) fwrite(s.data, 1, s.len, stdout); }
 void clack_io_println(ClackString s) { clack_io_print(s); fputc('\n', stdout); }
-void clack_io_eprintln(ClackString s) {
-    if (s.len) fwrite(s.data, 1, s.len, stderr);
-    fputc('\n', stderr);
+void clack_io_eprint(ClackString s) { if (s.len) fwrite(s.data, 1, s.len, stderr); }
+void clack_io_eprintln(ClackString s) { clack_io_eprint(s); fputc('\n', stderr); }
+void clack_io_flush(void) { fflush(stdout); fflush(stderr); }
+
+bool clack_io_read_line(ClackString *out) {
+    if (!out) return false;
+    *out = (ClackString){0};
+    int c;
+    while ((c = fgetc(stdin)) != EOF && c != '\n') clack_str_push_char(out, (char)c);
+    if (c == EOF) return out->len != 0;
+    if (!out->len) *out = clack_str_new();
+    else if (out->data[out->len - 1] == '\r') out->data[--out->len] = 0;
+    return true;
+}
+
+bool clack_io_is_tty(void) {
+#ifdef CLACK_OS_WINDOWS
+    return _isatty(0) != 0;
+#else
+    return isatty(STDIN_FILENO) != 0;
+#endif
 }
 
 bool clack_fs_read_to_string(ClackString path, ClackString *out, ClackString *err_out) {
@@ -2388,50 +2500,38 @@ fail:
     return false;
 }
 
-static bool drain_pipes(int out, int err, ClackCmdOutput *result) {
-    struct pollfd fds[] = {{out, POLLIN, 0}, {err, POLLIN, 0}};
-    char buf[8192];
-    bool ok = true;
-    while (fds[0].fd >= 0 || fds[1].fd >= 0) {
-        if (poll(fds, 2, -1) < 0) {
-            if (errno == EINTR) continue;
-            ok = false;
-            break;
-        }
-        for (int i = 0; i < 2; ++i) {
-            if (!fds[i].revents) continue;
-            ssize_t n = read(fds[i].fd, buf, sizeof buf);
-            if (n > 0) {
-                clack_str_push_len(i ? &result->stderr_str : &result->stdout_str, buf, (size_t)n);
-            } else if (n == 0 || errno != EINTR) {
-                if (n < 0) ok = false;
-                close(fds[i].fd);
-                fds[i].fd = -1;
-            }
-        }
-    }
-    for (int i = 0; i < 2; ++i) if (fds[i].fd >= 0) close(fds[i].fd);
-    return ok;
-}
+/* Serialize pipe setup through fork: pipe + F_SETFD is not atomic on all
+ * platforms. A concurrent launch must not inherit another child's writer.
+ * No lock is held by the parent while commands execute. */
+static atomic_flag launch_lock = ATOMIC_FLAG_INIT;
 
-static void run_child(ClackString program, ClackVec args, ClackString cwd, ClackCmdOutput *r) {
+static void run_child(ClackString program, ClackVec args, ClackString cwd,
+                      int64_t timeout_ms, ClackCmdOutput *r) {
     char **argv = clack_calloc(size_add(args.len, 2), sizeof *argv);
     argv[0] = program.data;
     for (size_t i = 0; i < args.len; ++i) argv[i + 1] = (char *)c_str(((ClackString *)args.data)[i]);
     int pipes[3][2];
     int made = 0;
+    bool timed = timeout_ms > 0;
+    while (atomic_flag_test_and_set(&launch_lock)) sched_yield();
     while (made < 3 && make_pipe(pipes[made])) ++made;
+    int64_t start = timed ? clack_time_monotonic_ns() : 0;
     pid_t child = made == 3 ? fork() : -1;
     if (child == 0) {
-        if (dup2(pipes[0][1], STDOUT_FILENO) >= 0 && dup2(pipes[1][1], STDERR_FILENO) >= 0 &&
+        if ((!timed || setpgid(0, 0) == 0) &&
+            dup2(pipes[0][1], STDOUT_FILENO) >= 0 && dup2(pipes[1][1], STDERR_FILENO) >= 0 &&
             (!cwd.len || chdir(cwd.data) == 0)) {
-            execvp(argv[0], argv);
+            /* No PATH search is needed for batch workers. Preserve execvp's
+             * script fallback for executable files without a shebang. */
+            if (argv[0][0] == '/') execv(argv[0], argv);
+            if (argv[0][0] != '/' || errno == ENOEXEC) execvp(argv[0], argv);
         }
         int e = errno;
         while (write(pipes[2][1], &e, sizeof e) < 0 && errno == EINTR) {}
         _exit(127);
     }
     int saved = errno;
+    atomic_flag_clear(&launch_lock);
     free(argv);
     for (int i = 0; i < made; ++i) close(pipes[i][1]);
     if (child < 0) {
@@ -2439,18 +2539,66 @@ static void run_child(ClackString program, ClackVec args, ClackString cwd, Clack
         clack_str_push_cstr(&r->stderr_str, strerror(saved));
         return;
     }
-    /* The close-on-exec pipe distinguishes spawn failure from exit(127). */
-    int launch_error = 0;
-    ssize_t count;
-    do { count = read(pipes[2][0], &launch_error, sizeof launch_error); } while (count < 0 && errno == EINTR);
-    close(pipes[2][0]);
-    bool captured = drain_pipes(pipes[0][0], pipes[1][0], r);
-    int status;
-    pid_t waited;
-    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
-    if (count != 0) {
-        clack_str_push_cstr(&r->stderr_str, strerror(count == (ssize_t)sizeof launch_error ? launch_error : EIO));
-    } else if (waited == child) {
+    /* Set the group in both processes to cover a short deadline before exec.
+     * The third pipe closes on exec; a written errno distinguishes launch
+     * failure from a successful launch returning exit code 127. */
+    if (timed) setpgid(child, child);
+    struct pollfd fds[3];
+    for (int i = 0; i < 3; ++i) fds[i] = (struct pollfd){pipes[i][0], POLLIN, 0};
+    int active = 3, launch_error = 0, status = 0;
+    bool expired = false, captured = true;
+    pid_t waited = 0;
+    while (active || timed) {
+        int delay = -1;
+        if (timed) {
+            /* A command can close both streams before it exits. Don't let
+             * the final waitpid block indefinitely in that case. */
+            if (!active) {
+                waited = waitpid(child, &status, WNOHANG);
+                if (waited < 0 && errno == EINTR) continue;
+                if (waited) break;
+            }
+            int64_t left = timeout_ms - (clack_time_monotonic_ns() - start) / 1000000;
+            if (left <= 0) { expired = true; break; }
+            delay = left > INT_MAX ? INT_MAX : (int)left;
+            if (!active && delay > 2) delay = 2;
+        }
+        if (poll(fds, 3, delay) < 0) {
+            if (errno == EINTR) continue;
+            captured = false;
+            break;
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (!fds[i].revents) continue;
+            char buf[8192];
+            ssize_t n = read(fds[i].fd, buf, sizeof buf);
+            if (n < 0 && errno == EINTR) continue;
+            if (n > 0 && i < 2) {
+                clack_str_push_len(i ? &r->stderr_str : &r->stdout_str, buf, (size_t)n);
+                continue;
+            }
+            if (n < 0) captured = false;
+            if (i == 2 && n != 0) {
+                if (n == (ssize_t)sizeof launch_error) memcpy(&launch_error, buf, sizeof launch_error);
+                else launch_error = EIO;
+            }
+            close(fds[i].fd);
+            fds[i].fd = -1;
+            --active;
+        }
+    }
+    if (expired || (active && !captured)) {
+        if (timed) kill(-child, SIGKILL);
+        kill(child, SIGKILL);
+        if (expired) clack_str_push_cstr(&r->stderr_str, "\nprocess timeout exceeded");
+    }
+    for (int i = 0; i < 3; ++i) if (fds[i].fd >= 0) close(fds[i].fd);
+    if (!waited) {
+        do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+    }
+    if (launch_error) {
+        clack_str_push_cstr(&r->stderr_str, strerror(launch_error));
+    } else if (!expired && waited == child) {
         r->exit_code = exit_status(status);
         r->ok = captured && r->exit_code == 0;
     }
@@ -2471,7 +2619,9 @@ static void win_quote(ClackString *cmd, ClackString arg) {
     clack_str_push_char(cmd, '"');
 }
 
-static bool win_capture(HANDLE pipes[2], HANDLE process, ClackCmdOutput *r) {
+static bool win_capture(HANDLE pipes[2], HANDLE process, int64_t timeout_ms,
+                        bool *expired, ClackCmdOutput *r) {
+    int64_t start = clack_time_monotonic_ns();
     bool ok = true, done = false;
     char buf[8192];
     for (;;) {
@@ -2489,13 +2639,22 @@ static bool win_capture(HANDLE pipes[2], HANDLE process, ClackCmdOutput *r) {
             if (n) progress = true;
         }
         if (done && !progress) return ok;
+        if (timeout_ms > 0 && (clack_time_monotonic_ns() - start) / 1000000 >= timeout_ms) {
+            *expired = true;
+            TerminateProcess(process, 1);
+            WaitForSingleObject(process, INFINITE);
+            clack_str_push_cstr(&r->stderr_str, "\nprocess timeout exceeded");
+            return false;
+        }
         DWORD status = WaitForSingleObject(process, progress ? 0 : 5);
         if (status == WAIT_FAILED) return false;
         done = status == WAIT_OBJECT_0;
     }
 }
 
-static void run_child(ClackString program, ClackVec args, ClackString cwd, ClackCmdOutput *r) {
+static void run_child(ClackString program, ClackVec args, ClackString cwd,
+                      int64_t timeout_ms, ClackCmdOutput *r) {
+    bool expired = false;
     if (memchr(program.data, '"', program.len)) return;
     ClackString cmd = clack_str_new();
     win_quote(&cmd, program);
@@ -2527,14 +2686,14 @@ static void run_child(ClackString program, ClackVec args, ClackString cwd, Clack
         goto cleanup;
     }
     for (int i = 0; i < 2; ++i) { CloseHandle(writes[i]); writes[i] = NULL; }
-    if (win_capture(reads, pi.hProcess, r) && GetExitCodeProcess(pi.hProcess, &code)) {
+    if (win_capture(reads, pi.hProcess, timeout_ms, &expired, r) && GetExitCodeProcess(pi.hProcess, &code)) {
         r->exit_code = code;
         r->ok = !code;
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
 cleanup:
-    if (r->exit_code == -1) {
+    if (r->exit_code == -1 && !expired) {
         win_errno(code);
         clack_str_push_cstr(&r->stderr_str, strerror(errno));
     }
@@ -2548,10 +2707,15 @@ cleanup:
 #endif
 
 ClackCmdOutput clack_proc_run(ClackString program, ClackVec args, ClackString cwd) {
+    return clack_proc_run_timeout(program, args, cwd, 0);
+}
+
+ClackCmdOutput clack_proc_run_timeout(ClackString program, ClackVec args, ClackString cwd,
+                                     int64_t timeout_ms) {
     ClackCmdOutput r = {-1, clack_str_new(), clack_str_new(), false};
     bool valid = path_ok(program) && os_string(cwd) && (!args.len || args.elem_size == sizeof(ClackString));
     for (size_t i = 0; valid && i < args.len; ++i) valid = os_string(((ClackString *)args.data)[i]);
-    if (valid) run_child(program, args, cwd, &r);
+    if (valid) run_child(program, args, cwd, timeout_ms, &r);
     else clack_str_push_cstr(&r.stderr_str, "invalid program, argument, or working directory");
     return r;
 }

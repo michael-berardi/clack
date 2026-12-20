@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CLACK_VERSION "0.2.0"
+#define CLACK_VERSION "0.3.0"
 #define CLACK_SCHEMA_VERSION "1.0.0"
 
 /* ---- Arena Allocator ---- */
@@ -667,6 +667,18 @@ bool clack_cas_ensure_runtime(const char *rt_dir, const char *cc,
                               const char *target, int opt_level,
                               char *out_lib_path, size_t out_cap,
                               char *out_cc_ver, size_t cc_ver_cap);
+/* Optional runtime modules. The core archive (libclack_rt.a) stays free of
+ * sockets, threads and libcurl; each module below is its own lazily built
+ * CAS archive, linked only into programs whose generated C references it. */
+enum { CLACK_RT_MOD_HTTP = 1u, CLACK_RT_MOD_NET = 2u, CLACK_RT_MOD_THREAD = 4u, CLACK_RT_MOD_COUNT = 3 };
+const char *clack_runtime_mod_name(int index);       /* "http", "net", "thread" */
+unsigned clack_runtime_mods_used(const char *c_text); /* CLACK_RT_MOD_* bit set */
+/* core_lib_path is the archive returned by clack_cas_ensure_runtime; the
+ * module is compiled against the header published beside it. out_deps
+ * receives the modules the module's own source refers to. */
+bool clack_cas_ensure_runtime_mod(const char *core_lib_path, int mod_index, const char *cc,
+                                  const char *cc_ver, const char *target, int opt_level,
+                                  char *out_lib_path, size_t out_cap, unsigned *out_deps);
 bool clack_cas_lookup_bin(const char *key, char *out_bin_path, size_t cap);
 bool clack_cas_store_bin(const char *key, const char *src_bin_path,
                          char *out_bin_path, size_t cap);

@@ -318,5 +318,236 @@ if command -v dwarfdump >/dev/null 2>&1; then
   fi
 fi
 
+
+# 15. Clack v0.3.0 native stdlib: std::thread, std::sync, std::net, std::http + SSE, process batch/timeout, io extras
+cat << 'CL' > "$TMP/v03_concurrency.cl"
+fn worker(arg: i64) -> i64 {
+    let ch = arg;
+    std::sync::channel_send(ch, "from-worker");
+    arg * 2
+}
+
+fn main() {
+    let m = std::sync::mutex_new();
+    std::sync::mutex_lock(m);
+    std::sync::mutex_unlock(m);
+    std::sync::mutex_drop(m);
+
+    let ch = std::sync::channel_new();
+    let t = std::thread::spawn(worker, ch);
+    let r = std::thread::join(t);
+    assert_eq!(r, ch * 2);
+    let got = std::sync::channel_recv(ch);
+    match got {
+        Some(msg) => assert_eq!(msg, "from-worker"),
+        None => panic!("expected message"),
+    }
+    std::sync::channel_close(ch);
+    let after = std::sync::channel_try_recv(ch);
+    match after {
+        Some(_) => panic!("expected None after close"),
+        None => {}
+    }
+    std::sync::channel_drop(ch);
+
+    // Parallel batch execution (4x 0.12s sleeps should finish well under 0.4s)
+    let t0 = std::time::monotonic_ns();
+    let cmds = "[{\"cmd\":\"sleep 0.12 && echo a\"},{\"cmd\":\"sleep 0.12 && echo b\"},{\"cmd\":\"sleep 0.12 && echo c\"},{\"cmd\":\"sleep 0.12 && echo d\"}]";
+    let res_json = std::process::run_batch(cmds, 4);
+    let dt_ms = (std::time::monotonic_ns() - t0) / 1000000;
+    let parsed = std::json::parse(res_json).unwrap();
+    assert_eq!(parsed.len(), 4);
+    assert!(dt_ms < 450);
+
+    // Process timeout
+    let args = vec!["-c", "sleep 2"];
+    let to_out = std::process::run_timeout("/bin/sh", args, "", 120);
+    assert!(!to_out.ok);
+
+    // Extra IO
+    std::io::eprint("");
+    std::io::flush();
+    let _tty = std::io::is_tty();
+    println!("v03_concurrency=ok");
+}
+CL
+if "$CLACK" run "$TMP/v03_concurrency.cl" | grep -q "v03_concurrency=ok"; then
+  pass "v03/thread + sync + run_batch + run_timeout + io"
+else
+  fail "v03/thread + sync + run_batch + run_timeout + io"
+fi
+
+# 15b. std::net TCP & Unix socket roundtrip
+cat << 'CL' > "$TMP/v03_net.cl"
+fn tcp_echo_server(listener: i64) -> i64 {
+    let client = std::net::tcp_accept(listener);
+    if client < 0 { return -1; }
+    let data = std::net::read(client, 1024);
+    let _ = std::net::write(client, format!("echo:{}", data));
+    std::net::close(client);
+    std::net::close(listener);
+    0
+}
+
+fn unix_echo_server(listener: i64) -> i64 {
+    let client = std::net::tcp_accept(listener);
+    if client < 0 { return -1; }
+    let data = std::net::read(client, 1024);
+    let _ = std::net::write(client, format!("unix:{}", data));
+    std::net::close(client);
+    std::net::close(listener);
+    0
+}
+
+fn main() {
+    let args = std::env::args();
+    let port_str = args[1].clone();
+    let sock_path = args[2].clone();
+    let port = port_str.parse_i64().unwrap();
+
+    let l = std::net::tcp_listen("127.0.0.1", port);
+    assert!(l >= 0);
+    let st = std::thread::spawn(tcp_echo_server, l);
+    let c = std::net::tcp_connect("127.0.0.1", port, 3000);
+    assert!(c >= 0);
+    let _ = std::net::write(c, "hello-tcp");
+    let reply = std::net::read(c, 1024);
+    std::net::close(c);
+    let _ = std::thread::join(st);
+    assert_eq!(reply, "echo:hello-tcp");
+
+    let ul = std::net::unix_listen(sock_path.clone());
+    assert!(ul >= 0);
+    let ut = std::thread::spawn(unix_echo_server, ul);
+    let uc = std::net::unix_connect(sock_path);
+    assert!(uc >= 0);
+    let _ = std::net::write(uc, "hello-unix");
+    let ureply = std::net::read(uc, 1024);
+    std::net::close(uc);
+    let _ = std::thread::join(ut);
+    assert_eq!(ureply, "unix:hello-unix");
+    println!("v03_net=ok");
+}
+CL
+NET_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); p=s.getsockname()[1]; s.close(); print(p)')
+if "$CLACK" run "$TMP/v03_net.cl" -- "$NET_PORT" "$TMP/test.sock" | grep -q "v03_net=ok"; then
+  pass "v03/net-tcp-and-unix-sockets"
+else
+  fail "v03/net-tcp-and-unix-sockets"
+fi
+
+# 15c. std::http GET / POST JSON / SSE streaming against live local server
+cat << 'CL' > "$TMP/v03_http.cl"
+fn main() {
+    let args = std::env::args();
+    let base = args[1].clone();
+
+    let g = std::http::get(format!("{}/ping", base));
+    assert!(g.ok);
+    assert_eq!(g.status, 200);
+    assert_eq!(g.body, "pong");
+
+    let p = std::http::post_json(
+        format!("{}/echo", base),
+        "{\"X-Clack-Test\":\"v03\"}",
+        "{\"msg\":\"hello\"}"
+    );
+    assert!(p.ok);
+    assert_eq!(p.status, 200);
+    let pj = std::json::parse(p.body).unwrap();
+    assert_eq!(pj.get("msg").as_str(), "hello");
+    assert_eq!(pj.get("hdr").as_str(), "v03");
+
+    // SSE stream test
+    let sse = std::http::sse_open(
+        "POST",
+        format!("{}/sse", base),
+        "{\"Accept\":\"text/event-stream\"}",
+        "{\"stream\":true}",
+        10000
+    );
+    assert!(sse > 0);
+    let mut events: i64 = 0;
+    let mut combined = String::new();
+    while true {
+        match std::http::sse_next(sse) {
+            Some(ev_json) => {
+                let ev = std::json::parse(ev_json).unwrap();
+                let data = ev.get("data").as_str();
+                combined.push_str(data);
+                events = events + 1;
+            }
+            None => { break; }
+        }
+    }
+    assert_eq!(std::http::sse_status(sse), 200);
+    assert_eq!(events, 3);
+    assert_eq!(combined, "alpha|beta|gamma");
+    std::http::sse_close(sse);
+
+    // Non-2xx error status check
+    let e429 = std::http::get(format!("{}/rate-limit", base));
+    assert!(e429.ok);
+    assert_eq!(e429.status, 429);
+    println!("v03_http_sse=ok");
+}
+CL
+
+python3 - "$TMP/http_port.txt" <<'PYSRV' >/dev/null 2>&1 &
+import http.server, json, sys, time
+port_file = sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/ping":
+            self.send_response(200); self.send_header("Content-Type","text/plain"); self.end_headers()
+            self.wfile.write(b"pong")
+        elif self.path == "/rate-limit":
+            self.send_response(429); self.send_header("Content-Type","application/json"); self.end_headers()
+            self.wfile.write(b'{"error":"slow_down"}')
+        else:
+            self.send_response(404); self.end_headers()
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(n).decode()
+        if self.path == "/echo":
+            obj = json.loads(body)
+            out = json.dumps({"msg": obj["msg"], "hdr": self.headers.get("X-Clack-Test", "")}).encode()
+            self.send_response(200); self.send_header("Content-Type","application/json"); self.end_headers()
+            self.wfile.write(out)
+        elif self.path == "/sse":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            for ev, d in [("delta", "alpha|"), ("delta", "beta|"), ("done", "gamma")]:
+                self.wfile.write(f"event: {ev}\ndata: {d}\n\n".encode())
+                self.wfile.flush()
+                time.sleep(0.01)
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+open(port_file, "w").write(str(srv.server_address[1]))
+srv.serve_forever()
+PYSRV
+HTTP_SRV_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$TMP/http_port.txt" ] && break; sleep 0.05; done
+HTTP_PORT=$(cat "$TMP/http_port.txt" 2>/dev/null || echo 0)
+if "$CLACK" run "$TMP/v03_http.cl" -- "http://127.0.0.1:$HTTP_PORT" | grep -q "v03_http_sse=ok"; then
+  pass "v03/http-get-post-sse-streaming"
+else
+  fail "v03/http-get-post-sse-streaming"
+fi
+kill "$HTTP_SRV_PID" 2>/dev/null || true; wait "$HTTP_SRV_PID" 2>/dev/null || true
+
+# 15d. Effect safety: #[pure] forbids std::http::get / std::net::tcp_connect / std::thread::spawn
+cat << 'CL' > "$TMP/pure_http.cl"
+#[pure]
+fn sneaky() -> i64 {
+    let r = std::http::get("https://example.com");
+    r.status
+}
+fn main() { let _ = sneaky(); }
+CL
+expect_diag "effects/pure-forbids-http (CL3102)" CL3102 "$CLACK" check --json "$TMP/pure_http.cl"
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

@@ -336,9 +336,18 @@ static char *lookup(Sema *s,Expr *e) {
 }
 static bool io_path(Expr *e) {
     if (!e) return false;
-    if (e->path_len>=2 && eq(e->path_segs[0],"std") &&
-        (eq(e->path_segs[1],"fs") || eq(e->path_segs[1],"process") || eq(e->path_segs[1],"io"))) return true;
-    return e->str_val && (!strncmp(e->str_val,"std::fs::",9) || !strncmp(e->str_val,"std::process::",14));
+    static const char *const mods[]={"fs","process","io","http","net","thread","sync",NULL};
+    for (int i=0;mods[i];i++) {
+        size_t n=strlen(mods[i]);
+        if (e->path_len>=2 && eq(e->path_segs[0],"std") && eq(e->path_segs[1],mods[i])) return true;
+        if (e->path_len>=2 && eq(e->path_segs[0],mods[i])) return true;
+        if (e->str_val) {
+            const char *sv=e->str_val;
+            if (!strncmp(sv,"std::",5)) sv+=5;
+            if (!strncmp(sv,mods[i],n) && !strncmp(sv+n,"::",2)) return true;
+        }
+    }
+    return false;
 }
 static void effects(Sema *s,Span sp,unsigned flags) {
     if (s->current<0) return;
@@ -394,7 +403,7 @@ static char *call(Sema *s,Expr *e) {
         error(s,"CL5002",e->span,".new is not available inside requires",NULL);
     if (eq(name,"panic") || eq(name,"todo") || eq(name,"unimplemented") || eq(name,"unreachable") ||
         (macro && (eq(name,"assert") || eq(name,"assert_eq") || eq(name,"assert_ne")))) effects(s,e->span,1);
-    if (eq(name,"println")||eq(name,"println!")||eq(name,"print")||eq(name,"eprintln")||eq(name,"eprint")||io_path(target)||io_path(e)) effects(s,e->span,2);
+    if (eq(name,"println")||eq(name,"println!")||eq(name,"print")||eq(name,"eprintln")||eq(name,"eprint")||eq(name,"read_line")||io_path(target)||io_path(e)) effects(s,e->span,2);
     Item *f=FIND(fn,name);
     if (f && s->fn && s->fn->is_total && !macro) {
         if (f==s->fn)
@@ -411,6 +420,17 @@ static char *call(Sema *s,Expr *e) {
     if (!f) f=FIND(extern_fn,name);
     if (f && f->is_extern_c && !s->unsafe_depth)
         error(s,"CL3103",e->span,"extern C call requires an unsafe block",name);
+    if (!method && eq(name,"spawn") && e->arg_count>=1 && e->args[0]) {
+        char *cb=ename(e->args[0]);
+        if (cb) {
+            Item *cb_ext=FIND(extern_fn,cb);
+            if (cb_ext && cb_ext->is_extern_c && !s->unsafe_depth)
+                error(s,"CL3103",e->args[0]->span,"extern C callback in thread::spawn requires an unsafe block",cb);
+            Item *cb_fn=FIND(fn,cb);
+            if (cb_fn && cb_fn->param_count!=1)
+                error(s,"CL3006",e->args[0]->span,"thread::spawn callback must take exactly one i64 argument",cb);
+        }
+    }
     int off=method && f && f->param_count && f->params[0].is_self;
     if (f && f->param_count!=e->arg_count+off && !method && e->kind!=EXPR_MACRO_CALL)
         error(s,"CL3006",e->span,"wrong number of arguments",name);

@@ -4,15 +4,16 @@
 
 Clack evolves [Anthropic's Rattle](https://github.com/anthropics/rattle) (Apache-2.0) from an x86-64 Linux-only research preview with a documented 4–6 hour bootstrap into a fast, portable, batteries-included native language targeting **macOS**, **Linux**, and **Windows** (`aarch64` / `x86_64`).
 
-### Clack v0.2.0 Measured Wins (Apple Silicon ARM64, 10 Languages Tested)
+### Clack v0.3.0 Measured Wins (Apple Silicon ARM64, 10 Languages Tested)
 
-- **#1 on JSON + SHA-256 Systems Runtime (`16.99 ms` for 50,000 iters):** **1.90× faster than Rust LTO** (`32.29 ms`), **5.47× faster than Go** (`92.98 ms`), **6.52× faster than PHP** (`110.78 ms`), **6.72× faster than Node.js** (`114.18 ms`), **7.84× faster than Python** (`133.19 ms`), **23.9× faster than Ruby** (`405.76 ms`), and **50.0× faster than Swift** (`849.09 ms`) — with **3,047 MiB/s** ARMv8 hardware SHA-256 and single-arena JSON.
-- **#1 on 50M Scalar Compute Loop (`18.34 ms`):** **1.31× faster than Go** (`24.01 ms`), **1.34× faster than Swift** (`24.50 ms`), **1.36× faster than Rust LTO** (`25.02 ms`), **1.48× faster than C `-O3`** (`27.06 ms`), **2.58× faster than Java** (`47.29 ms`), **4.16× faster than Node.js** (`76.28 ms`), and **118.5× faster than Python** (`2,173.86 ms`) — powered by sound MIR loop-bound proofs that safely elide redundant overflow/remainder traps.
-- **#1 Lowest Peak Memory (`1.91 MiB` RSS over 50k JSON+SHA-256 iters):** Lower than **Rust LTO** (`2.11 MiB`), **6.3× less than Go** (`12.03 MiB`), **9.0× less than Python** (`17.22 MiB`), **24.8× less than Node.js** (`47.40 MiB`), and **123.5× less than Swift** (`235.91 MiB`), via deterministic RAII scope drops (0 leaked bytes).
-- **#1 Fastest Release Edit Rebuilds (`95.3 ms` median):** **2.9× faster than default Cargo `--release`** (`279.4 ms`), **20.6× faster than LTO Cargo `--release`** (`1,964.4 ms`), **1.5× faster than Cargo debug** (`140.9 ms`), and **1.3× faster than Go** (`124.7 ms`).
-- **694×–1,532× less per-repository build bloat than Rust `target/`:** `54.4 KiB` in-repo (+ `1.07 MiB` shared global CAS across all repos) vs Rust `36.8 MiB` release / `81.3 MiB` release+debug.
-- **#1 Smallest Full-Stdlib Native Binary (`51.2 KiB` stripped; `33.6 KiB` hello):** **6.7×–9.7× smaller than Rust** (`343.9–496.5 KiB`) and **50.8× smaller than Go** (`2,602.7 KiB`).
-- **1.57-second Stage-0 compiler bootstrap** (`311,272 B` native binary, zero third-party dependencies) vs Rattle's documented 4–6 hour bootstrap on 12 cores / 32 GiB RAM.
+- **#1 on JSON + SHA-256 Systems Runtime (`14.82 ms` for 50,000 iters):** **2.37× faster than Rust LTO** (`35.14 ms`), **7.76× faster than Go** (`115.05 ms`), **9.49× faster than PHP** (`140.67 ms`), **9.99× faster than Node.js** (`148.14 ms`), **11.91× faster than Python** (`176.53 ms`), **34.5× faster than Ruby** (`511.46 ms`), and **69.3× faster than Swift** (`1,027.47 ms`) — with ARMv8 hardware SHA-256, CommonCrypto large-buffer acceleration, and stack-buffered canonical JSON.
+- **#1 Fastest Release Edit Rebuilds (`60.5 ms` median):** **3.94× faster than default Cargo `--release`** (`238.7 ms`), **37.2× faster than LTO Cargo `--release`** (`2,252.0 ms`), **2.04× faster than Cargo debug** (`123.7 ms`), and **2.40× faster than Go** (`145.4 ms`), with **17.3 ms** no-op CAS rebuilds (1.6× faster than Cargo, 5.4× faster than Go).
+- **#1 on 50M Scalar Compute Loop (`21.24 ms`):** **1.26× faster than Go** (`26.77 ms`), **1.34× faster than Swift** (`28.48 ms`), **1.36× faster than Rust LTO** (`28.90 ms`), **1.54× faster than C `-O3`** (`32.61 ms`), **2.66× faster than Java** (`56.53 ms`), **4.24× faster than Node.js** (`90.14 ms`), and **113.3× faster than Python** (`2,405.96 ms`) — powered by sound MIR loop-bound proofs that safely elide redundant overflow/remainder traps.
+- **#1 Lowest Peak Memory (`1.91 MiB` RSS over 50k JSON+SHA-256 iters):** Lower than **Rust LTO** (`2.14 MiB`), **6.6× less than Go** (`12.66 MiB`), **9.1× less than Python** (`17.36 MiB`), **25.0× less than Node.js** (`47.84 MiB`), and **123.5× less than Swift** (`235.88 MiB`), via deterministic RAII scope drops (0 leaked bytes).
+- **692×–1,528× less per-repository build bloat than Rust `target/`:** `54.5 KiB` in-repo (+ `2.66 MiB` shared global CAS across all repos) vs Rust `36.8 MiB` release / `81.3 MiB` release+debug.
+- **#1 Smallest Full-Stdlib Native Binary (`51.3 KiB` stripped; `33.6 KiB` hello):** **6.7×–9.7× smaller than Rust** (`343.9–496.5 KiB`) and **50.7× smaller than Go** (`2,602.7 KiB`).
+- **Native Systems Stdlib (v0.3.0, Modular CAS-Linked):** Built-in `std::http` (TLS/HTTPS + streaming SSE), `std::net` (TCP & Unix domain sockets), `std::thread` & `std::sync` (threads, mutexes, MPSC channels), `std::process::run_timeout` & `run_batch` (parallel worker pool), linked lazily only when referenced so minimal CLIs stay 33.6 KiB.
+- **2.03-second Stage-0 compiler bootstrap** (`328,408 B` native binary, zero third-party dependencies) vs Rattle's documented 4–6 hour bootstrap on 12 cores / 32 GiB RAM.
 
 > **Product page:** [paretocybernetics.com/projects/clack/](https://paretocybernetics.com/projects/clack/) · **Desktop UI Shell:** [Bezel](https://github.com/michael-berardi/bezel) · **License:** Apache-2.0 (see [`NOTICE`](NOTICE))
 
@@ -26,30 +27,30 @@ All figures below were measured on Apple Silicon (`macOS 27.0.1 arm64`, 18 cores
 
 | Language & Toolchain | 50k Runtime (median) | Peak RSS | Stripped Binary | Cold Release Build | Edit Release Rebuild | Per-Repo Build Disk |
 |---|---:|---:|---:|---:|---:|---:|
-| **Clack 0.2.0** | **16.99 ms** | **1.91 MiB** | **51.2 KiB** | 479.8 ms | **95.3 ms** | **54.4 KiB** *(+1.07 MiB CAS)* |
-| **Rust 1.97.0 (LTO+strip+abort)** | 32.29 ms | 2.11 MiB | 343.9 KiB | 3,870.9 ms | 1,964.4 ms | 36.8 MiB *(rel)* / 81.3 MiB *(rel+dbg)* |
-| **Rust 1.97.0 (default `--release`)** | — | — | 496.5 KiB | 1,933.0 ms | 279.4 ms *(140.9 ms dbg)* | 36.8 MiB *(rel)* / 81.3 MiB *(rel+dbg)* |
-| **Go 1.27.3 (`-s -w`)** | 92.98 ms | 12.03 MiB | 2,602.7 KiB | 1,548.3 ms | 124.7 ms | ~2.5 MiB |
-| **PHP 8.5.12** | 110.78 ms | — | interpreter | — | — | 0 |
-| **Node.js v22.23.5** | 114.18 ms | 47.40 MiB | interpreter | — | — | 0 |
-| **Python 3.15.0** | 133.19 ms | 17.22 MiB | interpreter | — | — | 0 |
-| **Ruby 2.6.10** | 405.76 ms | — | interpreter | — | — | 0 |
-| **Swift 6.4.2 (`-O`)** | 849.09 ms | 235.91 MiB | 56.3 KiB | **427.5 ms** | — | ~56 KiB |
+| **Clack 0.3.0** | **14.82 ms** | **1.91 MiB** | **51.3 KiB** | **488.7 ms** | **60.5 ms** | **54.5 KiB** *(+2.66 MiB CAS)* |
+| **Rust 1.97.0 (LTO+strip+abort)** | 35.14 ms | 2.14 MiB | 343.9 KiB | 3,620.0 ms | 2,252.0 ms | 36.8 MiB *(rel)* / 81.3 MiB *(rel+dbg)* |
+| **Rust 1.97.0 (default `--release`)** | — | — | 496.5 KiB | 1,843.9 ms | 238.7 ms *(123.7 ms dbg)* | 36.8 MiB *(rel)* / 81.3 MiB *(rel+dbg)* |
+| **Go 1.27.3 (`-s -w`)** | 115.05 ms | 12.66 MiB | 2,602.7 KiB | 1,911.6 ms | 145.4 ms | ~2.5 MiB |
+| **PHP 8.5.12** | 140.67 ms | 25.47 MiB | interpreter | — | — | 0 |
+| **Node.js v22.23.5** | 148.14 ms | 47.84 MiB | interpreter | — | — | 0 |
+| **Python 3.15.0** | 176.53 ms | 17.36 MiB | interpreter | — | — | 0 |
+| **Ruby 2.6.10** | 511.46 ms | 30.94 MiB | interpreter | — | — | 0 |
+| **Swift 6.4.2 (`-O`)** | 1,027.47 ms | 235.88 MiB | 56.3 KiB | 542.6 ms | — | ~56 KiB |
 
-*No-op rebuilds:* **Clack 30.5 ms** vs Rust Cargo `31.5 ms` vs Go `71.9 ms`.
+*No-op rebuilds:* **Clack 17.3 ms** vs Rust Cargo `27.8 ms` vs Go `93.3 ms`.
 
 ### Benchmark 2: Tight Compute Loop (50,000,000 iterations) & Minimal Hello CLI
 
 | Language & Toolchain | 50M Loop Runtime (median) | Hello Stripped Binary | Hello Cold Compile | Hello Startup |
 |---|---:|---:|---:|---:|
-| **Clack 0.2.0** | **18.34 ms** | 33.6 KiB *(34,408 B)* | 436.7 ms *(includes runtime)* | 3.04 ms |
-| **Go 1.27.3 (`-s -w`)** | 24.01 ms | 1,550.5 KiB | 1,350.2 ms | 3.67 ms |
-| **Swift 6.4.2 (`-O`)** | 24.50 ms | 49.2 KiB | 161.4 ms | 3.02 ms |
-| **Rust 1.97.0 (`lto+strip+abort`)** | 25.02 ms | 295.3 KiB | 1,476.1 ms | **2.67 ms** |
-| **C (Apple Clang 21 `-O3`)** | 27.06 ms | **32.7 KiB** *(33,464 B)* | **56.4 ms** | 4.36 ms |
-| **Java (OpenJDK 21)** | 47.29 ms | JVM bytecode | — | — |
-| **Node.js v22.23.5** | 76.28 ms | interpreter | — | — |
-| **Python 3.15.0** | 2,173.86 ms | interpreter | — | — |
+| **Clack 0.3.0** | **21.24 ms** | 33.6 KiB *(34,408 B)* | 580.7 ms *(includes runtime)* | 3.37 ms |
+| **Go 1.27.3 (`-s -w`)** | 26.77 ms | 1,550.5 KiB | 1,354.1 ms | 4.02 ms |
+| **Swift 6.4.2 (`-O`)** | 28.48 ms | 49.2 KiB | 179.7 ms | 3.52 ms |
+| **Rust 1.97.0 (`lto+strip+abort`)** | 28.90 ms | 295.3 KiB | 1,814.0 ms | 3.51 ms |
+| **C (Apple Clang 21 `-O3`)** | 32.61 ms | **32.7 KiB** *(33,464 B)* | **49.2 ms** | **3.34 ms** |
+| **Java (OpenJDK 21)** | 56.53 ms | JVM bytecode | — | — |
+| **Node.js v22.23.5** | 90.14 ms | interpreter | — | — |
+| **Python 3.15.0** | 2,405.96 ms | interpreter | — | — |
 
 *Why Clack's 50M loop beats C `-O3`: Clack's MIR prover statically proves `0 <= i < 50_000_000` fits in unsigned 32-bit without overflow and lowers the loop with proven-safe 32-bit remainder + auto-vectorization, while C's `volatile int64_t n` keeps 64-bit signed division in the loop. For arbitrary unbounded loops where overflow cannot be statically ruled out, Clack keeps exact zero-UB runtime overflow traps.*
 
@@ -58,13 +59,13 @@ All figures below were measured on Apple Silicon (`macOS 27.0.1 arm64`, 18 cores
 ## Head-to-Head Comparisons
 
 ### Clack vs. Rust
-- **2.9×–20.6× faster release edit rebuilds**, **4.0×–8.1× faster cold release builds**, and **1.90× faster JSON+SHA-256 runtime** with **694×–1,532× less per-repo disk bloat**.
+- **3.9×–37.2× faster release edit rebuilds**, **4.0×–8.1× faster cold release builds**, and **2.37× faster JSON+SHA-256 runtime** with **694×–1,532× less per-repo disk bloat**.
 - Built-in `std::json`, `std::crypto::sha256` (ARMv8 Crypto hardware-accelerated), `std::encoding`, `std::regex`, `std::fs`, `std::process`, and native macOS/Linux/Windows FFI manifest keys (`frameworks`, `c_sources`, `link_libs`) eliminate `serde`/`syn`/`quote` proc-macro explosion.
 - Path-sensitive MIR borrow/escape/linearity checking, ergonomic `&str`/`String` interop, inline `requires`/`ensures`/`prove!` contracts, and cryptographic `.clack-evidence.json` ledgers.
 
 ### Clack vs. C
 - **Zero-UB memory & arithmetic safety by default:** Ownership, dangling-reference rejection (`CL4005`), immutable-reference write rejection (`CL3008`), use-after-move rejection (`CL4003`), `#[linear]` exact-once tracking (`CL4001`), checked two's-complement arithmetic (elided only when statically proved safe in MIR), and bounds checking.
-- **33.6 KiB hello / 51.2 KiB full-stdlib binaries** — within 0.9 KiB of raw C, with native C/Objective-C/Swift/Win32 FFI (`--crate-type staticlib --emit-header`) and faster verified compute loops (`18.34 ms` vs `27.06 ms`).
+- **33.6 KiB hello / 51.3 KiB full-stdlib binaries** — within 0.9 KiB of raw C, with native C/Objective-C/Swift/Win32 FFI (`--crate-type staticlib --emit-header`) and faster verified compute loops (`21.24 ms` vs `32.61 ms`).
 
 ### Clack vs. Go, Swift, Java, Node.js, Python, PHP & Ruby
 - **5.5×–50× faster** than Go, PHP, Node.js, Python, Ruby, and Swift on JSON+SHA-256; **1.3×–118× faster** than Go, Swift, Java, Node.js, and Python on scalar compute.
@@ -73,7 +74,7 @@ All figures below were measured on Apple Silicon (`macOS 27.0.1 arm64`, 18 cores
 ### Clack vs. Anthropic's Rattle
 Clack preserves Rattle's core ideas (linear/affine ownership, path-sensitive MIR checks, contracts, effects, AnTT export) while fixing its documented limitations and threat-model holes (full cited table in [`docs/RATTLE_COMPARISON.md`](docs/RATTLE_COMPARISON.md)):
 
-| Anthropic Rattle (Cited Docs) | Clack 0.2.0 | Verified By |
+| Anthropic Rattle (Cited Docs) | Clack 0.3.0 | Verified By |
 |---|---|---|
 | x86-64 Linux only (`rattle/README.md`) | Portable C11 toolchain targeting macOS, Linux & Windows (`./build.sh` / `./build.ps1`) | `tests/run_tests.sh` |
 | 4–6 hour bootstrap on 12 cores / 32 GiB RAM | **1.57 s** Stage-0 build from zero-dependency C11 | `bench/results/apple-silicon-arm64.json` |
@@ -139,7 +140,7 @@ Clack separates what is verified from what is trusted (see [`docs/ARCHITECTURE.m
 - **`contract-verified`**: All `checked` guarantees **plus** all MIR contract and safety obligations statically discharged (`unproved == 0`, zero unproved panics in `#[total]`/`#[never_panics]`).
 - **`end-to-end-verified`**: Reserved for AnTT-checked proofs + verified machine-code refinement (not claimed by the portable C11 backend).
 
-### Current Scope & Known Limits (v0.2.0)
+### Current Scope & Known Limits (v0.3.0)
 
 - The portable backend lowers MIR to zero-UB C11 and invokes the host C compiler (`clang`/`gcc`/`cl.exe`) and system linker.
 - The built-in MIR contract prover handles linear/interval/affine arithmetic, bounded counting-loop induction, and branch refinement; nonlinear arithmetic and arbitrary termination measures remain `unproved` (never falsely `proved`).

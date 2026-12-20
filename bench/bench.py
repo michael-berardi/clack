@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Reproducible multi-language benchmark harness:
-Clack 0.2.0 vs C (Clang 21), Rust (1.97), Go (1.27), Swift (6.4),
+Clack 0.3.0 vs C (Clang 21), Rust (1.97), Go (1.27), Swift (6.4),
 Java (OpenJDK 21), Node.js (22), Python (3.15), PHP (8.5), and Ruby.
 - Isolated CLACK_CACHE_DIR per run
 - Functional edits for incremental rebuild benchmarks
@@ -537,7 +537,7 @@ results = {
 out_file = os.path.join(RESULTS_DIR, "apple-silicon-arm64.json")
 open(out_file, "w").write(json.dumps(results, indent=2) + "\n")
 print(f"\n[bench] Wrote raw results to {out_file}")
-print("\n=== CLACK v0.2.0 MULTI-LANGUAGE SUMMARY ===")
+print("\n=== CLACK v0.3.0 MULTI-LANGUAGE SUMMARY ===")
 print(f"Stage-0 Compiler Build:     {results['stage0_bootstrap']['build_time']['median_ms']:.1f} ms ({stage0_bytes:,} B)")
 print(f"Hello Binary Size:          Clack {cl_hello_size/1024:.1f} KiB | C {c_hello_size/1024:.1f} KiB | Rust {rs_hello_size/1024:.1f} KiB | Swift {sw_hello_size/1024:.1f} KiB | Go {go_hello_size/1024:.1f} KiB")
 print(f"JSON+SHA256 Cold Compile:   Clack {results['json_sha256_cli']['clack']['cold_release_compile']['median_ms']:.1f} ms | Rust Def {results['json_sha256_cli']['rust_default_release']['cold_release_compile']['median_ms']:.1f} ms | Rust LTO {results['json_sha256_cli']['rust_lto_release']['cold_release_compile']['median_ms']:.1f} ms | Go {results['json_sha256_cli']['go']['cold_compile']['median_ms']:.1f} ms | Swift {results['json_sha256_cli']['swift']['cold_compile']['median_ms']:.1f} ms")

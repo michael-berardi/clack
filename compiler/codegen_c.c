@@ -231,6 +231,7 @@ static Text canon(CG *g, Text t) {
     if (eq(t,"int")) return "i64";
     if (eq(t,"float")) return "f64";
     if (eq(t,"CmdOutput") || eq(t,"ProcessOutput")) return "ClackCmdOutput";
+    if (eq(t,"HttpResponse")) return "ClackHttpResponse";
     return t;
 }
 static Text type(CG *g, TypeExpr *t) {
@@ -356,7 +357,7 @@ static Text ctype(CG *g, Text t) {
         return fmt(g,"%s *",base);
     }
     bool vec=eq(t,"Vec") || generic(t,"Vec"),map=eq(t,"Map") || generic(t,"Map");
-    if (string(t) || eq(t,"Json") || eq(t,"ClackCmdOutput") || vec || map) {
+    if (string(t) || eq(t,"Json") || eq(t,"ClackCmdOutput") || eq(t,"ClackHttpResponse") || vec || map) {
         g->needs_rt=true;
         if (string(t)) return "ClackString";
         if (eq(t,"Json")) return "ClackJson *";
@@ -428,7 +429,7 @@ static Text prefer(Text t,Text fallback) { return known(t) && !empty(t)?t:fallba
  * releases their backing storage (plus map keys), not their payloads. */
 static bool managed(CG *g,Text t) {
     if (!known(t) || empty(t) || *t=='&') return false;
-    if (string(t) || eq(t,"Json") || eq(t,"ClackCmdOutput") ||
+    if (string(t) || eq(t,"Json") || eq(t,"ClackCmdOutput") || eq(t,"ClackHttpResponse") ||
         generic(t,"Vec") || generic(t,"Map") || eq(t,"Vec") || eq(t,"Map")) return true;
     if (option(t) || result(t) || generic(t,"Tuple")) {
         for (int i=0;arg(g,t,i);i++) if (managed(g,arg(g,t,i))) return true;
@@ -497,6 +498,9 @@ static Text glue(CG *g,Text t,bool clone) {
         if (!clone) line(g,"clack_%s_drop(src);",map?"map":"vec");
     } else if (eq(t,"ClackCmdOutput")) {
         glue_member(g,clone,"String","stdout_str"); glue_member(g,clone,"String","stderr_str");
+    } else if (eq(t,"ClackHttpResponse")) {
+        glue_member(g,clone,"String","body"); glue_member(g,clone,"String","headers_json");
+        glue_member(g,clone,"String","error");
     } else if (option(t) || result(t)) {
         /* Both payload slots are zero-initialized (not a C union). Even a
          * failed out-parameter call can leave an allocated success buffer. */
@@ -779,13 +783,15 @@ static Value assign(CG *g,Expr *e) {
 
 /* The table records the Clack signature and the calling convention for APIs
  * whose C ABI uses out-parameters. Adapter code stays at the call site. */
-typedef enum { DIRECT, READ_OUT, WRITE_OUT, ENV_OUT, PARSE_OUT, FLAG_OUT, BYTES, RUN, MATH, EXIT_PROC } Abi;
+typedef enum { DIRECT, READ_OUT, WRITE_OUT, ENV_OUT, PARSE_OUT, FLAG_OUT, BYTES, RUN, RUN_TIMEOUT, SPAWN, MATH, EXIT_PROC } Abi;
 typedef struct { Text name, symbol, ret; Abi abi; } Builtin;
 #define RT(mod,fn,t) {#mod "::" #fn,"clack_" #mod "_" #fn,t,DIRECT}
 #define MATH_FN(fn) {"math::" #fn,#fn,"f64",MATH}
 #define FS_WRITE(fn,rt) {"fs::" #fn,"clack_fs_" #rt,"Result<(),String>",WRITE_OUT}
 static const Builtin builtins[]={
     RT(io,read_stdin,"String"),RT(io,print,"()"),RT(io,println,"()"),RT(io,eprintln,"()"),
+    RT(io,eprint,"()"),RT(io,flush,"()"),RT(io,is_tty,"bool"),
+    {"io::read_line","clack_io_read_line","Option<String>",ENV_OUT},
     {"fs::read_to_string","clack_fs_read_to_string","Result<String,String>",READ_OUT},
     {"fs::read_bytes","clack_fs_read_bytes","Result<Vec<u8>,String>",READ_OUT},
     FS_WRITE(write,write_str),FS_WRITE(write_str,write_str),FS_WRITE(write_atomic,write_atomic),
@@ -799,6 +805,20 @@ static const Builtin builtins[]={
     {"env::var","clack_env_var","Option<String>",ENV_OUT},
     {"process::run","clack_proc_run","ClackCmdOutput",RUN}, {"process::shell","clack_proc_shell","i64",DIRECT},
     {"process::exit","exit","()",EXIT_PROC},
+    {"process::run_timeout","clack_proc_run_timeout","ClackCmdOutput",RUN_TIMEOUT},
+    {"process::run_batch","clack_proc_run_batch","String",DIRECT},
+    RT(http,request,"ClackHttpResponse"),RT(http,get,"ClackHttpResponse"),RT(http,post_json,"ClackHttpResponse"),
+    RT(http,sse_open,"i64"),RT(http,sse_status,"i64"),RT(http,sse_error,"String"),RT(http,sse_close,"()"),
+    {"http::sse_next","clack_http_sse_next","Option<String>",ENV_OUT},
+    RT(net,tcp_connect,"i64"),RT(net,tcp_listen,"i64"),RT(net,tcp_accept,"i64"),RT(net,unix_connect,"i64"),
+    RT(net,unix_listen,"i64"),RT(net,read,"String"),RT(net,write,"i64"),RT(net,close,"()"),
+    {"thread::spawn","clack_thread_spawn","i64",SPAWN},RT(thread,join,"i64"),
+    {"sync::mutex_new","clack_mutex_new","i64",DIRECT},{"sync::mutex_lock","clack_mutex_lock","()",DIRECT},
+    {"sync::mutex_unlock","clack_mutex_unlock","()",DIRECT},{"sync::mutex_drop","clack_mutex_drop","()",DIRECT},
+    {"sync::channel_new","clack_chan_new","i64",DIRECT},{"sync::channel_send","clack_chan_send","bool",DIRECT},
+    {"sync::channel_recv","clack_chan_recv","Option<String>",ENV_OUT},
+    {"sync::channel_try_recv","clack_chan_try_recv","Option<String>",ENV_OUT},
+    {"sync::channel_close","clack_chan_close","()",DIRECT},{"sync::channel_drop","clack_chan_drop","()",DIRECT},
     {"json::parse","clack_json_parse","Result<Json,String>",PARSE_OUT},
     RT(json,stringify,"String"),RT(json,stringify_pretty,"String"),RT(json,stringify_canonical,"String"),
     {"crypto::sha256::hex","clack_sha256_hex","String",BYTES},
@@ -834,8 +854,28 @@ static Text join_arg(CG *g,Text args,Text next) { return *args?fmt(g,"%s, %s",ar
 static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
     Text name=b->symbol,t=b->ret,args="";
     Value x=unit(),y=unit(),z=unit();
+    if ((b->abi==RUN_TIMEOUT && e->arg_count!=4) || (b->abi==SPAWN && e->arg_count!=2)) {
+        error(g,e->span,b->abi==SPAWN?"std::thread::spawn expects (fn, arg)":
+              "std::process::run_timeout expects (program, args, cwd, timeout_ms)");
+        return val(b->abi==SPAWN?"i64":"ClackCmdOutput",b->abi==SPAWN?"0":"(ClackCmdOutput){0}");
+    }
     for (int i=0;i<e->arg_count;i++) {
-        Text want=b->abi==RUN && i==1?"Vec<String>":NULL;
+        Text want=(b->abi==RUN || b->abi==RUN_TIMEOUT) && i==1?"Vec<String>":NULL;
+        if (b->abi==SPAWN && !i) {
+            /* The entry point is a function name, not a value: pass its C
+             * symbol. Only the exact fn(i64) -> i64 shape matches ClackThreadFn. */
+            Expr *f=e->args[0];
+            Text fname=f->kind==EXPR_IDENT || f->kind==EXPR_PATH?path(g,f):"";
+            Item *fn=*fname && !lookup(g->vars,last(fname)).code?function(g,fname):NULL;
+            if (!fn || fn->generic_count || fn->param_count!=1 || !eq(ctype(g,param_type(g,&fn->params[0],NULL)),"int64_t") ||
+                !eq(ctype(g,ret_type(g,fn,NULL)),"int64_t")) {
+                error(g,f->span,"std::thread::spawn expects a function `fn(i64) -> i64` as its first argument");
+                return val("i64","0");
+            }
+            args=fmt(g,"(ClackThreadFn)%s",symbol(g,fn,NULL));
+            g->needs_rt=true;
+            continue;
+        }
         if (b->abi==MATH && i && integer(x.type) && (eq(name,"min") || eq(name,"max") || eq(name,"clamp"))) want=x.type;
         if (b->abi==BYTES && (e->args[i]->kind==EXPR_ARRAY_LIT || e->args[i]->kind==EXPR_MACRO_CALL)) want="Vec<u8>";
         /* Runtime inputs are borrowed for the duration of the call. The
@@ -869,7 +909,7 @@ static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
         break;
     case BYTES: args=fmt(g,"(const uint8_t *)%s.data, %s.len",x.code,x.code); break;
     case EXIT_PROC: args=fmt(g,"(int)%s",x.code); break;
-    case DIRECT: break;
+    case DIRECT: case RUN_TIMEOUT: case SPAWN: break;
     default: {
         Text h=hint(g,e),ok=arg(g,t,0);
         bool as_option=option(h) || option(expected);
@@ -881,7 +921,7 @@ static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
         Text err=opt?"NULL":fmt(g,"&%s.err",r.code);
         if (b->abi==READ_OUT) line(g,"%s = %s(%s, &%s, %s);",tag,name,args,v,err);
         if (b->abi==WRITE_OUT) line(g,"%s = %s(%s, %s);",tag,name,args,err);
-        if (b->abi==ENV_OUT) line(g,"%s = %s(%s, &%s);",tag,name,args,v);
+        if (b->abi==ENV_OUT) line(g,"%s = %s(%s);",tag,name,join_arg(g,args,fmt(g,"&%s",v)));
         if (b->abi==FLAG_OUT) line(g,"%s = %s(%s, &%s);",v,name,args,tag);
         if (b->abi==PARSE_OUT) {
             line(g,"%s = %s(%s, %s);",v,name,args,err);
@@ -1462,6 +1502,13 @@ static Value field_expr(CG *g,Expr *e) {
         if (eq(n,"code") || eq(n,"status")) cn="exit_code";
         if (eq(n,"success")) cn="ok";
         ft=eq(cn,"ok")?"bool":eq(cn,"exit_code")?"i64":"String";
+    } else if (eq(t,"ClackHttpResponse")) {
+        /* C member names, not ident(): the struct is declared by the runtime. */
+        cn=eq(n,"headers")?"headers_json":eq(n,"code")?"status":eq(n,"success")?"ok":n;
+        if (!eq(cn,"status") && !eq(cn,"ok") && !eq(cn,"body") && !eq(cn,"headers_json") && !eq(cn,"error")) {
+            error(g,e->span,fmt(g,"HttpResponse has no field '%s'",n)); return unit();
+        }
+        ft=eq(cn,"ok")?"bool":eq(cn,"status")?"i64":"String";
     } else if (eq(n,"len")) ft="usize";
     return val(prefer(ft,"i64"),fmt(g,"%s.%s",x.code,cn));
 }

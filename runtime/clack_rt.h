@@ -321,7 +321,11 @@ ClackVec clack_base64_decode(ClackString b64, bool *ok_out);
 ClackString clack_io_read_stdin(void);
 void clack_io_print(ClackString s);
 void clack_io_println(ClackString s);
+void clack_io_eprint(ClackString s);
 void clack_io_eprintln(ClackString s);
+void clack_io_flush(void);
+bool clack_io_read_line(ClackString *out);
+bool clack_io_is_tty(void);
 
 bool clack_fs_read_to_string(ClackString path, ClackString *out, ClackString *err_out);
 bool clack_fs_read_bytes(ClackString path, ClackVec *out, ClackString *err_out);
@@ -364,7 +368,56 @@ typedef struct ClackCmdOutput {
 } ClackCmdOutput;
 
 ClackCmdOutput clack_proc_run(ClackString program, ClackVec args, ClackString cwd);
+ClackCmdOutput clack_proc_run_timeout(ClackString program, ClackVec args, ClackString cwd, int64_t timeout_ms);
+ClackString clack_proc_run_batch(ClackString cmds_json, int64_t max_parallel);
 int64_t clack_proc_shell(ClackString cmd);
+
+/* ---- HTTP / TLS / SSE ---- */
+typedef struct ClackHttpResponse {
+    int64_t status;
+    ClackString body;
+    ClackString headers_json;
+    ClackString error;
+    bool ok; /* Transport success, including HTTP 4xx and 5xx. */
+} ClackHttpResponse;
+
+ClackHttpResponse clack_http_request(ClackString method, ClackString url,
+                                     ClackString headers_json, ClackString body,
+                                     int64_t timeout_ms);
+ClackHttpResponse clack_http_get(ClackString url);
+ClackHttpResponse clack_http_post_json(ClackString url, ClackString headers_json, ClackString body);
+int64_t clack_http_sse_open(ClackString method, ClackString url,
+                            ClackString headers_json, ClackString body,
+                            int64_t timeout_ms);
+bool clack_http_sse_next(int64_t handle, ClackString *out);
+int64_t clack_http_sse_status(int64_t handle);
+ClackString clack_http_sse_error(int64_t handle);
+void clack_http_sse_close(int64_t handle);
+
+/* ---- TCP & Unix sockets ---- */
+int64_t clack_net_tcp_connect(ClackString host, int64_t port, int64_t timeout_ms);
+int64_t clack_net_tcp_listen(ClackString host, int64_t port);
+int64_t clack_net_tcp_accept(int64_t listener_fd);
+int64_t clack_net_unix_connect(ClackString path);
+int64_t clack_net_unix_listen(ClackString path);
+ClackString clack_net_read(int64_t fd, int64_t max_bytes);
+int64_t clack_net_write(int64_t fd, ClackString data);
+void clack_net_close(int64_t fd);
+
+/* ---- Threading & synchronization ---- */
+typedef int64_t (*ClackThreadFn)(int64_t arg);
+int64_t clack_thread_spawn(ClackThreadFn fn, int64_t arg);
+int64_t clack_thread_join(int64_t handle);
+int64_t clack_mutex_new(void);
+void clack_mutex_lock(int64_t id);
+void clack_mutex_unlock(int64_t id);
+void clack_mutex_drop(int64_t id);
+int64_t clack_chan_new(void);
+bool clack_chan_send(int64_t id, ClackString msg);
+bool clack_chan_recv(int64_t id, ClackString *out);
+bool clack_chan_try_recv(int64_t id, ClackString *out);
+void clack_chan_close(int64_t id);
+void clack_chan_drop(int64_t id);
 
 /* ---- Time ---- */
 int64_t clack_time_unix_secs(void);
