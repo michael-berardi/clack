@@ -1,0 +1,52 @@
+name: Clack CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS ARM64
+            os: macos-14
+            shell: bash
+            build: ./build.sh
+            test: ./tests/run_tests.sh
+          - name: Linux x86_64
+            os: ubuntu-24.04
+            shell: bash
+            build: ./build.sh
+            test: ./tests/run_tests.sh
+          - name: Linux ARM64
+            os: ubuntu-24.04-arm
+            shell: bash
+            build: ./build.sh
+            test: ./tests/run_tests.sh
+          - name: Windows x86_64
+            os: windows-2022
+            shell: pwsh
+            build: ./build.ps1
+            test: |
+              ./build/clack.exe doctor --json
+              ./build/clack.exe run examples/hello
+              ./build/clack.exe test examples/contracts
+              ./build/clack.exe verify --strict examples/contracts
+              ./build/clack.exe test examples/json_sha256
+              ./build/clack.exe test examples/bank
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Clack Stage-0
+        shell: ${{ matrix.shell }}
+        run: ${{ matrix.build }}
+      - name: Run Test Suite
+        shell: ${{ matrix.shell }}
+        run: ${{ matrix.test }}

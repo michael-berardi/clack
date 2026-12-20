@@ -1,0 +1,11 @@
+# Working with Clack
+
+Clack is a cross-platform (macOS, Linux, Windows), fast-compiling, memory-safe
+systems language with inline contracts, path-sensitive ownership/borrow checking,
+a global content-addressed build cache, and verifiable evidence bundles.
+
+- Read `skills/clack/SKILL.md` before writing `.cl` programs.
+- Build the Stage-0 compiler: `./build.sh` (macOS/Linux) or `./build.ps1` (Windows).
+- Run full test & trust regression suite: `./tests/run_tests.sh`.
+- Run benchmarks: `./bench/run_bench.sh`.
+- Soundness invariant: `unknown` obligations MUST NEVER be reported as `proved`.

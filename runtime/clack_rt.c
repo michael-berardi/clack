@@ -1,0 +1,2522 @@
+/* Clack Stage-0 standard library runtime. Apache-2.0 */
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#else
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#if defined(__MINGW32__) && !defined(__USE_MINGW_ANSI_STDIO)
+#define __USE_MINGW_ANSI_STDIO 1
+#endif
+#endif
+#include "clack_rt.h"
+#include <errno.h>
+#include <inttypes.h>
+#include <locale.h>
+#include <stdarg.h>
+#include <time.h>
+#ifdef CLACK_OS_WINDOWS
+#include <windows.h>
+#include <direct.h>
+#include <fcntl.h>
+#include <io.h>
+#include <wchar.h>
+#else
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+/* Allocation and diagnostics */
+void clack_panic(const char *msg, const char *file, int line) {
+    clack_panic_fmt(file, line, "%s", msg ? msg : "panic");
+}
+
+void clack_panic_fmt(const char *file, int line, const char *fmt, ...) {
+    fprintf(stderr, "%s:%d: panic: ", file ? file : "<unknown>", line);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+    abort();
+}
+
+void clack_assert_cond(bool cond, const char *msg, const char *file, int line) {
+    if (!cond) clack_panic(msg ? msg : "assertion failed", file, line);
+}
+
+#define REQUIRE(c, msg) do { \
+    if (CLACK_UNLIKELY(!(c))) clack_panic((msg), __FILE__, __LINE__); \
+} while (0)
+
+static size_t size_add(size_t a, size_t b) {
+    REQUIRE(a <= SIZE_MAX - b, "size overflow");
+    return a + b;
+}
+
+static size_t size_mul(size_t a, size_t b) {
+    REQUIRE(!b || a <= SIZE_MAX / b, "size overflow");
+    return a * b;
+}
+
+void *clack_realloc(void *ptr, size_t n) {
+    REQUIRE(n <= PTRDIFF_MAX, "allocation too large");
+    void *p = realloc(ptr, n ? n : 1);
+    REQUIRE(p != NULL, "out of memory");
+    return p;
+}
+
+void *clack_alloc(size_t n) { return clack_realloc(NULL, n); }
+
+void *clack_calloc(size_t count, size_t size) {
+    size_t n = size_mul(count, size);
+    REQUIRE(n <= PTRDIFF_MAX, "allocation too large");
+    void *p = calloc(1, n ? n : 1);
+    REQUIRE(p != NULL, "out of memory");
+    return p;
+}
+
+void clack_free(void *ptr) { free(ptr); }
+
+static size_t growth(size_t cap, size_t need) {
+    size_t next = cap < 8 ? 8 : size_add(cap, cap / 2);
+    return next > need ? next : need;
+}
+
+static void *grow_array(void *data, size_t *cap, size_t need, size_t width) {
+    if (*cap >= need) return data;
+    *cap = growth(*cap, need);
+    return clack_realloc(data, size_mul(*cap, width));
+}
+
+/* Strings are length-delimited; capacity does not count the trailing NUL. */
+static ClackString str_buffer(size_t cap) {
+    ClackString s = {clack_alloc(size_add(cap, 1)), 0, cap};
+    s.data[0] = 0;
+    return s;
+}
+
+ClackString clack_str_new(void) { return str_buffer(0); }
+
+ClackString clack_str_from_len(const char *s, size_t len) {
+    REQUIRE(!len || s, "null string data");
+    ClackString r = str_buffer(len);
+    if (len) memcpy(r.data, s, len);
+    r.len = len;
+    r.data[len] = 0;
+    return r;
+}
+
+ClackString clack_str_from_cstr(const char *s) {
+    return clack_str_from_len(s, s ? strlen(s) : 0);
+}
+
+ClackString clack_str_clone(ClackString s) { return clack_str_from_len(s.data, s.len); }
+
+void clack_str_drop(ClackString *s) {
+    if (!s) return;
+    free(s->data);
+    s->data = NULL;
+    s->len = s->cap = 0;
+}
+
+void clack_str_push_len(ClackString *s, const char *p, size_t len) {
+    if (!len) return;
+    REQUIRE(p != NULL, "null string data");
+    size_t n = size_add(s->len, len);
+    if (n > s->cap) {
+        /* p may refer to the old buffer. Copy before freeing it. */
+        ClackString r = str_buffer(growth(s->cap, n));
+        if (s->len) memcpy(r.data, s->data, s->len);
+        memcpy(r.data + s->len, p, len);
+        free(s->data);
+        *s = r;
+    } else {
+        memmove(s->data + s->len, p, len);
+    }
+    s->data[n] = 0;
+    s->len = n;
+}
+
+void clack_str_push_char(ClackString *s, char c) { clack_str_push_len(s, &c, 1); }
+void clack_str_push_cstr(ClackString *s, const char *p) { if (p) clack_str_push_len(s, p, strlen(p)); }
+void clack_str_push_str(ClackString *s, ClackString other) { clack_str_push_len(s, other.data, other.len); }
+
+ClackString clack_str_concat(ClackString a, ClackString b) {
+    ClackString r = str_buffer(size_add(a.len, b.len));
+    clack_str_push_str(&r, a);
+    clack_str_push_str(&r, b);
+    return r;
+}
+
+bool clack_str_eq(ClackString a, ClackString b) {
+    return a.len == b.len && (!a.len || !memcmp(a.data, b.data, a.len));
+}
+
+int clack_str_cmp(ClackString a, ClackString b) {
+    size_t n = a.len < b.len ? a.len : b.len;
+    int c = n ? memcmp(a.data, b.data, n) : 0;
+    return c ? c : (a.len > b.len) - (a.len < b.len);
+}
+
+bool clack_str_starts_with(ClackString s, ClackString p) {
+    return !p.len || (s.len >= p.len && !memcmp(s.data, p.data, p.len));
+}
+
+bool clack_str_ends_with(ClackString s, ClackString p) {
+    return !p.len || (s.len >= p.len && !memcmp(s.data + (s.len - p.len), p.data, p.len));
+}
+
+static size_t find_from(ClackString s, ClackString needle, size_t pos) {
+    if (!needle.len) return pos;
+    while (s.len - pos >= needle.len) {
+        const char *p = memchr(s.data + pos, needle.data[0], s.len - pos - needle.len + 1);
+        if (!p) break;
+        pos = (size_t)(p - s.data);
+        if (!memcmp(p, needle.data, needle.len)) return pos;
+        ++pos;
+    }
+    return SIZE_MAX;
+}
+
+int64_t clack_str_find(ClackString s, ClackString needle) {
+    size_t pos = find_from(s, needle, 0);
+    return pos == SIZE_MAX ? -1 : (int64_t)pos;
+}
+
+bool clack_str_contains(ClackString s, ClackString needle) { return clack_str_find(s, needle) >= 0; }
+
+ClackString clack_str_slice(ClackString s, size_t start, size_t end) {
+    REQUIRE(start <= end && end <= s.len, "string slice out of bounds");
+    return start == end ? clack_str_new() : clack_str_from_len(s.data + start, end - start);
+}
+
+static bool ascii_space(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+static bool digit(char c) { return c >= '0' && c <= '9'; }
+
+ClackString clack_str_trim(ClackString s) {
+    size_t i = 0, j = s.len;
+    while (i < j && ascii_space(s.data[i])) ++i;
+    while (j > i && ascii_space(s.data[j - 1])) --j;
+    return clack_str_slice(s, i, j);
+}
+
+ClackString clack_str_to_lower(ClackString s) {
+    ClackString r = clack_str_clone(s);
+    for (size_t i = 0; i < r.len; ++i)
+        if (r.data[i] >= 'A' && r.data[i] <= 'Z') r.data[i] += 'a' - 'A';
+    return r;
+}
+
+ClackString clack_str_to_upper(ClackString s) {
+    ClackString r = clack_str_clone(s);
+    for (size_t i = 0; i < r.len; ++i)
+        if (r.data[i] >= 'a' && r.data[i] <= 'z') r.data[i] -= 'a' - 'A';
+    return r;
+}
+
+ClackString clack_str_replace(ClackString s, ClackString from, ClackString to) {
+    if (!from.len) return clack_str_clone(s);
+    ClackString r = clack_str_new();
+    size_t i = 0, j;
+    while ((j = find_from(s, from, i)) != SIZE_MAX) {
+        clack_str_push_len(&r, s.data + i, j - i);
+        clack_str_push_str(&r, to);
+        i = j + from.len;
+    }
+    if (i < s.len) clack_str_push_len(&r, s.data + i, s.len - i);
+    return r;
+}
+
+ClackString clack_str_fmt(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    REQUIRE(n >= 0, "invalid format");
+    ClackString r = str_buffer((size_t)n);
+    va_start(ap, fmt);
+    int written = vsnprintf(r.data, r.cap + 1, fmt, ap);
+    va_end(ap);
+    REQUIRE(written == n, "format error");
+    r.len = r.cap;
+    return r;
+}
+
+ClackString clack_str_from_i64(int64_t v) { return clack_str_fmt("%" PRId64, v); }
+ClackString clack_str_from_u64(uint64_t v) { return clack_str_fmt("%" PRIu64, v); }
+ClackString clack_str_from_bool(bool v) { return clack_str_from_cstr(v ? "true" : "false"); }
+
+bool clack_str_parse_i64(ClackString s, int64_t *out) {
+    if (!s.len) return false;
+    bool neg = s.data[0] == '-';
+    size_t i = neg || s.data[0] == '+';
+    if (i == s.len) return false;
+    uint64_t n = 0, limit = (uint64_t)INT64_MAX + neg;
+    for (; i < s.len; ++i) {
+        if (!digit(s.data[i])) return false;
+        unsigned d = (unsigned)(s.data[i] - '0');
+        if (n > (limit - d) / 10) return false;
+        n = n * 10 + d;
+    }
+    if (out) *out = n > INT64_MAX ? INT64_MIN : neg ? -(int64_t)n : (int64_t)n;
+    return true;
+}
+
+/* Accept '.' even when linked into a host with a non-C numeric locale. */
+bool clack_str_parse_f64(ClackString s, double *out) {
+    if (!s.len || ascii_space(s.data[0])) return false;
+    const char *point = localeconv()->decimal_point;
+    ClackString tmp = str_buffer(s.len);
+    for (size_t i = 0; i < s.len; ++i) {
+        char c = s.data[i];
+        if (c == '.') clack_str_push_cstr(&tmp, point);
+        else if (digit(c) || c == '-' || c == '+' || c == 'e' || c == 'E') clack_str_push_char(&tmp, c);
+        else { clack_str_drop(&tmp); return false; }
+    }
+    char *end;
+    double value = strtod(tmp.data, &end);
+    bool ok = end == tmp.data + tmp.len && isfinite(value);
+    clack_str_drop(&tmp);
+    if (ok && out) *out = value;
+    return ok;
+}
+
+/* Shortest round-trip decimal, using ECMAScript's fixed/exponential cutoffs.
+ * Search increasing significant precision, then place the point ourselves. */
+ClackString clack_str_from_f64(double v) {
+    if (!isfinite(v)) return clack_str_from_cstr(isnan(v) ? "NaN" : v < 0 ? "-Infinity" : "Infinity");
+    if (v == 0) return clack_str_from_cstr("0");
+    ClackString out = str_buffer(32);
+    if (v < 0) { clack_str_push_char(&out, '-'); v = -v; }
+    char buf[64], digits[24];
+    int n = 0, exp = 0;
+    for (int precision = 0; precision <= 16; ++precision) {
+        int written = snprintf(buf, sizeof buf, "%.*e", precision, v);
+        REQUIRE(written > 0 && (size_t)written < sizeof buf, "float formatting failed");
+        const char *e = strchr(buf, 'e');
+        REQUIRE(e != NULL, "missing exponent");
+        exp = (int)strtol(e + 1, NULL, 10);
+        n = 0;
+        for (const char *p = buf; p < e; ++p) if (digit(*p)) {
+            REQUIRE(n < (int)sizeof digits, "invalid decimal point");
+            digits[n++] = *p;
+        }
+        if (strtod(buf, NULL) == v) break;
+        /* At a power of two the upper rounding interval can be wider. */
+        int binary_exp;
+        if (frexp(v, &binary_exp) == 0.5 && n > 1) {
+            uint64_t mantissa = 0;
+            for (int i = 0; i < n; ++i) mantissa = mantissa * 10 + (unsigned)(digits[i] - '0');
+            snprintf(buf, sizeof buf, "%" PRIu64 "e%d", mantissa + 1, exp - n + 1);
+            if (strtod(buf, NULL) == v) {
+                int count = snprintf(digits, sizeof digits, "%" PRIu64, mantissa + 1);
+                exp += count - n;
+                n = count;
+                break;
+            }
+        }
+    }
+    while (n > 1 && digits[n - 1] == '0') --n;
+    bool scientific = exp < -6 || exp >= 21;
+    int point = scientific ? 1 : exp + 1;
+    if (point <= 0) clack_str_push_char(&out, '0');
+    for (int i = point < 0 ? point : 0; i < n || i < point; ++i) {
+        if (i == point) clack_str_push_char(&out, '.');
+        clack_str_push_char(&out, i < 0 || i >= n ? '0' : digits[i]);
+    }
+    if (scientific) {
+        snprintf(buf, sizeof buf, "e%+d", exp);
+        clack_str_push_cstr(&out, buf);
+    }
+    return out;
+}
+
+/* UTF-8. Return one scalar's width, or zero for malformed input. */
+static size_t utf8_read(const char *p, size_t len, uint32_t *out) {
+    if (!len) return 0;
+    unsigned a = (unsigned char)p[0];
+    if (a < 128) { *out = a; return 1; }
+    if (a < 0xc2 || a > 0xf4) return 0;
+    size_t width = a < 0xe0 ? 2 : a < 0xf0 ? 3 : 4;
+    if (width > len) return 0;
+    uint32_t cp = a & (0x7fu >> width);
+    for (size_t i = 1; i < width; ++i) {
+        unsigned b = (unsigned char)p[i];
+        if ((b & 0xc0) != 0x80) return 0;
+        cp = (cp << 6) | (b & 63);
+    }
+    if ((width == 3 && cp < 0x800) || (width == 4 && cp < 0x10000) ||
+        (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) return 0;
+    *out = cp;
+    return width;
+}
+
+static void utf8_push(ClackString *s, uint32_t cp) {
+    if (cp < 128) { clack_str_push_char(s, (char)cp); return; }
+    char bytes[4];
+    size_t n = cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    for (size_t i = n - 1; i; --i) {
+        bytes[i] = (char)(0x80 | (cp & 63));
+        cp >>= 6;
+    }
+    bytes[0] = (char)((n == 2 ? 0xc0 : n == 3 ? 0xe0 : 0xf0) | cp);
+    clack_str_push_len(s, bytes, n);
+}
+
+/* Sorted canonical two-scalar compositions for Latin-1, Latin Extended
+ * A/B and Latin Extended Additional. Numeric scalars keep the table independent
+ * of the host compiler's source and execution character sets. */
+static uint32_t latin_compose(uint32_t base, uint32_t mark) {
+    static const struct { uint16_t base, mark, result; } pairs[] = {
+        {0x0041,0x0300,0x00c0}, {0x0041,0x0301,0x00c1}, {0x0041,0x0302,0x00c2}, {0x0041,0x0303,0x00c3},
+        {0x0041,0x0304,0x0100}, {0x0041,0x0306,0x0102}, {0x0041,0x0307,0x0226}, {0x0041,0x0308,0x00c4},
+        {0x0041,0x0309,0x1ea2}, {0x0041,0x030a,0x00c5}, {0x0041,0x030c,0x01cd}, {0x0041,0x030f,0x0200},
+        {0x0041,0x0311,0x0202}, {0x0041,0x0323,0x1ea0}, {0x0041,0x0325,0x1e00}, {0x0041,0x0328,0x0104},
+        {0x0042,0x0307,0x1e02}, {0x0042,0x0323,0x1e04}, {0x0042,0x0331,0x1e06}, {0x0043,0x0301,0x0106},
+        {0x0043,0x0302,0x0108}, {0x0043,0x0307,0x010a}, {0x0043,0x030c,0x010c}, {0x0043,0x0327,0x00c7},
+        {0x0044,0x0307,0x1e0a}, {0x0044,0x030c,0x010e}, {0x0044,0x0323,0x1e0c}, {0x0044,0x0327,0x1e10},
+        {0x0044,0x032d,0x1e12}, {0x0044,0x0331,0x1e0e}, {0x0045,0x0300,0x00c8}, {0x0045,0x0301,0x00c9},
+        {0x0045,0x0302,0x00ca}, {0x0045,0x0303,0x1ebc}, {0x0045,0x0304,0x0112}, {0x0045,0x0306,0x0114},
+        {0x0045,0x0307,0x0116}, {0x0045,0x0308,0x00cb}, {0x0045,0x0309,0x1eba}, {0x0045,0x030c,0x011a},
+        {0x0045,0x030f,0x0204}, {0x0045,0x0311,0x0206}, {0x0045,0x0323,0x1eb8}, {0x0045,0x0327,0x0228},
+        {0x0045,0x0328,0x0118}, {0x0045,0x032d,0x1e18}, {0x0045,0x0330,0x1e1a}, {0x0046,0x0307,0x1e1e},
+        {0x0047,0x0301,0x01f4}, {0x0047,0x0302,0x011c}, {0x0047,0x0304,0x1e20}, {0x0047,0x0306,0x011e},
+        {0x0047,0x0307,0x0120}, {0x0047,0x030c,0x01e6}, {0x0047,0x0327,0x0122}, {0x0048,0x0302,0x0124},
+        {0x0048,0x0307,0x1e22}, {0x0048,0x0308,0x1e26}, {0x0048,0x030c,0x021e}, {0x0048,0x0323,0x1e24},
+        {0x0048,0x0327,0x1e28}, {0x0048,0x032e,0x1e2a}, {0x0049,0x0300,0x00cc}, {0x0049,0x0301,0x00cd},
+        {0x0049,0x0302,0x00ce}, {0x0049,0x0303,0x0128}, {0x0049,0x0304,0x012a}, {0x0049,0x0306,0x012c},
+        {0x0049,0x0307,0x0130}, {0x0049,0x0308,0x00cf}, {0x0049,0x0309,0x1ec8}, {0x0049,0x030c,0x01cf},
+        {0x0049,0x030f,0x0208}, {0x0049,0x0311,0x020a}, {0x0049,0x0323,0x1eca}, {0x0049,0x0328,0x012e},
+        {0x0049,0x0330,0x1e2c}, {0x004a,0x0302,0x0134}, {0x004b,0x0301,0x1e30}, {0x004b,0x030c,0x01e8},
+        {0x004b,0x0323,0x1e32}, {0x004b,0x0327,0x0136}, {0x004b,0x0331,0x1e34}, {0x004c,0x0301,0x0139},
+        {0x004c,0x030c,0x013d}, {0x004c,0x0323,0x1e36}, {0x004c,0x0327,0x013b}, {0x004c,0x032d,0x1e3c},
+        {0x004c,0x0331,0x1e3a}, {0x004d,0x0301,0x1e3e}, {0x004d,0x0307,0x1e40}, {0x004d,0x0323,0x1e42},
+        {0x004e,0x0300,0x01f8}, {0x004e,0x0301,0x0143}, {0x004e,0x0303,0x00d1}, {0x004e,0x0307,0x1e44},
+        {0x004e,0x030c,0x0147}, {0x004e,0x0323,0x1e46}, {0x004e,0x0327,0x0145}, {0x004e,0x032d,0x1e4a},
+        {0x004e,0x0331,0x1e48}, {0x004f,0x0300,0x00d2}, {0x004f,0x0301,0x00d3}, {0x004f,0x0302,0x00d4},
+        {0x004f,0x0303,0x00d5}, {0x004f,0x0304,0x014c}, {0x004f,0x0306,0x014e}, {0x004f,0x0307,0x022e},
+        {0x004f,0x0308,0x00d6}, {0x004f,0x0309,0x1ece}, {0x004f,0x030b,0x0150}, {0x004f,0x030c,0x01d1},
+        {0x004f,0x030f,0x020c}, {0x004f,0x0311,0x020e}, {0x004f,0x031b,0x01a0}, {0x004f,0x0323,0x1ecc},
+        {0x004f,0x0328,0x01ea}, {0x0050,0x0301,0x1e54}, {0x0050,0x0307,0x1e56}, {0x0052,0x0301,0x0154},
+        {0x0052,0x0307,0x1e58}, {0x0052,0x030c,0x0158}, {0x0052,0x030f,0x0210}, {0x0052,0x0311,0x0212},
+        {0x0052,0x0323,0x1e5a}, {0x0052,0x0327,0x0156}, {0x0052,0x0331,0x1e5e}, {0x0053,0x0301,0x015a},
+        {0x0053,0x0302,0x015c}, {0x0053,0x0307,0x1e60}, {0x0053,0x030c,0x0160}, {0x0053,0x0323,0x1e62},
+        {0x0053,0x0326,0x0218}, {0x0053,0x0327,0x015e}, {0x0054,0x0307,0x1e6a}, {0x0054,0x030c,0x0164},
+        {0x0054,0x0323,0x1e6c}, {0x0054,0x0326,0x021a}, {0x0054,0x0327,0x0162}, {0x0054,0x032d,0x1e70},
+        {0x0054,0x0331,0x1e6e}, {0x0055,0x0300,0x00d9}, {0x0055,0x0301,0x00da}, {0x0055,0x0302,0x00db},
+        {0x0055,0x0303,0x0168}, {0x0055,0x0304,0x016a}, {0x0055,0x0306,0x016c}, {0x0055,0x0308,0x00dc},
+        {0x0055,0x0309,0x1ee6}, {0x0055,0x030a,0x016e}, {0x0055,0x030b,0x0170}, {0x0055,0x030c,0x01d3},
+        {0x0055,0x030f,0x0214}, {0x0055,0x0311,0x0216}, {0x0055,0x031b,0x01af}, {0x0055,0x0323,0x1ee4},
+        {0x0055,0x0324,0x1e72}, {0x0055,0x0328,0x0172}, {0x0055,0x032d,0x1e76}, {0x0055,0x0330,0x1e74},
+        {0x0056,0x0303,0x1e7c}, {0x0056,0x0323,0x1e7e}, {0x0057,0x0300,0x1e80}, {0x0057,0x0301,0x1e82},
+        {0x0057,0x0302,0x0174}, {0x0057,0x0307,0x1e86}, {0x0057,0x0308,0x1e84}, {0x0057,0x0323,0x1e88},
+        {0x0058,0x0307,0x1e8a}, {0x0058,0x0308,0x1e8c}, {0x0059,0x0300,0x1ef2}, {0x0059,0x0301,0x00dd},
+        {0x0059,0x0302,0x0176}, {0x0059,0x0303,0x1ef8}, {0x0059,0x0304,0x0232}, {0x0059,0x0307,0x1e8e},
+        {0x0059,0x0308,0x0178}, {0x0059,0x0309,0x1ef6}, {0x0059,0x0323,0x1ef4}, {0x005a,0x0301,0x0179},
+        {0x005a,0x0302,0x1e90}, {0x005a,0x0307,0x017b}, {0x005a,0x030c,0x017d}, {0x005a,0x0323,0x1e92},
+        {0x005a,0x0331,0x1e94}, {0x0061,0x0300,0x00e0}, {0x0061,0x0301,0x00e1}, {0x0061,0x0302,0x00e2},
+        {0x0061,0x0303,0x00e3}, {0x0061,0x0304,0x0101}, {0x0061,0x0306,0x0103}, {0x0061,0x0307,0x0227},
+        {0x0061,0x0308,0x00e4}, {0x0061,0x0309,0x1ea3}, {0x0061,0x030a,0x00e5}, {0x0061,0x030c,0x01ce},
+        {0x0061,0x030f,0x0201}, {0x0061,0x0311,0x0203}, {0x0061,0x0323,0x1ea1}, {0x0061,0x0325,0x1e01},
+        {0x0061,0x0328,0x0105}, {0x0062,0x0307,0x1e03}, {0x0062,0x0323,0x1e05}, {0x0062,0x0331,0x1e07},
+        {0x0063,0x0301,0x0107}, {0x0063,0x0302,0x0109}, {0x0063,0x0307,0x010b}, {0x0063,0x030c,0x010d},
+        {0x0063,0x0327,0x00e7}, {0x0064,0x0307,0x1e0b}, {0x0064,0x030c,0x010f}, {0x0064,0x0323,0x1e0d},
+        {0x0064,0x0327,0x1e11}, {0x0064,0x032d,0x1e13}, {0x0064,0x0331,0x1e0f}, {0x0065,0x0300,0x00e8},
+        {0x0065,0x0301,0x00e9}, {0x0065,0x0302,0x00ea}, {0x0065,0x0303,0x1ebd}, {0x0065,0x0304,0x0113},
+        {0x0065,0x0306,0x0115}, {0x0065,0x0307,0x0117}, {0x0065,0x0308,0x00eb}, {0x0065,0x0309,0x1ebb},
+        {0x0065,0x030c,0x011b}, {0x0065,0x030f,0x0205}, {0x0065,0x0311,0x0207}, {0x0065,0x0323,0x1eb9},
+        {0x0065,0x0327,0x0229}, {0x0065,0x0328,0x0119}, {0x0065,0x032d,0x1e19}, {0x0065,0x0330,0x1e1b},
+        {0x0066,0x0307,0x1e1f}, {0x0067,0x0301,0x01f5}, {0x0067,0x0302,0x011d}, {0x0067,0x0304,0x1e21},
+        {0x0067,0x0306,0x011f}, {0x0067,0x0307,0x0121}, {0x0067,0x030c,0x01e7}, {0x0067,0x0327,0x0123},
+        {0x0068,0x0302,0x0125}, {0x0068,0x0307,0x1e23}, {0x0068,0x0308,0x1e27}, {0x0068,0x030c,0x021f},
+        {0x0068,0x0323,0x1e25}, {0x0068,0x0327,0x1e29}, {0x0068,0x032e,0x1e2b}, {0x0068,0x0331,0x1e96},
+        {0x0069,0x0300,0x00ec}, {0x0069,0x0301,0x00ed}, {0x0069,0x0302,0x00ee}, {0x0069,0x0303,0x0129},
+        {0x0069,0x0304,0x012b}, {0x0069,0x0306,0x012d}, {0x0069,0x0308,0x00ef}, {0x0069,0x0309,0x1ec9},
+        {0x0069,0x030c,0x01d0}, {0x0069,0x030f,0x0209}, {0x0069,0x0311,0x020b}, {0x0069,0x0323,0x1ecb},
+        {0x0069,0x0328,0x012f}, {0x0069,0x0330,0x1e2d}, {0x006a,0x0302,0x0135}, {0x006a,0x030c,0x01f0},
+        {0x006b,0x0301,0x1e31}, {0x006b,0x030c,0x01e9}, {0x006b,0x0323,0x1e33}, {0x006b,0x0327,0x0137},
+        {0x006b,0x0331,0x1e35}, {0x006c,0x0301,0x013a}, {0x006c,0x030c,0x013e}, {0x006c,0x0323,0x1e37},
+        {0x006c,0x0327,0x013c}, {0x006c,0x032d,0x1e3d}, {0x006c,0x0331,0x1e3b}, {0x006d,0x0301,0x1e3f},
+        {0x006d,0x0307,0x1e41}, {0x006d,0x0323,0x1e43}, {0x006e,0x0300,0x01f9}, {0x006e,0x0301,0x0144},
+        {0x006e,0x0303,0x00f1}, {0x006e,0x0307,0x1e45}, {0x006e,0x030c,0x0148}, {0x006e,0x0323,0x1e47},
+        {0x006e,0x0327,0x0146}, {0x006e,0x032d,0x1e4b}, {0x006e,0x0331,0x1e49}, {0x006f,0x0300,0x00f2},
+        {0x006f,0x0301,0x00f3}, {0x006f,0x0302,0x00f4}, {0x006f,0x0303,0x00f5}, {0x006f,0x0304,0x014d},
+        {0x006f,0x0306,0x014f}, {0x006f,0x0307,0x022f}, {0x006f,0x0308,0x00f6}, {0x006f,0x0309,0x1ecf},
+        {0x006f,0x030b,0x0151}, {0x006f,0x030c,0x01d2}, {0x006f,0x030f,0x020d}, {0x006f,0x0311,0x020f},
+        {0x006f,0x031b,0x01a1}, {0x006f,0x0323,0x1ecd}, {0x006f,0x0328,0x01eb}, {0x0070,0x0301,0x1e55},
+        {0x0070,0x0307,0x1e57}, {0x0072,0x0301,0x0155}, {0x0072,0x0307,0x1e59}, {0x0072,0x030c,0x0159},
+        {0x0072,0x030f,0x0211}, {0x0072,0x0311,0x0213}, {0x0072,0x0323,0x1e5b}, {0x0072,0x0327,0x0157},
+        {0x0072,0x0331,0x1e5f}, {0x0073,0x0301,0x015b}, {0x0073,0x0302,0x015d}, {0x0073,0x0307,0x1e61},
+        {0x0073,0x030c,0x0161}, {0x0073,0x0323,0x1e63}, {0x0073,0x0326,0x0219}, {0x0073,0x0327,0x015f},
+        {0x0074,0x0307,0x1e6b}, {0x0074,0x0308,0x1e97}, {0x0074,0x030c,0x0165}, {0x0074,0x0323,0x1e6d},
+        {0x0074,0x0326,0x021b}, {0x0074,0x0327,0x0163}, {0x0074,0x032d,0x1e71}, {0x0074,0x0331,0x1e6f},
+        {0x0075,0x0300,0x00f9}, {0x0075,0x0301,0x00fa}, {0x0075,0x0302,0x00fb}, {0x0075,0x0303,0x0169},
+        {0x0075,0x0304,0x016b}, {0x0075,0x0306,0x016d}, {0x0075,0x0308,0x00fc}, {0x0075,0x0309,0x1ee7},
+        {0x0075,0x030a,0x016f}, {0x0075,0x030b,0x0171}, {0x0075,0x030c,0x01d4}, {0x0075,0x030f,0x0215},
+        {0x0075,0x0311,0x0217}, {0x0075,0x031b,0x01b0}, {0x0075,0x0323,0x1ee5}, {0x0075,0x0324,0x1e73},
+        {0x0075,0x0328,0x0173}, {0x0075,0x032d,0x1e77}, {0x0075,0x0330,0x1e75}, {0x0076,0x0303,0x1e7d},
+        {0x0076,0x0323,0x1e7f}, {0x0077,0x0300,0x1e81}, {0x0077,0x0301,0x1e83}, {0x0077,0x0302,0x0175},
+        {0x0077,0x0307,0x1e87}, {0x0077,0x0308,0x1e85}, {0x0077,0x030a,0x1e98}, {0x0077,0x0323,0x1e89},
+        {0x0078,0x0307,0x1e8b}, {0x0078,0x0308,0x1e8d}, {0x0079,0x0300,0x1ef3}, {0x0079,0x0301,0x00fd},
+        {0x0079,0x0302,0x0177}, {0x0079,0x0303,0x1ef9}, {0x0079,0x0304,0x0233}, {0x0079,0x0307,0x1e8f},
+        {0x0079,0x0308,0x00ff}, {0x0079,0x0309,0x1ef7}, {0x0079,0x030a,0x1e99}, {0x0079,0x0323,0x1ef5},
+        {0x007a,0x0301,0x017a}, {0x007a,0x0302,0x1e91}, {0x007a,0x0307,0x017c}, {0x007a,0x030c,0x017e},
+        {0x007a,0x0323,0x1e93}, {0x007a,0x0331,0x1e95}, {0x00c2,0x0300,0x1ea6}, {0x00c2,0x0301,0x1ea4},
+        {0x00c2,0x0303,0x1eaa}, {0x00c2,0x0309,0x1ea8}, {0x00c4,0x0304,0x01de}, {0x00c5,0x0301,0x01fa},
+        {0x00c6,0x0301,0x01fc}, {0x00c6,0x0304,0x01e2}, {0x00c7,0x0301,0x1e08}, {0x00ca,0x0300,0x1ec0},
+        {0x00ca,0x0301,0x1ebe}, {0x00ca,0x0303,0x1ec4}, {0x00ca,0x0309,0x1ec2}, {0x00cf,0x0301,0x1e2e},
+        {0x00d4,0x0300,0x1ed2}, {0x00d4,0x0301,0x1ed0}, {0x00d4,0x0303,0x1ed6}, {0x00d4,0x0309,0x1ed4},
+        {0x00d5,0x0301,0x1e4c}, {0x00d5,0x0304,0x022c}, {0x00d5,0x0308,0x1e4e}, {0x00d6,0x0304,0x022a},
+        {0x00d8,0x0301,0x01fe}, {0x00dc,0x0300,0x01db}, {0x00dc,0x0301,0x01d7}, {0x00dc,0x0304,0x01d5},
+        {0x00dc,0x030c,0x01d9}, {0x00e2,0x0300,0x1ea7}, {0x00e2,0x0301,0x1ea5}, {0x00e2,0x0303,0x1eab},
+        {0x00e2,0x0309,0x1ea9}, {0x00e4,0x0304,0x01df}, {0x00e5,0x0301,0x01fb}, {0x00e6,0x0301,0x01fd},
+        {0x00e6,0x0304,0x01e3}, {0x00e7,0x0301,0x1e09}, {0x00ea,0x0300,0x1ec1}, {0x00ea,0x0301,0x1ebf},
+        {0x00ea,0x0303,0x1ec5}, {0x00ea,0x0309,0x1ec3}, {0x00ef,0x0301,0x1e2f}, {0x00f4,0x0300,0x1ed3},
+        {0x00f4,0x0301,0x1ed1}, {0x00f4,0x0303,0x1ed7}, {0x00f4,0x0309,0x1ed5}, {0x00f5,0x0301,0x1e4d},
+        {0x00f5,0x0304,0x022d}, {0x00f5,0x0308,0x1e4f}, {0x00f6,0x0304,0x022b}, {0x00f8,0x0301,0x01ff},
+        {0x00fc,0x0300,0x01dc}, {0x00fc,0x0301,0x01d8}, {0x00fc,0x0304,0x01d6}, {0x00fc,0x030c,0x01da},
+        {0x0102,0x0300,0x1eb0}, {0x0102,0x0301,0x1eae}, {0x0102,0x0303,0x1eb4}, {0x0102,0x0309,0x1eb2},
+        {0x0103,0x0300,0x1eb1}, {0x0103,0x0301,0x1eaf}, {0x0103,0x0303,0x1eb5}, {0x0103,0x0309,0x1eb3},
+        {0x0112,0x0300,0x1e14}, {0x0112,0x0301,0x1e16}, {0x0113,0x0300,0x1e15}, {0x0113,0x0301,0x1e17},
+        {0x014c,0x0300,0x1e50}, {0x014c,0x0301,0x1e52}, {0x014d,0x0300,0x1e51}, {0x014d,0x0301,0x1e53},
+        {0x015a,0x0307,0x1e64}, {0x015b,0x0307,0x1e65}, {0x0160,0x0307,0x1e66}, {0x0161,0x0307,0x1e67},
+        {0x0168,0x0301,0x1e78}, {0x0169,0x0301,0x1e79}, {0x016a,0x0308,0x1e7a}, {0x016b,0x0308,0x1e7b},
+        {0x017f,0x0307,0x1e9b}, {0x01a0,0x0300,0x1edc}, {0x01a0,0x0301,0x1eda}, {0x01a0,0x0303,0x1ee0},
+        {0x01a0,0x0309,0x1ede}, {0x01a0,0x0323,0x1ee2}, {0x01a1,0x0300,0x1edd}, {0x01a1,0x0301,0x1edb},
+        {0x01a1,0x0303,0x1ee1}, {0x01a1,0x0309,0x1edf}, {0x01a1,0x0323,0x1ee3}, {0x01af,0x0300,0x1eea},
+        {0x01af,0x0301,0x1ee8}, {0x01af,0x0303,0x1eee}, {0x01af,0x0309,0x1eec}, {0x01af,0x0323,0x1ef0},
+        {0x01b0,0x0300,0x1eeb}, {0x01b0,0x0301,0x1ee9}, {0x01b0,0x0303,0x1eef}, {0x01b0,0x0309,0x1eed},
+        {0x01b0,0x0323,0x1ef1}, {0x01b7,0x030c,0x01ee}, {0x01ea,0x0304,0x01ec}, {0x01eb,0x0304,0x01ed},
+        {0x0226,0x0304,0x01e0}, {0x0227,0x0304,0x01e1}, {0x0228,0x0306,0x1e1c}, {0x0229,0x0306,0x1e1d},
+        {0x022e,0x0304,0x0230}, {0x022f,0x0304,0x0231}, {0x0292,0x030c,0x01ef}, {0x1e36,0x0304,0x1e38},
+        {0x1e37,0x0304,0x1e39}, {0x1e5a,0x0304,0x1e5c}, {0x1e5b,0x0304,0x1e5d}, {0x1e62,0x0307,0x1e68},
+        {0x1e63,0x0307,0x1e69}, {0x1ea0,0x0302,0x1eac}, {0x1ea0,0x0306,0x1eb6}, {0x1ea1,0x0302,0x1ead},
+        {0x1ea1,0x0306,0x1eb7}, {0x1eb8,0x0302,0x1ec6}, {0x1eb9,0x0302,0x1ec7}, {0x1ecc,0x0302,0x1ed8},
+        {0x1ecd,0x0302,0x1ed9},
+    };
+    if (mark < 0x300 || mark > 0x36f) return 0;
+    size_t lo = 0, hi = sizeof pairs / sizeof *pairs;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        uint32_t a = pairs[mid].base, b = pairs[mid].mark;
+        if (base == a && mark == b) return pairs[mid].result;
+        if (base < a || (base == a && mark < b)) hi = mid;
+        else lo = mid + 1;
+    }
+    return 0;
+}
+
+ClackString clack_str_nfc(ClackString s) {
+    ClackString out = str_buffer(s.len);
+    for (size_t i = 0; i < s.len;) {
+        uint32_t cp;
+        size_t w = utf8_read(s.data + i, s.len - i, &cp);
+        if (!w) { clack_str_push_char(&out, s.data[i++]); continue; }
+        i += w;
+        while (i < s.len) {
+            uint32_t mark;
+            w = utf8_read(s.data + i, s.len - i, &mark);
+            uint32_t combined = w ? latin_compose(cp, mark) : 0;
+            if (!combined) break;
+            cp = combined;
+            i += w;
+        }
+        utf8_push(&out, cp);
+    }
+    return out;
+}
+
+/* Raw containers shallow-copy their values. String keys are owned copies. */
+ClackVec clack_vec_with_cap(size_t elem_size, size_t cap) {
+    REQUIRE(elem_size != 0, "zero-sized vector element");
+    ClackVec v = {NULL, 0, cap, elem_size};
+    if (cap) v.data = clack_alloc(size_mul(elem_size, cap));
+    return v;
+}
+
+ClackVec clack_vec_new(size_t elem_size) { return clack_vec_with_cap(elem_size, 0); }
+
+void clack_vec_reserve(ClackVec *v, size_t additional) {
+    REQUIRE(v->elem_size, "uninitialized vector");
+    v->data = grow_array(v->data, &v->cap, size_add(v->len, additional), v->elem_size);
+}
+
+void clack_vec_push_raw(ClackVec *v, const void *elem) {
+    REQUIRE(v->elem_size && elem, "invalid vector push");
+    if (v->len == v->cap) {
+        size_t cap = growth(v->cap, size_add(v->len, 1));
+        uint8_t *data = clack_alloc(size_mul(cap, v->elem_size));
+        if (v->len) memcpy(data, v->data, v->len * v->elem_size);
+        memcpy(data + v->len * v->elem_size, elem, v->elem_size);
+        free(v->data);
+        v->data = data;
+        v->cap = cap;
+    } else {
+        memmove(v->data + v->len * v->elem_size, elem, v->elem_size);
+    }
+    ++v->len;
+}
+
+bool clack_vec_pop_raw(ClackVec *v, void *out) {
+    if (!v->len) return false;
+    --v->len;
+    if (out) memmove(out, v->data + v->len * v->elem_size, v->elem_size);
+    return true;
+}
+
+void *clack_vec_get_raw(ClackVec *v, size_t idx, const char *file, int line) {
+    return v->data + clack_bounds_check(idx, v->len, file, line) * v->elem_size;
+}
+
+void clack_vec_set_raw(ClackVec *v, size_t idx, const void *elem, const char *file, int line) {
+    memmove(clack_vec_get_raw(v, idx, file, line), elem, v->elem_size);
+}
+
+void clack_vec_clear(ClackVec *v) { v->len = 0; }
+
+void clack_vec_drop(ClackVec *v) {
+    if (!v) return;
+    free(v->data);
+    v->data = NULL;
+    v->len = v->cap = 0;
+}
+
+ClackVec clack_vec_clone_raw(ClackVec v) {
+    ClackVec r = clack_vec_with_cap(v.elem_size, v.len);
+    if (v.len) memcpy(r.data, v.data, v.len * v.elem_size);
+    r.len = v.len;
+    return r;
+}
+
+static void push_string(ClackVec *v, ClackString s) { clack_vec_push_raw(v, &s); }
+
+static void drop_strings(ClackVec *v) {
+    for (size_t i = 0; i < v->len; ++i) clack_str_drop(&((ClackString *)v->data)[i]);
+    clack_vec_drop(v);
+}
+
+ClackVec clack_str_split(ClackString s, ClackString delim) {
+    ClackVec v = clack_vec_new(sizeof(ClackString));
+    size_t i = 0;
+    if (!delim.len) {
+        while (i < s.len) {
+            uint32_t cp;
+            size_t n = utf8_read(s.data + i, s.len - i, &cp);
+            if (!n) n = 1;
+            push_string(&v, clack_str_slice(s, i, i + n));
+            i += n;
+        }
+        return v;
+    }
+    size_t j;
+    while ((j = find_from(s, delim, i)) != SIZE_MAX) {
+        push_string(&v, clack_str_slice(s, i, j));
+        i = j + delim.len;
+    }
+    push_string(&v, clack_str_slice(s, i, s.len));
+    return v;
+}
+
+ClackVec clack_str_lines(ClackString s) {
+    ClackVec v = clack_vec_new(sizeof(ClackString));
+    size_t start = 0;
+    for (size_t i = 0; i < s.len; ++i) {
+        if (s.data[i] != '\n') continue;
+        size_t end = i > start && s.data[i - 1] == '\r' ? i - 1 : i;
+        push_string(&v, clack_str_slice(s, start, end));
+        start = i + 1;
+    }
+    if (start < s.len) push_string(&v, clack_str_slice(s, start, s.len));
+    return v;
+}
+
+ClackString clack_str_join(ClackVec parts, ClackString sep) {
+    REQUIRE(!parts.len || parts.elem_size == sizeof(ClackString), "expected vector of strings");
+    ClackString out = clack_str_new();
+    for (size_t i = 0; i < parts.len; ++i) {
+        if (i) clack_str_push_str(&out, sep);
+        clack_str_push_str(&out, ((ClackString *)parts.data)[i]);
+    }
+    return out;
+}
+
+ClackMap clack_map_new(size_t val_size) {
+    ClackMap m = {NULL, 0, 0, val_size};
+    return m;
+}
+
+static size_t map_index(const ClackMap *m, ClackString key) {
+    for (size_t i = 0; i < m->len; ++i)
+        if (clack_str_eq(key, m->entries[i].key)) return i;
+    return m->len;
+}
+
+void clack_map_set_raw(ClackMap *m, ClackString key, const void *val) {
+    size_t i = map_index(m, key);
+    if (i < m->len) {
+        if (m->val_size) memmove(m->entries[i].val, val, m->val_size);
+        return;
+    }
+    ClackMapEntry e = {clack_str_clone(key), clack_alloc(m->val_size)};
+    if (m->val_size) memcpy(e.val, val, m->val_size);
+    m->entries = grow_array(m->entries, &m->cap, size_add(i, 1), sizeof e);
+    m->entries[m->len++] = e;
+}
+
+void *clack_map_get_raw(ClackMap *m, ClackString key) {
+    size_t i = map_index(m, key);
+    return i == m->len ? NULL : m->entries[i].val;
+}
+
+bool clack_map_contains(ClackMap *m, ClackString key) { return map_index(m, key) < m->len; }
+
+static void map_entry_drop(ClackMapEntry *e) {
+    clack_str_drop(&e->key);
+    free(e->val);
+}
+
+bool clack_map_remove(ClackMap *m, ClackString key) {
+    size_t i = map_index(m, key);
+    if (i == m->len) return false;
+    map_entry_drop(&m->entries[i]);
+    --m->len;
+    memmove(m->entries + i, m->entries + i + 1, (m->len - i) * sizeof *m->entries);
+    return true;
+}
+
+ClackVec clack_map_keys(ClackMap *m) {
+    ClackVec v = clack_vec_with_cap(sizeof(ClackString), m->len);
+    for (size_t i = 0; i < m->len; ++i) push_string(&v, clack_str_clone(m->entries[i].key));
+    return v;
+}
+
+void clack_map_drop(ClackMap *m) {
+    if (!m) return;
+    for (size_t i = 0; i < m->len; ++i) map_entry_drop(&m->entries[i]);
+    free(m->entries);
+    m->entries = NULL;
+    m->len = m->cap = 0;
+}
+
+/* JSON nodes own their children. Keys and string arguments are borrowed and
+ * cloned; insertion transfers ownership of the child node. */
+#define JSON_MAX_DEPTH 256u
+static const char hex_digits[] = "0123456789abcdef";
+static int hex_digit(char c) {
+    if (digit(c)) return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static ClackJson *json_new(ClackJsonKind kind) {
+    ClackJson *v = clack_calloc(1, sizeof *v);
+    v->kind = kind;
+    return v;
+}
+
+ClackJson *clack_json_null(void) { return json_new(CLACK_JSON_NULL); }
+ClackJson *clack_json_array(void) { return json_new(CLACK_JSON_ARRAY); }
+ClackJson *clack_json_object(void) { return json_new(CLACK_JSON_OBJECT); }
+
+ClackJson *clack_json_bool(bool b) {
+    ClackJson *v = json_new(CLACK_JSON_BOOL);
+    v->u.b = b;
+    return v;
+}
+
+ClackJson *clack_json_int(int64_t i) {
+    ClackJson *v = json_new(CLACK_JSON_INT);
+    v->u.i = i;
+    return v;
+}
+
+ClackJson *clack_json_float(double f) {
+    ClackJson *v = json_new(CLACK_JSON_FLOAT);
+    v->u.f = f;
+    return v;
+}
+
+ClackJson *clack_json_str(ClackString s) {
+    ClackJson *v = json_new(CLACK_JSON_STR);
+    v->u.s = clack_str_clone(s);
+    return v;
+}
+
+void clack_json_array_push(ClackJson *arr, ClackJson *item) {
+    REQUIRE(arr && arr->kind == CLACK_JSON_ARRAY && arr != item, "invalid JSON array insertion");
+    arr->u.arr.items = grow_array(arr->u.arr.items, &arr->u.arr.cap,
+                                  size_add(arr->u.arr.len, 1), sizeof(ClackJson *));
+    arr->u.arr.items[arr->u.arr.len++] = item ? item : clack_json_null();
+}
+
+static ClackJsonPair *json_pair(const ClackJson *obj, ClackString key) {
+    if (!obj || obj->kind != CLACK_JSON_OBJECT) return NULL;
+    for (size_t i = 0; i < obj->u.obj.len; ++i) {
+        ClackJsonPair *p = obj->u.obj.pairs + i;
+        if (clack_str_eq(key, p->key)) return p;
+    }
+    return NULL;
+}
+
+void clack_json_object_set(ClackJson *obj, ClackString key, ClackJson *val) {
+    REQUIRE(obj && obj->kind == CLACK_JSON_OBJECT && obj != val, "invalid JSON object insertion");
+    ClackJsonPair *p = json_pair(obj, key);
+    if (p) {
+        if (p->val == val) return;
+        clack_json_free(p->val);
+    } else {
+        obj->u.obj.pairs = grow_array(obj->u.obj.pairs, &obj->u.obj.cap,
+                                      size_add(obj->u.obj.len, 1), sizeof *p);
+        p = obj->u.obj.pairs + obj->u.obj.len++;
+        p->key = clack_str_clone(key);
+    }
+    p->val = val ? val : clack_json_null();
+}
+
+ClackJson *clack_json_object_get(ClackJson *obj, ClackString key) {
+    ClackJsonPair *p = json_pair(obj, key);
+    return p ? p->val : NULL;
+}
+
+bool clack_json_object_has(ClackJson *obj, ClackString key) { return json_pair(obj, key) != NULL; }
+
+bool clack_json_object_remove(ClackJson *obj, ClackString key) {
+    ClackJsonPair *p = json_pair(obj, key);
+    if (!p) return false;
+    clack_str_drop(&p->key);
+    clack_json_free(p->val);
+    size_t remaining = --obj->u.obj.len - (size_t)(p - obj->u.obj.pairs);
+    memmove(p, p + 1, remaining * sizeof *p);
+    return true;
+}
+
+size_t clack_json_len(ClackJson *v) {
+    if (!v) return 0;
+    switch (v->kind) {
+    case CLACK_JSON_ARRAY: return v->u.arr.len;
+    case CLACK_JSON_OBJECT: return v->u.obj.len;
+    case CLACK_JSON_STR: return v->u.s.len;
+    default: return 0;
+    }
+}
+
+ClackJson *clack_json_array_get(ClackJson *arr, size_t idx) {
+    if (!arr || arr->kind != CLACK_JSON_ARRAY || idx >= arr->u.arr.len) return NULL;
+    return arr->u.arr.items[idx];
+}
+
+/* Free iteratively, including trees constructed outside the bounded parser. */
+void clack_json_free(ClackJson *v) {
+    ClackVec stack = clack_vec_new(sizeof v);
+    while (v) {
+        if (v->kind == CLACK_JSON_STR) clack_str_drop(&v->u.s);
+        else if (v->kind == CLACK_JSON_ARRAY) {
+            for (size_t i = 0; i < v->u.arr.len; ++i)
+                clack_vec_push_raw(&stack, &v->u.arr.items[i]);
+            free(v->u.arr.items);
+        } else if (v->kind == CLACK_JSON_OBJECT) {
+            for (size_t i = 0; i < v->u.obj.len; ++i) {
+                ClackJsonPair *p = &v->u.obj.pairs[i];
+                clack_str_drop(&p->key);
+                clack_vec_push_raw(&stack, &p->val);
+            }
+            free(v->u.obj.pairs);
+        }
+        free(v);
+        if (!clack_vec_pop_raw(&stack, &v)) break;
+    }
+    clack_vec_drop(&stack);
+}
+
+static ClackJson *json_clone_node(const ClackJson *v, unsigned depth) {
+    if (!v) return NULL;
+    REQUIRE(depth <= JSON_MAX_DEPTH, "JSON nesting too deep");
+    ClackJson *r;
+    switch (v->kind) {
+    case CLACK_JSON_NULL: return clack_json_null();
+    case CLACK_JSON_BOOL: return clack_json_bool(v->u.b);
+    case CLACK_JSON_INT: return clack_json_int(v->u.i);
+    case CLACK_JSON_FLOAT: return clack_json_float(v->u.f);
+    case CLACK_JSON_STR: return clack_json_str(v->u.s);
+    case CLACK_JSON_ARRAY:
+        r = clack_json_array();
+        for (size_t i = 0; i < v->u.arr.len; ++i)
+            clack_json_array_push(r, json_clone_node(v->u.arr.items[i], depth + 1));
+        return r;
+    case CLACK_JSON_OBJECT:
+        r = clack_json_object();
+        for (size_t i = 0; i < v->u.obj.len; ++i) {
+            const ClackJsonPair *p = v->u.obj.pairs + i;
+            clack_json_object_set(r, p->key, json_clone_node(p->val, depth + 1));
+        }
+        return r;
+    }
+    return NULL;
+}
+
+ClackJson *clack_json_clone(const ClackJson *v) { return json_clone_node(v, 0); }
+
+static bool json_nodes_equal(const ClackJson *a, const ClackJson *b, unsigned depth) {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    REQUIRE(depth <= JSON_MAX_DEPTH, "JSON nesting too deep");
+    if (a->kind != b->kind) {
+        if (a->kind == CLACK_JSON_FLOAT) { const ClackJson *t = a; a = b; b = t; }
+        if (a->kind != CLACK_JSON_INT || b->kind != CLACK_JSON_FLOAT) return false;
+        double f = b->u.f;
+        const double limit = 9223372036854775808.0;
+        return f >= -limit && f < limit && (int64_t)f == a->u.i && f == (double)a->u.i;
+    }
+    switch (a->kind) {
+    case CLACK_JSON_NULL: return true;
+    case CLACK_JSON_BOOL: return a->u.b == b->u.b;
+    case CLACK_JSON_INT: return a->u.i == b->u.i;
+    case CLACK_JSON_FLOAT: return a->u.f == b->u.f;
+    case CLACK_JSON_STR: return clack_str_eq(a->u.s, b->u.s);
+    case CLACK_JSON_ARRAY:
+        if (a->u.arr.len != b->u.arr.len) return false;
+        for (size_t i = 0; i < a->u.arr.len; ++i)
+            if (!json_nodes_equal(a->u.arr.items[i], b->u.arr.items[i], depth + 1)) return false;
+        return true;
+    case CLACK_JSON_OBJECT:
+        if (a->u.obj.len != b->u.obj.len) return false;
+        for (size_t i = 0; i < a->u.obj.len; ++i) {
+            ClackJsonPair *p = a->u.obj.pairs + i, *q = json_pair(b, p->key);
+            if (!q || !json_nodes_equal(p->val, q->val, depth + 1)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool clack_json_eq(const ClackJson *a, const ClackJson *b) { return json_nodes_equal(a, b, 0); }
+
+/* RFC 8259 recursive descent, bounded to keep the C stack small. */
+typedef struct {
+    const char *s;
+    size_t n, pos;
+    const char *error;
+} JsonParser;
+
+static ClackJson *json_error(JsonParser *p, const char *msg) {
+    p->error = msg;
+    return NULL;
+}
+
+static char json_peek(const JsonParser *p) { return p->pos < p->n ? p->s[p->pos] : 0; }
+static bool json_take(JsonParser *p, char c) {
+    if (json_peek(p) != c) return false;
+    ++p->pos;
+    return true;
+}
+
+static void json_ws(JsonParser *p) {
+    while (p->pos < p->n) {
+        char c = p->s[p->pos];
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') break;
+        ++p->pos;
+    }
+}
+
+static int json_hex4(JsonParser *p) {
+    int value = 0;
+    for (int i = 0; i < 4; ++i) {
+        int d = hex_digit(json_peek(p));
+        if (d < 0) return -1;
+        ++p->pos;
+        value = 16 * value + d;
+    }
+    return value;
+}
+
+static bool json_string(JsonParser *p, ClackString *out) {
+    if (!json_take(p, '"')) { json_error(p, "expected quoted string"); return false; }
+    ClackString s = clack_str_new();
+    const char *error = "unterminated string";
+    while (p->pos < p->n) {
+        if (json_take(p, '"')) { *out = s; return true; }
+        if (!json_take(p, '\\')) {
+            if ((unsigned char)json_peek(p) < 32) { error = "unescaped control character"; break; }
+            uint32_t cp;
+            size_t n = utf8_read(p->s + p->pos, p->n - p->pos, &cp);
+            if (!n) { error = "invalid UTF-8 in string"; break; }
+            clack_str_push_len(&s, p->s + p->pos, n);
+            p->pos += n;
+            continue;
+        }
+        if (p->pos == p->n) { error = "incomplete escape"; break; }
+        char c = p->s[p->pos++];
+        switch (c) {
+        case '"': case '\\': case '/': clack_str_push_char(&s, c); break;
+        case 'b': clack_str_push_char(&s, '\b'); break;
+        case 'f': clack_str_push_char(&s, '\f'); break;
+        case 'n': clack_str_push_char(&s, '\n'); break;
+        case 'r': clack_str_push_char(&s, '\r'); break;
+        case 't': clack_str_push_char(&s, '\t'); break;
+        case 'u': {
+            int cp = json_hex4(p);
+            if (cp < 0) { error = "invalid Unicode escape"; goto fail; }
+            if (cp >= 0xd800 && cp <= 0xdbff) {
+                int low = json_take(p, '\\') && json_take(p, 'u') ? json_hex4(p) : -1;
+                if (low < 0xdc00 || low > 0xdfff) { error = "expected low surrogate"; goto fail; }
+                cp = 0x10000 + (cp - 0xd800) * 1024 + low - 0xdc00;
+            } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+                error = "unexpected low surrogate";
+                goto fail;
+            }
+            utf8_push(&s, (uint32_t)cp);
+            break;
+        }
+        default: error = "invalid string escape"; goto fail;
+        }
+    }
+fail:
+    clack_str_drop(&s);
+    json_error(p, error);
+    return false;
+}
+
+static ClackJson *json_number(JsonParser *p) {
+    size_t start = p->pos;
+    bool integer = true;
+    json_take(p, '-');
+    if (json_take(p, '0')) {
+        if (digit(json_peek(p))) return json_error(p, "leading zero in number");
+    } else {
+        if (!digit(json_peek(p))) return json_error(p, "expected digit");
+        while (digit(json_peek(p))) ++p->pos;
+    }
+    if (json_take(p, '.')) {
+        integer = false;
+        if (!digit(json_peek(p))) return json_error(p, "expected fractional digits");
+        while (digit(json_peek(p))) ++p->pos;
+    }
+    if (json_take(p, 'e') || json_take(p, 'E')) {
+        integer = false;
+        if (!json_take(p, '-')) json_take(p, '+');
+        if (!digit(json_peek(p))) return json_error(p, "expected exponent digits");
+        while (digit(json_peek(p))) ++p->pos;
+    }
+    ClackString token = clack_str_from_len(p->s + start, p->pos - start);
+    int64_t i;
+    double f;
+    ClackJson *v;
+    if (integer && clack_str_parse_i64(token, &i)) v = clack_json_int(i);
+    else if (clack_str_parse_f64(token, &f)) v = clack_json_float(f);
+    else v = json_error(p, "number outside representable range");
+    clack_str_drop(&token);
+    return v;
+}
+
+static ClackJson *json_value(JsonParser *p, unsigned depth) {
+    json_ws(p);
+    char c = json_peek(p);
+    if (c == '"') {
+        ClackString s;
+        if (!json_string(p, &s)) return NULL;
+        ClackJson *v = json_new(CLACK_JSON_STR);
+        v->u.s = s;
+        return v;
+    }
+    if (c == '-' || digit(c)) return json_number(p);
+    if (c == 'n' || c == 't' || c == 'f') {
+        const char *word = c == 'n' ? "null" : c == 't' ? "true" : "false";
+        size_t n = strlen(word);
+        if (p->n - p->pos < n || memcmp(p->s + p->pos, word, n)) return json_error(p, "invalid literal");
+        p->pos += n;
+        return c == 'n' ? clack_json_null() : clack_json_bool(c == 't');
+    }
+    if (c != '[' && c != '{') return json_error(p, "expected JSON value");
+    if (depth >= JSON_MAX_DEPTH) return json_error(p, "nesting limit exceeded");
+    ++p->pos;
+    bool object = c == '{';
+    char close = object ? '}' : ']';
+    ClackJson *v = object ? clack_json_object() : clack_json_array();
+    json_ws(p);
+    if (json_take(p, close)) return v;
+    for (;;) {
+        ClackString key = {0};
+        if (object) {
+            if (!json_string(p, &key)) break;
+            json_ws(p);
+            if (!json_take(p, ':')) {
+                clack_str_drop(&key);
+                json_error(p, "expected ':' after object key");
+                break;
+            }
+        }
+        ClackJson *item = json_value(p, depth + 1);
+        if (!item) { clack_str_drop(&key); break; }
+        if (object) {
+            clack_json_object_set(v, key, item);
+            clack_str_drop(&key);
+        } else clack_json_array_push(v, item);
+        json_ws(p);
+        if (json_take(p, close)) return v;
+        if (!json_take(p, ',')) { json_error(p, "expected comma or closing delimiter"); break; }
+        json_ws(p);
+        if (json_peek(p) == close) { json_error(p, "trailing comma"); break; }
+    }
+    clack_json_free(v);
+    return NULL;
+}
+
+ClackJson *clack_json_parse(ClackString input, ClackString *err_out) {
+    JsonParser p = {input.data, input.len, 0, NULL};
+    ClackJson *v = json_value(&p, 0);
+    if (v) {
+        json_ws(&p);
+        if (p.pos != p.n) {
+            clack_json_free(v);
+            v = json_error(&p, "trailing data");
+        }
+    }
+    if (!v && err_out) *err_out = clack_str_fmt("JSON error at byte %zu: %s", p.pos, p.error);
+    return v;
+}
+
+/* RFC 8785 orders unescaped keys by UTF-16 code units. In scalar order
+ * this moves all supplementary characters just before U+E000. */
+static uint32_t key_rank(ClackString key, size_t *i) {
+    uint32_t cp;
+    size_t n = utf8_read(key.data + *i, key.len - *i, &cp);
+    if (!n) return 0x110000u + (unsigned char)key.data[(*i)++];
+    *i += n;
+    if (cp >= 0x10000) return cp - 0x2800;
+    return cp >= 0xe000 ? cp + 0x100000 : cp;
+}
+
+static int json_key_compare(const void *pa, const void *pb) {
+    ClackString a = (*(const ClackJsonPair *const *)pa)->key;
+    ClackString b = (*(const ClackJsonPair *const *)pb)->key;
+    size_t i = 0, j = 0;
+    while (i < a.len && j < b.len) {
+        uint32_t x = key_rank(a, &i), y = key_rank(b, &j);
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return (i < a.len) - (j < b.len);
+}
+
+static void json_quote(ClackString *out, ClackString s) {
+    clack_str_push_char(out, '"');
+    for (size_t i = 0; i < s.len; ++i) {
+        unsigned c = (unsigned char)s.data[i];
+        switch (c) {
+        case '"': clack_str_push_cstr(out, "\\\""); break;
+        case '\\': clack_str_push_cstr(out, "\\\\"); break;
+        case '\b': clack_str_push_cstr(out, "\\b"); break;
+        case '\f': clack_str_push_cstr(out, "\\f"); break;
+        case '\n': clack_str_push_cstr(out, "\\n"); break;
+        case '\r': clack_str_push_cstr(out, "\\r"); break;
+        case '\t': clack_str_push_cstr(out, "\\t"); break;
+        default:
+            if (c < 32) {
+                clack_str_push_cstr(out, "\\u00");
+                clack_str_push_char(out, hex_digits[c >> 4]);
+                clack_str_push_char(out, hex_digits[c & 15]);
+            } else clack_str_push_char(out, (char)c);
+        }
+    }
+    clack_str_push_char(out, '"');
+}
+
+typedef enum { JSON_COMPACT, JSON_PRETTY, JSON_CANONICAL } JsonStyle;
+
+static void json_indent(ClackString *out, unsigned depth) {
+    clack_str_push_char(out, '\n');
+    for (unsigned i = 0; i < depth; ++i) clack_str_push_cstr(out, "  ");
+}
+
+static void json_write(ClackString *out, const ClackJson *v, JsonStyle style, unsigned depth) {
+    REQUIRE(depth <= JSON_MAX_DEPTH, "JSON nesting too deep");
+    if (!v || v->kind == CLACK_JSON_NULL) { clack_str_push_cstr(out, "null"); return; }
+    if (v->kind == CLACK_JSON_BOOL) { clack_str_push_cstr(out, v->u.b ? "true" : "false"); return; }
+    if (v->kind == CLACK_JSON_STR) { json_quote(out, v->u.s); return; }
+    if (v->kind == CLACK_JSON_INT || v->kind == CLACK_JSON_FLOAT) {
+        if (v->kind == CLACK_JSON_FLOAT && !isfinite(v->u.f)) {
+            REQUIRE(style != JSON_CANONICAL, "non-finite number in canonical JSON");
+            clack_str_push_cstr(out, "null");
+            return;
+        }
+        ClackString n = v->kind == CLACK_JSON_INT ? clack_str_from_i64(v->u.i) : clack_str_from_f64(v->u.f);
+        clack_str_push_str(out, n);
+        clack_str_drop(&n);
+        return;
+    }
+    bool object = v->kind == CLACK_JSON_OBJECT;
+    size_t len = object ? v->u.obj.len : v->u.arr.len;
+    const ClackJsonPair **order = NULL;
+    if (object && style == JSON_CANONICAL && len > 1) {
+        order = clack_alloc(size_mul(len, sizeof *order));
+        for (size_t i = 0; i < len; ++i) order[i] = v->u.obj.pairs + i;
+        qsort(order, len, sizeof *order, json_key_compare);
+    }
+    clack_str_push_char(out, object ? '{' : '[');
+    for (size_t i = 0; i < len; ++i) {
+        if (i) clack_str_push_char(out, ',');
+        if (style == JSON_PRETTY) json_indent(out, depth + 1);
+        const ClackJson *child;
+        if (object) {
+            const ClackJsonPair *p = order ? order[i] : v->u.obj.pairs + i;
+            json_quote(out, p->key);
+            clack_str_push_cstr(out, style == JSON_PRETTY ? ": " : ":");
+            child = p->val;
+        } else child = v->u.arr.items[i];
+        json_write(out, child, style, depth + 1);
+    }
+    if (len && style == JSON_PRETTY) json_indent(out, depth);
+    clack_str_push_char(out, object ? '}' : ']');
+    free(order);
+}
+
+static ClackString json_output(const ClackJson *v, JsonStyle style) {
+    ClackString out = clack_str_new();
+    json_write(&out, v, style, 0);
+    return out;
+}
+
+ClackString clack_json_stringify(const ClackJson *v) { return json_output(v, JSON_COMPACT); }
+ClackString clack_json_stringify_pretty(const ClackJson *v) { return json_output(v, JSON_PRETTY); }
+ClackString clack_json_stringify_canonical(const ClackJson *v) { return json_output(v, JSON_CANONICAL); }
+
+/* FIPS 180-4, sections 4.1.2, 4.2.2 and 6.2. */
+static uint32_t rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
+
+static void sha256_block(ClackSha256Ctx *ctx, const uint8_t *block) {
+    static const uint32_t k[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+    };
+    uint32_t w[64];
+    for (unsigned i = 0; i < 16; ++i) {
+        const uint8_t *p = block + i * 4;
+        w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+    }
+    for (unsigned i = 16; i < 64; ++i) {
+        uint32_t x = w[i - 15], y = w[i - 2];
+        uint32_t s0 = rotr32(x, 7) ^ rotr32(x, 18) ^ (x >> 3);
+        uint32_t s1 = rotr32(y, 17) ^ rotr32(y, 19) ^ (y >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t *state = ctx->state;
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+    for (unsigned i = 0; i < 64; ++i) {
+        uint32_t s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        uint32_t t1 = h + s1 + ((e & f) ^ (~e & g)) + k[i] + w[i];
+        uint32_t s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        uint32_t t2 = s0 + ((a & b) ^ (a & c) ^ (b & c));
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+void clack_sha256_init(ClackSha256Ctx *ctx) {
+    static const uint32_t iv[8] = {
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+    };
+    memcpy(ctx->state, iv, sizeof iv);
+    ctx->bitlen = ctx->buflen = 0;
+}
+
+void clack_sha256_update(ClackSha256Ctx *ctx, const uint8_t *data, size_t len) {
+    REQUIRE(len <= (UINT64_MAX - ctx->bitlen) / 8, "SHA-256 message too long");
+    ctx->bitlen += (uint64_t)len * 8;
+    while (len) {
+        if (!ctx->buflen && len >= 64) {
+            sha256_block(ctx, data);
+            data += 64;
+            len -= 64;
+        } else {
+            size_t n = 64 - ctx->buflen;
+            if (n > len) n = len;
+            memcpy(ctx->buf + ctx->buflen, data, n);
+            ctx->buflen += n;
+            data += n;
+            len -= n;
+            if (ctx->buflen == 64) {
+                sha256_block(ctx, ctx->buf);
+                ctx->buflen = 0;
+            }
+        }
+    }
+}
+
+void clack_sha256_final(ClackSha256Ctx *ctx, uint8_t out[32]) {
+    size_t n = ctx->buflen;
+    ctx->buf[n++] = 0x80;
+    if (n > 56) {
+        memset(ctx->buf + n, 0, 64 - n);
+        sha256_block(ctx, ctx->buf);
+        n = 0;
+    }
+    memset(ctx->buf + n, 0, 56 - n);
+    for (unsigned i = 0; i < 8; ++i) ctx->buf[63 - i] = (uint8_t)(ctx->bitlen >> (8 * i));
+    sha256_block(ctx, ctx->buf);
+    for (unsigned i = 0; i < 32; ++i) out[i] = (uint8_t)(ctx->state[i / 4] >> (24 - 8 * (i % 4)));
+}
+
+static ClackString sha256_digest(ClackSha256Ctx *ctx) {
+    uint8_t hash[32];
+    clack_sha256_final(ctx, hash);
+    return clack_hex_encode(hash, sizeof hash);
+}
+
+ClackString clack_sha256_hex(const uint8_t *data, size_t len) {
+    ClackSha256Ctx ctx;
+    clack_sha256_init(&ctx);
+    clack_sha256_update(&ctx, data, len);
+    return sha256_digest(&ctx);
+}
+
+ClackString clack_sha256_str(ClackString s) { return clack_sha256_hex((const uint8_t *)s.data, s.len); }
+
+/* Hex and RFC 4648 base64. Reject stray padding and nonzero unused bits. */
+ClackString clack_hex_encode(const uint8_t *data, size_t len) {
+    ClackString out = str_buffer(size_mul(len, 2));
+    for (size_t i = 0; i < len; ++i) {
+        out.data[out.len++] = hex_digits[data[i] >> 4];
+        out.data[out.len++] = hex_digits[data[i] & 15];
+    }
+    out.data[out.len] = 0;
+    return out;
+}
+
+ClackVec clack_hex_decode(ClackString s, bool *ok_out) {
+    if (ok_out) *ok_out = false;
+    if (s.len % 2) return clack_vec_new(1);
+    ClackVec out = clack_vec_with_cap(1, s.len / 2);
+    for (size_t i = 0; i < out.cap * 2; i += 2) {
+        int a = hex_digit(s.data[i]), b = hex_digit(s.data[i + 1]);
+        if (a < 0 || b < 0) { clack_vec_drop(&out); return out; }
+        out.data[out.len++] = (uint8_t)(16 * a + b);
+    }
+    if (ok_out) *ok_out = true;
+    return out;
+}
+
+static const char b64_digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+ClackString clack_base64_encode(const uint8_t *data, size_t len) {
+    ClackString out = str_buffer(size_mul(size_add(len, 2) / 3, 4));
+    for (size_t i = 0; i < len; i += 3) {
+        size_t n = len - i;
+        uint32_t x = (uint32_t)data[i] << 16;
+        if (n > 1) x |= (uint32_t)data[i + 1] << 8;
+        if (n > 2) x |= data[i + 2];
+        out.data[out.len++] = b64_digits[x >> 18];
+        out.data[out.len++] = b64_digits[(x >> 12) & 63];
+        out.data[out.len++] = n > 1 ? b64_digits[(x >> 6) & 63] : '=';
+        out.data[out.len++] = n > 2 ? b64_digits[x & 63] : '=';
+    }
+    out.data[out.len] = 0;
+    return out;
+}
+
+ClackVec clack_base64_decode(ClackString s, bool *ok_out) {
+    if (ok_out) *ok_out = false;
+    if (s.len % 4) return clack_vec_new(1);
+    ClackVec out = clack_vec_with_cap(1, s.len / 4 * 3);
+    if (!out.cap) {
+        if (ok_out) *ok_out = true;
+        return out;
+    }
+    size_t n = s.len;
+    if (n && s.data[n - 1] == '=') --n;
+    if (n && s.data[n - 1] == '=') --n;
+    unsigned bits = 0;
+    uint32_t x = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const char *p = memchr(b64_digits, s.data[i], 64);
+        if (!p) { clack_vec_drop(&out); return out; }
+        x = (x << 6) | (uint32_t)(p - b64_digits);
+        bits += 6;
+        if (bits >= 8) { bits -= 8; out.data[out.len++] = (uint8_t)(x >> bits); }
+    }
+    if (x & ((1u << bits) - 1)) clack_vec_drop(&out);
+    else if (ok_out) *ok_out = true;
+    return out;
+}
+
+/* OS interfaces reject embedded NULs. A zero-initialized empty string is
+ * accepted as an empty optional argument. */
+static bool os_string(ClackString s) { return !s.len || (s.data && !memchr(s.data, 0, s.len)); }
+static const char *c_str(ClackString s) { return s.len && s.data ? s.data : ""; }
+static bool path_ok(ClackString p) {
+    if (p.len && os_string(p)) return true;
+    errno = EINVAL;
+    return false;
+}
+
+static bool fs_error(ClackString *err_out, const char *what, ClackString path) {
+    int code = errno;
+    if (err_out) *err_out = clack_str_fmt("%s '%s': %s", what, c_str(path), strerror(code));
+    errno = code;
+    return false;
+}
+
+#ifdef CLACK_OS_WINDOWS
+#define PATH_SEP '\\'
+static bool is_sep(char c) { return c == '/' || c == '\\'; }
+
+static wchar_t *win_wide(ClackString s) {
+    if (!os_string(s)) { errno = EINVAL; return NULL; }
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, c_str(s), -1, NULL, 0);
+    if (!n) { errno = EILSEQ; return NULL; }
+    wchar_t *p = clack_calloc((size_t)n, sizeof *p);
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, c_str(s), -1, p, n)) {
+        free(p);
+        errno = EILSEQ;
+        return NULL;
+    }
+    return p;
+}
+
+static ClackString win_utf8(const wchar_t *s) {
+    if (!s) return clack_str_new();
+    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s, -1, NULL, 0, NULL, NULL);
+    if (!n) return clack_str_new();
+    ClackString out = str_buffer((size_t)n - 1);
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s, -1, out.data, n, NULL, NULL)) out.len = out.cap;
+    return out;
+}
+
+static void win_errno(DWORD code) {
+    switch (code) {
+    case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: errno = ENOENT; break;
+    case ERROR_FILE_EXISTS: case ERROR_ALREADY_EXISTS: errno = EEXIST; break;
+    case ERROR_ACCESS_DENIED: case ERROR_SHARING_VIOLATION: errno = EACCES; break;
+    case ERROR_DISK_FULL: errno = ENOSPC; break;
+    case ERROR_INVALID_NAME: errno = EINVAL; break;
+    default: errno = EIO;
+    }
+}
+#else
+#define PATH_SEP '/'
+static bool is_sep(char c) { return c == '/'; }
+#endif
+
+static size_t path_root(ClackString s) {
+#ifdef CLACK_OS_WINDOWS
+    if (s.len >= 2 && s.data[1] == ':') return s.len >= 3 && is_sep(s.data[2]) ? 3 : 2;
+    if (s.len >= 2 && is_sep(s.data[0]) && is_sep(s.data[1])) {
+        size_t i = 2;
+        while (i < s.len && !is_sep(s.data[i])) ++i;
+        if (i < s.len) ++i;
+        while (i < s.len && !is_sep(s.data[i])) ++i;
+        return i;
+    }
+#endif
+    return s.len && is_sep(s.data[0]) ? 1 : 0;
+}
+
+ClackString clack_path_join(ClackString a, ClackString b) {
+    if (!a.len || path_root(b)) return clack_str_clone(b);
+    ClackString result = clack_str_clone(a);
+    if (b.len && !is_sep(a.data[a.len - 1])) clack_str_push_char(&result, PATH_SEP);
+    clack_str_push_str(&result, b);
+    return result;
+}
+
+static size_t path_end(ClackString p) {
+    size_t end = p.len, root = path_root(p);
+    while (end > root && is_sep(p.data[end - 1])) --end;
+    return end;
+}
+
+static size_t file_start(ClackString p) {
+    size_t i = path_end(p), root = path_root(p);
+    while (i > root && !is_sep(p.data[i - 1])) --i;
+    return i;
+}
+
+ClackString clack_path_parent(ClackString p) {
+    size_t i = file_start(p), root = path_root(p);
+    while (i > root && is_sep(p.data[i - 1])) --i;
+    return i ? clack_str_slice(p, 0, i) : clack_str_from_cstr(".");
+}
+
+ClackString clack_path_file_name(ClackString p) { return clack_str_slice(p, file_start(p), path_end(p)); }
+
+static size_t extension_dot(ClackString p) {
+    size_t start = file_start(p), end = path_end(p);
+    if (end - start == 2 && !memcmp(p.data + start, "..", 2)) return end;
+    for (size_t i = end; i > start + 1; --i) if (p.data[i - 1] == '.') return i - 1;
+    return end;
+}
+
+ClackString clack_path_extension(ClackString p) {
+    size_t i = extension_dot(p), end = path_end(p);
+    return i == end ? clack_str_new() : clack_str_slice(p, i + 1, end);
+}
+
+ClackString clack_path_stem(ClackString p) { return clack_str_slice(p, file_start(p), extension_dot(p)); }
+
+static FILE *open_file(ClackString path, bool write_mode) {
+    if (!path_ok(path)) return NULL;
+#ifdef CLACK_OS_WINDOWS
+    wchar_t *name = win_wide(path);
+    if (!name) return NULL;
+    FILE *f = _wfopen(name, write_mode ? L"wb" : L"rb");
+    free(name);
+    return f;
+#else
+    return fopen(path.data, write_mode ? "wb" : "rb");
+#endif
+}
+
+static bool read_stream(FILE *f, ClackString *str, ClackSha256Ctx *hash) {
+    uint8_t buf[16384];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) != 0) {
+        if (hash) clack_sha256_update(hash, buf, n);
+        else clack_str_push_len(str, (const char *)buf, n);
+    }
+    return !ferror(f);
+}
+
+ClackString clack_sha256_file(ClackString path, bool *ok_out) {
+    ClackSha256Ctx ctx;
+    clack_sha256_init(&ctx);
+    FILE *f = open_file(path, false);
+    bool ok = f && read_stream(f, NULL, &ctx);
+    if (f && fclose(f)) ok = false;
+    if (ok_out) *ok_out = ok;
+    return ok ? sha256_digest(&ctx) : clack_str_new();
+}
+
+ClackString clack_io_read_stdin(void) {
+    ClackString out = clack_str_new();
+    read_stream(stdin, &out, NULL);
+    return out;
+}
+
+void clack_io_print(ClackString s) { if (s.len) fwrite(s.data, 1, s.len, stdout); }
+void clack_io_println(ClackString s) { clack_io_print(s); fputc('\n', stdout); }
+void clack_io_eprintln(ClackString s) {
+    if (s.len) fwrite(s.data, 1, s.len, stderr);
+    fputc('\n', stderr);
+}
+
+bool clack_fs_read_to_string(ClackString path, ClackString *out, ClackString *err_out) {
+    FILE *f = open_file(path, false);
+    if (!f) return fs_error(err_out, "open", path);
+    ClackString s = clack_str_new();
+    bool ok = read_stream(f, &s, NULL);
+    if (fclose(f)) ok = false;
+    if (ok && out) *out = s;
+    else clack_str_drop(&s);
+    return ok || fs_error(err_out, "read", path);
+}
+
+bool clack_fs_read_bytes(ClackString path, ClackVec *out, ClackString *err_out) {
+    ClackString s;
+    if (!clack_fs_read_to_string(path, &s, err_out)) return false;
+    if (out) {
+        ClackVec bytes = {(uint8_t *)s.data, s.len, s.cap, 1};
+        *out = bytes;
+    } else clack_str_drop(&s);
+    return true;
+}
+
+static bool write_and_close(FILE *f, ClackString content) {
+    bool ok = !content.len || fwrite(content.data, 1, content.len, f) == content.len;
+    if (fclose(f)) ok = false;
+    return ok;
+}
+
+bool clack_fs_write_str(ClackString path, ClackString content, ClackString *err_out) {
+    FILE *f = open_file(path, true);
+    if (!f) return fs_error(err_out, "open", path);
+    return write_and_close(f, content) || fs_error(err_out, "write", path);
+}
+
+bool clack_fs_rename(ClackString src, ClackString dst, ClackString *err_out) {
+    bool ok = false;
+    if (path_ok(src) && path_ok(dst)) {
+#ifdef CLACK_OS_WINDOWS
+        wchar_t *from = win_wide(src), *to = win_wide(dst);
+        if (from && to) {
+            ok = MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+            if (!ok) win_errno(GetLastError());
+        }
+        free(from);
+        free(to);
+#else
+        ok = rename(src.data, dst.data) == 0;
+#endif
+    }
+    return ok || fs_error(err_out, "rename to", dst);
+}
+
+bool clack_fs_remove_file(ClackString path, ClackString *err_out) {
+    bool ok = false;
+    if (path_ok(path)) {
+#ifdef CLACK_OS_WINDOWS
+        wchar_t *name = win_wide(path);
+        if (name) {
+            ok = DeleteFileW(name) != 0;
+            if (!ok) win_errno(GetLastError());
+            free(name);
+        }
+#else
+        ok = unlink(path.data) == 0;
+#endif
+    }
+    return ok || fs_error(err_out, "remove file", path);
+}
+
+bool clack_fs_write_atomic(ClackString path, ClackString content, ClackString *err_out) {
+    if (!path_ok(path)) return fs_error(err_out, "atomic write", path);
+    ClackString dir = clack_path_parent(path);
+    if (!is_sep(dir.data[dir.len - 1])) clack_str_push_char(&dir, PATH_SEP);
+    ClackString temp;
+    bool created = false, ok = false;
+#ifdef CLACK_OS_WINDOWS
+    temp = clack_str_new();
+    for (unsigned attempt = 0; attempt < 128; ++attempt) {
+        clack_str_drop(&temp);
+        temp = clack_str_fmt("%s.clack-%lu-%lu-%u.tmp", dir.data,
+                             (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount(), attempt);
+        wchar_t *name = win_wide(temp);
+        if (!name) break;
+        HANDLE h = CreateFileW(name, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD code = GetLastError();
+        free(name);
+        if (h == INVALID_HANDLE_VALUE) {
+            win_errno(code);
+            if (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS) continue;
+            break;
+        }
+        created = true;
+        size_t i = 0;
+        while (i < content.len) {
+            DWORD n = content.len - i > 65536 ? 65536 : (DWORD)(content.len - i), sent;
+            if (!WriteFile(h, content.data + i, n, &sent, NULL) || !sent) break;
+            i += sent;
+        }
+        ok = i == content.len && FlushFileBuffers(h);
+        if (!CloseHandle(h)) ok = false;
+        if (!ok) errno = EIO;
+        break;
+    }
+#else
+    temp = clack_str_fmt("%s.clack-XXXXXX", dir.data);
+    int fd = mkstemp(temp.data);
+    if (fd >= 0) {
+        created = true;
+        FILE *f = fdopen(fd, "wb");
+        if (f) ok = write_and_close(f, content);
+        else close(fd);
+    }
+#endif
+    if (ok) ok = clack_fs_rename(temp, path, err_out);
+    else fs_error(err_out, "write temporary file for", path);
+    if (!ok && created) clack_fs_remove_file(temp, NULL);
+    clack_str_drop(&temp);
+    clack_str_drop(&dir);
+    return ok;
+}
+
+/* Return a path's kind and, optionally, byte length. Do not follow links
+ * during recursive deletion. */
+typedef enum { FS_MISSING, FS_OTHER, FS_DIR, FS_FILE, FS_LINK, FS_DIR_LINK } FsKind;
+
+static FsKind fs_kind(ClackString path, bool follow, int64_t *size) {
+    if (!path_ok(path)) return FS_MISSING;
+#ifdef CLACK_OS_WINDOWS
+    wchar_t *name = win_wide(path);
+    if (!name) return FS_MISSING;
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    BOOL ok = GetFileAttributesExW(name, GetFileExInfoStandard, &info);
+    if (!ok) win_errno(GetLastError());
+    free(name);
+    if (!ok) return FS_MISSING;
+    bool dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (!follow && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return dir ? FS_DIR_LINK : FS_LINK;
+    uint64_t bytes = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+    if (size && bytes <= INT64_MAX) *size = (int64_t)bytes;
+    return dir ? FS_DIR : FS_FILE;
+#else
+    struct stat st;
+    if ((follow ? stat(path.data, &st) : lstat(path.data, &st)) != 0) return FS_MISSING;
+    if (size) *size = st.st_size;
+    if (S_ISDIR(st.st_mode)) return FS_DIR;
+    if (S_ISREG(st.st_mode)) return FS_FILE;
+    if (S_ISLNK(st.st_mode)) return FS_LINK;
+    return FS_OTHER;
+#endif
+}
+
+bool clack_fs_exists(ClackString p) { return fs_kind(p, true, NULL) != FS_MISSING; }
+bool clack_fs_is_dir(ClackString p) { return fs_kind(p, true, NULL) == FS_DIR; }
+bool clack_fs_is_file(ClackString p) { return fs_kind(p, true, NULL) == FS_FILE; }
+int64_t clack_fs_file_size(ClackString path) {
+    int64_t size = -1;
+    return fs_kind(path, true, &size) == FS_FILE ? size : -1;
+}
+
+static bool mkdir_one(ClackString p) {
+#ifdef CLACK_OS_WINDOWS
+    wchar_t *name = win_wide(p);
+    if (!name) return false;
+    int rc = _wmkdir(name);
+    free(name);
+#else
+    int rc = mkdir(p.data, 0777);
+#endif
+    return !rc || (errno == EEXIST && clack_fs_is_dir(p));
+}
+
+bool clack_fs_create_dir_all(ClackString path, ClackString *err_out) {
+    if (!path_ok(path)) return fs_error(err_out, "create directory", path);
+    size_t root = path_root(path);
+    ClackString p = clack_str_slice(path, 0, path_end(path));
+    bool ok = true;
+    for (size_t i = root; i < p.len && ok; ++i) {
+        if (!is_sep(p.data[i]) || i == root || is_sep(p.data[i - 1])) continue;
+        char sep = p.data[i];
+        p.data[i] = 0;
+        ClackString prefix = {p.data, i, i};
+        ok = mkdir_one(prefix);
+        p.data[i] = sep;
+    }
+    if (ok) ok = p.len == root ? clack_fs_is_dir(p) : mkdir_one(p);
+    if (!ok) fs_error(err_out, "create directory", path);
+    clack_str_drop(&p);
+    return ok;
+}
+
+static int str_compare(const void *a, const void *b) {
+    return clack_str_cmp(*(const ClackString *)a, *(const ClackString *)b);
+}
+
+ClackVec clack_fs_read_dir(ClackString path, bool *ok_out) {
+    ClackVec names = clack_vec_new(sizeof(ClackString));
+    if (ok_out) *ok_out = false;
+    if (!path_ok(path)) return names;
+    bool ok = false;
+#ifdef CLACK_OS_WINDOWS
+    ClackString pattern = clack_str_clone(path);
+    if (!is_sep(pattern.data[pattern.len - 1])) clack_str_push_char(&pattern, PATH_SEP);
+    clack_str_push_char(&pattern, '*');
+    wchar_t *wide = win_wide(pattern);
+    clack_str_drop(&pattern);
+    if (!wide) return names;
+    WIN32_FIND_DATAW entry;
+    HANDLE h = FindFirstFileW(wide, &entry);
+    DWORD code = GetLastError();
+    free(wide);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(entry.cFileName, L".") && wcscmp(entry.cFileName, L".."))
+                push_string(&names, win_utf8(entry.cFileName));
+        } while (FindNextFileW(h, &entry));
+        code = GetLastError();
+        ok = code == ERROR_NO_MORE_FILES;
+        FindClose(h);
+    } else if (code == ERROR_FILE_NOT_FOUND) ok = clack_fs_is_dir(path);
+    if (!ok) win_errno(code);
+#else
+    DIR *dir = opendir(path.data);
+    if (!dir) return names;
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(dir);
+        if (!e) { ok = !errno; break; }
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
+            push_string(&names, clack_str_from_cstr(e->d_name));
+    }
+    int saved = errno;
+    closedir(dir);
+    errno = saved;
+#endif
+    if (!ok) drop_strings(&names);
+    if (names.len > 1) qsort(names.data, names.len, names.elem_size, str_compare);
+    if (ok_out) *ok_out = ok;
+    return names;
+}
+
+#ifndef CLACK_OS_WINDOWS
+/* Work relative to an open directory, never following a link substituted for
+ * a subdirectory between enumeration and removal. */
+static bool remove_at(int parent, const char *name, unsigned depth) {
+    if (depth >= 256) { errno = ELOOP; return false; }
+    struct stat st;
+    if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return false;
+    if (!S_ISDIR(st.st_mode)) {
+        if (!depth && !S_ISLNK(st.st_mode)) { errno = ENOTDIR; return false; }
+        return unlinkat(parent, name, 0) == 0;
+    }
+    int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    DIR *dir = fdopendir(fd);
+    if (!dir) { close(fd); return false; }
+    bool ok = true;
+    while (ok) {
+        errno = 0;
+        struct dirent *e = readdir(dir);
+        if (!e) { ok = !errno; break; }
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) ok = remove_at(fd, e->d_name, depth + 1);
+    }
+    int saved = errno;
+    closedir(dir);
+    errno = saved;
+    return ok && unlinkat(parent, name, AT_REMOVEDIR) == 0;
+}
+#else
+static bool remove_tree(ClackString path, unsigned depth) {
+    if (depth >= 256) { errno = ENAMETOOLONG; return false; }
+    FsKind kind = fs_kind(path, false, NULL);
+    if (kind == FS_MISSING) return false;
+    if (kind == FS_DIR) {
+        bool ok;
+        ClackVec names = clack_fs_read_dir(path, &ok);
+        for (size_t i = 0; ok && i < names.len; ++i) {
+            ClackString name = ((ClackString *)names.data)[i];
+            if (!name.len) { errno = EILSEQ; ok = false; break; }
+            ClackString child = clack_path_join(path, name);
+            ok = remove_tree(child, depth + 1);
+            clack_str_drop(&child);
+        }
+        drop_strings(&names);
+        if (!ok) return false;
+    } else if (kind != FS_DIR_LINK) {
+        if (!depth && kind != FS_LINK) { errno = ENOTDIR; return false; }
+        return clack_fs_remove_file(path, NULL);
+    }
+    wchar_t *name = win_wide(path);
+    if (!name) return false;
+    bool ok = _wrmdir(name) == 0;
+    free(name);
+    return ok;
+}
+#endif
+
+bool clack_fs_remove_dir_all(ClackString path, ClackString *err_out) {
+    if (!path_ok(path)) return fs_error(err_out, "remove directory", path);
+    ClackString p = clack_str_slice(path, 0, path_end(path));
+    const char *base = p.data + file_start(p);
+    bool ok = false;
+    if (!*base || !strcmp(base, ".") || !strcmp(base, "..")) errno = EINVAL;
+#ifdef CLACK_OS_WINDOWS
+    else ok = remove_tree(p, 0);
+#else
+    else ok = remove_at(AT_FDCWD, p.data, 0);
+#endif
+    if (!ok) fs_error(err_out, "remove directory", p);
+    clack_str_drop(&p);
+    return ok;
+}
+
+bool clack_fs_copy_file(ClackString src, ClackString dst, ClackString *err_out) {
+    if (!path_ok(src) || !path_ok(dst)) return fs_error(err_out, "copy to", dst);
+#ifdef CLACK_OS_WINDOWS
+    wchar_t *from = win_wide(src), *to = win_wide(dst);
+    bool ok = false;
+    if (from && to) {
+        ok = CopyFileW(from, to, FALSE) != 0;
+        if (!ok) win_errno(GetLastError());
+    }
+    free(from);
+    free(to);
+#else
+    FILE *in = open_file(src, false);
+    if (!in) return fs_error(err_out, "open", src);
+    struct stat a, b;
+    bool ok = fstat(fileno(in), &a) == 0;
+    int fd = ok ? open(dst.data, O_WRONLY | O_CREAT | O_CLOEXEC, a.st_mode & 0777) : -1;
+    ok = fd >= 0 && fstat(fd, &b) == 0;
+    if (ok && (a.st_dev == b.st_dev && a.st_ino == b.st_ino)) { errno = EINVAL; ok = false; }
+    if (ok) ok = ftruncate(fd, 0) == 0;
+    FILE *out = ok ? fdopen(fd, "wb") : NULL;
+    if (out) {
+        uint8_t buf[16384];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, in)) != 0) {
+            if (fwrite(buf, 1, n, out) != n) { ok = false; break; }
+        }
+        if (ferror(in)) ok = false;
+        if (fclose(out)) ok = false;
+    } else {
+        ok = false;
+        if (fd >= 0) close(fd);
+    }
+    fclose(in);
+#endif
+    return ok || fs_error(err_out, "copy to", dst);
+}
+
+ClackString clack_fs_canonicalize(ClackString path) {
+    if (!path_ok(path)) return clack_str_new();
+#ifdef CLACK_OS_WINDOWS
+    wchar_t *name = win_wide(path);
+    if (!name) return clack_str_new();
+    wchar_t *full = _wfullpath(NULL, name, 0);
+    free(name);
+    ClackString result = win_utf8(full);
+#else
+    char *full = realpath(path.data, NULL);
+    ClackString result = clack_str_from_cstr(full);
+#endif
+    free(full);
+    return result;
+}
+
+/* Environment. argv is borrowed for the lifetime of the program. */
+static int rt_argc;
+static char **rt_argv;
+
+void clack_rt_init(int argc, char **argv) {
+    rt_argc = argv ? argc : 0;
+    rt_argv = argv;
+#ifdef CLACK_OS_WINDOWS
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+#endif
+}
+
+ClackVec clack_env_args(void) {
+    ClackVec args = clack_vec_new(sizeof(ClackString));
+    for (int i = 0; i < rt_argc; ++i) push_string(&args, clack_str_from_cstr(rt_argv[i]));
+    return args;
+}
+
+bool clack_env_var(ClackString key, ClackString *out) {
+    if (!key.len || !os_string(key) || memchr(key.data, '=', key.len)) return false;
+#ifdef CLACK_OS_WINDOWS
+    wchar_t *name = win_wide(key);
+    if (!name) return false;
+    const wchar_t *value = _wgetenv(name);
+    if (out && value) *out = win_utf8(value);
+    free(name);
+#else
+    const char *value = getenv(key.data);
+    if (out && value) *out = clack_str_from_cstr(value);
+#endif
+    return value != NULL;
+}
+
+void clack_env_set_var(ClackString key, ClackString val) {
+    if (!key.len || !os_string(key) || !os_string(val) || memchr(key.data, '=', key.len)) return;
+#ifdef CLACK_OS_WINDOWS
+    wchar_t *name = win_wide(key), *value = win_wide(val);
+    if (name && value) _wputenv_s(name, value);
+    free(name);
+    free(value);
+#else
+    setenv(key.data, c_str(val), 1);
+#endif
+}
+
+ClackString clack_env_current_dir(void) {
+#ifdef CLACK_OS_WINDOWS
+    wchar_t *cwd = _wgetcwd(NULL, 0);
+    ClackString s = win_utf8(cwd);
+    free(cwd);
+    return s;
+#else
+    for (size_t n = 256;; n = size_mul(n, 2)) {
+        ClackString s = str_buffer(n);
+        if (getcwd(s.data, n + 1)) { s.len = strlen(s.data); return s; }
+        int e = errno;
+        clack_str_drop(&s);
+        if (e != ERANGE) return clack_str_new();
+    }
+#endif
+}
+
+static ClackString env_default(const char *key, const char *fallback) {
+    ClackString k = clack_str_from_cstr(key), result;
+    bool ok = clack_env_var(k, &result);
+    clack_str_drop(&k);
+    if (ok && result.len) return result;
+    if (ok) clack_str_drop(&result);
+    return clack_str_from_cstr(fallback);
+}
+
+ClackString clack_env_home_dir(void) {
+#ifdef CLACK_OS_WINDOWS
+    return env_default("USERPROFILE", "");
+#else
+    return env_default("HOME", "");
+#endif
+}
+
+ClackString clack_env_temp_dir(void) {
+#ifdef CLACK_OS_WINDOWS
+    return env_default("TEMP", ".");
+#else
+    return env_default("TMPDIR", "/tmp");
+#endif
+}
+
+ClackString clack_env_os(void) { return clack_str_from_cstr(CLACK_OS_NAME); }
+ClackString clack_env_arch(void) { return clack_str_from_cstr(CLACK_ARCH_NAME); }
+
+/* Child processes. Only the explicitly named shell entry point uses a shell. */
+#ifndef CLACK_OS_WINDOWS
+static int64_t exit_status(int status) {
+    if (status == -1) return -1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return -1;
+}
+
+static bool make_pipe(int ends[2]) {
+    int fd[2];
+    if (pipe(fd) < 0) return false;
+    for (int i = 0; i < 2; ++i) {
+        /* Even when a caller closed standard streams, neither dup2 nor
+         * subsequent cleanup should overwrite one of our pipe endpoints. */
+        if (fd[i] < 3) {
+            int copy = fcntl(fd[i], F_DUPFD, 3);
+            if (copy < 0) goto fail;
+            close(fd[i]);
+            fd[i] = copy;
+        }
+        if (fcntl(fd[i], F_SETFD, FD_CLOEXEC) < 0) goto fail;
+    }
+    ends[0] = fd[0]; ends[1] = fd[1];
+    return true;
+fail:
+    close(fd[0]); close(fd[1]);
+    return false;
+}
+
+static bool drain_pipes(int out, int err, ClackCmdOutput *result) {
+    struct pollfd fds[] = {{out, POLLIN, 0}, {err, POLLIN, 0}};
+    char buf[8192];
+    bool ok = true;
+    while (fds[0].fd >= 0 || fds[1].fd >= 0) {
+        if (poll(fds, 2, -1) < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (!fds[i].revents) continue;
+            ssize_t n = read(fds[i].fd, buf, sizeof buf);
+            if (n > 0) {
+                clack_str_push_len(i ? &result->stderr_str : &result->stdout_str, buf, (size_t)n);
+            } else if (n == 0 || errno != EINTR) {
+                if (n < 0) ok = false;
+                close(fds[i].fd);
+                fds[i].fd = -1;
+            }
+        }
+    }
+    for (int i = 0; i < 2; ++i) if (fds[i].fd >= 0) close(fds[i].fd);
+    return ok;
+}
+
+static void run_child(ClackString program, ClackVec args, ClackString cwd, ClackCmdOutput *r) {
+    char **argv = clack_calloc(size_add(args.len, 2), sizeof *argv);
+    argv[0] = program.data;
+    for (size_t i = 0; i < args.len; ++i) argv[i + 1] = (char *)c_str(((ClackString *)args.data)[i]);
+    int pipes[3][2];
+    int made = 0;
+    while (made < 3 && make_pipe(pipes[made])) ++made;
+    pid_t child = made == 3 ? fork() : -1;
+    if (child == 0) {
+        if (dup2(pipes[0][1], STDOUT_FILENO) >= 0 && dup2(pipes[1][1], STDERR_FILENO) >= 0 &&
+            (!cwd.len || chdir(cwd.data) == 0)) {
+            execvp(argv[0], argv);
+        }
+        int e = errno;
+        while (write(pipes[2][1], &e, sizeof e) < 0 && errno == EINTR) {}
+        _exit(127);
+    }
+    int saved = errno;
+    free(argv);
+    for (int i = 0; i < made; ++i) close(pipes[i][1]);
+    if (child < 0) {
+        for (int i = 0; i < made; ++i) close(pipes[i][0]);
+        clack_str_push_cstr(&r->stderr_str, strerror(saved));
+        return;
+    }
+    /* The close-on-exec pipe distinguishes spawn failure from exit(127). */
+    int launch_error = 0;
+    ssize_t count;
+    do { count = read(pipes[2][0], &launch_error, sizeof launch_error); } while (count < 0 && errno == EINTR);
+    close(pipes[2][0]);
+    bool captured = drain_pipes(pipes[0][0], pipes[1][0], r);
+    int status;
+    pid_t waited;
+    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+    if (count != 0) {
+        clack_str_push_cstr(&r->stderr_str, strerror(count == (ssize_t)sizeof launch_error ? launch_error : EIO));
+    } else if (waited == child) {
+        r->exit_code = exit_status(status);
+        r->ok = captured && r->exit_code == 0;
+    }
+}
+#else
+/* Inverse of the Microsoft C runtime argv decoder. Double all backslashes
+ * before a quote, including the closing delimiter, and escape literal quotes. */
+static void win_quote(ClackString *cmd, ClackString arg) {
+    clack_str_push_char(cmd, '"');
+    size_t slashes = 0;
+    for (size_t i = 0; i < arg.len; ++i) {
+        if (arg.data[i] == '\\') { ++slashes; continue; }
+        if (arg.data[i] == '"') slashes = size_add(size_mul(slashes, 2), 1);
+        while (slashes) { --slashes; clack_str_push_char(cmd, '\\'); }
+        clack_str_push_char(cmd, arg.data[i]);
+    }
+    while (slashes) { --slashes; clack_str_push_cstr(cmd, "\\\\"); }
+    clack_str_push_char(cmd, '"');
+}
+
+static bool win_capture(HANDLE pipes[2], HANDLE process, ClackCmdOutput *r) {
+    bool ok = true, done = false;
+    char buf[8192];
+    for (;;) {
+        bool progress = false;
+        for (int i = 0; i < 2; ++i) {
+            DWORD ready, n;
+            if (!PeekNamedPipe(pipes[i], NULL, 0, NULL, &ready, NULL)) {
+                if (GetLastError() != ERROR_BROKEN_PIPE) ok = false;
+                continue;
+            }
+            if (!ready) continue;
+            if (ready > sizeof buf) ready = (DWORD)sizeof buf;
+            if (!ReadFile(pipes[i], buf, ready, &n, NULL)) { ok = false; continue; }
+            clack_str_push_len(i ? &r->stderr_str : &r->stdout_str, buf, n);
+            if (n) progress = true;
+        }
+        if (done && !progress) return ok;
+        DWORD status = WaitForSingleObject(process, progress ? 0 : 5);
+        if (status == WAIT_FAILED) return false;
+        done = status == WAIT_OBJECT_0;
+    }
+}
+
+static void run_child(ClackString program, ClackVec args, ClackString cwd, ClackCmdOutput *r) {
+    if (memchr(program.data, '"', program.len)) return;
+    ClackString cmd = clack_str_new();
+    win_quote(&cmd, program);
+    for (size_t i = 0; i < args.len; ++i) {
+        clack_str_push_char(&cmd, ' ');
+        win_quote(&cmd, ((ClackString *)args.data)[i]);
+    }
+    wchar_t *line = win_wide(cmd), *dir = cwd.len ? win_wide(cwd) : NULL;
+    clack_str_drop(&cmd);
+    HANDLE reads[2] = {NULL, NULL}, writes[2] = {NULL, NULL};
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    STARTUPINFOW si = {0};
+    PROCESS_INFORMATION pi = {0};
+    DWORD code = ERROR_INVALID_PARAMETER;
+    if (!line || (cwd.len && !dir)) goto cleanup;
+    for (int i = 0; i < 2; ++i) {
+        if (!CreatePipe(&reads[i], &writes[i], &sa, 0) || !SetHandleInformation(reads[i], HANDLE_FLAG_INHERIT, 0)) {
+            code = GetLastError();
+            goto cleanup;
+        }
+    }
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = writes[0];
+    si.hStdError = writes[1];
+    if (!CreateProcessW(NULL, line, NULL, NULL, TRUE, 0, NULL, dir, &si, &pi)) {
+        code = GetLastError();
+        goto cleanup;
+    }
+    for (int i = 0; i < 2; ++i) { CloseHandle(writes[i]); writes[i] = NULL; }
+    if (win_capture(reads, pi.hProcess, r) && GetExitCodeProcess(pi.hProcess, &code)) {
+        r->exit_code = code;
+        r->ok = !code;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+cleanup:
+    if (r->exit_code == -1) {
+        win_errno(code);
+        clack_str_push_cstr(&r->stderr_str, strerror(errno));
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (reads[i]) CloseHandle(reads[i]);
+        if (writes[i]) CloseHandle(writes[i]);
+    }
+    free(line);
+    free(dir);
+}
+#endif
+
+ClackCmdOutput clack_proc_run(ClackString program, ClackVec args, ClackString cwd) {
+    ClackCmdOutput r = {-1, clack_str_new(), clack_str_new(), false};
+    bool valid = path_ok(program) && os_string(cwd) && (!args.len || args.elem_size == sizeof(ClackString));
+    for (size_t i = 0; valid && i < args.len; ++i) valid = os_string(((ClackString *)args.data)[i]);
+    if (valid) run_child(program, args, cwd, &r);
+    else clack_str_push_cstr(&r.stderr_str, "invalid program, argument, or working directory");
+    return r;
+}
+
+int64_t clack_proc_shell(ClackString cmd) {
+    if (!os_string(cmd)) return -1;
+#ifdef CLACK_OS_WINDOWS
+    wchar_t *line = win_wide(cmd);
+    int rc = line ? _wsystem(line) : -1;
+    free(line);
+    return rc;
+#else
+    return exit_status(system(c_str(cmd)));
+#endif
+}
+
+/* Clocks and math */
+static int64_t time_units(int64_t secs, int64_t scale, int64_t fraction) {
+    if (secs > (INT64_MAX - fraction) / scale) return INT64_MAX;
+    if (secs < INT64_MIN / scale) return INT64_MIN;
+    return secs * scale + fraction;
+}
+
+int64_t clack_time_unix_secs(void) { return (int64_t)time(NULL); }
+
+int64_t clack_time_unix_ms(void) {
+#ifdef CLACK_OS_WINDOWS
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    return (int64_t)(ticks / 10000) - INT64_C(11644473600000);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts)) return -1;
+    return time_units(ts.tv_sec, 1000, ts.tv_nsec / 1000000);
+#endif
+}
+
+int64_t clack_time_monotonic_ns(void) {
+#ifdef CLACK_OS_WINDOWS
+    LARGE_INTEGER ticks, freq;
+    if (!QueryPerformanceFrequency(&freq) || !QueryPerformanceCounter(&ticks) ||
+        freq.QuadPart <= 0 || ticks.QuadPart < 0) return -1;
+    int64_t rem = ticks.QuadPart % freq.QuadPart;
+    int64_t ns = (int64_t)((double)rem * 1e9 / (double)freq.QuadPart);
+    return time_units(ticks.QuadPart / freq.QuadPart, 1000000000, ns);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return -1;
+    return time_units(ts.tv_sec, 1000000000, ts.tv_nsec);
+#endif
+}
+
+void clack_time_sleep_ms(int64_t ms) {
+    while (ms > 0) {
+        int64_t part = ms > 86400000 ? 86400000 : ms;
+#ifdef CLACK_OS_WINDOWS
+        Sleep((DWORD)part);
+#else
+        struct timespec req = {(time_t)(part / 1000), (long)(part % 1000) * 1000000L};
+        while (nanosleep(&req, &req) < 0 && errno == EINTR) {}
+#endif
+        ms -= part;
+    }
+}
+
+double clack_math_clamp(double x, double lo, double hi) { return x < lo ? lo : x > hi ? hi : x; }
+
+/* Regular expressions: Thompson NFA compiled in reverse. Walking the text
+ * backwards computes the longest match at every start in one pass, even for
+ * global replacement. Earlier threads have larger end offsets, so visiting
+ * each state once per position preserves the longest result. No backtracking.
+ * Time O(pattern * text), space O(pattern) plus one offset per byte for replace.
+ */
+#define RX_PATTERN_LIMIT 16384u
+#define RX_DEPTH_LIMIT 128u
+
+typedef enum { RX_JUMP, RX_SPLIT, RX_BEGIN, RX_END, RX_CLASS, RX_ANY, RX_ACCEPT } RxOp;
+typedef struct { uint32_t lo, hi; } RxRange;
+typedef struct {
+    RxOp op;
+    size_t next, alt;
+    size_t first, count;
+    bool negate;
+} RxState;
+typedef struct { size_t start, end; } RxFrag;
+typedef struct {
+    ClackString pattern;
+    size_t pos;
+    bool error;
+    ClackVec states, ranges;
+} RxCompiler;
+
+static bool rx_take(RxCompiler *c, char token) {
+    if (c->pos == c->pattern.len || c->pattern.data[c->pos] != token) return false;
+    ++c->pos;
+    return true;
+}
+
+static uint32_t rx_scalar(RxCompiler *c) {
+    uint32_t cp;
+    size_t n = utf8_read(c->pattern.data + c->pos, c->pattern.len - c->pos, &cp);
+    if (!n) { c->error = true; return 0; }
+    c->pos += n;
+    return cp;
+}
+
+static size_t rx_state(RxCompiler *c, RxOp op) {
+    RxState s = {op, 0, 0, 0, 0, false};
+    clack_vec_push_raw(&c->states, &s);
+    return c->states.len - 1;
+}
+
+static RxState *rx_at(RxCompiler *c, size_t i) { return &((RxState *)c->states.data)[i]; }
+
+static void rx_range(RxCompiler *c, uint32_t lo, uint32_t hi) {
+    RxRange range = {lo, hi};
+    if (hi < lo) c->error = true;
+    clack_vec_push_raw(&c->ranges, &range);
+}
+
+/* Parse a literal, or append a shorthand class and return a sentinel. */
+static uint32_t rx_literal(RxCompiler *c) {
+    if (!rx_take(c, '\\')) return rx_scalar(c);
+    uint32_t ch = rx_scalar(c);
+    switch (ch) {
+    case 'n': return '\n';
+    case 't': return '\t';
+    case 'r': return '\r';
+    case 'f': return '\f';
+    case 'v': return '\v';
+    case 'd': rx_range(c, '0', '9'); break;
+    case 's': rx_range(c, '\t', '\r'); rx_range(c, ' ', ' '); break;
+    case 'w':
+        rx_range(c, '0', '9'); rx_range(c, 'A', 'Z');
+        rx_range(c, '_', '_'); rx_range(c, 'a', 'z');
+        break;
+    default: return ch;
+    }
+    return UINT32_MAX;
+}
+
+static void rx_class(RxCompiler *c, RxState *s) {
+    s->first = c->ranges.len;
+    if (rx_take(c, '[')) {
+        s->negate = rx_take(c, '^');
+        while (!c->error && c->pos < c->pattern.len && c->pattern.data[c->pos] != ']') {
+            uint32_t lo = rx_literal(c);
+            if (lo == UINT32_MAX) continue;
+            uint32_t hi = lo;
+            if (c->pos + 1 < c->pattern.len && c->pattern.data[c->pos + 1] != ']' && rx_take(c, '-')) {
+                hi = rx_literal(c);
+                if (hi == UINT32_MAX) c->error = true;
+            }
+            rx_range(c, lo, hi);
+        }
+        if (!rx_take(c, ']') || c->ranges.len == s->first) c->error = true;
+    } else {
+        uint32_t ch = rx_literal(c);
+        if (ch != UINT32_MAX) rx_range(c, ch, ch);
+    }
+    s->count = c->ranges.len - s->first;
+}
+
+static RxFrag rx_expr(RxCompiler *c, unsigned depth);
+
+static RxFrag rx_piece(RxCompiler *c, unsigned depth) {
+    RxFrag part;
+    if (rx_take(c, '(')) {
+        part = rx_expr(c, depth + 1);
+        if (!rx_take(c, ')')) c->error = true;
+    } else {
+        char token = c->pattern.data[c->pos];
+        if (token == '*' || token == '+' || token == '?') c->error = true;
+        RxOp op = rx_take(c, '^') ? RX_BEGIN : rx_take(c, '$') ? RX_END : rx_take(c, '.') ? RX_ANY : RX_CLASS;
+        part.start = rx_state(c, op);
+        part.end = rx_state(c, RX_JUMP);
+        RxState *s = rx_at(c, part.start);
+        s->next = part.end;
+        if (op == RX_CLASS) rx_class(c, s);
+    }
+    if (!c->error && c->pos < c->pattern.len) {
+        char q = c->pattern.data[c->pos];
+        if (q == '*' || q == '+' || q == '?') {
+            ++c->pos;
+            size_t split = rx_state(c, RX_SPLIT);
+            size_t end = rx_state(c, RX_JUMP);
+            rx_at(c, split)->next = part.start;
+            rx_at(c, split)->alt = end;
+            rx_at(c, part.end)->next = q == '?' ? end : split;
+            if (q != '+') part.start = split;
+            part.end = end;
+        }
+    }
+    return part;
+}
+
+static RxFrag rx_seq(RxCompiler *c, unsigned depth) {
+    size_t empty = rx_state(c, RX_JUMP);
+    RxFrag seq = {empty, empty};
+    while (!c->error && c->pos < c->pattern.len) {
+        char ch = c->pattern.data[c->pos];
+        if (ch == ')' || ch == '|') break;
+        RxFrag part = rx_piece(c, depth);
+        rx_at(c, part.end)->next = seq.start;
+        seq.start = part.start;
+    }
+    return seq;
+}
+
+static RxFrag rx_expr(RxCompiler *c, unsigned depth) {
+    if (depth > RX_DEPTH_LIMIT) c->error = true;
+    RxFrag expr = rx_seq(c, depth);
+    while (!c->error && rx_take(c, '|')) {
+        RxFrag right = rx_seq(c, depth);
+        size_t split = rx_state(c, RX_SPLIT);
+        rx_at(c, split)->next = expr.start;
+        rx_at(c, split)->alt = right.start;
+        rx_at(c, right.end)->next = expr.end;
+        expr.start = split;
+    }
+    return expr;
+}
+
+typedef struct { size_t state, end; } RxThread;
+typedef struct {
+    const RxState *states;
+    const RxRange *ranges;
+    size_t *seen, *stack;
+    RxThread *threads;
+    size_t len, pos, text_len, best;
+} RxMachine;
+
+static void rx_add(RxMachine *m, size_t state, size_t end) {
+    size_t n = 0;
+    m->stack[n++] = state;
+    while (n) {
+        size_t i = m->stack[--n];
+        if (m->seen[i] == m->pos) continue;
+        m->seen[i] = m->pos;
+        const RxState *s = &m->states[i];
+        switch (s->op) {
+        case RX_JUMP: m->stack[n++] = s->next; break;
+        case RX_SPLIT: m->stack[n++] = s->next; m->stack[n++] = s->alt; break;
+        case RX_BEGIN: if (!m->pos) m->stack[n++] = s->next; break;
+        case RX_END: if (m->pos == m->text_len) m->stack[n++] = s->next; break;
+        case RX_ACCEPT: m->best = end; break;
+        case RX_CLASS: case RX_ANY:
+            m->threads[m->len].state = i;
+            m->threads[m->len++].end = end;
+            break;
+        }
+    }
+}
+
+static bool rx_consumes(const RxMachine *m, const RxState *s, uint32_t cp) {
+    if (s->op == RX_ANY) return cp != '\n';
+    for (size_t i = 0; i < s->count; ++i) {
+        RxRange r = m->ranges[s->first + i];
+        if (cp >= r.lo && cp <= r.hi) return !s->negate;
+    }
+    return s->negate;
+}
+
+static bool rx_run(ClackString pattern, ClackString text, size_t *ends) {
+    if (pattern.len > RX_PATTERN_LIMIT) return false;
+    RxCompiler c = {pattern, 0, false, clack_vec_new(sizeof(RxState)), clack_vec_new(sizeof(RxRange))};
+    RxFrag expr = rx_expr(&c, 0);
+    bool matched = false;
+    if (!c.error && c.pos == pattern.len) {
+        rx_at(&c, expr.end)->op = RX_ACCEPT;
+        size_t count = c.states.len;
+        RxMachine m = {0};
+        m.states = (const RxState *)c.states.data;
+        m.ranges = (const RxRange *)c.ranges.data;
+        m.seen = clack_alloc(size_mul(count, sizeof(size_t)));
+        memset(m.seen, 0xff, count * sizeof(size_t));
+        /* A split adds at most one pending state, once per position. */
+        m.stack = clack_calloc(count + 1, sizeof(size_t));
+        m.threads = clack_calloc(count, sizeof(RxThread));
+        RxThread *prev = clack_calloc(count, sizeof(RxThread));
+        m.text_len = m.pos = text.len;
+        m.best = SIZE_MAX;
+        for (;;) {
+            rx_add(&m, expr.start, m.pos);
+            if (m.best != SIZE_MAX) {
+                matched = true;
+                if (!ends) break;
+                ends[m.pos] = m.best;
+            }
+            if (!m.pos) break;
+            size_t begin = m.pos - 1;
+            while (begin && m.pos - begin < 4 && ((unsigned char)text.data[begin] & 0xc0) == 0x80) --begin;
+            uint32_t cp;
+            if (utf8_read(text.data + begin, m.pos - begin, &cp) != m.pos - begin) {
+                begin = m.pos - 1;
+                cp = 0xfffd;
+            }
+            m.pos = begin;
+            RxThread *swap = prev;
+            prev = m.threads;
+            m.threads = swap;
+            size_t n = m.len;
+            m.len = 0;
+            m.best = SIZE_MAX;
+            for (size_t j = 0; j < n; ++j) {
+                const RxState *s = &m.states[prev[j].state];
+                if (rx_consumes(&m, s, cp)) rx_add(&m, s->next, prev[j].end);
+            }
+        }
+        free(m.seen);
+        free(m.stack);
+        free(m.threads);
+        free(prev);
+    }
+    clack_vec_drop(&c.states);
+    clack_vec_drop(&c.ranges);
+    return matched;
+}
+
+bool clack_regex_is_match(ClackString pattern, ClackString text) { return rx_run(pattern, text, NULL); }
+
+ClackString clack_regex_replace_all(ClackString pattern, ClackString text, ClackString repl) {
+    size_t bytes = size_mul(size_add(text.len, 1), sizeof(size_t));
+    size_t *ends = clack_alloc(bytes);
+    memset(ends, 0xff, bytes);
+    if (!rx_run(pattern, text, ends)) { free(ends); return clack_str_clone(text); }
+    ClackString out = str_buffer(text.len);
+    size_t start = 0, i = 0;
+    while (i <= text.len) {
+        size_t end = ends[i];
+        if (end == SIZE_MAX || (end == i && i && i == start)) { ++i; continue; }
+        if (start < i) clack_str_push_len(&out, text.data + start, i - start);
+        clack_str_push_str(&out, repl);
+        start = end;
+        i = end == i ? i + 1 : end;
+    }
+    if (start < text.len) clack_str_push_len(&out, text.data + start, text.len - start);
+    free(ends);
+    return out;
+}

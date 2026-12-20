@@ -1,0 +1,14 @@
+Clack Programming Language
+Copyright 2026 Pareto Cybernetics
+
+Clack is derived from and inspired by Rattle and AnTT:
+  Copyright 2026 Anthropic PBC
+  Licensed under the Apache License, Version 2.0
+  https://github.com/anthropics/rattle
+
+Specifically, Clack builds upon Rattle's design of Rust-like linear/affine
+ownership, path-sensitive borrow checking, MIR-centered contracts
+(requires/ensures/invariant/prove!), effect annotations (#[total],
+#[never_panics], #[unconfined]), Rust dialect compatibility, and AnTT proof
+export, extending them into a fast, cross-platform (macOS, Linux, Windows),
+content-addressed, agent-first toolchain.

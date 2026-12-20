@@ -1,0 +1,111 @@
+/* Clack Stage 0 command line. */
+#include "clack.h"
+
+static void help(FILE *out) {
+    fputs("Clack " CLACK_VERSION " — verified systems programming\n"
+          "Usage: clack <command> [path] [options] [-- program arguments ...]\n\n"
+          "  new <name>       Create a project with a contract and test\n"
+          "  build             Compile a project or a .cl, .rt or .rs file\n"
+          "  run               Build and run the program\n"
+          "  test | bench      Build and run the test or benchmark harness\n"
+          "  check | verify    Analyze without linking; verify reports proof status\n"
+          "  fmt [--check]     Format sources or check their formatting\n"
+          "  doctor            Inspect the native toolchain and cache\n"
+          "  cache [stats|gc]  Inspect or clear cached artifacts\n"
+          "  migrate           Import a Rust or Rattle file or Cargo project\n\n"
+          "Paths default to the current project. Build options:\n"
+          "  -o PATH                  Output artifact\n"
+          "  --release                Enable optimization\n"
+          "  --target TRIPLE          Select target (see doctor)\n"
+          "  --crate-type TYPE        bin, staticlib or cdylib\n"
+          "  --strict                 Require static verification\n"
+          "  --emit-evidence [PATH]   Write evidence (default .clack-evidence.json)\n"
+          "  --emit-antt DIR          Export proof obligations\n"
+          "  --emit-header PATH       Emit a C header\n"
+          "  --no-cache               Bypass shared cache reads and writes\n"
+          "  --json                   Machine-readable diagnostics or status\n"
+          "  -v, --verbose            Show compiler commands and cache hits\n"
+          "  -V, --version            Print version\n"
+          "  -h, --help               Print this help\n", out);
+}
+
+static bool eq(const char *a, const char *b) { return !strcmp(a, b); }
+
+static int usage_error(const char *what, const char *arg) {
+    fprintf(stderr, "clack: %s: %s\nTry 'clack --help' for usage.\n", what, arg);
+    return 2;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) { help(stderr); return 2; }
+    const char *cmd = NULL, *path = NULL;
+    BuildRequest req = {0};
+    bool fmt_check = false, build_opts = false;
+    for (int i = 1; i < argc; ++i) {
+        const char *a = argv[i];
+        if (eq(a, "--help") || eq(a, "-h")) { help(stdout); return 0; }
+        if (eq(a, "--version") || eq(a, "-V")) { puts("clack " CLACK_VERSION); return 0; }
+        if (eq(a, "--")) {
+            req.run_argc = argc - i - 1;
+            req.run_argv = argv + i + 1;
+            break;
+        }
+        if (*a != '-') {
+            if (!cmd) cmd = a;
+            else if (!path) path = a;
+            else return usage_error("unexpected argument (use -- before program arguments)", a);
+            continue;
+        }
+        if (eq(a, "--json")) { req.json_diag = true; continue; }
+        if (eq(a, "--check")) { fmt_check = true; continue; }
+        build_opts = true;
+        if (eq(a, "--emit-evidence") && (i + 1 == argc || argv[i + 1][0] == '-'))
+            req.evidence_path = ".clack-evidence.json";
+        else if (eq(a, "--release")) req.release = true;
+        else if (eq(a, "--strict")) req.verify_strict = true;
+        else if (eq(a, "--no-cache")) req.no_cache = true;
+        else if (eq(a, "--verbose") || eq(a, "-v")) req.verbose = true;
+        else {
+            struct { const char *flag; const char **dest; } options[] = {
+                {"-o", &req.output_path}, {"--target", &req.target},
+                {"--crate-type", &req.crate_type}, {"--emit-evidence", &req.evidence_path},
+                {"--emit-antt", &req.antt_out_dir}, {"--emit-header", &req.header_out_path}
+            };
+            size_t j;
+            for (j = 0; j < sizeof(options) / sizeof(*options); ++j) {
+                size_t n = strlen(options[j].flag);
+                if (strncmp(a, options[j].flag, n) || (a[n] && a[n] != '=')) continue;
+                const char *value = a[n] ? a + n + 1 : (i + 1 < argc ? argv[++i] : NULL);
+                if (!value || !*value || (!a[n] && *value == '-')) return usage_error("expected a value for", a);
+                *options[j].dest = value;
+                break;
+            }
+            if (j == sizeof(options) / sizeof(*options)) return usage_error("unknown option", a);
+        }
+    }
+    if (!cmd) return usage_error("missing command", "clack");
+    if (eq(cmd, "help")) { help(stdout); return 0; }
+    bool runs = eq(cmd, "run") || eq(cmd, "test") || eq(cmd, "bench");
+    bool builds = runs || eq(cmd, "build") || eq(cmd, "check") || eq(cmd, "verify");
+    if (req.run_argc && !runs) return usage_error("program arguments not accepted by", cmd);
+    if (fmt_check && !eq(cmd, "fmt")) return usage_error("--check is only valid for fmt", cmd);
+    if (build_opts && !builds) return usage_error("build option not accepted by", cmd);
+    if (req.json_diag && !builds && !eq(cmd, "doctor") && !eq(cmd, "cache"))
+        return usage_error("--json is not supported by", cmd);
+    if (eq(cmd, "new")) return path ? clack_cmd_new(path) : usage_error("expected project name", cmd);
+    if (eq(cmd, "doctor")) return path ? usage_error("unexpected argument", path) : clack_cmd_doctor(req.json_diag);
+    if (eq(cmd, "cache")) return clack_cmd_cache(path ? path : "stats", req.json_diag);
+    req.input_path = path ? path : ".";
+    if (eq(cmd, "fmt")) return clack_cmd_fmt(req.input_path, fmt_check);
+    if (eq(cmd, "migrate")) return clack_cmd_migrate(req.input_path);
+    if (eq(cmd, "build")) {
+        char output[4096];
+        return clack_cmd_build(&req, output, sizeof(output));
+    }
+    if (eq(cmd, "run")) return clack_cmd_run(&req);
+    if (eq(cmd, "test")) return clack_cmd_test(&req);
+    if (eq(cmd, "bench")) return clack_cmd_bench(&req);
+    if (eq(cmd, "check")) return clack_cmd_check(&req);
+    if (eq(cmd, "verify")) return clack_cmd_verify(&req);
+    return usage_error("unknown command", cmd);
+}

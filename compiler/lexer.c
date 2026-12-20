@@ -1,0 +1,343 @@
+#include "clack.h"
+#include <limits.h>
+#include <errno.h>
+
+/* Keep spelling in one table for diagnostics and maximal-munch scanning. */
+static const char *const names[] = {
+    "end of file", "identifier", "integer", "float", "string", "character",
+    "fn", "let", "mut", "pub", "struct", "enum", "impl", "trait",
+    "type", "const", "static", "mod", "use", "as", "in", "for",
+    "while", "loop", "if", "else", "match", "return", "break", "continue",
+    "true", "false", "self", "Self", "unsafe", "extern", "where", "ref",
+    "requires", "ensures", "invariant", "ghost", "old", "new",
+    "(", ")", "{", "}", "[", "]", ",", ";", ":", "::", ".", "..", "..=",
+    "->", "=>", "#", "?", "@", "!", "+", "-", "*", "/", "%",
+    "&", "|", "^", "~", "&&", "||", "=", "==", "!=", "<", "<=", ">", ">=",
+    "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="
+};
+_Static_assert(sizeof(names)/sizeof(*names) == TOK_CARETEQ + 1, "incomplete token table");
+
+const char *token_kind_name(TokenKind k) {
+    return (unsigned)k <= TOK_CARETEQ ? names[k] : "unknown token";
+}
+
+typedef struct Lexer {
+    Arena *arena;
+    const SourceFile *sf;
+    TokenList *out;
+    DiagList *diags;
+    bool rust;
+    size_t pos;
+    uint32_t line, col;
+    Token tok;
+} Lexer;
+
+static unsigned char peek(Lexer *l, size_t ahead) {
+    return ahead < l->sf->len - l->pos ? (unsigned char)l->sf->data[l->pos + ahead] : 0;
+}
+
+static unsigned char next(Lexer *l) {
+    if (l->pos == l->sf->len) return 0;
+    unsigned char c = (unsigned char)l->sf->data[l->pos++];
+    if (c == '\n') { ++l->line; l->col = 1; }
+    else if ((c & 0xc0) != 0x80) ++l->col;
+    return c;
+}
+
+static void error(Lexer *l, const char *msg) {
+    Span sp = l->tok.span;
+    sp.end = (uint32_t)l->pos;
+    diag_add(l->diags, DIAG_ERROR, "CL1001", sp, msg, NULL);
+}
+
+static void emit(Lexer *l, TokenKind kind) {
+    TokenList *out = l->out;
+    if (out->count == out->cap) {
+        if (out->cap > INT_MAX / 2) abort();
+        out->cap = out->cap ? out->cap * 2 : 128;
+        if ((size_t)out->cap > SIZE_MAX / sizeof(Token)) abort();
+        out->items = realloc(out->items, (size_t)out->cap * sizeof(Token));
+        if (!out->items) abort();
+    }
+    Token *t = &l->tok;
+    t->kind = kind;
+    t->span.end = (uint32_t)l->pos;
+    if (!t->text) {
+        t->len = l->pos - t->span.start;
+        t->text = l->sf->data ? l->sf->data + t->span.start : "";
+    }
+    out->items[out->count++] = *t;
+    /* Inline dialect selection takes effect before lexing subsequent items.
+     * Match tokens, not a substring in comments or strings. */
+    if (!l->rust && kind == TOK_RBRACKET && out->count >= 8) {
+        const Token *a = out->items + out->count - 8;
+        if (a[0].kind == TOK_HASH && a[1].kind == TOK_BANG && a[2].kind == TOK_LBRACKET &&
+            a[3].kind == TOK_IDENT && a[3].len == 7 && !memcmp(a[3].text, "dialect", 7) &&
+            a[4].kind == TOK_LPAREN && a[5].len == 4 &&
+            (!memcmp(a[5].text, "Rust", 4) || !memcmp(a[5].text, "rust", 4)) &&
+            a[6].kind == TOK_RPAREN) l->rust = true;
+    }
+}
+
+static bool space(unsigned char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+static bool digit(unsigned char c) { return c >= '0' && c <= '9'; }
+static bool ident_start(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128;
+}
+static bool ident_char(unsigned char c) { return ident_start(c) || digit(c); }
+static unsigned digit_value(unsigned char c) {
+    if (digit(c)) return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return 16;
+}
+
+static void identifier(Lexer *l) {
+    while (ident_char(peek(l, 0))) next(l);
+    size_t start = l->tok.span.start, n = l->pos - start;
+    const char *s = l->sf->data + start;
+    for (int k = TOK_FN; k <= (l->rust ? TOK_REF : TOK_NEW_KW); ++k) {
+        if (*names[k] == *s && strlen(names[k]) == n && !memcmp(s, names[k], n)) {
+            emit(l, (TokenKind)k);
+            return;
+        }
+    }
+    emit(l, TOK_IDENT);
+}
+
+static bool suffix(const char *s, size_t len, const char *name) {
+    return strlen(name) == len && !memcmp(s, name, len);
+}
+
+static void number(Lexer *l) {
+    unsigned base = 10;
+    if (peek(l, 0) == '0') {
+        switch (peek(l, 1)) {
+        case 'x': case 'X': base = 16; break;
+        case 'o': case 'O': base = 8; break;
+        case 'b': case 'B': base = 2; break;
+        }
+        if (base != 10) { next(l); next(l); }
+    }
+    uint64_t value = 0;
+    bool digits = false, overflow = false, floating = false;
+    while (peek(l, 0) == '_' || digit_value(peek(l, 0)) < base) {
+        unsigned char c = next(l);
+        if (c == '_') continue;
+        digits = true;
+        unsigned d = digit_value(c);
+        if (value > (UINT64_MAX - d) / base) overflow = true;
+        value = value * base + d;
+    }
+    if (!digits) error(l, "expected digits after integer base prefix");
+    /* Don't swallow ranges, member access, or tuple indices. */
+    bool index = l->out->count && l->out->items[l->out->count - 1].kind == TOK_DOT;
+    if (!index && base == 10 && peek(l, 0) == '.' && peek(l, 1) != '.' && !ident_start(peek(l, 1))) {
+        floating = true;
+        next(l);
+        while (digit(peek(l, 0)) || peek(l, 0) == '_') next(l);
+    }
+    if (base == 10 && (peek(l, 0) == 'e' || peek(l, 0) == 'E')) {
+        floating = true;
+        next(l);
+        if (peek(l, 0) == '+' || peek(l, 0) == '-') next(l);
+        bool exponent = false;
+        while (digit(peek(l, 0)) || peek(l, 0) == '_') {
+            if (digit(next(l))) exponent = true;
+        }
+        if (!exponent) error(l, "expected exponent digits");
+    }
+    size_t end = l->pos;
+    while (ident_char(peek(l, 0))) next(l);
+    if (l->pos != end) {
+        const char *s = l->sf->data + end;
+        size_t n = l->pos - end;
+        if (base == 10 && (suffix(s, n, "f32") || suffix(s, n, "f64"))) floating = true;
+        else if (floating || (*s != 'i' && *s != 'u') ||
+                 !(suffix(s+1,n-1,"8") || suffix(s+1,n-1,"16") || suffix(s+1,n-1,"32") ||
+                   suffix(s+1,n-1,"64") || suffix(s+1,n-1,"128") || suffix(s+1,n-1,"size")))
+            error(l, "invalid digit or numeric suffix");
+    }
+    if (floating) {
+        StrBuf clean = {0};
+        for (size_t i = l->tok.span.start; i < end; ++i)
+            if (l->sf->data[i] != '_') sb_push_char(&clean, l->sf->data[i]);
+        errno = 0;
+        l->tok.float_val = strtod(clean.data, NULL);
+        if (errno == ERANGE) error(l, "floating-point literal out of range");
+        sb_free(&clean);
+        emit(l, TOK_FLOAT_LIT);
+    } else {
+        if (overflow) error(l, "integer literal exceeds 64 bits");
+        l->tok.int_val = (int64_t)value;
+        emit(l, TOK_INT_LIT);
+    }
+}
+
+static void utf8(StrBuf *sb, uint32_t cp) {
+    if (cp <= 0x7f) { sb_push_char(sb, (char)cp); return; }
+    if (cp <= 0x7ff) sb_push_char(sb, (char)(0xc0 | (cp >> 6)));
+    else {
+        if (cp <= 0xffff) sb_push_char(sb, (char)(0xe0 | (cp >> 12)));
+        else {
+            sb_push_char(sb, (char)(0xf0 | (cp >> 18)));
+            sb_push_char(sb, (char)(0x80 | ((cp >> 12) & 63)));
+        }
+        sb_push_char(sb, (char)(0x80 | ((cp >> 6) & 63)));
+    }
+    sb_push_char(sb, (char)(0x80 | (cp & 63)));
+}
+
+static bool scalar(uint32_t cp) { return cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff); }
+
+static uint32_t escape(Lexer *l) {
+    unsigned char c = next(l);
+    switch (c) {
+    case '\\': case '\'': case '"': return c;
+    case 'n': return '\n'; case 't': return '\t'; case 'r': return '\r';
+    case '0': return 0; case 'b': return '\b'; case 'f': return '\f';
+    case 'x': {
+        unsigned a = digit_value(peek(l, 0)), b = digit_value(peek(l, 1));
+        if (a >= 16 || b >= 16) { error(l, "expected two hexadecimal escape digits"); return 0; }
+        next(l); next(l);
+        return 16*a + b;
+    }
+    case 'u': {
+        if (peek(l, 0) != '{') { error(l, "expected `{` in Unicode escape"); return 0; }
+        next(l);
+        uint32_t cp = 0;
+        unsigned count = 0;
+        while (peek(l, 0) == '_' || digit_value(peek(l, 0)) < 16) {
+            unsigned char d = next(l);
+            if (d == '_') continue;
+            cp = cp * 16 + digit_value(d);
+            ++count;
+        }
+        if (!count || count > 6 || !scalar(cp) || peek(l, 0) != '}') {
+            error(l, "invalid Unicode escape"); return 0;
+        }
+        next(l);
+        return cp;
+    }
+    default: error(l, "unknown escape sequence"); return c;
+    }
+}
+
+static void quoted(Lexer *l) {
+    unsigned char quote = next(l);
+    StrBuf value = {0};
+    size_t count = 0;
+    while (l->pos < l->sf->len && peek(l, 0) != quote) {
+        if (quote == '\'' && peek(l, 0) == '\n') break;
+        unsigned char c = next(l);
+        uint32_t cp = c;
+        if (c == '\\') {
+            if (peek(l, 0) == '\n' || (peek(l, 0) == '\r' && peek(l, 1) == '\n')) {
+                while (space(peek(l, 0))) next(l);
+                continue;
+            }
+            cp = escape(l);
+        } else if (c >= 128) {
+            unsigned more = c < 0xc2 || c > 0xf4 ? 0 : c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+            cp = c & (0x7f >> (more + 1));
+            unsigned j = 0;
+            for (; j < more && (peek(l, 0) & 0xc0) == 0x80; ++j) cp = cp * 64 + (next(l) & 63);
+            if (!more || j != more || !scalar(cp) || (more == 2 && cp < 0x800) || (more == 3 && cp < 0x10000)) {
+                error(l, "invalid UTF-8 literal"); cp = 0xfffd;
+            }
+        }
+        if (quote == '\'') l->tok.int_val = cp;
+        utf8(&value, cp);
+        ++count;
+    }
+    if (peek(l, 0) != quote) error(l, quote == '\'' ? "unterminated character literal" : "unterminated string");
+    else next(l);
+    if (quote == '\'' && count != 1) error(l, "character literal must contain one character");
+    l->tok.text = arena_strndup(l->arena, value.data, value.len);
+    l->tok.len = value.len;
+    sb_free(&value);
+    emit(l, quote == '\'' ? TOK_CHAR_LIT : TOK_STR_LIT);
+}
+
+static bool raw_string(Lexer *l) {
+    size_t marks = 0;
+    while (peek(l, 1 + marks) == '#') ++marks;
+    if (peek(l, 1 + marks) != '"') return false;
+    for (size_t i = 0; i < marks + 2; ++i) next(l);
+    size_t start = l->pos;
+    while (l->pos < l->sf->len) {
+        if (next(l) != '"') continue;
+        size_t n = 0;
+        while (n < marks && peek(l, n) == '#') ++n;
+        if (n != marks) continue;
+        l->tok.len = l->pos - 1 - start;
+        l->tok.text = arena_strndup(l->arena, l->sf->data + start, l->tok.len);
+        while (n--) next(l);
+        emit(l, TOK_STR_LIT);
+        return true;
+    }
+    error(l, "unterminated raw string");
+    return true;
+}
+
+static void block_comment(Lexer *l) {
+    size_t depth = 1;
+    next(l); next(l);
+    while (depth && l->pos < l->sf->len) {
+        unsigned char c = next(l);
+        if (c == '/' && peek(l, 0) == '*') { next(l); ++depth; }
+        else if (c == '*' && peek(l, 0) == '/') { next(l); --depth; }
+    }
+    if (depth) error(l, "unterminated block comment");
+}
+
+static void punctuation(Lexer *l) {
+    size_t best = 0;
+    TokenKind kind = TOK_EOF;
+    for (int k = TOK_LPAREN; k <= TOK_CARETEQ; ++k) {
+        if (*names[k] != peek(l, 0)) continue;
+        size_t len = strlen(names[k]);
+        if (len > best && len <= l->sf->len - l->pos && !memcmp(names[k], l->sf->data + l->pos, len)) {
+            kind = (TokenKind)k;
+            best = len;
+        }
+    }
+    if (!best) { next(l); error(l, "unexpected character"); return; }
+    while (best--) next(l);
+    emit(l, kind);
+}
+
+bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect, TokenList *out, DiagList *diags) {
+    *out = (TokenList){0};
+    int errors = diags->error_count;
+    Lexer lexer = {.arena=arena, .sf=sf, .out=out, .diags=diags,
+                   .rust=rust_dialect || sf->is_rust_dialect, .line=1, .col=1};
+    Lexer *l = &lexer;
+    const char *ext = sf->path ? strrchr(sf->path, '.') : NULL;
+    if (ext && !strcmp(ext, ".rs")) l->rust = true;
+    if (sf->len >= UINT32_MAX) {
+        diag_add(diags, DIAG_ERROR, "CL1001", (Span){sf->id,0,0,1,1}, "source exceeds 32-bit span limit", NULL);
+        return false;
+    }
+    if (sf->len >= 3 && !memcmp(sf->data, "\xef\xbb\xbf", 3)) l->pos = 3;
+    for (;;) {
+        while (space(peek(l, 0))) next(l);
+        l->tok = (Token){.span = {sf->id, (uint32_t)l->pos, 0, l->line, l->col}};
+        if (l->pos == sf->len) {
+            /* TokenList has no module metadata; carry the dialect on EOF. */
+            l->tok.int_val = l->rust;
+            emit(l, TOK_EOF);
+            break;
+        }
+        unsigned char c = peek(l, 0);
+        if (c == '/' && peek(l, 1) == '/') {
+            while (l->pos < sf->len && peek(l, 0) != '\n') next(l);
+        } else if (c == '/' && peek(l, 1) == '*') block_comment(l);
+        else if (c == 'r' && raw_string(l)) continue;
+        else if (c == '"' || c == '\'') quoted(l);
+        else if (digit(c)) number(l);
+        else if (ident_start(c)) identifier(l);
+        else punctuation(l);
+    }
+    return errors == diags->error_count;
+}

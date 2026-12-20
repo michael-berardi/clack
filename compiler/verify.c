@@ -1,0 +1,684 @@
+/* Abstract interpreter for typed Clack MIR.  Assertions are queries, not
+ * assumptions.  Only preconditions and actual control-flow edges refine state.
+ * An instruction is safe iff it was proved on EVERY path reaching it. */
+#include "clack.h"
+#include <limits.h>
+#include <inttypes.h>
+
+static bool eq(const char *a,const char *b) { return a && b && !strcmp(a,b); }
+static char *name(Expr *e) {
+    if (!e) return NULL;
+    return e->method_name?e->method_name:e->path_len?e->path_segs[e->path_len-1]:e->str_val;
+}
+static Expr *operand(Expr *e) { return e->rhs?e->rhs:e->lhs; }
+static int64_t min64(int64_t a,int64_t b) { return a<b?a:b; }
+static int64_t max64(int64_t a,int64_t b) { return a>b?a:b; }
+static bool add(int64_t x,int64_t y,int64_t *z) {
+    if ((y>0 && x>INT64_MAX-y)||(y<0 && x<INT64_MIN-y)) return false;
+    *z=x+y; return true;
+}
+static bool sub(int64_t x,int64_t y,int64_t *z) {
+    if ((y<0 && x>INT64_MAX+y)||(y>0 && x<INT64_MIN+y)) return false;
+    *z=x-y; return true;
+}
+static bool mul(int64_t x,int64_t y,int64_t *z) {
+    if (x>0 && (y>INT64_MAX/x || y<INT64_MIN/x)) return false;
+    if (x<0 && ((y>0 && x<INT64_MIN/y)||(y<0 && x<INT64_MAX/y))) return false;
+    *z=x*y; return true;
+}
+/* Affine terms are immutable symbols, not mutable local numbers. Non-affine
+ * values still carry intervals. Zero symbol denotes an absent term. */
+typedef struct { int x,y; int64_t c; bool valid; } Form;
+typedef struct { int64_t lo,hi; bool known,nz; Form form; } Value;
+typedef struct { Form a,b; TokenKind op; } Fact;
+#define MAX_FACTS 64
+typedef struct {
+    Fact facts[MAX_FACTS];
+    int count;
+    Value v[];
+} Env;
+typedef struct {
+    int first,count,queries;
+    bool visited,safe;
+} Check;
+typedef struct {
+    Arena *arena;
+    const SemaProgram *s;
+    MirFunc *f;
+    VerifyReport *report;
+    DiagList *d;
+    Check **checks;
+    Env **headers;
+    int next_symbol,steps;
+    size_t bytes;
+    bool incomplete;
+} Context;
+typedef struct {
+    Context *c;
+    Env *env;
+    int result;
+    Item *callee;
+    MirInst *args;
+    bool pre,post;
+} Eval;
+static Value literal(int64_t n) { return (Value){n,n,true,n!=0,{0,0,n,true}}; }
+static Value range(int64_t lo,int64_t hi) { return (Value){.lo=lo,.hi=hi,.known=true,.nz=lo>0||hi<0}; }
+static int bits(const char *t) {
+    if (!t || (*t!='i' && *t!='u')) return 0;
+    if (eq(t+1,"8")) return 8;
+    if (eq(t+1,"16")) return 16;
+    if (eq(t+1,"32")) return 32;
+    if (eq(t+1,"64")) return 64;
+    return 0;
+}
+static Value domain(const char *t) {
+    if (eq(t,"bool")) return range(0,1);
+    int w=bits(t);
+    if (!w || (w==64 && *t=='u')) return (Value){0};
+    if (w==64) return range(INT64_MIN,INT64_MAX);
+    if (*t=='u') return range(0,(INT64_C(1)<<w)-1);
+    int64_t h=INT64_C(1)<<(w-1); return range(-h,h-1);
+}
+/* Never carry a wide affine identity through an implicit narrowing. */
+static bool fits(Value v,const char *t) {
+    int w=bits(t);
+    if (!v.known || !w || w==64) return true;
+    Value d=domain(t);
+    return v.lo>=d.lo && v.hi<=d.hi;
+}
+static bool single(Value a) { return a.known && a.lo==a.hi; }
+static bool nonzero(Value a) { return a.known && (a.nz || a.lo>0 || a.hi<0); }
+static Form form(Value a) { return a.form.valid?a.form:single(a)?literal(a.lo).form:(Form){0}; }
+static bool same(Form a,Form b) {
+    return a.valid && b.valid && a.x==b.x && a.y==b.y && a.c==b.c;
+}
+static Form combine(Form a,Form b,bool minus) {
+    if (!a.valid || !b.valid) return (Form){0};
+    int ids[]={a.x,a.y,minus?-b.x:b.x,minus?-b.y:b.y};
+    for (int i=0;i<4;i++) for (int j=i+1;j<4;j++) if (ids[i]==-ids[j]) ids[i]=ids[j]=0;
+    Form r={.valid=true};
+    for (int i=0;i<4;i++) if (ids[i]) {
+        if (!r.x) r.x=ids[i]; else if (!r.y) r.y=ids[i]; else return (Form){0};
+    }
+    if (r.y && r.y<r.x) { int t=r.x;r.x=r.y;r.y=t; }
+    r.valid=minus?sub(a.c,b.c,&r.c):add(a.c,b.c,&r.c);
+    return r;
+}
+static TokenKind negate(TokenKind op) {
+    switch (op) {
+    case TOK_EQEQ:return TOK_NEQ; case TOK_NEQ:return TOK_EQEQ;
+    case TOK_LT:return TOK_GE; case TOK_LE:return TOK_GT;
+    case TOK_GT:return TOK_LE; case TOK_GE:return TOK_LT;
+    default:return TOK_EOF;
+    }
+}
+static TokenKind swap(TokenKind op) {
+    switch (op) {
+    case TOK_LT:return TOK_GT; case TOK_LE:return TOK_GE;
+    case TOK_GT:return TOK_LT; case TOK_GE:return TOK_LE;
+    default:return op;
+    }
+}
+static bool implies(Form a,Form b,TokenKind want,Fact fact) {
+    Form q=combine(a,b,true), f=combine(fact.a,fact.b,true);
+    if (!q.valid || !f.valid || q.x!=f.x || q.y!=f.y) return false;
+    int64_t delta;
+    if (!sub(q.c,f.c,&delta)) return false;
+    switch (fact.op) {
+    case TOK_EQEQ: return (want==TOK_EQEQ && delta==0) || (want==TOK_NEQ && delta!=0) ||
+                           (want==TOK_LT && delta<0) || (want==TOK_LE && delta<=0);
+    case TOK_NEQ: return want==TOK_NEQ && delta==0;
+    case TOK_LT: return ((want==TOK_LT || want==TOK_NEQ) && delta<=0) || (want==TOK_LE && delta<=1);
+    case TOK_LE: return ((want==TOK_LT || want==TOK_NEQ) && delta<0) || (want==TOK_LE && delta<=0);
+    default: return false;
+    }
+}
+static bool proves(Env *env,Value a,TokenKind op,Value b) {
+    if (!a.known || !b.known) return false;
+    if (op==TOK_GT || op==TOK_GE) return proves(env,b,swap(op),a);
+    if (op==TOK_LT && a.hi<b.lo) return true;
+    if (op==TOK_LE && a.hi<=b.lo) return true;
+    if (op==TOK_EQEQ && single(a) && single(b) && a.lo==b.lo) return true;
+    if (op==TOK_NEQ && (a.lo>b.hi || b.lo>a.hi || (single(b)&&!b.lo&&nonzero(a)) || (single(a)&&!a.lo&&nonzero(b)))) return true;
+    Form x=form(a),y=form(b);
+    if (implies(x,y,op,(Fact){literal(0).form,literal(0).form,TOK_EQEQ})) return true;
+    for (int i=0;i<env->count;i++) {
+        Fact f=env->facts[i];
+        if (implies(x,y,op,f)) return true;
+        if (op==TOK_NEQ || op==TOK_EQEQ || f.op==TOK_EQEQ)
+            if (implies(y,x,swap(op),f)) return true;
+    }
+    return false;
+}
+static void tighten(Env *env,int n,Value a,TokenKind op,Value b) {
+    if (!a.form.valid) return;
+    for (int i=0;i<n;i++) {
+        Value *v=&env->v[i];
+        if (!same(v->form,a.form)) continue;
+        if (op==TOK_NEQ && single(b) && !b.lo) v->nz=true;
+        if (op==TOK_EQEQ || op==TOK_LE || op==TOK_LT) v->hi=min64(v->hi,b.hi-(op==TOK_LT && b.hi>INT64_MIN));
+        if (op==TOK_EQEQ || op==TOK_GE || op==TOK_GT) v->lo=max64(v->lo,b.lo+(op==TOK_GT && b.lo<INT64_MAX));
+    }
+}
+static bool assume(Context *c,Env *env,Value a,TokenKind op,Value b) {
+    if (!a.known || !b.known) return true;
+    if (proves(env,a,negate(op),b)) return false;
+    tighten(env,c->f->local_count,a,op,b); tighten(env,c->f->local_count,b,swap(op),a);
+    if (op==TOK_GT || op==TOK_GE) { Value t=a;a=b;b=t; op=swap(op); }
+    if (form(a).valid && form(b).valid && env->count<MAX_FACTS)
+        env->facts[env->count++]=(Fact){form(a),form(b),op};
+    return true;
+}
+static Value arithmetic(TokenKind op,Value a,Value b,const char *t) {
+    Value limit=domain(t), r={.known=true};
+    if (!a.known || !b.known || !limit.known) return (Value){0};
+    int64_t vals[4];
+    switch (op) {
+    case TOK_PLUS: case TOK_MINUS:
+        r.form=combine(form(a),form(b),op==TOK_MINUS);
+        if (r.form.valid && !r.form.x && !r.form.y) r.lo=r.hi=r.form.c;
+        else if (op==TOK_PLUS) {
+            if (!add(a.lo,b.lo,&r.lo) || !add(a.hi,b.hi,&r.hi)) return (Value){0};
+        } else if (!sub(a.lo,b.hi,&r.lo) || !sub(a.hi,b.lo,&r.hi)) return (Value){0};
+        break;
+    case TOK_STAR:
+        if (!mul(a.lo,b.lo,&vals[0]) || !mul(a.lo,b.hi,&vals[1]) ||
+            !mul(a.hi,b.lo,&vals[2]) || !mul(a.hi,b.hi,&vals[3])) return (Value){0};
+        r.lo=r.hi=vals[0];
+        for (int i=1;i<4;i++) { r.lo=min64(r.lo,vals[i]); r.hi=max64(r.hi,vals[i]); }
+        break;
+    case TOK_SLASH: case TOK_PERCENT:
+        if (!nonzero(b) || (a.lo<=limit.lo && limit.lo<0 && b.lo<=-1 && b.hi>=-1)) return (Value){0};
+        if (single(a) && single(b)) {
+            if (a.lo==INT64_MIN && b.lo==-1) return (Value){0};
+            r.lo=r.hi=op==TOK_SLASH?a.lo/b.lo:a.lo%b.lo; break;
+        }
+        if (op==TOK_SLASH && b.lo>0) {
+            int64_t q1=a.lo/b.lo, q2=a.lo/b.hi, q3=a.hi/b.lo, q4=a.hi/b.hi;
+            r.lo=min64(min64(q1,q2),min64(q3,q4));
+            r.hi=max64(max64(q1,q2),max64(q3,q4));
+            break;
+        }
+        if (op==TOK_PERCENT && b.lo>0 && a.lo>=0) {
+            r.lo=0; r.hi=min64(a.hi, b.hi-1); break;
+        }
+        return limit;
+    default:return (Value){0};
+    }
+    if (r.lo<limit.lo || r.hi>limit.hi) return (Value){0};
+    return r;
+}
+static Value get(Env *env,int id) { return id<0?(Value){0}:env->v[id]; }
+static Value resolve(Eval *ev,char *n) {
+    if (!n) return (Value){0};
+    MirFunc *f=ev->c->f;
+    if (ev->pre || ev->post || ev->callee) {
+        /* Contracts are declared outside the body. MIR parameter places are
+         * allocated in signature order, before any body-local bindings. */
+        Item *fn=ev->callee?ev->callee:f->ast_item;
+        bool result=ev->post && eq(n,"result");
+        for (int i=0;i<fn->param_count;i++) if (eq(fn->params[i].name,n)) {
+            if (result) return (Value){0}; /* ambiguous */
+            Value v=get(ev->env,ev->callee?ev->args[i].src1:i);
+            TypeExpr *t=fn->params[i].type;
+            return fits(v,t?t->name:NULL)?v:(Value){0};
+        }
+        if (result) {
+            Value v=get(ev->env,ev->result);
+            return fits(v,fn->ret_type?fn->ret_type->name:NULL)?v:(Value){0};
+        }
+    } else {
+        int found=-1;
+        for (int i=0;i<f->local_count;i++) if (eq(n,f->locals[i].name)) {
+            if (found>=0) return (Value){0}; /* never guess across shadowing */
+            found=i;
+        }
+        if (found>=0) return get(ev->env,found);
+    }
+    if (ev->c->s->module_count==1) for (int i=0;i<ev->c->s->const_count;i++) {
+        Item *c=ev->c->s->all_consts[i];
+        if (c->kind==ITEM_CONST && eq(c->name,n) && c->init_expr && c->init_expr->kind==EXPR_INT) {
+            Value v=literal(c->init_expr->int_val);
+            return fits(v,c->value_type?c->value_type->name:NULL)?v:(Value){0};
+        }
+    }
+    return (Value){0};
+}
+static int64_t array_size(const char *t) {
+    if (t && *t=='&') t+=!strncmp(t,"&mut ",5)?5:1;
+    if (t && *t=='[' && strchr(t+1,'[')) return -1;
+    const char *p=t && *t=='['?strrchr(t,';'):NULL;
+    if (!p) return -1;
+    char *end=NULL; int64_t n=strtoll(p+1,&end,10);
+    return end && eq(end,"]")?n:-1;
+}
+static Value eval(Eval *ev,Expr *e) {
+    if (!e) return (Value){0};
+    switch (e->kind) {
+    case EXPR_INT:
+        if (e->resolved_type && *e->resolved_type=='u' && e->int_val<0) break;
+        return fits(literal(e->int_val),e->resolved_type)?literal(e->int_val):(Value){0};
+    case EXPR_BOOL:return literal(e->bool_val);
+    case EXPR_IDENT:return resolve(ev,name(e));
+    case EXPR_BLOCK: if (!e->stmt_count) return eval(ev,e->tail_expr); break;
+    case EXPR_METHOD_CALL: if (eq(name(e),"len")) {
+        Expr *r=e->callee?e->callee:e->lhs;
+        int64_t n=array_size(r?r->resolved_type:NULL);
+        if (n>=0) return literal(n);
+    } break;
+    case EXPR_UNARY: {
+        Value a=eval(ev,operand(e));
+        if (e->op==TOK_MINUS) return arithmetic(TOK_MINUS,literal(0),a,e->resolved_type);
+        if (e->op==TOK_BANG && single(a) && eq(e->resolved_type,"bool")) return literal(!a.lo);
+        break;
+    }
+    case EXPR_BINARY: {
+        Value a=eval(ev,e->lhs), b=eval(ev,e->rhs);
+        if (e->op==TOK_ANDAND || e->op==TOK_OROR) {
+            if (single(a) && (a.lo!=0)==(e->op==TOK_OROR)) return a;
+            if (single(a) && single(b)) return b;
+        } else if (negate(e->op)!=TOK_EOF) {
+            if (proves(ev->env,a,e->op,b)) return literal(1);
+            if (proves(ev->env,a,negate(e->op),b)) return literal(0);
+        } else return arithmetic(e->op,a,b,e->resolved_type);
+        break;
+    }
+    default: break;
+    }
+    return (Value){0};
+}
+static bool refine(Eval *ev,Expr *e,bool truth) {
+    if (!e) return true;
+    if (e->kind==EXPR_BLOCK && !e->stmt_count) return refine(ev,e->tail_expr,truth);
+    if (e->kind==EXPR_UNARY && e->op==TOK_BANG) return refine(ev,operand(e),!truth);
+    if (e->kind==EXPR_BINARY) {
+        if ((truth && e->op==TOK_ANDAND) || (!truth && e->op==TOK_OROR))
+            return refine(ev,e->lhs,truth) && refine(ev,e->rhs,truth);
+        if (negate(e->op)!=TOK_EOF)
+            return assume(ev->c,ev->env,eval(ev,e->lhs),truth?e->op:negate(e->op),eval(ev,e->rhs));
+    }
+    if (e->kind==EXPR_IDENT && eq(e->resolved_type,"bool"))
+        return assume(ev->c,ev->env,resolve(ev,name(e)),TOK_EQEQ,literal(truth));
+    return true;
+}
+static const char *operator_name(TokenKind op) {
+    switch (op) {
+    case TOK_PLUSEQ:return "+="; case TOK_MINUSEQ:return "-="; case TOK_STAREQ:return "*=";
+    case TOK_SLASHEQ:return "/="; case TOK_PERCENTEQ:return "%=";
+    case TOK_PLUS:return "+"; case TOK_MINUS:return "-"; case TOK_STAR:return "*";
+    case TOK_SLASH:return "/"; case TOK_PERCENT:return "%"; case TOK_BANG:return "!";
+    case TOK_EQEQ:return "=="; case TOK_NEQ:return "!="; case TOK_LT:return "<";
+    case TOK_LE:return "<="; case TOK_GE:return ">="; case TOK_GT:return ">";
+    case TOK_ANDAND:return "&&"; case TOK_OROR:return "||";
+    case TOK_SHL:return "<<"; case TOK_SHR:return ">>";
+    default:return "?";
+    }
+}
+static void describe(StrBuf *s,Expr *e) {
+    if (!e) { sb_push_str(s,"<MIR>"); return; }
+    switch (e->kind) {
+    case EXPR_INT: sb_printf(s,"%" PRId64,e->int_val); break;
+    case EXPR_BOOL: sb_push_str(s,e->bool_val?"true":"false"); break;
+    case EXPR_BLOCK: describe(s,e->tail_expr); break;
+    case EXPR_BINARY: case EXPR_ASSIGN:
+        sb_push_char(s,'('); describe(s,e->lhs); sb_printf(s," %s ",operator_name(e->op)); describe(s,e->rhs); sb_push_char(s,')'); break;
+    case EXPR_INDEX: describe(s,e->lhs); sb_push_char(s,'['); describe(s,e->rhs); sb_push_char(s,']'); break;
+    case EXPR_UNARY: sb_push_str(s,operator_name(e->op)); describe(s,operand(e)); break;
+    case EXPR_FIELD: describe(s,e->lhs); sb_push_char(s,'.'); sb_push_str(s,name(e)?name(e):"?"); break;
+    default: sb_push_str(s,name(e)?name(e):"<expression>"); break;
+    }
+}
+static void query(Context *c,Check *test,MirInst *in,char *kind,Expr *expr,bool ok,bool runtime) {
+    VerifyReport *r=c->report;
+    ObligStatus status=ok?OBLIG_PROVED:runtime?OBLIG_RUNTIME_CHECKED:OBLIG_UNPROVED;
+    int offset=test->queries++;
+    if (offset>=test->count) {
+        if (!offset) test->first=r->count;
+        test->count++;
+        if (r->cap==r->count) {
+            r->cap=r->cap?2*r->cap:32;
+            ProofObligation *lst=arena_alloc(c->arena,sizeof(*lst)*r->cap);
+            if (r->count) memcpy(lst,r->obligations,sizeof(*lst)*r->count);
+            r->obligations=lst;
+        }
+        StrBuf s; sb_init(&s); describe(&s,expr);
+        r->obligations[r->count++]=(ProofObligation){.func_name=c->f->name,.kind=kind,.span=in->span,
+            .expr_text=arena_strdup(c->arena,s.data?s.data:"?"),.status=status};
+        sb_free(&s);
+    } else {
+        ProofObligation *o=&r->obligations[test->first+offset];
+        if (status>o->status) o->status=status;
+    }
+    test->safe &= ok;
+}
+static Value fresh(Context *c,int id) {
+    Value v=domain(c->f->locals[id].type_name);
+    if (v.known) v.form=(Form){.valid=true,.x=++c->next_symbol};
+    return v;
+}
+static bool valid_result(Value v) { return single(v) && v.lo==1; }
+static void calls(Context *c,Env *env,Check *test,MirInst *in,int position) {
+    bool ambiguous=false;
+    Item *callee=NULL;
+    for (int i=0;i<c->s->fn_count+c->s->extern_fn_count;i++) {
+        Item *f=i<c->s->fn_count?c->s->all_fns[i]:c->s->all_extern_fns[i-c->s->fn_count];
+        if (eq(f->name,in->str_val)) { ambiguous|=callee!=NULL; callee=f; }
+    }
+    if (ambiguous) query(c,test,in,"requires",in->expr_ref,false,false);
+    else if (callee) {
+        bool mapped=in->int_val==callee->param_count && in->int_val<=position && in->int_val>=0;
+        Eval ev={.c=c,.env=env,.callee=callee,.args=mapped?in-in->int_val:NULL,.result=-1};
+        for (int i=0;i<callee->requires_count;i++) {
+            Expr *e=callee->requires_clauses[i];
+            query(c,test,in,"requires",e,mapped && valid_result(eval(&ev,e)),false);
+        }
+    }
+    /* The abstract domain has no heap or alias model. A potentially mutating
+     * call must not preserve numeric facts about address-taken variables. */
+    for (int b=0;b<c->f->block_count;b++) {
+        MirBlock *bb=&c->f->blocks[b];
+        for (int j=0;j<bb->inst_count;j++) {
+            MirInst *a=&bb->insts[j];
+            if (a->op==MIR_BORROW_MUT && a->src1>=0) env->v[a->src1]=fresh(c,a->src1);
+        }
+    }
+}
+static void execute(Context *c,Env *env,int b,int pos) {
+    MirInst *in=&c->f->blocks[b].insts[pos];
+    Check *test=&c->checks[b][pos];
+    if (!test->visited) test->safe=true;
+    test->visited=true; test->queries=0;
+    int x=in->src1,y=in->src2,z=in->dst;
+    const char *t=z>=0?c->f->locals[z].type_name:NULL;
+    Value a=get(env,x),v=get(env,y),r={0};
+    Eval ev={.c=c,.env=env,.result=x,.pre=in->op==MIR_REQUIRE,.post=in->op==MIR_ENSURE};
+    Expr *expr=in->expr_ref;
+    TokenKind op=in->bin_op;
+    switch (in->op) {
+    case MIR_CONST_BOOL: case MIR_CONST_INT:
+        if (in->op==MIR_CONST_BOOL || (t && *t!='u') || in->int_val>=0 ||
+            (bits(t)>0 && bits(t)<64)) r=literal(in->int_val);
+        break;
+    case MIR_ASSIGN: case MIR_MOVE: r=a; break;
+    case MIR_REQUIRE:
+        /* Function preconditions are premises, not successful proof queries.
+         * Callers must establish them; an inconsistent premise gives no proof. */
+        refine(&ev,expr,true); break;
+    case MIR_ENSURE: case MIR_PROVE: case MIR_INVARIANT:
+        query(c,test,in,in->op==MIR_ENSURE?"ensures":in->op==MIR_PROVE?"prove":"invariant",expr,
+              valid_result(eval(&ev,expr)),false);
+        break;
+    case MIR_UNOP:
+        if (op==TOK_MINUS && !eq(t,"f32") && !eq(t,"f64")) {
+            r=arithmetic(TOK_MINUS,literal(0),a,t);
+            query(c,test,in,"overflow",expr,r.known,true);
+        } else if (op==TOK_BANG && eq(t,"bool") && single(a)) r=literal(!a.lo);
+        break;
+    case MIR_BINOP:
+        if (negate(op)!=TOK_EOF) {
+            if (proves(env,a,op,v)) r=literal(1);
+            else if (proves(env,a,negate(op),v)) r=literal(0);
+            break;
+        }
+        if (eq(t,"f32") || eq(t,"f64")) break;
+        if (op==TOK_SHL || op==TOK_SHR) {
+            query(c,test,in,"shift",expr,v.known && v.lo>=0 && v.hi<bits(t),true);
+        } else if (op==TOK_PLUS || op==TOK_MINUS || op==TOK_STAR || op==TOK_SLASH || op==TOK_PERCENT) {
+            if (op==TOK_SLASH || op==TOK_PERCENT)
+                query(c,test,in,"div_zero",expr,proves(env,v,TOK_NEQ,literal(0)),true);
+            r=arithmetic(op,a,v,t);
+            query(c,test,in,"overflow",expr,r.known,true);
+        }
+        break;
+    case MIR_INDEX: {
+        int64_t size=x>=0?array_size(c->f->locals[x].type_name):-1;
+        query(c,test,in,"bounds",expr,size>=0 && v.known && v.lo>=0 && v.hi<size,true);
+        break;
+    }
+    case MIR_CALL: case MIR_FFI_CALL: calls(c,env,test,in,pos); break;
+    case MIR_NOP:
+        if (expr && expr->kind==EXPR_IDENT && z>=0 && x<0) r=resolve(&ev,name(expr));
+        break;
+    case MIR_UNSAFE_MARK:
+        for (int i=0;i<c->f->local_count;i++) env->v[i]=fresh(c,i);
+        break;
+    default: break;
+    }
+    if (z>=0) {
+        if (expr && expr->kind==EXPR_ASSIGN && expr->lhs && expr->lhs->kind!=EXPR_IDENT) {
+            for (int i=0;i<c->f->local_count;i++) if (c->f->locals[i].name[0]!='%') env->v[i]=fresh(c,i);
+        }
+        if (!fits(r,t)) {
+            query(c,test,in,"narrowing",expr,false,false);
+            r=(Value){0};
+        }
+        if (!r.known) r=fresh(c,z);
+        else if (!r.form.valid && !single(r)) r.form=(Form){.valid=true,.x=++c->next_symbol};
+        env->v[z]=r;
+    }
+}
+/* At a loop backedge widen only the places written on a cycle. Invariant
+ * intervals may be retained if they are closed under every backedge; all
+ * other endpoints widen to the underlying machine bounds. */
+static Env *copy_env(Context *c,Env *env) {
+    Env *r=malloc(c->bytes);
+    if (!r) { c->incomplete=true; return NULL; }
+    if (env) memcpy(r,env,c->bytes); else memset(r,0,c->bytes);
+    return r;
+}
+static bool widen(Context *c,Env *entry,Env *in) {
+    bool changed=false;
+    for (int i=0;i<c->f->local_count;i++) {
+        Value old=entry->v[i],v=in->v[i];
+        if (!old.known && !v.known) continue;
+        if (old.known && v.known && same(form(old),form(v)) && old.lo<=v.lo && old.hi>=v.hi && (!old.nz || nonzero(v))) continue;
+        Value r=domain(c->f->locals[i].type_name);
+        if (old.known && v.known && r.known) {
+            if (v.lo>=old.lo) r.lo=old.lo;
+            if (v.hi<=old.hi) r.hi=old.hi;
+        }
+        if (!old.known || !v.known) r=(Value){0};
+        if (old.known!=r.known || old.lo!=r.lo || old.hi!=r.hi || old.nz!=r.nz || old.form.valid) {
+            changed=true; entry->v[i]=r;
+        }
+    }
+    return changed;
+}
+static void walk(Context *c,int id,Env *input,int depth) {
+    if (id<0 || c->incomplete) return;
+    if (++c->steps>16384 || depth>512) { c->incomplete=true; return; }
+    if (c->headers[id]) {
+        if (widen(c,c->headers[id],input)) {
+            Env *entry=c->headers[id]; c->headers[id]=NULL;
+            walk(c,id,entry,depth+1);
+            c->headers[id]=entry;
+        }
+        return;
+    }
+    Env *env=copy_env(c,input); if (!env) return;
+    MirBlock *b=&c->f->blocks[id];
+    /* Re-entering the loop body while propagating a wider head state is
+     * not a backedge. Only the explicit header may be a widening point. */
+    if (b->inst_count && b->insts[0].op==MIR_NOP && eq(b->insts[0].str_val,"loop_head")) c->headers[id]=input;
+    /* Fresh names for widened intervals make local edge refinements possible. */
+    for (int i=0;i<c->f->local_count;i++) if (env->v[i].known && !env->v[i].form.valid && !single(env->v[i]))
+        env->v[i].form=(Form){.valid=true,.x=++c->next_symbol};
+    for (int i=0;i<b->inst_count;i++) execute(c,env,id,i);
+    TypeExpr *ret=c->f->ast_item->ret_type;
+    if (b->term==TERM_RETURN && ret && !fits(get(env,b->ret_local),ret->name)) {
+        Check *check=&c->checks[id][b->inst_count];
+        check->queries=0;
+        MirInst in={.span=c->f->ast_item->span};
+        query(c,check,&in,"narrowing",c->f->ast_item->body,false,false);
+    }
+    if (b->term==TERM_GOTO) walk(c,b->target_true,env,depth+1);
+    if (b->term==TERM_BRANCH) {
+        Value cond=get(env,b->cond_local);
+        for (int i=0;i<2;i++) {
+            bool truth=i==0;
+            if (single(cond) && (cond.lo!=0)!=truth) continue;
+            Env *child=copy_env(c,env); if (!child) break;
+            Eval ev={.c=c,.env=child,.result=-1};
+            if (refine(&ev,b->cond_expr,truth)) walk(c,truth?b->target_true:b->target_false,child,depth+1);
+            free(child);
+        }
+    }
+    c->headers[id]=NULL; free(env);
+}
+static void verify_function(Context *c) {
+    MirFunc *f=c->f;
+    c->bytes=sizeof(Env)+sizeof(Value)*f->local_count;
+    c->checks=arena_alloc(c->arena,sizeof(Check*)*(1+f->block_count));
+    c->headers=arena_alloc(c->arena,sizeof(Env*)*(1+f->block_count));
+    int start=c->report->count;
+    for (int i=0;i<f->block_count;i++) {
+        size_t size=sizeof(Check)*(1+f->blocks[i].inst_count);
+        c->checks[i]=arena_alloc(c->arena,size); memset(c->checks[i],0,size);
+        c->headers[i]=NULL;
+    }
+    Env *env=copy_env(c,NULL);
+    if (env) {
+        for (int i=0;i<f->local_count;i++) if (f->locals[i].is_param) env->v[i]=fresh(c,i);
+        if (f->block_count) walk(c,0,env,0);
+        free(env);
+    }
+    if (c->incomplete) {
+        for (int i=start;i<c->report->count;i++) c->report->obligations[i].status=OBLIG_UNPROVED;
+        Check t={0}; MirInst in={.span=f->ast_item->span};
+        query(c,&t,&in,"analysis_limit",NULL,false,false);
+    }
+    if (f->is_never_panics || f->is_total) {
+        for (int i=start;i<c->report->count;i++) {
+            ProofObligation *o=&c->report->obligations[i];
+            if (o->status!=OBLIG_PROVED) {
+                diag_add(c->d,DIAG_ERROR,"CL5011",o->span,
+                         "unproved potentially-panicking operation in #[never_panics] or #[total] function",o->expr_text);
+                break;
+            }
+        }
+    }
+    for (int i=0;i<f->block_count;i++) for (int j=0;j<f->blocks[i].inst_count;j++) {
+        Check *q=&c->checks[i][j];
+        f->blocks[i].insts[j].proved_safe=!c->incomplete && q->visited && q->count>0 && q->safe;
+    }
+}
+bool clack_verify_mir(Arena *arena,const SemaProgram *sema,MirProgram *mir,
+                      bool strict_mode,VerifyReport *report,DiagList *diags) {
+    *report=(VerifyReport){.assurance_level="checked"};
+    for (int i=0;i<mir->func_count;i++) {
+        Context c={.arena=arena,.s=sema,.f=&mir->funcs[i],.report=report,.d=diags};
+        verify_function(&c);
+    }
+    bool contract=false,ffi_ok=true;
+    for (int i=0;i<sema->extern_fn_count;i++) ffi_ok &= sema->all_extern_fns[i]->is_axiom;
+    for (int i=0;i<report->count;i++) {
+        ProofObligation *o=&report->obligations[i];
+        if (o->status==OBLIG_PROVED) {
+            report->proved_count++;
+            o->reason="established by interval or affine facts on all reaching paths";
+            contract |= eq(o->kind,"ensures") || eq(o->kind,"prove") || eq(o->kind,"invariant") || eq(o->kind,"requires");
+        } else if (o->status==OBLIG_RUNTIME_CHECKED) {
+            report->runtime_checked_count++; o->reason="requires a runtime guard";
+        } else {
+            report->unproved_count++; o->reason="not established on every path";
+            if (strict_mode) {
+                char msg[128]; snprintf(msg,sizeof(msg),"unproved %s obligation in %s",o->kind,o->func_name);
+                diag_add(diags,DIAG_ERROR,"CL5010",o->span,msg,o->expr_text);
+            }
+        }
+    }
+    if (contract && ffi_ok && !report->unproved_count && !diags->error_count) report->assurance_level="contract-verified";
+    return !diags->error_count;
+}
+
+/* Evidence ledger. All external strings (including compiler versions and
+ * source paths) pass through the JSON encoder. No source is reopened here. */
+static void json_string(StrBuf *s,const char *key,const char *v) {
+    sb_printf(s,"\"%s\":",key); sb_push_json_str(s,v?v:"");
+}
+static const char *status_name(ObligStatus status) {
+    return status==OBLIG_PROVED?"proved":status==OBLIG_RUNTIME_CHECKED?"runtime_checked":"unproved";
+}
+bool clack_write_evidence_json(const char *path,const SourceSet *ss,
+                               const SemaProgram *sema,const MirProgram *mir,
+                               const VerifyReport *rep,const char *target,
+                               const char *cc_version,const char *compiler_sha256,
+                               const char *binary_sha256) {
+    StrBuf s; sb_init(&s); sb_push_str(&s,"{\n");
+    json_string(&s,"schema_version",CLACK_SCHEMA_VERSION); sb_push_str(&s,",\n");
+    json_string(&s,"assurance_level",rep->assurance_level); sb_push_str(&s,",\n");
+    json_string(&s,"compiler_version",CLACK_VERSION); sb_push_str(&s,",\n");
+    json_string(&s,"compiler_sha256",compiler_sha256); sb_push_str(&s,",\n");
+    json_string(&s,"target",target); sb_push_str(&s,",\n");
+    json_string(&s,"backend_cc",cc_version); sb_push_str(&s,",\n\"sources\":[");
+    for (int i=0;i<ss->count;i++) {
+        const SourceFile *sf=&ss->files[i];
+        sb_push_str(&s,i?",\n{":"{"); json_string(&s,"path",sf->path); sb_push_char(&s,',');
+        json_string(&s,"sha256",sf->sha256); sb_printf(&s,",\"bytes\":%zu}",sf->len);
+    }
+    sb_push_str(&s,"],\n"); json_string(&s,"mir_sha256",mir->mir_sha256); sb_push_str(&s,",\n");
+    json_string(&s,"binary_sha256",binary_sha256);
+    sb_printf(&s,",\n\"obligations_summary\":{\"total\":%d,\"proved\":%d,\"runtime_checked\":%d,\"unproved\":%d},\n",
+              rep->count,rep->proved_count,rep->runtime_checked_count,rep->unproved_count);
+    sb_push_str(&s,"\"obligations\":[");
+    for (int i=0;i<rep->count;i++) {
+        ProofObligation *o=&rep->obligations[i]; Span sp=o->span;
+        sb_push_str(&s,i?",\n{":"{"); json_string(&s,"function",o->func_name); sb_push_char(&s,',');
+        json_string(&s,"kind",o->kind); sb_push_char(&s,','); json_string(&s,"expression",o->expr_text); sb_push_char(&s,',');
+        json_string(&s,"status",status_name(o->status)); sb_push_char(&s,','); json_string(&s,"reason",o->reason);
+        sb_printf(&s,",\"span\":{\"file_id\":%d,\"start\":%u,\"end\":%u,\"line\":%u,\"col\":%u}}",sp.file_id,sp.start,sp.end,sp.line,sp.col);
+    }
+    sb_push_str(&s,"],\n\"axioms\":[");
+    bool comma=false;
+    for (int i=0;i<sema->fn_count+sema->extern_fn_count;i++) {
+        Item *it=i<sema->fn_count?sema->all_fns[i]:sema->all_extern_fns[i-sema->fn_count];
+        if (!it->is_axiom) continue;
+        if (comma) sb_push_char(&s,',');
+        sb_push_json_str(&s,it->name); comma=true;
+    }
+    sb_printf(&s,"],\n\"unsafe_block_count\":%d,\n",sema->unsafe_block_count);
+    sb_push_str(&s,"\"trust_boundaries\":[\"Clack Stage-0 compiler and prover\",\"C11 backend and runtime checks\",\"host C compiler and linker\",\"target platform\"");
+    if (sema->extern_fn_count) sb_push_str(&s,",\"extern C axioms\"");
+    if (sema->unsafe_block_count) sb_push_str(&s,",\"unsafe blocks\"");
+    sb_push_str(&s,"]\n}\n");
+    bool ok=clack_write_file_atomic(path,s.data,s.len); sb_free(&s); return ok;
+}
+
+/* Deliberately leave proof holes in the exported scaffolding. An interval
+ * verdict is not a proof term independently checked by the AnTT kernel. */
+bool clack_export_antt(const char *out_dir,const SemaProgram *sema,
+                       const MirProgram *mir,const VerifyReport *rep) {
+    char specs[4096],proofs[4096];
+    clack_path_join_buf(out_dir,"specs",specs,sizeof(specs));
+    clack_path_join_buf(out_dir,"proofs",proofs,sizeof(proofs));
+    if (!clack_mkdir_p(specs) || !clack_mkdir_p(proofs)) return false;
+    for (int i=0;i<mir->func_count;i++) {
+        MirFunc *f=&mir->funcs[i];
+        char base[256],file[320],path[4096];
+        size_t n=0;
+        for (const char *p=f->name;*p && n+1<sizeof(base);p++)
+            base[n++]=(*p>='a'&&*p<='z') || (*p>='A'&&*p<='Z') || (*p>='0'&&*p<='9')?*p:'_';
+        base[n]=0;
+        bool duplicate=false;
+        for (int j=0;j<i;j++) duplicate |= eq(mir->funcs[j].name,f->name);
+        if (duplicate) snprintf(file,sizeof(file),"%s_%d.antt",base,i);
+        else snprintf(file,sizeof(file),"%s.antt",base);
+        StrBuf spec,proof; sb_init(&spec); sb_init(&proof);
+        sb_printf(&spec,"-- Clack specification: %s\n-- MIR SHA-256: %s\n",base,mir->mir_sha256);
+        sb_printf(&proof,"-- Clack proof skeleton: %s\n-- MIR SHA-256: %s\n",base,mir->mir_sha256);
+        for (int j=0;j<rep->count;j++) {
+            ProofObligation *o=&rep->obligations[j]; if (!eq(o->func_name,f->name)) continue;
+            sb_printf(&spec,"-- %s at %u:%u: ",o->kind,o->span.line,o->span.col);
+            for (const char *p=o->expr_text;*p;p++) sb_push_char(&spec,*p=='\n'||*p=='\r'?' ':*p);
+            sb_printf(&spec,"\n-- def %s_spec_%d : Prop := ?\n",base,j);
+            sb_printf(&proof,"-- %s (%s)\n-- theorem %s_proof_%d : %s_spec_%d := ?\n",o->kind,status_name(o->status),base,j,base,j);
+        }
+        clack_path_join_buf(specs,file,path,sizeof(path));
+        bool ok=clack_write_file_atomic(path,spec.data,spec.len);
+        clack_path_join_buf(proofs,file,path,sizeof(path));
+        ok=ok && clack_write_file_atomic(path,proof.data,proof.len);
+        sb_free(&spec); sb_free(&proof);
+        if (!ok) return false;
+    }
+    return true;
+}

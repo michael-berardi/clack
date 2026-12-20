@@ -1,0 +1,1076 @@
+/* Clack Stage-0 recursive descent parser. Expressions use Pratt binding powers.
+ * Tokens are read-only. All AST storage, including names, belongs to the arena. */
+#include "clack.h"
+#include <limits.h>
+#include <setjmp.h>
+
+#define NEW(p, T) ((T *)arena_alloc((p)->arena, sizeof(T)))
+/* Lists in the public AST have a length but no capacity. Grow at powers of 2. */
+static void *grow(Arena *arena, void *old, int count, size_t width) {
+    if (count && (count & (count - 1))) return old;
+    if (count > INT_MAX/2 || (size_t)count > SIZE_MAX / 2 / width) abort();
+    void *items = arena_alloc(arena, (count ? 2 * (size_t)count : 1) * width);
+    if (count) memcpy(items, old, (size_t)count * width);
+    return items;
+}
+#define APPEND(p, list, count, value) do { \
+    (list) = grow((p)->arena, (list), (count), sizeof(*(list))); \
+    (list)[(count)] = (value); \
+    ++(count); \
+} while (0)
+
+typedef struct Parser {
+    Arena *arena;
+    DiagList *diags;
+    ModuleAst *module;
+    const TokenList *tokens;
+    int pos, depth;
+    Span previous;
+    Token split;
+    bool has_split;
+    jmp_buf recovery;
+} Parser;
+
+static const Token *look(Parser *p, int offset) {
+    if (p->has_split && offset-- == 0) return &p->split;
+    if (offset >= p->tokens->count - p->pos) return &p->tokens->items[p->tokens->count-1];
+    return &p->tokens->items[p->pos + offset];
+}
+static TokenKind kind(Parser *p) { return look(p, 0)->kind; }
+static Span here(Parser *p) { return look(p, 0)->span; }
+static Span through(Parser *p, Span first) {
+    first.end = p->previous.end;
+    return first;
+}
+static const Token *take(Parser *p) {
+    const Token *t = look(p, 0);
+    if (p->has_split) p->has_split = false;
+    else if (t->kind != TOK_EOF) ++p->pos;
+    p->previous = t->span;
+    return t;
+}
+static bool eat(Parser *p, TokenKind k) {
+    if (kind(p) != k) return false;
+    take(p);
+    return true;
+}
+static bool text_is(const Token *t, const char *name) {
+    return strlen(name) == t->len && !memcmp(t->text, name, t->len);
+}
+static char *text(Parser *p, const Token *t) {
+    return arena_strndup(p->arena, t->text, t->len);
+}
+static bool is_name(TokenKind k) {
+    return k == TOK_IDENT || k == TOK_SELF_LOWER || k == TOK_SELF_UPPER || k == TOK_NEW_KW || k == TOK_OLD;
+}
+static _Noreturn void fail(Parser *p, const char *msg) {
+    diag_add(p->diags, DIAG_ERROR, "CL2001", here(p), msg, NULL);
+    longjmp(p->recovery, 1);
+}
+static void enter(Parser *p) {
+    if (++p->depth > 256) fail(p, "syntax nesting limit exceeded");
+}
+static const Token *expect(Parser *p, TokenKind k) {
+    if (kind(p) == k) return take(p);
+    char msg[128];
+    snprintf(msg, sizeof(msg), "expected `%s`, found `%s`", token_kind_name(k), token_kind_name(kind(p)));
+    if (k == TOK_SEMI && p->previous.end <= here(p).start) {
+        Span at = p->previous;
+        at.col += at.end - at.start;
+        at.start = at.end;
+        diag_add_with_fix(p->diags, DIAG_ERROR, "CL2001", here(p), msg, NULL, at, ";", "insert a semicolon");
+        return NULL;
+    }
+    fail(p, msg);
+}
+static char *name(Parser *p) {
+    if (!is_name(kind(p))) fail(p, "expected an identifier");
+    return text(p, take(p));
+}
+
+/* In a type context Vec<Vec<T>> and Vec<T>=... consume just one `>`.
+ * Lexical `&&` likewise represents two nested references here. */
+static void split_token(Parser *p, TokenKind remainder) {
+    p->split = *take(p);
+    p->previous.end--;
+    p->split.span.start++;
+    p->split.span.col++;
+    p->split.text++;
+    p->split.len--;
+    p->split.kind = remainder;
+    p->has_split = true;
+}
+static bool angle_end(Parser *p) {
+    return kind(p) == TOK_GT || kind(p) == TOK_SHR || kind(p) == TOK_GE;
+}
+static void close_angle(Parser *p) {
+    if (kind(p) == TOK_SHR) split_token(p, TOK_GT);
+    else if (kind(p) == TOK_GE) split_token(p, TOK_EQ);
+    else expect(p, TOK_GT);
+}
+
+/* Canonical token spelling for attributes, imports, and qualified names. */
+static char *join_tokens(Parser *p, int from, int to) {
+    StrBuf sb = {0};
+    for (int i = from; i < to; ++i) {
+        const Token *t = &p->tokens->items[i];
+        if (t->kind == TOK_AS) sb_push_str(&sb, " as ");
+        else sb_push_len(&sb, t->text, t->len);
+    }
+    char *s = arena_strndup(p->arena, sb.data, sb.len);
+    sb_free(&sb);
+    return s;
+}
+static char *path_name(Parser *p) {
+    int from = p->pos;
+    char *first = name(p);
+    if (kind(p) != TOK_COLONCOLON) return first;
+    while (kind(p) == TOK_COLONCOLON && is_name(look(p, 1)->kind)) {
+        take(p); take(p);
+    }
+    return join_tokens(p, from, p->pos);
+}
+
+static Attr attribute(Parser *p) {
+    Attr a = {.span = here(p)};
+    expect(p, TOK_HASH);
+    a.is_inner = eat(p, TOK_BANG);
+    expect(p, TOK_LBRACKET);
+    if (kind(p) != TOK_IDENT && (kind(p) < TOK_FN || kind(p) > TOK_NEW_KW))
+        fail(p, "expected attribute name");
+    int from = p->pos;
+    take(p);
+    while (eat(p, TOK_COLONCOLON)) name(p);
+    a.name = join_tokens(p, from, p->pos);
+    if (eat(p, TOK_LPAREN)) {
+        from = p->pos;
+        int nested = 0;
+        while (nested || kind(p) != TOK_RPAREN) {
+            if (kind(p) == TOK_EOF || kind(p) == TOK_RBRACKET) fail(p, "unterminated attribute argument");
+            if (kind(p) == TOK_LPAREN) nested++;
+            if (kind(p) == TOK_RPAREN) nested--;
+            take(p);
+        }
+        a.arg = join_tokens(p, from, p->pos);
+        take(p);
+    } else if (eat(p, TOK_EQ)) {
+        if (kind(p) == TOK_EOF || kind(p) == TOK_RBRACKET) fail(p, "expected attribute value");
+        a.arg = text(p, take(p));
+    }
+    expect(p, TOK_RBRACKET);
+    a.span = through(p, a.span);
+    return a;
+}
+
+static bool attr_has(const Attr *a, const char *word) {
+    for (const char *s = a->arg; s && *s; ) {
+        size_t n = strcspn(s, ",");
+        if (strlen(word) == n && !memcmp(s, word, n)) return true;
+        s = s[n] ? s + n + 1 : NULL;
+    }
+    return false;
+}
+static void module_attr(ModuleAst *m, const Attr *a) {
+    if (!strcmp(a->name, "dialect") && (attr_has(a, "Rust") || attr_has(a, "rust"))) m->rust_dialect = true;
+    if (!strcmp(a->name, "strict_linear") || (!strcmp(a->name, "linear") && attr_has(a, "strict"))) m->strict_linear = true;
+    if (!strcmp(a->name, "default_total") || !strcmp(a->name, "total") ||
+        (!strcmp(a->name, "default") && attr_has(a, "total"))) m->default_total = true;
+    if (!strcmp(a->name, "default_never_panics") || !strcmp(a->name, "never_panics") ||
+        (!strcmp(a->name, "default") && attr_has(a, "never_panics"))) m->default_never_panics = true;
+}
+static void item_attr(Item *it, const Attr *a) {
+    const char *s = a->name;
+    if (!strcmp(s, "total")) it->is_total = true;
+    if (!strcmp(s, "never_panics")) it->is_never_panics = true;
+    if (!strcmp(s, "unconfined")) it->is_unconfined = true;
+    if (!strcmp(s, "pure")) it->is_pure = true;
+    if (!strcmp(s, "test")) it->is_test = true;
+    if (!strcmp(s, "bench")) it->is_bench = true;
+    if (!strcmp(s, "no_mangle")) it->is_no_mangle = true;
+    if (!strcmp(s, "axiom")) it->is_axiom = true;
+    if (!strcmp(s, "linear")) it->is_linear = true;
+    if (!strcmp(s, "repr") && attr_has(a, "C")) it->is_repr_c = true;
+    if (!strcmp(s, "copy") || (!strcmp(s, "derive") && attr_has(a, "Copy"))) it->is_copy = true;
+}
+
+static TypeExpr *parse_type(Parser *p);
+static Pattern *pattern(Parser *p);
+static Expr *parse_bp(Parser *p, int min_bp, bool allow_struct, bool statement);
+static Expr *expr_bp(Parser *p, int min_bp, bool allow_struct) {
+    return parse_bp(p, min_bp, allow_struct, false);
+}
+static Expr *expression(Parser *p) { return expr_bp(p, 0, true); }
+static Expr *block(Parser *p);
+static Item *item(Parser *p, bool foreign);
+
+static void type_args(Parser *p, TypeExpr *type) {
+    expect(p, TOK_LT);
+    while (!angle_end(p)) {
+        TypeExpr *arg = parse_type(p);
+        APPEND(p, type->args, type->arg_count, arg);
+        if (!eat(p, TOK_COMMA)) break;
+    }
+    close_angle(p);
+}
+
+/* A comparison can immediately follow `as T`. Only commit to generic
+ * arguments in that position if an angle list closes before the boundary. */
+static bool cast_arguments(Parser *p) {
+    int depth = 1;
+    for (int i = 1; ; ++i) {
+        switch (look(p, i)->kind) {
+        case TOK_LT: ++depth; break;
+        case TOK_SHR: depth -= 2; break;
+        case TOK_GT: case TOK_GE: --depth; break;
+        case TOK_EOF: case TOK_LBRACE: case TOK_RBRACE: case TOK_SEMI:
+        case TOK_FATARROW: case TOK_OROR: case TOK_EQEQ: case TOK_NEQ: return false;
+        default: break;
+        }
+        if (depth <= 0) return true;
+    }
+}
+
+static TypeExpr *type_inner(Parser *p, bool cast) {
+    enter(p);
+    TypeExpr *ty = NEW(p, TypeExpr);
+    Span start = here(p);
+    if (kind(p) == TOK_AMP || kind(p) == TOK_ANDAND) {
+        if (!eat(p, TOK_AMP)) split_token(p, TOK_AMP);
+        ty->kind = TY_REF;
+        ty->is_mut = eat(p, TOK_MUT);
+        ty->inner = parse_type(p);
+    } else if (eat(p, TOK_LBRACKET)) {
+        ty->kind = TY_SLICE;
+        ty->inner = parse_type(p);
+        if (eat(p, TOK_SEMI)) {
+            ty->kind = TY_ARRAY;
+            if (kind(p) == TOK_INT_LIT) ty->array_len = take(p)->int_val;
+            else { ty->array_len = -1; ty->name = path_name(p); }
+        }
+        expect(p, TOK_RBRACKET);
+    } else if (kind(p) == TOK_FN || kind(p) == TOK_LPAREN) {
+        bool fn = eat(p, TOK_FN), comma = false;
+        ty->kind = fn ? TY_FN : TY_TUPLE;
+        expect(p, TOK_LPAREN);
+        while (kind(p) != TOK_RPAREN) {
+            TypeExpr *arg = parse_type(p);
+            APPEND(p, ty->args, ty->arg_count, arg);
+            if (!eat(p, TOK_COMMA)) break;
+            comma = true;
+        }
+        expect(p, TOK_RPAREN);
+        if (fn && eat(p, TOK_ARROW)) ty->inner = parse_type(p);
+        if (!fn && !comma && ty->arg_count == 1) ty = ty->args[0];
+    } else {
+        ty->name = eat(p, TOK_BANG) ? arena_strdup(p->arena, "!") : path_name(p);
+        ty->kind = !strcmp(ty->name, "_") ? TY_INFER : TY_NAMED;
+        if (kind(p) == TOK_LT && (!cast || cast_arguments(p))) type_args(p, ty);
+    }
+    ty->span = through(p, start);
+    --p->depth;
+    return ty;
+}
+
+static TypeExpr *parse_type(Parser *p) { return type_inner(p, false); }
+
+/* Stage-0 retains parameter names; parse and validate bounds even though the
+ * public AST has no separate nodes for them or for where predicates. */
+static void bounds(Parser *p) {
+    do {
+        eat(p, TOK_QUESTION);
+        parse_type(p);
+        if (eat(p, TOK_LPAREN)) {
+            while (kind(p) != TOK_RPAREN) {
+                parse_type(p);
+                if (!eat(p, TOK_COMMA)) break;
+            }
+            expect(p, TOK_RPAREN);
+            if (eat(p, TOK_ARROW)) parse_type(p);
+        }
+    } while (eat(p, TOK_PLUS));
+}
+static void generics(Parser *p, Item *it) {
+    if (!eat(p, TOK_LT)) return;
+    while (!angle_end(p)) {
+        eat(p, TOK_CONST);
+        char *param = name(p);
+        APPEND(p, it->generics, it->generic_count, param);
+        if (eat(p, TOK_COLON)) bounds(p);
+        if (eat(p, TOK_EQ)) parse_type(p);
+        if (!eat(p, TOK_COMMA)) break;
+    }
+    close_angle(p);
+}
+static void where_clause(Parser *p) {
+    if (!eat(p, TOK_WHERE)) return;
+    do {
+        parse_type(p);
+        expect(p, TOK_COLON);
+        bounds(p);
+    } while (eat(p, TOK_COMMA) && is_name(kind(p)));
+}
+
+static Param parameter(Parser *p, bool closure) {
+    Param param = {.span = here(p)};
+    bool ref = eat(p, TOK_AMP);
+    param.is_mut = eat(p, TOK_MUT);
+    param.is_self = kind(p) == TOK_SELF_LOWER;
+    if (ref && !param.is_self) fail(p, "only `self` may have a reference prefix here");
+    param.name = name(p);
+    if (param.is_self) {
+        param.self_ref = ref;
+        param.self_mut = param.is_mut;
+    }
+    if (eat(p, TOK_COLON)) param.type = parse_type(p);
+    else if (!closure && !param.is_self) fail(p, "expected `:` and a parameter type");
+    param.span = through(p, param.span);
+    return param;
+}
+
+static int64_t pattern_integer(Parser *p) {
+    bool neg = eat(p, TOK_MINUS);
+    if (kind(p) != TOK_INT_LIT && kind(p) != TOK_CHAR_LIT) fail(p, "expected integer or character pattern");
+    int64_t n = take(p)->int_val;
+    return neg ? (int64_t)(0 - (uint64_t)n) : n;
+}
+
+static void subpatterns(Parser *p, Pattern *pat, bool fields) {
+    TokenKind close = fields ? TOK_RBRACE : TOK_RPAREN;
+    int names = 0;
+    while (kind(p) != close) {
+        Pattern *sub;
+        if (fields) {
+            if (eat(p, TOK_DOTDOT)) { eat(p, TOK_COMMA); break; }
+            Span start = here(p);
+            bool mut = eat(p, TOK_MUT);
+            char *field = name(p);
+            APPEND(p, pat->field_names, names, field);
+            if (eat(p, TOK_COLON)) sub = pattern(p);
+            else {
+                sub = NEW(p, Pattern);
+                sub->kind = PAT_IDENT;
+                sub->name = field;
+                sub->is_mut = mut;
+                sub->span = through(p, start);
+            }
+        } else sub = pattern(p);
+        APPEND(p, pat->subpats, pat->sub_count, sub);
+        if (!eat(p, TOK_COMMA)) break;
+    }
+    expect(p, close);
+}
+
+static Pattern *pattern(Parser *p) {
+    enter(p);
+    Pattern *pat = NEW(p, Pattern);
+    pat->span = here(p);
+    eat(p, TOK_REF);
+    pat->is_mut = eat(p, TOK_MUT);
+    switch (kind(p)) {
+    case TOK_LPAREN:
+        take(p);
+        pat->kind = PAT_TUPLE;
+        subpatterns(p, pat, false);
+        break;
+    case TOK_CHAR_LIT: case TOK_INT_LIT: case TOK_MINUS:
+        pat->kind = PAT_INT;
+        pat->int_val = pattern_integer(p);
+        if (kind(p) == TOK_DOTDOT || kind(p) == TOK_DOTDOTEQ) {
+            pat->kind = PAT_RANGE;
+            pat->range_inclusive = take(p)->kind == TOK_DOTDOTEQ;
+            pat->range_end = pattern_integer(p);
+        }
+        break;
+    case TOK_TRUE: case TOK_FALSE:
+        pat->kind = PAT_BOOL;
+        pat->bool_val = take(p)->kind == TOK_TRUE;
+        break;
+    case TOK_STR_LIT:
+        pat->kind = PAT_STR;
+        pat->str_val = text(p, take(p));
+        break;
+    default: {
+        char *path = path_name(p);
+        char *sep = strrchr(path, ':');
+        pat->name = path;
+        if (!strcmp(path, "_")) pat->kind = PAT_WILDCARD;
+        else if (sep || kind(p) == TOK_LPAREN || kind(p) == TOK_LBRACE || !strcmp(path, "None")) {
+            pat->kind = PAT_ENUM;
+            if (sep) { sep[-1] = 0; pat->variant = sep + 1; }
+            else pat->variant = path;
+            if (eat(p, TOK_LPAREN)) subpatterns(p, pat, false);
+            else if (eat(p, TOK_LBRACE)) subpatterns(p, pat, true);
+        } else pat->kind = PAT_IDENT;
+        break;
+    }
+    }
+    pat->span = through(p, pat->span);
+    --p->depth;
+    return pat;
+}
+
+static Expr *node(Parser *p, ExprKind k, Span start) {
+    Expr *e = NEW(p, Expr);
+    e->kind = k;
+    e->span = start;
+    return e;
+}
+static Expr *finish(Parser *p, Expr *e) {
+    e->span = through(p, e->span);
+    return e;
+}
+static bool block_like(const Expr *e) {
+    switch (e->kind) {
+    case EXPR_BLOCK: case EXPR_IF: case EXPR_MATCH: case EXPR_WHILE:
+    case EXPR_LOOP: case EXPR_FOR: case EXPR_UNSAFE: return true;
+    default: return false;
+    }
+}
+static bool item_start(Parser *p) {
+    switch (kind(p)) {
+    case TOK_HASH: case TOK_PUB: case TOK_FN: case TOK_STRUCT: case TOK_ENUM:
+    case TOK_IMPL: case TOK_TRAIT: case TOK_CONST: case TOK_STATIC: case TOK_TYPE:
+    case TOK_USE: case TOK_MOD: case TOK_EXTERN: return true;
+    case TOK_UNSAFE: return look(p, 1)->kind != TOK_LBRACE;
+    default: return false;
+    }
+}
+
+static Expr *braced_expr(Parser *p) {
+    expect(p, TOK_LBRACE);
+    Expr *e = expression(p);
+    eat(p, TOK_SEMI);
+    expect(p, TOK_RBRACE);
+    return e;
+}
+
+static Expr *block(Parser *p) {
+    enter(p);
+    Expr *e = node(p, EXPR_BLOCK, here(p));
+    expect(p, TOK_LBRACE);
+    while (kind(p) != TOK_RBRACE && kind(p) != TOK_EOF) {
+        if (eat(p, TOK_SEMI)) continue;
+        Stmt *s = NEW(p, Stmt);
+        s->span = here(p);
+        if (eat(p, TOK_LET)) {
+            s->kind = STMT_LET;
+            s->let_pat = pattern(p);
+            s->let_mut = s->let_pat->is_mut;
+            if (eat(p, TOK_COLON)) s->let_type = parse_type(p);
+            if (eat(p, TOK_EQ)) s->let_init = expression(p);
+            else if (!s->let_type) fail(p, "expected `=` and an initializer");
+            s->has_semi = expect(p, TOK_SEMI) != NULL;
+        } else if (item_start(p)) {
+            s->kind = STMT_ITEM;
+            s->item = item(p, false);
+        } else if (kind(p) == TOK_IDENT && text_is(look(p, 0), "prove") &&
+                   look(p, 1)->kind == TOK_BANG && look(p, 2)->kind == TOK_LBRACE) {
+            take(p); take(p);
+            s->kind = STMT_PROVE;
+            s->expr = braced_expr(p);
+            s->has_semi = eat(p, TOK_SEMI);
+        } else {
+            s->kind = STMT_EXPR;
+            s->expr = parse_bp(p, 0, true, true);
+            s->has_semi = eat(p, TOK_SEMI);
+            if (!s->has_semi && kind(p) == TOK_RBRACE) {
+                e->tail_expr = s->expr;
+                break;
+            }
+            if (!s->has_semi && !block_like(s->expr) &&
+                !(s->expr->kind == EXPR_MACRO_CALL && s->expr->op == TOK_LBRACE)) expect(p, TOK_SEMI);
+        }
+        s->span = through(p, s->span);
+        APPEND(p, e->stmts, e->stmt_count, s);
+    }
+    expect(p, TOK_RBRACE);
+    --p->depth;
+    return finish(p, e);
+}
+
+static void arguments(Parser *p, Expr *e, TokenKind close) {
+    while (kind(p) != close) {
+        Expr *arg = expression(p);
+        APPEND(p, e->args, e->arg_count, arg);
+        if (e->kind == EXPR_MACRO_CALL && close == TOK_RBRACKET && e->arg_count == 1 && eat(p, TOK_SEMI)) {
+            Expr *repeat = node(p, EXPR_ARRAY_REPEAT, arg->span);
+            repeat->lhs = arg;
+            repeat->rhs = expression(p);
+            APPEND(p, repeat->args, repeat->arg_count, repeat->lhs);
+            APPEND(p, repeat->args, repeat->arg_count, repeat->rhs);
+            e->args[0] = finish(p, repeat);
+            break;
+        }
+        if (!eat(p, TOK_COMMA)) break;
+    }
+    expect(p, close);
+}
+
+static Expr *tuple(Parser *p) {
+    Expr *e = node(p, EXPR_TUPLE, take(p)->span);
+    if (!eat(p, TOK_RPAREN)) {
+        Expr *first = expression(p);
+        if (eat(p, TOK_RPAREN)) { first->span = e->span; return finish(p, first); }
+        APPEND(p, e->args, e->arg_count, first);
+        expect(p, TOK_COMMA);
+        arguments(p, e, TOK_RPAREN);
+    }
+    return finish(p, e);
+}
+
+static Expr *array(Parser *p) {
+    Expr *e = node(p, EXPR_ARRAY_LIT, take(p)->span);
+    if (!eat(p, TOK_RBRACKET)) {
+        Expr *first = expression(p);
+        APPEND(p, e->args, e->arg_count, first);
+        if (eat(p, TOK_SEMI)) {
+            e->kind = EXPR_ARRAY_REPEAT;
+            e->lhs = first;
+            e->rhs = expression(p);
+            APPEND(p, e->args, e->arg_count, e->rhs);
+            expect(p, TOK_RBRACKET);
+        } else {
+            if (eat(p, TOK_COMMA)) arguments(p, e, TOK_RBRACKET);
+            else expect(p, TOK_RBRACKET);
+        }
+    }
+    return finish(p, e);
+}
+
+static void struct_lit(Parser *p, Expr *e) {
+    e->kind = EXPR_STRUCT_LIT;
+    while (kind(p) != TOK_RBRACE) {
+        if (eat(p, TOK_DOTDOT)) {
+            e->rhs = expression(p);
+            eat(p, TOK_COMMA);
+            break;
+        }
+        FieldInit f = {.span = here(p)};
+        f.name = name(p);
+        if (eat(p, TOK_COLON)) f.value = expression(p);
+        else {
+            f.value = node(p, EXPR_IDENT, f.span);
+            f.value->str_val = f.name;
+        }
+        f.span = through(p, f.span);
+        APPEND(p, e->fields, e->field_count, f);
+        if (!eat(p, TOK_COMMA)) break;
+    }
+    expect(p, TOK_RBRACE);
+}
+
+static Expr *path_expr(Parser *p, bool allow_struct) {
+    Expr *e = node(p, EXPR_IDENT, here(p));
+    eat(p, TOK_COLONCOLON);
+    char *seg = name(p);
+    e->str_val = seg;
+    while (eat(p, TOK_COLONCOLON)) {
+        if (kind(p) == TOK_LT) {
+            TypeExpr args = {0};
+            type_args(p, &args);
+            continue;
+        }
+        if (!e->path_len) APPEND(p, e->path_segs, e->path_len, e->str_val);
+        seg = name(p);
+        APPEND(p, e->path_segs, e->path_len, seg);
+    }
+    if (e->path_len) {
+        e->kind = EXPR_PATH;
+        StrBuf path = {0};
+        for (int i = 0; i < e->path_len; ++i) {
+            if (i) sb_push_str(&path, "::");
+            sb_push_str(&path, e->path_segs[i]);
+        }
+        e->str_val = arena_strdup(p->arena, path.data);
+        sb_free(&path);
+    }
+    if (eat(p, TOK_BANG)) {
+        e->kind = EXPR_MACRO_CALL;
+        e->method_name = seg;
+        e->op = kind(p);
+        if (eat(p, TOK_LPAREN)) arguments(p, e, TOK_RPAREN);
+        else if (eat(p, TOK_LBRACE)) arguments(p, e, TOK_RBRACE);
+        else if (eat(p, TOK_LBRACKET)) arguments(p, e, TOK_RBRACKET);
+        else fail(p, "expected a delimited macro argument list");
+    } else if (allow_struct && eat(p, TOK_LBRACE)) struct_lit(p, e);
+    return finish(p, e);
+}
+
+static Expr *closure(Parser *p, bool allow_struct) {
+    Expr *e = node(p, EXPR_CLOSURE, here(p));
+    if (!eat(p, TOK_OROR)) {
+        expect(p, TOK_PIPE);
+        while (kind(p) != TOK_PIPE) {
+            Param param = parameter(p, true);
+            APPEND(p, e->closure_params, e->closure_param_count, param);
+            if (!eat(p, TOK_COMMA)) break;
+        }
+        expect(p, TOK_PIPE);
+    }
+    if (eat(p, TOK_ARROW)) e->closure_ret = parse_type(p);
+    e->rhs = expr_bp(p, 0, allow_struct);
+    e->then_branch = e->rhs;
+    e->tail_expr = e->rhs;
+    return finish(p, e);
+}
+
+static Expr *match_expr(Parser *p) {
+    Expr *e = node(p, EXPR_MATCH, take(p)->span);
+    e->cond = expr_bp(p, 0, false);
+    expect(p, TOK_LBRACE);
+    while (kind(p) != TOK_RBRACE) {
+        MatchArm arm = {.span = here(p)};
+        arm.pat = pattern(p);
+        if (eat(p, TOK_IF)) arm.guard = expression(p);
+        expect(p, TOK_FATARROW);
+        arm.body = expression(p);
+        arm.span = through(p, arm.span);
+        APPEND(p, e->arms, e->arm_count, arm);
+        if (!eat(p, TOK_COMMA) && !block_like(arm.body)) break;
+    }
+    expect(p, TOK_RBRACE);
+    return finish(p, e);
+}
+
+static Expr *control(Parser *p) {
+    enter(p);
+    const Token *t = take(p);
+    ExprKind k = t->kind == TOK_IF ? EXPR_IF : t->kind == TOK_LOOP ? EXPR_LOOP :
+                 t->kind == TOK_FOR ? EXPR_FOR : EXPR_WHILE;
+    Expr *e = node(p, k, t->span);
+    if (k == EXPR_FOR) {
+        e->for_var = name(p);
+        expect(p, TOK_IN);
+        e->for_iter = expr_bp(p, 0, false);
+    } else if (k == EXPR_WHILE || k == EXPR_IF) {
+        if (k == EXPR_WHILE && eat(p, TOK_INVARIANT)) e->invariant_expr = braced_expr(p);
+        e->cond = expr_bp(p, 0, false);
+    }
+    if (k != EXPR_IF && !e->invariant_expr && eat(p, TOK_INVARIANT)) e->invariant_expr = braced_expr(p);
+    e->then_branch = block(p);
+    if (k == EXPR_IF && eat(p, TOK_ELSE))
+        e->else_branch = kind(p) == TOK_IF ? control(p) : block(p);
+    --p->depth;
+    return finish(p, e);
+}
+
+/* Binding powers increase with precedence. Postfix expressions bind most
+ * tightly. Assignment associates to the right, all binary operators to left. */
+enum {
+    BP_ASSIGN = 1, BP_RANGE, BP_OR, BP_AND, BP_COMPARE, BP_BITOR, BP_XOR,
+    BP_BITAND, BP_SHIFT, BP_ADD, BP_MUL, BP_CAST, BP_PREFIX, BP_POSTFIX
+};
+static int binding(TokenKind op) {
+    switch (op) {
+    case TOK_EQ: case TOK_PLUSEQ: case TOK_MINUSEQ: case TOK_STAREQ:
+    case TOK_SLASHEQ: case TOK_PERCENTEQ: case TOK_AMPEQ: case TOK_PIPEEQ:
+    case TOK_CARETEQ: return BP_ASSIGN;
+    case TOK_DOTDOT: case TOK_DOTDOTEQ: return BP_RANGE;
+    case TOK_OROR: return BP_OR;
+    case TOK_ANDAND: return BP_AND;
+    case TOK_EQEQ: case TOK_NEQ: case TOK_LT: case TOK_LE: case TOK_GT: case TOK_GE: return BP_COMPARE;
+    case TOK_PIPE: return BP_BITOR;
+    case TOK_CARET: return BP_XOR;
+    case TOK_AMP: return BP_BITAND;
+    case TOK_SHL: case TOK_SHR: return BP_SHIFT;
+    case TOK_PLUS: case TOK_MINUS: return BP_ADD;
+    case TOK_STAR: case TOK_SLASH: case TOK_PERCENT: return BP_MUL;
+    case TOK_AS: return BP_CAST;
+    case TOK_LPAREN: case TOK_LBRACKET: case TOK_DOT: case TOK_QUESTION: return BP_POSTFIX;
+    default: return -1;
+    }
+}
+static bool expr_end(Parser *p, bool allow_struct) {
+    switch (kind(p)) {
+    case TOK_EOF: case TOK_RBRACE: case TOK_RPAREN: case TOK_RBRACKET:
+    case TOK_COMMA: case TOK_SEMI: case TOK_FATARROW: case TOK_INVARIANT: return true;
+    case TOK_LBRACE: return !allow_struct;
+    default: return false;
+    }
+}
+static Expr *range_expr(Parser *p, Expr *left, const Token *op, bool allow_struct) {
+    Expr *e = node(p, EXPR_RANGE, left ? left->span : op->span);
+    e->op = op->kind;
+    e->range_inclusive = op->kind == TOK_DOTDOTEQ;
+    e->lhs = left;
+    if (e->range_inclusive || !expr_end(p, allow_struct)) e->rhs = expr_bp(p, BP_RANGE + 1, allow_struct);
+    return finish(p, e);
+}
+
+static Expr *prefix(Parser *p, bool allow_struct) {
+    const Token *t = look(p, 0);
+    Expr *e;
+    switch (t->kind) {
+    case TOK_INT_LIT: case TOK_CHAR_LIT: case TOK_FLOAT_LIT: case TOK_STR_LIT:
+    case TOK_TRUE: case TOK_FALSE:
+        take(p);
+        e = node(p, t->kind == TOK_INT_LIT ? EXPR_INT : t->kind == TOK_CHAR_LIT ? EXPR_CHAR :
+                 t->kind == TOK_FLOAT_LIT ? EXPR_FLOAT : t->kind == TOK_STR_LIT ? EXPR_STR : EXPR_BOOL,
+                 t->span);
+        e->int_val = t->int_val;
+        e->float_val = t->float_val;
+        e->bool_val = t->kind == TOK_TRUE;
+        if (e->kind == EXPR_STR || e->kind == EXPR_CHAR) e->str_val = text(p, t);
+        break;
+    case TOK_IDENT: case TOK_OLD: case TOK_NEW_KW: case TOK_SELF_LOWER:
+    case TOK_SELF_UPPER: case TOK_COLONCOLON: return path_expr(p, allow_struct);
+    case TOK_LPAREN: return tuple(p);
+    case TOK_LBRACKET: return array(p);
+    case TOK_LBRACE: return block(p);
+    case TOK_IF: case TOK_LOOP: case TOK_WHILE: case TOK_FOR: return control(p);
+    case TOK_MATCH: return match_expr(p);
+    case TOK_PIPE: case TOK_OROR: return closure(p, allow_struct);
+    case TOK_DOTDOT: case TOK_DOTDOTEQ: return range_expr(p, NULL, take(p), allow_struct);
+    case TOK_UNSAFE:
+        take(p);
+        e = node(p, EXPR_UNSAFE, t->span);
+        e->then_branch = block(p);
+        e->rhs = e->then_branch;
+        break;
+    case TOK_MINUS: case TOK_PLUS: case TOK_BANG: case TOK_TILDE: case TOK_STAR:
+    case TOK_AMP: case TOK_ANDAND:
+        e = node(p, EXPR_UNARY, t->span);
+        if (t->kind == TOK_ANDAND) { split_token(p, TOK_AMP); e->op = TOK_AMP; }
+        else e->op = take(p)->kind;
+        e->is_mut_ref = e->op == TOK_AMP && eat(p, TOK_MUT);
+        e->rhs = expr_bp(p, BP_PREFIX, allow_struct);
+        break;
+    case TOK_RETURN: case TOK_BREAK: case TOK_CONTINUE:
+        take(p);
+        e = node(p, t->kind == TOK_RETURN ? EXPR_RETURN : t->kind == TOK_BREAK ? EXPR_BREAK : EXPR_CONTINUE, t->span);
+        if (e->kind != EXPR_CONTINUE && !expr_end(p, allow_struct)) e->rhs = expr_bp(p, 0, allow_struct);
+        break;
+    default: fail(p, "expected an expression");
+    }
+    return finish(p, e);
+}
+
+static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
+    Expr *e;
+    if (op == TOK_LPAREN) {
+        e = node(p, EXPR_CALL, left->span);
+        e->callee = left;
+        arguments(p, e, TOK_RPAREN);
+    } else if (op == TOK_DOT) {
+        e = node(p, EXPR_FIELD, left->span);
+        e->lhs = left;
+        e->method_name = kind(p) == TOK_INT_LIT ? text(p, take(p)) : name(p);
+        e->str_val = e->method_name;
+        if (eat(p, TOK_COLONCOLON)) {
+            TypeExpr args = {0};
+            type_args(p, &args);
+        }
+        if (eat(p, TOK_LPAREN)) {
+            e->kind = EXPR_METHOD_CALL;
+            e->callee = left;
+            arguments(p, e, TOK_RPAREN);
+        }
+    } else if (op == TOK_LBRACKET) {
+        e = node(p, EXPR_INDEX, left->span);
+        e->lhs = left;
+        e->rhs = expression(p);
+        expect(p, TOK_RBRACKET);
+    } else {
+        e = node(p, EXPR_TRY, left->span);
+        e->lhs = left;
+    }
+    return finish(p, e);
+}
+
+static Expr *parse_bp(Parser *p, int min_bp, bool allow_struct, bool statement) {
+    enter(p);
+    Expr *left = prefix(p, allow_struct);
+    /* At statement level a closing brace is an implicit terminator. A dot
+     * or ? continues the expression; parentheses also opt out of this rule. */
+    if (statement && block_like(left) && p->tokens->items[p->pos-1].kind == TOK_RBRACE &&
+        kind(p) != TOK_DOT && kind(p) != TOK_QUESTION) {
+        --p->depth;
+        return left;
+    }
+    int bp;
+    while ((bp = binding(kind(p))) >= min_bp) {
+        const Token *op = take(p);
+        if (bp == BP_POSTFIX) left = postfix(p, left, op->kind);
+        else if (bp == BP_RANGE) left = range_expr(p, left, op, allow_struct);
+        else {
+            Expr *e = node(p, bp == BP_ASSIGN ? EXPR_ASSIGN : bp == BP_CAST ? EXPR_CAST : EXPR_BINARY,
+                           left->span);
+            e->lhs = left;
+            e->op = op->kind;
+            if (bp == BP_CAST) e->cast_type = type_inner(p, true);
+            else e->rhs = expr_bp(p, bp + (bp != BP_ASSIGN), allow_struct);
+            left = finish(p, e);
+        }
+    }
+    --p->depth;
+    return left;
+}
+
+static bool visibility(Parser *p) {
+    if (!eat(p, TOK_PUB)) return false;
+    if (eat(p, TOK_LPAREN)) {
+        eat(p, TOK_IN);
+        path_name(p);
+        expect(p, TOK_RPAREN);
+    }
+    return true;
+}
+static void function(Parser *p, Item *it) {
+    it->kind = ITEM_FN;
+    it->name = name(p);
+    it->is_total |= p->module->default_total;
+    it->is_never_panics |= p->module->default_never_panics;
+    generics(p, it);
+    expect(p, TOK_LPAREN);
+    while (kind(p) != TOK_RPAREN) {
+        Param param = parameter(p, false);
+        APPEND(p, it->params, it->param_count, param);
+        if (!eat(p, TOK_COMMA)) break;
+    }
+    expect(p, TOK_RPAREN);
+    if (eat(p, TOK_ARROW)) it->ret_type = parse_type(p);
+    where_clause(p);
+    while (kind(p) == TOK_REQUIRES || kind(p) == TOK_ENSURES) {
+        bool pre = take(p)->kind == TOK_REQUIRES;
+        Expr *clause = braced_expr(p);
+        if (pre) APPEND(p, it->requires_clauses, it->requires_count, clause);
+        else APPEND(p, it->ensures_clauses, it->ensures_count, clause);
+    }
+    if (!eat(p, TOK_SEMI)) it->body = block(p);
+}
+
+static void fields(Parser *p, StructField **list, int *count, bool tuple_form) {
+    TokenKind close = tuple_form ? TOK_RPAREN : TOK_RBRACE;
+    while (kind(p) != close) {
+        StructField f = {.span = here(p)};
+        while (kind(p) == TOK_HASH) attribute(p);
+        f.is_pub = visibility(p);
+        f.is_ghost = eat(p, TOK_GHOST);
+        if (tuple_form) {
+            char index[32];
+            snprintf(index, sizeof(index), "%d", *count);
+            f.name = arena_strdup(p->arena, index);
+        } else {
+            f.name = name(p);
+            expect(p, TOK_COLON);
+        }
+        if (f.is_ghost && kind(p) == TOK_LBRACE) f.ghost_inv = braced_expr(p);
+        else f.type = parse_type(p);
+        f.span = through(p, f.span);
+        APPEND(p, *list, *count, f);
+        if (!eat(p, TOK_COMMA)) break;
+    }
+    expect(p, close);
+}
+static void structure(Parser *p, Item *it) {
+    it->kind = ITEM_STRUCT;
+    it->name = name(p);
+    generics(p, it);
+    where_clause(p);
+    if (eat(p, TOK_SEMI)) return;
+    bool tuple_form = eat(p, TOK_LPAREN);
+    if (!tuple_form) expect(p, TOK_LBRACE);
+    fields(p, &it->fields, &it->field_count, tuple_form);
+    if (tuple_form) { where_clause(p); expect(p, TOK_SEMI); }
+}
+static void enumeration(Parser *p, Item *it) {
+    it->kind = ITEM_ENUM;
+    it->name = name(p);
+    generics(p, it);
+    where_clause(p);
+    expect(p, TOK_LBRACE);
+    while (kind(p) != TOK_RBRACE) {
+        EnumVariant v = {.span = here(p)};
+        while (kind(p) == TOK_HASH) attribute(p);
+        v.name = name(p);
+        if (eat(p, TOK_LPAREN)) {
+            while (kind(p) != TOK_RPAREN) {
+                TypeExpr *ty = parse_type(p);
+                APPEND(p, v.tuple_types, v.tuple_count, ty);
+                if (!eat(p, TOK_COMMA)) break;
+            }
+            expect(p, TOK_RPAREN);
+        } else if (eat(p, TOK_LBRACE)) fields(p, &v.struct_fields, &v.struct_field_count, false);
+        v.span = through(p, v.span);
+        APPEND(p, it->variants, it->variant_count, v);
+        if (!eat(p, TOK_COMMA)) break;
+    }
+    expect(p, TOK_RBRACE);
+}
+
+static void members(Parser *p, Item ***list, int *count, bool foreign) {
+    expect(p, TOK_LBRACE);
+    while (kind(p) != TOK_RBRACE && kind(p) != TOK_EOF) {
+        if (eat(p, TOK_SEMI)) continue;
+        if (kind(p) == TOK_HASH && look(p, 1)->kind == TOK_BANG) { attribute(p); continue; }
+        Item *member = item(p, foreign);
+        APPEND(p, *list, *count, member);
+    }
+    expect(p, TOK_RBRACE);
+}
+
+static char *impl_type(Parser *p) {
+    int from = p->pos;
+    TypeExpr *type = parse_type(p);
+    if (type->kind == TY_NAMED) return type->name;
+    return join_tokens(p, from, p->pos);
+}
+static void implementation(Parser *p, Item *it, bool trait) {
+    if (trait) {
+        it->kind = ITEM_TRAIT;
+        it->name = it->trait_name = name(p);
+        generics(p, it);
+        if (eat(p, TOK_COLON)) bounds(p);
+    } else {
+        it->kind = ITEM_IMPL;
+        generics(p, it);
+        char *first = impl_type(p);
+        if (eat(p, TOK_FOR)) {
+            it->trait_name = first;
+            it->target_type = impl_type(p);
+        } else it->target_type = first;
+        it->name = it->target_type;
+        if (eat(p, TOK_AS)) it->impl_alias = name(p);
+    }
+    where_clause(p);
+    members(p, &it->methods, &it->method_count, false);
+}
+
+static void use_tree(Parser *p) {
+    enter(p);
+    eat(p, TOK_COLONCOLON);
+    for (;;) {
+        if (eat(p, TOK_STAR)) break;
+        if (eat(p, TOK_LBRACE)) {
+            while (kind(p) != TOK_RBRACE) {
+                use_tree(p);
+                if (!eat(p, TOK_COMMA)) break;
+            }
+            expect(p, TOK_RBRACE);
+            break;
+        }
+        name(p);
+        if (!eat(p, TOK_COLONCOLON)) {
+            if (eat(p, TOK_AS)) name(p);
+            break;
+        }
+    }
+    --p->depth;
+}
+
+static Item *item(Parser *p, bool foreign) {
+    enter(p);
+    Item *it = NEW(p, Item);
+    it->span = here(p);
+    while (kind(p) == TOK_HASH) {
+        Attr attr = attribute(p);
+        item_attr(it, &attr);
+        APPEND(p, it->attrs, it->attr_count, attr);
+    }
+    it->is_pub = visibility(p);
+    eat(p, TOK_UNSAFE);
+    if (kind(p) == TOK_CONST && look(p, 1)->kind == TOK_FN) take(p);
+    it->is_extern_c = foreign;
+    if (eat(p, TOK_EXTERN)) {
+        it->is_extern_c = true;
+        if (kind(p) == TOK_STR_LIT) it->is_extern_c = text_is(take(p), "C");
+        if (kind(p) == TOK_LBRACE) {
+            it->kind = ITEM_EXTERN_BLOCK;
+            it->name = arena_strdup(p->arena, "extern");
+            members(p, &it->extern_fns, &it->extern_fn_count, it->is_extern_c);
+            it->span = through(p, it->span);
+            --p->depth;
+            return it;
+        }
+        if (kind(p) != TOK_FN) fail(p, "expected `fn` or an extern block");
+    }
+    TokenKind k = kind(p);
+    if (!item_start(p)) fail(p, "expected an item declaration");
+    take(p);
+    switch (k) {
+    case TOK_FN: function(p, it); break;
+    case TOK_STRUCT: structure(p, it); break;
+    case TOK_ENUM: enumeration(p, it); break;
+    case TOK_IMPL: case TOK_TRAIT: implementation(p, it, k == TOK_TRAIT); break;
+    case TOK_CONST: case TOK_STATIC:
+        it->kind = k == TOK_CONST ? ITEM_CONST : ITEM_STATIC;
+        if (k == TOK_STATIC) eat(p, TOK_MUT);
+        it->name = name(p);
+        expect(p, TOK_COLON);
+        it->value_type = parse_type(p);
+        if (eat(p, TOK_EQ)) it->init_expr = expression(p);
+        expect(p, TOK_SEMI);
+        break;
+    case TOK_TYPE:
+        it->kind = ITEM_TYPE_ALIAS;
+        it->name = name(p);
+        generics(p, it);
+        if (eat(p, TOK_COLON)) bounds(p);
+        where_clause(p);
+        if (eat(p, TOK_EQ)) it->value_type = parse_type(p);
+        expect(p, TOK_SEMI);
+        break;
+    case TOK_MOD:
+        it->kind = ITEM_MOD;
+        it->name = name(p);
+        it->mod_is_external = eat(p, TOK_SEMI);
+        if (!it->mod_is_external) members(p, &it->mod_items, &it->mod_item_count, false);
+        break;
+    case TOK_USE: {
+        it->kind = ITEM_USE;
+        int from = p->pos;
+        use_tree(p);
+        it->name = it->use_path = join_tokens(p, from, p->pos);
+        expect(p, TOK_SEMI);
+        break;
+    }
+    default: fail(p, "expected an item declaration");
+    }
+    it->span = through(p, it->span);
+    --p->depth;
+    return it;
+}
+
+/* Synchronize only at top-level declarations. No partially built item is
+ * installed in the module, and the arena owns any abandoned subtrees. */
+static void top_level(Parser *p) {
+    volatile int start = p->pos;
+    if (setjmp(p->recovery)) {
+        p->depth = 0;
+        p->has_split = false;
+        p->pos = start;
+        int braces = 0;
+        do {
+            TokenKind k = take(p)->kind;
+            if (k == TOK_LBRACE) ++braces;
+            if (k == TOK_RBRACE && braces) --braces;
+        } while (kind(p) != TOK_EOF && (braces || !item_start(p)));
+        return;
+    }
+    ModuleAst *m = p->module;
+    if (kind(p) == TOK_HASH && look(p, 1)->kind == TOK_BANG) {
+        Attr attr = attribute(p);
+        module_attr(m, &attr);
+        APPEND(p, m->inner_attrs, m->inner_attr_count, attr);
+    } else {
+        Item *it = item(p, false);
+        APPEND(p, m->items, m->item_count, it);
+    }
+}
+
+ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
+                       const char *mod_name, DiagList *diags) {
+    if (!tokens || !tokens->count || tokens->items[tokens->count-1].kind != TOK_EOF) {
+        diag_add(diags, DIAG_ERROR, "CL2001", (Span){file_id,0,0,1,1}, "incomplete token stream", NULL);
+        return NULL;
+    }
+    ModuleAst *m = arena_alloc(arena, sizeof(*m));
+    m->file_id = file_id;
+    m->name = arena_strdup(arena, mod_name ? mod_name : "root");
+    m->rust_dialect = tokens->items[tokens->count-1].int_val != 0;
+    Parser p = {.arena = arena, .diags = diags, .module = m, .tokens = tokens};
+    while (kind(&p) != TOK_EOF) {
+        if (!eat(&p, TOK_SEMI)) top_level(&p);
+    }
+    return m;
+}

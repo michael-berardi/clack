@@ -1,0 +1,708 @@
+/*
+ * Clack Programming Language Compiler — Shared Interface Header
+ * Copyright 2026 Pareto Cybernetics — Apache-2.0
+ * Derived from and inspired by Anthropic's Rattle (Apache-2.0).
+ */
+#ifndef CLACK_H
+#define CLACK_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CLACK_VERSION "0.1.0"
+#define CLACK_SCHEMA_VERSION "1.0.0"
+
+/* ---- Arena Allocator ---- */
+typedef struct ArenaBlock {
+    struct ArenaBlock *next;
+    size_t cap;
+    size_t used;
+    uint8_t data[];
+} ArenaBlock;
+
+typedef struct Arena {
+    ArenaBlock *head;
+} Arena;
+
+void arena_init(Arena *a);
+void *arena_alloc(Arena *a, size_t size);
+char *arena_strdup(Arena *a, const char *s);
+char *arena_strndup(Arena *a, const char *s, size_t n);
+void arena_free(Arena *a);
+
+/* ---- Dynamic String Buffer ---- */
+typedef struct StrBuf {
+    char *data;
+    size_t len;
+    size_t cap;
+} StrBuf;
+
+void sb_init(StrBuf *sb);
+void sb_free(StrBuf *sb);
+void sb_push_char(StrBuf *sb, char c);
+void sb_push_str(StrBuf *sb, const char *s);
+void sb_push_len(StrBuf *sb, const char *s, size_t n);
+void sb_printf(StrBuf *sb, const char *fmt, ...);
+void sb_push_json_str(StrBuf *sb, const char *s);
+
+/* ---- SHA-256 (FIPS 180-4) ---- */
+void clack_sha256_raw(const uint8_t *data, size_t len, uint8_t out[32]);
+void clack_sha256_hex_buf(const uint8_t *data, size_t len, char out_hex[65]);
+bool clack_sha256_file_hex(const char *path, char out_hex[65]);
+
+/* ---- Cross-Platform OS Helpers ---- */
+const char *clack_host_os(void);
+const char *clack_host_arch(void);
+const char *clack_default_target(void);
+bool clack_mkdir_p(const char *path);
+bool clack_file_exists(const char *path);
+bool clack_is_dir(const char *path);
+int64_t clack_file_size_bytes(const char *path);
+bool clack_write_file_atomic(const char *path, const char *data, size_t len);
+char *clack_read_file_all(const char *path, size_t *len_out);
+int64_t clack_now_ns(void);
+char *clack_home_dir(void);
+int clack_exec_cmd(const char *cmd, StrBuf *stdout_out, StrBuf *stderr_out);
+bool clack_copy_file(const char *src, const char *dst);
+void clack_dirname(const char *path, char *out, size_t out_cap);
+void clack_path_join_buf(const char *a, const char *b, char *out, size_t out_cap);
+
+/* ---- Atomic Source Snapshots (Fixes Rattle's Edit-During-Build Race) ---- */
+typedef struct SourceFile {
+    int id;
+    char *path;
+    char *data;
+    size_t len;
+    char sha256[65];
+    bool is_rust_dialect;
+} SourceFile;
+
+typedef struct SourceSet {
+    SourceFile *files;
+    int count;
+    int cap;
+} SourceSet;
+
+void sourceset_init(SourceSet *ss);
+int sourceset_load(SourceSet *ss, const char *path);
+int sourceset_add_memory(SourceSet *ss, const char *path, const char *data, size_t len);
+void sourceset_free(SourceSet *ss);
+
+typedef struct Span {
+    int file_id;
+    uint32_t start;
+    uint32_t end;
+    uint32_t line;
+    uint32_t col;
+} Span;
+
+/* ---- Diagnostics (Rich Terminal + Versioned Agent --json with Fixes) ---- */
+typedef enum DiagLevel {
+    DIAG_ERROR = 0,
+    DIAG_WARNING = 1,
+    DIAG_NOTE = 2
+} DiagLevel;
+
+typedef struct DiagFix {
+    bool present;
+    Span span;
+    char *replacement;
+    char *message;
+} DiagFix;
+
+typedef struct Diag {
+    DiagLevel level;
+    char code[16];
+    Span span;
+    char *message;
+    char *note;
+    DiagFix fix;
+} Diag;
+
+typedef struct DiagList {
+    Diag *items;
+    int count;
+    int cap;
+    int error_count;
+    int warning_count;
+} DiagList;
+
+void diag_init(DiagList *dl);
+void diag_free(DiagList *dl);
+void diag_add(DiagList *dl, DiagLevel level, const char *code, Span span,
+              const char *message, const char *note);
+void diag_add_with_fix(DiagList *dl, DiagLevel level, const char *code, Span span,
+                       const char *message, const char *note,
+                       Span fix_span, const char *replacement, const char *fix_msg);
+void diag_print_human(const DiagList *dl, const SourceSet *ss, FILE *out);
+void diag_print_json(const DiagList *dl, const SourceSet *ss, FILE *out);
+
+/* ---- Lexer ---- */
+typedef enum TokenKind {
+    TOK_EOF = 0,
+    TOK_IDENT,
+    TOK_INT_LIT,
+    TOK_FLOAT_LIT,
+    TOK_STR_LIT,
+    TOK_CHAR_LIT,
+    /* Keywords */
+    TOK_FN, TOK_LET, TOK_MUT, TOK_PUB, TOK_STRUCT, TOK_ENUM, TOK_IMPL, TOK_TRAIT,
+    TOK_TYPE, TOK_CONST, TOK_STATIC, TOK_MOD, TOK_USE, TOK_AS, TOK_IN, TOK_FOR,
+    TOK_WHILE, TOK_LOOP, TOK_IF, TOK_ELSE, TOK_MATCH, TOK_RETURN, TOK_BREAK,
+    TOK_CONTINUE, TOK_TRUE, TOK_FALSE, TOK_SELF_LOWER, TOK_SELF_UPPER,
+    TOK_UNSAFE, TOK_EXTERN, TOK_WHERE, TOK_REF,
+    /* Clack/Rattle contract & verification keywords */
+    TOK_REQUIRES, TOK_ENSURES, TOK_INVARIANT, TOK_GHOST, TOK_OLD, TOK_NEW_KW,
+    /* Punctuation & Operators */
+    TOK_LPAREN, TOK_RPAREN, TOK_LBRACE, TOK_RBRACE, TOK_LBRACKET, TOK_RBRACKET,
+    TOK_COMMA, TOK_SEMI, TOK_COLON, TOK_COLONCOLON, TOK_DOT, TOK_DOTDOT, TOK_DOTDOTEQ,
+    TOK_ARROW, TOK_FATARROW, TOK_HASH, TOK_QUESTION, TOK_AT, TOK_BANG,
+    TOK_PLUS, TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT,
+    TOK_AMP, TOK_PIPE, TOK_CARET, TOK_TILDE,
+    TOK_ANDAND, TOK_OROR,
+    TOK_EQ, TOK_EQEQ, TOK_NEQ, TOK_LT, TOK_LE, TOK_GT, TOK_GE,
+    TOK_SHL, TOK_SHR,
+    TOK_PLUSEQ, TOK_MINUSEQ, TOK_STAREQ, TOK_SLASHEQ, TOK_PERCENTEQ,
+    TOK_AMPEQ, TOK_PIPEEQ, TOK_CARETEQ
+} TokenKind;
+
+typedef struct Token {
+    TokenKind kind;
+    Span span;
+    const char *text;
+    size_t len;
+    int64_t int_val;
+    double float_val;
+} Token;
+
+typedef struct TokenList {
+    Token *items;
+    int count;
+    int cap;
+} TokenList;
+
+bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect,
+               TokenList *out, DiagList *diags);
+const char *token_kind_name(TokenKind k);
+
+/* ---- AST ---- */
+typedef struct TypeExpr TypeExpr;
+typedef struct Expr Expr;
+typedef struct Stmt Stmt;
+typedef struct Pattern Pattern;
+typedef struct Item Item;
+typedef struct Attr Attr;
+
+struct Attr {
+    char *name;
+    char *arg;        /* optional parenthesized arg text e.g. Rust, C, Copy,Clone */
+    bool is_inner;    /* #![...] vs #[...] */
+    Span span;
+};
+
+typedef enum TypeKind {
+    TY_NAMED,         /* i64, String, Vec<T>, Option<T>, Result<T,E>, MyStruct */
+    TY_REF,           /* &T or &mut T */
+    TY_SLICE,         /* [T] */
+    TY_ARRAY,         /* [T; N] */
+    TY_TUPLE,         /* (A, B) or () */
+    TY_FN,            /* fn(A) -> B */
+    TY_INFER          /* _ */
+} TypeKind;
+
+struct TypeExpr {
+    TypeKind kind;
+    Span span;
+    char *name;
+    bool is_mut;
+    TypeExpr **args;
+    int arg_count;
+    TypeExpr *inner;
+    int64_t array_len;
+};
+
+typedef enum PatKind {
+    PAT_WILDCARD,     /* _ */
+    PAT_IDENT,        /* x or mut x */
+    PAT_INT,          /* 42 */
+    PAT_BOOL,         /* true / false */
+    PAT_STR,          /* "foo" */
+    PAT_ENUM,         /* Some(x) or Foo::Bar(a, b) or Foo::Baz { x, y } */
+    PAT_TUPLE,        /* (a, b) */
+    PAT_RANGE         /* 0..10 or 0..=10 */
+} PatKind;
+
+struct Pattern {
+    PatKind kind;
+    Span span;
+    char *name;
+    char *variant;
+    bool is_mut;
+    int64_t int_val;
+    int64_t range_end;
+    bool range_inclusive;
+    bool bool_val;
+    char *str_val;
+    Pattern **subpats;
+    char **field_names;
+    int sub_count;
+};
+
+typedef enum ExprKind {
+    EXPR_INT,
+    EXPR_FLOAT,
+    EXPR_BOOL,
+    EXPR_CHAR,
+    EXPR_STR,
+    EXPR_IDENT,
+    EXPR_PATH,        /* a::b::c */
+    EXPR_UNARY,
+    EXPR_BINARY,
+    EXPR_ASSIGN,
+    EXPR_CAST,
+    EXPR_CALL,
+    EXPR_METHOD_CALL,
+    EXPR_MACRO_CALL,
+    EXPR_FIELD,
+    EXPR_INDEX,
+    EXPR_STRUCT_LIT,
+    EXPR_ARRAY_LIT,
+    EXPR_ARRAY_REPEAT,
+    EXPR_TUPLE,
+    EXPR_BLOCK,
+    EXPR_IF,
+    EXPR_MATCH,
+    EXPR_WHILE,
+    EXPR_LOOP,
+    EXPR_FOR,
+    EXPR_RETURN,
+    EXPR_BREAK,
+    EXPR_CONTINUE,
+    EXPR_TRY,         /* expr? */
+    EXPR_CLOSURE,     /* |a, b| expr */
+    EXPR_RANGE,       /* a..b or a..=b */
+    EXPR_UNSAFE       /* unsafe { ... } */
+} ExprKind;
+
+typedef struct FieldInit {
+    char *name;
+    Expr *value;
+    Span span;
+} FieldInit;
+
+typedef struct MatchArm {
+    Pattern *pat;
+    Expr *guard;
+    Expr *body;
+    Span span;
+} MatchArm;
+
+typedef struct Param {
+    char *name;
+    TypeExpr *type;
+    bool is_mut;
+    bool is_self;
+    bool self_ref;
+    bool self_mut;
+    Span span;
+} Param;
+
+struct Expr {
+    ExprKind kind;
+    Span span;
+    /* Literal / Ident / Path */
+    int64_t int_val;
+    double float_val;
+    bool bool_val;
+    char *str_val;
+    char **path_segs;
+    int path_len;
+    /* Operators */
+    TokenKind op;
+    Expr *lhs;
+    Expr *rhs;
+    bool is_mut_ref;
+    bool range_inclusive;
+    /* Cast */
+    TypeExpr *cast_type;
+    /* Call / Method / Macro */
+    Expr *callee;
+    char *method_name;
+    Expr **args;
+    int arg_count;
+    /* Struct literal */
+    FieldInit *fields;
+    int field_count;
+    /* Block */
+    Stmt **stmts;
+    int stmt_count;
+    Expr *tail_expr;
+    /* Control flow */
+    Expr *cond;
+    Expr *then_branch;
+    Expr *else_branch;
+    Expr *invariant_expr;
+    /* Match */
+    MatchArm *arms;
+    int arm_count;
+    /* For loop */
+    char *for_var;
+    Expr *for_iter;
+    /* Closure */
+    Param *closure_params;
+    int closure_param_count;
+    TypeExpr *closure_ret;
+    /* Resolved type name filled by Sema */
+    char *resolved_type;
+};
+
+typedef enum StmtKind {
+    STMT_LET,
+    STMT_EXPR,
+    STMT_PROVE,       /* prove! { expr } */
+    STMT_ITEM
+} StmtKind;
+
+struct Stmt {
+    StmtKind kind;
+    Span span;
+    Pattern *let_pat;
+    TypeExpr *let_type;
+    Expr *let_init;
+    bool let_mut;
+    Expr *expr;
+    bool has_semi;
+    Item *item;
+};
+
+typedef enum ItemKind {
+    ITEM_FN,
+    ITEM_STRUCT,
+    ITEM_ENUM,
+    ITEM_IMPL,
+    ITEM_TRAIT,
+    ITEM_CONST,
+    ITEM_STATIC,
+    ITEM_TYPE_ALIAS,
+    ITEM_USE,
+    ITEM_MOD,
+    ITEM_EXTERN_BLOCK
+} ItemKind;
+
+typedef struct StructField {
+    char *name;
+    TypeExpr *type;
+    bool is_pub;
+    bool is_ghost;
+    Expr *ghost_inv;
+    Span span;
+} StructField;
+
+typedef struct EnumVariant {
+    char *name;
+    TypeExpr **tuple_types;
+    int tuple_count;
+    StructField *struct_fields;
+    int struct_field_count;
+    Span span;
+} EnumVariant;
+
+struct Item {
+    ItemKind kind;
+    Span span;
+    bool is_pub;
+    Attr *attrs;
+    int attr_count;
+    char *name;
+    char **generics;
+    int generic_count;
+    /* Fn */
+    Param *params;
+    int param_count;
+    TypeExpr *ret_type;
+    Expr **requires_clauses;
+    int requires_count;
+    Expr **ensures_clauses;
+    int ensures_count;
+    Expr *body;
+    bool is_extern_c;
+    bool is_total;
+    bool is_never_panics;
+    bool is_unconfined;
+    bool is_pure;
+    bool is_test;
+    bool is_bench;
+    bool is_no_mangle;
+    bool is_axiom;
+    /* Struct */
+    StructField *fields;
+    int field_count;
+    bool is_linear;
+    bool is_repr_c;
+    bool is_copy;
+    /* Enum */
+    EnumVariant *variants;
+    int variant_count;
+    /* Impl / Trait */
+    char *trait_name;
+    char *target_type;
+    char *impl_alias;       /* Rattle named impl: impl Ord for Point as ByX */
+    Item **methods;
+    int method_count;
+    /* Const / Static / TypeAlias */
+    TypeExpr *value_type;
+    Expr *init_expr;
+    /* Use / Mod */
+    char *use_path;
+    Item **mod_items;
+    int mod_item_count;
+    bool mod_is_external;
+    /* Extern block */
+    Item **extern_fns;
+    int extern_fn_count;
+};
+
+typedef struct ModuleAst {
+    int file_id;
+    char *name;
+    Attr *inner_attrs;
+    int inner_attr_count;
+    Item **items;
+    int item_count;
+    bool rust_dialect;
+    bool strict_linear;
+    bool default_total;
+    bool default_never_panics;
+} ModuleAst;
+
+ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
+                       const char *mod_name, DiagList *diags);
+
+/* ---- Sema / Program Symbol Table ---- */
+typedef struct SemaProgram {
+    ModuleAst **modules;
+    int module_count;
+    Item **all_fns;
+    int fn_count;
+    Item **all_structs;
+    int struct_count;
+    Item **all_enums;
+    int enum_count;
+    Item **all_consts;
+    int const_count;
+    Item **all_extern_fns;
+    int extern_fn_count;
+    Item **all_impls;
+    int impl_count;
+    int unsafe_block_count;
+    bool has_rust_dialect;
+} SemaProgram;
+
+bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
+                      const char *base_dir, SemaProgram *out_prog, DiagList *diags);
+
+/* ---- Authoritative Typed MIR + Path-Sensitive Borrow & Linearity Checker ---- */
+typedef enum MirOp {
+    MIR_NOP = 0,
+    MIR_CONST_INT,
+    MIR_CONST_FLOAT,
+    MIR_CONST_BOOL,
+    MIR_CONST_STR,
+    MIR_ASSIGN,
+    MIR_MOVE,
+    MIR_BINOP,
+    MIR_UNOP,
+    MIR_CALL,
+    MIR_INDEX,
+    MIR_BORROW_SHARED,
+    MIR_BORROW_MUT,
+    MIR_DROP,
+    MIR_REQUIRE,
+    MIR_ENSURE,
+    MIR_PROVE,
+    MIR_INVARIANT,
+    MIR_UNSAFE_MARK,
+    MIR_FFI_CALL
+} MirOp;
+
+typedef struct MirLocal {
+    int id;
+    char *name;
+    char *type_name;
+    bool is_mut;
+    bool is_linear;
+    bool is_copy;
+    bool is_param;
+    Span span;
+} MirLocal;
+
+typedef struct MirInst {
+    MirOp op;
+    int dst;
+    int src1;
+    int src2;
+    TokenKind bin_op;
+    int64_t int_val;
+    double float_val;
+    char *str_val;
+    Expr *expr_ref;       /* original expression for contract prover */
+    Span span;
+    bool proved_safe;     /* set ONLY by verify.c when statically discharged */
+} MirInst;
+
+typedef enum MirTermKind {
+    TERM_NONE = 0,
+    TERM_GOTO,
+    TERM_BRANCH,
+    TERM_RETURN,
+    TERM_PANIC
+} MirTermKind;
+
+typedef struct MirBlock {
+    int id;
+    MirInst *insts;
+    int inst_count;
+    int inst_cap;
+    MirTermKind term;
+    int cond_local;
+    Expr *cond_expr;
+    int target_true;
+    int target_false;
+    int ret_local;
+} MirBlock;
+
+typedef struct MirFunc {
+    char *name;
+    Item *ast_item;
+    MirLocal *locals;
+    int local_count;
+    int local_cap;
+    MirBlock *blocks;
+    int block_count;
+    int block_cap;
+    bool is_total;
+    bool is_never_panics;
+    bool is_pure;
+    int unsafe_count;
+} MirFunc;
+
+typedef struct MirProgram {
+    MirFunc *funcs;
+    int func_count;
+    char mir_sha256[65];
+} MirProgram;
+
+bool clack_build_and_check_mir(Arena *arena, const SemaProgram *sema,
+                               MirProgram *out_mir, DiagList *diags);
+
+/* ---- MIR Static Contract Prover & Evidence Ledger ---- */
+typedef enum ObligStatus {
+    OBLIG_PROVED = 0,
+    OBLIG_RUNTIME_CHECKED = 1,
+    OBLIG_UNPROVED = 2
+} ObligStatus;
+
+typedef struct ProofObligation {
+    char *func_name;
+    char *kind;          /* requires | ensures | prove | invariant | overflow | div_zero | bounds | shift */
+    char *expr_text;
+    Span span;
+    ObligStatus status;
+    char *reason;
+} ProofObligation;
+
+typedef struct VerifyReport {
+    ProofObligation *obligations;
+    int count;
+    int cap;
+    int proved_count;
+    int runtime_checked_count;
+    int unproved_count;
+    const char *assurance_level; /* "checked" | "contract-verified" */
+} VerifyReport;
+
+bool clack_verify_mir(Arena *arena, const SemaProgram *sema, MirProgram *mir,
+                      bool strict_mode, VerifyReport *out_report, DiagList *diags);
+bool clack_write_evidence_json(const char *path, const SourceSet *ss,
+                               const SemaProgram *sema, const MirProgram *mir,
+                               const VerifyReport *rep, const char *target,
+                               const char *cc_version, const char *compiler_sha256,
+                               const char *binary_sha256);
+bool clack_export_antt(const char *out_dir, const SemaProgram *sema,
+                       const MirProgram *mir, const VerifyReport *rep);
+
+/* ---- Verified-Semantics Portable C11 Backend ---- */
+typedef struct CodegenOpts {
+    bool emit_line_directives;
+    bool emit_test_runner;
+    bool emit_bench_runner;
+    bool emit_c_header;
+    bool release_mode;
+    bool staticlib_mode;
+    const char *header_out_path;
+} CodegenOpts;
+
+bool clack_codegen_c(const SemaProgram *sema, const MirProgram *mir,
+                     const SourceSet *ss, const CodegenOpts *opts,
+                     StrBuf *out_c, StrBuf *out_h, DiagList *diags);
+
+/* ---- Global Content-Addressed Build Cache (CAS) ---- */
+typedef struct CasStats {
+    int entry_count;
+    int64_t total_bytes;
+    char root_dir[512];
+} CasStats;
+
+void clack_cas_root(char *out, size_t cap);
+void clack_cas_compute_key(const SourceSet *ss, const char *compiler_sha,
+                           const char *target, const char *cc_ver,
+                           int opt_level, bool test_mode, bool strict_verify,
+                           char out_key[65]);
+bool clack_cas_ensure_runtime(const char *rt_dir, const char *cc,
+                              const char *target, int opt_level,
+                              char *out_lib_path, size_t out_cap,
+                              char *out_cc_ver, size_t cc_ver_cap);
+bool clack_cas_lookup_bin(const char *key, char *out_bin_path, size_t cap);
+bool clack_cas_store_bin(const char *key, const char *src_bin_path,
+                         char *out_bin_path, size_t cap);
+CasStats clack_cas_stats(void);
+int clack_cas_gc(void);
+
+/* ---- Driver & CLI ---- */
+typedef struct BuildRequest {
+    const char *input_path;      /* .cl/.rt/.rs file or project directory */
+    const char *output_path;     /* explicit -o path or NULL */
+    const char *target;          /* e.g. aarch64-apple-darwin, x86_64-unknown-linux-gnu */
+    const char *crate_type;      /* bin | staticlib | cdylib */
+    const char *evidence_path;   /* --emit-evidence path */
+    const char *antt_out_dir;    /* --emit-antt dir */
+    const char *header_out_path; /* --emit-header path */
+    bool release;
+    bool json_diag;
+    bool test_mode;
+    bool bench_mode;
+    bool check_only;
+    bool verify_strict;
+    bool no_cache;
+    bool verbose;
+    int run_argc;
+    char **run_argv;
+} BuildRequest;
+
+int clack_cmd_new(const char *name);
+int clack_cmd_build(const BuildRequest *req, char *out_bin_path, size_t out_cap);
+int clack_cmd_run(const BuildRequest *req);
+int clack_cmd_test(const BuildRequest *req);
+int clack_cmd_bench(const BuildRequest *req);
+int clack_cmd_check(const BuildRequest *req);
+int clack_cmd_verify(const BuildRequest *req);
+int clack_cmd_fmt(const char *path, bool check_only);
+int clack_cmd_doctor(bool json_out);
+int clack_cmd_cache(const char *subcmd, bool json_out);
+int clack_cmd_migrate(const char *path);
+
+#endif /* CLACK_H */
