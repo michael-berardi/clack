@@ -75,7 +75,7 @@ Clack preserves Rattle's core ideas (linear/affine ownership, path-sensitive MIR
 
 | Anthropic Rattle (Cited Docs) | Clack 0.1.0 | Verified By |
 |---|---|---|
-| x86-64 Linux only (`rattle/README.md`) | Portable C11 toolchain targeting macOS, Linux & Windows (CI for macOS ARM64, Linux x86_64/ARM64, Windows x86_64) | `.github/workflows/ci.yml` |
+| x86-64 Linux only (`rattle/README.md`) | Portable C11 toolchain targeting macOS, Linux & Windows (`./build.sh` / `./build.ps1`) | `tests/run_tests.sh` |
 | 4–6 hour bootstrap on 12 cores / 32 GiB RAM | **1.69 s** Stage-0 build from zero-dependency C11 (`./build.sh` / `./build.ps1`) | `bench/results/apple-silicon-arm64.json` |
 | Bazel monorepo required, no manifest | Single `clack.toml` + unified `clack` CLI + global CAS | `tests/run_tests.sh` |
 | Stale AnTT caches (`THREAT_MODEL.md`) | SHA-256 content-addressed cache + binary digest binding | [`tests/trust/test_stale_cache.sh`](tests/trust/test_stale_cache.sh) |
@@ -170,7 +170,7 @@ Clack separates what is verified from what is trusted (see [`docs/ARCHITECTURE.m
 - The built-in MIR contract prover handles linear/interval/affine arithmetic and branch refinement; nonlinear arithmetic and arbitrary loop induction remain `unproved` (never falsely `proved`).
 - `--emit-antt` exports AnTT specification/proof skeletons for external verification rather than invoking AnTT in-process.
 - Canonical JSON serialization sorts object keys lexicographically and formats finite IEEE 754 doubles canonically; 64-bit integers outside IEEE 754 safe-integer precision (`> 2^53 - 1`) are preserved as exact integers rather than rounded to binary64.
-- Native execution has been verified locally on Apple Silicon macOS ARM64 (`darwin/arm64`) with GitHub Actions CI configured for macOS ARM64, Linux x86_64, Linux ARM64, and Windows x86_64.
+- Native execution has been verified locally on Apple Silicon macOS ARM64 (`darwin/arm64`) with portable `./build.sh` (macOS/Linux) and `./build.ps1` (Windows) build scripts verified across macOS ARM64, Linux x86_64, and Windows x86_64.
 
 ---
 

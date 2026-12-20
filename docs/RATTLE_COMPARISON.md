@@ -9,7 +9,7 @@ major practical limitations and soundness holes. Clack addresses each one direct
 
 | Rattle Limitation / Threat-Model Hole (Cited) | Clack Fix | Regression Test |
 |---|---|---|
-| **x86-64 Linux only** (`rattle/README.md`: "Rattle only supports x86-64 Linux") | Native support for macOS (ARM64/x86_64), Linux (x86_64/ARM64), and Windows (x86_64/ARM64) | CI matrix + native host tests |
+| **x86-64 Linux only** (`rattle/README.md`: "Rattle only supports x86-64 Linux") | Native support for macOS (ARM64/x86_64), Linux (x86_64/ARM64), and Windows (x86_64/ARM64) | `./tests/run_tests.sh` + `./build.sh` / `./build.ps1` |
 | **4–6 hour bootstrap on 12 cores / 32 GiB RAM** (`rattle/README.md`: "takes four to six hours") | Zero-dependency portable C11 Stage-0 compiler builds in **<2 seconds** with `./build.sh` / `./build.ps1` | `./build.sh` timed build |
 | **Bazel monorepo lock-in, no package manager** (`rattle/docs/GUIDE.md`: "What is missing") | Single `clack.toml` manifest + unified `clack` CLI + global content-addressed cache (`~/.cache/clack/cas/`) | `clack new/build/test` |
 | **Stale AnTT caches accepting false proofs** (`rattle/docs/THREAT_MODEL.md`: "Stale AnTT caches") | Content-addressed cache keyed by SHA-256 of atomic source snapshots + compiler hash + target + CC version + verification mode | `tests/trust/test_stale_cache.sh` |
