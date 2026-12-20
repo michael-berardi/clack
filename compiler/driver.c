@@ -27,7 +27,7 @@ bool clack_executable_path(char *, size_t);
 int clack_spawn(const char *const *, StrBuf *, bool, bool);
 bool clack_cc_version(const char *, char *, size_t);
 bool clack_is_msvc(const char *);
-int clack_cc_args(const char **, const char *, const char *, const char *, int);
+int clack_cc_args(const char **, const char *, const char *, const char *, int, bool);
 bool clack_private_dir(const char *, char *, size_t);
 bool clack_install_artifact(const char *, const char *, bool);
 bool clack_runtime_at_root(const char *, const char *, const char *, const char *, int,
@@ -111,7 +111,7 @@ static void add(Arena *a, Strings *list, const char *s) {
 
 typedef struct Project {
     const char *root, *name, *entry, *crate;
-    Strings flags, libs, sources;
+    Strings flags, libs, sources, frameworks, packages, pkg_cflags, pkg_libs;
 } Project;
 
 /* The manifest subset consists of plain strings and arrays of strings. Keep
@@ -151,7 +151,11 @@ static const char *toml_string(Arena *a, const char **cursor) {
     return value;
 }
 
-static bool parse_manifest(Arena *a, Project *p, const char *text) {
+static bool parse_manifest(Arena *a, Project *p, const char *text, const char *target) {
+    bool mac = strstr(target, "darwin") != NULL;
+    bool linux_target = strstr(target, "linux") != NULL;
+    bool win = strstr(target, "windows") != NULL;
+    Strings ignored = {0};
     bool active = true;
     const char *s = text;
     while (*(s = skip_space(s, true))) {
@@ -172,8 +176,18 @@ static bool parse_manifest(Arena *a, Project *p, const char *text) {
         s = skip_space(s + 1, false);
         const char **field = eq(key, "name") ? &p->name : eq(key, "entry") ? &p->entry :
                              eq(key, "crate_type") ? &p->crate : NULL;
-        Strings *values = eq(key, "c_flags") ? &p->flags : eq(key, "link_libs") ? &p->libs :
-                          eq(key, "c_sources") ? &p->sources : NULL;
+        /* Consume inactive arrays too: a foreign target's multiline list
+         * must not turn into top-level keys, or enter the artifact key. */
+        Strings *values = NULL;
+        if (eq(key, "c_flags")) values = &p->flags;
+        else if (eq(key, "link_libs")) values = &p->libs;
+        else if (eq(key, "c_sources")) values = &p->sources;
+        else if (eq(key, "frameworks") || eq(key, "macos_frameworks")) values = mac ? &p->frameworks : &ignored;
+        else if (eq(key, "macos_c_sources")) values = mac ? &p->sources : &ignored;
+        else if (eq(key, "linux_c_sources")) values = linux_target ? &p->sources : &ignored;
+        else if (eq(key, "linux_pkg_config")) values = linux_target ? &p->packages : &ignored;
+        else if (eq(key, "windows_c_sources")) values = win ? &p->sources : &ignored;
+        else if (eq(key, "windows_libs")) values = win ? &p->libs : &ignored;
         if (field) {
             *field = toml_string(a, &s);
             if (!*field || !**field) return false;
@@ -183,7 +197,7 @@ static bool parse_manifest(Arena *a, Project *p, const char *text) {
             while (!array || *s != ']') {
                 const char *v = toml_string(a, &s);
                 if (!v || !*v) return false;
-                add(a, values, v);
+                if (values != &ignored) add(a, values, v);
                 if (!array) break;
                 s = skip_space(s, true);
                 if (*s != ',') break;
@@ -197,7 +211,7 @@ static bool parse_manifest(Arena *a, Project *p, const char *text) {
     return true;
 }
 
-static bool load_project(Arena *a, Project *p, const BuildRequest *r) {
+static bool load_project(Arena *a, Project *p, const BuildRequest *r, const char *target) {
     const char *input = r->input_path ? r->input_path : ".";
     if (clack_is_dir(input)) {
         p->root = input;
@@ -205,7 +219,7 @@ static bool load_project(Arena *a, Project *p, const BuildRequest *r) {
         size_t len;
         char *text = clack_read_file_all(manifest, &len);
         if (!text) { complain("cannot read manifest", manifest); return false; }
-        bool ok = parse_manifest(a, p, text);
+        bool ok = parse_manifest(a, p, text, target);
         free(text);
         if (!ok || (p->name && !valid_name(p->name))) {
             complain("invalid project manifest", manifest); return false;
@@ -275,7 +289,7 @@ static const char *find_cc(const char *target, char *version) {
     for (size_t i = 0; i < COUNT(options); ++i) {
         const char *args[16];
         if (clack_cc_version(options[i], version, VERSION_CAP) &&
-            clack_cc_args(args, options[i], version, target, 0) >= 0) return options[i];
+            clack_cc_args(args, options[i], version, target, 0, false) >= 0) return options[i];
     }
     return NULL;
 }
@@ -400,6 +414,47 @@ static int tool(Build *b, const char **argv, int n) {
     return rc;
 }
 
+/* pkg-config emits quoted, shell-style words. Decode quoting only: the
+ * manifest and tool output are never evaluated as shell commands. */
+static bool pkg_flags(Build *b, const char *mode, Strings *flags) {
+    Arena *a = &b->arena;
+    Strings *pkgs = &b->project.packages;
+    const char **argv = arena_alloc(a, (pkgs->n + 3) * sizeof(*argv));
+    const char *tool_path = getenv("PKG_CONFIG");
+    argv[0] = tool_path && *tool_path ? tool_path : "pkg-config";
+    argv[1] = mode;
+    for (int i = 0; i < pkgs->n; ++i) {
+        if (pkgs->v[i][0] == '-') { complain("invalid pkg-config module", pkgs->v[i]); return false; }
+        argv[i + 2] = pkgs->v[i];
+    }
+    argv[pkgs->n + 2] = NULL;
+    StrBuf text = {0};
+    bool ok = clack_spawn(argv, &text, false, b->req->verbose) == 0;
+    const char *s = text.data ? text.data : "";
+    while (ok && *s) {
+        while (isspace((unsigned char)*s)) ++s;
+        if (!*s) break;
+        StrBuf word = {0};
+        char quote = 0;
+        while (*s && (quote || !isspace((unsigned char)*s))) {
+            char c = *s++;
+            if (c == quote) { quote = 0; continue; }
+            if (!quote && (c == '\'' || c == '"')) { quote = c; continue; }
+            if (c == '\\' && quote != '\'') {
+                if (!*s) { ok = false; break; }
+                c = *s++;
+            }
+            sb_push_char(&word, c);
+        }
+        if (quote) ok = false;
+        if (word.len) add(a, flags, arena_strdup(a, word.data));
+        sb_free(&word);
+    }
+    sb_free(&text);
+    if (!ok) complain("cannot resolve native dependencies via pkg-config", mode);
+    return ok;
+}
+
 static bool native_compile(Build *b, const char *result, const char *rt_dir,
                            const char **sources, int opt) {
     Arena *a = &b->arena;
@@ -408,19 +463,23 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
     bool msvc = clack_is_msvc(b->cc);
     int count = 1 + p->sources.n;
     const char **objects = arena_alloc(a, count * sizeof(*objects));
-    const char **argv = arena_alloc(a, (48 + count + p->flags.n + p->libs.n) * sizeof(*argv));
+    size_t capacity = 48u + count + p->flags.n + p->libs.n + 2u * p->frameworks.n +
+                      p->pkg_cflags.n + p->pkg_libs.n;
+    const char **argv = arena_alloc(a, capacity * sizeof(*argv));
     for (int i = 0; i < count; ++i) {
         char name[64];
         snprintf(name, sizeof(name), "unit%d.%s", i, msvc ? "obj" : "o");
         objects[i] = temp_path(b, name);
-        int n = clack_cc_args(argv, b->cc, b->version, b->target, opt);
+        int n = clack_cc_args(argv, b->cc, b->version, b->target, opt, false);
         if (n < 0) return false;
         argv[n++] = concat(a, msvc ? "/I" : "-I", rt_dir);
         if (i) {
             const char *original = join(a, p->root, p->sources.v[i - 1]);
             argv[n++] = concat(a, msvc ? "/I" : "-I", parent_dir(a, original));
+            if (eq(extension(sources[i]), ".m")) argv[n++] = "-fobjc-arc";
         }
         for (int k = 0; k < p->flags.n; ++k) argv[n++] = p->flags.v[k];
+        for (int k = 0; k < p->pkg_cflags.n; ++k) argv[n++] = p->pkg_cflags.v[k];
         argv[n++] = msvc ? "/c" : "-c";
         argv[n++] = sources[i];
         if (msvc) argv[n++] = concat(a, "/Fo", objects[i]);
@@ -442,7 +501,7 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
             argv[n++] = result;
         }
     } else {
-        n = clack_cc_args(argv, b->cc, b->version, b->target, opt);
+        n = clack_cc_args(argv, b->cc, b->version, b->target, opt, true);
         if (n < 0) return false;
         if (shared) {
             argv[n++] = msvc ? "/LD" : strstr(b->target, "darwin") ? "-dynamiclib" : "-shared";
@@ -462,6 +521,11 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
             if (strchr(lib, '/') || strchr(lib, '\\') || eq(extension(lib), ".a")) argv[n++] = join(a, p->root, lib);
             else if (*lib == '-' || eq(extension(lib), ".lib")) argv[n++] = lib;
             else argv[n++] = msvc ? concat(a, lib, ".lib") : concat(a, "-l", lib);
+        }
+        for (int k = 0; k < p->pkg_libs.n; ++k) argv[n++] = p->pkg_libs.v[k];
+        for (int k = 0; k < p->frameworks.n; ++k) {
+            argv[n++] = "-framework";
+            argv[n++] = p->frameworks.v[k];
         }
         if (!msvc && !strstr(b->target, "windows-msvc")) argv[n++] = "-lm";
         if (msvc && shared) {
@@ -497,6 +561,8 @@ static bool compile_artifact(Build *b) {
     Arena *a = &b->arena;
     Project *p = &b->project;
     int opt = r->release ? 3 : 0;
+    if (p->packages.n && (!pkg_flags(b, "--cflags", &p->pkg_cflags) ||
+        !pkg_flags(b, "--libs", &p->pkg_libs))) return false;
     if (!make_parent(a, b->output) || !clack_private_dir(parent_dir(a, b->output), b->scratch, sizeof(b->scratch))) {
         b->scratch[0] = 0;
         complain("cannot create build directory for", b->output); return false;
@@ -524,7 +590,11 @@ static bool compile_artifact(Build *b) {
     clack_sha256_hex_buf((const uint8_t *)b->c.data, b->c.len, sha);
     key_part(&extra, sha);
     sb_printf(&extra, "%d:%d:%d:%d:", r->bench_mode, p->flags.n, p->libs.n, p->sources.n);
-    for (int i = 0; i < p->flags.n; ++i) key_part(&extra, p->flags.v[i]);
+    const Strings *options[] = {&p->flags, &p->frameworks, &p->packages, &p->pkg_cflags, &p->pkg_libs};
+    for (size_t k = 0; k < COUNT(options); ++k) {
+        sb_printf(&extra, "%d:", options[k]->n);
+        for (int i = 0; i < options[k]->n; ++i) key_part(&extra, options[k]->v[i]);
+    }
     for (int i = 0; i < p->libs.n; ++i) {
         const char *lib = p->libs.v[i];
         key_part(&extra, lib);
@@ -539,7 +609,8 @@ static bool compile_artifact(Build *b) {
     for (int i = 0; i < p->sources.n; ++i) {
         const char *src = join(a, p->root, p->sources.v[i]);
         char name[64];
-        snprintf(name, sizeof(name), "foreign%d.c", i);
+        bool objc = strstr(b->target, "darwin") && eq(extension(src), ".m");
+        snprintf(name, sizeof(name), "foreign%d.%s", i, objc ? "m" : "c");
         sources[i + 1] = temp_path(b, name);
         if (!clack_copy_file(src, sources[i + 1]) || !clack_sha256_file_hex(sources[i + 1], sha)) {
             complain("cannot snapshot C source", src); sb_free(&extra); return false;
@@ -648,7 +719,7 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
     if (out && cap) *out = 0;
     b.target = resolve_target(req->target);
     if (!b.target) { complain("unsupported target (see clack doctor)", req->target); goto done; }
-    if (!load_project(&b.arena, &b.project, req)) goto done;
+    if (!load_project(&b.arena, &b.project, req, b.target)) goto done;
     b.output = artifact_path(&b.arena, req, &b.project, b.target);
     if (out && cap <= strlen(b.output)) { complain("output path too long", b.output); goto done; }
     if (!req->check_only && !req->release && !ephemeral && !eq(b.project.crate, "staticlib") &&
@@ -1145,7 +1216,7 @@ int clack_cmd_migrate(const char *path) {
     char *text = clack_read_file_all(manifest, &len);
     Project cargo = {0};
     bool library = !clack_file_exists(join(&a, src, "main.rs"));
-    bool valid = text && parse_manifest(&a, &cargo, text) && cargo.name && valid_name(cargo.name) &&
+    bool valid = text && parse_manifest(&a, &cargo, text, clack_default_target()) && cargo.name && valid_name(cargo.name) &&
                  clack_file_exists(join(&a, src, library ? "lib.rs" : "main.rs"));
     int rc = 1;
     if (!valid) complain("expected a Cargo package with src/main.rs or src/lib.rs", path);

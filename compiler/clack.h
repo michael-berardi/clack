@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CLACK_VERSION "0.1.0"
+#define CLACK_VERSION "0.2.0"
 #define CLACK_SCHEMA_VERSION "1.0.0"
 
 /* ---- Arena Allocator ---- */
@@ -552,6 +552,7 @@ typedef struct MirInst {
     Expr *expr_ref;       /* original expression for contract prover */
     Span span;
     bool proved_safe;     /* set ONLY by verify.c when statically discharged */
+    bool proved_u32_div;  /* both operands fit u32 on every path to / or % */
 } MirInst;
 
 typedef enum MirTermKind {

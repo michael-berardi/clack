@@ -39,7 +39,7 @@ typedef struct {
 } Env;
 typedef struct {
     int first,count,queries;
-    bool visited,safe;
+    bool visited,safe,u32_div;
 } Check;
 typedef struct {
     Arena *arena;
@@ -386,7 +386,7 @@ static void calls(Context *c,Env *env,Check *test,MirInst *in,int position) {
 static void execute(Context *c,Env *env,int b,int pos) {
     MirInst *in=&c->f->blocks[b].insts[pos];
     Check *test=&c->checks[b][pos];
-    if (!test->visited) test->safe=true;
+    if (!test->visited) test->safe=test->u32_div=true;
     test->visited=true; test->queries=0;
     int x=in->src1,y=in->src2,z=in->dst;
     const char *t=z>=0?c->f->locals[z].type_name:NULL;
@@ -415,6 +415,9 @@ static void execute(Context *c,Env *env,int b,int pos) {
         } else if (op==TOK_BANG && eq(t,"bool") && single(a)) r=literal(!a.lo);
         break;
     case MIR_BINOP:
+        test->u32_div &= (op==TOK_SLASH || op==TOK_PERCENT) && eq(t,"i64") &&
+                         a.known && a.lo>=0 && a.hi<=UINT32_MAX &&
+                         v.known && v.lo>0 && v.hi<=UINT32_MAX;
         if (negate(op)!=TOK_EOF) {
             if (proves(env,a,op,v)) r=literal(1);
             else if (proves(env,a,negate(op),v)) r=literal(0);
@@ -484,6 +487,81 @@ static bool widen(Context *c,Env *entry,Env *in) {
     }
     return changed;
 }
+/* Summarize a two-block counting loop without widening its reductions to
+ * INT64_MAX. Accept only straight-line, side-effect-free i64 arithmetic and
+ * exactly one self-add per modified place. A call, aliasing store, branch,
+ * second write or unknown bound sends the whole loop to normal widening. */
+static bool counted_loop(Context *c,int id,Env *entry) {
+    MirFunc *f=c->f;
+    MirBlock *head=&f->blocks[id];
+    if (head->term!=TERM_BRANCH || head->inst_count!=4 || head->target_true<0) return false;
+    MirInst *load=&head->insts[1], *bound=load+1, *cmp=load+2;
+    int counter=load->src1;
+    if (load->op!=MIR_ASSIGN || counter<0 || !f->locals[counter].is_mut ||
+        !eq(f->locals[counter].type_name,"i64") || cmp->op!=MIR_BINOP || cmp->bin_op!=TOK_LT ||
+        cmp->src1!=load->dst || cmp->src2!=bound->dst || cmp->dst!=head->cond_local ||
+        (bound->op!=MIR_CONST_INT && !(bound->op==MIR_NOP && bound->src1<0)) ||
+        !bound->expr_ref || (bound->expr_ref->kind!=EXPR_INT && bound->expr_ref->kind!=EXPR_IDENT)) return false;
+    MirBlock *body=&f->blocks[head->target_true];
+    if (body->term!=TERM_GOTO || body->target_true!=id) return false;
+    Eval ev={.c=c,.env=entry};
+    Value limit=eval(&ev,bound->expr_ref), start=get(entry,counter);
+    if (!single(limit) || limit.lo<=0 || limit.lo>2000000000 ||
+        !single(start) || start.lo<0 || start.lo>=limit.lo) return false;
+
+    /* Compute deltas with all loop-carried values except i unknown. Thus
+     * even acc = acc + acc cannot use the first iteration's value as a
+     * bound. The simulated i advances at the actual position of its store. */
+    Env *iter=copy_env(c,NULL), *summary=copy_env(c,NULL);
+    bool ok=false;
+    if (!iter || !summary) goto done;
+    iter->v[counter]=range(start.lo,limit.lo-1);
+    for (int j=0;j<body->inst_count;j++) {
+        MirInst *in=&body->insts[j];
+        int z=in->dst;
+        if (z<0 || !eq(f->locals[z].type_name,"i64")) goto done;
+        Value a=get(iter,in->src1), b=get(iter,in->src2), r;
+        if (in->op==MIR_CONST_INT) r=literal(in->int_val);
+        else if (in->op==MIR_ASSIGN) r=a;
+        else if (in->op==MIR_UNOP && in->bin_op==TOK_MINUS) r=arithmetic(TOK_MINUS,literal(0),a,"i64");
+        else if (in->op==MIR_BINOP) r=arithmetic(in->bin_op,a,b,"i64");
+        else goto done;
+        if (f->locals[z].name[0]=='%') { iter->v[z]=r; continue; }
+        Value init=get(entry,z);
+        if (!f->locals[z].is_mut || summary->v[z].known || !single(init) ||
+            !in->expr_ref || in->expr_ref->kind!=EXPR_ASSIGN ||
+            !in->expr_ref->lhs || in->expr_ref->lhs->kind!=EXPR_IDENT) goto done;
+        /* x += delta, or tmp = x + delta; x = tmp. The ordinary binary
+         * form snapshots the lhs to a temporary before evaluating delta. */
+        MirInst *sum=in;
+        if (in->op==MIR_ASSIGN && j>0 && in[-1].dst==in->src1) sum=in-1;
+        if (sum->op!=MIR_BINOP || sum->bin_op!=TOK_PLUS) goto done;
+        if (sum->src1!=z) {
+            MirInst *read=sum;
+            while (read>body->insts && read[-1].dst!=sum->src1) --read;
+            if (read==body->insts || read[-1].op!=MIR_ASSIGN || read[-1].src1!=z) goto done;
+        }
+        Value delta=get(iter,sum->src2);
+        if (z==counter) {
+            if (!single(delta) || delta.lo<1 || delta.lo>1024) goto done;
+            summary->v[z]=range(start.lo,limit.lo-1+delta.lo);
+            iter->v[z]=range(start.lo+delta.lo,limit.lo-1+delta.lo);
+        } else {
+            if (init.lo < -1000000000 || init.hi>1000000000 || !delta.known ||
+                delta.lo < -1000000 || delta.hi>1000000) goto done;
+            /* At most limit iterations. Both products are <= 2e15 in
+             * magnitude, so computing the bounds cannot itself overflow. */
+            summary->v[z]=range(init.lo+limit.lo*min64(0,delta.lo),
+                                init.hi+limit.lo*max64(0,delta.hi));
+        }
+    }
+    if (!summary->v[counter].known) goto done;
+    for (int i=0;i<f->local_count;i++) if (summary->v[i].known) entry->v[i]=summary->v[i];
+    ok=true;
+done:
+    free(iter); free(summary);
+    return ok;
+}
 static void walk(Context *c,int id,Env *input,int depth) {
     if (id<0 || c->incomplete) return;
     if (++c->steps>16384 || depth>512) { c->incomplete=true; return; }
@@ -499,7 +577,9 @@ static void walk(Context *c,int id,Env *input,int depth) {
     MirBlock *b=&c->f->blocks[id];
     /* Re-entering the loop body while propagating a wider head state is
      * not a backedge. Only the explicit header may be a widening point. */
-    if (b->inst_count && b->insts[0].op==MIR_NOP && eq(b->insts[0].str_val,"loop_head")) c->headers[id]=input;
+    bool header=b->inst_count && b->insts[0].op==MIR_NOP && eq(b->insts[0].str_val,"loop_head");
+    bool counted=header && counted_loop(c,id,env);
+    if (header && !counted) c->headers[id]=input;
     /* Fresh names for widened intervals make local edge refinements possible. */
     for (int i=0;i<c->f->local_count;i++) if (env->v[i].known && !env->v[i].form.valid && !single(env->v[i]))
         env->v[i].form=(Form){.valid=true,.x=++c->next_symbol};
@@ -519,7 +599,14 @@ static void walk(Context *c,int id,Env *input,int depth) {
             if (single(cond) && (cond.lo!=0)!=truth) continue;
             Env *child=copy_env(c,env); if (!child) break;
             Eval ev={.c=c,.env=child,.result=-1};
-            if (refine(&ev,b->cond_expr,truth)) walk(c,truth?b->target_true:b->target_false,child,depth+1);
+            if (refine(&ev,b->cond_expr,truth)) {
+                if (counted && truth) {
+                    /* One abstract iteration covers every visit. Discharge
+                     * obligations through the usual all-path query machinery. */
+                    MirBlock *body=&c->f->blocks[b->target_true];
+                    for (int j=0;j<body->inst_count;j++) execute(c,child,b->target_true,j);
+                } else walk(c,truth?b->target_true:b->target_false,child,depth+1);
+            }
             free(child);
         }
     }
@@ -559,7 +646,9 @@ static void verify_function(Context *c) {
     }
     for (int i=0;i<f->block_count;i++) for (int j=0;j<f->blocks[i].inst_count;j++) {
         Check *q=&c->checks[i][j];
-        f->blocks[i].insts[j].proved_safe=!c->incomplete && q->visited && q->count>0 && q->safe;
+        MirInst *in=&f->blocks[i].insts[j];
+        in->proved_safe=!c->incomplete && q->visited && q->count>0 && q->safe;
+        in->proved_u32_div=in->proved_safe && in->op==MIR_BINOP && q->u32_div;
     }
 }
 bool clack_verify_mir(Arena *arena,const SemaProgram *sema,MirProgram *mir,

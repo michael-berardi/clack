@@ -172,7 +172,7 @@ bool clack_cc_version(const char *cc, char *out, size_t cap) {
 
 /* Shared by the runtime build and the driver, so both use the same ABI. */
 int clack_cc_args(const char **args, const char *cc, const char *version,
-                  const char *target, int opt) {
+                  const char *target, int opt, bool linking) {
     int n = 0;
     args[n++] = cc;
     if (clack_is_msvc(cc)) {
@@ -185,7 +185,13 @@ int clack_cc_args(const char **args, const char *cc, const char *version,
             (strstr(version, "ARM64") && strstr(target, "x86_64"))) return -1;
     } else {
         args[n++] = "-std=c11";
-        args[n++] = opt == 3 ? "-O3" : opt == 2 ? "-O2" : opt ? "-O1" : "-O0";
+        args[n++] = opt >= 2 ? "-O3" : opt ? "-O1" : "-O0";
+        if (opt >= 2) {
+            args[n++] = "-ffunction-sections";
+            args[n++] = "-fdata-sections";
+            if (linking && strstr(target, "darwin")) args[n++] = "-Wl,-dead_strip";
+            if (linking && strstr(target, "linux")) args[n++] = "-Wl,--gc-sections";
+        }
         if (!opt) args[n++] = "-g";
         if (!strstr(target, "windows")) args[n++] = "-fPIC";
         if (strcmp(target, clack_default_target())) {
@@ -237,6 +243,7 @@ void clack_cas_compute_key(const SourceSet *ss, const char *compiler_sha,
     StrBuf b;
     sb_init(&b);
     sb_printf(&b, "clack-bin-v1:%d:%d:%d:%d:", opt_level, test_mode, strict_verify, ss->count);
+    key_field(&b, CLACK_VERSION);
     for (int i = 0; i < ss->count; ++i) {
         key_field(&b, ss->files[i].path);
         key_field(&b, ss->files[i].sha256);
@@ -399,7 +406,7 @@ static bool compile_runtime(const char *root, const char *dest, const char *cc,
     char tmp[PATH_CAP], c[PATH_CAP], h[PATH_CAP], obj[PATH_CAP], lib[PATH_CAP];
     char objarg[PATH_CAP + 8], libarg[PATH_CAP + 8];
     const char *args[24];
-    int n = clack_cc_args(args, cc, version, target, opt);
+    int n = clack_cc_args(args, cc, version, target, opt, false);
     if (n < 0 || !clack_private_dir(root, tmp, sizeof(tmp))) return false;
     bool ok = false;
     if (!join(c, sizeof(c), tmp, "clack_rt.c") || !join(h, sizeof(h), tmp, "clack_rt.h") ||
@@ -464,6 +471,7 @@ bool clack_runtime_at_root(const char *root, const char *rt_dir, const char *cc,
     StrBuf b;
     sb_init(&b);
     sb_printf(&b, "clack-rt-v2:%d:", opt_level);
+    key_field(&b, CLACK_VERSION);
     clack_sha256_hex_buf((uint8_t *)src, slen, sha);
     key_field(&b, sha);
     clack_sha256_hex_buf((uint8_t *)hdr, hlen, sha); /* retained for the hit check below */

@@ -138,9 +138,10 @@ static void directive(CG *g, Span s) {
     if (g->opt->emit_line_directives && s.line)
         sb_printf(g->out,"#line %u %s\n",(unsigned)s.line,quote(g,file(g,s)));
 }
-static bool safe(CG *g, Expr *e, MirOp op) {
+static bool proved(CG *g, Expr *e, MirOp op, TokenKind bin, Text type, bool *u32_div) {
     if (!g->mir || !e) return false;
     bool found=false;
+    if (u32_div) *u32_div=true;
     for (int i=0;i<g->mir->func_count;i++) {
         MirFunc *f=&g->mir->funcs[i];
         if (f->ast_item && f->ast_item!=g->fn) continue;
@@ -148,7 +149,14 @@ static bool safe(CG *g, Expr *e, MirOp op) {
             MirBlock *block=&f->blocks[b];
             for (int j=0;j<block->inst_count;j++) {
                 MirInst *mi=&block->insts[j];
-                if (mi->op==op && mi->expr_ref==e) {
+                if (mi->op!=op) continue;
+                /* Require the exact AST node and source range. Multiple MIR
+                 * copies (e.g. on different edges) must all be discharged. */
+                if (mi->expr_ref==e) {
+                    if (op==MIR_BINOP && (mi->span.file_id!=e->span.file_id ||
+                        mi->span.start!=e->span.start || mi->span.end!=e->span.end ||
+                        mi->bin_op!=bin || mi->dst<0 || !eq(f->locals[mi->dst].type_name,type))) return false;
+                    if (u32_div) *u32_div &= mi->proved_u32_div;
                     if (!mi->proved_safe) return false;
                     found=true;
                 }
@@ -156,6 +164,9 @@ static bool safe(CG *g, Expr *e, MirOp op) {
         }
     }
     return found;
+}
+static bool safe(CG *g, Expr *e, MirOp op) {
+    return proved(g,e,op,TOK_EOF,NULL,NULL);
 }
 static Text path(CG *g, Expr *e) {
     if (!e) return "";
@@ -724,8 +735,14 @@ static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
         else line(g,"clack_assert_cond((uint64_t)%s < %d, \"shift out of range\", %s);",y,bits,where);
         return val(t,fmt(g,"((%s)((%s)%s %s %s))",ct,u || op==TOK_SHL?"uint64_t":"int64_t",x,sign,y));
     }
-    if (safe(g,e,MIR_BINOP) && bits==64 && op!=TOK_PERCENT && op!=TOK_SLASH)
-        return val(t,fmt(g,"((%s)(%s) %s (%s)(%s))",ct,x,sign,ct,y));
+    bool u32_div=false;
+    if (proved(g,e,MIR_BINOP,op,t,&u32_div)) {
+        /* Small nonnegative division and remainder can vectorize even on
+         * targets without a packed 64-bit multiply-high instruction. Widen
+         * the result back to the Clack type before any further arithmetic. */
+        Text wide=u32_div?"uint32_t":u?"uint64_t":"int64_t";
+        return val(t,fmt(g,"((%s)((%s)(%s) %s (%s)(%s)))",ct,wide,x,sign,wide,y));
+    }
     Value r=tmp(g,u?"u64":"i64",fmt(g,"clack_%s_%s64(%s, %s, %s)",name,u?"u":"i",x,y,where));
     /* A negative product may have magnitude exactly 2^63. Guard the next
      * quotient bucket too, even on runtimes using a rounded sign limit. */

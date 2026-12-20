@@ -247,6 +247,7 @@ typedef enum ClackJsonKind {
 } ClackJsonKind;
 
 typedef struct ClackJson ClackJson;
+typedef struct ClackJsonArena ClackJsonArena;
 
 typedef struct ClackJsonPair {
     ClackString key;
@@ -263,8 +264,11 @@ struct ClackJson {
         struct { ClackJson **items; size_t len; size_t cap; } arr;
         struct { ClackJsonPair *pairs; size_t len; size_t cap; } obj;
     } u;
+    ClackJsonArena *arena; /* private; NULL for individually allocated nodes */
 };
 
+/* Set/push take ownership of an independent root. Getters return borrowed
+ * children; clone them before transferring ownership to another container. */
 ClackJson *clack_json_null(void);
 ClackJson *clack_json_bool(bool b);
 ClackJson *clack_json_int(int64_t i);

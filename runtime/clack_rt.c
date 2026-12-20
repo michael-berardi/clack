@@ -29,6 +29,10 @@
 #include <locale.h>
 #include <stdarg.h>
 #include <time.h>
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__ARM_FEATURE_CRYPTO) || defined(__APPLE__))
+#include <arm_neon.h>
+#define CLACK_ARM_SHA256 1
+#endif
 #ifdef CLACK_OS_WINDOWS
 #include <windows.h>
 #include <direct.h>
@@ -85,7 +89,12 @@ void *clack_realloc(void *ptr, size_t n) {
     return p;
 }
 
-void *clack_alloc(size_t n) { return clack_realloc(NULL, n); }
+void *clack_alloc(size_t n) {
+    REQUIRE(n <= PTRDIFF_MAX, "allocation too large");
+    void *p = malloc(n ? n : 1);
+    REQUIRE(p != NULL, "out of memory");
+    return p;
+}
 
 void *clack_calloc(size_t count, size_t size) {
     size_t n = size_mul(count, size);
@@ -115,13 +124,20 @@ static ClackString str_buffer(size_t cap) {
     return s;
 }
 
-ClackString clack_str_new(void) { return str_buffer(0); }
+/* Use the allocator's small-block pool, not a private cache: data remains
+ * directly freeable, including across threads and conversions to byte vectors.
+ * Keep the spare bytes of a small size class available for appends. */
+static size_t str_capacity(size_t len) {
+    return len < 256 ? len | (size_t)15 : len;
+}
+
+ClackString clack_str_new(void) { return str_buffer(str_capacity(0)); }
 
 ClackString clack_str_from_len(const char *s, size_t len) {
     REQUIRE(!len || s, "null string data");
-    ClackString r = str_buffer(len);
+    size_t cap = str_capacity(len);
+    ClackString r = {clack_alloc(size_add(cap, 1)), len, cap};
     if (len) memcpy(r.data, s, len);
-    r.len = len;
     r.data[len] = 0;
     return r;
 }
@@ -134,9 +150,8 @@ ClackString clack_str_clone(ClackString s) { return clack_str_from_len(s.data, s
 
 void clack_str_drop(ClackString *s) {
     if (!s) return;
-    free(s->data);
-    s->data = NULL;
-    s->len = s->cap = 0;
+    if (s->data) free(s->data);
+    *s = (ClackString){0};
 }
 
 void clack_str_push_len(ClackString *s, const char *p, size_t len) {
@@ -145,7 +160,7 @@ void clack_str_push_len(ClackString *s, const char *p, size_t len) {
     size_t n = size_add(s->len, len);
     if (n > s->cap) {
         /* p may refer to the old buffer. Copy before freeing it. */
-        ClackString r = str_buffer(growth(s->cap, n));
+        ClackString r = str_buffer(str_capacity(growth(s->cap, n)));
         if (s->len) memcpy(r.data, s->data, s->len);
         memcpy(r.data + s->len, p, len);
         free(s->data);
@@ -157,7 +172,14 @@ void clack_str_push_len(ClackString *s, const char *p, size_t len) {
     s->len = n;
 }
 
-void clack_str_push_char(ClackString *s, char c) { clack_str_push_len(s, &c, 1); }
+void clack_str_push_char(ClackString *s, char c) {
+    if (CLACK_UNLIKELY(s->len == s->cap)) {
+        s->cap = str_capacity(growth(s->cap, size_add(s->len, 1)));
+        s->data = clack_realloc(s->data, size_add(s->cap, 1));
+    }
+    s->data[s->len++] = c;
+    s->data[s->len] = 0;
+}
 void clack_str_push_cstr(ClackString *s, const char *p) { if (p) clack_str_push_len(s, p, strlen(p)); }
 void clack_str_push_str(ClackString *s, ClackString other) { clack_str_push_len(s, other.data, other.len); }
 
@@ -262,8 +284,31 @@ ClackString clack_str_fmt(const char *fmt, ...) {
     return r;
 }
 
-ClackString clack_str_from_i64(int64_t v) { return clack_str_fmt("%" PRId64, v); }
-ClackString clack_str_from_u64(uint64_t v) { return clack_str_fmt("%" PRIu64, v); }
+/* Write backwards into at most 20 bytes. Unsigned negation covers INT64_MIN. */
+static inline char *decimal_u64(char *end, uint64_t v) {
+    do {
+        *--end = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    return end;
+}
+
+static inline char *decimal_i64(char *end, int64_t v) {
+    char *p = decimal_u64(end, v < 0 ? 0 - (uint64_t)v : (uint64_t)v);
+    if (v < 0) *--p = '-';
+    return p;
+}
+
+ClackString clack_str_from_i64(int64_t v) {
+    char buf[20], *end = buf + sizeof buf, *p = decimal_i64(end, v);
+    return clack_str_from_len(p, (size_t)(end - p));
+}
+
+ClackString clack_str_from_u64(uint64_t v) {
+    char buf[20], *end = buf + sizeof buf, *p = decimal_u64(end, v);
+    return clack_str_from_len(p, (size_t)(end - p));
+}
+
 ClackString clack_str_from_bool(bool v) { return clack_str_from_cstr(v ? "true" : "false"); }
 
 bool clack_str_parse_i64(ClackString s, int64_t *out) {
@@ -303,11 +348,10 @@ bool clack_str_parse_f64(ClackString s, double *out) {
 
 /* Shortest round-trip decimal, using ECMAScript's fixed/exponential cutoffs.
  * Search increasing significant precision, then place the point ourselves. */
-ClackString clack_str_from_f64(double v) {
-    if (!isfinite(v)) return clack_str_from_cstr(isnan(v) ? "NaN" : v < 0 ? "-Infinity" : "Infinity");
-    if (v == 0) return clack_str_from_cstr("0");
-    ClackString out = str_buffer(32);
-    if (v < 0) { clack_str_push_char(&out, '-'); v = -v; }
+static size_t decimal_f64(char out[64], double v) {
+    if (v == 0) { out[0] = '0'; return 1; }
+    size_t len = 0;
+    if (v < 0) { out[len++] = '-'; v = -v; }
     char buf[64], digits[24];
     int n = 0, exp = 0;
     for (int precision = 0; precision <= 16; ++precision) {
@@ -339,16 +383,24 @@ ClackString clack_str_from_f64(double v) {
     while (n > 1 && digits[n - 1] == '0') --n;
     bool scientific = exp < -6 || exp >= 21;
     int point = scientific ? 1 : exp + 1;
-    if (point <= 0) clack_str_push_char(&out, '0');
+    if (point <= 0) out[len++] = '0';
     for (int i = point < 0 ? point : 0; i < n || i < point; ++i) {
-        if (i == point) clack_str_push_char(&out, '.');
-        clack_str_push_char(&out, i < 0 || i >= n ? '0' : digits[i]);
+        if (i == point) out[len++] = '.';
+        out[len++] = i < 0 || i >= n ? '0' : digits[i];
     }
     if (scientific) {
-        snprintf(buf, sizeof buf, "e%+d", exp);
-        clack_str_push_cstr(&out, buf);
+        int count = snprintf(out + len, 64 - len, "e%+d", exp);
+        REQUIRE(count > 0 && (size_t)count < 64 - len, "invalid exponent");
+        len += (size_t)count;
     }
-    return out;
+    return len;
+}
+
+ClackString clack_str_from_f64(double v) {
+    if (!isfinite(v)) return clack_str_from_cstr(isnan(v) ? "NaN" : v < 0 ? "-Infinity" : "Infinity");
+    char buf[64];
+    size_t len = decimal_f64(buf, v);
+    return clack_str_from_len(buf, len);
 }
 
 /* UTF-8. Return one scalar's width, or zero for malformed input. */
@@ -371,15 +423,20 @@ static size_t utf8_read(const char *p, size_t len, uint32_t *out) {
     return width;
 }
 
-static void utf8_push(ClackString *s, uint32_t cp) {
-    if (cp < 128) { clack_str_push_char(s, (char)cp); return; }
-    char bytes[4];
+static size_t utf8_write(char *bytes, uint32_t cp) {
+    if (cp < 128) { bytes[0] = (char)cp; return 1; }
     size_t n = cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
     for (size_t i = n - 1; i; --i) {
         bytes[i] = (char)(0x80 | (cp & 63));
         cp >>= 6;
     }
     bytes[0] = (char)((n == 2 ? 0xc0 : n == 3 ? 0xe0 : 0xf0) | cp);
+    return n;
+}
+
+static void utf8_push(ClackString *s, uint32_t cp) {
+    char bytes[4];
+    size_t n = utf8_write(bytes, cp);
     clack_str_push_len(s, bytes, n);
 }
 
@@ -721,12 +778,99 @@ void clack_map_drop(ClackMap *m) {
 /* JSON nodes own their children. Keys and string arguments are borrowed and
  * cloned; insertion transfers ownership of the child node. */
 #define JSON_MAX_DEPTH 256u
-static const char hex_digits[] = "0123456789abcdef";
+/* Two bytes per value; memcpy avoids aliasing and alignment assumptions. */
+#define HEX_ROW(h) h,'0', h,'1', h,'2', h,'3', h,'4', h,'5', h,'6', h,'7', \
+                   h,'8', h,'9', h,'a', h,'b', h,'c', h,'d', h,'e', h,'f'
+static const char HEX2[512] = {
+    HEX_ROW('0'), HEX_ROW('1'), HEX_ROW('2'), HEX_ROW('3'),
+    HEX_ROW('4'), HEX_ROW('5'), HEX_ROW('6'), HEX_ROW('7'),
+    HEX_ROW('8'), HEX_ROW('9'), HEX_ROW('a'), HEX_ROW('b'),
+    HEX_ROW('c'), HEX_ROW('d'), HEX_ROW('e'), HEX_ROW('f')
+};
+#undef HEX_ROW
+
 static int hex_digit(char c) {
     if (digit(c)) return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
+}
+
+/* The arena header lives at the start of the first slab. All nodes point
+ * back here, so nested mutations can grow storage without reallocating a
+ * slab pointer. Only imported (independently owned) children need traversal. */
+#define JSON_SLAB_SIZE 4096u
+typedef struct JsonSlab { struct JsonSlab *next; } JsonSlab;
+struct ClackJsonArena {
+    unsigned char *cursor;
+    size_t left;
+    JsonSlab *extra;
+    ClackJson *root;
+    bool mixed;
+};
+
+static inline size_t json_aligned(size_t n) {
+    const size_t mask = _Alignof(ClackJson) - 1;
+    return size_add(n, mask) & ~mask;
+}
+
+static ClackJsonArena *json_arena_new(void) {
+    unsigned char *data = clack_alloc(JSON_SLAB_SIZE);
+    ClackJsonArena *a = (ClackJsonArena *)data;
+    size_t offset = json_aligned(sizeof *a);
+    *a = (ClackJsonArena){data + offset, JSON_SLAB_SIZE - offset, NULL, NULL, false};
+    return a;
+}
+
+static void json_arena_extend(ClackJsonArena *a, size_t need) {
+    size_t offset = json_aligned(sizeof(JsonSlab)), bytes = size_add(offset, need);
+    if (bytes < JSON_SLAB_SIZE) bytes = JSON_SLAB_SIZE;
+    unsigned char *data = clack_alloc(bytes);
+    JsonSlab *slab = (JsonSlab *)data;
+    slab->next = a->extra;
+    a->extra = slab;
+    a->cursor = data + offset;
+    a->left = bytes - offset;
+}
+
+static inline void *json_alloc(ClackJsonArena *a, size_t bytes) {
+    size_t n = json_aligned(bytes);
+    if (CLACK_UNLIKELY(n > a->left)) json_arena_extend(a, n);
+    void *p = a->cursor;
+    a->cursor += n;
+    a->left -= n;
+    return p;
+}
+
+static void json_arena_free(ClackJsonArena *a) {
+    JsonSlab *slab = a->extra;
+    while (slab) {
+        JsonSlab *next = slab->next;
+        free(slab);
+        slab = next;
+    }
+    free(a);
+}
+
+static inline ClackString json_copy(ClackJsonArena *a, const char *s, size_t len) {
+    char *data = json_alloc(a, size_add(len, 1));
+    if (len) memcpy(data, s, len);
+    data[len] = 0;
+    return (ClackString){data, len, len};
+}
+
+/* Called only on full containers. Old arena buffers remain in their slab;
+ * doubling bounds total capacity of the discarded buffers by the live one. */
+static void *json_grow(ClackJsonArena *a, void *old, size_t *cap, size_t width) {
+    size_t next = *cap ? size_mul(*cap, 2) : 4;
+    size_t bytes = size_mul(next, width);
+    void *p;
+    if (a) {
+        p = json_alloc(a, bytes);
+        if (*cap) memcpy(p, old, *cap * width);
+    } else p = clack_realloc(old, bytes);
+    *cap = next;
+    return p;
 }
 
 static ClackJson *json_new(ClackJsonKind kind) {
@@ -763,11 +907,16 @@ ClackJson *clack_json_str(ClackString s) {
     return v;
 }
 
+static inline void json_append(ClackJson *arr, ClackJson *item) {
+    if (arr->u.arr.len == arr->u.arr.cap)
+        arr->u.arr.items = json_grow(arr->arena, arr->u.arr.items, &arr->u.arr.cap, sizeof item);
+    arr->u.arr.items[arr->u.arr.len++] = item;
+}
+
 void clack_json_array_push(ClackJson *arr, ClackJson *item) {
     REQUIRE(arr && arr->kind == CLACK_JSON_ARRAY && arr != item, "invalid JSON array insertion");
-    arr->u.arr.items = grow_array(arr->u.arr.items, &arr->u.arr.cap,
-                                  size_add(arr->u.arr.len, 1), sizeof(ClackJson *));
-    arr->u.arr.items[arr->u.arr.len++] = item ? item : clack_json_null();
+    if (arr->arena) arr->arena->mixed = true;
+    json_append(arr, item ? item : clack_json_null());
 }
 
 static ClackJsonPair *json_pair(const ClackJson *obj, ClackString key) {
@@ -779,6 +928,14 @@ static ClackJsonPair *json_pair(const ClackJson *obj, ClackString key) {
     return NULL;
 }
 
+static inline ClackJsonPair *json_add_pair(ClackJson *obj, ClackString key) {
+    if (obj->u.obj.len == obj->u.obj.cap)
+        obj->u.obj.pairs = json_grow(obj->arena, obj->u.obj.pairs, &obj->u.obj.cap, sizeof(ClackJsonPair));
+    ClackJsonPair *p = obj->u.obj.pairs + obj->u.obj.len++;
+    p->key = key;
+    return p;
+}
+
 void clack_json_object_set(ClackJson *obj, ClackString key, ClackJson *val) {
     REQUIRE(obj && obj->kind == CLACK_JSON_OBJECT && obj != val, "invalid JSON object insertion");
     ClackJsonPair *p = json_pair(obj, key);
@@ -786,11 +943,10 @@ void clack_json_object_set(ClackJson *obj, ClackString key, ClackJson *val) {
         if (p->val == val) return;
         clack_json_free(p->val);
     } else {
-        obj->u.obj.pairs = grow_array(obj->u.obj.pairs, &obj->u.obj.cap,
-                                      size_add(obj->u.obj.len, 1), sizeof *p);
-        p = obj->u.obj.pairs + obj->u.obj.len++;
-        p->key = clack_str_clone(key);
+        ClackString copy = obj->arena ? json_copy(obj->arena, key.data, key.len) : clack_str_clone(key);
+        p = json_add_pair(obj, copy);
     }
+    if (obj->arena) obj->arena->mixed = true;
     p->val = val ? val : clack_json_null();
 }
 
@@ -804,7 +960,7 @@ bool clack_json_object_has(ClackJson *obj, ClackString key) { return json_pair(o
 bool clack_json_object_remove(ClackJson *obj, ClackString key) {
     ClackJsonPair *p = json_pair(obj, key);
     if (!p) return false;
-    clack_str_drop(&p->key);
+    if (!obj->arena) clack_str_drop(&p->key);
     clack_json_free(p->val);
     size_t remaining = --obj->u.obj.len - (size_t)(p - obj->u.obj.pairs);
     memmove(p, p + 1, remaining * sizeof *p);
@@ -826,27 +982,46 @@ ClackJson *clack_json_array_get(ClackJson *arr, size_t idx) {
     return arr->u.arr.items[idx];
 }
 
-/* Free iteratively, including trees constructed outside the bounded parser. */
+/* Recurse only within one parsed (depth-bounded) arena. Independent roots
+ * are queued, never recursed into, even for deeply nested mixed trees. */
+static void json_collect_imports(ClackJson *v, ClackVec *stack) {
+    bool object = v->kind == CLACK_JSON_OBJECT;
+    if (!object && v->kind != CLACK_JSON_ARRAY) return;
+    size_t len = object ? v->u.obj.len : v->u.arr.len;
+    for (size_t i = 0; i < len; ++i) {
+        ClackJson *child = object ? v->u.obj.pairs[i].val : v->u.arr.items[i];
+        if (child->arena == v->arena) json_collect_imports(child, stack);
+        else clack_vec_push_raw(stack, &child);
+    }
+}
+
 void clack_json_free(ClackJson *v) {
     ClackVec stack = clack_vec_new(sizeof v);
     while (v) {
-        if (v->kind == CLACK_JSON_STR) clack_str_drop(&v->u.s);
-        else if (v->kind == CLACK_JSON_ARRAY) {
-            for (size_t i = 0; i < v->u.arr.len; ++i)
-                clack_vec_push_raw(&stack, &v->u.arr.items[i]);
-            free(v->u.arr.items);
-        } else if (v->kind == CLACK_JSON_OBJECT) {
-            for (size_t i = 0; i < v->u.obj.len; ++i) {
-                ClackJsonPair *p = &v->u.obj.pairs[i];
-                clack_str_drop(&p->key);
-                clack_vec_push_raw(&stack, &p->val);
+        ClackJsonArena *a = v->arena;
+        if (a) {
+            if (a->mixed) json_collect_imports(v, &stack);
+            /* Removing an arena child releases its imports, not its slab. */
+            if (a->root == v) json_arena_free(a);
+        } else {
+            if (v->kind == CLACK_JSON_STR) clack_str_drop(&v->u.s);
+            else if (v->kind == CLACK_JSON_ARRAY) {
+                for (size_t i = 0; i < v->u.arr.len; ++i)
+                    clack_vec_push_raw(&stack, &v->u.arr.items[i]);
+                free(v->u.arr.items);
+            } else if (v->kind == CLACK_JSON_OBJECT) {
+                for (size_t i = 0; i < v->u.obj.len; ++i) {
+                    ClackJsonPair *p = &v->u.obj.pairs[i];
+                    clack_str_drop(&p->key);
+                    clack_vec_push_raw(&stack, &p->val);
+                }
+                free(v->u.obj.pairs);
             }
-            free(v->u.obj.pairs);
+            free(v);
         }
-        free(v);
         if (!clack_vec_pop_raw(&stack, &v)) break;
     }
-    clack_vec_drop(&stack);
+    if (stack.data) clack_vec_drop(&stack);
 }
 
 static ClackJson *json_clone_node(const ClackJson *v, unsigned depth) {
@@ -917,6 +1092,7 @@ typedef struct {
     const char *s;
     size_t n, pos;
     const char *error;
+    ClackJsonArena *arena;
 } JsonParser;
 
 static ClackJson *json_error(JsonParser *p, const char *msg) {
@@ -950,30 +1126,38 @@ static int json_hex4(JsonParser *p) {
     return value;
 }
 
-static bool json_string(JsonParser *p, ClackString *out) {
-    if (!json_take(p, '"')) { json_error(p, "expected quoted string"); return false; }
-    ClackString s = clack_str_new();
+/* Escapes only contract. Find the closing quote to bound the decoded
+ * storage, then decode directly into that allocation without growing it. */
+static bool json_escaped(JsonParser *p, size_t start, ClackString *out) {
+    size_t end = p->pos;
+    while (end < p->n && p->s[end] != '"') {
+        if (p->s[end++] == '\\' && end < p->n) ++end;
+    }
+    size_t cap = end - start;
+    ClackString s = {json_alloc(p->arena, size_add(cap, 1)), p->pos - start, cap};
+    if (s.len) memcpy(s.data, p->s + start, s.len);
     const char *error = "unterminated string";
-    while (p->pos < p->n) {
-        if (json_take(p, '"')) { *out = s; return true; }
+    while (p->pos < end) {
         if (!json_take(p, '\\')) {
-            if ((unsigned char)json_peek(p) < 32) { error = "unescaped control character"; break; }
+            unsigned char c = (unsigned char)p->s[p->pos];
+            if (c < 32) { error = "unescaped control character"; goto fail; }
             uint32_t cp;
-            size_t n = utf8_read(p->s + p->pos, p->n - p->pos, &cp);
-            if (!n) { error = "invalid UTF-8 in string"; break; }
-            clack_str_push_len(&s, p->s + p->pos, n);
+            size_t n = c < 128 ? 1 : utf8_read(p->s + p->pos, end - p->pos, &cp);
+            if (!n) { error = "invalid UTF-8 in string"; goto fail; }
+            memcpy(s.data + s.len, p->s + p->pos, n);
+            s.len += n;
             p->pos += n;
             continue;
         }
-        if (p->pos == p->n) { error = "incomplete escape"; break; }
+        if (p->pos == end) { error = "incomplete escape"; goto fail; }
         char c = p->s[p->pos++];
         switch (c) {
-        case '"': case '\\': case '/': clack_str_push_char(&s, c); break;
-        case 'b': clack_str_push_char(&s, '\b'); break;
-        case 'f': clack_str_push_char(&s, '\f'); break;
-        case 'n': clack_str_push_char(&s, '\n'); break;
-        case 'r': clack_str_push_char(&s, '\r'); break;
-        case 't': clack_str_push_char(&s, '\t'); break;
+        case '"': case '\\': case '/': s.data[s.len++] = c; break;
+        case 'b': s.data[s.len++] = '\b'; break;
+        case 'f': s.data[s.len++] = '\f'; break;
+        case 'n': s.data[s.len++] = '\n'; break;
+        case 'r': s.data[s.len++] = '\r'; break;
+        case 't': s.data[s.len++] = '\t'; break;
         case 'u': {
             int cp = json_hex4(p);
             if (cp < 0) { error = "invalid Unicode escape"; goto fail; }
@@ -985,27 +1169,84 @@ static bool json_string(JsonParser *p, ClackString *out) {
                 error = "unexpected low surrogate";
                 goto fail;
             }
-            utf8_push(&s, (uint32_t)cp);
+            s.len += utf8_write(s.data + s.len, (uint32_t)cp);
             break;
         }
         default: error = "invalid string escape"; goto fail;
         }
     }
+    if (json_take(p, '"')) {
+        s.data[s.len] = 0;
+        *out = s;
+        return true;
+    }
 fail:
-    clack_str_drop(&s);
     json_error(p, error);
     return false;
 }
 
-static ClackJson *json_number(JsonParser *p) {
+static bool json_string(JsonParser *p, ClackString *out) {
+    if (!json_take(p, '"')) { json_error(p, "expected quoted string"); return false; }
+    size_t start = p->pos, i = start;
+    while (i < p->n) {
+        unsigned char c = (unsigned char)p->s[i];
+        if (c == '"') {
+            *out = json_copy(p->arena, p->s + start, i - start);
+            p->pos = i + 1;
+            return true;
+        }
+        if (c == '\\') { p->pos = i; return json_escaped(p, start, out); }
+        if (c < 32) { p->pos = i; json_error(p, "unescaped control character"); return false; }
+        if (c < 128) ++i;
+        else {
+            uint32_t cp;
+            size_t n = utf8_read(p->s + i, p->n - i, &cp);
+            if (!n) { p->pos = i; json_error(p, "invalid UTF-8 in string"); return false; }
+            i += n;
+        }
+    }
+    p->pos = i;
+    json_error(p, "unterminated string");
+    return false;
+}
+
+/* The JSON grammar is already validated. Supply a terminated token with
+ * the host decimal point for strtod, without a temporary owned string. */
+static bool json_double(JsonParser *p, size_t start, double *out) {
+    const char *point = localeconv()->decimal_point;
+    size_t n = p->pos - start, width = strlen(point);
+    size_t bytes = size_add(n, width ? width : 1);
+    char local[96], *buf = bytes <= sizeof local ? local : json_alloc(p->arena, bytes);
+    const char *src = p->s + start;
+    const char *dot = width == 1 && *point == '.' ? NULL : memchr(src, '.', n);
+    if (!dot) memcpy(buf, src, n);
+    else {
+        size_t prefix = (size_t)(dot - src);
+        memcpy(buf, src, prefix);
+        memcpy(buf + prefix, point, width);
+        memcpy(buf + prefix + width, dot + 1, n - prefix - 1);
+        n = n - 1 + width;
+    }
+    buf[n] = 0;
+    char *end;
+    *out = strtod(buf, &end);
+    return end == buf + n && isfinite(*out);
+}
+
+static ClackJson *json_number(JsonParser *p, ClackJson *v) {
     size_t start = p->pos;
-    bool integer = true;
-    json_take(p, '-');
+    bool integer = true, negative = json_take(p, '-');
+    uint64_t magnitude = 0;
+    size_t first = p->pos;
     if (json_take(p, '0')) {
         if (digit(json_peek(p))) return json_error(p, "leading zero in number");
     } else {
         if (!digit(json_peek(p))) return json_error(p, "expected digit");
-        while (digit(json_peek(p))) ++p->pos;
+        do {
+            magnitude = magnitude * 10 + (unsigned)(p->s[p->pos++] - '0');
+        } while (digit(json_peek(p)));
+        /* 19 decimal digits always fit in uint64_t; ignore wraps beyond 19. */
+        integer = p->pos - first <= 19 && magnitude <= (uint64_t)INT64_MAX + negative;
     }
     if (json_take(p, '.')) {
         integer = false;
@@ -1018,81 +1259,79 @@ static ClackJson *json_number(JsonParser *p) {
         if (!digit(json_peek(p))) return json_error(p, "expected exponent digits");
         while (digit(json_peek(p))) ++p->pos;
     }
-    ClackString token = clack_str_from_len(p->s + start, p->pos - start);
-    int64_t i;
-    double f;
-    ClackJson *v;
-    if (integer && clack_str_parse_i64(token, &i)) v = clack_json_int(i);
-    else if (clack_str_parse_f64(token, &f)) v = clack_json_float(f);
-    else v = json_error(p, "number outside representable range");
-    clack_str_drop(&token);
+    if (integer) {
+        v->kind = CLACK_JSON_INT;
+        v->u.i = magnitude > INT64_MAX ? INT64_MIN : negative ? -(int64_t)magnitude : (int64_t)magnitude;
+    } else {
+        v->kind = CLACK_JSON_FLOAT;
+        if (!json_double(p, start, &v->u.f)) return json_error(p, "number outside representable range");
+    }
     return v;
 }
 
 static ClackJson *json_value(JsonParser *p, unsigned depth) {
     json_ws(p);
     char c = json_peek(p);
+    ClackJson *v = json_alloc(p->arena, sizeof *v);
+    v->arena = p->arena;
     if (c == '"') {
-        ClackString s;
-        if (!json_string(p, &s)) return NULL;
-        ClackJson *v = json_new(CLACK_JSON_STR);
-        v->u.s = s;
-        return v;
+        v->kind = CLACK_JSON_STR;
+        return json_string(p, &v->u.s) ? v : NULL;
     }
-    if (c == '-' || digit(c)) return json_number(p);
+    if (c == '-' || digit(c)) return json_number(p, v);
     if (c == 'n' || c == 't' || c == 'f') {
         const char *word = c == 'n' ? "null" : c == 't' ? "true" : "false";
         size_t n = strlen(word);
         if (p->n - p->pos < n || memcmp(p->s + p->pos, word, n)) return json_error(p, "invalid literal");
         p->pos += n;
-        return c == 'n' ? clack_json_null() : clack_json_bool(c == 't');
+        v->kind = c == 'n' ? CLACK_JSON_NULL : CLACK_JSON_BOOL;
+        v->u.b = c == 't';
+        return v;
     }
     if (c != '[' && c != '{') return json_error(p, "expected JSON value");
     if (depth >= JSON_MAX_DEPTH) return json_error(p, "nesting limit exceeded");
     ++p->pos;
     bool object = c == '{';
     char close = object ? '}' : ']';
-    ClackJson *v = object ? clack_json_object() : clack_json_array();
+    v->kind = object ? CLACK_JSON_OBJECT : CLACK_JSON_ARRAY;
+    memset(&v->u, 0, sizeof v->u);
     json_ws(p);
     if (json_take(p, close)) return v;
     for (;;) {
         ClackString key = {0};
         if (object) {
-            if (!json_string(p, &key)) break;
+            if (!json_string(p, &key)) return NULL;
             json_ws(p);
-            if (!json_take(p, ':')) {
-                clack_str_drop(&key);
-                json_error(p, "expected ':' after object key");
-                break;
-            }
+            if (!json_take(p, ':')) return json_error(p, "expected ':' after object key");
         }
         ClackJson *item = json_value(p, depth + 1);
-        if (!item) { clack_str_drop(&key); break; }
+        if (!item) return NULL;
         if (object) {
-            clack_json_object_set(v, key, item);
-            clack_str_drop(&key);
-        } else clack_json_array_push(v, item);
+            /* Last duplicate wins. Discarded nodes belong to this same arena. */
+            ClackJsonPair *pair = json_pair(v, key);
+            if (!pair) pair = json_add_pair(v, key);
+            pair->val = item;
+        } else json_append(v, item);
         json_ws(p);
         if (json_take(p, close)) return v;
-        if (!json_take(p, ',')) { json_error(p, "expected comma or closing delimiter"); break; }
+        if (!json_take(p, ',')) return json_error(p, "expected comma or closing delimiter");
         json_ws(p);
-        if (json_peek(p) == close) { json_error(p, "trailing comma"); break; }
+        if (json_peek(p) == close) return json_error(p, "trailing comma");
     }
-    clack_json_free(v);
-    return NULL;
 }
 
 ClackJson *clack_json_parse(ClackString input, ClackString *err_out) {
-    JsonParser p = {input.data, input.len, 0, NULL};
+    JsonParser p = {input.data, input.len, 0, NULL, json_arena_new()};
     ClackJson *v = json_value(&p, 0);
     if (v) {
         json_ws(&p);
-        if (p.pos != p.n) {
-            clack_json_free(v);
-            v = json_error(&p, "trailing data");
-        }
+        if (p.pos != p.n) v = json_error(&p, "trailing data");
     }
-    if (!v && err_out) *err_out = clack_str_fmt("JSON error at byte %zu: %s", p.pos, p.error);
+    if (v) p.arena->root = v;
+    else {
+        json_arena_free(p.arena);
+        if (err_out) *err_out = clack_str_fmt("JSON error at byte %zu: %s", p.pos, p.error);
+    }
     return v;
 }
 
@@ -1107,93 +1346,165 @@ static uint32_t key_rank(ClackString key, size_t *i) {
     return cp >= 0xe000 ? cp + 0x100000 : cp;
 }
 
-static int json_key_compare(const void *pa, const void *pb) {
-    ClackString a = (*(const ClackJsonPair *const *)pa)->key;
-    ClackString b = (*(const ClackJsonPair *const *)pb)->key;
+static inline int json_key_order(const ClackJsonPair *left, const ClackJsonPair *right) {
+    ClackString a = left->key, b = right->key;
     size_t i = 0, j = 0;
     while (i < a.len && j < b.len) {
-        uint32_t x = key_rank(a, &i), y = key_rank(b, &j);
+        unsigned x = (unsigned char)a.data[i], y = (unsigned char)b.data[j];
+        if ((x | y) < 128) { ++i; ++j; }
+        else { x = key_rank(a, &i); y = key_rank(b, &j); }
         if (x != y) return x < y ? -1 : 1;
     }
     return (i < a.len) - (j < b.len);
 }
 
-static void json_quote(ClackString *out, ClackString s) {
-    clack_str_push_char(out, '"');
-    for (size_t i = 0; i < s.len; ++i) {
-        unsigned c = (unsigned char)s.data[i];
-        switch (c) {
-        case '"': clack_str_push_cstr(out, "\\\""); break;
-        case '\\': clack_str_push_cstr(out, "\\\\"); break;
-        case '\b': clack_str_push_cstr(out, "\\b"); break;
-        case '\f': clack_str_push_cstr(out, "\\f"); break;
-        case '\n': clack_str_push_cstr(out, "\\n"); break;
-        case '\r': clack_str_push_cstr(out, "\\r"); break;
-        case '\t': clack_str_push_cstr(out, "\\t"); break;
-        default:
-            if (c < 32) {
-                clack_str_push_cstr(out, "\\u00");
-                clack_str_push_char(out, hex_digits[c >> 4]);
-                clack_str_push_char(out, hex_digits[c & 15]);
-            } else clack_str_push_char(out, (char)c);
-        }
-    }
-    clack_str_push_char(out, '"');
+static int json_key_compare(const void *pa, const void *pb) {
+    return json_key_order(*(const ClackJsonPair *const *)pa, *(const ClackJsonPair *const *)pb);
 }
 
 typedef enum { JSON_COMPACT, JSON_PRETTY, JSON_CANONICAL } JsonStyle;
+typedef struct {
+    char *data;
+    size_t len, cap;
+    char local[4096];
+} JsonOutput;
 
-static void json_indent(ClackString *out, unsigned depth) {
-    clack_str_push_char(out, '\n');
-    for (unsigned i = 0; i < depth; ++i) clack_str_push_cstr(out, "  ");
+static void json_spill(JsonOutput *out, size_t extra) {
+    size_t cap = growth(out->cap, size_add(out->len, extra));
+    size_t bytes = size_add(cap, 1);
+    if (out->data == out->local) {
+        out->data = clack_alloc(bytes);
+        memcpy(out->data, out->local, out->len);
+    } else out->data = clack_realloc(out->data, bytes);
+    out->cap = cap;
 }
 
-static void json_write(ClackString *out, const ClackJson *v, JsonStyle style, unsigned depth) {
+static inline void json_put(JsonOutput *out, char c) {
+    if (CLACK_UNLIKELY(out->len == out->cap)) json_spill(out, 1);
+    out->data[out->len++] = c;
+}
+
+static inline void json_bytes(JsonOutput *out, const char *s, size_t n) {
+    if (CLACK_UNLIKELY(n > out->cap - out->len)) json_spill(out, n);
+    memcpy(out->data + out->len, s, n);
+    out->len += n;
+}
+
+static void json_quote(JsonOutput *out, ClackString s, JsonStyle style) {
+    json_put(out, '"');
+    size_t start = 0;
+    for (size_t i = 0; i < s.len; ++i) {
+        unsigned c = (unsigned char)s.data[i];
+        if (c >= 32 && c != '"' && c != '\\') {
+            if (c >= 128 && style == JSON_CANONICAL) {
+                uint32_t cp;
+                size_t n = utf8_read(s.data + i, s.len - i, &cp);
+                REQUIRE(n, "invalid UTF-8 in canonical JSON");
+                i += n - 1;
+            }
+            continue;
+        }
+        if (i > start) json_bytes(out, s.data + start, i - start);
+        start = i + 1;
+        json_put(out, '\\');
+        switch (c) {
+        case '"': case '\\': json_put(out, (char)c); break;
+        case '\b': json_put(out, 'b'); break;
+        case '\f': json_put(out, 'f'); break;
+        case '\n': json_put(out, 'n'); break;
+        case '\r': json_put(out, 'r'); break;
+        case '\t': json_put(out, 't'); break;
+        default:
+            json_bytes(out, "u00", 3);
+            json_bytes(out, HEX2 + 2 * c, 2);
+        }
+    }
+    if (s.len > start) json_bytes(out, s.data + start, s.len - start);
+    json_put(out, '"');
+}
+
+static void json_indent(JsonOutput *out, unsigned depth) {
+    json_put(out, '\n');
+    for (unsigned i = 0; i < depth; ++i) json_bytes(out, "  ", 2);
+}
+
+static void json_write(JsonOutput *out, const ClackJson *v, JsonStyle style, unsigned depth) {
     REQUIRE(depth <= JSON_MAX_DEPTH, "JSON nesting too deep");
-    if (!v || v->kind == CLACK_JSON_NULL) { clack_str_push_cstr(out, "null"); return; }
-    if (v->kind == CLACK_JSON_BOOL) { clack_str_push_cstr(out, v->u.b ? "true" : "false"); return; }
-    if (v->kind == CLACK_JSON_STR) { json_quote(out, v->u.s); return; }
+    if (!v || v->kind == CLACK_JSON_NULL) { json_bytes(out, "null", 4); return; }
+    if (v->kind == CLACK_JSON_BOOL) {
+        if (v->u.b) json_bytes(out, "true", 4);
+        else json_bytes(out, "false", 5);
+        return;
+    }
+    if (v->kind == CLACK_JSON_STR) { json_quote(out, v->u.s, style); return; }
     if (v->kind == CLACK_JSON_INT || v->kind == CLACK_JSON_FLOAT) {
-        if (v->kind == CLACK_JSON_FLOAT && !isfinite(v->u.f)) {
-            REQUIRE(style != JSON_CANONICAL, "non-finite number in canonical JSON");
-            clack_str_push_cstr(out, "null");
+        /* JCS serializes as binary64. Compact/pretty preserve full int64. */
+        if (v->kind == CLACK_JSON_INT && (style != JSON_CANONICAL ||
+            (v->u.i >= -9007199254740991LL && v->u.i <= 9007199254740991LL))) {
+            char buf[20], *end = buf + sizeof buf, *p = decimal_i64(end, v->u.i);
+            json_bytes(out, p, (size_t)(end - p));
             return;
         }
-        ClackString n = v->kind == CLACK_JSON_INT ? clack_str_from_i64(v->u.i) : clack_str_from_f64(v->u.f);
-        clack_str_push_str(out, n);
-        clack_str_drop(&n);
+        double f = v->kind == CLACK_JSON_INT ? (double)v->u.i : v->u.f;
+        if (!isfinite(f)) {
+            REQUIRE(style != JSON_CANONICAL, "non-finite number in canonical JSON");
+            json_bytes(out, "null", 4);
+            return;
+        }
+        char buf[64];
+        size_t n = decimal_f64(buf, f);
+        json_bytes(out, buf, n);
         return;
     }
     bool object = v->kind == CLACK_JSON_OBJECT;
     size_t len = object ? v->u.obj.len : v->u.arr.len;
-    const ClackJsonPair **order = NULL;
+    const ClackJsonPair *local[16], **order = NULL;
     if (object && style == JSON_CANONICAL && len > 1) {
-        order = clack_alloc(size_mul(len, sizeof *order));
-        for (size_t i = 0; i < len; ++i) order[i] = v->u.obj.pairs + i;
-        qsort(order, len, sizeof *order, json_key_compare);
+        if (len <= 16) {
+            order = local;
+            for (size_t i = 0; i < len; ++i) {
+                const ClackJsonPair *p = v->u.obj.pairs + i;
+                size_t j = i;
+                while (j && json_key_order(order[j - 1], p) > 0) {
+                    order[j] = order[j - 1];
+                    --j;
+                }
+                order[j] = p;
+            }
+        } else {
+            order = clack_alloc(size_mul(len, sizeof *order));
+            for (size_t i = 0; i < len; ++i) order[i] = v->u.obj.pairs + i;
+            qsort(order, len, sizeof *order, json_key_compare);
+        }
     }
-    clack_str_push_char(out, object ? '{' : '[');
+    json_put(out, object ? '{' : '[');
     for (size_t i = 0; i < len; ++i) {
-        if (i) clack_str_push_char(out, ',');
+        if (i) json_put(out, ',');
         if (style == JSON_PRETTY) json_indent(out, depth + 1);
         const ClackJson *child;
         if (object) {
             const ClackJsonPair *p = order ? order[i] : v->u.obj.pairs + i;
-            json_quote(out, p->key);
-            clack_str_push_cstr(out, style == JSON_PRETTY ? ": " : ":");
+            json_quote(out, p->key, style);
+            json_put(out, ':');
+            if (style == JSON_PRETTY) json_put(out, ' ');
             child = p->val;
         } else child = v->u.arr.items[i];
         json_write(out, child, style, depth + 1);
     }
     if (len && style == JSON_PRETTY) json_indent(out, depth);
-    clack_str_push_char(out, object ? '}' : ']');
-    free(order);
+    json_put(out, object ? '}' : ']');
+    if (order && order != local) free(order);
 }
 
 static ClackString json_output(const ClackJson *v, JsonStyle style) {
-    ClackString out = clack_str_new();
+    JsonOutput out;
+    out.data = out.local;
+    out.len = 0;
+    out.cap = sizeof out.local;
     json_write(&out, v, style, 0);
-    return out;
+    if (out.data == out.local) return clack_str_from_len(out.data, out.len);
+    out.data[out.len] = 0;
+    return (ClackString){out.data, out.len, out.cap};
 }
 
 ClackString clack_json_stringify(const ClackJson *v) { return json_output(v, JSON_COMPACT); }
@@ -1201,9 +1512,34 @@ ClackString clack_json_stringify_pretty(const ClackJson *v) { return json_output
 ClackString clack_json_stringify_canonical(const ClackJson *v) { return json_output(v, JSON_CANONICAL); }
 
 /* FIPS 180-4, sections 4.1.2, 4.2.2 and 6.2. */
-static uint32_t rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
+#ifdef CLACK_ARM_SHA256
+static inline uint8x16_t sha256_be32(uint8x16_t bytes) {
+#if defined(__AARCH64EB__)
+    return bytes;
+#else
+    return vrev32q_u8(bytes);
+#endif
+}
 
-static void sha256_block(ClackSha256Ctx *ctx, const uint8_t *block) {
+static inline uint32x4_t sha256_load(const uint8_t *p) {
+    return vreinterpretq_u32_u8(sha256_be32(vld1q_u8(p)));
+}
+
+static inline void sha256_rounds(uint32x4_t *abcd, uint32x4_t *efgh, uint32x4_t w, const uint32_t *k) {
+    uint32x4_t wk = vaddq_u32(w, vld1q_u32(k));
+    uint32x4_t prev = *abcd;
+    *abcd = vsha256hq_u32(prev, *efgh, wk);
+    *efgh = vsha256h2q_u32(*efgh, prev, wk);
+}
+
+static inline uint32x4_t sha256_next(uint32x4_t a, uint32x4_t b, uint32x4_t c, uint32x4_t d) {
+    return vsha256su1q_u32(vsha256su0q_u32(a, b), c, d);
+}
+#else
+static uint32_t rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
+#endif
+
+static void sha256_blocks(ClackSha256Ctx *ctx, const uint8_t *block, size_t count) {
     static const uint32_t k[64] = {
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -1214,30 +1550,63 @@ static void sha256_block(ClackSha256Ctx *ctx, const uint8_t *block) {
         0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
     };
-    uint32_t w[64];
-    for (unsigned i = 0; i < 16; ++i) {
-        const uint8_t *p = block + i * 4;
-        w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+#ifdef CLACK_ARM_SHA256
+    /* Four rounds per vector. Keep the state in registers across blocks,
+     * advancing the 16-word message schedule in a rotating window. */
+    uint32x4_t abcd = vld1q_u32(ctx->state), efgh = vld1q_u32(ctx->state + 4);
+    while (count--) {
+        uint32x4_t a0 = abcd, e0 = efgh;
+        uint32x4_t w0 = sha256_load(block), w1 = sha256_load(block + 16);
+        uint32x4_t w2 = sha256_load(block + 32), w3 = sha256_load(block + 48);
+        for (unsigned i = 0; i < 48; i += 16) {
+            sha256_rounds(&abcd, &efgh, w0, k + i);
+            w0 = sha256_next(w0, w1, w2, w3);
+            sha256_rounds(&abcd, &efgh, w1, k + i + 4);
+            w1 = sha256_next(w1, w2, w3, w0);
+            sha256_rounds(&abcd, &efgh, w2, k + i + 8);
+            w2 = sha256_next(w2, w3, w0, w1);
+            sha256_rounds(&abcd, &efgh, w3, k + i + 12);
+            w3 = sha256_next(w3, w0, w1, w2);
+        }
+        sha256_rounds(&abcd, &efgh, w0, k + 48);
+        sha256_rounds(&abcd, &efgh, w1, k + 52);
+        sha256_rounds(&abcd, &efgh, w2, k + 56);
+        sha256_rounds(&abcd, &efgh, w3, k + 60);
+        abcd = vaddq_u32(abcd, a0);
+        efgh = vaddq_u32(efgh, e0);
+        block += 64;
     }
-    for (unsigned i = 16; i < 64; ++i) {
-        uint32_t x = w[i - 15], y = w[i - 2];
-        uint32_t s0 = rotr32(x, 7) ^ rotr32(x, 18) ^ (x >> 3);
-        uint32_t s1 = rotr32(y, 17) ^ rotr32(y, 19) ^ (y >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    vst1q_u32(ctx->state, abcd);
+    vst1q_u32(ctx->state + 4, efgh);
+#else
+    while (count--) {
+        uint32_t w[64];
+        for (unsigned i = 0; i < 16; ++i) {
+            const uint8_t *p = block + i * 4;
+            w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+        }
+        for (unsigned i = 16; i < 64; ++i) {
+            uint32_t x = w[i - 15], y = w[i - 2];
+            uint32_t s0 = rotr32(x, 7) ^ rotr32(x, 18) ^ (x >> 3);
+            uint32_t s1 = rotr32(y, 17) ^ rotr32(y, 19) ^ (y >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t *state = ctx->state;
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+        for (unsigned i = 0; i < 64; ++i) {
+            uint32_t s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+            uint32_t t1 = h + s1 + ((e & f) ^ (~e & g)) + k[i] + w[i];
+            uint32_t s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+            uint32_t t2 = s0 + ((a & b) ^ (a & c) ^ (b & c));
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+        block += 64;
     }
-    uint32_t *state = ctx->state;
-    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
-    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
-    for (unsigned i = 0; i < 64; ++i) {
-        uint32_t s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-        uint32_t t1 = h + s1 + ((e & f) ^ (~e & g)) + k[i] + w[i];
-        uint32_t s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-        uint32_t t2 = s0 + ((a & b) ^ (a & c) ^ (b & c));
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
-    }
-    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
-    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+#endif
 }
 
 void clack_sha256_init(ClackSha256Ctx *ctx) {
@@ -1252,24 +1621,24 @@ void clack_sha256_init(ClackSha256Ctx *ctx) {
 void clack_sha256_update(ClackSha256Ctx *ctx, const uint8_t *data, size_t len) {
     REQUIRE(len <= (UINT64_MAX - ctx->bitlen) / 8, "SHA-256 message too long");
     ctx->bitlen += (uint64_t)len * 8;
-    while (len) {
-        if (!ctx->buflen && len >= 64) {
-            sha256_block(ctx, data);
-            data += 64;
-            len -= 64;
-        } else {
-            size_t n = 64 - ctx->buflen;
-            if (n > len) n = len;
-            memcpy(ctx->buf + ctx->buflen, data, n);
-            ctx->buflen += n;
-            data += n;
-            len -= n;
-            if (ctx->buflen == 64) {
-                sha256_block(ctx, ctx->buf);
-                ctx->buflen = 0;
-            }
-        }
+    if (!len) return;
+    if (ctx->buflen) {
+        size_t n = 64 - ctx->buflen;
+        if (n > len) n = len;
+        memcpy(ctx->buf + ctx->buflen, data, n);
+        ctx->buflen += n;
+        if (ctx->buflen < 64) return;
+        sha256_blocks(ctx, ctx->buf, 1);
+        data += n;
+        len -= n;
     }
+    if (len >= 64) {
+        sha256_blocks(ctx, data, len / 64);
+        data += len & ~(size_t)63;
+        len &= 63;
+    }
+    if (len) memcpy(ctx->buf, data, len);
+    ctx->buflen = len;
 }
 
 void clack_sha256_final(ClackSha256Ctx *ctx, uint8_t out[32]) {
@@ -1277,13 +1646,18 @@ void clack_sha256_final(ClackSha256Ctx *ctx, uint8_t out[32]) {
     ctx->buf[n++] = 0x80;
     if (n > 56) {
         memset(ctx->buf + n, 0, 64 - n);
-        sha256_block(ctx, ctx->buf);
+        sha256_blocks(ctx, ctx->buf, 1);
         n = 0;
     }
     memset(ctx->buf + n, 0, 56 - n);
     for (unsigned i = 0; i < 8; ++i) ctx->buf[63 - i] = (uint8_t)(ctx->bitlen >> (8 * i));
-    sha256_block(ctx, ctx->buf);
+    sha256_blocks(ctx, ctx->buf, 1);
+#ifdef CLACK_ARM_SHA256
+    vst1q_u8(out, sha256_be32(vreinterpretq_u8_u32(vld1q_u32(ctx->state))));
+    vst1q_u8(out + 16, sha256_be32(vreinterpretq_u8_u32(vld1q_u32(ctx->state + 4))));
+#else
     for (unsigned i = 0; i < 32; ++i) out[i] = (uint8_t)(ctx->state[i / 4] >> (24 - 8 * (i % 4)));
+#endif
 }
 
 static ClackString sha256_digest(ClackSha256Ctx *ctx) {
@@ -1304,10 +1678,9 @@ ClackString clack_sha256_str(ClackString s) { return clack_sha256_hex((const uin
 /* Hex and RFC 4648 base64. Reject stray padding and nonzero unused bits. */
 ClackString clack_hex_encode(const uint8_t *data, size_t len) {
     ClackString out = str_buffer(size_mul(len, 2));
-    for (size_t i = 0; i < len; ++i) {
-        out.data[out.len++] = hex_digits[data[i] >> 4];
-        out.data[out.len++] = hex_digits[data[i] & 15];
-    }
+    for (size_t i = 0; i < len; ++i)
+        memcpy(out.data + 2 * i, HEX2 + 2 * data[i], 2);
+    out.len = 2 * len;
     out.data[out.len] = 0;
     return out;
 }
