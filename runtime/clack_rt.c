@@ -3057,3 +3057,254 @@ ClackString clack_regex_replace_all(ClackString pattern, ClackString text, Clack
     free(ends);
     return out;
 }
+
+
+/* ---- Terminal (raw mode, window size, key input) ---- */
+#ifndef _WIN32
+#include <termios.h>
+#include <sys/ioctl.h>
+
+static struct termios g_clack_orig_termios;
+static bool g_clack_raw_active = false;
+
+static void clack_term_atexit_restore(void) {
+    if (g_clack_raw_active) {
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_clack_orig_termios);
+        g_clack_raw_active = false;
+    }
+}
+
+bool clack_term_raw_enter(void) {
+    if (g_clack_raw_active) return true;
+    if (!isatty(STDIN_FILENO)) return false;
+    if (tcgetattr(STDIN_FILENO, &g_clack_orig_termios) != 0) return false;
+    struct termios raw = g_clack_orig_termios;
+    raw.c_iflag &= (tcflag_t)~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+    raw.c_cflag |= (tcflag_t)(CS8);
+    raw.c_lflag &= (tcflag_t)~(ECHO | ICANON | IEXTEN | ISIG);
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) return false;
+    static bool registered = false;
+    if (!registered) {
+        atexit(clack_term_atexit_restore);
+        registered = true;
+    }
+    g_clack_raw_active = true;
+    return true;
+}
+
+void clack_term_raw_exit(void) {
+    if (!g_clack_raw_active) return;
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_clack_orig_termios);
+    g_clack_raw_active = false;
+}
+
+int64_t clack_term_cols(void) {
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return (int64_t)ws.ws_col;
+    if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return (int64_t)ws.ws_col;
+    return 80;
+}
+
+int64_t clack_term_rows(void) {
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) return (int64_t)ws.ws_row;
+    if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) return (int64_t)ws.ws_row;
+    return 24;
+}
+
+ClackString clack_term_read_key(int64_t timeout_ms) {
+    struct pollfd pfd;
+    pfd.fd = STDIN_FILENO;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int t = timeout_ms < 0 ? -1 : (timeout_ms > 60000 ? 60000 : (int)timeout_ms);
+    int r = poll(&pfd, 1, t);
+    if (r <= 0 || !(pfd.revents & POLLIN)) return clack_str_new();
+    char buf[16];
+    ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+    if (n <= 0) return clack_str_new();
+    return clack_str_from_len(buf, (size_t)n);
+}
+
+/* ---- Streaming Bidirectional Process Pipes ---- */
+#define CLACK_MAX_PIPE_PROCS 64
+typedef struct ClackPipeProc {
+    bool used;
+    pid_t pid;
+    int stdin_fd;
+    int stdout_fd;
+    char *buf;
+    size_t buf_len;
+    size_t buf_cap;
+    bool eof;
+} ClackPipeProc;
+
+static ClackPipeProc g_pipe_procs[CLACK_MAX_PIPE_PROCS];
+
+static ClackPipeProc *pipe_proc_get(int64_t handle) {
+    if (handle < 1 || handle > CLACK_MAX_PIPE_PROCS) return NULL;
+    ClackPipeProc *p = &g_pipe_procs[handle - 1];
+    return p->used ? p : NULL;
+}
+
+int64_t clack_proc_pipe_spawn(ClackString program, ClackVec args, ClackString cwd) {
+    if (!program.data || !program.len) return -1;
+    int slot = -1;
+    for (int i = 0; i < CLACK_MAX_PIPE_PROCS; ++i) {
+        if (!g_pipe_procs[i].used) { slot = i; break; }
+    }
+    if (slot < 0) return -1;
+    int in_p[2], out_p[2];
+    if (pipe(in_p) != 0) return -1;
+    if (pipe(out_p) != 0) { close(in_p[0]); close(in_p[1]); return -1; }
+    size_t argc = args.len;
+    char **argv = (char **)calloc(argc + 2, sizeof(char *));
+    if (!argv) { close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]); return -1; }
+    argv[0] = program.data;
+    ClackString *as = (ClackString *)args.data;
+    for (size_t i = 0; i < argc; ++i) argv[i + 1] = as[i].data ? as[i].data : "";
+    argv[argc + 1] = NULL;
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        setpgid(0, 0);
+        dup2(in_p[0], STDIN_FILENO);
+        dup2(out_p[1], STDOUT_FILENO);
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        if (cwd.data && cwd.len > 0) {
+            if (chdir(cwd.data) != 0) _exit(126);
+        }
+        execvp(program.data, argv);
+        _exit(errno == ENOENT ? 127 : 126);
+    }
+    free(argv);
+    close(in_p[0]);
+    close(out_p[1]);
+    if (pid < 0) { close(in_p[1]); close(out_p[0]); return -1; }
+    fcntl(out_p[0], F_SETFL, fcntl(out_p[0], F_GETFL, 0) | O_NONBLOCK);
+    ClackPipeProc *p = &g_pipe_procs[slot];
+    memset(p, 0, sizeof(*p));
+    p->used = true;
+    p->pid = pid;
+    p->stdin_fd = in_p[1];
+    p->stdout_fd = out_p[0];
+    return (int64_t)(slot + 1);
+}
+
+bool clack_proc_pipe_write(int64_t handle, ClackString data) {
+    ClackPipeProc *p = pipe_proc_get(handle);
+    if (!p || p->stdin_fd < 0) return false;
+    size_t sent = 0;
+    while (sent < data.len) {
+        ssize_t n = write(p->stdin_fd, data.data + sent, data.len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+bool clack_proc_pipe_read_line(int64_t handle, int64_t timeout_ms, ClackString *out) {
+    *out = clack_str_new();
+    ClackPipeProc *p = pipe_proc_get(handle);
+    if (!p || p->stdout_fd < 0) return false;
+    int64_t deadline = timeout_ms > 0 ? clack_time_monotonic_ns() + timeout_ms * 1000000LL : 0;
+    for (;;) {
+        if (p->buf_len > 0) {
+            char *nl = (char *)memchr(p->buf, '\n', p->buf_len);
+            if (nl) {
+                size_t line_len = (size_t)(nl - p->buf);
+                size_t trim_len = (line_len > 0 && p->buf[line_len - 1] == '\r') ? line_len - 1 : line_len;
+                clack_str_drop(out);
+                *out = clack_str_from_len(p->buf, trim_len);
+                size_t rem = p->buf_len - (line_len + 1);
+                if (rem > 0) memmove(p->buf, nl + 1, rem);
+                p->buf_len = rem;
+                return true;
+            }
+            if (p->eof) {
+                clack_str_drop(out);
+                *out = clack_str_from_len(p->buf, p->buf_len);
+                p->buf_len = 0;
+                return true;
+            }
+        } else if (p->eof) {
+            return false;
+        }
+        int wait_ms = -1;
+        if (timeout_ms == 0) wait_ms = 0;
+        else if (timeout_ms > 0) {
+            int64_t rem_ns = deadline - clack_time_monotonic_ns();
+            if (rem_ns <= 0) return false;
+            wait_ms = (int)(rem_ns / 1000000LL);
+            if (wait_ms < 1) wait_ms = 1;
+        }
+        struct pollfd pfd;
+        pfd.fd = p->stdout_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr == 0) return false;
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        char tmp[4096];
+        ssize_t n = read(p->stdout_fd, tmp, sizeof(tmp));
+        if (n > 0) {
+            if (p->buf_len + (size_t)n > p->buf_cap) {
+                size_t ncap = p->buf_cap ? p->buf_cap * 2 : 8192;
+                while (ncap < p->buf_len + (size_t)n) ncap *= 2;
+                p->buf = (char *)clack_realloc(p->buf, ncap);
+                p->buf_cap = ncap;
+            }
+            memcpy(p->buf + p->buf_len, tmp, (size_t)n);
+            p->buf_len += (size_t)n;
+        } else if (n == 0) {
+            p->eof = true;
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            p->eof = true;
+        }
+    }
+}
+
+void clack_proc_pipe_close_stdin(int64_t handle) {
+    ClackPipeProc *p = pipe_proc_get(handle);
+    if (p && p->stdin_fd >= 0) { close(p->stdin_fd); p->stdin_fd = -1; }
+}
+
+int64_t clack_proc_pipe_wait(int64_t handle) {
+    ClackPipeProc *p = pipe_proc_get(handle);
+    if (!p) return -1;
+    if (p->stdin_fd >= 0) { close(p->stdin_fd); p->stdin_fd = -1; }
+    if (p->stdout_fd >= 0) { close(p->stdout_fd); p->stdout_fd = -1; }
+    int status = 0;
+    while (waitpid(p->pid, &status, 0) < 0 && errno == EINTR) {}
+    free(p->buf);
+    memset(p, 0, sizeof(*p));
+    return WIFEXITED(status) ? (int64_t)WEXITSTATUS(status) : (WIFSIGNALED(status) ? (int64_t)(128 + WTERMSIG(status)) : -1);
+}
+
+void clack_proc_pipe_kill(int64_t handle) {
+    ClackPipeProc *p = pipe_proc_get(handle);
+    if (!p) return;
+    if (p->pid > 0) { kill(-p->pid, SIGKILL); kill(p->pid, SIGKILL); }
+    (void)clack_proc_pipe_wait(handle);
+}
+#else
+bool clack_term_raw_enter(void) { return false; }
+void clack_term_raw_exit(void) {}
+int64_t clack_term_cols(void) { return 80; }
+int64_t clack_term_rows(void) { return 24; }
+ClackString clack_term_read_key(int64_t timeout_ms) { (void)timeout_ms; return clack_str_new(); }
+int64_t clack_proc_pipe_spawn(ClackString p, ClackVec a, ClackString c) { (void)p;(void)a;(void)c; return -1; }
+bool clack_proc_pipe_write(int64_t h, ClackString d) { (void)h;(void)d; return false; }
+bool clack_proc_pipe_read_line(int64_t h, int64_t t, ClackString *o) { (void)h;(void)t; *o=clack_str_new(); return false; }
+void clack_proc_pipe_close_stdin(int64_t h) { (void)h; }
+int64_t clack_proc_pipe_wait(int64_t h) { (void)h; return -1; }
+void clack_proc_pipe_kill(int64_t h) { (void)h; }
+#endif

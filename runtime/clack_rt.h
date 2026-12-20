@@ -432,6 +432,22 @@ double clack_math_clamp(double x, double lo, double hi);
 bool clack_regex_is_match(ClackString pattern, ClackString text);
 ClackString clack_regex_replace_all(ClackString pattern, ClackString text, ClackString repl);
 
+
+/* ---- Terminal (raw mode, size, key input) ---- */
+bool clack_term_raw_enter(void);
+void clack_term_raw_exit(void);
+int64_t clack_term_cols(void);
+int64_t clack_term_rows(void);
+ClackString clack_term_read_key(int64_t timeout_ms);
+
+/* ---- Streaming Bidirectional Process Pipes ---- */
+int64_t clack_proc_pipe_spawn(ClackString program, ClackVec args, ClackString cwd);
+bool clack_proc_pipe_write(int64_t handle, ClackString data);
+bool clack_proc_pipe_read_line(int64_t handle, int64_t timeout_ms, ClackString *out);
+void clack_proc_pipe_close_stdin(int64_t handle);
+int64_t clack_proc_pipe_wait(int64_t handle);
+void clack_proc_pipe_kill(int64_t handle);
+
 #ifdef __cplusplus
 }
 #endif

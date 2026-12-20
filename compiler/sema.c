@@ -336,7 +336,7 @@ static char *lookup(Sema *s,Expr *e) {
 }
 static bool io_path(Expr *e) {
     if (!e) return false;
-    static const char *const mods[]={"fs","process","io","http","net","thread","sync",NULL};
+    static const char *const mods[]={"fs","process","io","http","net","thread","sync","term",NULL};
     for (int i=0;mods[i];i++) {
         size_t n=strlen(mods[i]);
         if (e->path_len>=2 && eq(e->path_segs[0],"std") && eq(e->path_segs[1],mods[i])) return true;
