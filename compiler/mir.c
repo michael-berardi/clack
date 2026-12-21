@@ -67,6 +67,10 @@ static int lookup(Lower *l,char *n) {
     for (Scope *sc=l->scope;sc;sc=sc->prev) if (eq(l->f->locals[sc->id].name,n)) return sc->id;
     return -1;
 }
+/* The local an expression names. A path of several parts (`crate::X`) names an item, whatever locals there are. */
+static int local_named(Lower *l,Expr *e) {
+    return e && (e->kind==EXPR_IDENT || e->kind==EXPR_PATH) && e->path_len<2?lookup(l,name(e)):-1;
+}
 static int block(Lower *l) {
     MirFunc *f=l->f;
     f->blocks=expand(l->a,f->blocks,f->block_count,&f->block_cap,sizeof(MirBlock));
@@ -326,16 +330,17 @@ static int lower_loop(Lower *l,Expr *e) {
 }
 static int root_place(Lower *l,Expr *e) {
     while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX)) e=e->lhs?e->lhs:e->callee;
-    return e && (e->kind==EXPR_IDENT || e->kind==EXPR_PATH)?lookup(l,name(e)):-1;
+    return local_named(l,e);
 }
-/* The variable a borrowed place starts from; `through` when the path passes an explicit `*` on the way. */
-static int borrowed_root(Lower *l,Expr *e,bool *through) {
+static bool dereference(Expr *e) { return e && e->kind==EXPR_UNARY && e->op==TOK_STAR; }
+/* The variable a place starts from; `through` when the path passes an explicit `*` on the way. */
+static int place_root(Lower *l,Expr *e,bool *through) {
     *through=false;
-    while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || (e->kind==EXPR_UNARY && e->op==TOK_STAR))) {
-        if (e->kind==EXPR_UNARY) { *through=true; e=operand(e); }
+    while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || dereference(e))) {
+        if (dereference(e)) { *through=true; e=operand(e); }
         else e=e->lhs?e->lhs:e->callee;
     }
-    return root_place(l,e);
+    return local_named(l,e);
 }
 static bool mutates_receiver(const char *n) {
     static const char *const methods[]={"push","push_str","pop","insert","remove","clear","append",
@@ -412,11 +417,12 @@ static bool only_uses(Lower *l,Item *f) {
     }
     return true;
 }
-/* Naming a `&mut T` lends it (`&mut *x`), as in Rust. A field or element always is lent: it cannot be moved out of its
- * owner. A variable is lent to a function that only uses it, and otherwise given away. */
+/* Naming a `&mut T` lends it (`&mut *x`), as in Rust. A field, an element or `*r` always is lent: it cannot be moved out of
+ * its owner. A variable is lent to a function that only uses it, and otherwise given away. */
 static Expr *lend(Lower *l,Expr *arg,bool variables) {
-    if (!arg || strncmp(ty(arg),"&mut ",5) || root_place(l,arg)<0) return arg;
-    if (arg->kind!=EXPR_FIELD && arg->kind!=EXPR_INDEX && !variables) return arg;
+    bool through;
+    if (!arg || strncmp(ty(arg),"&mut ",5) || place_root(l,arg,&through)<0) return arg;
+    if (arg->kind!=EXPR_FIELD && arg->kind!=EXPR_INDEX && !through && !variables) return arg;
     Expr *star=arena_alloc(l->a,sizeof(*star)),*ref=arena_alloc(l->a,sizeof(*ref));
     memset(star,0,sizeof(*star)); memset(ref,0,sizeof(*ref));
     star->kind=ref->kind=EXPR_UNARY; star->span=ref->span=arg->span;
@@ -454,7 +460,8 @@ static int lower_call(Lower *l,Expr *e) {
         }
     }
     if (write_receiver) {
-        int root=root_place(l,target);
+        bool through;
+        int root=place_root(l,target,&through);
         if (root>=0 && root!=args[0]) { MirInst *owner=emit(l,MIR_NOP,-1,root,-1,e); owner->bin_op=TOK_MUT; owner->str_val="owner"; }
     }
     bool ffi=false;
@@ -474,6 +481,20 @@ static int lower_call(Lower *l,Expr *e) {
     }
     return dst;
 }
+/* A temporary that was read out of another place, step by step, leads back to the place it all came from. */
+static int value_base(Lower *l,int x) {
+    MirFunc *f=l->f; int from=-1;
+    for (bool found=true;found && x>=0;) {
+        found=false;
+        for (int i=0;i<f->block_count && !found;i++) for (int j=0;j<f->blocks[i].inst_count;j++) {
+            MirInst *in=&f->blocks[i].insts[j]; Expr *e=in->expr_ref;
+            if (in->dst!=x || in->src1<0 || !e) continue;
+            if (in->op==MIR_INDEX || (in->op==MIR_UNOP && (e->kind==EXPR_FIELD || dereference(e)))) { from=x=in->src1; found=true; }
+            break;
+        }
+    }
+    return from;
+}
 static TokenKind compound(TokenKind k) {
     switch (k) {
     case TOK_PLUSEQ:return TOK_PLUS; case TOK_MINUSEQ:return TOK_MINUS; case TOK_STAREQ:return TOK_STAR;
@@ -487,7 +508,7 @@ static int lower(Lower *l,Expr *e) {
     int dst,x,y;
     switch (e->kind) {
     case EXPR_IDENT: case EXPR_PATH:
-        x=lookup(l,name(e));
+        x=local_named(l,e);
         if (x>=0) return x;
         dst=temp(l,e); emit(l,MIR_NOP,dst,-1,-1,e)->str_val=name(e); return dst;
     case EXPR_INT: case EXPR_CHAR: case EXPR_BOOL:
@@ -508,7 +529,8 @@ static int lower(Lower *l,Expr *e) {
     case EXPR_ASSIGN: {
         x=lower(l,e->lhs); y=lower(l,lend(l,e->rhs,false));
         if (!open_block(l)) return -1;
-        int root=root_place(l,e->lhs);
+        bool through;
+        int root=place_root(l,e->lhs,&through);
         if (compound(e->op)!=TOK_EQ) emit(l,MIR_BINOP,x,x,y,e)->bin_op=compound(e->op);
         else {
             if (x>=0 && x!=y && !l->f->locals[x].is_copy) emit(l,MIR_DROP,-1,x,-1,e);
@@ -551,17 +573,25 @@ static int lower(Lower *l,Expr *e) {
         if (op==MIR_BORROW_MUT || op==MIR_BORROW_SHARED) {
             Expr *place=operand(e);
             bool through;
-            int root=borrowed_root(l,place,&through);
+            int root=place_root(l,place,&through);
             if (root>=0) {
                 x=root;
                 bool projected=place->kind!=EXPR_IDENT && place->kind!=EXPR_PATH;
                 if (through || (projected && *l->f->locals[root].type_name=='&')) kind=TOK_STAR;
             }
+            else if (place && (place->kind==EXPR_FIELD || place->kind==EXPR_INDEX || dereference(place))) {
+                /* `&f()[0]` is a place inside what the call returned, not in a copy read out of it. */
+                Expr *base=place;
+                while (base && (base->kind==EXPR_FIELD || base->kind==EXPR_INDEX || dereference(base))) base=dereference(base)?operand(base):base->lhs?base->lhs:base->callee;
+                int from=value_base(l,x);
+                if (from>=0) { x=from; if (*ty(base)=='&') kind=TOK_STAR; }
+            }
             else if (place && (place->kind==EXPR_IDENT || place->kind==EXPR_PATH)) x=-1;
         }
         MirInst *un=emit(l,op,dst,x,-1,e); un->bin_op=kind; un->str_val=name(e);
+        /* What a new reference to x refers to holds references if x does, and always when x is one. */
         if (dst>=0 && x>=0 && (op==MIR_BORROW_MUT || op==MIR_BORROW_SHARED) && operand(e) && (operand(e)->kind==EXPR_IDENT || operand(e)->kind==EXPR_PATH))
-            l->f->locals[dst].refs=l->f->locals[x].refs;
+            l->f->locals[dst].refs=*l->f->locals[x].type_name=='&'?1:l->f->locals[x].refs;
         return dst;
     }
     case EXPR_CALL: case EXPR_METHOD_CALL: case EXPR_MACRO_CALL: return lower_call(l,e);
@@ -599,7 +629,10 @@ typedef enum { UNINIT, INIT, MOVED, MIXED } Status;
 typedef enum { FREE, BORROWED_SHARED, BORROWED_MUT } Loan;
 /* A wrapper may hold loans of several different places. Intern immutable
  * lists so CFG state equality remains structural even on loop backedges. */
-typedef struct { int origin,next; Loan kind;  bool through; } LoanNode;
+/* `through`: of what the origin refers to, not of the origin itself. `depth`: how many more references are between the
+ * holder and this loan. `r=&v` holds v at 0 and what v's elements refer to at 1; reading an element out of `r` (always a
+ * copy) leaves those, now at 0, and no longer v. Too deep only keeps a loan longer; too shallow would lose one. */
+typedef struct { int origin,next; Loan kind; bool through; int depth; } LoanNode;
 typedef struct { Status status; int loans; } Place;
 typedef struct State {
     struct State *next,*queue;
@@ -614,6 +647,7 @@ typedef struct {
     LoanNode *nodes;
     int node_count,node_cap;
     int n,states;
+    int outside;  /* the first of the places that stand for what the caller holds */
 } Borrow;
 static void liveness(Borrow *bc) {
     MirFunc *f=bc->l->f;
@@ -634,6 +668,7 @@ static void liveness(Borrow *bc) {
             }
             if (b->cond_local>=0) live[b->cond_local]=1;
             if (b->ret_local>=0) live[b->ret_local]=1;
+            if (b->term==TERM_RETURN) for (int j=bc->outside;j<n;j++) live[j]=1;
             for (int j=b->inst_count;j>=0;j--) {
                 unsigned char *row=bc->live[i]+(size_t)n*j;
                 if (memcmp(row,live,n)) { memcpy(row,live,n); changed=true; }
@@ -646,8 +681,6 @@ static void liveness(Borrow *bc) {
         }
     } while (changed);
 }
-static int include_loan(Borrow *bc,int set,int origin,Loan kind);
-static int include(Borrow *bc,int set,int origin,Loan kind,bool through);
 static int union_loans(Borrow *bc,int set,int other);
 static void enqueue(Borrow *bc,int b,Place *p) {
     if (b<0) return;
@@ -694,25 +727,43 @@ static void enqueue(Borrow *bc,int b,Place *p) {
     if (!bc->head) bc->head=s; else bc->tail->queue=s;
     bc->tail=s;
 }
-static int include_loan(Borrow *bc,int set,int origin,Loan kind) { return include(bc,set,origin,kind,false); }
-static int include(Borrow *bc,int set,int origin,Loan kind,bool through) {
-    if (origin<0) return set;
-    for (int i=set;i;i=bc->nodes[i].next)
-        if (bc->nodes[i].origin==origin && bc->nodes[i].kind>=kind && bc->nodes[i].through<=through) return set;
+static int include(Borrow *bc,int set,LoanNode n) {
+    if (n.origin<0) return set;
+    for (int i=set;i;i=bc->nodes[i].next) {
+        LoanNode o=bc->nodes[i];
+        if (o.origin==n.origin && o.kind>=n.kind && o.through<=n.through && o.depth>=n.depth) return set;
+    }
+    n.next=set;
     for (int i=1;i<bc->node_count;i++) {
-        LoanNode n=bc->nodes[i];
-        if (n.origin==origin && n.kind==kind && n.next==set && n.through==through) return i;
+        LoanNode o=bc->nodes[i];
+        if (o.origin==n.origin && o.kind==n.kind && o.next==set && o.through==n.through && o.depth==n.depth) return i;
     }
     bc->nodes=expand(bc->l->a,bc->nodes,bc->node_count,&bc->node_cap,sizeof(LoanNode));
-    int id=bc->node_count++;
-    bc->nodes[id]=(LoanNode){.origin=origin,.next=set,.kind=kind,.through=through};
-    return id;
+    bc->nodes[bc->node_count]=n;
+    return bc->node_count++;
 }
 static int union_loans(Borrow *bc,int set,int other) {
     if (!set) return other;
-    for (int i=other;i;i=bc->nodes[i].next)
-        set=include(bc,set,bc->nodes[i].origin,bc->nodes[i].kind,bc->nodes[i].through);
+    for (int i=other;i;i=bc->nodes[i].next) set=include(bc,set,bc->nodes[i]);
     return set;
+}
+enum { DEEPEST=8 };
+/* The loans of a new reference to something that holds these. */
+static int behind(Borrow *bc,int set) {
+    int out=0;
+    for (int i=set;i;i=bc->nodes[i].next) { LoanNode n=bc->nodes[i]; if (n.depth<DEEPEST) n.depth++; out=include(bc,out,n); }
+    return out;
+}
+/* The loans of a value read out through a reference that holds these. At DEEPEST the count stopped, so it stays there. */
+static int read_out(Borrow *bc,int set) {
+    int out=0;
+    for (int i=set;i;i=bc->nodes[i].next) {
+        LoanNode n=bc->nodes[i];
+        if (!n.depth) continue;
+        if (n.depth<DEEPEST) n.depth--;
+        out=include(bc,out,n);
+    }
+    return out;
 }
 /* A loan of the place itself, as opposed to one of what it refers to. */
 static bool lent_directly(Borrow *bc,Place *p,int id) {
@@ -727,7 +778,7 @@ static int without_through(Borrow *bc,int set,int id) {
     for (int j=set;j;j=bc->nodes[j].next) if (bc->nodes[j].origin==id && bc->nodes[j].through) found=true;
     if (!found) return set;
     for (int j=set;j;j=bc->nodes[j].next)
-        if (bc->nodes[j].origin!=id || !bc->nodes[j].through) kept=include(bc,kept,bc->nodes[j].origin,bc->nodes[j].kind,bc->nodes[j].through);
+        if (bc->nodes[j].origin!=id || !bc->nodes[j].through) kept=include(bc,kept,bc->nodes[j]);
     return kept;
 }
 static Loan loan(Borrow *bc,Place *p,int id) {
@@ -764,9 +815,10 @@ static bool has_room(Borrow *bc,int id) {
 /* A place now holds references with these loans, and so does everything it was borrowed from mutably. */
 static void deposit(Borrow *bc,Place *p,int id,int loans,int depth) {
     if (id<0 || p[id].status!=INIT || !loans) return;
-    int reach=p[id].loans;
-    int kept=reach;
-    for (int j=loans;j;j=bc->nodes[j].next) if (bc->nodes[j].origin!=id) kept=include(bc,kept,bc->nodes[j].origin,bc->nodes[j].kind,bc->nodes[j].through);
+    int reach=p[id].loans,kept=reach;
+    /* What a reference refers to now holds them, not the reference itself. */
+    int own=strchr("&_",*bc->l->f->locals[id].type_name)?behind(bc,loans):loans;
+    for (int j=own;j;j=bc->nodes[j].next) if (bc->nodes[j].origin!=id) kept=include(bc,kept,bc->nodes[j]);
     p[id].loans=kept;
     if (depth<8) for (int j=reach;j;j=bc->nodes[j].next)
         if (bc->nodes[j].kind==BORROWED_MUT && has_room(bc,bc->nodes[j].origin)) deposit(bc,p,bc->nodes[j].origin,loans,depth+1);
@@ -796,7 +848,9 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
         Seen seen={.n=0};
         if (param?!type_refs(bc->l->s,param->kind==TY_REF?param->inner:param,&seen):!has_room(bc,given[i].place)) continue;
         int others=0;
+        bool map=given[i].receiver && t && !strcmp(referent(t),"Map");
         for (int j=0;j<count;j++) if (j!=i && given[j].loans) {
+            if (map && j==1) continue;  /* a map keeps its own copy of a key */
             const char *type=bc->l->f->locals[given[j].place].type_name;
             if ((type && *type=='&') || has_room(bc,given[j].place)) others=union_loans(bc,others,given[j].loans);
         }
@@ -828,28 +882,30 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         if (in->op==MIR_BORROW_MUT || in->op==MIR_BORROW_SHARED) {
             if (in->bin_op==TOK_STAR && x>=0) {  /* reborrow: a `&mut` stays lent while the new reference lives */
                 value.loans=p[x].loans;
-                /* Not for a shared reference, which may be copied freely, nor for a pointer of unknown type. */
+                /* `&*r` of a shared reference is a copy of it, and so it is for a pointer of unknown type. */
                 const char *t=f->locals[x].type_name;
                 Expr *place=operand(in->expr_ref);
-                bool projected=place && !(place->kind==EXPR_UNARY && operand(place) && (operand(place)->kind==EXPR_IDENT || operand(place)->kind==EXPR_PATH));
-                if (t && (!strncmp(t,"&mut ",5) || (*t!='&' && projected)))
-                    value.loans=include(bc,value.loans,x,in->op==MIR_BORROW_MUT?BORROWED_MUT:BORROWED_SHARED,true);
+                bool projected=!dereference(place) || !operand(place) || (operand(place)->kind!=EXPR_IDENT && operand(place)->kind!=EXPR_PATH);
+                if (!strncmp(t,"&mut ",5) || projected)
+                    value.loans=include(bc,value.loans,(LoanNode){.origin=x,.kind=in->op==MIR_BORROW_MUT?BORROWED_MUT:BORROWED_SHARED,.through=true});
             }
-            else value.loans=include_loan(bc,x>=0?p[x].loans:0,x,in->op==MIR_BORROW_MUT?BORROWED_MUT:BORROWED_SHARED);
+            else value.loans=include(bc,x>=0?behind(bc,p[x].loans):0,(LoanNode){.origin=x,.kind=in->op==MIR_BORROW_MUT?BORROWED_MUT:BORROWED_SHARED});
         }
         if (eq(in->str_val,"owner")) owner=x;
         /* Field and argument markers are contiguous before their consumer.
          * Capture the loans before moving each payload out of its slot. */
         if (z<0 && x>=0 && (eq(in->str_val,"field") || eq(in->str_val,"arg"))) {
-            payload=union_loans(bc,payload,p[x].loans);
+            bool receiver=eq(in->str_val,"arg") && in->int_val==0 && (in->bin_op==TOK_AMP || in->bin_op==TOK_MUT);
+            bool pointer=*f->locals[x].type_name=='&';
+            payload=union_loans(bc,payload,receiver && !pointer?behind(bc,p[x].loans):p[x].loans);
             if (eq(in->str_val,"arg")) {
                 given=expand(bc->l->a,given,given_count,&given_cap,sizeof(*given));
                 given[given_count++]=(Given){x,p[x].loans,in->int_val==0 && in->bin_op==TOK_MUT};
             }
-            if (eq(in->str_val,"arg") && in->int_val==0 && (in->bin_op==TOK_AMP || in->bin_op==TOK_MUT)) {
+            if (receiver) {
                 /* Track receiver borrow only if it can escape into the return value (checked at CALL). */
                 /* A receiver that is itself a reference lends what it refers to, not its own place. */
-                payload=include(bc,payload,x,in->bin_op==TOK_MUT?BORROWED_MUT:BORROWED_SHARED,*f->locals[x].type_name=='&');
+                payload=include(bc,payload,(LoanNode){.origin=x,.kind=in->bin_op==TOK_MUT?BORROWED_MUT:BORROWED_SHARED,.through=pointer});
             }
         }
         if (in->op==MIR_CALL || in->op==MIR_FFI_CALL) {
@@ -862,14 +918,23 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             payload=0;
         } else if (in->op==MIR_NOP && eq(in->str_val,"aggregate")) {
             value.loans=payload; payload=0;
-        } else if (z>=0 && x>=0 && ((in->op==MIR_NOP && (eq(in->str_val,"project") || eq(in->str_val,"next"))) ||
-                   ((in->op==MIR_UNOP || in->op==MIR_INDEX) &&
-                    (*f->locals[z].type_name=='&' || !f->locals[z].is_copy || eq(f->locals[z].type_name,"_"))))) {
-            value.loans=p[x].loans;
+        } else if (z>=0 && x>=0 && in->op==MIR_NOP && (eq(in->str_val,"project") || eq(in->str_val,"next"))) {
+            value.loans=p[x].loans;  /* a pattern or a loop may bind references into x itself */
+        } else if (z>=0 && x>=0 && (in->op==MIR_UNOP || in->op==MIR_INDEX) && text_refs(bc->l->s,f->locals[z].type_name,true)) {
+            Expr *e=in->expr_ref;
+            bool read=in->op==MIR_INDEX || (e && e->kind==EXPR_FIELD) || dereference(e);
+            if (!read) value.loans=p[x].loans;
+            else if (f->locals[x].refs<0) value.loans=0;
+            else value.loans=*f->locals[x].type_name=='&'?read_out(bc,p[x].loans):p[x].loans;
         }
         use(bc,p,x,in->op==MIR_MOVE,in->op==MIR_BORROW_MUT || in->bin_op==TOK_MUT,in->span);
         bool store=in->op==MIR_NOP && eq(in->str_val,"store") && x>=0 && y>=0;
-        if (store) p[x].loans=union_loans(bc,p[x].loans,p[y].loans);
+        if (store && p[y].loans) {  /* through a reference, what it was borrowed from holds the new value too */
+            bool through; Expr *lhs=in->expr_ref->lhs;
+            place_root(bc->l,lhs,&through);
+            if (through || strchr("&_",*f->locals[x].type_name)) deposit(bc,p,x,p[y].loans,0);
+            else p[x].loans=union_loans(bc,p[x].loans,p[y].loans);
+        }
         use(bc,p,y,store,false,in->span);
         if (z>=0) {
             if (p[z].status==INIT && f->locals[z].is_linear) borrow_error(bc,z,in->span,0);
@@ -903,10 +968,24 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
 }
 static void ownership(Lower *l,DiagList *d) {
     Arena tmp; arena_init(&tmp);
-    Lower scratch=*l; scratch.a=&tmp;
-    MirFunc *f=l->f;
-    Borrow bc={.l=&scratch,.d=d,.n=f->local_count};
-    if (!bc.n) { arena_free(&tmp); return; }
+    /* What the caller reaches through a parameter outlives this function, wherever the parameter itself goes. It is a place
+     * of its own, lent to the parameter, so a local stored there by any route is seen to escape. */
+    MirFunc with=*l->f,*f=&with;
+    Lower scratch=*l; scratch.a=&tmp; scratch.f=f;
+    Borrow bc={.l=&scratch,.d=d,.outside=f->local_count};
+    if (!f->local_count) { arena_free(&tmp); return; }
+    MirLocal *locals=arena_alloc(&tmp,sizeof(MirLocal)*2*(size_t)f->local_count);
+    int *lent=arena_alloc(&tmp,sizeof(int)*(size_t)f->local_count);
+    memcpy(locals,f->locals,sizeof(MirLocal)*(size_t)f->local_count);
+    f->locals=locals;
+    for (int i=0;i<bc.outside;i++) {
+        MirLocal v=locals[i];
+        lent[i]=-1;
+        if (!v.is_param || !has_room(&bc,i) || (*v.type_name=='&' && strncmp(v.type_name,"&mut ",5))) continue;
+        v.id=lent[i]=f->local_count; v.type_name=(char *)referent(v.type_name); v.is_linear=false;
+        locals[f->local_count++]=v;
+    }
+    bc.n=f->local_count;
     bc.nodes=expand(&tmp,NULL,0,&bc.node_cap,sizeof(LoanNode));
     bc.node_count=1; /* empty loan list */
     bc.seen=arena_alloc(&tmp,sizeof(State*)*f->block_count);
@@ -916,6 +995,8 @@ static void ownership(Lower *l,DiagList *d) {
     Place *p=arena_alloc(&tmp,sizeof(Place)*bc.n);
     memset(p,0,sizeof(Place)*bc.n);
     for (int i=0;i<bc.n;i++) if (f->locals[i].is_param) p[i].status=INIT;
+    for (int i=0;i<bc.outside;i++) if (lent[i]>=0)
+        p[i].loans=include(&bc,0,(LoanNode){.origin=lent[i],.kind=BORROWED_MUT,.through=true});
     enqueue(&bc,0,p);
     while (bc.head && !d->error_count) {
         State *s=bc.head; bc.head=s->queue;

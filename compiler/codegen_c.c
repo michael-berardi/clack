@@ -632,11 +632,19 @@ static Value unwrapped(CG *g,Value x,Expr *e,bool err) {
     payload.movable=x.movable && managed(g,t);
     return payload;
 }
+/* In C a pointer to the wrong type is only a warning, so what a reference refers to is checked here. Element types are known
+ * at this point, unlike in the type checker. A slice of anything may stand for its container, and a bare `Vec` for any. */
+static bool refers_to(Text want,Text got) {
+    if (!known(want) || !known(got) || eq(want,got) || strpbrk(want,"[]") || strpbrk(got,"[]")) return true;
+    size_t a=strcspn(want,"<"),b=strcspn(got,"<");
+    return a==b && !strncmp(want,got,a) && (!want[a] || !got[b] || strstr(want,"_") || strstr(got,"_"));
+}
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
     if (t[0]=='&') {
         if (*x.type=='&') {  /* `&&T` is a pointer to a pointer: match the depth, never pass one for the other */
             size_t have=strspn(x.type,"&"),need=strspn(t,"&");
+            if (!refers_to(canon(g,t+need),canon(g,x.type+have))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
             for (;have>need;have--) x=val(x.type+1,fmt(g,"(*(%s))",x.code));
             for (;have<need;have++) {  /* a named reference is lent in place, so the callee can point it elsewhere */
                 if (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX)) x=copy(g,x);
@@ -644,6 +652,7 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
             }
             return x;
         }
+        if (!refers_to(canon(g,t+strspn(t,"&")),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
         if (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && e->kind!=EXPR_UNARY)) x=copy(g,x);
         return val(t,fmt(g,"&(%s)",x.code));
     }
@@ -1075,6 +1084,8 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
     }
     for (int i=0;i<e->arg_count;i++) {
         Text t=i+skip<fn->param_count?param_type(g,&fn->params[i+skip],owner):NULL;
+        TypeExpr *pt=i+skip<fn->param_count?fn->params[i+skip].type:NULL;
+        if (pt && pt->kind==TY_REF && pt->inner && pt->inner->kind==TY_INFER) t="&_";  /* a C pointer to whatever it is */
         values[i+skip]=argument(g,e->args[i],t);
     }
     /* Delay transfer until all arguments have succeeded (a later ? may exit). */
@@ -1130,7 +1141,7 @@ static Value named(CG *g,Expr *e,Text want) {
     Text n=last(full);
     if (n-full>=2) owner=canon(g,last(arena_strndup(&g->mem,full,(size_t)(n-full-2))));
     if (!call && e->kind!=EXPR_STRUCT_LIT) {
-        Value x=lookup(g->vars,n);
+        Value x=n==full?lookup(g->vars,n):(Value){0};  /* a path names an item, whatever variables there are */
         if (x.code) return x;
         Item *c=find(g->p->all_consts,g->p->const_count,n);
         if (c && c->init_expr) {  /* a constant is worked out where it was written: no variable here can stand in for its names */

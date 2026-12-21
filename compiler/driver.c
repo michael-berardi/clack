@@ -116,7 +116,7 @@ static void add(Arena *a, Strings *list, const char *s) {
 
 typedef struct Project {
     const char *root, *name, *entry, *crate;
-    Strings flags, libs, sources, frameworks, packages, pkg_cflags, pkg_libs;
+    Strings flags, libs, sources, frameworks, packages, pkg_cflags, pkg_libs, pkg_versions;
 } Project;
 
 /* The manifest subset consists of plain strings and arrays of strings. Keep
@@ -626,12 +626,74 @@ static void key_part(StrBuf *buf, const char *s) {
     sb_push_str(buf, s);
 }
 
-/* Every project file a C source includes, and what those include, belongs to the key as much as the source does. Conditions
- * are not evaluated, so this may cover a header the compiler skips, never the other way round. System headers and
- * libraries found by the compiler alone are covered by its version. */
-static void include_keys(Build *b, StrBuf *buf, const char *path, const char *text, const char *dir, Strings *seen) {
+/* Where the C compiler looks for headers or libraries besides the system folders, in no particular order: the project's
+ * own options and the variables the compilers read. What pkg-config names is covered by the package's version instead. */
+static Strings search_folders(Build *b, bool headers) {
+    static const char *const header_flags[] = {"-I", "/I", "-iquote", "-isystem", "-idirafter", "-F", "-iframework", NULL};
+    static const char *const library_flags[] = {"-L", NULL};
+    static const char *const header_vars[] = {"CPATH", "C_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "INCLUDE", NULL};
+    static const char *const library_vars[] = {"LIBRARY_PATH", "LIB", NULL};
+    Arena *a = &b->arena;
+    Strings out = {0};
+    const Strings *options[] = {&b->project.flags, headers ? NULL : &b->project.libs};
+    for (size_t o = 0; o < COUNT(options) && options[o]; ++o) for (int k = 0; k < options[o]->n; ++k) {
+        const char *flag = options[o]->v[k], *const *forms = headers ? header_flags : library_flags;
+        size_t len = 0;
+        for (int f = 0; forms[f]; ++f) if (!strncmp(flag, forms[f], strlen(forms[f])) && strlen(forms[f]) > len) len = strlen(forms[f]);
+        if (!len) continue;
+        const char *folder = flag[len] ? flag + len + (flag[len] == '=') : k + 1 < options[o]->n ? options[o]->v[++k] : NULL;
+        if (folder) add(a, &out, folder);
+    }
+#ifdef _WIN32
+    const char *between = ";";
+#else
+    const char *between = ":";
+#endif
+    const char *const *vars = headers ? header_vars : library_vars;
+    for (int v = 0; vars[v]; ++v) for (const char *at = getenv(vars[v]); at; ) {
+        size_t len = strcspn(at, between);
+        add(a, &out, len ? arena_strndup(a, at, len) : ".");
+        at = at[len] ? at + len + 1 : NULL;
+    }
+    return out;
+}
+
+typedef struct { StrBuf buf; Strings folders, seen; bool uncertain; } Headers;
+/* One spelling per file, so an include cycle ends however it is written: its folder resolved, its own name kept, since a
+ * header's folder is where the compiler found it, not where a link leads. */
+static const char *header_id(Arena *a, const char *path) {
+#ifdef _WIN32
+    char full[PATH_CAP];
+    return _fullpath(full, path, sizeof(full)) ? arena_strdup(a, full) : path;
+#else
+    char *folder = realpath(parent_dir(a, path), NULL);
+    const char *id = folder ? join(a, folder, basename_of(path)) : path;
+    free(folder);
+    return id;
+#endif
+}
+static void header_text(Build *b, Headers *h, const char *path, const char *text, const char *dir);
+static void header_file(Build *b, Headers *h, const char *path, const char *dir) {
     Arena *a = &b->arena;
     char sha[65];
+    if (!clack_is_file(path)) return;
+    const char *id = header_id(a, path);
+    for (int i = 0; i < h->seen.n; ++i) if (eq(h->seen.v[i], id)) return;
+    add(a, &h->seen, id);
+    size_t size = 0;
+    char *body = clack_read_file_all(path, &size);
+    if (!body) { h->uncertain = true; return; }
+    clack_sha256_hex_buf((const uint8_t *)body, size, sha);
+    key_part(&h->buf, id); key_part(&h->buf, sha);
+    header_text(b, h, id, body, dir);
+    free(body);
+}
+/* Every project file a C source includes, and what those include, belongs to the key as much as the source does. Conditions
+ * are not evaluated and every folder that has the file counts, so this may cover a header the compiler skips, never the
+ * other way round: where the name is only known to the preprocessor, the build is not cached. System headers and libraries
+ * found by the compiler alone are covered by its version. */
+static void header_text(Build *b, Headers *h, const char *path, const char *text, const char *dir) {
+    Arena *a = &b->arena;
     for (const char *line = text; line; line = strchr(line, '\n')) {
         if (*line == '\n') ++line;
         const char *c = line + strspn(line, " \t");
@@ -641,54 +703,61 @@ static void include_keys(Build *b, StrBuf *buf, const char *path, const char *te
         if (!((word == 7 && !strncmp(c, "include", 7)) || (word == 12 && !strncmp(c, "include_next", 12)) ||
               (word == 6 && !strncmp(c, "import", 6)) || (word == 5 && !strncmp(c, "embed", 5)))) continue;
         c += word; c += strspn(c, " \t");
-        if (*c != '"' && *c != '<') continue;
-        size_t len = strcspn(c + 1, *c == '"' ? "\"\n" : ">\n");
-        if (!len || !c[1 + len] || c[1 + len] == '\n') continue;
+        size_t len = *c == '"' ? strcspn(c + 1, "\"\n") : *c == '<' ? strcspn(c + 1, ">\n") : 0;
+        if (!len || !c[1 + len] || c[1 + len] == '\n') { h->uncertain = true; continue; }
         const char *name = arena_strndup(a, c + 1, len);
-        for (int k = *c == '"' ? -2 : -1; k < b->project.flags.n; ++k) {
-            const char *folder;
-            if (k == -2) folder = parent_dir(a, path);
-            else if (k == -1) folder = dir;
-            else {
-                const char *flag = b->project.flags.v[k];
-                if (!strncmp(flag, "-iquote", 7) || !strncmp(flag, "-isystem", 8)) folder = flag[flag[2] == 'q' ? 7 : 8] ? flag + (flag[2] == 'q' ? 7 : 8) : NULL;
-                else if (!strncmp(flag, "-I", 2) || !strncmp(flag, "/I", 2)) folder = flag[2] ? flag + 2 : NULL;
-                else continue;
-                if (!folder) { if (k + 1 >= b->project.flags.n) continue; folder = b->project.flags.v[++k]; }
-            }
-            const char *found = join(a, folder, name);
-            if (!clack_file_exists(found)) continue;
-            bool known = false;
-            for (int i = 0; i < seen->n; ++i) known |= eq(seen->v[i], found);
-            if (known) break;
-            add(a, seen, found);
-            size_t size = 0;
-            char *body = clack_read_file_all(found, &size);
-            if (!body) break;
-            clack_sha256_hex_buf((const uint8_t *)body, size, sha);
-            key_part(buf, found); key_part(buf, sha);
-            include_keys(b, buf, found, body, dir, seen);
-            free(body);
-            break;
-        }
+        header_file(b, h, join(a, parent_dir(a, path), name), dir);
+        header_file(b, h, join(a, dir, name), dir);
+        for (int k = 0; k < h->folders.n; ++k) header_file(b, h, join(a, h->folders.v[k], name), dir);
     }
 }
-/* One value for the headers of all C sources, as they are on disk now. */
+/* One value for the headers of all C sources, as they are on disk now, or NULL when they cannot be told. */
 static const char *headers_key(Build *b) {
+    static const char *const forced[] = {"-include", "-imacros", "--include", "-include-pch", "/FI", NULL};
     Arena *a = &b->arena;
-    StrBuf buf; sb_init(&buf);
+    Headers h = {0};
+    sb_init(&h.buf);
+    h.folders = search_folders(b, true);
     for (int i = 0; i < b->project.sources.n; ++i) {
-        const char *src = join(a, b->project.root, b->project.sources.v[i]);
+        const char *src = join(a, b->project.root, b->project.sources.v[i]), *dir = parent_dir(a, src);
         char *text = clack_read_file_all(src, NULL);
-        Strings seen = {0};
-        if (text) include_keys(b, &buf, src, text, parent_dir(a, src), &seen);
-        sb_printf(&buf, ";");
+        h.seen.n = 0;
+        if (text) header_text(b, &h, src, text, dir);
         free(text);
+        for (int k = 0; k < b->project.flags.n; ++k) {
+            const char *flag = b->project.flags.v[k];
+            if (*flag == '@' || !strncmp(flag, "-Wp,", 4) || eq(flag, "-Xpreprocessor") || eq(flag, "-Xclang")) h.uncertain = true;
+            for (int f = 0; forced[f]; ++f) {
+                size_t len = strlen(forced[f]);
+                if (strncmp(flag, forced[f], len)) continue;
+                const char *name = flag[len] ? flag + len + (flag[len] == '=') : k + 1 < b->project.flags.n ? b->project.flags.v[k + 1] : NULL;
+                if (!name) continue;
+                header_file(b, &h, name, dir);
+                header_file(b, &h, join(a, dir, name), dir);
+                for (int s = 0; s < h.folders.n; ++s) header_file(b, &h, join(a, h.folders.v[s], name), dir);
+            }
+        }
+        sb_printf(&h.buf, ";");
     }
     char *sha = arena_alloc(a, 65);
-    clack_sha256_hex_buf((const uint8_t *)(buf.data ? buf.data : ""), buf.len, sha);
-    sb_free(&buf);
-    return sha;
+    clack_sha256_hex_buf((const uint8_t *)(h.buf.data ? h.buf.data : ""), h.buf.len, sha);
+    sb_free(&h.buf);
+    return h.uncertain ? NULL : sha;
+}
+
+/* A library linked by its short name is part of the key wherever a folder outside the system has it. */
+static void library_key(Build *b, StrBuf *key, const Strings *folders, const char *name) {
+    static const char *const forms[] = {"lib%s.a", "lib%s.dylib", "lib%s.so", "lib%s.tbd", "%s.lib", "%s"};
+    Arena *a = &b->arena;
+    char file[PATH_CAP], sha[65];
+    if (!strncmp(name, "-l", 2)) name += 2;
+    if (*name == ':') ++name;
+    if (!*name || *name == '-') return;
+    for (int k = 0; k < folders->n; ++k) for (size_t f = 0; f < COUNT(forms); ++f) {
+        if (snprintf(file, sizeof(file), forms[f], name) >= (int)sizeof(file)) continue;
+        const char *path = join(a, folders->v[k], file);
+        if (clack_is_file(path) && clack_sha256_file_hex(path, sha)) { key_part(key, path); key_part(key, sha); }
+    }
 }
 
 /* Mach-O executables contain a debug map, not the DWARF itself. Link the
@@ -711,7 +780,7 @@ static bool compile_artifact(Build *b) {
     Project *p = &b->project;
     int opt = r->release ? 3 : 0;
     if (p->packages.n && (!pkg_flags(b, "--cflags", &p->pkg_cflags) ||
-        !pkg_flags(b, "--libs", &p->pkg_libs))) return false;
+        !pkg_flags(b, "--libs", &p->pkg_libs) || !pkg_flags(b, "--modversion", &p->pkg_versions))) return false;
     if (!make_parent(a, b->output) || !clack_private_dir(parent_dir(a, b->output), b->scratch, sizeof(b->scratch))) {
         b->scratch[0] = 0;
         complain("cannot create build directory for", b->output); return false;
@@ -764,11 +833,12 @@ static bool compile_artifact(Build *b) {
     clack_sha256_hex_buf((const uint8_t *)b->c.data, b->c.len, sha);
     key_part(&extra, sha);
     sb_printf(&extra, "%d:%d:%d:%d:%d:", r->bench_mode, r->strip_binary, p->flags.n, p->libs.n, p->sources.n);
-    const Strings *options[] = {&p->flags, &p->frameworks, &p->packages, &p->pkg_cflags, &p->pkg_libs};
+    const Strings *options[] = {&p->flags, &p->frameworks, &p->packages, &p->pkg_cflags, &p->pkg_libs, &p->pkg_versions};
     for (size_t k = 0; k < COUNT(options); ++k) {
         sb_printf(&extra, "%d:", options[k]->n);
         for (int i = 0; i < options[k]->n; ++i) key_part(&extra, options[k]->v[i]);
     }
+    Strings folders = search_folders(b, false);
     for (int i = 0; i < p->libs.n; ++i) {
         const char *lib = p->libs.v[i];
         key_part(&extra, lib);
@@ -778,17 +848,25 @@ static bool compile_artifact(Build *b) {
                 complain("cannot hash linked library", path); sb_free(&extra); return false;
             }
             key_part(&extra, sha);
-        } else for (int k = 0; k < p->flags.n; ++k) {  /* one by its short name, found through a -L of this project */
-            static const char *const forms[] = {"lib%s.a", "lib%s.dylib", "lib%s.so", "%s.lib"};
-            if (strncmp(p->flags.v[k], "-L", 2)) continue;
-            const char *folder = p->flags.v[k][2] ? p->flags.v[k] + 2 : k + 1 < p->flags.n ? p->flags.v[++k] : NULL;
-            for (size_t f = 0; folder && f < COUNT(forms); ++f) {
-                char file[PATH_CAP];
-                if (snprintf(file, sizeof(file), forms[f], lib) >= (int)sizeof(file)) continue;
-                const char *path = join(a, folder, file);
-                if (clack_file_exists(path) && clack_sha256_file_hex(path, sha)) { key_part(&extra, path); key_part(&extra, sha); }
-            }
+        } else library_key(b, &extra, &folders, lib);
+    }
+    /* Options may name libraries too: `-lname`, a framework found through -F, or a file. */
+    bool uncertain = false;
+    for (int i = 0; i < p->flags.n; ++i) {
+        const char *flag = p->flags.v[i];
+        if (!strncmp(flag, "-l", 2)) library_key(b, &extra, &folders, flag[2] || i + 1 == p->flags.n ? flag : p->flags.v[i + 1]);
+        else if (!strncmp(flag, "-F", 2)) for (int k = 0; k < p->frameworks.n; ++k) {
+            const char *folder = flag[2] ? flag + 2 : i + 1 < p->flags.n ? p->flags.v[i + 1] : "", *name = p->frameworks.v[k];
+            const char *path = join(a, folder, concat(a, name, concat(a, ".framework/", name)));
+            if (clack_is_file(path) && clack_sha256_file_hex(path, sha)) { key_part(&extra, path); key_part(&extra, sha); }
         }
+        else if (*flag == '@') uncertain = true;
+        else if (!strncmp(flag, "-Wl,", 4)) for (const char *at = flag + 4; *at; at += strspn(at, ",")) {
+            const char *part = arena_strndup(a, at, strcspn(at, ","));
+            if (clack_is_file(part) && clack_sha256_file_hex(part, sha)) key_part(&extra, sha);
+            at += strlen(part);
+        }
+        else if (*flag != '-' && clack_is_file(flag) && clack_sha256_file_hex(flag, sha)) key_part(&extra, sha);
     }
     for (int i = 0; i < p->sources.n; ++i) {
         const char *src = join(a, p->root, p->sources.v[i]);
@@ -803,19 +881,21 @@ static bool compile_artifact(Build *b) {
         key_part(&extra, sha);
     }
     const char *headers = p->sources.n ? headers_key(b) : "";
-    key_part(&extra, headers);
+    bool cache = !r->no_cache && headers && !uncertain;
+    key_part(&extra, headers ? headers : "");
     clack_cas_compute_key(&b->ss, b->compiler_sha, b->target, extra.data, opt,
                           r->test_mode, r->verify_strict, key);
     sb_free(&extra);
     char cached[PATH_CAP];
     bool executable = !eq(p->crate, "staticlib");
-    if (!r->no_cache && clack_cas_lookup_bin(key, cached, sizeof(cached)) &&
+    if (cache && clack_cas_lookup_bin(key, cached, sizeof(cached)) &&
         clack_install_artifact(cached, b->output, executable) &&
         clack_sha256_file_hex(b->output, b->binary_sha) &&
         (!b->symbols || install_symbols(b, symbol_cache_path(b)))) {
         if (r->verbose) fprintf(stderr, "clack: cache hit %s\n", key);
     } else {
-        if (r->verbose && !r->no_cache) fprintf(stderr, "clack: cache miss %s\n", key);
+        if (r->verbose && cache) fprintf(stderr, "clack: cache miss %s\n", key);
+        else if (r->verbose && !r->no_cache) fprintf(stderr, "clack: not cached: the C options or includes name files only the C compiler can find\n");
         const char *leaf = "artifact";
         if (strstr(b->target, "windows")) leaf = eq(p->crate, "bin") ? "artifact.exe" :
             eq(p->crate, "cdylib") ? "artifact.dll" : "artifact.lib";
@@ -832,12 +912,12 @@ static bool compile_artifact(Build *b) {
             if (tool(b, args, 5, false) || !install_symbols(b, dwarf)) {
                 complain("cannot install debug symbols for", b->output); return false;
             }
-            if (!r->no_cache) b->store_symbols = dwarf;
+            if (cache) b->store_symbols = dwarf;
         }
         /* The compiler read the headers itself. If one was edited meanwhile, this binary may not match the key. */
-        bool same = !p->sources.n || eq(headers, headers_key(b));
-        if (!same) b->store_symbols = NULL;
-        if (!r->no_cache && same) b->store_path = result;
+        if (cache && p->sources.n && !eq(headers, headers_key(b))) cache = false;
+        if (!cache) b->store_symbols = NULL;
+        else b->store_path = result;
     }
     return true;
 }

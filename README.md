@@ -161,6 +161,7 @@ Clack separates what is verified from what is trusted (see [`docs/ARCHITECTURE.m
 
 - The portable backend lowers MIR to zero-UB C11 and invokes the host C compiler (`clang`/`gcc`/`cl.exe`) and system linker.
 - The built-in MIR contract prover handles linear/interval/affine arithmetic, bounded counting-loop induction, branch refinement, and per-block loop widening; nonlinear arithmetic and arbitrary termination measures remain `unproved` (never falsely `proved`).
+- The borrow checker sees a struct as one thing: two of its fields cannot be lent at the same time when one of them is `&mut`. Lend them one after another, or split the struct.
 - `--emit-antt` exports AnTT specification/proof skeletons for external verification rather than invoking AnTT in-process.
 - Canonical JSON serialization sorts object keys lexicographically and formats finite IEEE 754 doubles canonically; 64-bit integers outside IEEE 754 safe-integer precision (`> 2^53 - 1`) are preserved as exact integers.
 

@@ -54,4 +54,35 @@ prints "a method may return its receiver" 'fn f(l: &mut L) -> &mut L { l.me() } 
 prints "a method may borrow the same argument again" 'fn f(s: &L, l: &mut L) { s.bump(l); s.bump(l); } fn main() { let s = L { n: 2 }; let mut l = L { n: 0 }; f(&s, &mut l); println!("{}", l.n); }' 4
 prints "a field may be returned by reference" 'fn n(l: &mut L) -> &mut i64 { &mut l.n } fn main() { let mut l = L { n: 5 }; let r = n(&mut l); *r = 9; println!("{}", l.n); }' 9
 prints "a held reference may be used once the other ended" 'fn f(r: &mut L) { let s = id(&mut *r); s.n = 1; r.n = 2; } fn main() { let mut l = L { n: 0 }; f(&mut l); println!("{}", l.n); }' 2
+# What is reachable through a reference is held like the variable itself, and stores are followed to what they reach.
+refused "a local stored behind a parameter" 'struct P { p: &i64 } fn stash(h: &mut P) { let x: i64 = 42; h.p = &x; } fn main() { let a: i64 = 1; let mut h = P { p: &a }; stash(&mut h); println!("{}", *h.p); }'
+refused "a local pushed onto a parameter" 'fn stash(v: &mut Vec<&i64>) { let x: i64 = 42; v.push(&x); } fn main() { let mut v: Vec<&i64> = Vec::new(); stash(&mut v); println!("{}", *v[0]); }'
+refused "a local written through a reference to a reference" 'fn stash(out: &mut &mut i64) { let mut x: i64 = 42; *out = &mut x; } fn main() { let mut a: i64 = 1; let mut r = &mut a; stash(&mut r); println!("{}", *r); }'
+refused "a local stored through a reference in the same function" 'struct P { p: &i64 } fn main() { let a: i64 = 5; let mut h = P { p: &a }; let r = &mut h; if a > 1 { let x: i64 = 42; r.p = &x; } println!("{}", *h.p); }'
+refused "push through *p while an element is lent" 'fn main() { let mut v: Vec<i64> = vec![10]; let p = &mut v; let q = &(*p)[0]; (*p).push(1); println!("{}", *q); }'
+refused "assignment through *p while it is lent" 'fn main() { let mut x: i64 = 1; let p = &mut x; let q = &*p; *p = 99; println!("{}", *q); }'
+refused "a field changed through *p while it is lent" 'fn main() { let mut l = L { n: 1 }; let p = &mut l; let q = &(*p).n; (*p).n = 99; println!("{}", *q); }'
+refused "push through a shared reference while an element is lent" 'struct S { v: Vec<i64> } fn f(s: &S) { let q = &s.v[0]; s.v.push(1); println!("{}", *q); } fn main() { let s = S { v: vec![10] }; f(&s); }'
+refused "two &mut out of one shared struct" 'fn f(h: &H) { let a = &mut *h.r; let b = &mut *h.r; a.n = 1; b.n = 2; } fn main() { let mut l = L { n: 0 }; let h = H { r: &mut l }; f(&h); }'
+refused "one &mut field read out twice" 'fn main() { let mut l = L { n: 0 }; let h = H { r: &mut l }; let t = &h; let a = t.r; let b = t.r; a.n = 1; b.n = 2; }'
+refused "an element of what a call returned" 'fn all(v: &Vec<i64>) -> &Vec<i64> { v } fn main() { let mut v: Vec<i64> = vec![10]; let q = &all(&v)[0]; v.push(1); println!("{}", *q); }'
+refused "a reference read out of a vector" 'fn main() { let a: i64 = 1; let mut b: i64 = 2; let v = vec![&a, &b]; let r = &v; let x = r[1]; b = 7; println!("{}", *x); }'
+# A value read out of a container is a copy: the container is free again.
+prints "a number read through a reference" 'fn main() { let mut v: Vec<i64> = vec![10, 20]; let r = &v; let x: i64 = r[0]; v.push(30); println!("{} {}", x, v.len()); }' "10 3"
+prints "an element of a vector without a stated type" 'fn main() { let mut v = vec![10, 20]; let r = &v; let x = r[0]; v.push(30); println!("{} {}", x, v.len()); }' "10 3"
+prints "a string read out of a vector that is then emptied" 'fn main() { let mut v: Vec<Boxed> = vec![Boxed { s: String::from("a longer text") }]; let r = &v; let x = r[0].s; v.clear(); let y = String::from("zzzzzzzzzzzzz"); println!("{} {}", x, y); }' "a longer text zzzzzzzzzzzzz"
+prints "a map keeps its own copy of a key" 'fn main() { let mut m = Map::new(); let mut s = String::from("a"); m.insert(&s, 1); s.push_str("b"); println!("{} {} {}", s, m.len(), m.contains_key("a")); }' "ab 1 true"
+prints "writes through *p, one after another" 'fn f(v: &mut Vec<i64>) { v.push(1); (*v)[0] += 1; *v = vec![7]; (*v).push(8); } fn main() { let mut v: Vec<i64> = Vec::new(); f(&mut v); println!("{} {}", v.len(), v[0]); }' "2 7"
+refused "a parameter handed on to a function that stores in it" 'fn put(w: &mut Vec<&i64>, r: &i64) { w.push(r); } fn f(w: &mut Vec<&i64>) { let x: i64 = 1; put(w, &x); } fn main() { let mut w: Vec<&i64> = Vec::new(); f(&mut w); println!("{}", *w[0]); }'
+prints "a parameter handed on with something that lives long enough" 'fn put(w: &mut Vec<&i64>, r: &i64) { w.push(r); } fn f(w: &mut Vec<&i64>, r: &i64) { put(w, r); } fn main() { let x: i64 = 6; let mut w: Vec<&i64> = Vec::new(); f(&mut w, &x); println!("{}", *w[0]); }' 6
+# An element's type is only known when code is generated; a reference to one still has to be of the right type.
+prints "a reference to an element, its type written out" 'fn set(n: &mut i64) { *n = 5; } fn main() { let mut v: Vec<i64> = vec![1, 2]; set(&mut v[1]); let r: &i64 = &v[1]; let w: Vec<Vec<i64>> = vec![vec![7]]; let s: &Vec<i64> = &w[0]; println!("{} {}", *r, s[0]); }' "5 7"
+mistyped() {
+  program "$2"
+  if "$clack" build -o "$tmp/p" "$tmp/p.cl" > "$tmp/out" 2>&1; then echo "FAIL $1: accepted"; bad=1
+  elif grep -q 'type mismatch' "$tmp/out"; then echo "ok   $1"; else echo "FAIL $1: $(head -1 "$tmp/out")"; bad=1; fi
+}
+mistyped "an element of another type passed by reference" 'fn f(s: &String) -> usize { s.len() } fn main() { let v: Vec<i64> = vec![1]; println!("{}", f(&v[0])); }'
+mistyped "an element of a narrower type passed by reference" 'fn f(n: &mut i32) { *n = 5; } fn main() { let mut v: Vec<i64> = vec![1]; f(&mut v[0]); println!("{}", v[0]); }'
+mistyped "an inner vector of another type" 'fn f(s: &Vec<String>) -> usize { s[0].len() } fn main() { let v: Vec<Vec<i64>> = vec![vec![1]]; println!("{}", f(&v[0])); }'
 exit "$bad"

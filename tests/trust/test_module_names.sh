@@ -127,4 +127,44 @@ fn main() {
 CL
 "$clack" build -o "$tmp/ranges" "$tmp/ranges.cl" >/dev/null 2>&1
 expect "a repeated class cannot exhaust memory" "$( (ulimit -v 1000000 2>/dev/null || true; "$tmp/ranges") 2>&1 | tail -1)" false
+
+cat > "$tmp/uses.cl" <<'CL'
+mod a {
+    pub fn f() -> i64 { 1 }
+    pub fn g() -> i64 { 2 }
+    pub const K: i64 = 5;
+    pub mod deep { pub fn f() -> i64 { 3 } pub fn k() -> i64 { 4 } }
+}
+mod b { pub fn f() -> i64 { 99 } pub fn g() -> i64 { 98 } pub fn k() -> i64 { 97 } pub const K: i64 = 96; }
+use a::{f, g as gg, deep::{self, k}, K as LIMIT,};
+use b::*;
+fn main() { println!("{} {} {} {} {} {}", f(), gg(), g(), deep::f(), k(), LIMIT); }
+CL
+expect "groups, aliases and a named use before a *" "$("$clack" run "$tmp/uses.cl" 2>&1 | tail -1)" "1 2 98 3 4 5"
+unclear() {
+  printf 'mod a { pub fn f() -> i64 { 1 } pub const K: i64 = 1; }\nmod b { pub fn f() -> i64 { 2 } pub const K: i64 = 2; }\n%s\n' "$2" > "$tmp/unclear.cl"
+  expect "$1" "$("$clack" check "$tmp/unclear.cl" 2>&1 | grep -c CL3002 | sed 's/^[1-9][0-9]*$/ambiguous/')" ambiguous
+}
+unclear "one name from two *" 'use a::*; use b::*; fn main() { println!("{}", f()); }'
+unclear "one name used from two modules" 'use a::f; use b::f; fn main() { println!("{}", f()); }'
+unclear "one constant from two *" 'use a::*; use b::*; fn main() { println!("{}", K); }'
+cat > "$tmp/extern.cl" <<'CL'
+mod a { #[axiom] extern "C" { fn abs(x: i32) -> i32; } pub fn c() -> i32 { unsafe { abs(-3) } } }
+mod b { pub fn abs(x: i64) -> i64 { x + 100 } }
+use b::abs;
+fn main() { println!("{} {}", abs(5), a::c()); }
+CL
+expect "a used function before a C one elsewhere" "$("$clack" run "$tmp/extern.cl" 2>&1 | tail -1)" "105 3"
+cat > "$tmp/shadow.cl" <<'CL'
+const X: i64 = 10;
+mod a {
+    pub const X: i64 = 20;
+    pub fn f() -> i64 { let X: i64 = 99; X + crate::X + self::X }
+    pub fn g(x: i64) -> i64 requires { x < crate::X } { let X: i64 = 0; x + X }
+}
+fn main() { let X: i64 = 1; println!("{} {} {} {} {}", X, crate::X, a::X, a::f(), a::g(9)); }
+CL
+expect "a path names the item, whatever locals there are" "$("$clack" run "$tmp/shadow.cl" 2>&1 | tail -1)" "1 10 20 129 9"
+printf 'mod a { pub const C: i64 = 1; }\nfn main() { let mut C: i64 = 5; C = 6; a::C = 2; println!("{}", C); }\n' > "$tmp/constant.cl"
+expect "a constant is not written through a local's name" "$("$clack" check "$tmp/constant.cl" 2>&1 | grep -c CL3008 | sed 's/^[1-9][0-9]*$/refused/')" refused
 exit "$bad"

@@ -256,6 +256,11 @@ bool clack_file_exists(const char *path) {
     return STAT(path, &st) == 0;
 }
 
+bool clack_is_file(const char *path) {
+    struct STAT st;
+    return STAT(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG;
+}
+
 bool clack_is_dir(const char *path) {
     struct STAT st;
     return STAT(path, &st) == 0 && ISDIR(st.st_mode);

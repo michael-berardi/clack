@@ -73,4 +73,48 @@ with tempfile.TemporaryDirectory() as tmp:
     assert native(2, 10, 100) == ('112', False), 'a header included by a header'
     assert native(2, 20, 100) == ('122', False), 'a header found through -I'
     assert native(2, 20, 200) == ('222', False), 'a library found through -L'
+
+    # Every other way the C compiler comes by a header or a library. Each case: files, manifest lines, environment, the edit.
+    def case(what, files, build_lines, edit, env=(), expect='hit'):
+        root = Path(tempfile.mkdtemp(dir=tmp)).resolve()
+        lib = 'long long lib(void) { return 7; }\n'
+        files = {'src/main.cl': 'extern "C" { #[axiom] fn n() -> i64; }\nfn main() { println!("{}", unsafe { n() }); }\n',
+                 'clack.toml': '[package]\nname = "one"\nversion = "0.1.0"\nedition = "2026"\nentry = "src/main.cl"\n[build]\nc_sources = ["c/n.c"]\n' + build_lines, **files}
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text.replace('@', str(root)))
+        def archive(value):
+            (root / 'ext').mkdir(exist_ok=True)
+            (root / 'l.c').write_text(lib.replace('7', str(value)))
+            subprocess.run(['cc', '-c', root / 'l.c', '-o', root / 'l.o'], check=True)
+            (root / 'ext/libone.a').unlink(missing_ok=True)
+            subprocess.run(['ar', 'rcs', root / 'ext/libone.a', root / 'l.o'], check=True, stderr=subprocess.DEVNULL)
+        archive(7)
+        def once():
+            run = subprocess.run([sys.argv[1], 'build', '-v', '-o', root / 'out', '.'], cwd=root, text=True, stderr=subprocess.PIPE, timeout=60,
+                                 env={**os.environ, **{k: v.replace('@', str(root)) for k, v in env}})
+            assert run.returncode == 0, (what, run.stderr)
+            return subprocess.check_output([root / 'out'], text=True).strip(), 'hit' if 'clack: cache hit' in run.stderr else 'miss' if 'clack: cache miss' in run.stderr else 'uncached'
+        assert once() == ('7', 'miss' if expect == 'hit' else expect), what
+        assert once() == ('7', expect), what
+        if edit == 'archive':
+            archive(8)
+        elif edit:
+            (root / edit).write_text((root / edit).read_text().replace('7', '8'))
+        if edit:
+            assert once() == ('8', 'miss' if expect == 'hit' else expect), what
+
+    source = '#include <stdint.h>\n#include "v.h"\nint64_t n(void) { return V; }\n'
+    value = '#define V 7\n'
+    case('#include_next', {'c/n.c': source.replace('"v.h"', '<v.h>'), 'one/v.h': '#include_next <v.h>\n', 'two/v.h': value}, 'c_flags = ["-Ione", "-Itwo"]\n', 'two/v.h')
+    case('-include', {'c/n.c': source.replace('#include "v.h"\n', ''), 'c/v.h': value}, 'c_flags = ["-include", "@/c/v.h"]\n', 'c/v.h')
+    for variable in ('CPATH', 'C_INCLUDE_PATH'):
+        case(variable, {'c/n.c': source, 'far/v.h': value}, '', 'far/v.h', [(variable, '/nowhere:@/far')])
+    case('a name only the preprocessor knows', {'c/n.c': source.replace('#include "v.h"', '#define NAME "v.h"\n#include NAME'), 'c/v.h': value}, '', 'c/v.h', expect='uncached')
+    links = {'c/n.c': '#include <stdint.h>\nlong long lib(void);\nint64_t n(void) { return lib(); }\n'}
+    case('LIBRARY_PATH', links, 'link_libs = ["one"]\n', 'archive', [('LIBRARY_PATH', '@/ext')])
+    case('-L and -l among the options', links, 'c_flags = ["-Lext", "-lone"]\n', 'archive')
+    case('a file named in a linker option', links, 'c_flags = ["-Wl,@/ext/libone.a"]\n', 'archive')
+    case('an include cycle under two spellings', {'c/n.c': source, 'c/s/x.h': '', 'c/v.h': '#ifndef H\n#define H\n#include "s/../v.h"\n#include "./v.h"\n#define V 7\n#endif\n'}, '', 'c/v.h')
+    case('a device in a branch that is never taken', {'c/n.c': source.replace('#include "v.h"', '#if 0\n#include "/dev/zero"\n#endif\n#define V 7')}, '', None)
 PY

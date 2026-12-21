@@ -285,7 +285,7 @@ static Value eval(Eval *ev,Expr *e) {
         if (e->resolved_type && *e->resolved_type=='u' && e->int_val<0) break;
         return fits(literal(e->int_val),e->resolved_type)?literal(e->int_val):(Value){0};
     case EXPR_BOOL:return literal(e->bool_val);
-    case EXPR_IDENT:return resolve(ev,name(e));
+    case EXPR_IDENT:return e->path_len<2?resolve(ev,name(e)):resolve_const(ev,name(e));
     case EXPR_BLOCK: if (!e->stmt_count) return eval(ev,e->tail_expr); break;
     case EXPR_METHOD_CALL: if (eq(name(e),"len")) {
         Expr *r=e->callee?e->callee:e->lhs;

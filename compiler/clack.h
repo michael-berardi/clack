@@ -60,6 +60,7 @@ const char *clack_host_arch(void);
 const char *clack_default_target(void);
 bool clack_mkdir_p(const char *path);
 bool clack_file_exists(const char *path);
+bool clack_is_file(const char *path);
 bool clack_is_dir(const char *path);
 int64_t clack_file_size_bytes(const char *path);
 bool clack_write_file_atomic(const char *path, const char *data, size_t len);

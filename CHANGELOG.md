@@ -3,20 +3,24 @@
 ## v0.5.2 (2026-12-21)
 
 ### Soundness
-- A `&mut` reference can no longer be lent twice at once. This holds however it was reached: `&mut *x`, a field or element behind a reference, a reference kept in a struct, array, `Vec` or `Option`, a `match` binding or a `for` variable. What it came from can no longer be moved or changed while it is lent, and a wrapper around a reference to a local can no longer be returned. All of these are `CL4004`, `CL4003` or `CL4005`; earlier versions accepted many of them.
+- A `&mut` reference can no longer be lent twice at once, and what it came from can no longer be moved or changed while it is lent. This now also covers `&mut *x`, `(*x).push(..)` and `*x = ..`, a field or element behind a reference, a reference kept in a struct, array, `Vec` or `Option`, a `match` binding and a `for` variable (`CL4004`, `CL4003`).
+- A reference to a local can no longer outlive it by being returned in a wrapper, or by being stored in something the caller holds, directly or through another function (`CL4005`). 0.5.1 compiled such programs, and they read freed memory.
 - Whether a method consumes, borrows or changes its receiver is decided by the receiver's own type. Two types with a method of the same name could be confused before.
 - `std::` paths always name the standard library. A user function with the same last name (`parse`, `run`, ...) was picked instead by the type checker and by contract checking.
-- `crate::`, `super::` and `self::` paths, nested modules and `use` name exactly one item. Before, only the last part of a module path was looked at, so a call, and the contract checked for it, could belong to another module's function.
+- `crate::`, `super::` and `self::` paths, nested modules and `use` name exactly one item, and never a local variable that has the item's name. Before, only the last part of a path was looked at, so a call, and the contract checked for it, could belong to another module's function.
+- The borrow rules were compared with `rustc` on about 12,000 generated programs, and every one with a conflicting or escaping borrow was refused. Clack stays stricter in one respect: two fields of one struct cannot be lent at the same time when one of them is `&mut`. This now holds for `(*r).a` and `(*r).b` too.
 
 ### Language
-- Modules may reuse a function or constant name; `alpha::who()` and `beta::who()` are now distinct, including as `std::thread::spawn` entry points. An unqualified name that fits several modules is refused as ambiguous (`CL3002`), and so are two types with one name. Before, such programs failed in the C compiler or used the first constant found.
+- Modules may reuse a function or constant name; `alpha::who()` and `beta::who()` are now distinct, including as `std::thread::spawn` entry points. An unqualified name that fits several modules, or that two `use` lines bring in, is refused as ambiguous (`CL3002`), and so are two types with one name. Before, such programs failed in the C compiler or used the first constant found.
+- `use a::{b, c as d, e::{self, f}};` works: groups and aliases were parsed but had no effect.
 - A name inside a constant's initializer always means what it means where the constant is written, never a local variable where it is used.
+- `let r: &i64 = &v[0]` and `f(&v[0])` work. References to elements were refused as "found &_"; now they are checked against the element's real type.
 - Passing a `&mut T` variable lends it instead of consuming it when the function or method only uses it (no reference in its result or behind its other parameters). Elsewhere it is still given away; write `&mut *x` to keep it.
 - `std::regex` supports `{n}`, `{n,}` and `{n,m}`. These patterns used to match nothing, silently. Patterns that would expand past a fixed size are refused, so they cannot exhaust memory.
 
 ### Build
-- Editing a header that a project's C source includes, or a library it links through `-L`, now rebuilds the program. Only the C sources themselves were in the cache key, so the old program was returned.
-- The cache key includes the C toolchain's environment (`MACOSX_DEPLOYMENT_TARGET`, `SDKROOT`, `CPATH`, `AR` and the like), so a binary built for one macOS version is never answered with one cached for another.
+- Editing a header that a project's C source includes, or a library it links, now rebuilds the program. Only the C sources themselves were in the cache key, so the old program was returned. Headers and libraries are found the way the compiler finds them: next to the source, through the project's `-I`, `-L`, `-l`, `-include` and `-F` options, and through `CPATH`, `C_INCLUDE_PATH` and `LIBRARY_PATH`. Where only the C compiler can tell which file is meant (`#include MACRO`, `@file`), the result is not cached.
+- The cache key includes the C toolchain's environment (`MACOSX_DEPLOYMENT_TARGET`, `SDKROOT`, `CPATH`, `AR` and the like) and the versions of `pkg-config` packages, so a binary built for one macOS version is never answered with one cached for another.
 
 ## v0.5.1 (2026-12-21)
 
