@@ -1049,6 +1049,13 @@ static char *visit(Sema *s,Expr *e) {
     s->depth--;
     return e->resolved_type=t?t:"_";
 }
+/* `_` stands for a type to be found out: fine for a variable, but nothing tells what a function's own is. */
+static bool left_open(TypeExpr *t) {
+    if (!t) return false;
+    if (t->kind==TY_INFER || left_open(t->inner)) return true;
+    for (int i=0;i<t->arg_count;i++) if (left_open(t->args[i])) return true;
+    return false;
+}
 static void check_function(Sema *s,Item *f) {
     s->fn=f; s->env=NULL; s->self=NULL;
     for (int i=0;i<s->p->impl_count;i++) {
@@ -1058,10 +1065,12 @@ static void check_function(Sema *s,Item *f) {
     for (int i=0;i<f->param_count;i++) {
         Param *p=&f->params[i];
         for (Binding *b=s->env;b;b=b->next) if (eq(b->name,p->name)) duplicate(s,p->span,p->name);
+        if (f->body && left_open(p->type)) error(s,"CL3003",p->span,"the type of a parameter cannot be left open",p->name);
         char *t=p->is_self && s->self?s->self:type(s,p->type);
         if (p->is_self && p->self_ref) t=wrap(s,p->self_mut?"&mut ":"&",t,"");
         bind(s,p->name,t,p->span,p->is_mut);
     }
+    if (f->body && left_open(f->ret_type)) error(s,"CL3003",f->ret_type->span,"the type a function returns cannot be left open",f->name);
     s->contract=1;
     for (int i=0;i<f->requires_count;i++) check_type(s,f->requires_clauses[i],"bool",visit(s,f->requires_clauses[i]));
     s->contract=2;

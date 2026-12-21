@@ -673,7 +673,7 @@ static const char *headers_key(Build *b, const char **sources, const char *rt_di
     static const char *const later[] = {".incbin", "#embed", "# embed", "#pragma clang module import", "@import ", ".include "};
     Arena *a = &b->arena;
     Project *p = &b->project;
-    if (!p->sources.n && !p->flags.n && !p->pkg_cflags.n) return "";
+    if (!p->sources.n && !p->flags.n && !p->pkg_cflags.n && !getenv("CPATH") && !getenv("C_INCLUDE_PATH")) return "";
     const char **argv = arena_alloc(a, (size_t)(64 + p->flags.n + p->pkg_cflags.n) * sizeof(*argv));
     const char *prelude = temp_path(b, "prelude.c");
     size_t scratch = strlen(b->scratch);
@@ -687,6 +687,8 @@ static const char *headers_key(Build *b, const char **sources, const char *rt_di
         int n = unit_options(b, argv, i, rt_dir, opt);
         if (n < 0) { known = false; break; }
         argv[n++] = clack_is_msvc(b->cc) ? "/E" : "-E";
+        /* The program itself is not in the prelude, so what its headers define has to be in the text. */
+        if (!i && !clack_is_msvc(b->cc)) argv[n++] = "-dD";
         argv[n++] = i ? sources[i] : prelude;
         argv[n] = NULL;
         sb_init(&text);

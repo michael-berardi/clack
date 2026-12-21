@@ -129,5 +129,9 @@ with tempfile.TemporaryDirectory() as tmp:
         case('a framework header', kit, 'c_flags = ["-Ffw"]\n', 'fw/Kit.framework/Headers/v.h')
     # Without any C source, a forced header still reaches the generated program.
     case('a forced header alone', {'src/main.cl': 'extern "C" { #[axiom] fn n() -> i64; }\nfn main() { println!("{}", unsafe { n() }); }\n', 'clack.toml': '[package]\nname = "one"\nversion = "0.1.0"\nedition = "2026"\nentry = "src/main.cl"\n[build]\nc_flags = ["-include", "@/v.h"]\n', 'v.h': 'static long long n(void) { return 7; }\n'}, '', 'v.h')
+    main = {'src/main.cl': 'extern "C" { #[axiom] fn n() -> i64; }\nfn main() { println!("{}", unsafe { n() }); }\n', 'clack.toml': '[package]\nname = "one"\nversion = "0.1.0"\nedition = "2026"\nentry = "src/main.cl"\n'}
+    case('a macro in a header that a forced header includes', {**main, 'clack.toml': main['clack.toml'] + '[build]\nc_flags = ["-include", "@/w.h"]\n',
+         'w.h': 'static long long v7(void) { return 7; }\nstatic long long v8(void) { return 8; }\n#include "v.h"\n', 'v.h': '#define n v7\n'}, '', 'v.h')
+    case('a header folder in the environment, no C source', {**main, 'far/math.h': '#include_next <math.h>\nstatic long long n(void) { return 7; }\n'}, '', 'far/math.h', [('CPATH', '@/far')])
     case('a device in a branch that is never taken', {'c/n.c': source.replace('#include "v.h"', '#if 0\n#include "/dev/zero"\n#endif\n#define V 7')}, '', None)
 PY
