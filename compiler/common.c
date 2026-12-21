@@ -235,6 +235,7 @@ bool clack_sha256_file_hex(const char *path, char out_hex[65]) {
 #endif
 #define STAT _stat64
 #define ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
+#define ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
 #elif defined(__APPLE__)
 #define HOST_OS "macos"
 #define TRIPLE "-apple-darwin"
@@ -245,6 +246,7 @@ bool clack_sha256_file_hex(const char *path, char out_hex[65]) {
 #ifndef _WIN32
 #define STAT stat
 #define ISDIR(m) S_ISDIR(m)
+#define ISREG(m) S_ISREG(m)
 #endif
 
 const char *clack_host_os(void) { return HOST_OS; }
@@ -258,7 +260,7 @@ bool clack_file_exists(const char *path) {
 
 bool clack_is_file(const char *path) {
     struct STAT st;
-    return STAT(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG;
+    return STAT(path, &st) == 0 && ISREG(st.st_mode);
 }
 
 bool clack_is_dir(const char *path) {
