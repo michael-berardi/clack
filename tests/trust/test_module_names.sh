@@ -50,6 +50,31 @@ expect "contract of the named function is proved" "$("$clack" verify --strict "$
 printf 'mod alpha;\nmod beta;\nfn main() { println!("{}", alpha::half(4)); }\n' > "$p/src/main.cl"
 expect "contract of the other function still binds" "$("$clack" verify --strict "$p" >/dev/null 2>&1 && echo proved || echo refused)" refused
 
+one() { printf '%s\n' "$2" > "$tmp/one.cl"; expect "$1" "$("$clack" run "$tmp/one.cl" 2>&1 | tail -1)" "$3"; }
+one "nested modules that end alike" 'mod a { pub mod sub { pub fn who() -> String { "a" } pub fn in_a() -> String { who() } } } mod b { pub mod sub { pub fn who() -> String { "b" } pub fn in_b() -> String { who() } } }
+fn main() { println!("{} {} {} {}", a::sub::who(), b::sub::who(), a::sub::in_a(), b::sub::in_b()); }' "a b a b"
+one "crate, super and self" 'fn who() -> String { "root" } mod a { pub fn who() -> String { "a" } pub fn all() -> String { format!("{} {} {}", crate::who(), super::who(), self::who()) } }
+fn main() { println!("{}", a::all()); }' "root root a"
+one "use of a module, of one name and of everything" 'mod a { pub mod util { pub fn f() -> i64 { 1 } pub const K: i64 = 10; } pub mod deep { use super::util; pub fn g() -> i64 { util::f() + util::K } } }
+mod b { pub mod util { pub fn f() -> i64 { 2 } pub const K: i64 = 20; } pub mod deep { use crate::b::util::*; pub fn g() -> i64 { f() + K } } } mod c { use crate::b::util::f; pub fn g() -> i64 { f() } }
+fn main() { println!("{} {} {}", a::deep::g(), b::deep::g(), c::g()); }' "11 22 2"
+one "constants belong to their module" 'mod a { fn v() -> i64 { 1 } pub const X: i64 = v(); pub fn x() -> i64 { X } } mod b { fn v() -> i64 { 2 } pub const X: i64 = v(); pub fn x() -> i64 { X } }
+fn main() { println!("{} {} {} {}", a::X, b::X, a::x(), b::x()); }' "1 2 1 2"
+one "a local never stands in for a name inside a constant" 'const BASE: i64 = 1; const NEXT: i64 = BASE + 1;
+fn main() { let BASE = 50; println!("{} {}", BASE, NEXT); }' "50 2"
+one "an extern function and a module function" 'extern "C" { #[axiom] fn abs(x: i32) -> i32; } mod a { pub fn abs(x: i64) -> i64 { let y = unsafe { crate::abs(-7) }; (y as i64) + x } }
+fn main() { println!("{} {}", unsafe { abs(-5) }, a::abs(100)); }' "5 107"
+one "a #[no_mangle] function and a root one" 'fn who() -> String { "root" } mod a { #[no_mangle] pub fn who() -> String { "a" } }
+fn main() { println!("{} {}", who(), a::who()); }' "root a"
+one "a pure module named like a library one" 'mod fs { #[pure] pub fn next(x: i64) -> i64 { x + 1 } } #[pure] fn f() -> i64 { fs::next(5) }
+fn main() { println!("{}", f()); }' 6
+refuse() { printf '%s\n' "$2" > "$tmp/one.cl"; expect "$1" "$("$clack" check "$tmp/one.cl" 2>&1 | grep -c "$3" | sed 's/^[1-9][0-9]*$/yes/')" yes; }
+refuse "a path to the wrong module" 'mod a { pub fn f() -> i64 { 1 } } fn main() { println!("{}", crate::f()); }' CL3009
+refuse "a shortened path that fits two modules" 'mod a { pub mod u { pub fn f() -> i64 { 1 } } } mod b { pub mod u { pub fn f() -> i64 { 2 } } } fn main() { println!("{}", u::f()); }' CL3002
+refuse "one type name in two modules" 'mod a { pub struct S { x: i64 } } mod b { pub struct S { y: i64 } } fn main() {}' CL3002
+printf 'mod a { pub mod s { #[total] pub fn half(n: i64) -> i64 requires { n >= 0 } { n / 2 } } }\nmod b { pub mod s { #[total] pub fn half(n: i64) -> i64 requires { n >= 100 } { n / 2 } } }\nfn main() { println!("{}", b::s::half(4)); }\n' > "$tmp/one.cl"
+expect "contract of a nested module's function binds" "$("$clack" verify --strict "$tmp/one.cl" >/dev/null 2>&1 && echo proved || echo refused)" refused
+
 cat > "$tmp/reborrow.cl" <<'CL'
 struct L { n: i64 }
 fn add(l: &mut L) -> bool { l.n = l.n + 1; l.n > 1 }
@@ -92,4 +117,14 @@ fn main() {
 }
 CL
 expect "regex repeat counts" "$("$clack" run "$tmp/regex.cl" 2>&1 | tail -1)" "10010110111110"
+cat > "$tmp/ranges.cl" <<'CL'
+fn main() {
+    let mut class = "[".to_string();
+    for i in 0..2000 { class.push_str("\\w"); }
+    class.push_str("]");
+    println!("{}", std::regex::is_match(format!("({}{{100}}){{99}}", class), "a"));
+}
+CL
+"$clack" build -o "$tmp/ranges" "$tmp/ranges.cl" >/dev/null 2>&1
+expect "a repeated class cannot exhaust memory" "$( (ulimit -v 1000000 2>/dev/null || true; "$tmp/ranges") 2>&1 | tail -1)" false
 exit "$bad"

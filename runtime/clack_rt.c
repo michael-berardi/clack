@@ -2980,6 +2980,7 @@ double clack_math_clamp(double x, double lo, double hi) { return x < lo ? lo : x
 #define RX_DEPTH_LIMIT 128u
 #define RX_REPEAT_LIMIT 1000u
 #define RX_STATE_LIMIT 200000u
+#define RX_RANGE_LIMIT 800000u /* a repeated class holds its ranges once per copy */
 
 typedef enum { RX_JUMP, RX_SPLIT, RX_BEGIN, RX_END, RX_CLASS, RX_ANY, RX_ACCEPT } RxOp;
 typedef struct { uint32_t lo, hi; } RxRange;
@@ -3021,7 +3022,7 @@ static RxState *rx_at(RxCompiler *c, size_t i) { return &((RxState *)c->states.d
 
 static void rx_range(RxCompiler *c, uint32_t lo, uint32_t hi) {
     RxRange range = {lo, hi};
-    if (hi < lo) c->error = true;
+    if (hi < lo || c->ranges.len >= RX_RANGE_LIMIT) { c->error = true; return; }
     clack_vec_push_raw(&c->ranges, &range);
 }
 

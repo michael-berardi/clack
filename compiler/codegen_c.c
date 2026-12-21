@@ -443,10 +443,16 @@ static Item *function(CG *g,Text n) {
         it=g->p->all_fns[i];
         if (eq(last(it->name),last(n)) && !owner_of(g,it)) return it;
     }
-    return NULL;
+    return find(g->p->all_extern_fns,g->p->extern_fn_count,last(n));
+}
+/* A function as its author would write it, for test and benchmark reports. */
+static Text shown_name(CG *g,Item *fn) {
+    if (!fn->source_name || eq(fn->name,fn->source_name)) return fn->name;
+    return fn->module?fmt(g,"%s::%s",fn->module,fn->source_name):fn->source_name;
 }
 static Text symbol(CG *g,Item *fn,Text owner) {
     Text n=last(fn->name);
+    if (fn->is_no_mangle && fn->c_name) return ident(g,fn->c_name);
     if (fn->is_no_mangle || (fn->is_extern_c && !fn->body) || find(g->p->all_extern_fns,g->p->extern_fn_count,fn->name)==fn) return ident(g,n);
     if (owner) {
         Text prefix=fmt(g,"%s__",ident(g,owner));
@@ -629,7 +635,15 @@ static Value unwrapped(CG *g,Value x,Expr *e,bool err) {
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
     if (t[0]=='&') {
-        if (*x.type=='&') return x;
+        if (*x.type=='&') {  /* `&&T` is a pointer to a pointer: match the depth, never pass one for the other */
+            size_t have=strspn(x.type,"&"),need=strspn(t,"&");
+            for (;have>need;have--) x=val(x.type+1,fmt(g,"(*(%s))",x.code));
+            for (;have<need;have++) {  /* a named reference is lent in place, so the callee can point it elsewhere */
+                if (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX)) x=copy(g,x);
+                x=val(fmt(g,"&%s",x.type),fmt(g,"&(%s)",x.code)); e=NULL;
+            }
+            return x;
+        }
         if (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && e->kind!=EXPR_UNARY)) x=copy(g,x);
         return val(t,fmt(g,"&(%s)",x.code));
     }
@@ -1119,7 +1133,11 @@ static Value named(CG *g,Expr *e,Text want) {
         Value x=lookup(g->vars,n);
         if (x.code) return x;
         Item *c=find(g->p->all_consts,g->p->const_count,n);
-        if (c && c->init_expr) return expr(g,c->init_expr,c->value_type?type(g,c->value_type):want);
+        if (c && c->init_expr) {  /* a constant is worked out where it was written: no variable here can stand in for its names */
+            Binding *here=g->vars; g->vars=NULL;
+            x=expr(g,c->init_expr,c->value_type?type(g,c->value_type):want); g->vars=here;
+            return x;
+        }
         if (integer(owner) && (eq(n,"MAX") || eq(n,"MIN"))) {
             int bits=(int)strtol(owner+1,NULL,10);
             return val(owner,uns(owner) && eq(n,"MIN")?"0":fmt(g,"%sINT%d_%s",uns(owner)?"U":"",bits?bits:64,n));
@@ -2137,7 +2155,7 @@ static void test_runner(CG *g) {
     line(g,"static const char *const names[] = {"); g->indent++;
     for (int i=0;i<g->p->fn_count;i++) {
         Item *fn=g->p->all_fns[i];
-        if (fn->is_test || attr(fn,"test")) line(g,"%s,",quote(g,fn->name));
+        if (fn->is_test || attr(fn,"test")) line(g,"%s,",quote(g,shown_name(g,fn)));
     }
     line(g,"NULL"); g->indent--; line(g,"};");
     sb_push_str(g->out,
@@ -2190,7 +2208,7 @@ static void bench_runner(CG *g) {
         line(g,"while (j && samples[j - 1] > ns) { samples[j] = samples[j - 1]; --j; }");
         line(g,"samples[j] = ns;"); g->indent--; line(g,"}");
         line(g,"uint64_t median = samples[14] + (samples[15] - samples[14]) / 2;");
-        line(g,"printf(\"%%s: median %%llu ns, p95 %%llu ns\\n\", %s, (unsigned long long)median, (unsigned long long)samples[28]);",quote(g,fn->name));
+        line(g,"printf(\"%%s: median %%llu ns, p95 %%llu ns\\n\", %s, (unsigned long long)median, (unsigned long long)samples[28]);",quote(g,shown_name(g,fn)));
         g->indent--; line(g,"}");
     }
     line(g,"return 0;");

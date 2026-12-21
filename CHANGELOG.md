@@ -3,13 +3,19 @@
 ## v0.5.2 (2026-12-21)
 
 ### Soundness
-- A `&mut` reference can no longer be lent twice at once through reborrows: `f(&mut *x, &mut *x)`, `f(&mut *x, &*x)` and using `x` while a reborrow of it is held are now rejected (`CL4004`). Earlier versions accepted them.
+- A `&mut` reference can no longer be lent twice at once. This holds however it was reached: `&mut *x`, a field or element behind a reference, a reference kept in a struct, array, `Vec` or `Option`, a `match` binding or a `for` variable. What it came from can no longer be moved or changed while it is lent, and a wrapper around a reference to a local can no longer be returned. All of these are `CL4004`, `CL4003` or `CL4005`; earlier versions accepted many of them.
+- Whether a method consumes, borrows or changes its receiver is decided by the receiver's own type. Two types with a method of the same name could be confused before.
 - `std::` paths always name the standard library. A user function with the same last name (`parse`, `run`, ...) was picked instead by the type checker and by contract checking.
+- `crate::`, `super::` and `self::` paths, nested modules and `use` name exactly one item. Before, only the last part of a module path was looked at, so a call, and the contract checked for it, could belong to another module's function.
 
 ### Language
-- Modules may reuse a function name; `alpha::who()` and `beta::who()` are now distinct, including as `std::thread::spawn` entry points. An unqualified name that fits several modules is refused as ambiguous (`CL3002`). Before, such programs failed in the C compiler.
-- Passing a `&mut T` variable to a function lends it for the call instead of consuming it, so `&mut *x` is no longer needed at every call.
-- `std::regex` supports `{n}`, `{n,}` and `{n,m}`. These patterns used to match nothing, silently.
+- Modules may reuse a function or constant name; `alpha::who()` and `beta::who()` are now distinct, including as `std::thread::spawn` entry points. An unqualified name that fits several modules is refused as ambiguous (`CL3002`), and so are two types with one name. Before, such programs failed in the C compiler or used the first constant found.
+- A name inside a constant's initializer always means what it means where the constant is written, never a local variable where it is used.
+- Passing a `&mut T` variable lends it instead of consuming it when the function or method only uses it (no reference in its result or behind its other parameters). Elsewhere it is still given away; write `&mut *x` to keep it.
+- `std::regex` supports `{n}`, `{n,}` and `{n,m}`. These patterns used to match nothing, silently. Patterns that would expand past a fixed size are refused, so they cannot exhaust memory.
+
+### Build
+- The cache key includes the C toolchain's environment (`MACOSX_DEPLOYMENT_TARGET`, `SDKROOT`, `CPATH`, `AR` and the like), so a binary built for one macOS version is never answered with one cached for another.
 
 ## v0.5.1 (2026-12-21)
 

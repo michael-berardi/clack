@@ -421,9 +421,10 @@ struct Item {
     bool is_pub;
     Attr *attrs;
     int attr_count;
-    char *name;             /* unique among functions once sema has collected them */
-    char *source_name;      /* functions: the name as written */
-    char *module;           /* functions: the module they are in; NULL for the root */
+    char *name;             /* unique among functions and constants once sema has collected them */
+    char *source_name;      /* the name as written */
+    char *module;           /* the path of the module it is in; NULL for the root */
+    char *c_name;           /* functions: the C symbol of a #[no_mangle] one */
     bool is_method;
     char **generics;
     int generic_count;
@@ -502,6 +503,8 @@ typedef struct SemaProgram {
     int enum_count;
     Item **all_consts;
     int const_count;
+    Item **all_uses;
+    int use_count;
     Item **all_extern_fns;
     int extern_fn_count;
     Item **all_impls;
@@ -545,6 +548,7 @@ typedef struct MirLocal {
     bool is_linear;
     bool is_copy;
     bool is_param;
+    signed char refs;       /* its value, or what it refers to, can hold references: 1 yes, -1 no, 0 not known */
     Span span;
 } MirLocal;
 

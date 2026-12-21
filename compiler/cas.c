@@ -543,15 +543,20 @@ static bool publish_runtime(const char *root, const char *name, const char *stem
 }
 
 /* The C compiler and linker read these on their own, so they are inputs like any flag: a binary built for macOS 13
- * must never be answered with one cached for macOS 27. Unset variables leave the key as it was. */
+ * must never be answered with one cached for macOS 27. One that is set but empty is not the same as one that is unset: an empty
+ * CPATH searches the current directory. */
 void clack_cc_env_key(StrBuf *b) {
     static const char *const names[] = {
         "MACOSX_DEPLOYMENT_TARGET", "SDKROOT", "DEVELOPER_DIR", "CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH",
-        "COMPILER_PATH", "GCC_EXEC_PREFIX", "CCC_OVERRIDE_OPTIONS", "CL", "_CL_", "LINK", "_LINK_", "INCLUDE", "LIB",
+        "OBJC_INCLUDE_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX", "CCC_OVERRIDE_OPTIONS", "AR",
+        "CL", "_CL_", "LINK", "_LINK_", "INCLUDE", "LIB",
     };
+    int set = 0;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) set += getenv(names[i]) != NULL;
+    sb_printf(b, "env%d:", set);
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         const char *value = getenv(names[i]);
-        if (value && *value) { key_field(b, names[i]); key_field(b, value); }
+        if (value) { key_field(b, names[i]); key_field(b, value); }
     }
 }
 

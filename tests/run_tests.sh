@@ -156,8 +156,9 @@ fi
 # 6b. The C toolchain's own environment is part of the cache key: a changed value is never answered from the cache.
 cache_line() { "$CLACK" build -v -o "$TMP/env_bin" "$TMP/cache_a.cl" 2>&1 | grep -o 'cache \(hit\|miss\) [0-9a-f]*'; }
 env_plain="$(cache_line)"
-env_changed="$(LIBRARY_PATH="$TMP/no-such-lib" cache_line)"
-env_again="$(LIBRARY_PATH="$TMP/no-such-lib" cache_line)"
+env_new="$TMP/no-such-lib-$$-$RANDOM" # a value no earlier run can have cached
+env_changed="$(LIBRARY_PATH="$env_new" cache_line)"
+env_again="$(LIBRARY_PATH="$env_new" cache_line)"
 env_ok=1
 case "$env_plain" in "cache hit "?*) ;; *) env_ok=0 ;; esac
 case "$env_changed" in "cache miss "?*) ;; *) env_ok=0 ;; esac
