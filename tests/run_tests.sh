@@ -571,5 +571,485 @@ else
   fail "v04/clack-extension-and-shebang"
 fi
 
+# 17. Clack v0.4.2: concurrent timed run_batch (no setpgid EPERM race) & std::fs::append_str
+cat << 'CL' > "$TMP/v042_regressions.cl"
+fn main() {
+    // 1. Concurrent timed batch stress: 64 parallel timed commands must all exit 0 with zero EPERM
+    let mut cmds = String::from("[");
+    let mut i: i64 = 0;
+    while i < 64 {
+        if i > 0 { cmds.push_str(","); }
+        cmds.push_str("{\"cmd\":\"echo ok\",\"timeout_ms\":5000}");
+        i = i + 1;
+    }
+    cmds.push_str("]");
+    let out = std::process::run_batch(cmds, 8);
+    let arr = std::json::parse(out).unwrap();
+    assert_eq!(arr.len(), 64);
+    let mut k: usize = 0;
+    while k < arr.len() {
+        let item = arr.at(k);
+        assert!(item.get("ok").as_bool());
+        assert_eq!(item.get("exit_code").as_i64(), 0);
+        k = k + 1;
+    }
+
+    // 2. O(1) std::fs::append_str
+    let args = std::env::args();
+    let f = args[1].clone();
+    assert!(std::fs::append_str(f.clone(), "line1\n").is_ok());
+    assert!(std::fs::append_str(f.clone(), "line2\n").is_ok());
+    assert_eq!(std::fs::read_to_string(f).unwrap(), "line1\nline2\n");
+    println!("v042_regressions=ok");
+}
+CL
+if "$CLACK" run "$TMP/v042_regressions.cl" -- "$TMP/append_test.txt" | grep -q "v042_regressions=ok"; then
+  pass "v042/concurrent-timed-batch-no-eperm + fs::append_str"
+else
+  fail "v042/concurrent-timed-batch-no-eperm + fs::append_str"
+fi
+
+
+# 18. Clack v0.5.0: Soundness holes (Astra + Fable 5.2 audit regressions)
+cat << 'CL' > "$TMP/v050_hole1_shadow.clack"
+const LIMIT: i64 = 100;
+fn main() {
+    let arr: [i64; 10] = [0; 10];
+    {
+        let LIMIT: i64 = 3;
+        assert_eq!(arr[LIMIT], 0);
+    }
+    // Outside inner block, LIMIT refers to const 100 — MUST NOT elide bounds check!
+    let _x = arr[LIMIT];
+}
+CL
+if "$CLACK" build -o "$TMP/v050_hole1_bin" "$TMP/v050_hole1_shadow.clack" 2>/dev/null \
+   && ! "$TMP/v050_hole1_bin" 2>/dev/null; then
+  pass "v050/soundness-hole1-stale-local-shadow-traps"
+else
+  fail "v050/soundness-hole1-stale-local-shadow-traps"
+fi
+
+cat << 'CL' > "$TMP/v050_hole2_slice_to_arr.clack"
+fn take_slice(s: &[i64]) -> i64 {
+    let a: [i64; 100] = s;
+    a[99]
+}
+fn main() {}
+CL
+expect_diag "v050/soundness-hole2-reject-slice-to-fixed-array (CL3003)" CL3003 "$CLACK" check --json "$TMP/v050_hole2_slice_to_arr.clack"
+
+cat << 'CL' > "$TMP/v050_hole3_resize_arr.clack"
+fn main() {
+    let mut a: [i64; 2] = [1, 2];
+    a.pop();
+}
+CL
+expect_diag "v050/soundness-hole3-reject-resize-fixed-array (CL3003)" CL3003 "$CLACK" check --json "$TMP/v050_hole3_resize_arr.clack"
+
+cat << 'CL' > "$TMP/v050_hole4_short_circuit.clack"
+fn bump(x: &mut i64) -> bool {
+    *x = 99;
+    true
+}
+fn main() {
+    let a: [i64; 4] = [1, 2, 3, 4];
+    let mut i: i64 = 0;
+    if i < 4 && bump(&mut i) {
+        let _v = a[i];
+    }
+}
+CL
+if "$CLACK" build -o "$TMP/v050_hole4_bin" "$TMP/v050_hole4_short_circuit.clack" 2>/dev/null \
+   && ! "$TMP/v050_hole4_bin" 2>/dev/null; then
+  pass "v050/soundness-hole4-short-circuit-side-effect-traps"
+else
+  fail "v050/soundness-hole4-short-circuit-side-effect-traps"
+fi
+
+cat << 'CL' > "$TMP/v050_hole5_eval_order.clack"
+fn bump_ret(x: &mut i64) -> i64 {
+    *x = 2;
+    42
+}
+fn main() {
+    let mut a: Vec<i64> = vec![10, 20, 30];
+    let mut i: i64 = 0;
+    // LHS index (0) evaluated before RHS (mutates i to 2, returns 42)
+    a[i] = bump_ret(&mut i);
+    assert_eq!(a[0], 42);
+    assert_eq!(a[2], 30);
+    // Repeated array evaluates initializer once
+    let mut c: i64 = 0;
+    let r = [bump_ret(&mut c); 3];
+    assert_eq!(c, 2);
+    assert_eq!(r.len(), 3);
+    assert_eq!(r[2], 42);
+    println!("hole5=ok");
+}
+CL
+if "$CLACK" run "$TMP/v050_hole5_eval_order.clack" | grep -q "hole5=ok"; then
+  pass "v050/soundness-hole5-eval-order-and-repeat-once"
+else
+  fail "v050/soundness-hole5-eval-order-and-repeat-once"
+fi
+
+cat << 'CL' > "$TMP/v050_hole6_mixed_sign.clack"
+fn bad_cmp(x: i32, u: u32) -> bool {
+    x >= u + 0
+}
+fn main() {}
+CL
+expect_diag "v050/soundness-hole6-reject-mixed-sign-cmp (CL3003)" CL3003 "$CLACK" check --json "$TMP/v050_hole6_mixed_sign.clack"
+
+cat << 'CL' > "$TMP/v050_hole9_unwrap_total.clack"
+#[total]
+fn bad(x: Option<i64>) -> i64 {
+    x.unwrap()
+}
+fn main() {}
+CL
+expect_diag "v050/soundness-hole9-reject-unwrap-in-total (CL3101)" CL3101 "$CLACK" check --json "$TMP/v050_hole9_unwrap_total.clack"
+
+cat << 'CL' > "$TMP/v050_forbid_unsafe.clack"
+#![forbid(unsafe_code)]
+fn main() {
+    unsafe {
+        let _x = 1;
+    }
+}
+CL
+expect_diag "v050/line1-inner-attr-forbid-unsafe (CL3105)" CL3105 "$CLACK" check --json "$TMP/v050_forbid_unsafe.clack"
+
+python3 -c 'open("'"$TMP"'/v050_bidi.clack","w",encoding="utf-8").write("fn main() { // \u202e evil\n}\n")'
+expect_diag "v050/reject-trojan-source-bidi-unicode (CL1002)" CL1002 "$CLACK" check --json "$TMP/v050_bidi.clack"
+
+cat << 'CL' > "$TMP/v050_struct_ord.clack"
+struct Pt { x: i64 }
+fn main() {
+    let a = Pt { x: 1 };
+    let b = Pt { x: 2 };
+    let _c = a < b;
+}
+CL
+expect_diag "v050/reject-aggregate-ordering-cmp (CL3003)" CL3003 "$CLACK" check --json "$TMP/v050_struct_ord.clack"
+
+# Honest assurance level: runtime_checked > 0 must NOT report contract-verified
+cat << 'CL' > "$TMP/v050_honest_assurance.clack"
+fn add_unchecked(a: i64, b: i64) -> i64
+    ensures { result == a + b }
+{
+    a + b
+}
+fn main() { println!("{}", add_unchecked(1, 2)); }
+CL
+if "$CLACK" verify --json --emit-evidence "$TMP/v050_honest.ev.json" "$TMP/v050_honest_assurance.clack" > "$TMP/v050_verify.json" \
+   && grep -q '"assurance_level":"checked"' "$TMP/v050_honest.ev.json" \
+   && grep -q '"assurance_level":"checked"' "$TMP/v050_verify.json"; then
+  pass "v050/honest-assurance-level-and-verify-json-summary"
+else
+  fail "v050/honest-assurance-level-and-verify-json-summary"
+fi
+
+# 19. Clack v0.5.0: ML formats (f16/bf16/fp8), SIMD kernels, math, FTZ/DAZ, mmap, O(1) SipHash Map, Atomics, SHM, embedded NUL, JSON array_set
+cat << 'CL' > "$TMP/v050_ml_and_systems.clack"
+fn main() {
+    // 1. Subnormal float literals & f32 suffix preservation
+    let sub32: f32 = 1.0e-40f32;
+    let sub64: f64 = 1.0e-320;
+    assert!(std::math::isfinite(sub32));
+    assert!(std::math::isfinite(sub64));
+
+    // 2. Expanded typed std::math (exp, log, tanh, erf, erfc, fma)
+    let e1: f64 = std::math::exp(0.0);
+    assert!(std::math::abs(e1 - 1.0) < 1.0e-12);
+    let g0: f64 = std::math::erf(0.0);
+    assert!(std::math::abs(g0) < 1.0e-12);
+    let fma_v: f64 = std::math::fma(2.0, 3.0, 4.0);
+    assert!(std::math::abs(fma_v - 10.0) < 1.0e-12);
+    let t0: f32 = std::math::tanh(0.0f32);
+    assert!(std::math::abs(t0) < 1.0e-6f32);
+
+    // 3. Hardware FTZ/DAZ denormal control
+    let prev_ftz = std::float::get_flush_denormals();
+    assert!(std::float::set_flush_denormals(true));
+    assert!(std::float::get_flush_denormals());
+    assert!(std::float::set_flush_denormals(prev_ftz));
+
+    // 4. Sub-32-bit ML formats: f16, bf16, fp8_e4m3, fp8_e5m2
+    let h = std::ml::f32_to_f16(1.5f32);
+    assert!(std::math::abs(std::ml::f16_to_f32(h) - 1.5f32) < 1.0e-4f32);
+    let b = std::ml::f32_to_bf16(-3.25f32);
+    assert!(std::math::abs(std::ml::bf16_to_f32(b) + 3.25f32) < 1.0e-3f32);
+    let e4 = std::ml::f32_to_fp8_e4m3(6.0f32);
+    assert!(std::math::abs(std::ml::fp8_e4m3_to_f32(e4) - 6.0f32) < 0.25f32);
+    let e5 = std::ml::f32_to_fp8_e5m2(8.0f32);
+    assert!(std::math::abs(std::ml::fp8_e5m2_to_f32(e5) - 8.0f32) < 0.5f32);
+
+    // 5. SIMD quantized & FP32 ML kernels
+    let va: Vec<f32> = vec![1.0f32, 2.0f32, 3.0f32, 4.0f32];
+    let vb: Vec<f32> = vec![5.0f32, 6.0f32, 7.0f32, 8.0f32];
+    let d32 = std::ml::dot_f32(va.clone(), vb.clone());
+    assert!(std::math::abs(d32 - 70.0f32) < 1.0e-4f32);
+
+    let qi: Vec<i8> = vec![2i8, -3i8, 4i8, 5i8];
+    let qj: Vec<i8> = vec![1i8, 2i8, -1i8, 3i8];
+    assert_eq!(std::ml::dot_i8(qi.clone(), qj), 7);
+    let q8d = std::ml::dot_q8_f32(qi.clone(), 0.5f32, va.clone());
+    assert!(std::math::abs(q8d - 14.0f32) < 1.0e-4f32);
+
+    let dq = std::ml::dequant_i8_f32(qi, 0.5f32, 0.0f32);
+    assert_eq!(dq.len(), 4);
+    assert!(std::math::abs(dq[0] - 1.0f32) < 1.0e-4f32);
+
+    let mm = std::ml::matmul_f32(vec![1.0f32, 2.0f32, 3.0f32, 4.0f32], vec![5.0f32, 6.0f32, 7.0f32, 8.0f32], 2, 2, 2);
+    assert!(std::math::abs(mm[0] - 19.0f32) < 1.0e-4f32);
+    assert!(std::math::abs(mm[3] - 50.0f32) < 1.0e-4f32);
+
+    let sm = std::ml::softmax_f32(vec![1.0f32, 2.0f32, 3.0f32]);
+    let sm_sum = sm[0] + sm[1] + sm[2];
+    assert!(std::math::abs(sm_sum - 1.0f32) < 1.0e-5f32);
+    let gl = std::ml::gelu_f32(vec![0.0f32, 1.0f32]);
+    assert!(std::math::abs(gl[0]) < 1.0e-5f32);
+    let sl = std::ml::silu_f32(vec![0.0f32, 1.0f32]);
+    assert!(std::math::abs(sl[0]) < 1.0e-5f32);
+
+    // 6. Zero-copy mmap weight loading
+    let args = std::env::args();
+    let wf = args[1].clone();
+    let mh = std::fs::mmap_open(wf);
+    assert!(mh > 0);
+    assert_eq!(std::fs::mmap_len(mh), 16);
+    assert!(std::fs::mmap_advise(mh, 1));
+    let mf = std::fs::mmap_read_f32(mh, 0, 4);
+    assert_eq!(mf.len(), 4);
+    assert!(std::math::abs(mf[0] - 1.0f32) < 1.0e-6f32);
+    assert!(std::math::abs(mf[3] - 4.0f32) < 1.0e-6f32);
+    std::fs::mmap_close(mh);
+
+    // 7. HashDoS-proof O(1) SipHash-2-4 ClackMap (2000 keys, order-preserving)
+    let mut mp: Map<String, i64> = Map::new();
+    let mut k: i64 = 0;
+    while k < 2000 {
+        mp.insert(format!("k{}", k), k * 3);
+        k = k + 1;
+    }
+    assert_eq!(mp.len(), 2000);
+    assert_eq!(mp.get("k1999").unwrap(), 5997);
+    assert!(mp.remove("k500"));
+    assert!(!mp.contains_key("k500"));
+    assert_eq!(mp.len(), 1999);
+
+    // 8. C11 Atomics + hardware parallelism + JSON array_set + embedded NUL string
+    assert!(std::thread::available_parallelism() >= 1);
+    let at = std::sync::atomic_new(10);
+    assert_eq!(std::sync::atomic_fetch_add(at, 5, 0), 10); // Relaxed
+    assert_eq!(std::sync::atomic_load(at, 4), 15);          // SeqCst
+    assert!(std::sync::atomic_cas(at, 15, 42, 3));          // AcqRel
+    assert_eq!(std::sync::atomic_load(at, 1), 42);          // Acquire
+    std::sync::atomic_drop(at);
+
+    let mut j = std::json::parse("[1, 2, 3]").unwrap();
+    j[1] = Json::str("replaced");
+    assert_eq!(j[1].as_str(), "replaced");
+
+    let nul_s = "a\0b";
+    assert_eq!(nul_s.len(), 3);
+    let nb = nul_s.as_bytes();
+    assert_eq!(nb.len(), 3);
+    assert_eq!(nb[1], 0u8);
+
+    // 9. Shared memory IPC
+    let shm_name = format!("/clk_{}", std::time::monotonic_ns() % 1000000);
+    let sh = std::ipc::shm_create(shm_name.clone(), 64);
+    assert!(sh > 0);
+    assert!(std::ipc::shm_write(sh, 0, vec![7u8, 8u8, 9u8, 10u8]));
+    let sh2 = std::ipc::shm_open(shm_name.clone());
+    assert!(sh2 > 0);
+    let got = std::ipc::shm_read(sh2, 0, 4);
+    assert_eq!(got.len(), 4);
+    assert_eq!(got[3], 10u8);
+    std::ipc::shm_close(sh2);
+    std::ipc::shm_close(sh);
+    assert!(std::ipc::shm_unlink(shm_name));
+
+    println!("v050_ml_and_systems=ok");
+}
+CL
+python3 -c 'import struct; open("'"$TMP"'/weights.bin","wb").write(struct.pack("<4f", 1.0, 2.0, 3.0, 4.0))'
+if "$CLACK" run "$TMP/v050_ml_and_systems.clack" -- "$TMP/weights.bin" | grep -q "v050_ml_and_systems=ok"; then
+  pass "v050/ml-formats-simd-math-ftz-mmap-siphash-atomics-shm"
+else
+  fail "v050/ml-formats-simd-math-ftz-mmap-siphash-atomics-shm"
+fi
+
+# 20. Clack v0.5.0: Verified cdylib loaded directly from Python ctypes (with full contract-verified evidence!)
+cat << 'CL' > "$TMP/pyext.clack"
+#[no_mangle]
+#[total]
+pub extern "C" fn clack_clamp(x: i64, lo: i64, hi: i64) -> i64
+    requires { lo <= hi }
+    ensures { result >= lo && result <= hi }
+{
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+CL
+CDYLIB_EXT="so"
+case "$(uname -s)" in Darwin) CDYLIB_EXT="dylib" ;; esac
+if "$CLACK" build --release --strict --crate-type cdylib -o "$TMP/libpyext.$CDYLIB_EXT" --emit-evidence "$TMP/pyext.ev.json" "$TMP/pyext.clack" \
+   && grep -q '"assurance_level":"contract-verified"' "$TMP/pyext.ev.json" \
+   && python3 -c "import ctypes; lib = ctypes.CDLL('$TMP/libpyext.$CDYLIB_EXT'); lib.clack_clamp.argtypes=[ctypes.c_int64]*3; lib.clack_clamp.restype=ctypes.c_int64; assert lib.clack_clamp(99, 0, 10) == 10 and lib.clack_clamp(-5, 0, 10) == 0 and lib.clack_clamp(4, 0, 10) == 4"; then
+  pass "v050/verified-cdylib-python-ctypes-interop"
+else
+  fail "v050/verified-cdylib-python-ctypes-interop"
+fi
+
+
+cat << 'CL' > "$TMP/v050_hole7_method_loan.clack"
+struct Buf { v: i64 }
+impl Buf {
+    fn me(&self) -> &Buf { self }
+}
+fn bad() -> &Buf {
+    let b = Buf { v: 7 };
+    b.me()
+}
+fn main() {}
+CL
+expect_diag "v050/soundness-hole7-method-receiver-loan-escapes (CL4005)" CL4005 "$CLACK" check --json "$TMP/v050_hole7_method_loan.clack"
+
+cat << 'CL' > "$TMP/v050_hole8_linear_join.clack"
+#[linear]
+struct Tok { id: i64 }
+fn eat(t: Tok) {}
+fn partial(c: bool) {
+    let t = Tok { id: 1 };
+    if c { eat(t); }
+}
+fn main() {}
+CL
+expect_diag "v050/soundness-hole8-linear-partial-consume (CL4001)" CL4001 "$CLACK" check --json "$TMP/v050_hole8_linear_join.clack"
+
+if "$CLACK" build --release --strip -o "$TMP/v050_stripped" examples/hello \
+   && "$TMP/v050_stripped" | grep -q "Hello"; then
+  pass "v050/release-strip-binary"
+else
+  fail "v050/release-strip-binary"
+fi
+
+
+# 21. Post-patch review regressions (Fable 5.2 + GPT-6.3 Astra findings)
+cat << 'CL' > "$TMP/v050_r1_stale_bounds.clack"
+fn main() {
+    let mut v: Vec<i64> = vec![0; 100];
+    v[50] = { v = vec![1, 2]; 7 };
+}
+CL
+if "$CLACK" build -o "$TMP/v050_r1_bin" "$TMP/v050_r1_stale_bounds.clack" 2>/dev/null \
+   && ! "$TMP/v050_r1_bin" 2>/dev/null; then
+  pass "v050/review-r1-indexed-store-rechecks-bounds-after-rhs"
+else
+  fail "v050/review-r1-indexed-store-rechecks-bounds-after-rhs"
+fi
+
+cat << 'CL' > "$TMP/v050_r2_range_bound.clack"
+fn main() {
+    let mut n: i64 = 2;
+    for i in 0..n {
+        let _x = 4 / n;
+        n = 0;
+    }
+}
+CL
+if "$CLACK" build -o "$TMP/v050_r2_bin" "$TMP/v050_r2_range_bound.clack" 2>/dev/null \
+   && ! "$TMP/v050_r2_bin" 2>/dev/null; then
+  pass "v050/review-r2-range-for-snapshots-bound-no-div0-elision"
+else
+  fail "v050/review-r2-range-for-snapshots-bound-no-div0-elision"
+fi
+
+cat << 'CL' > "$TMP/v050_r3_loop_var_shadow.clack"
+const LIMIT: i64 = 100;
+fn main() {
+    let a: [i64; 10] = [0; 10];
+    for LIMIT in 5..5 { }
+    let mut i: i64 = 0;
+    while i < LIMIT {
+        let _v = a[i];
+        i = i + 1;
+    }
+}
+CL
+if "$CLACK" build -o "$TMP/v050_r3_bin" "$TMP/v050_r3_loop_var_shadow.clack" 2>/dev/null \
+   && ! "$TMP/v050_r3_bin" 2>/dev/null; then
+  pass "v050/review-r3-for-loop-var-dropped-at-exit"
+else
+  fail "v050/review-r3-for-loop-var-dropped-at-exit"
+fi
+
+cat << 'CL' > "$TMP/v050_r4_clone_no_loan.clack"
+fn main() {
+    let mut v: Vec<i64> = vec![1, 2, 3];
+    let w = v.clone();
+    v.push(4);
+    assert_eq!(w.len(), 3);
+    assert_eq!(v.len(), 4);
+    let mut c: i64 = 0;
+    let rep = vec![{ c = c + 1; 9 }; 3];
+    assert_eq!(c, 1);
+    assert_eq!(rep.len(), 3);
+    println!("r4_ok");
+}
+CL
+if "$CLACK" run "$TMP/v050_r4_clone_no_loan.clack" | grep -q "r4_ok"; then
+  pass "v050/review-r4-clone-no-spurious-loan + vec-repeat-once"
+else
+  fail "v050/review-r4-clone-no-spurious-loan + vec-repeat-once"
+fi
+
+cat << 'CL' > "$TMP/v050_r5_slice_clear.clack"
+fn bad(s: &mut [i64]) {
+    s.clear();
+}
+fn main() {}
+CL
+expect_diag "v050/review-r5-reject-slice-resize (CL3003)" CL3003 "$CLACK" check --json "$TMP/v050_r5_slice_clear.clack"
+
+cat << 'CL' > "$TMP/v050_r6_narrow_cmp.clack"
+fn bad(x: i32, y: i64) -> bool {
+    x >= y + 0
+}
+fn main() {}
+CL
+expect_diag "v050/review-r6-reject-same-sign-narrowing (CL3003)" CL3003 "$CLACK" check --json "$TMP/v050_r6_narrow_cmp.clack"
+
+cat << 'CL' > "$TMP/v050_r7_ml_elem_size.clack"
+fn main() {
+    let a: Vec<u8> = vec![1u8, 2u8, 3u8, 4u8];
+    let _b = std::ml::f32_to_bytes(a);
+}
+CL
+if "$CLACK" build -o "$TMP/v050_r7_bin" "$TMP/v050_r7_ml_elem_size.clack" 2>/dev/null \
+   && ! "$TMP/v050_r7_bin" 2>/dev/null; then
+  pass "v050/review-r7-ml-elem-size-mismatch-traps"
+else
+  fail "v050/review-r7-ml-elem-size-mismatch-traps"
+fi
+
+
+cat << 'CL' > "$TMP/v050_r8_proj_indexed_store.clack"
+struct P { x: i64 }
+fn main() {
+    let mut v: Vec<P> = vec![P { x: 0 }; 100];
+    v[50].x = { v = vec![P { x: 1 }]; 7 };
+}
+CL
+if "$CLACK" build -o "$TMP/v050_r8_bin" "$TMP/v050_r8_proj_indexed_store.clack" 2>/dev/null \
+   && ! "$TMP/v050_r8_bin" 2>/dev/null; then
+  pass "v050/review-r8-projected-indexed-store-rechecks-bounds"
+else
+  fail "v050/review-r8-projected-indexed-store-rechecks-bounds"
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

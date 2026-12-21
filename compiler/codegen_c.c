@@ -44,6 +44,10 @@ typedef struct {
     Def *defs;
     Binding *vars, *params, *old;
     Item *fn;
+    const MirFunc *cur_mir;
+    /* O(1) per-function proof index keyed by AST Expr* */
+    struct ProofEntry { const Expr *expr; MirOp op; TokenKind bin; Text type; bool ok, u32_div; } *proof_tab;
+    size_t proof_cap;
     Text owner, ret;
     int indent, serial, eq_depth;
     bool header, needs_rt, failed, has_return;
@@ -138,32 +142,76 @@ static void directive(CG *g, Span s) {
     if (g->opt->emit_line_directives && s.line)
         sb_printf(g->out,"#line %u %s\n",(unsigned)s.line,quote(g,file(g,s)));
 }
-static bool proved(CG *g, Expr *e, MirOp op, TokenKind bin, Text type, bool *u32_div) {
-    if (!g->mir || !e) return false;
-    bool found=false;
-    if (u32_div) *u32_div=true;
-    for (int i=0;i<g->mir->func_count;i++) {
-        MirFunc *f=&g->mir->funcs[i];
-        if (f->ast_item && f->ast_item!=g->fn) continue;
-        for (int b=0;b<f->block_count;b++) {
-            MirBlock *block=&f->blocks[b];
-            for (int j=0;j<block->inst_count;j++) {
-                MirInst *mi=&block->insts[j];
-                if (mi->op!=op) continue;
-                /* Require the exact AST node and source range. Multiple MIR
-                 * copies (e.g. on different edges) must all be discharged. */
-                if (mi->expr_ref==e) {
-                    if (op==MIR_BINOP && (mi->span.file_id!=e->span.file_id ||
-                        mi->span.start!=e->span.start || mi->span.end!=e->span.end ||
-                        mi->bin_op!=bin || mi->dst<0 || !eq(f->locals[mi->dst].type_name,type))) return false;
-                    if (u32_div) *u32_div &= mi->proved_u32_div;
-                    if (!mi->proved_safe) return false;
-                    found=true;
+static size_t proof_hash(const Expr *e, MirOp op) {
+    uintptr_t h = (uintptr_t)e ^ ((uintptr_t)op * 2654435761u);
+    h ^= h >> 16; h *= 0x45d9f3bu; h ^= h >> 16;
+    return (size_t)h;
+}
+static void index_proofs(CG *g, Item *fn) {
+    g->cur_mir = NULL;
+    g->proof_tab = NULL;
+    g->proof_cap = 0;
+    if (!g->mir || !fn) return;
+    const MirFunc *mf = NULL;
+    for (int i = 0; i < g->mir->func_count; i++) {
+        if (g->mir->funcs[i].ast_item == fn) { mf = &g->mir->funcs[i]; break; }
+    }
+    if (!mf) return;
+    g->cur_mir = mf;
+    size_t total = 0;
+    for (int b = 0; b < mf->block_count; b++) total += (size_t)mf->blocks[b].inst_count;
+    size_t cap = 32;
+    while (cap < total * 2 + 16) cap <<= 1;
+    struct ProofEntry *tab = arena_alloc(&g->mem, cap * sizeof(*tab));
+    memset(tab, 0, cap * sizeof(*tab));
+    size_t mask = cap - 1;
+    for (int b = 0; b < mf->block_count; b++) {
+        MirBlock *block = &mf->blocks[b];
+        for (int j = 0; j < block->inst_count; j++) {
+            MirInst *mi = &block->insts[j];
+            if (!mi->expr_ref) continue;
+            size_t pos = proof_hash(mi->expr_ref, mi->op) & mask;
+            while (tab[pos].expr && (tab[pos].expr != mi->expr_ref || tab[pos].op != mi->op))
+                pos = (pos + 1) & mask;
+            if (!tab[pos].expr) {
+                bool valid_bin = true;
+                Text tname = mi->dst >= 0 ? mf->locals[mi->dst].type_name : NULL;
+                if (mi->op == MIR_BINOP) {
+                    Expr *e = mi->expr_ref;
+                    valid_bin = mi->span.file_id == e->span.file_id &&
+                                mi->span.start == e->span.start && mi->span.end == e->span.end &&
+                                mi->dst >= 0;
                 }
+                tab[pos] = (struct ProofEntry){
+                    mi->expr_ref, mi->op, mi->bin_op, tname,
+                    valid_bin && mi->proved_safe, mi->proved_u32_div
+                };
+            } else {
+                Text tname = mi->dst >= 0 ? mf->locals[mi->dst].type_name : NULL;
+                if (mi->op == MIR_BINOP && (tab[pos].bin != mi->bin_op || !eq(tab[pos].type, tname)))
+                    tab[pos].ok = false;
+                tab[pos].ok &= mi->proved_safe;
+                tab[pos].u32_div &= mi->proved_u32_div;
             }
         }
     }
-    return found;
+    g->proof_tab = tab;
+    g->proof_cap = cap;
+}
+static bool proved(CG *g, Expr *e, MirOp op, TokenKind bin, Text type, bool *u32_div) {
+    if (!g->proof_tab || !e) return false;
+    size_t mask = g->proof_cap - 1;
+    size_t pos = proof_hash(e, op) & mask;
+    while (g->proof_tab[pos].expr) {
+        struct ProofEntry *pe = &g->proof_tab[pos];
+        if (pe->expr == e && pe->op == op) {
+            if (op == MIR_BINOP && (pe->bin != bin || !eq(pe->type, type))) return false;
+            if (u32_div) *u32_div = pe->u32_div;
+            return pe->ok;
+        }
+        pos = (pos + 1) & mask;
+    }
+    return false;
 }
 static bool safe(CG *g, Expr *e, MirOp op) {
     return proved(g,e,op,TOK_EOF,NULL,NULL);
@@ -758,7 +806,16 @@ static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
     }
     return adapt(g,r,t,e);
 }
-static Value index_expr(CG *g,Expr *e,Value *store);
+static bool has_index_in_place(Expr *e) {
+    while (e) {
+        if (e->kind==EXPR_INDEX) return true;
+        if (e->kind==EXPR_FIELD) e=e->lhs?e->lhs:e->callee;
+        else if (e->kind==EXPR_UNARY && e->op==TOK_STAR) e=e->rhs?e->rhs:e->lhs;
+        else break;
+    }
+    return false;
+}
+static Value index_expr(CG *g,Expr *e,Expr *store_rhs,TokenKind store_op);
 static Value assign(CG *g,Expr *e) {
     TokenKind op=TOK_EQ;
     switch (e->op) {
@@ -768,12 +825,25 @@ static Value assign(CG *g,Expr *e) {
     case TOK_PIPEEQ:op=TOK_PIPE;break; case TOK_CARETEQ:op=TOK_CARET;break;
     default:break;
     }
-    Value b=unit();
-    bool index=e->lhs->kind==EXPR_INDEX;
-    if (index) b=argument(g,e->rhs,NULL);
-    Value a=index?index_expr(g,e->lhs,&b):expr(g,e->lhs,NULL);
+    /* Direct single-level x[i] = rhs evaluates index before RHS and re-checks bounds after RHS.
+     * Any deeper projected store through an index (v[i].f = rhs, v[i][j] = rhs, m[k].f = rhs)
+     * evaluates RHS first so all container bounds checks & Map lookups see post-RHS storage. */
+    if (e->lhs->kind==EXPR_INDEX && !has_index_in_place(e->lhs->lhs))
+        return index_expr(g,e->lhs,e->rhs,op);
+    if (has_index_in_place(e->lhs)) {
+        Value rhs_pre=argument(g,e->rhs,NULL);
+        Value a=expr(g,e->lhs,NULL);
+        if (empty(a.type)) return unit();
+        Value b=adapt(g,rhs_pre,a.type,e);
+        if (op!=TOK_EQ) b=binary(g,e,op,a,b,false);
+        b=transfer(g,b);
+        drop(g,a);
+        line(g,"%s = %s;",a.code,b.code);
+        return unit();
+    }
+    Value a=expr(g,e->lhs,NULL);
     if (empty(a.type)) return unit();
-    b=empty(b.type)?eval(g,e->rhs,a.type):adapt(g,b,a.type,e);
+    Value b=eval(g,e->rhs,a.type);
     if (op!=TOK_EQ) b=binary(g,e,op,a,b,false);
     b=transfer(g,b);
     drop(g,a);
@@ -783,10 +853,11 @@ static Value assign(CG *g,Expr *e) {
 
 /* The table records the Clack signature and the calling convention for APIs
  * whose C ABI uses out-parameters. Adapter code stays at the call site. */
-typedef enum { DIRECT, READ_OUT, WRITE_OUT, ENV_OUT, PARSE_OUT, FLAG_OUT, BYTES, RUN, RUN_TIMEOUT, SPAWN, MATH, EXIT_PROC } Abi;
+typedef enum { DIRECT, READ_OUT, WRITE_OUT, ENV_OUT, PARSE_OUT, FLAG_OUT, BYTES, RUN, RUN_TIMEOUT, SPAWN, MATH, MATH_BOOL, EXIT_PROC } Abi;
 typedef struct { Text name, symbol, ret; Abi abi; } Builtin;
 #define RT(mod,fn,t) {#mod "::" #fn,"clack_" #mod "_" #fn,t,DIRECT}
 #define MATH_FN(fn) {"math::" #fn,#fn,"f64",MATH}
+#define MATH_PRED(fn) {"math::" #fn,#fn,"bool",MATH_BOOL}
 #define FS_WRITE(fn,rt) {"fs::" #fn,"clack_fs_" #rt,"Result<(),String>",WRITE_OUT}
 static const Builtin builtins[]={
     RT(io,read_stdin,"String"),RT(io,print,"()"),RT(io,println,"()"),RT(io,eprintln,"()"),
@@ -794,10 +865,13 @@ static const Builtin builtins[]={
     {"io::read_line","clack_io_read_line","Option<String>",ENV_OUT},
     {"fs::read_to_string","clack_fs_read_to_string","Result<String,String>",READ_OUT},
     {"fs::read_bytes","clack_fs_read_bytes","Result<Vec<u8>,String>",READ_OUT},
-    FS_WRITE(write,write_str),FS_WRITE(write_str,write_str),FS_WRITE(write_atomic,write_atomic),
+    FS_WRITE(write,write_str),FS_WRITE(write_str,write_str),FS_WRITE(write_atomic,write_atomic),FS_WRITE(append,append_str),FS_WRITE(append_str,append_str),
     FS_WRITE(create_dir_all,create_dir_all),FS_WRITE(remove_file,remove_file),FS_WRITE(remove_dir_all,remove_dir_all),
     FS_WRITE(copy,copy_file),FS_WRITE(rename,rename),
     RT(fs,exists,"bool"),RT(fs,is_file,"bool"),RT(fs,is_dir,"bool"),RT(fs,file_size,"i64"),RT(fs,canonicalize,"String"),
+    RT(fs,mmap_open,"i64"),RT(fs,mmap_len,"i64"),RT(fs,mmap_read_bytes,"Vec<u8>"),
+    RT(fs,mmap_read_f32,"Vec<f32>"),RT(fs,mmap_read_f16_as_f32,"Vec<f32>"),RT(fs,mmap_read_bf16_as_f32,"Vec<f32>"),
+    RT(fs,mmap_advise,"bool"),RT(fs,mmap_lock,"bool"),RT(fs,mmap_close,"()"),
     {"fs::read_dir","clack_fs_read_dir","Result<Vec<String>,String>",FLAG_OUT},
     RT(path,join,"String"),RT(path,parent,"String"),RT(path,file_name,"String"),RT(path,extension,"String"),RT(path,stem,"String"),
     RT(env,args,"Vec<String>"),RT(env,set_var,"()"),RT(env,current_dir,"String"),RT(env,home_dir,"String"),
@@ -820,12 +894,28 @@ static const Builtin builtins[]={
     RT(net,tcp_connect,"i64"),RT(net,tcp_listen,"i64"),RT(net,tcp_accept,"i64"),RT(net,unix_connect,"i64"),
     RT(net,unix_listen,"i64"),RT(net,read,"String"),RT(net,write,"i64"),RT(net,close,"()"),
     {"thread::spawn","clack_thread_spawn","i64",SPAWN},RT(thread,join,"i64"),
+    RT(thread,available_parallelism,"i64"),RT(thread,set_affinity,"bool"),
     {"sync::mutex_new","clack_mutex_new","i64",DIRECT},{"sync::mutex_lock","clack_mutex_lock","()",DIRECT},
     {"sync::mutex_unlock","clack_mutex_unlock","()",DIRECT},{"sync::mutex_drop","clack_mutex_drop","()",DIRECT},
     {"sync::channel_new","clack_chan_new","i64",DIRECT},{"sync::channel_send","clack_chan_send","bool",DIRECT},
     {"sync::channel_recv","clack_chan_recv","Option<String>",ENV_OUT},
     {"sync::channel_try_recv","clack_chan_try_recv","Option<String>",ENV_OUT},
     {"sync::channel_close","clack_chan_close","()",DIRECT},{"sync::channel_drop","clack_chan_drop","()",DIRECT},
+    {"sync::atomic_new","clack_atomic_new","i64",DIRECT},{"sync::atomic_load","clack_atomic_load","i64",DIRECT},
+    {"sync::atomic_store","clack_atomic_store","()",DIRECT},{"sync::atomic_fetch_add","clack_atomic_fetch_add","i64",DIRECT},
+    {"sync::atomic_cas","clack_atomic_cas","bool",DIRECT},{"sync::atomic_drop","clack_atomic_drop","()",DIRECT},
+    RT(ipc,shm_create,"i64"),RT(ipc,shm_open,"i64"),RT(ipc,shm_write,"bool"),
+    RT(ipc,shm_read,"Vec<u8>"),RT(ipc,shm_close,"()"),RT(ipc,shm_unlink,"bool"),
+    RT(float,set_flush_denormals,"bool"),RT(float,get_flush_denormals,"bool"),
+    RT(ml,f16_to_f32,"f32"),RT(ml,f32_to_f16,"u16"),
+    RT(ml,bf16_to_f32,"f32"),RT(ml,f32_to_bf16,"u16"),
+    RT(ml,fp8_e4m3_to_f32,"f32"),RT(ml,f32_to_fp8_e4m3,"u8"),
+    RT(ml,fp8_e5m2_to_f32,"f32"),RT(ml,f32_to_fp8_e5m2,"u8"),
+    RT(ml,dot_f32,"f32"),RT(ml,dot_f64,"f64"),RT(ml,dot_i8,"i64"),RT(ml,dot_q8_f32,"f32"),
+    RT(ml,dequant_i8_f32,"Vec<f32>"),RT(ml,dequant_q4_f32,"Vec<f32>"),
+    RT(ml,matmul_f32,"Vec<f32>"),RT(ml,softmax_f32,"Vec<f32>"),RT(ml,rmsnorm_f32,"Vec<f32>"),
+    RT(ml,gelu_f32,"Vec<f32>"),RT(ml,silu_f32,"Vec<f32>"),
+    RT(ml,bytes_to_f32,"Vec<f32>"),RT(ml,f32_to_bytes,"Vec<u8>"),
     {"json::parse","clack_json_parse","Result<Json,String>",PARSE_OUT},
     RT(json,stringify,"String"),RT(json,stringify_pretty,"String"),RT(json,stringify_canonical,"String"),
     {"crypto::sha256::hex","clack_sha256_hex","String",BYTES},
@@ -836,8 +926,12 @@ static const Builtin builtins[]={
     {"encoding::base64::encode","clack_base64_encode","String",BYTES},
     {"encoding::base64::decode","clack_base64_decode","Result<Vec<u8>,String>",FLAG_OUT},
     RT(time,unix_secs,"i64"),RT(time,unix_ms,"i64"),RT(time,monotonic_ns,"i64"),RT(time,sleep_ms,"()"),
-    MATH_FN(sin),MATH_FN(cos),MATH_FN(tan),MATH_FN(asin),MATH_FN(acos),MATH_FN(atan2),MATH_FN(sqrt),
-    MATH_FN(pow),MATH_FN(floor),MATH_FN(ceil),MATH_FN(round),MATH_FN(abs),MATH_FN(min),MATH_FN(max),MATH_FN(clamp),
+    MATH_FN(sin),MATH_FN(cos),MATH_FN(tan),MATH_FN(asin),MATH_FN(acos),MATH_FN(atan),MATH_FN(atan2),
+    MATH_FN(sinh),MATH_FN(cosh),MATH_FN(tanh),MATH_FN(exp),MATH_FN(exp2),MATH_FN(expm1),
+    MATH_FN(log),MATH_FN(log2),MATH_FN(log10),MATH_FN(log1p),MATH_FN(erf),MATH_FN(erfc),
+    MATH_FN(sqrt),MATH_FN(cbrt),MATH_FN(pow),MATH_FN(hypot),MATH_FN(fma),MATH_FN(copysign),
+    MATH_FN(floor),MATH_FN(ceil),MATH_FN(round),MATH_FN(trunc),MATH_FN(abs),MATH_FN(min),MATH_FN(max),MATH_FN(clamp),
+    MATH_PRED(isfinite),MATH_PRED(isnan),MATH_PRED(isinf),MATH_PRED(signbit),
     RT(regex,is_match,"bool"),RT(regex,replace_all,"String"),{"unicode::nfc","clack_str_nfc","String",DIRECT},
     {"Json::null","clack_json_null","Json",DIRECT},{"Json::bool","clack_json_bool","Json",DIRECT},
     {"Json::int","clack_json_int","Json",DIRECT},{"Json::float","clack_json_float","Json",DIRECT},
@@ -848,6 +942,7 @@ static const Builtin builtins[]={
 #undef RT
 #undef FS_WRITE
 #undef MATH_FN
+#undef MATH_PRED
 static const Builtin *builtin(Text n) {
     if (starts(n,"std::")) n+=5;
     for (const Builtin *b=builtins;b->name;b++) {
@@ -907,9 +1002,19 @@ static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
             if (eq(name,"clamp")) return tmp(g,x.type,fmt(g,"%s < %s ? %s : (%s > %s ? %s : %s)",x.code,y.code,y.code,x.code,z.code,z.code,x.code));
             return tmp(g,x.type,fmt(g,"%s %s %s ? %s : %s",x.code,eq(name,"min")?"<":">",y.code,x.code,y.code));
         }
+        bool is_f32 = eq(x.type, "f32");
         if (eq(name,"abs") || eq(name,"min") || eq(name,"max")) name=fmt(g,"f%s",name);
-        else if (eq(name,"clamp")) name="clack_math_clamp";
+        else if (eq(name,"clamp")) {
+            if (is_f32) return tmp(g,"f32",fmt(g,"(%s < %s ? %s : (%s > %s ? %s : %s))",x.code,y.code,y.code,x.code,z.code,z.code,x.code));
+            name="clack_math_clamp";
+        }
+        if (is_f32 && !eq(name,"clack_math_clamp")) {
+            name = fmt(g,"%sf",name);
+            t = "f32";
+        }
         break;
+    case MATH_BOOL:
+        return tmp(g,"bool",fmt(g,"(%s(%s) != 0)",name,args));
     case RUN:
         if (e->arg_count<2) args=join_arg(g,args,tmp(g,"Vec<String>","clack_vec_new(sizeof(ClackString))").code);
         if (e->arg_count<3) args=join_arg(g,args,tmp(g,"String","clack_str_new()").code);
@@ -1141,19 +1246,24 @@ static Value vector_literal(CG *g,Expr *e,Text want) {
     if (!known(et)) et=first?a.type:"i64";
     if (first && (!eq(et,a.type) || empty(et))) { error(g,e->span,"invalid vector element type"); return unit(); }
     t=fmt(g,"Vec<%s>",et);
-    Value v=tmp(g,t,fmt(g,"clack_vec_new(sizeof(%s))",storage(g,et)));
+    Value v=unit();
     if (repeat) {
         Expr *count=e->arg_count>1?e->args[1]:e->rhs;
         Value n=count?argument(g,count,"usize"):val("usize",literal(g,e->int_val,"usize"));
+        v=tmp(g,t,fmt(g,"clack_vec_with_cap(sizeof(%s), %s)",storage(g,et),n.code));
         Text i=fresh(g);
         line(g,"for (size_t %s = 0; %s < %s; ++%s) {",i,i,n.code,i); g->indent++;
         Value item=local(g,et,duplicate(g,et,a.code));
         line(g,"clack_vec_push_raw(&%s, &%s);",v.code,item.code);
         g->indent--; line(g,"}");
-    } else for (int i=0;i<e->arg_count;i++) {
+    } else {
+        v=tmp(g,t,e->arg_count?fmt(g,"clack_vec_with_cap(sizeof(%s), %d)",storage(g,et),e->arg_count):
+                  fmt(g,"clack_vec_new(sizeof(%s))",storage(g,et)));
+        for (int i=0;i<e->arg_count;i++) {
         if (i) a=argument(g,e->args[i],et);
         if (!eq(a.type,et)) { error(g,e->span,"vector element type mismatch"); break; }
         line(g,"clack_vec_push_raw(&%s, &%s);",v.code,transfer(g,a).code);
+        }
     }
     return v;
 }
@@ -1227,10 +1337,7 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
     if (eq(n,"is_empty")) return val("bool",fmt(g,"(%s.len == 0)",s));
     if (eq(n,"as_str")) return x;
     if (eq(n,"as_bytes") || eq(n,"bytes")) {
-        Value r=tmp(g,"Vec<u8>","clack_vec_new(sizeof(uint8_t))");
-        Text i=fresh(g);
-        line(g,"for (size_t %s = 0; %s < %s.len; ++%s) clack_vec_push_raw(&%s, &%s.data[%s]);",i,i,s,i,r.code,s,i);
-        return r;
+        return tmp(g,"Vec<u8>",fmt(g,"clack_str_to_bytes(%s)",s));
     }
     if (eq(n,"parse_i64") || eq(n,"parse_f64")) {
         Text t=n+6;
@@ -1519,23 +1626,20 @@ static Value field_expr(CG *g,Expr *e) {
     } else if (eq(n,"len")) ft="usize";
     return val(prefer(ft,"i64"),fmt(g,"%s.%s",x.code,cn));
 }
-static Value index_expr(CG *g,Expr *e,Value *store) {
+static Value index_expr(CG *g,Expr *e,Expr *store_rhs,TokenKind store_op) {
     Value x=deref(g,expr(g,e->lhs,NULL));
     if (result(x.type) || option(x.type)) x=unwrapped(g,x,e,false);
     Text s=x.code,t=x.type,et=string(t)?"u8":elem(g,t);
     if (eq(t,"Json")) {
         Value k=argument(g,e->rhs,NULL);
-        /* A getter only borrows its child. On assignment, replace the actual
-         * owning slot, never free and overwrite a detached pointer copy. */
-        if (store) {
-            Value item=transfer(g,adapt(g,*store,"Json",e));
+        if (store_rhs) {
+            Value rhs=argument(g,store_rhs,"Json");
+            Value item=transfer(g,adapt(g,rhs,"Json",e));
             if (string(k.type)) line(g,"clack_json_object_set(%s, %s, %s);",s,k.code,item.code);
             else {
                 line(g,"clack_assert_cond(%s && %s->kind == CLACK_JSON_ARRAY, \"expected Json array\", %s);",s,s,loc(g,e));
                 Value idx=local(g,"usize",fmt(g,"clack_bounds_check(%s, %s->u.arr.len, %s)",k.code,s,loc(g,e)));
-                Text slot=fmt(g,"%s->u.arr.items[%s]",s,idx.code);
-                drop(g,val("Json",slot));
-                line(g,"%s = %s;",slot,item.code);
+                line(g,"clack_json_array_set(%s, %s, %s);",s,idx.code,item.code);
             }
             return unit();
         }
@@ -1543,12 +1647,35 @@ static Value index_expr(CG *g,Expr *e,Value *store) {
     }
     if (generic(t,"Map")) {
         Value k=argument(g,e->rhs,"String");
+        if (store_rhs) {
+            Value b=eval(g,store_rhs,et);
+            Text p=fresh(g);
+            line(g,"%s *%s = clack_map_get_raw(&%s, %s);",storage(g,et),p,s,k.code);
+            line(g,"clack_assert_cond(%s != NULL, \"missing map key\", %s);",p,loc(g,e));
+            Value slot=val(et,fmt(g,"(*%s)",p));
+            if (store_op!=TOK_EQ) b=binary(g,e,store_op,slot,b,false);
+            b=transfer(g,b);
+            drop(g,slot);
+            line(g,"%s = %s;",slot.code,b.code);
+            return unit();
+        }
         Text p=fresh(g);
         line(g,"%s *%s = clack_map_get_raw(&%s, %s);",storage(g,et),p,s,k.code);
         line(g,"clack_assert_cond(%s != NULL, \"missing map key\", %s);",p,loc(g,e));
         return val(et,fmt(g,"(*%s)",p));
     }
     Value i=argument(g,e->rhs,"usize");
+    if (store_rhs) {
+        Value b=eval(g,store_rhs,et);
+        /* Always check bounds AFTER RHS against current container length so RHS resizing cannot OOB! */
+        line(g,"%s = clack_bounds_check(%s, %s.len, %s);",i.code,i.code,s,loc(g,e));
+        Value slot=val(et,fmt(g,"((%s *)%s.data)[%s]",storage(g,et),s,i.code));
+        if (store_op!=TOK_EQ) b=binary(g,e,store_op,slot,b,false);
+        b=transfer(g,b);
+        drop(g,slot);
+        line(g,"%s = %s;",slot.code,b.code);
+        return unit();
+    }
     if (!safe(g,e,MIR_INDEX)) line(g,"%s = clack_bounds_check(%s, %s.len, %s);",i.code,i.code,s,loc(g,e));
     return val(et,fmt(g,"((%s *)%s.data)[%s]",storage(g,et),s,i.code));
 }
@@ -1764,13 +1891,14 @@ static Value loop(CG *g,Expr *e) {
     } else {
         line(g,"for (;;) {"); g->indent++;
         g->loop_mark=g->drops;
+        assertion(g,e->invariant_expr,MIR_INVARIANT,"invariant");
         if (e->kind==EXPR_WHILE) {
             Value c=argument(g,e->cond?e->cond:e->lhs,"bool");
             leave(g,g->loop_mark);
             line(g,"if (!(%s)) break;",c.code);
         }
     }
-    assertion(g,e->invariant_expr,MIR_INVARIANT,"invariant");
+    if (e->kind==EXPR_FOR) assertion(g,e->invariant_expr,MIR_INVARIANT,"invariant");
     Expr *body=e->then_branch?e->then_branch:e->rhs?e->rhs:e->tail_expr;
     if (!body && (e->kind==EXPR_LOOP || e->for_iter || e->cond)) body=e->lhs;
     discard(g,block(g,body,"()"));
@@ -1847,16 +1975,19 @@ static Value expr(CG *g,Expr *e,Text want) {
     Text h=hint(g,e);
     switch (e->kind) {
     case EXPR_INT: case EXPR_CHAR: {
-        Text t=e->kind==EXPR_CHAR?"char":integer(want)?want:integer(h)?h:"i64";
+        Text t=e->kind==EXPR_CHAR?"char":(e->num_suffix && integer(e->num_suffix))?e->num_suffix:integer(want)?want:integer(h)?h:"i64";
         return val(t,literal(g,e->int_val,t));
     }
     case EXPR_FLOAT: {
-        Text t=eq(want,"f32") || eq(h,"f32")?"f32":"f64";
+        Text t=(e->num_suffix && eq(e->num_suffix,"f32")) || eq(want,"f32") || eq(h,"f32")?"f32":"f64";
         double v=e->float_val;
         return val(t,isnan(v)?"NAN":isinf(v)?(v<0?"(-INFINITY)":"INFINITY"):fmt(g,"%a%s",v,eq(t,"f32")?"f":""));
     }
     case EXPR_BOOL:return val("bool",e->bool_val?"true":"false");
-    case EXPR_STR:return tmp(g,"String",fmt(g,"clack_str_from_cstr(%s)",quote(g,e->str_val)));
+    case EXPR_STR:
+        if (e->str_len && memchr(e->str_val, 0, e->str_len))
+            return tmp(g,"String",fmt(g,"clack_str_from_len(%s, %zu)",quote_n(g,e->str_val,e->str_len),e->str_len));
+        return tmp(g,"String",fmt(g,"clack_str_from_cstr(%s)",quote(g,e->str_val)));
     case EXPR_IDENT:case EXPR_PATH:case EXPR_CALL:case EXPR_STRUCT_LIT:return named(g,e,want);
     case EXPR_MACRO_CALL:return macro_call(g,e,want);
     case EXPR_METHOD_CALL:return method_call(g,e,want);
@@ -1886,7 +2017,7 @@ static Value expr(CG *g,Expr *e,Text want) {
     case EXPR_ASSIGN:return assign(g,e);
     case EXPR_CAST:return adapt(g,expr(g,operand(e),NULL),type(g,e->cast_type),e);
     case EXPR_FIELD:return field_expr(g,e);
-    case EXPR_INDEX:return index_expr(g,e,NULL);
+    case EXPR_INDEX:return index_expr(g,e,NULL,TOK_EQ);
     case EXPR_ARRAY_LIT:case EXPR_ARRAY_REPEAT:return vector_literal(g,e,want);
     case EXPR_TUPLE: {
         if (!e->arg_count) return unit();
@@ -1927,13 +2058,15 @@ static Text signature(CG *g,Item *fn,Text owner) {
 static void emit_fn(CG *g,Item *fn,Text owner) {
     if (g->header && (!fn->is_pub || !fn->is_extern_c || !fn->is_no_mangle)) return;
     g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->has_return=false;
+    if (!g->header) index_proofs(g, fn);
     g->ret=ret_type(g,fn,owner);
     Text sig=signature(g,fn,owner);
-    sb_printf(&g->protos,"%s;\n",sig);
+    bool exported = fn->is_pub && fn->is_extern_c && fn->is_no_mangle && fn->body && !g->header;
+    sb_printf(&g->protos,"%s%s;\n",exported?"CLACK_EXPORT ":"",sig);
     if (g->header || !fn->body) return;
     g->params=g->vars;
     directive(g,fn->span);
-    line(g,"%s {",sig); g->indent++;
+    line(g,"%s%s {",exported?"CLACK_EXPORT ":"",sig); g->indent++;
     for (Binding *p=g->params;p;p=p->next) {
         line(g,"(void)%s;",p->val.code);
         if (!fn->is_extern_c) track(g,p->val);

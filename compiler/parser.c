@@ -177,6 +177,7 @@ static void module_attr(ModuleAst *m, const Attr *a) {
         (!strcmp(a->name, "default") && attr_has(a, "total"))) m->default_total = true;
     if (!strcmp(a->name, "default_never_panics") || !strcmp(a->name, "never_panics") ||
         (!strcmp(a->name, "default") && attr_has(a, "never_panics"))) m->default_never_panics = true;
+    if (!strcmp(a->name, "forbid") && attr_has(a, "unsafe_code")) m->forbid_unsafe = true;
 }
 static void item_attr(Item *it, const Attr *a) {
     const char *s = a->name;
@@ -496,8 +497,6 @@ static void arguments(Parser *p, Expr *e, TokenKind close) {
             Expr *repeat = node(p, EXPR_ARRAY_REPEAT, arg->span);
             repeat->lhs = arg;
             repeat->rhs = expression(p);
-            APPEND(p, repeat->args, repeat->arg_count, repeat->lhs);
-            APPEND(p, repeat->args, repeat->arg_count, repeat->rhs);
             e->args[0] = finish(p, repeat);
             break;
         }
@@ -525,9 +524,9 @@ static Expr *array(Parser *p) {
         APPEND(p, e->args, e->arg_count, first);
         if (eat(p, TOK_SEMI)) {
             e->kind = EXPR_ARRAY_REPEAT;
+            e->arg_count = 0;
             e->lhs = first;
             e->rhs = expression(p);
-            APPEND(p, e->args, e->arg_count, e->rhs);
             expect(p, TOK_RBRACKET);
         } else {
             if (eat(p, TOK_COMMA)) arguments(p, e, TOK_RBRACKET);
@@ -710,7 +709,11 @@ static Expr *prefix(Parser *p, bool allow_struct) {
         e->int_val = t->int_val;
         e->float_val = t->float_val;
         e->bool_val = t->kind == TOK_TRUE;
-        if (e->kind == EXPR_STR || e->kind == EXPR_CHAR) e->str_val = text(p, t);
+        if (t->num_suffix) e->num_suffix = (char *)t->num_suffix;
+        if (e->kind == EXPR_STR || e->kind == EXPR_CHAR) {
+            e->str_val = text(p, t);
+            e->str_len = t->len;
+        }
         break;
     case TOK_IDENT: case TOK_OLD: case TOK_NEW_KW: case TOK_SELF_LOWER:
     case TOK_SELF_UPPER: case TOK_COLONCOLON: return path_expr(p, allow_struct);

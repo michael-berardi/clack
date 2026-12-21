@@ -1,17 +1,31 @@
 /* Clack threads, synchronization, and ordered process batches. Apache-2.0 */
-#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#ifndef _WIN32
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #endif
 #include "clack_rt.h"
 
 #ifndef CLACK_OS_WINDOWS
 #include <pthread.h>
 #include <stdatomic.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach/thread_act.h>
+#include <mach/thread_policy.h>
+#elif defined(__linux__)
+#include <sched.h>
+#endif
 
-/* Handles are typed and never point into a relocatable array. References
- * keep a dropped channel alive for blocked receivers, and a dropped mutex
- * alive through its last unlock. Never block on a user lock under registry. */
-typedef enum { THREAD, MUTEX, CHANNEL } Kind;
+/* Handles are typed and sharded across 16 independent lock stripes to eliminate
+ * global contention across concurrent mutexes, channels, and atomics. */
+typedef enum { THREAD, MUTEX, CHANNEL, ATOMIC } Kind;
 typedef struct Handle {
     struct Handle *next;
     int64_t id;
@@ -20,10 +34,18 @@ typedef struct Handle {
     bool dropped;
 } Handle;
 
-static pthread_mutex_t registry = PTHREAD_MUTEX_INITIALIZER;
+#define SHARDS 16
 #define BUCKETS 256
+static pthread_mutex_t shard_locks[SHARDS] = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER
+};
 static Handle *handles[BUCKETS];
-static int64_t last_id;
+static _Atomic int64_t next_handle_id = 0;
+
+static inline size_t shard_of(int64_t id) { return (size_t)((uint64_t)id % SHARDS); }
 
 static Handle **lookup(int64_t id) {
     Handle **link = &handles[(uint64_t)id % BUCKETS];
@@ -32,36 +54,44 @@ static Handle **lookup(int64_t id) {
 }
 
 static int64_t publish(Handle *h, Kind kind) {
-    pthread_mutex_lock(&registry);
-    Handle **link;
-    do {
-        last_id = last_id == INT64_MAX ? 1 : last_id + 1;
-        link = lookup(last_id);
-    } while (*link);
-    int64_t id = last_id;
-    *h = (Handle){.id = id, .kind = kind};
-    *link = h;
-    pthread_mutex_unlock(&registry);
-    return id;
+    for (;;) {
+        int64_t id = atomic_fetch_add_explicit(&next_handle_id, 1, memory_order_relaxed) + 1;
+        if (id <= 0) {
+            atomic_store_explicit(&next_handle_id, 1, memory_order_relaxed);
+            id = 1;
+        }
+        size_t s = shard_of(id);
+        pthread_mutex_lock(&shard_locks[s]);
+        Handle **link = lookup(id);
+        if (!*link) {
+            *h = (Handle){.id = id, .kind = kind};
+            *link = h;
+            pthread_mutex_unlock(&shard_locks[s]);
+            return id;
+        }
+        pthread_mutex_unlock(&shard_locks[s]);
+    }
 }
 
 static Handle *acquire(int64_t id, Kind kind, bool drop) {
-    pthread_mutex_lock(&registry);
+    size_t s = shard_of(id);
+    pthread_mutex_lock(&shard_locks[s]);
     Handle *h = *lookup(id);
     if (h && h->kind == kind && !h->dropped) {
         ++h->refs;
         h->dropped = drop;
     } else h = NULL;
-    pthread_mutex_unlock(&registry);
+    pthread_mutex_unlock(&shard_locks[s]);
     return h;
 }
 
 /* Returns true only to the final owner, responsible for destruction. */
 static bool release(Handle *h) {
-    pthread_mutex_lock(&registry);
+    size_t s = shard_of(h->id);
+    pthread_mutex_lock(&shard_locks[s]);
     bool destroy = --h->refs == 0 && h->dropped;
     if (destroy) *lookup(h->id) = h->next;
-    pthread_mutex_unlock(&registry);
+    pthread_mutex_unlock(&shard_locks[s]);
     return destroy;
 }
 
@@ -88,26 +118,117 @@ int64_t clack_thread_spawn(ClackThreadFn fn, int64_t arg) {
 }
 
 int64_t clack_thread_join(int64_t handle) {
-    pthread_mutex_lock(&registry);
+    size_t s = shard_of(handle);
+    pthread_mutex_lock(&shard_locks[s]);
     Handle **link = lookup(handle);
     Thread *t = *link && (*link)->kind == THREAD ? (Thread *)*link : NULL;
     if (!t || pthread_equal(t->thread, pthread_self())) {
-        pthread_mutex_unlock(&registry);
+        pthread_mutex_unlock(&shard_locks[s]);
         return -1;
     }
     *link = t->handle.next;
-    pthread_mutex_unlock(&registry);
+    pthread_mutex_unlock(&shard_locks[s]);
     if (pthread_join(t->thread, NULL)) {
         /* A failed join does not establish that the worker has stopped. */
-        pthread_mutex_lock(&registry);
+        pthread_mutex_lock(&shard_locks[s]);
         *lookup(handle) = &t->handle;
         t->handle.next = NULL;
-        pthread_mutex_unlock(&registry);
+        pthread_mutex_unlock(&shard_locks[s]);
         return -1;
     }
     int64_t result = t->result;
     free(t);
     return result;
+}
+
+int64_t clack_thread_available_parallelism(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int64_t)n : 1;
+}
+
+bool clack_thread_set_affinity(int64_t core_id) {
+    if (core_id < 0) return false;
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (core_id >= CPU_SETSIZE) return false;
+    CPU_SET((int)core_id, &set);
+    return pthread_setaffinity_np(pthread_self(), sizeof set, &set) == 0;
+#elif defined(__APPLE__)
+    thread_affinity_policy_data_t policy = { (integer_t)(core_id + 1) };
+    return thread_policy_set(pthread_mach_thread_np(pthread_self()),
+                             THREAD_AFFINITY_POLICY,
+                             (thread_policy_t)&policy,
+                             THREAD_AFFINITY_POLICY_COUNT) == KERN_SUCCESS;
+#else
+    (void)core_id;
+    return false;
+#endif
+}
+
+/* ---- C11 Atomics with Explicit Memory Ordering (Relaxed/Acq/Rel/AcqRel/SeqCst) ---- */
+typedef struct {
+    Handle handle;
+    _Atomic int64_t value;
+} AtomicI64;
+
+static memory_order map_order(int64_t ord) {
+    switch (ord) {
+    case 0: return memory_order_relaxed;
+    case 1: return memory_order_acquire;
+    case 2: return memory_order_release;
+    case 3: return memory_order_acq_rel;
+    default: return memory_order_seq_cst;
+    }
+}
+
+int64_t clack_atomic_new(int64_t init) {
+    AtomicI64 *a = clack_calloc(1, sizeof *a);
+    atomic_init(&a->value, init);
+    return publish(&a->handle, ATOMIC);
+}
+
+int64_t clack_atomic_load(int64_t id, int64_t order) {
+    AtomicI64 *a = (AtomicI64 *)acquire(id, ATOMIC, false);
+    if (!a) return 0;
+    memory_order mo = map_order(order);
+    if (mo == memory_order_release || mo == memory_order_acq_rel) mo = memory_order_acquire;
+    int64_t v = atomic_load_explicit(&a->value, mo);
+    if (release(&a->handle)) free(a);
+    return v;
+}
+
+void clack_atomic_store(int64_t id, int64_t val, int64_t order) {
+    AtomicI64 *a = (AtomicI64 *)acquire(id, ATOMIC, false);
+    if (!a) return;
+    memory_order mo = map_order(order);
+    if (mo == memory_order_acquire || mo == memory_order_acq_rel) mo = memory_order_release;
+    atomic_store_explicit(&a->value, val, mo);
+    if (release(&a->handle)) free(a);
+}
+
+int64_t clack_atomic_fetch_add(int64_t id, int64_t delta, int64_t order) {
+    AtomicI64 *a = (AtomicI64 *)acquire(id, ATOMIC, false);
+    if (!a) return 0;
+    int64_t old = atomic_fetch_add_explicit(&a->value, delta, map_order(order));
+    if (release(&a->handle)) free(a);
+    return old;
+}
+
+bool clack_atomic_cas(int64_t id, int64_t expected, int64_t desired, int64_t order) {
+    AtomicI64 *a = (AtomicI64 *)acquire(id, ATOMIC, false);
+    if (!a) return false;
+    memory_order succ = map_order(order);
+    memory_order fail = (succ == memory_order_release || succ == memory_order_acq_rel)
+                        ? memory_order_relaxed : succ;
+    bool ok = atomic_compare_exchange_strong_explicit(&a->value, &expected, desired, succ, fail);
+    if (release(&a->handle)) free(a);
+    return ok;
+}
+
+void clack_atomic_drop(int64_t id) {
+    AtomicI64 *a = (AtomicI64 *)acquire(id, ATOMIC, true);
+    if (a && release(&a->handle)) free(a);
 }
 
 typedef struct {
@@ -140,11 +261,12 @@ void clack_mutex_lock(int64_t id) {
 
 void clack_mutex_unlock(int64_t id) {
     /* Only a successful unlock can release the reference held by lock. */
-    pthread_mutex_lock(&registry);
+    size_t s = shard_of(id);
+    pthread_mutex_lock(&shard_locks[s]);
     Handle *h = *lookup(id);
     Mutex *m = h && h->kind == MUTEX ? (Mutex *)h : NULL;
     bool unlocked = m && !pthread_mutex_unlock(&m->lock);
-    pthread_mutex_unlock(&registry);
+    pthread_mutex_unlock(&shard_locks[s]);
     if (unlocked) mutex_release(m);
 }
 
@@ -324,4 +446,12 @@ bool clack_chan_try_recv(int64_t id, ClackString *out) { return clack_chan_recv(
 void clack_chan_close(int64_t id) {}
 void clack_chan_drop(int64_t id) {}
 ClackString clack_proc_run_batch(ClackString cmds_json, int64_t max_parallel) { return clack_str_from_cstr("[]"); }
+int64_t clack_thread_available_parallelism(void) { return 1; }
+bool clack_thread_set_affinity(int64_t core_id) { (void)core_id; return false; }
+int64_t clack_atomic_new(int64_t init) { (void)init; return -1; }
+int64_t clack_atomic_load(int64_t id, int64_t order) { (void)id; (void)order; return 0; }
+void clack_atomic_store(int64_t id, int64_t val, int64_t order) { (void)id; (void)val; (void)order; }
+int64_t clack_atomic_fetch_add(int64_t id, int64_t delta, int64_t order) { (void)id; (void)delta; (void)order; return 0; }
+bool clack_atomic_cas(int64_t id, int64_t expected, int64_t desired, int64_t order) { (void)id; (void)expected; (void)desired; (void)order; return false; }
+void clack_atomic_drop(int64_t id) { (void)id; }
 #endif

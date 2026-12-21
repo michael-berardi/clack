@@ -37,6 +37,7 @@ typedef struct {
     int contract; /* 1: precondition, 2: postcondition */
     int current,depth,unsafe_depth;
     bool too_deep;
+    bool forbid_unsafe;
     unsigned *effects;
     Call *calls;
     char *self;
@@ -98,8 +99,9 @@ static void load_mod(Sema *s,Item *it,const char *dir,int depth) {
     }
     SourceFile *sf=&s->ss->files[id];
     TokenList ts={0};
-    if (!clack_lex(s->a,sf,sf->is_rust_dialect,&ts,s->d)) return;
+    if (!clack_lex(s->a,sf,sf->is_rust_dialect,&ts,s->d)) { clack_token_list_free(&ts); return; }
     ModuleAst *m=clack_parse(s->a,&ts,id,it->name,s->d);
+    clack_token_list_free(&ts);
     if (!m) return;
     m->rust_dialect |= sf->is_rust_dialect;
     it->mod_items=m->items;
@@ -130,6 +132,7 @@ static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *
     if (m) {
         ADD(p->modules,p->module_count,m);
         p->has_rust_dialect |= m->rust_dialect;
+        s->forbid_unsafe |= m->forbid_unsafe;
     }
     for (int i=0;i<count;i++) {
         Item *it=items[i];
@@ -202,6 +205,11 @@ static char *deref(char *t) { return t && *t=='&' ? t+(!strncmp(t,"&mut ",5)?5:1
 static bool integer(const char *t) {
     return t && (*t=='u'||*t=='i') && (eq(t+1,"8")||eq(t+1,"16")||eq(t+1,"32")||eq(t+1,"64")||eq(t+1,"128")||eq(t+1,"size"));
 }
+static int int_width(const char *t) {
+    if (!integer(t)) return 0;
+    if (eq(t+1,"size")) return 64;
+    return (int)strtol(t+1, NULL, 10);
+}
 static bool unknown(const char *t) { return !t || eq(t,"_") || eq(t,"!") || (*t>='A' && *t<='Z' && !t[1]); }
 static void check_type(Sema *s,Expr *e,char *want,char *got) {
     if (!e || s->too_deep || unknown(want)) return;
@@ -239,14 +247,22 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
             e->resolved_type=want; return;
         }
     }
+    bool want_fixed_arr = want && *deref(want)=='[' && strrchr(deref(want),';')!=NULL;
+    if (want_fixed_arr && unknown(got)) {
+        error(s,"CL3003",e->span,"cannot coerce unknown-length value into fixed-size array",want);
+        return;
+    }
     if (unknown(got)||eq(want,got)) return;
-    if (integer(want) && integer(got) && (e->kind==EXPR_BINARY || e->kind==EXPR_UNARY)) return;
-    if (eq(want,"f32") && e->kind==EXPR_FLOAT) { e->resolved_type=want; return; }
+    if (integer(want) && integer(got) && (e->kind==EXPR_BINARY || e->kind==EXPR_UNARY)) {
+        if ((*want == 'i') == (*got == 'i') && int_width(got) <= int_width(want)) return;
+    }
+    if (eq(want,"f32") && e->kind==EXPR_FLOAT && (!e->num_suffix || eq(e->num_suffix,"f32"))) { e->resolved_type=want; return; }
     if (eq(want,"Self") || eq(got,"Self") || (*want=='&' && *got=='&' && eq(deref(want),deref(got)) && strncmp(want,"&mut ",5))) return;
     if ((eq(want,"String") && eq(got,"&str")) || (eq(want,"&str") && eq(got,"String"))) return;
     if (*deref(want)=='[' && *deref(got)=='[') {
         char *a=strrchr(want,';'),*b=strrchr(got,';');
-        if (!a || !b || eq(a,b)) return;
+        /* Allow [T; N] -> [T] slice coercion or matching [T; N] -> [T; N], never [T] -> [T; N]. */
+        if (!a || (b && eq(a,b))) return;
     }
     char msg[256]; snprintf(msg,sizeof(msg),"type mismatch: expected %s, found %s",want,got);
     error(s,"CL3003",e->span,msg,NULL);
@@ -336,7 +352,7 @@ static char *lookup(Sema *s,Expr *e) {
 }
 static bool io_path(Expr *e) {
     if (!e) return false;
-    static const char *const mods[]={"fs","process","io","http","net","thread","sync","term",NULL};
+    static const char *const mods[]={"fs","process","io","http","net","thread","sync","term","ipc",NULL};
     for (int i=0;mods[i];i++) {
         size_t n=strlen(mods[i]);
         if (e->path_len>=2 && eq(e->path_segs[0],"std") && eq(e->path_segs[1],mods[i])) return true;
@@ -401,7 +417,12 @@ static char *call(Sema *s,Expr *e) {
     if (!method && target && target->kind!=EXPR_IDENT && target->kind!=EXPR_PATH) visit(s,target);
     if (method && s->contract==1 && eq(name,"new"))
         error(s,"CL5002",e->span,".new is not available inside requires",NULL);
+    if (method && recv && *deref(recv)=='[' &&
+        (eq(name,"push")||eq(name,"pop")||eq(name,"clear")||eq(name,"reserve")||
+         eq(name,"truncate")||eq(name,"append")||eq(name,"insert")||eq(name,"remove")))
+        error(s,"CL3003",e->span,"cannot resize fixed-size array or slice",deref(recv));
     if (eq(name,"panic") || eq(name,"todo") || eq(name,"unimplemented") || eq(name,"unreachable") ||
+        (method && (eq(name,"unwrap") || eq(name,"expect") || eq(name,"unwrap_err"))) ||
         (macro && (eq(name,"assert") || eq(name,"assert_eq") || eq(name,"assert_ne")))) effects(s,e->span,1);
     if (eq(name,"println")||eq(name,"println!")||eq(name,"print")||eq(name,"eprintln")||eq(name,"eprint")||eq(name,"read_line")||io_path(target)||io_path(e)) effects(s,e->span,2);
     Item *f=FIND(fn,name);
@@ -418,7 +439,9 @@ static char *call(Sema *s,Expr *e) {
         }
     }
     if (!f) f=FIND(extern_fn,name);
-    if (f && f->is_extern_c && !s->unsafe_depth)
+    if (f && f->is_extern_c && s->forbid_unsafe)
+        error(s,"CL3105",e->span,"extern C call disallowed under #![forbid(unsafe_code)]",name);
+    else if (f && f->is_extern_c && !s->unsafe_depth)
         error(s,"CL3103",e->span,"extern C call requires an unsafe block",name);
     if (!method && eq(name,"spawn") && e->arg_count>=1 && e->args[0]) {
         char *cb=ename(e->args[0]);
@@ -458,7 +481,7 @@ static char *call(Sema *s,Expr *e) {
     if (eq(name,"old") && e->arg_count) return e->args[0]->resolved_type;
     if (target && target->path_len>1) {
         char *owner=target->path_segs[target->path_len-2];
-        if (FIND(enum,owner)||eq(name,"new")||eq(name,"from")) return owner;
+        if (FIND(enum,owner)||eq(name,"new")||eq(name,"from")||eq(owner,"Json")) return owner;
     }
     if (FIND(struct,name)) return name;
     for (int i=0;i<s->p->enum_count;i++) if (lookup_variant(s->p->all_enums[i],name)) return s->p->all_enums[i]->name;
@@ -510,8 +533,8 @@ static char *infer(Sema *s,Expr *e) {
     char *a,*b,*name=ename(e);
     Binding *save=s->env;
     switch (e->kind) {
-    case EXPR_INT: return e->resolved_type?e->resolved_type:"i64";
-    case EXPR_FLOAT: return "f64";
+    case EXPR_INT: return e->num_suffix?e->num_suffix:e->resolved_type?e->resolved_type:"i64";
+    case EXPR_FLOAT: return e->num_suffix ? e->num_suffix : "f64";
     case EXPR_CHAR: return "char";
     case EXPR_BOOL: return "bool";
     case EXPR_STR: return "&str";
@@ -536,6 +559,12 @@ static char *infer(Sema *s,Expr *e) {
         }
         if (e->kind==EXPR_ASSIGN) return "()";
         if (e->kind==EXPR_RANGE) return "Range";
+        if (e->op>=TOK_LT && e->op<=TOK_GE && !unknown(a)) {
+            char *da=deref(a);
+            if (!integer(da) && !eq(da,"f32") && !eq(da,"f64") && !eq(da,"char") &&
+                !eq(da,"bool") && !eq(da,"String") && !eq(da,"&str"))
+                error(s,"CL3003",e->span,"ordering comparison not supported for this type",da);
+        }
         if (e->op>=TOK_EQEQ && e->op<=TOK_GE) return "bool";
         if (eq(a,"bool") && e->op!=TOK_AMP && e->op!=TOK_PIPE && e->op!=TOK_CARET)
             error(s,"CL3003",e->span,"arithmetic on bool",NULL);
@@ -607,16 +636,22 @@ static char *infer(Sema *s,Expr *e) {
         a=visit(s,e->then_branch); b=visit(s,e->else_branch);
         if (!e->else_branch) return "()";
         check_type(s,e->else_branch,a,b); return unknown(a)?b:a;
-    case EXPR_MATCH:
+    case EXPR_MATCH: {
+        bool has_guard=false, has_unguarded_catchall=false;
         a=visit(s,e->cond?e->cond:e->lhs); b="!";
         for (int i=0;i<e->arm_count;i++) {
             MatchArm *arm=&e->arms[i]; pattern(s,arm->pat,a,true,false);
+            if (arm->guard) has_guard=true;
+            else if (!arm->pat || arm->pat->kind==PAT_WILDCARD || arm->pat->kind==PAT_IDENT)
+                has_unguarded_catchall=true;
             check_type(s,arm->guard,"bool",visit(s,arm->guard));
             char *body=visit(s,arm->body);
             check_type(s,arm->body,b,body); if (unknown(b)) b=body;
             s->env=save;
         }
+        if (has_guard && !has_unguarded_catchall) effects(s,e->span,1);
         exhaustive(s,e,a); return b;
+    }
     case EXPR_FOR: case EXPR_LOOP: case EXPR_WHILE:
         if (s->fn && s->fn->is_total && e->kind!=EXPR_FOR)
             error(s,"CL3104",e->span,"unbounded loop not allowed in #[total] function (no termination measure)",NULL);
@@ -628,12 +663,19 @@ static char *infer(Sema *s,Expr *e) {
         check_type(s,e->invariant_expr,"bool",visit(s,e->invariant_expr));
         visit(s,e->then_branch?e->then_branch:e->tail_expr); s->env=save; return "()";
     case EXPR_UNSAFE:
+        if (s->forbid_unsafe)
+            error(s,"CL3105",e->span,"unsafe block disallowed under #![forbid(unsafe_code)]",NULL);
         s->p->unsafe_block_count++;
         s->unsafe_depth++;
         a=(e->stmt_count || e->tail_expr)?block(s,e):visit(s,e->then_branch?e->then_branch:operand(e));
         s->unsafe_depth--;
         return a;
-    case EXPR_TRY: visit(s,operand(e)); return "_";
+    case EXPR_TRY: {
+        visit(s,operand(e));
+        const char *rt = s->fn && s->fn->ret_type ? s->fn->ret_type->name : NULL;
+        if (!rt || (!eq(rt,"Result") && !eq(rt,"Option"))) effects(s,e->span,1);
+        return "_";
+    }
     case EXPR_RETURN: case EXPR_BREAK: case EXPR_CONTINUE: {
         Expr *v=operand(e); a=visit(s,v);
         if (e->kind==EXPR_RETURN && s->fn) check_type(s,v?v:e,type(s,s->fn->ret_type),a);

@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CLACK_VERSION "0.4.1"
+#define CLACK_VERSION "0.5.0"
 #define CLACK_SCHEMA_VERSION "1.0.0"
 
 /* ---- Arena Allocator ---- */
@@ -177,6 +177,7 @@ typedef struct Token {
     size_t len;
     int64_t int_val;
     double float_val;
+    const char *num_suffix;
 } Token;
 
 typedef struct TokenList {
@@ -187,6 +188,7 @@ typedef struct TokenList {
 
 bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect,
                TokenList *out, DiagList *diags);
+void clack_token_list_free(TokenList *tl);
 const char *token_kind_name(TokenKind k);
 
 /* ---- AST ---- */
@@ -319,6 +321,8 @@ struct Expr {
     double float_val;
     bool bool_val;
     char *str_val;
+    size_t str_len;
+    char *num_suffix;
     char **path_segs;
     int path_len;
     /* Operators */
@@ -477,6 +481,7 @@ typedef struct ModuleAst {
     bool strict_linear;
     bool default_total;
     bool default_never_panics;
+    bool forbid_unsafe;
 } ModuleAst;
 
 ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
@@ -623,6 +628,7 @@ typedef struct VerifyReport {
     int proved_count;
     int runtime_checked_count;
     int unproved_count;
+    bool analysis_incomplete;
     const char *assurance_level; /* "checked" | "contract-verified" */
 } VerifyReport;
 
@@ -670,8 +676,8 @@ bool clack_cas_ensure_runtime(const char *rt_dir, const char *cc,
 /* Optional runtime modules. The core archive (libclack_rt.a) stays free of
  * sockets, threads and libcurl; each module below is its own lazily built
  * CAS archive, linked only into programs whose generated C references it. */
-enum { CLACK_RT_MOD_HTTP = 1u, CLACK_RT_MOD_NET = 2u, CLACK_RT_MOD_THREAD = 4u, CLACK_RT_MOD_COUNT = 3 };
-const char *clack_runtime_mod_name(int index);       /* "http", "net", "thread" */
+enum { CLACK_RT_MOD_HTTP = 1u, CLACK_RT_MOD_NET = 2u, CLACK_RT_MOD_THREAD = 4u, CLACK_RT_MOD_ML = 8u, CLACK_RT_MOD_COUNT = 4 };
+const char *clack_runtime_mod_name(int index);       /* "http", "net", "thread", "ml" */
 unsigned clack_runtime_mods_used(const char *c_text); /* CLACK_RT_MOD_* bit set */
 /* core_lib_path is the archive returned by clack_cas_ensure_runtime; the
  * module is compiled against the header published beside it. out_deps
@@ -701,6 +707,7 @@ typedef struct BuildRequest {
     bool check_only;
     bool verify_strict;
     bool no_cache;
+    bool strip_binary;
     bool verbose;
     int run_argc;
     char **run_argv;

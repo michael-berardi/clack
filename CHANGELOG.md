@@ -1,0 +1,39 @@
+# Changelog
+
+## v0.5.0 (2026-12-21)
+
+### Machine Learning, Quantized SIMD & Systems Suite (Demand-Linked CAS)
+- Added demand-linked `runtime/clack_ml.c` module (`std::ml`, `std::float`, `std::fs::mmap_*`, `std::ipc::shm_*`) — zero binary-size or compile-time cost for non-ML programs.
+- Added exact IEEE-754 `f16`, Google `bf16`, and OCP FP8 (`e4m3fn`, `e5m2`) conversion APIs (`std::ml::f16_to_f32`, `f32_to_f16`, `bf16_to_f32`, `f32_to_bf16`, `fp8_e4m3_*`, `fp8_e5m2_*`).
+- Added ARM64 NEON / dotprod (`vdotq_s32`) & x86_64 AVX2 / FMA SIMD kernels: `dot_f32`, `dot_f64`, `dot_i8`, `dot_q8_f32`, `dequant_i8_f32`, `dequant_q4_f32`, `matmul_f32` (with overflow guards), `softmax_f32`, `rmsnorm_f32`, `gelu_f32`, `silu_f32`, `bytes_to_f32`, `f32_to_bytes` — all runtime-checked for element width (`elem_size`).
+- Added portable hardware denormal control (`std::float::set_flush_denormals`, `get_flush_denormals` via MXCSR FTZ/DAZ on x86_64 and FPCR FZ on ARM64).
+- Added zero-copy single-VMA read-only file mapping (`std::fs::mmap_open`, `mmap_len`, `mmap_read_bytes`, `mmap_read_f32`, `mmap_read_f16_as_f32`, `mmap_read_bf16_as_f32`, `mmap_advise`, `mmap_lock`, `mmap_close`) with thread-safe refcounted slot lifetimes.
+- Added shared-memory IPC (`std::ipc::shm_create`, `shm_open`, `shm_write`, `shm_read`, `shm_close`, `shm_unlink`).
+- Expanded typed `std::math` (`f32` and `f64` aware): `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `sinh`, `cosh`, `tanh`, `atan`, `erf`, `erfc`, `cbrt`, `hypot`, `fma`, `copysign`, `trunc`, `isfinite`, `isnan`, `isinf`, `signbit`.
+- Upgraded `Map<String, V>` (`ClackMap`) from O(N) linear scan to OS-entropy-seeded **SipHash-2-4** O(1) open-addressed indexing (HashDoS-proof, insertion-order preserved).
+- Sharded `clack_thread.c` handle registry across 16 independent lock stripes and added explicit-ordering C11 `std::sync::atomic_*` (`Relaxed`..`SeqCst`), `std::thread::available_parallelism`, and `std::thread::set_affinity`.
+- Added `std::fs::append_str` (O(1) atomic append) and fixed macOS XNU `setpgid` EPERM race in concurrent timed `std::process::run_batch`.
+
+### Soundness, Security & Compiler Quality
+- Closed MIR/C11 soundness & evaluation-order mismatches: single evaluation for `[x; n]` and `vec![x; n]`, post-RHS bounds/map re-check on indexed and projected indexed stores, snapshotted `for i in lo..hi` bounds with loop-exit drop cleanup, aligned `while` invariant placement, lexical stale-local shadow protection, slice/unknown-to-fixed-array rejection, array/slice resize rejection, side-effect `pure_cond` guard in `refine()`, signed/unsigned and width-narrowing rejection, aggregate ordering comparison rejection, transitive reference receiver-loan tracking, `MIXED` linear join, and `.unwrap()`/`?`/guarded-match panic effects in `#[total]`/`#[never_panics]`.
+- Made `contract-verified` truthful: requires zero `unproved`, zero `runtime_checked`, complete analysis, and valid FFI axioms; added structured proof summary to `verify --json`.
+- Fixed line-1 `#![...]` inner attributes (no longer skipped as shebangs), enforced `#![forbid(unsafe_code)]` (`CL3105`), and rejected bidirectional/invisible Unicode controls (`CL1002`).
+- Fixed `clack_json_array_set` mixed-arena cleanup leak, `TokenList` memory leaks, exact `f32`/`f64`/subnormal & integer literal suffix preservation, and embedded NUL string literals.
+- Replaced O(N²) MIR proof lookup in `codegen_c.c` with an O(1) per-function hash index; preallocated vector literals and bulk-copied `.as_bytes()`.
+- Hardened Linux ELF links with Full RELRO (`-Wl,-z,relro -Wl,-z,now`), added `CLACK_EXPORT` visibility for verified `cdylib` plugins, added `--strip`, and added POSIX crash backtraces on panic.
+- Updated `bench/bench.py` to run stock compiler baselines and added an ML Q8 dot-product + 10k SipHash Map benchmark.
+
+## v0.4.1 (2026-12-20)
+- Added `std::term` (raw mode, cols/rows, key input) and `std::process::pipe_*` bidirectional streaming pipes.
+
+## v0.4.0 (2026-12-20)
+- Added first-class `.clack` extension, `#!` shebang scripts, and `clack -e` CAS-cached inline eval.
+
+## v0.3.0 (2026-12-20)
+- Added demand-linked `std::http` (TLS/SSE), `std::net` (TCP/Unix), `std::thread` & `std::sync`, and modular CAS runtime.
+
+## v0.2.0 (2026-12-20)
+- Added ARMv8 HW SHA-256, arena JSON, loop-bound proofs, `-dead_strip`, and native FFI manifests.
+
+## v0.1.0 (2026-12-19)
+- Initial Stage-0 C11 Clack compiler, MIR borrow/linearity/contract prover, CAS cache, and portable stdlib.

@@ -46,8 +46,10 @@ clack migrate path/to/file.rs    # Rust/Rattle migration analyzer
   - Never bind a pattern variable with the same name as a `const` (`CL5001`).
   - Never reference `.new` inside `requires { ... }` (`CL5002`).
   - Every `extern "C"` declaration must carry `#[axiom]` (`CL5003`).
-- **Batteries-included stdlib** (compiled once in global CAS):
-  - `std::io`, `std::fs`, `std::path`, `std::env`, `std::process`
-  - `std::json` (RFC 8259 parser + RFC 8785 canonical sorted-key serializer)
-  - `std::crypto::sha256` (FIPS 180-4)
-  - `std::encoding::{hex, base64}`, `std::time`, `std::math`, `std::regex`, `std::unicode`
+- **Batteries-included modular stdlib** (compiled once & demand-linked from global CAS — zero bloat when unused):
+  - `std::io`, `std::fs` (incl. `append_str`, zero-copy `mmap_open`/`mmap_read_f32`/`mmap_read_f16_as_f32`/`mmap_read_bf16_as_f32`/`mmap_advise`/`mmap_lock`), `std::path`, `std::env`, `std::process` (incl. `run_batch`, `pipe_*`), `std::term`
+  - `std::http` (TLS/SSE), `std::net` (TCP/Unix), `std::thread` (incl. `available_parallelism`, `set_affinity`), `std::sync` (mutexes, channels, C11 `atomic_*` with explicit Relaxed..SeqCst ordering), `std::ipc` (`shm_*`)
+  - `std::ml` (`f16`/`bf16`/`fp8_e4m3`/`fp8_e5m2`, NEON/AVX2 SIMD `dot_f32`, `dot_f64`, `dot_i8`, `dot_q8_f32`, `dequant_i8_f32`, `dequant_q4_f32`, `matmul_f32`, `softmax_f32`, `rmsnorm_f32`, `gelu_f32`, `silu_f32`) & `std::float` (`set_flush_denormals`/`get_flush_denormals`)
+  - `std::json` (RFC 8259 + RFC 8785), `std::crypto::sha256` (FIPS 180-4), `std::encoding::{hex, base64}`, `std::time`, `std::math` (`exp`, `log`, `tanh`, `erf`, `erfc`, `fma`, `isfinite`, `isnan`, etc.), `std::regex`, `std::unicode`
+  - `Map<String, V>` uses OS-entropy-seeded SipHash-2-4 (O(1), HashDoS-proof, insertion-order preserved)
+  - Verified shared libraries (`clack build --release --strict --crate-type cdylib`) preserve full contracts & evidence for Python/C/GPU FFI; `#![forbid(unsafe_code)]` enforced (`CL3105`); Trojan Source bidi Unicode rejected (`CL1002`)

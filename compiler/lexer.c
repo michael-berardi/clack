@@ -1,6 +1,7 @@
 #include "clack.h"
 #include <limits.h>
 #include <errno.h>
+#include <math.h>
 
 /* Keep spelling in one table for diagnostics and maximal-munch scanning. */
 static const char *const names[] = {
@@ -19,6 +20,52 @@ _Static_assert(sizeof(names)/sizeof(*names) == TOK_CARETEQ + 1, "incomplete toke
 
 const char *token_kind_name(TokenKind k) {
     return (unsigned)k <= TOK_CARETEQ ? names[k] : "unknown token";
+}
+
+void clack_token_list_free(TokenList *tl) {
+    if (!tl) return;
+    free(tl->items);
+    *tl = (TokenList){0};
+}
+
+/* Reject Trojan Source bidirectional override/isolate controls and mid-file BOM. */
+static void check_disallowed_unicode(const SourceFile *sf, size_t start_pos, DiagList *diags) {
+    uint32_t line = 1, col = 1;
+    for (size_t i = start_pos; i < sf->len; ) {
+        unsigned char c = (unsigned char)sf->data[i];
+        if (c < 0x80) {
+            if (c == '\n') { ++line; col = 1; } else ++col;
+            ++i;
+            continue;
+        }
+        uint32_t cp = 0;
+        size_t step = 1;
+        if ((c & 0xe0) == 0xc0 && i + 1 < sf->len && ((unsigned char)sf->data[i+1] & 0xc0) == 0x80) {
+            cp = ((uint32_t)(c & 0x1f) << 6) | ((unsigned char)sf->data[i+1] & 0x3f);
+            step = 2;
+        } else if ((c & 0xf0) == 0xe0 && i + 2 < sf->len &&
+                   ((unsigned char)sf->data[i+1] & 0xc0) == 0x80 &&
+                   ((unsigned char)sf->data[i+2] & 0xc0) == 0x80) {
+            cp = ((uint32_t)(c & 0x0f) << 12) | ((uint32_t)((unsigned char)sf->data[i+1] & 0x3f) << 6) |
+                 ((unsigned char)sf->data[i+2] & 0x3f);
+            step = 3;
+        } else if ((c & 0xf8) == 0xf0 && i + 3 < sf->len) {
+            cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)((unsigned char)sf->data[i+1] & 0x3f) << 12) |
+                 ((uint32_t)((unsigned char)sf->data[i+2] & 0x3f) << 6) | ((unsigned char)sf->data[i+3] & 0x3f);
+            step = 4;
+        }
+        bool bad = (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069) ||
+                   cp == 0x200e || cp == 0x200f || cp == 0x061c || cp == 0xfeff;
+        if (bad) {
+            Span sp = {sf->id, (uint32_t)i, (uint32_t)(i + step), line, col};
+            diag_add(diags, DIAG_ERROR, "CL1002", sp,
+                     "disallowed bidirectional or invisible Unicode control character",
+                     "Use explicit \\u{...} escapes in string literals instead of raw bidi controls.");
+            return;
+        }
+        ++col;
+        i += step;
+    }
 }
 
 typedef struct Lexer {
@@ -149,22 +196,43 @@ static void number(Lexer *l) {
     }
     size_t end = l->pos;
     while (ident_char(peek(l, 0))) next(l);
+    bool is_f32_lit = false;
     if (l->pos != end) {
         const char *s = l->sf->data + end;
         size_t n = l->pos - end;
-        if (base == 10 && (suffix(s, n, "f32") || suffix(s, n, "f64"))) floating = true;
-        else if (floating || (*s != 'i' && *s != 'u') ||
+        if (base == 10 && (suffix(s, n, "f32") || suffix(s, n, "f64"))) {
+            floating = true;
+            is_f32_lit = suffix(s, n, "f32");
+            l->tok.num_suffix = is_f32_lit ? "f32" : "f64";
+        } else if (floating || (*s != 'i' && *s != 'u') ||
                  !(suffix(s+1,n-1,"8") || suffix(s+1,n-1,"16") || suffix(s+1,n-1,"32") ||
                    suffix(s+1,n-1,"64") || suffix(s+1,n-1,"128") || suffix(s+1,n-1,"size")))
             error(l, "invalid digit or numeric suffix");
+        else l->tok.num_suffix = arena_strndup(l->arena, s, n);
     }
     if (floating) {
         StrBuf clean = {0};
-        for (size_t i = l->tok.span.start; i < end; ++i)
-            if (l->sf->data[i] != '_') sb_push_char(&clean, l->sf->data[i]);
+        bool nonzero_sig = false;
+        bool in_exp = false;
+        for (size_t i = l->tok.span.start; i < end; ++i) {
+            char ch = l->sf->data[i];
+            if (ch == '_') continue;
+            if (ch == 'e' || ch == 'E') in_exp = true;
+            if (!in_exp && ch >= '1' && ch <= '9') nonzero_sig = true;
+            sb_push_char(&clean, ch);
+        }
         errno = 0;
-        l->tok.float_val = strtod(clean.data, NULL);
-        if (errno == ERANGE) error(l, "floating-point literal out of range");
+        if (is_f32_lit) {
+            float fv = strtof(clean.data, NULL);
+            if (isinf(fv) || (errno == ERANGE && fv == 0.0f && nonzero_sig))
+                error(l, "floating-point literal out of f32 range");
+            l->tok.float_val = (double)fv;
+        } else {
+            double dv = strtod(clean.data, NULL);
+            if (isinf(dv) || (errno == ERANGE && dv == 0.0 && nonzero_sig))
+                error(l, "floating-point literal out of f64 range");
+            l->tok.float_val = dv;
+        }
         sb_free(&clean);
         emit(l, TOK_FLOAT_LIT);
     } else {
@@ -320,7 +388,10 @@ bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect, TokenList 
         return false;
     }
     if (sf->len >= 3 && !memcmp(sf->data, "\xef\xbb\xbf", 3)) l->pos = 3;
-    if (l->pos + 1 < sf->len && sf->data[l->pos] == '#' && sf->data[l->pos + 1] == '!') {
+    check_disallowed_unicode(sf, l->pos, diags);
+    /* Only treat line-1 `#!` as a script shebang when NOT followed by `[` (`#![attr]`). */
+    if (l->pos + 1 < sf->len && sf->data[l->pos] == '#' && sf->data[l->pos + 1] == '!' &&
+        (l->pos + 2 >= sf->len || sf->data[l->pos + 2] != '[')) {
         while (l->pos < sf->len && peek(l, 0) != '\n') next(l);
     }
     for (;;) {

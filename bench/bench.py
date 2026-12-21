@@ -127,7 +127,6 @@ open(cl_hello, "w").write('fn main() {\n    println!("hello");\n}\n')
 cl_hello_bin = os.path.join(hello_dir, "hello_clack")
 cl_hello_compile = [run([CLACK, "build", "--release", "--no-cache", "-o", cl_hello_bin, cl_hello])[0] for _ in range(10)]
 cl_hello_warm = [run([CLACK, "build", "--release", "-o", cl_hello_bin, cl_hello])[0] for _ in range(30)]
-run(["strip", "-x", cl_hello_bin], check=False)
 cl_hello_size = os.path.getsize(cl_hello_bin)
 cl_hello_start = [run([cl_hello_bin])[0] for _ in range(30)]
 
@@ -135,22 +134,21 @@ c_hello = os.path.join(hello_dir, "hello.c")
 open(c_hello, "w").write('#include <stdio.h>\nint main(void){ puts("hello"); return 0; }\n')
 c_hello_bin = os.path.join(hello_dir, "hello_c")
 c_hello_compile = [run(["clang", "-O3", c_hello, "-o", c_hello_bin])[0] for _ in range(30)]
-run(["strip", "-x", c_hello_bin], check=False)
 c_hello_size = os.path.getsize(c_hello_bin)
 c_hello_start = [run([c_hello_bin])[0] for _ in range(30)]
 
 rs_hello = os.path.join(hello_dir, "hello.rs")
 open(rs_hello, "w").write('fn main() { println!("hello"); }\n')
 rs_hello_bin = os.path.join(hello_dir, "hello_rs")
-rs_hello_compile = [run(["rustc", "-C", "opt-level=3", "-C", "lto=yes", "-C", "strip=symbols", "-C", "panic=abort", rs_hello, "-o", rs_hello_bin])[0] for _ in range(10)]
+rs_hello_compile = [run(["rustc", "-O", rs_hello, "-o", rs_hello_bin])[0] for _ in range(10)]
 rs_hello_size = os.path.getsize(rs_hello_bin)
 rs_hello_start = [run([rs_hello_bin])[0] for _ in range(30)]
 
 go_hello = os.path.join(hello_dir, "hello.go")
 open(go_hello, "w").write('package main\nimport "fmt"\nfunc main() { fmt.Println("hello") }\n')
 go_hello_bin = os.path.join(hello_dir, "hello_go")
-go_hello_compile = [run(["go", "build", "-a", "-ldflags=-s -w", "-o", go_hello_bin, go_hello])[0] for _ in range(5)]
-go_hello_warm = [run(["go", "build", "-ldflags=-s -w", "-o", go_hello_bin, go_hello])[0] for _ in range(30)]
+go_hello_compile = [run(["go", "build", "-a", "-o", go_hello_bin, go_hello])[0] for _ in range(5)]
+go_hello_warm = [run(["go", "build", "-o", go_hello_bin, go_hello])[0] for _ in range(30)]
 go_hello_size = os.path.getsize(go_hello_bin)
 go_hello_start = [run([go_hello_bin])[0] for _ in range(30)]
 
@@ -440,10 +438,10 @@ open(os.path.join(cmp_dir, "loop.c"), "w").write('#include <stdio.h>\n#include <
 run(["clang", "-O3", os.path.join(cmp_dir, "loop.c"), "-o", os.path.join(cmp_dir, "loop_c")])
 
 open(os.path.join(cmp_dir, "loop.rs"), "w").write('fn main(){ let n:i64=std::hint::black_box(50_000_000); let mut acc:i64=0; let mut i:i64=0; while i<n { acc=acc.checked_add(i%7).unwrap(); i+=1; } println!("{}", acc); }\n')
-run(["rustc", "-C", "opt-level=3", "-C", "lto=yes", "-C", "panic=abort", os.path.join(cmp_dir, "loop.rs"), "-o", os.path.join(cmp_dir, "loop_rs")])
+run(["rustc", "-O", os.path.join(cmp_dir, "loop.rs"), "-o", os.path.join(cmp_dir, "loop_rs")])
 
 open(os.path.join(cmp_dir, "loop.go"), "w").write('package main\nimport "fmt"\nfunc main(){ var acc int64=0; for i:=int64(0);i<50000000;i++{ acc+=i%7 }; fmt.Println(acc) }\n')
-run(["go", "build", "-ldflags=-s -w", "-o", os.path.join(cmp_dir, "loop_go"), os.path.join(cmp_dir, "loop.go")])
+run(["go", "build", "-o", os.path.join(cmp_dir, "loop_go"), os.path.join(cmp_dir, "loop.go")])
 
 open(os.path.join(cmp_dir, "loop.swift"), "w").write('var acc: Int64 = 0\nvar i: Int64 = 0\nwhile i < 50_000_000 { acc &+= (i % 7); i &+= 1 }\nprint(acc)\n')
 run(["swiftc", "-O", os.path.join(cmp_dir, "loop.swift"), "-o", os.path.join(cmp_dir, "loop_swift")])
@@ -474,6 +472,49 @@ for lang, cmd, reps in loop_cmds:
         loop_outs.add(out.strip())
     loop_results[lang] = stats(samples)
 assert len(loop_outs) == 1, f"Loop output mismatch: {loop_outs}"
+
+
+# ---- 5. ML Quantized Q8 Dot Product (4096-dim x 2000 iters) + 10k Map ----
+ml_dir = os.path.join(TMP, "ml_bench")
+os.makedirs(ml_dir, exist_ok=True)
+open(os.path.join(ml_dir, "ml.clack"), "w").write("""fn main() {
+    let mut w: Vec<i8> = Vec::new();
+    let mut x: Vec<f32> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 4096 {
+        w.push(((i % 127) - 63) as i8);
+        x.push(((i % 17) as f32) * 0.01f32);
+        i = i + 1;
+    }
+    let mut acc: f32 = 0.0f32;
+    let mut r: i64 = 0;
+    while r < 2000 {
+        acc = acc + std::ml::dot_q8_f32(w.clone(), 0.01f32, x.clone());
+        r = r + 1;
+    }
+    let mut m: Map<String, i64> = Map::new();
+    let mut k: i64 = 0;
+    while k < 10000 {
+        m.insert(format!("key_{}", k), k);
+        k = k + 1;
+    }
+    let mut hits: i64 = 0;
+    k = 0;
+    while k < 10000 {
+        hits = hits + m.get(format!("key_{}", k)).unwrap();
+        k = k + 1;
+    }
+    println!("{:.1} {}", acc, hits);
+}
+""")
+run([CLACK, "build", "--release", "-o", os.path.join(ml_dir, "ml_clack"), os.path.join(ml_dir, "ml.clack")])
+ml_samples = []
+ml_out = ""
+for _ in range(10):
+    dt, out, _ = run([os.path.join(ml_dir, "ml_clack")])
+    ml_samples.append(dt)
+    ml_out = out.strip()
+ml_bench_results = {"clack_q8_dot_4096x2000_plus_10k_map": stats(ml_samples), "output": ml_out}
 
 _, cas_out, _ = run([CLACK, "cache", "stats", "--json"])
 cas_stats = json.loads(cas_out)
@@ -532,12 +573,13 @@ results = {
         "ruby": {"runtime_50k_iters": stats(rb_rt_50k), "peak_rss_bytes": int(statistics.median(rb_rss_list))},
     },
     "compute_loop_50m": loop_results,
+    "ml_and_map": ml_bench_results,
 }
 
 out_file = os.path.join(RESULTS_DIR, "apple-silicon-arm64.json")
 open(out_file, "w").write(json.dumps(results, indent=2) + "\n")
 print(f"\n[bench] Wrote raw results to {out_file}")
-print("\n=== CLACK v0.3.0 MULTI-LANGUAGE SUMMARY ===")
+print(f"\n=== {meta['compilers']['clack'].upper()} MULTI-LANGUAGE STOCK SUMMARY ===")
 print(f"Stage-0 Compiler Build:     {results['stage0_bootstrap']['build_time']['median_ms']:.1f} ms ({stage0_bytes:,} B)")
 print(f"Hello Binary Size:          Clack {cl_hello_size/1024:.1f} KiB | C {c_hello_size/1024:.1f} KiB | Rust {rs_hello_size/1024:.1f} KiB | Swift {sw_hello_size/1024:.1f} KiB | Go {go_hello_size/1024:.1f} KiB")
 print(f"JSON+SHA256 Cold Compile:   Clack {results['json_sha256_cli']['clack']['cold_release_compile']['median_ms']:.1f} ms | Rust Def {results['json_sha256_cli']['rust_default_release']['cold_release_compile']['median_ms']:.1f} ms | Rust LTO {results['json_sha256_cli']['rust_lto_release']['cold_release_compile']['median_ms']:.1f} ms | Go {results['json_sha256_cli']['go']['cold_compile']['median_ms']:.1f} ms | Swift {results['json_sha256_cli']['swift']['cold_compile']['median_ms']:.1f} ms")
@@ -545,4 +587,5 @@ print(f"JSON+SHA256 Edit Rebuild:   Clack {results['json_sha256_cli']['clack']['
 print(f"JSON+SHA256 Binary Size:    Clack {cl_app_size/1024:.1f} KiB | Swift {sw_size/1024:.1f} KiB | Rust LTO {rs_lto_size/1024:.1f} KiB | Rust Def {rs_def_size/1024:.1f} KiB | Go {go_app_size/1024:.1f} KiB")
 print(f"JSON+SHA256 50k Runtime:    Clack {results['json_sha256_cli']['clack']['runtime_50k_iters']['median_ms']:.2f} ms | Rust LTO {results['json_sha256_cli']['rust_lto_release']['runtime_50k_iters']['median_ms']:.2f} ms | Go {results['json_sha256_cli']['go']['runtime_50k_iters']['median_ms']:.2f} ms | Node {results['json_sha256_cli']['node']['runtime_50k_iters']['median_ms']:.2f} ms | PHP {results['json_sha256_cli']['php']['runtime_50k_iters']['median_ms']:.2f} ms | Python {results['json_sha256_cli']['python']['runtime_50k_iters']['median_ms']:.2f} ms | Swift {results['json_sha256_cli']['swift']['runtime_50k_iters']['median_ms']:.2f} ms | Ruby {results['json_sha256_cli']['ruby']['runtime_50k_iters']['median_ms']:.2f} ms")
 print(f"JSON+SHA256 50k Peak RSS:   Clack {results['json_sha256_cli']['clack']['peak_rss_bytes']/1048576:.2f} MiB | Rust {results['json_sha256_cli']['rust_lto_release']['peak_rss_bytes']/1048576:.2f} MiB | Go {results['json_sha256_cli']['go']['peak_rss_bytes']/1048576:.2f} MiB | Python {results['json_sha256_cli']['python']['peak_rss_bytes']/1048576:.2f} MiB | Node {results['json_sha256_cli']['node']['peak_rss_bytes']/1048576:.2f} MiB | Swift {results['json_sha256_cli']['swift']['peak_rss_bytes']/1048576:.2f} MiB")
+print(f"ML Q8 Dot + 10k SipHash Map: Clack {ml_bench_results['clack_q8_dot_4096x2000_plus_10k_map']['median_ms']:.2f} ms ({ml_out})")
 print(f"Compute 50M Loop Runtime:   Clack {loop_results['clack']['median_ms']:.2f} ms | C {loop_results['c']['median_ms']:.2f} ms | Rust {loop_results['rust']['median_ms']:.2f} ms | Go {loop_results['go']['median_ms']:.2f} ms | Swift {loop_results['swift']['median_ms']:.2f} ms | Java {loop_results['java']['median_ms']:.2f} ms | Node {loop_results['node']['median_ms']:.2f} ms | Python {loop_results['python']['median_ms']:.2f} ms")

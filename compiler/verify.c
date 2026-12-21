@@ -29,7 +29,7 @@ static bool mul(int64_t x,int64_t y,int64_t *z) {
 /* Affine terms are immutable symbols, not mutable local numbers. Non-affine
  * values still carry intervals. Zero symbol denotes an absent term. */
 typedef struct { int x,y; int64_t c; bool valid; } Form;
-typedef struct { int64_t lo,hi; bool known,nz; Form form; } Value;
+typedef struct { int64_t lo,hi; bool known,nz; Form form; bool dropped; } Value;
 typedef struct { Form a,b; TokenKind op; } Fact;
 #define MAX_FACTS 64
 typedef struct {
@@ -61,7 +61,7 @@ typedef struct {
     MirInst *args;
     bool pre,post;
 } Eval;
-static Value literal(int64_t n) { return (Value){n,n,true,n!=0,{0,0,n,true}}; }
+static Value literal(int64_t n) { return (Value){n,n,true,n!=0,{0,0,n,true},false}; }
 static Value range(int64_t lo,int64_t hi) { return (Value){.lo=lo,.hi=hi,.known=true,.nz=lo>0||hi<0}; }
 static int bits(const char *t) {
     if (!t || (*t!='i' && *t!='u')) return 0;
@@ -229,7 +229,7 @@ static Value resolve(Eval *ev,char *n) {
         }
     } else {
         int found=-1;
-        for (int i=0;i<f->local_count;i++) if (eq(n,f->locals[i].name)) {
+        for (int i=0;i<f->local_count;i++) if (eq(n,f->locals[i].name) && !ev->env->v[i].dropped) {
             if (found>=0) return (Value){0}; /* never guess across shadowing */
             found=i;
         }
@@ -243,6 +243,30 @@ static Value resolve(Eval *ev,char *n) {
         }
     }
     return (Value){0};
+}
+static Value resolve_const(Eval *ev,const char *n) {
+    if (!n || ev->c->s->module_count!=1) return (Value){0};
+    for (int i=0;i<ev->c->s->const_count;i++) {
+        Item *c=ev->c->s->all_consts[i];
+        if (c->kind==ITEM_CONST && eq(c->name,n) && c->init_expr && c->init_expr->kind==EXPR_INT) {
+            Value v=literal(c->init_expr->int_val);
+            return fits(v,c->value_type?c->value_type->name:NULL)?v:(Value){0};
+        }
+    }
+    return (Value){0};
+}
+static bool pure_cond(Expr *e) {
+    if (!e) return true;
+    switch (e->kind) {
+    case EXPR_INT: case EXPR_BOOL: case EXPR_FLOAT: case EXPR_STR: case EXPR_CHAR:
+    case EXPR_IDENT: case EXPR_PATH: return true;
+    case EXPR_BLOCK: return e->stmt_count==0 && pure_cond(e->tail_expr);
+    case EXPR_UNARY: return !e->is_mut_ref && pure_cond(operand(e));
+    case EXPR_BINARY: return pure_cond(e->lhs) && pure_cond(e->rhs);
+    case EXPR_FIELD: case EXPR_CAST: return pure_cond(e->lhs?e->lhs:e->callee);
+    case EXPR_METHOD_CALL: return eq(name(e),"len") && e->arg_count==0 && pure_cond(e->callee?e->callee:e->lhs);
+    default: return false;
+    }
 }
 static int64_t array_size(const char *t) {
     if (t && *t=='&') t+=!strncmp(t,"&mut ",5)?5:1;
@@ -439,8 +463,14 @@ static void execute(Context *c,Env *env,int b,int pos) {
         break;
     }
     case MIR_CALL: case MIR_FFI_CALL: calls(c,env,test,in,pos); break;
+    case MIR_DROP:
+        if (x>=0 && eq(in->str_val,"scope_end")) {
+            env->v[x]=(Value){.dropped=true};
+        }
+        break;
     case MIR_NOP:
-        if (expr && expr->kind==EXPR_IDENT && z>=0 && x<0) r=resolve(&ev,name(expr));
+        /* MIR emits NOP+EXPR_IDENT with x<0 only when lexical lookup found no local (i.e. a const). */
+        if (expr && expr->kind==EXPR_IDENT && z>=0 && x<0) r=resolve_const(&ev,name(expr));
         break;
     case MIR_UNSAFE_MARK:
         for (int i=0;i<c->f->local_count;i++) env->v[i]=fresh(c,i);
@@ -599,7 +629,7 @@ static void walk(Context *c,int id,Env *input,int depth) {
             if (single(cond) && (cond.lo!=0)!=truth) continue;
             Env *child=copy_env(c,env); if (!child) break;
             Eval ev={.c=c,.env=child,.result=-1};
-            if (refine(&ev,b->cond_expr,truth)) {
+            if (!pure_cond(b->cond_expr) || refine(&ev,b->cond_expr,truth)) {
                 if (counted && truth) {
                     /* One abstract iteration covers every visit. Discharge
                      * obligations through the usual all-path query machinery. */
@@ -630,6 +660,7 @@ static void verify_function(Context *c) {
         free(env);
     }
     if (c->incomplete) {
+        c->report->analysis_incomplete=true;
         for (int i=start;i<c->report->count;i++) c->report->obligations[i].status=OBLIG_UNPROVED;
         Check t={0}; MirInst in={.span=f->ast_item->span};
         query(c,&t,&in,"analysis_limit",NULL,false,false);
@@ -676,7 +707,9 @@ bool clack_verify_mir(Arena *arena,const SemaProgram *sema,MirProgram *mir,
             }
         }
     }
-    if (contract && ffi_ok && !report->unproved_count && !diags->error_count) report->assurance_level="contract-verified";
+    if (contract && ffi_ok && !report->unproved_count && !report->runtime_checked_count &&
+        !report->analysis_incomplete && !diags->error_count)
+        report->assurance_level="contract-verified";
     return !diags->error_count;
 }
 

@@ -391,8 +391,9 @@ static bool analyze(Build *b) {
     SourceFile *root = &b->ss.files[id];
     bool rust = root->is_rust_dialect || eq(extension(path), ".rs");
     TokenList tokens = {0};
-    if (!clack_lex(a, root, rust, &tokens, &b->diags)) return false;
+    if (!clack_lex(a, root, rust, &tokens, &b->diags)) { clack_token_list_free(&tokens); return false; }
     ModuleAst *mod = clack_parse(a, &tokens, id, b->project.name, &b->diags);
+    clack_token_list_free(&tokens);
     if (!mod || b->diags.error_count) return false;
     mod->rust_dialect |= rust;
     if (!clack_sema_check(a, &b->ss, mod, parent_dir(a, path), &b->sema, &b->diags) ||
@@ -499,10 +500,13 @@ static int link_inputs(Build *b, const char **argv, int n, bool mods, bool darwi
         argv[n++] = "-framework";
         argv[n++] = p->frameworks.v[k];
     }
-    bool http = *b->mod_libs[0] != 0, net = *b->mod_libs[1] != 0, thread = *b->mod_libs[2] != 0;
+    bool http = *b->mod_libs[0] != 0, net = *b->mod_libs[1] != 0, thread = *b->mod_libs[2] != 0, ml = *b->mod_libs[3] != 0;
     if (http) argv[n++] = msvc_abi ? "libcurl.lib" : "-lcurl";
     if ((http || net) && windows) argv[n++] = msvc_abi ? "ws2_32.lib" : "-lws2_32";
-    if ((http || thread) && !msvc_abi && !windows) argv[n++] = "-pthread";
+    if ((http || thread || ml) && !msvc_abi && !windows) argv[n++] = "-pthread";
+    if (b->req->strip_binary && !msvc_abi && !shared) {
+        argv[n++] = darwin ? "-Wl,-x" : "-Wl,-s";
+    }
     if (!msvc_abi) argv[n++] = "-lm";
     if (msvc && shared) {
         argv[n++] = "/link";
@@ -692,7 +696,7 @@ static bool compile_artifact(Build *b) {
     char *key = b->key;
     clack_sha256_hex_buf((const uint8_t *)b->c.data, b->c.len, sha);
     key_part(&extra, sha);
-    sb_printf(&extra, "%d:%d:%d:%d:", r->bench_mode, p->flags.n, p->libs.n, p->sources.n);
+    sb_printf(&extra, "%d:%d:%d:%d:%d:", r->bench_mode, r->strip_binary, p->flags.n, p->libs.n, p->sources.n);
     const Strings *options[] = {&p->flags, &p->frameworks, &p->packages, &p->pkg_cflags, &p->pkg_libs};
     for (size_t k = 0; k < COUNT(options); ++k) {
         sb_printf(&extra, "%d:", options[k]->n);
@@ -863,8 +867,12 @@ done:
     if (req->json_diag) {
         if (!ok && !b.diags.error_count)
             diag_add(&b.diags, DIAG_ERROR, "E0001", (Span){0}, "build failed", "see driver messages on stderr");
-        /* On success the test runner owns stdout; on failure it won't run. */
-        if (!req->test_mode || !ok) diag_print_json(&b.diags, &b.ss, stdout);
+        if (verify && ok && !b.diags.count) {
+            printf("{\"schema_version\":\"%s\",\"assurance_level\":\"%s\",\"proved\":%d,\"runtime_checked\":%d,\"unproved\":%d,\"diagnostics\":[]}\n",
+                   CLACK_SCHEMA_VERSION,
+                   b.proofs.assurance_level ? b.proofs.assurance_level : "checked",
+                   b.proofs.proved_count, b.proofs.runtime_checked_count, b.proofs.unproved_count);
+        } else if (!req->test_mode || !ok) diag_print_json(&b.diags, &b.ss, stdout);
         else if (b.diags.count) diag_print_json(&b.diags, &b.ss, stderr);
     } else if (b.diags.count) diag_print_human(&b.diags, &b.ss, stderr);
     cleanup_build(&b);
@@ -967,7 +975,7 @@ static bool write_new(Arena *a, const char *path, const char *text) {
 static bool write_manifest(Arena *a, const char *root, const char *name, bool library) {
     StrBuf s;
     sb_init(&s);
-    sb_printf(&s, "[package]\nname = \"%s\"\nversion = \"0.1.0\"\nentry = \"src/%s.cl\"\ncrate_type = \"%s\"\n",
+    sb_printf(&s, "[package]\nname = \"%s\"\nversion = \"0.1.0\"\nentry = \"src/%s.clack\"\ncrate_type = \"%s\"\n",
               name, library ? "lib" : "main", library ? "staticlib" : "bin");
     bool ok = write_new(a, join(a, root, "clack.toml"), s.data);
     sb_free(&s);
@@ -1140,7 +1148,7 @@ static bool value_token(TokenKind k) {
 
 static bool format_source(Arena *a, const SourceFile *file, StrBuf *out, DiagList *dl) {
     TokenList t = {0};
-    if (!clack_lex(a, file, file->is_rust_dialect, &t, dl) || dl->error_count) return false;
+    if (!clack_lex(a, file, file->is_rust_dialect, &t, dl) || dl->error_count) { clack_token_list_free(&t); return false; }
     Formatter f = {.out = out};
     size_t offset = 0;
     bool attr = false, inline_clause = false;
@@ -1149,7 +1157,7 @@ static bool format_source(Arena *a, const SourceFile *file, StrBuf *out, DiagLis
         TokenKind k = tok->kind, prev = f.prev;
         if (k == TOK_EOF) break;
         size_t start = tok->span.start, end = tok->span.end;
-        if (start < offset || end <= start || end > file->len) return false;
+        if (start < offset || end <= start || end > file->len) { clack_token_list_free(&t); return false; }
         bool gap = start != offset;
         fmt_trivia(&f, file->data + offset, file->data + start);
         TokenKind next = i + 1 < t.count ? t.items[i + 1].kind : TOK_EOF;
@@ -1207,15 +1215,17 @@ static bool format_source(Arena *a, const SourceFile *file, StrBuf *out, DiagLis
     check.data = out->data ? out->data : "";
     check.len = out->len;
     TokenList after = {0};
-    if (!clack_lex(a, &check, check.is_rust_dialect, &after, dl) || dl->error_count ||
-        t.count != after.count) return false;
-    for (int i = 0; i < t.count; ++i) {
-        if (t.items[i].kind != after.items[i].kind) return false;
+    bool ok = clack_lex(a, &check, check.is_rust_dialect, &after, dl) && !dl->error_count &&
+              t.count == after.count;
+    for (int i = 0; ok && i < t.count; ++i) {
+        if (t.items[i].kind != after.items[i].kind) { ok = false; break; }
         if (t.items[i].kind == TOK_EOF) break;
         Span l = t.items[i].span, r = after.items[i].span;
-        if (l.end - l.start != r.end - r.start || memcmp(file->data + l.start, check.data + r.start, l.end - l.start)) return false;
+        if (l.end - l.start != r.end - r.start || memcmp(file->data + l.start, check.data + r.start, l.end - l.start)) ok = false;
     }
-    return true;
+    clack_token_list_free(&after);
+    clack_token_list_free(&t);
+    return ok;
 }
 
 static int format_file(const char *path, bool check_only) {

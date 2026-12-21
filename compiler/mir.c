@@ -215,26 +215,61 @@ static int lower_match(Lower *l,Expr *e) {
 }
 static int lower_loop(Lower *l,Expr *e) {
     Scope *save=l->scope;
-    int it=lower(l,e->for_iter);
+    bool range_for = e->kind==EXPR_FOR && e->for_iter && e->for_iter->kind==EXPR_RANGE &&
+                     e->for_iter->lhs && e->for_iter->rhs && e->for_var;
+    int it=-1, var=-1, hi=-1;
+    if (range_for) {
+        char *rt = ty(e->for_iter->lhs);
+        if (!rt || eq(rt,"_")) rt = "i64";
+        int lo = lower(l, e->for_iter->lhs);
+        int raw_hi = lower(l, e->for_iter->rhs);
+        hi = local(l, NULL, rt, e->for_iter->rhs->span, false, false);
+        transfer(l, hi, raw_hi, e->for_iter->rhs);
+        var = local(l, e->for_var, rt, e->span, true, false);
+        transfer(l, var, lo, e->for_iter->lhs);
+    } else {
+        it=lower(l,e->for_iter);
+    }
     int head=block(l),body=block(l),exit=block(l);
     Loop loop={head,exit,save,l->loop}; l->loop=&loop;
     jump(l,head); l->b=head;
     emit(l,MIR_NOP,-1,-1,-1,e)->str_val="loop_head";
     if (e->invariant_expr) emit(l,MIR_INVARIANT,-1,-1,-1,e->invariant_expr);
-    if (e->kind==EXPR_FOR) {
+    if (range_for) {
+        int cmp=local(l,NULL,"bool",e->span,false,false);
+        MirInst *ci=emit(l,MIR_BINOP,cmp,var,hi,e->for_iter);
+        ci->bin_op=e->for_iter->range_inclusive?TOK_LE:TOK_LT;
+        /* Synthesize comparison against the snapshotted `hi` temp, never a live mutable var. */
+        Expr *v_ref=arena_alloc(l->a,sizeof(*v_ref));
+        *v_ref=(Expr){.kind=EXPR_IDENT,.span=e->span,.str_val=e->for_var,.resolved_type=l->f->locals[var].type_name};
+        Expr *h_ref=arena_alloc(l->a,sizeof(*h_ref));
+        *h_ref=(Expr){.kind=EXPR_IDENT,.span=e->for_iter->rhs->span,.str_val=l->f->locals[hi].name,.resolved_type=l->f->locals[hi].type_name};
+        Expr *c_expr=arena_alloc(l->a,sizeof(*c_expr));
+        *c_expr=(Expr){.kind=EXPR_BINARY,.span=e->for_iter->span,.op=ci->bin_op,.lhs=v_ref,.rhs=h_ref,.resolved_type="bool"};
+        branch(l,cmp,c_expr,body,exit);
+    } else if (e->kind==EXPR_FOR) {
         int more=local(l,NULL,"bool",e->span,false,false);
         emit(l,MIR_NOP,more,it,-1,e)->str_val="has_next";
         branch(l,more,NULL,body,exit);
     } else if (e->cond) { int c=lower(l,e->cond); branch(l,c,e->cond,body,exit); }
     else jump(l,body);
     l->b=body;
-    if (e->for_var) {
-        int var=local(l,e->for_var,"_",e->span,false,false);
-        emit(l,MIR_NOP,var,it,-1,e)->str_val="next";
+    if (!range_for && e->for_var) {
+        int fv=local(l,e->for_var,"_",e->span,false,false);
+        emit(l,MIR_NOP,fv,it,-1,e)->str_val="next";
     }
     Expr *b=e->then_branch?e->then_branch:e->tail_expr;
-    discard(l,lower(l,b),b); jump(l,head);
-    l->loop=loop.outer; l->scope=save; l->b=exit;
+    discard(l,lower(l,b),b);
+    if (range_for && open_block(l)) {
+        int one=local(l,NULL,l->f->locals[var].type_name,e->span,false,false);
+        emit(l,MIR_CONST_INT,one,-1,-1,e)->int_val=1;
+        MirInst *inc=emit(l,MIR_BINOP,var,var,one,e);
+        inc->bin_op=TOK_PLUS;
+    }
+    jump(l,head);
+    l->loop=loop.outer; l->b=exit;
+    cleanup(l,save,-1,e);
+    l->scope=save;
     return -1;
 }
 static int root_place(Lower *l,Expr *e) {
@@ -297,7 +332,7 @@ static int lower_call(Lower *l,Expr *e) {
     for (int i=0;i<count;i++) {
         MirInst *a=emit(l,borrow || (borrow_receiver && !i)?MIR_NOP:MIR_MOVE,-1,args[i],-1,e);
         a->str_val="arg"; a->int_val=i;
-        if (!i && write_receiver) a->bin_op=TOK_MUT;
+        if (!i && borrow_receiver) a->bin_op=write_receiver?TOK_MUT:TOK_AMP;
     }
     int dst=temp(l,e);
     if (!method && constructor(l,n)) wrap_linear(l,dst,args,count);
@@ -425,7 +460,7 @@ static int lower(Lower *l,Expr *e) {
 }
 /* Loans follow copies of references, and expire at their last CFG use. Keep
  * distinct incoming states rather than merging loans from exclusive arms. */
-typedef enum { UNINIT, INIT, MOVED } Status;
+typedef enum { UNINIT, INIT, MOVED, MIXED } Status;
 typedef enum { FREE, BORROWED_SHARED, BORROWED_MUT } Loan;
 /* A wrapper may hold loans of several different places. Intern immutable
  * lists so CFG state equality remains structural even on loop backedges. */
@@ -496,7 +531,7 @@ static void enqueue(Borrow *bc,int b,Place *p) {
                 /* Conservative join: if either path moved/uninit, mark non-INIT for non-linear; for linear keep INIT if either path might still need consumption. */
                 Status ns;
                 if (bc->l->f->locals[i].is_linear)
-                    ns=(a->status==INIT || q->status==INIT)?INIT:(a->status==MOVED || q->status==MOVED)?MOVED:UNINIT;
+                    ns=MIXED;
                 else
                     ns=(a->status==MOVED || q->status==MOVED)?MOVED:(a->status==UNINIT || q->status==UNINIT)?UNINIT:INIT;
                 if (ns!=a->status) { a->status=ns; changed=true; }
@@ -561,7 +596,7 @@ static void use(Borrow *bc,Place *p,int id,bool consume,bool write,Span sp) {
     MirLocal *v=&bc->l->f->locals[id];
     bool moving=consume && !v->is_copy;
     if (p[id].status!=INIT) {
-        borrow_error(bc,id,sp,v->is_linear && moving && p[id].status==MOVED?1:2); return;
+        borrow_error(bc,id,sp,v->is_linear && moving && (p[id].status==MOVED || p[id].status==MIXED)?1:2); return;
     }
     Loan active=loan(bc,p,id);
     if (active==BORROWED_MUT || (active && (moving || write))) borrow_error(bc,id,sp,3);
@@ -576,7 +611,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         for (int k=0;k<bc->n;k++) if (!live[k]) p[k].loans=0;
         if (in->op==MIR_DROP && x>=0) {
             /* Conditional drop: moved places have no initialized payload. */
-            if (p[x].status==INIT) {
+            if (p[x].status==INIT || (p[x].status==MIXED && f->locals[x].is_linear)) {
                 if (eq(in->str_val,"scope_end") && loan(bc,p,x)) borrow_error(bc,x,in->span,4);
                 else if (f->locals[x].is_linear) borrow_error(bc,x,in->span,0);
                 else use(bc,p,x,true,false,in->span);
@@ -591,12 +626,47 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         }
         /* Field and argument markers are contiguous before their consumer.
          * Capture the loans before moving each payload out of its slot. */
-        if (z<0 && x>=0 && (eq(in->str_val,"field") || eq(in->str_val,"arg")))
+        if (z<0 && x>=0 && (eq(in->str_val,"field") || eq(in->str_val,"arg"))) {
             payload=union_loans(bc,payload,p[x].loans);
+            if (eq(in->str_val,"arg") && in->int_val==0 && (in->bin_op==TOK_AMP || in->bin_op==TOK_MUT)) {
+                /* Track receiver borrow only if it can escape into the return value (checked at CALL). */
+                payload=include_loan(bc,payload,x,in->bin_op==TOK_MUT?BORROWED_MUT:BORROWED_SHARED);
+            }
+        }
         if (in->op==MIR_CALL || in->op==MIR_FFI_CALL) {
             MirLocal *result=&f->locals[z];
-            if (constructor(bc->l,in->str_val) || *result->type_name=='&' ||
-                (!result->is_copy && !eq(result->type_name,"String"))) value.loans=payload;
+            bool may_hold_ref = result->type_name && (strchr(result->type_name,'&')!=NULL || eq(result->type_name,"tuple"));
+            if (!may_hold_ref && result->type_name) {
+                /* Transitive check across user structs & enums (bounded depth). */
+                const char *queue[32]; int qh=0, qt=0;
+                queue[qt++]=result->type_name;
+                while (qh<qt && !may_hold_ref) {
+                    const char *tn=queue[qh++];
+                    for (int si=0;si<bc->l->s->struct_count;si++) {
+                        Item *st=bc->l->s->all_structs[si];
+                        if (!eq(st->name,tn)) continue;
+                        for (int fi=0;fi<st->field_count;fi++) {
+                            TypeExpr *ft=st->fields[fi].type;
+                            if (!ft) continue;
+                            if (ft->kind==TY_REF) { may_hold_ref=true; break; }
+                            if (ft->kind==TY_NAMED && ft->name && qt<32) queue[qt++]=ft->name;
+                        }
+                    }
+                    for (int ei=0;ei<bc->l->s->enum_count && !may_hold_ref;ei++) {
+                        Item *en=bc->l->s->all_enums[ei];
+                        if (!eq(en->name,tn)) continue;
+                        for (int vi=0;vi<en->variant_count && !may_hold_ref;vi++) {
+                            EnumVariant *v=&en->variants[vi];
+                            for (int ti=0;ti<v->tuple_count;ti++)
+                                if (v->tuple_types[ti] && v->tuple_types[ti]->kind==TY_REF) may_hold_ref=true;
+                            for (int fi=0;fi<v->struct_field_count;fi++)
+                                if (v->struct_fields[fi].type && v->struct_fields[fi].type->kind==TY_REF) may_hold_ref=true;
+                        }
+                    }
+                }
+            }
+            if (constructor(bc->l,in->str_val) || may_hold_ref)
+                value.loans=payload;
             payload=0;
         } else if (in->op==MIR_NOP && eq(in->str_val,"aggregate")) {
             value.loans=payload; payload=0;

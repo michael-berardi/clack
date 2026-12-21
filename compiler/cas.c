@@ -190,7 +190,11 @@ int clack_cc_args(const char **args, const char *cc, const char *version,
             args[n++] = "-ffunction-sections";
             args[n++] = "-fdata-sections";
             if (linking && strstr(target, "darwin")) args[n++] = "-Wl,-dead_strip";
-            if (linking && strstr(target, "linux")) args[n++] = "-Wl,--gc-sections";
+            if (linking && strstr(target, "linux")) {
+                args[n++] = "-Wl,--gc-sections";
+                args[n++] = "-Wl,-z,relro";
+                args[n++] = "-Wl,-z,now";
+            }
         }
         if (!opt) args[n++] = "-g";
         if (!strstr(target, "windows")) args[n++] = "-fPIC";
@@ -255,8 +259,13 @@ void clack_cas_compute_key(const SourceSet *ss, const char *compiler_sha,
     sb_free(&b);
 }
 
-static bool valid_key(const char *key) {
-    return key && strlen(key) == 64 && strspn(key, "0123456789abcdef") == 64;
+static bool is_hex64(const char *s) {
+    if (!s || strlen(s) != 64) return false;
+    for (int i = 0; i < 64; ++i) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
 }
 
 static bool plain_file(const char *path, bool directory) {
@@ -313,7 +322,7 @@ bool clack_install_artifact(const char *src, const char *dst, bool executable) {
 static bool bin_path(const char *key, char *out, size_t cap, bool create) {
     char root[PATH_CAP], name[80];
     clack_cas_root(root, sizeof(root));
-    if (!valid_key(key) || !*root || (create && !clack_mkdir_p(root))) return false;
+    if (!is_hex64(key) || !*root || (create && !clack_mkdir_p(root))) return false;
     snprintf(name, sizeof(name), "bin-%s", key);
     return join(out, cap, root, name);
 }
@@ -401,7 +410,7 @@ static void cas_unlock(Lock lock) {
 
 /* Optional runtime modules, in link order: a module may only depend on the
  * modules after it and on the core archive. */
-static const char *const rt_mods[CLACK_RT_MOD_COUNT] = {"http", "net", "thread"};
+static const char *const rt_mods[CLACK_RT_MOD_COUNT] = {"http", "net", "thread", "ml"};
 
 const char *clack_runtime_mod_name(int index) {
     return index >= 0 && index < CLACK_RT_MOD_COUNT ? rt_mods[index] : NULL;
@@ -413,7 +422,10 @@ unsigned clack_runtime_mods_used(const char *c_text) {
     static const struct { const char *needle; unsigned mod; } uses[] = {
         {"clack_http_", CLACK_RT_MOD_HTTP}, {"clack_net_", CLACK_RT_MOD_NET},
         {"clack_thread_", CLACK_RT_MOD_THREAD}, {"clack_mutex_", CLACK_RT_MOD_THREAD},
-        {"clack_chan_", CLACK_RT_MOD_THREAD}, {"clack_proc_run_batch", CLACK_RT_MOD_THREAD}
+        {"clack_chan_", CLACK_RT_MOD_THREAD}, {"clack_atomic_", CLACK_RT_MOD_THREAD},
+        {"clack_proc_run_batch", CLACK_RT_MOD_THREAD},
+        {"clack_ml_", CLACK_RT_MOD_ML}, {"clack_float_", CLACK_RT_MOD_ML},
+        {"clack_fs_mmap_", CLACK_RT_MOD_ML}, {"clack_ipc_shm_", CLACK_RT_MOD_ML}
     };
     unsigned mods = 0;
     if (!c_text) return 0;
@@ -432,7 +444,7 @@ static const char *runtime_dir_stem(const char *name) {
         size_t n = strlen(rt_mods[i]);
         if (!strncmp(name, rt_mods[i], n) && name[n] == '-') { stem = rt_mods[i]; name += n + 1; break; }
     }
-    return valid_key(name) ? stem : NULL;
+    return is_hex64(name) ? stem : NULL;
 }
 
 /* Compile exactly the bytes hashed, including the header. Publish both as one
@@ -738,7 +750,7 @@ static void visit_entry(CasStats *stats, char *path, const char *name, bool runs
         }
         if (gc && rmdir(path)) return;
     } else {
-        bool keyed = (!strncmp(name, "bin-", 4) || !strncmp(name, "sym-", 4)) && valid_key(name + 4);
+        bool keyed = (!strncmp(name, "bin-", 4) || !strncmp(name, "sym-", 4)) && is_hex64(name + 4);
         if ((!keyed && !(runs && run_artifact(name))) || !plain_file(path, false)) return;
         size = clack_file_size_bytes(path);
         if (gc && remove(path)) return;

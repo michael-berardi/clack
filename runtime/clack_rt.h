@@ -14,6 +14,12 @@
 #include <math.h>
 #include <limits.h>
 
+#ifdef _WIN32
+#define CLACK_EXPORT __declspec(dllexport)
+#else
+#define CLACK_EXPORT __attribute__((visibility("default")))
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -213,6 +219,7 @@ ClackVec clack_vec_clone_raw(ClackVec v);
 ClackVec clack_str_split(ClackString s, ClackString delim);
 ClackVec clack_str_lines(ClackString s);
 ClackString clack_str_join(ClackVec parts, ClackString sep);
+ClackVec clack_str_to_bytes(ClackString s);
 
 /* ---- Ordered Deterministic String-Keyed Map ---- */
 typedef struct ClackMapEntry {
@@ -225,6 +232,8 @@ typedef struct ClackMap {
     size_t len;
     size_t cap;
     size_t val_size;
+    size_t *index;     /* lazy open-addressed SipHash-2-4 bucket table (entry idx + 1; 0 = empty) */
+    size_t index_cap;  /* power of two; 0 for small maps (<= 16 entries) */
 } ClackMap;
 
 ClackMap clack_map_new(size_t val_size);
@@ -277,6 +286,7 @@ ClackJson *clack_json_str(ClackString s);
 ClackJson *clack_json_array(void);
 ClackJson *clack_json_object(void);
 void clack_json_array_push(ClackJson *arr, ClackJson *item);
+void clack_json_array_set(ClackJson *arr, size_t idx, ClackJson *item);
 void clack_json_object_set(ClackJson *obj, ClackString key, ClackJson *val);
 ClackJson *clack_json_object_get(ClackJson *obj, ClackString key);
 bool clack_json_object_has(ClackJson *obj, ClackString key);
@@ -331,6 +341,7 @@ bool clack_fs_read_to_string(ClackString path, ClackString *out, ClackString *er
 bool clack_fs_read_bytes(ClackString path, ClackVec *out, ClackString *err_out);
 bool clack_fs_write_str(ClackString path, ClackString content, ClackString *err_out);
 bool clack_fs_write_atomic(ClackString path, ClackString content, ClackString *err_out);
+bool clack_fs_append_str(ClackString path, ClackString content, ClackString *err_out);
 bool clack_fs_exists(ClackString path);
 bool clack_fs_is_dir(ClackString path);
 bool clack_fs_is_file(ClackString path);
@@ -408,6 +419,14 @@ void clack_net_close(int64_t fd);
 typedef int64_t (*ClackThreadFn)(int64_t arg);
 int64_t clack_thread_spawn(ClackThreadFn fn, int64_t arg);
 int64_t clack_thread_join(int64_t handle);
+int64_t clack_thread_available_parallelism(void);
+bool clack_thread_set_affinity(int64_t core_id);
+int64_t clack_atomic_new(int64_t init);
+int64_t clack_atomic_load(int64_t id, int64_t order);
+void clack_atomic_store(int64_t id, int64_t val, int64_t order);
+int64_t clack_atomic_fetch_add(int64_t id, int64_t delta, int64_t order);
+bool clack_atomic_cas(int64_t id, int64_t expected, int64_t desired, int64_t order);
+void clack_atomic_drop(int64_t id);
 int64_t clack_mutex_new(void);
 void clack_mutex_lock(int64_t id);
 void clack_mutex_unlock(int64_t id);
@@ -447,6 +466,46 @@ bool clack_proc_pipe_read_line(int64_t handle, int64_t timeout_ms, ClackString *
 void clack_proc_pipe_close_stdin(int64_t handle);
 int64_t clack_proc_pipe_wait(int64_t handle);
 void clack_proc_pipe_kill(int64_t handle);
+
+/* ---- Demand-linked ML, SIMD, FP-state, zero-copy mmap & IPC ---- */
+bool clack_float_set_flush_denormals(bool enable);
+bool clack_float_get_flush_denormals(void);
+float clack_ml_f16_to_f32(uint16_t h);
+uint16_t clack_ml_f32_to_f16(float x);
+float clack_ml_bf16_to_f32(uint16_t b);
+uint16_t clack_ml_f32_to_bf16(float x);
+float clack_ml_fp8_e4m3_to_f32(uint8_t v);
+uint8_t clack_ml_f32_to_fp8_e4m3(float x);
+float clack_ml_fp8_e5m2_to_f32(uint8_t v);
+uint8_t clack_ml_f32_to_fp8_e5m2(float x);
+float clack_ml_dot_f32(ClackVec a, ClackVec b);
+double clack_ml_dot_f64(ClackVec a, ClackVec b);
+int64_t clack_ml_dot_i8(ClackVec a, ClackVec b);
+float clack_ml_dot_q8_f32(ClackVec w, float scale, ClackVec x);
+ClackVec clack_ml_dequant_i8_f32(ClackVec q, float scale, float zero_point);
+ClackVec clack_ml_dequant_q4_f32(ClackVec packed, float scale);
+ClackVec clack_ml_matmul_f32(ClackVec a, ClackVec b, int64_t m, int64_t k, int64_t n);
+ClackVec clack_ml_softmax_f32(ClackVec x);
+ClackVec clack_ml_rmsnorm_f32(ClackVec x, ClackVec weight, float eps);
+ClackVec clack_ml_gelu_f32(ClackVec x);
+ClackVec clack_ml_silu_f32(ClackVec x);
+ClackVec clack_ml_bytes_to_f32(ClackVec bytes);
+ClackVec clack_ml_f32_to_bytes(ClackVec vals);
+int64_t clack_fs_mmap_open(ClackString path);
+int64_t clack_fs_mmap_len(int64_t handle);
+ClackVec clack_fs_mmap_read_bytes(int64_t handle, int64_t offset, int64_t len);
+ClackVec clack_fs_mmap_read_f32(int64_t handle, int64_t byte_offset, int64_t count);
+ClackVec clack_fs_mmap_read_f16_as_f32(int64_t handle, int64_t byte_offset, int64_t count);
+ClackVec clack_fs_mmap_read_bf16_as_f32(int64_t handle, int64_t byte_offset, int64_t count);
+bool clack_fs_mmap_advise(int64_t handle, int64_t mode);
+bool clack_fs_mmap_lock(int64_t handle);
+void clack_fs_mmap_close(int64_t handle);
+int64_t clack_ipc_shm_create(ClackString name, int64_t size_bytes);
+int64_t clack_ipc_shm_open(ClackString name);
+bool clack_ipc_shm_write(int64_t handle, int64_t offset, ClackVec data);
+ClackVec clack_ipc_shm_read(int64_t handle, int64_t offset, int64_t len);
+void clack_ipc_shm_close(int64_t handle);
+bool clack_ipc_shm_unlink(ClackString name);
 
 #ifdef __cplusplus
 }

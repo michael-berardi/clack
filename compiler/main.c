@@ -23,6 +23,7 @@ static void help(FILE *out) {
           "  --emit-antt DIR          Export proof obligations\n"
           "  --emit-header PATH       Emit a C header\n"
           "  --no-cache               Bypass shared cache reads and writes\n"
+          "  --strip                  Strip local/debug symbols from output binary\n"
           "  --json                   Machine-readable diagnostics or status\n"
           "  -v, --verbose            Show compiler commands and cache hits\n"
           "  -V, --version            Print version\n"
@@ -80,6 +81,7 @@ int main(int argc, char **argv) {
         else if (eq(a, "--release")) req.release = true;
         else if (eq(a, "--strict")) req.verify_strict = true;
         else if (eq(a, "--no-cache")) req.no_cache = true;
+        else if (eq(a, "--strip")) req.strip_binary = true;
         else if (eq(a, "--verbose") || eq(a, "-v")) req.verbose = true;
         else {
             struct { const char *flag; const char **dest; } options[] = {

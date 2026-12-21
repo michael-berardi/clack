@@ -52,6 +52,13 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__) || defined(__GLIBC__)
+#include <execinfo.h>
+#define CLACK_HAS_BACKTRACE 1
+#endif
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 #endif
 
 /* Allocation and diagnostics */
@@ -66,6 +73,18 @@ void clack_panic_fmt(const char *file, int line, const char *fmt, ...) {
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fputc('\n', stderr);
+#ifdef CLACK_HAS_BACKTRACE
+    const char *bt = getenv("CLACK_BACKTRACE");
+    if (!bt || strcmp(bt, "0") != 0) {
+        void *frames[32];
+        int n = backtrace(frames, 32);
+        if (n > 1) {
+            fputs("stack backtrace:\n", stderr);
+            fflush(stderr);
+            backtrace_symbols_fd(frames + 1, n - 1, STDERR_FILENO);
+        }
+    }
+#endif
     fflush(stderr);
     abort();
 }
@@ -723,14 +742,117 @@ ClackString clack_str_join(ClackVec parts, ClackString sep) {
     return out;
 }
 
+ClackVec clack_str_to_bytes(ClackString s) {
+    ClackVec v = clack_vec_with_cap(1, s.len);
+    if (s.len) {
+        memcpy(v.data, s.data, s.len);
+        v.len = s.len;
+    }
+    return v;
+}
+
+/* ---- OS-entropy-seeded SipHash-2-4 (HashDoS-proof O(1) map indexing) ---- */
+static uint64_t g_sip_k0 = 0, g_sip_k1 = 0;
+static volatile int g_sip_ready = 0;
+
+static void sip_init_seed(void) {
+    if (g_sip_ready) return;
+    uint64_t keys[2] = {0, 0};
+#if defined(__APPLE__)
+    arc4random_buf(keys, sizeof keys);
+#elif defined(__linux__)
+    if (getrandom(keys, sizeof keys, 0) != (ssize_t)sizeof keys) {
+        keys[0] = (uint64_t)(uintptr_t)&keys ^ (uint64_t)getpid();
+        keys[1] = (uint64_t)time(NULL) * UINT64_C(0x9e3779b97f4a7c15);
+    }
+#elif defined(CLACK_OS_WINDOWS)
+    keys[0] = (uint64_t)GetTickCount64() ^ ((uint64_t)GetCurrentProcessId() << 32);
+    keys[1] = (uint64_t)(uintptr_t)&keys * UINT64_C(0x9e3779b97f4a7c15);
+#else
+    keys[0] = (uint64_t)(uintptr_t)&keys ^ (uint64_t)time(NULL);
+    keys[1] = keys[0] * UINT64_C(0x9e3779b97f4a7c15) ^ UINT64_C(0xbf58476d1ce4e5b9);
+#endif
+    g_sip_k0 = keys[0];
+    g_sip_k1 = keys[1];
+    g_sip_ready = 1;
+}
+
+static inline uint64_t sip_rotl(uint64_t x, int b) { return (x << b) | (x >> (64 - b)); }
+
+#define SIPROUND do { \
+    v0 += v1; v1 = sip_rotl(v1, 13); v1 ^= v0; v0 = sip_rotl(v0, 32); \
+    v2 += v3; v3 = sip_rotl(v3, 16); v3 ^= v2; \
+    v0 += v3; v3 = sip_rotl(v3, 21); v3 ^= v0; \
+    v2 += v1; v1 = sip_rotl(v1, 17); v1 ^= v2; v2 = sip_rotl(v2, 32); \
+} while (0)
+
+static uint64_t siphash24(const uint8_t *in, size_t len) {
+    if (!g_sip_ready) sip_init_seed();
+    uint64_t v0 = UINT64_C(0x736f6d6570736575) ^ g_sip_k0;
+    uint64_t v1 = UINT64_C(0x646f72616e646f6d) ^ g_sip_k1;
+    uint64_t v2 = UINT64_C(0x6c7967656e657261) ^ g_sip_k0;
+    uint64_t v3 = UINT64_C(0x7465646279746573) ^ g_sip_k1;
+    uint64_t b = ((uint64_t)len) << 56;
+    const uint8_t *end = in + (len & ~(size_t)7);
+    for (; in != end; in += 8) {
+        uint64_t m;
+        memcpy(&m, in, 8);
+        v3 ^= m;
+        SIPROUND; SIPROUND;
+        v0 ^= m;
+    }
+    switch (len & 7) {
+    case 7: b |= ((uint64_t)in[6]) << 48; /* fallthrough */
+    case 6: b |= ((uint64_t)in[5]) << 40; /* fallthrough */
+    case 5: b |= ((uint64_t)in[4]) << 32; /* fallthrough */
+    case 4: b |= ((uint64_t)in[3]) << 24; /* fallthrough */
+    case 3: b |= ((uint64_t)in[2]) << 16; /* fallthrough */
+    case 2: b |= ((uint64_t)in[1]) << 8;  /* fallthrough */
+    case 1: b |= ((uint64_t)in[0]); break;
+    default: break;
+    }
+    v3 ^= b;
+    SIPROUND; SIPROUND;
+    v0 ^= b;
+    v2 ^= 0xff;
+    SIPROUND; SIPROUND; SIPROUND; SIPROUND;
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+#define MAP_HASH_THRESHOLD 16u
+
+static void map_rebuild_index(ClackMap *m, size_t new_cap) {
+    size_t *idx = clack_calloc(new_cap, sizeof(size_t));
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < m->len; ++i) {
+        ClackString k = m->entries[i].key;
+        size_t pos = (size_t)siphash24((const uint8_t *)k.data, k.len) & mask;
+        while (idx[pos]) pos = (pos + 1) & mask;
+        idx[pos] = i + 1;
+    }
+    free(m->index);
+    m->index = idx;
+    m->index_cap = new_cap;
+}
+
 ClackMap clack_map_new(size_t val_size) {
-    ClackMap m = {NULL, 0, 0, val_size};
+    ClackMap m = {NULL, 0, 0, val_size, NULL, 0};
     return m;
 }
 
 static size_t map_index(const ClackMap *m, ClackString key) {
-    for (size_t i = 0; i < m->len; ++i)
-        if (clack_str_eq(key, m->entries[i].key)) return i;
+    if (!m->index) {
+        for (size_t i = 0; i < m->len; ++i)
+            if (clack_str_eq(key, m->entries[i].key)) return i;
+        return m->len;
+    }
+    size_t mask = m->index_cap - 1;
+    size_t pos = (size_t)siphash24((const uint8_t *)key.data, key.len) & mask;
+    while (m->index[pos]) {
+        size_t idx = m->index[pos] - 1;
+        if (clack_str_eq(key, m->entries[idx].key)) return idx;
+        pos = (pos + 1) & mask;
+    }
     return m->len;
 }
 
@@ -742,8 +864,19 @@ void clack_map_set_raw(ClackMap *m, ClackString key, const void *val) {
     }
     ClackMapEntry e = {clack_str_clone(key), clack_alloc(m->val_size)};
     if (m->val_size) memcpy(e.val, val, m->val_size);
-    m->entries = grow_array(m->entries, &m->cap, size_add(i, 1), sizeof e);
-    m->entries[m->len++] = e;
+    m->entries = grow_array(m->entries, &m->cap, size_add(m->len, 1), sizeof e);
+    size_t new_i = m->len++;
+    m->entries[new_i] = e;
+    if (!m->index) {
+        if (m->len > MAP_HASH_THRESHOLD) map_rebuild_index(m, 64);
+    } else if (m->len * 10 >= m->index_cap * 7) {
+        map_rebuild_index(m, m->index_cap * 2);
+    } else {
+        size_t mask = m->index_cap - 1;
+        size_t pos = (size_t)siphash24((const uint8_t *)e.key.data, e.key.len) & mask;
+        while (m->index[pos]) pos = (pos + 1) & mask;
+        m->index[pos] = new_i + 1;
+    }
 }
 
 void *clack_map_get_raw(ClackMap *m, ClackString key) {
@@ -764,6 +897,15 @@ bool clack_map_remove(ClackMap *m, ClackString key) {
     map_entry_drop(&m->entries[i]);
     --m->len;
     memmove(m->entries + i, m->entries + i + 1, (m->len - i) * sizeof *m->entries);
+    if (m->index) {
+        if (m->len <= MAP_HASH_THRESHOLD) {
+            free(m->index);
+            m->index = NULL;
+            m->index_cap = 0;
+        } else {
+            map_rebuild_index(m, m->index_cap);
+        }
+    }
     return true;
 }
 
@@ -777,8 +919,10 @@ void clack_map_drop(ClackMap *m) {
     if (!m) return;
     for (size_t i = 0; i < m->len; ++i) map_entry_drop(&m->entries[i]);
     free(m->entries);
+    free(m->index);
     m->entries = NULL;
-    m->len = m->cap = 0;
+    m->index = NULL;
+    m->len = m->cap = m->index_cap = 0;
 }
 
 /* JSON nodes own their children. Keys and string arguments are borrowed and
@@ -924,6 +1068,17 @@ void clack_json_array_push(ClackJson *arr, ClackJson *item) {
     REQUIRE(arr && arr->kind == CLACK_JSON_ARRAY && arr != item, "invalid JSON array insertion");
     if (arr->arena) arr->arena->mixed = true;
     json_append(arr, item ? item : clack_json_null());
+}
+
+void clack_json_array_set(ClackJson *arr, size_t idx, ClackJson *item) {
+    REQUIRE(arr && arr->kind == CLACK_JSON_ARRAY && arr != item, "invalid JSON array assignment");
+    REQUIRE(idx < arr->u.arr.len, "JSON array index out of bounds");
+    ClackJson *old = arr->u.arr.items[idx];
+    if (old == item) return;
+    if (!item) item = clack_json_null();
+    if (arr->arena && item->arena != arr->arena) arr->arena->mixed = true;
+    arr->u.arr.items[idx] = item;
+    clack_json_free(old);
 }
 
 static ClackJsonPair *json_pair(const ClackJson *obj, ClackString key) {
@@ -2046,6 +2201,34 @@ bool clack_fs_write_str(ClackString path, ClackString content, ClackString *err_
     return write_and_close(f, content) || fs_error(err_out, "write", path);
 }
 
+bool clack_fs_append_str(ClackString path, ClackString content, ClackString *err_out) {
+    if (!path_ok(path)) return fs_error(err_out, "append", path);
+#ifdef CLACK_OS_WINDOWS
+    wchar_t *name = win_wide(path);
+    if (!name) return fs_error(err_out, "append", path);
+    FILE *f = _wfopen(name, L"ab");
+    free(name);
+    if (!f) return fs_error(err_out, "append", path);
+    return write_and_close(f, content) || fs_error(err_out, "append", path);
+#else
+    int fd = open(path.data, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+    if (fd < 0) return fs_error(err_out, "append", path);
+    size_t sent = 0;
+    bool ok = true;
+    while (sent < content.len) {
+        ssize_t n = write(fd, content.data + sent, content.len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        sent += (size_t)n;
+    }
+    if (close(fd) != 0) ok = false;
+    return ok || fs_error(err_out, "append", path);
+#endif
+}
+
 bool clack_fs_rename(ClackString src, ClackString dst, ClackString *err_out) {
     bool ok = false;
     if (path_ok(src) && path_ok(dst)) {
@@ -2518,8 +2701,11 @@ static void run_child(ClackString program, ClackVec args, ClackString cwd,
     int64_t start = timed ? clack_time_monotonic_ns() : 0;
     pid_t child = made == 3 ? fork() : -1;
     if (child == 0) {
-        if ((!timed || setpgid(0, 0) == 0) &&
-            dup2(pipes[0][1], STDOUT_FILENO) >= 0 && dup2(pipes[1][1], STDERR_FILENO) >= 0 &&
+        /* Best-effort process group isolation: parent also calls setpgid(child, child)
+         * after fork. On macOS XNU, concurrent setpgid(0, 0) can return EPERM when the
+         * parent wins the race; never abort execv on a harmless setpgid EPERM. */
+        if (timed) (void)setpgid(0, 0);
+        if (dup2(pipes[0][1], STDOUT_FILENO) >= 0 && dup2(pipes[1][1], STDERR_FILENO) >= 0 &&
             (!cwd.len || chdir(cwd.data) == 0)) {
             /* No PATH search is needed for batch workers. Preserve execvp's
              * script fallback for executable files without a shebang. */
@@ -2588,7 +2774,7 @@ static void run_child(ClackString program, ClackVec args, ClackString cwd,
         }
     }
     if (expired || (active && !captured)) {
-        if (timed) kill(-child, SIGKILL);
+        if (timed && getpgid(child) == child) kill(-child, SIGKILL);
         kill(child, SIGKILL);
         if (expired) clack_str_push_cstr(&r->stderr_str, "\nprocess timeout exceeded");
     }
