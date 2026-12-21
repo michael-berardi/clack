@@ -1,6 +1,7 @@
 /* Clack Stage 0: project loading, compilation, tooling and commands. */
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700 /* realpath in glibc */
 #endif
 #include "clack.h"
 #include <ctype.h>
