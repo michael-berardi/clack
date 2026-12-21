@@ -542,6 +542,19 @@ static bool publish_runtime(const char *root, const char *name, const char *stem
     return ok;
 }
 
+/* The C compiler and linker read these on their own, so they are inputs like any flag: a binary built for macOS 13
+ * must never be answered with one cached for macOS 27. Unset variables leave the key as it was. */
+void clack_cc_env_key(StrBuf *b) {
+    static const char *const names[] = {
+        "MACOSX_DEPLOYMENT_TARGET", "SDKROOT", "DEVELOPER_DIR", "CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH",
+        "COMPILER_PATH", "GCC_EXEC_PREFIX", "CCC_OVERRIDE_OPTIONS", "CL", "_CL_", "LINK", "_LINK_", "INCLUDE", "LIB",
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        const char *value = getenv(names[i]);
+        if (value && *value) { key_field(b, names[i]); key_field(b, value); }
+    }
+}
+
 static void runtime_key(StrBuf *b, const char *tag, int opt, const char *src, size_t slen,
                         const char *hdr, size_t hlen, const char *target, const char *cc,
                         const char *version, char hdr_sha[65], char key[65]) {
@@ -555,6 +568,7 @@ static void runtime_key(StrBuf *b, const char *tag, int opt, const char *src, si
     key_field(b, target);
     key_field(b, cc);
     key_field(b, version);
+    clack_cc_env_key(b);
     clack_sha256_hex_buf((const uint8_t *)b->data, b->len, key);
     sb_free(b);
 }

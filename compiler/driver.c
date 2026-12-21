@@ -26,6 +26,7 @@
 bool clack_executable_path(char *, size_t);
 int clack_spawn(const char *const *, StrBuf *, bool, bool);
 bool clack_cc_version(const char *, char *, size_t);
+void clack_cc_env_key(StrBuf *);
 bool clack_is_msvc(const char *);
 int clack_cc_args(const char **, const char *, const char *, const char *, int, bool);
 bool clack_private_dir(const char *, char *, size_t);
@@ -686,6 +687,7 @@ static bool compile_artifact(Build *b) {
     sb_init(&extra);
     key_part(&extra, b->version);
     key_part(&extra, b->cc);
+    clack_cc_env_key(&extra);
     key_part(&extra, basename_of(rt_dir));
     sb_printf(&extra, "%u:", have);
     for (int i = 0; i < CLACK_RT_MOD_COUNT; ++i)
