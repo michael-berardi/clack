@@ -7,7 +7,7 @@ However, both Rattle's own threat-model disclosures and independent source audit
 document severe practical, soundness, and machine-learning architecture walls.
 Clack addresses each one directly:
 
-| Rattle Limitation / ML Architectural Contour | Clack v0.5.0 Solution | Regression Test |
+| Rattle Limitation / ML Architectural Contour | Clack v0.5.1 Solution | Regression Test |
 |---|---|---|
 | **AI-model refusal gatekeeper & `--unproved` breaking memory safety** | 100% local, deterministic MIR prover (zero network/LLM dependency); ordinary `checked` builds remain memory-safe with zero-UB runtime guards; honest `contract-verified` requires 0 unproved & 0 runtime-checked obligations | `tests/run_tests.sh` (`v050/honest-assurance-level*`, `trust/*`) |
 | **No `f16`/`bf16`/`fp8`, scalar SIMD int->float spills, VNNI FFI lockout, missing `erf`/`exp`/`tanh`** | Demand-linked `std::ml` module (`clack_ml.c`) with exact `f16`/`bf16`/`fp8_e4m3`/`fp8_e5m2`, ARM64 NEON/dotprod & x86_64 AVX2/FMA kernels (`dot_f32`, `dot_i8`, `dot_q8_f32`, `dequant_i8_f32`, `dequant_q4_f32`, `matmul_f32`, `softmax_f32`, `rmsnorm_f32`, `gelu_f32`, `silu_f32`), plus complete typed `std::math` (`exp`, `log`, `tanh`, `erf`, `erfc`, `fma`, `isfinite`, `isnan`, etc.) — **zero** binary bloat when unused | `tests/run_tests.sh` (`v050/ml-formats-simd-math*`) |
