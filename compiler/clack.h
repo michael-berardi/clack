@@ -551,6 +551,7 @@ typedef struct MirLocal {
     bool is_copy;
     bool is_param;
     signed char refs;       /* its value, or what it refers to, can hold references: 1 yes, -1 no, 0 not known */
+    TypeExpr *full;         /* the whole type, with what a container holds, where it is known; type_name leaves that out */
     Span span;
 } MirLocal;
 
