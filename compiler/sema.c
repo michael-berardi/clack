@@ -43,6 +43,7 @@ typedef struct {
     char *self;
     const char *base_dir;
     char *mod_name; /* module being collected; NULL for the root */
+    char **mods; int mod_count,mod_cap; /* the path of every module */
 } Sema;
 static void error(Sema *s, const char *code, Span sp, const char *msg, const char *note) {
     diag_add(s->d,DIAG_ERROR,code,sp,msg,note);
@@ -81,6 +82,12 @@ static char *join_path(Sema *s,const char *a,const char *b) {
     return r;
 }
 static void load_mod(Sema *s,Item *it,const char *dir,int depth) {
+    if (s->mod_count==s->mod_cap) {
+        char **grown=arena_alloc(s->a,sizeof(char *)*(size_t)(s->mod_cap=s->mod_cap?2*s->mod_cap:16));
+        if (s->mod_count) memcpy(grown,s->mods,sizeof(char *)*(size_t)s->mod_count);
+        s->mods=grown;
+    }
+    s->mods[s->mod_count++]=join_path(s,s->mod_name,it->name);
     static const char *suffix[]={".clack",".cl",".rt",".rs","/mod.clack","/mod.cl"};
     char base[4096],path[4096];
     clack_path_join_buf(dir,it->name,base,sizeof(base));
@@ -469,6 +476,28 @@ static Item *at_path(Sema *s,Item **items,int n,const char *base,const char *pat
     size_t prefix=(size_t)(name-path);
     return in_module(items,n,join_path(s,base,prefix>=2?arena_strndup(s->a,path,prefix-2):NULL),name);
 }
+static bool is_module(Sema *s,const char *path) {
+    if (!path || !*path) return true;
+    for (int i=0;i<s->mod_count;i++) if (eq(s->mods[i],path)) return true;
+    return false;
+}
+/* The module that `path` names in the module `base`, by way of the `use`s there if need be. False when there is none. */
+static bool module_at(Sema *s,const char *base,const char *path,int hops,char **found) {
+    const char *start,*rest=path;
+    bool fixed=anchored(s,base,&rest,&start);
+    *found=join_path(s,start,rest);
+    if (is_module(s,*found)) return true;
+    const char *colon=strstr(rest,"::");
+    size_t first=colon?(size_t)(colon-rest):strlen(rest);
+    for (int i=0;hops && i<s->p->use_count;i++) {
+        Item *u=s->p->all_uses[i];
+        if (same_module(u->module,start) && strlen(u->name)==first && !strncmp(u->name,rest,first) && !eq(last(u->use_path),"*") &&
+            module_at(s,start,join_path(s,u->use_path,colon?colon+2:NULL),hops-1,found)) return true;
+    }
+    if (fixed) return false;
+    *found=join_path(s,NULL,rest);
+    return is_module(s,*found);
+}
 typedef struct Walk { const char *module,*path; struct Walk *next; } Walk;
 typedef struct Via { Item *use; const struct Via *next; } Via;
 /* What `path` names in the module `base`: an item there, or else what a `use` in that module brings in (`use a::b;`,
@@ -486,18 +515,21 @@ static Found walk(Sema *s,Item **items,int n,const char *base,const char *path,W
         Item *u=s->p->all_uses[i];
         const char *from=u->use_path,*tail=last(from),*start;
         if (!same_module(u->module,base) || eq(tail,"*")!=(star==1)) continue;
-        bool busy=false;
-        for (const Via *v=via;v;v=v->next) busy|=v->use==u;
-        if (busy) continue;
-        Via now={u,via};
-        char *full=NULL;
-        if (star) { if (tail>=from+2) full=join_path(s,arena_strndup(s->a,from,(size_t)(tail-from-2)),path); }
-        else if (strlen(u->name)==first && !strncmp(u->name,path,first)) full=join_path(s,from,colon?colon+2:NULL);
-        if (!full) continue;
-        const char *rest=full;
-        bool fixed=anchored(s,base,&rest,&start);
-        Found f=walk(s,items,n,start,rest,seen,&now);
-        if (!f.fits && !fixed) f=walk(s,items,n,NULL,rest,seen,&now);
+        Found f={0};
+        if (star) {
+            char *module;
+            if (tail>=from+2 && module_at(s,base,arena_strndup(s->a,from,(size_t)(tail-from-2)),8,&module)) f=walk(s,items,n,module,path,seen,via);
+        } else {
+            if (strlen(u->name)!=first || strncmp(u->name,path,first)) continue;
+            bool busy=false;
+            for (const Via *v=via;v;v=v->next) busy|=v->use==u;
+            if (busy) continue;
+            Via now={u,via};
+            const char *rest=join_path(s,from,colon?colon+2:NULL);
+            bool fixed=anchored(s,base,&rest,&start);
+            f=walk(s,items,n,start,rest,seen,&now);
+            if (!f.fits && !fixed) f=walk(s,items,n,NULL,rest,seen,&now);
+        }
         if (f.fits) fit(&r,f.item);
         if (f.fits>1) r.fits+=f.fits;
         if (r.fits) r.near=star?1:2;
@@ -513,6 +545,11 @@ static Found resolve(Sema *s,Item **items,int n,Expr *e,const char *name) {
         for (int i=0;i<n;i++) if (!items[i]->is_method && eq(items[i]->name,name)) return (Found){items[i],1,2};
         return r;
     }
+    /* Most names are of a type or of the library: no item has it, and no `use` gives it to one. */
+    bool possible=false;
+    for (int i=0;i<n && !possible;i++) possible=!items[i]->is_method && eq(items[i]->source_name,name);
+    for (int i=0;i<s->p->use_count && !possible;i++) possible=eq(s->p->all_uses[i]->name,name) && !eq(last(s->p->all_uses[i]->use_path),name);
+    if (!possible) return r;
     if (e && e->path_len>1) {
         char *whole=NULL;
         for (int i=0;i<e->path_len;i++) whole=join_path(s,whole,e->path_segs[i]);

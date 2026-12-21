@@ -30,7 +30,7 @@ refused() {
 }
 prints() {
   program "$2"
-  local got; got=$("$clack" run "$tmp/p.cl" 2>&1 | tail -1)
+  local got; got=$("$clack" run "$tmp/p.cl" 2>&1 | tail -1) || true
   if [ "$got" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected [$3], got [$got]"; bad=1; fi
 }
 refused "a field behind *l, twice" 'fn two(a: &mut i64, b: &mut i64) { *a = 1; *b = 2; } fn f(l: &mut L) { two(&mut (*l).n, &mut (*l).n); } fn main() { let mut l = L { n: 0 }; f(&mut l); }'
@@ -75,6 +75,27 @@ prints "a map keeps its own copy of a key" 'fn main() { let mut m = Map::new(); 
 prints "writes through *p, one after another" 'fn f(v: &mut Vec<i64>) { v.push(1); (*v)[0] += 1; *v = vec![7]; (*v).push(8); } fn main() { let mut v: Vec<i64> = Vec::new(); f(&mut v); println!("{} {}", v.len(), v[0]); }' "2 7"
 refused "a parameter handed on to a function that stores in it" 'fn put(w: &mut Vec<&i64>, r: &i64) { w.push(r); } fn f(w: &mut Vec<&i64>) { let x: i64 = 1; put(w, &x); } fn main() { let mut w: Vec<&i64> = Vec::new(); f(&mut w); println!("{}", *w[0]); }'
 prints "a parameter handed on with something that lives long enough" 'fn put(w: &mut Vec<&i64>, r: &i64) { w.push(r); } fn f(w: &mut Vec<&i64>, r: &i64) { put(w, r); } fn main() { let x: i64 = 6; let mut w: Vec<&i64> = Vec::new(); f(&mut w, &x); println!("{}", *w[0]); }' 6
+# What a library method takes out of a value is still lent from wherever it was.
+two='fn set(a: &mut i64, b: &mut i64) { *a = 10; *b = 20; }'
+refused "a local through Some and unwrap" 'fn get() -> &i64 { let x: i64 = 42; let o = Some(&x); o.unwrap() } fn main() { println!("{}", *get()); }'
+refused "a local through a vector and pop" 'fn get() -> &i64 { let x: i64 = 42; let v = vec![&x]; v.pop().unwrap() } fn main() { println!("{}", *get()); }'
+refused "an unwrapped &mut beside a new one" "$two fn main() { let mut x: i64 = 0; let o = Some(&mut x); let y = o.unwrap(); set(y, &mut x); }"
+refused "an unwrapped &mut passed twice" "$two fn main() { let mut x: i64 = 0; let o = Some(&mut x); let r = o.unwrap(); set(r, r); }"
+refused "one &mut unwrapped twice" "$two fn main() { let mut x: i64 = 0; let o = Some(&mut x); let a = o.unwrap(); let b = o.unwrap(); set(a, b); }"
+refused "a popped &mut beside a new one" "$two fn main() { let mut x: i64 = 0; let mut v: Vec<&mut i64> = Vec::new(); v.push(&mut x); let r = v.pop().unwrap(); set(r, &mut x); }"
+prints "a number unwrapped from a vector that then grows" 'fn main() { let mut v: Vec<i64> = vec![1, 2]; let x = v.pop().unwrap(); v.push(3); println!("{} {}", x, v.len()); }' "2 2"
+prints "a string joined from references" 'fn main() { let mut s = String::from("a"); let t = String::from("b"); let v = vec![&s, &t]; let j = v.join("-"); s.push_str("c"); println!("{} {}", j, s); }' "a-b ac"
+refused "a store through what a call returned" 'struct P { p: &i64 } fn at(h: &mut P) -> &mut P { h } fn stash(h: &mut P) { let x: i64 = 42; at(h).p = &x; } fn main() { let a: i64 = 1; let mut h = P { p: &a }; stash(&mut h); println!("{}", *h.p); }'
+refused "a store through * of what a call returned" 'fn at(h: &mut &i64) -> &mut &i64 { h } fn stash(h: &mut &i64) { let x: i64 = 42; *at(h) = &x; } fn main() { let a: i64 = 1; let mut h = &a; stash(&mut h); println!("{}", *h); }'
+# Whether a function keeps an argument is read from its body, and from those it calls.
+prints "an argument that is only read" 'struct P { p: &i64 } impl P { fn add(&mut self, n: &i64) -> i64 { *self.p + *n } } fn sum(h: &mut P, n: &i64) -> i64 { h.add(n) } fn outer(h: &mut P) -> i64 { let y: i64 = 7; sum(h, &y) + h.add(&y) } fn main() { let x: i64 = 5; let mut h = P { p: &x }; println!("{}", outer(&mut h)); }' 24
+refused "an argument kept three calls down" 'struct P { p: &i64 } impl P { fn keep(&mut self, n: &i64) { self.p = n; } } fn c(h: &mut P, n: &i64) { h.keep(n); } fn b(h: &mut P, n: &i64) { c(h, n); } fn outer(h: &mut P) { let y: i64 = 7; b(h, &y); } fn main() { let x: i64 = 5; let mut h = P { p: &x }; outer(&mut h); println!("{}", *h.p); }'
+refused "an argument kept by functions that call each other" 'struct P { p: &i64 } fn a(h: &mut P, n: &i64, k: i64) { if k > 0 { b(h, n, k - 1); } } fn b(h: &mut P, n: &i64, k: i64) { if k > 0 { a(h, n, k - 1); } else { h.p = n; } } fn outer(h: &mut P) { let y: i64 = 7; a(h, &y, 3); } fn main() { let x: i64 = 5; let mut h = P { p: &x }; outer(&mut h); println!("{}", *h.p); }'
+prints "a &mut variable lent to a function that reads" 'fn show(x: &i64) -> i64 { *x } fn main() { let mut n: i64 = 7; let r = &mut n; let a = show(r); *r = 9; println!("{} {}", a, show(r)); }' "7 9"
+refused "a &mut variable written while such a loan is held" 'fn same(x: &i64) -> &i64 { x } fn main() { let mut n: i64 = 7; let r = &mut n; let a = same(r); *r = 9; println!("{}", *a); }'
+# A method is the receiver type'"'"'s own, whatever other types call theirs.
+refused "push while an element is lent, another type having a push" 'struct M { n: i64 } impl M { fn push(&self, z: i64) {} } fn main() { let mut v = vec![1, 2]; let r = &v[0]; v.push(3); println!("{}", *r); }'
+prints "len of a vector, another type having a consuming len" 'struct M { n: i64 } impl M { fn len(self) -> usize { 5 } } fn main() { let v = vec![1, 2]; println!("{} {}", v.len(), v.len()); }' "2 2"
 # An element's type is only known when code is generated; a reference to one still has to be of the right type.
 prints "a reference to an element, its type written out" 'fn set(n: &mut i64) { *n = 5; } fn main() { let mut v: Vec<i64> = vec![1, 2]; set(&mut v[1]); let r: &i64 = &v[1]; let w: Vec<Vec<i64>> = vec![vec![7]]; let s: &Vec<i64> = &w[0]; println!("{} {}", *r, s[0]); }' "5 7"
 mistyped() {
@@ -85,4 +106,7 @@ mistyped() {
 mistyped "an element of another type passed by reference" 'fn f(s: &String) -> usize { s.len() } fn main() { let v: Vec<i64> = vec![1]; println!("{}", f(&v[0])); }'
 mistyped "an element of a narrower type passed by reference" 'fn f(n: &mut i32) { *n = 5; } fn main() { let mut v: Vec<i64> = vec![1]; f(&mut v[0]); println!("{}", v[0]); }'
 mistyped "an inner vector of another type" 'fn f(s: &Vec<String>) -> usize { s[0].len() } fn main() { let v: Vec<Vec<i64>> = vec![vec![1]]; println!("{}", f(&v[0])); }'
+mistyped "a &mut to an element that is a shared reference" 'fn f(v: &mut i64) { *v = 42; } fn main() { let x: i64 = 12; let mut v: Vec<&i64> = vec![&x]; f(&mut v[0]); println!("{}", x); }'
+mistyped "a &mut to an element where a &mut to a reference is due" 'fn f(v: &mut &i64, w: &i64) { *v = w; } fn main() { let x: i64 = 12; let mut v: Vec<i64> = vec![42]; f(&mut v[0], &x); println!("{}", v[0]); }'
+mistyped "an inner vector of a type with _ in its name" 'struct My_Item { n: i64, m: i64 } fn f(v: &mut Vec<My_Item>) { v[0].m = 55; } fn main() { let mut v: Vec<Vec<i64>> = vec![vec![42, 111]]; f(&mut v[0]); println!("{}", v[0][1]); }'
 exit "$bad"
