@@ -15,6 +15,7 @@
 - `std::regex` supports `{n}`, `{n,}` and `{n,m}`. These patterns used to match nothing, silently. Patterns that would expand past a fixed size are refused, so they cannot exhaust memory.
 
 ### Build
+- Editing a header that a project's C source includes, or a library it links through `-L`, now rebuilds the program. Only the C sources themselves were in the cache key, so the old program was returned.
 - The cache key includes the C toolchain's environment (`MACOSX_DEPLOYMENT_TARGET`, `SDKROOT`, `CPATH`, `AR` and the like), so a binary built for one macOS version is never answered with one cached for another.
 
 ## v0.5.1 (2026-12-21)
