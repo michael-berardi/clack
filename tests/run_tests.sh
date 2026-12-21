@@ -13,6 +13,8 @@ FAIL=0
 pass() { PASS=$((PASS + 1)); printf "  [PASS] %s\n" "$1"; }
 fail() { FAIL=$((FAIL + 1)); printf "  [FAIL] %s\n" "$1"; }
 
+sha256() { if command -v shasum >/dev/null; then shasum -a 256 "$1"; else sha256sum "$1"; fi; }
+
 expect_diag() {
   local label="$1"; local code="$2"; shift 2
   local out rc=0
@@ -139,13 +141,13 @@ fn main() { println!("version-1"); }
 CL
 "$CLACK" build -o "$TMP/cache_bin" --emit-evidence "$TMP/ev1.json" "$TMP/cache_a.cl"
 out1="$("$TMP/cache_bin")"
-hash1="$(shasum -a 256 "$TMP/cache_bin" | awk '{print $1}')"
+hash1="$(sha256 "$TMP/cache_bin" | awk '{print $1}')"
 cat << 'CL' > "$TMP/cache_a.cl"
 fn main() { println!("version-2"); }
 CL
 "$CLACK" build -o "$TMP/cache_bin" --emit-evidence "$TMP/ev2.json" "$TMP/cache_a.cl"
 out2="$("$TMP/cache_bin")"
-hash2="$(shasum -a 256 "$TMP/cache_bin" | awk '{print $1}')"
+hash2="$(sha256 "$TMP/cache_bin" | awk '{print $1}')"
 if [ "$out1" = "version-1" ] && [ "$out2" = "version-2" ] && [ "$hash1" != "$hash2" ] \
    && grep -q "\"binary_sha256\":\"$hash2\"" "$TMP/ev2.json"; then
   pass "trust/stale-cache-invalidation + binary-sha256-evidence-binding"
