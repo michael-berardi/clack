@@ -100,7 +100,7 @@ with tempfile.TemporaryDirectory() as tmp:
         if edit == 'archive':
             archive(8)
         elif edit:
-            (root / edit).write_text((root / edit).read_text().replace('7', '8'))
+            (root / edit).write_text((root / edit).read_text().replace('7', '8') if (root / edit).exists() else '')
         if edit:
             assert once() == ('8', 'miss' if expect == 'hit' else expect), what
 
@@ -110,11 +110,22 @@ with tempfile.TemporaryDirectory() as tmp:
     case('-include', {'c/n.c': source.replace('#include "v.h"\n', ''), 'c/v.h': value}, 'c_flags = ["-include", "@/c/v.h"]\n', 'c/v.h')
     for variable in ('CPATH', 'C_INCLUDE_PATH'):
         case(variable, {'c/n.c': source, 'far/v.h': value}, '', 'far/v.h', [(variable, '/nowhere:@/far')])
-    case('a name only the preprocessor knows', {'c/n.c': source.replace('#include "v.h"', '#define NAME "v.h"\n#include NAME'), 'c/v.h': value}, '', 'c/v.h', expect='uncached')
+    case('a name only the preprocessor knows', {'c/n.c': source.replace('#include "v.h"', '#define NAME "v.h"\n#include NAME'), 'c/v.h': value}, '', 'c/v.h')
     links = {'c/n.c': '#include <stdint.h>\nlong long lib(void);\nint64_t n(void) { return lib(); }\n'}
     case('LIBRARY_PATH', links, 'link_libs = ["one"]\n', 'archive', [('LIBRARY_PATH', '@/ext')])
     case('-L and -l among the options', links, 'c_flags = ["-Lext", "-lone"]\n', 'archive')
     case('a file named in a linker option', links, 'c_flags = ["-Wl,@/ext/libone.a"]\n', 'archive')
     case('an include cycle under two spellings', {'c/n.c': source, 'c/s/x.h': '', 'c/v.h': '#ifndef H\n#define H\n#include "s/../v.h"\n#include "./v.h"\n#define V 7\n#endif\n'}, '', 'c/v.h')
+    case('a comment before the directive', {'c/n.c': source.replace('#include "v.h"', '/* local */ #include "v.h"'), 'c/v.h': value}, '', 'c/v.h')
+    case('a byte-order mark', {'c/n.c': '\ufeff#include "v.h"\nlong long n(void) { return V; }\n', 'c/v.h': value}, '', 'c/v.h')
+    case('a header that a forced header includes', {'c/n.c': source.replace('#include "v.h"\n', ''), 'c/w.h': '#include "v.h"\n', 'c/v.h': value}, 'c_flags = ["-include", "@/c/w.h"]\n', 'c/v.h')
+    case('a file whose mere presence counts', {'c/n.c': '#if __has_include("w.h")\n#define V 8\n#else\n#define V 7\n#endif\nlong long n(void) { return V; }\n'}, '', 'c/w.h')
+    case('a file the assembler reads', {'c/n.c': source.replace('return V;', 'return V; /**/ } __asm__(".if 0\\n.incbin \\"none\\"\\n.endif"); int64_t unused(void) { return 0;'), 'c/v.h': value}, '', 'c/v.h', expect='uncached')
+    case('a library the linker is told to find', links, 'c_flags = ["-Wl,-L@/ext,-lone"]\n', 'archive', expect='uncached')
+    if sys.platform == 'darwin':
+        kit = {'c/n.c': source.replace('"v.h"', '<Kit/v.h>'), 'fw/Kit.framework/Headers/v.h': value}
+        case('a framework header', kit, 'c_flags = ["-Ffw"]\n', 'fw/Kit.framework/Headers/v.h')
+    # Without any C source, a forced header still reaches the generated program.
+    case('a forced header alone', {'src/main.cl': 'extern "C" { #[axiom] fn n() -> i64; }\nfn main() { println!("{}", unsafe { n() }); }\n', 'clack.toml': '[package]\nname = "one"\nversion = "0.1.0"\nedition = "2026"\nentry = "src/main.cl"\n[build]\nc_flags = ["-include", "@/v.h"]\n', 'v.h': 'static long long n(void) { return 7; }\n'}, '', 'v.h')
     case('a device in a branch that is never taken', {'c/n.c': source.replace('#include "v.h"', '#if 0\n#include "/dev/zero"\n#endif\n#define V 7')}, '', None)
 PY

@@ -975,6 +975,7 @@ static const Builtin *builtin(Text n) {
     }
     return NULL;
 }
+bool clack_is_library_fn(const char *path) { return builtin(path)!=NULL; }
 static Text join_arg(CG *g,Text args,Text next) { return *args?fmt(g,"%s, %s",args,next):next; }
 static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
     Text name=b->symbol,t=b->ret,args="";
@@ -991,7 +992,7 @@ static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
              * symbol. Only the exact fn(i64) -> i64 shape matches ClackThreadFn. */
             Expr *f=e->args[0];
             Text fname=f->kind==EXPR_IDENT || f->kind==EXPR_PATH?path(g,f):"";
-            Item *fn=*fname && !lookup(g->vars,last(fname)).code?function(g,fname):NULL;
+            Item *fn=*fname && (f->names_item || !lookup(g->vars,last(fname)).code)?function(g,fname):NULL;
             if (!fn || fn->generic_count || fn->param_count!=1 || !eq(ctype(g,param_type(g,&fn->params[0],NULL)),"int64_t") ||
                 !eq(ctype(g,ret_type(g,fn,NULL)),"int64_t")) {
                 error(g,f->span,"std::thread::spawn expects a function `fn(i64) -> i64` as its first argument");
@@ -1141,9 +1142,9 @@ static Value named(CG *g,Expr *e,Text want) {
     Text n=last(full);
     if (n-full>=2) owner=canon(g,last(arena_strndup(&g->mem,full,(size_t)(n-full-2))));
     if (!call && e->kind!=EXPR_STRUCT_LIT) {
-        Value x=n==full?lookup(g->vars,n):(Value){0};  /* a path names an item, whatever variables there are */
+        Value x=n==full && !e->names_item?lookup(g->vars,n):(Value){0};  /* a path names an item, whatever variables there are */
         if (x.code) return x;
-        Item *c=find(g->p->all_consts,g->p->const_count,n);
+        Item *c=e->names_item || n==full?find(g->p->all_consts,g->p->const_count,n):NULL;
         if (c && c->init_expr) {  /* a constant is worked out where it was written: no variable here can stand in for its names */
             Binding *here=g->vars; g->vars=NULL;
             x=expr(g,c->init_expr,c->value_type?type(g,c->value_type):want); g->vars=here;

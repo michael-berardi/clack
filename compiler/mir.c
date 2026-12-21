@@ -67,9 +67,9 @@ static int lookup(Lower *l,char *n) {
     for (Scope *sc=l->scope;sc;sc=sc->prev) if (eq(l->f->locals[sc->id].name,n)) return sc->id;
     return -1;
 }
-/* The local an expression names. A path of several parts (`crate::X`) names an item, whatever locals there are. */
+/* The local an expression names; -1 when it names an item, whatever locals there are. */
 static int local_named(Lower *l,Expr *e) {
-    return e && (e->kind==EXPR_IDENT || e->kind==EXPR_PATH) && e->path_len<2?lookup(l,name(e)):-1;
+    return e && (e->kind==EXPR_IDENT || e->kind==EXPR_PATH) && e->path_len<2 && !e->names_item?lookup(l,name(e)):-1;
 }
 static int block(Lower *l) {
     MirFunc *f=l->f;
@@ -366,7 +366,7 @@ static void wrap_linear(Lower *l,int dst,int *args,int count) {
     }
 }
 static Item *user_fn(Lower *l,Expr *target,const char *n) {
-    if (!n || !target || (target->path_len>1 && eq(target->path_segs[0],"std")) || lookup(l,(char *)n)>=0) return NULL;
+    if (!n || !target || (target->path_len>1 && eq(target->path_segs[0],"std")) || (!target->names_item && lookup(l,(char *)n)>=0)) return NULL;
     for (int i=0;i<l->s->fn_count;i++) if (!l->s->all_fns[i]->is_method && eq(l->s->all_fns[i]->name,n)) return l->s->all_fns[i];
     return NULL;
 }
@@ -1013,6 +1013,7 @@ static void serialize_expr(StrBuf *s,Expr *e) {
     sb_printf(s,"(%d,%d,%lld,%d,%d;",e->kind,e->op,(long long)e->int_val,e->bool_val,e->is_mut_ref);
     text(s,e->str_val); text(s,e->method_name); text(s,e->resolved_type);
     for (int i=0;i<e->path_len;i++) text(s,e->path_segs[i]);
+    if (e->names_item) sb_push_str(s,"item:");
     serialize_expr(s,e->lhs); serialize_expr(s,e->rhs); serialize_expr(s,e->callee);
     for (int i=0;i<e->arg_count;i++) serialize_expr(s,e->args[i]);
     for (int i=0;i<e->stmt_count;i++) {

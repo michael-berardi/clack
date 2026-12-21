@@ -331,8 +331,9 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     char msg[256]; snprintf(msg,sizeof(msg),"type mismatch: expected %s, found %s",want,got);
     error(s,"CL3003",e->span,msg,NULL);
 }
-/* `near`: the item is of the module itself or was brought in by a `use`, rather than merely the only one of that name. */
-typedef struct { Item *item; int fits; bool near; } Found;
+/* `near`: 2 when the item is of the module itself or a `use` says its name, 1 when a `use` of everything brings it in, 0 when
+ * it is merely the only one of that name. */
+typedef struct { Item *item; int fits,near; } Found;
 static Found resolve(Sema *,Item **,int,Expr *,const char *);
 static bool const_named(Sema *s,const char *name) { return name && resolve(s,s->p->all_consts,s->p->const_count,NULL,name).fits; }
 static void bind(Sema *s,char *name,char *t,Span sp,bool mut) {
@@ -468,52 +469,64 @@ static Item *at_path(Sema *s,Item **items,int n,const char *base,const char *pat
     size_t prefix=(size_t)(name-path);
     return in_module(items,n,join_path(s,base,prefix>=2?arena_strndup(s->a,path,prefix-2):NULL),name);
 }
-/* What `path` names through the `use`s of this module: `use a::b;`, `use a::b::name;` or `use a::b::*;`. One that says the
- * name wins over a `*`; two that name different items leave the name ambiguous. */
-static Found imported(Sema *s,Item **items,int n,const char *here,const char *path) {
-    const char *colon=strchr(path,':');
+typedef struct Walk { const char *module,*path; struct Walk *next; } Walk;
+typedef struct Via { Item *use; const struct Via *next; } Via;
+/* What `path` names in the module `base`: an item there, or else what a `use` in that module brings in (`use a::b;`,
+ * `use a::b::name as c;`, `use a::b::*;`), followed from module to module. A `use` that says the name wins over a `*`; two
+ * that lead to different items leave it ambiguous. `seen` ends circles, and so does `via`: no `use` is its own source. */
+static Found walk(Sema *s,Item **items,int n,const char *base,const char *path,Walk **seen,const Via *via) {
+    Found r={0};
+    for (Walk *w=*seen;w;w=w->next) if (same_module(w->module,base) && eq(w->path,path)) return r;
+    Walk *step=arena_alloc(s->a,sizeof(*step)); *step=(Walk){base,path,*seen}; *seen=step;
+    Item *it=at_path(s,items,n,base,path);
+    if (it) return (Found){it,1,2};
+    const char *colon=strstr(path,"::");
     size_t first=colon?(size_t)(colon-path):strlen(path);
-    Found by[2]={{0},{0}};
-    for (int i=0;i<s->p->use_count;i++) {
+    for (int star=0;star<2 && !r.fits;star++) for (int i=0;i<s->p->use_count;i++) {
         Item *u=s->p->all_uses[i];
-        if (!same_module(u->module,here)) continue;
-        const char *from=u->use_path,*tail=last(from),*base;
-        bool star=eq(tail,"*");
-        if (!star) tail=u->name;
+        const char *from=u->use_path,*tail=last(from),*start;
+        if (!same_module(u->module,base) || eq(tail,"*")!=(star==1)) continue;
+        bool busy=false;
+        for (const Via *v=via;v;v=v->next) busy|=v->use==u;
+        if (busy) continue;
+        Via now={u,via};
         char *full=NULL;
         if (star) { if (tail>=from+2) full=join_path(s,arena_strndup(s->a,from,(size_t)(tail-from-2)),path); }
-        else if (strlen(tail)==first && !strncmp(tail,path,first)) full=join_path(s,from,colon?colon+2:NULL);
+        else if (strlen(u->name)==first && !strncmp(u->name,path,first)) full=join_path(s,from,colon?colon+2:NULL);
         if (!full) continue;
         const char *rest=full;
-        bool fixed=anchored(s,here,&rest,&base);
-        Item *it=at_path(s,items,n,base,rest);
-        if (!it && !fixed) it=at_path(s,items,n,NULL,rest);
-        if (it) { by[star].near=true; fit(&by[star],it); }
+        bool fixed=anchored(s,base,&rest,&start);
+        Found f=walk(s,items,n,start,rest,seen,&now);
+        if (!f.fits && !fixed) f=walk(s,items,n,NULL,rest,seen,&now);
+        if (f.fits) fit(&r,f.item);
+        if (f.fits>1) r.fits+=f.fits;
+        if (r.fits) r.near=star?1:2;
     }
-    return by[by[0].fits?0:1];
+    if (!r.fits && colon) r=walk(s,items,n,join_path(s,base,arena_strndup(s->a,path,first)),colon+2,seen,via);
+    return r;
 }
 static Found resolve(Sema *s,Item **items,int n,Expr *e,const char *name) {
     Found r={0};
-    const char *here=s->fn?s->fn->module:s->mod_name,*base;
-    if (!e || e->path_len<2) {
-        for (int i=0;i<n;i++) if (!items[i]->is_method && eq(items[i]->name,name) && !eq(items[i]->source_name,name)) return (Found){items[i],1,true};
-        Item *own=in_module(items,n,here,name);
-        if (own) return (Found){own,1,true};
-        r=imported(s,items,n,here,name);
-        if (r.fits) return r;
+    Walk *seen=NULL;
+    const char *here=s->fn?s->fn->module:s->mod_name,*base,*path=name;
+    if (e && e->names_item) {
+        for (int i=0;i<n;i++) if (!items[i]->is_method && eq(items[i]->name,name)) return (Found){items[i],1,2};
+        return r;
+    }
+    if (e && e->path_len>1) {
+        char *whole=NULL;
+        for (int i=0;i<e->path_len;i++) whole=join_path(s,whole,e->path_segs[i]);
+        path=whole;
+    }
+    bool fixed=anchored(s,here,&path,&base);
+    r=walk(s,items,n,fixed?base:here,path,&seen,NULL);
+    if (r.fits || fixed) return r;
+    if (!strstr(path,"::")) {
         for (int i=0;i<n;i++) if (!items[i]->is_method && eq(items[i]->source_name,name)) fit(&r,items[i]);
         return r;
     }
-    char *whole=NULL;
-    for (int i=0;i<e->path_len;i++) whole=join_path(s,whole,e->path_segs[i]);
-    const char *path=whole;
-    if (anchored(s,here,&path,&base)) { r.item=at_path(s,items,n,base,path); r.fits=r.item!=NULL; return r; }
-    r.item=at_path(s,items,n,here,path);
-    if (r.item) { r.fits=1; return r; }
-    r=imported(s,items,n,here,path);
+    r=walk(s,items,n,NULL,path,&seen,NULL);
     if (r.fits) return r;
-    r.item=at_path(s,items,n,NULL,path);
-    if (r.item) { r.fits=1; return r; }
     /* A module may also be named without the ones around it, as long as that leaves no doubt. */
     size_t q=strlen(path)-strlen(name)-2;
     for (int i=0;i<n;i++) {
@@ -523,30 +536,66 @@ static Found resolve(Sema *s,Item **items,int n,Expr *e,const char *name) {
     }
     return r;
 }
+/* The library function a `use std::...;` of this module brings in under the name written here, by its full path. */
+static char *library_import(Sema *s,Expr *e) {
+    const char *here=s->fn?s->fn->module:s->mod_name,*first=ename(e);
+    if (!e || e->names_item || !first) return NULL;
+    if (e->path_len>1) first=e->path_segs[0];
+    for (int i=0;i<s->p->use_count;i++) {
+        Item *u=s->p->all_uses[i];
+        if (!same_module(u->module,here) || !eq(u->name,first) || strncmp(u->use_path,"std::",5)) continue;
+        char *full=u->use_path;
+        for (int k=1;k<e->path_len;k++) full=join_path(s,full,e->path_segs[k]);
+        if (clack_is_library_fn(full)) return full;
+    }
+    return NULL;
+}
+/* From here on the expression names this item and nothing else: later stages go by the item's own name. */
 static void rewrite(Sema *s,Expr *e,Item *found,const char *name) {
-    if (!e || (eq(found->name,name) && e->path_len<2)) return;
+    if (!e) return;
+    e->names_item=true;
+    if (eq(found->name,name) && e->path_len<2) return;
     e->path_segs=arena_alloc(s->a,sizeof(char *)); e->path_segs[0]=found->name;
     e->path_len=1; e->str_val=found->name;
+}
+static void rewrite_library(Sema *s,Expr *e,char *full) {
+    int n=1;
+    for (const char *c=full;(c=strstr(c,"::"));c+=2) n++;
+    e->path_segs=arena_alloc(s->a,sizeof(char *)*(size_t)n); e->path_len=0; e->str_val=full;
+    for (const char *c=full;c;) {
+        const char *end=strstr(c,"::");
+        e->path_segs[e->path_len++]=arena_strndup(s->a,c,end?(size_t)(end-c):strlen(c));
+        c=end?end+2:NULL;
+    }
 }
 static Item *ambiguous(Sema *s,Expr *e,const char *name,bool report) {
     if (report) error(s,"CL3002",e?e->span:(Span){0},"ambiguous name; write the full module path before it",name);
     return NULL;
 }
-/* The function an expression names, or NULL. The expression is rewritten to that function's unique name. */
+static bool relative(Expr *e) { return e && e->path_len>1 && (eq(e->path_segs[0],"crate") || eq(e->path_segs[0],"self") || eq(e->path_segs[0],"super")); }
+/* The function an expression names, declared here or in C, or NULL. The expression is rewritten to that function's unique
+ * name, or to the full path of the library function it stands for. */
 static Item *named_fn(Sema *s,Expr *e,const char *name,bool report) {
     if (!name || std_path(e)) return NULL;
     SemaProgram *p=s->p;
     Found fn=resolve(s,p->all_fns,p->fn_count,e,name),ext=resolve(s,p->all_extern_fns,p->extern_fn_count,e,name);
     const char *here=s->fn?s->fn->module:s->mod_name;
-    if (ext.fits && fn.fits) {  /* the one in this module wins, as it does between two functions */
-        if (same_module(ext.item->module,here) && !same_module(fn.item->module,here)) return NULL;
-        if (ext.near && !fn.near) return NULL;
-        if (!same_module(fn.item->module,here) && fn.near==ext.near && (!e || e->path_len<2)) return ambiguous(s,e,name,report);
+    bool single=!e || e->path_len<2;
+    bool fn_own=fn.item && same_module(fn.item->module,here),ext_own=ext.item && same_module(ext.item->module,here);
+    char *library=library_import(s,e);
+    if (library && !(single && (fn_own || ext_own))) {
+        if (fn.near==2 || ext.near==2) return ambiguous(s,e,name,report);
+        rewrite_library(s,e,library); return NULL;
     }
-    if (fn.fits>1) return ambiguous(s,e,name,report);
-    if (fn.item) { rewrite(s,e,fn.item,name); return fn.item; }
+    if (fn.fits && ext.fits) {  /* the one in this module wins, then the one a `use` says, as between two functions */
+        if (single && fn_own==ext_own && fn.near==ext.near) return ambiguous(s,e,name,report);
+        if (fn_own==ext_own?ext.near>fn.near:ext_own) fn=(Found){0}; else ext=(Found){0};
+    }
+    if (fn.fits>1 || ext.fits>1) return ambiguous(s,e,name,report);
+    Item *it=fn.item?fn.item:ext.item;
+    if (it) { rewrite(s,e,it,name); return it; }
     const char *q=qualifier(e);
-    if (ext.fits || (q && std_module(q))) return NULL;
+    if ((q && std_module(q)) || (relative(e) && e->path_len==2)) return NULL;
     Item *any=NULL;
     for (int i=0;i<p->impl_count;i++) for (int j=0;j<p->all_impls[i]->method_count;j++) {
         Item *m=p->all_impls[i]->methods[j];
@@ -556,31 +605,50 @@ static Item *named_fn(Sema *s,Expr *e,const char *name,bool report) {
     }
     return any;
 }
+static bool in_c(Sema *s,Item *it) {
+    for (int i=0;i<s->p->extern_fn_count;i++) if (s->p->all_extern_fns[i]==it) return true;
+    return false;
+}
 static Item *named_const(Sema *s,Expr *e,const char *name) {
     if (!name || std_path(e)) return NULL;
     Found c=resolve(s,s->p->all_consts,s->p->const_count,e,name);
     if (c.fits>1) return ambiguous(s,e,name,true);
-    if (c.item && !eq(c.item->name,name)) rewrite(s,e,c.item,name);
+    if (c.item) rewrite(s,e,c.item,name);
     return c.item;
 }
-static Item *named_method(Sema *s,const char *name) {
-    for (int i=0;i<s->p->fn_count;i++) if (s->p->all_fns[i]->is_method && eq(s->p->all_fns[i]->name,name)) return s->p->all_fns[i];
-    return NULL;
+/* The method that a call on a value of this type means: the type's own. Where the type is not known here, any of that name
+ * will do for its effects, and `vague` says that several types have one. */
+static Item *named_method(Sema *s,const char *name,char *recv,bool *vague) {
+    char *t=recv; Item *any=NULL;
+    while (t && *t=='&') t=deref(t);
+    if (eq(t,"Self") && s->self) t=s->self;
+    size_t len=t?strcspn(t,"<"):0;
+    bool told=!unknown(t);
+    for (int i=0;i<s->p->impl_count;i++) for (int j=0;j<s->p->all_impls[i]->method_count;j++) {
+        const char *of=s->p->all_impls[i]->target_type;
+        Item *m=s->p->all_impls[i]->methods[j];
+        if (!eq(m->name,name)) continue;
+        if (told) { if (of && strcspn(of,"<")==len && !strncmp(of,t,len)) return m; }
+        else if (any) *vague=true;
+        else any=m;
+    }
+    return any;
 }
 static char *visit(Sema *,Expr *);
 static char *lookup(Sema *s,Expr *e) {
     char *name=ename(e);
-    if (e->path_len<2) for (Binding *b=s->env;b;b=b->next) if (eq(b->name,name)) return b->type;
+    if (e->path_len<2 && !e->names_item) for (Binding *b=s->env;b;b=b->next) if (eq(b->name,name)) return b->type;
     Item *c=named_const(s,e,name);
     if (c) return c->value_type?type(s,c->value_type):c->init_expr?c->init_expr->resolved_type:"_";
     if (s->contract==2 && eq(name,"result")) return type(s,s->fn->ret_type);
     if (e->path_len>1 && FIND(enum,e->path_segs[e->path_len-2])) return e->path_segs[e->path_len-2];
     if (eq(name,"None")) return "Option";
-    if (named_fn(s,e,name,true) || (!std_path(e) && FIND(extern_fn,name))) return "fn";
+    if (named_fn(s,e,name,true)) return "fn";
     if (FIND(struct,name)) return name;
     for (int i=0;i<s->p->enum_count;i++) if (lookup_variant(s->p->all_enums[i],name)) return s->p->all_enums[i]->name;
     if (name && e->kind==EXPR_IDENT && *name>='a' && *name<='z' && !eq(name,"old") && !eq(name,"new"))
         error(s,"CL3005",e->span,"undefined variable",name);
+    else if (relative(e)) error(s,"CL3005",e->span,"undefined name",name);
     return "_";
 }
 static bool io_path(Expr *e) {
@@ -607,6 +675,7 @@ static void effects(Sema *s,Span sp,unsigned flags) {
         error(s,"CL3102",sp,"IO in #[total] or #[pure] function","Use #[unconfined] to opt into IO effects.");
 }
 static bool builtin_call(Sema *s,Expr *target,const char *name) {
+    if (relative(target)) return false;
     if (target && target->kind!=EXPR_IDENT && target->kind!=EXPR_PATH) return true;
     if (target && ((target->path_len>1 && eq(target->path_segs[0],"std")) ||
         (target->str_val && !strncmp(target->str_val,"std::",5)))) return true;
@@ -658,8 +727,11 @@ static char *call(Sema *s,Expr *e) {
         (method && (eq(name,"unwrap") || eq(name,"expect") || eq(name,"unwrap_err"))) ||
         (macro && (eq(name,"assert") || eq(name,"assert_eq") || eq(name,"assert_ne")))) effects(s,e->span,1);
     bool io=io_path(target)||io_path(e);  /* as written: naming the function rewrites the path */
-    Item *f=method?named_method(s,name):named_fn(s,target?target:e,name,true);
-    if (f && !method) io=false;  /* a module of this program named like the library's; the function has its own effects */
+    bool vague=false;
+    Item *f=method?named_method(s,name,recv,&vague):macro?NULL:named_fn(s,target?target:e,name,true),*ext=NULL;
+    if (target && std_path(target)) io|=io_path(target);
+    if (f && !method && in_c(s,f)) { ext=f; f=NULL; }
+    if ((f || ext) && !method) io=false;  /* a module of this program named like the library's; the function has its own effects */
     if (io || eq(name,"println")||eq(name,"println!")||eq(name,"print")||eq(name,"eprintln")||eq(name,"eprint")||eq(name,"read_line")) effects(s,e->span,2);
     if (f && s->fn && s->fn->is_total && !macro) {
         if (f==s->fn)
@@ -668,12 +740,12 @@ static char *call(Sema *s,Expr *e) {
             error(s,"CL3104",e->span,"#[total] function cannot call non-total function",name);
     }
     if (f && s->current>=0) {
-        for (int i=0;i<s->p->fn_count;i++) if (s->p->all_fns[i]==f) {
+        for (int i=0;i<s->p->fn_count;i++) if (s->p->all_fns[i]==f || (vague && s->p->all_fns[i]->is_method && eq(s->p->all_fns[i]->name,name))) {
             Call *c=arena_alloc(s->a,sizeof(*c));
             *c=(Call){s->current,i,e->span,s->calls}; s->calls=c;
         }
     }
-    if (!f && !method && !std_path(target)) f=FIND(extern_fn,name);
+    if (!f) f=ext;
     if (f && f->is_extern_c && s->forbid_unsafe)
         error(s,"CL3105",e->span,"extern C call disallowed under #![forbid(unsafe_code)]",name);
     else if (f && f->is_extern_c && !s->unsafe_depth)
@@ -681,7 +753,8 @@ static char *call(Sema *s,Expr *e) {
     if (!method && eq(name,"spawn") && e->arg_count>=1 && e->args[0]) {
         char *cb=ename(e->args[0]);
         if (cb) {
-            Item *cb_fn=named_fn(s,e->args[0],cb,false),*cb_ext=cb_fn?NULL:FIND(extern_fn,cb);
+            Item *cb_fn=named_fn(s,e->args[0],cb,false),*cb_ext=cb_fn && in_c(s,cb_fn)?cb_fn:NULL;
+            if (cb_ext) cb_fn=NULL;
             if (cb_ext && cb_ext->is_extern_c && !s->unsafe_depth)
                 error(s,"CL3103",e->args[0]->span,"extern C callback in thread::spawn requires an unsafe block",cb);
             if (cb_fn && cb_fn->param_count!=1)
@@ -693,7 +766,13 @@ static char *call(Sema *s,Expr *e) {
         error(s,"CL3006",e->span,"wrong number of arguments",name);
     for (int i=0;i<e->arg_count;i++) {
         char *t=visit(s,e->args[i]);
-        if (f && i+off<f->param_count && !f->generic_count) check_type(s,e->args[i],type(s,f->params[i+off].type),t);
+        if (f && !vague && i+off<f->param_count && !f->generic_count) check_type(s,e->args[i],type(s,f->params[i+off].type),t);
+    }
+    if (vague) {
+        for (int i=0;i<s->p->fn_count;i++) {
+            Item *m=s->p->all_fns[i];
+            if (m->is_method && eq(m->name,name) && !eq(type(s,m->ret_type),type(s,f->ret_type))) return "_";
+        }
     }
     if (f) {
         if (f->ret_type && eq(f->ret_type->name,"Self")) {
@@ -759,7 +838,7 @@ static bool writable(Sema *s,Expr *e) {
         return writable(s,base);
     }
     if (e->kind!=EXPR_IDENT && e->kind!=EXPR_PATH) return false;
-    if (e->path_len<2) for (Binding *b=s->env;b;b=b->next) if (eq(b->name,ename(e))) return b->mut;
+    if (e->path_len<2 && !e->names_item) for (Binding *b=s->env;b;b=b->next) if (eq(b->name,ename(e))) return b->mut;
     Item *c=named_const(s,e,ename(e));
     return c && c->kind==ITEM_STATIC;
 }

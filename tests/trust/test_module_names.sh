@@ -141,6 +141,23 @@ use b::*;
 fn main() { println!("{} {} {} {} {} {}", f(), gg(), g(), deep::f(), k(), LIMIT); }
 CL
 expect "groups, aliases and a named use before a *" "$("$clack" run "$tmp/uses.cl" 2>&1 | tail -1)" "1 2 98 3 4 5"
+one "a re-exported name, from outside and from the crate root" 'mod a { pub fn f() -> i64 { 42 } pub const K: i64 = 7; } mod b { pub use crate::a::{f, K}; use crate::a; pub fn g() -> i64 { self::f() + a::f() } } mod c { pub fn f() -> i64 { 1 } pub fn h() -> i64 { super::f() } }
+use a::f; fn main() { println!("{} {} {} {} {}", b::f(), b::K, b::g(), c::h(), crate::f()); }' "42 7 84 42 42"
+one "a module under another name" 'mod a { pub fn f() -> i64 { 42 } } mod c { pub fn f() -> i64 { 7 } } use a as b; use b::f;
+fn main() { println!("{} {}", f(), crate::b::f()); }' "42 42"
+one "uses that lead back to themselves" 'mod a { pub mod a { pub use super::super::b::*; pub fn f() -> i64 { 1 } } } mod b { pub use super::a::a::*; pub fn g() -> i64 { 2 } } use a::a; use b::*;
+fn main() { println!("{} {} {}", a::f(), g(), a::g()); }' "1 2 2"
+one "a C function under another name" 'mod a { #[axiom] extern "C" { fn abs(x: i32) -> i32; } } mod b { pub fn absolute(x: i64) -> i64 { x + 100 } } use a::abs as absolute;
+fn main() { println!("{}", unsafe { absolute(-7) }); }' 7
+one "a library function, under its name and another" 'mod a { pub fn parse(x: String) -> bool { false } } use std::json::parse; use std::json::parse as read;
+fn main() { println!("{} {}", parse("{}").is_ok(), read("{}").is_ok()); }' "true true"
+one "a local never stands in for a constant" 'mod a { pub const N: i64 = 42; } mod b { pub const N: i64 = 43; } mod c { pub const L: i64 = 5; } use c::L as M;
+fn main() { let L: i64 = 9; let a__N: i64 = 1; let b__N: i64 = 2; println!("{} {} {}", M, a::N, b::N); }' "5 42 43"
+one "methods of one name on two types" 'struct A { n: i64 } struct B { n: i64 } impl A { fn add(&mut self, n: i64) { self.n += n; } } impl B { fn add(&mut self, s: String) { self.n += s.len() as i64; } }
+fn main() { let mut a = A { n: 1 }; let mut b = B { n: 2 }; a.add(1); b.add("hi"); println!("{} {}", a.n, b.n); }' "2 4"
+refuse "a constant of another module by a path to the root" 'mod a { pub const N: i64 = 1; } fn main() { println!("{}", crate::N); }' CL3005
+refuse "a C function of another module by a path to the root" 'mod a { #[axiom] extern "C" { fn abs(x: i32) -> i32; } } fn main() { println!("{}", unsafe { crate::abs(-7) }); }' CL3009
+refuse "an imported library call in a pure function" 'use std::fs::remove_file; #[pure] fn f() -> i64 { remove_file("/none"); 1 } fn main() {}' CL31
 unclear() {
   printf 'mod a { pub fn f() -> i64 { 1 } pub const K: i64 = 1; }\nmod b { pub fn f() -> i64 { 2 } pub const K: i64 = 2; }\n%s\n' "$2" > "$tmp/unclear.cl"
   expect "$1" "$("$clack" check "$tmp/unclear.cl" 2>&1 | grep -c CL3002 | sed 's/^[1-9][0-9]*$/ambiguous/')" ambiguous

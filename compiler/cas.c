@@ -78,7 +78,8 @@ static void win_arg(StrBuf *cmd, const char *p) {
 }
 #endif
 
-int clack_spawn(const char *const *args, StrBuf *capture, bool merge_err, bool verbose) {
+/* `err`, when the output is captured: 0 leaves the error stream alone, 1 captures it too, 2 drops it. */
+int clack_spawn(const char *const *args, StrBuf *capture, int err, bool verbose) {
     if (verbose) {
         for (int i = 0; args[i]; ++i) fprintf(stderr, "%s%s", i ? " " : "+ ", args[i]);
         fputc('\n', stderr);
@@ -100,7 +101,7 @@ int clack_spawn(const char *const *args, StrBuf *capture, bool merge_err, bool v
         si.dwFlags = STARTF_USESTDHANDLES;
         si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
         si.hStdOutput = wr;
-        si.hStdError = merge_err ? wr : GetStdHandle(STD_ERROR_HANDLE);
+        si.hStdError = err == 1 ? wr : err ? NULL : GetStdHandle(STD_ERROR_HANDLE);
     }
     if (CreateProcessA(NULL, cmd.data, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
         if (capture) {
@@ -125,7 +126,8 @@ done:
     if (pid == 0) {
         if (capture) {
             close(fd[0]);
-            if (dup2(fd[1], STDOUT_FILENO) < 0 || (merge_err && dup2(fd[1], STDERR_FILENO) < 0)) _exit(127);
+            if (err == 2) close(STDERR_FILENO), open("/dev/null", O_WRONLY);
+            if (dup2(fd[1], STDOUT_FILENO) < 0 || (err == 1 && dup2(fd[1], STDERR_FILENO) < 0)) _exit(127);
             close(fd[1]);
         }
         execvp(args[0], (char *const *)args);

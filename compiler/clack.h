@@ -326,6 +326,7 @@ struct Expr {
     char *num_suffix;
     char **path_segs;
     int path_len;
+    bool names_item;        /* the type checker found the function or constant this names: never a local of that name */
     /* Operators */
     TokenKind op;
     Expr *lhs;
@@ -661,6 +662,8 @@ typedef struct CodegenOpts {
     const char *header_out_path;
 } CodegenOpts;
 
+/* Whether a path (`std::json::parse`) names a function of the standard library. */
+bool clack_is_library_fn(const char *path);
 bool clack_codegen_c(const SemaProgram *sema, const MirProgram *mir,
                      const SourceSet *ss, const CodegenOpts *opts,
                      StrBuf *out_c, StrBuf *out_h, DiagList *diags);
