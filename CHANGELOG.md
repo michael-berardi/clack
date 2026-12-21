@@ -12,7 +12,8 @@
 
 ### Language
 - Modules may reuse a function or constant name; `alpha::who()` and `beta::who()` are now distinct, including as `std::thread::spawn` entry points. An unqualified name that fits several modules, or that two `use` lines bring in, is refused as ambiguous (`CL3002`), and so are two types with one name. Before, such programs failed in the C compiler or used the first constant found.
-- `use a::{b, c as d, e::{self, f}};` works: groups and aliases were parsed but had no effect.
+- `use a::{b, c as d, e::{self, f}};` works for functions, constants and modules: groups and aliases were parsed but had no effect. A type cannot be renamed by `use` yet.
+- A function or type with type parameters of its own (`fn id<T>`) is refused with a Clack error (`CL3003`) instead of one from the C compiler. They have never worked.
 - A name inside a constant's initializer always means what it means where the constant is written, never a local variable where it is used.
 - `let r: &i64 = &v[0]` and `f(&v[0])` work. References to elements were refused as "found &_"; now they are checked against the element's real type.
 - Passing a `&mut T` variable lends it instead of consuming it when the function or method only uses it (no reference in its result or behind its other parameters). Elsewhere it is still given away; write `&mut *x` to keep it.

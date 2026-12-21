@@ -190,6 +190,10 @@ static void add_use(Sema *s,Item *use,const char *before,const char *tree,size_t
     it->use_path=whole; it->name=alias?alias:colon?(char *)colon+1:whole;
     ADD(p->all_uses,p->use_count,it);
 }
+/* Type parameters are parsed, but nothing makes a copy of the item for each type it is used with. */
+static void no_generics(Sema *s,Item *it) {
+    if (it && it->generic_count) error(s,"CL3003",it->span,"type parameters of your own functions and types are not supported; write the type out",it->name);
+}
 static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *dir,int depth) {
     SemaProgram *p=s->p;
     if (depth>128) { error(s,"CL3001",(Span){0},"module nesting limit exceeded",NULL); return; }
@@ -202,6 +206,8 @@ static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *
         Item *it=items[i];
         if (!it) continue;
         it->module=s->mod_name; it->source_name=it->name;
+        no_generics(s,it);
+        for (int j=0;j<it->method_count;j++) no_generics(s,it->methods[j]);
         if (it->kind!=ITEM_IMPL && it->kind!=ITEM_USE && it->kind!=ITEM_EXTERN_BLOCK) {
             for (int j=0;j<i;j++) {
                 Item *prev=items[j];

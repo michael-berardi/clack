@@ -184,4 +184,9 @@ CL
 expect "a path names the item, whatever locals there are" "$("$clack" run "$tmp/shadow.cl" 2>&1 | tail -1)" "1 10 20 129 9"
 printf 'mod a { pub const C: i64 = 1; }\nfn main() { let mut C: i64 = 5; C = 6; a::C = 2; println!("{}", C); }\n' > "$tmp/constant.cl"
 expect "a constant is not written through a local's name" "$("$clack" check "$tmp/constant.cl" 2>&1 | grep -c CL3008 | sed 's/^[1-9][0-9]*$/refused/')" refused
+refuse "a parameter of a type left open" 'fn f(v: &_) -> i64 { *v } fn main() { let v: Vec<i32> = vec![1, 2]; println!("{}", f(&v[0])); }' CL3003
+refuse "a result of a type left open" 'fn f() -> Vec<_> { vec![1] } fn main() { println!("{}", f().len()); }' CL3003
+refuse "a function with type parameters" 'fn id<T>(v: T) -> T { v } fn main() { println!("{}", id(1)); }' CL3003
+refuse "a method with type parameters" 'struct P { v: i64 } impl P { fn a<T>(&self, x: T) -> i64 { self.v } } fn main() { println!("{}", P { v: 3 }.v); }' CL3003
+refuse "a type with type parameters" 'struct P<T> { v: T } fn main() { let p = P { v: 3 }; println!("{}", p.v); }' CL3003
 exit "$bad"
