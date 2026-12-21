@@ -634,10 +634,15 @@ static Value unwrapped(CG *g,Value x,Expr *e,bool err) {
 }
 /* In C a pointer to the wrong type is only a warning, so what a reference refers to is checked here. Element types are known
  * at this point, unlike in the type checker. A slice of anything may stand for its container, and a bare `Vec` for any. */
+static bool unsaid(Text t) {  /* `_` as a word of its own, not as part of a name */
+    for (Text c=t;(c=strchr(c,'_'));c++)
+        if ((c==t || !(isalnum((unsigned char)c[-1]) || c[-1]=='_')) && !(isalnum((unsigned char)c[1]) || c[1]=='_')) return true;
+    return false;
+}
 static bool refers_to(Text want,Text got) {
     if (!known(want) || !known(got) || eq(want,got) || strpbrk(want,"[]") || strpbrk(got,"[]")) return true;
     size_t a=strcspn(want,"<"),b=strcspn(got,"<");
-    return a==b && !strncmp(want,got,a) && (!want[a] || !got[b] || strstr(want,"_") || strstr(got,"_"));
+    return a==b && !strncmp(want,got,a) && (!want[a] || !got[b] || unsaid(want) || unsaid(got));
 }
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
@@ -1087,7 +1092,16 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
         Text t=i+skip<fn->param_count?param_type(g,&fn->params[i+skip],owner):NULL;
         TypeExpr *pt=i+skip<fn->param_count?fn->params[i+skip].type:NULL;
         if (pt && pt->kind==TY_REF && pt->inner && pt->inner->kind==TY_INFER) t="&_";  /* a C pointer to whatever it is */
-        values[i+skip]=argument(g,e->args[i],t);
+        Expr *a=e->args[i];
+        if (pt && pt->kind==TY_REF && pt->is_mut && known(t) && !eq(t,"&_") && a->kind==EXPR_UNARY && a->op==TOK_AMP && a->is_mut_ref) {
+            /* `&mut place`: the place itself is lent, so it must be exactly of the type written to. */
+            Value x=expr(g,a,t);
+            if (*x.type=='&' && strspn(x.type,"&")!=strspn(t,"&")) error(g,a->span,fmt(g,"type mismatch: expected &mut %s, found &mut %s",t+1,x.type+1));
+            x=adapt(g,x,t,a);
+            values[i+skip]=x.movable?x:copy(g,x);
+            continue;
+        }
+        values[i+skip]=argument(g,a,t);
     }
     /* Delay transfer until all arguments have succeeded (a later ? may exit). */
     for (int i=0;i<count;i++) {
