@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.5.1 (2026-12-21)
+
+### Verifier Scalability & Range-Loop Polish
+- Upgraded `for i in lo..hi` MIR lowering to single-pass sound abstract iteration over snapshotted `lo`/`hi` bounds (eliminates synthetic `var + 1` overflow obligations and double-walk overhead).
+- Added sound per-block interval/fact widening after 32 visits in unannotated functions (`verify.c`), eliminating O(2^N) `analysis_limit` blowups on large multi-branch CLI dispatch functions while keeping full path sensitivity on contract-annotated functions.
+- Raised `verify.c` per-function step budget to 65,536.
+
 ## v0.5.0 (2026-12-21)
 
 ### Machine Learning, Quantized SIMD & Systems Suite (Demand-Linked CAS)

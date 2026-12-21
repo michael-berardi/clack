@@ -218,15 +218,20 @@ static int lower_loop(Lower *l,Expr *e) {
     bool range_for = e->kind==EXPR_FOR && e->for_iter && e->for_iter->kind==EXPR_RANGE &&
                      e->for_iter->lhs && e->for_iter->rhs && e->for_var;
     int it=-1, var=-1, hi=-1;
+    int lo = -1;
     if (range_for) {
         char *rt = ty(e->for_iter->lhs);
         if (!rt || eq(rt,"_")) rt = "i64";
-        int lo = lower(l, e->for_iter->lhs);
+        int raw_lo = lower(l, e->for_iter->lhs);
+        lo = local(l, NULL, rt, e->for_iter->lhs->span, false, false);
+        transfer(l, lo, raw_lo, e->for_iter->lhs);
         int raw_hi = lower(l, e->for_iter->rhs);
         hi = local(l, NULL, rt, e->for_iter->rhs->span, false, false);
         transfer(l, hi, raw_hi, e->for_iter->rhs);
-        var = local(l, e->for_var, rt, e->span, true, false);
-        transfer(l, var, lo, e->for_iter->lhs);
+        var = local(l, e->for_var, rt, e->span, false, false);
+        /* Initialize var as an abstract iteration value (fresh, not singleton lo) so the
+         * loop converges in a single pass with zero path-explosion, then refine lo <= var < hi. */
+        emit(l, MIR_NOP, var, lo, hi, e)->str_val = "range_elem";
     } else {
         it=lower(l,e->for_iter);
     }
@@ -236,17 +241,22 @@ static int lower_loop(Lower *l,Expr *e) {
     emit(l,MIR_NOP,-1,-1,-1,e)->str_val="loop_head";
     if (e->invariant_expr) emit(l,MIR_INVARIANT,-1,-1,-1,e->invariant_expr);
     if (range_for) {
-        int cmp=local(l,NULL,"bool",e->span,false,false);
-        MirInst *ci=emit(l,MIR_BINOP,cmp,var,hi,e->for_iter);
-        ci->bin_op=e->for_iter->range_inclusive?TOK_LE:TOK_LT;
-        /* Synthesize comparison against the snapshotted `hi` temp, never a live mutable var. */
+        int more=local(l,NULL,"bool",e->span,false,false);
+        emit(l,MIR_NOP,more,var,hi,e->for_iter)->str_val="has_next";
+        /* Refine (var >= lo_snap) && (var < hi_snap) on the body edge using immutable snapshots. */
         Expr *v_ref=arena_alloc(l->a,sizeof(*v_ref));
         *v_ref=(Expr){.kind=EXPR_IDENT,.span=e->span,.str_val=e->for_var,.resolved_type=l->f->locals[var].type_name};
+        Expr *l_ref=arena_alloc(l->a,sizeof(*l_ref));
+        *l_ref=(Expr){.kind=EXPR_IDENT,.span=e->for_iter->lhs->span,.str_val=l->f->locals[lo].name,.resolved_type=l->f->locals[lo].type_name};
         Expr *h_ref=arena_alloc(l->a,sizeof(*h_ref));
         *h_ref=(Expr){.kind=EXPR_IDENT,.span=e->for_iter->rhs->span,.str_val=l->f->locals[hi].name,.resolved_type=l->f->locals[hi].type_name};
+        Expr *ge_expr=arena_alloc(l->a,sizeof(*ge_expr));
+        *ge_expr=(Expr){.kind=EXPR_BINARY,.span=e->for_iter->span,.op=TOK_GE,.lhs=v_ref,.rhs=l_ref,.resolved_type="bool"};
+        Expr *lt_expr=arena_alloc(l->a,sizeof(*lt_expr));
+        *lt_expr=(Expr){.kind=EXPR_BINARY,.span=e->for_iter->span,.op=e->for_iter->range_inclusive?TOK_LE:TOK_LT,.lhs=v_ref,.rhs=h_ref,.resolved_type="bool"};
         Expr *c_expr=arena_alloc(l->a,sizeof(*c_expr));
-        *c_expr=(Expr){.kind=EXPR_BINARY,.span=e->for_iter->span,.op=ci->bin_op,.lhs=v_ref,.rhs=h_ref,.resolved_type="bool"};
-        branch(l,cmp,c_expr,body,exit);
+        *c_expr=(Expr){.kind=EXPR_BINARY,.span=e->for_iter->span,.op=TOK_ANDAND,.lhs=ge_expr,.rhs=lt_expr,.resolved_type="bool"};
+        branch(l,more,c_expr,body,exit);
     } else if (e->kind==EXPR_FOR) {
         int more=local(l,NULL,"bool",e->span,false,false);
         emit(l,MIR_NOP,more,it,-1,e)->str_val="has_next";
@@ -260,12 +270,6 @@ static int lower_loop(Lower *l,Expr *e) {
     }
     Expr *b=e->then_branch?e->then_branch:e->tail_expr;
     discard(l,lower(l,b),b);
-    if (range_for && open_block(l)) {
-        int one=local(l,NULL,l->f->locals[var].type_name,e->span,false,false);
-        emit(l,MIR_CONST_INT,one,-1,-1,e)->int_val=1;
-        MirInst *inc=emit(l,MIR_BINOP,var,var,one,e);
-        inc->bin_op=TOK_PLUS;
-    }
     jump(l,head);
     l->loop=loop.outer; l->b=exit;
     cleanup(l,save,-1,e);

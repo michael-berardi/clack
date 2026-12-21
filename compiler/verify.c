@@ -49,6 +49,8 @@ typedef struct {
     DiagList *d;
     Check **checks;
     Env **headers;
+    Env **joined;
+    int *visits;
     int next_symbol,steps;
     size_t bytes;
     bool incomplete;
@@ -503,6 +505,7 @@ static bool widen(Context *c,Env *entry,Env *in) {
     bool changed=false;
     for (int i=0;i<c->f->local_count;i++) {
         Value old=entry->v[i],v=in->v[i];
+        if (v.dropped && !old.dropped) { changed=true; entry->v[i].dropped=true; }
         if (!old.known && !v.known) continue;
         if (old.known && v.known && same(form(old),form(v)) && old.lo<=v.lo && old.hi>=v.hi && (!old.nz || nonzero(v))) continue;
         Value r=domain(c->f->locals[i].type_name);
@@ -594,7 +597,7 @@ done:
 }
 static void walk(Context *c,int id,Env *input,int depth) {
     if (id<0 || c->incomplete) return;
-    if (++c->steps>16384 || depth>512) { c->incomplete=true; return; }
+    if (++c->steps>65536 || depth>512) { c->incomplete=true; return; }
     if (c->headers[id]) {
         if (widen(c,c->headers[id],input)) {
             Env *entry=c->headers[id]; c->headers[id]=NULL;
@@ -602,6 +605,21 @@ static void walk(Context *c,int id,Env *input,int depth) {
             c->headers[id]=entry;
         }
         return;
+    }
+    /* Sound per-block join after 8 exact path visits prevents O(2^N) blowup on
+     * functions with 14+ sequential branches while preserving exact path sensitivity
+     * on normal contract proofs. */
+    if (c->f->ast_item->ensures_count == 0 && c->f->ast_item->requires_count == 0 && ++c->visits[id] > 32) {
+        if (!c->joined[id]) {
+            c->joined[id] = copy_env(c, input);
+            if (!c->joined[id]) return;
+            c->joined[id]->count = 0;
+        } else {
+            bool ch = widen(c, c->joined[id], input);
+            if (c->joined[id]->count) { c->joined[id]->count = 0; ch = true; }
+            if (!ch) return;
+            input = c->joined[id];
+        }
     }
     Env *env=copy_env(c,input); if (!env) return;
     MirBlock *b=&c->f->blocks[id];
@@ -647,11 +665,15 @@ static void verify_function(Context *c) {
     c->bytes=sizeof(Env)+sizeof(Value)*f->local_count;
     c->checks=arena_alloc(c->arena,sizeof(Check*)*(1+f->block_count));
     c->headers=arena_alloc(c->arena,sizeof(Env*)*(1+f->block_count));
+    c->joined=arena_alloc(c->arena,sizeof(Env*)*(1+f->block_count));
+    c->visits=arena_alloc(c->arena,sizeof(int)*(1+f->block_count));
     int start=c->report->count;
     for (int i=0;i<f->block_count;i++) {
         size_t size=sizeof(Check)*(1+f->blocks[i].inst_count);
         c->checks[i]=arena_alloc(c->arena,size); memset(c->checks[i],0,size);
         c->headers[i]=NULL;
+        c->joined[i]=NULL;
+        c->visits[i]=0;
     }
     Env *env=copy_env(c,NULL);
     if (env) {
@@ -659,6 +681,7 @@ static void verify_function(Context *c) {
         if (f->block_count) walk(c,0,env,0);
         free(env);
     }
+    for (int i=0;i<f->block_count;i++) free(c->joined[i]);
     if (c->incomplete) {
         c->report->analysis_incomplete=true;
         for (int i=start;i<c->report->count;i++) c->report->obligations[i].status=OBLIG_UNPROVED;
