@@ -2978,6 +2978,8 @@ double clack_math_clamp(double x, double lo, double hi) { return x < lo ? lo : x
  */
 #define RX_PATTERN_LIMIT 16384u
 #define RX_DEPTH_LIMIT 128u
+#define RX_REPEAT_LIMIT 1000u
+#define RX_STATE_LIMIT 200000u
 
 typedef enum { RX_JUMP, RX_SPLIT, RX_BEGIN, RX_END, RX_CLASS, RX_ANY, RX_ACCEPT } RxOp;
 typedef struct { uint32_t lo, hi; } RxRange;
@@ -3068,7 +3070,26 @@ static void rx_class(RxCompiler *c, RxState *s) {
 
 static RxFrag rx_expr(RxCompiler *c, unsigned depth);
 
-static RxFrag rx_piece(RxCompiler *c, unsigned depth) {
+/* {n}, {n,} or {n,m} at the cursor. Anything else is left alone: a brace is then an ordinary character. */
+static bool rx_counts(RxCompiler *c, size_t *lo, size_t *hi) {
+    size_t i = c->pos, n[2] = {0, 0}, digits[2] = {0, 0};
+    int part = 0;
+    if (i >= c->pattern.len || c->pattern.data[i] != '{') return false;
+    for (++i; i < c->pattern.len; ++i) {
+        char ch = c->pattern.data[i];
+        if (ch >= '0' && ch <= '9') { if (n[part] <= RX_REPEAT_LIMIT) n[part] = n[part] * 10 + (size_t)(ch - '0'); ++digits[part]; }
+        else if (ch == ',' && !part && digits[0]) part = 1;
+        else break;
+    }
+    if (i >= c->pattern.len || c->pattern.data[i] != '}' || !digits[0]) return false;
+    c->pos = i + 1;
+    *lo = n[0];
+    *hi = !part ? n[0] : digits[1] ? n[1] : SIZE_MAX;
+    if (*lo > RX_REPEAT_LIMIT || (*hi != SIZE_MAX && (*hi > RX_REPEAT_LIMIT || *hi < *lo))) c->error = true;
+    return true;
+}
+
+static RxFrag rx_atom(RxCompiler *c, unsigned depth) {
     RxFrag part;
     if (rx_take(c, '(')) {
         part = rx_expr(c, depth + 1);
@@ -3082,6 +3103,35 @@ static RxFrag rx_piece(RxCompiler *c, unsigned depth) {
         RxState *s = rx_at(c, part.start);
         s->next = part.end;
         if (op == RX_CLASS) rx_class(c, s);
+    }
+    return part;
+}
+
+/* Wraps a piece so it may match nothing (?), or any number of times (*). */
+static RxFrag rx_optional(RxCompiler *c, RxFrag part, bool loop) {
+    size_t split = rx_state(c, RX_SPLIT), end = rx_state(c, RX_JUMP);
+    rx_at(c, split)->next = part.start;
+    rx_at(c, split)->alt = end;
+    rx_at(c, part.end)->next = loop ? split : end;
+    return (RxFrag){split, end};
+}
+
+static RxFrag rx_piece(RxCompiler *c, unsigned depth) {
+    size_t atom = c->pos, lo, hi;
+    RxFrag part = rx_atom(c, depth);
+    if (!c->error && rx_counts(c, &lo, &hi)) {
+        /* Compile the atom once per repetition: required copies, then optional ones or a loop. */
+        size_t after = c->pos, copies = hi == SIZE_MAX ? lo + 1 : hi, empty = rx_state(c, RX_JUMP);
+        RxFrag all = {empty, empty};
+        for (size_t i = 0; i < copies && !c->error; ++i) {
+            if (i) { c->pos = atom; part = rx_atom(c, depth); }
+            if (i >= lo) part = rx_optional(c, part, hi == SIZE_MAX);
+            rx_at(c, part.end)->next = all.start;
+            all.start = part.start;
+            if (c->states.len > RX_STATE_LIMIT) c->error = true;
+        }
+        c->pos = after;
+        return all;
     }
     if (!c->error && c->pos < c->pattern.len) {
         char q = c->pattern.data[c->pos];

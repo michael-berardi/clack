@@ -303,6 +303,16 @@ static void wrap_linear(Lower *l,int dst,int *args,int count) {
         l->f->locals[dst].is_copy=false;
     }
 }
+/* Passing a `&mut T` variable lends it for the call (`&mut *x`) instead of giving it away, as in Rust. */
+static Expr *reborrow(Lower *l,Expr *arg) {
+    if (!arg || (arg->kind!=EXPR_IDENT && arg->kind!=EXPR_PATH) || strncmp(ty(arg),"&mut ",5) || root_place(l,arg)<0) return arg;
+    Expr *star=arena_alloc(l->a,sizeof(*star)),*ref=arena_alloc(l->a,sizeof(*ref));
+    memset(star,0,sizeof(*star)); memset(ref,0,sizeof(*ref));
+    star->kind=ref->kind=EXPR_UNARY; star->span=ref->span=arg->span;
+    star->op=TOK_STAR; star->rhs=arg; star->resolved_type=ty(arg)+5;
+    ref->op=TOK_AMP; ref->is_mut_ref=true; ref->rhs=star; ref->resolved_type=ty(arg);
+    return ref;
+}
 static int lower_call(Lower *l,Expr *e) {
     bool method=e->kind==EXPR_METHOD_CALL;
     Expr *target=e->callee?e->callee:e->lhs;
@@ -321,6 +331,7 @@ static int lower_call(Lower *l,Expr *e) {
     }
     for (int i=0;i<count;i++) {
         Expr *arg=method && !i?target:e->args[i-(int)method];
+        if (!borrow && !(borrow_receiver && !i)) arg=reborrow(l,arg);
         args[i]=lower(l,arg);
         if (!open_block(l)) return -1;
         if (args[i]>=0 && !borrow && !(borrow_receiver && !i)) {
@@ -468,7 +479,7 @@ typedef enum { UNINIT, INIT, MOVED, MIXED } Status;
 typedef enum { FREE, BORROWED_SHARED, BORROWED_MUT } Loan;
 /* A wrapper may hold loans of several different places. Intern immutable
  * lists so CFG state equality remains structural even on loop backedges. */
-typedef struct { int origin,next; Loan kind; } LoanNode;
+typedef struct { int origin,next; Loan kind;  bool through; } LoanNode;
 typedef struct { Status status; int loans; } Place;
 typedef struct State {
     struct State *next,*queue;
@@ -516,6 +527,7 @@ static void liveness(Borrow *bc) {
     } while (changed);
 }
 static int include_loan(Borrow *bc,int set,int origin,Loan kind);
+static int include(Borrow *bc,int set,int origin,Loan kind,bool through);
 static int union_loans(Borrow *bc,int set,int other);
 static void enqueue(Borrow *bc,int b,Place *p) {
     if (b<0) return;
@@ -562,24 +574,32 @@ static void enqueue(Borrow *bc,int b,Place *p) {
     if (!bc->head) bc->head=s; else bc->tail->queue=s;
     bc->tail=s;
 }
-static int include_loan(Borrow *bc,int set,int origin,Loan kind) {
+static int include_loan(Borrow *bc,int set,int origin,Loan kind) { return include(bc,set,origin,kind,false); }
+static int include(Borrow *bc,int set,int origin,Loan kind,bool through) {
     if (origin<0) return set;
     for (int i=set;i;i=bc->nodes[i].next)
-        if (bc->nodes[i].origin==origin && bc->nodes[i].kind>=kind) return set;
+        if (bc->nodes[i].origin==origin && bc->nodes[i].kind>=kind && bc->nodes[i].through<=through) return set;
     for (int i=1;i<bc->node_count;i++) {
         LoanNode n=bc->nodes[i];
-        if (n.origin==origin && n.kind==kind && n.next==set) return i;
+        if (n.origin==origin && n.kind==kind && n.next==set && n.through==through) return i;
     }
     bc->nodes=expand(bc->l->a,bc->nodes,bc->node_count,&bc->node_cap,sizeof(LoanNode));
     int id=bc->node_count++;
-    bc->nodes[id]=(LoanNode){origin,set,kind};
+    bc->nodes[id]=(LoanNode){.origin=origin,.next=set,.kind=kind,.through=through};
     return id;
 }
 static int union_loans(Borrow *bc,int set,int other) {
     if (!set) return other;
     for (int i=other;i;i=bc->nodes[i].next)
-        set=include_loan(bc,set,bc->nodes[i].origin,bc->nodes[i].kind);
+        set=include(bc,set,bc->nodes[i].origin,bc->nodes[i].kind,bc->nodes[i].through);
     return set;
+}
+/* A loan of the place itself, as opposed to one of what it refers to. */
+static bool lent_directly(Borrow *bc,Place *p,int id) {
+    for (int i=0;i<bc->n;i++) if (p[i].status==INIT)
+        for (int j=p[i].loans;j;j=bc->nodes[j].next)
+            if (bc->nodes[j].origin==id && !bc->nodes[j].through) return true;
+    return false;
 }
 static Loan loan(Borrow *bc,Place *p,int id) {
     Loan result=FREE;
@@ -616,8 +636,9 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         if (in->op==MIR_DROP && x>=0) {
             /* Conditional drop: moved places have no initialized payload. */
             if (p[x].status==INIT || (p[x].status==MIXED && f->locals[x].is_linear)) {
-                if (eq(in->str_val,"scope_end") && loan(bc,p,x)) borrow_error(bc,x,in->span,4);
+                if (eq(in->str_val,"scope_end") && lent_directly(bc,p,x)) borrow_error(bc,x,in->span,4);
                 else if (f->locals[x].is_linear) borrow_error(bc,x,in->span,0);
+                else if (loan(bc,p,x) && !lent_directly(bc,p,x)) p[x]=(Place){.status=MOVED};
                 else use(bc,p,x,true,false,in->span);
             }
             continue;
@@ -625,7 +646,11 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         Place value={.status=INIT};
         if ((in->op==MIR_ASSIGN || in->op==MIR_MOVE) && x>=0) value=p[x];
         if (in->op==MIR_BORROW_MUT || in->op==MIR_BORROW_SHARED) {
-            if (in->bin_op==TOK_STAR && x>=0) value.loans=p[x].loans; /* reborrow */
+            if (in->bin_op==TOK_STAR && x>=0) {  /* reborrow: a `&mut` stays lent while the new reference lives */
+                value.loans=p[x].loans;
+                if (f->locals[x].type_name && !strncmp(f->locals[x].type_name,"&mut ",5))
+                    value.loans=include(bc,value.loans,x,in->op==MIR_BORROW_MUT?BORROWED_MUT:BORROWED_SHARED,true);
+            }
             else value.loans=include_loan(bc,0,x,in->op==MIR_BORROW_MUT?BORROWED_MUT:BORROWED_SHARED);
         }
         /* Field and argument markers are contiguous before their consumer.
@@ -695,8 +720,10 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
     }
     Span sp=b->cond_expr?b->cond_expr->span:f->ast_item->span;
     if (b->term==TERM_RETURN || b->term==TERM_PANIC) {
-        if (b->ret_local>=0 && p[b->ret_local].loans) {
-            int origin=bc->nodes[p[b->ret_local].loans].origin;
+        int escaping=b->ret_local>=0?p[b->ret_local].loans:0;
+        while (escaping && bc->nodes[escaping].through) escaping=bc->nodes[escaping].next;
+        if (escaping) {
+            int origin=bc->nodes[escaping].origin;
             borrow_error(bc,origin,f->locals[b->ret_local].span,4);
             return;
         }

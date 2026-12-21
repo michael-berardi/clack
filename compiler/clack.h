@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CLACK_VERSION "0.5.1"
+#define CLACK_VERSION "0.5.2"
 #define CLACK_SCHEMA_VERSION "1.0.0"
 
 /* ---- Arena Allocator ---- */
@@ -421,7 +421,10 @@ struct Item {
     bool is_pub;
     Attr *attrs;
     int attr_count;
-    char *name;
+    char *name;             /* unique among functions once sema has collected them */
+    char *source_name;      /* functions: the name as written */
+    char *module;           /* functions: the module they are in; NULL for the root */
+    bool is_method;
     char **generics;
     int generic_count;
     /* Fn */

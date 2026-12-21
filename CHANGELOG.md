@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.5.2 (2026-12-21)
+
+### Soundness
+- A `&mut` reference can no longer be lent twice at once through reborrows: `f(&mut *x, &mut *x)`, `f(&mut *x, &*x)` and using `x` while a reborrow of it is held are now rejected (`CL4004`). Earlier versions accepted them.
+- `std::` paths always name the standard library. A user function with the same last name (`parse`, `run`, ...) was picked instead by the type checker and by contract checking.
+
+### Language
+- Modules may reuse a function name; `alpha::who()` and `beta::who()` are now distinct, including as `std::thread::spawn` entry points. An unqualified name that fits several modules is refused as ambiguous (`CL3002`). Before, such programs failed in the C compiler.
+- Passing a `&mut T` variable to a function lends it for the call instead of consuming it, so `&mut *x` is no longer needed at every call.
+- `std::regex` supports `{n}`, `{n,}` and `{n,m}`. These patterns used to match nothing, silently.
+
 ## v0.5.1 (2026-12-21)
 
 ### Verifier Scalability & Range-Loop Polish

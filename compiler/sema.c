@@ -42,6 +42,7 @@ typedef struct {
     Call *calls;
     char *self;
     const char *base_dir;
+    char *mod_name; /* module being collected; NULL for the root */
 } Sema;
 static void error(Sema *s, const char *code, Span sp, const char *msg, const char *note) {
     diag_add(s->d,DIAG_ERROR,code,sp,msg,note);
@@ -74,7 +75,9 @@ static void load_mod(Sema *s,Item *it,const char *dir,int depth) {
     char base[4096],path[4096];
     clack_path_join_buf(dir,it->name,base,sizeof(base));
     if (!it->mod_is_external) {
+        char *outer=s->mod_name; s->mod_name=it->name;
         collect(s,NULL,it->mod_items,it->mod_item_count,base,depth+1);
+        s->mod_name=outer;
         return;
     }
     int id=-1;
@@ -106,13 +109,17 @@ static void load_mod(Sema *s,Item *it,const char *dir,int depth) {
     m->rust_dialect |= sf->is_rust_dialect;
     it->mod_items=m->items;
     it->mod_item_count=m->item_count;
+    char *outer=s->mod_name; s->mod_name=it->name;
     collect(s,m,m->items,m->item_count,base,depth+1);
+    s->mod_name=outer;
 }
 static void duplicate(Sema *s,Span sp,const char *name) {
     error(s,"CL3002",sp,"duplicate definition",name);
 }
 static void function(Sema *s, ModuleAst *m, Item *f, bool external, bool axiom) {
     SemaProgram *p=s->p;
+    f->source_name=f->name;
+    f->module=s->mod_name;
     f->is_extern_c |= external;
     f->is_axiom |= axiom || attr(f,"axiom");
     f->is_total |= attr(f,"total") || (m && m->default_total);
@@ -163,6 +170,7 @@ static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *
             for (int j=0;j<it->method_count;j++) {
                 if (find(it->methods,j,it->methods[j]->name)) duplicate(s,it->methods[j]->span,it->methods[j]->name);
                 function(s,m,it->methods[j],false,false);
+                it->methods[j]->is_method=true;
             }
             break;
         case ITEM_EXTERN_BLOCK:
@@ -334,6 +342,73 @@ static void exhaustive(Sema *s,Expr *e,char *t) {
         if (!covered) { error(s,"CL3004",e->span,"non-exhaustive match; missing case",v); break; }
     }
 }
+/* ---- which function a call names ---- */
+static const char *qualifier(Expr *e) { return e && e->path_len>1 ? e->path_segs[e->path_len-2] : NULL; }
+static bool std_path(Expr *e) {
+    return e && ((e->path_len>1 && eq(e->path_segs[0],"std")) || (e->str_val && !strncmp(e->str_val,"std::",5)));
+}
+/* Modules of the standard library, which may be written without the std:: prefix. */
+static bool std_module(const char *n) {
+    static const char *const mods[]={"fs","path","env","process","io","http","net","thread","sync","term","ipc","json","crypto",
+        "sha256","encoding","hex","base64","time","math","ml","float","regex","unicode",NULL};
+    for (int i=0;mods[i];i++) if (eq(n,mods[i])) return true;
+    return false;
+}
+static bool same_module(const char *a,const char *b) { return a==b || eq(a,b); }
+/* Later stages find a function by its name alone, so two that share one get distinct names here. The module name joins
+ * the function's own; a module named like a standard one is always joined, or the library's function would win. */
+static void unique_names(Sema *s) {
+    SemaProgram *p=s->p;
+    for (int i=0;i<p->fn_count;i++) {
+        Item *f=p->all_fns[i];
+        if (f->is_method || !f->module || f->is_no_mangle || f->is_extern_c) continue;
+        bool shared=std_module(f->module);
+        for (int j=0;j<p->fn_count && !shared;j++)
+            shared=j!=i && !p->all_fns[j]->is_method && eq(p->all_fns[j]->source_name,f->source_name);
+        if (!shared) continue;
+        size_t size=strlen(f->module)+strlen(f->source_name)+24;
+        char *unique=arena_alloc(s->a,size);
+        snprintf(unique,size,"%s__%s",f->module,f->source_name);
+        for (int n=2;FIND(fn,unique) || FIND(extern_fn,unique);n++) snprintf(unique,size,"%s__%s_%d",f->module,f->source_name,n);
+        f->name=unique;
+    }
+}
+/* The function an expression names, or NULL. The expression is rewritten to that function's unique name. */
+static Item *named_fn(Sema *s,Expr *e,const char *name,bool report) {
+    if (!name || std_path(e)) return NULL;
+    const char *q=qualifier(e),*here=s->fn?s->fn->module:s->mod_name;
+    if (eq(q,"self") || eq(q,"crate") || eq(q,"super")) q=NULL;
+    Item *found=NULL,*own=NULL; int fits=0;
+    for (int i=0;i<s->p->fn_count;i++) {
+        Item *f=s->p->all_fns[i];
+        if (f->is_method) continue;
+        if (!q && eq(f->name,name)) { if (same_module(f->module,here) || !eq(f->source_name,name)) own=f; }
+        if (!eq(f->source_name,name)) continue;
+        if (q) { if (eq(f->module,q)) { found=f; fits=1; break; } continue; }
+        if (same_module(f->module,here)) own=f;
+        if (!found) found=f;
+        fits++;
+    }
+    if (own) { found=own; fits=1; }
+    if (fits>1) {
+        if (report) error(s,"CL3002",e?e->span:(Span){0},"ambiguous function name; write the module before it",name);
+        return NULL;
+    }
+    if (!found) {
+        if (q && std_module(q)) return NULL;
+        for (int i=0;i<s->p->fn_count;i++) if (s->p->all_fns[i]->is_method && eq(s->p->all_fns[i]->name,name)) return s->p->all_fns[i];
+        return NULL;
+    }
+    if (e && !eq(found->name,name)) {
+        e->path_segs=arena_alloc(s->a,sizeof(char *)); e->path_segs[0]=found->name;
+        e->path_len=1; e->str_val=found->name;
+    }
+    return found;
+}
+static Item *named_method(Sema *s,const char *name) {
+    for (int i=0;i<s->p->fn_count;i++) if (s->p->all_fns[i]->is_method && eq(s->p->all_fns[i]->name,name)) return s->p->all_fns[i];
+    return NULL;
+}
 static char *visit(Sema *,Expr *);
 static char *lookup(Sema *s,Expr *e) {
     char *name=ename(e);
@@ -343,7 +418,7 @@ static char *lookup(Sema *s,Expr *e) {
     if (s->contract==2 && eq(name,"result")) return type(s,s->fn->ret_type);
     if (e->path_len>1 && FIND(enum,e->path_segs[e->path_len-2])) return e->path_segs[e->path_len-2];
     if (eq(name,"None")) return "Option";
-    if (FIND(fn,name) || FIND(extern_fn,name)) return "fn";
+    if (named_fn(s,e,name,true) || (!std_path(e) && FIND(extern_fn,name))) return "fn";
     if (FIND(struct,name)) return name;
     for (int i=0;i<s->p->enum_count;i++) if (lookup_variant(s->p->all_enums[i],name)) return s->p->all_enums[i]->name;
     if (name && e->kind==EXPR_IDENT && *name>='a' && *name<='z' && !eq(name,"old") && !eq(name,"new"))
@@ -425,7 +500,7 @@ static char *call(Sema *s,Expr *e) {
         (method && (eq(name,"unwrap") || eq(name,"expect") || eq(name,"unwrap_err"))) ||
         (macro && (eq(name,"assert") || eq(name,"assert_eq") || eq(name,"assert_ne")))) effects(s,e->span,1);
     if (eq(name,"println")||eq(name,"println!")||eq(name,"print")||eq(name,"eprintln")||eq(name,"eprint")||eq(name,"read_line")||io_path(target)||io_path(e)) effects(s,e->span,2);
-    Item *f=FIND(fn,name);
+    Item *f=method?named_method(s,name):named_fn(s,target?target:e,name,true);
     if (f && s->fn && s->fn->is_total && !macro) {
         if (f==s->fn)
             error(s,"CL3104",e->span,"direct recursion in #[total] function",name);
@@ -438,7 +513,7 @@ static char *call(Sema *s,Expr *e) {
             *c=(Call){s->current,i,e->span,s->calls}; s->calls=c;
         }
     }
-    if (!f) f=FIND(extern_fn,name);
+    if (!f && !method && !std_path(target)) f=FIND(extern_fn,name);
     if (f && f->is_extern_c && s->forbid_unsafe)
         error(s,"CL3105",e->span,"extern C call disallowed under #![forbid(unsafe_code)]",name);
     else if (f && f->is_extern_c && !s->unsafe_depth)
@@ -449,7 +524,7 @@ static char *call(Sema *s,Expr *e) {
             Item *cb_ext=FIND(extern_fn,cb);
             if (cb_ext && cb_ext->is_extern_c && !s->unsafe_depth)
                 error(s,"CL3103",e->args[0]->span,"extern C callback in thread::spawn requires an unsafe block",cb);
-            Item *cb_fn=FIND(fn,cb);
+            Item *cb_fn=named_fn(s,e->args[0],cb,false);
             if (cb_fn && cb_fn->param_count!=1)
                 error(s,"CL3006",e->args[0]->span,"thread::spawn callback must take exactly one i64 argument",cb);
         }
@@ -756,6 +831,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     if (!root_mod) return false;
     Sema s={.a=arena,.ss=ss,.d=diags,.p=out_prog,.current=-1,.base_dir=base_dir?base_dir:"."};
     collect(&s,root_mod,root_mod->items,root_mod->item_count,base_dir?base_dir:".",0);
+    unique_names(&s);
     int layouts=out_prog->struct_count+out_prog->enum_count;
     unsigned char *marks=arena_alloc(arena,layouts+1);
     memset(marks,0,layouts+1);

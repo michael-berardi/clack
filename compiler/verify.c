@@ -384,6 +384,8 @@ static Value fresh(Context *c,int id) {
 }
 static bool valid_result(Value v) { return single(v) && v.lo==1; }
 static void calls(Context *c,Env *env,Check *test,MirInst *in,int position) {
+    Expr *site=in->expr_ref,*target=site?site->callee?site->callee:site->lhs:NULL;
+    if (site && site->kind==EXPR_CALL && target && target->path_len>1 && eq(target->path_segs[0],"std")) return; /* never a user function */
     bool ambiguous=false;
     Item *callee=NULL;
     for (int i=0;i<c->s->fn_count+c->s->extern_fn_count;i++) {
