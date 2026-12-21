@@ -8,7 +8,7 @@
 - Whether a method consumes, borrows or changes its receiver is decided by the receiver's own type. Two types with a method of the same name could be confused before.
 - `std::` paths always name the standard library. A user function with the same last name (`parse`, `run`, ...) was picked instead by the type checker and by contract checking.
 - `crate::`, `super::` and `self::` paths, nested modules and `use` name exactly one item, and never a local variable that has the item's name. Before, only the last part of a path was looked at, so a call, and the contract checked for it, could belong to another module's function.
-- The borrow rules were compared with `rustc` on about 12,000 generated programs, and every one with a conflicting or escaping borrow was refused. Clack stays stricter in one respect: two fields of one struct cannot be lent at the same time when one of them is `&mut`. This now holds for `(*r).a` and `(*r).b` too.
+- The borrow rules were compared with `rustc` on 15,700 generated programs, and every one with a conflicting or escaping borrow was refused. So were 370 of the 6,204 valid ones, mostly because Clack is stricter in one respect: two fields of one struct cannot be lent at the same time when one of them is `&mut`. This now holds for `(*r).a` and `(*r).b` too.
 
 ### Language
 - Modules may reuse a function or constant name; `alpha::who()` and `beta::who()` are now distinct, including as `std::thread::spawn` entry points. An unqualified name that fits several modules, or that two `use` lines bring in, is refused as ambiguous (`CL3002`), and so are two types with one name. Before, such programs failed in the C compiler or used the first constant found.
