@@ -718,14 +718,14 @@ static const char *headers_key(Build *b, const char **sources, const char *rt_di
 /* Whether an option is one whose effect is all in its text, or in files the key covers. Any other may name a file that only
  * the compiler or the linker can find, and then the result is not cached. */
 static bool option_covered(const char *flag) {
-    static const char *const starts[] = {"-D", "-U", "-I", "-O", "-W", "-f", "-g", "-m", "-l", "-L", "-F", "-std=", "-pedantic", "-isystem",
+    static const char *const starts[] = {"-D", "-U", "-I", "-O", "-W", "-f", "-g", "-m", "-l", "-L", "-F", "-u", "-std=", "-pedantic", "-isystem",
         "-iquote", "-idirafter", "-isysroot", "-include", "-imacros", "-nostd", "--target=", "/I", "/D", "/U", "/W", "/w", "/O", "/EH",
         "/std:", "/utf-8", "/FI", "/M", "/G", "/Z", "/nologo", NULL};
     static const char *const whole[] = {"-w", "-x", "-s", "-arch", "-ansi", "-pipe", "-pthread", "-static", "-shared", "-undef", "-target",
         "-rdynamic", "-Qunused-arguments", NULL};
     static const char *const files[] = {"-Wa,", "-fplugin", "-fpass-plugin", "-fprofile", "-fauto-profile", "-fuse-ld", "-fmodule", "-filelist",
         "-fsanitize-", "-fcrash", "-fvfs", "-include-pch", "-mllvm", NULL};
-    static const char *const linker[] = {"-dead_strip", "-dead_strip_dylibs", "-x", "-s", "-S", "-rpath", "--gc-sections", "--as-needed",
+    static const char *const linker[] = {"-dead_strip", "-dead_strip_dylibs", "-x", "-s", "-S", "-u", "-rpath", "--gc-sections", "--as-needed",
         "--no-as-needed", "-z", "-no_compact_unwind", "-headerpad_max_install_names", "--strip-all", "--strip-debug", "-stack_size",
         "-install_name", "-soname", "--export-dynamic", "-export_dynamic", "-undefined", "-no_warn_duplicate_libraries", NULL};
     if (*flag != '-' && *flag != '/') return *flag != '@';  /* a value of the option before it, or a file, which is hashed */
