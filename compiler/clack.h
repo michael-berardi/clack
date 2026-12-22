@@ -332,6 +332,7 @@ struct Expr {
     Expr *lhs;
     Expr *rhs;
     bool is_mut_ref;
+    bool looked_at;  /* a shared `&` is expected here, and the type checker does not know what it is given */
     bool range_inclusive;
     /* Cast */
     TypeExpr *cast_type;

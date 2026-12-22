@@ -767,7 +767,16 @@ static bool narrower(Text to,Text from) {
 }
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
-    if (x.given && open_itself(t)) x=unwrapped(g,x,e,false);  /* the type checker took it for the plain value */
+    bool lent=x.given && *t=='&' && *x.type!='&' && (option(x.type) || result(x.type));  /* a library value, without a `&` */
+    /* The type checker took it for the plain value, and so does who only looks at one. */
+    if (x.given && (open_itself(t) || (lent && e && e->looked_at && t[1]!='&' && !open_itself(t+1) && refers_to(g,canon(g,t+1),canon(g,arg(g,x.type,0)))))) {
+        x=unwrapped(g,x,e,false);
+        lent=false;
+    }
+    if (lent && !(e && e->looked_at)) {  /* perhaps to one who changes it, and could put an option of the program into it */
+        error(g,e?e->span:(Span){0},fmt(g,"this holds what the library gave, `%s`: take the value out first, or lend it with `&`",x.type));
+        return x;
+    }
     settle(g,t,x.type);
     if (t[0]=='&') {
         if (*x.type=='&') {  /* `&&T` is a pointer to a pointer: match the depth, never pass one for the other */
@@ -2307,12 +2316,17 @@ static Value unary(CG *g,Expr *e,Text want) {
     if (e->op==TOK_AMP) {
         if (string(a.type) && !e->is_mut_ref && !(want && *want=='&')) return a;
         bool given=a.given;
+        if (given && !e->is_mut_ref && want && *want=='&' && want[1]!='&' && !open_itself(want+1) && *a.type!='&' &&
+            (option(a.type) || result(a.type)) && refers_to(g,canon(g,want+1),canon(g,arg(g,a.type,0)))) {
+            a=unwrapped(g,a,e,false);  /* `&s` where a `&String` is wanted: `s` is the plain value */
+            given=false;
+        }
         if (given && e->is_mut_ref)  /* who has it could put an option of the program into it */
-            error(g,e->span,fmt(g,"this holds what the library gave, an %s: take the value out first, or write that type where the variable is made, to lend it with `&mut`",a.type));
+            error(g,e->span,fmt(g,"this holds what the library gave, `%s`: take the value out first, or write that type where the variable is made, to lend it with `&mut`",a.type));
         if (a.type && *a.type=='&') {  /* a named reference is lent in place, so the callee can point it elsewhere */
             if (!sub || (sub->kind!=EXPR_IDENT && sub->kind!=EXPR_FIELD && sub->kind!=EXPR_INDEX && !(sub->kind==EXPR_UNARY && sub->op==TOK_STAR))) a=copy(g,a);
             a=val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",a.code));
-        } else a=adapt(g,a,fmt(g,"&%s",a.type),sub);
+        } else { a.given=false; a=adapt(g,a,fmt(g,"&%s",a.type),sub); }
         a.given=given;
         return a;
     }

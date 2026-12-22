@@ -300,8 +300,17 @@ static bool float_literals(Expr *e,char *as) {
     if (as) e->resolved_type=as;
     return true;
 }
+/* A shared `&` is expected and the type of what is given is not known here: code generation may lend it without a `&`. */
+static void looked_at(Expr *e) {
+    if (!e) return;
+    e->looked_at=true;
+    if (e->kind==EXPR_IF) { looked_at(e->then_branch); looked_at(e->else_branch); }
+    else if (e->kind==EXPR_MATCH) for (int i=0;i<e->arm_count;i++) looked_at(e->arms[i].body);
+    else if (e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) looked_at(e->tail_expr);
+}
 static void check_type(Sema *s,Expr *e,char *want,char *got) {
     if (!e || s->too_deep || unknown(want)) return;
+    if (*want=='&' && strncmp(want,"&mut ",5) && unknown(got)) looked_at(e);
     if (eq(want,"f32") && float_literals(e,NULL)) { float_literals(e,want); return; }
     if (integer(want) || eq(want,"f32")) {
         /* A join's inferred type may come from just one arm. Check every

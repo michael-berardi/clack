@@ -87,6 +87,44 @@ prints "true true" "the same with its type written" <<'E'
 fn set(p: &mut Option<String>) { *p = None; }
 fn main() { let mut s: Option<String> = std::env::var("CLACK_T_WORD"); println!("{}", s.is_some()); set(&mut s); println!("{}", s.is_none()); }
 E
+while IFS= read -r how; do
+    refused "take the value out first, or lend it with" "a library value given for a &mut: $how" <<E
+fn set(p: &mut Option<String>) { *p = None; }
+fn pass(p: &mut Option<String>) -> &mut Option<String> { p }
+struct W { p: &mut Option<String> }
+impl W { fn put(&self, q: &mut Option<String>) { *q = None; } }
+fn main() { let s = std::env::var("HOME"); let mut own: Option<String> = None; let mut p: &mut Option<String> = &mut own; $how println!("{}", s.len()); }
+E
+done <<'E'
+set(s);
+let q = pass(s); *q = None;
+let q: &mut Option<String> = s; *q = None;
+p = s; *p = None;
+set(if true { s } else { s });
+let w = W { p: s }; *w.p = None;
+let w = W { p: p }; w.put(s);
+let mut l: Vec<&mut Option<String>> = Vec::new(); l.push(s); *l[0] = None;
+let l: Vec<&mut Option<String>> = vec![s]; *l[0] = None;
+let t: (&mut Option<String>, i64) = (s, 1); *t.0 = None;
+let o: Option<&mut Option<String>> = Some(s);
+E
+refused "take the value out first, or lend it with" "one library value given for two &mut" <<'E'
+fn f(a: &mut Result<Vec<u8>, String>, b: &mut Result<Vec<u8>, String>) { match b { Ok(v) => { let e = &v[0]; *a = Err("x".to_string()); println!("{}", *e); } Err(_) => {} } }
+fn main() { let v = std::encoding::hex::decode("4142"); f(v, v); }
+E
+refused "cannot be changed through a shared reference" "a library value lent with & for a &mut" <<'E'
+fn main() { let v = std::encoding::hex::decode("4142"); let l: Vec<&mut Vec<u8>> = vec![&v, &v]; l[0].push(1); println!("{}", v.len()); }
+E
+prints "5 5 5 5 5 true true 42" "a library value given to one who only looks at it" <<'E'
+fn n(p: &String) -> i64 { p.len() as i64 }
+fn m(p: &str) -> i64 { p.len() as i64 }
+fn has(p: &Option<String>) -> bool { p.is_some() }
+fn k(p: &i64) -> i64 { *p }
+fn main() {
+    let s = std::env::var("CLACK_T_WORD"); let mut l: Vec<&String> = Vec::new(); l.push(&s);
+    println!("{} {} {} {} {} {} {} {}", n(s), n(&s), m(s), m(&s), l[0].len(), has(s), has(&s), k("42".parse_i64()));
+}
+E
 prints "5 5 5" "a library value behind a reference" <<'E'
 fn main() {
     let s = std::env::var("CLACK_T_WORD"); let r = &s; println!("{} {}", (*r).len(), r.len());
