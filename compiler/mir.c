@@ -613,6 +613,50 @@ static int kept_here(Lower *l,int x,Expr *e) {
     transfer(l,kept,x,e);
     return kept;
 }
+/* The room a number type has, 0 for any other type. */
+static int number_width(const char *t) {
+    if (!t || !*t || !strchr("iuf",*t) || !strchr("s1368",t[1])) return 0;
+    if (!strcmp(t+1,"size")) return *t=='f'?0:64;
+    static const char *const widths[]={"8","16","32","64","128",NULL};
+    for (int i=*t=='f'?2:0;widths[i];i++) if (!strcmp(t+1,widths[i])) return atoi(t+1);
+    return 0;
+}
+/* The value of a sum of literals, as far as it is one and stays within 64 bits. */
+static bool literal_value(Expr *e,int64_t *n) {
+    int64_t a,b;
+    if (!e) return false;
+    if (e->kind==EXPR_INT) { *n=e->int_val; return true; }
+    if (e->kind==EXPR_UNARY && e->op==TOK_MINUS) return literal_value(operand(e),&a) && !__builtin_sub_overflow((int64_t)0,a,n);
+    if (e->kind!=EXPR_BINARY || !literal_value(e->lhs,&a) || !literal_value(e->rhs,&b)) return false;
+    return e->op==TOK_PLUS?!__builtin_add_overflow(a,b,n):e->op==TOK_MINUS?!__builtin_sub_overflow(a,b,n):e->op==TOK_STAR && !__builtin_mul_overflow(a,b,n);
+}
+/* A number that goes into a list, a map, an option or a variant keeps its value. The type checker does not know what these hold; code
+ * generation would cut off what does not fit, without a word. Types of one width are left as they are. */
+static void keeps_value(Lower *l,TypeExpr *want,Expr *e) {
+    int room=want && want->kind==TY_NAMED?number_width(want->name):0; int64_t n;
+    if (!room || !e || l->d->error_count) return;
+    char *got=ty(e);
+    if (untold(got) && e->full && e->full->kind==TY_NAMED && e->full->name) got=e->full->name;
+    int have=number_width(got); bool whole=*want->name!='f',real=*got=='f';
+    if (!have) return;
+    if (e->kind==EXPR_INT && e->num_suffix && number_width(e->num_suffix) && !eq(e->num_suffix,want->name)) {  /* `300u8` is wrong by itself */
+        TypeExpr own=*want; own.name=arena_strndup(l->a,e->num_suffix,strlen(e->num_suffix)); Expr plain=*e; plain.num_suffix=NULL; keeps_value(l,&own,&plain);
+        if (l->d->error_count) return;
+    }
+    if (whole && literal_value(e,&n)) {
+        if (n<0 && e->kind==EXPR_INT) {  /* past the middle of u64: held as it is, and too large for anything else */
+            if (*want->name!='u' || room<64) diag_add(l->d,DIAG_ERROR,"CL3003",e->span,"integer literal outside target type range",want->name);
+            return;
+        }
+        Expr plain=*e; plain.kind=EXPR_INT; plain.num_suffix=NULL; plain.int_val=n;
+        Expr at=plain;
+        if (n<0 && e->kind!=EXPR_INT) { if (n!=INT64_MIN) plain.int_val=-n; at.kind=EXPR_UNARY; at.op=TOK_MINUS; at.lhs=NULL; at.rhs=&plain; }
+        if (n!=INT64_MIN || room<64) clack_check_type(l->a,l->d,&at,want->name,got);
+        return;
+    }
+    if (e->kind==EXPR_BINARY && have>room && !real && whole) { keeps_value(l,want,e->lhs); if (e->op!=TOK_SHL && e->op!=TOK_SHR) keeps_value(l,want,e->rhs); return; }
+    if (whole?real || have>room:real && have>room) clack_check_type(l->a,l->d,e,want->name,got);
+}
 /* The value of an expression that goes somewhere: to a name, an argument, a receiver taken by value, a result, a part of something. */
 static int lower_value(Lower *l,Expr *e,TypeExpr *want) {
     view_lent(l,e,want);
@@ -630,7 +674,7 @@ static int lower_value(Lower *l,Expr *e,TypeExpr *want) {
         t=full_type(l,x);
     }
     if (want && t && want->kind!=TY_REF && t->kind==TY_REF && only_one(l->s,want)==1) held_fast(l->late,e,true);  /* `h: H = r` would copy `*r` */
-    else if (want && !never(l,x)) must_fit(l,want,t,e);
+    else if (want && !never(l,x)) { must_fit(l,want,t,e); keeps_value(l,want,e); }
     return take(l,x,e,TO_A_NAME);
 }
 /* Whether a pattern gives a name to something there is only one of, and so takes the value apart. */
@@ -1058,7 +1102,10 @@ static TypeExpr *kept_type(Lower *l,Expr *e,const char *n,Expr *target,int i,Typ
         return eq(on->name,"Option") && on->arg_count && eq(n,"unwrap_or") && !i?on->args[0]:NULL;
     }
     bool named=want && want->kind==TY_NAMED;
-    if (e->kind==EXPR_MACRO_CALL) return eq(n,"vec") && (i==0 || e->op!=TOK_SEMI) && named?element_type(l,want):NULL;
+    if (e->kind==EXPR_MACRO_CALL) {
+        TypeExpr *held=eq(n,"vec") && (i==0 || e->op!=TOK_SEMI) && named?element_type(l,want):NULL;
+        return held && !i && e->args[0]->kind==EXPR_ARRAY_REPEAT?new_type(l,TY_ARRAY,NULL,held):held;  /* `vec![x; n]` is made of an array */
+    }
     if (named && eq(want->name,"Option") && eq(n,"Some")) return want->arg_count?want->args[0]:NULL;
     if (named && eq(want->name,"Result") && (eq(n,"Ok") || eq(n,"Err"))) return want->arg_count>(eq(n,"Err")?1:0)?want->args[eq(n,"Err")?1:0]:NULL;
     const char *owner=target && target->path_len>1?target->path_segs[target->path_len-2]:NULL;

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# A number that goes into a list, a map, an option or a variant keeps its value, or the program is refused. 0.5.1 stored 44 for a 300 in a
+# Vec<u8>, 2 for a 2.5 in a Vec<i64>, without a word.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+clack="${CLACK:-${1:-$root/build/clack}}"
+case "$clack" in /*) ;; *) clack="$PWD/$clack";; esac
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/clack-numbers.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+export CLACK_CACHE_DIR="$tmp/cache"
+bad=0
+refused() {  # what, program
+  printf '%s\n' "$2" > "$tmp/p.cl"
+  if "$clack" check "$tmp/p.cl" > "$tmp/log" 2>&1; then echo "FAIL $1: accepted"; bad=1
+  elif grep -q CL3003 "$tmp/log"; then echo "ok   $1"; else echo "FAIL $1: $(head -1 "$tmp/log")"; bad=1; fi
+}
+prints() {  # what, output, program
+  printf '%s\n' "$3" > "$tmp/p.cl"
+  local got; got=$("$clack" run "$tmp/p.cl" 2>&1 | tr '\n' ' ')
+  if [ "$got" = "$2 " ]; then echo "ok   $1"; else echo "FAIL $1: expected [$2], got [${got:0:300}]"; bad=1; fi
+}
+
+refused "a literal in vec!" 'fn main() { let v: Vec<u8> = vec![300]; println!("{}", v[0]); }'
+refused "a repeated literal" 'fn main() { let v: Vec<u8> = vec![300; 4]; println!("{}", v[0]); }'
+refused "a repeated list of a repeated literal" 'fn main() { let v: Vec<Vec<u8>> = vec![vec![300; 2]; 2]; println!("{}", v[0][0]); }'
+refused "a literal given to an element" 'fn main() { let mut v: Vec<u8> = vec![1]; v[0] = 300; println!("{}", v[0]); }'
+refused "a pushed literal" 'fn main() { let mut v: Vec<u8> = vec![1]; v.push(300); println!("{}", v[1]); }'
+refused "a list whose type comes from the first push" 'fn main() { let mut v = Vec::new(); v.push(1u8); v.push(300); println!("{}", v[1]); }'
+refused "a wider variable" 'fn main() { let mut v: Vec<u8> = vec![1]; let big = 5000; v.push(big); println!("{}", v[1]); }'
+refused "a length in a Vec<i32>" 'fn main() { let mut v: Vec<i32> = Vec::new(); let s = String::from("abc"); v.push(s.len()); println!("{}", v[0]); }'
+refused "a sum of literals" 'fn main() { let v: Vec<u8> = vec![200 + 100]; println!("{}", v[0]); }'
+refused "a sum with a wider variable" 'fn main() { let n: i64 = 5000; let v: Vec<u8> = vec![n + 1]; println!("{}", v[0]); }'
+refused "one arm of an if" 'fn main() { let c = true; let v: Vec<u8> = vec![if c { 1 } else { 300 }]; println!("{}", v[0]); }'
+refused "a map" 'fn main() { let mut m: Map<String, u8> = Map::new(); m.set("a", 300); println!("{}", m.len()); }'
+refused "an option" 'fn main() { let o: Option<u8> = Some(300); println!("{}", o.unwrap()); }'
+refused "a list in an option" 'fn main() { let o: Option<Vec<u8>> = Some(vec![300]); println!("{}", o.unwrap().len()); }'
+refused "a variant" 'enum E { A(u8), B } fn main() { let e = E::A(300); match e { E::A(x) => println!("{}", x), E::B => println!("b") } }'
+refused "a negative number in an unsigned list" 'fn main() { let v: Vec<u64> = vec![-1]; println!("{}", v[0]); }'
+refused "below the smallest i8" 'fn main() { let v: Vec<i8> = vec![-129]; println!("{}", v[0]); }'
+refused "a literal larger than its own suffix" 'fn main() { let v: Vec<u8> = vec![300u8]; println!("{}", v[0]); }'
+refused "past the largest i64" 'fn main() { let v: Vec<i64> = vec![0xffffffffffffffff]; println!("{}", v[0]); }'
+refused "a fraction in a list of integers" 'fn main() { let mut v: Vec<i64> = Vec::new(); v.push(2.5); println!("{}", v[0]); }'
+refused "an f64 in a list of f32" 'fn main() { let f: f64 = 0.1; let v: Vec<f32> = vec![f]; println!("{}", v[0]); }'
+
+prints "the ends of each type" "0 255 -128 127 -9223372036854775808 9223372036854775807" 'fn main() { let a: Vec<u8> = vec![0, 0xff]; let b: Vec<i8> = vec![-128, 127]; let c: Vec<i64> = vec![-9223372036854775807 - 1, 9223372036854775807]; println!("{} {} {} {} {} {}", a[0], a[1], b[0], b[1], c[0], c[1]); }'
+prints "the upper half of u64" "14695981039346656037 18446744073709551615 14695981039346656037" 'fn main() { let mut v: Vec<u64> = vec![0xcbf29ce484222325, 18446744073709551615]; v.push(0xcbf29ce484222325u64); println!("{} {} {}", v[0], v[1], v[2]); }'
+prints "sums that fit" "3 255 10 10" 'fn main() { let a: u8 = 9; let v: Vec<u8> = vec![1 + 2, 200 + 55, a + 1, 1 + a]; println!("{} {} {} {}", v[0], v[1], v[2], v[3]); }'
+prints "a cast says it" "44" 'fn main() { let big = 300; let mut v: Vec<u8> = Vec::new(); v.push(big as u8); println!("{}", v[0]); }'
+prints "a narrower number, and a length in a Vec<i64>" "7 3" 'fn main() { let mut v: Vec<i64> = Vec::new(); let n: i32 = 7; v.push(n); let s = String::from("abc"); v.push(s.len()); println!("{} {}", v[0], v[1]); }'
+prints "repeated values" "7 1 0 0.5 a" 'fn main() { let v: Vec<u8> = vec![7; 3]; let w: Vec<Vec<u8>> = vec![vec![1; 2]; 2]; let z = vec![0; 4]; let q: Vec<f64> = vec![0.5; 2]; let s: Vec<String> = vec![String::from("a"); 2]; println!("{} {} {} {} {}", v[2], w[1][1], z[3], q[1], s[1]); }'
+prints "bytes of a string, and floats" "104 0.5 1.5" 'fn main() { let s = String::from("hey"); let mut v: Vec<u8> = Vec::new(); for b in s.as_bytes() { v.push(b); } let f: Vec<f32> = vec![0.5, 1.5]; println!("{} {} {}", v[0], f[0], f[1]); }'
+exit $bad

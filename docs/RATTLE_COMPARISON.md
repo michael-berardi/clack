@@ -1,19 +1,81 @@
-# How Clack Improves on Anthropic's Rattle
+# Clack and Rattle
 
-Clack is derived from and inspired by Anthropic's Rattle (`anthropics/rattle`,
-Apache-2.0). Rattle proved that Rust-like ownership, path-sensitive borrow
-checking, MIR-centered contracts, and fast incremental compilation can coexist.
-However, both Rattle's own threat-model disclosures and independent source audits
-document severe practical, soundness, and machine-learning architecture walls.
-Clack addresses each one directly:
+## What Rattle proves
 
-| Rattle Limitation / ML Architectural Contour | Clack v0.5.1 Solution | Regression Test |
-|---|---|---|
-| **AI-model refusal gatekeeper & `--unproved` breaking memory safety** | 100% local, deterministic MIR prover (zero network/LLM dependency); ordinary `checked` builds remain memory-safe with zero-UB runtime guards; honest `contract-verified` requires 0 unproved & 0 runtime-checked obligations | `tests/run_tests.sh` (`v050/honest-assurance-level*`, `trust/*`) |
-| **No `f16`/`bf16`/`fp8`, scalar SIMD int->float spills, VNNI FFI lockout, missing `erf`/`exp`/`tanh`** | Demand-linked `std::ml` module (`clack_ml.c`) with exact `f16`/`bf16`/`fp8_e4m3`/`fp8_e5m2`, ARM64 NEON/dotprod & x86_64 AVX2/FMA kernels (`dot_f32`, `dot_i8`, `dot_q8_f32`, `dequant_i8_f32`, `dequant_q4_f32`, `matmul_f32`, `softmax_f32`, `rmsnorm_f32`, `gelu_f32`, `silu_f32`), plus complete typed `std::math` (`exp`, `log`, `tanh`, `erf`, `erfc`, `fma`, `isfinite`, `isnan`, etc.) — **zero** binary bloat when unused | `tests/run_tests.sh` (`v050/ml-formats-simd-math*`) |
-| **Mandatory 10x–100x x86 subnormal float stalls (MXCSR FTZ/DAZ forbidden)** | Portable hardware denormal control (`std::float::set_flush_denormals` / `get_flush_denormals` via MXCSR FTZ/DAZ on x86_64 & FPCR FZ on ARM64) + exact subnormal literal parsing | `tests/run_tests.sh` (`v050/ml-formats-simd-math*`) |
-| **`rattle_join` strips 100% of verification for `.so`/Python plugins; no RELRO, no `--strip`, no backtraces** | `--crate-type cdylib` preserves full contract verification + `.clack-evidence.json`, emits `CLACK_EXPORT` symbols + C headers, enables Linux Full RELRO (`-Wl,-z,relro -Wl,-z,now`), supports `--strip`, and prints stack backtraces on panic | `tests/run_tests.sh` (`v050/verified-cdylib-python-ctypes-interop`, `v050/release-strip-binary`) |
-| **Banned `mmap`/`madvise`/`mlock` & 64 GiB tensor VMA fragmentation crash** | Zero-copy single-VMA read-only `std::fs::mmap_*` (`mmap_open`, `mmap_len`, `mmap_read_bytes`, `mmap_read_f32`, `mmap_read_f16_as_f32`, `mmap_read_bf16_as_f32`, `mmap_advise`, `mmap_lock`, `mmap_close`) + host system allocator (no mismatched THP VMA splitting) | `tests/run_tests.sh` (`v050/ml-formats-simd-math*`) |
-| **Excluded thread affinity & shared-memory IPC; forced AcqRel atomics; fixed HashDoS Map seed** | OS-entropy-seeded **SipHash-2-4** O(1) `Map` (HashDoS-proof, order-preserving), sharded lock registry, explicit-ordering C11 `std::sync::atomic_*` (true `Relaxed`..`SeqCst`), `std::thread::{available_parallelism, set_affinity}`, and `std::ipc::shm_*` | `tests/run_tests.sh` (`v050/ml-formats-simd-math*`) |
-| **Rust porting traps (`#[forbid(unsafe_code)]` erased, invisible bidi Unicode allowed)** | Preserves line-1 `#![...]` attributes (distinct from `#!` shebangs), enforces `#![forbid(unsafe_code)]` (`CL3105`), and rejects Trojan Source bidirectional/invisible Unicode controls (`CL1002`) | `tests/run_tests.sh` (`v050/line1-inner-attr-forbid-unsafe`, `v050/reject-trojan-source-bidi-unicode`) |
-| **x86-64 Linux only, 4–6 hour bootstrap, Bazel lock-in, stale caches, edit races, missing stdlib** | Cross-platform (macOS/Linux/Windows), <2s C11 Stage-0 bootstrap, single `clack.toml` + global CAS (`~/.cache/clack/cas/`), atomic source snapshots, full stdlib (`fs`, `process`, `http`, `net`, `thread`, `term`, `json`, `sha256`, `ml`, `ipc`) | `./build.sh` & `./tests/run_tests.sh` |
+Rattle can carry proofs down to the [bytes of an executable]. Clack 0.5.2
+cannot. It checks contracts with its own prover for ranges and linear
+arithmetic, then emits C and trusts the C compiler.
+
+- Rattle has dependent types. You write its contracts and proofs in [AnTT],
+  a language and proof assistant. It can prove that a program does what its
+  specification says, not just that it uses memory safely. In its
+  [compiler example], the generated program provably prints what an
+  interpreter returns. Clack has no dependent types and no proof language.
+- Rattle's [verified backends] carry proofs from the compiler's intermediate
+  code to the executable's bytes, for programs without foreign code. The
+  proofs hold against a model of x86-64 and Linux, not the real hardware and
+  operating system. The translation from source to intermediate code is
+  trusted.
+- Rattle verifies `unsafe` blocks too. A verified program without foreign code
+  has no undefined behavior, assuming Rattle's trusted parts are correct.
+  Clack trusts `unsafe` code.
+
+Rattle's [threat model] lists what it trusts, including [foreign code]. Rattle
+calls itself a [research preview] and lists [known holes].
+
+## Why use Clack
+
+- Clack is tested on macOS and Linux on arm64. It has a
+  [Windows build script], but Windows is not tested. Rattle
+  [supports x86-64 Linux only][Rattle build].
+- On macOS and Linux, [building the compiler][Clack build] takes a C compiler
+  and the usual shell tools. Ordinary Clack programs need a C toolchain, not
+  Rust, Bazel or AnTT. Building Rattle's compiler from source
+  [takes four to six hours][Rattle build] on 12 cores with 32 GiB of memory.
+  That is the compiler, not your programs: for those, Rattle
+  [aims for under 100 ms][Rattle goals] from an edit to a binary.
+- You write `requires` and `ensures`, and Clack's prover tries to prove them.
+  It needs no AI model or proof assistant. When it fails, you cannot supply a
+  proof of your own. Rattle also [discharges routine proofs itself][Rattle proofs]
+  and lets you prove the rest with a tactic or by hand.
+- In one [benchmark][Clack benchmark] on an Apple silicon Mac, Clack 0.5.0 built
+  a small JSON program in 478 ms from scratch and 59 ms after an edit (medians,
+  release builds). A one-line program took 477 ms from scratch, slower than
+  Rust and C. The benchmark did not measure Rattle or Clack 0.5.2.
+
+## What a Clack build tells you
+
+- The compiler checks how values are moved and borrowed. Checks it cannot
+  prove, such as integer overflow or an index out of bounds, run when the
+  program runs, even in release builds. Rattle's guarantees need a proved
+  build; its [`--unproved` build][Rattle unproved] skips proofs and makes none.
+- `clack verify` reports `contract-verified` only when it proves at least one
+  contract obligation and leaves nothing unproved or to run time. Otherwise it
+  reports `checked`. `--strict` rejects unproved contracts but still allows
+  run-time safety checks.
+- Clack can build a shared library that C or Python can load. `clack verify`
+  cannot see those callers. The library checks `requires` at run time, so a bad
+  argument stops the process. The [architecture notes] explain what Clack
+  trusts.
+
+Clack is derived from and inspired by Anthropic's Rattle and AnTT. See Clack's
+[NOTICE] and the [Rattle license] for attribution.
+
+[bytes of an executable]: https://github.com/anthropics/rattle/blob/main/rattle/compiler/backend/refinement/README.md#the-theorem
+[AnTT]: https://github.com/anthropics/rattle/blob/main/antt/README.md
+[compiler example]: https://github.com/anthropics/rattle/blob/main/rattle/examples/exprc/README.md#the-top-level-theorem
+[verified backends]: https://github.com/anthropics/rattle/blob/main/rattle/README.md#how-it-works
+[threat model]: https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md#what-is-trusted
+[foreign code]: https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md#with-foreign-code
+[Rattle build]: https://github.com/anthropics/rattle/blob/main/rattle/README.md?plain=1#L23-L62
+[Rattle proofs]: https://github.com/anthropics/rattle/blob/main/rattle/README.md?plain=1#L5-L11
+[Rattle unproved]: https://github.com/anthropics/rattle/blob/main/rattle/README.md#building-without-proofs
+[research preview]: https://github.com/anthropics/rattle/blob/main/README.md?plain=1#L3
+[known holes]: https://github.com/anthropics/rattle/blob/main/README.md#security-considerations
+[Rattle goals]: https://github.com/anthropics/rattle/blob/main/README.md?plain=1#L11
+[Rattle license]: https://github.com/anthropics/rattle/blob/main/README.md#license
+[Clack build]: ../build.sh
+[Windows build script]: ../build.ps1
+[Clack benchmark]: ../bench/results/apple-silicon-arm64.json
+[architecture notes]: ARCHITECTURE.md
+[NOTICE]: ../NOTICE
