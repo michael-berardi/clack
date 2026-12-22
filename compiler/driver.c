@@ -415,7 +415,8 @@ static bool generate(Build *b) {
         .emit_c_header = r->header_out_path != NULL,
         .release_mode = r->release,
         .staticlib_mode = !eq(b->project.crate, "bin"),
-        .header_out_path = r->header_out_path
+        .header_out_path = r->header_out_path,
+        .source_root = r->release ? b->project.root : NULL
     };
     if (!clack_codegen_c(&b->sema, &b->mir, &b->ss, &opts, &b->c, &b->h, &b->diags) ||
         b->diags.error_count) return false;
@@ -575,6 +576,11 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
         objects[i] = temp_path(b, name);
         int n = unit_options(b, argv, i, rt_dir, opt);
         if (n < 0) return false;
+        /* `__FILE__` in a C source is its name in the project, not that of our copy, nor where the project is. */
+        if (i && !msvc) {
+            if (*p->root == '/') argv[n++] = concat(a, concat(a, "-ffile-prefix-map=", p->root), "=.");
+            argv[n++] = concat(a, concat(a, concat(a, "-ffile-prefix-map=", sources[i]), "="), p->sources.v[i - 1]);
+        }
         argv[n++] = msvc ? "/c" : "-c";
         argv[n++] = sources[i];
         if (msvc) argv[n++] = concat(a, "/Fo", objects[i]);

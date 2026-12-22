@@ -130,9 +130,15 @@ static Text quote_n(CG *g, Text text, size_t len) {
     return save(g,&s);
 }
 static Text quote(CG *g, Text text) { return quote_n(g,text,text?strlen(text):0); }
+static Text last_part(Text path) { for (Text p=path;*p;p++) if (*p=='/' || *p=='\\') path=p+1; return path; }
 static Text file(CG *g, Span s) {
-    if (g->ss && s.file_id>=0 && s.file_id<g->ss->count && g->ss->files[s.file_id].path)
-        return g->ss->files[s.file_id].path;
+    if (g->ss && s.file_id>=0 && s.file_id<g->ss->count && g->ss->files[s.file_id].path) {
+        Text path=g->ss->files[s.file_id].path,root=g->opt->source_root;
+        bool absolute=*path=='/' || *path=='\\' || (*path && path[1]==':');
+        if (!root || !absolute) return path;
+        size_t n=strlen(root); while (n && (root[n-1]=='/' || root[n-1]=='\\')) n--;
+        return !strncmp(path,root,n) && (path[n]=='/' || path[n]=='\\')?path+n+1:last_part(path);
+    }
     return "<clack>";
 }
 static Text loc(CG *g, Expr *e) {
@@ -1389,8 +1395,20 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
     error(g,e->span,fmt(g,"unknown container method '%s'",n));
     return unit();
 }
+int clack_string_method_args(Text n) {
+    static const struct { Text name; int args; } methods[]={
+        {"len",0},{"is_empty",0},{"as_str",0},{"as_bytes",0},{"bytes",0},{"parse_i64",0},{"parse_f64",0},{"to_string",0},{"clone",0},
+        {"trim",0},{"to_lower",0},{"to_upper",0},{"to_lowercase",0},{"to_uppercase",0},{"lines",0},{"nfc",0},
+        {"find",1},{"rfind",1},{"contains",1},{"starts_with",1},{"ends_with",1},{"eq",1},{"split",1},{"concat",1},{"push",1},{"push_str",1},
+        {"replace",2},{"slice",2}};
+    for (size_t i=0;i<sizeof(methods)/sizeof(methods[0]);i++) if (eq(n,methods[i].name)) return methods[i].args;
+    return -1;
+}
 static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
     Text s=x.code;
+    int takes=clack_string_method_args(n);  /* the type checker has said so already, where it knew that this is a String */
+    if (takes<0) { error(g,e->span,fmt(g,"String has no method '%s'",n)); return unit(); }
+    if (takes!=e->arg_count && takes) { error(g,e->span,fmt(g,"String method '%s' takes %d argument%s",n,takes,takes==1?"":"s")); return unit(); }
     if (eq(n,"len")) return val("usize",fmt(g,"%s.len",s));
     if (eq(n,"is_empty")) return val("bool",fmt(g,"(%s.len == 0)",s));
     if (eq(n,"as_str")) return x;
@@ -1415,8 +1433,8 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
         }
         args=join_arg(g,args,a.code);
     }
-    if (eq(n,"find")) {
-        Value i=tmp(g,"i64",fmt(g,"clack_str_find(%s)",args));
+    if (eq(n,"find") || eq(n,"rfind")) {
+        Value i=tmp(g,"i64",fmt(g,"clack_str_%s(%s)",n,args));
         Text t=option(expected)?expected:hint(g,e);
         if (option(t)) return tmp(g,t,fmt(g,"{ .is_some = %s >= 0, .val = (%s)%s }",i.code,storage(g,arg(g,t,0)),i.code));
         return i;
@@ -1496,7 +1514,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
         }
         if (recv->kind==EXPR_METHOD_CALL) {
             Text inner=recv->method_name;
-            if (eq(inner,"find")) context="Option<usize>";
+            if (eq(inner,"find") || eq(inner,"rfind")) context="Option<usize>";
             if (eq(inner,"get") || eq(inner,"at")) context="Option<Json>";
             if (eq(inner,"parse_i64") || eq(inner,"parse_f64") || starts(inner,"as_"))
                 context=eq(n,"is_ok") || eq(n,"is_err")?"Result<_,String>":"Option<_>";

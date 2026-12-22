@@ -187,6 +187,7 @@ ClackString clack_str_to_upper(ClackString s);
 ClackString clack_str_replace(ClackString s, ClackString from, ClackString to);
 ClackString clack_str_slice(ClackString s, size_t start, size_t end);
 int64_t clack_str_find(ClackString s, ClackString needle);
+int64_t clack_str_rfind(ClackString s, ClackString needle);
 ClackString clack_str_from_i64(int64_t v);
 ClackString clack_str_from_u64(uint64_t v);
 ClackString clack_str_from_f64(double v);

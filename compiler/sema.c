@@ -828,6 +828,13 @@ static char *call(Sema *s,Expr *e) {
     if (method && !vague && target && !handle && (f?f->param_count && f->params[0].is_self && f->params[0].self_ref && f->params[0].self_mut:clack_mutates_receiver(name)) &&
         ((recv && shared_way(recv)) || behind_shared(s,target)))
         error(s,"CL3008",e->span,"cannot be changed through a shared reference","Take &mut self or a &mut reference.");
+    if (method && !f && !vague && (eq(whole,"String") || eq(whole,"str"))) {
+        static const char *const any[]={"unwrap","expect","unwrap_err","unwrap_or","is_some","is_none","is_ok","is_err",NULL};  /* code generation answers for these */
+        int takes=clack_string_method_args(name); bool known=takes>=0;
+        for (int i=0;any[i];i++) known|=eq(name,any[i]);
+        if (!known) error(s,"CL3009",e->span,"String has no such method",name);
+        else if (takes>0 && takes!=e->arg_count) error(s,"CL3006",e->span,"wrong number of arguments",name);
+    }
     if (f && !method && in_c(s,f)) { ext=f; f=NULL; }
     if ((f || ext) && !method) io=false;  /* a module of this program named like the library's; the function has its own effects */
     if (io || eq(name,"println")||eq(name,"println!")||eq(name,"print")||eq(name,"eprintln")||eq(name,"eprint")||eq(name,"read_line")) effects(s,e->span,2);

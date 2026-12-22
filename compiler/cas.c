@@ -456,7 +456,7 @@ static bool compile_runtime(const char *root, const char *dest, const char *cc,
                             const char *version, const char *target, int opt, const char *stem,
                             const char *src, size_t slen, const char *hdr, size_t hlen) {
     char tmp[PATH_CAP], c[PATH_CAP], h[PATH_CAP], obj[PATH_CAP], lib[PATH_CAP];
-    char objarg[PATH_CAP + 8], libarg[PATH_CAP + 8], leaf[3][64];
+    char objarg[PATH_CAP + 8], libarg[PATH_CAP + 8], map[PATH_CAP + 64], leaf[3][64];
     const char *args[24];
     bool core = !strcmp(stem, "rt");
     int n = clack_cc_args(args, cc, version, target, opt, false);
@@ -478,6 +478,9 @@ static bool compile_runtime(const char *root, const char *dest, const char *cc,
         args[n++] = objarg;
     } else {
         if (!core && !strstr(target, "windows") && strcmp(stem, "net")) args[n++] = "-pthread";
+        /* What a panic names is `runtime/clack_rt.c`, not the folder it was compiled in, which has the user's name in it. */
+        snprintf(map, sizeof(map), "-ffile-prefix-map=%s=runtime", tmp);
+        args[n++] = map;
         args[n++] = "-c";
         args[n++] = "-o";
         args[n++] = obj;
@@ -603,7 +606,7 @@ bool clack_runtime_at_root(const char *root, const char *rt_dir, const char *cc,
     if (src && hdr) {
         StrBuf b;
         sb_init(&b);
-        runtime_key(&b, "clack-rt-v2", opt_level, src, slen, hdr, hlen, target, cc, version, sha, key);
+        runtime_key(&b, "clack-rt-v3", opt_level, src, slen, hdr, hlen, target, cc, version, sha, key);
         snprintf(name, sizeof(name), "rt-%s", key);
         ok = publish_runtime(root, name, "rt", cc, version, target, opt_level, src, slen, hdr, hlen,
                              sha, out_lib_path, out_cap);
@@ -646,7 +649,7 @@ bool clack_runtime_mod_at_root(const char *root, const char *core_lib_path, int 
         StrBuf b;
         sb_init(&b);
         key_field(&b, mod);
-        runtime_key(&b, "clack-rtmod-v1", opt_level, src, slen, hdr, hlen, target, cc, cc_ver, sha, key);
+        runtime_key(&b, "clack-rtmod-v2", opt_level, src, slen, hdr, hlen, target, cc, cc_ver, sha, key);
         snprintf(name, sizeof(name), "rt-%s-%s", mod, key);
         snprintf(stem, sizeof(stem), "%s", mod);
         ok = publish_runtime(root, name, stem, cc, cc_ver, target, opt_level, src, slen, hdr, hlen,

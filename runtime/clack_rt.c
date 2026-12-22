@@ -250,6 +250,13 @@ int64_t clack_str_find(ClackString s, ClackString needle) {
     return pos == SIZE_MAX ? -1 : (int64_t)pos;
 }
 
+int64_t clack_str_rfind(ClackString s, ClackString needle) {
+    if (needle.len > s.len) return -1;
+    for (size_t at = s.len - needle.len + 1; at-- > 0;)
+        if (!needle.len || !memcmp(s.data + at, needle.data, needle.len)) return (int64_t)at;
+    return -1;
+}
+
 bool clack_str_contains(ClackString s, ClackString needle) { return clack_str_find(s, needle) >= 0; }
 
 ClackString clack_str_slice(ClackString s, size_t start, size_t end) {
@@ -2688,6 +2695,50 @@ fail:
  * No lock is held by the parent while commands execute. */
 static atomic_flag launch_lock = ATOMIC_FLAG_INIT;
 
+/* In the child, before exec: a signal that is ignored stays ignored through exec, and whoever started this program may have
+ * ignored SIGPIPE. Commands count on it: in `yes | head -1` it is what ends `yes`. */
+static void child_signals(void) { signal(SIGPIPE, SIG_DFL); }
+
+/* system(), but for child_signals: as there, the parent ignores what the terminal sends to both while it waits, and the first
+ * of several threads to come and the last to go change that. */
+static atomic_flag shell_lock = ATOMIC_FLAG_INIT;
+static int shells;
+static struct sigaction shell_int, shell_quit;
+static int run_shell(const char *cmd) {
+    struct sigaction ignore = {0};
+    sigset_t block, mask;
+    int status = -1;
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    sigemptyset(&block);
+    sigaddset(&block, SIGCHLD);
+    while (atomic_flag_test_and_set(&shell_lock)) sched_yield();
+    if (!shells++) {
+        sigaction(SIGINT, &ignore, &shell_int);
+        sigaction(SIGQUIT, &ignore, &shell_quit);
+    }
+    atomic_flag_clear(&shell_lock);
+    sigprocmask(SIG_BLOCK, &block, &mask);
+    pid_t child = fork();
+    if (child == 0) {
+        sigaction(SIGINT, &shell_int, NULL);
+        sigaction(SIGQUIT, &shell_quit, NULL);
+        sigprocmask(SIG_SETMASK, &mask, NULL);
+        child_signals();
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    if (child > 0) while (waitpid(child, &status, 0) < 0) if (errno != EINTR) { status = -1; break; }
+    while (atomic_flag_test_and_set(&shell_lock)) sched_yield();
+    if (!--shells) {
+        sigaction(SIGINT, &shell_int, NULL);
+        sigaction(SIGQUIT, &shell_quit, NULL);
+    }
+    atomic_flag_clear(&shell_lock);
+    sigprocmask(SIG_SETMASK, &mask, NULL);
+    return status;
+}
+
 static void run_child(ClackString program, ClackVec args, ClackString cwd,
                       int64_t timeout_ms, ClackCmdOutput *r) {
     char **argv = clack_calloc(size_add(args.len, 2), sizeof *argv);
@@ -2705,6 +2756,7 @@ static void run_child(ClackString program, ClackVec args, ClackString cwd,
          * after fork. On macOS XNU, concurrent setpgid(0, 0) can return EPERM when the
          * parent wins the race; never abort execv on a harmless setpgid EPERM. */
         if (timed) (void)setpgid(0, 0);
+        child_signals();
         if (dup2(pipes[0][1], STDOUT_FILENO) >= 0 && dup2(pipes[1][1], STDERR_FILENO) >= 0 &&
             (!cwd.len || chdir(cwd.data) == 0)) {
             /* No PATH search is needed for batch workers. Preserve execvp's
@@ -2914,7 +2966,7 @@ int64_t clack_proc_shell(ClackString cmd) {
     free(line);
     return rc;
 #else
-    return exit_status(system(c_str(cmd)));
+    return exit_status(run_shell(c_str(cmd)));
 #endif
 }
 
@@ -3407,6 +3459,7 @@ int64_t clack_proc_pipe_spawn(ClackString program, ClackVec args, ClackString cw
     pid_t pid = fork();
     if (pid == 0) {
         setpgid(0, 0);
+        child_signals();
         dup2(in_p[0], STDIN_FILENO);
         dup2(out_p[1], STDOUT_FILENO);
         close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);

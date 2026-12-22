@@ -674,7 +674,7 @@ static Expr *lend(Lower *l,Expr *arg,bool variables) {
 }
 /* Library methods whose result is a new value, with nothing of what the receiver holds in it. */
 static bool makes_new(const char *n) {
-    static const char *const fresh[]={"join","concat","to_string","position","find","count","sum","contains","contains_key","any","all",
+    static const char *const fresh[]={"join","concat","to_string","position","find","rfind","count","sum","contains","contains_key","any","all",
         "starts_with","ends_with","len","keys",NULL};
     for (int i=0;fresh[i];i++) if (eq(n,fresh[i])) return true;
     return false;

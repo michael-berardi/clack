@@ -668,10 +668,13 @@ typedef struct CodegenOpts {
     bool release_mode;
     bool staticlib_mode;
     const char *header_out_path;
+    const char *source_root;  /* a release build names sources from here on, not by where they are on this machine */
 } CodegenOpts;
 
 /* Whether a path (`std::json::parse`) names a function of the standard library. */
 bool clack_is_library_fn(const char *path);
+/* How many arguments this method of a String takes; -1 when a String has no such method. */
+int clack_string_method_args(const char *method);
 bool clack_codegen_c(const SemaProgram *sema, const MirProgram *mir,
                      const SourceSet *ss, const CodegenOpts *opts,
                      StrBuf *out_c, StrBuf *out_h, DiagList *diags);
