@@ -1027,7 +1027,7 @@ static Value assign(CG *g,Expr *e) {
     Value a=expr(g,e->lhs,NULL);
     if (op!=TOK_EQ) a=deref(g,a);
     if (empty(a.type)) return unit();
-    if (a.given && op==TOK_EQ) {  /* a variable with what the library gave takes another such value, or the plain one */
+    if (a.given && op==TOK_EQ && (option(a.type) || result(a.type))) {  /* a variable with what the library gave takes another such value, or the plain one */
         Text t=arg(g,a.type,0);
         Value b=expr(g,e->rhs,a.type);
         if (!b.given || !eq(b.type,a.type)) {
@@ -1039,6 +1039,7 @@ static Value assign(CG *g,Expr *e) {
         return unit();
     }
     Value b=eval(g,e->rhs,a.type);
+    if (a.given && !b.given && op==TOK_EQ) error(g,e->span,fmt(g,"type mismatch: expected &%s, found %s",arg(g,a.type+strspn(a.type,"&"),0),b.type));
     if (op!=TOK_EQ) b=binary(g,e,op,a,b,false);
     b=transfer(g,b);
     drop(g,a);
@@ -2171,9 +2172,10 @@ static Value branch(CG *g,Expr *e,Text want) {
                 g->out=prev; int depth=g->indent;
                 g->indent-=1+(match && arm->guard?1:0);
                 out=local(g,a.type,NULL); want=a.type;
-                stands=a.given && !option(hint(g,e)) && !result(hint(g,e));  /* the arms are of one type */
+                stands=a.given && !option(hint(g,e)) && !result(hint(g,e));
                 g->indent=depth; g->out=&body;
             }
+            if (!a.given) stands=false;  /* one arm with an option of the program, and the whole is one */
             line(g,"%s = %s;",out.code,transfer(g,a).code);
         } else discard(g,a);
         leave(g,body_mark);
@@ -2305,6 +2307,8 @@ static Value unary(CG *g,Expr *e,Text want) {
     if (e->op==TOK_AMP) {
         if (string(a.type) && !e->is_mut_ref && !(want && *want=='&')) return a;
         bool given=a.given;
+        if (given && e->is_mut_ref)  /* who has it could put an option of the program into it */
+            error(g,e->span,fmt(g,"this holds what the library gave, an %s: take the value out first, or write that type where the variable is made, to lend it with `&mut`",a.type));
         if (a.type && *a.type=='&') {  /* a named reference is lent in place, so the callee can point it elsewhere */
             if (!sub || (sub->kind!=EXPR_IDENT && sub->kind!=EXPR_FIELD && sub->kind!=EXPR_INDEX && !(sub->kind==EXPR_UNARY && sub->op==TOK_STAR))) a=copy(g,a);
             a=val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",a.code));
@@ -2312,7 +2316,11 @@ static Value unary(CG *g,Expr *e,Text want) {
         a.given=given;
         return a;
     }
-    if (e->op==TOK_STAR) return a.type && *a.type=='&'?val(a.type+1,fmt(g,"(*(%s))",a.code)):a;  /* one level: `*q` of a `&mut &mut T` is the `&mut T` */
+    if (e->op==TOK_STAR) {  /* one level: `*q` of a `&mut &mut T` is the `&mut T` */
+        if (!a.type || *a.type!='&') return a;
+        Value x=val(a.type+1,fmt(g,"(*(%s))",a.code)); x.given=a.given;
+        return x;
+    }
     if (e->op==TOK_MINUS) {
         if (floating(a.type)) return val(a.type,fmt(g,"(-%s)",a.code));
         if (eq(a.type,"i64")) {

@@ -74,6 +74,28 @@ fn main() {
     let mut r = std::fs::read_to_string(std::env::var("CLACK_T_FILE")); for i in 0..3 { r = "abc".to_string(); } println!("{}", r.unwrap());
 }
 E
+refused "this is an Option<String>, not the value in it" "a program's own option from a later arm" <<'E'
+fn main() {
+    let mut v = Vec::new(); v.push(Some("hi".to_string())); v.push(None);
+    let s = if false { std::env::var("HOME") } else { v[1] }; println!("{}", s.len());
+}
+E
+refused "take the value out first, or write that type where the variable is made" "a variable with a library value lent with &mut" <<'E'
+fn main() { let mut s = std::env::var("HOME"); let p = &mut s; *p = None; println!("{}", s.len()); }
+E
+prints "true true" "the same with its type written" <<'E'
+fn set(p: &mut Option<String>) { *p = None; }
+fn main() { let mut s: Option<String> = std::env::var("CLACK_T_WORD"); println!("{}", s.is_some()); set(&mut s); println!("{}", s.is_none()); }
+E
+prints "5 5 5" "a library value behind a reference" <<'E'
+fn main() {
+    let s = std::env::var("CLACK_T_WORD"); let r = &s; println!("{} {}", (*r).len(), r.len());
+    let mut q = &s; let t = std::env::var("CLACK_T_WORD"); q = &t; println!("{}", q.len());
+}
+E
+refused "type mismatch: expected &String, found &Option<String>" "a reference to a program's own option in its place" <<'E'
+fn main() { let s = std::env::var("HOME"); let mut r = &s; let own: Option<String> = None; r = &own; println!("{}", r.len()); }
+E
 refused "this is an Option<String>, not the value in it" "one that a function made of a library value" <<'E'
 fn pick() -> Option<String> { let s = std::env::var("HOME"); s }
 fn main() { let s = pick(); println!("{}", s.len()); }
