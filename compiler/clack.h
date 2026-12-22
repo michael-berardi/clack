@@ -359,6 +359,9 @@ struct Expr {
     char *for_var;
     Expr *for_iter;
     TypeExpr *full;        /* the whole type, found while the MIR is built; the type checker's own says `_` for much of it */
+    /* A method of the library that lends out of its receiver, because there is only one of what an element is or holds: the
+     * element's own `&mut`, for reading only, or a reference to the place it is in. */
+    enum { LENDS_NOTHING, LENDS_READING, LENDS_PLACE } lends;
     /* Closure */
     Param *closure_params;
     int closure_param_count;
@@ -557,6 +560,7 @@ typedef struct MirLocal {
     bool view;              /* a copy of a part of what a shared reference refers to: every use of it makes another */
     signed char refs;       /* its value, or what it refers to, can hold references: 1 yes, -1 no, 0 not known */
     bool frozen;            /* a copy bound through a `&mut` to a shared reference: it cannot be changed */
+    bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
     TypeExpr *full;         /* the whole type, with what a container holds, where it is known; type_name leaves that out */
     Span span;
 } MirLocal;
@@ -581,6 +585,7 @@ typedef struct MirInst {
     Span span;
     bool proved_safe;     /* set ONLY by verify.c when statically discharged */
     bool proved_u32_div;  /* both operands fit u32 on every path to / or % */
+    bool only_named;      /* a field is named to be written, not read: something may have been taken out of it */
 } MirInst;
 
 typedef enum MirTermKind {

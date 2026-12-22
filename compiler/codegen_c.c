@@ -1379,8 +1379,13 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
         return unit();
     }
     if (eq(n,"get") || eq(n,"pop") || eq(n,"first") || eq(n,"last")) {
-        Value opt=tmp(g,fmt(g,"Option<%s>",et),NULL);
-        if (map) {
+        Value opt=tmp(g,fmt(g,e->lends==LENDS_PLACE?"Option<&%s>":"Option<%s>",et),NULL);
+        if (e->lends==LENDS_PLACE) {  /* where the element is, not a second one */
+            Text at=eq(n,"last")?fmt(g,"(%s.len - 1)",s):a.code;
+            if (map) line(g,"%s.val = clack_map_get_raw(&%s, %s);",opt.code,s,a.code);
+            else line(g,"%s.val = %s < %s.len ? &((%s *)%s.data)[%s] : NULL;",opt.code,at,s,ct,s,at);
+            line(g,"%s.is_some = %s.val != NULL;",opt.code,opt.code);
+        } else if (map) {
             Text p=fresh(g);
             line(g,"%s *%s = clack_map_get_raw(&%s, %s);",ct,p,s,a.code);
             line(g,"%s.is_some = (%s != NULL);",opt.code,p);
@@ -1521,6 +1526,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
                 context=eq(n,"is_ok") || eq(n,"is_err")?"Result<_,String>":"Option<_>";
         }
     }
+    if (e->lends==LENDS_PLACE && eq(n,"into_iter")) return expr(g,recv,NULL);  /* of a reference: that reference */
     Value x=deref(g,expr(g,recv,context));
     Text t=x.type,s=x.code;
     Item *fn=method(g,t,n);
