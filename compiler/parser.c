@@ -266,6 +266,7 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->name = eat(p, TOK_BANG) ? arena_strdup(p->arena, "!") : path_name(p);
         ty->kind = !strcmp(ty->name, "_") ? TY_INFER : TY_NAMED;
         if (kind(p) == TOK_LT && (!cast || cast_arguments(p))) type_args(p, ty);
+        if (ty->kind == TY_NAMED) APPEND(p, p->module->types, p->module->type_count, ty);
     }
     ty->span = through(p, start);
     --p->depth;

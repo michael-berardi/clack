@@ -460,6 +460,7 @@ struct Item {
     /* Impl / Trait */
     char *trait_name;
     char *target_type;
+    struct Item *next_alias;  /* type aliases, while names are resolved */
     char *impl_alias;       /* Rattle named impl: impl Ord for Point as ByX */
     Item **methods;
     int method_count;
@@ -483,6 +484,8 @@ typedef struct ModuleAst {
     int inner_attr_count;
     Item **items;
     int item_count;
+    TypeExpr **types;  /* every type that is written as a name, wherever it stands */
+    int type_count;
     bool rust_dialect;
     bool strict_linear;
     bool default_total;

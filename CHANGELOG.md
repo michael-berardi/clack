@@ -16,6 +16,7 @@
 - `*x = ..`, `*x += ..` and `x.field = ..` work for the `x` of `for x in &mut v`, of `v.iter_mut()` and of `match &mut o`. They were refused as "assignment to an immutable place".
 - `let b: &mut T = a` lends `a`, as in Rust, instead of giving it away.
 - Modules may reuse a function or constant name; `alpha::who()` and `beta::who()` are now distinct, including as `std::thread::spawn` entry points. An unqualified name that fits several modules, or that two `use` lines bring in, is refused as ambiguous (`CL3002`), and so are two types with one name. Before, such programs failed in the C compiler or used the first constant found.
+- A type means the same by a path (`a::S`, `crate::a::S`) and by an alias (`type Id = i64;`) as by its own name. Aliases of numbers, strings and vectors were refused as "expected Id, found i64".
 - `use a::{b, c as d, e::{self, f}};` works for functions, constants and modules: groups and aliases were parsed but had no effect. A type cannot be renamed by `use` yet.
 - A function or type with type parameters of its own (`fn id<T>`) is refused with a Clack error (`CL3003`) instead of one from the C compiler. They have never worked.
 - A name inside a constant's initializer always means what it means where the constant is written, never a local variable where it is used.

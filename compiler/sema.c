@@ -42,6 +42,7 @@ typedef struct {
     Call *calls;
     char *self;
     const char *base_dir;
+    Item *aliases;
     char *mod_name; /* module being collected; NULL for the root */
     char **mods; int mod_count,mod_cap; /* the path of every module */
 } Sema;
@@ -230,6 +231,7 @@ static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *
             it->is_linear |= attr(it,"linear");
             one_type(s,it);
             ADD(p->all_enums,p->enum_count,it); break;
+        case ITEM_TYPE_ALIAS: if (it->value_type && !it->generic_count) { it->next_alias=s->aliases; s->aliases=it; } break;
         case ITEM_CONST: case ITEM_STATIC: ADD(p->all_consts,p->const_count,it); break;
         case ITEM_USE: if (it->use_path) add_use(s,it,"",it->use_path,strlen(it->use_path)); break;
         case ITEM_IMPL:
@@ -328,6 +330,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
         return;
     }
     if (unknown(got)||eq(want,got)) return;
+    if (*want!='&' && eq(got,"&mut _")) return;  /* the variable of a loop over `&mut v`: read as what it refers to */
     /* A reference to something whose type is not known here, such as an element: code generation knows, and checks (refers_to). */
     if (!want_fixed_arr && *want=='&' && *got=='&' && unknown(deref(got)) && (strncmp(want,"&mut ",5) || !strncmp(got,"&mut ",5))) return;
     if (integer(want) && integer(got) && (e->kind==EXPR_BINARY || e->kind==EXPR_UNARY)) {
@@ -1139,6 +1142,40 @@ static void layout_type(Sema *s,TypeExpr *t,unsigned char *marks) {
         for (int i=0;i<t->arg_count;i++) layout_type(s,t->args[i],marks);
     s->depth--;
 }
+/* `a::S`, `crate::a::S` and an alias of S are all S. A type has one name in the whole program, and from here on no other. */
+static Item *type_named(Sema *s,const char *n) {
+    for (int i=0;i<s->p->struct_count+s->p->enum_count;i++) {
+        Item *it=i<s->p->struct_count?s->p->all_structs[i]:s->p->all_enums[i-s->p->struct_count];
+        if (eq(it->name,n)) return it;
+    }
+    return NULL;
+}
+static Item *alias_named(Sema *s,const char *n) {
+    for (Item *a=s->aliases;a;a=a->next_alias) if (eq(a->name,n)) return a;
+    return NULL;
+}
+static void one_name_each(Sema *s) {
+    for (int i=0;i<s->p->module_count;i++) for (int j=0;j<s->p->modules[i]->type_count;j++) {
+        TypeExpr *t=s->p->modules[i]->types[j];
+        for (int steps=0;t->kind==TY_NAMED && t->name && steps<64;steps++) {
+            if (!strncmp(t->name,"std::",5)) break;
+            const char *n=last(t->name);
+            Item *it=type_named(s,n),*a=it || t->arg_count?NULL:alias_named(s,n);
+            if (it) t->name=it->name;
+            if (!a) break;
+            Span at=t->span; *t=*a->value_type; t->span=at;
+        }
+    }
+    for (int i=0;i<s->p->impl_count;i++) {
+        Item *impl=s->p->all_impls[i];
+        for (int steps=0;impl->target_type && !strchr(impl->target_type,'<') && steps<64;steps++) {
+            Item *it=type_named(s,last(impl->target_type)),*a=it?NULL:alias_named(s,last(impl->target_type));
+            if (it) impl->target_type=it->name;
+            if (!a || a->value_type->kind!=TY_NAMED) break;
+            impl->target_type=a->value_type->name;
+        }
+    }
+}
 bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
                       const char *base_dir, SemaProgram *out_prog, DiagList *diags) {
     *out_prog=(SemaProgram){0};
@@ -1146,6 +1183,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     Sema s={.a=arena,.ss=ss,.d=diags,.p=out_prog,.current=-1,.base_dir=base_dir?base_dir:"."};
     collect(&s,root_mod,root_mod->items,root_mod->item_count,base_dir?base_dir:".",0);
     unique_names(&s);
+    one_name_each(&s);
     int layouts=out_prog->struct_count+out_prog->enum_count;
     unsigned char *marks=arena_alloc(arena,layouts+1);
     memset(marks,0,layouts+1);

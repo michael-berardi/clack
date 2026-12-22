@@ -96,7 +96,7 @@ static void branch(Lower *l,int cond,Expr *e,int yes,int no) {
     b->cond_expr=e; b->target_true=yes; b->target_false=no;
 }
 /* ---- can a value of this type hold a reference? ---- */
-typedef struct { const char *names[64]; int n; } Seen;
+typedef struct { const char *names[64]; int n; bool mut; /* only a `&mut` counts */ } Seen;
 static bool type_refs(const SemaProgram *s,TypeExpr *t,Seen *seen);
 static bool named_refs(const SemaProgram *s,const char *name,Seen *seen) {
     for (int i=0;i<seen->n;i++) if (eq(seen->names[i],name)) return false;
@@ -115,7 +115,7 @@ static bool named_refs(const SemaProgram *s,const char *name,Seen *seen) {
 static bool type_refs(const SemaProgram *s,TypeExpr *t,Seen *seen) {
     static const char *const container[]={"Vec","Map","Option","Result",NULL};
     if (!t) return false;
-    if (t->kind==TY_REF || t->kind==TY_INFER || eq(t->name,"_") || type_refs(s,t->inner,seen)) return true;
+    if ((t->kind==TY_REF && (!seen->mut || t->is_mut)) || t->kind==TY_INFER || eq(t->name,"_") || type_refs(s,t->inner,seen)) return true;
     for (int i=0;i<t->arg_count;i++) if (type_refs(s,t->args[i],seen)) return true;
     for (int i=0;t->kind==TY_NAMED && !t->arg_count && container[i];i++) if (eq(t->name,container[i])) return true;
     return t->kind==TY_NAMED && t->name && named_refs(s,t->name,seen);
@@ -771,7 +771,14 @@ static int lower(Lower *l,Expr *e) {
         dst=temp(l,e);
         if (e->kind==EXPR_TRY) {
             int ok=block(l),err=block(l);
-            branch(l,-1,NULL,ok,err); l->b=err; finish(l,x,e); l->b=ok;
+            branch(l,-1,NULL,ok,err); l->b=err;
+            /* What leaves the function is `None` or the error, never what the good value would have referred to. */
+            TypeExpr *all=behind_refs(full_type(l,x)),*back=l->f->ast_item->ret_type; Seen seen={.n=0},more={.n=0};
+            bool bare=x>=0 && !l->f->locals[x].is_linear && ((all && all->kind==TY_NAMED && (eq(all->name,"Option") ||
+                (eq(all->name,"Result") && all->arg_count>1 && !type_refs(l->s,all->args[1],&seen)))) || (back && !type_refs(l->s,back,&more)));
+            int out=x;
+            if (bare) { out=local(l,NULL,"_",e->span,false,false); emit(l,MIR_NOP,out,-1,-1,e); }
+            finish(l,out,e); l->b=ok;
         }
         MirOp op=e->op==TOK_AMP?(e->is_mut_ref?MIR_BORROW_MUT:MIR_BORROW_SHARED):MIR_UNOP;
         TypeExpr *of=full_type(l,x),*result=NULL;
@@ -857,15 +864,16 @@ typedef struct State {
     int block;
     Place places[];
 } State;
-/* What is known of each function once it has been checked. `keeps[i*n+j]`: what argument j refers to may still be held, when
- * the function returns, by what argument i refers to. */
-typedef struct { Lower l; enum { UNCHECKED, CHECKING, CHECKED } state; bool *keeps,asked; } Checked;
+/* What is known of each function once it has been checked. `keeps[i*n+j]`: what argument i refers to may still hold, when the
+ * function returns, a reference to what argument j refers to (ITSELF) or one that was found in there (INSIDE). */
+enum { ITSELF=1, INSIDE=2 };
+typedef struct { Lower l; enum { UNCHECKED, CHECKING, CHECKED } state; unsigned char *keeps; bool asked; } Checked;
 typedef struct { Checked *fns; int count,depth; bool again; DiagList *d; } Program;
 static void ownership(Program *all,Checked *fn);
 /* The same table for a call of this function, or NULL when it may keep anything: one from C or a generic one. In a circle of
  * calls the table may still lack something. Then all functions are checked again with what is known by then, until no
  * table grows: a loan too few can only hide an error, never cause one. */
-static const bool *kept_by(Program *all,Item *f) {
+static const unsigned char *kept_by(Program *all,Item *f) {
     if (!f || !f->body || f->is_extern_c || f->generic_count) return NULL;
     for (int i=0;i<all->count;i++) if (all->fns[i].l.f->ast_item==f) {
         Checked *fn=&all->fns[i];
@@ -886,6 +894,7 @@ typedef struct {
     int *done[3],done_cap,*stack,stack_cap;  /* results of `mapped` by list, plus one */
     int n,states;
     int outside;  /* the first of the places that stand for what the caller holds */
+    int inside;   /* the first of those that stand for whatever references in there refer to, at any depth */
     Program *all;
 } Borrow;
 static void liveness(Borrow *bc) {
@@ -1021,7 +1030,7 @@ static int mapped(Borrow *bc,int set,Change how) {
         int i=bc->stack[n]; LoanNode v=bc->nodes[i]; bool kept=true;
         if (how==FOR_READING) v.read_only=true;
         else if (how==BEHIND) { if (v.depth<DEEPEST) v.depth++; }
-        else if (!v.depth) kept=false;
+        else if (!v.depth) kept=v.origin>=bc->inside;
         else if (v.depth<DEEPEST) v.depth--;
         if (kept) out=include(bc,out,v);
         if (i<old_cap) done[i]=out+1;
@@ -1106,7 +1115,7 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
     bool library=library_method(bc->l,e,call->str_val);
     Item *known=!e?NULL:e->kind==EXPR_CALL?user_fn(bc->l,target,call->str_val):e->kind==EXPR_METHOD_CALL?method_of(bc->l,ty(target),call->str_val):NULL;
     if (known && known->generic_count) known=NULL;
-    const bool *keeps=kept_by(bc->all,known);
+    const unsigned char *keeps=kept_by(bc->all,known);
     /* Two arguments that both reach one place mutably, however each came by it. */
     for (int i=0;i<count;i++) for (int j=i+1;j<count;j++)
         for (int a=given[i].loans;a;a=bc->nodes[a].next) for (int b=given[j].loans;b;b=bc->nodes[b].next)
@@ -1131,8 +1140,10 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
         bool map=given[i].written && t && !strcmp(referent(t),"Map");
         for (int j=0;j<count;j++) if (j!=i && given[j].loans) {
             if (map && j==1) continue;  /* a map keeps its own copy of a key */
-            if (keeps && to<known->param_count && given[j].index<known->param_count && !keeps[to*known->param_count+given[j].index]) continue;
-            if (is_ref(bc->l,given[j].place) || has_room(bc,given[j].place)) others=union_loans(bc,others,given[j].loans);
+            int kept=keeps && to<known->param_count && given[j].index<known->param_count?keeps[to*known->param_count+given[j].index]:ITSELF;
+            if (!kept || (!is_ref(bc->l,given[j].place) && !has_room(bc,given[j].place))) continue;
+            bool lent=given[j].receiver && !is_ref(bc->l,given[j].place);  /* the loans of such a one are of what is inside already */
+            others=union_loans(bc,others,kept&ITSELF || lent?given[j].loans:read_out(bc,given[j].loans));
         }
         if (!others) continue;
         if (given[i].written) { deposit(bc,p,given[i].place,others,0); deposit(bc,p,owner,others,0); }
@@ -1271,9 +1282,10 @@ static void ownership(Program *all,Checked *fn) {
     Lower scratch=*l; scratch.a=&tmp; scratch.f=f;
     Borrow bc={.l=&scratch,.d=d,.outside=f->local_count,.all=all};
     int params=l->f->ast_item->param_count;
+    bc.inside=f->local_count;
     if (!f->local_count) { arena_free(&tmp); fn->state=CHECKED; all->depth--; return; }
-    MirLocal *locals=arena_alloc(&tmp,sizeof(MirLocal)*2*(size_t)f->local_count);
-    int *lent=arena_alloc(&tmp,sizeof(int)*(size_t)f->local_count);
+    MirLocal *locals=arena_alloc(&tmp,sizeof(MirLocal)*3*(size_t)f->local_count);
+    int *lent=arena_alloc(&tmp,sizeof(int)*(size_t)f->local_count),*inner=arena_alloc(&tmp,sizeof(int)*(size_t)f->local_count);
     memcpy(locals,f->locals,sizeof(MirLocal)*(size_t)f->local_count);
     f->locals=locals;
     for (int i=0;i<bc.outside;i++) {
@@ -1283,6 +1295,14 @@ static void ownership(Program *all,Checked *fn) {
         if (v.full && v.full->kind==TY_REF) v.full=v.full->inner;
         v.id=lent[i]=f->local_count; v.type_name=(char *)referent(v.type_name); v.is_linear=false;
         locals[f->local_count++]=v;
+    }
+    /* What the references inside that refer to is another place yet: reading one out leaves the first and keeps the second. */
+    bc.inside=f->local_count;
+    for (int i=0;i<bc.outside;i++) {
+        inner[i]=-1;
+        if (lent[i]<0 || !has_room(&bc,i)) continue;
+        MirLocal v=locals[i]; v.full=NULL; v.type_name="_"; v.refs=0; v.is_linear=false;
+        v.id=inner[i]=f->local_count; locals[f->local_count++]=v;
     }
     bc.n=f->local_count;
     bc.nodes=expand(&tmp,NULL,0,&bc.node_cap,sizeof(LoanNode));
@@ -1294,9 +1314,14 @@ static void ownership(Program *all,Checked *fn) {
     Place *p=arena_alloc(&tmp,sizeof(Place)*bc.n);
     memset(p,0,sizeof(Place)*bc.n);
     for (int i=0;i<bc.n;i++) if (f->locals[i].is_param) p[i].status=INIT;
-    for (int i=0;i<bc.outside;i++) if (lent[i]>=0)
-        p[i].loans=include(&bc,0,(LoanNode){.origin=lent[i],.through=true,
-            .kind=*f->locals[i].type_name=='&' && strncmp(f->locals[i].type_name,"&mut ",5)?BORROWED_SHARED:BORROWED_MUT});
+    for (int i=0;i<bc.outside;i++) if (lent[i]>=0) {
+        bool shared=*f->locals[i].type_name=='&' && strncmp(f->locals[i].type_name,"&mut ",5);
+        p[i].loans=include(&bc,0,(LoanNode){.origin=lent[i],.through=true,.kind=shared?BORROWED_SHARED:BORROWED_MUT});
+        if (inner[i]<0) continue;
+        TypeExpr *t=full_type(&scratch,i); Seen seen={.n=0,.mut=true};
+        bool mut=!t || type_refs(scratch.s,t->kind==TY_REF?t->inner:t,&seen);
+        p[i].loans=include(&bc,p[i].loans,(LoanNode){.origin=inner[i],.through=true,.kind=mut?BORROWED_MUT:BORROWED_SHARED,.read_only=shared,.depth=1});
+    }
     enqueue(&bc,0,p);
     while (bc.head && !d->error_count) {
         State *s=bc.head; bc.head=s->queue;
@@ -1305,8 +1330,10 @@ static void ownership(Program *all,Checked *fn) {
         check_block(&bc,b,p);
         /* Parameters are the first locals, in order. */
         if (b->term==TERM_RETURN) for (int i=0;i<params;i++) if (lent[i]>=0)
-            for (int k=p[lent[i]].loans;k;k=bc.nodes[k].next) for (int j=0;j<params;j++)
-                if (j!=i && lent[j]==bc.nodes[k].origin && !fn->keeps[i*params+j]) { fn->keeps[i*params+j]=true; all->again|=fn->asked; }
+            for (int k=union_loans(&bc,p[lent[i]].loans,inner[i]>=0?p[inner[i]].loans:0);k;k=bc.nodes[k].next) for (int j=0;j<params;j++) {
+                int what=j==i || lent[j]<0?0:lent[j]==bc.nodes[k].origin?ITSELF:inner[j]==bc.nodes[k].origin?INSIDE:0;
+                if (what & ~fn->keeps[i*params+j]) { fn->keeps[i*params+j]|=(unsigned char)what; all->again|=fn->asked; }
+            }
     }
     arena_free(&tmp);
     fn->state=CHECKED; all->depth--;
@@ -1378,7 +1405,7 @@ bool clack_build_and_check_mir(Arena *arena,const SemaProgram *sema,MirProgram *
         for (int j=0;j<it->requires_count;j++) emit(&l,MIR_REQUIRE,-1,-1,-1,it->requires_clauses[j]);
         int result=lower(&l,it->body); finish(&l,result,it->body);
         size_t pairs=sizeof(bool)*((size_t)it->param_count*(size_t)it->param_count+1);
-        bool *keeps=arena_alloc(arena,pairs); memset(keeps,0,pairs);
+        unsigned char *keeps=arena_alloc(arena,pairs); memset(keeps,0,pairs);
         all.fns[all.count++]=(Checked){.l=l,.keeps=keeps};
         serialize(&data,f);
     }
