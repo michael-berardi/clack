@@ -49,6 +49,10 @@
 - Editing a header that a project's C source includes, or a library it links, now rebuilds the program. Only the C sources themselves were in the cache key, so the old program was returned. Headers and libraries are found the way the compiler finds them: next to the source, through the project's `-I`, `-L`, `-l`, `-include` and `-F` options, and through `CPATH`, `C_INCLUDE_PATH` and `LIBRARY_PATH`. Where only the C compiler can tell which file is meant (`#include MACRO`, `@file`), the result is not cached.
 - The cache key includes the C toolchain's environment (`MACOSX_DEPLOYMENT_TARGET`, `SDKROOT`, `CPATH`, `AR` and the like) and the versions of `pkg-config` packages, so a binary built for one macOS version is never answered with one cached for another.
 
+### Speed
+- `clack check` takes longer, because it checks more: about 155 ms instead of 125 ms for a program of 1,900 lines. Builds, builds with nothing changed and the programs themselves take as long as with 0.5.1.
+- The comparison with other languages is no longer in the README until it has been measured again with this version. `make bench` runs it.
+
 ## v0.5.1 (2026-12-21)
 
 ### Verifier Scalability & Range-Loop Polish

@@ -125,33 +125,6 @@ If the compiler cannot prove that one of these is impossible, it adds a check. T
 
 A proof covers the contracts you wrote, not everything you meant. It also relies on the Clack compiler, your C compiler, the operating system and any C code marked `#[axiom]`. The proofs are not checked by a second tool. [Architecture](docs/ARCHITECTURE.md) has the details.
 
-## Measured
-
-Each program parses a small JSON text, writes it back with sorted keys and hashes it with SHA-256, 50,000 times.
-
-| | Time | Memory | Binary |
-|---|---:|---:|---:|
-| Clack | 15.07 ms | 1.91 MiB | 51.5 KiB |
-| Rust | 34.79 ms | 2.11 MiB | 343.9 KiB |
-| Go | 113.27 ms | 12.30 MiB | 2,602.7 KiB |
-| Node.js | 116.02 ms | 47.59 MiB | |
-| Python | 134.68 ms | 17.19 MiB | |
-
-Release build of the same program:
-
-| | After an edit | From nothing |
-|---|---:|---:|
-| Clack | 59.2 ms | 478.2 ms |
-| Go | 146.6 ms | 1,918.9 ms |
-| Rust | 252.8 ms | 2,015.9 ms |
-
-- Medians on one Apple silicon Mac with macOS 27, measured with Clack 0.5.0.
-- The first table uses Rust with link-time optimization, stripping and abort on panic. The second uses Cargo's default release profile.
-- This is one small program that uses Clack's built-in JSON and SHA-256. It does not show how other programs compare.
-- Clack is not always first. A one-line program takes 476.6 ms to build from nothing, against 77.6 ms for Rust and 42.5 ms for C.
-
-[Raw results](bench/results/apple-silicon-arm64.json) · [Method](bench/bench.py) · `make bench` runs it again and needs every language installed
-
 ## Scope and limits
 
 **Included:** a formatter, a test runner, a shared build cache, and a standard library with files, processes, HTTP, sockets, threads, JSON, SHA-256, regular expressions and math. Clack can call C, and can build libraries that C and Python load.
