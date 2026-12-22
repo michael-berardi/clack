@@ -1196,10 +1196,11 @@ static char *visit(Sema *s,Expr *e) {
     s->depth--;
     return e->resolved_type=t?t:"_";
 }
-/* `_` stands for a type to be found out: fine for a variable, but nothing tells what a function's own is. */
+/* `_` stands for a type to be found out: fine for a variable, but nothing tells what a function's or a field's own is. */
 static bool left_open(TypeExpr *t) {
     if (!t) return false;
     if (t->kind==TY_INFER || left_open(t->inner)) return true;
+    if (t->kind==TY_NAMED && !t->arg_count && (eq(t->name,"Vec") || eq(t->name,"Map") || eq(t->name,"Option") || eq(t->name,"Result"))) return true;  /* of what? */
     for (int i=0;i<t->arg_count;i++) if (left_open(t->args[i])) return true;
     return false;
 }
@@ -1228,17 +1229,21 @@ static void check_function(Sema *s,Item *f) {
 /* Traverse by-value layout edges only: references and heap containers
  * terminate the walk. A gray node is already on the current layout path. */
 static void layout_type(Sema *,TypeExpr *,unsigned char *);
+static void field_type(Sema *s,TypeExpr *t,const char *name,unsigned char *marks) {
+    if (left_open(t)) error(s,"CL3003",t->span,"the type of a field cannot be left open",name);
+    layout_type(s,t,marks);
+}
 static void layout_item(Sema *s,int index,unsigned char *marks) {
     int n=s->p->struct_count;
     Item *it=index<n?s->p->all_structs[index]:s->p->all_enums[index-n];
     if (marks[index]==1) error(s,"CL3010",it->span,"recursive type has infinite size",it->name);
     if (marks[index]) return;
     marks[index]=1;
-    for (int i=0;i<it->field_count;i++) layout_type(s,it->fields[i].type,marks);
+    for (int i=0;i<it->field_count;i++) field_type(s,it->fields[i].type,it->fields[i].name,marks);
     for (int i=0;i<it->variant_count;i++) {
         EnumVariant *v=&it->variants[i];
-        for (int j=0;j<v->tuple_count;j++) layout_type(s,v->tuple_types[j],marks);
-        for (int j=0;j<v->struct_field_count;j++) layout_type(s,v->struct_fields[j].type,marks);
+        for (int j=0;j<v->tuple_count;j++) field_type(s,v->tuple_types[j],v->name,marks);
+        for (int j=0;j<v->struct_field_count;j++) field_type(s,v->struct_fields[j].type,v->struct_fields[j].name,marks);
     }
     marks[index]=2;
 }

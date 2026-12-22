@@ -28,8 +28,16 @@ typedef struct Binding {
 typedef struct Def {
     Text type, name;
     bool complete, busy;
+    size_t at;  /* where in the types it was completed */
     struct Def *next;
 } Def;
+/* A type the program leaves open, found out from how the value is used; see open_type(). */
+typedef struct Open {
+    const void *at;  /* the expression or the written type it belongs to, and which part of that */
+    int part, id;
+    Text type, otherwise;
+    struct Open *next;
+} Open;
 typedef struct {
     Arena mem;
     const SemaProgram *p;
@@ -51,6 +59,8 @@ typedef struct {
     Text owner, ret;
     int indent, serial, eq_depth;
     bool header, needs_rt, failed, has_return;
+    Open *open;
+    bool learnt;
     bool lent;  /* the pattern at hand is matched against something lent with `&mut`: its names are references into that */
 } CG;
 
@@ -289,20 +299,81 @@ static Text canon(CG *g, Text t) {
     if (eq(t,"HttpResponse")) return "ClackHttpResponse";
     return t;
 }
+/* A type that is not written and that nothing at hand tells (`Vec::new()`, `None`, the `_` of `Vec<Vec<_>>`) is open. While it is, it is
+ * spelled i64$1, i64$2 and so on. The first thing it meets settles it, and the function is generated again with what was learnt; so in the
+ * code that is kept every type is known, and what meets is compared in full. What nothing settles is what it always was (`otherwise`). */
+static bool open_itself(Text t) { return starts(t,"i64$"); }
+static bool unsaid(Text t) {  /* `_` as a word of its own, not as part of a name */
+    for (Text c=t;(c=strchr(c,'_'));c++)
+        if ((c==t || !(isalnum((unsigned char)c[-1]) || c[-1]=='_')) && !(isalnum((unsigned char)c[1]) || c[1]=='_')) return true;
+    return false;
+}
+static Open *open_number(CG *g,int id) {
+    Open *o=g->open;
+    while (o && o->id!=id) o=o->next;
+    return o;
+}
+static Text settled(CG *g,Text t) {
+    if (!t || !strchr(t,'$')) return t;
+    StrBuf b={0};
+    for (Text c=t;*c;) {
+        if (*c!='$') { sb_push_char(&b,*c++); continue; }
+        char *end; Open *o=open_number(g,(int)strtol(c+1,&end,10));
+        if (o && o->type) { b.len-=3; b.data[b.len]=0; sb_push_str(&b,settled(g,o->type)); }
+        else sb_push_len(&b,c,(size_t)(end-c));
+        c=end;
+    }
+    return save(g,&b);
+}
+static Text open_type(CG *g,const void *at,int part,Text otherwise) {
+    Open *o=g->open;
+    while (o && (o->at!=at || o->part!=part)) o=o->next;
+    if (!o) {
+        o=arena_alloc(&g->mem,sizeof *o);
+        *o=(Open){at,part,g->open?g->open->id+1:1,NULL,otherwise,g->open}; g->open=o;
+    }
+    return o->type?settled(g,o->type):fmt(g,"i64$%d",o->id);
+}
+/* Every `_` in t is open from now on; with `inner`, only one inside a part (the `_` of `Vec<_>` is told by what goes in first). */
+static Text opened(CG *g,Text t,const void *at,bool inner) {
+    if (!t || !unsaid(t)) return t;
+    StrBuf b={0}; int depth=0,part=100;
+    for (Text c=t;*c;c++) {
+        depth+=(*c=='<')-(*c=='>');
+        bool word=*c=='_' && (c==t || !(isalnum((unsigned char)c[-1]) || c[-1]=='_')) && !(isalnum((unsigned char)c[1]) || c[1]=='_');
+        if (word && depth>(inner?1:0)) sb_push_str(&b,open_type(g,at,part++,"i64"));
+        else sb_push_char(&b,*c);
+    }
+    return save(g,&b);
+}
+/* A bare `Vec` or `Map` is one of anything: written out, so that what it holds is open like any other. */
+static Text whole(CG *g,Text t) {
+    static const struct { Text bare,full; } of[]={{"Vec","Vec<_>"},{"Map","Map<String,_>"},{"Option","Option<_>"},{"Result","Result<_,_>"}};
+    if (!t || !strpbrk(t,"VMOR")) return t;
+    StrBuf b={0};
+    for (Text c=t;*c;) {
+        size_t n=0; while (isalnum((unsigned char)c[n]) || c[n]=='_' || c[n]==':') n++;
+        Text as=NULL;
+        for (int i=0;i<4 && c[n]!='<';i++) if (n==strlen(of[i].bare) && !strncmp(c,of[i].bare,n)) as=of[i].full;
+        if (as) sb_push_str(&b,as); else sb_push_len(&b,c,n?n:1);
+        c+=n?n:1;
+    }
+    return save(g,&b);
+}
 static Text type(CG *g, TypeExpr *t) {
     if (!t) return "()";
     if (t->kind==TY_INFER) return NULL;
     if (t->kind==TY_REF) {
         if (t->inner && eq(t->inner->name,"str")) return "String";
         Text inner=type(g,t->inner);
-        return fmt(g,"&%s",inner?inner:"i64");
+        return fmt(g,"&%s",inner?inner:"_");
     }
     if (t->kind==TY_ARRAY || t->kind==TY_SLICE) {
         Text inner=type(g,t->inner);
-        return fmt(g,"Vec<%s>",known(inner)?inner:"i64");
+        return fmt(g,"Vec<%s>",inner?inner:"_");
     }
     bool tuple=t->kind==TY_TUPLE;
-    if (!t->arg_count) return tuple?"()":canon(g,t->name);
+    if (!t->arg_count) return tuple?"()":whole(g,canon(g,t->name));
     StrBuf b={0};
     sb_push_str(&b,tuple?"Tuple":last(t->name)); sb_push_char(&b,'<');
     for (int i=0;i<t->arg_count;i++) {
@@ -363,7 +434,7 @@ static Def *declare(CG *g,Text t) {
         for (Def *d=g->defs;d;d=d->next) if (eq(d->name,name)) name=fmt(g,"%s_%d",name,++g->serial);
     }
     Def *d=arena_alloc(&g->mem,sizeof *d);
-    *d=(Def){t,name,false,false,g->defs}; g->defs=d;
+    *d=(Def){t,name,false,false,0,g->defs}; g->defs=d;
     sb_printf(&g->forwards,"typedef struct %s %s;\n",name,name);
     return d;
 }
@@ -395,7 +466,7 @@ static Text aggregate(CG *g,Text t,Item *it) {
     } else if (it) fields(g,&b,it->fields,it->field_count,"    ");
     sb_push_str(&b,"};\n\n");
     sb_push_str(&g->types,b.data); sb_free(&b);
-    d->complete=true; d->busy=false;
+    d->complete=true; d->busy=false; d->at=g->types.len;
     return d->name;
 }
 static Text ctype(CG *g, Text t) {
@@ -404,7 +475,7 @@ static Text ctype(CG *g, Text t) {
         {"u8","uint8_t"},{"u16","uint16_t"},{"u32","uint32_t"},{"u64","uint64_t"},{"usize","size_t"},
         {"char","uint32_t"},{"bool","bool"},{"f32","float"},{"f64","double"},{"()","void"},{NULL,NULL}};
     t=canon(g,t);
-    if (!known(t)) return "int64_t";
+    if (!known(t) || open_itself(t)) return "int64_t";
     for (int i=0;prim[i].t;i++) if (eq(t,prim[i].t)) return prim[i].c;
     if (*t=='&') {
         Text inner=t+1;
@@ -483,7 +554,8 @@ static Value block(CG *g,Expr *e,Text expected);
 static Value macro_call(CG *g,Expr *e,Text expected);
 static void do_return(CG *g,Value x);
 static Expr *operand(Expr *e) { return e->lhs?e->lhs:(e->rhs?e->rhs:e->callee); }
-static Text hint(CG *g,Expr *e) { return e && known(e->resolved_type)?canon(g,e->resolved_type):NULL; }
+static Text hint(CG *g,Expr *e) { return e && known(e->resolved_type)?whole(g,canon(g,e->resolved_type)):NULL; }
+static Text made(CG *g,Expr *e) { return opened(g,hint(g,e),e,true); }  /* what e makes: the type checker leaves inner parts open too */
 static Text prefer(Text t,Text fallback) { return known(t) && !empty(t)?t:fallback; }
 /* Generate type-specific glue only for types that own runtime storage.
  * Vec/Map erase their element type at the C boundary, and the runtime only
@@ -641,22 +713,43 @@ static Value unwrapped(CG *g,Value x,Expr *e,bool err) {
 }
 /* In C a pointer to the wrong type is only a warning, so what a reference refers to is checked here. Element types are known
  * at this point, unlike in the type checker. A slice of anything may stand for its container, and a bare `Vec` for any. */
-static bool unsaid(Text t) {  /* `_` as a word of its own, not as part of a name */
-    for (Text c=t;(c=strchr(c,'_'));c++)
-        if ((c==t || !(isalnum((unsigned char)c[-1]) || c[-1]=='_')) && !(isalnum((unsigned char)c[1]) || c[1]=='_')) return true;
-    return false;
-}
-static bool refers_to(Text want,Text got) {
-    if (!known(want) || !known(got) || eq(want,got) || strpbrk(want,"[]") || strpbrk(got,"[]")) return true;
+static bool refers_to(CG *g,Text want,Text got) {
+    if (!known(want) || !known(got) || eq(want,got)) return true;
+    if (*want=='&' && *got=='&') return refers_to(g,canon(g,want+1),canon(g,got+1));
     size_t a=strcspn(want,"<"),b=strcspn(got,"<");
-    return a==b && !strncmp(want,got,a) && (!want[a] || !got[b] || unsaid(want) || unsaid(got));
+    if (a!=b || strncmp(want,got,a)) return false;
+    if (!want[a] || !got[b]) return true;
+    for (int i=0;;i++) {
+        Text w=arg(g,want,i),h=arg(g,got,i);
+        if (!w || !h) return !w && !h;
+        if (!refers_to(g,w,h)) return false;
+    }
+}
+/* An open type meets another: that is what it is. The first meeting counts; what it meets later is compared with that. */
+static void settle(CG *g,Text want,Text got) {
+    if (!want || !got || eq(want,got) || !(strchr(want,'$') || strchr(got,'$'))) return;
+    if (*want=='&' && *got=='&') { settle(g,canon(g,want+1),canon(g,got+1)); return; }
+    if (open_itself(want) || open_itself(got)) {
+        bool first=open_itself(want);
+        Open *o=open_number(g,(int)strtol((first?want:got)+4,NULL,10));
+        Text is=settled(g,first?got:want);
+        if (!known(is) || unsaid(is) || !o || o->type) return;
+        for (Text c=is;(c=strchr(c,'$'));c++) if (strtol(c+1,NULL,10)==o->id) return;  /* a list cannot hold itself */
+        o->type=is; g->learnt=true;
+        return;
+    }
+    want+=strspn(want,"&"); got+=strspn(got,"&");
+    size_t a=strcspn(want,"<"),b=strcspn(got,"<");
+    if (a!=b || strncmp(want,got,a)) return;
+    for (int i=0;arg(g,want,i) && arg(g,got,i);i++) settle(g,arg(g,want,i),arg(g,got,i));
 }
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
+    settle(g,t,x.type);
     if (t[0]=='&') {
         if (*x.type=='&') {  /* `&&T` is a pointer to a pointer: match the depth, never pass one for the other */
             size_t have=strspn(x.type,"&"),need=strspn(t,"&");
-            if (!refers_to(canon(g,t+need),canon(g,x.type+have))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
+            if (!refers_to(g,canon(g,t+need),canon(g,x.type+have))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
             for (;have>need;have--) x=val(x.type+1,fmt(g,"(*(%s))",x.code));
             for (;have<need;have++) {  /* a named reference is lent in place, so the callee can point it elsewhere */
                 if (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && !(e->kind==EXPR_UNARY && e->op==TOK_STAR))) x=copy(g,x);
@@ -664,12 +757,17 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
             }
             return x;
         }
-        if (!refers_to(canon(g,t+strspn(t,"&")),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
+        if (!refers_to(g,canon(g,t+strspn(t,"&")),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
         if (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && e->kind!=EXPR_UNARY)) x=copy(g,x);
-        return val(t,fmt(g,"&(%s)",x.code));
+        return val(eq(t,"&_")?fmt(g,"&%s",x.type):t,fmt(g,"&(%s)",x.code));
     }
     x=deref(g,x);
-    if ((result(x.type) || option(x.type)) && eq(arg(g,x.type,0),t)) x=unwrapped(g,x,e,false);
+    if ((result(x.type) || option(x.type)) && eq(arg(g,x.type,0),t)) {
+        /* What the library gives as a plain value may come as an option here. What the program itself has as an option is not a plain value. */
+        Text said=e?hint(g,e):NULL;
+        if (option(said) || result(said)) error(g,e->span,fmt(g,"type mismatch: expected %s, found %s",t,x.type));
+        x=unwrapped(g,x,e,false);
+    }
     if (eq(t,x.type)) return x;
     if ((integer(t) || floating(t) || eq(t,"bool")) && (integer(x.type) || floating(x.type) || eq(x.type,"bool"))) {
         if (floating(x.type) && integer(t)) {
@@ -683,7 +781,7 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
         return val(t,fmt(g,"((%s)(%s))",ctype(g,t),x.code));
     }
     /* A list, map or option looks the same in C whatever it holds, so what it holds is checked here. */
-    if (!refers_to(canon(g,t),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
+    if (!refers_to(g,canon(g,t),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
     return x;
 }
 static Value eval(CG *g,Expr *e,Text t) { return adapt(g,expr(g,e,t),t,e); }
@@ -1211,14 +1309,14 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
 static Value construct(CG *g,Expr *e,Text n,Text expected) {
     bool opt=eq(n,"Some") || eq(n,"None"),err=eq(n,"Err"),none=eq(n,"None");
     Text t=expected;
-    if (!(opt?option(t):result(t))) t=hint(g,e);
+    if (!(opt?option(t):result(t))) t=made(g,e);
     if (!(opt?option(t):result(t)) || !known(arg(g,t,0)) || (!opt && !known(arg(g,t,1)))) t=NULL;
     Text want=arg(g,t,err?1:0);
     Value v=unit();
     if (e->arg_count) v=eval(g,e->args[0],want);
     if (!t) {
-        if (opt) t=fmt(g,"Option<%s>",none?"i64":v.type);
-        else t=err?fmt(g,"Result<i64,%s>",v.type):fmt(g,"Result<%s,String>",v.type);
+        if (opt) t=fmt(g,"Option<%s>",none?open_type(g,e,0,"i64"):v.type);
+        else t=err?fmt(g,"Result<%s,%s>",open_type(g,e,0,"i64"),v.type):fmt(g,"Result<%s,%s>",v.type,open_type(g,e,1,"String"));
     }
     if (none) return tmp(g,t,NULL);
     v=transfer(g,v);
@@ -1278,8 +1376,8 @@ static Value named(CG *g,Expr *e,Text want) {
         (eq(n,"new") || eq(n,"with_capacity"))) {
         bool map=eq(owner,"Map") || generic(owner,"Map");
         Text base=map?"Map":"Vec";
-        Text t=generic(want,base)?want:generic(owner,base)?owner:hint(g,e);
-        if (!generic(t,base) || !known(arg(g,t,map?1:0))) t=map?"Map<String,i64>":"Vec<i64>";
+        Text t=generic(want,base)?want:generic(owner,base)?opened(g,owner,e,true):made(g,e);
+        if (!generic(t,base) || !known(arg(g,t,map?1:0))) t=fmt(g,map?"Map<String,%s>":"Vec<%s>",open_type(g,e,0,"i64"));
         Text ct=storage(g,elem(g,t));
         if (!map && e->arg_count) {
             Value cap=eval(g,e->args[0],"usize");
@@ -1378,13 +1476,13 @@ static Value as_string(CG *g,Value x,Text spec) {
     return tmp(g,"String",fmt(g,"clack_str_from_cstr(%s)",quote(g,t)));
 }
 static Value vector_literal(CG *g,Expr *e,Text want) {
-    Text t=generic(want,"Vec")?want:hint(g,e);
+    Text t=generic(want,"Vec")?want:made(g,e);
     Text et=arg(g,t,0);
     bool repeat=e->kind==EXPR_ARRAY_REPEAT || (e->kind==EXPR_MACRO_CALL && e->op==TOK_SEMI);
     Expr *first=e->arg_count?e->args[0]:e->lhs;
     Value a=unit();
     if (first) a=part(g,first,known(et)?et:NULL);
-    if (!known(et)) et=first?a.type:"i64";
+    if (!known(et)) et=first?a.type:open_type(g,e,0,"i64");
     if (first && (!eq(et,a.type) || empty(et))) { error(g,e->span,"invalid vector element type"); return unit(); }
     t=fmt(g,"Vec<%s>",et);
     Value v=unit();
@@ -1436,6 +1534,10 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
         return unit();
     }
     Value a=unit();
+    if (open_itself(et) && e->arg_count && (eq(n,"push") || eq(n,"insert") || eq(n,"set"))) {  /* a `&x` that goes in stays a reference */
+        Expr *in=e->args[e->arg_count-1];
+        if (in->kind!=EXPR_INT) settle(g,et,hint(g,in));
+    }
     if (e->arg_count) a=argument(g,e->args[0],map || eq(n,"join")?"String":(eq(n,"push")?et:"usize"));
     if (eq(n,"join")) {
         if (!string(et)) { error(g,e->span,"join requires a vector of strings"); return unit(); }
@@ -1446,6 +1548,7 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
         return tmp(g,"bool",fmt(g,"clack_map_%s(&%s, %s)",eq(n,"remove")?"remove":"contains",s,a.code));
     if (eq(n,"push") || eq(n,"insert") || eq(n,"set")) {
         Value v=e->arg_count>1?argument(g,e->args[1],et):a;
+        settle(g,et,v.type);
         if (!eq(et,v.type)) { error(g,e->span,"container element type mismatch"); return unit(); }
         v=transfer(g,v);
         if (!eq(n,"push")) drop_element(g,e,x,a);
@@ -1904,7 +2007,7 @@ static Text container_hint(CG *g,Expr *block,int index,Stmt *st) {
     bool map=eq(path_name,"Map::new");
     if (!map && !eq(path_name,"Vec::new") && !eq(path_name,"Vec::with_capacity") &&
         !(init->kind==EXPR_MACRO_CALL && !init->arg_count && eq(init->method_name?init->method_name:path_name,"vec"))) return NULL;
-    Text t=hint(g,init);
+    Text t=made(g,init);
     if (known(arg(g,t,map?1:0))) return t;
     for (int i=index+1;i<block->stmt_count;i++) {
         Stmt *next=block->stmts[i];
@@ -1920,7 +2023,7 @@ static Text container_hint(CG *g,Expr *block,int index,Stmt *st) {
         if (a->kind==EXPR_FLOAT && !floating(et)) et="f64";
         if (a->kind==EXPR_IDENT && !known(et)) et=lookup(g->vars,path(g,a)).type;
         if (a->kind==EXPR_STRUCT_LIT && !known(et)) et=path(g,a);
-        if (known(et) && !empty(et)) return fmt(g,map?"Map<String,%s>":"Vec<%s>",et);
+        if (known(et) && !empty(et)) return opened(g,fmt(g,map?"Map<String,%s>":"Vec<%s>",et),init,true);
         break;
     }
     return NULL;
@@ -1935,7 +2038,7 @@ static Value block(CG *g,Expr *e,Text expected) {
         Stmt *st=e->stmts[i];
         directive(g,st->span);
         if (st->kind==STMT_LET) {
-            Text t=st->let_type?type(g,st->let_type):NULL;
+            Text t=st->let_type?opened(g,type(g,st->let_type),st->let_type,st->let_init!=NULL):NULL;
             if (!known(t)) t=container_hint(g,e,i,st);
             Value rhs=st->let_init?eval(g,st->let_init,t):tmp(g,prefer(t,"i64"),NULL);
             if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD) pattern(g,st->let_pat,rhs,true);
@@ -2094,6 +2197,15 @@ static void do_return(CG *g,Value x) {
     g->has_return=true;
     line(g,"goto cl_return;");
 }
+/* Whether a number of type `from` is always one of type `to`; true for anything else, which is compared elsewhere. */
+static bool holds_all(Text to,Text from) {
+    if (eq(to,from) || !(integer(to) || floating(to)) || !(integer(from) || floating(from))) return true;
+    int a=(int)strtol(to+1,NULL,10),b=(int)strtol(from+1,NULL,10);
+    if (!a) a=eq(to,"char")?0:64;
+    if (!b) b=eq(from,"char")?32:64;
+    if (floating(to)) return floating(from)?a>=b:b<(a==64?53:24);
+    return !floating(from) && a && (uns(from)?a>b || (uns(to) && a==b):!uns(to) && a>=b);
+}
 static Value try_expr(CG *g,Expr *e) {
     /* Tell out-parameter adapters not to extract a bare success value: a
      * failed call must reach the early-return edge, not an unwrap trap. */
@@ -2111,7 +2223,12 @@ static Value try_expr(CG *g,Expr *e) {
     if (result(g->ret) || option(g->ret)) {
         Value fail=tmp(g,g->ret,NULL);
         if (result(g->ret)) {
-            if (!opt) line(g,"%s.err = %s;",fail.code,duplicate(g,arg(g,x.type,1),fmt(g,"%s.err",x.code)));
+            if (!opt) {
+                Value why=val(arg(g,x.type,1),fmt(g,"%s.err",x.code)); Text as=arg(g,g->ret,1);
+                if (!open_itself(why.type) && !holds_all(as,why.type)) error(g,e->span,fmt(g,"type mismatch: expected %s, found %s",as,why.type));
+                why=adapt(g,why,as,e);
+                line(g,"%s.err = %s;",fail.code,duplicate(g,why.type,why.code));
+            }
             else if (string(arg(g,g->ret,1))) line(g,"%s.err = clack_str_from_cstr(\"expected Some\");",fail.code);
         }
         do_return(g,fail);
@@ -2152,8 +2269,10 @@ static Value unary(CG *g,Expr *e,Text want) {
 static Value expr(CG *g,Expr *e,Text want) {
     if (!e) return unit();
     Text h=hint(g,e);
+    if (open_itself(want) && (e->kind==EXPR_BINARY || e->kind==EXPR_UNARY)) want=NULL;  /* it was checked as what the type checker took it for */
     switch (e->kind) {
     case EXPR_INT: case EXPR_CHAR: {
+        if (open_itself(want) && e->int_val>127) want=NULL;  /* a small number fits every type it may turn out to be, this one is an i64 */
         Text t=e->kind==EXPR_CHAR?"char":(e->num_suffix && integer(e->num_suffix))?e->num_suffix:integer(want)?want:integer(h)?h:"i64";
         return val(t,literal(g,e->int_val,t));
     }
@@ -2234,7 +2353,7 @@ static Text signature(CG *g,Item *fn,Text owner) {
     }
     return fmt(g,"%s %s(%s)",ctype(g,ret_type(g,fn,owner)),symbol(g,fn,owner),*args?args:"void");
 }
-static void emit_fn(CG *g,Item *fn,Text owner) {
+static void emit_once(CG *g,Item *fn,Text owner) {
     if (g->header && (!fn->is_pub || !fn->is_extern_c || !fn->is_no_mangle)) return;
     g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->has_return=false;
     if (!g->header) index_proofs(g, fn);
@@ -2277,6 +2396,32 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
     g->return_mark=NULL;
     if (!empty(g->ret)) line(g,"return cl_result;");
     g->indent--; line(g,"}\n");
+}
+/* Until no type is open any more. Mostly that is once; each time more is known than before, so it ends. */
+static void emit_fn(CG *g,Item *fn,Text owner) {
+    StrBuf *parts[]={&g->forwards,&g->types,&g->protos,&g->helpers,&g->body};
+    size_t was[5]; for (int i=0;i<5;i++) was[i]=parts[i]->len;
+    DiagList *diags=g->diags; Def *defs=g->defs; Glue *glue=g->glue;
+    int serial=g->serial; bool failed=g->failed;
+    g->open=NULL;
+    for (;;) {
+        DiagList said={0};
+        g->diags=diags?&said:NULL; g->failed=g->learnt=false;
+        emit_once(g,fn,owner);
+        bool left=false;
+        for (Open *o=g->open;o;o=o->next) if (!o->type) left=true;
+        if (!left && !g->learnt) {
+            for (int i=0;i<said.count;i++) diag_add(diags,said.items[i].level,said.items[i].code,said.items[i].span,said.items[i].message,said.items[i].note);
+            diag_free(&said);
+            break;
+        }
+        if (!g->learnt) for (Open *o=g->open;o;o=o->next) if (!o->type) o->type=o->otherwise;
+        diag_free(&said);
+        for (int i=0;i<5;i++) if ((parts[i]->len=was[i]),parts[i]->data) parts[i]->data[was[i]]=0;
+        g->defs=defs; g->glue=glue; g->serial=serial;
+        for (Def *d=defs;d;d=d->next) if (d->at>was[1]) d->complete=false;
+    }
+    g->diags=diags; g->failed|=failed;
 }
 static bool attr(Item *it,Text n) {
     for (int i=0;i<it->attr_count;i++) if (eq(it->attrs[i].name,n)) return true;

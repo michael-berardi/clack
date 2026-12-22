@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# A type that is not written (`Vec::new()`, `None`, the `_` of `Vec<Vec<_>>`) is told by what the value is used for. Before, it was a list of i64
+# wherever no `push` said otherwise, and a `_` anywhere in a type let every other type in, so a program could read past the end of a list.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+clack="${CLACK:-${1:-$root/build/clack}}"
+case "$clack" in /*) ;; *) clack="$PWD/$clack";; esac
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/clack-open.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+export CLACK_CACHE_DIR="$tmp/cache"
+bad=0
+refused() {  # words of the message, what; the program on stdin
+  cat > "$tmp/p.cl"
+  if "$clack" run "$tmp/p.cl" > "$tmp/log" 2>&1; then echo "FAIL $2: accepted, printed $(head -1 "$tmp/log")"; bad=1
+  elif grep -qE "^error\\[CL[0-9]+\\]: .*$1" "$tmp/log"; then echo "ok   $2"; else echo "FAIL $2: $(head -1 "$tmp/log")"; bad=1; fi
+}
+prints() {  # output, what; the program on stdin
+  cat > "$tmp/p.cl"
+  local got; got=$("$clack" run "$tmp/p.cl" 2>&1 | tr '\n' ' ')
+  if [ "$got" = "$1 " ]; then echo "ok   $2"; else echo "FAIL $2: expected [$1], got [${got:0:300}]"; bad=1; fi
+}
+prints "0 yy 2 0 0 0 q 1.5 a,a,x,yy u yy deep 0" "a list or map that starts empty and is typed by its use" <<'E'
+struct S { names: Vec<String>, m: Map<String,f64> }
+fn count(v: Vec<String>) -> usize { v.len() }
+fn cr(v: &Vec<String>) -> usize { v.len() }
+fn add(v: &mut Vec<String>) { v.push("x".to_string()); v.push("yy".to_string()); }
+fn ret() -> Vec<String> { let v = Vec::new(); v }
+fn ret2(c: bool) -> Option<Vec<u8>> { let v = vec![]; if c { return Some(v); } None }
+fn ret3() -> Result<Map<String,String>,String> { let m = Map::new(); Ok(m) }
+fn main() {
+    let v = Vec::new(); println!("{}", count(v));
+    let mut w = vec![]; add(&mut w); println!("{} {}", w[1], cr(&w));
+    println!("{} {} {}", ret().len(), ret2(true).unwrap().len(), ret3().unwrap().len());
+    let n = Vec::new(); let mut m = Map::new(); m.set("k", 1.5);
+    let mut s = S { names: n, m: m }; s.names.push("q".to_string()); println!("{} {}", s.names[0], s.m.get("k").unwrap());
+    let mut z = Vec::new(); for i in 0..3 { if i > 0 { z.push("a".to_string()); } } add(&mut z); println!("{}", z.join(","));
+    let mut e = Vec::new(); let f = vec!["u".to_string()]; e = f; println!("{}", e[0]);
+    let a = Vec::new(); let mut b = Vec::new(); b = a; add(&mut b); println!("{}", b[1]);
+    let mut vv = Vec::new(); let inner = Vec::new(); vv.push(inner); vv[0].push("deep".to_string()); println!("{}", vv[0][0]);
+    let q = Vec::new(); println!("{}", q.len() + 0 * cr(&vec![]));
+}
+E
+prints "1 0 9 4 1 a 0 0 1.5 k 199" "lists in lists, options, tuples, branches and loops" <<'E'
+fn f(v: &Vec<Vec<String>>) -> usize { v.len() }
+fn g(o: Option<Vec<u8>>) -> usize { match o { Some(v) => v.len(), None => 9 } }
+fn t(p: (Vec<String>, i64)) -> i64 { p.1 }
+fn main() {
+    let mut vv = Vec::new(); vv.push(Vec::new()); println!("{}", f(&vv));
+    let o = Some(Vec::new()); println!("{}", g(o));
+    let n = None; println!("{}", g(n));
+    let p = (Vec::new(), 4); println!("{}", t(p));
+    let mut u: Vec<Vec<_>> = Vec::new(); u.push(vec!["a".to_string()]); println!("{} {}", f(&u), u[0][0]);
+    let c = true; let w = if c { Vec::new() } else { vec!["z".to_string()] }; println!("{}", w.len());
+    let m = match 3 { 3 => vec![], _ => vec![1u8] }; println!("{}", m.len());
+    let mut l = Vec::new(); loop { l.push(1.5); if l.len() > 2 { break; } } println!("{}", l[2]);
+    let mut r = Vec::new(); let s = "k".to_string(); if c { r.push(&s); } println!("{}", r[0]);
+    let mut self_v = Vec::new(); for i in 0..200 { self_v.push(i); } println!("{}", self_v[199]);
+}
+E
+prints "0" "None" <<'E'
+fn f(x: Option<String>) -> i64 { match x { Some(s) => 1, None => 0 } }
+fn main() { let x = None; println!("{}", f(x)); }
+E
+prints "3" "the error type of an Ok" <<'E'
+fn f(x: Result<i64,Vec<u8>>) -> i64 { match x { Ok(s) => s, Err(_) => 0 } }
+fn main() { let x = Ok(3); println!("{}", f(x)); }
+E
+prints "4" "a written part of a type and an open one" <<'E'
+fn main() { let v: Vec<Vec<u8>> = vec![vec![1, 2, 3, 4]]; let mut a: Vec<Vec<_>>; a = v; println!("{}", a[0][3]); }
+E
+prints "255 4" "an array and a reference with an open type" <<'E'
+fn main() { let v: [_; 3] = [1u8,2,250]; println!("{}", v[2] + 5); let x = 4; let r: &_ = &x; println!("{}", *r); }
+E
+prints "7" "small numbers fit the type that is found later" <<'E'
+fn f(v: &Vec<u8>) -> u8 { v[1] }
+fn main() { let mut v = Vec::new(); for i in 0..2 { v.push(7); } println!("{}", f(&v)); }
+E
+prints "1" "a list of references stays one" <<'E'
+fn main() { let a: i64 = 1; let v: Vec<_> = vec![&a]; println!("{}", v[0]); }
+E
+refused "type mismatch" "an open part of a type is one type, not any" <<'E'
+fn main() {
+    let v: Vec<Vec<u8>> = vec![vec![1, 2, 3, 4]];
+    let mut a: Vec<Vec<_>>;
+    a = v;
+    let b: Vec<Vec<i64>> = a;
+    println!("{}", b[0][3]);
+}
+E
+refused "type mismatch" "an option in a list" <<'E'
+fn main() { let v: Vec<u8> = vec![1,2,3,4]; let a: Vec<Option<_>> = vec![Some(v)]; for x in a { let w: Vec<i64> = x.unwrap(); println!("{}", w[3]); } }
+E
+refused "type mismatch" "a map with an open key" <<'E'
+fn f(m: Map<String,i64>) -> usize { m.len() }
+fn main() { let mut m: Map<String,u8> = Map::new(); m.set("a", 1); let a: Map<_,i64> = m; println!("{}", f(a)); }
+E
+refused "type mismatch" "a list filled in a loop" <<'E'
+fn main() { let mut a = Vec::new(); let b: Vec<u8> = vec![1,2,3,4]; let mut k = 0; while k < 1 { a = b; k = k + 1; break; } let c: Vec<i64> = a; println!("{}", c[3]); }
+E
+refused "type mismatch" "a variable that starts as None" <<'E'
+fn main() { let mut a = None; let b: Vec<u8> = vec![1,2,3,4]; a = Some(b); let c: Option<Vec<i64>> = a; println!("{}", c.unwrap()[3]); }
+E
+refused "type mismatch" "a reference with an open type" <<'E'
+fn main() { let v: [_; 4] = [1u8,2,3,4]; let w: &_ = &v; let c: &[i64] = w; println!("{}", c[3]); }
+E
+refused "type mismatch" "a bare Vec" <<'E'
+fn main() { let b: Vec<u8> = vec![1,2,3,4]; let mut a: Vec; a = b; let c: Vec<i64> = a; println!("{}", c[3]); }
+E
+refused "type mismatch" "two uses that disagree" <<'E'
+fn a(v: &Vec<u8>) -> usize { v.len() }
+fn b(v: &Vec<String>) -> usize { v.len() }
+fn main() { let v = Vec::new(); println!("{} {}", a(&v), b(&v)); }
+E
+refused "type mismatch" "a number too large for the type found later" <<'E'
+fn f(v: &Vec<u8>) -> u8 { v[1] }
+fn main() { let mut v = Vec::new(); for i in 0..2 { v.push(300); } println!("{}", f(&v)); }
+E
+refused "type mismatch" "what ? hands on" <<'E'
+fn bad() -> Result<i64, Vec<u8>> { Err(vec![1u8, 2, 3, 4]) }
+fn wrap() -> Result<i64, Vec<i64>> { let x = bad()?; Ok(x) }
+fn main() { match wrap() { Ok(_) => {}, Err(v) => println!("{}", v[3]) } }
+E
+refused "type mismatch" "a number that ? hands on" <<'E'
+fn a() -> Result<i64,i64> { Err(300) }
+fn b() -> Result<i64,u8> { let x = a()?; Ok(x) }
+fn main() { match b() { Ok(_) => {}, Err(e) => println!("{}", e) } }
+E
+refused "the type of a field cannot be left open" "a field" <<'E'
+struct S { v: Vec<_> }
+fn main() { let s = S { v: vec![1u8] }; println!("{}", s.v.len()); }
+E
+refused "the type of a parameter cannot be left open" "a parameter" <<'E'
+fn f(v: Vec) -> usize { v.len() }
+fn main() { println!("{}", f(vec![1u8])); }
+E
+[ $bad = 0 ] && echo "PASS open types" || exit 1
