@@ -5,7 +5,7 @@
 ### Soundness
 - A `&mut` reference can no longer be lent twice at once, and what it came from can no longer be moved or changed while it is lent. This now also covers `&mut *x`, `(*x).push(..)` and `*x = ..`, a field or element behind a reference, a reference kept in a struct, array, `Vec` or `Option`, a `match` binding and a `for` variable (`CL4004`, `CL4003`).
 - A reference to a local can no longer outlive it by being returned in a wrapper, or by being stored in something the caller holds, directly or through another function (`CL4005`). 0.5.1 compiled such programs, and they read freed memory.
-- A `&mut` in a `vec![..]`, array or tuple whose type is not written stays a reference. The program changed a copy before, without a word: `let v = vec![&mut s]; for x in v { x.push_str("!"); }` left `s` as it was.
+- A change made through a `&mut` always reaches the thing itself. In these cases the program changed a copy instead, without a word: `for x in &mut v` and `v.iter_mut()`, `match &mut o { Some(x) => .. }`, a `&mut` in a `vec![..]`, array or tuple whose type is not written, and `let r = &mut s` for a `String`. **If your code worked around this (by writing the changed value back, say), it now takes effect twice.**
 - A value taken out of an `Option`, `Vec`, tuple or `match` without its type written is moved like any other, so it cannot be used a second time (`CL4003`). Before, two names could hold one `&mut`.
 - Whether a method consumes, borrows or changes its receiver is decided by the receiver's own type. Two types with a method of the same name could be confused before.
 - `std::` paths always name the standard library. A user function with the same last name (`parse`, `run`, ...) was picked instead by the type checker and by contract checking.
@@ -13,6 +13,8 @@
 - The borrow rules were compared with `rustc` on 15,700 generated programs, and every one with a conflicting or escaping borrow was refused. So were 370 of the 6,204 valid ones, mostly because Clack is stricter in one respect: two fields of one struct cannot be lent at the same time when one of them is `&mut`. This now holds for `(*r).a` and `(*r).b` too.
 
 ### Language
+- `*x = ..`, `*x += ..` and `x.field = ..` work for the `x` of `for x in &mut v`, of `v.iter_mut()` and of `match &mut o`. They were refused as "assignment to an immutable place".
+- `let b: &mut T = a` lends `a`, as in Rust, instead of giving it away.
 - Modules may reuse a function or constant name; `alpha::who()` and `beta::who()` are now distinct, including as `std::thread::spawn` entry points. An unqualified name that fits several modules, or that two `use` lines bring in, is refused as ambiguous (`CL3002`), and so are two types with one name. Before, such programs failed in the C compiler or used the first constant found.
 - `use a::{b, c as d, e::{self, f}};` works for functions, constants and modules: groups and aliases were parsed but had no effect. A type cannot be renamed by `use` yet.
 - A function or type with type parameters of its own (`fn id<T>`) is refused with a Clack error (`CL3003`) instead of one from the C compiler. They have never worked.

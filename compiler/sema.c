@@ -364,6 +364,10 @@ static EnumVariant *lookup_variant(Item *en,const char *name) {
     if (en) for (int i=0;i<en->variant_count;i++) if (eq(en->variants[i].name,last(name))) return &en->variants[i];
     return NULL;
 }
+static bool own_method(Sema *s,const char *name) {
+    for (int i=0;i<s->p->fn_count;i++) if (s->p->all_fns[i]->is_method && eq(s->p->all_fns[i]->name,name)) return true;
+    return false;
+}
 static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
     if (!p || !enter(s,p->span)) return;
     EnumVariant *v=lookup_variant(FIND(enum,deref(t)),variant(p));
@@ -380,6 +384,8 @@ static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
         if (v && i<v->tuple_count) sub=type(s,v->tuple_types[i]);
         if (v && p->field_names) for (int j=0;j<v->struct_field_count;j++)
             if (eq(v->struct_fields[j].name,p->field_names[i])) sub=type(s,v->struct_fields[j].type);
+        /* Seen through a `&mut`, each part is one as well. */
+        if (!strncmp(t,"&mut ",5) && *sub!='&') sub=wrap(s,"&mut ",sub,"");
         pattern(s,p->subpats[i],sub,matching,mut);
     }
     s->depth--;
@@ -1012,8 +1018,26 @@ static char *infer(Sema *s,Expr *e) {
         if (s->fn && s->fn->is_total && e->kind!=EXPR_FOR)
             error(s,"CL3104",e->span,"unbounded loop not allowed in #[total] function (no termination measure)",NULL);
         if (e->for_iter) {
-            visit(s,e->for_iter);
-            bind(s,e->for_var,e->for_iter->kind==EXPR_RANGE && e->for_iter->lhs ? e->for_iter->lhs->resolved_type:"_",e->span,false);
+            Expr *over=e->for_iter,*on=over->callee?over->callee:over->lhs;
+            /* `x.iter_mut()` runs over `&mut x`; the later stages need to know only that form. */
+            if (over->kind==EXPR_METHOD_CALL && eq(ename(over),"iter_mut") && !over->arg_count && on && !own_method(s,"iter_mut")) {
+                Expr *all=arena_alloc(s->a,sizeof(*all)); memset(all,0,sizeof(*all));
+                all->kind=EXPR_UNARY; all->op=TOK_AMP; all->is_mut_ref=true; all->rhs=on; all->span=over->span;
+                e->for_iter=over=all;
+            }
+            a=visit(s,over); b="_";
+            if (over->kind==EXPR_UNARY && over->is_mut_ref && !strncmp(a,"&mut &mut ",10)) {   /* `&mut *x` of an x that is a `&mut` */
+                Expr *star=arena_alloc(s->a,sizeof(*star)); memset(star,0,sizeof(*star));
+                star->kind=EXPR_UNARY; star->op=TOK_STAR; star->rhs=operand(over); star->span=over->span;
+                star->resolved_type=a+10; over->rhs=star; over->resolved_type=a=a+5;
+            }
+            if (over->kind==EXPR_RANGE && over->lhs) b=over->lhs->resolved_type;
+            else if (!strncmp(a,"&mut ",5)) {   /* what it hands out are references, to elements whose type is known for an array only */
+                char *held=deref(a);
+                while (*held=='&') held=deref(held);
+                b=wrap(s,"&mut ",*held=='['?arena_strndup(s->a,held+1,strcspn(held+1,";]")):"_","");
+            }
+            bind(s,e->for_var,b,e->span,false);
         }
         check_type(s,e->cond,"bool",visit(s,e->cond));
         check_type(s,e->invariant_expr,"bool",visit(s,e->invariant_expr));

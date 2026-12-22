@@ -1,0 +1,66 @@
+forint: 20 30
+forstr: ab!
+forone: 2 3
+forvar: ab
+forparam: ac
+forparamint: 5
+forfield: wc!
+forself: wc! xy
+forstruct: 7 xz! 2
+forstructset: new k
+forset: n
+forvecvec: 3 9
+forarr: 2 4
+matchmut: ab!
+matchmuti: 4
+matchmutd: 4
+matchfield: ob
+matchself: ob
+matchenum: ab
+matchenumb: ac 2
+matchparam: ab
+letfield: x1 2 w7
+nestedref: x1! w56
+ifexpr: a1 b
+matchexpr: a1 b
+blockexpr: a1
+ret: x1 w23
+later: a1 b2
+optref: a1
+whilepop: a1 b1
+closures: 3
+shadow: a12!3
+mutstrv: ab!
+mutstrt: ab!!
+strel2: yy 2
+x 1
+fieldr: x 1 x
+fnret: 4 4
+fnrets: q q
+fnretm: 5
+strp: 5
+tupret: 5
+structv: 1 x
+1 x
+mutstrp: abc?
+sorted: 2
+shsum: 3 2
+shvar: 2 1
+shvarplus: 2
+shvareq: eq
+print: 7
+printt: 7 9
+strv: ab 2
+strv2: ab 2
+strm: ab!
+strm2: ab!
+tupm: ab! 3
+structs: 1 x
+vv: 2
+rep: 3 3
+fnarg: 7
+max: 9
+param: 4
+nest: 2
+tupstr: k 1
+boolr: yes

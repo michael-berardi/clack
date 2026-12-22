@@ -51,6 +51,7 @@ typedef struct {
     Text owner, ret;
     int indent, serial, eq_depth;
     bool header, needs_rt, failed, has_return;
+    bool lent;  /* the pattern at hand is matched against something lent with `&mut`: its names are references into that */
 } CG;
 
 static bool eq(Text a, Text b) { return a && b && !strcmp(a,b); }
@@ -683,15 +684,18 @@ static Value argument(CG *g,Expr *e,Text t) {
     if (!t || *t!='&') x=deref(g,x);
     return x.movable?x:copy(g,x);
 }
-/* A part of a vector, array or tuple whose type is not written: a `&mut`, or a variable with a reference in it, stays the
- * reference. Taking what it refers to would leave the program changing a copy. */
+/* A part of a vector, array or tuple whose type is not written: a reference stays one. Taking what it refers to would leave
+ * the program changing a copy. Only a string behind a `&` is held as a string, which `join` and the like expect. */
 static Value part(CG *g,Expr *e,Text t) {
-    if (known(t)) return argument(g,e,t);
-    bool given=e && e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref;
-    Text said=e?e->resolved_type:NULL;
-    if (!given && said) given=!strncmp(said,"&mut ",5);
-    if (!given && e && e->kind==EXPR_IDENT) { Text held=lookup(g->vars,path(g,e)).type; given=held && *held=='&'; }
-    return argument(g,e,given?"&_":t);
+    if (known(t) || !e) return argument(g,e,t);
+    Text said=e->resolved_type;
+    bool amp=e->kind==EXPR_UNARY && e->op==TOK_AMP,ref=amp || (said && *said=='&');
+    bool shared=amp?!e->is_mut_ref:said && *said=='&' && strncmp(said,"&mut ",5);
+    if (e->kind==EXPR_IDENT) { Text held=lookup(g->vars,path(g,e)).type; ref=held && *held=='&'; }
+    if (!ref || (shared && (eq(said,"&String") || eq(said,"&str")))) return argument(g,e,t);
+    Value x=eval(g,e,"&_");
+    if (shared && eq(x.type,"&String")) x=deref(g,x);
+    return x.movable?x:copy(g,x);
 }
 static Text literal(CG *g,int64_t n,Text t) {
     if (uns(t)) return fmt(g,"UINT64_C(%llu)",(unsigned long long)n);
@@ -1740,6 +1744,11 @@ static void let_var(CG *g,Text name,Value a) {
     line(g,"(void)%s;",n);
     bind(g,name,track(g,val(a.type,n)));
 }
+/* A name for a part of what is matched. */
+static void let_part(CG *g,Text name,Value a) {
+    if (g->lent && a.type && *a.type!='&' && !empty(a.type)) a=val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",a.code));
+    let_var(g,name,a);
+}
 /* Pattern tests short circuit on the discriminant before accessing a union.
  * Emit bindings in a second walk, only after all tests have succeeded. */
 static Text pattern(CG *g,Pattern *p,Value a,bool bindings) {
@@ -1760,7 +1769,7 @@ static Text pattern(CG *g,Pattern *p,Value a,bool bindings) {
         check=fmt(g,"%s%s.is_ok",err?"!":"",s); member=err?"err":"ok"; mt=arg(g,t,err?1:0);
     } else if (v) check=fmt(g,"(%s.tag == %d)",s,tag);
     else if (p->kind==PAT_IDENT) {
-        if (bindings) let_var(g,p->name,a);
+        if (bindings) let_part(g,p->name,a);
         return "true";
     } else if (p->kind!=PAT_TUPLE) {
         if (!bindings) error(g,p->span,fmt(g,"invalid variant pattern '%s' for %s",n,t));
@@ -1782,7 +1791,7 @@ static Text pattern(CG *g,Pattern *p,Value a,bool bindings) {
             }
             x=val(ft,fmt(g,"%s.u.%s.%s",s,ident(g,n),ident(g,f)));
         } else x=val(arg(g,t,i),fmt(g,"%s.f%d",s,i));
-        if (!sub && bindings) let_var(g,f,x);
+        if (!sub && bindings) let_part(g,f,x);
         Text part=pattern(g,sub,x,bindings);
         if (!eq(part,"true")) check=fmt(g,"(%s && %s)",check,part);
     }
@@ -1865,12 +1874,31 @@ static Value block(CG *g,Expr *e,Text expected) {
 
 /* Buffer branch bodies so the join variable can be declared before the
  * branches even when its specialization is inferred from a binding in an arm. */
+/* Whether a loop or a match over this works on the thing itself: it was lent with `&mut`, or by a reference of which only
+ * the borrow checker knew the kind. */
+static bool lent_mut(Expr *e,Value v) {
+    Text said=e->resolved_type;
+    return v.type && *v.type=='&' && (!said || *said!='&' || !strncmp(said,"&mut ",5));
+}
+/* What a reference points to, as a place. The reference itself is worked out once. */
+static Value pointed(CG *g,Value v) {
+    while (v.type[0]=='&' && v.type[1]=='&') v=val(v.type+1,fmt(g,"(*(%s))",v.code));
+    v=local(g,v.type,v.code);
+    return val(v.type+1,fmt(g,"(*%s)",v.code));
+}
 static Value branch(CG *g,Expr *e,Text want) {
     bool match=e->kind==EXPR_MATCH;
     if (!match && !e->else_branch) want="()";
     Value out=unit(),matched=unit();
     Expr *cond=e->cond?e->cond:operand(e);
-    Value x=argument(g,cond,match?NULL:"bool");
+    Value x=match?eval(g,cond,NULL):argument(g,cond,"bool");
+    bool lent=false,was=g->lent;
+    if (match) {
+        Text t=deref(g,x).type;
+        lent=lent_mut(cond,x) && (option(t) || result(t) || generic(t,"Tuple") || user_type(g,t));
+        if (lent) x=pointed(g,x);
+        else { x=deref(g,x); if (!x.movable) x=copy(g,x); }
+    }
     if (match) { matched=tmp(g,"bool","false"); discard(g,x); }
     StrBuf body={0},*prev=g->out;
     g->out=&body;
@@ -1886,7 +1914,7 @@ static Value branch(CG *g,Expr *e,Text want) {
         else line(g,"else {");
         g->indent++;
         if (match) {
-            pattern(g,arm->pat,x,true);
+            g->lent=lent; pattern(g,arm->pat,x,true); g->lent=was;
             if (arm->guard) {
                 Value guard=eval(g,arm->guard,"bool");
                 line(g,"if (%s) {",guard.code); g->indent++;
@@ -1935,7 +1963,16 @@ static Value loop(CG *g,Expr *e) {
             g->loop_mark=g->drops;
             g->indent++; let_var(g,e->for_var,val(lo.type,i));
         } else {
-            Value v=argument(g,it,NULL);
+            Value v=eval(g,it,NULL);
+            if (generic(deref(g,v).type,"Vec") && lent_mut(it,v)) {   /* the elements themselves, not copies of them */
+                v=pointed(g,v);
+                Text et=elem(g,v.type),i=fresh(g);
+                line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",i,i,v.code,i); g->indent++;
+                g->loop_mark=g->drops;
+                let_var(g,e->for_var,val(fmt(g,"&%s",et),fmt(g,"&((%s *)%s.data)[%s]",storage(g,et),v.code,i)));
+                goto body;
+            }
+            v=deref(g,v); if (!v.movable) v=copy(g,v);
             if (result(v.type) || option(v.type)) v=unwrapped(g,v,it,false);
             Text et=string(v.type)?"u8":elem(g,v.type),i=fresh(g);
             line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",i,i,v.code,i); g->indent++;
@@ -1952,6 +1989,7 @@ static Value loop(CG *g,Expr *e) {
             line(g,"if (!(%s)) break;",c.code);
         }
     }
+body:
     if (e->kind==EXPR_FOR) assertion(g,e->invariant_expr,MIR_INVARIANT,"invariant");
     Expr *body=e->then_branch?e->then_branch:e->rhs?e->rhs:e->tail_expr;
     if (!body && (e->kind==EXPR_LOOP || e->for_iter || e->cond)) body=e->lhs;
@@ -2008,7 +2046,7 @@ static Value unary(CG *g,Expr *e,Text want) {
     }
     Value a=expr(g,sub,e->op==TOK_AMP?NULL:want);
     if (e->op==TOK_AMP) {
-        if (string(a.type) && !(want && *want=='&')) return a;
+        if (string(a.type) && !e->is_mut_ref && !(want && *want=='&')) return a;
         return adapt(g,a,fmt(g,"&%s",a.type),sub);
     }
     if (e->op==TOK_STAR) return deref(g,a);

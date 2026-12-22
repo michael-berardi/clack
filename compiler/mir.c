@@ -329,7 +329,7 @@ static int lower_block(Lower *l,Expr *e) {
     for (int i=0;i<e->stmt_count && open_block(l);i++) {
         Stmt *st=e->stmts[i]; if (!st) continue;
         if (st->kind==STMT_LET) {
-            int v=lower(l,lend(l,st->let_init,false));
+            int v=lower(l,lend(l,st->let_init,st->let_type && st->let_type->kind==TY_REF && st->let_type->is_mut));
             char *t=st->let_type && st->let_type->kind!=TY_INFER ? typename_of(l,st->let_type) : ty(st->let_init);
             bind_pattern(l,st->let_pat,t,v,st->let_init,st->let_mut);
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && st->let_type) {
@@ -369,6 +369,7 @@ static int lower_if(Lower *l,Expr *e,bool logical) {
 }
 static int lower_match(Lower *l,Expr *e) {
     Expr *scrut=e->cond?e->cond:e->lhs;
+    if (e->kind==EXPR_MATCH) scrut=lend(l,scrut,true);
     int v=lower(l,scrut), dst=temp(l,e), end=block(l);
     for (int i=0;i<e->arm_count && open_block(l);i++) {
         MatchArm *arm=&e->arms[i]; Pattern *p=arm->pat;
@@ -425,7 +426,7 @@ static int lower_loop(Lower *l,Expr *e) {
          * loop converges in a single pass with zero path-explosion, then refine lo <= var < hi. */
         emit(l, MIR_NOP, var, lo, hi, e)->str_val = "range_elem";
     } else {
-        it=lower(l,e->for_iter);
+        it=lower(l,lend(l,e->for_iter,true));
         /* A variable stays lent while a loop runs over it: the body may read it, but not change or drop what is left of it. */
         Expr *over=e->for_iter;
         while (over && over->kind==EXPR_METHOD_CALL && !over->arg_count && (eq(name(over),"iter") || eq(name(over),"iter_mut") || eq(name(over),"into_iter")))
@@ -583,7 +584,7 @@ static TypeExpr *place_type(Lower *l,Expr *e) {
     return full_type(l,local_named(l,e));
 }
 static char *place_said(Lower *l,Expr *e) {
-    TypeExpr *t=eq(ty(e),"_")?place_type(l,e):NULL;
+    TypeExpr *t=eq(ty(e),"_") || eq(ty(e),"&mut _")?place_type(l,e):NULL;
     return t?typename_of(l,t):ty(e);
 }
 static Expr *reborrow(Lower *l,Expr *arg,bool mut) {

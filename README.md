@@ -163,7 +163,7 @@ Clack separates what is verified from what is trusted (see [`docs/ARCHITECTURE.m
 - The built-in MIR contract prover handles linear/interval/affine arithmetic, bounded counting-loop induction, branch refinement, and per-block loop widening; nonlinear arithmetic and arbitrary termination measures remain `unproved` (never falsely `proved`).
 - The borrow checker sees a struct as one thing: two of its fields cannot be lent at the same time when one of them is `&mut`. Lend them one after another, or split the struct.
 - Your own functions and types cannot have type parameters yet (`fn id<T>`), and `use` cannot rename a type (`use a::S as T`). Both are refused with an error.
-- Writing through a reference whose type the checker cannot see (`for x in v { *x += 1; }`, `let (a, b) = (&mut x, &mut y); *a = 1;`) is refused with `CL3008`. Write the type (`let r: &mut i64 = x;`) or use a method or function.
+- Writing through a reference whose type the checker cannot see (`let (a, b) = (&mut x, &mut y); *a = 1;`, or `for x in v { *x += 1; }` over a `Vec<&mut i64>`) is refused with `CL3008`. Write the type (`let r: &mut i64 = x;`) or use a method or function.
 - `--emit-antt` exports AnTT specification/proof skeletons for external verification rather than invoking AnTT in-process.
 - Canonical JSON serialization sorts object keys lexicographically and formats finite IEEE 754 doubles canonically; 64-bit integers outside IEEE 754 safe-integer precision (`> 2^53 - 1`) are preserved as exact integers.
 
