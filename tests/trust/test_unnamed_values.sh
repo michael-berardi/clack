@@ -278,6 +278,16 @@ fn old() -> i64 { 3 }
 fn f(k: i64) -> i64 requires { k < old() } { k + 1 }
 fn main() { println!("{}", f(2)); }
 E
+prints "8 3" "a function old with two parameters, in a contract beside the contract's old(..)" <<'E'
+fn old(k: i64, j: i64) -> i64 { k + j }
+fn f(k: i64) -> i64 ensures { result == old(k, 6) } { k + 6 }
+fn g(k: &mut i64) ensures { *k == old(*k) + 1 } { *k = *k + 1; }
+fn main() { let mut n = 2; let a = f(n); g(&mut n); println!("{} {}", a, n); }
+E
+refused CL3006 "old(..) of a contract with two values" <<'E'
+fn f(k: i64) -> i64 ensures { result == old(k, 9) } { k }
+fn main() { println!("{}", f(2)); }
+E
 prints "1 2 3" "functions of the program called panic, todo and unimplemented" <<'E'
 struct T { v: i64 }
 impl T { fn panic(&self) -> i64 { 1 } fn todo(k: i64) -> i64 { k } }

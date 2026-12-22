@@ -881,7 +881,7 @@ static char *call(Sema *s,Expr *e) {
         (macro && (eq(name,"assert") || eq(name,"assert_eq") || eq(name,"assert_ne")))) effects(s,e->span,1);
     bool io=io_path(target)||io_path(e);  /* as written: naming the function rewrites the path */
     bool vague=false;
-    bool before=s->contract && !method && e->arg_count && target && target->path_len<2 && eq(name,"old");  /* the contract's word, whatever the program calls its own */
+    bool before=s->contract && !method && e->arg_count==1 && target && target->path_len<2 && eq(name,"old");  /* the contract's word, whatever the program calls its own */
     Item *f=method?named_method(s,name,recv,&vague):macro || before?NULL:named_fn(s,target?target:e,name,true),*ext=NULL;
     if (target && std_path(target)) io|=io_path(target);
     char *whole=recv; while (whole && *whole=='&') whole=deref(whole);
@@ -965,7 +965,10 @@ static char *call(Sema *s,Expr *e) {
     if (eq(name,"format")||eq(name,"to_string")) return "String";
     if (eq(name,"vec")) return "Vec";
     if (eq(name,"panic") || eq(name,"todo") || eq(name,"unreachable") || eq(name,"unimplemented")) return "!";
-    if (eq(name,"old") && e->arg_count) return e->args[0]->resolved_type;
+    if (eq(name,"old") && e->arg_count) {
+        if (!method && e->arg_count>1) error(s,"CL3006",e->span,"wrong number of arguments",name);  /* it takes one value */
+        return e->args[0]->resolved_type;
+    }
     if (target && target->path_len>1) {
         char *owner=target->path_segs[target->path_len-2];
         if (FIND(enum,owner)||eq(name,"new")||eq(name,"from")||eq(owner,"Json")) return owner;
