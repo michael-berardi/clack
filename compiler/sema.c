@@ -648,12 +648,14 @@ static Item *named_fn(Sema *s,Expr *e,const char *name,bool report) {
     if (it) { rewrite(s,e,it,name); return it; }
     const char *q=qualifier(e);
     if ((q && std_module(q)) || (relative(e) && e->path_len==2)) return NULL;
+    /* `Vec::new` is the library's, whatever other type has a `new`: only a name without a type before it may be any type's. */
     Item *any=NULL;
+    if (q && eq(q,"Self") && s->self) q=s->self;
     for (int i=0;i<p->impl_count;i++) for (int j=0;j<p->all_impls[i]->method_count;j++) {
         Item *m=p->all_impls[i]->methods[j];
         if (!eq(m->name,name)) continue;
         if (q && eq(p->all_impls[i]->target_type,q)) return m;
-        if (!any) any=m;
+        if (!any && !q) any=m;
     }
     return any;
 }

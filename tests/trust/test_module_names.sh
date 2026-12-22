@@ -184,6 +184,19 @@ CL
 expect "a path names the item, whatever locals there are" "$("$clack" run "$tmp/shadow.cl" 2>&1 | tail -1)" "1 10 20 129 9"
 printf 'mod a { pub const C: i64 = 1; }\nfn main() { let mut C: i64 = 5; C = 6; a::C = 2; println!("{}", C); }\n' > "$tmp/constant.cl"
 expect "a constant is not written through a local's name" "$("$clack" check "$tmp/constant.cl" 2>&1 | grep -c CL3008 | sed 's/^[1-9][0-9]*$/refused/')" refused
+cat > "$tmp/new.cl" <<'CL'
+struct H { n: i64 }
+impl H { fn new(n: i64) -> Self { Self { n: n } } fn from(n: i64) -> H { let h = Self::new(n); H { n: h.n + 1 } } fn insert(&mut self, a: i64) { self.n = a; } }
+struct K { n: i64 }
+impl K { fn new() -> K { K { n: 9 } } }
+fn main() {
+    let mut v: Vec<i64> = Vec::new(); v.push(1);
+    let mut m: Map<String, i64> = Map::new(); m.insert(String::from("a"), 4);
+    let mut h = H::from(2); h.insert(h.n + 1);
+    println!("{} {} {} {} {}", v.len(), m.get("a").unwrap(), String::new().len(), h.n, K::new().n);
+}
+CL
+expect "a new, a from and an insert of one's own beside the library's" "$("$clack" run "$tmp/new.cl" 2>&1 | tail -1)" "1 4 0 4 9"
 refuse "a parameter of a type left open" 'fn f(v: &_) -> i64 { *v } fn main() { let v: Vec<i32> = vec![1, 2]; println!("{}", f(&v[0])); }' CL3003
 refuse "a result of a type left open" 'fn f() -> Vec<_> { vec![1] } fn main() { println!("{}", f().len()); }' CL3003
 refuse "a function with type parameters" 'fn id<T>(v: T) -> T { v } fn main() { println!("{}", id(1)); }' CL3003
