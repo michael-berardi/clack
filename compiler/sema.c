@@ -36,7 +36,7 @@ typedef struct {
     Item *fn;
     Binding *env;
     int contract; /* 1: precondition, 2: postcondition */
-    int current,depth,unsafe_depth;
+    int current,depth,unsafe_depth,closure_depth;
     bool too_deep;
     bool forbid_unsafe;
     unsigned *effects;
@@ -938,6 +938,8 @@ static char *call(Sema *s,Expr *e) {
     if (eq(name,"len")||eq(name,"capacity")) return "usize";
     if (eq(name,"is_empty")||eq(name,"is_some")||eq(name,"is_ok")||eq(name,"contains")) return "bool";
     if (eq(name,"clone")) return deref(recv);
+    if (method && unknown(whole) && !e->arg_count && eq(name,"iter_mut")) return "&mut _";  /* the borrow checker makes it `&mut target` */
+    if (method && unknown(whole) && !e->arg_count && eq(name,"into_iter") && recv && *recv=='&') return recv;
     if (eq(name,"format")||eq(name,"to_string")) return "String";
     if (eq(name,"vec")) return "Vec";
     if (eq(name,"panic") || eq(name,"todo") || eq(name,"unreachable") || eq(name,"unimplemented")) return "!";
@@ -979,7 +981,7 @@ static bool writable(Sema *s,Expr *e) {
     if (!e || s->too_deep) return false;
     if (e->kind==EXPR_UNARY && e->op==TOK_STAR) {
         Expr *ptr=operand(e);
-        if (ptr && ptr->kind==EXPR_UNARY && ptr->op==TOK_STAR && eq(ptr->resolved_type,"_")) return writable(s,ptr);  /* the borrow checker knows */
+        if (ptr && eq(ptr->resolved_type,"_") && !s->closure_depth) return true;  /* the borrow checker finds out, or refuses it; it does not see closures */
         return ptr && ptr->resolved_type && !strncmp(ptr->resolved_type,"&mut ",5);
     }
     if (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX) {
@@ -1168,8 +1170,9 @@ static char *infer(Sema *s,Expr *e) {
         for (int i=0;i<e->closure_param_count;i++) {
             Param *p=&e->closure_params[i]; bind(s,p->name,p->type?type(s,p->type):"_",p->span,p->is_mut);
         }
+        s->closure_depth++;
         visit(s,e->then_branch?e->then_branch:e->tail_expr?e->tail_expr:operand(e));
-        s->env=save; s->fn=outer; return "fn";
+        s->closure_depth--; s->env=save; s->fn=outer; return "fn";
     }
     }
     return "_";

@@ -12,8 +12,8 @@ Each program is written once and is valid syntax for both compilers. Where Clack
 What must hold: rustc refuses it for ownership -> Clack refuses it. Clack accepts it -> it runs clean under AddressSanitizer, and prints
 what rustc's program prints. What Clack refuses and rustc accepts is counted by class, with what an older compiler says of it.
 
-usage: gen_only_one.py CLACK [--full] [--old CLACK051] [--keep DIR] [--jobs N] [--only SUBSTRING] [--types REGEX]"""
-import argparse, collections, hashlib, json, os, re, shutil, subprocess, sys, tempfile
+usage: gen_only_one.py CLACK [--full | --more N] [--old CLACK051] [--keep DIR] [--jobs N] [--only SUBSTRING] [--types REGEX]"""
+import argparse, collections, hashlib, json, os, re, shutil, signal, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 V = 'Vec<i64>'
@@ -265,12 +265,22 @@ def whole(batch, rust, main):
         for f in fns: lines.append(side(f, rust).replace('@', str(i))); owner[len(lines)] = i
     lines.append('fn main() { ' + (' '.join(f'println!("#{i}"); main{i}();' for i in range(len(batch))) if main else '') + ' }')
     return '\n'.join(lines) + '\n', owner
+def run(cmd, env=None, limit=120):
+    """Runs cmd in a process group of its own, which ends with it or after `limit` seconds."""
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace', env=env, start_new_session=True) as p:
+        def end():
+            try: os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError): pass
+        try: out, err = p.communicate(timeout=limit); rc = p.returncode
+        except subprocess.TimeoutExpired: end(); out, err = p.communicate(); rc = -signal.SIGKILL; err += f'ERROR: timeout after {limit}s'
+        finally: end()
+    return subprocess.CompletedProcess(cmd, rc, out, err)
 def rust_says(tmp, n, batch):
     """For each program: 'ok', or the first error's code."""
     left, said, out = list(batch), {}, {}
     for turn in range(9):
         text, owner = whole(left, True, turn > 0 or True); path = f'{tmp}/r{n}.rs'; open(path, 'w').write(text)
-        r = subprocess.run(['rustc', '--edition', '2021', '--error-format=json', '--emit=metadata', '-o', f'{tmp}/r{n}.rmeta', path], capture_output=True, text=True)
+        r = run(['rustc', '--edition', '2021', '--error-format=json', '--emit=metadata', '-o', f'{tmp}/r{n}.rmeta', path])
         bad = {}
         for l in r.stderr.split('\n'):
             if not l.startswith('{'): continue
@@ -289,25 +299,25 @@ def rust_says(tmp, n, batch):
     else: sys.exit('rustc does not settle')
     if r.returncode: sys.exit(r.stderr[:2000])
     if left:
-        exe = f'{tmp}/r{n}'; r = subprocess.run(['rustc', '--edition', '2021', '-C', 'opt-level=0', '-C', 'debuginfo=0', '-o', exe, path], capture_output=True, text=True)
+        exe = f'{tmp}/r{n}'; r = run(['rustc', '--edition', '2021', '-C', 'opt-level=0', '-C', 'debuginfo=0', '-o', exe, path])
         out = run_all(exe, left)
         os.remove(exe)
     for b in batch: said.setdefault(b[0], ('ok', ''))
     return said, out
 def run_all(exe, batch, env=None):
-    r = subprocess.run([exe], capture_output=True, text=True, env=env); parts = re.split(r'^#(\d+)\n', r.stdout, flags=re.M)
+    r = run([exe], env=env); parts = re.split(r'^#(\d+)\n', r.stdout, flags=re.M)
     got = {batch[int(parts[i])][0]: parts[i + 1] for i in range(1, len(parts) - 1, 2)}
     if r.returncode: got[batch[int(parts[-2])][0] if len(parts) > 2 else batch[0][0]] = f'exit {r.returncode}: ' + (re.search(r'(ERROR: \S+ \S+|panic[^\n]*)', r.stderr) or [r.stderr[:200]])[0]
     return got
 def clack_says(clack, path, env):
-    r = subprocess.run([clack, 'check', path], capture_output=True, text=True, env=env)
+    r = run([clack, 'check', path], env=env)
     if not r.returncode: return 'ok'
     if r.returncode < 0: return f'crash {r.returncode}'
     m = re.search(r'error\[(\w+)\]: (.*)', r.stdout + r.stderr); return f'{m.group(1)} {m.group(2)}' if m else 'error'
 def clack_runs(clack, tmp, n, batch, env):
     """What each accepted program prints under AddressSanitizer."""
     path = f'{tmp}/c{n}.cl'; open(path, 'w').write(whole(batch, False, True)[0]); exe = f'{tmp}/c{n}'
-    r = subprocess.run([clack, 'build', '-o', exe, path], capture_output=True, text=True, env=env)
+    r = run([clack, 'build', '-o', exe, path], env=env)
     if r.returncode:
         if len(batch) == 1: return {batch[0][0]: 'build: ' + (re.search(r'error[^\n]*', r.stdout + r.stderr) or ['?'])[0]}
         h = len(batch) // 2; return {**clack_runs(clack, tmp, n + 'a', batch[:h], env), **clack_runs(clack, tmp, n + 'b', batch[h:], env)}
@@ -316,13 +326,14 @@ def clack_runs(clack, tmp, n, batch, env):
     if missing: got.update(clack_runs(clack, tmp, n + 'm', missing, env))
     return got
 def main():
-    a = argparse.ArgumentParser(); a.add_argument('clack'); a.add_argument('--full', action='store_true'); a.add_argument('--old'); a.add_argument('--keep'); a.add_argument('--jobs', type=int, default=max(2, (os.cpu_count() or 4) * 2 // 3)); a.add_argument('--only'); a.add_argument('--types', default='.'); a.add_argument('--show', type=int, default=12)
+    a = argparse.ArgumentParser(); a.add_argument('clack'); a.add_argument('--full', action='store_true'); a.add_argument('--more', type=int, default=1); a.add_argument('--old'); a.add_argument('--keep'); a.add_argument('--jobs', type=int, default=max(2, (os.cpu_count() or 4) * 2 // 3)); a.add_argument('--only'); a.add_argument('--types', default='.'); a.add_argument('--show', type=int, default=12)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that what it started ends too
     o = a.parse_args(); tmp = tempfile.mkdtemp(prefix='clack-only-one.'); env = dict(os.environ, CLACK_CACHE_DIR=f'{tmp}/cache', ASAN_OPTIONS='detect_stack_use_after_return=1' + ('' if sys.platform == 'darwin' else ':detect_leaks=0'))
     asan = f'{tmp}/cc'; open(asan, 'w').write('#!/bin/sh\nexec %s -fsanitize=address -fno-omit-frame-pointer "$@"\n' % os.environ.get('CC', 'cc')); os.chmod(asan, 0o755); env['CC'] = asan
     singles = ['D'] + [h + 'D' for h in HOLDERS]; pairs = [g + h + 'D' for g in HOLDERS for h in HOLDERS]
     singles, pairs = ([c for c in cs if re.search(o.types, c)] for cs in (singles, pairs))
-    # Quick: every holder alone, some in each other, and of all combinations one in so many, always the same.
-    def quick(key): return int(hashlib.sha256(key.encode()).hexdigest(), 16) % (36 if len(key.split('/')[0]) < 3 else 540) == 0
+    # Quick: every holder alone, some in each other, and of all combinations one in so many, always the same; --more N takes N times as many.
+    def quick(key): return int(hashlib.sha256(key.encode()).hexdigest(), 16) % (36 if len(key.split('/')[0]) < 3 else 540) < o.more
     want = (lambda k: o.only in k) if o.only else None if o.full else quick
     jobs = o.jobs; size = 400; pool = ThreadPoolExecutor(jobs); bad = 0; count = collections.Counter(); wrong, classes, notes = [], collections.defaultdict(list), collections.defaultdict(list)
     def batches():

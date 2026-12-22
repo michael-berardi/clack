@@ -1099,6 +1099,8 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         TypeExpr *on=lowered?full_type(l,first):target->full?target->full:place_type(l,target);
         bool again=eq(n,"into_iter"),refers=on && on->kind==TY_REF,view=!lowered && local_named(l,target)>=0 && frozen_root(l,target);
         if (!again || refers || view) {
+            bool through; int root=lowered?-1:place_root(l,target,&through);
+            if (!again && root>=0 && !through && l->f->locals[root].view && !is_ref(l,root)) refuse(l,target,true);  /* it would change a copy */
             Span at=e->span; Expr *of=target; memset(e,0,sizeof(*e));
             if (again && refers) {
                 of=arena_alloc(l->a,sizeof(*of)); memset(of,0,sizeof(*of));
@@ -1292,6 +1294,9 @@ static int lower_any(Lower *l,Expr *e) {
             if (x>=0 && x!=y && !l->f->locals[x].is_copy) emit(l,MIR_DROP,-1,x,-1,e);
             transfer(l,x,y,e);
         }
+        for (Expr *at=e->lhs;at && dereference(at) && !l->f->ast_item->generic_count;at=operand(at))  /* where the type checker did not know what `*` is used on */
+            if (operand(at) && eq(ty(operand(at)),"_") && outermost(operand(at)->full,"_")==REACH_OWNED && !l->d->error_count)
+                diag_add(l->d,DIAG_ERROR,"CL3008",at->span,"assignment to an immutable place","This is not a reference, so there is nothing `*` could change.");
         changes(l,e->lhs,false);
         if (root<0) root=value_base(l,x);  /* `f(h).p = ..` writes to what the call returned a reference to */
         if (root>=0 && root!=x) {
