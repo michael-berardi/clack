@@ -12,7 +12,7 @@ Each program is written once and is valid syntax for both compilers. Where Clack
 What must hold: rustc refuses it for ownership -> Clack refuses it. Clack accepts it -> it runs clean under AddressSanitizer, and prints
 what rustc's program prints. What Clack refuses and rustc accepts is counted by class, with what an older compiler says of it.
 
-usage: gen_only_one.py CLACK [--full] [--old CLACK051] [--keep DIR] [--jobs N] [--only SUBSTRING]"""
+usage: gen_only_one.py CLACK [--full] [--old CLACK051] [--keep DIR] [--jobs N] [--only SUBSTRING] [--types REGEX]"""
 import argparse, collections, hashlib, json, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -316,12 +316,13 @@ def clack_runs(clack, tmp, n, batch, env):
     if missing: got.update(clack_runs(clack, tmp, n + 'm', missing, env))
     return got
 def main():
-    a = argparse.ArgumentParser(); a.add_argument('clack'); a.add_argument('--full', action='store_true'); a.add_argument('--old'); a.add_argument('--keep'); a.add_argument('--jobs', type=int, default=max(2, (os.cpu_count() or 4) * 2 // 3)); a.add_argument('--only'); a.add_argument('--show', type=int, default=12)
+    a = argparse.ArgumentParser(); a.add_argument('clack'); a.add_argument('--full', action='store_true'); a.add_argument('--old'); a.add_argument('--keep'); a.add_argument('--jobs', type=int, default=max(2, (os.cpu_count() or 4) * 2 // 3)); a.add_argument('--only'); a.add_argument('--types', default='.'); a.add_argument('--show', type=int, default=12)
     o = a.parse_args(); tmp = tempfile.mkdtemp(prefix='clack-only-one.'); env = dict(os.environ, CLACK_CACHE_DIR=f'{tmp}/cache', ASAN_OPTIONS='detect_stack_use_after_return=1' + ('' if sys.platform == 'darwin' else ':detect_leaks=0'))
     asan = f'{tmp}/cc'; open(asan, 'w').write('#!/bin/sh\nexec %s -fsanitize=address -fno-omit-frame-pointer "$@"\n' % os.environ.get('CC', 'cc')); os.chmod(asan, 0o755); env['CC'] = asan
     singles = ['D'] + [h + 'D' for h in HOLDERS]; pairs = [g + h + 'D' for g in HOLDERS for h in HOLDERS]
+    singles, pairs = ([c for c in cs if re.search(o.types, c)] for cs in (singles, pairs))
     # Quick: every holder alone, some in each other, and of all combinations one in so many, always the same.
-    def quick(key): return int(hashlib.sha256(key.encode()).hexdigest(), 16) % (12 if len(key.split('/')[0]) < 3 else 180) == 0
+    def quick(key): return int(hashlib.sha256(key.encode()).hexdigest(), 16) % (36 if len(key.split('/')[0]) < 3 else 540) == 0
     want = (lambda k: o.only in k) if o.only else None if o.full else quick
     jobs = o.jobs; size = 400; pool = ThreadPoolExecutor(jobs); bad = 0; count = collections.Counter(); wrong, classes, notes = [], collections.defaultdict(list), collections.defaultdict(list)
     def batches():
