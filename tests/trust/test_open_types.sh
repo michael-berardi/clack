@@ -18,6 +18,58 @@ prints() {  # output, what; the program on stdin
   local got; got=$("$clack" run "$tmp/p.cl" 2>&1 | tr '\n' ' ')
   if [ "$got" = "$1 " ]; then echo "ok   $2"; else echo "FAIL $2: expected [$1], got [${got:0:300}]"; bad=1; fi
 }
+refused "type mismatch: expected &&Vec<u8>, found &Vec<u8>" "a reference where one to a reference is held" <<'E'
+fn bad(v: &Vec<u8>) -> &&Vec<u8> {
+    let r0: &Vec<u8> = v;
+    let mut a: &_;
+    if false { a = &r0; } else { a = &*v; }
+    a
+}
+fn main() { let v: Vec<u8> = vec![1, 2, 3, 4]; println!("{}", (*bad(&v))[3]); }
+E
+refused "type mismatch: expected &&Vec<u8>, found &Vec<u8>" "the same without a function" <<'E'
+fn main() { let v: Vec<u8> = vec![1, 2, 3, 4]; let r0 = &v; let mut a: &_; a = &r0; if true { a = &v; } println!("{}", (*a)[3]); }
+E
+prints "3 3 2 7" "references to references" <<'E'
+fn main() {
+    let v = vec![1, 2, 3]; let r = &v; let rr = &r; let rrr = &rr; println!("{} {} {}", r.len(), rr.len(), (**rrr)[1]);
+    let mut n = 5; let mut m = &mut n; let mm = &mut m; **mm = 7; println!("{}", n);
+}
+E
+export CLACK_T_FILE="$tmp/t.txt" CLACK_T_WORD=hello CLACK_T_DIR="$tmp/one"; printf hello > "$CLACK_T_FILE"; mkdir "$tmp/one"; : > "$tmp/one/abc"
+prints "5 5 5 5 Ok(hello) 5 7 84 abc 104 true 5 8 15 9 unset dflt" "what the library gives as the plain value is that, also from a variable, a block, a branch, a list or a tuple" <<'E'
+fn main() {
+    let s = std::env::var("CLACK_T_WORD"); println!("{}", s.len());
+    let t = { std::env::var("CLACK_T_WORD") }; println!("{}", t.len());
+    let u = if t.len() > 0 { std::env::var("CLACK_T_WORD") } else { std::env::var("HOME") }; println!("{}", u.len());
+    let f = std::env::var("CLACK_T_FILE"); println!("{}", { std::fs::read_to_string(f) }.len());
+    let r = std::fs::read_to_string(f); println!("{}", r); println!("{}", r.len());
+    let j = std::json::parse("{\"a\":7}"); println!("{}", j.get("a").as_i64());
+    let n = "42".parse_i64(); println!("{}", twice(n));
+    let d = std::fs::read_dir(std::env::var("CLACK_T_DIR")); for x in d { println!("{}", x); }
+    let b = std::fs::read_bytes(f); println!("{}", b[0]);
+    let k = s; println!("{}", k.contains("ell"));
+    let p = (std::env::var("CLACK_T_WORD"), "7".parse_i64()); println!("{} {}", p.0.len(), p.1 + 1);
+    let v = vec!["7".parse_i64(), "8".parse_i64()]; println!("{}", v[0] + v[1]);
+    let w = vec![1, "9".parse_i64()]; println!("{}", w[1]);
+    let e = std::env::var("CLACK_T_NOT_SET"); if e.is_none() { println!("unset"); } println!("{}", e.unwrap_or("dflt".to_string()));
+}
+fn twice(n: i64) -> i64 { n * 2 }
+E
+refused "this is an Option<String>, not the value in it" "a program's own option from a branch" <<'E'
+fn pick() -> Option<String> { Some("abc".to_string()) }
+fn main() { let s = if true { pick() } else { None }; println!("{}", s.len()); }
+E
+refused "this is an Option<String>, not the value in it" "one that a function made of a library value" <<'E'
+fn pick() -> Option<String> { let s = std::env::var("HOME"); s }
+fn main() { let s = pick(); println!("{}", s.len()); }
+E
+refused "this is an Option<String>, not the value in it" "one that a let says is an option" <<'E'
+fn main() { let o: Option<String> = std::env::var("HOME"); println!("{}", o.len()); }
+E
+refused "this is an Option<String>, not the value in it" "what a map gives" <<'E'
+fn main() { let mut m: Map<String, String> = Map::new(); m.insert("a", "xyz"); println!("{}", m.get("a").len()); }
+E
 prints "0 yy 2 0 0 0 q 1.5 a,a,x,yy u yy deep 0" "a list or map that starts empty and is typed by its use" <<'E'
 struct S { names: Vec<String>, m: Map<String,f64> }
 fn count(v: Vec<String>) -> usize { v.len() }

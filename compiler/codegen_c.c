@@ -688,17 +688,23 @@ static Value tmp(CG *g,Text t,Text init) {
     v.movable=managed(g,t);
     return v;
 }
-static Value copy(CG *g,Value x) { return empty(x.type)?unit():tmp(g,x.type,duplicate(g,x.type,x.code)); }
+static Value copy(CG *g,Value x) {
+    if (empty(x.type)) return unit();
+    Value v=tmp(g,x.type,duplicate(g,x.type,x.code)); v.given=x.given;
+    return v;
+}
 /* Detach a value for a new owner. Clone lvalues before destroying the old
  * destination, including on self-assignment and assignments from a field. */
 static Value transfer(CG *g,Value x) {
     if (!managed(g,x.type)) return x;
-    Value v=local(g,x.type,x.movable?x.code:duplicate(g,x.type,x.code));
+    Value v=local(g,x.type,x.movable?x.code:duplicate(g,x.type,x.code)); v.given=x.given;
     if (x.movable) zero(g,x);
     return v;
 }
 static Value deref(CG *g,Value x) {
+    bool given=x.given;
     while (x.type && *x.type=='&') x=val(x.type+1,fmt(g,"(*(%s))",x.code));
+    x.given=given;
     return x;
 }
 static Value unwrapped(CG *g,Value x,Expr *e,bool err) {
@@ -761,16 +767,13 @@ static bool narrower(Text to,Text from) {
 }
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
+    if (x.given && open_itself(t)) x=unwrapped(g,x,e,false);  /* the type checker took it for the plain value */
     settle(g,t,x.type);
     if (t[0]=='&') {
         if (*x.type=='&') {  /* `&&T` is a pointer to a pointer: match the depth, never pass one for the other */
             size_t have=strspn(x.type,"&"),need=strspn(t,"&");
-            if (!refers_to(g,canon(g,t+need),canon(g,x.type+have))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
+            if (have<need || !refers_to(g,canon(g,t+need),canon(g,x.type+have))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
             for (;have>need;have--) x=val(x.type+1,fmt(g,"(*(%s))",x.code));
-            for (;have<need;have++) {  /* a named reference is lent in place, so the callee can point it elsewhere */
-                if (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && !(e->kind==EXPR_UNARY && e->op==TOK_STAR))) x=copy(g,x);
-                x=val(fmt(g,"&%s",x.type),fmt(g,"&(%s)",x.code)); e=NULL;
-            }
             return x;
         }
         if (!refers_to(g,canon(g,t+strspn(t,"&")),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
@@ -807,14 +810,20 @@ static Value argument(CG *g,Expr *e,Text t) {
 }
 /* A part of a vector, array or tuple whose type is not written: a reference stays one. Taking what it refers to would leave
  * the program changing a copy. Only a string behind a `&` is held as a string, which `join` and the like expect. */
+static Value plain_part(CG *g,Expr *e,Text t) {  /* a value the library gives goes in as the plain one, as into a field or by `push` */
+    Value x=argument(g,e,t);
+    if (!x.given || known(t)) return x;
+    x=unwrapped(g,x,e,false);
+    return x.movable?x:copy(g,x);
+}
 static Value part(CG *g,Expr *e,Text t) {
-    if (known(t) || !e) return argument(g,e,t);
+    if (known(t) || !e) return plain_part(g,e,t);
     Text said=e->resolved_type;
     bool amp=e->kind==EXPR_UNARY && e->op==TOK_AMP,ref=amp || (said && *said=='&');
     bool shared=amp?!e->is_mut_ref:said && *said=='&' && strncmp(said,"&mut ",5);
     if (e->kind==EXPR_IDENT) { Text held=lookup(g->vars,path(g,e)).type; ref=held && *held=='&'; }
     else if (e->full) { ref=e->full->kind==TY_REF; shared=ref && !e->full->is_mut; }  /* the type checker may not have known */
-    if (!ref || (shared && (eq(said,"&String") || eq(said,"&str")))) return argument(g,e,t);
+    if (!ref || (shared && (eq(said,"&String") || eq(said,"&str")))) return plain_part(g,e,t);
     Value x=eval(g,e,"&_");
     if (shared && eq(x.type,"&String")) x=deref(g,x);
     return x.movable?x:copy(g,x);
@@ -1232,6 +1241,7 @@ static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
         /* Runtime inputs are borrowed for the duration of the call. The
          * last input needs no snapshot against subsequent argument effects. */
         Value a=i+1==e->arg_count?deref(g,eval(g,e->args[i],want)):argument(g,e->args[i],want);
+        if (a.given) a=unwrapped(g,a,e->args[i],false);
         args=join_arg(g,args,a.code);
         if (!i) x=a;
         if (i==1) y=a;
@@ -1963,7 +1973,9 @@ static void let_var(CG *g,Text name,Value a) {
     Text n=fmt(g,"v_%s_%d",ident(g,name),++g->serial);
     line(g,"%s %s = %s;",ctype(g,a.type),n,transfer(g,a).code);
     line(g,"(void)%s;",n);
-    bind(g,name,track(g,val(a.type,n)));
+    bool given=a.given;
+    a=track(g,val(a.type,n)); a.given=given;
+    bind(g,name,a);
 }
 /* A name for a part of what is matched. */
 static void let_part(CG *g,Text name,Value a) {
@@ -2068,6 +2080,7 @@ static Value block(CG *g,Expr *e,Text expected) {
             Text t=st->let_type?opened(g,type(g,st->let_type),st->let_type,false):NULL;
             if (!known(t)) t=container_hint(g,e,i,st);
             Value rhs=st->let_init?eval(g,st->let_init,t):tmp(g,prefer(t,"i64"),NULL);
+            if (st->let_type) rhs.given=false;  /* the program calls it an option itself */
             if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD) pattern(g,st->let_pat,rhs,true);
             else let_var(g,st->let_pat?st->let_pat->name:NULL,rhs);
         } else if (st->kind==STMT_PROVE) assertion(g,st->expr,MIR_PROVE,"prove!");
@@ -2084,8 +2097,9 @@ static Value block(CG *g,Expr *e,Text expected) {
          * its backing storage. Only the tail escapes this lexical block. */
         if (empty(expected)) { discard(g,tail); tail=unit(); }
         if (!empty(tail.type)) {
+            bool given=tail.given;
             tail=managed(g,tail.type)?transfer(g,tail):local(g,tail.type,tail.code);
-            tail.movable=managed(g,tail.type);
+            tail.movable=managed(g,tail.type); tail.given=given;
         }
         leave(g,mark);
         track(g,tail);
@@ -2110,7 +2124,7 @@ static Value branch(CG *g,Expr *e,Text want) {
     Value out=unit(),matched=unit();
     Expr *cond=e->cond?e->cond:operand(e);
     Value x=match?eval(g,cond,NULL):argument(g,cond,"bool");
-    bool lent=false,was=g->lent;
+    bool lent=false,was=g->lent,stands=false;
     if (match) {
         lent=lent_mut(cond,x);
         if (lent) x=pointed(g,x);
@@ -2146,6 +2160,7 @@ static Value branch(CG *g,Expr *e,Text want) {
                 g->out=prev; int depth=g->indent;
                 g->indent-=1+(match && arm->guard?1:0);
                 out=local(g,a.type,NULL); want=a.type;
+                stands=a.given && !option(hint(g,e)) && !result(hint(g,e));  /* the arms are of one type */
                 g->indent=depth; g->out=&body;
             }
             line(g,"%s = %s;",out.code,transfer(g,a).code);
@@ -2161,7 +2176,8 @@ static Value branch(CG *g,Expr *e,Text want) {
     sb_free(&body);
     if (match) line(g,"if (!%s) clack_panic(\"non-exhaustive match\", %s);",matched.code,loc(g,e));
     out.movable=managed(g,out.type);
-    return track(g,out);
+    out=track(g,out); out.given=stands;
+    return out;
 }
 static Value loop(CG *g,Expr *e) {
     Binding *scope=g->vars;
@@ -2277,7 +2293,13 @@ static Value unary(CG *g,Expr *e,Text want) {
     Value a=expr(g,sub,e->op==TOK_AMP?NULL:want);
     if (e->op==TOK_AMP) {
         if (string(a.type) && !e->is_mut_ref && !(want && *want=='&')) return a;
-        return adapt(g,a,fmt(g,"&%s",a.type),sub);
+        bool given=a.given;
+        if (a.type && *a.type=='&') {  /* a named reference is lent in place, so the callee can point it elsewhere */
+            if (!sub || (sub->kind!=EXPR_IDENT && sub->kind!=EXPR_FIELD && sub->kind!=EXPR_INDEX && !(sub->kind==EXPR_UNARY && sub->op==TOK_STAR))) a=copy(g,a);
+            a=val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",a.code));
+        } else a=adapt(g,a,fmt(g,"&%s",a.type),sub);
+        a.given=given;
+        return a;
     }
     if (e->op==TOK_STAR) return a.type && *a.type=='&'?val(a.type+1,fmt(g,"(*(%s))",a.code)):a;  /* one level: `*q` of a `&mut &mut T` is the `&mut T` */
     if (e->op==TOK_MINUS) {
