@@ -157,13 +157,14 @@ Clack separates what is verified from what is trusted (see [`docs/ARCHITECTURE.m
 - **`contract-verified`**: All `checked` guarantees **plus** all MIR contract and safety obligations statically discharged (`unproved == 0`, `runtime_checked == 0`, complete analysis, zero unproved panics in `#[total]`/`#[never_panics]`).
 - **`end-to-end-verified`**: Reserved for AnTT-checked proofs + verified machine-code refinement (not claimed by the portable C11 backend).
 
-### Current Scope & Known Limits (v0.5.1)
+### Current Scope & Known Limits (v0.5.2)
 
 - The portable backend lowers MIR to zero-UB C11 and invokes the host C compiler (`clang`/`gcc`/`cl.exe`) and system linker.
 - The built-in MIR contract prover handles linear/interval/affine arithmetic, bounded counting-loop induction, branch refinement, and per-block loop widening; nonlinear arithmetic and arbitrary termination measures remain `unproved` (never falsely `proved`).
-- The borrow checker sees a struct as one thing: two of its fields cannot be lent at the same time when one of them is `&mut`. Lend them one after another, or split the struct.
+- The borrow checker tells the fields of a struct apart, but not the fields of a struct inside it: `&mut p.a.x` and `&mut p.a.y` cannot be lent at the same time. Lend them one after another.
 - Your own functions and types cannot have type parameters yet (`fn id<T>`), and `use` cannot rename a type (`use a::S as T`). Both are refused with an error.
-- Writing through a reference whose type the checker cannot see (`let (a, b) = (&mut x, &mut y); *a = 1;`, or `for x in v { *x += 1; }` over a `Vec<&mut i64>`) is refused with `CL3008`. Write the type (`let r: &mut i64 = x;`) or use a method or function.
+- A match or a loop over a `&` gives copies, so a reference to what it binds cannot be kept (`for x in &v { r = x; }`). Index the original (`&v[i]`).
+- A number that is too large for the elements of a list is cut off without a word when the list's type is all that says so (`let v: Vec<u8> = vec![300];`, `v[0] = 300;`, `v.push(300);`).
 - `--emit-antt` exports AnTT specification/proof skeletons for external verification rather than invoking AnTT in-process.
 - Canonical JSON serialization sorts object keys lexicographically and formats finite IEEE 754 doubles canonically; 64-bit integers outside IEEE 754 safe-integer precision (`> 2^53 - 1`) are preserved as exact integers.
 
