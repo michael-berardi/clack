@@ -1027,6 +1027,17 @@ static Value assign(CG *g,Expr *e) {
     Value a=expr(g,e->lhs,NULL);
     if (op!=TOK_EQ) a=deref(g,a);
     if (empty(a.type)) return unit();
+    if (a.given && op==TOK_EQ) {  /* a variable with what the library gave takes another such value, or the plain one */
+        Text t=arg(g,a.type,0);
+        Value b=expr(g,e->rhs,a.type);
+        if (!b.given || !eq(b.type,a.type)) {
+            b=transfer(g,adapt(g,b,t,e->rhs));
+            b=val(a.type,fmt(g,"((%s){.%s = true, .%s = %s})",ctype(g,a.type),option(a.type)?"is_some":"is_ok",option(a.type)?"val":"ok",b.code));
+        } else b=transfer(g,b);
+        drop(g,a);
+        line(g,"%s = %s;",a.code,b.code);
+        return unit();
+    }
     Value b=eval(g,e->rhs,a.type);
     if (op!=TOK_EQ) b=binary(g,e,op,a,b,false);
     b=transfer(g,b);

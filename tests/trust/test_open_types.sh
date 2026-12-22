@@ -60,6 +60,20 @@ refused "this is an Option<String>, not the value in it" "a program's own option
 fn pick() -> Option<String> { Some("abc".to_string()) }
 fn main() { let s = if true { pick() } else { None }; println!("{}", s.len()); }
 E
+refused "type mismatch: expected String, found Option<String>" "a program's own option put into a variable with a library value" <<'E'
+fn pick() -> Option<String> { Some("own".to_string()) }
+fn main() { let mut s = std::env::var("HOME"); s = pick(); println!("{}", s.len()); }
+E
+prints "5 3 5 true 4 abc" "a variable with a library value takes another one, or a plain one" <<'E'
+fn main() {
+    let mut s = std::env::var("CLACK_T_WORD"); println!("{}", s.len());
+    s = "abc".to_string(); println!("{}", s.len());
+    s = std::env::var("CLACK_T_WORD"); println!("{}", s.len());
+    s = std::env::var("CLACK_T_NOT_SET"); println!("{}", s.is_none());
+    let mut n = "42".parse_i64(); n = 4; let q: i64 = n; println!("{}", q);
+    let mut r = std::fs::read_to_string(std::env::var("CLACK_T_FILE")); for i in 0..3 { r = "abc".to_string(); } println!("{}", r.unwrap());
+}
+E
 refused "this is an Option<String>, not the value in it" "one that a function made of a library value" <<'E'
 fn pick() -> Option<String> { let s = std::env::var("HOME"); s }
 fn main() { let s = pick(); println!("{}", s.len()); }
