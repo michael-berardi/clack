@@ -61,6 +61,7 @@ typedef struct {
     bool header, needs_rt, failed, has_return;
     Open *open;
     bool learnt;
+    bool cast;  /* `as` cuts off, everything else keeps a number whole */
     bool lent;  /* the pattern at hand is matched against something lent with `&mut`: its names are references into that */
 } CG;
 
@@ -743,6 +744,11 @@ static void settle(CG *g,Text want,Text got) {
     if (a!=b || strncmp(want,got,a)) return;
     for (int i=0;arg(g,want,i) && arg(g,got,i);i++) settle(g,arg(g,want,i),arg(g,got,i));
 }
+static int width(Text t) { int n=(int)strtol(t+1,NULL,10); return eq(t,"char")?32:n?n:64; }
+static bool narrower(Text to,Text from) {
+    if (open_itself(to) || open_itself(from) || !(integer(to) || floating(to)) || !(integer(from) || floating(from))) return false;
+    return floating(from)?!floating(to) || width(from)>width(to):!floating(to) && width(from)>width(to);
+}
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
     settle(g,t,x.type);
@@ -770,6 +776,8 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
     }
     if (eq(t,x.type)) return x;
     if ((integer(t) || floating(t) || eq(t,"bool")) && (integer(x.type) || floating(x.type) || eq(x.type,"bool"))) {
+        /* The stages before refuse this where they know both types. Here both always are known: nothing is cut off without a cast. */
+        if (!g->cast && narrower(t,x.type)) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
         if (floating(x.type) && integer(t)) {
             x=copy(g,x);
             int bits=(int)strtol(t+1,NULL,10);
@@ -953,7 +961,7 @@ static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
         Text check=u?fmt(g,"%s <= UINT%d_MAX",r.code,bits):fmt(g,"%s >= INT%d_MIN && %s <= INT%d_MAX",r.code,bits,r.code,bits);
         line(g,"clack_assert_cond(%s, \"integer overflow in %s %s\", %s);",check,t,name,where);
     }
-    return adapt(g,r,t,e);
+    return eq(t,r.type)?r:val(t,fmt(g,"((%s)(%s))",ct,r.code));  /* that it fits was checked just now */
 }
 static bool has_index_in_place(Expr *e) {
     while (e) {
@@ -965,6 +973,15 @@ static bool has_index_in_place(Expr *e) {
     return false;
 }
 static Value index_expr(CG *g,Expr *e,Expr *store_rhs,TokenKind store_op);
+/* The type of an expression that is generated later: worked out here, and the code thrown away. */
+static Text type_of(CG *g,Expr *e) {
+    StrBuf unused={0},*out=g->out; Drop *drops=g->drops; DiagList *diags=g->diags; bool failed=g->failed;
+    g->out=&unused; g->diags=NULL;
+    Text t=expr(g,e,NULL).type;
+    g->out=out; g->drops=drops; g->diags=diags; g->failed=failed;
+    sb_free(&unused);
+    return t;
+}
 static Value assign(CG *g,Expr *e) {
     TokenKind op=TOK_EQ;
     switch (e->op) {
@@ -980,7 +997,8 @@ static Value assign(CG *g,Expr *e) {
     if (e->lhs->kind==EXPR_INDEX && !has_index_in_place(e->lhs->lhs))
         return index_expr(g,e->lhs,e->rhs,op);
     if (has_index_in_place(e->lhs)) {
-        Value rhs_pre=argument(g,e->rhs,NULL);
+        Text into=type_of(g,e->lhs);  /* a number is written as what it goes into */
+        Value rhs_pre=argument(g,e->rhs,integer(into) || floating(into)?into:NULL);
         Value a=expr(g,e->lhs,NULL);
         if (empty(a.type)) return unit();
         Value b=adapt(g,rhs_pre,a.type,e);
@@ -2200,11 +2218,10 @@ static void do_return(CG *g,Value x) {
 /* Whether a number of type `from` is always one of type `to`; true for anything else, which is compared elsewhere. */
 static bool holds_all(Text to,Text from) {
     if (eq(to,from) || !(integer(to) || floating(to)) || !(integer(from) || floating(from))) return true;
-    int a=(int)strtol(to+1,NULL,10),b=(int)strtol(from+1,NULL,10);
-    if (!a) a=eq(to,"char")?0:64;
-    if (!b) b=eq(from,"char")?32:64;
+    if (eq(to,"char")) return false;
+    int a=width(to),b=width(from);
     if (floating(to)) return floating(from)?a>=b:b<(a==64?53:24);
-    return !floating(from) && a && (uns(from)?a>b || (uns(to) && a==b):!uns(to) && a>=b);
+    return !floating(from) && (uns(from)?a>b || (uns(to) && a==b):!uns(to) && a>=b);
 }
 static Value try_expr(CG *g,Expr *e) {
     /* Tell out-parameter adapters not to extract a bare success value: a
@@ -2313,7 +2330,11 @@ static Value expr(CG *g,Expr *e,Text want) {
         return binary(g,e,e->op,a,b,false);
     }
     case EXPR_ASSIGN:return assign(g,e);
-    case EXPR_CAST:return adapt(g,expr(g,operand(e),NULL),type(g,e->cast_type),operand(e));
+    case EXPR_CAST: {
+        Value x=expr(g,operand(e),NULL);
+        g->cast=true; x=adapt(g,x,type(g,e->cast_type),operand(e)); g->cast=false;
+        return x;
+    }
     case EXPR_FIELD:return field_expr(g,e);
     case EXPR_INDEX:return index_expr(g,e,NULL,TOK_EQ);
     case EXPR_ARRAY_LIT:case EXPR_ARRAY_REPEAT:return vector_literal(g,e,want);

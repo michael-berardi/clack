@@ -132,4 +132,7 @@ refused "the type of a parameter cannot be left open" "a parameter" <<'E'
 fn f(v: Vec) -> usize { v.len() }
 fn main() { println!("{}", f(vec![1u8])); }
 E
+if command -v rustc >/dev/null && command -v python3 >/dev/null; then  # generated programs, compared with rustc
+  TMPDIR="$tmp" python3 "$root/tests/trust/gen_open_types.py" "$clack" 1 40 4 || bad=1
+fi
 [ $bad = 0 ] && echo "PASS open types" || exit 1
