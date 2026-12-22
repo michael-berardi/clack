@@ -625,20 +625,39 @@ static int number_width(const char *t) {
 static bool literal_value(Expr *e,int64_t *n) {
     int64_t a,b;
     if (!e) return false;
-    if (e->kind==EXPR_INT) { *n=e->int_val; return true; }
+    if (e->kind==EXPR_INT) { *n=e->int_val; return *n>=0; }
     if (e->kind==EXPR_UNARY && e->op==TOK_MINUS) {
-        if (!literal_value(operand(e),&a)) return false;
-        if (a==INT64_MIN && operand(e)->kind==EXPR_INT) { *n=a; return true; }  /* `-9223372036854775808` */
-        return !__builtin_sub_overflow((int64_t)0,a,n);
+        if (operand(e) && operand(e)->kind==EXPR_INT && operand(e)->int_val==INT64_MIN) { *n=INT64_MIN; return true; }  /* `-9223372036854775808` */
+        return literal_value(operand(e),&a) && !__builtin_sub_overflow((int64_t)0,a,n);
     }
     if (e->kind!=EXPR_BINARY || !literal_value(e->lhs,&a) || !literal_value(e->rhs,&b)) return false;
     return e->op==TOK_PLUS?!__builtin_add_overflow(a,b,n):e->op==TOK_MINUS?!__builtin_sub_overflow(a,b,n):e->op==TOK_STAR && !__builtin_mul_overflow(a,b,n);
+}
+/* Whether a literal past the middle of u64 is in this sum. It is held as a negative number, and too large for any type but u64. */
+static bool past_middle(Expr *e) {
+    if (!e) return false;
+    if (e->kind==EXPR_INT) return e->int_val<0;
+    if (e->kind==EXPR_UNARY && e->op==TOK_MINUS) return past_middle(operand(e)) && !(operand(e)->kind==EXPR_INT && operand(e)->int_val==INT64_MIN);
+    return e->kind==EXPR_BINARY && (past_middle(e->lhs) || (e->op!=TOK_SHL && e->op!=TOK_SHR && past_middle(e->rhs)));
+}
+/* A whole number that a float of this width holds exactly. */
+static bool held_exactly(int64_t n,int room) {
+    if (n>INT64_MAX/2 || n<INT64_MIN/2) return false;
+    return room==32?(int64_t)(float)n==n:(int64_t)(double)n==n;
 }
 /* A number that goes into a list, a map, an option or a variant keeps its value. The type checker does not know what these hold; code
  * generation would cut off what does not fit, without a word. Types of one width are left as they are. */
 static void keeps_value(Lower *l,TypeExpr *want,Expr *e) {
     int room=want && want->kind==TY_NAMED?number_width(want->name):0; int64_t n;
     if (!room || !e || l->d->error_count) return;
+    bool block=(e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && e->tail_expr;
+    if (block || e->kind==EXPR_MATCH || (e->kind==EXPR_IF && e->then_branch && e->else_branch)) {  /* every way through it gives a value */
+        if (block) keeps_value(l,want,e->tail_expr);
+        else if (e->kind==EXPR_IF) { keeps_value(l,want,e->then_branch); keeps_value(l,want,e->else_branch); }
+        else for (int i=0;i<e->arm_count;i++) keeps_value(l,want,e->arms[i].body);
+        if (number_width(ty(e))) e->resolved_type=want->name;
+        return;
+    }
     char *got=ty(e);
     if (untold(got) && e->full && e->full->kind==TY_NAMED && e->full->name) got=e->full->name;
     int have=number_width(got); bool whole=*want->name!='f',real=*got=='f';
@@ -647,11 +666,11 @@ static void keeps_value(Lower *l,TypeExpr *want,Expr *e) {
         TypeExpr own=*want; own.name=arena_strndup(l->a,e->num_suffix,strlen(e->num_suffix)); Expr plain=*e; plain.num_suffix=NULL; keeps_value(l,&own,&plain);
         if (l->d->error_count) return;
     }
+    if (!real && past_middle(e)) {
+        if (*want->name!='u' || room<64) diag_add(l->d,DIAG_ERROR,"CL3003",e->span,"integer literal outside target type range",want->name);
+        return;
+    }
     if (whole && literal_value(e,&n)) {
-        if (n<0 && e->kind==EXPR_INT) {  /* past the middle of u64: held as it is, and too large for anything else */
-            if (*want->name!='u' || room<64) diag_add(l->d,DIAG_ERROR,"CL3003",e->span,"integer literal outside target type range",want->name);
-            return;
-        }
         Expr plain=*e; plain.kind=EXPR_INT; plain.num_suffix=NULL; plain.int_val=n;
         Expr at=plain;
         if (n<0 && e->kind!=EXPR_INT) { if (n!=INT64_MIN) plain.int_val=-n; at.kind=EXPR_UNARY; at.op=TOK_MINUS; at.lhs=NULL; at.rhs=&plain; }
@@ -660,9 +679,10 @@ static void keeps_value(Lower *l,TypeExpr *want,Expr *e) {
         return;
     }
     if (e->kind==EXPR_BINARY && have>room && !real && whole) { keeps_value(l,want,e->lhs); if (e->op!=TOK_SHL && e->op!=TOK_SHR) keeps_value(l,want,e->rhs); return; }
-    bool below=whole && *want->name=='u' && *got=='i' && have<room;  /* a negative number has no place in any unsigned type */
-    bool rounded=!whole && !real && have>(room==32?16:32) && !literal_value(e,&n);  /* f32 holds whole numbers up to 2^24, f64 up to 2^53 */
-    if (whole?real || have>room || below:real?have>room:rounded) clack_check_type(l->a,l->d,e,want->name,got);
+    /* A negative number has no place in an unsigned type, and the upper half of an unsigned one none in a signed type as wide. */
+    bool sign=whole && !real && *want->name!=*got && (have==room?room!=64:have<room && *want->name=='u');
+    bool rounded=!whole && !real && have>(room==32?16:32) && !(literal_value(e,&n) && held_exactly(n,room));  /* f32 holds whole numbers up to 2^24, f64 up to 2^53 */
+    if (whole?real || have>room || sign:real?have>room:rounded) clack_check_type(l->a,l->d,e,want->name,got);
 }
 /* The value of an expression that goes somewhere: to a name, an argument, a receiver taken by value, a result, a part of something. */
 static int lower_value(Lower *l,Expr *e,TypeExpr *want) {
@@ -1190,10 +1210,12 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         if (eq(on,"Json")) write_receiver=false;
     }
     if (own) write_receiver=false;
+    bool any_borrows=false;
     for (int i=0;method && i<l->s->fn_count;i++) {  /* where the type is not known, whatever any of them may do */
         Item *f=l->s->all_fns[i];
-        if (may_call(l,said(l,target),n,f) && f->param_count && f->params[0].is_self) {
+        if ((own?f==own:may_call(l,said(l,target),n,f)) && f->param_count && f->params[0].is_self) {
             borrow_receiver&=f->params[0].self_ref;
+            any_borrows|=f->params[0].self_ref;
             write_receiver|=f->params[0].self_ref && f->params[0].self_mut;
         }
     }
@@ -1208,7 +1230,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         if (method && !i) {
             int x=lowered?first:lower(l,arg);
             if (!open_block(l)) return -1;
-            if (x>=0 && borrow_receiver && (own || library || maybe) && !(library && consumes(n)) && !l->f->ast_item->generic_count && place_root(l,arg,&through)<0 && !is_ref(l,x) && *ty(arg)!='&') {
+            if (x>=0 && (borrow_receiver || any_borrows) && (own || library || maybe) && !(library && consumes(n)) && !l->f->ast_item->generic_count && place_root(l,arg,&through)<0 && !is_ref(l,x) && *ty(arg)!='&') {
                 /* `f().m()` is `(&f()).m()`: what `m` returns, or puts into another argument, may refer to it */
                 Expr *ref=arena_alloc(l->a,sizeof(*ref)); memset(ref,0,sizeof(*ref));
                 ref->kind=EXPR_UNARY; ref->op=TOK_AMP; ref->is_mut_ref=write_receiver; ref->rhs=arg; ref->span=arg->span; ref->resolved_type=write_receiver?"&mut _":"&_";
@@ -1360,20 +1382,45 @@ static bool no_field(Lower *l,TypeExpr *t,const char *field) {
 }
 /* Whether this names a type of the program or of the library, not a parameter or something unknown. */
 static bool names_type(Lower *l,TypeExpr *t) {
-    static const char *const made[]={"i8","i16","i32","i64","i128","isize","u8","u16","u32","u64","u128","usize","f32","f64","bool","char","String","Vec","Map","Option","Result",NULL};
+    static const char *const made[]={"i8","i16","i32","i64","i128","isize","u8","u16","u32","u64","u128","usize","f32","f64","bool","char","String","str","Vec","Map","Option","Result",NULL};
     if (!t || t->kind!=TY_NAMED || !t->name) return false;
     for (int i=0;made[i];i++) if (eq(t->name,made[i])) return true;
     for (int i=0;i<l->s->struct_count;i++) if (eq(l->s->all_structs[i]->name,t->name)) return true;
     for (int i=0;i<l->s->enum_count;i++) if (eq(l->s->all_enums[i]->name,t->name)) return true;
     return false;
 }
+/* Whether one type is surely not the other. Of two numbers only `numbers` says so: a literal is as wide as is wanted. */
+static bool apart(Lower *l,TypeExpr *a,TypeExpr *b,bool numbers) {
+    a=behind_refs(a); b=behind_refs(b);
+    if (!a || !b || a->kind==TY_INFER || b->kind==TY_INFER) return false;
+    bool named=a->kind==TY_NAMED,also=b->kind==TY_NAMED,list=a->kind==TY_ARRAY || a->kind==TY_SLICE,lists=b->kind==TY_ARRAY || b->kind==TY_SLICE;
+    if ((named && !names_type(l,a)) || (also && !names_type(l,b))) return false;
+    if (list && lists) return apart(l,a->inner,b->inner,numbers);
+    if (named && also && (eq(a->name,"str") || eq(a->name,"String")) && (eq(b->name,"str") || eq(b->name,"String"))) return false;
+    if (named && also && !eq(a->name,b->name)) return number_width(a->name) && number_width(b->name)?numbers:true;
+    if (a->kind!=b->kind) return (named || also) && !(named?a:b)->arg_count?true:a->kind==TY_TUPLE || b->kind==TY_TUPLE;
+    if (a->kind==TY_TUPLE && a->arg_count!=b->arg_count) return true;
+    for (int i=0;i<a->arg_count && i<b->arg_count;i++) if (apart(l,a->args[i],b->args[i],numbers)) return true;
+    return false;
+}
+/* A type as it is written, for a message. */
+static char *written(Lower *l,TypeExpr *t) {
+    if (!t || !t->arg_count) return typename_of(l,t);
+    StrBuf b={0}; bool tuple=t->kind==TY_TUPLE;
+    sb_push_str(&b,tuple?"(":t->name); if (!tuple) sb_push_char(&b,'<');
+    for (int i=0;i<t->arg_count;i++) { if (i) sb_push_str(&b,", "); sb_push_str(&b,written(l,t->args[i])); }
+    sb_push_char(&b,tuple?')':'>');
+    char *r=arena_strndup(l->a,b.data,b.len); sb_free(&b); return r;
+}
 /* What is assigned through a reference whose type only became known here is of that type. */
 static void assigned(Lower *l,TypeExpr *want,Expr *e) {
     TypeExpr *is=e?e->full:NULL;
     if (e && (!is || is->kind==TY_INFER)) is=spelled(l,ty(e));
-    if (!l->d->error_count && names_type(l,want) && !number_width(want->name) && names_type(l,is) && !eq(is->name,want->name)) {
-        size_t n=strlen(want->name)+strlen(is->name)+40; char *msg=arena_alloc(l->a,n);
-        snprintf(msg,n,"type mismatch: expected %s, found %s",want->name,is->name);
+    bool named=e && (e->kind==EXPR_IDENT || e->kind==EXPR_FIELD || e->kind==EXPR_PATH);
+    if (!l->d->error_count && !(want && want->kind==TY_REF) && !(number_width(want?want->name:NULL) && number_width(is?is->name:NULL)) && apart(l,want,is,named)) {
+        char *wanted=written(l,want),*found=written(l,is);
+        size_t n=strlen(wanted)+strlen(found)+40; char *msg=arena_alloc(l->a,n);
+        snprintf(msg,n,"type mismatch: expected %s, found %s",wanted,found);
         diag_add(l->d,DIAG_ERROR,"CL3003",e->span,msg,NULL);
         return;
     }

@@ -682,6 +682,8 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
         }
         return val(t,fmt(g,"((%s)(%s))",ctype(g,t),x.code));
     }
+    /* A list, map or option looks the same in C whatever it holds, so what it holds is checked here. */
+    if (!refers_to(canon(g,t),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
     return x;
 }
 static Value eval(CG *g,Expr *e,Text t) { return adapt(g,expr(g,e,t),t,e); }

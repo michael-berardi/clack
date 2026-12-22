@@ -174,4 +174,29 @@ fn mk() -> Option<Vec<String>> { Some(vec![String::from("a"), String::from("b")]
 fn keep(m: &Map<String, Vec<i64>>) -> i64 { let mut t = 0; for k in m.keys().iter() { t += m.get(k).unwrap().len() as i64; } t }
 fn main() { let j = mk().unwrap().join("-"); let mut m: Map<String, Vec<i64>> = Map::new(); m.insert("k", vec![1, 2, 3]); let t = String::from("  hello ").trim().to_lowercase(); let mut v: Vec<String> = vec![]; v.push(String::from(" abcd ").trim()); println!("{} {} {} {}", j, keep(&m), t, v[0].len()); }
 E
+refused CL4005 "a method that borrows, beside one of that name that consumes" <<'E'
+struct A { x: i64 } struct B { x: i64 }
+impl A { fn store(&self, dst: &mut Vec<&i64>) { dst.push(&self.x); } }
+impl B { fn store(self, dst: &mut Vec<i64>) { dst.push(self.x); } }
+fn make() -> A { A { x: 42 } }
+fn fill(dst: &mut Vec<&i64>) { make().store(dst); }
+fn main() { let mut dst: Vec<&i64> = vec![]; fill(&mut dst); println!("{}", *dst[0]); }
+E
+refused CL4005 "a reference returned out of a nameless value, beside a method that consumes" <<'E'
+struct A { x: i64 } struct B { x: i64 }
+impl A { fn get(&self) -> &i64 { &self.x } }
+impl B { fn get(self) -> i64 { self.x } }
+fn make() -> A { A { x: 42 } }
+fn leak() -> &i64 { make().get() }
+fn main() { println!("{}", *leak()); }
+E
+prints "42 43 8 10 42 43 7" "methods of one name, borrowing in one type and consuming in another" <<'E'
+struct A { x: i64 } struct B { x: i64 }
+impl A { fn get(&self) -> i64 { self.x } fn add(&mut self, n: i64) { self.x += n; } fn eat(&self) -> i64 { self.x } }
+impl B { fn get(self) -> i64 { self.x + 1 } fn add(self, n: i64) -> i64 { self.x + n } fn eat(self) -> i64 { self.x } }
+fn make() -> A { A { x: 42 } }
+fn mb() -> B { B { x: 7 } }
+fn main() { let mut a = make(); a.add(1); let b = mb(); let o = Some(make()); let l = vec![mb()]; let mut n = 0; for q in l { n += q.eat(); }
+  println!("{} {} {} {} {} {} {}", make().get(), a.get(), mb().get(), b.add(3), o.unwrap().eat(), a.eat(), n); }
+E
 exit $bad
