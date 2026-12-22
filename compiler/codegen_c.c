@@ -773,7 +773,7 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
         x=unwrapped(g,x,e,false);
         lent=false;
     }
-    if (lent && !(e && e->looked_at)) {  /* perhaps to one who changes it, and could put an option of the program into it */
+    if (lent && (t[1]=='&' || !(e && e->looked_at))) {  /* perhaps to one who changes it, and could put an option of the program into it */
         error(g,e?e->span:(Span){0},fmt(g,"this holds what the library gave, `%s`: take the value out first, or lend it with `&`",x.type));
         return x;
     }

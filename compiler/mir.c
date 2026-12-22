@@ -1108,11 +1108,14 @@ static Expr *as_wanted(Lower *l,Expr *e,TypeExpr *want) {
     if (!e || !want || want->kind!=TY_REF || (want->inner && eq(want->inner->name,"str")) || place_root(l,e,&through)<0) return e;
     TypeExpr *t=place_type(l,e); int need=0,have=0;
     if (!t) t=spelled(l,ty(e));
-    if (!t || t->kind==TY_INFER) return e;
+    if (!t || t->kind==TY_INFER) {  /* a library value: lent all the same, so it is borrowed */
+        if (!e->looked_at) return e;
+        t=NULL;
+    }
     for (TypeExpr *r=want;r && r->kind==TY_REF;r=r->inner) need++;
     for (TypeExpr *r=t;r && r->kind==TY_REF;r=r->inner) have++;
-    if (have>=need || (!have && eq(t->name,"_"))) return e;
-    char *said=typename_of(l,t); size_t n=strlen(said)+8;
+    if (t && (have>=need || (!have && eq(t->name,"_")))) return e;
+    const char *said=t?typename_of(l,t):"_"; size_t n=strlen(said)+8;
     Expr *ref=arena_alloc(l->a,sizeof(*ref)); memset(ref,0,sizeof(*ref));
     ref->kind=EXPR_UNARY; ref->op=TOK_AMP; ref->is_mut_ref=want->is_mut; ref->rhs=e; ref->span=e->span;
     ref->resolved_type=arena_alloc(l->a,n); snprintf(ref->resolved_type,n,"&%s%s",want->is_mut?"mut ":"",said);

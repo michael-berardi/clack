@@ -125,6 +125,26 @@ fn main() {
     println!("{} {} {} {} {} {} {} {}", n(s), n(&s), m(s), m(&s), l[0].len(), has(s), has(&s), k("42".parse_i64()));
 }
 E
+refused "conflicting access to borrowed value" "a library value replaced while a reference into it is in use" <<'E'
+fn id(p: &Vec<u8>) -> &u8 { &p[0] }
+fn main() { let mut s = std::encoding::hex::decode("4142"); let e = id(s); s = std::encoding::hex::decode("43"); println!("{}", *e); }
+E
+refused "reference escapes its local storage" "a library value of a function lent to a field that outlives it" <<'E'
+struct P { data: &Vec<u8> }
+fn load() -> P { let v = std::encoding::hex::decode("4142"); P { data: v } }
+fn main() { let p = load(); println!("{}", p.data[0]); }
+E
+refused "reference escapes its local storage" "a library value of a block lent to a variable outside" <<'E'
+fn main() { let r: &String = { let s = std::env::var("HOME"); s }; println!("{}", r); }
+E
+refused "reference escapes its local storage" "a library value without a name lent to a field that outlives it" <<'E'
+struct P { data: &Vec<u8> }
+fn main() { let mut l: Vec<P> = vec![]; for i in 0..3 { l.push(P { data: std::encoding::hex::decode("4142") }); } println!("{}", l[0].data[0]); }
+E
+refused "take the value out first, or lend it with" "a library value where a && is expected" <<'E'
+fn k(p: &&Option<String>) -> bool { p.is_some() }
+fn main() { let s = std::env::var("HOME"); println!("{}", k(s)); }
+E
 prints "5 5 5" "a library value behind a reference" <<'E'
 fn main() {
     let s = std::env::var("CLACK_T_WORD"); let r = &s; println!("{} {}", (*r).len(), r.len());
