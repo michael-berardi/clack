@@ -468,6 +468,7 @@ static bool library_method(Lower *,Expr *,const char *);
 static int place_root(Lower *,Expr *,bool *);
 static char *first_field(Expr *);
 static TypeExpr *place_type(Lower *,Expr *);
+static int behind_field(Lower *,Expr *);
 /* A name for a part of what a `&` refers to. A `&mut` in there only reads now, and nothing with one inside can be changed or given away. */
 static void seen_through(Lower *l,int id,TypeExpr *part,Expr *over) {
     MirLocal *v=&l->f->locals[id]; Seen seen={.n=0,.mut=true};
@@ -476,9 +477,23 @@ static void seen_through(Lower *l,int id,TypeExpr *part,Expr *over) {
     else if (part && part->kind!=TY_INFER && type_refs(l->s,part,&seen)) v->frozen=true;
     typed(l,id,part);
 }
-/* A value with a `&mut` in it goes somewhere else: not when it is only seen through a `&`. */
-static void taken(Lower *l,int x,Expr *e) {
-    if (x>=0 && e && l->f->locals[x].frozen && !l->f->locals[x].is_copy) refuse(l,e,true);
+/* A value with a `&mut` in it goes somewhere else. Not when it is only seen through a `&`. Out of a field or an element, which it cannot
+ * leave for good, it is lent: nobody else gets at that place while the value is in use. */
+static int taken(Lower *l,int x,Expr *e) {
+    if (x<0 || !e || !open_block(l) || l->f->ast_item->generic_count) return x;
+    if (l->f->locals[x].frozen && !l->f->locals[x].is_copy) refuse(l,e,true);
+    TypeExpr *t=full_type(l,x); Seen seen={.n=0,.mut=true}; bool through;
+    if (!t || t->kind==TY_REF || t->kind==TY_INFER || (e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX) || !type_refs(l->s,t,&seen)) return x;
+    int root=place_root(l,e,&through);
+    if (root<0) return x;
+    Expr *ref=arena_alloc(l->a,sizeof(*ref)); memset(ref,0,sizeof(*ref));
+    ref->kind=EXPR_UNARY; ref->op=TOK_AMP; ref->is_mut_ref=true; ref->span=e->span; ref->rhs=e; ref->resolved_type="&mut _";
+    int lent=local(l,NULL,"&mut _",e->span,false,false),value=local(l,NULL,"_",e->span,false,false);
+    MirInst *b=emit(l,MIR_BORROW_MUT,lent,root,-1,ref);
+    b->bin_op=through || is_ref(l,root) || behind_field(l,e)>0?TOK_STAR:TOK_AMP; b->part=first_field(e);
+    emit(l,MIR_NOP,value,lent,-1,e)->str_val="project";
+    typed(l,value,t);
+    return value;
 }
 static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut) {
     if (!p || !open_block(l)) return;
@@ -516,7 +531,7 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
         if (st->kind==STMT_LET) {
             int v=lower_as(l,lend(l,st->let_init,st->let_type && st->let_type->kind==TY_REF && st->let_type->is_mut),st->let_type);
             char *t=st->let_type && st->let_type->kind!=TY_INFER ? typename_of(l,st->let_type) : ty(st->let_init);
-            taken(l,v,st->let_init);
+            v=taken(l,v,st->let_init);
             bind_pattern(l,st->let_pat,t,v,st->let_init,st->let_mut);
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && st->let_type) {
                 int to=lookup(l,st->let_pat->name);
@@ -557,7 +572,9 @@ static int lower_if(Lower *l,Expr *e,bool logical,TypeExpr *want) {
 static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
     Expr *scrut=e->cond?e->cond:e->lhs;
     if (e->kind==EXPR_MATCH) scrut=lend(l,scrut,true);
-    int v=lower(l,scrut), dst=temp(l,e), end=block(l);
+    int v=lower(l,scrut);
+    if (e->kind==EXPR_MATCH) v=taken(l,v,scrut);
+    int dst=temp(l,e), end=block(l);
     if (want && want->kind==TY_REF && complete(want)) typed(l,dst,want);
     bool names=false;
     for (int i=0;i<e->arm_count;i++) names|=e->arms[i].pat && (e->arms[i].pat->sub_count || e->arms[i].pat->kind==PAT_IDENT);
@@ -635,7 +652,7 @@ static int lower_loop(Lower *l,Expr *e) {
         bool through=false,projected=over && over->kind!=EXPR_IDENT && over->kind!=EXPR_PATH;
         int root=e->kind==EXPR_FOR?place_root(l,over,&through):-1;
         TypeExpr *kind=projected?place_type(l,over):NULL;
-        bool refers=projected?(kind && kind->kind==TY_REF) || *ty(over)=='&':root>=0 && (is_ref(l,root) || spelled(l,l->f->locals[root].type_name));
+        bool refers=projected?(kind && kind->kind==TY_REF) || *ty(over)=='&':root>=0 && (is_ref(l,root) || (spelled(l,l->f->locals[root].type_name) && !lends(full_type(l,root),false)));
         if (root>=0 && open_block(l) && !refers) {
             Expr *ref=arena_alloc(l->a,sizeof(*ref)); memset(ref,0,sizeof(*ref));
             ref->kind=EXPR_UNARY; ref->op=TOK_AMP; ref->span=e->for_iter->span; ref->rhs=over; ref->resolved_type="&_";
@@ -987,7 +1004,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         args[i]=!i && lowered?first:borrow_receiver && !i?lower(l,arg):lower_as(l,arg,into);
         if (!open_block(l)) return -1;
         if (args[i]>=0 && !borrow && !(borrow_receiver && !i)) {
-            taken(l,args[i],arg); int slot=temp(l,arg); transfer(l,slot,args[i],arg); args[i]=slot;
+            args[i]=taken(l,args[i],arg); int slot=temp(l,arg); transfer(l,slot,args[i],arg); args[i]=slot;
         }
     }
     if (borrow_receiver || write_receiver || (library && hands_out(n))) {
@@ -1100,7 +1117,7 @@ static int lower_any(Lower *l,Expr *e) {
     case EXPR_IF: return lower_if(l,e,false,want);
     case EXPR_MATCH: return lower_match(l,e,want);
     case EXPR_WHILE: case EXPR_LOOP: case EXPR_FOR: return lower_loop(l,e);
-    case EXPR_RETURN: x=lower_as(l,operand(e),l->f->ast_item->ret_type); taken(l,x,operand(e)); finish(l,x,e); return -1;
+    case EXPR_RETURN: x=lower_as(l,operand(e),l->f->ast_item->ret_type); x=taken(l,x,operand(e)); finish(l,x,e); return -1;
     case EXPR_CONTINUE: case EXPR_BREAK:
         if (l->loop) {
             cleanup(l,l->loop->scope,-1,e);
@@ -1115,7 +1132,7 @@ static int lower_any(Lower *l,Expr *e) {
         char *part=root>=0?first_field(e->lhs):NULL;
         if (compound(e->op)!=TOK_EQ) emit(l,MIR_BINOP,x,x,y,e)->bin_op=compound(e->op);
         else {
-            taken(l,y,e->rhs);
+            y=taken(l,y,e->rhs);
             if (x>=0 && x!=y && !l->f->locals[x].is_copy) emit(l,MIR_DROP,-1,x,-1,e);
             transfer(l,x,y,e);
         }
@@ -1220,7 +1237,7 @@ static int lower_any(Lower *l,Expr *e) {
             int src=lower_as(l,lend(l,v,false),i<n || (i==n && e->kind==EXPR_ARRAY_REPEAT)?part_type(l,e,i,want):NULL);
             if (!open_block(l)) return -1;
             if (src<0) continue;
-            taken(l,src,v); int slot=temp(l,v);
+            src=taken(l,src,v); int slot=temp(l,v);
             transfer(l,slot,src,v);
             parts[count]=i<e->field_count?e->fields[i].name:e->kind==EXPR_TUPLE && i<n?numbered(l,i-e->field_count):NULL; slots[count++]=slot;
         }
