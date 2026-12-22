@@ -64,7 +64,7 @@ refused "assignment through *p while it is lent" 'fn main() { let mut x: i64 = 1
 refused "a field changed through *p while it is lent" 'fn main() { let mut l = L { n: 1 }; let p = &mut l; let q = &(*p).n; (*p).n = 99; println!("{}", *q); }'
 refused "push through a shared reference while an element is lent" 'struct S { v: Vec<i64> } fn f(s: &S) { let q = &s.v[0]; s.v.push(1); println!("{}", *q); } fn main() { let s = S { v: vec![10] }; f(&s); }' CL3008
 refused "two &mut out of one shared struct" 'fn f(h: &H) { let a = &mut *h.r; let b = &mut *h.r; a.n = 1; b.n = 2; } fn main() { let mut l = L { n: 0 }; let h = H { r: &mut l }; f(&h); }' CL3008
-refused "one &mut field read out twice" 'fn main() { let mut l = L { n: 0 }; let h = H { r: &mut l }; let t = &h; let a = t.r; let b = t.r; a.n = 1; b.n = 2; }'
+refused "one &mut field read out twice" 'fn main() { let mut l = L { n: 0 }; let h = H { r: &mut l }; let t = &h; let a = t.r; let b = t.r; a.n = 1; b.n = 2; }' CL3008
 refused "an element of what a call returned" 'fn all(v: &Vec<i64>) -> &Vec<i64> { v } fn main() { let mut v: Vec<i64> = vec![10]; let q = &all(&v)[0]; v.push(1); println!("{}", *q); }'
 refused "a reference read out of a vector" 'fn main() { let a: i64 = 1; let mut b: i64 = 2; let v = vec![&a, &b]; let r = &v; let x = r[1]; b = 7; println!("{}", *x); }'
 # A value read out of a container is a copy: the container is free again.

@@ -53,8 +53,8 @@ refused "a copy in a struct with a reference" CL4005 "$opt"' println!("{}", f(&o
 # Joined paths (a function with many branches) once lost what still referred to a variable that only some of them set.
 refused "an element kept from a loop after many branches" CL4005 'let z = 7; let w = vec![vec![1, 2]]; let v = vec![S { a: String::from("a"), v: vec![3] }]; let t = (1, 5); let mut r: &i64 = &z; match &w[0] { a => { for b in w.iter() { } match &t { (c, _) => { for d in w.iter() { } } } } } for x in v.iter() { r = &x.v[0]; match &w[0] { e => { } } } println!("{}", *r);'
 # A change through one of two shared references, where the type of the vector was not written.
-refused "a push through a shared reference while an element is lent" CL4004 "$some"' let x = o.unwrap(); let a = &x; let b = &x; let q = &a[0]; for i in 0..100 { b.push(i); } println!("{}", *q);'
-refused "the same for a value out of a map" CL4004 'let mut m: Map<String, Vec<i64>> = Map::new(); m.insert("a", vec![1]); let x = m.get("a").unwrap(); let a = &x; let b = &x; let q = &a[0]; b.push(3); println!("{}", *q);'
+refused "a push through a shared reference while an element is lent" CL3008 "$some"' let x = o.unwrap(); let a = &x; let b = &x; let q = &a[0]; for i in 0..100 { b.push(i); } println!("{}", *q);'
+refused "the same for a value out of a map" CL3008 'let mut m: Map<String, Vec<i64>> = Map::new(); m.insert("a", vec![1]); let x = m.get("a").unwrap(); let a = &x; let b = &x; let q = &a[0]; b.push(3); println!("{}", *q);'
 refused "a push through a &Vec parameter" CL3008 'let v = vec![1]; f(&v);' 'fn f(v: &Vec<i64>) { v.push(1); }'
 # What stays allowed.
 prints "references read out of a copy" '6 6' 'let a = 5; let b = 6; let v = vec![&a, &b]; let mut r = &a; for x in &v { r = *x; } println!("{}", *r); let o = Some(&b); let q = match &o { Some(x) => *x, None => &a }; println!("{}", *q);'

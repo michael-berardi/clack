@@ -790,8 +790,9 @@ static bool part_of_shared(Sema *s,Expr *e) {
 static bool behind_shared(Sema *s,Expr *e) {
     if (part_of_shared(s,e)) return true;
     while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || (e->kind==EXPR_UNARY && e->op==TOK_STAR))) {
-        e=e->kind==EXPR_UNARY?operand(e):e->lhs?e->lhs:e->callee;
-        if (e && e->resolved_type && *e->resolved_type=='&' && strncmp(e->resolved_type,"&mut ",5)) return true;
+        bool star=e->kind==EXPR_UNARY;  /* `*r` goes through one reference, `r.x` and `r[i]` through all there are */
+        e=star?operand(e):e->lhs?e->lhs:e->callee;
+        if (e && e->resolved_type && *e->resolved_type=='&' && (star?strncmp(e->resolved_type,"&mut ",5)!=0:shared_way(e->resolved_type))) return true;
     }
     return false;
 }
@@ -833,7 +834,7 @@ static char *call(Sema *s,Expr *e) {
         int takes=clack_string_method_args(name); bool known=takes>=0;
         for (int i=0;any[i];i++) known|=eq(name,any[i]);
         if (!known) error(s,"CL3009",e->span,"String has no such method",name);
-        else if (takes>0 && takes!=e->arg_count) error(s,"CL3006",e->span,"wrong number of arguments",name);
+        else if (takes>=0 && takes!=e->arg_count) error(s,"CL3006",e->span,"wrong number of arguments",name);
     }
     if (f && !method && in_c(s,f)) { ext=f; f=NULL; }
     if ((f || ext) && !method) io=false;  /* a module of this program named like the library's; the function has its own effects */
@@ -1062,7 +1063,7 @@ static char *infer(Sema *s,Expr *e) {
         for (int i=0;i<e->arm_count;i++) {
             MatchArm *arm=&e->arms[i]; pattern(s,arm->pat,a,true,false);
             Expr *over=e->cond?e->cond:e->lhs;  /* `match &mut r` of an r that is a shared reference: its parts cannot be changed */
-            if (over && over->kind==EXPR_UNARY && over->is_mut_ref && shared_way(a)) for (Binding *b=s->env;b!=save;b=b->next) b->shared=true;
+            if (over && !strncmp(a,"&mut ",5) && shared_way(a)) for (Binding *b=s->env;b!=save;b=b->next) b->shared=true;
             if (arm->guard) has_guard=true;
             else if (!arm->pat || arm->pat->kind==PAT_WILDCARD || arm->pat->kind==PAT_IDENT)
                 has_unguarded_catchall=true;
@@ -1091,7 +1092,7 @@ static char *infer(Sema *s,Expr *e) {
                 star->kind=EXPR_UNARY; star->op=TOK_STAR; star->rhs=operand(over); star->span=over->span;
                 star->resolved_type=a+10; over->rhs=star; over->resolved_type=a=a+5;
             }
-            if (over->kind==EXPR_UNARY && over->is_mut_ref && shared_way(a))
+            if (!strncmp(a,"&mut ",5) && shared_way(a))
                 error(s,"CL3008",over->span,"elements cannot be changed through a shared reference",a);
             if (over->kind==EXPR_RANGE && over->lhs) b=over->lhs->resolved_type;
             else if (!strncmp(a,"&mut ",5)) {   /* what it hands out are references, to elements whose type is known for an array only */

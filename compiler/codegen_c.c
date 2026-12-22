@@ -1001,6 +1001,7 @@ static const Builtin *builtin(Text n) {
     return NULL;
 }
 bool clack_is_library_fn(const char *path) { return builtin(path)!=NULL; }
+const char *clack_library_type(const char *path) { const Builtin *b=builtin(path); return b?b->ret:NULL; }
 static Text join_arg(CG *g,Text args,Text next) { return *args?fmt(g,"%s, %s",args,next):next; }
 static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
     Text name=b->symbol,t=b->ret,args="";
@@ -1408,7 +1409,7 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
     Text s=x.code;
     int takes=clack_string_method_args(n);  /* the type checker has said so already, where it knew that this is a String */
     if (takes<0) { error(g,e->span,fmt(g,"String has no method '%s'",n)); return unit(); }
-    if (takes!=e->arg_count && takes) { error(g,e->span,fmt(g,"String method '%s' takes %d argument%s",n,takes,takes==1?"":"s")); return unit(); }
+    if (takes!=e->arg_count) { error(g,e->span,fmt(g,"String method '%s' takes %d argument%s",n,takes,takes==1?"":"s")); return unit(); }
     if (eq(n,"len")) return val("usize",fmt(g,"%s.len",s));
     if (eq(n,"is_empty")) return val("bool",fmt(g,"(%s.len == 0)",s));
     if (eq(n,"as_str")) return x;
@@ -1892,14 +1893,9 @@ static Value block(CG *g,Expr *e,Text expected) {
 
 /* Buffer branch bodies so the join variable can be declared before the
  * branches even when its specialization is inferred from a binding in an arm. */
-/* Whether a loop or a match over this works on the thing itself: it was lent with `&mut`, or by a reference of which only
- * the borrow checker knew the kind. */
-static bool lent_mut(Expr *e,Value v) {
-    Text said=e->resolved_type;
-    if (!v.type || *v.type!='&') return false;
-    for (;said && *said=='&';said+=5) if (strncmp(said,"&mut ",5)) return false;  /* a shared one on the way */
-    return true;
-}
+/* Whether a loop or a match over this works on the thing itself: it was lent with `&mut`. (What is not known the borrow checker has
+ * refused by now, except where the program never gets.) */
+static bool lent_mut(Expr *e,Value v) { return v.type && *v.type=='&' && clack_reach(e)!=REACH_SHARED; }
 /* What a reference points to, as a place. The reference itself is worked out once. */
 static Value pointed(CG *g,Value v) {
     while (v.type[0]=='&' && v.type[1]=='&') v=val(v.type+1,fmt(g,"(*(%s))",v.code));

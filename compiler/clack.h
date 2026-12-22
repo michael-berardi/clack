@@ -358,6 +358,7 @@ struct Expr {
     /* For loop */
     char *for_var;
     Expr *for_iter;
+    TypeExpr *full;        /* the whole type, found while the MIR is built; the type checker's own says `_` for much of it */
     /* Closure */
     Param *closure_params;
     int closure_param_count;
@@ -555,9 +556,16 @@ typedef struct MirLocal {
     bool is_param;
     bool view;              /* a copy of a part of what a shared reference refers to: every use of it makes another */
     signed char refs;       /* its value, or what it refers to, can hold references: 1 yes, -1 no, 0 not known */
+    bool frozen;            /* a copy bound through a `&mut` to a shared reference: it cannot be changed */
     TypeExpr *full;         /* the whole type, with what a container holds, where it is known; type_name leaves that out */
     Span span;
 } MirLocal;
+
+/* How a value gives access to what it is about: it is the thing itself, or a reference with only `&mut` on the way, or one with a
+ * `&` on the way. Every rule that depends on this asks here, never the spelling `resolved_type`, which may leave it open. */
+typedef enum { REACH_UNKNOWN, REACH_OWNED, REACH_MUT, REACH_SHARED } Reach;
+Reach clack_reach_type(const TypeExpr *t);
+Reach clack_reach(const Expr *e);
 
 typedef struct MirInst {
     MirOp op;
@@ -673,6 +681,7 @@ typedef struct CodegenOpts {
 
 /* Whether a path (`std::json::parse`) names a function of the standard library. */
 bool clack_is_library_fn(const char *path);
+const char *clack_library_type(const char *path);  /* what a library function returns; NULL when there is none of that name */
 /* How many arguments this method of a String takes; -1 when a String has no such method. */
 int clack_string_method_args(const char *method);
 bool clack_codegen_c(const SemaProgram *sema, const MirProgram *mir,
