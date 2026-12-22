@@ -991,7 +991,17 @@ static char *infer(Sema *s,Expr *e) {
             error(s,"CL3003",e->span,"arithmetic on bool",NULL);
         return a;
     case EXPR_CAST: visit(s,operand(e)); return type(s,e->cast_type);
-    case EXPR_CALL: case EXPR_MACRO_CALL: case EXPR_METHOD_CALL: return call(s,e);
+    case EXPR_METHOD_CALL: {
+        /* `x.iter_mut()` is `&mut x`, in a loop or anywhere else; the later stages need to know only that form. */
+        Expr *on=e->callee?e->callee:e->lhs;
+        if (eq(name,"iter_mut") && !e->arg_count && on && !own_method(s,"iter_mut")) {
+            Span at=e->span; memset(e,0,sizeof(*e));
+            e->kind=EXPR_UNARY; e->op=TOK_AMP; e->is_mut_ref=true; e->rhs=on; e->span=at;
+            return infer(s,e);
+        }
+        return call(s,e);
+    }
+    case EXPR_CALL: case EXPR_MACRO_CALL: return call(s,e);
     case EXPR_FIELD: {
         a=visit(s,e->lhs?e->lhs:e->callee);
         if (s->contract==1 && eq(name,"new")) error(s,"CL5002",e->span,".new is not available inside requires","Use the entry value, not a post-state value.");
@@ -1079,13 +1089,7 @@ static char *infer(Sema *s,Expr *e) {
         if (s->fn && s->fn->is_total && e->kind!=EXPR_FOR)
             error(s,"CL3104",e->span,"unbounded loop not allowed in #[total] function (no termination measure)",NULL);
         if (e->for_iter) {
-            Expr *over=e->for_iter,*on=over->callee?over->callee:over->lhs;
-            /* `x.iter_mut()` runs over `&mut x`; the later stages need to know only that form. */
-            if (over->kind==EXPR_METHOD_CALL && eq(ename(over),"iter_mut") && !over->arg_count && on && !own_method(s,"iter_mut")) {
-                Expr *all=arena_alloc(s->a,sizeof(*all)); memset(all,0,sizeof(*all));
-                all->kind=EXPR_UNARY; all->op=TOK_AMP; all->is_mut_ref=true; all->rhs=on; all->span=over->span;
-                e->for_iter=over=all;
-            }
+            Expr *over=e->for_iter;
             a=visit(s,over); b="_";
             if (over->kind==EXPR_UNARY && over->is_mut_ref && !strncmp(a,"&mut &mut ",10)) {   /* `&mut *x` of an x that is a `&mut` */
                 Expr *star=arena_alloc(s->a,sizeof(*star)); memset(star,0,sizeof(*star));
