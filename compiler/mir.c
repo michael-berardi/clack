@@ -230,7 +230,7 @@ static void typed(Lower *l,int id,TypeExpr *t) {
     if (hole(t,LIBRARY) && !untold(v->type_name)) return;  /* its name says more */
     v->full=t;
     Seen seen={.n=0,.mut=true};  /* one `&mut` is not handed out twice, whatever it is seen through */
-    if (v->is_copy && eq(v->type_name,"_") && !copied(l,t) && !(v->view && !type_refs(l->s,t,&seen))) v->is_copy=false;
+    if (v->is_copy && untold(v->type_name) && !copied(l,t) && !(v->view && !type_refs(l->s,t,&seen))) v->is_copy=false;
 }
 static TypeExpr *or_nothing(Lower *l,TypeExpr *t) { return t?t:new_type(l,TY_INFER,NOTHING,NULL); }
 Reach clack_reach_type(const TypeExpr *t) {
@@ -247,9 +247,15 @@ Reach clack_reach(const Expr *e) {
     return !t || eq(t,"_") || eq(t,"!")?REACH_UNKNOWN:mut?REACH_MUT:REACH_OWNED;
 }
 static TypeExpr *behind_refs(TypeExpr *t) { while (t && t->kind==TY_REF) t=t->inner; return t; }
+/* The same for the outermost reference only: what a place holds, whatever that refers to. */
+static Reach outermost(const TypeExpr *t,const char *said) {
+    if (t && t->kind==TY_REF) return t->is_mut?REACH_MUT:REACH_SHARED;
+    if (said && *said=='&') return strncmp(said,"&mut ",5)?REACH_SHARED:REACH_MUT;
+    return (t && t->kind!=TY_INFER) || hole(t,LIBRARY) || (said && !untold(said))?REACH_OWNED:REACH_UNKNOWN;
+}
 static bool is_ref(Lower *l,int id) {
-    TypeExpr *t=full_type(l,id);
-    return *l->f->locals[id].type_name=='&' || (t && t->kind==TY_REF);
+    Reach on=outermost(full_type(l,id),l->f->locals[id].type_name);
+    return on==REACH_MUT || on==REACH_SHARED;
 }
 static bool maybe_ref(Lower *l,int id) {
     Reach on=clack_reach_type(full_type(l,id));
@@ -266,10 +272,7 @@ static TypeExpr *part_of(Lower *l,TypeExpr *whole,TypeExpr *part) {
     TypeExpr *r=new_type(l,TY_REF,NULL,part); r->is_mut=whole->is_mut; return r;
 }
 /* Whether the outermost reference is a `&`, so that nobody expects what is bound through it to be changed. */
-static bool shared_first(Expr *over) {
-    if (over->full && over->full->kind==TY_REF) return !over->full->is_mut;
-    return strncmp(ty(over),"&mut ",5)!=0;
-}
+static bool shared_first(Expr *over) { return outermost(over->full,ty(over))!=REACH_MUT; }
 /* Whether a match or a loop over this binds copies: so it is, as code generation does it (lent_mut), when the type checker saw
  * a shared reference on the way. A reference into such a binding ends with the binding. */
 static bool binds_copies(Expr *over) { return clack_reach(over)==REACH_SHARED; }
@@ -410,10 +413,7 @@ static void changes(Lower *l,Expr *place,bool followed) {
         bool star=dereference(e);
         e=star?operand(e):e->lhs?e->lhs:e->callee;
         on=clack_reach(e);
-        if (star && on==REACH_SHARED) {  /* `*r` goes through one reference only: `*r = &x` of a `&mut &T` changes the `&T` */
-            TypeExpr *t=e->full;
-            if (t && t->kind==TY_REF?t->is_mut:!strncmp(ty(e),"&mut ",5)) on=REACH_MUT;
-        }
+        if (star && on==REACH_SHARED && !shared_first(e)) on=REACH_MUT;  /* `*r` goes through one only: `*r = &x` of a `&mut &T` changes the `&T` */
         open|=on==REACH_UNKNOWN;
     }
     int root=local_named(l,e);
@@ -934,7 +934,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     Item *own=method?method_of(l,said(l,target),n):NULL;
     bool library=library_method(l,e,n);
     if (method && eq(n,"set")) {  /* a Json is a handle: setting a key changes what it refers to, as with `&Json` */
-        const char *on=ty(target); while (*on=='&') on+=!strncmp(on,"&mut ",5)?5:1;
+        const char *on=said(l,target); while (*on=='&') on+=!strncmp(on,"&mut ",5)?5:1;
         if (eq(on,"Json")) write_receiver=false;
     }
     if (own) write_receiver=false;
@@ -1169,7 +1169,7 @@ static int lower_any(Lower *l,Expr *e) {
         MirInst *un=emit(l,op,dst,x,-1,e); un->bin_op=kind; un->str_val=name(e); un->part=part;
         /* What a new reference to x refers to holds references if x does, and always when x is one. */
         if (dst>=0 && x>=0 && (op==MIR_BORROW_MUT || op==MIR_BORROW_SHARED) && operand(e) && (operand(e)->kind==EXPR_IDENT || operand(e)->kind==EXPR_PATH))
-            l->f->locals[dst].refs=*l->f->locals[x].type_name=='&'?1:l->f->locals[x].refs;
+            l->f->locals[dst].refs=is_ref(l,x)?1:l->f->locals[x].refs;
         return dst;
     }
     case EXPR_CALL: case EXPR_METHOD_CALL: case EXPR_MACRO_CALL: return lower_call(l,e,want);
@@ -1504,13 +1504,12 @@ static int borrowed(Borrow *bc,Place *p,int x,int part,Expr *place,bool star,boo
         if (field && complete(field) && !type_refs(bc->l->s,field,&seen)) held=0;  /* no reference is in there */
         return include(bc,behind(bc,own.exact?held:in_field(bc,held,part,false)),own);
     }
-    /* Reborrow: a `&mut` stays lent while the new reference lives. `&*r` of a shared reference is a copy of it, and so it is
-     * for a pointer of unknown type. */
+    /* Reborrow: a `&mut` stays lent while the new reference lives. `&*r` of a shared reference is a copy of it. */
     own.through=true;
     own.exact=dereference(place) && operand(place) && (operand(place)->kind==EXPR_IDENT || operand(place)->kind==EXPR_PATH);
     if (!mut) held=for_reading(bc,held);
     if (!own.exact) held=in_field(bc,held,part,is_ref(bc->l,x));
-    return own.exact && strncmp(bc->l->f->locals[x].type_name,"&mut ",5)?held:include(bc,held,own);
+    return own.exact && outermost(full_type(bc->l,x),bc->l->f->locals[x].type_name)==REACH_SHARED?held:include(bc,held,own);
 }
 static const char *referent(const char *t) { return !t || *t!='&'?t:!strncmp(t,"&mut ",5)?t+5:t+1; }
 /* Whether there is room for a reference in what a place holds or, where that is a reference, in what it refers to. */

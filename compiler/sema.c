@@ -374,8 +374,8 @@ static bool shared_way(const char *t) {
     while (t && *t=='&') { if (strncmp(t,"&mut ",5)) return true; t+=5; }
     return false;
 }
-/* Of two branches with references of one kind, the type that says more. */
-static char *joined(char *a,char *b) { return unknown(a) || (*a=='&' && *b=='&' && unknown(deref(a))) ? b : a; }
+/* Of two branches with references of one kind, the type that says more. One that never ends (`!`) says nothing about the other. */
+static char *joined(char *a,char *b) { return !eq(b,"!") && (unknown(a) || (*a=='&' && *b=='&' && unknown(deref(a)))) ? b : a; }
 static bool own_method(Sema *s,const char *name) {
     for (int i=0;i<s->p->fn_count;i++) if (s->p->all_fns[i]->is_method && eq(s->p->all_fns[i]->name,name)) return true;
     return false;
