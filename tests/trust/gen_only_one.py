@@ -329,7 +329,7 @@ def clack_runs(clack, tmp, n, batch, env):
     if missing: got.update(clack_runs(clack, tmp, n + 'm', missing, env))
     return got
 def main():
-    a = argparse.ArgumentParser(); a.add_argument('clack'); a.add_argument('--full', action='store_true'); a.add_argument('--more', type=int, default=1); a.add_argument('--old'); a.add_argument('--keep'); a.add_argument('--jobs', type=int, default=max(2, (os.cpu_count() or 4) * 2 // 3)); a.add_argument('--only'); a.add_argument('--types', default='.'); a.add_argument('--show', type=int, default=12)
+    a = argparse.ArgumentParser(); a.add_argument('clack'); a.add_argument('--full', action='store_true'); a.add_argument('--more', type=int, default=1); a.add_argument('--old'); a.add_argument('--keep'); a.add_argument('--jobs', type=int, default=min(4, os.cpu_count() or 4)); a.add_argument('--only'); a.add_argument('--types', default='.'); a.add_argument('--show', type=int, default=12)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that what it started ends too
     o = a.parse_args(); tmp = tempfile.mkdtemp(prefix='clack-only-one.'); env = dict(os.environ, CLACK_CACHE_DIR=f'{tmp}/cache', ASAN_OPTIONS='detect_stack_use_after_return=1' + ('' if sys.platform == 'darwin' else ':detect_leaks=0'))
     asan = f'{tmp}/cc'; open(asan, 'w').write('#!/bin/sh\nexec %s -fsanitize=address -fno-omit-frame-pointer "$@"\n' % os.environ.get('CC', 'cc')); os.chmod(asan, 0o755); env['CC'] = asan
