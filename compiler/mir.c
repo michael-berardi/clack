@@ -626,7 +626,11 @@ static bool literal_value(Expr *e,int64_t *n) {
     int64_t a,b;
     if (!e) return false;
     if (e->kind==EXPR_INT) { *n=e->int_val; return true; }
-    if (e->kind==EXPR_UNARY && e->op==TOK_MINUS) return literal_value(operand(e),&a) && !__builtin_sub_overflow((int64_t)0,a,n);
+    if (e->kind==EXPR_UNARY && e->op==TOK_MINUS) {
+        if (!literal_value(operand(e),&a)) return false;
+        if (a==INT64_MIN && operand(e)->kind==EXPR_INT) { *n=a; return true; }  /* `-9223372036854775808` */
+        return !__builtin_sub_overflow((int64_t)0,a,n);
+    }
     if (e->kind!=EXPR_BINARY || !literal_value(e->lhs,&a) || !literal_value(e->rhs,&b)) return false;
     return e->op==TOK_PLUS?!__builtin_add_overflow(a,b,n):e->op==TOK_MINUS?!__builtin_sub_overflow(a,b,n):e->op==TOK_STAR && !__builtin_mul_overflow(a,b,n);
 }
@@ -651,11 +655,14 @@ static void keeps_value(Lower *l,TypeExpr *want,Expr *e) {
         Expr plain=*e; plain.kind=EXPR_INT; plain.num_suffix=NULL; plain.int_val=n;
         Expr at=plain;
         if (n<0 && e->kind!=EXPR_INT) { if (n!=INT64_MIN) plain.int_val=-n; at.kind=EXPR_UNARY; at.op=TOK_MINUS; at.lhs=NULL; at.rhs=&plain; }
-        if (n!=INT64_MIN || room<64) clack_check_type(l->a,l->d,&at,want->name,got);
+        if (n!=INT64_MIN) clack_check_type(l->a,l->d,&at,want->name,got);
+        else if (*want->name=='u' || room<64) diag_add(l->d,DIAG_ERROR,"CL3003",e->span,"integer literal outside target type range",want->name);
         return;
     }
     if (e->kind==EXPR_BINARY && have>room && !real && whole) { keeps_value(l,want,e->lhs); if (e->op!=TOK_SHL && e->op!=TOK_SHR) keeps_value(l,want,e->rhs); return; }
-    if (whole?real || have>room:real && have>room) clack_check_type(l->a,l->d,e,want->name,got);
+    bool below=whole && *want->name=='u' && *got=='i' && have<room;  /* a negative number has no place in any unsigned type */
+    bool rounded=!whole && !real && have>(room==32?16:32) && !literal_value(e,&n);  /* f32 holds whole numbers up to 2^24, f64 up to 2^53 */
+    if (whole?real || have>room || below:real?have>room:rounded) clack_check_type(l->a,l->d,e,want->name,got);
 }
 /* The value of an expression that goes somewhere: to a name, an argument, a receiver taken by value, a result, a part of something. */
 static int lower_value(Lower *l,Expr *e,TypeExpr *want) {
@@ -665,8 +672,8 @@ static int lower_value(Lower *l,Expr *e,TypeExpr *want) {
     if (x<0 || !open_block(l)) return x;
     TypeExpr *t=full_type(l,x);
     bool through;
-    if (want && want->kind==TY_REF && !(want->inner && eq(want->inner->name,"str")) && !never(l,x) && !l->f->ast_item->generic_count && outermost(t,l->f->locals[x].type_name)==REACH_OWNED &&
-        !hole(t,LIBRARY) && e->kind!=EXPR_IDENT && e->kind!=EXPR_PATH && place_root(l,e,&through)<0) {  /* code generation takes the address of the value */
+    if (want && want->kind==TY_REF && !(want->inner && eq(want->inner->name,"str")) && !never(l,x) && !l->f->ast_item->generic_count && !is_ref(l,x) &&
+        e->kind!=EXPR_IDENT && e->kind!=EXPR_PATH && place_root(l,e,&through)<0) {  /* code generation takes the address of the value */
         Expr *ref=arena_alloc(l->a,sizeof(*ref)); memset(ref,0,sizeof(*ref));
         ref->kind=EXPR_UNARY; ref->op=TOK_AMP; ref->is_mut_ref=want->is_mut; ref->rhs=e; ref->span=e->span; ref->resolved_type=want->is_mut?"&mut _":"&_";
         l->done=e; l->done_x=x; x=lower(l,ref);
@@ -1095,15 +1102,19 @@ static Expr *as_wanted(Lower *l,Expr *e,TypeExpr *want) {
 static TypeExpr *kept_type(Lower *l,Expr *e,const char *n,Expr *target,int i,TypeExpr *want) {
     want=behind_refs(want);
     if (e->kind==EXPR_METHOD_CALL) {
-        TypeExpr *on=behind_refs(place_type(l,target));
+        TypeExpr *on=place_type(l,target); on=behind_refs(on?on:target->full);
         if (!on || on->kind!=TY_NAMED || !library_method(l,e,n)) return NULL;
         if (eq(on->name,"Vec") && (eq(n,"push")?i==0:(eq(n,"insert") || eq(n,"set")) && i==1)) return element_type(l,on);
         if (eq(on->name,"Map") && on->arg_count==2 && (eq(n,"insert") || eq(n,"set")) && i==1) return on->args[1];
-        return eq(on->name,"Option") && on->arg_count && eq(n,"unwrap_or") && !i?on->args[0]:NULL;
+        return (eq(on->name,"Option") || eq(on->name,"Result")) && on->arg_count && eq(n,"unwrap_or") && !i?on->args[0]:NULL;
     }
     bool named=want && want->kind==TY_NAMED;
     if (e->kind==EXPR_MACRO_CALL) {
         TypeExpr *held=eq(n,"vec") && (i==0 || e->op!=TOK_SEMI) && named?element_type(l,want):NULL;
+        if (!held && i && eq(n,"vec") && e->op!=TOK_SEMI) {  /* without a type written, the first element says it */
+            TypeExpr *of=e->args[0]->full; if (!of || of->kind==TY_INFER) of=spelled(l,ty(e->args[0]));
+            if (of && of->kind==TY_NAMED && number_width(of->name)) return of;
+        }
         return held && !i && e->args[0]->kind==EXPR_ARRAY_REPEAT?new_type(l,TY_ARRAY,NULL,held):held;  /* `vec![x; n]` is made of an array */
     }
     if (named && eq(want->name,"Option") && eq(n,"Some")) return want->arg_count?want->args[0]:NULL;
@@ -1197,9 +1208,9 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         if (method && !i) {
             int x=lowered?first:lower(l,arg);
             if (!open_block(l)) return -1;
-            Seen seen={.n=0};
-            if (own && borrow_receiver && own->ret_type && (says_self(own->ret_type) || type_refs(l->s,own->ret_type,&seen)) && place_root(l,arg,&through)<0 && !is_ref(l,x) && *ty(arg)!='&') {
-                Expr *ref=arena_alloc(l->a,sizeof(*ref)); memset(ref,0,sizeof(*ref));  /* `f().m()` is `(&f()).m()` */
+            if (x>=0 && borrow_receiver && (own || library || maybe) && !(library && consumes(n)) && !l->f->ast_item->generic_count && place_root(l,arg,&through)<0 && !is_ref(l,x) && *ty(arg)!='&') {
+                /* `f().m()` is `(&f()).m()`: what `m` returns, or puts into another argument, may refer to it */
+                Expr *ref=arena_alloc(l->a,sizeof(*ref)); memset(ref,0,sizeof(*ref));
                 ref->kind=EXPR_UNARY; ref->op=TOK_AMP; ref->is_mut_ref=write_receiver; ref->rhs=arg; ref->span=arg->span; ref->resolved_type=write_receiver?"&mut _":"&_";
                 l->done=arg; l->done_x=x; x=lower(l,ref);
                 if (!open_block(l)) return -1;
@@ -1347,8 +1358,25 @@ static bool no_field(Lower *l,TypeExpr *t,const char *field) {
     }
     return false;
 }
-/* What is assigned through a reference whose type only became known here: a number, a `bool`, a `char` or a String gets no other type. */
+/* Whether this names a type of the program or of the library, not a parameter or something unknown. */
+static bool names_type(Lower *l,TypeExpr *t) {
+    static const char *const made[]={"i8","i16","i32","i64","i128","isize","u8","u16","u32","u64","u128","usize","f32","f64","bool","char","String","Vec","Map","Option","Result",NULL};
+    if (!t || t->kind!=TY_NAMED || !t->name) return false;
+    for (int i=0;made[i];i++) if (eq(t->name,made[i])) return true;
+    for (int i=0;i<l->s->struct_count;i++) if (eq(l->s->all_structs[i]->name,t->name)) return true;
+    for (int i=0;i<l->s->enum_count;i++) if (eq(l->s->all_enums[i]->name,t->name)) return true;
+    return false;
+}
+/* What is assigned through a reference whose type only became known here is of that type. */
 static void assigned(Lower *l,TypeExpr *want,Expr *e) {
+    TypeExpr *is=e?e->full:NULL;
+    if (e && (!is || is->kind==TY_INFER)) is=spelled(l,ty(e));
+    if (!l->d->error_count && names_type(l,want) && !number_width(want->name) && names_type(l,is) && !eq(is->name,want->name)) {
+        size_t n=strlen(want->name)+strlen(is->name)+40; char *msg=arena_alloc(l->a,n);
+        snprintf(msg,n,"type mismatch: expected %s, found %s",want->name,is->name);
+        diag_add(l->d,DIAG_ERROR,"CL3003",e->span,msg,NULL);
+        return;
+    }
     static const char *const plain[]={"i8","i16","i32","i64","i128","isize","u8","u16","u32","u64","u128","usize","f32","f64","bool","char","String",NULL};
     bool one=false;
     for (int i=0;want && want->kind==TY_NAMED && plain[i];i++) one|=eq(want->name,plain[i]);

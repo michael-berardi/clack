@@ -289,9 +289,21 @@ static int int_width(const char *t) {
     return (int)strtol(t+1, NULL, 10);
 }
 static bool unknown(const char *t) { return !t || eq(t,"_") || eq(t,"!") || (*t>='A' && *t<='Z' && !t[1]); }
+/* Float literals without a type of their own, and sums of them, are of the type that is wanted; `as`: it is told to them. */
+static bool float_literals(Expr *e,char *as) {
+    if (!e) return false;
+    if (e->kind==EXPR_FLOAT) { if (e->num_suffix && !eq(e->num_suffix,"f32")) return false; }
+    else if (e->kind==EXPR_UNARY && e->op==TOK_MINUS) { if (!float_literals(operand(e),as)) return false; }
+    else if (e->kind!=EXPR_BINARY || (e->op!=TOK_PLUS && e->op!=TOK_MINUS && e->op!=TOK_STAR && e->op!=TOK_SLASH && e->op!=TOK_PERCENT) ||
+             !float_literals(e->lhs,NULL) || !float_literals(e->rhs,NULL)) return false;
+    else if (as) { float_literals(e->lhs,as); float_literals(e->rhs,as); }
+    if (as) e->resolved_type=as;
+    return true;
+}
 static void check_type(Sema *s,Expr *e,char *want,char *got) {
     if (!e || s->too_deep || unknown(want)) return;
-    if (integer(want)) {
+    if (eq(want,"f32") && float_literals(e,NULL)) { float_literals(e,want); return; }
+    if (integer(want) || eq(want,"f32")) {
         /* A join's inferred type may come from just one arm. Check every
          * value-producing path, even when the join already has type want. */
         if (e->kind==EXPR_IF && e->then_branch && e->else_branch) {
@@ -311,7 +323,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
             e->resolved_type=want; return;
         }
         bool neg=e->kind==EXPR_UNARY && e->op==TOK_MINUS && operand(e) && operand(e)->kind==EXPR_INT;
-        if (e->kind==EXPR_INT || neg) {
+        if (integer(want) && (e->kind==EXPR_INT || neg)) {
             int width=atoi(want+1);
             int64_t n=neg?operand(e)->int_val:e->int_val;
             bool bad=neg && n==INT64_MIN;
@@ -338,7 +350,6 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     if (integer(want) && integer(got) && (e->kind==EXPR_BINARY || e->kind==EXPR_UNARY)) {
         if ((*want == 'i') == (*got == 'i') && int_width(got) <= int_width(want)) return;
     }
-    if (eq(want,"f32") && e->kind==EXPR_FLOAT && (!e->num_suffix || eq(e->num_suffix,"f32"))) { e->resolved_type=want; return; }
     if (eq(want,"Self") || eq(got,"Self") || (*want=='&' && *got=='&' && eq(deref(want),deref(got)) && strncmp(want,"&mut ",5))) return;
     if ((eq(want,"String") && eq(got,"&str")) || (eq(want,"&str") && eq(got,"String"))) return;
     if (*deref(want)=='[' && *deref(got)=='[') {
