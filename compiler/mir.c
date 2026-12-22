@@ -183,8 +183,28 @@ static bool complete(TypeExpr *t) {
     for (int i=0;i<t->arg_count;i++) if (!complete(t->args[i])) return false;
     return true;
 }
+/* Whether a value of this type is copied, not moved: 1 or 0, and -1 where that is not known. */
+static int copied(Lower *l,TypeExpr *t) {
+    if (!t || t->kind==TY_INFER || eq(t->name,"_")) return -1;
+    if (t->kind==TY_REF) return !t->is_mut;
+    if (t->kind==TY_ARRAY) return copied(l,t->inner);
+    if (t->kind==TY_TUPLE || eq(t->name,"Option") || eq(t->name,"Result")) {
+        int all=t->kind==TY_TUPLE || t->arg_count?1:-1;
+        for (int i=0;i<t->arg_count;i++) { int c=copied(l,t->args[i]); if (!c) return 0; if (c<0) all=-1; }
+        return all;
+    }
+    if (t->kind!=TY_NAMED) return -1;
+    if (eq(t->name,"String") || eq(t->name,"Vec") || eq(t->name,"Map")) return 0;
+    for (int i=0;i<l->s->struct_count+l->s->enum_count;i++) {
+        Item *it=i<l->s->struct_count?l->s->all_structs[i]:l->s->all_enums[i-l->s->struct_count];
+        if (eq(it->name,t->name)) return it->is_copy && !it->is_linear;
+    }
+    return -1;
+}
 static void typed(Lower *l,int id,TypeExpr *t) {
-    if (id>=0 && t && !l->f->ast_item->generic_count && !l->f->locals[id].full) l->f->locals[id].full=t;
+    if (id<0 || !t || l->f->ast_item->generic_count || l->f->locals[id].full) return;
+    MirLocal *v=&l->f->locals[id]; v->full=t;
+    if (v->is_copy && eq(v->type_name,"_") && !copied(l,t)) v->is_copy=false;
 }
 static TypeExpr *behind_refs(TypeExpr *t) { while (t && t->kind==TY_REF) t=t->inner; return t; }
 static bool is_ref(Lower *l,int id) {
@@ -553,12 +573,26 @@ static bool result_refs(Lower *l,MirInst *call,const char *type) {
     }
     return !declared && text_refs(l->s,type,false);
 }
+/* The type of a place, also where the type checker left it open. */
+static TypeExpr *place_type(Lower *l,Expr *e) {
+    if (!e) return NULL;
+    if (dereference(e)) { TypeExpr *t=place_type(l,operand(e)); return t && t->kind==TY_REF?t->inner:NULL; }
+    Expr *base=e->lhs?e->lhs:e->callee;
+    if (e->kind==EXPR_FIELD) return field_type(l,place_type(l,base),name(e));
+    if (e->kind==EXPR_INDEX) return e->rhs && e->rhs->kind!=EXPR_RANGE?element_type(place_type(l,base)):NULL;
+    return full_type(l,local_named(l,e));
+}
+static char *place_said(Lower *l,Expr *e) {
+    TypeExpr *t=eq(ty(e),"_")?place_type(l,e):NULL;
+    return t?typename_of(l,t):ty(e);
+}
 static Expr *reborrow(Lower *l,Expr *arg,bool mut) {
+    char *said=place_said(l,arg);
     Expr *star=arena_alloc(l->a,sizeof(*star)),*ref=arena_alloc(l->a,sizeof(*ref));
     memset(star,0,sizeof(*star)); memset(ref,0,sizeof(*ref));
     star->kind=ref->kind=EXPR_UNARY; star->span=ref->span=arg->span;
-    star->op=TOK_STAR; star->rhs=arg; star->resolved_type=ty(arg)+5;
-    ref->op=TOK_AMP; ref->is_mut_ref=mut; ref->rhs=star; ref->resolved_type=ty(arg);
+    star->op=TOK_STAR; star->rhs=arg; star->resolved_type=said+5;
+    ref->op=TOK_AMP; ref->is_mut_ref=mut; ref->rhs=star; ref->resolved_type=said;
     if (!mut) {
         size_t n=strlen(star->resolved_type)+2;
         ref->resolved_type=arena_alloc(l->a,n); snprintf(ref->resolved_type,n,"&%s",star->resolved_type);
@@ -569,7 +603,7 @@ static Expr *reborrow(Lower *l,Expr *arg,bool mut) {
  * its owner. A variable is lent to a parameter declared `&mut`, and otherwise given away. */
 static Expr *lend(Lower *l,Expr *arg,bool variables) {
     bool through;
-    if (!arg || strncmp(ty(arg),"&mut ",5) || place_root(l,arg,&through)<0) return arg;
+    if (!arg || strncmp(place_said(l,arg),"&mut ",5) || place_root(l,arg,&through)<0) return arg;
     if (arg->kind!=EXPR_FIELD && arg->kind!=EXPR_INDEX && !through && !variables) return arg;
     return reborrow(l,arg,true);
 }
@@ -622,7 +656,7 @@ static int lower_call(Lower *l,Expr *e) {
         Expr *arg=method && !i?target:e->args[i-(int)method];
         TypeExpr *param=known && i<known->param_count?known->params[i].type:NULL;
         if (!borrow && !(borrow_receiver && !i)) {
-            if (param && param->kind==TY_REF && !param->is_mut && local_named(l,arg)>=0 && !strncmp(ty(arg),"&mut ",5)) arg=reborrow(l,arg,false);
+            if (param && param->kind==TY_REF && !param->is_mut && local_named(l,arg)>=0 && !strncmp(place_said(l,arg),"&mut ",5)) arg=reborrow(l,arg,false);
             else arg=lend(l,arg,param && param->kind==TY_REF && param->is_mut);
         }
         args[i]=lower(l,arg);

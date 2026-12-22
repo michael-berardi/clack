@@ -5,6 +5,8 @@
 ### Soundness
 - A `&mut` reference can no longer be lent twice at once, and what it came from can no longer be moved or changed while it is lent. This now also covers `&mut *x`, `(*x).push(..)` and `*x = ..`, a field or element behind a reference, a reference kept in a struct, array, `Vec` or `Option`, a `match` binding and a `for` variable (`CL4004`, `CL4003`).
 - A reference to a local can no longer outlive it by being returned in a wrapper, or by being stored in something the caller holds, directly or through another function (`CL4005`). 0.5.1 compiled such programs, and they read freed memory.
+- A `&mut` in a `vec![..]`, array or tuple whose type is not written stays a reference. The program changed a copy before, without a word: `let v = vec![&mut s]; for x in v { x.push_str("!"); }` left `s` as it was.
+- A value taken out of an `Option`, `Vec`, tuple or `match` without its type written is moved like any other, so it cannot be used a second time (`CL4003`). Before, two names could hold one `&mut`.
 - Whether a method consumes, borrows or changes its receiver is decided by the receiver's own type. Two types with a method of the same name could be confused before.
 - `std::` paths always name the standard library. A user function with the same last name (`parse`, `run`, ...) was picked instead by the type checker and by contract checking.
 - `crate::`, `super::` and `self::` paths, nested modules and `use` name exactly one item, and never a local variable that has the item's name. Before, only the last part of a path was looked at, so a call, and the contract checked for it, could belong to another module's function.

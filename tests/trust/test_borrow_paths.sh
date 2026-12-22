@@ -168,6 +168,21 @@ prints "another field changed in a loop" 'struct T { items: Vec<i64>, sum: i64 }
 prints "a number read out of a tuple" 'fn main() { let mut x: i64 = 1; let t = (&x, 2); let y = *t.0; x = 5; println!("{} {}", x, y); }' '5 1'
 prints "a number read through a Result" 'fn g(p: &i64) -> Result<&i64, String> { Ok(p) } fn main() { let mut x: i64 = 1; let y = *g(&x).unwrap(); x = 5; println!("{} {}", x, y); }' '5 1'
 prints "a length read through a vector of vectors" 'fn main() { let mut a = vec![1, 2]; let all = vec![&a]; let n = all[0].len(); a.push(3); println!("{} {}", n, a.len()); }' '2 3'
+refused "a moved &mut out of an Option" 'fn main() { let mut n: i64 = 3; let q = Some(&mut n); let a = q.unwrap(); let b = a; println!("{} {}", *b, *a); }'
+refused "a moved &mut out of a match" 'fn main() { let mut n: i64 = 3; match Some(&mut n) { Some(a) => { let b = a; println!("{} {}", *b, *a); } None => {} } }'
+refused "a moved &mut out of a loop" 'fn main() { let mut n: i64 = 3; let v = vec![&mut n]; for a in v { let b = a; println!("{} {}", *b, *a); } }'
+refused "a moved &mut out of a tuple" 'fn main() { let mut n: i64 = 3; let t = (&mut n, 1); let a = t.0; let b = a; println!("{} {}", *b, *a); }'
+refused "a moved String out of an Option" 'fn main() { let q = Some("x".to_string()); let a = q.unwrap(); let b = a; println!("{} {}", a, b); }'
+refused "one &mut out of an Option given twice" 'fn two(a: &mut i64, b: &mut i64) { *a += 1; *b += 1; } fn main() { let mut n: i64 = 3; let q = Some(&mut n); let a = q.unwrap(); two(a, a); }'
+refused "one &mut element given twice" 'fn two(a: &mut i64, b: &mut i64) { *a += 1; *b += 1; } fn main() { let mut n: i64 = 3; let v = vec![&mut n]; two(v[0], v[0]); }'
+prints "a &mut out of an Option lent twice in turn" 'fn one(a: &mut i64) { *a += 1; } fn main() { let mut n: i64 = 3; { let q = Some(&mut n); let a = q.unwrap(); one(a); one(a); } println!("{}", n); }' '5'
+prints "a &mut in a vector" 'fn one(a: &mut i64) { *a += 1; } fn main() { let mut n: i64 = 3; { let v = vec![&mut n]; one(v[0]); one(v[0]); } println!("{}", n); }' '5'
+prints "a &mut in an array" 'fn one(a: &mut i64) { *a += 1; } fn main() { let mut n: i64 = 3; { let v = [&mut n]; one(v[0]); } println!("{}", n); }' '4'
+prints "&mut in a tuple" 'fn one(a: &mut i64) { *a += 1; } fn main() { let mut n: i64 = 3; let mut s = "ab".to_string(); { let t = (&mut n, &mut s); one(t.0); t.1.push_str("!"); } println!("{} {}", n, s); }' '4 ab!'
+prints "&mut in a tuple in a tuple" 'fn one(a: &mut i64) { *a += 1; } fn main() { let mut n: i64 = 3; { let t = ((&mut n, 1), 2); one((t.0).0); } println!("{}", n); }' '4'
+prints "&mut String in a vector" 'fn main() { let mut s = "ab".to_string(); { let v = vec![&mut s]; for x in v { x.push_str("!"); } } println!("{}", s); }' 'ab!'
+prints "&mut Vec in a vector" 'fn main() { let mut v = vec![1]; { let w = vec![&mut v]; for x in w { x.push(4); } } println!("{}", v.len()); }' '2'
+prints "copied Options" 'fn main() { let q: Option<i64> = Some(3); let v = vec![q]; let a = v[0]; let b = a; println!("{} {}", a.unwrap(), b.unwrap()); }' '3 3'
 # A function that takes many references is checked in time.
 many=$(for i in $(seq 1 800); do printf 'let x%d: i64 = %d; ' "$i" "$i"; done; printf 'let mut v: Vec<&i64> = Vec::new(); '; for i in $(seq 1 800); do printf 'v.push(&x%d); ' "$i"; done)
 SECONDS=0

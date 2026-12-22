@@ -683,6 +683,16 @@ static Value argument(CG *g,Expr *e,Text t) {
     if (!t || *t!='&') x=deref(g,x);
     return x.movable?x:copy(g,x);
 }
+/* A part of a vector, array or tuple whose type is not written: a `&mut`, or a variable with a reference in it, stays the
+ * reference. Taking what it refers to would leave the program changing a copy. */
+static Value part(CG *g,Expr *e,Text t) {
+    if (known(t)) return argument(g,e,t);
+    bool given=e && e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref;
+    Text said=e?e->resolved_type:NULL;
+    if (!given && said) given=!strncmp(said,"&mut ",5);
+    if (!given && e && e->kind==EXPR_IDENT) { Text held=lookup(g->vars,path(g,e)).type; given=held && *held=='&'; }
+    return argument(g,e,given?"&_":t);
+}
 static Text literal(CG *g,int64_t n,Text t) {
     if (uns(t)) return fmt(g,"UINT64_C(%llu)",(unsigned long long)n);
     if (n==INT64_MIN) return "INT64_MIN";
@@ -1286,7 +1296,7 @@ static Value vector_literal(CG *g,Expr *e,Text want) {
     bool repeat=e->kind==EXPR_ARRAY_REPEAT || (e->kind==EXPR_MACRO_CALL && e->op==TOK_SEMI);
     Expr *first=e->arg_count?e->args[0]:e->lhs;
     Value a=unit();
-    if (first) a=argument(g,first,known(et)?et:NULL);
+    if (first) a=part(g,first,known(et)?et:NULL);
     if (!known(et)) et=first?a.type:"i64";
     if (first && (!eq(et,a.type) || empty(et))) { error(g,e->span,"invalid vector element type"); return unit(); }
     t=fmt(g,"Vec<%s>",et);
@@ -2067,7 +2077,7 @@ static Value expr(CG *g,Expr *e,Text want) {
         if (!e->arg_count) return unit();
         Text args="",types="";
         for (int i=0;i<e->arg_count;i++) {
-            Value a=argument(g,e->args[i],arg(g,want,i));
+            Value a=part(g,e->args[i],arg(g,want,i));
             args=join_arg(g,args,duplicate(g,a.type,a.code)); types=join_arg(g,types,a.type);
         }
         return tmp(g,canon(g,fmt(g,"Tuple<%s>",types)),fmt(g,"{ %s }",args));
