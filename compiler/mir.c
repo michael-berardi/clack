@@ -959,7 +959,11 @@ bool clack_mutates_receiver(const char *n) {
     for (int i=0;methods[i];i++) if (eq(n,methods[i])) return true;
     return false;
 }
-static bool constructor(Lower *l,const char *n) {
+static Item *type_fn(Lower *l,Expr *target,const char *n,const char **type);
+/* Whether this puts a value together: a variant, a struct, `Some`, `vec!`. A function of the program with such a name does not. */
+static bool constructor(Lower *l,Expr *e,const char *n) {
+    const char *of=NULL;
+    if (e && e->kind==EXPR_CALL && (eq(n,"vec") || type_fn(l,e->callee?e->callee:e->lhs,n,&of))) return false;
     if (eq(n,"Some") || eq(n,"Ok") || eq(n,"Err") || eq(n,"vec")) return true;
     for (int i=0;i<l->s->struct_count;i++) if (eq(l->s->all_structs[i]->name,n)) return true;
     for (int i=0;i<l->s->enum_count;i++) {
@@ -976,11 +980,10 @@ static void wrap_linear(Lower *l,int dst,int *args,int count) {
         l->f->locals[dst].is_copy=false;
     }
 }
-static Item *type_fn(Lower *l,Expr *target,const char *n,const char **type);
+/* The function that a call without a type before the name means. The type checker writes a path to one as its name alone, so what still has
+ * `::` in it is a function of a type or of the library, whatever the program calls its own. */
 static Item *user_fn(Lower *l,Expr *target,const char *n) {
-    const char *of=NULL;
-    if (n && type_fn(l,target,n,&of)) return NULL;  /* `T::f` is never the `f` of a module */
-    if (!n || !target || (target->path_len>1 && eq(target->path_segs[0],"std")) || (!target->names_item && lookup(l,(char *)n)>=0)) return NULL;
+    if (!n || !target || target->path_len>1 || (!target->names_item && lookup(l,(char *)n)>=0)) return NULL;
     for (int i=0;i<l->s->fn_count;i++) if (!l->s->all_fns[i]->is_method && eq(l->s->all_fns[i]->name,n)) return l->s->all_fns[i];
     return NULL;
 }
@@ -1243,10 +1246,11 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         }
     }
     Item *known=method?own && own->param_count && own->params[0].is_self?own:NULL:user_fn(l,target,n),*foreign=NULL,*maybe=NULL;
-    for (int i=0;!known && !method && i<l->s->extern_fn_count;i++) if (eq(l->s->all_extern_fns[i]->name,n)) foreign=l->s->all_extern_fns[i];
+    bool path=target && target->path_len>1;  /* never one of C */
+    for (int i=0;!known && !method && !path && i<l->s->extern_fn_count;i++) if (eq(l->s->all_extern_fns[i]->name,n)) foreign=l->s->all_extern_fns[i];
     for (int i=0;method && !own && !library && i<l->s->fn_count && !maybe;i++) if (may_call(l,said(l,target),n,l->s->all_fns[i])) maybe=l->s->all_fns[i];
     /* What the library does not keep it only looks at, so a `&mut` with a name is lent to it. */
-    bool looks=method?library:e->kind==EXPR_CALL && !known && !foreign && !constructor(l,n);
+    bool looks=method?library:e->kind==EXPR_CALL && !known && !foreign && !constructor(l,e,n);
     bool given_up=false,unsure=false;  /* the receiver, for good; whether that is behind a reference and perhaps holds a `&mut` */
     for (int i=0;i<count;i++) {
         Expr *arg=method && !i?target:e->args[i-(int)method];
@@ -1292,7 +1296,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         if (root>=0 && root!=args[0]) { MirInst *owner=emit(l,MIR_NOP,-1,root,-1,e); owner->bin_op=write_receiver?TOK_MUT:TOK_AMP; owner->str_val="owner"; owner->part=named?first_field(target):NULL; owner->int_val=through || is_ref(l,root) || behind_field(l,target)>0; }
     }
     bool ffi=false;
-    for (int i=0;i<l->s->extern_fn_count;i++) if (eq(l->s->all_extern_fns[i]->name,n)) ffi=true;
+    for (int i=0;!method && !path && !known && i<l->s->extern_fn_count;i++) if (eq(l->s->all_extern_fns[i]->name,n)) ffi=true;
     for (int i=0;i<count;i++) {
         MirInst *a=emit(l,borrow || (borrow_receiver && !i)?MIR_NOP:MIR_MOVE,-1,args[i],-1,e);
         a->str_val="arg"; a->int_val=i;
@@ -1316,9 +1320,9 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     bool other=method && library && untold(ty(target));
     if (other) { other=false; for (int i=0;i<l->s->fn_count;i++) other|=l->s->all_fns[i]->is_method && eq(l->s->all_fns[i]->name,n); }
     if (other) e->resolved_type="_";
-    const char *of=NULL; Item *made_by;
+    const char *of=NULL; Item *made_by=method || known?NULL:type_fn(l,target,n,&of);
     int dst=temp(l,e);
-    if (!method && constructor(l,n)) wrap_linear(l,dst,args,count);
+    if (!method && constructor(l,e,n)) wrap_linear(l,dst,args,count);
     MirInst *call=emit(l,ffi?MIR_FFI_CALL:MIR_CALL,dst,-1,-1,e);
     call->int_val=count; call->str_val=n;
     if (library && unsure && !l->f->ast_item->generic_count) {  /* seen by what the result holds */
@@ -1327,7 +1331,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     if (known && !method && !known->generic_count) set_refs(l,dst,known->ret_type);
     if (known && !known->generic_count) { if (known->ret_type && complete(known->ret_type)) typed(l,dst,known->ret_type); }
     else if (method && library) typed(l,dst,library_result(l,full_type(l,args[0]),n));
-    else if (!method && !known && (made_by=type_fn(l,target,n,&of))) {
+    else if (made_by) {
         TypeExpr *r=without_self(l,made_by->ret_type,of);
         if (r && complete(r)) typed(l,dst,r);
     }
@@ -1337,7 +1341,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         if (map) t->args[0]=new_type(l,TY_NAMED,"String",NULL);
         typed(l,dst,t);
     }
-    else if (!method && !known && !ffi && !constructor(l,n)) {
+    else if (!method && !known && !ffi && !constructor(l,e,n)) {
         const char *path=target?target->str_val:NULL;
         if (target && target->path_len>1) {
             size_t size=1; for (int i=0;i<target->path_len;i++) size+=strlen(target->path_segs[i])+2;
@@ -1363,7 +1367,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
             typed(l,dst,container_of(l,"Vec",first,NULL));
         }
     }
-    if (eq(n,"panic")||eq(n,"todo")||eq(n,"unimplemented")) {
+    if ((eq(n,"panic")||eq(n,"todo")||eq(n,"unimplemented")) && !method && !known && !made_by && !ffi) {  /* not one of the program */
         cleanup(l,NULL,-1,e); l->f->blocks[l->b].term=TERM_PANIC;
     }
     return dst;
@@ -2023,7 +2027,7 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
                 !(bc->nodes[a].read_only && bc->nodes[b].read_only)) {
                 borrow_error(bc,bc->nodes[a].origin,call->span,3); return;
             }
-    if (e && !known && (e->kind==EXPR_MACRO_CALL || (e->kind==EXPR_CALL && constructor(bc->l,call->str_val)))) return;  /* it is put together, and nothing in it changed */
+    if (e && !known && (e->kind==EXPR_MACRO_CALL || (e->kind==EXPR_CALL && constructor(bc->l,e,call->str_val)))) return;  /* it is put together, and nothing in it changed */
     for (int i=0;i<count;i++) {
         const char *t=bc->l->f->locals[given[i].place].type_name;
         bool stored=given[i].written;
@@ -2124,7 +2128,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             MirLocal *result=&f->locals[z];
             bool may_hold_ref = result_refs(bc->l,in,result->type_name);
             keep_given(bc,p,in,given,given_count,owner,owner_loans);
-            if (constructor(bc->l,in->str_val) || may_hold_ref)
+            if (constructor(bc->l,in->expr_ref,in->str_val) || may_hold_ref)
                 value.loans=in->expr_ref->kind==EXPR_METHOD_CALL && in->expr_ref->lends && lends_element(in->str_val)?for_reading(bc,payload):payload;
             else if (given_count && given[0].receiver && library_method(bc->l,in->expr_ref,in->str_val) && !makes_new(in->str_val) &&
                      text_refs(bc->l->s,result->type_name,true)) {

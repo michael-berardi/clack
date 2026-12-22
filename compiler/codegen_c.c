@@ -1423,8 +1423,10 @@ static Value named(CG *g,Expr *e,Text want) {
     }
     if ((!owner || eq(owner,"Option") || eq(owner,"Result")) &&
         (eq(n,"Some") || eq(n,"None") || eq(n,"Ok") || eq(n,"Err"))) return construct(g,e,n,want);
-    if (call && eq(n,"new") && !owner && e->arg_count) return expr(g,e->args[0],want);
-    if (call && eq(n,"old") && e->arg_count) {
+    Expr *named=e->callee?e->callee:e->lhs;
+    bool ours=call && named && named->names_item;  /* a function of the program with that name */
+    if (call && eq(n,"new") && !owner && !ours && e->arg_count) return expr(g,e->args[0],want);
+    if (call && eq(n,"old") && !ours && e->arg_count) {
         Binding *save_vars=g->vars; g->vars=g->old;
         Value x=expr(g,e->args[0],want); g->vars=save_vars;
         return x;

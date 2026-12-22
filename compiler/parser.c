@@ -131,7 +131,9 @@ static char *path_name(Parser *p) {
     return join_tokens(p, from, p->pos);
 }
 
-static Attr attribute(Parser *p) {
+static Expr *expression(Parser *p);
+/* `it` is what the attribute stands on, where that can be a function. */
+static Attr attribute(Parser *p, Item *it) {
     Attr a = {.span = here(p)};
     expect(p, TOK_HASH);
     a.is_inner = eat(p, TOK_BANG);
@@ -142,7 +144,19 @@ static Attr attribute(Parser *p) {
     take(p);
     while (eat(p, TOK_COLONCOLON)) name(p);
     a.name = join_tokens(p, from, p->pos);
-    if (eat(p, TOK_LPAREN)) {
+    bool pre = !strcmp(a.name, "requires"), loop = !strcmp(a.name, "invariant");
+    if (pre || loop || !strcmp(a.name, "ensures")) {  /* `#[ensures(e)]` is `ensures { e }` */
+        if (loop) fail(p, "`invariant` belongs to a loop: `while condition invariant { .. } { .. }`");
+        if (a.is_inner || !it) fail(p, "a contract attribute belongs on a function");
+        expect(p, TOK_LPAREN);
+        from = p->pos;
+        Expr *clause = expression(p);
+        a.arg = join_tokens(p, from, p->pos);
+        eat(p, TOK_COMMA);
+        expect(p, TOK_RPAREN);
+        if (pre) APPEND(p, it->requires_clauses, it->requires_count, clause);
+        else APPEND(p, it->ensures_clauses, it->ensures_count, clause);
+    } else if (eat(p, TOK_LPAREN)) {
         from = p->pos;
         int nested = 0;
         while (nested || kind(p) != TOK_RPAREN) {
@@ -847,7 +861,7 @@ static void fields(Parser *p, StructField **list, int *count, bool tuple_form) {
     TokenKind close = tuple_form ? TOK_RPAREN : TOK_RBRACE;
     while (kind(p) != close) {
         StructField f = {.span = here(p)};
-        while (kind(p) == TOK_HASH) attribute(p);
+        while (kind(p) == TOK_HASH) attribute(p, NULL);
         f.is_pub = visibility(p);
         f.is_ghost = eat(p, TOK_GHOST);
         if (tuple_form) {
@@ -885,7 +899,7 @@ static void enumeration(Parser *p, Item *it) {
     expect(p, TOK_LBRACE);
     while (kind(p) != TOK_RBRACE) {
         EnumVariant v = {.span = here(p)};
-        while (kind(p) == TOK_HASH) attribute(p);
+        while (kind(p) == TOK_HASH) attribute(p, NULL);
         v.name = name(p);
         if (eat(p, TOK_LPAREN)) {
             while (kind(p) != TOK_RPAREN) {
@@ -906,7 +920,7 @@ static void members(Parser *p, Item ***list, int *count, bool foreign) {
     expect(p, TOK_LBRACE);
     while (kind(p) != TOK_RBRACE && kind(p) != TOK_EOF) {
         if (eat(p, TOK_SEMI)) continue;
-        if (kind(p) == TOK_HASH && look(p, 1)->kind == TOK_BANG) { attribute(p); continue; }
+        if (kind(p) == TOK_HASH && look(p, 1)->kind == TOK_BANG) { attribute(p, NULL); continue; }
         Item *member = item(p, foreign);
         APPEND(p, *list, *count, member);
     }
@@ -967,10 +981,11 @@ static Item *item(Parser *p, bool foreign) {
     Item *it = NEW(p, Item);
     it->span = here(p);
     while (kind(p) == TOK_HASH) {
-        Attr attr = attribute(p);
+        Attr attr = attribute(p, it);
         item_attr(it, &attr);
         APPEND(p, it->attrs, it->attr_count, attr);
     }
+    bool contract = it->requires_count || it->ensures_count;
     it->is_pub = visibility(p);
     eat(p, TOK_UNSAFE);
     if (kind(p) == TOK_CONST && look(p, 1)->kind == TOK_FN) take(p);
@@ -979,6 +994,7 @@ static Item *item(Parser *p, bool foreign) {
         it->is_extern_c = true;
         if (kind(p) == TOK_STR_LIT) it->is_extern_c = text_is(take(p), "C");
         if (kind(p) == TOK_LBRACE) {
+            if (contract) fail(p, "a contract attribute belongs on a function");
             it->kind = ITEM_EXTERN_BLOCK;
             it->name = arena_strdup(p->arena, "extern");
             members(p, &it->extern_fns, &it->extern_fn_count, it->is_extern_c);
@@ -990,6 +1006,7 @@ static Item *item(Parser *p, bool foreign) {
     }
     TokenKind k = kind(p);
     if (!item_start(p)) fail(p, "expected an item declaration");
+    if (k != TOK_FN && contract) fail(p, "a contract attribute belongs on a function");
     take(p);
     switch (k) {
     case TOK_FN: function(p, it); break;
@@ -1053,7 +1070,7 @@ static void top_level(Parser *p) {
     }
     ModuleAst *m = p->module;
     if (kind(p) == TOK_HASH && look(p, 1)->kind == TOK_BANG) {
-        Attr attr = attribute(p);
+        Attr attr = attribute(p, NULL);
         module_attr(m, &attr);
         APPEND(p, m->inner_attrs, m->inner_attr_count, attr);
     } else {

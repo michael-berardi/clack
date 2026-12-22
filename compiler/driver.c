@@ -1353,7 +1353,7 @@ static bool format_source(Arena *a, const SourceFile *file, StrBuf *out, DiagLis
         bool gap = start != offset;
         fmt_trivia(&f, file->data + offset, file->data + start);
         TokenKind next = i + 1 < t.count ? t.items[i + 1].kind : TOK_EOF;
-        bool clause = k == TOK_REQUIRES || k == TOK_ENSURES || k == TOK_INVARIANT;
+        bool clause = (k == TOK_REQUIRES || k == TOK_ENSURES || k == TOK_INVARIANT) && prev != TOK_LBRACKET;
         if (clause) f.newline = true;
         if (k == TOK_LBRACE && (prev == TOK_REQUIRES || prev == TOK_ENSURES || prev == TOK_INVARIANT)) {
             /* Preserve short, single-line contracts such as the new-project template. */

@@ -39,6 +39,7 @@ clack migrate path/to/file.rs    # Rust/Rattle migration analyzer
       if x < lo { lo } else if x > hi { hi } else { x }
   }
   ```
+  `#[requires(e)]` and `#[ensures(e)]` before the function mean the same.
 - **Effects**: `#[total]`, `#[never_panics]`, `#[pure]`, `#[unconfined]`
 - **Linearity**: `#[linear]` structs MUST be consumed exactly once on every path (`CL4001`/`CL4002`). Normal structs are affine (`Drop`) by default unless `#![strict_linear]` is active.
 - **Path-sensitive borrows**: Returning a borrow in one branch of `if`/`match` does not block borrowing in sibling branches.

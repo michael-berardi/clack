@@ -236,6 +236,38 @@ fn main() { let mut b = B::me(); let r = B::first(&b); b.clear(); println!(\"{}\
 struct H { d: Vec<&Vec<i64>> } impl H { fn store(h: &mut H, v: &Vec<i64>) { h.d.push(v); } }
 fn main() { let mut h = H { d: vec![] }; { let v = vec![1]; H::store(&mut h, &v); } println!(\"{}\", h.d[0][0]); }"
 done
+# `Vec::new()` is the library's, whatever the program calls its own functions, and so is what goes into the list it makes.
+for beside in 'mod cfg { pub fn new() -> i64 { 3 } }' 'fn new() -> i64 { 3 }'; do
+  refused CL4004 "changed while a list made by Vec::new() refers to it, beside: $beside" <<< "$beside
+fn main() { let mut s = vec![7]; let mut l = Vec::new(); l.push(&s); let r = &l[0][0]; s = vec![]; println!(\"{}\", *r); }"
+  refused CL4004 "a &mut put twice into such a list, beside: $beside" <<< "$beside
+fn main() { let mut s = vec![7]; let mut l = Vec::new(); l.push(&mut s); l.push(&mut s); println!(\"{}\", l.len()); }"
+  refused CL4005 "such a list outlives what it refers to, beside: $beside" <<< "$beside
+struct B { v: Vec<i64> }
+fn mk() -> Vec<&B> { let b = B { v: vec![7] }; let mut l = Vec::new(); l.push(&b); l }
+fn main() { println!(\"{}\", mk()[0].v[0]); }"
+done
+prints "1 3 4" "Map::new() and Vec::new() beside a new and an open of a module" <<'E'
+mod cfg { pub fn new() -> i64 { 3 } pub fn open(k: i64) -> i64 { k } }
+fn main() { let mut m = Map::new(); m.insert("a", 1); let mut l = Vec::new(); l.push(cfg::new()); println!("{} {} {}", m.len(), l[0], cfg::open(4)); }
+E
+refused CL4004 "kept by a function of a type that is called vec" <<'E'
+struct H { r: Vec<&Vec<i64>> }
+impl H { fn vec(h: &mut H, s: &Vec<i64>) { h.r.push(s); } }
+fn main() { let mut s = vec![7]; let mut h = H { r: vec![] }; H::vec(&mut h, &s); s = vec![]; println!("{}", h.r[0][0]); }
+E
+prints "2 3 4" "functions of the program called new, old and vec" <<'E'
+fn new(k: i64) -> i64 { k + 1 }
+fn old(k: i64) -> i64 { k + 2 }
+fn vec(k: i64) -> i64 { k + 3 }
+fn main() { println!("{} {} {}", new(1), old(1), vec(1)); }
+E
+prints "1 2 3" "functions of the program called panic, todo and unimplemented" <<'E'
+struct T { v: i64 }
+impl T { fn panic(&self) -> i64 { 1 } fn todo(k: i64) -> i64 { k } }
+fn unimplemented(k: i64) -> i64 { k }
+fn main() { let t = T { v: 1 }; println!("{} {} {}", t.panic(), T::todo(2), unimplemented(3)); }
+E
 # A method that keeps a reference in a field of what it is called on.
 for field in 'd: Vec<&Vec<i64>>|self.d.push(p);|T { d: vec![] }|t.d[0][0]' 'd: Map<String, &Vec<i64>>|self.d.insert("a", p);|T { d: Map::new() }|t.d.get("a").unwrap()[0]' \
              'd: Option<&Vec<i64>>|self.d = Some(p);|T { d: None }|t.d.unwrap()[0]' 'd: Vec<&Vec<i64>>|let me = self; me.d.push(p);|T { d: vec![] }|t.d[0][0]'; do
