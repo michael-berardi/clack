@@ -21,6 +21,7 @@ typedef struct Binding {
     char *name, *type;
     struct Binding *next;
     bool mut;
+    bool shared;  /* part of what a shared reference refers to */
 } Binding;
 typedef struct Call {
     int from, to;
@@ -333,6 +334,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     if (*want!='&' && eq(got,"&mut _")) return;  /* the variable of a loop over `&mut v`: read as what it refers to */
     /* A reference to something whose type is not known here, such as an element: code generation knows, and checks (refers_to). */
     if (!want_fixed_arr && *want=='&' && *got=='&' && unknown(deref(got)) && (strncmp(want,"&mut ",5) || !strncmp(got,"&mut ",5))) return;
+    if (*want=='&' && *got=='&' && unknown(deref(want)) && (strncmp(want,"&mut ",5) || !strncmp(got,"&mut ",5))) return;
     if (integer(want) && integer(got) && (e->kind==EXPR_BINARY || e->kind==EXPR_UNARY)) {
         if ((*want == 'i') == (*got == 'i') && int_width(got) <= int_width(want)) return;
     }
@@ -360,13 +362,20 @@ static void bind(Sema *s,char *name,char *t,Span sp,bool mut) {
         if (hides) error(s,"CL5004",sp,"contract binding shadows a parameter or constant",name);
     }
     Binding *b=arena_alloc(s->a,sizeof(*b));
-    *b=(Binding){name,t,s->env,mut}; s->env=b;
+    *b=(Binding){.name=name,.type=t,.next=s->env,.mut=mut}; s->env=b;
 }
 static char *variant(Pattern *p) { return p ? (p->variant ? p->variant : p->name) : NULL; }
 static EnumVariant *lookup_variant(Item *en,const char *name) {
     if (en) for (int i=0;i<en->variant_count;i++) if (eq(en->variants[i].name,last(name))) return &en->variants[i];
     return NULL;
 }
+/* Whether there is a shared reference on the way: `&T`, or a `&mut` to one. Nothing is changed through that. */
+static bool shared_way(const char *t) {
+    while (t && *t=='&') { if (strncmp(t,"&mut ",5)) return true; t+=5; }
+    return false;
+}
+/* Of two branches with references of one kind, the type that says more. */
+static char *joined(char *a,char *b) { return unknown(a) || (*a=='&' && *b=='&' && unknown(deref(a))) ? b : a; }
 static bool own_method(Sema *s,const char *name) {
     for (int i=0;i<s->p->fn_count;i++) if (s->p->all_fns[i]->is_method && eq(s->p->all_fns[i]->name,name)) return true;
     return false;
@@ -388,7 +397,7 @@ static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
         if (v && p->field_names) for (int j=0;j<v->struct_field_count;j++)
             if (eq(v->struct_fields[j].name,p->field_names[i])) sub=type(s,v->struct_fields[j].type);
         /* Seen through a `&mut`, each part is one as well. */
-        if (!strncmp(t,"&mut ",5) && *sub!='&') sub=wrap(s,"&mut ",sub,"");
+        if (*t=='&' && !shared_way(t) && *sub!='&') sub=wrap(s,"&mut ",sub,"");
         pattern(s,p->subpats[i],sub,matching,mut);
     }
     s->depth--;
@@ -624,12 +633,24 @@ static Item *ambiguous(Sema *s,Expr *e,const char *name,bool report) {
     if (report) error(s,"CL3002",e?e->span:(Span){0},"ambiguous name; write the full module path before it",name);
     return NULL;
 }
+static Item *type_named(Sema *s,const char *n);
+static Item *alias_named(Sema *s,const char *n) {
+    for (Item *a=s->aliases;a;a=a->next_alias) if (eq(a->name,n)) return a;
+    return NULL;
+}
 static bool relative(Expr *e) { return e && e->path_len>1 && (eq(e->path_segs[0],"crate") || eq(e->path_segs[0],"self") || eq(e->path_segs[0],"super")); }
 /* The function an expression names, declared here or in C, or NULL. The expression is rewritten to that function's unique
  * name, or to the full path of the library function it stands for. */
 static Item *named_fn(Sema *s,Expr *e,const char *name,bool report) {
     if (!name || std_path(e)) return NULL;
     SemaProgram *p=s->p;
+    for (int steps=0;e && e->path_len>1 && steps<64;steps++) {  /* `Alias::new(..)` of a type of this program is that type's */
+        char **q=&e->path_segs[e->path_len-2]; Item *a=type_named(s,*q)?NULL:alias_named(s,*q);
+        if (!a || a->value_type->kind!=TY_NAMED || a->value_type->arg_count) break;
+        Item *it=type_named(s,last(a->value_type->name));
+        if (!it && !alias_named(s,last(a->value_type->name))) break;
+        *q=it?it->name:(char *)last(a->value_type->name);
+    }
     Found fn=resolve(s,p->all_fns,p->fn_count,e,name),ext=resolve(s,p->all_extern_fns,p->extern_fn_count,e,name);
     const char *here=s->fn?s->fn->module:s->mod_name;
     bool single=!e || e->path_len<2;
@@ -758,6 +779,22 @@ static void check_format(Sema *s,Expr *e) {
     if (slots!=e->arg_count-1)
         error(s,"CL3012",e->span,"format placeholder count does not match argument count",NULL);
 }
+/* Whether a place starts from a variable that is part of what a shared reference refers to. */
+static bool part_of_shared(Sema *s,Expr *e) {
+    while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || (e->kind==EXPR_UNARY && e->op==TOK_STAR))) e=e->kind==EXPR_UNARY?operand(e):e->lhs?e->lhs:e->callee;
+    if (e && (e->kind==EXPR_IDENT || e->kind==EXPR_PATH) && e->path_len<2 && !e->names_item)
+        for (Binding *b=s->env;b;b=b->next) if (eq(b->name,ename(e))) return b->shared;
+    return false;
+}
+/* Whether a place is reached through a shared reference: nothing behind one may be changed, however the last step is made. */
+static bool behind_shared(Sema *s,Expr *e) {
+    if (part_of_shared(s,e)) return true;
+    while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || (e->kind==EXPR_UNARY && e->op==TOK_STAR))) {
+        e=e->kind==EXPR_UNARY?operand(e):e->lhs?e->lhs:e->callee;
+        if (e && e->resolved_type && *e->resolved_type=='&' && strncmp(e->resolved_type,"&mut ",5)) return true;
+    }
+    return false;
+}
 static char *call(Sema *s,Expr *e) {
     bool method=e->kind==EXPR_METHOD_CALL;
     Expr *target=e->callee ? e->callee : e->lhs;
@@ -784,6 +821,13 @@ static char *call(Sema *s,Expr *e) {
     bool vague=false;
     Item *f=method?named_method(s,name,recv,&vague):macro?NULL:named_fn(s,target?target:e,name,true),*ext=NULL;
     if (target && std_path(target)) io|=io_path(target);
+    char *whole=recv; while (whole && *whole=='&') whole=deref(whole);
+    /* A Json is a handle that all its holders change: `&Json` suffices, and no reference points into one. Where the type is not known
+     * here and it may be one, the borrow checker decides. */
+    bool handle=!f && (eq(whole,"Json") || (unknown(whole) && !part_of_shared(s,target) && (eq(name,"push") || eq(name,"set") || eq(name,"remove"))));
+    if (method && !vague && target && !handle && (f?f->param_count && f->params[0].is_self && f->params[0].self_ref && f->params[0].self_mut:clack_mutates_receiver(name)) &&
+        ((recv && shared_way(recv)) || behind_shared(s,target)))
+        error(s,"CL3008",e->span,"cannot be changed through a shared reference","Take &mut self or a &mut reference.");
     if (f && !method && in_c(s,f)) { ext=f; f=NULL; }
     if ((f || ext) && !method) io=false;  /* a module of this program named like the library's; the function has its own effects */
     if (io || eq(name,"println")||eq(name,"println!")||eq(name,"print")||eq(name,"eprintln")||eq(name,"eprint")||eq(name,"read_line")) effects(s,e->span,2);
@@ -909,13 +953,15 @@ static char *infer(Sema *s,Expr *e) {
     case EXPR_BLOCK: return block(s,e);
     case EXPR_UNARY:
         a=visit(s,operand(e));
+        if (e->op==TOK_AMP && e->is_mut_ref && behind_shared(s,operand(e)))
+            error(s,"CL3008",e->span,"cannot be changed through a shared reference","A &mut needs a mutable reference all the way.");
         if (e->op==TOK_AMP) return wrap(s,e->is_mut_ref?"&mut ":"&",a,"");
         if (e->op==TOK_STAR) return deref(a);
         if (e->op==TOK_MINUS && eq(a,"bool")) error(s,"CL3003",e->span,"expected numeric operand",NULL);
         return a;
     case EXPR_ASSIGN: case EXPR_BINARY: case EXPR_RANGE:
         a=visit(s,e->lhs); b=visit(s,e->rhs);
-        if (!s->too_deep && e->kind==EXPR_ASSIGN && !writable(s,e->lhs))
+        if (!s->too_deep && e->kind==EXPR_ASSIGN && (!writable(s,e->lhs) || behind_shared(s,e->lhs)))
             error(s,"CL3008",e->span,"assignment to an immutable place","Use let mut or a mutable reference.");
         if (e->op==TOK_ANDAND || e->op==TOK_OROR) {
             check_type(s,e->lhs,"bool",a); check_type(s,e->rhs,"bool",b); return "bool";
@@ -1002,18 +1048,20 @@ static char *infer(Sema *s,Expr *e) {
         check_type(s,e->cond,"bool",visit(s,e->cond));
         a=visit(s,e->then_branch); b=visit(s,e->else_branch);
         if (!e->else_branch) return "()";
-        check_type(s,e->else_branch,a,b); return unknown(a)?b:a;
+        check_type(s,e->else_branch,a,b); return joined(a,b);
     case EXPR_MATCH: {
         bool has_guard=false, has_unguarded_catchall=false;
         a=visit(s,e->cond?e->cond:e->lhs); b="!";
         for (int i=0;i<e->arm_count;i++) {
             MatchArm *arm=&e->arms[i]; pattern(s,arm->pat,a,true,false);
+            Expr *over=e->cond?e->cond:e->lhs;  /* `match &mut r` of an r that is a shared reference: its parts cannot be changed */
+            if (over && over->kind==EXPR_UNARY && over->is_mut_ref && shared_way(a)) for (Binding *b=s->env;b!=save;b=b->next) b->shared=true;
             if (arm->guard) has_guard=true;
             else if (!arm->pat || arm->pat->kind==PAT_WILDCARD || arm->pat->kind==PAT_IDENT)
                 has_unguarded_catchall=true;
             check_type(s,arm->guard,"bool",visit(s,arm->guard));
             char *body=visit(s,arm->body);
-            check_type(s,arm->body,b,body); if (unknown(b)) b=body;
+            check_type(s,arm->body,b,body); b=joined(b,body);
             s->env=save;
         }
         if (has_guard && !has_unguarded_catchall) effects(s,e->span,1);
@@ -1036,6 +1084,8 @@ static char *infer(Sema *s,Expr *e) {
                 star->kind=EXPR_UNARY; star->op=TOK_STAR; star->rhs=operand(over); star->span=over->span;
                 star->resolved_type=a+10; over->rhs=star; over->resolved_type=a=a+5;
             }
+            if (over->kind==EXPR_UNARY && over->is_mut_ref && shared_way(a))
+                error(s,"CL3008",over->span,"elements cannot be changed through a shared reference",a);
             if (over->kind==EXPR_RANGE && over->lhs) b=over->lhs->resolved_type;
             else if (!strncmp(a,"&mut ",5)) {   /* what it hands out are references, to elements whose type is known for an array only */
                 char *held=deref(a);
@@ -1150,10 +1200,6 @@ static Item *type_named(Sema *s,const char *n) {
         Item *it=i<s->p->struct_count?s->p->all_structs[i]:s->p->all_enums[i-s->p->struct_count];
         if (eq(it->name,n)) return it;
     }
-    return NULL;
-}
-static Item *alias_named(Sema *s,const char *n) {
-    for (Item *a=s->aliases;a;a=a->next_alias) if (eq(a->name,n)) return a;
     return NULL;
 }
 static void one_name_each(Sema *s) {

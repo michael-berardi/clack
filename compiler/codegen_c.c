@@ -1878,7 +1878,9 @@ static Value block(CG *g,Expr *e,Text expected) {
  * the borrow checker knew the kind. */
 static bool lent_mut(Expr *e,Value v) {
     Text said=e->resolved_type;
-    return v.type && *v.type=='&' && (!said || *said!='&' || !strncmp(said,"&mut ",5));
+    if (!v.type || *v.type!='&') return false;
+    for (;said && *said=='&';said+=5) if (strncmp(said,"&mut ",5)) return false;  /* a shared one on the way */
+    return true;
 }
 /* What a reference points to, as a place. The reference itself is worked out once. */
 static Value pointed(CG *g,Value v) {
@@ -1894,8 +1896,7 @@ static Value branch(CG *g,Expr *e,Text want) {
     Value x=match?eval(g,cond,NULL):argument(g,cond,"bool");
     bool lent=false,was=g->lent;
     if (match) {
-        Text t=deref(g,x).type;
-        lent=lent_mut(cond,x) && (option(t) || result(t) || generic(t,"Tuple") || user_type(g,t));
+        lent=lent_mut(cond,x);
         if (lent) x=pointed(g,x);
         else { x=deref(g,x); if (!x.movable) x=copy(g,x); }
     }

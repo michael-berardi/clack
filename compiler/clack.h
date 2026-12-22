@@ -553,6 +553,7 @@ typedef struct MirLocal {
     bool is_linear;
     bool is_copy;
     bool is_param;
+    bool view;              /* a copy of a part of what a shared reference refers to: every use of it makes another */
     signed char refs;       /* its value, or what it refers to, can hold references: 1 yes, -1 no, 0 not known */
     TypeExpr *full;         /* the whole type, with what a container holds, where it is known; type_name leaves that out */
     Span span;
@@ -567,6 +568,7 @@ typedef struct MirInst {
     int64_t int_val;
     double float_val;
     char *str_val;
+    char *part;           /* the one field of src1 that is read, lent or written; for a value being put together or taken apart, the field it goes to or comes from; NULL: all of it, or not known */
     Expr *expr_ref;       /* original expression for contract prover */
     Span span;
     bool proved_safe;     /* set ONLY by verify.c when statically discharged */
@@ -615,6 +617,8 @@ typedef struct MirProgram {
     char mir_sha256[65];
 } MirProgram;
 
+/* Library methods that change what they are called on. */
+bool clack_mutates_receiver(const char *method);
 bool clack_build_and_check_mir(Arena *arena, const SemaProgram *sema,
                                MirProgram *out_mir, DiagList *diags);
 
