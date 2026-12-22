@@ -49,8 +49,9 @@ fn main() {
     println!("{} {}", v[i], std::ml::dot_f32(&v, &v));
 }
 CL
-leaks() {  # what, binary
-  if LC_ALL=C grep -a -F -e "$tmp" -e "$HOME/" -e '.clack-' "$2" > /dev/null; then echo "FAIL $1"; strings -a "$2" | grep -F -e "$tmp" -e "$HOME/" -e '.clack-'; exit 1; fi
+leaks() {  # what, binary; `.clack-1234-..` is a folder of the cache, `%s.clack-XXXXXX` only the pattern of a name
+  local found; found=$(LC_ALL=C strings -a "$2" | LC_ALL=C grep -F -e "$tmp" -e "$HOME/" -e '.clack-' | LC_ALL=C grep -v '^%s\.clack-XXXXXX$' || true)
+  if [ -n "$found" ]; then echo "FAIL $1"; echo "$found"; exit 1; fi
   echo "ok   $1"
 }
 export CLACK_CACHE_DIR="$tmp/home/cache"

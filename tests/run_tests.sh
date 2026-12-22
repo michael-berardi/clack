@@ -547,7 +547,7 @@ open(port_file, "w").write(str(srv.server_address[1]))
 srv.serve_forever()
 PYSRV
 HTTP_SRV_PID=$!
-for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$TMP/http_port.txt" ] && break; sleep 0.05; done
+for _ in $(seq 1 200); do [ -s "$TMP/http_port.txt" ] && break; sleep 0.05; done
 HTTP_PORT=$(cat "$TMP/http_port.txt" 2>/dev/null || echo 0)
 if "$CLACK" run "$TMP/v03_http.cl" -- "http://127.0.0.1:$HTTP_PORT" | grep -q "v03_http_sse=ok"; then
   pass "v03/http-get-post-sse-streaming"
