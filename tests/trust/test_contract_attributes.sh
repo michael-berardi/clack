@@ -44,6 +44,19 @@ impl T {
 }
 fn main() { let t = T { v: 1 }; println!("{}", t.f()); }
 E
+for own in 'mod files { pub fn old(age: i64) -> i64 { age - 30 } }' 'fn old(age: i64) -> i64 { age - 30 }' 'struct T { v: i64 } impl T { fn old(&self, k: i64) -> i64 { k - 30 } }'; do
+  says run "2" 0 "old(..) in a contract is the value before, beside: $own" <<< "$own
+fn put(a: &mut i64) ensures { *a == old(*a) + 1 } { *a = *a + 1; }
+fn main() { let mut a = 1; put(&mut a); println!(\"{}\", a); }"
+  says run "panic: ensures failed" 1 "and a wrong one stops the program" <<< "$own
+#[ensures(*a == old(*a) - 30)]
+fn put(a: &mut i64) { *a = *a + 1; }
+fn main() { let mut a = 1; put(&mut a); println!(\"{}\", a); }"
+done
+says "verify --strict" "unproved requires obligation in main" 1 "on an extern function, where the program is verified" <<'E'
+extern "C" { #[axiom] #[requires(k > 0)] fn abs(k: i32) -> i32; }
+fn main() { println!("{}", unsafe { abs(0) }); }
+E
 wrong="a contract attribute belongs on a function"
 says check "$wrong" 1 "not on a struct" <<< '#[ensures(result >= 0)]
 struct S { a: i64 }

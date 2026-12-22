@@ -301,10 +301,11 @@ fi
 # 12. Dedicated trust regression scripts (cited in docs/RATTLE_COMPARISON.md)
 for ts in "$ROOT"/tests/trust/test_*.sh; do
   tname="$(basename "$ts")"
-  if bash "$ts" >/dev/null 2>&1; then
+  if bash "$ts" >"$TMP/trust.log" 2>&1; then
     pass "trust-script/$tname"
   else
     fail "trust-script/$tname"
+    { grep '^FAIL' "$TMP/trust.log" || tail -8 "$TMP/trust.log"; } | head -8 | cut -c1-400 | sed 's/^/         /'
   fi
 done
 

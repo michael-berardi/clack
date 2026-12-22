@@ -963,7 +963,11 @@ static Item *type_fn(Lower *l,Expr *target,const char *n,const char **type);
 /* Whether this puts a value together: a variant, a struct, `Some`, `vec!`. A function of the program with such a name does not. */
 static bool constructor(Lower *l,Expr *e,const char *n) {
     const char *of=NULL;
-    if (e && e->kind==EXPR_CALL && (eq(n,"vec") || type_fn(l,e->callee?e->callee:e->lhs,n,&of))) return false;
+    if (e && e->kind==EXPR_CALL && (eq(n,"vec") || type_fn(l,e->callee?e->callee:e->lhs,n,&of))) {
+        for (int i=0;of && i<l->s->enum_count;i++) if (eq(l->s->all_enums[i]->name,of))
+            for (int j=0;j<l->s->all_enums[i]->variant_count;j++) if (eq(l->s->all_enums[i]->variants[j].name,n)) return true;  /* the variant goes first */
+        return false;
+    }
     if (eq(n,"Some") || eq(n,"Ok") || eq(n,"Err") || eq(n,"vec")) return true;
     for (int i=0;i<l->s->struct_count;i++) if (eq(l->s->all_structs[i]->name,n)) return true;
     for (int i=0;i<l->s->enum_count;i++) {
@@ -1320,7 +1324,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     bool other=method && library && untold(ty(target));
     if (other) { other=false; for (int i=0;i<l->s->fn_count;i++) other|=l->s->all_fns[i]->is_method && eq(l->s->all_fns[i]->name,n); }
     if (other) e->resolved_type="_";
-    const char *of=NULL; Item *made_by=method || known?NULL:type_fn(l,target,n,&of);
+    const char *of=NULL; Item *made_by=method || known || constructor(l,e,n)?NULL:type_fn(l,target,n,&of);
     int dst=temp(l,e);
     if (!method && constructor(l,e,n)) wrap_linear(l,dst,args,count);
     MirInst *call=emit(l,ffi?MIR_FFI_CALL:MIR_CALL,dst,-1,-1,e);

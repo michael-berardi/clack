@@ -670,6 +670,7 @@ static bool relative(Expr *e) { return e && e->path_len>1 && (eq(e->path_segs[0]
  * name, or to the full path of the library function it stands for. */
 static Item *named_fn(Sema *s,Expr *e,const char *name,bool report) {
     if (!name || std_path(e)) return NULL;
+    if (s->contract && e && e->path_len<2 && eq(name,"old")) return NULL;  /* a word of contracts, whatever the program calls its own */
     SemaProgram *p=s->p;
     for (int steps=0;e && e->path_len>1 && steps<64;steps++) {  /* `Alias::new(..)` of a type of this program is that type's */
         char **q=&e->path_segs[e->path_len-2]; Item *a=type_named(s,*q)?NULL:alias_named(s,*q);
@@ -702,7 +703,7 @@ static Item *named_fn(Sema *s,Expr *e,const char *name,bool report) {
     for (int i=0;i<p->impl_count;i++) for (int j=0;j<p->all_impls[i]->method_count;j++) {
         Item *m=p->all_impls[i]->methods[j];
         if (!eq(m->name,name)) continue;
-        if (q && eq(p->all_impls[i]->target_type,q)) return m;
+        if (q && eq(p->all_impls[i]->target_type,q)) { Item *t=type_named(s,q); return t && t->kind==ITEM_ENUM && lookup_variant(t,name)?NULL:m; }  /* a variant goes first */
         if (!any && !q) any=m;
     }
     return any;

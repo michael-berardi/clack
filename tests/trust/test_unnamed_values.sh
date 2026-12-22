@@ -256,6 +256,11 @@ struct H { r: Vec<&Vec<i64>> }
 impl H { fn vec(h: &mut H, s: &Vec<i64>) { h.r.push(s); } }
 fn main() { let mut s = vec![7]; let mut h = H { r: vec![] }; H::vec(&mut h, &s); s = vec![]; println!("{}", h.r[0][0]); }
 E
+refused CL4004 "a variant holds a reference, beside a function of the enum with its name" <<'E'
+enum Op { Add(&Vec<i64>), Sub }
+impl Op { fn Add(k: &Vec<i64>) -> i64 { 1 } }
+fn main() { let mut s = vec![7]; let o = Op::Add(&s); s = vec![]; match o { Op::Add(v) => println!("{}", v[0]), Op::Sub => {} } }
+E
 prints "2 3 4" "functions of the program called new, old and vec" <<'E'
 fn new(k: i64) -> i64 { k + 1 }
 fn old(k: i64) -> i64 { k + 2 }
