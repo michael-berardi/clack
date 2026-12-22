@@ -687,8 +687,10 @@ typedef struct CodegenOpts {
 /* Whether a path (`std::json::parse`) names a function of the standard library. */
 bool clack_is_library_fn(const char *path);
 const char *clack_library_type(const char *path);  /* what a library function returns; NULL when there is none of that name */
-/* How many arguments this method of a String takes; -1 when a String has no such method. */
-int clack_string_method_args(const char *method);
+/* How many arguments a method of a library type (`of` is its name, as `Vec` or `i64`) or a function (`of` is "Vec::", "fs::") takes; false when there is none of that name. */
+bool clack_library_args(const char *of,const char *name,int *least,int *most);
+bool clack_is_library_method(const char *name);
+const char *clack_library_fn(const char *path);  /* the full name of the library function a path means, or NULL */
 bool clack_codegen_c(const SemaProgram *sema, const MirProgram *mir,
                      const SourceSet *ss, const CodegenOpts *opts,
                      StrBuf *out_c, StrBuf *out_h, DiagList *diags);

@@ -386,10 +386,6 @@ static char *joined(Sema *s,char *a,char *b) {
     }
     return unknown(a)?b:a;
 }
-static bool own_method(Sema *s,const char *name) {
-    for (int i=0;i<s->p->fn_count;i++) if (s->p->all_fns[i]->is_method && eq(s->p->all_fns[i]->name,name)) return true;
-    return false;
-}
 static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
     if (!p || !enter(s,p->span)) return;
     EnumVariant *v=lookup_variant(FIND(enum,deref(t)),variant(p));
@@ -708,7 +704,7 @@ static Item *named_method(Sema *s,const char *name,char *recv,bool *vague) {
     while (t && *t=='&') t=deref(t);
     if (eq(t,"Self") && s->self) t=s->self;
     size_t len=t?strcspn(t,"<"):0;
-    bool told=!unknown(t);
+    bool told=!unknown(t) || type_named(s,t);  /* a type of this program may have a name of one letter */
     for (int i=0;i<s->p->impl_count;i++) for (int j=0;j<s->p->all_impls[i]->method_count;j++) {
         const char *of=s->p->all_impls[i]->target_type;
         Item *m=s->p->all_impls[i]->methods[j];
@@ -806,6 +802,38 @@ static bool behind_shared(Sema *s,Expr *e) {
     }
     return false;
 }
+/* `x.iter_mut()` is `&mut x`, and `r.into_iter()` of a reference is that reference lent once more, in a loop or anywhere else; the later
+ * stages need to know only those forms. Not for a type of this program, which may have a method of that name. Where the type of x is not
+ * known here, the borrow checker finds it and does the same. */
+static char *goes_over(Sema *s,Expr *e,const char *name,Expr *on,char *t) {
+    bool mut=eq(name,"iter_mut"),again=eq(name,"into_iter") && t && *t=='&';
+    char *of=t; while (of && *of=='&') of=deref(of);
+    if (!on || e->arg_count || unknown(of) || FIND(struct,of) || FIND(enum,of) || !(mut || again)) return NULL;
+    if (again) {
+        Expr *star=arena_alloc(s->a,sizeof(*star)); memset(star,0,sizeof(*star));
+        star->kind=EXPR_UNARY; star->op=TOK_STAR; star->rhs=on; star->span=on->span; star->resolved_type=deref(t);
+        mut=!strncmp(t,"&mut ",5); on=star;
+    } else t=wrap(s,"&mut ",t,"");
+    if (mut && behind_shared(s,on)) error(s,"CL3008",e->span,"cannot be changed through a shared reference","A &mut needs a mutable reference all the way.");
+    Span at=e->span; memset(e,0,sizeof(*e));
+    e->kind=EXPR_UNARY; e->op=TOK_AMP; e->is_mut_ref=mut; e->rhs=on; e->span=at;
+    return t;
+}
+/* Whether a method or a function of the library gets as many arguments as it takes, where its type is known here. The borrow checker
+ * counts for the others. */
+static void count_args(Sema *s,Expr *e,const char *of,const char *name) {
+    int least,most;
+    if (clack_library_args(of,name,&least,&most) && (e->arg_count<least || e->arg_count>most)) error(s,"CL3006",e->span,"wrong number of arguments",name);
+}
+static void count_function(Sema *s,Expr *e,Expr *target) {
+    if (!target || target->path_len<2) return;
+    char *path=NULL;
+    for (int i=0;i<target->path_len;i++) path=join_path(s,path,target->path_segs[i]);
+    const char *full=clack_library_fn(path),*at;
+    if (!full) full=path;
+    for (at=full+strlen(full);at>full && at[-1]!=':';) at--;
+    count_args(s,e,arena_strndup(s->a,full,(size_t)(at-full)),at);
+}
 static char *call(Sema *s,Expr *e) {
     bool method=e->kind==EXPR_METHOD_CALL;
     Expr *target=e->callee ? e->callee : e->lhs;
@@ -818,6 +846,8 @@ static char *call(Sema *s,Expr *e) {
         if (eq(name,"println") || eq(name,"format")) check_format(s,e);
     }
     char *recv=method ? visit(s,target) : NULL;
+    char *over=method ? goes_over(s,e,name,target,recv) : NULL;
+    if (over) return over;
     if (!method && target && target->kind!=EXPR_IDENT && target->kind!=EXPR_PATH) visit(s,target);
     if (method && s->contract==1 && eq(name,"new"))
         error(s,"CL5002",e->span,".new is not available inside requires",NULL);
@@ -833,19 +863,22 @@ static char *call(Sema *s,Expr *e) {
     Item *f=method?named_method(s,name,recv,&vague):macro?NULL:named_fn(s,target?target:e,name,true),*ext=NULL;
     if (target && std_path(target)) io|=io_path(target);
     char *whole=recv; while (whole && *whole=='&') whole=deref(whole);
+    bool perhaps=f && method && unknown(whole) && !type_named(s,whole) && clack_is_library_method(name);  /* or the library's method of that name */
+    vague|=perhaps;
     /* A Json is a handle that all its holders change: `&Json` suffices, and no reference points into one. Where the type is not known
      * here and it may be one, the borrow checker decides. */
     bool handle=!f && (eq(whole,"Json") || (unknown(whole) && !part_of_shared(s,target) && (eq(name,"push") || eq(name,"set") || eq(name,"remove"))));
     if (method && !vague && target && !handle && (f?f->param_count && f->params[0].is_self && f->params[0].self_ref && f->params[0].self_mut:clack_mutates_receiver(name)) &&
         ((recv && shared_way(recv)) || behind_shared(s,target)))
         error(s,"CL3008",e->span,"cannot be changed through a shared reference","Take &mut self or a &mut reference.");
+    if (method && !f && !vague) count_args(s,e,whole,name);
     if (method && !f && !vague && (eq(whole,"String") || eq(whole,"str"))) {
         static const char *const any[]={"unwrap","expect","unwrap_err","unwrap_or","is_some","is_none","is_ok","is_err",NULL};  /* code generation answers for these */
-        int takes=clack_string_method_args(name); bool known=takes>=0;
+        int least,most; bool known=clack_library_args("String",name,&least,&most);
         for (int i=0;any[i];i++) known|=eq(name,any[i]);
         if (!known) error(s,"CL3009",e->span,"String has no such method",name);
-        else if (takes>=0 && takes!=e->arg_count) error(s,"CL3006",e->span,"wrong number of arguments",name);
     }
+    if (!method && !macro && !f) count_function(s,e,target);
     if (f && !method && in_c(s,f)) { ext=f; f=NULL; }
     if ((f || ext) && !method) io=false;  /* a module of this program named like the library's; the function has its own effects */
     if (io || eq(name,"println")||eq(name,"println!")||eq(name,"print")||eq(name,"eprintln")||eq(name,"eprint")||eq(name,"read_line")) effects(s,e->span,2);
@@ -890,6 +923,7 @@ static char *call(Sema *s,Expr *e) {
             if (m->is_method && eq(m->name,name) && !eq(type(s,m->ret_type),type(s,f->ret_type))) return "_";
         }
     }
+    if (perhaps) return f->ret_type && f->ret_type->kind==TY_REF && f->ret_type->is_mut?"&mut _":"_";  /* no more than how it can be used if it is ours */
     if (f) {
         if (f->ret_type && eq(f->ret_type->name,"Self")) {
             for (int i=0;i<s->p->impl_count;i++) {
@@ -1001,17 +1035,7 @@ static char *infer(Sema *s,Expr *e) {
             error(s,"CL3003",e->span,"arithmetic on bool",NULL);
         return a;
     case EXPR_CAST: visit(s,operand(e)); return type(s,e->cast_type);
-    case EXPR_METHOD_CALL: {
-        /* `x.iter_mut()` is `&mut x`, in a loop or anywhere else; the later stages need to know only that form. */
-        Expr *on=e->callee?e->callee:e->lhs;
-        if (eq(name,"iter_mut") && !e->arg_count && on && !own_method(s,"iter_mut")) {
-            Span at=e->span; memset(e,0,sizeof(*e));
-            e->kind=EXPR_UNARY; e->op=TOK_AMP; e->is_mut_ref=true; e->rhs=on; e->span=at;
-            return infer(s,e);
-        }
-        return call(s,e);
-    }
-    case EXPR_CALL: case EXPR_MACRO_CALL: return call(s,e);
+    case EXPR_CALL: case EXPR_METHOD_CALL: case EXPR_MACRO_CALL: return call(s,e);
     case EXPR_FIELD: {
         a=visit(s,e->lhs?e->lhs:e->callee);
         if (s->contract==1 && eq(name,"new")) error(s,"CL5002",e->span,".new is not available inside requires","Use the entry value, not a post-state value.");

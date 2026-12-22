@@ -659,7 +659,7 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
             if (!refers_to(canon(g,t+need),canon(g,x.type+have))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
             for (;have>need;have--) x=val(x.type+1,fmt(g,"(*(%s))",x.code));
             for (;have<need;have++) {  /* a named reference is lent in place, so the callee can point it elsewhere */
-                if (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX)) x=copy(g,x);
+                if (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && !(e->kind==EXPR_UNARY && e->op==TOK_STAR))) x=copy(g,x);
                 x=val(fmt(g,"&%s",x.type),fmt(g,"&(%s)",x.code)); e=NULL;
             }
             return x;
@@ -698,6 +698,7 @@ static Value part(CG *g,Expr *e,Text t) {
     bool amp=e->kind==EXPR_UNARY && e->op==TOK_AMP,ref=amp || (said && *said=='&');
     bool shared=amp?!e->is_mut_ref:said && *said=='&' && strncmp(said,"&mut ",5);
     if (e->kind==EXPR_IDENT) { Text held=lookup(g->vars,path(g,e)).type; ref=held && *held=='&'; }
+    else if (e->full) { ref=e->full->kind==TY_REF; shared=ref && !e->full->is_mut; }  /* the type checker may not have known */
     if (!ref || (shared && (eq(said,"&String") || eq(said,"&str")))) return argument(g,e,t);
     Value x=eval(g,e,"&_");
     if (shared && eq(x.type,"&String")) x=deref(g,x);
@@ -1000,6 +1001,78 @@ static const Builtin *builtin(Text n) {
     }
     return NULL;
 }
+/* How many arguments every method and every function of the library takes, by the type or the module it belongs to: `name:n`, or `name:least-most`.
+ * The checks before code generation ask here, too, and tests/trust/test_library_args.sh goes through all of it. */
+static const struct { Text of,take; } library_takes[]={
+    {"String","len:0 is_empty:0 as_str:0 as_bytes:0 bytes:0 parse_i64:0 parse_f64:0 to_string:0 clone:0 trim:0 to_lower:0 to_upper:0 "
+        "to_lowercase:0 to_uppercase:0 lines:0 nfc:0 find:1 rfind:1 contains:1 starts_with:1 ends_with:1 eq:1 split:1 concat:1 push:1 "
+        "push_str:1 replace:2 slice:2"},
+    {"Vec","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 pop:0 first:0 last:0 get:1 push:1 join:1 insert:2 set:2"},
+    {"Map","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 keys:0 get:1 contains:1 contains_key:1 has:1 remove:1 insert:2 "
+        "set:2"},
+    {"Option","is_some:0 is_none:0 is_ok:0 is_err:0 unwrap:0 unwrap_err:0 clone:0 to_string:0 expect:1 unwrap_or:1"},
+    {"Result","is_some:0 is_none:0 is_ok:0 is_err:0 unwrap:0 unwrap_err:0 clone:0 to_string:0 expect:1 unwrap_or:1"},
+    {"Json","len:0 clone:0 to_string:0 is_null:0 is_bool:0 is_int:0 is_float:0 is_str:0 is_array:0 is_object:0 as_bool:0 as_i64:0 as_f64:0 "
+        "as_str:0 as_string:0 stringify:0 stringify_pretty:0 stringify_canonical:0 is_some:0 is_none:0 is_ok:0 is_err:0 unwrap:0 "
+        "unwrap_err:0 expect:1 unwrap_or:1 get:1 at:1 has:1 remove:1 push:1 eq:1 set:2"},
+    {"number","clone:0 to_string:0 wrapping_neg:0 wrapping_add:1 wrapping_sub:1 wrapping_mul:1 wrapping_div:1 wrapping_rem:1 wrapping_shl:1 "
+        "wrapping_shr:1"},
+    {"io::","read_stdin:0 print:1 println:1 eprintln:1 eprint:1 flush:0 is_tty:0 read_line:0"},
+    {"fs::","read_to_string:1 read_bytes:1 write:2 write_str:2 write_atomic:2 append:2 append_str:2 create_dir_all:1 remove_file:1 "
+        "remove_dir_all:1 copy:2 rename:2 exists:1 is_file:1 is_dir:1 file_size:1 canonicalize:1 mmap_open:1 mmap_len:1 "
+        "mmap_read_bytes:3 mmap_read_f32:3 mmap_read_f16_as_f32:3 mmap_read_bf16_as_f32:3 mmap_advise:2 mmap_lock:1 mmap_close:1 "
+        "read_dir:1"},
+    {"path::","join:2 parent:1 file_name:1 extension:1 stem:1"},
+    {"env::","args:0 set_var:2 current_dir:0 home_dir:0 temp_dir:0 os:0 arch:0 var:1"},
+    {"process::","run:1-3 shell:1 exit:1 run_timeout:4 run_batch:2 pipe_spawn:1-3 pipe_write:2 pipe_read_line:2 pipe_close_stdin:1 pipe_wait:1 "
+        "pipe_kill:1"},
+    {"term::","raw_enter:0 raw_exit:0 cols:0 rows:0 read_key:1"},
+    {"http::","request:5 get:1 post_json:3 sse_open:5 sse_status:1 sse_error:1 sse_close:1 sse_next:1"},
+    {"net::","tcp_connect:3 tcp_listen:2 tcp_accept:1 unix_connect:1 unix_listen:1 read:2 write:2 close:1"},
+    {"thread::","spawn:2 join:1 available_parallelism:0 set_affinity:1"},
+    {"sync::","mutex_new:0 mutex_lock:1 mutex_unlock:1 mutex_drop:1 channel_new:0 channel_send:2 channel_recv:1 channel_try_recv:1 "
+        "channel_close:1 channel_drop:1 atomic_new:1 atomic_load:2 atomic_store:3 atomic_fetch_add:3 atomic_cas:4 atomic_drop:1"},
+    {"ipc::","shm_create:2 shm_open:1 shm_write:3 shm_read:3 shm_close:1 shm_unlink:1"},
+    {"float::","set_flush_denormals:1 get_flush_denormals:0"},
+    {"ml::","f16_to_f32:1 f32_to_f16:1 bf16_to_f32:1 f32_to_bf16:1 fp8_e4m3_to_f32:1 f32_to_fp8_e4m3:1 fp8_e5m2_to_f32:1 f32_to_fp8_e5m2:1 "
+        "dot_f32:2 dot_f64:2 dot_i8:2 dot_q8_f32:3 dequant_i8_f32:3 dequant_q4_f32:2 matmul_f32:5 softmax_f32:1 rmsnorm_f32:3 "
+        "gelu_f32:1 silu_f32:1 bytes_to_f32:1 f32_to_bytes:1"},
+    {"json::","parse:1 stringify:1 stringify_pretty:1 stringify_canonical:1"},
+    {"crypto::sha256::","hex:1 str:1 file:1"},
+    {"encoding::hex::","encode:1 decode:1"},
+    {"encoding::base64::","encode:1 decode:1"},
+    {"time::","unix_secs:0 unix_ms:0 monotonic_ns:0 sleep_ms:1"},
+    {"math::","sin:1 cos:1 tan:1 asin:1 acos:1 atan:1 atan2:2 sinh:1 cosh:1 tanh:1 exp:1 exp2:1 expm1:1 log:1 log2:1 log10:1 log1p:1 erf:1 "
+        "erfc:1 sqrt:1 cbrt:1 pow:2 hypot:2 fma:3 copysign:2 floor:1 ceil:1 round:1 trunc:1 abs:1 min:2 max:2 clamp:3 isfinite:1 "
+        "isnan:1 isinf:1 signbit:1"},
+    {"regex::","is_match:2 replace_all:3"},
+    {"unicode::","nfc:1"},
+    {"Json::","null:0 bool:1 int:1 float:1 str:1 array:0 object:0"},
+    {"String::","new:0 from:1"},
+    {"Vec::","new:0 with_capacity:1"},
+    {"Map::","new:0 with_capacity:1"}
+};
+/* Finds what `of.name(..)` or, with `::` at the end of `of`, `of::name(..)` takes. False when there is none of that name. */
+bool clack_library_args(Text of,Text name,int *least,int *most) {
+    size_t n=name?strlen(name):0;
+    of=string(of)?"String":of && *of=='['?"Vec":integer(of)?"number":of;
+    for (size_t i=0;n && i<sizeof(library_takes)/sizeof(library_takes[0]);i++) if (eq(of,library_takes[i].of))
+        for (Text at=library_takes[i].take;at;at=strchr(at,' ')) {
+            at+=*at==' ';
+            if (strncmp(at,name,n) || at[n]!=':') continue;
+            char *end; *least=(int)strtol(at+n+1,&end,10); *most=*end=='-'?(int)strtol(end+1,NULL,10):*least;
+            return true;
+        }
+    return false;
+}
+/* Whether some type of the library has a method of this name. */
+bool clack_is_library_method(Text name) {
+    int a,b;
+    for (size_t i=0;i<sizeof(library_takes)/sizeof(library_takes[0]);i++) if (!strchr(library_takes[i].of,':') && clack_library_args(library_takes[i].of,name,&a,&b)) return true;
+    return false;
+}
+/* The library function a path means, under its full name; NULL when it means none. */
+Text clack_library_fn(Text path) { const Builtin *b=builtin(path); return b?b->name:NULL; }
 bool clack_is_library_fn(const char *path) { return builtin(path)!=NULL; }
 const char *clack_library_type(const char *path) { const Builtin *b=builtin(path); return b?b->ret:NULL; }
 static Text join_arg(CG *g,Text args,Text next) { return *args?fmt(g,"%s, %s",args,next):next; }
@@ -1401,19 +1474,10 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
     error(g,e->span,fmt(g,"unknown container method '%s'",n));
     return unit();
 }
-int clack_string_method_args(Text n) {
-    static const struct { Text name; int args; } methods[]={
-        {"len",0},{"is_empty",0},{"as_str",0},{"as_bytes",0},{"bytes",0},{"parse_i64",0},{"parse_f64",0},{"to_string",0},{"clone",0},
-        {"trim",0},{"to_lower",0},{"to_upper",0},{"to_lowercase",0},{"to_uppercase",0},{"lines",0},{"nfc",0},
-        {"find",1},{"rfind",1},{"contains",1},{"starts_with",1},{"ends_with",1},{"eq",1},{"split",1},{"concat",1},{"push",1},{"push_str",1},
-        {"replace",2},{"slice",2}};
-    for (size_t i=0;i<sizeof(methods)/sizeof(methods[0]);i++) if (eq(n,methods[i].name)) return methods[i].args;
-    return -1;
-}
 static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
     Text s=x.code;
-    int takes=clack_string_method_args(n);  /* the type checker has said so already, where it knew that this is a String */
-    if (takes<0) { error(g,e->span,fmt(g,"String has no method '%s'",n)); return unit(); }
+    int takes,most;  /* the type checker has said so already, where it knew that this is a String */
+    if (!clack_library_args("String",n,&takes,&most)) { error(g,e->span,fmt(g,"String has no method '%s'",n)); return unit(); }
     if (takes!=e->arg_count) { error(g,e->span,fmt(g,"String method '%s' takes %d argument%s",n,takes,takes==1?"":"s")); return unit(); }
     if (eq(n,"len")) return val("usize",fmt(g,"%s.len",s));
     if (eq(n,"is_empty")) return val("bool",fmt(g,"(%s.len == 0)",s));
@@ -2070,7 +2134,7 @@ static Value unary(CG *g,Expr *e,Text want) {
         if (string(a.type) && !e->is_mut_ref && !(want && *want=='&')) return a;
         return adapt(g,a,fmt(g,"&%s",a.type),sub);
     }
-    if (e->op==TOK_STAR) return deref(g,a);
+    if (e->op==TOK_STAR) return a.type && *a.type=='&'?val(a.type+1,fmt(g,"(*(%s))",a.code)):a;  /* one level: `*q` of a `&mut &mut T` is the `&mut T` */
     if (e->op==TOK_MINUS) {
         if (floating(a.type)) return val(a.type,fmt(g,"(-%s)",a.code));
         if (eq(a.type,"i64")) {
@@ -2128,7 +2192,7 @@ static Value expr(CG *g,Expr *e,Text want) {
         return binary(g,e,e->op,a,b,false);
     }
     case EXPR_ASSIGN:return assign(g,e);
-    case EXPR_CAST:return adapt(g,expr(g,operand(e),NULL),type(g,e->cast_type),e);
+    case EXPR_CAST:return adapt(g,expr(g,operand(e),NULL),type(g,e->cast_type),operand(e));
     case EXPR_FIELD:return field_expr(g,e);
     case EXPR_INDEX:return index_expr(g,e,NULL,TOK_EQ);
     case EXPR_ARRAY_LIT:case EXPR_ARRAY_REPEAT:return vector_literal(g,e,want);
