@@ -349,6 +349,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     char msg[256]; snprintf(msg,sizeof(msg),"type mismatch: expected %s, found %s",want,got);
     error(s,"CL3003",e->span,msg,NULL);
 }
+void clack_check_type(Arena *a,DiagList *d,Expr *e,char *want,char *got) { Sema s={.a=a,.d=d}; check_type(&s,e,want,got); }
 /* `near`: 2 when the item is of the module itself or a `use` says its name, 1 when a `use` of everything brings it in, 0 when
  * it is merely the only one of that name. */
 typedef struct { Item *item; int fits,near; } Found;

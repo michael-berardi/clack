@@ -570,6 +570,8 @@ typedef struct MirLocal {
 typedef enum { REACH_UNKNOWN, REACH_OWNED, REACH_MUT, REACH_SHARED } Reach;
 Reach clack_reach_type(const TypeExpr *t);
 Reach clack_reach(const Expr *e);
+/* Reports it when `e`, of the type `got`, cannot go where a `want` is; a literal becomes one. */
+void clack_check_type(Arena *a,DiagList *d,Expr *e,char *want,char *got);
 
 typedef struct MirInst {
     MirOp op;

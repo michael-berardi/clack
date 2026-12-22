@@ -5,7 +5,8 @@ Enumerates  what holds it (Option, Result, Vec, Map, array, tuple, struct, enum,
           x where that lives (variable, parameter, behind & and &mut, field, element, loop variable, match binding)
           x how it is read (as it is, *, field, index, every accessor, clone, into_iter, iter, iter_mut, match, ?, & and &mut)
           x where the value goes (let, block, if, match arm, assignment, literals, argument, receiver, return, cast, statement)
-          x how often and what happens then (once, twice in turn, twice at once, the place used again, the place changed meanwhile).
+          x how often and what happens then (once, twice in turn, twice at once, the place used again, the place changed meanwhile, all of
+            the Vec replaced through it: `*x = ..`).
 Each program is written once and is valid syntax for both compilers. Where Clack lends on purpose what rustc would move (a loop over a
 `&mut` variable, a match on what is behind a `&mut` or in an element), rustc gets the lending spelled out: «Clack‖Rust».
 
@@ -159,12 +160,14 @@ def eater(z, kind):
     p = Prog(); n = f'{kind}_{z[0]}_{z[1]}'
     if kind == 'both': return n, f'fn {n}(«‖mut »a: {zty(z)}, «‖mut »b: {zty(z)}) {{ {p.touch(z, "b") if z[0] != "ref" else p.look(z, "b")} {p.look(z, "a")} }}'
     return n, f'fn {n}(«‖mut »a: {zty(z)}) {{ {p.touch(z, "a") if z[0] != "ref" else p.look(z, "a")} }}'
-USES = ('once', 'turn', 'atonce', 'again', 'changed', 'rest')
+USES = ('once', 'turn', 'atonce', 'again', 'changed', 'rest', 'replaced')
+def replaced(s): return re.sub(r'([\w.()*\[\]]+)\.push\(7\);', r'*\1 = vec![7, 8, 9];', s)
 def then(p, use, w, c, one, z):
     """one(k) -> (open, do, look, close) for the k-th read."""
     o1, d1, l1, c1 = one(1); src = ('own', c)
     if use == 'once': return f'{o1} {d1} {l1}{c1}'
     if use == 'write': return f'{o1} {one.write(1)}{c1}'
+    if use == 'replaced': return f'{o1} {replaced(one.write(1))}{c1} {p.look(src, w.P)}' if one.write(1) else None
     if use == 'again': return f'{o1} {d1}{c1} {p.look(src, w.P)}'
     if use == 'changed': return f'{o1} {p.touch(src, w.P)} {l1}{c1}'
     if use == 'rest': return f'{o1} {d1} println!("{{}}", {w.rest}); {l1}{c1}' if w.rest else None

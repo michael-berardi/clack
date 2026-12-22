@@ -1245,6 +1245,22 @@ static TokenKind compound(TokenKind k) {
     default:return TOK_EQ;
     }
 }
+/* What is assigned through a reference whose type only became known here: a number, a `bool`, a `char` or a String gets no other type. */
+static void assigned(Lower *l,TypeExpr *want,Expr *e) {
+    static const char *const plain[]={"i8","i16","i32","i64","i128","isize","u8","u16","u32","u64","u128","usize","f32","f64","bool","char","String",NULL};
+    bool one=false;
+    for (int i=0;want && want->kind==TY_NAMED && plain[i];i++) one|=eq(want->name,plain[i]);
+    if (!one || !e || l->d->error_count) return;
+    bool sum=e->kind==EXPR_BINARY && (e->op==TOK_PLUS || e->op==TOK_MINUS || e->op==TOK_STAR || e->op==TOK_SLASH || e->op==TOK_PERCENT || e->op==TOK_AMP || e->op==TOK_PIPE || e->op==TOK_CARET);
+    if (sum || (e->kind==EXPR_BINARY && (e->op==TOK_SHL || e->op==TOK_SHR))) {  /* as wide as what is in it, a literal as wide as needed */
+        assigned(l,want,e->lhs); if (sum) assigned(l,want,e->rhs);
+        return;
+    }
+    if (e->kind==EXPR_UNARY && e->op==TOK_MINUS && operand(e) && operand(e)->kind!=EXPR_INT) { assigned(l,want,operand(e)); return; }
+    char *got=ty(e);
+    if (untold(got) && e->full && e->full->kind==TY_NAMED && e->full->name) got=e->full->name;
+    clack_check_type(l->a,l->d,e,want->name,got);
+}
 static int lower(Lower *l,Expr *e) {
     if (e && e==l->done) { l->done=NULL; l->want=NULL; return l->done_x; }
     int x=lower_any(l,e);
@@ -1298,6 +1314,7 @@ static int lower_any(Lower *l,Expr *e) {
             if (operand(at) && eq(ty(operand(at)),"_") && outermost(operand(at)->full,"_")==REACH_OWNED && !l->d->error_count)
                 diag_add(l->d,DIAG_ERROR,"CL3008",at->span,"assignment to an immutable place","This is not a reference, so there is nothing `*` could change.");
         changes(l,e->lhs,false);
+        if (e->lhs && dereference(e->lhs) && eq(ty(e->lhs),"_") && !l->f->ast_item->generic_count) assigned(l,place_type(l,e->lhs),e->rhs);
         if (root<0) root=value_base(l,x);  /* `f(h).p = ..` writes to what the call returned a reference to */
         if (root>=0 && root!=x) {
             /* A projected write also changes the owner. The field slot

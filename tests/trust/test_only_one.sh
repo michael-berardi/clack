@@ -51,6 +51,34 @@ refused "twice by ?" 'CL400[34]' "fn f(o: Option<&mut Vec<i64>>) -> Option<i64> 
 refused "an Option taken twice" CL4003 "fn main() { $v let o = Some(&mut v); let a = o.unwrap(); let b = o.unwrap(); a.push(1); b.push(2); }"
 refused "a struct given away, then its field" CL4003 "fn eat(h: H) { h.r.push(1); } fn main() { $v let h = H { r: &mut v, n: 1 }; eat(h); h.r.push(2); }"
 refused "a match on an enum that took it, then again" CL4003 "fn main() { $v let e = E::One(&mut v); let f = e; match e { E::One(r) => r.push(1), E::Nil => {} } match f { E::One(r) => r.push(1), E::Nil => {} } }"
+# Twice out of an element, of a field that holds one, through two `&mut` to one place, out of a loop over a kept `into_iter()`.
+two() {  # what, error, what comes before, how each of the two is made
+  refused "twice $1" "$2" "fn main() { let yes = true; $v $3 let a = $4; let e: &i64 = &a[0]; let b = $4; wipe(b); println!(\"{}\", *e); }"
+}
+for how in 'list.get(0).unwrap()' 'list.first().unwrap()' 'list.last().unwrap()' '{ list[0] }'; do two "$how" 'CL[34]00[348]' 'let list = vec![&mut v];' "$how"; done
+two 'm.get("k").unwrap()' 'CL[34]00[348]' 'let mut m: Map<String, &mut Vec<i64>> = Map::new(); m.insert("k", &mut v);' 'm.get("k").unwrap()'
+for how in 't.0.unwrap()' '{ t.0 }.unwrap()' '(if yes { t.0 } else { None }).unwrap()'; do two "$how" 'CL400[34]' 'let t: (Option<&mut Vec<i64>>, i64) = (Some(&mut v), 1);' "$how"; done
+refused "twice through two &mut to an Option" 'CL[34]00[348]' "fn main() { $v let mut o = Some(&mut v); let r1 = &mut o; let a = r1.unwrap(); let e: &i64 = &a[0]; let r2 = &mut o; let b = r2.unwrap(); wipe(b); println!(\"{}\", *e); }"
+refused "twice by * of a &mut Option" 'CL[34]00[348]' "fn main() { $v let mut o = Some(&mut v); let r = &mut o; let p = *r; let q = *r; let a = p.unwrap(); let e: &i64 = &a[0]; wipe(q.unwrap()); println!(\"{}\", *e); }"
+refused "a copy of an Option of a &mut" CL3008 "fn main() { $v let o = Some(&mut v); let p = o.clone(); let a = o.unwrap(); let e: &i64 = &a[0]; wipe(p.unwrap()); println!(\"{}\", *e); }"
+refused "a kept into_iter(), then the list" CL4003 "fn main() { $v let list = vec![&mut v]; let it = list.into_iter(); for x in it { let e: &i64 = &x[0]; for y in list { wipe(y); } println!(\"{}\", *e); } }"
+refused "into_iter() of * of what a match on a & shows" CL3008 "fn main() { $v let o = Some(vec![&mut v]); match &o { Some(q) => { let it = (*q).into_iter(); for x in it { x.push(1); } }, None => {} } }"
+for how in 'for x in &list { wipe(x.unwrap()); }' 'for x in list.iter() { wipe(x.unwrap()); }' 'match &list[0] { Some(x) => wipe(x), None => {} }' 'let p = &list; let q = p[0]; wipe(q.unwrap());'; do
+  refused "through a &: $how" CL3008 "fn main() { $v let list: Vec<Option<&mut Vec<i64>>> = vec![Some(&mut v)]; $how }"
+done
+# A loop over what a loop over a `&` shows changes nothing, also where the type is not written.
+for how in 'q.iter_mut()' 'q.v.iter_mut()'; do
+  refused "$how of what a loop over a & shows" CL3008 "struct P { v: Vec<i64> } fn main() { let l: $([ "$how" = 'q.iter_mut()' ] && echo 'Vec<Vec<i64>> = vec![vec![1]]' || echo 'Vec<P> = vec![P { v: vec![1] }]'); for q in &l { for x in $how { *x = 2; } } }"
+done
+# `*x = ..` where the type checker does not know x: the borrow checker does, and what is assigned is what x refers to.
+for how in 'let o = Some(&a); let x = o.unwrap(); *x = 2;' 'let l = vec![&a]; for x in l { *x = 2; }' 'let r = &mut a; let l = vec![&r]; let x = l[0]; **x = 2;' 'let o = Some(a); let x = o.unwrap(); *x = 2;'; do
+  refused "assigned through no &mut: $how" CL3008 "fn main() { let mut a: i64 = 1; $how println!(\"{}\", a); }"
+done
+refused "assigned while it is lent" CL4004 "fn main() { $v let o = Some(&mut v); let x = o.unwrap(); let e: &i64 = &x[0]; *x = vec![7]; println!(\"{}\", *e); }"
+refused "a reference stored that does not last" CL4005 "fn main() { let a: i64 = 1; let mut k = &a; let o = Some(&mut k); let x = o.unwrap(); { let b: i64 = 9; *x = &b; } println!(\"{}\", *k); }"
+for how in 300 -1 n 'n * 2' '"no"' 1.5 'if n > 5 { 300 } else { 4 }'; do
+  refused "a u8 behind a reference gets $how" CL3003 "fn main() { let n: i64 = 6; let mut l: Vec<u8> = vec![1]; for x in &mut l { *x = $how; } println!(\"{}\", l[0]); }"
+done
 # What is not a second one goes on.
 prints "each way, once" "2 3 4 5 6 7" "fn main() { let yes = true; $v
   { let o = Some(&mut v); let a = o.unwrap(); println!(\"{}\", a.len()); a.push(1); } { let t = (&mut v, 1); let a = { t.0 }; println!(\"{}\", a.len()); a.push(1); }
@@ -59,6 +87,12 @@ prints "each way, once" "2 3 4 5 6 7" "fn main() { let yes = true; $v
 prints "lent, any number of times" "3 4 5 5" "fn main() { $v let mut h = H { r: &mut v, n: 1 }; for i in 0..3 { let m = &mut h; m.r.push(i); println!(\"{}\", m.r.len()); } let a = &h; let b = &h; println!(\"{}\", if a.n == b.n { b.r.len() } else { 0 }); }"
 prints "another name for what a loop over a & or a match on a & shows" "1 2 1 2 1 2 1 2 1 2" "fn main() { $v let l = vec![H { r: &mut v, n: 1 }]; for q in &l { let a = q; show(a); let t = (q, 1); show(t.0); let w = vec![q, q]; show(w[1]); } let o = Some(l); match &o { Some(m) => { let k = { m }; show(&k[0]); for q in k { let c = if q.n > 0 { q } else { q }; show(c); } }, None => {} } }"
 prints "through a &mut to a &mut: a cast, a result, a loop" "3 4 5 5" "fn same(q: &mut &mut Vec<i64>) -> &mut &mut Vec<i64> { return &mut *q; } fn main() { $v { let mut p = &mut v; let q = &mut p; let a = (*q) as &mut Vec<i64>; a.push(7); println!(\"{}\", a.len()); } { let mut p = &mut v; let a = same(&mut p); a.push(7); println!(\"{}\", a.len()); } { let mut l = vec![&mut v]; for q in &mut l { let a = { (*q) as &mut Vec<i64> }; a.push(7); println!(\"{}\", a.len()); } } println!(\"{}\", v.len()); }"
+prints "assigned through a &mut whose type is not written" "2 7 8 5 4 26 b! 9" "fn f(o: Option<&mut i64>) -> Option<i64> { let x = o?; *x += 4; Some(1) } fn main() { let mut a: i64 = 1; { let o = Some(&mut a); let x = o.unwrap(); *x = 2; } println!(\"{}\", a);
+  { let mut r = &mut a; let o = Some(&mut r); let x = o.unwrap(); **x += 5; } println!(\"{}\", a); { let t = (&mut a, 1); for x in vec![t.0] { *x += t.1; } } println!(\"{}\", a); a = 1; f(Some(&mut a)); println!(\"{}\", a); $v { let o = Some(&mut v); let x = o.unwrap(); *x = vec![1, 2, 3, 4]; } println!(\"{}\", v.len());
+  let mut l: Vec<u8> = vec![25]; for x in &mut l { *x = 1 + *x; } println!(\"{}\", l[0]); let mut s = vec![String::from(\"a\")]; for x in s.iter_mut() { *x = String::from(\"b\"); *x = format!(\"{}!\", x); } println!(\"{}\", s[0]); let k: i64 = 9; let mut m = vec![&a]; for x in &mut m { *x = &k; } println!(\"{}\", *m[0]); }"
+prints "loops in loops: into_iter and iter_mut of a reference" "1 2 3 12 13 14 3 19" "struct P { n: i64 } fn main() { let mut l: Vec<Vec<i64>> = vec![vec![1, 2], vec![3]]; for q in &l { for x in q.into_iter() { println!(\"{}\", *x); } }
+  for q in &mut l { for x in q.into_iter() { *x += 1; } q.push(0); } for q in l.iter_mut() { for x in q.iter_mut() { *x += 10; } } println!(\"{}\", l[0][0]); println!(\"{}\", l[0][1]); println!(\"{}\", l[1][0]); println!(\"{}\", l[0].len());
+  let mut p: Vec<Vec<P>> = vec![vec![P { n: 4 }]]; for q in p.iter_mut() { for x in q.iter_mut() { x.n += 15; } } println!(\"{}\", p[0][0].n); }"
 if command -v rustc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then CC="$real" python3 "$root/tests/trust/gen_only_one.py" "$clack" || bad=1
 else echo "ok   (not compared with rustc: it needs rustc and python3)"; fi
 exit $bad
