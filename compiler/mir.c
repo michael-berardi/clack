@@ -976,7 +976,10 @@ static void wrap_linear(Lower *l,int dst,int *args,int count) {
         l->f->locals[dst].is_copy=false;
     }
 }
+static Item *type_fn(Lower *l,Expr *target,const char *n,const char **type);
 static Item *user_fn(Lower *l,Expr *target,const char *n) {
+    const char *of=NULL;
+    if (n && type_fn(l,target,n,&of)) return NULL;  /* `T::f` is never the `f` of a module */
     if (!n || !target || (target->path_len>1 && eq(target->path_segs[0],"std")) || (!target->names_item && lookup(l,(char *)n)>=0)) return NULL;
     for (int i=0;i<l->s->fn_count;i++) if (!l->s->all_fns[i]->is_method && eq(l->s->all_fns[i]->name,n)) return l->s->all_fns[i];
     return NULL;

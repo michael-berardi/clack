@@ -223,6 +223,19 @@ one that returns a list|L::new()|b[0]
 LIST
 refused CL4004 "changed while a reference that a function of its type gave is in use" <<< "$made
 fn main() { let mut b = B::new(); let r = B::first(&b); b.clear(); println!(\"{}\", *r); }"
+# Neither a function of a module nor one of another type with that name is taken for it.
+for beside in 'mod cfg { pub fn new() -> i64 { 3 } pub fn first(b: &i64) -> i64 { 1 } pub fn at() -> i64 { 1 } pub fn store(a: &i64, b: &i64) -> i64 { 1 } }' \
+              'struct C { q: i64 } impl C { fn new() -> i64 { 3 } fn first(b: &i64) -> i64 { 1 } fn at(&self) -> i64 { self.q } fn store(&self, b: &i64) -> i64 { 1 } }'; do
+  refused CL4004 "changed while a reference into it is in use, beside ${beside%% *} with functions of those names" <<< "$beside
+$made
+fn main() { let mut b = B::new(); let r = b.at(); b.clear(); println!(\"{}\", *r); }"
+  refused CL4004 "the same for a reference that T::f gave, beside ${beside%% *}" <<< "$beside
+$made
+fn main() { let mut b = B::me(); let r = B::first(&b); b.clear(); println!(\"{}\", *r); }"
+  refused CL4005 "kept by a T::f, beside ${beside%% *}" <<< "$beside
+struct H { d: Vec<&Vec<i64>> } impl H { fn store(h: &mut H, v: &Vec<i64>) { h.d.push(v); } }
+fn main() { let mut h = H { d: vec![] }; { let v = vec![1]; H::store(&mut h, &v); } println!(\"{}\", h.d[0][0]); }"
+done
 # A method that keeps a reference in a field of what it is called on.
 for field in 'd: Vec<&Vec<i64>>|self.d.push(p);|T { d: vec![] }|t.d[0][0]' 'd: Map<String, &Vec<i64>>|self.d.insert("a", p);|T { d: Map::new() }|t.d.get("a").unwrap()[0]' \
              'd: Option<&Vec<i64>>|self.d = Some(p);|T { d: None }|t.d.unwrap()[0]' 'd: Vec<&Vec<i64>>|let me = self; me.d.push(p);|T { d: vec![] }|t.d[0][0]'; do
