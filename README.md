@@ -118,8 +118,8 @@ If the compiler cannot prove that one of these is impossible, it adds a check. T
 
 `clack verify` counts every contract and safety check, and reports one of two levels:
 
-- **`contract-verified`**: there was something to prove, and all of it was proved.
-- **`checked`**: anything less. Some checks are left to run time, or a contract was not proved.
+- **`contract-verified`**: your program has at least one contract, and every contract and safety check was proved.
+- **`checked`**: anything less. There is no contract, some checks are left to run time, or a contract was not proved.
 
 `--strict` refuses contracts that were not proved. It still accepts checks that are left to run time, so read the level it prints.
 
@@ -172,7 +172,7 @@ Release build of the same program:
 - [Language summary](skills/clack/SKILL.md): commands, syntax and standard library. It is also written for coding agents.
 - [Examples](examples): contracts, a bank, JSON and SHA-256, and a library that C can call.
 - [Architecture](docs/ARCHITECTURE.md): how the compiler works and what it trusts.
-- [Clack and Rattle](docs/RATTLE_COMPARISON.md): what changed from the language Clack is based on.
+- [Clack and Rattle](docs/RATTLE_COMPARISON.md): what the language Clack is based on can prove, and when to use Clack.
 - [Contributing](CONTRIBUTING.md) and [reporting a security problem](SECURITY.md).
 
 ## Privacy
