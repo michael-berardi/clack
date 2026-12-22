@@ -670,7 +670,6 @@ static bool relative(Expr *e) { return e && e->path_len>1 && (eq(e->path_segs[0]
  * name, or to the full path of the library function it stands for. */
 static Item *named_fn(Sema *s,Expr *e,const char *name,bool report) {
     if (!name || std_path(e)) return NULL;
-    if (s->contract && e && e->path_len<2 && eq(name,"old")) return NULL;  /* a word of contracts, whatever the program calls its own */
     SemaProgram *p=s->p;
     for (int steps=0;e && e->path_len>1 && steps<64;steps++) {  /* `Alias::new(..)` of a type of this program is that type's */
         char **q=&e->path_segs[e->path_len-2]; Item *a=type_named(s,*q)?NULL:alias_named(s,*q);
@@ -882,7 +881,8 @@ static char *call(Sema *s,Expr *e) {
         (macro && (eq(name,"assert") || eq(name,"assert_eq") || eq(name,"assert_ne")))) effects(s,e->span,1);
     bool io=io_path(target)||io_path(e);  /* as written: naming the function rewrites the path */
     bool vague=false;
-    Item *f=method?named_method(s,name,recv,&vague):macro?NULL:named_fn(s,target?target:e,name,true),*ext=NULL;
+    bool before=s->contract && !method && e->arg_count && target && target->path_len<2 && eq(name,"old");  /* the contract's word, whatever the program calls its own */
+    Item *f=method?named_method(s,name,recv,&vague):macro || before?NULL:named_fn(s,target?target:e,name,true),*ext=NULL;
     if (target && std_path(target)) io|=io_path(target);
     char *whole=recv; while (whole && *whole=='&') whole=deref(whole);
     bool perhaps=f && method && unknown(whole) && !type_named(s,whole) && clack_is_library_method(name);  /* or the library's method of that name */

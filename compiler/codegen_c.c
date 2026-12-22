@@ -1426,7 +1426,7 @@ static Value named(CG *g,Expr *e,Text want) {
     Expr *named=e->callee?e->callee:e->lhs;
     bool ours=call && named && named->names_item;  /* a function of the program with that name */
     if (call && eq(n,"new") && !owner && !ours && e->arg_count) return expr(g,e->args[0],want);
-    if (call && eq(n,"old") && !ours && e->arg_count) {
+    if (call && eq(n,"old") && !owner && !ours && e->arg_count) {
         Binding *save_vars=g->vars; g->vars=g->old;
         Value x=expr(g,e->args[0],want); g->vars=save_vars;
         return x;

@@ -267,6 +267,17 @@ fn old(k: i64) -> i64 { k + 2 }
 fn vec(k: i64) -> i64 { k + 3 }
 fn main() { println!("{} {} {}", new(1), old(1), vec(1)); }
 E
+prints "-29 6 -29" "functions of a type and of a module called old and new" <<'E'
+struct T { v: i64 }
+impl T { fn old(k: i64) -> i64 { k - 30 } fn new(k: i64) -> i64 { k + 5 } }
+mod m { pub fn old(k: i64) -> i64 { k - 30 } }
+fn main() { println!("{} {} {}", T::old(1), T::new(1), m::old(1)); }
+E
+prints "3" "a function old without arguments, in a contract" <<'E'
+fn old() -> i64 { 3 }
+fn f(k: i64) -> i64 requires { k < old() } { k + 1 }
+fn main() { println!("{}", f(2)); }
+E
 prints "1 2 3" "functions of the program called panic, todo and unimplemented" <<'E'
 struct T { v: i64 }
 impl T { fn panic(&self) -> i64 { 1 } fn todo(k: i64) -> i64 { k } }
