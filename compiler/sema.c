@@ -979,6 +979,7 @@ static bool writable(Sema *s,Expr *e) {
     if (!e || s->too_deep) return false;
     if (e->kind==EXPR_UNARY && e->op==TOK_STAR) {
         Expr *ptr=operand(e);
+        if (ptr && ptr->kind==EXPR_UNARY && ptr->op==TOK_STAR && eq(ptr->resolved_type,"_")) return writable(s,ptr);  /* the borrow checker knows */
         return ptr && ptr->resolved_type && !strncmp(ptr->resolved_type,"&mut ",5);
     }
     if (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX) {

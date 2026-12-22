@@ -891,6 +891,7 @@ static Value assign(CG *g,Expr *e) {
         return unit();
     }
     Value a=expr(g,e->lhs,NULL);
+    if (op!=TOK_EQ) a=deref(g,a);
     if (empty(a.type)) return unit();
     Value b=eval(g,e->rhs,a.type);
     if (op!=TOK_EQ) b=binary(g,e,op,a,b,false);
@@ -1590,7 +1591,6 @@ static Value method_call(CG *g,Expr *e,Text want) {
                 context=eq(n,"is_ok") || eq(n,"is_err")?"Result<_,String>":"Option<_>";
         }
     }
-    if (e->lends==LENDS_PLACE && eq(n,"into_iter")) return expr(g,recv,NULL);  /* of a reference: that reference */
     Value x=deref(g,expr(g,recv,context));
     Text t=x.type,s=x.code;
     Item *fn=method(g,t,n);
@@ -1835,7 +1835,7 @@ static void let_var(CG *g,Text name,Value a) {
 }
 /* A name for a part of what is matched. */
 static void let_part(CG *g,Text name,Value a) {
-    if (g->lent && a.type && *a.type!='&' && !empty(a.type)) a=val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",a.code));
+    if (g->lent && a.type && !empty(a.type)) a=val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",a.code));
     let_var(g,name,a);
 }
 /* Pattern tests short circuit on the discriminant before accessing a union.

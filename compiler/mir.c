@@ -581,11 +581,11 @@ static int take(Lower *l,int x,Expr *e,Taker to) {
     return value;
 }
 /* The receiver of a method that takes it by value. What it refers to cannot leave through the reference. */
-static int take_receiver(Lower *l,int x,Expr *e,const char *n) {
+static int take_receiver(Lower *l,int x,Expr *e) {
     TypeExpr *t=full_type(l,x);
     if (x>=0 && t && t->kind==TY_REF) {
         int one=only_one(l->s,behind_refs(t));
-        if (one>0 && !eq(n,"into_iter") && !l->f->ast_item->generic_count) held_fast(l->late,e,true);
+        if (one>0 && !l->f->ast_item->generic_count) held_fast(l->late,e,true);
         return x;
     }
     return take(l,x,e,TO_A_NAME);
@@ -1093,11 +1093,21 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     }
     Item *own=method?method_of(l,said(l,target),n):NULL;
     bool library=library_method(l,e,n);
-    if (library && !e->arg_count && eq(n,"iter_mut")) {  /* it is `&mut target`, as the type checker makes it where it knows the type */
-        Span at=e->span; memset(e,0,sizeof(*e));
-        e->kind=EXPR_UNARY; e->op=TOK_AMP; e->is_mut_ref=true; e->rhs=target; e->span=at; e->resolved_type="&mut _";
-        if (lowered) { l->done=target; l->done_x=first; }
-        return lower_any(l,e);
+    if (library && !e->arg_count && (eq(n,"iter_mut") || eq(n,"into_iter"))) {
+        /* `x.iter_mut()` is `&mut x`, and `r.into_iter()` of a reference is `&*r` or `&mut *r`, as the type checker makes them where it knows
+         * the type. The name of a view is a `&` in Rust; `*` of it, or a part of it, is not. */
+        TypeExpr *on=lowered?full_type(l,first):target->full?target->full:place_type(l,target);
+        bool again=eq(n,"into_iter"),refers=on && on->kind==TY_REF,view=!lowered && local_named(l,target)>=0 && frozen_root(l,target);
+        if (!again || refers || view) {
+            Span at=e->span; Expr *of=target; memset(e,0,sizeof(*e));
+            if (again && refers) {
+                of=arena_alloc(l->a,sizeof(*of)); memset(of,0,sizeof(*of));
+                of->kind=EXPR_UNARY; of->op=TOK_STAR; of->rhs=target; of->span=target->span; of->resolved_type="_";
+            }
+            e->kind=EXPR_UNARY; e->op=TOK_AMP; e->is_mut_ref=!again || (refers && on->is_mut && !view); e->rhs=of; e->span=at; e->resolved_type=e->is_mut_ref?"&mut _":"&_";
+            if (lowered) { l->done=target; l->done_x=first; }
+            return lower_any(l,e);
+        }
     }
     if (method && eq(n,"set")) {  /* a Json is a handle: setting a key changes what it refers to, as with `&Json` */
         const char *on=said(l,target); while (*on=='&') on+=!strncmp(on,"&mut ",5)?5:1;
@@ -1126,7 +1136,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
                 TypeExpr *t=full_type(l,x);
                 given_up=borrow_receiver && !(t && t->kind==TY_REF) && only_one(l->s,t);
                 unsure=t && t->kind==TY_REF && only_one(l->s,behind_refs(t))<0;
-                x=take_receiver(l,x,arg,n);
+                x=take_receiver(l,x,arg);
             }
             args[0]=x;
         } else if (borrow) args[i]=lower(l,arg);
@@ -1145,7 +1155,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
             int one=only_one(l->s,behind_refs(on)); unsure=one<0;
             if (one>0) { held_fast(l->late,e,true); l->late->clone|=l->late->at==e; }
         }
-        e->lends=lends_element(n) && held && only_one(l->s,held)==1?held->kind==TY_REF?LENDS_READING:LENDS_PLACE:eq(n,"into_iter") && on && on->kind==TY_REF?LENDS_PLACE:LENDS_NOTHING;
+        e->lends=lends_element(n) && held && only_one(l->s,held)==1?held->kind==TY_REF?LENDS_READING:LENDS_PLACE:LENDS_NOTHING;
     }
     if ((borrow_receiver || write_receiver) && !given_up) {
         int root=place_root(l,target,&through);
@@ -1315,7 +1325,7 @@ static int lower_any(Lower *l,Expr *e) {
     case EXPR_UNARY: case EXPR_CAST: case EXPR_FIELD: case EXPR_TRY: {
         Expr *from=e->callee?e->callee:operand(e);
         x=e->kind==EXPR_CAST?lower_value(l,from,e->cast_type && e->cast_type->kind==TY_REF?e->cast_type:NULL):lower(l,from);
-        if (open_block(l) && e->kind==EXPR_TRY) x=take_receiver(l,x,from,"?");
+        if (open_block(l) && e->kind==EXPR_TRY) x=take_receiver(l,x,from);
         if (!open_block(l)) return -1;
         /* `(*r).a` reads one field, not all of `*r`. */
         if (e->kind==EXPR_FIELD) {
