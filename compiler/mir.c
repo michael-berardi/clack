@@ -998,6 +998,29 @@ static Item *method_of(Lower *l,const char *type,const char *n) {
     }
     return NULL;
 }
+static bool says_self(TypeExpr *t) {
+    if (!t) return false;
+    if (eq(t->name,"Self") || says_self(t->inner)) return true;
+    for (int i=0;i<t->arg_count;i++) if (says_self(t->args[i])) return true;
+    return false;
+}
+/* The function that `T::f` or `Self::f` names, of a type of the program. */
+static Item *type_fn(Lower *l,Expr *target,const char *n,const char **type) {
+    if (!target || target->path_len<2 || eq(target->path_segs[0],"std")) return NULL;
+    *type=target->path_segs[target->path_len-2];
+    if (eq(*type,"Self")) { Item *impl=impl_of(l,l->f->ast_item); *type=impl?impl->target_type:NULL; }
+    return method_of(l,*type,n);
+}
+/* A type written in an `impl`, with the name of its type for `Self`. */
+static TypeExpr *without_self(Lower *l,TypeExpr *t,const char *type) {
+    if (!t || !says_self(t)) return t;
+    TypeExpr *r=arena_alloc(l->a,sizeof(*r)); *r=*t;
+    if (eq(t->name,"Self")) r->name=(char *)type;
+    r->inner=without_self(l,t->inner,type);
+    if (t->arg_count) r->args=arena_alloc(l->a,(size_t)t->arg_count*sizeof(*r->args));
+    for (int i=0;i<t->arg_count;i++) r->args[i]=without_self(l,t->args[i],type);
+    return r;
+}
 /* Whether a method call on a value of this type may run this function: the type's own method, or any where it is not known. */
 static bool may_call(Lower *l,const char *type,const char *n,Item *f) {
     return f->is_method && eq(f->name,n) && (untold(type) || f==method_of(l,type,n));
@@ -1013,12 +1036,6 @@ static bool library_method(Lower *l,Expr *e,const char *n) {
     if (!e || e->kind!=EXPR_METHOD_CALL) return false;
     for (int i=0;i<l->s->fn_count;i++) if (may_call(l,said(l,e->callee?e->callee:e->lhs),n,l->s->all_fns[i])) return false;
     return true;
-}
-static bool says_self(TypeExpr *t) {
-    if (!t) return false;
-    if (eq(t->name,"Self") || says_self(t->inner)) return true;
-    for (int i=0;i<t->arg_count;i++) if (says_self(t->args[i])) return true;
-    return false;
 }
 /* Whether what a call returns can hold a reference: by the declared type where there is one. */
 static bool result_refs(Lower *l,MirInst *call,const char *type) {
@@ -1296,6 +1313,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     bool other=method && library && untold(ty(target));
     if (other) { other=false; for (int i=0;i<l->s->fn_count;i++) other|=l->s->all_fns[i]->is_method && eq(l->s->all_fns[i]->name,n); }
     if (other) e->resolved_type="_";
+    const char *of=NULL; Item *made_by;
     int dst=temp(l,e);
     if (!method && constructor(l,n)) wrap_linear(l,dst,args,count);
     MirInst *call=emit(l,ffi?MIR_FFI_CALL:MIR_CALL,dst,-1,-1,e);
@@ -1306,6 +1324,10 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     if (known && !method && !known->generic_count) set_refs(l,dst,known->ret_type);
     if (known && !known->generic_count) { if (known->ret_type && complete(known->ret_type)) typed(l,dst,known->ret_type); }
     else if (method && library) typed(l,dst,library_result(l,full_type(l,args[0]),n));
+    else if (!method && !known && (made_by=type_fn(l,target,n,&of))) {
+        TypeExpr *r=without_self(l,made_by->ret_type,of);
+        if (r && complete(r)) typed(l,dst,r);
+    }
     else if (!method && !count && ((eq(n,"vec") && e->kind==EXPR_MACRO_CALL) || (eq(n,"new") && target && target->path_len>1 && (eq(ty(e),"Vec") || eq(ty(e),"Map"))))) {
         bool map=eq(ty(e),"Map");
         TypeExpr *t=container_of(l,map?"Map":"Vec",or_nothing(l,NULL),map?or_nothing(l,NULL):NULL);
@@ -1983,7 +2005,7 @@ static bool is_plain_ref(Lower *l,int id,TypeExpr *t) {
 }
 typedef struct { int place,loans,held,index; bool receiver,written; } Given;  /* `held`: of the values inside it */
 /* `v.push(r)` and `store(&mut holder,r)`: whatever can be written to and has room for a reference may now hold r. */
-static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,int owner) {
+static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,int owner,int owner_loans) {
     static const char *const stores[]={"push","push_str","insert","set","append","extend","resize",NULL};
     Expr *e=call->expr_ref;
     Expr *target=e?e->callee?e->callee:e->lhs:NULL;
@@ -2025,7 +2047,9 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
             others=union_loans(bc,others,kept&ITSELF || lent?given[j].loans:read_out(bc,given[j].loans));
         }
         if (!others) continue;
-        if (given[i].written) { deposit(bc,p,given[i].place,others,0); deposit(bc,p,owner,others,0); }
+        if (given[i].written) { deposit(bc,p,given[i].place,others,0); deposit(bc,p,owner,others,0);
+            if (given[i].receiver && owner>=0) for (int j=owner_loans;j;j=bc->nodes[j].next)
+                if (bc->nodes[j].kind==BORROWED_MUT && !bc->nodes[j].read_only && bc->nodes[j].origin!=owner && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,others,0); }
         for (int j=given[i].loans;j;j=bc->nodes[j].next)
             if (bc->nodes[j].kind==BORROWED_MUT && !bc->nodes[j].read_only && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,others,0);
     }
@@ -2096,7 +2120,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         if (in->op==MIR_CALL || in->op==MIR_FFI_CALL) {
             MirLocal *result=&f->locals[z];
             bool may_hold_ref = result_refs(bc->l,in,result->type_name);
-            keep_given(bc,p,in,given,given_count,owner);
+            keep_given(bc,p,in,given,given_count,owner,owner_loans);
             if (constructor(bc->l,in->str_val) || may_hold_ref)
                 value.loans=in->expr_ref->kind==EXPR_METHOD_CALL && in->expr_ref->lends && lends_element(in->str_val)?for_reading(bc,payload):payload;
             else if (given_count && given[0].receiver && library_method(bc->l,in->expr_ref,in->str_val) && !makes_new(in->str_val) &&

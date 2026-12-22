@@ -199,4 +199,39 @@ fn mb() -> B { B { x: 7 } }
 fn main() { let mut a = make(); a.add(1); let b = mb(); let o = Some(make()); let l = vec![mb()]; let mut n = 0; for q in l { n += q.eat(); }
   println!("{} {} {} {} {} {} {}", make().get(), a.get(), mb().get(), b.add(3), o.unwrap().eat(), a.eat(), n); }
 E
+# What a function of a type makes, `T::new()`, is a value of the type it says.
+made='struct B { v: Vec<i64> }
+impl B { fn at(&self) -> &i64 { &self.v[0] } fn n(&self) -> usize { self.v.len() } fn clear(&mut self) { self.v = vec![]; }
+  fn new() -> B { B { v: vec![1] } } fn me() -> Self { Self::new() } fn maybe() -> Option<Self> { Some(B::new()) } fn tried() -> Result<Self, String> { Ok(B::new()) }
+  fn pair() -> (B, i64) { (B::new(), 2) } fn first(b: &B) -> &i64 { &b.v[0] } }
+struct L { v: i64 } impl L { fn new() -> Vec<B> { vec![B::new()] } }'
+while IFS='|' read -r what let place; do
+  refused CL4004 "changed while a reference into it is in use: $what" <<< "$made
+fn main() { let mut b = $let; let r = $place.at(); $place.clear(); println!(\"{}\", *r); }"
+  refused CL4005 "a reference into it returned: $what" <<< "$made
+fn go() -> &i64 { let b = $let; $place.at() }
+fn main() { println!(\"{}\", *go()); }"
+  prints "1 1 0" "read, then changed: $what" <<< "$made
+fn main() { let mut b = $let; let n = $place.n(); let r = *$place.at(); $place.clear(); println!(\"{} {} {}\", n, r, $place.n()); }"
+done <<'LIST'
+T::new()|B::new()|b
+one that returns Self|B::me()|b
+one that returns an option of Self|B::maybe().unwrap()|b
+one that returns a result of Self|B::tried().unwrap()|b
+one that returns a tuple|B::pair()|b.0
+one that returns a list|L::new()|b[0]
+LIST
+refused CL4004 "changed while a reference that a function of its type gave is in use" <<< "$made
+fn main() { let mut b = B::new(); let r = B::first(&b); b.clear(); println!(\"{}\", *r); }"
+# A method that keeps a reference in a field of what it is called on.
+for field in 'd: Vec<&Vec<i64>>|self.d.push(p);|T { d: vec![] }|t.d[0][0]' 'd: Map<String, &Vec<i64>>|self.d.insert("a", p);|T { d: Map::new() }|t.d.get("a").unwrap()[0]' \
+             'd: Option<&Vec<i64>>|self.d = Some(p);|T { d: None }|t.d.unwrap()[0]' 'd: Vec<&Vec<i64>>|let me = self; me.d.push(p);|T { d: vec![] }|t.d[0][0]'; do
+  IFS='|' read -r has keep make read <<< "$field"
+  refused CL4005 "kept by a method: $keep" <<< "struct T { $has }
+impl T { fn put(&mut self, p: &Vec<i64>) { $keep } }
+fn main() { let mut t = $make; { let s = vec![65]; t.put(&s); } println!(\"{}\", $read); }"
+  prints "65" "kept and read: $keep" <<< "struct T { $has }
+impl T { fn put(&mut self, p: &Vec<i64>) { $keep } }
+fn main() { let s = vec![65]; let mut t = $make; t.put(&s); println!(\"{}\", $read); }"
+done
 exit $bad
