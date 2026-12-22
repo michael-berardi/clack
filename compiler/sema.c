@@ -374,8 +374,18 @@ static bool shared_way(const char *t) {
     while (t && *t=='&') { if (strncmp(t,"&mut ",5)) return true; t+=5; }
     return false;
 }
-/* Of two branches with references of one kind, the type that says more. One that never ends (`!`) says nothing about the other. */
-static char *joined(char *a,char *b) { return !eq(b,"!") && (unknown(a) || (*a=='&' && *b=='&' && unknown(deref(a)))) ? b : a; }
+/* Of two branches with references of one kind, the type that says more; of a `&` and a `&mut`, the `&`. One that never ends (`!`) says
+ * nothing about the other. */
+static char *joined(Sema *s,char *a,char *b) {
+    if (eq(b,"!")) return a;
+    if (a && b && *a=='&' && *b=='&') {
+        bool x=!strncmp(a,"&mut ",5),y=!strncmp(b,"&mut ",5);
+        if (x==y) return unknown(deref(a))?b:a;
+        char *say=unknown(deref(a))?b:a;
+        return wrap(s,"&",deref(say),"");
+    }
+    return unknown(a)?b:a;
+}
 static bool own_method(Sema *s,const char *name) {
     for (int i=0;i<s->p->fn_count;i++) if (s->p->all_fns[i]->is_method && eq(s->p->all_fns[i]->name,name)) return true;
     return false;
@@ -1066,7 +1076,7 @@ static char *infer(Sema *s,Expr *e) {
         check_type(s,e->cond,"bool",visit(s,e->cond));
         a=visit(s,e->then_branch); b=visit(s,e->else_branch);
         if (!e->else_branch) return "()";
-        check_type(s,e->else_branch,a,b); return joined(a,b);
+        check_type(s,e->else_branch,a,b); return joined(s,a,b);
     case EXPR_MATCH: {
         bool has_guard=false, has_unguarded_catchall=false;
         a=visit(s,e->cond?e->cond:e->lhs); b="!";
@@ -1079,7 +1089,7 @@ static char *infer(Sema *s,Expr *e) {
                 has_unguarded_catchall=true;
             check_type(s,arm->guard,"bool",visit(s,arm->guard));
             char *body=visit(s,arm->body);
-            check_type(s,arm->body,b,body); b=joined(b,body);
+            check_type(s,arm->body,b,body); b=joined(s,b,body);
             s->env=save;
         }
         if (has_guard && !has_unguarded_catchall) effects(s,e->span,1);

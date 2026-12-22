@@ -403,6 +403,16 @@ static void must_fit(Lower *l,TypeExpr *want,TypeExpr *got,Expr *e) {
     int answer=fits(want,got,false);
     if (answer<=0) refuse(l,e,!answer);
 }
+/* The type of all elements of a list: with a `&` and a `&mut` in it, it is one of `&`. */
+static TypeExpr *common_type(Lower *l,int *of,int count,Expr *e) {
+    TypeExpr *all=full_type(l,of[0]);
+    for (int i=1;i<count;i++) {
+        TypeExpr *t=full_type(l,of[i]);
+        if (all && t && all->kind==TY_REF && all->is_mut && t->kind==TY_REF && !t->is_mut && fits(t,all,false)==1) all=t;
+        must_fit(l,all,t,e);
+    }
+    return all;
+}
 /* `place` is changed, or lent with `&mut`; `followed`: it is a method's receiver, so what it refers to is. No `&` may be on the way. */
 static void changes(Lower *l,Expr *place,bool followed) {
     if (!place || l->f->ast_item->generic_count) return;
@@ -1027,7 +1037,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         else if (eq(n,"Ok")) typed(l,dst,container_of(l,"Result",first,or_nothing(l,NULL)));
         else if (eq(n,"Err")) typed(l,dst,container_of(l,"Result",or_nothing(l,NULL),or_unsaid(l,first)));
         else if (eq(n,"vec") && e->kind==EXPR_MACRO_CALL) {
-            for (int i=1;e->op!=TOK_SEMI && i<count;i++) must_fit(l,first,full_type(l,args[i]),e->args[i]);
+            if (e->op!=TOK_SEMI) first=common_type(l,args,count,e);
             if (e->args[0]->kind==EXPR_ARRAY_REPEAT) first=first && first->kind==TY_ARRAY?first->inner:NULL;  /* `vec![x; n]` is read as `vec![[x; n]]` */
             typed(l,dst,container_of(l,"Vec",first,NULL));
         }
@@ -1201,8 +1211,7 @@ static int lower_any(Lower *l,Expr *e) {
             t->args=arena_alloc(l->a,(size_t)count*sizeof(*t->args)); t->arg_count=count;
             for (int i=0;i<count;i++) t->args[i]=or_unsaid(l,full_type(l,slots[i]));
             typed(l,dst,t);
-        } else if (e->kind!=EXPR_TUPLE && e->kind!=EXPR_STRUCT_LIT && count) for (int i=1;e->kind==EXPR_ARRAY_LIT && i<count;i++) must_fit(l,full_type(l,slots[0]),full_type(l,slots[i]),e);
-        if (e->kind!=EXPR_TUPLE && e->kind!=EXPR_STRUCT_LIT && count) typed(l,dst,new_type(l,TY_ARRAY,NULL,or_unsaid(l,full_type(l,slots[0]))));
+        } else if (e->kind!=EXPR_TUPLE && e->kind!=EXPR_STRUCT_LIT && count) typed(l,dst,new_type(l,TY_ARRAY,NULL,or_unsaid(l,e->kind==EXPR_ARRAY_LIT?common_type(l,slots,count,e):full_type(l,slots[0]))));
         MirInst *init=emit(l,MIR_NOP,dst,-1,-1,e);
         init->str_val="aggregate"; init->int_val=count;
         return dst;
@@ -1699,9 +1708,6 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             else {
                 value.loans=is_ref(bc->l,x)?read_out(bc,p[x].loans):p[x].loans;
                 if (!dereference(e)) value.loans=in_field(bc,value.loans,in->op==MIR_INDEX?0:part,false);
-                /* What has no `&mut` in it by its type only reads, whatever else was in the thing it comes from. */
-                TypeExpr *t=full_type(bc->l,z); Seen seen={.n=0,.mut=true};
-                if (t && !type_refs(bc->l->s,t,&seen)) value.loans=mapped(bc,value.loans,SHARED_ONLY);
             }
         }
         bool store=in->op==MIR_NOP && eq(in->str_val,"store") && x>=0 && y>=0;
@@ -1714,6 +1720,9 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         use(bc,p,y,0,store,false,in->span);
         if (z>=0) {
             if (value.loans && plain_value(bc->l,z)) value.loans=0;
+            /* What has no `&mut` in it by its type only reads, whatever else was in the thing it comes from. */
+            TypeExpr *t=value.loans?full_type(bc->l,z):NULL; Seen seen={.n=0,.mut=true};
+            if (t && !type_refs(bc->l->s,t,&seen)) value.loans=mapped(bc,value.loans,SHARED_ONLY);
             if (p[z].status==INIT && f->locals[z].is_linear) borrow_error(bc,z,in->span,0);
             if (lent_directly(bc,p,z)) borrow_error(bc,z,in->span,3);
             for (int k=0;k<bc->n;k++) if (p[k].loans) p[k].loans=without_through(bc,p[k].loans,z);
