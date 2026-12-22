@@ -989,7 +989,7 @@ static bool writable(Sema *s,Expr *e) {
         Expr *base=e->lhs?e->lhs:e->callee;
         char *t=base?base->resolved_type:NULL;
         if (t && *t=='&') return !strncmp(t,"&mut ",5);
-        return writable(s,base);
+        return (eq(t,"_") && !s->closure_depth) || writable(s,base);  /* as above */
     }
     if (e->kind!=EXPR_IDENT && e->kind!=EXPR_PATH) return false;
     if (e->path_len<2 && !e->names_item) for (Binding *b=s->env;b;b=b->next) if (eq(b->name,ename(e))) return b->mut;

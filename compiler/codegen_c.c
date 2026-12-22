@@ -1591,10 +1591,10 @@ static Value method_call(CG *g,Expr *e,Text want) {
                 context=eq(n,"is_ok") || eq(n,"is_err")?"Result<_,String>":"Option<_>";
         }
     }
-    Value x=deref(g,expr(g,recv,context));
+    Value on=expr(g,recv,context),x=deref(g,on);
     Text t=x.type,s=x.code;
     Item *fn=method(g,t,n);
-    if (fn) return user_call(g,e,fn,t,x);
+    if (fn) return user_call(g,e,fn,t,on.type && *on.type=='&'?on:x);  /* a reference stays one: what it refers to is not copied */
     if (eq(n,"unwrap") || eq(n,"expect") || eq(n,"unwrap_err")) return unwrapped(g,x,e,eq(n,"unwrap_err"));
     if (eq(n,"is_some") || eq(n,"is_none") || eq(n,"is_ok") || eq(n,"is_err")) {
         if (!option(t) && !result(t) && !eq(t,"Json")) {

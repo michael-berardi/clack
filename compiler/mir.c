@@ -606,6 +606,13 @@ static void view_lent(Lower *l,Expr *e,TypeExpr *want) {
     memset(e,0,sizeof(*e)); e->kind=EXPR_UNARY; e->op=TOK_AMP; e->rhs=of; e->span=of->span;
     e->resolved_type=arena_alloc(l->a,n); snprintf(e->resolved_type,n,"&%s",said);
 }
+/* `&f()`: a value without a name lasts as long as the block it is made in, and no reference to it any longer. */
+static int kept_here(Lower *l,int x,Expr *e) {
+    if (x<0 || !open_block(l) || l->f->ast_item->generic_count) return x;
+    int kept=local(l,"%kept",l->f->locals[x].type_name,e->span,true,false);
+    transfer(l,kept,x,e);
+    return kept;
+}
 /* The value of an expression that goes somewhere: to a name, an argument, a receiver taken by value, a result, a part of something. */
 static int lower_value(Lower *l,Expr *e,TypeExpr *want) {
     view_lent(l,e,want);
@@ -613,6 +620,15 @@ static int lower_value(Lower *l,Expr *e,TypeExpr *want) {
     l->want=want; int x=lower(l,e); l->want=NULL;
     if (x<0 || !open_block(l)) return x;
     TypeExpr *t=full_type(l,x);
+    bool through;
+    if (want && want->kind==TY_REF && !(want->inner && eq(want->inner->name,"str")) && !never(l,x) && !l->f->ast_item->generic_count && outermost(t,l->f->locals[x].type_name)==REACH_OWNED &&
+        !hole(t,LIBRARY) && e->kind!=EXPR_IDENT && e->kind!=EXPR_PATH && place_root(l,e,&through)<0) {  /* code generation takes the address of the value */
+        Expr *ref=arena_alloc(l->a,sizeof(*ref)); memset(ref,0,sizeof(*ref));
+        ref->kind=EXPR_UNARY; ref->op=TOK_AMP; ref->is_mut_ref=want->is_mut; ref->rhs=e; ref->span=e->span; ref->resolved_type=want->is_mut?"&mut _":"&_";
+        l->done=e; l->done_x=x; x=lower(l,ref);
+        if (x<0 || !open_block(l)) return x;
+        t=full_type(l,x);
+    }
     if (want && t && want->kind!=TY_REF && t->kind==TY_REF && only_one(l->s,want)==1) held_fast(l->late,e,true);  /* `h: H = r` would copy `*r` */
     else if (want && !never(l,x)) must_fit(l,want,t,e);
     return take(l,x,e,TO_A_NAME);
@@ -1134,6 +1150,13 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         if (method && !i) {
             int x=lowered?first:lower(l,arg);
             if (!open_block(l)) return -1;
+            Seen seen={.n=0};
+            if (own && borrow_receiver && own->ret_type && (says_self(own->ret_type) || type_refs(l->s,own->ret_type,&seen)) && place_root(l,arg,&through)<0 && !is_ref(l,x) && *ty(arg)!='&') {
+                Expr *ref=arena_alloc(l->a,sizeof(*ref)); memset(ref,0,sizeof(*ref));  /* `f().m()` is `(&f()).m()` */
+                ref->kind=EXPR_UNARY; ref->op=TOK_AMP; ref->is_mut_ref=write_receiver; ref->rhs=arg; ref->span=arg->span; ref->resolved_type=write_receiver?"&mut _":"&_";
+                l->done=arg; l->done_x=x; x=lower(l,ref);
+                if (!open_block(l)) return -1;
+            }
             if (!borrow_receiver || (library && consumes(n))) {
                 TypeExpr *t=full_type(l,x);
                 given_up=borrow_receiver && !(t && t->kind==TY_REF) && only_one(l->s,t);
@@ -1245,6 +1268,38 @@ static TokenKind compound(TokenKind k) {
     default:return TOK_EQ;
     }
 }
+/* The type checker asks for a `mut` variable or a `&mut` on the way to what is assigned, and leaves it to this where it does not know a type.
+ * True when it knew. */
+static bool can_assign(Lower *l,Expr *place) {
+    Expr *e=place; bool knew=true;
+    while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || dereference(e))) {
+        bool star=dereference(e);
+        e=star?operand(e):e->lhs?e->lhs:e->callee;
+        if (!e || *ty(e)=='&') return knew && !untold(ty(e));
+        if (!eq(ty(e),"_")) { if (star) return knew; continue; }
+        Reach on=outermost(e->full,"_");
+        if (on!=REACH_OWNED) return false;  /* `changes` looks at what kind of reference it is */
+        if (!star) { knew=false; continue; }
+        if (!l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL3008",place->span,"assignment to an immutable place","This is not a reference, so there is nothing `*` could change.");
+        return false;
+    }
+    int root=local_named(l,e);
+    if (knew || (root>=0 && l->f->locals[root].is_mut)) return true;
+    if (root<0 && e && (e->kind==EXPR_IDENT || e->kind==EXPR_PATH)) return true;  /* a static */
+    if (!l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL3008",place->span,"assignment to an immutable place","Use let mut or a mutable reference.");
+    return false;
+}
+/* Whether this is a struct of the program without such a field. */
+static bool no_field(Lower *l,TypeExpr *t,const char *field) {
+    if (!t || t->kind!=TY_NAMED || !field) return false;
+    for (int i=0;i<l->s->struct_count;i++) {
+        Item *it=l->s->all_structs[i];
+        if (!eq(it->name,t->name)) continue;
+        for (int j=0;j<it->field_count;j++) if (eq(it->fields[j].name,field)) return false;
+        return true;
+    }
+    return false;
+}
 /* What is assigned through a reference whose type only became known here: a number, a `bool`, a `char` or a String gets no other type. */
 static void assigned(Lower *l,TypeExpr *want,Expr *e) {
     static const char *const plain[]={"i8","i16","i32","i64","i128","isize","u8","u16","u32","u64","u128","usize","f32","f64","bool","char","String",NULL};
@@ -1310,11 +1365,9 @@ static int lower_any(Lower *l,Expr *e) {
             if (x>=0 && x!=y && !l->f->locals[x].is_copy) emit(l,MIR_DROP,-1,x,-1,e);
             transfer(l,x,y,e);
         }
-        for (Expr *at=e->lhs;at && dereference(at) && !l->f->ast_item->generic_count;at=operand(at))  /* where the type checker did not know what `*` is used on */
-            if (operand(at) && eq(ty(operand(at)),"_") && outermost(operand(at)->full,"_")==REACH_OWNED && !l->d->error_count)
-                diag_add(l->d,DIAG_ERROR,"CL3008",at->span,"assignment to an immutable place","This is not a reference, so there is nothing `*` could change.");
+        bool open=!l->f->ast_item->generic_count && !can_assign(l,e->lhs);
         changes(l,e->lhs,false);
-        if (e->lhs && dereference(e->lhs) && eq(ty(e->lhs),"_") && !l->f->ast_item->generic_count) assigned(l,place_type(l,e->lhs),e->rhs);
+        if (open && eq(ty(e->lhs),"_")) assigned(l,place_type(l,e->lhs),e->rhs);
         if (root<0) root=value_base(l,x);  /* `f(h).p = ..` writes to what the call returned a reference to */
         if (root>=0 && root!=x) {
             /* A projected write also changes the owner. The field slot
@@ -1351,6 +1404,7 @@ static int lower_any(Lower *l,Expr *e) {
         if (!open_block(l)) return -1;
         /* `(*r).a` reads one field, not all of `*r`. */
         if (e->kind==EXPR_FIELD) {
+            if (eq(ty(from),"_") && no_field(l,behind_refs(full_type(l,x)),name(e)) && !l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL3007",e->span,"unknown field",name(e));
             MirBlock *at=&l->f->blocks[l->b]; Expr *of=e->callee?e->callee:operand(e);
             for (int i=at->inst_count-1;i>=0 && dereference(of) && at->insts[i].expr_ref==of;i--,of=operand(of)) at->insts[i].part=name(e);
         }
@@ -1392,9 +1446,14 @@ static int lower_any(Lower *l,Expr *e) {
                 Expr *base=place;
                 while (base && (base->kind==EXPR_FIELD || base->kind==EXPR_INDEX || dereference(base))) base=dereference(base)?operand(base):base->lhs?base->lhs:base->callee;
                 int from=value_base(l,x);
-                if (from>=0) { x=from; if (*ty(base)=='&' || is_ref(l,from)) kind=TOK_STAR; }
+                if (from>=0) {
+                    x=from;
+                    if (*ty(base)=='&' || is_ref(l,from)) kind=TOK_STAR;
+                    else if (*l->f->locals[from].name=='%' && !l->f->ast_item->generic_count) { Scope *sc=arena_alloc(l->a,sizeof(*sc)); *sc=(Scope){from,l->scope}; l->scope=sc; }  /* as in kept_here */
+                }
             }
             else if (place && (place->kind==EXPR_IDENT || place->kind==EXPR_PATH)) x=-1;
+            else x=kept_here(l,x,place);
         }
         MirInst *un=emit(l,op,dst,x,-1,e); un->bin_op=kind; un->str_val=name(e); un->part=part;
         /* What a new reference to x refers to holds references if x does, and always when x is one. */
