@@ -10,7 +10,8 @@
 typedef const char *Text;
 /* Only an anonymous owner may be moved implicitly. Names, projections and
  * C argument snapshots are borrows unless explicitly promoted to owners. */
-typedef struct { Text type, code; bool movable; } Value;
+/* `given` marks an option or result of the library that stands for the plain value in it. */
+typedef struct { Text type, code; bool movable, given; } Value;
 typedef struct Drop {
     Value value;
     struct Drop *next;
@@ -71,7 +72,7 @@ static Text last(Text name) {
     Text s = name ? strrchr(name, ':') : NULL;
     return s ? s+1 : (name ? name : "");
 }
-static Value val(Text t, Text x) { return (Value){t,x,false}; }
+static Value val(Text t, Text x) { return (Value){t,x,false,false}; }
 static Value unit(void) { return val("()", "0"); }
 static bool empty(Text t) { return eq(t,"()") || eq(t,"void"); }
 static bool floating(Text t) { return eq(t,"f32") || eq(t,"f64"); }
@@ -342,7 +343,7 @@ static Text opened(CG *g,Text t,const void *at,bool inner) {
     for (Text c=t;*c;c++) {
         depth+=(*c=='<')-(*c=='>');
         bool word=*c=='_' && (c==t || !(isalnum((unsigned char)c[-1]) || c[-1]=='_')) && !(isalnum((unsigned char)c[1]) || c[1]=='_');
-        if (word && depth>(inner?1:0)) sb_push_str(&b,open_type(g,at,part++,"i64"));
+        if (word && (!inner || depth>1)) sb_push_str(&b,open_type(g,at,part++,"i64"));
         else sb_push_char(&b,*c);
     }
     return save(g,&b);
@@ -712,6 +713,13 @@ static Value unwrapped(CG *g,Value x,Expr *e,bool err) {
     payload.movable=x.movable && managed(g,t);
     return payload;
 }
+/* What the library gives as a plain value may come as an option here, and is taken out of it. What the program itself has as an
+ * option or a result is not the plain value in it, whatever way it came. */
+static Value given(CG *g,Value x,Expr *e,Text want) {
+    if (!x.given) error(g,e?e->span:(Span){0},want?fmt(g,"type mismatch: expected %s, found %s",want,x.type):
+        fmt(g,"this is an %s, not the value in it: take the value out first, with `match`, `?` or `unwrap()`",x.type));
+    return unwrapped(g,x,e,false);
+}
 /* In C a pointer to the wrong type is only a warning, so what a reference refers to is checked here. Element types are known
  * at this point, unlike in the type checker. A slice of anything may stand for its container, and a bare `Vec` for any. */
 static bool refers_to(CG *g,Text want,Text got) {
@@ -730,6 +738,9 @@ static bool refers_to(CG *g,Text want,Text got) {
 static void settle(CG *g,Text want,Text got) {
     if (!want || !got || eq(want,got) || !(strchr(want,'$') || strchr(got,'$'))) return;
     if (*want=='&' && *got=='&') { settle(g,canon(g,want+1),canon(g,got+1)); return; }
+    /* A value lent where a reference is wanted, or read through one: what counts is what the reference refers to. */
+    if (*want=='&' && !open_itself(got)) { settle(g,canon(g,want+strspn(want,"&")),got); return; }
+    if (*got=='&' && !open_itself(want)) { settle(g,want,canon(g,got+strspn(got,"&"))); return; }
     if (open_itself(want) || open_itself(got)) {
         bool first=open_itself(want);
         Open *o=open_number(g,(int)strtol((first?want:got)+4,NULL,10));
@@ -739,7 +750,6 @@ static void settle(CG *g,Text want,Text got) {
         o->type=is; g->learnt=true;
         return;
     }
-    want+=strspn(want,"&"); got+=strspn(got,"&");
     size_t a=strcspn(want,"<"),b=strcspn(got,"<");
     if (a!=b || strncmp(want,got,a)) return;
     for (int i=0;arg(g,want,i) && arg(g,got,i);i++) settle(g,arg(g,want,i),arg(g,got,i));
@@ -769,10 +779,7 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
     }
     x=deref(g,x);
     if ((result(x.type) || option(x.type)) && eq(arg(g,x.type,0),t)) {
-        /* What the library gives as a plain value may come as an option here. What the program itself has as an option is not a plain value. */
-        Text said=e?hint(g,e):NULL;
-        if (option(said) || result(said)) error(g,e->span,fmt(g,"type mismatch: expected %s, found %s",t,x.type));
-        x=unwrapped(g,x,e,false);
+        x=given(g,x,e,t);
     }
     if (eq(t,x.type)) return x;
     if ((integer(t) || floating(t) || eq(t,"bool")) && (integer(x.type) || floating(x.type) || eq(x.type,"bool"))) {
@@ -1239,7 +1246,7 @@ static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
                 Value v=tmp(g,"i64",n);
                 int bits=(int)strtol(x.type+1,NULL,10);
                 if (bits && bits<64) line(g,"clack_assert_cond(%s <= INT%d_MAX, \"abs overflow\", %s);",v.code,bits,loc(g,e));
-                return adapt(g,v,x.type,e);
+                return eq(x.type,"i64")?v:val(x.type,fmt(g,"((%s)(%s))",ctype(g,x.type),v.code));  /* checked in the line above */
             }
             if (eq(name,"clamp")) return tmp(g,x.type,fmt(g,"%s < %s ? %s : (%s > %s ? %s : %s)",x.code,y.code,y.code,x.code,z.code,z.code,x.code));
             return tmp(g,x.type,fmt(g,"%s %s %s ? %s : %s",x.code,eq(name,"min")?"<":">",y.code,x.code,y.code));
@@ -1286,6 +1293,7 @@ static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
         if (eq(expected,"bool") || (eq(h,"bool") && !result(expected) && !option(expected))) return val("bool",tag);
         if (!result(expected) && !option(expected) && !empty(ok) &&
             (eq(h,ok) || eq(expected,ok) || (eq(h,"Vec") && generic(ok,"Vec")))) return unwrapped(g,r,e,false);
+        r.given=!option(h) && !result(h);
         return r;
     }
     }
@@ -1616,6 +1624,7 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
         line(g,"%s.%s = clack_str_%s(%s, &%s.%s);",r.code,res?"is_ok":"is_some",n,s,r.code,res?"ok":"val");
         if (res) line(g,"if (!%s.is_ok) %s.err = clack_str_from_cstr(\"invalid %s\");",r.code,r.code,t);
         if ((!option(expected) && !result(expected) && eq(hint(g,e),t)) || eq(expected,t)) return unwrapped(g,r,e,false);
+        r.given=!option(hint(g,e)) && !result(hint(g,e));
         return r;
     }
     Text args=s;
@@ -1740,7 +1749,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
         return local(g,v,fmt(g,"%s.%s ? %s.%s : %s",s,option(t)?"is_some":"is_ok",s,option(t)?"val":"ok",a.code));
     }
     if ((option(t) || result(t)) && !eq(n,"clone")) {
-        x=unwrapped(g,x,e,false); t=x.type; s=x.code;
+        x=eq(n,"to_string")?unwrapped(g,x,e,false):given(g,x,e,NULL); t=x.type; s=x.code;  /* their one method that is the value's own */
     }
     if (eq(n,"to_string") && !string(t)) return as_string(g,x,NULL);
     if (string(t)) return string_method(g,e,x,n,want);
@@ -1898,7 +1907,7 @@ static Value field_expr(CG *g,Expr *e) {
 }
 static Value index_expr(CG *g,Expr *e,Expr *store_rhs,TokenKind store_op) {
     Value x=deref(g,expr(g,e->lhs,NULL));
-    if (result(x.type) || option(x.type)) x=unwrapped(g,x,e,false);
+    if (result(x.type) || option(x.type)) x=given(g,x,e->lhs,NULL);
     Text s=x.code,t=x.type,et=string(t)?"u8":elem(g,t);
     if (eq(t,"Json")) {
         Value k=argument(g,e->rhs,NULL);
@@ -2056,7 +2065,7 @@ static Value block(CG *g,Expr *e,Text expected) {
         Stmt *st=e->stmts[i];
         directive(g,st->span);
         if (st->kind==STMT_LET) {
-            Text t=st->let_type?opened(g,type(g,st->let_type),st->let_type,st->let_init!=NULL):NULL;
+            Text t=st->let_type?opened(g,type(g,st->let_type),st->let_type,false):NULL;
             if (!known(t)) t=container_hint(g,e,i,st);
             Value rhs=st->let_init?eval(g,st->let_init,t):tmp(g,prefer(t,"i64"),NULL);
             if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD) pattern(g,st->let_pat,rhs,true);
@@ -2181,7 +2190,7 @@ static Value loop(CG *g,Expr *e) {
                 goto body;
             }
             v=deref(g,v); if (!v.movable) v=copy(g,v);
-            if (result(v.type) || option(v.type)) v=unwrapped(g,v,it,false);
+            if (result(v.type) || option(v.type)) v=given(g,v,it,NULL);
             Text et=string(v.type)?"u8":elem(g,v.type),i=fresh(g);
             line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",i,i,v.code,i); g->indent++;
             g->loop_mark=g->drops;

@@ -132,7 +132,46 @@ refused "the type of a parameter cannot be left open" "a parameter" <<'E'
 fn f(v: Vec) -> usize { v.len() }
 fn main() { println!("{}", f(vec![1u8])); }
 E
+prints "4 7 4 9" "a reference whose type is open" <<'E'
+fn main() {
+    let v: Vec<u8> = vec![1, 2, 3, 4]; let mut n: u8 = 42;
+    let mut a: &_; a = &v; let mut m: &mut _; m = &mut n; *m = 7;
+    let mut o: Option<&_> = None; o = Some(&v); let mut r: Result<&_, String> = Err("x".to_string()); let w: Vec<u8> = vec![9]; r = Ok(&w);
+    println!("{} {} {} {}", a[3], n, o.unwrap()[3], r.unwrap()[0]);
+}
+E
+for open in 'let mut a: &_; a = &v;' 'let a: &_ = &v;' 'let mut o: Option<&_> = None; o = Some(&v); let a = o.unwrap();' 'let mut l: Vec<_> = vec![]; l.push(&v); let a = l[0];'; do
+  refused "type mismatch: expected &Vec<i64>, found &Vec<u8>" "read as another type: $open" <<E
+fn f(x: &Vec<i64>) -> i64 { x[3] }
+fn main() { let v: Vec<u8> = vec![1, 2, 3, 4]; $open println!("{}", f(a)); }
+E
+done
+refused "type mismatch: expected &i64, found &u8" "written as another type" <<'E'
+fn main() { let mut v: u8 = 42; let mut a: &mut _; a = &mut v; let b: &mut i64 = a; *b = 999999999; println!("{}", v); }
+E
+# An option or result of the program's own is not the value in it, whatever way it came.
+own='struct O { o: Option<u8> } impl O { fn get(&self) -> Option<u8> { self.o } } fn err() -> Result<i64, Option<u8>> { Err(None) }'
+for use in 'let a: Vec<Option<u8>> = vec![None]; let mut b: Vec<u8> = vec![]; b.push(a[0]);' 'let x: u8 = (Some(7u8), 1).0;' \
+  'let mut v = vec![]; v.push(O { o: None }); let mut b: Vec<u8> = vec![]; b.push(v[0].get());' 'let v: Vec<u8> = vec![1, O { o: None }.get()];'; do
+  refused "expected u8, found Option" "$use" <<E
+$own
+fn main() { $use println!("x"); }
+E
+done
+refused "expected u8, found Option<u8>" "an error handed on by ?" <<E
+$own
+fn wrap() -> Result<i64, u8> { let x = err()?; Ok(x) }
+fn main() { println!("{}", wrap().is_ok()); }
+E
+for use in 'o[0]' 'o.len()' '{ let mut n = 0; for x in o { n = x; } n }'; do
+  refused "this is an Option<Vec<u8>>, not the value in it" "$use" <<E
+fn main() { let mut o = None; o = Some(vec![7u8]); println!("{}", $use); }
+E
+done
+prints "42 7 3 true" "what the library gives, taken out" <<'E'
+fn main() { let s = "42".parse_i64().unwrap(); let t: i64 = "7".parse_i64().unwrap(); let o: Option<i64> = Some(3); println!("{} {} {} {}", s, t, o.to_string(), std::env::var("PATH").is_some()); }
+E
 if command -v rustc >/dev/null && command -v python3 >/dev/null; then  # generated programs, compared with rustc
-  TMPDIR="$tmp" python3 "$root/tests/trust/gen_open_types.py" "$clack" 1 40 4 || bad=1
+  TMPDIR="$tmp" python3 "$root/tests/trust/gen_open_types.py" "$clack" 1 60 4 || bad=1
 fi
 [ $bad = 0 ] && echo "PASS open types" || exit 1

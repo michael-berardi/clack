@@ -65,4 +65,5 @@ prints "sums past the middle of u64" "18446744073709551614 9223372036854775809 -
 prints "a u8 in a list of i16, a u16 in a list of i64" "200 40000" 'fn main() { let c = false; let a: i8 = -5; let b: u8 = 200; let h: u16 = 40000; let i: i16 = -3; let v: Vec<i16> = vec![b]; let x: Vec<i64> = vec![h]; println!("{} {}", v[0], x[0]); }'
 prints "floats in every arm" "-1.5 2" 'fn main() { let c = false; let a: i8 = -5; let b: u8 = 200; let h: u16 = 40000; let i: i16 = -3; let v: Vec<f32> = vec![if c { 1.0 } else { -2.5 + 1.0 }, match c { true => 1.0, _ => 2.0 }]; println!("{} {}", v[0], v[1]); }'
 prints "an arm that never ends" "9" 'fn main() { let c = false; let a: i8 = -5; let b: u8 = 200; let h: u16 = 40000; let i: i16 = -3; let o: Option<u8> = Some(if c { panic!("x") } else { 9 }); println!("{}", o.unwrap()); }'
+prints "the library's abs and min keep the type" "5 7 9 3 -7" 'fn main() { let x: i32 = -5; let y: i32 = std::math::abs(x); let z: i8 = -7; let w: i16 = -9; let a: i8 = std::math::abs(z); let b: i16 = std::math::abs(w); let m: i8 = std::math::min(z, 3i8); println!("{} {} {} {} {}", y, a, b, std::math::abs(-3), m); }'
 exit $bad
