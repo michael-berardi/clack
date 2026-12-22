@@ -273,6 +273,15 @@ impl T { fn old(k: i64) -> i64 { k - 30 } fn new(k: i64) -> i64 { k + 5 } }
 mod m { pub fn old(k: i64) -> i64 { k - 30 } }
 fn main() { println!("{} {} {}", T::old(1), T::new(1), m::old(1)); }
 E
+prints "3 4 5" "variants of an enum called old and new, with one value and with two" <<'E'
+enum One { old(i64), No }
+enum Two { old(i64, i64), new(i64, i64), No }
+fn main() {
+    let (a, b) = match Two::old(3, 4) { Two::old(a, b) => (a, b), Two::new(a, b) => (b, a), Two::No => (0, 0) };
+    let c = match One::old(5) { One::old(c) => c, One::No => 0 };
+    println!("{} {} {}", a, b, c);
+}
+E
 prints "3" "a function old without arguments, in a contract" <<'E'
 fn old() -> i64 { 3 }
 fn f(k: i64) -> i64 requires { k < old() } { k + 1 }

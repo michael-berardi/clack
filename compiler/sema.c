@@ -965,7 +965,7 @@ static char *call(Sema *s,Expr *e) {
     if (eq(name,"format")||eq(name,"to_string")) return "String";
     if (eq(name,"vec")) return "Vec";
     if (eq(name,"panic") || eq(name,"todo") || eq(name,"unreachable") || eq(name,"unimplemented")) return "!";
-    if (eq(name,"old") && e->arg_count) {
+    if (eq(name,"old") && e->arg_count && (!target || target->path_len<2)) {  /* E::old(..) is a variant of yours */
         if (!method && e->arg_count>1) error(s,"CL3006",e->span,"wrong number of arguments",name);  /* it takes one value */
         return e->args[0]->resolved_type;
     }

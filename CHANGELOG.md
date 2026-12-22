@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.5.3 (2026-12-22)
+
+### Fixed
+- An enum variant called `old` can hold two or more values: `E::old(3, 4)`. It was refused (`CL3006`).
+
 ## v0.5.2 (2026-12-22)
 
 ### Soundness
