@@ -214,16 +214,18 @@ static int copied(Lower *l,TypeExpr *t) {
     }
     return -1;
 }
-static void typed(Lower *l,int id,TypeExpr *t) {
-    if (id<0 || !t || l->f->ast_item->generic_count || l->f->locals[id].full) return;
-    MirLocal *v=&l->f->locals[id]; v->full=t;
-    Seen seen={.n=0,.mut=true};  /* one `&mut` is not handed out twice, whatever it is seen through */
-    if (v->is_copy && eq(v->type_name,"_") && !copied(l,t) && !(v->view && !type_refs(l->s,t,&seen))) v->is_copy=false;
-}
 /* What is not known of a type. A hole of nothing, as in `None` or `vec![]`, is filled by the first thing that goes there (fits). What a
  * library function returns has no reference in it. Every other hole is simply not known. */
 static const char NOTHING[]="nothing yet",LIBRARY[]="of the library";
 static bool hole(const TypeExpr *t,const char *which) { return t && t->kind==TY_INFER && t->name==which; }
+static void typed(Lower *l,int id,TypeExpr *t) {
+    if (id<0 || !t || l->f->ast_item->generic_count || l->f->locals[id].full) return;
+    MirLocal *v=&l->f->locals[id];
+    if (hole(t,LIBRARY) && !eq(v->type_name,"_")) return;  /* its name says more */
+    v->full=t;
+    Seen seen={.n=0,.mut=true};  /* one `&mut` is not handed out twice, whatever it is seen through */
+    if (v->is_copy && eq(v->type_name,"_") && !copied(l,t) && !(v->view && !type_refs(l->s,t,&seen))) v->is_copy=false;
+}
 static TypeExpr *or_nothing(Lower *l,TypeExpr *t) { return t?t:new_type(l,TY_INFER,NOTHING,NULL); }
 Reach clack_reach_type(const TypeExpr *t) {
     bool mut=false;
@@ -994,9 +996,11 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
             path=all;
         }
         const char *t=path?clack_library_type(path):NULL;
-        TypeExpr *r=t?spelled(l,t):NULL;
-        if (untold(ty(e))) typed(l,dst,r?r:new_type(l,TY_INFER,LIBRARY,NULL));
-        else if (r && r->arg_count) typed(l,dst,r);
+        TypeExpr *r=t?spelled(l,t):NULL,*other=new_type(l,TY_INFER,LIBRARY,NULL);
+        /* Only a Json matters: it is changed through a `&` as well. Of the rest it is enough that there is no reference in it. */
+        if (r && r->arg_count && eq(r->args[0]->name,"Json")) r=container_of(l,r->name,r->args[0],r->arg_count>1?other:NULL);
+        else if (!r || !eq(r->name,"Json")) r=other;
+        typed(l,dst,r);
     }
     else if (!method && count) {
         TypeExpr *first=full_type(l,args[0]);

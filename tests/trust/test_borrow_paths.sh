@@ -106,7 +106,7 @@ mistyped() {
 mistyped "an element of another type passed by reference" 'fn f(s: &String) -> usize { s.len() } fn main() { let v: Vec<i64> = vec![1]; println!("{}", f(&v[0])); }'
 mistyped "an element of a narrower type passed by reference" 'fn f(n: &mut i32) { *n = 5; } fn main() { let mut v: Vec<i64> = vec![1]; f(&mut v[0]); println!("{}", v[0]); }'
 mistyped "an inner vector of another type" 'fn f(s: &Vec<String>) -> usize { s[0].len() } fn main() { let v: Vec<Vec<i64>> = vec![vec![1]]; println!("{}", f(&v[0])); }'
-mistyped "a &mut to an element that is a shared reference" 'fn f(v: &mut i64) { *v = 42; } fn main() { let x: i64 = 12; let mut v: Vec<&i64> = vec![&x]; f(&mut v[0]); println!("{}", x); }'
+refused "a &mut to an element that is a shared reference" 'fn f(v: &mut i64) { *v = 42; } fn main() { let x: i64 = 12; let mut v: Vec<&i64> = vec![&x]; f(&mut v[0]); println!("{}", x); }' CL3008
 mistyped "a &mut to an element where a &mut to a reference is due" 'fn f(v: &mut &i64, w: &i64) { *v = w; } fn main() { let x: i64 = 12; let mut v: Vec<i64> = vec![42]; f(&mut v[0], &x); println!("{}", v[0]); }'
 mistyped "an inner vector of a type with _ in its name" 'struct My_Item { n: i64, m: i64 } fn f(v: &mut Vec<My_Item>) { v[0].m = 55; } fn main() { let mut v: Vec<Vec<i64>> = vec![vec![42, 111]]; f(&mut v[0]); println!("{}", v[0][1]); }'
 common=''
