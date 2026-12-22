@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Reproducible multi-language benchmark harness:
-Clack 0.3.0 vs C (Clang 21), Rust (1.97), Go (1.27), Swift (6.4),
+Clack vs C (Clang 21), Rust (1.97), Go (1.27), Swift (6.4),
 Java (OpenJDK 21), Node.js (22), Python (3.15), PHP (8.5), and Ruby.
 - Isolated CLACK_CACHE_DIR per run
 - Functional edits for incremental rebuild benchmarks
