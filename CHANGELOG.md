@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.6.1 (2026-12-23)
+
+- **Clack 0.6.0 did not build on Linux without the libcurl development package.** Only programs that use `std::http` need it, as before. On Linux without it, `make install` stopped with `curl/curl.h: No such file or directory`.
+
 ## v0.6.0 (2026-12-23)
 
 ### Added

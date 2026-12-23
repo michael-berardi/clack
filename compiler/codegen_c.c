@@ -550,7 +550,7 @@ static Item *method(CG *g,Text owner,Text name) {
         Item *it=g->p->all_impls[i];
         if (eq(it->target_type,owner)) for (int j=0;j<it->method_count;j++) {
             Item *m=it->methods[j];
-            if (eq(last(m->name),name) || eq(m->name,fmt(g,"%s__%s",owner,name))) return m;
+            if (eq(last(m->name),name) || eq(m->name,fmt(g,"%s__%s",owner?owner:"",name))) return m;
         }
     }
     return NULL;

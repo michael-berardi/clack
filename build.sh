@@ -29,7 +29,13 @@ RTCORE=()
 if [ "$(uname -sm)" = "Linux aarch64" ] && "$CC" -mno-outline-atomics -x c -c /dev/null -o "$OBJ/none.o" 2>/dev/null; then RTCORE=(-mno-outline-atomics); fi
 rm -f "$OBJ/none.o"
 cp "$ROOT"/runtime/clack_* "$OBJ/runtime/"
-for r in "${RUNTIME[@]}"; do
+# The HTTP part needs the headers of libcurl, which Linux keeps in a package of its own. Without them it is left out of the
+# compiler, and compiled when a program uses it: only such a program needs them, not Clack.
+READY=("${RUNTIME[@]}")
+if ! echo '#include <curl/curl.h>' | "$CC" -E -x c - >/dev/null 2>&1; then
+  READY=(rt net thread ml); : > "$OBJ/runtime/clack_http.o"; : > "$OBJ/runtime/libclack_http.a"
+fi
+for r in "${READY[@]}"; do
   "$CC" "${RTFLAGS[@]}" ${RTCORE[@]+"${RTCORE[@]}"} -pthread -c "$ROOT/runtime/clack_$r.c" -o "$OBJ/runtime/clack_$r.o" & pids+=($!)
 done
 for s in "${SRCS[@]}"; do
@@ -37,7 +43,7 @@ for s in "${SRCS[@]}"; do
   "$CC" $CFLAGS -DCLACK_ROOT_DIR="\"$ROOT\"" -I"$ROOT/compiler" -I"$ROOT/runtime" -c "$ROOT/compiler/$s.c" -o "$OBJ/$s.o" & pids+=($!)
 done
 finish
-[ "$(uname -s)" = Darwin ] || for r in "${RUNTIME[@]}"; do "${AR:-ar}" rcs "$OBJ/runtime/libclack_$r.a" "$OBJ/runtime/clack_$r.o"; done
+[ "$(uname -s)" = Darwin ] || for r in "${READY[@]}"; do "${AR:-ar}" rcs "$OBJ/runtime/libclack_$r.a" "$OBJ/runtime/clack_$r.o"; done
 "$CC" $CFLAGS -DCLACK_EMBED="\"$OBJ/runtime\"" -I"$ROOT/compiler" -c "$ROOT/compiler/embed.c" -o "$OBJ/embed.o"
 "$CC" $CFLAGS "$OBJ"/*.o -o "$ROOT/build/clack" $LDFLAGS
 t1=$(python3 -c 'import time; print(int(time.time()*1000))' 2>/dev/null || echo 0)

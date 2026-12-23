@@ -35,6 +35,7 @@ static const struct { const char *name; const uint8_t *from, *to; } files[] = {
 
 const uint8_t *clack_embedded(const char *name, size_t *len) {
     for (size_t i = 0; i < sizeof(files) / sizeof(*files); ++i) if (!strcmp(files[i].name, name)) {
+        if (files[i].from == files[i].to) return NULL;  /* left out by build.sh */
         *len = (size_t)(files[i].to - files[i].from);
         return files[i].from;
     }

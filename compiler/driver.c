@@ -1008,6 +1008,8 @@ static bool prepare_runtime(Build *b, int opt) {
             if (!ok) {
                 b->mod_libs[i][0] = 0;
                 complain("cannot prepare runtime module", concat(&b->arena, "std::", clack_runtime_mod_name(i)));
+                if (eq(clack_runtime_mod_name(i), "http") && strstr(b->target, "linux"))
+                    fprintf(stderr, "clack: std::http needs the libcurl development package: libcurl4-openssl-dev on Debian and Ubuntu, libcurl-devel on Fedora, curl-dev on Alpine\n");
                 return false;
             }
             b->mods |= bit;
@@ -1423,7 +1425,7 @@ int clack_cmd_eval(const BuildRequest *req, const char *code) {
     }
     char sha[65];
     clack_sha256_hex_buf((const uint8_t *)src.data, src.len, sha);
-    char eval_dir[PATH_CAP], script_path[PATH_CAP];
+    char eval_dir[PATH_CAP], script_path[PATH_CAP + 80];
     snprintf(eval_dir, sizeof(eval_dir), "%s/eval", cas_root);
     if (!clack_mkdir_p(eval_dir)) { sb_free(&src); return complain("cannot create eval cache dir", eval_dir); }
     snprintf(script_path, sizeof(script_path), "%s/e-%s.clack", eval_dir, sha);
