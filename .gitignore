@@ -17,3 +17,4 @@
 bench/tmp/
 tests/tmp/
 .clack-out/
+__pycache__/

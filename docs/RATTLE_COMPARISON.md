@@ -2,7 +2,7 @@
 
 ## What Rattle proves
 
-Rattle can carry proofs down to the [bytes of an executable]. Clack 0.5.2
+Rattle can carry proofs down to the [bytes of an executable]. Clack 0.5.3
 cannot. It checks contracts with its own prover for ranges and linear
 arithmetic, then emits C and trusts the C compiler.
 
