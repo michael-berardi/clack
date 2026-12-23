@@ -2,7 +2,7 @@
 
 ## What Rattle proves
 
-Rattle can carry proofs down to the [bytes of an executable]. Clack 0.6.0
+Rattle can carry proofs down to the [bytes of an executable]. Clack 0.6.0 <!-- audit: older Clack -->
 cannot. It checks contracts with its own prover for ranges and linear
 arithmetic, then emits C and trusts the C compiler and the linker.
 
@@ -38,7 +38,7 @@ calls itself a [research preview] and lists [known holes].
   It needs no AI model or proof assistant. When it fails, you cannot supply a
   proof of your own. Rattle also [discharges routine proofs itself][Rattle proofs]
   and lets you prove the rest with a tactic or by hand.
-- In one [benchmark][Clack benchmark] on an Apple silicon Mac, Clack 0.6.0 built
+- In one [benchmark][Clack benchmark] on an Apple silicon Mac, Clack 0.6.0 built <!-- audit: older Clack -->
   a small JSON program in 25 ms, both from scratch and after an edit (medians,
   release builds). A one-line program took 21 ms from scratch, against 40 ms in C
   and 70 ms in Rust. The benchmark did not measure Rattle.

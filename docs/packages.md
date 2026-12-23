@@ -103,7 +103,7 @@ A project that needs 200 packages in 10 layers. Every manager gets the same pack
 | npm | 738 | 490 | 378 | 254 | 259 | 462 |
 
 - **First install:** nothing is known yet. **With a lock file:** the lock is there, the packages are not. **Fetched before:** the packages are on this computer, the project folder is new. **Nothing to do:** everything is in place. **Add one:** one more package. **Choose versions:** only the lock is written.
-- Medians of 10 runs on one Apple silicon Mac, in milliseconds. Clack 0.6.0, Bun 1.5.0, uv 0.13.5, Go 1.27.3, Cargo 1.97.0, pnpm 12.15.0 and npm 10.9.9.
+- Medians of 10 runs on one Apple silicon Mac, in milliseconds. Clack 0.6.0, Bun 1.5.0, uv 0.13.5, Go 1.27.3, Cargo 1.97.0, pnpm 12.15.0 and npm 10.9.9. <!-- audit: older Clack -->
 - A real registry is further away. With 20 ms added to every answer (5 runs), Clack is still first in all six: a first install takes 119 ms, against 311 ms with Bun, and adding one takes 51 ms, against 79 ms with Bun.
 - What differs: Clack only checks and stores one file for each package, and other managers also unpack it or prepare it for their language. Part of the difference is that Clack asks for less.
 

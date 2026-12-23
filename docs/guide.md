@@ -145,7 +145,7 @@ The same on Linux, in Debian 13 on that Mac:
 | C, clang 19 | 27.3 ms |
 | Rust | 59.8 ms |
 
-- Medians on one Apple silicon Mac with macOS 27, measured with Clack 0.6.0. Each figure is the lowest median of 8 complete runs, for every language alike. The Linux table is from Clack 0.6.2, with medians of 40 builds.
+- Medians on one Apple silicon Mac with macOS 27, measured with Clack 0.6.0. Each figure is the lowest median of 8 complete runs, for every language alike. The Linux table is from Clack 0.6.2, with medians of 40 builds. <!-- audit: older Clack -->
 - The first table uses Rust with link-time optimization, stripping and abort on panic. The second uses Cargo's default release profile.
 - "From nothing" is an empty cache for each language. The library that comes with a language is ready in Clack, C, Rust and Swift; Go builds its own first, and takes 42.8 ms for the one-line program once that is done.
 - Clack has JSON and SHA-256 built in. Rust builds `serde_json` and `sha2` from source, which is most of its time from nothing.

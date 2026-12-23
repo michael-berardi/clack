@@ -74,7 +74,7 @@ One small program reads a bit of data, writes it back in a fixed order and compu
 
 A one-line program builds from nothing in 21 ms, against 40 ms in C and 70 ms in Rust. On Linux it is 10, 16 and 60 ms.
 
-Measured with Clack 0.6.0 and 0.6.2 on one Apple silicon Mac. The program in the table uses Clack's built-in functions. In 22 others, Clack is the fastest in 18. C is ahead in four: by 1 to 3% in two, and by 10% and 33% in two with mostly decimal arithmetic. [Method and all results](docs/guide.md#measured)
+Measured with Clack 0.6.0 and 0.6.2 on one Apple silicon Mac. The program in the table uses Clack's built-in functions. In 22 others, Clack is the fastest in 18. C is ahead in four: by 1 to 3% in two, and by 10% and 33% in two with mostly decimal arithmetic. [Method and all results](docs/guide.md#measured) <!-- audit: older Clack -->
 
 ## Packages
 
