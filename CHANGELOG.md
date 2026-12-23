@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.6.2 (2026-12-23)
+
+- **Decimal numbers are rounded after each step, as in Rust.** `a * b + c` was one step with clang on arm64 and two with gcc, so `0.1 * 10.0 - 1.0` printed `5.551115123125783e-17` on a Mac since 0.6.0, and `0` in a Linux program made by gcc. It is `0` everywhere again. The one-step form is `a.mul_add(b, c)`, as in Rust. Loops with much of this arithmetic take longer than before: in our benchmarks the orbits of planets take about 50% longer and the Mandelbrot set about 20%. C is ahead of Clack in those two now, and [Clack is the fastest in 18 of 22](docs/guide.md#measured) instead of 19.
+- **On Linux a one-line program builds from nothing in 10 ms,** against 16 ms in C with gcc, 27 ms with clang and 60 ms in Rust. It took 20 ms. If both are installed, gcc now makes the small programs without a loop, because it starts faster, and clang all others, because its loops are faster. With `CC` you still choose yourself.
+
 ## v0.6.1 (2026-12-23)
 
 - **Clack 0.6.0 did not build on Linux without the libcurl development package.** Only programs that use `std::http` need it, as before. On Linux without it, `make install` stopped with `curl/curl.h: No such file or directory`.

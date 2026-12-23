@@ -22,7 +22,7 @@ pids=()
 finish() { local bad=0 p; for p in "${pids[@]}"; do wait "$p" || bad=1; done; pids=(); return $bad; }
 
 # The runtime, ready to link: the compiler carries it, so that a first build does not have to compile it.
-RTFLAGS=(-std=c11 -O3 -ffunction-sections -fdata-sections -fPIC "-ffile-prefix-map=$ROOT/runtime=runtime")
+RTFLAGS=(-std=c11 -O3 -ffp-contract=off -ffunction-sections -fdata-sections -fPIC "-ffile-prefix-map=$ROOT/runtime=runtime")
 [ "$(uname -s)" = Darwin ] && RTFLAGS+=(-mmacosx-version-min=11.0)
 # Without this the runtime needs a helper of the C compiler's own library, which the built-in linker does not have.
 RTCORE=()

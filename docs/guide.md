@@ -136,7 +136,16 @@ A one-line program, from nothing:
 | Swift | 149.0 ms |
 | Go | 1,298.1 ms |
 
-- Medians on one Apple silicon Mac with macOS 27, measured with Clack 0.6.0. Each figure is the lowest median of 8 complete runs, for every language alike.
+The same on Linux, in Debian 13 on that Mac:
+
+| | Time |
+|---|---:|
+| Clack | 10.3 ms |
+| C, gcc 14 | 16.1 ms |
+| C, clang 19 | 27.3 ms |
+| Rust | 59.8 ms |
+
+- Medians on one Apple silicon Mac with macOS 27, measured with Clack 0.6.0. Each figure is the lowest median of 8 complete runs, for every language alike. The Linux table is from Clack 0.6.2, with medians of 40 builds.
 - The first table uses Rust with link-time optimization, stripping and abort on panic. The second uses Cargo's default release profile.
 - "From nothing" is an empty cache for each language. The library that comes with a language is ready in Clack, C, Rust and Swift; Go builds its own first, and takes 42.8 ms for the one-line program once that is done.
 - Clack has JSON and SHA-256 built in. Rust builds `serde_json` and `sha2` from source, which is most of its time from nothing.
@@ -164,14 +173,15 @@ A one-line program, from nothing:
 | Build a long text | 61 | 63 | 90 | 167 | 439 |
 | Prime sieve | 172 | 173 | 228 | 228 | 309 |
 | Spectral norm | 220 | 282 | 221 | 306 | 231 |
-| Mandelbrot set | 127 | 127 | 147 | 146 | 147 |
-| Multiply matrices | 65 | 65 | 67 | 178 | 694 |
+| Multiply matrices | 73 | 75 | 76 | 202 | 792 |
 | Distance between two texts | 90 | 90 | 91 | 142 | 242 |
-| Orbits of planets | 100 | 98 | 154 | 151 | 179 |
 | Sort numbers, by hand | 241 | 233 | 406 | 388 | 478 |
+| Mandelbrot set | 162 | 146 | 167 | 166 | 162 |
+| Orbits of planets | 167 | 112 | 170 | 190 | 195 |
 
 - Medians of 11 runs on the same Mac, with the release settings of each language. Every program has to print the same in all languages.
-- Clack is the fastest in 19 of the 22. In the other three, C is ahead by 1 to 3%.
+- Clack is the fastest in 18 of the 22. C is ahead in four: by 1 and 3% in two, and by 10 and 33% in the last two rows. There C does a multiplication and an addition as one step, which rounds once. Clack rounds after each, as Rust does, so that a program gives the same result everywhere. `a.mul_add(b, c)` is the one-step form.
+- Matrices, Mandelbrot and orbits were measured with Clack 0.6.2 on a busier Mac, in all five languages, so compare them within their row. Clack 0.6.2 makes the other 19 programs byte for byte as 0.6.1 did, and their times are from 0.6.0.
 - C and Rust have no JSON in their own library, so they are left out there. Their SHA-256, and the maps in C, are written out in the program.
 - Speed is not memory: `sort` in Clack's library uses up to 2.6 times the memory of the leanest language here. The raw results have both.
 

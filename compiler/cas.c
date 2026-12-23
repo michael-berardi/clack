@@ -327,6 +327,9 @@ int clack_cc_args(const char **args, const char *cc, const char *version,
         args[n++] = "-std=c11";
         if (strstr(target, "linux")) args[n++] = "-pipe";  /* GCC then runs its assembler alongside: 1.5 ms less */
         args[n++] = opt >= 2 ? "-O3" : opt ? "-O1" : "-O0";
+        /* `a * b + c` is rounded after each step, as in Rust. Clang makes one step of it where the machine can, and gcc does not:
+         * the same program had other results on another machine or with another C compiler. */
+        args[n++] = "-ffp-contract=off";
         if (opt >= 2) {
             args[n++] = "-ffunction-sections";
             args[n++] = "-fdata-sections";

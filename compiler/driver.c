@@ -352,6 +352,7 @@ static const char *artifact_path(Arena *a, const BuildRequest *r, const Project 
 }
 
 /* Each build owns a private scratch directory next to its destination. */
+enum { QUICK_CAP = 16 * 1024 };  /* bytes of C for which starting fast counts for more than compiling fast */
 typedef struct Build {
     Arena arena;
     SourceSet ss;
@@ -364,7 +365,8 @@ typedef struct Build {
     struct CUnits units;  /* the parts of a long program; none when it is compiled as one */
     const BuildRequest *req;
     const char *target, *cc, *output;
-    char compiler_sha[65], binary_sha[65], version[VERSION_CAP];
+    const char *quick;               /* a compiler that starts faster than `cc`, for a program where that is what counts */
+    char compiler_sha[65], binary_sha[65], version[VERSION_CAP], quick_version[VERSION_CAP];
     char scratch[PATH_CAP], runtime[PATH_CAP];
     const char *outside, *reader;    /* a file of a package that reads one which is not in it */
     char mod_libs[CLACK_RT_MOD_COUNT][PATH_CAP]; /* optional runtime archives, "" if unused */
@@ -947,6 +949,20 @@ static bool links_itself(Build *b) {
         !p->libs.n && !p->frameworks.n && !p->packages.n && (b->prebuilt_count = clack_runtime_prebuilt(b->c.data, b->target, b->prebuilt + 1)) > 0;
 }
 
+/* On Linux gcc is ready with a small program 6 ms before clang has started, a third of the whole build. What it makes of loops
+ * is slower (matrices: three times), so it gets only what is short and has none. Who sets CC gets that one. */
+static void find_quick(Build *b) {
+    const char *cc = getenv("CC");
+    if (!(cc && *cc) && eq(b->cc, "clang") && strstr(b->target, "linux") && eq(b->target, clack_default_target()) &&
+        clack_cc_identity("gcc", b->quick_version, sizeof(b->quick_version), NULL, NULL)) b->quick = "gcc";
+}
+static bool starts_first(Build *b) {
+    static const char *const loops[] = {"for (", "while (", "do {", "goto "};
+    if (!b->quick || b->units.n || b->c.len > QUICK_CAP || !links_itself(b)) return false;
+    for (size_t i = 0; i < COUNT(loops); ++i) if (strstr(b->c.data, loops[i])) return false;
+    return true;
+}
+
 /* The program compiled against the header inside the compiler, with the objects inside the compiler, linked by the compiler: only
  * the C compiler itself is started. False when the ordinary way has to be taken, which also reports what is wrong. */
 static bool build_alone(Build *b, const char *result, const char *dwarf, int opt) {
@@ -1042,7 +1058,7 @@ static void ask(Build *b, bool ephemeral) {
     if (r->no_cache || r->check_only || r->verbose || r->json_diag || r->evidence_path || r->antt_out_dir || r->header_out_path || !eq(p->crate, "bin") ||
         p->sources.n || p->flags.n || p->libs.n || p->frameworks.n || p->packages.n || !lean(b) || !clack_cwd(cwd, sizeof(cwd))) return;
     StrBuf q = {0};
-    const char *parts[] = {b->compiler_sha, b->target, b->cc, b->version, cwd, p->entry, p->name, ephemeral ? "" : b->output, with ? with : "", runtime ? runtime : "", p->manifest ? p->manifest : ""};
+    const char *parts[] = {b->compiler_sha, b->target, b->cc, b->version, b->quick_version, cwd, p->entry, p->name, ephemeral ? "" : b->output, with ? with : "", runtime ? runtime : "", p->manifest ? p->manifest : ""};
     for (size_t i = 0; i < COUNT(parts); ++i) key_part(&q, parts[i]);
     clack_cc_env_key(&q);
     clack_runtime_key(&q);
@@ -1320,6 +1336,7 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
             complain("no C compiler; install clang/cc/gcc/cl or set CC for target", b.target);
             goto done;
         }
+        find_quick(&b);
         char exe[PATH_CAP];
         if (!clack_executable_path(exe, sizeof(exe)) || !clack_sha256_file_hex(exe, b.compiler_sha)) {
             complain("cannot hash compiler executable", "clack"); goto done;
@@ -1332,6 +1349,7 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
     }
     if (!before && (!analyze(&b) || !distinct_outputs(&b))) goto done;
     if ((!req->check_only || req->header_out_path) && !generate(&b)) goto done;
+    if (!req->check_only && starts_first(&b)) { b.cc = b.quick; strcpy(b.version, b.quick_version); }
     if (!req->check_only && !compile_artifact(&b)) goto done;
     if (!export_reports(&b)) goto done;
     if (b.store_path) {

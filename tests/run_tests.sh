@@ -1070,5 +1070,34 @@ else
   fail "v050/review-r8-projected-indexed-store-rechecks-bounds"
 fi
 
+# Decimal numbers are rounded after each step, as in Rust: a fused `a * b + c` gives 5.551115123125783e-17 here.
+cat << 'CL' > "$TMP/v062_rounding.clack"
+fn f(a: f64, b: f64, c: f64) -> f64 { a * b + c }
+fn main() {
+    let mut last = 0.0;
+    for _ in 0..3 { last = f(0.1, 10.0, -1.0); }
+    println!("{} {} {}", f(0.1, 10.0, -1.0), last, (0.1).mul_add(10.0, -1.0));
+}
+CL
+rounding=""
+for cc in "${CC:-}" clang gcc; do
+  for mode in "" --release; do
+    [ -z "$cc" ] || command -v "$cc" >/dev/null || continue
+    rounding+="$(CC="$cc" "$CLACK" run $mode "$TMP/v062_rounding.clack" 2>&1);"
+  done
+done
+if [ -n "$rounding" ] && [ -z "${rounding//0 0 5.551115123125783e-17;/}" ]; then pass "v062/rounding-is-the-same-with-every-c-compiler"; else echo "    got $rounding"; fail "v062/rounding-is-the-same-with-every-c-compiler"; fi
+
+# On Linux gcc makes the small programs without a loop, clang all others, and CC decides if it is set.
+if [ "$(uname -s)" = Linux ] && command -v gcc >/dev/null && command -v clang >/dev/null; then
+  printf 'fn main() {\n    println!("small");\n}\n' > "$TMP/v062_small.clack"
+  printf 'fn main() {\n    let mut s = 0;\n    for i in 0..10 { s = s + i; }\n    println!("{}", s);\n}\n' > "$TMP/v062_loop.clack"
+  { for i in $(seq 40); do printf 'fn f%d(a: i64) -> i64 {\n    if a > %d { println!("more {}", a); a * %d } else { println!("less {}", a); a - 1 }\n}\n' "$i" "$i" "$i"; done
+    echo 'fn main() {'; for i in $(seq 40); do echo "    println!(\"{}\", f$i(20));"; done; echo '}'; } > "$TMP/v062_long.clack"
+  made_by() { (unset CC; [ -z "$2" ] || export CC="$2"; "$CLACK" build -v --release --no-cache -o "$TMP/v062_bin" "$1" 2>&1 >/dev/null | sed -n 's/^+ \(gcc\|clang\) .*/\1/p' | sort -u | tr '\n' ' '); }
+  got="$(made_by "$TMP/v062_small.clack" "")$(made_by "$TMP/v062_loop.clack" "")$(made_by "$TMP/v062_long.clack" "")$(made_by "$TMP/v062_small.clack" clang)$(CLACK_LINKER=system made_by "$TMP/v062_small.clack" "")"
+  if [ "$got" = "gcc clang clang clang clang " ]; then pass "v062/linux-picks-the-compiler-that-is-ready-first"; else echo "    got $got"; fail "v062/linux-picks-the-compiler-that-is-ready-first"; fi
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
