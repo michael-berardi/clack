@@ -17,9 +17,9 @@ fn main() {
 }
 ```
 
-This prints "7 left". Clack also proves that the result is never negative. If you ask for 30 when only 10 are left, the check refuses the program and points at the line. If you run it anyway, it stops before the subtraction.
+This prints "7 left". Clack also proves that the result is never negative. Tests only cover the cases you thought of; a proof covers all of them. If you ask for 30 when only 10 are left, the check refuses the program and points at the line. If you skip the check and run the program, it stops before the subtraction.
 
-The syntax is close to Rust's. Memory is managed for you without a garbage collector. Clack is not yet 1.0, so a new release can change the language.
+The syntax is close to Rust's. Memory is managed for you without a garbage collector, and programs come out fast and small: [the one we measured](#speed) is 53 KB, against 352 KB in Rust. Clack is not yet 1.0, so a new release can change the language.
 
 ## Install
 
