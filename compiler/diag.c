@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "clack.h"
+#include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
 #ifdef _WIN32
@@ -35,6 +36,23 @@ static char *copy_str(const char *s) {
     return memcpy(copy, s, n);
 }
 
+/* An item inside a function is `name__3_1` in the compiler, and `name` in the program. */
+static char *as_written(char *s) {
+    char *to = s;
+    for (char *at = s; at && *at;) {
+        char *end = at;
+        if (at > s && isalnum((unsigned char)at[-1]) && at[0] == '_' && at[1] == '_' && isdigit((unsigned char)at[2])) {
+            for (end += 2; isdigit((unsigned char)*end); ++end) {}
+            char *second = *end == '_' ? end + 1 : end;
+            for (end = second; isdigit((unsigned char)*end); ++end) {}
+            if (end == second || second[-1] != '_' || isalnum((unsigned char)*end) || *end == '_') end = at;
+        }
+        if (end != at) at = end;
+        else *to++ = *at++;
+    }
+    if (to) *to = 0;
+    return s;
+}
 void diag_add(DiagList *dl, DiagLevel level, const char *code, Span span,
               const char *message, const char *note) {
     if (dl->count == dl->cap) {
@@ -45,8 +63,8 @@ void diag_add(DiagList *dl, DiagLevel level, const char *code, Span span,
         if (!dl->items) abort();
     }
     Diag *d = &dl->items[dl->count++];
-    *d = (Diag){.level = level, .span = span, .message = copy_str(message ? message : ""),
-                .note = copy_str(note)};
+    *d = (Diag){.level = level, .span = span, .message = as_written(copy_str(message ? message : "")),
+                .note = as_written(copy_str(note))};
     snprintf(d->code, sizeof(d->code), "%s", code ? code : "");
     if (level == DIAG_ERROR) ++dl->error_count;
     if (level == DIAG_WARNING) ++dl->warning_count;

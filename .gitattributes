@@ -1,0 +1,2 @@
+# Published packages are compared byte for byte.
+packages/** -text

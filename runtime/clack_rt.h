@@ -5,6 +5,60 @@
 #ifndef CLACK_RT_H
 #define CLACK_RT_H
 
+#if defined(CLACK_LEAN) && defined(__GNUC__)
+/* The program that Clack generates needs only these few names of the C library. The system's own headers for them are a hundred
+ * times longer than most programs, and reading them would take longer than compiling one. */
+typedef __INT8_TYPE__ int8_t; typedef __INT16_TYPE__ int16_t; typedef __INT32_TYPE__ int32_t; typedef __INT64_TYPE__ int64_t;
+typedef __UINT8_TYPE__ uint8_t; typedef __UINT16_TYPE__ uint16_t; typedef __UINT32_TYPE__ uint32_t; typedef __UINT64_TYPE__ uint64_t;
+typedef __SIZE_TYPE__ size_t; typedef __INTPTR_TYPE__ intptr_t; typedef __UINTPTR_TYPE__ uintptr_t;
+#define INT8_MAX __INT8_MAX__
+#define INT8_MIN (-INT8_MAX - 1)
+#define INT16_MAX __INT16_MAX__
+#define INT16_MIN (-INT16_MAX - 1)
+#define INT32_MAX __INT32_MAX__
+#define INT32_MIN (-INT32_MAX - 1)
+#define INT64_MAX __INT64_MAX__
+#define INT64_MIN (-INT64_MAX - 1)
+#define UINT8_MAX __UINT8_MAX__
+#define UINT16_MAX __UINT16_MAX__
+#define UINT32_MAX __UINT32_MAX__
+#define UINT64_MAX __UINT64_MAX__
+#if __INT64_MAX__ == __LONG_MAX__ && !defined(__APPLE__)
+#define INT64_C(n) n##L
+#define UINT64_C(n) n##UL
+#else
+#define INT64_C(n) n##LL
+#define UINT64_C(n) n##ULL
+#endif
+#define bool _Bool
+#define true 1
+#define false 0
+#define NULL ((void *)0)
+#define NAN __builtin_nanf("")
+#define INFINITY __builtin_inff()
+#define isnan(x) __builtin_isnan(x)
+#define isinf(x) __builtin_isinf(x)
+#define isfinite(x) __builtin_isfinite(x)
+#define signbit(x) __builtin_signbit(x)
+void free(void *);
+void *memcpy(void *, const void *, size_t);
+void *memmove(void *, const void *, size_t);
+int memcmp(const void *, const void *, size_t);
+size_t strlen(const char *);
+int strcmp(const char *, const char *);
+int atoi(const char *);
+char *getenv(const char *);
+int printf(const char *, ...);
+__attribute__((noreturn)) void exit(int);
+#define CLACK_MATH1(n) double n(double); float n##f(float);
+#define CLACK_MATH2(n) double n(double, double); float n##f(float, float);
+CLACK_MATH1(sin) CLACK_MATH1(cos) CLACK_MATH1(tan) CLACK_MATH1(asin) CLACK_MATH1(acos) CLACK_MATH1(atan) CLACK_MATH1(sinh)
+CLACK_MATH1(cosh) CLACK_MATH1(tanh) CLACK_MATH1(exp) CLACK_MATH1(exp2) CLACK_MATH1(expm1) CLACK_MATH1(log) CLACK_MATH1(log2)
+CLACK_MATH1(log10) CLACK_MATH1(log1p) CLACK_MATH1(erf) CLACK_MATH1(erfc) CLACK_MATH1(sqrt) CLACK_MATH1(cbrt) CLACK_MATH1(floor)
+CLACK_MATH1(ceil) CLACK_MATH1(round) CLACK_MATH1(trunc) CLACK_MATH1(fabs) CLACK_MATH2(atan2) CLACK_MATH2(pow) CLACK_MATH2(hypot)
+CLACK_MATH2(copysign) CLACK_MATH2(fmin) CLACK_MATH2(fmax) CLACK_MATH2(fmod)
+double fma(double, double, double); float fmaf(float, float, float);
+#else
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -13,6 +67,7 @@
 #include <string.h>
 #include <math.h>
 #include <limits.h>
+#endif
 
 #ifdef _WIN32
 #define CLACK_EXPORT __declspec(dllexport)
@@ -46,31 +101,63 @@ extern "C" {
 
 /* ---- Panic & Traps (Zero Undefined Behavior) ---- */
 #if defined(__GNUC__) || defined(__clang__)
-  #define CLACK_NORETURN __attribute__((noreturn))
+  #define CLACK_NORETURN __attribute__((noreturn, cold))
   #define CLACK_LIKELY(x) __builtin_expect(!!(x), 1)
   #define CLACK_UNLIKELY(x) __builtin_expect(!!(x), 0)
+  #define CLACK_INTO static inline __attribute__((always_inline))
+  #define CLACK_SMALL inline __attribute__((always_inline))
 #elif defined(_MSC_VER)
   #define CLACK_NORETURN __declspec(noreturn)
+  #define CLACK_INTO static __forceinline
+  #define CLACK_SMALL __forceinline
   #define CLACK_LIKELY(x) (x)
   #define CLACK_UNLIKELY(x) (x)
 #else
   #define CLACK_NORETURN
+  #define CLACK_INTO static inline
+  #define CLACK_SMALL inline
   #define CLACK_LIKELY(x) (x)
   #define CLACK_UNLIKELY(x) (x)
+#endif
+/* A function of the program: seen in this file only or, where a long program is compiled in parts, by the other parts too. */
+#ifndef CLACK_OWN
+  #define CLACK_OWN static
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+  #define CLACK_PART __attribute__((visibility("hidden")))
+  #define CLACK_COPY extern inline __attribute__((gnu_inline))  /* to be put into its callers; the function itself is in another part */
 #endif
 
 CLACK_NORETURN void clack_panic(const char *msg, const char *file, int line);
 CLACK_NORETURN void clack_panic_fmt(const char *file, int line, const char *fmt, ...);
-void clack_assert_cond(bool cond, const char *msg, const char *file, int line);
+static inline void clack_assert_cond(bool cond, const char *msg, const char *file, int line) {
+    if (CLACK_UNLIKELY(!cond)) clack_panic(msg, file, line);
+}
+CLACK_NORETURN void clack_panic_index(size_t idx, size_t len, const char *file, int line);
 
 static inline size_t clack_bounds_check(size_t idx, size_t len, const char *file, int line) {
     if (CLACK_UNLIKELY(idx >= len)) {
-        clack_panic_fmt(file, line, "index out of bounds: index %zu >= length %zu", idx, len);
+        clack_panic_index(idx, len, file, line);
     }
     return idx;
 }
 
 /* ---- Checked Zero-UB Arithmetic ---- */
+#if defined(__GNUC__) || defined(__clang__)
+#define CLACK_CHECKED(name, T, op, what) \
+static inline T name(T a, T b, const char *file, int line) { \
+    T r; \
+    if (CLACK_UNLIKELY(op(a, b, &r))) clack_panic(what, file, line); \
+    return r; \
+}
+CLACK_CHECKED(clack_add_i64, int64_t, __builtin_add_overflow, "integer overflow in i64 addition")
+CLACK_CHECKED(clack_sub_i64, int64_t, __builtin_sub_overflow, "integer overflow in i64 subtraction")
+CLACK_CHECKED(clack_mul_i64, int64_t, __builtin_mul_overflow, "integer overflow in i64 multiplication")
+CLACK_CHECKED(clack_add_u64, uint64_t, __builtin_add_overflow, "integer overflow in u64 addition")
+CLACK_CHECKED(clack_sub_u64, uint64_t, __builtin_sub_overflow, "integer underflow in u64 subtraction")
+CLACK_CHECKED(clack_mul_u64, uint64_t, __builtin_mul_overflow, "integer overflow in u64 multiplication")
+#undef CLACK_CHECKED
+#else
 static inline int64_t clack_add_i64(int64_t a, int64_t b, const char *file, int line) {
     uint64_t ua = (uint64_t)a, ub = (uint64_t)b;
     uint64_t ur = ua + ub;
@@ -100,6 +187,19 @@ static inline int64_t clack_mul_i64(int64_t a, int64_t b, const char *file, int 
     uint64_t prod = ua * ub;
     return neg ? (int64_t)(~prod + 1ULL) : (int64_t)prod;
 }
+static inline uint64_t clack_add_u64(uint64_t a, uint64_t b, const char *file, int line) {
+    if (CLACK_UNLIKELY(b > UINT64_MAX - a)) clack_panic("integer overflow in u64 addition", file, line);
+    return a + b;
+}
+static inline uint64_t clack_sub_u64(uint64_t a, uint64_t b, const char *file, int line) {
+    if (CLACK_UNLIKELY(b > a)) clack_panic("integer underflow in u64 subtraction", file, line);
+    return a - b;
+}
+static inline uint64_t clack_mul_u64(uint64_t a, uint64_t b, const char *file, int line) {
+    if (a != 0 && CLACK_UNLIKELY(b > UINT64_MAX / a)) clack_panic("integer overflow in u64 multiplication", file, line);
+    return a * b;
+}
+#endif
 static inline int64_t clack_div_i64(int64_t a, int64_t b, const char *file, int line) {
     if (CLACK_UNLIKELY(b == 0)) clack_panic("division by zero", file, line);
     if (CLACK_UNLIKELY(a == INT64_MIN && b == -1)) clack_panic("integer overflow in i64 division", file, line);
@@ -122,18 +222,6 @@ static inline int64_t clack_shr_i64(int64_t a, int64_t s, const char *file, int 
     if (CLACK_UNLIKELY(s < 0 || s >= 64)) clack_panic("shift out of range", file, line);
     return a >> (unsigned)s;
 }
-static inline uint64_t clack_add_u64(uint64_t a, uint64_t b, const char *file, int line) {
-    if (CLACK_UNLIKELY(b > UINT64_MAX - a)) clack_panic("integer overflow in u64 addition", file, line);
-    return a + b;
-}
-static inline uint64_t clack_sub_u64(uint64_t a, uint64_t b, const char *file, int line) {
-    if (CLACK_UNLIKELY(b > a)) clack_panic("integer underflow in u64 subtraction", file, line);
-    return a - b;
-}
-static inline uint64_t clack_mul_u64(uint64_t a, uint64_t b, const char *file, int line) {
-    if (a != 0 && CLACK_UNLIKELY(b > UINT64_MAX / a)) clack_panic("integer overflow in u64 multiplication", file, line);
-    return a * b;
-}
 static inline uint64_t clack_div_u64(uint64_t a, uint64_t b, const char *file, int line) {
     if (CLACK_UNLIKELY(b == 0)) clack_panic("division by zero", file, line);
     return a / b;
@@ -143,18 +231,33 @@ static inline uint64_t clack_mod_u64(uint64_t a, uint64_t b, const char *file, i
     return a % b;
 }
 
+int64_t clack_pow_i64(int64_t a, uint64_t n, const char *file, int line);
+uint64_t clack_pow_u64(uint64_t a, uint64_t n, const char *file, int line);
+
 /* Wrapping two's-complement helpers (always well-defined) */
 static inline int64_t clack_wrap_add_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
 static inline int64_t clack_wrap_sub_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
 static inline int64_t clack_wrap_mul_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
 
+/* A pointer that a function of the runtime only uses while it runs: the C compiler may keep what it points to in registers. */
+#if defined(__clang__)
+  #define CLACK_LENT __attribute__((noescape))
+#else
+  #define CLACK_LENT
+#endif
+
 /* ---- Memory Allocation (OOM-safe) ---- */
+typedef struct ClackRoom { void *data; size_t cap; } ClackRoom;
+ClackRoom clack_room(void *data, size_t cap, size_t need, size_t width);  /* room for `need` elements, and some to spare */
+void *clack_array(size_t count, size_t width);
 void *clack_alloc(size_t n);
 void *clack_calloc(size_t count, size_t size);
 void *clack_realloc(void *ptr, size_t n);
 void clack_free(void *ptr);
 
-/* ---- Strings (Owned UTF-8, always NUL-terminated) ---- */
+/* ---- Strings (UTF-8, always NUL-terminated) ----
+ * `cap` says who has the bytes: 0 for text that is part of the program (or, for a moment, of something else), which is never freed
+ * or written to; anything else is a buffer of its own from malloc, with room for `cap` bytes and the NUL. */
 typedef struct ClackString {
     char *data;
     size_t len;
@@ -166,18 +269,67 @@ typedef struct ClackStr {
     size_t len;
 } ClackStr;
 
-ClackString clack_str_new(void);
+#define CLACK_STR(text, n) ((ClackString){(char *)(text), (n), 0})
+static inline ClackString clack_str_new(void) { return CLACK_STR("", 0); }
+ClackString clack_str_with_cap(size_t cap);
 ClackString clack_str_from_cstr(const char *s);
 ClackString clack_str_from_len(const char *s, size_t len);
 ClackString clack_str_clone(ClackString s);
-void clack_str_drop(ClackString *s);
-void clack_str_push_char(ClackString *s, char c);
-void clack_str_push_cstr(ClackString *s, const char *cstr);
-void clack_str_push_len(ClackString *s, const char *p, size_t len);
-void clack_str_push_str(ClackString *s, ClackString other);
+static inline void clack_str_drop(ClackString *s) {
+    if (s->cap) free(s->data);
+    s->data = NULL;
+    s->len = s->cap = 0;
+}
+/* The common case is done in place. A string that has to move is given to the runtime and comes back as a value: its address is not
+ * known outside of the function that has it. */
+ClackString clack_str_pushed(ClackString s, const char *p, size_t len);
+static inline void clack_str_push_len(ClackString *s, const char *p, size_t len) {
+    size_t n = s->len + len;
+    /* n - 1: an empty text that nothing was put into yet has no room, not even for its end. */
+    if (CLACK_UNLIKELY(n - 1 >= s->cap || n < len)) { *s = clack_str_pushed(*s, p, len); return; }
+    memcpy(s->data + s->len, p, len);
+    s->data[n] = 0;
+    s->len = n;
+}
+static inline void clack_str_push_char(ClackString *s, char c) {
+    if (CLACK_UNLIKELY(s->len >= s->cap)) { *s = clack_str_pushed(*s, &c, 1); return; }
+    s->data[s->len++] = c;
+    s->data[s->len] = 0;
+}
+ClackString clack_str_pushed_rune(ClackString s, uint32_t c);
+static inline void clack_str_push_rune(ClackString *s, uint32_t c) {
+    if (CLACK_LIKELY(c < 128)) clack_str_push_char(s, (char)c);
+    else *s = clack_str_pushed_rune(*s, c);
+}
+ClackString clack_str_from_char(uint32_t c);
+static inline void clack_str_push_str(ClackString *s, ClackString other) { clack_str_push_len(s, other.data, other.len); }
+void clack_str_own(CLACK_LENT ClackString *s);
+/* The room stays. Text of the program (no room of its own) is not written to. */
+static inline void clack_str_clear(ClackString *s) {
+    if (s->cap) { s->len = 0; s->data[0] = 0; } else *s = clack_str_new();
+}
+void clack_str_push_cstr(CLACK_LENT ClackString *s, const char *cstr);
+void clack_str_push_i64(CLACK_LENT ClackString *s, int64_t v);
+void clack_str_push_u64(CLACK_LENT ClackString *s, uint64_t v);
+void clack_str_push_f64(CLACK_LENT ClackString *s, double v);
 ClackString clack_str_concat(ClackString a, ClackString b);
-bool clack_str_eq(ClackString a, ClackString b);
-int clack_str_cmp(ClackString a, ClackString b);
+static inline bool clack_str_eq(ClackString a, ClackString b) {
+    return a.len == b.len && (!a.len || !memcmp(a.data, b.data, a.len));
+}
+int clack_str_cmp_rest(ClackString a, ClackString b);
+static inline int clack_str_cmp(ClackString a, ClackString b) {
+#if defined(__clang__) || defined(__GNUC__)
+    if (a.len >= 8 && b.len >= 8) {  /* mostly the first eight bytes already say it */
+        uint64_t x, y;
+        memcpy(&x, a.data, 8); memcpy(&y, b.data, 8);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        x = __builtin_bswap64(x); y = __builtin_bswap64(y);
+#endif
+        if (__builtin_expect(x != y, 1)) return x < y ? -1 : 1;
+    }
+#endif
+    return clack_str_cmp_rest(a, b);
+}
 bool clack_str_contains(ClackString s, ClackString needle);
 bool clack_str_starts_with(ClackString s, ClackString prefix);
 bool clack_str_ends_with(ClackString s, ClackString suffix);
@@ -191,7 +343,17 @@ int64_t clack_str_rfind(ClackString s, ClackString needle);
 ClackString clack_str_from_i64(int64_t v);
 ClackString clack_str_from_u64(uint64_t v);
 ClackString clack_str_from_f64(double v);
+ClackString clack_str_from_f32(float v);
+ClackString clack_str_with_point(ClackString s);
+double clack_f32_wide(float v);
 ClackString clack_str_from_bool(bool v);
+ClackString clack_str_quoted(ClackString s);
+ClackString clack_str_quoted_char(uint32_t c);
+/* What stands after the colon in `{:*>+#08.2x}`. `how` is one of < ^ > or 0, `as` one of d x X o b. */
+ClackString clack_str_laid_out(ClackString s, const char *fill, char how, size_t width, int64_t most);
+ClackString clack_str_int_as(uint64_t v, bool negative, char as, bool plus, bool prefix, bool zeros, const char *fill, char how, size_t width);
+ClackString clack_str_f64_as(double v, int64_t digits, bool plus, bool zeros, const char *fill, char how, size_t width);
+struct ClackVec clack_str_chars(ClackString s);
 bool clack_str_parse_i64(ClackString s, int64_t *out);
 bool clack_str_parse_f64(ClackString s, double *out);
 ClackString clack_str_fmt(const char *fmt, ...);
@@ -205,36 +367,66 @@ typedef struct ClackVec {
     size_t elem_size;
 } ClackVec;
 
-ClackVec clack_vec_new(size_t elem_size);
-ClackVec clack_vec_with_cap(size_t elem_size, size_t cap);
-void clack_vec_reserve(ClackVec *v, size_t additional);
-void clack_vec_push_raw(ClackVec *v, const void *elem);
-bool clack_vec_pop_raw(ClackVec *v, void *out);
+static inline ClackVec clack_vec_new(size_t elem_size) {
+    ClackVec v = {NULL, 0, 0, elem_size};
+    return v;
+}
+static inline ClackVec clack_vec_with_cap(size_t elem_size, size_t cap) {
+    ClackVec v = {NULL, 0, cap, elem_size};
+    if (cap) v.data = (uint8_t *)clack_array(cap, elem_size);
+    return v;
+}
+static inline void clack_vec_reserve(ClackVec *v, size_t additional) {
+    size_t need = v->len + additional;
+    if (need < additional) need = (size_t)-1;
+    if (need > v->cap) {
+        ClackRoom r = clack_room(v->data, v->cap, need, v->elem_size);
+        v->data = (uint8_t *)r.data; v->cap = r.cap;
+    }
+}
+static inline void clack_vec_grow(ClackVec *v, size_t elem_size) {  /* room for at least one more */
+    ClackRoom r = clack_room(v->data, v->cap, v->len + 1, elem_size);
+    v->data = (uint8_t *)r.data; v->cap = r.cap; v->elem_size = elem_size;
+}
+void clack_vec_push_raw(CLACK_LENT ClackVec *v, const void *elem);
+bool clack_vec_pop_raw(CLACK_LENT ClackVec *v, void *out);
 void *clack_vec_get_raw(ClackVec *v, size_t idx, const char *file, int line);
-void clack_vec_set_raw(ClackVec *v, size_t idx, const void *elem, const char *file, int line);
-void clack_vec_clear(ClackVec *v);
-void clack_vec_drop(ClackVec *v);
+void clack_vec_set_raw(CLACK_LENT ClackVec *v, size_t idx, const void *elem, const char *file, int line);
+static inline void clack_vec_clear(ClackVec *v) { v->len = 0; }
+void clack_vec_sort_num(CLACK_LENT ClackVec *v, int kind);  /* 0 unsigned, 1 signed, 2 floating */
+void clack_vec_sort_str(CLACK_LENT ClackVec *v);
+void clack_vec_reverse(CLACK_LENT ClackVec *v);
+void clack_vec_append(CLACK_LENT ClackVec *v, CLACK_LENT ClackVec *from);
+static inline void clack_vec_drop(ClackVec *v) {
+    if (v->data) free(v->data);
+    v->data = NULL;
+    v->len = v->cap = 0;
+}
 ClackVec clack_vec_clone_raw(ClackVec v);
 
 /* String splitting & joining */
 ClackVec clack_str_split(ClackString s, ClackString delim);
 ClackVec clack_str_lines(ClackString s);
+/* The same in one block of memory: the list, then the text. The strings are not to be taken out, and nothing is to be added. */
+ClackVec clack_str_split_packed(ClackString s, ClackString delim);
+ClackVec clack_str_lines_packed(ClackString s);
 ClackString clack_str_join(ClackVec parts, ClackString sep);
 ClackVec clack_str_to_bytes(ClackString s);
 
 /* ---- Ordered Deterministic String-Keyed Map ---- */
 typedef struct ClackMapEntry {
-    ClackString key;
-    void *val;
+    ClackString key;   /* data is NULL where an entry was removed */
+    void *val;         /* in the same block of memory as the key */
 } ClackMapEntry;
 
 typedef struct ClackMap {
-    ClackMapEntry *entries;
-    size_t len;
+    ClackMapEntry *entries;  /* in the order in which they were added */
+    size_t len;              /* how many there are */
     size_t cap;
     size_t val_size;
-    size_t *index;     /* lazy open-addressed SipHash-2-4 bucket table (entry idx + 1; 0 = empty) */
-    size_t index_cap;  /* power of two; 0 for small maps (<= 16 entries) */
+    uint64_t *index;   /* open addressing: high half the hash, low half the entry + 1; 0 = empty. Keyed SipHash, seeded by the system */
+    size_t index_cap;  /* power of two; 0 for small maps */
+    size_t used;       /* how far `entries` goes, with those removed */
 } ClackMap;
 
 ClackMap clack_map_new(size_t val_size);
@@ -287,6 +479,7 @@ ClackJson *clack_json_str(ClackString s);
 ClackJson *clack_json_array(void);
 ClackJson *clack_json_object(void);
 void clack_json_array_push(ClackJson *arr, ClackJson *item);
+struct ClackVec clack_json_keys(const ClackJson *v);
 void clack_json_array_set(ClackJson *arr, size_t idx, ClackJson *item);
 void clack_json_object_set(ClackJson *obj, ClackString key, ClackJson *val);
 ClackJson *clack_json_object_get(ClackJson *obj, ClackString key);
@@ -337,6 +530,8 @@ void clack_io_eprintln(ClackString s);
 void clack_io_flush(void);
 bool clack_io_read_line(ClackString *out);
 bool clack_io_is_tty(void);
+bool clack_io_stdout_is_tty(void);
+bool clack_io_stderr_is_tty(void);
 
 bool clack_fs_read_to_string(ClackString path, ClackString *out, ClackString *err_out);
 bool clack_fs_read_bytes(ClackString path, ClackVec *out, ClackString *err_out);
@@ -346,6 +541,7 @@ bool clack_fs_append_str(ClackString path, ClackString content, ClackString *err
 bool clack_fs_exists(ClackString path);
 bool clack_fs_is_dir(ClackString path);
 bool clack_fs_is_file(ClackString path);
+bool clack_fs_is_symlink(ClackString path);
 bool clack_fs_create_dir_all(ClackString path, ClackString *err_out);
 bool clack_fs_remove_file(ClackString path, ClackString *err_out);
 bool clack_fs_remove_dir_all(ClackString path, ClackString *err_out);

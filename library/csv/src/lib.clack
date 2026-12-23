@@ -1,0 +1,296 @@
+struct Scan {
+    rows: Vec<Vec<String >>,
+    lines: Vec<usize>,
+}
+
+// push_str of an empty string crashes the compiler's runtime, so nothing is pushed then.
+fn append(to: &mut String, part: &str) {
+    if part.len() > 0 {
+        to.push_str(part);
+    }
+}
+
+fn check_sep(sep: char) -> Result<u8, String> {
+    let c = sep as u32;
+    if c > 126 || c < 9 || c == 10 || c == 13 || c == 34 {
+        return Err(format!("separator code {} cannot separate fields: use a printable ASCII character or a tab", c));
+    }
+    Ok(sep as u8)
+}
+
+fn scan(text: &str, sep: char) -> Result<Scan, String> {
+    let sepb = check_sep(sep)?;
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut i: usize = 0;
+    if n >= 3 && b[0] == 239 && b[1] == 187 && b[2] == 191 {
+        i = 3;
+    }
+    let mut out = Scan {
+        rows: Vec::new(), lines: Vec::new()
+    };
+    let mut line: usize = 1;
+    while i < n {
+        let mut row: Vec<String> = Vec::new();
+        out.lines.push(line);
+        let mut more = true;
+        while more {
+            let mut field = String::new();
+            if i < n && b[i] == 34 {
+                let opened = line;
+                i += 1;
+                let mut seg = i;
+                let mut closed = false;
+                while !closed {
+                    if i >= n {
+                        return Err(format!("line {}: quoted field is never closed", opened));
+                    }
+                    if b[i] == 34 {
+                        append(&mut field, text.slice(seg, i));
+                        if i + 1 < n && b[i + 1] == 34 {
+                            field.push('"');
+                            i += 2;
+                            seg = i;
+                        } else {
+                            i += 1;
+                            closed = true;
+                        }
+                    } else {
+                        if b[i] == 10 {
+                            line += 1;
+                        }
+                        i += 1;
+                    }
+                }
+                if i < n && b[i] != sepb && b[i] != 10 && b[i] != 13 {
+                    return Err(format!("line {}: text after the closing quote", line));
+                }
+            } else {
+                let start = i;
+                while i < n && b[i] != sepb && b[i] != 10 && b[i] != 13 {
+                    if b[i] == 34 {
+                        return Err(format!("line {}: quote inside an unquoted field", line));
+                    }
+                    i += 1;
+                }
+                append(&mut field, text.slice(start, i));
+            }
+            row.push(field);
+            if i < n && b[i] == sepb {
+                i += 1;
+                if i >= n {
+                    row.push(String::new());
+                    more = false;
+                }
+            } else {
+                more = false;
+            }
+        }
+        if i < n {
+            if b[i] == 13 && i + 1 < n && b[i + 1] == 10 {
+                i += 1;
+            }
+            i += 1;
+            line += 1;
+        }
+        out.rows.push(row);
+    }
+    Ok(out)
+}
+
+/// Reads comma separated text into rows of fields.
+pub fn parse(text: &str) -> Result<Vec<Vec<String >>, String> {
+    parse_with(text, ',')
+}
+
+/// Reads text separated by `sep` (for example a tab or a semicolon) into rows of fields.
+pub fn parse_with(text: &str, sep: char) -> Result<Vec<Vec<String >>, String> {
+    let s = scan(text, sep)?;
+    Ok(s.rows)
+}
+
+/// Reads comma separated text with a header line into one map per row.
+pub fn records(text: &str) -> Result<Vec<Map<String, String >>, String> {
+    records_with(text, ',')
+}
+
+/// Like `records`, with another separator.
+pub fn records_with(text: &str, sep: char) -> Result<Vec<Map<String, String >>, String> {
+    let s = scan(text, sep)?;
+    let mut out: Vec<Map<String, String >> = Vec::new();
+    if s.rows.len() == 0 {
+        return Ok(out);
+    }
+    let head = &s.rows[0];
+    let mut c: usize = 0;
+    while c < head.len() {
+        let mut d: usize = 0;
+        while d < c {
+            if head[d] == head[c] {
+                return Err(format!("line {}: column name \"{}\" is used twice", s.lines[0], head[c]));
+            }
+            d += 1;
+        }
+        c += 1;
+    }
+    let mut r: usize = 1;
+    while r < s.rows.len() {
+        let row = &s.rows[r];
+        if row.len() != head.len() {
+            return Err(format!("line {}: {} fields, but the header has {}", s.lines[r], row.len(), head.len()));
+        }
+        let mut m: Map<String, String> = Map::new();
+        let mut k: usize = 0;
+        while k < row.len() {
+            m.insert(head[k].clone(), row[k].clone());
+            k += 1;
+        }
+        out.push(m);
+        r += 1;
+    }
+    Ok(out)
+}
+
+fn needs_quotes(field: &str, sepb: u8) -> bool {
+    let b = field.as_bytes();
+    let mut i: usize = 0;
+    while i < b.len() {
+        if b[i] == sepb || b[i] == 34 || b[i] == 10 || b[i] == 13 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Writes rows as comma separated text, one line per row, ending in a line feed.
+pub fn write(rows: &Vec<Vec<String >>) -> String {
+    write_with(rows, ',').unwrap()
+}
+
+/// Writes rows with another separator. Quotes only fields that hold the separator, a quote or a line break.
+pub fn write_with(rows: &Vec<Vec<String >>, sep: char) -> Result<String, String> {
+    let sepb = check_sep(sep)?;
+    let mut out = String::new();
+    let mut r: usize = 0;
+    while r < rows.len() {
+        let row = &rows[r];
+        let mut c: usize = 0;
+        while c < row.len() {
+            if c > 0 {
+                out.push(sep);
+            }
+            let f = &row[c];
+            if needs_quotes(f, sepb) {
+                out.push('"');
+                append(&mut out, f.replace("\"", "\"\"").as_str());
+                out.push('"');
+            } else {
+                append(&mut out, f.as_str());
+            }
+            c += 1;
+        }
+        out.push('\n');
+        r += 1;
+    }
+    Ok(out)
+}
+
+fn row(items: Vec<&str>) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        v.push(String::from(items[i]));
+        i += 1;
+    }
+    v
+}
+
+#[test]
+fn plain_rows() {
+    let r = parse("a,b,c\n1,2,3\n").unwrap();
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[1][2], "3");
+    let crlf = parse("a,b\r\n1,2\r\n").unwrap();
+    assert_eq!(crlf.len(), 2);
+    assert_eq!(crlf[0][1], "b");
+    assert_eq!(parse("a,b").unwrap().len(), 1);
+}
+
+#[test]
+fn quotes_and_breaks() {
+    let r = parse("\"a,b\",\"say \"\"hi\"\"\",\"x\ny\"\nz,,\n").unwrap();
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[0][0], "a,b");
+    assert_eq!(r[0][1], "say \"hi\"");
+    assert_eq!(r[0][2], "x\ny");
+    assert_eq!(r[1].len(), 3);
+    assert_eq!(r[1][2], "");
+    assert_eq!(parse("a,\n").unwrap()[0].len(), 2);
+}
+
+#[test]
+fn empty_bom_and_separators() {
+    assert_eq!(parse("").unwrap().len(), 0);
+    let bom = parse("\u{FEFF}a,b\n").unwrap();
+    assert_eq!(bom[0][0], "a");
+    assert_eq!(parse_with("a\tb;c\n", '\t').unwrap()[0][1], "b;c");
+    assert_eq!(parse_with("a;b\n", ';').unwrap()[0][1], "b");
+    assert!(parse_with("a", '"').is_err());
+    assert!(parse_with("a", '\n').is_err());
+}
+
+#[test]
+fn not_ascii() {
+    let r = parse("héllo,\"日本\"\n").unwrap();
+    assert_eq!(r[0][0], "héllo");
+    assert_eq!(r[0][1], "日本");
+    assert_eq!(write(&r), "héllo,日本\n");
+}
+
+#[test]
+fn errors_name_the_line() {
+    let e = parse("a\nb\n\"open\nmore").unwrap_err();
+    assert_eq!(e, "line 3: quoted field is never closed");
+    assert_eq!(parse("a\nb\"c\n").unwrap_err(), "line 2: quote inside an unquoted field");
+    assert_eq!(parse("\"a\"b\n").unwrap_err(), "line 1: text after the closing quote");
+    assert_eq!(records("a,b\n1,2\n3\n").unwrap_err(), "line 3: 1 fields, but the header has 2");
+    assert_eq!(records("a,b\n\"x\ny\",1\n3,4,5\n").unwrap_err(), "line 4: 3 fields, but the header has 2");
+    assert_eq!(records("a,a\n1,2\n").unwrap_err(), "line 1: column name \"a\" is used twice");
+}
+
+#[test]
+fn records_by_header() {
+    let r = records("name,age\nAda,36\nÉmile,41\n").unwrap();
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[0].get("name").unwrap(), "Ada");
+    assert_eq!(r[1].get("age").unwrap(), "41");
+    assert_eq!(records("").unwrap().len(), 0);
+    assert_eq!(records("a,b\n").unwrap().len(), 0);
+    assert_eq!(records_with("a;b\n1;2\n", ';').unwrap()[0].get("b").unwrap(), "2");
+}
+
+#[test]
+fn writing() {
+    let rows = vec![row(vec!["a", "b,c", "d\"e"]), row(vec!["", "x\ny", "z"])];
+    let text = write(&rows);
+    assert_eq!(text, "a,\"b,c\",\"d\"\"e\"\n,\"x\ny\",z\n");
+    assert_eq!(parse(text.as_str()).unwrap(), rows);
+    assert_eq!(write_with(&rows, ';').unwrap(), "a;b,c;\"d\"\"e\"\n;\"x\ny\";z\n");
+    assert_eq!(write(&Vec::new()), "");
+    assert!(write_with(&rows, '"').is_err());
+}
+
+#[test]
+fn large_input() {
+    let mut text = String::new();
+    let mut i: usize = 0;
+    while i < 100000 {
+        text.push_str(format!("{},\"v {}\",x\n", i, i).as_str());
+        i += 1;
+    }
+    let rows = parse(text.as_str()).unwrap();
+    assert_eq!(rows.len(), 100000);
+    assert_eq!(rows[99999][1], "v 99999");
+    assert_eq!(write(&rows).len(), text.len() - 100000 * 2);
+}

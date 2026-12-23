@@ -324,6 +324,12 @@ static void quoted(Lexer *l) {
     l->tok.text = arena_strndup(l->arena, value.data, value.len);
     l->tok.len = value.len;
     sb_free(&value);
+    if (quote == '\'' && l->sf->data[l->tok.span.start] == 'b') {
+        if (l->tok.int_val > (l->sf->data[l->tok.span.start + 2] == '\\' ? 255 : 127)) error(l, "a byte literal has one ASCII character, or an escape up to \\xff");
+        l->tok.num_suffix = "u8";
+        emit(l, TOK_INT_LIT);
+        return;
+    }
     emit(l, quote == '\'' ? TOK_CHAR_LIT : TOK_STR_LIT);
 }
 
@@ -408,6 +414,7 @@ bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect, TokenList 
             while (l->pos < sf->len && peek(l, 0) != '\n') next(l);
         } else if (c == '/' && peek(l, 1) == '*') block_comment(l);
         else if (c == 'r' && raw_string(l)) continue;
+        else if (c == 'b' && peek(l, 1) == '\'') { next(l); quoted(l); }  /* b'a' is the number of that letter */
         else if (c == '"' || c == '\'') quoted(l);
         else if (digit(c)) number(l);
         else if (ident_start(c)) identifier(l);

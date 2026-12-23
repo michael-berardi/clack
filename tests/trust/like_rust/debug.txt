@@ -1,0 +1,10 @@
+P { name: "a \"b\"", n: -3, tags: ["x", "y"], o: Some(4) } P { name: "a \"b\"", n: -3, tags: ["x", "y"], o: Some(4) }
+Node { v: 1, kids: [Node { v: 2, kids: [] }, Node { v: 3, kids: [Node { v: 4, kids: [] }] }] }
+Pair(1, "z") Unit
+Off One(5) Two("t", P { name: "a \"b\"", n: -3, tags: ["x", "y"], o: Some(4) }) Named { a: 7, b: 'c' }
+(1, "two", 3.5) (1,)
+[(1, true)] Some(P { name: "a \"b\"", n: -3, tags: ["x", "y"], o: Some(4) })
+Err(One(1))
+In { q: 1 } [In { q: 22 }]
+["x", "y"]
+[1, 2]

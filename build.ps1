@@ -13,6 +13,11 @@ $Srcs = @(
   "$Root\compiler\codegen_c.c",
   "$Root\compiler\cas.c",
   "$Root\compiler\driver.c",
+  "$Root\compiler\macho.c",
+  "$Root\compiler\elf.c",
+  "$Root\compiler\embed.c",
+  "$Root\compiler\package.c",
+  "$Root\compiler\fetch.c",
   "$Root\compiler\main.c"
 )
 

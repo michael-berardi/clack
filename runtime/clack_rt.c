@@ -23,6 +23,125 @@
 #define __USE_MINGW_ANSI_STDIO 1
 #endif
 #endif
+
+/* SHA-256's inner step (FIPS 180-4, sections 4.1.2, 4.2.2 and 6.2). The compiler uses it too, by including only this part of
+ * the file (CLACK_SHA_ONLY). On 64-bit ARM it uses the processor's own SHA-256 instructions when they are there: always on a
+ * Mac; on Linux the kernel says so while the program runs. Everywhere else it is plain C. */
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+#if defined(__APPLE__) || defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_SHA2)
+#define CLACK_SHA_ARM 1
+#define CLACK_SHA_TARGET
+#elif defined(__linux__) && ((defined(__clang__) && __clang_major__ >= 16) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 9))
+#include <sys/auxv.h>
+#define CLACK_SHA_ARM 2
+#ifdef __clang__
+#define CLACK_SHA_TARGET __attribute__((target("sha2")))
+#else
+#define CLACK_SHA_TARGET __attribute__((target("+crypto")))
+#endif
+#endif
+#endif
+
+static const uint32_t clack_sha_k[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+};
+
+#ifdef CLACK_SHA_ARM
+#include <arm_neon.h>
+#define CLACK_SHA_ROUNDS(w, at) do { \
+        uint32x4_t wk_ = vaddq_u32(w, vld1q_u32(clack_sha_k + (at))), prev_ = abcd; \
+        abcd = vsha256hq_u32(prev_, efgh, wk_); \
+        efgh = vsha256h2q_u32(efgh, prev_, wk_); \
+    } while (0)
+#define CLACK_SHA_NEXT(a, b, c, d) vsha256su1q_u32(vsha256su0q_u32(a, b), c, d)
+#define CLACK_SHA_LOAD(p) vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p)))
+
+CLACK_SHA_TARGET static void clack_sha_arm(uint32_t *state, const uint8_t *block, size_t count) {
+    /* Four rounds per vector. Keep the state in registers across blocks,
+     * advancing the 16-word message schedule in a rotating window. */
+    uint32x4_t abcd = vld1q_u32(state), efgh = vld1q_u32(state + 4);
+    while (count--) {
+        uint32x4_t a0 = abcd, e0 = efgh;
+        uint32x4_t w0 = CLACK_SHA_LOAD(block), w1 = CLACK_SHA_LOAD(block + 16);
+        uint32x4_t w2 = CLACK_SHA_LOAD(block + 32), w3 = CLACK_SHA_LOAD(block + 48);
+        for (unsigned i = 0; i < 48; i += 16) {
+            CLACK_SHA_ROUNDS(w0, i);
+            w0 = CLACK_SHA_NEXT(w0, w1, w2, w3);
+            CLACK_SHA_ROUNDS(w1, i + 4);
+            w1 = CLACK_SHA_NEXT(w1, w2, w3, w0);
+            CLACK_SHA_ROUNDS(w2, i + 8);
+            w2 = CLACK_SHA_NEXT(w2, w3, w0, w1);
+            CLACK_SHA_ROUNDS(w3, i + 12);
+            w3 = CLACK_SHA_NEXT(w3, w0, w1, w2);
+        }
+        CLACK_SHA_ROUNDS(w0, 48);
+        CLACK_SHA_ROUNDS(w1, 52);
+        CLACK_SHA_ROUNDS(w2, 56);
+        CLACK_SHA_ROUNDS(w3, 60);
+        abcd = vaddq_u32(abcd, a0);
+        efgh = vaddq_u32(efgh, e0);
+        block += 64;
+    }
+    vst1q_u32(state, abcd);
+    vst1q_u32(state + 4, efgh);
+}
+#endif
+
+#if !defined(CLACK_SHA_ARM) || CLACK_SHA_ARM == 2
+static inline uint32_t clack_sha_ror(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
+
+static void clack_sha_plain(uint32_t *state, const uint8_t *block, size_t count) {
+    while (count--) {
+        uint32_t w[64];
+        for (unsigned i = 0; i < 16; ++i) {
+            const uint8_t *p = block + i * 4;
+            w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+        }
+        for (unsigned i = 16; i < 64; ++i) {
+            uint32_t x = w[i - 15], y = w[i - 2];
+            uint32_t s0 = clack_sha_ror(x, 7) ^ clack_sha_ror(x, 18) ^ (x >> 3);
+            uint32_t s1 = clack_sha_ror(y, 17) ^ clack_sha_ror(y, 19) ^ (y >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+        for (unsigned i = 0; i < 64; ++i) {
+            uint32_t s1 = clack_sha_ror(e, 6) ^ clack_sha_ror(e, 11) ^ clack_sha_ror(e, 25);
+            uint32_t t1 = h + s1 + ((e & f) ^ (~e & g)) + clack_sha_k[i] + w[i];
+            uint32_t s0 = clack_sha_ror(a, 2) ^ clack_sha_ror(a, 13) ^ clack_sha_ror(a, 22);
+            uint32_t t2 = s0 + ((a & b) ^ (a & c) ^ (b & c));
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+        block += 64;
+    }
+}
+#endif
+
+static inline void clack_sha_blocks(uint32_t *state, const uint8_t *block, size_t count) {
+#if !defined(CLACK_SHA_ARM)
+    clack_sha_plain(state, block, count);
+#elif CLACK_SHA_ARM == 1
+    clack_sha_arm(state, block, count);
+#else
+    if (getauxval(AT_HWCAP) & (1UL << 6)) clack_sha_arm(state, block, count);  /* HWCAP_SHA2 */
+    else clack_sha_plain(state, block, count);
+#endif
+}
+
+#ifndef CLACK_SHA_ONLY
 #include "clack_rt.h"
 #include <errno.h>
 #include <inttypes.h>
@@ -32,9 +151,9 @@
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
 #endif
-#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__ARM_FEATURE_CRYPTO) || defined(__APPLE__))
+#if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
-#define CLACK_ARM_SHA256 1
+#define CLACK_NEON 1
 #endif
 #ifdef CLACK_OS_WINDOWS
 #include <windows.h>
@@ -89,8 +208,8 @@ void clack_panic_fmt(const char *file, int line, const char *fmt, ...) {
     abort();
 }
 
-void clack_assert_cond(bool cond, const char *msg, const char *file, int line) {
-    if (!cond) clack_panic(msg ? msg : "assertion failed", file, line);
+void clack_panic_index(size_t idx, size_t len, const char *file, int line) {
+    clack_panic_fmt(file, line, "index out of bounds: index %zu >= length %zu", idx, len);
 }
 
 #define REQUIRE(c, msg) do { \
@@ -131,8 +250,26 @@ void *clack_calloc(size_t count, size_t size) {
 
 void clack_free(void *ptr) { free(ptr); }
 
+int64_t clack_pow_i64(int64_t a, uint64_t n, const char *file, int line) {
+    int64_t r = 1;
+    if (n & 1) r = a;
+    while (n >>= 1) {  /* the square is only taken where it is needed, so it overflows only with the result */
+        a = clack_mul_i64(a, a, file, line);
+        if (n & 1) r = clack_mul_i64(r, a, file, line);
+    }
+    return r;
+}
+uint64_t clack_pow_u64(uint64_t a, uint64_t n, const char *file, int line) {
+    uint64_t r = 1;
+    if (n & 1) r = a;
+    while (n >>= 1) {
+        a = clack_mul_u64(a, a, file, line);
+        if (n & 1) r = clack_mul_u64(r, a, file, line);
+    }
+    return r;
+}
 static size_t growth(size_t cap, size_t need) {
-    size_t next = cap < 8 ? 8 : size_add(cap, cap / 2);
+    size_t next = cap < 8 ? 8 : size_add(cap, cap);
     return next > need ? next : need;
 }
 
@@ -142,8 +279,21 @@ static void *grow_array(void *data, size_t *cap, size_t need, size_t width) {
     return clack_realloc(data, size_mul(*cap, width));
 }
 
+ClackRoom clack_room(void *data, size_t cap, size_t need, size_t width) {
+    REQUIRE(width, "invalid vector push");
+    ClackRoom r = {data, cap};
+    r.data = grow_array(data, &r.cap, need, width);
+    return r;
+}
+void *clack_array(size_t count, size_t width) {
+    REQUIRE(width != 0, "zero-sized vector element");
+    return clack_alloc(size_mul(width, count));
+}
+
 /* Strings are length-delimited; capacity does not count the trailing NUL. */
+static size_t str_capacity(size_t len);
 static ClackString str_buffer(size_t cap) {
+    cap = str_capacity(cap);
     ClackString s = {clack_alloc(size_add(cap, 1)), 0, cap};
     s.data[0] = 0;
     return s;
@@ -155,8 +305,6 @@ static ClackString str_buffer(size_t cap) {
 static size_t str_capacity(size_t len) {
     return len < 256 ? len | (size_t)15 : len;
 }
-
-ClackString clack_str_new(void) { return str_buffer(str_capacity(0)); }
 
 ClackString clack_str_from_len(const char *s, size_t len) {
     REQUIRE(!len || s, "null string data");
@@ -173,40 +321,38 @@ ClackString clack_str_from_cstr(const char *s) {
 
 ClackString clack_str_clone(ClackString s) { return clack_str_from_len(s.data, s.len); }
 
-void clack_str_drop(ClackString *s) {
-    if (!s) return;
-    if (s->data) free(s->data);
-    *s = (ClackString){0};
+/* A buffer of its own with room for `cap` bytes. What the string has now may be text of the program. */
+static void str_room(ClackString *s, size_t cap) {
+    cap = str_capacity(cap);
+    if (s->cap) s->data = clack_realloc(s->data, size_add(cap, 1));
+    else {
+        char *data = clack_alloc(size_add(cap, 1));
+        if (s->len) memcpy(data, s->data, s->len);
+        data[s->len] = 0;
+        s->data = data;
+    }
+    s->cap = cap;
 }
 
-void clack_str_push_len(ClackString *s, const char *p, size_t len) {
-    if (!len) return;
+void clack_str_own(ClackString *s) { if (!s->cap) str_room(s, s->len); }
+
+ClackString clack_str_pushed(ClackString s, const char *p, size_t len) {
+    if (!len) return s;
     REQUIRE(p != NULL, "null string data");
-    size_t n = size_add(s->len, len);
-    if (n > s->cap) {
-        /* p may refer to the old buffer. Copy before freeing it. */
-        ClackString r = str_buffer(str_capacity(growth(s->cap, n)));
-        if (s->len) memcpy(r.data, s->data, s->len);
-        memcpy(r.data + s->len, p, len);
-        free(s->data);
-        *s = r;
-    } else {
-        memmove(s->data + s->len, p, len);
+    size_t n = size_add(s.len, len);
+    if (n > s.cap) {
+        /* p may be a part of this very string: where in it stays the same. */
+        uintptr_t from = (uintptr_t)p - (uintptr_t)s.data;
+        bool own = s.cap && from <= s.len;
+        str_room(&s, growth(s.cap, n));
+        if (own) p = s.data + from;
     }
-    s->data[n] = 0;
-    s->len = n;
-}
-
-void clack_str_push_char(ClackString *s, char c) {
-    if (CLACK_UNLIKELY(s->len == s->cap)) {
-        s->cap = str_capacity(growth(s->cap, size_add(s->len, 1)));
-        s->data = clack_realloc(s->data, size_add(s->cap, 1));
-    }
-    s->data[s->len++] = c;
-    s->data[s->len] = 0;
+    memmove(s.data + s.len, p, len);
+    s.data[n] = 0;
+    s.len = n;
+    return s;
 }
 void clack_str_push_cstr(ClackString *s, const char *p) { if (p) clack_str_push_len(s, p, strlen(p)); }
-void clack_str_push_str(ClackString *s, ClackString other) { clack_str_push_len(s, other.data, other.len); }
 
 ClackString clack_str_concat(ClackString a, ClackString b) {
     ClackString r = str_buffer(size_add(a.len, b.len));
@@ -215,11 +361,7 @@ ClackString clack_str_concat(ClackString a, ClackString b) {
     return r;
 }
 
-bool clack_str_eq(ClackString a, ClackString b) {
-    return a.len == b.len && (!a.len || !memcmp(a.data, b.data, a.len));
-}
-
-int clack_str_cmp(ClackString a, ClackString b) {
+int clack_str_cmp_rest(ClackString a, ClackString b) {
     size_t n = a.len < b.len ? a.len : b.len;
     int c = n ? memcmp(a.data, b.data, n) : 0;
     return c ? c : (a.len > b.len) - (a.len < b.len);
@@ -312,7 +454,7 @@ ClackString clack_str_fmt(const char *fmt, ...) {
     int written = vsnprintf(r.data, r.cap + 1, fmt, ap);
     va_end(ap);
     REQUIRE(written == n, "format error");
-    r.len = r.cap;
+    r.len = (size_t)n;
     return r;
 }
 
@@ -340,6 +482,18 @@ ClackString clack_str_from_u64(uint64_t v) {
     char buf[20], *end = buf + sizeof buf, *p = decimal_u64(end, v);
     return clack_str_from_len(p, (size_t)(end - p));
 }
+
+void clack_str_push_i64(ClackString *s, int64_t v) {
+    char buf[20], *end = buf + sizeof buf, *p = decimal_i64(end, v);
+    clack_str_push_len(s, p, (size_t)(end - p));
+}
+
+void clack_str_push_u64(ClackString *s, uint64_t v) {
+    char buf[20], *end = buf + sizeof buf, *p = decimal_u64(end, v);
+    clack_str_push_len(s, p, (size_t)(end - p));
+}
+
+ClackString clack_str_with_cap(size_t cap) { return str_buffer(cap); }
 
 ClackString clack_str_from_bool(bool v) { return clack_str_from_cstr(v ? "true" : "false"); }
 
@@ -435,6 +589,30 @@ ClackString clack_str_from_f64(double v) {
     return clack_str_from_len(buf, len);
 }
 
+/* The double that is written with as few digits as this float needs: 0.1f is 0.1, not 0.10000000149011612. */
+double clack_f32_wide(float v) {
+    if (!isfinite(v)) return v;
+    char buf[40];
+    for (int digits = 6; digits <= 9; ++digits) {
+        snprintf(buf, sizeof buf, "%.*g", digits, (double)v);
+        if (strtof(buf, NULL) == v) break;
+    }
+    return strtod(buf, NULL);
+}
+ClackString clack_str_from_f32(float v) { return clack_str_from_f64(clack_f32_wide(v)); }
+/* `{:?}` of 1.0 is 1.0. Takes s over. */
+ClackString clack_str_with_point(ClackString s) {
+    for (size_t i = 0; i < s.len; ++i) if (!strchr("-0123456789", s.data[i])) return s;
+    clack_str_push_len(&s, ".0", 2);
+    return s;
+}
+
+void clack_str_push_f64(ClackString *s, double v) {
+    ClackString text = clack_str_from_f64(v);
+    clack_str_push_str(s, text);
+    clack_str_drop(&text);
+}
+
 /* UTF-8. Return one scalar's width, or zero for malformed input. */
 static size_t utf8_read(const char *p, size_t len, uint32_t *out) {
     if (!len) return 0;
@@ -471,6 +649,110 @@ static void utf8_push(ClackString *s, uint32_t cp) {
     size_t n = utf8_write(bytes, cp);
     clack_str_push_len(s, bytes, n);
 }
+
+ClackString clack_str_pushed_rune(ClackString s, uint32_t c) {
+    utf8_push(&s, c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) ? 0xfffd : c);
+    return s;
+}
+/* As the text is written in a program. */
+ClackString clack_str_quoted(ClackString s) {
+    ClackString out = str_buffer(size_add(s.len, 2));
+    clack_str_push_char(&out, '"');
+    for (size_t i = 0; i < s.len; ++i) {
+        unsigned char c = (unsigned char)s.data[i];
+        if (!c || c == '\n' || c == '\t' || c == '\r' || c == '"' || c == '\\') {
+            clack_str_push_char(&out, '\\');
+            clack_str_push_char(&out, !c ? '0' : c == '\n' ? 'n' : c == '\t' ? 't' : c == '\r' ? 'r' : (char)c);
+        } else if (c < 32 || c == 127) {
+            char hex[8];
+            clack_str_push_len(&out, hex, (size_t)snprintf(hex, sizeof hex, "\\u{%x}", c));
+        } else clack_str_push_char(&out, (char)c);
+    }
+    clack_str_push_char(&out, '"');
+    return out;
+}
+
+ClackString clack_str_quoted_char(uint32_t c) {
+    ClackString one = clack_str_from_char(c), text = clack_str_quoted(one), out = str_buffer(size_add(text.len, 1));
+    clack_str_push_char(&out, '\'');
+    if (c == '"') clack_str_push_char(&out, '"');
+    else if (c == '\'') clack_str_push_len(&out, "\\'", 2);
+    else clack_str_push_len(&out, text.data + 1, text.len - 2);
+    clack_str_push_char(&out, '\'');
+    clack_str_drop(&one);
+    clack_str_drop(&text);
+    return out;
+}
+
+/* Text in a field: cut to `most` characters unless that is negative, then filled up to `width` characters. */
+static ClackString laid_out(const char *head, size_t head_len, const char *data, size_t len, const char *fill, char how, size_t width) {
+    size_t chars = 0;
+    for (size_t i = 0; i < head_len; ++i) chars += ((unsigned char)head[i] & 0xc0) != 0x80;
+    for (size_t i = 0; i < len; ++i) chars += ((unsigned char)data[i] & 0xc0) != 0x80;
+    size_t missing = width > chars ? width - chars : 0, before = how == '>' ? missing : how == '^' ? missing / 2 : 0, n = strlen(fill);
+    REQUIRE(width <= 1u << 30, "a field this wide is not possible");
+    ClackString out = str_buffer(size_add(size_add(head_len, len), missing * n));
+    for (size_t i = 0; i < before; ++i) clack_str_push_len(&out, fill, n);
+    clack_str_push_len(&out, head, head_len);
+    clack_str_push_len(&out, data, len);
+    for (size_t i = before; i < missing; ++i) clack_str_push_len(&out, fill, n);
+    return out;
+}
+ClackString clack_str_laid_out(ClackString s, const char *fill, char how, size_t width, int64_t most) {
+    size_t len = s.len;
+    if (most >= 0) for (size_t i = 0, chars = 0; i < s.len; ++i)
+        if (((unsigned char)s.data[i] & 0xc0) != 0x80 && chars++ == (uint64_t)most) { len = i; break; }
+    return laid_out("", 0, s.data, len, fill, how, width);
+}
+/* The sign or `0x` first, then as many zeros as the field has room for. */
+static ClackString number_out(const char *head, const char *digits, size_t len, bool zeros, const char *fill, char how, size_t width) {
+    size_t before = strlen(head);
+    if (!zeros) return laid_out(head, before, digits, len, fill, how ? how : '>', width);
+    ClackString out = laid_out(head, before, "", 0, "0", '<', width > len ? width - len : 0);
+    clack_str_push_len(&out, digits, len);
+    return out;
+}
+ClackString clack_str_int_as(uint64_t v, bool negative, char as, bool plus, bool prefix, bool zeros, const char *fill, char how, size_t width) {
+    char buf[64], head[4] = {0}, *at = buf + sizeof buf;
+    unsigned base = as == 'd' ? 10 : as == 'o' ? 8 : as == 'b' ? 2 : 16;
+    if (negative) v = 0 - v;
+    do *--at = (as == 'X' ? "0123456789ABCDEF" : "0123456789abcdef")[v % base]; while (v /= base);
+    size_t n = 0;
+    if (negative || plus) head[n++] = negative ? '-' : '+';
+    if (prefix && base != 10) { head[n++] = '0'; head[n] = as == 'X' ? 'x' : as; }
+    return number_out(head, at, (size_t)(buf + sizeof buf - at), zeros, fill, how, width);
+}
+ClackString clack_str_f64_as(double v, int64_t digits, bool plus, bool zeros, const char *fill, char how, size_t width) {
+    double size = fabs(v);
+    REQUIRE(digits < 1000, "this many decimals are not possible");
+    if (!width && !plus && digits >= 0 && isfinite(v)) return clack_str_fmt("%.*f", (int)digits, v);
+    ClackString text = digits < 0 || !isfinite(v) ? clack_str_from_f64(size) : clack_str_fmt("%.*f", (int)digits, size);
+    ClackString out = number_out(signbit(v) && !isnan(v) ? "-" : plus && !isnan(v) ? "+" : "", text.data, text.len, zeros && isfinite(v), fill, how, width);
+    clack_str_drop(&text);
+    return out;
+}
+
+/* A byte that is no part of a character counts as U+FFFD. */
+ClackVec clack_str_chars(ClackString s) {
+    ClackVec v = clack_vec_with_cap(sizeof(uint32_t), s.len);
+    uint32_t *out = (uint32_t *)(void *)v.data;
+    for (size_t i = 0; i < s.len;) {
+        unsigned char c = (unsigned char)s.data[i++];
+        unsigned more = c < 0x80 ? 0 : c >= 0xc2 && c < 0xe0 ? 1 : c >= 0xe0 && c < 0xf0 ? 2 : c >= 0xf0 && c < 0xf5 ? 3 : 4;
+        uint32_t cp = more == 4 ? 0xfffd : more ? c & (0x3fu >> more) : c;
+        size_t j = i;
+        for (unsigned k = 0; more < 4 && k < more; ++k, ++j) {
+            if (j >= s.len || ((unsigned char)s.data[j] & 0xc0) != 0x80) { more = 4; break; }
+            cp = cp << 6 | ((unsigned char)s.data[j] & 0x3f);
+        }
+        if (more == 4 || (more == 2 && (cp < 0x800 || (cp >= 0xd800 && cp < 0xe000))) || (more == 3 && (cp < 0x10000 || cp > 0x10ffff))) cp = 0xfffd;
+        else i = j;
+        out[v.len++] = cp;
+    }
+    return v;
+}
+
+ClackString clack_str_from_char(uint32_t c) { return clack_str_pushed_rune(clack_str_new(), c); }
 
 /* Sorted canonical two-scalar compositions for Latin-1, Latin Extended
  * A/B and Latin Extended Additional. Numeric scalars keep the table independent
@@ -636,33 +918,16 @@ ClackString clack_str_nfc(ClackString s) {
 }
 
 /* Raw containers shallow-copy their values. String keys are owned copies. */
-ClackVec clack_vec_with_cap(size_t elem_size, size_t cap) {
-    REQUIRE(elem_size != 0, "zero-sized vector element");
-    ClackVec v = {NULL, 0, cap, elem_size};
-    if (cap) v.data = clack_alloc(size_mul(elem_size, cap));
-    return v;
-}
-
-ClackVec clack_vec_new(size_t elem_size) { return clack_vec_with_cap(elem_size, 0); }
-
-void clack_vec_reserve(ClackVec *v, size_t additional) {
-    REQUIRE(v->elem_size, "uninitialized vector");
-    v->data = grow_array(v->data, &v->cap, size_add(v->len, additional), v->elem_size);
-}
-
 void clack_vec_push_raw(ClackVec *v, const void *elem) {
     REQUIRE(v->elem_size && elem, "invalid vector push");
     if (v->len == v->cap) {
-        size_t cap = growth(v->cap, size_add(v->len, 1));
-        uint8_t *data = clack_alloc(size_mul(cap, v->elem_size));
-        if (v->len) memcpy(data, v->data, v->len * v->elem_size);
-        memcpy(data + v->len * v->elem_size, elem, v->elem_size);
-        free(v->data);
-        v->data = data;
-        v->cap = cap;
-    } else {
-        memmove(v->data + v->len * v->elem_size, elem, v->elem_size);
+        /* elem may be in the vector itself: where in it stays the same. */
+        uintptr_t from = (uintptr_t)elem - (uintptr_t)v->data;
+        bool own = v->data && from < v->len * v->elem_size;
+        clack_vec_grow(v, v->elem_size);
+        if (own) elem = v->data + from;
     }
+    memmove(v->data + v->len * v->elem_size, elem, v->elem_size);
     ++v->len;
 }
 
@@ -681,20 +946,193 @@ void clack_vec_set_raw(ClackVec *v, size_t idx, const void *elem, const char *fi
     memmove(clack_vec_get_raw(v, idx, file, line), elem, v->elem_size);
 }
 
-void clack_vec_clear(ClackVec *v) { v->len = 0; }
-
-void clack_vec_drop(ClackVec *v) {
-    if (!v) return;
-    free(v->data);
-    v->data = NULL;
-    v->len = v->cap = 0;
-}
-
 ClackVec clack_vec_clone_raw(ClackVec v) {
     ClackVec r = clack_vec_with_cap(v.elem_size, v.len);
     if (v.len) memcpy(r.data, v.data, v.len * v.elem_size);
     r.len = v.len;
     return r;
+}
+
+/* ---- Sorting ----
+ * Numbers are sorted by their bits: first into 2048 groups by the highest bits in which they differ, then each group, which now fits in
+ * the cache, by the next 16 of them; what is left is almost in order and is put right by insertion. Where that would take long (many
+ * numbers with the same high bits) the group is sorted by every byte that differs. Nothing here is slower than linear in the number of
+ * bits. Strings go by their next eight bytes in the same way. */
+typedef struct { uint64_t key; size_t at; } SortPair;
+#define SORT_KEY_SELF(x) (x)
+#define SORT_KEY_PAIR(x) ((x).key)
+#define SORT_WITH(NAME, T, KEY) \
+static bool NAME##_insertion(T *a, size_t n, size_t budget) { \
+    for (size_t i = 1; i < n; i++) { \
+        T x = a[i]; size_t j = i; \
+        while (j && KEY(a[j - 1]) > KEY(x)) { a[j] = a[j - 1]; --j; } \
+        a[j] = x; \
+        if (i - j > budget) return false; \
+        budget -= i - j; \
+    } \
+    return true; \
+} \
+static void NAME##_bytes(T *a, T *t, size_t n, unsigned from, unsigned to) { \
+    for (unsigned shift = from; shift < to; shift += 8) { \
+        size_t at[256] = {0}, sum = 0; \
+        for (size_t i = 0; i < n; i++) ++at[(uint8_t)(KEY(a[i]) >> shift)]; \
+        if (at[(uint8_t)(KEY(a[0]) >> shift)] == n) continue; \
+        for (int i = 0; i < 256; i++) { size_t c = at[i]; at[i] = sum; sum += c; } \
+        for (size_t i = 0; i < n; i++) t[at[(uint8_t)(KEY(a[i]) >> shift)]++] = a[i]; \
+        memcpy(a, t, n * sizeof(T)); \
+    } \
+} \
+static void NAME##_group(T *a, T *t, size_t n, unsigned bits) { \
+    /* two passes in one: the counts of both bytes are taken together, and it ends where it began */ \
+    unsigned low = bits > 16 ? bits - 16 : 0; \
+    size_t lo[256] = {0}, hi[256] = {0}, x = 0, y = 0; \
+    for (size_t i = 0; i < n; i++) { uint64_t k = KEY(a[i]) >> low; ++lo[(uint8_t)k]; ++hi[(uint8_t)(k >> 8)]; } \
+    for (int i = 0; i < 256; i++) { size_t c = lo[i]; lo[i] = x; x += c; c = hi[i]; hi[i] = y; y += c; } \
+    for (size_t i = 0; i < n; i++) t[lo[(uint8_t)(KEY(a[i]) >> low)]++] = a[i]; \
+    for (size_t i = 0; i < n; i++) a[hi[(uint8_t)(KEY(t[i]) >> low >> 8)]++] = t[i]; \
+    if (low && !NAME##_insertion(a, n, 4 * n)) NAME##_bytes(a, t, n, 0, bits); \
+} \
+static void NAME##_range(T *a, T *t, size_t n) { \
+    if (n <= 48) { NAME##_insertion(a, n, SIZE_MAX); return; } \
+    uint64_t first = KEY(a[0]), vary = 0, last = first; bool up = true; \
+    for (size_t i = 1; i < n; i++) { uint64_t k = KEY(a[i]); vary |= k ^ first; up &= last <= k; last = k; } \
+    if (up) return; \
+    unsigned bits = 64 - (unsigned)__builtin_clzll(vary); \
+    if (n <= 6144 || bits <= 16) { NAME##_group(a, t, n, bits); return; } \
+    enum { GROUPS = 2048 }; \
+    size_t *at = clack_calloc(GROUPS, sizeof *at), sum = 0; unsigned shift = bits - 11; \
+    for (size_t i = 0; i < n; i++) ++at[(KEY(a[i]) >> shift) & (GROUPS - 1)]; \
+    for (int i = 0; i < GROUPS; i++) { size_t c = at[i]; at[i] = sum; sum += c; } \
+    for (size_t i = 0; i < n; i++) t[at[(KEY(a[i]) >> shift) & (GROUPS - 1)]++] = a[i]; \
+    size_t start = 0; \
+    for (int i = 0; i < GROUPS; i++) { \
+        size_t len = at[i] - start; \
+        if (len) { memcpy(a + start, t + start, len * sizeof(T)); if (len > 1) NAME##_range(a + start, t + start, len); } \
+        start = at[i]; \
+    } \
+    free(at); \
+}
+SORT_WITH(sort_u32, uint32_t, SORT_KEY_SELF)
+SORT_WITH(sort_u64, uint64_t, SORT_KEY_SELF)
+SORT_WITH(sort_pair, SortPair, SORT_KEY_PAIR)
+
+/* `kind`: 0 unsigned, 1 signed, 2 floating. The bits are turned into those of an unsigned number with the same order, and back. */
+#define SORT_TURN(T, S, x, back) do { \
+    for (size_t i = 0; i < n; i++) { \
+        T b = (x)[i], top = (T)1 << (sizeof(T) * 8 - 1); \
+        T neg = (T)-(T)((back) ? !(b & top) : (b & top) != 0); \
+        (x)[i] = b ^ (kind == 1 ? top : (T)(neg | top)); \
+    } \
+} while (0)
+void clack_vec_sort_num(ClackVec *v, int kind) {
+    size_t n = v->len, w = v->elem_size;
+    if (n < 2) return;
+    if (w == 8) {
+        uint64_t *a = (uint64_t *)(void *)v->data;
+        if (kind) SORT_TURN(uint64_t, int64_t, a, false);
+        uint64_t *t = n > 48 ? clack_alloc(size_mul(n, 8)) : NULL;
+        sort_u64_range(a, t, n); free(t);
+        if (kind) SORT_TURN(uint64_t, int64_t, a, true);
+        return;
+    }
+    uint32_t *a = w == 4 ? (uint32_t *)(void *)v->data : clack_alloc(size_mul(n, 4));
+    uint32_t flip = w == 2 ? 0x8000u : 0x80u;
+    if (w == 4) { if (kind) SORT_TURN(uint32_t, int32_t, a, false); }
+    else for (size_t i = 0; i < n; i++) {
+        uint32_t x = w == 1 ? v->data[i] : ((uint16_t *)(void *)v->data)[i];
+        a[i] = kind ? x ^ flip : x;
+    }
+    uint32_t *t = n > 48 ? clack_alloc(size_mul(n, 4)) : NULL;
+    sort_u32_range(a, t, n); free(t);
+    if (w == 4) { if (kind) SORT_TURN(uint32_t, int32_t, a, true); return; }
+    for (size_t i = 0; i < n; i++) {
+        uint32_t x = kind ? a[i] ^ flip : a[i];
+        if (w == 1) v->data[i] = (uint8_t)x; else ((uint16_t *)(void *)v->data)[i] = (uint16_t)x;
+    }
+    free(a);
+}
+
+static uint64_t string_key(const ClackString *s, size_t from) {
+    uint64_t k = 0;
+    if (s->len >= from + 8) memcpy(&k, s->data + from, 8);
+    else if (s->len > from) memcpy(&k, s->data + from, s->len - from);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return k;
+#else
+    return __builtin_bswap64(k);
+#endif
+}
+static int string_cmp_from(const ClackString *a, const ClackString *b, size_t from) {
+    size_t x = a->len > from ? a->len - from : 0, y = b->len > from ? b->len - from : 0, n = x < y ? x : y;
+    int c = n ? memcmp(a->data + from, b->data + from, n) : 0;
+    return c ? c : (a->len > b->len) - (a->len < b->len);
+}
+/* The strings of p[0..n) are the same up to `from`. */
+static void sort_strings(const ClackString *s, SortPair *p, SortPair *t, size_t n, size_t from) {
+    while (n > 1) {
+        if (n <= 12) {
+            for (size_t i = 1; i < n; i++) {
+                SortPair x = p[i]; size_t j = i;
+                while (j && string_cmp_from(&s[p[j - 1].at], &s[x.at], from) > 0) { p[j] = p[j - 1]; --j; }
+                p[j] = x;
+            }
+            return;
+        }
+        size_t longest = 0;
+        for (size_t i = 0; i < n; i++) if (s[p[i].at].len > longest) longest = s[p[i].at].len;
+        bool ended = longest <= from;  /* what is left differs only in how many zero bytes it ends with */
+        for (size_t i = 0; i < n; i++) p[i].key = ended ? s[p[i].at].len : string_key(&s[p[i].at], from);
+        sort_pair_range(p, t, n);
+        if (ended) return;
+        from += 8;
+        if (p[0].key == p[n - 1].key) continue;
+        /* The largest group goes last, in this same loop: that bounds the depth. */
+        size_t big = 0, big_n = 0;
+        for (size_t i = 0, j; i < n; i = j) {
+            for (j = i + 1; j < n && p[j].key == p[i].key; j++) {}
+            if (j - i > big_n) { big = i; big_n = j - i; }
+        }
+        for (size_t i = 0, j; i < n; i = j) {
+            uint64_t key = p[i].key;
+            for (j = i + 1; j < n && p[j].key == key; j++) {}
+            if (i != big && j - i > 1) sort_strings(s, p + i, t + i, j - i, from);
+        }
+        p += big; t += big; n = big_n;
+    }
+}
+void clack_vec_sort_str(ClackVec *v) {
+    size_t n = v->len;
+    ClackString *s = (ClackString *)(void *)v->data;
+    bool up = true;
+    for (size_t i = 1; i < n && up; i++) up = clack_str_cmp(s[i - 1], s[i]) <= 0;
+    if (n < 2 || up) return;
+    SortPair *p = clack_alloc(size_mul(size_mul(n, 2), sizeof *p));
+    for (size_t i = 0; i < n; i++) p[i].at = i;
+    sort_strings(s, p, p + n, n, 0);
+    ClackString *r = clack_alloc(size_mul(v->cap, sizeof *r));
+    for (size_t i = 0; i < n; i++) r[i] = s[p[i].at];
+    free(p); free(v->data);
+    v->data = (uint8_t *)r;
+}
+void clack_vec_reverse(ClackVec *v) {
+    size_t w = v->elem_size;
+    uint8_t x[64];
+    for (size_t i = 0, j = v->len; i + 1 < j; i++) {
+        uint8_t *a = v->data + i * w, *b = v->data + --j * w;
+        for (size_t k = 0; k < w; k += sizeof x) {
+            size_t part = w - k < sizeof x ? w - k : sizeof x;
+            memcpy(x, a + k, part); memcpy(a + k, b + k, part); memcpy(b + k, x, part);
+        }
+    }
+}
+/* Moves what `from` holds to the end of `v`; `from` is empty after it. */
+void clack_vec_append(ClackVec *v, ClackVec *from) {
+    REQUIRE(v != from, "a vector cannot be appended to itself");
+    if (from->len) {
+        v->data = grow_array(v->data, &v->cap, size_add(v->len, from->len), v->elem_size);
+        memcpy(v->data + v->len * v->elem_size, from->data, from->len * v->elem_size);
+        v->len += from->len; from->len = 0;
+    }
 }
 
 static void push_string(ClackVec *v, ClackString s) { clack_vec_push_raw(v, &s); }
@@ -726,6 +1164,47 @@ ClackVec clack_str_split(ClackString s, ClackString delim) {
     return v;
 }
 
+static ClackVec packed(ClackString s, size_t parts, char **text) {
+    ClackVec v = clack_vec_new(sizeof(ClackString));
+    if (!parts) return v;
+    size_t head = size_mul(parts, sizeof(ClackString));
+    v.data = clack_alloc(size_add(size_add(head, s.len), 1));
+    v.cap = parts;
+    *text = (char *)v.data + head;
+    if (s.len) memcpy(*text, s.data, s.len);
+    (*text)[s.len] = 0;
+    return v;
+}
+static void packed_part(ClackVec *v, char *text, size_t from, size_t to) {
+    text[to] = 0;
+    ((ClackString *)(void *)v->data)[v->len++] = (ClackString){text + from, to - from, 0};
+}
+ClackVec clack_str_split_packed(ClackString s, ClackString delim) {
+    if (!delim.len) return clack_str_split(s, delim);
+    size_t parts = 1, i = 0, j;
+    while ((j = find_from(s, delim, i)) != SIZE_MAX) { ++parts; i = j + delim.len; }
+    char *text = NULL;
+    ClackVec v = packed(s, parts, &text);
+    for (i = 0; (j = find_from(s, delim, i)) != SIZE_MAX; i = j + delim.len) packed_part(&v, text, i, j);
+    packed_part(&v, text, i, s.len);
+    return v;
+}
+ClackVec clack_str_lines_packed(ClackString s) {
+    size_t parts = 0, start = 0;
+    for (const char *at = s.data, *end = s.data + s.len; at < end; ++parts) {
+        at = memchr(at, '\n', (size_t)(end - at));
+        at = at ? at + 1 : end;
+    }
+    char *text = NULL;
+    ClackVec v = packed(s, parts, &text);
+    while (start < s.len) {
+        const char *nl = memchr(s.data + start, '\n', s.len - start);
+        size_t i = nl ? (size_t)(nl - s.data) : s.len;
+        packed_part(&v, text, start, nl && i > start && s.data[i - 1] == '\r' ? i - 1 : i);
+        start = i + 1;
+    }
+    return v;
+}
 ClackVec clack_str_lines(ClackString s) {
     ClackVec v = clack_vec_new(sizeof(ClackString));
     size_t start = 0;
@@ -758,7 +1237,7 @@ ClackVec clack_str_to_bytes(ClackString s) {
     return v;
 }
 
-/* ---- OS-entropy-seeded SipHash-2-4 (HashDoS-proof O(1) map indexing) ---- */
+/* ---- OS-entropy-seeded SipHash-1-3 (HashDoS-proof O(1) map indexing), as in Rust's and Python's maps ---- */
 static uint64_t g_sip_k0 = 0, g_sip_k1 = 0;
 static volatile int g_sip_ready = 0;
 
@@ -793,8 +1272,8 @@ static inline uint64_t sip_rotl(uint64_t x, int b) { return (x << b) | (x >> (64
     v2 += v1; v1 = sip_rotl(v1, 17); v1 ^= v2; v2 = sip_rotl(v2, 32); \
 } while (0)
 
-static uint64_t siphash24(const uint8_t *in, size_t len) {
-    if (!g_sip_ready) sip_init_seed();
+static uint64_t siphash13(const uint8_t *in, size_t len) {
+    if (CLACK_UNLIKELY(!g_sip_ready)) sip_init_seed();
     uint64_t v0 = UINT64_C(0x736f6d6570736575) ^ g_sip_k0;
     uint64_t v1 = UINT64_C(0x646f72616e646f6d) ^ g_sip_k1;
     uint64_t v2 = UINT64_C(0x6c7967656e657261) ^ g_sip_k0;
@@ -805,7 +1284,7 @@ static uint64_t siphash24(const uint8_t *in, size_t len) {
         uint64_t m;
         memcpy(&m, in, 8);
         v3 ^= m;
-        SIPROUND; SIPROUND;
+        SIPROUND;
         v0 ^= m;
     }
     switch (len & 7) {
@@ -819,117 +1298,140 @@ static uint64_t siphash24(const uint8_t *in, size_t len) {
     default: break;
     }
     v3 ^= b;
-    SIPROUND; SIPROUND;
+    SIPROUND;
     v0 ^= b;
     v2 ^= 0xff;
-    SIPROUND; SIPROUND; SIPROUND; SIPROUND;
+    SIPROUND; SIPROUND; SIPROUND;
     return v0 ^ v1 ^ v2 ^ v3;
 }
 
-#define MAP_HASH_THRESHOLD 16u
+/* An entry's key and value share one block, so adding one is one allocation. */
+#define MAP_HASH_THRESHOLD 8u
+#define MAP_LOW UINT64_C(0xffffffff)
 
-static void map_rebuild_index(ClackMap *m, size_t new_cap) {
-    size_t *idx = clack_calloc(new_cap, sizeof(size_t));
-    size_t mask = new_cap - 1;
-    for (size_t i = 0; i < m->len; ++i) {
-        ClackString k = m->entries[i].key;
-        size_t pos = (size_t)siphash24((const uint8_t *)k.data, k.len) & mask;
-        while (idx[pos]) pos = (pos + 1) & mask;
-        idx[pos] = i + 1;
-    }
+static inline uint64_t map_hash(ClackString key) { return siphash13((const uint8_t *)key.data, key.len); }
+
+static void map_index_add(ClackMap *m, uint64_t hash, size_t entry) {
+    size_t mask = m->index_cap - 1, pos = (size_t)hash & mask;
+    while (m->index[pos]) pos = (pos + 1) & mask;
+    m->index[pos] = (hash & ~MAP_LOW) | (uint64_t)(entry + 1);
+}
+
+/* Close the gaps that removed entries left, and make an index for `room` entries. */
+static void map_rebuild(ClackMap *m, size_t room) {
+    size_t kept = 0;
+    for (size_t i = 0; i < m->used; ++i) if (m->entries[i].key.data) m->entries[kept++] = m->entries[i];
+    m->used = kept;
     free(m->index);
-    m->index = idx;
-    m->index_cap = new_cap;
+    m->index = NULL;
+    m->index_cap = 0;
+    if (room <= MAP_HASH_THRESHOLD) return;
+    REQUIRE(room < (size_t)(MAP_LOW / 4), "map too large");
+    size_t cap = 32;
+    while (cap < room * 2) cap *= 2;
+    m->index = clack_calloc(cap, sizeof *m->index);
+    m->index_cap = cap;
+    for (size_t i = 0; i < kept; ++i) map_index_add(m, map_hash(m->entries[i].key), i);
 }
 
 ClackMap clack_map_new(size_t val_size) {
-    ClackMap m = {NULL, 0, 0, val_size, NULL, 0};
+    ClackMap m = {NULL, 0, 0, val_size, NULL, 0, 0};
     return m;
 }
 
+/* The place in the index of the entry with this key, or of the empty slot where it would go. */
+static size_t map_slot(const ClackMap *m, ClackString key, uint64_t hash) {
+    size_t mask = m->index_cap - 1, pos = (size_t)hash & mask;
+    for (uint64_t at; (at = m->index[pos]); pos = (pos + 1) & mask)
+        if (!((at ^ hash) & ~MAP_LOW) && clack_str_eq(key, m->entries[(at & MAP_LOW) - 1].key)) break;
+    return pos;
+}
+
+#define MAP_NONE SIZE_MAX
 static size_t map_index(const ClackMap *m, ClackString key) {
     if (!m->index) {
-        for (size_t i = 0; i < m->len; ++i)
-            if (clack_str_eq(key, m->entries[i].key)) return i;
-        return m->len;
+        for (size_t i = 0; i < m->used; ++i)
+            if (m->entries[i].key.len == key.len && m->entries[i].key.data && clack_str_eq(key, m->entries[i].key)) return i;
+        return MAP_NONE;
     }
-    size_t mask = m->index_cap - 1;
-    size_t pos = (size_t)siphash24((const uint8_t *)key.data, key.len) & mask;
-    while (m->index[pos]) {
-        size_t idx = m->index[pos] - 1;
-        if (clack_str_eq(key, m->entries[idx].key)) return idx;
-        pos = (pos + 1) & mask;
-    }
-    return m->len;
+    uint64_t at = m->index[map_slot(m, key, map_hash(key))];
+    return at ? (size_t)(at & MAP_LOW) - 1 : MAP_NONE;
 }
 
 void clack_map_set_raw(ClackMap *m, ClackString key, const void *val) {
-    size_t i = map_index(m, key);
-    if (i < m->len) {
+    uint64_t hash = 0;
+    size_t slot = 0, i = MAP_NONE;
+    if (m->index) {
+        hash = map_hash(key);
+        slot = map_slot(m, key, hash);
+        if (m->index[slot]) i = (size_t)(m->index[slot] & MAP_LOW) - 1;
+    } else i = map_index(m, key);
+    if (i != MAP_NONE) {
         if (m->val_size) memmove(m->entries[i].val, val, m->val_size);
         return;
     }
-    ClackMapEntry e = {clack_str_clone(key), clack_alloc(m->val_size)};
-    if (m->val_size) memcpy(e.val, val, m->val_size);
-    m->entries = grow_array(m->entries, &m->cap, size_add(m->len, 1), sizeof e);
-    size_t new_i = m->len++;
-    m->entries[new_i] = e;
-    if (!m->index) {
-        if (m->len > MAP_HASH_THRESHOLD) map_rebuild_index(m, 64);
-    } else if (m->len * 10 >= m->index_cap * 7) {
-        map_rebuild_index(m, m->index_cap * 2);
-    } else {
-        size_t mask = m->index_cap - 1;
-        size_t pos = (size_t)siphash24((const uint8_t *)e.key.data, e.key.len) & mask;
-        while (m->index[pos]) pos = (pos + 1) & mask;
-        m->index[pos] = new_i + 1;
+    size_t head = (m->val_size + 15) & ~(size_t)15;
+    char *block = clack_alloc(size_add(size_add(head, key.len), 1));
+    if (m->val_size) memcpy(block, val, m->val_size);
+    if (key.len) memcpy(block + head, key.data, key.len);
+    block[head + key.len] = 0;
+    /* More than half the index in use, removed ones included: make it again, larger if they are really there. */
+    if (m->index ? m->used * 2 >= m->index_cap : m->used >= MAP_HASH_THRESHOLD) {
+        map_rebuild(m, size_mul(m->len + 1, 2));
+        if (m->index && !hash) hash = map_hash(key);
+        slot = MAP_NONE;
     }
+    m->entries = grow_array(m->entries, &m->cap, size_add(m->used, 1), sizeof *m->entries);
+    size_t entry = m->used++;
+    m->entries[entry] = (ClackMapEntry){{block + head, key.len, 0}, block};
+    ++m->len;
+    if (!m->index) return;
+    if (slot == MAP_NONE) map_index_add(m, hash, entry);
+    else m->index[slot] = (hash & ~MAP_LOW) | (uint64_t)(entry + 1);
 }
 
 void *clack_map_get_raw(ClackMap *m, ClackString key) {
     size_t i = map_index(m, key);
-    return i == m->len ? NULL : m->entries[i].val;
+    return i == MAP_NONE ? NULL : m->entries[i].val;
 }
 
-bool clack_map_contains(ClackMap *m, ClackString key) { return map_index(m, key) < m->len; }
-
-static void map_entry_drop(ClackMapEntry *e) {
-    clack_str_drop(&e->key);
-    free(e->val);
-}
+bool clack_map_contains(ClackMap *m, ClackString key) { return map_index(m, key) != MAP_NONE; }
 
 bool clack_map_remove(ClackMap *m, ClackString key) {
-    size_t i = map_index(m, key);
-    if (i == m->len) return false;
-    map_entry_drop(&m->entries[i]);
-    --m->len;
-    memmove(m->entries + i, m->entries + i + 1, (m->len - i) * sizeof *m->entries);
+    size_t i;
     if (m->index) {
-        if (m->len <= MAP_HASH_THRESHOLD) {
-            free(m->index);
-            m->index = NULL;
-            m->index_cap = 0;
-        } else {
-            map_rebuild_index(m, m->index_cap);
+        size_t mask = m->index_cap - 1, hole = map_slot(m, key, map_hash(key));
+        if (!m->index[hole]) return false;
+        i = (size_t)(m->index[hole] & MAP_LOW) - 1;
+        /* Move back what was pushed on past the slot that is now free, so no search stops short. */
+        for (size_t at = (hole + 1) & mask; m->index[at]; at = (at + 1) & mask) {
+            size_t home = (size_t)map_hash(m->entries[(m->index[at] & MAP_LOW) - 1].key) & mask;
+            if (((at - home) & mask) >= ((at - hole) & mask)) { m->index[hole] = m->index[at]; hole = at; }
         }
-    }
+        m->index[hole] = 0;
+    } else if ((i = map_index(m, key)) == MAP_NONE) return false;
+    free(m->entries[i].val);
+    m->entries[i] = (ClackMapEntry){{NULL, 0, 0}, NULL};
+    --m->len;
+    while (m->used && !m->entries[m->used - 1].key.data) --m->used;
+    if (m->used > 32 && m->used > m->len * 2) map_rebuild(m, m->len * 2);
     return true;
 }
 
 ClackVec clack_map_keys(ClackMap *m) {
     ClackVec v = clack_vec_with_cap(sizeof(ClackString), m->len);
-    for (size_t i = 0; i < m->len; ++i) push_string(&v, clack_str_clone(m->entries[i].key));
+    for (size_t i = 0; i < m->used; ++i) if (m->entries[i].key.data) push_string(&v, clack_str_clone(m->entries[i].key));
     return v;
 }
 
 void clack_map_drop(ClackMap *m) {
     if (!m) return;
-    for (size_t i = 0; i < m->len; ++i) map_entry_drop(&m->entries[i]);
+    for (size_t i = 0; i < m->used; ++i) free(m->entries[i].val);
     free(m->entries);
     free(m->index);
     m->entries = NULL;
     m->index = NULL;
-    m->len = m->cap = m->index_cap = 0;
+    m->len = m->cap = m->index_cap = m->used = 0;
 }
 
 /* JSON nodes own their children. Keys and string arguments are borrowed and
@@ -1019,9 +1521,9 @@ static inline ClackString json_copy(ClackJsonArena *a, const char *s, size_t len
 
 /* Called only on full containers. Old arena buffers remain in their slab;
  * doubling bounds total capacity of the discarded buffers by the live one. */
-static void *json_grow(ClackJsonArena *a, void *old, size_t *cap, size_t width) {
+static void *json_grow(ClackJsonArena *a, void *old, size_t *cap, size_t width, size_t extra) {
     size_t next = *cap ? size_mul(*cap, 2) : 4;
-    size_t bytes = size_mul(next, width);
+    size_t bytes = size_mul(next, width + extra);
     void *p;
     if (a) {
         p = json_alloc(a, bytes);
@@ -1067,7 +1569,7 @@ ClackJson *clack_json_str(ClackString s) {
 
 static inline void json_append(ClackJson *arr, ClackJson *item) {
     if (arr->u.arr.len == arr->u.arr.cap)
-        arr->u.arr.items = json_grow(arr->arena, arr->u.arr.items, &arr->u.arr.cap, sizeof item);
+        arr->u.arr.items = json_grow(arr->arena, arr->u.arr.items, &arr->u.arr.cap, sizeof item, 0);
     arr->u.arr.items[arr->u.arr.len++] = item;
 }
 
@@ -1088,8 +1590,30 @@ void clack_json_array_set(ClackJson *arr, size_t idx, ClackJson *item) {
     clack_json_free(old);
 }
 
+/* Behind the pairs of an object with room for 16 or more is an index: twice as many places, each with the number of a pair,
+ * counted from 1, or 0. */
+#define JSON_INDEXED 16
+static inline uint32_t *json_index(const ClackJson *obj) { return obj->u.obj.cap < JSON_INDEXED ? NULL : (uint32_t *)(void *)(obj->u.obj.pairs + obj->u.obj.cap); }
+/* The place of the pair with this key, or the free one where it would go. */
+static uint32_t *json_place(const ClackJson *obj, ClackString key) {
+    uint32_t *index = json_index(obj);
+    size_t mask = obj->u.obj.cap * 2 - 1, at = (size_t)map_hash(key) & mask;
+    while (index[at] && !clack_str_eq(key, obj->u.obj.pairs[index[at] - 1].key)) at = (at + 1) & mask;
+    return index + at;
+}
+static void json_reindex(ClackJson *obj) {
+    uint32_t *index = json_index(obj);
+    if (!index) return;
+    memset(index, 0, obj->u.obj.cap * 2 * sizeof *index);
+    for (size_t i = 0; i < obj->u.obj.len; ++i) *json_place(obj, obj->u.obj.pairs[i].key) = (uint32_t)(i + 1);
+}
+
 static ClackJsonPair *json_pair(const ClackJson *obj, ClackString key) {
     if (!obj || obj->kind != CLACK_JSON_OBJECT) return NULL;
+    if (json_index(obj)) {
+        uint32_t at = *json_place(obj, key);
+        return at ? obj->u.obj.pairs + (at - 1) : NULL;
+    }
     for (size_t i = 0; i < obj->u.obj.len; ++i) {
         ClackJsonPair *p = obj->u.obj.pairs + i;
         if (clack_str_eq(key, p->key)) return p;
@@ -1098,9 +1622,15 @@ static ClackJsonPair *json_pair(const ClackJson *obj, ClackString key) {
 }
 
 static inline ClackJsonPair *json_add_pair(ClackJson *obj, ClackString key) {
-    if (obj->u.obj.len == obj->u.obj.cap)
-        obj->u.obj.pairs = json_grow(obj->arena, obj->u.obj.pairs, &obj->u.obj.cap, sizeof(ClackJsonPair));
-    ClackJsonPair *p = obj->u.obj.pairs + obj->u.obj.len++;
+    if (obj->u.obj.len == obj->u.obj.cap) {
+        size_t extra = obj->u.obj.cap * 2 < JSON_INDEXED ? 0 : 2 * sizeof(uint32_t);
+        REQUIRE(obj->u.obj.cap < UINT32_MAX / 4, "JSON object too large");
+        obj->u.obj.pairs = json_grow(obj->arena, obj->u.obj.pairs, &obj->u.obj.cap, sizeof(ClackJsonPair), extra);
+        json_reindex(obj);
+    }
+    ClackJsonPair *p = obj->u.obj.pairs + obj->u.obj.len;
+    if (json_index(obj)) *json_place(obj, key) = (uint32_t)(obj->u.obj.len + 1);
+    ++obj->u.obj.len;
     p->key = key;
     return p;
 }
@@ -1133,7 +1663,17 @@ bool clack_json_object_remove(ClackJson *obj, ClackString key) {
     clack_json_free(p->val);
     size_t remaining = --obj->u.obj.len - (size_t)(p - obj->u.obj.pairs);
     memmove(p, p + 1, remaining * sizeof *p);
+    json_reindex(obj);
     return true;
+}
+
+ClackVec clack_json_keys(const ClackJson *v) {
+    ClackVec keys = clack_vec_new(sizeof(ClackString));
+    for (size_t i = 0; v && v->kind == CLACK_JSON_OBJECT && i < v->u.obj.len; ++i) {
+        ClackString key = clack_str_from_len(v->u.obj.pairs[i].key.data, v->u.obj.pairs[i].key.len);
+        clack_vec_push_raw(&keys, &key);
+    }
+    return keys;
 }
 
 size_t clack_json_len(ClackJson *v) {
@@ -1743,102 +2283,8 @@ ClackString clack_json_stringify(const ClackJson *v) { return json_output(v, JSO
 ClackString clack_json_stringify_pretty(const ClackJson *v) { return json_output(v, JSON_PRETTY); }
 ClackString clack_json_stringify_canonical(const ClackJson *v) { return json_output(v, JSON_CANONICAL); }
 
-/* FIPS 180-4, sections 4.1.2, 4.2.2 and 6.2. */
-#ifdef CLACK_ARM_SHA256
-static inline uint8x16_t sha256_be32(uint8x16_t bytes) {
-#if defined(__AARCH64EB__)
-    return bytes;
-#else
-    return vrev32q_u8(bytes);
-#endif
-}
-
-static inline uint32x4_t sha256_load(const uint8_t *p) {
-    return vreinterpretq_u32_u8(sha256_be32(vld1q_u8(p)));
-}
-
-static inline void sha256_rounds(uint32x4_t *abcd, uint32x4_t *efgh, uint32x4_t w, const uint32_t *k) {
-    uint32x4_t wk = vaddq_u32(w, vld1q_u32(k));
-    uint32x4_t prev = *abcd;
-    *abcd = vsha256hq_u32(prev, *efgh, wk);
-    *efgh = vsha256h2q_u32(*efgh, prev, wk);
-}
-
-static inline uint32x4_t sha256_next(uint32x4_t a, uint32x4_t b, uint32x4_t c, uint32x4_t d) {
-    return vsha256su1q_u32(vsha256su0q_u32(a, b), c, d);
-}
-#else
-static uint32_t rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
-#endif
-
 static void sha256_blocks(ClackSha256Ctx *ctx, const uint8_t *block, size_t count) {
-    static const uint32_t k[64] = {
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-    };
-#ifdef CLACK_ARM_SHA256
-    /* Four rounds per vector. Keep the state in registers across blocks,
-     * advancing the 16-word message schedule in a rotating window. */
-    uint32x4_t abcd = vld1q_u32(ctx->state), efgh = vld1q_u32(ctx->state + 4);
-    while (count--) {
-        uint32x4_t a0 = abcd, e0 = efgh;
-        uint32x4_t w0 = sha256_load(block), w1 = sha256_load(block + 16);
-        uint32x4_t w2 = sha256_load(block + 32), w3 = sha256_load(block + 48);
-        for (unsigned i = 0; i < 48; i += 16) {
-            sha256_rounds(&abcd, &efgh, w0, k + i);
-            w0 = sha256_next(w0, w1, w2, w3);
-            sha256_rounds(&abcd, &efgh, w1, k + i + 4);
-            w1 = sha256_next(w1, w2, w3, w0);
-            sha256_rounds(&abcd, &efgh, w2, k + i + 8);
-            w2 = sha256_next(w2, w3, w0, w1);
-            sha256_rounds(&abcd, &efgh, w3, k + i + 12);
-            w3 = sha256_next(w3, w0, w1, w2);
-        }
-        sha256_rounds(&abcd, &efgh, w0, k + 48);
-        sha256_rounds(&abcd, &efgh, w1, k + 52);
-        sha256_rounds(&abcd, &efgh, w2, k + 56);
-        sha256_rounds(&abcd, &efgh, w3, k + 60);
-        abcd = vaddq_u32(abcd, a0);
-        efgh = vaddq_u32(efgh, e0);
-        block += 64;
-    }
-    vst1q_u32(ctx->state, abcd);
-    vst1q_u32(ctx->state + 4, efgh);
-#else
-    while (count--) {
-        uint32_t w[64];
-        for (unsigned i = 0; i < 16; ++i) {
-            const uint8_t *p = block + i * 4;
-            w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-        }
-        for (unsigned i = 16; i < 64; ++i) {
-            uint32_t x = w[i - 15], y = w[i - 2];
-            uint32_t s0 = rotr32(x, 7) ^ rotr32(x, 18) ^ (x >> 3);
-            uint32_t s1 = rotr32(y, 17) ^ rotr32(y, 19) ^ (y >> 10);
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-        }
-        uint32_t *state = ctx->state;
-        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
-        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
-        for (unsigned i = 0; i < 64; ++i) {
-            uint32_t s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-            uint32_t t1 = h + s1 + ((e & f) ^ (~e & g)) + k[i] + w[i];
-            uint32_t s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-            uint32_t t2 = s0 + ((a & b) ^ (a & c) ^ (b & c));
-            h = g; g = f; f = e; e = d + t1;
-            d = c; c = b; b = a; a = t1 + t2;
-        }
-        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
-        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
-        block += 64;
-    }
-#endif
+    clack_sha_blocks(ctx->state, block, count);
 }
 
 void clack_sha256_init(ClackSha256Ctx *ctx) {
@@ -1884,12 +2330,7 @@ void clack_sha256_final(ClackSha256Ctx *ctx, uint8_t out[32]) {
     memset(ctx->buf + n, 0, 56 - n);
     for (unsigned i = 0; i < 8; ++i) ctx->buf[63 - i] = (uint8_t)(ctx->bitlen >> (8 * i));
     sha256_blocks(ctx, ctx->buf, 1);
-#ifdef CLACK_ARM_SHA256
-    vst1q_u8(out, sha256_be32(vreinterpretq_u8_u32(vld1q_u32(ctx->state))));
-    vst1q_u8(out + 16, sha256_be32(vreinterpretq_u8_u32(vld1q_u32(ctx->state + 4))));
-#else
     for (unsigned i = 0; i < 32; ++i) out[i] = (uint8_t)(ctx->state[i / 4] >> (24 - 8 * (i % 4)));
-#endif
 }
 
 static ClackString sha256_digest(ClackSha256Ctx *ctx) {
@@ -1902,7 +2343,7 @@ ClackString clack_sha256_hex(const uint8_t *data, size_t len) {
 #ifdef __APPLE__
     /* CommonCrypto's one-shot length is only 32 bits. On ARM the inline
      * hardware path avoids substantial setup overhead for short inputs. */
-#ifdef CLACK_ARM_SHA256
+#ifdef CLACK_SHA_ARM
     bool use_commoncrypto = len >= 256 && len <= UINT32_MAX;
 #else
     bool use_commoncrypto = len <= UINT32_MAX;
@@ -1925,7 +2366,7 @@ ClackString clack_sha256_str(ClackString s) { return clack_sha256_hex((const uin
 ClackString clack_hex_encode(const uint8_t *data, size_t len) {
     ClackString out = str_buffer(size_mul(len, 2));
     size_t i = 0;
-#ifdef CLACK_ARM_SHA256
+#ifdef CLACK_NEON
     const uint8x16_t digits = vld1q_u8((const uint8_t *)"0123456789abcdef");
     for (; len - i >= 16; i += 16) {
         uint8x16_t bytes = vld1q_u8(data + i);
@@ -2125,11 +2566,25 @@ static FILE *open_file(ClackString path, bool write_mode) {
 }
 
 static bool read_stream(FILE *f, ClackString *str, ClackSha256Ctx *hash) {
-    uint8_t buf[16384];
     size_t n;
-    while ((n = fread(buf, 1, sizeof buf, f)) != 0) {
-        if (hash) clack_sha256_update(hash, buf, n);
-        else clack_str_push_len(str, (const char *)buf, n);
+    if (hash) {
+        uint8_t buf[65536];
+        while ((n = fread(buf, 1, sizeof buf, f)) != 0) clack_sha256_update(hash, buf, n);
+        return !ferror(f);
+    }
+    size_t room = 16384;
+#ifndef CLACK_OS_WINDOWS
+    struct stat st;
+    if (!fstat(fileno(f), &st) && S_ISREG(st.st_mode) && st.st_size > 0 && (uintmax_t)st.st_size < SIZE_MAX / 2) room = (size_t)st.st_size + 1;
+#endif
+    for (;;) {  /* straight into the string; one byte more than the file has shows that it ended */
+        if (str->cap - str->len < room) str_room(str, str->cap ? growth(str->cap, size_add(str->len, room)) : size_add(str->len, room));
+        n = fread(str->data + str->len, 1, str->cap - str->len, f);
+        str->len += n;
+        str->data[str->len] = 0;
+        if (!n) break;
+        room = 4096;
+        if (str->len < str->cap && feof(f)) break;
     }
     return !ferror(f);
 }
@@ -2167,13 +2622,16 @@ bool clack_io_read_line(ClackString *out) {
     return true;
 }
 
-bool clack_io_is_tty(void) {
+static bool terminal(int fd) {
 #ifdef CLACK_OS_WINDOWS
-    return _isatty(0) != 0;
+    return _isatty(fd) != 0;
 #else
-    return isatty(STDIN_FILENO) != 0;
+    return isatty(fd) != 0;
 #endif
 }
+bool clack_io_is_tty(void) { return terminal(0); }
+bool clack_io_stdout_is_tty(void) { return terminal(1); }
+bool clack_io_stderr_is_tty(void) { return terminal(2); }
 
 bool clack_fs_read_to_string(ClackString path, ClackString *out, ClackString *err_out) {
     FILE *f = open_file(path, false);
@@ -2356,6 +2814,7 @@ static FsKind fs_kind(ClackString path, bool follow, int64_t *size) {
 bool clack_fs_exists(ClackString p) { return fs_kind(p, true, NULL) != FS_MISSING; }
 bool clack_fs_is_dir(ClackString p) { return fs_kind(p, true, NULL) == FS_DIR; }
 bool clack_fs_is_file(ClackString p) { return fs_kind(p, true, NULL) == FS_FILE; }
+bool clack_fs_is_symlink(ClackString p) { FsKind k = fs_kind(p, false, NULL); return k == FS_LINK || k == FS_DIR_LINK; }
 int64_t clack_fs_file_size(ClackString path) {
     int64_t size = -1;
     return fs_kind(path, true, &size) == FS_FILE ? size : -1;
@@ -3598,3 +4057,4 @@ void clack_proc_pipe_close_stdin(int64_t h) { (void)h; }
 int64_t clack_proc_pipe_wait(int64_t h) { (void)h; return -1; }
 void clack_proc_pipe_kill(int64_t h) { (void)h; }
 #endif
+#endif /* CLACK_SHA_ONLY */

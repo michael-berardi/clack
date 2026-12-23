@@ -1,0 +1,202 @@
+clack-package 1
+1581 README.md
+164 clack.toml
+3859 src/lib.clack
+
+# color
+
+Text styles for the terminal. Each style is a function that wraps text in escape codes, or returns it unchanged when colors are off.
+
+## Example
+
+```clack
+fn main() {
+    let on = color::enabled(None);
+    println!("{}", color::red("error:", on));
+    println!("{}", color::bold("done", on));
+    let s = color::green("ok", true);
+    println!("{} {}", color::visible_width(s.as_str()), color::strip(s.as_str()));
+}
+```
+
+With `[dependencies]` set to `color = { path = "../clack/library/color" }`. Output when stdin is a terminal and `NO_COLOR` is not set: the first two lines are colored; the last prints `2 ok`.
+
+## Functions
+
+- `enabled(force: Option<bool>) -> bool`: `Some(true)` and `Some(false)` force it; `None` uses `auto()`.
+- `auto() -> bool`: false when `NO_COLOR` is set and not empty, or when stdin is not a terminal.
+- `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `gray`, `bold`, `dim`, `underline`: `(text: &str, on: bool) -> String`.
+- `paint(text, code, on) -> String`: your own code, such as `"38;5;208"`.
+- `strip(text: &str) -> String`: removes `ESC [ ... final` sequences.
+- `visible_width(text: &str) -> usize`: characters left after `strip`.
+
+## What it does not do
+
+- It cannot tell whether stdout is a terminal. `std::io` only offers `is_tty()` for stdin, so `auto()` uses that.
+- Styles do not nest: the reset code after the inner text ends every style.
+- Width counts characters. Wide characters (such as CJK) and combining marks are not counted as screen cells.
+- It removes only `ESC [` sequences. Other escapes lose the ESC byte only.
+[package]
+name = "color"
+version = "1.0.0"
+description = "Terminal text styles that turn off for NO_COLOR and pipes, plus visible width and strip."
+
+[dependencies]
+// Terminal text styles. Every style takes `on`; when it is false the text is returned unchanged.
+
+// The std library can only ask whether stdin is a terminal, so that is what "terminal" means here.
+pub fn auto() -> bool {
+    match std::env::var("NO_COLOR") {
+        Some(v) => {
+            if v.len() > 0 {
+                return false;
+            }
+        }
+        None => {}
+    }
+    std::io::is_tty()
+}
+
+pub fn enabled(force: Option<bool>) -> bool {
+    match force {
+        Some(b) => b,
+        None => auto(),
+    }
+}
+
+pub fn paint(text: &str, code: &str, on: bool) -> String {
+    if !on {
+        return format!("{}", text);
+    }
+    format!("\x1b[{}m{}\x1b[0m", code, text)
+}
+
+pub fn red(text: &str, on: bool) -> String {
+    paint(text, "31", on)
+}
+
+pub fn green(text: &str, on: bool) -> String {
+    paint(text, "32", on)
+}
+
+pub fn yellow(text: &str, on: bool) -> String {
+    paint(text, "33", on)
+}
+
+pub fn blue(text: &str, on: bool) -> String {
+    paint(text, "34", on)
+}
+
+pub fn magenta(text: &str, on: bool) -> String {
+    paint(text, "35", on)
+}
+
+pub fn cyan(text: &str, on: bool) -> String {
+    paint(text, "36", on)
+}
+
+pub fn gray(text: &str, on: bool) -> String {
+    paint(text, "90", on)
+}
+
+pub fn bold(text: &str, on: bool) -> String {
+    paint(text, "1", on)
+}
+
+pub fn dim(text: &str, on: bool) -> String {
+    paint(text, "2", on)
+}
+
+pub fn underline(text: &str, on: bool) -> String {
+    paint(text, "4", on)
+}
+
+// Removes `ESC [ ... final` sequences. A sequence cut off at the end of the text is dropped.
+pub fn strip(text: &str) -> String {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut out = String::new();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        if b[i] == 27 {
+            if i > start {
+                out.push_str(&text.slice(start, i));
+            }
+            i += 1;
+            if i < n && b[i] == 91 {
+                i += 1;
+                while i < n && (b[i] < 64 || b[i] > 126) {
+                    i += 1;
+                }
+                if i < n {
+                    i += 1;
+                }
+            }
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < n {
+        out.push_str(&text.slice(start, n));
+    }
+    out
+}
+
+// Counts characters, not screen cells: wide characters and combining marks count as written.
+pub fn visible_width(text: &str) -> usize {
+    let plain = strip(text);
+    let b = plain.as_bytes();
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        if (b[i] & 192) != 128 {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+#[test]
+fn test_styles() {
+    assert_eq!(red("hi", true), "\x1b[31mhi\x1b[0m");
+    assert_eq!(bold("hi", true), "\x1b[1mhi\x1b[0m");
+    assert_eq!(gray("hi", true), "\x1b[90mhi\x1b[0m");
+    assert_eq!(green("hi", false), "hi");
+    assert_eq!(underline("", true), "\x1b[4m\x1b[0m");
+    assert_eq!(visible_width(cyan("abc", true).as_str()), 3);
+}
+
+#[test]
+fn test_force() {
+    assert!(enabled(Some(true)));
+    assert!(!enabled(Some(false)));
+}
+
+#[test]
+fn test_strip_and_width() {
+    assert_eq!(strip(""), "");
+    assert_eq!(strip("plain"), "plain");
+    assert_eq!(strip("\x1b[1;31mred\x1b[0m!"), "red!");
+    assert_eq!(strip("a\x1b[3"), "a");
+    assert_eq!(strip("a\x1b"), "a");
+    assert_eq!(strip("\x1bx"), "x");
+    assert_eq!(visible_width(""), 0);
+    assert_eq!(visible_width(red("héllo wörld ✓", true).as_str()), 13);
+    assert_eq!(visible_width("日本語"), 3);
+}
+
+#[test]
+fn test_large() {
+    let mut s = String::new();
+    let mut i = 0;
+    while i < 100000 {
+        s.push_str(red("line é", true).as_str());
+        s.push_str("\n");
+        i += 1;
+    }
+    assert_eq!(visible_width(s.as_str()), 700000);
+    assert_eq!(strip(s.as_str()).len(), 800000);
+}

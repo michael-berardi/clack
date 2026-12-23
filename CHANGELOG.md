@@ -1,5 +1,39 @@
 # Changelog
 
+## v0.6.0 (2026-12-23)
+
+### Added
+- **A package manager** ([docs/packages.md](docs/packages.md)). `clack add args` writes one line into `clack.toml` and the exact version into `clack.lock`. Also `remove`, `update`, `install`, `outdated`, `tree`, `search`, `vendor` and `publish`. A package comes from a registry, a folder or a Git repository.
+  - Nothing in a package runs when you add or build it. The lock holds the SHA-256 of each package, and altered content is refused.
+  - There is always an answer: each package is there once per major version, and two major versions live side by side.
+  - A registry is a folder of plain files on any web server. `clack publish` first builds a small project that uses the finished package, and refuses files that look like keys or passwords.
+- **Six packages to start with** ([packages](packages)): args, color, csv, glob, semver and toml.
+- **More of the language:** `if let`, `while let` and `let .. else`; `for (i, x) in v.iter().enumerate()`; `for (k, v) in &map`; slices of text and lists (`&s[1..]`, `v[..3]`); `for c in s.chars()`; byte literals (`b'a'`); `text + &more`; `struct P(i64, i64)`; `P { x: 1, ..other }`; functions, structs and constants inside a function. A number without a type takes the type it is used with.
+- **Text formats as in Rust:** `{:>8}`, `{:*^20}`, `{:+}`, `{:#x}`, `{:08b}`, `{:>width$}`, `{:.2}` and `{name}` also for constants. `{:?}` shows what is in a struct, an enum, a tuple, a map, a list or an option.
+
+### Faster
+- **A one-line program builds from nothing in 21 ms,** against 40 ms in C and 70 ms in Rust. It took 563 ms. The runtime is ready inside the compiler, the generated C no longer reads the system's headers, and Clack links ordinary programs itself on macOS and Linux. What it does not know goes to the system's linker, and `CLACK_LINKER=system` always uses that.
+- **Large programs** are compiled in several parts at once, and a build where nothing changed is answered without reading the program again.
+- **Programs run faster:** no copies for arguments that are only read, small functions go into their callers, `push` without a call, SHA-256 in hardware on Linux too, and JSON objects with many keys have an index. In [22 programs](docs/guide.md#measured) written the same way in Clack, C, Rust, Go and Swift, Clack is now the fastest in 19 and within 3% of C in the other three.
+- A one-line program is 3.7 KB on Linux; it was 71 KB.
+
+### Changed
+- **`v.insert(i, x)` on a list inserts.** It replaced the element at `i`, without a word. **If your code relied on that, write `v[i] = x`.**
+- **A struct needs all of its fields** (`CL3007`), or `..other` for the rest. One that was left out was empty or zero, without a word, and `..other` was not looked at.
+- **A text format that Clack does not know is refused.** It was ignored: `{:>8}` printed a number as if `{}` stood there.
+- `list[i].change(..)` is refused if what stands in the parentheses changes the list itself (`CL4004`), as in Rust. It could write to memory that was already free.
+- `break` and `continue` outside a loop are refused (`CL3013`). The C compiler refused them before.
+- A value that is no `Json`, put into one with `set` or `push`, is refused by Clack, with the function that makes one. The C compiler refused it before.
+- Debugging information no longer names the temporary folder of the build, and two builds of the same source on Linux are the same byte for byte.
+
+### Fixed
+- A function or constant inside a function was not found, or was taken for one of the same name outside it.
+- `value.unwrap_or(..)`, `text.replace(..)` and the like could read memory that was already free, if working out the argument changed where the value came from.
+- The largest numbers of `u64` and the smallest of `i64` can be written out.
+- `todo!`, `unimplemented!` and `unreachable!` work.
+- The download for macOS starts on macOS 14 and newer, and is signed. The one of 0.5.3 needed macOS 27.
+- `clack cache gc` also removes what builds that were killed left behind, and the next build in a folder does so too.
+
 ## v0.5.3 (2026-12-22)
 
 ### Fixed

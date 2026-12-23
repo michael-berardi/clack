@@ -19,7 +19,7 @@ fn main() {
 
 This prints "7 left". Clack also proves that the result is never negative. Tests only cover the cases you thought of; a proof covers all of them. If you ask for 30 when only 10 are left, the check refuses the program and points at the line. If you skip the check and run the program, it stops before the subtraction.
 
-The syntax is close to Rust's. Memory is managed for you without a garbage collector, and programs come out fast and small: [the one we measured](#speed) is 53 KB, against 352 KB in Rust. Clack is not yet 1.0, so a new release can change the language.
+The syntax is close to Rust's. Memory is managed for you without a garbage collector, and programs come out fast and small: [the one we measured](#speed) is 52 KB, against 352 KB in Rust. Clack is not yet 1.0, so a new release can change the language.
 
 ## Install
 
@@ -43,7 +43,7 @@ cd shop
 clack run
 ```
 
-This prints "Hello, Clack!". Now put the example above in `src/main.clack` and check it:
+This prints "Hello, Clack!". Put the example above in `src/main.clack` and check it:
 
 ```sh
 clack run
@@ -66,17 +66,29 @@ One small program reads a bit of data, writes it back in a fixed order and compu
 
 | | Time | Memory | Program size |
 |---|---:|---:|---:|
-| Clack | 15 ms | 2.0 MB | 53 KB |
-| Rust | 33 ms | 2.2 MB | 352 KB |
-| Go | 102 ms | 13.2 MB | 2.7 MB |
-| Node.js | 120 ms | 50.0 MB | |
-| Python | 139 ms | 18.1 MB | |
+| Clack | 16 ms | 2.0 MB | 52 KB |
+| Rust | 32 ms | 2.2 MB | 352 KB |
+| Go | 98 ms | 12.9 MB | 2.7 MB |
+| Node.js | 116 ms | 49.8 MB | |
+| Python | 137 ms | 18.0 MB | |
 
-Measured with Clack 0.5.3 on one Apple silicon Mac. It is a single program that uses Clack's built-in data and checksum functions, so other programs will compare differently. Clack is not always first: a one-line program takes longer to build from nothing than in Rust or C. [Method and all results](docs/guide.md#measured)
+A one-line program builds from nothing in 21 ms, against 40 ms in C and 70 ms in Rust.
+
+Measured with Clack 0.6.0 on one Apple silicon Mac. The table is one program that uses Clack's built-in data and checksum functions. In 22 others, Clack is the fastest in 19, and C is ahead by 1 to 3% in the other three. [Method and all results](docs/guide.md#measured)
+
+## Packages
+
+```sh
+clack add args
+```
+
+Nothing in a package runs when you add it, and altered content is refused. So far there are six: [args, color, csv, glob, semver and toml](packages).
+
+A first install of 200 packages from a registry on the same computer takes 52 ms. Bun, the next fastest of the six others we measured, takes 211 ms. [How packages work and all results](docs/packages.md)
 
 ## What is missing
 
-Clack has no package manager yet, and some features you may know from Rust are missing. [The full list](docs/guide.md#scope-and-limits)
+Some features you may know from Rust are missing, such as closures and type parameters on your own functions. [The full list](docs/guide.md#scope-and-limits)
 
 ## Learn more
 
@@ -87,9 +99,10 @@ Clack has no package manager yet, and some features you may know from Rust are m
 
 ## Privacy
 
-- The compiler makes no network requests and has no telemetry.
+- Clack has no telemetry, and your source code never leaves your computer.
+- It only uses the network to get packages that your project uses. `--offline` forbids that too.
 - Building, testing and proving happen on your computer, without an AI model.
-- Build results are kept in one cache folder that you can empty at any time.
+- Build results and packages are kept in one cache folder that you can empty at any time.
 - [PRIVACY.md](PRIVACY.md) has the details.
 
 ## License

@@ -112,30 +112,74 @@ Each program parses a small JSON text, writes it back with sorted keys and hashe
 
 | | Time | Memory | Binary |
 |---|---:|---:|---:|
-| Clack | 15.09 ms | 1.92 MiB | 51.5 KiB |
-| Rust | 32.90 ms | 2.11 MiB | 343.9 KiB |
-| Go | 102.38 ms | 12.58 MiB | 2,602.7 KiB |
-| Node.js | 119.79 ms | 47.73 MiB | |
-| Python | 138.65 ms | 17.25 MiB | |
+| Clack | 15.65 ms | 1.92 MiB | 50.9 KiB |
+| Rust | 32.09 ms | 2.08 MiB | 343.9 KiB |
+| Go | 98.47 ms | 12.28 MiB | 2,602.7 KiB |
+| Node.js | 115.54 ms | 47.47 MiB | |
+| Python | 136.60 ms | 17.20 MiB | |
 
 Release build of the same program:
 
 | | After an edit | From nothing |
 |---|---:|---:|
-| Clack | 61.0 ms | 530.2 ms |
-| Go | 135.7 ms | 1,675.2 ms |
-| Rust | 238.0 ms | 2,056.7 ms |
+| Clack | 25.3 ms | 24.7 ms |
+| Go | 122.7 ms | 1,595.8 ms |
+| Rust | 232.7 ms | 1,907.1 ms |
 
-- Medians on one Apple silicon Mac with macOS 27, measured with Clack 0.5.3. Each figure is the lowest median of 8 complete runs, for every language alike.
+A one-line program, from nothing:
+
+| | Time |
+|---|---:|
+| Clack | 20.6 ms |
+| C | 39.8 ms |
+| Rust | 69.7 ms |
+| Swift | 149.0 ms |
+| Go | 1,298.1 ms |
+
+- Medians on one Apple silicon Mac with macOS 27, measured with Clack 0.6.0. Each figure is the lowest median of 8 complete runs, for every language alike.
 - The first table uses Rust with link-time optimization, stripping and abort on panic. The second uses Cargo's default release profile.
-- This is one small program that uses Clack's built-in JSON and SHA-256. It does not show how other programs compare.
-- Clack is not always first. A one-line program takes 562.7 ms to build from nothing, against 73.0 ms for Rust and 41.3 ms for C.
+- "From nothing" is an empty cache for each language. The library that comes with a language is ready in Clack, C, Rust and Swift; Go builds its own first, and takes 42.8 ms for the one-line program once that is done.
+- Clack has JSON and SHA-256 built in. Rust builds `serde_json` and `sha2` from source, which is most of its time from nothing.
 
 [Raw results](../bench/results/apple-silicon-arm64.json) · [Method](../bench/bench.py) · `make bench` runs it again and needs every language installed
 
+22 more programs, each written the same way in every language with only the library that comes with it:
+
+| Milliseconds | Clack | C | Rust | Go | Swift |
+|---|---:|---:|---:|---:|---:|
+| Read and write JSON | 32 |  |  | 254 | 182 |
+| Append to a list | 16 | 79 | 110 | 209 | 81 |
+| Sort numbers, library | 34 | 383 | 96 | 348 | 443 |
+| Sort texts, library | 32 | 113 | 68 | 83 | 97 |
+| SHA-256 | 32 | 171 | 185 | 57 | 64 |
+| List of structs | 63 | 113 | 138 | 212 | 143 |
+| Map with number keys | 302 | 671 | 504 | 586 | 507 |
+| Recursive function calls | 93 | 152 | 152 | 233 | 249 |
+| Build and walk binary trees | 84 | 152 | 136 | 204 | 184 |
+| Split texts | 66 | 126 | 149 | 103 | 545 |
+| Map with text keys | 37 | 60 | 53 | 52 | 56 |
+| Read a file line by line | 48 | 74 | 56 | 75 | 588 |
+| Reorder small lists | 108 | 122 | 118 | 126 | 315 |
+| Sort texts, by hand | 88 | 221 | 110 | 107 | 91 |
+| Build a long text | 61 | 63 | 90 | 167 | 439 |
+| Prime sieve | 172 | 173 | 228 | 228 | 309 |
+| Spectral norm | 220 | 282 | 221 | 306 | 231 |
+| Mandelbrot set | 127 | 127 | 147 | 146 | 147 |
+| Multiply matrices | 65 | 65 | 67 | 178 | 694 |
+| Distance between two texts | 90 | 90 | 91 | 142 | 242 |
+| Orbits of planets | 100 | 98 | 154 | 151 | 179 |
+| Sort numbers, by hand | 241 | 233 | 406 | 388 | 478 |
+
+- Medians of 11 runs on the same Mac, with the release settings of each language. Every program has to print the same in all languages.
+- Clack is the fastest in 19 of the 22. In the other three, C is ahead by 1 to 3%.
+- C and Rust have no JSON in their own library, so they are left out there. Their SHA-256, and the maps in C, are written out in the program.
+- Speed is not memory: `sort` in Clack's library uses up to 2.6 times the memory of the leanest language here. The raw results have both.
+
+[Raw results](../bench/results/programs-apple-silicon-arm64.json) · [Programs](../bench/suite) · `python3 bench/suite/run_suite.py`
+
 ## Scope and limits
 
-**Included:** a formatter, a test runner, a shared build cache, and a standard library with files, processes, HTTP, sockets, threads, JSON, SHA-256, regular expressions and math. Clack can call C, and can build libraries that C and Python load.
+**Included:** a [package manager](packages.md), a formatter, a test runner, a shared build cache, and a standard library with files, processes, HTTP, sockets, threads, JSON, SHA-256, regular expressions and math. Clack can call C, and can build libraries that C and Python load.
 
 **Tested:** macOS and Linux on arm64. Other targets are in the compiler but are not tested for each release.
 
@@ -143,8 +187,9 @@ Release build of the same program:
 
 - Your own functions and types cannot have type parameters. `Vec`, `Map`, `Option` and `Result` do.
 - There are no closures and no trait objects (`dyn`).
-- There is no package manager.
+- A pattern can take apart an enum or a tuple, but not a struct. Use its fields: `p.a`.
 - Two fields of one struct can be borrowed at the same time, but not two fields of a struct inside it (`&mut p.a.x` with `&mut p.a.y`).
+- In `v[i] = x`, Clack works out `i` before `x`. Rust does it the other way round, which matters if `x` changes `i`.
 - A `match` or a loop over a `&` gives copies, so you cannot keep a reference to what it binds. Use the index: `&v[i]`.
 - The prover handles ranges, linear arithmetic and simple counting loops. It reports other facts, such as `result == x * x`, as unproved.
 - The build cache does not shrink by itself. `clack cache gc` empties it.

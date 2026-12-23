@@ -1,0 +1,536 @@
+// kind: 0 flag, 1 option with a value, 2 positional, 3 positional that takes all the rest.
+struct Spec {
+    name: String,
+    short: String,
+    meta: String,
+    help: String,
+    kind: i64,
+    required: bool,
+}
+
+pub struct Parser {
+    prog: String,
+    about: String,
+    specs: Vec<Spec>,
+}
+
+// Parallel vectors: key i was given value i. Flags store an empty value.
+pub struct Matches {
+    keys: Vec<String>,
+    vals: Vec<String>,
+}
+
+pub fn new(prog: &str, about: &str) -> Parser {
+    Parser {
+        prog: String::from(prog),
+        about: String::from(about),
+        specs: Vec::new(),
+    }
+}
+
+#[total]
+fn char_len(lead: u8) -> usize
+    ensures { result >= 1 && result <= 4 }
+{
+    if lead < 192 {
+        1
+    } else if lead < 224 {
+        2
+    } else if lead < 240 {
+        3
+    } else {
+        4
+    }
+}
+
+fn distance(a: &str, b: &str) -> usize {
+    let x = a.as_bytes();
+    let y = b.as_bytes();
+    let mut prev: Vec<usize> = Vec::new();
+    let mut j: usize = 0;
+    while j <= y.len() {
+        prev.push(j);
+        j += 1;
+    }
+    let mut i: usize = 0;
+    while i < x.len() {
+        let mut cur: Vec<usize> = Vec::new();
+        cur.push(i + 1);
+        j = 0;
+        while j < y.len() {
+            let sub = prev[j] + if x[i] == y[j] {
+                0
+            } else {
+                1
+            };
+            let mut best = if prev[j + 1] + 1 < cur[j] + 1 {
+                prev[j + 1] + 1
+            } else {
+                cur[j] + 1
+            };
+            if sub < best {
+                best = sub;
+            }
+            cur.push(best);
+            j += 1;
+        }
+        prev = cur;
+        i += 1;
+    }
+    prev[y.len()]
+}
+
+impl Matches {
+    pub fn count(&self, name: &str) -> usize {
+        let mut n: usize = 0;
+        let mut i: usize = 0;
+        while i < self.keys.len() {
+            if self.keys[i] == name {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+
+    pub fn flag(&self, name: &str) -> bool {
+        self.count(name) > 0
+    }
+
+    pub fn values(&self, name: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.keys.len() {
+            if self.keys[i] == name {
+                out.push(self.vals[i].clone());
+            }
+            i += 1;
+        }
+        out
+    }
+
+    // The last value given, or None.
+    pub fn value(&self, name: &str) -> Option<String> {
+        let mut i = self.keys.len();
+        while i > 0 {
+            i -= 1;
+            if self.keys[i] == name {
+                return Some(self.vals[i].clone());
+            }
+        }
+        None
+    }
+
+    fn add(&mut self, name: &str, value: &str) {
+        self.keys.push(String::from(name));
+        self.vals.push(String::from(value));
+    }
+}
+
+impl Parser {
+    pub fn flag(&mut self, name: &str, short: &str, help: &str) {
+        self.push(name, short, "", help, 0, false);
+    }
+
+    pub fn option(&mut self, name: &str, short: &str, meta: &str, help: &str, required: bool) {
+        self.push(name, short, meta, help, 1, required);
+    }
+
+    pub fn positional(&mut self, name: &str, help: &str, required: bool) {
+        self.push(name, "", name, help, 2, required);
+    }
+
+    // Takes every argument left over; declare it last.
+    pub fn rest(&mut self, name: &str, help: &str, required: bool) {
+        self.push(name, "", name, help, 3, required);
+    }
+
+    fn push(&mut self, name: &str, short: &str, meta: &str, help: &str, kind: i64, required: bool) {
+        self.specs.push(Spec {
+            name: String::from(name),
+            short: String::from(short),
+            meta: String::from(meta),
+            help: String::from(help),
+            kind: kind,
+            required: required,
+        });
+    }
+
+    fn find(&self, name: &str, short: bool) -> i64 {
+        let mut i: usize = 0;
+        while i < self.specs.len() {
+            let s = &self.specs[i];
+            if s.kind < 2 {
+                if short && s.short == name {
+                    return i as i64;
+                }
+                if !short && s.name == name {
+                    return i as i64;
+                }
+            }
+            i += 1;
+        }
+        - 1
+    }
+
+    // The spec that takes the n-th positional argument, or -1.
+    fn slot(&self, n: usize) -> i64 {
+        let mut seen: usize = 0;
+        let mut i: usize = 0;
+        while i < self.specs.len() {
+            let k = self.specs[i].kind;
+            if k >= 2 {
+                if seen == n || k == 3 {
+                    return i as i64;
+                }
+                seen += 1;
+            }
+            i += 1;
+        }
+        - 1
+    }
+
+    fn check(&self) -> Result<i64, String> {
+        let mut i: usize = 0;
+        while i < self.specs.len() {
+            let mut j = i + 1;
+            while j < self.specs.len() {
+                if self.specs[i].name == self.specs[j].name {
+                    return Err(format!("the name '{}' is declared twice", self.specs[i].name));
+                }
+                j += 1;
+            }
+            if self.specs[i].name.len() == 0 {
+                return Err(String::from("an option has an empty name"));
+            }
+            i += 1;
+        }
+        Ok(0)
+    }
+
+    fn unknown(&self, shown: &str, name: &str) -> String {
+        let mut best = String::new();
+        let mut best_d: usize = 3;
+        let mut i: usize = 0;
+        while i < self.specs.len() && name.len() <= 64 {
+            let s = &self.specs[i];
+            if s.kind < 2 {
+                let d = distance(name, s.name.as_str());
+                if d < best_d && d < s.name.len() {
+                    best_d = d;
+                    best = s.name.clone();
+                }
+            }
+            i += 1;
+        }
+        if best.len() > 0 {
+            format!("unknown option {}; did you mean --{}?", shown, best)
+        } else {
+            format!("unknown option {}", shown)
+        }
+    }
+
+    // Reads the value of option `i`: the part after `=` or the next argument.
+    fn take(&self, i: usize, inline: Option<String>, argv: &Vec<String>, at: usize, shown: &str) -> Result<String, String> {
+        if self.specs[i].kind == 0 {
+            if inline.is_some() {
+                return Err(format!("option {} does not take a value", shown));
+            }
+            return Ok(String::new());
+        }
+        match inline {
+            Some(v) => Ok(v),
+            None => {
+                if at < argv.len() {
+                    Ok(argv[at].clone())
+                } else {
+                    Err(format!("option {} needs a value", shown))
+                }
+            }
+        }
+    }
+
+    pub fn parse(&self, argv: &Vec<String>) -> Result<Matches, String> {
+        self.check()?;
+        let mut m = Matches {
+            keys: Vec::new(), vals: Vec::new()
+        };
+        let mut at: usize = 0;
+        let mut only_positional = false;
+        let mut taken: usize = 0;
+        while at < argv.len() {
+            let a = argv[at].clone();
+            at += 1;
+            if only_positional || a == "-" || !a.starts_with("-") {
+                let k = self.slot(taken);
+                if k < 0 {
+                    return Err(format!("unexpected argument '{}'", a));
+                }
+                m.add(self.specs[k as usize].name.as_str(), a.as_str());
+                taken += 1;
+            } else if a == "--" {
+                only_positional = true;
+            } else if a.starts_with("--") {
+                let body = a.slice(2, a.len());
+                let eq = body.find("=");
+                let name = if eq >= 0 {
+                    body.slice(0, eq as usize)
+                } else {
+                    body.clone()
+                };
+                let shown = format!("--{}", name);
+                let k = self.find(name.as_str(), false);
+                if k < 0 {
+                    return Err(self.unknown(shown.as_str(), name.as_str()));
+                }
+                let inline = if eq >= 0 {
+                    Some(body.slice(eq as usize + 1, body.len()))
+                } else {
+                    None
+                };
+                let v = self.take(k as usize, inline, argv, at, shown.as_str())?;
+                if self.specs[k as usize].kind == 1 && eq < 0 {
+                    at += 1;
+                }
+                m.add(name.as_str(), v.as_str());
+            } else {
+                let body = a.slice(1, a.len());
+                let b = body.as_bytes();
+                let mut j: usize = 0;
+                while j < b.len() {
+                    let end = if j + char_len(b[j]) < b.len() {
+                        j + char_len(b[j])
+                    } else {
+                        b.len()
+                    };
+                    let ch = body.slice(j, end);
+                    j = end;
+                    let shown = format!("-{}", ch);
+                    let k = self.find(ch.as_str(), true);
+                    if k < 0 {
+                        return Err(format!("unknown option {}", shown));
+                    }
+                    let mut inline: Option<String> = None;
+                    if self.specs[k as usize].kind == 1 && j < b.len() {
+                        inline = Some(body.slice(j, b.len()));
+                        j = b.len();
+                    }
+                    let took_inline = inline.is_some();
+                    let v = self.take(k as usize, inline, argv, at, shown.as_str())?;
+                    if self.specs[k as usize].kind == 1 && !took_inline {
+                        at += 1;
+                    }
+                    m.add(self.specs[k as usize].name.as_str(), v.as_str());
+                }
+            }
+        }
+        let mut i: usize = 0;
+        while i < self.specs.len() {
+            let s = &self.specs[i];
+            if s.required && !m.flag(s.name.as_str()) {
+                if s.kind < 2 {
+                    return Err(format!("missing required option --{}", s.name));
+                }
+                return Err(format!("missing required argument <{}>", s.name));
+            }
+            i += 1;
+        }
+        Ok(m)
+    }
+
+    // Parses the program's own arguments, leaving out the program name.
+    pub fn parse_env(&self) -> Result<Matches, String> {
+        let all = std::env::args();
+        let mut rest: Vec<String> = Vec::new();
+        let mut i: usize = 1;
+        while i < all.len() {
+            rest.push(all[i].clone());
+            i += 1;
+        }
+        self.parse(&rest)
+    }
+
+    pub fn help(&self) -> String {
+        let mut usage = format!("Usage: {} [OPTIONS]", self.prog);
+        let mut left: Vec<String> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.specs.len() {
+            let s = &self.specs[i];
+            let mut l = String::from("  ");
+            if s.kind == 0 || s.kind == 1 {
+                if s.short.len() > 0 {
+                    l.push_str(format!("-{}, ", s.short).as_str());
+                } else {
+                    l.push_str("    ");
+                }
+                l.push_str(format!("--{}", s.name).as_str());
+                if s.kind == 1 {
+                    l.push_str(format!(" <{}>", s.meta).as_str());
+                }
+            } else {
+                let tail = if s.kind == 3 {
+                    "..."
+                } else {
+                    ""
+                };
+                let shown = if s.required {
+                    format!("<{}>{}", s.name, tail)
+                } else {
+                    format!("[{}]{}", s.name, tail)
+                };
+                usage.push_str(format!(" {}", shown).as_str());
+                l.push_str(shown.as_str());
+            }
+            left.push(l);
+            i += 1;
+        }
+        let mut width: usize = 0;
+        i = 0;
+        while i < left.len() {
+            if left[i].len() > width {
+                width = left[i].len();
+            }
+            i += 1;
+        }
+        let mut out = format!("{}\n", usage);
+        if self.about.len() > 0 {
+            out.push_str(format!("\n{}\n", self.about).as_str());
+        }
+        out.push_str("\n");
+        i = 0;
+        while i < left.len() {
+            let s = &self.specs[i];
+            out.push_str(left[i].as_str());
+            let mut pad = width - left[i].len() + 2;
+            while pad > 0 {
+                out.push_str(" ");
+                pad -= 1;
+            }
+            out.push_str(s.help.as_str());
+            if s.required && s.kind == 1 {
+                out.push_str(" (required)");
+            }
+            out.push_str("\n");
+            i += 1;
+        }
+        out
+    }
+}
+
+fn argv(line: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if line.len() > 0 {
+        for w in line.split(" ") {
+            out.push(String::from(w));
+        }
+    }
+    out
+}
+
+fn sample() -> Parser {
+    let mut p = new("tool", "Does a thing.");
+    p.flag("verbose", "v", "Say more.");
+    p.flag("all", "a", "Everything.");
+    p.flag("force", "f", "No questions.");
+    p.option("out", "o", "FILE", "Where to write.", false);
+    p.option("name", "n", "NAME", "Who.", true);
+    p.positional("input", "Input file.", false);
+    p.rest("more", "Other files.", false);
+    p
+}
+
+fn err(line: &str) -> String {
+    match sample().parse(&argv(line)) {
+        Ok(_) => String::from("ok"),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn test_forms() {
+    let m = sample().parse(&argv("--name bob --out=x.txt -v in.txt a b")).unwrap();
+    assert_eq!(m.value("name").unwrap(), "bob");
+    assert_eq!(m.value("out").unwrap(), "x.txt");
+    assert!(m.flag("verbose"));
+    assert!(!m.flag("all"));
+    assert_eq!(m.value("input").unwrap(), "in.txt");
+    assert_eq!(m.values("more").len(), 2);
+    let m2 = sample().parse(&argv("-n bob -vaf -oout")).unwrap();
+    assert!(m2.flag("verbose") && m2.flag("all") && m2.flag("force"));
+    assert_eq!(m2.value("out").unwrap(), "out");
+    let m3 = sample().parse(&argv("-vvn=x")).unwrap();
+    assert_eq!(m3.count("verbose"), 2);
+    assert_eq!(m3.value("name").unwrap(), "=x");
+}
+
+#[test]
+fn test_repeat_and_dashdash() {
+    let m = sample().parse(&argv("--name a --name b -o 1 -o 2 -- -v --x")).unwrap();
+    assert_eq!(m.value("name").unwrap(), "b");
+    assert_eq!(m.values("out").len(), 2);
+    assert!(!m.flag("verbose"));
+    assert_eq!(m.value("input").unwrap(), "-v");
+    assert_eq!(m.values("more")[0], "--x");
+    let m2 = sample().parse(&argv("-n x - ")).unwrap();
+    assert_eq!(m2.value("input").unwrap(), "-");
+    assert_eq!(m.value("nothing").is_none(), true);
+    assert!(!m.flag("nothing"));
+}
+
+#[test]
+fn test_errors() {
+    assert_eq!(err(""), "missing required option --name");
+    assert_eq!(err("--verbos -n x"), "unknown option --verbos; did you mean --verbose?");
+    assert_eq!(err("--zzzzzz -n x"), "unknown option --zzzzzz");
+    assert_eq!(err("-n x -z"), "unknown option -z");
+    assert_eq!(err("-n x -é"), "unknown option -é");
+    assert_eq!(err("-n"), "option -n needs a value");
+    assert_eq!(err("--name"), "option --name needs a value");
+    assert_eq!(err("-n x --verbose=1"), "option --verbose does not take a value");
+    assert_eq!(err("--=x"), "unknown option --");
+    let mut p = new("t", "");
+    p.positional("src", "", true);
+    assert_eq!(p.parse(&argv("")).unwrap_err(), "missing required argument <src>");
+    assert_eq!(p.parse(&argv("a b")).unwrap_err(), "unexpected argument 'b'");
+    p.flag("src", "", "");
+    assert_eq!(p.parse(&argv("a")).unwrap_err(), "the name 'src' is declared twice");
+}
+
+#[test]
+fn test_non_ascii() {
+    let mut p = new("t", "");
+    p.option("nom", "é", "X", "", false);
+    p.flag("日本", "語", "");
+    let m = p.parse(&argv("-語é ü --日本")).unwrap();
+    assert_eq!(m.value("nom").unwrap(), "ü");
+    assert!(m.flag("日本"));
+    assert_eq!(p.parse(&argv("--nõm")).unwrap_err(), "unknown option --nõm; did you mean --nom?");
+}
+
+#[test]
+fn test_help() {
+    let h = sample().help();
+    assert!(h.starts_with("Usage: tool [OPTIONS] [input] [more]...\n\nDoes a thing.\n\n"));
+    assert!(h.contains("  -v, --verbose      Say more.\n"));
+    assert!(h.contains("  -n, --name <NAME>  Who. (required)\n"));
+    assert!(h.contains("  [input]            Input file.\n"));
+    assert_eq!(new("x", "").help(), "Usage: x [OPTIONS]\n\n");
+}
+
+#[test]
+fn test_large() {
+    let mut p = new("big", "");
+    p.option("n", "n", "N", "", false);
+    p.rest("files", "", false);
+    let mut v: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < 50000 {
+        v.push(String::from("--n=1"));
+        v.push(String::from("file"));
+        i += 1;
+    }
+    let m = p.parse(&v).unwrap();
+    assert_eq!(m.values("n").len(), 50000);
+    assert_eq!(m.values("files").len(), 50000);
+    assert_eq!(m.count("files"), 50000);
+}

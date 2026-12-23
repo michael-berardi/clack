@@ -1,0 +1,21 @@
+fn main() {
+    let n: i64 = 500000;
+    let mut m: Map<String, i64> = Map::new();
+    for i in 0..n {
+        let w = format!("word{}", (i * 7919) % 250007);
+        let c = match m.get(&w) {
+            Some(v) => v,
+            None => 0,
+        };
+        m.insert(w, c + 1);
+    }
+    let keys = m.keys();
+    let mut weighted: i64 = 0;
+    let mut maxc: i64 = 0;
+    for k in 0..keys.len() {
+        let c = m.get(&keys[k]).unwrap();
+        weighted += c * (keys[k].len() as i64);
+        if c > maxc { maxc = c; }
+    }
+    println!("distinct={} weighted={} max={}", m.len(), weighted, maxc);
+}

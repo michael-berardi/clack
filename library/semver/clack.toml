@@ -1,0 +1,6 @@
+[package]
+name = "semver"
+version = "1.0.0"
+description = "Semantic Versioning 2.0.0: parse, print, compare, bump, compatibility, newest."
+
+[dependencies]

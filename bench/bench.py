@@ -125,7 +125,15 @@ os.makedirs(hello_dir, exist_ok=True)
 cl_hello = os.path.join(hello_dir, "hello.cl")
 open(cl_hello, "w").write('fn main() {\n    println!("hello");\n}\n')
 cl_hello_bin = os.path.join(hello_dir, "hello_clack")
-cl_hello_compile = [run([CLACK, "build", "--release", "--no-cache", "-o", cl_hello_bin, cl_hello])[0] for _ in range(10)]
+def from_nothing(args, times):
+    """An empty cache folder each time, as on a computer that never ran Clack."""
+    out = []
+    for i in range(times):
+        folder = os.path.join(TMP, "clack_empty")
+        shutil.rmtree(folder, ignore_errors=True)
+        out.append(run([CLACK, "build", "--release"] + args, env={**ENV, "CLACK_CACHE_DIR": folder})[0])
+    return out
+cl_hello_compile = from_nothing(["-o", cl_hello_bin, cl_hello], 30)
 cl_hello_warm = [run([CLACK, "build", "--release", "-o", cl_hello_bin, cl_hello])[0] for _ in range(30)]
 cl_hello_size = os.path.getsize(cl_hello_bin)
 cl_hello_start = [run([cl_hello_bin])[0] for _ in range(30)]
@@ -181,7 +189,7 @@ os.makedirs(os.path.join(cl_app, "src"), exist_ok=True)
 open(os.path.join(cl_app, "clack.toml"), "w").write('[package]\nname = "jsha"\nversion = "0.1.0"\nedition = "2026"\n')
 open(os.path.join(cl_app, "src", "main.cl"), "w").write(cl_src(50000, 99))
 cl_app_bin = os.path.join(cl_app, ".clack-out", "jsha")
-cl_app_cold = [run([CLACK, "build", "--release", "--no-cache", cl_app])[0] for _ in range(10)]
+cl_app_cold = from_nothing([cl_app], 10)
 cl_app_edit = []
 for i in range(15):
     open(os.path.join(cl_app, "src", "main.cl"), "w").write(cl_src(50000, 100 + i))

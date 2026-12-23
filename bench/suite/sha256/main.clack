@@ -1,0 +1,9 @@
+fn main() {
+    let mut s = String::new();
+    for _i in 0..1048576 {
+        s.push_str("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/");
+    }
+    let len = s.len();
+    let digest = std::crypto::sha256::str(s);
+    println!("len={} sha256={}", len, digest);
+}

@@ -1,0 +1,6 @@
+[package]
+name = "csv"
+version = "1.0.0"
+description = "Reads and writes CSV (RFC 4180) as rows of fields or as maps by the header line"
+
+[dependencies]

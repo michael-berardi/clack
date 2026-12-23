@@ -4,9 +4,13 @@
 #define _DARWIN_C_SOURCE
 #endif
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700 /* realpath in glibc */
 #endif
 #include "clack.h"
+#include "linker.h"
+#include <ctype.h>
 #include <errno.h>
+#include <signal.h>
 #include <sys/stat.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -150,6 +154,61 @@ done:
 #endif
 }
 
+bool clack_cwd(char *out, size_t cap) {
+#ifdef _WIN32
+    DWORD n = GetCurrentDirectoryA((DWORD)cap, out);
+    return n && n < cap;
+#else
+    return getcwd(out, cap) != NULL;
+#endif
+}
+
+/* Several programs side by side, as many as there are processors, with what each prints and how it ends. */
+void clack_spawn_all(const char *const *const *args, int n, StrBuf *said, int *status, bool verbose) {
+#ifdef _WIN32
+    for (int i = 0; i < n; ++i) status[i] = clack_spawn(args[i], &said[i], 1, verbose);
+#else
+    if (n == 1) { status[0] = clack_spawn(args[0], &said[0], 1, verbose); return; }
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    int most = cpus < 1 ? 1 : cpus > 64 ? 64 : (int)cpus, begun = 0;
+    int *from = calloc((size_t)n, sizeof(*from));
+    pid_t *pids = calloc((size_t)n, sizeof(*pids));
+    if (!from || !pids) { fputs("clack: out of memory\n", stderr); exit(1); }
+    fflush(NULL);
+    for (int done = 0; done < n; ++done) {
+        for (; begun < n && begun < done + most; ++begun) {
+            const char *const *argv = args[begun];
+            int fd[2];
+            if (verbose) { for (int i = 0; argv[i]; ++i) fprintf(stderr, "%s%s", i ? " " : "+ ", argv[i]); fputc('\n', stderr); fflush(stderr); }
+            pids[begun] = -1;
+            if (pipe(fd)) continue;
+            fcntl(fd[0], F_SETFD, FD_CLOEXEC); fcntl(fd[1], F_SETFD, FD_CLOEXEC);
+            if (!(pids[begun] = fork())) {
+                if (dup2(fd[1], STDOUT_FILENO) < 0 || dup2(fd[1], STDERR_FILENO) < 0) _exit(127);
+                execvp(argv[0], (char *const *)argv);
+                _exit(errno == ENOENT ? 127 : 126);
+            }
+            close(fd[1]);
+            from[begun] = fd[0];
+        }
+        status[done] = 127;
+        if (pids[done] < 0) { if (from[done]) close(from[done]); continue; }
+        char buf[8192];
+        for (;;) {
+            ssize_t got = read(from[done], buf, sizeof(buf));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) break;
+            sb_push_len(&said[done], buf, (size_t)got);
+        }
+        close(from[done]);
+        int how;
+        while (waitpid(pids[done], &how, 0) < 0) if (errno != EINTR) { how = 127 << 8; break; }
+        status[done] = WIFEXITED(how) ? WEXITSTATUS(how) : 128 + WTERMSIG(how);
+    }
+    free(from); free(pids);
+#endif
+}
+
 bool clack_is_msvc(const char *cc) {
     const char *base = cc;
     for (const char *p = cc; *p; p++) if (*p == '/' || *p == '\\') base = p + 1;
@@ -172,6 +231,85 @@ bool clack_cc_version(const char *cc, char *out, size_t cap) {
     return ok;
 }
 
+#ifndef _WIN32
+static bool in_path(const char *name, char *out) {
+    for (const char *at = getenv("PATH"); at && *at; ) {
+        size_t len = strcspn(at, ":");
+        if (snprintf(out, PATH_CAP, "%.*s/%s", len ? (int)len : 1, len ? at : ".", name) < PATH_CAP && !access(out, X_OK) && clack_is_file(out)) return true;
+        at += len; at += *at == ':';
+    }
+    return false;
+}
+/* Says which file a tool is without starting it. */
+static bool file_identity(StrBuf *b, const char *path) {
+    struct stat st;
+    if (stat(path, &st)) return false;
+#ifdef __APPLE__
+    long ns = st.st_mtimespec.tv_nsec;
+#else
+    long ns = st.st_mtim.tv_nsec;
+#endif
+    sb_printf(b, " %s:%lld:%lld.%09ld:%lld", path, (long long)st.st_size, (long long)st.st_mtime, ns, (long long)st.st_ino);
+    return true;
+}
+
+/* Asking a compiler for its version takes as long as compiling a small program, and the file it is says the same. That holds
+ * for a compiler itself, not for a script or a wrapper that starts another: those are asked. On macOS `/usr/bin/clang` is such
+ * a wrapper, for the compiler of the selected developer folder. Its rules are few and known: with them `direct` and `sdk` get
+ * what it would start and use. */
+bool clack_cc_identity(const char *cc, char *out, size_t cap, char *direct, char *sdk) {
+    char path[PATH_CAP];
+    StrBuf b = {0};
+    if (direct) *direct = *sdk = 0;
+    if (strchr(cc, '/') ? !fit(path, sizeof(path), cc) : !in_path(cc, path)) return false;
+#ifdef __APPLE__
+    if (!strcmp(path, "/usr/bin/clang")) {
+        const char *dev = getenv("DEVELOPER_DIR"), *own = getenv("SDKROOT");
+        char link[PATH_CAP], kit[PATH_CAP], settings[PATH_CAP], real[PATH_CAP];
+        static const char *const inside[][2] = {
+            {"Toolchains/XcodeDefault.xctoolchain/usr/bin/clang", "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"},
+            {"usr/bin/clang", "SDKs/MacOSX.sdk"},
+        };
+        if (getenv("TOOLCHAINS")) return false;
+        if (!dev || !*dev) {
+            ssize_t n = readlink("/var/db/xcode_select_link", link, sizeof(link) - 1);
+            if (n <= 0) return false;
+            link[n] = 0; dev = link;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (!join(real, sizeof(real), dev, inside[i][0]) || !join(kit, sizeof(kit), dev, inside[i][1]) || !clack_is_file(real) || !clack_is_dir(kit)) continue;
+            sb_push_str(&b, "clang");
+            bool ok = join(settings, sizeof(settings), kit, "SDKSettings.json") && file_identity(&b, real) && file_identity(&b, settings) && fit(out, cap, b.data);
+            sb_free(&b);
+            if (ok && direct) ok = fit(direct, PATH_CAP, real) && fit(sdk, PATH_CAP, own && *own ? "" : kit);
+            return ok;
+        }
+        return false;
+    }
+#endif
+    char *resolved = realpath(path, NULL);
+    if (!resolved) return false;
+    const char *base = strrchr(resolved, '/');
+    bool clang = base && strstr(base, "clang"), ok = false;
+    FILE *f = clang || (base && strstr(base, "gcc")) ? fopen(resolved, "rb") : NULL;
+    if (f) {
+        unsigned char head[4] = {0};
+        ok = fread(head, 1, 4, f) == 4 && (!memcmp(head, "\177ELF", 4) || !memcmp(head, "\317\372\355\376", 4));
+        fclose(f);
+    }
+    sb_push_str(&b, clang ? "clang" : "gcc");
+    ok = ok && file_identity(&b, resolved) && fit(out, cap, b.data);
+    sb_free(&b); free(resolved);
+    return ok;
+}
+#else
+bool clack_cc_identity(const char *cc, char *out, size_t cap, char *direct, char *sdk) {
+    (void)cc; (void)out; (void)cap;
+    if (direct) *direct = *sdk = 0;
+    return false;
+}
+#endif
+
 /* Shared by the runtime build and the driver, so both use the same ABI. */
 int clack_cc_args(const char **args, const char *cc, const char *version,
                   const char *target, int opt, bool linking) {
@@ -187,6 +325,7 @@ int clack_cc_args(const char **args, const char *cc, const char *version,
             (strstr(version, "ARM64") && strstr(target, "x86_64"))) return -1;
     } else {
         args[n++] = "-std=c11";
+        if (strstr(target, "linux")) args[n++] = "-pipe";  /* GCC then runs its assembler alongside: 1.5 ms less */
         args[n++] = opt >= 2 ? "-O3" : opt ? "-O1" : "-O0";
         if (opt >= 2) {
             args[n++] = "-ffunction-sections";
@@ -296,6 +435,62 @@ bool clack_private_dir(const char *parent, char *out, size_t cap) {
     return false;
 }
 
+/* Whether this is a folder from above whose process has ended without taking it away: it was killed. */
+static bool left_behind(const char *name) {
+    char *end;
+    if (strncmp(name, ".clack-", 7) || !isdigit((unsigned char)name[7])) return false;
+    long pid = strtol(name + 7, &end, 10);
+    if (*end != '-' || !isdigit((unsigned char)end[1]) || pid <= 0) return false;
+    long long made = strtoll(end + 1, &end, 10);
+    if (*end != '-' || !isdigit((unsigned char)end[1]) || end[1 + strspn(end + 1, "0123456789")]) return false;
+    long long age = (long long)clack_now_ns() - made;
+#ifndef _WIN32
+    if (kill((pid_t)pid, 0) && errno == ESRCH) return true;
+#endif
+    return age > 86400000000000LL;  /* the number may belong to another process by now */
+}
+static void remove_all(const char *dir) {
+    char *path = malloc(PATH_CAP);
+    if (!path) return;
+#ifdef _WIN32
+    WIN32_FIND_DATAA entry;
+    HANDLE d = join(path, PATH_CAP, dir, "*") ? FindFirstFileA(path, &entry) : INVALID_HANDLE_VALUE;
+    if (d != INVALID_HANDLE_VALUE) {
+        do {
+            const char *name = entry.cFileName;
+            if (!strcmp(name, ".") || !strcmp(name, "..") || !join(path, PATH_CAP, dir, name)) continue;
+            if (plain_file(path, true)) remove_all(path); else { SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL); remove(path); }
+        } while (FindNextFileA(d, &entry));
+        FindClose(d);
+    }
+    _rmdir(dir);
+#else
+    DIR *d = opendir(dir);
+    for (struct dirent *e; d && (e = readdir(d)); ) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !join(path, PATH_CAP, dir, e->d_name)) continue;
+        if (plain_file(path, true)) remove_all(path); else unlink(path);
+    }
+    if (d) closedir(d);
+    rmdir(dir);
+#endif
+    free(path);
+}
+void clack_sweep_private(const char *parent) {
+    char path[PATH_CAP];
+#ifdef _WIN32
+    WIN32_FIND_DATAA entry;
+    HANDLE d = join(path, sizeof(path), parent, ".clack-*") ? FindFirstFileA(path, &entry) : INVALID_HANDLE_VALUE;
+    if (d == INVALID_HANDLE_VALUE) return;
+    do { if (left_behind(entry.cFileName) && join(path, sizeof(path), parent, entry.cFileName) && plain_file(path, true)) remove_all(path); } while (FindNextFileA(d, &entry));
+    FindClose(d);
+#else
+    DIR *d = opendir(parent);
+    for (struct dirent *e; d && (e = readdir(d)); )
+        if (left_behind(e->d_name) && join(path, sizeof(path), parent, e->d_name) && plain_file(path, true)) remove_all(path);
+    if (d) closedir(d);
+#endif
+}
+
 static bool clack_publish(const char *src, const char *dst) {
 #ifdef _WIN32
     return MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
@@ -329,6 +524,22 @@ static bool bin_path(const char *key, char *out, size_t cap, bool create) {
     return join(out, cap, root, name);
 }
 
+/* What a kept program was when it was kept, beside it: a disk that ran full or a copy cut short must not become a build. */
+static bool sum_path(const char *key, char *out, size_t cap) {
+    char root[PATH_CAP], name[80];
+    clack_cas_root(root, sizeof(root));
+    snprintf(name, sizeof(name), "sum-%s", key);
+    return is_hex64(key) && join(out, cap, root, name);
+}
+bool clack_cas_is_whole(const char *key, const char *sha) {
+    char path[PATH_CAP];
+    size_t len = 0;
+    char *kept = sum_path(key, path, sizeof(path)) ? clack_read_file_all(path, &len) : NULL;
+    bool ok = kept && len == 64 && !memcmp(kept, sha, 64);
+    free(kept);
+    return ok;
+}
+
 bool clack_cas_lookup_bin(const char *key, char *out_bin_path, size_t cap) {
     return bin_path(key, out_bin_path, cap, false) && plain_file(out_bin_path, false) &&
            clack_file_size_bytes(out_bin_path) > 0;
@@ -336,8 +547,9 @@ bool clack_cas_lookup_bin(const char *key, char *out_bin_path, size_t cap) {
 
 bool clack_cas_store_bin(const char *key, const char *src_bin_path,
                          char *out_bin_path, size_t cap) {
-    return bin_path(key, out_bin_path, cap, true) && clack_file_size_bytes(src_bin_path) > 0 &&
-           clack_install_artifact(src_bin_path, out_bin_path, true);
+    char sha[65], sum[PATH_CAP];
+    return bin_path(key, out_bin_path, cap, true) && clack_file_size_bytes(src_bin_path) > 0 && clack_sha256_file_hex(src_bin_path, sha) &&
+           clack_install_artifact(src_bin_path, out_bin_path, true) && sum_path(key, sum, sizeof(sum)) && clack_write_file_atomic(sum, sha, 64);
 }
 
 static bool runtime_at(const char *dir, char *src, char *hdr) {
@@ -366,6 +578,67 @@ static bool find_runtime(const char *rt_dir, char *src, char *hdr) {
     if (!home) home = getenv("USERPROFILE");
 #endif
     return home && join(dir, sizeof(dir), home, ".local/share/clack/runtime") && runtime_at(dir, src, hdr);
+}
+
+/* The runtime's source: the one beside the compiler, or the one inside it when there is none. */
+static char *runtime_source(const char *rt_dir, const char *leaf, size_t *len) {
+    char c[PATH_CAP], h[PATH_CAP], dir[PATH_CAP], path[PATH_CAP];
+    if (find_runtime(rt_dir, c, h)) {
+        clack_dirname(c, dir, sizeof(dir));
+        return join(path, sizeof(path), dir, leaf) ? clack_read_file_all(path, len) : NULL;
+    }
+    const uint8_t *in = clack_embedded(leaf, len);
+    char *copy = in ? malloc(*len + 1) : NULL;
+    if (copy) { memcpy(copy, in, *len); copy[*len] = 0; }
+    return copy;
+}
+/* The runtime beside the compiler is not part of the compiler's own hash. */
+void clack_runtime_key(StrBuf *out) {
+    for (int i = -2; i < CLACK_RT_MOD_COUNT; ++i) {
+        char leaf[64], sha[65] = "";
+        size_t len = 0;
+        snprintf(leaf, sizeof(leaf), "clack_%s.%c", i < 0 ? "rt" : clack_runtime_mod_name(i), i == -2 ? 'h' : 'c');
+        char *text = runtime_source(NULL, leaf, &len);
+        if (text) clack_sha256_hex_buf((const uint8_t *)text, len, sha);
+        free(text);
+        sb_printf(out, "%s:", sha);
+    }
+}
+static bool is_embedded(const char *leaf, const char *text, size_t len) {
+    size_t n;
+    const uint8_t *in = clack_embedded(leaf, &n);
+    return in && n == len && !memcmp(in, text, n);
+}
+/* The object inside the compiler for a source, when it was made from these very bytes and works on this machine. */
+static const uint8_t *prebuilt(const char *stem, const char *src, size_t slen, const char *hdr, size_t hlen, const char *target, size_t *len) {
+    char c[64], o[64];
+    snprintf(c, sizeof(c), "clack_%s.c", stem); snprintf(o, sizeof(o), "clack_%s.o", stem);
+    return !strcmp(target, clack_default_target()) && clack_embedded_fits() && is_embedded(c, src, slen) && is_embedded("clack_rt.h", hdr, hlen) ? clack_embedded(o, len) : NULL;
+}
+
+/* The core and the modules that a program needs, from inside the compiler. 0 when the runtime beside the compiler is not the
+ * one they were made from, or they are not for this target. */
+int clack_runtime_prebuilt(const char *c_text, const char *target, LinkInput out[CLACK_RT_MOD_COUNT + 1]) {
+    unsigned need = clack_runtime_mods_used(c_text), have = 0;
+    size_t hlen = 0;
+    char *hdr = runtime_source(NULL, "clack_rt.h", &hlen);
+    int n = 0;
+    bool ok = hdr != NULL;
+    for (int i = -1; ok && i < CLACK_RT_MOD_COUNT; ++i) {
+        if (i >= 0 && (!(need & 1u << i) || have & 1u << i)) continue;
+        const char *stem = i < 0 ? "rt" : clack_runtime_mod_name(i);
+        char leaf[64];
+        size_t slen = 0;
+        snprintf(leaf, sizeof(leaf), "clack_%s.c", stem);
+        char *src = runtime_source(NULL, leaf, &slen);
+        out[n] = (LinkInput){.name = stem, .runtime = true};
+        out[n].data = src ? prebuilt(stem, src, slen, hdr, hlen, target, &out[n].len) : NULL;
+        ok = out[n++].data != NULL;
+        if (ok && i >= 0) { have |= 1u << i; need |= clack_runtime_mods_used(src); if (need & ~have) i = -1; }
+        free(src);
+    }
+    free(hdr);
+    return ok ? n : 0;
 }
 
 /* OS locks are automatically released even if a compiler process is killed.
@@ -408,7 +681,7 @@ static void cas_unlock(Lock lock) {
 }
 
 #define RT_HEADER "clack_rt.h"
-#define RT_PCH RT_HEADER ".pch"
+#define RT_PCH RT_HEADER ".pch"  /* before 0.6 a cache could hold one */
 
 /* Optional runtime modules, in link order: a module may only depend on the
  * modules after it and on the core archive. */
@@ -472,6 +745,8 @@ static bool compile_runtime(const char *root, const char *dest, const char *cc,
     }
     if (!clack_write_file_atomic(c, src, slen) || !clack_write_file_atomic(h, hdr, hlen)) goto cleanup;
     bool msvc = clack_is_msvc(cc);
+    size_t olen = 0;
+    const uint8_t *made = prebuilt(stem, src, slen, hdr, hlen, target, &olen);
     if (msvc) {
         snprintf(objarg, sizeof(objarg), "/Fo%s", obj);
         args[n++] = "/c";
@@ -487,7 +762,13 @@ static bool compile_runtime(const char *root, const char *dest, const char *cc,
     }
     args[n++] = c;
     args[n] = NULL;
-    if (clack_spawn(args, NULL, false, false)) goto cleanup;
+    size_t llen = 0;
+    const uint8_t *archive = made ? clack_embedded(leaf[2], &llen) : NULL;
+    if (archive) {
+        ok = (core || clack_write_file_atomic(obj, (const char *)made, olen)) && clack_write_file_atomic(lib, (const char *)archive, llen);
+        goto cleanup;
+    }
+    if (made ? !clack_write_file_atomic(obj, (const char *)made, olen) : clack_spawn(args, NULL, false, false) != 0) goto cleanup;
     const char *ar = getenv("AR");
     n = 0;
     args[n++] = ar && *ar ? ar : (msvc ? "lib" : "ar");
@@ -519,13 +800,13 @@ static bool publish_runtime(const char *root, const char *name, const char *stem
                             const char *version, const char *target, int opt,
                             const char *src, size_t slen, const char *hdr, size_t hlen,
                             const char *hdr_sha, char *out_lib_path, size_t out_cap) {
-    char dest[PATH_CAP], h[PATH_CAP], obj[PATH_CAP], pch[PATH_CAP], leaf[2][64];
+    char dest[PATH_CAP], h[PATH_CAP], obj[PATH_CAP], leaf[2][64];
     bool core = !strcmp(stem, "rt"), ok = false;
     snprintf(leaf[0], sizeof(leaf[0]), "libclack_%s.a", stem);
     snprintf(leaf[1], sizeof(leaf[1]), "clack_%s.o", stem);
     if (!join(dest, sizeof(dest), root, name) || !join(out_lib_path, out_cap, dest, leaf[0]) ||
         !join(h, sizeof(h), dest, RT_HEADER) || !join(obj, sizeof(obj), dest, leaf[1]) ||
-        !join(pch, sizeof(pch), dest, RT_PCH) || !clack_mkdir_p(root)) return false;
+        !clack_mkdir_p(root)) return false;
     Lock lock;
     if (!cas_lock(root, &lock)) return false;
     if (plain_file(dest, true)) {
@@ -536,7 +817,6 @@ static bool publish_runtime(const char *root, const char *name, const char *stem
         if (!ok) {
             /* Recover an interrupted GC without removing unrelated files. */
             if (plain_file(h, false)) remove(h);
-            if (plain_file(pch, false)) remove(pch);
             if (plain_file(obj, false)) remove(obj);
             if (plain_file(out_lib_path, false)) remove(out_lib_path);
             rmdir(dest);
@@ -583,32 +863,25 @@ static void runtime_key(StrBuf *b, const char *tag, int opt, const char *src, si
     sb_free(b);
 }
 
-/* out_cc_ver is in/out: a non-empty value is the caller's already probed
- * `cc --version` text for this same cc and is reused instead of re-spawning. */
+/* cc_ver is in/out: what tells this compiler from another, asked of it when it is empty. */
 bool clack_runtime_at_root(const char *root, const char *rt_dir, const char *cc,
                            const char *target, int opt_level, char *out_lib_path,
-                           size_t out_cap, char *out_cc_ver, size_t cc_ver_cap) {
-    char c[PATH_CAP], h[PATH_CAP], key[65], sha[65], name[72];
-    if (!*root || !find_runtime(rt_dir, c, h)) {
+                           size_t out_cap, char *cc_ver, size_t cc_ver_cap) {
+    char key[65], sha[65], name[72];
+    size_t slen = 0, hlen = 0;
+    char *src = *root ? runtime_source(rt_dir, "clack_rt.c", &slen) : NULL, *hdr = *root ? runtime_source(rt_dir, RT_HEADER, &hlen) : NULL;
+    if (!src || !hdr) {
+        free(src); free(hdr);
         fprintf(stderr, "clack: missing cache root or runtime/clack_rt.{c,h}; check CLACK_CACHE_DIR and CLACK_ROOT_DIR\n");
         return false;
     }
-    char version[4096];
-    if (out_cc_ver && cc_ver_cap && *out_cc_ver) {
-        if (!fit(version, sizeof(version), out_cc_ver)) return false;
-    } else {
-        if (!clack_cc_version(cc, version, sizeof(version))) return false;
-        if (out_cc_ver && cc_ver_cap) snprintf(out_cc_ver, cc_ver_cap, "%s", version);
-    }
-    size_t slen = 0, hlen = 0;
-    char *src = clack_read_file_all(c, &slen), *hdr = clack_read_file_all(h, &hlen);
     bool ok = false;
-    if (src && hdr) {
+    if (*cc_ver || clack_cc_version(cc, cc_ver, cc_ver_cap)) {
         StrBuf b;
         sb_init(&b);
-        runtime_key(&b, "clack-rt-v3", opt_level, src, slen, hdr, hlen, target, cc, version, sha, key);
+        runtime_key(&b, "clack-rt-v4", opt_level, src, slen, hdr, hlen, target, cc, cc_ver, sha, key);
         snprintf(name, sizeof(name), "rt-%s", key);
-        ok = publish_runtime(root, name, "rt", cc, version, target, opt_level, src, slen, hdr, hlen,
+        ok = publish_runtime(root, name, "rt", cc, cc_ver, target, opt_level, src, slen, hdr, hlen,
                              sha, out_lib_path, out_cap);
     }
     free(src);
@@ -629,27 +902,22 @@ bool clack_cas_ensure_runtime(const char *rt_dir, const char *cc, const char *ta
 bool clack_runtime_mod_at_root(const char *root, const char *core_lib_path, int mod_index,
                                const char *cc, const char *cc_ver, const char *target, int opt_level,
                                char *out_lib_path, size_t out_cap, unsigned *out_deps) {
-    char c[PATH_CAP], h[PATH_CAP], dir[PATH_CAP], key[65], sha[65], leaf[64], stem[32], name[112];
+    char h[PATH_CAP], dir[PATH_CAP], key[65], sha[65], leaf[64], stem[32], name[112];
     const char *mod = clack_runtime_mod_name(mod_index);
     if (out_deps) *out_deps = 0;
-    if (!mod || !*root || !core_lib_path || !cc_ver || !*cc_ver || !find_runtime(NULL, c, h)) return false;
-    clack_dirname(c, dir, sizeof(dir));
+    if (!mod || !*root || !core_lib_path || !cc_ver || !*cc_ver) return false;
     snprintf(leaf, sizeof(leaf), "clack_%s.c", mod);
-    if (!join(c, sizeof(c), dir, leaf)) return false;
     clack_dirname(core_lib_path, dir, sizeof(dir));
     if (!join(h, sizeof(h), dir, RT_HEADER)) return false;
-    if (!clack_file_exists(c)) {
-        fprintf(stderr, "clack: missing runtime module source %s (required by std::%s)\n", c, mod);
-        return false;
-    }
     size_t slen = 0, hlen = 0;
-    char *src = clack_read_file_all(c, &slen), *hdr = clack_read_file_all(h, &hlen);
+    char *src = runtime_source(NULL, leaf, &slen), *hdr = clack_read_file_all(h, &hlen);
+    if (!src) fprintf(stderr, "clack: missing runtime module source %s (required by std::%s)\n", leaf, mod);
     bool ok = false;
     if (src && hdr) {
         StrBuf b;
         sb_init(&b);
         key_field(&b, mod);
-        runtime_key(&b, "clack-rtmod-v2", opt_level, src, slen, hdr, hlen, target, cc, cc_ver, sha, key);
+        runtime_key(&b, "clack-rtmod-v3", opt_level, src, slen, hdr, hlen, target, cc, cc_ver, sha, key);
         snprintf(name, sizeof(name), "rt-%s-%s", mod, key);
         snprintf(stem, sizeof(stem), "%s", mod);
         ok = publish_runtime(root, name, stem, cc, cc_ver, target, opt_level, src, slen, hdr, hlen,
@@ -670,68 +938,15 @@ bool clack_cas_ensure_runtime_mod(const char *core_lib_path, int mod_index, cons
                                      out_lib_path, out_cap, out_deps);
 }
 
-/* A precompiled form of the published core header, so an edit rebuild does
- * not re-parse libc for every program. It is a pure accelerator: clang itself
- * rejects a PCH whose inputs (including system headers) or options changed,
- * and the driver then compiles without it. The PCH has to be produced from
- * the header's final path, so it is added beside the archive after publish;
- * an empty file records that this toolchain cannot use one. */
-bool clack_runtime_pch(const char *core_lib_path, const char *cc, const char *cc_ver,
-                       const char *target, int opt_level, char *out_pch_path, size_t out_cap) {
-    char dir[PATH_CAP], root[PATH_CAP], h[PATH_CAP], tmp[PATH_CAP], out[PATH_CAP];
-    const char *args[24];
-    if (!core_lib_path || !cc_ver || clack_is_msvc(cc) || !strstr(cc_ver, "clang")) return false;
-    clack_dirname(core_lib_path, dir, sizeof(dir));
-    clack_dirname(dir, root, sizeof(root));
-    if (!join(out_pch_path, out_cap, dir, RT_PCH) || !join(h, sizeof(h), dir, RT_HEADER)) return false;
-    if (plain_file(out_pch_path, false)) return clack_file_size_bytes(out_pch_path) > 0;
-    int n = clack_cc_args(args, cc, cc_ver, target, opt_level, false);
-    Lock lock;
-    if (n < 0 || !cas_lock(root, &lock)) return false;
-    bool ok = plain_file(out_pch_path, false);
-    if (!ok && plain_file(h, false) && clack_private_dir(root, tmp, sizeof(tmp))) {
-        if (join(out, sizeof(out), tmp, RT_PCH)) {
-            StrBuf text;
-            sb_init(&text);
-            args[n++] = "-x";
-            args[n++] = "c-header";
-            args[n++] = h;
-            args[n++] = "-o";
-            args[n++] = out;
-            args[n] = NULL;
-            if (clack_spawn(args, &text, true, false) || clack_file_size_bytes(out) <= 0) {
-                remove(out);
-                clack_write_file_atomic(out, "", 0);
-            }
-            sb_free(&text);
-            ok = plain_file(dir, true) && clack_publish(out, out_pch_path);
-            if (!ok) remove(out);
-        }
-        rmdir(tmp);
-    }
-    cas_unlock(lock);
-    return ok && clack_file_size_bytes(out_pch_path) > 0;
-}
-
-/* Called when a compile failed with the PCH but succeeded without it. */
-void clack_runtime_pch_disable(const char *pch_path) {
-    char dir[PATH_CAP], root[PATH_CAP], tmp[PATH_CAP], out[PATH_CAP];
-    clack_dirname(pch_path, dir, sizeof(dir));
-    clack_dirname(dir, root, sizeof(root));
-    Lock lock;
-    if (!cas_lock(root, &lock)) return;
-    if (plain_file(dir, true) && clack_private_dir(root, tmp, sizeof(tmp))) {
-        if (join(out, sizeof(out), tmp, RT_PCH) && clack_write_file_atomic(out, "", 0) &&
-            !clack_publish(out, pch_path)) remove(out);
-        rmdir(tmp);
-    }
-    cas_unlock(lock);
-}
-
 /* CLACK_CACHE_DIR can point at a directory containing unrelated files. Walk
  * subdirectories without following links, but remove only Clack artifacts. */
-static void walk_dir(CasStats *stats, const char *dir, bool runs, bool gc);
+typedef enum { ENTRIES, RUNS, PACKAGES, ALL_OURS } Folder;
+static void walk_dir(CasStats *stats, const char *dir, Folder in, bool gc);
 
+/* What the last answers of a registry were, and the files of a package for the C compiler: all in it is Clack's. */
+static bool ours(const char *name) {
+    return (!strncmp(name, "registry-", 9) && strspn(name + 9, "0123456789abcdef") == 16 && !name[25]) || (!strncmp(name, "files-", 6) && is_hex64(name + 6));
+}
 static bool run_artifact(const char *name) {
     if (strncmp(name, "clack_run_", 10)) return false;
     const char *id = name + 10;
@@ -745,15 +960,17 @@ static bool run_artifact(const char *name) {
     return n && (!id[n] || !strcmp(id + n, ".exe"));
 }
 
-static void visit_entry(CasStats *stats, char *path, const char *name, bool runs, bool gc) {
+static void visit_entry(CasStats *stats, char *path, const char *name, Folder in, bool gc) {
     int64_t size;
+    if (gc && left_behind(name) && plain_file(path, true)) { remove_all(path); return; }
     if (plain_file(path, true)) {
         const char *stem = runtime_dir_stem(name);
         bool runtime = stem != NULL;
         bool run_dir = !strcmp(name, "runs");
-        walk_dir(stats, path, runs || run_dir, gc);
+        Folder is = in == ALL_OURS || (in == PACKAGES && ours(name)) ? ALL_OURS : run_dir || in == RUNS ? RUNS : in == ENTRIES && !strcmp(name, "packages") ? PACKAGES : ENTRIES;
+        walk_dir(stats, path, is, gc);
         if (!runtime) {
-            if (gc && run_dir) rmdir(path);
+            if (gc && (is == ALL_OURS || is == PACKAGES || run_dir)) rmdir(path);
             return;
         }
         char archive[64], object[64];
@@ -774,8 +991,9 @@ static void visit_entry(CasStats *stats, char *path, const char *name, bool runs
         }
         if (gc && rmdir(path)) return;
     } else {
-        bool keyed = (!strncmp(name, "bin-", 4) || !strncmp(name, "sym-", 4)) && is_hex64(name + 4);
-        if ((!keyed && !(runs && run_artifact(name))) || !plain_file(path, false)) return;
+        bool keyed = (!strncmp(name, "bin-", 4) || !strncmp(name, "sym-", 4) || !strncmp(name, "src-", 4) || !strncmp(name, "sum-", 4)) && is_hex64(name + 4);
+        keyed |= in == ALL_OURS || (in == PACKAGES && is_hex64(name));
+        if ((!keyed && !(in == RUNS && run_artifact(name))) || !plain_file(path, false)) return;
         size = clack_file_size_bytes(path);
         if (gc && remove(path)) return;
     }
@@ -783,7 +1001,7 @@ static void visit_entry(CasStats *stats, char *path, const char *name, bool runs
     if (size > 0) stats->total_bytes += size;
 }
 
-static void walk_dir(CasStats *stats, const char *dir, bool runs, bool gc) {
+static void walk_dir(CasStats *stats, const char *dir, Folder in, bool gc) {
     char *path = malloc(PATH_CAP);
     if (!path) return;
 #ifdef _WIN32
@@ -794,7 +1012,7 @@ static void walk_dir(CasStats *stats, const char *dir, bool runs, bool gc) {
             do {
                 const char *name = entry.cFileName;
                 if (strcmp(name, ".") && strcmp(name, "..") && join(path, PATH_CAP, dir, name))
-                    visit_entry(stats, path, name, runs, gc);
+                    visit_entry(stats, path, name, in, gc);
             } while (FindNextFileA(d, &entry));
             FindClose(d);
         }
@@ -806,7 +1024,7 @@ static void walk_dir(CasStats *stats, const char *dir, bool runs, bool gc) {
         while ((ent = readdir(d)) != NULL) {
             const char *name = ent->d_name;
             if (strcmp(name, ".") && strcmp(name, "..") && join(path, PATH_CAP, dir, name))
-                visit_entry(stats, path, name, runs, gc);
+                visit_entry(stats, path, name, in, gc);
         }
         closedir(d);
     }
@@ -820,7 +1038,7 @@ static CasStats walk_cache(bool gc) {
     if (!*stats.root_dir || !clack_is_dir(stats.root_dir)) return stats;
     Lock lock;
     if (gc && !cas_lock(stats.root_dir, &lock)) { stats.entry_count = -1; return stats; }
-    walk_dir(&stats, stats.root_dir, false, gc);
+    walk_dir(&stats, stats.root_dir, ENTRIES, gc);
     if (gc) cas_unlock(lock);
     return stats;
 }

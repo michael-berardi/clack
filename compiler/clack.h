@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CLACK_VERSION "0.5.3"
+#define CLACK_VERSION "0.6.0"
 #define CLACK_SCHEMA_VERSION "1.0.0"
 
 /* ---- Arena Allocator ---- */
@@ -80,17 +80,26 @@ typedef struct SourceFile {
     size_t len;
     char sha256[65];
     bool is_rust_dialect;
+    bool in_memory;          /* out of a package: there is no file of its own */
 } SourceFile;
 
 typedef struct SourceSet {
     SourceFile *files;
     int count;
     int cap;
+    char **missing;          /* what was looked for and is not there, and would have been taken */
+    int missing_count, missing_cap;
+    struct Beside { char *path; char *data; size_t len; } *beside;  /* the other files of the packages, for include_str! */
+    int beside_count, beside_cap;
 } SourceSet;
 
 void sourceset_init(SourceSet *ss);
 int sourceset_load(SourceSet *ss, const char *path);
+void sourceset_missing(SourceSet *ss, const char *path);
 int sourceset_add_memory(SourceSet *ss, const char *path, const char *data, size_t len);
+void sourceset_add_beside(SourceSet *ss, const char *path, const char *data, size_t len);
+/* A file of a package by its path: a source or another one. NULL if the package has none. */
+const char *sourceset_find(const SourceSet *ss, const char *path, size_t *len);
 void sourceset_free(SourceSet *ss);
 
 typedef struct Span {
@@ -324,6 +333,7 @@ struct Expr {
     char *str_val;
     size_t str_len;
     char *num_suffix;
+    bool of_range;        /* `x[a..b]`, which is written as x.slice(a, b): a new value, not the place */
     char **path_segs;
     int path_len;
     bool names_item;        /* the type checker found the function or constant this names: never a local of that name */
@@ -334,6 +344,8 @@ struct Expr {
     bool is_mut_ref;
     bool looked_at;  /* a shared `&` is expected here, and the type checker does not know what it is given */
     bool range_inclusive;
+    bool packed;    /* code generation: the strings of this list are kept in one block with it */
+    bool reversed;  /* `(a..b).rev()`: what a loop goes through from the end */
     /* Cast */
     TypeExpr *cast_type;
     /* Call / Method / Macro */
@@ -431,6 +443,7 @@ struct Item {
     char *name;             /* unique among functions and constants once sema has collected them */
     char *source_name;      /* the name as written */
     char *module;           /* the path of the module it is in; NULL for the root */
+    int package;            /* the package it is in; 0 for the project itself */
     char *c_name;           /* functions: the C symbol of a #[no_mangle] one */
     bool is_method;
     char **generics;
@@ -483,6 +496,8 @@ struct Item {
 };
 
 typedef struct ModuleAst {
+    TypeExpr **arrays;      /* `[T; N]` with a name for its length */
+    int array_count;
     int file_id;
     char *name;
     Attr *inner_attrs;
@@ -491,6 +506,11 @@ typedef struct ModuleAst {
     int item_count;
     TypeExpr **types;  /* every type that is written as a name, wherever it stands */
     int type_count;
+    Expr **paths;      /* every expression that may name a type: `T::f`, `T { .. }` */
+    int path_count;
+    Pattern **pats;    /* every pattern that may name one */
+    int pat_count;
+    char *path;        /* where it is mounted; NULL for the root */
     bool rust_dialect;
     bool strict_linear;
     bool default_total;
@@ -502,6 +522,9 @@ ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
                        const char *mod_name, DiagList *diags);
 
 /* ---- Sema / Program Symbol Table ---- */
+/* The places in a list that have a name, in the order of the list: for (int i=clack_named(&x,name);i>=0;i=x.next[i]) */
+typedef struct NameIndex { const char **names; int *slots, *next, *tails; int cap; } NameIndex;
+int clack_named(const NameIndex *x, const char *name);
 typedef struct SemaProgram {
     ModuleAst **modules;
     int module_count;
@@ -521,10 +544,15 @@ typedef struct SemaProgram {
     int impl_count;
     int unsafe_block_count;
     bool has_rust_dialect;
+    /* By name, once the checker is done. `fns` as in all_fns, `types` as in all_structs and then all_enums, `methods` as in `method` below,
+     * `externs` as in all_extern_fns. `variants` only says whether there is one. */
+    NameIndex fns, types, methods, externs, variants;
+    struct Method { Item *impl, *fn; } *method;
 } SemaProgram;
 
+struct PackageSet;      /* package.h */
 bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
-                      const char *base_dir, SemaProgram *out_prog, DiagList *diags);
+                      const char *base_dir, const struct PackageSet *packages, SemaProgram *out_prog, DiagList *diags);
 
 /* ---- Authoritative Typed MIR + Path-Sensitive Borrow & Linearity Checker ---- */
 typedef enum MirOp {
@@ -630,11 +658,11 @@ typedef struct MirFunc {
 typedef struct MirProgram {
     MirFunc *funcs;
     int func_count;
-    char mir_sha256[65];
 } MirProgram;
 
 /* Library methods that change what they are called on. */
 bool clack_mutates_receiver(const char *method);
+void clack_mir_sha256(const MirProgram *mir, char out[65]);
 bool clack_build_and_check_mir(Arena *arena, const SemaProgram *sema,
                                MirProgram *out_mir, DiagList *diags);
 
@@ -685,6 +713,7 @@ typedef struct CodegenOpts {
     bool staticlib_mode;
     const char *header_out_path;
     const char *source_root;  /* a release build names sources from here on, not by where they are on this machine */
+    struct CUnits { StrBuf *v; int n; } *units;  /* a long program also in parts that are compiled side by side; none for a short one */
 } CodegenOpts;
 
 /* Whether a path (`std::json::parse`) names a function of the standard library. */
@@ -727,6 +756,7 @@ bool clack_cas_ensure_runtime_mod(const char *core_lib_path, int mod_index, cons
                                   const char *cc_ver, const char *target, int opt_level,
                                   char *out_lib_path, size_t out_cap, unsigned *out_deps);
 bool clack_cas_lookup_bin(const char *key, char *out_bin_path, size_t cap);
+bool clack_cas_is_whole(const char *key, const char *sha);  /* whether that is the hash the program was kept with */
 bool clack_cas_store_bin(const char *key, const char *src_bin_path,
                          char *out_bin_path, size_t cap);
 CasStats clack_cas_stats(void);
@@ -750,6 +780,7 @@ typedef struct BuildRequest {
     bool no_cache;
     bool strip_binary;
     bool verbose;
+    bool locked, offline;        /* packages: keep clack.lock as it is; ask no network */
     int run_argc;
     char **run_argv;
 } BuildRequest;

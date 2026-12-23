@@ -8,24 +8,38 @@ CC="${CC:-cc}"
 CFLAGS="${CFLAGS:--O2 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -pthread}"
 LDFLAGS="${LDFLAGS:--lm -pthread}"
 
-SRCS=(
-  "$ROOT/compiler/common.c"
-  "$ROOT/compiler/diag.c"
-  "$ROOT/compiler/lexer.c"
-  "$ROOT/compiler/parser.c"
-  "$ROOT/compiler/sema.c"
-  "$ROOT/compiler/mir.c"
-  "$ROOT/compiler/verify.c"
-  "$ROOT/compiler/codegen_c.c"
-  "$ROOT/compiler/cas.c"
-  "$ROOT/compiler/driver.c"
-  "$ROOT/compiler/main.c"
-)
+SRCS=(common diag lexer parser sema mir verify codegen_c cas driver macho elf embed package fetch main)
+RUNTIME=(rt http net thread ml)
 
 echo "[clack] building stage-0 compiler with $CC..."
 t0=$(python3 -c 'import time; print(int(time.time()*1000))' 2>/dev/null || echo 0)
-"$CC" $CFLAGS -DCLACK_ROOT_DIR="\"$ROOT\"" -I"$ROOT/compiler" -I"$ROOT/runtime" \
-  "${SRCS[@]}" -o "$ROOT/build/clack" $LDFLAGS
+OBJ="$ROOT/build/obj"
+rm -rf "$OBJ"; mkdir -p "$OBJ/runtime"
+trap 'rm -rf "$OBJ"' EXIT
+
+# Waits for what runs at the same time, and fails if one of them did.
+pids=()
+finish() { local bad=0 p; for p in "${pids[@]}"; do wait "$p" || bad=1; done; pids=(); return $bad; }
+
+# The runtime, ready to link: the compiler carries it, so that a first build does not have to compile it.
+RTFLAGS=(-std=c11 -O3 -ffunction-sections -fdata-sections -fPIC "-ffile-prefix-map=$ROOT/runtime=runtime")
+[ "$(uname -s)" = Darwin ] && RTFLAGS+=(-mmacosx-version-min=11.0)
+# Without this the runtime needs a helper of the C compiler's own library, which the built-in linker does not have.
+RTCORE=()
+if [ "$(uname -sm)" = "Linux aarch64" ] && "$CC" -mno-outline-atomics -x c -c /dev/null -o "$OBJ/none.o" 2>/dev/null; then RTCORE=(-mno-outline-atomics); fi
+rm -f "$OBJ/none.o"
+cp "$ROOT"/runtime/clack_* "$OBJ/runtime/"
+for r in "${RUNTIME[@]}"; do
+  "$CC" "${RTFLAGS[@]}" ${RTCORE[@]+"${RTCORE[@]}"} -pthread -c "$ROOT/runtime/clack_$r.c" -o "$OBJ/runtime/clack_$r.o" & pids+=($!)
+done
+for s in "${SRCS[@]}"; do
+  [ "$s" = embed ] && continue
+  "$CC" $CFLAGS -DCLACK_ROOT_DIR="\"$ROOT\"" -I"$ROOT/compiler" -I"$ROOT/runtime" -c "$ROOT/compiler/$s.c" -o "$OBJ/$s.o" & pids+=($!)
+done
+finish
+[ "$(uname -s)" = Darwin ] || for r in "${RUNTIME[@]}"; do "${AR:-ar}" rcs "$OBJ/runtime/libclack_$r.a" "$OBJ/runtime/clack_$r.o"; done
+"$CC" $CFLAGS -DCLACK_EMBED="\"$OBJ/runtime\"" -I"$ROOT/compiler" -c "$ROOT/compiler/embed.c" -o "$OBJ/embed.o"
+"$CC" $CFLAGS "$OBJ"/*.o -o "$ROOT/build/clack" $LDFLAGS
 t1=$(python3 -c 'import time; print(int(time.time()*1000))' 2>/dev/null || echo 0)
 if [ "$t0" != "0" ] && [ "$t1" != "0" ]; then
   echo "[clack] built $ROOT/build/clack in $((t1 - t0)) ms ($(wc -c < "$ROOT/build/clack" | tr -d ' ') bytes)"

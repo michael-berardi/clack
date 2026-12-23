@@ -1,5 +1,6 @@
 /* Clack Stage 0 command line. */
 #include "clack.h"
+#include "package.h"
 
 static void help(FILE *out) {
     fputs("Clack " CLACK_VERSION " — verified systems programming\n"
@@ -13,6 +14,11 @@ static void help(FILE *out) {
           "  doctor            Inspect the native toolchain and cache\n"
           "  cache [stats|gc]  Inspect or clear cached artifacts\n"
           "  migrate           Import a Rust or Rattle file or Cargo project\n\n"
+          "Packages (clack add --help says more):\n"
+          "  add <name>...     Use a package; also remove, update, install\n"
+          "  tree | outdated   Show what the project uses, and what is newer\n"
+          "  search <words>    Look for a package\n"
+          "  vendor | publish  Keep copies in the project; put a package in a registry\n\n"
           "Paths default to the current project. Build options:\n"
           "  -o PATH                  Output artifact\n"
           "  --release                Enable optimization\n"
@@ -22,12 +28,32 @@ static void help(FILE *out) {
           "  --emit-evidence [PATH]   Write evidence (default .clack-evidence.json)\n"
           "  --emit-antt DIR          Export proof obligations\n"
           "  --emit-header PATH       Emit a C header\n"
+          "  --locked | --offline     Keep clack.lock as it is; use no network\n"
           "  --no-cache               Bypass shared cache reads and writes\n"
           "  --strip                  Strip local/debug symbols from output binary\n"
           "  --json                   Machine-readable diagnostics or status\n"
           "  -v, --verbose            Show compiler commands and cache hits\n"
           "  -V, --version            Print version\n"
           "  -h, --help               Print this help\n", out);
+}
+
+static void package_help(void) {
+    puts("Packages are named under [dependencies] in clack.toml; clack.lock holds the exact versions.\n\n"
+         "  clack add args              The newest version\n"
+         "  clack add args@1.4          1.4.0 or newer, below 2.0.0\n"
+         "  clack add x --path ../x     A folder; --git URL [--rev REV] for a repository\n"
+         "  clack remove args\n"
+         "  clack update [args]         Newer versions that clack.toml allows\n"
+         "  clack install               Fetch what clack.lock says (build, run and test do so too)\n"
+         "  clack tree                  What needs what\n"
+         "  clack outdated              What has a newer version\n"
+         "  clack search json parser    Names and descriptions with these words\n"
+         "  clack vendor                Copy every package into vendor/, for builds without a network\n"
+         "  clack publish --to FOLDER   Add this package to a registry, which is a folder of plain files\n"
+         "    --dry-run                 Only show what would be in it\n"
+         "    --withdraw args@1.4.0     Give this version to nobody new\n\n"
+         "Options: --locked (fail if clack.lock would change), --offline, --project FOLDER\n"
+         "Environment: CLACK_REGISTRY (address or folder), CLACK_REGISTRY_TOKEN");
 }
 
 static bool eq(const char *a, const char *b) { return !strcmp(a, b); }
@@ -68,7 +94,13 @@ int main(int argc, char **argv) {
             break;
         }
         if (*a != '-') {
-            if (!cmd) cmd = a;
+            if (!cmd) {
+                cmd = a;
+                if (clack_is_package_command(cmd)) {
+                    for (int k = i + 1; k < argc; ++k) if (eq(argv[k], "--help") || eq(argv[k], "-h")) { package_help(); return 0; }
+                    return clack_cmd_package(cmd, argc - i - 1, argv + i + 1);
+                }
+            }
             else if (!path) path = a;
             else return usage_error("unexpected argument (use -- before program arguments)", a);
             continue;
@@ -79,6 +111,8 @@ int main(int argc, char **argv) {
         if (eq(a, "--emit-evidence") && (i + 1 == argc || argv[i + 1][0] == '-'))
             req.evidence_path = ".clack-evidence.json";
         else if (eq(a, "--release")) req.release = true;
+        else if (eq(a, "--locked")) req.locked = true;
+        else if (eq(a, "--offline")) req.offline = true;
         else if (eq(a, "--strict")) req.verify_strict = true;
         else if (eq(a, "--no-cache")) req.no_cache = true;
         else if (eq(a, "--strip")) req.strip_binary = true;

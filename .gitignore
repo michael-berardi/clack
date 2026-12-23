@@ -18,3 +18,6 @@ bench/tmp/
 tests/tmp/
 .clack-out/
 __pycache__/
+bench/suite/build/
+bench/packages/work/
+bench/packages/tools/

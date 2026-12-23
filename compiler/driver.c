@@ -4,6 +4,8 @@
 #define _XOPEN_SOURCE 700 /* realpath in glibc */
 #endif
 #include "clack.h"
+#include "linker.h"
+#include "package.h"
 #include <ctype.h>
 #include <errno.h>
 #include <sys/stat.h>
@@ -27,16 +29,20 @@
 bool clack_executable_path(char *, size_t);
 enum { SPAWN_ERRORS, SPAWN_MERGE_ERRORS, SPAWN_DROP_ERRORS };
 int clack_spawn(const char *const *, StrBuf *, int, bool);
+bool clack_cwd(char *, size_t);
+void clack_spawn_all(const char *const *const *, int, StrBuf *, int *, bool);
 bool clack_cc_version(const char *, char *, size_t);
 void clack_cc_env_key(StrBuf *);
 bool clack_is_msvc(const char *);
 int clack_cc_args(const char **, const char *, const char *, const char *, int, bool);
 bool clack_private_dir(const char *, char *, size_t);
+void clack_sweep_private(const char *);
 bool clack_install_artifact(const char *, const char *, bool);
 bool clack_runtime_at_root(const char *, const char *, const char *, const char *, int,
                            char *, size_t, char *, size_t);
-bool clack_runtime_pch(const char *, const char *, const char *, const char *, int, char *, size_t);
-void clack_runtime_pch_disable(const char *);
+bool clack_cc_identity(const char *, char *, size_t, char *, char *);
+int clack_runtime_prebuilt(const char *, const char *, LinkInput *);
+void clack_runtime_key(StrBuf *);
 bool clack_runtime_mod_at_root(const char *, const char *, int, const char *, const char *,
                                const char *, int, char *, size_t, unsigned *);
 
@@ -119,45 +125,15 @@ static void add(Arena *a, Strings *list, const char *s) {
 typedef struct Project {
     const char *root, *name, *entry, *crate;
     Strings flags, libs, sources, frameworks, packages, pkg_cflags, pkg_libs, pkg_versions;
+    const char *manifest;
+    PackageSet uses;             /* the packages it is built with; the first is the project itself */
+    int own_sources;             /* the C sources after these are of packages, with the options of theirs, and the folder they may not leave: */
+    const char **inside;
+    const Strings **options;
 } Project;
 
 /* The manifest subset consists of plain strings and arrays of strings. Keep
  * flags as individual arguments; comments and commas within quotes are data. */
-static const char *skip_space(const char *s, bool lines) {
-    for (;;) {
-        while (*s == ' ' || *s == '\t' || *s == '\r' || (lines && *s == '\n')) ++s;
-        if (*s != '#') return s;
-        s += strcspn(s, "\n");
-    }
-}
-
-static const char *toml_string(Arena *a, const char **cursor) {
-    const char *start = *cursor, *s = start;
-    char quote = *s;
-    if (quote != '\'' && quote != '"') return NULL;
-    ++s;
-    while (*s && *s != quote && *s != '\n') {
-        if (*s == '\\' && quote == '"' && s[1]) ++s;
-        ++s;
-    }
-    if (*s != quote) return NULL;
-    *cursor = s + 1;
-    char *value = arena_alloc(a, (size_t)(s - start)), *v = value;
-    for (const char *p = start + 1; p < s; ++p) {
-        if (*p == '\\' && quote == '"') {
-            switch (*++p) {
-                case 'n': *v++ = '\n'; break;
-                case 't': *v++ = '\t'; break;
-                case 'r': *v++ = '\r'; break;
-                case '\\': case '"': *v++ = *p; break;
-                default: return NULL;
-            }
-        } else *v++ = *p;
-    }
-    *v = 0;
-    return value;
-}
-
 static bool parse_manifest(Arena *a, Project *p, const char *text, const char *target) {
     bool mac = strstr(target, "darwin") != NULL;
     bool linux_target = strstr(target, "linux") != NULL;
@@ -165,7 +141,7 @@ static bool parse_manifest(Arena *a, Project *p, const char *text, const char *t
     Strings ignored = {0};
     bool active = true;
     const char *s = text;
-    while (*(s = skip_space(s, true))) {
+    while (*(s = clack_toml_space(s, true))) {
         if (*s == '[') {
             const char *end = s + strcspn(s, "\n]");
             if (*end != ']') return false;
@@ -178,9 +154,9 @@ static bool parse_manifest(Arena *a, Project *p, const char *text, const char *t
         const char *k = s;
         s += strcspn(s, "\t =\r\n");
         char *key = arena_strndup(a, k, s - k);
-        s = skip_space(s, false);
+        s = clack_toml_space(s, false);
         if (*s != '=') return false;
-        s = skip_space(s + 1, false);
+        s = clack_toml_space(s + 1, false);
         const char **field = eq(key, "name") ? &p->name : eq(key, "entry") ? &p->entry :
                              eq(key, "crate_type") ? &p->crate : NULL;
         /* Consume inactive arrays too: a foreign target's multiline list
@@ -196,23 +172,23 @@ static bool parse_manifest(Arena *a, Project *p, const char *text, const char *t
         else if (eq(key, "windows_c_sources")) values = win ? &p->sources : &ignored;
         else if (eq(key, "windows_libs")) values = win ? &p->libs : &ignored;
         if (field) {
-            *field = toml_string(a, &s);
+            *field = clack_toml_string(a, &s);
             if (!*field || !**field) return false;
         } else if (values) {
             bool array = *s == '[';
-            if (array) s = skip_space(s + 1, true);
+            if (array) s = clack_toml_space(s + 1, true);
             while (!array || *s != ']') {
-                const char *v = toml_string(a, &s);
+                const char *v = clack_toml_string(a, &s);
                 if (!v || !*v) return false;
                 if (values != &ignored) add(a, values, v);
                 if (!array) break;
-                s = skip_space(s, true);
+                s = clack_toml_space(s, true);
                 if (*s != ',') break;
-                s = skip_space(s + 1, true);
+                s = clack_toml_space(s + 1, true);
             }
             if (array && *s++ != ']') return false;
         } else s += strcspn(s, "\n");
-        s = skip_space(s, false);
+        s = clack_toml_space(s, false);
         if (*s && *s != '\n') return false;
     }
     return true;
@@ -226,8 +202,9 @@ static bool load_project(Arena *a, Project *p, const BuildRequest *r, const char
         size_t len;
         char *text = clack_read_file_all(manifest, &len);
         if (!text) { complain("cannot read manifest", manifest); return false; }
-        bool ok = parse_manifest(a, p, text, target);
+        p->manifest = arena_strdup(a, text);
         free(text);
+        bool ok = parse_manifest(a, p, p->manifest, target);
         if (!ok || (p->name && !valid_name(p->name))) {
             complain("invalid project manifest", manifest); return false;
         }
@@ -268,6 +245,56 @@ static bool load_project(Arena *a, Project *p, const BuildRequest *r, const char
     return true;
 }
 
+/* What the C code of a package may ask of the compiler: only what changes the meaning of its own files. */
+static bool package_option(const char *flag) {
+    static const char *const starts[] = {"-D", "-U", "-I", "-std=", "-O", "-fno-", "-fvisibility", "-fwrapv", "-fsigned-char", "-funsigned-char", "-pthread", NULL};
+    for (int i = 0; starts[i]; ++i) if (!strncmp(flag, starts[i], strlen(starts[i]))) return true;
+    return !strncmp(flag, "-W", 2) && !strchr(flag, ',');
+}
+/* The packages the project names, and the C code that they bring. */
+static bool load_packages(Arena *a, Project *p, const BuildRequest *r, const char *target, SourceSet *ss) {
+    PackageOptions opt = {.offline = r->offline, .locked = r->locked};
+    if (!p->manifest || !strstr(p->manifest, "[dependencies]")) return true;
+    if (!clack_packages_load(a, p->root, p->manifest, &opt, ss, &p->uses)) return false;
+    p->own_sources = p->sources.n;
+    for (int i = 1; i < p->uses.n; ++i) {
+        Package *k = &p->uses.v[i];
+        Project of = {0};
+        if (!parse_manifest(a, &of, k->manifest, target)) { complain("invalid clack.toml in package", k->name); return false; }
+        if (!of.sources.n && !of.flags.n && !of.libs.n && !of.frameworks.n && !of.packages.n) continue;
+        if (!clack_package_files(a, k)) return false;
+        Strings *flags = arena_alloc(a, sizeof(*flags));
+        *flags = (Strings){0};
+        for (int n = 0; n < of.flags.n; ++n) {
+            const char *flag = of.flags.v[n];
+            if (!package_option(flag) || !flag[2]) { complain(concat(a, k->name, ": a package cannot set this C option"), flag); return false; }
+            if (k->bundle && !strncmp(flag, "-I", 2) && !eq(flag + 2, ".") && !clack_package_path(flag + 2)) { complain(concat(a, k->name, ": this folder is not in the package"), flag); return false; }
+            add(a, flags, strncmp(flag, "-I", 2) ? flag : concat(a, "-I", join(a, k->root, flag + 2)));
+        }
+        /* What is outside of a package is not in its hash. */
+        for (int n = 0; k->bundle && n < of.sources.n; ++n) if (!clack_package_has(a, k, of.sources.v[n])) { complain(concat(a, k->name, ": this file is not in the package"), of.sources.v[n]); return false; }
+        for (int n = 0; k->bundle && n < of.libs.n; ++n) if ((strchr(of.libs.v[n], '/') || eq(extension(of.libs.v[n]), ".a")) && !clack_package_has(a, k, of.libs.v[n])) { complain(concat(a, k->name, ": this file is not in the package"), of.libs.v[n]); return false; }
+        int total = p->sources.n + of.sources.n;
+        const Strings **all = arena_alloc(a, sizeof(*all) * (size_t)(total + 1));
+        const char **inside = arena_alloc(a, sizeof(*inside) * (size_t)(total + 1));
+        for (int n = 0; n < total; ++n) {
+            all[n] = n < p->own_sources ? NULL : n < p->sources.n ? p->options[n] : flags;
+            inside[n] = n < p->own_sources ? NULL : n < p->sources.n ? p->inside[n] : k->bundle ? k->root : NULL;
+        }
+        p->inside = inside;
+        p->options = all;
+        for (int n = 0; n < of.sources.n; ++n) add(a, &p->sources, join(a, k->root, of.sources.v[n]));
+        for (int n = 0; n < of.libs.n; ++n) {
+            const char *lib = of.libs.v[n];
+            if (*lib == '-' && strncmp(lib, "-l", 2)) { complain(concat(a, k->name, ": a package cannot set this linker option"), lib); return false; }
+            add(a, &p->libs, strchr(lib, '/') || eq(extension(lib), ".a") ? join(a, k->root, lib) : lib);
+        }
+        for (int n = 0; n < of.frameworks.n; ++n) add(a, &p->frameworks, of.frameworks.v[n]);
+        for (int n = 0; n < of.packages.n; ++n) add(a, &p->packages, of.packages.v[n]);
+    }
+    return true;
+}
+
 static const char *const targets[] = {
     "aarch64-apple-darwin", "x86_64-apple-darwin",
     "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
@@ -285,8 +312,8 @@ static const char *resolve_target(const char *input) {
 }
 
 static const char *find_cc(const char *target, char *version) {
-    const char *cc = getenv("CC");
-    if (cc && *cc) return clack_cc_version(cc, version, VERSION_CAP) ? cc : NULL;
+    const char *cc = getenv("CC"), *args[24];
+    if (cc && *cc) return clack_cc_identity(cc, version, VERSION_CAP, NULL, NULL) || clack_cc_version(cc, version, VERSION_CAP) ? cc : NULL;
     const char *options[] = {
 #ifdef _WIN32
         "cl",
@@ -294,8 +321,7 @@ static const char *find_cc(const char *target, char *version) {
         "clang", "cc", "gcc"
     };
     for (size_t i = 0; i < COUNT(options); ++i) {
-        const char *args[16];
-        if (clack_cc_version(options[i], version, VERSION_CAP) &&
+        if ((clack_cc_identity(options[i], version, VERSION_CAP, NULL, NULL) || clack_cc_version(options[i], version, VERSION_CAP)) &&
             clack_cc_args(args, options[i], version, target, 0, false) >= 0) return options[i];
     }
     return NULL;
@@ -335,14 +361,20 @@ typedef struct Build {
     MirProgram mir;
     VerifyReport proofs;
     StrBuf c, h;
+    struct CUnits units;  /* the parts of a long program; none when it is compiled as one */
     const BuildRequest *req;
     const char *target, *cc, *output;
     char compiler_sha[65], binary_sha[65], version[VERSION_CAP];
     char scratch[PATH_CAP], runtime[PATH_CAP];
+    const char *outside, *reader;    /* a file of a package that reads one which is not in it */
     char mod_libs[CLACK_RT_MOD_COUNT][PATH_CAP]; /* optional runtime archives, "" if unused */
+    unsigned mods;                               /* which of them are ready */
+    LinkInput prebuilt[CLACK_RT_MOD_COUNT + 2];  /* the runtime inside the compiler, after a place for the program itself */
+    int prebuilt_count;                          /* 0: this build does not link by itself */
     Strings temps;
     const char *store_path, *store_symbols, *symbols;
     char key[65];
+    char question[65];  /* what was asked for, without what the sources say; "" where the answer cannot be remembered */
 } Build;
 
 static char *temp_path(Build *b, const char *leaf) {
@@ -380,6 +412,8 @@ static void cleanup_build(Build *b) {
         rmdir(b->scratch);
     }
     sb_free(&b->c);
+    for (int i = 0; i < b->units.n; ++i) sb_free(&b->units.v[i]);
+    free(b->units.v);
     sb_free(&b->h);
     diag_free(&b->diags);
     sourceset_free(&b->ss);
@@ -399,7 +433,7 @@ static bool analyze(Build *b) {
     clack_token_list_free(&tokens);
     if (!mod || b->diags.error_count) return false;
     mod->rust_dialect |= rust;
-    if (!clack_sema_check(a, &b->ss, mod, parent_dir(a, path), &b->sema, &b->diags) ||
+    if (!clack_sema_check(a, &b->ss, mod, parent_dir(a, path), &b->project.uses, &b->sema, &b->diags) ||
         b->diags.error_count) return false;
     if (!clack_build_and_check_mir(a, &b->sema, &b->mir, &b->diags) || b->diags.error_count) return false;
     return clack_verify_mir(a, &b->sema, &b->mir, b->req->verify_strict, &b->proofs, &b->diags)
@@ -416,7 +450,8 @@ static bool generate(Build *b) {
         .release_mode = r->release,
         .staticlib_mode = !eq(b->project.crate, "bin"),
         .header_out_path = r->header_out_path,
-        .source_root = r->release ? b->project.root : NULL
+        .source_root = r->release ? b->project.root : NULL,
+        .units = r->check_only || b->symbols || clack_is_msvc(b->cc) ? NULL : &b->units
     };
     if (!clack_codegen_c(&b->sema, &b->mir, &b->ss, &opts, &b->c, &b->h, &b->diags) ||
         b->diags.error_count) return false;
@@ -437,6 +472,29 @@ static int tool(Build *b, const char **argv, int n, bool quiet) {
     sb_free(&text);
     if (rc) fprintf(stderr, "clack: %s exited with status %d (target %s)\n", argv[0], rc, b->target);
     return rc;
+}
+
+/* The same for several at once. */
+static bool tools(Build *b, const char ***argv, int n, bool quiet) {
+    StrBuf *said = calloc((size_t)n + 1, sizeof(*said));
+    int *status = calloc((size_t)n + 1, sizeof(*status)), failed = 0;
+    if (!said || !status) { fputs("clack: out of memory\n", stderr); exit(1); }
+    clack_spawn_all((const char *const *const *)argv, n, said, status, b->req->verbose);
+    for (int i = 0; i < n; ++i) {
+        failed += status[i] != 0;
+        if (said[i].len && (b->req->verbose || (status[i] && !quiet))) fwrite(said[i].data, 1, said[i].len, stderr);
+        if (status[i] && (!quiet || b->req->verbose)) fprintf(stderr, "clack: %s exited with status %d (target %s)\n", argv[i][0], status[i], b->target);
+        sb_free(&said[i]);
+    }
+    free(said); free(status);
+    return !failed;
+}
+/* The generated program as one file, or in parts: `program.c`, or `part0.c` and so on. */
+static int program_parts(const Build *b) { return b->units.n ? b->units.n : 1; }
+static const char *program_part(Build *b, int i, const char *ext) {
+    char name[64] = "program";
+    if (b->units.n) snprintf(name, sizeof(name), "part%d", i);
+    return temp_path(b, concat(&b->arena, concat(&b->arena, name, "."), ext));
 }
 
 /* pkg-config emits quoted, shell-style words. Decode quoting only: the
@@ -520,15 +578,27 @@ static int link_inputs(Build *b, const char **argv, int n, bool mods, bool darwi
     return n;
 }
 
+/* Nothing but the runtime's own header gives the program names, so the short form of it is enough. A header that the options or
+ * the environment bring in may count on the system's. */
+static bool lean(Build *b) {
+    return !b->project.flags.n && !b->project.pkg_cflags.n && !getenv("CPATH") && !getenv("C_INCLUDE_PATH");
+}
+
 static int unit_options(Build *, const char **, int, const char *, int);
+/* The folder a build works in has another name every time, and is gone afterwards: debugging information does not name it. */
+static int unnamed(Build *b, const char **argv, int n) {
+    argv[n++] = concat(&b->arena, concat(&b->arena, "-ffile-prefix-map=", b->scratch), "=clack");
+    if (!strncmp(b->scratch, "./", 2)) argv[n++] = concat(&b->arena, concat(&b->arena, "-ffile-prefix-map=", b->scratch + 2), "=clack");  /* as clang writes it */
+    return n;
+}
 static bool native_compile(Build *b, const char *result, const char *rt_dir,
                            const char **sources, int opt) {
     Arena *a = &b->arena;
     Project *p = &b->project;
     bool archive = eq(p->crate, "staticlib"), shared = eq(p->crate, "cdylib");
     bool msvc = clack_is_msvc(b->cc);
-    int count = 1 + p->sources.n;
-    const char **objects = arena_alloc(a, count * sizeof(*objects));
+    int parts = program_parts(b), count = parts + p->sources.n;
+    const char **objects = arena_alloc(a, count * sizeof(*objects)), ***jobs = arena_alloc(a, count * sizeof(*jobs));
     size_t capacity = 64u + count + p->flags.n + p->libs.n + 2u * p->frameworks.n +
                       p->pkg_cflags.n + p->pkg_libs.n;
     const char **argv = arena_alloc(a, capacity * sizeof(*argv));
@@ -539,41 +609,30 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
      * compile and link it in a single process. On Darwin the debug map would
      * name the driver's deleted temporary object (and make clang run
      * dsymutil), so builds that install symbols keep the two-step path. */
-    bool one_shot = !p->sources.n && !archive && !shared && !msvc && !b->symbols;
+    bool one_shot = parts == 1 && !p->sources.n && !archive && !shared && !msvc && !b->symbols;
     if (one_shot) {
-        /* Release builds whose command line matches the runtime's own (no
-         * user compiler flags, no -pthread from the http/thread modules) also
-         * reuse the cached runtime's precompiled header. Should the C compiler
-         * still reject it, the second attempt is the plain build and is the
-         * one that reports. */
-        char pch[PATH_CAP];
-        bool pthread = (*b->mod_libs[0] || *b->mod_libs[2]) && !windows;
-        bool use_pch = opt >= 2 && !b->req->no_cache && !p->flags.n && !p->pkg_cflags.n && !pthread &&
-                       clack_runtime_pch(b->runtime, b->cc, b->version, b->target, opt, pch, sizeof(pch));
-        for (int attempt = use_pch ? 0 : 1; attempt < 2; ++attempt) {
-            int n = clack_cc_args(argv, b->cc, b->version, b->target, opt, true), m = 0;
-            if (n < 0) return false;
-            for (int k = 0; k < n; ++k) if (!darwin || !eq(argv[k], "-g")) argv[m++] = argv[k];
-            n = m;
-            argv[n++] = concat(a, "-I", rt_dir);
-            if (!attempt) { argv[n++] = "-include-pch"; argv[n++] = pch; }
-            for (int k = 0; k < p->flags.n; ++k) argv[n++] = p->flags.v[k];
-            for (int k = 0; k < p->pkg_cflags.n; ++k) argv[n++] = p->pkg_cflags.v[k];
-            argv[n++] = "-o";
-            argv[n++] = result;
-            argv[n++] = sources[0];
-            n = link_inputs(b, argv, n, mods, darwin, windows, false, false);
-            if (!tool(b, argv, n, !attempt)) {
-                if (attempt && use_pch) clack_runtime_pch_disable(pch);
-                return true;
-            }
-        }
-        return false;
+        int n = clack_cc_args(argv, b->cc, b->version, b->target, opt, true), m = 0;
+        if (n < 0) return false;
+        for (int k = 0; k < n; ++k) if (!darwin || !eq(argv[k], "-g")) argv[m++] = argv[k];
+        n = m;
+        argv[n++] = concat(a, "-I", rt_dir);
+        if (lean(b)) argv[n++] = "-DCLACK_LEAN";
+        n = unnamed(b, argv, n);
+        for (int k = 0; k < p->flags.n; ++k) argv[n++] = p->flags.v[k];
+        for (int k = 0; k < p->pkg_cflags.n; ++k) argv[n++] = p->pkg_cflags.v[k];
+        argv[n++] = "-o";
+        argv[n++] = result;
+        argv[n++] = sources[0];
+        n = link_inputs(b, argv, n, mods, darwin, windows, false, false);
+        return !tool(b, argv, n, false);
     }
-    for (int i = 0; i < count; ++i) {
+    for (int k = 0; k < count; ++k) {
+        int i = k < parts ? 0 : k - parts + 1;  /* 0: the program, or a part of it */
+        const char *source = i ? sources[i] : program_part(b, k, "c");
         char name[64];
-        snprintf(name, sizeof(name), "unit%d.%s", i, msvc ? "obj" : "o");
-        objects[i] = temp_path(b, name);
+        snprintf(name, sizeof(name), "unit%d.%s", k, msvc ? "obj" : "o");
+        objects[k] = temp_path(b, name);
+        argv = jobs[k] = arena_alloc(a, capacity * sizeof(*argv));
         int n = unit_options(b, argv, i, rt_dir, opt);
         if (n < 0) return false;
         /* `__FILE__` in a C source is its name in the project, not that of our copy, nor where the project is. */
@@ -582,11 +641,13 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
             argv[n++] = concat(a, concat(a, concat(a, "-ffile-prefix-map=", sources[i]), "="), p->sources.v[i - 1]);
         }
         argv[n++] = msvc ? "/c" : "-c";
-        argv[n++] = sources[i];
-        if (msvc) argv[n++] = concat(a, "/Fo", objects[i]);
-        else { argv[n++] = "-o"; argv[n++] = objects[i]; }
-        if (tool(b, argv, n, false)) return false;
+        argv[n++] = source;
+        if (msvc) argv[n++] = concat(a, "/Fo", objects[k]);
+        else { argv[n++] = "-o"; argv[n++] = objects[k]; }
+        argv[n] = NULL;
     }
+    if (!tools(b, jobs, count, false)) return false;
+    argv = arena_alloc(a, capacity * sizeof(*argv));
     int n = 0;
     if (archive) {
         /* Seed with the runtime archive to include its object, not a nested archive. */
@@ -661,14 +722,81 @@ static int unit_options(Build *b, const char **argv, int unit, const char *rt_di
     int n = clack_cc_args(argv, b->cc, b->version, b->target, opt, false);
     if (n < 0) return -1;
     argv[n++] = concat(a, msvc ? "/I" : "-I", rt_dir);
+    if (!unit && !msvc && lean(b)) argv[n++] = "-DCLACK_LEAN";
+    if (!unit && !msvc) n = unnamed(b, argv, n);
     if (unit) {
         const char *original = join(a, p->root, p->sources.v[unit - 1]);
         argv[n++] = concat(a, msvc ? "/I" : "-I", parent_dir(a, original));
         if (strstr(b->target, "darwin") && eq(extension(original), ".m")) argv[n++] = "-fobjc-arc";
     }
-    for (int k = 0; k < p->flags.n; ++k) argv[n++] = p->flags.v[k];
+    const Strings *flags = unit > p->own_sources && p->options ? p->options[unit - 1] : &p->flags;
+    for (int k = 0; k < flags->n; ++k) argv[n++] = flags->v[k];
     for (int k = 0; k < p->pkg_cflags.n; ++k) argv[n++] = p->pkg_cflags.v[k];
     return n;
+}
+
+static bool below(const char *path, const char *dir) {
+    size_t n = strlen(dir);
+    while (n > 1 && dir[n - 1] == '/') --n;
+    return n && !strncmp(path, dir, n) && (path[n] == '/' || path[n] == '\\');
+}
+static const char *real_path(Arena *a, const char *path) {
+    char out[PATH_CAP];
+#ifdef _WIN32
+    return _fullpath(out, path, sizeof(out)) && clack_is_file(out) ? arena_strdup(a, out) : NULL;
+#else
+    char *full = realpath(path, NULL);
+    if (!full || strlen(full) >= sizeof(out)) { free(full); return NULL; }
+    strcpy(out, full); free(full);
+    return arena_strdup(a, out);
+#endif
+}
+/* The first file that the C code of a package reads from outside of it, by what is left of it after preprocessing: such a file
+ * is in no hash. The system's headers are, by the version of the compiler. */
+static const char *outside(Build *b, const char *text, const char *root) {
+    static const char *const vars[] = {"CPATH", "C_INCLUDE_PATH"};
+    Arena *a = &b->arena;
+    Strings may = {0};
+    add(a, &may, root); add(a, &may, b->scratch); if (*b->runtime) add(a, &may, parent_dir(a, b->runtime));
+    for (int i = 0; i < b->project.pkg_cflags.n; ++i) if (!strncmp(b->project.pkg_cflags.v[i], "-I", 2)) add(a, &may, b->project.pkg_cflags.v[i] + 2);
+    for (size_t v = 0; v < COUNT(vars); ++v) for (const char *at = getenv(vars[v]); at && *at; at += strcspn(at, ":;"), at += *at != 0) add(a, &may, arena_strndup(a, at, strcspn(at, ":;")));
+    for (int i = 0; i < may.n; ++i) { const char *real = real_path(a, may.v[i]); if (real) may.v[i] = real; }
+    const char *last = "";
+    for (const char *line = text; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL) {
+        if (*line != '#') continue;
+        const char *s = line + 1;
+        while (*s == ' ') ++s;
+        if (!strncmp(s, "line ", 5)) s += 5;
+        if (*s < '0' || *s > '9') continue;
+        s += strspn(s, "0123456789 ");
+        size_t len = *s == '"' ? strcspn(++s, "\"\n") : 0;
+        if (!len || *s == '<' || s[len - 1] == '/' || (strlen(last) == len && !strncmp(last, s, len))) continue;
+        const char *flags = s + len, *end = flags + strcspn(flags, "\n");  /* gcc also names the working folder, with a / at its end */
+        char *name = arena_strndup(a, s, len);
+        last = name;
+        if (memchr(flags, '3', (size_t)(end - flags))) continue;  /* a header of the system */
+        const char *real = real_path(a, name);
+        bool ok = !real;             /* a name that a `#line` gives */
+        for (int i = 0; !ok && i < may.n; ++i) ok = below(real, may.v[i]);
+        if (!ok) return name;
+    }
+    return NULL;
+}
+
+/* `#embed` leaves no name behind, only the bytes. */
+static const char *embeds(Build *b, const char *source) {
+    size_t len;
+    char *text = clack_read_file_all(source, &len);
+    const char *found = NULL;
+    for (const char *at = text; at && !found && (at = strstr(at, "embed")); at += 5) {
+        const char *before = at, *name = at + 5 + strspn(at + 5, " \t<\"");
+        while (before > text && (before[-1] == ' ' || before[-1] == '\t')) --before;
+        if (before == text || before[-1] != '#') continue;
+        name = arena_strndup(&b->arena, name, strcspn(name, "\">\n"));
+        if (*name == '/' || strstr(name, "..") || strchr(name, ':')) found = name;
+    }
+    free(text);
+    return found;
 }
 
 /* One value for everything the C compiler reads besides what is already in the key: it is asked for each unit after
@@ -699,6 +827,12 @@ static const char *headers_key(Build *b, const char **sources, const char *rt_di
         argv[n] = NULL;
         sb_init(&text);
         known = clack_spawn(argv, &text, SPAWN_DROP_ERRORS, b->req->verbose) == 0 && text.len;
+        if (known && i > p->own_sources && p->inside && p->inside[i - 1]) {
+            b->outside = outside(b, text.data, p->inside[i - 1]);
+            if (!b->outside && (strstr(text.data, ".incbin") || strstr(text.data, ".include "))) b->outside = "a file that the assembler reads";
+            if (!b->outside) b->outside = embeds(b, sources[i]);
+            if (b->outside) { b->reader = p->sources.v[i - 1]; known = false; }
+        }
         for (size_t k = 0; known && k < COUNT(later); ++k) if (strstr(text.data, later[k])) known = false;
         /* The snapshots are in a folder of their own for every build: leave its name out. */
         size_t kept = 0;
@@ -788,17 +922,196 @@ static void framework_key(Build *b, StrBuf *key) {
 }
 
 /* Mach-O executables contain a debug map, not the DWARF itself. Link the
- * map before scratch objects disappear, and cache the resulting DWARF by
- * binary digest so concurrent builds cannot pair it with the wrong UUID. */
+ * map before scratch objects disappear, and cache the resulting DWARF by the
+ * key and the binary digest: concurrent builds cannot pair it with the wrong
+ * UUID, nor two sources that make the same binary with each other's lines. */
 static char *symbol_cache_path(Build *b) {
-    char root[PATH_CAP];
+    char root[PATH_CAP], both[129], name[65];
     clack_cas_root(root, sizeof(root));
-    return join(&b->arena, root, concat(&b->arena, "sym-", b->binary_sha));
+    snprintf(both, sizeof(both), "%s%s", b->key, b->binary_sha);
+    clack_sha256_hex_buf((const uint8_t *)both, strlen(both), name);
+    return join(&b->arena, root, concat(&b->arena, "sym-", name));
 }
 
 static bool install_symbols(Build *b, const char *dwarf) {
     return clack_file_size_bytes(dwarf) > 0 && make_parent(&b->arena, b->symbols) &&
            clack_install_artifact(dwarf, b->symbols, false);
+}
+
+/* Whether this machine's own linker is needed: only for what is more than Clack and the system's own library. */
+static bool links_itself(Build *b) {
+    const Project *p = &b->project;
+    const char *with = getenv("CLACK_LINKER");
+    if (with && eq(with, "system")) return false;
+    return clack_has_linker() && eq(b->target, clack_default_target()) && eq(p->crate, "bin") && !p->sources.n && lean(b) &&
+        !p->libs.n && !p->frameworks.n && !p->packages.n && (b->prebuilt_count = clack_runtime_prebuilt(b->c.data, b->target, b->prebuilt + 1)) > 0;
+}
+
+/* The program compiled against the header inside the compiler, with the objects inside the compiler, linked by the compiler: only
+ * the C compiler itself is started. False when the ordinary way has to be taken, which also reports what is wrong. */
+static bool build_alone(Build *b, const char *result, const char *dwarf, int opt) {
+    char direct[PATH_CAP], sdk[PATH_CAP], version[VERSION_CAP], why[256];
+    int parts = program_parts(b);
+    const char *argv[32], *cc = getenv("CC"), ***jobs = arena_alloc(&b->arena, (size_t)parts * sizeof(*jobs));
+    bool known = !(cc && *cc) && clack_cc_identity(b->cc, version, sizeof(version), direct, sdk) && *direct;
+    size_t hlen;
+    const uint8_t *header = clack_embedded("clack_rt.h", &hlen);
+    int n = clack_cc_args(argv, known ? direct : b->cc, b->version, b->target, opt, false);
+    if (n < 0 || !header || !clack_write_file_atomic(temp_path(b, "clack_rt.h"), (const char *)header, hlen)) return false;
+    if (known && *sdk) { argv[n++] = "-isysroot"; argv[n++] = sdk; }
+    argv[n++] = "-DCLACK_LEAN";
+    n = unnamed(b, argv, n);
+    if (strstr(b->target, "aarch64") && strstr(b->target, "linux")) argv[n++] = "-mno-outline-atomics";  /* gcc's helpers are in a library of its own */
+    argv[n++] = "-c";
+    for (int i = 0; i < parts; ++i) {
+        const char *own[] = {program_part(b, i, "c"), "-o", program_part(b, i, "o"), NULL};
+        jobs[i] = arena_alloc(&b->arena, sizeof(argv) + sizeof(own));
+        memcpy(jobs[i], argv, sizeof(*argv) * (size_t)n); memcpy(jobs[i] + n, own, sizeof(own));
+    }
+    if (!tools(b, jobs, parts, true)) return false;
+    LinkInput *in = arena_alloc(&b->arena, sizeof(*in) * (size_t)(parts + b->prebuilt_count));
+    char **text = arena_alloc(&b->arena, sizeof(*text) * (size_t)parts);
+    bool ok = true;
+    for (int i = 0; i < parts; ++i) {
+        size_t len = 0;
+        ok = (text[i] = clack_read_file_all(program_part(b, i, "o"), &len)) && ok;
+        in[i] = (LinkInput){.data = (const uint8_t *)text[i], .len = len, .name = "program"};
+    }
+    if (b->prebuilt_count) memcpy(in + parts, b->prebuilt + 1, sizeof(*in) * (size_t)b->prebuilt_count);
+    LinkOptions how = {.name = b->project.name, .symbols = !b->req->strip_binary, .debug = dwarf};
+    for (int i = 1; i <= b->prebuilt_count; ++i) how.curl |= eq(b->prebuilt[i].name, "http");
+    if (ok && !(ok = clack_link_native(in, parts + b->prebuilt_count, &how, result, why, sizeof(why))) && b->req->verbose) fprintf(stderr, "clack: using the system's linker: %s\n", why);
+    for (int i = 0; i < parts; ++i) free(text[i]);
+    return ok;
+}
+
+static bool prepare_runtime(Build *b, int opt) {
+    const BuildRequest *r = b->req;
+    bool rt = r->no_cache ?
+        clack_runtime_at_root(b->scratch, NULL, b->cc, b->target, opt, b->runtime,
+                              sizeof(b->runtime), b->version, sizeof(b->version)) :
+        clack_cas_ensure_runtime(NULL, b->cc, b->target, opt, b->runtime,
+                                 sizeof(b->runtime), b->version, sizeof(b->version));
+    if (!rt) { complain("cannot prepare runtime for", b->target); return false; }
+    /* Optional runtime modules: only those the generated C (or another
+     * needed module) refers to are built, linked and keyed. */
+    unsigned need = clack_runtime_mods_used(b->c.data);
+    while (need & ~b->mods) {
+        for (int i = 0; i < CLACK_RT_MOD_COUNT; ++i) {
+            unsigned bit = 1u << i, deps = 0;
+            if (!(need & ~b->mods & bit)) continue;
+            bool ok = r->no_cache ?
+                clack_runtime_mod_at_root(b->scratch, b->runtime, i, b->cc, b->version, b->target, opt,
+                                          b->mod_libs[i], PATH_CAP, &deps) :
+                clack_cas_ensure_runtime_mod(b->runtime, i, b->cc, b->version, b->target, opt,
+                                             b->mod_libs[i], PATH_CAP, &deps);
+            if (!ok) {
+                b->mod_libs[i][0] = 0;
+                complain("cannot prepare runtime module", concat(&b->arena, "std::", clack_runtime_mod_name(i)));
+                return false;
+            }
+            b->mods |= bit;
+            need |= deps;
+        }
+    }
+    return true;
+}
+
+/* ---- When nothing has changed ----
+ * A file `src-<question>` says which artifact the same question had for an answer, and what each source was then. If all are
+ * still the same, and what was looked for in vain is still not there, nothing has to be read, checked or generated again. */
+static bool from_cache(Build *b) {
+    char cached[PATH_CAP];
+    return clack_cas_lookup_bin(b->key, cached, sizeof(cached)) &&
+        clack_install_artifact(cached, b->output, !eq(b->project.crate, "staticlib")) &&
+        clack_sha256_file_hex(b->output, b->binary_sha) && clack_cas_is_whole(b->key, b->binary_sha) &&
+        (!b->symbols || install_symbols(b, symbol_cache_path(b)));
+}
+static char *answer_path(Build *b) {
+    char root[PATH_CAP];
+    clack_cas_root(root, sizeof(root));
+    return join(&b->arena, root, concat(&b->arena, "src-", b->question));
+}
+static void ask(Build *b, bool ephemeral) {
+    const BuildRequest *r = b->req;
+    const Project *p = &b->project;
+    char cwd[PATH_CAP];
+    const char *with = getenv("CLACK_LINKER"), *runtime = getenv("CLACK_ROOT_DIR");
+    if (r->no_cache || r->check_only || r->verbose || r->json_diag || r->evidence_path || r->antt_out_dir || r->header_out_path || !eq(p->crate, "bin") ||
+        p->sources.n || p->flags.n || p->libs.n || p->frameworks.n || p->packages.n || !lean(b) || !clack_cwd(cwd, sizeof(cwd))) return;
+    StrBuf q = {0};
+    const char *parts[] = {b->compiler_sha, b->target, b->cc, b->version, cwd, p->entry, p->name, ephemeral ? "" : b->output, with ? with : "", runtime ? runtime : "", p->manifest ? p->manifest : ""};
+    for (size_t i = 0; i < COUNT(parts); ++i) key_part(&q, parts[i]);
+    clack_cc_env_key(&q);
+    clack_runtime_key(&q);
+    sb_printf(&q, "%d%d%d%d%d%d:", r->release, r->test_mode, r->bench_mode, r->verify_strict, r->strip_binary, b->symbols != NULL);
+    for (int i = 1; i < p->uses.n; ++i) {
+        const Package *k = &p->uses.v[i];
+        char sha[65] = "";
+        if (k->bundle) clack_sha256_hex_buf((const uint8_t *)k->bundle, k->bundle_len, sha);
+        key_part(&q, k->mount); key_part(&q, k->entry); key_part(&q, k->manifest); key_part(&q, sha);
+        for (int j = 0; j < k->use_count; ++j) { key_part(&q, k->uses[j].alias); sb_printf(&q, "%d:", k->uses[j].to); }
+    }
+    clack_sha256_hex_buf((const uint8_t *)q.data, q.len, b->question);
+    sb_free(&q);
+}
+static bool answered(Build *b) {
+    size_t len;
+    char *text = *b->question ? clack_read_file_all(answer_path(b), &len) : NULL, sha[65];
+    bool ok = text && len > 65 && text[64] == '\n';
+    for (char *line = ok ? text + 65 : NULL; ok && *line; ) {
+        char *end = strchr(line, '\n');
+        if (!end || end - line < 66) { ok = false; break; }
+        *end = 0;
+        ok = *line == '-' ? !clack_file_exists(line + 66) : clack_sha256_file_hex(line + 66, sha) && !strncmp(sha, line + 1, 64);
+        line = end + 1;
+    }
+    if (ok) { memcpy(b->key, text, 64); b->key[64] = 0; ok = from_cache(b); }
+    free(text);
+    return ok;
+}
+static void remember(Build *b) {
+    if (!*b->question || b->diags.count) return;
+    StrBuf s = {0};
+    sb_printf(&s, "%s\n", b->key);
+    for (int i = 0; i < b->ss.count; ++i) if (!b->ss.files[i].in_memory) sb_printf(&s, "+%s %s\n", b->ss.files[i].sha256, b->ss.files[i].path);
+    for (int i = 0; i < b->ss.missing_count; ++i) sb_printf(&s, "-%064d %s\n", 0, b->ss.missing[i]);
+    clack_write_file_atomic(answer_path(b), s.data, s.len);
+    sb_free(&s);
+}
+
+/* The libraries that go into the program. An option may name a file that the key cannot cover: then it is `uncertain`. */
+static bool libraries_key(Build *b, StrBuf *key, bool *uncertain) {
+    Arena *a = &b->arena;
+    Project *p = &b->project;
+    char sha[65];
+    Strings folders = library_folders(b);
+    for (int i = 0; i < p->libs.n; ++i) {
+        const char *lib = p->libs.v[i];
+        key_part(key, lib);
+        if (strchr(lib, '/') || strchr(lib, '\\') || eq(extension(lib), ".a")) {
+            const char *path = join(a, p->root, lib);
+            if (!clack_sha256_file_hex(path, sha)) return complain("cannot hash linked library", path), false;
+            key_part(key, sha);
+        } else {
+            library_key(b, key, &folders, lib);
+            if (*lib == '-' && !option_covered(lib)) *uncertain = true;
+        }
+    }
+    /* Options may name libraries too: `-lname`, a framework found through -F, or a file. */
+    for (int i = 0; i < p->flags.n; ++i) {
+        const char *flag = p->flags.v[i];
+        if (!option_covered(flag)) *uncertain = true;
+        if (!strncmp(flag, "-l", 2)) library_key(b, key, &folders, flag[2] || i + 1 == p->flags.n ? flag : p->flags.v[i + 1]);
+        else if (!strncmp(flag, "-Wl,", 4)) for (const char *at = flag + 4; *at; at += strspn(at, ",")) {
+            const char *part = arena_strndup(a, at, strcspn(at, ","));
+            if (clack_is_file(part) && clack_sha256_file_hex(part, sha)) key_part(key, sha);
+            at += strlen(part);
+        }
+        else if (*flag != '-' && clack_is_file(flag) && clack_sha256_file_hex(flag, sha)) key_part(key, sha);
+    }
+    framework_key(b, key);
+    return true;
 }
 
 static bool compile_artifact(Build *b) {
@@ -808,38 +1121,14 @@ static bool compile_artifact(Build *b) {
     int opt = r->release ? 3 : 0;
     if (p->packages.n && (!pkg_flags(b, "--cflags", &p->pkg_cflags) ||
         !pkg_flags(b, "--libs", &p->pkg_libs) || !pkg_flags(b, "--modversion", &p->pkg_versions))) return false;
+    clack_sweep_private(parent_dir(a, b->output));
     if (!make_parent(a, b->output) || !clack_private_dir(parent_dir(a, b->output), b->scratch, sizeof(b->scratch))) {
         b->scratch[0] = 0;
         complain("cannot create build directory for", b->output); return false;
     }
-    bool rt = r->no_cache ?
-        clack_runtime_at_root(b->scratch, NULL, b->cc, b->target, opt, b->runtime,
-                              sizeof(b->runtime), b->version, sizeof(b->version)) :
-        clack_cas_ensure_runtime(NULL, b->cc, b->target, opt, b->runtime,
-                                 sizeof(b->runtime), b->version, sizeof(b->version));
-    if (!rt) { complain("cannot prepare runtime for", b->target); return false; }
-    const char *rt_dir = parent_dir(a, b->runtime);
-    /* Optional runtime modules: only those the generated C (or another
-     * needed module) refers to are built, linked and keyed. */
-    unsigned need = clack_runtime_mods_used(b->c.data), have = 0;
-    while (need & ~have) {
-        for (int i = 0; i < CLACK_RT_MOD_COUNT; ++i) {
-            unsigned bit = 1u << i, deps = 0;
-            if (!(need & ~have & bit)) continue;
-            bool ok = r->no_cache ?
-                clack_runtime_mod_at_root(b->scratch, b->runtime, i, b->cc, b->version, b->target, opt,
-                                          b->mod_libs[i], PATH_CAP, &deps) :
-                clack_cas_ensure_runtime_mod(b->runtime, i, b->cc, b->version, b->target, opt,
-                                             b->mod_libs[i], PATH_CAP, &deps);
-            if (!ok) {
-                b->mod_libs[i][0] = 0;
-                complain("cannot prepare runtime module", concat(a, "std::", clack_runtime_mod_name(i)));
-                return false;
-            }
-            have |= bit;
-            need |= deps;
-        }
-    }
+    bool alone = links_itself(b);
+    if (!alone && !prepare_runtime(b, opt)) return false;
+    const char *rt_dir = alone ? "" : parent_dir(a, b->runtime);
     const char **sources = arena_alloc(a, (p->sources.n + 1) * sizeof(*sources));
     sources[0] = temp_path(b, "program.c");
     /* Extend the source key with backend inputs that aren't fields of the
@@ -850,7 +1139,7 @@ static bool compile_artifact(Build *b) {
     key_part(&extra, b->cc);
     clack_cc_env_key(&extra);
     key_part(&extra, basename_of(rt_dir));
-    sb_printf(&extra, "%u:", have);
+    sb_printf(&extra, "%u:", b->mods);
     for (int i = 0; i < CLACK_RT_MOD_COUNT; ++i)
         if (*b->mod_libs[i]) key_part(&extra, basename_of(parent_dir(a, b->mod_libs[i])));
     key_part(&extra, p->crate);
@@ -865,35 +1154,15 @@ static bool compile_artifact(Build *b) {
         sb_printf(&extra, "%d:", options[k]->n);
         for (int i = 0; i < options[k]->n; ++i) key_part(&extra, options[k]->v[i]);
     }
-    Strings folders = library_folders(b);
-    bool uncertain = false;  /* an option may name a file the key cannot cover */
-    for (int i = 0; i < p->libs.n; ++i) {
-        const char *lib = p->libs.v[i];
-        key_part(&extra, lib);
-        if (strchr(lib, '/') || strchr(lib, '\\') || eq(extension(lib), ".a")) {
-            const char *path = join(a, p->root, lib);
-            if (!clack_sha256_file_hex(path, sha)) {
-                complain("cannot hash linked library", path); sb_free(&extra); return false;
-            }
-            key_part(&extra, sha);
-        } else {
-            library_key(b, &extra, &folders, lib);
-            if (*lib == '-' && !option_covered(lib)) uncertain = true;
-        }
+    bool uncertain = false;
+    size_t libs_from = extra.len;
+    if (!libraries_key(b, &extra, &uncertain)) { sb_free(&extra); return false; }
+    const char *libs = arena_strndup(a, extra.data + libs_from, extra.len - libs_from);
+    if (b->symbols) {  /* debugging information names the folder it was made in */
+        char cwd[PATH_CAP];
+        key_part(&extra, clack_cwd(cwd, sizeof(cwd)) ? cwd : "");
     }
-    /* Options may name libraries too: `-lname`, a framework found through -F, or a file. */
-    for (int i = 0; i < p->flags.n; ++i) {
-        const char *flag = p->flags.v[i];
-        if (!option_covered(flag)) uncertain = true;
-        if (!strncmp(flag, "-l", 2)) library_key(b, &extra, &folders, flag[2] || i + 1 == p->flags.n ? flag : p->flags.v[i + 1]);
-        else if (!strncmp(flag, "-Wl,", 4)) for (const char *at = flag + 4; *at; at += strspn(at, ",")) {
-            const char *part = arena_strndup(a, at, strcspn(at, ","));
-            if (clack_is_file(part) && clack_sha256_file_hex(part, sha)) key_part(&extra, sha);
-            at += strlen(part);
-        }
-        else if (*flag != '-' && clack_is_file(flag) && clack_sha256_file_hex(flag, sha)) key_part(&extra, sha);
-    }
-    framework_key(b, &extra);
+    if (alone) key_part(&extra, p->name);  /* the signature has it */
     for (int i = 0; i < p->sources.n; ++i) {
         const char *src = join(a, p->root, p->sources.v[i]);
         char name[64];
@@ -907,18 +1176,18 @@ static bool compile_artifact(Build *b) {
         key_part(&extra, sha);
     }
     bool cache = !r->no_cache && !uncertain;
-    const char *headers = cache ? headers_key(b, sources, rt_dir, opt) : NULL;
+    const char *headers = alone ? "" : cache || p->sources.n > p->own_sources ? headers_key(b, sources, rt_dir, opt) : NULL;
+    if (b->outside) {
+        complain(concat(a, basename_of(b->reader), ": the C code of a package can only read files that are in it, or are the system's"), b->outside);
+        sb_free(&extra); return false;
+    }
     cache = cache && headers;
     key_part(&extra, headers ? headers : "");
     clack_cas_compute_key(&b->ss, b->compiler_sha, b->target, extra.data, opt,
                           r->test_mode, r->verify_strict, key);
     sb_free(&extra);
-    char cached[PATH_CAP];
     bool executable = !eq(p->crate, "staticlib");
-    if (cache && clack_cas_lookup_bin(key, cached, sizeof(cached)) &&
-        clack_install_artifact(cached, b->output, executable) &&
-        clack_sha256_file_hex(b->output, b->binary_sha) &&
-        (!b->symbols || install_symbols(b, symbol_cache_path(b)))) {
+    if (cache && from_cache(b)) {
         if (r->verbose) fprintf(stderr, "clack: cache hit %s\n", key);
     } else {
         if (r->verbose && cache) fprintf(stderr, "clack: cache miss %s\n", key);
@@ -927,16 +1196,23 @@ static bool compile_artifact(Build *b) {
         if (strstr(b->target, "windows")) leaf = eq(p->crate, "bin") ? "artifact.exe" :
             eq(p->crate, "cdylib") ? "artifact.dll" : "artifact.lib";
         const char *result = temp_path(b, leaf);
-        if (!clack_write_file_atomic(sources[0], b->c.data, b->c.len) ||
-            !native_compile(b, result, rt_dir, sources, opt) ||
+        const char *dwarf = b->symbols ? temp_path(b, "artifact.dwarf") : NULL;
+        for (int i = 0; i < program_parts(b); ++i) {
+            const StrBuf *c = b->units.n ? &b->units.v[i] : &b->c;
+            if (!clack_write_file_atomic(program_part(b, i, "c"), c->data, c->len)) { complain("cannot write", program_part(b, i, "c")); return false; }
+        }
+        if (alone) {
+            alone = build_alone(b, result, dwarf, opt);
+            if (!alone && !prepare_runtime(b, opt)) return false;
+        }
+        if ((!alone && !native_compile(b, result, parent_dir(a, b->runtime), sources, opt)) ||
             !clack_install_artifact(result, b->output, executable)) {
             complain("failed to build", b->output); return false;
         }
         if (!clack_sha256_file_hex(b->output, b->binary_sha)) return false;
         if (b->symbols) {
-            const char *dwarf = temp_path(b, "artifact.dwarf");
             const char *args[] = {"dsymutil", "--flat", "-o", dwarf, result, NULL};
-            if (tool(b, args, 5, false) || !install_symbols(b, dwarf)) {
+            if ((!alone && tool(b, args, 5, false)) || !install_symbols(b, dwarf)) {
                 complain("cannot install debug symbols for", b->output); return false;
             }
             if (cache) b->store_symbols = dwarf;
@@ -946,7 +1222,12 @@ static bool compile_artifact(Build *b) {
             const char *now = headers_key(b, sources, rt_dir, opt);
             cache = now && eq(headers, now);
         }
-        if (!cache) b->store_symbols = NULL;
+        if (cache && *libs) {
+            StrBuf now = {0};
+            cache = libraries_key(b, &now, &uncertain) && now.len == strlen(libs) && !memcmp(now.data, libs, now.len);
+            sb_free(&now);
+        }
+        if (!cache) { b->store_symbols = NULL; *b->question = 0; }
         else b->store_path = result;
     }
     return true;
@@ -997,9 +1278,11 @@ static bool export_reports(Build *b) {
     }
     if (r->evidence_path) {
         const char *path = r->evidence_path;
+        char version[VERSION_CAP];
+        if (!clack_cc_version(b->cc, version, sizeof(version))) { complain("the C compiler does not say its version", b->cc); return false; }
         if (clack_is_dir(path)) path = join(&b->arena, path, ".clack-evidence.json");
         if (!make_parent(&b->arena, path) || !clack_write_evidence_json(path, &b->ss, &b->sema,
-            &b->mir, &b->proofs, b->target, b->version, b->compiler_sha, b->binary_sha)) {
+            &b->mir, &b->proofs, b->target, version, b->compiler_sha, b->binary_sha)) {
             complain("failed to write evidence", path); return false;
         }
     }
@@ -1018,7 +1301,7 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
     if (out && cap) *out = 0;
     b.target = resolve_target(req->target);
     if (!b.target) { complain("unsupported target (see clack doctor)", req->target); goto done; }
-    if (!load_project(&b.arena, &b.project, req, b.target)) goto done;
+    if (!load_project(&b.arena, &b.project, req, b.target) || !load_packages(&b.arena, &b.project, req, b.target, &b.ss)) goto done;
     b.output = artifact_path(&b.arena, req, &b.project, b.target);
     if (out && cap <= strlen(b.output)) { complain("output path too long", b.output); goto done; }
     if (!req->check_only && !req->release && !ephemeral && !eq(b.project.crate, "staticlib") &&
@@ -1026,10 +1309,12 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
         const char *dir = concat(&b.arena, b.output, ".dSYM/Contents/Resources/DWARF");
         b.symbols = join(&b.arena, dir, basename_of(b.output));
     }
-    if (!analyze(&b) || !distinct_outputs(&b)) goto done;
+    bool before = req->check_only;  /* the C compiler is part of the question */
+    if (before && (!analyze(&b) || !distinct_outputs(&b))) goto done;
     if (!req->check_only || req->evidence_path) {
         b.cc = find_cc(b.target, b.version);
         if (!b.cc) {
+            if (!before && !analyze(&b)) goto done;  /* what is wrong with the program goes first */
             complain("no C compiler; install clang/cc/gcc/cl or set CC for target", b.target);
             goto done;
         }
@@ -1038,15 +1323,23 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
             complain("cannot hash compiler executable", "clack"); goto done;
         }
     }
+    ask(&b, ephemeral);
+    if (answered(&b)) {
+        if (out) strcpy(out, b.output);
+        ok = true; goto done;
+    }
+    if (!before && (!analyze(&b) || !distinct_outputs(&b))) goto done;
     if ((!req->check_only || req->header_out_path) && !generate(&b)) goto done;
     if (!req->check_only && !compile_artifact(&b)) goto done;
     if (!export_reports(&b)) goto done;
     if (b.store_path) {
-        char cached[PATH_CAP];
-        if ((b.store_symbols && !clack_install_artifact(b.store_symbols, symbol_cache_path(&b), false)) ||
+        char cached[PATH_CAP], root[PATH_CAP];
+        clack_cas_root(root, sizeof(root));
+        if (!clack_mkdir_p(root) || (b.store_symbols && !clack_install_artifact(b.store_symbols, symbol_cache_path(&b), false)) ||
             !clack_cas_store_bin(b.key, b.store_path, cached, sizeof(cached)))
             fprintf(stderr, "clack: warning: failed to cache %s\n", b.output);
-    }
+        else remember(&b);
+    } else if (!req->check_only) remember(&b);
     if (!req->check_only && out) strcpy(out, b.output);
     ok = true;
     if (!req->json_diag && (verify || req->verbose)) {
@@ -1239,6 +1532,7 @@ static bool probe_tool(const char *tool, const char *flag) {
 int clack_cmd_doctor(bool json_out) {
     char version[VERSION_CAP] = {0};
     const char *target = clack_default_target(), *cc = find_cc(target, version);
+    if (cc && !clack_cc_version(cc, version, sizeof(version))) cc = NULL;
     const char *linker = cc && clack_is_msvc(cc) ? "link" : "ld";
     bool ld_ok = probe_tool(linker, eq(linker, "link") ? "/?" :
 #ifdef __APPLE__
@@ -1371,11 +1665,11 @@ static bool format_source(Arena *a, const SourceFile *file, StrBuf *out, DiagLis
         if (k == TOK_COMMA || k == TOK_SEMI || k == TOK_COLON || k == TOK_DOT ||
             k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_QUESTION || k == TOK_COLONCOLON ||
             k == TOK_DOTDOT || k == TOK_DOTDOTEQ || (k == TOK_BANG && (prev == TOK_IDENT || prev == TOK_HASH)) ||
-            (k == TOK_LPAREN && (value_token(prev) || prev == TOK_BANG || prev == TOK_OLD ||
+            (k == TOK_LPAREN && (value_token(prev) || prev == TOK_BANG || prev == TOK_OLD || prev == TOK_NEW_KW ||
                                  prev == TOK_ENSURES || prev == TOK_REQUIRES || prev == TOK_INVARIANT)) ||
             (k == TOK_LBRACKET && (value_token(prev) || prev == TOK_HASH || prev == TOK_BANG))) space = false;
         if (k == TOK_LT || k == TOK_GT || prev == TOK_LT || prev == TOK_GT ||
-            k == TOK_PIPE || prev == TOK_PIPE) space = gap;
+            k == TOK_SHR || prev == TOK_SHR || k == TOK_PIPE || prev == TOK_PIPE) space = gap;
         if (k == TOK_LBRACE && prev != TOK_LBRACE) space = true;
         if (k == TOK_AMP && prev == TOK_AMP) space = true;
         if (prev == TOK_RBRACKET && k == TOK_IDENT) space = true;

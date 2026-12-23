@@ -29,14 +29,11 @@ static bool mul(int64_t x,int64_t y,int64_t *z) {
 /* Affine terms are immutable symbols, not mutable local numbers. Non-affine
  * values still carry intervals. Zero symbol denotes an absent term. */
 typedef struct { int x,y; int64_t c; bool valid; } Form;
-typedef struct { int64_t lo,hi; bool known,nz; Form form; bool dropped; } Value;
+typedef struct { int64_t lo,hi; Form form; bool known,nz,dropped; } Value;
 typedef struct { Form a,b; TokenKind op; } Fact;
 #define MAX_FACTS 64
-typedef struct {
-    Fact facts[MAX_FACTS];
-    int count;
-    Value v[];
-} Env;
+/* One block of memory: the values, and then the facts, of which only those that are there are copied. */
+typedef struct { int count; Fact *facts; Value v[]; } Env;
 typedef struct {
     int first,count,queries;
     bool visited,safe,u32_div;
@@ -51,6 +48,7 @@ typedef struct {
     Env **headers;
     Env **joined;
     int *visits;
+    int *lent, lent_count;  /* the places that a `&mut` is made of */
     int next_symbol,steps;
     size_t bytes;
     bool incomplete;
@@ -63,7 +61,7 @@ typedef struct {
     MirInst *args;
     bool pre,post;
 } Eval;
-static Value literal(int64_t n) { return (Value){n,n,true,n!=0,{0,0,n,true},false}; }
+static Value literal(int64_t n) { return (Value){.lo=n,.hi=n,.known=true,.nz=n!=0,.form={0,0,n,true}}; }
 static Value range(int64_t lo,int64_t hi) { return (Value){.lo=lo,.hi=hi,.known=true,.nz=lo>0||hi<0}; }
 static int bits(const char *t) {
     if (!t || (*t!='i' && *t!='u')) return 0;
@@ -239,7 +237,7 @@ static Value resolve(Eval *ev,char *n) {
     }
     if (ev->c->s->module_count==1) for (int i=0;i<ev->c->s->const_count;i++) {
         Item *c=ev->c->s->all_consts[i];
-        if (c->kind==ITEM_CONST && eq(c->name,n) && c->init_expr && c->init_expr->kind==EXPR_INT) {
+        if (c->kind==ITEM_CONST && eq(c->name,n) && c->init_expr && c->init_expr->kind==EXPR_INT && c->init_expr->int_val>=0) {  /* below zero it is 2^63 or more */
             Value v=literal(c->init_expr->int_val);
             return fits(v,c->value_type?c->value_type->name:NULL)?v:(Value){0};
         }
@@ -250,7 +248,7 @@ static Value resolve_const(Eval *ev,const char *n) {
     if (!n || ev->c->s->module_count!=1) return (Value){0};
     for (int i=0;i<ev->c->s->const_count;i++) {
         Item *c=ev->c->s->all_consts[i];
-        if (c->kind==ITEM_CONST && eq(c->name,n) && c->init_expr && c->init_expr->kind==EXPR_INT) {
+        if (c->kind==ITEM_CONST && eq(c->name,n) && c->init_expr && c->init_expr->kind==EXPR_INT && c->init_expr->int_val>=0) {  /* below zero it is 2^63 or more */
             Value v=literal(c->init_expr->int_val);
             return fits(v,c->value_type?c->value_type->name:NULL)?v:(Value){0};
         }
@@ -386,11 +384,22 @@ static bool valid_result(Value v) { return single(v) && v.lo==1; }
 static void calls(Context *c,Env *env,Check *test,MirInst *in,int position) {
     Expr *site=in->expr_ref,*target=site?site->callee?site->callee:site->lhs:NULL;
     if (site && site->kind==EXPR_CALL && target && target->path_len>1 && eq(target->path_segs[0],"std")) return; /* never a user function */
-    bool ambiguous=false;
+    bool ambiguous=false,asks=false;
     Item *callee=NULL;
-    for (int i=0;i<c->s->fn_count+c->s->extern_fn_count;i++) {
-        Item *f=i<c->s->fn_count?c->s->all_fns[i]:c->s->all_extern_fns[i-c->s->fn_count];
-        if (eq(f->name,in->str_val)) { ambiguous|=callee!=NULL; callee=f; }
+    for (int i=clack_named(&c->s->fns,in->str_val);i>=0;i=c->s->fns.next[i]) { ambiguous|=callee!=NULL; callee=c->s->all_fns[i]; }
+    for (int i=clack_named(&c->s->externs,in->str_val);i>=0;i=c->s->externs.next[i]) { ambiguous|=callee!=NULL; callee=c->s->all_extern_fns[i]; }
+    if (ambiguous) {  /* several have this name: nothing to prove if none asks for anything, else the one of the receiver's type */
+        for (int i=clack_named(&c->s->fns,in->str_val);i>=0;i=c->s->fns.next[i]) asks|=c->s->all_fns[i]->requires_count>0;
+        for (int i=clack_named(&c->s->externs,in->str_val);i>=0;i=c->s->externs.next[i]) asks|=c->s->all_extern_fns[i]->requires_count>0;
+        if (!asks) { callee=NULL; ambiguous=false; }
+        int on=site && site->kind==EXPR_METHOD_CALL && in->int_val>0 && in->int_val<=position?in[-in->int_val].src1:-1;
+        const char *type=asks && on>=0?c->f->locals[on].type_name:NULL;
+        while (type && *type=='&') type+=!strncmp(type,"&mut ",5)?5:1;
+        size_t len=type?strcspn(type,"<"):0;
+        for (int i=len?clack_named(&c->s->methods,in->str_val):-1;i>=0;i=c->s->methods.next[i]) {
+            const char *of=c->s->method[i].impl->target_type;
+            if (of && strcspn(of,"<")==len && !strncmp(of,type,len)) { callee=c->s->method[i].fn; ambiguous=false; }
+        }
     }
     if (ambiguous) query(c,test,in,"requires",in->expr_ref,false,false);
     else if (callee) {
@@ -403,13 +412,7 @@ static void calls(Context *c,Env *env,Check *test,MirInst *in,int position) {
     }
     /* The abstract domain has no heap or alias model. A potentially mutating
      * call must not preserve numeric facts about address-taken variables. */
-    for (int b=0;b<c->f->block_count;b++) {
-        MirBlock *bb=&c->f->blocks[b];
-        for (int j=0;j<bb->inst_count;j++) {
-            MirInst *a=&bb->insts[j];
-            if (a->op==MIR_BORROW_MUT && a->src1>=0) env->v[a->src1]=fresh(c,a->src1);
-        }
-    }
+    for (int i=0;i<c->lent_count;i++) env->v[c->lent[i]]=fresh(c,c->lent[i]);
 }
 static void execute(Context *c,Env *env,int b,int pos) {
     MirInst *in=&c->f->blocks[b].insts[pos];
@@ -500,7 +503,10 @@ static void execute(Context *c,Env *env,int b,int pos) {
 static Env *copy_env(Context *c,Env *env) {
     Env *r=malloc(c->bytes);
     if (!r) { c->incomplete=true; return NULL; }
-    if (env) memcpy(r,env,c->bytes); else memset(r,0,c->bytes);
+    size_t values=sizeof(Env)+sizeof(Value)*(size_t)c->f->local_count;
+    if (env) memcpy(r,env,values); else memset(r,0,values);
+    r->facts=(Fact *)((char *)r+values);
+    if (r->count) memcpy(r->facts,env->facts,sizeof(Fact)*(size_t)r->count);
     return r;
 }
 static bool widen(Context *c,Env *entry,Env *in) {
@@ -597,13 +603,14 @@ done:
     free(iter); free(summary);
     return ok;
 }
-static void walk(Context *c,int id,Env *input,int depth) {
+/* `own`: nobody else needs `input`, so it may be changed. */
+static void walk(Context *c,int id,Env *input,int depth,bool own) {
     if (id<0 || c->incomplete) return;
     if (++c->steps>65536 || depth>512) { c->incomplete=true; return; }
     if (c->headers[id]) {
         if (widen(c,c->headers[id],input)) {
             Env *entry=c->headers[id]; c->headers[id]=NULL;
-            walk(c,id,entry,depth+1);
+            walk(c,id,entry,depth+1,false);
             c->headers[id]=entry;
         }
         return;
@@ -620,14 +627,14 @@ static void walk(Context *c,int id,Env *input,int depth) {
             bool ch = widen(c, c->joined[id], input);
             if (c->joined[id]->count) { c->joined[id]->count = 0; ch = true; }
             if (!ch) return;
-            input = c->joined[id];
+            input = c->joined[id]; own = false;
         }
     }
-    Env *env=copy_env(c,input); if (!env) return;
     MirBlock *b=&c->f->blocks[id];
     /* Re-entering the loop body while propagating a wider head state is
      * not a backedge. Only the explicit header may be a widening point. */
     bool header=b->inst_count && b->insts[0].op==MIR_NOP && eq(b->insts[0].str_val,"loop_head");
+    Env *env=own && !header?input:copy_env(c,input); if (!env) return;
     bool counted=header && counted_loop(c,id,env);
     if (header && !counted) c->headers[id]=input;
     /* Fresh names for widened intervals make local edge refinements possible. */
@@ -641,13 +648,13 @@ static void walk(Context *c,int id,Env *input,int depth) {
         MirInst in={.span=c->f->ast_item->span};
         query(c,check,&in,"narrowing",c->f->ast_item->body,false,false);
     }
-    if (b->term==TERM_GOTO) walk(c,b->target_true,env,depth+1);
+    if (b->term==TERM_GOTO) walk(c,b->target_true,env,depth+1,true);
     if (b->term==TERM_BRANCH) {
         Value cond=get(env,b->cond_local);
         for (int i=0;i<2;i++) {
             bool truth=i==0;
             if (single(cond) && (cond.lo!=0)!=truth) continue;
-            Env *child=copy_env(c,env); if (!child) break;
+            Env *child=i?env:copy_env(c,env); if (!child) break;  /* the second way needs no copy */
             Eval ev={.c=c,.env=child,.result=-1};
             if (!pure_cond(b->cond_expr) || refine(&ev,b->cond_expr,truth)) {
                 if (counted && truth) {
@@ -655,21 +662,27 @@ static void walk(Context *c,int id,Env *input,int depth) {
                      * obligations through the usual all-path query machinery. */
                     MirBlock *body=&c->f->blocks[b->target_true];
                     for (int j=0;j<body->inst_count;j++) execute(c,child,b->target_true,j);
-                } else walk(c,truth?b->target_true:b->target_false,child,depth+1);
+                } else walk(c,truth?b->target_true:b->target_false,child,depth+1,true);
             }
-            free(child);
+            if (child!=env) free(child);
         }
     }
-    c->headers[id]=NULL; free(env);
+    c->headers[id]=NULL; if (env!=input) free(env);
 }
 static void verify_function(Context *c) {
     MirFunc *f=c->f;
-    c->bytes=sizeof(Env)+sizeof(Value)*f->local_count;
+    c->bytes=sizeof(Env)+sizeof(Value)*(size_t)f->local_count+sizeof(Fact)*MAX_FACTS;
     c->checks=arena_alloc(c->arena,sizeof(Check*)*(1+f->block_count));
     c->headers=arena_alloc(c->arena,sizeof(Env*)*(1+f->block_count));
     c->joined=arena_alloc(c->arena,sizeof(Env*)*(1+f->block_count));
     c->visits=arena_alloc(c->arena,sizeof(int)*(1+f->block_count));
     int start=c->report->count;
+    c->lent=arena_alloc(c->arena,sizeof(int)*(size_t)(f->local_count+1));
+    bool *lent=arena_alloc(c->arena,(size_t)f->local_count+1); memset(lent,0,(size_t)f->local_count+1);
+    for (int i=0;i<f->block_count;i++) for (int j=0;j<f->blocks[i].inst_count;j++) {
+        const MirInst *in=&f->blocks[i].insts[j];
+        if (in->op==MIR_BORROW_MUT && in->src1>=0 && !lent[in->src1]) { lent[in->src1]=true; c->lent[c->lent_count++]=in->src1; }
+    }
     for (int i=0;i<f->block_count;i++) {
         size_t size=sizeof(Check)*(1+f->blocks[i].inst_count);
         c->checks[i]=arena_alloc(c->arena,size); memset(c->checks[i],0,size);
@@ -680,7 +693,7 @@ static void verify_function(Context *c) {
     Env *env=copy_env(c,NULL);
     if (env) {
         for (int i=0;i<f->local_count;i++) if (f->locals[i].is_param) env->v[i]=fresh(c,i);
-        if (f->block_count) walk(c,0,env,0);
+        if (f->block_count) walk(c,0,env,0,true);
         free(env);
     }
     for (int i=0;i<f->block_count;i++) free(c->joined[i]);
@@ -751,6 +764,7 @@ bool clack_write_evidence_json(const char *path,const SourceSet *ss,
                                const VerifyReport *rep,const char *target,
                                const char *cc_version,const char *compiler_sha256,
                                const char *binary_sha256) {
+    char mir_sha[65]; clack_mir_sha256(mir,mir_sha);
     StrBuf s; sb_init(&s); sb_push_str(&s,"{\n");
     json_string(&s,"schema_version",CLACK_SCHEMA_VERSION); sb_push_str(&s,",\n");
     json_string(&s,"assurance_level",rep->assurance_level); sb_push_str(&s,",\n");
@@ -763,7 +777,7 @@ bool clack_write_evidence_json(const char *path,const SourceSet *ss,
         sb_push_str(&s,i?",\n{":"{"); json_string(&s,"path",sf->path); sb_push_char(&s,',');
         json_string(&s,"sha256",sf->sha256); sb_printf(&s,",\"bytes\":%zu}",sf->len);
     }
-    sb_push_str(&s,"],\n"); json_string(&s,"mir_sha256",mir->mir_sha256); sb_push_str(&s,",\n");
+    sb_push_str(&s,"],\n"); json_string(&s,"mir_sha256",mir_sha); sb_push_str(&s,",\n");
     json_string(&s,"binary_sha256",binary_sha256);
     sb_printf(&s,",\n\"obligations_summary\":{\"total\":%d,\"proved\":%d,\"runtime_checked\":%d,\"unproved\":%d},\n",
               rep->count,rep->proved_count,rep->runtime_checked_count,rep->unproved_count);
@@ -799,6 +813,7 @@ bool clack_export_antt(const char *out_dir,const SemaProgram *sema,
     clack_path_join_buf(out_dir,"specs",specs,sizeof(specs));
     clack_path_join_buf(out_dir,"proofs",proofs,sizeof(proofs));
     if (!clack_mkdir_p(specs) || !clack_mkdir_p(proofs)) return false;
+    char mir_sha[65]; clack_mir_sha256(mir,mir_sha);
     for (int i=0;i<mir->func_count;i++) {
         MirFunc *f=&mir->funcs[i];
         char base[256],file[320],path[4096];
@@ -811,8 +826,8 @@ bool clack_export_antt(const char *out_dir,const SemaProgram *sema,
         if (duplicate) snprintf(file,sizeof(file),"%s_%d.antt",base,i);
         else snprintf(file,sizeof(file),"%s.antt",base);
         StrBuf spec,proof; sb_init(&spec); sb_init(&proof);
-        sb_printf(&spec,"-- Clack specification: %s\n-- MIR SHA-256: %s\n",base,mir->mir_sha256);
-        sb_printf(&proof,"-- Clack proof skeleton: %s\n-- MIR SHA-256: %s\n",base,mir->mir_sha256);
+        sb_printf(&spec,"-- Clack specification: %s\n-- MIR SHA-256: %s\n",base,mir_sha);
+        sb_printf(&proof,"-- Clack proof skeleton: %s\n-- MIR SHA-256: %s\n",base,mir_sha);
         for (int j=0;j<rep->count;j++) {
             ProofObligation *o=&rep->obligations[j]; if (!eq(o->func_name,f->name)) continue;
             sb_printf(&spec,"-- %s at %u:%u: ",o->kind,o->span.line,o->span.col);

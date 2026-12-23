@@ -1,0 +1,6 @@
+[package]
+name = "glob"
+version = "1.0.0"
+description = "Shell and .gitignore style path patterns: * ? [a-z] ** {a,b}, filter and folder walk."
+
+[dependencies]

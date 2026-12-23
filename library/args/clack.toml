@@ -1,0 +1,6 @@
+[package]
+name = "args"
+version = "1.0.0"
+description = "Command-line flags, options and positional arguments, with help text and typo hints."
+
+[dependencies]

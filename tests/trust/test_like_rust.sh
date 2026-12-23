@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Programs that mean the same in Rust: the text files hold what rustc's build of them prints, where rustc takes them. What is in
+# `refused` was once accepted and did something else than it says.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+CLACK=$PWD/build/clack; DIR=$PWD/tests/trust/like_rust; WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
+export CLACK_CACHE_DIR=$WORK/cache
+for f in "$DIR"/*.cl; do
+  for mode in "" --release; do
+    "$CLACK" build $mode -o "$WORK/p" "$f"
+    "$WORK/p" > "$WORK/out" 2> "$WORK/err" || { cat "$WORK/err"; echo "FAIL $f $mode"; exit 1; }
+    diff "$WORK/out" "${f%.cl}.txt" || { echo "FAIL $f $mode"; exit 1; }
+  done
+done
+for f in "$DIR"/refused/*.cl; do
+  want=$(head -1 "$f" | cut -c4-)
+  if "$CLACK" build -o "$WORK/p" "$f" > "$WORK/out" 2>&1; then echo "FAIL accepted: $f"; exit 1; fi
+  grep -q "error\[$want\]" "$WORK/out" || { cat "$WORK/out"; echo "FAIL not $want: $f"; exit 1; }
+done
+printf 'fn k(n: i64) -> i64 { if n > 3 { todo!("later {n}") } if n > 1 { unreachable!() } n }\nfn main() { println!("{}", k(4)); }\n' > "$WORK/t.cl"
+if "$CLACK" run "$WORK/t.cl" 2> "$WORK/err"; then echo "FAIL todo! went on"; exit 1; fi
+grep -q "not implemented: later 4" "$WORK/err"
+# A constant of 2^63 or more is not a number below zero to the prover.
+for promise in 'fn f(x: u64) -> u64 ensures { result < 10 } { M }' 'fn f(x: u64) -> u64 { prove! { M < 1 } x }' 'fn f(x: u64) -> u64 ensures { 18446744073709551615u64 < 5 } { x }'; do
+  printf 'const M: u64 = 18446744073709551615;\n%s\nfn main() { println!("{}", f(1)); }\n' "$promise" > "$WORK/v.cl"
+  if "$CLACK" verify --strict "$WORK/v.cl" > "$WORK/out" 2>&1; then cat "$WORK/out"; echo "FAIL proved: $promise"; exit 1; fi
+  if grep -q "[1-9][0-9]* proved, 0 runtime checked, 0 unproved" "$WORK/out"; then cat "$WORK/out"; echo "FAIL proved: $promise"; exit 1; fi
+done
+echo "ok   text, structs, items in functions and lent lists are as in Rust"

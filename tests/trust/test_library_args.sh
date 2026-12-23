@@ -50,7 +50,7 @@ for of, fn in (('Vec', 'container_method'), ('String', 'string_method'), ('Json'
 missing = [(f, n) for f, n in handled if n not in names]
 say(len(handled) > 50 and not missing, f'the table has the {len(handled)} method names that code is generated for', str(missing))
 # ---- every entry, with too few, with too many and with the right number of arguments
-types = {'String': ['String'], 'Vec': ['Vec<String>', '[String; 1]'], 'Map': ['Map<String, String>'], 'Option': ['Option<i64>'], 'Result': ['Result<i64, String>'], 'Json': ['Json'], 'number': ['i64', 'u8']}
+types = {'String': ['String'], 'Vec': ['Vec<String>', '[String; 1]'], 'Map': ['Map<String, String>'], 'Option': ['Option<i64>'], 'Result': ['Result<i64, String>'], 'Json': ['Json'], 'number': ['i64', 'u8'], 'float': ['f64', 'f32']}
 assert set(types) == set(methods)
 def counts(c): return [(k, k < c[0] or k > c[1]) for k in range(max(0, c[0] - 1), c[1] + 2)]
 def args(k): return ', '.join(['1'] * k)
@@ -81,15 +81,16 @@ wrong = [p[1] for p, right in zip(programs, got) if not right]
 say(not wrong, f'{len(programs)} calls on a receiver whose type is found later: the same', '; '.join(wrong[:12]))
 # ---- a method of the program's own with a library name
 setup = {'String': 'let mut x = String::from("Ab,1");', 'Vec': 'let mut x: Vec<String> = vec![String::from("a"), String::from("b")];', 'Map': 'let mut x: Map<String, i64> = Map::new(); x.insert("k", 4);',
-         'Option': 'let x: Option<i64> = Some(3);', 'Result': 'let x: Result<i64, String> = Ok(3);', 'Json': 'let x = std::json::parse("{\\"a\\": [1, 2]}").unwrap();', 'number': 'let x: i64 = 9;'}
-given = {('String', 'push'): "'c'", ('String', 'replace'): '"b", "c"', ('String', 'slice'): '0, 2', ('Vec', 'get'): '1', ('Vec', 'insert'): '0, String::from("z")', ('Vec', 'set'): '0, String::from("z")', ('Vec', 'push'): 'String::from("z")', ('Map', 'insert'): '"k", 9',
-         ('Map', 'set'): '"k", 9', ('Json', 'at'): '0', ('Json', 'set'): '"b", Json::int(5)', ('Json', 'push'): 'Json::int(5)', ('Json', 'eq'): 'Json::int(5)', ('Json', 'unwrap_or'): 'Json::int(5)', ('Option', 'unwrap_or'): '8', ('Result', 'unwrap_or'): '8'}
-before = {('String', 'parse_i64'): 'let x = "41";', ('String', 'parse_f64'): 'let x = "4.5";', ('Json', 'at'): 'let x = std::json::parse("[1, 2]").unwrap();', ('Json', 'push'): 'let x = std::json::parse("[1, 2]").unwrap();',
+         'Option': 'let x: Option<i64> = Some(3);', 'Result': 'let x: Result<i64, String> = Ok(3);', 'Json': 'let x = std::json::parse("{\\"a\\": [1, 2]}").unwrap();', 'number': 'let x: i64 = 9;', 'float': 'let x: f64 = 0.5;'}
+given = {('String', 'push'): "'c'", ('String', 'replace'): '"b", "c"', ('String', 'slice'): '0, 2', ('Vec', 'get'): '1', ('Vec', 'slice'): '0, 1', ('Vec', 'insert'): '0, String::from("z")', ('Vec', 'set'): '0, String::from("z")', ('Vec', 'push'): 'String::from("z")', ('Vec', 'truncate'): '1', ('Vec', 'reserve'): '9', ('Vec', 'remove'): '0', ('Vec', 'swap_remove'): '0', ('Vec', 'swap'): '0, 1', ('Vec', 'resize'): '3, String::from("z")',
+         ('Vec', 'extend'): 'vec![String::from("z")]', ('Vec', 'append'): '&mut vec![String::from("z")]', ('float', 'powi'): '2', ('Map', 'insert'): '"k", 9',
+         ('Map', 'set'): '"k", 9', ('Json', 'at'): '0', ('Json', 'array_get'): '0', ('Json', 'set'): '"b", Json::int(5)', ('Json', 'push'): 'Json::int(5)', ('Json', 'eq'): 'Json::int(5)', ('Json', 'unwrap_or'): 'Json::int(5)', ('Option', 'unwrap_or'): '8', ('Result', 'unwrap_or'): '8'}
+before = {('String', 'parse_i64'): 'let x = "41";', ('String', 'parse_f64'): 'let x = "4.5";', ('Json', 'at'): 'let x = std::json::parse("[1, 2]").unwrap();', ('Json', 'array_get'): 'let x = std::json::parse("[1, 2]").unwrap();', ('Json', 'push'): 'let x = std::json::parse("[1, 2]").unwrap();',
           ('Json', 'as_i64'): 'let x = Json::int(3);', ('Json', 'as_f64'): 'let x = Json::float(3.5);', ('Json', 'as_bool'): 'let x = Json::bool(true);', ('Json', 'as_str'): 'let x = Json::str("s");', ('Json', 'as_string'): 'let x = Json::str("s");',
           ('Result', 'unwrap_err'): 'let x: Result<i64, String> = Err(String::from("e"));', ('Option', 'unwrap_err'): '', ('Json', 'unwrap_err'): ''}
-silent = {'push', 'push_str', 'clear', 'insert', 'set'}
+silent = {'push', 'push_str', 'clear', 'insert', 'set', 'sort', 'sort_unstable', 'reverse', 'truncate', 'reserve', 'extend', 'append', 'swap', 'resize', 'swap_remove'}
 def use(of, n, late):
-    k = takes[of][n][0]; a = given.get((of, n)) or ', '.join(['"b"' if of != 'number' else '2'] * k); call = f'x.{n}({a})'; pre = before.get((of, n), setup[of])
+    k = takes[of][n][0]; a = given.get((of, n)) or ', '.join([{'number': '2', 'float': '1.5'}.get(of, '"b"')] * k); call = f'x.{n}({a})'; pre = before.get((of, n), setup[of])
     if not pre: return ''  # there is no error in one of these
     if late: pre += ' let o = Some(x); match o { Some(x) => {'
     end = '}, None => {} } }' if late else '}'

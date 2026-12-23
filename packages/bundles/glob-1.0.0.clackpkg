@@ -1,0 +1,528 @@
+clack-package 1
+2100 README.md
+160 clack.toml
+14711 src/lib.clack
+
+# glob
+
+Matches file paths against patterns written like shell and `.gitignore` patterns, and lists the files in a folder that match.
+
+## Example
+
+```
+fn main() {
+    println!("{}", glob::matches("src/**/*.{rs,toml}", "src/a/b/lib.rs").unwrap()); // true
+    let paths = vec!["a.rs".to_string(), "b.md".to_string()];
+    for f in glob::filter("*.rs", &paths).unwrap() {
+        println!("{}", f); // a.rs
+    }
+    for f in glob::walk(".", "**/*.rs").unwrap() {
+        println!("{}", f);
+    }
+}
+```
+
+## Pattern
+
+- `*` any run of characters except `/`. `?` one character except `/`.
+- `[abc]`, `[a-z]`, `[!a]` or `[^a]`: one character from or not from the set. `]` first, or `-` first or last, is itself.
+- `**` as a whole folder name: `**/x` matches `x` in any folder, `a/**/b` has any number of folders between, `a/**` matches everything below `a`. Elsewhere it acts like `*`.
+- `{a,b}` alternatives, which may be nested and empty (`x{,y}`).
+- `\` makes the next character plain.
+- Paths use `/`. Matching is by whole character, so non-ASCII text works.
+
+## Functions
+
+- `matches(pattern, path) -> Result<bool, String>`: the pattern must match the whole path.
+- `compile(pattern) -> Result<Pattern, String>` and `is_match(&Pattern, path) -> bool`: compile once, match many times.
+- `filter(pattern, &Vec<String>) -> Result<Vec<String>, String>`: the paths that match, in their order.
+- `walk(folder, pattern) -> Result<Vec<String>, String>`: files below `folder` whose path relative to it matches, sorted. Links are skipped.
+
+Errors name the position of an open `[` or `{`, a backwards range such as `[z-a]`, and a final `\`. A stray `}` or `,` outside braces is plain text.
+
+Matching takes time in proportion to path length times pattern length. `a*a*a*a*a*b` against 10,000 letters `a` is instant.
+
+## Does not do
+
+- No `!` to negate a whole pattern, and no rule that `*` skips names starting with a dot.
+- No case-insensitive matching.
+- `walk` returns files only, never folders, and reads every folder below the start.
+- Link detection compares real paths, because `std::fs` has no link test.
+[package]
+name = "glob"
+version = "1.0.0"
+description = "Shell and .gitignore style path patterns: * ? [a-z] ** {a,b}, filter and folder walk."
+
+[dependencies]
+// Token kinds
+const LIT: i64 = 0;
+const ANY: i64 = 1;
+const CLASS: i64 = 2;
+const STAR: i64 = 3;
+const GSALL: i64 = 4;
+const GSDIR: i64 = 5;
+const OPEN: i64 = 6;
+const COMMA: i64 = 7;
+const CLOSE: i64 = 8;
+const GSBODY: i64 = 9;
+const SLASH: i64 = 47;
+
+pub struct Pattern {
+    kind: Vec<i64>,
+    val: Vec<i64>,
+    next_comma: Vec<i64>,
+    close: Vec<i64>,
+    cls_neg: Vec<bool>,
+    cls_from: Vec<i64>,
+    cls_to: Vec<i64>,
+    ranges: Vec<i64>,
+}
+
+// Code points of a string.
+fn decode(s: &str) -> Vec<i64> {
+    let b = s.as_bytes();
+    let mut out: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c = b[i] as i64;
+        let mut need: usize = 0;
+        let mut cp = c;
+        if c >= 240 {
+            need = 3;
+            cp = c - 240;
+        } else if c >= 224 {
+            need = 2;
+            cp = c - 224;
+        } else if c >= 192 {
+            need = 1;
+            cp = c - 192;
+        }
+        i += 1;
+        while need > 0 && i < b.len() {
+            cp = cp * 64 + (b[i] as i64 - 128);
+            i += 1;
+            need -= 1;
+        }
+        out.push(cp);
+    }
+    out
+}
+
+fn add_token(p: &mut Pattern, kind: i64, val: i64) -> i64 {
+    p.kind.push(kind);
+    p.val.push(val);
+    p.next_comma.push(-1);
+    p.close.push(-1);
+    p.kind.len() as i64 - 1
+}
+
+pub fn compile(pattern: &str) -> Result<Pattern, String> {
+    let c = decode(pattern);
+    let n = c.len();
+    let mut p = Pattern {
+        kind: Vec::new(),
+        val: Vec::new(),
+        next_comma: Vec::new(),
+        close: Vec::new(),
+        cls_neg: Vec::new(),
+        cls_from: Vec::new(),
+        cls_to: Vec::new(),
+        ranges: Vec::new(),
+    };
+    let mut open_tok: Vec<i64> = Vec::new();
+    let mut open_pos: Vec<usize> = Vec::new();
+    let mut last_alt: Vec<i64> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        let ch = c[i];
+        if ch == 92 {
+            if i + 1 >= n {
+                return Err(format!("pattern ends with a backslash at position {}", i));
+            }
+            add_token(&mut p, LIT, c[i + 1]);
+            i += 2;
+        } else if ch == 42 {
+            let mut j = i;
+            while j < n && c[j] == 42 {
+                j += 1;
+            }
+            let at_start = i == 0 || c[i - 1] == SLASH;
+            let at_end = j == n || c[j] == SLASH;
+            if j - i >= 2 && at_start && at_end {
+                if j < n {
+                    add_token(&mut p, GSDIR, 0);
+                    add_token(&mut p, GSBODY, 0);
+                    j += 1;
+                } else {
+                    add_token(&mut p, GSALL, 0);
+                }
+            } else {
+                add_token(&mut p, STAR, 0);
+            }
+            i = j;
+        } else if ch == 63 {
+            add_token(&mut p, ANY, 0);
+            i += 1;
+        } else if ch == 91 {
+            let start = i;
+            let mut j = i + 1;
+            let mut neg = false;
+            if j < n && (c[j] == 33 || c[j] == 94) {
+                neg = true;
+                j += 1;
+            }
+            let from = p.ranges.len() as i64;
+            let mut first = true;
+            loop {
+                if j >= n {
+                    return Err(format!("open [ at position {} has no closing ]", start));
+                }
+                if c[j] == 93 && !first {
+                    break;
+                }
+                first = false;
+                let mut lo = c[j];
+                if lo == 92 && j + 1 < n {
+                    j += 1;
+                    lo = c[j];
+                }
+                j += 1;
+                let mut hi = lo;
+                if j + 1 < n && c[j] == 45 && c[j + 1] != 93 {
+                    hi = c[j + 1];
+                    j += 2;
+                    if hi == 92 && j < n {
+                        hi = c[j];
+                        j += 1;
+                    }
+                }
+                if hi < lo {
+                    return Err(format!("range in [ at position {} runs backwards", start));
+                }
+                p.ranges.push(lo);
+                p.ranges.push(hi);
+            }
+            p.cls_neg.push(neg);
+            p.cls_from.push(from);
+            p.cls_to.push(p.ranges.len() as i64);
+            let ci = p.cls_neg.len() as i64 - 1;
+            add_token(&mut p, CLASS, ci);
+            i = j + 1;
+        } else if ch == 123 {
+            let t = add_token(&mut p, OPEN, 0);
+            open_tok.push(t);
+            last_alt.push(t);
+            open_pos.push(i);
+            i += 1;
+        } else if ch == 44 && open_tok.len() > 0 {
+            let t = add_token(&mut p, COMMA, 0);
+            let prev = last_alt.pop().unwrap();
+            p.next_comma[prev as usize] = t;
+            last_alt.push(t);
+            i += 1;
+        } else if ch == 125 && open_tok.len() > 0 {
+            let t = add_token(&mut p, CLOSE, 0);
+            let o = open_tok.pop().unwrap();
+            open_pos.pop();
+            last_alt.pop();
+            let mut k = p.next_comma[o as usize];
+            while k >= 0 {
+                p.close[k as usize] = t;
+                k = p.next_comma[k as usize];
+            }
+            i += 1;
+        } else {
+            add_token(&mut p, LIT, ch);
+            i += 1;
+        }
+    }
+    if open_tok.len() > 0 {
+        return Err(format!("open {{ at position {} has no closing }}", open_pos[open_pos.len() - 1]));
+    }
+    Ok(p)
+}
+
+fn class_has(p: &Pattern, idx: usize, ch: i64) -> bool {
+    let mut k = p.cls_from[idx] as usize;
+    let end = p.cls_to[idx] as usize;
+    let mut hit = false;
+    while k < end {
+        if ch >= p.ranges[k] && ch <= p.ranges[k + 1] {
+            hit = true;
+        }
+        k += 2;
+    }
+    hit != p.cls_neg[idx]
+}
+
+// Adds state q and every state reachable from it without reading a character.
+fn close_over(p: &Pattern, set: &mut Vec<bool>, todo: &mut Vec<usize>, q0: usize) {
+    todo.push(q0);
+    while todo.len() > 0 {
+        let q = todo.pop().unwrap();
+        if set[q] {
+            continue;
+        }
+        set[q] = true;
+        if q >= p.kind.len() {
+            continue;
+        }
+        let k = p.kind[q];
+        if k == STAR || k == GSALL || k == CLOSE {
+            todo.push(q + 1);
+        } else if k == GSDIR {
+            todo.push(q + 1);
+            todo.push(q + 2);
+        } else if k == OPEN {
+            todo.push(q + 1);
+            let mut a = p.next_comma[q];
+            while a >= 0 {
+                todo.push(a as usize + 1);
+                a = p.next_comma[a as usize];
+            }
+        } else if k == COMMA {
+            todo.push(p.close[q] as usize);
+        }
+    }
+}
+
+// Runs in time proportional to path length times pattern length.
+pub fn is_match(p: &Pattern, path: &str) -> bool {
+    let text = decode(path);
+    let m = p.kind.len();
+    let mut todo: Vec<usize> = Vec::new();
+    let mut cur: Vec<bool> = Vec::new();
+    let mut nxt: Vec<bool> = Vec::new();
+    let mut q: usize = 0;
+    while q <= m {
+        cur.push(false);
+        nxt.push(false);
+        q += 1;
+    }
+    close_over(p, &mut cur, &mut todo, 0);
+    let mut t: usize = 0;
+    while t < text.len() {
+        let ch = text[t];
+        let mut alive = false;
+        let mut q: usize = 0;
+        while q < m {
+            if cur[q] {
+                let k = p.kind[q];
+                if k == LIT && p.val[q] == ch {
+                    close_over(p, &mut nxt, &mut todo, q + 1);
+                } else if k == ANY && ch != SLASH {
+                    close_over(p, &mut nxt, &mut todo, q + 1);
+                } else if k == CLASS && ch != SLASH && class_has(p, p.val[q] as usize, ch) {
+                    close_over(p, &mut nxt, &mut todo, q + 1);
+                } else if k == STAR && ch != SLASH {
+                    close_over(p, &mut nxt, &mut todo, q);
+                } else if k == GSALL {
+                    close_over(p, &mut nxt, &mut todo, q);
+                } else if k == GSBODY {
+                    close_over(p, &mut nxt, &mut todo, if ch == SLASH {
+                        q - 1
+                    } else {
+                        q
+                    });
+                }
+            }
+            q += 1;
+        }
+        let mut q: usize = 0;
+        while q <= m {
+            cur[q] = nxt[q];
+            if nxt[q] {
+                alive = true;
+                nxt[q] = false;
+            }
+            q += 1;
+        }
+        if !alive {
+            return false;
+        }
+        t += 1;
+    }
+    cur[m]
+}
+
+pub fn matches(pattern: &str, path: &str) -> Result<bool, String> {
+    let p = compile(pattern)?;
+    Ok(is_match(&p, path))
+}
+
+pub fn filter(pattern: &str, paths: &Vec<String>) -> Result<Vec<String>, String> {
+    let p = compile(pattern)?;
+    let mut out: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < paths.len() {
+        if is_match(&p, paths[i].as_str()) {
+            out.push(paths[i].clone());
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+// Files under root whose path relative to root (with /) matches. Links are skipped.
+pub fn walk(root: &str, pattern: &str) -> Result<Vec<String>, String> {
+    let p = compile(pattern)?;
+    if !std::fs::is_dir(root) {
+        return Err(format!("'{}' is not a folder", root));
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut todo: Vec<String> = Vec::new();
+    todo.push(String::new());
+    while todo.len() > 0 {
+        let rel = todo.pop().unwrap();
+        let dir = if rel.len() == 0 {
+            root.to_string()
+        } else {
+            std::path::join(root, rel.as_str())
+        };
+        let names = std::fs::read_dir(dir.as_str())?;
+        let real = std::fs::canonicalize(dir.as_str());
+        let mut i: usize = 0;
+        while i < names.len() {
+            let child = std::path::join(dir.as_str(), names[i].as_str());
+            // std::fs has no link test: a link resolves to somewhere other than folder/name.
+            let is_plain = std::fs::canonicalize(child.as_str()) == std::path::join(real.as_str(), names[i].as_str());
+            if is_plain {
+                let rc = if rel.len() == 0 {
+                    names[i].clone()
+                } else {
+                    format!("{}/{}", rel, names[i])
+                };
+                if std::fs::is_dir(child.as_str()) {
+                    todo.push(rc);
+                } else if std::fs::is_file(child.as_str()) && is_match(&p, rc.as_str()) {
+                    out.push(rc);
+                }
+            }
+            i += 1;
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn m(pattern: &str, path: &str) -> bool {
+    matches(pattern, path).unwrap()
+}
+
+#[test]
+fn basic_wildcards() {
+    assert!(m("*.rs", "main.rs"));
+    assert!(!m("*.rs", "src/main.rs"));
+    assert!(m("a?c", "abc"));
+    assert!(!m("a?c", "a/c"));
+    assert!(m("*", ""));
+    assert!(m("", ""));
+    assert!(!m("", "a"));
+    assert!(m("[abc]x", "bx"));
+    assert!(!m("[abc]x", "dx"));
+    assert!(m("[a-z]1", "q1"));
+    assert!(m("[!a]", "b"));
+    assert!(!m("[!a]", "a"));
+    assert!(m("[^a]", "b"));
+    assert!(m("[]]", "]"));
+    assert!(m("[a-]", "-"));
+    assert!(!m("[a-c]", "/"));
+    assert!(m("a\\*b", "a*b"));
+    assert!(!m("a\\*b", "axb"));
+    assert!(m("[\\]]", "]"));
+}
+
+#[test]
+fn double_star_crosses_folders() {
+    assert!(m("**/*.rs", "main.rs"));
+    assert!(m("**/*.rs", "a/b/main.rs"));
+    assert!(m("src/**", "src/a/b.rs"));
+    assert!(m("a/**/b", "a/b"));
+    assert!(m("a/**/b", "a/x/y/b"));
+    assert!(!m("a/**/b", "a/x/yb"));
+    assert!(!m("a/**/b", "ab"));
+    assert!(m("a**b", "axb"));
+    assert!(!m("a**b", "a/b"));
+}
+
+#[test]
+fn alternatives() {
+    assert!(m("*.{rs,toml}", "x.toml"));
+    assert!(m("*.{rs,toml}", "x.rs"));
+    assert!(!m("*.{rs,toml}", "x.md"));
+    assert!(m("{a,b{c,d}}e", "bde"));
+    assert!(m("{a,b{c,d}}e", "ae"));
+    assert!(!m("{a,b{c,d}}e", "be"));
+    assert!(m("x{,y}", "x"));
+    assert!(m("x{,y}", "xy"));
+    assert!(m("a,b", "a,b"));
+    assert!(m("a}", "a}"));
+}
+
+#[test]
+fn errors_name_the_fault() {
+    assert_eq!(compile("ab[c").unwrap_err(), "open [ at position 2 has no closing ]");
+    assert!(matches("a{b,c", "ab").unwrap_err().contains("open { at position 1"));
+    assert!(matches("a{b,{c}", "ab").unwrap_err().contains("open { at position 1"));
+    assert!(compile("a\\").is_err());
+    assert!(compile("[z-a]").unwrap_err().contains("backwards"));
+    assert!(compile("[!").is_err());
+}
+
+#[test]
+fn not_ascii() {
+    assert!(m("caf?", "café"));
+    assert!(m("[é-ü]x", "ñx"));
+    assert!(m("日本/*", "日本/語"));
+    assert!(!m("a?", "a/"));
+}
+
+#[test]
+fn bad_patterns_do_not_explode() {
+    let mut text = String::new();
+    let mut i = 0;
+    while i < 10000 {
+        text.push('a');
+        i += 1;
+    }
+    assert!(!m("a*a*a*a*a*b", text.as_str()));
+    assert!(m("a*a*a*a*a*", text.as_str()));
+    assert!(!m("{a,a}{a,a}{a,a}{a,a}{a,a}{a,a}{a,a}{a,a}b", text.as_str()));
+    assert!(m("**/**/**/**/a*", text.as_str()));
+}
+
+#[test]
+fn filter_a_large_list() {
+    let mut paths: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < 100000 {
+        paths.push(format!("src/d{}/f{}.{}", i % 50, i, if i % 4 == 0 {
+            "rs"
+        } else {
+            "md"
+        }));
+        i += 1;
+    }
+    let got = filter("src/**/*.rs", &paths).unwrap();
+    assert_eq!(got.len(), 25000);
+    assert_eq!(got[0], "src/d0/f0.rs");
+    assert!(filter("a[", &paths).is_err());
+    assert_eq!(filter("*", &Vec::new()).unwrap().len(), 0);
+}
+
+#[test]
+fn walk_skips_links() {
+    let root = std::path::join(std::env::temp_dir().as_str(), "clack-glob-walk-test");
+    let _ = std::fs::remove_dir_all(root.as_str());
+    std::fs::create_dir_all(std::path::join(root.as_str(), "a/b").as_str()).unwrap();
+    std::fs::write(std::path::join(root.as_str(), "top.rs").as_str(), "x").unwrap();
+    std::fs::write(std::path::join(root.as_str(), "a/one.rs").as_str(), "x").unwrap();
+    std::fs::write(std::path::join(root.as_str(), "a/b/two.rs").as_str(), "x").unwrap();
+    std::fs::write(std::path::join(root.as_str(), "a/b/three.md").as_str(), "x").unwrap();
+    std::process::shell(format!("ln -s {}/top.rs {}/a/link.rs && ln -s {} {}/a/dirlink", root, root, root, root).as_str());
+    assert_eq!(walk(root.as_str(), "**/*.rs").unwrap(), vec!["a/b/two.rs".to_string(), "a/one.rs".to_string(), "top.rs".to_string()]);
+    assert_eq!(walk(root.as_str(), "a/*").unwrap(), vec!["a/one.rs".to_string()]);
+    assert!(walk(root.as_str(), "[").is_err());
+    assert!(walk(std::path::join(root.as_str(), "nope").as_str(), "*").unwrap_err().contains("not a folder"));
+    let _ = std::fs::remove_dir_all(root.as_str());
+}

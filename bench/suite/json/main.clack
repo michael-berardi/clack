@@ -1,0 +1,14 @@
+fn main() {
+    let mut doc = String::new();
+    doc.push('[');
+    for i in 0..95000 {
+        if i > 0 { doc.push(','); }
+        doc.push_str(&format!("{{\"id\":{},\"name\":\"item{}\",\"tags\":[\"a\",\"b\",\"c\"],\"nested\":{{\"x\":{},\"y\":[1,2,3],\"ok\":true,\"none\":null}}}}", i, i, i % 100));
+    }
+    doc.push(']');
+    let in_len = doc.len();
+    let v = std::json::parse(doc).unwrap();
+    let n = v.len();
+    let out = std::json::stringify(v);
+    println!("in={} items={} out={}", in_len, n, out.len());
+}

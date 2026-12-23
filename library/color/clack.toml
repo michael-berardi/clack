@@ -1,0 +1,6 @@
+[package]
+name = "color"
+version = "1.0.0"
+description = "Terminal text styles that turn off for NO_COLOR and pipes, plus visible width and strip."
+
+[dependencies]
