@@ -1730,6 +1730,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if (eq(n, "extend") && e->arg_count == 1 && (text(base) || element(base) || in_library(g, type_item(g, base))) && is(plain(infer(g, e->args[0], NULL)), "Option")) {  /* one or none */
         Expr *of = e->args[0]; e->args[0] = method_expr(g, of, "many__", NULL, of->span);
     }
+    if (eq(n, "clone") && !e->arg_count && resolve(on)->kind == TY_REF && resolve(on)->stands && !resolve(on)->is_mut) { struct Site *s = e->site; Expr own = *callee(e); *e = own; if (s && !e->site) e->site = s; return on; }  /* of a `T` that is a `&` */
     if (eq(n, "clone") && !e->arg_count && twice(on)) { struct Site *s = e->site; *e = *unary(g, TOK_STAR, false, moved(g, callee(e))); e->site = s; return infer_any(g, e, want); }  /* of a `&&T`: the `&T` */
     if (eq(n, "clone") && !e->arg_count && resolve(on)->kind == TY_REF && !resolve(on)->is_mut && callee(e)->kind == EXPR_UNARY && callee(e)->op == TOK_STAR && (stands_for_ref(g, on) || implements(g, base, named(g, "Clone", 0, NULL, NULL), NULL, NULL) == NO)) { struct Site *s = e->site; *e = *callee(e); if (s) e->site = s; return on; }
     if (shares(base) && eq(n, "as_ref") && !e->arg_count && base->arg_count) {
@@ -1919,6 +1920,10 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if (find_method(g, base, n, NULL, &f)) {
         /* `self` or `&mut self` of a trait that both `T` and `&T` have: it is the one of the reference */
         Found r; T *whole = resolve(on);
+        /* What a `&` stands for a type parameter with is the parameter's: `g.n()` of a `G: Tr` is what `Tr` does for the `&`. */
+        T *stands = whole; while (stands->kind == TY_REF && !stands->stands) stands = resolve(stands->inner);
+        if (!opened && stands->kind == TY_REF && (f.im ? f.im->trait != NULL && f.im->of->kind != TY_REF : f.trait && base->kind == TY_DYN) &&
+            find_method(g, stands, n, named(g, f.trait ? f.trait->name : f.im->trait->name, 0, NULL, NULL), &r) && r.im && !in_library(g, r.im->it) && r.im->of && resolve(r.im->of)->kind == TY_REF) f = r;
         Param *me = f.fn->param_count && f.fn->params[0].is_self ? &f.fn->params[0] : NULL;
         if (!opened && f.trait && !eq(f.trait->name, "Iterator") && (f.im ? f.im->of->kind != TY_REF : base->kind == TY_DYN) && me && (!me->self_ref || me->self_mut))
             for (T *t = whole; t->kind == TY_REF; t = resolve(t->inner)) {
@@ -3249,7 +3254,7 @@ static Item *fn_copy(G *g, Item *like, Sub *s, T *self, bool no_body, const char
         Sub *n = NEW(Sub); *n = *u; *up = n; up = (Sub **)&n->up; if (self) n->self = self;
         n->types = u->count ? arena_alloc(g->a, sizeof(T *) * (size_t)u->count) : NULL;
         for (int i = 0; i < u->count; ++i) {
-            n->types[i] = settled(g, u->types[i]);
+            n->types[i] = settled(g, u->types[i]); if (n->types[i] && n->types[i]->kind == TY_REF) { if (n->types[i] == u->types[i]) { T *own = NEW(T); *own = *n->types[i]; n->types[i] = own; } n->types[i]->stands = true; }
             if (open_part(n->types[i])) {
                 error(g, at, "CL3003", fmt(g, "it is not known here what `%s` of `%s` stands for", u->names[i], source(like)), "Write it out: `f::<T>(..)`, or `let x: T = ..`.");
                 sb_free(&b); return NULL;
@@ -3752,7 +3757,8 @@ static void finish_site(G *g, Expr *e, struct Site *s) {
         if (of && of->kind == TY_DYN) {
             Item *tr = NULL; T *ref_ = NULL;
             for (int i = 0; i < of->arg_count && !tr; ++i) { Item *t = trait_named(g, of->args[i]->name); ref_ = of->args[i]; if (member(t, source(s->fn), ITEM_FN) == s->fn) tr = t; for (int k = 0; t && !tr && k < t->bound_count; ++k) { Item *up = trait_named(g, t->bounds[k].trait->name); if (member(up, source(s->fn), ITEM_FN) == s->fn) { tr = up; ref_ = t->bounds[k].trait; } } }
-            Item *fn = dyn_fn(g, of, dyn_way(callee(e)->known), s->fn, ref_); e->method_name = e->str_val = fn->name; return;
+            T *way = callee(e)->known; for (Expr *x = callee(e); x && x->kind == EXPR_UNARY && x->op == TOK_STAR && resolve(way) && resolve(way)->kind == TY_DYN && operand(x)->known; x = operand(x)) way = operand(x)->known;  /* `(**self).n()` */
+            Item *fn = dyn_fn(g, of, dyn_way(way), s->fn, ref_); e->method_name = e->str_val = fn->name; return;
         }
         Item *fn = meant(g, s->fn, s->im, s->sub, s->self, s->type, at, &natural);
         if (!fn) return;
@@ -3980,7 +3986,11 @@ static void dispatch(G *g) {
                 Expr **args = NULL; int n = 0; ADD(args, n, x); for (int k = 0; k < body->arg_count; ++k) ADD(args, n, body->args[k]);
                 body->args = args; body->arg_count = n;
             }
-            else if (*v->name == 'V') body = arm_body(g, f, source(f->like), name_expr(g, "x__", at));
+            else if (*v->name == 'V') {
+                Expr *x = name_expr(g, "x__", at); Found own; T *in_box_ = !f->way && !in_box(f->like) ? named(g, "Box", 1, f->of->of[i], NULL) : NULL;
+                if (in_box_ && find_method(g, in_box_, source(f->like), named(g, f->trait->name, 0, NULL, NULL), &own) && own.im && !in_library(g, own.im->it) && is(resolve(own.im->of), "Box")) { x = unary(g, TOK_STAR, false, x); if (f->like->params[0].self_ref) x = unary(g, TOK_STAR, false, x); }  /* not the one that Boxes have */
+                body = arm_body(g, f, source(f->like), x);
+            }
             else {
                 Item *to = f->of->item[eq(v->name, "OfBox") ? 0 : 2], *fn = dyn_fn(g, f->of->type, eq(v->name, "OfBox") ? 0 : 2, f->like, f->trait);
                 (void)to; body = arm_body(g, f, fn->name, name_expr(g, "x__", at)); body->known = f->fn->ret_type ? f->fn->ret_type : unit(g);

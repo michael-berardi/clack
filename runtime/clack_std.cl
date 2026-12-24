@@ -1962,7 +1962,7 @@ impl ToSocketAddrs for (Ipv6Addr, u16) { type Iter = SocketAddrs; fn to_socket_a
 impl ToSocketAddrs for SocketAddr { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { std__one_addr(*self) } }
 impl ToSocketAddrs for SocketAddrV4 { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { std__one_addr(SocketAddr::V4(*self)) } }
 impl ToSocketAddrs for SocketAddrV6 { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { std__one_addr(SocketAddr::V6(*self)) } }
-impl ToSocketAddrs for Vec<SocketAddr> { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { Ok(SocketAddrs { all: self.clone(), at: 0 }) } }
+impl ToSocketAddrs for Vec<SocketAddr> { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { Ok(SocketAddrs { all: self.to_vec(), at: 0 }) } }
 
 // Tries one address after the other. `what`: 0 connects, 1 listens.
 fn std__net_open<A: ToSocketAddrs>(to: A, what: i64) -> Result<i64, Error> {
