@@ -1393,8 +1393,10 @@ static void statement(Parser *p, Expr *e) {
         s->let_mut = s->let_pat->is_mut;
         p->module->abstract |= s->let_pat->kind == PAT_SLICE;  /* how many there are is said by a type */
         if (eat(p, TOK_COLON)) s->let_type = parse_type(p);
-        if (eat(p, TOK_EQ)) s->let_init = expression(p);
-        else {  /* `let x;`: what is put there later says the type */
+        if (eat(p, TOK_EQ)) {
+            s->let_init = expression(p);
+            p->module->keeps_chars |= s->let_init && s->let_init->kind == EXPR_METHOD_CALL && !strcmp(s->let_init->method_name, "chars");
+        } else {  /* `let x;`: what is put there later says the type */
             bool names = s->let_pat->kind == PAT_TUPLE && !s->let_type;
             for (int i = 0; names && i < s->let_pat->sub_count; ++i) names = s->let_pat->subpats[i]->kind == PAT_IDENT;
             if (names && s->let_pat->sub_count && kind(p) == TOK_SEMI) {  /* `let (a, b);`: one after the other */
@@ -2597,6 +2599,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         if ((*e->method_name < '0' || *e->method_name > '9') && eat(p, TOK_LPAREN)) {
             e->kind = EXPR_METHOD_CALL;
             e->callee = left;
+            if (!strcmp(e->method_name, "as_str") && ((p->module->keeps_chars && left->kind == EXPR_IDENT) || (left->kind == EXPR_METHOD_CALL && !strcmp(left->method_name, "chars")))) { library_name(p, "len_utf8"); p->module->abstract = true; }  /* rest_of_text.h */
             library_name(p, e->method_name); if (!strcmp(e->method_name, "cast") || (!strcmp(e->method_name, "as_bytes") && left->kind != EXPR_STR)) p->module->abstract = true;
             arguments(p, e, TOK_RPAREN);
             if (e->arg_count == 1 && strlen(e->method_name) == 2 && strstr("eq ne lt le gt ge", e->method_name)) p->module->abstract = true;  /* `n.eq(&0)` */

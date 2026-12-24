@@ -60,7 +60,7 @@ static bool given_up_on(Views *v,Held *h) { return h->inside!=v->inside || (*h->
 static Root named_root(Views *v,Held *h) {
     if (!h || given_up_on(v,h)) return COPIED;
     if (h->param) return lent_text(h->type)?LASTS:named_text(h->type)?OWN_PLACE:of_views(v,h->type)==1 && only_views(h->texts)?LASTS:COPIED;  /* a `&&str` may point to a copy */
-    return only_views(h->texts) || *h->texts==A_POINTER?LASTS:*h->texts==ITS_OWN?OWN_PLACE:COPIED;
+    return only_views(h->texts) || *h->texts==A_POINTER?LASTS:*h->texts==ITS_OWN && !lent_text(h->type)?OWN_PLACE:COPIED;  /* a `&str` that is a copy here is not in the program's sight: the borrow checker looks at what it was cut from */
 }
 static TypeExpr *of_field(Views *v,Expr *e);
 static bool is_text(Views *v,Expr *e);
@@ -93,6 +93,12 @@ static TypeExpr *type_of(Views *v,Expr *e) {
     if (dereference(e)) { TypeExpr *t=type_of(v,operand(e)); return t && t->kind==TY_REF?t->inner:t; }
     if (e->kind==EXPR_METHOD_CALL && !e->arg_count && (clack_trims(name(e)) || eq(name(e),"as_str")) && is_text(v,e->callee?e->callee:e->lhs)) return new_type(v->l,TY_REF,NULL,new_type(v->l,TY_NAMED,"String",NULL));
     return e->full;
+}
+/* The same, but a `&str` where Rust says so, though it is a text of its own here: `chars.as_str()`. */
+static TypeExpr *said_type(Views *v,Expr *e) {
+    TypeExpr *t=type_of(v,e),*said=e?(TypeExpr *)found_out(e->known):NULL;
+    if (!named_text(t) || !said || said->kind!=TY_REF || said->is_mut) return t;
+    TypeExpr *in=(TypeExpr *)found_out(said->inner); return named_text(in)?new_type(v->l,TY_REF,NULL,in):t;
 }
 static bool is_text(Views *v,Expr *e) {
     if (!e) return false;
@@ -423,7 +429,7 @@ static void statement(Views *v,Stmt *st) {
             if (!views) comes(v,to,named_text(t)?ITS_OWN:NOT_KNOWN);
             text_goes(v,st->let_init,views?to:kept);
             if (v->marking) p->text=only_views(&p->texts)?TEXT_VIEW:0;
-            name_text(v,p->name,&p->texts,t?t:type_of(v,st->let_init),p,false,st->let_mut || p->is_mut);
+            name_text(v,p->name,&p->texts,t?t:said_type(v,st->let_init),p,false,st->let_mut || p->is_mut);
         } else {
             unsigned char *from=views && st->let_init?&st->let_init->texts:v->none;
             text_goes(v,st->let_init,views?to_place(from):kept);

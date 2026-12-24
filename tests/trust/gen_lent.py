@@ -15,6 +15,19 @@ SOURCES = {
  'part':     ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', '&o[1..]', 'str', 'o.clear()'),
  'trim':     ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', 'o.trim()', 'str', 'o.push_str("x")'),
  'split':    ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', "o.split(' ').next().unwrap()", 'str', 'o.clear()'),
+ 'trim_fn': ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', "o.trim_start_matches(|c: char| c == 'a')", 'str', 'o.clear()'),
+ 'trim_end_fn': ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', "o.trim_end_matches(|c: char| c == '1')", 'str', 'o.clear()'),
+ 'strip_fn': ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', "o.strip_prefix(|c: char| c == 'a').unwrap()", 'str', 'o.clear()'),
+ 'strip': ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', 'o.strip_prefix("ab ").unwrap()', 'str', 'o.clear()'),
+ 'split_fn': ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', "o.split(|c: char| c == ' ').last().unwrap()", 'str', 'o.clear()'),
+ 'words': ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', 'o.split_whitespace().nth(1).unwrap()', 'str', 'o.clear()'),
+ 'lines': ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', 'o.lines().next().unwrap()', 'str', 'o.clear()'),
+ 'once': ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', "o.split_once(' ').unwrap().1", 'str', 'o.clear()'),
+ 'rsplit': ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', "o.rsplitn(2, ' ').next().unwrap()", 'str', 'o.clear()'),
+ 'split_at': ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', 'o.split_at(3).1', 'str', 'o.clear()'),
+ 'chars': ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', '{ let mut i = o.chars(); i.next(); i.as_str() }', 'str', 'o.clear()'),
+ 'get_part': ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', 'o.get(1..).unwrap()', 'str', 'o.clear()'),
+ 'matched': ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', "o.matches(|c: char| c == 'b').next().unwrap()", 'str', 'o.clear()'),
  'element':  ('Vec<String>', 'vec![format!("abcdefghijklmnopqrstuvwxyz{}", 1), format!("bcdefghijklmnopqrstuvwxyza{}", 2)]', '&o[0]', 'String', 'o.clear()'),
  'get':      ('Vec<String>', 'vec![format!("abcdefghijklmnopqrstuvwxyz{}", 1), format!("bcdefghijklmnopqrstuvwxyza{}", 2)]', 'o.get(1).unwrap()', 'String', 'o.push(String::new())'),
  'first':    ('Vec<String>', 'vec![format!("abcdefghijklmnopqrstuvwxyz{}", 1), format!("bcdefghijklmnopqrstuvwxyza{}", 2)]', 'o.first().unwrap()', 'String', 'o.remove(0)'),
@@ -59,6 +72,8 @@ WAYS = {
  'break_named': 'loop { let t = E; if c { break t; } }', 'break_star': 'loop { let t = E; let k = &t; if c { break *k; } }', 'set_named': '{ let mut t = D; for _ in 0..2 { let k = E; t = k; } t }', 'while_let': '{ let mut t = D; let mut n = Some(E); while let Some(x) = n.take() { t = x; } t }',
  'set_star': '{ let mut t = D; { let k = E; let u = &k; t = *u; } t }', 'arm_deep': 'if c { match Some(E) { Some(x) => { let y = x; y } None => D } } else { D }', 'shadow': '{ let t = E; let t = { t }; let t = t; t }', 'tuple_let': '{ let t = (D, E); let (_, x) = t; x }',
  'tuple_ref': '{ let t = (D, E); let (_, x) = &t; *x }', 'struct_let': '{ let s = S { r: E }; let S { r } = s; r }', 'struct_ref': '{ let s = S { r: E }; let S { r } = &s; *r }', 'list_iter': '{ let l = vec![D, E]; let mut t = D; for x in &l { t = *x; } t }', 'fold': '[E].iter().fold(D, |_, x| *x)',
+ 'then_some': 'c.then_some(E).unwrap()', 'then': 'c.then(|| E).unwrap()', 'wrapped': 'wrap(E).unwrap()', 'paired': 'pair(E).0', 'generic': 'same(E)', 'generic_opt': 'some(E).unwrap()', 'by_method': 'S { r: D }.other(E)', 'xor': 'Some(E).xor(None).unwrap()', 'zip': 'Some(E).zip(Some(1)).unwrap().0', 'result': 'Some(E).ok_or(1).unwrap()',
+ 'map_or': 'Some(1).map_or(D, |_| E)', 'or_else': 'None.or_else(|| Some(E)).unwrap()', 'take': '{ let mut k = Some(E); k.take().unwrap() }', 'pushed': '{ let mut l = Vec::new(); l.push(E); l.pop().unwrap() }', 'max_by': '[E].iter().copied().max_by_key(|_| 1).unwrap()',
  'closure_arg': '(|x| x)(E)', 'return': '(|| { if c { return E; } D })()',
  'case': 'match (Q::A(E)) { Q::A(x) => x, Q::B => D }',
 }
@@ -85,7 +100,8 @@ ENDS = {
  'fine':      'let mut o: O = NEW; { let r = WAY; show(r); } CHANGE; show_o(&o);',
  'fine_two':  'let o: O = NEW; let r = WAY; let q = WAY; show(r); show(q); show_o(&o);',
 }
-PRINTS = {'whole': 'ab cdefghijklmnopqrstuvwxyz1', 'text': 'ab cdefghijklmnopqrstuvwxyz1', 'trim': 'ab cdefghijklmnopqrstuvwxyz1', 'part': 'b cdefghijklmnopqrstuvwxyz1', 'split': 'ab', 'get': 'bcdefghijklmnopqrstuvwxyza2', 'max': 'bcdefghijklmnopqrstuvwxyza2'}
+PRINTS = {'trim_fn': 'b cdefghijklmnopqrstuvwxyz1', 'trim_end_fn': 'ab cdefghijklmnopqrstuvwxyz', 'strip_fn': 'b cdefghijklmnopqrstuvwxyz1', 'strip': 'cdefghijklmnopqrstuvwxyz1', 'split_fn': 'cdefghijklmnopqrstuvwxyz1', 'words': 'cdefghijklmnopqrstuvwxyz1', 'lines': 'ab cdefghijklmnopqrstuvwxyz1', 'once': 'cdefghijklmnopqrstuvwxyz1', 'rsplit': 'cdefghijklmnopqrstuvwxyz1', 'split_at': 'cdefghijklmnopqrstuvwxyz1', 'chars': 'b cdefghijklmnopqrstuvwxyz1', 'get_part': 'b cdefghijklmnopqrstuvwxyz1', 'matched': 'b',
+ 'whole': 'ab cdefghijklmnopqrstuvwxyz1', 'text': 'ab cdefghijklmnopqrstuvwxyz1', 'trim': 'ab cdefghijklmnopqrstuvwxyz1', 'part': 'b cdefghijklmnopqrstuvwxyz1', 'split': 'ab', 'get': 'bcdefghijklmnopqrstuvwxyza2', 'max': 'bcdefghijklmnopqrstuvwxyza2'}
 LASTS = {'P': '&p', 'Vec<i64>': '&w', '[i64; 2]': '&a2', '(String, i64)': '&t2', 'Option<String>': '&o2', 'String': '&d', 'str': 'd.as_str()', 'i64': '&k', '[i64]': '&w[..]'}
 def program(source, way, end):
     owner, new, e, t, change = SOURCES[source]; d = LASTS[t]
@@ -98,11 +114,15 @@ def program(source, way, end):
 #[derive(Debug)] struct P {{ s: String, v: Vec<i64> }}
 impl P {{ fn name(&self) -> &str {{ &self.s }} fn grow(&mut self) {{ self.s.push('x'); self.v.push(1); }} }}
 struct S<'a> {{ r: &'a {t} }}
-impl<'a> S<'a> {{ fn get(&self) -> &'a {t} {{ self.r }} }}
+impl<'a> S<'a> {{ fn get(&self) -> &'a {t} {{ self.r }} fn other(&self, x: &'a {t}) -> &'a {t} {{ x }} }}
 enum Q<'a> {{ A(&'a {t}), B }}
 fn id(x: &{t}) -> &{t} {{ x }}
 fn id2<'a, 'b>(x: &'b &'a {t}) -> &'b &'a {t} {{ x }}
 fn one_of<'a>(c: bool, a: &'a {t}, b: &'a {t}) -> &'a {t} {{ if c {{ a }} else {{ b }} }}
+fn wrap(x: &{t}) -> Option<&{t}> {{ Some(x) }}
+fn pair(x: &{t}) -> (&{t}, i32) {{ (x, 1) }}
+fn same<X>(x: X) -> X {{ x }}
+fn some<X>(x: X) -> Option<X> {{ Some(x) }}
 fn show(x: &{t}) {{ println!("{{:?}}", x); }}
 fn show_o(_: &{owner}) {{ println!("owner"); }}
 {back}

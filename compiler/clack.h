@@ -641,6 +641,7 @@ struct Item {
     int package;            /* the package it is in; 0 for the project itself */
     char *c_name;           /* functions: the C symbol of a #[no_mangle] one */
     bool gives_inner;       /* generic.c: by its types, no argument is lent by what it returns; only what is found in one can be */
+    uint64_t given_whole;   /* .. but the ones that are written `x: T` in there: what is returned can be that value itself, and T a reference */
     bool for_types;         /* generic.c made it, for certain types: one for both `&String` and `&str` */
     char *link_name;        /* a C function known by another name there; its texts, bytes and callbacks are passed as C does */
     int number;             /* mir.c: its place among all_fns, plus one */
@@ -761,6 +762,7 @@ typedef struct ModuleAst {
     bool serde;             /* it names serde_json */
     bool abstract;     /* it has type parameters, traits or the like: generic.c has work to do */
     bool per_thread;        /* it has a thread_local!, which is written with the library */
+    bool keeps_chars;       /* `let mut c = s.chars();` */
     int callables;     /* how many `Fn(..)` are in it that are not written out */
 } ModuleAst;
 
