@@ -1654,7 +1654,8 @@ static bool expand_entry(const ClosureEnv *v,Expr *e) {
     if (!on || on->kind!=EXPR_METHOD_CALL || !eq(on->method_name,"entry") || on->arg_count!=1 || !from_library(x,on) || e->arg_count!=!eq(e->method_name,"or_default")) return false;
     char *map=fresh(x,"map"),*key=fresh(x,"key"),*slot=fresh(x,"value");
     Expr *lent_it=un(x,TOK_AMP,receiver(on),true); lent_it->span=on->span;
-    let(x,map,false,NULL,lent_it); let(x,key,false,NULL,on->args[0]);
+    let(x,map,false,NULL,lent_it); x->cur->stmts[x->cur->stmt_count-1]->whole=true;  /* a guard it goes through is there until all of this is done */
+    let(x,key,false,NULL,on->args[0]); x->cur->stmts[x->cur->stmt_count-1]->whole=true;
     Expr *value=NULL,*none=block(x),*cur=x->cur;
     if (eq(e->method_name,"or_insert") && !simple(e->args[0])) { char *k=fresh(x,"value"); let(x,k,false,NULL,e->args[0]); value=id(x,k); }
     x->cur=none;
@@ -1833,7 +1834,7 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
         } else {
             char *n=fresh(x,p->name); TypeExpr *t=p->type; x->self=self; t=copy_type(x,t); x->self=NULL;
             if (i<off && p->self_ref) a=un(x,TOK_AMP,refers?un(x,TOK_STAR,a,false):a,p->self_mut);
-            let(x,n,p->is_mut && !p->self_ref,t && t->kind!=TY_INFER && !(library && i<off)?t:NULL,a); to=id(x,n);
+            let(x,n,p->is_mut && !p->self_ref,t && t->kind!=TY_INFER && !(library && i<off)?t:NULL,a); x->cur->stmts[x->cur->stmt_count-1]->whole=true; to=id(x,n);
         }
         *one=(Subst){p->name,to,s,false}; s=one;
     }
