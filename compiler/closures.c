@@ -81,6 +81,7 @@ static void goes(Ways *w,const Expr *e,int into) {
             if (q<0 && !literal) { goes(w,e->args[i],into); continue; }
             for (int k=0;k<w->n && p<0;k++) {
                 Taker *t=&w->t[k]; int off=method && t->f->param_count && t->f->params[0].is_self;
+                bool on=t->f->param_count && t->f->params[0].is_self; if (method?!on:on && f->path_len<2) continue;  /* a method and a function of one name */
                 if (t->param!=i+off || t->f->param_count!=e->arg_count+off || !eq(t->f->name,n)) continue;
                 known=true; ADD(w->a,w->calls,w->call_count,((Goes){w->first,k}));
                 if (q>=0) ADD(w->a,w->flow,w->flows,((Goes){q,k})); else goes(w,arg->rhs,k);
@@ -408,6 +409,10 @@ static Expr *copy(X *x,Expr *e,const Subst *s) {
             Expr *r=copy(x,k->to,NULL); x->self=self; x->other=other; x->ready=ready; if (r->kind!=EXPR_CLOSURE) r->span=e->span; r->for_var=e->for_var; return r;
         }
         note_free(x,n);
+    }
+    if (e->kind==EXPR_UNARY && e->op==TOK_STAR && plain_ident(e->rhs?e->rhs:e->lhs)) {  /* `*p` of a `p` that is a `&` to what stands here for itself */
+        Expr *p=e->rhs?e->rhs:e->lhs; const Subst *k=s; while (k && !eq(k->from,name_of(p))) k=k->next;
+        if (k && k->lent) return copy(x,p,s);
     }
     Expr *r=arena_alloc(x->a,sizeof(*r)); *r=*e;
     if (x->ready) r->span=x->at;
@@ -1737,6 +1742,9 @@ static bool expand_ready(const ClosureEnv *v,Expr *e) {
 /* `f(a, b)` of a variable that holds a closure: its body, with what it was made with. */
 static bool expand_call(const ClosureEnv *v,Expr *e) {
     Expr *f=e->kind==EXPR_CALL?e->callee?e->callee:e->lhs:NULL;
+    if (plain_ident(f) && !v->held(v->sema,name_of(f)) && v->local(v->sema,name_of(f),NULL) && v->own(v->sema,"call__",f)) {  /* a closure that is a value, given to a function that is written out here */
+        Expr *now=method(start(v,e),f,"call__",NULL,NULL); now->args=e->args; now->arg_count=e->arg_count; become(e,now); return false;
+    }
     if (!f || !(f->kind==EXPR_CLOSURE || (plain_ident(f) && v->held(v->sema,name_of(f))))) return false;
     X *x=start(v,e); Elem args[16]; if (e->arg_count>16) { fail(x,e->span,"CL3006","wrong number of arguments",NULL); return true; }
     for (int i=0;i<e->arg_count;i++) args[i]=kept(x,(Elem){e->args[i],NULL,NULL},"value");
