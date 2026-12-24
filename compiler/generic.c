@@ -4197,14 +4197,14 @@ static void make_cell(G *g, Item *it) {
     Item *make = NEW(Item), *cell = NEW(Item); Expr *in = it->init_expr;
     if (is(t, "LazyLock__std") && in->kind == EXPR_CALL && in->arg_count == 1 && eq(name_of(callee(in)), "new")) {  /* `LazyLock::new(|| ..)`: the static itself is made that late */
         Item *of = NEW(Item); Expr *f = in->args[0], *run = f->kind == EXPR_CLOSURE ? f->rhs : call_expr(g, f, NULL, f->span);
-        of->kind = ITEM_FN; of->span = it->span; of->module = it->module; of->package = it->package; of->ret_type = t->arg_count ? t->args[0] : NULL;
+        of->kind = ITEM_FN; of->span = it->span; of->module = it->module; of->package = it->package; of->is_pub = it->is_pub; of->ret_type = t->arg_count ? t->args[0] : NULL;
         of->name = fmt(g, "lazy__%s", it->name); of->source_name = it->source_name ? it->source_name : it->name;
         of->body = run->kind == EXPR_BLOCK ? run : node(g, EXPR_BLOCK, it->span); if (of->body != run) of->body->tail_expr = run;
         ADD(g->p->all_fns, g->p->fn_count, of);
         Expr *n = name_expr(g, of->name, it->span); n->names_item = true;
         it->init_expr = call_expr(g, path_expr(g, "LazyLock__std", "made__", it->span), call_expr(g, n, NULL, it->span), it->span);
     }
-    make->kind = ITEM_FN; make->for_static = !it->per_thread; make->span = it->span; make->module = it->module; make->package = it->package; make->ret_type = t;
+    make->kind = ITEM_FN; make->for_static = !it->per_thread; make->span = it->span; make->module = it->module; make->package = it->package; make->is_pub = it->is_pub; make->ret_type = t;
     make->name = fmt(g, "make__%s", it->name); make->source_name = it->source_name ? it->source_name : it->name;
     *cell = *make; cell->name = fmt(g, "cell__%s", it->name); cell->is_cell = true; cell->per_thread = it->per_thread; cell->ret_type = ref(g, t, it->is_mut_static);
     make->body = node(g, EXPR_BLOCK, it->span); make->body->tail_expr = it->init_expr;

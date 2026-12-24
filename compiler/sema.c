@@ -308,7 +308,7 @@ static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *
             ADD(p->all_impls,p->impl_count,it);
             for (int j=0;j<it->method_count;j++) {
                 if (find(it->methods,j,it->methods[j]->name)) duplicate(s,it->methods[j]->span,it->methods[j]->name);
-                if (it->methods[j]->kind!=ITEM_FN) { it->methods[j]->source_name=it->methods[j]->name; continue; }  /* a type or a constant of the impl: see generic.c */
+                if (it->methods[j]->kind!=ITEM_FN) { Item *c=it->methods[j]; c->source_name=c->name; c->module=s->mod_name; c->package=s->package; c->is_pub|=it->trait_ref!=NULL; continue; }  /* a type or a constant of the impl: see generic.c */
                 function(s,m,it->methods[j],false,false);
                 it->methods[j]->is_method=true; it->methods[j]->is_pub|=it->trait_ref!=NULL;
             }
@@ -1368,8 +1368,14 @@ static Item *ambiguous(Sema *s,Expr *e,const char *name,bool report) {
 }
 #include "stdlib_sema.h"
 /* What a package does not mark `pub` is its own business, and may change with any version of it. */
+/* The value of a constant, the default of a trait and the copy of a generic function are looked at from elsewhere, too: what
+ * counts is also the package whose file the name is written in. */
+static bool written_in(Sema *s,Span at,int package) {
+    for (int i=0;i<s->p->module_count;i++) if (s->p->modules[i]->file_id==at.file_id) return package_of(s,s->p->modules[i]->path)==package;
+    return false;
+}
 static void for_all_to_use(Sema *s,Item *it,const char *here,Expr *e) {
-    if (s->packages && !(e && e->handed_over) && !it->is_pub && it->package!=package_of(s,here))
+    if (s->packages && !(e && e->handed_over) && !it->is_pub && it->package!=package_of(s,here) && !(e && e->span.file_id && written_in(s,e->span,it->package)))
         error(s,"CL3011",e?e->span:(Span){0},"private to its package; only what is marked `pub` can be used from another",it->source_name);
 }
 static Item *type_named(Sema *s,const char *n);
