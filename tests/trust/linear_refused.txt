@@ -68,8 +68,8 @@ CL4002 closure: called twice | fn f() { let s = one(); let g = move || close(s);
 CL4001 closure: never called | fn f() { let s = one(); let g = move || close(s); }
 CL4002 closure: taken, then used | fn f() { let s = one(); let g = || close(s); g(); close(s); }
 CL4001 closure: called on one path | fn f(c: bool) { let s = one(); let g = move || close(s); if c { g(); } }
-CL4001 closure: taken in a loop | fn f() { let s = one(); (0..3).for_each(|i| close(s)); }
-CL4001 closure: taken for each element | fn f(v: Vec<i64>) { let s = one(); let n: Vec<i64> = v.iter().map(|x| { close(s); *x }).collect(); }
+CL4002 closure: taken in a loop | fn f() { let s = one(); (0..3).for_each(|i| close(s)); }
+CL4002 closure: taken for each element | fn f(v: Vec<i64>) { let s = one(); let n: Vec<i64> = v.iter().map(|x| { close(s); *x }).collect(); }
 CL4001 closure: an argument that is left | fn f() { Some(one()).map(|s| s.h); }
 CL4001 closure: elements that are left | fn f() { let n: Vec<i64> = list().into_iter().map(|s| s.h).collect(); }
 CL4001 closure: elements a filter drops | fn f() { for s in list().into_iter().filter(|s| s.h > 1) { close(s); } }
