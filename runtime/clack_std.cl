@@ -366,8 +366,24 @@ impl ForC__ for String { fn for_c__(&self) -> String { self.clone() } }
 impl ForC__ for Vec<u8> { fn for_c__(&self) -> String { clack_std_pure_text(self) } }
 impl<T: ForC__> ForC__ for &T { fn for_c__(&self) -> String { (**self).for_c__() } }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+//@name std::ffi::FromBytesUntilNulError UntilNulError
+pub struct UntilNulError {}
+impl Display for UntilNulError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("data provided does not contain a nul") } }
+impl Error for UntilNulError {}
+#[derive(Clone, Debug, PartialEq, Eq)]
+//@name std::ffi::FromBytesWithNulError WithNulError
+pub enum WithNulError { InteriorNul { position: usize }, NotNulTerminated }
+impl Display for WithNulError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { match self { WithNulError::InteriorNul { position } => f.write_str(&format!("data provided contains an interior nul byte at byte position {}", position)), WithNulError::NotNulTerminated => f.write_str("data provided is not nul terminated") } } }
+impl Error for WithNulError {}
+
 impl CString {
     fn text__(&self) -> &str { self }
+    pub fn from_bytes_until_nul(b: &[u8]) -> Result<CString, UntilNulError> { let mut at = 0usize; while at < b.len() { if b[at] == 0 { return Ok(std__c(clack_std_pure_text(&b[..at]))); } at += 1; } Err(UntilNulError {}) }
+    pub fn from_bytes_with_nul(b: &[u8]) -> Result<CString, WithNulError> {
+        let mut at = 0usize; while at < b.len() && b[at] != 0 { at += 1; }
+        if at >= b.len() { Err(WithNulError::NotNulTerminated) } else if at + 1 < b.len() { Err(WithNulError::InteriorNul { position: at }) } else { Ok(std__c(clack_std_pure_text(&b[..at]))) }
+    }
     pub fn new<T: ForC__>(t: T) -> Result<CString, NulError> {
         let s = t.for_c__(); let bytes = clack_std_pure_bytes(&s); let mut at = 0usize;
         while at < bytes.len() { if bytes[at] == 0 { return Err(NulError { at: at, bytes: bytes }); } at += 1; }

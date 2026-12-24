@@ -369,7 +369,7 @@ let named: Vec<Box<dyn Named>> = vec![Box::new(square), Box::new(circle)];
 - A promise in a trait does not hold for its impls. Write it on each of them.
 - `let x;` without a value is refused.
 - A match on whole numbers or characters needs `_`, also when its ranges cover every value.
-- `x[a..b]` is a new value, so `match &mut v[..]` is refused. Write `match v.as_mut_slice()`. The `rest` of `[first, rest @ ..]` is a copy, and cannot be named through a `&mut`.
+- `x[a..b]` is a new value, so `match &mut v[..]` is refused. Write `match v.as_mut_slice()`. `for x in &mut v[a..b]` and `for x in v[a..b].iter_mut()` do change `v`, and so does a function that is given `&mut v[a..b]`. The `rest` of `[first, rest @ ..]` is a copy, and cannot be named through a `&mut`.
 - In `v[i] = x`, Clack works out `i` before `x`. Rust does it the other way round, which matters if `x` changes `i`.
 - A name bound through a `&` is a reference into what is there when the `&` is written out (`match &x`, `for p in &v`, `v.iter()`), or is a parameter or another such name. Otherwise it is a copy and you cannot keep a reference to it, as with `let r = &x; match r { .. }`, with `map.get(..)`, and with anything that holds a `Json`. Write the type of a list that keeps them: `let mut keep: Vec<&String> = Vec::new();`.
 - The prover handles ranges, linear arithmetic and simple counting loops. It reports other facts, such as `result == x * x`, as unproved.
