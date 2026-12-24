@@ -904,6 +904,7 @@ typedef struct MirLocal {
     bool is_param;
     bool view;              /* a copy of a part of what a shared reference refers to: every use of it makes another */
     signed char refs;       /* its value, or what it refers to, can hold references: 1 yes, -1 no, 0 not known */
+    bool lent_text;         /* `*k` of a `&String`: its type is that reference, and `&*k` is the same one */
     bool seen;              /* the name a pattern gives to what it found behind a `&`, or the part it was bound from */
     bool frozen;            /* a copy bound through a `&mut` to a shared reference: it cannot be changed */
     bool for_good;          /* a window into a constant or a `static`, which stays where it is */
