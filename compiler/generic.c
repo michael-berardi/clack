@@ -2123,6 +2123,11 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, false, of); lent->known = ref(g, base, false); of = lent; }
         *e = *method_expr(g, call_expr(g, f_, of, e->span), "into_iter", NULL, e->span); e->site = s; return infer(g, e, want);
     }
+    if (eq(n, "iter_mut") && !e->arg_count && is(base, "Map") && base->arg_count > 1 && json_value(g, base->args[1]) && g->fn && g->fn->span.file_id != g->library_file && !e->in_loop) {  /* its pairs can be kept */
+        Expr *of = callee(e), *f_ = name_expr(g, "map_pairs_mut__", e->span); f_->names_item = true; struct Site *s = e->site;
+        if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, true, of); lent->known = ref(g, base, true); of = lent; }
+        *e = *method_expr(g, call_expr(g, f_, of, e->span), "into_iter", NULL, e->span); e->site = s; return infer(g, e, want);
+    }
     T *asks = plain(want); T *told = is(asks, "Option") && asks->arg_count ? resolve(asks->args[0]) : NULL;
     if (g->fn && g->fn->span.file_id != g->library_file) for (size_t i = 0; i < sizeof(lending) / sizeof(*lending); ++i) {
         if (!eq(n, lending[i].method) || e->arg_count != lending[i].args || !(*lending[i].of == '[' ? element(base) != NULL : is(base, lending[i].of))) continue;
@@ -3277,10 +3282,16 @@ static T *infer_any(G *g, Expr *e, T *want) {
         return all ? all : open(g, NULL);
     }
     case EXPR_FOR: {
+        if (e->for_iter->kind == EXPR_METHOD_CALL && eq(name_of(e->for_iter), "iter_mut")) e->for_iter->in_loop = true;
         a = infer(g, e->for_iter, NULL); T *t = plain(a); Found f;
         if (cased(g, e->for_iter)) { e->for_iter = method_expr(g, e->for_iter, "chars", NULL, e->for_iter->span); t = plain(a = infer(g, e->for_iter, NULL)); }
         if (boxed_iterator(g, a)) t = plain(a = infer(g, e->for_iter = dealt(g, e->for_iter, e->for_iter, box_of(a)), NULL));
         if (box_of(t)) t = plain(a = through_boxes(g, &e->for_iter, a));
+        if (is(t, "Map") && t->arg_count > 1 && resolve(a)->kind == TY_REF && resolve(a)->is_mut && !(e->for_iter->kind == EXPR_METHOD_CALL && eq(name_of(e->for_iter), "iter_mut"))) {  /* `for (k, v) in &mut m` */
+            Expr *on = e->for_iter; if (on->kind == EXPR_UNARY && on->op == TOK_AMP) on = operand(on);
+            if (on->kind == EXPR_UNARY && on->op == TOK_STAR && plain(operand(on)->known) == t) on = operand(on);
+            e->for_iter = method_expr(g, on, "iter_mut", NULL, on->span); e->for_iter->in_loop = true; t = plain(a = infer(g, e->for_iter, NULL));
+        }
         if (!is_open(t) && !element(t) && !native(t) && !is(t, "Range") && !is(t, "Map")) {
             T *lent = resolve(a); const char *by = lent->kind == TY_REF ? lent->is_mut ? "iter_mut" : "iter" : "into_iter";
             if (type_item(g, t) && in_library(g, type_item(g, t)) && find_method(g, t, by, NULL, &f)) {  /* `for x in &map` */
@@ -3298,8 +3309,9 @@ static T *infer_any(G *g, Expr *e, T *want) {
         Env *save = g->env; T *one = open(g, NULL), *r = resolve(a);
         if (e->for_iter->kind == EXPR_RANGE) one = plain(e->for_iter->lhs->known);
         else if (is(t, "Map") && t->arg_count > 1) { Env *by = e->for_iter->kind == EXPR_IDENT && e->for_iter->path_len < 2 ? variable(g, name_of(e->for_iter)) : NULL; bool seen = r->kind == TY_REF || (by && by->plain);
+            bool each = r->kind == TY_REF && r->is_mut && e->for_iter->kind == EXPR_METHOD_CALL && eq(name_of(e->for_iter), "iter_mut");
             if (r->kind == TY_REF && !r->is_mut && !is_open(t)) e->by_ref = true;  /* a `&` to each key and value, and no copies */
-            one = type(g, TY_TUPLE, NULL, NULL); for (int i = 0; i < 2; ++i) { T *of = t->args[i]; bool lent = seen && !is_open(resolve(of)) && resolve(of)->kind != TY_REF && (type_item(g, of) || (e->by_ref && r->kind == TY_REF && !r->is_mut)); ADD(one->args, one->arg_count, lent ? ref(g, of, i && r->kind == TY_REF && r->is_mut) : of); } }
+            one = type(g, TY_TUPLE, NULL, NULL); for (int i = 0; i < 2; ++i) { T *of = t->args[i]; bool lent = each || (seen && !is_open(resolve(of)) && resolve(of)->kind != TY_REF && (type_item(g, of) || (e->by_ref && r->kind == TY_REF && !r->is_mut))); ADD(one->args, one->arg_count, lent ? ref(g, of, i && r->kind == TY_REF && r->is_mut) : of); } }
         else if (element(t)) one = r->kind == TY_REF && resolve(element(t))->kind != TY_REF ? ref(g, element(t), r->is_mut) : element(t);
         Expr *body = e->then_branch ? e->then_branch : e->tail_expr; Stmt *first = body && body->stmt_count ? body->stmts[0] : NULL;
         if (r->kind == TY_REF && element(t) && resolve(element(t))->kind == TY_REF && first && first->let_pat && first->let_pat->kind == PAT_REF && first->let_init && first->let_init->kind == EXPR_IDENT && eq(name_of(first->let_init), e->for_var)) one = ref(g, one, r->is_mut);  /* `for &x in &list` of a list of references */

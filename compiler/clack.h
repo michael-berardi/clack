@@ -433,6 +433,7 @@ struct Expr {
     size_t str_len;
     char *num_suffix;
     bool lent_cut;        /* one of a list, after a `&`: the borrow checker keeps the list as it is meanwhile, and nothing is copied */
+    bool in_loop;           /* `m.iter_mut()` that a `for` goes over */
     bool of_range;        /* `x[a..b]`, which is written as x.slice(a, b): a new value, not the place */
     char **path_segs;
     int path_len;

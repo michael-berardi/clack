@@ -452,6 +452,7 @@ static const char *const clack_generic_library[] = {
     "fn first_mut__<T>(v: &mut Vec<T>) -> Option<&mut T> { if v.len() == 0 { None } else { Some(&mut v[0]) } }\n",
     "fn last_mut__<T>(v: &mut Vec<T>) -> Option<&mut T> { let n = v.len(); if n == 0 { None } else { Some(&mut v[n - 1]) } }\n",
     "fn get_mut__<T>(v: &mut Vec<T>, i: usize) -> Option<&mut T> { if i < v.len() { Some(&mut v[i]) } else { None } }\n",
+    "fn map_pairs_mut__<V>(m: &mut Map<String, V>) -> Vec<(&String, &mut V)> { let mut all: Vec<(&String, &mut V)> = Vec::new(); for (k, v) in &*m { all.push((k, to_change__(v))); } all }\n",
     "fn map_keys__<V>(m: &Map<String, V>) -> Vec<&String> { let mut all: Vec<&String> = Vec::new(); for (k, _) in m { all.push(k); } all }\n",
     "fn map_get__<V>(m: &Map<String, V>, k: &str) -> Option<&V> { if m.contains_key(k) { Some(&m[k]) } else { None } }\n",
     "fn map_remove__<V: Default>(m: &mut Map<String, V>, k: &str) -> Option<V> { if !m.contains_key(k) { return None; } let mut was = V::default(); swap__(&mut m[k], &mut was); m.remove(k); Some(was) }\n",

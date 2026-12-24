@@ -950,6 +950,8 @@ static Expr *without_argument(X *x,Expr *f) {  /* `|| x` where something is give
     ADD(x->a,c->closure_params,c->closure_param_count,((Param){.name="_",.pat=pat(x,PAT_WILDCARD,"_",false),.span=x->at})); return c;
 }
 static bool is_map(X *x,Expr *e) {
+    const TypeExpr *of=known(e); while (of && of->kind==TY_REF) { of=of->inner; while (of && of->kind==TY_INFER) of=of->inner; }
+    if (of && of->kind==TY_NAMED && of->name && eq(of->name,"Map")) return true;
     char *t=x->v->type_of(x->v->sema,e); while (t && *t=='&') t+=!strncmp(t,"&mut ",5)?5:1; size_t n=t?strcspn(t,"<"):0;
     return n>=3 && !strncmp(t+n-3,"Map",3);
 }
