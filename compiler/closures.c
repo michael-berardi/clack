@@ -126,6 +126,7 @@ static void unnamed_params(Arena *a,Item *it,TypeExpr *t) {
         snprintf(n,24,"impl%d",count+1); *t=(TypeExpr){.kind=TY_PARAM,.name=n,.span=t->span};
         ADD(a,it->generics,it->generic_count,n); ADD(a,it->generic_defaults,count,NULL);
         for (int i=0;i<many;i++) ADD(a,it->bounds,it->bound_count,((struct Bound){t,traits[i]}));
+        for (int i=0;i<many;i++) if (!clack_callable(traits[i])) for (int k=0;k<traits[i]->arg_count;k++) unnamed_params(a,it,traits[i]->args[k]);  /* `impl Iterator<Item = impl Borrow<T>>` */
         return;
     }
     unnamed_params(a,it,t->inner);
@@ -137,6 +138,7 @@ static void all_unnamed(Arena *a,ModuleAst *m,Item **items,int count) {
         if (it->kind==ITEM_IMPL || it->kind==ITEM_TRAIT) all_unnamed(a,m,it->methods,it->method_count);
         if (it->kind!=ITEM_FN) continue;
         for (int k=0;k<it->param_count;k++) unnamed_params(a,it,it->params[k].type);
+        for (int k=0,all=it->bound_count;k<all;k++) if (!clack_callable(it->bounds[k].trait)) for (int j=0;j<it->bounds[k].trait->arg_count;j++) unnamed_params(a,it,it->bounds[k].trait->args[j]);
         m->abstract|=it->generic_count>0;
     }
 }
@@ -1229,8 +1231,18 @@ static bool expand_step(const ClosureEnv *v,Expr *e) {
     }
     return false;
 }
+/* `it.into_iter()` of an iterator with a name is that iterator: generic.c writes one where it is asked for the rest. */
+static void itself(X *x,Expr *e) {
+    for (Expr *in=e;in && (in->kind==EXPR_METHOD_CALL || in->kind==EXPR_FOR);) {
+        Expr *on=in->kind==EXPR_FOR?in->for_iter:receiver(in);
+        if (on && on->kind==EXPR_METHOD_CALL && eq(on->method_name,"into_iter") && !on->arg_count && turned_ident(x,receiver(on))) {
+            on=receiver(on); if (in->kind==EXPR_FOR) in->for_iter=on; else { if (in->lhs) in->lhs=on; in->callee=on; }
+        }
+        in=on;
+    }
+}
 static bool expand_chain(const ClosureEnv *v,Expr *e) {
-    X *x=start(v,e); bool loop=e->kind==EXPR_FOR,stored=false; EndKind k=NO_END; Expr *on; bool popped=false;
+    X *x=start(v,e); itself(x,e); bool loop=e->kind==EXPR_FOR,stored=false; EndKind k=NO_END; Expr *on; bool popped=false;
     if (loop) { if (adapter(e->for_iter)==NO_STAGE && !(e->for_iter->kind==EXPR_METHOD_CALL && !e->for_iter->each && (eq(e->for_iter->method_name,"values") || eq(e->for_iter->method_name,"char_indices") || eq(e->for_iter->method_name,"values_mut") || eq(e->for_iter->method_name,"iter_mut"))) &&
         !maker(e->for_iter) && !turned_ident(x,e->for_iter)) return false;
         on=e->for_iter; k=BODY; if (on->kind==EXPR_METHOD_CALL && eq(on->method_name,"iter_mut") && !(from_library(x,on) && is_map(x,receiver(on)))) return false; }

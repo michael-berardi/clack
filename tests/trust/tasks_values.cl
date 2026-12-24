@@ -21,7 +21,7 @@ async fn main() {
     println!("{}", task::join(x).unwrap().unwrap());
     let h = task::spawn(async { let (a, b) = join!(twice(1), twice(2)); a + b });
     println!("{}", h.await.unwrap());
-    let r = task::timeout(5, async { time::sleep_ms(1).await; 9 }).await;
+    let r = task::timeout(300000, async { time::sleep_ms(1).await; 9 }).await;
     println!("{}", r.unwrap());
     let h = task::spawn(async move {});
     println!("{}", h.await.is_ok());

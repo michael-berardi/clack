@@ -1082,8 +1082,8 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
                     emit(l,MIR_CONST_BOOL,gate,-1,-1,at); l->f->locals[to].once=gate+1;
                 }
             }
-            if (st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_mut && !st->let_pat->is_mut && !st->let_type && st->let_init &&
-                (clack_gives_ref(st->let_init) || (st->let_init->kind==EXPR_UNARY && st->let_init->op==TOK_AMP && !st->let_init->is_mut_ref && window_on(l,st->let_init,v)))) {
+            if (st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_mut && !st->let_pat->is_mut && (!st->let_type || (st->let_type->kind==TY_REF && !st->let_type->is_mut)) && st->let_init &&
+                (clack_gives_ref(st->let_init) || ((st->let_init->kind==EXPR_IDENT || (st->let_init->kind==EXPR_UNARY && st->let_init->op==TOK_AMP && !st->let_init->is_mut_ref)) && window_on(l,st->let_init,v)))) {
                 int to=lookup(l,st->let_pat->name); if (to>=0) l->f->locals[to].pointer=true;
             }
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_type && clack_gives_ref(st->let_init) && !l->f->ast_item->generic_count) {
@@ -1695,6 +1695,23 @@ static bool takes_handle(Lower *l,Expr *f,int arg) {
     for (int i=0;n && all[i];i++) if (eq(n,all[i])) return true;
     return false;
 }
+/* `f(&mut x, a)` that was `x.f(a)`: the place, which is only looked at until a is there. */
+static Expr *lent_later(Lower *l,Expr *e) {
+    Expr *first=e->was_method && e->arg_count>1?e->args[0]:NULL; bool through;
+    if (!first || l->f->ast_item->generic_count) return NULL;
+    bool made=first->kind==EXPR_UNARY && first->op==TOK_AMP && first->is_mut_ref; Expr *place=made?operand(first):first;
+    if (place_root(l,place,&through)<0) return NULL;
+    if (!made) {  /* a `&mut` with a name is lent on */
+        TypeExpr *t=first->full?first->full:place_type(l,first); if (!t || t->kind!=TY_REF || !t->is_mut) return NULL;
+        place=arena_alloc(l->a,sizeof(*place)); memset(place,0,sizeof(*place));
+        place->kind=EXPR_UNARY; place->op=TOK_STAR; place->rhs=first; place->span=first->span; place->resolved_type="_";
+    }
+    for (Expr *at=place;at->kind==EXPR_FIELD || at->kind==EXPR_INDEX || dereference(at);at=dereference(at)?operand(at):at->lhs?at->lhs:at->callee)
+        if (at->kind==EXPR_INDEX && at->rhs && at->rhs->kind!=EXPR_INT && at->rhs->kind!=EXPR_IDENT) return NULL;  /* it is worked out once */
+    Expr *ref=arena_alloc(l->a,sizeof(*ref)); memset(ref,0,sizeof(*ref));
+    ref->kind=EXPR_UNARY; ref->op=TOK_AMP; ref->rhs=place; ref->span=first->span; ref->resolved_type="&_";
+    return ref;
+}
 static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     bool method=e->kind==EXPR_METHOD_CALL;
     Expr *target=e->callee?e->callee:e->lhs;
@@ -1756,7 +1773,11 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     bool looks=method?library:e->kind==EXPR_CALL && !known && !foreign && !constructor(l,e,n) && !(eq(n,"drop") && !path);
     int held=-1;  /* the list the receiver is in, until the arguments are there */
     bool given_up=false,unsure=false;  /* the receiver, for good; whether that is behind a reference and perhaps holds a `&mut` */
-    for (int i=0;i<count;i++) {
+    Expr *seen=method?NULL:lent_later(l,e); int looked=-1;
+    if (seen) { looked=lower(l,seen); if (!open_block(l)) return -1; }
+    for (int k=0;k<count;k++) {
+        int i=seen?(k+1)%count:k;
+        if (seen && !i && looked>=0) emit(l,MIR_NOP,-1,looked,-1,e)->str_val="held";
         Expr *arg=method && !i?target:e->args[i-(int)method];
         if (method && !i) {
             int x=lowered?first:lower(l,arg);
@@ -1884,7 +1905,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         TypeExpr *r=t?spelled(l,t):NULL,*other=new_type(l,TY_INFER,LIBRARY,NULL);
         /* Only a Json matters: it is changed through a `&` as well. Of the rest it is enough that there is no reference in it. */
         if (r && r->arg_count && eq(r->args[0]->name,"Json")) r=container_of(l,r->name,r->args[0],r->arg_count>1?other:NULL);
-        else if (!r || !eq(r->name,"Json")) r=other;
+        else if (!r || (!eq(r->name,"Json") && (!number_width(r->name) || *r->name=='f') && !eq(r->name,"bool"))) r=other;  /* a handle of a mutex is a number; a decimal one is as wide as is wanted */
         if (target && target->path_len==2 && eq(target->path_segs[0],"serde_json")) { TypeExpr *made=serde_result(l,e,n); if (made) r=made; }
         typed(l,dst,r);
     }

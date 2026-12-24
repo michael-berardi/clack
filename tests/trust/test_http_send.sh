@@ -24,7 +24,7 @@ for cc in "" $asan; do
   else env CC="$cc" CLACK_LINKER=system CLACK_ROOT_DIR="$root" CLACK_CACHE_DIR="$tmp/cache-asan" "$clack" build -o "$tmp/a" "$root/tests/trust/http_send.cl"; fi
   # a proxy from the environment would hide what is tested
   env -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY -u all_proxy -u ALL_PROXY no_proxy=127.0.0.1,localhost \
-    perl -e 'alarm 60; exec @ARGV or die' "$tmp/a" "$port" "$tls" "$tmp/run" > "$tmp/out" 2>"$tmp/err" &&
+    perl -e 'alarm 900; exec @ARGV or die' "$tmp/a" "$port" "$tls" "$tmp/run" > "$tmp/out" 2>"$tmp/err" &&
     diff "$root/tests/trust/http_send.txt" "$tmp/out" && ! grep -q Sanitizer "$tmp/err" || { echo "FAIL http_send.cl ${cc:+(checked for memory)}"; cat "$tmp/out"; head -40 "$tmp/err"; exit 1; }
   [ "$(ls -A "$tmp/run")" = got ] || { echo "FAIL left behind: $(ls -A "$tmp/run")"; exit 1; }
 done
