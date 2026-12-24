@@ -1,0 +1,14 @@
+a c
+[1, 2, 3, 4] [9] [5, 1]
+large
+end 7
+middle
+end 3
+small
+end 1
+7 3 0
+end 1
+100 8
+end 8
+end 100
+12

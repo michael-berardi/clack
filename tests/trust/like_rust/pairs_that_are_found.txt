@@ -1,0 +1,7 @@
+[(M { id: "a" }, false), (M { id: "c" }, true), (M { id: "b" }, false)]
+Some(("b", 3))
+["b"]
+["b"]
+[("b", 2)]
+[("b", 7)] Some(0)
+Some(("b", 7))

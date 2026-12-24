@@ -690,10 +690,19 @@ static bool is_copied(Lower *l,int id) {
     if (t && (t->kind==TY_TUPLE || t->kind==TY_ARRAY || eq(t->name,"Option") || eq(t->name,"Result")) && copied(l,t)==1) v->is_copy=true;
     return v->is_copy;
 }
+/* A name that is a `&` in Rust, whatever stands for it here: `let t = s.trim_matches(..)` has a text of its own, and `t` can still be used
+ * as often as one likes. */
+static bool names_shared(Lower *l,int src,const Expr *e) {
+    if (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_PATH) || !e->known || local_named(l,(Expr *)e)!=src) return false;
+    const TypeExpr *t=e->known; while (t && t->kind==TY_INFER && t->inner) t=t->inner;
+    return t && t->kind==TY_REF && !t->is_mut;
+}
 static void transfer(Lower *l,int dst,int src,Expr *e) {
     if (!open_block(l) || src<0) return;
     is_copied(l,src);
     MirLocal *v=&l->f->locals[src];
+    if (!v->is_copy && !v->is_linear && names_shared(l,src,e)) v->is_copy=true;
+    if (v->only_looked && !v->is_copy && !l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL4003",e?e->span:v->span,"the condition of an arm cannot take what its pattern names","Another arm may still need it. Give it a reference or a clone.");
     if (dst>=0 && !l->f->locals[dst].refs) l->f->locals[dst].refs=v->refs;
     if (dst>=0 && v->view && v->is_copy) l->f->locals[dst].view=true;
     if (dst>=0 && v->frozen) l->f->locals[dst].frozen=true;
@@ -1387,7 +1396,7 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
             MirInst *pat=emit(l,MIR_NOP,c,v,-1,e);
             pat->str_val=p?(p->variant?p->variant:p->name):NULL; pat->int_val=i;
         }
-        bool binding=p && p->kind==PAT_IDENT && !names_variant(l,ty(scrut),p->name);
+        bool binding=p && p->kind==PAT_IDENT && !names_variant(l,ty(scrut),p->name),whole_later=false;
         if ((p && p->kind==PAT_WILDCARD) || binding || (!arm->guard && i+1==e->arm_count)) jump(l,yes);
         else branch(l,c,NULL,yes,no);
         l->b=yes; Scope *outer=l->scope;
@@ -1402,12 +1411,17 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
         } else if (p && open_block(l) && v>=0 && !binds_copies(l,scrut) && !l->f->ast_item->generic_count && linear(l->s,full_type(l,v))) {
             linear_arm(l,e,i,v,scrut,want,dst,no,end,outer);
             l->b=no; continue;
+        } else if (p && binding && arm->guard && v>=0 && open_block(l) && !e->peeks && !is_copied(l,v) && !l->f->locals[v].is_linear && !l->f->ast_item->generic_count && only_one(l->s,full_type(l,v))==0) {
+            l->f->locals[v].is_copy=true; bind_pattern(l,p,ty(scrut),v,scrut,false,true); l->f->locals[v].is_copy=false; whole_later=true;  /* the same for a name for all of it */
         } else if (p && p->kind!=PAT_OR && (binding || p->sub_count))
             /* A guard only looks: what the pattern takes is taken once it has said yes. */
             bind_pattern(l,p,ty(scrut),!e->peeks && !binds_copies(l,scrut) && binds_out(l,p,full_type(l,v))?take(l,v,scrut,TO_A_PATTERN):v,scrut,false,arm->guard || e->peeks);
         if (arm->guard) {
-            int guard=lower(l,arm->guard), body=block(l);
+            for (Scope *sc=l->scope;sc && sc!=outer;sc=sc->prev) if (!e->peeks) l->f->locals[sc->id].only_looked=true;
+            Scope *named=l->scope; int guard=lower(l,arm->guard), body=block(l);
+            for (Scope *sc=named;sc && sc!=outer;sc=sc->prev) l->f->locals[sc->id].only_looked=false;
             branch(l,guard,arm->guard,body,no); l->b=body;
+            if (whole_later && open_block(l)) emit(l,MIR_MOVE,-1,v,-1,scrut);
             if (!e->peeks && p && p->kind!=PAT_SLICE && p->kind!=PAT_OR && p->sub_count && v>=0 && open_block(l) && !l->f->locals[v].is_copy && !frozen_root(l,scrut) &&
                 (l->f->locals[v].is_linear || takes(l,p,full_type(l,v))))
                 emit(l,MIR_MOVE,-1,v,-1,scrut);

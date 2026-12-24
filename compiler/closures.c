@@ -775,6 +775,7 @@ static Elem kept(X *x,Elem v,const char *base) {
 /* `lent`: the closure gets a `&` to the value, which stands here for itself. */
 static void bind(X *x,const Param *p,Pattern *q,int refs,Elem v,bool lent,const Subst **s) {
     for (;q->kind==PAT_REF;q=q->subpats[0]) refs++;
+    bool through=lent && !refs;  /* `|(a, _)|` of what is lent looks at the parts */
     if (lent && refs) refs--;
     if (q->kind==PAT_TUPLE && q->sub_count==2 && v.two) {
         for (int i=0;i<2;i++) bind(x,NULL,q->subpats[i],0,v.two[i],false,s);
@@ -791,6 +792,7 @@ static void bind(X *x,const Param *p,Pattern *q,int refs,Elem v,bool lent,const 
     }
     Expr *e=value_of(x,v);
     while (refs-->0) e=un(x,TOK_STAR,e,false);
+    if (through && !v.two && q->kind!=PAT_IDENT) e=un(x,TOK_AMP,e,false);
     q=copy_pattern(x,q,s);
     put(x,STMT_LET,q,t,e);
 }
@@ -1376,7 +1378,7 @@ static int gives(Expr *e) {
 /* `let mut it = v.iter();` that `next()` and the like are called on later: a list of what is still to come, the next one last. */
 static const char *const steps[]={"next","peek","next_if","next_back","by_ref","as_str",NULL};
 static bool steps_on(X *x,Expr *e,void *name) {
-    if (e->kind==EXPR_CLOSURE && e->task) return within(x,e->rhs,steps_on,name);
+    if (e->kind==EXPR_CLOSURE) return within(x,e->rhs,steps_on,name);
     return e->kind==EXPR_METHOD_CALL && one_of(e->method_name,steps) && is_var(receiver(e),name);
 }
 /* 2: a copy of a list that is turned round, as clack_hold_chain makes one. */
