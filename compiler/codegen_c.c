@@ -1529,13 +1529,15 @@ static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
         g->indent--; line(g,"}");
         return val("bool",fmt(g,"%s%s",op==TOK_NEQ?"!":"",same.code));
     }
-    if (cmp && generic(t,"Map")) {  /* the same keys with the same values, in whatever order */
-        Text et=elem(g,t),ct=storage(g,et),i=fresh(g),at=fresh(g),one=local_at(g,a),two=local_at(g,b);
-        Value same=tmp(g,"bool",fmt(g,"%s->len == %s->len",one,two));
-        line(g,"for (size_t %s = 0; %s && %s < %s->used; ++%s) if (%s->entries[%s].key.data) {",i,same.code,i,one,i,one,i); g->indent++;
-        line(g,"void *%s = clack_map_get_raw(%s, %s->entries[%s].key);",at,two,one,i); line(g,"%s = %s != NULL;",same.code,at);
+    if (cmp && generic(t,"Map")) {  /* the same keys, whatever their order, each with the same value */
+        Text et=elem(g,t),ct=storage(g,et),i=fresh(g),l=fresh(g),r=fresh(g),v=fresh(g);
+        line(g,"ClackMap *%s = &(ClackMap[]){%s}[0], *%s = &(ClackMap[]){%s}[0];",l,x,r,y);
+        Value same=tmp(g,"bool",fmt(g,"%s->len == %s->len",l,r));
+        line(g,"for (size_t %s = 0; %s && %s < %s->used; ++%s) if (%s->entries[%s].key.data) {",i,same.code,i,l,i,l,i); g->indent++;
+        line(g,"%s *%s = clack_map_get_raw(%s, %s->entries[%s].key); %s = %s != NULL;",ct,v,r,l,i,same.code,v);
         line(g,"if (%s) {",same.code); g->indent++;
-        line(g,"%s = %s;",same.code,binary(g,e,TOK_EQEQ,val(et,fmt(g,"(*(%s *)%s->entries[%s].val)",ct,one,i)),val(et,fmt(g,"(*(%s *)%s)",ct,at)),false).code);
+        Value one=binary(g,e,TOK_EQEQ,val(et,fmt(g,"(*(%s *)%s->entries[%s].val)",ct,l,i)),val(et,fmt(g,"(*%s)",v)),false);
+        line(g,"%s = %s;",same.code,one.code);
         g->indent--; line(g,"}"); g->indent--; line(g,"}");
         return val("bool",fmt(g,"%s%s",op==TOK_NEQ?"!":"",same.code));
     }
@@ -4081,7 +4083,7 @@ static Value text_out(CG *g,Expr *e,Expr *end,Text *expected) {
     if (open) {
         Expr *of=end->kind==EXPR_UNARY && end->op==TOK_AMP && !end->is_mut_ref?operand(end):NULL; bool part=of && of->kind==EXPR_METHOD_CALL && eq(of->method_name,"slice");
         Text t=part?place_type(g,operand(of)):NULL; while (t && *t=='&') t++;
-        if (end->kind==EXPR_IDENT && !end->names_item) { t=lookup(g->vars,path(g,end)).type; if (t && !eq(t,"String")) t=NULL; }  /* a name that has the text itself */
+        if (end->kind==EXPR_IDENT && !end->names_item && said_ref(end)) { t=lookup(g->vars,path(g,end)).type; if (t && !eq(t,"String")) t=NULL; }  /* a name that has the text itself */
         if (end->kind==EXPR_UNARY && end->op==TOK_STAR && said_ref(end) && operand(end)->kind==EXPR_IDENT && !operand(end)->names_item && eq(lookup(g->vars,path(g,operand(end))).type,"&String")) t="String";  /* `let u = &t; *u` of a t that is a text */
         if (gives_view(end) || string(t)) *expected="String";
     }

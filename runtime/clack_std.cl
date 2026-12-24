@@ -2442,9 +2442,30 @@ pub fn task__sleep_until(at: Instant) { task__sleep(at.saturating_duration_since
 pub fn task__until__(at: Instant) -> Duration { at.saturating_duration_since(Instant::now()) }
 pub fn task__yield_now() { clack_std_thread_yield(); }
 pub fn task__block_on<T>(x: T) -> T { x }
-pub struct Interval { every: Duration, next: Instant }
-pub fn task__interval(every: Duration) -> Interval { Interval { every: every, next: Instant::now() } }
-impl Interval { pub fn tick(&mut self) -> Instant { let at = self.next; task__sleep_until(at); self.next = at + self.every; at } }
+// What an `Interval` does when a tick comes late: catch up at once, start anew from now, or leave out what was missed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MissedTickBehavior { #[default] Burst, Delay, Skip }
+pub struct Interval { every: Duration, next: Instant, late: MissedTickBehavior }
+pub fn task__interval(every: Duration) -> Interval { task__interval_at(Instant::now(), every) }
+pub fn task__interval_at(start: Instant, every: Duration) -> Interval { if every.is_zero() { panic!("`period` must be non-zero."); } Interval { every: every, next: start, late: MissedTickBehavior::Burst } }
+impl Interval {
+    pub fn tick(&mut self) -> Instant {
+        let at = self.next; task__sleep_until(at); let now = Instant::now(); let behind = now.saturating_duration_since(at);
+        self.next = if behind <= Duration::from_millis(5) { at + self.every } else { match self.late {
+            MissedTickBehavior::Burst => at + self.every,
+            MissedTickBehavior::Delay => now + self.every,
+            MissedTickBehavior::Skip => now + Duration::from_nanos((self.every.as_nanos() - behind.as_nanos() % self.every.as_nanos()) as u64),
+        } };
+        at
+    }
+    pub fn period(&self) -> Duration { self.every }
+    pub fn missed_tick_behavior(&self) -> MissedTickBehavior { self.late }
+    pub fn set_missed_tick_behavior(&mut self, late: MissedTickBehavior) { self.late = late; }
+    pub fn reset(&mut self) { self.next = Instant::now() + self.every; }
+    pub fn reset_immediately(&mut self) { self.next = Instant::now(); }
+    pub fn reset_after(&mut self, after: Duration) { self.next = Instant::now() + after; }
+    pub fn reset_at(&mut self, at: Instant) { self.next = at; }
+}
 
 pub struct TaskMutex<T> { v: Vec<T>, m: i64 }
 //@name std::task::Mutex TaskMutex
