@@ -238,9 +238,9 @@ impl Path {
     pub fn is_symlink(&self) -> bool { match std__symlink_or(self, false) { Ok(m) => m.is_symlink(), Err(_) => false } }
     pub fn metadata(&self) -> Result<Metadata, Error> { std__symlink_or(self, true) }
     pub fn symlink_metadata(&self) -> Result<Metadata, Error> { std__symlink_or(self, false) }
-    pub fn canonicalize(&self) -> Result<Path, Error> { canonicalize(self) }
-    pub fn read_link(&self) -> Result<Path, Error> { read_link(self) }
-    pub fn read_dir(&self) -> Result<ReadDir, Error> { read_dir(self) }
+    pub fn canonicalize(&self) -> Result<Path, Error> { fs__canonicalize(self) }
+    pub fn read_link(&self) -> Result<Path, Error> { fs__read_link(self) }
+    pub fn read_dir(&self) -> Result<ReadDir, Error> { fs__read_dir(self) }
     pub fn debug__(&self) -> String { format!("{:?}", clack_std_pure_utf8_lossy(self.text__())) }
 }
 impl<P: AsRef<OsStr>> From<P> for Path { fn from(s: P) -> Path { std__path(s.text__().to_string()) } }

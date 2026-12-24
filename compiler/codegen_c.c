@@ -1001,6 +1001,7 @@ static Value number_kept(CG *g,Value x) {
     Text at=fresh(g); line(g,"static %s %s = %s;",ctype(g,x.type),at,x.code); return val(x.type,at);
 }
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
+    if (empty(x.type) && t && *t=='&' && t[1]!='&' && empty(t+1)) return val(t,"((uint8_t *)(uintptr_t)\"\")");  /* there is nothing to read there */
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
     bool lent=x.given && *t=='&' && *x.type!='&' && (option(x.type) || result(x.type));  /* a library value, without a `&` */
     /* The type checker took it for the plain value, and so does who only looks at one. */
@@ -2553,6 +2554,7 @@ static bool format_onto(CG *g,Expr *e,Value x) {
 static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
     Text s=x.code;
     int takes,most;  /* the type checker has said so already, where it knew that this is a String */
+    if (eq(n,"to_owned")) n="to_string";
     if (!clack_library_args("String",n,&takes,&most)) { error(g,e->span,fmt(g,"String has no method '%s'",n)); return unit(); }
     if (e->arg_count<takes || e->arg_count>most) { error(g,e->span,fmt(g,"String method '%s' takes %d argument%s",n,takes,takes==1?"":"s")); return unit(); }
     if (eq(n,"len")) return val("usize",fmt(g,"%s.len",s));
