@@ -778,7 +778,7 @@ static Elem kept(X *x,Elem v,const char *base) {
         Elem *both=arena_alloc(x->a,2*sizeof(*both)); both[0]=kept(x,(Elem){v.e->args[0],NULL,NULL},base); both[1]=kept(x,(Elem){v.e->args[1],NULL,NULL},base);
         return (Elem){NULL,both,v.as};
     }
-    char *n=fresh(x,base); let(x,n,false,NULL,v.e); return (Elem){id(x,n),NULL,NULL};
+    char *n=fresh(x,base); let(x,n,false,v.e->kind==EXPR_TUPLE?v.as:NULL,v.e); return (Elem){id(x,n),NULL,NULL};  /* what is a `&` in a tuple stays one */
 }
 /* `lent`: the closure gets a `&` to the value, which stands here for itself. */
 static void bind(X *x,const Param *p,Pattern *q,int refs,Elem v,bool lent,const Subst **s) {
