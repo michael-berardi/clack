@@ -1538,6 +1538,7 @@ static bool with_array(CG *g,Item *it,int depth);
 static Text c_size(CG *g,TypeExpr *t) {
     size_t size,align; bool arrays=false;
     if (t && t->kind==TY_NAMED && with_array(g,user_type(g,type(g,t)),0) && in_c_form(g,t,NULL,NULL,false,0,&size,&align,&arrays)) return fmt(g,"(size_t)%zu",size);
+    if (t && t->kind==TY_NAMED && with_array(g,user_type(g,type(g,t)),0)) error(g,t->span,"the size of a type with an array of this kind in it is not worked out here");
     if (t && t->kind==TY_ARRAY) return fmt(g,"((size_t)%lld * %s)",(long long)t->array_len,c_size(g,t->inner));
     return fmt(g,"sizeof(%s)",storage(g,type(g,t)));
 }

@@ -285,6 +285,7 @@ struct TypeExpr {
     int arg_count;
     TypeExpr *inner;
     int64_t array_len;
+    Expr *length;           /* `[T; N + 1]`, until sema.c has worked it out */
     TypeExpr *of_trait;
     struct Item *item;
     bool lasts;             /* `&'static T` */
@@ -693,6 +694,8 @@ struct Item {
 typedef struct ModuleAst {
     TypeExpr **arrays;      /* `[T; N]` with a name for its length */
     int array_count;
+    Expr **repeats;         /* `[x; N]`, where N is no number */
+    int repeat_count;
     int file_id;
     char *name;
     Attr *inner_attrs;

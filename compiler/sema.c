@@ -355,7 +355,7 @@ static char *type_inner(Sema *s,TypeExpr *t) {
     case TY_NAMED: return eq(t->name,"Self") && s->self ? s->self : t->name;
     case TY_REF: return wrap(s,t->is_mut?"&mut ":"&",type(s,t->inner),"");
     case TY_ARRAY: {
-        if (t->array_len<0) error(s,"CL3003",t->span,"the length of an array is a number, or a constant of the same file that is one",t->name);
+        if (t->array_len<0) error(s,"CL3003",t->span,"the length of an array is made of numbers and constants here",t->name);
         char end[40]; snprintf(end,sizeof(end),";%lld]",(long long)t->array_len);
         return wrap(s,"[",type(s,t->inner),end);
     }
@@ -2924,9 +2924,28 @@ static bool worked_out(Sema *s,const Item *in,const Expr *e,int64_t *n,int depth
     if (!e || depth>32) return false;
     if (e->kind==EXPR_INT || e->kind==EXPR_CHAR) { *n=e->int_val; return true; }
     if (e->kind==EXPR_BLOCK && !e->stmt_count) return worked_out(s,in,e->tail_expr,n,depth+1);
+    if (e->kind==EXPR_PATH && e->path_len>1 && integer(e->path_segs[e->path_len-2])) {
+        const char *t=e->path_segs[e->path_len-2],*what=e->path_segs[e->path_len-1]; int w=int_width(t);
+        if (eq(what,"BITS")) { *n=w; return true; }
+        if ((!eq(what,"MAX") && !eq(what,"MIN")) || w>64 || (w==64 && *t=='u' && eq(what,"MAX"))) return false;
+        int64_t top=*t=='u'?(int64_t)((1ull<<w)-1):(int64_t)((1ull<<(w-1))-1); *n=eq(what,"MAX")?top:*t=='u'?0:-top-1; return true;
+    }
     if (e->kind==EXPR_IDENT || e->kind==EXPR_PATH) {
         Expr of=*e; Item *c=generic_const(s,in,&of);
         return c && c->kind==ITEM_CONST && worked_out(s,c,c->init_expr,n,depth+1);
+    }
+    if (e->kind==EXPR_CALL && !e->arg_count) {  /* `size_of::<u64>()` */
+        const Expr *f=e->callee?e->callee:e->lhs; TypeExpr *of=f && f->targ_count==1?f->targs[0]:e->targ_count==1?e->targs[0]:NULL;
+        if (!f || !eq(ename((Expr *)f),"size_of") || !of || of->kind!=TY_NAMED || of->raw) return false;
+        *n=integer(of->name)?int_width(of->name)/8:eq(of->name,"f64")?8:eq(of->name,"f32") || eq(of->name,"char")?4:eq(of->name,"bool")?1:0;
+        return *n>0;
+    }
+    if (e->kind==EXPR_CAST && operand((Expr *)e)->kind==EXPR_PATH && operand((Expr *)e)->path_len>1) {  /* `Kind::Count as usize` */
+        const Expr *of=operand((Expr *)e);
+        for (int i=0;i<s->p->enum_count;i++) for (int k=0;eq(s->p->all_enums[i]->name,of->path_segs[of->path_len-2]) && k<s->p->all_enums[i]->variant_count;k++) {
+            const Item *en=s->p->all_enums[i]; if (!eq(en->variants[k].name,of->path_segs[of->path_len-1])) continue;
+            *n=cut_to(e->cast_type?e->cast_type->name:NULL,en->numbered?en->variants[k].number:k); return e->cast_type && integer(e->cast_type->name);
+        }
     }
     if (e->kind==EXPR_CAST) {
         if (!worked_out(s,in,operand((Expr *)e),n,depth+1) || !e->cast_type || !e->cast_type->name || !integer(e->cast_type->name)) return false;
@@ -2960,6 +2979,23 @@ static void numbers(Sema *s) {
             v->number=next;
             for (int j=0;j<k;j++) if (it->variants[j].number==next) { error(s,"CL3002",v->span,"two variants have the same number",v->name); break; }
             next=(int64_t)((uint64_t)next+1);
+        }
+    }
+    s->fn=NULL; s->env=NULL; s->mod_name=NULL;
+}
+/* The lengths of arrays, as numbers from here on. */
+static void lengths(Sema *s) {
+    for (int i=0;i<s->p->module_count;i++) {
+        ModuleAst *m=s->p->modules[i]; int64_t n; Item in={0};
+        for (int j=0;j<m->array_count;j++) {
+            TypeExpr *t=m->arrays[j]; if (t->array_len>=0 || !t->length) continue;
+            in.module=(char *)stands_in(m,t->span);
+            if (worked_out(s,&in,t->length,&n,0) && n>=0) t->array_len=n;
+        }
+        for (int j=0;j<m->repeat_count;j++) {
+            Expr *e=m->repeats[j]; in.module=(char *)stands_in(m,e->span);
+            if (!worked_out(s,&in,e->rhs,&n,0) || n<0) continue;
+            Expr *many=arena_alloc(s->a,sizeof(*many)); *many=(Expr){.kind=EXPR_INT,.int_val=n,.num_suffix="usize",.span=e->rhs->span}; e->rhs=many;
         }
     }
     s->fn=NULL; s->env=NULL; s->mod_name=NULL;
@@ -3036,7 +3072,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     ordering(&s);
     unique_names(&s);
     one_name_each(&s); declared_alike(&s); uses_exist(&s);
-    serde_names(&s); numbers(&s);
+    serde_names(&s); numbers(&s); lengths(&s);
     if (abstract && !diags->error_count) {
         const GenericHost host={&s,generic_fn,generic_const,generic_c,s.aliases};
         clack_generics(arena,ss,out_prog,&host,diags);
