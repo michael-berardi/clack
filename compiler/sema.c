@@ -1789,6 +1789,7 @@ static bool writable(Sema *s,Expr *e) {
 }
 /* A variable, or a part of one, that was not made with `mut`. What the compiler writes itself has names of its own. */
 static bool never_mut(Sema *s,Expr *e) {
+    if (e && e->resolved_type && !strncmp(e->resolved_type,"&mut ",5)) return false;  /* it is lent on: `visit(f)` of an `f: &mut dyn FnMut()` */
     Expr *root=e; while (root && (root->kind==EXPR_FIELD || root->kind==EXPR_INDEX)) root=root->lhs?root->lhs:root->callee;
     if (!root || (root->kind!=EXPR_IDENT && root->kind!=EXPR_PATH) || root->path_len>1 || root->names_item) return false;
     const char *n=ename(root); if (!n || strchr(n,'\'') || strchr(n,'%')) return false;
