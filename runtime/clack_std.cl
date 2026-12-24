@@ -785,14 +785,14 @@ impl<R: BufRead> BufRead for &mut R {
 }
 
 impl<R: Read> Read for Box<R> {
-    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { self.v[0].read(out) }
-    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { self.v[0].read_to_end(out) }
-    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> { self.v[0].read_exact(out) }
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { (**self).read(out) }
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { (**self).read_to_end(out) }
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> { (**self).read_exact(out) }
 }
 impl<R: BufRead> BufRead for Box<R> {
-    fn fill_buf(&mut self) -> Result<&[u8], Error> { self.v[0].fill_buf() }
-    fn consume(&mut self, n: usize) { self.v[0].consume(n); }
-    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> { self.v[0].read_until(end, out) }
+    fn fill_buf(&mut self) -> Result<&[u8], Error> { (**self).fill_buf() }
+    fn consume(&mut self, n: usize) { (**self).consume(n); }
+    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> { (**self).read_until(end, out) }
 }
 // What `text.as_bytes()` gives is a list of its own here; reading takes from its front.
 impl Read for Vec<u8> {
@@ -921,10 +921,10 @@ impl<W: Write> Write for &mut W {
     fn flush(&mut self) -> Result<(), Error> { (**self).flush() }
 }
 impl<W: Write> Write for Box<W> {
-    fn write(&mut self, b: &[u8]) -> Result<usize, Error> { self.v[0].write(b) }
-    fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { self.v[0].write_all(b) }
-    fn write_str(&mut self, s: &str) -> Result<(), Error> { self.v[0].write_str(s) }
-    fn flush(&mut self) -> Result<(), Error> { self.v[0].flush() }
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> { (**self).write(b) }
+    fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { (**self).write_all(b) }
+    fn write_str(&mut self, s: &str) -> Result<(), Error> { (**self).write_str(s) }
+    fn flush(&mut self) -> Result<(), Error> { (**self).flush() }
 }
 impl Write for Vec<u8> {
     fn write(&mut self, b: &[u8]) -> Result<usize, Error> { clack_std_pure_append(self, b); Ok(b.len()) }
