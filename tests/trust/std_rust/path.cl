@@ -25,7 +25,7 @@ fn main() {
     p.set_extension("txt");
     println!("{}", p.display());
     p.set_file_name("other");
-    println!("{} {}", p.display(), p.pop());
+    println!("{}", p.display()); println!("{}", p.pop());
     println!("{}", p.display());
     p.push("/etc");
     println!("{}", p.display());

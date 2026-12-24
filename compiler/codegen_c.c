@@ -109,6 +109,7 @@ static bool uns(Text t) { return t && (t[0]=='u' || eq(t,"char")); }
 static bool integer(Text t) {
     return t && (((*t=='u' || *t=='i') && (isdigit((unsigned char)t[1]) || eq(t+1,"size"))) || eq(t,"char"));
 }
+static bool wide(Text t) { return eq(t,"i128") || eq(t,"u128"); }
 static bool generic(Text t, Text base) { return starts(t,base) && t[strlen(base)]=='<'; }
 static bool option(Text t) { return generic(t,"Option"); }
 static bool result(Text t) { return generic(t,"Result"); }
@@ -532,6 +533,7 @@ static Text ctype(CG *g, Text t) {
         {"char","uint32_t"},{"bool","bool"},{"f32","float"},{"f64","double"},{"()","void"},{NULL,NULL}};
     t=canon(g,t);
     if (!known(t) || open_itself(t)) return "int64_t";
+    if (wide(t)) { g->needs_rt=true; return *t=='u'?"clack_u128":"clack_i128"; }
     for (int i=0;prim[i].t;i++) if (eq(t,prim[i].t)) return prim[i].c;
     if (*t=='&') {
         Text inner=t+1;
@@ -1003,6 +1005,7 @@ static Value part(CG *g,Expr *e,Text t) {
     return x.movable?x:copy(g,x);
 }
 static Text literal(CG *g,int64_t n,Text t) {
+    if (wide(t)) return n<0 && g->minus?fmt(g,"((clack_i128)%s)",literal(g,n,"i64")):fmt(g,"((clack_%s)UINT64_C(%llu))",t,(unsigned long long)n);
     if (uns(t)) return fmt(g,"UINT64_C(%llu)",(unsigned long long)n);
     if (n==INT64_MIN) return "INT64_MIN";
     return fmt(g,"%sINT64_C(%lld)",n<0?"-":"",(long long)(n<0?-n:n));
@@ -1131,22 +1134,23 @@ static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
     Text where=loc(g,e), ct=ctype(g,t);
     if (wrap && !shift) {
         if (eq(t,"i64")) return val(t,fmt(g,"clack_wrap_%s_i64(%s, %s)",name,x,y));
-        return val(t,fmt(g,"((%s)((uint64_t)%s %s (uint64_t)%s))",ct,x,sign,y));
+        return val(t,fmt(g,"((%s)((%s)%s %s (%s)%s))",ct,wide(t)?"clack_u128":"uint64_t",x,sign,wide(t)?"clack_u128":"uint64_t",y));
     }
     if (shift) {
         if (bits==64 && !u && !wrap) return tmp(g,t,fmt(g,"clack_%s_i64(%s, %s, %s)",name,x,y,where));
         if (wrap) y=fmt(g,"((uint64_t)%s %% %d)",y,bits);
         else line(g,"clack_assert_cond((uint64_t)%s < %d, \"shift out of range\", %s);",y,bits,where);
-        return val(t,fmt(g,"((%s)((%s)%s %s %s))",ct,u || op==TOK_SHL?"uint64_t":"int64_t",x,sign,y));
+        return val(t,fmt(g,"((%s)((%s)%s %s %s))",ct,u || op==TOK_SHL?wide(t)?"clack_u128":"uint64_t":wide(t)?"clack_i128":"int64_t",x,sign,y));
     }
     bool u32_div=false;
     if (proved(g,e,MIR_BINOP,op,t,&u32_div)) {
         /* Small nonnegative division and remainder can vectorize even on
          * targets without a packed 64-bit multiply-high instruction. Widen
          * the result back to the Clack type before any further arithmetic. */
-        Text wide=u32_div?"uint32_t":u?"uint64_t":"int64_t";
-        return val(t,fmt(g,"((%s)((%s)(%s) %s (%s)(%s)))",ct,wide,x,sign,wide,y));
+        Text as=wide(t)?ct:u32_div?"uint32_t":u?"uint64_t":"int64_t";
+        return val(t,fmt(g,"((%s)((%s)(%s) %s (%s)(%s)))",ct,as,x,sign,as,y));
     }
+    if (wide(t)) return tmp(g,t,fmt(g,"clack_%s_%s(%s, %s, %s)",name,t,x,y,where));
     Value r=tmp(g,u?"u64":"i64",fmt(g,"clack_%s_%s64(%s, %s, %s)",name,u?"u":"i",x,y,where));
     if (bits<64) {
         Text check=u?fmt(g,"%s <= UINT%d_MAX",r.code,bits):fmt(g,"%s >= INT%d_MIN && %s <= INT%d_MAX",r.code,bits,r.code,bits);
@@ -1445,6 +1449,7 @@ static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
         if (integer(x.type) && (eq(name,"abs") || eq(name,"min") || eq(name,"max") || eq(name,"clamp"))) {
             if (eq(name,"abs")) {
                 if (uns(x.type)) return x;
+                if (wide(x.type)) return tmp(g,x.type,fmt(g,"%s < 0 ? clack_sub_i128(0, %s, %s) : %s",x.code,x.code,loc(g,e),x.code));
                 Text n=fmt(g,"%s < 0 ? clack_neg_i64(%s, %s) : %s",x.code,x.code,loc(g,e),x.code);
                 Value v=tmp(g,"i64",n);
                 int bits=(int)strtol(x.type+1,NULL,10);
@@ -1735,6 +1740,7 @@ static Value laid_out(CG *g,Value x,Text spec) {
         Text n=local(g,t,x.code).code;
         bool sign=!uns(t) && f.as=='d';
         int bits=(int)strtol(t+1,NULL,10);
+        if (wide(t)) return tmp(g,"String",fmt(g,"clack_str_int_as_wide((clack_u128)%s, %s, '%c', %d, %d, %d, %s, %s, %s)",n,sign?fmt(g,"%s < 0",n):"false",f.as,f.plus,f.prefix,f.zeros,fill,how,f.width));
         Text v=sign?fmt(g,"(uint64_t)(int64_t)%s",n):fmt(g,"(uint64_t)(uint%d_t)%s",bits?bits:64,n);
         return tmp(g,"String",fmt(g,"clack_str_int_as(%s, %s, '%c', %d, %d, %d, %s, %s, %s)",v,sign?fmt(g,"%s < 0",n):"false",f.as,f.plus,f.prefix,f.zeros,fill,how,f.width));
     }
@@ -1825,7 +1831,7 @@ static Value as_string(CG *g,Value x,Text spec) {
     if (spec && *spec && !eq(spec,"?") && !eq(spec,"#?")) {
         size_t n=strspn(spec,"0123456789");
         if (spec[n]=='.') { n++; n+=strspn(spec+n,"0123456789"); }
-        bool plain=integer(x.type) && !eq(x.type,"char") && n && n<=5 && !spec[n];  /* printf does it */
+        bool plain=integer(x.type) && !eq(x.type,"char") && !wide(x.type) && n && n<=5 && !spec[n];  /* printf does it */
         bool parts=(generic(x.type,"Vec") || option(x.type) || result(x.type)) && strchr(spec,'?');  /* it goes for each part */
         if (!plain && !parts) return laid_out(g,x,spec);
     }
@@ -1850,7 +1856,7 @@ static Value as_string(CG *g,Value x,Text spec) {
     if (eq(t,"char")) {
         return tmp(g,"String",fmt(g,"clack_str_%s_char(%s)",debug?"quoted":"from",s));
     }
-    if (spec && strchr("0123456789.",*spec)) {
+    if (spec && strchr("0123456789.",*spec) && !wide(t)) {
         Text width=arena_strndup(&g->mem,spec,strcspn(spec,"."));  /* a whole number has no decimals, whatever is asked for */
         return tmp(g,"String",fmt(g,"clack_str_fmt(\"%%%s%s\", (%s)%s)",width,uns(t)?"llu":"lld",uns(t)?"unsigned long long":"long long",s));
     }
@@ -1858,7 +1864,7 @@ static Value as_string(CG *g,Value x,Text spec) {
         Text shown=fmt(g,"clack_str_from_%s(%s)",t,s);
         return tmp(g,"String",debug?fmt(g,"clack_str_with_point(%s)",shown):shown);
     }
-    if (integer(t)) return tmp(g,"String",fmt(g,"clack_str_from_%s(%s)",uns(t)?"u64":"i64",s));
+    if (integer(t)) return tmp(g,"String",fmt(g,"clack_str_from_%s(%s)",wide(t)?t:uns(t)?"u64":"i64",s));
     if (option(t) || result(t)) {
         bool opt=option(t);
         Value out=tmp(g,"String",NULL);
@@ -1952,7 +1958,8 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
         if (eq(n,"capacity")) return val("usize",fmt(g,"%s.cap",s));
         if (eq(n,"sort") || eq(n,"sort_unstable")) {
             if (string(et)) line(g,"clack_vec_sort_str(&%s);",s);
-            else if ((integer(et) && !strstr(et,"128")) || floating(et) || eq(et,"char") || eq(et,"bool"))
+            else if (wide(et)) line(g,"clack_vec_sort_wide(&%s, %s);",s,uns(et)?"false":"true");
+            else if (integer(et) || floating(et) || eq(et,"bool"))
                 line(g,"clack_vec_sort_num(&%s, %d);",s,floating(et)?2:integer(et) && !uns(et)?1:0);
             else error(g,e->span,fmt(g,"sort() puts numbers and text in order, not %s",et));
             return unit();
@@ -2267,6 +2274,7 @@ static bool number_method(CG *g,Expr *e,Value x,Text n,Value *out) {
             *out=tmp(g,t,fmt(g,"%s < %s ? %s : (%s > %s ? %s : %s)",x.code,a.code,a.code,x.code,b.code,b.code,x.code));
         } else if (eq(n,"pow")) {
             bool u=uns(t); int bits=(int)strtol(t+1,NULL,10); if (!bits) bits=64;
+            if (wide(t)) { *out=tmp(g,t,fmt(g,"clack_pow_%s(%s, (uint64_t)%s, %s)",t,x.code,a.code,loc(g,e))); return true; }
             Value r=tmp(g,u?"u64":"i64",fmt(g,"clack_pow_%s64(%s, (uint64_t)%s, %s)",u?"u":"i",x.code,a.code,loc(g,e)));
             if (bits<64) {
                 Text fits=u?fmt(g,"%s <= UINT%d_MAX",r.code,bits):fmt(g,"%s >= INT%d_MIN && %s <= INT%d_MAX",r.code,bits,r.code,bits);
@@ -2405,7 +2413,7 @@ static Value format_args(CG *g,Expr *e,int start,Text onto) {
             else {
                 Value v=deref(g,a); Text t=v.type;
                 bool plain=!spec || !*spec;
-                if (plain && (integer(t) || eq(t,"f64")) && !eq(t,"char"))
+                if (plain && (integer(t) || eq(t,"f64")) && !eq(t,"char") && !wide(t))
                     line(g,"clack_str_push_%s(&%s, %s);",floating(t)?"f64":uns(t)?"u64":"i64",buf.code,v.code);
                 else line(g,"clack_str_push_str(&%s, %s);",buf.code,as_string(g,a,spec).code);
             }
@@ -2898,6 +2906,17 @@ static bool stays_whole(CG *g,Text name,Expr *block,int i) {
     return true;
 }
 static void end_temporaries(CG *g,Drop *before,Binding *vars,Expr *e);
+/* Whether every value of e is written `&place`, or e does not come back: a name for it is a pointer to that place. */
+static bool lends_places(const Expr *e) {
+    if (!e) return false;
+    if (eq(e->resolved_type,"!")) return true;
+    if (e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) return lends_places(e->tail_expr);
+    if (e->kind==EXPR_IF) return e->else_branch && lends_places(e->then_branch) && lends_places(e->else_branch);
+    if (e->kind==EXPR_MATCH) { for (int i=0;i<e->arm_count;i++) if (!lends_places(e->arms[i].body)) return false; return e->arm_count>0; }
+    if (e->kind!=EXPR_UNARY || e->op!=TOK_AMP || e->is_mut_ref) return false;
+    const Expr *on=operand((Expr *)e);
+    return on && (on->kind==EXPR_IDENT || on->kind==EXPR_FIELD || on->kind==EXPR_INDEX || (on->kind==EXPR_UNARY && on->op==TOK_STAR));
+}
 static Value block(CG *g,Expr *e,Text expected) {
     if (!e) return unit();
     if (e->kind!=EXPR_BLOCK && e->kind!=EXPR_UNSAFE) return eval(g,e,expected);
@@ -2911,6 +2930,7 @@ static Value block(CG *g,Expr *e,Text expected) {
         if (st->kind==STMT_LET) {
             Text t=st->let_type?opened(g,type(g,st->let_type),st->let_type,false):NULL;
             if (!known(t)) t=container_hint(g,e,i,st);
+            if (!known(t) && st->let_pat && st->let_pat->kind==PAT_IDENT && lends_places(st->let_init)) t="&_";
             bool parts=list_of_parts(g,st->let_init) && st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_pat->is_mut && !st->let_mut && !st->let_type && stays_whole(g,st->let_pat->name,e,i);
             if (parts) st->let_init->packed=true;
             Value rhs=st->let_init?eval(g,st->let_init,t):tmp(g,prefer(t,"i64"),NULL);
@@ -3602,7 +3622,7 @@ static Value expr(CG *g,Expr *e,Text want) {
     case EXPR_INT: case EXPR_CHAR: {
         if (open_itself(want) && e->int_val>127) want=NULL;  /* a small number fits every type it may turn out to be, this one is an i64 */
         Text t=e->kind==EXPR_CHAR?"char":(e->num_suffix && integer(e->num_suffix))?e->num_suffix:integer(want)?want:integer(h)?h:"i64";
-        if (e->int_val<0 && !uns(t) && !g->minus) error(g,e->span,fmt(g,"this number does not fit into %s; write `: u64` or end it with `u64`",t));
+        if (e->int_val<0 && !uns(t) && !wide(t) && !g->minus) error(g,e->span,fmt(g,"this number does not fit into %s; write `: u64` or end it with `u64`",t));
         return val(t,literal(g,e->int_val,t));
     }
     case EXPR_FLOAT: {
@@ -3645,7 +3665,7 @@ static Value expr(CG *g,Expr *e,Text want) {
         }
         bool cmp=(e->op>=TOK_EQEQ && e->op<=TOK_GE);
         Text left=cmp?NULL:integer(want) || floating(want)?want:integer(h) || floating(h)?h:NULL;
-        if (e->lhs && e->lhs->kind==EXPR_INT && e->rhs && e->rhs->kind!=EXPR_INT) {
+        if (e->lhs && e->lhs->kind==EXPR_INT && !e->lhs->num_suffix && e->rhs && e->rhs->kind!=EXPR_INT) {
             Text rhs=hint(g,e->rhs);
             if (integer(rhs)) left=rhs;
         }

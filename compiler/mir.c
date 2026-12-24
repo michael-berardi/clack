@@ -2156,6 +2156,7 @@ static void use(Borrow *bc,Place *p,int id,int part,bool consume,bool write,Span
 static int borrowed(Borrow *bc,Place *p,int x,int part,Expr *place,bool star,bool mut) {
     LoanNode own={.origin=x,.kind=mut?BORROWED_MUT:BORROWED_SHARED,.part=part};
     if (x<0) return 0;
+    if (!mut && !star && bc->l->f->locals[x].window && p[x].loans) return p[x].loans;  /* the name stands for a place behind a `&`: what is lent is that */
     if (mut && !part) p[x].loans=anywhere(bc,p[x].loans);
     int held=mut?p[x].loans:for_reading(bc,p[x].loans);  /* a `&mut` in there only reads through a `&` */
     if (!star) {
@@ -2334,6 +2335,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                 given[given_count++]=(Given){x,held,pointer?read_out(bc,held):held,(int)in->int_val,receiver,receiver && in->bin_op==TOK_MUT};
             }
             if (receiver && owner>=0) payload=union_loans(bc,payload,owner_loans);
+            else if (receiver && !pointer && in->bin_op!=TOK_MUT && f->locals[x].window && p[x].loans) payload=union_loans(bc,payload,p[x].loans);  /* it lends the place its name stands for */
             else if (receiver) {
                 /* Track receiver borrow only if it can escape into the return value (checked at CALL). */
                 /* A receiver that is itself a reference lends what it refers to, not its own place. */

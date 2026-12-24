@@ -957,7 +957,7 @@ pub fn fs__read_to_string<P: AsRef<Path>>(p: P) -> Result<String, Error> {
 trait Bytes { fn into_file__(&self, p: &str) -> i64; }
 impl Bytes for Vec<u8> { fn into_file__(&self, p: &str) -> i64 { clack_std_fs_write(p, self) } }
 impl Bytes for String { fn into_file__(&self, p: &str) -> i64 { clack_std_fs_write_text(p, self) } }
-pub fn fs__write<P: AsRef<Path>, Q: Bytes>(p: P, b: Q) -> Result<(), Error> { std__done(b.into_file__(p.text__())) }
+pub fn fs__write<P: AsRef<Path>, Q: AsRef<[u8]>>(p: P, b: Q) -> Result<(), Error> { std__done(b.into_file__(p.text__())) }
 pub fn fs__create_dir<P: AsRef<Path>>(p: P) -> Result<(), Error> { std__done(clack_std_fs_mkdir(p.text__(), 511, false)) }
 pub fn fs__create_dir_all<P: AsRef<Path>>(p: P) -> Result<(), Error> { std__done(clack_std_fs_mkdir(p.text__(), 511, true)) }
 pub fn fs__remove_file<P: AsRef<Path>>(p: P) -> Result<(), Error> { std__done(clack_std_fs_remove(p.text__(), 0)) }
@@ -1111,9 +1111,9 @@ impl Duration {
     }
     pub fn from_secs_f32(n: f32) -> Duration { Duration::from_secs_f64(n as f64) }
     pub fn as_secs(&self) -> u64 { self.secs }
-    pub fn as_millis(&self) -> u64 { self.secs * 1000 + (self.nanos / 1000000) as u64 }
-    pub fn as_micros(&self) -> u64 { self.secs * 1000000 + (self.nanos / 1000) as u64 }
-    pub fn as_nanos(&self) -> u64 { self.secs * 1000000000 + self.nanos as u64 }
+    pub fn as_millis(&self) -> u128 { self.secs as u128 * 1000 + (self.nanos / 1000000) as u128 }
+    pub fn as_micros(&self) -> u128 { self.secs as u128 * 1000000 + (self.nanos / 1000) as u128 }
+    pub fn as_nanos(&self) -> u128 { self.secs as u128 * 1000000000 + self.nanos as u128 }
     pub fn as_secs_f64(&self) -> f64 { self.secs as f64 + self.nanos as f64 / 1000000000.0 }
     pub fn as_secs_f32(&self) -> f32 { (self.secs as f64 + self.nanos as f64 / 1000000000.0) as f32 }
     pub fn subsec_nanos(&self) -> u32 { self.nanos }

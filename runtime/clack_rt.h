@@ -231,6 +231,47 @@ static inline uint64_t clack_mod_u64(uint64_t a, uint64_t b, const char *file, i
     return a % b;
 }
 
+/* i128 and u128, where the C compiler has them */
+#if defined(__SIZEOF_INT128__)
+__extension__ typedef __int128 clack_i128;
+__extension__ typedef unsigned __int128 clack_u128;
+#define UINT128_MAX (~(clack_u128)0)
+#define INT128_MAX ((clack_i128)(UINT128_MAX >> 1))
+#define INT128_MIN (-INT128_MAX - 1)
+#define CLACK_WIDE(name, type, op, what) \
+static inline type name(type a, type b, const char *file, int line) { \
+    type r; \
+    if (CLACK_UNLIKELY(op(a, b, &r))) clack_panic(what, file, line); \
+    return r; \
+}
+CLACK_WIDE(clack_add_i128, clack_i128, __builtin_add_overflow, "integer overflow in i128 addition")
+CLACK_WIDE(clack_sub_i128, clack_i128, __builtin_sub_overflow, "integer overflow in i128 subtraction")
+CLACK_WIDE(clack_mul_i128, clack_i128, __builtin_mul_overflow, "integer overflow in i128 multiplication")
+CLACK_WIDE(clack_add_u128, clack_u128, __builtin_add_overflow, "integer overflow in u128 addition")
+CLACK_WIDE(clack_sub_u128, clack_u128, __builtin_sub_overflow, "integer underflow in u128 subtraction")
+CLACK_WIDE(clack_mul_u128, clack_u128, __builtin_mul_overflow, "integer overflow in u128 multiplication")
+#undef CLACK_WIDE
+static inline clack_i128 clack_div_i128(clack_i128 a, clack_i128 b, const char *file, int line) {
+    if (CLACK_UNLIKELY(b == 0)) clack_panic("division by zero", file, line);
+    if (CLACK_UNLIKELY(a == INT128_MIN && b == -1)) clack_panic("integer overflow in i128 division", file, line);
+    return a / b;
+}
+static inline clack_i128 clack_mod_i128(clack_i128 a, clack_i128 b, const char *file, int line) {
+    if (CLACK_UNLIKELY(b == 0)) clack_panic("remainder by zero", file, line);
+    return b == -1 ? 0 : a % b;
+}
+static inline clack_u128 clack_div_u128(clack_u128 a, clack_u128 b, const char *file, int line) {
+    if (CLACK_UNLIKELY(b == 0)) clack_panic("division by zero", file, line);
+    return a / b;
+}
+static inline clack_u128 clack_mod_u128(clack_u128 a, clack_u128 b, const char *file, int line) {
+    if (CLACK_UNLIKELY(b == 0)) clack_panic("remainder by zero", file, line);
+    return a % b;
+}
+clack_i128 clack_pow_i128(clack_i128 a, uint64_t n, const char *file, int line);
+clack_u128 clack_pow_u128(clack_u128 a, uint64_t n, const char *file, int line);
+#endif
+
 int64_t clack_pow_i64(int64_t a, uint64_t n, const char *file, int line);
 uint64_t clack_pow_u64(uint64_t a, uint64_t n, const char *file, int line);
 
@@ -342,6 +383,11 @@ int64_t clack_str_find(ClackString s, ClackString needle);
 int64_t clack_str_rfind(ClackString s, ClackString needle);
 ClackString clack_str_from_i64(int64_t v);
 ClackString clack_str_from_u64(uint64_t v);
+#if defined(__SIZEOF_INT128__)
+ClackString clack_str_from_i128(clack_i128 v);
+ClackString clack_str_from_u128(clack_u128 v);
+ClackString clack_str_int_as_wide(clack_u128 v, bool negative, char as, bool plus, bool prefix, bool zeros, const char *fill, char how, size_t width);
+#endif
 ClackString clack_str_from_f64(double v);
 ClackString clack_str_from_f32(float v);
 ClackString clack_str_with_point(ClackString s);
@@ -393,6 +439,9 @@ bool clack_vec_pop_raw(CLACK_LENT ClackVec *v, void *out);
 void *clack_vec_get_raw(ClackVec *v, size_t idx, const char *file, int line);
 void clack_vec_set_raw(CLACK_LENT ClackVec *v, size_t idx, const void *elem, const char *file, int line);
 static inline void clack_vec_clear(ClackVec *v) { v->len = 0; }
+#if defined(__SIZEOF_INT128__)
+void clack_vec_sort_wide(CLACK_LENT ClackVec *v, bool with_sign);
+#endif
 void clack_vec_sort_num(CLACK_LENT ClackVec *v, int kind);  /* 0 unsigned, 1 signed, 2 floating */
 void clack_vec_sort_str(CLACK_LENT ClackVec *v);
 void clack_vec_reverse(CLACK_LENT ClackVec *v);

@@ -268,6 +268,17 @@ uint64_t clack_pow_u64(uint64_t a, uint64_t n, const char *file, int line) {
     }
     return r;
 }
+#if defined(__SIZEOF_INT128__)
+#define WIDE_POW(name, type, mul) \
+type name(type a, uint64_t n, const char *file, int line) { \
+    type r = n & 1 ? a : 1; \
+    while (n >>= 1) { a = mul(a, a, file, line); if (n & 1) r = mul(r, a, file, line); } \
+    return r; \
+}
+WIDE_POW(clack_pow_i128, clack_i128, clack_mul_i128)
+WIDE_POW(clack_pow_u128, clack_u128, clack_mul_u128)
+#undef WIDE_POW
+#endif
 static size_t growth(size_t cap, size_t need) {
     size_t next = cap < 8 ? 8 : size_add(cap, cap);
     return next > need ? next : need;
@@ -712,6 +723,20 @@ static ClackString number_out(const char *head, const char *digits, size_t len, 
     clack_str_push_len(&out, digits, len);
     return out;
 }
+#if defined(__SIZEOF_INT128__)
+ClackString clack_str_int_as_wide(clack_u128 v, bool negative, char as, bool plus, bool prefix, bool zeros, const char *fill, char how, size_t width) {
+    char buf[128], head[4] = {0}, *at = buf + sizeof buf;
+    unsigned base = as == 'd' ? 10 : as == 'o' ? 8 : as == 'b' ? 2 : 16;
+    if (negative) v = 0 - v;
+    do *--at = (as == 'X' ? "0123456789ABCDEF" : "0123456789abcdef")[v % base]; while (v /= base);
+    size_t n = 0;
+    if (negative || plus) head[n++] = negative ? '-' : '+';
+    if (prefix && base != 10) { head[n++] = '0'; head[n] = as == 'X' ? 'x' : as; }
+    return number_out(head, at, (size_t)(buf + sizeof buf - at), zeros, fill, how, width);
+}
+ClackString clack_str_from_i128(clack_i128 v) { return clack_str_int_as_wide((clack_u128)v, v < 0, 'd', false, false, false, " ", 0, 0); }
+ClackString clack_str_from_u128(clack_u128 v) { return clack_str_int_as_wide(v, false, 'd', false, false, false, " ", 0, 0); }
+#endif
 ClackString clack_str_int_as(uint64_t v, bool negative, char as, bool plus, bool prefix, bool zeros, const char *fill, char how, size_t width) {
     char buf[64], head[4] = {0}, *at = buf + sizeof buf;
     unsigned base = as == 'd' ? 10 : as == 'o' ? 8 : as == 'b' ? 2 : 16;
@@ -1024,6 +1049,11 @@ SORT_WITH(sort_pair, SortPair, SORT_KEY_PAIR)
         (x)[i] = b ^ (kind == 1 ? top : (T)(neg | top)); \
     } \
 } while (0)
+#if defined(__SIZEOF_INT128__)
+static int cmp_u128(const void *a, const void *b) { clack_u128 x = *(const clack_u128 *)a, y = *(const clack_u128 *)b; return (x > y) - (x < y); }
+static int cmp_i128(const void *a, const void *b) { clack_i128 x = *(const clack_i128 *)a, y = *(const clack_i128 *)b; return (x > y) - (x < y); }
+void clack_vec_sort_wide(ClackVec *v, bool with_sign) { if (v->len > 1) qsort(v->data, v->len, sizeof(clack_u128), with_sign ? cmp_i128 : cmp_u128); }
+#endif
 void clack_vec_sort_num(ClackVec *v, int kind) {
     size_t n = v->len, w = v->elem_size;
     if (n < 2) return;
