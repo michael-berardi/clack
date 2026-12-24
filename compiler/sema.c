@@ -2476,6 +2476,22 @@ static const char *stands_in(const ModuleAst *m,Span at) {
     }
     return here;
 }
+/* serde's trait of errors, which has `custom`: `serde::de::Error` or `serde::ser::Error`, by whatever name a `use` gives it. */
+static bool serde_error(Sema *s,const char *here,const char *path) {
+    for (int steps=0;s->serde && path && steps<6;steps++) {
+        if (eq(path,"serde::de::Error") || eq(path,"serde::ser::Error")) return true;
+        if (!strncmp(path,"serde::",7)) return false;
+        const char *rest=strstr(path,"::"),*next=NULL; size_t first=rest?(size_t)(rest-path):strlen(path);
+        for (int i=0;i<s->p->use_count && !next;i++) {
+            Item *u=s->p->all_uses[i];
+            if (strncmp(u->use_path,"serde::",7) || !same_module(u->module,here)) continue;
+            if (strlen(u->name)==first && !strncmp(u->name,path,first)) next=join_path(s,u->use_path,rest?rest+2:NULL);
+            else if (!rest && eq(path,"Error") && (eq(u->use_path,"serde::de::*") || eq(u->use_path,"serde::ser::*"))) return true;
+        }
+        path=next;
+    }
+    return false;
+}
 static Item *type_from(Sema *s,const char *here,const char *path,Span at) { return type_seen(s,here,path,at,0); }
 /* A type of the library that the program has one of the same name as: it is `Child__std` by now, and `Child` is the program's. */
 static bool renamed_std(Sema *s,const Item *it) { return it->span.file_id==s->library_file && strstr(it->name,"__std"); }
@@ -2528,6 +2544,7 @@ static void types_of_packages(Sema *s) {
         }
         for (int j=0;j<m->trait_ref_count;j++) {
             TypeExpr *t=m->trait_refs[j];
+            if (t->name && serde_error(s,stands_in(m,t->span),t->name)) { t->name="SerdeError__"; continue; }
             Item *it=t->name && strncmp(t->name,"std::",5)?type_from(s,stands_in(m,t->span),t->name,t->span):NULL;
             if (it && it->kind==ITEM_TRAIT) t->name=it->name;
         }
@@ -2535,6 +2552,10 @@ static void types_of_packages(Sema *s) {
             Expr *e=m->paths[j]; bool changed=false;
             if (!e->path_len) { Item *it=type_from(s,stands_in(m,e->span),e->str_val,e->span); if (it && !(it->kind==ITEM_TYPE_ALIAS && e->kind==EXPR_IDENT)) e->str_val=it->name; continue; }
             if (eq(e->path_segs[0],"std")) continue;
+            if (s->serde && e->path_len>1 && !e->on_type) {
+                char *of=NULL; for (int q=0;q<e->path_len-1;q++) of=join_path(s,of,e->path_segs[q]);
+                if (serde_error(s,stands_in(m,e->span),of)) { e->path_segs+=e->path_len-2; e->path_len=2; e->path_segs[0]="SerdeError__"; e->str_val=join_path(s,"SerdeError__",e->path_segs[1]); continue; }
+            }
             for (int k=e->path_len-(e->kind==EXPR_STRUCT_LIT?1:2);k>=0 && k>=e->path_len-2 && !changed;k--) {
                 char *whole=NULL;
                 for (int q=0;q<=k;q++) whole=join_path(s,whole,e->path_segs[q]);

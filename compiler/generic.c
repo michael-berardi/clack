@@ -900,7 +900,8 @@ static T *path_type(G *g, Expr *e, T **trait) {
     *trait = NULL;
     if (e->on_type) {
         T *t = inst(g, e->on_type, NULL);
-        if (e->on_type->of_trait) *trait = inst(g, e->on_type->of_trait, NULL);
+        if (e->on_trait) *trait = inst(g, e->on_trait, NULL);
+        else if (e->on_type->of_trait && e->on_type->kind != TY_ASSOC) *trait = inst(g, e->on_type->of_trait, NULL);
         return t;
     }
     if (e->path_len < 2 || e->names_item) return NULL;
@@ -2986,7 +2987,8 @@ static Expr *copy_expr(G *g, Expr *e, const Sub *s, bool free_) {
     for (int i = 0; i < e->arm_count; ++i) n->arms[i] = (MatchArm){copy_pattern(g, e->arms[i].pat, s), copy_expr(g, e->arms[i].guard, s, free_), copy_expr(g, e->arms[i].body, s, free_), e->arms[i].span, e->arms[i].check_only};
     n->cast_type = inst(g, e->cast_type, s); n->closure_ret = inst(g, e->closure_ret, s);
     if (e->closure_param_count) { n->closure_params = arena_alloc(g->a, sizeof(Param) * (size_t)e->closure_param_count); for (int i = 0; i < e->closure_param_count; ++i) { n->closure_params[i] = e->closure_params[i]; n->closure_params[i].type = inst(g, e->closure_params[i].type, s); } }
-    if (e->on_type) { n->on_type = inst(g, e->on_type, s); if (e->on_type->of_trait) { T *t = NEW(T); *t = *resolve(n->on_type); t->of_trait = inst(g, e->on_type->of_trait, s); n->on_type = t; } }
+    if (e->on_trait) n->on_trait = inst(g, e->on_trait, s);
+    if (e->on_type) { n->on_type = inst(g, e->on_type, s); if (e->on_type->of_trait && e->on_type->kind != TY_ASSOC) { T *t = NEW(T); *t = *resolve(n->on_type); t->of_trait = inst(g, e->on_type->of_trait, s); n->on_type = t; } }
     if (e->targ_count) { n->targs = arena_alloc(g->a, sizeof(T *) * (size_t)e->targ_count); for (int i = 0; i < e->targ_count; ++i) n->targs[i] = inst(g, e->targs[i], s); }
     if (e->task) n->task = task_copy(g, e->task, n->rhs, s);
     return n;

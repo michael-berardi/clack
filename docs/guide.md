@@ -299,10 +299,10 @@ serde_json::to_string_pretty(&account)?;
 ```
 
 - **Attributes:** `rename`, `rename_all`, `rename_all_fields`, `alias`, `default`, `skip`, `skip_serializing`, `skip_deserializing`, `skip_serializing_if`, `flatten`, `tag`, `content`, `untagged`, `other`, `transparent`, `deny_unknown_fields`, `with`, `serialize_with`, `deserialize_with`. Any other is refused.
-- **Functions:** `from_str`, `from_slice`, `from_value`, `to_string`, `to_vec`, both also with `_pretty`, and `to_value`. `T: Serialize`, `T: DeserializeOwned` and an `impl Serialize` or `impl Deserialize` of your own work too.
+- **Functions:** `from_str`, `from_slice`, `from_value`, `to_string`, `to_vec`, both also with `_pretty`, and `to_value`. `T: Serialize`, `T: DeserializeOwned` and an `impl Serialize` or `impl Deserialize` of your own work too, and refuse a value with `serde::de::Error::custom(..)` or `serde::ser::Error::custom(..)`.
 - **The same text, the same errors.** The tests compare with what cargo prints for the same file, including the line and column of an error.
 - **A type without the derive is refused** when the program is built, as is an attribute that names a function you do not have.
-- A `&str` in a struct can be written but not read: use `String`. `to_writer`, `from_reader` and `Error::custom` are not there yet, and an enum with a `tag` is not read from a list.
+- A `&str` in a struct can be written but not read: use `String`. An enum with a `tag` is not read from a list.
 - Decimal numbers are read exactly, as serde_json does with its `float_roundtrip` feature. Without that feature, serde_json can be off in the last digit.
 
 ## Rust syntax

@@ -503,6 +503,7 @@ struct Expr {
     unsigned char texts;   /* of a match, or what a `let` takes apart: which texts come there */
     /* Generics (generic.c) */
     TypeExpr *on_type;     /* the type before the last `::`, where it is more than a name: `T::f`, `Stack::<i64>::new`, `<T as Trait>::f` */
+    TypeExpr *on_trait;    /* the trait of `<T::Item as Trait>::f`: `on_type` says itself which trait it is of */
     TypeExpr **targs;      /* `f::<A, B>` */
     int targ_count;
     TypeExpr *known;       /* what generic.c found it to be */

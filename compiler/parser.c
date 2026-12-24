@@ -1846,7 +1846,8 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
     if (eat(p, TOK_LT)) {  /* `<T as Trait>::f` */
         e->on_type = parse_type(p);
         seg = e->on_type->name ? e->on_type->name : "_";
-        if (eat(p, TOK_AS)) { TypeExpr *t = NEW(p, TypeExpr), *of = e->on_type; *t = *of; t->of_trait = trait_type(p); e->on_type = t; }
+        if (e->on_type->kind == TY_ASSOC && eat(p, TOK_AS)) e->on_trait = trait_type(p);
+        else if (eat(p, TOK_AS)) { TypeExpr *t = NEW(p, TypeExpr), *of = e->on_type; *t = *of; t->of_trait = trait_type(p); e->on_type = t; }
         close_angle(p);
         if (kind(p) != TOK_COLONCOLON) fail(p, "expected `::`");
         p->module->abstract = true;
