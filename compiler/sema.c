@@ -2796,6 +2796,11 @@ static void cases_in_use(Sema *s) {
         }
     }
 }
+/* Whether `of::..` is said of a type with cases, so that what follows is one of them and no struct of that name somewhere else. */
+static bool has_cases(Sema *s,const char *here,const char *of,Span at) {
+    if (eq(last(of),"Self")) return true;
+    Item *it=type_from(s,here,of,at); return it && it->kind==ITEM_ENUM;
+}
 static void types_of_packages(Sema *s) {
     cases_in_use(s);
     SemaProgram *p=s->p;
@@ -2865,9 +2870,9 @@ static void types_of_packages(Sema *s) {
                 if (it) { e->path_segs[k]=it->name; changed=true; }
             }
             if (!changed && e->kind==EXPR_PATH) {  /* `package::Unit`, a value, and `package::Pair` of `Pair(1, 2)` */
-                char *whole=NULL;
-                for (int q=0;q<e->path_len;q++) whole=join_path(s,whole,e->path_segs[q]);
-                Item *it=type_from(s,stands_in(m,e->span),whole,e->span);
+                char *whole=NULL,*of=NULL;
+                for (int q=0;q<e->path_len;q++) { of=whole; whole=join_path(s,whole,e->path_segs[q]); }
+                Item *it=of && has_cases(s,stands_in(m,e->span),of,e->span)?NULL:type_from(s,stands_in(m,e->span),whole,e->span);
                 if (it && it->kind==ITEM_STRUCT && (it->is_unit || (it->field_count && isdigit((unsigned char)*it->fields[0].name)))) { e->path_segs+=e->path_len-1; e->path_segs[0]=it->name; e->path_len=1; changed=true; }
             }
             if (!changed) continue;
@@ -2877,7 +2882,7 @@ static void types_of_packages(Sema *s) {
         }
         for (int j=0;j<m->pat_count;j++) {
             Pattern *pat=m->pats[j]; const char *in=stands_in(m,pat->span);
-            Item *whole=pat->variant && pat->name && pat->variant!=pat->name?type_from(s,in,join_path(s,(char *)pat->name,pat->variant),pat->span):NULL;  /* `shapes::Pair(a, b)` */
+            Item *whole=pat->variant && pat->name && pat->variant!=pat->name && !has_cases(s,in,pat->name,pat->span)?type_from(s,in,join_path(s,(char *)pat->name,pat->variant),pat->span):NULL;  /* `shapes::Pair(a, b)` */
             if (whole && whole->kind==ITEM_STRUCT) { pat->variant=pat->name=whole->name; continue; }
             Item *it=type_from(s,in,pat->name,pat->span);
             if (it && m->pats[j]->variant==m->pats[j]->name) m->pats[j]->variant=it->name;  /* `Wrapper(x)` */
