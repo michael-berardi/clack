@@ -2397,7 +2397,7 @@ static Value macro_call(CG *g,Expr *e,Text expected) {
             return whole_file;
         }
         if (*p!='/' && *p!='\\' && !(p[0] && p[1]==':')) {
-            clack_dirname(file(g,e->span),dir,sizeof dir);
+            clack_dirname(from->path,dir,sizeof dir);  /* where it is now: a release build names it from the project's folder */
             clack_path_join_buf(dir,p,joined,sizeof joined); p=joined;
         }
         size_t size=0;
