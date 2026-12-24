@@ -611,6 +611,17 @@ static int64_t pattern_integer(Parser *p) {
     return neg ? (int64_t)(0 - (uint64_t)n) : n;
 }
 
+/* What follows the lower end of a range in a pattern, from its `..` or `..=` on. */
+static void range_pattern(Parser *p, Pattern *pat) {
+    pat->kind = PAT_RANGE;
+    pat->range_inclusive = take(p)->kind == TOK_DOTDOTEQ;
+    TokenKind k = kind(p);
+    if (k == TOK_INT_LIT || k == TOK_CHAR_LIT || k == TOK_MINUS) pat->range_end = pattern_integer(p);
+    else if (is_name(k)) pat->high_name = path_name(p);
+    else if (pat->range_inclusive) pat->range_end = pattern_integer(p);  /* says what is missing */
+    else pat->no_high = true;
+}
+
 static Pattern *single_pattern(Parser *p);
 static void subpatterns(Parser *p, Pattern *pat, bool fields) {
     TokenKind close = fields ? TOK_RBRACE : TOK_RPAREN;
@@ -713,11 +724,11 @@ static Pattern *single_pattern(Parser *p) {
     case TOK_CHAR_LIT: case TOK_INT_LIT: case TOK_MINUS:
         pat->kind = PAT_INT;
         pat->int_val = pattern_integer(p);
-        if (kind(p) == TOK_DOTDOT || kind(p) == TOK_DOTDOTEQ) {
-            pat->kind = PAT_RANGE;
-            pat->range_inclusive = take(p)->kind == TOK_DOTDOTEQ;
-            pat->range_end = pattern_integer(p);
-        }
+        if (kind(p) == TOK_DOTDOT || kind(p) == TOK_DOTDOTEQ) range_pattern(p, pat);
+        break;
+    case TOK_DOTDOTEQ: case TOK_DOTDOT:
+        pat->no_low = true;
+        range_pattern(p, pat);
         break;
     case TOK_TRUE: case TOK_FALSE:
         pat->kind = PAT_BOOL;
@@ -732,6 +743,7 @@ static Pattern *single_pattern(Parser *p) {
         char *path = path_name(p);
         char *sep = strrchr(path, ':');
         pat->name = path;
+        if ((kind(p) == TOK_DOTDOT || kind(p) == TOK_DOTDOTEQ) && strcmp(path, "_")) { pat->low_name = path; range_pattern(p, pat); break; }
         if (!strcmp(path, "_")) pat->kind = PAT_WILDCARD;
         else if (sep || kind(p) == TOK_LPAREN || kind(p) == TOK_LBRACE || !strcmp(path, "None")) {
             pat->kind = PAT_ENUM;

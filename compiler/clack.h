@@ -317,6 +317,8 @@ struct Pattern {
     int64_t int_val;
     int64_t range_end;
     bool range_inclusive;
+    bool no_low, no_high;       /* `..=5` and `5..` */
+    char *low_name, *high_name; /* a constant as one of the ends, until the type checker has worked it out */
     bool bool_val;
     char *str_val;
     Pattern **subpats;

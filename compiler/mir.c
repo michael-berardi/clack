@@ -173,6 +173,28 @@ static int only_one(const SemaProgram *s,TypeExpr *t) {
     Seen sure={.n=0,.mut=true,.own=true,.sure=true},may={.n=0,.mut=true,.own=true};
     return t && type_refs(s,t,&sure)?1:t && !type_refs(s,t,&may)?0:-1;
 }
+/* Whether somebody notices when a value of this type ends: it has a `drop`, or it is an end of a channel, or holds one of these. */
+static bool end_noticed(const SemaProgram *s,TypeExpr *t,Seen *seen) {
+    if (!t || t->kind==TY_REF || t->kind==TY_INFER) return false;
+    if (t->inner && end_noticed(s,t->inner,seen)) return true;
+    for (int i=0;i<t->arg_count;i++) if (end_noticed(s,t->args[i],seen)) return true;
+    if (t->kind!=TY_NAMED || !t->name) return false;
+    if (clack_is_sync_type(t->name)) return true;
+    for (int i=0;i<seen->n;i++) if (eq(seen->names[i],t->name)) return false;
+    if (seen->n==(int)(sizeof(seen->names)/sizeof(seen->names[0]))) return false;
+    seen->names[seen->n++]=t->name;
+    NAMED(i,s->types,t->name) {
+        Item *it=struct_at(s,i)?s->all_structs[i]:enum_at(s,i); if (!it) continue;
+        if (it->on_drop) return true;
+        for (int j=0;j<it->field_count;j++) if (end_noticed(s,it->fields[j].type,seen)) return true;
+        for (int j=0;j<it->variant_count;j++) {
+            EnumVariant *v=&it->variants[j];
+            for (int k=0;k<v->tuple_count;k++) if (end_noticed(s,v->tuple_types[k],seen)) return true;
+            for (int k=0;k<v->struct_field_count;k++) if (end_noticed(s,v->struct_fields[k].type,seen)) return true;
+        }
+    }
+    return false;
+}
 /* Whether there is only one of it: what is or holds a `&mut`, and what is linear. */
 static int sole(const SemaProgram *s,TypeExpr *t) { return linear(s,t)?1:only_one(s,t); }
 /* The same for a type spelled as text. The spelling may leave out what a container holds; `unsaid` answers for those. */
@@ -561,9 +583,10 @@ static void changes(Lower *l,Expr *place,bool followed) {
 static int place_root(Lower *,Expr *,bool *);
 static int behind_field(Lower *,Expr *);
 /* `&mut v` of a variable, or a part of one, that was not made with `mut`. What the compiler writes itself has names of its own. */
-static void never_mut(Lower *l,Expr *place) {
+static void never_mut(Lower *l,Expr *written,Expr *place) {
     bool through; int root=place_root(l,place,&through); if (root<0 || through || l->f->ast_item->generic_count || l->d->error_count) return;
     MirLocal *v=&l->f->locals[root]; TypeExpr *t=full_type(l,root);
+    if (written->span.start==place->span.start) return;  /* `v.iter_mut()` and the like: nobody wrote a `&mut` */
     if (v->is_mut || v->window || v->view || v->lent || v->pointer || v->keeps || is_ref(l,root) || !t || t->kind==TY_REF || t->kind==TY_INFER || (t->name && !strncmp(t->name,"refmut_",7)) || strpbrk(v->name,"'%") || strstr(v->name,"__") || behind_field(l,place)>0) return;
     diag_add(l->d,DIAG_ERROR,"CL3008",place->span,"`&mut` of what is not `mut`","Use let mut or a mutable reference.");
 }
@@ -1225,6 +1248,7 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
 }
 static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
     Scope *save=l->scope;
+    int spent=-1;
     bool range_for = e->kind==EXPR_FOR && e->for_iter && e->for_iter->kind==EXPR_RANGE &&
                      e->for_iter->lhs && e->for_iter->rhs && e->for_var;
     int it=-1, var=-1, hi=-1, held=-1;
@@ -1278,6 +1302,10 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
             MirInst *b=emit(l,MIR_BORROW_SHARED,held,root,-1,ref);
             b->bin_op=through || (projected && is_ref(l,root))?TOK_STAR:TOK_AMP; b->part=field_path(l,over);
         }
+    }
+    if (e->kind==EXPR_FOR && e->for_iter && local_named(l,e->for_iter)>=0 && !l->f->ast_item->generic_count) {
+        int from=local_named(l,e->for_iter); TypeExpr *t=full_type(l,from); Seen seen={.n=0};
+        if (!is_ref(l,from) && t && t->kind==TY_NAMED && !l->f->locals[from].window && !l->f->locals[from].view && end_noticed(l->s,t,&seen)) spent=from;
     }
     int head=block(l),body=block(l),exit=block(l);
     int dst=e->exit_count?temp(l,e):-1;
@@ -1340,6 +1368,7 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
     l->loop=loop.outer; l->b=exit;
     cleanup(l,save,-1,e);
     l->scope=save;
+    if (spent>=0 && open_block(l)) { int value=local(l,NULL,"_",e->for_iter->span,false,false); typed(l,value,full_type(l,spent)); transfer(l,value,spent,e->for_iter); }  /* what it did not come to ended with it */
     return dst;
 }
 static int root_place(Lower *l,Expr *e) {
@@ -2208,7 +2237,7 @@ static int lower_any(Lower *l,Expr *e) {
             if (l->here) finish_here(l,out,e); else finish(l,out,e);
             l->b=ok;
         }
-        if (e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref) { changes(l,operand(e),false); never_mut(l,operand(e)); }
+        if (e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref) { changes(l,operand(e),false); never_mut(l,e,operand(e)); }
         MirOp op=e->op==TOK_AMP?(e->is_mut_ref?MIR_BORROW_MUT:MIR_BORROW_SHARED):MIR_UNOP;
         TypeExpr *of=full_type(l,x),*result=NULL;
         if (op!=MIR_UNOP) { result=new_type(l,TY_REF,NULL,or_unsaid(l,of)); result->is_mut=e->is_mut_ref; }

@@ -1494,6 +1494,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if ((IS("windows") || IS("chunks") || IS("chunks_exact")) && element(base)) { infer(g, a[0], size); return vec(g, ref(g, vec(g, own), false)); }
         return NULL;
     }
+    if (count == 2 && IS("scan")) { t = infer(g, a[0], NULL); T *one = open(g, NULL); with(g, a[1], ref(g, t, true), item, maybe(g, one)); return vec(g, one); }
     if (count == 2 && IS("fold")) { t = infer(g, a[0], want); return with(g, a[1], t, item, t); }
     if (count == 2 && IS("try_fold")) { t = infer(g, a[0], NULL); t = with(g, a[1], t, item, want); if (!e->want && !e->targ_count && t) { e->want = t; ADD(g->late, g->late_count, &e->want); } return t; }
 #undef IS
@@ -1576,6 +1577,11 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         }
         if (box_of(base) && box_of(base)->kind == TY_DYN && (!find_method(g, base, n, NULL, &f) || (f.fn->span.file_id == g->library_file && find_method(g, box_of(base), n, NULL, &f)))) base = box_of(base);
     }
+    if (base->kind == TY_DYN && resolve(on)->kind != TY_REF && box_of(on) && find_method(g, base, n, named(g, "Iterator", 0, NULL, NULL), &f) && f.fn->span.file_id == g->library_file && f.fn->param_count && (f.fn->generic_count || !f.fn->params[0].self_ref)) {
+        Expr *was = callee(e), *now = call_expr(g, name_expr(g, "dealt__", was->span), whole_, was->span); T *item = assoc(g, base, "Item", NULL, was->span); if (item) ADD(now->targs, now->targ_count, item); if (e->callee == was) e->callee = now; if (e->lhs == was) e->lhs = now;  /* a `Box<dyn Iterator>` is one itself */
+        return method_on(g, e, infer(g, now, NULL), want, done);
+    }
+    if ((eq(n, "into_boxed_str") && text(base)) || (eq(n, "into_boxed_slice") && element(base))) { Expr *of = callee(e); struct Site *s = e->site; Expr own = *of; *e = own; if (s && !e->site) e->site = s; return on; }  /* a `Box<str>` is a String here */
     if ((eq(n, "range") || eq(n, "range_mut")) && e->arg_count == 1 && e->args[0]->kind == EXPR_RANGE && type_item(g, base) && in_library(g, type_item(g, base))) {  /* of a sorted map or set */
         Expr *r = e->args[0], *ends[2] = {r->lhs, r->rhs}, *closed = node(g, EXPR_BOOL, r->span); closed->bool_val = r->range_inclusive;
         e->args = NULL; e->arg_count = 0; e->targ_count = 0;
@@ -2092,6 +2098,7 @@ static T *call(G *g, Expr *e, T *want) {
             return on;
         }
         if ((is(on, "Option") || is(on, "Result")) && (eq(n, "Some") || eq(n, "Ok") || eq(n, "Err"))) { f->path_len = 0; f->kind = EXPR_IDENT; f->str_val = (char *)n; return call(g, e, want); }
+        if (trait && is_open(resolve(on)) && eq(n, "from") && eq(trait->name, "From") && e->arg_count == 1 && want && box_of(plain(want)) && box_of(plain(want))->kind == TY_DYN) on = plain(want);
         if (trait && is_open(resolve(on))) {  /* `Trait::f(..)`: of what is given, or of what is wanted */
             Item *tr = trait_named(g, trait->name), *m = member(tr, n, ITEM_FN);
             if (m) { found = (Found){m, NULL, tr, trait_sub(g, tr, on, trait), on}; T *r = use_found(g, e, &found, 0, want, DO_CALL); return r; }
@@ -2470,7 +2477,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
     case EXPR_INDEX: {
         a = infer(g, e->lhs, NULL); a = through_boxes(g, &e->lhs, a);
         T *t = plain(a); Found by;
-        if (type_item(g, t) && in_library(g, type_item(g, t)) && find_method(g, t, "index", NULL, &by)) {  /* `m[k]` is `*m.index(k)` */
+        if (type_item(g, t) && in_library(g, type_item(g, t)) && find_method(g, t, "index", NULL, &by) && !by.trait) {  /* `m[k]` is `*m.index(k)` */
             struct Site *s = e->site; Expr *call_ = method_expr(g, e->lhs, "index", e->rhs, e->span); *e = *unary(g, TOK_STAR, false, call_); e->site = s;
             return infer_any(g, e, want);
         }
@@ -3785,6 +3792,8 @@ static void library_names(G *g, ModuleAst *m) {
         if (!strncmp(n, "std::", 5) || !strncmp(n, "core::", 6)) n = strstr(n, "::") + 2;
         if (eq(n, "fmt::Result")) { t->name = "Result"; t->args = NULL; t->arg_count = 0; ADD(t->args, t->arg_count, unit(g)); ADD(t->args, t->arg_count, named(g, "FmtError", 0, NULL, NULL)); continue; }
         if ((eq(n, "vec::IntoIter") || eq(n, "vec::Drain")) && t->arg_count == 1) t->name = "Vec";
+        if (eq(n, "Box") && t->arg_count == 1 && t->args[0]->kind == TY_NAMED && eq(t->args[0]->name, "str")) { t->name = "String"; t->args = NULL; t->arg_count = 0; continue; }
+        if (eq(n, "Box") && t->arg_count == 1 && t->args[0]->kind == TY_SLICE) { t->name = "Vec"; t->args[0] = t->args[0]->inner; continue; }
         if (eq(n, "slice::Iter") && t->arg_count == 1) *t = *ref(g, named(g, "Vec", 1, t->args[0], NULL), false);
         for (size_t k = 0; k < sizeof(all) / sizeof(*all); ++k) if (eq(n, all[k].path)) t->name = (char *)all[k].name;
     }

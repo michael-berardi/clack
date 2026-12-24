@@ -2233,7 +2233,7 @@ static Text shows_type(CG *g,Text t) {
         for (int i=0;i<it->variant_count;i++) {
             EnumVariant *v=&it->variants[i]; Text from=fmt(g,"src.u.%s",ident(g,v->name));
             line(g,"case %d:",i); g->indent++;
-            show_text(g,v->name);
+            Text own=strstr(v->name,"__std"); show_text(g,own?arena_strndup(&g->mem,v->name,(size_t)(own-v->name)):v->name);  /* a type of the library may be called as one of its cases */
             for (int j=0;j<v->tuple_count;j++) { show_text(g,j?", ":"("); show_part(g,type(g,v->tuple_types[j]),fmt(g,"%s.f%d",from,j)); }
             if (v->tuple_count) show_text(g,")");
             show_fields(g,v->struct_fields,v->struct_field_count,from);
@@ -3303,6 +3303,8 @@ static Text pattern(CG *g,Pattern *p,Value a,bool bindings) {
     if (p->kind==PAT_INT) return fmt(g,"(%s == %s)",s,literal(g,p->int_val,t));
     if (p->kind==PAT_BOOL) return fmt(g,"(%s == %s)",s,p->bool_val?"true":"false");
     if (p->kind==PAT_STR) return fmt(g,"clack_str_eq(%s, (ClackString){.data=%s, .len=%zu})",s,quote(g,p->str_val),strlen(p->str_val));
+    if (p->kind==PAT_RANGE && p->no_low) return fmt(g,"(%s %s %s)",s,p->range_inclusive?"<=":"<",literal(g,p->range_end,t));
+    if (p->kind==PAT_RANGE && p->no_high) return fmt(g,"(%s >= %s)",s,literal(g,p->int_val,t));
     if (p->kind==PAT_RANGE) return fmt(g,"(%s >= %s && %s %s %s)",s,literal(g,p->int_val,t),s,p->range_inclusive?"<=":"<",literal(g,p->range_end,t));
     if (p->kind==PAT_STRUCT) {
         Item *it=user_type(g,t);
