@@ -626,7 +626,7 @@ int64_t clack_std_buf_read_all(int64_t h, ClackVec *out) {
     clack_vec_reserve(out, n);
     if (n) memcpy((char *)out->data + out->len, b->data + b->from, n);
     out->len += n; b->from = b->to = 0;
-    int64_t r = read_all(fd_of(b->h)->fd, out, -1);
+    int64_t r = read_all(fd_of(b->h), out, -1);
     return r < 0 ? r : r + (int64_t)n;
 }
 /* ---- files by their path ---- */
@@ -670,7 +670,7 @@ int64_t clack_std_fs_read(ClackString p, ClackVec *out) {
     int fd; AGAIN(fd, open(at, O_RDONLY | O_CLOEXEC));
     DONE(at);
     if (fd < 0) return FAIL;
-    int64_t r = read_all(fd, out, -1);
+    Fd f = {.fd = fd}; int64_t r = read_all(&f, out, -1);
     close(fd);
     return r;
 }
@@ -679,7 +679,7 @@ static int64_t whole_file(ClackString p, const char *from, size_t n) {
     int fd; AGAIN(fd, open(at, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666));
     DONE(at);
     if (fd < 0) return FAIL;
-    int64_t r = write_all(fd, from, n);
+    Fd f = {.fd = fd}; int64_t r = write_all(&f, from, n);
     close(fd);
     return r;
 }
@@ -766,9 +766,9 @@ int64_t clack_std_fs_copy(ClackString a, ClackString b) {
             static const size_t room = 1 << 17;
             struct stat to;
             if (!fstat(out, &to) && S_ISREG(to.st_mode)) fchmod(out, st.st_mode & 07777);
-            char *b_ = clack_alloc(room);
+            char *b_ = clack_alloc(room); Fd to_ = {.fd = out};
             for (int64_t n; r >= 0 && (n = read_some(in, b_, room)) != 0;) {
-                int64_t w = n < 0 ? n : write_all(out, b_, (size_t)n);
+                int64_t w = n < 0 ? n : write_all(&to_, b_, (size_t)n);
                 r = w < 0 ? w : r + n;
             }
             clack_free(b_);
