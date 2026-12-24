@@ -942,6 +942,7 @@ struct MirProgram {
 };
 
 /* Library methods that change what they are called on. */
+bool clack_only_vec(const char *name);  /* what a part of a list does not have */
 bool clack_mutates_receiver(const char *method);
 void clack_mir_sha256(const MirProgram *mir, char out[65]);
 bool clack_build_and_check_mir(Arena *arena, const SemaProgram *sema,

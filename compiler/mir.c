@@ -1142,7 +1142,7 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
             if (p->kind==PAT_SLICE) project->part=NULL;
             TypeExpr *whole=full_type(l,value);
             if (value>=0 && e->window && !(p->kind==PAT_SLICE && (p->subpats[i]->kind==PAT_REST || (p->subpats[i]->kind==PAT_AT && p->subpats[i]->subpats[0]->kind==PAT_REST)))) l->f->locals[field].window=true;
-            if (p->kind==PAT_SLICE && p->subpats[i]->kind==PAT_AT && p->subpats[i]->has_rest) {  /* it refers to the list, as `&v[1..]` does */
+            if (p->kind==PAT_SLICE && p->subpats[i]->kind==PAT_AT && p->subpats[i]->has_rest && !(whole && whole->kind==TY_REF && whole->is_mut)) {  /* it refers to the list, as `&v[1..]` does */
                 TypeExpr *each=element_type(l,whole),*rest=each?new_type(l,TY_REF,NULL,new_type(l,TY_SLICE,NULL,each)):NULL; project->bin_op=TOK_DOTDOT;
                 l->f->locals[field].type_name="&Vec"; l->f->locals[field].is_copy=true; typed(l,field,rest);
                 int named=local(l,p->subpats[i]->name,"&Vec",p->subpats[i]->span,false,false); l->f->locals[named].is_copy=true; transfer(l,named,field,e); continue;
@@ -1505,6 +1505,13 @@ static char *field_path(Lower *l,Expr *e) {
     return path;
 }
 static char *numbered(Lower *l,int i) { char *n=arena_alloc(l->a,12); snprintf(n,12,"%d",i); return n; }
+/* What makes a list longer or shorter: a `Vec` has it, a part of one or an array does not. */
+bool clack_only_vec(const char *n) {
+    static const char *const those[]={"push","pop","pop_if","clear","reserve","reserve_exact","shrink_to","shrink_to_fit","capacity","truncate","append","insert","remove","swap_remove","extend","extend_from_slice","extend_from_within","extend_from_within__",
+        "resize","resize_with","retain","retain_mut","dedup","dedup_by","dedup_by_key","drain","drain__","splice","splice__","extract_if","extract_if__","split_off","leak",NULL};
+    for (int i=0;those[i];i++) if (eq(n,those[i])) return true;
+    return false;
+}
 bool clack_mutates_receiver(const char *n) {
     static const char *const methods[]={"push","push_str","write_fmt","pop","insert","set","remove","clear","append",
         "extend","sort","sort_unstable","swap_remove","reverse","truncate","resize","reserve","swap","get_mut","iter_mut","as_mut_slice","forget__","get_or_insert_with","get_or_insert",NULL};
@@ -2324,6 +2331,13 @@ static int lower_any(Lower *l,Expr *e) {
         return dst;
     case EXPR_UNARY: case EXPR_CAST: case EXPR_FIELD: case EXPR_TRY: {
         Expr *from=e->callee?e->callee:operand(e),*cut=NULL;
+        if (e->kind==EXPR_UNARY && e->op==TOK_AMP && from && from->of_range && !list_cut(l,from)) {  /* what it is a part of, says what that gives */
+            Expr *of=from->callee?from->callee:from->lhs;
+            if (untold(ty(of)) && !(of->full && complete(of->full)) && !(of->known && complete(of->known)) && !place_type(l,of)) {
+                int made=lower(l,of); if (!open_block(l)) return -1;
+                if (made>=0) { l->done=of; l->done_x=made; if (complete(full_type(l,made))) of->full=full_type(l,made); }
+            }
+        }
         if (e->kind==EXPR_UNARY && e->op==TOK_AMP && (!e->is_mut_ref || e->in_place) && list_cut(l,from)) {  /* `&v[a..b]` lends v, as `&v[a]` does */
             cut=arena_alloc(l->a,sizeof(*cut)); *cut=(Expr){.kind=EXPR_INDEX,.span=from->span,.lhs=innermost(l,in_text(from->callee?from->callee:from->lhs)),.rhs=from->arg_count?from->args[0]:NULL,.resolved_type=from->resolved_type};
             x=lower(l,cut->lhs); for (int i=0;i<from->arg_count && open_block(l);i++) lower(l,from->args[i]);

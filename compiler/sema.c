@@ -473,6 +473,15 @@ static void written_to(Expr *e) {
         e=e->kind==EXPR_UNARY?operand(e):e->lhs?e->lhs:e->callee;
     }
 }
+static char *visit(Sema *s,Expr *e);
+/* `v[a..b].m()` and `&mut v[a..b][i]` that change something: it is that part of v itself, `&mut v[a..b]`, and no copy. */
+static bool part_in_place(Sema *s,Expr **at) {
+    while (*at && ((*at)->kind==EXPR_FIELD || (*at)->kind==EXPR_INDEX) && ((*at)->lhs || (*at)->callee)) at=(*at)->lhs?&(*at)->lhs:&(*at)->callee;
+    Expr *of=*at; if (!of || of->kind!=EXPR_METHOD_CALL || !of->of_range || !eq(of->method_name,"slice")) return false;
+    const char *t=of->resolved_type; while (t && *t=='&') t+=!strncmp(t,"&mut ",5)?5:1;
+    if (!t || eq(t,"String") || eq(t,"str")) return false;
+    Expr *e=arena_alloc(s->a,sizeof(*e)); *e=(Expr){.kind=EXPR_UNARY,.op=TOK_AMP,.is_mut_ref=true,.in_place=true,.span=of->span,.rhs=of}; *at=e; visit(s,e); return true;
+}
 static char *plain(char *t) { while (t && *t=='&') t=deref(t); return t; }
 static bool json_type(Sema *s,const char *t) { Item *v=serde_value(s); return v && eq(t,v->name); }
 /* The T of a `Result<T, E>` or an `Option<T>`. */
@@ -890,9 +899,8 @@ static void pattern(Sema *s,Pattern *p,char *t,TypeExpr *full,bool matching,bool
             if (part->kind==PAT_REST) rests++;
             else if (part->kind==PAT_AT && part->subpats[0]->kind==PAT_REST) {
                 rests++;
-                if (lent) error(s,"CL3008",part->span,"the rest of a slice cannot be named through a `&mut`; use the indices",part->name);
-                part->has_rest=!lent && t && *t=='&';  /* a part of what is lent, and no copy of it */
-                bind(s,part->name,part->has_rest?*each && !eq(each,"_")?wrap(s,"&[",each,"]"):"&Vec":held && *held=='['?wrap(s,"[",element_of(s,held),"]"):"_",part->span,false);
+                part->has_rest=lent || (t && *t=='&');  /* a part of what is lent, and no copy of it */
+                bind(s,part->name,part->has_rest?*each && !eq(each,"_")?wrap(s,lent?"&mut [":"&[",lent?element_of(s,held):each,"]"):lent?"&mut [_]":"&Vec":held && *held=='['?wrap(s,"[",element_of(s,held),"]"):"_",part->span,false);
             } else pattern(s,part,each,NULL,matching,mut);
         }
         if (rests>1) error(s,"CL3003",p->span,"`..` can stand once in a pattern",NULL);
@@ -1834,9 +1842,7 @@ static char *call(Sema *s,Expr *e) {
     if (!method && target && target->kind!=EXPR_IDENT && target->kind!=EXPR_PATH) visit(s,target);
     if (method && s->contract==1 && eq(name,"new"))
         error(s,"CL5002",e->span,".new is not available inside requires",NULL);
-    if (method && recv && *deref(recv)=='[' &&
-        (eq(name,"push")||eq(name,"pop")||eq(name,"clear")||eq(name,"reserve")||
-         eq(name,"truncate")||eq(name,"append")||eq(name,"insert")||eq(name,"remove")))
+    if (method && recv && !e->means && clack_only_vec(name) && (*deref(recv)=='[' || (target->kind==EXPR_METHOD_CALL && target->of_range && eq(target->method_name,"slice") && (eq(plain(recv),"Vec") || !strncmp(plain(recv),"Vec<",4)))))
         error(s,"CL3003",e->span,"cannot resize fixed-size array or slice",deref(recv));
     if (eq(name,"panic") || eq(name,"todo") || eq(name,"unimplemented") || eq(name,"unreachable") ||
         (method && (eq(name,"unwrap") || eq(name,"expect") || eq(name,"unwrap_err"))) ||
@@ -1863,7 +1869,10 @@ static char *call(Sema *s,Expr *e) {
     if (method && !vague && target && !handle && (f?f->param_count && f->params[0].is_self && f->params[0].self_ref && f->params[0].self_mut:clack_mutates_receiver(name)) &&
         ((recv && shared_way(recv)) || behind_shared(s,target)))
         error(s,"CL3008",e->span,"cannot be changed through a shared reference","Take &mut self or a &mut reference.");
-    if (method && target && (f?f->param_count && f->params[0].is_self && f->params[0].self_mut:clack_mutates_receiver(name))) written_to(target);
+    if (method && target && (f?f->param_count && f->params[0].is_self && f->params[0].self_mut:clack_mutates_receiver(name))) {
+        if (f && f->params[0].self_ref && part_in_place(s,&target)) { if (e->lhs==e->callee) e->lhs=target; if (e->callee) e->callee=target; else e->lhs=target; }
+        written_to(target);
+    }
     if (method && !f && !e->arg_count && (eq(name,"as_ptr") || eq(name,"as_mut_ptr"))) { error(s,"CL3003",e->span,"the address of a value can only be handed to a C function, right where it is called",NULL); return ADDRESS; }
     if (method && !f && !vague) count_args(s,e,whole,name);
     if (method && !f && !vague && (eq(whole,"String") || eq(whole,"str"))) {
@@ -2102,6 +2111,12 @@ static char *task_body(Sema *s,Expr *e) {
 }
 /* A text, however many references there are to it: `==` looks through them on both sides. */
 static bool text_behind(const char *t) { while (t && *t=='&' && !text_name(t)) t+=!strncmp(t,"&mut ",5)?5:1; return text_name(t); }
+/* The T of a `&mut [T]`. */
+static TypeExpr *answered(TypeExpr *t) { while (t && t->kind==TY_INFER && t->inner) t=t->inner; return t; }
+static TypeExpr *part_known(TypeExpr *t) {
+    t=answered(t); t=t && t->kind==TY_REF?answered(t->inner):NULL;
+    t=t && (t->kind==TY_SLICE || t->kind==TY_ARRAY)?answered(t->inner):t && t->kind==TY_NAMED && t->arg_count==1?answered(t->args[0]):NULL; return t && t->kind!=TY_INFER?t:NULL;
+}
 static char *infer(Sema *s,Expr *e) {
     char *a,*b,*name=ename(e);
     Binding *save=s->env;
@@ -2119,9 +2134,14 @@ static char *infer(Sema *s,Expr *e) {
     case EXPR_UNARY:
         if (e->op==TOK_AMP && e->is_mut_ref) written_to(operand(e));
         a=visit(s,operand(e));
+        if (e->op==TOK_AMP && e->is_mut_ref && !e->in_place) {
+            Expr *of=operand(e); const char *t=a; while (t && *t=='&') t+=!strncmp(t,"&mut ",5)?5:1;
+            if (of->kind==EXPR_METHOD_CALL && of->of_range && eq(of->method_name,"slice")) e->in_place=t && !eq(t,"String") && !eq(t,"str");
+            else if (part_in_place(s,e->rhs?&e->rhs:&e->lhs)) a=visit(s,operand(e));
+        }
         if (e->in_place && !(a && (eq(deref(a),"String") || eq(deref(a),"str")))) {  /* a part of a list has a length of its own that nobody changes: `[T]`, not `Vec<T>` */
             char *of=a && *a=='&'?deref(a):a; size_t n=of?strlen(of):0;
-            return n>5 && !strncmp(of,"Vec<",4)?wrap(s,"&mut [",arena_strndup(s->a,of+4,n-5),"]"):eq(of,"Vec")?"&mut [_]":wrap(s,"&mut ",of,"");
+            return n>5 && !strncmp(of,"Vec<",4)?wrap(s,"&mut [",arena_strndup(s->a,of+4,n-5),"]"):eq(of,"Vec")?part_known(e->known)?wrap(s,"&mut [",type(s,part_known(e->known)),"]"):"&mut [_]":wrap(s,"&mut ",of,"");
         }
         if (e->op==TOK_AMP && e->is_mut_ref && behind_shared(s,operand(e)))
             error(s,"CL3008",e->span,"cannot be changed through a shared reference","A &mut needs a mutable reference all the way.");

@@ -501,6 +501,11 @@ static Sub *match(G *g, Impl *im, T *of, T *trait) {
     T *t = inst(g, im->of, s);
     if (resolve(t)->kind == TY_REF && of->kind == TY_REF && resolve(t)->is_mut && !of->is_mut) return NULL;  /* what a `&mut R` does, a `&` cannot */
     if (resolve(t)->kind == TY_REF && of->kind == TY_REF && !resolve(t)->is_mut && of->is_mut && resolve(t)->inner && resolve(resolve(t)->inner)->kind == TY_SLICE && im->trait && eq(im->trait->name, "Default")) return NULL;  /* an empty `&[T]` is no `&mut [T]` */
+    if (im->trait && eq(im->trait->name, "Write__std")) {  /* a part of a list is written over, a list grows */
+        T *to = resolve(t), *is_ = to->kind == TY_REF && of->kind == TY_REF ? resolve(of->inner) : of, *in = to->kind == TY_REF ? resolve(to->inner) : to; bool part = is_ && (is_->kind == TY_SLICE || is_->kind == TY_ARRAY);
+        if (to->kind == TY_REF && of->kind == TY_REF && (part != (in->kind == TY_SLICE)) && (part || in->kind == TY_SLICE)) return NULL;
+        if (to->kind != TY_REF && part && is(in, "Vec")) return NULL;
+    }
     if (resolve(t)->kind != TY_INFER && of->kind == TY_INFER && of->name && !(number(resolve(t)))) return NULL;
     if (resolve(t)->kind == TY_ARRAY && of->kind != TY_ARRAY && !is_open(of)) return NULL;  /* a list is no array, */
     if (of->kind == TY_ARRAY && is(resolve(t), "Vec") && im->ref && (!from_std(g, im->it) || eq(last(im->ref->name), "Default"))) return NULL;  /* and an array not made like a list, nor has it what a program gives lists */
@@ -1742,6 +1747,8 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     T *base = plain(on);
     *done = true;
     if (is_open(base) && !(base && base->name)) { *done = false; return NULL; }
+    if (clack_only_vec(n) && !walks(g, callee(e)) && element(base) && !(g->fn && from_std(g, g->fn)) && (base->kind == TY_SLICE || (callee(e)->kind == EXPR_METHOD_CALL && callee(e)->of_range && eq(name_of(callee(e)), "slice"))) && !(find_method(g, base, n, NULL, &f) && f.im && !from_std(g, f.im->it)))
+        { error(g, e->span, "CL3009", fmt(g, "a part of a list has no `%s`: it cannot get longer or shorter", n), NULL); return open(g, NULL); }
     if (is(base, "String") && cased(g, callee(e))) {  /* what `c.to_uppercase()` gives is gone through one by one in Rust, and a text here */
         static const char *const each[] = {"next","collect","chain","map","filter","for_each","all","any","count","last","zip","eq","fold","rev","filter_map","flat_map","enumerate","nth","take","skip",NULL};
         for (int i = 0; each[i]; ++i) if (eq(n, each[i])) {
@@ -2873,7 +2880,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
             if (w && w->kind == TY_FN && operand(e)->kind == EXPR_CLOSURE) return ref(g, infer(g, operand(e), w), e->is_mut_ref);
             if (w && w->kind == TY_FN) { struct Site *s = e->site; *e = *operand(e); if (s) e->site = s; return infer_any(g, e, want); }  /* `&f` as a `&dyn Fn` */
             a = infer(g, operand(e), w && w->kind == TY_REF && (!has_dyn(w) || element(resolve(w->inner))) ? w->inner : NULL);
-            if (e->in_place) { to_change(g, callee(operand(e))); if (element(plain(a))) return ref(g, type(g, TY_SLICE, NULL, element(plain(a))), true); }
+            if (e->in_place) { Expr in_it = {.kind = EXPR_INDEX, .lhs = callee(operand(e)), .span = e->span}; to_change(g, &in_it); if (element(plain(a))) return ref(g, type(g, TY_SLICE, NULL, element(plain(a))), true); }
             if (e->is_mut_ref) to_change(g, operand(e));
             else if (operand(e)->kind == EXPR_METHOD_CALL && operand(e)->of_range && eq(name_of(operand(e)), "slice") && is(resolve(a), "Vec") && element(a)) a = type(g, TY_SLICE, NULL, element(a));  /* a part, and no `Vec` */
             else if (operand(e)->kind == EXPR_METHOD_CALL && operand(e)->of_range && eq(name_of(operand(e)), "slice") && is(resolve(a), "String")) a = simple(g, "str");
@@ -4350,7 +4357,7 @@ static void add_impl(G *g, Item *it) {
             Sub *a = fresh(g, it, NULL, NULL), *b = fresh(g, l->im->it, NULL, NULL); bool was = g->trailing; int mark = g->trail_count; g->trailing = true;
             bool twice = unify(g, inst(g, im->of, a), inst(g, l->im->of, b)) && refs(im->of) == refs(l->im->of) && unify(g, inst(g, im->ref, a), inst(g, l->im->ref, b)); undo(g, mark); g->trailing = was;
             twice &= written_for(im, l->im->of, l->im->ref) && (resolve(im->of)->kind != TY_REF || resolve(l->im->of)->kind != TY_REF || resolve(im->of)->is_mut == resolve(l->im->of)->is_mut);
-            if (twice && !it->bound_count) error(g, it->span, "CL3002", fmt(g, "`%s` is implemented twice for `%s`", im->trait->name, shown(g, im->of)), NULL);
+            if (twice && !it->bound_count && !from_std(g, it)) error(g, it->span, "CL3002", fmt(g, "`%s` is implemented twice for `%s`", im->trait->name, shown(g, im->of)), NULL);
         }
     } else im->library = it->span.file_id == g->library_file && it->method_count && it->methods[0]->kind == ITEM_FN && !it->methods[0]->body;
     if (it->span.file_id != g->library_file) { T *of = resolve(im->of); if (!im->trait && of->kind != TY_PARAM && !type_item(g, of)) error(g, it->span, "CL3003", "only a type of this program can have methods of its own; use a trait", shown(g, of)); }

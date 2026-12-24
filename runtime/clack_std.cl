@@ -925,6 +925,16 @@ impl<W: Write> Write for Box<W> {
     fn write_str(&mut self, s: &str) -> Result<(), Error> { self.v[0].write_str(s) }
     fn flush(&mut self) -> Result<(), Error> { self.v[0].flush() }
 }
+// A `&mut [u8]` is written over from its start on, and goes on behind that.
+impl Write for &mut [u8] {
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> {
+        let all = mem__take(self); let n = std__least(all.len(), b.len()); let (now, rest) = all.split_at_mut(n);
+        for i in 0..n { now[i] = b[i]; }
+        *self = rest;
+        Ok(n)
+    }
+    fn flush(&mut self) -> Result<(), Error> { Ok(()) }
+}
 impl Write for Vec<u8> {
     fn write(&mut self, b: &[u8]) -> Result<usize, Error> { clack_std_pure_append(self, b); Ok(b.len()) }
     fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { clack_std_pure_append(self, b); Ok(()) }

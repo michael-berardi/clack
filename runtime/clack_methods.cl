@@ -465,6 +465,7 @@ impl<T: Clone> Vec<T> {
     pub fn extend_from_slice(&mut self, more: &[T]) { for x in more { self.push(x.clone()); } }
     pub fn fill(&mut self, x: T) { let n = self.len(); for i in 0..n { self[i] = x.clone(); } }
     pub fn copy_from_slice(&mut self, from: &[T]) { if from.len() != self.len() { panic!("copy_from_slice: source slice length ({}) does not match destination slice length ({})", from.len(), self.len()); } for i in 0..from.len() { self[i] = from[i].clone(); } }
+    pub fn swap_with_slice(&mut self, with: &mut [T]) { if with.len() != self.len() { panic!("destination and source slices have different lengths"); } for i in 0..with.len() { swap__(&mut self[i], &mut with[i]); } }
     pub fn clone_from_slice(&mut self, from: &[T]) { self.copy_from_slice(from); }
     pub fn repeat(&self, n: usize) -> Vec<T> { let mut out = Vec::with_capacity(self.len() * n); for _ in 0..n { out.extend_from_slice(self); } out }
 }
