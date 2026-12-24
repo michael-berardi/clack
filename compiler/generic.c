@@ -2835,7 +2835,20 @@ static void of_thread(G *g, Expr *e) {
     error(g, e->span, "CL3009", "a thread_local! has no such method", n);
 }
 #include "pointers.h"
+static bool is_step(const char *n, const char *const *all) { for (; *all; ++all) if (eq(n, *all)) return true; return false; }
+/* `x.iter_mut()..rev()` is `x.from_end__()..`: the elements come from the last on, and the list stays as it is. */
+static bool turned(G *g, Expr *e) {
+    static const char *const turns[] = {"map","filter","filter_map","inspect",NULL};
+    if (e->kind != EXPR_METHOD_CALL || e->arg_count || !eq(name_of(e), "rev")) return false;
+    Expr *at = callee(e); while (at && at->kind == EXPR_METHOD_CALL && at->arg_count == 1 && is_step(name_of(at), turns)) at = callee(at);
+    if (!at || at->kind != EXPR_METHOD_CALL || at->arg_count || !(eq(name_of(at), "iter_mut") || eq(name_of(at), "into_iter")) || !callee(at)) return false;
+    T *t = resolve(infer(g, callee(at), NULL)); bool mut = eq(name_of(at), "iter_mut");
+    if (!t || !element(plain(t)) || (!mut && t->kind != TY_REF)) return false;
+    struct Site *s = at->site; *at = *method_expr(g, callee(at), mut || t->is_mut ? "from_end__" : "iter", NULL, at->span); at->site = s;
+    Expr *in = callee(e); s = e->site; *e = *in; if (s && !e->site) e->site = s; return true;
+}
 static T *infer_any(G *g, Expr *e, T *want) {
+    if (turned(g, e)) return infer_any(g, e, want);
     if (e->kind == EXPR_UNARY || e->kind == EXPR_FIELD || e->kind == EXPR_ASSIGN || e->kind == EXPR_METHOD_CALL) { T *there = through_pointer(g, e, want); if (there) return there; }
     if (e->kind == EXPR_CALL && of_pointers(g, e)) return infer_any(g, e, want);
     T *a, *b;
@@ -3944,7 +3957,7 @@ static void finish_site(G *g, Expr *e, struct Site *s) {
 }
 /* What is an iterator in Rust where the library gives a list. */
 static bool gives_each(G *g, const Item *fn) {
-    static const char *const names[] = {"splitn","rsplitn","rsplit","split_terminator","split_inclusive","split_whitespace","split_ascii_whitespace","matches","match_indices","char_indices","windows","chunks","chunks_exact",
+    static const char *const names[] = {"splitn","rsplitn","rsplit","split_terminator","split_inclusive","split_whitespace","split_ascii_whitespace","matches","match_indices","char_indices","windows","chunks","chunks_exact","chunks_mut","chunks_exact_mut","rchunks_mut","split_mut","from_end__",
         "rchunks","chunk_by","splice__","extract_if__","split_by__","splitn_by__","rsplitn_by__","rsplit_by__","split_inclusive_by__","rsplit_terminator","rmatches","rmatch_indices","encode_utf16","into_keys","into_values","into_iter","drain","drain__","iter","iter_mut","values_mut","difference","intersection","union","symmetric_difference","components","ancestors","args","args_os","vars","vars_os","split_paths","get_args","get_envs",NULL};
     if (!in_library(g, fn) || !fn->ret_type || !element(plain(fn->ret_type))) return false;
     const char *n = fn->source_name ? fn->source_name : fn->name, *cut = strstr(n, "__"); if (cut && cut[2]) n = cut + 2;

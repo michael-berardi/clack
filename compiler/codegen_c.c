@@ -4794,7 +4794,7 @@ static Value unary(CG *g,Expr *e,Text want) {
         Value a=expr(g,sub,want); g->vars=save_vars;
         return a;
     }
-    if (e->op==TOK_AMP && !e->is_mut_ref && clack_empty_list(sub)) {
+    if (e->op==TOK_AMP && (!e->is_mut_ref || a_slice(want)) && clack_empty_list(sub)) {
         if (a_slice(want) && known(arg(g,want,0)) && !unsaid(want)) return default_of(g,e,want);
         Text t=want && *want=='&' && generic(want+1,"Vec") && known(arg(g,want+1,0))?want:NULL;
         if (!t) { Value a=expr(g,sub,NULL); t=fmt(g,"&%s",a.type); }

@@ -408,6 +408,7 @@ impl<T> Vec<T> {
     pub fn split_last(&self) -> Option<(&T, &[T])> { let n = self.len(); if n == 0 { None } else { Some((&self[n - 1], &self[..n - 1])) } }
     pub fn split_at(&self, at: usize) -> (&[T], &[T]) { (&self[..at], &self[at..]) }
     pub fn get__(&self, from: usize, end: usize, over: usize) -> Option<&[T]> { let to = if over > 1 { self.len() } else { end + over }; if from > to || to > self.len() { None } else { Some(&self[from..to]) } }
+    pub fn from_end__(&mut self) -> Vec<&mut T> { let all: &[T] = self; let mut i = all.len(); let mut out: Vec<&mut T> = Vec::with_capacity(i); while i > 0 { i -= 1; out.push(to_change__(&all[i])); } out }
     pub fn split_at_mut(&mut self, at: usize) -> (&mut [T], &mut [T]) { let all: &[T] = self; (to_change__(&all[..at]), to_change__(&all[at..])) }
     pub fn split_first_mut(&mut self) -> Option<(&mut T, &mut [T])> { if self.len() == 0 { return None; } let all: &[T] = self; Some((to_change__(&all[0]), to_change__(&all[1..]))) }
     pub fn split_last_mut(&mut self) -> Option<(&mut T, &mut [T])> { let n = self.len(); if n == 0 { return None; } let all: &[T] = self; Some((to_change__(&all[n - 1]), to_change__(&all[..n - 1]))) }

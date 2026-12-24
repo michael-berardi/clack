@@ -619,7 +619,7 @@ static int behind_field(Lower *,Expr *);
 static void never_mut(Lower *l,Expr *written,Expr *place) {
     bool through; int root=place_root(l,place,&through); if (root<0 || through || l->f->ast_item->generic_count || l->d->error_count) return;
     MirLocal *v=&l->f->locals[root]; TypeExpr *t=full_type(l,root);
-    if (written->span.start==place->span.start) return;  /* `v.iter_mut()` and the like: nobody wrote a `&mut` */
+    if (written->span.start==place->span.start && !written->in_place) return;  /* `v.iter_mut()` and the like: nobody wrote a `&mut` */
     if (v->is_mut || v->window || v->view || v->lent || v->pointer || v->keeps || is_ref(l,root) || !t || t->kind==TY_REF || t->kind==TY_INFER || (t->name && !strncmp(t->name,"refmut_",7)) || strpbrk(v->name,"'%") || strstr(v->name,"__") || behind_field(l,place)>0) return;
     diag_add(l->d,DIAG_ERROR,"CL3008",place->span,"`&mut` of what is not `mut`","Use let mut or a mutable reference.");
 }
