@@ -33,6 +33,7 @@ void *arena_alloc(Arena *a, size_t size);
 char *arena_strdup(Arena *a, const char *s);
 char *arena_strndup(Arena *a, const char *s, size_t n);
 void arena_free(Arena *a);
+size_t arena_used(const Arena *a);
 
 /* ---- Dynamic String Buffer ---- */
 typedef struct StrBuf {
