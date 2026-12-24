@@ -288,6 +288,7 @@ struct TypeExpr {
     TypeExpr *of_trait;
     struct Item *item;
     bool lasts;             /* `&'static T` */
+    bool any_size;          /* what `T: ?Sized` stands for, while that is found out */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
     bool bytes;             /* of the library, and a list of its own where Rust gives a `&[u8]` into the value: `as_bytes()` of an OsStr */
@@ -399,6 +400,7 @@ typedef struct Param {
     unsigned char lent;   /* of an arm of join! or select!: the place of the caller, 1 to look at, 2 to change */
     bool passed;          /* of an arm: it gets the caller's reference */
     bool taken;           /* of an arm: it was given to it */
+    bool said;            /* its type is written out, without a type parameter */
     bool lasts;           /* all that it refers to is there as long as the program runs: `T: 'static`, `&'static self` */
     Span span;
 } Param;
@@ -542,6 +544,7 @@ struct Stmt {
     Span span;
     Pattern *let_pat;
     TypeExpr *let_type;
+    bool type_found;        /* generic.c found out let_type; the program does not say it */
     Expr *let_init;
     bool let_mut;
     bool whole;            /* a `let` for what a chain goes over: its temporaries last as long as the chain */
@@ -659,11 +662,14 @@ struct Item {
     int extern_fn_count;
     /* Generics: `generics` has the names of the type parameters */
     TypeExpr **generic_defaults;
+    char **any_size; int any_size_count;  /* the parameters with `?Sized`: such a T can be `str` */
     struct Bound { TypeExpr *of, *trait; } *bounds;  /* `T: Trait`, wherever it is written; for a trait `Self: Super` */
     int bound_count;
     TypeExpr *trait_ref, *target_ref;  /* impl: both as they are written */
     bool wanted;            /* a type of the library that this program uses */
     bool swaps;             /* a function of the library that exchanges what its two `&mut` point to */
+    bool captures, lends, trusted;  /* a closure; one that was made with something in it that may be gone before the program ends, though its type says `'static`; whether mir.c went by that type */
+    bool found_out;         /* a type that generic.c made: what its parts are was found out, and a `'static` in there promises nothing */
     bool is_text;           /* a type of the library that is a text to the later stages: Path, OsStr */
     bool is_pointer;        /* one that stands for what is in it, as Box does: Arc, MutexGuard */
     bool for_static;        /* it makes the first value of a `static`: what is lent in there lasts */
@@ -841,6 +847,7 @@ typedef struct MirLocal {
     signed char refs;       /* its value, or what it refers to, can hold references: 1 yes, -1 no, 0 not known */
     bool seen;              /* the name a pattern gives to what it found behind a `&`, or the part it was bound from */
     bool frozen;            /* a copy bound through a `&mut` to a shared reference: it cannot be changed */
+    bool for_good;          /* a window into a constant or a `static`, which stays where it is */
     bool window;            /* a name a pattern or a loop gives for a place behind a `&`: a borrow of it is one of that place */
     bool pointer;           /* `let r = &place;`: surely a pointer to that, and never changed */
     bool behind_claim;      /* a part of what such a name refers to */

@@ -107,6 +107,36 @@ impl String {
     pub fn insert_str(&mut self, at: usize, t: &str) { let s = format!("{}{}{}", &self[..at], t, &self[at..]); *self = s; }
     pub fn split_off(&mut self, at: usize) -> String { let rest = self[at..].to_string(); self.truncate(at); rest }
     pub fn as_deref(&self) -> &str { self }
+    pub fn retain<F: FnMut(char) -> bool>(&mut self, f: F) { let mut f = f; let mut s = String::with_capacity(self.len()); let mut at = 0; let mut n = 0; while at < self.len() { let c = clack_std_pure_char_at(self, at, &mut n); if f(c) { s.push(c); } at += n; } *self = s; }
+    pub fn reserve(&mut self, n: usize) { }
+    pub fn reserve_exact(&mut self, n: usize) { }
+    pub fn shrink_to_fit(&mut self) { }
+    pub fn shrink_to(&mut self, n: usize) { }
+    pub fn encode_utf16(&self) -> Vec<u16> { let mut out: Vec<u16> = Vec::new(); for (at, c) in self.char_indices() { let n = c as u32; if n < 65536 { out.push(n as u16); } else { out.push((55296 + ((n - 65536) >> 10)) as u16); out.push((56320 + ((n - 65536) & 1023)) as u16); } } out }
+    pub fn rsplit_terminator<P: Pat__>(&self, p: P) -> Vec<&str> { let mut all = self.split_terminator(p); all.reverse(); all }
+    pub fn split_at_checked(&self, at: usize) -> Option<(&str, &str)> { if self.is_char_boundary(at) { Some((&self[..at], &self[at..])) } else { None } }
+    pub fn trim_ascii_start(&self) -> &str { let mut at = 0; for b in self.as_bytes() { if !b.is_ascii_whitespace() { break; } at += 1; } &self[at..] }
+    pub fn trim_ascii_end(&self) -> &str { let mut to = self.len(); while to > 0 && self.as_bytes()[to - 1].is_ascii_whitespace() { to -= 1; } &self[..to] }
+    pub fn trim_ascii(&self) -> &str { let mut at = 0; for b in self.as_bytes() { if !b.is_ascii_whitespace() { break; } at += 1; } let mut to = self.len(); while to > at && self.as_bytes()[to - 1].is_ascii_whitespace() { to -= 1; } &self[at..to] }
+    pub fn rmatches<P: Pat__>(&self, p: P) -> Vec<&str> { let mut out: Vec<&str> = Vec::new(); for (at, s) in self.rmatch_indices(p) { out.push(s); } out }
+    pub fn rmatch_indices<P: Pat__>(&self, p: P) -> Vec<(usize, &str)> {
+        let what = p.pat__(); let set = p.set__(); let mut out: Vec<(usize, &str)> = Vec::new(); let mut to = self.len(); let mut n = 0;
+        loop { let at = clack_std_pure_rfind(self, &what, set, to, &mut n); if at < 0 { break; } out.push((at as usize, &self[at as usize..at as usize + n])); if n == 0 && at == 0 { break; } to = if n == 0 { at as usize - 1 } else { at as usize }; }
+        out
+    }
+    pub fn floor_char_boundary(&self, at: usize) -> usize { if at >= self.len() { return self.len(); } let mut i = at; while !self.is_char_boundary(i) { i -= 1; } i }
+    pub fn ceil_char_boundary(&self, at: usize) -> usize { if at >= self.len() { return self.len(); } let mut i = at; while !self.is_char_boundary(i) { i += 1; } i }
+    pub fn escape_debug(&self) -> String { let mut s = String::new(); for (at, c) in self.char_indices() { s.push_str(&c.escape_debug()); } s }
+    pub fn escape_default(&self) -> String { let mut s = String::new(); for (at, c) in self.char_indices() { s.push_str(&c.escape_default()); } s }
+    pub fn escape_unicode(&self) -> String { let mut s = String::new(); for (at, c) in self.char_indices() { s.push_str(&c.escape_unicode()); } s }
+    // `s.replace(p, with)` of something else than a text or a character
+    pub fn replace_any__<P: Pat__>(&self, p: P, with: &str) -> String { self.replacen(p, with, self.len() + 1) }
+    pub fn replace_by__<F: FnMut(char) -> bool>(&self, f: F, with: &str) -> String { self.replacen_by__(f, with, self.len()) }
+    pub fn replacen_by__<F: FnMut(char) -> bool>(&self, f: F, with: &str, most: usize) -> String {
+        let mut f = f; let mut s = String::new(); let mut at = 0; let mut n = 0; let mut left = most;
+        while at < self.len() { let c = clack_std_pure_char_at(self, at, &mut n); if left > 0 && f(c) { s.push_str(with); left -= 1; } else { s.push(c); } at += n; }
+        s
+    }
 }
 
 impl char {
@@ -142,6 +172,9 @@ impl char {
     pub fn len_utf8(self) -> usize { let n = self as u32; if n < 0x80 { 1 } else if n < 0x800 { 2 } else if n < 0x10000 { 3 } else { 4 } }
     pub fn len_utf16(self) -> usize { if (self as u32) < 0x10000 { 1 } else { 2 } }
     pub fn from_u32(n: u32) -> Option<char> { if n > 0x10FFFF || (n >= 0xD800 && n < 0xE000) { None } else { Some(clack_std_pure_char_of(n)) } }
+    pub fn escape_unicode(self) -> String { format!("\\u{{{:x}}}", self as u32) }
+    pub fn escape_default(self) -> String { match self { '\t' => "\\t".to_string(), '\r' => "\\r".to_string(), '\n' => "\\n".to_string(), '\'' => "\\'".to_string(), '"' => "\\\"".to_string(), '\\' => "\\\\".to_string(), c => if c as u32 >= 32 && (c as u32) < 127 { c.to_string() } else { c.escape_unicode() } } }
+    pub fn escape_debug(self) -> String { if self == '"' { return "\\\"".to_string(); } let s = format!("{:?}", self); s[1..s.len() - 1].to_string() }
     pub fn from_digit(n: u32, base: u32) -> Option<char> { if n >= base { None } else if n < 10 { Some(clack_std_pure_char_of(48 + n)) } else { Some(clack_std_pure_char_of(87 + n)) } }
 }
 
@@ -375,7 +408,38 @@ impl<T> Vec<T> {
     pub fn rotate_left(&mut self, n: usize) { let mut rest = self.split_off(n); rest.append(self); *self = rest; }
     pub fn rotate_right(&mut self, n: usize) { let at = self.len() - n; self.rotate_left(at); }
 }
+impl<T> Vec<T> {
+    pub fn dedup_by<F: FnMut(&mut T, &mut T) -> bool>(&mut self, f: F) { let mut f = f; let all = self.split_off(0); for one in all { let mut x = one; let n = self.len(); let same = if n == 0 { false } else { f(&mut x, &mut self[n - 1]) }; if !same { self.push(x); } } }
+    pub fn retain_mut<F: FnMut(&mut T) -> bool>(&mut self, f: F) { let mut f = f; let all = self.split_off(0); for one in all { let mut x = one; if f(&mut x) { self.push(x); } } }
+    pub fn extract_if__<F: FnMut(&mut T) -> bool>(&mut self, from: usize, end: usize, over: usize, f: F) -> Vec<T> { let mut f = f; let to = if over > 1 { self.len() } else { end + over }; if to > self.len() || from > to { panic!("range {}..{} out of range for slice of length {}", from, to, self.len()); } let mut rest = self.split_off(to); let some = self.split_off(from); let mut out: Vec<T> = Vec::new(); for one in some { let mut x = one; if f(&mut x) { out.push(x); } else { self.push(x); } } self.append(&mut rest); out }
+    pub fn pop_if<F: FnOnce(&mut T) -> bool>(&mut self, f: F) -> Option<T> { let n = self.len(); if n == 0 { return None; } if f(&mut self[n - 1]) { self.pop() } else { None } }
+    pub fn fill_with<F: FnMut() -> T>(&mut self, f: F) { let mut f = f; for i in 0..self.len() { self[i] = f(); } }
+    pub fn resize_with<F: FnMut() -> T>(&mut self, n: usize, f: F) { let mut f = f; while self.len() > n { self.pop(); } while self.len() < n { self.push(f()); } }
+    pub fn is_sorted_by<F: FnMut(&T, &T) -> bool>(&self, f: F) -> bool { let mut f = f; for i in 1..self.len() { if !f(&self[i - 1], &self[i]) { return false; } } true }
+    pub fn is_sorted_by_key<K: PartialOrd, F: FnMut(&T) -> K>(&self, f: F) -> bool { let mut f = f; for i in 1..self.len() { let a = f(&self[i - 1]); let b = f(&self[i]); if !(a <= b) { return false; } } true }
+    pub fn split_at_checked(&self, at: usize) -> Option<(&[T], &[T])> { if at <= self.len() { Some((&self[..at], &self[at..])) } else { None } }
+    pub fn splitn_by__<F: FnMut(&T) -> bool>(&self, most: usize, f: F) -> Vec<&[T]> { let mut f = f; let mut all: Vec<&[T]> = Vec::new(); if most == 0 { return all; } let mut from = 0; for i in 0..self.len() { if all.len() + 1 < most && f(&self[i]) { all.push(&self[from..i]); from = i + 1; } } all.push(&self[from..]); all }
+    pub fn rsplitn_by__<F: FnMut(&T) -> bool>(&self, most: usize, f: F) -> Vec<&[T]> { let mut f = f; let mut all: Vec<&[T]> = Vec::new(); if most == 0 { return all; } let mut to = self.len(); let mut i = to; while i > 0 { i -= 1; if all.len() + 1 < most && f(&self[i]) { all.push(&self[i + 1..to]); to = i; } } all.push(&self[..to]); all }
+    pub fn rsplit_by__<F: FnMut(&T) -> bool>(&self, f: F) -> Vec<&[T]> { self.rsplitn_by__(self.len() + 1, f) }
+    pub fn split_inclusive_by__<F: FnMut(&T) -> bool>(&self, f: F) -> Vec<&[T]> { let mut f = f; let mut all: Vec<&[T]> = Vec::new(); let mut from = 0; for i in 0..self.len() { if f(&self[i]) { all.push(&self[from..i + 1]); from = i + 1; } } if from < self.len() { all.push(&self[from..]); } all }
+}
+impl Vec<u8> {
+    pub fn is_ascii(&self) -> bool { for b in self { if *b > 127 { return false; } } true }
+    pub fn to_ascii_uppercase(&self) -> Vec<u8> { let mut v: Vec<u8> = Vec::with_capacity(self.len()); for b in self { v.push(b.to_ascii_uppercase()); } v }
+    pub fn to_ascii_lowercase(&self) -> Vec<u8> { let mut v: Vec<u8> = Vec::with_capacity(self.len()); for b in self { v.push(b.to_ascii_lowercase()); } v }
+    pub fn make_ascii_uppercase(&mut self) { for i in 0..self.len() { self[i] = self[i].to_ascii_uppercase(); } }
+    pub fn make_ascii_lowercase(&mut self) { for i in 0..self.len() { self[i] = self[i].to_ascii_lowercase(); } }
+    pub fn eq_ignore_ascii_case(&self, other: &[u8]) -> bool { if self.len() != other.len() { return false; } for i in 0..self.len() { if self[i].to_ascii_lowercase() != other[i].to_ascii_lowercase() { return false; } } true }
+    pub fn trim_ascii_start(&self) -> &[u8] { let mut at = 0; while at < self.len() && self[at].is_ascii_whitespace() { at += 1; } &self[at..] }
+    pub fn trim_ascii_end(&self) -> &[u8] { let mut to = self.len(); while to > 0 && self[to - 1].is_ascii_whitespace() { to -= 1; } &self[..to] }
+    pub fn trim_ascii(&self) -> &[u8] { let mut at = 0; while at < self.len() && self[at].is_ascii_whitespace() { at += 1; } let mut to = self.len(); while to > at && self[to - 1].is_ascii_whitespace() { to -= 1; } &self[at..to] }
+    pub fn escape_ascii(&self) -> String { let mut s = String::new(); for b in self { let n = *b; if n == 9 || n == 10 || n == 13 || n == 34 || n == 39 || n == 92 || (n > 31 && n < 127) { s.push_str(&(n as char).escape_default()); } else { s.push_str(&format!("\\x{:02x}", n)); } } s }
+}
 impl<T: Clone> Vec<T> {
+    pub fn extend_from_within__(&mut self, from: usize, end: usize, over: usize) { let to = if over > 1 { self.len() } else { end + over }; for i in from..to { let x = self[i].clone(); self.push(x); } }
+    pub fn copy_within__(&mut self, from: usize, end: usize, over: usize, at: usize) { let to = if over > 1 { self.len() } else { end + over }; let part = self[from..to].to_vec(); let mut i = at; for x in part { self[i] = x; i += 1; } }
+    pub fn join_one__(&self, with: &<T as Of__>::One) -> Vec<<T as Of__>::One> where T: Of__ { let mut out: Vec<<T as Of__>::One> = Vec::new(); for i in 0..self.len() { if i > 0 { out.push(with.clone()); } self[i].put__(&mut out); } out }
+    pub fn join_list__(&self, with: &[<T as Of__>::One]) -> Vec<<T as Of__>::One> where T: Of__ { let mut out: Vec<<T as Of__>::One> = Vec::new(); for i in 0..self.len() { if i > 0 { out.extend_from_slice(with); } self[i].put__(&mut out); } out }
     pub fn split_by__<F: FnMut(&T) -> bool>(&self, f: F) -> Vec<&[T]> { let mut f = f; let mut all: Vec<&[T]> = Vec::new(); let mut from = 0; for i in 0..self.len() { if f(&self[i]) { all.push(&self[from..i]); from = i + 1; } } all.push(&self[from..]); all }
     pub fn to_vec(&self) -> Vec<T> { self[..] }
     pub fn to_owned(&self) -> Vec<T> { self[..] }
@@ -400,6 +464,9 @@ impl<T: PartialOrd> Vec<T> {
     pub fn is_sorted(&self) -> bool { for i in 1..self.len() { match PartialOrd::partial_cmp(&self[i - 1], &self[i]) { Some(Ordering::Greater) => { return false; } None => { return false; } _ => {} } } true }
 }
 impl<T: Join__> Vec<T> { pub fn concat(&self) -> <T as Join__>::Out { Join__::all__(self) } }
+trait Of__ { type One: Clone; fn put__(&self, out: &mut Vec<Self::One>); }
+impl<T: Clone> Of__ for Vec<T> { type One = T; fn put__(&self, out: &mut Vec<T>) { out.extend_from_slice(self); } }
+impl<T: Of__> Of__ for &T { type One = <T as Of__>::One; fn put__(&self, out: &mut Vec<<T as Of__>::One>) { (**self).put__(out); } }
 trait Join__ { type Out; fn all__(v: &Vec<Self>) -> Self::Out; }
 impl Join__ for String { type Out = String; fn all__(v: &Vec<String>) -> String { let mut s = String::new(); for x in v { s.push_str(x); } s } }
 impl Join__ for &String { type Out = String; fn all__(v: &Vec<&String>) -> String { let mut s = String::new(); for x in v { s.push_str(x); } s } }

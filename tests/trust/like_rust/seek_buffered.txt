@@ -1,0 +1,13 @@
+2
+aXcdef
+6
+[97, 88] 2 4
+[100, 101]
+cdef
+aXcdef
+6
+"one\n" Ok("two\n")
+4
+"two\n"
+true
+7 1 true 0
