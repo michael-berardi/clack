@@ -88,7 +88,7 @@ A first install of 200 packages from a registry on the same computer takes 52 ms
 
 ## What is missing
 
-Some features you may know from Rust are missing, such as closures and type parameters on your own functions. [The full list](docs/guide.md#scope-and-limits)
+Some features you may know from Rust are missing, such as closures. [The full list](docs/guide.md#scope-and-limits)
 
 ## Learn more
 

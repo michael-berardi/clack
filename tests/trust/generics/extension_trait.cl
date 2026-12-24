@@ -1,0 +1,4 @@
+trait OptionExt<T> { fn map_or2<U, F: FnOnce(T) -> U>(self, f: F, default: U) -> U; fn holds<U>(&self, x: &U) -> bool where U: PartialEq<T>; fn or_die(self, m: &str) -> Result<T, String>; }
+fn inc(x: i64) -> i64 { x + 1 }
+impl<T> OptionExt<T> for Option<T> { fn map_or2<U, F: FnOnce(T) -> U>(self, f: F, default: U) -> U { match self { Some(t) => f(t), None => default } } fn holds<U>(&self, x: &U) -> bool where U: PartialEq<T> { match self { Some(t) => x == t, None => false } } fn or_die(self, m: &str) -> Result<T, String> { match self { Some(t) => Ok(t), None => Err(m.to_string()) } } }
+fn main() { println!("{} {}", Some(3).map_or2(inc, 0), None.map_or2(inc, 9)); println!("{} {}", Some(3).holds(&3), Some("a".to_string()).holds(&"b".to_string())); let n: Option<i64> = None; println!("{:?} {:?}", Some(1).or_die("no"), n.or_die("no")); }

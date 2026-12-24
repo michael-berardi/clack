@@ -2497,10 +2497,21 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
     p->all_structs = structs; p->struct_count = struct_count; p->all_enums = enums; p->enum_count = enum_count;
 }
 static int kept(Item **v, int n) { int k = 0; for (int i = 0; i < n; ++i) if (!v[i]->check_only) v[k++] = v[i]; return k; }
-void clack_generics_checked(Arena *arena, SemaProgram *p, MirProgram *mir) {
+static bool same_place(Span a, Span b) { return a.file_id == b.file_id && a.start == b.start; }
+/* `verify --strict`: a promise is proved for each type a function is used with, so one that nothing uses is not proved at all. */
+static void never_proved(MirProgram *mir, DiagList *diags) {
+    for (int i = 0; i < mir->func_count; ++i) {
+        Item *it = mir->funcs[i].ast_item; bool said = false;
+        if (!it->check_only || !it->ensures_count) continue;
+        for (int k = 0; k < mir->func_count; ++k) { Item *other = mir->funcs[k].ast_item; said |= k != i && same_place(other->span, it->span) && (!other->check_only || k < i); }
+        if (!said) diag_add(diags, DIAG_ERROR, "CL5010", it->ensures_clauses[0]->span, "unproved ensures obligation: nothing uses this function", "What it promises is proved for each type it is used with. Call it, for example in a #[test].");
+    }
+}
+void clack_generics_checked(Arena *arena, SemaProgram *p, MirProgram *mir, bool strict, DiagList *diags) {
     bool some = false; int k = 0;
     for (int i = 0; i < p->module_count; ++i) some |= p->modules[i]->abstract;
     if (!some) return;
+    if (strict) never_proved(mir, diags);
     for (int i = 0; i < mir->func_count; ++i) if (!mir->funcs[i].ast_item->check_only) mir->funcs[k++] = mir->funcs[i];
     mir->func_count = k;
     for (int i = 0; i < p->impl_count; ++i) p->all_impls[i]->method_count = kept(p->all_impls[i]->methods, p->all_impls[i]->method_count);

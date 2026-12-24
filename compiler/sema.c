@@ -419,7 +419,7 @@ static bool lent_literal(Sema *s,Expr *e,char *want) {
     if (e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref) {
         Expr *of=e->rhs?e->rhs:e->lhs?e->lhs:e->callee;
         if (!clack_constant(of) || !gives_literal(of)) return false;
-        check_type(s,of,deref(want),of->resolved_type); e->resolved_type=want; return true;
+        check_type(s,of,deref(want),of->resolved_type); of->resolved_type=deref(want); e->resolved_type=want; return true;
     }
     bool some=false;
     if ((e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && e->tail_expr) some=lent_literal(s,e->tail_expr,want);

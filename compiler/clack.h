@@ -608,7 +608,7 @@ typedef struct GenericHost {
 } GenericHost;
 void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHost *host, DiagList *diags);
 /* After the borrow checker: takes out what was there only to be checked. */
-void clack_generics_checked(Arena *arena, SemaProgram *p, MirProgram *mir);
+void clack_generics_checked(Arena *arena, SemaProgram *p, MirProgram *mir, bool strict, DiagList *diags);
 /* Writes the names of concrete types in messages as a reader knows them: `Stack<i64>`. */
 void clack_generic_names(Arena *arena, DiagList *diags);
 

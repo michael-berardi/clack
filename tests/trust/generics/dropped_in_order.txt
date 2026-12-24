@@ -1,0 +1,36 @@
+eat 1
+drop 1
+in 3
+drop 3
+drop 2
+-- vec
+popped Some(G<5>) [G<4>]
+drop 4
+-- hold
+clone
+Holder { g: G<108>, s: "x" } true
+-- early
+drop 6
+drop 2
+drop 1
+1 2
+drop 20
+-- set 21
+has 30
+drop 30
+clone
+clone
+2
+drop 7
+drop 6
+-- end
+drop 107
+drop 106
+drop 21
+B
+A3
+guard
+drop unit
+drop 108
+drop 8
+drop 5

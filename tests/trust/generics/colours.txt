@@ -1,0 +1,14 @@
+Ok(Rgb { r: 255, g: 0 }) Err(BadRgb)
+true
+2.5
+W[5 a b] Wrapper { inner: 5, tags: ["a", "b"] }
+9 false
+Wrapper { inner: "", tags: [] } Off
+W[9]
+"a";"b"; On;Off;
+Some(9) Some("c")
+12 1
+Some("y") 3
+["x", "y", "y"]
+put 3 take 1 me stop
+Ok(3) Err("odd 3") Err("odd 3")

@@ -1,0 +1,10 @@
+dog2
+cat
+say dog9
+bye 9
+say cat
+1
+2
+3
+5
+bye 2

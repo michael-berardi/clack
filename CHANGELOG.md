@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- **Type parameters and traits as in Rust:** on functions, structs, enums and `impl`, with bounds, `where`, `const N: usize`, associated types and constants, default methods, `impl Trait`, `&dyn Trait` and `Box<dyn Trait>`. Each is compiled once for every set of types it is used with. ([Guide](docs/guide.md#type-parameters-and-traits))
+- **The traits of the language for your own types:** operators, `Drop`, `Default`, `PartialOrd`, `Ord`, `From`, `Into`, `TryFrom`, `FromStr`, `Iterator`, `Deref`, `Index` and others.
+- `verify --strict` refuses a promise of a generic function that nothing uses, because it is proved for each type.
+- `&0`, `&true` and `&CONST` can be returned and kept, and take the type that is wanted. `if c { &name } else { "none" }` is a `&str`.
 - **Patterns as in Rust:** structs (`P { a, b: x, .. }`, `P(a, b)`), patterns inside patterns, `|` at any depth, `name @ pattern`, `ref`, `ref mut`, `&x`, `[first, .., last]`, `..`, in parameters and in `for`; `matches!` with `|` and `if`.
 - `if let` and `while let` chains with `&&`; labelled `break` and `continue`, labelled blocks, `break value`; lifetimes are accepted.
 - A name bound by `match`, `let` or `for` through a `&` is a reference into what is there, so it can be returned or kept.
@@ -14,6 +18,7 @@
 - A `match` that only copies, such as `Some(n)` of an `Option<i64>`, no longer uses up what it matches.
 
 ### Fixed
+- `let z = &LIMIT;` of a number constant did not build.
 - `let x = loop { break 4; };` did not work: the value of `break` was lost.
 - A guard that said no still used up the matched value.
 - An arm after an arm that is a block can start with `(` or `[`.
