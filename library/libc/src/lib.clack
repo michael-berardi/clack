@@ -1,12 +1,18 @@
 // The part of the C library that programs use, with the names, types and values of Rust's `libc` crate, for macOS and Linux on
-// arm64. Every call needs `unsafe`. The calls go through src/shim.c, which includes the system's headers, so that C converts the
-// arguments and passes variadic ones correctly. A C pointer that is only handed around is its address, a `usize`.
+// arm64 and x86_64. Every call needs `unsafe`. The calls go through src/shim.c, which includes the system's headers, so that C converts the
+// arguments and passes variadic ones correctly. A `*mut T` is an address, which only C follows.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+compile_error!("the libc package is for macOS and Linux");
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+compile_error!("the libc package is for arm64 and x86_64");
 
 pub type c_void = u8;
 #[cfg(target_os = "macos")]
 pub type c_char = i8;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub type c_char = u8;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub type c_char = i8;
 pub type c_short = i16;
 pub type c_int = i32;
 pub type c_uint = u32;
@@ -26,11 +32,18 @@ pub type dev_t = u64;
 pub type ino_t = u64;
 #[cfg(target_os = "macos")]
 pub type nlink_t = u16;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub type nlink_t = u32;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub type nlink_t = u64;
 pub type off_t = i64;
 pub type blkcnt_t = i64;
+#[cfg(target_os = "macos")]
 pub type blksize_t = i32;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub type blksize_t = i32;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub type blksize_t = i64;
 pub type time_t = i64;
 #[cfg(target_os = "macos")]
 pub type clockid_t = u32;
@@ -50,11 +63,14 @@ pub type ssize_t = isize;
 pub type pthread_t = usize;
 pub type sighandler_t = usize;
 pub type DIR = u8;
+pub type dirent = u8;
 
 #[cfg(target_os = "macos")]
 pub const O_NOFOLLOW: c_int = 256;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub const O_NOFOLLOW: c_int = 32768;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const O_NOFOLLOW: c_int = 131072;
 #[cfg(target_os = "macos")]
 pub const O_NONBLOCK: c_int = 4;
 #[cfg(target_os = "linux")]
@@ -66,8 +82,10 @@ pub const O_CLOEXEC: c_int = 524288;
 pub const O_RDONLY: c_int = 0;
 #[cfg(target_os = "macos")]
 pub const O_DIRECTORY: c_int = 1048576;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub const O_DIRECTORY: c_int = 16384;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const O_DIRECTORY: c_int = 65536;
 pub const O_WRONLY: c_int = 1;
 #[cfg(target_os = "macos")]
 pub const O_CREAT: c_int = 512;
@@ -190,7 +208,7 @@ impl stat {
         stat { st_dev: 0, st_mode: 0, st_nlink: 0, st_ino: 0, st_uid: 0, st_gid: 0, st_rdev: 0, st_atime: 0, st_atime_nsec: 0, st_mtime: 0, st_mtime_nsec: 0, st_ctime: 0, st_ctime_nsec: 0, st_birthtime: 0, st_birthtime_nsec: 0, st_size: 0, st_blocks: 0, st_blksize: 0, st_flags: 0, st_gen: 0, st_lspare: 0, st_qspare0: 0, st_qspare1: 0 }
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[repr(C)]
 pub struct stat {
     pub st_dev: dev_t,
@@ -214,11 +232,42 @@ pub struct stat {
     pub unused0: i32,
     pub unused1: i32,
 }
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl stat {
     /// All fields zero, as `std::mem::zeroed()` gives it in Rust.
     pub fn zeroed() -> stat {
         stat { st_dev: 0, st_ino: 0, st_mode: 0, st_nlink: 0, st_uid: 0, st_gid: 0, st_rdev: 0, pad1: 0, st_size: 0, st_blksize: 0, pad2: 0, st_blocks: 0, st_atime: 0, st_atime_nsec: 0, st_mtime: 0, st_mtime_nsec: 0, st_ctime: 0, st_ctime_nsec: 0, unused0: 0, unused1: 0 }
+    }
+}
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[repr(C)]
+pub struct stat {
+    pub st_dev: dev_t,
+    pub st_ino: ino_t,
+    pub st_nlink: nlink_t,
+    pub st_mode: mode_t,
+    pub st_uid: uid_t,
+    pub st_gid: gid_t,
+    pub pad0: i32,
+    pub st_rdev: dev_t,
+    pub st_size: off_t,
+    pub st_blksize: blksize_t,
+    pub st_blocks: blkcnt_t,
+    pub st_atime: time_t,
+    pub st_atime_nsec: c_long,
+    pub st_mtime: time_t,
+    pub st_mtime_nsec: c_long,
+    pub st_ctime: time_t,
+    pub st_ctime_nsec: c_long,
+    pub unused0: i64,
+    pub unused1: i64,
+    pub unused2: i64,
+}
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl stat {
+    /// All fields zero, as `std::mem::zeroed()` gives it in Rust.
+    pub fn zeroed() -> stat {
+        stat { st_dev: 0, st_ino: 0, st_nlink: 0, st_mode: 0, st_uid: 0, st_gid: 0, pad0: 0, st_rdev: 0, st_size: 0, st_blksize: 0, st_blocks: 0, st_atime: 0, st_atime_nsec: 0, st_mtime: 0, st_mtime_nsec: 0, st_ctime: 0, st_ctime_nsec: 0, unused0: 0, unused1: 0, unused2: 0 }
     }
 }
 #[repr(C)]
@@ -247,15 +296,15 @@ impl pollfd {
 #[cfg(target_os = "macos")]
 #[repr(C)]
 pub struct passwd {
-    pub pw_name: usize,
-    pub pw_passwd: usize,
+    pub pw_name: *mut c_char,
+    pub pw_passwd: *mut c_char,
     pub pw_uid: uid_t,
     pub pw_gid: gid_t,
     pub pw_change: time_t,
-    pub pw_class: usize,
-    pub pw_gecos: usize,
-    pub pw_dir: usize,
-    pub pw_shell: usize,
+    pub pw_class: *mut c_char,
+    pub pw_gecos: *mut c_char,
+    pub pw_dir: *mut c_char,
+    pub pw_shell: *mut c_char,
     pub pw_expire: time_t,
 }
 #[cfg(target_os = "macos")]
@@ -268,13 +317,13 @@ impl passwd {
 #[cfg(target_os = "linux")]
 #[repr(C)]
 pub struct passwd {
-    pub pw_name: usize,
-    pub pw_passwd: usize,
+    pub pw_name: *mut c_char,
+    pub pw_passwd: *mut c_char,
     pub pw_uid: uid_t,
     pub pw_gid: gid_t,
-    pub pw_gecos: usize,
-    pub pw_dir: usize,
-    pub pw_shell: usize,
+    pub pw_gecos: *mut c_char,
+    pub pw_dir: *mut c_char,
+    pub pw_shell: *mut c_char,
 }
 #[cfg(target_os = "linux")]
 impl passwd {
@@ -374,7 +423,7 @@ extern "C" {
     #[axiom] #[link_name("clackc_access")] pub fn access(path: &str, mode: c_int) -> c_int;
     #[axiom] #[link_name("clackc_mkfifo")] pub fn mkfifo(path: &str, mode: mode_t) -> c_int;
     #[axiom] #[link_name("clackc_mkdirat")] pub fn mkdirat(dirfd: c_int, path: &str, mode: mode_t) -> c_int;
-    #[axiom] #[link_name("clackc_mkdtemp")] pub fn mkdtemp(template: &mut Vec<u8>) -> usize;
+    #[axiom] #[link_name("clackc_mkdtemp")] pub fn mkdtemp(template: &mut Vec<u8>) -> *mut c_char;
     #[axiom] #[link_name("clackc_unlinkat")] pub fn unlinkat(dirfd: c_int, path: &str, flags: c_int) -> c_int;
     #[axiom] #[link_name("clackc_renameat")] pub fn renameat(from_fd: c_int, from: &str, to_fd: c_int, to: &str) -> c_int;
     #[axiom] #[link_name("clackc_linkat")] pub fn linkat(from_fd: c_int, from: &str, to_fd: c_int, to: &str, flags: c_int) -> c_int;
@@ -382,11 +431,11 @@ extern "C" {
     #[axiom] #[link_name("clackc_stat")] pub fn stat(path: &str, out: &mut stat) -> c_int;
     #[axiom] #[link_name("clackc_fstatat")] pub fn fstatat(dirfd: c_int, path: &str, out: &mut stat, flags: c_int) -> c_int;
     #[axiom] #[link_name("clackc_statfs")] pub fn statfs(path: &str, out: &mut statfs) -> c_int;
-    #[axiom] #[link_name("clackc_fdopendir")] pub fn fdopendir(fd: c_int) -> usize;
-    #[axiom] #[link_name("clackc_readdir")] pub fn readdir(dir: usize) -> usize;
-    #[axiom] #[link_name("clackc_d_name")] pub fn d_name(entry: usize) -> usize;
-    #[axiom] #[link_name("clackc_closedir")] pub fn closedir(dir: usize) -> c_int;
-    #[axiom] #[link_name("clackc_getpwuid_r")] pub fn getpwuid_r(uid: uid_t, entry: &mut passwd, buffer: &mut Vec<u8>, length: size_t, result: &mut usize) -> c_int;
+    #[axiom] #[link_name("clackc_fdopendir")] pub fn fdopendir(fd: c_int) -> *mut DIR;
+    #[axiom] #[link_name("clackc_readdir")] pub fn readdir(dir: *mut DIR) -> *mut dirent;
+    #[axiom] #[link_name("clackc_d_name")] pub fn d_name(entry: *mut dirent) -> *const c_char;
+    #[axiom] #[link_name("clackc_closedir")] pub fn closedir(dir: *mut DIR) -> c_int;
+    #[axiom] #[link_name("clackc_getpwuid_r")] pub fn getpwuid_r(uid: uid_t, entry: &mut passwd, buffer: &mut Vec<u8>, length: size_t, result: &mut *mut passwd) -> c_int;
     #[axiom] #[link_name("clackc_confstr")] pub fn confstr(name: c_int, buffer: &mut Vec<u8>, length: size_t) -> size_t;
     #[axiom] #[link_name("clackc_socket")] pub fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
     #[axiom] #[link_name("clackc_connect")] pub fn connect(fd: c_int, address: &sockaddr_un, length: socklen_t) -> c_int;
@@ -395,12 +444,12 @@ extern "C" {
     #[axiom] #[link_name("clackc_clock_gettime")] pub fn clock_gettime(clock: clockid_t, out: &mut timespec) -> c_int;
     #[axiom] #[link_name("clackc_errno")] pub fn errno() -> c_int;
     #[axiom] #[link_name("clackc_set_errno")] pub fn set_errno(value: c_int);
-    #[axiom] #[link_name("clackc_strlen")] pub fn strlen(address: usize) -> size_t;
-    #[axiom] #[link_name("clackc_memcpy")] pub fn memcpy(to: &mut Vec<u8>, from: usize, count: size_t);
+    #[axiom] #[link_name("clackc_strlen")] pub fn strlen(text: *const c_char) -> size_t;
+    #[axiom] #[link_name("clackc_memcpy")] pub fn memcpy(to: &mut Vec<u8>, from: *const c_void, count: size_t);
 }
 #[cfg(target_os = "macos")]
 extern "C" {
-    #[axiom] #[link_name("clackc___error")] pub fn __error() -> usize;
+    #[axiom] #[link_name("clackc___error")] pub fn __error() -> *mut c_int;
     #[axiom] #[link_name("clackc_getpeereid")] pub fn getpeereid(fd: c_int, uid: &mut uid_t, gid: &mut gid_t) -> c_int;
     #[axiom] #[link_name("clackc_renameatx_np")] pub fn renameatx_np(from_fd: c_int, from: &str, to_fd: c_int, to: &str, flags: c_uint) -> c_int;
     #[axiom] #[link_name("clackc_sysctl")] pub fn sysctl(name: &mut Vec<c_int>, name_length: c_uint, old: &mut Vec<u8>, old_length: &mut size_t, new: &Vec<u8>, new_length: size_t) -> c_int;
@@ -410,5 +459,5 @@ extern "C" {
 }
 #[cfg(target_os = "linux")]
 extern "C" {
-    #[axiom] #[link_name("clackc___errno_location")] pub fn __errno_location() -> usize;
+    #[axiom] #[link_name("clackc___errno_location")] pub fn __errno_location() -> *mut c_int;
 }

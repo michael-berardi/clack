@@ -37,7 +37,7 @@ Keep both files with your source. `clack build`, `run`, `test`, `check` and `ver
 
 ## The C library
 
-[libc](../library/libc) has the calls, constants and structs of the C library under the names of Rust's `libc` crate, for macOS and Linux on arm64.
+[libc](../library/libc) has the calls, constants and structs of the C library under the names of Rust's `libc` crate, for macOS and Linux on arm64 and x86_64.
 
 ## How versions are chosen
 

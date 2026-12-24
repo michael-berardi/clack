@@ -3,7 +3,7 @@ args 1.0.0 895fd461d78ae00780bc653f7ad0a72bea0eb8d224122db0872a05215c076105 1954
 color 1.0.0 23a706e2009247227550a6003abb10615ca54b72d9fba2cdedd1daf6e332ca57 5670 8fa121f5c19928ca4b3a6c5a6933edfd : Terminal text styles that turn off for NO_COLOR and pipes, plus visible width and strip.
 csv 1.0.0 1291d2e4190b497bda0b25d7cb92671feed6e2f3da6c98a846ba7003deb1cc6b 11895 fb4acf590c78ef0a519ac3866d8768ab : Reads and writes CSV (RFC 4180) as rows of fields or as maps by the header line
 glob 1.0.0 f9145a0fcfbd4723e0aaf13540a8bd7db8da30b4c296e6169662d21fa882c911 17038 476ee0f826eadedccbe08fd70279c267 : Shell and .gitignore style path patterns: * ? [a-z] ** {a,b}, filter and folder walk.
-libc 1.0.0 6ae3441cdd53ed64181aa7dee427b9fd576ae5c6f9c5b359884560a32e869b57 24922 6f22c6b7726fed337dfcbbd196f3d7da : The C library's calls, constants and structs, named as in Rust's libc, for macOS and Linux on arm64.
+libc 1.0.0 179f30cd4cbecef0323bb8a094e239745b1df551e41122fc4ddb64876227cc55 27292 a54f25dea5c891f6e5ac9e85616ee002 : The C library's calls, constants and structs, named as in Rust's libc, for macOS and Linux on arm64 and x86_64.
 semver 1.0.0 ba78c5185d3b11112d17ee86e120702c14f2e216471297a4dca32e10991ab401 11397 812d8ba9931a97b3c0594149872b879e : Semantic Versioning 2.0.0: parse, print, compare, bump, compatibility, newest.
 toml 1.0.0 3d3f7b84a84fef3b6df5119b07c2825a762c9b82afbb0a638be9b320abe233db 34602 a3c9ede042cfaea2b50b791e982ca5b9 : Reads TOML 1.0 text into a Json value and writes a Json object as TOML
 . 7

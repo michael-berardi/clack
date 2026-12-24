@@ -269,6 +269,7 @@ struct TypeExpr {
     int arg_count;
     TypeExpr *inner;
     int64_t array_len;
+    bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here; what it points to is not looked at */
 };
 
 typedef enum PatKind {
@@ -422,6 +423,7 @@ struct Expr {
     /* The label of a loop, or the one a `break` or `continue` names. A labelled block is a loop that runs once. */
     char *label;
     bool labelled_block;
+    bool handed;           /* a cast to a raw pointer right in the argument of a C function: only there may it be of a reference */
     bool window;           /* the names a match, a loop or a `let` over a `&` gives are references into what it refers to */
     bool peeks;            /* `matches!(x, ..)`: nothing is taken out of x */
     Expr **exits;          /* the `break value` of a loop */
@@ -643,6 +645,7 @@ bool clack_hold_chain(const ClosureEnv *env,Expr *e,const char *name,Expr *in,in
 void clack_over_option(Arena *,Expr *e,Expr *on,bool result,bool lend,bool mut,int serial);
 size_t clack_plain_name(const char *name);  /* how much of a name stands in the program */
 
+void clack_no_star(DiagList *diags,Expr *e);  /* `*p` of a raw pointer is refused */
 struct PackageSet;      /* package.h */
 bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
                       const char *base_dir, const struct PackageSet *packages, SemaProgram *out_prog, DiagList *diags);

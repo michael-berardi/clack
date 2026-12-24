@@ -6,7 +6,7 @@ fn check(what: &str, good: bool) {
 fn on_signal(sig: i32) {
     unsafe { libc::_exit(sig + 40); }
 }
-fn text_at(address: usize) -> String {
+fn text_at(address: *const libc::c_char) -> String {
     unsafe {
         let n = libc::strlen(address);
         let mut bytes = vec![0u8; n];
@@ -46,16 +46,17 @@ fn files(dir: &str) {
         check("renameat", libc::renameat(top, "g", top, "h") == 0);
         check("unlinkat", libc::unlinkat(top, "h", 0) == 0 && libc::unlinkat(top, "in", libc::AT_REMOVEDIR) == 0);
         check("stat of nothing", libc::stat("/no/such/file", &mut st) != 0 && libc::errno() == libc::ENOENT);
+        check("stat as a pointer", libc::stat(dir.as_ptr(), &mut st as *mut libc::stat) == 0 && st.st_nlink > 0);
         check("stat", libc::stat(dir, &mut st) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR);
         let fifo = format!("{}/fifo", dir);
         check("mkfifo", libc::mkfifo(&fifo, 384) == 0);
         let list = libc::openat(top, ".", libc::O_RDONLY | libc::O_DIRECTORY, 0);
         let listing = libc::fdopendir(list);
-        check("fdopendir", listing != 0);
+        check("fdopendir", !listing.is_null());
         let mut seen = 0;
         loop {
             let entry = libc::readdir(listing);
-            if entry == 0 { break; }
+            if entry.is_null() { break; }
             let name = text_at(libc::d_name(entry));
             if name == "f" || name == "l" || name == "fifo" { seen += 1; }
         }
@@ -110,8 +111,8 @@ fn processes() {
         check("no child is left", libc::waitpid(child, &mut status, libc::WNOHANG) < 0 && libc::errno() == libc::ECHILD);
         let mut entry = libc::passwd::zeroed();
         let mut room = vec![0u8; 4096];
-        let mut result: usize = 0;
-        check("getpwuid_r", libc::getpwuid_r(libc::getuid(), &mut entry, &mut room, 4096, &mut result) == 0 && result != 0);
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        check("getpwuid_r", libc::getpwuid_r(libc::getuid(), &mut entry, &mut room, 4096, &mut result) == 0 && !result.is_null());
         check("the home folder", text_at(entry.pw_dir).starts_with("/"));
     }
 }

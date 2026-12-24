@@ -318,8 +318,12 @@ static bool same_signature(Sema *s,Item *a,Item *b) {
     return true;
 }
 static char *type_inner(Sema *,TypeExpr *);
+/* The type of an address. It reads like any `usize`; only `*` of it is refused, and knows it by this very text. */
+static char ADDRESS[]="usize";
+void clack_no_star(DiagList *d,Expr *e) { diag_add(d,DIAG_ERROR,"CL3003",e->span,"only C can read or write what a raw pointer points to","Declare the C function with a `&mut T` to get the value itself, or have C copy it."); }
 static char *type(Sema *s,TypeExpr *t) {
     if (!t) return "()";
+    if (t && t->raw) return ADDRESS;
     if (!enter(s,t->span)) return "_";
     char *r=type_inner(s,t);
     s->depth--;
@@ -617,6 +621,7 @@ static void constant_pattern(Sema *s,Pattern *p) {
     else if (e->kind==EXPR_BOOL) p->kind=PAT_BOOL,p->bool_val=e->bool_val;
     else if (e->kind==EXPR_STR) p->kind=PAT_STR,p->str_val=e->str_val;
 }
+static bool in_program(Sema *,const char *);
 static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
     if (!p || !enter(s,p->span)) return;
     if (matching) constant_pattern(s,p);
@@ -664,6 +669,10 @@ static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
                 else if (eq(variant(p),"Some") || eq(variant(p),"Ok") || eq(variant(p),"Err")) spread(s,p,1);
                 else for (int i=0;i<p->sub_count;i++) if (p->subpats[i]->kind==PAT_REST) error(s,"CL3003",p->subpats[i]->span,"it is not known here how many parts `..` stands for; write `_` for each",variant(p));
             }
+        }
+        if (matching && !v && p->kind==PAT_ENUM && p->variant && p->variant!=p->name && !p->sub_count && !FIND(struct,variant(p))) {
+            Item *cases=FIND(enum,last(p->name));
+            if (cases?!lookup_variant(cases,variant(p)):in_program(s,p->name)) error(s,"CL3005",p->span,cases?"this enum has no such case":"undefined name",variant(p));
         }
         if (v && !p->field_names && v->tuple_count) spread(s,p,v->tuple_count);
         if (v && p->field_names && !p->has_rest && p->sub_count<v->struct_field_count) error(s,"CL3007",p->span,"a field is missing from this pattern; write it, or `..`",variant(p));
@@ -1171,6 +1180,18 @@ static Item *named_method(Sema *s,const char *name,char *recv,bool *vague) {
     }
     return any;
 }
+static bool library_type(const char *);
+/* Whether a name that nothing in the program has is not one of the library's either. */
+static bool nowhere(Sema *s,Expr *e,const char *name) {
+    if (!name || std_path(e) || library_import(s,e)) return false;
+    if (e->path_len<2) {  /* a constant: any other name in capitals is a type or a case */
+        for (int i=0;s->fn && i<s->fn->generic_count;i++) if (eq(s->fn->generics[i],name)) return false;
+        return e->kind==EXPR_IDENT && *name>='A' && *name<='Z' && !eq(name,"Self") && !library_type(name) && !eq(name,"Less") && !eq(name,"Equal") && !eq(name,"Greater");
+    }
+    const char *of=e->path_segs[e->path_len-2];
+    if (eq(of,"Self") || eq(of,"Ordering") || alias_named(s,of) || clack_std_module(e->path_segs[0])) return false;
+    return !library_type(of) || (integer(of) && !eq(name,"MAX") && !eq(name,"MIN"));
+}
 static char *visit(Sema *,Expr *);
 static void over_option(Sema *,Expr *);
 static void wanted(Expr *,TypeExpr *);
@@ -1183,14 +1204,18 @@ static char *lookup(Sema *s,Expr *e) {
     Item *c=named_const(s,e,name);
     if (c) return c->value_type?type(s,c->value_type):c->init_expr?c->init_expr->resolved_type:"_";
     if (s->contract==2 && eq(name,"result")) return type(s,s->fn->ret_type);
-    if (e->path_len>1 && FIND(enum,e->path_segs[e->path_len-2])) return e->path_segs[e->path_len-2];
+    Item *cases=e->path_len>1?FIND(enum,e->path_segs[e->path_len-2]):NULL;
+    if (cases) {
+        if (!lookup_variant(cases,name) && !named_fn(s,e,name,false)) error(s,"CL3005",e->span,"this enum has no such case",name);
+        return e->path_segs[e->path_len-2];
+    }
     if (eq(name,"None")) return "Option";
     if (named_fn(s,e,name,true)) return "fn";
     if (FIND(struct,name)) return name;
     for (int i=0;i<s->p->enum_count;i++) if (lookup_variant(s->p->all_enums[i],name)) return s->p->all_enums[i]->name;
     if (name && e->kind==EXPR_IDENT && *name>='a' && *name<='z' && !eq(name,"old") && !eq(name,"new"))
         error(s,"CL3005",e->span,"undefined variable",name);
-    else if (relative(e)) error(s,"CL3005",e->span,"undefined name",name);
+    else if (relative(e) || nowhere(s,e,name)) error(s,"CL3005",e->span,"undefined name",e->str_val?e->str_val:name);
     return "_";
 }
 static bool io_path(Expr *e) {
@@ -1296,6 +1321,39 @@ static void count_function(Sema *s,Expr *e,Expr *target) {
     for (at=full+strlen(full);at>full && at[-1]!=':';) at--;
     count_args(s,e,arena_strndup(s->a,full,(size_t)(at-full)),at);
 }
+/* ---- raw pointers: a `*const T` is the address, a number. Only C reads or writes what is there. ---- */
+static Expr *made(Sema *s,ExprKind k,TokenKind op,Expr *rhs,Span at) {
+    Expr *e=arena_alloc(s->a,sizeof(*e)); memset(e,0,sizeof(*e)); e->kind=k; e->op=op; e->rhs=rhs; e->span=at; return e;
+}
+/* An argument for a C function: `&mut x as *mut T`, `v.as_mut_ptr()` and `&mut x` where C is said to take a pointer. Where the
+ * declaration takes a `&` of Clack, it is that `&`. Elsewhere no address of a value of the program is given out: nothing would
+ * know then what is changed through it, or whether the value is still there. */
+static void raw_argument(Sema *s,Expr **arg,TypeExpr *to) {
+    if (!to || (!to->raw && to->kind!=TY_REF)) return;
+    Expr *in=*arg,*cast=NULL;
+    while (in && in->kind==EXPR_CAST && in->cast_type && in->cast_type->raw) { cast=in; in=operand(in); }
+    if (!in) return;
+    if (in->kind==EXPR_METHOD_CALL && !in->arg_count && (eq(in->method_name,"as_ptr") || eq(in->method_name,"as_mut_ptr"))) {
+        Expr *of=in->callee?in->callee:in->lhs; char *t=visit(s,of);
+        if (*t=='&') of=made(s,EXPR_UNARY,TOK_STAR,of,in->span);
+        bool mut=eq(in->method_name,"as_mut_ptr"); in=made(s,EXPR_UNARY,TOK_AMP,of,in->span); in->is_mut_ref=mut;
+    } else if (!(in->kind==EXPR_UNARY && in->op==TOK_AMP)) { if (cast) cast->handed=true; return; }
+    if (to->raw) { cast=made(s,EXPR_CAST,TOK_EOF,in,in->span); cast->cast_type=to; cast->handed=true; in=cast; }
+    *arg=in;
+}
+/* `ptr::null()` and `p.is_null()`. */
+static bool raw_call(Sema *s,Expr *e,Expr *target,const char *name,const char *recv) {
+    if (e->arg_count || !name) return false;
+    Expr zero={.kind=EXPR_INT,.span=e->span,.num_suffix="usize"};
+    if (e->kind==EXPR_METHOD_CALL && eq(name,"is_null") && eq(recv,"usize")) {
+        Expr *none=arena_alloc(s->a,sizeof(*none)); *none=zero;
+        *e=(Expr){.kind=EXPR_BINARY,.op=TOK_EQEQ,.lhs=target,.rhs=none,.span=e->span}; return true;
+    }
+    if (e->kind!=EXPR_CALL || (!eq(name,"null") && !eq(name,"null_mut")) || !target || (target->path_len>1 && !eq(target->path_segs[target->path_len-2],"ptr")) || named_fn(s,target,name,false)) return false;
+    Expr *none=arena_alloc(s->a,sizeof(*none)); *none=zero;
+    TypeExpr *to=arena_alloc(s->a,sizeof(*to)); *to=(TypeExpr){.kind=TY_NAMED,.name="usize",.raw=true,.span=e->span};
+    *e=(Expr){.kind=EXPR_CAST,.rhs=none,.cast_type=to,.span=e->span}; return true;
+}
 static char *call(Sema *s,Expr *e) {
     bool method=e->kind==EXPR_METHOD_CALL;
     Expr *target=e->callee ? e->callee : e->lhs;
@@ -1317,6 +1375,7 @@ static char *call(Sema *s,Expr *e) {
         return eq(name,"%default")?"_":!strncmp(name,"%is_",4)?"bool":eq(name,"%partial_cmp")?"Option":"Ordering";
     }
     char *recv=method ? visit(s,target) : NULL;
+    if (raw_call(s,e,target,name,recv)) return visit(s,e);
     char *over=method ? goes_over(s,e,name,target,recv) : NULL;
     if (over) return over;
     if (!method && target && target->kind!=EXPR_IDENT && target->kind!=EXPR_PATH) visit(s,target);
@@ -1343,6 +1402,7 @@ static char *call(Sema *s,Expr *e) {
     if (method && !vague && target && !handle && (f?f->param_count && f->params[0].is_self && f->params[0].self_ref && f->params[0].self_mut:clack_mutates_receiver(name)) &&
         ((recv && shared_way(recv)) || behind_shared(s,target)))
         error(s,"CL3008",e->span,"cannot be changed through a shared reference","Take &mut self or a &mut reference.");
+    if (method && !f && !e->arg_count && (eq(name,"as_ptr") || eq(name,"as_mut_ptr"))) { error(s,"CL3003",e->span,"the address of a value can only be handed to a C function, right where it is called",NULL); return ADDRESS; }
     if (method && !f && !vague) count_args(s,e,whole,name);
     if (method && !f && !vague && (eq(whole,"String") || eq(whole,"str"))) {
         static const char *const any[]={"unwrap","expect","unwrap_err","unwrap_or","is_some","is_none","is_ok","is_err",NULL};  /* code generation answers for these */
@@ -1387,6 +1447,7 @@ static char *call(Sema *s,Expr *e) {
     if (f && f->param_count!=e->arg_count+off && !method && e->kind!=EXPR_MACRO_CALL)
         error(s,"CL3006",e->span,"wrong number of arguments",name);
     for (int i=0;i<e->arg_count;i++) {
+        if (f && f->is_extern_c && !f->body && !method && i<f->param_count) raw_argument(s,&e->args[i],f->params[i].type);
         if (f && !vague && i+off<f->param_count) wanted(e->args[i],f->params[i+off].type);
         char *t=visit(s,e->args[i]);
         if (f && !vague && i+off<f->param_count && !f->generic_count) check_type(s,e->args[i],type(s,f->params[i+off].type),t);
@@ -1541,6 +1602,7 @@ static char *infer(Sema *s,Expr *e) {
         if (e->op==TOK_AMP && e->is_mut_ref && behind_shared(s,operand(e)))
             error(s,"CL3008",e->span,"cannot be changed through a shared reference","A &mut needs a mutable reference all the way.");
         if (e->op==TOK_AMP) return wrap(s,e->is_mut_ref?"&mut ":"&",a,"");
+        if (e->op==TOK_STAR && a==ADDRESS) { clack_no_star(s->d,e); return "_"; }
         if (e->op==TOK_STAR) return deref(a);
         if (e->op==TOK_MINUS && eq(a,"bool")) error(s,"CL3003",e->span,"expected numeric operand",NULL);
         return a;
@@ -1572,7 +1634,13 @@ static char *infer(Sema *s,Expr *e) {
         if (eq(a,"bool") && e->op!=TOK_AMP && e->op!=TOK_PIPE && e->op!=TOK_CARET)
             error(s,"CL3003",e->span,"arithmetic on bool",NULL);
         return a;
-    case EXPR_CAST: visit(s,operand(e)); return type(s,e->cast_type);
+    case EXPR_CAST:
+        a=visit(s,operand(e));
+        if (*a=='&' && e->cast_type && e->cast_type->raw && !e->handed)
+            error(s,"CL3003",e->span,"the address of a value can only be handed to a C function, right where it is called","Write the cast in the argument: `f(&mut x as *mut T)`.");
+        if (operand(e)->kind==EXPR_UNARY && operand(e)->op==TOK_AMP && e->cast_type && !e->cast_type->raw && integer(type(s,e->cast_type)))
+            error(s,"CL3003",e->span,"a reference is not a number",NULL);
+        return type(s,e->cast_type);
     case EXPR_CALL: case EXPR_METHOD_CALL: case EXPR_MACRO_CALL: return call(s,e);
     case EXPR_FIELD: {
         a=visit(s,e->lhs?e->lhs:e->callee);
@@ -2032,6 +2100,36 @@ static bool library_type(const char *n) {
     for (int i=0;names[i];i++) if (eq(n,names[i])) return true;
     return !strncmp(n,"Clack",5);
 }
+/* Whether a path starts with a module of the program or with a package. */
+static bool in_program(Sema *s,const char *path) {
+    size_t n=strcspn(path,":");
+    if ((n==5 && (!strncmp(path,"crate",n) || !strncmp(path,"super",n))) || (n==4 && !strncmp(path,"self",n))) return true;
+    for (int i=0;i<s->p->module_count;i++) for (int j=0;j<s->p->modules[i]->item_count;j++) {
+        Item *it=s->p->modules[i]->items[j];
+        if (it->kind==ITEM_MOD && it->name && strlen(it->name)==n && !strncmp(it->name,path,n)) return true;
+    }
+    for (int i=0;s->packages && i<s->packages->n;i++) for (int k=0;k<s->packages->v[i].use_count;k++) if (strlen(s->packages->v[i].uses[k].alias)==n && !strncmp(s->packages->v[i].uses[k].alias,path,n)) return true;
+    return false;
+}
+/* `use package::name;` of something the package does not have. */
+static void uses_exist(Sema *s) {
+    SemaProgram *p=s->p;
+    for (int i=0;s->packages && i<p->use_count;i++) {
+        Item *u=p->all_uses[i]; const Package *from=&s->packages->v[package_of(s,u->module)];
+        const char *path=u->use_path,*n=last(path); int to=-1;
+        for (int k=0;k<from->use_count;k++) { size_t len=strlen(from->uses[k].alias); if (!strncmp(path,from->uses[k].alias,len) && !strcmp(path+len,n-2)) to=from->uses[k].to; }
+        if (to<0 || n<path+3 || eq(n,"*")) continue;
+        bool there=false;
+#define ANY(list,count) for (int j=0;j<(count) && !there;j++) there=(list)[j]->package==to && eq((list)[j]->source_name,n)
+        ANY(p->all_fns,p->fn_count); ANY(p->all_extern_fns,p->extern_fn_count); ANY(p->all_consts,p->const_count);
+        ANY(p->all_structs,p->struct_count); ANY(p->all_enums,p->enum_count);
+#undef ANY
+        for (Item *a=s->aliases;a && !there;a=a->next_alias) there=a->package==to && eq(a->source_name,n);
+        for (int j=0;j<p->use_count && !there;j++) there=package_of(s,p->all_uses[j]->module)==to && (eq(p->all_uses[j]->name,n) || eq(p->all_uses[j]->name,"*"));
+        for (int m=0;m<p->module_count && !there;m++) for (int j=0;j<p->modules[m]->item_count && !there;j++) { Item *it=p->modules[m]->items[j]; there=it->package==to && it->name && eq(it->name,n); }
+        if (!there) error(s,"CL3005",u->span,"this package has nothing of this name",n);
+    }
+}
 static void one_name_each(Sema *s) {
     types_of_packages(s);
     for (int i=0;i<s->p->module_count;i++) for (int j=0;j<s->p->modules[i]->type_count;j++) {
@@ -2042,7 +2140,7 @@ static void one_name_each(Sema *s) {
             const char *n=last(t->name);
             Item *it=type_named(s,n),*a=it || t->arg_count?NULL:alias_named(s,n);
             if (it) t->name=it->name;
-            else if (!a && !library_type(n) && n==t->name) error(s,"CL3003",t->span,"there is no type of this name",n);
+            else if (!a && !library_type(n) && (n==t->name || in_program(s,t->name))) error(s,"CL3003",t->span,"there is no type of this name",n);
             if (!a) break;
             Span at=t->span; *t=*a->value_type; t->span=at;
         }
@@ -2135,7 +2233,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     s.package=0;
     ordering(&s);
     unique_names(&s);
-    one_name_each(&s);
+    one_name_each(&s); uses_exist(&s);
     int layouts=out_prog->struct_count+out_prog->enum_count;
     unsigned char *marks=arena_alloc(arena,layouts+1);
     memset(marks,0,layouts+1);

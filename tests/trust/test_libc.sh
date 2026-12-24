@@ -13,14 +13,15 @@ python3 -I - "$tmp" <<'PY'
 import re, sys, platform
 tmp = sys.argv[1]
 mine = 'macos' if platform.system() == 'Darwin' else 'linux'
+arch = 'aarch64' if platform.machine() in ('arm64', 'aarch64') else platform.machine()
 lines = open(tmp + '/libc/src/lib.clack').read().split('\n')
 consts, types, structs, links = [], [], {}, []
 cfg, struct = None, None
 for line in lines:
-    m = re.match(r'#\[cfg\(target_os = "(\w+)"\)\]', line)
-    if m: cfg = m.group(1); continue
+    m = re.match(r'#\[cfg\((?:all\()?target_os = "(\w+)"(?:, target_arch = "(\w+)"\))?\)\]', line)
+    if m: cfg = m.groups(); continue
     links += re.findall(r'link_name\("(\w+)"\)', line)
-    here = cfg in (None, mine)
+    here = cfg is None or (cfg[0] == mine and cfg[1] in (None, arch))
     if struct is not None:
         if line == '}': struct = None
         elif here_struct: structs[struct].append(line.split()[1].rstrip(':'))
@@ -36,7 +37,7 @@ missing = [n for n in links if not re.search(r'\b%s\(' % n, shim)]
 assert not missing, 'declared but not in shim.c: %s' % missing
 # What C calls each of these.
 c_name = {'c_void': 'unsigned char', 'c_char': 'char', 'c_short': 'short', 'c_int': 'int', 'c_uint': 'unsigned', 'c_long': 'long', 'c_double': 'double',
-          'sighandler_t': 'size_t', 'DIR': 'unsigned char', 'pthread_t': 'uintptr_t', 'fsblksize_t': '__typeof__(((struct statfs *)0)->f_bsize)'}
+          'sighandler_t': 'size_t', 'DIR': 'unsigned char', 'dirent': 'unsigned char', 'pthread_t': 'uintptr_t', 'fsblksize_t': '__typeof__(((struct statfs *)0)->f_bsize)'}
 in_place = [n for n in structs if n not in ('statfs', 'sockaddr_un')]
 c_field = {('stat', 'st_atime_nsec'): 'st_atimespec.tv_nsec' if mine == 'macos' else 'st_atim.tv_nsec'}
 for k in ('m', 'c', 'birthtime'):
@@ -44,7 +45,7 @@ for k in ('m', 'c', 'birthtime'):
     c_field[('stat', 'st_%stime_nsec' % ('' if k == 'birthtime' else k))] = part + '.tv_nsec'
     if k == 'birthtime': c_field[('stat', 'st_birthtime_nsec')] = part + '.tv_nsec'; c_field.pop(('stat', 'st_time_nsec'), None)
 # Names that only fill room, or stand for an array.
-room = {'pad1', 'pad2', 'unused0', 'unused1', 'st_qspare0', 'st_qspare1', 'ri_uuid0', 'ri_uuid1'}
+room = {'pad0', 'pad1', 'pad2', 'unused0', 'unused1', 'unused2', 'st_qspare0', 'st_qspare1', 'ri_uuid0', 'ri_uuid1'}
 c = '''#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -109,6 +110,87 @@ assert c == clack, 'differs from C:\n' + '\n'.join('C %s / Clack %s' % p for p i
 assert structs and all(l.endswith(' 0') for l in structs.split('\n') if l), structs
 print('ok   as the C compiler has them: ' + open(tmp + '/counts').read())
 PY
+
+# ---- the other processors and systems: what the C compilers here can say about them without running anything
+python3 -I - "$tmp" <<'PY'
+import re, shutil, subprocess, sys
+tmp = sys.argv[1]
+text = open(tmp + '/libc/src/lib.clack').read()
+size = {'i8': 1, 'u8': 1, 'i16': 2, 'u16': 2, 'i32': 4, 'u32': 4, 'i64': 8, 'u64': 8, 'usize': 8, 'isize': 8, 'f64': 8}
+c_name = {'c_void': 'unsigned char', 'c_char': 'char', 'c_short': 'short', 'c_int': 'int', 'c_uint': 'unsigned', 'c_long': 'long',
+          'sighandler_t': 'size_t', 'DIR': 'unsigned char', 'dirent': 'unsigned char', 'pthread_t': 'uintptr_t', 'fsblksize_t': '__typeof__(((struct statfs *)0)->f_bsize)'}
+def known(os, arch):
+    out, cfg, struct = {'const': {}, 'type': {}, 'struct': {}}, None, None
+    for line in text.split('\n'):
+        m = re.match(r'#\[cfg\((?:all\()?target_os = "(\w+)"(?:, target_arch = "(\w+)"\))?\)\]', line)
+        if m: cfg = m.groups(); continue
+        here = cfg is None or (cfg[0] == os and cfg[1] in (None, arch))
+        if struct:
+            if line == '}': struct = None
+            elif keep: out['struct'][struct].append(line.strip()[4:].rstrip(',').split(': ', 1))
+            continue
+        m = re.match(r'pub (const|type|struct) (\w+)(?:: \w+)?(?: = (.*);)?', line)
+        if m and m[1] == 'struct': struct, keep = m[2], here
+        if m and here: out[m[1]][m[2]] = [] if m[1] == 'struct' else m[3]
+        if not line.startswith(('#', 'impl', 'extern', ' ')): cfg = None
+    return out
+def width(t, types):
+    if t.startswith('*'): return 'usize'
+    while t in types: t = types[t]
+    return t
+heads = open(tmp + '/libc/src/shim.c').read().split('// A text of Clack')[0]
+def ask(os, arch, cc):
+    has, c = known(os, arch), heads
+    for n, v in has['const'].items(): c += '_Static_assert(%s == %s, "%s");\n' % (n, v, n)
+    for n in has['type']:
+        w = width(n, has['type'])
+        if w == 'f64': continue
+        t = c_name.get(n, n)
+        c += '_Static_assert(sizeof(%s) == %d && ((%s)-1 < 0) == %d, "%s");\n' % (t, size[w], t, w[0] == 'i', n)
+    for s, fields in has['struct'].items():
+        if s in ('statfs', 'sockaddr_un'): continue
+        at = most = 0
+        for f, t in fields:
+            n = size[width(t, has['type'])]
+            at, most = (at + n - 1) // n * n, max(most, n)
+            m = re.match(r'st_([amc]|birth)time(_nsec)?$', f)
+            real = f if not m else 'st_%s%s.%s' % (m[1], 'timespec' if os == 'macos' else 'tim', 'tv_nsec' if m[2] else 'tv_sec')
+            if f == 'ri_uuid0' or not re.match(r'(pad|unused|st_qspare|ri_uuid)\d$', f):
+                real = 'ri_uuid' if f == 'ri_uuid0' else real
+                c += '_Static_assert(__builtin_offsetof(struct %s, %s) == %d, "%s.%s");\n' % (s, real, at, s, f)
+                if f != 'ri_uuid0': c += '_Static_assert(sizeof(((struct %s *)0)->%s) == %d, "%s.%s is as wide");\n' % (s, real, n, s, f)
+            at += n
+        c += '_Static_assert(sizeof(struct %s) == %d, "all of %s");\n' % (s, (at + most - 1) // most * most, s)
+    r = subprocess.run([*cc, '-std=gnu11', '-fsyntax-only', '-x', 'c', '-'], input=c, text=True, capture_output=True)
+    assert r.returncode == 0, (os, arch, cc, r.stderr[:3000])
+    print('ok   %s on %s, as %s has it: %d values' % (os, arch, cc[0], c.count('_Static_assert')))
+asked = []
+if sys.platform == 'darwin':
+    for arch in ('arm64', 'x86_64'): ask('macos', arch.replace('arm64', 'aarch64'), ['clang', '-arch', arch])
+for arch in ('x86_64', 'aarch64'):
+    cc = shutil.which(arch + '-linux-gnu-gcc')
+    if not cc: print('skip linux on %s: there is no %s-linux-gnu-gcc' % (arch, arch)); continue
+    ask('linux', arch, [cc.split('/')[-1]])
+    if shutil.which('clang'):
+        root = subprocess.run([cc, '-print-sysroot'], text=True, capture_output=True).stdout.strip()
+        ask('linux', arch, ['clang', '--target=%s-unknown-linux-gnu' % arch] + (['--sysroot=' + root] if root else []))
+PY
+printf '[package]\nname = "p"\nversion = "0.1.0"\n\n[dependencies]\nlibc = { path = "../libc" }\n' > "$tmp/p/clack.toml"
+echo 'fn main() { println!("{}", libc::EPERM); }' > "$tmp/p/src/main.clack"
+if "$clack" build --target x86_64-pc-windows-gnu -o "$tmp/w" "$tmp/p" > "$tmp/log" 2>&1 || ! grep -q "the libc package is for macOS and Linux" "$tmp/log"; then echo "FAIL Windows is not refused"; cat "$tmp/log"; exit 1; fi
+echo "ok   refused for Windows"
+refuse() {  # what, a program, the code
+  echo "$2" > "$tmp/p/src/main.clack"
+  if "$clack" check "$tmp/p" > "$tmp/log" 2>&1 || ! grep -q "error\[$3\]" "$tmp/log"; then echo "FAIL $1"; cat "$tmp/log"; exit 1; fi
+}
+refuse "a constant it does not have" 'fn main() { println!("{}", libc::NOPE); }' CL3005
+refuse "the same in a pattern" 'fn main() { match 3 { libc::NOPE => {}, _ => {} } }' CL3005
+refuse "the same in a use" 'use libc::NOPE; fn main() {}' CL3005
+refuse "the same through a renamed package" 'use libc as c; fn main() { let x = c::NOPE; }' CL3005
+refuse "a type it does not have" 'fn f(x: libc::nope_t) {} fn main() {}' CL3003
+refuse "a function it does not have" 'fn main() { unsafe { libc::nope(); } }' CL3009
+refuse "a function it does not have, as a value" 'fn main() { let f = libc::nope; }' CL3005
+echo "ok   names it does not have are refused by check"
 
 # ---- the calls
 cp "$root/tests/trust/libc_calls.cl" "$tmp/p/src/main.clack"

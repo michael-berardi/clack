@@ -41,6 +41,25 @@ refuse "a callback that returns something" "a callback is the name" "$decl fn h(
 refuse "a call outside unsafe" CL3103 "$decl fn h(x: i32) {} fn main() { on(1, h); }"
 refuse "a link name that is no symbol" CL5003 'extern "C" { #[axiom] #[link_name("a b")] fn f(); } fn main() {}'
 echo "ok   refused"
+for how in "" "--release"; do
+  "$clack" build $how -o "$tmp/raw" "$root/tests/trust/raw_pointers.cl" > "$tmp/log" 2>&1 || { echo "FAIL raw_pointers.cl $how"; cat "$tmp/log"; exit 1; }
+  "$tmp/raw" | diff "$root/tests/trust/raw_pointers.txt" - || { echo "FAIL raw_pointers.cl $how"; exit 1; }
+done
+echo "ok   raw pointers"
+decl='extern "C" { #[axiom] #[link_name("memset")] fn set(to: *mut u8, byte: i32, n: usize) -> *mut u8; } struct P { a: *mut i64 }'
+only="only C can read or write"; handed="handed to a C function"
+refuse "a read through one" "$only" "$decl fn f(p: *const usize) -> usize { unsafe { *p } } fn main() {}"
+refuse "a write through one" "$only" "$decl fn f(p: *mut i64) { unsafe { *p = 3; } } fn main() {}"
+refuse "a read through one in a field" "$only" "$decl fn f(p: &P) -> i64 { unsafe { *p.a } } fn main() {}"
+refuse "a read through one from C" "$only" "$decl fn main() { let mut n = 1u8; unsafe { let p = set(&mut n, 0, 1); println!(\"{}\", *p); } }"
+refuse "a read through one in an option" "$only" "$decl fn f(o: Option<*mut i64>) -> i64 { match o { Some(p) => *p, None => 0 } } fn main() {}"
+refuse "the address of a variable that is kept" "$handed" "$decl fn main() { let mut n = 1; let p = &mut n as *mut i32; }"
+refuse "the address of a list that is kept" "$handed" "$decl fn main() { let v = vec![1u8]; let p = v.as_ptr(); }"
+refuse "the address of a variable that is returned" "$handed" "$decl fn f(n: &mut i32) -> *mut i32 { n as *mut i32 } fn main() {}"
+refuse "a list that is only lent, to be written" CL3008 "$decl fn f(v: &Vec<u8>) { unsafe { set(v.as_mut_ptr(), 1, 1); } } fn main() {}"
+refuse "one to a type that is not there" "no type of this name" "$decl fn f(p: *const Nope) {} fn main() {}"
+refuse "one that is given to C outside unsafe" CL3103 "$decl fn main() { let mut n = 1u8; set(&mut n as *mut u8, 0, 1); }"
+echo "ok   what cannot be done with a raw pointer is refused"
 if [ "$(uname -s)" = Darwin ]; then
   mkdir -p "$tmp/objc/src"
   printf '[package]\nname = "objc"\nversion = "0.1.0"\nlink_libs = ["objc"]\n' > "$tmp/objc/clack.toml"

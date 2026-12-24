@@ -2450,6 +2450,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
     if (eq(n,"clone")) return copy(g,x);
     Value done;
     if ((integer(t) || floating(t)) && number_method(g,e,x,n,&done)) return done;
+    if (eq(t,"usize") && eq(n,"is_null") && !e->arg_count) return val("bool",fmt(g,"(%s == 0)",x.code));  /* a raw pointer */
     if (eq(n,"wrapping_neg")) return binary(g,e,TOK_MINUS,val(t,"0"),x,true);
     if (starts(n,"wrapping_") && e->arg_count) {
         Text op_name=n+9;
@@ -3784,6 +3785,12 @@ static Value expr(CG *g,Expr *e,Text want) {
     case EXPR_ASSIGN:return assign(g,e);
     case EXPR_CAST: {
         Value x=expr(g,operand(e),NULL);
+        if (e->cast_type && e->cast_type->raw && (*x.type=='&' || string(x.type))) {  /* where C finds the value, the elements of a list or a text */
+            if (!e->handed) error(g,e->span,"the address of a value can only be handed to a C function, right where it is called");
+            Value of=deref(g,x);
+            if (string(of.type)) return val("usize",fmt(g,"((size_t)clack_c_str(%s, %s))",of.code,loc(g,e)));
+            return val("usize",eq(of.type,"Vec") || generic(of.type,"Vec") || *of.type=='['?fmt(g,"((size_t)%s.data)",of.code):fmt(g,"((size_t)%s)",x.code));
+        }
         g->cast=true; x=adapt(g,x,type(g,e->cast_type),operand(e)); g->cast=false;
         return x;
     }

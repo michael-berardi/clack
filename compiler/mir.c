@@ -2012,7 +2012,7 @@ static int lower_any(Lower *l,Expr *e) {
         MirOp op=e->op==TOK_AMP?(e->is_mut_ref?MIR_BORROW_MUT:MIR_BORROW_SHARED):MIR_UNOP;
         TypeExpr *of=full_type(l,x),*result=NULL;
         if (op!=MIR_UNOP) { result=new_type(l,TY_REF,NULL,or_unsaid(l,of)); result->is_mut=e->is_mut_ref; }
-        else if (dereference(e)) result=of && of->kind==TY_REF?of->inner:of;
+        else if (dereference(e)) { result=of && of->kind==TY_REF?of->inner:of; if (result==of && of && of->raw && !l->d->error_count) clack_no_star(l->d,e); }
         else if (e->kind==EXPR_FIELD) result=field_type(l,of,name(e));
         else if (e->kind==EXPR_TRY && (of=behind_refs(of)) && of->kind==TY_NAMED && of->arg_count && (eq(of->name,"Option") || eq(of->name,"Result"))) result=of->args[0];
         else if (e->kind==EXPR_CAST) result=e->cast_type && e->cast_type->kind==TY_REF && complete(e->cast_type)?e->cast_type:NULL;
@@ -2406,7 +2406,8 @@ static Loan loan(Borrow *bc,Place *p,int id,int part) {
 static void borrow_error(Borrow *bc,int id,Span sp,int err) {
     static const char *code[]={"CL4001","CL4002","CL4003","CL4004","CL4005"};
     static const char *msg[]={"linear value not consumed on this path","linear value consumed twice","use of moved or uninitialized value","conflicting access to borrowed value","reference escapes its local storage"};
-    diag_add(bc->d,DIAG_ERROR,code[err],sp,msg[err],bc->l->f->locals[id].name);
+    const char *n=bc->l->f->locals[id].name;
+    diag_add(bc->d,DIAG_ERROR,code[err],sp,msg[err],n && *n=='%'?NULL:n);  /* a value without a name */
 }
 static uint64_t out_bit(int part) { return part<64?(uint64_t)1<<part:1; }
 /* Whether somebody still has a `&mut` that this place held, too. */

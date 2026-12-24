@@ -350,14 +350,15 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->is_mut = eat(p, TOK_MUT);
         ty->inner = parse_type(p);
     } else if (kind(p) == TOK_STAR && (look(p, 1)->kind == TOK_CONST || look(p, 1)->kind == TOK_MUT)) {
-        take(p);  /* a raw pointer is read, and then there is no type of this name */
-        bool mut = take(p)->kind == TOK_MUT;
+        take(p); take(p);
+        int known = p->module->type_count;
         TypeExpr *to = parse_type(p);
+        size_t n = to->name ? strlen(to->name) : 0;
+        /* C's own types have no other name here; any other that is written has to be there. */
+        if (n && (!strncmp(to->name, "std::", 5) || !strncmp(to->name, "core::", 6) || (n >= 6 && !strcmp(to->name + n - 6, "c_void")))) p->module->type_count = known;
         ty->kind = TY_NAMED;
-        char *full = arena_alloc(p->arena, (to->name ? strlen(to->name) : 1) + 8);
-        sprintf(full, "*%s %s", mut ? "mut" : "const", to->name ? to->name : "_");
-        ty->name = full;
-        APPEND(p, p->module->types, p->module->type_count, ty);
+        ty->name = "usize";
+        ty->raw = true;
     } else if (kind(p) == TOK_EXTERN || kind(p) == TOK_UNSAFE) {  /* `unsafe extern "C" fn(..)` */
         take(p);
         eat(p, TOK_EXTERN);
