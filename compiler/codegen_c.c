@@ -97,6 +97,7 @@ typedef struct {
     bool parts;     /* what is made right now holds nothing but parts of other texts (views.h): a copy of one is that part again */
     bool lent_tmp;  /* something may point to a temporary of this statement */
     bool unwinds;
+    StrBuf tops;    /* variables that last as long as the function: what a `&&` that somebody keeps refers to */
     bool calls;     /* the function calls another one of the program */
     bool ending;    /* `main` is over: nothing is released any more */
     struct Fill { const Expr *push; Text out, at; struct Fill *next; } *fills;  /* `push` in a loop that knows how many there will be */
@@ -1148,6 +1149,10 @@ static Value reform(CG *g,Value x,Text t,Expr *e) {
 /* The type of a variable that may be set again, or of what the arms of a branch give: a `&` to a list is kept by value there. */
 static bool mut_slice(const TypeExpr *t) { while (t && t->kind==TY_INFER && t->inner) t=t->inner; return t && t->kind==TY_REF && t->is_mut && t->inner && t->inner->kind==TY_SLICE; }
 static Text as_kept(CG *g,Expr *e,Text t) { return e && list_pointer(t) && (clack_reach(e)==REACH_SHARED || mut_slice(e->full) || mut_slice(e->known))?slice_of(g,t):t; }
+/* Whether an expression is a `&` by its type, also where it is the thing itself here. */
+static bool said_ref(const Expr *e) { const TypeExpr *t=e?e->known:NULL; while (t && t->kind==TY_INFER) t=t->inner; return t && t->kind==TY_REF; }
+/* The same for as long as the function runs: `a = &n;` in a block of an `n` from outside of it. */
+static Text lasting_ref(CG *g,Text type,Text code) { Text n=fresh(g); sb_printf(&g->tops,"    %s %s = {0};\n",ctype(g,type),n); line(g,"%s = %s;",n,code); return n; }
 static Text local_ref(CG *g,Text type,Text code) { Text n=fresh(g); line(g,"%s %s = %s;",ctype(g,type),n,code); return n; }
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (empty(x.type) && t && *t=='&' && t[1]!='&' && empty(t+1)) return val(t,"((uint8_t *)(uintptr_t)\"\")");  /* there is nothing to read there */
@@ -1167,8 +1172,7 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
         bool made=false;
         if (*x.type=='&') {  /* `&&T` is a pointer to a pointer: match the depth, never pass one for the other */
             size_t have=strspn(x.type,"&"),need=strspn(t,"&");
-            const TypeExpr *said=e && e->kind==EXPR_UNARY && operand(e)?operand(e)->known:NULL; while (said && said->kind==TY_INFER) said=said->inner;
-            if (have==1 && need==2 && e && e->to_call && said && said->kind==TY_REF && e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref && operand(e)->kind==EXPR_IDENT && refers_to(g,canon(g,all_behind(g,t)),canon(g,all_behind(g,x.type)))) {
+            if (have==1 && need==2 && e && e->to_call && e->kind==EXPR_UNARY && said_ref(operand(e)) && e->op==TOK_AMP && !e->is_mut_ref && operand(e)->kind==EXPR_IDENT && refers_to(g,canon(g,all_behind(g,t)),canon(g,all_behind(g,x.type)))) {
                 Text one=t+1; x=reform(g,x,one,e); return val(t,fmt(g,"&%s",local_ref(g,one,x.code)));  /* `f(&n)` of the n of a loop that is the number itself here, and a `&` to it in Rust */
             }
             if (have<need || !refers_to(g,canon(g,all_behind(g,t)),canon(g,all_behind(g,x.type)))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
@@ -4893,8 +4897,8 @@ static Value unary(CG *g,Expr *e,Text want) {
             if (e->is_mut_ref && number_text(a.code)) a=copy(g,a);  /* a new one each time */
             else if (clack_constant(sub) && !stays(a)) error(g,e->span,"a reference to this constant is not supported; give it a name with `let` first");  /* the borrow checker takes it to be there for good */
             if (strstr(a.code,"cl_t")) g->lent_tmp=true; g->written=true; a=adapt(g,a,fmt(g,"&%s",a.type),sub); g->written=false; }
-        if (!e->is_mut_ref && want && want[0]=='&' && want[1]=='&' && a.type && *a.type=='&' && a.type[1]!='&' && eq(canon(g,want+1),canon(g,a.type))) {  /* `&name` of a name that is a `&` in Rust and the thing itself here */
-            Value p=tmp(g,a.type,a.code); g->lent_tmp=true; a=val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",p.code));
+        if (!e->is_mut_ref && want && want[0]=='&' && want[1]=='&' && a.type && *a.type=='&' && a.type[1]!='&' && said_ref(sub) && eq(canon(g,want+1),canon(g,a.type))) {  /* `&name` of a name that is a `&` in Rust and the thing itself here */
+            a=val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",lasting_ref(g,a.type,a.code)));
         }
         a.given=given; a.looked=e->op==TOK_AMP && !e->is_mut_ref;
         return a;
@@ -5429,7 +5433,7 @@ static void own_params(CG *g,Item *fn) {
 }
 static void emit_once(CG *g,Item *fn,Text owner) {
     if (g->header && (!fn->is_pub || !fn->is_extern_c || !fn->is_no_mangle)) return;
-    g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->stop_mark=NULL; g->stop_label=NULL; g->keeps=0; g->lends=g->lends_from=NULL; g->births=0; g->written=false; g->return_vars=NULL; g->return_born=0; g->in_here=false; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
+    g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->stop_mark=NULL; g->stop_label=NULL; g->keeps=0; if (g->tops.data) g->tops.data[g->tops.len=0]=0; g->lends=g->lends_from=NULL; g->births=0; g->written=false; g->return_vars=NULL; g->return_born=0; g->in_here=false; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
     if (!g->header) index_proofs(g, fn);
     g->ret=ret_type(g,fn,owner); g->result_name="cl_result"; g->out_label="cl_return"; g->leaving="cl_leaving";
     Text sig=signature(g,fn,owner);
@@ -5513,6 +5517,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     leave(g,g->return_mark);
     g->dead=false;
     if (g->has_return) line(g,"cl_return: ;");
+    if (g->tops.len) sb_insert(g->out,top,g->tops.data);
     if (g->unwinds) sb_insert(g->out,top,"    bool cl_leaving = false;\n");
     if (g->keeps) sb_insert(g->out,top,"    ClackKept **const cl_panic_at = &clack_kept;\n");
     g->vars=g->params; g->whole=true;

@@ -1304,8 +1304,6 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
         else if (st->expr) discard(l,lower_value(l,st->expr,NULL),st->expr);
         temps_end(l,st,first);
     }
-    int own=want && want->kind==TY_REF && e->tail_expr && e->tail_expr->looked_at && e->tail_expr->kind==EXPR_IDENT?local_named(l,e->tail_expr):-1;
-    for (Scope *sc=l->scope;own>=0 && sc && sc!=outer;sc=sc->prev) if (sc->id==own) { if (!is_ref(l,own)) want=NULL; break; }  /* a library value of the block: code generation makes one of its own of it */
     int first=l->f->local_count,r=lower_value(l,e->tail_expr,want);
     if (r>=0 && open_block(l)) {
         int dst=temp(l,e); transfer(l,dst,r,e->tail_expr); r=dst;
