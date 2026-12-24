@@ -785,6 +785,8 @@ static bool would_find(G *g, T *on, const char *n, T *trait, Found *f) {
 /* ---- what an expression is ---- */
 static T *infer(G *g, Expr *e, T *want);
 static void part_by_steps(G *g, Expr *e);
+/* The name of a thread_local!, which has a value only through what is asked of it. */
+static bool names_thread_local(G *g, Expr *f);
 static T *infer_any(G *g, Expr *e, T *want);
 static T *use_found(G *g, Expr *e, Found *f, int skip, T *want, Do what);
 static T *block(G *g, Expr *e, T *want);
@@ -2580,11 +2582,16 @@ static T *future_gives(G *g, T *t, Span at) {
 }
 /* `x`, a future, as what it gives. */
 static T *wait_for(G *g, Expr *e) { struct Site *s = e->site; Expr *of = moved(g, e); of->site = s; *e = *method_expr(g, of, "wait__", NULL, of->span); return infer(g, e, NULL); }
+static bool names_thread_local(G *g, Expr *f) {
+    if (!f || (f->kind != EXPR_IDENT && f->kind != EXPR_PATH) || (f->path_len < 2 && local(g, name_of(f)))) return false;
+    const Item *c = g->h->constant(g->h->sema, g->fn, f);
+    return c && c->per_thread;
+}
 static Item *async_called(G *g, Expr *e) {
     Expr *f = callee(e);
     if (e->kind == EXPR_CALL) { if (!f || (f->kind != EXPR_IDENT && f->kind != EXPR_PATH) || (f->path_len < 2 && !f->names_item && local(g, name_of(f)))) return NULL; Item *fn = g->h->fn(g->h->sema, g->fn, f); T *tr, *on; Found found; if (!fn && (on = path_type(g, f, &tr)) && would_find(g, on, last(name_of(f)), tr, &found)) fn = found.fn; return fn && fn->is_async ? fn : NULL; }
     if (e->kind != EXPR_METHOD_CALL || !f || (f->kind != EXPR_IDENT && f->kind != EXPR_FIELD && f->kind != EXPR_CALL && f->kind != EXPR_METHOD_CALL && f->kind != EXPR_UNARY)) return NULL;
-    Item *of_thread = f->kind == EXPR_IDENT || f->kind == EXPR_PATH ? g->h->constant(g->h->sema, g->fn, f) : NULL; if (of_thread && of_thread->per_thread && !(f->path_len < 2 && local(g, name_of(f)))) return NULL;
+    if (names_thread_local(g, f)) return NULL;
     T *on = plain(infer(g, f, NULL)); Found found;
     for (int i = 0; on && i < 4; ++i, on = plain(box_of(on) ? box_of(on) : pointer_to(g, on))) if (!is_open(on) && would_find(g, on, name_of(e), NULL, &found)) return found.fn->is_async ? found.fn : NULL;
     return NULL;
