@@ -23,9 +23,10 @@ Every call needs `unsafe`.
 
 Where it differs from Rust:
 
-- `*mut T` and `*const T` are addresses that only C follows, and there is no `*p` of one. `strlen` and `memcpy` read what is there, `is_null()` and `std::ptr::null_mut()` work as in Rust, and `d_name(entry)` gives the name of a `dirent`.
-- Where C takes a text or a buffer, pass `&str` or `&mut Vec<u8>` of the length you say. `buffer.as_mut_ptr() as *mut libc::c_void` and `&mut st as *mut libc::stat` mean the same, right in the call.
-- `open` and `openat` always take a mode, and `fcntl` an argument.
+- `*p`, `*p = x` and `(*p).field` work on an address that C gave, for numbers and structs of them, and `(*p).name.as_ptr()` with `CStr::from_ptr(..)` for a text. A reference into such a place is not given out: copy the value.
+- The address of a value of the program is only handed to C, right in the call: `buffer.as_mut_ptr().cast()`, `&mut st`, `stat.as_mut_ptr()` of a `MaybeUninit`. It cannot be kept in a variable.
+- `std::mem::zeroed()` and `MaybeUninit` give zeros, for numbers, raw pointers, and structs and arrays of them.
+- Where C takes a text or a buffer, `&str` or `&mut Vec<u8>` of the length you say does as well.
 - `errno()` and `set_errno(..)` read and set `errno`. Read it right after the call that failed.
 - `signal` takes the name of a function: `libc::signal(libc::SIGTERM, on_term)`. As in C, a handler must not allocate memory or print; Clack does not check this.
-- `statfs` and `sockaddr_un` have the fields that programs use, not those of C. The `ri_uuid` of `rusage_info_v2` is the two numbers `ri_uuid0` and `ri_uuid1`.
+- `statfs` has the fields that programs use, not all of C's. The `ri_uuid` of `rusage_info_v2` is the two numbers `ri_uuid0` and `ri_uuid1`.

@@ -90,6 +90,10 @@ static T *through_pointer(G *g, Expr *e, T *want) {
 static bool of_pointers(G *g, Expr *e) {
     Expr *f = callee(e); if (!f || f->kind != EXPR_PATH || f->path_len < 2 || f->names_item) return false;
     const char *n = f->path_segs[f->path_len - 1], *on = f->path_segs[f->path_len - 2]; Span at = e->span;
+    if (eq(on, "CommandExt__std") && e->arg_count) {  /* `CommandExt::pre_exec(&mut command, f)` */
+        struct Site *s = e->site; Expr *m = method_expr(g, e->args[0], n, e->arg_count > 1 ? e->args[1] : NULL, at); if (m->callee->kind == EXPR_UNARY && m->callee->op == TOK_AMP) m->callee = operand(m->callee);
+        *e = *m; e->site = s; return true;
+    }
     if (eq(n, "from_ptr") && eq(on, "CString__std") && e->arg_count == 1) {
         Expr *read = name_expr(g, "clack_std_ptr_text", at), *make = name_expr(g, "std__c", at); read->names_item = make->names_item = true;
         struct Site *s = e->site; *e = *call_expr(g, make, call_expr(g, read, e->args[0], at), at); e->site = s; return true;

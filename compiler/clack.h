@@ -211,6 +211,7 @@ typedef struct ClackCfg {
     bool test, release;
     int package;             /* the package whose code is read; 0 for the project */
     bool in_package;         /* a package's code: it sees neither `test` nor the project's features */
+    bool whole;              /* the stage that knows all types is asked, whatever the program looks like */
     bool read_outside;       /* env! or include_str!: the sources alone do not say what the program is */
 } ClackCfg;
 extern ClackCfg clack_cfg;
@@ -461,7 +462,7 @@ struct Expr {
     /* The label of a loop, or the one a `break` or `continue` names. A labelled block is a loop that runs once. */
     char *label;
     bool labelled_block;
-    bool handed;           /* a cast to a raw pointer right in the argument of a C function: only there may it be of a reference */
+    bool handed;           /* a cast to a raw pointer right in the argument of a C function: only there may it be of a reference. And that reference itself */
     bool window;           /* the names a match, a loop or a `let` over a `&` gives are references into what it refers to */
     bool copies;           /* the names a pattern over this gives are copies: a `&` was on the way, and nothing says that they can be `window`s */
     bool peeks;            /* `matches!(x, ..)`: nothing is taken out of x */
@@ -475,6 +476,7 @@ struct Expr {
     TypeExpr *closure_ret;
     TypeExpr *result;       /* a closure: what generic.c found that it gives, where nothing says it and there is no `&` in it */
     bool moves;            /* `move |..|` */
+    bool in_unsafe;        /* a closure that is written in an `unsafe` block */
     bool handed_over;      /* the name of a function, given to one that calls it: whether that may be used was asked where it is written */
     Expr *origin;          /* a closure: what it is a copy of */
     Expr *stands_for;      /* a closure that generic.c made of an `async` block or a call: that */
@@ -503,6 +505,7 @@ struct Expr {
     unsigned char texts;   /* of a match, or what a `let` takes apart: which texts come there */
     /* Generics (generic.c) */
     TypeExpr *on_type;     /* the type before the last `::`, where it is more than a name: `T::f`, `Stack::<i64>::new`, `<T as Trait>::f` */
+    TypeExpr *on_trait;    /* the trait of `<T::Item as Trait>::f`: `on_type` says itself which trait it is of */
     TypeExpr **targs;      /* `f::<A, B>` */
     int targ_count;
     TypeExpr *known;       /* what generic.c found it to be */
@@ -666,6 +669,7 @@ struct Item {
     bool gives_own;         /* what it returns holds no reference to `self`, whatever `T` and `Self::Item` are */
     bool per_thread;        /* in `thread_local!`: each thread has a value of its own; also of the function that lends it */
     bool is_cell;           /* that function: its body is `{ &make() }` */
+    bool in_unsafe;         /* a closure that is a function now, from an `unsafe` block */
     bool is_called;         /* a C function of the library: only what is called is declared */
     bool check_only;        /* a generic function with stand-ins for its parameters: it is checked, and not compiled */
     bool self_in_box;       /* a method with `self: Box<Self>` */
@@ -697,6 +701,7 @@ typedef struct ModuleAst {
     bool default_total;
     bool default_never_panics;
     bool forbid_unsafe;
+    bool raw;              /* it names a raw pointer */
     bool serde;             /* it names serde_json */
     bool abstract;     /* it has type parameters, traits or the like: generic.c has work to do */
     bool per_thread;        /* it has a thread_local!, which is written with the library */
@@ -711,6 +716,7 @@ ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
 typedef struct NameIndex { const char **names; int *slots, *next, *tails; int cap; } NameIndex;
 int clack_named(const NameIndex *x, const char *name);
 typedef struct SemaProgram {
+    bool whole;  /* generic.c has seen it */
     ModuleAst **modules;
     int module_count;
     Item **all_fns;

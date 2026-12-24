@@ -1,0 +1,43 @@
+127.0.0.1 true
+true 127.0.0.1 true
+"HI THERE\n"
+Err(ConnectionRefused)
+Err((InvalidInput, "cannot set a 0 duration timeout"))
+Some(127.0.0.1:80) Some(127.0.0.1:81)
+Some(127.0.0.1:82)
+true
+Some(83)
+Err("invalid socket address")
+Some([::1]:9)
+{"ip":"10.0.0.7","v4":"1.2.3.4","at":"[2001:db8::1]:443","more":"::1"}
+true
+Peer { ip: 10.0.0.7, v4: 1.2.3.4, at: [2001:db8::1]:443, more: Some(::1) }
+Err("invalid IP address syntax at line 1 column 9")
+Err("invalid socket address syntax at line 1 column 9")
+Err("invalid IPv4 address syntax at line 1 column 7")
+Err("invalid type: integer `7`, expected IP address at line 1 column 1") Err("invalid type: integer `7`, expected IPv6 address at line 1 column 2")
+Err("invalid type: null, expected IP address at line 1 column 4") Err("invalid type: null, expected IPv6 address at line 1 column 5")
+Err("invalid type: sequence, expected IP address at line 1 column 0") Err("invalid type: sequence, expected IPv6 address at line 1 column 1")
+Ok(::1) Err("invalid type: integer `1`, expected IPv6 address at line 1 column 9")
+Err("invalid IP address syntax at line 1 column 5") Err("invalid IPv6 address syntax at line 1 column 6")
+Err("invalid IP address syntax") Err("invalid socket address syntax")
+v4 0.0.0.0 8080
+255.255.255.255:1
+[0, 0, 0, 0] false
+[127.0.0.1:99]
+[127.0.0.1:5]
+true
+70000
+[111, 110]
+2 "e\n"
+two
+rest
+true
+abc;
+5
+Err(ConnectionRefused)
+true
+true
+Err((UnexpectedEof, "early eof"))
+9 3
+200

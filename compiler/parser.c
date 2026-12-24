@@ -54,6 +54,7 @@ typedef struct Parser {
     bool gone;              /* `#![cfg(..)]` leaves the file out */
     Expr **parts;           /* every `&mut x[a..b]`; one with of_range is not an argument yet */
     int part_count;
+    int in_unsafe;  /* how many `unsafe` blocks are open */
     struct Closure_ { const char *name; struct Closure_ *up; } *closures;  /* the names that closures have here */
     struct Future_ { const char *name; bool waits; struct Future_ *up; } *futures;  /* names of `async` blocks that have not run yet; not `waits`: something else by that name */
     TokenKind local_end;    /* in thread_local!: what closes it; TOK_EOF elsewhere */
@@ -400,6 +401,7 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->outlives = lifetime(p);
         ty->is_mut = eat(p, TOK_MUT);
         ty->inner = parse_type(p);
+        if (ty->inner->kind == TY_NAMED && ty->inner->name && !strcmp(ty->inner->name, "Vec")) p->module->abstract = true;  /* it says what the numbers of `vec![1, 2]` are */
     } else if (kind(p) == TOK_STAR && (look(p, 1)->kind == TOK_CONST || look(p, 1)->kind == TOK_MUT)) {
         take(p); take(p);
         int known = p->module->type_count;
@@ -411,7 +413,7 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->name = "usize";
         ty->raw = true;
         ty->points = to;
-        p->module->abstract = true;  /* what is behind it is found by its type */
+        p->module->abstract = p->module->raw = true;  /* what is behind it is found by its type */
     } else if (kind(p) == TOK_EXTERN || kind(p) == TOK_UNSAFE) {  /* `unsafe extern "C" fn(..)` */
         take(p);
         eat(p, TOK_EXTERN);
@@ -588,7 +590,7 @@ static Param parameter(Parser *p, bool closure) {
     param.name = own_name(p, name(p));
     if (param.is_self) {
         param.self_ref = ref;
-        param.self_mut = param.is_mut;
+        param.self_mut = param.is_mut && param.self_ref;  /* `mut self` is a value of its own */
     }
     if (eat(p, TOK_COLON)) param.type = parse_type(p);
     else if (!closure && !param.is_self) fail(p, "expected `:` and a parameter type");
@@ -1850,7 +1852,8 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
     if (eat(p, TOK_LT)) {  /* `<T as Trait>::f` */
         e->on_type = parse_type(p);
         seg = e->on_type->name ? e->on_type->name : "_";
-        if (eat(p, TOK_AS)) { TypeExpr *t = NEW(p, TypeExpr), *of = e->on_type; *t = *of; t->of_trait = trait_type(p); e->on_type = t; }
+        if (e->on_type->kind == TY_ASSOC && eat(p, TOK_AS)) e->on_trait = trait_type(p);
+        else if (eat(p, TOK_AS)) { TypeExpr *t = NEW(p, TypeExpr), *of = e->on_type; *t = *of; t->of_trait = trait_type(p); e->on_type = t; }
         close_angle(p);
         if (kind(p) != TOK_COLONCOLON) fail(p, "expected `::`");
         p->module->abstract = true;
@@ -1953,7 +1956,7 @@ static Expr *matches_macro(Parser *p, Span at) {
     return finish(p, e);
 }
 static Expr *closure(Parser *p, bool allow_struct) {
-    Expr *e = node(p, EXPR_CLOSURE, here(p));
+    Expr *e = node(p, EXPR_CLOSURE, here(p)); e->in_unsafe = p->in_unsafe > 0;
     if (kind(p) == TOK_IDENT) { take(p); e->moves = true; }
     if (!eat(p, TOK_OROR)) {
         expect(p, TOK_PIPE);
@@ -2318,7 +2321,9 @@ static Expr *prefix(Parser *p, bool allow_struct) {
     case TOK_UNSAFE:
         take(p);
         e = node(p, EXPR_UNSAFE, t->span);
+        ++p->in_unsafe;
         e->then_branch = block(p);
+        --p->in_unsafe;
         e->rhs = e->then_branch;
         break;
     case TOK_MINUS: case TOK_PLUS: case TOK_BANG: case TOK_TILDE: case TOK_STAR:
@@ -2454,7 +2459,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         if ((*e->method_name < '0' || *e->method_name > '9') && eat(p, TOK_LPAREN)) {
             e->kind = EXPR_METHOD_CALL;
             e->callee = left;
-            library_name(p, e->method_name); if (!strcmp(e->method_name, "cast")) p->module->abstract = true;
+            library_name(p, e->method_name); if (!strcmp(e->method_name, "cast") || (!strcmp(e->method_name, "as_bytes") && left->kind != EXPR_STR)) p->module->abstract = true;
             arguments(p, e, TOK_RPAREN);
             if (e->arg_count == 1) {  /* of a JoinSet or a Runtime: what they are given is a task by then */
                 Expr *arg = e->args[0]; bool work = !strcmp(e->method_name, "spawn") && arg->kind == EXPR_BLOCK && arg->async_block;

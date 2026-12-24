@@ -37,8 +37,9 @@ missing = [n for n in links if not re.search(r'\b%s\(' % n, shim)]
 assert not missing, 'declared but not in shim.c: %s' % missing
 # What C calls each of these.
 c_name = {'c_void': 'unsigned char', 'c_char': 'char', 'c_short': 'short', 'c_int': 'int', 'c_uint': 'unsigned', 'c_long': 'long', 'c_double': 'double',
-          'sighandler_t': 'size_t', 'DIR': 'unsigned char', 'dirent': 'unsigned char', 'pthread_t': 'uintptr_t', 'fsblksize_t': '__typeof__(((struct statfs *)0)->f_bsize)'}
-in_place = [n for n in structs if n not in ('statfs', 'sockaddr_un')]
+          'sighandler_t': 'size_t', 'DIR': 'unsigned char', 'pthread_t': 'uintptr_t', 'fsblksize_t': '__typeof__(((struct statfs *)0)->f_bsize)'}
+text = '\n'.join(lines)
+in_place = [n for n in structs if n != 'statfs' and not re.search(r'pub struct %s \{[^}]*\[' % n, text)]  # with an array: written out for the call, see libc_structs.cl
 c_field = {('stat', 'st_atime_nsec'): 'st_atimespec.tv_nsec' if mine == 'macos' else 'st_atim.tv_nsec'}
 for k in ('m', 'c', 'birthtime'):
     part = 'st_birthtimespec' if k == 'birthtime' else 'st_%stimespec' % k if mine == 'macos' else 'st_%stim' % k
@@ -59,6 +60,7 @@ c = '''#define _GNU_SOURCE
 #include <time.h>
 #include <unistd.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -118,7 +120,7 @@ tmp = sys.argv[1]
 text = open(tmp + '/libc/src/lib.clack').read()
 size = {'i8': 1, 'u8': 1, 'i16': 2, 'u16': 2, 'i32': 4, 'u32': 4, 'i64': 8, 'u64': 8, 'usize': 8, 'isize': 8, 'f64': 8}
 c_name = {'c_void': 'unsigned char', 'c_char': 'char', 'c_short': 'short', 'c_int': 'int', 'c_uint': 'unsigned', 'c_long': 'long',
-          'sighandler_t': 'size_t', 'DIR': 'unsigned char', 'dirent': 'unsigned char', 'pthread_t': 'uintptr_t', 'fsblksize_t': '__typeof__(((struct statfs *)0)->f_bsize)'}
+          'sighandler_t': 'size_t', 'DIR': 'unsigned char', 'pthread_t': 'uintptr_t', 'fsblksize_t': '__typeof__(((struct statfs *)0)->f_bsize)'}
 def known(os, arch):
     out, cfg, struct = {'const': {}, 'type': {}, 'struct': {}}, None, None
     for line in text.split('\n'):
@@ -148,18 +150,19 @@ def ask(os, arch, cc):
         t = c_name.get(n, n)
         c += '_Static_assert(sizeof(%s) == %d && ((%s)-1 < 0) == %d, "%s");\n' % (t, size[w], t, w[0] == 'i', n)
     for s, fields in has['struct'].items():
-        if s in ('statfs', 'sockaddr_un'): continue
+        if s == 'statfs': continue
         at = most = 0
         for f, t in fields:
-            n = size[width(t, has['type'])]
+            array = re.match(r'\[(\w+); (\d+)\]$', t); times = int(array[2]) if array else 1
+            n = size[width(array[1] if array else t, has['type'])]
             at, most = (at + n - 1) // n * n, max(most, n)
             m = re.match(r'st_([amc]|birth)time(_nsec)?$', f)
             real = f if not m else 'st_%s%s.%s' % (m[1], 'timespec' if os == 'macos' else 'tim', 'tv_nsec' if m[2] else 'tv_sec')
             if f == 'ri_uuid0' or not re.match(r'(pad|unused|st_qspare|ri_uuid)\d$', f):
                 real = 'ri_uuid' if f == 'ri_uuid0' else real
                 c += '_Static_assert(__builtin_offsetof(struct %s, %s) == %d, "%s.%s");\n' % (s, real, at, s, f)
-                if f != 'ri_uuid0': c += '_Static_assert(sizeof(((struct %s *)0)->%s) == %d, "%s.%s is as wide");\n' % (s, real, n, s, f)
-            at += n
+                if f != 'ri_uuid0': c += '_Static_assert(sizeof(((struct %s *)0)->%s) == %d, "%s.%s is as wide");\n' % (s, real, n * times, s, f)
+            at += n * times
         c += '_Static_assert(sizeof(struct %s) == %d, "all of %s");\n' % (s, (at + most - 1) // most * most, s)
     r = subprocess.run([*cc, '-std=gnu11', '-fsyntax-only', '-x', 'c', '-'], input=c, text=True, capture_output=True)
     assert r.returncode == 0, (os, arch, cc, r.stderr[:3000])
@@ -202,3 +205,31 @@ for _ in $(seq 100); do [ -S "$tmp/work/sock" ] && break; sleep 0.1; done
 "$tmp/calls" "$tmp/work" > "$tmp/out" 2>&1 || { echo "FAIL the calls (exit $?)"; cat "$tmp/out"; exit 1; }
 if grep -v '^ok ' "$tmp/out"; then echo "FAIL the calls"; exit 1; fi
 echo "ok   $(wc -l < "$tmp/out" | tr -d ' ') checks of the calls"
+
+# ---- what C gives and is given by address: the same programs as with rustc
+printf 'int main(void){return 0;}\n' > "$tmp/t.c"; checked=""
+if "${CC:-cc}" -fsanitize=address "$tmp/t.c" -o "$tmp/t" 2>/dev/null && "$tmp/t" 2>/dev/null; then
+  printf '#!/bin/sh\nexec %s "$@" -fsanitize=address -g\n' "${CC:-cc}" > "$tmp/cc-address"; chmod +x "$tmp/cc-address"; checked="$tmp/cc-address"
+fi
+for name in pointers structs hooks; do for cc in "" $checked; do
+  if [ "$(uname -s)" = Darwin ]; then cp "$root/tests/trust/libc_$name.cl" "$tmp/p/src/main.clack"; else sed 's/__error/__errno_location/' "$root/tests/trust/libc_$name.cl" > "$tmp/p/src/main.clack"; fi
+  if [ -n "$cc" ]; then env CC="$cc" CLACK_LINKER=system CLACK_ROOT_DIR="$root" CLACK_CACHE_DIR="$tmp/cache-address" "$clack" build -o "$tmp/a" "$tmp/p" > "$tmp/log" 2>&1
+  else "$clack" build -o "$tmp/a" "$tmp/p" > "$tmp/log" 2>&1; fi || { echo "FAIL build of $name"; cat "$tmp/log"; exit 1; }
+  ASAN_OPTIONS=detect_leaks=0 "$tmp/a" > "$tmp/out" 2> "$tmp/err" && diff "$root/tests/trust/libc_$name.txt" "$tmp/out" && ! grep -q Sanitizer "$tmp/err" || { echo "FAIL $name ${cc##*/}"; head -30 "$tmp/err"; exit 1; }
+done; echo "ok   libc_$name.cl"; done
+refused() {
+  printf 'fn main() { %s }\n' "$1" > "$tmp/p/src/main.clack"
+  [ "$(uname -s)" = Darwin ] || { sed 's/__error/__errno_location/' "$tmp/p/src/main.clack" > "$tmp/m"; mv "$tmp/m" "$tmp/p/src/main.clack"; }
+  if "$clack" build -o "$tmp/a" "$tmp/p" > "$tmp/log" 2>&1; then echo "FAIL builds: $1"; exit 1; fi
+  grep -qF "$2" "$tmp/log" || { echo "FAIL $1"; cat "$tmp/log"; exit 1; }
+}
+refused 'let e = unsafe { libc::__error() }; println!("{}", *e);' 'requires an unsafe block'
+refused 'let e = unsafe { libc::__error() }; let r = unsafe { &mut *e }; *r = 3;' 'error'
+refused 'let e = unsafe { libc::readdir(libc::fdopendir(3)) }; let d = unsafe { *e };' 'one field by field'
+refused 'let s: String = unsafe { std::mem::zeroed() }; println!("{}", s);' 'zeros are no value of String'
+refused 'let c = std::ffi::CStr::from_ptr(libc::__error() as *const i8); println!("{:?}", c);' 'requires an unsafe block'
+printf 'fn main() { let p: *const i32 = std::ptr::null(); println!("{}", unsafe { *p }); }\n' > "$tmp/p/src/main.clack"
+"$clack" build -o "$tmp/a" "$tmp/p" > "$tmp/log" 2>&1 || { echo "FAIL build of a null pointer"; cat "$tmp/log"; exit 1; }
+if "$tmp/a" > "$tmp/out" 2>&1; then echo "FAIL a null pointer was read"; exit 1; fi
+grep -q 'null pointer dereference' "$tmp/out" || { echo "FAIL null pointer"; cat "$tmp/out"; exit 1; }
+echo "ok   what a raw pointer may not do is refused"

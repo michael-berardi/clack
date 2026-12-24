@@ -11,6 +11,7 @@ typedef struct Package {
     const char *entry, *dir;      /* its library source and the folder of its modules */
     const char *root;             /* where its files are on this disk, once package_files() was asked; NULL before */
     const char *manifest;
+    const char *says_version, *features;  /* `version` and `default` of `[features]` in it, "a,b"; NULL if it does not say */
     const char *bundle; size_t bundle_len;  /* NULL for a folder */
     PackageName *uses; int use_count;
 } Package;

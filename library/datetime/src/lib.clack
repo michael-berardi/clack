@@ -594,7 +594,7 @@ fn read_offset(s: &str, at: usize) -> (bool, i64, usize) {
 
 /// The English name at `at`, short or long, any case; (number or 0, end).
 fn read_name(s: &str, at: usize, months: bool) -> (i64, usize) {
-    let lower = s.to_lowercase();
+    let lower = s.to_ascii_lowercase();
     let last: i64 = if months {
         12
     } else {

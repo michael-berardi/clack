@@ -56,7 +56,7 @@ static char *typename_of(Lower *l,TypeExpr *t) {
     }
     return t->kind==TY_TUPLE && !t->arg_count?"()":"_";
 }
-typedef struct { const char *names[64]; int n; bool mut; /* only a `&mut` counts */ bool own; /* and none behind a `&` */ bool sure; /* what is not known does not */ } Seen;
+typedef struct { const char *names[512]; int n; bool mut; /* only a `&mut` counts */ bool own; /* and none behind a `&` */ bool sure; /* what is not known does not */ } Seen;
 static bool named_refs(const SemaProgram *,const char *,Seen *);
 /* ---- what has to be used exactly once: a `#[linear]` struct, and whatever has one in it, however its type came to be known ---- */
 static bool holds_linear(const SemaProgram *,const TypeExpr *,Seen *);
@@ -144,7 +144,34 @@ static void branch(Lower *l,int cond,Expr *e,int yes,int no) {
 /* ---- can a value of this type hold a reference? ---- */
 static bool type_refs(const SemaProgram *s,TypeExpr *t,Seen *seen);
 static const char LIBRARY[]="of the library";  /* see `hole` */
+/* What was found for the types of this program, by name: a checker asks the same question for every loan of every place. */
+typedef struct { const char *name; signed char refs,levels; } Known;
+static struct { const SemaProgram *of; Known *all; int n,cap; } known_types;
+static Known *known_type(const SemaProgram *s,const char *name) {
+    if (known_types.of!=s) { known_types.of=s; free(known_types.all); known_types.all=NULL; known_types.n=known_types.cap=0; }
+    if (known_types.n*2>=known_types.cap) {
+        int cap=known_types.cap?known_types.cap*2:256; Known *all=calloc((size_t)cap,sizeof *all);
+        for (int i=0;i<known_types.cap;i++) if (known_types.all[i].name) {
+            unsigned h=5381; for (const char *c=known_types.all[i].name;*c;c++) h=h*33+(unsigned char)*c;
+            while (all[h&(unsigned)(cap-1)].name) h++;
+            all[h&(unsigned)(cap-1)]=known_types.all[i];
+        }
+        free(known_types.all); known_types.all=all; known_types.cap=cap;
+    }
+    unsigned h=5381; for (const char *c=name;*c;c++) h=h*33+(unsigned char)*c;
+    for (;;h++) {
+        Known *k=&known_types.all[h&(unsigned)(known_types.cap-1)];
+        if (!k->name) { size_t n=strlen(name)+1; char *own=malloc(n); memcpy(own,name,n); *k=(Known){own,-1,-1}; known_types.n++; return k; }
+        if (eq(k->name,name)) return k;
+    }
+}
+static bool named_refs_of(const SemaProgram *s,const char *name,Seen *seen);
 static bool named_refs(const SemaProgram *s,const char *name,Seen *seen) {
+    if (seen->n || seen->mut || seen->own || seen->sure) return named_refs_of(s,name,seen);
+    if (known_type(s,name)->refs<0) { bool refs=named_refs_of(s,name,seen); known_type(s,name)->refs=refs; }
+    return known_type(s,name)->refs;
+}
+static bool named_refs_of(const SemaProgram *s,const char *name,Seen *seen) {
     for (int i=0;i<seen->n;i++) if (eq(seen->names[i],name)) return false;
     if (seen->n==(int)(sizeof(seen->names)/sizeof(seen->names[0]))) return !seen->sure; /* too deep to tell */
     seen->names[seen->n++]=name;
@@ -827,6 +854,13 @@ static bool held_exactly(int64_t n,int room) {
 /* A number that goes into a list, a map, an option or a variant keeps its value. The type checker does not know what these hold; code
  * generation would cut off what does not fit, without a word. Types of one width are left as they are. */
 static void keeps_value(Lower *l,TypeExpr *want,Expr *e) {
+    if (e && want && want->kind==TY_REF && !want->is_mut && want->inner && want->inner->kind==TY_NAMED && number_width(want->inner->name)) {  /* `&300` */
+        if ((e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && e->tail_expr) keeps_value(l,want,e->tail_expr);
+        else if (e->kind==EXPR_IF && e->else_branch) { keeps_value(l,want,e->then_branch); keeps_value(l,want,e->else_branch); }
+        else if (e->kind==EXPR_MATCH) for (int i=0;i<e->arm_count;i++) keeps_value(l,want,e->arms[i].body);
+        else if (e->kind==EXPR_UNARY && e->op==TOK_AMP && literal_value(operand(e),&(int64_t){0})) keeps_value(l,want->inner,operand(e));
+        return;
+    }
     int room=want && want->kind==TY_NAMED?number_width(want->name):0; int64_t n;
     if (!room || !e || l->d->error_count) return;
     bool block=(e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && e->tail_expr;
@@ -1082,6 +1116,11 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
             if (p->kind==PAT_SLICE) project->part=NULL;
             TypeExpr *whole=full_type(l,value);
             if (value>=0 && e->window && !(p->kind==PAT_SLICE && (p->subpats[i]->kind==PAT_REST || (p->subpats[i]->kind==PAT_AT && p->subpats[i]->subpats[0]->kind==PAT_REST)))) l->f->locals[field].window=true;
+            if (p->kind==PAT_SLICE && p->subpats[i]->kind==PAT_AT && p->subpats[i]->has_rest) {  /* it refers to the list, as `&v[1..]` does */
+                TypeExpr *each=element_type(l,whole),*rest=each?new_type(l,TY_REF,NULL,new_type(l,TY_SLICE,NULL,each)):NULL; project->bin_op=TOK_DOTDOT;
+                l->f->locals[field].type_name="&Vec"; l->f->locals[field].is_copy=true; typed(l,field,rest);
+                int named=local(l,p->subpats[i]->name,"&Vec",p->subpats[i]->span,false,false); l->f->locals[named].is_copy=true; transfer(l,named,field,e); continue;
+            }
             if (binds_copies(l,e)) { project->bin_op=TOK_AMP; whole=behind_refs(whole); seen_through(l,field,whole?matched_type(l,whole,p,i):NULL,e); l->f->locals[field].seen=true; }
             else if (whole) typed(l,field,matched_type(l,whole,p,i));
             if (value>=0 && l->f->locals[value].is_linear && p->sub_count==1 && !binds_copies(l,e) && !(whole && matched_type(l,whole,p,i))) {
@@ -1548,6 +1587,8 @@ static TypeExpr *place_type(Lower *l,Expr *e) {
     return full_type(l,local_named(l,e));
 }
 static const char *call_name(Expr *e) { Expr *f=e->callee?e->callee:e->lhs; return f && f->str_val?f->str_val:""; }
+/* The bytes of a text are the text itself: who has a part of them has borrowed that. */
+static Expr *in_text(Expr *e) { return e && e->kind==EXPR_METHOD_CALL && eq(name(e),"as_bytes") && !e->arg_count && e->callee && e->callee->kind!=EXPR_STR?e->callee:e; }
 /* `v[a..b]` of what is known to be a list. Code generation is told: only what is lent here is not copied there. */
 static bool list_cut(Lower *l,Expr *e) {
     if (!e || e->kind!=EXPR_METHOD_CALL || !e->of_range || !eq(name(e),"slice")) return false;
@@ -1837,8 +1878,13 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     bool given_up=false,unsure=false;  /* the receiver, for good; whether that is behind a reference and perhaps holds a `&mut` */
     Expr *seen=method?NULL:lent_later(l,e); int looked=-1;
     if (seen) { looked=lower(l,seen); if (!open_block(l)) return -1; }
+    int *order=NULL;
+    if (foreign && !seen && !method) {  /* C is handed an address: that borrows nothing until the call, so `f(v.as_mut_ptr(), v.len())` is right */
+        int put=0; order=arena_alloc(l->a,sizeof(*order)*(size_t)(count+1));
+        for (int last=0;last<2;last++) for (int i=0;i<count;i++) if (e->args[i]->handed==last) order[put++]=i;
+    }
     for (int k=0;k<count;k++) {
-        int i=seen?(k+1)%count:k;
+        int i=seen?(k+1)%count:order?order[k]:k;
         if (seen && !i && looked>=0) emit(l,MIR_NOP,-1,looked,-1,e)->str_val="held";
         Expr *arg=method && !i?target:e->args[i-(int)method];
         if (method && !i) {
@@ -2239,7 +2285,7 @@ static int lower_any(Lower *l,Expr *e) {
     case EXPR_UNARY: case EXPR_CAST: case EXPR_FIELD: case EXPR_TRY: {
         Expr *from=e->callee?e->callee:operand(e),*cut=NULL;
         if (e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref && list_cut(l,from)) {  /* `&v[a..b]` lends v, as `&v[a]` does */
-            cut=arena_alloc(l->a,sizeof(*cut)); *cut=(Expr){.kind=EXPR_INDEX,.span=from->span,.lhs=from->callee?from->callee:from->lhs,.rhs=from->arg_count?from->args[0]:NULL,.resolved_type=from->resolved_type};
+            cut=arena_alloc(l->a,sizeof(*cut)); *cut=(Expr){.kind=EXPR_INDEX,.span=from->span,.lhs=in_text(from->callee?from->callee:from->lhs),.rhs=from->arg_count?from->args[0]:NULL,.resolved_type=from->resolved_type};
             x=lower(l,cut->lhs); for (int i=0;i<from->arg_count && open_block(l);i++) lower(l,from->args[i]);
         }
         else x=e->kind==EXPR_CAST?lower_value(l,from,e->cast_type && e->cast_type->kind==TY_REF?e->cast_type:NULL):lower(l,from);
@@ -2284,7 +2330,8 @@ static int lower_any(Lower *l,Expr *e) {
             Expr *place=cut?cut:operand(e);
             bool through;
             int root=place_root(l,place,&through);
-            if (root>=0) {
+            if (cut && root<0 && (l->f->ast_item->for_static || clack_lasts(l->s,cut->lhs,names_local,l))) x=-1;  /* a part of a constant */
+            else if (root>=0) {
                 x=root; part=field_path(l,place);
                 bool projected=place->kind!=EXPR_IDENT && place->kind!=EXPR_PATH;
                 if (through || (projected && (is_ref(l,root) || behind_field(l,place)>0))) kind=TOK_STAR;
@@ -2293,7 +2340,7 @@ static int lower_any(Lower *l,Expr *e) {
                 /* `&f()[0]` is a place inside what the call returned, not in a copy read out of it. */
                 Expr *base=place;
                 while (base && (base->kind==EXPR_FIELD || base->kind==EXPR_INDEX || dereference(base))) base=dereference(base)?operand(base):base->lhs?base->lhs:base->callee;
-                int from=value_base(l,x);
+                int from=cut?x:value_base(l,x);
                 bool named=(base->kind==EXPR_IDENT || base->kind==EXPR_PATH) && !names_local(l,base);
                 if (op==MIR_BORROW_SHARED && ((named && !changed_constant(l,base,false)) || (cut && clack_lasts(l->s,cut->lhs,names_local,l)))) x=-1;  /* a part of a constant */
                 else if (from>=0) {
@@ -2439,6 +2486,7 @@ typedef struct {
     int inside;   /* the first of those that stand for whatever references in there refer to, at any depth */
     Checked *fn; const int *lent,*inner; int params;  /* the place for what each parameter refers to, and for what is in there */
     Program *all;
+    unsigned char *given;  /* while `deposit` goes from place to place: how early each was reached, plus one */
 } Borrow;
 static void on(uint64_t *bits,int i) { bits[i>>6]|=UINT64_C(1)<<(i&63); }
 static void off(uint64_t *bits,int i) { bits[i>>6]&=~(UINT64_C(1)<<(i&63)); }
@@ -2750,7 +2798,17 @@ static bool has_room(Borrow *bc,int id) {
  * place outside this function already is what the parameter refers to. */
 static bool room_behind(Borrow *bc,LoanNode n) { return ((!n.through || n.origin>=bc->outside) && is_ref(bc->l,n.origin)) || has_room(bc,n.origin); }
 /* How many references deep a value of this type goes, up to DEEPEST: `Vec<&T>` 1, `&mut Vec<&T>` 2. */
+static int levels_of(Lower *l,TypeExpr *t,int steps);
 static int levels(Lower *l,TypeExpr *t,int steps) {
+    if (!t || t->kind!=TY_NAMED || !t->name || t->arg_count || t->inner || eq(t->name,"_")) return levels_of(l,t,steps);
+    if (known_type(l->s,t->name)->levels<0) {
+        known_type(l->s,t->name)->levels=DEEPEST;  /* a type inside of itself goes on without end */
+        int most=levels_of(l,t,0);
+        known_type(l->s,t->name)->levels=(signed char)most;
+    }
+    return known_type(l->s,t->name)->levels;
+}
+static int levels_of(Lower *l,TypeExpr *t,int steps) {
     if (!t || t->kind==TY_INFER || eq(t->name,"_") || steps>12) return DEEPEST;
     int most=0,one=t->inner?levels(l,t->inner,steps+1):0;
     if (t->kind==TY_REF) return one<DEEPEST?one+1:DEEPEST;
@@ -2770,6 +2828,14 @@ static int levels(Lower *l,TypeExpr *t,int steps) {
 /* A place now holds references with these loans, and so does everything it was borrowed from mutably. */
 static void deposit(Borrow *bc,Place *p,int id,int loans,int depth) {
     if (id<0 || p[id].status!=INIT || !loans) return;
+    /* Many ways can lead to one place, and the number of ways grows with every step: once is enough, unless this way is shorter. */
+    if (!depth) {
+        unsigned char *outer=bc->given; bc->given=calloc((size_t)bc->words*64+1,1);
+        deposit(bc,p,id,loans,1);
+        free(bc->given); bc->given=outer; return;
+    }
+    if (bc->given[id] && bc->given[id]<=depth) return;
+    bc->given[id]=(unsigned char)depth;
     int reach=p[id].loans,kept=reach;
     loans=inexact(bc,loans);
     /* They are in the place itself, or behind any of the references in it: at every depth its type has. */
@@ -2778,7 +2844,7 @@ static void deposit(Borrow *bc,Place *p,int id,int loans,int depth) {
     if (most>4) own=union_loans(bc,own,mapped(bc,loans,ANY_DEPTH));
     for (int j=own;j;j=bc->nodes[j].next) if (bc->nodes[j].origin!=id) kept=include(bc,kept,bc->nodes[j]); else if (id>=bc->outside) bc->itself[id]=true;
     p[id].loans=kept; on(bc->held,id);
-    if (depth<8) for (int j=reach;j;j=bc->nodes[j].next)
+    if (depth<9) for (int j=reach;j;j=bc->nodes[j].next)
         if (bc->nodes[j].kind==BORROWED_MUT && !bc->nodes[j].read_only && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,loans,depth+1);
 }
 /* `&T` or `&mut T` where no reference is inside of T. */
@@ -3055,7 +3121,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         } else if (z>=0 && x>=0 && in->op==MIR_NOP && (eq(in->str_val,"project") || eq(in->str_val,"next"))) {
             /* A pattern or a loop may bind references into x itself, or copies of what is in there. */
             value.loans=is_ref(bc->l,x)?inexact(bc,in->bin_op==TOK_AMP?read_out(bc,p[x].loans):p[x].loans):in_field(bc,p[x].loans,part,false);
-            if (f->locals[z].window) value.loans=for_reading(bc,inexact(bc,is_ref(bc->l,x) || f->locals[x].window?p[x].loans:behind(bc,p[x].loans)));  /* it points into what x refers to */
+            if (f->locals[z].window || in->bin_op==TOK_DOTDOT) value.loans=for_reading(bc,inexact(bc,is_ref(bc->l,x) || f->locals[x].window?p[x].loans:behind(bc,p[x].loans)));  /* it points into what x refers to */
             if (text_seen(bc->l,z)) value.loans=union_loans(bc,value.loans,for_reading(bc,inexact(bc,p[x].loans)));  /* it is a `&` in Rust, and `n.as_str()` of it lasts as long as that */
             /* A `&mut` seen through a `&` is good only as long as that `&` is: nobody uses it meanwhile. */
             if (f->locals[z].lent) value.loans=for_reading(bc,inexact(bc,p[x].loans));
