@@ -4951,8 +4951,7 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
             continue;
         }
         x=x.type && *x.type=='&'?copy(g,deref(g,x)):x;
-        bool asked=g->fn && g->fn->for_types && eq(g->fn->source_name,"thread_spawn__");  /* a thread: the borrow checker saw what it refers to, has_to_last in mir.c */
-        if (!asked && has_inside(g,x.type,REFERENCES)) {
+        if (has_inside(g,x.type,REFERENCES)) {
             error(g,closure->args[i]->span,fmt(g,"a task cannot use this: %s holds a reference, and what it refers to may be gone or change while the task runs",x.type));
             return unit();
         }

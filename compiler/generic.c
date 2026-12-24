@@ -48,7 +48,7 @@ typedef struct Kept {
     Capture *all; int count;
     struct Kept *next;
 } Kept;
-typedef struct Ask { Kept *of; const char *trait; Span at; T *type; Expr *call; } Ask;  /* `type`: of what goes to a thread */
+typedef struct Ask { Kept *of; const char *trait; Span at; T *type; } Ask;  /* `type`: of what goes to a thread */
 typedef struct Dyn { T *type; Item *item[4], *call; T **of; int count; struct Dyn *next; } Dyn;
 typedef struct DynFn { Dyn *of; int way; Item *fn, *like; T *trait; bool built; int seen; struct DynFn *next; } DynFn;
 typedef struct {
@@ -233,23 +233,7 @@ static char *flat(G *g, T *t) {
 }
 
 /* ---- the same, or could it be? ---- */
-/* What becomes the type of a variable, or of what a list holds, says nothing yet of all that comes there: `v.push(&LASTING); v.push(&local)`.
- * A text is the exception, of which the borrow checker knows less. */
-static T *any_life(G *g, T *t) {
-    t = resolve(t);
-    if (!t || t->kind == TY_INFER) return t;
-    T *in = any_life(g, t->inner), *own = NULL; bool drops = t->kind == TY_REF && t->lasts && !text(resolve(t->inner));
-    if (drops || in != resolve(t->inner)) { own = NEW(T); *own = *t; own->lasts &= !drops; if (in != resolve(t->inner)) own->inner = in; }
-    for (int i = 0; i < t->arg_count; ++i) {
-        T *a = any_life(g, t->args[i]); if (a == resolve(t->args[i])) continue;
-        if (!own) { own = NEW(T); *own = *t; }
-        if (own->args == t->args) { own->args = arena_alloc(g->a, sizeof(T *) * (size_t)t->arg_count); memcpy(own->args, t->args, sizeof(T *) * (size_t)t->arg_count); }
-        own->args[i] = a;
-    }
-    return own ? own : t;
-}
 static void bind(G *g, T *var, T *to) {
-    if (to && to->kind != TY_INFER) to = any_life(g, to);
     if (to && to->kind == TY_NAMED && eq(to->name, "str")) { T *own = NEW(T); *own = *to; own->name = "String"; to = own; }  /* what has a name has a size */
     var->inner = to;
     if (g->trailing) ADD(g->trail, g->trail_count, var);
@@ -645,7 +629,7 @@ static bool oblige(G *g, T *of, T *trait, Span at, const char *who) {
         T *f = plain(of), *args, *ret;
         if (is_open(f)) return false;
         if (!signature(g, f, &args, &ret)) { error(g, at, "CL3003", fmt(g, "`%s` cannot be called; %s takes a function here", shown(g, of), who ? who : "this"), shown(g, trait)); return true; }
-        if (kept_of(g, f)) { Ask a = {kept_of(g, f), n, at, NULL, NULL}; ADD(g->asks, g->ask_count, a); }
+        if (kept_of(g, f)) { Ask a = {kept_of(g, f), n, at, NULL}; ADD(g->asks, g->ask_count, a); }
         T *want = trait->arg_count ? resolve(trait->args[0]) : unit(g);
         if (want->arg_count != args->arg_count) { error(g, at, "CL3006", fmt(g, "a function of %d is needed here, and this takes %d", want->arg_count, args->arg_count), shown(g, trait)); return true; }
         if (!try_unify(g, args, want) || !try_unify(g, ret, trait->inner ? trait->inner : unit(g))) {
@@ -655,7 +639,7 @@ static bool oblige(G *g, T *of, T *trait, Span at, const char *who) {
         return true;
     }
     if (is_open(of) && !of->name) return false;
-    if ((eq(n, "Clone") || eq(n, "Copy")) && kept_of(g, of)) { Ask a = {kept_of(g, of), eq(n, "Copy") ? "Copy" : "Clone", at, NULL, NULL}; ADD(g->asks, g->ask_count, a); a.of->value = true; return true; }  /* what it captures says */
+    if ((eq(n, "Clone") || eq(n, "Copy")) && kept_of(g, of)) { Ask a = {kept_of(g, of), eq(n, "Copy") ? "Copy" : "Clone", at, NULL}; ADD(g->asks, g->ask_count, a); a.of->value = true; return true; }  /* what it captures says */
     if (!trait_named(g, n) && !eq(n, "DeserializeOwned") && by_nature(g, of, n) < 0) { error(g, trait->span.line ? trait->span : at, "CL3003", "there is no trait of this name", n); return true; }
     Sub *s = NULL; Impl *im = NULL;
     Answer a = implements(g, of, trait, &s, &im);
@@ -862,7 +846,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
         if (signature(g, got, &args, &ret) && signature(g, want, &args_, &ret_)) { meet(g, args, args_); meet(g, ret, ret_); }
         if (g->outside || !pointer(want)) { if (e->site && e->site->what == DO_VALUE) e->site->what = DO_NOTHING; return; }
         if (value_branches(e)) return;
-        if (kept_of(g, got)) { Ask a = {kept_of(g, got), "fn", e->span, NULL, NULL}; ADD(g->asks, g->ask_count, a); }
+        if (kept_of(g, got)) { Ask a = {kept_of(g, got), "fn", e->span, NULL}; ADD(g->asks, g->ask_count, a); }
         given_to(g, want, got, false);
         struct Site *s = site(g, e); s->from = got; s->to = want; return;
     }
@@ -958,11 +942,10 @@ static T *spelled(G *g, const char *s) {  /* what the library says of its functi
     return t;
 }
 static T *fn_value(G *g, Item *fn, Sub *s, T *self) { T *t = type(g, TY_FNITEM, NULL, self); t->item = fn; t->args = s->types; t->arg_count = s->count; return t; }
-static T *self_ref(G *g, T *t, const Param *p) { t = ref(g, t, p->self_mut); t->lasts = p->self_lasts; return t; }
 static T *param_type(G *g, Param *p, const Sub *s, T *self) {
     if (!p->is_self) return inst(g, p->type, s);
     T *t = p->type ? inst(g, p->type, s) : self;
-    return p->self_ref && t && resolve(t)->kind != TY_REF ? self_ref(g, t, p) : t;
+    return p->self_ref && t && resolve(t)->kind != TY_REF ? ref(g, t, p->self_mut) : t;
 }
 static Item *fn_copy(G *g, Item *like, Sub *s, T *self, bool no_body, const char *trait, Span at);
 static void work(G *g, Item *fn, T *self);
@@ -991,7 +974,7 @@ static void reveal(G *g, Item *fn, T *self) {
     fn->ret_type = type(g, TY_INFER, "_", NULL);  /* what it says of itself while this is worked out: nothing */
     G was = *g;
     g->fn = fn; g->self = self; g->of_trait = fn->trait_ref; g->env = NULL; g->waits = NULL; g->late = NULL; g->late_count = 0; g->patterns = NULL; g->pattern_count = 0; g->untold = NULL; g->untold_count = 0; g->trailing = false; g->trail = NULL; g->trail_count = 0;
-    for (int i = 0; i < fn->param_count; ++i) { Param *p = &fn->params[i]; T *t = p->type ? inst(g, p->type, NULL) : self; let_name(g, p->name, p->is_self && p->self_ref ? self_ref(g, t, p) : t); }
+    for (int i = 0; i < fn->param_count; ++i) { Param *p = &fn->params[i]; T *t = p->type ? inst(g, p->type, NULL) : self; let_name(g, p->name, p->is_self && p->self_ref ? ref(g, t, p->self_mut) : t); }
     bool first = g->first_look; Kept *frame = g->frame; g->first_look = true; g->frame = NULL;
     T *all = g->ret = open(g, NULL); if (callable(said->args[0]->name) || eq(last(said->args[0]->name), "Future")) all->of_trait = inst(g, said->args[0], NULL);
     T *t = give(g, copy_expr(g, fn->body, NULL, false), all);
@@ -2261,7 +2244,7 @@ static T *call(G *g, Expr *e, T *want) {
     }
     if (!v && eq(n, "spawn") && e->arg_count == 1 && !f->on_type && (path_ || (f->path_len < 2 && !g->h->fn(g->h->sema, g->fn, f)))) {  /* a thread with a closure */
         *f = *name_expr(g, "thread_spawn__", f->span); f->names_item = true; T *t = call(g, e, want);
-        Ask a = {NULL, "a thread", e->args[0]->span, e->args[0]->known, e}; ADD(g->asks, g->ask_count, a); return t;
+        Ask a = {NULL, "a thread", e->args[0]->span, e->args[0]->known}; ADD(g->asks, g->ask_count, a); return t;
     }
     if (!v && f && f->path_len > 1 && !f->on_type && e->arg_count == 2 && eq(f->path_segs[f->path_len - 2], "slice") && (eq(n, "from_raw_parts") || eq(n, "from_raw_parts_mut"))) return raw_parts(g, e, want);
     if (!v && f && e->targ_count == 1 && e->arg_count == 2 && (eq(n, "raw_slice__") || eq(n, "raw_list__"))) return raw_parts(g, e, want);
@@ -2521,7 +2504,6 @@ static T *block(G *g, Expr *e, T *want) {
             if (!to && found_text(s->let_init)) { if (clack_used_as_option(e, i)) s->let_type = to = v; else v = position(g, s->let_init); }
             if (!to && s->let_init && s->let_pat && s->let_pat->kind == PAT_IDENT) { struct Untold u = {s, v}; ADD(g->untold, g->untold_count, u); }
             if (s->let_init && s->let_init->kind == EXPR_STR && !s->let_mut && !to) { T *l = NEW(T); *l = *resolve(v); l->lasts = true; v = l; }
-            if (!to && v && s->let_mut) v = any_life(g, v);
             if (!v) { v = s->let_type = open(g, NULL); ADD(g->late, g->late_count, &s->let_type); }
             pattern(g, s->let_pat, to ? to : v);
         } else if (s->expr) {
@@ -2741,7 +2723,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
     case EXPR_METHOD_CALL: {
         if (e->num_suffix && eq(e->num_suffix, "b")) { infer(g, callee(e), NULL); T *t = type(g, TY_ARRAY, NULL, named(g, "u8", 0, NULL, NULL)); t->array_len = (int64_t)e->callee->str_len; return t; }
         of_thread(g, e);
-        if (e->kind != EXPR_METHOD_CALL) { T *t = infer(g, e, want); Ask a_ = {NULL, "thread_local", e->span, t, NULL}; ADD(g->asks, g->ask_count, a_); return t; }
+        if (e->kind != EXPR_METHOD_CALL) { T *t = infer(g, e, want); Ask a_ = {NULL, "thread_local", e->span, t}; ADD(g->asks, g->ask_count, a_); return t; }
         a = infer(g, callee(e), NULL); bool done;
         if (eq(name_of(e), "cast") && !e->arg_count && resolve(a) && resolve(a)->raw) {  /* the same address */
             T *to = type(g, TY_NAMED, resolve(a)->name, NULL); to->raw = true; to->points = e->targ_count ? e->targs[0] : NULL;
@@ -3188,7 +3170,7 @@ static Item *fn_copy(G *g, Item *like, Sub *s, T *self, bool no_body, const char
     for (int i = 0; i < like->param_count; ++i) {
         Param *p = &n->params[i]; *p = like->params[i]; p->type = inst(g, p->type, top);
         if (p->is_self && !method) {
-            if (!p->type) p->type = p->self_ref ? self_ref(g, self, p) : self;
+            if (!p->type) p->type = p->self_ref ? ref(g, self, p->self_mut) : self;
             p->is_self = false; p->name = "self__v"; if (p->self_ref) p->is_mut = false;
             p->self_ref = p->self_mut = false;
         }
@@ -3502,26 +3484,23 @@ static void keep(G *g, Expr *e, Kept *k) {
     ADD(g->structs, g->struct_count, k->it);
 }
 /* Whether something in a value of this type may be gone before a thread is done with it. */
-static bool borrows(G *g, T *t, const char **what, int deep, bool *later) {
+static bool borrows(G *g, T *t, const char **what, int deep) {
     t = resolve(t);
     if (!t || deep > 12) return false;
-    if (t->kind == TY_REF) {
-        if (t->lasts || !later || text(resolve(t->inner))) return !t->lasts;
-        *later = true; return borrows(g, t->inner, what, deep + 1, later);  /* what it refers to is known to the borrow checker */
-    }
+    if (t->kind == TY_REF) return !t->lasts;
     Kept *k = kept_of(g, t);
-    if (k) for (int i = 0; i < k->count; ++i) if (k->all[i].lent || borrows(g, k->all[i].type, what, deep + 1, later)) { if (!*what) *what = k->all[i].name; return true; }
+    if (k) for (int i = 0; i < k->count; ++i) if (k->all[i].lent || borrows(g, k->all[i].type, what, deep + 1)) { *what = k->all[i].name; return true; }
     if (is(t, "Json")) return true;  /* all who hold it change the same one */
     Item *it = k ? NULL : type_item(g, t); Sub *s = it ? type_sub(g, it, t) : NULL;
-    for (int i = 0; it && i < it->field_count; ++i) if (borrows(g, inst(g, it->fields[i].type, s), what, deep + 1, later)) return true;
+    for (int i = 0; it && i < it->field_count; ++i) if (borrows(g, inst(g, it->fields[i].type, s), what, deep + 1)) return true;
     for (int i = 0; it && i < it->variant_count; ++i) {
-        for (int j = 0; j < it->variants[i].tuple_count; ++j) if (borrows(g, inst(g, it->variants[i].tuple_types[j], s), what, deep + 1, later)) return true;
-        for (int j = 0; j < it->variants[i].struct_field_count; ++j) if (borrows(g, inst(g, it->variants[i].struct_fields[j].type, s), what, deep + 1, later)) return true;
+        for (int j = 0; j < it->variants[i].tuple_count; ++j) if (borrows(g, inst(g, it->variants[i].tuple_types[j], s), what, deep + 1)) return true;
+        for (int j = 0; j < it->variants[i].struct_field_count; ++j) if (borrows(g, inst(g, it->variants[i].struct_fields[j].type, s), what, deep + 1)) return true;
     }
-    if (t->kind == TY_DYN) { Dyn *d = dyn_of(g, t); for (int i = 0; i < d->count; ++i) if (borrows(g, d->of[i], what, deep + 1, NULL)) return true; return false; }
+    if (t->kind == TY_DYN) { Dyn *d = dyn_of(g, t); for (int i = 0; i < d->count; ++i) if (borrows(g, d->of[i], what, deep + 1)) return true; return false; }
     if (t->kind == TY_FN || t->kind == TY_FNITEM) return false;
-    if (t->inner && borrows(g, t->inner, what, deep + 1, later)) return true;
-    for (int i = 0; i < t->arg_count; ++i) if (borrows(g, t->args[i], what, deep + 1, later)) return true;
+    if (t->inner && borrows(g, t->inner, what, deep + 1)) return true;
+    for (int i = 0; i < t->arg_count; ++i) if (borrows(g, t->args[i], what, deep + 1)) return true;
     return false;
 }
 /* What was asked of the closures: one that changes what it holds is no `Fn`, one that gives it away can be called once. */
@@ -3532,12 +3511,10 @@ static void answer(G *g) {
             Kept *own = kept_of(g, a->type);
             for (int c = 0; own && own->kind < 2 && c < own->count; ++c) { Item *it = type_item(g, resolve(own->all[c].type)); if (it && it->is_linear) error(g, a->at, "CL4001", "linear value not consumed on this path", own->all[c].name); }
             if (eq(a->trait, "thread_local")) {
-                if (!is(plain(a->type), "Json") && borrows(g, a->type, &borrowed, 0, NULL)) error(g, a->at, "CL4005", "what a thread_local! lends cannot leave the closure", "Give back a value of its own: a clone.");
+                if (!is(plain(a->type), "Json") && borrows(g, a->type, &borrowed, 0)) error(g, a->at, "CL4005", "what a thread_local! lends cannot leave the closure", "Give back a value of its own: a clone.");
                 continue;
             }
-            bool later = false;
-            if (borrows(g, a->type, &borrowed, 0, &later)) error(g, a->at, "CL4005", borrowed ? fmt(g, "a thread may go on when `%s`, which this refers to, is gone", borrowed) : "a thread may go on when what this refers to is gone", "Write `move ||`, and give the thread a value of its own: a clone, or an `Arc`.");
-            a->call->must_last = later;
+            if (borrows(g, a->type, &borrowed, 0)) error(g, a->at, "CL4005", borrowed ? fmt(g, "a thread may go on when `%s`, which this refers to, is gone", borrowed) : "a thread may go on when what this refers to is gone", "Write `move ||`, and give the thread a value of its own: a clone, or an `Arc`.");
             continue;
         }
         int most = eq(a->trait, "Fn") ? 0 : eq(a->trait, "FnMut") ? 1 : 2; Kept *k = a->of; const char *what = "";
@@ -3784,7 +3761,7 @@ static void function(G *g, Item *fn, T *self) {
     for (int i = 0; i < fn->param_count; ++i) {
         Param *p = &fn->params[i];
         T *t = p->type ? inst(g, p->type, NULL) : self;
-        if (p->is_self && p->self_ref) t = self_ref(g, t, p);
+        if (p->is_self && p->self_ref) t = ref(g, t, p->self_mut);
         let_name(g, p->name, t);
     }
     g->ret = fn->ret_type ? inst(g, fn->ret_type, NULL) : unit(g);

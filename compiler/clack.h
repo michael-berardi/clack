@@ -394,8 +394,6 @@ typedef struct Param {
     bool self_mut;
     Pattern *pat;         /* closures: what it is */
     bool once;            /* closures: written `&&T`, and `&T` here */
-    bool self_lasts;      /* `&'static self` */
-    bool lasts;           /* its type says that all it refers to is there as long as the program: `&'static T`, `F: 'static` */
     unsigned char texts;  /* views.h */
     unsigned char lent;   /* of an arm of join! or select!: the place of the caller, 1 to look at, 2 to change */
     bool passed;          /* of an arm: it gets the caller's reference */
@@ -419,7 +417,6 @@ struct Expr {
     bool of_range;        /* `x[a..b]`, which is written as x.slice(a, b): a new value, not the place */
     char **path_segs;
     int path_len;
-    bool must_last;         /* a call: what it is given goes to a thread, and refers to something */
     bool names_item;        /* the type checker found the function or constant this names: never a local of that name */
     /* Operators */
     TokenKind op;
@@ -601,8 +598,6 @@ struct Item {
     bool is_method;
     char **generics;
     int generic_count;
-    TypeExpr **lasting;     /* those with the bound `'static` */
-    int lasting_count;
     /* Fn */
     Param *params;
     int param_count;
