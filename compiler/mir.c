@@ -398,6 +398,7 @@ static TypeExpr *lent_element(Lower *l,TypeExpr *held) {
 }
 /* Methods that take their receiver by value and give what it held. */
 static bool consumes(const char *n) { return n && (!strncmp(n,"unwrap",6) || eq(n,"expect") || eq(n,"ok") || eq(n,"err") || eq(n,"into_iter")); }
+bool clack_consumes(const char *n) { return consumes(n); }
 /* What a method of the library's own types returns; NULL for those not listed. */
 static TypeExpr *library_result(Lower *l,TypeExpr *on,const char *n) {
     static const char *const own[]={"len","is_empty","keys","remove","contains","contains_key","has","join","is_some","is_none","is_ok","is_err",NULL};

@@ -47,6 +47,7 @@ typedef struct Parser {
     Span call;              /* where the outermost macro being expanded was called */
     int expanding, expansions;
     bool gone;              /* `#![cfg(..)]` leaves the file out */
+    bool foreign;           /* in `extern "C"`, where an `fn` is one of C */
 } Parser;
 
 static const Token *look(Parser *p, int offset) {
@@ -417,6 +418,7 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         }
         expect(p, TOK_RPAREN);
         if (fn && eat(p, TOK_ARROW)) ty->inner = parse_type(p);
+        p->module->callables += fn && !p->foreign;
         if (!fn && !comma && ty->arg_count == 1) ty = ty->args[0];
     } else if (kind(p) == TOK_IMPL || (kind(p) == TOK_IDENT && text_is(look(p, 0), "dyn") && (look(p, 1)->kind == TOK_IDENT || look(p, 1)->kind == TOK_LPAREN || look(p, 1)->kind == TOK_FOR))) {
         ty->kind = take(p)->kind == TOK_IMPL ? TY_IMPL : TY_DYN;
@@ -2159,7 +2161,9 @@ static Item *item(Parser *p, bool foreign) {
             if (contract) fail(p, "a contract attribute belongs on a function");
             it->kind = ITEM_EXTERN_BLOCK;
             it->name = arena_strdup(p->arena, "extern");
+            p->foreign = true;
             members(p, &it->extern_fns, &it->extern_fn_count, it->is_extern_c);
+            p->foreign = false;
             it->span = through(p, it->span);
             --p->depth;
             return it;

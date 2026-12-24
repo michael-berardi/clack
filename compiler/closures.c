@@ -54,9 +54,12 @@ static int taken(Ways *w,const Expr *e) {
     if (e && e->kind==EXPR_IDENT && e->path_len<2) for (int i=w->first;i<w->last;i++) if (eq(w->t[i].f->params[w->t[i].param].name,e->path_len?e->path_segs[0]:e->str_val)) return i;
     return -1;
 }
+bool clack_keeps(const char *n) {
+    static const char *const keeps[]={"push","push_back","push_front","insert","send","replace","store","set","or_insert","get_or_insert","spawn",NULL};
+    return one_of(n,keeps);
+}
 /* `into`: the parameter that the closure literal around e goes to; -1 where there is none, -2 where that literal is kept. */
 static void goes(Ways *w,const Expr *e,int into) {
-    static const char *const keeps[]={"push","push_back","push_front","insert","send","replace","store","set","or_insert","get_or_insert","spawn",NULL};
     if (!e) return;
     int p=e->kind==EXPR_CLOSURE?-1:taken(w,e);
     if (p>=0) { w->t[p].stays=true; return; }
@@ -78,7 +81,7 @@ static void goes(Ways *w,const Expr *e,int into) {
                 if (into==-2 && q>=0) w->t[q].stays=true;
             }
             if (known) continue;
-            bool kept=!method || one_of(n,keeps);
+            bool kept=!method || clack_keeps(n);
             if (q<0) goes(w,arg->rhs,kept || into==-2?-2:into); else if (kept || into==-2) w->t[q].stays=true;
         }
         return;

@@ -441,6 +441,7 @@ struct Expr {
     int closure_param_count;
     TypeExpr *closure_ret;
     bool moves;            /* `move |..|` */
+    Expr *origin;          /* a closure: what it is a copy of */
     /* Written out by closures.c */
     bool here;             /* a block that was the body of a closure: `return` and `?` in it leave only this, with its value */
     Item *home;            /* a closure, or a body that is written out in another function: the function whose names it uses */
@@ -690,6 +691,8 @@ typedef struct ClosureEnv {
 } ClosureEnv;
 bool clack_callable(const TypeExpr *t);   /* a trait that says what can be called: `Fn(A) -> B` */
 bool clack_to_call(const TypeExpr *t);    /* `dyn Fn(A) -> B`, `impl Fn(A) -> B` */
+bool clack_keeps(const char *method);     /* a method of the library that puts what it is given somewhere */
+bool clack_consumes(const char *method);  /* one that takes its receiver */
 /* Which parameters are closures that are written out where the function is called, for the functions of these modules. */
 void clack_closure_params(Arena *a, ModuleAst **m, int count);
 /* Writes e out as plain code if it is a chain or gives a closure to the library or calls one. False when it is something else. */
