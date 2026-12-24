@@ -3249,6 +3249,7 @@ pub fn mem__size_of<T>() -> usize { size_of__::<T>() }
 pub fn mem__size_of_val<T>(x: &T) -> usize { size_of_val__(x) }
 
 //@mod std::ptr
+pub fn ptr__eq<T>(a: &T, b: &T) -> bool { address__(a) == address__(b) }
 // What `*p` of a raw pointer becomes (compiler/pointers.h). The address went through clack_std_ptr_at.
 pub fn ptr__load__<T>(at: usize) -> T { load__::<T>(at) }
 pub fn ptr__store__<T>(at: usize, x: T) { store__::<T>(at, x); }

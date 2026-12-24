@@ -4333,6 +4333,12 @@ static bool starts_empty(Expr *e) {
 }
 
 /* ---- one function at a time ---- */
+/* `let mut r = &l[0];`: r is given other references later, so it is one, and no copy of what is there; a text is seen to in views.h. */
+static bool is_kept_ref(G *g, Stmt *let, T *t) {
+    if (!(let->let_mut || (let->let_pat && let->let_pat->is_mut)) || t->kind != TY_REF || t->is_mut) return false;
+    T *in = resolve(t->inner);
+    return in && in->kind != TY_REF && in->kind != TY_DYN && in->kind != TY_SLICE && !textual(g, in) && !text(in) && !kept_of(g, in);
+}
 static void function(G *g, Item *fn, T *self) {
     int errors = g->d->error_count;
     reveal(g, fn, self);
@@ -4372,7 +4378,7 @@ static void function(G *g, Item *fn, T *self) {
     for (int i = 0; i < g->late_count; ++i) *g->late[i] = conc(g, *g->late[i]);
     /* What holds references says so: later stages would take a list of what they refer to. So does what is empty at first: they would guess from what goes in. */
     /* An iterator with a name is none of these: closures.c makes the list of what is still to come. */
-    for (int i = 0; i < g->untold_count; ++i) { Expr *init = g->untold[i].let->let_init; if (init && (init->each || gives_library_value(g, init) || (init->kind == EXPR_METHOD_CALL && walks_before(g, init, i)))) continue; T *of = settled(g, g->untold[i].type); Expr *in = init; bool made = in && (in->kind == EXPR_BLOCK || in->kind == EXPR_UNSAFE) && in->tail_expr; if (of && ((of->kind == TY_NAMED && of->arg_count && !type_item(g, of) && (holds_ref(of) || holds_said_number(of) || starts_empty(g->untold[i].let->let_init))) || (of->kind == TY_TUPLE && (holds_said_number(of) || (made && holds_ref(of)))) || (made && of->kind == TY_REF && !of->is_mut && number(resolve(of->inner)))) && !holds_mut(of) && !open_part(of)) { g->untold[i].let->let_type = conc(g, of); g->untold[i].let->type_found = true; } }
+    for (int i = 0; i < g->untold_count; ++i) { Expr *init = g->untold[i].let->let_init; if (init && (init->each || gives_library_value(g, init) || (init->kind == EXPR_METHOD_CALL && walks_before(g, init, i)))) continue; T *of = settled(g, g->untold[i].type); Expr *in = init; bool made = in && (in->kind == EXPR_BLOCK || in->kind == EXPR_UNSAFE) && in->tail_expr; if (of && ((of->kind == TY_NAMED && of->arg_count && !type_item(g, of) && (holds_ref(of) || holds_said_number(of) || starts_empty(g->untold[i].let->let_init))) || (of->kind == TY_TUPLE && (holds_said_number(of) || (made && holds_ref(of)))) || (made && of->kind == TY_REF && !of->is_mut && number(resolve(of->inner))) || is_kept_ref(g, g->untold[i].let, of)) && !holds_mut(of) && !open_part(of)) { g->untold[i].let->let_type = conc(g, of); g->untold[i].let->type_found = true; } }
     for (int i = 0; i < g->pattern_count; ++i) { T *of = settled(g, g->patterns[i].of); if (open_part(of)) continue; Pattern *p = g->patterns[i].p; Item *it = type_item(g, of); char *was = p->name; p->name = conc(g, of)->name; if (it && it->kind == ITEM_STRUCT && (!p->variant || !was || eq(p->variant, was) || eq(p->variant, it->name) || eq(p->variant, it->source_name))) p->variant = p->name; }  /* also `std::cmp::Reverse(n)` */
 }
 /* ---- `dyn` ---- */

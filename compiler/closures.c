@@ -557,6 +557,13 @@ static Expr *loose_in(X *x,Expr *e,const char *stop,const Inside *in) {
 }
 /* What is done with the variable `n` in e. `value`: e itself goes to somebody. */
 enum { READ=1, WRITTEN=2, GIVEN=4 };
+/* What `it` holds of an iterator chain (Binding.chain), also where a held closure has it through a reference: `*it'3`, see clack_hold. */
+static int chain_of(X *x,Expr *e) {
+    if (e && e->kind==EXPR_UNARY && e->op==TOK_STAR) { e=e->rhs?e->rhs:e->lhs; if (!plain_ident(e) || !strchr(name_of(e),'\'')) return 0; }
+    return plain_ident(e)?x->v->is_chain(x->v->sema,name_of(e)):0;
+}
+static bool turned_ident(X *x,Expr *e) { return chain_of(x,e)==2; }
+static bool steps_name(const char *n);
 static Expr *root_of(Expr *e) {
     while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || (e->kind==EXPR_UNARY && e->op==TOK_STAR))) e=e->kind==EXPR_UNARY?e->rhs?e->rhs:e->lhs:e->lhs?e->lhs:e->callee;
     return e;
@@ -591,7 +598,7 @@ static int uses(X *x,Expr *e,const char *n,bool value) {
         Item *f=e->means && eq(e->means->name,e->method_name) && e->means->param_count && e->means->params[0].is_self?e->means:NULL;
         if (e->of_lists && !f) how=0;  /* of a text, a list or a map, whatever types of the program have a method of that name */
         else if (is_var(root_of(on),n)) how=f?!f->params[0].self_ref?1:f->params[0].self_mut?2:3:x->v->takes(x->v->sema,e->method_name,on==root_of(on)?x->v->local(x->v->sema,n,NULL):NULL);  /* the program's own method: 1 by value, 2 `&mut self`, 3 `&self` */
-        if (is_var(root_of(on),n) && (how==2 || (!how && clack_mutates_receiver(e->method_name)))) u|=WRITTEN;
+        if (is_var(root_of(on),n) && (how==2 || (!how && clack_mutates_receiver(e->method_name)) || (is_var(on,n) && turned_ident(x,on) && steps_name(e->method_name)))) u|=WRITTEN;
         u|=uses(x,on,n,how==1 || (!how && one_of(e->method_name,by_value)));
         for (int i=0;i<e->arg_count;i++) u|=uses(x,e->args[i],n,true);
         return u;
@@ -901,10 +908,10 @@ static bool iterates(X *x,Expr *e) {
     if (e->each) return true;
     if (e->kind==EXPR_CALL) { Expr *f=receiver(e); return maker(e)!=NULL || (f && !e->arg_count && f->path_len>1 && eq(f->path_segs[f->path_len-1],"args") && eq(f->path_segs[f->path_len-2],"env")); }
     if (e->kind==EXPR_RANGE) return e->lhs!=NULL;
-    if (e->kind==EXPR_IDENT) return plain_ident(e) && x->v->is_chain(x->v->sema,name_of(e))!=0;
+    if (e->kind==EXPR_IDENT || e->kind==EXPR_UNARY) return chain_of(x,e)!=0;
     if (e->kind!=EXPR_METHOD_CALL) return false;
     if (one_of(e->method_name,sources)) return from_library(x,e);
-    if (eq(e->method_name,"clone") && !e->arg_count && receiver(e) && plain_ident(receiver(e))) return iterates(x,receiver(e));  /* another one from there on */
+    if (eq(e->method_name,"clone") && !e->arg_count && receiver(e) && (plain_ident(receiver(e)) || receiver(e)->kind==EXPR_UNARY)) return iterates(x,receiver(e));  /* another one from there on */
     return adapter(e)!=NO_STAGE && iterates(x,receiver(e));
 }
 static Stage *stage(X *x,Kind k,Expr *f) { Stage *s=arena_alloc(x->a,sizeof(*s)); *s=(Stage){.kind=k,.f=f,.home=x->home}; return s; }
@@ -997,7 +1004,11 @@ static Chain *chain(X *x,Expr *e) {
     if (k==REV) {
         bool turns=true;
         for (Stage *s=c->first;s;s=s->next) turns&=s->kind==MAP || s->kind==FILTER || s->kind==FILTER_MAP || s->kind==INSPECT || s->kind==CLONED || s->kind==COPIED || s->kind==NO_STAGE;
-        if (turns && !(c->from->kind==EXPR_RANGE && !c->from->rhs)) { c->reversed=!c->reversed; return c; }
+        if (turns && !(c->from->kind==EXPR_RANGE && !c->from->rhs)) {
+            Expr *named=c->from->kind==EXPR_METHOD_CALL && eq(c->from->method_name,"into_iter") && !c->from->arg_count?receiver(c->from):c->from;
+            if (chain_of(x,named)==3) c->from=method(x,named,"iter",NULL,NULL);  /* that list stays as it is */
+            c->reversed=!c->reversed; return c;
+        }
         Chain *all=arena_alloc(x->a,sizeof(*all)); *all=(Chain){.from=collected(x,c),.reversed=true,.at=e->span};
         return all;
     }
@@ -1370,7 +1381,6 @@ static X *start(const ClosureEnv *v,Expr *e) {
     X *x=arena_alloc(v->a,sizeof(*x)); *x=(X){.v=v,.a=v->a,.at=e->span};
     x->cur=block(x); x->first.ahead=x->cur; x->home=&x->first; return x;
 }
-static bool turned_ident(X *x,Expr *e) { return plain_ident(e) && x->v->is_chain(x->v->sema,name_of(e))==2; }
 /* These look at an iterator that has a name and leave the rest in it. */
 static bool keeps(EndKind k) { return k==ANY || k==ALL || k==FIND || k==FIND_MAP || k==POSITION || k==NTH || k==TRY_FOLD || k==TRY_FOR_EACH; }
 /* What a closure visibly gives: 1 a Result, 2 an Option, 0 something else or not said. */
@@ -1387,6 +1397,7 @@ static int gives(Expr *e) {
 }
 /* `let mut it = v.iter();` that `next()` and the like are called on later: a list of what is still to come, the next one last. */
 static const char *const steps[]={"next","nth","peek","next_if","next_back","by_ref","as_str",NULL};
+static bool steps_name(const char *n) { return one_of(n,steps) && !eq(n,"peek") && !eq(n,"as_str"); }
 static bool steps_on(X *x,Expr *e,void *name) {
     if (e->kind==EXPR_CLOSURE) return within(x,e->rhs,steps_on,name);
     return e->kind==EXPR_METHOD_CALL && one_of(e->method_name,steps) && is_var(receiver(e),name);
