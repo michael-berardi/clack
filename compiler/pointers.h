@@ -90,7 +90,11 @@ static T *through_pointer(G *g, Expr *e, T *want) {
 static bool of_pointers(G *g, Expr *e) {
     Expr *f = callee(e); if (!f || f->kind != EXPR_PATH || f->path_len < 2 || f->names_item) return false;
     const char *n = f->path_segs[f->path_len - 1], *on = f->path_segs[f->path_len - 2]; Span at = e->span;
-    if (eq(on, "CommandExt__std") && e->arg_count) {  /* `CommandExt::pre_exec(&mut command, f)` */
+    static const struct { const char *trait, *type; } more[] = {{"CommandExt__std",NULL},{"OsStrExt__std","OsStr"},{"OsStringExt__std","OsStr"},{"MetadataExt__std",NULL},{"PermissionsExt__std","Permissions"},{"FileTypeExt__std",NULL},{"OpenOptionsExt__std",NULL},{"DirBuilderExt__std",NULL},{"FileExt__std",NULL},{"ExitStatusExt__std","ExitStatus"}};
+    const char *of = NULL, *by = f->on_type && f->on_type->of_trait && f->on_type->of_trait->name ? f->on_type->of_trait->name : on; bool adds = false; for (size_t i = 0; i < sizeof(more) / sizeof(*more); ++i) if (eq(by, more[i].trait)) { adds = true; of = more[i].type; }
+    if (adds && by != on) f->on_type = NULL;  /* `<OsStr as OsStrExt>::from_bytes(b)` */
+    if (adds && !strncmp(n, "from_", 5)) { if (of) f->path_segs[f->path_len - 2] = (char *)fmt(g, "%s__std", of); return false; }  /* `PermissionsExt::from_mode(0o600)` */
+    if (adds && e->arg_count) {  /* `CommandExt::pre_exec(&mut command, f)` */
         struct Site *s = e->site; Expr *m = method_expr(g, e->args[0], n, e->arg_count > 1 ? e->args[1] : NULL, at); if (m->callee->kind == EXPR_UNARY && m->callee->op == TOK_AMP) m->callee = operand(m->callee);
         *e = *m; e->site = s; return true;
     }

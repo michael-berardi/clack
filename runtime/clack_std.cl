@@ -292,11 +292,16 @@ impl Display for StripPrefixError { fn fmt(&self, f: &mut Formatter) -> Result<(
 impl Debug for StripPrefixError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Component { RootDir, CurDir, ParentDir, Normal(&OsStr) }
+pub enum Component { Prefix(PrefixComponent), RootDir, CurDir, ParentDir, Normal(&OsStr) }
+// What a path of Windows can begin with, as `C:`. No path here has one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefixComponent { text: String }
+impl PrefixComponent { #[fresh] pub fn as_os_str(&self) -> &OsStr { std__os(self.text.clone()) } }
 
 impl Component {
     #[fresh] pub fn as_os_str(&self) -> &OsStr {
         match self {
+            Component::Prefix(p) => std__os(p.text.clone()),
             Component::RootDir => std__os("/".to_string()),
             Component::CurDir => std__os(".".to_string()),
             Component::ParentDir => std__os("..".to_string()),
@@ -1340,7 +1345,18 @@ pub trait AsFd { fn as_fd(&self) -> BorrowedFd; }
 //@name std::os::unix::io::AsFd AsFd
 impl<H: Handle> AsFd for H { fn as_fd(&self) -> BorrowedFd { BorrowedFd { fd: clack_std_fd_raw(self.handle__()) as i32 } } }
 
+//@mod std::os::unix::ffi
+// What these add is with the types themselves; `Trait::f(&x)` is `x.f()` (compiler/pointers.h).
+pub trait OsStrExt {}
+pub trait OsStringExt {}
+
 //@mod std::os::unix::fs
+pub trait MetadataExt {}
+pub trait PermissionsExt {}
+pub trait FileTypeExt {}
+pub trait OpenOptionsExt {}
+pub trait DirBuilderExt {}
+pub trait FileExt {}
 pub fn unix_fs__symlink<P: AsRef<Path>, Q: AsRef<Path>>(a: P, b: Q) -> Result<(), Error> { std__done(clack_std_fs_two(a.text__(), b.text__(), 2)) }
 pub fn unix_fs__chown<P: AsRef<Path>>(p: P, uid: Option<u32>, gid: Option<u32>) -> Result<(), Error> {
     let u = match uid { Some(n) => n as i64, None => -1 };
@@ -1350,6 +1366,7 @@ pub fn unix_fs__chown<P: AsRef<Path>>(p: P, uid: Option<u32>, gid: Option<u32>) 
 
 //@mod std::os::unix::process
 pub trait CommandExt {}
+pub trait ExitStatusExt {}
 pub fn unix_process__parent_id() -> u32 { clack_std_proc_id(1) as u32 }
 
 //@mod std::env
