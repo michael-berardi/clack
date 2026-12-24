@@ -2819,7 +2819,7 @@ typedef struct { int origin,next; Loan kind; bool through,read_only,exact; int d
 typedef struct { Status status; int loans; uint64_t out; /* what was taken out of it: bit 0 all of it, bit n its n-th field */ } Place;
 enum { DEEPEST=8 };
 /* The ways a whole list changes. */
-typedef enum { FOR_READING, BEHIND, READ_OUT, ANYWHERE, INEXACT, ANY_DEPTH, SHARED_ONLY, CHANGES } Change;
+typedef enum { FOR_READING, BEHIND, READ_OUT, ANYWHERE, INEXACT, OF_ITEMS, ANY_DEPTH, SHARED_ONLY, CHANGES } Change;
 /* The places of a state, some at a time. A block changes few of them: the rest is that of the state before it, and is kept once. */
 enum { CHUNK=32 };
 typedef struct Chunk { Place p[CHUNK]; bool shared; } Chunk;
@@ -3069,6 +3069,7 @@ static int mapped(Borrow *bc,int set,Change how) {
         else if (how==SHARED_ONLY) { v.kind=BORROWED_SHARED; v.read_only=true; }
         else if (how==ANYWHERE) v.at=0;
         else if (how==INEXACT) { v.at=0; v.exact=false; }
+        else if (how==OF_ITEMS) v.exact=false;
         else if (!v.depth) kept=v.origin>=bc->inside;
         else if (v.depth<DEEPEST) v.depth--;
         if (kept) out=include(bc,out,v);
@@ -3086,6 +3087,11 @@ static int read_out(Borrow *bc,int set) { return mapped(bc,set,READ_OUT); }
 static int anywhere(Borrow *bc,int set) { return mapped(bc,set,ANYWHERE); }
 /* The loans of what comes from, or goes into, something of another shape. */
 static int inexact(Borrow *bc,int set) { return mapped(bc,set,INEXACT); }
+/* A list has no fields, so `at` is that of its items: what the field of one refers to, that field of some item does. It stays so
+ * where an item is written into the list, `[(a, "x")]`, and where one comes out again. Whatever a call does with it is not known. */
+static int of_items(Borrow *bc,int set) { return mapped(bc,set,OF_ITEMS); }
+static bool is_items(const TypeExpr *t) { t=behind_refs((TypeExpr *)t); return t && (t->kind==TY_ARRAY || t->kind==TY_SLICE || eq(t->name,"Vec")); }
+static bool items_written(const Expr *e) { return e && (((e->kind==EXPR_ARRAY_LIT || e->kind==EXPR_ARRAY_REPEAT) && is_items(e->full)) || ((e->kind==EXPR_CALL && eq(e->str_val,"vec")) || (e->kind==EXPR_MACRO_CALL && eq(e->method_name,"vec")))); }
 static int part_number(Borrow *bc,const char *n) {
     if (!n) return 0;
     for (int i=0;i<bc->part_count;i++) if (eq(bc->parts[i],n)) return i+1;
@@ -3123,13 +3129,6 @@ static int placed(Borrow *bc,int set,int part) {
     if (!part) return set;
     int kept=0;
     for (int j=set;j;j=bc->nodes[j].next) { LoanNode v=bc->nodes[j]; v.at=part; kept=include(bc,kept,v); }
-    return kept;
-}
-/* A list written out whose elements are tuples holds a loan in the field that the tuples hold it in: `for (name, value) in [("a", &x), ("b", &y)]`
- * gives names that refer to neither x nor y. Whatever else gets into the list is of no field that is known. */
-static bool list_of_tuples(Borrow *bc,int list) { const TypeExpr *t=full_type(bc->l,list); return t && t->kind==TY_ARRAY && t->inner && t->inner->kind==TY_TUPLE; }
-static int of_elements(Borrow *bc,int set) {
-    int kept=0; for (int j=set;j;j=bc->nodes[j].next) { LoanNode v=bc->nodes[j]; v.exact=false; kept=include(bc,kept,v); }
     return kept;
 }
 /* The loans of a result that is an `Ok` here, or an `Err`: nothing of what the other one would have referred to. */
@@ -3751,7 +3750,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                 p[x].loans=anywhere(bc,p[x].loans);
             }
             const Expr *whole=eq(in->str_val,"arg")?given_expr(in):in->part && in->expr_ref->kind==EXPR_STRUCT_LIT?field_value(in->expr_ref,in->part):NULL;
-            int held=text_seen(bc->l,x) || (f->locals[x].parts && copied_text(given_expr(in))) || copied_out(bc,whole,x)?0:eq(in->str_val,"field") && in->expr_ref->kind==EXPR_ARRAY_LIT && full_type(bc->l,x) && full_type(bc->l,x)->kind==TY_TUPLE?of_elements(bc,p[x].loans):placed(bc,p[x].loans,eq(in->str_val,"field")?part:0);
+            int held=text_seen(bc->l,x) || (f->locals[x].parts && copied_text(given_expr(in))) || copied_out(bc,whole,x)?0:items_written(in->expr_ref)?of_items(bc,p[x].loans):placed(bc,p[x].loans,eq(in->str_val,"field")?part:0);
             int lends=receiver && !pointer?behind(bc,held):held;
             if (eq(in->str_val,"arg")) {
                 given=expand(bc->l->a,given,given_count,&given_cap,sizeof(*given));
@@ -3829,10 +3828,11 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             /* A pattern or a loop may bind references into x itself, or copies of what is in there. */
             int was=p[x].loans; if (in->variant) p[x].loans=of_variant(bc,was,in->variant);
             if (in->within) for (const TypeExpr *t=full_type(bc->l,x);t && t->kind==TY_REF && !t->is_mut && t->inner && t->inner->kind==TY_REF && !t->inner->is_mut;t=t->inner) p[x].loans=read_out(bc,p[x].loans);  /* `match &o` of an o that is a `&` itself: the names are in what that refers to */
-            value.loans=is_ref(bc->l,x)?inexact(bc,in->bin_op==TOK_AMP?read_out(bc,p[x].loans):p[x].loans):eq(in->str_val,"next") && list_of_tuples(bc,x)?of_elements(bc,p[x].loans):in_field(bc,p[x].loans,part,false);
+            bool item=!part && eq(in->str_val,"next") && is_items(full_type(bc->l,x));
+            value.loans=item?of_items(bc,is_ref(bc->l,x) && in->bin_op==TOK_AMP?read_out(bc,p[x].loans):p[x].loans):is_ref(bc->l,x)?inexact(bc,in->bin_op==TOK_AMP?read_out(bc,p[x].loans):p[x].loans):in_field(bc,p[x].loans,part,false);
             if (!in->part && eq(in->str_val,"project") && lent_text(f->locals[x].full)) value.loans=p[x].loans;  /* a name for all of a `&str` is that view again */
             if (f->locals[z].for_good) value.loans=0;
-            else if (f->locals[z].window || in->bin_op==TOK_DOTDOT) value.loans=for_reading(bc,inexact(bc,is_ref(bc->l,x) || f->locals[x].window || f->locals[x].claims?p[x].loans:behind(bc,p[x].loans)));  /* it points into what x refers to */
+            else if (f->locals[z].window || in->bin_op==TOK_DOTDOT) { int all=is_ref(bc->l,x) || f->locals[x].window || f->locals[x].claims?p[x].loans:behind(bc,p[x].loans); value.loans=for_reading(bc,item?of_items(bc,all):inexact(bc,all)); }  /* it points into what x refers to */
             if (text_seen(bc->l,z)) value.loans=union_loans(bc,value.loans,for_reading(bc,inexact(bc,p[x].loans)));  /* it is a `&` in Rust, and `n.as_str()` of it lasts as long as that */
             if (value.loans && in->part && field_static(bc,full_type(bc->l,x),in->part)) {  /* what the field refers to lasts: only the field itself is lent */
                 int own=0; if (is_ref(bc->l,x) || f->locals[x].window) for (int k=value.loans;k;k=bc->nodes[k].next) if (!bc->nodes[k].depth) own=include(bc,own,bc->nodes[k]);
@@ -3850,7 +3850,8 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             else if (f->locals[x].refs<0) value.loans=0;
             else {
                 value.loans=is_ref(bc->l,x) || (f->locals[x].window && copies_ref(bc->l,e))?read_out(bc,p[x].loans):p[x].loans;
-                if (!dereference(e)) value.loans=in->op==MIR_INDEX && list_of_tuples(bc,x)?of_elements(bc,value.loans):in_field(bc,value.loans,in->op==MIR_INDEX?0:part,false);
+                if (in->op==MIR_INDEX && is_items(full_type(bc->l,x))) value.loans=of_items(bc,value.loans);
+                else if (!dereference(e)) value.loans=in_field(bc,value.loans,in->op==MIR_INDEX?0:part,false);
                 if (in->op!=MIR_INDEX && through_guard(bc,x,in->part)) value.loans=read_out(bc,value.loans);
                 if (value.loans && in->op!=MIR_INDEX && in->part && field_static(bc,full_type(bc->l,x),in->part)) value.loans=0;
             }
