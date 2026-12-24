@@ -2750,14 +2750,14 @@ static bool try_ready(G *g, Expr *e, T *of, T *result) {
     T *from = resolve(in->args[1]), *to = resolve(ret->args[1]);
     if (is_open(from) || is_open(to)) return false;
     if (try_unify(g, from, to)) return true;
-    Found f; Expr *fail; T *w = box_of(to); bool boxed = w && w->kind == TY_DYN, words = from_text(to, from);
+    Found f; Expr *fail; T *w = box_of(to); bool boxed = w && w->kind == TY_DYN, words = from_text(to, from), says = text(from) || (from->kind == TY_REF && text(resolve(from->inner)));
     if (!words && !find_method(g, to, "from", named(g, "From", 1, from, NULL), &f) && !boxed) {
         error(g, e->span, "CL3003", fmt(g, "`?` gives a `%s` where the function returns a `%s`, and that does not implement `From<%s>`", shown(g, from), shown(g, to), shown(g, from)), NULL);
         return true;
     }
     Expr *err = name_expr(g, "e__", e->span);
     if (words) fail = method_expr(g, err, "to_string", NULL, e->span);
-    else if (boxed && !text(from)) { Expr *b = path_expr(g, "Box", "new", e->span); fail = call_expr(g, b, err, e->span); }
+    else if (boxed && !says) { Expr *b = path_expr(g, "Box", "new", e->span); fail = call_expr(g, b, err, e->span); }
     else {
         if (boxed) { Expr *b = path_expr(g, "Box", "new", e->span), *t = path_expr(g, "TextError", "of__", e->span); fail = call_expr(g, b, call_expr(g, t, err, e->span), e->span); }
         else { Expr *p = path_expr(g, "From", "from", e->span); p->on_type = to; fail = call_expr(g, p, err, e->span); }

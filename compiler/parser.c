@@ -858,6 +858,7 @@ static Expr *named(Parser *p, char *n, Span at) {
 }
 static Pattern *named_or(Pattern *pat);
 static void by_match(Parser *p, Stmt *s, Expr *other);
+static char *temporary(Parser *p, const char *what);
 static Stmt *let(Parser *p, Pattern *pat, Expr *init, Span at) {
     Stmt *s = NEW(p, Stmt);
     *s = (Stmt){.kind = STMT_LET, .span = at, .let_pat = pat, .let_init = init, .let_mut = pat->is_mut, .has_semi = true};
@@ -886,6 +887,7 @@ static Expr *lent_for(Parser *p, const Pattern *pat, Expr *of) {
     e->rhs = of;
     return e;
 }
+static bool makes_value(const Expr *e) { return e && (e->kind == EXPR_CALL || e->kind == EXPR_METHOD_CALL || e->kind == EXPR_STRUCT_LIT || e->kind == EXPR_TUPLE); }
 static bool gives_names(const Pattern *pat) {
     if (pat->kind == PAT_IDENT || pat->kind == PAT_AT) return true;
     for (int i = 0; i < pat->sub_count; ++i) if (gives_names(pat->subpats[i])) return true;
@@ -1375,6 +1377,9 @@ static void statement(Parser *p, Expr *e) {
         if (of && of->kind == EXPR_IDENT && of->str_val) for (struct Closure_ *c = p->closures; c; c = c->up) p->module->abstract |= !strcmp(c->name, of->str_val);  /* `let g = f;`: a value */
         if (of && of->kind == EXPR_CLOSURE && s->let_pat && s->let_pat->kind == PAT_IDENT) { struct Closure_ *c = arena_alloc(p->arena, sizeof(*c)); *c = (struct Closure_){s->let_pat->name, p->closures}; p->closures = c; }
         Expr *other = s->let_init && eat(p, TOK_ELSE) ? block(p) : NULL;
+        if (other && !s->let_type && s->let_init->kind == EXPR_UNARY && s->let_init->op == TOK_AMP && makes_value(s->let_init->rhs)) {  /* `let Some(x) = &made() else { .. }`: what is made stays until the block ends */
+            char *made = temporary(p, "made"); APPEND(p, e->stmts, e->stmt_count, let(p, plain_pattern(p, made, false, s->span), s->let_init, s->span)); s->let_init = named(p, made, s->span);
+        }
         if (other || (s->let_init && named_or(s->let_pat))) by_match(p, s, other);
         s->has_semi = expect(p, TOK_SEMI) != NULL;
     } else if (item_start(p)) {
@@ -2103,7 +2108,12 @@ static Expr *lent_then_taken(Parser *p, Expr *e) {
     if (!lent || lent == e->arm_count || e->cond->kind != EXPR_UNARY || e->cond->op != TOK_AMP) return e;
     bool names = false;
     for (int i = lent; i < e->arm_count; ++i) { if (e->arms[i].pat->by_ref) return e; names |= gives_names(e->arms[i].pat); }
-    Expr *again = names && is_place(e->cond->rhs) ? copied_place(p, e->cond->rhs) : NULL;
+    Expr *again = names && is_place(e->cond->rhs) ? copied_place(p, e->cond->rhs) : NULL, *whole = e;
+    if (!again && names && makes_value(e->cond->rhs)) {  /* `match made() { made => match made { .. } }` */
+        char *made = temporary(p, "made"); whole = node(p, EXPR_MATCH, e->span); whole->cond = e->cond->rhs;
+        add_arm(p, whole, (MatchArm){.pat = plain_pattern(p, made, e->cond->is_mut_ref, e->span), .body = e, .span = e->span});
+        e->cond->rhs = named(p, made, e->span); again = named(p, made, e->span);
+    }
     if (!again) return e;
     Expr *rest = node(p, EXPR_MATCH, e->span);
     rest->cond = again;
@@ -2113,7 +2123,8 @@ static Expr *lent_then_taken(Parser *p, Expr *e) {
     *any = (Pattern){.kind = PAT_WILDCARD, .span = e->span};
     MatchArm other = {.pat = any, .body = finish(p, rest), .span = e->span};
     APPEND(p, e->arms, e->arm_count, other);
-    return e;
+    if (whole != e) { finish(p, e); finish(p, whole); }
+    return whole;
 }
 static Expr *match_expr(Parser *p) {
     Expr *e = node(p, EXPR_MATCH, take(p)->span);

@@ -1145,7 +1145,10 @@ static bool window_on(Lower *l,Expr *of,int value) {
     TypeExpr *t=full_type(l,value);
     if (!t || t->kind!=TY_REF || t->is_mut || holds_json(l,t)) return false;
     bool through;
-    if (of->kind==EXPR_UNARY && of->op==TOK_AMP) return place_root(l,operand(of),&through)>=0;
+    if (of->kind==EXPR_UNARY && of->op==TOK_AMP) {
+        Expr *in=operand(of); bool made=in && (in->kind==EXPR_CALL || in->kind==EXPR_METHOD_CALL || in->kind==EXPR_STRUCT_LIT || in->kind==EXPR_TUPLE);
+        return (made && t->inner && t->inner->kind!=TY_REF) || place_root(l,in,&through)>=0;  /* a temporary is there until the statement ends */
+    }
     /* A parameter that is a `&` is a pointer. What a variable holds may be a copy that only reads like one. */
     int id=local_named(l,of);
     if (id<0) return false;
