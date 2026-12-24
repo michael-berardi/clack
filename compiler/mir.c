@@ -1207,7 +1207,7 @@ static bool list_lent(Lower *l,Expr *of,int value) {
     TypeExpr *t=full_type(l,value); bool through;
     if (!t || t->kind!=TY_REF || t->is_mut || (t->inner && t->inner->kind==TY_REF) || holds_json(l,t)) return false;
     Expr *from=listed(of); int root=from->kind==EXPR_IDENT?place_root(l,from,&through):-1;
-    if (from->kind!=EXPR_CALL && from->kind!=EXPR_METHOD_CALL && from->kind!=EXPR_TRY && (root<0 || l->f->locals[root].own_list)) return false;
+    if (from->kind!=EXPR_CALL && from->kind!=EXPR_METHOD_CALL && from->kind!=EXPR_TRY && (root<0 || l->f->locals[root].own_list || !is_ref(l,root))) return false;
     return of->claimed=true;
 }
 static bool window_on(Lower *l,Expr *of,int value) {
