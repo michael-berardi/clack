@@ -962,7 +962,7 @@ static char *first_field(Expr *e) {
 }
 static char *numbered(Lower *l,int i) { char *n=arena_alloc(l->a,12); snprintf(n,12,"%d",i); return n; }
 bool clack_mutates_receiver(const char *n) {
-    static const char *const methods[]={"push","push_str","pop","insert","set","remove","clear","append",
+    static const char *const methods[]={"push","push_str","write_fmt","pop","insert","set","remove","clear","append",
         "extend","sort","sort_unstable","swap_remove","reverse","truncate","resize","reserve","swap","get_mut","iter_mut","as_mut_slice",NULL};
     for (int i=0;methods[i];i++) if (eq(n,methods[i])) return true;
     return false;
@@ -2080,7 +2080,7 @@ static bool is_plain_ref(Lower *l,int id,TypeExpr *t) {
 typedef struct { int place,loans,held,index; bool receiver,written; } Given;  /* `held`: of the values inside it */
 /* `v.push(r)` and `store(&mut holder,r)`: whatever can be written to and has room for a reference may now hold r. */
 static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,int owner,int owner_loans) {
-    static const char *const stores[]={"push","push_str","insert","set","append","extend","resize",NULL};
+    static const char *const stores[]={"push","push_str","write_fmt","insert","set","append","extend","resize",NULL};
     Expr *e=call->expr_ref;
     Expr *target=e?e->callee?e->callee:e->lhs:NULL;
     bool library=library_method(bc->l,e,call->str_val);

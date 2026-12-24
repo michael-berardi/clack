@@ -1289,7 +1289,7 @@ static const Builtin *builtin(Text n) {
 static const struct { Text of,take; } library_takes[]={
     {"String","len:0 is_empty:0 as_str:0 as_bytes:0 bytes:0 parse_i64:0 parse_f64:0 to_string:0 clone:0 trim:0 to_lower:0 to_upper:0 "
         "to_lowercase:0 to_uppercase:0 lines:0 nfc:0 find:1 rfind:1 contains:1 starts_with:1 ends_with:1 eq:1 split:1 concat:1 push:1 "
-        "push_str:1 replace:2 slice:1-2 chars:0 clear:0"},
+        "push_str:1 write_fmt:1 replace:2 slice:1-2 chars:0 clear:0"},
     {"Vec","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 pop:0 first:0 last:0 get:1 push:1 join:1 insert:2 set:2 "
         "capacity:0 sort:0 sort_unstable:0 reverse:0 contains:1 truncate:1 reserve:1 remove:1 swap_remove:1 extend:1 append:1 swap:2 resize:2 slice:1-2"},
     {"Map","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 keys:0 get:1 contains:1 contains_key:1 has:1 remove:1 insert:2 "
@@ -2097,6 +2097,11 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
     }
     if (eq(n,"push_str") && format_onto(g,e,x)) return unit();
     if (eq(n,"clear")) return tmp(g,"()",fmt(g,"clack_str_clear(&%s)",s));
+    if (eq(n,"write_fmt")) {  /* what write! is: a text cannot fail to grow */
+        Value a=reading(g,e->args[0],NULL,false);
+        line(g,"clack_str_push_str(&%s, %s);",s,a.code);
+        return tmp(g,"Result<(),String>","{ .is_ok = true }");
+    }
     bool parts=e->packed && (eq(n,"lines") || eq(n,"split"));  /* whoever has the list keeps it whole */
     Text args=s,part_codes[2]={"0","0"};
     for (int i=0;i<e->arg_count;i++) {
