@@ -122,6 +122,10 @@ extern "C" {
     #[axiom] fn clack_std_sock_find(host: &str, port: i64, out: &mut Vec<i64>) -> i64;
     #[axiom] fn clack_std_sock_open(to: &[i64], what: i64, ms: i64) -> i64;
     #[axiom] fn clack_std_sock_path(at: &str, what: i64) -> i64;
+    #[axiom] fn clack_std_sock_task(h: i64, on: bool) -> i64;
+    #[axiom] fn clack_std_sock_wait(h: i64, write: bool) -> i64;
+    #[axiom] fn clack_std_sock_try(h: i64, b: &mut [u8], write: bool) -> i64;
+    #[axiom] fn clack_std_sock_who(h: i64, out: &mut Vec<i64>) -> i64;
     #[axiom] fn clack_std_sock_path_of(h: i64, peer: bool, e: &mut i64) -> String;
     #[axiom] fn clack_std_sock_accept(h: i64, from: &mut Vec<i64>) -> i64;
     #[axiom] fn clack_std_sock_pair(other: &mut i64) -> i64;
@@ -539,6 +543,7 @@ pub trait Write {
         Ok(())
     }
     fn write_str(&mut self, s: &str) -> Result<(), Error> { self.write_all(&s.as_bytes()) }
+    fn end__(&mut self) -> Result<(), Error> { self.flush() }
 }
 pub trait BufRead: Read {
     fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error>;
@@ -558,7 +563,7 @@ pub trait Seek {
 // What has a file of the system: `Source` can be read, `Sink` written.
 trait Handle { fn handle__(&self) -> i64; }
 trait Source: Handle {}
-trait Sink: Handle {}
+trait Sink: Handle { fn close__(&self) -> i64 { 0 } }
 impl<H: Source> Read for H {
     fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { std__count_of(clack_std_fd_read(self.handle__(), out)) }
     fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { std__count_of(clack_std_fd_read_all(self.handle__(), out, -1)) }
@@ -569,6 +574,7 @@ impl<H: Sink> Write for H {
     fn flush(&mut self) -> Result<(), Error> { Ok(()) }
     fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { std__done(clack_std_fd_write_all(self.handle__(), b)) }
     fn write_str(&mut self, s: &str) -> Result<(), Error> { std__done(clack_std_fd_write_text(self.handle__(), s)) }
+    fn end__(&mut self) -> Result<(), Error> { std__done(self.close__()) }
 }
 
 pub struct Stdin { h: i64 }
@@ -704,6 +710,8 @@ impl<B: BufRead> Iterator for Lines<B> {
         match std__text_from(b, &mut s) { Ok(_) => Some(Ok(s)), Err(e) => Some(Err(e)) }
     }
 }
+
+impl<B: BufRead> Lines<B> { pub fn next_line(&mut self) -> Result<Option<String>, Error> { match self.next() { Some(Ok(s)) => Ok(Some(s)), Some(Err(e)) => Err(e), None => Ok(None) } } }  // as tokio has it
 
 pub struct Split<B> { inner: B, end: u8 }
 
@@ -2047,6 +2055,179 @@ pub struct TaskGuard<T> { v: Vec<T>, m: i64 }
 impl<T> Drop for TaskGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_gate_give(self.m); } }
 impl<T: Display> Display for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
 impl<T: Debug> Debug for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("{:?}", self.v[0])) } }
+
+// What tokio::io and tokio::net have. A wait in them ends when the task is stopped or its time is up, as every other one in a task.
+//@mod std::io
+//@name std::io::AsyncRead Read
+//@name std::io::AsyncWrite Write
+//@name std::io::AsyncBufRead BufRead
+//@name std::io::AsyncSeek Seek
+//@name std::io::AsyncBufReadExt BufRead
+//@name std::io::AsyncSeekExt Seek
+fn std__number<R: Read>(from: &mut R, n: usize, big: bool) -> Result<u64, Error> {
+    let mut b: Vec<u8> = vec![0; n];
+    from.read_exact(&mut b)?;
+    let mut x: u64 = 0;
+    for i in 0..n { x = (x << 8) | (b[if big { i } else { n - 1 - i }] as u64); }
+    Ok(x)
+}
+pub trait AsyncReadExt: Read {
+    fn read_u8(&mut self) -> Result<u8, Error> { Ok(std__number(self, 1, true)? as u8) }
+    fn read_i8(&mut self) -> Result<i8, Error> { Ok(std__number(self, 1, true)? as i8) }
+    fn read_u16(&mut self) -> Result<u16, Error> { Ok(std__number(self, 2, true)? as u16) }
+    fn read_u16_le(&mut self) -> Result<u16, Error> { Ok(std__number(self, 2, false)? as u16) }
+    fn read_i16(&mut self) -> Result<i16, Error> { Ok(std__number(self, 2, true)? as i16) }
+    fn read_i16_le(&mut self) -> Result<i16, Error> { Ok(std__number(self, 2, false)? as i16) }
+    fn read_u32(&mut self) -> Result<u32, Error> { Ok(std__number(self, 4, true)? as u32) }
+    fn read_u32_le(&mut self) -> Result<u32, Error> { Ok(std__number(self, 4, false)? as u32) }
+    fn read_i32(&mut self) -> Result<i32, Error> { Ok(std__number(self, 4, true)? as i32) }
+    fn read_i32_le(&mut self) -> Result<i32, Error> { Ok(std__number(self, 4, false)? as i32) }
+    fn read_u64(&mut self) -> Result<u64, Error> { Ok(std__number(self, 8, true)? as u64) }
+    fn read_u64_le(&mut self) -> Result<u64, Error> { Ok(std__number(self, 8, false)? as u64) }
+    fn read_i64(&mut self) -> Result<i64, Error> { Ok(std__number(self, 8, true)? as i64) }
+    fn read_i64_le(&mut self) -> Result<i64, Error> { Ok(std__number(self, 8, false)? as i64) }
+}
+impl<R: Read> AsyncReadExt for R {}
+pub trait AsyncWriteExt: Write {
+    fn write_u8(&mut self, x: u8) -> Result<(), Error> { self.write_all(&vec![x]) }
+    fn write_i8(&mut self, x: i8) -> Result<(), Error> { self.write_all(&vec![x as u8]) }
+    fn write_u16(&mut self, x: u16) -> Result<(), Error> { self.write_all(&x.to_be_bytes()) }
+    fn write_u16_le(&mut self, x: u16) -> Result<(), Error> { self.write_all(&x.to_le_bytes()) }
+    fn write_i16(&mut self, x: i16) -> Result<(), Error> { self.write_all(&x.to_be_bytes()) }
+    fn write_i16_le(&mut self, x: i16) -> Result<(), Error> { self.write_all(&x.to_le_bytes()) }
+    fn write_u32(&mut self, x: u32) -> Result<(), Error> { self.write_all(&x.to_be_bytes()) }
+    fn write_u32_le(&mut self, x: u32) -> Result<(), Error> { self.write_all(&x.to_le_bytes()) }
+    fn write_i32(&mut self, x: i32) -> Result<(), Error> { self.write_all(&x.to_be_bytes()) }
+    fn write_i32_le(&mut self, x: i32) -> Result<(), Error> { self.write_all(&x.to_le_bytes()) }
+    fn write_u64(&mut self, x: u64) -> Result<(), Error> { self.write_all(&x.to_be_bytes()) }
+    fn write_u64_le(&mut self, x: u64) -> Result<(), Error> { self.write_all(&x.to_le_bytes()) }
+    fn write_i64(&mut self, x: i64) -> Result<(), Error> { self.write_all(&x.to_be_bytes()) }
+    fn write_i64_le(&mut self, x: i64) -> Result<(), Error> { self.write_all(&x.to_le_bytes()) }
+    fn shutdown(&mut self) -> Result<(), Error> { self.end__() }
+}
+impl<W: Write> AsyncWriteExt for W {}
+
+//@mod std::task::net
+//@name std::task::net::ToSocketAddrs ToSocketAddrs
+pub fn task_net__lookup_host<A: ToSocketAddrs>(host: A) -> Result<SocketAddrs, Error> { host.to_socket_addrs() }
+
+// Either end of a socket. The one that writes ends that way when it is dropped, if it is from `into_split`.
+pub struct ReadHalf { h: i64 }
+//@name std::task::net::tcp::ReadHalf ReadHalf
+//@name std::task::net::tcp::OwnedReadHalf ReadHalf
+//@name std::task::net::unix::ReadHalf ReadHalf
+//@name std::task::net::unix::OwnedReadHalf ReadHalf
+impl Handle for ReadHalf { fn handle__(&self) -> i64 { self.h } }
+impl Source for ReadHalf {}
+impl Drop for ReadHalf { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
+pub struct WriteHalf { h: i64, ends: bool }
+//@name std::task::net::tcp::WriteHalf WriteHalf
+//@name std::task::net::tcp::OwnedWriteHalf WriteHalf
+//@name std::task::net::unix::WriteHalf WriteHalf
+//@name std::task::net::unix::OwnedWriteHalf WriteHalf
+impl Handle for WriteHalf { fn handle__(&self) -> i64 { self.h } }
+impl Sink for WriteHalf { fn close__(&self) -> i64 { clack_std_sock_set(self.h, 4, 1) } }
+impl WriteHalf { pub fn forget(self) { let mut me = self; me.ends = false; } }
+impl Drop for WriteHalf { fn drop(&mut self) { if self.ends { clack_std_sock_set(self.h, 4, 1); } clack_std_fd_drop(self.h); } }
+
+//@name std::task::net::TcpStream TaskTcpStream
+//@name std::task::net::TcpListener TaskTcpListener
+//@name std::task::net::UnixStream TaskUnixStream
+//@name std::task::net::UnixListener TaskUnixListener
+//@name std::task::net::unix::SocketAddr UnixAddr
+pub struct TaskTcpStream { h: i64 }
+
+impl Handle for TaskTcpStream { fn handle__(&self) -> i64 { self.h } }
+impl Source for TaskTcpStream {}
+impl Sink for TaskTcpStream { fn close__(&self) -> i64 { clack_std_sock_set(self.h, 4, 1) } }
+impl TaskTcpStream {
+    pub fn connect<A: ToSocketAddrs>(to: A) -> Result<TaskTcpStream, Error> { Ok(TaskTcpStream { h: clack_std_sock_task(std__net_open(to, 0)?, true) }) }
+    pub fn local_addr(&self) -> Result<SocketAddr, Error> { std__net_name(self.h, false) }
+    pub fn peer_addr(&self) -> Result<SocketAddr, Error> { std__net_name(self.h, true) }
+    pub fn split(&mut self) -> (ReadHalf, WriteHalf) { (ReadHalf { h: clack_std_fd_keep(self.h) }, WriteHalf { h: clack_std_fd_keep(self.h), ends: false }) }
+    pub fn into_split(self) -> (ReadHalf, WriteHalf) { (ReadHalf { h: clack_std_fd_keep(self.h) }, WriteHalf { h: clack_std_fd_keep(self.h), ends: true }) }
+    pub fn readable(&self) -> Result<(), Error> { std__done(clack_std_sock_wait(self.h, false)) }
+    pub fn writable(&self) -> Result<(), Error> { std__done(clack_std_sock_wait(self.h, true)) }
+    pub fn try_read(&self, out: &mut [u8]) -> Result<usize, Error> { std__count_of(clack_std_sock_try(self.h, out, false)) }
+    pub fn try_write(&self, b: &[u8]) -> Result<usize, Error> { let mut all = b.to_vec(); std__count_of(clack_std_sock_try(self.h, &mut all, true)) }
+    pub fn set_nodelay(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 3, if on { 1 } else { 0 })) }
+    pub fn from_std(s: TcpStream) -> Result<TaskTcpStream, Error> { Ok(TaskTcpStream { h: clack_std_sock_task(clack_std_fd_keep(s.h), true) }) }
+    pub fn into_std(self) -> Result<TcpStream, Error> { Ok(TcpStream { h: clack_std_sock_task(clack_std_fd_keep(self.h), false) }) }
+}
+impl Drop for TaskTcpStream { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
+
+pub struct TaskTcpListener { h: i64 }
+
+impl Handle for TaskTcpListener { fn handle__(&self) -> i64 { self.h } }
+impl TaskTcpListener {
+    pub fn bind<A: ToSocketAddrs>(at: A) -> Result<TaskTcpListener, Error> { Ok(TaskTcpListener { h: clack_std_sock_task(std__net_open(at, 1)?, true) }) }
+    pub fn local_addr(&self) -> Result<SocketAddr, Error> { std__net_name(self.h, false) }
+    pub fn accept(&self) -> Result<(TaskTcpStream, SocketAddr), Error> {
+        let mut from: Vec<i64> = Vec::new();
+        let h = clack_std_sock_accept(self.h, &mut from);
+        if h < 0 { Err(std__failed(h)) } else { Ok((TaskTcpStream { h: clack_std_sock_task(h, true) }, std__net_at(&from, 0))) }
+    }
+    pub fn from_std(s: TcpListener) -> Result<TaskTcpListener, Error> { Ok(TaskTcpListener { h: clack_std_sock_task(clack_std_fd_keep(s.h), true) }) }
+    pub fn into_std(self) -> Result<TcpListener, Error> { Ok(TcpListener { h: clack_std_sock_task(clack_std_fd_keep(self.h), false) }) }
+}
+impl Drop for TaskTcpListener { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
+
+pub struct TaskUnixStream { h: i64 }
+
+impl Handle for TaskUnixStream { fn handle__(&self) -> i64 { self.h } }
+impl Source for TaskUnixStream {}
+impl Sink for TaskUnixStream { fn close__(&self) -> i64 { clack_std_sock_set(self.h, 4, 1) } }
+impl TaskUnixStream {
+    pub fn connect<P: AsRef<Path>>(at: P) -> Result<TaskUnixStream, Error> {
+        let h = clack_std_sock_path(at.text__(), 0);
+        if h < 0 { Err(std__failed(h)) } else { Ok(TaskUnixStream { h: clack_std_sock_task(h, true) }) }
+    }
+    pub fn pair() -> Result<(TaskUnixStream, TaskUnixStream), Error> {
+        let mut b = 0;
+        let a = clack_std_sock_pair(&mut b);
+        if a < 0 { Err(std__failed(a)) } else { Ok((TaskUnixStream { h: clack_std_sock_task(a, true) }, TaskUnixStream { h: clack_std_sock_task(b, true) })) }
+    }
+    pub fn local_addr(&self) -> Result<UnixAddr, Error> { std__unix_name(self.h, false) }
+    pub fn peer_addr(&self) -> Result<UnixAddr, Error> { std__unix_name(self.h, true) }
+    pub fn split(&mut self) -> (ReadHalf, WriteHalf) { (ReadHalf { h: clack_std_fd_keep(self.h) }, WriteHalf { h: clack_std_fd_keep(self.h), ends: false }) }
+    pub fn into_split(self) -> (ReadHalf, WriteHalf) { (ReadHalf { h: clack_std_fd_keep(self.h) }, WriteHalf { h: clack_std_fd_keep(self.h), ends: true }) }
+    pub fn readable(&self) -> Result<(), Error> { std__done(clack_std_sock_wait(self.h, false)) }
+    pub fn writable(&self) -> Result<(), Error> { std__done(clack_std_sock_wait(self.h, true)) }
+    pub fn try_read(&self, out: &mut [u8]) -> Result<usize, Error> { std__count_of(clack_std_sock_try(self.h, out, false)) }
+    pub fn try_write(&self, b: &[u8]) -> Result<usize, Error> { let mut all = b.to_vec(); std__count_of(clack_std_sock_try(self.h, &mut all, true)) }
+    pub fn peer_cred(&self) -> Result<UCred, Error> { let mut v: Vec<i64> = Vec::new(); let r = clack_std_sock_who(self.h, &mut v); if r < 0 { Err(std__failed(r)) } else { Ok(UCred { uid: v[0] as u32, gid: v[1] as u32, pid: v[2] as i32 }) } }
+    pub fn from_std(s: UnixStream) -> Result<TaskUnixStream, Error> { Ok(TaskUnixStream { h: clack_std_sock_task(clack_std_fd_keep(s.h), true) }) }
+    pub fn into_std(self) -> Result<UnixStream, Error> { Ok(UnixStream { h: clack_std_sock_task(clack_std_fd_keep(self.h), false) }) }
+}
+impl Drop for TaskUnixStream { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
+
+pub struct TaskUnixListener { h: i64 }
+
+impl Handle for TaskUnixListener { fn handle__(&self) -> i64 { self.h } }
+impl TaskUnixListener {
+    pub fn bind<P: AsRef<Path>>(at: P) -> Result<TaskUnixListener, Error> {
+        let h = clack_std_sock_path(at.text__(), 1);
+        if h < 0 { Err(std__failed(h)) } else { Ok(TaskUnixListener { h: clack_std_sock_task(h, true) }) }
+    }
+    pub fn local_addr(&self) -> Result<UnixAddr, Error> { std__unix_name(self.h, false) }
+    pub fn accept(&self) -> Result<(TaskUnixStream, UnixAddr), Error> {
+        let mut from: Vec<i64> = Vec::new();
+        let h = clack_std_sock_accept(self.h, &mut from);
+        if h < 0 { Err(std__failed(h)) } else { Ok((TaskUnixStream { h: clack_std_sock_task(h, true) }, std__unix_name(h, true)?)) }
+    }
+    pub fn from_std(s: UnixListener) -> Result<TaskUnixListener, Error> { Ok(TaskUnixListener { h: clack_std_sock_task(clack_std_fd_keep(s.h), true) }) }
+    pub fn into_std(self) -> Result<UnixListener, Error> { Ok(UnixListener { h: clack_std_sock_task(clack_std_fd_keep(self.h), false) }) }
+}
+impl Drop for TaskUnixListener { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UCred { uid: u32, gid: u32, pid: i32 }
+//@name std::task::net::unix::UCred UCred
+impl UCred {
+    pub fn uid(&self) -> u32 { self.uid }
+    pub fn gid(&self) -> u32 { self.gid }
+    pub fn pid(&self) -> Option<i32> { if self.pid < 0 { None } else { Some(self.pid) } }
+}
 
 //@mod std::sync
 struct Channel<T> { q: Mutex<Queue<T>>, filled: Condvar, emptied: Condvar }

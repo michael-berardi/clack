@@ -2753,7 +2753,7 @@ static int task_name(Arena *arena, const TokenList *in, int i, TokenList *out) {
     }
     if (token_is(in, i, "sync") || token_is(in, i, "task") || (token_is(in, i, "time") && more)) put_word(arena, out, at, TOK_IDENT, "task");
     else if (token_is(in, i, "time")) { put_word(arena, out, at, TOK_IDENT, "task"); put_word(arena, out, at, TOK_AS, "as"); put_word(arena, out, at, TOK_IDENT, "time"); }
-    else if (token_is(in, i, "process") || token_is(in, i, "fs") || token_is(in, i, "io") || token_is(in, i, "net")) APPENDTO(arena, out->items, out->count, *at);
+    else if (token_is(in, i, "process") || token_is(in, i, "fs") || token_is(in, i, "io")) APPENDTO(arena, out->items, out->count, *at);
     else { put_word(arena, out, at, TOK_IDENT, "task"); put_word(arena, out, at, TOK_COLONCOLON, "::"); APPENDTO(arena, out->items, out->count, *at); }
     return i + 1;
 }
