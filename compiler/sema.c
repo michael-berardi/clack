@@ -2763,12 +2763,34 @@ static Item *type_named(Sema *s,const char *n) {
 static bool renames(Item *u) { return u->use_path && !eq(u->name,last(u->use_path)) && !eq(last(u->use_path),"*") && strncmp(u->use_path,"std::",5); }
 static bool library_type(const char *n);
 /* `type Result<T> = ..`, as a program or a package may have for itself: what is not in reach of it means the library's. */
+/* A type of the program with the name of what `cmp` gives, or a trait with that of one of the library: it gets a name of its own, as the
+ * later stages know those of the library by theirs. */
+static bool like_library(Sema *s,const Item *it) {
+    if (!it->span.end || it->span.file_id==s->library_file || (s->traits_file>0 && it->span.file_id==s->traits_file) || it->kind==ITEM_TYPE_ALIAS) return false;
+    const char *n=it->source_name?it->source_name:it->name; if (it->kind!=ITEM_TRAIT) return eq(n,"Ordering");
+    for (int i=0;i<s->p->trait_count;i++) { Item *t=s->p->all_traits[i]; if (t!=it && (t->span.file_id==s->library_file || (s->traits_file>0 && t->span.file_id==s->traits_file)) && eq(t->name,n)) return true; }
+    return false;
+}
 static bool hides_library(const Item *it) { return it->kind==ITEM_TYPE_ALIAS && library_type(it->source_name); }
+/* Whether a name that both the library and the program have is that of the library here: nothing in this module brings in the other. */
+static bool means_library(Sema *s,const char *here,const char *path,Span at) {
+    if (std_root(path) || at.file_id==s->library_file || (s->traits_file>0 && at.file_id==s->traits_file)) return true;
+    size_t n=strcspn(path,":"); char *first=arena_strndup(s->a,path,n); bool other=false;
+    if (!path[n]) for (int i=0;i<s->type_count;i++) if (eq(s->types[i]->source_name,path) && same_module(s->types[i]->module,here)) return false;
+    int count; Item **uses=uses_in(s,here,-1,&count);
+    for (int i=0;i<count;i++) {
+        bool std=std_root(uses[i]->use_path);
+        if (eq(uses[i]->name,first)) return std;
+        other|=!std && eq(uses[i]->name,"*");
+    }
+    return !path[n] && !other;
+}
 static Item *type_seen(Sema *s,const char *here,const char *path,Span at,int steps) {
-    const char *n=last(path); Item *own=NULL; int fits=0,owned=0,mine=package_of(s,here); bool hides=false;
-    for (int i=0;i<s->type_count;i++) if (eq(s->types[i]->source_name,n)) { fits++; hides|=hides_library(s->types[i]); if (s->types[i]->package==mine) { own=s->types[i]; owned++; } }
+    const char *n=last(path); Item *own=NULL; int fits=0,owned=0,mine=package_of(s,here); bool hides=false,like=false;
+    for (int i=0;i<s->type_count;i++) if (eq(s->types[i]->source_name,n)) { fits++; hides|=hides_library(s->types[i]); like|=like_library(s,s->types[i]); if (s->types[i]->package==mine) { own=s->types[i]; owned++; } }
     bool plain=!strstr(path,"::");
     if (hides) own=NULL;  /* only where it is defined, or a `use` brings it in */
+    if (like && means_library(s,here,path,at)) return NULL;
     for (int i=0;!fits && plain && i<s->p->use_count;i++) {  /* `use a::T as U;` */
         Item *u=s->p->all_uses[i];
         if (eq(u->name,n) && same_module(u->module,here) && renames(u)) return type_seen(s,here,u->use_path,at,steps);
@@ -2870,6 +2892,8 @@ static void types_of_packages(Sema *s) {
     int own_types=p->struct_count+p->enum_count;
 #define OWN_TYPE(i) ((i)<p->struct_count?p->all_structs[i]:p->all_enums[(i)-p->struct_count])
     for (int i=0;i<own_types && !some;i++) for (int j=0;j<i && !some;j++) some=twins(OWN_TYPE(i),OWN_TYPE(j));
+    for (int i=0;i<own_types && !some;i++) some=like_library(s,OWN_TYPE(i));
+    for (int i=0;i<p->trait_count && !some;i++) some=like_library(s,p->all_traits[i]);
     for (Item *a=s->aliases;a && !some;a=a->next_alias) for (int i=0;i<own_types && !some;i++) some=OWN_TYPE(i)->span.file_id!=s->library_file && eq(a->source_name,OWN_TYPE(i)->source_name);
 #undef OWN_TYPE
     for (int i=0;i<p->trait_count && !some;i++) for (int j=0;j<i && !some;j++) some=twins(p->all_traits[i],p->all_traits[j]);
@@ -2878,7 +2902,7 @@ static void types_of_packages(Sema *s) {
     for (Item *a=s->aliases;a;a=a->next_alias) cap++;
     s->types=arena_alloc(s->a,sizeof(Item *)*(size_t)(cap+1));
     for (int i=0;i<p->struct_count;i++) if (!renamed_std(s,p->all_structs[i])) s->types[s->type_count++]=p->all_structs[i];
-    for (int i=0;i<p->enum_count;i++) if (!renamed_std(s,p->all_enums[i])) s->types[s->type_count++]=p->all_enums[i];
+    for (int i=0;i<p->enum_count;i++) if (!renamed_std(s,p->all_enums[i]) && p->all_enums[i]->span.end) s->types[s->type_count++]=p->all_enums[i];  /* and not the Ordering that ordering() made */
     for (Item *a=s->aliases;a;a=a->next_alias) s->types[s->type_count++]=a;
     for (int i=0;i<p->trait_count;i++) if (p->all_traits[i]->span.file_id!=s->library_file) s->types[s->type_count++]=p->all_traits[i];
     for (int i=0;i<s->type_count;i++) for (int j=0;j<s->type_count;j++) {
@@ -2894,6 +2918,8 @@ static void types_of_packages(Sema *s) {
     for (int i=0;i<s->type_count;i++) {  /* and two of one package, in modules of their own */
         Item *it=s->types[i]; bool twice=false;
         for (int j=0;j<s->type_count && !twice;j++) twice=twins(it,s->types[j]) && s->types[j]->kind!=ITEM_TYPE_ALIAS;
+        if (it->span.file_id==s->library_file && eq(it->name,"Ordering")) continue;  /* this one keeps its name, the other gets one */
+        twice|=like_library(s,it);
         if (twice && it->kind!=ITEM_TYPE_ALIAS) { size_t size=strlen(it->name)+16; char *n=arena_alloc(s->a,size); snprintf(n,size,"%s__in%d",it->name,++nth); it->name=n; }
     }
     for (Item *a=s->aliases;a;a=a->next_alias) {
@@ -3119,7 +3145,7 @@ static void ordering(Sema *s) {
     for (int i=0;i<s->ss->count && !needed;i++) for (int j=0;i!=s->library_file && words[j] && s->ss->files[i].data;j++) needed|=strstr(s->ss->files[i].data,words[j])!=NULL;
     if (!needed) return;
     for (int i=0;i<p->struct_count+p->enum_count;i++) {
-        Item *is=i<p->struct_count?p->all_structs[i]:p->all_enums[i-p->struct_count]; if (!eq(is->name,"Ordering")) continue;
+        Item *is=i<p->struct_count?p->all_structs[i]:p->all_enums[i-p->struct_count]; if (!eq(is->name,"Ordering") || (is->span.end && is->span.file_id!=s->library_file)) continue;
         if (is->span.file_id==s->library_file) is->wanted=true;  /* what closures.c writes out may be all that names it */
         return;
     }
@@ -3384,6 +3410,7 @@ static void traits_of_language(Sema *s,bool methods) {
     for (int i=0;i<m->item_count;i++) {
         Item *it=m->items[i];
         if ((it->kind!=ITEM_STRUCT && it->kind!=ITEM_ENUM) || (!FIND(struct,it->name) && !FIND(enum,it->name) && !alias_named(s,it->name))) continue;
+        if (eq(it->name,"Ordering")) continue;  /* the compiler itself means this one by the name: that of the program gets another, see like_library */
         char *was=it->name,*n=wrap(s,"",was,"__std"); it->name=n;
         for (int j=0;j<m->type_count;j++) if (eq(m->types[j]->name,was)) m->types[j]->name=n;
         for (int j=0;j<m->path_count;j++) { Expr *e=m->paths[j]; if (e->path_len) { if (eq(e->path_segs[0],was)) e->path_segs[0]=n; } else if (eq(e->str_val,was)) e->str_val=n; }
