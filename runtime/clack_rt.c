@@ -552,11 +552,9 @@ bool clack_str_parse_f64(ClackString s, double *out) {
 
 /* Shortest round-trip decimal, using ECMAScript's fixed/exponential cutoffs.
  * Search increasing significant precision, then place the point ourselves. */
-static size_t decimal_f64(char out[64], double v) {
-    if (v == 0) { out[0] = '0'; return 1; }
-    size_t len = 0;
-    if (v < 0) { out[len++] = '-'; v = -v; }
-    char buf[64], digits[24];
+/* The fewest digits that read back as v > 0; the first stands before the point, times ten to the power *power. */
+static int decimal_digits(double v, char digits[24], int *power) {
+    char buf[64];
     int n = 0, exp = 0;
     for (int precision = 0; precision <= 16; ++precision) {
         int written = snprintf(buf, sizeof buf, "%.*e", precision, v);
@@ -566,7 +564,7 @@ static size_t decimal_f64(char out[64], double v) {
         exp = (int)strtol(e + 1, NULL, 10);
         n = 0;
         for (const char *p = buf; p < e; ++p) if (digit(*p)) {
-            REQUIRE(n < (int)sizeof digits, "invalid decimal point");
+            REQUIRE(n < 24, "invalid decimal point");
             digits[n++] = *p;
         }
         if (strtod(buf, NULL) == v) break;
@@ -577,7 +575,7 @@ static size_t decimal_f64(char out[64], double v) {
             for (int i = 0; i < n; ++i) mantissa = mantissa * 10 + (unsigned)(digits[i] - '0');
             snprintf(buf, sizeof buf, "%" PRIu64 "e%d", mantissa + 1, exp - n + 1);
             if (strtod(buf, NULL) == v) {
-                int count = snprintf(digits, sizeof digits, "%" PRIu64, mantissa + 1);
+                int count = snprintf(digits, 24, "%" PRIu64, mantissa + 1);
                 exp += count - n;
                 n = count;
                 break;
@@ -585,6 +583,15 @@ static size_t decimal_f64(char out[64], double v) {
         }
     }
     while (n > 1 && digits[n - 1] == '0') --n;
+    *power = exp;
+    return n;
+}
+static size_t decimal_f64(char out[64], double v) {
+    if (v == 0) { out[0] = '0'; return 1; }
+    size_t len = 0;
+    if (v < 0) { out[len++] = '-'; v = -v; }
+    char digits[24];
+    int exp, n = decimal_digits(v, digits, &exp);
     bool scientific = exp < -6 || exp >= 21;
     int point = scientific ? 1 : exp + 1;
     if (point <= 0) out[len++] = '0';
@@ -1370,7 +1377,7 @@ static void map_rebuild(ClackMap *m, size_t room) {
 }
 
 ClackMap clack_map_new(size_t val_size) {
-    ClackMap m = {NULL, 0, 0, val_size, NULL, 0, 0};
+    ClackMap m = {NULL, 0, 0, val_size, NULL, 0, 0, false};
     return m;
 }
 
@@ -1393,6 +1400,22 @@ static size_t map_index(const ClackMap *m, ClackString key) {
     return at ? (size_t)(at & MAP_LOW) - 1 : MAP_NONE;
 }
 
+static int map_entry_order(const void *a, const void *b) {
+    return clack_str_cmp(((const ClackMapEntry *)a)->key, ((const ClackMapEntry *)b)->key);
+}
+/* The last entry of a map that keeps its keys in order goes to its place. */
+static void map_put_in_order(ClackMap *m, size_t last) {
+    size_t used = 0, at = 0;
+    ClackMapEntry added = m->entries[last];
+    for (size_t i = 0; i < last; ++i) if (m->entries[i].key.data) {
+        if (clack_str_cmp(m->entries[i].key, added.key) < 0) at = used + 1;
+        m->entries[used++] = m->entries[i];
+    }
+    memmove(m->entries + at + 1, m->entries + at, (used - at) * sizeof *m->entries);
+    m->entries[at] = added;
+    m->used = used + 1;
+    if (m->index) map_rebuild(m, m->index_cap / 2);
+}
 void clack_map_set_raw(ClackMap *m, ClackString key, const void *val) {
     uint64_t hash = 0;
     size_t slot = 0, i = MAP_NONE;
@@ -1420,6 +1443,7 @@ void clack_map_set_raw(ClackMap *m, ClackString key, const void *val) {
     size_t entry = m->used++;
     m->entries[entry] = (ClackMapEntry){{block + head, key.len, 0}, block};
     ++m->len;
+    if (m->sorted && entry) { map_put_in_order(m, entry); return; }
     if (!m->index) return;
     if (slot == MAP_NONE) map_index_add(m, hash, entry);
     else m->index[slot] = (hash & ~MAP_LOW) | (uint64_t)(entry + 1);
@@ -2317,6 +2341,651 @@ static ClackString json_output(const ClackJson *v, JsonStyle style) {
 ClackString clack_json_stringify(const ClackJson *v) { return json_output(v, JSON_COMPACT); }
 ClackString clack_json_stringify_pretty(const ClackJson *v) { return json_output(v, JSON_PRETTY); }
 ClackString clack_json_stringify_canonical(const ClackJson *v) { return json_output(v, JSON_CANONICAL); }
+
+
+/* ---- Typed JSON: what the code made for `#[derive(Serialize, Deserialize)]` calls ----
+ * One value after the other, straight from and to the types of the program. Numbers, layout, messages and positions are those of
+ * serde_json, so that a program that moves from Rust writes the same bytes and says the same things. */
+#define JSON_DEPTH 128
+void clack_jw_open(ClackJsonOut *o, char c) {
+    clack_jw_raw(o, &c, 1);
+    ++o->depth;
+    o->fresh = true;
+}
+static void jw_line(ClackJsonOut *o) {
+    clack_jw_raw(o, "\n", 1);
+    for (unsigned i = 0; i < o->depth; ++i) clack_jw_raw(o, "  ", 2);
+}
+void clack_jw_raw(ClackJsonOut *o, const char *s, size_t n) {
+    if (n > o->cap - o->len || !o->data) {
+        size_t cap = size_add(size_add(o->len, n), 1), twice = o->cap < 64 ? 128 : size_mul(o->cap, 2);
+        if (cap < twice) cap = twice;
+        o->data = o->data ? clack_realloc(o->data, size_add(cap, 1)) : clack_alloc(size_add(cap, 1));
+        o->cap = cap;
+    }
+    if (n) memcpy(o->data + o->len, s, n);
+    o->len += n;
+}
+void clack_jw_item(ClackJsonOut *o) {
+    if (!o->fresh) clack_jw_raw(o, ",", 1);
+    if (o->pretty) jw_line(o);
+    o->fresh = false;
+}
+void clack_jw_key(ClackJsonOut *o, ClackString key) {
+    clack_jw_item(o);
+    clack_jw_str(o, key);
+    clack_jw_raw(o, ": ", o->pretty ? 2 : 1);
+}
+void clack_jw_close(ClackJsonOut *o, char c) {
+    --o->depth;
+    if (o->pretty && !o->fresh) jw_line(o);
+    clack_jw_raw(o, &c, 1);
+    o->fresh = false;
+}
+void clack_jw_str(ClackJsonOut *o, ClackString s) {
+    clack_jw_raw(o, "\"", 1);
+    size_t start = 0;
+    for (size_t i = 0; i < s.len; ++i) {
+        unsigned char c = (unsigned char)s.data[i];
+        if (c >= 32 && c != '"' && c != '\\') continue;
+        clack_jw_raw(o, s.data + start, i - start);
+        start = i + 1;
+        char esc[6] = {'\\', 0, '0', '0', 0, 0};
+        size_t n = 2;
+        switch (c) {
+        case '"': case '\\': esc[1] = (char)c; break;
+        case '\b': esc[1] = 'b'; break;
+        case '\f': esc[1] = 'f'; break;
+        case '\n': esc[1] = 'n'; break;
+        case '\r': esc[1] = 'r'; break;
+        case '\t': esc[1] = 't'; break;
+        default: esc[1] = 'u'; memcpy(esc + 4, HEX2 + 2 * c, 2); n = 6;
+        }
+        clack_jw_raw(o, esc, n);
+    }
+    clack_jw_raw(o, s.data + start, s.len - start);
+    clack_jw_raw(o, "\"", 1);
+}
+void clack_jw_char(ClackJsonOut *o, uint32_t c) {
+    char buf[8];
+    clack_jw_str(o, (ClackString){buf, utf8_write(buf, c), 0});
+}
+void clack_jw_i64(ClackJsonOut *o, int64_t v) {
+    char buf[24], *end = buf + sizeof buf, *p = decimal_i64(end, v);
+    clack_jw_raw(o, p, (size_t)(end - p));
+}
+void clack_jw_u64(ClackJsonOut *o, uint64_t v) {
+    char buf[24], *end = buf + sizeof buf, *p = decimal_u64(end, v);
+    clack_jw_raw(o, p, (size_t)(end - p));
+}
+/* `n` digits, the first of them times ten to the power `exp`, as serde_json lays a float out: 1.0, 0.00001, 1e-6, 1.5e+16. */
+static void jw_digits(ClackJsonOut *o, bool minus, const char *digits, int n, int exp, int least, int widest) {
+    char buf[64];
+    size_t len = 0;
+    if (minus) buf[len++] = '-';
+    if (exp >= least && exp < widest) {
+        if (exp < 0) { buf[len++] = '0'; buf[len++] = '.'; for (int i = -1; i > exp; --i) buf[len++] = '0'; }
+        for (int i = 0; i < n || i <= exp; ++i) {
+            buf[len++] = i < n ? digits[i] : '0';
+            if (exp >= 0 && i == exp) { buf[len++] = '.'; if (i + 1 >= n) buf[len++] = '0'; }
+        }
+    } else {
+        buf[len++] = digits[0];
+        if (n > 1) { buf[len++] = '.'; memcpy(buf + len, digits + 1, (size_t)n - 1); len += (size_t)n - 1; }
+        len += (size_t)snprintf(buf + len, sizeof buf - len, "e%+d", exp);
+    }
+    clack_jw_raw(o, buf, len);
+}
+void clack_jw_f64(ClackJsonOut *o, double v) {
+    char digits[24];
+    int exp = 0, n = 1;
+    if (!isfinite(v)) { clack_jw_raw(o, "null", 4); return; }
+    if (v == 0) digits[0] = '0'; else n = decimal_digits(fabs(v), digits, &exp);
+    jw_digits(o, signbit(v) != 0, digits, n, exp, -5, 16);
+}
+void clack_jw_f32(ClackJsonOut *o, float v) {
+    if (!isfinite(v) || v == 0 || o->wide) { clack_jw_f64(o, v); return; }
+    char buf[32], digits[24];
+    int n = 0;
+    for (int precision = 0; precision <= 8; ++precision) {
+        snprintf(buf, sizeof buf, "%.*e", precision, (double)fabsf(v));
+        if (strtof(buf, NULL) == fabsf(v)) break;
+    }
+    const char *e = strchr(buf, 'e');
+    for (const char *p = buf; p < e; ++p) if (digit(*p)) digits[n++] = *p;
+    while (n > 1 && digits[n - 1] == '0') --n;
+    jw_digits(o, v < 0, digits, n, (int)strtol(e + 1, NULL, 10), -6, 13);
+}
+ClackString clack_jw_done(ClackJsonOut *o) {
+    if (!o->data) return clack_str_new();
+    o->data[o->len] = 0;
+    return (ClackString){o->data, o->len, o->cap};
+}
+static int jw_entry_order(const void *a, const void *b) {
+    return clack_str_cmp((*(ClackMapEntry *const *)a)->key, (*(ClackMapEntry *const *)b)->key);
+}
+/* The entries of a map by their keys: what is written must not depend on the order in which they came. NULL when there are none. */
+ClackMapEntry **clack_jw_sorted(const ClackMap *m) {
+    if (!m->len) return NULL;
+    ClackMapEntry **list = clack_alloc(size_mul(m->len, sizeof *list));
+    size_t n = 0;
+    bool sorted = true;
+    for (size_t i = 0; i < m->used; ++i) if (m->entries[i].key.data) {
+        if (n && sorted) sorted = clack_str_cmp(list[n - 1]->key, m->entries[i].key) < 0;
+        list[n++] = m->entries + i;
+    }
+    if (!sorted) qsort(list, n, sizeof *list, jw_entry_order);
+    return list;
+}
+/* A map whose keys stay in order, as those of a serde_json object do: new ones go to their place. */
+void clack_map_sort(ClackMap *m) {
+    m->sorted = true;
+    bool sorted = true;
+    size_t n = 0;
+    for (size_t i = 0; i < m->used; ++i) if (m->entries[i].key.data) {
+        if (n && sorted) sorted = clack_str_cmp(m->entries[n - 1].key, m->entries[i].key) < 0;
+        m->entries[n++] = m->entries[i];
+    }
+    if (n == m->used && sorted) return;
+    if (!sorted) qsort(m->entries, n, sizeof *m->entries, map_entry_order);
+    m->used = n;
+    if (m->index) map_rebuild(m, m->index_cap / 2);
+}
+
+/* The next name on a way like `/a/b~1c/0`, which starts with a slash; as a place in a list too, or a number no list has. */
+ClackString clack_json_step(ClackString *path, size_t *at) {
+    size_t end = 1, len = 0;
+    while (end < path->len && path->data[end] != '/') ++end;
+    ClackString key = {clack_alloc(end), 0, end - 1};
+    *at = 0;
+    for (size_t i = 1; i < end; ++i) {
+        char c = path->data[i];
+        if (c == '~' && i + 1 < end && (path->data[i + 1] == '0' || path->data[i + 1] == '1')) c = path->data[++i] == '1' ? '/' : '~';
+        key.data[len++] = c;
+        *at = digit(c) && len < 16 ? *at * 10 + (size_t)(c - '0') : SIZE_MAX / 16;
+    }
+    for (size_t i = 0; i < len; ++i) if (!digit(key.data[i])) *at = SIZE_MAX;
+    if (!len || len > 15 || (len > 1 && key.data[0] == '0')) *at = SIZE_MAX;
+    key.data[len] = 0;
+    key.len = len;
+    path->data += end;
+    path->len -= end;
+    return key;
+}
+
+/* ---- reading ---- */
+static inline char jr_at(const ClackJsonIn *in) { return in->pos < in->n ? in->s[in->pos] : 0; }
+static inline char jr_peek(ClackJsonIn *in) {
+    while (in->pos < in->n) {
+        char c = in->s[in->pos];
+        if (c != ' ' && c != '\n' && c != '\t' && c != '\r') return c;
+        ++in->pos;
+    }
+    return 0;
+}
+/* The position is that of byte `at`, counted as serde_json does: the bytes before it in its line. */
+static bool jr_fail(ClackJsonIn *in, size_t at, char kind, ClackString msg) {
+    if (in->kind) { clack_str_drop(&msg); return false; }
+    in->kind = kind;
+    in->error = msg;
+    if (at > in->n) at = in->n;
+    if (in->parts) return false;  /* a part of something that was put aside: whoever reads the whole knows the place */
+    in->line = 1;
+    size_t from = 0;
+    for (size_t i = 0; i < at; ++i) if (in->s[i] == '\n') { ++in->line; from = i + 1; }
+    in->column = at - from;
+    return false;
+}
+static bool jr_syntax(ClackJsonIn *in, size_t at, const char *msg) {
+    return jr_fail(in, at, strncmp(msg, "EOF", 3) ? 's' : 'e', clack_str_from_cstr(msg));
+}
+bool clack_jr_error(ClackJsonIn *in, ClackString msg) { return jr_fail(in, in->pos, 'd', msg); }
+static bool jr_eof(ClackJsonIn *in, const char *msg) { return jr_syntax(in, in->n, msg); }
+
+/* A string: what stands in the text itself where nothing is escaped, or else in `in->scratch`, until the next one is read. */
+static bool jr_text(ClackJsonIn *in, ClackString *out) {
+    size_t start = ++in->pos;
+    bool escaped = false;
+    in->scratch_len = 0;
+    for (;;) {
+        if (in->pos >= in->n) return jr_eof(in, "EOF while parsing a string");
+        unsigned char c = (unsigned char)in->s[in->pos];
+        if (c == '"') break;
+        if (c < 32) return jr_syntax(in, in->pos + 1, "control character (\\u0000-\\u001F) found while parsing a string");
+        if (c >= 128) {
+            uint32_t cp;
+            size_t n = utf8_read(in->s + in->pos, in->n - in->pos, &cp);
+            if (!n) return jr_syntax(in, in->pos + 1, "invalid unicode code point");
+            in->pos += n;
+            continue;
+        }
+        if (c != '\\') { ++in->pos; continue; }
+        size_t plain = in->pos - start;
+        if (in->scratch_cap - in->scratch_len < plain + 8) {
+            in->scratch_cap = size_add(size_mul(size_add(in->scratch_cap, plain), 2), 64);
+            in->scratch = in->scratch ? clack_realloc(in->scratch, in->scratch_cap) : clack_alloc(in->scratch_cap);
+        }
+        memcpy(in->scratch + in->scratch_len, in->s + start, plain);
+        in->scratch_len += plain;
+        escaped = true;
+        if (++in->pos >= in->n) return jr_eof(in, "EOF while parsing a string");
+        char e = in->s[in->pos++];
+        static const char from[] = "\"\\/bfnrt", to[] = "\"\\/\b\f\n\r\t";
+        const char *at = e ? strchr(from, e) : NULL;
+        if (at) in->scratch[in->scratch_len++] = to[at - from];
+        else if (e == 'u') {
+            uint32_t cp = 0;
+            for (int half = 0; half < 2; ++half) {
+                uint32_t v = 0;
+                if (in->n - in->pos < 4) return jr_eof(in, "EOF while parsing a string");
+                for (int i = 0; i < 4; ++i, ++in->pos) {
+                    int d = hex_digit(in->s[in->pos]);
+                    if (d < 0) return jr_syntax(in, in->pos + (size_t)(4 - i), "invalid escape");
+                    v = 16 * v + (uint32_t)d;
+                }
+                if (!half) {
+                    cp = v;
+                    if (v >= 0xdc00 && v <= 0xdfff) return jr_syntax(in, in->pos, "lone leading surrogate in hex escape");
+                    if (v < 0xd800 || v > 0xdbff) break;
+                    if (in->pos >= in->n) return jr_eof(in, "EOF while parsing a string");
+                    if (in->s[in->pos] != '\\') return jr_syntax(in, in->pos + 1, "unexpected end of hex escape");
+                    if (++in->pos >= in->n) return jr_eof(in, "EOF while parsing a string");
+                    if (in->s[in->pos] != 'u') return jr_syntax(in, in->pos + 1, "unexpected end of hex escape");
+                    ++in->pos;
+                } else {
+                    if (v < 0xdc00 || v > 0xdfff) return jr_syntax(in, in->pos, "lone leading surrogate in hex escape");
+                    cp = 0x10000 + (cp - 0xd800) * 1024 + v - 0xdc00;
+                }
+            }
+            in->scratch_len += utf8_write(in->scratch + in->scratch_len, cp);
+        } else return jr_syntax(in, in->pos, "invalid escape");
+        start = in->pos;
+    }
+    size_t plain = in->pos++ - start;
+    if (!escaped) { *out = (ClackString){(char *)(uintptr_t)(in->s + start), plain, 0}; return true; }
+    if (in->scratch_cap - in->scratch_len < plain + 1) {
+        in->scratch_cap = size_add(size_add(in->scratch_cap, plain), 64);
+        in->scratch = clack_realloc(in->scratch, in->scratch_cap);
+    }
+    memcpy(in->scratch + in->scratch_len, in->s + start, plain);
+    in->scratch_len += plain;
+    *out = (ClackString){in->scratch, in->scratch_len, 0};
+    return true;
+}
+/* 'u' a number from 0 on, 'i' one below, 'f' with a point or too large for 64 bits; 0 when it is none. */
+static char jr_number(ClackJsonIn *in, uint64_t *u, double *f) {
+    size_t start = in->pos;
+    bool minus = jr_at(in) == '-', large = false;
+    if (minus) ++in->pos;
+    uint64_t v = 0;
+    if (in->pos >= in->n) { jr_eof(in, "EOF while parsing a value"); return 0; }
+    if (jr_at(in) == '0') {
+        ++in->pos;
+        if (digit(jr_at(in))) { jr_syntax(in, in->pos + 1, "invalid number"); return 0; }
+    } else {
+        if (!digit(jr_at(in))) { jr_syntax(in, in->pos + 1, "invalid number"); return 0; }
+        for (; digit(jr_at(in)); ++in->pos) {
+            unsigned d = (unsigned)(jr_at(in) - '0');
+            if (v > (UINT64_MAX - d) / 10) large = true;
+            v = v * 10 + d;
+        }
+    }
+    bool whole = true;
+    if (jr_at(in) == '.') {
+        whole = false; ++in->pos;
+        if (in->pos >= in->n) { jr_eof(in, "EOF while parsing a value"); return 0; }
+        if (!digit(jr_at(in))) { jr_syntax(in, in->pos + 1, "invalid number"); return 0; }
+        while (digit(jr_at(in))) ++in->pos;
+    }
+    if (jr_at(in) == 'e' || jr_at(in) == 'E') {
+        whole = false; ++in->pos;
+        if (jr_at(in) == '+' || jr_at(in) == '-') ++in->pos;
+        if (in->pos >= in->n) { jr_eof(in, "EOF while parsing a value"); return 0; }
+        if (!digit(jr_at(in))) { jr_syntax(in, in->pos + 1, "invalid number"); return 0; }
+        while (digit(jr_at(in))) ++in->pos;
+    }
+    if (whole && !large && !minus) { *u = v; return 'u'; }
+    if (whole && !large && v && v <= (uint64_t)1 << 63) { *u = (uint64_t)0 - v; return 'i'; }
+    JsonParser p = {in->s, in->n, in->pos, NULL, NULL};
+    if (in->pos - start >= 90) {  /* json_double keeps longer ones in an arena, and there is none here */
+        const char *point = localeconv()->decimal_point;
+        size_t n = in->pos - start;
+        char *copy = clack_alloc(n + 1);
+        memcpy(copy, in->s + start, n);
+        copy[n] = 0;
+        char *dot = strchr(copy, '.');
+        if (dot && strlen(point) == 1) *dot = *point;
+        *f = strtod(copy, NULL);
+        free(copy);
+    } else json_double(&p, start, f);
+    if (!isfinite(*f)) {
+        /* serde_json stops at the digit with which the exponent no longer fits in 32 bits */
+        size_t at = start;
+        while (at < in->pos && in->s[at] != 'e' && in->s[at] != 'E') ++at;
+        if (++at < in->pos && in->s[at] == '+') ++at;
+        for (int64_t e = 0; at < in->pos; ++at) if ((e = e * 10 + in->s[at] - '0') > INT32_MAX) { ++at; break; }
+        jr_syntax(in, at < in->pos ? at : in->pos, "number out of range");
+        return 0;
+    }
+    return 'f';
+}
+/* What stands here instead of `expected`. */
+bool clack_jr_unexpected(ClackJsonIn *in, const char *expected) {
+    char c = jr_peek(in);
+    size_t start = in->pos;
+    ClackString s, msg;
+    if (c == '"') {
+        if (!jr_text(in, &s)) return false;
+        ClackString q = clack_str_quoted(s);
+        msg = clack_str_fmt("invalid type: string %s, expected %s", q.data, expected);
+        clack_str_drop(&q);
+    } else if (c == '-' || digit(c)) {
+        uint64_t u = 0; double f = 0;
+        char k = jr_number(in, &u, &f);
+        if (!k) return false;
+        if (k == 'u') msg = clack_str_fmt("invalid type: integer `%" PRIu64 "`, expected %s", u, expected);
+        else if (k == 'i') msg = clack_str_fmt("invalid type: integer `%" PRId64 "`, expected %s", (int64_t)u, expected);
+        else {
+            ClackString n = clack_str_from_f64(f);
+            msg = clack_str_fmt("invalid type: floating point `%s%s`, expected %s", n.data, strpbrk(n.data, ".e") ? "" : ".0", expected);
+            clack_str_drop(&n);
+        }
+    } else if (c == '{' || c == '[') {
+        msg = clack_str_fmt("invalid type: %s, expected %s", c == '{' ? "map" : "sequence", expected);
+    } else if (c == 'n' || c == 't' || c == 'f') {
+        if (!clack_jr_null(in) && in->kind) return false;
+        if (c != 'n') { bool b; if (!clack_jr_bool(in, &b)) return false; }
+        msg = clack_str_fmt("invalid type: %s, expected %s", c == 'n' ? "null" : c == 't' ? "boolean `true`" : "boolean `false`", expected);
+    } else return start >= in->n ? jr_eof(in, "EOF while parsing a value") : jr_syntax(in, in->pos + 1, "expected value");
+    return clack_jr_error(in, msg);
+}
+static bool jr_word(ClackJsonIn *in, const char *word) {
+    for (++in->pos, ++word; *word; ++word, ++in->pos) {
+        if (in->pos >= in->n) return jr_eof(in, "EOF while parsing a value");
+        if (in->s[in->pos] != *word) return jr_syntax(in, in->pos + 1, "expected ident");
+    }
+    return true;
+}
+/* True, and past it, when there is a null. */
+bool clack_jr_null(ClackJsonIn *in) { return jr_peek(in) == 'n' && jr_word(in, "null"); }
+bool clack_jr_unit(ClackJsonIn *in, const char *expected) { return clack_jr_null(in) || (!in->kind && clack_jr_unexpected(in, expected)); }
+char clack_jr_kind(ClackJsonIn *in) { char c = jr_peek(in); return digit(c) || c == '-' ? '0' : c == 'f' ? 't' : c; }
+bool clack_jr_bool(ClackJsonIn *in, bool *out) {
+    char c = jr_peek(in);
+    if (c != 't' && c != 'f') return clack_jr_unexpected(in, "a boolean");
+    *out = c == 't';
+    return jr_word(in, c == 't' ? "true" : "false");
+}
+static bool jr_out_of(ClackJsonIn *in, char k, uint64_t u, const char *type) {
+    return clack_jr_error(in, k == 'i' ? clack_str_fmt("invalid value: integer `%" PRId64 "`, expected %s", (int64_t)u, type)
+                                      : clack_str_fmt("invalid value: integer `%" PRIu64 "`, expected %s", u, type));
+}
+bool clack_jr_i64(ClackJsonIn *in, int64_t *out, int64_t low, int64_t high, const char *type) {
+    char c = jr_peek(in);
+    size_t start = in->pos;
+    if (c != '-' && !digit(c)) return clack_jr_unexpected(in, type);
+    uint64_t u = 0; double f = 0;
+    char k = jr_number(in, &u, &f);
+    if (k == 'f') { in->pos = start; return clack_jr_unexpected(in, type); }
+    if (!k) return false;
+    if (k == 'u' ? u > (uint64_t)high : (int64_t)u < low) return jr_out_of(in, k, u, type);
+    *out = (int64_t)u;
+    return true;
+}
+bool clack_jr_u64(ClackJsonIn *in, uint64_t *out, uint64_t high, const char *type) {
+    char c = jr_peek(in);
+    size_t start = in->pos;
+    if (c != '-' && !digit(c)) return clack_jr_unexpected(in, type);
+    uint64_t u = 0; double f = 0;
+    char k = jr_number(in, &u, &f);
+    if (k == 'f') { in->pos = start; return clack_jr_unexpected(in, type); }
+    if (!k) return false;
+    if (k == 'i' || u > high) return jr_out_of(in, k, u, type);
+    *out = u;
+    return true;
+}
+bool clack_jr_f64(ClackJsonIn *in, double *out, const char *type) {
+    char c = jr_peek(in);
+    if (c != '-' && !digit(c)) return clack_jr_unexpected(in, type);
+    uint64_t u = 0;
+    char k = jr_number(in, &u, out);
+    if (k == 'u') *out = (double)u;
+    if (k == 'i') *out = (double)(int64_t)u;
+    return k != 0;
+}
+char clack_jr_any_number(ClackJsonIn *in, uint64_t *u, double *f) { jr_peek(in); return jr_number(in, u, f); }
+/* Text that is only looked at; it is gone with the next string. */
+bool clack_jr_text(ClackJsonIn *in, ClackString *out, const char *expected) {
+    return jr_peek(in) == '"' ? jr_text(in, out) : clack_jr_unexpected(in, expected);
+}
+bool clack_jr_str(ClackJsonIn *in, ClackString *out) {
+    ClackString s;
+    if (!clack_jr_text(in, &s, "a string")) return false;
+    *out = clack_str_from_len(s.data, s.len);
+    return true;
+}
+bool clack_jr_char(ClackJsonIn *in, uint32_t *out) {
+    ClackString s;
+    if (!clack_jr_text(in, &s, "a character")) return false;
+    if (s.len && utf8_read(s.data, s.len, out) == s.len) return true;
+    ClackString q = clack_str_quoted(s), msg = clack_str_fmt("invalid value: string %s, expected a character", q.data);
+    clack_str_drop(&q);
+    return clack_jr_error(in, msg);
+}
+bool clack_jr_open(ClackJsonIn *in, char c, const char *expected) {
+    if (jr_peek(in) != c) return clack_jr_unexpected(in, expected);
+    if (++in->depth >= JSON_DEPTH) return jr_syntax(in, in->pos + 1, "recursion limit exceeded");
+    ++in->pos;
+    in->fresh = true;
+    return true;
+}
+/* Whether there is one more in the list. At its end this goes past the bracket. */
+bool clack_jr_next(ClackJsonIn *in) {
+    char c = jr_peek(in);
+    bool fresh = in->fresh;
+    in->fresh = false;
+    if (in->kind) return false;
+    if (in->pos >= in->n) return jr_eof(in, "EOF while parsing a list");
+    if (c == ']') { ++in->pos; --in->depth; return false; }
+    in->list = true;
+    if (fresh) return true;
+    if (c != ',') return jr_syntax(in, in->pos + 1, "expected `,` or `]`");
+    ++in->pos;
+    if (jr_peek(in) == ']') return jr_syntax(in, in->pos + 1, "trailing comma");
+    if (in->pos >= in->n) return jr_eof(in, "EOF while parsing a value");
+    return true;
+}
+/* The next key, up to its value; false at the end, past the brace. */
+bool clack_jr_key(ClackJsonIn *in, ClackString *key) {
+    char c = jr_peek(in);
+    bool fresh = in->fresh;
+    in->fresh = false;
+    if (in->kind) return false;
+    if (in->pos >= in->n) return jr_eof(in, "EOF while parsing an object");
+    if (c == '}') { ++in->pos; --in->depth; return false; }
+    in->list = false;
+    if (!fresh) {
+        if (c != ',') return jr_syntax(in, in->pos + 1, "expected `,` or `}`");
+        ++in->pos;
+        c = jr_peek(in);
+        if (in->pos >= in->n) return jr_eof(in, "EOF while parsing a value");
+        if (c == '}') return jr_syntax(in, in->pos + 1, "trailing comma");
+    }
+    if (c != '"') return jr_syntax(in, in->pos + 1, "key must be a string");
+    if (!jr_text(in, key)) return false;
+    c = jr_peek(in);
+    in->key_end = in->pos;
+    if (in->pos >= in->n) return jr_eof(in, "EOF while parsing an object");
+    if (c != ':') return jr_syntax(in, in->pos + 1, "expected `:`");
+    ++in->pos;
+    return true;
+}
+/* Past a value of any kind, which must still be one. */
+bool clack_jr_skip(ClackJsonIn *in) {
+    char c = jr_peek(in);
+    ClackString s; bool b; uint64_t u; double f;
+    if (c == '"') return jr_text(in, &s);
+    if (c == '{') {
+        if (!clack_jr_open(in, '{', "")) return false;
+        while (clack_jr_key(in, &s)) if (!clack_jr_skip(in)) return false;
+        return !in->kind;
+    }
+    if (c == '[') {
+        if (!clack_jr_open(in, '[', "")) return false;
+        while (clack_jr_next(in)) if (!clack_jr_skip(in)) return false;
+        return !in->kind;
+    }
+    if (c == 'n') return clack_jr_null(in);
+    if (c == 't' || c == 'f') return clack_jr_bool(in, &b);
+    if (c == '-' || digit(c)) return jr_number(in, &u, &f) != 0;
+    return in->pos >= in->n ? jr_eof(in, "EOF while parsing a value") : jr_syntax(in, in->pos + 1, "expected value");
+}
+/* A value as it stands, to be read later: a part of the text. */
+bool clack_jr_aside(ClackJsonIn *in, ClackString *out) {
+    jr_peek(in);
+    size_t start = in->pos;
+    bool list = in->list;
+    if (!clack_jr_skip(in)) return false;
+    in->list = list;
+    *out = (ClackString){(char *)(uintptr_t)(in->s + start), in->pos - start, 0};
+    return true;
+}
+/* Nothing but space may follow. */
+bool clack_jr_end(ClackJsonIn *in) {
+    jr_peek(in);
+    return in->pos >= in->n || jr_syntax(in, in->pos + 1, "trailing characters");
+}
+bool clack_jr_missing(ClackJsonIn *in, const char *field) { return clack_jr_error(in, clack_str_fmt("missing field `%s`", field)); }
+bool clack_jr_twice(ClackJsonIn *in, const char *field) { in->pos = in->key_end; return clack_jr_error(in, clack_str_fmt("duplicate field `%s`", field)); }
+bool clack_jr_length(ClackJsonIn *in, size_t n, const char *expected) { return clack_jr_error(in, clack_str_fmt("invalid length %zu, expected %s", n, expected)); }
+bool clack_jr_unknown(ClackJsonIn *in, const char *what, ClackString name, const char *known) {
+    ClackString n = clack_str_from_len(name.data, name.len), msg = clack_str_fmt("unknown %s `%s`, %s", what, n.data, known);
+    clack_str_drop(&n);
+    if (*what == 'f') in->pos = in->key_end;
+    return clack_jr_error(in, msg);
+}
+bool clack_jr_long(ClackJsonIn *in) { return jr_syntax(in, in->pos + 1, "trailing characters"); }
+/* An enum is text, or an object with one key: its variant. */
+bool clack_jr_no_enum(ClackJsonIn *in) { jr_peek(in); return in->pos >= in->n ? jr_eof(in, "EOF while parsing a value") : jr_syntax(in, in->pos + 1, "expected value"); }
+bool clack_jr_variant(ClackJsonIn *in, ClackString *name) {
+    if (jr_peek(in) != '"') return clack_jr_no_enum(in);
+    in->fresh = in->list = false;
+    return jr_text(in, name);
+}
+/* What comes after that name, which is known by now. */
+bool clack_jr_colon(ClackJsonIn *in) {
+    char c = jr_peek(in);
+    in->key_end = in->pos;
+    if (in->pos >= in->n) return jr_eof(in, "EOF while parsing an object");
+    if (c != ':') return jr_syntax(in, in->pos + 1, "expected `:`");
+    ++in->pos;
+    return true;
+}
+bool clack_jr_end_of_enum(ClackJsonIn *in) {
+    if (jr_peek(in) == '}') { ++in->pos; --in->depth; return true; }
+    return in->pos >= in->n ? jr_eof(in, "EOF while parsing an object") : jr_syntax(in, in->pos, "expected value");
+}
+/* Of an object that says in `tag` which variant it is: that name, which is the caller's, and what is in `content`, or else in `rest` all but
+ * the tag. */
+bool clack_jr_tagged(ClackJsonIn *in, ClackString object, const char *tag, const char *content, ClackString *name, ClackString *body, ClackJsonOut *rest) {
+    ClackJsonIn part = clack_jr_part(object);
+    ClackString key, raw, t = {(char *)(uintptr_t)tag, strlen(tag), 0}, c = {(char *)(uintptr_t)content, content ? strlen(content) : 0, 0};
+    bool found = false, ok = clack_jr_open(&part, '{', "");
+    if (!content) clack_jw_open(rest, '{');
+    while (ok && clack_jr_key(&part, &key)) {
+        if (clack_str_eq(key, t)) {
+            if (found) { ok = clack_jr_twice(&part, tag); break; }
+            ok = clack_jr_text(&part, name, "variant identifier");
+            in->key_end = (size_t)(object.data - in->s) + part.pos;
+            if (!ok) in->pos = in->key_end;
+            if (ok) { *name = clack_str_from_len(name->data, name->len); found = true; }
+        } else if (content && clack_str_eq(key, c)) { ok = clack_jr_aside(&part, body); body->cap = found; }
+        else if (content) ok = clack_jr_skip(&part);
+        else {
+            clack_jw_key(rest, key);
+            ok = clack_jr_aside(&part, &raw);
+            if (ok) clack_jw_raw(rest, raw.data, raw.len);
+        }
+    }
+    if (!content) clack_jw_close(rest, '}');
+    if (ok && !found) ok = clack_jr_missing(&part, tag);
+    if (!ok) {
+        if (found) clack_str_drop(name);
+        free(rest->data);
+        rest->data = NULL;
+    }
+    return clack_jr_joined(in, &part, ok, false);
+}
+/* Takes some keys out of an object. */
+void clack_jr_without(ClackJsonOut *object, const ClackString *keys, int count) {
+    ClackJsonIn part = clack_jr_part((ClackString){object->data, object->len, 0});
+    ClackJsonOut left = {0};
+    ClackString key, raw;
+    clack_jw_open(&left, '{');
+    if (clack_jr_open(&part, '{', "")) while (clack_jr_key(&part, &key)) {
+        bool gone = false;
+        for (int i = 0; i < count; ++i) gone |= clack_str_eq(key, keys[i]);
+        if (!gone) clack_jw_key(&left, key);
+        if (!clack_jr_aside(&part, &raw)) break;
+        if (!gone) clack_jw_raw(&left, raw.data, raw.len);
+    }
+    clack_jw_close(&left, '}');
+    clack_jr_free(&part);
+    free(object->data);
+    *object = left;
+}
+/* Puts the entries of the object that `from` holds into the one that is being written. */
+void clack_jw_spliced(ClackJsonOut *o, ClackJsonOut *from) {
+    size_t end = from->len;
+    if (end > 2 && from->data[0] == '{') {
+        --end;
+        while (o->pretty && end > 1 && (from->data[end - 1] == ' ' || from->data[end - 1] == '\n')) --end;
+        if (!o->fresh) clack_jw_raw(o, ",", 1);
+        clack_jw_raw(o, from->data + 1, end - 1);
+        o->fresh = false;
+    }
+    free(from->data);
+}
+ClackString clack_jr_said(ClackJsonIn *in) {
+    ClackString msg = in->error;
+    in->error = (ClackString){0};
+    if (!in->line) return msg;
+    ClackString all = clack_str_fmt("%s at line %zu column %zu", msg.data, in->line, in->column);
+    clack_str_drop(&msg);
+    return all;
+}
+/* A reader for a part that was put aside. What goes wrong there is said of the place where the whole is at, or of none where nothing is
+ * around the whole. */
+ClackJsonIn clack_jr_part(ClackString s) { return (ClackJsonIn){.s = s.data, .n = s.len, .parts = true}; }
+bool clack_jr_outside(ClackJsonIn *in, ClackString msg) {
+    char c = in->depth ? jr_peek(in) : 0;
+    if (c == '}' || c == ']') ++in->pos;
+    if (c == ',' && in->list) { ++in->pos; jr_peek(in); }  /* where serde_json is by then */
+    jr_fail(in, in->pos, 'd', msg);
+    if (!in->depth) in->line = in->column = 0;
+    return false;
+}
+/* What was put aside with its tag before it is read where it stands: what goes wrong there has its place in the text. */
+ClackJsonIn clack_jr_here(const ClackJsonIn *in, ClackString body) {
+    if (!body.cap) return clack_jr_part(body);
+    size_t from = (size_t)(body.data - in->s);
+    return (ClackJsonIn){.s = in->s, .n = from + body.len, .pos = from, .depth = in->depth + 1, .parts = in->parts};
+}
+bool clack_jr_joined(ClackJsonIn *in, ClackJsonIn *part, bool ok, bool outside) {
+    if (!ok) {
+        ClackString msg = part->error;
+        part->error = (ClackString){0};
+        if (outside) clack_jr_outside(in, msg); else clack_jr_error(in, msg);
+        if (part->line) { in->line = part->line; in->column = part->column; }
+    }
+    clack_jr_free(part);
+    return ok;
+}
+void clack_jr_free(ClackJsonIn *in) {
+    free(in->scratch);
+    in->scratch = NULL;
+    clack_str_drop(&in->error);
+}
 
 static void sha256_blocks(ClackSha256Ctx *ctx, const uint8_t *block, size_t count) {
     clack_sha_blocks(ctx->state, block, count);

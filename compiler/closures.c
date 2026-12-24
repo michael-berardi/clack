@@ -17,6 +17,173 @@ static void *grow(Arena *a,void *old,int n,size_t size) {
 #define ADD(a,v,n,x) do { (v)=grow((a),(v),(n),sizeof(*(v))); (v)[(n)++]=(x); } while (0)
 size_t clack_plain_name(const char *n) { return n?strcspn(n,"'"):0; }
 
+/* ---- which closures are written out ----
+ * One rule. A closure that is only called is written out where it is used, and costs nothing. One that is kept is a value like any other,
+ * and generic.c gives it a type: one in a struct, a list, a `Box` or a thread, one that is returned, one that a function gets that calls
+ * itself, and one that goes to such a function or into another closure that is kept. This finds out which it is for every parameter. */
+bool clack_callable(const TypeExpr *t) {
+    const char *n=t && t->name?strrchr(t->name,':'):NULL; n=n?n+1:t?t->name:NULL;
+    return (eq(n,"Fn") || eq(n,"FnMut") || eq(n,"FnOnce")) && t->arg_count && t->args[0]->kind==TY_TUPLE;
+}
+bool clack_to_call(const TypeExpr *t) { return t && (t->kind==TY_DYN || t->kind==TY_IMPL) && t->arg_count && clack_callable(t->args[0]); }
+typedef struct Goes { int from,to; } Goes;
+typedef struct Taker { Item *f; ModuleAst *in; int param; TypeExpr *at,*sig; bool stays,of_trait; } Taker;  /* one parameter that is a closure */
+typedef struct { Arena *a; Taker *t; int n; Goes *flow,*calls; int flows,call_count; int first,last; } Ways;  /* first..last: those of the function at hand */
+static TypeExpr *behind(TypeExpr *t) { while (t && t->kind==TY_REF) t=t->inner; return t; }
+static TypeExpr *closure_sig(Item *f,TypeExpr *t) {
+    t=behind(t);
+    if (clack_to_call(t)) return t->args[0];
+    for (int i=0;t && t->kind==TY_PARAM && i<f->bound_count;i++) if (clack_callable(f->bounds[i].trait) && f->bounds[i].of->kind==TY_PARAM && eq(f->bounds[i].of->name,t->name)) return f->bounds[i].trait;
+    return NULL;
+}
+static int names_param(const TypeExpr *t,const char *n) {
+    if (!t) return 0;
+    int found=(t->kind==TY_PARAM && eq(t->name,n))+names_param(t->inner,n)+names_param(t->of_trait,n);
+    for (int i=0;i<t->arg_count;i++) found+=names_param(t->args[i],n);
+    return found;
+}
+static bool gives_unnamed(const TypeExpr *t) {
+    if (!t) return false;
+    if (t->kind==TY_IMPL || clack_to_call(t) || gives_unnamed(t->inner)) return true;
+    for (int i=0;i<t->arg_count;i++) if (gives_unnamed(t->args[i])) return true;
+    return false;
+}
+/* `p` or `&p` or `&mut *p` where p is one of the closures of the function at hand; -1 for anything else. */
+static int taken(Ways *w,const Expr *e) {
+    while (e && e->kind==EXPR_UNARY && (e->op==TOK_AMP || e->op==TOK_STAR)) e=e->rhs?e->rhs:e->lhs;
+    if (e && e->kind==EXPR_IDENT && e->path_len<2) for (int i=w->first;i<w->last;i++) if (eq(w->t[i].f->params[w->t[i].param].name,e->path_len?e->path_segs[0]:e->str_val)) return i;
+    return -1;
+}
+bool clack_keeps(const char *n) {
+    static const char *const keeps[]={"push","push_back","push_front","insert","send","replace","store","set","or_insert","get_or_insert","spawn",NULL};
+    return one_of(n,keeps);
+}
+/* `into`: the parameter that the closure literal around e goes to; -1 where there is none, -2 where that literal is kept. */
+static void goes(Ways *w,const Expr *e,int into) {
+    if (!e) return;
+    int p=e->kind==EXPR_CLOSURE?-1:taken(w,e);
+    if (p>=0) { w->t[p].stays=true; return; }
+    const Expr *f=e->kind==EXPR_CALL?e->callee?e->callee:e->lhs:NULL; bool method=e->kind==EXPR_METHOD_CALL;
+    if (f || method) {
+        const char *n=method?e->method_name:f->path_len?f->path_segs[f->path_len-1]:f->kind==EXPR_IDENT?f->str_val:NULL;
+        p=f?taken(w,f):-1;
+        if (p>=0) { if (into==-2) w->t[p].stays=true; else if (into>=0) ADD(w->a,w->flow,w->flows,((Goes){p,into})); }
+        else goes(w,f?f:e->callee?e->callee:e->lhs,into);
+        for (int i=0;i<e->arg_count;i++) {
+            const Expr *arg=e->args[i]; while (arg && arg->kind==EXPR_UNARY && arg->op==TOK_AMP) arg=arg->rhs?arg->rhs:arg->lhs;
+            int q=taken(w,e->args[i]); bool literal=arg && arg->kind==EXPR_CLOSURE,known=false;
+            if (q<0 && !literal) { goes(w,e->args[i],into); continue; }
+            for (int k=0;k<w->n && p<0;k++) {
+                Taker *t=&w->t[k]; int off=method && t->f->param_count && t->f->params[0].is_self;
+                if (t->param!=i+off || t->f->param_count!=e->arg_count+off || !eq(t->f->name,n)) continue;
+                known=true; ADD(w->a,w->calls,w->call_count,((Goes){w->first,k}));
+                if (q>=0) ADD(w->a,w->flow,w->flows,((Goes){q,k})); else goes(w,arg->rhs,k);
+                if (into==-2 && q>=0) w->t[q].stays=true;
+            }
+            if (known) continue;
+            bool kept=!method || clack_keeps(n);
+            if (q<0) goes(w,arg->rhs,kept || into==-2?-2:into); else if (kept || into==-2) w->t[q].stays=true;
+        }
+        return;
+    }
+    if (e->kind==EXPR_CLOSURE) { goes(w,e->rhs,-2); return; }
+    const Expr *parts[]={e->lhs,e->rhs,e->callee,e->tail_expr,e->cond,e->then_branch,e->else_branch,e->for_iter};
+    for (int i=0;i<8;i++) if (parts[i]) goes(w,parts[i],into);
+    for (int i=0;i<e->arg_count;i++) goes(w,e->args[i],into);
+    for (int i=0;i<e->field_count;i++) goes(w,e->fields[i].value,into);
+    for (int i=0;i<e->stmt_count;i++) {
+        const Expr *init=e->stmts[i]->let_init;
+        goes(w,init && init->kind==EXPR_CLOSURE?init->rhs:init,into);  /* `let g = |x| p(x);` */
+        goes(w,e->stmts[i]->expr,into);
+    }
+    for (int i=0;i<e->arm_count;i++) { goes(w,e->arms[i].guard,into); goes(w,e->arms[i].body,into); }
+}
+static void takers_of(Ways *w,ModuleAst *m,Item **items,int count,bool trait) {
+    for (int i=0;i<count;i++) {
+        Item *it=items[i];
+        if (it->kind==ITEM_MOD) takers_of(w,m,it->mod_items,it->mod_item_count,false);
+        if (it->kind==ITEM_IMPL || it->kind==ITEM_TRAIT) takers_of(w,m,it->methods,it->method_count,it->kind==ITEM_TRAIT || it->trait_ref);
+        if (it->kind!=ITEM_FN) continue;
+        for (int k=0;k<it->param_count;k++) {
+            TypeExpr *t=behind(it->params[k].type),*sig=closure_sig(it,t); if (!sig) continue;
+            Taker one={.f=it,.in=m,.param=k,.at=t,.sig=sig,.of_trait=trait,.stays=gives_unnamed(it->ret_type)};
+            if (t->kind==TY_PARAM) {  /* a parameter that is part of another type, or of the impl */
+                int also=names_param(it->ret_type,t->name)-1; bool own=false;
+                for (int j=0;j<it->param_count;j++) also+=names_param(it->params[j].type,t->name);
+                for (int j=0;j<it->bound_count;j++) also+=names_param(it->bounds[j].trait,t->name)+(it->bounds[j].of->kind!=TY_PARAM && names_param(it->bounds[j].of,t->name));
+                for (int j=0;j<it->generic_count;j++) own|=eq(it->generics[j],t->name);
+                one.stays|=also>0 || !own;
+            }
+            ADD(w->a,w->t,w->n,one);
+        }
+    }
+}
+/* `x: &impl Trait` is a type parameter without a name. */
+static void unnamed_params(Arena *a,Item *it,TypeExpr *t) {
+    if (!t) return;
+    if (t->kind==TY_IMPL) {
+        char *n=arena_alloc(a,24); int count=it->generic_count; TypeExpr **traits=t->args; int many=t->arg_count;
+        snprintf(n,24,"impl%d",count+1); *t=(TypeExpr){.kind=TY_PARAM,.name=n,.span=t->span};
+        ADD(a,it->generics,it->generic_count,n); ADD(a,it->generic_defaults,count,NULL);
+        for (int i=0;i<many;i++) ADD(a,it->bounds,it->bound_count,((struct Bound){t,traits[i]}));
+        return;
+    }
+    unnamed_params(a,it,t->inner);
+    for (int i=0;i<t->arg_count;i++) unnamed_params(a,it,t->args[i]);
+}
+static void all_unnamed(Arena *a,ModuleAst *m,Item **items,int count) {
+    for (int i=0;i<count;i++) {
+        Item *it=items[i]; if (it->kind==ITEM_MOD) all_unnamed(a,m,it->mod_items,it->mod_item_count);
+        if (it->kind==ITEM_IMPL || it->kind==ITEM_TRAIT) all_unnamed(a,m,it->methods,it->method_count);
+        if (it->kind!=ITEM_FN) continue;
+        for (int k=0;k<it->param_count;k++) unnamed_params(a,it,it->params[k].type);
+        m->abstract|=it->generic_count>0;
+    }
+}
+void clack_closure_params(Arena *a,ModuleAst **m,int count) {
+    Ways w={.a=a};
+    for (int i=0;i<count;i++) if (m[i]->callables) takers_of(&w,m[i],m[i]->items,m[i]->item_count,false);
+    for (int i=0;i<w.n;i=w.last) {
+        for (w.first=w.last=i;w.last<w.n && w.t[w.last].f==w.t[i].f;w.last++) {}
+        Expr *b=w.t[i].f->body; if (!b) continue;
+        goes(&w,b,-1);
+    }
+    /* A function that comes back to itself with a closure cannot be written out in itself. */
+    bool *seen=arena_alloc(a,(size_t)w.n+1); int *todo=arena_alloc(a,sizeof(int)*(size_t)(w.n+1));
+    for (int i=0;i<w.n;i++) {
+        int n=0; memset(seen,0,(size_t)w.n+1);
+        for (int k=i;k>=0 && w.t[k].f==w.t[i].f;k--) if (!k || w.t[k-1].f!=w.t[i].f) { todo[n++]=k; break; }
+        for (int from=n?todo[0]:-1;n && !w.t[i].stays;) {
+            int at=todo[--n];
+            for (int k=0;k<w.call_count;k++) if (w.calls[k].from==at) {
+                int to=w.calls[k].to; if (w.t[to].f==w.t[i].f) { w.t[i].stays=true; break; }
+                while (to && w.t[to-1].f==w.t[to].f) to--;
+                if (!seen[to]) { seen[to]=true; todo[n++]=to; }
+            }
+            (void)from;
+        }
+    }
+    for (bool more=true;more;) {
+        more=false;
+        for (int i=0;i<w.flows;i++) if (w.t[w.flow[i].to].stays && !w.t[w.flow[i].from].stays) w.t[w.flow[i].from].stays=more=true;
+        for (int i=0;i<w.n;i++) for (int k=0;w.t[i].of_trait && w.t[i].stays && k<w.n;k++)  /* an impl has it as the trait does */
+            if (w.t[k].of_trait && !w.t[k].stays && w.t[k].param==w.t[i].param && eq(w.t[k].f->name,w.t[i].f->name)) w.t[k].stays=more=true;
+    }
+    for (int i=0;i<w.n;i++) {
+        TypeExpr *t=w.t[i].at,*sig=w.t[i].sig; Item *it=w.t[i].f; if (w.t[i].stays) continue;
+        if (t->kind==TY_PARAM) {
+            int left=0; for (int k=0;k<it->bound_count;k++) if (it->bounds[k].of->kind!=TY_PARAM || !eq(it->bounds[k].of->name,t->name)) it->bounds[left++]=it->bounds[k];
+            it->bound_count=left; left=0;
+            for (int k=0;k<it->generic_count;k++) if (!eq(it->generics[k],t->name)) { it->generics[left]=it->generics[k]; it->generic_defaults[left++]=it->generic_defaults[k]; }
+            it->generic_count=left;
+        }
+        const char *n=strrchr(sig->name,':');
+        *t=(TypeExpr){.kind=TY_FN,.name=(char *)(n?n+1:sig->name),.span=t->span,.args=sig->args[0]->args,.arg_count=sig->args[0]->arg_count,.inner=sig->inner};
+        it->takes_closure=true; w.t[i].in->callables--;
+    }
+    for (int i=0;i<count;i++) { all_unnamed(a,m[i],m[i]->items,m[i]->item_count); m[i]->abstract|=m[i]->callables>0; m[i]->callables=0; }
+}
+
 /* What a name stands for: another expression, or itself where `to` is NULL. */
 typedef struct Subst { const char *from; Expr *to; const struct Subst *next; } Subst;
 typedef struct Item_ { Expr *e; struct Item_ *two; } Elem;  /* one value that goes through a chain; `two`: a pair that is not put together yet */
@@ -192,7 +359,7 @@ static Expr *copy(X *x,Expr *e,const Subst *s) {
             r->path_segs[0]=(char *)x->self; size_t n=1; for (int i=0;i<e->path_len;i++) n+=strlen(r->path_segs[i])+2;
             r->str_val=arena_alloc(x->a,n); *r->str_val=0; for (int i=0;i<e->path_len;i++) { if (i) strcat(r->str_val,"::"); strcat(r->str_val,r->path_segs[i]); }
         } else if (eq(e->str_val,"Self") && e->kind!=EXPR_STR) r->str_val=(char *)x->self;
-        r->cast_type=copy_type(x,e->cast_type); r->turbofish=copy_type(x,e->turbofish); r->closure_ret=copy_type(x,e->closure_ret);
+        r->cast_type=copy_type(x,e->cast_type); if (e->targ_count) { r->targs=arena_alloc(x->a,sizeof(*r->targs)*(size_t)e->targ_count); for (int i=0;i<e->targ_count;i++) r->targs[i]=copy_type(x,e->targs[i]); } r->closure_ret=copy_type(x,e->closure_ret);
     }
     r->args=copies(x,e->args,e->arg_count,s);
     r->callee=copy(x,e->callee,s);
@@ -1002,7 +1169,7 @@ static bool expand_chain(const ClosureEnv *v,Expr *e) {
     Chain *c=chain(x,on); c->popped|=popped;
     if (end.f && k!=NTH) end.f=own_captures(x,end.f);
     for (Stage *s=c->first;s;s=s->next) x->first.many|=s->kind==CHAIN;
-    Expr *tail=NULL; TypeExpr *want=e->turbofish?e->turbofish:e->want;
+    Expr *tail=NULL; TypeExpr *want=e->targ_count?e->targs[0]:e->want;
     if (x->failed) return true;
     if (stored && endless(c)) { fail(x,e->span,"CL3003","this goes on for ever, so it cannot be kept; use it where it is made, or end it with `take`",NULL); return true; }
     if (k==RPOSITION) {
@@ -1279,6 +1446,7 @@ static ModuleAst *ready_functions(X *x) {
     if (*x->v->ready) return *x->v->ready;
     SourceFile *text=arena_alloc(x->a,sizeof(*text)); *text=(SourceFile){.path="closures",.data=(char *)ready_text,.len=sizeof(ready_text)-1,.in_memory=true};
     TokenList t={0}; ModuleAst *m=clack_lex(x->a,text,false,&t,x->v->d)?clack_parse(x->a,&t,0,"closures",x->v->d):NULL; clack_token_list_free(&t);
+    if (m) clack_closure_params(x->a,&m,1);
     return *x->v->ready=m;
 }
 /* `[',', ';']` where a text is taken apart: any of these. */

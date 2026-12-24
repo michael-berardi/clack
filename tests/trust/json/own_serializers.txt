@@ -1,0 +1,47 @@
+Row { the_name: Some("abc"), other: None, n: 4, zero: 0, word: "" } {"theName":"ABC","other":null,"n":5}
+Row { the_name: None, other: Some("x"), n: 4, zero: 3, word: "w" } {"theName":null,"other":"X","n":5,"zero":3,"word":"w"}
+{"n":5} => missing field `theName` at line 1 column 7
+{"theName":7,"n":5} => invalid type: integer `7`, expected a string at line 1 column 12
+{"theName":"a","n":"x"} => invalid type: string "x", expected i64 at line 1 column 22
+{"provider":4,"list":[{"theName":"Q","other":null,"n":1}],"null":null}
+{"list":[],"null":"e","provider":"e"}
+{"r":{"n":1,"other":null,"theName":"Q"},"u":{"list":[],"null":"e","provider":"e"}}
+Outer { f: File { version: 1, sum: 3 }, more: [File { version: 2, sum: 0 }], opt: None } {
+  "f": {
+    "version": 1,
+    "all": [
+      3,
+      0
+    ]
+  },
+  "more": [
+    {
+      "version": 2,
+      "all": [
+        0,
+        0
+      ]
+    }
+  ],
+  "opt": null
+}
+Outer { f: File { version: 1, sum: 3 }, more: [], opt: Some(File { version: 2, sum: 9 }) } {
+  "f": {
+    "version": 1,
+    "all": [
+      3,
+      0
+    ]
+  },
+  "more": [],
+  "opt": {
+    "version": 2,
+    "all": [
+      9,
+      0
+    ]
+  }
+}
+{"f":{"version":1,
+"all":[1,true]},"more":[]} => invalid type: boolean `true`, expected i64 at line 2 column 13 2
+{"f":{"version":1},"more":[]} => missing field `all` at line 1 column 18 1

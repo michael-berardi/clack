@@ -23,12 +23,12 @@ for of, names in re.findall(r'\{"([\w:]+)",((?:\s*"[^"]*")+)\}', part):
     for entry in ''.join(re.findall(r'"([^"]*)"', names)).split():
         name, count = entry.split(':'); least, _, most = count.partition('-'); takes[of][name] = (int(least), int(most or least))
 part = src[src.index('builtins[]={'):src.index('#undef RT\n')]; have = {}
-for m in re.finditer(r'RT\((\w+),(\w+),"[^"]*"\)|MATH_(?:FN|PRED)\((\w+)\)|FS_WRITE\((\w+),(\w+)\)|\{"([^"]+)","([^"]+)","[^"]+",(\w+)\}', part):
+for m in re.finditer(r'RT\((\w+),(\w+),"[^"]*"\)|MATH_(?:FN|PRED)\((\w+)\)|FS_WRITE\((\w+),(\w+)\)|\{"([^"]+)","([^"]*)","[^"]+",(\w+)\}', part):
     a, b, math, fs, rt, name, symbol, abi = m.groups()
     if a: have[f'{a}::{b}'] = (f'clack_{a}_{b}', 'DIRECT')
     elif math: have[f'math::{math}'] = (math, 'MATH')
     elif fs: have[f'fs::{fs}'] = (f'clack_fs_{rt}', 'WRITE_OUT')
-    else: have[name] = (symbol, abi)
+    elif not name.endswith('__'): have[name] = (symbol, abi)  # those are written by the compiler alone
 functions = {of + n: c for of, t in takes.items() if '::' in of for n, c in t.items()}
 extra = {'Vec::new', 'Vec::with_capacity', 'Map::new', 'Map::with_capacity'}  # made in place, without a function of their own
 say(len(have) > 150 and set(have) | extra == set(functions), f'the table has all {len(functions)} functions of the library and no others', str(set(have) ^ set(functions) ^ extra))
@@ -36,7 +36,7 @@ text = re.sub(r'/\*.*?\*/', '', '\n'.join(open(f, encoding='utf-8').read() for f
 wrong = []; seen = 0
 for name, (symbol, abi) in have.items():
     m = re.search(r'\b%s\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s*[;{]' % re.escape(symbol), text)
-    if abi in ('MATH', 'RUN', 'SPAWN', 'RUN_TIMEOUT', 'EXIT_PROC', 'TASK') or not m: continue
+    if not symbol or abi in ('MATH', 'RUN', 'SPAWN', 'RUN_TIMEOUT', 'EXIT_PROC', 'TASK') or not m: continue
     inside = re.sub(r'\([^()]*\)', '', m.group(1)).strip()
     count = 0 if inside in ('', 'void') else len(inside.split(','))
     count -= {'READ_OUT': 2, 'WRITE_OUT': 1, 'ENV_OUT': 1, 'PARSE_OUT': 1, 'FLAG_OUT': 1, 'BYTES': 1}.get(abi, 0); seen += 1
@@ -64,7 +64,9 @@ for of, t in methods.items():
                 for k, off in counts(c): lines.append(f'fn f{len(lines)}(x: {amp}{ty}) {{ x.{n}({args(k)}); }}'); expect[len(lines)] = (off, f'{amp}{ty}.{n} with {k}')
 for path, c in functions.items():
     for std in (('std::',) if path[0].islower() else ('',)):
-        for k, off in counts(c): lines.append(f'fn f{len(lines)}() {{ {std}{path}({args(k)}); }}'); expect[len(lines)] = (off, f'{path} with {k}')
+        for k, off in counts(c):
+            if (path, k) == ('thread::spawn', 1): continue  # with a closure
+            lines.append(f'fn f{len(lines)}() {{ {std}{path}{'::<i64>' if path.startswith('serde_json::from_') else ''}({args(k)}); }}'); expect[len(lines)] = (off, f'{path} with {k}')
 wrong, size = [], 40
 def chunk(i):
     got = errors('\n'.join(lines[i:i + size]) + '\nfn main() {}\n')

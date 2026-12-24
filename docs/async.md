@@ -28,7 +28,7 @@ async fn main() {
 |---|---|
 | `tokio::spawn(work(x))`, `spawn(async move { .. })` | `task::spawn(..)`, gives a `JoinHandle<T>` |
 | `spawn_blocking(move \|\| ..)` | `task::spawn_blocking(..)` |
-| `std::thread::spawn(move \|\| ..)`, `handle.join()` | the same; it is a task like the others, so a panic is an `Err` for who waits |
+| `std::thread::spawn(move \|\| ..)`, `handle.join()` | the same, with a closure or an `fn() -> T`; it is a task like the others, so a panic is an `Err` for who waits, and it has `abort` and `.await` |
 | `handle.await`, `handle.abort()`, `handle.is_finished()` | the same; `.await` gives `Result<T, String>`; also `task::join(handle)` |
 | `tokio::time::timeout(d, op)` | `task::timeout(milliseconds, op)`, gives `Result<T, String>` |
 | `tokio::time::sleep(d)`, `interval` | `std::time::sleep_ms(milliseconds)`, in a loop for an interval |
@@ -87,13 +87,14 @@ A task is stopped, by `abort` or because time is up, only where it waits: at `.a
 - A future is not a value that waits to be run. `let a = fetch();` runs `fetch` there and then, and `a.await` only gives what it returned. To run two at the same time, use `join!` or `task::spawn`. `task::timeout`, `spawn`, `join!` and `select!` do delay what is written inside them.
 - Every task is a thread. 2000 waiting tasks use about 40 MB and no CPU. There is no limit of worker threads, and no work is moved between them.
 - What a task uses of the function around it becomes its own, as with `async move`; `join!` and `select!` arms get copies, so a change there is not seen outside. Changing something of the caller through a `&mut` in a task is refused (`CL4004`), also in a closure that the task calls. Reading through one gives the task a copy.
-- A task can call the closures around it. What such a closure took with `move` goes to the task, and what it only looks at is copied. A closure cannot be what a task returns.
+- A task can call the closures around it. What such a closure took with `move` goes to the task, and what it only looks at is copied. `std::thread::spawn` is stricter, as in Rust: a closure that borrows something is refused there (`CL4005`).
+- Generic functions and types can be `async`, spawn tasks and have channels and handles of their own types: `async fn all<T>(xs: Vec<T>) -> Vec<T>`, `struct Hub<T> { tx: mpsc::Sender<T> }`. A `Box<dyn Fn(..)>` or `Box<dyn Trait>` can go into a task or a channel. With a reference for `T` this is refused, because it could be gone before the task is.
 - A `#[linear]` value can go into a task and come out of one. `join!` and `select!` arms cannot take one, because they work with copies. Where a task can be stopped (in `task::timeout`, in an arm of `select!`, and in any task if the program uses `abort`), it cannot be held at an `.await`, because nothing after that point may run. Use it before, or keep it outside.
 - `?` and `return` cannot stand in an operation given to `task::timeout`, `spawn`, `join!` or `select!`, except in an `async` block there.
 - What a task returns has to be known. Where it is not, write `let h: JoinHandle<T> = ..`.
 - `task::timeout` cannot interrupt computing, a `mutex_lock`, `process::shell`, `io::read_line`, `fs` or the lookup of a host name. It reports `Err` only if a wait was cut short.
 - `select!`: the first arm that takes something (a message, a connection, data) or finishes wins, and the others are stopped before its branch runs. A losing arm takes nothing from a channel or a socket. The pattern has to match every value.
-- A panic in a task is an `Err` for who waits for it (`task panicked: ..`), and the program goes on. The locks, permits and ends of channels the task held are released. Its memory, and files and sockets it had open, are not. In `join!` and `select!` the panic goes on in the caller. A panic in `main`, in a `std::thread` or for lack of memory ends the program.
+- A panic in a task is an `Err` for who waits for it (`task panicked: ..`), and the program goes on. The locks, permits and ends of channels the task held are released. Its memory, and files and sockets it had open, are not, and no `drop` of a type of yours runs. In `join!` and `select!` the panic goes on in the caller. A panic in `main`, in a thread of the older `thread::spawn(function, number)` or for lack of memory ends the program.
 - When `main` returns, tasks end with it.
 - A task or an arm cannot use a struct that holds a reference. Nor can an arm use a `broadcast` or `watch` receiver inside a struct: take it out into a variable first.
 - There is no `Notify`, `JoinSet` or `RwLock`. For a set of tasks, keep the handles in a `Vec`, or let each task send its result into one `mpsc` channel and take them as they come.

@@ -1,0 +1,18 @@
+(1, 1) ("a", "a")
+Ok(Pair { a: 1, b: ["x"] })
+Pair { a: "l", b: 2 }
+["p", "q"]
+[Pair { a: 1, b: 2 }]
+got Pair { a: 1, b: 'c' }
+got Pair { a: 2, b: 'd' }
+2
+Ok(4)
+Some(Pair { a: 1.5, b: true }) 1
+Ok([1, 2])
+1 z
+Err("deadline has elapsed")
+Ok(Pair { a: 1, b: 1 })
+sel 3
+Pair { a: 3, b: 4 }
+Ok(Pair { a: 5, b: 6 })
+Ok(12)

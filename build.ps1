@@ -10,6 +10,7 @@ $Srcs = @(
   "$Root\compiler\parser.c",
   "$Root\compiler\closures.c",
   "$Root\compiler\sema.c",
+  "$Root\compiler\generic.c",
   "$Root\compiler\mir.c",
   "$Root\compiler\verify.c",
   "$Root\compiler\codegen_c.c",

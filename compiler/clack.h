@@ -178,7 +178,7 @@ typedef enum TokenKind {
     TOK_EQ, TOK_EQEQ, TOK_NEQ, TOK_LT, TOK_LE, TOK_GT, TOK_GE,
     TOK_SHL, TOK_SHR,
     TOK_PLUSEQ, TOK_MINUSEQ, TOK_STAREQ, TOK_SLASHEQ, TOK_PERCENTEQ,
-    TOK_AMPEQ, TOK_PIPEEQ, TOK_CARETEQ
+    TOK_AMPEQ, TOK_PIPEEQ, TOK_CARETEQ, TOK_SHLEQ, TOK_SHREQ
 } TokenKind;
 
 typedef struct Token {
@@ -257,7 +257,14 @@ typedef enum TypeKind {
     TY_ARRAY,         /* [T; N] */
     TY_TUPLE,         /* (A, B) or () */
     TY_FN,            /* fn(A) -> B */
-    TY_INFER          /* _ */
+    TY_INFER,         /* _ */
+    /* Only until generic.c is done; no later stage sees one of these. */
+    TY_PARAM,         /* T, a type parameter */
+    TY_ASSOC,         /* T::Item or <T as Trait>::Item: `inner` is T, `of_trait` the trait where it is said */
+    TY_DYN,           /* dyn Trait: `args` are the traits */
+    TY_IMPL,          /* impl Trait: the same */
+    TY_BIND,          /* Item = T, among the arguments of a trait */
+    TY_FNITEM         /* the type of a function that is given as a value: `item` */
 } TypeKind;
 
 struct TypeExpr {
@@ -269,6 +276,10 @@ struct TypeExpr {
     int arg_count;
     TypeExpr *inner;
     int64_t array_len;
+    TypeExpr *of_trait;
+    struct Item *item;
+    bool lasts;             /* `&'static T` */
+    bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here; what it points to is not looked at */
 };
 
@@ -355,6 +366,7 @@ typedef struct MatchArm {
     Expr *guard;
     Expr *body;
     Span span;
+    bool check_only;        /* of a variant that is */
 } MatchArm;
 
 typedef struct Param {
@@ -436,6 +448,7 @@ struct Expr {
     int closure_param_count;
     TypeExpr *closure_ret;
     bool moves;            /* `move |..|` */
+    Expr *origin;          /* a closure: what it is a copy of */
     /* Written out by closures.c */
     bool here;             /* the body of a closure or an `async` block with a `return` or a `?` in it: they leave only this, with its value */
     Item *home;            /* a closure, or a body that is written out in another function: the function whose names it uses */
@@ -446,9 +459,18 @@ struct Expr {
     bool checked;          /* the type checker has just been here: the next look takes what it found */
     MatchArm *as_result;   /* a match on an Option: its two arms if it turns out to be a Result */
     TypeExpr *want;        /* the type that is written where this goes, for `collect` and the like */
-    TypeExpr *turbofish;   /* `m::<T>(..)`, the last `::<T>` in a path */
     /* Resolved type name filled by Sema */
     char *resolved_type;
+    bool makes;            /* a place that is written to: `value["key"]` puts the key there */
+    TypeExpr *made;        /* what `serde_json::from_str(..)` and the like have to make, where the program says it */
+    TypeExpr *made_type;   /* the same as it stands there: `from_str::<T>(..)` */
+    /* Generics (generic.c) */
+    TypeExpr *on_type;     /* the type before the last `::`, where it is more than a name: `T::f`, `Stack::<i64>::new`, `<T as Trait>::f` */
+    TypeExpr **targs;      /* `f::<A, B>` */
+    int targ_count;
+    TypeExpr *known;       /* what generic.c found it to be */
+    bool as_plain;         /* a number that is matched behind a `&`: `known` is the reference, and later stages have the number */
+    struct Site *site;     /* and what it stands for */
     /* async and std::task, set by the parser */
     bool awaited;      /* `.await` was written after it: a task that is stopped leaves here */
     bool stop_scope;   /* the operation of task::timeout, or the body of an arm of select!: stopping leaves only this */
@@ -456,6 +478,7 @@ struct Expr {
     const char *here_type;  /* what a `here` block gives, once code generation has found out */
     bool spawns;       /* gives a JoinHandle */
     bool task_moves;   /* a task body takes what it uses; join! and select! copy it */
+    bool apart;        /* generic.c: a block around what has the `.await`, until the types are known */
     Item *task;        /* EXPR_CLOSURE: the body of a task, a function of its own */
 };
 
@@ -499,6 +522,9 @@ typedef struct StructField {
     bool is_ghost;
     Expr *ghost_inv;
     Span span;
+    Attr *attrs;
+    int attr_count;
+    struct Item *skip_if, *default_fn, *write_fn, *read_fn;  /* what `#[serde(skip_serializing_if = "f", default = "f", serialize_with = "f", deserialize_with = "f")]` names, where that is of this program */
 } StructField;
 
 typedef struct EnumVariant {
@@ -508,6 +534,10 @@ typedef struct EnumVariant {
     StructField *struct_fields;
     int struct_field_count;
     Span span;
+    Attr *attrs;
+    int attr_count;
+    bool is_default;        /* #[default] */
+    bool check_only;        /* of a type that generic items are only checked with */
 } EnumVariant;
 
 struct Item {
@@ -525,8 +555,6 @@ struct Item {
     bool is_method;
     char **generics;
     int generic_count;
-    TypeExpr **closures;    /* type parameters that are closures: the name, and in `inner` which */
-    int closure_count;
     /* Fn */
     Param *params;
     int param_count;
@@ -547,6 +575,8 @@ struct Item {
     bool is_axiom;
     bool takes_closure;     /* written out where it is called, with the closure in place; gone after the type checker */
     /* Struct */
+    bool is_unit;           /* `struct S;` */
+    struct Item *default_fn;
     StructField *fields;
     int field_count;
     bool is_linear;
@@ -573,6 +603,15 @@ struct Item {
     /* Extern block */
     Item **extern_fns;
     int extern_fn_count;
+    /* Generics: `generics` has the names of the type parameters */
+    TypeExpr **generic_defaults;
+    struct Bound { TypeExpr *of, *trait; } *bounds;  /* `T: Trait`, wherever it is written; for a trait `Self: Super` */
+    int bound_count;
+    TypeExpr *trait_ref, *target_ref;  /* impl: both as they are written */
+    bool check_only;        /* a generic function with stand-ins for its parameters: it is checked, and not compiled */
+    bool self_in_box;       /* a method with `self: Box<Self>` */
+    struct Item *of_impl;   /* of a method: where it is written */
+    struct Item *on_drop, *on_debug, *on_eq, *on_clone, *on_write, *on_read;  /* struct or enum: what it has of its own for these, where nobody wrote the call */
 };
 
 typedef struct ModuleAst {
@@ -596,6 +635,9 @@ typedef struct ModuleAst {
     bool default_total;
     bool default_never_panics;
     bool forbid_unsafe;
+    bool serde;             /* it names serde_json */
+    bool abstract;     /* it has type parameters, traits or the like: generic.c has work to do */
+    int callables;     /* how many `Fn(..)` are in it that are not written out */
 } ModuleAst;
 
 ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
@@ -622,6 +664,8 @@ typedef struct SemaProgram {
     int extern_fn_count;
     Item **all_impls;
     int impl_count;
+    Item **all_traits;
+    int trait_count;
     int unsafe_block_count;
     bool has_rust_dialect;
     /* By name, once the checker is done. `fns` as in all_fns, `types` as in all_structs and then all_enums, `methods` as in `method` below,
@@ -630,6 +674,20 @@ typedef struct SemaProgram {
     struct Method { Item *impl, *fn; } *method;
 } SemaProgram;
 
+/* ---- Type parameters and traits (generic.c) ----
+ * Every generic item is compiled once for each set of types it is used with. When this returns, `p` has only plain functions and types. */
+typedef struct MirProgram MirProgram;
+typedef struct GenericHost {
+    void *sema;
+    Item *(*fn)(void *sema, const Item *from, Expr *e);      /* the function an expression names; the expression is rewritten to its unique name */
+    Item *(*constant)(void *sema, const Item *from, Expr *e);
+    Item *aliases;
+} GenericHost;
+void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHost *host, DiagList *diags);
+/* After the borrow checker: takes out what was there only to be checked. */
+void clack_generics_checked(Arena *arena, SemaProgram *p, MirProgram *mir);
+/* Writes the names of concrete types in messages as a reader knows them: `Stack<i64>`. */
+void clack_generic_names(Arena *arena, DiagList *diags);
 /* ---- Closures and iterator chains (closures.c) ---- */
 typedef struct ClosureEnv {
     Arena *a; DiagList *d; void *sema; int *serial;
@@ -648,6 +706,12 @@ typedef struct ClosureEnv {
     bool (*own_type)(void *,const char *);           /* this is a type of the program */
     ModuleAst **ready;                               /* what closures.c has in Clack, once it is read */
 } ClosureEnv;
+bool clack_callable(const TypeExpr *t);   /* a trait that says what can be called: `Fn(A) -> B` */
+bool clack_to_call(const TypeExpr *t);    /* `dyn Fn(A) -> B`, `impl Fn(A) -> B` */
+bool clack_keeps(const char *method);     /* a method of the library that puts what it is given somewhere */
+bool clack_consumes(const char *method);  /* one that takes its receiver */
+/* Which parameters are closures that are written out where the function is called, for the functions of these modules. */
+void clack_closure_params(Arena *a, ModuleAst **m, int count);
 /* Writes e out as plain code if it is a chain or gives a closure to the library or calls one. False when it is something else. */
 bool clack_expand(const ClosureEnv *env,Expr *e);
 Expr *clack_hold(const ClosureEnv *env,Expr *closure,bool mut,Stmt ***lets,int *count);
@@ -658,6 +722,7 @@ size_t clack_plain_name(const char *name);  /* how much of a name stands in the 
 
 void clack_no_star(DiagList *diags,Expr *e);  /* `*p` of a raw pointer is refused */
 struct PackageSet;      /* package.h */
+void clack_index_names(Arena *arena, SemaProgram *p);
 bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
                       const char *base_dir, const struct PackageSet *packages, SemaProgram *out_prog, DiagList *diags);
 
@@ -767,10 +832,10 @@ typedef struct MirFunc {
     int unsafe_count;
 } MirFunc;
 
-typedef struct MirProgram {
+struct MirProgram {
     MirFunc *funcs;
     int func_count;
-} MirProgram;
+};
 
 /* Library methods that change what they are called on. */
 bool clack_mutates_receiver(const char *method);

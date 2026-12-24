@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Added
+- **Typed JSON as in Rust:** `#[derive(Serialize, Deserialize)]` with the `#[serde(..)]` attributes, `serde_json::from_str`, `to_string`, `to_value` and the like, `serde_json::Value`, `Map` and `json!`. Output, error text, line and column are those of serde_json. Nothing has to be added to a project.
+- `T: Serialize` and `T: DeserializeOwned` as bounds, `impl Serialize` and `impl Deserialize` of your own, and `serialize_with`, `deserialize_with` and `with`.
+- `r#type` and other names that are words of the language.
 - **`async fn`, `async` blocks and `.await`,** as ordinary code that waits where it stands, and **`std::task`**: `spawn`, `spawn_blocking`, `timeout`, `join`, `abort`, `is_finished`, with `join!` and `select!`. A task that is aborted, or whose time is up, leaves at its next waiting point and releases what it holds. Waits on sockets, processes, channels, sleeps and HTTP requests are cut short. [What differs from tokio](docs/async.md). `?` and `return` in an `async` block go to its end. A panic in a task is an `Err` for who waits for it, and the program goes on. Closures and chains work in tasks, and tasks in closures; `std::thread::spawn(move || ..)` is a task, too. A `#[linear]` value is checked through all of them.
 - **Channels of any type and semaphores for tasks**: `std::task::mpsc`, `oneshot`, `broadcast`, `watch` and `Semaphore`, with tokio's names. What a task still holds of them when it panics is released.
 - **`http::send`** with time limits, bearer and basic authorization, query and form fields, redirects, `https_only`, a size limit and downloads to a file. `HttpResponse` has a new field, `error_kind`, which tells time-outs, connection failures, TLS failures and error statuses apart.
@@ -10,6 +13,11 @@
 - **A [libc](library/libc) package:** the calls, constants and structs of the C library that programs use, under the names of Rust's `libc` crate, for macOS and Linux on arm64 and x86_64. Every call needs `unsafe`. A test compares them with what the C compiler says.
 - `#[link_name("symbol")]` on a declaration in `extern "C"` gives it another name in C, so that one symbol can have several signatures, as `objc_msgSend` does. Such a function takes `&str` as a `const char *` (a NUL byte inside is refused), `&Vec<u8>` and other lists of numbers as a pointer to them, and `fn(..)` as a callback: the name of a function of the program that takes and returns those numbers.
 - **Closures and iterator chains, as in Rust** ([guide](docs/guide.md#closures)): `v.iter().filter(|x| ..).map(|x| ..).collect()`, the closure methods of `Option`, `Result`, lists, maps and text, closures in variables, and functions that take one (`impl Fn(..)`, `&dyn Fn(..)`). The compiler writes them out as plain loops, and the borrow checker applies its rules to what they do.
+- **Closures that are kept** ([guide](docs/guide.md#closures-that-are-kept)): in a `Box<dyn Fn(..)>`, a struct or a list, returned as `impl Fn(..)`, as an `fn(A) -> B`, and in functions that call themselves. A closure that is only called is still written out and costs nothing.
+- **`std::thread::spawn(move || ..)`** with a `JoinHandle`: one kind of handle for threads and tasks. A closure that borrows something is refused there, and a panic is an `Err` for who joins it.
+- **Generic code with tasks:** `async` functions, tasks, channels and handles of type parameters, and closures that are values in tasks and channels.
+- An iterator of your own has the adapters `filter_map`, `flat_map`, `take_while`, `skip_while`, `map_while`, `step_by`, `inspect`, `peekable` and `by_ref`, and can be collected into a `Result`, an `Option`, a `String` or a `Map`.
+- `.and_then(Value::as_str)`, `.map(Into::into)`, `.map(i64::abs)` and `collect::<Result<Vec<_>, _>>()` find their types.
 - `as_ref()`, `as_mut()` and `as_deref()` of an `Option` or a `Result`, and `for x in option`.
 - **Patterns as in Rust:** structs (`P { a, b: x, .. }`, `P(a, b)`), patterns inside patterns, `|` at any depth, `name @ pattern`, `ref`, `ref mut`, `&x`, `[first, .., last]`, `..`, in parameters and in `for`; `matches!` with `|` and `if`.
 - A constant in a pattern stands for its value, also inside other patterns: `Some(FIRST | SECOND)`. One that is worked out, such as `3 + 4`, is still refused.
@@ -34,6 +42,10 @@
 - As in Rust, a block ends a `match` arm: `{ .. }` followed by `(a, b) =>` is no longer read as a call.
 
 ### Fixed
+- `?` in a closure or an `async` block converts the error with `From` where only the end of the block says its type. It gave the unconverted error.
+- `return Ok(true)` in a function that returns a `Result<i64, _>` is refused. It gave `Ok(1)`.
+- `let Pair { a, b } = p;` of a generic struct.
+- `s.find("x")?` went on with `-1` where there was nothing to find. It now returns `None`.
 - **A `#[linear]` value is checked where its type is only inferred** (soundness). `let t = mk()?;` and then nothing was accepted; so were values held in an `Option`, `Result`, list, tuple, enum or struct field, bound by a `match`, or handed out by a `for` loop. All of these are refused now, and so are copying such a value, writing over it, and leaving a loop over such values early. A struct that holds one is used up once each of them has been taken out. Reading a field of one is no longer reported as a second value that is never used. The rules hold through patterns, guards, labels, `break value`, `let`-`else`, `if let` chains and closures. Methods of the library that would lose or copy one, such as `unwrap_or`, are refused.
 - `drop(x)` now builds, and releases what x holds at once; it passed the checks and then failed in the C backend.
 - **A loop without `break` never ends,** so it fits any type: `fn f() -> Result<i64, String> { loop { return Ok(1); } }` no longer fails with `CL3003`. A `loop` left with `break value` has that value, and builds; the value was thrown away before.

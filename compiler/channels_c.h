@@ -1,5 +1,5 @@
 /* The channels and semaphores of std::task: what their functions take and give, and the C for them. Part of codegen_c.c. */
-typedef enum { SEND, RECV, ACQUIRE, CHANGED, LOOK, MORE, ASK } SyncDoes;
+typedef enum { SEND, RECV, ACQUIRE, CHANGED, PEEK, MORE, ASK } SyncDoes;
 /* `ms`: -1 waits, 0 does not. */
 typedef struct { Text of,name; int args; Text gives; SyncDoes does; int ms; Text symbol; } SyncFn;
 static const struct { Text path,name; } sync_types[]={
@@ -34,12 +34,12 @@ static const SyncFn sync_fns[]={
     {"BroadcastReceiver","try_recv",0,"Result<T,String>",RECV,0,NULL},
     {"BroadcastReceiver","resubscribe",0,"BroadcastReceiver<T>",ASK,0,"clack_sync_subscribe(%s)"},
     {"BroadcastReceiver","len",0,"usize",ASK,0,"(size_t)clack_sync_count(%s, 0)"},{"BroadcastReceiver","is_empty",0,"bool",ASK,0,"(clack_sync_count(%s, 0) == 0)"},
-    {"WatchSender","send",1,"Result<(),String>",SEND,0,NULL},{"WatchSender","borrow",0,"T",LOOK,0,"false"},
+    {"WatchSender","send",1,"Result<(),String>",SEND,0,NULL},{"WatchSender","borrow",0,"T",PEEK,0,"false"},
     {"WatchSender","subscribe",0,"WatchReceiver<T>",ASK,0,"clack_sync_subscribe(%s)"},{"WatchSender","closed",0,"()",CHANGED,-1,NULL},
     {"WatchSender","is_closed",0,"bool",ASK,0,"clack_sync_is_closed(%s)"},
     {"WatchSender","receiver_count",0,"usize",ASK,0,"(size_t)clack_sync_count(%s, 2)"},
     {"WatchReceiver","changed",0,"Result<(),String>",CHANGED,-1,NULL},{"WatchReceiver","has_changed",0,"bool",ASK,0,"clack_sync_unseen(%s)"},
-    {"WatchReceiver","borrow",0,"T",LOOK,0,"false"},{"WatchReceiver","borrow_and_update",0,"T",LOOK,0,"true"},
+    {"WatchReceiver","borrow",0,"T",PEEK,0,"false"},{"WatchReceiver","borrow_and_update",0,"T",PEEK,0,"true"},
     {"Semaphore","acquire",0,"Result<SemaphorePermit,String>",ACQUIRE,-1,NULL},{"Semaphore","acquire_owned",0,"Result<SemaphorePermit,String>",ACQUIRE,-1,NULL},
     {"Semaphore","acquire_many",1,"Result<SemaphorePermit,String>",ACQUIRE,-1,NULL},{"Semaphore","acquire_many_owned",1,"Result<SemaphorePermit,String>",ACQUIRE,-1,NULL},
     {"Semaphore","try_acquire",0,"Result<SemaphorePermit,String>",ACQUIRE,0,NULL},{"Semaphore","try_acquire_owned",0,"Result<SemaphorePermit,String>",ACQUIRE,0,NULL},
@@ -96,6 +96,7 @@ static bool inside(CG *g,Text t,Inside what,Seen_type **seen) {
     return false;
 }
 static bool has_inside(CG *g,Text t,Inside what) { Seen_type *seen=NULL; return inside(g,t,what,&seen); }
+static bool holds_ends(CG *g,Text t) { return has_inside(g,t,ENDS); }
 /* The ends of channels in v are held by this thread from now on, or by none. */
 static void own(CG *g,Value v,Text mine) {
     if (!has_inside(g,v.type,ENDS)) return;
@@ -112,7 +113,7 @@ static Value open_channel(CG *g,Expr *e,const Builtin *b,Text want) {
         return val("Semaphore",fmt(g,"clack_sync_static(\"%d:%u\", (int64_t)%s)",e->span.file_id,(unsigned)e->span.start,n.code));
     }
     if (eq(f->gives,"Semaphore")) return tmp(g,"Semaphore",fmt(g,"clack_sync_open(CLACK_PERMITS, (int64_t)%s, NULL, NULL, NULL)",eval(g,e->args[0],"usize").code));
-    Text t=e->callee && e->callee->turbofish?type(g,e->callee->turbofish):NULL,room="-1",first="NULL";
+    Text t=e->callee && e->callee->targ_count==1?type(g,e->callee->targs[0]):NULL,room="-1",first="NULL";
     if (!t || gaps(t)) t=generic(want,"Tuple") && arg(g,arg(g,want,0),0)?arg(g,arg(g,want,0),0):NULL;
     if (eq(f->symbol,"CLACK_WATCH")) {
         Value x=eval(g,e->args[0],t);
@@ -141,7 +142,7 @@ static Value sync_method(CG *g,Expr *e,Expr **args,int count,Value x,const SyncF
         return tmp(g,gives,code);
     }
     if (f->does==MORE) { line(g,"clack_sync_permits(%s, (int64_t)%s);",on,eval(g,args[0],"usize").code); return unit(); }
-    if (f->does==LOOK) {
+    if (f->does==PEEK) {
         if (nothing) return unit();
         r=tmp(g,t,NULL);
         line(g,"clack_sync_look(%s, &%s, %s);",on,r.code,f->symbol);

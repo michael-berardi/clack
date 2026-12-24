@@ -26,7 +26,9 @@ typedef struct Inner {
     const char *name;
     char *known;
 } Inner;
+typedef struct TypeParam { struct TypeParam *up; const char *name; } TypeParam;
 typedef struct Parser {
+    TypeParam *params, *lifetimes;  /* those that are known here */
     Arena *arena;
     DiagList *diags;
     ModuleAst *module;
@@ -46,6 +48,7 @@ typedef struct Parser {
     Span call;              /* where the outermost macro being expanded was called */
     int expanding, expansions;
     bool gone;              /* `#![cfg(..)]` leaves the file out */
+    bool foreign;           /* in `extern "C"`, where an `fn` is one of C */
 } Parser;
 
 static const Token *look(Parser *p, int offset) {
@@ -118,26 +121,29 @@ static void split_token(Parser *p, TokenKind remainder) {
     p->has_split = true;
 }
 static bool angle_end(Parser *p) {
-    return kind(p) == TOK_GT || kind(p) == TOK_SHR || kind(p) == TOK_GE;
+    return kind(p) == TOK_GT || kind(p) == TOK_SHR || kind(p) == TOK_GE || kind(p) == TOK_SHREQ;
 }
 static void close_angle(Parser *p) {
     if (kind(p) == TOK_SHR) split_token(p, TOK_GT);
     else if (kind(p) == TOK_GE) split_token(p, TOK_EQ);
+    else if (kind(p) == TOK_SHREQ) split_token(p, TOK_GE);
     else expect(p, TOK_GT);
 }
 
 /* Canonical token spelling for attributes, imports, and qualified names. */
-static char *join_tokens(Parser *p, int from, int to) {
+static char *spelled_tokens(Parser *p, int from, int to, bool quotes) {
     StrBuf sb = {0};
     for (int i = from; i < to; ++i) {
         const Token *t = &p->tokens->items[i];
         if (t->kind == TOK_AS) sb_push_str(&sb, " as ");
+        else if (quotes && t->kind == TOK_STR_LIT) { sb_push_char(&sb, '"'); sb_push_len(&sb, t->text, t->len); sb_push_char(&sb, '"'); }
         else sb_push_len(&sb, t->text, t->len);
     }
     char *s = arena_strndup(p->arena, sb.data, sb.len);
     sb_free(&sb);
     return s;
 }
+static char *join_tokens(Parser *p, int from, int to) { return spelled_tokens(p, from, to, false); }
 static char *known_as(Parser *p, char *n) {
     for (Inner *in = p->inner; in; in = in->up) if (!strcmp(in->name, n)) return in->known;
     return n;
@@ -208,7 +214,7 @@ static void attribute_body(Parser *p, Attr *out, Item *it) {
             if (kind(p) == TOK_RPAREN) nested--;
             take(p);
         }
-        a.arg = join_tokens(p, from, p->pos);
+        a.arg = spelled_tokens(p, from, p->pos, !strcmp(a.name, "serde"));  /* a name in quotes may have a comma in it */
         take(p);
     } else if (eat(p, TOK_EQ)) {
         if (kind(p) == TOK_EOF || kind(p) == TOK_RBRACKET) fail(p, "expected attribute value");
@@ -235,7 +241,7 @@ static void module_attr(ModuleAst *m, const Attr *a) {
         (!strcmp(a->name, "default") && attr_has(a, "never_panics"))) m->default_never_panics = true;
     if (!strcmp(a->name, "forbid") && attr_has(a, "unsafe_code")) m->forbid_unsafe = true;
 }
-static void item_attr(Item *it, const Attr *a) {
+static void item_attr(Parser *p, Item *it, const Attr *a) {
     const char *s = a->name;
     if (!strcmp(s, "total")) it->is_total = true;
     if (!strcmp(s, "never_panics")) it->is_never_panics = true;
@@ -246,18 +252,16 @@ static void item_attr(Item *it, const Attr *a) {
     if (!strcmp(s, "no_mangle")) it->is_no_mangle = true;
     if (!strcmp(s, "axiom")) it->is_axiom = true;
     if (!strcmp(s, "linear")) it->is_linear = true;
+    if (!strcmp(s, "derive") && (attr_has(a, "Default") || attr_has(a, "PartialOrd") || attr_has(a, "Ord"))) p->module->abstract = true;
     if (!strcmp(s, "repr") && attr_has(a, "C")) it->is_repr_c = true;
     if (!strcmp(s, "copy") || (!strcmp(s, "derive") && attr_has(a, "Copy"))) it->is_copy = true;
 }
-static void add_attr(Parser *p, Item *it, Attr a) {
-    item_attr(it, &a);
-    APPEND(p, it->attrs, it->attr_count, a);
-}
-/* One attribute of an item. `cfg_attr(c, a, b)` is `#[a] #[b]` where c holds and nothing where it does not. */
-static void item_attribute(Parser *p, Item *it) {
+/* One attribute of an item, a field or a variant, added to its list. `cfg_attr(c, a, b)` is `#[a] #[b]` where c holds and nothing where it does not. */
+static void one_attribute(Parser *p, Item *it, Attr **list, int *count) {
     const Token *t = p->tokens->items + p->pos;
     if (t[1].kind != TOK_LBRACKET || !text_is(&t[2], "cfg_attr") || t[3].kind != TOK_LPAREN) {
-        add_attr(p, it, attribute(p, it));
+        Attr a = attribute(p, it);
+        APPEND(p, *list, *count, a);
         return;
     }
     for (int i = 0; i < 4; ++i) take(p);
@@ -269,11 +273,16 @@ static void item_attribute(Parser *p, Item *it) {
             Attr a = {.span = here(p)};
             attribute_body(p, &a, it);
             a.span = through(p, a.span);
-            add_attr(p, it, a);
+            APPEND(p, *list, *count, a);
         } else while (kind(p) != TOK_COMMA && kind(p) != TOK_RPAREN && kind(p) != TOK_EOF) skip_tree(p);
     }
     expect(p, TOK_RPAREN);
     expect(p, TOK_RBRACKET);
+}
+static void item_attribute(Parser *p, Item *it) {
+    int before = it->attr_count;
+    one_attribute(p, it, &it->attrs, &it->attr_count);
+    for (int i = before; i < it->attr_count; ++i) item_attr(p, it, &it->attrs[i]);
 }
 
 static TypeExpr *parse_type(Parser *p);
@@ -287,11 +296,57 @@ static Expr *block(Parser *p);
 static Item *item(Parser *p, bool foreign);
 enum { BP_AND_LINK = 5 };  /* one above `&&`: a link of a chain ends there */
 
+static bool is_param(Parser *p, const char *n) {
+    for (TypeParam *t = p->params; t; t = t->up) if (!strcmp(t->name, n)) return true;
+    return false;
+}
+static void add_param(Parser *p, TypeParam **list, const char *n) {
+    TypeParam *t = NEW(p, TypeParam);
+    *t = (TypeParam){*list, n}; *list = t;
+}
+/* What a reference to another lifetime would mean is worked out by the borrow checker from what the function does, so the names say nothing it
+ * needs. They must exist all the same. */
+static bool lifetime(Parser *p) {
+    if (kind(p) != TOK_LABEL) return false;
+    const char *n = text(p, look(p, 0));
+    bool known = !strcmp(n, "'static") || !strcmp(n, "'_");
+    for (TypeParam *t = p->lifetimes; t && !known; t = t->up) known = !strcmp(t->name, n);
+    if (!known) diag_add(p->diags, DIAG_ERROR, "CL3005", here(p), "undeclared lifetime; name it in the `<..>` of the function or type", n);
+    take(p);
+    return true;
+}
+static TypeExpr *trait_type(Parser *p);
+/* `A + B + 'a`, as after `T:`, `impl` and `dyn`. */
+static void trait_list(Parser *p, TypeExpr *into) {
+    bool outlives = false;
+    do {
+        if (kind(p) != TOK_IDENT && kind(p) != TOK_LABEL && kind(p) != TOK_QUESTION && kind(p) != TOK_LPAREN && kind(p) != TOK_FOR && kind(p) != TOK_COLONCOLON) break;
+        if (lifetime(p)) { outlives = true; continue; }
+        bool around = eat(p, TOK_LPAREN);
+        bool loose = eat(p, TOK_QUESTION);  /* `?Sized` asks for nothing */
+        TypeExpr *t = trait_type(p);
+        if (around) expect(p, TOK_RPAREN);
+        if (!loose) APPEND(p, into->args, into->arg_count, t);
+        p->module->abstract |= !clack_callable(t) && strcmp(t->name, "Send") && strcmp(t->name, "Sync");
+    } while (eat(p, TOK_PLUS));
+    for (int i = 0; i < into->arg_count; ++i) {
+        into->args[i]->outlives = outlives;
+        if (i && clack_callable(into->args[i])) { TypeExpr *t = into->args[0]; into->args[0] = into->args[i]; into->args[i] = t; }  /* `Send + Fn()` */
+    }
+}
 static void type_args(Parser *p, TypeExpr *type) {
     expect(p, TOK_LT);
     while (!angle_end(p)) {
-        if (eat(p, TOK_LABEL)) { if (!eat(p, TOK_COMMA)) break; continue; }  /* a lifetime */
-        TypeExpr *arg = parse_type(p);
+        if (lifetime(p)) { if (!eat(p, TOK_COMMA)) break; continue; }
+        TypeExpr *arg;
+        if (kind(p) == TOK_IDENT && look(p, 1)->kind == TOK_EQ) {  /* `Item = T` */
+            arg = NEW(p, TypeExpr);
+            arg->kind = TY_BIND; arg->span = here(p); arg->name = name(p);
+            take(p); arg->inner = parse_type(p);
+        } else if (kind(p) == TOK_INT_LIT) {  /* what a `const N: usize` stands for */
+            arg = NEW(p, TypeExpr); char *n = arena_alloc(p->arena, 24);
+            *arg = (TypeExpr){.kind = TY_NAMED, .span = here(p), .name = n}; snprintf(n, 24, "%lld", (long long)take(p)->int_val);
+        } else arg = parse_type(p);
         APPEND(p, type->args, type->arg_count, arg);
         if (!eat(p, TOK_COMMA)) break;
     }
@@ -315,40 +370,15 @@ static bool cast_arguments(Parser *p) {
     }
 }
 
-/* `Fn(A) -> B`, also with `impl` or `dyn` before it and `+ Send` and the like after it: what a closure is. */
-static bool closure_type_ahead(Parser *p) {
-    int i = kind(p) == TOK_IMPL || text_is(look(p, 0), "dyn");
-    while (look(p, i)->kind == TOK_IDENT && look(p, i + 1)->kind == TOK_COLONCOLON) i += 2;
-    const Token *t = look(p, i);
-    return (text_is(t, "Fn") || text_is(t, "FnMut") || text_is(t, "FnOnce")) && look(p, i + 1)->kind == TOK_LPAREN;
-}
-static TypeExpr *closure_type(Parser *p, TypeExpr *ty) {
-    bool more = kind(p) == TOK_IMPL || text_is(look(p, 0), "dyn");
-    if (more) take(p);
-    while (look(p, 1)->kind == TOK_COLONCOLON) { take(p); take(p); }
-    ty->kind = TY_FN; ty->name = text(p, take(p));
-    expect(p, TOK_LPAREN);
-    while (kind(p) != TOK_RPAREN) {
-        TypeExpr *arg = parse_type(p);
-        APPEND(p, ty->args, ty->arg_count, arg);
-        if (!eat(p, TOK_COMMA)) break;
-    }
-    expect(p, TOK_RPAREN);
-    if (eat(p, TOK_ARROW)) ty->inner = parse_type(p);
-    while (more && eat(p, TOK_PLUS)) take(p);
-    return ty;
-}
 static TypeExpr *type_inner(Parser *p, bool cast) {
     enter(p);
     TypeExpr *ty = NEW(p, TypeExpr);
     Span start = here(p);
-    if (closure_type_ahead(p)) {
-        closure_type(p, ty); ty->span = through(p, start); --p->depth; return ty;
-    }
     if (kind(p) == TOK_AMP || kind(p) == TOK_ANDAND) {
         if (!eat(p, TOK_AMP)) split_token(p, TOK_AMP);
         ty->kind = TY_REF;
-        eat(p, TOK_LABEL);
+        ty->lasts = kind(p) == TOK_LABEL && text_is(look(p, 0), "'static");
+        ty->outlives = lifetime(p);
         ty->is_mut = eat(p, TOK_MUT);
         ty->inner = parse_type(p);
     } else if (kind(p) == TOK_STAR && (look(p, 1)->kind == TOK_CONST || look(p, 1)->kind == TOK_MUT)) {
@@ -373,6 +403,9 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         if (eat(p, TOK_SEMI)) {
             ty->kind = TY_ARRAY;
             if (kind(p) == TOK_INT_LIT) ty->array_len = take(p)->int_val;
+            else if (kind(p) == TOK_IDENT && look(p, 1)->kind == TOK_RBRACKET && is_param(p, text(p, look(p, 0)))) {
+                TypeExpr *n = NEW(p, TypeExpr); *n = (TypeExpr){.kind = TY_PARAM, .span = here(p)}; n->name = name(p); APPEND(p, ty->args, ty->arg_count, n);
+            }
             else { ty->array_len = -1; ty->name = path_name(p); APPEND(p, p->module->arrays, p->module->array_count, ty); }
         }
         expect(p, TOK_RBRACKET);
@@ -388,11 +421,38 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         }
         expect(p, TOK_RPAREN);
         if (fn && eat(p, TOK_ARROW)) ty->inner = parse_type(p);
+        p->module->callables += fn && !p->foreign;
         if (!fn && !comma && ty->arg_count == 1) ty = ty->args[0];
+    } else if (kind(p) == TOK_IMPL || (kind(p) == TOK_IDENT && text_is(look(p, 0), "dyn") && (look(p, 1)->kind == TOK_IDENT || look(p, 1)->kind == TOK_LPAREN || look(p, 1)->kind == TOK_FOR))) {
+        ty->kind = take(p)->kind == TOK_IMPL ? TY_IMPL : TY_DYN;
+        ty->span = start;
+        trait_list(p, ty);
+        if (!ty->arg_count) fail(p, "expected a trait");
+        p->module->callables += clack_to_call(ty);
+    } else if (eat(p, TOK_LT)) {  /* `<T as Trait>::Item` */
+        ty->kind = TY_ASSOC;
+        ty->inner = parse_type(p);
+        if (eat(p, TOK_AS)) ty->of_trait = trait_type(p);
+        close_angle(p); expect(p, TOK_COLONCOLON);
+        ty->name = name(p);
+        p->module->abstract = true;
+    } else if (is_name(kind(p)) && is_param(p, text(p, look(p, 0)))) {
+        ty->kind = TY_PARAM; ty->name = name(p);
+        while (eat(p, TOK_COLONCOLON)) {
+            TypeExpr *of = NEW(p, TypeExpr); *of = *ty; of->span = through(p, start);
+            *ty = (TypeExpr){.kind = TY_ASSOC, .inner = of, .name = name(p)};
+        }
+    } else if (kind(p) == TOK_SELF_UPPER && look(p, 1)->kind == TOK_COLONCOLON) {
+        take(p); take(p);
+        ty->kind = TY_ASSOC; ty->name = name(p);
+        ty->inner = NEW(p, TypeExpr);
+        *ty->inner = (TypeExpr){.kind = TY_NAMED, .name = "Self", .span = start};
+        p->module->abstract = true;
     } else {
         ty->name = eat(p, TOK_BANG) ? arena_strdup(p->arena, "!") : path_name(p);
         ty->kind = !strcmp(ty->name, "_") ? TY_INFER : TY_NAMED;
         if (kind(p) == TOK_LT && (!cast || cast_arguments(p))) type_args(p, ty);
+        if (!strcmp(ty->name, "Box") || (!strcmp(ty->name, "Option") && ty->arg_count == 1 && ty->args[0]->kind == TY_REF)) p->module->abstract = true;  /* `v.last()` lends there */
         if (ty->kind == TY_NAMED) APPEND(p, p->module->types, p->module->type_count, ty);
     }
     ty->span = through(p, start);
@@ -402,44 +462,78 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
 
 static TypeExpr *parse_type(Parser *p) { return type_inner(p, false); }
 
-/* Stage-0 retains parameter names; parse and validate bounds even though the
- * public AST has no separate nodes for them or for where predicates. */
-static TypeExpr *bounds(Parser *p) {  /* gives the one that says which closure it is */
-    TypeExpr *closure = NULL;
-    do {
-        eat(p, TOK_QUESTION);
-        if (eat(p, TOK_LABEL)) continue;
-        TypeExpr *one = parse_type(p);
-        if (one->kind == TY_FN && one->name) closure = one;
-        if (eat(p, TOK_LPAREN)) {
-            while (kind(p) != TOK_RPAREN) {
-                parse_type(p);
-                if (!eat(p, TOK_COMMA)) break;
-            }
-            expect(p, TOK_RPAREN);
-            if (eat(p, TOK_ARROW)) parse_type(p);
+/* A trait where one is asked for: `Name<A, Item = B>` or `Fn(A, B) -> C`, whose arguments are a tuple and whose `inner` is what it returns. */
+static TypeExpr *trait_type(Parser *p) {
+    if (eat(p, TOK_FOR)) {  /* `for<'a> Fn(&'a T)` */
+        expect(p, TOK_LT);
+        while (kind(p) == TOK_LABEL) { add_param(p, &p->lifetimes, text(p, take(p))); if (!eat(p, TOK_COMMA)) break; }
+        close_angle(p);
+    }
+    TypeExpr *t = NEW(p, TypeExpr);
+    t->kind = TY_NAMED; t->span = here(p);
+    t->name = path_name(p);
+    if (!strcmp(t->name, "DeserializeOwned") || !strcmp(t->name, "serde::de::DeserializeOwned") || !strcmp(t->name, "de::DeserializeOwned")) t->name = "Deserialize";  /* nothing that is read is borrowed */
+    if (kind(p) == TOK_LT) type_args(p, t);
+    else if (eat(p, TOK_LPAREN)) {
+        TypeExpr *all = NEW(p, TypeExpr);
+        all->kind = TY_TUPLE; all->span = t->span;
+        while (kind(p) != TOK_RPAREN) {
+            TypeExpr *one = parse_type(p);
+            APPEND(p, all->args, all->arg_count, one);
+            if (!eat(p, TOK_COMMA)) break;
         }
-    } while (eat(p, TOK_PLUS));
-    return closure;
+        expect(p, TOK_RPAREN);
+        APPEND(p, t->args, t->arg_count, all);
+        if (eat(p, TOK_ARROW)) t->inner = parse_type(p);
+    }
+    t->span = through(p, t->span);
+    return t;
 }
-static void named_closure(Parser *p, Item *it, const char *name, TypeExpr *closure) {
-    if (!closure) return;
-    TypeExpr *named = NEW(p, TypeExpr); *named = *closure; named->inner = closure; named->name = (char *)name;
-    APPEND(p, it->closures, it->closure_count, named);
+static void bounds(Parser *p, Item *it, TypeExpr *of) {
+    TypeExpr all = {0};
+    trait_list(p, &all);
+    for (int i = 0; i < all.arg_count; ++i) {
+        struct Bound b = {of, all.args[i]};
+        p->module->callables += clack_callable(all.args[i]);
+        APPEND(p, it->bounds, it->bound_count, b);
+    }
 }
 static void generics(Parser *p, Item *it) {
     if (!eat(p, TOK_LT)) return;
+    for (int i = 0, deep = 0; deep >= 0; ++i) {  /* a bound may name a parameter that comes after it */
+        TokenKind k = look(p, i)->kind;
+        if (k == TOK_EOF || k == TOK_LBRACE) break;
+        if (k == TOK_LT || k == TOK_LPAREN || k == TOK_LBRACKET) ++deep;
+        if (k == TOK_GT || k == TOK_RPAREN || k == TOK_RBRACKET) --deep;
+        if (k == TOK_SHR) deep -= 2;
+        if (deep || (i && look(p, i-1)->kind != TOK_COMMA)) continue;
+        if (k == TOK_IDENT) add_param(p, &p->params, text(p, look(p, i)));
+        if (k == TOK_CONST && look(p, i+1)->kind == TOK_IDENT) add_param(p, &p->params, text(p, look(p, i+1)));
+        if (k == TOK_LABEL) add_param(p, &p->lifetimes, text(p, look(p, i)));
+    }
     while (!angle_end(p)) {
-        if (eat(p, TOK_LABEL)) {  /* a lifetime: Clack works out how long a reference lives */
-            if (eat(p, TOK_COLON)) do eat(p, TOK_LABEL); while (eat(p, TOK_PLUS));
+        if (lifetime(p)) {
+            if (eat(p, TOK_COLON)) while (lifetime(p) && eat(p, TOK_PLUS)) {}
             if (!eat(p, TOK_COMMA)) break;
             continue;
         }
-        eat(p, TOK_CONST);
-        char *param = name(p);
-        APPEND(p, it->generics, it->generic_count, param);
-        if (eat(p, TOK_COLON)) named_closure(p, it, param, bounds(p));
-        if (eat(p, TOK_EQ)) parse_type(p);
+        bool number = eat(p, TOK_CONST);  /* `const N: usize` */
+        TypeExpr *of = NEW(p, TypeExpr);
+        *of = (TypeExpr){.kind = TY_PARAM, .span = here(p)};
+        of->name = name(p);
+        for (int i = 0; i < it->generic_count; ++i) if (!strcmp(it->generics[i], of->name)) fail(p, "this type parameter is there twice");
+        TypeExpr *otherwise = NULL; int count = it->generic_count;
+        APPEND(p, it->generics, it->generic_count, of->name);
+        if (number) {
+            expect(p, TOK_COLON);
+            if (kind(p) != TOK_IDENT || strcmp(text(p, look(p, 0)), "usize")) fail(p, "a number as a parameter is a `usize`");
+            take(p);
+            TypeExpr *is = NEW(p, TypeExpr); *is = (TypeExpr){.kind = TY_NAMED, .name = "Length__", .span = of->span};
+            struct Bound b = {of, is}; APPEND(p, it->bounds, it->bound_count, b);
+            if (kind(p) == TOK_EQ) fail(p, "a number as a parameter has no default; write it where the type is used");
+        } else if (eat(p, TOK_COLON)) bounds(p, it, of);
+        if (eat(p, TOK_EQ)) otherwise = parse_type(p);
+        APPEND(p, it->generic_defaults, count, otherwise);
         if (!eat(p, TOK_COMMA)) break;
     }
     close_angle(p);
@@ -447,15 +541,18 @@ static void generics(Parser *p, Item *it) {
 static void where_clause(Parser *p, Item *it) {
     if (!eat(p, TOK_WHERE)) return;
     do {
+        if (lifetime(p)) { expect(p, TOK_COLON); while (lifetime(p) && eat(p, TOK_PLUS)) {} continue; }
+        if (kind(p) == TOK_FOR) fail(p, "write `for<'a>` before the trait");
         TypeExpr *of = parse_type(p);
         expect(p, TOK_COLON);
-        named_closure(p, it, of->name ? of->name : "", bounds(p));
-    } while (eat(p, TOK_COMMA) && is_name(kind(p)));
+        bounds(p, it, of);
+    } while (eat(p, TOK_COMMA) && (is_name(kind(p)) || kind(p) == TOK_LABEL || kind(p) == TOK_LT || kind(p) == TOK_AMP || kind(p) == TOK_LBRACKET || kind(p) == TOK_LPAREN));
 }
 
 static Param parameter(Parser *p, bool closure) {
     Param param = {.span = here(p)};
     bool ref = eat(p, TOK_AMP);
+    if (ref) lifetime(p);
     param.is_mut = eat(p, TOK_MUT);
     param.is_self = kind(p) == TOK_SELF_LOWER;
     if (ref && !param.is_self) fail(p, "only `self` may have a reference prefix here");
@@ -1229,11 +1326,6 @@ static bool is_task_path(const Expr *e, const char *what) {
     if (!e || e->kind != EXPR_PATH || e->path_len < 2 || e->path_len > 3) return false;
     return !strcmp(e->path_segs[e->path_len - 2], "task") && !strcmp(e->path_segs[e->path_len - 1], what);
 }
-/* `std::thread::spawn(|| ..)`, or with a name for the closure, is a task. With two arguments it is the older `spawn(function, number)`. */
-static bool is_thread_spawn(const Expr *e, const Expr *arg) {
-    return e->kind == EXPR_PATH && (e->path_len == 2 || e->path_len == 3) && !strcmp(e->path_segs[e->path_len - 2], "thread") &&
-        !strcmp(e->path_segs[e->path_len - 1], "spawn") && (arg->kind == EXPR_CLOSURE || arg->kind == EXPR_IDENT);
-}
 static char *temporary(Parser *p, const char *what) {
     char *n = arena_alloc(p->arena, 40);
     snprintf(n, 40, "cl_%s%d_%d", what, p->module->file_id, ++p->lifted);
@@ -1474,12 +1566,60 @@ static void names_in_text(Parser *p, Expr *e) {
     } else e->arg_count = given;
     sb_free(&out);
 }
+static char *join_path(Parser *p, const Expr *e) {
+    StrBuf path = {0};
+    for (int i = 0; i < e->path_len; ++i) { if (i) sb_push_str(&path, "::"); sb_push_str(&path, e->path_segs[i]); }
+    char *s = arena_strndup(p->arena, path.data, path.len);
+    sb_free(&path);
+    return s;
+}
 static Expr *flag(Parser *p, bool value, Span at) {
     Expr *e = node(p, EXPR_BOOL, at);
     e->bool_val = value;
     return e;
 }
 static Expr *matches_macro(Parser *p, Span at);
+/* `json!({ "key": value, .. })` calls what serde_json makes of it: an object of keys and values by turns, a list, null, or any value. */
+static Expr *json_call(Parser *p, char *what, Span at) {
+    Expr *e = node(p, EXPR_CALL, at), *f = node(p, EXPR_PATH, at);
+    APPEND(p, f->path_segs, f->path_len, "serde_json");
+    APPEND(p, f->path_segs, f->path_len, what);
+    size_t n = strlen(what) + sizeof("serde_json::");
+    f->str_val = arena_alloc(p->arena, n);
+    snprintf(f->str_val, n, "serde_json::%s", what);
+    e->callee = f;
+    return e;
+}
+static Expr *json_value(Parser *p) {
+    Span at = here(p);
+    bool object = kind(p) == TOK_LBRACE;
+    if (object || kind(p) == TOK_LBRACKET) {
+        TokenKind close = object ? TOK_RBRACE : TOK_RBRACKET;
+        Expr *e = json_call(p, object ? "object__" : "array__", at);
+        take(p);
+        while (kind(p) != close) {
+            if (object) { Expr *key = expression(p); expect(p, TOK_COLON); APPEND(p, e->args, e->arg_count, key); }
+            Expr *value = json_value(p);
+            APPEND(p, e->args, e->arg_count, value);
+            if (!eat(p, TOK_COMMA)) break;
+        }
+        expect(p, close);
+        return finish(p, e);
+    }
+    if (kind(p) == TOK_IDENT && !strcmp(text(p, look(p, 0)), "null")) { take(p); return finish(p, json_call(p, "null__", at)); }
+    Expr *e = json_call(p, "value__", at), *value = expression(p);
+    APPEND(p, e->args, e->arg_count, value);
+    return finish(p, e);
+}
+static Expr *json_macro(Parser *p) {
+    TokenKind open = kind(p), close = open == TOK_LPAREN ? TOK_RPAREN : open == TOK_LBRACE ? TOK_RBRACE : TOK_RBRACKET;
+    if (open != TOK_LPAREN && open != TOK_LBRACE && open != TOK_LBRACKET) fail(p, "expected a delimited macro argument list");
+    take(p);
+    Expr *e = json_value(p);
+    eat(p, TOK_COMMA);
+    expect(p, close);
+    return e;
+}
 static Expr *expanded_expr(Parser *p, const ClackMacro *m, Span at) {
     Stream was = read_from(p, expansion(p, m, at));
     ++p->expanding;
@@ -1556,15 +1696,39 @@ static Expr *built_in(Parser *p, Expr *e) {
 }
 static Expr *path_expr(Parser *p, bool allow_struct) {
     Expr *e = node(p, EXPR_IDENT, here(p));
-    eat(p, TOK_COLONCOLON);
-    char *seg = known_as(p, name(p));
+    char *seg;
+    if (eat(p, TOK_LT)) {  /* `<T as Trait>::f` */
+        e->on_type = parse_type(p);
+        seg = e->on_type->name ? e->on_type->name : "_";
+        if (eat(p, TOK_AS)) { TypeExpr *t = NEW(p, TypeExpr), *of = e->on_type; *t = *of; t->of_trait = trait_type(p); e->on_type = t; }
+        close_angle(p);
+        if (kind(p) != TOK_COLONCOLON) fail(p, "expected `::`");
+        p->module->abstract = true;
+    } else {
+        eat(p, TOK_COLONCOLON);
+        seg = known_as(p, name(p));
+        if (kind(p) == TOK_COLONCOLON && is_param(p, seg)) {
+            e->on_type = NEW(p, TypeExpr);
+            *e->on_type = (TypeExpr){.kind = TY_PARAM, .name = seg, .span = e->span};
+        }
+        if (!strcmp(seg, "Box")) p->module->abstract = true;
+    }
     e->str_val = seg;
     while (eat(p, TOK_COLONCOLON)) {
+        if (kind(p) == TOK_IDENT && !strcmp(text(p, look(p, 0)), "try_from")) p->module->abstract = true;
         if (kind(p) == TOK_LT) {
             TypeExpr args = {0};
             type_args(p, &args);
-            e->turbofish = args.arg_count == 1 ? args.args[0] : NULL;
+            if (kind(p) != TOK_COLONCOLON) { if (args.arg_count == 1) e->made_type = args.args[0]; e->targs = args.args; e->targ_count = args.arg_count; continue; }
+            e->on_type = NEW(p, TypeExpr);
+            *e->on_type = (TypeExpr){.kind = TY_NAMED, .name = e->path_len ? join_path(p, e) : seg, .args = args.args, .arg_count = args.arg_count, .span = e->span};
+            APPEND(p, p->module->types, p->module->type_count, e->on_type);
             continue;
+        }
+        if (e->on_type && e->path_len > 1) {  /* `T::Item::f` */
+            TypeExpr *t = NEW(p, TypeExpr);
+            *t = (TypeExpr){.kind = TY_ASSOC, .inner = e->on_type, .name = seg, .span = e->span};
+            e->on_type = t;
         }
         if (!e->path_len) APPEND(p, e->path_segs, e->path_len, e->str_val);
         seg = name(p);
@@ -1580,6 +1744,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         e->str_val = arena_strdup(p->arena, path.data);
         sb_free(&path);
     }
+    if (!strcmp(seg, "json") && kind(p) == TOK_BANG) { take(p); return json_macro(p); }
     if (kind(p) == TOK_BANG && !strcmp(seg, "select") && look(p, 1)->kind == TOK_LBRACE) {
         take(p);
         return finish(p, selected(p, e->span));
@@ -1836,7 +2001,7 @@ static int binding(TokenKind op) {
     switch (op) {
     case TOK_EQ: case TOK_PLUSEQ: case TOK_MINUSEQ: case TOK_STAREQ:
     case TOK_SLASHEQ: case TOK_PERCENTEQ: case TOK_AMPEQ: case TOK_PIPEEQ:
-    case TOK_CARETEQ: return BP_ASSIGN;
+    case TOK_CARETEQ: case TOK_SHLEQ: case TOK_SHREQ: return BP_ASSIGN;
     case TOK_DOTDOT: case TOK_DOTDOTEQ: return BP_RANGE;
     case TOK_OROR: return BP_OR;
     case TOK_ANDAND: return BP_AND;
@@ -1993,9 +2158,10 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         e->callee = left;
         int before = p->exits;
         arguments(p, e, TOK_RPAREN);
+        const char *f = left->path_len ? left->path_segs[left->path_len - 1] : left->kind == EXPR_IDENT ? left->str_val : NULL;
+        if (f && e->arg_count == 1 && !strcmp(f, "spawn")) p->module->abstract = true;  /* a thread with a closure */
         if (e->arg_count == 1 && (is_task_path(left, "spawn") || is_task_path(left, "spawn_blocking")))
             return spawned(p, finish(p, e));
-        if (e->arg_count == 1 && is_thread_spawn(left, e->args[0])) return spawned(p, finish(p, e));
         if (e->arg_count == 2 && is_task_path(left, "timeout")) {
             no_exits(p, p->exits != before, finish(p, e));
             return timed(p, finish(p, e));
@@ -2008,10 +2174,12 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         e->lhs = left;
         e->method_name = kind(p) == TOK_INT_LIT ? text(p, take(p)) : name(p);
         e->str_val = e->method_name;
+        if (!strcmp(e->method_name, "try_into")) p->module->abstract = true;
         if (eat(p, TOK_COLONCOLON)) {
             TypeExpr args = {0};
             type_args(p, &args);
-            if (args.arg_count) e->turbofish = args.args[0];
+            e->targs = args.args; e->targ_count = args.arg_count;
+            if (strcmp(e->method_name, "collect") && strcmp(e->method_name, "sum") && strcmp(e->method_name, "product")) p->module->abstract = true;
         }
         if (eat(p, TOK_LPAREN)) {
             e->kind = EXPR_METHOD_CALL;
@@ -2077,22 +2245,8 @@ static bool visibility(Parser *p) {
     }
     return true;
 }
-/* A function that takes a closure is written out where it is called. There every type is known, so its type parameters are left open. */
-static void with_closures(Parser *p, Item *it, int first_type) {
-    for (int i = 0; i < it->param_count; i++) {
-        TypeExpr *t = it->params[i].type;
-        while (t && t->kind == TY_REF) t = t->inner;
-        for (int k = 0; t && t->kind == TY_NAMED && k < it->closure_count; k++) if (!strcmp(t->name, it->closures[k]->name)) { *t = *it->closures[k]->inner; break; }
-        if (t && t->kind == TY_FN && t->name) it->takes_closure = true;
-    }
-    if (!it->takes_closure) return;
-    for (int i = first_type; i < p->module->type_count; i++) for (int k = 0; k < it->generic_count; k++)
-        if (p->module->types[i]->kind == TY_NAMED && !strcmp(p->module->types[i]->name, it->generics[k])) { p->module->types[i]->kind = TY_INFER; p->module->types[i]->name = arena_strdup(p->arena, "_"); }
-    it->generic_count = 0;
-}
 static void function(Parser *p, Item *it) {
     it->kind = ITEM_FN;
-    int first_type = p->module->type_count;
     it->name = name(p);
     it->is_total |= p->module->default_total;
     it->is_never_panics |= p->module->default_never_panics;
@@ -2130,7 +2284,6 @@ static void function(Parser *p, Item *it) {
         for (int i = 0; i < it->body->stmt_count; ++i) APPEND(p, apart, apart_count, it->body->stmts[i]);
         it->body->stmts = apart; it->body->stmt_count = apart_count;
     }
-    with_closures(p, it, first_type);
 }
 
 static void fields(Parser *p, StructField **list, int *count, bool tuple_form) {
@@ -2139,7 +2292,7 @@ static void fields(Parser *p, StructField **list, int *count, bool tuple_form) {
         skip_unbuilt(p, true);
         if (kind(p) == close) break;
         StructField f = {.span = here(p)};
-        while (kind(p) == TOK_HASH) attribute(p, NULL);
+        while (kind(p) == TOK_HASH) one_attribute(p, NULL, &f.attrs, &f.attr_count);
         f.is_pub = visibility(p);
         f.is_ghost = eat(p, TOK_GHOST);
         if (tuple_form) {
@@ -2163,7 +2316,7 @@ static void structure(Parser *p, Item *it) {
     it->name = name(p);
     generics(p, it);
     where_clause(p, it);
-    if (eat(p, TOK_SEMI)) return;
+    if (eat(p, TOK_SEMI)) { it->is_unit = true; return; }
     bool tuple_form = eat(p, TOK_LPAREN);
     if (!tuple_form) expect(p, TOK_LBRACE);
     fields(p, &it->fields, &it->field_count, tuple_form);
@@ -2179,7 +2332,8 @@ static void enumeration(Parser *p, Item *it) {
         skip_unbuilt(p, true);
         if (kind(p) == TOK_RBRACE) break;
         EnumVariant v = {.span = here(p)};
-        while (kind(p) == TOK_HASH) attribute(p, NULL);
+        while (kind(p) == TOK_HASH) one_attribute(p, NULL, &v.attrs, &v.attr_count);
+        for (int i = 0; i < v.attr_count; ++i) v.is_default |= !strcmp(v.attrs[i].name, "default");
         v.name = name(p);
         if (eat(p, TOK_LPAREN)) {
             while (kind(p) != TOK_RPAREN) {
@@ -2217,9 +2371,9 @@ static void members(Parser *p, Item ***list, int *count, bool foreign) {
     p->macros = macros;
 }
 
-static char *impl_type(Parser *p) {
+static char *impl_type(Parser *p, TypeExpr **whole) {
     int from = p->pos;
-    TypeExpr *type = parse_type(p);
+    TypeExpr *type = *whole = parse_type(p);
     if (type->kind == TY_NAMED) return type->name;
     return join_tokens(p, from, p->pos);
 }
@@ -2228,14 +2382,21 @@ static void implementation(Parser *p, Item *it, bool trait) {
         it->kind = ITEM_TRAIT;
         it->name = it->trait_name = name(p);
         generics(p, it);
-        if (eat(p, TOK_COLON)) bounds(p);
+        TypeExpr *self = NEW(p, TypeExpr);
+        *self = (TypeExpr){.kind = TY_NAMED, .name = "Self", .span = it->span};
+        if (eat(p, TOK_COLON)) bounds(p, it, self);
+        p->module->abstract = true;
     } else {
         it->kind = ITEM_IMPL;
         generics(p, it);
-        char *first = impl_type(p);
+        char *first = impl_type(p, &it->target_ref);
         if (eat(p, TOK_FOR)) {
             it->trait_name = first;
-            it->target_type = impl_type(p);
+            it->trait_ref = it->target_ref;
+            if (it->trait_ref->kind != TY_NAMED) fail(p, "expected a trait");
+            --p->module->type_count;  /* it is not a type */
+            p->module->abstract = true;
+            it->target_type = impl_type(p, &it->target_ref);
         } else it->target_type = first;
         it->name = it->target_type;
         if (eat(p, TOK_AS)) it->impl_alias = name(p);
@@ -2268,6 +2429,7 @@ static void use_tree(Parser *p) {
 
 static Item *item(Parser *p, bool foreign) {
     enter(p);
+    TypeParam *params = p->params, *lifetimes = p->lifetimes;
     Item *it = NEW(p, Item);
     it->span = here(p);
     while (kind(p) == TOK_HASH) item_attribute(p, it);
@@ -2284,7 +2446,9 @@ static Item *item(Parser *p, bool foreign) {
             if (contract) fail(p, "a contract attribute belongs on a function");
             it->kind = ITEM_EXTERN_BLOCK;
             it->name = arena_strdup(p->arena, "extern");
+            p->foreign = true;
             members(p, &it->extern_fns, &it->extern_fn_count, it->is_extern_c);
+            p->foreign = false;
             it->span = through(p, it->span);
             --p->depth;
             return it;
@@ -2313,7 +2477,11 @@ static Item *item(Parser *p, bool foreign) {
         it->kind = ITEM_TYPE_ALIAS;
         it->name = name(p);
         generics(p, it);
-        if (eat(p, TOK_COLON)) bounds(p);
+        if (eat(p, TOK_COLON)) {
+            TypeExpr *of = NEW(p, TypeExpr);
+            *of = (TypeExpr){.kind = TY_NAMED, .name = it->name, .span = it->span};
+            bounds(p, it, of);
+        }
         where_clause(p, it);
         if (eat(p, TOK_EQ)) it->value_type = parse_type(p);
         expect(p, TOK_SEMI);
@@ -2339,6 +2507,8 @@ static Item *item(Parser *p, bool foreign) {
     }
     default: fail(p, "expected an item declaration");
     }
+    p->params = params; p->lifetimes = lifetimes;
+    if (it->kind != ITEM_FN) p->module->abstract |= it->generic_count > 0;  /* of a function once it is known which of them are closures */
     it->span = through(p, it->span);
     --p->depth;
     return it;
@@ -2353,6 +2523,7 @@ static void top_level(Parser *p) {
         p->tokens = source;
         p->expanding = 0;
         p->depth = 0;
+        p->params = p->lifetimes = NULL;
         p->has_split = false;
         p->inner = NULL; p->items = &p->module->items; p->item_count = &p->module->item_count;
         p->pos = start;
@@ -2383,6 +2554,11 @@ ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
     m->file_id = file_id;
     m->name = arena_strdup(arena, mod_name ? mod_name : "root");
     m->rust_dialect = tokens->items[tokens->count-1].int_val != 0;
+    for (int i = 0; i < tokens->count && !m->serde; ++i) m->serde = (tokens->items[i].len == 10 || tokens->items[i].len == 5) && !memcmp(tokens->items[i].text, "serde_json", tokens->items[i].len);
+    for (int i = 0; m->serde && mod_name && i < tokens->count; ++i) {
+        const Token *t = &tokens->items[i];
+        if (t->len == 12 && (!memcmp(t->text, "JsonWriter__", 12) || !memcmp(t->text, "JsonReader__", 12))) diag_add(diags, DIAG_ERROR, "CL3003", t->span, "this name is kept for the language", NULL);
+    }
     Parser p = {.arena = arena, .diags = diags, .module = m, .tokens = tokens, .items = &m->items, .item_count = &m->item_count};
     while (kind(&p) != TOK_EOF) {
         if (!eat(&p, TOK_SEMI)) top_level(&p);

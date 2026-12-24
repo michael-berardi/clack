@@ -341,10 +341,38 @@ static bool shared_first(Expr *over) { return outermost(over->full,ty(over))!=RE
  * a shared reference on the way. A reference into such a binding ends with the binding. */
 static bool frozen_root(Lower *,Expr *);
 static bool binds_copies(Lower *l,Expr *over) { return clack_reach(over)==REACH_SHARED || frozen_root(l,over); }
+/* serde_json::Value, which is indexed */
+static bool json_type(Lower *l,TypeExpr *t) {
+    if (!t || t->kind!=TY_NAMED || !t->name || strncmp(t->name,"Value",5)) return false;
+    for (int i=0;i<l->s->enum_count;i++) { const Item *it=l->s->all_enums[i]; if (eq(it->name,t->name)) return eq(it->module,"serde_json") && eq(it->source_name,"Value"); }
+    return false;
+}
+static TypeExpr *serde_named(Lower *l,const char *name) {
+    for (int i=0;i<l->s->enum_count;i++) { Item *it=l->s->all_enums[i]; if (eq(it->module,"serde_json") && eq(it->source_name,name)) return new_type(l,TY_NAMED,it->name,NULL); }
+    for (int i=0;i<l->s->struct_count;i++) { Item *it=l->s->all_structs[i]; if (eq(it->module,"serde_json") && eq(it->source_name,name)) return new_type(l,TY_NAMED,it->name,NULL); }
+    return NULL;
+}
+/* What a function of serde_json gives. NULL where it is not known what it has to make. */
+static TypeExpr *serde_result(Lower *l,Expr *e,const char *n) {
+    size_t len=strlen(n); TypeExpr *made=NULL;
+    if (eq(n,"put__") || eq(n,"part__") || eq(n,"begin__") || eq(n,"end__")) return container_of(l,"Result",new_type(l,TY_TUPLE,NULL,NULL),serde_named(l,"Error"));
+    if (eq(n,"read__")) return e->made?container_of(l,"Result",e->made,serde_named(l,"Error")):NULL;
+    if (len>2 && eq(n+len-2,"__")) return serde_named(l,"Value");
+    if (!strncmp(n,"pointer",7)) {
+        TypeExpr *to=new_type(l,TY_REF,NULL,serde_named(l,"Value")); to->is_mut=eq(n,"pointer_mut");
+        return container_of(l,"Option",to,NULL);
+    }
+    if (!strncmp(n,"from_",5)) made=e->made;
+    else if (eq(n,"to_value")) made=serde_named(l,"Value");
+    else if (!strncmp(n,"to_string",9)) made=new_type(l,TY_NAMED,"String",NULL);
+    else if (!strncmp(n,"to_vec",6)) made=container_of(l,"Vec",new_type(l,TY_NAMED,"u8",NULL),NULL);
+    return made?container_of(l,"Result",made,serde_named(l,"Error")):NULL;
+}
 static TypeExpr *element_type(Lower *l,TypeExpr *t) {
     t=behind_refs(t);
     if (!t || hole(t,LIBRARY)) return t;
     if (t->kind==TY_ARRAY || t->kind==TY_SLICE) return t->inner;
+    if (json_type(l,t)) return t;  /* `value["key"]` is one, too */
     if (t->kind==TY_NAMED && (eq(t->name,"String") || eq(t->name,"str") || eq(t->name,"Json"))) return new_type(l,TY_INFER,LIBRARY,NULL);
     if (t->kind==TY_NAMED && (eq(t->name,"Option") || eq(t->name,"Result")) && t->arg_count) return element_type(l,t->args[0]);  /* unwrapped on the way */
     if (t->kind==TY_NAMED && eq(t->name,"Map") && t->arg_count==2) return t->args[1];
@@ -410,6 +438,7 @@ static TypeExpr *lent_element(Lower *l,TypeExpr *held) {
 }
 /* Methods that take their receiver by value and give what it held. */
 static bool consumes(const char *n) { return n && (!strncmp(n,"unwrap",6) || eq(n,"expect") || eq(n,"ok") || eq(n,"err") || eq(n,"into_iter")); }
+bool clack_consumes(const char *n) { return consumes(n); }
 /* What a method of the library's own types returns; NULL for those not listed. */
 static TypeExpr *library_result(Lower *l,TypeExpr *on,const char *n) {
     static const char *const own[]={"len","is_empty","keys","remove","contains","contains_key","has","join","is_some","is_none","is_ok","is_err",NULL};
@@ -917,28 +946,33 @@ static bool takes(Lower *l,Pattern *p,TypeExpr *whole) {
     return false;
 }
 /* A `Json` can be changed through a `&`, unlike everything else. A name for part of one, or of what holds one, stays a copy. */
-static bool holds_json(Lower *l,TypeExpr *t,int depth) {
-    if (!t || depth>6) return true;
+typedef struct Within { const char *name; struct Within *next; } Within;  /* the types that have been looked into */
+static bool json_in(Lower *l,TypeExpr *t,Within **in) {
+    if (!t) return true;
     if (t->kind==TY_NAMED && eq(t->name,"Json")) return true;
     if (t->kind==TY_INFER) return true;
-    for (int i=0;i<t->arg_count;i++) if (holds_json(l,t->args[i],depth+1)) return true;
-    if (t->inner && holds_json(l,t->inner,depth+1)) return true;
-    if (t->kind==TY_NAMED && !t->arg_count) NAMED(i,l->s->types,t->name) {
+    for (int i=0;i<t->arg_count;i++) if (json_in(l,t->args[i],in)) return true;
+    if (t->inner && json_in(l,t->inner,in)) return true;
+    if (t->kind!=TY_NAMED || t->arg_count) return false;
+    for (const Within *w=*in;w;w=w->next) if (eq(w->name,t->name)) return false;  /* a type that has itself in it: the rest of it answers */
+    Within *now=arena_alloc(l->a,sizeof(*now)); *now=(Within){t->name,*in}; *in=now;
+    NAMED(i,l->s->types,t->name) {
         Item *s=struct_at(l->s,i),*en=enum_at(l->s,i);
-        for (int j=0;s && j<s->field_count;j++) if (holds_json(l,s->fields[j].type,depth+1)) return true;
+        for (int j=0;s && j<s->field_count;j++) if (json_in(l,s->fields[j].type,in)) return true;
         for (int j=0;en && j<en->variant_count;j++) {
-            for (int k=0;k<en->variants[j].tuple_count;k++) if (holds_json(l,en->variants[j].tuple_types[k],depth+1)) return true;
-            for (int k=0;k<en->variants[j].struct_field_count;k++) if (holds_json(l,en->variants[j].struct_fields[k].type,depth+1)) return true;
+            for (int k=0;k<en->variants[j].tuple_count;k++) if (json_in(l,en->variants[j].tuple_types[k],in)) return true;
+            for (int k=0;k<en->variants[j].struct_field_count;k++) if (json_in(l,en->variants[j].struct_fields[k].type,in)) return true;
         }
     }
     return false;
 }
+static bool holds_json(Lower *l,TypeExpr *t) { Within *seen=NULL; return json_in(l,t,&seen); }
 /* Whether what is matched is a place behind a `&` that a variable leads to: the names are references into it, as in Rust. */
 static bool window_on(Lower *l,Expr *of,int value) {
     if (!of || value<0 || l->f->ast_item->generic_count) return false;
     if (l->f->locals[value].window) return true;
     TypeExpr *t=full_type(l,value);
-    if (!t || t->kind!=TY_REF || t->is_mut || holds_json(l,t,0)) return false;
+    if (!t || t->kind!=TY_REF || t->is_mut || holds_json(l,t)) return false;
     bool through;
     if (of->kind==EXPR_UNARY && of->op==TOK_AMP) return place_root(l,operand(of),&through)>=0;
     /* A parameter that is a `&` is a pointer. What a variable holds may be a copy that only reads like one. */
@@ -1262,7 +1296,7 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
         else if (e->by_ref && all && all->kind==TY_REF && !all->is_mut) typed(l,fv,new_type(l,TY_REF,NULL,or_unsaid(l,element_type(l,all))));
         else if (binds_copies(l,e->for_iter) || behind) {
             TypeExpr *list=behind_refs(all);
-            e->window=(behind || window_on(l,e->for_iter,it)) && list && (list->kind==TY_ARRAY || list->kind==TY_SLICE || (list->kind==TY_NAMED && eq(list->name,"Vec"))) && !holds_json(l,list,0);
+            e->window=(behind || window_on(l,e->for_iter,it)) && list && (list->kind==TY_ARRAY || list->kind==TY_SLICE || (list->kind==TY_NAMED && eq(list->name,"Vec"))) && !holds_json(l,list);
             next->bin_op=TOK_AMP; all=list;
             seen_through(l,fv,all?element_type(l,all):NULL,e->for_iter);
             if (e->window && fv>=0) { l->f->locals[fv].window=true; if (sole(l->s,full_type(l,fv))!=1) l->f->locals[fv].is_copy=true; }
@@ -1638,7 +1672,8 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     if (eq(n,"prove") && e->kind==EXPR_MACRO_CALL && e->arg_count==1) { emit(l,MIR_PROVE,-1,-1,-1,e->args[0]); return -1; }
     int count=e->arg_count+(int)method;
     int *args=arena_alloc(l->a,(count+1)*sizeof(int));
-    bool borrow=e->kind==EXPR_MACRO_CALL && !eq(n,"vec");
+    bool json=!method && target && target->path_len==2 && eq(target->path_segs[0],"serde_json") && strlen(n)>2 && eq(n+strlen(n)-2,"__");  /* what `json!` is made of: it takes references */
+    bool borrow=(e->kind==EXPR_MACRO_CALL && !eq(n,"vec")) || json;
     bool borrow_receiver=method,write_receiver=method && clack_mutates_receiver(n);
     int first=-1; bool lowered=false,through;
     if (method && target && untold(ty(target)) && !target->full) {  /* what it does depends on the type, which is found on the way */
@@ -1820,6 +1855,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         /* Only a Json matters: it is changed through a `&` as well. Of the rest it is enough that there is no reference in it. */
         if (r && r->arg_count && eq(r->args[0]->name,"Json")) r=container_of(l,r->name,r->args[0],r->arg_count>1?other:NULL);
         else if (!r || !eq(r->name,"Json")) r=other;
+        if (target && target->path_len==2 && eq(target->path_segs[0],"serde_json")) { TypeExpr *made=serde_result(l,e,n); if (made) r=made; }
         typed(l,dst,r);
     }
     else if (!method && count) {
@@ -1843,6 +1879,7 @@ static TokenKind compound(TokenKind k) {
     case TOK_PLUSEQ:return TOK_PLUS; case TOK_MINUSEQ:return TOK_MINUS; case TOK_STAREQ:return TOK_STAR;
     case TOK_SLASHEQ:return TOK_SLASH; case TOK_PERCENTEQ:return TOK_PERCENT;
     case TOK_AMPEQ:return TOK_AMP; case TOK_PIPEEQ:return TOK_PIPE; case TOK_CARETEQ:return TOK_CARET;
+    case TOK_SHLEQ:return TOK_SHL; case TOK_SHREQ:return TOK_SHR;
     default:return TOK_EQ;
     }
 }
@@ -2533,6 +2570,7 @@ static void use(Borrow *bc,Place *p,int id,int part,bool consume,bool write,Span
 static int borrowed(Borrow *bc,Place *p,int x,int part,Expr *place,bool star,bool mut) {
     LoanNode own={.origin=x,.kind=mut?BORROWED_MUT:BORROWED_SHARED,.part=part};
     if (x<0) return 0;
+    if (!mut && !star && bc->l->f->locals[x].window && p[x].loans) return p[x].loans;  /* the name stands for a place behind a `&`: what is lent is that */
     if (mut && !part) p[x].loans=anywhere(bc,p[x].loans);
     int held=mut?p[x].loans:for_reading(bc,p[x].loans);  /* a `&mut` in there only reads through a `&` */
     if (!star) {
@@ -2742,6 +2780,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                 given[given_count++]=(Given){x,held,pointer?read_out(bc,held):held,(int)in->int_val,receiver,receiver && in->bin_op==TOK_MUT};
             }
             if (receiver && owner>=0) payload=union_loans(bc,payload,owner_loans);
+            else if (receiver && !pointer && in->bin_op!=TOK_MUT && f->locals[x].window && p[x].loans) payload=union_loans(bc,payload,p[x].loans);  /* it lends the place its name stands for */
             else if (receiver) {
                 /* Track receiver borrow only if it can escape into the return value (checked at CALL). */
                 /* A receiver that is itself a reference lends what it refers to, not its own place. */
@@ -3102,7 +3141,7 @@ static bool sync_call(Lower *l,Expr *e,int x) {
         else if (eq(full,"task::__await") && e->arg_count && (carried=behind_refs(e->args[0]->full)) && carried->kind==TY_NAMED && clack_is_sync_type(carried->name)) {
             gives=clack_sync_returns(carried->name,"__await"); carried=carried->arg_count?carried->args[0]:NULL;
         }
-        if (f->turbofish) carried=f->turbofish;
+        if (f->targ_count==1) carried=f->targs[0];
         else if (eq(full,"task::watch::channel") && e->arg_count) carried=e->args[0]->full;
     }
     if (!gives) return false;

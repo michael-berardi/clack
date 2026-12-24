@@ -16,7 +16,7 @@ for san in address thread; do
   fi
 done
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-for name in tasks tasks_values tasks_exits tasks_channels tasks_races tasks_closures tasks_linear; do for cc in "" release $checkers; do
+for name in tasks tasks_values tasks_exits tasks_channels tasks_races tasks_closures tasks_linear tasks_generic tasks_closure_values; do for cc in "" release $checkers; do
   rm -rf "$tmp/run"; mkdir "$tmp/run"
   case "$cc" in
     "") "$clack" build -o "$tmp/a" "$root/tests/trust/$name.cl" ;;
@@ -71,11 +71,17 @@ refused CL4004 'async fn f(x: &mut Option<i64>) { let (a, b) = join!(async { if 
 refused CL4004 'struct C { n: i64 } impl C { fn add(&mut self) { self.n += 1; } async fn go(&mut self) { let h = task::spawn(async move { self.add(); }); let _ = h.await; } } async fn main() { let mut c = C { n: 1 }; c.go().await; println!("{}", c.n); }'
 refused CL4003 'async fn main() { let s = String::from("x"); let f = move || s.len(); let h = std::thread::spawn(move || f()); println!("{:?} {}", h.join(), s); }'
 refused CL4003 'async fn main() { let v = vec![1, 2]; for i in 0..v.len() { let h = task::spawn(async move { v[i] }); println!("{:?}", h.await); } }'
-refused CL3003 'async fn main() { let h = task::spawn(async move { let g = |x: i64| x; g }); println!("{}", h.await.is_ok()); }'
-refused CL3003 'async fn main() { let h = std::thread::spawn(|x: i64| x); println!("{}", h.join().is_ok()); }'
+refused CL3006 'async fn main() { let h = std::thread::spawn(|x: i64| x); println!("{}", h.join().is_ok()); }'
 refused CL3013 'async fn main() { loop { let h = task::spawn(async { break; }); let _ = h.await; } }'
 refused CL3013 'async fn main() { loop { let f = || async { break; }; f().await; } }'
 refused 'type mismatch' 'async fn main() { let h = task::spawn(async { let f = || -> Result<i64, String> { return Ok(true); }; f() }); println!("{:?}", h.await); }'
+refused 'CL4005' 'fn go<T: Send>(x: T) -> task::JoinHandle<T> { task::spawn(async move { x }) } async fn main() { let v = vec![1]; let h = go(&v); println!("{}", h.await.is_ok()); }'
+refused 'channel cannot carry &Vec<i64>' 'use std::task::mpsc; async fn put<T: Clone>(x: T) { let (tx, mut rx) = mpsc::unbounded_channel::<T>(); let _ = tx.send(x); println!("{}", rx.recv().await.is_some()); } async fn main() { let v = vec![1]; put(&v).await; }'
+refused 'CL4001' '#[linear] struct T { id: i64 } fn main() { let t = T { id: 1 }; let h = std::thread::spawn(move || t.id); println!("{:?}", h.join()); }'
+refused 'CL4001' '#[linear] struct K { id: i64 } fn go<T>(x: T) -> task::JoinHandle<i64> { task::spawn(async move { let _y = x; 1 }) } async fn main() { println!("{:?}", go(K { id: 4 }).await); }'
+refused 'CL4005' 'fn main() { let v = vec![1]; let h = std::thread::spawn(|| v.len()); println!("{:?}", h.join()); }'
+refused 'CL4003' 'fn main() { let h = std::thread::spawn(|| 1); let _ = h.join(); let _ = h.join(); }'
+refused 'found bool' 'fn f() -> Result<i64, String> { return Ok(true); } fn main() { println!("{:?}", f()); }'
 echo "ok   refused closures in tasks"
 linear() {  # code, then the functions
   refused "$1" "#[linear] struct S { h: i64 } fn one() -> S { S { h: 1 } } fn mk() -> Result<S, String> { Ok(one()) } fn close(s: S) { drop(s); } async fn work() -> i64 { std::time::sleep_ms(1).await; 5 } $2"
