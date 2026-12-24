@@ -62,7 +62,6 @@ extern "C" {
     #[axiom] fn clack_std_fs_write_text(p: &str, s: &str) -> i64;
     #[axiom] fn clack_std_pure_until(from: &[u8], at: usize, to: usize, end: u8, out: &mut Vec<u8>) -> usize;
     #[axiom] fn clack_std_pure_append(out: &mut Vec<u8>, b: &[u8]);
-    #[axiom] fn clack_std_pure_place(at: *const u8) -> usize;
     #[axiom] fn clack_std_pure_see(b: &[u8], at: usize, to: usize) -> Vec<u8>;
     #[axiom] fn clack_std_pure_see_text(s: &str, at: usize) -> Vec<u8>;
     #[axiom] fn clack_std_buf_see(b: i64, out: &mut Vec<u8>) -> i64;
@@ -2253,6 +2252,7 @@ impl<T: Default> Default for Mutex<T> { fn default() -> Mutex<T> { Mutex::new(De
 impl<T: Debug> Debug for Mutex<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.debug_struct("Mutex").field("data", &self.v[0]).field("poisoned", &self.is_poisoned()).finish_non_exhaustive() } }
 
 #[pointer]
+#[lent]
 pub struct MutexGuard<T> { v: Vec<T>, m: i64 }
 //@name std::sync::RwLockReadGuard MutexGuard
 //@name std::sync::RwLockWriteGuard MutexGuard
@@ -2337,6 +2337,7 @@ impl<T> TaskRwLock<T> {
 }
 impl<T> Drop for TaskRwLock<T> { fn drop(&mut self) { clack_std_gate_drop(self.m); } }
 #[pointer]
+#[lent]
 pub struct TaskGuard<T> { v: Vec<T>, m: i64 }
 //@name std::task::MutexGuard TaskGuard
 //@name std::task::RwLockReadGuard TaskGuard
@@ -2831,11 +2832,13 @@ pub fn thread__with_borrow<T, R>(x: &RefCell<T>, f: impl FnOnce(&T) -> R) -> R {
 pub fn thread__with_borrow_mut<T, R>(x: &RefCell<T>, f: impl FnOnce(&mut T) -> R) -> R { let mut held = x.borrow_mut(); f(&mut held.v[0]) }
 
 #[pointer]
+#[lent]
 pub struct Ref<T> { v: Vec<T>, lent: Vec<i64> }
 impl<T> Drop for Ref<T> { fn drop(&mut self) { std__lend(&self.lent, -1); self.v.forget__(); self.lent.forget__(); } }
 impl<T: Display> Display for Ref<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
 impl<T: Debug> Debug for Ref<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
 #[pointer]
+#[lent]
 pub struct RefMut<T> { v: Vec<T>, lent: Vec<i64> }
 impl<T> Drop for RefMut<T> { fn drop(&mut self) { std__lend(&self.lent, 1); self.v.forget__(); self.lent.forget__(); } }
 impl<T: Display> Display for RefMut<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }

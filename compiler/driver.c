@@ -1381,6 +1381,8 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
     bool ok = false;
     if (out && cap) *out = 0;
     b.target = resolve_target(req->target);
+    if (!req->check_only && !req->no_cache) { char root[PATH_CAP]; clack_cas_root(root, sizeof(root)); if (*root) clack_mkdir_p(root); }
+    bool using = clack_cas_use();
     if (!b.target) { complain("unsupported target (see clack doctor)", req->target); goto done; }
     if (!load_project(&b.arena, &b.project, req, b.target) || !load_packages(&b.arena, &b.project, req, b.target, &b.ss)) goto done;
     b.output = artifact_path(&b.arena, req, &b.project, b.target);
@@ -1444,6 +1446,7 @@ done:
         else if (b.diags.count) diag_print_json(&b.diags, &b.ss, stderr);
     } else if (b.diags.count) diag_print_human(&b.diags, &b.ss, stderr);
     cleanup_build(&b);
+    if (using) clack_cas_leave();
     return ok ? 0 : 1;
 }
 

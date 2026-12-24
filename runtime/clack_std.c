@@ -277,7 +277,6 @@ static void append(ClackVec *out, const void *from, size_t n) {
     out->elem_size = 1; clack_vec_reserve(out, n);
     memcpy(out->data + out->len, from, n); out->len += n;
 }
-uint64_t clack_std_pure_place(const uint8_t *at) { return (uint64_t)(uintptr_t)at; }
 void clack_std_pure_append(ClackVec *out, ClackVec *b) { append(out, b->data, b->len); }
 /* A part of b, seen and not owned (Seen, clack_std.cl). */
 static ClackVec see(const void *from, size_t n) { return (ClackVec){n ? (uint8_t *)(uintptr_t)from : NULL, n, 0, 1}; }

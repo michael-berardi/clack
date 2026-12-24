@@ -553,6 +553,7 @@ struct Stmt {
     bool type_found;        /* generic.c found out let_type; the program does not say it */
     Expr *let_init;
     bool let_mut;
+    bool guards_end;  /* mir.c: what its temporaries borrowed or locked is given back when it is over, whatever it made */
     bool whole;            /* a `let` for what a chain goes over: its temporaries last as long as the chain */
     Expr *expr;
     bool has_semi;
@@ -1061,6 +1062,8 @@ bool clack_cas_store_bin(const char *key, const char *src_bin_path,
                          char *out_bin_path, size_t cap);
 CasStats clack_cas_stats(void);
 int clack_cas_gc(void);
+bool clack_cas_use(void);  /* until clack_cas_leave() nothing is removed from the cache */
+void clack_cas_leave(void);
 
 /* ---- Driver & CLI ---- */
 typedef struct BuildRequest {
