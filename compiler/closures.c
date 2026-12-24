@@ -924,8 +924,8 @@ static Expr *lent_list(X *x,Expr *e) {
 static Expr *seen_there(X *x,Expr *of) {
     if (of->kind==EXPR_METHOD_CALL && !of->arg_count && eq(of->method_name,"deref")) of=un(x,TOK_STAR,of,false);
     const Expr *in=of; while (in && in->kind==EXPR_FIELD) in=in->lhs?in->lhs:in->callee;  /* `m[&k].list.iter()`: a part of what is there. Of a value made here the part is taken */
-    if (of->kind==EXPR_METHOD_CALL && of->of_range && eq(of->method_name,"slice")) return un(x,TOK_AMP,of,false);  /* `v[1..].iter()`: a part of v, no copy of it */
-    return in && (in->kind==EXPR_INDEX || (in->kind==EXPR_UNARY && in->op==TOK_STAR))?un(x,TOK_AMP,of,false):of;
+    bool part=of->kind==EXPR_METHOD_CALL && of->of_range && eq(of->method_name,"slice");  /* `v[1..].iter()`: a part of v, no copy of it */
+    return part || (in && (in->kind==EXPR_INDEX || (in->kind==EXPR_UNARY && in->op==TOK_STAR)))?un(x,TOK_AMP,of,false):of;
 }
 static bool is_place(Expr *e) {
     while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || (e->kind==EXPR_UNARY && e->op==TOK_STAR))) e=e->kind==EXPR_UNARY?e->rhs?e->rhs:e->lhs:e->lhs?e->lhs:e->callee;

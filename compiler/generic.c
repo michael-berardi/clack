@@ -73,6 +73,7 @@ typedef struct {
     Span *over;                               /* where copies are said to be, for what no file has */
     int serial, deep;
     Table kept, again;                        /* closures by the name of their struct; those of a function whose result is found out first */
+    Expr *asked;  /* whose method is looked for */
     Kept *all_kept, *frame; Ask *asks; int ask_count; bool held, quiet, first_look, outside;  /* `outside`: for a function in C */
     T *hint;                                  /* the `dyn Fn` that a closure goes into a box for */
     ModuleAst *library;
@@ -707,16 +708,30 @@ static Sub *trait_sub(G *g, Item *trait, T *self, T *ref_) {
     T *t = named(g, trait->name, 0, NULL, NULL); t->args = s->types; t->arg_count = s->count; s->trait = t;
     return s;
 }
-/* `p.as_ref()` of a `P: AsRef<Path>`: what the bound says goes for every copy, whatever else the type can do. */
-static T *bound_says(G *g, T *on, const char *trait) {
-    if (!g->like) return NULL;
-    const Item *from[2] = {g->like, g->like->of_impl};
-    on = plain(on);
-    for (int k = 0; k < 2; ++k) for (int i = 0; from[k] && i < from[k]->bound_count; ++i) {
-        T *t = from[k]->bounds[i].trait;
-        if (eq(last(t->name), trait) && t->arg_count && same(g, plain(inst(g, from[k]->bounds[i].of, g->by)), on)) return inst(g, t, g->by);
+/* `p.as_ref()` of a `P: AsRef<Path>`: what the bound says goes for every copy, whatever else the type can do. Where two parameters stand for
+ * the same type, it is the one the variable was declared with that counts: `fs::write("a", "b")`. */
+static const TypeExpr *declared_as(G *g) {
+    if (!g->asked || g->asked->kind != EXPR_IDENT) return NULL;
+    for (int i = 0; i < g->like->param_count; ++i) if (eq(g->like->params[i].name, g->asked->str_val)) {
+        const TypeExpr *t = g->like->params[i].type; while (t && t->kind == TY_REF) t = t->inner;
+        return t;
     }
     return NULL;
+}
+static T *bound_says(G *g, T *on, const char *trait) {
+    if (!g->like) return NULL;
+    const Item *from[2] = {g->like, g->like->of_impl}; const TypeExpr *said = declared_as(g);
+    T *one = NULL; bool several_ = false;
+    on = plain(on);
+    for (int k = 0; k < 2; ++k) for (int i = 0; from[k] && i < from[k]->bound_count; ++i) {
+        T *t = from[k]->bounds[i].trait, *of = from[k]->bounds[i].of;
+        if (!eq(last(t->name), trait) || !t->arg_count || !same(g, plain(inst(g, of, g->by)), on)) continue;
+        T *is = inst(g, t, g->by);
+        if (said && of && said->kind == of->kind && eq(said->name, of->name)) return is;
+        if (one && !same(g, one, is)) several_ = true;
+        if (!one) one = is;
+    }
+    return several_ ? NULL : one;
 }
 static T *pointer_to(G *g, T *t);
 static bool find_method(G *g, T *on, const char *name, T *trait, Found *f) {
@@ -1885,6 +1900,7 @@ static void joins_iterator(G *g, Expr *e) {
 static bool whole_box(const Found *f) { return f->im && f->im->trait && is(resolve(f->im->of), "Box") && f->fn->param_count && f->fn->params[0].is_self && !f->fn->params[0].self_ref && !f->fn->self_in_box; }
 static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     const char *n = name_of(e); Found f;
+    g->asked = callee(e);
     T *base = plain(on);
     *done = true;
     if (is_open(base) && !(base && base->name)) { *done = false; return NULL; }
@@ -2098,6 +2114,10 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if ((eq(n, "last") || eq(n, "next_back")) && !e->arg_count && element(base) && gives_parts(callee(e)) && !(g->fn && g->fn->span.file_id == g->library_file)) {  /* of an iterator, which is a list here: what is taken out of it does not refer to it */
         e->method_name = e->str_val = "pop"; return method_on(g, e, on, want, done);
     }
+    if (eq(n, "last") && !e->arg_count && element(base) && resolve(on)->kind == TY_REF && resolve(on)->is_mut && callee(e)->kind == EXPR_METHOD_CALL && eq(name_of(callee(e)), "iter_mut")) {  /* it is there to be changed */
+        Expr *of = callee(callee(e)), *was = callee(e); if (e->lhs == was) e->lhs = of;
+        e->callee = of; e->method_name = e->str_val = "last_mut"; return method_on(g, e, of->known ? of->known : infer(g, of, NULL), want, done);
+    }
     if (eq(n, "keys") && !e->arg_count && is(base, "Map") && base->arg_count > 1 && json_value(g, base->args[1]) && g->fn && g->fn->span.file_id != g->library_file) {  /* the keys of a `serde_json::Map` are lent; those of Clack's own are copies */
         Expr *of = callee(e), *f_ = name_expr(g, "map_keys__", e->span); f_->names_item = true; struct Site *s = e->site;
         if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, false, of); lent->known = ref(g, base, false); of = lent; }
@@ -2174,6 +2194,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         if (e->targ_count) here(g, &e->targs[0]);
         T *item = assoc(g, base, "Item", NULL, e->span); if (item) collected(g, e, item, want);
     }
+    g->asked = callee(e);
     if (!e->arg_count && (eq(n, "max") || eq(n, "min")) && element(base) && callee(e)->kind == EXPR_METHOD_CALL) return named(g, "Option", 1, ref(g, element(base), resolve(on)->kind == TY_REF && resolve(on)->is_mut && eq(name_of(callee(e)), "iter_mut")), NULL);  /* the largest that an iterator gives, not `Ord::max` */
     if (find_method(g, base, n, NULL, &f)) {
         /* `self` or `&mut self` of a trait that both `T` and `&T` have: it is the one of the reference */
