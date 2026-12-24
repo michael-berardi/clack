@@ -3074,12 +3074,6 @@ impl Debug for Utf8Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtErr
 impl Error for Utf8Error {}
 pub fn str__from_utf8(b: &[u8]) -> Result<String, Utf8Error> { let at = clack_std_pure_utf8_to(b); if at == b.len() { Ok(clack_std_pure_text(b)) } else { Err(Utf8Error { at: at, more: clack_std_pure_utf8_more(b, at) }) } }
 
-//@mod std::boxed
-// A value that nobody drops: it is there as long as the program runs.
-pub fn boxed__leak<T>(b: Box<T>) -> &'static mut T {
-    let mut kept: Vec<T> = Vec::new(); kept.push(*b); let at = unsafe { clack_std_pure_place(kept.as_ptr().cast()) }; kept.forget__();
-    let all: &'static mut [T] = unsafe { std::slice::from_raw_parts_mut(at as *mut T, 1) }; &mut all[0]
-}
 //@mod std::mem
 pub fn mem__swap<T>(a: &mut T, b: &mut T) { swap__(a, b); }
 pub fn mem__replace<T>(a: &mut T, b: T) -> T { let mut x = b; swap__(a, &mut x); x }

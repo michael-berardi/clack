@@ -1,0 +1,7 @@
+pub struct Row<'a> { s: &'a i64 }
+impl<'a> Row<'a> { pub fn get(&self) -> i64 { *self.s } }
+pub enum Signal { Kill, Term }
+fn number(s: Signal) -> i64 { match s { Signal::Kill => 9, Signal::Term => 15 } }
+pub fn kill(s: Signal) -> i64 { number(s) }
+pub struct St { n: i64 }
+impl St { pub fn new() -> St { St { n: 4 } } pub fn rows<T, F: FnMut(&Row<'_>) -> T>(&mut self, mut f: F) -> Vec<T> { let mut a = Vec::new(); for _ in 0..2 { let row = Row { s: &self.n }; a.push(f(&row)); } a } }

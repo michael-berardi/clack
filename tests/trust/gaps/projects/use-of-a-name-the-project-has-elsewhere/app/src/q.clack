@@ -1,0 +1,3 @@
+#[derive(Debug, Clone, Copy)] pub enum Quota { Known(i64), Unknown }
+#[derive(Debug)] pub enum PaneState { Unknown(String), Live(u8), Gone }
+pub fn quota(n: i32) -> Quota { use Quota::*; if n > 2 { Known(3) } else { Unknown } }
