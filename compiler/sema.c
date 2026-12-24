@@ -626,6 +626,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     }
     if (unknown(got)||eq(want,got)) return;
     if (*want=='&' && strncmp(want,"&mut ",5) && *got!='&' && eq(deref(want),got)) { const TypeExpr *t=e->known; while (t && t->kind==TY_INFER) t=t->inner; if (e->as_plain || (t && t->kind==TY_REF)) return; }  /* a name that a pattern gives: a `&` in Rust */
+    if (*want!='&' && !integer(want) && (!strncmp(got,"&_",2) || (*got=='&' && eq(deref(got),want)))) { const TypeExpr *t=e->known; while (t && t->kind==TY_INFER) t=t->inner; if (t && t->kind==TY_REF && !t->is_mut) return; }  /* beside a name that a pattern gives */
     { const char *a=want,*b=got; while (*a=='&' && *b=='&' && (strncmp(a,"&mut ",5) || !strncmp(b,"&mut ",5))) { a=deref((char *)a); b=deref((char *)b); } if (a!=want && !want_fixed_arr && unknown(b)) return; }  /* `&mut &_` */
     if (*want!='&' && eq(got,"&mut _")) return;  /* the variable of a loop over `&mut v`: read as what it refers to */
     /* A reference to something whose type is not known here, such as an element: code generation knows, and checks (refers_to). */
@@ -2114,7 +2115,7 @@ static bool writable(Sema *s,Expr *e) {
         if (t && *t=='&') return !strncmp(t,"&mut ",5);
         return eq(t,"_") || writable(s,base);  /* as above */
     }
-    if ((e->kind==EXPR_CALL || e->kind==EXPR_METHOD_CALL) && e->resolved_type && *e->resolved_type!='&') return true;  /* nobody else has it: `cell.borrow_mut().x = 1` */
+    if ((e->kind==EXPR_CALL || e->kind==EXPR_METHOD_CALL || e->kind==EXPR_TRY || e->kind==EXPR_BLOCK || e->kind==EXPR_MATCH || e->kind==EXPR_IF || e->kind==EXPR_UNSAFE) && e->resolved_type && *e->resolved_type!='&') return true;  /* nobody else has it: `cell.borrow_mut().x = 1` */
     if (e->kind!=EXPR_IDENT && e->kind!=EXPR_PATH) return false;
     if (e->path_len<2 && !e->names_item) for (Binding *b=s->env;b;b=b->next) if (eq(b->name,ename(e))) return b->mut;
     Item *c=named_const(s,e,ename(e));
