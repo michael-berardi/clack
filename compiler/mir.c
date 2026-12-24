@@ -995,6 +995,11 @@ static int lower_value(Lower *l,Expr *e,TypeExpr *want) {
     }
     if (want && t && want->kind!=TY_REF && t->kind==TY_REF && sole(l->s,want)==1) held_fast(l->late,e,true);  /* `h: H = r` would copy `*r` */
     else if (want && !never(l,x)) { must_fit(l,want,t,e); keeps_value(l,want,e); }
+    /* A `&String` where a String is asked for: code generation makes one of its own there and then, so what it came from is free again. */
+    if (want && t && t->kind==TY_REF && eq(want->name,"String") && want->kind==TY_NAMED && !never(l,x) && !l->d->error_count && !l->f->ast_item->generic_count) {
+        int own=local(l,NULL,"String",e->span,false,false); typed(l,own,want); l->f->locals[own].own_copy=true;
+        emit(l,MIR_ASSIGN,own,x,-1,e); return own;
+    }
     return take(l,x,e,TO_A_NAME);
 }
 /* Whether a pattern gives a name to something there is only one of, and so takes the value apart. */
@@ -1295,6 +1300,8 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
         else if (st->expr) discard(l,lower_value(l,st->expr,NULL),st->expr);
         temps_end(l,st,first);
     }
+    int own=want && want->kind==TY_REF && e->tail_expr && e->tail_expr->looked_at && e->tail_expr->kind==EXPR_IDENT?local_named(l,e->tail_expr):-1;
+    for (Scope *sc=l->scope;own>=0 && sc && sc!=outer;sc=sc->prev) if (sc->id==own) { if (!is_ref(l,own)) want=NULL; break; }  /* a library value of the block: code generation makes one of its own of it */
     int first=l->f->local_count,r=lower_value(l,e->tail_expr,want);
     if (r>=0 && open_block(l)) {
         int dst=temp(l,e); transfer(l,dst,r,e->tail_expr); r=dst;
@@ -3210,7 +3217,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             else if (one && x>=0) { p[x].out|=in->int_val==WHOLE?1:out_bit(part); on(bc->held,x); }
             continue;
         }
-        if ((in->op==MIR_ASSIGN || in->op==MIR_MOVE) && x>=0) { value=p[x]; if (text_seen(bc->l,x) && (z<0 || !(f->locals[z].seen || f->locals[z].keeps))) value.loans=0; if (f->locals[x].parts && copied_text(in->expr_ref)) value.loans=0;
+        if ((in->op==MIR_ASSIGN || in->op==MIR_MOVE) && x>=0) { value=p[x]; if (z>=0 && f->locals[z].own_copy) value.loans=0; if (text_seen(bc->l,x) && (z<0 || !(f->locals[z].seen || f->locals[z].keeps))) value.loans=0; if (f->locals[x].parts && copied_text(in->expr_ref)) value.loans=0;
             else if (z>=0 && f->locals[x].window && !f->locals[z].window && lent_part(full_type(bc->l,x))) value.loans=read_out(bc,value.loans); }  /* a text of its own is made of it */
         if (in->op==MIR_BORROW_MUT || in->op==MIR_BORROW_SHARED) {
             /* `&name` of a name that points into something borrows that, not the name */

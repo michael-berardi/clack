@@ -1,4 +1,8 @@
 abcdefgh1 abcdefgh1 field of a block 1
+one 1 5
+three 3 6
+new
+newertwo 2
 abcdefgh1 abcdefgh1
 aaaaaaaa1
 cut short 1

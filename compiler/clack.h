@@ -869,6 +869,7 @@ typedef struct MirLocal {
     bool behind_claim;      /* a part of what such a name refers to */
     bool claims;            /* a name that a pattern gives, of what is a reference by its type: code generation sees whether it is a pointer */
     bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */
+    bool own_copy;          /* the text made of a `&String` where a String is asked for */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
     bool refers;            /* what is copied into it here is a reference in Rust: `Some(x)` of an `x` that is a `window` */
     bool taken_out;         /* `&x` in a pattern: a copy in Rust, too */
