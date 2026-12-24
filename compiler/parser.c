@@ -1038,6 +1038,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
     }
     e->str_val = seg;
     while (eat(p, TOK_COLONCOLON)) {
+        if (kind(p) == TOK_IDENT && !strcmp(text(p, look(p, 0)), "try_from")) p->module->abstract = true;
         if (kind(p) == TOK_LT) {
             TypeExpr args = {0};
             type_args(p, &args);
@@ -1424,6 +1425,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         e->lhs = left;
         e->method_name = kind(p) == TOK_INT_LIT ? text(p, take(p)) : name(p);
         e->str_val = e->method_name;
+        if (!strcmp(e->method_name, "try_into")) p->module->abstract = true;
         if (eat(p, TOK_COLONCOLON)) {
             TypeExpr args = {0};
             type_args(p, &args);

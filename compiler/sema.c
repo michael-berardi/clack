@@ -333,6 +333,7 @@ static bool float_literals(Expr *e,char *as) {
     if (as) e->resolved_type=as;
     return true;
 }
+static bool a_list(char *t) { while (t && *t=='&') t=deref(t); return t && (*t=='[' || eq(t,"Vec")); }
 static bool calculates(TokenKind op) {
     return op==TOK_PLUS || op==TOK_MINUS || op==TOK_STAR || op==TOK_SLASH || op==TOK_PERCENT || op==TOK_AMP || op==TOK_PIPE || op==TOK_CARET || op==TOK_SHL || op==TOK_SHR ||
         op==TOK_PLUSEQ || op==TOK_MINUSEQ || op==TOK_STAREQ || op==TOK_SLASHEQ || op==TOK_PERCENTEQ || op==TOK_AMPEQ || op==TOK_PIPEEQ || op==TOK_CARETEQ || op==TOK_SHLEQ || op==TOK_SHREQ;
@@ -402,6 +403,15 @@ static bool settle(Sema *s,Expr *e,char *want) {
     bool any=false;
     return integer(want) && still_open(s,e,NULL,&any) && any && still_open(s,e,want,&any);
 }
+/* How long the array is that e gives, where generic.c found that out; -1 where it did not. */
+static int64_t known_length(const Expr *e) {
+    const TypeExpr *t=e?e->known:NULL;
+    while (t && t->kind==TY_INFER) t=t->inner;
+    if (!t || t->kind!=TY_ARRAY) return -1;
+    if (!t->arg_count) return t->array_len;
+    t=t->args[0]; while (t && t->kind==TY_INFER) t=t->inner;
+    return t && t->kind==TY_NAMED && isdigit((unsigned char)*t->name)?atoll(t->name):-1;
+}
 static void check_type(Sema *s,Expr *e,char *want,char *got) {
     if (!e || s->too_deep || unknown(want)) return;
     if (*want=='&' && strncmp(want,"&mut ",5) && *got!='&' && eq(deref(want),got) && refers(e)) return;
@@ -450,6 +460,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
         }
     }
     bool want_fixed_arr = want && *deref(want)=='[' && strrchr(deref(want),';')!=NULL;
+    if (want_fixed_arr && unknown(got) && *want=='[' && known_length(e)==atoll(strrchr(want,';')+1)) return;
     if (want_fixed_arr && unknown(got)) {
         error(s,"CL3003",e->span,"cannot coerce unknown-length value into fixed-size array",want);
         return;
@@ -1267,6 +1278,15 @@ static char *call(Sema *s,Expr *e) {
         if (eq(name,"println") || eq(name,"format")) check_format(s,e);
     }
     char *recv=method ? visit(s,target) : NULL;
+    if (method && !e->arg_count && (eq(name,"as_slice") || eq(name,"as_mut_slice"))) {  /* `v.as_slice()` is `&v` */
+        char *in=recv; bool mut=name[3]=='m'; while (in && *in=='&') in=deref(in);
+        if (in && (*in=='[' || eq(in,"Vec"))) {
+            Expr *star=target;
+            if (*recv=='&') { star=arena_alloc(s->a,sizeof(*star)); *star=(Expr){.kind=EXPR_UNARY,.op=TOK_STAR,.span=target->span,.rhs=target}; }
+            *e=(Expr){.kind=EXPR_UNARY,.op=TOK_AMP,.is_mut_ref=mut,.span=e->span,.rhs=star,.known=e->known,.full=e->full};
+            return visit(s,e);
+        }
+    }
     char *over=method ? goes_over(s,e,name,target,recv) : NULL;
     if (over) return over;
     if (!method && target && target->kind!=EXPR_IDENT && target->kind!=EXPR_PATH) visit(s,target);
@@ -1475,7 +1495,7 @@ static char *infer(Sema *s,Expr *e) {
             if (e->lhs && ((e->lhs->kind==EXPR_INT && (!e->lhs->num_suffix || (e->rhs && e->rhs->kind!=EXPR_INT))) || (e->lhs->kind==EXPR_BINARY && int_literals(e->lhs,NULL) && !int_literals(e->rhs,NULL))) && integer(b)) { check_type(s,e->lhs,b,a); a=b; }
             else {
                 int was=s->d->error_count;
-                check_type(s,e->rhs,a,adds_text(e,a,b)?"String":b);
+                if (!((e->op==TOK_EQEQ || e->op==TOK_NEQ) && a_list(a) && a_list(b))) check_type(s,e->rhs,a,adds_text(e,a,b)?"String":b);  /* a Vec, a slice and an array compare; code generation looks at what is in them */
                 if (s->d->error_count>was && integer(a)) settle(s,e->lhs,b);
             }
         }

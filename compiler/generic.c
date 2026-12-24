@@ -552,6 +552,7 @@ static bool find_method(G *g, T *on, const char *name, T *trait, Found *f) {
 /* ---- what an expression is ---- */
 static T *infer(G *g, Expr *e, T *want);
 static T *infer_any(G *g, Expr *e, T *want);
+static T *use_found(G *g, Expr *e, Found *f, int skip, T *want, Do what);
 static T *block(G *g, Expr *e, T *want);
 static void solve(G *g);
 static Expr *node(G *g, ExprKind k, Span at) { Expr *e = NEW(Expr); e->kind = k; e->span = at; return e; }
@@ -635,6 +636,14 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
         }
         struct Site *s = site(g, e); s->from = got; s->to = want;
         return;
+    }
+    if (want->kind == TY_REF && got->kind == TY_REF && type_item(g, resolve(got->inner)) && !box_of(got->inner) && !is_open(resolve(want->inner)) && !try_unify(g, got->inner, want->inner)) {
+        T *x = resolve(want->inner); Found f;
+        if (x->kind != TY_DYN && find_method(g, resolve(got->inner), "deref", named(g, "Deref", 0, NULL, NULL), &f)) {  /* `&x` where a `&Target` is wanted */
+            Expr *of = moved(g, e), *now = method_expr(g, of, want->is_mut ? "deref_mut" : "deref", NULL, of->span); of->known = got;
+            if (want->is_mut && !find_method(g, resolve(got->inner), "deref_mut", named(g, "DerefMut", 0, NULL, NULL), &f)) { *e = *of; return; }
+            T *to = use_found(g, now, &f, 1, NULL, DO_METHOD); now->known = to; *e = *now; coerce(g, e, to, want); return;
+        }
     }
     if (want->kind == TY_REF && got->kind == TY_REF && box_of(got->inner) && !is_open(resolve(want->inner)) && !box_of(want->inner)) {
         T *in = box_of(got->inner);
@@ -850,6 +859,19 @@ static T *through_boxes(G *g, Expr **at, T *t) {
     }
     return t;
 }
+/* `x.deref()` in place of an x whose type has a `Deref` of its own, and the type that gives; NULL where it has none. */
+static T *dereferenced(G *g, Expr **at, T *t, bool mut) {
+    T *of = plain(t); Found f; const char *n = mut ? "deref_mut" : "deref";
+    if (!type_item(g, of) || !find_method(g, of, n, named(g, mut ? "DerefMut" : "Deref", 0, NULL, NULL), &f)) return NULL;
+    Expr *now = method_expr(g, *at, n, NULL, (*at)->span); T *to = use_found(g, now, &f, 1, NULL, DO_METHOD);
+    now->known = to; *at = now; return to;
+}
+static T *base_dereferenced(G *g, Expr *e, T *t, bool mut) {
+    Expr *was = callee(e), *now = was; T *to = dereferenced(g, &now, t, mut);
+    if (to) { if (e->callee == was) e->callee = now; if (e->lhs == was) e->lhs = now; }
+    return to;
+}
+static bool changes_it(const Found *f, const char *n) { return f->im && f->im->library ? clack_mutates_receiver(n) : f->fn->param_count && f->fn->params[0].self_ref && f->fn->params[0].self_mut; }
 /* `self: Box<Self>` */
 static bool in_box(Item *fn) { return fn->self_in_box; }
 /* A text as a `Box<dyn Error>`. */
@@ -871,6 +893,15 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         Expr *of = callee(e), *from = path_expr(g, "FromStr", "from_str", e->span); struct Site *s = e->site; Span at = e->span;
         T *as = named(g, "FromStr", 0, NULL, NULL), *asked = NEW(T); *asked = *type(g, TY_INFER, NULL, to); asked->of_trait = as; from->on_type = asked;
         if (resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, false, of); lent->known = ref(g, base, false); of = lent; }
+        memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->callee = from; e->span = at; e->site = s; ADD(e->args, e->arg_count, of);
+        return infer_any(g, e, want);
+    }
+    if ((eq(n, "as_slice") || eq(n, "as_mut_slice")) && !e->arg_count && element(base)) return ref(g, base, n[3] == 'm');  /* the type checker writes it as `&v` */
+    if (eq(n, "try_into") && !e->arg_count && !stand_in(g, base) && !find_method(g, base, n, NULL, &f)) {  /* `T::try_from(x)`, where what is wanted says T */
+        T *w = plain(want), *asked = type(g, TY_INFER, NULL, is(w, "Result") && w->arg_count ? w->args[0] : open(g, NULL));
+        Expr *of = callee(e), *from = path_expr(g, "TryFrom", "try_from", e->span); struct Site *s = e->site; Span at = e->span;
+        if (of->kind == EXPR_METHOD_CALL && eq(name_of(of), "slice") && element(base)) { of = unary(g, TOK_AMP, false, of); of->known = ref(g, base, false); }
+        asked->of_trait = named(g, "TryFrom", 1, open(g, NULL), NULL); from->on_type = asked;
         memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->callee = from; e->span = at; e->site = s; ADD(e->args, e->arg_count, of);
         return infer_any(g, e, want);
     }
@@ -904,6 +935,10 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if (find_method(g, base, n, NULL, &f)) return use_found(g, e, &f, f.fn->param_count && f.fn->params[0].is_self ? 1 : 0, want, DO_METHOD);
     T *whole = resolve(on);
     if (whole && whole->kind == TY_REF && find_method(g, whole, n, NULL, &f) && f.im && !f.im->library && resolve(f.im->of)->kind == TY_REF) return use_found(g, e, &f, 1, want, DO_METHOD);
+    if (type_item(g, base) && !field_of(g, base, n) && !eq(n, "clone")) {  /* a method of what it derefs to */
+        Expr *look_ = callee(e); T *to = dereferenced(g, &look_, base, false);
+        if (to) { bool there = find_method(g, plain(to), n, NULL, &f); return method_on(g, e, base_dereferenced(g, e, on, there ? changes_it(&f, n) : clack_mutates_receiver(n)), want, done); }
+    }
     T *field = field_of(g, base, n), *args, *ret;
     (void)field; (void)args; (void)ret;
     if (stand_in(g, base) && !eq(n, "clone")) { error(g, e->span, "CL3009", fmt(g, "`%s` has no method `%s`; is a bound missing?", shown(g, base), n), "Only what the bounds of a type parameter say is known of it."); }
@@ -928,6 +963,10 @@ static const char *operator_method(TokenKind op, const char **trait) {
 static T *binary(G *g, Expr *e, T *want) {
     if (e->op == TOK_ANDAND || e->op == TOK_OROR) { T *b = named(g, "bool", 0, NULL, NULL); infer(g, e->lhs, b); infer(g, e->rhs, b); return b; }
     bool compare = e->op >= TOK_EQEQ && e->op <= TOK_GE, assign = e->kind == EXPR_ASSIGN, shift = e->op == TOK_SHL || e->op == TOK_SHR || e->op == TOK_SHLEQ || e->op == TOK_SHREQ;
+    if (assign && e->lhs->kind == EXPR_UNARY && e->lhs->op == TOK_STAR) {  /* `*x = 1` of an x that derefs */
+        Expr **in = e->lhs->rhs ? &e->lhs->rhs : &e->lhs->lhs; T *t = resolve(infer(g, *in, NULL));
+        if (t && t->kind != TY_REF && !box_of(t)) dereferenced(g, in, t, true);
+    }
     T *a = infer(g, e->lhs, compare || assign || !want || !number(resolve(want)) ? NULL : want);
     T *l = plain(a), *b;
     if (e->op == TOK_EQ && assign) { give(g, e->rhs, a); return unit(g); }
@@ -1298,6 +1337,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
         if (e->op == TOK_STAR) {
             T *t = resolve(a);
             if (box_of(t) && box_of(t)->kind != TY_DYN) { Expr *of = operand(e); struct Site *s = e->site; T *in = box_of(t); Expr *u = unboxed(g, of); *e = *u; e->site = s; e->lhs->known = named(g, "Vec", 1, in, NULL); e->rhs->known = named(g, "usize", 0, NULL, NULL); return in; }
+            if (t && t->kind != TY_REF && !box_of(t)) { T *to = dereferenced(g, e->rhs ? &e->rhs : &e->lhs, t, false); if (to) t = resolve(to); }
             return t && t->kind == TY_REF ? t->inner : box_of(t) ? box_of(t) : t;
         }
         {
@@ -1324,6 +1364,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
         a = base_through_boxes(g, e, a);
         b = field_of(g, a, name_of(e));
         if (b) return b;
+        if ((b = base_dereferenced(g, e, a, false))) { if ((b = field_of(g, base_through_boxes(g, e, b), name_of(e)))) return b; }
         if (stand_in(g, plain(a))) error(g, e->span, "CL3007", fmt(g, "nothing is known of the fields of `%s`", shown(g, plain(a))), NULL);
         b = open(g, NULL);
         if (is_open(plain(a))) later(g, (Wait){.what = WAIT_FIELD, .of = a, .name = name_of(e), .result = b, .e = e, .at = e->span});
@@ -2194,7 +2235,9 @@ static void ask_all(G *g) {  /* every generic item once with stand-ins, and ever
 static bool as_written(G *g, Item *it) { return !it->generic_count && it->span.file_id != g->library_file; }
 /* `fmt::Result`, `std::fmt::Formatter`, `cmp::Ordering`: what the library of this file has, by its path. */
 static void library_names(G *g, ModuleAst *m) {
-    static const struct { const char *path, *name; } all[] = {{"fmt::Formatter", "Formatter"}, {"fmt::Error", "FmtError"}, {"cmp::Ordering", "Ordering"}};
+    static const struct { const char *path, *name; } all[] = {{"fmt::Formatter", "Formatter"}, {"fmt::Error", "FmtError"}, {"cmp::Ordering", "Ordering"},
+        {"num::ParseIntError", "ParseIntError"}, {"num::ParseFloatError", "ParseFloatError"}, {"num::IntErrorKind", "IntErrorKind"}, {"num::TryFromIntError", "TryFromIntError"}, {"str::ParseBoolError", "ParseBoolError"},
+        {"array::TryFromSliceError", "TryFromSliceError"}, {"convert::Infallible", "Infallible"}, {"boxed::Box", "Box"}, {"marker::PhantomData", "PhantomData"}};
     for (int i = 0; i < m->type_count; ++i) {
         T *t = m->types[i]; const char *n = t->name;
         if (t->kind != TY_NAMED || !n) continue;
