@@ -244,13 +244,13 @@ impl Path {
         }
         out
     }
-    pub fn iter(&self) -> Vec<OsStr> {
-        let mut out: Vec<OsStr> = Vec::new();
+    #[fresh] pub fn iter(&self) -> Vec<&OsStr> {
+        let mut out: Vec<&OsStr> = Vec::new();
         for c in clack_std_pure_path_components(self.text__()) { out.push(std__os(c.clone())); }
         out
     }
-    pub fn ancestors(&self) -> Vec<Path> {
-        let mut out: Vec<Path> = Vec::new();
+    #[fresh] pub fn ancestors(&self) -> Vec<&Path> {
+        let mut out: Vec<&Path> = Vec::new();
         for c in clack_std_pure_path_ancestors(self.text__()) { out.push(std__path(c.clone())); }
         out
     }
@@ -292,7 +292,7 @@ impl Display for StripPrefixError { fn fmt(&self, f: &mut Formatter) -> Result<(
 impl Debug for StripPrefixError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Component { RootDir, CurDir, ParentDir, Normal(OsStr) }
+pub enum Component { RootDir, CurDir, ParentDir, Normal(&OsStr) }
 
 impl Component {
     #[fresh] pub fn as_os_str(&self) -> &OsStr {
