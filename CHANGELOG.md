@@ -16,7 +16,7 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - **Numbers print as in Rust.** `{}` never has an exponent: `1e21` was `1e+21`. `{:?}` has one from `1e16` and below `1e-4`. Infinity is `inf`; it was `Infinity`. JSON is as it was.
 - `to_uppercase` and `to_lowercase` change every letter that has another case. They changed only a to z. `to_upper` and `to_lower` still do.
 - HTTP connections use TLS 1.2 or newer, and an address with a control character or a space in it is refused.
-- `&v[a..b]` and `&mut v[a..b]` are that part of the list itself, as in Rust: nothing is copied, and the list stays locked while the part is used.
+- A part of a text or list (`&s[1..]`, `s.trim()`, `&v[a..b]`, `v.chunks(2)`, `v.split_at(1)`) is that part of the original, as in Rust: nothing is copied, and the original cannot be changed while the part is used.
 
 ### Language
 - **Closures and iterator chains, as in Rust** ([guide](docs/guide.md#closures)): `v.iter().filter(|x| ..).map(|x| ..).collect()`, the closure methods of `Option`, `Result`, lists, maps and text, closures in variables, and functions that take one (`impl Fn(..)`, `&dyn Fn(..)`). The compiler writes them out as plain loops, and the borrow checker applies its rules to what they do.
