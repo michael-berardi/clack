@@ -629,6 +629,8 @@ static bool shared_way(const char *t) {
 /* Of two branches with references of one kind, the type that says more; of a `&` and a `&mut`, the `&`. One that never ends (`!`) says
  * nothing about the other. */
 static bool two_texts(char *a,char *b) { return a && b && ((!strcmp(a,"&String") && !strcmp(b,"&str")) || (!strcmp(a,"&str") && !strcmp(b,"&String"))); }  /* a `&String` and a `&str` */
+/* A name that a pattern gives through a `&` is seen here as what it refers to: next to a real `&` to the same it is one as well. */
+static bool also_ref(const Expr *e,char *t,char *other) { return t && other && *t!='&' && *other=='&' && strncmp(other,"&mut ",5) && eq(deref(other),t) && refers(e); }
 static char *joined(Sema *s,char *a,char *b) {
     if (eq(b,"!")) return a;
     if (two_texts(a,b)) return "&str";
@@ -1873,6 +1875,7 @@ static char *infer(Sema *s,Expr *e) {
         if (!e->else_branch) return "()";
         if (integer(b) && gives_literal(e->then_branch) && !gives_literal(e->else_branch)) { check_type(s,e->then_branch,b,a); return b; }
         if (b && *b=='&' && !eq(a,b) && integer(deref(b)) && lent_literal(s,e->then_branch,b)) a=e->then_branch->resolved_type;
+        if (also_ref(e->then_branch,a,b)) a=b;
         if (!two_texts(a,b)) check_type(s,e->else_branch,a,b);
         return joined(s,a,b);
     case EXPR_MATCH: {
@@ -1893,6 +1896,8 @@ static char *infer(Sema *s,Expr *e) {
             }
             open&=!integer(body) || gives_literal(arm->body);
             if (*body=='&' && *b=='&' && !eq(b,body) && integer(deref(body))) { bool all=true; for (int k=0;k<i;k++) all&=lent_literal(s,e->arms[k].body,body); if (all) b=body; }
+            bool lent=*body=='&' && *b!='&' && *b!='!'; for (int k=0;k<i && lent;k++) lent=eq(e->arms[k].body->resolved_type,"!") || also_ref(e->arms[k].body,b,body);
+            if (lent) b=body;
             if (!two_texts(b,body)) check_type(s,arm->body,b,body);
             b=joined(s,b,body);
             s->env=save;

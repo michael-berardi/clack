@@ -1058,8 +1058,8 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
             if (st->let_init && st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && v>=0 && (l->f->locals[v].window || (binds_copies(l,st->let_init) && window_on(l,st->let_init,v)))) st->let_init->window=true;
             if (st->let_init) st->let_init->copies=binds_copies(l,st->let_init);
             bind_pattern(l,st->let_pat,t,v,st->let_init,st->let_mut,false);
-            if (st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_mut && !st->let_pat->is_mut && !st->let_type && st->let_init &&
-                (clack_gives_ref(st->let_init) || (st->let_init->kind==EXPR_UNARY && st->let_init->op==TOK_AMP && !st->let_init->is_mut_ref && window_on(l,st->let_init,v)))) {
+            if (st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_mut && !st->let_pat->is_mut && (!st->let_type || (st->let_type->kind==TY_REF && !st->let_type->is_mut)) && st->let_init &&
+                (clack_gives_ref(st->let_init) || ((st->let_init->kind==EXPR_IDENT || (st->let_init->kind==EXPR_UNARY && st->let_init->op==TOK_AMP && !st->let_init->is_mut_ref)) && window_on(l,st->let_init,v)))) {
                 int to=lookup(l,st->let_pat->name); if (to>=0) l->f->locals[to].pointer=true;
             }
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_type && clack_gives_ref(st->let_init) && !l->f->ast_item->generic_count) {
@@ -1854,7 +1854,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         TypeExpr *r=t?spelled(l,t):NULL,*other=new_type(l,TY_INFER,LIBRARY,NULL);
         /* Only a Json matters: it is changed through a `&` as well. Of the rest it is enough that there is no reference in it. */
         if (r && r->arg_count && eq(r->args[0]->name,"Json")) r=container_of(l,r->name,r->args[0],r->arg_count>1?other:NULL);
-        else if (!r || !eq(r->name,"Json")) r=other;
+        else if (!r || (!eq(r->name,"Json") && (!number_width(r->name) || *r->name=='f') && !eq(r->name,"bool"))) r=other;  /* a handle of a mutex is a number; a decimal one is as wide as is wanted */
         if (target && target->path_len==2 && eq(target->path_segs[0],"serde_json")) { TypeExpr *made=serde_result(l,e,n); if (made) r=made; }
         typed(l,dst,r);
     }
