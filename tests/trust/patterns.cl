@@ -69,4 +69,17 @@ fn main() {
     let Some((h, i)) = Some((1, 2)) else { return; };
     let (Ok(k) | Err(k)) = Err::<i64, i64>(3) else { return; };
     println!("{} {} {}", h, i, k);
+    or_names();
+    plain_consts();
 }
+
+enum Q { X(i64), Y(i64), Z }
+fn deep(o: Option<(Q, i64)>) -> i64 {
+    match o { Some((Q::X(n) | Q::Y(n), k @ (1 | 2))) if n > k => n + k, Some((Q::X(n) | Q::Y(n), _)) => -n, Some((Q::Z, _)) | None => 0 }
+}
+fn or_names() { println!("{} {} {} {}", deep(Some((Q::X(5), 1))), deep(Some((Q::Y(7), 3))), deep(Some((Q::Z, 1))), deep(None)); }
+const WORDS: &[&str] = &["a", "b"];
+static PAIRS: [(i64, &str); 2] = [(1, "one"), (2, "two")];
+const NOTHING: Option<i64> = None;
+const NESTED: (u8, (bool, char)) = (1, (false, 'z'));
+fn plain_consts() { println!("{} {} {:?} {} {}", WORDS[1], PAIRS[1].1, NOTHING, NESTED.0, (NESTED.1).1); }

@@ -601,28 +601,39 @@ static bool gives_names(const Pattern *pat) {
     for (int i = 0; i < pat->sub_count; ++i) if (gives_names(pat->subpats[i])) return true;
     return false;
 }
+/* The first `a | b` with names in it, at any depth. */
+static Pattern *named_or(Pattern *pat) {
+    if (pat->kind == PAT_OR && gives_names(pat)) return pat;
+    for (int i = 0; i < pat->sub_count; ++i) {
+        Pattern *found = named_or(pat->subpats[i]);
+        if (found) return found;
+    }
+    return NULL;
+}
+/* `pat` with `side` where `any` stands. */
+static Pattern *with_side(Parser *p, Pattern *pat, const Pattern *any, Pattern *side) {
+    if (pat == any) return side;
+    for (int i = 0; i < pat->sub_count; ++i) {
+        Pattern *sub = with_side(p, pat->subpats[i], any, side);
+        if (sub == pat->subpats[i]) continue;
+        Pattern *one = NEW(p, Pattern);
+        *one = *pat;
+        one->subpats = arena_alloc(p->arena, sizeof(*one->subpats) * (size_t)pat->sub_count);
+        memcpy(one->subpats, pat->subpats, sizeof(*one->subpats) * (size_t)pat->sub_count);
+        one->subpats[i] = sub;
+        return one;
+    }
+    return pat;
+}
 /* An arm whose `a | b` gives names is one arm for `a` and one for `b`, with the same guard and body, tried in this order. */
 static void add_arm(Parser *p, Expr *match, MatchArm arm) {
-    Pattern *pat = arm.pat;
-    if (pat->kind == PAT_OR && gives_names(pat)) {
-        for (int i = 0; i < pat->sub_count; ++i) { arm.pat = pat->subpats[i]; add_arm(p, match, arm); }
-        return;
+    Pattern *pat = arm.pat, *any = named_or(pat);
+    if (!any) { APPEND(p, match->arms, match->arm_count, arm); return; }
+    for (int i = 0; i < any->sub_count; ++i) {
+        if (match->arm_count >= 1024) { diag_add(p->diags, DIAG_ERROR, "CL2001", pat->span, "too many ways through the `|` of this pattern; write it as several arms", NULL); return; }
+        arm.pat = with_side(p, pat, any, any->subpats[i]);
+        add_arm(p, match, arm);
     }
-    if (pat->kind != PAT_OR) for (int i = 0; i < pat->sub_count; ++i) {
-        Pattern *any = pat->subpats[i];
-        if (any->kind != PAT_OR || !gives_names(any)) continue;
-        for (int k = 0; k < any->sub_count && match->arm_count < 4096; ++k) {
-            Pattern *one = NEW(p, Pattern);
-            *one = *pat;
-            one->subpats = arena_alloc(p->arena, sizeof(*one->subpats) * (size_t)pat->sub_count);
-            memcpy(one->subpats, pat->subpats, sizeof(*one->subpats) * (size_t)pat->sub_count);
-            one->subpats[i] = any->subpats[k];
-            arm.pat = one;
-            add_arm(p, match, arm);
-        }
-        return;
-    }
-    APPEND(p, match->arms, match->arm_count, arm);
 }
 /* `match of { pat => then, _ => other }`, which is what `if let`, `while let` and `let .. else` are short for. */
 static Expr *match_one(Parser *p, Pattern *pat, Expr *of, Expr *then, Expr *other, Span at) {
