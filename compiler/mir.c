@@ -1375,6 +1375,7 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
     if (e->here) {
         Here *up=l->here; Loop *loop=l->loop; if (e->closure_ret) want=e->closure_ret;
         int dst=temp(l,e); Here h={dst,block(l),l->scope,want}; l->here=&h; l->loop=NULL;
+        if (e->closure_ret && complete(e->closure_ret)) typed(l,dst,e->closure_ret);  /* the first `return` in there may be a `?`, which says only half of it */
         e->here=false; int r=lower_block(l,e,want); e->here=true;
         finish_here(l,r,e); l->here=up; l->loop=loop; l->b=h.end; return dst;
     }
