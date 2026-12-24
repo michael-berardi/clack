@@ -2051,9 +2051,9 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         }
         if (callee(e) && whole->kind != TY_REF) {  /* in a closure the type checker did not know the list yet: `&v` */
             Expr *of = callee(e); struct Site *was = e->site; Span at = e->span; bool mut = n[3] == 'm';
-            memset(e, 0, sizeof(*e)); e->kind = EXPR_UNARY; e->op = TOK_AMP; e->is_mut_ref = mut; e->rhs = of; e->span = at; e->site = was; return ref(g, base, mut);
+            memset(e, 0, sizeof(*e)); e->kind = EXPR_UNARY; e->op = TOK_AMP; e->is_mut_ref = mut; e->rhs = of; e->span = at; e->site = was; return ref(g, mut ? base : part, mut);
         }
-        return ref(g, base, n[3] == 'm');
+        return ref(g, n[3] == 'm' ? base : part, n[3] == 'm');
     }
     if (eq(n, "map") && e->arg_count == 1 && callee(e) && resolve(on)->kind == TY_ARRAY && g->fn && !in_library(g, g->fn)) {  /* `[a, b].map(f)` is an array too */
         struct Site *s = e->site; Expr *of = callee(e), *f_ = e->args[0], *to = name_expr(g, "array_map__", e->span); to->names_item = true;
