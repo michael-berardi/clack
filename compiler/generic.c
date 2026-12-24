@@ -1700,6 +1700,8 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if (IS("reduce")) { with(g, a[0], item, item, item); return maybe(g, item); }
         if (IS("sort_by") || IS("sort_unstable_by")) { with(g, a[0], lent(g, own), lent(g, own), simple(g, "Ordering")); return unit(g); }
         if (IS("sort_by_key") || IS("sort_unstable_by_key") || IS("sort_by_cached_key") || IS("dedup_by_key")) { with(g, a[0], lent(g, own), NULL, NULL); return unit(g); }
+        if (IS("partition_point") && element(base)) { with(g, a[0], lent(g, own), NULL, truth); return size; }
+        if (IS("binary_search_by") && element(base)) { with(g, a[0], lent(g, own), NULL, simple(g, "Ordering")); return named(g, "Result", 2, size, size); }
         if (IS("retain") && element(base)) { with(g, a[0], lent(g, own), NULL, truth); return unit(g); }
         if (IS("retain") && is(base, "Map")) { with(g, a[0], ref(g, base->args[0], false), ref(g, base->args[1], true), truth); return unit(g); }
         if (IS("skip") || IS("take") || IS("step_by")) { infer(g, a[0], size); return vec(g, item); }
@@ -1710,6 +1712,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         return NULL;
     }
     if (count == 2 && IS("scan")) { t = infer(g, a[0], NULL); T *one = open(g, NULL); with(g, a[1], ref(g, t, true), item, maybe(g, one)); return vec(g, one); }
+    if (count == 2 && IS("binary_search_by_key") && element(base)) { T *key = open(g, NULL); infer(g, a[0], ref(g, key, false)); try_unify(g, resolve(a[0]->known), ref(g, key, false)); with(g, a[1], lent(g, own), NULL, key); return named(g, "Result", 2, size, size); }
     if (count == 2 && IS("fold")) { t = infer(g, a[0], want); return with(g, a[1], t, item, t); }
     if (count == 2 && IS("try_fold")) { t = infer(g, a[0], NULL); t = with(g, a[1], t, item, want); if (!e->want && !e->targ_count && t) { e->want = t; ADD(g->late, g->late_count, &e->want); } return t; }
 #undef IS
