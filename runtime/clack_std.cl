@@ -810,6 +810,7 @@ impl<R: Read> Read for Box<R> {
     fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { (**self).read_to_end(out) }
     fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> { (**self).read_exact(out) }
 }
+impl<I: Iterator> Iterator for Box<I> { type Item = I::Item; fn next(&mut self) -> Option<I::Item> { (**self).next() } }
 impl<R: BufRead> BufRead for Box<R> {
     fn fill_buf(&mut self) -> Result<&[u8], Error> { (**self).fill_buf() }
     fn consume(&mut self, n: usize) { (**self).consume(n); }
@@ -3202,6 +3203,10 @@ impl Error for Utf8Error {}
 pub fn str__from_utf8(b: &[u8]) -> Result<String, Utf8Error> { let at = clack_std_pure_utf8_to(b); if at == b.len() { Ok(clack_std_pure_text(b)) } else { Err(Utf8Error { at: at, more: clack_std_pure_utf8_more(b, at) }) } }
 
 //@mod std::mem
+//@mod std::hint
+pub fn hint__black_box<T>(x: T) -> T { x }
+pub fn hint__spin_loop() { std::thread::yield_now(); }
+//@mod std::mem
 pub fn mem__swap<T>(a: &mut T, b: &mut T) { swap__(a, b); }
 pub fn mem__replace<T>(a: &mut T, b: T) -> T { let mut x = b; swap__(a, &mut x); x }
 pub fn mem__take<T: Default>(a: &mut T) -> T { let mut x: T = Default::default(); swap__(a, &mut x); x }
@@ -3248,6 +3253,7 @@ impl Hashed for Path { fn hash_of__(&self) -> u64 { clack_std_pure_path_hash(sel
 impl Hashed for OsStr { fn hash_of__(&self) -> u64 { clack_std_pure_hash(self.text__()) } }
 impl<T: Hashed> Hashed for Vec<T> { fn hash_of__(&self) -> u64 { let mut h = 3; for x in self { h = std__mix(h, x.hash_of__()); } h } }
 impl<T: Hashed> Hashed for Option<T> { fn hash_of__(&self) -> u64 { match self { Some(x) => std__mix(5, x.hash_of__()), None => 7 } } }
+impl<T: Hashed> Hashed for &T { fn hash_of__(&self) -> u64 { (**self).hash_of__() } }
 impl<T: Hashed> Hashed for Box<T> { fn hash_of__(&self) -> u64 { self.v[0].hash_of__() } }
 impl<T: Hashed> Hashed for Arc<T> { fn hash_of__(&self) -> u64 { self.v[0].hash_of__() } }
 impl<A: Hashed, B: Hashed> Hashed for (A, B) { fn hash_of__(&self) -> u64 { std__mix(self.0.hash_of__(), self.1.hash_of__()) } }

@@ -1025,7 +1025,11 @@ static void place_asked(Expr *e,TypeExpr *want) {
     if (e && e->kind==EXPR_METHOD_CALL && lends_element(name(e))) e->wants_place=true;
 }
 /* The value of an expression that goes somewhere: to a name, an argument, a receiver taken by value, a result, a part of something. */
+static const TypeExpr *is_type(const TypeExpr *t) { while (t && t->kind==TY_INFER && t->inner) t=t->inner; return t; }
+static bool refers(const TypeExpr *t) { t=is_type(t); return t && t->kind==TY_REF; }
+static bool twice_ref(const TypeExpr *t) { return refers(t) && refers(is_type(t)->inner); }
 static int lower_value(Lower *l,Expr *e,TypeExpr *want) {
+    if (want && twice_ref(want) && e && e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref && operand(e) && operand(e)->kind==EXPR_IDENT && operand(e)->path_len<2 && refers(operand(e)->known)) e->lends_name=true;
     view_lent(l,e,want); place_asked(e,want);
     e=lent_as(l,as_wanted(l,e,want),want);
     l->want=want; int x=lower(l,e); l->want=NULL;
@@ -1241,8 +1245,7 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
     if (p->kind==PAT_OR || p->kind==PAT_REST) return;
     if (p->kind==PAT_REF) {
         bind_pattern(l,p->subpats[0],t,value,e,mut,keep);
-        int to=p->subpats[0]->kind==PAT_IDENT?lookup(l,p->subpats[0]->name):-1; TypeExpr *was=to>=0?full_type(l,to):NULL;
-        if (to>=0) { l->f->locals[to].taken_out=true; MirLocal *v=&l->f->locals[to]; v->claims=v->window=v->behind_claim=false; if (was && was->kind==TY_REF && was->inner && all && all->kind==TY_REF) v->full=was->inner; }  /* a copy of what was there */
+        int to=p->subpats[0]->kind==PAT_IDENT?lookup(l,p->subpats[0]->name):-1; if (to>=0) { l->f->locals[to].taken_out=true; l->f->locals[to].claims=l->f->locals[to].window=l->f->locals[to].behind_claim=false; TypeExpr *is=full_type(l,to); if (is && is->kind==TY_REF && is->inner && !eq(is->inner->name,"str") && !p->subpats[0]->by_ref && all && all->kind==TY_REF && (all->inner && all->inner->kind==TY_REF)==(is->inner->kind==TY_REF)) l->f->locals[to].full=is->inner; }  /* a copy of what was there */
     }
     else if (p->kind==PAT_AT) {
         for (int i=0;owed && all && i<p->subpats[0]->sub_count;i++) if (names_linear(l,p->subpats[0],all) && p->subpats[0]->kind!=PAT_REST) {
@@ -3465,7 +3468,8 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             else if (z>=0 && f->locals[x].window && !f->locals[z].window && lent_part(full_type(bc->l,x))) value.loans=read_out(bc,value.loans); }  /* a text of its own is made of it */
         if (in->op==MIR_BORROW_MUT || in->op==MIR_BORROW_SHARED) {
             /* `&name` of a name that points into something borrows that, not the name */
-            if (in->op==MIR_BORROW_SHARED && x>=0 && ((f->locals[x].window && (p[x].loans || f->locals[x].for_good)) || (f->locals[x].parts && *f->locals[x].name=='%'))) value.loans=p[x].loans;
+            if (in->op==MIR_BORROW_SHARED && x>=0 && in->expr_ref && in->expr_ref->lends_name) value.loans=include(bc,behind(bc,p[x].loans),(LoanNode){.origin=x,.kind=BORROWED_SHARED});
+            else if (in->op==MIR_BORROW_SHARED && x>=0 && ((f->locals[x].window && (p[x].loans || f->locals[x].for_good)) || (f->locals[x].parts && *f->locals[x].name=='%'))) value.loans=p[x].loans;
             else value.loans=borrowed(bc,p,x,part,operand(in->expr_ref),in->bin_op==TOK_STAR,in->op==MIR_BORROW_MUT,false);
         }
         if (z<0 && x>=0 && eq(in->str_val,"owner")) {

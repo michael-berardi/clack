@@ -544,6 +544,7 @@ struct Expr {
     bool arm_block;       /* the arm was written `async { .. }`: it looks at what it names while it runs, a call has it before */
     bool named_later;  /* the call that the name of an `async` block stands for */
     bool starred;      /* generic.c: `*b` of a Box, as `b.v[0]`: where the value itself is wanted it is moved out */
+    bool lends_name;   /* mir.c: `&n` of an `n: &T` where a `&&T` is wanted: it refers to n itself, also where n stands for the place */
     bool lends_dyn;    /* generic.c: a `&mut dyn T` lent once more, as `&mut *x`: what it refers to, and not the variable */
     bool apart;        /* generic.c: a block around what has the `.await`, until the types are known */
     Item *task;        /* EXPR_CLOSURE: the body of a task, a function of its own */

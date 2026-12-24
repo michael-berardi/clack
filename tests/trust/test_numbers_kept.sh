@@ -66,4 +66,15 @@ prints "a u8 in a list of i16, a u16 in a list of i64" "200 40000" 'fn main() { 
 prints "floats in every arm" "-1.5 2" 'fn main() { let c = false; let a: i8 = -5; let b: u8 = 200; let h: u16 = 40000; let i: i16 = -3; let v: Vec<f32> = vec![if c { 1.0 } else { -2.5 + 1.0 }, match c { true => 1.0, _ => 2.0 }]; println!("{} {}", v[0], v[1]); }'
 prints "an arm that never ends" "9" 'fn main() { let c = false; let a: i8 = -5; let b: u8 = 200; let h: u16 = 40000; let i: i16 = -3; let o: Option<u8> = Some(if c { panic!("x") } else { 9 }); println!("{}", o.unwrap()); }'
 prints "the library's abs and min keep the type" "5 7 9 3 -7" 'fn main() { let x: i32 = -5; let y: i32 = std::math::abs(x); let z: i8 = -7; let w: i16 = -9; let a: i8 = std::math::abs(z); let b: i16 = std::math::abs(w); let m: i8 = std::math::min(z, 3i8); println!("{} {} {} {} {}", y, a, b, std::math::abs(-3), m); }'
+prints "an f32 has functions of its own: what differs from those of C" "[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]" 'extern "C" {
+    #[axiom] fn tanhf(x: f32) -> f32; #[axiom] fn sinhf(x: f32) -> f32; #[axiom] fn coshf(x: f32) -> f32; #[axiom] fn atanf(x: f32) -> f32; #[axiom] fn asinf(x: f32) -> f32; #[axiom] fn acosf(x: f32) -> f32; #[axiom] fn expm1f(x: f32) -> f32; #[axiom] fn log1pf(x: f32) -> f32; #[axiom] fn cbrtf(x: f32) -> f32; #[axiom] fn atan2f(x: f32, y: f32) -> f32; #[axiom] fn hypotf(x: f32, y: f32) -> f32; }
+fn main() {
+    let one = std::env::args().count() as f64; let mut n = [0; 13];
+    for i in 0..20000 {
+        let x = i as f32 * 0.00049 + 0.013 * one as f32; let s = x * 0.1;
+        let pairs = unsafe { [(x.tanh(), tanhf(x)), (x.sinh(), sinhf(x)), (x.cosh(), coshf(x)), (x.atan(), atanf(x)), (s.asin(), asinf(s)), (s.acos(), acosf(s)), (x.exp_m1(), expm1f(x)), (x.ln_1p(), log1pf(x)), (x.cbrt(), cbrtf(x)), (x.atan2(1.7), atan2f(x, 1.7)), (x.hypot(0.9), hypotf(x, 0.9)), (x.powi(3), x * (x * x)), (x.to_degrees(), x * 57.2957795130823208767981548141051703_f32)] };
+        for (k, (a, b)) in pairs.iter().enumerate() { if a.to_bits() != b.to_bits() { n[k] += 1; } }
+    }
+    println!("{:?}", n);
+}'
 exit $bad

@@ -778,7 +778,7 @@ static Elem kept(X *x,Elem v,const char *base) {
         Elem *both=arena_alloc(x->a,2*sizeof(*both)); both[0]=kept(x,(Elem){v.e->args[0],NULL,NULL},base); both[1]=kept(x,(Elem){v.e->args[1],NULL,NULL},base);
         return (Elem){NULL,both,v.as};
     }
-    char *n=fresh(x,base); let(x,n,false,NULL,v.e); return (Elem){id(x,n),NULL,NULL};
+    char *n=fresh(x,base); let(x,n,false,v.e->kind==EXPR_TUPLE?v.as:NULL,v.e); return (Elem){id(x,n),NULL,NULL};  /* what is a `&` in a tuple stays one */
 }
 /* `lent`: the closure gets a `&` to the value, which stands here for itself. */
 static void bind(X *x,const Param *p,Pattern *q,int refs,Elem v,bool lent,const Subst **s) {
@@ -1386,7 +1386,7 @@ static int gives(Expr *e) {
     return 0;
 }
 /* `let mut it = v.iter();` that `next()` and the like are called on later: a list of what is still to come, the next one last. */
-static const char *const steps[]={"next","peek","next_if","next_back","by_ref","as_str",NULL};
+static const char *const steps[]={"next","nth","peek","next_if","next_back","by_ref","as_str",NULL};
 static bool steps_on(X *x,Expr *e,void *name) {
     if (e->kind==EXPR_CLOSURE) return within(x,e->rhs,steps_on,name);
     return e->kind==EXPR_METHOD_CALL && one_of(e->method_name,steps) && is_var(receiver(e),name);
