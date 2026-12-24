@@ -734,7 +734,13 @@ static T *here(G *g, T **at);
 static void solve(G *g);
 static void fall_back(G *g);
 static Expr *node(G *g, ExprKind k, Span at) { Expr *e = NEW(Expr); e->kind = k; e->span = at; return e; }
-static Expr *name_expr(G *g, const char *n, Span at) { Expr *e = node(g, EXPR_IDENT, at); e->str_val = (char *)n; return e; }
+/* A name the compiler writes. A function of the library is meant wherever it is written: a package does not see it by its name alone. */
+static Expr *name_expr(G *g, const char *n, Span at) {
+    Expr *e = node(g, EXPR_IDENT, at); e->str_val = (char *)n;
+    size_t len = strlen(n); Item *it = len > 2 && eq(n + len - 2, "__") ? get(g, &g->names, fmt(g, "::%s", n)) : NULL;
+    if (it && it->kind == ITEM_FN && in_library(g, it)) e->names_item = true;
+    return e;
+}
 static Expr *path_expr(G *g, const char *type_name, const char *n, Span at) {
     Expr *e = node(g, EXPR_PATH, at);
     e->path_segs = arena_alloc(g->a, 2 * sizeof(char *)); e->path_segs[0] = (char *)type_name; e->path_segs[1] = (char *)n; e->path_len = 2;

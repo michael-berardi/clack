@@ -56,7 +56,7 @@ static char *typename_of(Lower *l,TypeExpr *t) {
     }
     return t->kind==TY_TUPLE && !t->arg_count?"()":"_";
 }
-typedef struct { const char *names[64]; int n; bool mut; /* only a `&mut` counts */ bool own; /* and none behind a `&` */ bool sure; /* what is not known does not */ } Seen;
+typedef struct { const char *names[512]; int n; bool mut; /* only a `&mut` counts */ bool own; /* and none behind a `&` */ bool sure; /* what is not known does not */ } Seen;
 static bool named_refs(const SemaProgram *,const char *,Seen *);
 /* ---- what has to be used exactly once: a `#[linear]` struct, and whatever has one in it, however its type came to be known ---- */
 static bool holds_linear(const SemaProgram *,const TypeExpr *,Seen *);
@@ -144,7 +144,34 @@ static void branch(Lower *l,int cond,Expr *e,int yes,int no) {
 /* ---- can a value of this type hold a reference? ---- */
 static bool type_refs(const SemaProgram *s,TypeExpr *t,Seen *seen);
 static const char LIBRARY[]="of the library";  /* see `hole` */
+/* What was found for the types of this program, by name: a checker asks the same question for every loan of every place. */
+typedef struct { const char *name; signed char refs,levels; } Known;
+static struct { const SemaProgram *of; Known *all; int n,cap; } known_types;
+static Known *known_type(const SemaProgram *s,const char *name) {
+    if (known_types.of!=s) { known_types.of=s; free(known_types.all); known_types.all=NULL; known_types.n=known_types.cap=0; }
+    if (known_types.n*2>=known_types.cap) {
+        int cap=known_types.cap?known_types.cap*2:256; Known *all=calloc((size_t)cap,sizeof *all);
+        for (int i=0;i<known_types.cap;i++) if (known_types.all[i].name) {
+            unsigned h=5381; for (const char *c=known_types.all[i].name;*c;c++) h=h*33+(unsigned char)*c;
+            while (all[h&(unsigned)(cap-1)].name) h++;
+            all[h&(unsigned)(cap-1)]=known_types.all[i];
+        }
+        free(known_types.all); known_types.all=all; known_types.cap=cap;
+    }
+    unsigned h=5381; for (const char *c=name;*c;c++) h=h*33+(unsigned char)*c;
+    for (;;h++) {
+        Known *k=&known_types.all[h&(unsigned)(known_types.cap-1)];
+        if (!k->name) { size_t n=strlen(name)+1; char *own=malloc(n); memcpy(own,name,n); *k=(Known){own,-1,-1}; known_types.n++; return k; }
+        if (eq(k->name,name)) return k;
+    }
+}
+static bool named_refs_of(const SemaProgram *s,const char *name,Seen *seen);
 static bool named_refs(const SemaProgram *s,const char *name,Seen *seen) {
+    if (seen->n || seen->mut || seen->own || seen->sure) return named_refs_of(s,name,seen);
+    if (known_type(s,name)->refs<0) { bool refs=named_refs_of(s,name,seen); known_type(s,name)->refs=refs; }
+    return known_type(s,name)->refs;
+}
+static bool named_refs_of(const SemaProgram *s,const char *name,Seen *seen) {
     for (int i=0;i<seen->n;i++) if (eq(seen->names[i],name)) return false;
     if (seen->n==(int)(sizeof(seen->names)/sizeof(seen->names[0]))) return !seen->sure; /* too deep to tell */
     seen->names[seen->n++]=name;
@@ -2439,6 +2466,7 @@ typedef struct {
     int inside;   /* the first of those that stand for whatever references in there refer to, at any depth */
     Checked *fn; const int *lent,*inner; int params;  /* the place for what each parameter refers to, and for what is in there */
     Program *all;
+    unsigned char *given;  /* while `deposit` goes from place to place: how early each was reached, plus one */
 } Borrow;
 static void on(uint64_t *bits,int i) { bits[i>>6]|=UINT64_C(1)<<(i&63); }
 static void off(uint64_t *bits,int i) { bits[i>>6]&=~(UINT64_C(1)<<(i&63)); }
@@ -2750,7 +2778,17 @@ static bool has_room(Borrow *bc,int id) {
  * place outside this function already is what the parameter refers to. */
 static bool room_behind(Borrow *bc,LoanNode n) { return ((!n.through || n.origin>=bc->outside) && is_ref(bc->l,n.origin)) || has_room(bc,n.origin); }
 /* How many references deep a value of this type goes, up to DEEPEST: `Vec<&T>` 1, `&mut Vec<&T>` 2. */
+static int levels_of(Lower *l,TypeExpr *t,int steps);
 static int levels(Lower *l,TypeExpr *t,int steps) {
+    if (!t || t->kind!=TY_NAMED || !t->name || t->arg_count || t->inner || eq(t->name,"_")) return levels_of(l,t,steps);
+    if (known_type(l->s,t->name)->levels<0) {
+        known_type(l->s,t->name)->levels=DEEPEST;  /* a type inside of itself goes on without end */
+        int most=levels_of(l,t,0);
+        known_type(l->s,t->name)->levels=(signed char)most;
+    }
+    return known_type(l->s,t->name)->levels;
+}
+static int levels_of(Lower *l,TypeExpr *t,int steps) {
     if (!t || t->kind==TY_INFER || eq(t->name,"_") || steps>12) return DEEPEST;
     int most=0,one=t->inner?levels(l,t->inner,steps+1):0;
     if (t->kind==TY_REF) return one<DEEPEST?one+1:DEEPEST;
@@ -2770,6 +2808,14 @@ static int levels(Lower *l,TypeExpr *t,int steps) {
 /* A place now holds references with these loans, and so does everything it was borrowed from mutably. */
 static void deposit(Borrow *bc,Place *p,int id,int loans,int depth) {
     if (id<0 || p[id].status!=INIT || !loans) return;
+    /* Many ways can lead to one place, and the number of ways grows with every step: once is enough, unless this way is shorter. */
+    if (!depth) {
+        unsigned char *outer=bc->given; bc->given=calloc((size_t)bc->words*64+1,1);
+        deposit(bc,p,id,loans,1);
+        free(bc->given); bc->given=outer; return;
+    }
+    if (bc->given[id] && bc->given[id]<=depth) return;
+    bc->given[id]=(unsigned char)depth;
     int reach=p[id].loans,kept=reach;
     loans=inexact(bc,loans);
     /* They are in the place itself, or behind any of the references in it: at every depth its type has. */
@@ -2778,7 +2824,7 @@ static void deposit(Borrow *bc,Place *p,int id,int loans,int depth) {
     if (most>4) own=union_loans(bc,own,mapped(bc,loans,ANY_DEPTH));
     for (int j=own;j;j=bc->nodes[j].next) if (bc->nodes[j].origin!=id) kept=include(bc,kept,bc->nodes[j]); else if (id>=bc->outside) bc->itself[id]=true;
     p[id].loans=kept; on(bc->held,id);
-    if (depth<8) for (int j=reach;j;j=bc->nodes[j].next)
+    if (depth<9) for (int j=reach;j;j=bc->nodes[j].next)
         if (bc->nodes[j].kind==BORROWED_MUT && !bc->nodes[j].read_only && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,loans,depth+1);
 }
 /* `&T` or `&mut T` where no reference is inside of T. */
