@@ -628,6 +628,7 @@ struct Item {
     bool is_mut_static;     /* `static mut` */
     struct Item *cell;      /* static: the function that lends the one value of it, which is made when it is first asked for */
     bool gives_own;         /* what it returns holds no reference to `self`, whatever `T` and `Self::Item` are */
+    bool per_thread;        /* in `thread_local!`: each thread has a value of its own; also of the function that lends it */
     bool is_cell;           /* that function: its body is `{ &make() }` */
     bool is_called;         /* a C function of the library: only what is called is declared */
     bool check_only;        /* a generic function with stand-ins for its parameters: it is checked, and not compiled */
@@ -662,6 +663,7 @@ typedef struct ModuleAst {
     bool forbid_unsafe;
     bool serde;             /* it names serde_json */
     bool abstract;     /* it has type parameters, traits or the like: generic.c has work to do */
+    bool per_thread;        /* it has a thread_local!, which is written with the library */
     int callables;     /* how many `Fn(..)` are in it that are not written out */
 } ModuleAst;
 

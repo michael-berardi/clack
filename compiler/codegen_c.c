@@ -4831,13 +4831,32 @@ static void emit_once(CG *g,Item *fn,Text owner) {
         Text a=param_type(g,&fn->params[0],owner)+1; Value x=lookup(g->vars,fn->params[0].name),y=lookup(g->vars,fn->params[1].name);
         if (!empty(a)) line(g,"%s cl_kept = *%s; *%s = *%s; *%s = cl_kept;",storage(g,a),x.code,x.code,y.code,y.code);
     }
+    if (fn->is_cell && fn->per_thread) {
+        Text t=starts(g->ret,"&")?g->ret+1:g->ret,end=fmt(g,"%s__end",symbol(g,fn,owner)); bool drops=managed(g,t);
+        if (drops) sb_printf(&g->protos,"static void %s(void *);\n",end);
+        line(g,"static _Thread_local %s cl_cell; static _Thread_local char cl_there;",storage(g,t));
+        line(g,"if (cl_there != 1) {"); g->indent++;
+        line(g,"if (cl_there) clack_panic(\"a thread_local! is used while it is made\", %s);",loc(g,fn->body));
+        line(g,"cl_there = 2;");
+        line(g,"cl_cell = %s;",transfer(g,eval(g,operand(fn->body->tail_expr),t)).code);
+        line(g,"cl_there = 1;");
+        if (drops) line(g,"clack_at_thread_end(%s, &cl_cell);",end);
+        g->indent--; line(g,"}");
+        line(g,t==g->ret?"return clack_str_clone(cl_cell);":"return &cl_cell;"); g->indent--; line(g,"}\n");
+        if (drops) {
+            line(g,"static void %s(void *cl_x) {",end); g->indent++;
+            drop(g,val(t,fmt(g,"(*(%s *)cl_x)",storage(g,t))));
+            g->indent--; line(g,"}\n");
+        }
+        return;
+    }
     if (fn->is_cell) {
-        Text t=g->ret+(starts(g->ret,"&mut ")?5:1);
+        Text t=g->ret+(starts(g->ret,"&mut ")?5:starts(g->ret,"&")?1:0);  /* a `&String` is the text itself */
         line(g,"static %s cl_cell; static int64_t cl_once;",storage(g,t));
         line(g,"if (clack_once_first(&cl_once)) {"); g->indent++;
         line(g,"cl_cell = %s;",transfer(g,eval(g,operand(fn->body->tail_expr),t)).code);
         line(g,"clack_once_done(&cl_once);"); g->indent--; line(g,"}");
-        line(g,"return &cl_cell;"); g->indent--; line(g,"}\n");
+        line(g,t==g->ret?"return clack_str_clone(cl_cell);":"return &cl_cell;"); g->indent--; line(g,"}\n");
         return;
     }
     g->return_mark=g->drops;

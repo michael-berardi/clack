@@ -1654,6 +1654,8 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         else if (into && i + 1 == e->arg_count) give(g, e->args[i], into);
         else infer(g, e->args[i], NULL);
     }
+    static const char *const changes[] = {"push_str", "push", "clear", "insert", "insert_str", "truncate", "reserve", "shrink_to_fit", "make_ascii_lowercase", "make_ascii_uppercase", NULL};
+    if (text(base)) for (int i = 0; changes[i]; ++i) if (eq(n, changes[i])) return unit(g);
     return open(g, NULL);
 }
 static bool native(T *t) { return is_open(t) || number(t) || text(t) || is(t, "bool") || is(t, "char") || is(t, "Json"); }
@@ -2102,6 +2104,7 @@ static T *value(G *g, Expr *e, T *want) {
     }
     if (eq(n, "None")) { T *w = plain(want); return e->targ_count ? named(g, "Option", 1, here(g, &e->targs[0]), NULL) : is(w, "Option") ? w : named(g, "Option", 1, open(g, NULL), NULL); }
     Item *c = g->h->constant(g->h->sema, g->fn, e);
+    if (c && c->per_thread) { error(g, e->span, "CL3003", "a thread_local! has no value but that of each thread", "Use `with`, or what its `Cell` or `RefCell` can do: `N.with(|n| ..)`, `N.set(1)`, `N.with_borrow(|v| ..)`."); return open(g, NULL); }
     if (c && c->cell) {  /* what the function of it lends */
         Expr *f = name_expr(g, c->cell->name, e->span), *whole = NEW(Expr); f->names_item = true; *whole = *unary(g, TOK_STAR, false, call_expr(g, f, NULL, e->span));
         *e = *whole; return infer(g, e, want);
@@ -2277,6 +2280,29 @@ static T *level(G *g, Expr **at, T **of, int n, T *all) {
     }
     return plain_;
 }
+/* `N.with(f)` of a thread_local!, and what `N` can do where it is a `Cell` or a `RefCell`. */
+static void of_thread(G *g, Expr *e) {
+    Expr *on = callee(e); const char *n = name_of(e);
+    if (!on || (on->kind != EXPR_IDENT && on->kind != EXPR_PATH) || (on->path_len < 2 && !on->names_item && variable(g, name_of(on)))) return;
+    Item *c = g->h->constant(g->h->sema, g->fn, on);
+    if (!c || !c->per_thread || !c->cell) return;
+    Expr *f = name_expr(g, c->cell->name, on->span); f->names_item = true;
+    Expr *lent = unary(g, TOK_AMP, false, unary(g, TOK_STAR, false, call_expr(g, f, NULL, on->span)));
+    static const char *const takes[][2] = {{"with", "thread__with"}, {"with_borrow", "thread__with_borrow"}, {"with_borrow_mut", "thread__with_borrow_mut"}};
+    for (int i = 0; i < 3; ++i) if (eq(n, takes[i][0]) && e->arg_count == 1) {
+        Expr *to = name_expr(g, takes[i][1], e->span), *arg = e->args[0]; to->names_item = true; struct Site *s = e->site; Span at = e->span;
+        memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->span = at; e->site = s; e->callee = to; ADD(e->args, e->arg_count, lent); ADD(e->args, e->arg_count, arg);
+        return;
+    }
+    static const char *const own[] = {"get", "set", "take", "replace", NULL};
+    for (int i = 0; own[i]; ++i) if (eq(n, own[i])) {
+        if (e->callee == on) e->callee = lent;
+        if (e->lhs == on) e->lhs = lent;
+        if (eq(n, "set") && c->value_type && is(c->value_type, "RefCell__std")) { e->method_name = e->str_val = "replace"; }
+        return;
+    }
+    error(g, e->span, "CL3009", "a thread_local! has no such method", n);
+}
 static T *infer_any(G *g, Expr *e, T *want) {
     T *a, *b;
     switch (e->kind) {
@@ -2321,6 +2347,8 @@ static T *infer_any(G *g, Expr *e, T *want) {
     }
     case EXPR_CALL: return call(g, e, want);
     case EXPR_METHOD_CALL: {
+        of_thread(g, e);
+        if (e->kind != EXPR_METHOD_CALL) { T *t = infer(g, e, want); Ask a_ = {NULL, "thread_local", e->span, t}; ADD(g->asks, g->ask_count, a_); return t; }
         a = infer(g, callee(e), NULL); bool done;
         { Expr *on = callee(e); Found f; if ((on->kind == EXPR_FIELD || on->kind == EXPR_INDEX || (on->kind == EXPR_UNARY && on->op == TOK_STAR)) && resolve(a)->kind != TY_REF && !is_open(plain(a))
             && (find_method(g, plain(a), name_of(e), NULL, &f) ? changes_it(&f, name_of(e)) : !type_item(g, plain(a)) && clack_mutates_receiver(name_of(e)))) to_change(g, on); }
@@ -3078,6 +3106,10 @@ static void answer(G *g) {
         if (a->type) {
             Kept *own = kept_of(g, a->type);
             for (int c = 0; own && own->kind < 2 && c < own->count; ++c) { Item *it = type_item(g, resolve(own->all[c].type)); if (it && it->is_linear) error(g, a->at, "CL4001", "linear value not consumed on this path", own->all[c].name); }
+            if (eq(a->trait, "thread_local")) {
+                if (!is(plain(a->type), "Json") && borrows(g, a->type, &borrowed, 0)) error(g, a->at, "CL4005", "what a thread_local! lends cannot leave the closure", "Give back a value of its own: a clone.");
+                continue;
+            }
             if (borrows(g, a->type, &borrowed, 0)) error(g, a->at, "CL4005", borrowed ? fmt(g, "a thread may go on when `%s`, which this refers to, is gone", borrowed) : "a thread may go on when what this refers to is gone", "Write `move ||`, and give the thread a value of its own: a clone, or an `Arc`.");
             continue;
         }
@@ -3682,7 +3714,7 @@ static bool gives_own(const T *t, const Item *f, const Item *in) {
 static void make_cell(G *g, Item *it) {
     T *t = it->value_type;
     if (it->kind != ITEM_STATIC || !it->init_expr || !t || (t->name && clack_is_sync_type(t->name))) return;  /* the runtime keeps a Semaphore */
-    if (!it->is_mut_static && (t->kind != TY_NAMED || integer(t->name) || is_float(t->name) || eq(t->name, "bool") || eq(t->name, "char")) && t->kind != TY_TUPLE) return;
+    if (!it->per_thread && !it->is_mut_static && (t->kind != TY_NAMED || integer(t->name) || is_float(t->name) || eq(t->name, "bool") || eq(t->name, "char")) && t->kind != TY_TUPLE) return;
     Item *make = NEW(Item), *cell = NEW(Item); Expr *in = it->init_expr;
     if (is(t, "LazyLock__std") && in->kind == EXPR_CALL && in->arg_count == 1 && eq(name_of(callee(in)), "new")) {  /* `LazyLock::new(|| ..)`: the static itself is made that late */
         Item *of = NEW(Item); Expr *f = in->args[0], *run = f->kind == EXPR_CLOSURE ? f->rhs : call_expr(g, f, NULL, f->span);
@@ -3695,7 +3727,7 @@ static void make_cell(G *g, Item *it) {
     }
     make->kind = ITEM_FN; make->span = it->span; make->module = it->module; make->package = it->package; make->ret_type = t;
     make->name = fmt(g, "make__%s", it->name); make->source_name = it->source_name ? it->source_name : it->name;
-    *cell = *make; cell->name = fmt(g, "cell__%s", it->name); cell->is_cell = true; cell->ret_type = ref(g, t, it->is_mut_static);
+    *cell = *make; cell->name = fmt(g, "cell__%s", it->name); cell->is_cell = true; cell->per_thread = it->per_thread; cell->ret_type = ref(g, t, it->is_mut_static);
     make->body = node(g, EXPR_BLOCK, it->span); make->body->tail_expr = it->init_expr;
     Expr *f = name_expr(g, make->name, it->span); f->names_item = true;
     cell->body = node(g, EXPR_BLOCK, it->span); cell->body->tail_expr = unary(g, TOK_AMP, it->is_mut_static, call_expr(g, f, NULL, it->span));

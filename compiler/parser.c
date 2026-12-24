@@ -51,6 +51,7 @@ typedef struct Parser {
     int expanding, expansions;
     bool gone;              /* `#![cfg(..)]` leaves the file out */
     struct Closure_ { const char *name; struct Closure_ *up; } *closures;  /* the names that closures have here */
+    TokenKind local_end;    /* in thread_local!: what closes it; TOK_EOF elsewhere */
     bool foreign;           /* in `extern "C"`, where an `fn` is one of C */
 } Parser;
 
@@ -1098,6 +1099,20 @@ static void expansion_done(Parser *p, Stream was) {
     read_back(p, was);
     --p->expanding;
 }
+/* `thread_local! { static N: T = init; }`. The last `;` may be left out. */
+static void per_thread(Parser *p, Item ***list, int *count) {
+    TokenKind k = take(p)->kind, end = k == TOK_LBRACE ? TOK_RBRACE : k == TOK_LPAREN ? TOK_RPAREN : TOK_RBRACKET;
+    p->module->abstract = p->module->per_thread = true;
+    while (kind(p) != end && kind(p) != TOK_EOF) {
+        p->local_end = end;
+        Item *it = item(p, false);
+        p->local_end = TOK_EOF;
+        if (it->kind != ITEM_STATIC || !it->init_expr || it->is_mut_static) { diag_add(p->diags, DIAG_ERROR, "CL2001", it->span, "thread_local! holds `static NAME: Type = value;`", NULL); return; }
+        it->per_thread = true;
+        APPEND(p, *list, *count, it);
+    }
+    expect(p, end);
+}
 /* A macro where an item can stand. */
 static void item_macro(Parser *p, Item ***list, int *count) {
     Span at = here(p);
@@ -1113,8 +1128,8 @@ static void item_macro(Parser *p, Item ***list, int *count) {
         expansion_done(p, was);
     } else {
         const Token *first = look(p, 1);
-        const char *why = !strcmp(called, "thread_local") ? "thread_local! is not supported: a `static` would be one value for all threads"
-                        : !strcmp(called, "compile_error") && first->kind == TOK_STR_LIT ? text(p, first)
+        if (!strcmp(called, "thread_local")) { per_thread(p, list, count); eat(p, TOK_SEMI); return; }
+        const char *why = !strcmp(called, "compile_error") && first->kind == TOK_STR_LIT ? text(p, first)
                         : !strcmp(called, "include") ? "include! is not supported; make the file a module" : "no macro_rules! of this name is defined above";
         diag_add(p->diags, DIAG_ERROR, "CL2002", at, why, called);
         skip_tree(p);
@@ -2555,8 +2570,11 @@ static Item *item(Parser *p, bool foreign) {
         it->name = name(p);
         expect(p, TOK_COLON);
         it->value_type = parse_type(p);
-        if (eat(p, TOK_EQ)) it->init_expr = expression(p);
-        expect(p, TOK_SEMI);
+        if (eat(p, TOK_EQ)) {
+            if (p->local_end != TOK_EOF && kind(p) == TOK_CONST && look(p, 1)->kind == TOK_LBRACE) take(p);  /* `const { .. }` */
+            it->init_expr = expression(p);
+        }
+        if (p->local_end == TOK_EOF || kind(p) != p->local_end) expect(p, TOK_SEMI);
         break;
     case TOK_TYPE:
         it->kind = ITEM_TYPE_ALIAS;
@@ -2644,7 +2662,7 @@ ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
         const Token *t = &tokens->items[i];
         if (t->len == 12 && (!memcmp(t->text, "JsonWriter__", 12) || !memcmp(t->text, "JsonReader__", 12))) diag_add(diags, DIAG_ERROR, "CL3003", t->span, "this name is kept for the language", NULL);
     }
-    Parser p = {.arena = arena, .diags = diags, .module = m, .tokens = tokens, .file = tokens, .items = &m->items, .item_count = &m->item_count};
+    Parser p = {.arena = arena, .diags = diags, .module = m, .tokens = tokens, .file = tokens, .local_end = TOK_EOF, .items = &m->items, .item_count = &m->item_count};
     while (kind(&p) != TOK_EOF) {
         if (!eat(&p, TOK_SEMI)) top_level(&p);
     }

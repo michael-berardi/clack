@@ -1064,6 +1064,7 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
         Stmt *st=e->stmts[i]; if (!st) continue;
         if (st->kind==STMT_LET) {
             int v=lower_value(l,st->let_init,st->let_type);
+            if (v<0 && st->let_init && open_block(l)) { v=temp(l,st->let_init); emit(l,MIR_NOP,v,-1,-1,st->let_init); }  /* what gives nothing gives `()` */
             char *t=st->let_type && st->let_type->kind!=TY_INFER ? typename_of(l,st->let_type) : ty(st->let_init);
             if (st->let_init && st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && v>=0 && (l->f->locals[v].window || (binds_copies(l,st->let_init) && window_on(l,st->let_init,v)))) st->let_init->window=true;
             if (st->let_init) st->let_init->copies=binds_copies(l,st->let_init);
