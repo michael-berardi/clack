@@ -536,6 +536,7 @@ struct Expr {
     bool spawns;       /* gives a JoinHandle */
     bool task_moves;   /* a task body takes what it uses; an arm of join! or select! only as far as its body does, and works with the rest in its place */
     int arm_group;     /* an arm: a number for all arms of one join! or select! */
+    bool one_less;       /* a name whose first `*` is taken off: it is a `&&T` in Rust and a `&T` here */
     bool to_call;         /* an argument of a call that cannot keep it: what is made for it lasts until the call is over */
     ArmUse *arm_uses;
     bool arm_block;       /* the arm was written `async { .. }`: it looks at what it names while it runs, a call has it before */
@@ -913,6 +914,7 @@ typedef struct MirInst {
     double float_val;
     char *str_val;
     char *part;           /* the one field of src1 that is read, lent or written; for a value being put together or taken apart, the field it goes to or comes from; NULL: all of it, or not known */
+    const char *variant;  /* "Ok" or "Err": src1 is a Result, and is this one here */
     Expr *expr_ref;       /* original expression for contract prover */
     Span span;
     bool proved_safe;     /* set ONLY by verify.c when statically discharged */

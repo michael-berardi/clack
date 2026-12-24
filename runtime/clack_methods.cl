@@ -437,6 +437,7 @@ impl<T> Vec<T> {
     pub fn is_sorted_by<F: FnMut(&T, &T) -> bool>(&self, f: F) -> bool { let mut f = f; for i in 1..self.len() { if !f(&self[i - 1], &self[i]) { return false; } } true }
     pub fn is_sorted_by_key<K: PartialOrd, F: FnMut(&T) -> K>(&self, f: F) -> bool { let mut f = f; for i in 1..self.len() { let a = f(&self[i - 1]); let b = f(&self[i]); if !(a <= b) { return false; } } true }
     pub fn split_at_checked(&self, at: usize) -> Option<(&[T], &[T])> { if at <= self.len() { Some((&self[..at], &self[at..])) } else { None } }
+    pub fn split_by__<F: FnMut(&T) -> bool>(&self, f: F) -> Vec<&[T]> { let mut f = f; let mut all: Vec<&[T]> = Vec::new(); let mut from = 0; for i in 0..self.len() { if f(&self[i]) { all.push(&self[from..i]); from = i + 1; } } all.push(&self[from..]); all }
     pub fn splitn_by__<F: FnMut(&T) -> bool>(&self, most: usize, f: F) -> Vec<&[T]> { let mut f = f; let mut all: Vec<&[T]> = Vec::new(); if most == 0 { return all; } let mut from = 0; for i in 0..self.len() { if all.len() + 1 < most && f(&self[i]) { all.push(&self[from..i]); from = i + 1; } } all.push(&self[from..]); all }
     pub fn rsplitn_by__<F: FnMut(&T) -> bool>(&self, most: usize, f: F) -> Vec<&[T]> { let mut f = f; let mut all: Vec<&[T]> = Vec::new(); if most == 0 { return all; } let mut to = self.len(); let mut i = to; while i > 0 { i -= 1; if all.len() + 1 < most && f(&self[i]) { all.push(&self[i + 1..to]); to = i; } } all.push(&self[..to]); all }
     pub fn rsplit_by__<F: FnMut(&T) -> bool>(&self, f: F) -> Vec<&[T]> { self.rsplitn_by__(self.len() + 1, f) }
@@ -459,7 +460,6 @@ impl<T: Clone> Vec<T> {
     pub fn copy_within__(&mut self, from: usize, end: usize, over: usize, at: usize) { let to = if over > 1 { self.len() } else { end + over }; let part = self[from..to].to_vec(); let mut i = at; for x in part { self[i] = x; i += 1; } }
     pub fn join_one__(&self, with: &<T as Of__>::One) -> Vec<<T as Of__>::One> where T: Of__ { let mut out: Vec<<T as Of__>::One> = Vec::new(); for i in 0..self.len() { if i > 0 { out.push(with.clone()); } self[i].put__(&mut out); } out }
     pub fn join_list__(&self, with: &[<T as Of__>::One]) -> Vec<<T as Of__>::One> where T: Of__ { let mut out: Vec<<T as Of__>::One> = Vec::new(); for i in 0..self.len() { if i > 0 { out.extend_from_slice(with); } self[i].put__(&mut out); } out }
-    pub fn split_by__<F: FnMut(&T) -> bool>(&self, f: F) -> Vec<&[T]> { let mut f = f; let mut all: Vec<&[T]> = Vec::new(); let mut from = 0; for i in 0..self.len() { if f(&self[i]) { all.push(&self[from..i]); from = i + 1; } } all.push(&self[from..]); all }
     pub fn to_vec(&self) -> Vec<T> { self[..] }
     pub fn to_owned(&self) -> Vec<T> { self[..] }
     pub fn into_owned(self) -> Vec<T> { self }
