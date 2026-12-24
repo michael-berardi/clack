@@ -3591,11 +3591,16 @@ static bool parts_meet(const char *a,const char *b) {
     size_t n=strlen(a),m=strlen(b); if (n>m) return parts_meet(b,a);
     return !strncmp(a,b,n) && (!n || n==m || b[n]=='.');
 }
+/* A number that `one` changes where it is, and the other reads: in Rust a block looks at it there. The other may have a copy of its own only
+ * when that was made before: of an argument, or in `async move`, of an arm that stands first. */
+static bool stale(const Expr *one,const ArmUse *a,const Expr *other,const ArmUse *b,bool other_first) {
+    return a->how==1 && !one->moves && b->copied && !(other_first && (other->moves || !other->arm_block));
+}
 /* Arms run at the same time, so what one of them changes no other may use. */
 static void arms_agree(Lower *l,Expr *e) {
     if (l->arms!=e->arm_group) { l->arms=e->arm_group; l->arm_count=0; }
     for (int i=0;i<l->arm_count;i++) for (ArmUse *a=l->arm[i]->arm_uses;a;a=a->next) for (ArmUse *b=e->arm_uses;b;b=b->next)
-        if ((a->how==1 || b->how==1) && !a->copied && !b->copied && eq(a->name,b->name) && parts_meet(a->path,b->path) && lookup(l,(char *)a->name)>=0) {
+        if ((((a->how==1 || b->how==1) && !a->copied && !b->copied) || stale(l->arm[i],a,e,b,false) || stale(e,b,l->arm[i],a,true)) && eq(a->name,b->name) && parts_meet(a->path,b->path) && lookup(l,(char *)a->name)>=0) {
             if (!l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL4004",e->span,"two arms of one join! or select! use the same variable, and one of them changes it",a->name);
             return;
         }

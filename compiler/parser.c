@@ -1561,6 +1561,7 @@ static Expr *lift(Parser *p, Expr *body, bool moves) {
         around->tail_expr = body;
         body = around;
     }
+    bool block_ = body->async_block;
     body->async_block = body->here = false;  /* they leave the function it becomes */
     Item *it = NEW(p, Item);
     it->kind = ITEM_FN;
@@ -1572,7 +1573,7 @@ static Expr *lift(Parser *p, Expr *body, bool moves) {
     e->rhs = e->then_branch = e->tail_expr = body;
     e->task = it;
     e->task_moves = e->moves = moves;
-    if (!moves) { e->moves = body->moves; e->arm_group = p->arms; }
+    if (!moves) { e->moves = body->moves; e->arm_group = p->arms; e->arm_block = block_; }
     return e;
 }
 static Expr *spawn_of(Parser *p, Expr *body, bool moves, Span at) {

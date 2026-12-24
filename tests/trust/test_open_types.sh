@@ -125,17 +125,27 @@ fn main() {
     println!("{} {} {} {} {} {} {} {}", n(s), n(&s), m(s), m(&s), l[0].len(), has(s), has(&s), k("42".parse_i64()));
 }
 E
-refused "type mismatch: expected &Vec, found Result" "a library value replaced while a reference into it is in use" <<'E'
+refused "conflicting access to borrowed value" "a library value replaced while a reference into it is in use" <<'E'
 fn id(p: &Vec<u8>) -> &u8 { &p[0] }
 fn main() { let mut s = std::encoding::hex::decode("4142"); let e = id(s); s = std::encoding::hex::decode("43"); println!("{}", *e); }
 E
-refused "type mismatch: expected &Vec, found Result" "a library value of a function lent to a field that outlives it" <<'E'
+refused "reference escapes its local storage" "a library value of a function lent to a field that outlives it" <<'E'
 struct P { data: &Vec<u8> }
 fn load() -> P { let v = std::encoding::hex::decode("4142"); P { data: v } }
 fn main() { let p = load(); println!("{}", p.data[0]); }
 E
-prints "true" "a library value of a block is a value of its own outside" <<'E'
-fn main() { let r: &String = { let s = std::env::var("HOME"); s }; println!("{}", r.len() > 0); }
+refused "reference escapes its local storage" "a library value of a block lent to a variable outside" <<'E'
+fn main() { let r: &String = { let s = std::env::var("HOME"); s }; println!("{}", r); }
+E
+prints "2 2 65 65 2 2" "a list that the library decoded, lent as what is in it" <<'E'
+struct P { data: &Vec<u8> }
+fn f(v: &Vec<u8>) -> usize { v.len() }
+fn id(p: &Vec<u8>) -> &u8 { &p[0] }
+fn main() {
+    let mut s = std::encoding::hex::decode("4142"); println!("{} {}", f(s), f(&s)); { let e = id(s); println!("{}", *e); }
+    { let p = P { data: s }; let q = P { data: &s }; println!("{} {}", p.data[0], q.data.len()); }
+    s = std::encoding::base64::decode("QUI="); let r: &Vec<u8> = &s; println!("{}", r.len());
+}
 E
 refused "reference escapes its local storage" "a library value without a name lent to a field that outlives it" <<'E'
 struct P { data: &Vec<u8> }

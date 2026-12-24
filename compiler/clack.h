@@ -530,6 +530,7 @@ struct Expr {
     bool task_moves;   /* a task body takes what it uses; an arm of join! or select! only as far as its body does, and works with the rest in its place */
     int arm_group;     /* an arm: a number for all arms of one join! or select! */
     ArmUse *arm_uses;
+    bool arm_block;       /* the arm was written `async { .. }`: it looks at what it names while it runs, a call has it before */
     bool named_later;  /* the call that the name of an `async` block stands for */
     bool starred;      /* generic.c: `*b` of a Box, as `b.v[0]`: where the value itself is wanted it is moved out */
     bool lends_dyn;    /* generic.c: a `&mut dyn T` lent once more, as `&mut *x`: what it refers to, and not the variable */

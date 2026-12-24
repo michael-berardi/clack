@@ -2576,7 +2576,7 @@ static Value as_string(CG *g,Value x,Text spec) {
 }
 static Value vector_literal(CG *g,Expr *e,Text want) {
     Text t=generic(want,"Vec")?want:made(g,e);
-    Text et=arg(g,t,0);
+    Text et=generic(t,"Vec")?arg(g,t,0):NULL;  /* the `<` of a `[Map<String, i64>; 1]` is that of the Map: its first element says what is in it */
     bool repeat=e->kind==EXPR_ARRAY_REPEAT || (e->kind==EXPR_MACRO_CALL && e->op==TOK_SEMI);
     Expr *first=e->arg_count?e->args[0]:e->lhs;
     Value a=unit();
