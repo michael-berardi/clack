@@ -1,0 +1,10 @@
+Some(" a text, long enough for the heap")
+"a text, long enough for the heap"
+Some(" long enough for the heap")
+Some(" a text, long enough for the ")
+Some(("12 a text", " long enough for the "))
+"12 a text, long enough for the "
+Some(" a text, long enough for the heap")
+["text,", "long", "enough", "heap"]
+["text,", "long", "enough", "heap"]
+Some(" a text, long enough for the heap")
