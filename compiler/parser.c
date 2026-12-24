@@ -1484,10 +1484,29 @@ static Expr *waited_for(Parser *p, Expr *op) {
     if (op->kind == EXPR_UNARY && op->op == TOK_AMP && (op->rhs->kind == EXPR_IDENT || op->rhs->kind == EXPR_FIELD)) op = op->rhs;
     return op->kind == EXPR_IDENT || op->kind == EXPR_FIELD || op->spawns ? awaited(p, op) : op;
 }
+/* The arguments of a future are worked out where it is made, so a `?` among them belongs to the function around. */
+static void arguments_first(Parser *p, Expr *before, Expr *arg) {
+    if ((arg->kind != EXPR_CALL && arg->kind != EXPR_METHOD_CALL) || arg->spawns) return;
+    for (int i = 0; i < arg->arg_count; ++i) {
+        Expr *a = arg->args[i];
+        if (a->kind == EXPR_INT || a->kind == EXPR_STR || a->kind == EXPR_BOOL || a->kind == EXPR_FLOAT ||
+            a->kind == EXPR_CHAR || a->kind == EXPR_IDENT || a->kind == EXPR_PATH || a->kind == EXPR_CLOSURE) continue;
+        arg->args[i] = named(p, add_value(p, before, "arg", a), a->span);
+    }
+}
 /* `task::timeout(ms, op)`: a deadline for this thread while op runs. */
-static Expr *timed(Parser *p, Expr *call) {
+static Expr *timed(Parser *p, Expr *call, bool exits) {
     Span at = call->span;
-    Expr *all = node(p, EXPR_BLOCK, at), *op = waited_for(p, call->args[1]);
+    Expr *all = node(p, EXPR_BLOCK, at);
+    if (exits) {
+        Expr *of = call->args[1];
+        arguments_first(p, all, of);
+        bool leaves = false;
+        for (Expr *e = of->kind == EXPR_BLOCK || of->kind == EXPR_CLOSURE ? NULL : of; e && !leaves; e = e->callee ? e->callee : e->lhs)
+            leaves = e->kind == EXPR_TRY || e->kind == EXPR_RETURN;
+        no_exits(p, leaves || of->kind == EXPR_BLOCK, of);
+    }
+    Expr *op = waited_for(p, call->args[1]);
     do_first(p, all, task_call(p, "__deadline_push", call->args[0], at));
     if (op->stop_scope) {
         Expr *around = node(p, EXPR_BLOCK, op->span);
@@ -2342,8 +2361,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         { Expr *with = with_parts(p, finish(p, e)); if (with != e) return with; }
         if (e->arg_count == 1 && is_task_path(p, left, "block_on")) return awaited(p, e->args[0]);
         if (e->arg_count == 2 && is_task_path(p, left, "timeout")) {
-            no_exits(p, p->exits != before, finish(p, e));
-            return timed(p, finish(p, e));
+            return timed(p, finish(p, e), p->exits != before);
         }
     } else if (op == TOK_DOT && kind(p) == TOK_IDENT && text_is(look(p, 0), "await") && look(p, 1)->kind != TOK_LPAREN) {
         take(p);
