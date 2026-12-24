@@ -211,6 +211,7 @@ typedef struct ClackCfg {
     bool test, release;
     int package;             /* the package whose code is read; 0 for the project */
     bool in_package;         /* a package's code: it sees neither `test` nor the project's features */
+    bool whole;              /* the stage that knows all types is asked, whatever the program looks like */
     bool read_outside;       /* env! or include_str!: the sources alone do not say what the program is */
 } ClackCfg;
 extern ClackCfg clack_cfg;
@@ -289,8 +290,10 @@ struct TypeExpr {
     bool lasts;             /* `&'static T` */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
+    bool bytes;             /* of the library, and a list of its own where Rust gives a `&[u8]` into the value: `as_bytes()` of an OsStr */
     unsigned char texts;    /* of a field: which texts have come there (views.h) */
-    bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here; what it points to is not looked at */
+    bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here */
+    TypeExpr *points; /* .. and what is there, where that is said; pointers.h reads and writes it */
 };
 
 typedef enum PatKind {
@@ -396,6 +399,7 @@ typedef struct Param {
     unsigned char lent;   /* of an arm of join! or select!: the place of the caller, 1 to look at, 2 to change */
     bool passed;          /* of an arm: it gets the caller's reference */
     bool taken;           /* of an arm: it was given to it */
+    bool lasts;           /* all that it refers to is there as long as the program runs: `T: 'static`, `&'static self` */
     Span span;
 } Param;
 
@@ -411,6 +415,7 @@ struct Expr {
     char *str_val;
     size_t str_len;
     char *num_suffix;
+    bool lent_cut;        /* one of a list, after a `&`: the borrow checker keeps the list as it is meanwhile, and nothing is copied */
     bool of_range;        /* `x[a..b]`, which is written as x.slice(a, b): a new value, not the place */
     char **path_segs;
     int path_len;
@@ -457,7 +462,7 @@ struct Expr {
     /* The label of a loop, or the one a `break` or `continue` names. A labelled block is a loop that runs once. */
     char *label;
     bool labelled_block;
-    bool handed;           /* a cast to a raw pointer right in the argument of a C function: only there may it be of a reference */
+    bool handed;           /* a cast to a raw pointer right in the argument of a C function: only there may it be of a reference. And that reference itself */
     bool window;           /* the names a match, a loop or a `let` over a `&` gives are references into what it refers to */
     bool copies;           /* the names a pattern over this gives are copies: a `&` was on the way, and nothing says that they can be `window`s */
     bool peeks;            /* `matches!(x, ..)`: nothing is taken out of x */
@@ -472,6 +477,7 @@ struct Expr {
     TypeExpr *result;       /* a closure: what generic.c found that it gives, where nothing says it and there is no `&` in it; a method: the list or option that it gives, if there is one in it */
     TypeExpr *gives_refs;   /* the same where there is one */
     bool moves;            /* `move |..|` */
+    bool in_unsafe;        /* a closure that is written in an `unsafe` block */
     bool handed_over;      /* the name of a function, given to one that calls it: whether that may be used was asked where it is written */
     Expr *origin;          /* a closure: what it is a copy of */
     Expr *stands_for;      /* a closure that generic.c made of an `async` block or a call: that */
@@ -502,6 +508,7 @@ struct Expr {
     unsigned char texts;   /* of a match, or what a `let` takes apart: which texts come there */
     /* Generics (generic.c) */
     TypeExpr *on_type;     /* the type before the last `::`, where it is more than a name: `T::f`, `Stack::<i64>::new`, `<T as Trait>::f` */
+    TypeExpr *on_trait;    /* the trait of `<T::Item as Trait>::f`: `on_type` says itself which trait it is of */
     TypeExpr **targs;      /* `f::<A, B>` */
     int targ_count;
     TypeExpr *known;       /* what generic.c found it to be */
@@ -517,6 +524,7 @@ struct Expr {
     bool task_moves;   /* a task body takes what it uses; an arm of join! or select! only as far as its body does, and works with the rest in its place */
     int arm_group;     /* an arm: a number for all arms of one join! or select! */
     ArmUse *arm_uses;
+    bool named_later;  /* the call that the name of an `async` block stands for */
     bool starred;      /* generic.c: `*b` of a Box, as `b.v[0]`: where the value itself is wanted it is moved out */
     bool apart;        /* generic.c: a block around what has the `.await`, until the types are known */
     Item *task;        /* EXPR_CLOSURE: the body of a task, a function of its own */
@@ -664,6 +672,7 @@ struct Item {
     bool gives_own;         /* what it returns holds no reference to `self`, whatever `T` and `Self::Item` are */
     bool per_thread;        /* in `thread_local!`: each thread has a value of its own; also of the function that lends it */
     bool is_cell;           /* that function: its body is `{ &make() }` */
+    bool in_unsafe;         /* a closure that is a function now, from an `unsafe` block */
     bool is_called;         /* a C function of the library: only what is called is declared */
     bool check_only;        /* a generic function with stand-ins for its parameters: it is checked, and not compiled */
     bool self_in_box;       /* a method with `self: Box<Self>` */
@@ -695,6 +704,7 @@ typedef struct ModuleAst {
     bool default_total;
     bool default_never_panics;
     bool forbid_unsafe;
+    bool raw;              /* it names a raw pointer */
     bool serde;             /* it names serde_json */
     bool abstract;     /* it has type parameters, traits or the like: generic.c has work to do */
     bool per_thread;        /* it has a thread_local!, which is written with the library */
@@ -709,6 +719,7 @@ ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
 typedef struct NameIndex { const char **names; int *slots, *next, *tails; int cap; } NameIndex;
 int clack_named(const NameIndex *x, const char *name);
 typedef struct SemaProgram {
+    bool whole;  /* generic.c has seen it */
     ModuleAst **modules;
     int module_count;
     Item **all_fns;
@@ -836,6 +847,8 @@ typedef struct MirLocal {
     bool claims;            /* a name that a pattern gives, of what is a reference by its type: code generation sees whether it is a pointer */
     bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
+    bool refers;            /* what is copied into it here is a reference in Rust: `Some(x)` of an `x` that is a `window` */
+    bool taken_out;         /* `&x` in a pattern: a copy in Rust, too */
     bool parts;             /* it is or holds a view of a text (views.h), whatever its type says */
     bool peek;              /* a copy read out of a place: nothing is owed for it until it is taken from there */
     int once;               /* `let x;`: the local that is used up when x gets its value, plus one */
@@ -978,6 +991,7 @@ bool clack_is_library_fn(const char *path);
 const char *clack_library_type(const char *path);  /* what a library function returns; NULL when there is none of that name */
 /* How many arguments a method of a library type (`of` is its name, as `Vec` or `i64`) or a function (`of` is "Vec::", "fs::") takes; false when there is none of that name. */
 bool clack_constant(const Expr *e);  /* a number, a bool or a character that is written out */
+bool clack_trims(const char *name);  /* trim, trim_start or trim_end */
 bool clack_empty_list(const Expr *e);  /* `[]` */
 /* Whether `&e` is there as long as the program runs (lasting.h). `local`: whether this names a variable. */
 bool clack_lasts(const SemaProgram *p,const Expr *e,bool (*local)(void *,const Expr *),void *at);

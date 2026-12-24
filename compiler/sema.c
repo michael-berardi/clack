@@ -527,6 +527,7 @@ static bool lent_literal(Sema *s,Expr *e,char *want) {
 }
 static void check_type(Sema *s,Expr *e,char *want,char *got) {
     if (!e || s->too_deep || unknown(want)) return;
+    if (got && eq(want,"&Vec") && !strncmp(got,"&[",2)) return;  /* a part of a list beside all of it; code generation knows what is in them */
     if (*want=='&' && got && *got=='&' && !eq(want,got) && (integer(deref(want)) || eq(deref(want),"f32")) && lent_literal(s,e,want)) {
         /* What the other branches give still has to fit. */
         if (e->kind==EXPR_IF) { check_type(s,e->then_branch,want,e->then_branch->resolved_type); check_type(s,e->else_branch,want,e->else_branch->resolved_type); }
@@ -658,6 +659,8 @@ static bool also_ref(const Expr *e,char *t,char *other) { return t && other && *
 static char *as_slices(Sema *s,char *a,char *b) {
     if (eq(b,"&[();0]") && a && !strncmp(a,"&[",2)) { char *t=a; a=b; b=t; }  /* `&[]` */
     if (eq(a,"&[();0]") && b && !strncmp(b,"&[",2)) { char *y=strrchr(b,';'); if (!y) return b; size_t n=(size_t)(y-b); b=arena_strndup(s->a,b,n+1); b[n]=']'; return b; }
+    if (eq(a,"&Vec") && b && !strncmp(b,"&[",2)) { char *t=a; a=b; b=t; }  /* `&v[1..]` */
+    if (eq(b,"&Vec") && a && !strncmp(a,"&[",2)) { char *x=strrchr(a,';'); if (!x) return a; size_t n=(size_t)(x-a); a=arena_strndup(s->a,a,n+1); a[n]=']'; return a; }
     char *x=a && !strncmp(a,"&[",2)?strrchr(a,';'):NULL,*y=b && !strncmp(b,"&[",2)?strrchr(b,';'):NULL;
     if (!x || (y && !strcmp(x,y)) || !b || strncmp(a,b,(size_t)(x-a)) || (!y && strcmp(b+(x-a),"]"))) return a;
     size_t n=(size_t)(x-a); a=arena_strndup(s->a,a,n+1); a[n]=']'; return a;
@@ -829,7 +832,8 @@ static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
             else if (part->kind==PAT_AT && part->subpats[0]->kind==PAT_REST) {
                 rests++;
                 if (lent) error(s,"CL3008",part->span,"the rest of a slice cannot be named through a `&mut`; use the indices",part->name);
-                bind(s,part->name,held && *held=='['?wrap(s,"[",element_of(s,held),"]"):"_",part->span,false);
+                part->has_rest=!lent && t && *t=='&';  /* a part of what is lent, and no copy of it */
+                bind(s,part->name,part->has_rest?*each && !eq(each,"_")?wrap(s,"&[",each,"]"):"&Vec":held && *held=='['?wrap(s,"[",element_of(s,held),"]"):"_",part->span,false);
             } else pattern(s,part,each,matching,mut);
         }
         if (rests>1) error(s,"CL3003",p->span,"`..` can stand once in a pattern",NULL);
@@ -1517,7 +1521,7 @@ static bool builtin_call(Sema *s,Expr *target,const char *name) {
         if (eq(name,b->name) && (eq(b->type,"fn") || unknown(b->type))) return true;
     static const char *const builtins[]={
         "drop","swap","replace","take","min","max","abs","sqrt","pow","exit","sleep",
-        "with_capacity","size_of","size_of__","size_of_val__","align_of","black_box","print","println","eprint","eprintln","read_line",
+        "with_capacity","size_of","size_of__","size_of_val__","raw_slice__","raw_list__","zeroed__","load__","store__","align_of","black_box","print","println","eprint","eprintln","read_line",
         "assert","assert_eq","assert_ne","unimplemented","unreachable","prove","Self",NULL
     };
     for (int i=0;builtins[i];i++) if (eq(name,builtins[i])) return true;
@@ -1611,7 +1615,7 @@ static void raw_argument(Sema *s,Expr **arg,TypeExpr *to) {
         bool mut=eq(in->method_name,"as_mut_ptr"); in=made(s,EXPR_UNARY,TOK_AMP,of,in->span); in->is_mut_ref=mut;
     } else if (!(in->kind==EXPR_UNARY && in->op==TOK_AMP)) { if (cast) cast->handed=true; return; }
     if (to->raw) { cast=made(s,EXPR_CAST,TOK_EOF,in,in->span); cast->cast_type=to; cast->handed=true; in=cast; }
-    *arg=in;
+    in->handed=true; *arg=in;
 }
 /* `ptr::null()` and `p.is_null()`. */
 static bool raw_call(Sema *s,Expr *e,Expr *target,const char *name,const char *recv) {
@@ -1795,6 +1799,10 @@ static char *call(Sema *s,Expr *e) {
     if (method && unknown(whole) && !e->arg_count && eq(name,"into_iter") && recv && *recv=='&') return recv;
     if (eq(name,"format") || (eq(name,"to_string") && (method || !target || target->path_len<2 || !eq(target->path_segs[0],"serde_json")))) return "String";
     if (eq(name,"vec")) return "Vec";
+    if (!method && (eq(name,"raw_slice__") || eq(name,"raw_list__"))) {
+        if (!s->unsafe_depth) error(s,"CL3103",e->span,"slice::from_raw_parts requires an unsafe block",NULL);
+        return eq(name,"raw_list__")?"Vec":wrap(s,"&[",type(s,e->targs[0]),"]");
+    }
     if (eq(name,"panic") || eq(name,"todo") || eq(name,"unreachable") || eq(name,"unimplemented")) return "!";
     if (!method && target && (eq(target->str_val,"process::exit") || eq(target->str_val,"std::process::exit"))) return "!";
     if (eq(name,"old") && e->arg_count && (!target || target->path_len<2)) {  /* E::old(..) is a variant of yours */
@@ -2357,7 +2365,7 @@ static bool left_open(TypeExpr *t) {
 }
 static void check_function(Sema *s,Item *f) {
     if (f->takes_closure) return;  /* checked where it is called */
-    s->fn=f; s->env=NULL; s->self=NULL;
+    s->fn=f; s->env=NULL; s->self=NULL; s->unsafe_depth=f->in_unsafe;
     for (int i=0;i<s->p->impl_count;i++) {
         Item *it=s->p->all_impls[i];
         for (int j=0;j<it->method_count;j++) if (it->methods[j]==f) s->self=it->target_type;
@@ -2470,6 +2478,22 @@ static const char *stands_in(const ModuleAst *m,Span at) {
     }
     return here;
 }
+/* serde's trait of errors, which has `custom`: `serde::de::Error` or `serde::ser::Error`, by whatever name a `use` gives it. */
+static bool serde_error(Sema *s,const char *here,const char *path) {
+    for (int steps=0;s->serde && path && steps<6;steps++) {
+        if (eq(path,"serde::de::Error") || eq(path,"serde::ser::Error")) return true;
+        if (!strncmp(path,"serde::",7)) return false;
+        const char *rest=strstr(path,"::"),*next=NULL; size_t first=rest?(size_t)(rest-path):strlen(path);
+        for (int i=0;i<s->p->use_count && !next;i++) {
+            Item *u=s->p->all_uses[i];
+            if (strncmp(u->use_path,"serde::",7) || !same_module(u->module,here)) continue;
+            if (strlen(u->name)==first && !strncmp(u->name,path,first)) next=join_path(s,u->use_path,rest?rest+2:NULL);
+            else if (!rest && eq(path,"Error") && (eq(u->use_path,"serde::de::*") || eq(u->use_path,"serde::ser::*"))) return true;
+        }
+        path=next;
+    }
+    return false;
+}
 static Item *type_from(Sema *s,const char *here,const char *path,Span at) { return type_seen(s,here,path,at,0); }
 /* A type of the library that the program has one of the same name as: it is `Child__std` by now, and `Child` is the program's. */
 static bool renamed_std(Sema *s,const Item *it) { return it->span.file_id==s->library_file && strstr(it->name,"__std"); }
@@ -2522,6 +2546,7 @@ static void types_of_packages(Sema *s) {
         }
         for (int j=0;j<m->trait_ref_count;j++) {
             TypeExpr *t=m->trait_refs[j];
+            if (t->name && serde_error(s,stands_in(m,t->span),t->name)) { t->name="SerdeError__"; continue; }
             Item *it=t->name && strncmp(t->name,"std::",5)?type_from(s,stands_in(m,t->span),t->name,t->span):NULL;
             if (it && it->kind==ITEM_TRAIT) t->name=it->name;
         }
@@ -2529,6 +2554,10 @@ static void types_of_packages(Sema *s) {
             Expr *e=m->paths[j]; bool changed=false;
             if (!e->path_len) { Item *it=type_from(s,stands_in(m,e->span),e->str_val,e->span); if (it && !(it->kind==ITEM_TYPE_ALIAS && e->kind==EXPR_IDENT)) e->str_val=it->name; continue; }
             if (eq(e->path_segs[0],"std")) continue;
+            if (s->serde && e->path_len>1 && !e->on_type) {
+                char *of=NULL; for (int q=0;q<e->path_len-1;q++) of=join_path(s,of,e->path_segs[q]);
+                if (serde_error(s,stands_in(m,e->span),of)) { e->path_segs+=e->path_len-2; e->path_len=2; e->path_segs[0]="SerdeError__"; e->str_val=join_path(s,"SerdeError__",e->path_segs[1]); continue; }
+            }
             for (int k=e->path_len-(e->kind==EXPR_STRUCT_LIT?1:2);k>=0 && k>=e->path_len-2 && !changed;k--) {
                 char *whole=NULL;
                 for (int q=0;q<=k;q++) whole=join_path(s,whole,e->path_segs[q]);
@@ -2887,12 +2916,13 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     serde_package(&s); s.traits_file=-1;
     std_names(&s);
     clack_closure_params(arena,out_prog->modules,out_prog->module_count);
-    bool abstract=s.std_used || s.packages,methods=s.std_used;
+    bool abstract=s.std_used || s.packages || clack_cfg.whole,methods=s.std_used || clack_cfg.whole;
     for (int i=0;i<out_prog->module_count;i++) { abstract|=out_prog->modules[i]->abstract; methods|=out_prog->modules[i]->methods; }
     /* A type with an `iter()` or a `find()` of its own: whose it is has to be known of every value, also of one out of a tuple. */
     for (int i=0;i<out_prog->impl_count && !abstract;i++) for (int j=0;j<out_prog->all_impls[i]->method_count;j++) {
         const char *n=out_prog->all_impls[i]->methods[j]->name; abstract|=eq(n,"iter") || eq(n,"iter_mut") || eq(n,"into_iter") || eq(n,"find") || eq(n,"rfind");
     }
+    out_prog->whole=abstract;
     if (abstract) traits_of_language(&s,methods);
     ordering(&s);
     unique_names(&s);

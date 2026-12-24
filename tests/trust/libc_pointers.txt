@@ -1,0 +1,22 @@
+true false No such file or directory (os error 2)
+f.txt
+sub
+5 true
+true
+true
+0
+true
+0
+true
+true
+false
+true true
+true
+true false
+true
+true
+false
+hey
+5
+0
+kept

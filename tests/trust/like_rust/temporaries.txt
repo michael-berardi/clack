@@ -1,0 +1,83 @@
+true 9
+false 9
+Some(0) 9
+Some(2) 9
+2 9
+2 9
+"ab" 9
+"ab" 9
+"ab" 9
+"ab cd" 9
+"cd" 9
+2 9
+"ab-cd" 9
+"cd-ab" 9
+true 9
+1 9
+"cd" 9
+"cd" 9
+"dc ba" 9
+"ab" 9
+5
+"y" 9
+3 9
+Some("ab") 9
+5 9
+"three" 9
+"three" 9
+Some(It { name: "three", n: 3 }) 9
+2 9
+"three" 9
+"one" 9
+"three" 9
+Some("THREE") 9
+"on" 9
+"th" 9
+"one" 9
+true 9
+"AB" 9
+"a" 9
+"ab" 9
+"ab" 9
+5
+"b" 9
+"cd" 9
+"ab" 9
+Some("a") 9
+"ab" 9
+4 9
+"xb" 9
+1 9
+1 9
+4 9
+4 9
+2 9
+Some("ab") 9
+"ab" 9
+Some('a') 9
+["abcd", "cdab"] 9
+["ab", "cd", "x", "y"] 9
+Some((1, "cd")) 9
+Some(1) 9
+Some("cd") 9
+5
+"ab" 9
+"ab cd" 9
+1 9
+Some(97) 9
+Some(100) 9
+"three" 9
+"three" 9
+Some("three") 9
+"three" 9
+"o" 9
+1 9
+Some(("one", 1)) 9
+Some("three") 9
+"one" 9
+"ab" 9
+"ab" 9
+"ab cd" 9
+"cd" 9
+"ab" 9
+5

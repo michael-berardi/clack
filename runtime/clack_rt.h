@@ -401,6 +401,8 @@ ClackString clack_str_trim_end(ClackString s);
 /* A part of a text: the bytes stay where they are, and nobody frees them here. There is no zero behind it unless there was one. */
 static inline ClackString clack_str_part(ClackString s, size_t from, size_t to) { return CLACK_STR(s.data + from, to - from); }
 ClackString clack_str_trimmed(ClackString s);
+ClackString clack_str_trimmed_start(ClackString s);
+ClackString clack_str_trimmed_end(ClackString s);
 struct ClackVec clack_str_split_parts(ClackString s, ClackString delim);
 struct ClackVec clack_str_lines_parts(ClackString s);
 ClackString clack_str_zero(ClackString s);  /* as it is when there is a zero behind it, else a copy */
@@ -591,6 +593,7 @@ typedef struct ClackJsonOut {
     bool pretty;
     bool wide;      /* a f32 is written as the f64 it is: what `to_value` keeps */
     bool fresh;     /* nothing yet since the last `[` or `{` */
+    ClackString error;  /* what an `impl Serialize` of the program says went wrong */
 } ClackJsonOut;
 void clack_jw_raw(ClackJsonOut *o, const char *s, size_t n);
 void clack_jw_open(ClackJsonOut *o, char c);
@@ -657,6 +660,7 @@ bool clack_jr_tagged(ClackJsonIn *in, ClackString object, const char *tag, const
 void clack_jr_without(ClackJsonOut *object, const ClackString *keys, int count);
 void clack_jw_spliced(ClackJsonOut *o, ClackJsonOut *from);
 ClackString clack_jr_said(ClackJsonIn *in);
+void clack_jr_custom(ClackJsonIn *in, ClackString msg, size_t line, size_t column);
 
 /* ---- FIPS 180-4 SHA-256 ---- */
 typedef struct ClackSha256Ctx {

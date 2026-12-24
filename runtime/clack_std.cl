@@ -29,7 +29,11 @@ extern "C" {
     #[axiom] fn clack_std_pure_duration_as(secs: u64, nanos: u32, spec: &str) -> String;
     #[axiom] fn clack_std_pure_status(raw: i32) -> String;
     #[axiom] fn clack_std_pure_text(b: &[u8]) -> String;
+    #[axiom] fn clack_std_c_text(p: usize) -> String;
     #[axiom] fn clack_std_pure_bytes(s: &str) -> Vec<u8>;
+    #[axiom] fn clack_std_ptr_text(p: *const i8) -> String;
+    #[axiom] fn clack_std_ptr_at(p: *const i8) -> usize;
+    #[axiom] fn clack_std_ptr_copy(from: *const u8, to: *mut u8, n: usize);
     #[axiom] fn clack_std_pure_os(which: i64) -> String;
     #[axiom] fn clack_std_fs_open(p: &str, flags: i64, mode: i64) -> i64;
     #[axiom] fn clack_std_fs_stat(p: &str, follow: bool, out: &mut Vec<i64>) -> i64;
@@ -111,7 +115,8 @@ extern "C" {
     #[axiom] fn clack_std_proc_id(what: i64) -> i64;
     #[axiom] fn clack_std_proc_exit(code: i32);
     #[axiom] fn clack_std_proc_abort();
-    #[axiom] fn clack_std_proc_spawn(program: &str, args: &[String], envs: &[String], how: &[i64], cwd: &str, out: &mut Vec<i64>) -> i64;
+    #[axiom] fn clack_std_proc_spawn(program: &str, args: &[String], envs: &[String], how: &[i64], cwd: &str, hold: bool, out: &mut Vec<i64>) -> i64;
+    #[axiom] fn clack_std_proc_go(e: i64);
     #[axiom] fn clack_std_proc_exec(program: &str, args: &[String], envs: &[String], how: &[i64], cwd: &str) -> i64;
     #[axiom] fn clack_std_proc_keep(h: i64) -> i64;
     #[axiom] fn clack_std_proc_drop(h: i64);
@@ -368,6 +373,8 @@ impl CString {
         while at < bytes.len() { if bytes[at] == 0 { return Err(NulError { at: at, bytes: bytes }); } at += 1; }
         Ok(std__c(s))
     }
+    // A copy of what C has there, up to its 0.
+    #[fresh] pub fn from_ptr(p: *const i8) -> &CString { std__c(clack_std_c_text(p as usize)) }
     pub fn to_str(&self) -> Result<&str, Utf8Error> { match str__from_utf8(&clack_std_pure_bytes(self.text__())) { Ok(_) => Ok(self.text__()), Err(e) => Err(e) } }
     pub fn to_string_lossy(&self) -> String { clack_std_pure_utf8_lossy(self.text__()) }
     pub fn into_string(self) -> Result<String, Utf8Error> { str__from_utf8(&clack_std_pure_bytes(self.text__())) }
@@ -376,6 +383,7 @@ impl CString {
     pub fn to_bytes(&self) -> Vec<u8> { clack_std_pure_bytes(self.text__()) }
     pub fn as_bytes(&self) -> Vec<u8> { clack_std_pure_bytes(self.text__()) }
     pub fn into_bytes(self) -> Vec<u8> { clack_std_pure_bytes(self.text__()) }
+    pub fn to_bytes_with_nul(&self) -> Vec<u8> { let mut b = clack_std_pure_bytes(self.text__()); b.push(0); b }
     pub fn count_bytes(&self) -> usize { self.text__().len() }
     pub fn is_empty(&self) -> bool { self.text__().is_empty() }
 }
@@ -1078,7 +1086,6 @@ impl File {
     pub fn create_new<P: AsRef<Path>>(p: P) -> Result<File, Error> { let h = clack_std_fs_open(p.text__(), 35, 438); if h < 0 { Err(std__failed(h)) } else { Ok(File { h: h }) } }
     pub fn options() -> OpenOptions { OpenOptions::new() }
     pub fn from_raw_fd(fd: i32) -> File { File { h: clack_std_fd_wrap(fd as i64) } }
-    pub fn from<P: Handle>(from: P) -> File { File { h: clack_std_fd_keep(from.handle__()) } }
     pub fn into_raw_fd(self) -> i32 { clack_std_fd_take(self.h) as i32 }
     pub fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.h) as i32 }
     pub fn metadata(&self) -> Result<Metadata, Error> {
@@ -1187,6 +1194,38 @@ pub trait AsRawFd { fn as_raw_fd(&self) -> i32; }
 impl<H: Handle> AsRawFd for H { fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.handle__()) as i32 } }
 //@name std::os::unix::io::AsRawFd AsRawFd
 //@name std::os::fd::raw::AsRawFd AsRawFd
+// Closed when it goes, once: what is made of one, or gives one, has the same handle or takes its number out of it.
+pub struct OwnedFd { h: i64 }
+//@name std::os::unix::io::OwnedFd OwnedFd
+impl Handle for OwnedFd { fn handle__(&self) -> i64 { self.h } }
+impl OwnedFd {
+    pub fn from_raw_fd(fd: i32) -> OwnedFd { OwnedFd { h: clack_std_fd_wrap(fd as i64) } }
+    pub fn into_raw_fd(self) -> i32 { clack_std_fd_take(self.h) as i32 }
+    pub fn try_clone(&self) -> Result<OwnedFd, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(std__failed(h)) } else { Ok(OwnedFd { h: h }) } }
+}
+impl Drop for OwnedFd { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
+impl<H: Handle> From<H> for File { fn from(x: H) -> File { File { h: clack_std_fd_keep(x.handle__()) } } }
+impl From<OwnedFd> for TcpStream { fn from(x: OwnedFd) -> TcpStream { TcpStream { h: clack_std_fd_keep(x.h) } } }
+impl From<OwnedFd> for TcpListener { fn from(x: OwnedFd) -> TcpListener { TcpListener { h: clack_std_fd_keep(x.h) } } }
+impl From<OwnedFd> for UnixStream { fn from(x: OwnedFd) -> UnixStream { UnixStream { h: clack_std_fd_keep(x.h) } } }
+impl From<OwnedFd> for UnixListener { fn from(x: OwnedFd) -> UnixListener { UnixListener { h: clack_std_fd_keep(x.h) } } }
+impl From<TcpListener> for OwnedFd { fn from(x: TcpListener) -> OwnedFd { OwnedFd { h: clack_std_fd_keep(x.h) } } }
+impl From<UnixListener> for OwnedFd { fn from(x: UnixListener) -> OwnedFd { OwnedFd { h: clack_std_fd_keep(x.h) } } }
+impl Debug for OwnedFd { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("OwnedFd {{ fd: {} }}", self.as_raw_fd())) } }
+impl<H: Handle> From<H> for OwnedFd { fn from(x: H) -> OwnedFd { OwnedFd { h: clack_std_fd_keep(x.handle__()) } } }
+#[derive(Clone, Copy)]
+pub struct BorrowedFd { fd: i32 }
+//@name std::os::unix::io::BorrowedFd BorrowedFd
+impl BorrowedFd {
+    pub fn borrow_raw(fd: i32) -> BorrowedFd { BorrowedFd { fd: fd } }
+    pub fn as_raw_fd(&self) -> i32 { self.fd }
+    pub fn as_fd(&self) -> BorrowedFd { *self }
+    pub fn try_clone_to_owned(&self) -> Result<OwnedFd, Error> { let of = OwnedFd { h: clack_std_fd_wrap(self.fd as i64) }; let copy = of.try_clone(); clack_std_fd_take(of.h); copy }
+}
+impl Debug for BorrowedFd { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("BorrowedFd {{ fd: {} }}", self.fd)) } }
+pub trait AsFd { fn as_fd(&self) -> BorrowedFd; }
+//@name std::os::unix::io::AsFd AsFd
+impl<H: Handle> AsFd for H { fn as_fd(&self) -> BorrowedFd { BorrowedFd { fd: clack_std_fd_raw(self.handle__()) as i32 } } }
 
 //@mod std::os::unix::fs
 pub fn unix_fs__symlink<P: AsRef<Path>, Q: AsRef<Path>>(a: P, b: Q) -> Result<(), Error> { std__done(clack_std_fs_two(a.text__(), b.text__(), 2)) }
@@ -1197,6 +1236,7 @@ pub fn unix_fs__chown<P: AsRef<Path>>(p: P, uid: Option<u32>, gid: Option<u32>) 
 }
 
 //@mod std::os::unix::process
+pub trait CommandExt {}
 pub fn unix_process__parent_id() -> u32 { clack_std_proc_id(1) as u32 }
 
 //@mod std::env
@@ -1488,11 +1528,11 @@ impl Stdio {
 }
 impl Drop for Stdio { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
-pub struct Command { program: String, name: String, words: Vec<String>, envs: Vec<String>, bare: bool, dir: String, group: i64, ends: bool, io: Vec<Stdio>, set: Vec<i64> }
+pub struct Command { program: String, name: String, words: Vec<String>, envs: Vec<String>, bare: bool, dir: String, group: i64, uid: i64, gid: i64, ends: bool, io: Vec<Stdio>, set: Vec<i64>, before: Vec<Box<dyn FnMut() -> Result<(), Error>>> }
 
 impl Command {
     pub fn new<P: AsRef<OsStr>>(program: P) -> Command {
-        Command { program: program.text__().to_string(), name: program.text__().to_string(), words: Vec::new(), envs: Vec::new(), bare: false, dir: String::new(), group: -1, ends: false,
+        Command { program: program.text__().to_string(), name: program.text__().to_string(), words: Vec::new(), envs: Vec::new(), bare: false, dir: String::new(), group: -1, uid: -1, gid: -1, ends: false, before: Vec::new(),
             io: vec![Stdio::inherit(), Stdio::inherit(), Stdio::inherit()], set: vec![0, 0, 0] }
     }
     pub fn arg<P: AsRef<OsStr>>(&mut self, a: P) -> &mut Command { self.words.push(a.text__().to_string()); self }
@@ -1508,6 +1548,11 @@ impl Command {
     pub fn into_std(self) -> Command { self }
     pub fn kill_on_drop(&mut self, yes: bool) -> &mut Command { self.ends = yes; self }
     pub fn process_group(&mut self, group: i32) -> &mut Command { self.group = group as i64; self }
+    pub fn uid(&mut self, id: u32) -> &mut Command { self.uid = id as i64; self }
+    pub fn gid(&mut self, id: u32) -> &mut Command { self.gid = id as i64; self }
+    // In the new process, before the program starts: only what a signal handler may do is right there, as in Rust.
+    pub fn pre_exec<F: FnMut() -> Result<(), Error> + Send + Sync + 'static>(&mut self, f: F) -> &mut Command { self.before.push(Box::new(f)); self }
+    fn hooks(&mut self) -> Result<(), Error> { for i in 0..self.before.len() { (self.before[i])()?; } Ok(()) }
     pub fn stdin(&mut self, s: Stdio) -> &mut Command { self.io[0] = s; self.set[0] = 1; self }
     pub fn stdout(&mut self, s: Stdio) -> &mut Command { self.io[1] = s; self.set[1] = 1; self }
     pub fn stderr(&mut self, s: Stdio) -> &mut Command { self.io[2] = s; self.set[2] = 1; self }
@@ -1538,12 +1583,15 @@ impl Command {
         }
         how.push(self.group);
         how.push(if self.bare { 1 } else { 0 });
+        how.push(self.uid);
+        how.push(self.gid);
         how
     }
     fn all_words(&self) -> Vec<String> { let mut w: Vec<String> = Vec::new(); w.push(self.name.clone()); for a in self.words.iter() { w.push(a.clone()); } w }
-    fn start(&self, other: i64) -> Result<Child, Error> {
+    fn start(&mut self, other: i64) -> Result<Child, Error> {
         let mut out: Vec<i64> = Vec::new();
-        let h = clack_std_proc_spawn(&self.program, &self.all_words(), &self.envs, &self.plan(other), &self.dir, &mut out);
+        let h = clack_std_proc_spawn(&self.program, &self.all_words(), &self.envs, &self.plan(other), &self.dir, self.before.len() > 0, &mut out);
+        if h == 0 { match self.hooks() { Ok(_) => clack_std_proc_go(0), Err(e) => clack_std_proc_go(e.raw_os_error().unwrap_or(22) as i64) } }
         if h < 0 { return Err(std__failed(h)); }
         if self.ends { clack_std_proc_ends(h); }
         Ok(Child {
@@ -1556,7 +1604,7 @@ impl Command {
     pub fn spawn(&mut self) -> Result<Child, Error> { self.start(1) }
     pub fn status(&mut self) -> Result<ExitStatus, Error> { let mut c = self.start(1)?; c.wait() }
     pub fn output(&mut self) -> Result<Output, Error> { let c = self.start(3)?; c.wait_with_output() }
-    pub fn exec(&mut self) -> Error { std__failed(clack_std_proc_exec(&self.program, &self.all_words(), &self.envs, &self.plan(1), &self.dir)) }
+    pub fn exec(&mut self) -> Error { if let Err(e) = self.hooks() { return e; } std__failed(clack_std_proc_exec(&self.program, &self.all_words(), &self.envs, &self.plan(1), &self.dir)) }
     pub fn debug__(&self) -> String {
         let mut s = String::new();
         if !self.dir.is_empty() { s.push_str(&format!("cd {:?} && ", self.dir)); }
@@ -2007,6 +2055,7 @@ impl<T> Arc<T> {
     pub fn try_unwrap(a: Arc<T>) -> Result<T, Arc<T>> { if clack_std_count_is(a.n, 0) != 1 { return Err(a); } let mut b = a; Ok(b.v.remove(0)) }
     pub fn into_inner(a: Arc<T>) -> Option<T> { if clack_std_count_is(a.n, 0) != 1 { return None; } let mut b = a; Some(b.v.remove(0)) }
 }
+fn std__arc_deref<T>(o: &Option<Arc<T>>) -> Option<&T> { match o { Some(x) => Some(&x.v[0]), None => None } }
 impl<T: Clone> Arc<T> {
     pub fn make_mut(a: &mut Arc<T>) -> &mut T {
         if clack_std_count_is(a.n, 0) != 1 || clack_std_count_is(a.n, 1) != 0 { let own = Arc::new(a.v[0].clone()); *a = own; }
@@ -2543,6 +2592,19 @@ impl<T> OnceLock<T> {
     }
 }
 
+// A closure that runs once in the whole program; whoever comes meanwhile waits for it.
+pub struct Once { held: Mutex<bool>, set: AtomicBool }
+impl Once {
+    pub const fn new() -> Once { Once { held: Mutex::new(false), set: AtomicBool::new(false) } }
+    pub fn is_completed(&self) -> bool { self.set.load(AtomicOrdering::Acquire) }
+    pub fn call_once<F: FnOnce()>(&self, f: F) {
+        if self.is_completed() { return; }
+        let mut done = self.held.lock().unwrap();
+        if !*done { f(); *done = true; self.set.store(true, AtomicOrdering::Release); }
+    }
+}
+impl Debug for Once { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("Once { .. }") } }
+
 // Of a `static`: `LazyLock::new(f)` is written there as made__(f()), and the whole static is made when it is first asked for.
 #[pointer]
 pub struct LazyLock<T> { v: Vec<T> }
@@ -2879,8 +2941,25 @@ pub fn mem__replace<T>(a: &mut T, b: T) -> T { let mut x = b; swap__(a, &mut x);
 pub fn mem__take<T: Default>(a: &mut T) -> T { let mut x: T = Default::default(); swap__(a, &mut x); x }
 pub fn mem__drop<T>(x: T) {}
 pub fn mem__forget<T>(x: T) { let mut kept: Vec<T> = Vec::new(); kept.push(x); kept.forget__(); }
+pub fn mem__zeroed<T>() -> T { zeroed__::<T>() }
+// Zeros until something is written, so that nothing is read that was there before. A type that zeros are no value of is refused.
+pub struct MaybeUninit<T> { pub v__: T }
+impl<T> MaybeUninit<T> {
+    pub fn new(x: T) -> MaybeUninit<T> { MaybeUninit { v__: x } }
+    pub fn uninit() -> MaybeUninit<T> { MaybeUninit { v__: zeroed__::<T>() } }
+    pub fn zeroed() -> MaybeUninit<T> { MaybeUninit { v__: zeroed__::<T>() } }
+    pub fn write(&mut self, x: T) -> &mut T { self.v__ = x; &mut self.v__ }
+    pub fn assume_init(self) -> T { self.v__ }
+    pub fn assume_init_ref(&self) -> &T { &self.v__ }
+    pub fn assume_init_mut(&mut self) -> &mut T { &mut self.v__ }
+}
 pub fn mem__size_of<T>() -> usize { size_of__::<T>() }
 pub fn mem__size_of_val<T>(x: &T) -> usize { size_of_val__(x) }
+
+//@mod std::ptr
+// What `*p` of a raw pointer becomes (compiler/pointers.h). The address went through clack_std_ptr_at.
+pub fn ptr__load__<T>(at: usize) -> T { load__::<T>(at) }
+pub fn ptr__store__<T>(at: usize, x: T) { store__::<T>(at, x); }
 
 //@mod std::cmp
 pub fn cmp__max<T: Ord>(a: T, b: T) -> T { match Ord::cmp(&a, &b) { Ordering::Greater => a, _ => b } }

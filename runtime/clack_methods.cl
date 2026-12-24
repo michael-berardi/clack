@@ -363,18 +363,20 @@ impl<T> Vec<T> {
     pub fn split_off(&mut self, at: usize) -> Vec<T> { if at > self.len() { panic!("`at` split index (is {}) should be <= len (is {})", at, self.len()); } let mut out: Vec<T> = Vec::with_capacity(self.len() - at); while self.len() > at { match self.pop() { Some(x) => { out.push(x); } None => {} } } out.reverse(); out }
     pub fn drain__(&mut self, from: usize, end: usize, over: usize) -> Vec<T> { let to = if over > 1 { self.len() } else { end + over }; if to > self.len() || from > to { panic!("range {}..{} out of range for slice of length {}", from, to, self.len()); } let mut rest = self.split_off(to); let out = self.split_off(from); self.append(&mut rest); out }
     pub fn splice__(&mut self, from: usize, end: usize, over: usize, with: Vec<T>) -> Vec<T> { let to = if over > 1 { self.len() } else { end + over }; let mut rest = self.split_off(to); let out = self.split_off(from); let mut with = with; self.append(&mut with); self.append(&mut rest); out }
-    pub fn split_first(&self) -> Option<(&T, Vec<T>)> { if self.len() == 0 { None } else { Some((&self[0], self[1..])) } }
-    pub fn split_last(&self) -> Option<(&T, Vec<T>)> { let n = self.len(); if n == 0 { None } else { Some((&self[n - 1], self[..n - 1])) } }
-    pub fn split_at(&self, at: usize) -> (Vec<T>, Vec<T>) { (self[..at], self[at..]) }
-    pub fn get__(&self, from: usize, end: usize, over: usize) -> Option<Vec<T>> { let to = if over > 1 { self.len() } else { end + over }; if from > to || to > self.len() { None } else { Some(self[from..to]) } }
-    pub fn windows(&self, n: usize) -> Vec<Vec<T>> { let mut out: Vec<Vec<T>> = Vec::new(); let mut i = 0; while i + n <= self.len() { out.push(self[i..i + n]); i += 1; } out }
-    pub fn chunks(&self, n: usize) -> Vec<Vec<T>> { let mut out: Vec<Vec<T>> = Vec::new(); let mut i = 0; while i < self.len() { let to = if i + n < self.len() { i + n } else { self.len() }; out.push(self[i..to]); i = to; } out }
-    pub fn chunks_exact(&self, n: usize) -> Vec<Vec<T>> { let mut out: Vec<Vec<T>> = Vec::new(); let mut i = 0; while i + n <= self.len() { out.push(self[i..i + n]); i += n; } out }
+    pub fn split_first(&self) -> Option<(&T, &[T])> { if self.len() == 0 { None } else { Some((&self[0], &self[1..])) } }
+    pub fn split_last(&self) -> Option<(&T, &[T])> { let n = self.len(); if n == 0 { None } else { Some((&self[n - 1], &self[..n - 1])) } }
+    pub fn split_at(&self, at: usize) -> (&[T], &[T]) { (&self[..at], &self[at..]) }
+    pub fn get__(&self, from: usize, end: usize, over: usize) -> Option<&[T]> { let to = if over > 1 { self.len() } else { end + over }; if from > to || to > self.len() { None } else { Some(&self[from..to]) } }
+    pub fn windows(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while i + n <= self.len() { out.push(&self[i..i + n]); i += 1; } out }
+    pub fn chunks(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while i < self.len() { let to = if i + n < self.len() { i + n } else { self.len() }; out.push(&self[i..to]); i = to; } out }
+    pub fn chunks_exact(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while i + n <= self.len() { out.push(&self[i..i + n]); i += n; } out }
+    pub fn rchunks(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut to = self.len(); while to > 0 { let from = if to > n { to - n } else { 0 }; out.push(&self[from..to]); to = from; } out }
+    pub fn chunk_by<F: FnMut(&T, &T) -> bool>(&self, f: F) -> Vec<&[T]> { let mut f = f; let mut out: Vec<&[T]> = Vec::new(); let mut from = 0; for i in 1..self.len() + 1 { if i == self.len() || !f(&self[i - 1], &self[i]) { out.push(&self[from..i]); from = i; } } if self.is_empty() { out.clear(); } out }
     pub fn rotate_left(&mut self, n: usize) { let mut rest = self.split_off(n); rest.append(self); *self = rest; }
     pub fn rotate_right(&mut self, n: usize) { let at = self.len() - n; self.rotate_left(at); }
 }
 impl<T: Clone> Vec<T> {
-    pub fn split_by__<F: FnMut(&T) -> bool>(&self, f: F) -> Vec<Vec<T>> { let mut f = f; let mut all: Vec<Vec<T>> = Vec::new(); let mut part: Vec<T> = Vec::new(); for x in self { if f(x) { all.push(part); part = Vec::new(); } else { part.push(x.clone()); } } all.push(part); all }
+    pub fn split_by__<F: FnMut(&T) -> bool>(&self, f: F) -> Vec<&[T]> { let mut f = f; let mut all: Vec<&[T]> = Vec::new(); let mut from = 0; for i in 0..self.len() { if f(&self[i]) { all.push(&self[from..i]); from = i + 1; } } all.push(&self[from..]); all }
     pub fn to_vec(&self) -> Vec<T> { self[..] }
     pub fn to_owned(&self) -> Vec<T> { self[..] }
     pub fn into_owned(self) -> Vec<T> { self }
@@ -387,8 +389,8 @@ impl<T: Clone> Vec<T> {
 impl<T: PartialEq> Vec<T> {
     pub fn dedup(&mut self) { let mut i = 1; while i < self.len() { if self[i] == self[i - 1] { self.remove(i); } else { i += 1; } } }
     pub fn starts_with(&self, with: &[T]) -> bool { if with.len() > self.len() { return false; } for i in 0..with.len() { if self[i] != with[i] { return false; } } true }
-    pub fn strip_prefix(&self, with: &[T]) -> Option<Vec<T>> { if self.starts_with(with) { Some(self[with.len()..]) } else { None } }
-    pub fn strip_suffix(&self, with: &[T]) -> Option<Vec<T>> { if self.ends_with(with) { Some(self[..self.len() - with.len()]) } else { None } }
+    pub fn strip_prefix(&self, with: &[T]) -> Option<&[T]> { if self.starts_with(with) { Some(&self[with.len()..]) } else { None } }
+    pub fn strip_suffix(&self, with: &[T]) -> Option<&[T]> { if self.ends_with(with) { Some(&self[..self.len() - with.len()]) } else { None } }
     pub fn ends_with(&self, with: &[T]) -> bool { if with.len() > self.len() { return false; } let at = self.len() - with.len(); for i in 0..with.len() { if self[at + i] != with[i] { return false; } } true }
 }
 impl<T: Ord> Vec<T> {

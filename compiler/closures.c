@@ -701,6 +701,18 @@ static bool whole_type(const TypeExpr *t) {
     for (int i=0;i<t->arg_count;i++) if (!whole_type(t->args[i])) return false;
     return true;
 }
+/* What a chain finds, where generic.c knows it to be a text or a number: `None` alone does not say it. */
+static TypeExpr *found_type(X *x,const Expr *e) {
+    const TypeExpr *t=e->known; while (t && t->kind==TY_INFER) t=t->inner;
+    if (!t || t->kind!=TY_NAMED || !eq(t->name,"Option") || t->arg_count!=1) return NULL;
+    t=t->args[0]; while (t && t->kind==TY_INFER) t=t->inner;
+    bool lent=t && t->kind==TY_REF && !t->is_mut; if (lent) for (t=t->inner;t && t->kind==TY_INFER;) t=t->inner;
+    if (!t || t->kind!=TY_NAMED || t->arg_count || !(eq(t->name,"str") || eq(t->name,"String") || (!lent && (eq(t->name,"usize") || eq(t->name,"char") || eq(t->name,"bool"))))) return NULL;
+    TypeExpr *all=arena_alloc(x->a,3*sizeof(*all)); memset(all,0,3*sizeof(*all));
+    all[0]=(TypeExpr){.kind=TY_NAMED,.name="Option",.span=x->at,.arg_count=1,.args=arena_alloc(x->a,sizeof(*all->args))};
+    all[2]=(TypeExpr){.kind=TY_NAMED,.name=lent?"str":t->name,.span=x->at}; all[1]=(TypeExpr){.kind=TY_REF,.span=x->at,.inner=&all[2]};
+    all->args[0]=lent?&all[1]:&all[2]; return all;
+}
 static Expr *value_of(X *x,Elem v) {
     if (!v.two) return plain_ident(v.e)?copy(x,v.e,NULL):v.e;
     Expr *e=mk(x,EXPR_TUPLE); ADD(x->a,e->args,e->arg_count,value_of(x,v.two[0])); ADD(x->a,e->args,e->arg_count,value_of(x,v.two[1]));
@@ -829,7 +841,7 @@ static bool from_library(X *x,Expr *e) { return !e->of_type && !(e->means && eq(
 /* Whether e gives one value after another. A list with a name is not one in Rust either, unless a chain was put into it. */
 static bool iterates(X *x,Expr *e) {
     static const char *const sources[]={"iter","iter_mut","into_iter","chars","bytes","lines","split","keys","values","into_values","into_keys","char_indices","values_mut","split_whitespace",
-        "split_ascii_whitespace","splitn","rsplitn","rsplit","split_inclusive","split_terminator","matches","match_indices","windows","chunks","chunks_exact","drain",NULL};
+        "split_ascii_whitespace","splitn","rsplitn","rsplit","split_inclusive","split_terminator","matches","match_indices","windows","chunks","chunks_exact","rchunks","chunk_by","drain",NULL};
     if (!e) return false;
     if (e->each) return true;
     if (e->kind==EXPR_CALL) { Expr *f=receiver(e); return maker(e)!=NULL || (f && !e->arg_count && f->path_len>1 && eq(f->path_segs[f->path_len-1],"args") && eq(f->path_segs[f->path_len-2],"env")); }
@@ -987,6 +999,26 @@ static void put_loop(X *x,Expr *loop) {
 }
 static Expr *for_over(X *x,const char *var,Expr *over) { Expr *f=mk(x,EXPR_FOR); f->for_var=(char *)var; f->for_iter=over; f->span=over->span; f->by_ref=true; return f; }
 /* All loops of a chain that starts with `from` and goes through the stages `s`. */
+/* `f().trim().split(' ')`: the parts lie in the text that f gave, which stays until the whole expression is done, as in Rust. */
+static void keep_text(X *x,Expr *from) {
+    static const char *const cuts[]={"split","rsplit","splitn","rsplitn","split_terminator","split_inclusive","split_whitespace","split_ascii_whitespace","lines","matches","match_indices",NULL},
+        *const parts[]={"trim","trim_start","trim_end","trim_matches","trim_start_matches","trim_end_matches","as_str",NULL};
+    if (!from || (from->kind!=EXPR_METHOD_CALL && from->kind!=EXPR_CALL) || !receiver(from)) return;
+    bool call=from->kind==EXPR_CALL; const char *does=call?receiver(from)->str_val:from->method_name; if (!does || (call && !from->arg_count)) return;
+    bool cut=!call && one_of(does,cuts) && from_library(x,from);
+    for (int i=0;cuts[i] && !cut && from->each;i++) { size_t k=strlen(cuts[i]); cut=!strncmp(does,cuts[i],k) && !strncmp(does+k,"__",2); }  /* the one that generic.c made of it */
+    if (!cut) return;
+    Expr *at=call?from->args[0]:receiver(from);
+    for (;;) {
+        if (at->kind==EXPR_METHOD_CALL && receiver(at) && (one_of(at->method_name,parts) || (at->of_range && eq(at->method_name,"slice")))) at=receiver(at);
+        else if (at->kind==EXPR_UNARY && at->op==TOK_AMP && !at->is_mut_ref) at=at->rhs?at->rhs:at->lhs;
+        else break;
+    }
+    if ((at->kind!=EXPR_CALL && at->kind!=EXPR_METHOD_CALL && at->kind!=EXPR_MACRO_CALL && at->kind!=EXPR_BINARY)) return;
+    char *n=fresh(x,"text"); Expr *was=arena_alloc(x->a,sizeof(*was)); *was=*at;
+    let(x,n,false,NULL,was); x->cur->stmts[x->cur->stmt_count-1]->whole=true;
+    Expr *name=id(x,n); name->known=was->known; *at=*name;
+}
 static void loops(X *x,Chain *c,Stage *s,End *end) {
     Stage *cut=NULL;
     for (Stage *t=s;t;t=t->next) if (t->kind==CHAIN) cut=t;
@@ -1006,6 +1038,7 @@ static void loops(X *x,Chain *c,Stage *s,End *end) {
     if (of && !is_place(of)) {  /* `f().iter()`: what f gave stays until the whole expression is done */
         char *n=fresh(x,"list"); let(x,n,false,NULL,seen_there(x,of)); x->cur->stmts[x->cur->stmt_count-1]->whole=true; from=method(x,id(x,n),"iter",NULL,NULL);
     }
+    keep_text(x,from);
     char *v=fresh(x,"item"); Expr *b=block(x);
     if (c->popped) {
         Expr *l=mk(x,EXPR_LOOP),*in=block(x),*out=block(x),*cur=x->cur; x->cur=out; run(x,mk(x,EXPR_BREAK)); x->cur=b; x->loops++;
@@ -1401,7 +1434,8 @@ static bool expand_chain(const ClosureEnv *v,Expr *e) {
             before(x,n,true,t,path_fn(x,"Vec","new",NULL)); ADD(x->a,tail->args,tail->arg_count,id(x,n)); if (i) end.b=n; else end.a=n;
         }
     } else if (k!=FOR_EACH && k!=BODY) {
-        end.a=fresh(x,"found"); before(x,end.a,true,k!=POSITION && e->result && eq(type_name(e->result),"Option")?e->result:NULL,id(x,"None")); tail=id(x,end.a);
+        TypeExpr *finds=!stored && want && eq(type_name(want),"Option") && whole_type(want)?want:k==POSITION?NULL:e->result && eq(type_name(e->result),"Option")?e->result:found_type(x,e);
+        end.a=fresh(x,"found"); before(x,end.a,true,finds,id(x,"None")); tail=id(x,end.a);
         if (k==POSITION) { end.b=fresh(x,"at"); before(x,end.b,true,NULL,num(x,0,"usize")); }
         if (k==NTH) { end.b=fresh(x,"left"); before(x,end.b,true,NULL,e->args[0]); }
         if (k==MIN_BY_KEY || k==MAX_BY_KEY) { end.b=fresh(x,"key"); before(x,end.b,true,NULL,id(x,"None")); }

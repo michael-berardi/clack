@@ -299,17 +299,17 @@ serde_json::to_string_pretty(&account)?;
 ```
 
 - **Attributes:** `rename`, `rename_all`, `rename_all_fields`, `alias`, `default`, `skip`, `skip_serializing`, `skip_deserializing`, `skip_serializing_if`, `flatten`, `tag`, `content`, `untagged`, `other`, `transparent`, `deny_unknown_fields`, `with`, `serialize_with`, `deserialize_with`. Any other is refused.
-- **Functions:** `from_str`, `from_slice`, `from_value`, `to_string`, `to_vec`, both also with `_pretty`, and `to_value`. `T: Serialize`, `T: DeserializeOwned` and an `impl Serialize` or `impl Deserialize` of your own work too.
+- **Functions:** `from_str`, `from_slice`, `from_value`, `to_string`, `to_vec`, both also with `_pretty`, and `to_value`. `T: Serialize`, `T: DeserializeOwned` and an `impl Serialize` or `impl Deserialize` of your own work too, and refuse a value with `serde::de::Error::custom(..)` or `serde::ser::Error::custom(..)`.
 - **The same text, the same errors.** The tests compare with what cargo prints for the same file, including the line and column of an error.
 - **A type without the derive is refused** when the program is built, as is an attribute that names a function you do not have.
-- A `&str` in a struct can be written but not read: use `String`. `to_writer`, `from_reader` and `Error::custom` are not there yet, and an enum with a `tag` is not read from a list.
+- A `&str` in a struct can be written but not read: use `String`. An enum with a `tag` is not read from a list.
 - Decimal numbers are read exactly, as serde_json does with its `float_roundtrip` feature. Without that feature, serde_json can be off in the last digit.
 
 ## Rust syntax
 
 - `macro_rules!` works as in Rust, without the `lifetime` fragment. A macro is known in the file that defines it, below its definition.
-- `#[cfg(..)]`, `#[cfg_attr(..)]` and `cfg!` know `target_os`, `target_arch`, `target_family`, `target_env`, `target_vendor`, `unix`, `windows`, `test`, `debug_assertions` and `feature`. Turn a feature on with `--features name`, or list it under `default` in `[features]` of `clack.toml`. Packages see neither `test` nor your features.
-- `env!` also knows `CARGO_PKG_NAME`, `CARGO_PKG_VERSION` (`version` in `clack.toml`) and `CARGO_MANIFEST_DIR`.
+- `#[cfg(..)]`, `#[cfg_attr(..)]` and `cfg!` know `target_os`, `target_arch`, `target_family`, `target_env`, `target_vendor`, `unix`, `windows`, `test`, `debug_assertions` and `feature`. Turn a feature on with `--features name`, or list it under `default` in `[features]` of `clack.toml`. A package sees its own `default` features, and neither `test` nor yours.
+- `env!` also knows `CARGO_PKG_NAME`, `CARGO_PKG_VERSION` (`version` in `clack.toml`) and `CARGO_MANIFEST_DIR`: in a package, those of the package.
 - `write!(to, ..)` is `to.write_fmt(format!(..))`. A `String` has `write_fmt`; give your own type a `write_fmt(&mut self, s: String)` to write to it.
 - `include!` is not supported and says so.
 - `thread_local!` gives each thread a value of its own, made when it is first used and released when the thread ends (that of the main thread is not). Use it through `with`, or for a `Cell` or `RefCell` through `get`, `set`, `take`, `replace`, `with_borrow` and `with_borrow_mut`.
