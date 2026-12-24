@@ -674,7 +674,7 @@ static bool oblige(G *g, T *of, T *trait, Span at, const char *who) {
     bool some = im && s && !im->assumed && open_part(trait);
     if (im && s && !im->assumed && (some || open_part(of))) for (int i = 0; i < im->it->bound_count; ++i) {
         T *b = resolve(inst(g, im->it->bounds[i].of, s)), *want = inst(g, im->it->bounds[i].trait, s);
-        if ((some && !is_open(b) && open_part(want)) || open_number(b)) require(g, b, want, at, who);
+        if ((some && !is_open(b) && open_part(want)) || open_number(b) || (!is_open(b) && open_part(b))) require(g, b, want, at, who);  /* also `(Vec<_>, Vec<_>)` of an `unzip` */
     }
     return true;
 }
@@ -928,7 +928,8 @@ static T *path_type(G *g, Expr *e, T **trait) {
     *trait = NULL;
     if (e->on_type) {
         T *t = inst(g, e->on_type, NULL);
-        if (e->on_type->of_trait) *trait = inst(g, e->on_type->of_trait, NULL);
+        if (e->on_trait) *trait = inst(g, e->on_trait, NULL);
+        else if (e->on_type->of_trait && e->on_type->kind != TY_ASSOC) *trait = inst(g, e->on_type->of_trait, NULL);
         return t;
     }
     if (e->path_len < 2 || e->names_item) return NULL;
@@ -1484,6 +1485,18 @@ static bool goes_through(Expr *e) {
     for (int i = 0; steps[i]; ++i) if (eq(name_of(e), steps[i])) return true;
     return false;
 }
+/* `unzip` and `partition` into a pair of which one is no list: two lists first, and each is handed over one by one. */
+static bool parted(G *g, Expr *e, bool unzip, T *want, T **to, T **made_) {
+    T *t = want ? resolve(want) : NULL;
+    if (unzip && e->targ_count == 4) t = pair(g, inst(g, e->targs[2], NULL), inst(g, e->targs[3], NULL));
+    else if (!unzip && e->targ_count) { T *one = inst(g, e->targs[0], NULL); t = pair(g, one, one); }
+    *to = t = t && t->kind == TY_TUPLE && t->arg_count == 2 ? t : NULL;
+    bool other = false; for (int i = 0; t && i < 2; ++i) { T *in = resolve(t->args[i]); other |= !is_open(in) && !element(in); }
+    if (!other) return false;
+    Expr *lists = moved(g, e); struct Site *s = lists->site; lists->site = NULL; lists->targs = NULL; lists->targ_count = 0;
+    *e = *call_expr(g, name_expr(g, "both_into__", lists->span), lists, lists->span); e->site = s;
+    *made_ = infer(g, e, t); return true;
+}
 static T *chain(G *g, Expr *e, T *on, T *want) {
     const char *n = name_of(e); T *base = plain(on); int count = e->arg_count; Expr **a = e->args; T *truth = simple(g, "bool"), *t;
 #define IS(x) eq(n, x)
@@ -1560,6 +1573,14 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if (IS("values") && is(base, "Map")) return vec(g, ref(g, base->args[1], false));
         if (IS("values_mut") && is(base, "Map")) return vec(g, ref(g, base->args[1], true));
         if (IS("into_values") && is(base, "Map")) return vec(g, base->args[1]);
+        if (IS("unzip")) {
+            T *to, *both = resolve(item); if (parted(g, e, true, want, &to, &t)) return t;
+            if (both->kind != TY_TUPLE || both->arg_count != 2) return NULL;
+            for (int i = 0; to && i < 2; ++i) if (element(resolve(to->args[i]))) try_unify(g, element(resolve(to->args[i])), both->args[i]);
+            t = to && element(resolve(to->args[0])) && element(resolve(to->args[1])) ? to : pair(g, vec(g, both->args[0]), vec(g, both->args[1]));
+            if (e->targ_count) { e->targs = NULL; e->targ_count = 0; }
+            return t;
+        }
         if (IS("count")) return size;
         if (IS("next_back") && goes_through(callee(e)) && !is(base, "Range")) { Expr *back = method_expr(g, callee(e), "rev", NULL, e->span); e->callee = back; if (e->lhs) e->lhs = back; e->method_name = e->str_val = "next"; infer(g, back, NULL); return maybe(g, item); }
         if (IS("last") && (is(base, "Range") || goes_through(callee(e)))) return maybe(g, item);
@@ -1608,7 +1629,8 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if (IS("position") || IS("rposition")) { with(g, a[0], item, NULL, truth); return maybe(g, size); }
         if (IS("nth") || IS("nth_back")) { infer(g, a[0], size); return is(base, "Range") || element(base) ? maybe(g, item) : NULL; }
         if (IS("any") || IS("all")) { with(g, a[0], item, NULL, truth); return truth; }
-        if (IS("partition")) { with(g, a[0], seen, NULL, truth); T *v = vec(g, item), *w = plain(want);
+        if (IS("partition")) { T *to; if (parted(g, e, false, want, &to, &t)) return t;
+            with(g, a[0], seen, NULL, truth); T *v = vec(g, item), *w = plain(want);
             for (int i = 0; w && w->kind == TY_TUPLE && i < w->arg_count; ++i) if (element(resolve(w->args[i]))) try_unify(g, element(resolve(w->args[i])), item);
             return want && !is_open(resolve(want)) ? want : pair(g, v, v); }
         if (IS("min_by_key") || IS("max_by_key")) { with(g, a[0], seen, NULL, NULL); return maybe(g, item); }
@@ -3048,7 +3070,8 @@ static Expr *copy_expr(G *g, Expr *e, const Sub *s, bool free_) {
     for (int i = 0; i < e->arm_count; ++i) n->arms[i] = (MatchArm){copy_pattern(g, e->arms[i].pat, s), copy_expr(g, e->arms[i].guard, s, free_), copy_expr(g, e->arms[i].body, s, free_), e->arms[i].span, e->arms[i].check_only};
     n->cast_type = inst(g, e->cast_type, s); n->closure_ret = inst(g, e->closure_ret, s);
     if (e->closure_param_count) { n->closure_params = arena_alloc(g->a, sizeof(Param) * (size_t)e->closure_param_count); for (int i = 0; i < e->closure_param_count; ++i) { n->closure_params[i] = e->closure_params[i]; n->closure_params[i].type = inst(g, e->closure_params[i].type, s); } }
-    if (e->on_type) { n->on_type = inst(g, e->on_type, s); if (e->on_type->of_trait) { T *t = NEW(T); *t = *resolve(n->on_type); t->of_trait = inst(g, e->on_type->of_trait, s); n->on_type = t; } }
+    if (e->on_trait) n->on_trait = inst(g, e->on_trait, s);
+    if (e->on_type) { n->on_type = inst(g, e->on_type, s); if (e->on_type->of_trait && e->on_type->kind != TY_ASSOC) { T *t = NEW(T); *t = *resolve(n->on_type); t->of_trait = inst(g, e->on_type->of_trait, s); n->on_type = t; } }
     if (e->targ_count) { n->targs = arena_alloc(g->a, sizeof(T *) * (size_t)e->targ_count); for (int i = 0; i < e->targ_count; ++i) n->targs[i] = inst(g, e->targs[i], s); }
     if (e->task) n->task = task_copy(g, e->task, n->rhs, s);
     return n;
@@ -3508,7 +3531,7 @@ static void captures(G *g, Kept *k) {
 /* The closure becomes its struct with what it captured, and its body the method. */
 static void keep(G *g, Expr *e, Kept *k) {
     Body b = {.k = k, .put = true}; Span at = e->span; Item *fn = NEW(Item);
-    fn->kind = ITEM_FN; fn->span = at; fn->is_pub = true; fn->module = k->it->module; fn->package = k->it->package; fn->check_only = k->it->check_only;
+    fn->in_unsafe = k->e->in_unsafe; fn->kind = ITEM_FN; fn->span = at; fn->is_pub = true; fn->module = k->it->module; fn->package = k->it->package; fn->check_only = k->it->check_only;
     if (k->pointer && k->count) { error(g, at, "CL3003", fmt(g, "this closure uses `%s` from around it, and an `fn` has nothing around it", k->all[0].name), "Take a `Box<dyn Fn(..)>`, or an `impl Fn(..)`."); return; }
     Expr *body = node(g, EXPR_BLOCK, at); body->tail_expr = operand(e);
     for (int i = 0; i < e->closure_param_count; ++i) names(g, &b, e->closure_params[i].pat);
@@ -4135,6 +4158,8 @@ static ModuleAst *read_items(G *g, const char *s, size_t n, Span at) {
 static void add_impl(G *g, Item *it) {
     Impl *im = NEW(Impl); im->it = it; im->of = it->target_ref; im->ref = it->trait_ref;
     for (int i = 0; i < it->method_count; ++i) if (!it->methods[i]->source_name) it->methods[i]->source_name = it->methods[i]->name;
+    if (it->trait_ref && it->span.file_id != g->library_file && (eq(last(it->trait_ref->name), "Sum") || eq(last(it->trait_ref->name), "Product")))
+        for (int i = 0; i < it->method_count; ++i) if (eq(source(it->methods[i]), "sum") || eq(source(it->methods[i]), "product")) it->methods[i]->source_name = eq(source(it->methods[i]), "sum") ? "add_up__" : "times__";  /* what the library has them as */
     if (it->trait_ref) {
         im->trait = trait_named(g, it->trait_ref->name);
         if (!im->trait) { error(g, it->trait_ref->span, "CL3003", "there is no trait of this name", it->trait_ref->name); return; }

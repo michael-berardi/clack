@@ -132,6 +132,7 @@ static Text test_of(CG *g,Item *fn,Text name,Text t,Text code) {
 static void writes_by(CG *g,Item *fn,Text owner,Text code) {
     Text rt=type(g,fn->ret_type),r=fresh(g);
     line(g,"%s %s = %s((void *)(uintptr_t)&(%s), (%s){ .at = (size_t)(uintptr_t)o });",storage(g,rt),r,symbol(g,fn,owner),code,storage(g,"JsonWriter__"));
+    line(g,"if (!%s.is_ok && !o->error.data) o->error = clack_str_clone(%s.err.%s);",r,r,ident(g,"message"));
     drop(g,val(rt,r));
 }
 static void reader_by(CG *g,Item *fn,Text owner,Text t) {
@@ -139,8 +140,8 @@ static void reader_by(CG *g,Item *fn,Text owner,Text t) {
     line(g,"ClackString raw;"); line(g,"if (!clack_jr_aside(in, &raw)) return false;");
     line(g,"raw.cap = 1;"); line(g,"ClackJsonIn part = clack_jr_here(in, raw);");
     line(g,"%s r = %s((%s){ .at = (size_t)(uintptr_t)&part });",storage(g,rt),symbol(g,fn,owner),storage(g,"JsonReader__"));
-    line(g,"bool ok = r.is_ok;"); line(g,"if (ok) *out = r.ok;"); line(g,"else {"); g->indent++; drop(g,val(arg(g,rt,1),"r.err")); g->indent--; line(g,"}");
-    line(g,"return clack_jr_joined(in, &part, ok, false);");
+    line(g,"bool ok = r.is_ok;"); line(g,"if (ok) *out = r.ok;"); line(g,"else {"); g->indent++; line(g,"clack_jr_custom(&part, r.err.%s, r.err.%s, r.err.%s);",ident(g,"message"),ident(g,"at_line"),ident(g,"at_column")); drop(g,val(arg(g,rt,1),"r.err")); g->indent--; line(g,"}");
+    line(g,"return clack_jr_joined(in, &part, ok, true);");
     (void)t;
 }
 /* Puts the default of a type at a place that is all zeros. */
@@ -203,7 +204,7 @@ static void writes_entries(CG *g,Text t,Text code,Span at) {
         line(g,"{"); g->indent++;
         line(g,"ClackJsonOut %s = {.wide = o->wide, .pretty = o->pretty, .depth = o->depth - 1}, *outer = o; o = &%s;",buf,buf);
         writes(g,t,code);
-        line(g,"o = outer; clack_jw_spliced(o, &%s);",buf);
+        line(g,"o = outer; if (!o->error.data) o->error = %s.error; else clack_str_drop(&%s.error);",buf,buf); line(g,"clack_jw_spliced(o, &%s);",buf);
         g->indent--; line(g,"}");
     } else error(g,at,"only a struct with named fields, a map or an enum can go into the object around it");
 }
@@ -653,8 +654,8 @@ static Text reads(CG *g,Text t,Text place) {
 }
 
 /* ---- serde_json as the program calls it ---- */
-/* A new Value with what x has. */
-static Value to_json(CG *g,Value x) {
+/* A new Value with what x has. `failed`: the text that takes what went wrong in an `impl Serialize`; without one, the program stops there. */
+static Value to_json_or(CG *g,Value x,Text failed) {
     Text v=serde_name(g,"Value");
     Value got=deref(g,x);
     if (eq(got.type,v)) return x.movable && eq(x.type,v)?x:copy(g,got);
@@ -677,12 +678,17 @@ static Value to_json(CG *g,Value x) {
     line(g,"{"); g->indent++;
     line(g,"ClackJsonOut text = {.wide = true}, *o = &text;");
     writes(g,got.type,got.code);
+    if (failed) { line(g,"%s = text.error;",failed); line(g,"if (!%s.data) {",failed); g->indent++; }
+    else line(g,"clack_assert_cond(!text.error.data, \"a value that JSON cannot hold\", %s);",loc(g,NULL));
     line(g,"ClackJsonIn part = clack_jr_part((ClackString){text.data, text.len, 0}), *in = &part;");
     line(g,"clack_assert_cond(%s, \"a value that JSON cannot hold\", %s);",reads(g,v,out.code),loc(g,NULL));
-    line(g,"clack_jr_free(in); free(text.data);");
+    line(g,"clack_jr_free(in);");
+    if (failed) { g->indent--; line(g,"}"); }
+    line(g,"free(text.data);");
     g->indent--; line(g,"}");
     return out;
 }
+static Value to_json(CG *g,Value x) { return to_json_or(g,x,NULL); }
 static Value json_object(CG *g,Expr *e) {
     Text v=serde_name(g,"Value");
     storage(g,v);
@@ -732,8 +738,10 @@ static Value serde_call(CG *g,Expr *e,Text n,Text expected) {
     } else if (eq(n,"null__")) { storage(g,v); r=tmp(g,v,NULL); }
     else if (eq(n,"value__")) r=to_json(g,reading(g,e->args[0],NULL,true));
     else if (eq(n,"to_value")) {
-        Value x=transfer(g,to_json(g,reading(g,e->args[0],NULL,true)));
-        r=tmp(g,fmt(g,"Result<%s,%s>",v,fail),fmt(g,"{ .is_ok = true, .ok = %s }",x.code));
+        Text failed=fresh(g); line(g,"ClackString %s = {0};",failed);
+        Value x=transfer(g,to_json_or(g,reading(g,e->args[0],NULL,true),failed));
+        r=tmp(g,fmt(g,"Result<%s,%s>",v,fail),fmt(g,"{ .is_ok = !%s.data, .ok = %s }",failed,x.code));
+        line(g,"if (%s.data) %s.err = (%s){ .%s = %s, .%s = 'd' };",failed,r.code,storage(g,fail),ident(g,"message"),failed,ident(g,"kind"));
     } else if (eq(n,"put__") || eq(n,"part__") || eq(n,"begin__") || eq(n,"end__")) {
         Value at=reading(g,e->args[0],"usize",true),x=deref(g,reading(g,e->args[1],eq(n,"put__")?NULL:eq(n,"part__")?"String":"bool",true)),y=unit();
         if (eq(n,"part__")) y=deref(g,reading(g,e->args[2],NULL,true));
@@ -768,9 +776,12 @@ static Value serde_call(CG *g,Expr *e,Text n,Text expected) {
         line(g,"{"); g->indent++;
         line(g,"ClackJsonOut text = {.pretty = %s}, *o = &text;",strstr(n,"pretty")?"true":"false");
         writes(g,x.type,x.code);
+        line(g,"if (o->error.data) { %s.err = (%s){ .%s = o->error, .%s = 'd' }; free(text.data); }",r.code,storage(g,fail),ident(g,"message"),ident(g,"kind"));
+        line(g,"else {"); g->indent++;
         line(g,"%s.is_ok = true;",r.code);
         if (bytes) line(g,"%s.ok = (ClackVec){(uint8_t *)text.data, text.len, text.cap, 1};",r.code);
         else line(g,"%s.ok = clack_jw_done(o);",r.code);
+        g->indent--; line(g,"}");
         g->indent--; line(g,"}");
     } else {  /* from_str, from_slice, from_value */
         owned_only(g,e->made,e->span);

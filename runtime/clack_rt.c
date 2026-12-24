@@ -736,6 +736,14 @@ static bool unseen(uint32_t c) {
     for (size_t i = 0; i < sizeof all / sizeof *all && c >= all[i][0]; ++i) if (c <= all[i][1]) return true;
     return false;
 }
+/* The text with four spaces after each end of a line: a part of what `{:#?}` writes. */
+void clack_str_push_further_in(ClackString *s, ClackString text) {
+    size_t at = 0;
+    for (size_t i = 0; i < text.len; i++) if (text.data[i] == '\n') {
+        clack_str_push_len(s, text.data + at, i + 1 - at); clack_str_push_len(s, "    ", 4); at = i + 1;
+    }
+    clack_str_push_len(s, text.data + at, text.len - at);
+}
 ClackString clack_str_quoted(ClackString s) {
     ClackString out = str_buffer(size_add(s.len, 2));
     clack_str_push_char(&out, '"');
@@ -3084,6 +3092,22 @@ void clack_jw_spliced(ClackJsonOut *o, ClackJsonOut *from) {
         o->fresh = false;
     }
     free(from->data);
+}
+/* What a reader of the program says went wrong. A place that is known already is the last words of the message; where there is none, it is
+ * the one where the reader is, once it is through with the value (line 0, column 1), or with what follows it. */
+void clack_jr_custom(ClackJsonIn *in, ClackString msg, size_t line, size_t column) {
+    char place[64];
+    int size = line ? snprintf(place, sizeof place, " at line %zu column %zu", line, column) : 0;
+    if (size > 0 && msg.len >= (size_t)size && !memcmp(msg.data + msg.len - (size_t)size, place, (size_t)size)) msg.len -= (size_t)size;
+    ClackString own = clack_str_fmt("%.*s", (int)msg.len, msg.data ? msg.data : "");
+    clack_str_drop(&in->error);
+    in->error = (ClackString){0};
+    in->kind = 0;
+    if (!line && column) { clack_jr_error(in, own); return; }
+    in->error = own;
+    in->kind = 'd';
+    in->line = line;
+    in->column = column;
 }
 ClackString clack_jr_said(ClackJsonIn *in) {
     ClackString msg = in->error;
