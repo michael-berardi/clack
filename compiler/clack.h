@@ -731,6 +731,7 @@ typedef struct ModuleAst {
     int type_count;
     Expr **paths;      /* every expression that may name a type: `T::f`, `T { .. }` */
     int path_count;
+    Expr **callees; int callee_count; /* `f` of every `f(..)` */
     bool methods;  /* it calls something that clack_methods.cl may have */
     Pattern **pats;    /* every pattern that may name one */
     int pat_count;
