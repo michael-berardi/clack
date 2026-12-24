@@ -1,0 +1,38 @@
+p
+gone
+Ok(())
+p
+gone
+Ok(())
+check apply xab
+gone xab
+Ok(())
+tx gone 2
+Ok(7)
+tx gone 2
+Err("used")
+[1, 9]
+a
+from FROM x tx
+drop from
+from FROM y ty
+drop from
+y Y ty
+x X tx
+Ok(()) 2
+drop x
+drop y
+drop a
+true false false
+Some("m")
+Counts { a: 1, model: Some("m") }
+Counts { a: 1, model: None } Some("3\0message:z")
+b [2, 3]
+[[98, 99], [100]] 2
+Some(("{", ["a", "b"], "c")) Some(("{", ["*"], ""))
+["a", "b", "c"]
+2 Installed
+1 Held { version: "2" }
+2 Updated { from: "1" }
+2 Finished
+2 Unchanged
