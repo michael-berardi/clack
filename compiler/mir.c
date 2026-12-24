@@ -464,6 +464,8 @@ static bool plain_value(Lower *l,int id) {
 }
 /* A text that a pattern found behind a `&`: a reference to it in Rust, and what `as_str()` gives of it lasts as long as that. */
 static bool text_seen(Lower *l,int id) { TypeExpr *t=l->f->locals[id].seen?full_type(l,id):NULL; return t && t->kind==TY_NAMED && eq(t->name,"String"); }
+/* `&String`: nobody can take the text out of there, so what `*k` gives is still that reference. Of a `&&str` it is the `&str`, which may last longer. */
+static bool text_behind(const TypeExpr *t) { return t && t->kind==TY_REF && !t->is_mut && t->inner && t->inner->kind==TY_NAMED && eq(t->inner->name,"String"); }
 /* A part of a value seen through a reference is a reference to that part. */
 static TypeExpr *part_of(Lower *l,TypeExpr *whole,TypeExpr *part) {
     if (!part || whole->kind!=TY_REF) return part;
@@ -589,6 +591,7 @@ static TypeExpr *library_result(Lower *l,TypeExpr *on,const char *n) {
     }
     if (hole(of,LIBRARY) || (eq(of->name,"Json") && (eq(n,"get") || eq(n,"at") || !strncmp(n,"unwrap",6) || eq(n,"expect")))) return of;
     if (eq(of->name,"Vec") && (eq(n,"remove") || eq(n,"swap_remove"))) return element_type(l,of);
+    if (eq(of->name,"Vec") && (eq(n,"join") || eq(n,"concat"))) { TypeExpr *one=behind_refs(element_type(l,of)); if (one && one->kind==TY_NAMED && (eq(one->name,"String") || eq(one->name,"str"))) return new_type(l,TY_NAMED,"String",NULL); }
     for (int i=0;own[i];i++) if (eq(n,own[i])) return new_type(l,TY_INFER,LIBRARY,NULL);
     if (eq(n,"clone") || (eq(of->name,"Vec") && (eq(n,"slice") || eq(n,"alias__")))) return on->kind==TY_REF?on->inner:on;
     if (eq(n,"into_iter")) return on;
@@ -2670,11 +2673,12 @@ static int lower_any(Lower *l,Expr *e) {
         if (cut) of=behind_refs(of);
         if (e->in_place && cut && element_type(l,of)) of=new_type(l,TY_SLICE,NULL,element_type(l,of));  /* it cannot grow */
         if (op!=MIR_UNOP) { result=new_type(l,TY_REF,NULL,or_unsaid(l,of)); result->is_mut=e->is_mut_ref; }
-        else if (dereference(e)) { result=of && of->kind==TY_REF?of->inner:of; if (result==of && of && of->raw && !l->d->error_count) clack_no_star(l->d,e); }
+        else if (dereference(e)) { result=of && of->kind==TY_REF && !text_behind(of)?of->inner:of; if (result==of && of && of->raw && !l->d->error_count) clack_no_star(l->d,e); }
         else if (e->kind==EXPR_FIELD) result=field_type(l,of,name(e));
         else if (e->kind==EXPR_TRY && (of=behind_refs(of)) && of->kind==TY_NAMED && of->arg_count && (eq(of->name,"Option") || eq(of->name,"Result"))) result=of->args[0];
         else if (e->kind==EXPR_CAST) result=e->cast_type && e->cast_type->kind==TY_REF && complete(e->cast_type)?e->cast_type:NULL;
         if (e->kind==EXPR_TRY && hole(of,LIBRARY)) result=of;
+        if (dst>=0 && dereference(e) && text_behind(of) && l->f->locals[dst].type_name && *l->f->locals[dst].type_name!='&') l->f->locals[dst].type_name="&String";
         if (result && (result->kind!=TY_INFER || hole(result,LIBRARY) || hole(result,NOTHING))) typed(l,dst,result);
         TokenKind kind=e->op;
         char *part=e->kind==EXPR_FIELD?name(e):NULL;
@@ -3781,6 +3785,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             bool read=in->op==MIR_INDEX || (e && e->kind==EXPR_FIELD) || dereference(e);
             if (e && e->kind==EXPR_UNARY && (e->op==TOK_MINUS || e->op==TOK_BANG)) value.loans=0;  /* a number of its own; `-x` of a type of the program is a call */
             else if (!read) value.loans=inexact(bc,p[x].loans);
+            else if (dereference(e) && text_behind(full_type(bc->l,x))) value.loans=p[x].loans;
             else if (f->locals[x].refs<0) value.loans=0;
             else {
                 value.loans=is_ref(bc->l,x) || (f->locals[x].window && copies_ref(bc->l,e))?read_out(bc,p[x].loans):p[x].loans;
