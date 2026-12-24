@@ -1056,6 +1056,11 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
             if (p->kind==PAT_SLICE) project->part=NULL;
             TypeExpr *whole=full_type(l,value);
             if (value>=0 && e->window && !(p->kind==PAT_SLICE && (p->subpats[i]->kind==PAT_REST || (p->subpats[i]->kind==PAT_AT && p->subpats[i]->subpats[0]->kind==PAT_REST)))) l->f->locals[field].window=true;
+            if (p->kind==PAT_SLICE && p->subpats[i]->kind==PAT_AT && p->subpats[i]->has_rest) {  /* it refers to the list, as `&v[1..]` does */
+                TypeExpr *each=element_type(l,whole),*rest=each?new_type(l,TY_REF,NULL,new_type(l,TY_SLICE,NULL,each)):NULL; project->bin_op=TOK_DOTDOT;
+                l->f->locals[field].type_name="&Vec"; l->f->locals[field].is_copy=true; typed(l,field,rest);
+                int named=local(l,p->subpats[i]->name,"&Vec",p->subpats[i]->span,false,false); l->f->locals[named].is_copy=true; transfer(l,named,field,e); continue;
+            }
             if (binds_copies(l,e)) { project->bin_op=TOK_AMP; whole=behind_refs(whole); seen_through(l,field,whole?matched_type(l,whole,p,i):NULL,e); l->f->locals[field].seen=true; }
             else if (whole) typed(l,field,matched_type(l,whole,p,i));
             if (value>=0 && l->f->locals[value].is_linear && p->sub_count==1 && !binds_copies(l,e) && !(whole && matched_type(l,whole,p,i))) {
@@ -1516,6 +1521,8 @@ static TypeExpr *place_type(Lower *l,Expr *e) {
     return full_type(l,local_named(l,e));
 }
 static const char *call_name(Expr *e) { Expr *f=e->callee?e->callee:e->lhs; return f && f->str_val?f->str_val:""; }
+/* The bytes of a text are the text itself: who has a part of them has borrowed that. */
+static Expr *in_text(Expr *e) { return e && e->kind==EXPR_METHOD_CALL && eq(name(e),"as_bytes") && !e->arg_count && e->callee && e->callee->kind!=EXPR_STR?e->callee:e; }
 /* `v[a..b]` of what is known to be a list. Code generation is told: only what is lent here is not copied there. */
 static bool list_cut(Lower *l,Expr *e) {
     if (!e || e->kind!=EXPR_METHOD_CALL || !e->of_range || !eq(name(e),"slice")) return false;
@@ -2207,7 +2214,7 @@ static int lower_any(Lower *l,Expr *e) {
     case EXPR_UNARY: case EXPR_CAST: case EXPR_FIELD: case EXPR_TRY: {
         Expr *from=e->callee?e->callee:operand(e),*cut=NULL;
         if (e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref && list_cut(l,from)) {  /* `&v[a..b]` lends v, as `&v[a]` does */
-            cut=arena_alloc(l->a,sizeof(*cut)); *cut=(Expr){.kind=EXPR_INDEX,.span=from->span,.lhs=from->callee?from->callee:from->lhs,.rhs=from->arg_count?from->args[0]:NULL,.resolved_type=from->resolved_type};
+            cut=arena_alloc(l->a,sizeof(*cut)); *cut=(Expr){.kind=EXPR_INDEX,.span=from->span,.lhs=in_text(from->callee?from->callee:from->lhs),.rhs=from->arg_count?from->args[0]:NULL,.resolved_type=from->resolved_type};
             x=lower(l,cut->lhs); for (int i=0;i<from->arg_count && open_block(l);i++) lower(l,from->args[i]);
         }
         else x=e->kind==EXPR_CAST?lower_value(l,from,e->cast_type && e->cast_type->kind==TY_REF?e->cast_type:NULL):lower(l,from);
@@ -2252,7 +2259,8 @@ static int lower_any(Lower *l,Expr *e) {
             Expr *place=cut?cut:operand(e);
             bool through;
             int root=place_root(l,place,&through);
-            if (root>=0) {
+            if (cut && root<0 && (l->f->ast_item->for_static || clack_lasts(l->s,cut->lhs,names_local,l))) x=-1;  /* a part of a constant */
+            else if (root>=0) {
                 x=root; part=field_path(l,place);
                 bool projected=place->kind!=EXPR_IDENT && place->kind!=EXPR_PATH;
                 if (through || (projected && (is_ref(l,root) || behind_field(l,place)>0))) kind=TOK_STAR;
@@ -2261,7 +2269,7 @@ static int lower_any(Lower *l,Expr *e) {
                 /* `&f()[0]` is a place inside what the call returned, not in a copy read out of it. */
                 Expr *base=place;
                 while (base && (base->kind==EXPR_FIELD || base->kind==EXPR_INDEX || dereference(base))) base=dereference(base)?operand(base):base->lhs?base->lhs:base->callee;
-                int from=value_base(l,x);
+                int from=cut?x:value_base(l,x);
                 bool named=(base->kind==EXPR_IDENT || base->kind==EXPR_PATH) && !names_local(l,base);
                 if (from>=0 && op==MIR_BORROW_SHARED && named && !changed_constant(l,base,false)) x=-1;  /* a part of a constant */
                 else if (from>=0) {
@@ -2963,7 +2971,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         } else if (z>=0 && x>=0 && in->op==MIR_NOP && (eq(in->str_val,"project") || eq(in->str_val,"next"))) {
             /* A pattern or a loop may bind references into x itself, or copies of what is in there. */
             value.loans=is_ref(bc->l,x)?inexact(bc,in->bin_op==TOK_AMP?read_out(bc,p[x].loans):p[x].loans):in_field(bc,p[x].loans,part,false);
-            if (f->locals[z].window) value.loans=for_reading(bc,inexact(bc,is_ref(bc->l,x) || f->locals[x].window?p[x].loans:behind(bc,p[x].loans)));  /* it points into what x refers to */
+            if (f->locals[z].window || in->bin_op==TOK_DOTDOT) value.loans=for_reading(bc,inexact(bc,is_ref(bc->l,x) || f->locals[x].window?p[x].loans:behind(bc,p[x].loans)));  /* it points into what x refers to */
             if (text_seen(bc->l,z)) value.loans=union_loans(bc,value.loans,for_reading(bc,inexact(bc,p[x].loans)));  /* it is a `&` in Rust, and `n.as_str()` of it lasts as long as that */
             /* A `&mut` seen through a `&` is good only as long as that `&` is: nobody uses it meanwhile. */
             if (f->locals[z].lent) value.loans=for_reading(bc,inexact(bc,p[x].loans));

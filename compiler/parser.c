@@ -390,6 +390,7 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->outlives = lifetime(p);
         ty->is_mut = eat(p, TOK_MUT);
         ty->inner = parse_type(p);
+        if (ty->inner->kind == TY_NAMED && ty->inner->name && !strcmp(ty->inner->name, "Vec")) p->module->abstract = true;  /* it says what the numbers of `vec![1, 2]` are */
     } else if (kind(p) == TOK_STAR && (look(p, 1)->kind == TOK_CONST || look(p, 1)->kind == TOK_MUT)) {
         take(p); take(p);
         int known = p->module->type_count;
@@ -2435,7 +2436,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         if ((*e->method_name < '0' || *e->method_name > '9') && eat(p, TOK_LPAREN)) {
             e->kind = EXPR_METHOD_CALL;
             e->callee = left;
-            library_name(p, e->method_name); if (!strcmp(e->method_name, "cast")) p->module->abstract = true;
+            library_name(p, e->method_name); if (!strcmp(e->method_name, "cast") || (!strcmp(e->method_name, "as_bytes") && left->kind != EXPR_STR)) p->module->abstract = true;
             arguments(p, e, TOK_RPAREN);
             if (e->arg_count == 1) {  /* of a JoinSet or a Runtime: what they are given is a task by then */
                 Expr *arg = e->args[0]; bool work = !strcmp(e->method_name, "spawn") && arg->kind == EXPR_BLOCK && arg->async_block;
