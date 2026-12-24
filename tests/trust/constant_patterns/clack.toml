@@ -1,0 +1,3 @@
+[package]
+name = "constant_patterns"
+version = "0.1.0"

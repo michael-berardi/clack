@@ -22,13 +22,16 @@ static Item *type_at(const SemaProgram *s,int i) { return i<s->struct_count?s->a
 static Item *struct_at(const SemaProgram *s,int i) { return i<s->struct_count?s->all_structs[i]:NULL; }
 static Item *enum_at(const SemaProgram *s,int i) { return i<s->struct_count?NULL:s->all_enums[i-s->struct_count]; }
 typedef struct Scope { int id; struct Scope *prev; } Scope;
-typedef struct Loop { int head,exit; Scope *scope; struct Loop *outer; bool owes; /* it hands out linear values: it cannot be left early */ int value; /* where `break x` puts x; -1 for none */ TypeExpr *want; } Loop;
+typedef struct Loop { int head,exit; Scope *scope; struct Loop *outer; Expr *of; int dst; TypeExpr *want; bool owes; /* it hands out linear values: it cannot be left early */ } Loop;
+/* The body of a closure that is written out where it is used: `return` and `?` in it go to its end, with its value. */
+typedef struct Here { int dst,end; Scope *scope; TypeExpr *ret; } Here;
 typedef struct {
     Arena *a;
     const SemaProgram *s;
     MirFunc *f;
     Scope *scope;
     Loop *loop;
+    Here *here;
     int b;
     DiagList *d;
     TypeExpr *want;  /* the declared type of the place the next expression goes to; NULL where nothing is declared */
@@ -246,6 +249,7 @@ static bool complete(TypeExpr *t) {
     return true;
 }
 /* Whether a value of this type is copied, not moved: 1 or 0, and -1 where that is not known. */
+static int number_width(const char *t);
 static int copied(Lower *l,TypeExpr *t) {
     if (!t || t->kind==TY_INFER || eq(t->name,"_")) return -1;
     if (t->kind==TY_REF) return !t->is_mut;
@@ -256,6 +260,7 @@ static int copied(Lower *l,TypeExpr *t) {
         return all;
     }
     if (t->kind!=TY_NAMED) return -1;
+    if (number_width(t->name) || eq(t->name,"bool") || eq(t->name,"char") || eq(t->name,"()")) return 1;
     if (eq(t->name,"String") || eq(t->name,"Vec") || eq(t->name,"Map")) return 0;
     NAMED(i,l->s->types,t->name) {
         Item *it=type_at(l->s,i);
@@ -366,6 +371,17 @@ static TypeExpr *matched_type(Lower *l,TypeExpr *whole,Pattern *p,int i) {
     TypeExpr *t=behind_refs(whole);
     const char *n=p->variant?p->variant:p->name;
     for (const char *c=n;c && *c;c++) if (*c==':') n=c+1;
+    if (p->kind==PAT_SLICE) {
+        Pattern *part=p->subpats[i];
+        bool rest=part->kind==PAT_REST || (part->kind==PAT_AT && part->subpats[0]->kind==PAT_REST);
+        TypeExpr *each=element_type(l,whole);
+        if (rest) return t && t->kind!=TY_INFER && each?part_of(l,whole,t->kind==TY_NAMED?t:new_type(l,TY_SLICE,NULL,each)):NULL;
+        return each?part_of(l,whole,each):NULL;
+    }
+    if (p->kind==PAT_STRUCT) {
+        TypeExpr *part=p->field_names?field_type(l,t,p->field_names[i]):NULL;
+        return part?part_of(l,whole,part):NULL;
+    }
     if (!t || hole(t,LIBRARY)) return t;
     if (eq(t->name,"Json")) return t;
     if (t->kind==TY_TUPLE) return i<t->arg_count?part_of(l,whole,t->args[i]):NULL;
@@ -505,8 +521,17 @@ static void changes(Lower *l,Expr *place,bool followed) {
     if (on==REACH_SHARED) refuse(l,place,true);
     else if (on==REACH_UNKNOWN) refuse(l,place,false);
 }
+/* An option, a result or a tuple of what is copied is copied itself. */
+static bool is_copied(Lower *l,int id) {
+    MirLocal *v=&l->f->locals[id];
+    if (v->is_copy || v->is_linear || l->f->ast_item->generic_count) return v->is_copy;
+    TypeExpr *t=v->full;
+    if (t && (t->kind==TY_TUPLE || eq(t->name,"Option") || eq(t->name,"Result")) && copied(l,t)==1) v->is_copy=true;
+    return v->is_copy;
+}
 static void transfer(Lower *l,int dst,int src,Expr *e) {
     if (!open_block(l) || src<0) return;
+    is_copied(l,src);
     MirLocal *v=&l->f->locals[src];
     if (dst>=0 && !l->f->locals[dst].refs) l->f->locals[dst].refs=v->refs;
     if (dst>=0 && v->view && v->is_copy) l->f->locals[dst].view=true;
@@ -539,6 +564,14 @@ static void finish(Lower *l,int value,Expr *e) {
     cleanup(l,NULL,value,e);
     MirBlock *b=&l->f->blocks[l->b]; b->term=TERM_RETURN; b->ret_local=value;
 }
+/* The value of a closure's body, given early. */
+static void finish_here(Lower *l,int value,Expr *e) {
+    if (!open_block(l)) return;
+    for (Loop *in=l->loop;in;in=in->outer) if (in->owes) left_early(l,e);
+    Here *h=l->here;
+    if (value>=0) transfer(l,h->dst,value,e); else emit(l,MIR_NOP,h->dst,-1,-1,e);
+    cleanup(l,h->scope,-1,e); jump(l,h->end);
+}
 static int lower(Lower *,Expr *);
 static int lower_value(Lower *,Expr *,TypeExpr *);
 static Expr *lend(Lower *,Expr *);
@@ -550,6 +583,7 @@ static char *numbered(Lower *,int);
 static bool library_method(Lower *,Expr *,const char *);
 static int place_root(Lower *,Expr *,bool *);
 static char *first_field(Expr *);
+static char *field_path(Lower *,Expr *);
 static TypeExpr *place_type(Lower *,Expr *);
 static int behind_field(Lower *,Expr *);
 /* A name for a part of what a `&` refers to. A `&mut` in there only reads now, and nothing with one inside can be changed or given away. */
@@ -767,7 +801,9 @@ static bool names_variant(Lower *l,const char *type,const char *n) {
     return false;
 }
 static bool binds_out(Lower *l,Pattern *p,TypeExpr *whole) {
-    if (!p) return false;
+    if (!p || p->kind==PAT_OR || p->kind==PAT_SLICE) return false;
+    if (p->kind==PAT_REF) return binds_out(l,p->subpats[0],behind_refs(whole));
+    if (p->kind==PAT_AT && sole(l->s,whole)) return true;
     if (p->kind==PAT_IDENT && !p->sub_count) return !names_variant(l,whole && whole->kind==TY_NAMED?whole->name:NULL,p->name) && sole(l->s,whole);
     for (int i=0;i<p->sub_count;i++) if (binds_out(l,p->subpats[i],whole?matched_type(l,whole,p,i):NULL)) return true;
     return false;
@@ -789,7 +825,8 @@ static bool case_owes(Lower *l,TypeExpr *t,const char *n) {
     return true;
 }
 static bool whole_pattern(const Pattern *p) {
-    if (!p || (p->kind!=PAT_WILDCARD && p->kind!=PAT_IDENT && p->kind!=PAT_TUPLE)) return false;
+    if (!p || (p->kind!=PAT_WILDCARD && p->kind!=PAT_IDENT && p->kind!=PAT_TUPLE && p->kind!=PAT_STRUCT && p->kind!=PAT_AT)) return false;
+    if (p->kind==PAT_IDENT && p->name && *p->name>='A' && *p->name<='Z') return false;  /* `Some(None)` */
     for (int i=0;i<p->sub_count;i++) if (!whole_pattern(p->subpats[i])) return false;
     return true;
 }
@@ -819,52 +856,166 @@ static bool owing_taken(Lower *l,TypeExpr *t,Expr *m,int arm) {
     }
     return true;
 }
+/* Whether a pattern gives a name to something linear: then what it matches is taken apart. */
+static bool names_linear(Lower *l,Pattern *p,TypeExpr *t) {
+    if (!p || !linear(l->s,t) || p->kind==PAT_WILDCARD || p->kind==PAT_REST || p->kind==PAT_OR) return false;
+    if (p->kind==PAT_AT) return true;
+    if (p->kind==PAT_IDENT && !p->sub_count) return !names_variant(l,t->kind==TY_NAMED?t->name:NULL,p->name);
+    for (int i=0;i<p->sub_count;i++) if (names_linear(l,p->subpats[i],matched_type(l,t,p,i))) return true;
+    return false;
+}
+/* Whether something linear in a value of this type would be lost if this pattern took the value apart: a `_`, a `..`, a list. */
+static bool loses(Lower *l,Pattern *p,TypeExpr *t) {
+    if (!p) return true;
+    if (!linear(l->s,t)) return false;
+    if (p->kind==PAT_WILDCARD || p->kind==PAT_REST) return true;
+    if (p->kind==PAT_AT) return false;
+    if (p->kind==PAT_SLICE) return p->sub_count>0;
+    if (p->kind==PAT_OR) { for (int i=0;i<p->sub_count;i++) if (loses(l,p->subpats[i],t)) return true; return false; }
+    const char *n=p->variant?p->variant:p->name;
+    for (const char *c=n;c && *c;c++) if (*c==':') n=c+1;
+    if (!p->sub_count && p->kind!=PAT_STRUCT && p->kind!=PAT_TUPLE) return names_variant(l,t->kind==TY_NAMED?t->name:NULL,n)?case_owes(l,t,n):p->kind!=PAT_IDENT;
+    if (t->kind==TY_NAMED) NAMED(i,l->s->types,t->name) {
+        Item *st=struct_at(l->s,i),*en=enum_at(l->s,i); StructField *fields=st?st->fields:NULL; int count=st?st->field_count:0;
+        for (int k=0;en && k<en->variant_count;k++) if (eq(en->variants[k].name,n)) { fields=en->variants[k].struct_fields; count=en->variants[k].struct_field_count; }
+        for (int k=0;k<count;k++) {  /* a linear struct is taken apart by naming all of it */
+            int at=0; while (at<p->sub_count && !(p->field_names && eq(p->field_names[at],fields[k].name))) at++;
+            if (at==p->sub_count?(st && st->is_linear) || linear(l->s,fields[k].type):st && st->is_linear && p->subpats[at]->kind==PAT_WILDCARD) return true;
+        }
+    }
+    for (int i=0;i<p->sub_count;i++) {
+        TypeExpr *part=matched_type(l,t,p,i);
+        if (part?loses(l,p->subpats[i],part):p->subpats[i]->kind==PAT_WILDCARD || p->subpats[i]->kind==PAT_REST) return true;
+    }
+    return false;
+}
 /* The value is used up: there is nothing left in it that is owed a use. */
 static void used_up(Lower *l,int value,Expr *e) {
     if (value>=0 && open_block(l) && l->f->locals[value].is_linear) emit(l,MIR_MOVE,-1,value,-1,e);
 }
-static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut) {
-    if (!p || !open_block(l)) return;
-    if (value>=0 && p->kind!=PAT_WILDCARD && !p->sub_count && l->f->locals[value].is_linear) {
-        const char *n=p->variant?p->variant:p->name;
-        TypeExpr *of=full_type(l,value);
-        if (of && names_variant(l,of->kind==TY_NAMED?of->name:NULL,n) && !case_owes(l,of,n)) { used_up(l,value,e); return; }
+/* Whether a pattern gives a name to what is not a `Copy` value in Rust, or may not be one: only then is what is matched used up.
+ * `match o { Some(n) => .. }` of an `Option<i64>` leaves `o` as it is. */
+static bool plain_copy(Lower *l,TypeExpr *t) {
+    static const char *const plain[]={"i8","i16","i32","i64","i128","isize","u8","u16","u32","u64","u128","usize","bool","f32","f64","char","()",NULL};
+    if (!t) return false;
+    if (t->kind==TY_NAMED) for (int i=0;plain[i];i++) if (eq(t->name,plain[i])) return true;
+    if (t->kind==TY_TUPLE || (t->kind==TY_NAMED && (eq(t->name,"Option") || eq(t->name,"Result")))) {
+        for (int i=0;i<t->arg_count;i++) if (!plain_copy(l,t->args[i])) return false;
+        return t->kind==TY_TUPLE || t->arg_count;
     }
-    if (p->kind==PAT_IDENT) {
+    return copied(l,t)==1;
+}
+static bool takes(Lower *l,Pattern *p,TypeExpr *whole) {
+    if (!p || p->kind==PAT_WILDCARD || p->kind==PAT_REST) return false;
+    if (p->kind==PAT_REF) return false;  /* `&p` only matches what can be copied out of a reference */
+    if (p->kind==PAT_AT || (p->kind==PAT_IDENT && !names_variant(l,whole && whole->kind==TY_NAMED?whole->name:NULL,p->name))) if (!plain_copy(l,whole)) return true;
+    for (int i=0;i<p->sub_count;i++) if (takes(l,p->subpats[i],p->kind==PAT_AT || p->kind==PAT_OR?whole:whole?matched_type(l,whole,p,i):NULL)) return true;
+    return false;
+}
+/* A `Json` can be changed through a `&`, unlike everything else. A name for part of one, or of what holds one, stays a copy. */
+static bool holds_json(Lower *l,TypeExpr *t,int depth) {
+    if (!t || depth>6) return true;
+    if (t->kind==TY_NAMED && eq(t->name,"Json")) return true;
+    if (t->kind==TY_INFER) return true;
+    for (int i=0;i<t->arg_count;i++) if (holds_json(l,t->args[i],depth+1)) return true;
+    if (t->inner && holds_json(l,t->inner,depth+1)) return true;
+    if (t->kind==TY_NAMED && !t->arg_count) NAMED(i,l->s->types,t->name) {
+        Item *s=struct_at(l->s,i),*en=enum_at(l->s,i);
+        for (int j=0;s && j<s->field_count;j++) if (holds_json(l,s->fields[j].type,depth+1)) return true;
+        for (int j=0;en && j<en->variant_count;j++) {
+            for (int k=0;k<en->variants[j].tuple_count;k++) if (holds_json(l,en->variants[j].tuple_types[k],depth+1)) return true;
+            for (int k=0;k<en->variants[j].struct_field_count;k++) if (holds_json(l,en->variants[j].struct_fields[k].type,depth+1)) return true;
+        }
+    }
+    return false;
+}
+/* Whether what is matched is a place behind a `&` that a variable leads to: the names are references into it, as in Rust. */
+static bool window_on(Lower *l,Expr *of,int value) {
+    if (!of || value<0 || l->f->ast_item->generic_count) return false;
+    if (l->f->locals[value].window) return true;
+    TypeExpr *t=full_type(l,value);
+    if (!t || t->kind!=TY_REF || t->is_mut || holds_json(l,t,0)) return false;
+    bool through;
+    if (of->kind==EXPR_UNARY && of->op==TOK_AMP) return place_root(l,operand(of),&through)>=0;
+    /* A parameter that is a `&` is a pointer. What a variable holds may be a copy that only reads like one. */
+    int id=local_named(l,of);
+    return id>=0 && l->f->locals[id].is_param;
+}
+/* Whether binding this pattern hands the value itself on to a name. */
+static bool names_whole(Lower *l,Pattern *p,int value) {
+    TypeExpr *t=full_type(l,value);
+    return p && (p->kind==PAT_AT || (p->kind==PAT_IDENT && !p->sub_count && !names_variant(l,t && t->kind==TY_NAMED?t->name:NULL,p->name)));
+}
+/* `keep`: what is matched stays where it is, as while a guard looks at the names, or in `matches!`. */
+static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,bool keep) {
+    if (!p || !open_block(l)) return;
+    TypeExpr *all=value>=0 && !l->f->ast_item->generic_count?full_type(l,value):NULL;
+    bool owed=value>=0 && l->f->locals[value].is_linear;
+    if (all && (p->kind==PAT_REF || (p->kind==PAT_SLICE && owed)) && names_linear(l,p->kind==PAT_REF?p->subpats[0]:p,behind_refs(all))) kept_linear(l->late,e);  /* it stays where it is */
+    if (owed && !keep && all && p->kind!=PAT_SLICE) {
+        if (loses(l,p,all)) { emit(l,MIR_DROP,-1,value,-1,e); return; }
+        if (p->kind==PAT_OR || (!p->sub_count && !names_linear(l,p,all))) { used_up(l,value,e); return; }  /* a case with nothing linear in it */
+    }
+    if (p->kind==PAT_OR || p->kind==PAT_REST) return;
+    if (p->kind==PAT_REF) bind_pattern(l,p->subpats[0],t,value,e,mut,keep);
+    else if (p->kind==PAT_AT) {
+        for (int i=0;owed && all && i<p->subpats[0]->sub_count;i++) if (names_linear(l,p->subpats[0],all) && p->subpats[0]->kind!=PAT_REST) {
+            if (!l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL4002",p->span,"`@` would name a linear value twice",p->name);
+            break;
+        }
+        bind_pattern(l,p->subpats[0],"_",value,e,mut,true);
+        if (!open_block(l)) return;
         int dst=local(l,p->name,t,p->span,mut||p->is_mut,false);
         transfer(l,dst,value,e);
+    } else if (p->kind==PAT_IDENT) {
+        int dst=local(l,p->name,t,p->span,mut||p->is_mut,false);
+        if (value>=0 && l->f->locals[value].window) {  /* a `&` in Rust: using it does not use it up */
+            l->f->locals[dst].window=true;
+            transfer(l,dst,value,e);
+            if (dst>=0 && sole(l->s,full_type(l,dst))!=1) l->f->locals[dst].is_copy=true;
+        } else transfer(l,dst,value,e);
     } else {
         for (int i=0;i<p->sub_count;i++) {
             int field=local(l,NULL,"_",p->subpats[i]->span,false,false);
             MirInst *project=emit(l,MIR_NOP,field,value,-1,e);
             project->str_val="project"; project->int_val=i;
             project->part=p->kind==PAT_TUPLE?numbered(l,i):p->field_names?p->field_names[i]:NULL;
+            if (p->kind==PAT_SLICE) project->part=NULL;
             TypeExpr *whole=full_type(l,value);
+            if (value>=0 && e->window && !(p->kind==PAT_SLICE && (p->subpats[i]->kind==PAT_REST || (p->subpats[i]->kind==PAT_AT && p->subpats[i]->subpats[0]->kind==PAT_REST)))) l->f->locals[field].window=true;
             if (binds_copies(l,e)) { project->bin_op=TOK_AMP; whole=behind_refs(whole); seen_through(l,field,whole?matched_type(l,whole,p,i):NULL,e); }
             else if (whole) typed(l,field,matched_type(l,whole,p,i));
             if (value>=0 && l->f->locals[value].is_linear && p->sub_count==1 && !binds_copies(l,e) && !(whole && matched_type(l,whole,p,i))) {
                 l->f->locals[field].is_linear=true;
                 l->f->locals[field].is_copy=false;
             }
-            bind_pattern(l,p->subpats[i],"_",field,e,mut);
+            bind_pattern(l,p->subpats[i],"_",field,e,mut,keep);
+            if (keep && !names_whole(l,p->subpats[i],field)) used_up(l,field,e);  /* only looked at: it is still in what is matched */
         }
-        if (value>=0 && !l->f->locals[value].is_copy && !frozen_root(l,e)) {
+        if (!keep && p->kind!=PAT_SLICE && value>=0 && !is_copied(l,value) && !frozen_root(l,e) && (l->f->locals[value].is_linear || takes(l,p,full_type(l,value)))) {
             if (p->sub_count) emit(l,MIR_MOVE,-1,value,-1,e);
             else emit(l,MIR_DROP,-1,value,-1,e);
         }
     }
 }
 static void discard(Lower *l,int v,Expr *e) {
-    if (v>=0 && open_block(l)) emit(l,l->f->locals[v].is_copy?MIR_NOP:MIR_DROP,-1,v,-1,e);
+    if (v>=0 && open_block(l)) emit(l,is_copied(l,v)?MIR_NOP:MIR_DROP,-1,v,-1,e);
 }
 static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
+    if (e->here) {
+        Here *up=l->here; Loop *loop=l->loop; if (e->closure_ret) want=e->closure_ret;
+        int dst=temp(l,e); Here h={dst,block(l),l->scope,want}; l->here=&h; l->loop=NULL;
+        e->here=false; int r=lower_block(l,e,want); e->here=true;
+        finish_here(l,r,e); l->here=up; l->loop=loop; l->b=h.end; return dst;
+    }
     Scope *outer=l->scope;
     for (int i=0;i<e->stmt_count && open_block(l);i++) {
         Stmt *st=e->stmts[i]; if (!st) continue;
         if (st->kind==STMT_LET) {
             int v=lower_value(l,st->let_init,st->let_type);
             char *t=st->let_type && st->let_type->kind!=TY_INFER ? typename_of(l,st->let_type) : ty(st->let_init);
-            bind_pattern(l,st->let_pat,t,v,st->let_init,st->let_mut);
+            if (st->let_init && st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && v>=0 && (l->f->locals[v].window || (binds_copies(l,st->let_init) && window_on(l,st->let_init,v)))) st->let_init->window=true;
+            bind_pattern(l,st->let_pat,t,v,st->let_init,st->let_mut,false);
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && st->let_type) {
                 int to=lookup(l,st->let_pat->name);
                 set_refs(l,to,st->let_type);
@@ -877,7 +1028,7 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
     if (r>=0 && open_block(l)) {
         int dst=temp(l,e); transfer(l,dst,r,e->tail_expr); r=dst;
     }
-    cleanup(l,outer,-1,e); l->scope=outer;
+    if (!e->loose) { cleanup(l,outer,-1,e); l->scope=outer; }
     return r;
 }
 static int lower_if(Lower *l,Expr *e,bool logical,TypeExpr *want) {
@@ -893,7 +1044,8 @@ static int lower_if(Lower *l,Expr *e,bool logical,TypeExpr *want) {
         if (logical && (e->op==TOK_ANDAND)==(k!=0)) emit(l,MIR_CONST_BOOL,dst,-1,-1,e)->int_val=k==0;
         else {
             if (logical) arm=e->rhs;
-            int v=lower_value(l,arm,logical?NULL:want);
+            Scope *outer=l->scope; int v=lower_value(l,arm,logical?NULL:want);
+            if (logical) { cleanup(l,outer,v,arm); l->scope=outer; }
             if (v<0 && open_block(l)) emit(l,MIR_NOP,dst,-1,-1,e);
             else transfer(l,dst,v,arm);
         }
@@ -901,14 +1053,47 @@ static int lower_if(Lower *l,Expr *e,bool logical,TypeExpr *want) {
     }
     l->b=end; return dst;
 }
+/* An arm of a match on a value that is owed a use. A guard, `matches!` and a pattern that leaves something linear unnamed only look at
+ * it; every other pattern takes it, once the guard has said yes, and its names owe what was in it. */
+static void linear_arm(Lower *l,Expr *e,int i,int v,Expr *scrut,TypeExpr *want,int dst,int no,int end,Scope *outer) {
+    MatchArm *arm=&e->arms[i]; Pattern *p=arm->pat; TypeExpr *of=full_type(l,v); int root;
+    bool names=names_linear(l,p,of),held=way_out(l,scrut,&root)==HELD_FAST;
+    bool lost=p->kind==PAT_WILDCARD?!owing_taken(l,of,e,i):loses(l,p,of);
+    bool leaves=e->peeks || p->kind==PAT_SLICE || (!names && (held || (lost && !takes(l,p,of))));
+    if (p->kind==PAT_SLICE && names) { kept_linear(l->late,scrut); too_late(l->d,l->late); }
+    if (!arm->guard && !leaves) {
+        int value=take(l,v,scrut,TO_A_PATTERN);
+        if (p->kind==PAT_WILDCARD) used_up(l,value,scrut); else bind_pattern(l,p,"_",value,scrut,false,false);
+    } else if (p->kind!=PAT_WILDCARD) {
+        int look=local(l,NULL,"_",p->span,false,false); emit(l,MIR_NOP,look,v,-1,scrut)->str_val="project";
+        typed(l,look,of); bind_pattern(l,p,"_",look,scrut,false,true);
+        if (!names_whole(l,p,look)) used_up(l,look,scrut);
+    }
+    Scope *bound=l->scope;
+    if (arm->guard) {
+        int guard=lower(l,arm->guard),body=block(l),not=block(l);
+        branch(l,guard,arm->guard,body,not); l->b=not;
+        for (Scope *sc=bound;sc && sc!=outer;sc=sc->prev) used_up(l,sc->id,arm->guard);  /* they were only looked at */
+        jump(l,no); l->b=body;
+    }
+    if (leaves) { for (Scope *sc=bound;sc && sc!=outer;sc=sc->prev) used_up(l,sc->id,scrut); }
+    else if (arm->guard && open_block(l)) {
+        int value=take(l,v,scrut,TO_A_PATTERN);
+        if (lost) emit(l,MIR_DROP,-1,value,-1,scrut); else used_up(l,value,scrut);
+    }
+    int result=lower_value(l,arm->body,want);
+    if (result<0 && open_block(l)) emit(l,MIR_NOP,dst,-1,-1,e); else transfer(l,dst,result,arm->body);
+    cleanup(l,outer,-1,arm->body); l->scope=outer; jump(l,end);
+}
 static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
     Expr *scrut=e->cond?e->cond:e->lhs;
     scrut=lend(l,scrut);
     int v=lower(l,scrut);
+    if (e->as_result && v>=0) { TypeExpr *t=behind_refs(full_type(l,v)); if (t && eq(t->name,"Result")) e->arms=e->as_result; }
     int dst=temp(l,e), end=block(l);
     if (want && want->kind==TY_REF && complete(want)) typed(l,dst,want);
     bool names=false;
-    for (int i=0;i<e->arm_count;i++) names|=e->arms[i].pat && (e->arms[i].pat->sub_count || e->arms[i].pat->kind==PAT_IDENT);
+    for (int i=0;i<e->arm_count;i++) names|=e->arms[i].pat && e->arms[i].pat->kind!=PAT_OR && (e->arms[i].pat->sub_count || e->arms[i].pat->kind==PAT_IDENT);
     if (names && v>=0 && open_block(l) && !l->f->ast_item->generic_count && !never(l,v) && clack_reach(scrut)==REACH_UNKNOWN) refuse(l,scrut,false);
     for (int i=0;i<e->arm_count && open_block(l);i++) {
         MatchArm *arm=&e->arms[i]; Pattern *p=arm->pat;
@@ -926,21 +1111,26 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
         if ((p && p->kind==PAT_WILDCARD) || binding || (!arm->guard && i+1==e->arm_count)) jump(l,yes);
         else branch(l,c,NULL,yes,no);
         l->b=yes; Scope *outer=l->scope;
+        if (!i) e->window=open_block(l) && v>=0 && (l->f->locals[v].window || (binds_copies(l,scrut) && window_on(l,scrut,v)));
+        scrut->window=e->window;
         if (p && binding && p->kind==PAT_IDENT && binds_copies(l,scrut) && open_block(l)) {  /* a name for all of it is one for a copy, too */
             int whole=local(l,NULL,"_",p->span,false,false);
             MirInst *project=emit(l,MIR_NOP,whole,v,-1,scrut); project->str_val="project"; project->bin_op=TOK_AMP;
+            if (e->window) l->f->locals[whole].window=true;
             seen_through(l,whole,behind_refs(full_type(l,v)),scrut);
-            bind_pattern(l,p,"_",whole,scrut,false);
-        } else if (p && (binding || p->sub_count))
-            bind_pattern(l,p,ty(scrut),!binds_copies(l,scrut) && binds_out(l,p,full_type(l,v))?take(l,v,scrut,TO_A_PATTERN):v,scrut,false);
-        else if (p && v>=0 && !arm->guard && open_block(l) && l->f->locals[v].is_linear && !binds_copies(l,scrut)) {
-            TypeExpr *of=full_type(l,v);
-            const char *n=p->variant?p->variant:p->name;
-            if (p->kind==PAT_WILDCARD?owing_taken(l,of,e,i):!case_owes(l,of,n)) used_up(l,v,e);
-        }
+            bind_pattern(l,p,"_",whole,scrut,false,false);
+        } else if (p && open_block(l) && v>=0 && !binds_copies(l,scrut) && !l->f->ast_item->generic_count && linear(l->s,full_type(l,v))) {
+            linear_arm(l,e,i,v,scrut,want,dst,no,end,outer);
+            l->b=no; continue;
+        } else if (p && p->kind!=PAT_OR && (binding || p->sub_count))
+            /* A guard only looks: what the pattern takes is taken once it has said yes. */
+            bind_pattern(l,p,ty(scrut),!e->peeks && !binds_copies(l,scrut) && binds_out(l,p,full_type(l,v))?take(l,v,scrut,TO_A_PATTERN):v,scrut,false,arm->guard || e->peeks);
         if (arm->guard) {
             int guard=lower(l,arm->guard), body=block(l);
             branch(l,guard,arm->guard,body,no); l->b=body;
+            if (!e->peeks && p && p->kind!=PAT_SLICE && p->kind!=PAT_OR && p->sub_count && v>=0 && open_block(l) && !l->f->locals[v].is_copy && !frozen_root(l,scrut) &&
+                (l->f->locals[v].is_linear || takes(l,p,full_type(l,v))))
+                emit(l,MIR_MOVE,-1,v,-1,scrut);
         }
         int result=lower_value(l,arm->body,want);
         if (result<0 && open_block(l)) emit(l,MIR_NOP,dst,-1,-1,e);
@@ -971,11 +1161,18 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
          * loop converges in a single pass with zero path-explosion, then refine lo <= var < hi. */
         emit(l, MIR_NOP, var, lo, hi, e)->str_val = "range_elem";
     } else {
+        if (e->kind==EXPR_FOR) {  /* an Option in a variable whose type is known only by now */
+            Expr *on=e->for_iter; bool lent=false,mut=false;
+            if (on->kind==EXPR_METHOD_CALL && !on->arg_count && (eq(name(on),"iter") || eq(name(on),"iter_mut") || eq(name(on),"into_iter"))) { lent=!eq(name(on),"into_iter"); mut=eq(name(on),"iter_mut"); on=on->callee?on->callee:on->lhs; }
+            else while (on->kind==EXPR_BLOCK && !on->stmt_count && on->tail_expr) on=on->tail_expr;
+            TypeExpr *t=place_type(l,on),*of=behind_refs(t);
+            if (of && of->kind==TY_NAMED && (eq(of->name,"Option") || eq(of->name,"Result"))) clack_over_option(l->a,e->for_iter,on,eq(of->name,"Result"),lent && t->kind!=TY_REF,mut,1000000+l->f->local_count);
+        }
         Expr *iter=lend(l,e->for_iter);
         it=lower(l,iter);
         if (e->kind==EXPR_FOR && it>=0 && open_block(l) && !l->f->ast_item->generic_count) {
             Reach on=clack_reach(e->for_iter);
-            if (on==REACH_UNKNOWN) refuse(l,e->for_iter,false);
+            if (on==REACH_UNKNOWN && !e->by_ref) refuse(l,e->for_iter,false);
             else if (on==REACH_SHARED && !shared_first(e->for_iter)) refuse(l,e->for_iter,true);  /* the elements would be lent with `&mut` */
         }
         /* With a `&mut` in each element the loop hands those out, so it takes the list. Any other list stays lent while the loop runs
@@ -996,13 +1193,13 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
             ref->kind=EXPR_UNARY; ref->op=TOK_AMP; ref->span=e->for_iter->span; ref->rhs=over; ref->resolved_type="&_";
             held=local(l,NULL,"&_",e->for_iter->span,false,false);
             MirInst *b=emit(l,MIR_BORROW_SHARED,held,root,-1,ref);
-            b->bin_op=through || (projected && is_ref(l,root))?TOK_STAR:TOK_AMP; b->part=first_field(over);
+            b->bin_op=through || (projected && is_ref(l,root))?TOK_STAR:TOK_AMP; b->part=field_path(l,over);
         }
     }
     int head=block(l),body=block(l),exit=block(l);
-    int value=e->break_count?temp(l,e):-1;
-    if (value>=0 && want && want->kind==TY_REF && complete(want)) typed(l,value,want);
-    Loop loop={head,exit,save,l->loop,owed,value,want}; l->loop=&loop;
+    int dst=e->exit_count?temp(l,e):-1;
+    if (dst>=0 && want && want->kind==TY_REF && complete(want)) typed(l,dst,want);
+    Loop loop={head,exit,save,l->loop,e,dst,want,owed}; l->loop=&loop;
     jump(l,head); l->b=head;
     emit(l,MIR_NOP,-1,held,-1,e)->str_val="loop_head";
     if (e->invariant_expr) emit(l,MIR_INVARIANT,-1,-1,-1,e->invariant_expr);
@@ -1027,7 +1224,7 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
         int more=local(l,NULL,"bool",e->span,false,false);
         emit(l,MIR_NOP,more,it,-1,e)->str_val="has_next";
         branch(l,more,NULL,body,exit);
-    } else if (e->cond) { int c=lower(l,e->cond); branch(l,c,e->cond,body,exit); }
+    } else if (e->cond) { Scope *outer=l->scope; int c=lower(l,e->cond); cleanup(l,outer,c,e->cond); l->scope=outer; branch(l,c,e->cond,body,exit); }
     else jump(l,body);
     l->b=body;
     if (!range_for && e->for_var) {
@@ -1038,9 +1235,17 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
             TypeExpr *both=new_type(l,TY_TUPLE,NULL,NULL);
             both->args=arena_alloc(l->a,2*sizeof(*both->args)); both->arg_count=2;
             both->args[0]=new_type(l,TY_NAMED,"String",NULL); both->args[1]=map->args[1];
+            if (e->by_ref && all->kind==TY_REF) for (int i=0;i<2;i++) both->args[i]=new_type(l,TY_REF,NULL,both->args[i]);  /* references to them */
             typed(l,fv,both);
         }
-        else if (binds_copies(l,e->for_iter)) { next->bin_op=TOK_AMP; all=behind_refs(all); seen_through(l,fv,all?element_type(l,all):NULL,e->for_iter); }
+        else if (e->by_ref && all && all->kind==TY_REF && !all->is_mut) typed(l,fv,new_type(l,TY_REF,NULL,or_unsaid(l,element_type(l,all))));
+        else if (binds_copies(l,e->for_iter)) {
+            TypeExpr *list=behind_refs(all);
+            e->window=list && (list->kind==TY_ARRAY || list->kind==TY_SLICE || (list->kind==TY_NAMED && eq(list->name,"Vec"))) && window_on(l,e->for_iter,it) && !holds_json(l,list,0);
+            next->bin_op=TOK_AMP; all=list;
+            seen_through(l,fv,all?element_type(l,all):NULL,e->for_iter);
+            if (e->window && fv>=0) { l->f->locals[fv].window=true; if (sole(l->s,full_type(l,fv))!=1) l->f->locals[fv].is_copy=true; }
+        }
         else if (all) typed(l,fv,part_of(l,all,element_type(l,all)));
     }
     Expr *b=e->then_branch?e->then_branch:e->tail_expr;
@@ -1049,7 +1254,7 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
     l->loop=loop.outer; l->b=exit;
     cleanup(l,save,-1,e);
     l->scope=save;
-    return value;
+    return dst;
 }
 static int root_place(Lower *l,Expr *e) {
     while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX)) e=e->lhs?e->lhs:e->callee;
@@ -1075,9 +1280,31 @@ static char *first_field(Expr *e) {
     }
     return part;
 }
+/* The fields on the way from a variable to a place, `a.x` for `p.a.x`, as long as each step stays inside the same value: a
+ * reference or an element on the way ends the path, and so does a type that is not known. Borrows of two paths are apart when
+ * neither begins with the other. */
+static char *field_path(Lower *l,Expr *e) {
+    Expr *way[16]; int n=0;
+    for (Expr *at=e;at && (at->kind==EXPR_FIELD || at->kind==EXPR_INDEX || dereference(at));at=dereference(at)?operand(at):at->lhs?at->lhs:at->callee) {
+        if (n==16) return first_field(e);
+        way[n++]=at;
+    }
+    char *path=first_field(e); int i=n;
+    while (i-->0 && dereference(way[i])) {}
+    if (!path || i<0 || way[i]->kind!=EXPR_FIELD) return path;
+    for (;i>0 && way[i-1]->kind==EXPR_FIELD;i--) {
+        TypeExpr *t=place_type(l,way[i]);
+        bool whole=false;
+        if (t && t->kind==TY_NAMED && !t->arg_count) NAMED(j,l->s->types,t->name) if (struct_at(l->s,j)) whole=true;
+        if (!whole) break;
+        size_t size=strlen(path)+strlen(name(way[i-1]))+2; char *longer=arena_alloc(l->a,size);
+        snprintf(longer,size,"%s.%s",path,name(way[i-1])); path=longer;
+    }
+    return path;
+}
 static char *numbered(Lower *l,int i) { char *n=arena_alloc(l->a,12); snprintf(n,12,"%d",i); return n; }
 bool clack_mutates_receiver(const char *n) {
-    static const char *const methods[]={"push","push_str","pop","insert","set","remove","clear","append",
+    static const char *const methods[]={"push","push_str","write_fmt","pop","insert","set","remove","clear","append",
         "extend","sort","sort_unstable","swap_remove","reverse","truncate","resize","reserve","swap","get_mut","iter_mut","as_mut_slice",NULL};
     for (int i=0;methods[i];i++) if (eq(n,methods[i])) return true;
     return false;
@@ -1334,6 +1561,16 @@ static bool may_act(Expr *e) {
 static void thrown_away(Lower *l,Expr *e) {
     if (!l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL4001",e->span,"this would throw away linear values","Take them out one by one and use each.");
 }
+/* The library's methods that neither lose nor double what is linear in what they are called on. Any other is refused. */
+static bool keeps_linear(const char *n,const TypeExpr *on) {
+    static const char *const all[]={"len","is_empty","get","get_mut","first","last","iter","iter_mut","into_iter","as_slice","as_mut_slice","as_ref","as_mut",
+        "push","pop","insert","remove","swap_remove","swap","reverse","append","extend","reserve","capacity","unwrap","expect","unwrap_err","ok","err",
+        "is_some","is_none","is_ok","is_err","contains_key","keys","clone","slice",NULL};  /* the last two are answered elsewhere */
+    if (on->kind==TY_NAMED && eq(on->name,"Map") && (eq(n,"insert") || eq(n,"remove"))) return false;  /* what was there before is lost */
+    if (on->kind==TY_NAMED && eq(on->name,"Option") && eq(n,"insert")) return false;
+    for (int i=0;all[i];i++) if (eq(n,all[i])) return true;
+    return false;
+}
 static int hold_list(Lower *l,Expr *e,Expr *target) {
     bool acts=false,through; for (int i=0;i<e->arg_count;i++) acts|=may_act(e->args[i]);
     if (!acts || l->f->ast_item->generic_count || place_root(l,target,&through)<0) return -1;
@@ -1471,7 +1708,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         int root=place_root(l,target,&through);
         bool named=root>=0;
         if (!named) root=value_base(l,args[0]);
-        if (root>=0 && root!=args[0]) { MirInst *owner=emit(l,MIR_NOP,-1,root,-1,e); owner->bin_op=write_receiver?TOK_MUT:TOK_AMP; owner->str_val="owner"; owner->part=named?first_field(target):NULL; owner->int_val=through || is_ref(l,root) || behind_field(l,target)>0; }
+        if (root>=0 && root!=args[0]) { MirInst *owner=emit(l,MIR_NOP,-1,root,-1,e); owner->bin_op=write_receiver?TOK_MUT:TOK_AMP; owner->str_val="owner"; owner->part=named?field_path(l,target):NULL; owner->int_val=through || is_ref(l,root) || behind_field(l,target)>0; }
     }
     bool ffi=false;
     if (!method && !path && !known) ffi=clack_named(&l->s->externs,n)>=0;
@@ -1487,8 +1724,10 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     }
     if (method && library && !l->f->ast_item->generic_count) {
         TypeExpr *on=behind_refs(full_type(l,args[0]));
-        if (linear(l->s,on) && (eq(n,"clear") || eq(n,"truncate") || (eq(n,"insert") && on->kind==TY_NAMED && eq(on->name,"Map")))) thrown_away(l,e);
+        if (linear(l->s,on) && !keeps_linear(n,on)) thrown_away(l,e);
     }
+    if (!l->f->ast_item->generic_count && !borrow && (method?library && !eq(n,"push") && !eq(n,"insert") && !eq(n,"append") && !eq(n,"extend"):e->kind==EXPR_CALL && path && !known && !constructor(l,e,n) && !type_fn(l,target,n,&(const char *){NULL})))
+        for (int i=method;i<count;i++) if (args[i]>=0 && linear(l->s,full_type(l,args[i]))) thrown_away(l,e);  /* the library knows nothing of it */
     if (method && write_receiver) {
         TypeExpr *whole=behind_refs(target?target->full:NULL);
         if (!(library && ((whole && eq(whole->name,"Json")) || !strcmp(said(l,target)+strspn(said(l,target),"&"),"Json")))) changes(l,target,true);
@@ -1532,6 +1771,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
             path=all;
         }
         const char *t=path?clack_library_type(path):NULL;
+        if (eq(n,"%partial_cmp")) typed(l,dst,container_of(l,"Option",new_type(l,TY_NAMED,"Ordering",NULL),NULL));
         TypeExpr *r=t?spelled(l,t):NULL,*other=new_type(l,TY_INFER,LIBRARY,NULL);
         /* Only a Json matters: it is changed through a `&` as well. Of the rest it is enough that there is no reference in it. */
         if (r && r->arg_count && eq(r->args[0]->name,"Json")) r=container_of(l,r->name,r->args[0],r->arg_count>1?other:NULL);
@@ -1676,17 +1916,22 @@ static int lower_any(Lower *l,Expr *e) {
     case EXPR_IF: return lower_if(l,e,false,want);
     case EXPR_MATCH: return lower_match(l,e,want);
     case EXPR_WHILE: case EXPR_LOOP: case EXPR_FOR: return lower_loop(l,e,want);
-    case EXPR_RETURN: x=lower_value(l,operand(e),l->f->ast_item->ret_type); finish(l,x,e); return -1;
+    case EXPR_RETURN:
+        if (l->here) { x=lower_value(l,operand(e),l->here->ret); finish_here(l,x,e); return -1; }
+        x=lower_value(l,operand(e),l->f->ast_item->ret_type); finish(l,x,e); return -1;
     case EXPR_CONTINUE: case EXPR_BREAK:
-        if (l->loop) {
-            if (e->kind==EXPR_BREAK && l->loop->owes) left_early(l,e);
+        {
+            Loop *to=l->loop;  /* the innermost that is no labelled block, or the one with this label */
+            while (to && (e->label?!eq(to->of->label,e->label):to->of->labelled_block)) to=to->outer;
+            if (!to) return -1;
+            for (Loop *in=l->loop;in;in=in->outer) { if (in->owes && (in!=to || e->kind==EXPR_BREAK)) left_early(l,e); if (in==to) break; }
             if (e->kind==EXPR_BREAK && operand(e)) {
-                int v=lower_value(l,operand(e),l->loop->want);
+                x=lower_value(l,operand(e),to->want);
                 if (!open_block(l)) return -1;
-                if (l->loop->value>=0) transfer(l,l->loop->value,v,operand(e));
+                if (x<0) emit(l,MIR_NOP,to->dst,-1,-1,e); else transfer(l,to->dst,x,operand(e));
             }
-            cleanup(l,l->loop->scope,-1,e);
-            jump(l,e->kind==EXPR_BREAK?l->loop->exit:l->loop->head);
+            cleanup(l,to->scope,-1,e);
+            jump(l,e->kind==EXPR_BREAK?to->exit:to->head);
         }
         return -1;
     case EXPR_ASSIGN: {
@@ -1699,7 +1944,7 @@ static int lower_any(Lower *l,Expr *e) {
         if (!open_block(l)) return -1;
         bool through;
         int root=place_root(l,e->lhs,&through);
-        char *part=root>=0?first_field(e->lhs):NULL;
+        char *part=root>=0?field_path(l,e->lhs):NULL;
         if (compound(e->op)!=TOK_EQ) emit(l,MIR_BINOP,x,x,y,e)->bin_op=compound(e->op);
         else {
             if (x>=0 && x!=y && !l->f->locals[x].is_copy) emit(l,MIR_DROP,-1,x,-1,e);
@@ -1755,12 +2000,13 @@ static int lower_any(Lower *l,Expr *e) {
             int ok=block(l),err=block(l);
             branch(l,-1,NULL,ok,err); l->b=err;
             /* What leaves the function is `None` or the error, never what the good value would have referred to. */
-            TypeExpr *all=behind_refs(full_type(l,x)),*back=l->f->ast_item->ret_type; Seen seen={.n=0},more={.n=0};
+            TypeExpr *all=behind_refs(full_type(l,x)),*back=l->here?l->here->ret:l->f->ast_item->ret_type; Seen seen={.n=0},more={.n=0};
             bool bare=x>=0 && !l->f->locals[x].is_linear && ((all && all->kind==TY_NAMED && (eq(all->name,"Option") ||
                 (eq(all->name,"Result") && all->arg_count>1 && !type_refs(l->s,all->args[1],&seen)))) || (back && !type_refs(l->s,back,&more)));
             int out=x;
             if (bare) { out=local(l,NULL,"_",e->span,false,false); emit(l,MIR_NOP,out,-1,-1,e); }
-            finish(l,out,e); l->b=ok;
+            if (l->here) finish_here(l,out,e); else finish(l,out,e);
+            l->b=ok;
         }
         if (e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref) changes(l,operand(e),false);
         MirOp op=e->op==TOK_AMP?(e->is_mut_ref?MIR_BORROW_MUT:MIR_BORROW_SHARED):MIR_UNOP;
@@ -1779,7 +2025,7 @@ static int lower_any(Lower *l,Expr *e) {
             bool through;
             int root=place_root(l,place,&through);
             if (root>=0) {
-                x=root; part=first_field(place);
+                x=root; part=field_path(l,place);
                 bool projected=place->kind!=EXPR_IDENT && place->kind!=EXPR_PATH;
                 if (through || (projected && (is_ref(l,root) || behind_field(l,place)>0))) kind=TOK_STAR;
             }
@@ -1799,6 +2045,14 @@ static int lower_any(Lower *l,Expr *e) {
         }
         MirInst *un=emit(l,op,dst,x,-1,e); un->bin_op=kind; un->str_val=name(e); un->part=part;
         if (e->kind==EXPR_TRY && x>=0 && l->f->locals[x].is_linear) used_up(l,x,e);
+        if (e->kind==EXPR_FIELD && open_block(l)) {  /* `p.a.x` is read through `p.a`: of `p` only `a.x` is used */
+            char *path=field_path(l,e); Expr *first=e; int root; bool through;
+            while (first->lhs && first->lhs->kind==EXPR_FIELD) first=first->lhs;
+            if (first!=e && path && strchr(path,'.') && (root=place_root(l,first,&through))>=0) {
+                MirBlock *at=&l->f->blocks[l->b];
+                for (int i=at->inst_count-1;i>=0;i--) if (at->insts[i].expr_ref==first && at->insts[i].src1==root) { at->insts[i].part=path; break; }
+            }
+        }
         /* What a new reference to x refers to holds references if x does, and always when x is one. */
         if (dst>=0 && x>=0 && (op==MIR_BORROW_MUT || op==MIR_BORROW_SHARED) && operand(e) && (operand(e)->kind==EXPR_IDENT || operand(e)->kind==EXPR_PATH))
             l->f->locals[dst].refs=is_ref(l,x)?1:l->f->locals[x].refs;
@@ -1808,6 +2062,18 @@ static int lower_any(Lower *l,Expr *e) {
     case EXPR_UNSAFE: l->f->unsafe_count++; emit(l,MIR_UNSAFE_MARK,-1,-1,-1,e);
         if (e->stmt_count || e->tail_expr) return lower_block(l,e,want);
         return lower_value(l,e->then_branch?e->then_branch:operand(e),want);
+    case EXPR_SORT: {  /* two elements at a time are looked at, as often as it takes, while the list is lent */
+        x=lower(l,e->lhs); if (!open_block(l)) return -1;
+        Scope *save=l->scope; int head=block(l),body=block(l),exit=block(l); Here *here=l->here;
+        jump(l,head); l->b=head; emit(l,MIR_NOP,-1,x,-1,e)->str_val="loop_head";
+        int more=local(l,NULL,"bool",e->span,false,false); emit(l,MIR_NOP,more,x,-1,e)->str_val="has_next";
+        branch(l,more,NULL,body,exit); l->b=body;
+        for (int i=0;i<2;i++) {
+            int one=local(l,e->arms[i].pat->name,"_",e->span,false,false); emit(l,MIR_NOP,one,x,-1,e)->str_val="next";
+            typed(l,one,new_type(l,TY_REF,NULL,or_unsaid(l,element_type(l,full_type(l,x)))));
+        }
+        lower(l,e->rhs); jump(l,head); l->here=here; l->b=exit; l->scope=save; return -1;
+    }
     case EXPR_CLOSURE:
         dst=temp(l,e); emit(l,MIR_NOP,dst,-1,-1,e)->str_val="closure"; return dst;
     case EXPR_ARRAY_LIT: case EXPR_ARRAY_REPEAT: case EXPR_TUPLE: case EXPR_STRUCT_LIT: {
@@ -2080,14 +2346,26 @@ static int part_number(Borrow *bc,const char *n) {
     bc->parts=expand(bc->l->a,bc->parts,bc->part_count,&bc->part_cap,sizeof(*bc->parts));
     bc->parts[bc->part_count++]=n; return bc->part_count;
 }
-static bool overlap(int part,int other) { return !part || !other || part==other; }
+static bool overlap(Borrow *bc,int part,int other) {
+    if (!part || !other || part==other) return true;
+    const char *a=bc->parts[part-1],*b=bc->parts[other-1];
+    while (*a && *a==*b) a++,b++;
+    return (!*a && *b=='.') || (!*b && *a=='.');  /* one is a part of the other */
+}
+/* The field of the variable itself that a path starts with: what is taken out is noted for those. */
+static int head(Borrow *bc,int part) {
+    const char *dot=part?strchr(bc->parts[part-1],'.'):NULL;
+    if (!dot) return part;
+    size_t n=(size_t)(dot-bc->parts[part-1]); char *first=arena_alloc(bc->l->a,n+1); memcpy(first,bc->parts[part-1],n); first[n]=0;
+    return part_number(bc,first);
+}
 /* The loans of one field of something that holds these, or of a reference to that field when `lent` and what holds them is one itself. */
 static int in_field(Borrow *bc,int set,int part,bool lent) {
     if (!part) return inexact(bc,set);
     int kept=0;
     for (int j=set;j;j=bc->nodes[j].next) {
         LoanNode v=bc->nodes[j];
-        if (!overlap(v.at,part)) continue;
+        if (!overlap(bc,v.at,part)) continue;
         if (v.exact && !v.part && (v.origin>=bc->outside || (lent && !v.depth))) v.part=part;
         v.at=0; v.exact=false; kept=include(bc,kept,v);
     }
@@ -2121,7 +2399,7 @@ static Loan loan(Borrow *bc,Place *p,int id,int part) {
     EACH(i,bc->held,bc->words) if (p[i].status==INIT)
         for (int j=p[i].loans;j;j=bc->nodes[j].next) {
             LoanNode n=bc->nodes[j];
-            if (n.origin==id && n.kind>result && overlap(n.part,part)) result=n.kind;
+            if (n.origin==id && n.kind>result && overlap(bc,n.part,part)) result=n.kind;
         }
     return result;
 }
@@ -2145,7 +2423,7 @@ static void use(Borrow *bc,Place *p,int id,int part,bool consume,bool write,Span
     if (p[id].status!=INIT) {
         borrow_error(bc,id,sp,v->is_linear && moving && (p[id].status==MOVED || p[id].status==MIXED)?1:2); return;
     }
-    if (p[id].out && (!part || p[id].out&(1|out_bit(part)))) { borrow_error(bc,id,sp,p[id].out&1 || still_held(bc,p,id)?3:2); return; }
+    if (p[id].out && (!part || p[id].out&(1|out_bit(head(bc,part))))) { borrow_error(bc,id,sp,p[id].out&1 || still_held(bc,p,id)?3:2); return; }
     Loan active=loan(bc,p,id,part);
     if (active==BORROWED_MUT || (active && (moving || write))) borrow_error(bc,id,sp,3);
     if (moving) p[id]=(Place){.status=MOVED};
@@ -2158,7 +2436,11 @@ static int borrowed(Borrow *bc,Place *p,int x,int part,Expr *place,bool star,boo
     int held=mut?p[x].loans:for_reading(bc,p[x].loans);  /* a `&mut` in there only reads through a `&` */
     if (!star) {
         own.exact=place && (place->kind==EXPR_IDENT || place->kind==EXPR_PATH);  /* `&x`, and no place inside it */
-        TypeExpr *field=part && !is_ref(bc->l,x)?field_type(bc->l,full_type(bc->l,x),bc->parts[part-1]):NULL; Seen seen={.n=0};
+        TypeExpr *field=part && !is_ref(bc->l,x)?full_type(bc->l,x):NULL; Seen seen={.n=0};
+        for (const char *at=part?bc->parts[part-1]:NULL;field && at;at=strchr(at,'.')?strchr(at,'.')+1:NULL) {
+            size_t n=strcspn(at,"."); char *one=arena_alloc(bc->l->a,n+1); memcpy(one,at,n); one[n]=0;
+            field=field_type(bc->l,field,one);
+        }
         if (field && complete(field) && !type_refs(bc->l->s,field,&seen)) held=0;  /* no reference is in there */
         return include(bc,behind(bc,own.exact?held:in_field(bc,held,part,false)),own);
     }
@@ -2219,7 +2501,7 @@ static bool is_plain_ref(Lower *l,int id,TypeExpr *t) {
 typedef struct { int place,loans,held,index; bool receiver,written; } Given;  /* `held`: of the values inside it */
 /* `v.push(r)` and `store(&mut holder,r)`: whatever can be written to and has room for a reference may now hold r. */
 static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,int owner,int owner_loans) {
-    static const char *const stores[]={"push","push_str","insert","set","append","extend","resize",NULL};
+    static const char *const stores[]={"push","push_str","write_fmt","insert","set","append","extend","resize",NULL};
     Expr *e=call->expr_ref;
     Expr *target=e?e->callee?e->callee:e->lhs:NULL;
     bool library=library_method(bc->l,e,call->str_val);
@@ -2229,7 +2511,7 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
     /* Two arguments that both reach one place mutably, however each came by it. */
     for (int i=0;i<count;i++) for (int j=i+1;j<count;j++)
         for (int a=given[i].loans;a;a=bc->nodes[a].next) for (int b=given[j].loans;b;b=bc->nodes[b].next)
-            if (bc->nodes[a].kind==BORROWED_MUT && bc->nodes[b].kind==BORROWED_MUT && bc->nodes[a].origin==bc->nodes[b].origin && overlap(bc->nodes[a].part,bc->nodes[b].part) &&
+            if (bc->nodes[a].kind==BORROWED_MUT && bc->nodes[b].kind==BORROWED_MUT && bc->nodes[a].origin==bc->nodes[b].origin && overlap(bc,bc->nodes[a].part,bc->nodes[b].part) &&
                 !(bc->nodes[a].read_only && bc->nodes[b].read_only)) {
                 borrow_error(bc,bc->nodes[a].origin,call->span,3); return;
             }
@@ -2331,7 +2613,9 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         }
         if ((in->op==MIR_ASSIGN || in->op==MIR_MOVE) && x>=0) value=p[x];
         if (in->op==MIR_BORROW_MUT || in->op==MIR_BORROW_SHARED) {
-            value.loans=borrowed(bc,p,x,part,operand(in->expr_ref),in->bin_op==TOK_STAR,in->op==MIR_BORROW_MUT);
+            /* `&name` of a name that points into something borrows that, not the name */
+            if (in->op==MIR_BORROW_SHARED && x>=0 && f->locals[x].window && p[x].loans) value.loans=p[x].loans;
+            else value.loans=borrowed(bc,p,x,part,operand(in->expr_ref),in->bin_op==TOK_STAR,in->op==MIR_BORROW_MUT);
         }
         if (z<0 && x>=0 && eq(in->str_val,"owner")) {
             Expr *call=in->expr_ref;
@@ -2379,6 +2663,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         } else if (z>=0 && x>=0 && in->op==MIR_NOP && (eq(in->str_val,"project") || eq(in->str_val,"next"))) {
             /* A pattern or a loop may bind references into x itself, or copies of what is in there. */
             value.loans=is_ref(bc->l,x)?inexact(bc,in->bin_op==TOK_AMP?read_out(bc,p[x].loans):p[x].loans):in_field(bc,p[x].loans,part,false);
+            if (f->locals[z].window) value.loans=for_reading(bc,inexact(bc,p[x].loans));  /* it points into what x refers to */
             /* A `&mut` seen through a `&` is good only as long as that `&` is: nobody uses it meanwhile. */
             if (f->locals[z].lent) value.loans=for_reading(bc,inexact(bc,p[x].loans));
         } else if (z>=0 && x>=0 && (in->op==MIR_UNOP || in->op==MIR_INDEX) && text_refs(bc->l->s,f->locals[z].type_name,true)) {
@@ -2394,8 +2679,8 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         bool store=in->op==MIR_NOP && eq(in->str_val,"store") && x>=0 && y>=0;
         bool one=store || (z<0 && eq(in->str_val,"owner")) || in->op==MIR_UNOP || in->op==MIR_BORROW_MUT || in->op==MIR_BORROW_SHARED;
         /* Writing over a linear value, in a field, an element or behind a reference, would lose it. */
-        if (store && y>=0 && f->locals[y].is_linear && x>=0 && !(p[x].out&(part?out_bit(part):1))) borrow_error(bc,x,in->span,0);
-        if (store && in->only_named && x>=0 && part) p[x].out&=part<64?~out_bit(part):~(uint64_t)0;  /* it is full again */
+        if (store && (f->locals[y].is_linear || (!f->ast_item->generic_count && linear(bc->l->s,full_type(bc->l,y)))) && !(p[x].out&(part?out_bit(part):1))) borrow_error(bc,x,in->span,0);
+        if (store && in->only_named && x>=0 && part && head(bc,part)==part) p[x].out&=part<64?~out_bit(part):~(uint64_t)0;  /* it is full again */
         if (!(in->only_named && !store && x>=0 && p[x].status==INIT && !(p[x].out&1))) use(bc,p,x,one?part:0,in->op==MIR_MOVE,in->op==MIR_BORROW_MUT || in->bin_op==TOK_MUT,in->span);
         if (store && p[y].loans) {  /* through a reference, what it was borrowed from holds the new value too */
             if (in->int_val || maybe_ref(bc->l,x)) deposit(bc,p,x,p[y].loans,0);
@@ -2403,7 +2688,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         }
         use(bc,p,y,0,store,false,in->span);
         if (z>=0) {
-            if (value.loans && plain_value(bc->l,z)) value.loans=0;
+            if (value.loans && !f->locals[z].window && plain_value(bc->l,z)) value.loans=0;
             /* What has no `&mut` in it by its type only reads, whatever else was in the thing it comes from. */
             TypeExpr *t=value.loans?full_type(bc->l,z):NULL; Seen seen={.n=0,.mut=true};
             if (t && !type_refs(bc->l->s,t,&seen)) value.loans=mapped(bc,value.loans,SHARED_ONLY);

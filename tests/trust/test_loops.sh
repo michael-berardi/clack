@@ -17,6 +17,6 @@ refuse() {  # what, the code, a program
 refuse "a loop with break is no i64" CL3003 'fn f(c: bool) -> i64 { loop { if c { break; } } }'
 refuse "two kinds of value" CL3003 'fn f() -> i64 { loop { break 1; break "a"; } }'
 refuse "a value of another type" CL3003 'fn f() -> String { loop { break 1; } }'
-refuse "a value out of while" CL3003 'fn f() { while true { break 1; } }'
+refuse "a value out of while" CL3013 'fn f() { while true { break 1; } }'
 refuse "a linear value from a loop" CL4001 '#[linear] struct S { h: i64 } fn f() { let s = loop { break S { h: 1 }; }; }'
 [ "$bad" = 0 ] && echo "ok   refused"
