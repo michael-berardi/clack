@@ -19,3 +19,7 @@ let fd = unixsocket::connect("/tmp/app.sock", 1000);
 - No datagrams, passed descriptors, abstract names or Windows.
 - Descriptors are non-blocking: do not use them with the `read` and `write` of `std::net`.
 - No async: use a thread for each connection.
+
+## Licence
+
+Apache-2.0, as Clack itself.

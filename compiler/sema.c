@@ -1800,7 +1800,7 @@ static bool builtin_call(Sema *s,Expr *target,const char *name) {
         if (eq(name,b->name) && (eq(b->type,"fn") || unknown(b->type))) return true;
     static const char *const builtins[]={
         "drop","swap","replace","take","min","max","abs","sqrt","pow","exit","sleep",
-        "with_capacity","size_of","size_of__","size_of_val__","raw_slice__","raw_list__","one_slice__","to_change__","for_good__","zeroed__","load__","store__","align_of","black_box","print","println","eprint","eprintln","read_line",
+        "with_capacity","size_of","size_of__","size_of_val__","address__","raw_slice__","raw_list__","one_slice__","to_change__","for_good__","zeroed__","load__","store__","align_of","black_box","print","println","eprint","eprintln","read_line",
         "assert","assert_eq","assert_ne","unimplemented","unreachable","prove","Self",NULL
     };
     for (int i=0;builtins[i];i++) if (eq(name,builtins[i])) return true;
@@ -2204,7 +2204,11 @@ static char *block(Sema *s,Expr *e) {
             if (st->let_type && st->let_pat && st->let_pat->kind==PAT_IDENT && s->env!=before) s->env->full=st->let_type;
             if (st->let_init && st->let_pat && st->let_pat->kind==PAT_IDENT && s->env && s->env!=before && s->env->name==st->let_pat->name) s->env->found=st->let_init->known?st->let_init->known:declared_of(s,st->let_init,0);
             if (goes) { chain=true; turned|=goes==2; }  /* `let it = v.iter();`: gone through later */
-            if ((chain || turned) && s->env!=before) s->env->chain=turned?2:1;
+            if ((chain || turned) && s->env!=before) s->env->chain=turned?2:goes && st->let_init->kind==EXPR_METHOD_CALL && eq(st->let_init->method_name,"iter")?3:1;  /* 3: the list of `v.iter()` is v itself */
+            if (s->env!=before && st->let_init && st->let_pat && st->let_pat->kind==PAT_IDENT && strchr(st->let_pat->name,'\'')) {  /* what a held closure has of such a one */
+                Expr *of=st->let_init; if (of->kind==EXPR_UNARY && of->op==TOK_AMP) of=of->rhs?of->rhs:of->lhs;
+                Binding *b=of && of->kind==EXPR_IDENT && of->path_len<2?bound(s,ename(of)):NULL; if (b && b->chain) s->env->chain=b->chain;
+            }
             if (st->let_init && st->let_init->kind==EXPR_CLOSURE && s->env!=before) s->env->closure=st->let_init;
             if (!st->let_type && s->env!=save && s->env!=before && still_open(s,st->let_init,NULL,&any)) s->env->open=st;
         } else {

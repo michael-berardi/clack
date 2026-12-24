@@ -26,3 +26,7 @@ pty::write_str(&p, "exit\n").unwrap();
 - No Windows.
 - `fd` is non-blocking: use `read` and `write` of this package.
 - On macOS a program with unread output does not finish exiting: read until `Closed` before `wait`.
+
+## Licence
+
+Apache-2.0, as Clack itself.
