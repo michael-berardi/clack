@@ -879,6 +879,9 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
     if (!e || !got || !want) return;
     if (got->raw && got->points && (want->raw ? want->points != NULL : want->kind == TY_REF)) { T *a = resolve(got->points), *b = want->raw ? want->points : want->inner; if (is_open(a)) try_unify(g, a, b); return; }
     if (got->bytes && want->kind == TY_REF && !want->is_mut && element(resolve(want->inner))) { Expr *in = NEW(Expr); struct Site *s = e->site; *in = *e; in->known = got; *e = *unary(g, TOK_AMP, false, in); e->known = ref(g, got, false); e->site = s; in->site = s && in->kind != EXPR_IDENT ? s : NULL; if (in->site) e->site = NULL; return; }
+    if (is(want, "Vec") && got->kind == TY_REF && !got->is_mut && resolve(got->inner)->kind == TY_SLICE && is(resolve(element(resolve(got->inner))), "u8") && element(want) && !e->starred && !(g->fn && in_library(g, g->fn))) {  /* `as_bytes()` was a list of its own before it was Rust's, and still is one where a list is wanted */
+        T *of = resolve(element(want)); if (is(of, "u8") || is_open(of)) { meet(g, of, resolve(element(resolve(got->inner)))); Expr *in = NEW(Expr); struct Site *s = e->site; *in = *e; *e = *method_expr(g, in, "to_vec", NULL, e->span); in->site = s; infer(g, e, NULL); return; }
+    }
     if (e->starred) out_of_box(g, e);
     if (pointer(want) && is_open(got) && !got->name && (e->kind == EXPR_PATH || (e->kind == EXPR_IDENT && !local(g, name_of(e))))) {  /* `f64::sqrt`, or a tuple struct */
         as_pointed(g, e, want); if (e->kind == EXPR_CLOSURE) { coerce(g, e, infer(g, e, want), want); return; }

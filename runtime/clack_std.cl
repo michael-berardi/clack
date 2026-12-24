@@ -62,7 +62,6 @@ extern "C" {
     #[axiom] fn clack_std_fs_write_text(p: &str, s: &str) -> i64;
     #[axiom] fn clack_std_pure_until(from: &[u8], at: usize, to: usize, end: u8, out: &mut Vec<u8>) -> usize;
     #[axiom] fn clack_std_pure_append(out: &mut Vec<u8>, b: &[u8]);
-    #[axiom] fn clack_std_pure_place(at: *const u8) -> usize;
     #[axiom] fn clack_std_pure_see(b: &[u8], at: usize, to: usize) -> Vec<u8>;
     #[axiom] fn clack_std_pure_see_text(s: &str, at: usize) -> Vec<u8>;
     #[axiom] fn clack_std_buf_see(b: i64, out: &mut Vec<u8>) -> i64;
