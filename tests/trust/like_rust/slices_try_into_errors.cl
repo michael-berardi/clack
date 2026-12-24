@@ -1,0 +1,1 @@
+fn g(v: &[u8]) -> Result<u32, String> { let head: [u8; 4] = v[0..4].try_into().map_err(|_| "no".to_string())?; Ok(u32::from_be_bytes(head) + u32::from_be_bytes(v[4..8].try_into().map_err(|_| "no".to_string())?)) } fn main() { println!("{:?}", g(&[0, 0, 1, 0, 0, 0, 0, 7])); }

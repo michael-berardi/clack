@@ -1,0 +1,3 @@
+fn size(b: &mut [u8]) -> usize { b[0] = 7; b.len() }
+fn argv(n: usize) -> Option<i32> { let mut buffer = vec![0u8; n]; let size = size(&mut buffer); let buffer = buffer.get(..size)?; let argc = i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?); let mut rest = &buffer[4..]; rest = &rest[rest.iter().position(|&b| b == 0)?..]; Some(argc + rest.len() as i32) }
+fn main() { println!("{:?} {:?}", argv(9), argv(3)); let v = [1u8, 2, 3, 4, 5]; let a: [u8; 2] = v.get(1..3).unwrap().try_into().unwrap(); println!("{:?}", a); let r: Result<[u8; 4], _> = v.get(..2).unwrap().try_into(); println!("{}", r.is_err()); println!("{:?}", v.get(..8).and_then(|p| <[u8; 8]>::try_from(p).ok())); println!("{}", u16::from_le_bytes(v[1..3].try_into().unwrap())); }
