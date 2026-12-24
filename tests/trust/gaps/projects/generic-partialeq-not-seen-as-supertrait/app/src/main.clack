@@ -1,0 +1,4 @@
+struct D<T> { t: T, n: i64 }
+impl<T> PartialEq for D<T> { fn eq(&self, o: &D<T>) -> bool { self.n == o.n } }
+impl<T> PartialOrd for D<T> { fn partial_cmp(&self, o: &D<T>) -> Option<std::cmp::Ordering> { self.n.partial_cmp(&o.n) } }
+fn main() { println!("{}", D { t: 1, n: 1 } < D { t: 1, n: 2 }); }

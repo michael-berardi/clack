@@ -845,6 +845,13 @@ static T *param_type(G *g, Param *p, const Sub *s, T *self) {
     return p->self_ref && t && resolve(t)->kind != TY_REF ? ref(g, t, p->self_mut) : t;
 }
 static Item *fn_copy(G *g, Item *like, Sub *s, T *self, bool no_body, const char *trait, Span at);
+static void work(G *g, Item *fn, T *self);
+/* A plain function of the library is in the program once it is called. */
+static void library_own(G *g, Item *fn) {
+    if (fn->span.file_id != g->library_file || !fn->body) return;
+    for (int i = 0; i < g->fn_count; ++i) if (g->fns[i] == fn) return;
+    ADD(g->fns, g->fn_count, fn); work(g, fn, NULL);
+}
 static Expr *copy_expr(G *g, Expr *e, const Sub *s, bool free_);
 static T *settled(G *g, T *t);
 static bool hidden(T *t) { t = resolve(t); return t && t->kind == TY_IMPL; }
@@ -1687,6 +1694,7 @@ static T *call(G *g, Expr *e, T *want) {
         Item *fn = g->h->fn(g->h->sema, g->fn, f);
         if (fn && !fn->is_method) {
             Sub *own; T *ret = apply(g, e, fn, NULL, NULL, NULL, 0, want, source(fn), &own);
+            if (!fn->generic_count) library_own(g, fn);
             if (fn->generic_count) { struct Site *s = site(g, e); s->what = DO_CALL; s->fn = fn; s->sub = own; }
             return ret;
         }
@@ -2815,6 +2823,7 @@ static void finish_site(G *g, Expr *e, struct Site *s) {
     bool natural = false; Span at = e->span;
     switch (s->what) {
     case DO_CALL: {
+        if (!s->im && s->type && eq(source(s->fn), "fmt")) s->self = plain(s->self);  /* a reference shows as what it refers to */
         T *of = resolve(s->self);
         T *dyn = box_of(of) ? box_of(of) : of;
         if (dyn && dyn->kind == TY_DYN && !s->im && e->arg_count) {  /* `Display::fmt(&x, f)`, of a `dyn` or of a box with one */
@@ -3003,6 +3012,12 @@ static void dispatch(G *g) {
                 Expr *x = name_expr(g, "x__", at);
                 body = arm_body(g, f, NULL, name_expr(g, eq(source(f->like), "fmt") ? "derived_fmt__" : "derived_debug__", at)); body->kind = EXPR_CALL;
                 if (f->way > 1) x = unary(g, TOK_AMP, false, f->way == 2 ? unary(g, TOK_STAR, false, x) : x);
+                Expr **args = NULL; int n = 0; ADD(args, n, x); for (int k = 0; k < body->arg_count; ++k) ADD(args, n, body->args[k]);
+                body->args = args; body->arg_count = n;
+            }
+            else if (*v->name == 'V' && eq(source(f->like), "fmt")) {  /* more than one trait has a `fmt` */
+                Expr *x = name_expr(g, "x__", at); if (f->way == 2) x = unary(g, TOK_AMP, false, unary(g, TOK_STAR, false, x));
+                body = arm_body(g, f, NULL, path_expr(g, last(f->trait->name), "fmt", at)); body->kind = EXPR_CALL;
                 Expr **args = NULL; int n = 0; ADD(args, n, x); for (int k = 0; k < body->arg_count; ++k) ADD(args, n, body->args[k]);
                 body->args = args; body->arg_count = n;
             }
@@ -3374,6 +3389,15 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
             if (q == 0 && it->is_repr_c) error(g, it->span, "CL3003", "a type that has a `Drop` cannot be laid out for C", it->source_name);
         }
     }
+    if (d->error_count) return;
+    /* `{:?}` of a `dyn` that is part of something else, as in a list. */
+    for (Dyn *y = g->dyns; y; y = y->next) for (int k = 0; y->type->kind == TY_DYN && k < y->type->arg_count; ++k) {
+        Item *t = trait_named(g, y->type->args[k]->name), *of = trait_named(g, "Debug"); T *ref_ = t == of ? y->type->args[k] : NULL;
+        for (int q = 0; t && !ref_ && q < t->bound_count; ++q) if (trait_named(g, t->bounds[q].trait->name) == of) ref_ = t->bounds[q].trait;
+        if (ref_) for (int way = 0; way < 3; ++way) if (y->item[way]) y->item[way]->on_debug = dyn_fn(g, y->type, way, member(of, "debug__text", ITEM_FN), ref_);
+        if (ref_) break;
+    }
+    drain(g);
     if (d->error_count) return;
     dispatch(g); drain(g); answer(g);
     if (d->error_count) return;

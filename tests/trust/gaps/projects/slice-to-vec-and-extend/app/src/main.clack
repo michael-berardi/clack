@@ -1,0 +1,2 @@
+fn f(d: &[u8]) -> Vec<u8> { let mut v = d.to_vec(); v.extend_from_slice(d); v }
+fn main() { println!("{}", f(b"a").len()); }

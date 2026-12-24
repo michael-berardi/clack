@@ -1,0 +1,6 @@
+// One generic function called with a literal and with a &String: "type mismatch: expected &String, found &str" (CL3003).
+trait Text { fn text_of(value: Self) -> String; }
+impl Text for String { fn text_of(value: String) -> String { value } }
+impl Text for &str { fn text_of(value: &str) -> String { value.to_string() } }
+fn show<S: Text>(s: S) { println!("{}", S::text_of(s)); }
+fn main() { let owned = "a".to_string(); show(&owned); show("b"); show(owned); }

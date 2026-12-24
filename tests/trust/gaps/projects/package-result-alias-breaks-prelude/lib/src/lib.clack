@@ -1,0 +1,4 @@
+// `pub type Result<T>` in a package replaces the built-in Result everywhere: CL3003 in clack/traits.cl.
+pub enum Error { NoEntry }
+pub type Result<T> = std::result::Result<T, Error>;
+pub fn f() -> Result<i64> { Ok(1) }

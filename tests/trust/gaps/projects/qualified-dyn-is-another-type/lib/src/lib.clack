@@ -1,0 +1,4 @@
+pub trait T { pub fn n(&self) -> i64; }
+pub struct S;
+impl T for S { pub fn n(&self) -> i64 { 1 } }
+pub fn make() -> Box<dyn T + Send> { Box::new(S) }

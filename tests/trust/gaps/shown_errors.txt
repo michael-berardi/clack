@@ -1,0 +1,7 @@
+low -1 | Low(-1) | low -1
+invalid digit found in string | ParseIntError { kind: InvalidDigit } | invalid digit found in string
+plain "plain"
+text    ab <text    ab>
+low 1, text     q
+[low 2]
+low 9 Low(9)

@@ -88,7 +88,7 @@ CL4001 a match on a path that is left by return | fn f(c: bool) { match mk() { O
 CL4001 unwrap_or of a call | fn f() { close(mk().unwrap_or(one())); }
 CL4001 a list made longer with copies | fn f() { let mut v = list(); v.resize(3, one()); drop(v); }
 CL4001 an element set anew | fn f() { let mut v = list(); v.set(0, one()); drop(v); }
-CL4001 a copy of a list | fn f() { let v = list(); let u = v.to_vec(); drop(u); drop(v); }
+CL4002 a copy of a list | fn f() { let v = list(); let u = v.to_vec(); drop(u); drop(v); }
 CL4001 a key of a map set twice | fn f() { let mut m: Map<String, S> = Map::new(); m.set("a", one()); m.set("a", one()); drop(m); }
 CL4001 a key of a map removed | fn f() { let mut m: Map<String, S> = Map::new(); m.remove("a"); drop(m); }
 CL4001 an option filled again | fn f() { let mut o = Some(one()); o.insert(one()); drop(o); }

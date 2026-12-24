@@ -1,0 +1,3 @@
+use lib::Local;
+fn f(l: &Local) -> i64 { l.n() }
+fn main() { println!("{}", f(&Local {}) + Local::m()); }
