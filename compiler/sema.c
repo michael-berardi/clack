@@ -2111,8 +2111,7 @@ static char *self_type(Sema *s,Item *f) {
 static bool hold_closure(Sema *s,Expr *e,int i) {
     Stmt *st=e->stmts[i],**lets=NULL; int n=0; ClosureEnv env=closure_env(s);
     if (st->let_init->checked || !st->let_pat || st->let_pat->kind!=PAT_IDENT) return false;
-    Expr rest={.kind=EXPR_BLOCK,.stmts=e->stmts+i+1,.stmt_count=e->stmt_count-i-1,.tail_expr=e->tail_expr};
-    st->let_init=clack_hold(&env,st->let_init,st->let_mut || !clack_calls_name(&env,&rest,st->let_pat->name),&lets,&n); st->let_init->checked=true; st->let_init->resolved_type="fn";
+    st->let_init=clack_hold(&env,st->let_init,st->let_mut,&lets,&n); st->let_init->checked=true; st->let_init->resolved_type="fn";
     if (!n) return true;
     Stmt **all=arena_alloc(s->a,sizeof(*all)*(size_t)(e->stmt_count+n));
     memcpy(all,e->stmts,sizeof(*all)*(size_t)i); memcpy(all+i,lets,sizeof(*all)*(size_t)n); memcpy(all+i+n,e->stmts+i,sizeof(*all)*(size_t)(e->stmt_count-i));

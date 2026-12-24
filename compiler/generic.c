@@ -935,7 +935,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
         if (x->kind != TY_DYN && find_method(g, resolve(got->inner), "deref", named(g, "Deref", 0, NULL, NULL), &f)) {  /* `&x` where a `&Target` is wanted */
             Expr *of = moved(g, e), *now = method_expr(g, of, want->is_mut ? "deref_mut" : "deref", NULL, of->span); of->known = got;
             if (want->is_mut && !find_method(g, resolve(got->inner), "deref_mut", named(g, "DerefMut", 0, NULL, NULL), &f)) { *e = *of; return; }
-            T *to = use_found(g, now, &f, 1, NULL, DO_METHOD); now->known = to; *e = *now; coerce(g, e, to, want); g->went = want; return;
+            now->unwritten = of->kind == EXPR_UNARY && of->op == TOK_AMP; T *to = use_found(g, now, &f, 1, NULL, DO_METHOD); now->known = to; *e = *now; coerce(g, e, to, want); g->went = want; return;
         }
     }
     if (want->kind == TY_REF && got->kind == TY_REF && pointer_to(g, got->inner) && !is_open(resolve(want->inner)) && !pointer_to(g, want->inner)) {
@@ -1392,7 +1392,7 @@ static T *dereferenced(G *g, Expr **at, T *t, bool mut) {
     T *of = plain(t); Found f; const char *n = mut ? "deref_mut" : "deref";
     if (!type_item(g, of) || !find_method(g, of, n, named(g, mut ? "DerefMut" : "Deref", 0, NULL, NULL), &f)) return NULL;
     Expr *now = method_expr(g, *at, n, NULL, (*at)->span); T *to = use_found(g, now, &f, 1, NULL, DO_METHOD);
-    now->known = to; *at = now; return to;
+    now->known = to; now->unwritten = true; *at = now; return to;
 }
 static T *base_dereferenced(G *g, Expr *e, T *t, bool mut) {
     Expr *was = callee(e), *now = was; T *to = dereferenced(g, &now, t, mut);
@@ -1404,7 +1404,7 @@ static T *indexed(G *g, Expr *e, T *of) {
     Found f; T *i = resolve(e->rhs->known); of = plain(of);
     if (!type_item(g, of) || !i || !find_method(g, of, "index", named(g, "Index", 1, i, NULL), &f)) return NULL;
     struct Site *s = e->site; Expr *was = moved(g, e), *now = method_expr(g, was->lhs, "index", was->rhs, was->span);
-    T *to = resolve(use_found(g, now, &f, 1, NULL, DO_METHOD)); now->known = to;
+    T *to = resolve(use_found(g, now, &f, 1, NULL, DO_METHOD)); now->known = to; now->unwritten = true;
     *e = *unary(g, TOK_STAR, false, now); e->span = was->span; e->site = s;
     return to->kind == TY_REF ? to->inner : to;
 }
@@ -4019,7 +4019,7 @@ static void finish_site(G *g, Expr *e, struct Site *s) {
         Expr *on = callee(e), *n = node(g, EXPR_CALL, at); n->callee = node(g, EXPR_IDENT, at); to_name(g, n->callee, NULL, fn->name);
         ADD(n->args, n->arg_count, as_self(g, on, on->as_plain ? plain(on->known) : on->known, fn));
         for (int i = 0; i < e->arg_count; ++i) ADD(n->args, n->arg_count, e->args[i]);
-        n->was_method = true; *e = *n; return;
+        n->was_method = true; n->unwritten = e->unwritten; *e = *n; return;
     }
     case DO_LEND: { Expr *of = moved(g, e); *e = *unary(g, TOK_AMP, false, of); return; }
     case DO_VALUE: memset(e, 0, sizeof(*e)); e->kind = EXPR_INT; e->num_suffix = "u8"; e->span = at; return;
