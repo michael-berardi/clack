@@ -523,6 +523,7 @@ struct Expr {
     TypeExpr **targs;      /* `f::<A, B>` */
     int targ_count;
     TypeExpr *known;       /* what generic.c found it to be */
+    TypeExpr *empty_of;    /* `Vec::new()`, `vec![]`, `None`: the whole type, which nothing in it says */
     TypeExpr *parted;      /* of a match: the whole type of what it looks at, as later stages have it */
     bool as_plain;         /* a number that is matched behind a `&`: `known` is the reference, and later stages have the number */
     bool reads_out;        /* a closure `|k| *k` or `|&k| k` */

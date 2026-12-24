@@ -1207,7 +1207,7 @@ static bool list_lent(Lower *l,Expr *of,int value) {
     TypeExpr *t=full_type(l,value); bool through;
     if (!t || t->kind!=TY_REF || t->is_mut || (t->inner && t->inner->kind==TY_REF) || holds_json(l,t)) return false;
     Expr *from=listed(of); int root=from->kind==EXPR_IDENT?place_root(l,from,&through):-1;
-    if (from->kind!=EXPR_CALL && from->kind!=EXPR_METHOD_CALL && from->kind!=EXPR_TRY && (root<0 || l->f->locals[root].own_list)) return false;
+    if (from->kind!=EXPR_CALL && from->kind!=EXPR_METHOD_CALL && from->kind!=EXPR_TRY && (root<0 || l->f->locals[root].own_list || !is_ref(l,root))) return false;
     return of->claimed=true;
 }
 static bool window_on(Lower *l,Expr *of,int value) {
@@ -1227,6 +1227,15 @@ static bool window_on(Lower *l,Expr *of,int value) {
     if (l->f->locals[id].claims) of->claimed=true;
     return l->f->locals[id].claims;
 }
+/* The same for a `&` that a call gives, or a name for one, to what has a `drop`: `let (_, file) = open.last().unwrap()`. There is one of
+ * that, so the names are places in it and no copies. */
+static bool one_lent(Lower *l,Expr *of,int value) {
+    if (!of || value<0 || l->f->ast_item->generic_count) return false;
+    TypeExpr *t=full_type(l,value); Seen seen={.n=0};
+    if (!t || t->kind!=TY_REF || t->is_mut || !t->inner || t->inner->kind==TY_REF || t->inner->kind==TY_INFER || !has_drop(l->s,t->inner,&seen)) return false;
+    if (of->kind!=EXPR_CALL && of->kind!=EXPR_METHOD_CALL && of->kind!=EXPR_TRY && of->kind!=EXPR_IDENT) return false;
+    return of->claimed=true;
+}
 /* Whether binding this pattern hands the value itself on to a name. */
 static bool names_whole(Lower *l,Pattern *p,int value) {
     TypeExpr *t=full_type(l,value);
@@ -1245,7 +1254,7 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
     if (p->kind==PAT_OR || p->kind==PAT_REST) return;
     if (p->kind==PAT_REF) {
         bind_pattern(l,p->subpats[0],t,value,e,mut,keep);
-        int to=p->subpats[0]->kind==PAT_IDENT?lookup(l,p->subpats[0]->name):-1; if (to>=0) { l->f->locals[to].taken_out=true; l->f->locals[to].claims=false; TypeExpr *is=full_type(l,to); if (is && is->kind==TY_REF && is->inner && !eq(is->inner->name,"str") && !p->subpats[0]->by_ref && all && all->kind==TY_REF && (all->inner && all->inner->kind==TY_REF)==(is->inner->kind==TY_REF)) l->f->locals[to].full=is->inner; }  /* a copy of what was there */
+        int to=p->subpats[0]->kind==PAT_IDENT?lookup(l,p->subpats[0]->name):-1; if (to>=0) { l->f->locals[to].taken_out=true; l->f->locals[to].claims=l->f->locals[to].window=l->f->locals[to].behind_claim=false; TypeExpr *is=full_type(l,to); if (is && is->kind==TY_REF && is->inner && !eq(is->inner->name,"str") && !p->subpats[0]->by_ref && all && all->kind==TY_REF && (all->inner && all->inner->kind==TY_REF)==(is->inner->kind==TY_REF)) l->f->locals[to].full=is->inner; }  /* a copy of what was there */
     }
     else if (p->kind==PAT_AT) {
         for (int i=0;owed && all && i<p->subpats[0]->sub_count;i++) if (names_linear(l,p->subpats[0],all) && p->subpats[0]->kind!=PAT_REST) {
@@ -1367,7 +1376,7 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
             int v=lower_value(l,st->let_init,st->let_type);
             if (v<0 && st->let_init && open_block(l)) { v=temp(l,st->let_init); emit(l,MIR_NOP,v,-1,-1,st->let_init); }  /* what gives nothing gives `()` */
             char *t=st->let_type && st->let_type->kind!=TY_INFER ? typename_of(l,st->let_type) : ty(st->let_init);
-            if (st->let_init && st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && v>=0 && (l->f->locals[v].window || (binds_copies(l,st->let_init) && window_on(l,st->let_init,v)))) st->let_init->window=true;
+            if (st->let_init && st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && v>=0 && (l->f->locals[v].window || (binds_copies(l,st->let_init) && window_on(l,st->let_init,v)) || one_lent(l,st->let_init,v))) st->let_init->window=true;
             if (st->let_init) st->let_init->copies=binds_copies(l,st->let_init);
             bind_pattern(l,st->let_pat,t,v,st->let_init,st->let_mut,false);
             if (!st->let_init && st->let_pat && st->let_pat->kind==PAT_IDENT) {  /* nothing is in it yet */
@@ -1495,7 +1504,7 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
         if ((p && p->kind==PAT_WILDCARD) || binding || (!arm->guard && i+1==e->arm_count)) jump(l,yes);
         else branch(l,c,NULL,yes,no);
         l->b=yes; Scope *outer=l->scope;
-        if (!i) e->window=arms_bind(e) && open_block(l) && v>=0 && (l->f->locals[v].window || (binds_copies(l,scrut) && window_on(l,scrut,v)));
+        if (!i) e->window=arms_bind(e) && open_block(l) && v>=0 && (l->f->locals[v].window || (binds_copies(l,scrut) && window_on(l,scrut,v)) || one_lent(l,scrut,v));
         scrut->window=e->window; scrut->copies=binds_copies(l,scrut);
         if (p && binding && p->kind==PAT_IDENT && binds_copies(l,scrut) && open_block(l)) {  /* a name for all of it is one for a copy, too */
             int whole=local(l,NULL,"_",p->span,false,false);

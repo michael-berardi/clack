@@ -879,6 +879,7 @@ static void by_name(G *g, Expr *e) {
 static void coerce(G *g, Expr *e, T *got, T *want) {
     got = resolve(got); want = resolve(want);
     if (!e || !got || !want) return;
+    if (want->raw && want->points && got->kind == TY_REF && resolve(got->inner)) { T *a = resolve(got->inner), *b = resolve(want->points); if (a->kind == TY_INFER && b->kind == TY_NAMED && (integer(b->name) || is(b, "f64") || is(b, "f32"))) try_unify(g, a, b); }  /* `&mut n` for a `*mut i32`: n is an i32 */
     if (got->raw && got->points && (want->raw ? want->points != NULL : want->kind == TY_REF)) { T *a = resolve(got->points), *b = want->raw ? want->points : want->inner; if (is_open(a)) try_unify(g, a, b); return; }
     if (got->bytes && want->kind == TY_REF && !want->is_mut && element(resolve(want->inner))) { Expr *in = NEW(Expr); struct Site *s = e->site; *in = *e; in->known = got; *e = *unary(g, TOK_AMP, false, in); e->known = ref(g, got, false); e->site = s; in->site = s && in->kind != EXPR_IDENT ? s : NULL; if (in->site) e->site = NULL; return; }
     if (is(want, "Vec") && got->kind == TY_REF && !got->is_mut && resolve(got->inner)->kind == TY_SLICE && is(resolve(element(resolve(got->inner))), "u8") && element(want) && !e->starred && !(g->fn && in_library(g, g->fn))) {  /* `as_bytes()` was a list of its own before it was Rust's, and still is one where a list is wanted */
@@ -1585,6 +1586,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
             if (IS("unwrap_or_else")) return with(g, a[0], err, NULL, in);
             if (IS("filter") && may) { with(g, a[0], lent(g, in), NULL, truth); return base; }
             if (IS("is_some_and") || IS("is_ok_and") || IS("is_none_or")) { with(g, a[0], in, NULL, truth); return truth; }
+            if (IS("is_err_and") && err) { with(g, a[0], err, NULL, truth); return truth; }
             if (IS("inspect")) { with(g, a[0], lent(g, in), NULL, unit(g)); return base; }
             if (IS("get_or_insert_with") && may) { with(g, a[0], NULL, NULL, in); return ref(g, in, true); }
             if (IS("or") || IS("xor")) { give(g, a[0], base); return base; }
@@ -1643,6 +1645,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if (IS("rev") || IS("peekable") || IS("fuse") || IS("into_iter") || IS("iter") || IS("by_ref")) return is(base, "Range") ? (IS("rev") ? on : NULL) : IS("rev") || IS("peekable") || IS("fuse") ? on : NULL;
         if (IS("as_str") && is(resolve(item), "char")) return simple(g, "String");  /* what is left of `s.chars()` */
         if (IS("enumerate")) return vec(g, pair(g, size, item));
+        if (IS("peek") && element(base)) return maybe(g, seen);  /* what `next` will give, where it is */
         if (IS("cloned") || IS("copied")) return vec(g, resolve(item)->kind == TY_REF && !lent_twice(g, callee(e)) ? resolve(item)->inner : item);
         if (IS("or_default") && is(base, "Entry__")) return ref(g, base->args[0], true);
         if (IS("values") && is(base, "Map")) return vec(g, ref(g, base->args[1], false));
@@ -1875,6 +1878,16 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
                 Expr *list = method_expr(g, k && !walks(g, with[k]) ? method_expr(g, with[k], t->kind == TY_REF ? "iter" : "into_iter", NULL, at) : with[k], "collect", NULL, at); T *whole = vec(g, texts_lent(g, item)); ADD(list->targs, list->targ_count, whole); ADD(g->late, g->late_count, &list->targs[0]); with[k] = list; }
             Expr *now = all[i].op != TOK_EOF ? node(g, EXPR_BINARY, at) : method_expr(g, with[0], n, unary(g, TOK_AMP, false, with[1]), at);
             if (all[i].op != TOK_EOF) { now->op = all[i].op; now->lhs = with[0]; now->rhs = with[1]; }
+            *e = *now; e->site = s; return infer(g, e, want);
+        }
+    }
+    if (e->arg_count == 1 && (number(base) || is(base, "bool") || is(base, "char")) && !is_open(base)) {  /* `n.eq(&0)`: `n == 0` */
+        static const struct { const char *name; TokenKind op; } all[] = {{"eq",TOK_EQEQ},{"ne",TOK_NEQ},{"lt",TOK_LT},{"le",TOK_LE},{"gt",TOK_GT},{"ge",TOK_GE}};
+        for (size_t i = 0; i < sizeof(all) / sizeof(*all); ++i) if (eq(n, all[i].name)) {
+            Expr *with[2] = {callee(e), e->args[0]}; T *of[2] = {resolve(on), resolve(infer(g, e->args[0], ref(g, base, false)))}; struct Site *s = e->site;
+            if (of[1]->kind != TY_REF || !try_unify(g, plain(of[1]), base)) break;
+            for (int k = 0; k < 2; ++k) for (; of[k]->kind == TY_REF; of[k] = resolve(of[k]->inner)) with[k] = with[k]->kind == EXPR_UNARY && with[k]->op == TOK_AMP ? operand(with[k]) : unary(g, TOK_STAR, false, with[k]);
+            Expr *now = node(g, EXPR_BINARY, e->span); now->op = all[i].op; now->lhs = with[0]; now->rhs = with[1];
             *e = *now; e->site = s; return infer(g, e, want);
         }
     }
@@ -4147,8 +4160,10 @@ static void finish_pattern(G *g, Pattern *p) {
     for (int i = 0; i < p->sub_count; ++i) finish_pattern(g, p->subpats[i]);
 }
 static T *parted_type(G *g, Expr *e) { T *t = e ? settled(g, e->known) : NULL; return t && !open_part(t) ? conc(g, t) : NULL; }
+static bool starts_empty(Expr *e);
 static void finish(G *g, Expr *e) {
     if (!e) return;
+    if (starts_empty(e)) e->empty_of = parted_type(g, e);
     struct Site *s = e->site;
     if (s && s->what == DO_KEEP && s->kept->value) captures(g, s->kept);
     if (s && s->what == DO_TASK && !e->task_moves) { Body b = {.k = NEW(Kept), .arm = e}; b.k->env = s->env; e->arm_uses = NULL; walk(g, &b, operand(e), MOVE, false); }
