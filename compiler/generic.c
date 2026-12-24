@@ -1775,7 +1775,8 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if ((eq(n, "as_deref") || eq(n, "as_deref_mut")) && !e->arg_count && is(base, "Option") && base->arg_count && !text(plain(base->args[0])) && !is_open(resolve(base->args[0]))) {
         T *in = plain(base->args[0]); bool mut = eq(n, "as_deref_mut"), boxed = box_of(in) && box_of(in)->kind != TY_DYN && resolve(base->args[0])->kind != TY_REF;
         if (boxed || type_item(g, in) || element(in)) {
-            Expr *of = callee(e), *f_ = name_expr(g, boxed ? mut ? "as_deref_mut__" : "as_deref__" : mut ? "as_mut__" : "as_ref__", e->span); struct Site *s = e->site; Span at = e->span;
+            bool shared_ = !boxed && !mut && resolve(base->args[0])->kind != TY_REF && is(in, "Arc__std") && in->arg_count && !has_dyn(in->args[0]);  /* `Option<Arc<str>>`: a `&str` */
+            Expr *of = callee(e), *f_ = name_expr(g, shared_ ? "std__arc_deref" : boxed ? mut ? "as_deref_mut__" : "as_deref__" : mut ? "as_mut__" : "as_ref__", e->span); struct Site *s = e->site; Span at = e->span;
             if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, mut, of); lent->known = ref(g, base, mut); of = lent; }
             memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->callee = f_; e->span = at; e->site = s; ADD(e->args, e->arg_count, of);
             return infer_any(g, e, want);

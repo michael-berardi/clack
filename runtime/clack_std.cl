@@ -2045,6 +2045,7 @@ impl<T> Arc<T> {
     pub fn try_unwrap(a: Arc<T>) -> Result<T, Arc<T>> { if clack_std_count_is(a.n, 0) != 1 { return Err(a); } let mut b = a; Ok(b.v.remove(0)) }
     pub fn into_inner(a: Arc<T>) -> Option<T> { if clack_std_count_is(a.n, 0) != 1 { return None; } let mut b = a; Some(b.v.remove(0)) }
 }
+fn std__arc_deref<T>(o: &Option<Arc<T>>) -> Option<&T> { match o { Some(x) => Some(&x.v[0]), None => None } }
 impl<T: Clone> Arc<T> {
     pub fn make_mut(a: &mut Arc<T>) -> &mut T {
         if clack_std_count_is(a.n, 0) != 1 || clack_std_count_is(a.n, 1) != 0 { let own = Arc::new(a.v[0].clone()); *a = own; }
