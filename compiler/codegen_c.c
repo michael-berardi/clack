@@ -1382,6 +1382,12 @@ static const struct { Text of,take; } library_takes[]={
     {"Map::","new:0 with_capacity:1"}
 };
 /* Finds what `of.name(..)` or, with `::` at the end of `of`, `of::name(..)` takes. False when there is none of that name. */
+/* What a constant of the program has become. */
+static bool number_text(Text c) { while (*c=='(' || *c=='-') c++; return isdigit((unsigned char)*c) || !strncmp(c,"INT64_C(",8) || !strncmp(c,"UINT64_C(",9); }
+bool clack_constant(const Expr *e) {
+    if (e && e->kind==EXPR_UNARY && e->op==TOK_MINUS) { const Expr *of=e->rhs?e->rhs:e->lhs?e->lhs:e->callee; return of && (of->kind==EXPR_INT || of->kind==EXPR_FLOAT); }
+    return e && (e->kind==EXPR_INT || e->kind==EXPR_FLOAT || e->kind==EXPR_BOOL || e->kind==EXPR_CHAR);
+}
 bool clack_library_args(Text of,Text name,int *least,int *most) {
     size_t n=name?strlen(name):0;
     of=string(of)?"String":of && *of=='['?"Vec":integer(of)?"number":of && (eq(of,"f32") || eq(of,"f64"))?"float":of;
@@ -3589,6 +3595,8 @@ static Value unary(CG *g,Expr *e,Text want) {
         if (a.type && *a.type=='&') {  /* a named reference is lent in place, so the callee can point it elsewhere */
             if (!sub || (sub->kind!=EXPR_IDENT && sub->kind!=EXPR_FIELD && sub->kind!=EXPR_INDEX && !(sub->kind==EXPR_UNARY && sub->op==TOK_STAR))) a=copy(g,a);
             a=val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",a.code));
+        } else if (!e->is_mut_ref && (clack_constant(sub) || number_text(a.code)) && !strstr(a.code,"cl_t") && (!want || *want!='&' || eq(want+1,a.type) || !known(want))) {
+            Text at=fresh(g); line(g,"static %s %s = %s;",ctype(g,a.type),at,a.code); a=val(fmt(g,"&%s",a.type),fmt(g,"&%s",at));
         } else { a.given=false; if (strstr(a.code,"cl_t")) g->lent_tmp=true; a=adapt(g,a,fmt(g,"&%s",a.type),sub); }
         a.given=given;
         return a;

@@ -908,6 +908,32 @@ static T *base_dereferenced(G *g, Expr *e, T *t, bool mut) {
     if (to) { if (e->callee == was) e->callee = now; if (e->lhs == was) e->lhs = now; }
     return to;
 }
+/* `x[i]` of an x with an `Index` of its own: `*x.index(i)`. */
+static T *indexed(G *g, Expr *e, T *of) {
+    Found f; T *i = resolve(e->rhs->known); of = plain(of);
+    if (!type_item(g, of) || !i || !find_method(g, of, "index", named(g, "Index", 1, i, NULL), &f)) return NULL;
+    struct Site *s = e->site; Expr *was = moved(g, e), *now = method_expr(g, was->lhs, "index", was->rhs, was->span);
+    T *to = resolve(use_found(g, now, &f, 1, NULL, DO_METHOD)); now->known = to;
+    *e = *unary(g, TOK_STAR, false, now); e->span = was->span; e->site = s;
+    return to->kind == TY_REF ? to->inner : to;
+}
+/* A place that is written to, or lent as `&mut`: on the way there `index` becomes `index_mut`, and `deref` becomes `deref_mut`. */
+static void to_change(G *g, Expr *e) {
+    while (e && (e->kind == EXPR_FIELD || e->kind == EXPR_INDEX || (e->kind == EXPR_UNARY && e->op == TOK_STAR))) {
+        Expr *in = e->kind == EXPR_UNARY ? operand(e) : e->lhs ? e->lhs : e->callee;
+        struct Site *s = in ? in->site : NULL; const char *n = in && in->kind == EXPR_METHOD_CALL && s && s->what == DO_METHOD ? name_of(in) : NULL;
+        bool index = n && eq(n, "index"); const char *m = index ? "index_mut" : "deref_mut", *trait = index ? "IndexMut" : "DerefMut";
+        const char *of_trait = !n ? NULL : s->im && s->im->trait ? s->im->trait->name : NULL;
+        if (of_trait && ((index && eq(of_trait, "Index")) || (eq(n, "deref") && eq(of_trait, "Deref")))) {
+            Found f; T *on = plain(callee(in)->known);
+            if (!find_method(g, on, m, index ? named(g, trait, 1, resolve(in->args[0]->known), NULL) : named(g, trait, 0, NULL, NULL), &f)) {
+                error(g, e->span, "CL3008", fmt(g, "`%s` does not implement `%s`, so this cannot be changed through it", shown(g, on), trait), NULL); return; }
+            in->method_name = in->str_val = (char *)m; in->known = use_found(g, in, &f, 1, NULL, DO_METHOD);
+            in = callee(in);
+        }
+        e = in;
+    }
+}
 static bool changes_it(const Found *f, const char *n) { return f->im && f->im->library ? clack_mutates_receiver(n) : f->fn->param_count && f->fn->params[0].self_ref && f->fn->params[0].self_mut; }
 /* `self: Box<Self>` */
 static bool in_box(Item *fn) { return fn->self_in_box; }
@@ -972,6 +998,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         return infer(g, e, want);
     }
     if (find_method(g, base, n, NULL, &f) && in_box(f.fn)) { Expr *now = callee(e); if (e->callee == now) e->callee = whole_; if (e->lhs == now) e->lhs = whole_; }
+    if (!e->arg_count && (eq(n, "max") || eq(n, "min")) && element(base) && callee(e)->kind == EXPR_METHOD_CALL) return named(g, "Option", 1, ref(g, element(base), false), NULL);  /* the largest that an iterator gives, not `Ord::max` */
     if (find_method(g, base, n, NULL, &f)) return use_found(g, e, &f, f.fn->param_count && f.fn->params[0].is_self ? 1 : 0, want, DO_METHOD);
     T *whole = resolve(on);
     if (whole && whole->kind == TY_REF && find_method(g, whole, n, NULL, &f) && f.im && !f.im->library && resolve(f.im->of)->kind == TY_REF) return use_found(g, e, &f, 1, want, DO_METHOD);
@@ -1000,6 +1027,18 @@ static const char *operator_method(TokenKind op, const char **trait) {
     for (size_t i = 0; i < sizeof(all) / sizeof(*all); ++i) if (all[i].op == op) { *trait = all[i].trait; return all[i].method; }
     return NULL;
 }
+/* `g[a] = g[b]` of a g with an `IndexMut` of its own: what is put there is worked out first, as in Rust. */
+static void first(G *g, Expr *e, T *t) {
+    bool calls = false; int k = e->rhs->kind;
+    for (Expr *at = e->lhs; at && (at->kind == EXPR_FIELD || at->kind == EXPR_INDEX || at->kind == EXPR_METHOD_CALL || (at->kind == EXPR_UNARY && at->op == TOK_STAR)); at = at->kind == EXPR_UNARY ? operand(at) : at->kind == EXPR_METHOD_CALL ? callee(at) : at->lhs ? at->lhs : at->callee)
+        calls |= at->kind == EXPR_METHOD_CALL;
+    if (!calls || k == EXPR_INT || k == EXPR_FLOAT || k == EXPR_BOOL || k == EXPR_CHAR || k == EXPR_STR) return;
+    Expr *put = moved(g, e); Stmt *let = let_stmt(g, "put__", false, put->rhs), *then = NEW(Stmt);
+    let->let_type = t; ADD(g->late, g->late_count, &let->let_type);
+    put->rhs = name_expr(g, "put__", put->span); put->rhs->known = t;
+    then->kind = STMT_EXPR; then->expr = put; then->has_semi = true; then->span = put->span;
+    e->kind = EXPR_BLOCK; ADD(e->stmts, e->stmt_count, let); ADD(e->stmts, e->stmt_count, then);
+}
 static T *binary(G *g, Expr *e, T *want) {
     if (e->op == TOK_ANDAND || e->op == TOK_OROR) { T *b = named(g, "bool", 0, NULL, NULL); infer(g, e->lhs, b); infer(g, e->rhs, b); return b; }
     bool compare = e->op >= TOK_EQEQ && e->op <= TOK_GE, assign = e->kind == EXPR_ASSIGN, shift = e->op == TOK_SHL || e->op == TOK_SHR || e->op == TOK_SHLEQ || e->op == TOK_SHREQ;
@@ -1008,8 +1047,9 @@ static T *binary(G *g, Expr *e, T *want) {
         if (t && t->kind != TY_REF && !box_of(t)) dereferenced(g, in, t, true);
     }
     T *a = infer(g, e->lhs, compare || assign || !want || !number(resolve(want)) ? NULL : want);
+    if (assign) to_change(g, e->lhs);
     T *l = plain(a), *b;
-    if (e->op == TOK_EQ && assign) { give(g, e->rhs, a); return unit(g); }
+    if (e->op == TOK_EQ && assign) { give(g, e->rhs, a); first(g, e, a); return unit(g); }
     const char *trait = NULL, *m = operator_method(e->op, &trait); Found f;
     bool order = e->op >= TOK_LT && e->op <= TOK_GE;
     /* Equality of a struct or an enum goes part by part unless it has an `eq` of its own. */
@@ -1039,6 +1079,7 @@ static T *binary(G *g, Expr *e, T *want) {
         }
         meet(g, r, l);
     }
+    if (assign) first(g, e, shift ? b : l);
     return assign ? unit(g) : compare ? named(g, "bool", 0, NULL, NULL) : l;
 }
 /* `{}` and `{:?}` of a type with a `fmt` of its own. */
@@ -1361,6 +1402,8 @@ static T *closure(G *g, Expr *e, T *want) {
     return f;
 }
 static bool lent_number(T *t) { t = resolve(t); T *in = plain(t); return t && t->kind == TY_REF && (number(in) || is(in, "bool") || is(in, "char")); }
+/* `if c { &s } else { "b" }`: a text whatever it is kept in. */
+static bool lent_text(T *t) { t = resolve(t); return t && t->kind == TY_REF && resolve(t->inner)->kind != TY_REF && text(resolve(t->inner)) && !is_open(t->inner); }
 /* `if c { r } else { 5 }` where r is a `&i64`, as `m.get(k)` gives one: a number and a reference to one meet as the number. Anything else is refused:
  * the reference would be to a value that ends with its branch. */
 static T *level(G *g, Expr **at, T **of, int n, T *all) {
@@ -1393,6 +1436,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
             T *w = resolve(want);
             if (w && w->kind == TY_FN) { struct Site *s = e->site; *e = *operand(e); if (s) e->site = s; return infer_any(g, e, want); }  /* `&f` as a `&dyn Fn` */
             a = infer(g, operand(e), w && w->kind == TY_REF && !has_dyn(w) ? w->inner : NULL);
+            if (e->is_mut_ref) to_change(g, operand(e));
             return ref(g, a, e->is_mut_ref);
         }
         a = infer(g, operand(e), e->op == TOK_STAR ? NULL : want);
@@ -1413,6 +1457,8 @@ static T *infer_any(G *g, Expr *e, T *want) {
     case EXPR_CALL: return call(g, e, want);
     case EXPR_METHOD_CALL: {
         a = infer(g, callee(e), NULL); bool done;
+        { Expr *on = callee(e); Found f; if ((on->kind == EXPR_FIELD || on->kind == EXPR_INDEX || (on->kind == EXPR_UNARY && on->op == TOK_STAR)) && resolve(a)->kind != TY_REF && !is_open(plain(a))
+            && (find_method(g, plain(a), name_of(e), NULL, &f) ? changes_it(&f, name_of(e)) : !type_item(g, plain(a)) && clack_mutates_receiver(name_of(e)))) to_change(g, on); }
         T *t = method_on(g, e, a, want, &done);
         if (done) return t;
         t = open(g, NULL);
@@ -1438,6 +1484,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
         infer(g, e->rhs, is(t, "Map") ? NULL : named(g, "usize", 0, NULL, NULL));
         if (element(t)) return element(t);
         if (is(t, "Map") && t->arg_count > 1) return t->args[1];
+        if ((b = indexed(g, e, t))) return b;
         b = open(g, NULL);
         if (is_open(t)) later(g, (Wait){.what = WAIT_INDEX, .of = a, .result = b, .e = e, .at = e->span});
         return b;
@@ -1484,10 +1531,10 @@ static T *infer_any(G *g, Expr *e, T *want) {
     case EXPR_IF:
         infer(g, e->cond, named(g, "bool", 0, NULL, NULL));
         if (!e->else_branch) { infer(g, e->then_branch, NULL); return unit(g); }
-        a = give(g, e->then_branch, want); b = infer(g, e->else_branch, want ? want : ends(e->then_branch) || lent_number(a) ? NULL : a);
+        a = give(g, e->then_branch, want); b = infer(g, e->else_branch, want ? want : ends(e->then_branch) || lent_number(a) || lent_text(a) ? NULL : a);
         if (want) coerce(g, e->else_branch, b, want);
         if (ends(e->then_branch)) return want ? want : b;
-        if (!want && !ends(e->else_branch)) { meet(g, b, a); a = level(g, (Expr *[]){e->then_branch, e->else_branch}, (T *[]){a, b}, 2, a); }
+        if (!want && !ends(e->else_branch)) { if (lent_text(a) && lent_text(b)) return same(g, a, b) ? a : ref(g, named(g, "str", 0, NULL, NULL), false); meet(g, b, a); a = level(g, (Expr *[]){e->then_branch, e->else_branch}, (T *[]){a, b}, 2, a); }
         return want ? want : a;
     case EXPR_MATCH: {
         Expr *over = e->cond ? e->cond : e->lhs;
@@ -1497,8 +1544,8 @@ static T *infer_any(G *g, Expr *e, T *want) {
             Env *save = g->env; MatchArm *arm = &e->arms[i];
             pattern(g, arm->pat, a);
             if (arm->guard) infer(g, arm->guard, named(g, "bool", 0, NULL, NULL));
-            b = infer(g, arm->body, !want && lent_number(all) ? NULL : all);
-            if (all && want) coerce(g, arm->body, b, want); else if (all && !ends(arm->body)) meet(g, b, all);
+            b = infer(g, arm->body, !want && (lent_number(all) || lent_text(all)) ? NULL : all);
+            if (all && want) coerce(g, arm->body, b, want); else if (all && !ends(arm->body)) { if (lent_text(all) && lent_text(b)) { if (!same(g, all, b)) all = ref(g, named(g, "str", 0, NULL, NULL), false); } else meet(g, b, all); }
             if (!all && !ends(arm->body)) all = b;
             gave[i] = b; bodies[i] = arm->body;
             g->env = save; solve(g);
@@ -1569,7 +1616,7 @@ static bool wait_over(G *g, Wait *w) {
         return done;
     }
     if (w->what == WAIT_FIELD) { T *t = field_of(g, base_through_boxes(g, w->e, of), w->name); if (t) meet(g, t, w->result); return true; }
-    if (w->what == WAIT_INDEX) { T *t = element(plain(through_boxes(g, &w->e->lhs, of))); if (t) meet(g, t, w->result); return true; }
+    if (w->what == WAIT_INDEX) { T *in = through_boxes(g, &w->e->lhs, of), *t = element(plain(in)); if (!t) t = is(plain(in), "Map") && plain(in)->arg_count > 1 ? plain(in)->args[1] : indexed(g, w->e, in); if (t) meet(g, t, w->result); return true; }
     T *in = plain(of);
     if (in->arg_count && (is(in, "Option") || is(in, "Result"))) meet(g, in->args[0], w->result);
     return try_ready(g, w->e, of, w->result);
@@ -2284,7 +2331,7 @@ static void ask_all(G *g) {  /* every generic item once with stand-ins, and ever
         if (im->trait) check_impl(g, im);
         if (g->d->error_count) continue;
         Sub *up = stand_ins(g, it, NULL, NULL, NULL); T *self = inst(g, im->of, up); up->self = self; up->trait = im->ref ? inst(g, im->ref, up) : NULL;
-        for (int k = 0; im->trait && k < im->trait->bound_count; ++k) { g->fn = NULL; g->self = self; require(g, self, inst(g, im->trait->bounds[k].trait, up), it->span, im->trait->name); }
+        for (int k = 0; im->trait && k < im->trait->bound_count; ++k) { g->fn = NULL; g->self = self; require(g, self, inst(g, im->trait->bounds[k].trait, trait_sub(g, im->trait, self, whole_trait(g, im->trait, up->trait, self))), it->span, im->trait->name); }
         for (int k = 0; k < it->method_count; ++k) {
             Item *m = it->methods[k];
             if (m->kind != ITEM_FN) continue;
