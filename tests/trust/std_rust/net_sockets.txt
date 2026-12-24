@@ -1,0 +1,22 @@
+127.0.0.1 true true
+Some("got ask\n")
+true 127.0.0.1
+"got two\n"
+[103, 111, 116, 32, 120]
+failed to fill whole buffer
+[103, 111, 116, 32, 120]
+failed to fill whole buffer
+Connection refused (os error 61) ConnectionRefused
+Os { code: 61, kind: ConnectionRefused, message: "Connection refused" }
+Error { kind: InvalidInput, message: "cannot set a 0 duration timeout" }
+Error { kind: InvalidInput, message: "invalid socket address" } invalid socket address
+Error { kind: InvalidInput, message: "could not resolve to any addresses" } could not resolve to any addresses
+invalid port value
+failed to lookup address information: nodename nor servname provided, or not known Custom { kind: Uncategorized, error: "failed to lookup address information: nodename nor servname provided, or not known" }
+Some(AddrInUse)
+Some(true)
+true
+(unnamed) true true
+over there
+Some(NotFound)
+Some(Error { kind: InvalidInput, message: "path must be shorter than SUN_LEN" })

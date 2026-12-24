@@ -15,7 +15,7 @@
 #include <math.h>
 #include <time.h>
 
-enum { EOF_EARLY = -100001, WROTE_NONE = -100002, HAS_NUL = -100004, BAD_ADDRESS = -100005, CUT_WITHOUT_WRITE = -100006, NO_HOST = -100007 };
+enum { EOF_EARLY = -100001, WROTE_NONE = -100002, HAS_NUL = -100004, HAS_NUL_PATH = -100007, LONG_PATH = -100008, LATE = -100005, CUT_WITHOUT_WRITE = -100006, NO_HOST = -110000 };
 
 static ClackString text(const char *s, size_t n) { return clack_str_from_len(s, n); }
 static ClackString none(void) { return clack_str_new(); }
@@ -419,6 +419,7 @@ ClackString clack_std_pure_os(int64_t which) { return clack_str_from_cstr(which 
 
 /* ---- an open file, for as many values as there are ---- */
 typedef struct { atomic_long users; int fd; } Fd;
+static int64_t write_stopping(int fd, const void *from, size_t n);
 static Fd *fd_of(int64_t h) { return (Fd *)(intptr_t)h; }
 int64_t clack_std_fd_wrap(int64_t fd) {
     Fd *f = clack_alloc(sizeof *f);
@@ -442,7 +443,9 @@ static bool given_up(int fd) { if (!clack_stoppable() || clack_wait_fd(fd, false
 static int64_t read_some(int fd, void *to, size_t n) {
     if (given_up(fd)) return FAIL;
     ssize_t r; AGAIN(r, read(fd, to, n > INT_MAX ? INT_MAX : n)); return r < 0 ? FAIL : r; }
-static int64_t write_some(int fd, const void *from, size_t n) { ssize_t r; AGAIN(r, write(fd, from, n > INT_MAX ? INT_MAX : n)); return r < 0 ? FAIL : r; }
+static int64_t write_some(int fd, const void *from, size_t n) {
+    if (clack_stoppable()) return write_stopping(fd, from, n);
+    ssize_t r; AGAIN(r, write(fd, from, n > INT_MAX ? INT_MAX : n)); return r < 0 ? FAIL : r; }
 static int64_t write_all(int fd, const char *from, size_t n) {
     while (n) {
         int64_t r = write_some(fd, from, n);
@@ -1090,70 +1093,199 @@ static int new_socket(int family) {
 #endif
     return s;
 }
+/* In a task a write takes what there is room for, so that it can be stopped where nobody reads. */
+static int64_t write_stopping(int fd, const void *from, size_t n) {
+    struct stat st; bool sock = false, pipe_ = false;
+    if (!fstat(fd, &st)) { sock = S_ISSOCK(st.st_mode); pipe_ = S_ISFIFO(st.st_mode); }
+    int flags = fcntl(fd, F_GETFL); bool waits = flags >= 0 && !(flags & O_NONBLOCK);
+    for (;;) {
+        if ((sock || pipe_) && waits && !clack_wait_fd(fd, true, -1)) { errno = EINTR; return FAIL; }
+        ssize_t r = sock ? send(fd, from, n > INT_MAX ? INT_MAX : n,
+#ifdef MSG_NOSIGNAL
+            MSG_NOSIGNAL |
+#endif
+            MSG_DONTWAIT) : write(fd, from, pipe_ && waits && n > PIPE_BUF ? PIPE_BUF : n > INT_MAX ? INT_MAX : n);
+        if (r >= 0) return r;
+        if (errno != EINTR && !(sock && waits && (errno == EAGAIN || errno == EWOULDBLOCK))) return FAIL;
+    }
+}
 static int connect_within(int s, const struct sockaddr *to, socklen_t n, int64_t ms) {
-    if (!ms) {
+    bool stop = clack_stoppable(); int flags = fcntl(s, F_GETFL);
+    if (!ms && !stop) {
         if (!connect(s, to, n)) return 0;
         if (errno != EINTR) return -1;
     } else {
-        fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
+        fcntl(s, F_SETFL, flags | O_NONBLOCK);
         if (connect(s, to, n) < 0 && errno != EINPROGRESS) return -1;
     }
-    struct pollfd p = {s, POLLOUT, 0}; int r, e = 0; socklen_t size = sizeof e;
-    AGAIN(r, poll(&p, 1, ms ? (int)ms : -1));
-    if (r < 0) return -1;
-    if (!r) { errno = ETIMEDOUT; return -1; }
+    int r, e = 0; socklen_t size = sizeof e;
+    if (stop) { errno = ETIMEDOUT; r = clack_wait_fd(s, true, ms ? ms : -1); if (!r) errno = clack_stop_ops->giving_up() ? EINTR : ETIMEDOUT; }
+    else { struct pollfd p = {s, POLLOUT, 0}; AGAIN(r, poll(&p, 1, !ms ? -1 : ms > INT_MAX ? INT_MAX : (int)ms)); if (!r) errno = ETIMEDOUT; }
+    if (r <= 0) return -1;
     getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &size);
-    if (ms) fcntl(s, F_SETFL, fcntl(s, F_GETFL) & ~O_NONBLOCK);
+    fcntl(s, F_SETFL, flags);
     if (e) { errno = e; return -1; }
     return 0;
 }
-/* what: 0 connect to host:port, 1 listen there, 2 connect to a path, 3 listen there */
-int64_t clack_std_sock_open(ClackString at, int64_t port, int64_t what, int64_t ms) {
-    (void)port;
-    if (has_nul(at)) return what > 1 ? HAS_NUL : BAD_ADDRESS;
-    if (what > 1) {
-        struct sockaddr_un a = {.sun_family = AF_UNIX};
-        if (at.len >= sizeof a.sun_path) return -(int64_t)ENAMETOOLONG;
-        if (at.len) memcpy(a.sun_path, at.data, at.len);
-        int s = new_socket(AF_UNIX);
-        if (s < 0) return FAIL;
-        int r = what == 2 ? connect_within(s, (struct sockaddr *)&a, sizeof a, 0) : bind(s, (struct sockaddr *)&a, sizeof a) < 0 ? -1 : listen(s, 128);
-        if (r < 0) { int64_t e = FAIL; close(s); return e; }
-        return clack_std_fd_wrap(s);
+
+/* An address of the network, as text and as numbers: 4 or 6, the two halves of its 128 bits, the port, the flow, the scope. */
+static size_t v4_text(char *to, size_t room, uint32_t a) { return (size_t)snprintf(to, room, "%u.%u.%u.%u", a >> 24, a >> 16 & 255, a >> 8 & 255, a & 255); }
+ClackString clack_std_pure_net_text(uint64_t hi, uint64_t lo) {
+    char b[64]; size_t n = 0; unsigned part[8]; int from = 0, most = 0;
+    if (!hi && lo >> 32 == 0xffff) { n = 7; memcpy(b, "::ffff:", 7); n += v4_text(b + 7, sizeof b - 7, (uint32_t)lo); return text(b, n); }
+    for (int i = 0; i < 8; ++i) part[i] = (unsigned)((i < 4 ? hi >> (48 - 16 * i) : lo >> (112 - 16 * i)) & 65535);
+    for (int i = 0; i < 8; ++i) { int k = i; while (k < 8 && !part[k]) ++k; if (k - i > most) { from = i; most = k - i; } }
+    if (most < 2) from = 8;
+    for (int i = 0; i < 8;) {
+        if (i == from) { b[n++] = ':'; b[n++] = ':'; i += most; continue; }
+        n += (size_t)snprintf(b + n, sizeof b - n, i && i != from + most ? ":%x" : "%x", part[i]); ++i;
     }
-    size_t colon = at.len;
-    while (colon && at.data[colon - 1] != ':') --colon;
-    if (!colon || at.len - colon > 5 || at.len == colon) return BAD_ADDRESS;
-    char number[8], host[512]; size_t n = colon - 1;
-    memcpy(number, at.data + colon, at.len - colon); number[at.len - colon] = 0;
-    const char *from = at.data;
-    if (n > 1 && *from == '[' && from[n - 1] == ']') { ++from; n -= 2; }
-    if (n >= sizeof host) return BAD_ADDRESS;
-    memcpy(host, from, n); host[n] = 0;
-    struct addrinfo want = {.ai_socktype = SOCK_STREAM}, *all = NULL;
-    if (getaddrinfo(host, number, &want, &all)) return NO_HOST;
-    int64_t r = -(int64_t)ECONNREFUSED;
-    for (struct addrinfo *a = all; a; a = a->ai_next) {
-        int s = new_socket(a->ai_family), on = 1;
-        if (s < 0) { r = FAIL; continue; }
-        if (what == 1) setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
-        if (!(what ? bind(s, a->ai_addr, a->ai_addrlen) < 0 || listen(s, 128) < 0 : connect_within(s, a->ai_addr, a->ai_addrlen, ms) < 0)) { r = clack_std_fd_wrap(s); break; }
-        r = FAIL; close(s);
+    return text(b, n);
+}
+typedef struct { const char *at, *end; } Reader;
+static bool take(Reader *r, char c) { if (r->at == r->end || *r->at != c) return false; ++r->at; return true; }
+/* A number up to `most` with no more than `digits` of them, if that is not 0. `zeros`: it may begin with one. */
+static bool number(Reader *r, unsigned base, int digits, bool zeros, uint64_t most, uint64_t *out) {
+    const char *from = r->at; uint64_t n = 0; int k = 0;
+    for (; r->at < r->end; ++r->at, ++k) {
+        char c = *r->at; unsigned d = c >= '0' && c <= '9' ? (unsigned)(c - '0') : c >= 'a' && c <= 'f' ? (unsigned)(c - 'a') + 10 : c >= 'A' && c <= 'F' ? (unsigned)(c - 'A') + 10 : 99;
+        if (d >= base) break;
+        n = n * base + d;
+        if (n > most || (digits && k >= digits)) { r->at = from; return false; }
     }
-    freeaddrinfo(all);
+    if (!k || (!zeros && k > 1 && *from == '0')) { r->at = from; return false; }
+    *out = n; return true;
+}
+static bool read_v4(Reader *r, uint64_t *out) {
+    Reader was = *r; uint64_t all = 0, n;
+    for (int i = 0; i < 4; ++i) { if ((i && !take(r, '.')) || !number(r, 10, 3, false, 255, &n)) { *r = was; return false; } all = all << 8 | n; }
+    *out = all; return true;
+}
+/* Up to `room` parts of an IPv6 address, the last two perhaps as an IPv4 one: how many there were. */
+static int read_parts(Reader *r, unsigned *part, int room, bool *v4) {
+    *v4 = false;
+    for (int i = 0; i < room; ++i) {
+        uint64_t n; Reader was = *r;
+        if (i < room - 1) {
+            if ((!i || take(r, ':')) && read_v4(r, &n)) { part[i] = (unsigned)(n >> 16); part[i + 1] = (unsigned)(n & 65535); *v4 = true; return i + 2; }
+            *r = was;
+        }
+        if ((i && !take(r, ':')) || !number(r, 16, 4, true, 65535, &n)) { *r = was; return i; }
+        part[i] = (unsigned)n;
+    }
+    return room;
+}
+static bool read_v6(Reader *r, int64_t *hi, int64_t *lo) {
+    Reader was = *r; unsigned head[8] = {0}, tail[7] = {0}; bool v4;
+    int n = read_parts(r, head, 8, &v4);
+    if (n < 8) {
+        if (v4 || !take(r, ':') || !take(r, ':')) { *r = was; return false; }
+        int room = 8 - (n + 1), k = read_parts(r, tail, room, &v4);
+        for (int i = 0; i < k; ++i) head[8 - k + i] = tail[i];
+    }
+    uint64_t h = 0, l = 0;
+    for (int i = 0; i < 4; ++i) { h = h << 16 | head[i]; l = l << 16 | head[i + 4]; }
+    *hi = (int64_t)h; *lo = (int64_t)l; return true;
+}
+static void put_numbers(ClackVec *out, const int64_t v[6]) { out->elem_size = sizeof(int64_t); for (int i = 0; i < 6; ++i) clack_vec_push_raw(out, &v[i]); }
+/* what: 1 IPv4, 2 IPv6, 3 either, and 4 more with a port */
+bool clack_std_pure_net_parse(ClackString s, int64_t what, ClackVec *out) {
+    Reader r = {s.data, s.data + s.len}; int64_t v[6] = {0}; uint64_t n;
+    if (!s.len) return false;
+    if (what & 1 && read_v4(&r, &n)) {
+        v[0] = 4; v[2] = (int64_t)n;
+        if (!(what & 4) || (take(&r, ':') && number(&r, 10, 0, true, 65535, &n))) { v[3] = what & 4 ? (int64_t)n : 0; if (r.at == r.end) { put_numbers(out, v); return true; } }
+    }
+    r.at = s.data; v[3] = 0;
+    if (!(what & 2) || (what & 4 && !take(&r, '[')) || !read_v6(&r, &v[1], &v[2])) return false;
+    v[0] = 6;
+    if (what & 4) {
+        if (take(&r, '%')) { if (!number(&r, 10, 0, true, UINT32_MAX, &n)) return false; v[5] = (int64_t)n; }
+        if (!take(&r, ']') || !take(&r, ':') || !number(&r, 10, 0, true, 65535, &n)) return false;
+        v[3] = (int64_t)n;
+    }
+    if (r.at != r.end) return false;
+    put_numbers(out, v); return true;
+}
+static uint64_t eight(const uint8_t *b) { uint64_t n = 0; for (int i = 0; i < 8; ++i) n = n << 8 | b[i]; return n; }
+static void numbers_of(const struct sockaddr_storage *a, int64_t v[6]) {
+    memset(v, 0, 6 * sizeof *v); v[0] = 4;
+    if (a->ss_family == AF_INET) { const struct sockaddr_in *x = (const void *)a; v[2] = ntohl(x->sin_addr.s_addr); v[3] = ntohs(x->sin_port); }
+    if (a->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *x = (const void *)a;
+        v[0] = 6; v[1] = (int64_t)eight(x->sin6_addr.s6_addr); v[2] = (int64_t)eight(x->sin6_addr.s6_addr + 8);
+        v[3] = ntohs(x->sin6_port); v[4] = x->sin6_flowinfo; v[5] = x->sin6_scope_id;
+    }
+}
+static socklen_t address_of(const int64_t v[6], struct sockaddr_storage *a) {
+    memset(a, 0, sizeof *a);
+    if (v[0] == 4) { struct sockaddr_in *x = (void *)a; x->sin_family = AF_INET; x->sin_addr.s_addr = htonl((uint32_t)v[2]); x->sin_port = htons((uint16_t)v[3]); return sizeof *x; }
+    struct sockaddr_in6 *x = (void *)a; x->sin6_family = AF_INET6; x->sin6_port = htons((uint16_t)v[3]); x->sin6_flowinfo = (uint32_t)v[4]; x->sin6_scope_id = (uint32_t)v[5];
+    for (int i = 0; i < 16; ++i) x->sin6_addr.s6_addr[i] = (uint8_t)((uint64_t)v[i < 8 ? 1 : 2] >> (56 - 8 * (i & 7)));
+    return sizeof *x;
+}
+
+/* The system cannot be told to stop looking for a name. In a task a thread of its own looks, and whoever is there last clears up. */
+typedef struct { atomic_int users; int said[2]; char *host, port[8]; int r, e; struct addrinfo *all; } Look;
+static void look_now(Look *l) { struct addrinfo want = {.ai_socktype = SOCK_STREAM}; l->r = getaddrinfo(l->host, l->port, &want, &l->all); l->e = errno; }
+static void look_done(Look *l) {
+    if (atomic_fetch_sub(&l->users, 1) != 1) return;
+    if (l->all) freeaddrinfo(l->all);
+    for (int i = 0; i < 2; ++i) if (l->said[i] >= 0) close(l->said[i]);
+    clack_free(l->host); clack_free(l);
+}
+static void *look_there(void *x) { Look *l = x; look_now(l); (void)!write(l->said[1], "", 1); look_done(l); return NULL; }
+static int make_pipe(int v[2]);
+int64_t clack_std_sock_find(ClackString host, int64_t port, ClackVec *out) {
+    if (has_nul(host)) return HAS_NUL;
+    Look *l = clack_calloc(1, sizeof *l); pthread_t t; pthread_attr_t alone; bool there = false;
+    atomic_init(&l->users, 1); l->said[0] = l->said[1] = -1;
+    l->host = clack_alloc(host.len + 1); if (host.len) memcpy(l->host, host.data, host.len); l->host[host.len] = 0;
+    snprintf(l->port, sizeof l->port, "%d", (int)port);
+    if (clack_stoppable() && !make_pipe(l->said)) {
+        atomic_store(&l->users, 2);
+        pthread_attr_init(&alone); pthread_attr_setdetachstate(&alone, PTHREAD_CREATE_DETACHED);
+        there = !pthread_create(&t, &alone, look_there, l);
+        pthread_attr_destroy(&alone);
+        if (!there) atomic_store(&l->users, 1);
+        else if (!clack_wait_fd(l->said[0], false, -1)) { look_done(l); return -(int64_t)EINTR; }
+        else { char c; ssize_t n; AGAIN(n, read(l->said[0], &c, 1)); }
+    }
+    if (!there) look_now(l);
+    int64_t r = l->r == EAI_SYSTEM ? -(int64_t)l->e : l->r ? NO_HOST + (int64_t)l->r : 0;
+    for (struct addrinfo *a = r ? NULL : l->all; a; a = a->ai_next) {
+        struct sockaddr_storage to = {0}; int64_t v[6];
+        if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
+        memcpy(&to, a->ai_addr, a->ai_addrlen); numbers_of(&to, v); put_numbers(out, v);
+    }
+    look_done(l);
     return r;
 }
-static ClackString shown(const struct sockaddr_storage *a) {
-    char host[INET6_ADDRSTRLEN] = "", b[INET6_ADDRSTRLEN + 16]; int port = 0;
-    if (a->ss_family == AF_INET) { const struct sockaddr_in *v = (const void *)a; inet_ntop(AF_INET, &v->sin_addr, host, sizeof host); port = ntohs(v->sin_port); }
-    else if (a->ss_family == AF_INET6) { const struct sockaddr_in6 *v = (const void *)a; inet_ntop(AF_INET6, &v->sin6_addr, host, sizeof host); port = ntohs(v->sin6_port); }
-    else return none();
-    snprintf(b, sizeof b, "%s:%d", host, port);
-    return clack_str_from_cstr(b);
+ClackString clack_std_pure_net_why(int64_t code) { return clack_str_from_cstr(gai_strerror((int)(code - NO_HOST))); }
+/* what: 0 connect, 1 listen */
+int64_t clack_std_sock_open(ClackVec to, int64_t what, int64_t ms) {
+    struct sockaddr_storage a; socklen_t n = address_of((const int64_t *)(const void *)to.data, &a);
+    int s = new_socket(a.ss_family), on = 1;
+    if (s < 0) return FAIL;
+    if (what) setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    if (what ? bind(s, (struct sockaddr *)&a, n) < 0 || listen(s, 128) < 0 : connect_within(s, (struct sockaddr *)&a, n, ms) < 0) {
+        int64_t e = FAIL; close(s); return ms && e == -(int64_t)ETIMEDOUT ? LATE : e;
+    }
+    return clack_std_fd_wrap(s);
 }
-int64_t clack_std_sock_accept(int64_t h, ClackString *from) {
-    struct sockaddr_storage a; socklen_t n = sizeof a; int s;
-    AGAIN(s, accept(fd_of(h)->fd, (struct sockaddr *)&a, &n));
+int64_t clack_std_sock_path(ClackString at, int64_t what) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    if (has_nul(at)) return HAS_NUL_PATH;
+    if (at.len >= sizeof a.sun_path) return LONG_PATH;
+    if (at.len) memcpy(a.sun_path, at.data, at.len);
+    int s = new_socket(AF_UNIX);
+    if (s < 0) return FAIL;
+    if (what ? bind(s, (struct sockaddr *)&a, sizeof a) < 0 || listen(s, 128) < 0 : connect_within(s, (struct sockaddr *)&a, sizeof a, 0) < 0) { int64_t e = FAIL; close(s); return e; }
+    return clack_std_fd_wrap(s);
+}
+int64_t clack_std_sock_accept(int64_t h, ClackVec *from) {
+    struct sockaddr_storage a; socklen_t n; int s, fd = fd_of(h)->fd; int64_t v[6];
+    do { if (given_up(fd)) return FAIL; n = sizeof a; s = accept(fd, (struct sockaddr *)&a, &n); } while (s < 0 && errno == EINTR);
     if (s < 0) return FAIL;
     fcntl(s, F_SETFD, FD_CLOEXEC);
 #ifdef SO_NOSIGPIPE
@@ -1162,7 +1294,8 @@ int64_t clack_std_sock_accept(int64_t h, ClackString *from) {
 #ifdef __APPLE__
     fcntl(s, F_SETFL, fcntl(s, F_GETFL) & ~O_NONBLOCK);  /* here it takes that over from the listener; Rust sees the same, and says so */
 #endif
-    clack_str_drop(from); *from = n > sizeof(sa_family_t) ? shown(&a) : none();
+    if (n <= sizeof(sa_family_t)) a.ss_family = AF_UNIX;
+    numbers_of(&a, v); put_numbers(from, v);
     return clack_std_fd_wrap(s);
 }
 int64_t clack_std_sock_pair(int64_t *other) {
@@ -1177,10 +1310,17 @@ int64_t clack_std_sock_pair(int64_t *other) {
     *other = clack_std_fd_wrap(v[1]);
     return clack_std_fd_wrap(v[0]);
 }
-ClackString clack_std_sock_name(int64_t h, bool peer, int64_t *e) {
-    struct sockaddr_storage a; socklen_t n = sizeof a;
-    *e = (peer ? getpeername(fd_of(h)->fd, (struct sockaddr *)&a, &n) : getsockname(fd_of(h)->fd, (struct sockaddr *)&a, &n)) < 0 ? FAIL : 0;
-    return *e ? none() : shown(&a);
+static int name_of(int64_t h, bool peer, struct sockaddr *a, socklen_t *n) { return peer ? getpeername(fd_of(h)->fd, a, n) : getsockname(fd_of(h)->fd, a, n); }
+int64_t clack_std_sock_name(int64_t h, bool peer, ClackVec *out) {
+    struct sockaddr_storage a; socklen_t n = sizeof a; int64_t v[6];
+    if (name_of(h, peer, (struct sockaddr *)&a, &n) < 0) return FAIL;
+    numbers_of(&a, v); put_numbers(out, v); return 0;
+}
+ClackString clack_std_sock_path_of(int64_t h, bool peer, int64_t *e) {
+    struct sockaddr_un a; socklen_t n = sizeof a; memset(&a, 0, sizeof a);
+    *e = name_of(h, peer, (struct sockaddr *)&a, &n) < 0 ? FAIL : 0;
+    size_t most = n > offsetof(struct sockaddr_un, sun_path) ? n - offsetof(struct sockaddr_un, sun_path) : 0;
+    return *e || !most ? none() : text(a.sun_path, strnlen(a.sun_path, most));
 }
 /* what: 0 how long a read waits, 1 a write, 2 not at all, 3 no delay, 4 the end of one way or both */
 int64_t clack_std_sock_set(int64_t h, int64_t what, int64_t v) {
