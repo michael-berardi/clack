@@ -3184,6 +3184,23 @@ static void declared_alike(Sema *s) {
     for (int i=0;i<s->declared_count;i+=2) if (!same_signature(s,s->declared[i],s->declared[i+1])) duplicate(s,s->declared[i+1]->span,s->declared[i+1]->name);
 }
 static bool worked_out(Sema *,const Item *,const Expr *,int64_t *,int);
+/* What Clack has no such thing for says so once, and not with an error for each name of it. */
+static bool not_by_hand(Sema *s) {
+    static const char *const poll="a task is a thread in Clack, so nothing is polled by hand: `.await` waits for it, `join!` and `select!` for more than one, and `tokio::time::timeout` for so long",
+        *const alloc="Clack has one allocator, and a program cannot put another in its place";
+    SemaProgram *p=s->p;
+    for (int i=0;i<p->use_count;i++) {
+        const char *path=p->all_uses[i]->use_path; if (!path) continue;
+        if (eq(path,"std::future::poll_fn") || eq(path,"std::task::Poll") || eq(path,"std::task::Context") || eq(path,"std::task::Waker") || eq(path,"futures::future::poll_fn")) { error(s,"CL3005",p->all_uses[i]->span,poll,path); return true; }
+        if (eq(path,"std::alloc::GlobalAlloc")) { error(s,"CL3005",p->all_uses[i]->span,alloc,path); return true; }
+    }
+    for (int i=0;i<p->module_count;i++) for (int j=0;j<p->modules[i]->path_count;j++) {
+        Expr *e=p->modules[i]->paths[j]; if (e->path_len<3 || !eq(e->path_segs[0],"std")) continue;
+        if ((eq(e->path_segs[1],"future") && eq(e->path_segs[2],"poll_fn")) || (eq(e->path_segs[1],"task") && eq(e->path_segs[2],"Poll")) || (e->path_len>3 && eq(e->path_segs[2],"Future") && eq(e->path_segs[3],"poll"))) { error(s,"CL3005",e->span,poll,"poll"); return true; }
+    }
+    for (int i=0;i<p->impl_count;i++) if (p->all_impls[i]->trait_ref && p->all_impls[i]->trait_ref->name && eq(last(p->all_impls[i]->trait_ref->name),"GlobalAlloc")) { error(s,"CL3005",p->all_impls[i]->span,alloc,"GlobalAlloc"); return true; }
+    return false;
+}
 static void one_name_each(Sema *s) {
     sync_types(s);
     types_of_packages(s);
@@ -3201,6 +3218,11 @@ static void one_name_each(Sema *s) {
             if (a && t->arg_count && !a->generic_count) a=NULL;
             int64_t many; Item in={.module=(char *)stands_in(s->p->modules[i],t->span)}; Expr of={.kind=EXPR_IDENT,.str_val=t->name,.span=t->span};
             if (!it && !a && n==t->name && !t->arg_count && !library_type(n) && worked_out(s,&in,&of,&many,0)) { char *c=arena_alloc(s->a,24); snprintf(c,24,"%lld",(long long)many); t->name=c; break; }  /* `Buf<LEN>` */
+            if (!it && !a && n==t->name && !library_type(n)) {  /* `use std::str::Chars;`: see iterators_kept.h */
+                Item *from=NULL;
+                for (int k=0;k<s->p->use_count && !from;k++) { Item *u=s->p->all_uses[k]; if (eq(u->name,n) && same_module(u->module,in.module) && (!strncmp(u->use_path,"std::str::",10) || !strncmp(u->use_path,"std::slice::",12) || !strncmp(u->use_path,"std::vec::",10) || !strncmp(u->use_path,"std::iter::",11))) from=u; }
+                if (from) { t->name=(char *)from->use_path; break; }
+            }
             if (it) t->name=it->name;
             else if (!a && !library_type(n) && (n==t->name || in_program(s,t->name))) error(s,"CL3003",t->span,"there is no type of this name",n);
             if (!a) break;
@@ -3547,6 +3569,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     if (abstract) traits_of_language(&s,methods);
     ordering(&s);
     unique_names(&s);
+    if (not_by_hand(&s)) return false;
     one_name_each(&s); declared_alike(&s); uses_exist(&s);
     serde_names(&s); numbers(&s); lengths(&s);
     if (abstract && !diags->error_count) {

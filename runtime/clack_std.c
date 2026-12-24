@@ -1088,14 +1088,41 @@ static int64_t ways(Plan *p, int64_t *how, int ours[3], int theirs[3]) {
     }
     return 0;
 }
+#ifdef __APPLE__
+#include <spawn.h>
+/* What needs nothing between fork and exec: fork copies the map of the whole memory and stops malloc for it, 10 ms and more in a
+   big program; this does not. 0 or an errno; -1 when it takes a fork: another user, or a name that is looked up elsewhere. */
+static int spawn_it(Plan *p, pid_t *pid) {
+    bool path = strchr(p->program, '/') != NULL;
+    if (p->uid >= 0 || p->gid >= 0 || (!path && p->envp) || (p->dir && path && *p->program != '/')) return -1;
+    for (int i = 0; i < 3; ++i) if (p->io[i] >= 0 && p->io[i] < 3 && p->io[i] != i) return -1;
+    posix_spawn_file_actions_t files; posix_spawnattr_t how; sigset_t none, usual; short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+    int e = posix_spawn_file_actions_init(&files);
+    if (e) return e;
+    if ((e = posix_spawnattr_init(&how))) { posix_spawn_file_actions_destroy(&files); return e; }
+    for (int i = 0; i < 3 && !e; ++i) if (p->io[i] >= 0) e = p->io[i] == i ? posix_spawn_file_actions_addinherit_np(&files, i) : posix_spawn_file_actions_adddup2(&files, p->io[i], i);
+    if (!e && p->dir) e = posix_spawn_file_actions_addchdir_np(&files, p->dir);
+    if (!e && p->group >= 0) { flags |= POSIX_SPAWN_SETPGROUP; e = posix_spawnattr_setpgroup(&how, (pid_t)p->group); }
+    sigemptyset(&none); sigemptyset(&usual); sigaddset(&usual, SIGPIPE);
+    if (!e) e = posix_spawnattr_setsigmask(&how, &none);
+    if (!e) e = posix_spawnattr_setsigdefault(&how, &usual);
+    if (!e) e = posix_spawnattr_setflags(&how, flags);
+    if (!e) { pthread_rwlock_rdlock(&env_lock); e = posix_spawnp(pid, p->program, &files, &how, p->argv, p->envp ? p->envp : environ); pthread_rwlock_unlock(&env_lock); }
+    posix_spawnattr_destroy(&how); posix_spawn_file_actions_destroy(&files);
+    return e;
+}
+#else
+static int spawn_it(Plan *p, pid_t *pid) { (void)p; (void)pid; return -1; }
+#endif
 int64_t clack_std_proc_spawn(ClackString program, ClackVec *args, ClackVec *envs, ClackVec *how, ClackString dir, bool hold, ClackVec *out) {
     Plan p; int ours[3] = {-1, -1, -1}, theirs[3] = {-1, -1, -1}, said[2] = {-1, -1};
     if (!plan(&p, program, args, envs, how, dir)) return HAS_NUL;
     clack_io_flush();
     int64_t r = ways(&p, (int64_t *)(void *)how->data, ours, theirs);
-    if (!r && make_pipe(said) < 0) r = FAIL;
-    pid_t pid = -1;
-    if (!r) {
+    pid_t pid = -1; int none = !r && !hold ? spawn_it(&p, &pid) : -1;  /* what did not start, or -1: with a fork */
+    if (none > 0) r = -(int64_t)none;
+    if (none < 0 && !r && make_pipe(said) < 0) r = FAIL;
+    if (none < 0 && !r) {
         pthread_rwlock_rdlock(&env_lock);
         pid = fork();
         if (!pid) {
@@ -1109,7 +1136,7 @@ int64_t clack_std_proc_spawn(ClackString program, ClackVec *args, ClackVec *envs
         pthread_rwlock_unlock(&env_lock);
     }
     if (said[1] >= 0) close(said[1]);
-    if (!r) {
+    if (none < 0 && !r) {
         int e = 0; ssize_t n; AGAIN(n, read(said[0], &e, sizeof e));
         if (n == (ssize_t)sizeof e) { int raw; pid_t w; AGAIN(w, waitpid(pid, &raw, 0)); r = -(int64_t)e; }
     }

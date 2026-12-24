@@ -193,6 +193,11 @@ The same on Linux, in Debian 13 on that Mac:
 
 `async fn`, `.await`, `task::spawn`, `task::timeout`, `join!` and `select!` build without an event loop: a task is a thread. `std::http` covers what most clients of web services need. See [async, tasks and HTTP](async.md), including where it differs from tokio and reqwest.
 
+Two things of Rust are not there, and `clack check` says so:
+
+- **Nothing is polled by hand.** `Future::poll`, `poll_fn`, `Poll` and `Context` need an event loop. Use `.await`, `join!`, `select!` or a timeout.
+- **One allocator.** `#[global_allocator]` and `GlobalAlloc` cannot put another in its place.
+
 ## Closures
 
 Closures and iterator chains are written as in Rust and mean the same:

@@ -433,6 +433,7 @@ struct Expr {
     size_t str_len;
     char *num_suffix;
     bool lent_cut;        /* one of a list, after a `&`: the borrow checker keeps the list as it is meanwhile, and nothing is copied */
+    bool each_lent;         /* a `for` over references: its name is handed on as the `&&T` that it is in Rust */
     bool own_arms;          /* an `if` or `match`: one arm gives a text of its own, so all do */
     bool in_loop;           /* `m.iter_mut()` that a `for` goes over */
     bool of_range;        /* `x[a..b]`, which is written as x.slice(a, b): a new value, not the place */

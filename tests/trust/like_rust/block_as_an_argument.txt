@@ -1,0 +1,34 @@
+- 0
+[1, 2]
+[3]
+[4, 5]
+- 1
+f a 3
+drop b
+drop a
+next
+drop c
+3
+f d 1
+drop d
+end
+- 2
+f a
+drop a
+f b
+drop b
+f c
+drop c
+t d
+drop d
+t e
+drop e
+m h i
+1
+drop i
+drop h
+drop j
+1
+f k
+drop k
+end
