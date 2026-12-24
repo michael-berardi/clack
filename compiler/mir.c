@@ -816,6 +816,9 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
                 l->f->locals[field].is_copy=false;
             }
             bind_pattern(l,p->subpats[i],"_",field,e,mut,keep);
+            TypeExpr *part=binds_copies(l,e)?NULL:full_type(l,field);
+            if (part && part->kind==TY_NAMED) NAMED(k,l->s->types,part->name) if (type_at(l->s,k)->is_linear) { l->f->locals[field].is_linear=true; l->f->locals[field].is_copy=false; }
+            if (!keep && p->subpats[i]->kind==PAT_WILDCARD && l->f->locals[field].is_linear && !binds_copies(l,e)) emit(l,MIR_DROP,-1,field,-1,e)->str_val="scope_end";  /* `_` leaves it unused */
         }
         if (!keep && p->kind!=PAT_SLICE && value>=0 && !l->f->locals[value].is_copy && !frozen_root(l,e) && (l->f->locals[value].is_linear || takes(l,p,full_type(l,value)))) {
             if (p->sub_count) emit(l,MIR_MOVE,-1,value,-1,e);
