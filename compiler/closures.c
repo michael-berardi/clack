@@ -1362,8 +1362,8 @@ static Expr *collected(X *x,Chain *c) {
     x->cur=cur; x->loops=depth; x->home=was; return id(x,end.a);
 }
 static void become(Expr *e,Expr *b) {
-    Span at=e->span; b->loose=b->kind==EXPR_BLOCK && !b->here; TypeExpr *want=e->want; bool awaited=e->awaited,scope=e->stop_scope;
-    *e=*b; e->span=at; if (!e->want) e->want=want;
+    Span at=e->span; b->loose=b->kind==EXPR_BLOCK && !b->here; TypeExpr *want=e->want,*result=e->result; bool awaited=e->awaited,scope=e->stop_scope;
+    *e=*b; e->span=at; if (!e->want) e->want=want; if (!e->result) e->result=result;
     e->awaited|=awaited; e->stop_scope|=scope;  /* what was written after the call, or around it, stays */
 }
 static X *start(const ClosureEnv *v,Expr *e) {

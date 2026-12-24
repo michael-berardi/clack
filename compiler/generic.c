@@ -864,6 +864,17 @@ static void meet(G *g, T *got, T *want) {
     if (want->kind == TY_REF) { meet(g, got, want->inner); return; }
     if (got->kind == want->kind && got->arg_count == want->arg_count && (got->kind != TY_NAMED || eq(got->name, want->name))) for (int i = 0; i < got->arg_count; ++i) meet(g, got->args[i], want->args[i]);
 }
+/* A number without a type is given as this `dyn`: it is the one that has the traits, and an i64 or f64 where more than one has them. */
+static void number_for(G *g, T *of, T *dyn) {
+    bool whole = of->name == INT; const char *const as[] = {whole ? "i64" : "f64", whole ? "i32" : "f32"};
+    for (int i = 0; i < dyn->arg_count && is_open(resolve(of)); ++i) { Sub *s; implements(g, of, dyn->args[i], &s, NULL); }
+    for (int k = 0; k < 2 && is_open(resolve(of)); ++k) {
+        T *t = named(g, as[k], 0, NULL, NULL); bool has = true;
+        for (int i = 0; i < dyn->arg_count; ++i) has &= implements(g, t, dyn->args[i], NULL, NULL) != NO;
+        if (has) try_unify(g, of, t);
+    }
+    if (is_open(resolve(of))) try_unify(g, of, named(g, as[0], 0, NULL, NULL));
+}
 static bool ends(Expr *e);
 static bool value_branches(Expr *e) { return e->kind == EXPR_IF || e->kind == EXPR_MATCH || ((e->kind == EXPR_BLOCK || e->kind == EXPR_UNSAFE) && (e->tail_expr || e->then_branch)); }
 /* A closure parameter that is written out where the function is called: `Fn(A) -> B` as closures.c has it. */
@@ -915,7 +926,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
     T *to = box_of(want), *from = box_of(got);
     bool boxed = to && to->kind == TY_DYN;
     if (!boxed && want->kind == TY_REF) { to = resolve(want->inner); from = got->kind == TY_REF ? resolve(got->inner) : got; }
-    if (to && to->kind == TY_DYN && from && from->kind == TY_INFER && from->name) { try_unify(g, from, named(g, from->name == INT ? "i64" : "f64", 0, NULL, NULL)); from = resolve(from); }  /* `&5` */
+    if (to && to->kind == TY_DYN && from && from->kind == TY_INFER && from->name) { number_for(g, from, to); from = resolve(from); }  /* `&5` */
     if (to && to->kind == TY_DYN && from && !is_open(from)) {
         if (value_branches(e)) return;  /* each branch did so for itself */
         if (from->kind == TY_DYN && (boxed || (got->is_mut == want->is_mut && !want->is_mut))) {  /* what one says of its types, the other says too */
@@ -3509,6 +3520,36 @@ static Item *dyn_item(G *g, Dyn *d, int way) {
     return it;
 }
 /* The type as the later stages know it. */
+/* Whether there is a `&` among the arguments of this type, and each one is a `&'static`: 1; 0 where one is not, or a closure or a `dyn` may have one; -1 without any. */
+static int lasting(G *g, T *t) {
+    t = resolve(t);
+    if (!t) return -1;
+    if (t->kind == TY_DYN || t->kind == TY_FN || t->kind == TY_INFER || (t->kind == TY_REF && !t->lasts) || kept_of(g, t)) return 0;
+    int all = t->kind == TY_REF ? 1 : -1, one = t->inner ? lasting(g, t->inner) : -1;
+    if (!one) return 0;
+    if (one > 0) all = 1;
+    for (int i = 0; i < t->arg_count; ++i) { if (!(one = lasting(g, t->args[i]))) return 0; if (one > 0) all = 1; }
+    return all;
+}
+/* Whether what is written in this type itself has a `&` that need not last: `struct G<'a, T> { a: &'a str, t: T }`. */
+static bool own_ref(G *g, T *t, int deep);
+static bool own_refs(G *g, Item *it, int deep) {
+    if (!it) return false;
+    if (deep > 6) return true;
+    for (int i = 0; i < it->field_count; ++i) if (own_ref(g, it->fields[i].type, deep)) return true;
+    for (int i = 0; i < it->variant_count; ++i) {
+        for (int k = 0; k < it->variants[i].tuple_count; ++k) if (own_ref(g, it->variants[i].tuple_types[k], deep)) return true;
+        for (int k = 0; k < it->variants[i].struct_field_count; ++k) if (own_ref(g, it->variants[i].struct_fields[k].type, deep)) return true;
+    }
+    return false;
+}
+static bool own_ref(G *g, T *t, int deep) {
+    t = resolve(t);
+    if (!t) return false;
+    if (t->kind == TY_DYN || t->kind == TY_FN || (t->kind == TY_REF && !t->lasts) || own_ref(g, t->inner, deep)) return true;
+    for (int i = 0; i < t->arg_count; ++i) if (own_ref(g, t->args[i], deep)) return true;
+    return t->kind == TY_NAMED && own_refs(g, type_item(g, t), deep + 1);
+}
 static T *conc(G *g, T *t) {
     t = resolve(t);
     if (!t) return NULL;
@@ -3526,6 +3567,7 @@ static T *conc(G *g, T *t) {
     if (it) {
         t = settled(g, t);
         T *r = NEW(T); *r = *t; r->args = NULL; r->arg_count = 0; r->name = type_copy(g, t)->name;
+        r->holds_lasting = lasting(g, t) == 1 && !own_refs(g, it, 0);
         return r;
     }
     if (!t->inner && !t->arg_count) return t;

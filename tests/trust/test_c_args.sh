@@ -82,3 +82,20 @@ CL
   "$clack" build -o "$tmp/o" "$tmp/objc" > "$tmp/log" 2>&1 || { echo "FAIL build of messages"; cat "$tmp/log"; exit 1; }
   [ "$("$tmp/o")" = "true true" ] && echo "ok   Objective-C messages" || { echo "FAIL messages"; "$tmp/o"; exit 1; }
 fi
+# With options for C the whole headers of the system are read, which have a `struct rlimit` of their own: the program's is another.
+mkdir -p "$tmp/tags/src"
+printf '[package]\nname = "tags"\nversion = "0.1.0"\n[build]\nc_flags = ["-DNOTHING=1"]\n' > "$tmp/tags/clack.toml"
+cat > "$tmp/tags/src/main.clack" <<'CL'
+#[derive(Clone, Debug, PartialEq)]
+struct rlimit { rlim_cur: u64, names: Vec<String> }
+#[derive(Clone, Copy, Debug)]
+enum timeval { Never, At(u64) }
+struct div_t<T> { quot: T }
+fn main() {
+    let a = rlimit { rlim_cur: 3, names: vec!["a".to_string()] };
+    let all = vec![a.clone(), a];
+    println!("{:?} {:?} {:?} {}", all[0], timeval::At(2), timeval::Never, div_t { quot: 4 }.quot);
+}
+CL
+"$clack" build -o "$tmp/t" "$tmp/tags" > "$tmp/log" 2>&1 || { echo "FAIL build of types named as C's"; cat "$tmp/log"; exit 1; }
+[ "$("$tmp/t")" = 'rlimit { rlim_cur: 3, names: ["a"] } At(2) Never 4' ] && echo "ok   types named as those of C's headers" || { echo "FAIL types named as C's"; "$tmp/t"; exit 1; }
