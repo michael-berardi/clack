@@ -1502,6 +1502,15 @@ static TypeExpr *place_type(Lower *l,Expr *e) {
     if (e->kind==EXPR_INDEX) return e->rhs && e->rhs->kind!=EXPR_RANGE?element_type(l,place_type(l,base)):NULL;
     return full_type(l,local_named(l,e));
 }
+/* `v[a..b]` of what is known to be a list. Code generation is told: only what is lent here is not copied there. */
+static bool list_cut(Lower *l,Expr *e) {
+    if (!e || e->kind!=EXPR_METHOD_CALL || !e->of_range || !eq(name(e),"slice")) return false;
+    Expr *of=e->callee?e->callee:e->lhs; const char *said=ty(e);
+    TypeExpr *t=behind_refs(of->full && complete(of->full)?of->full:of->known && complete(of->known)?of->known:place_type(l,of));
+    if (t && t->kind!=TY_INFER) e->lent_cut=t->kind==TY_SLICE || t->kind==TY_ARRAY || (t->kind==TY_NAMED && eq(t->name,"Vec"));
+    else e->lent_cut=eq(said,"Vec") || !strncmp(said,"Vec<",4) || *said=='[';
+    return e->lent_cut;
+}
 /* Whether a place lies behind a reference that is in a field or an element on the way, as `w.h.p` does where w.h is a `&mut`:
  * 1 yes, 0 no, -1 not known. */
 static int behind_field(Lower *l,Expr *e) {
@@ -2182,8 +2191,12 @@ static int lower_any(Lower *l,Expr *e) {
         else if (e->kind==EXPR_INDEX) typed(l,dst,behind_refs(full_type(l,x)));
         return dst;
     case EXPR_UNARY: case EXPR_CAST: case EXPR_FIELD: case EXPR_TRY: {
-        Expr *from=e->callee?e->callee:operand(e);
-        x=e->kind==EXPR_CAST?lower_value(l,from,e->cast_type && e->cast_type->kind==TY_REF?e->cast_type:NULL):lower(l,from);
+        Expr *from=e->callee?e->callee:operand(e),*cut=NULL;
+        if (e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref && list_cut(l,from)) {  /* `&v[a..b]` lends v, as `&v[a]` does */
+            cut=arena_alloc(l->a,sizeof(*cut)); *cut=(Expr){.kind=EXPR_INDEX,.span=from->span,.lhs=from->callee?from->callee:from->lhs,.rhs=from->arg_count?from->args[0]:NULL,.resolved_type=from->resolved_type};
+            x=lower(l,cut->lhs); for (int i=0;i<from->arg_count && open_block(l);i++) lower(l,from->args[i]);
+        }
+        else x=e->kind==EXPR_CAST?lower_value(l,from,e->cast_type && e->cast_type->kind==TY_REF?e->cast_type:NULL):lower(l,from);
         if (open_block(l) && e->kind==EXPR_TRY) x=take_receiver(l,x,from);
         if (!open_block(l)) return -1;
         /* `(*r).a` reads one field, not all of `*r`. */
@@ -2211,6 +2224,7 @@ static int lower_any(Lower *l,Expr *e) {
         if (e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref) changes(l,operand(e),false);
         MirOp op=e->op==TOK_AMP?(e->is_mut_ref?MIR_BORROW_MUT:MIR_BORROW_SHARED):MIR_UNOP;
         TypeExpr *of=full_type(l,x),*result=NULL;
+        if (cut) of=behind_refs(of);
         if (op!=MIR_UNOP) { result=new_type(l,TY_REF,NULL,or_unsaid(l,of)); result->is_mut=e->is_mut_ref; }
         else if (dereference(e)) { result=of && of->kind==TY_REF?of->inner:of; if (result==of && of && of->raw && !l->d->error_count) clack_no_star(l->d,e); }
         else if (e->kind==EXPR_FIELD) result=field_type(l,of,name(e));
@@ -2221,7 +2235,7 @@ static int lower_any(Lower *l,Expr *e) {
         TokenKind kind=e->op;
         char *part=e->kind==EXPR_FIELD?name(e):NULL;
         if (op==MIR_BORROW_MUT || op==MIR_BORROW_SHARED) {
-            Expr *place=operand(e);
+            Expr *place=cut?cut:operand(e);
             bool through;
             int root=place_root(l,place,&through);
             if (root>=0) {
@@ -2249,7 +2263,8 @@ static int lower_any(Lower *l,Expr *e) {
             else if (op==MIR_BORROW_SHARED && (l->f->ast_item->for_static || clack_constant(place) || clack_lasts(l->s,place,names_local,l))) x=-1;  /* `&0` is there as long as the program runs, as in Rust */
             else x=kept_here(l,x,place);
         }
-        MirInst *un=emit(l,op,dst,x,-1,e); un->bin_op=kind; un->str_val=name(e); un->part=part;
+        Expr *said_as=e; if (cut) { said_as=arena_alloc(l->a,sizeof(*e)); *said_as=*e; said_as->lhs=NULL; said_as->rhs=cut; }
+        MirInst *un=emit(l,op,dst,x,-1,said_as); un->bin_op=kind; un->str_val=name(e); un->part=part;
         if (e->kind==EXPR_TRY && x>=0 && l->f->locals[x].is_linear) used_up(l,x,e);
         if (e->kind==EXPR_FIELD && open_block(l)) {  /* `p.a.x` is read through `p.a`: of `p` only `a.x` is used */
             char *path=field_path(l,e); Expr *first=e; int root; bool through;

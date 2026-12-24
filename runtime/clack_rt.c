@@ -444,6 +444,16 @@ ClackString clack_str_trimmed(ClackString s) {
     while (j > i && ascii_space(s.data[j - 1])) --j;
     return clack_str_part(s, i, j);
 }
+ClackString clack_str_trimmed_start(ClackString s) {
+    size_t i = 0;
+    while (i < s.len && ascii_space(s.data[i])) ++i;
+    return clack_str_part(s, i, s.len);
+}
+ClackString clack_str_trimmed_end(ClackString s) {
+    size_t j = s.len;
+    while (j && ascii_space(s.data[j - 1])) --j;
+    return clack_str_part(s, 0, j);
+}
 ClackString clack_str_zero(ClackString s) { return !s.len ? clack_str_new() : s.data[s.len] ? clack_str_clone(s) : CLACK_STR(s.data, s.len); }
 ClackString clack_str_trim(ClackString s) {
     size_t i = 0, j = s.len;

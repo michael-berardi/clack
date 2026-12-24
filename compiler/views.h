@@ -82,7 +82,7 @@ static TypeExpr *type_of(Views *v,Expr *e) {
     if (e->kind==EXPR_FIELD) return of_field(v,e);
     if (e->kind==EXPR_INDEX) return e->rhs && e->rhs->kind!=EXPR_RANGE?element_type(v->l,type_of(v,e->lhs?e->lhs:e->callee)):NULL;
     if (dereference(e)) { TypeExpr *t=type_of(v,operand(e)); return t && t->kind==TY_REF?t->inner:t; }
-    if (e->kind==EXPR_METHOD_CALL && !e->arg_count && (eq(name(e),"trim") || eq(name(e),"as_str")) && is_text(v,e->callee?e->callee:e->lhs)) return new_type(v->l,TY_REF,NULL,new_type(v->l,TY_NAMED,"String",NULL));
+    if (e->kind==EXPR_METHOD_CALL && !e->arg_count && (clack_trims(name(e)) || eq(name(e),"as_str")) && is_text(v,e->callee?e->callee:e->lhs)) return new_type(v->l,TY_REF,NULL,new_type(v->l,TY_NAMED,"String",NULL));
     return e->full;
 }
 static bool is_text(Views *v,Expr *e) {
@@ -104,7 +104,7 @@ static Root place_of(Views *v,Expr *e) {
 static unsigned char *field_texts(Views *v,Expr *e);
 /* What has come into the list, the option or the like that this place holds. */
 static unsigned char *texts_in(Views *v,Expr *e) {
-    while (e && (dereference(e) || (e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref))) e=operand(e);
+    while (e && (dereference(e) || (e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref) || e->lent_cut)) e=e->lent_cut?e->callee?e->callee:e->lhs:operand(e);
     Held *h=held_as(v,e); if (h) return h->inside==v->inside?h->texts:NULL;
     if (e && e->kind==EXPR_INDEX && e->rhs && e->rhs->kind!=EXPR_RANGE) { Expr *list=e->lhs?e->lhs:e->callee; TypeExpr *one=element_type(v->l,type_of(v,list)); return one && of_views(v,one)==1?texts_in(v,list):NULL; }
     return e && e->kind==EXPR_FIELD?field_texts(v,e):NULL;
@@ -119,7 +119,7 @@ static bool in_views(Views *v,Expr *list) { const unsigned char *texts=texts_in(
 static bool cuts(Views *v,Expr *e) {
     Expr *on=e->callee?e->callee:e->lhs; const char *n=name(e);
     if (e->kind!=EXPR_METHOD_CALL || !on || !is_text(v,on) || method_of(v->l,said(v->l,on),n)) return false;
-    return eq(n,"slice") || (eq(n,"trim") && !e->arg_count);
+    return eq(n,"slice") || (clack_trims(n) && !e->arg_count);
 }
 /* `s.slice(a, b)` by that name is not from Rust: it has always been a text of its own, while s goes on to be changed. */
 static bool new_text(Expr *e) { return e->kind==EXPR_METHOD_CALL && !e->of_range && eq(name(e),"slice"); }
@@ -455,6 +455,7 @@ static void goes(Views *v,Expr *e,Goes to) {
         if (e->op==TOK_STAR) { if (is_text(v,e) || is_text(v,of)) { Root from=cut_from(v,of); looks_at(v,of); if (from==LASTS) part_goes(v,e,to,from,false); else comes(v,to,NOT_KNOWN); } else { looks_at(v,of); comes(v,to,is_number(e)?0:NOT_KNOWN); } return; }
         if (e->op!=TOK_AMP) { looks_at(v,of); return; }
         while (of->kind==EXPR_BLOCK && !of->stmt_count && !of->here && of->tail_expr) of=of->tail_expr;
+        if (of->lent_cut) { looks_at(v,of->callee?of->callee:of->lhs); for (int i=0;i<of->arg_count;i++) looks_at(v,of->args[i]); comes(v,to,NOT_KNOWN); return; }
         if (!is_text(v,of)) { text_goes(v,of,looked); comes(v,to,NOT_KNOWN); return; }
         if (of->kind!=EXPR_IDENT && of->kind!=EXPR_FIELD && of->kind!=EXPR_INDEX && !dereference(of)) { text_goes(v,of,to); return; }
         Root from=cut_from(v,of); looks_at(v,of);
@@ -555,7 +556,7 @@ static Expr *given_expr(const MirInst *in) {
 }
 /* A call of the library that gives what was in `from`: `o.unwrap()` and the like, or a part of a view. */
 static bool hands_on(Lower *l,const MirInst *in,int from) {
-    static const char *const through[]={"unwrap","expect","unwrap_or","unwrap_or_default","or","cloned","copied",NULL},*const part[]={"slice","trim","as_str","lines","split",NULL},*const taken[]={"pop","remove","swap_remove",NULL};
+    static const char *const through[]={"unwrap","expect","unwrap_or","unwrap_or_default","or","cloned","copied",NULL},*const part[]={"slice","trim","trim_start","trim_end","as_str","lines","split",NULL},*const taken[]={"pop","remove","swap_remove",NULL};
     if (!in->expr_ref || !library_method(l,in->expr_ref,in->str_val)) return false;
     if (from>=0 && in->expr_ref->text==TEXT_VIEW && l->f->locals[from].parts && one_of_these(in->str_val,taken)) return true;  /* out of a list of parts */
     return one_of_these(in->str_val,through) || (from>=0 && one_of_these(in->str_val,part) && lent_text(l->f->locals[from].full));
@@ -588,7 +589,7 @@ static void parts_of(Lower *l) {
                 else if (in->op==MIR_CALL) {
                     if (in->dst>=0 && e && e->text==TEXT_VIEW && !l->f->locals[in->dst].parts && gives_list(e) && library_method(l,e,in->str_val)) l->f->locals[in->dst].full=list_of_views(l);
                     if (any && into>=0 && (eq(in->str_val,"push") || eq(in->str_val,"insert")) && library_method(l,e,in->str_val)) has_parts(l,into,false,&more);  /* `v.push(part)` */
-                    if (e && (e->text==TEXT_VIEW || (e->text==TEXT_SAME && !copied_text(e->callee?e->callee:e->lhs)) || (any && !copied_text(e) && (constructor(l,e,in->str_val) || hands_on(l,in,-1))))) has_parts(l,in->dst,e->text==TEXT_VIEW && !e->means && (eq(in->str_val,"slice") || eq(in->str_val,"trim") || eq(in->str_val,"as_str")),&more);
+                    if (e && (e->text==TEXT_VIEW || (e->text==TEXT_SAME && !copied_text(e->callee?e->callee:e->lhs)) || (any && !copied_text(e) && (constructor(l,e,in->str_val) || hands_on(l,in,-1))))) has_parts(l,in->dst,e->text==TEXT_VIEW && !e->means && (eq(in->str_val,"slice") || clack_trims(in->str_val) || eq(in->str_val,"as_str")),&more);
                     any=false;
                 } else if (in->op==MIR_NOP && eq(in->str_val,"aggregate")) { if (any && e && e->kind==EXPR_TUPLE) has_parts(l,in->dst,false,&more); any=false; }
             }

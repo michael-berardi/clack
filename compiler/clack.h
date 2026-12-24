@@ -405,6 +405,7 @@ struct Expr {
     char *str_val;
     size_t str_len;
     char *num_suffix;
+    bool lent_cut;        /* one of a list, after a `&`: the borrow checker keeps the list as it is meanwhile, and nothing is copied */
     bool of_range;        /* `x[a..b]`, which is written as x.slice(a, b): a new value, not the place */
     char **path_segs;
     int path_len;
@@ -961,6 +962,7 @@ bool clack_is_library_fn(const char *path);
 const char *clack_library_type(const char *path);  /* what a library function returns; NULL when there is none of that name */
 /* How many arguments a method of a library type (`of` is its name, as `Vec` or `i64`) or a function (`of` is "Vec::", "fs::") takes; false when there is none of that name. */
 bool clack_constant(const Expr *e);  /* a number, a bool or a character that is written out */
+bool clack_trims(const char *name);  /* trim, trim_start or trim_end */
 bool clack_empty_list(const Expr *e);  /* `[]` */
 /* Whether `&e` is there as long as the program runs (lasting.h). `local`: whether this names a variable. */
 bool clack_lasts(const SemaProgram *p,const Expr *e,bool (*local)(void *,const Expr *),void *at);
