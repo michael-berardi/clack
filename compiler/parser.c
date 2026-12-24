@@ -270,6 +270,8 @@ static void item_attr(Parser *p, Item *it, const Attr *a) {
     if (!strcmp(s, "linear")) it->is_linear = true;
     if (!strcmp(s, "derive") && (attr_has(a, "Default") || attr_has(a, "PartialOrd") || attr_has(a, "Ord"))) p->module->abstract = true;
     if (!strcmp(s, "repr") && attr_has(a, "C")) it->is_repr_c = true;
+    static const char *const widths[] = {"u8","i8","u16","i16","u32","i32","u64","i64","usize","isize",NULL};
+    for (int i = 0; widths[i] && !strcmp(s, "repr"); ++i) if (attr_has(a, widths[i])) it->repr = widths[i];
     if (!strcmp(s, "copy") || (!strcmp(s, "derive") && attr_has(a, "Copy"))) it->is_copy = true;
 }
 /* One attribute of an item, a field or a variant, added to its list. `cfg_attr(c, a, b)` is `#[a] #[b]` where c holds and nothing where it does not. */

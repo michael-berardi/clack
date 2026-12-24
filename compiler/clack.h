@@ -677,6 +677,7 @@ struct Item {
     int field_count;
     bool is_linear;
     bool is_repr_c;
+    const char *repr;       /* `#[repr(u8)]`: the type of the number of a variant */
     bool is_copy;
     /* Enum */
     bool numbered;          /* a variant says its number: that is not its place among them */
