@@ -744,6 +744,11 @@ typedef struct ClackCmdOutput {
     bool ok;
 } ClackCmdOutput;
 
+/* The arguments of a test program are those of Rust's: names to look for, --exact, --skip, --ignored, --include-ignored, --list, --nocapture. */
+typedef struct { int argc; char **argv; bool json, exact, loud, list, only_ignored, also_ignored, bad; } ClackTestArgs;
+ClackTestArgs clack_test_args(int argc, char **argv);
+/* 0: not asked for; 1: to be run; 2: only named, as it is marked #[ignore]. */
+int clack_test_takes(const ClackTestArgs *asked, const char *path, bool ignored);
 ClackCmdOutput clack_proc_run(ClackString program, ClackVec args, ClackString cwd);
 ClackCmdOutput clack_proc_run_timeout(ClackString program, ClackVec args, ClackString cwd, int64_t timeout_ms);
 ClackString clack_proc_run_batch(ClackString cmds_json, int64_t max_parallel);

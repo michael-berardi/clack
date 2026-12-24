@@ -5957,6 +5957,12 @@ static void test_runner(CG *g) {
         if (!fn->package && (fn->is_test || attr(fn,"test"))) line(g,"%s,",quote(g,shown_name(g,fn)));
     }
     line(g,"NULL"); g->indent--; line(g,"};");
+    line(g,"static const char *const paths[] = {"); g->indent++;  /* what a filter is compared with, as in Rust */
+    for (int i=0;i<g->p->fn_count;i++) {
+        Item *fn=g->p->all_fns[i];
+        if (!fn->package && (fn->is_test || attr(fn,"test"))) line(g,"%s,",quote(g,fn->module?fmt(g,"%s::%s",fn->module,fn->source_name?fn->source_name:fn->name):fn->source_name?fn->source_name:fn->name));
+    }
+    line(g,"NULL"); g->indent--; line(g,"};");
     /* `#[ignore]` is not run; `#[should_panic]` passes when the test ends with a panic, with the `expected` text in it if one is given. */
     line(g,"static const struct { bool ignored; const char *panics; } marks[] = {"); g->indent++;
     for (int i=0;i<g->p->fn_count;i++) {
@@ -5973,13 +5979,18 @@ static void test_runner(CG *g) {
     sb_push_str(g->out,
         "    const char *mode = getenv(\"CLACK_TEST_JSON\");\n"
         "    bool json = mode && !strcmp(mode, \"1\");\n"
-        "    for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], \"--json\")) json = true;\n"
-        "    int passed = 0, failed = 0, ignored = 0;\n"
+        "    ClackTestArgs asked = clack_test_args(argc, argv);\n"
+        "    if (asked.bad) return 2;\n"
+        "    json |= asked.json;\n"
+        "    int passed = 0, failed = 0, ignored = 0, shown = 0, code = 0;\n"
         "    if (json) printf(\"{\\\"schema_version\\\":\\\"" CLACK_SCHEMA_VERSION "\\\",\\\"tests\\\":[\");\n"
         "    for (int i = 0; names[i]; ++i) {\n"
-        "        if (marks[i].ignored) {\n"
+        "        int take = clack_test_takes(&asked, paths[i], marks[i].ignored);\n"
+        "        if (!take) continue;\n"
+        "        if (asked.list) { if (!json) printf(\"%s: test\\n\", paths[i]); continue; }\n"
+        "        if (take == 2) {\n"
         "            ++ignored;\n"
-        "            if (json) printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"status\\\":\\\"IGNORED\\\",\\\"duration_ns\\\":0}\", i ? \",\" : \"\", names[i]);\n"
+        "            if (json) printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"status\\\":\\\"IGNORED\\\",\\\"duration_ns\\\":0}\", shown++ ? \",\" : \"\", names[i]);\n"
         "            else printf(\"IGNORED %s\\n\", names[i]);\n"
         "            continue;\n"
         "        }\n"
@@ -5998,23 +6009,24 @@ static void test_runner(CG *g) {
         "            ok = !ok && (!said.len || clack_str_contains(r.stderr_str, said));\n"
         "            clack_str_drop(&said);\n"
         "        }\n"
-        "        if (ok) ++passed; else ++failed;\n"
+        "        if (ok) ++passed; else { ++failed; code = !marks[i].panics && r.exit_code > 0 && r.exit_code < 126 ? (int)r.exit_code : 1; }\n"
         "        if (json) {\n"
         "            printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"status\\\":\\\"%s\\\",\\\"duration_ns\\\":%lld}\",\n"
-        "                   i ? \",\" : \"\", names[i], ok ? \"PASS\" : \"FAIL\", ns);\n"
+        "                   shown++ ? \",\" : \"\", names[i], ok ? \"PASS\" : \"FAIL\", ns);\n"
         "        } else {\n"
         "            printf(\"%s %s (%lld ns)\\n\", ok ? \"PASS\" : \"FAIL\", names[i], ns);\n"
-        "            if (!ok && r.stdout_str.len) clack_io_print(r.stdout_str);\n"
-        "            if (!ok && r.stderr_str.len) clack_io_eprintln(r.stderr_str);\n"
+        "            if ((!ok || asked.loud) && r.stdout_str.len) clack_io_print(r.stdout_str);\n"
+        "            if ((!ok || asked.loud) && r.stderr_str.len) clack_io_eprintln(r.stderr_str);\n"
         "        }\n"
         "        clack_str_drop(&program); clack_str_drop(&cwd);\n"
         "        clack_str_drop(&flag); clack_str_drop(&id); clack_vec_drop(&args);\n"
         "        clack_str_drop(&r.stdout_str); clack_str_drop(&r.stderr_str);\n"
         "    }\n"
+        "    if (asked.list && !json) return 0;\n"
         "    if (json) printf(\"],\\\"passed\\\":%d,\\\"failed\\\":%d}\\n\", passed, failed);\n"
         "    else if (ignored) printf(\"%d passed; %d failed; %d ignored\\n\", passed, failed, ignored);\n"
         "    else printf(\"%d passed; %d failed\\n\", passed, failed);\n"
-        "    return failed != 0;\n");
+        "    return passed + failed == 1 ? code : failed != 0;  /* the only test that ran may have ended the program with a code of its own */\n");
 }
 static void bench_runner(CG *g) {
     for (int i=0;i<g->p->fn_count;i++) {
