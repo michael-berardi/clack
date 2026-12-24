@@ -3098,7 +3098,11 @@ static T *infer_any(G *g, Expr *e, T *want) {
         } task_of_call(g, e, plain(a));
         { Expr *on = callee(e); Found f; if ((on->kind == EXPR_FIELD || on->kind == EXPR_INDEX || (on->kind == EXPR_UNARY && on->op == TOK_STAR)) && resolve(a)->kind != TY_REF && !is_open(plain(a))
             && (find_method(g, plain(a), name_of(e), NULL, &f) ? changes_it(&f, name_of(e)) : !type_item(g, plain(a)) && clack_mutates_receiver(name_of(e)))) to_change(g, on); }
-        T *t = method_on(g, e, a, want, &done);
+        const char *asked = name_of(e); T *t = method_on(g, e, a, want, &done);
+        if (done && e->kind == EXPR_METHOD_CALL && eq(name_of(e), asked) && g->fn && !in_library(g, g->fn)) {  /* a method that code is generated for: the type checker, which counts for those, may never get to see this */
+            T *on = plain(a); Found f; int least, most; const char *of = text(on) ? "String" : on && on->kind == TY_NAMED ? on->name : NULL;
+            if (of && clack_library_args(of, asked, &least, &most) && (e->arg_count < least || e->arg_count > most) && !would_find(g, on, asked, NULL, &f)) error(g, e->span, "CL3006", "wrong number of arguments", asked);
+        }
         if (done) return want && number(resolve(want)) && found_text(e) ? want : t;
         t = open(g, NULL);
         for (int i = 0; i < e->arg_count; ++i) if (!holds_closure(e->args[i])) infer(g, e->args[i], NULL);
