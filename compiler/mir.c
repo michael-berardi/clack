@@ -1248,6 +1248,7 @@ static bool window_on(Lower *l,Expr *of,int value) {
         Expr *in=operand(of); bool made=in && (in->kind==EXPR_CALL || in->kind==EXPR_METHOD_CALL || in->kind==EXPR_STRUCT_LIT || in->kind==EXPR_TUPLE);
         return (made && t->inner && t->inner->kind!=TY_REF) || place_root(l,in,&through)>=0;  /* a temporary is there until the statement ends */
     }
+    if (of->kind==EXPR_INDEX && of->rhs && of->rhs->kind!=EXPR_RANGE && t->inner && t->inner->kind==TY_NAMED && !(eq(t->inner->name,"str") || eq(t->inner->name,"String"))) return of->claimed=true;  /* `todos[0]` of a `Vec<&T>`: a list of pointers */
     /* A parameter that is a `&` is a pointer. What a variable holds may be a copy that only reads like one. */
     int id=local_named(l,of);
     if (id<0) return false;
@@ -1257,13 +1258,15 @@ static bool window_on(Lower *l,Expr *of,int value) {
 }
 /* The same for a `&` that a call gives, or a name for one, to what has a `drop`: `let (_, file) = open.last().unwrap()`. There is one of
  * that, so the names are places in it and no copies. */
-static bool one_lent(Lower *l,Expr *of,int value) {
+static bool lent_by_call(Lower *l,Expr *of,int value,bool any) {
     if (!of || value<0 || l->f->ast_item->generic_count) return false;
     TypeExpr *t=full_type(l,value); Seen seen={.n=0};
-    if (!t || t->kind!=TY_REF || t->is_mut || !t->inner || t->inner->kind==TY_REF || t->inner->kind==TY_INFER || !has_drop(l->s,t->inner,&seen)) return false;
+    if (!t || t->kind!=TY_REF || t->is_mut || !t->inner || t->inner->kind==TY_REF || t->inner->kind==TY_INFER || !(any || has_drop(l->s,t->inner,&seen))) return false;
+    if (any && (holds_json(l,t) || (t->inner->kind==TY_NAMED && (eq(t->inner->name,"str") || eq(t->inner->name,"String"))))) return false;
     if (of->kind!=EXPR_CALL && of->kind!=EXPR_METHOD_CALL && of->kind!=EXPR_TRY && of->kind!=EXPR_IDENT) return false;
     return of->claimed=true;
 }
+static bool one_lent(Lower *l,Expr *of,int value) { return lent_by_call(l,of,value,false); }
 /* Whether binding this pattern hands the value itself on to a name. */
 static bool names_whole(Lower *l,Pattern *p,int value) {
     TypeExpr *t=full_type(l,value);
@@ -1543,7 +1546,7 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
         if ((p && p->kind==PAT_WILDCARD) || binding || (!arm->guard && i+1==e->arm_count)) jump(l,yes);
         else branch(l,c,NULL,yes,no);
         l->b=yes; Scope *outer=l->scope;
-        if (!i) e->window=arms_bind(e) && open_block(l) && v>=0 && (l->f->locals[v].window || (binds_copies(l,scrut) && window_on(l,scrut,v)) || one_lent(l,scrut,v));
+        if (!i) e->window=arms_bind(e) && open_block(l) && v>=0 && (l->f->locals[v].window || (binds_copies(l,scrut) && window_on(l,scrut,v)) || (e->let_else && window_on(l,scrut,v)) || lent_by_call(l,scrut,v,e->let_else));  /* the names of a `let .. else` go on, and may not be copies that end with the match */
         scrut->window=e->window; scrut->copies=binds_copies(l,scrut);
         if (p && binding && p->kind==PAT_IDENT && binds_copies(l,scrut) && open_block(l)) {  /* a name for all of it is one for a copy, too */
             int whole=local(l,NULL,"_",p->span,false,false);
@@ -3806,7 +3809,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             if (t && t->kind!=TY_REF && !f->locals[z].window && !f->locals[z].lent && type_static(bc->l->s,t,false)) value.loans=0;  /* each reference in there is a field that was given what lasts */
             if (value.loans && in->op==MIR_UNOP && x>=0 && t && t->kind==TY_REF && !t->is_mut && taken_static(bc,x,in->part)) value.loans=0;
             if (p[z].status==INIT && f->locals[z].is_linear && !emptied(bc,p,z)) borrow_error(bc,z,in->span,0);
-            if (lent_directly(bc,p,z)) borrow_error(bc,z,in->span,in->expr_ref && in->expr_ref->kind==EXPR_FOR?4:3);  /* the name of a loop ends with each round */
+            if (lent_directly(bc,p,z)) borrow_error(bc,z,in->span,in->op==MIR_NOP && eq(in->str_val,"next")?4:3);
             EACH(k,bc->held,bc->words) if (p[k].loans) p[k].loans=without_through(bc,p[k].loans,z);
             value.loans=without_through(bc,value.loans,z);
             p[z]=value; if (value.loans || value.out) on(bc->held,z);
