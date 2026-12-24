@@ -158,6 +158,7 @@ typedef enum TokenKind {
     TOK_INT_LIT,
     TOK_FLOAT_LIT,
     TOK_STR_LIT,
+    TOK_LABEL,   /* `'name` of a loop or a lifetime */
     TOK_CHAR_LIT,
     /* Keywords */
     TOK_FN, TOK_LET, TOK_MUT, TOK_PUB, TOK_STRUCT, TOK_ENUM, TOK_IMPL, TOK_TRAIT,
@@ -177,8 +178,7 @@ typedef enum TokenKind {
     TOK_EQ, TOK_EQEQ, TOK_NEQ, TOK_LT, TOK_LE, TOK_GT, TOK_GE,
     TOK_SHL, TOK_SHR,
     TOK_PLUSEQ, TOK_MINUSEQ, TOK_STAREQ, TOK_SLASHEQ, TOK_PERCENTEQ,
-    TOK_AMPEQ, TOK_PIPEEQ, TOK_CARETEQ,
-    TOK_LIFETIME      /* 'a */
+    TOK_AMPEQ, TOK_PIPEEQ, TOK_CARETEQ
 } TokenKind;
 
 typedef struct Token {
@@ -255,7 +255,13 @@ typedef enum PatKind {
     PAT_STR,          /* "foo" */
     PAT_ENUM,         /* Some(x) or Foo::Bar(a, b) or Foo::Baz { x, y } */
     PAT_TUPLE,        /* (a, b) */
-    PAT_RANGE         /* 0..10 or 0..=10 */
+    PAT_RANGE,        /* 0..10 or 0..=10 */
+    PAT_STRUCT,       /* P { a, b: x, .. } or P(a, b) of a struct; the type checker tells it from a variant */
+    PAT_OR,           /* a | b */
+    PAT_AT,           /* name @ sub */
+    PAT_REF,          /* &sub */
+    PAT_SLICE,        /* [a, .., z] */
+    PAT_REST          /* .. among other parts */
 } PatKind;
 
 struct Pattern {
@@ -272,6 +278,8 @@ struct Pattern {
     Pattern **subpats;
     char **field_names;
     int sub_count;
+    bool has_rest;       /* `..` after the named fields */
+    int by_ref;          /* `ref` 1, `ref mut` 2: in this name or in one below */
 };
 
 typedef enum ExprKind {
@@ -385,6 +393,13 @@ struct Expr {
     /* A method of the library that lends out of its receiver, because there is only one of what an element is or holds: the
      * element's own `&mut`, for reading only, or a reference to the place it is in. */
     enum { LENDS_NOTHING, LENDS_READING, LENDS_PLACE } lends;
+    /* The label of a loop, or the one a `break` or `continue` names. A labelled block is a loop that runs once. */
+    char *label;
+    bool labelled_block;
+    bool window;           /* the names a match, a loop or a `let` over a `&` gives are references into what it refers to */
+    bool peeks;            /* `matches!(x, ..)`: nothing is taken out of x */
+    Expr **exits;          /* the `break value` of a loop */
+    int exit_count;
     /* Closure */
     Param *closure_params;
     int closure_param_count;
@@ -641,6 +656,7 @@ typedef struct MirLocal {
     bool view;              /* a copy of a part of what a shared reference refers to: every use of it makes another */
     signed char refs;       /* its value, or what it refers to, can hold references: 1 yes, -1 no, 0 not known */
     bool frozen;            /* a copy bound through a `&mut` to a shared reference: it cannot be changed */
+    bool window;            /* a name a pattern or a loop gives for a place behind a `&`: a borrow of it is one of that place */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
     TypeExpr *full;         /* the whole type, with what a container holds, where it is known; type_name leaves that out */
     Span span;
