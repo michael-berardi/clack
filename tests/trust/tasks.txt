@@ -1,0 +1,22 @@
+abort sleep: task was cancelled fast=true
+abort recv: true
+timeout recv: deadline has elapsed true
+timeout accept: true true
+timeout read: true true
+abort read: true
+socket usable: still here
+timeout process: true true
+abort process: true true
+nothing ran after a stop: true
+select kept all: 100
+method: build:2 build:2
+many: n0n1n2n3n4
+running: true
+timeout join: true true
+inner timeout: 8
+blocking loop left: true
+loop under timeout: true
+handle under timeout: 8
+handle too slow: true
+still running: true
+joined handles: 2 4
