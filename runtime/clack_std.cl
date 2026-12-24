@@ -2237,6 +2237,7 @@ pub fn mem__replace<T>(a: &mut T, b: T) -> T { let mut x = b; swap__(a, &mut x);
 pub fn mem__take<T: Default>(a: &mut T) -> T { let mut x: T = Default::default(); swap__(a, &mut x); x }
 pub fn mem__drop<T>(x: T) {}
 pub fn mem__size_of<T>() -> usize { size_of__::<T>() }
+pub fn mem__size_of_val<T>(x: &T) -> usize { size_of_val__(x) }
 
 //@mod std::cmp
 pub fn cmp__max<T: Ord>(a: T, b: T) -> T { match Ord::cmp(&a, &b) { Ordering::Greater => a, _ => b } }

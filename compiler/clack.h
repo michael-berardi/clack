@@ -930,6 +930,7 @@ bool clack_is_library_fn(const char *path);
 const char *clack_library_type(const char *path);  /* what a library function returns; NULL when there is none of that name */
 /* How many arguments a method of a library type (`of` is its name, as `Vec` or `i64`) or a function (`of` is "Vec::", "fs::") takes; false when there is none of that name. */
 bool clack_constant(const Expr *e);  /* a number, a bool or a character that is written out */
+bool clack_empty_list(const Expr *e);  /* `[]` */
 bool clack_library_args(const char *of,const char *name,int *least,int *most);
 bool clack_is_library_method(const char *name);
 const char *clack_library_fn(const char *path);  /* the full name of the library function a path means, or NULL */

@@ -1315,7 +1315,11 @@ static bool expand_option(const ClosureEnv *v,Expr *e) {
         else if (eq(n,"ok_or_else")) no=fn(x,"Err",apply(x,f,NULL,0,false));
         else if (eq(n,"ok_or")) no=fn(x,"Err",given);
         else if (eq(n,"map_or")) { no=given; named=false; }
-        else if (eq(n,"unwrap_or_default")) { no=fn(x,"%default",NULL); named=false; }
+        else if (eq(n,"unwrap_or_default")) {
+            const TypeExpr *t=e->known; while (t && t->kind==TY_INFER) t=t->inner;
+            const TypeExpr *in=t && t->kind==TY_REF && !t->is_mut?t->inner:NULL; while (in && in->kind==TY_INFER) in=in->inner;
+            no=in && (in->kind==TY_SLICE || (in->kind==TY_NAMED && eq(in->name,"Vec")))?un(x,TOK_AMP,mk(x,EXPR_ARRAY_LIT),false):fn(x,"%default",NULL); named=false;
+        }
         else if (eq(n,"is_some_and") || eq(n,"is_ok_and")) { no=truth(x,false); named=false; }
         else if (eq(n,"is_err_and")) { yes=truth(x,false); no=apply(x,f,&w,1,false); }
         else if (eq(n,"is_none_or")) no=truth(x,true);

@@ -1371,7 +1371,15 @@ static Text three_way(CG *g,Expr *e,Value a,Value b) {
     --g->eq_depth; return c;
 }
 /* The value that `Default` gives. */
+/* The room a type takes: an array is its elements, though it is kept as a list. */
+static Text c_size(CG *g,TypeExpr *t) {
+    if (t && t->kind==TY_ARRAY) return fmt(g,"((size_t)%lld * %s)",(long long)t->array_len,c_size(g,t->inner));
+    return fmt(g,"sizeof(%s)",storage(g,type(g,t)));
+}
+/* `&[]` and the default of a `&[T]`: a list with nothing in it that is there as long as the program runs. */
+static Text no_list(CG *g,Text t) { Text n=fresh(g); line(g,"static const ClackVec %s = {NULL, 0, 0, sizeof(%s)};",n,storage(g,elem(g,t))); return fmt(g,"((ClackVec *)(uintptr_t)&%s)",n); }
 static Value default_of(CG *g,Expr *e,Text t) {
+    if (t && *t=='&' && t[1]!='&' && generic(t+1,"Vec")) return val(t,no_list(g,t+1));
     if (!t || !known(t) || empty(t)) return t && empty(t)?unit():val(open_type(g,e,60,"i64"),"0");
     if (open_itself(t)) return val(t,"0");
     if (string(t)) return tmp(g,"String","CLACK_STR(\"\", 0)");
@@ -1672,6 +1680,8 @@ bool clack_constant(const Expr *e) {
     if (e && e->kind==EXPR_UNARY && e->op==TOK_MINUS) { const Expr *of=e->rhs?e->rhs:e->lhs?e->lhs:e->callee; return of && (of->kind==EXPR_INT || of->kind==EXPR_FLOAT); }
     return e && (e->kind==EXPR_INT || e->kind==EXPR_FLOAT || e->kind==EXPR_BOOL || e->kind==EXPR_CHAR);
 }
+/* `[]`: `&[]` is there as long as the program runs, as in Rust. */
+bool clack_empty_list(const Expr *e) { return e && e->kind==EXPR_ARRAY_LIT && !e->arg_count; }
 bool clack_library_args(Text of,Text name,int *least,int *most) {
     size_t n=name?strlen(name):0;
     of=string(of)?"String":of && *of=='['?"Vec":integer(of)?"number":of && (eq(of,"f32") || eq(of,"f64"))?"float":of;
@@ -2049,7 +2059,13 @@ static Value named(CG *g,Expr *e,Text want) {
         }
         return tmp(g,t,map?empty_map(g,elem(g,t)):fmt(g,"clack_vec_new(sizeof(%s))",ct));
     }
-    if (call && eq(n,"size_of__") && e->targ_count) return val("usize",fmt(g,"sizeof(%s)",storage(g,type(g,e->targs[0]))));
+    if (call && eq(n,"size_of__") && e->targ_count) return val("usize",c_size(g,e->targs[0]));
+    if (call && eq(n,"size_of_val__") && e->arg_count==1) {  /* a list or an array: what is in it, as C is given it */
+        Text said=e->args[0]->resolved_type; Value v=deref(g,reading(g,e->args[0],NULL,true)); while (said && *said=='&') said+=!strncmp(said,"&mut ",5)?5:1;
+        if (generic(v.type,"Vec") && !(said && !strncmp(said,"Vec",3))) return val("usize",fmt(g,"(%s.len * sizeof(%s))",v.code,storage(g,elem(g,v.type))));
+        if (string(v.type) && eq(said,"str")) return val("usize",fmt(g,"%s.len",v.code));
+        return val("usize",fmt(g,"sizeof(%s)",storage(g,v.type)));
+    }
     const Builtin *b=call?builtin(full):NULL;
     if (b) return library(g,e,b,want);
     Item *it=user_type(g,owner?owner:prefer(want,hint(g,e)));
@@ -4335,6 +4351,11 @@ static Value unary(CG *g,Expr *e,Text want) {
         Binding *save_vars=g->vars; g->vars=g->old;
         Value a=expr(g,sub,want); g->vars=save_vars;
         return a;
+    }
+    if (e->op==TOK_AMP && !e->is_mut_ref && clack_empty_list(sub)) {
+        Text t=want && *want=='&' && generic(want+1,"Vec") && known(arg(g,want+1,0))?want:NULL;
+        if (!t) { Value a=expr(g,sub,NULL); t=fmt(g,"&%s",a.type); }
+        return val(t,no_list(g,t+1));
     }
     bool plain=e->op==TOK_AMP && !e->is_mut_ref && clack_constant(sub);  /* `&5` where a `&u8` is wanted is a u8 */
     Value a=expr(g,sub,plain && want && *want=='&' && want[1]!='&' && !open_itself(want+1) && known(want+1)?want+1:e->op==TOK_AMP?plain && number_type(sub->resolved_type)?sub->resolved_type:NULL:want);
