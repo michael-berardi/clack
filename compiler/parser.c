@@ -1509,6 +1509,9 @@ static Expr *array(Parser *p) {
         } else {
             if (eat(p, TOK_COMMA)) arguments(p, e, TOK_RBRACKET);
             else expect(p, TOK_RBRACKET);
+            int lists = 0;  /* `[&["a", "b"], more]`: what the other is says how long they may be */
+            for (int i = 0; i < e->arg_count; ++i) lists += e->args[i]->kind == EXPR_UNARY && e->args[i]->op == TOK_AMP && e->args[i]->rhs && e->args[i]->rhs->kind == EXPR_ARRAY_LIT;
+            if (lists && lists < e->arg_count) p->module->abstract = true;
         }
     }
     return finish(p, e);
@@ -2605,6 +2608,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
             by_range(p, e);
             if (!strcmp(e->method_name, "split") && e->arg_count == 1 && e->args[0]->kind == EXPR_CLOSURE) library_name(p, "split_by__");  /* perhaps of a list */
             if (!strcmp(e->method_name, "rev") || !strcmp(e->method_name, "next_back")) library_name(p, "from_end__");
+            if (!strcmp(e->method_name, "next_back")) p->module->abstract = true;
             if (left->kind == EXPR_RANGE && e->arg_count == 1 && !strcmp(e->method_name, "contains")) return finish(p, in_range(p, left, e->args[0]));
             finish(p, e);
             if (is_part(left) && changes_part(e->method_name)) { if (left->of_range) { e->callee = lent_part(p, left); if (e->lhs) e->lhs = e->callee; } else through_part(p, left); }
