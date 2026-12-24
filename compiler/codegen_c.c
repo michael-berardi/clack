@@ -4117,6 +4117,7 @@ static Value expr_here(CG *g,Expr *e,Text want) {
     case EXPR_INT: case EXPR_CHAR: {
         if (open_itself(want) && e->int_val>127) want=NULL;  /* a small number fits every type it may turn out to be, this one is an i64 */
         Text t=e->kind==EXPR_CHAR?"char":(e->num_suffix && integer(e->num_suffix))?e->num_suffix:integer(want)?want:integer(h)?h:"i64";
+        if (t==want && open_itself(t)) { Open *o=open_number(g,(int)strtol(t+4,NULL,10)); if (o) o->otherwise=e->kind==EXPR_CHAR?"char":"i64"; }  /* where nothing else tells, it is what a number is */
         if (e->int_val<0 && !uns(t) && !g->minus) error(g,e->span,fmt(g,"this number does not fit into %s; write `: u64` or end it with `u64`",t));
         return val(t,literal(g,e->int_val,t));
     }
