@@ -15,7 +15,7 @@ typedef const char *Text;
  * for as long as this name is known: it is read in place, and copied only for a new owner. */
 /* `seen`: it belongs to somebody else and is looked at where it is. 2: a name that points into what is behind a `&`; what is made
  * of it is a copy, never another name for the same. */
-typedef struct { Text type, code; bool movable, given, fixed; unsigned char seen; bool param, views, passing; } Value;  /* `views`: every text in it is a part of another (views.h); `passing`: the address of a list made for one call, which nothing may keep */
+typedef struct { Text type, code; bool movable, given, fixed; unsigned char seen; bool param, views, passing, looked; } Value;  /* `looked`: a `&`, never a `&mut`; `views`: every text in it is a part of another (views.h); `passing`: the address of a list made for one call, which nothing may keep */
 typedef struct Drop {
     Value value;
     struct Drop *next;
@@ -1095,19 +1095,6 @@ static Value reform(CG *g,Value x,Text t,Expr *e) {
 }
 /* The type of a variable that may be set again, or of what the arms of a branch give: a `&` to a list is kept by value there. */
 static Text as_kept(CG *g,Expr *e,Text t) { return e && list_pointer(t) && clack_reach(e)==REACH_SHARED?slice_of(g,t):t; }
-static Text join_arg(CG *g,Text a,Text b);
-/* A tuple with references to texts where one with texts is wanted, which is how a `(usize, &String)` is kept: its parts one by one. */
-static Value parts_adapted(CG *g,Value x,Text t,Expr *e) {
-    x=copy(g,x); Text all="";
-    for (int i=0;arg(g,t,i);i++) { Value one=adapt(g,val(arg(g,x.type,i),fmt(g,"%s.f%d",x.code,i)),arg(g,t,i),e); all=join_arg(g,all,duplicate(g,one.type,one.code)); }
-    return tmp(g,t,fmt(g,"{ %s }",all));
-}
-static bool parts_lent(CG *g,Text t,Text x) {
-    if (!starts(t,"Tuple<") || !starts(x,"Tuple<")) return false;
-    int i=0; bool any=false;
-    for (;arg(g,t,i) && arg(g,x,i);i++) { Text w=arg(g,t,i),h=arg(g,x,i); if (*w!='&' && *h=='&' && refers_to(g,w,canon(g,h+1))) any=true; else if (!refers_to(g,w,h)) return false; }
-    return any && !arg(g,t,i) && !arg(g,x,i);
-}
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (empty(x.type) && t && *t=='&' && t[1]!='&' && empty(t+1)) return val(t,"((uint8_t *)(uintptr_t)\"\")");  /* there is nothing to read there */
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
@@ -1159,7 +1146,6 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
         }
         return val(t,fmt(g,"((%s)(%s))",ctype(g,t),x.code));
     }
-    if (parts_lent(g,canon(g,t),canon(g,x.type))) return parts_adapted(g,x,canon(g,t),e);
     /* A list, map or option looks the same in C whatever it holds, so what it holds is checked here. */
     if (!refers_to(g,canon(g,t),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
     return reform(g,x,t,e);
@@ -1237,11 +1223,14 @@ static Value part(CG *g,Expr *e,Text t) {
     bool amp=e->kind==EXPR_UNARY && e->op==TOK_AMP,ref=amp || (said && *said=='&');
     bool shared=amp?!e->is_mut_ref:said && *said=='&' && strncmp(said,"&mut ",5);
     Value held={0}; if (e->kind==EXPR_IDENT && !e->names_item) held=lookup(g->vars,path(g,e));
-    if (held.code) ref=held.type && *held.type=='&';
+    if (held.code) { ref=held.type && *held.type=='&'; shared|=held.looked; }
     else if (e->full) { ref=e->full->kind==TY_REF; shared=ref && !e->full->is_mut; }  /* the type checker may not have known */
     if (!ref || (shared && (eq(said,"&String") || eq(said,"&str")))) return plain_part(g,e,t);
     Value x=eval(g,e,"&_");
-    if (shared && eq(x.type,"&String")) x=deref(g,x);
+    if (shared && eq(x.type,"&String")) {
+        bool views=x.views; x=deref(g,x);
+        if (views && !x.fixed) { x=local(g,"String",x.code); x=tmp(g,"String",fmt(g,"clack_str_part(%s, 0, %s.len)",x.code,x.code)); x.views=true; return x; }  /* what is behind the pointer may be a text of its own */
+    }
     return x.movable?x:copy(g,x);
 }
 static Text literal(CG *g,int64_t n,Text t) {
@@ -3409,8 +3398,8 @@ static void name_it(CG *g,Text name,Value a,bool stands) {
     }
     Text n=fmt(g,"v_%s_%d",ident(g,name),++g->serial);
     line(g,"%s %s = %s;",ctype(g,a.type),n,stands?a.code:transfer(g,a).code);
-    bool given=a.given;
-    a=val(a.type,n); a.given=given; a.seen=stands;
+    bool given=a.given,looked=a.looked;
+    a=val(a.type,n); a.given=given; a.seen=stands; a.looked=looked;
     lent_to(g,points(g,a.type)?n:NULL);
     if (!stands) track(g,a);
     bind(g,name,a);
@@ -4476,7 +4465,8 @@ static Value loop_of(CG *g,Expr *e) {
                 Text et=elem(g,v.type),i=fresh(g);
                 line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",i,i,v.code,i); g->indent++;
                 g->loop_mark=g->drops;
-                let_var(g,e->for_var,val(fmt(g,"&%s",et),fmt(g,"&((%s *)%s.data)[%s]",storage(g,et),v.code,i)));
+                Value one=val(fmt(g,"&%s",et),fmt(g,"&((%s *)%s.data)[%s]",storage(g,et),v.code,i)); one.looked=true;
+                let_var(g,e->for_var,one);
                 rounds(g,e,scope,dead); g->loop_mark=outer; leave(g,mark); return unit();
             }
             if (generic(deref(g,v).type,"Map")) v=entries(g,it,v);
@@ -4685,7 +4675,7 @@ static Value unary(CG *g,Expr *e,Text want) {
             if (e->is_mut_ref && number_text(a.code)) a=copy(g,a);  /* a new one each time */
             else if (clack_constant(sub) && !stays(a)) error(g,e->span,"a reference to this constant is not supported; give it a name with `let` first");  /* the borrow checker takes it to be there for good */
             if (strstr(a.code,"cl_t")) g->lent_tmp=true; g->written=true; a=adapt(g,a,fmt(g,"&%s",a.type),sub); g->written=false; }
-        a.given=given;
+        a.given=given; a.looked=e->op==TOK_AMP && !e->is_mut_ref;
         return a;
     }
     if (e->op==TOK_STAR) {  /* one level: `*q` of a `&mut &mut T` is the `&mut T` */

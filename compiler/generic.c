@@ -1498,14 +1498,14 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
     if (is(base, "bool") && count == 1 && IS("then_some")) { T *w = plain(want); t = is(w, "Option") && w->arg_count ? w->args[0] : NULL; if (t) { give(g, a[0], t); return maybe(g, t); } return maybe(g, infer(g, a[0], NULL)); }
     if (is(base, "String") || is(base, "str")) {
         static const struct { const char *names; int of; } gives[] = {{" split_whitespace splitn rsplitn rsplit split_terminator split_inclusive split_ascii_whitespace split lines ", 1}, {" split_once rsplit_once split_at ", 2},
-            {" trim trim_start trim_end trim_matches trim_start_matches trim_end_matches repeat replacen to_ascii_lowercase to_ascii_uppercase to_owned as_str ", 3}, {" strip_prefix strip_suffix ", 4}, {" char_indices ", 5}, {" eq_ignore_ascii_case is_char_boundary is_ascii ", 6}};
+            {" trim trim_start trim_end trim_matches trim_start_matches trim_end_matches ", 7}, {" repeat replacen to_ascii_lowercase to_ascii_uppercase to_owned as_str ", 3}, {" strip_prefix strip_suffix ", 4}, {" char_indices ", 5}, {" eq_ignore_ascii_case is_char_boundary is_ascii ", 6}};
         T *size_ = simple(g, "usize");
         if (IS("as_str") && !count) return ref(g, simple(g, "str"), false);
         if (!takes_last(g, e)) {
-            const char *in = fmt(g, " %s ", n); T *s = simple(g, "String");
+            const char *in = fmt(g, " %s ", n); T *own_ = simple(g, "String"), *s = ref(g, simple(g, "str"), false);  /* a part of a text is a `&str`: it may be used twice */
             for (size_t i = 0; i < sizeof(gives) / sizeof(*gives); ++i) if (strstr(gives[i].names, in)) {
                 for (int k = 0; k < count; ++k) infer(g, a[k], NULL);
-                switch (gives[i].of) { case 1: return vec(g, s); case 2: return eq(n, "split_at") ? pair(g, s, s) : maybe(g, pair(g, s, s)); case 3: return s; case 4: return maybe(g, s); case 5: return vec(g, pair(g, simple(g, "usize"), simple(g, "char"))); default: return truth; }
+                switch (gives[i].of) { case 1: return vec(g, s); case 2: return eq(n, "split_at") ? pair(g, s, s) : maybe(g, pair(g, s, s)); case 3: return own_; case 7: return s; case 4: return maybe(g, s); case 5: return vec(g, pair(g, simple(g, "usize"), simple(g, "char"))); default: return truth; }
             }
             return NULL;
         }
@@ -1513,12 +1513,12 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         for (int i = 0; i + 1 < count; ++i) infer(g, a[i], size_);
         with(g, a[count - 1], letter, NULL, truth);
         static const char *const lists[] = {"split","rsplit","splitn","rsplitn","split_terminator","split_inclusive","matches",NULL}, *const tests[] = {"contains","starts_with","ends_with",NULL};
-        for (int i = 0; lists[i]; ++i) if (IS(lists[i])) return vec(g, simple(g, "String"));
+        for (int i = 0; lists[i]; ++i) if (IS(lists[i])) return vec(g, ref(g, simple(g, "str"), false));
         for (int i = 0; tests[i]; ++i) if (IS(tests[i])) return truth;
         if (IS("find") || IS("rfind")) return maybe(g, size_);
-        if (IS("split_once") || IS("rsplit_once")) return maybe(g, pair(g, simple(g, "String"), simple(g, "String")));
-        if (IS("strip_prefix") || IS("strip_suffix")) return maybe(g, simple(g, "String"));
-        return !strncmp(n, "trim", 4) || IS("replace") ? simple(g, "String") : open(g, NULL);
+        if (IS("split_once") || IS("rsplit_once")) return maybe(g, pair(g, ref(g, simple(g, "str"), false), ref(g, simple(g, "str"), false)));
+        if (IS("strip_prefix") || IS("strip_suffix")) return maybe(g, ref(g, simple(g, "str"), false));
+        return !strncmp(n, "trim", 4) ? ref(g, simple(g, "str"), false) : IS("replace") ? simple(g, "String") : open(g, NULL);
     }
     if (is(base, "Entry__") && count == 1) {
         if (IS("or_insert")) { give(g, a[0], base->args[0]); return ref(g, base->args[0], true); }
@@ -1696,7 +1696,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         }
         if (box_of(base) && box_of(base)->kind == TY_DYN && (!find_method(g, base, n, NULL, &f) || (f.fn->span.file_id == g->library_file && find_method(g, box_of(base), n, NULL, &f)))) base = box_of(base);
     }
-    if (base->kind == TY_DYN && resolve(on)->kind != TY_REF && box_of(on) && !eq(n, "wait__") && find_method(g, base, n, named(g, "Iterator", 0, NULL, NULL), &f) && f.fn->span.file_id == g->library_file && f.fn->param_count && (f.fn->generic_count || !f.fn->params[0].self_ref)) {
+    if (base->kind == TY_DYN && resolve(on)->kind != TY_REF && box_of(on) && !eq(n, "wait__") && find_method(g, base, n, named(g, "Iterator", 0, NULL, NULL), &f) && f.trait && eq(f.trait->name, "Iterator") && f.fn->span.file_id == g->library_file && f.fn->param_count && (f.fn->generic_count || !f.fn->params[0].self_ref)) {
         Expr *was = callee(e), *now = call_expr(g, name_expr(g, "dealt__", was->span), whole_, was->span); T *item = assoc(g, base, "Item", NULL, was->span); if (item) ADD(now->targs, now->targ_count, item); if (e->callee == was) e->callee = now; if (e->lhs == was) e->lhs = now;  /* a `Box<dyn Iterator>` is one itself */
         return method_on(g, e, infer(g, now, NULL), want, done);
     }
@@ -1784,7 +1784,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     T *asks = plain(want); T *told = is(asks, "Option") && asks->arg_count ? resolve(asks->args[0]) : NULL;
     if (g->fn && g->fn->span.file_id != g->library_file) for (size_t i = 0; i < sizeof(lending) / sizeof(*lending); ++i) {
         if (!eq(n, lending[i].method) || e->arg_count != lending[i].args || !(*lending[i].of == '[' ? element(base) != NULL : is(base, lending[i].of))) continue;
-        bool taken = is(base, "Map") && (eq(n, "remove") || eq(n, "insert"));  /* a `serde_json::Map` gives what was there; Clack's own says whether there was one, or nothing */
+        bool taken = !strcmp(lending[i].fn, "map_remove__") || !strcmp(lending[i].fn, "map_insert__");  /* a `serde_json::Map` gives what was there; Clack's own says whether there was one, or nothing */
         if (taken && (base->arg_count < 2 || !json_value(g, base->args[1]))) break;
         if (eq(n, "last") && goes_through(callee(e)) && !eq(name_of(callee(e)), "iter")) break;  /* the last that comes */
         if ((!taken && told && !is_open(told) && told->kind != TY_REF && strncmp(lending[i].fn, "option_", 7)) || (e->arg_count && e->args[0]->kind == EXPR_RANGE)) break;  /* a copy is asked for */
@@ -1797,7 +1797,8 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if ((eq(n, "as_deref") || eq(n, "as_deref_mut")) && !e->arg_count && is(base, "Option") && base->arg_count && !text(plain(base->args[0])) && !is_open(resolve(base->args[0]))) {
         T *in = plain(base->args[0]); bool mut = eq(n, "as_deref_mut"), boxed = box_of(in) && box_of(in)->kind != TY_DYN && resolve(base->args[0])->kind != TY_REF;
         if (boxed || type_item(g, in) || element(in)) {
-            Expr *of = callee(e), *f_ = name_expr(g, boxed ? mut ? "as_deref_mut__" : "as_deref__" : mut ? "as_mut__" : "as_ref__", e->span); struct Site *s = e->site; Span at = e->span;
+            bool shared_ = !boxed && !mut && resolve(base->args[0])->kind != TY_REF && is(in, "Arc__std") && in->arg_count && !has_dyn(in->args[0]);  /* `Option<Arc<str>>`: a `&str` */
+            Expr *of = callee(e), *f_ = name_expr(g, shared_ ? "std__arc_deref" : boxed ? mut ? "as_deref_mut__" : "as_deref__" : mut ? "as_mut__" : "as_ref__", e->span); struct Site *s = e->site; Span at = e->span;
             if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, mut, of); lent->known = ref(g, base, mut); of = lent; }
             memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->callee = f_; e->span = at; e->site = s; ADD(e->args, e->arg_count, of);
             return infer_any(g, e, want);
