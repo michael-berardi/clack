@@ -1,0 +1,24 @@
+"2 é text long enough for the hea"
+Some("2 é text long enough for the hea")
+["12 é text long enough for the heap", "2 é text long enough for the heap", " é text long enough for the heap"]
+Some("2 é text long enough for the heap")
+Some("12 é text long enough for the heap")
+"é text long enough for the heap"
+"é text long enough for the heap"
+"12 é text long enough for the heap"
+" é text long enough for the heap"
+"2 é text long enough for the heap"
+"2 é text long enough for the heap"
+" é text long enough for the heap"
+"2 é text long enough for the heap"
+"12 é text "
+["2", "", "ext", "ong", "nough", "or", "he", "eap"]
+('1', "2 é text long enough for the heap")
+"É text long enough for the heap"
+"2 é text long enough for the heap"
+["12", "É", "Text", "Long", "Enough", "For", "The", "Heap"]
+70
+Some("2 é text long enough for the hea")
+"é text long enough for the heap"
+"é text long enough for the heap"
+Some(('1', "2 é text long enough for the heap"))
