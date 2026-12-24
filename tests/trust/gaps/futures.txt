@@ -1,0 +1,32 @@
+look abc
+transport abc [1, 2, 3]
+Ok(3)
+look 
+Err("nothing")
+Err("no")
+before
+in
+after
+7
+before
+number 4
+after
+8
+before
+in 5
+after
+6
+made
+n 2
+n 1
+30
+made
+number 2
+number 1
+6
+dropped
+dropped
+[start]
+cleaning
+[fine]
+["start", "bad: stuck"]

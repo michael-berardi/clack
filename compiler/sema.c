@@ -2411,6 +2411,7 @@ static void types_of_packages(Sema *s) {
     int own_types=p->struct_count+p->enum_count;
 #define OWN_TYPE(i) ((i)<p->struct_count?p->all_structs[i]:p->all_enums[(i)-p->struct_count])
     for (int i=0;i<own_types && !some;i++) for (int j=0;j<i && !some;j++) some=twins(OWN_TYPE(i),OWN_TYPE(j));
+    for (Item *a=s->aliases;a && !some;a=a->next_alias) for (int i=0;i<own_types && !some;i++) some=OWN_TYPE(i)->span.file_id!=s->library_file && eq(a->source_name,OWN_TYPE(i)->source_name);
 #undef OWN_TYPE
     for (int i=0;i<p->trait_count && !some;i++) for (int j=0;j<i && !some;j++) some=twins(p->all_traits[i],p->all_traits[j]);
     if (!some) return;
@@ -2438,7 +2439,7 @@ static void types_of_packages(Sema *s) {
     }
     for (Item *a=s->aliases;a;a=a->next_alias) {
         bool twice=hides_library(a);
-        for (Item *b=s->aliases;b;b=b->next_alias) twice|=a!=b && eq(a->source_name,b->source_name);
+        for (int j=0;j<s->type_count;j++) twice|=a!=s->types[j] && eq(a->source_name,s->types[j]->source_name);
         if (twice) { size_t size=strlen(a->source_name)+24; a->name=arena_alloc(s->a,size); snprintf(a->name,size,"%s__type%d",a->source_name,++nth); }
     }
     for (int i=0;i<p->module_count;i++) {
@@ -2495,13 +2496,14 @@ static bool library_type(const char *n) {
     return !strncmp(n,"Clack",5);
 }
 /* `type R<T> = Result<T, String>;`: what stands on the right, with the types that are given. */
-static TypeExpr *filled(Sema *s,ModuleAst *m,TypeExpr *t,Item *a,TypeExpr **args) {
+static TypeExpr *filled(Sema *s,ModuleAst *m,TypeExpr *t,Item *a,TypeExpr **args,bool trait) {
     if (!t) return NULL;
     if (t->kind==TY_PARAM) for (int i=0;i<a->generic_count;i++) if (eq(a->generics[i],t->name)) return args[i];
-    TypeExpr *n=arena_alloc(s->a,sizeof(*n)); *n=*t; n->inner=filled(s,m,t->inner,a,args); n->of_trait=filled(s,m,t->of_trait,a,args);
+    TypeExpr *n=arena_alloc(s->a,sizeof(*n)); *n=*t; n->inner=filled(s,m,t->inner,a,args,false); n->of_trait=filled(s,m,t->of_trait,a,args,true);
     if (t->arg_count) n->args=arena_alloc(s->a,sizeof(*n->args)*(size_t)t->arg_count);
-    for (int i=0;i<t->arg_count;i++) n->args[i]=filled(s,m,t->args[i],a,args);
-    if (n->kind==TY_NAMED) ADD(m->types,m->type_count,n);
+    for (int i=0;i<t->arg_count;i++) n->args[i]=filled(s,m,t->args[i],a,args,t->kind==TY_DYN || t->kind==TY_IMPL);
+    if (n->kind==TY_NAMED && trait) ADD(m->trait_refs,m->trait_ref_count,n);
+    else if (n->kind==TY_NAMED) ADD(m->types,m->type_count,n);
     return n;
 }
 /* `thread::JoinHandle` and `std::task::JoinHandle`: one type. */
@@ -2580,9 +2582,9 @@ static void one_name_each(Sema *s) {
             Span at=t->span;
             if (a->generic_count) {
                 TypeExpr **args=arena_alloc(s->a,sizeof(*args)*(size_t)a->generic_count); bool all=t->arg_count<=a->generic_count;
-                for (int k=0;k<a->generic_count;k++) { args[k]=k<t->arg_count?t->args[k]:a->generic_defaults[k]?filled(s,s->p->modules[i],a->generic_defaults[k],a,args):NULL; all&=args[k]!=NULL; }
+                for (int k=0;k<a->generic_count;k++) { args[k]=k<t->arg_count?t->args[k]:a->generic_defaults[k]?filled(s,s->p->modules[i],a->generic_defaults[k],a,args,false):NULL; all&=args[k]!=NULL; }
                 if (!all) { error(s,"CL3003",at,"this name for a type takes another number of types",n); break; }
-                *t=*filled(s,s->p->modules[i],a->value_type,a,args);
+                *t=*filled(s,s->p->modules[i],a->value_type,a,args,false);
             } else *t=*a->value_type;
             t->span=at;
         }

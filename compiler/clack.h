@@ -472,6 +472,7 @@ struct Expr {
     bool moves;            /* `move |..|` */
     bool handed_over;      /* the name of a function, given to one that calls it: whether that may be used was asked where it is written */
     Expr *origin;          /* a closure: what it is a copy of */
+    Expr *stands_for;      /* a closure that generic.c made of an `async` block or a call: that */
     /* Written out by closures.c */
     bool here;             /* the body of a closure or an `async` block with a `return` or a `?` in it: they leave only this, with its value */
     Item *home;            /* a closure, or a body that is written out in another function: the function whose names it uses */
@@ -512,6 +513,7 @@ struct Expr {
     bool task_moves;   /* a task body takes what it uses; an arm of join! or select! only as far as its body does, and works with the rest in its place */
     int arm_group;     /* an arm: a number for all arms of one join! or select! */
     ArmUse *arm_uses;
+    bool starred;      /* generic.c: `*b` of a Box, as `b.v[0]`: where the value itself is wanted it is moved out */
     bool apart;        /* generic.c: a block around what has the `.await`, until the types are known */
     Item *task;        /* EXPR_CLOSURE: the body of a task, a function of its own */
 };
@@ -605,6 +607,7 @@ struct Item {
     bool is_extern_c;
     bool is_total;
     bool is_never_panics;
+    bool is_async;
     bool is_unconfined;
     bool is_pure;
     bool is_test;
