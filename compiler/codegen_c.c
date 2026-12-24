@@ -1500,6 +1500,26 @@ static Text c_size(CG *g,TypeExpr *t) {
     if (t && t->kind==TY_ARRAY) return fmt(g,"((size_t)%lld * %s)",(long long)t->array_len,c_size(g,t->inner));
     return fmt(g,"sizeof(%s)",storage(g,type(g,t)));
 }
+/* All zeros, as `mem::zeroed()` gives it: of numbers, `bool`, raw pointers, and structs and arrays of them. */
+static Value zeros(CG *g,Expr *e,TypeExpr *of) {
+    Text t=type(g,of);
+    if (of && of->kind==TY_ARRAY) {
+        Value v=tmp(g,t,fmt(g,"clack_vec_with_cap(sizeof(%s), %lld)",storage(g,elem(g,t)),(long long)of->array_len)),one=zeros(g,e,of->inner);
+        if (managed(g,one.type)) { error(g,e->span,"zeros of an array of arrays are not here yet"); return v; }
+        line(g,"memset(%s.data, 0, %s); %s.len = %lld;",v.code,c_size(g,of),v.code,(long long)of->array_len);
+        return v;
+    }
+    if (!t || !known(t) || empty(t)) { error(g,e->span,"the type that is to be all zeros is not known here"); return unit(); }
+    if (integer(t) || floating(t) || eq(t,"bool") || eq(t,"char") || option(t)) return option(t)?tmp(g,t,NULL):val(t,eq(t,"bool")?"false":"0");
+    Item *it=user_type(g,t);
+    if (!it || it->kind!=ITEM_STRUCT || method(g,t,"drop") || (it->span.file_id>=0 && starts(file(g,it->span),"clack/"))) { error(g,e->span,fmt(g,"zeros are no value of %s",t)); return unit(); }
+    Value x=tmp(g,t,NULL);
+    for (int i=0;i<it->field_count;i++) if (!it->fields[i].is_ghost) {
+        Value part=zeros(g,e,it->fields[i].type);
+        if (!empty(part.type)) line(g,"%s.%s = %s;",x.code,ident(g,it->fields[i].name),transfer(g,part).code);
+    }
+    return x;
+}
 /* `&[]` and the default of a `&[T]`: a list with nothing in it that is there as long as the program runs. */
 static Text no_list(CG *g,Text t) { Text n=fresh(g); line(g,"static const ClackVec %s = {NULL, 0, 0, sizeof(%s)};",n,storage(g,elem(g,t))); return fmt(g,"((ClackVec *)(uintptr_t)&%s)",n); }
 static Value default_of(CG *g,Expr *e,Text t) {
@@ -1992,6 +2012,34 @@ static bool lets_change(CG *g,Param *p) { return (p->is_self && p->self_ref && p
 static Text symbol(CG *g,Item *fn,Text owner);
 static Item *function(CG *g,Text n);
 /* How a function with a `#[link_name]` takes a text, bytes or a callback: as C does. NULL where it takes what every function does. */
+/* A struct with an array in it is not laid out here as C has it: an array is a list of its own. For a call it is written out as in C, and
+ * read back afterwards. With `b` NULL only the size and the alignment are worked out; false where a part has no form in C. */
+static bool in_c_form(CG *g,TypeExpr *of,Text b,Text code,bool back,size_t base,size_t *size,size_t *align,bool *arrays) {
+    Text t=type(g,of);
+    if (of && of->kind==TY_ARRAY) {
+        Text et=type(g,of->inner); size_t one,by; *arrays=true;
+        if (!(integer(et) || floating(et) || eq(et,"bool")) || !in_c_form(g,of->inner,NULL,NULL,back,0,&one,&by,arrays)) return false;
+        *size=one*(size_t)of->array_len; *align=by;
+        if (b) line(g,back?"memcpy(%s.data, %s + %zu, %zu);":"memcpy(%2$s + %3$zu, %1$s.data, %4$zu);",code,b,base,*size);
+        return true;
+    }
+    static const struct { Text n; size_t size; } known[]={{"i8",1},{"u8",1},{"bool",1},{"i16",2},{"u16",2},{"i32",4},{"u32",4},{"f32",4},{"i64",8},{"u64",8},{"isize",8},{"usize",8},{"f64",8}};
+    for (size_t i=0;i<sizeof known/sizeof *known;i++) if (eq(t,known[i].n)) {
+        *size=*align=known[i].size;
+        if (b && back) line(g,"memcpy(&%s, %s + %zu, %zu);",code,b,base,*size); else if (b) line(g,"memcpy(%s + %zu, &%s, %zu);",b,base,code,*size);
+        return true;
+    }
+    Item *it=user_type(g,t); if (!it || it->kind!=ITEM_STRUCT) return false;
+    size_t at=0,most=1;
+    for (int i=0;i<it->field_count;i++) if (!it->fields[i].is_ghost) {
+        size_t one,by; if (!in_c_form(g,it->fields[i].type,NULL,NULL,back,0,&one,&by,arrays)) return false;
+        at=(at+by-1)/by*by; if (by>most) most=by;
+        if (b) in_c_form(g,it->fields[i].type,b,fmt(g,"%s.%s",code,ident(g,it->fields[i].name)),back,base+at,&one,&by,arrays);
+        at+=one;
+    }
+    *size=(at+most-1)/most*most; *align=most; return true;
+}
+static bool with_array(CG *g,Item *it,int depth) { for (int i=0;it && depth<20 && it->kind==ITEM_STRUCT && i<it->field_count;i++) { TypeExpr *t=it->fields[i].type; if (t && (t->kind==TY_ARRAY || with_array(g,user_type(g,type(g,t)),depth+1))) return true; } return false; }
 static Text c_param(CG *g,Item *fn,int i) {
     TypeExpr *t=fn->link_name && i<fn->param_count?fn->params[i].type:NULL;
     if (t && t->kind==TY_REF && t->inner) {
@@ -2055,6 +2103,7 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
         bool looked=i+skip<fn->param_count && only_reads(g,fn,i+skip);
         values[i+skip]=reading(g,a,t,still_after(g,e,i) && !(looked && may_change));
     }
+    Text *back=arena_alloc(&g->mem,sizeof(*back)*(size_t)(count+1)),*into=arena_alloc(&g->mem,sizeof(*into)*(size_t)(count+1)); TypeExpr **whose=arena_alloc(&g->mem,sizeof(*whose)*(size_t)(count+1)); int backs=0;  /* what C wrote, see in_c_form */
     /* Delay transfer until all arguments have succeeded (a later ? may exit). */
     for (int i=0;i<count;i++) {
         Value v=values[i];
@@ -2063,9 +2112,24 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
         if (i>=fn->param_count && (managed(g,v.type) || *v.type=='&')) error(g,e->span,"C takes numbers and addresses after the parameters it names; use `as_ptr()`");
         if (eq(as,"const char *")) v.code=fmt(g,"clack_c_str(%s, %s)",deref(g,v).code,loc(g,e));
         else if (as && fn->params[i].type->kind==TY_REF) v.code=fmt(g,"(%s)%s.data",as,deref(g,v).code);
+        else if (fn->is_extern_c && !fn->body && i<fn->param_count && *v.type=='&' && fn->params[i].type && fn->params[i].type->kind==TY_REF && with_array(g,user_type(g,deref(g,v).type),0)) {
+            TypeExpr *of=fn->params[i].type->inner; size_t size,align; bool arrays=false; Value in=deref(g,v);
+            if (!in_c_form(g,of,NULL,NULL,false,0,&size,&align,&arrays)) error(g,e->span,fmt(g,"%s has a field that has no form in C",in.type));
+            else {
+                Text b=fresh(g); line(g,"_Alignas(16) unsigned char %s[%zu] = {0};",b,size); in_c_form(g,of,b,in.code,false,0,&size,&align,&arrays);
+                if (fn->params[i].type->is_mut) { back[backs]=b; into[backs]=in.code; whose[backs++]=of; }
+                v.code=fmt(g,"(void *)%s",b);
+            }
+        }
         args=join_arg(g,args,v.code);
     }
     g->calls=true;
+    if (backs) {
+        Value r=tmp(g,ret_type(g,fn,owner),empty(ret_type(g,fn,owner))?NULL:fmt(g,"%s(%s)",symbol(g,fn,owner),args));
+        if (empty(r.type)) line(g,"%s(%s);",symbol(g,fn,owner),args);
+        for (int i=0;i<backs;i++) { size_t size,align; bool arrays; in_c_form(g,whose[i],back[i],into[i],true,0,&size,&align,&arrays); }
+        return r;
+    }
     return tmp(g,ret_type(g,fn,owner),fmt(g,"%s(%s)",symbol(g,fn,owner),args));
 }
 static Value construct(CG *g,Expr *e,Text n,Text expected) {
@@ -2193,6 +2257,12 @@ static Value named(CG *g,Expr *e,Text want) {
         v.seen=1; return v;
     }
     if (call && eq(n,"size_of__") && e->targ_count) return val("usize",c_size(g,e->targs[0]));
+    if (call && eq(n,"zeroed__") && e->targ_count) return zeros(g,e,e->targs[0]);
+    if (call && (eq(n,"load__") || eq(n,"store__")) && e->targ_count) {  /* what C has there, wherever that is */
+        Text t=type(g,e->targs[0]); Value at=eval(g,e->args[0],"usize"),x=tmp(g,t,eq(n,"load__")?NULL:eval(g,e->args[1],t).code);
+        if (eq(n,"load__")) { line(g,"memcpy(&%s, (const void *)(uintptr_t)%s, sizeof(%s));",x.code,at.code,x.code); return x; }
+        line(g,"memcpy((void *)(uintptr_t)%s, &%s, sizeof(%s));",at.code,x.code,x.code); return unit();
+    }
     if (call && eq(n,"size_of_val__") && e->arg_count==1) {  /* a list or an array: what is in it, as C is given it */
         Text said=e->args[0]->resolved_type; Value v=deref(g,reading(g,e->args[0],NULL,true)); while (said && *said=='&') said+=!strncmp(said,"&mut ",5)?5:1;
         if (generic(v.type,"Vec") && !(said && !strncmp(said,"Vec",3))) return val("usize",fmt(g,"(%s.len * sizeof(%s))",v.code,storage(g,elem(g,v.type))));
@@ -4728,6 +4798,7 @@ static Value expr_here(CG *g,Expr *e,Text want) {
             if (!e->handed) error(g,e->span,"the address of a value can only be handed to a C function, right where it is called");
             Value of=deref(g,x);
             if (string(of.type)) return val("usize",fmt(g,"((size_t)clack_c_str(%s, %s))",of.code,loc(g,e)));
+            if (with_array(g,user_type(g,of.type),0)) error(g,e->span,fmt(g,"%s has an array in it, which C has in another place: declare the C function with `&mut %s`",of.type,of.type));
             return val("usize",eq(of.type,"Vec") || generic(of.type,"Vec") || *of.type=='['?fmt(g,"((size_t)%s.data)",of.code):fmt(g,"((size_t)%s)",x.code));
         }
         g->cast=true; x=adapt(g,x,type(g,e->cast_type),operand(e)); g->cast=false;

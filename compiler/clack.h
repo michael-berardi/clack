@@ -289,9 +289,10 @@ struct TypeExpr {
     bool lasts;             /* `&'static T` */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
+    bool bytes;             /* of the library, and a list of its own where Rust gives a `&[u8]` into the value: `as_bytes()` of an OsStr */
     unsigned char texts;    /* of a field: which texts have come there (views.h) */
-    bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here; only `slice::from_raw_parts` looks at what it points to */
-    TypeExpr *to;     /* of that: `T` */
+    bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here */
+    TypeExpr *points; /* .. and what is there, where that is said; pointers.h reads and writes it */
 };
 
 typedef enum PatKind {

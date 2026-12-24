@@ -406,7 +406,9 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         if (n && (!strncmp(to->name, "std::", 5) || !strncmp(to->name, "core::", 6) || (n >= 6 && !strcmp(to->name + n - 6, "c_void")))) p->module->type_count = known;
         ty->kind = TY_NAMED;
         ty->name = "usize";
-        ty->raw = true; ty->to = to;
+        ty->raw = true;
+        ty->points = to;
+        p->module->abstract = true;  /* what is behind it is found by its type */
     } else if (kind(p) == TOK_EXTERN || kind(p) == TOK_UNSAFE) {  /* `unsafe extern "C" fn(..)` */
         take(p);
         eat(p, TOK_EXTERN);

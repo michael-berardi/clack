@@ -835,6 +835,8 @@ static void out_of_box(G *g, Expr *e) {
 static void coerce(G *g, Expr *e, T *got, T *want) {
     got = resolve(got); want = resolve(want);
     if (!e || !got || !want) return;
+    if (got->raw && got->points && (want->raw ? want->points != NULL : want->kind == TY_REF)) { T *a = resolve(got->points), *b = want->raw ? want->points : want->inner; if (is_open(a)) try_unify(g, a, b); return; }
+    if (got->bytes && want->kind == TY_REF && !want->is_mut && element(resolve(want->inner))) { Expr *in = NEW(Expr); struct Site *s = e->site; *in = *e; in->known = got; *e = *unary(g, TOK_AMP, false, in); e->known = ref(g, got, false); e->site = s; in->site = s && in->kind != EXPR_IDENT ? s : NULL; if (in->site) e->site = NULL; return; }
     if (e->starred) out_of_box(g, e);
     if (pointer(want) && is_open(got) && !got->name && (e->kind == EXPR_PATH || (e->kind == EXPR_IDENT && !local(g, name_of(e))))) {  /* `f64::sqrt`, or a tuple struct */
         as_pointed(g, e, want); if (e->kind == EXPR_CLOSURE) { coerce(g, e, infer(g, e, want), want); return; }
@@ -1150,6 +1152,7 @@ static T *use_found(G *g, Expr *e, Found *f, int skip, T *want, Do what) {
         return ret;
     }
     T *ret = apply(g, e, f->fn, f->im, f->sub, f->self, skip, want, who, &own);
+    if (in_library(g, f->fn) && is(resolve(ret), "Vec") && strstr(source(f->fn), "_bytes") && !(g->fn && in_library(g, g->fn)) && (!strncmp(source(f->fn), "as_", 3) || !strncmp(source(f->fn), "to_bytes", 8))) { T *own_ = NEW(T); *own_ = *resolve(ret); own_->bytes = true; ret = own_; }
     if (f->im && !f->im->assumed && f->im->it->bound_count) require_all(g, f->im->it, f->im->trait && f->sub->names == f->im->trait->generics && f->sub->names != f->im->it->generics ? match(g, f->im, f->self, f->sub->trait) : f->sub, e->span);
     if (f->im && f->im->library) return ret;
     struct Site *s = site(g, e); *s = (struct Site){.what = what, .fn = f->fn, .im = f->im, .sub = own, .self = f->self, .from = s->from, .to = s->to};
@@ -2217,7 +2220,7 @@ static T *raw_parts(G *g, Expr *e, T *want) {
     Expr *f = callee(e); T *size = named(g, "usize", 0, NULL, NULL), *p = resolve(infer(g, e->args[0], NULL)); give(g, e->args[1], size);
     bool list = eq(last(name_of(f)), "raw_list__"), mut = eq(last(name_of(f)), "from_raw_parts_mut");
     if (e->targ_count != 1) {
-        Expr *at = e->args[0]; T *of = at->kind == EXPR_METHOD_CALL && at->targ_count == 1 ? at->targs[0] : at->kind == EXPR_CAST && at->cast_type && at->cast_type->raw ? at->cast_type->to : p && p->raw ? p->to : NULL;
+        Expr *at = e->args[0]; T *of = at->kind == EXPR_METHOD_CALL && at->targ_count == 1 ? at->targs[0] : at->kind == EXPR_CAST && at->cast_type && at->cast_type->raw ? at->cast_type->points : p && p->raw ? p->points : NULL;
         if (!of || is(of, "c_void") || of->kind == TY_INFER) of = element(plain(want));
         if (!of) { error(g, e->span, "CL3003", "it is not known what this points to", "Write `p.cast::<T>()`."); return open(g, NULL); }
         e->targs = NULL; e->targ_count = 0; ADD(e->targs, e->targ_count, of);
@@ -2668,7 +2671,10 @@ static void of_thread(G *g, Expr *e) {
     }
     error(g, e->span, "CL3009", "a thread_local! has no such method", n);
 }
+#include "pointers.h"
 static T *infer_any(G *g, Expr *e, T *want) {
+    if (e->kind == EXPR_UNARY || e->kind == EXPR_FIELD || e->kind == EXPR_ASSIGN || e->kind == EXPR_METHOD_CALL) { T *there = through_pointer(g, e, want); if (there) return there; }
+    if (e->kind == EXPR_CALL && of_pointers(g, e)) return infer_any(g, e, want);
     T *a, *b;
     switch (e->kind) {
     case EXPR_INT: return e->num_suffix ? named(g, e->num_suffix, 0, NULL, NULL) : open(g, is_float(plain(want) ? plain(want)->name : NULL) ? NULL : INT);
@@ -2718,7 +2724,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
         if (e->kind != EXPR_METHOD_CALL) { T *t = infer(g, e, want); Ask a_ = {NULL, "thread_local", e->span, t}; ADD(g->asks, g->ask_count, a_); return t; }
         a = infer(g, callee(e), NULL); bool done;
         if (eq(name_of(e), "cast") && !e->arg_count && resolve(a) && resolve(a)->raw) {  /* the same address */
-            T *to = type(g, TY_NAMED, resolve(a)->name, NULL); to->raw = true; to->to = e->targ_count ? e->targs[0] : NULL;
+            T *to = type(g, TY_NAMED, resolve(a)->name, NULL); to->raw = true; to->points = e->targ_count ? e->targs[0] : NULL;
             struct Site *s = e->site; *e = *callee(e); if (s && !e->site) e->site = s; e->known = to; return to;
         } task_of_call(g, e, plain(a));
         { Expr *on = callee(e); Found f; if ((on->kind == EXPR_FIELD || on->kind == EXPR_INDEX || (on->kind == EXPR_UNARY && on->op == TOK_STAR)) && resolve(a)->kind != TY_REF && !is_open(plain(a))
