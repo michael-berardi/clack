@@ -645,9 +645,10 @@ static bool find_method(G *g, T *on, const char *name, T *trait, Found *f) {
     }
     T *tries[2] = {on, NULL};
     if (on->kind == TY_INFER) { tries[0] = named(g, on->name == INT ? "i64" : "f64", 0, NULL, NULL); tries[1] = on; }
-    for (int pass = trait ? 1 : 0; pass < 2; ++pass) for (int k = 0; k < 2 && tries[k]; ++k) for (List *l = get(g, &g->by_method, name); l; l = l->next) {
-        Impl *im = l->im;
-        if ((im->trait != NULL) != (pass == 1) || (trait && !eq(last(trait->name), im->trait->name))) continue;
+    /* The traits of other packages come last: what a package calls is what it has itself, or the library. */
+    for (int pass = trait ? 1 : 0; pass < (trait ? 2 : 3); ++pass) for (int k = 0; k < 2 && tries[k]; ++k) for (List *l = get(g, &g->by_method, name); l; l = l->next) {
+        Impl *im = l->im; bool far = !trait && im->trait && im->trait->package && (!g->fn || im->trait->package != g->fn->package);
+        if ((im->trait != NULL) != (pass > 0) || (!trait && pass && far != (pass == 2)) || (trait && !eq(last(trait->name), im->trait->name))) continue;
         Item *own = im->assumed ? NULL : member(im->it, name, ITEM_FN);
         bool was = g->trailing; g->trailing = true; int mark = g->trail_count;
         T *of = tries[k];
@@ -1356,6 +1357,8 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         }
         return NULL;
     }
+    if (is(base, "bool") && count == 1 && IS("then")) { T *w = plain(want); return maybe(g, with(g, a[0], NULL, NULL, is(w, "Option") && w->arg_count ? w->args[0] : NULL)); }
+    if (is(base, "bool") && count == 1 && IS("then_some")) { T *w = plain(want); t = is(w, "Option") && w->arg_count ? w->args[0] : NULL; if (t) { give(g, a[0], t); return maybe(g, t); } return maybe(g, infer(g, a[0], NULL)); }
     if (is(base, "String") || is(base, "str")) {
         static const struct { const char *names; int of; } gives[] = {{" split_whitespace splitn rsplitn rsplit split_terminator split_inclusive split_ascii_whitespace split lines ", 1}, {" split_once rsplit_once split_at ", 2},
             {" trim trim_start trim_end trim_matches trim_start_matches trim_end_matches repeat replacen to_ascii_lowercase to_ascii_uppercase to_owned as_str ", 3}, {" strip_prefix strip_suffix ", 4}, {" char_indices ", 5}, {" eq_ignore_ascii_case is_char_boundary is_ascii ", 6}};
@@ -1524,6 +1527,10 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     }
     if (eq(n, "slice") && e->arg_count == 1 && element(base)) { give(g, e->args[0], named(g, "usize", 0, NULL, NULL)); return named(g, "Vec", 1, element(base), NULL); }  /* `v[1..]` */
     if ((eq(n, "as_slice") || eq(n, "as_mut_slice")) && !e->arg_count && element(base)) return ref(g, base, n[3] == 'm');  /* the type checker writes it as `&v` */
+    if (eq(n, "split") && e->arg_count == 1 && element(base)) n = e->method_name = e->str_val = "split_by__";  /* `list.split(|x| ..)` */
+    if (eq(n, "into_iter") && !e->arg_count && is(base, "Option") && base->arg_count && callee(e)) {  /* a list of one or none */
+        struct Site *s = e->site; Expr *list = method_expr(g, callee(e), "many__", NULL, e->span); *e = *method_expr(g, list, "into_iter", NULL, e->span); e->site = s; return infer_any(g, e, want);
+    }
     if (eq(n, "try_into") && !e->arg_count && !stand_in(g, base) && !find_method(g, base, n, NULL, &f)) {  /* `T::try_from(x)`, where what is wanted says T */
         T *w = plain(want), *asked = type(g, TY_INFER, NULL, is(w, "Result") && w->arg_count ? w->args[0] : open(g, NULL));
         Expr *of = callee(e), *from = path_expr(g, "TryFrom", "try_from", e->span); struct Site *s = e->site; Span at = e->span;
@@ -1610,6 +1617,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     }
     T *field = field_of(g, base, n), *args, *ret;
     (void)field; (void)args; (void)ret;
+    if (stand_in(g, base) && eq(n, "text__") && g->fn && in_library(g, g->fn)) { site(g, e)->what = DO_NOTHING; return ref(g, named(g, "str", 0, NULL, NULL), false); }  /* only checked: what `AsRef<Path>` fits has it */
     if (stand_in(g, base) && !eq(n, "clone")) { error(g, e->span, "CL3009", fmt(g, "`%s` has no method `%s`; is a bound missing?", shown(g, base), n), "Only what the bounds of a type parameter say is known of it."); }
     if (eq(n, "clone")) {
         if (stand_in(g, base) && implements(g, base, named(g, "Clone", 0, NULL, NULL), NULL, NULL) == NO) error(g, e->span, "CL3009", fmt(g, "`%s` has no method `clone`; is the bound `Clone` missing?", shown(g, base)), NULL);
@@ -1980,6 +1988,10 @@ static T *call(G *g, Expr *e, T *want) {
         if (eq(n, "from") && e->arg_count == 1 && ((in_box && in_box->kind == TY_DYN) || (is(resolve(on), "Box") && box_of(plain(want)) && box_of(plain(want))->kind == TY_DYN)) && !is_open(plain(infer(g, e->args[0], NULL))) && !box_of(plain(e->args[0]->known))) {
             T *to = in_box && in_box->kind == TY_DYN ? on : plain(want); struct Site *s = e->site; *e = text(plain(e->args[0]->known)) ? *boxed_text(g, e->args[0]) : *call_expr(g, path_expr(g, "Box", "new", e->span), e->args[0], e->span); e->site = s; T *is = infer(g, e, to); coerce(g, e, is, to); return to;
         }
+        if (number(resolve(on)) && resolve(on)->name && e->arg_count == 1 && (eq(n, "from_ne_bytes") || eq(n, "from_le_bytes") || eq(n, "from_be_bytes"))) {  /* as many bytes as it has */
+            static const char *const wide[][2] = {{"8", "1"}, {"16", "2"}, {"32", "4"}, {"64", "8"}, {"size", "8"}, {"128", "16"}}; const char *size = resolve(on)->name + 1;
+            for (int i = 0; i < 6; ++i) if (eq(size, wide[i][0])) { T *bytes = type(g, TY_ARRAY, NULL, named(g, "u8", 0, NULL, NULL)); T *l = named(g, wide[i][1], 0, NULL, NULL); ADD(bytes->args, bytes->arg_count, l); infer(g, e->args[0], bytes); }
+        }
         bool from_same = eq(n, "from") && e->arg_count == 1 && !is_open(resolve(on));
         if (from_same) {
             T *t = infer(g, e->args[0], NULL), *to = resolve(on);
@@ -2144,13 +2156,14 @@ static bool try_ready(G *g, Expr *e, T *of, T *result) {
     T *from = resolve(in->args[1]), *to = resolve(ret->args[1]);
     if (is_open(from) || is_open(to)) return false;
     if (try_unify(g, from, to)) return true;
-    Found f; Expr *fail; T *w = box_of(to); bool boxed = w && w->kind == TY_DYN;
-    if (!find_method(g, to, "from", named(g, "From", 1, from, NULL), &f) && !boxed) {
+    Found f; Expr *fail; T *w = box_of(to); bool boxed = w && w->kind == TY_DYN, words = from_text(to, from);
+    if (!words && !find_method(g, to, "from", named(g, "From", 1, from, NULL), &f) && !boxed) {
         error(g, e->span, "CL3003", fmt(g, "`?` gives a `%s` where the function returns a `%s`, and that does not implement `From<%s>`", shown(g, from), shown(g, to), shown(g, from)), NULL);
         return true;
     }
     Expr *err = name_expr(g, "e__", e->span);
-    if (boxed && !text(from)) { Expr *b = path_expr(g, "Box", "new", e->span); fail = call_expr(g, b, err, e->span); }
+    if (words) fail = method_expr(g, err, "to_string", NULL, e->span);
+    else if (boxed && !text(from)) { Expr *b = path_expr(g, "Box", "new", e->span); fail = call_expr(g, b, err, e->span); }
     else {
         if (boxed) { Expr *b = path_expr(g, "Box", "new", e->span), *t = path_expr(g, "TextError", "of__", e->span); fail = call_expr(g, b, call_expr(g, t, err, e->span), e->span); }
         else { Expr *p = path_expr(g, "From", "from", e->span); p->on_type = to; fail = call_expr(g, p, err, e->span); }
@@ -2446,7 +2459,7 @@ static T *infer(G *g, Expr *e, T *want) {
 }
 static bool wait_over(G *g, Wait *w) {
     T *of = resolve(w->of);
-    if (w->what == WAIT_BOUND) return oblige(g, of, w->trait, w->at, w->who);
+    if (w->what == WAIT_BOUND) return oblige(g, eq(w->trait->name, "Serialize") ? plain(of) : of, w->trait, w->at, w->who);
     if (w->what == WAIT_ASSOC) { T *t = assoc(g, of, w->name, w->trait, w->at); if (t) try_unify(g, w->result, t); return t != NULL; }
     if (is_open(plain(of)) && !(plain(of) && plain(of)->name)) return false;
     if (w->what == WAIT_METHOD) {

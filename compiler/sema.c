@@ -313,7 +313,10 @@ static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *
         case ITEM_EXTERN_BLOCK:
             for (int j=0;j<it->extern_fn_count;j++) function(s,m,it->extern_fns[j],true,it->is_axiom || attr(it,"axiom"));
             break;
-        case ITEM_TRAIT: ADD(p->all_traits,p->trait_count,it); break;
+        case ITEM_TRAIT:
+            ADD(p->all_traits,p->trait_count,it);
+            for (int j=0;j<it->method_count;j++) { it->methods[j]->module=s->mod_name; it->methods[j]->package=s->package; }  /* what a default does is looked up here */
+            break;
         default: break;
         }
     }
@@ -1083,6 +1086,14 @@ static bool is_module(Sema *s,const char *path) {
 }
 /* The module that `path` names in the module `base`, by way of the `use`s there if need be. False when there is none. */
 static bool module_at(Sema *s,const char *base,const char *path,int hops,char **found) {
+    if (eq(path,"crate")) { *found=(char *)root_of(s,base); return true; }
+    if (eq(path,"self")) { *found=(char *)base; return true; }
+    size_t up=strlen(path);
+    if (eq(path,"super") || (up>7 && eq(path+up-7,"::super"))) {  /* the module itself, not something in it */
+        const char *in=base; if (up>5 && !module_at(s,base,arena_strndup(s->a,path,up-7),hops,found)) return false;
+        if (up>5) in=*found;
+        const char *cut=in?strrchr(in,':'):NULL; *found=cut?arena_strndup(s->a,in,(size_t)(cut-1-in)):NULL; return true;
+    }
     const char *start,*rest=path;
     bool fixed=anchored(s,base,&rest,&start);
     *found=join_path(s,start,rest);
@@ -2239,12 +2250,13 @@ static void types_of_packages(Sema *s) {
     bool some=s->packages && s->packages->n>1;
     for (int i=0;i<p->use_count && !some;i++) some=renames(p->all_uses[i]);
     if (!some) return;
-    int cap=p->struct_count+p->enum_count;
+    int cap=p->struct_count+p->enum_count+p->trait_count;
     for (Item *a=s->aliases;a;a=a->next_alias) cap++;
     s->types=arena_alloc(s->a,sizeof(Item *)*(size_t)(cap+1));
     for (int i=0;i<p->struct_count;i++) s->types[s->type_count++]=p->all_structs[i];
     for (int i=0;i<p->enum_count;i++) s->types[s->type_count++]=p->all_enums[i];
     for (Item *a=s->aliases;a;a=a->next_alias) s->types[s->type_count++]=a;
+    for (int i=0;i<p->trait_count;i++) if (p->all_traits[i]->span.file_id!=s->library_file) s->types[s->type_count++]=p->all_traits[i];
     for (int i=0;i<s->type_count;i++) for (int j=0;j<s->type_count;j++) {
         Item *it=s->types[i];
         bool own=it->package && eq(s->packages->v[it->package].mount,"serde_json");  /* always, so that later stages know it by name */
@@ -2261,9 +2273,14 @@ static void types_of_packages(Sema *s) {
             Item *it=t->name && strncmp(t->name,"std::",5)?type_from(s,m->path,t->name,t->span):NULL;
             if (it) t->name=it->name;
         }
+        for (int j=0;j<m->trait_ref_count;j++) {
+            TypeExpr *t=m->trait_refs[j];
+            Item *it=t->name && strncmp(t->name,"std::",5)?type_from(s,m->path,t->name,t->span):NULL;
+            if (it && it->kind==ITEM_TRAIT) t->name=it->name;
+        }
         for (int j=0;j<m->path_count;j++) {
             Expr *e=m->paths[j]; bool changed=false;
-            if (!e->path_len) { Item *it=type_from(s,m->path,e->str_val,e->span); if (it) e->str_val=it->name; continue; }
+            if (!e->path_len) { Item *it=type_from(s,m->path,e->str_val,e->span); if (it && !(it->kind==ITEM_TYPE_ALIAS && e->kind==EXPR_IDENT)) e->str_val=it->name; continue; }
             if (eq(e->path_segs[0],"std")) continue;
             for (int k=e->path_len-(e->kind==EXPR_STRUCT_LIT?1:2);k>=0 && k>=e->path_len-2 && !changed;k--) {
                 char *whole=NULL;

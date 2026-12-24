@@ -118,6 +118,15 @@ static char *std_own(const char *path) {
     for (size_t i=0;i<sizeof(own)/sizeof(*own);i++) if (eq(path,own[i][0])) return (char *)own[i][1];
     return NULL;
 }
+/* `std::os::raw::c_int` and the others. Only `char` differs between the systems: it has no sign on Linux on ARM. */
+static const char *std_c_type(const char *full) {
+    static const char *const those[][2]={{"c_char","i8"},{"c_schar","i8"},{"c_uchar","u8"},{"c_void","u8"},{"c_short","i16"},{"c_ushort","u16"},{"c_int","i32"},{"c_uint","u32"},
+        {"c_long","i64"},{"c_ulong","u64"},{"c_longlong","i64"},{"c_ulonglong","u64"},{"c_float","f32"},{"c_double","f64"},{NULL,NULL}};
+    const char *n=!full?NULL:!strncmp(full,"std::os::raw::",14)?full+14:!strncmp(full,"std::ffi::",10)?full+10:NULL;
+    if (n && eq(n,"c_char") && eq(clack_cfg_os(),"linux") && !strncmp(clack_cfg.target?clack_cfg.target:clack_default_target(),"aarch64",7)) return "u8";
+    for (int i=0;n && those[i][0];i++) if (eq(n,those[i][0])) return those[i][1];
+    return NULL;
+}
 /* Gives everything in the program that is written as a name of the library that name's own. */
 static void std_names(Sema *s) {
     SemaProgram *p=s->p; bool any=false; const char *rest;
@@ -154,6 +163,7 @@ static void std_names(Sema *s) {
                 else { *t=*of; if (eq(t->name,"str")) t->name="String"; else ADD(m->types,m->type_count,t); }
                 t->span=at; std_speaks(s,m->file_id); continue;
             }
+            const char *c=std_c_type(full); if (c) { t->name=(char *)c; continue; }
             const StdName *e=std_entry(s,full,&rest);
             if (std_type(e) && !*rest) { t->name=e->as; std_speaks(s,m->file_id); }
         }

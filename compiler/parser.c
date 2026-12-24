@@ -51,6 +51,8 @@ typedef struct Parser {
     Span call;              /* where the outermost macro being expanded was called */
     int expanding, expansions;
     bool gone;              /* `#![cfg(..)]` leaves the file out */
+    Expr **parts;           /* every `&mut x[a..b]`; one with of_range is not an argument yet */
+    int part_count;
     bool foreign;           /* in `extern "C"`, where an `fn` is one of C */
 } Parser;
 
@@ -983,14 +985,14 @@ static void inner_item(Parser *p) {
 static void statements(Parser *p, Expr *e);
 static void drop_statements(Parser *p);
 static void items_until_end(Parser *p, Item ***list, int *count);
-typedef struct Mark { int types, arrays, paths, pats, diags, errors, warnings; ClackMacro *macros; Inner *inner; } Mark;
+typedef struct Mark { int parts, types, arrays, paths, pats, diags, errors, warnings; ClackMacro *macros; Inner *inner; } Mark;
 static Mark mark_here(const Parser *p) {
     const ModuleAst *m = p->module;
-    return (Mark){m->type_count, m->array_count, m->path_count, m->pat_count, p->diags->count, p->diags->error_count, p->diags->warning_count, p->macros, p->inner};
+    return (Mark){p->part_count, m->type_count, m->array_count, m->path_count, m->pat_count, p->diags->count, p->diags->error_count, p->diags->warning_count, p->macros, p->inner};
 }
 static void forget(Parser *p, Mark k) {
     ModuleAst *m = p->module;
-    m->type_count = k.types; m->array_count = k.arrays; m->path_count = k.paths; m->pat_count = k.pats;
+    p->part_count = k.parts; m->type_count = k.types; m->array_count = k.arrays; m->path_count = k.paths; m->pat_count = k.pats;
     p->diags->count = k.diags; p->diags->error_count = k.errors; p->diags->warning_count = k.warnings;
     p->macros = k.macros; p->inner = k.inner;
 }
@@ -2063,6 +2065,51 @@ static bool is_part(const Expr *e) {
 }
 static const char part_is_new[] = "`x[a..b]` is a new value: a change to it would not reach `x`; give it a name with `let mut` first, or change `x` by index";
 
+/* What can be named twice without doing anything twice. */
+static bool is_place(const Expr *e) {
+    while (e && (e->kind == EXPR_FIELD || (e->kind == EXPR_INDEX && e->rhs && (e->rhs->kind == EXPR_INT || (e->rhs->kind == EXPR_IDENT && e->rhs->path_len < 2))))) e = e->lhs;
+    return e && e->kind == EXPR_IDENT && e->path_len < 2;
+}
+static Expr *copied_place(Parser *p, const Expr *e) {
+    Expr *c = NEW(p, Expr); *c = *e;
+    if (e->lhs) c->lhs = copied_place(p, e->lhs);
+    if (e->rhs) c->rhs = copied_place(p, e->rhs);
+    if (e->kind == EXPR_IDENT && e->path_len) { c->path_segs = NULL; c->path_len = 0; APPEND(p, c->path_segs, c->path_len, e->path_segs[0]); APPEND(p, p->module->paths, p->module->path_count, c); }
+    return c;
+}
+static void library_name(Parser *p, const char *name);
+/* `f(&mut x[a..b])` is `{ let at = a; let mut part = x.slice(at, b); let r = f(&mut part); x.put_back__(at, part); r }`, and `x[a..b].sort()` the
+ * same with `part.sort()`: nothing else can see `x` while the call runs, so it does not show that the part was elsewhere. */
+static Expr *with_parts(Parser *p, Expr *call) {
+    static const char *const changes[] = {"sort", "sort_unstable", "sort_by", "sort_by_key", "sort_unstable_by", "sort_unstable_by_key", "reverse", "fill", "copy_from_slice", "clone_from_slice", "swap", "rotate_left", "rotate_right", NULL};
+    Expr *on = call->kind == EXPR_METHOD_CALL && !call->of_range ? call->callee : NULL, *b = NULL, *back[8]; int n = 0; Span at = call->span;
+    bool own = false;
+    for (int i = 0; on && on->of_range && on->kind == EXPR_METHOD_CALL && changes[i]; ++i) own |= !strcmp(changes[i], call->method_name);
+    if (own && !is_place(on->callee)) { diag_add(p->diags, DIAG_ERROR, "CL3008", at, part_is_new, NULL); return call; }
+    for (int i = own ? -1 : 0; i < call->arg_count && n < 8; ++i) {
+        Expr *arg = i < 0 ? on : call->args[i], *part = i < 0 ? on : arg->rhs;
+        if (i >= 0 && !(arg->kind == EXPR_UNARY && arg->of_range)) continue;
+        if (!b) b = node(p, EXPR_BLOCK, at);
+        char from[40], held[40]; snprintf(from, sizeof(from), "at%d__", ++p->lifted); snprintf(held, sizeof(held), "part%d__", p->lifted);
+        char *f = arena_strdup(p->arena, from), *h = arena_strdup(p->arena, held);
+        APPEND(p, b->stmts, b->stmt_count, let(p, plain_pattern(p, f, false, at), part->args[0], at));
+        back[n] = node(p, EXPR_METHOD_CALL, at); back[n]->callee = copied_place(p, part->callee); back[n]->method_name = back[n]->str_val = "put_back__";
+        APPEND(p, back[n]->args, back[n]->arg_count, named(p, f, at)); APPEND(p, back[n]->args, back[n]->arg_count, named(p, h, at)); ++n;
+        part->args[0] = named(p, f, at);
+        Expr *slice = NEW(p, Expr); *slice = *part;
+        APPEND(p, b->stmts, b->stmt_count, let(p, plain_pattern(p, h, true, at), slice, at));
+        if (i < 0) { call->callee = named(p, h, at); if (call->lhs) call->lhs = call->callee; } else { arg->rhs = named(p, h, at); arg->of_range = false; }
+    }
+    if (!b) return call;
+    library_name(p, "put_back__");
+    char *r = arena_strdup(p->arena, "gave__");
+    if (!own) APPEND(p, b->stmts, b->stmt_count, let(p, plain_pattern(p, r, false, at), call, at));
+    else { Stmt *s = NEW(p, Stmt); *s = (Stmt){.kind = STMT_EXPR, .span = at, .expr = call, .has_semi = true}; APPEND(p, b->stmts, b->stmt_count, s); }  /* it gives nothing */
+    for (int i = 0; i < n; ++i) { Stmt *s = NEW(p, Stmt); *s = (Stmt){.kind = STMT_EXPR, .span = at, .expr = back[i], .has_semi = true}; APPEND(p, b->stmts, b->stmt_count, s); }
+    if (!own) b->tail_expr = named(p, r, at);
+    return b;
+}
+
 static Expr *prefix(Parser *p, bool allow_struct) {
     const Token *t = look(p, 0);
     Expr *e;
@@ -2123,7 +2170,11 @@ static Expr *prefix(Parser *p, bool allow_struct) {
         else e->op = take(p)->kind;
         e->is_mut_ref = e->op == TOK_AMP && eat(p, TOK_MUT);
         e->rhs = expr_bp(p, BP_PREFIX, allow_struct);
-        if (e->is_mut_ref && is_part(e->rhs)) diag_add(p->diags, DIAG_ERROR, "CL3008", finish(p, e)->span, part_is_new, NULL);
+        if (e->is_mut_ref && is_part(e->rhs)) {
+            finish(p, e);
+            if (e->rhs->of_range && is_place(e->rhs->callee)) { e->of_range = true; APPEND(p, p->parts, p->part_count, e); }
+            else diag_add(p->diags, DIAG_ERROR, "CL3008", e->span, part_is_new, NULL);
+        }
         break;
     case TOK_RETURN: case TOK_BREAK: case TOK_CONTINUE:
         take(p);
@@ -2203,6 +2254,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         if (f && e->arg_count == 1 && !strcmp(f, "spawn")) p->module->abstract = true;  /* a thread with a closure */
         if (e->arg_count == 1 && (is_task_path(p, left, "spawn") || is_task_path(p, left, "spawn_blocking")))
             return spawned(p, finish(p, e));
+        { Expr *with = with_parts(p, finish(p, e)); if (with != e) return with; }
         if (e->arg_count == 1 && is_task_path(p, left, "block_on")) return awaited(p, e->args[0]);
         if (e->arg_count == 2 && is_task_path(p, left, "timeout")) {
             no_exits(p, p->exits != before, finish(p, e));
@@ -2223,12 +2275,15 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
             e->targs = args.args; e->targ_count = args.arg_count;
             p->module->abstract = true;
         }
+        if (!strcmp(e->method_name, "into")) p->module->abstract = true;
         if ((*e->method_name < '0' || *e->method_name > '9') && eat(p, TOK_LPAREN)) {
             e->kind = EXPR_METHOD_CALL;
             e->callee = left;
             library_name(p, e->method_name);
             arguments(p, e, TOK_RPAREN);
             by_range(p, e);
+            finish(p, e);
+            { Expr *with = with_parts(p, e); if (with != e) return finish(p, with); }
             if (is_part(left) && clack_mutates_receiver(e->method_name)) diag_add(p->diags, DIAG_ERROR, "CL3008", finish(p, e)->span, part_is_new, NULL);
             if (left && left->kind == EXPR_RANGE && left->lhs && left->rhs && !e->arg_count && e->method_name && !strcmp(e->method_name, "rev")) {
                 left->reversed = !left->reversed;
@@ -2650,6 +2705,7 @@ ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
     while (kind(&p) != TOK_EOF) {
         if (!eat(&p, TOK_SEMI)) top_level(&p);
     }
+    for (int i = 0; i < p.part_count; ++i) if (p.parts[i]->of_range) diag_add(diags, DIAG_ERROR, "CL3008", p.parts[i]->span, part_is_new, NULL);
     if (p.gone) m->item_count = 0;
     for (int i = 0; i < m->array_count; ++i) for (int j = 0; j < m->item_count; ++j) {
         const Item *c = m->items[j];

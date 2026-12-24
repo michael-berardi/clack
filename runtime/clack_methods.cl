@@ -300,6 +300,7 @@ impl<P: Grow__> Grow__ for &P { fn grow__(&self, s: &mut String) { (**self).grow
 impl String { pub fn extend<P: Grow__>(&mut self, more: Vec<P>) { for x in more { x.grow__(self); } } }
 
 impl<T> Vec<T> {
+    pub fn put_back__(&mut self, at: usize, part: Vec<T>) { let mut i = at; for x in part { self[i] = x; i += 1; } }
     pub fn as_slice(&self) -> &Vec<T> { self }
     pub fn as_mut_slice(&mut self) -> &mut Vec<T> { self }
     pub fn into_boxed_slice(self) -> Vec<T> { self }
@@ -318,6 +319,7 @@ impl<T> Vec<T> {
     pub fn rotate_right(&mut self, n: usize) { let at = self.len() - n; self.rotate_left(at); }
 }
 impl<T: Clone> Vec<T> {
+    pub fn split_by__<F: FnMut(&T) -> bool>(&self, f: F) -> Vec<Vec<T>> { let mut f = f; let mut all: Vec<Vec<T>> = Vec::new(); let mut part: Vec<T> = Vec::new(); for x in self { if f(x) { all.push(part); part = Vec::new(); } else { part.push(x.clone()); } } all.push(part); all }
     pub fn to_vec(&self) -> Vec<T> { self[..] }
     pub fn to_owned(&self) -> Vec<T> { self[..] }
     pub fn into_owned(self) -> Vec<T> { self }

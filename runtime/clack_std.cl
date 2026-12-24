@@ -1030,6 +1030,12 @@ pub fn fs__read_dir<P: AsRef<Path>>(p: P) -> Result<ReadDir, Error> {
     Ok(ReadDir { left: out })
 }
 
+//@mod std::os::fd
+pub trait AsRawFd { fn as_raw_fd(&self) -> i32; }
+impl<H: Handle> AsRawFd for H { fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.handle__()) as i32 } }
+//@name std::os::unix::io::AsRawFd AsRawFd
+//@name std::os::fd::raw::AsRawFd AsRawFd
+
 //@mod std::os::unix::fs
 pub fn unix_fs__symlink<P: AsRef<Path>, Q: AsRef<Path>>(a: P, b: Q) -> Result<(), Error> { std__done(clack_std_fs_two(a.text__(), b.text__(), 2)) }
 pub fn unix_fs__chown<P: AsRef<Path>>(p: P, uid: Option<u32>, gid: Option<u32>) -> Result<(), Error> {
