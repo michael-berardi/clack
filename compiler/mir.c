@@ -3160,16 +3160,18 @@ static bool own_cell(Borrow *bc,const Item *fn) {
     return in_std(bc,fn,cells);
 }
 /* `m.keys().copied().collect()`: what an iterator gave was read out of what it goes over, which is free again when the iterator is gone. */
+/* `collect` and `collect__Vec_str`: a copy of it for some types. */
+static bool copy_of(const char *n,const char *of) { size_t k=strlen(of); return n && !strncmp(n,of,k) && (!n[k] || (n[k]=='_' && n[k+1]=='_')); }
 static bool items_copied(const Expr *e,const char *n) {
     static const char *const ends[]={"collect","next","next_back","last","nth","min","max","find",NULL},
         *const same[]={"filter","take","skip","rev","step_by","take_while","skip_while","fuse","inspect",NULL};
     bool is=false; if (!e || e->kind!=EXPR_METHOD_CALL || !n) return false;
-    for (int i=0;ends[i] && !is;i++) is=!strncmp(n,ends[i],strlen(ends[i])) && (!n[strlen(ends[i])] || n[strlen(ends[i])]=='_');
+    for (int i=0;ends[i] && !is;i++) is=copy_of(n,ends[i]);
     for (e=e->callee?e->callee:e->lhs;is && e && e->kind==EXPR_METHOD_CALL;e=e->callee?e->callee:e->lhs) {
         n=e->method_name; const Expr *f=e->arg_count==1?e->args[0]:NULL; bool on=false;
-        if (!e->arg_count && (eq(n,"copied") || eq(n,"cloned"))) return true;
-        if (eq(n,"map") && f && f->reads_out) return true;
-        for (int i=0;same[i];i++) on|=eq(n,same[i]);
+        if (!e->arg_count && (copy_of(n,"copied") || copy_of(n,"cloned"))) return true;
+        if (copy_of(n,"map") && f && f->reads_out) return true;
+        for (int i=0;same[i];i++) on|=copy_of(n,same[i]);
         if (!on) return false;
     }
     return false;
