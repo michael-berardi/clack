@@ -2194,6 +2194,10 @@ static Value construct(CG *g,Expr *e,Text n,Text expected) {
 static Value record(CG *g,Expr *e,Item *it,EnumVariant *v,int tag) {
     Value x=tmp(g,it->name,NULL);
     Text dest=x.code;
+    if (v && e->lends_dyn) {  /* it refers to what the other one does; both kinds of reference have the same parts in the same order */
+        Value a=eval(g,e->args[0],type(g,v->tuple_types[0]));
+        line(g,"_Static_assert(sizeof(%s) == sizeof(*%s), \"\"); memcpy(&%s, %s, sizeof(%s));",dest,a.code,dest,a.code,dest); return x;
+    }
     if (v) {
         line(g,"%s.tag = %d;",dest,tag);
         dest=fmt(g,"%s.u.%s",dest,ident(g,v->name));
@@ -3920,7 +3924,8 @@ static Value block(CG *g,Expr *e,Text expected) {
             Text t=st->let_type?opened(g,type(g,st->let_type),st->let_type,false):NULL;
             if (!known(t)) t=container_hint(g,e,i,st);
             if (!known(t) || !st->let_type) { Text f=found_hint(g,e,i,st); if (f && !option(t)) t=f; }
-            if (!known(t) && st->let_pat && st->let_pat->kind==PAT_IDENT && lends_places(st->let_init)) t="&_";
+            bool twice=st->let_init && st->let_init->kind==EXPR_UNARY && st->let_init->op==TOK_AMP && operand(st->let_init) && operand(st->let_init)->kind==EXPR_IDENT && lookup(g->vars,path(g,operand(st->let_init))).code && starts(lookup(g->vars,path(g,operand(st->let_init))).type,"&");  /* `let k = &g;` of a `&T` is a `&&T` */
+            if (!known(t) && !twice && st->let_pat && st->let_pat->kind==PAT_IDENT && lends_places(st->let_init)) t="&_";
             bool parts=list_of_parts(g,st->let_init) && st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_pat->is_mut && !st->let_mut && !st->let_type && stays_whole(g,st->let_pat->name,e,i);
             if (parts) st->let_init->packed=true;
             if (!t && !g->fn->generic_count && clack_gives_ref(st->let_init)) t="&_";

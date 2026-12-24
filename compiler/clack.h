@@ -292,6 +292,7 @@ struct TypeExpr {
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
     bool bytes;             /* of the library, and a list of its own where Rust gives a `&[u8]` into the value: `as_bytes()` of an OsStr */
+    bool stands;            /* a `&` that a type parameter stands for, in a copy of a generic function */
     unsigned char texts;    /* of a field: which texts have come there (views.h) */
     bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here */
     TypeExpr *points; /* .. and what is there, where that is said; pointers.h reads and writes it */
@@ -529,6 +530,7 @@ struct Expr {
     ArmUse *arm_uses;
     bool named_later;  /* the call that the name of an `async` block stands for */
     bool starred;      /* generic.c: `*b` of a Box, as `b.v[0]`: where the value itself is wanted it is moved out */
+    bool lends_dyn;    /* generic.c: a `&mut dyn T` lent once more, as `&mut *x`: what it refers to, and not the variable */
     bool apart;        /* generic.c: a block around what has the `.await`, until the types are known */
     Item *task;        /* EXPR_CLOSURE: the body of a task, a function of its own */
 };
