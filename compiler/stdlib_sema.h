@@ -278,7 +278,7 @@ static void std_token(Sema *s,TokenList *ts,int i) {
     }
 }
 static void std_tokens(Sema *s,TokenList *ts,uint32_t from) {
-    int cases=0;  /* how deep in the braces of an enum; its cases keep their names, also where a type is called the same */
+    int deep=0,cases=0;  /* how deep in the braces of an enum; its cases keep their names, also where a type is called the same */
     for (int i=0;i<ts->count;i++) {
         Token *t=&ts->items[i]; TokenKind k=t->kind;
         if (t->span.start<from) continue;
@@ -287,6 +287,7 @@ static void std_tokens(Sema *s,TokenList *ts,uint32_t from) {
             cases+=k==TOK_LBRACE || k==TOK_LPAREN || k==TOK_LBRACKET?1:k==TOK_RBRACE || k==TOK_RPAREN || k==TOK_RBRACKET?-1:0;
             if (cases==1 && k==TOK_IDENT) continue;
         }
-        if (k==TOK_IDENT && !(i && ts->items[i-1].kind==TOK_COLONCOLON)) std_token(s,ts,i);
+        deep+=k==TOK_LBRACE?1:k==TOK_RBRACE?-1:0;
+        if (k==TOK_IDENT && !(i && (ts->items[i-1].kind==TOK_COLONCOLON || (deep && ts->items[i-1].kind==TOK_TYPE)))) std_token(s,ts,i);  /* `type Output = ..` in an impl is the trait's, not std::process::Output */
     }
 }
