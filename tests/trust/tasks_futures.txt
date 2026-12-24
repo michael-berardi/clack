@@ -1,0 +1,51 @@
+say 2
+say 1
+-10
+pass
+hello runs
+hub to you
+pass
+4
+pass
+hello runs
+hub+ to 5!
+pass
+eat runs
+4
+say 3
+none
+30 0
+chosen
+fails 2
+Err("no 2")
+chosen
+made
+fails 1
+Ok(1)
+have f
+job runs
+p4
+pass
+fails 0
+a 0
+pass
+fails 1
+b 2
+pass
+fails 2
+Err("no 2")
+pass
+5
+pass
+2 ["a", "b"]
+9
+say 8
+80
+say 7
+70
+before late
+late
+1
+before x
+say 5
+50

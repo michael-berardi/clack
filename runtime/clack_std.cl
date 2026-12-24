@@ -2581,6 +2581,19 @@ impl<T> OnceLock<T> {
     }
 }
 
+// A closure that runs once in the whole program; whoever comes meanwhile waits for it.
+pub struct Once { held: Mutex<bool>, set: AtomicBool }
+impl Once {
+    pub const fn new() -> Once { Once { held: Mutex::new(false), set: AtomicBool::new(false) } }
+    pub fn is_completed(&self) -> bool { self.set.load(AtomicOrdering::Acquire) }
+    pub fn call_once<F: FnOnce()>(&self, f: F) {
+        if self.is_completed() { return; }
+        let mut done = self.held.lock().unwrap();
+        if !*done { f(); *done = true; self.set.store(true, AtomicOrdering::Release); }
+    }
+}
+impl Debug for Once { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("Once { .. }") } }
+
 // Of a `static`: `LazyLock::new(f)` is written there as made__(f()), and the whole static is made when it is first asked for.
 #[pointer]
 pub struct LazyLock<T> { v: Vec<T> }

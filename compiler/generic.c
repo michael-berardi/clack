@@ -1696,7 +1696,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         }
         if (box_of(base) && box_of(base)->kind == TY_DYN && (!find_method(g, base, n, NULL, &f) || (f.fn->span.file_id == g->library_file && find_method(g, box_of(base), n, NULL, &f)))) base = box_of(base);
     }
-    if (base->kind == TY_DYN && resolve(on)->kind != TY_REF && box_of(on) && find_method(g, base, n, named(g, "Iterator", 0, NULL, NULL), &f) && f.fn->span.file_id == g->library_file && f.fn->param_count && (f.fn->generic_count || !f.fn->params[0].self_ref)) {
+    if (base->kind == TY_DYN && resolve(on)->kind != TY_REF && box_of(on) && !eq(n, "wait__") && find_method(g, base, n, named(g, "Iterator", 0, NULL, NULL), &f) && f.fn->span.file_id == g->library_file && f.fn->param_count && (f.fn->generic_count || !f.fn->params[0].self_ref)) {
         Expr *was = callee(e), *now = call_expr(g, name_expr(g, "dealt__", was->span), whole_, was->span); T *item = assoc(g, base, "Item", NULL, was->span); if (item) ADD(now->targs, now->targ_count, item); if (e->callee == was) e->callee = now; if (e->lhs == was) e->lhs = now;  /* a `Box<dyn Iterator>` is one itself */
         return method_on(g, e, infer(g, now, NULL), want, done);
     }
@@ -2175,6 +2175,7 @@ static Item *async_called(G *g, Expr *e) {
     Expr *f = callee(e);
     if (e->kind == EXPR_CALL) { if (!f || (f->kind != EXPR_IDENT && f->kind != EXPR_PATH) || (f->path_len < 2 && !f->names_item && local(g, name_of(f)))) return NULL; Item *fn = g->h->fn(g->h->sema, g->fn, f); T *tr, *on; Found found; if (!fn && (on = path_type(g, f, &tr)) && find_method(g, on, last(name_of(f)), tr, &found)) fn = found.fn; return fn && fn->is_async ? fn : NULL; }
     if (e->kind != EXPR_METHOD_CALL || !f || (f->kind != EXPR_IDENT && f->kind != EXPR_FIELD && f->kind != EXPR_CALL && f->kind != EXPR_METHOD_CALL && f->kind != EXPR_UNARY)) return NULL;
+    Item *of_thread = f->kind == EXPR_IDENT || f->kind == EXPR_PATH ? g->h->constant(g->h->sema, g->fn, f) : NULL; if (of_thread && of_thread->per_thread && !(f->path_len < 2 && local(g, name_of(f)))) return NULL;
     T *on = plain(infer(g, f, NULL)); Found found;
     for (int i = 0; on && i < 4; ++i, on = plain(box_of(on) ? box_of(on) : pointer_to(g, on))) if (!is_open(on) && find_method(g, on, name_of(e), NULL, &found)) return found.fn->is_async ? found.fn : NULL;
     return NULL;
@@ -3524,6 +3525,23 @@ static bool borrows(G *g, T *t, const char **what, int deep) {
     for (int i = 0; i < t->arg_count; ++i) if (borrows(g, t->args[i], what, deep + 1)) return true;
     return false;
 }
+/* The same where it is certain: a closure that has only a reference to a variable. What other references refer to is known to mir.c, which is
+ * asked where a `T: 'static` gets its value. */
+static bool only_here(G *g, T *t, const char **what, int deep) {
+    if (is(t = resolve(t), "Json")) return true;
+    Kept *k = deep < 12 ? kept_of(g, t) : NULL;
+    if (k) for (int i = 0; i < k->count; ++i) if (k->all[i].lent || only_here(g, k->all[i].type, what, deep + 1)) { *what = k->all[i].name; return true; }
+    return false;
+}
+/* Where the closure is that refers to something: a function of the library may have it from the program. */
+static Span borrower(G *g, T *t, Span at, const char **what) {
+    for (Kept *k = kept_of(g, t); k; ) {
+        Kept *in = NULL; if (k->e && k->e->span.file_id != g->library_file) at = k->e->span;
+        for (int i = 0; i < k->count && !in; ++i) { const char *deeper = NULL; if (k->all[i].lent || only_here(g, k->all[i].type, &deeper, 0)) { *what = k->all[i].name; if (k->all[i].lent) return at; in = kept_of(g, k->all[i].type); break; } }
+        k = in;
+    }
+    return at;
+}
 /* What was asked of the closures: one that changes what it holds is no `Fn`, one that gives it away can be called once. */
 static void answer(G *g) {
     for (int i = 0; i < g->ask_count; ++i) {
@@ -3535,7 +3553,7 @@ static void answer(G *g) {
                 if (!is(plain(a->type), "Json") && borrows(g, a->type, &borrowed, 0)) error(g, a->at, "CL4005", "what a thread_local! lends cannot leave the closure", "Give back a value of its own: a clone.");
                 continue;
             }
-            if (borrows(g, a->type, &borrowed, 0)) error(g, a->at, "CL4005", borrowed ? fmt(g, "a thread may go on when `%s`, which this refers to, is gone", borrowed) : "a thread may go on when what this refers to is gone", "Write `move ||`, and give the thread a value of its own: a clone, or an `Arc`.");
+            if (only_here(g, a->type, &borrowed, 0)) error(g, borrower(g, a->type, a->at, &borrowed), "CL4005", borrowed ? fmt(g, "a thread may go on when `%s`, which this refers to, is gone", borrowed) : "a thread may go on when what this refers to is gone", "Write `move ||`, and give the thread a value of its own: a clone, or an `Arc`.");
             continue;
         }
         int most = eq(a->trait, "Fn") ? 0 : eq(a->trait, "FnMut") ? 1 : 2; Kept *k = a->of; const char *what = "";
