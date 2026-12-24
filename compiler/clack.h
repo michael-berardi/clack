@@ -365,6 +365,11 @@ struct Expr {
     Expr *then_branch;
     Expr *else_branch;
     Expr *invariant_expr;
+    /* A loop, filled by Sema: whether a `break` leaves it, and what those with a value give. */
+    bool exits;
+    Expr **breaks;
+    int break_count;
+    char *gives;
     /* Match */
     MatchArm *arms;
     int arm_count;

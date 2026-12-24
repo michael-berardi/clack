@@ -22,7 +22,7 @@ static Item *type_at(const SemaProgram *s,int i) { return i<s->struct_count?s->a
 static Item *struct_at(const SemaProgram *s,int i) { return i<s->struct_count?s->all_structs[i]:NULL; }
 static Item *enum_at(const SemaProgram *s,int i) { return i<s->struct_count?NULL:s->all_enums[i-s->struct_count]; }
 typedef struct Scope { int id; struct Scope *prev; } Scope;
-typedef struct Loop { int head,exit; Scope *scope; struct Loop *outer; bool owes; /* it hands out linear values: it cannot be left early */ } Loop;
+typedef struct Loop { int head,exit; Scope *scope; struct Loop *outer; bool owes; /* it hands out linear values: it cannot be left early */ int value; /* where `break x` puts x; -1 for none */ TypeExpr *want; } Loop;
 typedef struct {
     Arena *a;
     const SemaProgram *s;
@@ -950,7 +950,7 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
     if (open_block(l)) l->f->blocks[l->b].term=TERM_PANIC;
     l->b=end; return dst;
 }
-static int lower_loop(Lower *l,Expr *e) {
+static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
     Scope *save=l->scope;
     bool range_for = e->kind==EXPR_FOR && e->for_iter && e->for_iter->kind==EXPR_RANGE &&
                      e->for_iter->lhs && e->for_iter->rhs && e->for_var;
@@ -1000,7 +1000,9 @@ static int lower_loop(Lower *l,Expr *e) {
         }
     }
     int head=block(l),body=block(l),exit=block(l);
-    Loop loop={head,exit,save,l->loop,owed}; l->loop=&loop;
+    int value=e->break_count?temp(l,e):-1;
+    if (value>=0 && want && want->kind==TY_REF && complete(want)) typed(l,value,want);
+    Loop loop={head,exit,save,l->loop,owed,value,want}; l->loop=&loop;
     jump(l,head); l->b=head;
     emit(l,MIR_NOP,-1,held,-1,e)->str_val="loop_head";
     if (e->invariant_expr) emit(l,MIR_INVARIANT,-1,-1,-1,e->invariant_expr);
@@ -1047,7 +1049,7 @@ static int lower_loop(Lower *l,Expr *e) {
     l->loop=loop.outer; l->b=exit;
     cleanup(l,save,-1,e);
     l->scope=save;
-    return -1;
+    return value;
 }
 static int root_place(Lower *l,Expr *e) {
     while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX)) e=e->lhs?e->lhs:e->callee;
@@ -1673,11 +1675,16 @@ static int lower_any(Lower *l,Expr *e) {
     case EXPR_BLOCK: return lower_block(l,e,want);
     case EXPR_IF: return lower_if(l,e,false,want);
     case EXPR_MATCH: return lower_match(l,e,want);
-    case EXPR_WHILE: case EXPR_LOOP: case EXPR_FOR: return lower_loop(l,e);
+    case EXPR_WHILE: case EXPR_LOOP: case EXPR_FOR: return lower_loop(l,e,want);
     case EXPR_RETURN: x=lower_value(l,operand(e),l->f->ast_item->ret_type); finish(l,x,e); return -1;
     case EXPR_CONTINUE: case EXPR_BREAK:
         if (l->loop) {
             if (e->kind==EXPR_BREAK && l->loop->owes) left_early(l,e);
+            if (e->kind==EXPR_BREAK && operand(e)) {
+                int v=lower_value(l,operand(e),l->loop->want);
+                if (!open_block(l)) return -1;
+                if (l->loop->value>=0) transfer(l,l->loop->value,v,operand(e));
+            }
             cleanup(l,l->loop->scope,-1,e);
             jump(l,e->kind==EXPR_BREAK?l->loop->exit:l->loop->head);
         }

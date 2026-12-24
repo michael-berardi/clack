@@ -64,6 +64,7 @@ typedef struct {
     size_t proof_cap;
     Text owner, ret;
     int indent, serial, eq_depth, loops;
+    struct Gives { Value out; Text want; StrBuf *before, *body; int indent; } *gives;  /* the loop at hand, when `break` gives it a value */
     bool header, needs_rt, failed, has_return;
     Open *open;
     bool learnt;
@@ -2582,7 +2583,8 @@ static bool changes(CG *g,Expr *e,const Watch *w,bool value) {
     if (!e) return false;
     if (e->kind==EXPR_IDENT) return value && eq(last(path(g,e)),w->name) && (w->ref || (w->taken && moved(g,e)));
     switch (e->kind) {
-    case EXPR_INT:case EXPR_FLOAT:case EXPR_BOOL:case EXPR_CHAR:case EXPR_STR:case EXPR_PATH:case EXPR_BREAK:case EXPR_CONTINUE:return false;
+    case EXPR_INT:case EXPR_FLOAT:case EXPR_BOOL:case EXPR_CHAR:case EXPR_STR:case EXPR_PATH:case EXPR_CONTINUE:return false;
+    case EXPR_BREAK:return changes(g,operand(e),w,true);
     case EXPR_CLOSURE:return true;
     case EXPR_ASSIGN:if (starts_at(g,e->lhs,w->name)) return true; return changes(g,e->lhs,w,false) || changes(g,e->rhs,w,true);
     case EXPR_UNARY:if (e->op==TOK_AMP && e->is_mut_ref && starts_at(g,operand(e),w->name)) return true; return changes(g,operand(e),w,false);
@@ -3273,8 +3275,12 @@ static Value entries(CG *g,Expr *it,Value m) {
     leave(g,mark); g->indent--; line(g,"}");
     return out;
 }
-static Value loop(CG *g,Expr *e) {
+static Value loop(CG *g,Expr *e,Text want) {
     Binding *scope=g->vars; bool dead=g->dead;
+    struct Gives own={.out=unit(),.want=want,.before=g->out,.indent=g->indent},*around=g->gives;
+    StrBuf body={0};
+    g->gives=NULL;
+    if (e->break_count) { own.body=&body; g->gives=&own; g->out=&body; }  /* what holds the value is declared ahead of the loop */
     Drop *outer=g->loop_mark,*mark=g->drops;
     Expr *it=e->for_iter?e->for_iter:e->kind==EXPR_FOR?e->lhs:NULL;
     if (e->kind==EXPR_FOR && it && it->kind==EXPR_RANGE) range_loop(g,e,it);
@@ -3326,7 +3332,19 @@ static Value loop(CG *g,Expr *e) {
     }
     g->loop_mark=outer;
     leave(g,mark);
-    return unit();
+    g->gives=around;
+    if (e->break_count) {
+        g->out=own.before;
+        if (body.data) sb_push_str(g->out,body.data);
+        sb_free(&body);
+    }
+    if (e->kind==EXPR_LOOP && !e->exits) g->dead=true;  /* nothing comes after it */
+    if (empty(own.out.type)) return unit();
+    Value out=own.out;
+    out.movable=managed(g,out.type);
+    out=track(g,out);
+    if (out.movable) g->drops->tmp=true;
+    return out;
 }
 static void do_return(CG *g,Value x) {
     if (!empty(g->ret) && !empty(x.type)) line(g,"cl_result = %s;",transfer(g,x).code);
@@ -3503,7 +3521,7 @@ static Value expr(CG *g,Expr *e,Text want) {
     }
     case EXPR_BLOCK:case EXPR_UNSAFE:return block(g,e,want);
     case EXPR_IF:case EXPR_MATCH:return branch(g,e,want);
-    case EXPR_WHILE:case EXPR_LOOP:case EXPR_FOR:return loop(g,e);
+    case EXPR_WHILE:case EXPR_LOOP:case EXPR_FOR:return loop(g,e,want);
     case EXPR_RETURN: {
         Expr *sub=operand(e); if (!sub) sub=e->tail_expr;
         Value x=eval(g,sub,g->ret);
@@ -3511,6 +3529,21 @@ static Value expr(CG *g,Expr *e,Text want) {
         do_return(g,x); return unit();
     }
     case EXPR_BREAK:case EXPR_CONTINUE:
+        if (e->kind==EXPR_BREAK && operand(e)) {
+            struct Gives *to=g->gives;
+            Value x=eval(g,operand(e),to?to->want:NULL);
+            if (operand(e)->kind==EXPR_IDENT) x=given_up(g,x);
+            if (!to || empty(x.type)) discard(g,x);
+            else {
+                if (empty(to->out.type)) {
+                    StrBuf *now=g->out; int depth=g->indent;
+                    g->out=to->before; g->indent=to->indent;
+                    to->out=local(g,x.type,NULL); to->want=x.type;
+                    g->out=now; g->indent=depth;
+                }
+                line(g,"%s = %s;",to->out.code,transfer(g,x).code);
+            }
+        }
         cleanup(g,g->loop_mark); g->dead=true;
         line(g,e->kind==EXPR_BREAK?"break;":"continue;");return unit();
     case EXPR_TRY:return try_expr(g,e);
