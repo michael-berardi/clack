@@ -290,6 +290,7 @@ enum { BP_AND_LINK = 5 };  /* one above `&&`: a link of a chain ends there */
 static void type_args(Parser *p, TypeExpr *type) {
     expect(p, TOK_LT);
     while (!angle_end(p)) {
+        if (eat(p, TOK_LABEL)) { if (!eat(p, TOK_COMMA)) break; continue; }  /* a lifetime */
         TypeExpr *arg = parse_type(p);
         APPEND(p, type->args, type->arg_count, arg);
         if (!eat(p, TOK_COMMA)) break;
@@ -696,9 +697,12 @@ static Expr *named(Parser *p, char *n, Span at) {
     APPEND(p, e->path_segs, e->path_len, n);
     return e;
 }
+static Pattern *named_or(Pattern *pat);
+static void by_match(Parser *p, Stmt *s, Expr *other);
 static Stmt *let(Parser *p, Pattern *pat, Expr *init, Span at) {
     Stmt *s = NEW(p, Stmt);
     *s = (Stmt){.kind = STMT_LET, .span = at, .let_pat = pat, .let_init = init, .let_mut = pat->is_mut, .has_semi = true};
+    if (named_or(pat)) by_match(p, s, NULL);
     return s;
 }
 static Pattern *plain_pattern(Parser *p, char *n, bool mut, Span at) {
@@ -752,6 +756,11 @@ static Pattern *with_side(Parser *p, Pattern *pat, const Pattern *any, Pattern *
     }
     return pat;
 }
+static bool mut_name(const Pattern *pat, const char *name) {
+    if (pat->name && pat->is_mut && !strcmp(pat->name, name)) return true;
+    for (int i = 0; i < pat->sub_count; ++i) if (mut_name(pat->subpats[i], name)) return true;
+    return false;
+}
 /* An arm whose `a | b` gives names is one arm for `a` and one for `b`, with the same guard and body, tried in this order. */
 static void add_arm(Parser *p, Expr *match, MatchArm arm) {
     Pattern *pat = arm.pat, *any = named_or(pat);
@@ -770,6 +779,28 @@ static Expr *match_one(Parser *p, Pattern *pat, Expr *of, Expr *then, Expr *othe
     add_arm(p, e, yes);
     add_arm(p, e, no);
     return finish(p, e);
+}
+/* `let Some(x) = o else { return };` is `let x = match o { Some(x) => x, _ => { return } };`, and `let (Ok(n) | Err(n)) = r;` is the
+ * same without the last arm. */
+static void by_match(Parser *p, Stmt *s, Expr *other) {
+    char **names = NULL; int count = 0;
+    names_of(p, s->let_pat, &names, &count);
+    Expr *all = count == 1 ? NULL : node(p, EXPR_TUPLE, s->span);
+    Pattern *to = count == 1 ? NULL : NEW(p, Pattern);
+    if (to) { to->kind = PAT_TUPLE; to->span = s->span; }
+    for (int i = 0; i < count; ++i) {
+        Expr *one = named(p, names[i], s->span); Pattern *in = plain_pattern(p, names[i], mut_name(s->let_pat, names[i]), s->span);
+        if (count == 1) { all = one; to = in; }
+        else { APPEND(p, all->args, all->arg_count, one); APPEND(p, to->subpats, to->sub_count, in); }
+    }
+    if (other) s->let_init = match_one(p, s->let_pat, s->let_init, all, other, s->span);
+    else {
+        Expr *one = node(p, EXPR_MATCH, s->span);
+        one->cond = s->let_init;
+        add_arm(p, one, (MatchArm){.pat = s->let_pat, .body = all, .span = s->span});
+        s->let_init = finish(p, one);
+    }
+    s->let_pat = to; s->let_mut = to->is_mut;
 }
 /* An item in a block can be used in all of the block, also before it. */
 static void inner_items(Parser *p) {
@@ -1045,20 +1076,8 @@ static void statement(Parser *p, Expr *e) {
         if (eat(p, TOK_EQ)) s->let_init = expression(p);
         else if (!s->let_type) fail(p, "expected `=` and an initializer");
         s->let_init = lent_for(p, s->let_pat, s->let_init);
-        if (s->let_init && eat(p, TOK_ELSE)) {  /* `let Some(x) = o else { return };` */
-            char **names = NULL; int count = 0;
-            names_of(p, s->let_pat, &names, &count);
-            Expr *all = count == 1 ? NULL : node(p, EXPR_TUPLE, s->span);
-            Pattern *to = count == 1 ? NULL : NEW(p, Pattern);
-            if (to) { to->kind = PAT_TUPLE; to->span = s->span; }
-            for (int i = 0; i < count; ++i) {
-                Expr *one = named(p, names[i], s->span); Pattern *in = plain_pattern(p, names[i], false, s->span);
-                if (count == 1) { all = one; to = in; }
-                else { APPEND(p, all->args, all->arg_count, one); APPEND(p, to->subpats, to->sub_count, in); }
-            }
-            s->let_init = match_one(p, s->let_pat, s->let_init, all, block(p), s->span);
-            s->let_pat = to; s->let_mut = false;
-        }
+        Expr *other = s->let_init && eat(p, TOK_ELSE) ? block(p) : NULL;
+        if (other || (s->let_init && named_or(s->let_pat))) by_match(p, s, other);
         s->has_semi = expect(p, TOK_SEMI) != NULL;
     } else if (item_start(p)) {
         inner_item(p);

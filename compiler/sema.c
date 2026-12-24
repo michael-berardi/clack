@@ -34,8 +34,7 @@ typedef struct Call {
     Span span;
     struct Call *next;
 } Call;
-typedef struct Looping { Expr *of; struct Looping *up; char *value; bool broken; } Looping;
-static bool loop_gives(const Expr *loop) { return loop->exit_count>0; }
+typedef struct Looping { Expr *of; struct Looping *up; char *value; bool broken; Expr *bare; } Looping;  /* bare: a `break` without a value */
 typedef struct {
     Arena *a;
     SemaProgram *p;
@@ -738,9 +737,11 @@ static bool under(Cover *c,Matrix *m,char **types,int width,int parts,char **par
     Matrix next={0};
     for (int i=0;i<m->count && --c->budget>0;i++) {
         Pattern **row=m->rows[i],*p=row[0];
+        bool wild=!p || p->kind==PAT_WILDCARD || (p->kind==PAT_IDENT && !(ctor && eq(p->name,ctor)));
+        if (!wild && slice<0 && ctor && !eq(p->kind==PAT_BOOL?(p->bool_val?"true":"false"):last(variant(p)),ctor) && p->kind!=PAT_TUPLE && p->kind!=PAT_STRUCT) continue;
+        c->budget-=8;
         Pattern **to=arena_alloc(c->s->a,sizeof(*to)*(size_t)(parts+width));
         memset(to,0,sizeof(*to)*(size_t)(parts+width));
-        bool wild=!p || p->kind==PAT_WILDCARD || (p->kind==PAT_IDENT && !(ctor && eq(p->name,ctor)));
         if (!wild && slice>=0) {
             int rest=-1;
             for (int k=0;k<p->sub_count;k++) if (p->subpats[k]->kind==PAT_REST || (p->subpats[k]->kind==PAT_AT && p->subpats[k]->subpats[0]->kind==PAT_REST)) rest=k;
@@ -749,7 +750,6 @@ static bool under(Cover *c,Matrix *m,char **types,int width,int parts,char **par
             for (int k=0;k<(rest<0?p->sub_count:rest);k++) to[k]=p->subpats[k];
             for (int k=0;k<after;k++) to[slice-after+k]=p->subpats[rest+1+k];
         } else if (!wild) {
-            if (ctor && !eq(p->kind==PAT_BOOL?(p->bool_val?"true":"false"):last(variant(p)),ctor) && p->kind!=PAT_TUPLE && p->kind!=PAT_STRUCT) continue;
             for (int k=0;k<p->sub_count;k++) {
                 int at=k;
                 if (p->field_names && fields) { at=-1; for (int f=0;f<field_count;f++) if (eq(fields[f],p->field_names[k])) at=f; }
@@ -769,6 +769,10 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
     if (--c->budget<=0) return false;
     if (!width) return m->count>0;
     if (!m->count) return false;
+    for (int i=0;i<m->count;i++) {  /* a row of nothing but `_` */
+        int k=0; while (k<width && (!m->rows[i][k] || m->rows[i][k]->kind==PAT_WILDCARD)) k++;
+        if (k==width) return true;
+    }
     char *t=types[0]; while (t && *t=='&') t=deref(t);
     Item *en=FIND(enum,t),*st=NULL;
     Shape shape=C_NONE; int tuple=-1,longest=0;
@@ -848,12 +852,11 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
         return under(c,m,types,width,parts,part_types,NULL,parts,st?fields:NULL,-1);
     } else if (shape==C_SLICE) {
         /* every length up to one more than the longest pattern: longer ones are matched by the same rows as that one */
-        char *semi=t && *t=='['?strrchr(t,';'):NULL;
+        char *each=element_of(s,t),*semi=t && *t=='['?t+1+strlen(each):NULL;  /* the `;` of `[T;3]`, and not one inside T */
         int from=0,to=longest+1;
-        if (semi) from=to=atoi(semi+1);
-        char *each=element_of(s,t);
+        if (semi && *semi==';' && isdigit((unsigned char)semi[1])) { from=atoi(semi+1); from=to=from>longest?longest+1:from; }  /* what is between the first and the last ones is in no pattern */
         for (int n=from;n<=to;n++) {
-            if (n>64) return false;
+            if (n>1000) return false;
             char **part_types=arena_alloc(s->a,sizeof(*part_types)*(size_t)(n+1));
             for (int k=0;k<n;k++) part_types[k]=each;
             if (!under(c,m,types,width,n,part_types,NULL,n,NULL,n)) { if (!*c->missing) snprintf(c->missing,sizeof(c->missing),"a slice of %d",n); return false; }
@@ -870,7 +873,7 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
 }
 /* Whether these patterns, without the guarded ones, cover every value of the type. */
 static bool covers(Sema *s,Pattern **pats,int count,char *t,char *missing,size_t size) {
-    Cover c={.s=s,.budget=200000}; Matrix m={0};
+    Cover c={.s=s,.budget=2000000}; Matrix m={0};
     for (int i=0;i<count;i++) {
         Pattern **row=arena_alloc(s->a,sizeof(*row)); row[0]=pats[i];
         add_flat(&c,&m,row,1);
@@ -1798,6 +1801,7 @@ static char *infer(Sema *s,Expr *e) {
             s->loop=in.up; s->env=save;
             if (e->exit_count) {  /* `break value`: all of them give the same type */
                 for (int i=0;i<e->exit_count;i++) check_type(s,e->exits[i],in.value,e->exits[i]->resolved_type);
+                if (in.bare && !unknown(in.value) && !eq(in.value,"()") && !eq(in.value,"!")) error(s,"CL3003",in.bare->span,"this `break` gives no value, and another one of the loop does",NULL);
                 return in.value;
             }
             return e->kind==EXPR_LOOP && !in.broken?"!":"()";
@@ -1835,7 +1839,7 @@ static char *infer(Sema *s,Expr *e) {
                     more[loop->exit_count++]=v; loop->exits=more;
                     if (integer(a) && integer(to->value) && !gives_literal(v)) to->value=a;
                     else to->value=joined(s,to->value,a);
-                } else if (loop_gives(to->of)) error(s,"CL3003",e->span,"this `break` gives no value, and another one of the loop does",NULL);
+                } else to->bare=e;
             }
         }
         if (e->kind==EXPR_RETURN && s->fn) check_type(s,v?v:e,type(s,s->fn->ret_type),a);

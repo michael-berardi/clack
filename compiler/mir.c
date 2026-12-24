@@ -538,6 +538,7 @@ static void transfer(Lower *l,int dst,int src,Expr *e) {
     if (dst>=0 && v->view && v->is_copy) l->f->locals[dst].view=true;
     if (dst>=0 && v->frozen) l->f->locals[dst].frozen=true;
     if (dst>=0 && v->lent && v->view) l->f->locals[dst].lent=true;
+    if (dst>=0 && (v->window || v->keeps) && *l->f->locals[dst].name=='%') l->f->locals[dst].keeps=true;
     if (dst>=0 && !never(l,src) && !l->f->ast_item->generic_count) {
         TypeExpr *from=full_type(l,src); bool open=untold(l->f->locals[dst].type_name);
         if (l->f->locals[dst].full) must_fit(l,l->f->locals[dst].full,from,e);
@@ -972,7 +973,7 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
         transfer(l,dst,value,e);
     } else if (p->kind==PAT_IDENT) {
         int dst=local(l,p->name,t,p->span,mut||p->is_mut,false);
-        if (value>=0 && l->f->locals[value].window) {  /* a `&` in Rust: using it does not use it up */
+        if (value>=0 && l->f->locals[value].window && !mut && !p->is_mut) {  /* a `&` in Rust: using it does not use it up */
             l->f->locals[dst].window=true;
             transfer(l,dst,value,e);
             if (dst>=0 && sole(l->s,full_type(l,dst))!=1) l->f->locals[dst].is_copy=true;
@@ -992,6 +993,9 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
                 l->f->locals[field].is_linear=true;
                 l->f->locals[field].is_copy=false;
             }
+            TypeExpr *part=binds_copies(l,e)?NULL:full_type(l,field);
+            if (part && part->kind==TY_NAMED) NAMED(k,l->s->types,part->name) if (type_at(l->s,k)->is_linear) { l->f->locals[field].is_linear=true; l->f->locals[field].is_copy=false; }
+            if (!keep && p->subpats[i]->kind==PAT_WILDCARD && l->f->locals[field].is_linear && !binds_copies(l,e)) emit(l,MIR_DROP,-1,field,-1,e)->str_val="scope_end";  /* `_` leaves it unused */
             bind_pattern(l,p->subpats[i],"_",field,e,mut,keep);
             if (keep && !names_whole(l,p->subpats[i],field)) used_up(l,field,e);  /* only looked at: it is still in what is matched */
         }
@@ -1018,6 +1022,7 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
             int v=lower_value(l,st->let_init,st->let_type);
             char *t=st->let_type && st->let_type->kind!=TY_INFER ? typename_of(l,st->let_type) : ty(st->let_init);
             if (st->let_init && st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && v>=0 && (l->f->locals[v].window || (binds_copies(l,st->let_init) && window_on(l,st->let_init,v)))) st->let_init->window=true;
+            if (st->let_init) st->let_init->copies=binds_copies(l,st->let_init);
             bind_pattern(l,st->let_pat,t,v,st->let_init,st->let_mut,false);
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && st->let_type) {
                 int to=lookup(l,st->let_pat->name);
@@ -1115,7 +1120,7 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
         else branch(l,c,NULL,yes,no);
         l->b=yes; Scope *outer=l->scope;
         if (!i) e->window=open_block(l) && v>=0 && (l->f->locals[v].window || (binds_copies(l,scrut) && window_on(l,scrut,v)));
-        scrut->window=e->window;
+        scrut->window=e->window; scrut->copies=binds_copies(l,scrut);
         if (p && binding && p->kind==PAT_IDENT && binds_copies(l,scrut) && open_block(l)) {  /* a name for all of it is one for a copy, too */
             int whole=local(l,NULL,"_",p->span,false,false);
             MirInst *project=emit(l,MIR_NOP,whole,v,-1,scrut); project->str_val="project"; project->bin_op=TOK_AMP;
@@ -1201,6 +1206,8 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
     }
     int head=block(l),body=block(l),exit=block(l);
     int dst=e->exit_count?temp(l,e):-1;
+    e->refs=false;
+    for (int i=0;i<e->exit_count;i++) { const char *t=ty(e->exits[i]); e->refs|=*t=='&' && strncmp(t,"&mut ",5) && !eq(t,"&str"); }
     if (dst>=0 && want && want->kind==TY_REF && complete(want)) typed(l,dst,want);
     Loop loop={head,exit,save,l->loop,e,dst,want,owed}; l->loop=&loop;
     jump(l,head); l->b=head;
@@ -1234,6 +1241,7 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
         int fv=local(l,e->for_var,"_",e->span,false,false);
         MirInst *next=emit(l,MIR_NOP,fv,it,-1,e); next->str_val="next";
         TypeExpr *all=full_type(l,it),*map=behind_refs(all);
+        int from=local_named(l,e->for_iter); bool behind=(it>=0 && l->f->locals[it].window) || (from>=0 && l->f->locals[from].window);  /* `for x in &list { for y in x { .. } }` */
         if (map && map->kind==TY_NAMED && eq(map->name,"Map") && map->arg_count==2) {  /* copies of its keys and values */
             TypeExpr *both=new_type(l,TY_TUPLE,NULL,NULL);
             both->args=arena_alloc(l->a,2*sizeof(*both->args)); both->arg_count=2;
@@ -1242,9 +1250,9 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
             typed(l,fv,both);
         }
         else if (e->by_ref && all && all->kind==TY_REF && !all->is_mut) typed(l,fv,new_type(l,TY_REF,NULL,or_unsaid(l,element_type(l,all))));
-        else if (binds_copies(l,e->for_iter)) {
+        else if (binds_copies(l,e->for_iter) || behind) {
             TypeExpr *list=behind_refs(all);
-            e->window=list && (list->kind==TY_ARRAY || list->kind==TY_SLICE || (list->kind==TY_NAMED && eq(list->name,"Vec"))) && window_on(l,e->for_iter,it) && !holds_json(l,list,0);
+            e->window=(behind || window_on(l,e->for_iter,it)) && list && (list->kind==TY_ARRAY || list->kind==TY_SLICE || (list->kind==TY_NAMED && eq(list->name,"Vec"))) && !holds_json(l,list,0);
             next->bin_op=TOK_AMP; all=list;
             seen_through(l,fv,all?element_type(l,all):NULL,e->for_iter);
             if (e->window && fv>=0) { l->f->locals[fv].window=true; if (sole(l->s,full_type(l,fv))!=1) l->f->locals[fv].is_copy=true; }
@@ -2005,8 +2013,10 @@ static int lower_any(Lower *l,Expr *e) {
             if (e->kind==EXPR_BREAK && operand(e)) {
                 x=lower_value(l,operand(e),to->want);
                 if (!open_block(l)) return -1;
+                TypeExpr *given=x>=0 && to->of->refs?full_type(l,x):NULL;
+                if (given && given->kind!=TY_REF && given->kind!=TY_INFER) typed(l,to->dst,new_type(l,TY_REF,NULL,given));
                 if (x<0) emit(l,MIR_NOP,to->dst,-1,-1,e); else transfer(l,to->dst,x,operand(e));
-            }
+            } else if (e->kind==EXPR_BREAK && to->dst>=0) emit(l,MIR_NOP,to->dst,-1,-1,e);  /* `break 'a;` of a block without a value */
             cleanup(l,to->scope,-1,e);
             jump(l,e->kind==EXPR_BREAK?to->exit:to->head);
         }
@@ -2774,7 +2784,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         }
         use(bc,p,y,0,store,false,in->span);
         if (z>=0) {
-            if (value.loans && !f->locals[z].window && plain_value(bc->l,z)) value.loans=0;
+            if (value.loans && !f->locals[z].window && !f->locals[z].keeps && plain_value(bc->l,z)) value.loans=0;
             /* What has no `&mut` in it by its type only reads, whatever else was in the thing it comes from. */
             TypeExpr *t=value.loans?full_type(bc->l,z):NULL; Seen seen={.n=0,.mut=true};
             if (t && !type_refs(bc->l->s,t,&seen)) value.loans=mapped(bc,value.loans,SHARED_ONLY);
