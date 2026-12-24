@@ -748,7 +748,8 @@ static bool from_library(X *x,Expr *e) { return !e->of_type && !(e->means && eq(
 /* Whether e gives one value after another. A list with a name is not one in Rust either, unless a chain was put into it. */
 static bool iterates(X *x,Expr *e) {
     static const char *const sources[]={"iter","iter_mut","into_iter","chars","bytes","lines","split","keys","values","into_values","into_keys","char_indices","values_mut","split_whitespace",
-        "split_ascii_whitespace","splitn","rsplitn","rsplit","split_inclusive","split_terminator","matches","match_indices","windows","chunks","chunks_exact","rchunks","chunk_by","drain",NULL};
+        "split_ascii_whitespace","splitn","rsplitn","rsplit","split_inclusive","split_terminator","matches","match_indices","windows","chunks","chunks_exact","rchunks","chunk_by","drain","drain__","splice__","extract_if__","split_by__","splitn_by__","rsplitn_by__","rsplit_by__","split_inclusive_by__",
+        "rsplit_terminator","rmatches","rmatch_indices","encode_utf16",NULL};
     if (!e) return false;
     if (e->each) return true;
     if (e->kind==EXPR_CALL) { Expr *f=receiver(e); return maker(e)!=NULL || (f && !e->arg_count && f->path_len>1 && eq(f->path_segs[f->path_len-1],"args") && eq(f->path_segs[f->path_len-2],"env")); }
@@ -1457,6 +1458,7 @@ static bool expand_list(const ClosureEnv *v,Expr *e) {
     if (e->kind!=EXPR_METHOD_CALL || (!sort && !dedup && !retain)) return false;
     X *x=start(v,e); Expr *f=e->arg_count?e->args[0]:NULL,*on=receiver(e);
     if (!from_library(x,e) || e->arg_count!=(eq(n,"dedup")?0:1)) return false;
+    if (retain) { const char *t=v->type_of(v->sema,on); while (t && *t=='&') t+=!strncmp(t,"&mut ",5)?5:1; if (t && (eq(t,"String") || eq(t,"str"))) return false; }  /* of a text: clack_methods.cl has it */
     if (f && !callable(x,f)) { fail(x,f->span,"CL3003","a closure or the name of a function belongs here",n); return true; }
     char *list=fresh(x,"list"); Expr *lent_it=un(x,TOK_AMP,on,true); lent_it->span=on->span;
     if (f) f=own_captures(x,f);
