@@ -614,6 +614,18 @@ static bool whole_type(const TypeExpr *t) {
     for (int i=0;i<t->arg_count;i++) if (!whole_type(t->args[i])) return false;
     return true;
 }
+/* What a chain finds, where generic.c knows it to be a text or a number: `None` alone does not say it. */
+static TypeExpr *found_type(X *x,const Expr *e) {
+    const TypeExpr *t=e->known; while (t && t->kind==TY_INFER) t=t->inner;
+    if (!t || t->kind!=TY_NAMED || !eq(t->name,"Option") || t->arg_count!=1) return NULL;
+    t=t->args[0]; while (t && t->kind==TY_INFER) t=t->inner;
+    bool lent=t && t->kind==TY_REF && !t->is_mut; if (lent) for (t=t->inner;t && t->kind==TY_INFER;) t=t->inner;
+    if (!t || t->kind!=TY_NAMED || t->arg_count || !(eq(t->name,"str") || eq(t->name,"String") || (!lent && (eq(t->name,"usize") || eq(t->name,"char") || eq(t->name,"bool"))))) return NULL;
+    TypeExpr *all=arena_alloc(x->a,3*sizeof(*all)); memset(all,0,3*sizeof(*all));
+    all[0]=(TypeExpr){.kind=TY_NAMED,.name="Option",.span=x->at,.arg_count=1,.args=arena_alloc(x->a,sizeof(*all->args))};
+    all[2]=(TypeExpr){.kind=TY_NAMED,.name=lent?"str":t->name,.span=x->at}; all[1]=(TypeExpr){.kind=TY_REF,.span=x->at,.inner=&all[2]};
+    all->args[0]=lent?&all[1]:&all[2]; return all;
+}
 static Expr *value_of(X *x,Elem v) {
     if (!v.two) return plain_ident(v.e)?copy(x,v.e,NULL):v.e;
     Expr *e=mk(x,EXPR_TUPLE); ADD(x->a,e->args,e->arg_count,value_of(x,v.two[0])); ADD(x->a,e->args,e->arg_count,value_of(x,v.two[1])); return e;
@@ -1304,7 +1316,7 @@ static bool expand_chain(const ClosureEnv *v,Expr *e) {
             before(x,n,true,t,path_fn(x,"Vec","new",NULL)); ADD(x->a,tail->args,tail->arg_count,id(x,n)); if (i) end.b=n; else end.a=n;
         }
     } else if (k!=FOR_EACH && k!=BODY) {
-        end.a=fresh(x,"found"); before(x,end.a,true,NULL,id(x,"None")); tail=id(x,end.a);
+        end.a=fresh(x,"found"); before(x,end.a,true,k==POSITION?NULL:found_type(x,e),id(x,"None")); tail=id(x,end.a);
         if (k==POSITION) { end.b=fresh(x,"at"); before(x,end.b,true,NULL,num(x,0,"usize")); }
         if (k==NTH) { end.b=fresh(x,"left"); before(x,end.b,true,NULL,e->args[0]); }
         if (k==MIN_BY_KEY || k==MAX_BY_KEY) { end.b=fresh(x,"key"); before(x,end.b,true,NULL,id(x,"None")); }
