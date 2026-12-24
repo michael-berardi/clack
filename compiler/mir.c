@@ -1524,7 +1524,7 @@ static bool list_cut(Lower *l,Expr *e) {
     Expr *of=e->callee?e->callee:e->lhs; const char *said=ty(e);
     TypeExpr *t=behind_refs(of->full && complete(of->full)?of->full:of->known && complete(of->known)?of->known:place_type(l,of));
     if (t && t->kind!=TY_INFER) e->lent_cut=t->kind==TY_SLICE || t->kind==TY_ARRAY || (t->kind==TY_NAMED && eq(t->name,"Vec"));
-    else e->lent_cut=eq(said,"Vec") || !strncmp(said,"Vec<",4) || *said=='[';
+    else { while (*said=='&') said++; e->lent_cut=eq(said,"Vec") || !strncmp(said,"Vec<",4) || *said=='['; }
     return e->lent_cut;
 }
 /* Whether a place lies behind a reference that is in a field or an element on the way, as `w.h.p` does where w.h is a `&mut`:
@@ -1565,7 +1565,7 @@ static Expr *lend(Lower *l,Expr *e) {
 /* Library methods whose result is a new value, with nothing of what the receiver holds in it. */
 static bool makes_new(const char *n) {
     static const char *const fresh[]={"join","concat","to_string","position","find","rfind","count","sum","contains","contains_key","any","all",
-        "starts_with","ends_with","len","keys",NULL};
+        "starts_with","ends_with","len","keys","to_uppercase","to_lowercase","to_ascii_uppercase","to_ascii_lowercase","replace","replacen","chars","bytes","parse","is_empty",NULL};
     for (int i=0;fresh[i];i++) if (eq(n,fresh[i])) return true;
     return false;
 }
@@ -2265,7 +2265,7 @@ static int lower_any(Lower *l,Expr *e) {
                 while (base && (base->kind==EXPR_FIELD || base->kind==EXPR_INDEX || dereference(base))) base=dereference(base)?operand(base):base->lhs?base->lhs:base->callee;
                 int from=value_base(l,x);
                 bool named=(base->kind==EXPR_IDENT || base->kind==EXPR_PATH) && !names_local(l,base);
-                if (from>=0 && op==MIR_BORROW_SHARED && named && !changed_constant(l,base,false)) x=-1;  /* a part of a constant */
+                if (op==MIR_BORROW_SHARED && ((named && !changed_constant(l,base,false)) || (cut && clack_lasts(l->s,cut->lhs,names_local,l)))) x=-1;  /* a part of a constant */
                 else if (from>=0) {
                     x=from;
                     if (*ty(base)=='&' || is_ref(l,from)) kind=TOK_STAR;
@@ -2276,7 +2276,7 @@ static int lower_any(Lower *l,Expr *e) {
             else if (place && place->of_range && x>=0 && of_text(place,l->f->locals[x].type_name)) {  /* `&s[a..b]` is a text of its own here, as `s.trim()` is */
                 return x;
             }
-            else if (op==MIR_BORROW_SHARED && (l->f->ast_item->for_static || clack_constant(place) || clack_lasts(l->s,place,names_local,l))) x=-1;  /* `&0` is there as long as the program runs, as in Rust */
+            else if (op==MIR_BORROW_SHARED && (l->f->ast_item->for_static || clack_constant(place) || clack_lasts(l->s,cut?cut->lhs:place,names_local,l))) x=-1;  /* `&0` is there as long as the program runs, as in Rust */
             else x=kept_here(l,x,place);
         }
         Expr *said_as=e; if (cut) { said_as=arena_alloc(l->a,sizeof(*e)); *said_as=*e; said_as->lhs=NULL; said_as->rhs=cut; }

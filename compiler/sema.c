@@ -657,6 +657,8 @@ static bool also_ref(const Expr *e,char *t,char *other) { return t && other && *
 static char *as_slices(Sema *s,char *a,char *b) {
     if (eq(b,"&[();0]") && a && !strncmp(a,"&[",2)) { char *t=a; a=b; b=t; }  /* `&[]` */
     if (eq(a,"&[();0]") && b && !strncmp(b,"&[",2)) { char *y=strrchr(b,';'); if (!y) return b; size_t n=(size_t)(y-b); b=arena_strndup(s->a,b,n+1); b[n]=']'; return b; }
+    if (eq(a,"&Vec") && b && !strncmp(b,"&[",2)) { char *t=a; a=b; b=t; }  /* `&v[1..]` */
+    if (eq(b,"&Vec") && a && !strncmp(a,"&[",2)) { char *x=strrchr(a,';'); if (!x) return a; size_t n=(size_t)(x-a); a=arena_strndup(s->a,a,n+1); a[n]=']'; return a; }
     char *x=a && !strncmp(a,"&[",2)?strrchr(a,';'):NULL,*y=b && !strncmp(b,"&[",2)?strrchr(b,';'):NULL;
     if (!x || (y && !strcmp(x,y)) || !b || strncmp(a,b,(size_t)(x-a)) || (!y && strcmp(b+(x-a),"]"))) return a;
     size_t n=(size_t)(x-a); a=arena_strndup(s->a,a,n+1); a[n]=']'; return a;
