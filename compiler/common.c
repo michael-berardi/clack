@@ -52,12 +52,15 @@ void *arena_alloc(Arena *a, size_t size) {
     size_t n = (size + align - 1) / align * align;
     ArenaBlock *b = a->head;
     if (!b || n > b->cap - b->used) {
-        size_t cap = (n < 16384 ? 16384 : n) + align;
-        b = resize(NULL, sizeof(*b) + cap);
-        b->cap = cap;
-        b->used = (align - (uintptr_t)b->data % align) % align;
-        b->next = a->head;
-        a->head = b;
+        /* Blocks grow with the arena. What is large gets one of its own, behind the one that still has room. */
+        size_t usual = !b ? 16384 : b->cap < 1u << 19 ? 2 * b->cap : 1u << 20;
+        bool own = b && n > usual / 8;
+        size_t cap = (own || n > usual ? n : usual) + align;
+        ArenaBlock *made = resize(NULL, sizeof(*b) + cap);
+        made->cap = cap;
+        made->used = (align - (uintptr_t)made->data % align) % align;
+        if (own) { made->next = b->next; b->next = made; } else { made->next = b; a->head = made; }
+        b = made;
     }
     void *ptr = b->data + b->used;
     b->used += n;

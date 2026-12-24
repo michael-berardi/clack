@@ -1,0 +1,32 @@
+true true
+P { x: 2, s: "one more" } P { x: 2, s: "one" } false false
+1 1 false
+P { x: 9, s: "one more" } true
+None
+Some(P { x: 9, s: "one more" })
+A5 first A5 first 2 true
+2 2 A7 second
+one gone
+drop second
+true true
+s gone
+drop first
+true
+A3 boxed
+A3 boxed
+Z
+8 12
+2 1 root
+tree root up false
+1 true
+[1, 2, 3] 3 6
+text true false
+() 2
+3
+4 n P { x: 3, s: "" }
+out in a box
+invalid digit found in string
+1
+drop in a box
+tree kid up false
+drop boxed

@@ -168,6 +168,7 @@ static inline void clack_sha_blocks(uint32_t *state, const uint8_t *block, size_
 #include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>

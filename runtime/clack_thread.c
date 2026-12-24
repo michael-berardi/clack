@@ -25,6 +25,7 @@
 #include <mach/thread_policy.h>
 #elif defined(__linux__)
 #include <sched.h>
+#include <sys/syscall.h>
 #endif
 
 /* Handles are typed and sharded across 16 independent lock stripes to eliminate

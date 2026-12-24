@@ -88,7 +88,7 @@ static void by_steps(G *g, Expr *e) {
 static void part_by_steps(G *g, Expr *e) {
     if (!e || e->known || e->kind != EXPR_METHOD_CALL || !g->fn || in_library(g, g->fn)) return;
     Expr *from = e; while (goes_through(from) && !eq(name_of(from), "iter") && !eq(name_of(from), "iter_mut") && !eq(name_of(from), "into_iter")) from = callee(from);
-    if (!from || from->kind != EXPR_METHOD_CALL || !callee(from)) return;
+    if (!from || from->kind != EXPR_METHOD_CALL || !callee(from) || names_thread_local(g, callee(from))) return;
     if (cuts(name_of(from))) infer(g, callee(from), NULL);  /* which tells whether it is a text that is cut */
     if (walks(g, from)) by_steps(g, e);
 }
