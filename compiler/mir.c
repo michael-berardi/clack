@@ -2502,7 +2502,7 @@ static void task_type(Lower *l,Expr *e,int x) {
     }
     TypeExpr *t=a->full;
     if (!t || !t->name || !eq(t->name,"JoinHandle") || t->arg_count!=1) { if (eq(n,"__await")) typed(l,x,t); return; }
-    if (eq(n,"__output")) typed(l,x,t->args[0]);
+    if (eq(n,"__output") || eq(n,"__part")) typed(l,x,t->args[0]);
     else if (eq(n,"join") || eq(n,"__await")) {
         TypeExpr *r=new_type(l,TY_NAMED,"Result",NULL);
         r->args=arena_alloc(l->a,2*sizeof(*r->args)); r->args[0]=t->args[0]; r->args[1]=new_type(l,TY_NAMED,"String",NULL); r->arg_count=2;

@@ -332,6 +332,7 @@ static CURLcode transfer(CURL *easy, bool *stopped) {
             if (clack_stopped()) { *stopped = true; break; }
             if (curl_multi_perform(multi, &running) != CURLM_OK) break;
             if (!running) break;
+            if (clack_stop_ops->giving_up()) { *stopped = true; break; }
             int64_t left = clack_stop_ops->left_ms();
             struct curl_waitfd wake = {clack_stop_ops->wake_fd(), CURL_WAIT_POLLIN, 0};
             if (curl_multi_poll(multi, &wake, wake.fd >= 0, left < 0 || left > 1000 ? 1000 : (int)left, NULL) != CURLM_OK) break;
@@ -612,22 +613,30 @@ bool clack_http_sse_next(int64_t handle, ClackString *out) {
         clack_stop_ops->watch(&s->lock, &s->ready);
         pthread_mutex_lock(&s->lock);
     }
-    while (!s->head && !s->done && !atomic_load(&s->cancel)) {
-        if (!stoppable) pthread_cond_wait(&s->ready, &s->lock);
-        else if (!clack_stop_ops->cond_wait(&s->ready, &s->lock)) break;
+    bool received = false;
+    for (;;) {
+        if (atomic_load(&s->cancel)) break;
+        if (s->head) {
+            int may = !stoppable ? 1 : clack_stopped() ? 0 : clack_stop_ops->claim();
+            if (may != 2) { received = may == 1; break; }
+            pthread_mutex_unlock(&s->lock);
+            clack_stop_ops->turn();
+            pthread_mutex_lock(&s->lock);
+        } else if (s->done) break;
+        else if (!stoppable) pthread_cond_wait(&s->ready, &s->lock);
+        else if (!clack_stop_ops->cond_wait(&s->ready, &s->lock, 0)) break;
     }
-    if (stoppable) {  /* this reader still counts, so the stream stays */
-        pthread_mutex_unlock(&s->lock);
-        clack_stop_ops->unwatch();
-        pthread_mutex_lock(&s->lock);
-    }
-    bool received = s->head && !atomic_load(&s->cancel) && !(stoppable && clack_stopped()) && clack_claim();
     if (received) {
         Event *node = s->head;
         s->head = node->next;
         if (!s->head) s->tail = NULL;
         *out = node->json;
         free(node);
+    }
+    if (stoppable) {  /* this reader still counts, so the stream stays */
+        pthread_mutex_unlock(&s->lock);
+        clack_stop_ops->unwatch();
+        pthread_mutex_lock(&s->lock);
     }
     if (!--s->readers && atomic_load(&s->cancel)) pthread_cond_broadcast(&s->ready);
     pthread_mutex_unlock(&s->lock);

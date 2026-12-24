@@ -15,6 +15,7 @@
 #ifndef CLACK_OS_WINDOWS
 #include <fcntl.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <stdatomic.h>
 #include <time.h>
 #include <unistd.h>
@@ -256,9 +257,13 @@ static void mutex_release(Mutex *m) {
     }
 }
 
+static void hold(int64_t id);
+static void let_go(int64_t id);
 void clack_mutex_lock(int64_t id) {
     Mutex *m = (Mutex *)acquire(id, MUTEX, false);
-    if (m && pthread_mutex_lock(&m->lock)) mutex_release(m);
+    if (!m) return;
+    if (pthread_mutex_lock(&m->lock)) mutex_release(m);
+    else hold(id);
 }
 
 void clack_mutex_unlock(int64_t id) {
@@ -269,7 +274,7 @@ void clack_mutex_unlock(int64_t id) {
     Mutex *m = h && h->kind == MUTEX ? (Mutex *)h : NULL;
     bool unlocked = m && !pthread_mutex_unlock(&m->lock);
     pthread_mutex_unlock(&shard_locks[s]);
-    if (unlocked) mutex_release(m);
+    if (unlocked) { let_go(id); mutex_release(m); }
 }
 
 void clack_mutex_drop(int64_t id) {
@@ -282,37 +287,57 @@ typedef struct Message {
     struct Message *next;
 } Message;
 
-/* Each receiver that waits has a condition of its own: a message, or an abort, wakes that one and no other. */
+/* Each one that waits has a condition of its own: a message, or an abort, wakes that one and no other. */
 typedef struct Waiter {
     struct Waiter *next;
     pthread_cond_t ready;
     bool woken;
 } Waiter;
+typedef struct { Waiter *first, *last; } Line;
+
+/* All with the lock of the line held. A woken waiter is no longer in the line. */
+static void wake_one(Line *l) {
+    Waiter *w = l->first;
+    if (!w) return;
+    l->first = w->next;
+    if (!l->first) l->last = NULL;
+    w->woken = true;
+    pthread_cond_signal(&w->ready);
+}
+static void wake_all(Line *l) { while (l->first) wake_one(l); }
+static void leave_line(Line *l, Waiter *w) {
+    Waiter **at = &l->first, *before = NULL;
+    while (*at && *at != w) { before = *at; at = &before->next; }
+    if (!*at) return;
+    *at = w->next;
+    if (l->last == w) l->last = before;
+}
+static void cond_until(pthread_cond_t *cond, pthread_mutex_t *mutex, int64_t until);
+enum { WOKEN, STOPPED, LATE };
+/* `again`: it was woken before and found nothing, so it keeps its place. until: monotonic, 0 for no end. */
+static int wait_in(Line *l, pthread_mutex_t *lock, Waiter *w, bool stoppable, int64_t until, bool again) {
+    w->woken = false;
+    w->next = again ? l->first : NULL;
+    if (again) { l->first = w; if (!l->last) l->last = w; }
+    else { if (l->last) l->last->next = w; else l->first = w; l->last = w; }
+    int r = WOKEN;
+    while (!w->woken && !r) {
+        if (until && clack_time_monotonic_ns() >= until) r = LATE;
+        else if (!stoppable) cond_until(&w->ready, lock, until);
+        else if (!clack_stop_ops->cond_wait(&w->ready, lock, until)) r = STOPPED;
+    }
+    if (w->woken) return WOKEN;
+    leave_line(l, w);
+    return r;
+}
 
 typedef struct {
     Handle handle;
     pthread_mutex_t lock;
     Message *head, *tail;
-    Waiter *first, *last;
+    Line line;
     bool closed;
 } Channel;
-
-/* Both with the channel locked. A woken waiter is no longer in the line. */
-static void wake_one(Channel *c) {
-    Waiter *w = c->first;
-    if (!w) return;
-    c->first = w->next;
-    if (!c->first) c->last = NULL;
-    w->woken = true;
-    pthread_cond_signal(&w->ready);
-}
-static void leave_line(Channel *c, Waiter *w) {
-    Waiter **at = &c->first, *before = NULL;
-    while (*at && *at != w) { before = *at; at = &before->next; }
-    if (!*at) return;
-    *at = w->next;
-    if (c->last == w) c->last = before;
-}
 
 int64_t clack_chan_new(void) {
     Channel *c = clack_calloc(1, sizeof *c);
@@ -345,7 +370,7 @@ bool clack_chan_send(int64_t id, ClackString msg) {
         if (c->tail) c->tail->next = item;
         else c->head = item;
         c->tail = item;
-        wake_one(c);
+        wake_one(&c->line);
     }
     channel_release(c);
     return sent;
@@ -360,21 +385,23 @@ static bool channel_receive(int64_t id, ClackString *out, bool block) {
     Waiter w = {NULL, PTHREAD_COND_INITIALIZER, false};
     if (stoppable) clack_stop_ops->watch(&c->lock, &w.ready);
     pthread_mutex_lock(&c->lock);
-    bool stop = false;
-    while (block && !stop && !c->head && !c->closed) {
-        w.next = NULL;
-        w.woken = false;
-        if (c->last) c->last->next = &w;
-        else c->first = &w;
-        c->last = &w;
-        while (!w.woken && !stop) {
-            if (!stoppable) pthread_cond_wait(&w.ready, &c->lock);
-            else stop = !clack_stop_ops->cond_wait(&w.ready, &c->lock);
+    bool received = false, again = false;
+    for (;;) {
+        if (c->head) {
+            int may = stoppable && clack_stopped() ? 0 : stoppable ? clack_stop_ops->claim() : 1;
+            if (may == 2) {
+                pthread_mutex_unlock(&c->lock);
+                clack_stop_ops->turn();
+                pthread_mutex_lock(&c->lock);
+                continue;
+            }
+            received = may == 1;
+            break;
         }
-        if (!w.woken) leave_line(c, &w);
+        if (!block || c->closed || wait_in(&c->line, &c->lock, &w, stoppable, 0, again)) break;
+        again = true;
     }
-    bool received = c->head != NULL && !(stoppable && clack_stopped()) && clack_claim();
-    if (!received && c->head) wake_one(c);  /* what this one does not take is for the next */
+    if (!received && c->head) wake_one(&c->line);  /* what this one does not take is for the next */
     if (received) {
         Message *msg = c->head;
         c->head = msg->next;
@@ -398,7 +425,7 @@ static void channel_close(int64_t id, bool drop) {
     if (!c) return;
     pthread_mutex_lock(&c->lock);
     c->closed = true;
-    while (c->first) wake_one(c);
+    wake_all(&c->line);
     channel_release(c);
 }
 
@@ -406,14 +433,19 @@ void clack_chan_close(int64_t id) { channel_close(id, false); }
 void clack_chan_drop(int64_t id) { channel_close(id, true); }
 
 /* ---- Tasks ----
- * Lock order: a task's `lock` may be held while the mutex it waits on is taken, never the other way round. */
+ * Lock order: a task's `lock`, then the mutex it waits on (that of a channel, a stream or a finished task), then `turns`. */
 typedef struct Group {
-    pthread_mutex_t lock;
     pthread_cond_t cond;
     atomic_int refs;
-    int winner, n;
+    int winner, turn, n;   /* -1: none yet; winner -2: whoever waited was stopped */
+    bool in_order;
+    uint32_t parked;       /* arms that have waited once */
+    ClackTaskState *owner; /* the task that waits for the arms; it stays until all of them are over */
     ClackTaskState *tasks[32];
 } Group;
+/* An arm of select! that takes something has the turn until it waits again or is over, and the others take nothing as long. So an arm is
+ * stopped between two waits only as a future is dropped between two polls: what it took and finished with is not lost. */
+static pthread_mutex_t turns = PTHREAD_MUTEX_INITIALIZER;
 
 struct ClackTaskState {
     pthread_mutex_t lock;       /* what it waits on */
@@ -426,36 +458,71 @@ struct ClackTaskState {
     pthread_mutex_t *wait_mutex;
     pthread_cond_t *wait_cond;
     ClackTaskRun run;
-    ClackTaskDrop drop;
+    const ClackOps *ops;
     void *env, *result;
+    char *panic;
     Group *group;
 };
 
+typedef struct Frame { struct Frame *up; int64_t deadline; size_t held; } Frame;
+/* What a thread knows of itself; only that thread uses it. */
 typedef struct {
     ClackTaskState *task;
-    int64_t deadline; /* monotonic ns, 0 without one */
-    bool late;        /* something was cut short by the deadline */
+    int64_t deadline; /* the nearest one, monotonic ns, 0 without */
+    bool late;        /* something was cut short by it */
+    bool no_pipe, running;
+    int past;
+    Frame *frames;
+    int64_t *held;    /* mutexes */
+    size_t held_len, held_cap;
+    ClackEnd *ends;
     Group *building;
+    char *pending;    /* an arm of join! panicked */
+    jmp_buf out;
 } Self;
+
+struct ClackEnd {
+    struct Sync *of;
+    ClackEnd *next, **link;  /* in the list of the task that holds it */
+    enum { SENDER, RECEIVER, PERMIT } role;
+    uint64_t at;             /* the next value of a broadcast, the last seen one of a watch, or how many permits */
+};
 
 static pthread_key_t self_key;
 static pthread_once_t self_once = PTHREAD_ONCE_INIT;
 static const ClackStopOps stop_ops;
 
 static void make_key(void) {
-    if (pthread_key_create(&self_key, free)) clack_panic("cannot set up tasks", __FILE__, __LINE__);
-    clack_stop_ops = &stop_ops;
+    if (pthread_key_create(&self_key, free)) clack_fatal("cannot set up tasks");
+    __atomic_store_n(&clack_stop_ops, &stop_ops, __ATOMIC_RELEASE);
 }
-static Self *self_get(void) { return pthread_getspecific(self_key); }
+static Self *self_get(void) { return CLACK_STOP_OPS ? pthread_getspecific(self_key) : NULL; }
 static Self *self_make(void) {
     pthread_once(&self_once, make_key);
     Self *s = self_get();
     if (!s) {
         s = clack_calloc(1, sizeof *s);
-        if (pthread_setspecific(self_key, s)) clack_panic("cannot set up tasks", __FILE__, __LINE__);
+        if (pthread_setspecific(self_key, s)) clack_fatal("cannot set up tasks");
     }
     return s;
 }
+
+/* Mutexes a task holds, so that one that is stopped or panics does not keep them for ever. */
+static void hold(int64_t id) {
+    Self *s = self_get();
+    if (!s) return;
+    if (s->held_len == s->held_cap) s->held = clack_realloc(s->held, (s->held_cap = s->held_cap ? 2 * s->held_cap : 4) * sizeof *s->held);
+    s->held[s->held_len++] = id;
+}
+static void let_go(int64_t id) {
+    Self *s = self_get();
+    for (size_t i = s ? s->held_len : 0; i-- > 0;) if (s->held[i] == id) {
+        for (; i + 1 < s->held_len; ++i) s->held[i] = s->held[i + 1];
+        --s->held_len;
+        return;
+    }
+}
+static void let_go_from(Self *s, size_t n) { while (s->held_len > n) clack_mutex_unlock(s->held[s->held_len - 1]); }
 
 static bool op_stoppable(void) {
     Self *s = self_get();
@@ -468,9 +535,30 @@ static bool op_stopped(void) {
         atomic_store(&s->task->seen, true);
         return true;
     }
-    if (s->deadline && clack_time_monotonic_ns() >= s->deadline) {
-        s->late = true;
-        return true;
+    return s->late;
+}
+/* With `turns` locked: the turn of this arm ends, and that of the arms around it. */
+static void end_turn(ClackTaskState *t) {
+    for (; t && t->group && t->group->turn == t->index; t = t->group->owner) {
+        t->group->turn = -1;
+        pthread_cond_broadcast(&t->group->cond);
+    }
+}
+static bool op_giving_up(void) {
+    Self *s = self_get();
+    if (!s) return false;
+    if (op_stopped()) return true;
+    if (s->deadline && clack_time_monotonic_ns() >= s->deadline) return s->late = true;
+    ClackTaskState *t = s->task;
+    if (t && t->group) {
+        pthread_mutex_lock(&turns);
+        uint32_t me = (uint32_t)1 << t->index;
+        if (!(t->group->parked & me)) {
+            t->group->parked |= me;
+            pthread_cond_broadcast(&t->group->cond);
+        }
+        end_turn(t);
+        pthread_mutex_unlock(&turns);
     }
     return false;
 }
@@ -480,9 +568,11 @@ static int op_wake_fd(void) {
     if (!t) return -1;
     if (t->wake_read < 0) {
         int p[2];
-        if (pipe(p)) clack_panic("too many open files to wait in a task", __FILE__, __LINE__);
+        s->no_pipe = pipe(p) != 0;  /* too many open files: it looks again from time to time */
+        if (s->no_pipe) return -1;
         fcntl(p[0], F_SETFD, FD_CLOEXEC);
         fcntl(p[1], F_SETFD, FD_CLOEXEC);
+        fcntl(p[1], F_SETFL, O_NONBLOCK);
         t->wake_read = p[0];
         atomic_store(&t->wake_write, p[1]);
         if (atomic_load(&t->cancel) && write(p[1], "x", 1) < 0) { /* seen by the check before the wait */ }
@@ -491,27 +581,47 @@ static int op_wake_fd(void) {
 }
 static int64_t op_left_ms(void) {
     Self *s = self_get();
-    if (!s || !s->deadline) return -1;
-    int64_t ns = s->deadline - clack_time_monotonic_ns();
-    return ns <= 0 ? 0 : (ns + 999999) / 1000000;
+    if (!s) return -1;
+    int64_t most = s->no_pipe ? 20 : -1;
+    if (!s->deadline) return most;
+    int64_t ns = s->deadline - clack_time_monotonic_ns(), ms = ns <= 0 ? 0 : (ns + 999999) / 1000000;
+    return most >= 0 && ms > most ? most : ms;
 }
-static bool op_claim(void) {
+/* With `turns` locked. 0: another arm has won, here or around. 2: another arm has the turn, in *busy. */
+static int take_turn(ClackTaskState *t, Group **busy) {
+    for (ClackTaskState *x = t; x && x->group; x = x->group->owner) {
+        Group *g = x->group;
+        if (g->winner != -1 && g->winner != x->index) return 0;
+        if (g->winner == -1 && g->turn != -1 && g->turn != x->index) { *busy = g; return 2; }
+    }
+    for (ClackTaskState *x = t; x && x->group; x = x->group->owner) x->group->turn = x->index;
+    return 1;
+}
+static void lost(ClackTaskState *t) {
+    atomic_store(&t->cancel, true);
+    atomic_store(&t->seen, true);
+}
+static int op_claim(void) {
     Self *s = self_get();
-    ClackTaskState *t = s ? s->task : NULL;
-    if (!t || !t->group) return true;
-    Group *g = t->group;
-    pthread_mutex_lock(&g->lock);
-    if (g->winner == -1) {
-        g->winner = t->index;
-        pthread_cond_broadcast(&g->cond);
-    }
-    bool won = g->winner == t->index;
-    pthread_mutex_unlock(&g->lock);
-    if (!won) {
-        atomic_store(&t->cancel, true);
-        atomic_store(&t->seen, true);
-    }
-    return won;
+    if (!s) return 1;
+    /* What is there is taken even when the time is up, but not for ever. */
+    if (s->deadline && clack_time_monotonic_ns() >= s->deadline && ++s->past > 128) { s->late = true; return 0; }
+    ClackTaskState *t = s->task;
+    if (!t || !t->group) return 1;
+    Group *busy;
+    pthread_mutex_lock(&turns);
+    int may = take_turn(t, &busy);
+    pthread_mutex_unlock(&turns);
+    if (!may) lost(t);
+    return may;
+}
+static void op_turn(void) {
+    Self *s = self_get();
+    Group *busy;
+    pthread_mutex_lock(&turns);
+    if (take_turn(s->task, &busy) == 2) pthread_cond_wait(&busy->cond, &turns);
+    else end_turn(s->task);  /* it is taken again with the claim */
+    pthread_mutex_unlock(&turns);
 }
 static void op_watch(void *mutex, void *cond) {
     Self *s = self_get();
@@ -522,32 +632,59 @@ static void op_watch(void *mutex, void *cond) {
     pthread_mutex_unlock(&s->task->lock);
 }
 static void op_unwatch(void) { op_watch(NULL, NULL); }
-static bool op_cond_wait(void *cond, void *mutex) {
-    if (op_stopped()) return false;
-    int64_t left = op_left_ms();
-    if (left < 0) {
-        pthread_cond_wait(cond, mutex);
-    } else {
-        struct timespec at;
-        clock_gettime(CLOCK_REALTIME, &at);
-        int64_t ns = at.tv_nsec + (left % 1000) * 1000000;
-        at.tv_sec += (time_t)(left / 1000 + ns / 1000000000);
-        at.tv_nsec = (long)(ns % 1000000000);
-        pthread_cond_timedwait(cond, mutex, &at);
-    }
+/* The wall clock may be set while it waits: it looks at the right one at least once a second. */
+static void cond_until(pthread_cond_t *cond, pthread_mutex_t *mutex, int64_t until) {
+    if (!until) { pthread_cond_wait(cond, mutex); return; }
+    int64_t left = until - clack_time_monotonic_ns();
+    if (left <= 0) return;
+    if (left > 1000000000) left = 1000000000;
+    struct timespec at;
+    clock_gettime(CLOCK_REALTIME, &at);
+    int64_t ns = at.tv_nsec + left;
+    at.tv_sec += (time_t)(ns / 1000000000);
+    at.tv_nsec = (long)(ns % 1000000000);
+    pthread_cond_timedwait(cond, mutex, &at);
+}
+static bool op_cond_wait(void *cond, void *mutex, int64_t until) {
+    Self *s = self_get();
+    if (op_giving_up()) return false;
+    if (s->deadline && (!until || s->deadline < until)) until = s->deadline;
+    cond_until(cond, mutex, until);
     return true;
 }
-static const ClackStopOps stop_ops = {op_stoppable, op_stopped, op_wake_fd, op_left_ms, op_claim, op_watch, op_unwatch, op_cond_wait};
+static void op_nap(int64_t ms) {
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+    int64_t now = clack_time_monotonic_ns(), until = ms > (INT64_MAX - now) / 1000000 ? INT64_MAX : now + ms * 1000000;
+    op_watch(&mutex, &cond);
+    pthread_mutex_lock(&mutex);
+    while (clack_time_monotonic_ns() < until && op_cond_wait(&cond, &mutex, until)) {}
+    pthread_mutex_unlock(&mutex);
+    op_unwatch();
+    pthread_cond_destroy(&cond);
+    pthread_mutex_destroy(&mutex);
+}
+/* A task that panics leaves its functions where they are: what they had in memory stays, and nothing of it is used again. Its locks and
+ * its ends of channels are released in task_main. Every panic is raised without a lock of the runtime held. */
+static void op_panicked(const char *message) {
+    Self *s = self_get();
+    if (!s || !s->running) return;
+    size_t n = strlen(message) + 1;
+    s->task->panic = clack_alloc(n);
+    memcpy(s->task->panic, message, n);
+    longjmp(s->out, 1);
+}
+static const ClackStopOps stop_ops = {op_stoppable, op_stopped, op_giving_up, op_wake_fd, op_left_ms, op_claim, op_turn, op_nap,
+                                      op_watch, op_unwatch, op_cond_wait, op_panicked};
 
 static void group_release(Group *g) {
     if (atomic_fetch_sub(&g->refs, 1) != 1) return;
     pthread_cond_destroy(&g->cond);
-    pthread_mutex_destroy(&g->lock);
     free(g);
 }
 static void task_release(ClackTaskState *t) {
     if (atomic_fetch_sub(&t->refs, 1) != 1) return;
-    if (!t->taken && t->drop) t->drop(t->result);
+    if (!t->taken && t->ops && t->ops->drop) t->ops->drop(t->result);
     if (t->wake_read >= 0) {
         close(t->wake_read);
         close(atomic_load(&t->wake_write));
@@ -556,61 +693,95 @@ static void task_release(ClackTaskState *t) {
     pthread_mutex_destroy(&t->done_lock);
     pthread_mutex_destroy(&t->lock);
     free(t->result);
+    free(t->panic);
     free(t);
 }
+static void end_group(Group *g, int winner);
 
 static void *task_main(void *arg) {
     ClackTaskState *t = arg;
     Self *s = self_make();
+    Group *g = t->group;
     s->task = t;
-    t->run(t->env, t->result);
+    bool go = true;
+    if (g && g->in_order) {  /* `biased;`: the arms before this one have found nothing */
+        uint32_t before = ((uint32_t)1 << t->index) - 1;
+        pthread_mutex_lock(&turns);
+        while (g->winner == -1 && (g->parked & before) != before) pthread_cond_wait(&g->cond, &turns);
+        go = g->winner == -1;
+        pthread_mutex_unlock(&turns);
+    }
+    if (!go) {
+        lost(t);
+        t->run(t->env, NULL);
+    } else {
+        s->running = true;
+        if (!_setjmp(s->out)) t->run(t->env, t->result);
+        s->running = false;
+    }
+    if (s->building) { Group *arms = s->building; s->building = NULL; end_group(arms, -2); }
+    while (s->ends) clack_sync_drop(s->ends);
+    let_go_from(s, 0);
+    while (s->frames) { Frame *f = s->frames; s->frames = f->up; free(f); }
+    free(s->held);
+    free(s->pending);
+    s->held = NULL; s->pending = NULL; s->held_cap = 0; s->deadline = 0;
     free(t->env);
     pthread_mutex_lock(&t->done_lock);
     atomic_store(&t->done, true);
     pthread_cond_broadcast(&t->done_cond);
     pthread_mutex_unlock(&t->done_lock);
-    if (t->group) {
-        pthread_mutex_lock(&t->group->lock);
-        if (t->group->winner == -1 && !atomic_load(&t->seen)) {
-            t->group->winner = t->index;
-            pthread_cond_broadcast(&t->group->cond);
-        }
-        pthread_mutex_unlock(&t->group->lock);
-        group_release(t->group);
+    if (g) {
+        Group *busy = g;
+        pthread_mutex_lock(&turns);
+        int may = 0;
+        while (!atomic_load(&t->seen) && (may = take_turn(t, &busy)) == 2) pthread_cond_wait(&busy->cond, &turns);
+        if (may == 1 && g->winner == -1) g->winner = t->index;
+        else if (g->turn == t->index) end_turn(t);
+        pthread_cond_broadcast(&g->cond);
+        pthread_mutex_unlock(&turns);
+        group_release(g);
     }
     s->task = NULL;
     task_release(t);
     return NULL;
 }
 
-ClackTask clack_task_spawn(ClackTaskRun run, ClackTaskDrop drop, void *env, size_t result_size, bool blocking) {
+ClackTask clack_task_spawn(ClackTaskRun run, const ClackOps *ops, void *env) {
     Self *s = self_make();
     ClackTaskState *t = clack_calloc(1, sizeof *t);
     t->run = run;
-    t->drop = drop;
+    t->ops = ops;
     t->env = env;
-    t->result = clack_calloc(1, result_size ? result_size : 1);
+    t->result = clack_calloc(1, ops && ops->size ? ops->size : 1);
     t->wake_read = -1;
     atomic_init(&t->wake_write, -1);
     atomic_init(&t->refs, 2);
     if (pthread_mutex_init(&t->lock, NULL) || pthread_mutex_init(&t->done_lock, NULL) ||
-        pthread_cond_init(&t->done_cond, NULL)) clack_panic("cannot start a task", __FILE__, __LINE__);
+        pthread_cond_init(&t->done_cond, NULL)) clack_fatal("cannot start a task");
     Group *g = s->building;
-    if (g) {
-        if (g->n >= 32) clack_panic("select! takes at most 32 arms", __FILE__, __LINE__);
+    pthread_attr_t attr;
+    pthread_t thread;
+    if (pthread_attr_init(&attr) || pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) ||
+        pthread_attr_setstacksize(&attr, 2u << 20)) clack_fatal("cannot start a task");
+    if (g) {  /* the parser counts the arms: 32 at most */
         t->group = g;
         t->index = g->n;
         atomic_fetch_add(&g->refs, 1);
         atomic_fetch_add(&t->refs, 1);
         g->tasks[g->n++] = t;
     }
-    pthread_attr_t attr;
-    pthread_t thread;
-    if (pthread_attr_init(&attr) || pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) ||
-        pthread_attr_setstacksize(&attr, blocking ? 2u << 20 : 512u << 10) ||
-        pthread_create(&thread, &attr, task_main, t))
-        clack_panic("cannot start a task: no more threads", __FILE__, __LINE__);
+    int failed = pthread_create(&thread, &attr, task_main, t);
     pthread_attr_destroy(&attr);
+    if (failed) {
+        run(env, NULL);
+        free(env);
+        if (g) { --g->n; atomic_fetch_sub(&g->refs, 1); }
+        t->taken = true;
+        atomic_store(&t->refs, 1);
+        task_release(t);
+        clack_panic("cannot start a task: no more threads", __FILE__, __LINE__);
+    }
     return (ClackTask){t};
 }
 
@@ -646,6 +817,7 @@ void clack_task_stop(ClackTask t) {
     wait_done(t.p);
 }
 bool clack_task_is_finished(ClackTask t) { return !t.p || atomic_load(&t.p->done); }
+void clack_task_yield(void) { sched_yield(); }
 
 int clack_task_join(ClackTask h, void *out, size_t size) {
     ClackTaskState *t = h.p;
@@ -653,71 +825,100 @@ int clack_task_join(ClackTask h, void *out, size_t size) {
     bool stoppable = op_stoppable();
     if (stoppable) op_watch(&t->done_lock, &t->done_cond);
     pthread_mutex_lock(&t->done_lock);
-    while (!atomic_load(&t->done)) {
-        if (!stoppable) pthread_cond_wait(&t->done_cond, &t->done_lock);
-        else if (!op_cond_wait(&t->done_cond, &t->done_lock)) break;
+    int r = 0;
+    for (;;) {
+        if (!atomic_load(&t->done)) {
+            if (!stoppable) pthread_cond_wait(&t->done_cond, &t->done_lock);
+            else if (!op_cond_wait(&t->done_cond, &t->done_lock, 0)) { r = 3; break; }
+            continue;
+        }
+        int may = stoppable ? op_claim() : 1;
+        if (may != 2) { r = may ? 0 : 3; break; }
+        pthread_mutex_unlock(&t->done_lock);
+        op_turn();
+        pthread_mutex_lock(&t->done_lock);
     }
-    int r;
-    if (!atomic_load(&t->done) || !clack_claim()) r = 3;
-    else if (atomic_load(&t->seen)) r = 1;
-    else if (t->taken) r = 2;
-    else {
-        if (size) memcpy(out, t->result, size);
-        t->taken = true;
-        r = 0;
+    if (!r) {
+        if (t->panic) r = 4;
+        else if (atomic_load(&t->seen)) r = 1;
+        else if (t->taken) r = 2;
+        else {
+            if (size) memcpy(out, t->result, size);
+            if (t->ops && t->ops->own) t->ops->own(out, true);
+            t->taken = true;
+        }
     }
     pthread_mutex_unlock(&t->done_lock);
     if (stoppable) op_unwatch();
     return r;
 }
-
-bool clack_task_stopped(void) { return clack_stopped(); }
-
-int64_t clack_task_deadline_push(int64_t ms) {
-    Self *s = self_make();
-    int64_t before = s->deadline, now = clack_time_monotonic_ns();
-    if (ms < 0) ms = 0;
-    if (ms > INT64_C(1000000000000)) ms = INT64_C(1000000000000);
-    int64_t at = ms > (INT64_MAX - now) / 1000000 ? INT64_MAX : now + ms * 1000000;
-    s->deadline = before && before < at ? before : at;
-    s->late = false;
-    return before;
+ClackString clack_task_error(ClackTask h, int why) {
+    ClackString s = clack_str_from_cstr(why == 1 ? "task was cancelled" : why == 2 ? "task result was already taken" :
+                                        why == 4 ? "task panicked: " : "stopped while waiting for a task");
+    if (why == 4) clack_str_push_cstr(&s, h.p->panic);
+    return s;
 }
-bool clack_task_deadline_pop(int64_t before) {
+void clack_task_output(ClackTask h, void *out, size_t size, bool last) {
     Self *s = self_make();
+    int r = s->pending ? 3 : clack_task_join(h, out, size);
+    if (r == 3) clack_task_stop(h);
+    if (r == 4) {
+        size_t n = strlen(h.p->panic) + 1;
+        s->pending = clack_alloc(n);
+        memcpy(s->pending, h.p->panic, n);
+    }
+    if (!last || !s->pending) return;
+    char message[512];
+    snprintf(message, sizeof message, "%s", s->pending);
+    free(s->pending);
+    s->pending = NULL;
+    op_panicked(message);  /* the arm has said it already */
+    clack_panic_fmt(__FILE__, __LINE__, "%s", message);
+}
+
+void clack_task_deadline_push(int64_t ms) {
+    Self *s = self_make();
+    Frame *f = clack_alloc(sizeof *f);
+    *f = (Frame){s->frames, s->deadline, s->held_len};
+    s->frames = f;
+    int64_t now = clack_time_monotonic_ns();
+    if (ms < 0) ms = 0;
+    int64_t at = ms > (INT64_MAX - now) / 1000000 ? INT64_MAX : now + ms * 1000000;
+    if (!s->deadline || at < s->deadline) s->deadline = at;
+    s->past = 0;
+}
+bool clack_task_deadline_pop(void) {
+    Self *s = self_make();
+    Frame *f = s->frames;
     bool late = s->late;
-    s->late = false;
-    s->deadline = before;
+    if (late) let_go_from(s, f->held);
+    s->deadline = f->deadline;
+    s->frames = f->up;
+    s->past = 0;
+    /* The time of the one around may be up as well: then that is cut short here, too. */
+    s->late = late && s->deadline && clack_time_monotonic_ns() >= s->deadline;
+    free(f);
     return late;
 }
 
-void clack_task_select_begin(void) {
+void clack_task_select_begin(bool in_order) {
     Self *s = self_make();
     Group *g = clack_calloc(1, sizeof *g);
-    g->winner = -1;
+    g->winner = g->turn = -1;
+    g->in_order = in_order;
+    g->owner = s->task;
     atomic_init(&g->refs, 1);
-    if (pthread_mutex_init(&g->lock, NULL) || pthread_cond_init(&g->cond, NULL))
-        clack_panic("cannot start select!", __FILE__, __LINE__);
+    if (pthread_cond_init(&g->cond, NULL)) clack_fatal("cannot start select!");
     s->building = g;
 }
-
-/* The arm that first takes something or finishes wins; the others are stopped and waited for. -1: the caller was stopped. */
-int64_t clack_task_select_wait(void) {
-    Self *s = self_make();
-    Group *g = s->building;
-    s->building = NULL;
-    if (!g) return -1;
-    bool stoppable = op_stoppable();
-    if (stoppable) op_watch(&g->lock, &g->cond);
-    pthread_mutex_lock(&g->lock);
-    while (g->winner == -1) {
-        if (!stoppable) pthread_cond_wait(&g->cond, &g->lock);
-        else if (!op_cond_wait(&g->cond, &g->lock)) break;
+/* All arms but the winner are stopped and waited for. */
+static void end_group(Group *g, int winner) {
+    if (winner < 0) {
+        pthread_mutex_lock(&turns);
+        g->winner = -2;
+        pthread_cond_broadcast(&g->cond);
+        pthread_mutex_unlock(&turns);
     }
-    int winner = stoppable && op_stopped() ? -1 : g->winner;
-    if (winner == -1) g->winner = -2;
-    pthread_mutex_unlock(&g->lock);
-    if (stoppable) op_unwatch();
     for (int i = 0; i < g->n; ++i)
         if (i != winner) clack_task_abort((ClackTask){g->tasks[i]});
     for (int i = 0; i < g->n; ++i) {
@@ -725,7 +926,366 @@ int64_t clack_task_select_wait(void) {
         task_release(g->tasks[i]);
     }
     group_release(g);
+}
+/* The arm that is over first wins. -1: the caller was stopped. */
+int64_t clack_task_select_wait(void) {
+    Self *s = self_make();
+    Group *g = s->building;
+    s->building = NULL;
+    if (!g) return -1;
+    bool stoppable = op_stoppable();
+    if (stoppable) op_watch(&turns, &g->cond);
+    pthread_mutex_lock(&turns);
+    int winner;
+    while ((winner = g->winner) == -1) {
+        if (!stoppable) pthread_cond_wait(&g->cond, &turns);
+        else {
+            /* op_giving_up takes `turns` itself. */
+            pthread_mutex_unlock(&turns);
+            bool stop = op_giving_up();
+            pthread_mutex_lock(&turns);
+            if (stop && g->winner == -1) break;
+            if (g->winner == -1) cond_until(&g->cond, &turns, s->deadline);
+        }
+    }
+    if (winner == -1) g->winner = -2;
+    pthread_mutex_unlock(&turns);
+    if (stoppable) op_unwatch();
+    end_group(g, winner);
     return winner;
+}
+
+/* ---- Channels of values and semaphores ---- */
+typedef struct Sync {
+    pthread_mutex_t lock;
+    ClackSyncKind kind;
+    const ClackOps *ops;
+    int64_t room;             /* of values; -1 for no limit */
+    atomic_long senders, receivers, ends;
+    bool closed;
+    Line readers, writers;
+    uint8_t *data;            /* a ring; for a watch the one value */
+    size_t cap, head, len;
+    uint64_t count;           /* values sent so far */
+    int64_t permits;
+} Sync;
+
+void clack_sync_own(ClackEnd *e, bool mine) {
+    if (!e) return;
+    if (e->link) {
+        *e->link = e->next;
+        if (e->next) e->next->link = e->link;
+        e->link = NULL;
+    }
+    Self *s = mine ? self_get() : NULL;
+    if (!s || !s->task) return;
+    e->next = s->ends;
+    if (e->next) e->next->link = &e->next;
+    e->link = &s->ends;
+    s->ends = e;
+}
+static ClackEnd *end_of(Sync *c, int role, uint64_t at) {
+    ClackEnd *e = clack_calloc(1, sizeof *e);
+    e->of = c;
+    e->role = role;
+    e->at = at;
+    atomic_fetch_add(&c->ends, 1);
+    if (role == SENDER) atomic_fetch_add(&c->senders, 1);
+    if (role == RECEIVER) atomic_fetch_add(&c->receivers, 1);
+    clack_sync_own(e, true);
+    return e;
+}
+static size_t size_of(const Sync *c) { return c->ops ? c->ops->size : 0; }
+static uint8_t *slot(Sync *c, size_t i) { return c->data + (c->head + i) % c->cap * size_of(c); }
+static void give(Sync *c, void *to, void *value) {
+    if (size_of(c)) memcpy(to, value, size_of(c));
+    if (c->ops && c->ops->own) c->ops->own(to, false);
+}
+ClackEnd *clack_sync_open(ClackSyncKind kind, int64_t room, const ClackOps *ops, void *first, ClackEnd **receiver) {
+    if (room == 0 && kind != CLACK_PERMITS) clack_panic("a channel needs room for at least one value", __FILE__, __LINE__);
+    if (room > (INT64_C(1) << 40)) clack_panic("no channel can be this large", __FILE__, __LINE__);
+    Sync *c = clack_calloc(1, sizeof *c);
+    if (pthread_mutex_init(&c->lock, NULL)) clack_fatal("cannot make a channel");
+    c->kind = kind;
+    c->ops = ops;
+    c->room = room;
+    if (kind == CLACK_PERMITS) { c->permits = room; return end_of(c, SENDER, 0); }
+    if (kind == CLACK_BROADCAST) for (c->room = 1; c->room < room;) c->room *= 2;
+    if (kind == CLACK_WATCH) {
+        c->data = clack_alloc(size_of(c) ? size_of(c) : 1);
+        c->cap = c->len = c->count = 1;
+        give(c, c->data, first);
+    }
+    *receiver = end_of(c, RECEIVER, c->count);
+    return end_of(c, SENDER, 0);
+}
+/* The values that are there, for the last one who could have taken them. */
+static void drop_values(Sync *c, uint8_t *data, size_t cap, size_t head, size_t len) {
+    if (c->ops && c->ops->drop) for (size_t i = 0; i < len; ++i) c->ops->drop(data + (head + i) % cap * size_of(c));
+    free(data);
+}
+ClackEnd *clack_sync_clone(ClackEnd *e) { return e ? end_of(e->of, e->role, e->at) : NULL; }
+ClackEnd *clack_sync_subscribe(ClackEnd *e) {
+    pthread_mutex_lock(&e->of->lock);
+    uint64_t at = e->of->count;
+    pthread_mutex_unlock(&e->of->lock);
+    return end_of(e->of, RECEIVER, at);
+}
+void clack_sync_drop(ClackEnd *e) {
+    if (!e) return;
+    clack_sync_own(e, false);
+    Sync *c = e->of;
+    uint8_t *data = NULL;
+    size_t cap = 0, head = 0, len = 0;
+    pthread_mutex_lock(&c->lock);
+    if (e->role == PERMIT) {
+        c->permits += (int64_t)e->at;
+        wake_one(&c->readers);
+    } else if (e->role == SENDER) {
+        if (atomic_fetch_sub(&c->senders, 1) == 1) wake_all(&c->readers);
+    } else if (atomic_fetch_sub(&c->receivers, 1) == 1) {
+        wake_all(&c->writers);
+        if (c->kind == CLACK_QUEUE || c->kind == CLACK_ONCE) {  /* what is in them may be waited for by others */
+            data = c->data; cap = c->cap; head = c->head; len = c->len;
+            c->data = NULL;
+            c->cap = c->head = c->len = 0;
+        }
+    }
+    pthread_mutex_unlock(&c->lock);
+    free(e);
+    if (data) drop_values(c, data, cap, head, len);
+    if (atomic_fetch_sub(&c->ends, 1) != 1) return;
+    drop_values(c, c->data, c->cap, c->head, c->len);
+    pthread_mutex_destroy(&c->lock);
+    free(c);
+}
+void clack_sync_close(ClackEnd *e) {
+    Sync *c = e->of;
+    pthread_mutex_lock(&c->lock);
+    c->closed = true;
+    wake_all(&c->readers);
+    wake_all(&c->writers);
+    pthread_mutex_unlock(&c->lock);
+}
+static bool is_closed(Sync *c, int role) {
+    return c->closed || (c->kind != CLACK_PERMITS && !atomic_load(role == SENDER ? &c->receivers : &c->senders));
+}
+bool clack_sync_is_closed(ClackEnd *e) {
+    pthread_mutex_lock(&e->of->lock);
+    bool closed = is_closed(e->of, e->role);
+    pthread_mutex_unlock(&e->of->lock);
+    return closed;
+}
+int64_t clack_sync_count(ClackEnd *e, int what) {
+    Sync *c = e->of;
+    pthread_mutex_lock(&c->lock);
+    int64_t n = what == 1 ? atomic_load(&c->senders) : what == 2 ? atomic_load(&c->receivers) : what == 3 ? c->room :
+                c->kind == CLACK_PERMITS ? c->permits : c->kind == CLACK_BROADCAST && e->role == RECEIVER ?
+                (int64_t)(c->count - e->at) : (int64_t)c->len;
+    pthread_mutex_unlock(&c->lock);
+    return n;
+}
+/* With the lock held; claims what is there for this arm. Without one on return, and with one again, if it had to wait for its turn. */
+static int claimed(Sync *c, bool stoppable) {
+    if (!stoppable) return 1;
+    if (op_stopped()) return 0;
+    int may = op_claim();
+    if (may != 2) return may;
+    pthread_mutex_unlock(&c->lock);
+    op_turn();
+    pthread_mutex_lock(&c->lock);
+    return 2;
+}
+typedef struct { Waiter w; bool stoppable, again; int64_t until; } Wait;
+static void start(Sync *c, Wait *x, int64_t ms) {
+    *x = (Wait){.w = {NULL, PTHREAD_COND_INITIALIZER, false}, .stoppable = clack_stoppable()};
+    int64_t now = ms > 0 ? clack_time_monotonic_ns() : 0;
+    if (ms > 0) x->until = ms > (INT64_MAX - now) / 1000000 ? INT64_MAX : now + ms * 1000000;
+    if (x->stoppable && ms) op_watch(&c->lock, &x->w.ready);
+    pthread_mutex_lock(&c->lock);
+}
+static int waits(Sync *c, Wait *x, Line *l) {
+    int r = wait_in(l, &c->lock, &x->w, x->stoppable, x->until, x->again);
+    x->again = true;
+    return r == STOPPED ? CLACK_CUT : r == LATE ? CLACK_NOT_NOW : CLACK_DONE;
+}
+static void finish(Sync *c, Wait *x, int64_t ms) {
+    pthread_mutex_unlock(&c->lock);
+    if (x->stoppable && ms) op_unwatch();
+    pthread_cond_destroy(&x->w.ready);
+}
+static void room_for_one(Sync *c) {
+    if (c->len < c->cap) return;
+    size_t cap = c->cap ? 2 * c->cap : 4, size = size_of(c);
+    uint8_t *data = clack_array(cap, size ? size : 1);
+    for (size_t i = 0; i < c->len && size; ++i) memcpy(data + i * size, slot(c, i), size);
+    free(c->data);
+    c->data = data;
+    c->cap = cap;
+    c->head = 0;
+}
+int clack_sync_send(ClackEnd *e, void *value, int64_t ms) {
+    Sync *c = e->of;
+    uint8_t *old = NULL;
+    Wait x;
+    start(c, &x, ms);
+    int r;
+    for (;;) {
+        if (is_closed(c, SENDER) || (c->kind == CLACK_ONCE && c->count)) { r = CLACK_CLOSED; break; }
+        if (c->kind == CLACK_QUEUE && c->room >= 0 && ((int64_t)c->len >= c->room || (c->writers.first && ms && !x.again))) {
+            if (!ms) { r = CLACK_NOT_NOW; break; }
+            if ((r = waits(c, &x, &c->writers))) break;
+            continue;
+        }
+        int may = ms ? claimed(c, x.stoppable) : 1;
+        if (may == 2) continue;
+        r = may ? CLACK_DONE : CLACK_CUT;
+        break;
+    }
+    if (!r) {
+        if (c->kind == CLACK_BROADCAST || c->kind == CLACK_WATCH) {
+            if (c->kind == CLACK_WATCH || (int64_t)c->len == c->room) {  /* the oldest one goes, after the lock is free */
+                old = clack_alloc(size_of(c) ? size_of(c) : 1);
+                if (size_of(c)) memcpy(old, slot(c, 0), size_of(c));
+                c->head = (c->head + 1) % c->cap;
+                --c->len;
+            }
+        }
+        room_for_one(c);
+        give(c, slot(c, c->len), value);
+        ++c->len;
+        ++c->count;
+        if (c->kind == CLACK_BROADCAST || c->kind == CLACK_WATCH) wake_all(&c->readers);
+        else wake_one(&c->readers);
+        if (c->kind == CLACK_QUEUE && c->room >= 0 && (int64_t)c->len < c->room) wake_one(&c->writers);
+    } else if (x.again && c->room >= 0 && (int64_t)c->len < c->room) wake_one(&c->writers);
+    finish(c, &x, ms);
+    if (old) drop_values(c, old, 1, 0, 1);
+    return r;
+}
+int clack_sync_recv(ClackEnd *e, void *out, int64_t ms, uint64_t *lagged) {
+    Sync *c = e->of;
+    bool each = c->kind == CLACK_BROADCAST;
+    Wait x;
+    start(c, &x, ms);
+    int r;
+    for (;;) {
+        uint64_t oldest = c->count - c->len;
+        bool there = each ? e->at < c->count : c->len > 0;
+        if (!there && !is_closed(c, RECEIVER)) {
+            if (!ms) { r = CLACK_NOT_NOW; break; }
+            if ((r = waits(c, &x, &c->readers))) break;
+            continue;
+        }
+        int may = ms ? claimed(c, x.stoppable) : 1;
+        if (may == 2) continue;
+        r = !may ? CLACK_CUT : !there ? CLACK_CLOSED : CLACK_DONE;
+        if (r) break;
+        if (each && e->at < oldest) {
+            *lagged = oldest - e->at;
+            e->at = oldest;
+            r = CLACK_LAGGED;
+        } else if (each) {
+            uint8_t *from = slot(c, (size_t)(e->at++ - oldest));
+            if (c->ops && c->ops->clone) c->ops->clone(out, from);
+            else if (size_of(c)) memcpy(out, from, size_of(c));
+        } else {
+            if (size_of(c)) memcpy(out, slot(c, 0), size_of(c));
+            if (c->ops && c->ops->own) c->ops->own(out, true);
+            c->head = (c->head + 1) % c->cap;
+            --c->len;
+            if (c->room >= 0) wake_one(&c->writers);
+        }
+        break;
+    }
+    if (!each && c->len) wake_one(&c->readers);  /* what this one does not take is for the next */
+    finish(c, &x, ms);
+    return r;
+}
+int clack_sync_changed(ClackEnd *e) {
+    Sync *c = e->of;
+    Wait x;
+    start(c, &x, -1);
+    int r;
+    for (;;) {
+        bool there = e->role == RECEIVER && c->kind == CLACK_WATCH && e->at != c->count;
+        if (!there && !is_closed(c, e->role)) {
+            if ((r = waits(c, &x, e->role == SENDER ? &c->writers : &c->readers))) break;
+            x.again = false;
+            continue;
+        }
+        int may = claimed(c, x.stoppable);
+        if (may == 2) continue;
+        r = !may ? CLACK_CUT : there ? CLACK_DONE : CLACK_CLOSED;
+        if (!r) e->at = c->count;
+        break;
+    }
+    finish(c, &x, -1);
+    return r;
+}
+bool clack_sync_unseen(ClackEnd *e) {
+    pthread_mutex_lock(&e->of->lock);
+    bool unseen = e->at != e->of->count;
+    pthread_mutex_unlock(&e->of->lock);
+    return unseen;
+}
+void clack_sync_look(ClackEnd *e, void *out, bool seen) {
+    Sync *c = e->of;
+    pthread_mutex_lock(&c->lock);
+    if (c->ops && c->ops->clone) c->ops->clone(out, slot(c, 0));
+    else if (size_of(c)) memcpy(out, slot(c, 0), size_of(c));
+    if (seen) e->at = c->count;
+    pthread_mutex_unlock(&c->lock);
+}
+int clack_sync_acquire(ClackEnd *e, int64_t permits, int64_t ms, ClackEnd **permit) {
+    Sync *c = e->of;
+    if (permits < 0) clack_panic("a number of permits cannot be negative", __FILE__, __LINE__);
+    Wait x;
+    start(c, &x, ms);
+    int r;
+    for (;;) {
+        if (c->closed) { r = CLACK_CLOSED; break; }
+        if (c->permits < permits || (c->readers.first && ms && !x.again)) {
+            if (!ms) { r = CLACK_NOT_NOW; break; }
+            if ((r = waits(c, &x, &c->readers))) break;
+            continue;
+        }
+        int may = ms ? claimed(c, x.stoppable) : 1;
+        if (may == 2) continue;
+        r = may ? CLACK_DONE : CLACK_CUT;
+        break;
+    }
+    if (!r) {
+        c->permits -= permits;
+        *permit = end_of(c, PERMIT, (uint64_t)permits);
+    }
+    if (c->permits > 0) wake_one(&c->readers);
+    finish(c, &x, ms);
+    return r;
+}
+void clack_sync_permits(ClackEnd *e, int64_t more) {
+    if (more < 0) clack_panic("a number of permits cannot be negative", __FILE__, __LINE__);
+    Sync *c = e->of;
+    pthread_mutex_lock(&c->lock);
+    if (e->role == PERMIT) e->at = 0;
+    else { c->permits += more; wake_one(&c->readers); }
+    pthread_mutex_unlock(&c->lock);
+}
+/* A semaphore that is a `static`: the first use makes it, and it stays. */
+ClackEnd *clack_sync_static(const char *name, int64_t permits) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static struct Named { const char *name; ClackEnd *end; struct Named *next; } *all;
+    pthread_mutex_lock(&lock);
+    struct Named *n = all;
+    while (n && strcmp(n->name, name)) n = n->next;
+    if (!n) {
+        n = clack_alloc(sizeof *n);
+        *n = (struct Named){name, clack_sync_open(CLACK_PERMITS, permits < 0 ? 0 : permits, NULL, NULL, NULL), all};
+        clack_sync_own(n->end, false);
+        all = n;
+    }
+    pthread_mutex_unlock(&lock);
+    return n->end;
 }
 
 /* Batch input is immutable for the lifetime of all workers. Each index has

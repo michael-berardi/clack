@@ -727,6 +727,11 @@ static char *temporary(Parser *p, const char *what) {
 static void add_let(Parser *p, Expr *block, Pattern *pat, Expr *init) {
     APPEND(p, block->stmts, block->stmt_count, let(p, pat, init, init->span));
 }
+static void do_first(Parser *p, Expr *block, Expr *what) {
+    Stmt *s = NEW(p, Stmt);
+    *s = (Stmt){.kind = STMT_EXPR, .span = what->span, .has_semi = true, .expr = what};
+    APPEND(p, block->stmts, block->stmt_count, s);
+}
 static char *add_value(Parser *p, Expr *block, const char *what, Expr *init) {
     char *n = temporary(p, what);
     add_let(p, block, plain_pattern(p, n, false, init->span), init);
@@ -788,7 +793,7 @@ static Expr *waited_for(Parser *p, Expr *op) {
 static Expr *timed(Parser *p, Expr *call) {
     Span at = call->span;
     Expr *all = node(p, EXPR_BLOCK, at), *op = waited_for(p, call->args[1]);
-    char *before = add_value(p, all, "deadline", task_call(p, "deadline_push", call->args[0], at));
+    do_first(p, all, task_call(p, "__deadline_push", call->args[0], at));
     if (op->stop_scope) {
         Expr *around = node(p, EXPR_BLOCK, op->span);
         around->tail_expr = op;
@@ -797,7 +802,7 @@ static Expr *timed(Parser *p, Expr *call) {
     op->stop_scope = true;
     char *value = add_value(p, all, "timed", op);
     Expr *choose = node(p, EXPR_IF, at), *late = node(p, EXPR_BLOCK, at), *on_time = node(p, EXPR_BLOCK, at);
-    choose->cond = task_call(p, "deadline_pop", named(p, before, at), at);
+    choose->cond = task_call(p, "__deadline_pop", NULL, at);
     Expr *why = node(p, EXPR_STR, at);
     why->str_val = "deadline has elapsed";
     why->str_len = strlen(why->str_val);
@@ -819,7 +824,7 @@ static Expr *joined(Parser *p, Expr *macro) {
     Expr *all = node(p, EXPR_BLOCK, at), *results = node(p, EXPR_TUPLE, at);
     for (int i = 0; i < macro->arg_count; ++i) {
         char *n = add_value(p, all, "join", spawn_of(p, waited_for(p, macro->args[i]), false, macro->args[i]->span));
-        APPEND(p, results->args, results->arg_count, task_call(p, "__output", named(p, n, at), at));
+        APPEND(p, results->args, results->arg_count, task_call(p, i + 1 < macro->arg_count ? "__part" : "__output", named(p, n, at), at));
     }
     all->tail_expr = results;
     all->awaited = true;
@@ -833,7 +838,8 @@ static Expr *selected(Parser *p, Span at) {
     Expr *futures[32], *bodies[32];
     int n = 0;
     expect(p, TOK_LBRACE);
-    if (kind(p) == TOK_IDENT && text_is(look(p, 0), "biased")) { take(p); expect(p, TOK_SEMI); }
+    Expr *in_order = node(p, EXPR_BOOL, at);
+    if (kind(p) == TOK_IDENT && text_is(look(p, 0), "biased")) { take(p); expect(p, TOK_SEMI); in_order->bool_val = true; }
     while (kind(p) != TOK_RBRACE) {
         if (n == 32) fail(p, "select! takes at most 32 arms");
         pats[n] = pattern(p);
@@ -847,8 +853,7 @@ static Expr *selected(Parser *p, Span at) {
     }
     expect(p, TOK_RBRACE);
     if (!n) fail(p, "select! needs an arm");
-    APPEND(p, all->stmts, all->stmt_count, NEW(p, Stmt));
-    *all->stmts[0] = (Stmt){.kind = STMT_EXPR, .span = at, .has_semi = true, .expr = task_call(p, "__select_begin", NULL, at)};
+    do_first(p, all, task_call(p, "__select_begin", in_order, at));
     char *handles[32];
     for (int i = 0; i < n; ++i) handles[i] = add_value(p, all, "arm", spawn_of(p, waited_for(p, futures[i]), false, futures[i]->span));
     Expr *wait = task_call(p, "__select_wait", NULL, at);

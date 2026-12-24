@@ -52,7 +52,7 @@ typedef struct {
     const CodegenOpts *opt;
     DiagList *diags;
     StrBuf forwards, types, protos, helpers, body;
-    Glue *glue;
+    Glue *glue, *ops;
     Drop *drops, *loop_mark, *return_mark;
     Drop *stop_mark; Text stop_label;  /* the operation of task::timeout around this, if any */
     struct Queued *queued;             /* task bodies to be written */
@@ -1229,10 +1229,10 @@ static const Builtin builtins[]={
     {"process::pipe_kill","clack_proc_pipe_kill","()",DIRECT},
     RT(term,raw_enter,"bool"),RT(term,raw_exit,"()"),RT(term,cols,"i64"),RT(term,rows,"i64"),RT(term,read_key,"String"),
     {"task::spawn","clack_task_spawn","_",TASK},{"task::spawn_blocking","clack_task_spawn","_",TASK},
-    {"task::join","clack_task_join","_",TASK},{"task::__await","clack_task_join","_",TASK},{"task::__output","clack_task_join","_",TASK},
+    {"task::join","clack_task_join","_",TASK},{"task::__await","clack_task_join","_",TASK},{"task::__output","clack_task_output","_",TASK},{"task::__part","clack_task_output","_",TASK},
     {"task::abort","clack_task_abort","()",TASK},{"task::is_finished","clack_task_is_finished","bool",TASK},
     {"task::timeout","clack_task_deadline_push","_",TASK},
-    {"task::deadline_push","clack_task_deadline_push","i64",DIRECT},{"task::deadline_pop","clack_task_deadline_pop","bool",DIRECT},
+    {"task::__deadline_push","clack_task_deadline_push","()",DIRECT},{"task::__deadline_pop","clack_task_deadline_pop","bool",DIRECT},
     {"task::__select_begin","clack_task_select_begin","()",DIRECT},{"task::__select_wait","clack_task_select_wait","i64",DIRECT},
     RT(http,send,"ClackHttpResponse"),
     RT(http,request,"ClackHttpResponse"),RT(http,get,"ClackHttpResponse"),RT(http,post_json,"ClackHttpResponse"),
@@ -1330,7 +1330,7 @@ static const struct { Text of,take; } library_takes[]={
         "pipe_kill:1"},
     {"term::","raw_enter:0 raw_exit:0 cols:0 rows:0 read_key:1"},
     {"http::","send:5 request:5 get:1 post_json:3 sse_open:5 sse_status:1 sse_error:1 sse_close:1 sse_next:1"},
-    {"task::","spawn:1 spawn_blocking:1 join:1 abort:1 is_finished:1 timeout:2 deadline_push:1 deadline_pop:1 __await:1 __output:1 __select_begin:0 __select_wait:0"},
+    {"task::","spawn:1 spawn_blocking:1 join:1 abort:1 is_finished:1 timeout:2 __deadline_push:1 __deadline_pop:0 __await:1 __output:1 __part:1 __select_begin:1 __select_wait:0"},
     {"net::","tcp_connect:3 tcp_listen:2 tcp_accept:1 unix_connect:1 unix_listen:1 read:2 write:2 close:1"},
     {"thread::","spawn:2 join:1 available_parallelism:0 set_affinity:1"},
     {"sync::","mutex_new:0 mutex_lock:1 mutex_unlock:1 mutex_drop:1 channel_new:0 channel_send:2 channel_recv:1 channel_try_recv:1 "
@@ -3550,24 +3550,44 @@ static Value expr_here(CG *g,Expr *e,Text want) {
 }
 /* ---- std::task and .await ---- */
 typedef struct Queued { struct Queued *next; Item *task; Text owner; } Queued;
-/* The result of waiting for a task: all of it, or only the value where it cannot have failed (join!, select!). */
-static Value waited(CG *g,Value h,bool value_only) {
+/* What the runtime has to know of the values of a type it keeps; NULL for `()`. */
+static Text ops_of(CG *g,Text t) {
+    if (!t || empty(t)) return "NULL";
+    for (Glue *p=g->ops;p;p=p->next) if (eq(p->type,t)) return fmt(g,"&%s",p->name);
+    Glue *p=arena_alloc(&g->mem,sizeof *p);
+    Text name=fmt(g,"cl_ops_%s",mangled(g,t));
+    for (Glue *o=g->ops;o;o=o->next) if (eq(o->name,name)) name=fmt(g,"%s_%d",name,++g->serial);
+    *p=(Glue){t,name,false,g->ops}; g->ops=p;
+    Text ct=ctype(g,t);
+    StrBuf body={0},*prev=g->out; int indent=g->indent; g->out=&body; g->indent=0;
+    bool ending=g->ending; g->ending=false;
+    if (managed(g,t)) {
+        line(g,"static void %s_drop(void *value) {",p->name); g->indent++;
+        drop(g,val(t,fmt(g,"(*(%s *)value)",ct)));
+        g->indent--; line(g,"}");
+        line(g,"static void %s_clone(void *to, const void *from) { *(%s *)to = %s; }",p->name,ct,duplicate(g,t,fmt(g,"(*(const %s *)from)",ct)));
+        line(g,"static const ClackOps %s = {sizeof(%s), %s_drop, NULL, %s_clone};",p->name,ct,p->name,p->name);
+    } else line(g,"static const ClackOps %s = {sizeof(%s), NULL, NULL, NULL};",p->name,ct);
+    sb_push_len(&g->helpers,body.data,body.len); sb_free(&body);
+    g->out=prev; g->indent=indent; g->ending=ending;
+    return fmt(g,"&%s",p->name);
+}
+typedef enum { ALL, PART, VALUE } Wait;
+/* The result of waiting for a task: all of it, or only the value (join!, select!), where a panic goes on in the caller after the last. */
+static Value waited(CG *g,Value h,Wait how) {
     Text t=arg(g,h.type,0);
     bool nothing=!t || empty(t);
-    if (value_only) {
+    if (how!=ALL) {
         Value v=nothing?unit():tmp(g,t,NULL);
-        line(g,"if (clack_task_join(%s, %s%s, %s%s%s) == 3) clack_task_stop(%s);",h.code,nothing?"":"&",nothing?"NULL":v.code,
-             nothing?"0":"sizeof ",nothing?"":v.code,"",h.code);
+        line(g,"clack_task_output(%s, %s%s, %s%s, %s);",h.code,nothing?"":"&",nothing?"NULL":v.code,nothing?"0":"sizeof ",nothing?"":v.code,how==VALUE?"true":"false");
         return v;
     }
     Value r=tmp(g,fmt(g,"Result<%s,String>",nothing?"()":t),NULL);
-    line(g,"switch (clack_task_join(%s, %s%s%s, %s%s%s)) {",h.code,nothing?"NULL":"&",nothing?"":r.code,nothing?"":".ok",
+    Text why=fresh(g);
+    line(g,"int %s = clack_task_join(%s, %s%s%s, %s%s%s);",why,h.code,nothing?"NULL":"&",nothing?"":r.code,nothing?"":".ok",
          nothing?"0":"sizeof ",nothing?"":r.code,nothing?"":".ok");
-    line(g,"case 0: %s.is_ok = true; break;",r.code);
-    line(g,"case 1: %s.err = clack_str_from_cstr(\"task was cancelled\"); break;",r.code);
-    line(g,"case 2: %s.err = clack_str_from_cstr(\"task result was already taken\"); break;",r.code);
-    line(g,"default: %s.err = clack_str_from_cstr(\"stopped while waiting for a task\"); break;",r.code);
-    line(g,"}");
+    line(g,"%s.is_ok = %s == 0;",r.code,why);
+    line(g,"if (%s) %s.err = clack_task_error(%s, %s);",why,r.code,h.code,why);
     return r;
 }
 /* What a task body returns, where no one has written it down: it is written into buffers that are thrown away. */
@@ -3580,7 +3600,7 @@ static Text body_type(CG *g,Item *task) {
     return t.probed;
 }
 /* A spawn: what the body uses goes into a block of memory, and the thread calls the body with it. */
-static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected,bool blocking) {
+static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
     Item *task=closure->task;
     Value *given=arena_alloc(&g->mem,sizeof(*given)*(size_t)(task->param_count+1));
     for (int i=0;i<task->param_count && i<closure->arg_count;i++) {
@@ -3617,20 +3637,13 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected,bool blocking)
     if (!*at) { *at=arena_alloc(&g->mem,sizeof(**at)); **at=(Queued){NULL,task,g->owner}; }
     Text *types=arena_alloc(&g->mem,sizeof(*types)*(size_t)(task->param_count+1));
     for (int i=0;i<task->param_count;i++) types[i]=ctype(g,given[i].type);
-    Text result_type=nothing?NULL:ctype(g,ret);
+    Text ops=ops_of(g,ret);
     StrBuf body={0},*prev=g->out; int indent=g->indent; g->out=&body; g->indent=0;
     if (task->param_count) {
         line(g,"#ifndef cl_env_%s",sym); line(g,"#define cl_env_%s cl_env_%s",sym,sym);
         line(g,"typedef struct {");
         for (int i=0;i<task->param_count;i++) line(g,"    %s a%d;",types[i],i);
         line(g,"} cl_env_%s;",sym); line(g,"#endif");
-    }
-    bool owned=!nothing && managed(g,ret);
-    if (owned) {
-        line(g,"#ifndef cl_free_%s",sym); line(g,"#define cl_free_%s cl_free_%s",sym,sym);
-        line(g,"static void cl_free_%s(void *result) {",sym); g->indent++;
-        drop(g,val(ret,fmt(g,"(*(%s *)result)",result_type)));
-        g->indent--; line(g,"}"); line(g,"#endif");
     }
     sb_push_len(&g->helpers,body.data,body.len); sb_free(&body);
     g->out=prev; g->indent=indent;
@@ -3641,8 +3654,7 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected,bool blocking)
         line(g,"cl_env_%s *%s = clack_alloc(sizeof *%s);",sym,env,env);
         for (int i=0;i<task->param_count;i++) line(g,"%s->a%d = %s;",env,i,given[i].code);
     }
-    return tmp(g,fmt(g,"JoinHandle<%s>",nothing?"()":ret),fmt(g,"clack_task_spawn(cl_run_%s, %s, %s, %s%s%s, %s)",sym,
-               owned?fmt(g,"cl_free_%s",sym):"NULL",env,nothing?"0":"sizeof(",nothing?"":result_type,nothing?"":")",blocking?"true":"false"));
+    return tmp(g,fmt(g,"JoinHandle<%s>",nothing?"()":ret),fmt(g,"clack_task_spawn(cl_run_%s, %s, %s)",sym,ops,env));
 }
 /* The function a thread starts in: it calls the body and keeps what it returns. */
 static void task_start(CG *g,Item *task,Text owner) {
@@ -3653,6 +3665,9 @@ static void task_start(CG *g,Item *task,Text owner) {
     line(g,"(void)env; (void)result;");
     if (task->param_count) line(g,"cl_env_%s *e = env;",sym);
     for (int i=0;i<task->param_count;i++) args=join_arg(g,args,fmt(g,"e->a%d",i));
+    line(g,"if (!result) {"); g->indent++;  /* it was stopped before it began */
+    for (int i=0;i<task->param_count;i++) drop(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)));
+    line(g,"return;"); g->indent--; line(g,"}");
     if (nothing) line(g,"%s(%s);",sym,args);
     else line(g,"*(%s *)result = %s(%s);",ctype(g,ret),sym,args);
     for (int i=0;i<task->param_count;i++) if (only_reads(g,task,i)) drop(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)));
@@ -3664,7 +3679,7 @@ static Value task_library(CG *g,Expr *e,const Builtin *b,Text expected) {
     Expr *a=e->args[0];
     if (eq(n,"spawn") || eq(n,"spawn_blocking")) {
         if (a->kind!=EXPR_CLOSURE || !a->task) { error(g,e->span,"task::spawn expects a call, an `async` block or a closure without parameters"); return unit(); }
-        return spawn_task(g,e,a,expected,eq(n,"spawn_blocking"));
+        return spawn_task(g,e,a,expected);
     }
     if (eq(n,"timeout")) { error(g,e->span,"task::timeout expects (milliseconds, operation)"); return unit(); }
     Value on=expr(g,a,eq(n,"__await")?expected:NULL),h=deref(g,on);
@@ -3675,7 +3690,7 @@ static Value task_library(CG *g,Expr *e,const Builtin *b,Text expected) {
     }
     if (eq(n,"abort")) { line(g,"clack_task_abort(%s);",h.code); return unit(); }
     if (eq(n,"is_finished")) return local(g,"bool",fmt(g,"clack_task_is_finished(%s)",h.code));
-    return waited(g,h,eq(n,"__output"));
+    return waited(g,h,eq(n,"__output")?VALUE:eq(n,"__part")?PART:ALL);
 }
 /* Where a task that is stopped, or an operation whose time is up, goes: it releases what it holds and leaves. Nothing
  * after an `.await` runs then, as when a future is dropped. */
@@ -3713,7 +3728,7 @@ static Value expr(CG *g,Expr *e,Text want) {
     if (!e || (!e->awaited && !e->stop_scope)) return expr_here(g,e,want);
     if (e->stop_scope) return scoped(g,e,want);
     Value v=expr_here(g,e,want);
-    if (generic(v.type,"JoinHandle")) v=waited(g,v,false);
+    if (generic(v.type,"JoinHandle")) v=waited(g,v,ALL);
     else if (!v.type || empty(v.type)) { discard(g,v); v=unit(); }
     else if (!managed(g,v.type)) v=local(g,v.type,v.code);
     stop_point(g);
@@ -3847,7 +3862,7 @@ static void into_callers(CG *g,Item *fn,size_t start) {
 static void emit_fn(CG *g,Item *fn,Text owner) {
     StrBuf *parts[]={&g->forwards,&g->types,&g->protos,&g->helpers,&g->body};
     size_t was[5]; for (int i=0;i<5;i++) was[i]=parts[i]->len;
-    DiagList *diags=g->diags; Def *defs=g->defs; Glue *glue=g->glue;
+    DiagList *diags=g->diags; Def *defs=g->defs; Glue *glue=g->glue,*ops=g->ops;
     int serial=g->serial=0; bool failed=g->failed;
     g->open=NULL;
     for (;;) {
@@ -3864,7 +3879,7 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
         if (!g->learnt) for (Open *o=g->open;o;o=o->next) if (!o->type) o->type=o->otherwise;
         diag_free(&said);
         for (int i=0;i<5;i++) if ((parts[i]->len=was[i]),parts[i]->data) parts[i]->data[was[i]]=0;
-        g->defs=defs; g->glue=glue; g->serial=serial;
+        g->defs=defs; g->glue=glue; g->ops=ops; g->serial=serial;
         for (Def *d=defs;d;d=d->next) if (d->at>was[1]) d->complete=false;
     }
     g->diags=diags; g->failed|=failed;
