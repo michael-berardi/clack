@@ -682,15 +682,23 @@ static void op_nap(int64_t ms) {
     pthread_cond_destroy(&cond);
     pthread_mutex_destroy(&mutex);
 }
-/* A task that panics leaves its functions where they are: what they had in memory stays, and nothing of it is used again. Its locks and
- * its ends of channels are released in task_main. Every panic is raised without a lock of the runtime held. */
+/* A task that panics leaves its functions where they are. What they had with a `drop` is released first, while they are still there; other
+ * memory of theirs stays, and nothing of it is used again. Its locks and its ends of channels are released in task_main. Every panic is
+ * raised without a lock of the runtime held. A panic in one of those drops ends them. */
 static void op_panicked(const char *message) {
     Self *s = self_get();
     if (!s || !s->running) return;
     size_t n = strlen(message) + 1;
+    free(s->task->panic);
     s->task->panic = clack_alloc(n);
     memcpy(s->task->panic, message, n);
-    longjmp(s->out, 1);
+    if (!clack_half_done) {
+        clack_half_done = 1;
+        for (ClackKept *k; (k = clack_kept);) { void *at = k->at; clack_let_go(NULL, k); k->end(at); }
+    }
+    clack_kept = NULL;
+    clack_half_done = 0;
+    _longjmp(s->out, 1);  /* the partner of `_setjmp`: `longjmp` would put back a signal mask that was not kept */
 }
 static const ClackStopOps stop_ops = {op_stoppable, op_stopped, op_giving_up, op_wake_fd, op_left_ms, op_claim, op_turn, op_nap,
                                       op_watch, op_unwatch, op_cond_wait, op_panicked, op_holds};
