@@ -3494,7 +3494,8 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         } else if (z>=0 && x>=0 && (in->op==MIR_UNOP || in->op==MIR_INDEX) && text_refs(bc->l->s,f->locals[z].type_name,true)) {
             Expr *e=in->expr_ref;
             bool read=in->op==MIR_INDEX || (e && e->kind==EXPR_FIELD) || dereference(e);
-            if (!read) value.loans=inexact(bc,p[x].loans);
+            if (e && e->kind==EXPR_UNARY && (e->op==TOK_MINUS || e->op==TOK_BANG)) value.loans=0;  /* a number of its own; `-x` of a type of the program is a call */
+            else if (!read) value.loans=inexact(bc,p[x].loans);
             else if (f->locals[x].refs<0) value.loans=0;
             else {
                 value.loans=is_ref(bc->l,x) || (f->locals[x].window && copies_ref(bc->l,e))?read_out(bc,p[x].loans):p[x].loans;
