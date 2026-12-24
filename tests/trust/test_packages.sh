@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory() as tmp:
     package('low', '1.0.0', 'pub fn n() -> i64 { 100 }\n')
     package('low', '1.2.0', 'pub struct Error { pub code: i64 }\nimpl Error { pub fn twice(&self) -> i64 { self.code * 2 } fn own(&self) -> i64 { 0 } }\n'
             'pub enum Kind { Big, Small(i64) }\npub const LIMIT: i64 = 9;\nstruct Secret { x: i64 }\n'
-            'pub fn n() -> i64 { 120 }\npub fn error(c: i64) -> Error { Error { code: c } }\npub fn small(n: i64) -> Kind { Kind::Small(n) }\nfn hidden() -> i64 { 1 }\n'
+            'pub fn n() -> i64 { 120 }\npub fn error(c: i64) -> Error { Error { code: c } }\npub fn small(n: i64) -> Kind { Kind::Small(n) }\nfn hidden() -> i64 { 1 }\npub fn away() -> i64 { std::thread::spawn(hidden).join().unwrap() }\n'
             '#[test]\nfn never_run_from_outside() { assert!(false); }\n')
     package('low', '2.0.0', 'pub fn n() -> i64 { 200 }\n')
     package('low', '2.1.0-rc.1', 'pub fn n() -> i64 { 210 }\n')
@@ -57,6 +57,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert lock(app) == {'mid 0.3.1', 'low 1.2.0', 'low 2.0.0'}
     assert '`-- low 1.2.0' in run('tree', cwd=app)
     assert '1 122 120 200' in run('run', '--release', app)
+    # A package can give a function of its own to a thread, though it is private; that is asked where its name is written.
+    assert run('run', project('away', 'fn main() { println!("{}", low::away()); }\n', 'low = "1.2"\n')).endswith('1\n')
 
     # Nothing of a package that is not `pub`, and no type of it without its name.
     def refused(body, code, needs='low = "1.2"\n'):
@@ -65,6 +67,7 @@ with tempfile.TemporaryDirectory() as tmp:
     refused('fn main() { println!("{}", low::hidden()); }\n', 'CL3011')
     refused('fn main() { println!("{}", low::error(1).own()); }\n', 'CL3011')
     refused('fn f(s: &low::Secret) -> i64 { 1 }\nfn main() { }\n', 'CL3011')
+    refused('fn main() { println!("{}", std::thread::spawn(low::hidden).join().unwrap()); }\n', 'CL3011')
     refused('fn main() { println!("{}", hidden()); }\n', 'CL3')
     refused('fn main() { println!("{}", mid::n()); }\n', 'CL3', 'low = "1.2"\n')
 
