@@ -203,7 +203,7 @@ fn hkdf_sha256_rfc_5869() {
     assert!(hkdf_sha256_expand(&text("short"), &text(""), 16).is_err());
 }
 
-// Values made with ring 0.17.14 and base64 0.22.1.
+// Base64 values made with base64 0.22.1. The HKDF code matched ring 0.17.14; these labels were computed with Python.
 #[test]
 fn same_values_as_the_rust_crates() {
     let data = counting(0, 1000);

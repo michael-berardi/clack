@@ -1,6 +1,6 @@
 # codec
 
-Lives in library/encoding; the package is `codec` because the standard library owns the name `encoding`.
+The package is `codec` because the standard library owns the name `encoding`.
 
 URL-safe base64 and UUIDs. Standard base64 and hex are already `std::encoding::base64` and `std::encoding::hex`.
 
