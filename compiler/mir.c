@@ -1480,7 +1480,7 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
     e->refs=false;
     for (int i=0;i<e->exit_count;i++) { const char *t=ty(e->exits[i]); e->refs|=*t=='&' && strncmp(t,"&mut ",5) && !eq(t,"&str"); }
     if (dst>=0 && want && want->kind==TY_REF && complete(want)) typed(l,dst,want);
-    Loop loop={head,exit,save,l->loop,e,dst,want,owed}; l->loop=&loop;
+    Loop loop={head,exit,l->scope,l->loop,e,dst,want,owed}; l->loop=&loop;  /* what it goes over is still there after a `continue` */
     jump(l,head); l->b=head;
     emit(l,MIR_NOP,-1,held,-1,e)->str_val="loop_head";
     if (e->invariant_expr) emit(l,MIR_INVARIANT,-1,-1,-1,e->invariant_expr);
