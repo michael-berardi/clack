@@ -49,7 +49,9 @@ clack test
 clack verify --strict
 ```
 
-The last command prints `contract-verified: 4 proved, 0 runtime checked, 0 unproved`.
+`clack test -- take` runs only the tests with `take` in their path. After `--` the arguments are those of Rust's test programs: `--exact`, `--skip`, `--ignored`, `--list`, `--nocapture`.
+
+`clack verify` prints `contract-verified: 4 proved, 0 runtime checked, 0 unproved`.
 
 **4. Break it.** Change `take(10, 3)` in `main` to `take(10, 30)`. Now `clack verify --strict` refuses the program with `CL5010` and points at the call. `clack run` still builds it, and stops with `requires failed` before the subtraction.
 

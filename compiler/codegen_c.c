@@ -15,6 +15,7 @@ typedef const char *Text;
  * for as long as this name is known: it is read in place, and copied only for a new owner. */
 /* `seen`: it belongs to somebody else and is looked at where it is. 2: a name that points into what is behind a `&`; what is made
  * of it is a copy, never another name for the same. */
+typedef struct OwnName { Text name; bool changes; } OwnName;
 typedef struct { Text type, code; bool movable, given, fixed; unsigned char seen; bool param, views, passing, looked, boxed; } Value;  /* `looked`: a `&`, never a `&mut`; `views`: every text in it is a part of another (views.h); `passing`: the address of a list made for one call, which nothing may keep; `boxed`: a part of what is in a Box that is held here */
 typedef struct Drop {
     Value value;
@@ -93,6 +94,7 @@ typedef struct {
     bool lent;  /* the pattern at hand is matched against something lent with `&mut`: its names are references into that */
     bool whole; /* the postconditions still read the parameters: nothing is moved out of a variable */
     bool dead;  /* after a `return` or `break`: nothing from here to the end of this C block is reached */
+    struct OwnName *owned; size_t owned_cap;  /* the names of all methods of the program's types */
     bool own_glue;  /* some type has a `drop` or a `clone` of its own */
     bool tasks;     /* a panic may end a task and not the program */
     int keeps;      /* how many ClackKept this function has */
@@ -1286,15 +1288,28 @@ static Value eval(CG *g,Expr *e,Text t) {
     if (g->lends!=before && !empty(x.type) && !points(g,x.type)) for (struct Lend *l=g->lends;l && l!=before;l=l->next) if (!l->holder) l->root=NULL;
     return x;
 }
+static OwnName *own_name(CG *g,Text name) {
+    size_t h=5381; for (Text c=name;*c;c++) h=h*33^(unsigned char)*c;
+    for (h&=g->owned_cap-1;g->owned[h].name && strcmp(g->owned[h].name,name);h=(h+1)&(g->owned_cap-1)) {}
+    return &g->owned[h];
+}
 /* Whether a type of the program has a method with this name (`changing`: one that can change or take what it is called on). */
 static bool own_method(CG *g,Text name,bool changing) {
+    if (!g->owned || !name) return false;
+    const OwnName *of=own_name(g,name); return changing?of->changes:of->name!=NULL;
+}
+/* .. all of them, once: this is asked of nearly every call there is. `a__get` has the name `get`, too. */
+static void find_own_methods(CG *g) {
+    size_t n=0; g->owned=NULL;
+    for (int i=0;i<g->p->impl_count;i++) for (int j=0;j<g->p->all_impls[i]->method_count;j++) { n++; for (Text at=last(g->p->all_impls[i]->methods[j]->name);*at;at++) n+=at[0]=='_' && at[1]=='_'; }
+    if (!n) return;
+    for (g->owned_cap=16;g->owned_cap<n*2;g->owned_cap*=2) {}
+    g->owned=arena_alloc(&g->mem,sizeof(*g->owned)*g->owned_cap); memset(g->owned,0,sizeof(*g->owned)*g->owned_cap);
     for (int i=0;i<g->p->impl_count;i++) for (int j=0;j<g->p->all_impls[i]->method_count;j++) {
-        Item *m=g->p->all_impls[i]->methods[j]; Text n=last(m->name),at=n;
-        size_t have=strlen(n),want=strlen(name);
-        if (have>=want) at=n+have-want;
-        if (eq(at,name) && (at==n || (at-n>2 && at[-1]=='_' && at[-2]=='_')) && (!changing || !m->param_count || !m->params[0].is_self || !m->params[0].self_ref || m->params[0].self_mut)) return true;
+        const Item *m=g->p->all_impls[i]->methods[j]; bool changes=!m->param_count || !m->params[0].is_self || !m->params[0].self_ref || m->params[0].self_mut;
+        Text all=last(m->name);
+        for (Text at=all;at==all || *at;at++) if (at==all || (at-all>2 && at[-1]=='_' && at[-2]=='_')) { OwnName *of=own_name(g,at); of->name=at; of->changes|=changes; }
     }
-    return false;
 }
 /* A method of the library that only looks at what it is called on. */
 static bool looks_only(CG *g,Expr *call) {
@@ -1512,6 +1527,18 @@ static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
         Value test=binary(g,e,TOK_EQEQ,lhs,rhs,false);
         line(g,"%s = %s;",same.code,test.code);
         g->indent--; line(g,"}");
+        return val("bool",fmt(g,"%s%s",op==TOK_NEQ?"!":"",same.code));
+    }
+    if (cmp && generic(t,"Map")) {  /* the same keys, whatever their order, each with the same value */
+        Text et=elem(g,t),ct=storage(g,et),i=fresh(g),l=fresh(g),r=fresh(g),v=fresh(g);
+        line(g,"ClackMap *%s = &(ClackMap[]){%s}[0], *%s = &(ClackMap[]){%s}[0];",l,x,r,y);
+        Value same=tmp(g,"bool",fmt(g,"%s->len == %s->len",l,r));
+        line(g,"for (size_t %s = 0; %s && %s < %s->used; ++%s) if (%s->entries[%s].key.data) {",i,same.code,i,l,i,l,i); g->indent++;
+        line(g,"%s *%s = clack_map_get_raw(%s, %s->entries[%s].key); %s = %s != NULL;",ct,v,r,l,i,same.code,v);
+        line(g,"if (%s) {",same.code); g->indent++;
+        Value one=binary(g,e,TOK_EQEQ,val(et,fmt(g,"(*(%s *)%s->entries[%s].val)",ct,l,i)),val(et,fmt(g,"(*%s)",v)),false);
+        line(g,"%s = %s;",same.code,one.code);
+        g->indent--; line(g,"}"); g->indent--; line(g,"}");
         return val("bool",fmt(g,"%s%s",op==TOK_NEQ?"!":"",same.code));
     }
     if (cmp && user_type(g,t)) {
@@ -2112,10 +2139,18 @@ static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
     }
     return v;
 }
+/* A `&str`, or a `&String`. It is the caller's, whatever the function does: what it gives back may be a part of it, which would end with
+ * a copy made for the call. A `mut s: &str` is a view of its own of that text. */
+static bool given_text(const Param *p) {
+    const TypeExpr *t=p->type; if (!t || t->kind!=TY_REF || t->is_mut || !t->inner) return false;
+    return t->inner->kind==TY_NAMED && (eq(t->inner->name,"str") || eq(t->inner->name,"String"));
+}
 /* Whether a parameter that is given by value is only looked at in the function, so the caller can keep it: it is not copied for the
  * call, and the function does not release it. */
 static bool reads_param(Item *fn,const MirFunc *f,int i) {
-    if (!f || i>=f->local_count || !f->locals[i].is_param || fn->params[i].is_mut) return false;
+    if (!f || i>=f->local_count || !f->locals[i].is_param) return false;
+    if (!fn->is_extern_c && given_text(&fn->params[i])) return true;
+    if (fn->params[i].is_mut) return false;
     for (int b=0;b<f->block_count;b++) {
         const MirBlock *k=&f->blocks[b];
         if (k->term==TERM_RETURN && k->ret_local==i) return false;
@@ -3996,6 +4031,13 @@ static bool lends_places(const Expr *e) {
     return on && (on->kind==EXPR_IDENT || on->kind==EXPR_FIELD || on->kind==EXPR_INDEX || (on->kind==EXPR_UNARY && on->op==TOK_STAR));
 }
 /* Whether the end of this block is not reached: `.. panic!()`. */
+/* A pointer to a text that was made here, after `first`: the text itself, as it ends before who gets the pointer does. It is moved and not
+ * copied: it may be a part of something, and what is cut from it as well. */
+static Value made_text(CG *g,Value x,Drop *first) {
+    if (eq(x.type,"&String") && x.code && !strncmp(x.code,"&(",2)) for (Drop *d=g->drops;d && d!=first;d=d->next)
+        if (d->tmp && eq(d->value.type,"String") && eq(x.code,fmt(g,"&(%s)",d->value.code))) { x=d->value; x.movable=true; break; }
+    return x;
+}
 static bool goes_nowhere(const Expr *e) {
     if (e && (e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE)) { if (e->tail_expr) return goes_nowhere(e->tail_expr); const Stmt *st=e->stmt_count?e->stmts[e->stmt_count-1]:NULL; return st && st->kind!=STMT_LET && goes_nowhere(st->expr); }
     return e && eq(e->resolved_type,"!");
@@ -4126,8 +4168,7 @@ static Value block(CG *g,Expr *e,Text expected) {
             if (!t && !g->fn->generic_count && clack_gives_ref(st->let_init)) t="&_";
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && (st->let_pat->text==TEXT_VIEW || ((st->let_mut || st->let_pat->is_mut) && !g->fn->generic_count)) && as_itself(t) && said_text(st->let_init)) t="String";  /* a name that is given others later: what those are in may end before it */
             Value rhs=st->let_init?eval(g,st->let_init,t):tmp(g,prefer(t,"i64"),NULL);
-            if (st->let_init && eq(rhs.type,"&String") && rhs.code && !strncmp(rhs.code,"&(",2)) for (Drop *d=g->drops;d && d!=first;d=d->next)  /* the name has the text, which would end with the block a pointer to it can leave */
-                if (d->tmp && eq(d->value.type,"String") && eq(rhs.code,fmt(g,"&(%s)",d->value.code))) { rhs=d->value; break; }
+            if (st->let_init) rhs=made_text(g,rhs,first);
             alone=st->let_init && lasts_on(g,st->let_init,rhs,first) && !has_refs(g,behind_type(g,rhs.type),0);
             if (st->let_type && st->let_init && known(t) && !empty(t) && empty(rhs.type)) rhs=tmp(g,t,NULL);  /* `let x: T = panic!(..)` does not get here */
             if (!st->let_type && st->let_init && (st->let_mut || (st->let_pat && st->let_pat->is_mut))) rhs=adapt(g,rhs,as_kept(g,st->let_init,rhs.type),st->let_init);
@@ -5238,10 +5279,11 @@ static Value expr_here(CG *g,Expr *e,Text want) {
         if (to && e->kind==EXPR_BREAK && sub) {
             Value x=eval(g,sub,to->want);
             if (sub->kind==EXPR_IDENT) x=given_up(g,x);
+            if (!to->want || eq(to->want,"&_") || string(to->want)) x=made_text(g,x,to->mark);
             if (!empty(x.type)) {
-                if (to->of->refs && !to->want && *x.type!='&') { to->of->gives=fmt(g,"&%s",x.type); g->learnt=true; }  /* another one is a reference: all are, and the function is written again */
+                if (to->of->refs && !to->want && *x.type!='&' && !string(x.type)) { to->of->gives=fmt(g,"&%s",x.type); g->learnt=true; }  /* another one is a reference: all are, and the function is written again */
                 if (!to->result.type) { to->want=to->want?to->want:x.type; to->result=val(to->want,fresh(g)); }
-                else if (*to->result.type=='&' && *x.type!='&' && to->of->refs && !to->of->gives) { to->of->gives=to->result.type; g->learnt=true; }
+                else if (*to->result.type=='&' && *x.type!='&' && to->of->refs && !to->of->gives) { to->of->gives=string(x.type) && eq(to->result.type,"&String")?"String":to->result.type; g->learnt=true; }  /* a text that is made in there ends with it: it goes out itself */
                 else if (*x.type!='&' && *to->result.type=='&') error(g,e->span,fmt(g,"type mismatch: expected %s, found %s",to->result.type,x.type));
                 else x=adapt(g,x,to->result.type,sub);  /* a `break` inside sub told the type only now */
                 line(g,"%s = %s;",to->result.code,transfer(g,x).code);
@@ -5660,6 +5702,10 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     size_t top=g->out->len;
     if (!fn->is_extern_c) for (int n=fn->param_count;n-->0;) {  /* the last one is dropped first */
         Binding *p=g->params; for (int i=0;p && i<n;i++) p=p->next;
+        Param *of=&fn->params[fn->param_count-1-n];
+        if (p && of->is_mut && !of->lent && given_text(of) && string(p->val.type) && only_reads(g,fn,fn->param_count-1-n)) {
+            line(g,"%s = clack_str_part(%s, 0, %s.len);",p->val.code,p->val.code,p->val.code); p->val.seen=false; p->val.param=false;
+        }
         if (p && !p->val.seen && !starts(p->val.code,"(*")) track(g,p->val);
     }
     if (fn->is_extern_c) own_params(g,fn);
@@ -5821,22 +5867,31 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
 /* ---- A long program in parts ----
  * Each part has all types, all declarations and its share of the functions, and besides a copy of every small function that these
  * call, for the C compiler to put into its callers. Where the parts begin only depends on the program. */
-typedef struct Piece { size_t from,len,weight; int own; bool exported; int *calls; int call_count,call_cap,wanted; } Piece;
+typedef struct Piece { size_t from,len,weight; int own; bool exported,alone; int *calls; int call_count,call_cap,wanted; } Piece;
 enum { UNIT=220000, SMALL=1600, MOST_UNITS=24 };
 static size_t weight_of(Text s,size_t n) {  /* without the lines that only say where the source is */
     size_t w=0;
     for (size_t i=0;i<n;) { size_t k=0; while (i+k<n && s[i+k]!='\n') k++; if (s[i]!='#') w+=k; i+=k+1; }
     return w;
 }
+/* A variable in there that stays: the cell of a `static`. There is one of it, so there is no second copy of the function. */
+static bool holds_static(Text s,size_t n) {
+    for (size_t i=0;i+7<n;i++) {
+        if (s[i]=='"') { for (i++;i<n && s[i]!='"';i++) if (s[i]=='\\') i++; continue; }
+        if (s[i]=='s' && !strncmp(s+i,"static ",7) && (!i || !(isalnum((unsigned char)s[i-1]) || s[i-1]=='_')) && strncmp(s+i+7,"const ",6)) return true;
+    }
+    return false;
+}
 static void want_small(Piece *v,int i,int unit) {
     for (int k=0;k<v[i].call_count;k++) {
         Piece *c=&v[v[i].calls[k]];
-        if (c->own==unit || c->wanted==unit+1 || c->exported || c->weight>SMALL) continue;
+        if (c->own==unit || c->wanted==unit+1 || c->exported || c->alone || c->weight>SMALL) continue;
         c->wanted=unit+1; want_small(v,v[i].calls[k],unit);
     }
 }
 static void divide(CG *g,Piece *v,Text *names,int n,Text head,Text tail,size_t tail_len) {
     size_t all=0; for (int i=0;i<n;i++) all+=v[i].weight=weight_of(g->body.data+v[i].from,v[i].len);
+    for (int i=0;i<n;i++) v[i].alone=v[i].weight<=SMALL && holds_static(g->body.data+v[i].from,v[i].len);
     int units=(int)(all/UNIT)+1; if (units>MOST_UNITS) units=MOST_UNITS;
     if (units<2) return;
     size_t cap=64; while (cap<4*(size_t)n) cap*=2;
@@ -5875,9 +5930,9 @@ static void divide(CG *g,Piece *v,Text *names,int n,Text head,Text tail,size_t t
         StrBuf *b=&out->v[u];
         sb_push_str(b,"#define CLACK_OWN CLACK_PART\n"); sb_push_str(b,head);
         for (int i=0;i<n;i++) if (v[i].own==u) want_small(v,i,u);
-        sb_push_str(b,"\n#undef CLACK_OWN\n#define CLACK_OWN CLACK_COPY\n");
+        sb_push_str(b,"\n#undef CLACK_OWN\n#define CLACK_OWN CLACK_COPY\n#pragma push_macro(\"CLACK_SMALL\")\n#undef CLACK_SMALL\n#define CLACK_SMALL __attribute__((always_inline))\n");
         for (int i=0;i<n;i++) if (v[i].wanted==u+1) sb_push_len(b,g->body.data+v[i].from,v[i].len);
-        sb_push_str(b,"\n#undef CLACK_OWN\n#define CLACK_OWN CLACK_PART\n");
+        sb_push_str(b,"\n#pragma pop_macro(\"CLACK_SMALL\")\n#undef CLACK_OWN\n#define CLACK_OWN CLACK_PART\n");
         for (int i=0;i<n;i++) if (v[i].own==u) sb_push_len(b,g->body.data+v[i].from,v[i].len);
         if (!u) sb_push_len(b,tail,tail_len);
     }
@@ -5920,7 +5975,7 @@ static void test_runner(CG *g) {
     line(g,"static const char *const names[] = {"); g->indent++;
     for (int i=0;i<g->p->fn_count;i++) {
         Item *fn=g->p->all_fns[i];
-        if (!fn->package && (fn->is_test || attr(fn,"test"))) line(g,"%s,",quote(g,shown_name(g,fn)));
+        if (!fn->package && (fn->is_test || attr(fn,"test"))) line(g,"%s,",quote(g,fn->module?fmt(g,"%s::%s",fn->module,fn->source_name?fn->source_name:fn->name):fn->source_name?fn->source_name:fn->name));
     }
     line(g,"NULL"); g->indent--; line(g,"};");
     /* `#[ignore]` is not run; `#[should_panic]` passes when the test ends with a panic, with the `expected` text in it if one is given. */
@@ -5939,13 +5994,18 @@ static void test_runner(CG *g) {
     sb_push_str(g->out,
         "    const char *mode = getenv(\"CLACK_TEST_JSON\");\n"
         "    bool json = mode && !strcmp(mode, \"1\");\n"
-        "    for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], \"--json\")) json = true;\n"
-        "    int passed = 0, failed = 0, ignored = 0;\n"
+        "    ClackTestArgs asked = clack_test_args(argc, argv);\n"
+        "    if (asked.bad) return 2;\n"
+        "    json |= asked.json;\n"
+        "    int passed = 0, failed = 0, ignored = 0, shown = 0, code = 0;\n"
         "    if (json) printf(\"{\\\"schema_version\\\":\\\"" CLACK_SCHEMA_VERSION "\\\",\\\"tests\\\":[\");\n"
         "    for (int i = 0; names[i]; ++i) {\n"
-        "        if (marks[i].ignored) {\n"
+        "        int take = clack_test_takes(&asked, names[i], marks[i].ignored);\n"
+        "        if (!take) continue;\n"
+        "        if (asked.list) { if (!json) printf(\"%s: test\\n\", names[i]); continue; }\n"
+        "        if (take == 2) {\n"
         "            ++ignored;\n"
-        "            if (json) printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"status\\\":\\\"IGNORED\\\",\\\"duration_ns\\\":0}\", i ? \",\" : \"\", names[i]);\n"
+        "            if (json) printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"status\\\":\\\"IGNORED\\\",\\\"duration_ns\\\":0}\", shown++ ? \",\" : \"\", names[i]);\n"
         "            else printf(\"IGNORED %s\\n\", names[i]);\n"
         "            continue;\n"
         "        }\n"
@@ -5964,23 +6024,25 @@ static void test_runner(CG *g) {
         "            ok = !ok && (!said.len || clack_str_contains(r.stderr_str, said));\n"
         "            clack_str_drop(&said);\n"
         "        }\n"
-        "        if (ok) ++passed; else ++failed;\n"
+        "        if (ok) ++passed; else { ++failed; code = !marks[i].panics && r.exit_code > 0 && r.exit_code < 126 ? (int)r.exit_code : 1; }\n"
         "        if (json) {\n"
         "            printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"status\\\":\\\"%s\\\",\\\"duration_ns\\\":%lld}\",\n"
-        "                   i ? \",\" : \"\", names[i], ok ? \"PASS\" : \"FAIL\", ns);\n"
+        "                   shown++ ? \",\" : \"\", names[i], ok ? \"PASS\" : \"FAIL\", ns);\n"
         "        } else {\n"
         "            printf(\"%s %s (%lld ns)\\n\", ok ? \"PASS\" : \"FAIL\", names[i], ns);\n"
-        "            if (!ok && r.stdout_str.len) clack_io_print(r.stdout_str);\n"
-        "            if (!ok && r.stderr_str.len) clack_io_eprintln(r.stderr_str);\n"
+        "            if ((!ok || asked.loud) && r.stdout_str.len) clack_io_print(r.stdout_str);\n"
+        "            clack_io_flush();  /* in order, and what is slow or hangs is seen at once */\n"
+        "            if ((!ok || asked.loud) && r.stderr_str.len) clack_io_eprintln(r.stderr_str);\n"
         "        }\n"
         "        clack_str_drop(&program); clack_str_drop(&cwd);\n"
         "        clack_str_drop(&flag); clack_str_drop(&id); clack_vec_drop(&args);\n"
         "        clack_str_drop(&r.stdout_str); clack_str_drop(&r.stderr_str);\n"
         "    }\n"
+        "    if (asked.list && !json) return 0;\n"
         "    if (json) printf(\"],\\\"passed\\\":%d,\\\"failed\\\":%d}\\n\", passed, failed);\n"
         "    else if (ignored) printf(\"%d passed; %d failed; %d ignored\\n\", passed, failed, ignored);\n"
         "    else printf(\"%d passed; %d failed\\n\", passed, failed);\n"
-        "    return failed != 0;\n");
+        "    return passed + failed == 1 ? code : failed != 0;  /* the only test that ran may have ended the program with a code of its own */\n");
 }
 static void bench_runner(CG *g) {
     for (int i=0;i<g->p->fn_count;i++) {
@@ -6004,6 +6066,9 @@ static void bench_runner(CG *g) {
     line(g,"return 0;");
 }
 static void entry(CG *g) {
+    int starts_=0;
+    for (int i=0;i<g->p->fn_count;i++) if (g->p->all_fns[i]->is_start)
+        line(g,"__attribute__((constructor)) static void clack_start%d(int argc, char **argv) { clack_rt_early(argc, argv); %s(); }",starts_++,symbol(g,g->p->all_fns[i],NULL));
     if (g->opt->staticlib_mode) return;
     Item *main_fn=function(g,"main");
     if (!main_fn && !g->opt->emit_bench_runner && !g->opt->emit_test_runner) {
@@ -6074,6 +6139,7 @@ bool clack_codegen_c(const SemaProgram *sema,const MirProgram *mir,
                      StrBuf *out_c,StrBuf *out_h,DiagList *diags) {
     CodegenOpts defaults={0};
     CG g={.p=sema,.mir=mir,.ss=ss,.opt=opts?opts:&defaults,.diags=diags};
+    find_own_methods(&g);
     for (int i=0;i<sema->struct_count;i++) g.own_glue|=sema->all_structs[i]->on_drop || sema->all_structs[i]->on_clone;
     for (int i=0;i<sema->enum_count;i++) g.own_glue|=sema->all_enums[i]->on_drop || sema->all_enums[i]->on_clone;
     for (int i=0;mir && i<mir->func_count && !g.tasks;i++) g.tasks=starts(mir->funcs[i].name,"cl_task");
