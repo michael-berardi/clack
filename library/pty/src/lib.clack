@@ -231,12 +231,9 @@ pub fn foreground(p: &Pty) -> i64 {
 // Waits for the end without reaping, and throws away output meanwhile: on macOS a program with unread output does not end.
 fn ends_within(p: &Pty, ms: i64) -> bool {
     let start = std::time::monotonic_ns();
-    loop {
-        if unsafe {
-            clk_pty_ended(p.pid)
-        } {
-            return true;
-        }
+    while !unsafe {
+        clk_pty_ended(p.pid)
+    } {
         if (std::time::monotonic_ns() - start) / 1000000 >= ms {
             return false;
         }
@@ -250,6 +247,7 @@ fn ends_within(p: &Pty, ms: i64) -> bool {
             };
         }
     }
+    true
 }
 
 /// SIGTERM to the group, up to `grace_ms` to leave, then SIGKILL to whatever is left of it. Discards output and reaps the

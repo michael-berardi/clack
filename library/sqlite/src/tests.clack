@@ -12,17 +12,8 @@ fn text(s: &str) -> Value {
     Value::Text(s.to_string())
 }
 
-fn temp_root() -> String {
-    let dir = std::env::var("TMPDIR");
-    if dir.len() == 0 {
-        "/tmp".to_string()
-    } else {
-        dir
-    }
-}
-
 fn temp(name: &str) -> String {
-    let path = format!("{}/clack-sqlite-{}-{}.db", temp_root(), std::time::monotonic_ns(), name);
+    let path = format!("{}/clack-sqlite-{}-{}.db", std::env::temp_dir(), std::time::monotonic_ns(), name);
     let _ = std::fs::remove_file(path.as_str());
     let _ = std::fs::remove_file(format!("{}-wal", path).as_str());
     let _ = std::fs::remove_file(format!("{}-shm", path).as_str());
@@ -225,7 +216,13 @@ fn transactions() {
     assert_eq!(count(&db), 2);
     let open_one: Transaction = db.begin().unwrap();
     assert!(!db.is_autocommit());
-    assert!(db.begin().is_err());
+    match db.begin() {
+        Ok(t) => {
+            let _ = rollback(t);
+            assert!(false);
+        }
+        Err(e) => assert_eq!(e.code, 1),
+    }
     db.execute("DELETE FROM t", &none()).unwrap();
     rollback(open_one).unwrap();
     assert_eq!(count(&db), 2);

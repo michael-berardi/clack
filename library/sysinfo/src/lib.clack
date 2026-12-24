@@ -257,7 +257,8 @@ pub struct Volume {
     pub available: i64,
 }
 
-/// The mounted volumes, without those that macOS hides from its file manager and those on Linux that have no device.
+/// The mounted volumes, without those that macOS hides from its file manager. On Linux without network volumes and those
+/// that have no device.
 pub fn disks() -> Vec<Volume> {
     let mut names: Vec<u8> = Vec::new();
     let mut sizes: Vec<i64> = Vec::new();

@@ -343,7 +343,11 @@ bool clk_si_disks(ClackVec *names, ClackVec *sizes) {
     char line[8192];
     while (getmntent_r(f, &m, line, sizeof line)) {
         struct statvfs v;
-        if (m.mnt_fsname[0] != '/' || statvfs(m.mnt_dir, &v) || !v.f_blocks) continue;
+        /* A disk, a pool such as tank/home, or whatever is at the root. Not a file server: asking one that is gone could take
+         * for ever. */
+        const char *from = m.mnt_fsname;
+        if (!strncmp(from, "//", 2) || strchr(from, ':') || (!strchr(from, '/') && strcmp(m.mnt_dir, "/"))) continue;
+        if (statvfs(m.mnt_dir, &v) || !v.f_blocks) continue;
         put(names, m.mnt_dir, strlen(m.mnt_dir) + 1);
         put(names, m.mnt_fsname, strlen(m.mnt_fsname) + 1);
         put(names, m.mnt_type, strlen(m.mnt_type) + 1);

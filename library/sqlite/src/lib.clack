@@ -269,7 +269,7 @@ impl Stmt {
             Value::Int(v) => unsafe { clack_sq_bind_int(self.h, self.s, n, *v, &mut msg) },
             Value::Float(v) => unsafe { clack_sq_bind_float(self.h, self.s, n, *v, &mut msg) },
             Value::Text(v) => unsafe { clack_sq_bind_text(self.h, self.s, n, v.as_str(), &mut msg) },
-            Value::Blob(v) => unsafe { clack_sq_bind_blob(self.h, self.s, n, v, &mut msg) },
+            Value::Blob(v) => unsafe { clack_sq_bind_blob(self.h, self.s, n, &v, &mut msg) },
         };
         done(got, &msg)
     }
