@@ -219,6 +219,57 @@ void clack_panic_fmt(const char *file, int line, const char *fmt, ...) {
     abort();
 }
 
+/* The next argument from *at on: 'n' a name to look for, 's' a name to leave out, 'o' an option, 0 at the end. */
+static char next_test_arg(const ClackTestArgs *t, int *at, const char **value) {
+    static const char *const with_value[] = {"--test-threads", "--color", "--format", "--logfile", "--shuffle-seed", "-Z"};
+    if (*at >= t->argc) return 0;
+    const char *a = *value = t->argv[(*at)++];
+    if (!strncmp(a, "--skip=", 7)) { *value = a + 7; return 's'; }
+    if (!strcmp(a, "--skip") && *at < t->argc) { *value = t->argv[(*at)++]; return 's'; }
+    if (a[0] != '-') return 'n';
+    for (size_t i = 0; i < sizeof with_value / sizeof *with_value; ++i) if (!strcmp(a, with_value[i]) && *at < t->argc) { ++*at; break; }
+    return 'o';
+}
+
+ClackTestArgs clack_test_args(int argc, char **argv) {
+    static const char *const no_matter[] = {"--test-threads", "--color", "--format", "--logfile", "--shuffle", "--shuffle-seed", "--quiet", "--test", "--report-time", "-q", "-Z", "--"};
+    ClackTestArgs t = {.argc = argc, .argv = argv};
+    const char *a;
+    int at = 1;
+    for (char kind; (kind = next_test_arg(&t, &at, &a));) {
+        if (kind != 'o') continue;
+        if (!strcmp(a, "--json")) t.json = true;
+        else if (!strcmp(a, "--exact")) t.exact = true;
+        else if (!strcmp(a, "--nocapture") || !strcmp(a, "--no-capture") || !strcmp(a, "--show-output")) t.loud = true;
+        else if (!strcmp(a, "--list")) t.list = true;
+        else if (!strcmp(a, "--ignored")) t.only_ignored = true;
+        else if (!strcmp(a, "--include-ignored")) t.also_ignored = true;
+        else {
+            bool known = false;
+            size_t len = strcspn(a, "=");
+            for (size_t i = 0; i < sizeof no_matter / sizeof *no_matter; ++i) known |= strlen(no_matter[i]) == len && !strncmp(a, no_matter[i], len);
+            if (known) continue;
+            fprintf(stderr, "error: a test program has no option %s\n", a);
+            t.bad = true;
+        }
+    }
+    return t;
+}
+
+int clack_test_takes(const ClackTestArgs *t, const char *path, bool ignored) {
+    const char *a;
+    int at = 1;
+    bool named = false, found = false;
+    for (char kind; (kind = next_test_arg(t, &at, &a));) {
+        if (kind == 'o') continue;
+        bool same = t->exact ? !strcmp(path, a) : strstr(path, a) != NULL;
+        if (kind == 's' && same) return 0;
+        if (kind == 'n') { named = true; found |= same; }
+    }
+    if ((named && !found) || (t->only_ignored && !ignored)) return 0;
+    return ignored && !t->only_ignored && !t->also_ignored ? 2 : 1;
+}
+
 /* What cannot be left behind, as a lock of the runtime that is held or no memory, ends the program. */
 void clack_fatal(const char *msg) {
     fprintf(stderr, "fatal: %s\n", msg);
@@ -3948,6 +3999,14 @@ void clack_rt_init(int argc, char **argv) {
 #endif
 }
 
+void clack_rt_early(int argc, char **argv) {
+#if defined(__APPLE__) || defined(__GLIBC__)
+    clack_rt_init(argc, argv);
+#else
+    (void)argc; (void)argv;  /* only these two give them to what runs before main */
+#endif
+}
+
 ClackVec clack_env_args(void) {
     ClackVec args = clack_vec_new(sizeof(ClackString));
     for (int i = 0; i < rt_argc; ++i) push_string(&args, clack_str_from_cstr(rt_argv[i]));
@@ -5059,47 +5118,4 @@ void clack_thread_ends(void) {  /* releasing one may make another */
     for (AtEnd *a; (a = at_end); free(a)) { at_end = a->next; a->end(a->of); }
 }
 void clack_once_done(int64_t *once) { atomic_store_explicit((_Atomic int64_t *)once, 2, memory_order_release); }
-
-/* The arguments of a Rust test program: text that a name must have, or be with --exact; --skip; --ignored, --include-ignored; --list; and
- * --nocapture, which shows what a test prints. One test asked for that way runs in this very program, so that how it ends is how the
- * program ends. Tests run one after the other whatever --test-threads says. */
-ClackTestArgs clack_test_args(int argc, char **argv, const char *const *names, const ClackTestMark *marks, bool *chosen) {
-    ClackTestArgs r = {.one = -1};
-    bool exact = false, list = false, only = false, filters = false;
-    if (argc == 3 && !strcmp(argv[1], "--clack-test-id")) { r.one = atoi(argv[2]); return r; }
-    for (int i = 1; i < argc; ++i) {
-        const char *a = argv[i];
-        if (!strcmp(a, "--json")) r.json = true;
-        else if (!strcmp(a, "--exact")) exact = true;
-        else if (!strcmp(a, "--nocapture") || !strcmp(a, "--no-capture")) r.show = true;
-        else if (!strcmp(a, "--list")) list = true;
-        else if (!strcmp(a, "--ignored")) only = r.ignored = true;
-        else if (!strcmp(a, "--include-ignored")) r.ignored = true;
-        else if (!strcmp(a, "--skip") || !strcmp(a, "--test-threads")) {
-            if (++i < argc) continue;
-            fprintf(stderr, "%s needs a value\n", a); r.leave = true; r.status = 2; return r;
-        } else if (!strncmp(a, "--skip=", 7) || !strncmp(a, "--test-threads=", 15) || !strcmp(a, "--")) continue;
-        else if (*a == '-') { fprintf(stderr, "a test program has no option %s\n", a); r.leave = true; r.status = 2; return r; }
-        else filters = true;
-    }
-    int count = 0, last = -1;
-    for (int t = 0; names[t]; ++t) {
-        bool in = !filters, out = false;
-        for (int i = 1; i < argc; ++i) {
-            const char *a = argv[i], *skip = NULL;
-            if (!strcmp(a, "--test-threads")) { ++i; continue; }
-            if (!strcmp(a, "--skip")) skip = argv[++i];
-            else if (!strncmp(a, "--skip=", 7)) skip = a + 7;
-            else if (*a == '-') continue;
-            const char *text = skip ? skip : a;
-            if (exact ? !strcmp(names[t], text) : strstr(names[t], text) != NULL) { if (skip) out = true; else in = true; }
-        }
-        if (!in || out || (only && !marks[t].ignored)) continue;
-        chosen[t] = true; ++count; last = t;
-        if (list) printf("%s: test\n", names[t]);
-    }
-    if (list) { r.leave = true; return r; }
-    if (count == 1 && r.show && !r.json && !marks[last].panics && (!marks[last].ignored || r.ignored)) r.one = last;
-    return r;
-}
 #endif

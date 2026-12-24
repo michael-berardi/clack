@@ -32,6 +32,7 @@ typedef struct Inner {
     const char *name;
     char *known;
     const char *path;
+    bool constant;  /* a `const`: in a pattern it is its value */
 } Inner;
 typedef struct TypeParam { struct TypeParam *up; const char *name; bool lasts; /* `T: 'static` */ } TypeParam;
 typedef struct Parser {
@@ -169,6 +170,7 @@ static char *own_name(Parser *p, char *n) {
     if (known_as(p, n) != n) fail(p, "this is also the name of an item in the same function; give one of them another name");
     return n;
 }
+static bool inner_constant(Parser *p, const char *known) { for (Inner *in = p->inner; in; in = in->up) if (!strcmp(in->known, known)) return in->constant; return false; }
 static char *path_name(Parser *p) {
     int from = p->pos;
     char *first = name(p), *known = known_as(p, first);
@@ -792,7 +794,7 @@ static Pattern *single_pattern(Parser *p) {
             else if (eat(p, TOK_LPAREN)) subpatterns(p, pat, false);
             else if (eat(p, TOK_LBRACE)) subpatterns(p, pat, true);
         } else {
-            own_name(p, text(p, &p->tokens->items[from]));
+            if (!inner_constant(p, path)) own_name(p, text(p, &p->tokens->items[from]));
             pat->kind = PAT_IDENT;
             if (*path >= 'A' && *path <= 'Z') APPEND(p, p->module->pats, p->module->pat_count, pat);  /* perhaps a variant */
             if (kind(p) == TOK_DOTDOT || kind(p) == TOK_DOTDOTEQ) { p->pos = from; pat->value = path_expr(p, false); pattern_range(p, pat); }
@@ -1109,7 +1111,7 @@ static void inner_items(Parser *p) {
         if (had != first) continue;  /* the other side of a `cfg` */
         Inner *in = NEW(p, Inner);
         size_t size = n->len + 32;
-        *in = (Inner){.up = p->inner, .name = text(p, n), .known = arena_alloc(p->arena, size)};
+        *in = (Inner){.up = p->inner, .name = text(p, n), .known = arena_alloc(p->arena, size), .constant = k == TOK_CONST};
         snprintf(in->known, size, "%s__%d_%d", in->name, p->module->file_id, ++p->inner_count);
         p->inner = in;
     }
@@ -1299,6 +1301,30 @@ static void item_macro(Parser *p, Item ***list, int *count) {
     }
     eat(p, TOK_SEMI);
 }
+static Expr *call_of(Parser *p, Expr *callee, Span at);
+/* `#[link_section = ".init_array"] static F: extern "C" fn() = f;`: the system calls what is in this section before `main`. A static has no
+ * section here, so a function of its own calls it, which the C compiler puts there. */
+static void starts_program(Parser *p, const Item *it, Item ***list, int *count) {
+    static const char *const sections[] = {"__mod_init_func", ".init_array", ".CRT$XCU", ".ctors"};
+    bool early = false;
+    for (int i = 0; it->kind == ITEM_STATIC && i < it->attr_count; ++i)
+        for (int k = 0; k < 4 && it->attrs[i].arg && !strcmp(it->attrs[i].name, "link_section"); ++k) early |= strstr(it->attrs[i].arg, sections[k]) != NULL;
+    if (!early) return;
+    if (!it->value_type || it->value_type->kind != TY_FN) {
+        diag_add(p->diags, DIAG_ERROR, "CL2001", it->span, "what runs before `main` is one function: `static NAME: extern \"C\" fn() = name;`", NULL);
+        return;
+    }
+    Item *fn = NEW(p, Item);
+    fn->kind = ITEM_FN;
+    fn->span = it->span;
+    fn->is_start = true;
+    fn->name = temporary(p, "start");
+    fn->body = node(p, EXPR_BLOCK, it->span);
+    Expr *called = named(p, it->name, it->span);
+    APPEND(p, p->module->callees, p->module->callee_count, called);
+    fn->body->tail_expr = call_of(p, called, it->span);
+    APPEND(p, *list, *count, fn);
+}
 /* The next item of a list, unless it is left out or is a macro. */
 static void next_item(Parser *p, Item ***list, int *count, bool foreign) {
     if (eat(p, TOK_SEMI)) return;
@@ -1320,6 +1346,7 @@ static void next_item(Parser *p, Item ***list, int *count, bool foreign) {
     if (macro) { skip_attributes(p); item_macro(p, list, count); return; }
     Item *it = item(p, foreign);
     APPEND(p, *list, *count, it);
+    starts_program(p, it, list, count);
 }
 static void items_until_end(Parser *p, Item ***list, int *count) {
     while (kind(p) != TOK_EOF) next_item(p, list, count, false);
@@ -2564,7 +2591,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
     if (op == TOK_LPAREN) {
         e = node(p, EXPR_CALL, left->span);
         e->callee = left;
-        if (left->kind == EXPR_IDENT) APPEND(p, p->module->callees, p->module->callee_count, left);
+        if (left->kind == EXPR_IDENT || left->kind == EXPR_PATH) APPEND(p, p->module->callees, p->module->callee_count, left);
         int before = p->exits;
         arguments(p, e, TOK_RPAREN);
         const char *f = left->path_len ? left->path_segs[left->path_len - 1] : left->kind == EXPR_IDENT ? left->str_val : NULL;
@@ -2932,7 +2959,7 @@ static Item *item(Parser *p, bool foreign) {
     bool contract = it->requires_count || it->ensures_count;
     it->is_pub = visibility(p);
     if (kind(p) == TOK_IDENT && text_is(look(p, 0), "async")) { take(p); it->is_async = true; }  /* it runs when it is called, or when it is waited for: later_ in generic.c */
-    eat(p, TOK_UNSAFE);
+    it->is_unsafe = eat(p, TOK_UNSAFE);
     if (kind(p) == TOK_CONST && look(p, 1)->kind == TOK_FN) take(p);
     it->is_extern_c = foreign;
     if (eat(p, TOK_EXTERN)) {

@@ -288,6 +288,7 @@ typedef struct {
     bool ready;          /* it is one of the library's: what goes wrong in it is the call's */
     bool other;          /* it is from another function: a variable here is not what a name in it means */
     struct Part *parts;  /* what closures use of variables around them, where that is not all of one */
+    Item *names_of;  /* the function whose names are in what is copied; NULL: the one at hand */
 } X;
 /* `v.a.b` of a variable `v` around a closure, which uses no more of it: that is what is lent to the closure or taken by it. */
 typedef struct Part { const char *name,*of,*path; char *type; Expr *e; struct Part *next; } Part;
@@ -371,6 +372,7 @@ static Pattern *copy_pattern(X *x,Pattern *p,const Subst **s) {
     }
     if (x->self && p->kind==PAT_ENUM && eq(p->name,"Self")) r->name=(char *)x->self;
     if (x->self && p->kind==PAT_STRUCT && eq(p->name,"Self")) r->name=(char *)x->self;
+    if (p->kind==PAT_IDENT && p->name && strcmp(p->name,"_") && !p->sub_count) { x->v->constant(x->v->sema,r,x->names_of); if (r->kind!=PAT_IDENT) return r; }  /* `matches!(id, PRIMARY)` gives nothing a name */
     if ((p->kind==PAT_IDENT || p->kind==PAT_AT) && p->name && strcmp(p->name,"_")) {
         r->name=fresh(x,p->name);
         Subst *n=arena_alloc(x->a,sizeof(*n)); *n=(Subst){p->name,id(x,r->name),*s,false}; *s=n;
@@ -438,8 +440,8 @@ static Expr *copy(X *x,Expr *e,const Subst *s) {
     if (plain_ident(e)) {
         const char *n=name_of(e);
         for (const Subst *k=s;k;k=k->next) if (eq(k->from,n)) {
-            const char *self=x->self; bool other=x->other,ready=x->ready; x->self=NULL; x->other=x->ready=false;
-            Expr *r=copy(x,k->to,NULL); x->self=self; x->other=other; x->ready=ready; if (r->kind!=EXPR_CLOSURE) r->span=e->span; r->for_var=e->for_var; if (!r->known) r->known=e->known; return r;
+            const char *self=x->self; bool other=x->other,ready=x->ready; Item *of=x->names_of; x->self=NULL; x->names_of=NULL; x->other=x->ready=false;
+            Expr *r=copy(x,k->to,NULL); x->self=self; x->names_of=of; x->other=other; x->ready=ready; if (r->kind!=EXPR_CLOSURE) r->span=e->span; r->for_var=e->for_var; if (!r->known) r->known=e->known; return r;
         }
         note_free(x,n);
     }
@@ -469,10 +471,10 @@ static Expr *copy(X *x,Expr *e,const Subst *s) {
     }
     r->cond=copy(x,e->cond,s); r->for_iter=copy(x,e->for_iter,s);
     if (e->kind==EXPR_CLOSURE) {
-        const Subst *in=s;
+        const Subst *in=s; Item *of=x->names_of; if (e->home) x->names_of=e->home;
         if (e->closure_param_count) r->closure_params=arena_alloc(x->a,sizeof(Param)*(size_t)e->closure_param_count);
         for (int i=0;i<e->closure_param_count;i++) { r->closure_params[i]=e->closure_params[i]; r->closure_params[i].type=copy_type(x,e->closure_params[i].type); r->closure_params[i].pat=copy_pattern(x,e->closure_params[i].pat,&in); }
-        r->rhs=r->then_branch=r->tail_expr=copy(x,e->rhs,in); r->lhs=NULL;
+        r->rhs=r->then_branch=r->tail_expr=copy(x,e->rhs,in); r->lhs=NULL; x->names_of=of;
         if (e->task) copy_task(x,r,e->task);
         return r;
     }
@@ -833,7 +835,8 @@ static Expr *apply(X *x,Expr *f,Elem *args,int n,bool lent) {
     if (out) { fail(x,out->span,"CL3013",out->kind==EXPR_BREAK?"`break` outside a loop":"`continue` outside a loop","It is in a closure, and cannot reach a loop around that."); return mk(x,EXPR_TUPLE); }
     const Subst *s=NULL;
     for (int i=0;i<n;i++) bind(x,&c->closure_params[i],c->closure_params[i].pat,0,args[i],lent,&s);
-    Expr *body=copy(x,c->rhs,s);
+    Item *was=x->names_of; if (c->home) x->names_of=c->home;
+    Expr *body=copy(x,c->rhs,s); x->names_of=was;
     if (c->home && c->home!=x->v->here(x->v->sema)) {  /* its names are those of where it was made */
         if (body->kind!=EXPR_BLOCK || body->home) body=with_tail(x,body);
         body->home=c->home;
@@ -1894,7 +1897,7 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
         }
         *one=(Subst){p->name,to,s,false}; s=one;
     }
-    x->self=self; x->other=true; x->ready=library; Expr *body=copy(x,f->body,s); x->ready=false; TypeExpr *ret=copy_type(x,f->ret_type); x->self=NULL; x->other=false;
+    x->self=self; x->other=true; x->ready=library; x->names_of=f; Expr *body=copy(x,f->body,s); x->names_of=NULL; x->ready=false; TypeExpr *ret=copy_type(x,f->ret_type); x->self=NULL; x->other=false;
     if (body->kind!=EXPR_BLOCK) body=with_tail(x,body);
     body->here=true; body->home=library?NULL:f; body->closure_ret=ret && whole_type(ret)?ret:NULL;
     x->first.ahead->tail_expr=body; if (!x->failed) become(e,x->first.ahead);
