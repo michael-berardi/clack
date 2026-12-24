@@ -194,6 +194,28 @@ with tempfile.TemporaryDirectory() as tmp:
     write(nearer, {'src/lib.clack': 'pub fn n() -> i64 { 2000 }\n'})
     assert run('run', local).endswith('2120\n')
 
+    # What a package keeps for itself it can use wherever its code ends up: in a constant, in the copy of a generic function, in a task.
+    package('inside', '0.1.0', """use std::collections::BTreeMap;
+use std::ffi::OsString;
+const fn made(n: i64) -> M { M { n: n } }
+fn secret() -> i64 { 5 }
+pub struct M { pub n: i64 }
+impl M { pub const SEVEN: M = made(7); const OWN: &'static str = "own"; pub fn own(&self) -> String { format!("{}{}", Self::OWN, self.n) } }
+pub trait Counts { const START: i64; fn start(&self) -> i64 { Self::START + secret() } }
+impl Counts for M { const START: i64 = 1; }
+pub fn ask<T: std::fmt::Display>(t: T) -> String { format!("{} {} {}", t, M::SEVEN.n, secret()) }
+pub fn run<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(work: F) -> T { std::thread::spawn(move || { let _ = secret(); work() }).join().unwrap() }
+pub fn vars() -> bool { let e: BTreeMap<OsString, OsString> = std::env::vars_os().collect(); e.len() > 0 }
+pub mod digest { pub struct A { pub n: usize } pub static SHA: A = A { n: 32 }; pub static LONG: &str = "long"; static HID: A = A { n: 1 }; pub fn size(a: &'static A) -> usize { a.n + HID.n } }
+""", publish=False)
+    needs = 'inside = { path = "../src/inside-0.1.0" }\n'
+    use = project('uses_inside', """use inside::Counts;
+fn main() { println!("{} {} {} {} {} {} {} {} {}", inside::M::SEVEN.own(), inside::ask("x"), inside::run(move || 3), inside::vars(), inside::digest::SHA.n, inside::digest::size(&inside::digest::SHA), inside::digest::LONG, inside::M { n: 1 }.start(), <inside::M as Counts>::START); }
+""", needs)
+    said = run('run', use); assert said.endswith('own7 x 7 5 3 true 32 33 long 6 1\n'), said
+    refused('fn main() { println!("{}", inside::M::OWN); }\n', 'CL3011', needs)
+    refused('fn main() { println!("{}", inside::digest::HID.n); }\n', 'CL3011', needs)
+
     # A git repository, by revision; the lock keeps the commit.
     repo = package('far', '1.0.0', 'pub fn n() -> i64 { 1 }\n', publish=False)
     def git(*args): return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-C', repo, *args], check=True, capture_output=True, text=True, env=env).stdout.strip()
