@@ -59,6 +59,8 @@
 - `to_uppercase` and `to_lowercase` change every letter that has another case. They changed only a to z. `to_upper` and `to_lower` still do.
 
 ### Fixed
+- The elements of a list with a name for its iterator (`let it = v.iter(); for x in it { r = &x[0]; }`) and of the parts that `chunks` and `windows` give are where the list has them, and can be kept as long as it is there.
+- `std::fs::write` takes whatever is given as `impl AsRef<[u8]>`. `Source::new(v.into_iter())` works where the `impl` asks for `I: Iterator`. A private function of a package can be given to `std::thread::spawn` in it.
 - `&n` of a name that is a reference itself, kept where a `&&T` belongs (`list.push(&n)`, `Some(&n)`, a field, a tuple, a method that keeps it), is refused when `n` ends before it, as in Rust. It was accepted and read a variable that was gone.
 - `(a..b).rev()` that is boxed (`Box<dyn Iterator>`) or given to a function that takes `impl Iterator` goes from the end; it went from the front. `for x in` a `Box<dyn Iterator>` and `list.extend(it)` of any iterator are taken.
 - Numbers are Rust's to the last bit: `powi` multiplies instead of calling C's `pow`, and `tanh`, `atan`, `exp_m1` and the like of an `f32` are its own functions and no longer those of `f64`, rounded.

@@ -791,6 +791,7 @@ typedef struct GenericHost {
     Item *(*fn)(void *sema, const Item *from, Expr *e);      /* the function an expression names; the expression is rewritten to its unique name */
     Item *(*constant)(void *sema, const Item *from, Expr *e);
     Item *(*in_c)(void *sema, const Item *from, Expr *e);    /* the same for a function in C */
+    void (*to_use)(void *sema, const Item *from, Item *fn, Expr *e);   /* an error where the name of a function that is private to another package is written */
     Item *aliases;
 } GenericHost;
 void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHost *host, DiagList *diags);
@@ -881,6 +882,7 @@ typedef struct MirLocal {
     bool for_good;          /* a window into a constant or a `static`, which stays where it is */
     bool window;            /* a name a pattern or a loop gives for a place behind a `&`: a borrow of it is one of that place */
     bool pointer;           /* `let r = &place;`: surely a pointer to that, and never changed */
+    bool own_list;          /* `let it = p.v.iter();`: code generation makes a list of its own of it, and what is taken out of that is a copy */
     bool behind_claim;      /* a part of what such a name refers to */
     bool claims;            /* a name that a pattern gives, of what is a reference by its type: code generation sees whether it is a pointer */
     bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */

@@ -1191,14 +1191,23 @@ static bool json_in(Lower *l,TypeExpr *t,Within **in) {
 static bool holds_json(Lower *l,TypeExpr *t) { Within *seen=NULL; return json_in(l,t,&seen); }
 /* Whether what is matched is a place behind a `&` that a variable leads to: the names are references into it, as in Rust. */
 static bool window_on(Lower *l,Expr *of,int value);
+static Expr *listed(Expr *e) {
+    while (e->kind==EXPR_METHOD_CALL && !e->arg_count && (eq(name(e),"iter") || eq(name(e),"into_iter")) && !e->of_type && !e->each && (e->callee || e->lhs)) e=e->callee?e->callee:e->lhs;
+    return e;
+}
+/* Whether the name of `let it = init;` has a list of its own: `v.iter()` is that of v, but that of a field or of an `if` is made. */
+static bool lists_itself(Expr *init,bool mut) {
+    if (!init) return false;
+    if (init->kind==EXPR_IF || init->kind==EXPR_MATCH || init->kind==EXPR_BLOCK || init->kind==EXPR_UNSAFE) return !clack_gives_ref(init);
+    Expr *of=listed(init); return of!=init && (mut || of->kind!=EXPR_IDENT);
+}
 /* A list that a call gives a `&` to, or a name for that: its elements are where the `&` leads. Code generation sees whether it is a pointer. */
 static bool list_lent(Lower *l,Expr *of,int value) {
     if (!of || value<0 || l->f->ast_item->generic_count) return false;
     TypeExpr *t=full_type(l,value); bool through;
     if (!t || t->kind!=TY_REF || t->is_mut || (t->inner && t->inner->kind==TY_REF) || holds_json(l,t)) return false;
-    Expr *from=of;
-    while (from->kind==EXPR_METHOD_CALL && !from->arg_count && (eq(name(from),"iter") || eq(name(from),"into_iter")) && !from->of_type && !from->each && (from->callee || from->lhs)) from=from->callee?from->callee:from->lhs;
-    if (from->kind!=EXPR_CALL && from->kind!=EXPR_METHOD_CALL && from->kind!=EXPR_TRY && !(from->kind==EXPR_IDENT && place_root(l,from,&through)>=0 && is_ref(l,place_root(l,from,&through)))) return false;
+    Expr *from=listed(of); int root=from->kind==EXPR_IDENT?place_root(l,from,&through):-1;
+    if (from->kind!=EXPR_CALL && from->kind!=EXPR_METHOD_CALL && from->kind!=EXPR_TRY && (root<0 || l->f->locals[root].own_list)) return false;
     return of->claimed=true;
 }
 static bool window_on(Lower *l,Expr *of,int value) {
@@ -1382,6 +1391,7 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
                 (clack_gives_ref(st->let_init) || ((st->let_init->kind==EXPR_IDENT || (st->let_init->kind==EXPR_UNARY && st->let_init->op==TOK_AMP && !st->let_init->is_mut_ref)) && window_on(l,st->let_init,v)))) {
                 int to=lookup(l,st->let_pat->name); if (to>=0) l->f->locals[to].pointer=true;
             }
+            if (st->let_pat && st->let_pat->kind==PAT_IDENT && lists_itself(st->let_init,st->let_mut || st->let_pat->is_mut)) { int to=lookup(l,st->let_pat->name); if (to>=0) l->f->locals[to].own_list=true; }
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_type && clack_gives_ref(st->let_init) && !l->f->ast_item->generic_count) {
                 /* A pointer, however the names in its arms are seen: what it is borrowed from stays lent. */
                 int to=lookup(l,st->let_pat->name); TypeExpr *full=to>=0?full_type(l,to):NULL;
@@ -3189,6 +3199,21 @@ static int as_far_as_fits(Borrow *bc,int id,int loans) {
     for (int j=loans;j;j=bc->nodes[j].next) { LoanNode v=bc->nodes[j]; if (v.through || v.origin>=bc->outside || may_refer(bc->l->s,holder,full_type(bc->l,v.origin))) kept=include(bc,kept,v); }
     return kept;
 }
+/* `inner(&n)` of an n that is itself a `&P` and stands for the P here: a `&str` that comes back is no reference to n, only to what n refers to. */
+static int not_the_name(Borrow *bc,const TypeExpr *holder,int loans) {
+    int kept=0; bool less=false;
+    for (int j=loans;j && !less;j=bc->nodes[j].next) less=bc->l->f->locals[bc->nodes[j].origin].window && !bc->nodes[j].through && !bc->nodes[j].depth;
+    if (!less) return loans;
+    for (int j=loans;j;j=bc->nodes[j].next) {
+        LoanNode v=bc->nodes[j]; MirLocal *o=&bc->l->f->locals[v.origin];
+        if (o->window && !v.through && !v.depth) {
+            TypeExpr *is=full_type(bc->l,v.origin),name=is && is->kind==TY_REF?*is:(TypeExpr){.kind=TY_REF,.inner=is};
+            if (is && !may_refer(bc->l->s,holder,&name)) continue;
+        }
+        kept=include(bc,kept,v);
+    }
+    return kept;
+}
 /* A place now holds references with these loans, and so does everything it was borrowed from mutably. */
 static void deposit(Borrow *bc,Place *p,int id,int loans,int depth) {
     if (id<0 || p[id].status!=INIT || !loans) return;
@@ -3544,6 +3569,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                 if (!strncmp(in->str_val,"unwrap_or",9)) for (int k=1;k<given_count;k++) value.loans=union_loans(bc,value.loans,given[k].loans);
             }
             else if (result->refers) value.loans=payload;
+            if (known && known->ret_type && !known->generic_count && complete(known->ret_type)) value.loans=not_the_name(bc,known->ret_type,value.loans);
             if (items_copied(in->expr_ref,in->str_val)) value.loans=read_out(bc,value.loans);
             if ((eq(in->str_val,"Ok") || eq(in->str_val,"Err")) && in->expr_ref->kind==EXPR_CALL && constructor(bc->l,in->expr_ref,in->str_val) && !own_variant(bc->l,in->expr_ref->callee?in->expr_ref->callee:in->expr_ref->lhs,in->str_val))
                 value.loans=placed(bc,value.loans,part_number(bc,eq(in->str_val,"Ok")?"?Ok":"?Err"));
