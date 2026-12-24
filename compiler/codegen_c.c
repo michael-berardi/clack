@@ -2457,6 +2457,10 @@ static Value named(CG *g,Expr *e,Text want) {
         if (eq(n,"load__")) { line(g,"memcpy(&%s, (const void *)(uintptr_t)%s, sizeof(%s));",x.code,at.code,x.code); return x; }
         line(g,"memcpy((void *)(uintptr_t)%s, &%s, sizeof(%s));",at.code,x.code,x.code); return unit();
     }
+    if (call && eq(n,"address__") && e->arg_count==1) {  /* only compared: ptr::eq */
+        Value x=eval(g,e->args[0],NULL); bool text=string(all_behind(g,x.type));
+        return val("usize",text?fmt(g,"((size_t)%s.data)",deref(g,x).code):*x.type=='&'?fmt(g,"((size_t)%s)",x.code):fmt(g,"((size_t)&%s)",x.code));
+    }
     if (call && eq(n,"size_of_val__") && e->arg_count==1) {  /* a list or an array: what is in it, as C is given it */
         Text said=e->args[0]->resolved_type; Value v=deref(g,reading(g,e->args[0],NULL,true)); while (said && *said=='&') said+=!strncmp(said,"&mut ",5)?5:1;
         if (generic(v.type,"Vec") && !(said && !strncmp(said,"Vec",3))) return val("usize",fmt(g,"(%s.len * sizeof(%s))",v.code,storage(g,elem(g,v.type))));
