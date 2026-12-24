@@ -488,6 +488,7 @@ struct Stmt {
     TypeExpr *let_type;
     Expr *let_init;
     bool let_mut;
+    bool whole;            /* a `let` for what a chain goes over: its temporaries last as long as the chain */
     Expr *expr;
     bool has_semi;
     Item *item;

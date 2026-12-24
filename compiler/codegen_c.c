@@ -3276,7 +3276,7 @@ static Value block(CG *g,Expr *e,Text expected) {
                 g->lent_tmp|=lent;
             }
         }
-        if (st->kind==STMT_LET) end_temporaries(g,first,known_before,made?made:known_before,st->let_init);
+        if (st->kind==STMT_LET && !st->whole) end_temporaries(g,first,known_before,made?made:known_before,st->let_init);
     }
     Expr *end=e->tail_expr?e->tail_expr:e->kind==EXPR_UNSAFE?operand(e):NULL;
     if (end) {

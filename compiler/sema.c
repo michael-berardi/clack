@@ -2000,7 +2000,14 @@ static void wanted(Expr *e,TypeExpr *t) {
         const char *n=ename(e->callee?e->callee:e->lhs);
         if ((eq(t->name,"Option") && eq(n,"Some")) || (eq(t->name,"Result") && eq(n,"Ok"))) wanted(e->args[0],t->args[0]);
     } else if (e->kind==EXPR_TUPLE && t->kind==TY_TUPLE) for (int i=0;i<e->arg_count && i<t->arg_count;i++) wanted(e->args[i],t->args[i]);
-    else if (e->kind==EXPR_METHOD_CALL && !e->want) e->want=t;
+    else if (e->kind==EXPR_METHOD_CALL) {
+        static const char *const out[]={"unwrap","expect","unwrap_or","unwrap_or_default","unwrap_or_else",NULL};
+        Expr *on=e->callee?e->callee:e->lhs; bool map=eq(e->method_name,"map"); if (!e->want) e->want=t;
+        if ((map || eq(e->method_name,"and_then")) && e->arg_count==1 && e->args[0]->kind==EXPR_CLOSURE && t->kind==TY_NAMED && (eq(t->name,"Option") || eq(t->name,"Result")) && t->arg_count)
+            wanted(e->args[0]->rhs,map?t->args[0]:t);
+        /* `o.map(|v| v.iter().collect()).unwrap_or_default()`: what the closure gives is what is wanted here */
+        for (int i=0;out[i];i++) if (eq(e->method_name,out[i]) && on && on->kind==EXPR_METHOD_CALL && eq(on->method_name,"map") && on->arg_count==1 && on->args[0]->kind==EXPR_CLOSURE) wanted(on->args[0]->rhs,t);
+    }
 }
 static char *visit(Sema *s,Expr *e) {
     if (!e) return "()";

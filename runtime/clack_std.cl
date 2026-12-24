@@ -233,7 +233,7 @@ impl Path {
     pub fn symlink_metadata(&self) -> Result<Metadata, Error> { std__symlink_or(self, false) }
     pub fn canonicalize(&self) -> Result<Path, Error> { canonicalize(self) }
     pub fn read_link(&self) -> Result<Path, Error> { read_link(self) }
-    pub fn read_dir(&self) -> Result<Vec<Result<DirEntry, Error>>, Error> { read_dir(self) }
+    pub fn read_dir(&self) -> Result<ReadDir, Error> { read_dir(self) }
     pub fn debug__(&self) -> String { format!("{:?}", clack_std_pure_utf8_lossy(self.text__())) }
 }
 impl<P: AsRef<OsStr>> From<P> for Path { fn from(s: P) -> Path { std__path(s.text__().to_string()) } }
@@ -995,7 +995,9 @@ pub fn fs__canonicalize<P: AsRef<Path>>(p: P) -> Result<Path, Error> {
     let s = clack_std_fs_link_text(p.text__(), 1, &mut e);
     if e < 0 { Err(std__failed(e)) } else { Ok(std__path(s)) }
 }
-pub fn fs__read_dir<P: AsRef<Path>>(p: P) -> Result<Vec<Result<DirEntry, Error>>, Error> {
+pub struct ReadDir { left: Vec<Result<DirEntry, Error>> }
+impl Iterator for ReadDir { type Item = Result<DirEntry, Error>; fn next(&mut self) -> Option<Result<DirEntry, Error>> { self.left.pop() } }
+pub fn fs__read_dir<P: AsRef<Path>>(p: P) -> Result<ReadDir, Error> {
     let mut e = 0;
     let list = clack_std_fs_list(p.text__(), &mut e);
     if e < 0 { return Err(std__failed(e)); }
@@ -1007,7 +1009,8 @@ pub fn fs__read_dir<P: AsRef<Path>>(p: P) -> Result<Vec<Result<DirEntry, Error>>
         out.push(Ok(DirEntry { dir: p.text__().to_string(), name: list[i].clone(), mode: mode, ino: ino }));
         i += 3;
     }
-    Ok(out)
+    out.reverse();
+    Ok(ReadDir { left: out })
 }
 
 //@mod std::os::unix::fs
@@ -1300,7 +1303,8 @@ impl Command {
             io: vec![Stdio::inherit(), Stdio::inherit(), Stdio::inherit()], set: vec![0, 0, 0] }
     }
     pub fn arg<P: AsRef<OsStr>>(&mut self, a: P) -> &mut Command { self.words.push(a.text__().to_string()); self }
-    pub fn args<P>(&mut self, all: P) -> &mut Command { for a in all.iter() { self.words.push(a.clone()); } self }
+    pub fn args<I: IntoIterator>(&mut self, all: I) -> &mut Command where I::Item: AsRef<OsStr> { for a in all { self.words.push(a.text__().to_string()); } self }
+    pub fn envs<I: IntoIterator<Item = (K, V)>, K: AsRef<OsStr>, V: AsRef<OsStr>>(&mut self, all: I) -> &mut Command { for (k, v) in all { self.env(k, v); } self }
     pub fn arg0<P: AsRef<OsStr>>(&mut self, a: P) -> &mut Command { self.name = a.text__().to_string(); self }
     pub fn env<P: AsRef<OsStr>, Q: AsRef<OsStr>>(&mut self, k: P, v: Q) -> &mut Command { self.envs.push(k.text__().to_string()); self.envs.push("=".to_string() + v.text__()); self }
     pub fn env_remove<P: AsRef<OsStr>>(&mut self, k: P) -> &mut Command { self.envs.push(k.text__().to_string()); self.envs.push(String::new()); self }

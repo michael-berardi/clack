@@ -243,6 +243,12 @@ static T *element(T *t) {
     if (t && (t->kind == TY_SLICE || t->kind == TY_ARRAY)) return t->inner;
     return is(t, "Vec") && t->arg_count ? t->args[0] : NULL;
 }
+static bool shares(T *t);
+/* `Arc<dyn Shape>` is an `Arc<Box<dyn Shape>>` here: see inst. */
+static T *shared_as(G *g, T *t) {
+    if (!shares(t) || !t->arg_count || !resolve(t->args[0]) || resolve(t->args[0])->kind != TY_DYN) return t;
+    return named(g, t->name, 1, named(g, "Box", 1, t->args[0], NULL), NULL);
+}
 static bool unify(G *g, T *a, T *b) {
     a = resolve(a); b = resolve(b);
     if (!a) a = unit(g);
@@ -256,6 +262,7 @@ static bool unify(G *g, T *a, T *b) {
         if (within(b, a)) return false;
         bind(g, a, b); return true;
     }
+    if (shares(a) && shares(b)) { a = shared_as(g, a); b = shared_as(g, b); }
     if (a->kind == TY_ARRAY && b->kind == TY_ARRAY && (a->arg_count || b->arg_count) && !unify(g, length_of(g, a), length_of(g, b))) return false;
     if (element(a) && element(b)) return unify(g, element(a), element(b));
     if (a->kind != b->kind) return false;
@@ -286,6 +293,8 @@ static T *project(G *g, T *base, const char *name, T *trait, Span at);
 static Item *trait_named(G *g, const char *n);
 static Item *member(Item *it, const char *name, ItemKind kind);
 /* A type of the program as it is written, with what its parameters stand for; every `_` is a question of its own. */
+/* An `Arc`, an `Rc` or a `Weak` of the library. */
+static bool shares(T *t) { t = resolve(t); return is(t, "Arc__std") || is(t, "Weak__std"); }
 static T *inst(G *g, T *t, const Sub *s) {
     t = resolve(t);
     if (!t) return NULL;
@@ -315,6 +324,7 @@ static T *inst(G *g, T *t, const Sub *s) {
     int n = t->arg_count > want ? t->arg_count : want;
     r->args = arena_alloc(g->a, sizeof(T *) * (size_t)(n + 1)); r->arg_count = n;
     for (int i = 0; i < t->arg_count; ++i) r->args[i] = inst(g, t->args[i], s);
+    if (n == 1 && shares(t) && resolve(r->args[0]) && resolve(r->args[0])->kind == TY_DYN) r->args[0] = named(g, "Box", 1, r->args[0], NULL);  /* what is shared is behind a pointer of its own */
     for (int i = t->arg_count; i < n; ++i) {
         Sub sofar = {it->generics, r->args, i, r, NULL, NULL};
         r->args[i] = it->generic_defaults && it->generic_defaults[i] && t->arg_count ? inst(g, it->generic_defaults[i], &sofar) : open(g, NULL);
@@ -1422,6 +1432,11 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if (eq(n, "extend") && e->arg_count == 1 && cased(g, e->args[0])) { Expr *of = e->args[0]; e->args[0] = method_expr(g, of, "chars", NULL, of->span); }
     if (eq(n, "clone") && !e->arg_count && twice(on)) { struct Site *s = e->site; *e = *unary(g, TOK_STAR, false, moved(g, callee(e))); e->site = s; return infer_any(g, e, want); }  /* of a `&&T`: the `&T` */
     if (eq(n, "clone") && !e->arg_count && resolve(on)->kind == TY_REF && !resolve(on)->is_mut && callee(e)->kind == EXPR_UNARY && callee(e)->op == TOK_STAR) { struct Site *s = e->site; *e = *callee(e); if (s) e->site = s; return on; }
+    if (shares(base) && eq(n, "as_ref") && !e->arg_count && base->arg_count) {
+        T *in = resolve(base->args[0]); struct Site *s = e->site; Expr *of = unary(g, TOK_STAR, false, callee(e)); if (resolve(on)->kind == TY_REF) of = unary(g, TOK_STAR, false, of);
+        if (box_of(in) && box_of(in)->kind == TY_DYN) of = unary(g, TOK_STAR, false, of);
+        if (!text(in)) { *e = *unary(g, TOK_AMP, false, of); e->site = s; return infer_any(g, e, want); }
+    }
     if (box_of(base) && box_of(base)->kind == TY_DYN && (eq(n, "as_ref") || eq(n, "as_mut"))) {
         Expr *of = callee(e); T *in = box_of(base); bool mut = eq(n, "as_mut"); Expr *star = unary(g, TOK_STAR, false, of);
         memset(e, 0, sizeof(*e)); e->kind = EXPR_UNARY; e->op = TOK_AMP; e->is_mut_ref = mut; e->rhs = star; e->span = of->span; star->known = in;
@@ -1486,6 +1501,15 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, lending[i].mut, of); lent->known = ref(g, base, lending[i].mut); of = lent; }
         memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->callee = f_; e->span = at; e->site = s; ADD(e->args, e->arg_count, of); if (arg) ADD(e->args, e->arg_count, arg);
         return infer_any(g, e, want);
+    }
+    if ((eq(n, "as_deref") || eq(n, "as_deref_mut")) && !e->arg_count && is(base, "Option") && base->arg_count && !text(plain(base->args[0])) && !is_open(resolve(base->args[0]))) {
+        T *in = plain(base->args[0]); bool mut = eq(n, "as_deref_mut"), boxed = box_of(in) && box_of(in)->kind != TY_DYN && resolve(base->args[0])->kind != TY_REF;
+        if (boxed || type_item(g, in) || element(in)) {
+            Expr *of = callee(e), *f_ = name_expr(g, boxed ? mut ? "as_deref_mut__" : "as_deref__" : mut ? "as_mut__" : "as_ref__", e->span); struct Site *s = e->site; Span at = e->span;
+            if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, mut, of); lent->known = ref(g, base, mut); of = lent; }
+            memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->callee = f_; e->span = at; e->site = s; ADD(e->args, e->arg_count, of);
+            return infer_any(g, e, want);
+        }
     }
     if (eq(n, "into") && !e->arg_count) {
         T *to = want && !is_open(resolve(want)) ? want : NULL, *said = to ? NULL : bound_says(g, on, "Into");
@@ -1722,6 +1746,9 @@ static T *call(G *g, Expr *e, T *want) {
     const char *n = f && (f->kind == EXPR_IDENT || f->kind == EXPR_PATH) ? last(name_of(f)) : NULL;
     T *v = n && f->path_len < 2 && !f->names_item ? local(g, n) : NULL;
     bool path_ = f && f->path_len > 1 && eq(f->path_segs[f->path_len - 2], "thread");
+    if (!v && path_ && eq(n, "scope") && e->arg_count == 1 && !f->on_type && !g->h->fn(g->h->sema, g->fn, f)) {
+        error(g, f->span, "CL3003", "scoped threads are not here yet", "Use `thread::spawn(move || ..)`, give each thread a clone of an `Arc`, and `join` them."); return open(g, NULL);
+    }
     if (!v && eq(n, "spawn") && e->arg_count == 1 && !f->on_type && (path_ || (f->path_len < 2 && !g->h->fn(g->h->sema, g->fn, f)))) {  /* a thread with a closure */
         *f = *name_expr(g, "thread_spawn__", f->span); f->names_item = true; T *t = call(g, e, want);
         Ask a = {NULL, "a thread", e->args[0]->span, e->args[0]->known}; ADD(g->asks, g->ask_count, a); return t;
@@ -1744,6 +1771,13 @@ static T *call(G *g, Expr *e, T *want) {
         Expr *of = e->args[0]; struct Site *s = e->site; T *t = one_by_one(g, of, infer(g, of, NULL)); *e = *of; if (s && !e->site) e->site = s; return t;
     }
     T *trait, *on = path_type(g, f, &trait);
+    if (on && shares(on) && (eq(n, "new") || eq(n, "from")) && e->arg_count == 1 && shares(plain(want)) && box_of(plain(want)->args[0]) && box_of(plain(want)->args[0])->kind == TY_DYN && !is(plain(on)->args[0], "Box")) {
+        Expr *of = callee(e->args[0]); bool boxed = false;
+        if (e->args[0]->kind == EXPR_CALL && of && of->path_len == 2 && eq(of->path_segs[0], "Box")) boxed = true;
+        if (!boxed && e->args[0]->kind == EXPR_IDENT && box_of(infer(g, e->args[0], NULL))) boxed = true;
+        try_unify(g, on, plain(want));
+        if (!boxed) { Expr *make = name_expr(g, "new", f->span); make->kind = EXPR_PATH; char *segs[] = {"Box", "new"}; make->path_segs = arena_alloc(g->a, sizeof(segs)); memcpy(make->path_segs, segs, sizeof(segs)); make->path_len = 2; e->args[0] = call_expr(g, make, e->args[0], e->args[0]->span); }
+    }
     if (on && is(resolve(on), "Box") && eq(n, "new") && e->arg_count == 1 && box_of(plain(want)) && box_of(plain(want))->kind == TY_DYN && of_each(box_of(plain(want))->args[0]->name)) one_by_one(g, e->args[0], infer(g, e->args[0], NULL));
     if (on && eq(n, "new") && e->arg_count == 1 && plain(want) && plain(want)->arg_count == 1 && to_call(plain(want)->args[0])) {
         T *to = to_call(plain(want)->args[0]); library_fn(g, e->args[0], to);
@@ -2314,6 +2348,7 @@ static T *settled(G *g, T *t) {
     t = resolve(t);
     if (!t) return NULL;
     if (t->kind == TY_INFER) return t->name == INT ? named(g, "i64", 0, NULL, NULL) : t->name == FLOAT ? named(g, "f64", 0, NULL, NULL) : t;
+    t = shared_as(g, t);
     if (!t->inner && !t->arg_count) return t;
     T *r = NEW(T); *r = *t; r->inner = settled(g, t->inner);
     r->args = t->arg_count ? arena_alloc(g->a, sizeof(T *) * (size_t)t->arg_count) : NULL;
@@ -2421,6 +2456,7 @@ static T *conc(G *g, T *t) {
     if (t->kind == TY_IMPL) { error(g, t->span, "CL3003", "`impl Trait` stands for the type of an argument, or for all that a function returns; write the type here", shown(g, t)); return named(g, "u8", 0, NULL, NULL); }
     if (textual(g, t)) { T *r = named(g, "String", 0, NULL, NULL); r->span = t->span; return r; }
     if (t->kind == TY_REF && !t->is_mut && (textual(g, in) || is(in, "String"))) { T *r = ref(g, named(g, "str", 0, NULL, NULL), false); r->span = t->span; return r; }
+    t = shared_as(g, t);
     Item *it = type_item(g, t);
     if (it) {
         t = settled(g, t);

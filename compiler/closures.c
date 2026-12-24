@@ -840,7 +840,7 @@ static void loops(X *x,Chain *c,Stage *s,End *end) {
     }
     Expr *from=c->from,*of=lent_list(x,from); Span was=x->at; x->at=c->at;
     if (of && !is_place(of)) {  /* `f().iter()`: what f gave stays until the whole expression is done */
-        char *n=fresh(x,"list"); let(x,n,false,NULL,of); from=method(x,id(x,n),"iter",NULL,NULL);
+        char *n=fresh(x,"list"); let(x,n,false,NULL,of); x->cur->stmts[x->cur->stmt_count-1]->whole=true; from=method(x,id(x,n),"iter",NULL,NULL);
     }
     char *v=fresh(x,"item"); Expr *b=block(x);
     if (c->popped) {
@@ -863,7 +863,7 @@ static void loops(X *x,Chain *c,Stage *s,End *end) {
     }
     if (c->reversed && lent_list(x,from)) {
         char *list=fresh(x,"list"),*i=fresh(x,"at"); Expr *cur=x->cur;
-        let(x,list,false,NULL,un(x,TOK_AMP,lent_list(x,from),false));
+        let(x,list,false,NULL,un(x,TOK_AMP,lent_list(x,from),false)); x->cur->stmts[x->cur->stmt_count-1]->whole=true;
         Expr *r=two(x,EXPR_RANGE,TOK_DOTDOT,num(x,0,"usize"),method(x,id(x,list),"len",NULL,NULL)); r->reversed=true;
         x->cur=b; let(x,v,false,NULL,un(x,TOK_AMP,two(x,EXPR_INDEX,TOK_EOF,id(x,list),id(x,i)),false)); x->cur=cur;
         Expr *f=for_over(x,i,r); f->by_ref=false; f->then_branch=body(x,s,(Elem){id(x,v),NULL},end,b); put_loop(x,f);
@@ -885,7 +885,7 @@ static void loops(X *x,Chain *c,Stage *s,End *end) {
         Expr *f=for_over(x,v,from); f->then_branch=body(x,s,(Elem){NULL,both},end,b); put_loop(x,f); x->at=was; return;
     }
     if (c->reversed) {
-        char *list=fresh(x,"list"); let(x,list,true,NULL,from);
+        char *list=fresh(x,"list"); let(x,list,true,NULL,from); x->cur->stmts[x->cur->stmt_count-1]->whole=true;
         run(x,method(x,id(x,list),"reverse",NULL,NULL)); from=with_tail(x,id(x,list));
     }
     Expr *f=for_over(x,v,from); f->then_branch=body(x,s,(Elem){id(x,v),NULL},end,b); put_loop(x,f); x->at=was;
