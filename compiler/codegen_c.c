@@ -5917,26 +5917,14 @@ static void exit_status(CG *g,Item *fn,bool test) {
 static void test_runner(CG *g) {
     /* The runtime's panic is noreturn. Run tests in isolated children so even
      * bounds/overflow traps count as failures and cannot corrupt JSON output. */
-    int count=0;
-    line(g,"if (argc == 3 && strcmp(argv[1], \"--clack-test-id\") == 0) {"); g->indent++;
-    line(g,"switch (atoi(argv[2])) {"); g->indent++;
-    for (int i=0;i<g->p->fn_count;i++) {
-        Item *fn=g->p->all_fns[i];
-        if (fn->package || (!fn->is_test && !attr(fn,"test"))) continue;
-        line(g,"case %d: {",count++); g->indent++;
-        exit_status(g,fn,true);
-        g->indent--; line(g,"}");
-    }
-    line(g,"default: return 2;");
-    g->indent--; line(g,"}"); g->indent--; line(g,"}");
     line(g,"static const char *const names[] = {"); g->indent++;
     for (int i=0;i<g->p->fn_count;i++) {
         Item *fn=g->p->all_fns[i];
-        if (!fn->package && (fn->is_test || attr(fn,"test"))) line(g,"%s,",quote(g,shown_name(g,fn)));
+        if (!fn->package && (fn->is_test || attr(fn,"test"))) line(g,"%s,",quote(g,fn->module?fmt(g,"%s::%s",fn->module,fn->source_name?fn->source_name:fn->name):shown_name(g,fn)));
     }
     line(g,"NULL"); g->indent--; line(g,"};");
     /* `#[ignore]` is not run; `#[should_panic]` passes when the test ends with a panic, with the `expected` text in it if one is given. */
-    line(g,"static const struct { bool ignored; const char *panics; } marks[] = {"); g->indent++;
+    line(g,"static const ClackTestMark marks[] = {"); g->indent++;
     for (int i=0;i<g->p->fn_count;i++) {
         Item *fn=g->p->all_fns[i];
         if (fn->package || (!fn->is_test && !attr(fn,"test"))) continue;
@@ -5948,16 +5936,34 @@ static void test_runner(CG *g) {
         line(g,"{ %s, %s },",attr(fn,"ignore")?"true":"false",panics);
     }
     line(g,"{ false, NULL }"); g->indent--; line(g,"};");
+    /* The arguments of a Rust test program: text that a name must have, or be with --exact; --skip; --ignored, --include-ignored; --list; and
+     * --nocapture, which shows what a test prints. One test asked for that way runs in this very program, so that how it ends is how the
+     * program ends. Tests run one after the other whatever --test-threads says. */
+    line(g,"static bool chosen[sizeof names / sizeof *names];");
+    line(g,"ClackTestArgs asked = clack_test_args(argc, argv, names, marks, chosen);");
+    line(g,"if (asked.leave) return asked.status;");
+    line(g,"bool json = asked.json, show = asked.show;");
+    int count=0;
+    line(g,"if (asked.one >= 0) switch (asked.one) {"); g->indent++;
+    for (int i=0;i<g->p->fn_count;i++) {
+        Item *fn=g->p->all_fns[i];
+        if (fn->package || (!fn->is_test && !attr(fn,"test"))) continue;
+        line(g,"case %d: {",count++); g->indent++;
+        exit_status(g,fn,true);
+        g->indent--; line(g,"}");
+    }
+    line(g,"default: return 2;");
+    g->indent--; line(g,"}");
     sb_push_str(g->out,
         "    const char *mode = getenv(\"CLACK_TEST_JSON\");\n"
-        "    bool json = mode && !strcmp(mode, \"1\");\n"
-        "    for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], \"--json\")) json = true;\n"
-        "    int passed = 0, failed = 0, ignored = 0;\n"
+        "    if (mode && !strcmp(mode, \"1\")) json = true;\n"
+        "    int passed = 0, failed = 0, ignored = 0, shown = 0;\n"
         "    if (json) printf(\"{\\\"schema_version\\\":\\\"" CLACK_SCHEMA_VERSION "\\\",\\\"tests\\\":[\");\n"
         "    for (int i = 0; names[i]; ++i) {\n"
-        "        if (marks[i].ignored) {\n"
+        "        if (!chosen[i]) continue;\n"
+        "        if (marks[i].ignored && !asked.ignored) {\n"
         "            ++ignored;\n"
-        "            if (json) printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"status\\\":\\\"IGNORED\\\",\\\"duration_ns\\\":0}\", i ? \",\" : \"\", names[i]);\n"
+        "            if (json) printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"status\\\":\\\"IGNORED\\\",\\\"duration_ns\\\":0}\", shown++ ? \",\" : \"\", names[i]);\n"
         "            else printf(\"IGNORED %s\\n\", names[i]);\n"
         "            continue;\n"
         "        }\n"
@@ -5979,11 +5985,12 @@ static void test_runner(CG *g) {
         "        if (ok) ++passed; else ++failed;\n"
         "        if (json) {\n"
         "            printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"status\\\":\\\"%s\\\",\\\"duration_ns\\\":%lld}\",\n"
-        "                   i ? \",\" : \"\", names[i], ok ? \"PASS\" : \"FAIL\", ns);\n"
+        "                   shown++ ? \",\" : \"\", names[i], ok ? \"PASS\" : \"FAIL\", ns);\n"
         "        } else {\n"
         "            printf(\"%s %s (%lld ns)\\n\", ok ? \"PASS\" : \"FAIL\", names[i], ns);\n"
-        "            if (!ok && r.stdout_str.len) clack_io_print(r.stdout_str);\n"
-        "            if (!ok && r.stderr_str.len) clack_io_eprintln(r.stderr_str);\n"
+        "            if ((!ok || show) && r.stdout_str.len) clack_io_print(r.stdout_str);\n"
+        "            clack_io_flush();  /* in order, and what is slow or hangs is seen at once */\n"
+        "            if ((!ok || show) && r.stderr_str.len) clack_io_eprintln(r.stderr_str);\n"
         "        }\n"
         "        clack_str_drop(&program); clack_str_drop(&cwd);\n"
         "        clack_str_drop(&flag); clack_str_drop(&id); clack_vec_drop(&args);\n"

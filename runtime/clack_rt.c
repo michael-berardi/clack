@@ -5059,4 +5059,47 @@ void clack_thread_ends(void) {  /* releasing one may make another */
     for (AtEnd *a; (a = at_end); free(a)) { at_end = a->next; a->end(a->of); }
 }
 void clack_once_done(int64_t *once) { atomic_store_explicit((_Atomic int64_t *)once, 2, memory_order_release); }
+
+/* The arguments of a Rust test program: text that a name must have, or be with --exact; --skip; --ignored, --include-ignored; --list; and
+ * --nocapture, which shows what a test prints. One test asked for that way runs in this very program, so that how it ends is how the
+ * program ends. Tests run one after the other whatever --test-threads says. */
+ClackTestArgs clack_test_args(int argc, char **argv, const char *const *names, const ClackTestMark *marks, bool *chosen) {
+    ClackTestArgs r = {.one = -1};
+    bool exact = false, list = false, only = false, filters = false;
+    if (argc == 3 && !strcmp(argv[1], "--clack-test-id")) { r.one = atoi(argv[2]); return r; }
+    for (int i = 1; i < argc; ++i) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--json")) r.json = true;
+        else if (!strcmp(a, "--exact")) exact = true;
+        else if (!strcmp(a, "--nocapture") || !strcmp(a, "--no-capture")) r.show = true;
+        else if (!strcmp(a, "--list")) list = true;
+        else if (!strcmp(a, "--ignored")) only = r.ignored = true;
+        else if (!strcmp(a, "--include-ignored")) r.ignored = true;
+        else if (!strcmp(a, "--skip") || !strcmp(a, "--test-threads")) {
+            if (++i < argc) continue;
+            fprintf(stderr, "%s needs a value\n", a); r.leave = true; r.status = 2; return r;
+        } else if (!strncmp(a, "--skip=", 7) || !strncmp(a, "--test-threads=", 15) || !strcmp(a, "--")) continue;
+        else if (*a == '-') { fprintf(stderr, "a test program has no option %s\n", a); r.leave = true; r.status = 2; return r; }
+        else filters = true;
+    }
+    int count = 0, last = -1;
+    for (int t = 0; names[t]; ++t) {
+        bool in = !filters, out = false;
+        for (int i = 1; i < argc; ++i) {
+            const char *a = argv[i], *skip = NULL;
+            if (!strcmp(a, "--test-threads")) { ++i; continue; }
+            if (!strcmp(a, "--skip")) skip = argv[++i];
+            else if (!strncmp(a, "--skip=", 7)) skip = a + 7;
+            else if (*a == '-') continue;
+            const char *text = skip ? skip : a;
+            if (exact ? !strcmp(names[t], text) : strstr(names[t], text) != NULL) { if (skip) out = true; else in = true; }
+        }
+        if (!in || out || (only && !marks[t].ignored)) continue;
+        chosen[t] = true; ++count; last = t;
+        if (list) printf("%s: test\n", names[t]);
+    }
+    if (list) { r.leave = true; return r; }
+    if (count == 1 && r.show && !r.json && !marks[last].panics && (!marks[last].ignored || r.ignored)) r.one = last;
+    return r;
+}
 #endif

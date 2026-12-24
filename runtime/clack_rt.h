@@ -745,6 +745,15 @@ typedef struct ClackCmdOutput {
 } ClackCmdOutput;
 
 ClackCmdOutput clack_proc_run(ClackString program, ClackVec args, ClackString cwd);
+
+/* What the arguments of a test program ask for. */
+typedef struct ClackTestMark { bool ignored; const char *panics; } ClackTestMark;
+typedef struct ClackTestArgs {
+    bool json, show, ignored;  /* show: what tests print too; ignored: run those with #[ignore] too */
+    bool leave; int status;    /* there is nothing to run */
+    int one;                   /* the one test to run in this very program, or -1 */
+} ClackTestArgs;
+ClackTestArgs clack_test_args(int argc, char **argv, const char *const *names, const ClackTestMark *marks, bool *chosen);
 ClackCmdOutput clack_proc_run_timeout(ClackString program, ClackVec args, ClackString cwd, int64_t timeout_ms);
 ClackString clack_proc_run_batch(ClackString cmds_json, int64_t max_parallel);
 int64_t clack_proc_shell(ClackString cmd);
