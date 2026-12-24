@@ -453,6 +453,7 @@ static const char *const clack_generic_library[] = {
     "fn get_mut__<T>(v: &mut Vec<T>, i: usize) -> Option<&mut T> { if i < v.len() { Some(&mut v[i]) } else { None } }\n",
     "fn map_get__<V>(m: &Map<String, V>, k: &str) -> Option<&V> { if m.contains_key(k) { Some(&m[k]) } else { None } }\n",
     "fn map_remove__<V: Default>(m: &mut Map<String, V>, k: &str) -> Option<V> { if !m.contains_key(k) { return None; } let mut was = V::default(); swap__(&mut m[k], &mut was); m.remove(k); Some(was) }\n",
+    "fn map_extend__<V>(m: &mut Map<String, V>, more: Map<String, V>) { for (k, v) in more { m.insert(k, v); } }\n",
     "fn map_insert__<V>(m: &mut Map<String, V>, k: String, v: V) -> Option<V> { if m.contains_key(&k) { let mut was = v; swap__(&mut m[&k], &mut was); return Some(was); } m.insert(k, v); None }\n",
     "fn map_get_mut__<V>(m: &mut Map<String, V>, k: &str) -> Option<&mut V> { if m.contains_key(k) { Some(&mut m[k]) } else { None } }\n",
     "fn vec_new__<T>() -> Vec<T> { Vec::new() } fn map_new__<K, V>() -> Map<K, V> { Map::new() } fn string_new__() -> String { String::new() }\n",

@@ -1825,6 +1825,13 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         }
     }
     if (eq(n, "extend") && e->arg_count == 1 && type_item(g, base) && in_library(g, type_item(g, base)) && base->arg_count && find_method(g, base, "extend", NULL, &f) && !(g->fn && in_library(g, g->fn))) copied_into(g, e, base);
+    if (eq(n, "extend") && e->arg_count == 1 && is(base, "Map") && !walks(g, e->args[0])) {  /* a whole map goes into another */
+        T *more = resolve(infer(g, e->args[0], NULL));
+        if (more && more->kind != TY_REF && is(more, "Map")) {
+            Expr *to = resolve(on)->kind == TY_REF ? callee(e) : unary(g, TOK_AMP, true, callee(e)), *in = e->args[0]; struct Site *s = e->site; Expr *f = name_expr(g, "map_extend__", e->span); f->names_item = true;
+            *e = *call_expr(g, f, to, e->span); ADD(e->args, e->arg_count, in); e->site = s; return infer(g, e, want);
+        }
+    }
     if (eq(n, "extend") && e->arg_count == 1 && cased(g, e->args[0])) { Expr *of = e->args[0]; e->args[0] = method_expr(g, of, "chars", NULL, of->span); }
     if (eq(n, "extend") && e->arg_count == 1 && (text(base) || element(base) || in_library(g, type_item(g, base))) && is(plain(infer(g, e->args[0], NULL)), "Option")) {  /* one or none */
         Expr *of = e->args[0]; e->args[0] = method_expr(g, of, "many__", NULL, of->span);

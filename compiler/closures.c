@@ -1385,7 +1385,7 @@ static int gives(Expr *e) {
     return 0;
 }
 /* `let mut it = v.iter();` that `next()` and the like are called on later: a list of what is still to come, the next one last. */
-static const char *const steps[]={"next","peek","next_if","next_back","by_ref","as_str",NULL};
+static const char *const steps[]={"next","nth","peek","next_if","next_back","by_ref","as_str",NULL};
 static bool steps_on(X *x,Expr *e,void *name) {
     if (e->kind==EXPR_CLOSURE) return within(x,e->rhs,steps_on,name);
     return e->kind==EXPR_METHOD_CALL && one_of(e->method_name,steps) && is_var(receiver(e),name);
