@@ -637,6 +637,7 @@ static bool own_method(CG *g,Text name,bool changing);
 static bool is_found(CG *g,Expr *e) {
     if (!e || e->kind!=EXPR_METHOD_CALL || e->arg_count!=1 || !(eq(e->method_name,"find") || eq(e->method_name,"rfind"))) return false;
     Text on=operand(e)->resolved_type; while (on && *on=='&') on+=!strncmp(on,"&mut ",5)?5:1;
+    if (e->of_lists && (!on || eq(on,"_"))) return true;  /* generic.c knows */
     return on && strcmp(on,"_")?eq(on,"String") || eq(on,"str"):!own_method(g,e->method_name,false);
 }
 static Value expr(CG *g,Expr *e,Text expected);
@@ -3072,7 +3073,7 @@ static Expr *start_of(CG *g,Expr *e) {
     case EXPR_METHOD_CALL: {
         bool found=false;
         for (int i=0;inside[i];i++) found|=eq(e->method_name,inside[i]);
-        if (!found || own_method(g,e->method_name,false)) return NULL;
+        if (!found || (!e->of_lists && own_method(g,e->method_name,false))) return NULL;
         e=e->lhs?e->lhs:e->callee?e->callee:e->rhs; break;
     }
     default:return NULL;

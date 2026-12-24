@@ -735,7 +735,7 @@ static Pattern *single_pattern(Parser *p) {
             pat->kind = PAT_ENUM;
             if (sep) { sep[-1] = 0; pat->variant = sep + 1; }
             else pat->variant = path;
-            if (sep) APPEND(p, p->module->pats, p->module->pat_count, pat);
+            APPEND(p, p->module->pats, p->module->pat_count, pat);
             if (eat(p, TOK_LPAREN)) subpatterns(p, pat, false);
             else if (eat(p, TOK_LBRACE)) subpatterns(p, pat, true);
         } else {

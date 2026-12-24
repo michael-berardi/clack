@@ -1641,7 +1641,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     }
     if (type_item(g, base) && !field_of(g, base, n) && !eq(n, "clone")) {  /* a method of what it derefs to */
         Expr *look_ = callee(e); T *to = dereferenced(g, &look_, base, false);
-        if (to) { bool there = find_method(g, plain(to), n, NULL, &f); return method_on(g, e, base_dereferenced(g, e, on, there ? changes_it(&f, n) : clack_mutates_receiver(n)), want, done); }
+        if (to) { bool there = find_method(g, plain(to), n, NULL, &f); return method_on(g, e, base_dereferenced(g, e, on, there ? changes_it(&f, n) : clack_mutates_receiver(n) || eq(n, "get_or_insert_with") || eq(n, "retain") || eq(n, "sort_by") || eq(n, "sort_by_key") || eq(n, "sort_unstable_by") || eq(n, "sort_unstable_by_key")), want, done); }
     }
     T *field = field_of(g, base, n), *args, *ret;
     (void)field; (void)args; (void)ret;
@@ -3682,6 +3682,25 @@ static Item *serde_copy(G *g, Item *fn, T *a, T *b, T *ret, Span at) {
     for (int i = 0; i < fn->bound_count; ++i) oblige(g, inst(g, fn->bounds[i].of, s), inst(g, fn->bounds[i].trait, s), at, source(fn));
     return fn_copy(g, fn, s, NULL, false, NULL, at);
 }
+/* `#[serde(default)]`, without a function. */
+static bool says_default(const StructField *f) {
+    for (int i = 0; i < f->attr_count; ++i) if (eq(f->attrs[i].name, "serde") && f->attrs[i].arg)
+        for (const char *c = strstr(f->attrs[i].arg, "default"); c; c = strstr(c + 1, "default")) {
+            const char *after = c + 7; while (*after == ' ') ++after;
+            if ((c == f->attrs[i].arg || !(isalnum((unsigned char)c[-1]) || c[-1] == '_' || c[-1] == '"')) && (!*after || *after == ',')) return true;
+        }
+    return false;
+}
+/* `skip_serializing_if = "HashMap::is_empty"`: a method of a type of the library. */
+static Item *skips(G *g, StructField *f, T *of) {
+    for (int i = 0; i < f->attr_count; ++i) if (eq(f->attrs[i].name, "serde") && f->attrs[i].arg) {
+        const char *c = strstr(f->attrs[i].arg, "skip_serializing_if"); if (!c || !(c = strchr(c, '"'))) continue;
+        size_t len = strcspn(++c, "\""); const char *n = NULL; for (size_t k = 0; k + 1 < len; ++k) if (c[k] == ':' && c[k + 1] == ':') n = c + k + 2;
+        Found d; bool natural; if (!n) continue;
+        if (find_method(g, of, arena_strndup(g->a, n, (size_t)(c + len - n)), NULL, &d) && d.im && !d.im->assumed && in_library(g, d.fn) && d.fn->param_count == 1) return meant(g, d.fn, d.im, fresh(g, d.fn, of, d.sub), of, NULL, f->span, &natural);
+    }
+    return NULL;
+}
 static void serde_fields(G *g, StructField *f, int n) {
     T *to = named(g, "JsonWriter__", 0, NULL, NULL), *from = named(g, "JsonReader__", 0, NULL, NULL);
     for (int i = 0; i < n; ++i) {
@@ -3690,6 +3709,10 @@ static void serde_fields(G *g, StructField *f, int n) {
         f[i].write_fn = serde_copy(g, f[i].write_fn, lent, to, NULL, f[i].span);
         f[i].read_fn = serde_copy(g, f[i].read_fn, from, NULL, f[i].type, f[i].span);
         f[i].default_fn = serde_copy(g, f[i].default_fn, NULL, NULL, f[i].type, f[i].span);
+        Found d; bool natural; T *of = resolve(f[i].type);  /* a map of the library: nothing else may ask for its `default` */
+        if (!f[i].skip_if && type_item(g, of) && in_library(g, type_item(g, of))) f[i].skip_if = skips(g, &f[i], of);
+        if (!f[i].default_fn && says_default(&f[i]) && type_item(g, of) && !element(of) && !text(of) && find_method(g, of, "default", named(g, "Default", 0, NULL, NULL), &d) && d.im && !d.im->assumed && in_library(g, d.fn))
+            f[i].default_fn = meant(g, d.fn, d.im, fresh(g, d.fn, of, d.sub), of, NULL, f[i].span, &natural);
     }
 }
 void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHost *h, DiagList *d) {
