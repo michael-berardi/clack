@@ -831,6 +831,7 @@ typedef struct ClosureEnv {
     void (*named)(void *,Expr *);                    /* makes the name of a function mean that wherever it is written */
     Item *(*here)(void *);                           /* the function whose names are used here */
     int (*is_chain)(void *,const char *);            /* the variable holds what a chain gave: 1 in its order, 2 what is still to come, the next one last */
+    void (*constant)(void *,Pattern *,Item *in);     /* a name in a pattern that is a constant for that function (NULL: the one at hand) becomes its value */
     bool (*is_fn)(void *,Expr *);                    /* this name is one of a function of the program */
     bool (*own_type)(void *,const char *);           /* this is a type of the program */
     ModuleAst **ready;                               /* what closures.c has in Clack, once it is read */

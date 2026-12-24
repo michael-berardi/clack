@@ -32,6 +32,7 @@ typedef struct Inner {
     const char *name;
     char *known;
     const char *path;
+    bool constant;  /* a `const`: in a pattern it is its value */
 } Inner;
 typedef struct TypeParam { struct TypeParam *up; const char *name; bool lasts; /* `T: 'static` */ } TypeParam;
 typedef struct Parser {
@@ -169,6 +170,7 @@ static char *own_name(Parser *p, char *n) {
     if (known_as(p, n) != n) fail(p, "this is also the name of an item in the same function; give one of them another name");
     return n;
 }
+static bool inner_constant(Parser *p, const char *known) { for (Inner *in = p->inner; in; in = in->up) if (!strcmp(in->known, known)) return in->constant; return false; }
 static char *path_name(Parser *p) {
     int from = p->pos;
     char *first = name(p), *known = known_as(p, first);
@@ -792,7 +794,7 @@ static Pattern *single_pattern(Parser *p) {
             else if (eat(p, TOK_LPAREN)) subpatterns(p, pat, false);
             else if (eat(p, TOK_LBRACE)) subpatterns(p, pat, true);
         } else {
-            own_name(p, text(p, &p->tokens->items[from]));
+            if (!inner_constant(p, path)) own_name(p, text(p, &p->tokens->items[from]));
             pat->kind = PAT_IDENT;
             if (*path >= 'A' && *path <= 'Z') APPEND(p, p->module->pats, p->module->pat_count, pat);  /* perhaps a variant */
             if (kind(p) == TOK_DOTDOT || kind(p) == TOK_DOTDOTEQ) { p->pos = from; pat->value = path_expr(p, false); pattern_range(p, pat); }
@@ -1109,7 +1111,7 @@ static void inner_items(Parser *p) {
         if (had != first) continue;  /* the other side of a `cfg` */
         Inner *in = NEW(p, Inner);
         size_t size = n->len + 32;
-        *in = (Inner){.up = p->inner, .name = text(p, n), .known = arena_alloc(p->arena, size)};
+        *in = (Inner){.up = p->inner, .name = text(p, n), .known = arena_alloc(p->arena, size), .constant = k == TOK_CONST};
         snprintf(in->known, size, "%s__%d_%d", in->name, p->module->file_id, ++p->inner_count);
         p->inner = in;
     }

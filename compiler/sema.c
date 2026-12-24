@@ -2683,6 +2683,7 @@ static Item *closure_taker(void *at,Expr *e,char **type,bool *refers) {
 static void closure_named(void *at,Expr *e) { if (e->path_len<2 && !e->names_item && bound(at,ename(e))) return;  /* a closure that a name of this function holds */
     if (named_fn(at,e,ename(e),true)) e->handed_over=true; }
 static Item *closure_here(void *at) { return ((Sema *)at)->fn; }
+static void closure_constant(void *at,Pattern *p,Item *in) { Sema *s=at; Item *was=s->fn; if (in) s->fn=in; constant_pattern(s,p); s->fn=was; }
 /* `for x in o` and `.. in o.iter()` of an Option or a Result: a loop over a list of one or none. */
 static void over_option(Sema *s,Expr *e) {
     Expr *on=e; bool lent=false,mut=false;
@@ -2697,7 +2698,7 @@ static void over_option(Sema *s,Expr *e) {
 }
 static ClosureEnv closure_env(Sema *s) {
     return (ClosureEnv){.a=s->a,.d=s->d,.sema=s,.serial=&s->serial,.type_of=closure_type,.held=closure_held,.local=closure_local,.found=closure_found,.copied=closure_copied,
-        .any_own=closure_any_own,.own=closure_own,.takes=closure_takes,.is_chain=closure_chain,.taker=closure_taker,.named=closure_named,.here=closure_here,.is_fn=closure_fn,.own_type=closure_type_own,.ready=&s->ready};
+        .any_own=closure_any_own,.own=closure_own,.takes=closure_takes,.is_chain=closure_chain,.taker=closure_taker,.named=closure_named,.here=closure_here,.constant=closure_constant,.is_fn=closure_fn,.own_type=closure_type_own,.ready=&s->ready};
 }
 /* The type that is written where e goes, for the expressions in it that ask for that. */
 static void wanted(Expr *e,TypeExpr *t) {

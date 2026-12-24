@@ -1,0 +1,2 @@
+const P: &str = "p"; const N: i64 = 4;
+fn main() { let v = vec!["p", "k"]; println!("{:?}", v.iter().map(|s| matches!(*s, P)).collect::<Vec<_>>()); println!("{:?}", [4, 5].iter().map(|n| match *n { N => 1, _ => 2 }).collect::<Vec<i32>>()); let f = |s: &str| match s { P => 1, _ => 0 }; println!("{} {}", f("p"), f("k")); println!("{:?}", vec![4, 5].into_iter().filter(|n| matches!(n, &N)).count()); }
