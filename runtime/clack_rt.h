@@ -804,6 +804,7 @@ typedef struct ClackStopOps {
     void (*holds)(int64_t lock, void (*give)(int64_t), bool taken);  /* a lock that is given back when the task that has it panics */
 } ClackStopOps;
 extern const ClackStopOps *clack_stop_ops;
+#ifndef __cplusplus
 /* What a function has at hand that has a `drop`, in a program with tasks: where a task panics, it runs for each, the newest first. */
 typedef struct ClackKept { struct ClackKept *up; void *at; void (*end)(void *); } ClackKept;
 extern _Thread_local ClackKept *clack_kept;
@@ -816,6 +817,7 @@ static inline void clack_keep(ClackKept **list, ClackKept *k, void *at, void (*e
     *list = k;
 }
 static inline void clack_let_go(ClackKept **list, ClackKept *k) { *(list ? list : &clack_kept) = k->up; }
+#endif
 #if defined(__GNUC__) || defined(__clang__)
 #define CLACK_STOP_OPS __atomic_load_n(&clack_stop_ops, __ATOMIC_ACQUIRE)
 #else
