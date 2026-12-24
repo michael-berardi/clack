@@ -36,6 +36,7 @@ typedef struct {
     int loops; bool failed;
     Free *seen; bool watch;
     const char *self;    /* a body from another type is copied: what `Self` is there */
+    char *label; bool body;  /* the label of the loop that is written out goes to the one its body has just been put into */
     bool ready;          /* it is one of the library's: what goes wrong in it is the call's */
     bool other;          /* it is from another function: a variable here is not what a name in it means */
 } X;
@@ -100,12 +101,26 @@ static TypeExpr *copy_type(X *x,TypeExpr *t) {
     return r;
 }
 static Expr *copy(X *x,Expr *e,const Subst *s);
+/* The names a side of `|` has got are those that the first side has for the same. */
+static void same_names(X *x,Pattern *p,const Subst *own,const Subst *first,const Subst *end) {
+    if ((p->kind==PAT_IDENT || p->kind==PAT_AT) && p->name) for (const Subst *k=own;k && k!=end;k=k->next) if (eq(k->to->str_val,p->name)) {
+        for (const Subst *f=first;f && f!=end;f=f->next) if (eq(f->from,k->from)) { p->name=f->to->str_val; break; }
+        break;
+    }
+    for (int i=0;i<p->sub_count;i++) same_names(x,p->subpats[i],own,first,end);
+}
 /* A copy of a pattern; each name it gives is a new one, and stands for that from here on. */
 static Pattern *copy_pattern(X *x,Pattern *p,const Subst **s) {
     if (!p) return NULL;
     Pattern *r=arena_alloc(x->a,sizeof(*r)); *r=*p; if (x->ready) r->span=x->at;
+    if (p->kind==PAT_OR) {  /* each side gives the same names */
+        const Subst *first=*s; r->subpats=arena_alloc(x->a,sizeof(*r->subpats)*(size_t)p->sub_count);
+        for (int i=0;i<p->sub_count;i++) { const Subst *in=*s; r->subpats[i]=copy_pattern(x,p->subpats[i],&in); if (i) same_names(x,r->subpats[i],in,first,*s); else first=in; }
+        *s=first; return r;
+    }
     if (x->self && p->kind==PAT_ENUM && eq(p->name,"Self")) r->name=(char *)x->self;
-    if (p->kind==PAT_IDENT && p->name && strcmp(p->name,"_")) {
+    if (x->self && p->kind==PAT_STRUCT && eq(p->name,"Self")) r->name=(char *)x->self;
+    if ((p->kind==PAT_IDENT || p->kind==PAT_AT) && p->name && strcmp(p->name,"_")) {
         r->name=fresh(x,p->name);
         Subst *n=arena_alloc(x->a,sizeof(*n)); *n=(Subst){p->name,id(x,r->name),*s}; *s=n;
     }
@@ -163,7 +178,7 @@ static Expr *copy(X *x,Expr *e,const Subst *s) {
     }
     Expr *r=arena_alloc(x->a,sizeof(*r)); *r=*e;
     if (x->ready) r->span=x->at;
-    r->resolved_type=e->kind==EXPR_INT || e->kind==EXPR_FLOAT?e->resolved_type:NULL; r->full=NULL; r->checked=false;
+    r->resolved_type=e->kind==EXPR_INT || e->kind==EXPR_FLOAT?e->resolved_type:NULL; r->full=NULL; r->checked=r->window=false; r->exits=NULL; r->exit_count=0;
     if (e->path_len) { r->path_segs=arena_alloc(x->a,sizeof(char *)*(size_t)e->path_len); memcpy(r->path_segs,e->path_segs,sizeof(char *)*(size_t)e->path_len); }
     if (x->other && plain_ident(e) && (x->v->local(x->v->sema,name_of(e),NULL) || x->v->held(x->v->sema,name_of(e)))) r->names_item=true;
     if (x->self) {
@@ -240,22 +255,31 @@ static bool has_leave(X *x,Expr *e) {
     if (e->here) return false;  /* what leaves in there leaves only that */
     return within(x,e,leaves,NULL);
 }
-/* A `break` or `continue` of a loop around e; with `stop`, a `break` also sets that. */
-static Expr *loose(X *x,Expr *e,const char *stop) {
+/* A `break` or `continue` of a loop around e; with `stop`, a `break` also sets that. A labelled block is a loop that only its label names. */
+typedef struct Inside { const Expr *loop; const struct Inside *up; } Inside;
+static bool stays(const Inside *in,const Expr *e) {
+    for (;in;in=in->up) if (e->label?eq(in->loop->label,e->label):!in->loop->labelled_block) return true;
+    return false;
+}
+static Expr *loose_in(X *x,Expr *e,const char *stop,const Inside *in);
+static Expr *loose(X *x,Expr *e,const char *stop) { return loose_in(x,e,stop,NULL); }
+static Expr *loose_in(X *x,Expr *e,const char *stop,const Inside *in) {
     if (!e || e->kind==EXPR_CLOSURE) return NULL;
-    if (e->kind==EXPR_BREAK || e->kind==EXPR_CONTINUE) {
+    if ((e->kind==EXPR_BREAK || e->kind==EXPR_CONTINUE) && !stays(in,e)) {
         if (stop && e->kind==EXPR_BREAK) {
-            Expr *b=block(x),*cur=x->cur,*out=mk(x,EXPR_BREAK); out->span=e->span; x->cur=b; set(x,stop,TOK_EQ,truth(x,true)); run(x,out); x->cur=cur; *e=*b;
+            Expr *b=block(x),*cur=x->cur,*out=mk(x,EXPR_BREAK); out->span=e->span; out->label=e->label; out->lhs=e->lhs; out->rhs=e->rhs; x->cur=b; set(x,stop,TOK_EQ,truth(x,true)); run(x,out); x->cur=cur; *e=*b;
         }
         return e;
     }
-    bool loop=e->kind==EXPR_FOR || e->kind==EXPR_WHILE || e->kind==EXPR_LOOP; Expr *found=NULL,*one;
-    Expr *parts[]={e->lhs,e->rhs==e->then_branch?NULL:e->rhs,e->callee,e->cond,e->for_iter,loop?NULL:e->then_branch,e->else_branch,loop?NULL:e->tail_expr};
-    for (size_t i=0;i<sizeof(parts)/sizeof(*parts);i++) if ((one=loose(x,parts[i],stop)) && !(found && found->kind==EXPR_BREAK)) found=one;
-    for (int i=0;i<e->arg_count;i++) if ((one=loose(x,e->args[i],stop))) found=one;
-    for (int i=0;i<e->field_count;i++) if ((one=loose(x,e->fields[i].value,stop))) found=one;
-    for (int i=0;i<e->arm_count;i++) { if ((one=loose(x,e->arms[i].guard,stop))) found=one; if ((one=loose(x,e->arms[i].body,stop))) found=one; }
-    for (int i=0;i<e->stmt_count;i++) { if ((one=loose(x,e->stmts[i]->let_init,stop))) found=one; if ((one=loose(x,e->stmts[i]->expr,stop))) found=one; }
+    bool loop=e->kind==EXPR_FOR || e->kind==EXPR_WHILE || e->kind==EXPR_LOOP; Expr *found=NULL,*one; Inside here={e,in};
+    Expr *parts[]={e->lhs,e->rhs==e->then_branch?NULL:e->rhs,e->callee,e->cond,e->for_iter,NULL,e->else_branch,NULL};
+    for (size_t i=0;i<sizeof(parts)/sizeof(*parts);i++) if ((one=loose_in(x,parts[i],stop,in)) && !(found && found->kind==EXPR_BREAK)) found=one;
+    if ((one=loose_in(x,e->then_branch,stop,loop?&here:in)) && !(found && found->kind==EXPR_BREAK)) found=one;
+    if (e->tail_expr!=e->then_branch && (one=loose_in(x,e->tail_expr,stop,loop?&here:in)) && !(found && found->kind==EXPR_BREAK)) found=one;
+    for (int i=0;i<e->arg_count;i++) if ((one=loose_in(x,e->args[i],stop,in))) found=one;
+    for (int i=0;i<e->field_count;i++) if ((one=loose_in(x,e->fields[i].value,stop,in))) found=one;
+    for (int i=0;i<e->arm_count;i++) { if ((one=loose_in(x,e->arms[i].guard,stop,in))) found=one; if ((one=loose_in(x,e->arms[i].body,stop,in))) found=one; }
+    for (int i=0;i<e->stmt_count;i++) if (e->stmts[i]) { if ((one=loose_in(x,e->stmts[i]->let_init,stop,in))) found=one; if ((one=loose_in(x,e->stmts[i]->expr,stop,in))) found=one; }
     return found;
 }
 /* What is done with the variable `n` in e. `value`: e itself goes to somebody. */
@@ -366,9 +390,10 @@ static Elem kept(X *x,Elem v,const char *base) {
 }
 /* `lent`: the closure gets a `&` to the value, which stands here for itself. */
 static void bind(X *x,const Param *p,Pattern *q,int refs,Elem v,bool lent,const Subst **s) {
+    for (;q->kind==PAT_REF;q=q->subpats[0]) refs++;
     if (lent && refs) refs--;
     if (q->kind==PAT_TUPLE && q->sub_count==2 && v.two) {
-        for (int i=0;i<2;i++) bind(x,NULL,q->subpats[i],q->subpats[i]->refs,v.two[i],false,s);
+        for (int i=0;i<2;i++) bind(x,NULL,q->subpats[i],0,v.two[i],false,s);
         return;
     }
     TypeExpr *t=p?p->type:NULL;
@@ -405,7 +430,7 @@ static Expr *apply(X *x,Expr *f,Elem *args,int n,bool lent) {
     Expr *out=loose(x,c->rhs,NULL);
     if (out) { fail(x,out->span,"CL3013",out->kind==EXPR_BREAK?"`break` outside a loop":"`continue` outside a loop","It is in a closure, and cannot reach a loop around that."); return mk(x,EXPR_TUPLE); }
     const Subst *s=NULL;
-    for (int i=0;i<n;i++) bind(x,&c->closure_params[i],c->closure_params[i].pat,c->closure_params[i].refs,args[i],lent,&s);
+    for (int i=0;i<n;i++) bind(x,&c->closure_params[i],c->closure_params[i].pat,0,args[i],lent,&s);
     Expr *body=copy(x,c->rhs,s);
     if (c->home && c->home!=x->v->here(x->v->sema)) {  /* its names are those of where it was made */
         if (body->kind!=EXPR_BLOCK || body->home) body=with_tail(x,body);
@@ -615,6 +640,7 @@ static Expr *body(X *x,Stage *s,Elem v,End *end,Expr *into) {
     x->loops--; x->cur=cur; return into;
 }
 static void put_loop(X *x,Expr *loop) {
+    if (x->body) { loop->label=x->label; x->body=false; }
     run(x,loop);
     for (Home *h=x->home;h;h=h->up) if (h->stop && x->loops>h->loops) {
         Expr *b=block(x),*cur=x->cur; x->cur=b; run(x,mk(x,EXPR_BREAK)); x->cur=cur; run(x,when(x,id(x,h->stop),b,NULL));
@@ -852,7 +878,7 @@ static void finish(X *x,Elem v,End *end) {
         }
         for (int i=from;i<b->stmt_count;i++) ADD(x->a,x->cur->stmts,x->cur->stmt_count,b->stmts[i]);
         if (b->tail_expr) run(x,b->tail_expr);
-        return;
+        x->body=true; return;
     }
     default: return;
     }
@@ -949,6 +975,7 @@ static bool expand_chain(const ClosureEnv *v,Expr *e) {
     else if (adapter(e)!=NO_STAGE) { on=e; k=COLLECT; stored=true; }
     else return false;
     if (!iterates(x,on) || (!loop && !from_library(x,e))) return false;
+    if (loop) x->label=e->label;
     if (loop && e->invariant_expr) { fail(x,e->span,"CL3003","a loop over a chain has no invariant",NULL); return true; }
     End end={.kind=k,.body=loop?e->then_branch:NULL,.var=e->for_var,.f=!loop && !stored && e->arg_count?e->args[e->arg_count-1]:NULL};
     Expr *fs[32]; int n=0;
@@ -1318,7 +1345,7 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
             if (a->kind==EXPR_CLOSURE) {
                 a=own_captures(x,a); if (!a->home) a->home=v->here(v->sema);
                 if (!a->closure_ret && t->inner && whole_type(t->inner) && !(t->inner->kind==TY_REF)) a->closure_ret=t->inner;  /* what it gives is said by the function */
-                for (int k=0;k<t->arg_count;k++) if (!a->closure_params[k].type && whole_type(t->args[k]) && t->args[k]->kind!=TY_REF && !a->closure_params[k].refs && a->closure_params[k].pat->kind==PAT_IDENT) a->closure_params[k].type=t->args[k];
+                for (int k=0;k<t->arg_count;k++) if (!a->closure_params[k].type && whole_type(t->args[k]) && t->args[k]->kind!=TY_REF && a->closure_params[k].pat->kind==PAT_IDENT) a->closure_params[k].type=t->args[k];
             }
             to=a;
         } else {

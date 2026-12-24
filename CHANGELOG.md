@@ -2,8 +2,24 @@
 
 ## Unreleased
 
+### Added
 - **Closures and iterator chains, as in Rust** ([guide](docs/guide.md#closures)): `v.iter().filter(|x| ..).map(|x| ..).collect()`, the closure methods of `Option`, `Result`, lists, maps and text, closures in variables, and functions that take one (`impl Fn(..)`, `&dyn Fn(..)`). The compiler writes them out as plain loops, and the borrow checker applies its rules to what they do.
 - `as_ref()`, `as_mut()` and `as_deref()` of an `Option` or a `Result`, and `for x in option`.
+- **Patterns as in Rust:** structs (`P { a, b: x, .. }`, `P(a, b)`), patterns inside patterns, `|` at any depth, `name @ pattern`, `ref`, `ref mut`, `&x`, `[first, .., last]`, `..`, in parameters and in `for`; `matches!` with `|` and `if`.
+- `if let` and `while let` chains with `&&`; labelled `break` and `continue`, labelled blocks, `break value`; lifetimes are accepted.
+- A name bound by `match`, `let` or `for` through a `&` is a reference into what is there, so it can be returned or kept.
+- Two fields of a struct inside a struct can be borrowed at the same time.
+
+### Changed
+- **A `match` that can miss a value is refused** (`CL3004`). Tuples, numbers, text and lists were not checked, and the program stopped when no arm fitted. **Add `_` or the missing cases.**
+- **A `let` whose pattern does not always fit is refused.** `let Some(x) = o;` gave an empty value when `o` was `None`.
+- A `match` that only copies, such as `Some(n)` of an `Option<i64>`, no longer uses up what it matches.
+
+### Fixed
+- `let x = loop { break 4; };` did not work: the value of `break` was lost.
+- A guard that said no still used up the matched value.
+- An arm after an arm that is a block can start with `(` or `[`.
+- `{:?}` could stop the build with `call to undeclared function 'cl_show_..'`.
 
 ## v0.6.2 (2026-12-23)
 

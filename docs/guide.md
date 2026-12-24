@@ -214,6 +214,26 @@ The compiler writes each one out as a plain loop or `match` where it is used, so
 - **Step by step:** `let mut it = v.iter();` with `next`, `peek`, `next_if`, `next_back` and `by_ref`.
 - **`collect`** makes a `Vec`, a `String`, a `Map`, or a `Result` or `Option` of one.
 - **Lists, maps and text:** `sort_by`, `sort_by_key`, `retain`, `dedup_by_key`, `binary_search_by`, `partition_point`; `entry(..).or_insert_with(..)` and `and_modify`; `split`, `find`, `trim_matches`, `starts_with` and the like with a closure or `[',', ';']`.
+## Patterns and loops
+
+As in Rust:
+
+```clack
+let Point { x, y: up, .. } = point;            // structs, also `P(a, b)`, in `let`, parameters and `for`
+match shape {
+    Shape::Box(w, h @ 1..=9) if w > h => ..,   // guards, `@`, ranges
+    Shape::Dot(Some(1 | 2)) | Shape::None => .., // `|` at any depth, patterns inside patterns
+    Shape::Line(ref mut from, ..) => ..,        // `ref`, `ref mut`, `&x`, `..`
+    _ => ..,
+}
+match items.as_slice() { [] => .., [first, .., last] => .., [one] => .. }
+if let Some(a) = left && a > 0 && let Some(b) = right { .. }   // also `while let`
+matches!(state, State::Open | State::Half)
+let total = 'search: { for v in &list { if *v > 9 { break 'search *v; } } 0 };
+let line = loop { if let Some(l) = next() { break l; } };
+```
+
+A `match` must cover every value, and a `let`, parameter or `for` pattern must always fit, or the program is refused. `&mut p.a.x` and `&mut p.a.y` can be held at the same time.
 
 ## Scope and limits
 
@@ -227,9 +247,9 @@ The compiler writes each one out as a plain loop or `match` where it is used, so
 - A [closure](#closures) can be called, given to the library, or given to a function of yours. It cannot be kept in a struct or a list, returned, or run by a thread, and there are no trait objects (`dyn`). A function that takes a closure cannot call itself.
 - An iterator chain that you give a name (`let it = v.iter().map(..);`) is worked out at that point, not when it is used. So it must have an end, and what its closures print or change happens there.
 - A part of a text (`&s[1..]`) is a new text. A function cannot return a `&str` to a part it cut out itself; return a `String`.
-- A pattern can take apart an enum or a tuple, but not a struct. Use its fields: `p.a`.
-- Two fields of one struct can be borrowed at the same time, but not two fields of a struct inside it (`&mut p.a.x` with `&mut p.a.y`).
+- A match on whole numbers or characters needs `_`, also when its ranges cover every value.
+- `x[a..b]` is a new value, so `match &mut v[..]` is refused. Write `match v.as_mut_slice()`. The `rest` of `[first, rest @ ..]` is a copy, and cannot be named through a `&mut`.
 - In `v[i] = x`, Clack works out `i` before `x`. Rust does it the other way round, which matters if `x` changes `i`.
-- A `match` or a loop over a `&` gives copies, so you cannot keep a reference to what it binds. Use the index: `&v[i]`.
+- A name bound through a `&` is a reference into what is there when the `&` is written out (`match &x`, `for p in &v`, `v.iter()`), or is a parameter or another such name. Otherwise it is a copy and you cannot keep a reference to it, as with `let r = &x; match r { .. }`, with `map.get(..)`, and with anything that holds a `Json`. Write the type of a list that keeps them: `let mut keep: Vec<&String> = Vec::new();`.
 - The prover handles ranges, linear arithmetic and simple counting loops. It reports other facts, such as `result == x * x`, as unproved.
 - The build cache does not shrink by itself. `clack cache gc` empties it.
