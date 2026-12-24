@@ -1232,7 +1232,7 @@ static Item *ambiguous(Sema *s,Expr *e,const char *name,bool report) {
 #include "stdlib_sema.h"
 /* What a package does not mark `pub` is its own business, and may change with any version of it. */
 static void for_all_to_use(Sema *s,Item *it,const char *here,Expr *e) {
-    if (s->packages && !it->is_pub && it->package!=package_of(s,here))
+    if (s->packages && !(e && e->handed_over) && !it->is_pub && it->package!=package_of(s,here))
         error(s,"CL3011",e?e->span:(Span){0},"private to its package; only what is marked `pub` can be used from another",it->source_name);
 }
 static Item *type_named(Sema *s,const char *n);
@@ -2112,7 +2112,7 @@ static Item *closure_taker(void *at,Expr *e,char **type,bool *refers) {
     if (!f || !f->takes_closure) return NULL;
     *type=self_type(s,f); return f;
 }
-static void closure_named(void *at,Expr *e) { named_fn(at,e,ename(e),true); }
+static void closure_named(void *at,Expr *e) { if (named_fn(at,e,ename(e),true)) e->handed_over=true; }
 static Item *closure_here(void *at) { return ((Sema *)at)->fn; }
 /* `for x in o` and `.. in o.iter()` of an Option or a Result: a loop over a list of one or none. */
 static void over_option(Sema *s,Expr *e) {

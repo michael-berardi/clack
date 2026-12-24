@@ -458,6 +458,7 @@ struct Expr {
     TypeExpr *closure_ret;
     TypeExpr *result;       /* a closure: what generic.c found that it gives, where nothing says it and there is no `&` in it */
     bool moves;            /* `move |..|` */
+    bool handed_over;      /* the name of a function, given to one that calls it: whether that may be used was asked where it is written */
     Expr *origin;          /* a closure: what it is a copy of */
     /* Written out by closures.c */
     bool here;             /* the body of a closure or an `async` block with a `return` or a `?` in it: they leave only this, with its value */

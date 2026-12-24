@@ -1353,6 +1353,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if (count == 2 && IS("map_or_else")) { t = with(g, a[0], err, NULL, want); return with(g, a[1], in, NULL, t); }
         if (!count) {
             if (IS("ok") && err) return maybe(g, in);
+            if (IS("as_deref") && text(plain(in))) { T *s = ref(g, simple(g, "str"), false); return may ? maybe(g, s) : named(g, "Result", 2, s, ref(g, err, false)); }
             if (IS("err") && err) return maybe(g, err);
             if ((IS("cloned") || IS("copied")) && may) return maybe(g, resolve(in)->kind == TY_REF ? resolve(in)->inner : in);
             if (IS("flatten")) return in;

@@ -3546,6 +3546,7 @@ static Value block(CG *g,Expr *e,Text expected) {
             if (parts) st->let_init->packed=true;
             if (!t && !g->fn->generic_count && clack_gives_ref(st->let_init)) t="&_";
             Value rhs=st->let_init?eval(g,st->let_init,t):tmp(g,prefer(t,"i64"),NULL);
+            if (st->let_type && st->let_init && known(t) && !empty(t) && empty(rhs.type)) rhs=tmp(g,t,NULL);  /* `let x: T = panic!(..)` does not get here */
             made=g->vars;
             if (parts) {
                 name_it(g,st->let_pat->name,rhs,false);
