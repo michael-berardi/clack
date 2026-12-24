@@ -459,6 +459,8 @@ static Sub *match(G *g, Impl *im, T *of, T *trait) {
     Sub *s = fresh(g, im->it, NULL, NULL);
     T *t = inst(g, im->of, s);
     if (resolve(t)->kind != TY_INFER && of->kind == TY_INFER && of->name && !(number(resolve(t)))) return NULL;
+    if (resolve(t)->kind == TY_ARRAY && of->kind != TY_ARRAY && !is_open(of)) return NULL;  /* a list is no array, */
+    if (of->kind == TY_ARRAY && is(resolve(t), "Vec") && im->ref && eq(last(im->ref->name), "Default")) return NULL;  /* and an array not made like a list */
     if (!unify(g, t, of)) return NULL;
     s->self = of;
     T *r = im->ref ? inst(g, im->ref, s) : NULL; s->trait = r;
@@ -1446,6 +1448,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if (IS("retain") && element(base)) { with(g, a[0], lent(g, own), NULL, truth); return unit(g); }
         if (IS("retain") && is(base, "Map")) { with(g, a[0], ref(g, base->args[0], false), ref(g, base->args[1], true), truth); return unit(g); }
         if (IS("skip") || IS("take") || IS("step_by")) { infer(g, a[0], size); return vec(g, item); }
+        if (IS("try_for_each")) { t = with(g, a[0], item, NULL, want && !is_open(resolve(want)) ? want : NULL); if (!e->want && !e->targ_count && t) { e->want = t; ADD(g->late, g->late_count, &e->want); } return t; }
         if (IS("zip")) { t = infer(g, a[0], NULL); T *other = item_of(g, a[0], t); return other ? vec(g, pair(g, item, other)) : NULL; }
         if (IS("chain")) { infer(g, a[0], NULL); return vec(g, item); }
         if ((IS("windows") || IS("chunks") || IS("chunks_exact")) && element(base)) { infer(g, a[0], size); return vec(g, ref(g, vec(g, own), false)); }
@@ -1534,6 +1537,10 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if (eq(n, "slice") && e->of_range && text(base)) { for (int i = 0; i < e->arg_count; ++i) give(g, e->args[i], named(g, "usize", 0, NULL, NULL)); return named(g, "String", 0, NULL, NULL); }
     if (eq(n, "slice") && e->arg_count == 1 && element(base)) { give(g, e->args[0], named(g, "usize", 0, NULL, NULL)); return named(g, "Vec", 1, element(base), NULL); }  /* `v[1..]` */
     if ((eq(n, "as_slice") || eq(n, "as_mut_slice")) && !e->arg_count && element(base)) return ref(g, base, n[3] == 'm');  /* the type checker writes it as `&v` */
+    if (eq(n, "map") && e->arg_count == 1 && callee(e) && resolve(on)->kind == TY_ARRAY && g->fn && !in_library(g, g->fn)) {  /* `[a, b].map(f)` is an array too */
+        struct Site *s = e->site; Expr *of = callee(e), *f_ = e->args[0], *to = name_expr(g, "array_map__", e->span); to->names_item = true;
+        *e = *call_expr(g, to, of, e->span); ADD(e->args, e->arg_count, f_); e->site = s; return infer_any(g, e, want);
+    }
     if (element(base) && callee(e) && (callee(e)->kind == EXPR_CALL || callee(e)->kind == EXPR_IDENT || (callee(e)->kind == EXPR_METHOD_CALL && eq(name_of(callee(e)), "split_by__"))) && g->fn && !in_library(g, g->fn)) {  /* an iterator that was kept, or that a closure gave: it is a list here */
         static const char *const going[] = {"any","all","count","filter","map","position","find","filter_map","find_map","fold","sum","product","enumerate","zip","chain","skip","take_while","skip_while","map_while","for_each","flat_map","collect","max_by_key","min_by_key","max_by","min_by","rev","cloned","copied","try_for_each","partition","peekable","next",NULL};
         for (int i = 0; going[i]; ++i) if (eq(n, going[i]) && (callee(e)->kind != EXPR_IDENT || !eq(n, "next")) && !find_method(g, base, n, NULL, &f)) { Expr *of = method_expr(g, callee(e), "into_iter", NULL, e->span); if (e->lhs) e->lhs = of; e->callee = of; T *t = infer(g, of, NULL); return method_on(g, e, t, want, done); }
@@ -2040,6 +2047,7 @@ static T *call(G *g, Expr *e, T *want) {
         return ret;
     }
     if (f->path_len == 2 && eq(f->path_segs[0], "serde_json")) return serde_call(g, e, n, want);
+    if (eq(n, "from_fn") && e->arg_count == 1 && f->path_len > 1 && eq(f->path_segs[f->path_len - 2], "array")) { *f = *name_expr(g, "array_from__", f->span); f->names_item = true; return infer_any(g, e, want); }
     T *each = made_one_by_one(g, e, f, n); if (each) return each;
     for (int i = 0; i < e->arg_count; ++i) { infer(g, e->args[i], NULL); if (e->args[i]->site && e->args[i]->site->what == DO_VALUE) e->args[i]->site->what = e->args[i]->targ_count ? DO_NAME : DO_NOTHING; }
     char *path = NULL;
@@ -2232,6 +2240,7 @@ static T *closure(G *g, Expr *e, T *want) {
     for (int i = 0; i < e->closure_param_count; ++i) {
         Param *p = &e->closure_params[i];
         T *t = told && i < f->arg_count ? f->args[i] : p->type ? here(g, &p->type) : open(g, NULL);
+        if (twice(t) && !(w && w->kind == TY_FN && i < w->arg_count && twice(w->args[i]))) { t = resolve(t)->inner; if (p->type && resolve(p->type)->kind == TY_REF) { p->type = resolve(p->type)->inner; p->once = true; } }  /* `|r: &&T|`, as `filter` gives it: the two `&` are one here */
         if (w && w->kind == TY_FN && i < w->arg_count) meet(g, w->args[i], t);
         if (!told) ADD(f->args, f->arg_count, t);
         pattern(g, p->pat, t);
@@ -3550,6 +3559,7 @@ static void add_impl(G *g, Item *it) {
             if (l->im->assumed || resolve(im->of)->kind == TY_PARAM || resolve(l->im->of)->kind == TY_PARAM) continue;
             Sub *a = fresh(g, it, NULL, NULL), *b = fresh(g, l->im->it, NULL, NULL); bool was = g->trailing; int mark = g->trail_count; g->trailing = true;
             bool twice = unify(g, inst(g, im->of, a), inst(g, l->im->of, b)) && refs(im->of) == refs(l->im->of) && unify(g, inst(g, im->ref, a), inst(g, l->im->ref, b)); undo(g, mark); g->trailing = was;
+            twice &= (resolve(im->of)->kind == TY_ARRAY) == (resolve(l->im->of)->kind == TY_ARRAY);
             if (twice && !it->bound_count) error(g, it->span, "CL3002", fmt(g, "`%s` is implemented twice for `%s`", im->trait->name, shown(g, im->of)), NULL);
         }
     } else im->library = it->span.file_id == g->library_file && it->method_count && it->methods[0]->kind == ITEM_FN && !it->methods[0]->body;

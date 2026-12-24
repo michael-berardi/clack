@@ -287,6 +287,7 @@ struct TypeExpr {
     struct Item *item;
     bool lasts;             /* `&'static T` */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
+    bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
     bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here; what it points to is not looked at */
 };
 
@@ -384,6 +385,7 @@ typedef struct Param {
     bool self_ref;
     bool self_mut;
     Pattern *pat;         /* closures: what it is */
+    bool once;            /* closures: written `&&T`, and `&T` here */
     Span span;
 } Param;
 

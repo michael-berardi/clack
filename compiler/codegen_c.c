@@ -99,6 +99,7 @@ typedef struct {
     Glue *shows, *writers, *readers;
     int json_fns;       /* how many there are so far; `serial` starts again with each function */
     Span serde_at;      /* the call that needs the reader or writer at hand */
+    bool sized;         /* the length of an array is part of its type: see `sized` */
     bool minus;         /* the number at hand has a minus before it */
     Value *shown;       /* what the text being formatted shows, for a width that is one of them */
     int shown_count;
@@ -442,6 +443,7 @@ static Text type(CG *g, TypeExpr *t) {
     }
     if (t->kind==TY_ARRAY || t->kind==TY_SLICE) {
         Text inner=type(g,t->inner);
+        if (g->sized && t->kind==TY_ARRAY) return fmt(g,"Vec<%s,#%lld>",inner?inner:"_",(long long)t->array_len);
         return fmt(g,"Vec<%s>",inner?inner:"_");
     }
     bool tuple=t->kind==TY_TUPLE;
@@ -454,6 +456,13 @@ static Text type(CG *g, TypeExpr *t) {
         sb_push_str(&b,x?x:"_");
     }
     sb_push_char(&b,'>');
+    return save(g,&b);
+}
+/* The type with the length of each array in it, `Vec<f64,#24>`: for what is read from outside, where the length has to be right. */
+static Text sized(CG *g,TypeExpr *t) { bool was=g->sized; g->sized=true; Text r=type(g,t); g->sized=was; return r; }
+static Text unsized(CG *g,Text t) {
+    StrBuf b={0}; if (!strstr(t,",#")) return t;
+    for (Text c=t;*c;) if (*c==',' && c[1]=='#') { c+=2; while (isdigit((unsigned char)*c)) c++; } else sb_push_char(&b,*c++);
     return save(g,&b);
 }
 /* Split nested specializations only at top-level commas. */
@@ -549,7 +558,7 @@ static Text ctype(CG *g, Text t) {
         {"i8","int8_t"},{"i16","int16_t"},{"i32","int32_t"},{"i64","int64_t"},{"isize","intptr_t"},
         {"u8","uint8_t"},{"u16","uint16_t"},{"u32","uint32_t"},{"u64","uint64_t"},{"usize","size_t"},
         {"char","uint32_t"},{"bool","bool"},{"f32","float"},{"f64","double"},{"()","void"},{NULL,NULL}};
-    t=canon(g,t);
+    t=unsized(g,canon(g,t));
     if (!known(t) || open_itself(t)) return "int64_t";
     if (wide(t)) { g->needs_rt=true; return *t=='u'?"clack_u128":"clack_i128"; }
     for (int i=0;prim[i].t;i++) if (eq(t,prim[i].t)) return prim[i].c;
@@ -1601,7 +1610,7 @@ static const Builtin *builtin(Text n) {
 /* How many arguments every method and every function of the library takes, by the type or the module it belongs to: `name:n`, or `name:least-most`.
  * The checks before code generation ask here, too, and tests/trust/test_library_args.sh goes through all of it. */
 static const struct { Text of,take; } library_takes[]={
-    {"String","len:0 is_empty:0 as_str:0 as_bytes:0 bytes:0 parse_i64:0 parse_f64:0 to_string:0 clone:0 trim:0 to_lower:0 to_upper:0 "
+    {"String","len:0 is_empty:0 as_str:0 as_bytes:0 bytes:0 parse_i64:0 parse_f64:0 to_string:0 clone:0 trim:0 trim_start:0 trim_end:0 to_lower:0 to_upper:0 "
         "to_lowercase:0 to_uppercase:0 lines:0 nfc:0 find:1 rfind:1 contains:1 starts_with:1 ends_with:1 eq:1 split:1 concat:1 push:1 "
         "push_str:1 write_fmt:1 replace:2 slice:1-2 chars:0 clear:0"},
     {"Vec","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 pop:0 first:0 last:0 get:1 push:1 join:1 insert:2 set:2 "
@@ -1654,7 +1663,7 @@ static const struct { Text of,take; } library_takes[]={
     {"regex::","is_match:2 replace_all:3"},
     {"unicode::","nfc:1"},
     {"Json::","null:0 bool:1 int:1 float:1 str:1 array:0 object:0"},
-    {"String::","new:0 from:1"},
+    {"String::","new:0 from:1 with_capacity:1"},
     {"Vec::","new:0 with_capacity:1"},
     {"Map::","new:0 with_capacity:1"}
 };
@@ -2023,6 +2032,9 @@ static Value named(CG *g,Expr *e,Text want) {
         Binding *save_vars=g->vars; g->vars=g->old;
         Value x=expr(g,e->args[0],want); g->vars=save_vars;
         return x;
+    }
+    if (call && eq(owner,"String") && eq(n,"with_capacity") && e->arg_count==1) {
+        Value many=expr(g,e->args[0],"usize"); return tmp(g,"String",fmt(g,"clack_str_with_capacity((size_t)%s)",many.code));
     }
     if (call && (eq(owner,"Vec") || eq(owner,"Map") || generic(owner,"Vec") || generic(owner,"Map")) &&
         (eq(n,"new") || eq(n,"with_capacity"))) {

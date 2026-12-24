@@ -446,6 +446,11 @@ static TypeExpr *library_result(Lower *l,TypeExpr *on,const char *n) {
     static const char *const own[]={"len","is_empty","keys","remove","contains","contains_key","has","join","is_some","is_none","is_ok","is_err",NULL};
     TypeExpr *of=behind_refs(on);
     if (!of) return NULL;
+    static const char *const texts[]={"trim","trim_start","trim_end","slice","as_str",NULL};
+    if (of->text || (of->kind==TY_NAMED && (eq(of->name,"String") || eq(of->name,"str")))) {  /* a text of its own, and copied like the `&str` it is in Rust */
+        for (int i=0;texts[i];i++) if (eq(n,texts[i])) { TypeExpr *t=new_type(l,TY_INFER,LIBRARY,NULL); t->text=true; return t; }
+        if (of->text) return new_type(l,TY_INFER,LIBRARY,NULL);
+    }
     if (hole(of,LIBRARY) || (eq(of->name,"Json") && (eq(n,"get") || eq(n,"at") || !strncmp(n,"unwrap",6) || eq(n,"expect")))) return of;
     if (eq(of->name,"Vec") && (eq(n,"remove") || eq(n,"swap_remove"))) return element_type(l,of);
     for (int i=0;own[i];i++) if (eq(n,own[i])) return new_type(l,TY_INFER,LIBRARY,NULL);
@@ -735,7 +740,7 @@ static bool of_text(Expr *part,const char *type) {
     Expr *of=part->callee; TypeExpr *t=of?behind_refs(of->full):NULL;
     const char *said=of && !t?ty(of):NULL;
     while (said && *said=='&') said+=!strncmp(said,"&mut ",5)?5:1;
-    return eq(type,"String") || (t?t->kind==TY_NAMED && (eq(t->name,"String") || eq(t->name,"str")):eq(said,"String") || eq(said,"str"));
+    return eq(type,"String") || (t && t->text) || (t?t->kind==TY_NAMED && (eq(t->name,"String") || eq(t->name,"str")):eq(said,"String") || eq(said,"str"));
 }
 /* `&f()`: a value without a name lasts as long as the block it is made in, and no reference to it any longer. */
 static int kept_here(Lower *l,int x,Expr *e) {

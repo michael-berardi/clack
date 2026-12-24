@@ -391,7 +391,10 @@ static inline int clack_str_cmp(ClackString a, ClackString b) {
 bool clack_str_contains(ClackString s, ClackString needle);
 bool clack_str_starts_with(ClackString s, ClackString prefix);
 bool clack_str_ends_with(ClackString s, ClackString suffix);
+ClackString clack_str_with_capacity(size_t n);
 ClackString clack_str_trim(ClackString s);
+ClackString clack_str_trim_start(ClackString s);
+ClackString clack_str_trim_end(ClackString s);
 ClackString clack_str_to_lower(ClackString s);
 ClackString clack_str_to_upper(ClackString s);
 ClackString clack_str_replace(ClackString s, ClackString from, ClackString to);

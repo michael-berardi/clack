@@ -1771,7 +1771,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
     }
     e->str_val = seg;
     while (eat(p, TOK_COLONCOLON)) {
-        if (kind(p) == TOK_IDENT && (!strcmp(text(p, look(p, 0)), "try_from") || !strcmp(text(p, look(p, 0)), "successors"))) p->module->abstract = true;
+        if (kind(p) == TOK_IDENT && (!strcmp(text(p, look(p, 0)), "try_from") || !strcmp(text(p, look(p, 0)), "successors") || (!strcmp(text(p, look(p, 0)), "from_fn") && !strcmp(seg, "array")))) p->module->abstract = true;
         if (kind(p) == TOK_LT) {
             TypeExpr args = {0};
             type_args(p, &args);
@@ -2321,14 +2321,14 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         e->lhs = left;
         e->method_name = kind(p) == TOK_INT_LIT ? text(p, take(p)) : name(p);
         e->str_val = e->method_name;
-        if (!strcmp(e->method_name, "try_into") || !strcmp(e->method_name, "sum") || !strcmp(e->method_name, "product") || !strcmp(e->method_name, "collect") || !strcmp(e->method_name, "flat_map") || !strcmp(e->method_name, "extend") || cased(left)) p->module->abstract = true;  /* what is asked for says what is in the list */
+        if (!strcmp(e->method_name, "try_into") || !strcmp(e->method_name, "sum") || !strcmp(e->method_name, "product") || !strcmp(e->method_name, "collect") || !strcmp(e->method_name, "flat_map") || !strcmp(e->method_name, "try_for_each") || !strcmp(e->method_name, "extend") || cased(left)) p->module->abstract = true;  /* what is asked for says what is in the list */
         if (eat(p, TOK_COLONCOLON)) {
             TypeExpr args = {0};
             type_args(p, &args);
             e->targs = args.args; e->targ_count = args.arg_count;
             p->module->abstract = true;
         }
-        if (!strcmp(e->method_name, "into")) p->module->abstract = true;
+        if (!strcmp(e->method_name, "into") || (!strcmp(e->method_name, "map") && e->callee && e->callee->kind == EXPR_ARRAY_LIT)) p->module->abstract = true;
         if ((*e->method_name < '0' || *e->method_name > '9') && eat(p, TOK_LPAREN)) {
             e->kind = EXPR_METHOD_CALL;
             e->callee = left;

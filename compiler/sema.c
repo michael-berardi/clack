@@ -583,6 +583,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     }
     bool want_fixed_arr = want && *deref(want)=='[' && strrchr(deref(want),';')!=NULL;
     if (want_fixed_arr && unknown(got) && *want=='[' && known_length(e)==atoll(strrchr(want,';')+1)) return;
+    if (want_fixed_arr && *got!='[' && s->fn && s->fn->source_name && eq(s->fn->source_name,"array_of__")) return;  /* the library, where the length was compared */
     if (want_fixed_arr && unknown(got)) {
         error(s,"CL3003",e->span,"cannot coerce unknown-length value into fixed-size array",want);
         return;
@@ -1463,7 +1464,12 @@ static Expr *made(Sema *s,ExprKind k,TokenKind op,Expr *rhs,Span at) {
 static void raw_argument(Sema *s,Expr **arg,TypeExpr *to) {
     if (!to || (!to->raw && to->kind!=TY_REF)) return;
     Expr *in=*arg,*cast=NULL;
-    while (in && in->kind==EXPR_CAST && in->cast_type && in->cast_type->raw) { cast=in; in=operand(in); }
+    for (bool on=true;on && in;) {  /* `.cast()` says what it points to, and the declaration does that */
+        Expr *under=in->kind==EXPR_METHOD_CALL?in->callee?in->callee:in->lhs:NULL;
+        if (in->kind==EXPR_CAST && in->cast_type && in->cast_type->raw) { cast=in; in=operand(in); }
+        else if (under && eq(in->method_name,"cast") && !in->arg_count && (under->kind==EXPR_METHOD_CALL || under->kind==EXPR_CAST)) in=under;
+        else on=false;
+    }
     if (!in) return;
     if (in->kind==EXPR_METHOD_CALL && !in->arg_count && (eq(in->method_name,"as_ptr") || eq(in->method_name,"as_mut_ptr"))) {
         Expr *of=in->callee?in->callee:in->lhs; char *t=visit(s,of);
@@ -1654,7 +1660,7 @@ static char *call(Sema *s,Expr *e) {
     }
     if (target && target->path_len>1) {
         char *owner=target->path_segs[target->path_len-2];
-        if (FIND(enum,owner)||eq(name,"new")||eq(name,"from")||eq(owner,"Json")) return owner;
+        if (FIND(enum,owner)||eq(name,"new")||eq(name,"from")||(eq(owner,"String") && eq(name,"with_capacity"))||eq(owner,"Json")) return owner;
     }
     if (FIND(struct,name)) return name;
     for (int i=0;i<s->p->enum_count;i++) if (lookup_variant(s->p->all_enums[i],name)) return s->p->all_enums[i]->name;
@@ -2633,7 +2639,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     serde_package(&s); s.traits_file=-1;
     std_names(&s);
     clack_closure_params(arena,out_prog->modules,out_prog->module_count);
-    bool abstract=s.std_used,methods=s.std_used;
+    bool abstract=s.std_used || s.packages,methods=s.std_used;
     for (int i=0;i<out_prog->module_count;i++) { abstract|=out_prog->modules[i]->abstract; methods|=out_prog->modules[i]->methods; }
     /* A type with an `iter()` of its own: whose it is has to be known of every value, also of one out of a tuple. */
     for (int i=0;i<out_prog->impl_count && !abstract;i++) for (int j=0;j<out_prog->all_impls[i]->method_count;j++) {

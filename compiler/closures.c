@@ -579,7 +579,7 @@ static void bind(X *x,const Param *p,Pattern *q,int refs,Elem v,bool lent,const 
         return;
     }
     TypeExpr *t=p?p->type:NULL;
-    if (lent && t) t=t->kind==TY_REF?t->inner:NULL;
+    if (lent && t && !p->once) t=t->kind==TY_REF?t->inner:NULL;
     if (t && !whole_type(t)) t=NULL;
     if (q->kind==PAT_WILDCARD) { if (!v.two && !plain_ident(v.e)) run(x,v.e); return; }
     if (q->kind==PAT_IDENT && !q->is_mut && !t && !refs && !v.two) {
@@ -620,7 +620,7 @@ static Expr *apply(X *x,Expr *f,Elem *args,int n,bool lent) {
         if (!has_leave(x,body) && !c->closure_ret) return body;
     }
     if (!has_leave(x,body)) {
-        if (!c->closure_ret || !whole_type(c->closure_ret)) return body;
+        if (!c->closure_ret || !whole_type(c->closure_ret) || (c->closure_ret->kind==TY_TUPLE && !c->closure_ret->arg_count)) return body;
         char *r=fresh(x,"value"); let(x,r,false,c->closure_ret,body); return id(x,r);
     }
     Expr *b=body->kind==EXPR_BLOCK?body:with_tail(x,body);
@@ -882,7 +882,13 @@ static void loops(X *x,Chain *c,Stage *s,End *end) {
         Expr *f=for_over(x,i,r); f->by_ref=false; f->then_branch=body(x,s,(Elem){id(x,v),NULL},end,b); put_loop(x,f);
         x->at=was; return;
     }
-    if (from->kind==EXPR_METHOD_CALL && eq(from->method_name,"into_iter") && !from->arg_count && from_library(x,from)) from=with_tail(x,receiver(from));  /* it is taken, not lent */
+    if (from->kind==EXPR_METHOD_CALL && eq(from->method_name,"into_iter") && !from->arg_count && from_library(x,from)) {  /* it is taken, not lent */
+        Expr *of=receiver(from);
+        if ((of->kind==EXPR_METHOD_CALL || of->kind==EXPR_CALL) && !is_place(of)) {  /* one or none, and what it refers to may only live as long as this expression: `f().a.first().into_iter()` */
+            char *n=fresh(x,"list"); let(x,n,false,NULL,of); x->cur->stmts[x->cur->stmt_count-1]->whole=true; of=id(x,n);
+        }
+        from=with_tail(x,of);
+    }
     if (plain_ident(from)) from=with_tail(x,from);
     if (from->kind==EXPR_METHOD_CALL && eq(from->method_name,"char_indices") && !from->arg_count && from_library(x,from) && !c->reversed) {
         char *at=fresh(x,"offset"),*i=fresh(x,"at"); let(x,at,true,NULL,num(x,0,"usize")); from->method_name=from->str_val="chars";
