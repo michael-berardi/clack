@@ -4277,7 +4277,7 @@ static Text parsed(Expr *e,Expr *cond) {
 /* What a condition, or a side of `&&` and `||`, needed is over once it is known: a lock is given back before anything else runs. */
 static Value condition_over(CG *g,Drop *before,Binding *names,Expr *cond,Value x) {
     if (!g->own_glue || g->dead) return x;
-    bool some=false; for (Drop *d=g->drops;d && d!=before;d=d->next) some|=d->tmp && one_only(g,d->value.type);
+    bool some=false; for (Drop *d=g->drops;d && d!=before;d=d->next) some|=(d->tmp || d->over) && one_only(g,d->value.type);
     if (some) { x=local(g,"bool",x.code); g->vars=names; end_temporaries(g,before,names,names,cond,false,false); }
     return x;
 }
