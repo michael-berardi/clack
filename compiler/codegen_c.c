@@ -4019,6 +4019,12 @@ static Value text_out(CG *g,Expr *e,Expr *end,Text *expected) {
 /* `let n = match &p { k => k };`: the type checker calls that a reference, so it has to be one, and not a copy of what it refers to. */
 bool clack_gives_ref(const Expr *e) {
     Text t=e && (e->kind==EXPR_MATCH || e->kind==EXPR_IF || e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE)?e->resolved_type:NULL;
+    if (t && *t!='&' && said_ref(e)) {  /* it lost that; what is copied like a number is as good as a copy */
+        const TypeExpr *of=e->known; while (of->kind==TY_INFER) of=of->inner;
+        if (of->is_mut) return false;
+        of=of->inner; while (of && of->kind==TY_INFER && of->inner) of=of->inner;
+        return of && ((of->kind==TY_NAMED && !eq(of->name,"str") && !number_type(of->name) && !eq(of->name,"bool") && !eq(of->name,"char")) || of->kind==TY_TUPLE);
+    }
     return t && *t=='&' && !starts(t,"&mut ") && !eq(t,"&str") && t[1]!='[';
 }
 /* The borrow checker took the names of this pattern for places that the value refers to. */

@@ -1583,6 +1583,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
             if (IS("unwrap_or_else")) return with(g, a[0], err, NULL, in);
             if (IS("filter") && may) { with(g, a[0], lent(g, in), NULL, truth); return base; }
             if (IS("is_some_and") || IS("is_ok_and") || IS("is_none_or")) { with(g, a[0], in, NULL, truth); return truth; }
+            if (IS("is_err_and") && err) { with(g, a[0], err, NULL, truth); return truth; }
             if (IS("inspect")) { with(g, a[0], lent(g, in), NULL, unit(g)); return base; }
             if (IS("get_or_insert_with") && may) { with(g, a[0], NULL, NULL, in); return ref(g, in, true); }
             if (IS("or") || IS("xor")) { give(g, a[0], base); return base; }

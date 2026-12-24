@@ -2898,7 +2898,8 @@ static void types_of_packages(Sema *s) {
             for (int k=e->path_len-(e->kind==EXPR_STRUCT_LIT?1:2);k>=0 && k>=e->path_len-2 && !changed;k--) {
                 char *whole=NULL;
                 for (int q=0;q<=k;q++) whole=join_path(s,whole,e->path_segs[q]);
-                Item *it=type_from(s,stands_in(m,e->span),whole,e->span);
+                char *of=NULL; for (int q=0;k==e->path_len-1 && q<k;q++) of=join_path(s,of,e->path_segs[q]);
+                Item *it=of && has_cases(s,stands_in(m,e->span),of,e->span)?NULL:type_from(s,stands_in(m,e->span),whole,e->span);  /* `Change::Held { .. }` is a case, whatever else is called `Held` */
                 if (it) { e->path_segs[k]=it->name; changed=true; }
             }
             if (!changed && e->kind==EXPR_PATH) {  /* `package::Unit`, a value, and `package::Pair` of `Pair(1, 2)` */
