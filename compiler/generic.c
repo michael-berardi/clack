@@ -2067,6 +2067,7 @@ static Item *async_called(G *g, Expr *e) {
     return NULL;
 }
 static bool kept_as_is(const Expr *a) { return a->kind == EXPR_INT || a->kind == EXPR_STR || a->kind == EXPR_BOOL || a->kind == EXPR_FLOAT || a->kind == EXPR_CHAR || a->kind == EXPR_PATH || a->kind == EXPR_CLOSURE; }
+static bool made_here(const Expr *a) { return a->kind == EXPR_CALL || a->kind == EXPR_METHOD_CALL || a->kind == EXPR_MACRO_CALL || a->kind == EXPR_STRUCT_LIT || a->kind == EXPR_ARRAY_LIT || a->kind == EXPR_BLOCK; }  /* a new value, not a place */
 static void made_first(G *g, Expr *before, Expr **a, Expr *init) {  /* `let arg = init;`, and its name in the call */
     char *n = fmt(g, "arg%d__", ++g->serial); ADD(before->stmts, before->stmt_count, let_stmt(g, n, false, init)); *a = name_expr(g, n, init->span);
 }
@@ -2081,6 +2082,7 @@ static bool later_(G *g, Expr *e, T *want) {
         for (int i = 0; i < e->arg_count; ++i) {  /* the arguments are worked out here */
             Expr *a = e->args[i]; T *t = a->kind == EXPR_IDENT && a->path_len < 2 && !a->names_item ? resolve(local(g, name_of(a))) : NULL;
             if (t && t->kind == TY_REF && t->is_mut) made_first(g, all, &a, unary(g, TOK_AMP, true, unary(g, TOK_STAR, false, a)));
+            else if (a->kind == EXPR_UNARY && a->op == TOK_AMP && made_here(operand(a))) { Expr *in = operand(a); made_first(g, all, &in, in); a = unary(g, TOK_AMP, a->is_mut_ref, in); }  /* `&format!(..)`: the future has it */
             else if (!kept_as_is(a) && a->kind != EXPR_IDENT) made_first(g, all, &a, a);
             ADD(of->args, of->arg_count, a);
         }
