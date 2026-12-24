@@ -449,7 +449,13 @@ int64_t clack_std_fd_dup(int64_t h) { return opened(fcntl(fd_of(h)->fd, F_DUPFD_
 #define AGAIN(r, call) do { r = (call); } while (r < 0 && errno == EINTR)
 /* In a task that is stopped, or where the time is up, a wait for a pipe or a socket ends: what comes then is not looked at. */
 static bool cut_short(void) { if (!clack_stoppable() || !clack_stop_ops->giving_up()) return false; errno = EINTR; return true; }
-static bool given_up(int fd) { if (!clack_stoppable() || clack_wait_fd(fd, false, -1)) return false; errno = EINTR; return true; }
+/* One that the program made nonblocking says at once that there is nothing; those of tokio::net wait after that, in wait_here(). */
+static bool given_up(int fd) {
+    if (!clack_stoppable()) return false;
+    int f = fcntl(fd, F_GETFL); if (f >= 0 && (f & O_NONBLOCK)) return cut_short();
+    if (clack_wait_fd(fd, false, -1)) return false;
+    errno = EINTR; return true;
+}
 static int64_t read_some(int fd, void *to, size_t n) {
     if (given_up(fd)) return FAIL;
     ssize_t r; AGAIN(r, read(fd, to, n > INT_MAX ? INT_MAX : n)); return r < 0 ? FAIL : r; }
@@ -2024,7 +2030,16 @@ uint64_t clack_std_pure_bits(double x) { uint64_t n; memcpy(&n, &x, 8); return n
 uint32_t clack_std_pure_bits32(float x) { uint32_t n; memcpy(&n, &x, 4); return n; }
 double clack_std_pure_of_bits(uint64_t n) { double x; memcpy(&x, &n, 8); return x; }
 float clack_std_pure_of_bits32(uint32_t n) { float x; memcpy(&x, &n, 4); return x; }
+static float math32(float x, float y, int64_t what) {
+    switch (what) {
+    case 0: return sqrtf(x); case 1: return log10f(x); case 2: return log2f(x); case 3: return log1pf(x); case 4: return expm1f(x); case 5: return exp2f(x);
+    case 6: return cbrtf(x); case 7: return asinf(x); case 8: return acosf(x); case 9: return atanf(x); case 10: return sinhf(x); case 11: return coshf(x);
+    case 12: return tanhf(x); case 13: return atan2f(x, y); case 14: return hypotf(x, y); default: return x * y;
+    }
+}
+/* what: which one, and 32 more for that of an f32. */
 double clack_std_pure_math(double x, double y, int64_t what) {
+    if (what >= 32) return math32((float)x, (float)y, what - 32);
     switch (what) {
     case 0: return sqrt(x); case 1: return log10(x); case 2: return log2(x); case 3: return log1p(x); case 4: return expm1(x); case 5: return exp2(x);
     case 6: return cbrt(x); case 7: return asin(x); case 8: return acos(x); case 9: return atan(x); case 10: return sinh(x); case 11: return cosh(x);

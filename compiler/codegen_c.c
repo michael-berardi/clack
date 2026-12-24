@@ -3043,7 +3043,7 @@ static Value json_method(CG *g,Expr *e,Value x,Text n,Text expected) {
 }
 /* What a number can do: `x.sqrt()` is `std::math::sqrt(x)`. */
 static bool number_method(CG *g,Expr *e,Value x,Text n,Value *out) {
-    static const struct { Text name,c; } fns[]={{"ln","log"},{"powf","pow"},{"powi","pow"},{"abs","fabs"},{"min","fmin"},{"max","fmax"},{"mul_add","fma"}};
+    static const struct { Text name,c; } fns[]={{"ln","log"},{"powf","pow"},{"powi","clack_powi"},{"abs","fabs"},{"min","fmin"},{"max","fmax"},{"mul_add","fma"}};
     int least,most; Text t=x.type;
     if (eq(t,"char") && !e->arg_count && (eq(n,"to_uppercase") || eq(n,"to_lowercase"))) {
         line(g,"ClackString clack_std_pure_char_case(uint32_t, bool);");
@@ -3080,7 +3080,7 @@ static bool number_method(CG *g,Expr *e,Value x,Text n,Value *out) {
     Text c=n;
     for (size_t i=0;i<sizeof(fns)/sizeof(fns[0]);i++) if (eq(n,fns[i].name)) c=fns[i].c;
     Text args=x.code;
-    if (e->arg_count) args=join_arg(g,args,eq(n,"powi")?fmt(g,"(double)%s",a.code):a.code);
+    if (e->arg_count) args=join_arg(g,args,a.code);
     if (e->arg_count>1) args=join_arg(g,args,b.code);
     *out=val(t,fmt(g,"%s%s(%s)",c,eq(t,"f32")?"f":"",args));
     if (e->arg_count) *out=tmp(g,t,out->code);
