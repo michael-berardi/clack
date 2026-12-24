@@ -129,10 +129,11 @@ static bool collect_file(Sema *s,int id,const char *name,Span at,const char *dir
     TokenList ts={0};
     if (!clack_lex(s->a,sf,sf->is_rust_dialect,&ts,s->d)) { clack_token_list_free(&ts); return false; }
     bool within=clack_cfg.in_package;
-    clack_cfg.in_package=s->package!=0;
+    int package=clack_cfg.package;
+    clack_cfg.in_package=s->package!=0; clack_cfg.package=s->package;
     clack_cfg.file=sf->path;
     ModuleAst *m=clack_parse(s->a,&ts,id,name,s->d);
-    clack_cfg.in_package=within;
+    clack_cfg.in_package=within; clack_cfg.package=package;
     clack_token_list_free(&ts);
     if (!m) return false;
     m->rust_dialect |= sf->is_rust_dialect;
@@ -2375,6 +2376,8 @@ static void uses_exist(Sema *s) {
         const char *path=u->use_path,*n=last(path); int to=-1;
         for (int k=0;k<from->use_count;k++) { size_t len=strlen(from->uses[k].alias); if (!strncmp(path,from->uses[k].alias,len) && !strcmp(path+len,n-2)) to=from->uses[k].to; }
         if (to<0 || n<path+3 || eq(n,"*")) continue;
+        clack_cfg.package=package_of(s,u->module); const ClackMacro *macro=clack_exported(s->a,arena_strndup(s->a,path,(size_t)(n-2-path)),n); clack_cfg.package=0;
+        if (macro) continue;
         bool there=eq(s->packages->v[to].mount,"serde_json") && (eq(n,"json") || eq(n,"Map") || clack_library_fn(join_path(s,"serde_json",n)));
 #define ANY(list,count) for (int j=0;j<(count) && !there;j++) there=(list)[j]->package==to && eq((list)[j]->source_name,n)
         ANY(p->all_fns,p->fn_count); ANY(p->all_extern_fns,p->extern_fn_count); ANY(p->all_consts,p->const_count);

@@ -209,6 +209,7 @@ typedef struct ClackCfg {
     const char *pkg_name, *pkg_version, *pkg_dir;  /* for env!("CARGO_PKG_..") */
     const char *file;        /* the source being parsed, for include_str! inside concat! */
     bool test, release;
+    int package;             /* the package whose code is read; 0 for the project */
     bool in_package;         /* a package's code: it sees neither `test` nor the project's features */
     bool read_outside;       /* env! or include_str!: the sources alone do not say what the program is */
 } ClackCfg;
@@ -218,6 +219,7 @@ typedef struct ClackMacro {
     const char *name;
     const Token *tokens;
     int from, to;            /* the rules, inside their delimiters */
+    const char *crate;       /* what `$crate` is where it is called; NULL: `crate` */
     struct ClackMacro *up;
 } ClackMacro;
 typedef struct ClackRename {
@@ -226,6 +228,11 @@ typedef struct ClackRename {
     struct ClackRename *next;
 } ClackRename;
 
+struct PackageSet;
+/* The macros that packages, and the modules of the project, have for others: `#[macro_export]`, or a `mod` with `#[macro_use]`. */
+void clack_exports_of(Arena *arena, SourceSet *ss, const struct PackageSet *packages, const char *entry);
+/* `alias::name!` where the package of clack_cfg is read; `crate` is that package itself. NULL if there is none. */
+const ClackMacro *clack_exported(Arena *arena, const char *alias, const char *name);
 int clack_tree_end(const Token *tokens, int i);        /* past the token tree at i */
 const char *clack_cfg_os(void);                       /* "macos", "linux" or "windows": the system the program is for */
 bool clack_cfg_holds(const Token *tokens, int *i);     /* reads one cfg predicate */
