@@ -3541,6 +3541,9 @@ impl<T> BTreeSet<T> {
     pub fn clear(&mut self) { self.m.clear(); }
     pub fn insert(&mut self, x: T) -> bool { let (there, i) = self.m.place__(&x); if there { return false; } self.m.keys.insert(i, x); self.m.vals.push(true); true }
     pub fn contains<Q: Sorted__<T>>(&self, x: &Q) -> bool { self.m.contains_key(x) }
+    pub fn get<Q: Sorted__<T>>(&self, x: &Q) -> Option<&T> { let (there, i) = self.m.place__(x); if there { Some(&self.m.keys[i]) } else { None } }
+    pub fn take<Q: Sorted__<T>>(&mut self, x: &Q) -> Option<T> { match self.m.remove_entry(x) { Some((k, _)) => Some(k), None => None } }
+    pub fn replace(&mut self, x: T) -> Option<T> { let (there, i) = self.m.place__(&x); if there { return Some(mem__replace(&mut self.m.keys[i], x)); } self.m.keys.insert(i, x); self.m.vals.push(true); None }
     pub fn remove<Q: Sorted__<T>>(&mut self, x: &Q) -> bool { self.m.remove(x).is_some() }
     pub fn first(&self) -> Option<&T> { if self.m.keys.len() == 0 { None } else { Some(&self.m.keys[0]) } }
     pub fn last(&self) -> Option<&T> { let n = self.m.keys.len(); if n == 0 { None } else { Some(&self.m.keys[n - 1]) } }

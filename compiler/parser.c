@@ -362,7 +362,7 @@ static Expr *braced_expr(Parser *p);
 static void type_args(Parser *p, TypeExpr *type) {
     if (kind(p) == TOK_SHL) split_token(p, TOK_LT); else expect(p, TOK_LT);  /* `Vec<<T as Trait>::Item>` */
     while (!angle_end(p)) {
-        if (kind(p) == TOK_LABEL && !text_is(look(p, 0), "'static")) type->outlives = true;
+        if (kind(p) == TOK_LABEL) { if (text_is(look(p, 0), "'static")) type->lasts = true; else type->outlives = true; }  /* `State<'static, T>` */
         if (lifetime(p)) { if (!eat(p, TOK_COMMA)) break; continue; }
         TypeExpr *arg;
         if (kind(p) == TOK_IDENT && look(p, 1)->kind == TOK_EQ) {  /* `Item = T` */
@@ -2701,6 +2701,7 @@ static void function(Parser *p, Item *it) {
     expect(p, TOK_RPAREN);
     if (eat(p, TOK_ARROW)) it->ret_type = parse_type(p);
     where_clause(p, it);
+    it->gives_lasting = it->ret_type && it->ret_type->kind == TY_NAMED && it->ret_type->lasts && !it->ret_type->outlives;
     for (int i = 0; i < it->param_count; ++i) if (it->params[i].type) { it->params[i].lasts = says_static(p, it->params[i].type) > 0; it->params[i].said = !open_type(p, it->params[i].type); }
     while (kind(p) == TOK_REQUIRES || kind(p) == TOK_ENSURES) {
         bool pre = take(p)->kind == TOK_REQUIRES;

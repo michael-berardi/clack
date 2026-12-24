@@ -925,7 +925,7 @@ static void append(Chain *c,Stage *s) { if (c->last) c->last->next=s; else c->fi
 static Expr *collected(X *x,Chain *c);
 static bool simple(Expr *e) {
     if (!e) return true;
-    if (e->kind==EXPR_INT || e->kind==EXPR_FLOAT || e->kind==EXPR_BOOL || e->kind==EXPR_CHAR || e->kind==EXPR_STR || plain_ident(e) || e->kind==EXPR_PATH) return true;
+    if (e->kind==EXPR_INT || e->kind==EXPR_FLOAT || e->kind==EXPR_BOOL || e->kind==EXPR_CHAR || e->kind==EXPR_STR || e->kind==EXPR_IDENT || e->kind==EXPR_PATH) return true;
     if (e->kind==EXPR_FIELD) return simple(e->lhs?e->lhs:e->callee);
     if (e->kind==EXPR_BINARY) return simple(e->lhs) && simple(e->rhs);
     if (e->kind==EXPR_CAST || e->kind==EXPR_UNARY) return simple(e->rhs?e->rhs:e->lhs);
@@ -1008,7 +1008,9 @@ static Chain *chain(X *x,Expr *e) {
     if (k==TAKE || k==SKIP || k==STEP_BY) {
         TypeExpr *t=arena_alloc(x->a,sizeof(*t)); *t=(TypeExpr){.kind=TY_NAMED,.name="usize",.span=f->span};
         if (!simple(f) && !plain_ident(c->from) && c->from->kind!=EXPR_RANGE) {  /* what is gone through is worked out first */
-            char *n=fresh(x,"list"); before(x,n,true,NULL,c->from); c->from=id(x,n);
+            Expr *of=lent_list(x,c->from); char *n=of && is_place(of)?NULL:fresh(x,"list");
+            if (of && n) { before(x,n,false,NULL,seen_there(x,of)); x->home->ahead->stmts[x->home->ahead->stmt_count-1]->whole=true; c->from=method(x,id(x,n),"iter",NULL,NULL); }  /* only lent: it stays where it is */
+            else if (n) { before(x,n,true,NULL,c->from); c->from=id(x,n); }
         }
         s->state=fresh(x,"left"); before(x,s->state,true,t,k==STEP_BY?num(x,0,"usize"):f);
         if (k==STEP_BY) { s->f=id(x,fresh(x,"step")); before(x,s->f->str_val,false,t,f); }
@@ -1539,7 +1541,7 @@ static bool expand_option(const ClosureEnv *v,Expr *e) {
     bool eager=eq(n,"ok_or") || eq(n,"map_or"); Expr *given=eq(n,"ok_or")?f:eager?g:NULL;
     bool moves=(takes && f->kind==EXPR_CLOSURE && f->moves) || (g && g->kind==EXPR_CLOSURE && g->moves) || (takes && f->kind==EXPR_BLOCK && in_block(f)) || (g && g->kind==EXPR_BLOCK && in_block(g));
     if (moves || (eager && !simple(given))) {  /* the value first, then what else there is */
-        char *was=fresh(x,"value"); let(x,was,false,NULL,on); on=id(x,was);
+        char *was=fresh(x,"value"); let(x,was,false,NULL,on); x->cur->stmts[x->cur->stmt_count-1]->whole=true; on=id(x,was);  /* what is made on the way to it stays until the statement is done: a guard */
         if (eager && !simple(given)) { char *k=fresh(x,"other"); let(x,k,false,NULL,given); given=id(x,k); }
         if (!eq(n,"ok_or") && f) f=own_captures(x,f);
         if (g && !eager) g=own_captures(x,g);

@@ -289,7 +289,7 @@ struct TypeExpr {
     Expr *length;           /* `[T; N + 1]`, until sema.c has worked it out */
     TypeExpr *of_trait;
     struct Item *item;
-    bool lasts;             /* `&'static T` */
+    bool lasts;             /* `&'static T`, `State<'static, T>` */
     bool any_size;          /* what `T: ?Sized` stands for, while that is found out */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
@@ -635,6 +635,7 @@ struct Item {
     int param_count;
     TypeExpr *ret_type;
     unsigned char texts;    /* which texts it returns (views.h) */
+    bool gives_lasting;     /* `-> State<'static, T>`: what it returns is not lent by an argument, unless its body says so */
     bool stores_texts;      /* something it is given may still be held, as a view, when it returns */
     Expr **requires_clauses;
     int requires_count;

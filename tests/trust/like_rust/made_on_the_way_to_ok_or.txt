@@ -1,0 +1,15 @@
+say text number 0 that is long enough
+drop made
+drop made
+Ok(33) Err("none")
+drop made
+after
+drop made
+Ok("text number 1 that is long enough") Err("none")
+free true
+free true
+free true
+Ok("ABC") 6 3
+free true
+free true
+Err("none") 0 8
