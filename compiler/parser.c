@@ -23,11 +23,15 @@ static void *grow(Arena *arena, void *old, int count, size_t width) {
 } while (0)
 
 #define APPENDTO(arena, list, count, value) do { (list) = grow((arena), (list), (count), sizeof(*(list))); (list)[(count)] = (value); ++(count); } while (0)
-/* The items that stand in a function: each has a name of its own in the module, and `name` where it was written. */
+/* The names a `use` gives, and what each stands for: `a::{b, c as d}` gives b for a::b and d for a::c. */
+typedef struct Leaf { const char *name, *path; struct Leaf *next; } Leaf;
+/* The items that stand in a function: each has a name of its own in the module, and `name` where it was written. So has what a
+ * `use` in a function brings in (`path`), where the file gives that name to something else, too. */
 typedef struct Inner {
     struct Inner *up;
     const char *name;
     char *known;
+    const char *path;
 } Inner;
 typedef struct TypeParam { struct TypeParam *up; const char *name; bool lasts; /* `T: 'static` */ } TypeParam;
 typedef struct Parser {
@@ -42,6 +46,7 @@ typedef struct Parser {
     bool has_split;
     Inner *inner;
     int inner_count;
+    Leaf *given; const TokenList *given_in;  /* every name that a `use` or an item gives in these tokens */
     int exits, lifted;  /* `?` and `return` seen; task bodies and temporaries made */
     int arms;           /* the join! or select! whose arms are made */
     Item ***items;    /* where the items of the module being read go, also those that stand in a function */
@@ -160,6 +165,7 @@ static char *known_as(Parser *p, char *n) {
 }
 /* The name of something that is not an item. It would hide the item from here on, and that is more than a reader should have to work out. */
 static char *own_name(Parser *p, char *n) {
+    for (Inner *in = p->inner; in; in = in->up) if (!strcmp(in->name, n)) { if (in->path) return in->known; break; }
     if (known_as(p, n) != n) fail(p, "this is also the name of an item in the same function; give one of them another name");
     return n;
 }
@@ -788,6 +794,7 @@ static Pattern *single_pattern(Parser *p) {
         } else {
             own_name(p, text(p, &p->tokens->items[from]));
             pat->kind = PAT_IDENT;
+            if (*path >= 'A' && *path <= 'Z') APPEND(p, p->module->pats, p->module->pat_count, pat);  /* perhaps a variant */
             if (kind(p) == TOK_DOTDOT || kind(p) == TOK_DOTDOTEQ) { p->pos = from; pat->value = path_expr(p, false); pattern_range(p, pat); }
             else if (eat(p, TOK_AT)) {
                 Pattern *sub = NEW(p, Pattern);
@@ -956,31 +963,6 @@ static void by_match(Parser *p, Stmt *s, Expr *other) {
     }
     s->let_pat = to; s->let_mut = to->is_mut;
 }
-/* An item in a block can be used in all of the block, also before it. */
-static void inner_items(Parser *p) {
-    const Token *t = p->tokens->items;
-    const Inner *first = p->inner;
-    int deep = 1;
-    for (int i = p->pos; t[i].kind != TOK_EOF; ++i) {
-        TokenKind k = t[i].kind;
-        if (k == TOK_LBRACE || k == TOK_LPAREN || k == TOK_LBRACKET) ++deep;
-        else if ((k == TOK_RBRACE || k == TOK_RPAREN || k == TOK_RBRACKET) && !--deep) break;
-        if (deep != 1 || (k != TOK_FN && k != TOK_STRUCT && k != TOK_ENUM && k != TOK_TRAIT && k != TOK_CONST && k != TOK_STATIC && k != TOK_TYPE)) continue;
-        if (i && t[i-1].kind == TOK_STAR) continue;  /* `*const T` */
-        const Token *n = &t[i + 1 + (k == TOK_STATIC && t[i+1].kind == TOK_MUT)];
-        if (n->kind != TOK_IDENT) continue;
-        Inner *had = p->inner;
-        while (had != first && !text_is(n, had->name)) had = had->up;
-        if (had != first) continue;  /* the other side of a `cfg` */
-        Inner *in = NEW(p, Inner);
-        size_t size = n->len + 32;
-        *in = (Inner){.up = p->inner, .name = text(p, n), .known = arena_alloc(p->arena, size)};
-        snprintf(in->known, size, "%s__%d_%d", in->name, p->module->file_id, ++p->inner_count);
-        p->inner = in;
-    }
-}
-/* The names a `use` gives, and what each stands for: `a::{b, c as d}` gives b for a::b and d for a::c. */
-typedef struct Leaf { const char *name, *path; struct Leaf *next; } Leaf;
 static void leaves(Parser *p, const char *before, const char *tree, size_t len, Leaf **all) {
     const char *open = memchr(tree, '{', len);
     if (open) {
@@ -1020,24 +1002,131 @@ static bool same_thing(const char *a, const char *b) {
     }
     return !strcmp(p[0], p[1]);
 }
+/* `use E::*` of an enum in these tokens gives each of its variants. */
+static void leaves_of_enum(Parser *p, const Leaf *star, Leaf **all) {
+    size_t n = strlen(star->path);
+    if (strcmp(star->name, "*") || n < 4) return;
+    char *of = arena_strndup(p->arena, star->path, n - 3);
+    const char *colon = strrchr(of, ':'), *last = colon ? colon + 1 : of;
+    const Token *t = p->tokens->items;
+    for (int i = 0; t[i].kind != TOK_EOF; ++i) {
+        if (t[i].kind != TOK_ENUM || !text_is(&t[i+1], last)) continue;
+        for (i += 2; t[i].kind != TOK_LBRACE; ++i) if (t[i].kind == TOK_EOF || t[i].kind == TOK_SEMI) return;
+        int end = clack_tree_end(t, i);
+        for (int k = i + 1; k < end; ) {
+            while (t[k].kind == TOK_HASH) k = clack_tree_end(t, k + 1);
+            if (k >= end || t[k].kind != TOK_IDENT) return;
+            Leaf *leaf = NEW(p, Leaf);
+            char *name = text(p, &t[k]), *path = arena_alloc(p->arena, n + t[k].len + 1);
+            sprintf(path, "%s::%s", of, name);
+            *leaf = (Leaf){name, path, *all};
+            *all = leaf;
+            while (k < end && t[k].kind != TOK_COMMA) k = clack_tree_end(t, k);
+            ++k;
+        }
+        return;
+    }
+}
+static void leaves_of_use(Parser *p, const char *tree, Leaf **all) {
+    Leaf *was = *all;
+    leaves(p, "", tree, strlen(tree), all);
+    for (const Leaf *l = *all, *end = was; l != end; l = l->next) leaves_of_enum(p, l, all);
+}
+static bool item_word(TokenKind k) {
+    return k == TOK_FN || k == TOK_STRUCT || k == TOK_ENUM || k == TOK_TRAIT || k == TOK_CONST || k == TOK_STATIC || k == TOK_TYPE;
+}
+static char *use_written(Parser *p, int at) {
+    int end = at;
+    while (p->tokens->items[end].kind != TOK_SEMI && p->tokens->items[end].kind != TOK_EOF) ++end;
+    return join_tokens(p, at, end);
+}
+/* Whether the file gives this name to something else, too: by another `use`, or as an item. */
+static bool given_twice(Parser *p, const Leaf *leaf) {
+    if (p->given_in != p->tokens) {
+        const Token *t = p->tokens->items;
+        p->given = NULL; p->given_in = p->tokens;
+        for (int i = 0; t[i].kind != TOK_EOF; ++i) {
+            if (t[i].kind == TOK_USE) leaves_of_use(p, use_written(p, i + 1), &p->given);
+            else if (item_word(t[i].kind) && t[i+1].kind == TOK_IDENT && !(i && t[i-1].kind == TOK_STAR)) {
+                Leaf *it = NEW(p, Leaf);
+                *it = (Leaf){text(p, &t[i+1]), "", p->given};
+                p->given = it;
+            }
+        }
+    }
+    for (const Leaf *l = p->given; l; l = l->next) if (!strcmp(l->name, leaf->name) && !same_thing(l->path, leaf->path)) return true;
+    return false;
+}
+/* An item in a block can be used in all of the block, also before it. */
+static void inner_items(Parser *p) {
+    const Token *t = p->tokens->items;
+    const Inner *first = p->inner;
+    int deep = 1;
+    for (int i = p->pos; t[i].kind != TOK_EOF; ++i) {
+        TokenKind k = t[i].kind;
+        if (k == TOK_LBRACE || k == TOK_LPAREN || k == TOK_LBRACKET) ++deep;
+        else if ((k == TOK_RBRACE || k == TOK_RPAREN || k == TOK_RBRACKET) && !--deep) break;
+        if (deep == 1 && k == TOK_USE) {
+            Leaf *mine = NULL;
+            leaves_of_use(p, use_written(p, i + 1), &mine);
+            for (const Leaf *l = mine; l; l = l->next) {
+                if (!strcmp(l->name, "_") || !strcmp(l->name, "*") || !given_twice(p, l)) continue;
+                Inner *in = NEW(p, Inner);
+                size_t size = strlen(l->name) + 32;
+                *in = (Inner){.up = p->inner, .name = l->name, .known = arena_alloc(p->arena, size), .path = l->path};
+                snprintf(in->known, size, "%s__%d_%d", in->name, p->module->file_id, ++p->inner_count);
+                p->inner = in;
+            }
+            continue;
+        }
+        if (deep != 1 || !item_word(k)) continue;
+        if (i && t[i-1].kind == TOK_STAR) continue;  /* `*const T` */
+        const Token *n = &t[i + 1 + (k == TOK_STATIC && t[i+1].kind == TOK_MUT)];
+        if (n->kind != TOK_IDENT) continue;
+        Inner *had = p->inner;
+        while (had != first && !text_is(n, had->name)) had = had->up;
+        if (had != first) continue;  /* the other side of a `cfg` */
+        Inner *in = NEW(p, Inner);
+        size_t size = n->len + 32;
+        *in = (Inner){.up = p->inner, .name = text(p, n), .known = arena_alloc(p->arena, size)};
+        snprintf(in->known, size, "%s__%d_%d", in->name, p->module->file_id, ++p->inner_count);
+        p->inner = in;
+    }
+}
 /* It is an item of the module, with a name that only this block knows. */
 static void inner_item(Parser *p) {
     Span at = here(p);
     Item *it = item(p, false);
     if (it->kind == ITEM_MOD) { diag_add(p->diags, DIAG_ERROR, "CL2001", at, "a module cannot stand in a function; put it at the top level of the file", NULL); return; }
-    if (it->kind == ITEM_USE) {  /* the `use` lines of all blocks are those of the module, so a name has one meaning */
-        Leaf *mine = NULL, *others = NULL;
-        leaves(p, "", it->use_path, strlen(it->use_path), &mine);
-        for (int i = 0; i < *p->item_count; ++i) {
-            const Item *u = (*p->items)[i];
-            if (u->kind != ITEM_USE) continue;
-            if (!strcmp(u->use_path, it->use_path)) return;
-            leaves(p, "", u->use_path, strlen(u->use_path), &others);
+    if (it->kind == ITEM_USE) {  /* the `use` lines of all blocks are those of the module; a name that means more than one thing in the file is another there */
+        Leaf *mine = NULL;
+        bool apart = false;
+        leaves_of_use(p, it->use_path, &mine);
+        for (const Leaf *l = mine; l; l = l->next) for (const Inner *in = p->inner; in; in = in->up) {
+            if (!in->path || strcmp(in->name, l->name) || strcmp(in->path, l->path)) continue;
+            Item *one = NEW(p, Item);
+            size_t size = strlen(l->path) + strlen(in->known) + 5;
+            *one = *it;
+            one->name = one->use_path = arena_alloc(p->arena, size);
+            snprintf(one->use_path, size, "%s as %s", l->path, in->known);
+            APPEND(p, *p->items, *p->item_count, one);
+            apart = true;
+            break;
         }
-        bool clash = false;
-        for (const Leaf *a = mine; a; a = a->next) for (const Leaf *b = others; b; b = b->next)
-            clash |= strcmp(a->name, "_") && strcmp(a->name, "*") && !strcmp(a->name, b->name) && !same_thing(a->path, b->path);
-        if (clash) diag_add(p->diags, DIAG_ERROR, "CL2001", at, "another `use` in this file gives this name to something else; write one of them out where it is used", NULL);
+        for (const Leaf *l = mine; l && apart; l = l->next) {
+            bool done = false;
+            for (const Inner *in = p->inner; in && !done; in = in->up) done = in->path && !strcmp(in->name, l->name) && !strcmp(in->path, l->path);
+            const char *colon = strrchr(l->path, ':');
+            if (done) continue;
+            Item *one = NEW(p, Item);
+            size_t size = strlen(l->path) + strlen(l->name) + 5;
+            *one = *it;
+            one->name = one->use_path = arena_alloc(p->arena, size);
+            snprintf(one->use_path, size, strcmp(colon ? colon + 1 : l->path, l->name) ? "%s as %s" : "%s", l->path, l->name);
+            APPEND(p, *p->items, *p->item_count, one);
+        }
+        if (apart) return;
+        for (int i = 0; i < *p->item_count; ++i) if ((*p->items)[i]->kind == ITEM_USE && !strcmp((*p->items)[i]->use_path, it->use_path)) return;
     }
     if (it->kind != ITEM_USE && it->kind != ITEM_IMPL && it->kind != ITEM_EXTERN_BLOCK) it->name = known_as(p, it->name);
     if (it->kind == ITEM_TRAIT) it->trait_name = it->name;

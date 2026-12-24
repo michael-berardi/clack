@@ -2641,11 +2641,13 @@ static Item *type_seen(Sema *s,const char *here,const char *path,Span at,int ste
         char *in=arena_strndup(s->a,rest,size>3?size-3:0);
         Item *found=type_seen(s,join_path(s,fixed?base:here,in),path,at,steps+1); if (found) return found;
     }
-    bool brought=false; for (int i=0;fits>1 && own && plain && !same_module(own->module,here) && i<s->p->use_count;i++) brought|=eq(s->p->all_uses[i]->name,n) && same_module(s->p->all_uses[i]->module,here);  /* `use package::T;` beside a T of another module */
-    if (!fits || (owned==1 && own && plain && !brought)) return own;
+    if (!fits) return own;
+    bool only=owned==1 && own && plain;  /* the package has one of the name: it is meant, unless a `use` here says another */
+    if (only && same_module(own->module,here)) return own;
     Walk *seen=NULL; const char *base,*rest=path;
     bool fixed=anchored(s,here,&rest,&base);
     Found f=walk(s,s->types,s->type_count,fixed?base:here,rest,&seen,NULL);
+    if (!f.fits && only) return own;
     if (!f.fits && !fixed) f=walk(s,s->types,s->type_count,root_of(s,here),rest,&seen,NULL);
     if (f.item && !f.item->is_pub && f.item->package!=mine) error(s,"CL3011",at,"private to its package; only what is marked `pub` can be used from another",f.item->source_name);
     return f.item?f.item:own;
@@ -2806,6 +2808,47 @@ static void types_of_packages(Sema *s) {
         if (it) impl->target_type=it->name;
     }
 }
+/* The enum that `name` is a variant of where it is written: `use E::{A, B as C};` or `use E::*;` there brings it in, or a `use`
+ * of a module that does. */
+static Item *case_from(Sema *s,const char *here,const char *name,Span at,int steps,const char **is) {
+    int count; Item **uses=uses_in(s,here,-1,&count);
+    for (int star=0;star<2;star++) for (int i=0;i<count && steps<8;i++) {
+        Item *u=uses[i]; const char *tail=last(u->use_path); size_t lead=(size_t)(tail-u->use_path);
+        if (lead<3 || !strncmp(u->use_path,"std::",5) || eq(tail,"*")!=(star==1) || (!star && !eq(u->name,name))) continue;
+        const char *of=arena_strndup(s->a,u->use_path,lead-2),*one=star?name:tail; char *module;
+        Item *en=s->type_count?type_from(s,here,of,at):type_named(s,last(of));
+        if (en && en->kind==ITEM_ENUM && lookup_variant(en,one)) { *is=one; return en; }
+        if (module_at(s,here,of,8,&module) && !same_module(module,here) && (en=case_from(s,module,one,at,steps+1,is))) return en;
+    }
+    return NULL;
+}
+static bool item_here(const ModuleAst *m,const char *here,const char *name) {
+    for (int i=0;i<m->item_count;i++) if (m->items[i] && m->items[i]->kind!=ITEM_USE && m->items[i]->kind!=ITEM_IMPL && m->items[i]->name && eq(m->items[i]->source_name?m->items[i]->source_name:m->items[i]->name,name) && same_module(m->items[i]->module,here)) return true;
+    return false;
+}
+/* Every variant that is written alone, `Live(n)`, says its enum from here on: `Holder::Live(n)`. */
+static void cases_alone(Sema *s) {
+    SemaProgram *p=s->p;
+    for (int i=0;i<p->module_count;i++) {
+        ModuleAst *m=p->modules[i];
+        if (m->file_id==s->library_file || (s->traits_file>0 && m->file_id==s->traits_file)) continue;
+        for (int j=0;j<m->path_count;j++) {
+            Expr *e=m->paths[j]; const char *n=e->str_val,*is;
+            if (e->path_len || !n || *n<'A' || *n>'Z' || (e->kind!=EXPR_IDENT && e->kind!=EXPR_STRUCT_LIT)) continue;
+            const char *here=stands_in(m,e->span); if (item_here(m,here,n)) continue;
+            Item *en=case_from(s,here,n,e->span,0,&is); if (!en) continue;
+            if (e->kind==EXPR_IDENT) e->kind=EXPR_PATH;
+            e->path_segs=arena_alloc(s->a,sizeof(char *)*2); e->path_segs[0]=en->name; e->path_segs[1]=(char *)is; e->path_len=2; e->str_val=join_path(s,en->name,is);
+        }
+        for (int j=0;j<m->pat_count;j++) {
+            Pattern *t=m->pats[j]; const char *n=t->name,*is;
+            if (!n || *n<'A' || *n>'Z' || (t->variant && t->variant!=t->name) || strstr(n,"::") || (t->kind!=PAT_ENUM && t->kind!=PAT_IDENT)) continue;
+            const char *here=stands_in(m,t->span); if (item_here(m,here,n)) continue;
+            Item *en=case_from(s,here,n,t->span,0,&is); if (!en) continue;
+            t->kind=PAT_ENUM; t->name=en->name; t->variant=(char *)is;
+        }
+    }
+}
 static bool library_type(const char *n) {
     static const char *const names[]={"i8","i16","i32","i64","i128","isize","u8","u16","u32","u64","u128","usize","f32","f64","bool","char","str","String","Vec","Map","Option",
         "Result","Json","Self","!","_","int","float","void","unit","CmdOutput","ProcessOutput","HttpResponse","JoinHandle",NULL};
@@ -2884,6 +2927,7 @@ static bool worked_out(Sema *,const Item *,const Expr *,int64_t *,int);
 static void one_name_each(Sema *s) {
     sync_types(s);
     types_of_packages(s);
+    cases_alone(s);
     for (int i=0;i<s->p->module_count;i++) for (int j=0;j<s->p->modules[i]->type_count;j++) {
         TypeExpr *t=s->p->modules[i]->types[j];
         for (int steps=0;t->kind==TY_NAMED && t->name && steps<64;steps++) {
