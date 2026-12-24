@@ -867,6 +867,8 @@ static bool in_box(Item *fn) { return fn->self_in_box; }
 static Expr *boxed_text(G *g, Expr *of) {
     return call_expr(g, path_expr(g, "Box", "new", of->span), call_expr(g, path_expr(g, "TextError", "of__", of->span), of, of->span), of->span);
 }
+/* Whether `==` of this type compares what is in it, part by part, and nothing of the program or the library says otherwise. */
+static bool by_nature_eq(G *g, T *t) { return !textual(g, t) && by_nature(g, t, "PartialEq") > 0; }
 static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     const char *n = name_of(e); Found f;
     T *base = plain(on);
@@ -886,6 +888,17 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
             if (e->lhs == was) e->lhs = now;
         }
         if (box_of(base) && box_of(base)->kind == TY_DYN && !find_method(g, base, n, NULL, &f)) base = box_of(base);
+    }
+    if (eq(n, "write_fmt") && e->arg_count == 1 && !text(base) && !find_method(g, base, n, NULL, &f) && find_method(g, base, "write_str", NULL, &f)) {  /* `write!(f, ..)` to what takes text */
+        e->method_name = e->str_val = "write_str"; n = "write_str"; e->args[0] = unary(g, TOK_AMP, false, e->args[0]);
+    }
+    if ((eq(n, "sort") || eq(n, "sort_unstable") || (eq(n, "contains") && e->arg_count == 1)) && element(base) && type_item(g, resolve(element(base))) && !box_of(element(base)) && !(g->fn && in_library(g, g->fn))) {  /* by the order, or the `==`, of what is in it */
+        bool sort = *n == 's'; Expr *of = callee(e), *f_ = name_expr(g, sort ? "sort__" : "contains__", e->span); struct Site *s = e->site; Span at = e->span; Expr *arg = sort ? NULL : e->args[0];
+        if (sort || !by_nature_eq(g, resolve(element(base)))) {
+            if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, sort, of); lent->known = ref(g, base, sort); of = lent; }
+            memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->callee = f_; e->span = at; e->site = s; ADD(e->args, e->arg_count, of); if (arg) ADD(e->args, e->arg_count, arg);
+            return infer_any(g, e, want);
+        }
     }
     if (eq(n, "parse") && text(base) && !e->arg_count) {  /* `s.parse::<T>()` is `T::from_str(s)` */
         T *w = plain(want), *to = e->targ_count ? inst(g, e->targs[0], NULL) : is(w, "Result") && w->arg_count ? w->args[0] : open(g, NULL);
@@ -1034,15 +1047,6 @@ static T *macro(G *g, Expr *e, T *want) {
             else give(g, a, has);
         }
         return named(g, "Vec", 1, has, NULL);
-    }
-    if ((eq(n, "write") || eq(n, "writeln")) && e->arg_count) {
-        /* `write!(f, ..)` is `f.write_str(&format!(..))` */
-        Expr *f = node(g, EXPR_MACRO_CALL, e->span), *to = e->args[0]; f->method_name = f->str_val = "format"; f->op = TOK_LPAREN;
-        for (int i = 1; i < e->arg_count; ++i) ADD(f->args, f->arg_count, e->args[i]);
-        if (f->arg_count == 0) ADD(f->args, f->arg_count, text_expr(g, "", e->span));
-        if (eq(n, "writeln") && f->args[0]->kind == EXPR_STR) { f->args[0]->str_val = fmt(g, "%s\n", f->args[0]->str_val); if (f->args[0]->str_len) ++f->args[0]->str_len; }
-        Expr *call = method_expr(g, to, "write_str", unary(g, TOK_AMP, false, f), e->span); struct Site *s = e->site;
-        *e = *call; e->site = s; return infer(g, e, want);
     }
     for (int i = 0; i < e->arg_count; ++i) infer(g, e->args[i], NULL);
     if (eq(n, "assert_eq") || eq(n, "assert_ne")) {
