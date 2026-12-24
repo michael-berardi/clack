@@ -1,0 +1,2 @@
+use std::cell::{Cell, RefCell}; use std::future::Future; fn block_on<F: Future>(work: F) -> F::Output { tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(work) }
+async fn go(n: u8, mut f: impl FnMut(u8) -> bool) -> u8 { let mut k = 0; while f(n) { k += 1; } k } fn main() { let mut left = 3; let r = block_on(go(4, |_| { left -= 1; left > 0 })); println!("{r} {left}"); }
