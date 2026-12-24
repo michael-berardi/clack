@@ -1,0 +1,14 @@
+[Word("let"), Word("x"), Str("a b"), Num(42), Pair("key", 5), Word("end")]
+LET X a b 42 key/5 END 
+["let", "x", "a b", "key", "end"]
+Some("x") Lexer { src: "let  x \"a b\" 42 key:value  end", pos: 3, last: Some("let") }
+4
+Some(("Host", "example.com")) None None
+[gz] [] [] [q]
+Some("80") None n n name: one 19 18
+11   one two three  !
+["!", "one", "three", "two"]
+abcabcabcabcabc
+["let", "x", "\"a", "b\"", "42", "key:value", "end"]
+true
+["abc", "abc"]

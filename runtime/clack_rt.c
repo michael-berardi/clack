@@ -438,6 +438,13 @@ ClackString clack_str_slice(ClackString s, size_t start, size_t end) {
 static bool ascii_space(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
 static bool digit(char c) { return c >= '0' && c <= '9'; }
 
+ClackString clack_str_trimmed(ClackString s) {
+    size_t i = 0, j = s.len;
+    while (i < j && ascii_space(s.data[i])) ++i;
+    while (j > i && ascii_space(s.data[j - 1])) --j;
+    return clack_str_part(s, i, j);
+}
+ClackString clack_str_zero(ClackString s) { return !s.len ? clack_str_new() : s.data[s.len] ? clack_str_clone(s) : CLACK_STR(s.data, s.len); }
 ClackString clack_str_trim(ClackString s) {
     size_t i = 0, j = s.len;
     while (i < j && ascii_space(s.data[i])) ++i;
@@ -1273,6 +1280,38 @@ ClackVec clack_str_lines_packed(ClackString s) {
         const char *nl = memchr(s.data + start, '\n', s.len - start);
         size_t i = nl ? (size_t)(nl - s.data) : s.len;
         packed_part(&v, text, start, nl && i > start && s.data[i - 1] == '\r' ? i - 1 : i);
+        start = i + 1;
+    }
+    return v;
+}
+/* The same, where what the parts are cut from outlives them: no bytes are copied. */
+static void part_of(ClackVec *v, ClackString s, size_t from, size_t to) {
+    if (v->len >= v->cap) clack_vec_grow(v, sizeof(ClackString));
+    ((ClackString *)(void *)v->data)[v->len++] = clack_str_part(s, from, to);
+}
+ClackVec clack_str_split_parts(ClackString s, ClackString delim) {
+    ClackVec v = clack_vec_new(sizeof(ClackString));
+    size_t i = 0;
+    if (!delim.len) {
+        while (i < s.len) {
+            uint32_t cp;
+            size_t n = utf8_read(s.data + i, s.len - i, &cp);
+            if (!n) n = 1;
+            part_of(&v, s, i, i + n);
+            i += n;
+        }
+        return v;
+    }
+    for (size_t j; (j = find_from(s, delim, i)) != SIZE_MAX; i = j + delim.len) part_of(&v, s, i, j);
+    part_of(&v, s, i, s.len);
+    return v;
+}
+ClackVec clack_str_lines_parts(ClackString s) {
+    ClackVec v = clack_vec_new(sizeof(ClackString));
+    for (size_t start = 0; start < s.len;) {
+        const char *nl = memchr(s.data + start, '\n', s.len - start);
+        size_t i = nl ? (size_t)(nl - s.data) : s.len;
+        part_of(&v, s, start, nl && i > start && s.data[i - 1] == '\r' ? i - 1 : i);
         start = i + 1;
     }
     return v;
