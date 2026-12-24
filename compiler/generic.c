@@ -2235,6 +2235,9 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         for (int i = 0; i < e->arg_count; ++i) infer(g, e->args[i], NULL);
         site(g, e)->what = DO_NOTHING; return named(g, "i64", 0, NULL, NULL);
     }
+    if (stand_in(g, base) && eq(n, "hash") && e->arg_count == 1 && implements(g, base, named(g, "Hash", 0, NULL, NULL), NULL, NULL) != NO) {  /* `x.hash(&mut h)` of a `T: Hash`: every copy has it */
+        infer(g, e->args[0], NULL); site(g, e)->what = DO_NOTHING; return unit(g);
+    }
     if (stand_in(g, base) && eq(n, "hash_of__") && g->fn && in_library(g, g->fn)) {  /* only checked: a key of a map */
         if (implements(g, base, named(g, "Hash", 0, NULL, NULL), NULL, NULL) == NO) error(g, e->span, "CL3003", fmt(g, "`%s` does not implement `Hash`, which a key needs", shown(g, base)), NULL);
         site(g, e)->what = DO_NOTHING; return named(g, "u64", 0, NULL, NULL);
@@ -4662,23 +4665,40 @@ static void write_order(StrBuf *b, Item *it, bool total) {
     sb_printf(b, "%s\n}\n}\n", equal);
 }
 /* `derive(Hash)`: what makes the type a key of a HashMap (runtime/clack_std.cl). */
+static void add_impl(G *g, Item *it);
+/* `impl Hash for T { fn hash<H: Hasher>(..) }`: the library asks it for the bytes, and what a map needs comes from them. */
+static void hash_by_hand(G *g, Item *im) {
+    Item *f = im->trait_ref && im->span.file_id != g->library_file && eq(im->trait_ref->name, "Hash") ? member(im, "hash", ITEM_FN) : NULL;
+    if (!f) return;
+    Item *mark = NEW(Item); *mark = *im; mark->methods = NULL; mark->method_count = 0; add_impl(g, mark);
+    im->trait_ref = named(g, "Hashed__std", 0, NULL, NULL); f->name = f->source_name = "feed__";
+}
+/* Once as a number for a map, and once as the bytes that a `DefaultHasher` gets in Rust: the case, if there is more than one, and the parts. */
 static void write_hash(StrBuf *b, Item *it) {
     write_generics(b, it, "Hashed__std");
-    sb_push_str(b, "fn hash_of__(&self) -> u64 { ");
-    if (it->kind == ITEM_STRUCT) { sb_push_str(b, "let mut h: u64 = 1; "); for (int i = 0; i < it->field_count; ++i) sb_printf(b, "h = h.mixed__(self.%s.hash_of__()); ", it->fields[i].name); sb_push_str(b, "h"); }
-    else {
-        sb_push_str(b, "match self { ");
-        for (int i = 0; i < it->variant_count; ++i) {
-            EnumVariant *v = &it->variants[i]; int n = v->tuple_count ? v->tuple_count : v->struct_field_count;
-            sb_printf(b, "%s::%s", it->name, v->name);
-            for (int k = 0; k < n; ++k) { sb_push_str(b, k ? ", " : v->tuple_count ? "(" : " { "); if (!v->tuple_count) sb_printf(b, "%s: ", v->struct_fields[k].name); sb_printf(b, "p%d", k); }
-            sb_printf(b, "%s => { let mut h: u64 = %d; ", !n ? "" : v->tuple_count ? ")" : " }", i + 11);
-            for (int k = 0; k < n; ++k) sb_printf(b, "h = h.mixed__(p%d.hash_of__()); ", k);
-            sb_push_str(b, "h } ");
+    for (int way = 0; way < 2; ++way) {
+        sb_push_str(b, way ? "fn feed__<Q__: Hasher__std>(&self, to: &mut Q__) { " : "fn hash_of__(&self) -> u64 { ");
+        const char *part = way ? "%s.feed__(to); " : "h = h.mixed__(%s.hash_of__()); "; char name[32];
+        if (it->kind == ITEM_STRUCT) {
+            if (!way) sb_push_str(b, "let mut h: u64 = 1; ");
+            for (int i = 0; i < it->field_count; ++i) { StrBuf of; sb_init(&of); sb_printf(&of, "self.%s", it->fields[i].name); sb_printf(b, part, of.data); sb_free(&of); }
+            sb_push_str(b, way ? "" : "h");
+        } else {
+            sb_push_str(b, "match self { ");
+            for (int i = 0; i < it->variant_count; ++i) {
+                EnumVariant *v = &it->variants[i]; int n = v->tuple_count ? v->tuple_count : v->struct_field_count;
+                sb_printf(b, "%s::%s", it->name, v->name);
+                for (int k = 0; k < n; ++k) { sb_push_str(b, k ? ", " : v->tuple_count ? "(" : " { "); if (!v->tuple_count) sb_printf(b, "%s: ", v->struct_fields[k].name); sb_printf(b, "p%d", k); }
+                sb_printf(b, "%s => { ", !n ? "" : v->tuple_count ? ")" : " }");
+                if (!way) sb_printf(b, "let mut h: u64 = %d; ", i + 11); else if (it->variant_count > 1) sb_printf(b, "to.write_i64(%lld); ", v->value ? (long long)v->number : (long long)i);
+                for (int k = 0; k < n; ++k) { snprintf(name, sizeof(name), "p%d", k); sb_printf(b, part, name); }
+                sb_push_str(b, way ? "} " : "h } ");
+            }
+            sb_push_str(b, "} ");
         }
         sb_push_str(b, "} ");
     }
-    sb_push_str(b, "} }\n");
+    sb_push_str(b, "}\n");
 }
 /* Reads items that are written here; they are said to be at `at`. */
 static ModuleAst *read_items(G *g, const char *s, size_t n, Span at) {
@@ -4891,6 +4911,7 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
     for (int i = 0; i < p->const_count; ++i) make_cell(g, p->all_consts[i]);
     for (int i = 0; i < p->fn_count; ++i) { Item *f = p->all_fns[i]; if (!f->is_method) *slot(g, &g->names, fmt(g, "::%s", f->name), true) = f; }
     for (int i = 0; i < p->const_count; ++i) *slot(g, &g->names, fmt(g, "::%s", p->all_consts[i]->name), true) = p->all_consts[i];
+    if (trait_named(g, "Hashed__std")) for (int i = 0; i < p->impl_count; ++i) hash_by_hand(g, p->all_impls[i]);
     /* What an impl for a type of the program has stays its method, under a name of its own. */
     for (int i = 0; i < p->impl_count; ++i) {
         Item *im = p->all_impls[i]; T *of = im->target_ref;
@@ -4912,7 +4933,7 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
         if (derives(it, "Ord")) write_order(&b, it, true);
         if (derives(it, "Hash") && !it->is_text && trait_named(g, "Hashed__std")) write_hash(&b, it);
         ModuleAst *m = b.len ? read_items(g, b.data, b.len, it->span) : NULL;
-        for (int k = 0; m && k < m->item_count; ++k) { for (int q = 0; q < m->items[k]->method_count; ++q) { Item *f = m->items[k]->methods[q]; f->module = it->module; f->package = it->package; f->source_name = f->name; } m->items[k]->generic_count = it->generic_count; add_impl(g, m->items[k]); if (!it->generic_count) for (int q = 0; q < m->items[k]->method_count; ++q) { Item *f = m->items[k]->methods[q]; f->is_method = true; f->name = f->c_name = unique(g, it->name, f->name); Item *o = owner_impl(g, it->name); ADD(o->methods, o->method_count, f); ADD(g->fns, g->fn_count, f); work(g, f, named(g, it->name, 0, NULL, NULL)); } }
+        for (int k = 0; m && k < m->item_count; ++k) { for (int q = 0; q < m->items[k]->method_count; ++q) { Item *f = m->items[k]->methods[q]; f->module = it->module; f->package = it->package; f->source_name = f->name; } m->items[k]->generic_count = it->generic_count; add_impl(g, m->items[k]); if (!it->generic_count) for (int q = 0; q < m->items[k]->method_count; ++q) if (!m->items[k]->methods[q]->generic_count) { Item *f = m->items[k]->methods[q]; f->is_method = true; f->name = f->c_name = unique(g, it->name, f->name); Item *o = owner_impl(g, it->name); ADD(o->methods, o->method_count, f); ADD(g->fns, g->fn_count, f); work(g, f, named(g, it->name, 0, NULL, NULL)); } }
         sb_free(&b);
     }
     if (d->error_count) return;
