@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """References that are handed on in every way, and whose owner ends or changes while they are still used: rustc's verdict beside clack's.
-Usage: gen_lent.py path/to/clack [--full] [--count N] [--seed N] [--jobs N] [--keep FOLDER]. What clack accepts runs with the address
+Usage: gen_lent.py path/to/clack [--full] [--count N] [--seed N] [--jobs N] [--keep FOLDER] [--only PATTERN]. What clack accepts runs with the address
 sanitizer, which also writes over what is freed. A program fails the test when it reads what is gone (GONE) or prints another thing than
 rustc's (WRONG). Clack takes some programs that rustc refuses, as it makes a copy of a text there (`copied`): they may print what was
 there, and nothing else. What it refuses and rustc accepts is counted, and named with --full."""
-import concurrent.futures, os, pathlib, random, subprocess, sys, tempfile
+import concurrent.futures, os, pathlib, random, re, subprocess, sys, tempfile
 clack = os.path.abspath(sys.argv[1]); full = '--full' in sys.argv
 def option(name, other): return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else other
 jobs = int(option('--jobs', '6'))
@@ -129,7 +129,7 @@ def one(case):
         else: a = out([str(work / f'{n}.r')]); verdict = ('ok', '') if a[:2] == b[:2] else ('WRONG', f'{b[0]} {b[1]!r} for {a[1]!r}')
     for x in (work / f'{n}.r', work / f'{n}.c'): x.unlink(missing_ok=True)
     return (n, *verdict)
-cases = [(s, w, e) for s in SOURCES for w in WAYS for e in ENDS]
+cases = [(s, w, e) for s in SOURCES for w in WAYS for e in ENDS if re.search(option('--only', ''), f'{s}-{w}-{e}')]
 if not full or '--seed' in sys.argv: random.Random(int(option('--seed', '1'))).shuffle(cases)
 if not full or '--count' in sys.argv: cases = cases[:int(option('--count', '160'))]
 count, bad = {}, 0

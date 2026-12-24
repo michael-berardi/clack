@@ -3622,7 +3622,10 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             /* `&name` of a name that points into something borrows that, not the name */
             if (in->op==MIR_BORROW_SHARED && x>=0 && in->expr_ref && in->expr_ref->lends_name) value.loans=include(bc,behind(bc,p[x].loans),(LoanNode){.origin=x,.kind=BORROWED_SHARED});
             else if (in->op==MIR_BORROW_SHARED && x>=0 && in->int_val && f->locals[x].window) value.loans=include(bc,behind(bc,p[x].loans),(LoanNode){.origin=x,.kind=BORROWED_SHARED,.exact=true});
-            else if (in->op==MIR_BORROW_SHARED && x>=0 && ((f->locals[x].window && (p[x].loans || f->locals[x].for_good || f->locals[x].behind_claim)) || (f->locals[x].parts && *f->locals[x].name=='%'))) value.loans=p[x].loans;
+            else if (in->op==MIR_BORROW_SHARED && x>=0 && ((f->locals[x].window && (p[x].loans || f->locals[x].for_good || f->locals[x].behind_claim)) || (f->locals[x].parts && *f->locals[x].name=='%'))) {
+                value.loans=p[x].loans; const TypeExpr *t=full_type(bc->l,z);
+                if (f->locals[x].parts && ((t && t->kind==TY_REF && t->inner && t->inner->kind==TY_REF) || !strncmp(f->locals[z].type_name,"&&",2))) value.loans=union_loans(bc,value.loans,behind(bc,p[x].loans));  /* `&o.get(0).unwrap()`: a `*` takes the text out of it again */
+            }
             else value.loans=borrowed(bc,p,x,part,operand(in->expr_ref),in->bin_op==TOK_STAR,in->op==MIR_BORROW_MUT,false);
         }
         if (z<0 && x>=0 && eq(in->str_val,"owner")) {
