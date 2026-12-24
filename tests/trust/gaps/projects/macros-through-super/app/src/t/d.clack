@@ -1,0 +1,3 @@
+use super::{params as given_ones};
+pub mod e;
+pub fn four() -> usize { given_ones![1, 2, 3, 4].all.len() }

@@ -155,6 +155,10 @@ static Text form(CG *g,StrBuf *b,Expr *e,Text t) {
         size_t n=e->kind==EXPR_STR?e->str_len:0;
         return e->kind==EXPR_STR?fmt(g,"{(char *)%s, %zu, 0}",quote_n(g,e->str_val,n),n):NULL;
     }
+    if (a_slice(t)) {
+        if (literal_bytes(e)) return form(g,b,e,behind_type(g,t));
+        return e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref?form(g,b,operand(e),behind_type(g,t)):NULL;
+    }
     if (*t=='&') {
         if (literal_bytes(e)) { Text n=object(g,b,"ClackVec",form(g,b,e,t+1)); return n?fmt(g,"&%s",n):NULL; }
         if (e->kind!=EXPR_UNARY || e->op!=TOK_AMP || e->is_mut_ref || empty(t+1)) return NULL;

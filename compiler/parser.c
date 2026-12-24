@@ -407,6 +407,8 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->kind = TY_NAMED;
         ty->name = "usize";
         ty->raw = true;
+        ty->points = to;
+        p->module->abstract = true;  /* what is behind it is found by its type */
     } else if (kind(p) == TOK_EXTERN || kind(p) == TOK_UNSAFE) {  /* `unsafe extern "C" fn(..)` */
         take(p);
         eat(p, TOK_EXTERN);
@@ -473,7 +475,7 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->name = eat(p, TOK_BANG) ? arena_strdup(p->arena, "!") : path_name(p);
         ty->kind = !strcmp(ty->name, "_") ? TY_INFER : TY_NAMED;
         if (kind(p) == TOK_LT && (!cast || cast_arguments(p))) type_args(p, ty);
-        if (!strcmp(ty->name, "Box") || (!strcmp(ty->name, "Option") && ty->arg_count == 1 && ty->args[0]->kind == TY_REF)) p->module->abstract = true;  /* `v.last()` lends there */
+        if (!strcmp(ty->name, "Box") || ((!strcmp(ty->name, "Option") || !strcmp(ty->name, "Vec")) && ty->arg_count == 1 && ty->args[0]->kind == TY_REF && (ty->name[0] == 'O' || !ty->args[0]->inner || ty->args[0]->inner->kind != TY_NAMED || strcmp(ty->args[0]->inner->name, "str")))) p->module->abstract = true;  /* `v.last()` lends there */
         if (ty->kind == TY_NAMED) APPEND(p, p->module->types, p->module->type_count, ty);
     }
     ty->span = through(p, start);
@@ -633,7 +635,7 @@ static void pattern_range(Parser *p, Pattern *pat) {
     pat->kind = PAT_RANGE;
     pat->range_inclusive = take(p)->kind == TOK_DOTDOTEQ;
     if (kind(p) == TOK_IDENT && !text_is(look(p, 0), "if")) pat->value_end = path_expr(p, false);
-    else if (kind(p) == TOK_INT_LIT || kind(p) == TOK_CHAR_LIT || kind(p) == TOK_MINUS) pat->range_end = pattern_integer(p);
+    else if (kind(p) == TOK_INT_LIT || kind(p) == TOK_CHAR_LIT || kind(p) == TOK_MINUS || pat->range_inclusive) pat->range_end = pattern_integer(p);  /* an `..=` needs an end */
     else pat->to_open = true;
 }
 static void subpatterns(Parser *p, Pattern *pat, bool fields) {
@@ -1858,7 +1860,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
     }
     e->str_val = seg;
     while (eat(p, TOK_COLONCOLON)) {
-        if (kind(p) == TOK_IDENT && (!strcmp(text(p, look(p, 0)), "try_from") || !strcmp(text(p, look(p, 0)), "successors") || (!strcmp(text(p, look(p, 0)), "from_fn") && !strcmp(seg, "array")))) p->module->abstract = true;
+        if (kind(p) == TOK_IDENT && (!strcmp(text(p, look(p, 0)), "try_from") || !strcmp(text(p, look(p, 0)), "successors") || (!strcmp(text(p, look(p, 0)), "from_fn") && !strcmp(seg, "array")) || !strncmp(text(p, look(p, 0)), "from_raw_parts", 14))) p->module->abstract = true;
         if (kind(p) == TOK_LT) {
             TypeExpr args = {0};
             type_args(p, &args);
@@ -2447,7 +2449,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         if ((*e->method_name < '0' || *e->method_name > '9') && eat(p, TOK_LPAREN)) {
             e->kind = EXPR_METHOD_CALL;
             e->callee = left;
-            library_name(p, e->method_name);
+            library_name(p, e->method_name); if (!strcmp(e->method_name, "cast")) p->module->abstract = true;
             arguments(p, e, TOK_RPAREN);
             if (e->arg_count == 1) {  /* of a JoinSet or a Runtime: what they are given is a task by then */
                 Expr *arg = e->args[0]; bool work = !strcmp(e->method_name, "spawn") && arg->kind == EXPR_BLOCK && arg->async_block;

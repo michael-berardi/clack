@@ -736,7 +736,7 @@ static bool from_library(X *x,Expr *e) { return !e->of_type && !(e->means && eq(
 /* Whether e gives one value after another. A list with a name is not one in Rust either, unless a chain was put into it. */
 static bool iterates(X *x,Expr *e) {
     static const char *const sources[]={"iter","iter_mut","into_iter","chars","bytes","lines","split","keys","values","into_values","into_keys","char_indices","values_mut","split_whitespace",
-        "split_ascii_whitespace","splitn","rsplitn","rsplit","split_inclusive","split_terminator","matches","match_indices","windows","chunks","chunks_exact","drain",NULL};
+        "split_ascii_whitespace","splitn","rsplitn","rsplit","split_inclusive","split_terminator","matches","match_indices","windows","chunks","chunks_exact","rchunks","chunk_by","drain",NULL};
     if (!e) return false;
     if (e->each) return true;
     if (e->kind==EXPR_CALL) { Expr *f=receiver(e); return maker(e)!=NULL || (f && !e->arg_count && f->path_len>1 && eq(f->path_segs[f->path_len-1],"args") && eq(f->path_segs[f->path_len-2],"env")); }
@@ -1304,7 +1304,7 @@ static bool expand_chain(const ClosureEnv *v,Expr *e) {
             before(x,n,true,t,path_fn(x,"Vec","new",NULL)); ADD(x->a,tail->args,tail->arg_count,id(x,n)); if (i) end.b=n; else end.a=n;
         }
     } else if (k!=FOR_EACH && k!=BODY) {
-        end.a=fresh(x,"found"); before(x,end.a,true,NULL,id(x,"None")); tail=id(x,end.a);
+        end.a=fresh(x,"found"); before(x,end.a,true,!stored && want && eq(type_name(want),"Option") && whole_type(want)?want:NULL,id(x,"None")); tail=id(x,end.a);
         if (k==POSITION) { end.b=fresh(x,"at"); before(x,end.b,true,NULL,num(x,0,"usize")); }
         if (k==NTH) { end.b=fresh(x,"left"); before(x,end.b,true,NULL,e->args[0]); }
         if (k==MIN_BY_KEY || k==MAX_BY_KEY) { end.b=fresh(x,"key"); before(x,end.b,true,NULL,id(x,"None")); }

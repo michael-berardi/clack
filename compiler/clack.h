@@ -289,8 +289,10 @@ struct TypeExpr {
     bool lasts;             /* `&'static T` */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
+    bool bytes;             /* of the library, and a list of its own where Rust gives a `&[u8]` into the value: `as_bytes()` of an OsStr */
     unsigned char texts;    /* of a field: which texts have come there (views.h) */
-    bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here; what it points to is not looked at */
+    bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here */
+    TypeExpr *points; /* .. and what is there, where that is said; pointers.h reads and writes it */
 };
 
 typedef enum PatKind {
@@ -411,6 +413,7 @@ struct Expr {
     char *str_val;
     size_t str_len;
     char *num_suffix;
+    bool lent_cut;        /* one of a list, after a `&`: the borrow checker keeps the list as it is meanwhile, and nothing is copied */
     bool of_range;        /* `x[a..b]`, which is written as x.slice(a, b): a new value, not the place */
     char **path_segs;
     int path_len;
@@ -832,6 +835,8 @@ typedef struct MirLocal {
     bool pointer;           /* `let r = &place;`: surely a pointer to that, and never changed */
     bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
+    bool refers;            /* what is copied into it here is a reference in Rust: `Some(x)` of an `x` that is a `window` */
+    bool taken_out;         /* `&x` in a pattern: a copy in Rust, too */
     bool parts;             /* it is or holds a view of a text (views.h), whatever its type says */
     bool peek;              /* a copy read out of a place: nothing is owed for it until it is taken from there */
     int once;               /* `let x;`: the local that is used up when x gets its value, plus one */
@@ -974,6 +979,7 @@ bool clack_is_library_fn(const char *path);
 const char *clack_library_type(const char *path);  /* what a library function returns; NULL when there is none of that name */
 /* How many arguments a method of a library type (`of` is its name, as `Vec` or `i64`) or a function (`of` is "Vec::", "fs::") takes; false when there is none of that name. */
 bool clack_constant(const Expr *e);  /* a number, a bool or a character that is written out */
+bool clack_trims(const char *name);  /* trim, trim_start or trim_end */
 bool clack_empty_list(const Expr *e);  /* `[]` */
 /* Whether `&e` is there as long as the program runs (lasting.h). `local`: whether this names a variable. */
 bool clack_lasts(const SemaProgram *p,const Expr *e,bool (*local)(void *,const Expr *),void *at);

@@ -449,25 +449,23 @@ static size_t space_at(ClackString s, size_t at, bool back) {
     if (!n || (back && at + n != s.len)) return 0;
     return c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 ? n : 0;
 }
-ClackString clack_str_trimmed(ClackString s) {
-    size_t i = 0, j = s.len, n;
+/* What is left of it: a part, no copy. */
+ClackString clack_str_trimmed_start(ClackString s) {
+    size_t i = 0, n;
     while ((n = space_at(s, i, false))) i += n;
-    while (j > i && (n = space_at(s, j, true))) j -= n;
-    return clack_str_part(s, i, j);
+    return clack_str_part(s, i, s.len);
 }
+ClackString clack_str_trimmed_end(ClackString s) {
+    size_t j = s.len, n;
+    while ((n = space_at(s, j, true))) j -= n;
+    return clack_str_part(s, 0, j);
+}
+ClackString clack_str_trimmed(ClackString s) { return clack_str_trimmed_end(clack_str_trimmed_start(s)); }
 ClackString clack_str_zero(ClackString s) { return !s.len ? clack_str_new() : s.data[s.len] ? clack_str_clone(s) : CLACK_STR(s.data, s.len); }
 ClackString clack_str_trim(ClackString s) { return clack_str_clone(clack_str_trimmed(s)); }
 ClackString clack_str_with_capacity(size_t n) { ClackString s = clack_str_new(); if (n) str_room(&s, n); return s; }
-ClackString clack_str_trim_start(ClackString s) {
-    size_t i = 0, n;
-    while ((n = space_at(s, i, false))) i += n;
-    return clack_str_slice(s, i, s.len);
-}
-ClackString clack_str_trim_end(ClackString s) {
-    size_t j = s.len, n;
-    while ((n = space_at(s, j, true))) j -= n;
-    return clack_str_slice(s, 0, j);
-}
+ClackString clack_str_trim_start(ClackString s) { return clack_str_clone(clack_str_trimmed_start(s)); }
+ClackString clack_str_trim_end(ClackString s) { return clack_str_clone(clack_str_trimmed_end(s)); }
 
 ClackString clack_str_to_lower(ClackString s) {
     ClackString r = clack_str_clone(s);
