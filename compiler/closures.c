@@ -81,6 +81,7 @@ static void goes(Ways *w,const Expr *e,int into) {
             if (q<0 && !literal) { goes(w,e->args[i],into); continue; }
             for (int k=0;k<w->n && p<0;k++) {
                 Taker *t=&w->t[k]; int off=method && t->f->param_count && t->f->params[0].is_self;
+                bool on=t->f->param_count && t->f->params[0].is_self; if (method?!on:on && f->path_len<2) continue;  /* a method and a function of one name */
                 if (t->param!=i+off || t->f->param_count!=e->arg_count+off || !eq(t->f->name,n)) continue;
                 known=true; ADD(w->a,w->calls,w->call_count,((Goes){w->first,k}));
                 if (q>=0) ADD(w->a,w->flow,w->flows,((Goes){q,k})); else goes(w,arg->rhs,k);
@@ -191,6 +192,32 @@ bool clack_used_as_option(const Expr *block,int at) {
     for (int i=at+1;i<block->stmt_count;i++) if (block->stmts[i] && (as_option(block->stmts[i]->let_init,n) || as_option(block->stmts[i]->expr,n))) return true;
     return as_option(block->tail_expr,n);
 }
+/* The call of an `async fn` that is not awaited right there is a future, and what the function is given is kept in it. */
+static void in_futures(Ways *w,const Expr *e) {
+    if (!e) return;
+    const Expr *f=e->kind==EXPR_CALL?e->callee?e->callee:e->lhs:NULL; bool method=e->kind==EXPR_METHOD_CALL;
+    if ((f || method) && !e->awaited) {
+        const char *n=method?e->method_name:f->path_len?f->path_segs[f->path_len-1]:f->kind==EXPR_IDENT?f->str_val:NULL;
+        for (int k=0;n && k<w->n;k++) {
+            Taker *t=&w->t[k]; int off=method && t->f->param_count && t->f->params[0].is_self;
+            if (t->f->is_async && t->f->param_count==e->arg_count+off && eq(t->f->name,n)) t->stays=true;
+        }
+    }
+    const Expr *parts[]={e->lhs,e->rhs,e->callee,e->tail_expr,e->cond,e->then_branch,e->else_branch,e->for_iter};
+    for (int i=0;i<8;i++) { bool seen=false; for (int k=0;k<i;k++) seen|=parts[k]==parts[i]; if (!seen) in_futures(w,parts[i]); }
+    for (int i=0;i<e->arg_count;i++) in_futures(w,e->args[i]);
+    for (int i=0;i<e->field_count;i++) in_futures(w,e->fields[i].value);
+    for (int i=0;i<e->stmt_count;i++) { in_futures(w,e->stmts[i]->let_init); in_futures(w,e->stmts[i]->expr); }
+    for (int i=0;i<e->arm_count;i++) { in_futures(w,e->arms[i].guard); in_futures(w,e->arms[i].body); }
+}
+static void futures_in(Ways *w,Item **items,int count) {
+    for (int i=0;i<count;i++) {
+        Item *it=items[i];
+        if (it->kind==ITEM_MOD) futures_in(w,it->mod_items,it->mod_item_count);
+        if (it->kind==ITEM_IMPL || it->kind==ITEM_TRAIT) futures_in(w,it->methods,it->method_count);
+        if (it->kind==ITEM_FN) in_futures(w,it->body);
+    }
+}
 void clack_closure_params(Arena *a,ModuleAst **m,int count) {
     Ways w={.a=a};
     for (int i=0;i<count;i++) if (m[i]->callables) takers_of(&w,m[i],m[i]->items,m[i]->item_count,false);
@@ -199,6 +226,8 @@ void clack_closure_params(Arena *a,ModuleAst **m,int count) {
         Expr *b=w.t[i].f->body; if (!b) continue;
         goes(&w,b,-1);
     }
+    bool async=false; for (int i=0;i<w.n;i++) async|=w.t[i].f->is_async;
+    for (int i=0;async && i<count;i++) futures_in(&w,m[i]->items,m[i]->item_count);
     /* A function that comes back to itself with a closure cannot be written out in itself. */
     bool *seen=arena_alloc(a,(size_t)w.n+1); int *todo=arena_alloc(a,sizeof(int)*(size_t)(w.n+1));
     for (int i=0;i<w.n;i++) {
@@ -408,6 +437,10 @@ static Expr *copy(X *x,Expr *e,const Subst *s) {
             Expr *r=copy(x,k->to,NULL); x->self=self; x->other=other; x->ready=ready; if (r->kind!=EXPR_CLOSURE) r->span=e->span; r->for_var=e->for_var; return r;
         }
         note_free(x,n);
+    }
+    if (e->kind==EXPR_UNARY && e->op==TOK_STAR && plain_ident(e->rhs?e->rhs:e->lhs)) {  /* `*p` of a `p` that is a `&` to what stands here for itself */
+        Expr *p=e->rhs?e->rhs:e->lhs; const Subst *k=s; while (k && !eq(k->from,name_of(p))) k=k->next;
+        if (k && k->lent) return copy(x,p,s);
     }
     Expr *r=arena_alloc(x->a,sizeof(*r)); *r=*e;
     if (x->ready) r->span=x->at;
@@ -1742,6 +1775,9 @@ static bool expand_ready(const ClosureEnv *v,Expr *e) {
 /* `f(a, b)` of a variable that holds a closure: its body, with what it was made with. */
 static bool expand_call(const ClosureEnv *v,Expr *e) {
     Expr *f=e->kind==EXPR_CALL?e->callee?e->callee:e->lhs:NULL;
+    if (plain_ident(f) && !v->held(v->sema,name_of(f)) && v->local(v->sema,name_of(f),NULL) && v->own(v->sema,"call__",f)) {  /* a closure that is a value, given to a function that is written out here */
+        Expr *now=method(start(v,e),f,"call__",NULL,NULL); now->args=e->args; now->arg_count=e->arg_count; become(e,now); return false;
+    }
     if (!f || !(f->kind==EXPR_CLOSURE || (plain_ident(f) && v->held(v->sema,name_of(f))))) return false;
     X *x=start(v,e); Elem args[16]; if (e->arg_count>16) { fail(x,e->span,"CL3006","wrong number of arguments",NULL); return true; }
     for (int i=0;i<e->arg_count;i++) args[i]=kept(x,(Elem){e->args[i],NULL,NULL},"value");

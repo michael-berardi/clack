@@ -274,6 +274,8 @@ static void add_use(Sema *s,Item *use,const char *before,const char *tree,size_t
     it->use_path=whole; it->name=alias?alias:colon?(char *)colon+1:whole;
     ADD(p->all_uses,p->use_count,it);
 }
+/* A module has its name among the types, so a function or a constant beside it may have the same: `mod up; fn up() { up::go() }`. */
+static bool is_value(const Item *it) { return it->kind==ITEM_FN || it->kind==ITEM_CONST || it->kind==ITEM_STATIC; }
 static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *dir,int depth) {
     SemaProgram *p=s->p;
     if (depth>128) { error(s,"CL3001",(Span){0},"module nesting limit exceeded",NULL); return; }
@@ -290,7 +292,7 @@ static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *
         if (it->kind!=ITEM_IMPL && it->kind!=ITEM_USE && it->kind!=ITEM_EXTERN_BLOCK) {
             for (int j=0;j<i;j++) {
                 Item *prev=items[j];
-                if (prev && prev->kind!=ITEM_IMPL && prev->kind!=ITEM_USE && eq(prev->name,it->name))
+                if (prev && prev->kind!=ITEM_IMPL && prev->kind!=ITEM_USE && eq(prev->name,it->name) && !(prev->kind==ITEM_MOD && is_value(it)) && !(it->kind==ITEM_MOD && is_value(prev)))
                     duplicate(s,it->span,it->name);
             }
         }
@@ -651,6 +653,11 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     if (integer(got) && settle(s,e,want)) return;
     char msg[256]; snprintf(msg,sizeof(msg),"type mismatch: expected %s, found %s",want,got);
     error(s,"CL3003",e->span,msg,NULL);
+}
+/* `f(&v)` of a `v` that is a `&T` already, where a `&T` is wanted: `f(v)`. */
+static char *one_less(Expr *e,const char *want,char *got) {
+    while (*want=='&' && strncmp(want,"&mut ",5) && want[1]!='&' && !strncmp(got,"&&",2) && strncmp(got+1,"&mut ",5) && !unknown(want+1) && e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref) { Expr *of=operand(e); *e=*of; got++; }
+    return got;
 }
 /* `text + &more` and `text += &more` only read what they add. */
 static bool text_name(const char *t) { return eq(t,"String") || eq(t,"str") || eq(t,"&str"); }
@@ -1960,7 +1967,7 @@ static char *call(Sema *s,Expr *e) {
         if (f && f->is_extern_c && !f->body && !method && i<f->param_count) raw_argument(s,&e->args[i],f->params[i].type);
         if (f && !vague && i+off<f->param_count) wanted(e->args[i],f->params[i+off].type);
         char *t=visit(s,e->args[i]);
-        if (f && !vague && i+off<f->param_count && !f->generic_count && !(f->span.file_id==s->library_file && *deref(t)=='[' && eq(deref(type(s,f->params[i+off].type)),"Vec"))) { to_make(s,e->args[i],f->params[i+off].type,false); char *to=type(s,f->params[i+off].type); if (!((f->for_types || (f->is_extern_c && !f->body)) && eq(to,"&String") && eq(t,"&str"))) check_type(s,e->args[i],to,t); }
+        if (f && !vague && i+off<f->param_count && !f->generic_count && !(f->span.file_id==s->library_file && *deref(t)=='[' && eq(deref(type(s,f->params[i+off].type)),"Vec"))) { to_make(s,e->args[i],f->params[i+off].type,false); char *to=type(s,f->params[i+off].type); t=one_less(e->args[i],to,t); if (!((f->for_types || (f->is_extern_c && !f->body)) && eq(to,"&String") && eq(t,"&str"))) check_type(s,e->args[i],to,t); }
     }
     if (vague) {
         for (int i=0;i<s->p->fn_count;i++) {
@@ -2077,13 +2084,15 @@ static char *block(Sema *s,Expr *e) {
             char *decl=st->let_type?type(s,st->let_type):init;
             to_make(s,st->let_init,st->let_type,false);
             check_type(s,st->let_init,decl,init);
+            int goes=0;  /* asked before the name is there: in `let it = it.clone();` the second is the one before */
+            if (!chain && !st->let_type && st->let_init && st->let_init->kind==EXPR_METHOD_CALL) { ClosureEnv env=closure_env(s); goes=clack_iterates(&env,st->let_init); }
             pattern(s,st->let_pat,unknown(decl)?init:decl,st->parted,false,st->let_mut);
             if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && !covers(s,&st->let_pat,1,unknown(decl)?init:decl,st->let_init?st->let_init->known:NULL,NULL,0))
                 error(s,"CL3004",st->let_pat->span,"this pattern does not match every value; use `let .. else`, `if let` or `match`",NULL);
             bool any=false;
             if (!st->let_init && s->env!=before) s->env->late=true;
             if (st->let_type && st->let_pat && st->let_pat->kind==PAT_IDENT && s->env!=before) s->env->full=st->let_type;
-            if (!chain && !st->let_type && st->let_init && st->let_init->kind==EXPR_METHOD_CALL) { ClosureEnv env=closure_env(s); int is=clack_iterates(&env,st->let_init); chain=is!=0; turned|=is==2; }  /* `let it = v.iter();`: gone through later */
+            if (goes) { chain=true; turned|=goes==2; }  /* `let it = v.iter();`: gone through later */
             if ((chain || turned) && s->env!=before) s->env->chain=turned?2:1;
             if (st->let_init && st->let_init->kind==EXPR_CLOSURE && s->env!=before) s->env->closure=st->let_init;
             if (!st->let_type && s->env!=save && s->env!=before && still_open(s,st->let_init,NULL,&any)) s->env->open=st;

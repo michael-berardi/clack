@@ -1,0 +1,1 @@
+use std::thread; fn main() { let mut a = vec![0; 6]; thread::scope(|s| { for (i, c) in a.chunks_mut(2).enumerate() { s.spawn(move || { for x in c { *x = i as i32; } }); } }); println!("{:?}", a); let r = thread::scope(|s| { let h = s.spawn(|| { if a.len() > 2 { panic!("no"); } 5 }); h.join().is_err() }); println!("{r} {}", a.len()); }

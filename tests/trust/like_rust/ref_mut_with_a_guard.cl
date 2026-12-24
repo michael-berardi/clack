@@ -1,0 +1,1 @@
+fn main() { let mut o = Some(String::from("a")); match o { Some(ref mut s) if s.len() > 3 => s.clear(), Some(ref mut s) => s.push('b'), None => {} } println!("{:?}", o); match Some(vec![1, 2]) { Some(ref v) if v.is_empty() => println!("e"), Some(v) => println!("{:?}", v), None => {} } }

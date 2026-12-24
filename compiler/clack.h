@@ -463,6 +463,7 @@ struct Expr {
     TypeExpr *full;        /* the whole type, found while the MIR is built; the type checker's own says `_` for much of it */
     /* A method of the library that lends out of its receiver, because there is only one of what an element is or holds: the
      * element's own `&mut`, for reading only, or a reference to the place it is in. */
+    bool wants_place;      /* `v.get(i)` whose element is asked for as a `&T`: it says where that is, and copies nothing */
     enum { LENDS_NOTHING, LENDS_READING, LENDS_PLACE } lends;
     /* The label of a loop, or the one a `break` or `continue` names. A labelled block is a loop that runs once. */
     char *label;
@@ -519,6 +520,7 @@ struct Expr {
     TypeExpr *known;       /* what generic.c found it to be */
     TypeExpr *parted;      /* of a match: the whole type of what it looks at, as later stages have it */
     bool as_plain;         /* a number that is matched behind a `&`: `known` is the reference, and later stages have the number */
+    bool owned_copy;       /* given where a value of its own is asked for: where it is a reference, a copy of what it refers to is made there */
     struct Site *site;     /* and what it stands for */
     struct Item *means;    /* the method that is called, where generic.c knows it */
     /* async and std::task, set by the parser */
@@ -530,6 +532,7 @@ struct Expr {
     bool task_moves;   /* a task body takes what it uses; an arm of join! or select! only as far as its body does, and works with the rest in its place */
     int arm_group;     /* an arm: a number for all arms of one join! or select! */
     ArmUse *arm_uses;
+    bool arm_block;       /* the arm was written `async { .. }`: it looks at what it names while it runs, a call has it before */
     bool named_later;  /* the call that the name of an `async` block stands for */
     bool starred;      /* generic.c: `*b` of a Box, as `b.v[0]`: where the value itself is wanted it is moved out */
     bool lends_dyn;    /* generic.c: a `&mut dyn T` lent once more, as `&mut *x`: what it refers to, and not the variable */
@@ -869,7 +872,6 @@ typedef struct MirLocal {
     bool behind_claim;      /* a part of what such a name refers to */
     bool claims;            /* a name that a pattern gives, of what is a reference by its type: code generation sees whether it is a pointer */
     bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */
-    bool own_copy;          /* the text made of a `&String` where a String is asked for */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
     bool refers;            /* what is copied into it here is a reference in Rust: `Some(x)` of an `x` that is a `window` */
     bool taken_out;         /* `&x` in a pattern: a copy in Rust, too */

@@ -1,0 +1,1 @@
+fn main() { let mut parts = vec![vec![1, 2], vec![3], vec![]]; std::thread::scope(|s| { for p in parts.iter_mut() { s.spawn(move || p.push(9)); } }); println!("{:?}", parts); let (mut a, mut b) = (0, String::new()); std::thread::scope(|s| { s.spawn(|| a = 5); s.spawn(|| b.push_str("hi")); }); println!("{a} {b}"); }

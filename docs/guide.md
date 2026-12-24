@@ -363,7 +363,7 @@ let named: Vec<Box<dyn Named>> = vec![Box::new(square), Box::new(circle)];
 
 **Not there yet:**
 
-- `impl Trait` in a result stands for the whole result, not for a part of one: `(i64, impl Fn())` is refused. Scoped threads (`thread::scope`) are missing.
+- `impl Trait` in a result stands for the whole result, not for a part of one: `(i64, impl Fn())` is refused.
 - An iterator chain that you give a name (`let it = v.iter().map(..);`) is worked out at that point, not when it is used. So it must have an end, and what its closures print or change happens there.
 - A part of a text (`&s[1..]`) refers to that text, as in Rust, and a function can return it. Where Clack cannot follow it to every place it goes, it is copied.
 - A promise in a trait does not hold for its impls. Write it on each of them.

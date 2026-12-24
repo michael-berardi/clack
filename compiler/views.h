@@ -567,6 +567,12 @@ static Expr *given_expr(const MirInst *in) {
     if (e->kind==EXPR_METHOD_CALL) { if (!i) return e->callee?e->callee:e->lhs; i--; }
     return i<e->arg_count?e->args[i]:NULL;
 }
+/* Where a value of its own is asked for, a copy is made of what this refers to: that may change from then on. */
+static bool copied_out(Borrow *bc,const Expr *e,int id) {
+    if (!e || !e->owned_copy || e->text==TEXT_VIEW || bc->l->f->locals[id].parts) return false;
+    TypeExpr *t=e->known; while (t && (t->kind==TY_REF || (t->kind==TY_INFER && t->inner))) t=t->inner;
+    Seen seen={.n=0}; return t && complete(t) && !type_refs(bc->l->s,t,&seen);
+}
 /* A call of the library that gives what was in `from`: `o.unwrap()` and the like, or a part of a view. */
 static bool hands_on(Lower *l,const MirInst *in,int from) {
     static const char *const through[]={"unwrap","expect","unwrap_or","unwrap_or_default","or","cloned","copied",NULL},*const part[]={"slice","trim","trim_start","trim_end","as_str","lines","split",NULL},*const taken[]={"pop","remove","swap_remove",NULL};

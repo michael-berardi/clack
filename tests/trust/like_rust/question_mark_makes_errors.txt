@@ -1,0 +1,5 @@
+Ok(1)
+Err("no number")
+Err("big")
+Err("four")
+Err("no comma in ")

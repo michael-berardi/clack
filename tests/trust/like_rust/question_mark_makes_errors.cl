@@ -1,0 +1,1 @@
+fn f(s: &str) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> { let a = s.split_once(',').ok_or_else(|| format!("no comma in {s}"))?; let n: usize = a.0.parse().map_err(|_| "no number")?; if n > 5 { return Err("big".into()); } if n == 4 { Err("four")?; } Ok(n) } fn main() { for s in ["1,", "x,", "9,", "4,", ""] { println!("{:?}", f(s).map_err(|e| e.to_string())); } }

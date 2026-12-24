@@ -36,7 +36,8 @@ async fn main() {
     let l = std_lock.clone();
     let h = tokio::spawn(async move { let _g = l.lock().unwrap(); panic!("oh"); });
     println!("{}", h.await.is_err());
-    println!("{}", *std_lock.lock().unwrap());
+    println!("{}", std_lock.is_poisoned());
+    println!("{}", *std_lock.lock().unwrap_or_else(|e| e.into_inner()));
     let held = m.clone();
     let h = tokio::spawn(async move { let _g = held.lock().await; sleep(Duration::from_secs(10)).await; });
     sleep(Duration::from_millis(30)).await;

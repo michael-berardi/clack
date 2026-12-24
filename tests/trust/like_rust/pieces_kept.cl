@@ -1,0 +1,1 @@
+fn main() { let mut a = vec![0; 6]; let mut out: Vec<&mut [i32]> = Vec::new(); for c in a.chunks_mut(2) { out.push(c); } for (i, c) in out.iter_mut().enumerate() { c[0] = i as i32; } println!("{:?}", a); }
