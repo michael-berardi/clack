@@ -612,6 +612,16 @@ static int64_t pattern_integer(Parser *p) {
 }
 
 static Pattern *single_pattern(Parser *p);
+static Expr *path_expr(Parser *p, bool allow_struct);
+static Expr *pattern_number(Parser *p);
+/* From the `..` on: `a..=b`, `a..b`, `a..`. */
+static void pattern_range(Parser *p, Pattern *pat) {
+    pat->kind = PAT_RANGE;
+    pat->range_inclusive = take(p)->kind == TOK_DOTDOTEQ;
+    if (kind(p) == TOK_IDENT && !text_is(look(p, 0), "if")) pat->value_end = path_expr(p, false);
+    else if (kind(p) == TOK_INT_LIT || kind(p) == TOK_CHAR_LIT || kind(p) == TOK_MINUS) pat->range_end = pattern_integer(p);
+    else pat->to_open = true;
+}
 static void subpatterns(Parser *p, Pattern *pat, bool fields) {
     TokenKind close = fields ? TOK_RBRACE : TOK_RPAREN;
     int names = 0;
@@ -710,14 +720,14 @@ static Pattern *single_pattern(Parser *p) {
         subpatterns(p, pat, false);
         if (pat->sub_count == 1 && pat->subpats[0]->kind != PAT_REST && p->tokens->items[p->pos-2].kind != TOK_COMMA) pat = pat->subpats[0];  /* `(a | b)` */
         break;
-    case TOK_CHAR_LIT: case TOK_INT_LIT: case TOK_MINUS:
+    case TOK_CHAR_LIT: case TOK_INT_LIT: case TOK_MINUS: case TOK_FLOAT_LIT:
         pat->kind = PAT_INT;
+        if (kind(p) == TOK_FLOAT_LIT || (kind(p) == TOK_MINUS && look(p, 1)->kind == TOK_FLOAT_LIT)) { pat->kind = PAT_VALUE; pat->value = pattern_number(p); break; }
         pat->int_val = pattern_integer(p);
-        if (kind(p) == TOK_DOTDOT || kind(p) == TOK_DOTDOTEQ) {
-            pat->kind = PAT_RANGE;
-            pat->range_inclusive = take(p)->kind == TOK_DOTDOTEQ;
-            pat->range_end = pattern_integer(p);
-        }
+        if (kind(p) == TOK_DOTDOT || kind(p) == TOK_DOTDOTEQ) pattern_range(p, pat);
+        break;
+    case TOK_DOTDOTEQ: case TOK_DOTDOT:
+        pat->from_open = true; pattern_range(p, pat);
         break;
     case TOK_TRUE: case TOK_FALSE:
         pat->kind = PAT_BOOL;
@@ -725,7 +735,7 @@ static Pattern *single_pattern(Parser *p) {
         break;
     case TOK_STR_LIT:
         pat->kind = PAT_STR;
-        pat->str_val = text(p, take(p));
+        pat->str_len = look(p, 0)->len; pat->str_val = text(p, take(p));
         break;
     default: {
         int from = p->pos;
@@ -738,12 +748,15 @@ static Pattern *single_pattern(Parser *p) {
             if (sep) { sep[-1] = 0; pat->variant = sep + 1; }
             else pat->variant = path;
             APPEND(p, p->module->pats, p->module->pat_count, pat);
-            if (eat(p, TOK_LPAREN)) subpatterns(p, pat, false);
+            if (sep && kind(p) != TOK_LPAREN && kind(p) != TOK_LBRACE) { p->pos = from; pat->value = path_expr(p, false); }  /* perhaps a constant */
+            if (kind(p) == TOK_DOTDOT || kind(p) == TOK_DOTDOTEQ) pattern_range(p, pat);
+            else if (eat(p, TOK_LPAREN)) subpatterns(p, pat, false);
             else if (eat(p, TOK_LBRACE)) subpatterns(p, pat, true);
         } else {
             own_name(p, text(p, &p->tokens->items[from]));
             pat->kind = PAT_IDENT;
-            if (eat(p, TOK_AT)) {
+            if (kind(p) == TOK_DOTDOT || kind(p) == TOK_DOTDOTEQ) { p->pos = from; pat->value = path_expr(p, false); pattern_range(p, pat); }
+            else if (eat(p, TOK_AT)) {
                 Pattern *sub = NEW(p, Pattern);
                 if (kind(p) == TOK_DOTDOT) { sub->kind = PAT_REST; sub->span = take(p)->span; }
                 else sub = single_pattern(p);
@@ -787,6 +800,9 @@ static bool item_start(Parser *p) {
     default: return false;
     }
 }
+
+static Expr *expr_bp(Parser *p, int min_bp, bool allow_struct);
+static Expr *pattern_number(Parser *p) { return expr_bp(p, 1000, false); }  /* `1.5` or `-1.5`, and nothing after it */
 
 static Expr *braced_expr(Parser *p) {
     expect(p, TOK_LBRACE);
@@ -2634,6 +2650,7 @@ static void implementation(Parser *p, Item *it, bool trait) {
     }
     where_clause(p, it);
     members(p, &it->methods, &it->method_count, false);
+    for (int i = 0; i < it->method_count; ++i) p->module->abstract |= it->methods[i]->kind == ITEM_CONST;
     /* Whoever can use the trait can use what it asks for: no `pub` is written there. */
     if (trait || it->trait_name) for (int i = 0; i < it->method_count; ++i) it->methods[i]->is_pub = true;
 }

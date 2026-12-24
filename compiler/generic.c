@@ -1097,6 +1097,16 @@ static T *use_found(G *g, Expr *e, Found *f, int skip, T *want, Do what) {
     struct Site *s = site(g, e); *s = (struct Site){.what = what, .fn = f->fn, .im = f->im, .sub = own, .self = f->self, .from = s->from, .to = s->to};
     return ret;
 }
+static T *path_type(G *g, Expr *e, T **trait);
+static T *give(G *g, Expr *e, T *want);
+static EnumVariant *variant_of(G *g, T *t, const char *n, Item **in);
+/* `Code::NOT_FOUND`, `T::LIMIT` and `i32::MAX` in a pattern: constants of a type. Any other constant is found in sema.c. */
+static void constant_in(G *g, Pattern *p, T *t) {
+    if (p->kind == PAT_VALUE || p->kind == PAT_RANGE) { if (p->value) give(g, p->value, t); if (p->value_end) give(g, p->value_end, t); return; }
+    if (p->kind != PAT_ENUM || !p->value) return;
+    T *trait, *on = path_type(g, p->value, &trait);
+    if (on && !variant_of(g, on, name_of(p->value), NULL)) { p->kind = PAT_VALUE; give(g, p->value, t); }
+}
 static void pattern_in(G *g, Pattern *p, T *t, bool by_ref);
 /* `a | b`, `&p`, `n @ p` and `[a, .., b]`; false for any other. */
 static bool pattern_around(G *g, Pattern *p, T *t, bool by_ref) {
@@ -1120,6 +1130,7 @@ static void pattern_in(G *g, Pattern *p, T *t, bool by_ref) {
     if (!p || pattern_around(g, p, t, by_ref)) return;
     T *whole = resolve(t), *in = plain(t);
     bool seen = whole && whole->kind == TY_REF, mut = seen && whole->is_mut;
+    constant_in(g, p, in);
     if (p->kind == PAT_IDENT) { let_name(g, p->name, t); if (g->env && by_ref && eq(g->env->name, p->name)) g->env->plain = true; return; }
     if (p->kind == PAT_OR) { for (int i = 0; i < p->sub_count; ++i) pattern_in(g, p->subpats[i], t, by_ref); return; }
     if (p->kind == PAT_REF) { if (p->sub_count) pattern_in(g, p->subpats[0], seen ? whole->inner : t, false); return; }
@@ -2664,6 +2675,7 @@ static Pattern *copy_pattern(G *g, Pattern *p, const Sub *s) {
     Pattern *n = NEW(Pattern); *n = *p;
     n->subpats = p->sub_count ? arena_alloc(g->a, sizeof(Pattern *) * (size_t)p->sub_count) : NULL;
     for (int i = 0; i < p->sub_count; ++i) n->subpats[i] = copy_pattern(g, p->subpats[i], s);
+    n->value = copy_expr(g, p->value, s, false); n->value_end = copy_expr(g, p->value_end, s, false);
     return n;
 }
 static Expr **copy_list(G *g, Expr **v, int n, const Sub *s, bool free_) {
@@ -2949,7 +2961,10 @@ static Item *const_copy(G *g, struct Site *s, Span at) {
     n->check_only = only_checked(g, self); n->module = NULL;
     n->value_type = inst(g, s->fn->value_type, u); n->init_expr = copy_expr(g, s->fn->init_expr, u, false);
     if (!n->init_expr) {  /* of a stand-in: any value will do */
-        T *t = plain(n->value_type); Expr *e = n->init_expr = node(g, text(t) ? EXPR_STR : is_float(t->name) ? EXPR_FLOAT : is(t, "bool") ? EXPR_BOOL : EXPR_INT, at); e->str_val = "";
+        T *t = plain(n->value_type), *all = resolve(n->value_type); Expr *e;
+        if (t->kind != TY_NAMED || (all->kind == TY_REF && !text(t))) {
+            e = n->init_expr = node(g, EXPR_MACRO_CALL, at); e->method_name = e->str_val = "panic"; Expr *say = node(g, EXPR_STR, at); say->str_val = ""; ADD(e->args, e->arg_count, say);
+        } else e = n->init_expr = node(g, text(t) ? EXPR_STR : is_float(t->name) ? EXPR_FLOAT : is(t, "bool") ? EXPR_BOOL : EXPR_INT, at); e->str_val = "";
     }
     ADD(g->consts, g->const_count, n);
     T *was = g->self; g->self = self; Env *env = g->env; g->env = NULL;
@@ -3249,7 +3264,7 @@ static bool place(Expr *e) { return e->kind == EXPR_IDENT || e->kind == EXPR_FIE
 /* The receiver as an argument: `&x` or `*x`, as `self` asks for. */
 static Expr *as_self(G *g, Expr *e, T *is, Item *fn) {
     int have = refs(is), want = refs(fn->params[0].type); T *to = resolve(fn->params[0].type);
-    for (; have < want; ++have) e = unary(g, TOK_AMP, to->kind == TY_REF && to->is_mut, e);
+    for (; have < want; ++have) { bool mut = to->kind == TY_REF && to->is_mut; T *in = e->known; e = unary(g, TOK_AMP, mut, e); if (in && have + 1 == want) e->known = ref(g, in, mut); }
     for (; have > want; --have) e = unary(g, TOK_STAR, false, e);
     return e;
 }
@@ -3383,6 +3398,11 @@ static bool gives_each(G *g, const Item *fn) {
     for (int i = 0; names[i]; ++i) if (eq(n, names[i])) return true;
     return false;
 }
+static void finish_pattern(G *g, Pattern *p) {
+    if (!p) return;
+    finish(g, p->value); finish(g, p->value_end);
+    for (int i = 0; i < p->sub_count; ++i) finish_pattern(g, p->subpats[i]);
+}
 static void finish(G *g, Expr *e) {
     if (!e) return;
     struct Site *s = e->site;
@@ -3391,8 +3411,8 @@ static void finish(G *g, Expr *e) {
     for (int i = 0; i < 9; ++i) { bool seen = false; for (int k = 0; k < i; ++k) seen |= parts[k] == parts[i]; if (!seen) finish(g, parts[i]); }
     for (int i = 0; i < e->arg_count; ++i) finish(g, e->args[i]);
     for (int i = 0; i < e->field_count; ++i) finish(g, e->fields[i].value);
-    for (int i = 0; i < e->stmt_count; ++i) { finish(g, e->stmts[i]->let_init); finish(g, e->stmts[i]->expr); }
-    for (int i = 0; i < e->arm_count; ++i) { finish(g, e->arms[i].guard); finish(g, e->arms[i].body); }
+    for (int i = 0; i < e->stmt_count; ++i) { finish_pattern(g, e->stmts[i]->let_pat); finish(g, e->stmts[i]->let_init); finish(g, e->stmts[i]->expr); }
+    for (int i = 0; i < e->arm_count; ++i) { finish_pattern(g, e->arms[i].pat); finish(g, e->arms[i].guard); finish(g, e->arms[i].body); }
     if (e->apart) { Expr *in = e->tail_expr; T *t = e->known; bool awaited = e->awaited, scope = e->stop_scope; *e = *in; e->known = t; e->site = s; e->awaited |= awaited; e->stop_scope |= scope; }
     if (e->kind == EXPR_UNARY && e->op == TOK_AMP && operand(e)->kind == EXPR_UNARY && operand(e)->op == TOK_STAR && resolve(operand(e)->known) && resolve(operand(e)->known)->kind == TY_DYN) {
         /* `&*b` of a boxed `dyn`, or of a reference to one */

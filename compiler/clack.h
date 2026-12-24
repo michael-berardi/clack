@@ -287,8 +287,8 @@ struct TypeExpr {
     struct Item *item;
     bool lasts;             /* `&'static T` */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
-    unsigned char texts;    /* of a field: which texts have come there (views.h) */
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
+    unsigned char texts;    /* of a field: which texts have come there (views.h) */
     bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here; what it points to is not looked at */
 };
 
@@ -306,6 +306,7 @@ typedef enum PatKind {
     PAT_AT,           /* name @ sub */
     PAT_REF,          /* &sub */
     PAT_SLICE,        /* [a, .., z] */
+    PAT_VALUE,        /* a constant, or a decimal number: `value` is compared with `==` */
     PAT_REST          /* .. among other parts */
 } PatKind;
 
@@ -319,7 +320,9 @@ struct Pattern {
     int64_t range_end;
     bool range_inclusive;
     bool bool_val;
-    char *str_val;
+    char *str_val; size_t str_len;
+    struct Expr *value, *value_end;  /* what a path stands for if it names a constant; the ends of a range that are constants */
+    bool from_open, to_open;         /* `..=5`, `5..` */
     Pattern **subpats;
     char **field_names;
     int sub_count;
@@ -387,8 +390,8 @@ typedef struct Param {
     bool self_ref;
     bool self_mut;
     Pattern *pat;         /* closures: what it is */
-    unsigned char texts;  /* views.h */
     bool once;            /* closures: written `&&T`, and `&T` here */
+    unsigned char texts;  /* views.h */
     Span span;
 } Param;
 

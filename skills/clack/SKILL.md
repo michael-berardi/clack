@@ -52,7 +52,7 @@ clack add args                   # use a package; also remove, update, install, 
 - **Linearity**: `#[linear]` structs MUST be consumed exactly once on every path (`CL4001`/`CL4002`). Normal structs are affine (`Drop`) by default unless `#![strict_linear]` is active.
 - **Path-sensitive borrows**: Returning a borrow in one branch of `if`/`match` does not block borrowing in sibling branches.
 - **Contract safety rules**:
-  - A `const` in a pattern stands for its value if it is written as a plain literal. One that is worked out is refused (`CL5001`).
+  - A `const` in a pattern stands for its value, as in Rust, also one of a type (`Code::OK`) or one that is worked out. It cannot be a name for `@` (`CL5001`).
   - Never reference `.new` inside `requires { ... }` (`CL5002`).
   - Every `extern "C"` declaration must carry `#[axiom]` (`CL5003`).
 - **Batteries-included modular stdlib** (compiled once & demand-linked from global CAS — zero bloat when unused):

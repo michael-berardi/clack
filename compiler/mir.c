@@ -2234,7 +2234,9 @@ static int lower_any(Lower *l,Expr *e) {
                 Expr *base=place;
                 while (base && (base->kind==EXPR_FIELD || base->kind==EXPR_INDEX || dereference(base))) base=dereference(base)?operand(base):base->lhs?base->lhs:base->callee;
                 int from=value_base(l,x);
-                if (from>=0) {
+                bool named=(base->kind==EXPR_IDENT || base->kind==EXPR_PATH) && !names_local(l,base);
+                if (from>=0 && op==MIR_BORROW_SHARED && named && !changed_constant(l,base,false)) x=-1;  /* a part of a constant */
+                else if (from>=0) {
                     x=from;
                     if (*ty(base)=='&' || is_ref(l,from)) kind=TOK_STAR;
                     else if (*l->f->locals[from].name=='%' && !l->f->ast_item->generic_count) { Scope *sc=arena_alloc(l->a,sizeof(*sc)); *sc=(Scope){from,l->scope}; l->scope=sc; }  /* as in kept_here */

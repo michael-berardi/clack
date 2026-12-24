@@ -499,9 +499,9 @@ static void to_make(Sema *s,Expr *e,TypeExpr *want,bool wrapped) {
     if (!wrapped && within(want) && e->kind!=EXPR_IF && e->kind!=EXPR_MATCH && e->kind!=EXPR_BLOCK) to_make(s,e,within(want),true);
 }
 /* How long the array is that e gives, where generic.c found that out; -1 where it did not. */
-static int64_t known_length(const Expr *e) {
+static int64_t known_length(const Expr *e,bool behind) {
     const TypeExpr *t=e?e->known:NULL;
-    while (t && t->kind==TY_INFER) t=t->inner;
+    while (t && (t->kind==TY_INFER || (behind && t->kind==TY_REF))) t=t->inner;
     if (!t || t->kind!=TY_ARRAY) return -1;
     if (!t->arg_count) return t->array_len;
     t=t->args[0]; while (t && t->kind==TY_INFER) t=t->inner;
@@ -578,7 +578,8 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
         }
     }
     bool want_fixed_arr = want && *deref(want)=='[' && strrchr(deref(want),';')!=NULL;
-    if (want_fixed_arr && unknown(got) && *want=='[' && known_length(e)==atoll(strrchr(want,';')+1)) return;
+    if (want_fixed_arr && unknown(got) && *want=='[' && known_length(e,false)==atoll(strrchr(want,';')+1)) return;
+    if (want_fixed_arr && *want=='&' && got && *got=='&' && unknown(deref(got)) && (strncmp(want,"&mut ",5) || !strncmp(got,"&mut ",5)) && known_length(e,true)==atoll(strrchr(want,';')+1)) return;
     if (want_fixed_arr && *got!='[' && s->fn && s->fn->source_name && eq(s->fn->source_name,"array_of__")) return;  /* the library, where the length was compared */
     if (want_fixed_arr && unknown(got)) {
         error(s,"CL3003",e->span,"cannot coerce unknown-length value into fixed-size array",want);
@@ -653,6 +654,8 @@ static bool two_texts(char *a,char *b) { return a && b && ((!strcmp(a,"&String")
 static bool also_ref(const Expr *e,char *t,char *other) { return t && other && *t!='&' && *other=='&' && strncmp(other,"&mut ",5) && eq(deref(other),t) && refers(e); }
 /* `&[T; 2]` next to a `&[T; 3]` or a `&[T]`: `&[T]`. Anything else stays a. */
 static char *as_slices(Sema *s,char *a,char *b) {
+    if (eq(b,"&[();0]") && a && !strncmp(a,"&[",2)) { char *t=a; a=b; b=t; }  /* `&[]` */
+    if (eq(a,"&[();0]") && b && !strncmp(b,"&[",2)) { char *y=strrchr(b,';'); if (!y) return b; size_t n=(size_t)(y-b); b=arena_strndup(s->a,b,n+1); b[n]=']'; return b; }
     char *x=a && !strncmp(a,"&[",2)?strrchr(a,';'):NULL,*y=b && !strncmp(b,"&[",2)?strrchr(b,';'):NULL;
     if (!x || (y && !strcmp(x,y)) || !b || strncmp(a,b,(size_t)(x-a)) || (!y && strcmp(b+(x-a),"]"))) return a;
     size_t n=(size_t)(x-a); a=arena_strndup(s->a,a,n+1); a[n]=']'; return a;
@@ -732,24 +735,61 @@ static char *element_of(Sema *s,char *t) {
     for (;t[n] && (depth || (t[n]!=';' && t[n]!=']'));n++) depth+=t[n]=='['?1:t[n]==']'?-1:0;
     return arena_strndup(s->a,t+1,n-1);
 }
-/* A constant in a pattern stands for its value, as in Rust. One that is worked out stays refused (CL5001): it would bind a new name. */
+/* The pattern that e, the value of the constant c or a part of it, is. What has no such form is compared with `==`. */
+static Item *named_const(Sema *,Expr *,const char *);
+static char *visit(Sema *,Expr *);
+static bool number_of(const Expr *e,int64_t *n) {
+    bool minus=e && e->kind==EXPR_UNARY && e->op==TOK_MINUS; if (minus) e=operand((Expr *)e);
+    if (!e || (e->kind!=EXPR_INT && (minus || e->kind!=EXPR_CHAR))) return false;
+    *n=minus?-e->int_val:e->int_val; return true;
+}
+static bool as_pattern(Sema *s,Pattern *p,Expr *e,Item *c,int depth) {
+    if (!e || depth>8) return false;
+    int64_t n;
+    if (e->kind==EXPR_IDENT || e->kind==EXPR_PATH) {
+        Item *of=named_const(s,e,ename(e));
+        if (of && of->kind==ITEM_CONST && of->init_expr) return as_pattern(s,p,of->init_expr,c?of:NULL,depth+1);
+        if (e->path_len>1) { Item *en=FIND(enum,e->path_segs[e->path_len-2]); if (en && lookup_variant(en,ename(e)) && !lookup_variant(en,ename(e))->tuple_count) { p->kind=PAT_ENUM; p->name=en->name; p->variant=ename(e); return true; } }
+    }
+    if (e->kind==EXPR_UNARY && e->op==TOK_AMP) { Expr *of=operand(e); if (of && (of->kind==EXPR_ARRAY_LIT || of->kind==EXPR_METHOD_CALL)) return as_pattern(s,p,of,c,depth+1); }
+    if (number_of(e,&n)) { p->kind=PAT_INT; p->int_val=n; return true; }
+    if (e->kind==EXPR_BOOL) { p->kind=PAT_BOOL; p->bool_val=e->bool_val; return true; }
+    Expr *text=e->kind==EXPR_METHOD_CALL && e->num_suffix && eq(e->num_suffix,"b")?e->callee:e;
+    if (text->kind==EXPR_STR) { p->kind=PAT_STR; p->str_val=text->str_val; p->str_len=text->str_len; return true; }
+    if (e->kind==EXPR_ARRAY_LIT || (e->kind==EXPR_TUPLE && e->arg_count)) {
+        Pattern **parts=arena_alloc(s->a,sizeof(*parts)*(size_t)(e->arg_count+1)); bool all=true;
+        for (int i=0;i<e->arg_count && all;i++) { parts[i]=arena_alloc(s->a,sizeof(Pattern)); *parts[i]=(Pattern){.span=p->span}; all=as_pattern(s,parts[i],e->args[i],NULL,depth+1); }
+        if (all) { p->kind=e->kind==EXPR_TUPLE?PAT_TUPLE:PAT_SLICE; p->subpats=parts; p->sub_count=e->arg_count; return true; }
+    }
+    if (!c) return false;
+    Expr *v=arena_alloc(s->a,sizeof(*v)); memset(v,0,sizeof(*v)); v->kind=EXPR_IDENT; v->str_val=c->name; v->names_item=true; v->span=p->span;
+    p->kind=PAT_VALUE; p->value=v; return true;
+}
+/* `LOW..=HIGH`: what the constants are, where they are written out; else code generation works them out. */
+static void range_ends(Sema *s,Pattern *p) {
+    Expr **ends[]={&p->value,&p->value_end}; int64_t *to[]={&p->int_val,&p->range_end};
+    for (int i=0;i<2;i++) {
+        Expr *e=*ends[i]; Item *c=NULL;
+        for (int deep=0;e && deep<8 && (e->kind==EXPR_IDENT || e->kind==EXPR_PATH);deep++) { c=named_const(s,e,ename(e)); if (!c || c->kind!=ITEM_CONST) break; e=c->init_expr; }
+        if (e && number_of(e,to[i])) *ends[i]=NULL; else if (*ends[i]) visit(s,*ends[i]);
+    }
+}
+/* A constant in a pattern stands for its value, as in Rust. */
 static void constant_pattern(Sema *s,Pattern *p) {
     bool path=p->kind==PAT_ENUM && !p->sub_count && !p->field_names && !p->has_rest;
+    if (p->kind==PAT_RANGE) { range_ends(s,p); return; }
+    if (p->kind==PAT_VALUE && p->value && (p->value->kind==EXPR_IDENT || p->value->kind==EXPR_PATH)) {
+        Item *c=named_const(s,p->value,ename(p->value)); if (c && c->kind==ITEM_CONST && c->init_expr) as_pattern(s,p,c->init_expr,c,0);
+        return;
+    }
     if (!path && !(p->kind==PAT_IDENT && !p->is_mut && !p->by_ref)) return;
     char *name=p->name,*segs[2]={p->name,p->variant};
-    Expr *e=NULL,at={.kind=EXPR_PATH,.span=p->span,.path_segs=segs,.path_len=2};
+    Expr at={.kind=EXPR_PATH,.span=p->span,.path_segs=segs,.path_len=2};
     bool two=path && p->variant && p->variant!=p->name;
     if (two) name=p->variant;
-    for (int depth=0;name && depth<8;depth++) {
-        Found f=resolve(s,s->p->all_consts,s->p->const_count,two && !depth?&at:NULL,name);
-        if (f.fits!=1 || f.item->kind!=ITEM_CONST || !(e=f.item->init_expr)) return;
-        name=e->kind==EXPR_IDENT?e->str_val:NULL;
-    }
-    if (!e) return;
-    bool minus=e->kind==EXPR_UNARY && e->op==TOK_MINUS && operand(e) && operand(e)->kind==EXPR_INT;
-    if (minus || e->kind==EXPR_INT || e->kind==EXPR_CHAR) p->kind=PAT_INT,p->int_val=minus?-operand(e)->int_val:e->int_val;
-    else if (e->kind==EXPR_BOOL) p->kind=PAT_BOOL,p->bool_val=e->bool_val;
-    else if (e->kind==EXPR_STR) p->kind=PAT_STR,p->str_val=e->str_val;
+    if (!name) return;
+    Found f=resolve(s,s->p->all_consts,s->p->const_count,two?&at:NULL,name);
+    if (f.fits==1 && f.item->kind==ITEM_CONST && f.item->init_expr) as_pattern(s,p,f.item->init_expr,f.item,0);
 }
 static bool in_program(Sema *,const char *);
 static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
@@ -920,7 +960,7 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
         else if (p->kind==PAT_TUPLE) { shape=C_ONE; if (p->sub_count>tuple) tuple=p->sub_count; }
         else if (p->kind==PAT_STRUCT) { shape=C_ONE; st=FIND(struct,eq(variant(p),"Self") && s->self?s->self:variant(p)); }
         else if (p->kind==PAT_SLICE) { shape=C_SLICE; if (p->sub_count>longest) longest=p->sub_count; }
-        else if (p->kind==PAT_INT || p->kind==PAT_STR || p->kind==PAT_RANGE) { if (shape==C_NONE) shape=C_OPEN; }
+        else if (p->kind==PAT_INT || p->kind==PAT_STR || p->kind==PAT_RANGE || p->kind==PAT_VALUE) { if (shape==C_NONE) shape=C_OPEN; }
         else if ((p->kind==PAT_ENUM || p->kind==PAT_IDENT) && shape==C_NONE) {
             const char *n=last(variant(p));
             Item *owner=NULL; int owners=0;
@@ -2713,7 +2753,7 @@ static void traits_of_language(Sema *s,bool methods) {
     uint32_t std=(uint32_t)text.len;
     for (int i=0;s->std_used && std_text[i];i++) sb_push_str(&text,std_text[i]);
     int id=sourceset_add_memory(s->ss,"clack/traits.cl",text.data,text.len);
-    s->traits_file=id;
+    s->traits_file=s->p->traits_file=id;
     sb_free(&text);
     TokenList ts={0}; ModuleAst *m=NULL;
     s->library_file=s->p->library_file=id;
