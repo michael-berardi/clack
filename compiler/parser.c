@@ -114,11 +114,12 @@ static void split_token(Parser *p, TokenKind remainder) {
     p->has_split = true;
 }
 static bool angle_end(Parser *p) {
-    return kind(p) == TOK_GT || kind(p) == TOK_SHR || kind(p) == TOK_GE;
+    return kind(p) == TOK_GT || kind(p) == TOK_SHR || kind(p) == TOK_GE || kind(p) == TOK_SHREQ;
 }
 static void close_angle(Parser *p) {
     if (kind(p) == TOK_SHR) split_token(p, TOK_GT);
     else if (kind(p) == TOK_GE) split_token(p, TOK_EQ);
+    else if (kind(p) == TOK_SHREQ) split_token(p, TOK_GE);
     else expect(p, TOK_GT);
 }
 
@@ -287,6 +288,9 @@ static void type_args(Parser *p, TypeExpr *type) {
             arg = NEW(p, TypeExpr);
             arg->kind = TY_BIND; arg->span = here(p); arg->name = name(p);
             take(p); arg->inner = parse_type(p);
+        } else if (kind(p) == TOK_INT_LIT) {  /* what a `const N: usize` stands for */
+            arg = NEW(p, TypeExpr); char *n = arena_alloc(p->arena, 24);
+            *arg = (TypeExpr){.kind = TY_NAMED, .span = here(p), .name = n}; snprintf(n, 24, "%lld", (long long)take(p)->int_val);
         } else arg = parse_type(p);
         APPEND(p, type->args, type->arg_count, arg);
         if (!eat(p, TOK_COMMA)) break;
@@ -335,6 +339,9 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         if (eat(p, TOK_SEMI)) {
             ty->kind = TY_ARRAY;
             if (kind(p) == TOK_INT_LIT) ty->array_len = take(p)->int_val;
+            else if (kind(p) == TOK_IDENT && look(p, 1)->kind == TOK_RBRACKET && is_param(p, text(p, look(p, 0)))) {
+                TypeExpr *n = NEW(p, TypeExpr); *n = (TypeExpr){.kind = TY_PARAM, .span = here(p)}; n->name = name(p); APPEND(p, ty->args, ty->arg_count, n);
+            }
             else { ty->array_len = -1; ty->name = path_name(p); APPEND(p, p->module->arrays, p->module->array_count, ty); }
         }
         expect(p, TOK_RBRACKET);
@@ -434,6 +441,7 @@ static void generics(Parser *p, Item *it) {
         if (k == TOK_SHR) deep -= 2;
         if (deep || (i && look(p, i-1)->kind != TOK_COMMA)) continue;
         if (k == TOK_IDENT) add_param(p, &p->params, text(p, look(p, i)));
+        if (k == TOK_CONST && look(p, i+1)->kind == TOK_IDENT) add_param(p, &p->params, text(p, look(p, i+1)));
         if (k == TOK_LABEL) add_param(p, &p->lifetimes, text(p, look(p, i)));
     }
     while (!angle_end(p)) {
@@ -442,7 +450,7 @@ static void generics(Parser *p, Item *it) {
             if (!eat(p, TOK_COMMA)) break;
             continue;
         }
-        if (kind(p) == TOK_CONST) fail(p, "a number as a parameter of a type is not supported; use a `Vec`, or a constant");
+        bool number = eat(p, TOK_CONST);  /* `const N: usize` */
         TypeExpr *of = NEW(p, TypeExpr);
         *of = (TypeExpr){.kind = TY_PARAM, .span = here(p)};
         of->name = name(p);
@@ -450,7 +458,14 @@ static void generics(Parser *p, Item *it) {
         TypeExpr *otherwise = NULL; int count = it->generic_count;
         APPEND(p, it->generics, it->generic_count, of->name);
         p->module->abstract = true;
-        if (eat(p, TOK_COLON)) bounds(p, it, of);
+        if (number) {
+            expect(p, TOK_COLON);
+            if (kind(p) != TOK_IDENT || strcmp(text(p, look(p, 0)), "usize")) fail(p, "a number as a parameter is a `usize`");
+            take(p);
+            TypeExpr *is = NEW(p, TypeExpr); *is = (TypeExpr){.kind = TY_NAMED, .name = "Length__", .span = of->span};
+            struct Bound b = {of, is}; APPEND(p, it->bounds, it->bound_count, b);
+            if (kind(p) == TOK_EQ) fail(p, "a number as a parameter has no default; write it where the type is used");
+        } else if (eat(p, TOK_COLON)) bounds(p, it, of);
         if (eat(p, TOK_EQ)) otherwise = parse_type(p);
         APPEND(p, it->generic_defaults, count, otherwise);
         if (!eat(p, TOK_COMMA)) break;
@@ -1268,7 +1283,7 @@ static int binding(TokenKind op) {
     switch (op) {
     case TOK_EQ: case TOK_PLUSEQ: case TOK_MINUSEQ: case TOK_STAREQ:
     case TOK_SLASHEQ: case TOK_PERCENTEQ: case TOK_AMPEQ: case TOK_PIPEEQ:
-    case TOK_CARETEQ: return BP_ASSIGN;
+    case TOK_CARETEQ: case TOK_SHLEQ: case TOK_SHREQ: return BP_ASSIGN;
     case TOK_DOTDOT: case TOK_DOTDOTEQ: return BP_RANGE;
     case TOK_OROR: return BP_OR;
     case TOK_ANDAND: return BP_AND;

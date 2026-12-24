@@ -333,6 +333,18 @@ static bool float_literals(Expr *e,char *as) {
     if (as) e->resolved_type=as;
     return true;
 }
+static bool calculates(TokenKind op) {
+    return op==TOK_PLUS || op==TOK_MINUS || op==TOK_STAR || op==TOK_SLASH || op==TOK_PERCENT || op==TOK_AMP || op==TOK_PIPE || op==TOK_CARET || op==TOK_SHL || op==TOK_SHR ||
+        op==TOK_PLUSEQ || op==TOK_MINUSEQ || op==TOK_STAREQ || op==TOK_SLASHEQ || op==TOK_PERCENTEQ || op==TOK_AMPEQ || op==TOK_PIPEEQ || op==TOK_CARETEQ || op==TOK_SHLEQ || op==TOK_SHREQ;
+}
+/* `x * 2` where x is a `&i64`: Rust calculates with what it refers to. */
+static char *number_behind(Sema *s,Expr **e,char *t) {
+    if (!*e || !t || *t!='&' || !strncmp(t,"&mut ",5)) return t;
+    char *in=deref(t);
+    if (!integer(in) && !eq(in,"f64") && !eq(in,"f32") && !eq(in,"bool")) return t;
+    Expr *star=arena_alloc(s->a,sizeof(*star)); *star=(Expr){.kind=EXPR_UNARY,.op=TOK_STAR,.span=(*e)->span,.rhs=*e,.resolved_type=in};
+    *e=star; return in;
+}
 /* The same for whole numbers: `7 & 3` in `x ^ 7 & 3`. */
 static bool int_literals(Expr *e,char *as) {
     if (!e) return false;
@@ -1448,16 +1460,18 @@ static char *infer(Sema *s,Expr *e) {
             error(s,"CL3008",e->span,"cannot be changed through a shared reference","A &mut needs a mutable reference all the way.");
         if (e->op==TOK_AMP) return wrap(s,e->is_mut_ref?"&mut ":"&",a,"");
         if (e->op==TOK_STAR) return deref(a);
+        if (e->op==TOK_MINUS || e->op==TOK_BANG || e->op==TOK_TILDE) { Expr **of=e->rhs?&e->rhs:&e->lhs; return number_behind(s,of,a); }
         if (e->op==TOK_MINUS && eq(a,"bool")) error(s,"CL3003",e->span,"expected numeric operand",NULL);
         return a;
     case EXPR_ASSIGN: case EXPR_BINARY: case EXPR_RANGE:
         a=visit(s,e->lhs); b=visit(s,e->rhs);
+        if (calculates(e->op)) { if (e->kind==EXPR_BINARY) a=number_behind(s,&e->lhs,a); b=number_behind(s,&e->rhs,b); }
         if (!s->too_deep && e->kind==EXPR_ASSIGN && (!writable(s,e->lhs) || behind_shared(s,e->lhs)))
             error(s,"CL3008",e->span,"assignment to an immutable place","Use let mut or a mutable reference.");
         if (e->op==TOK_ANDAND || e->op==TOK_OROR) {
             check_type(s,e->lhs,"bool",a); check_type(s,e->rhs,"bool",b); return "bool";
         }
-        if (e->op!=TOK_SHL && e->op!=TOK_SHR) {
+        if (e->op!=TOK_SHL && e->op!=TOK_SHR && e->op!=TOK_SHLEQ && e->op!=TOK_SHREQ) {
             if (e->lhs && ((e->lhs->kind==EXPR_INT && (!e->lhs->num_suffix || (e->rhs && e->rhs->kind!=EXPR_INT))) || (e->lhs->kind==EXPR_BINARY && int_literals(e->lhs,NULL) && !int_literals(e->rhs,NULL))) && integer(b)) { check_type(s,e->lhs,b,a); a=b; }
             else {
                 int was=s->d->error_count;

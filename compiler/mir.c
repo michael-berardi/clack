@@ -1544,6 +1544,7 @@ static TokenKind compound(TokenKind k) {
     case TOK_PLUSEQ:return TOK_PLUS; case TOK_MINUSEQ:return TOK_MINUS; case TOK_STAREQ:return TOK_STAR;
     case TOK_SLASHEQ:return TOK_SLASH; case TOK_PERCENTEQ:return TOK_PERCENT;
     case TOK_AMPEQ:return TOK_AMP; case TOK_PIPEEQ:return TOK_PIPE; case TOK_CARETEQ:return TOK_CARET;
+    case TOK_SHLEQ:return TOK_SHL; case TOK_SHREQ:return TOK_SHR;
     default:return TOK_EQ;
     }
 }

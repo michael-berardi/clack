@@ -14,12 +14,12 @@ static const char *const names[] = {
     "(", ")", "{", "}", "[", "]", ",", ";", ":", "::", ".", "..", "..=",
     "->", "=>", "#", "?", "@", "!", "+", "-", "*", "/", "%",
     "&", "|", "^", "~", "&&", "||", "=", "==", "!=", "<", "<=", ">", ">=",
-    "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="
+    "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="
 };
-_Static_assert(sizeof(names)/sizeof(*names) == TOK_CARETEQ + 1, "incomplete token table");
+_Static_assert(sizeof(names)/sizeof(*names) == TOK_SHREQ + 1, "incomplete token table");
 
 const char *token_kind_name(TokenKind k) {
-    return (unsigned)k <= TOK_CARETEQ ? names[k] : "unknown token";
+    return (unsigned)k <= TOK_SHREQ ? names[k] : "unknown token";
 }
 
 void clack_token_list_free(TokenList *tl) {
@@ -379,7 +379,7 @@ static void block_comment(Lexer *l) {
 static void punctuation(Lexer *l) {
     size_t best = 0;
     TokenKind kind = TOK_EOF;
-    for (int k = TOK_LPAREN; k <= TOK_CARETEQ; ++k) {
+    for (int k = TOK_LPAREN; k <= TOK_SHREQ; ++k) {
         if (*names[k] != peek(l, 0)) continue;
         size_t len = strlen(names[k]);
         if (len > best && len <= l->sf->len - l->pos && !memcmp(names[k], l->sf->data + l->pos, len)) {

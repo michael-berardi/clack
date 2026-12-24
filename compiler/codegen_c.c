@@ -1180,6 +1180,7 @@ static Value assign(CG *g,Expr *e) {
     case TOK_STAREQ:op=TOK_STAR;break; case TOK_SLASHEQ:op=TOK_SLASH;break;
     case TOK_PERCENTEQ:op=TOK_PERCENT;break; case TOK_AMPEQ:op=TOK_AMP;break;
     case TOK_PIPEEQ:op=TOK_PIPE;break; case TOK_CARETEQ:op=TOK_CARET;break;
+    case TOK_SHLEQ:op=TOK_SHL;break; case TOK_SHREQ:op=TOK_SHR;break;
     default:break;
     }
     /* Direct single-level x[i] = rhs evaluates index before RHS and re-checks bounds after RHS.
