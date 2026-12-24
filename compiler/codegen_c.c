@@ -1514,6 +1514,18 @@ static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
         g->indent--; line(g,"}");
         return val("bool",fmt(g,"%s%s",op==TOK_NEQ?"!":"",same.code));
     }
+    if (cmp && generic(t,"Map")) {  /* the same keys, whatever their order, each with the same value */
+        Text et=elem(g,t),ct=storage(g,et),i=fresh(g),l=fresh(g),r=fresh(g),v=fresh(g);
+        line(g,"ClackMap *%s = &(ClackMap[]){%s}[0], *%s = &(ClackMap[]){%s}[0];",l,x,r,y);
+        Value same=tmp(g,"bool",fmt(g,"%s->len == %s->len",l,r));
+        line(g,"for (size_t %s = 0; %s && %s < %s->used; ++%s) if (%s->entries[%s].key.data) {",i,same.code,i,l,i,l,i); g->indent++;
+        line(g,"%s *%s = clack_map_get_raw(%s, %s->entries[%s].key); %s = %s != NULL;",ct,v,r,l,i,same.code,v);
+        line(g,"if (%s) {",same.code); g->indent++;
+        Value one=binary(g,e,TOK_EQEQ,val(et,fmt(g,"(*(%s *)%s->entries[%s].val)",ct,l,i)),val(et,fmt(g,"(*%s)",v)),false);
+        line(g,"%s = %s;",same.code,one.code);
+        g->indent--; line(g,"}"); g->indent--; line(g,"}");
+        return val("bool",fmt(g,"%s%s",op==TOK_NEQ?"!":"",same.code));
+    }
     if (cmp && user_type(g,t)) {
         if (++g->eq_depth>64) {
             error(g,e->span,"recursive aggregate equality requires an explicit implementation");
