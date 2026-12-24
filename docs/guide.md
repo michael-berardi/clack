@@ -308,8 +308,8 @@ serde_json::to_string_pretty(&account)?;
 ## Rust syntax
 
 - `macro_rules!` works as in Rust, without the `lifetime` fragment. A macro is known in the file that defines it, below its definition.
-- `#[cfg(..)]`, `#[cfg_attr(..)]` and `cfg!` know `target_os`, `target_arch`, `target_family`, `target_env`, `target_vendor`, `unix`, `windows`, `test`, `debug_assertions` and `feature`. Turn a feature on with `--features name`, or list it under `default` in `[features]` of `clack.toml`. Packages see neither `test` nor your features.
-- `env!` also knows `CARGO_PKG_NAME`, `CARGO_PKG_VERSION` (`version` in `clack.toml`) and `CARGO_MANIFEST_DIR`.
+- `#[cfg(..)]`, `#[cfg_attr(..)]` and `cfg!` know `target_os`, `target_arch`, `target_family`, `target_env`, `target_vendor`, `unix`, `windows`, `test`, `debug_assertions` and `feature`. Turn a feature on with `--features name`, or list it under `default` in `[features]` of `clack.toml`. A package sees its own `default` features, and neither `test` nor yours.
+- `env!` also knows `CARGO_PKG_NAME`, `CARGO_PKG_VERSION` (`version` in `clack.toml`) and `CARGO_MANIFEST_DIR`: in a package, those of the package.
 - `write!(to, ..)` is `to.write_fmt(format!(..))`. A `String` has `write_fmt`; give your own type a `write_fmt(&mut self, s: String)` to write to it.
 - `include!` is not supported and says so.
 - `thread_local!` gives each thread a value of its own, made when it is first used and released when the thread ends (that of the main thread is not). Use it through `with`, or for a `Cell` or `RefCell` through `get`, `set`, `take`, `replace`, `with_borrow` and `with_borrow_mut`.

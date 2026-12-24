@@ -527,6 +527,7 @@ static bool lent_literal(Sema *s,Expr *e,char *want) {
 }
 static void check_type(Sema *s,Expr *e,char *want,char *got) {
     if (!e || s->too_deep || unknown(want)) return;
+    if (got && eq(want,"&Vec") && !strncmp(got,"&[",2)) return;  /* a part of a list beside all of it; code generation knows what is in them */
     if (*want=='&' && got && *got=='&' && !eq(want,got) && (integer(deref(want)) || eq(deref(want),"f32")) && lent_literal(s,e,want)) {
         /* What the other branches give still has to fit. */
         if (e->kind==EXPR_IF) { check_type(s,e->then_branch,want,e->then_branch->resolved_type); check_type(s,e->else_branch,want,e->else_branch->resolved_type); }
@@ -608,7 +609,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     error(s,"CL3003",e->span,msg,NULL);
 }
 /* `text + &more` and `text += &more` only read what they add. */
-static bool text_name(char *t) { return eq(t,"String") || eq(t,"str"); }
+static bool text_name(char *t) { return eq(t,"String") || eq(t,"str") || eq(t,"&str"); }
 static bool adds_text(Expr *e,char *a,char *b) {
     if ((e->op!=TOK_PLUS && e->op!=TOK_PLUSEQ) || !eq(a,"String") || *b!='&') return false;
     while (*b=='&') b=deref(b);
@@ -831,7 +832,8 @@ static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
             else if (part->kind==PAT_AT && part->subpats[0]->kind==PAT_REST) {
                 rests++;
                 if (lent) error(s,"CL3008",part->span,"the rest of a slice cannot be named through a `&mut`; use the indices",part->name);
-                bind(s,part->name,held && *held=='['?wrap(s,"[",element_of(s,held),"]"):"_",part->span,false);
+                part->has_rest=!lent && t && *t=='&';  /* a part of what is lent, and no copy of it */
+                bind(s,part->name,part->has_rest?*each && !eq(each,"_")?wrap(s,"&[",each,"]"):"&Vec":held && *held=='['?wrap(s,"[",element_of(s,held),"]"):"_",part->span,false);
             } else pattern(s,part,each,matching,mut);
         }
         if (rests>1) error(s,"CL3003",p->span,"`..` can stand once in a pattern",NULL);
@@ -2914,12 +2916,13 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     serde_package(&s); s.traits_file=-1;
     std_names(&s);
     clack_closure_params(arena,out_prog->modules,out_prog->module_count);
-    bool abstract=s.std_used || s.packages,methods=s.std_used;
+    bool abstract=s.std_used || s.packages || clack_cfg.whole,methods=s.std_used || clack_cfg.whole;
     for (int i=0;i<out_prog->module_count;i++) { abstract|=out_prog->modules[i]->abstract; methods|=out_prog->modules[i]->methods; }
     /* A type with an `iter()` or a `find()` of its own: whose it is has to be known of every value, also of one out of a tuple. */
     for (int i=0;i<out_prog->impl_count && !abstract;i++) for (int j=0;j<out_prog->all_impls[i]->method_count;j++) {
         const char *n=out_prog->all_impls[i]->methods[j]->name; abstract|=eq(n,"iter") || eq(n,"iter_mut") || eq(n,"into_iter") || eq(n,"find") || eq(n,"rfind");
     }
+    out_prog->whole=abstract;
     if (abstract) traits_of_language(&s,methods);
     ordering(&s);
     unique_names(&s);

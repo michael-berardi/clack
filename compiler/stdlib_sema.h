@@ -129,7 +129,12 @@ static const char *std_c_type(const char *full) {
 }
 /* Gives everything in the program that is written as a name of the library that name's own. */
 static void std_names(Sema *s) {
-    SemaProgram *p=s->p; bool any=false; const char *rest;
+    SemaProgram *p=s->p; bool any=false,own_one=false; const char *rest;
+    for (int i=0;i<p->trait_count;i++) own_one|=eq(p->all_traits[i]->name,"ToString");
+    /* All that can be shown has a `to_string`, and nothing else has: the bound `ToString` is the bound `Display`. */
+    for (int i=0;i<p->module_count && !own_one;i++) for (int j=0;j<p->modules[i]->trait_ref_count;j++) {
+        TypeExpr *t=p->modules[i]->trait_refs[j]; if (eq(t->name,"ToString") || eq(t->name,"std::string::ToString")) t->name="Display";
+    }
     for (int i=0;i<p->use_count && !any;i++) any=std_root(p->all_uses[i]->use_path);
     for (int i=0;i<p->module_count;i++) {
         ModuleAst *m=p->modules[i]; any|=m->per_thread;

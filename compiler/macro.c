@@ -32,10 +32,14 @@ const char *clack_cfg_os(void) {
     const char *target = clack_cfg.target ? clack_cfg.target : clack_default_target();
     return strstr(target, "darwin") ? "macos" : strstr(target, "windows") ? "windows" : "linux";
 }
+static const Package *in_which_package(void);
 static bool setting(const Token *key, const Token *value) {
     const char *target = clack_cfg.target ? clack_cfg.target : clack_default_target();
     bool mac = strstr(target, "darwin") != NULL, win = strstr(target, "windows") != NULL;
-    if (is_text(key, "feature")) return !clack_cfg.in_package && listed(clack_cfg.features, value);
+    if (is_text(key, "feature")) {  /* a package sees its own `default`, and nothing of the project */
+        const Package *k = in_which_package();
+        return k ? k->features && listed(k->features, value) : !clack_cfg.in_package && listed(clack_cfg.features, value);
+    }
     if (is_text(key, "target_os")) return is_text(value, clack_cfg_os());
     if (is_text(key, "target_family")) return is_text(value, win ? "windows" : "unix");
     if (is_text(key, "target_arch")) return value->len == strcspn(target, "-") && !memcmp(value->text, target, value->len);
@@ -549,7 +553,17 @@ static Expr *text_expr(Arena *a, const char *s, size_t n, Span at) {
     e->str_len = n;
     return e;
 }
+static const Package *in_which_package(void) {
+    const PackageSet *set = exports.packages;
+    return set && clack_cfg.package > 0 && clack_cfg.package < set->n ? &set->v[clack_cfg.package] : NULL;
+}
 static const char *from_project(const char *name) {
+    const Package *k = in_which_package();
+    if (k) {
+        if (!strcmp(name, "CARGO_PKG_NAME")) return k->name;
+        if (!strcmp(name, "CARGO_PKG_VERSION")) return k->says_version ? k->says_version : "0.0.0";
+        if (!strcmp(name, "CARGO_MANIFEST_DIR") && k->root) return k->root;
+    }
     if (!strcmp(name, "CARGO_PKG_NAME")) return clack_cfg.pkg_name;
     if (!strcmp(name, "CARGO_PKG_VERSION")) return clack_cfg.pkg_version;
     if (!strcmp(name, "CARGO_MANIFEST_DIR")) return clack_cfg.pkg_dir;

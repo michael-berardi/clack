@@ -186,7 +186,7 @@ typedef struct Need {               /* one line of [dependencies], or one of a v
     Version min;
     const char *path, *git, *rev;
 } Need;
-typedef struct Manifest { const char *name, *version, *about, *entry; Need *needs; int need_count, need_cap; } Manifest;
+typedef struct Manifest { const char *name, *version, *about, *entry, *features; Need *needs; int need_count, need_cap; } Manifest;
 
 /* What a list may hold. A name that means something to this clack, or to a later one, only cannot be used as it is. */
 static const char *bad_form(const char *n) {
@@ -245,7 +245,7 @@ static bool read_need(Arena *a, const char *alias, const char **cursor, Need *d,
 
 /* `where` is what an error calls this file. */
 static bool read_manifest(Arena *a, const char *s, const char *where, Manifest *m) {
-    enum { OTHER, PACKAGE, NEEDS } section = PACKAGE;
+    enum { OTHER, PACKAGE, NEEDS, FEATURES } section = PACKAGE;
     *m = (Manifest){0};
     const char *start = s;
     while (*(s = clack_toml_space(s, true))) {
@@ -258,7 +258,7 @@ static bool read_manifest(Arena *a, const char *s, const char *where, Manifest *
                 fprintf(stderr, "clack: %s:%d: [%s]: write it as a line of [dependencies], as in %s = \"1.4\"\n", where, line, name, name + 13);
                 return false;
             }
-            section = eq(name, "package") ? PACKAGE : eq(name, "dependencies") ? NEEDS : OTHER;
+            section = eq(name, "package") ? PACKAGE : eq(name, "dependencies") ? NEEDS : eq(name, "features") ? FEATURES : OTHER;
             s += strcspn(s, "\n");
             continue;
         }
@@ -282,6 +282,16 @@ static bool read_manifest(Arena *a, const char *s, const char *where, Manifest *
                 return false;
             }
             PUSH(a, m->needs, m->need_count, m->need_cap, d);
+            continue;
+        }
+        if (section == FEATURES) {  /* those of `default`: a list of names, on one line or several */
+            if (ok && eq(key, "default") && *s == '[') for (s = clack_toml_space(s + 1, true); *s && *s != ']'; ) {
+                const char *one = clack_toml_string(a, &s);
+                if (!one || !*one) break;
+                m->features = m->features ? text(a, "%s,%s", m->features, one) : one;
+                s = clack_toml_space(s, true); if (*s == ',') s = clack_toml_space(s + 1, true);
+            }
+            s += strcspn(s, "\n");
             continue;
         }
         const char **to = eq(key, "name") ? &m->name : eq(key, "version") ? &m->version : eq(key, "description") ? &m->about : eq(key, "entry") ? &m->entry : NULL;
@@ -1256,6 +1266,7 @@ bool clack_packages_load(Arena *a, const char *root, const char *manifest, const
         }
     }
     for (int i = 0; i < out->n; ++i) {
+        v[i].says_version = of[i].version; v[i].features = of[i].features;
         v[i].uses = zeroed(a, sizeof(*v[i].uses) * (size_t)(of[i].need_count + 1));
         for (int k = 0; k < of[i].need_count; ++k) {
             const Need *d = &of[i].needs[k];
