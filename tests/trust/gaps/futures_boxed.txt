@@ -1,0 +1,38 @@
+later 4
+have it
+later runs
+get c 4
+8
+plain 5
+have it too
+plain runs
+get c 5
+10
+a0
+b runs
+b1
+get c 0
+get c 1
+got 2
+get c 0
+get c 0
+Err("zero 1")
+go
+work 7
+get c 7
+Ok(14)
+go
+in
+get c 8
+Ok(Ok(16))
+2 kept
+get c 1
+2
+get c 2
+4
+10
+Ok(())
+xyz
+6
+xyz
+6

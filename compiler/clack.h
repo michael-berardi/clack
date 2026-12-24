@@ -233,6 +233,7 @@ struct PackageSet;
 void clack_exports_of(Arena *arena, SourceSet *ss, const struct PackageSet *packages, const char *entry);
 /* `alias::name!` where the package of clack_cfg is read; `crate` is that package itself. NULL if there is none. */
 const ClackMacro *clack_exported(Arena *arena, const char *alias, const char *name);
+const ClackMacro *clack_macro_used(Arena *arena, const TokenList *file, int file_id, const char *name);
 int clack_tree_end(const Token *tokens, int i);        /* past the token tree at i */
 const char *clack_cfg_os(void);                       /* "macos", "linux" or "windows": the system the program is for */
 bool clack_cfg_holds(const Token *tokens, int *i);     /* reads one cfg predicate */
@@ -289,7 +290,8 @@ struct TypeExpr {
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
     unsigned char texts;    /* of a field: which texts have come there (views.h) */
-    bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here; what it points to is not looked at */
+    bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here; only `slice::from_raw_parts` looks at what it points to */
+    TypeExpr *to;     /* of that: `T` */
 };
 
 typedef enum PatKind {
@@ -392,9 +394,14 @@ typedef struct Param {
     Pattern *pat;         /* closures: what it is */
     bool once;            /* closures: written `&&T`, and `&T` here */
     unsigned char texts;  /* views.h */
+    unsigned char lent;   /* of an arm of join! or select!: the place of the caller, 1 to look at, 2 to change */
+    bool passed;          /* of an arm: it gets the caller's reference */
+    bool taken;           /* of an arm: it was given to it */
     Span span;
 } Param;
 
+/* What an arm of join! or select! uses of the function around it, and how: 0 looks at it, 1 changes it, 2 takes it. `path`: the part of it. */
+typedef struct ArmUse { const char *name, *path; int how; bool copied; struct ArmUse *next; } ArmUse;
 struct Expr {
     ExprKind kind;
     Span span;
@@ -468,6 +475,7 @@ struct Expr {
     bool moves;            /* `move |..|` */
     bool handed_over;      /* the name of a function, given to one that calls it: whether that may be used was asked where it is written */
     Expr *origin;          /* a closure: what it is a copy of */
+    Expr *stands_for;      /* a closure that generic.c made of an `async` block or a call: that */
     /* Written out by closures.c */
     bool here;             /* the body of a closure or an `async` block with a `return` or a `?` in it: they leave only this, with its value */
     Item *home;            /* a closure, or a body that is written out in another function: the function whose names it uses */
@@ -505,7 +513,10 @@ struct Expr {
     bool async_block;  /* `async { .. }` that stays in its function */
     const char *here_type;  /* what a `here` block gives, once code generation has found out */
     bool spawns;       /* gives a JoinHandle */
-    bool task_moves;   /* a task body takes what it uses; join! and select! copy it */
+    bool task_moves;   /* a task body takes what it uses; an arm of join! or select! only as far as its body does, and works with the rest in its place */
+    int arm_group;     /* an arm: a number for all arms of one join! or select! */
+    ArmUse *arm_uses;
+    bool starred;      /* generic.c: `*b` of a Box, as `b.v[0]`: where the value itself is wanted it is moved out */
     bool apart;        /* generic.c: a block around what has the `.await`, until the types are known */
     Item *task;        /* EXPR_CLOSURE: the body of a task, a function of its own */
 };
@@ -599,6 +610,7 @@ struct Item {
     bool is_extern_c;
     bool is_total;
     bool is_never_panics;
+    bool is_async;
     bool is_unconfined;
     bool is_pure;
     bool is_test;
@@ -825,6 +837,7 @@ typedef struct MirLocal {
     bool peek;              /* a copy read out of a place: nothing is owed for it until it is taken from there */
     int once;               /* `let x;`: the local that is used up when x gets its value, plus one */
     bool gate;              /* .. and that is one of those */
+    unsigned char in_place; /* of an arm: a variable of the function around it, 1 to look at, 2 to change */
     TypeExpr *full;         /* the whole type, with what a container holds, where it is known; type_name leaves that out */
     Span span;
 } MirLocal;
