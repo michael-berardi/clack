@@ -3945,8 +3945,26 @@ static Value condition_over(CG *g,Drop *before,Binding *names,Expr *cond,Value x
     if (some) { x=local(g,"bool",x.code); g->vars=names; end_temporaries(g,before,names,names,cond); }
     return x;
 }
+/* A `&str` that is no reference to a String: a part of one, or a text that is written out. */
+static bool gives_view(Expr *e) {
+    static Text const views[]={"as_str","trim","trim_start","trim_end","trim_matches","trim_start_matches","trim_end_matches",NULL};
+    while (e && (e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && e->tail_expr) e=e->tail_expr;
+    if (!e) return false;
+    if (e->kind==EXPR_STR) return true;
+    if (e->kind==EXPR_IF) return e->else_branch && (gives_view(e->then_branch) || gives_view(e->else_branch));
+    if (e->kind==EXPR_MATCH) { for (int i=0;i<e->arm_count;i++) if (gives_view(e->arms[i].body)) return true; return false; }
+    Expr *of=e->kind==EXPR_UNARY && e->op==TOK_AMP?operand(e):e;
+    if (of && of->kind==EXPR_METHOD_CALL && eq(of->method_name,"slice")) {
+        Text t=of->resolved_type; while (t && *t=='&') t++;
+        const TypeExpr *k=of->known; while (k && k->inner && (k->kind==TY_INFER || k->kind==TY_REF)) k=k->inner;
+        return string(t) || (k && k->kind==TY_NAMED && string(k->name));
+    }
+    if (e->kind==EXPR_METHOD_CALL && !e->arg_count) for (int i=0;views[i];i++) if (eq(e->method_name,views[i])) return true;
+    return false;
+}
 static Value branch(CG *g,Expr *e,Text want) {
     bool match=e->kind==EXPR_MATCH; MatchArm *arms=e->arms;
+    if ((!want || eq(want,"&_") || eq(want,"&String")) && gives_view(e)) want="String";  /* each arm gives the text itself: a pointer to a part would be to what ends with its arm */
     if (!match && !e->else_branch) want="()";
     Value out=unit(),matched=unit();
     Expr *cond=e->cond?e->cond:operand(e);
