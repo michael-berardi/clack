@@ -26,6 +26,7 @@
 #include <sys/wait.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #endif
 #endif
 
@@ -63,6 +64,43 @@ bool clack_executable_path(char *out, size_t cap) {
     out[n] = '\0';
     return true;
 #endif
+}
+
+/* What tells this compiler from any other, for the keys of the cache. On a Mac its signature does: that has a hash of every page of
+ * the file, and the system holds the file to it. It is a hundredth of the file, which every build would read whole otherwise. */
+#ifdef __APPLE__
+static bool signature_hash(const char *exe, char out[65]) {
+    union { struct mach_header_64 h; uint8_t bytes[16384]; } head;
+    int fd = open(exe, O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd < 0 ? -1 : pread(fd, &head, sizeof(head), 0);
+    bool ok = false;
+    if (n > (ssize_t)sizeof(head.h) && head.h.magic == MH_MAGIC_64) {
+        size_t at = sizeof(head.h);
+        for (uint32_t i = 0; i < head.h.ncmds && at + sizeof(struct linkedit_data_command) <= (size_t)n; ++i) {
+            struct linkedit_data_command c;
+            memcpy(&c, head.bytes + at, sizeof(c));
+            if (c.cmdsize < sizeof(struct load_command)) break;
+            if (c.cmd == LC_CODE_SIGNATURE && c.datasize > 8 && c.datasize < 1u << 24) {
+                uint8_t *s = malloc(c.datasize);
+                ok = s && pread(fd, s, c.datasize, c.dataoff) == (ssize_t)c.datasize && !memcmp(s, "\xfa\xde\x0c\xc0", 4);
+                if (ok) clack_sha256_hex_buf(s, c.datasize, out);
+                free(s);
+                break;
+            }
+            at += c.cmdsize;
+        }
+    }
+    if (fd >= 0) close(fd);
+    return ok;
+}
+#endif
+bool clack_compiler_id(char out[65]) {
+    char exe[PATH_CAP];
+    if (!clack_executable_path(exe, sizeof(exe))) return false;
+#ifdef __APPLE__
+    if (signature_hash(exe, out)) return true;
+#endif
+    return clack_sha256_file_hex(exe, out);
 }
 
 /* Never pass project paths, manifest options or program arguments through a
@@ -595,15 +633,23 @@ static char *runtime_source(const char *rt_dir, const char *leaf, size_t *len) {
     if (copy) { memcpy(copy, in, *len); copy[*len] = 0; }
     return copy;
 }
+/* The same, read once: a build asks for it three times. It is not freed. */
+static const char *runtime_text(const char *leaf, size_t *len) {
+    static struct { char leaf[32]; char *text; size_t len; } kept[2 * (CLACK_RT_MOD_COUNT + 2)];
+    size_t i = 0;
+    for (; i < sizeof(kept) / sizeof(*kept) && *kept[i].leaf; ++i) if (!strcmp(kept[i].leaf, leaf)) { *len = kept[i].len; return kept[i].text; }
+    char *text = runtime_source(NULL, leaf, len);
+    if (i < sizeof(kept) / sizeof(*kept)) { snprintf(kept[i].leaf, sizeof(kept[i].leaf), "%s", leaf); kept[i].text = text; kept[i].len = *len; }
+    return text;
+}
 /* The runtime beside the compiler is not part of the compiler's own hash. */
 void clack_runtime_key(StrBuf *out) {
     for (int i = -2; i < CLACK_RT_MOD_COUNT; ++i) {
         char leaf[64], sha[65] = "";
         size_t len = 0;
         snprintf(leaf, sizeof(leaf), "clack_%s.%c", i < 0 ? "rt" : clack_runtime_mod_name(i), i == -2 ? 'h' : 'c');
-        char *text = runtime_source(NULL, leaf, &len);
+        const char *text = runtime_text(leaf, &len);
         if (text) clack_sha256_hex_buf((const uint8_t *)text, len, sha);
-        free(text);
         sb_printf(out, "%s:", sha);
     }
 }
@@ -624,7 +670,7 @@ static const uint8_t *prebuilt(const char *stem, const char *src, size_t slen, c
 int clack_runtime_prebuilt(const char *c_text, const char *target, LinkInput out[CLACK_RT_MOD_COUNT + 1]) {
     unsigned need = clack_runtime_mods_used(c_text), have = 0;
     size_t hlen = 0;
-    char *hdr = runtime_source(NULL, "clack_rt.h", &hlen);
+    const char *hdr = runtime_text("clack_rt.h", &hlen);
     int n = 0;
     bool ok = hdr != NULL;
     for (int i = -1; ok && i < CLACK_RT_MOD_COUNT; ++i) {
@@ -633,14 +679,12 @@ int clack_runtime_prebuilt(const char *c_text, const char *target, LinkInput out
         char leaf[64];
         size_t slen = 0;
         snprintf(leaf, sizeof(leaf), "clack_%s.c", stem);
-        char *src = runtime_source(NULL, leaf, &slen);
+        const char *src = runtime_text(leaf, &slen);
         out[n] = (LinkInput){.name = stem, .runtime = true};
         out[n].data = src ? prebuilt(stem, src, slen, hdr, hlen, target, &out[n].len) : NULL;
         ok = out[n++].data != NULL;
         if (ok && i >= 0) { have |= 1u << i; need |= clack_runtime_mods_used(src); if (need & ~have) i = -1; }
-        free(src);
     }
-    free(hdr);
     return ok ? n : 0;
 }
 

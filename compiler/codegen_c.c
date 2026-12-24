@@ -74,8 +74,8 @@ typedef struct {
     Item *fn;
     const MirFunc *cur_mir;
     /* O(1) per-function proof index keyed by AST Expr* */
-    struct ProofEntry { const Expr *expr; MirOp op; TokenKind bin; Text type; bool ok, u32_div; } *proof_tab;
-    size_t proof_cap;
+    struct ProofEntry { const Expr *expr; MirOp op; TokenKind bin; Text type; bool ok, u32_div; } *proof_tab, *proof_all;
+    size_t proof_cap,proof_room;  /* what is used, and what there is */
     Text owner, ret;
     Text lasting;  /* the `static` made last */
     Text result_name, out_label, leaving;  /* where a `return` puts its value and goes: those of the function, or of a closure written out in it */
@@ -126,6 +126,7 @@ typedef struct {
     bool json_aside;  /* a `Json` shares what it holds, but never points to a variable */
     bool written;  /* .. with a `&` in the program */
     SeenNames def_of,glue_of;  /* where they are in the lists */
+    SeenNames arg_of;  /* the parts of a type's name, which are asked for millions of times */
 } CG;
 
 static bool eq(Text a, Text b) { return a && b && !strcmp(a,b); }
@@ -251,6 +252,7 @@ static struct MirOf *mir_entry(CG *g, const Item *fn) {
 static const MirFunc *mir_of(CG *g, const Item *fn) { return g->mir && fn ? mir_entry(g, fn)->f : NULL; }
 static void index_proofs(CG *g, Item *fn) {
     g->cur_mir = NULL;
+    struct ProofEntry *had = g->proof_all;
     g->proof_tab = NULL;
     g->proof_cap = 0;
     if (!g->mir || !fn) return;
@@ -261,7 +263,8 @@ static void index_proofs(CG *g, Item *fn) {
     for (int b = 0; b < mf->block_count; b++) total += (size_t)mf->blocks[b].inst_count;
     size_t cap = 32;
     while (cap < total * 2 + 16) cap <<= 1;
-    struct ProofEntry *tab = arena_alloc(&g->mem, cap * sizeof(*tab));
+    struct ProofEntry *tab = cap <= g->proof_room ? had : arena_alloc(&g->mem, cap * sizeof(*tab));
+    if (tab != had) { g->proof_all = tab; g->proof_room = cap; }
     memset(tab, 0, cap * sizeof(*tab));
     size_t mask = cap - 1;
     for (int b = 0; b < mf->block_count; b++) {
@@ -508,10 +511,14 @@ static Text arg(CG *g,Text t,int i) {
     if (a_slice(t)) t=behind_type(g,t);
     Text a=t?strchr(t,'<'):NULL;
     if (!a) return NULL;
-    int depth=0;
+    int depth=0,which=i; Text known=seen(&g->arg_of,t,which); if (known) return known;
     for (Text p=++a;*p;p++) {
         if (!depth && (*p==',' || *p=='>')) {
-            if (!i--) return canon(g,arena_strndup(&g->mem,a,(size_t)(p-a)));
+            if (!i--) {
+                Text part=arena_strndup(&g->mem,a,(size_t)(p-a)); known=canon(g,part);
+                if (!eq(part,"Self")) see(&g->mem,&g->arg_of,arena_strdup(&g->mem,t),which,(void *)known);
+                return known;
+            }
             if (*p=='>') return NULL;
             a=p+1;
         } else if (*p=='<') depth++;
@@ -548,15 +555,16 @@ static Text mangled(CG *g,Text t) {
     }
     return save(g,&b);
 }
+enum { NAMED_SO=64 };  /* in def_of and glue_of: a name that was given, not a type */
 static Def *declare(CG *g,Text t) {
     Def *there=seen(&g->def_of,t,0); if (there) return there;
     Text name=ident(g,t);
     if (strchr(t,'<') || !g->header) {  /* the headers of C have types of their own, `struct rlimit` and more: those of a program are never named like them */
         name=fmt(g,"Clack_%s",strchr(t,'<')?mangled(g,t):name);
-        for (Def *d=g->defs;d;d=d->next) if (eq(d->name,name)) name=fmt(g,"%s_%d",name,++g->serial);
+        while (seen(&g->def_of,name,NAMED_SO)) name=fmt(g,"%s_%d",name,++g->serial);
     }
     Def *d=arena_alloc(&g->mem,sizeof *d);
-    *d=(Def){t,name,false,false,0,g->defs}; g->defs=d; see(&g->mem,&g->def_of,t,0,d);
+    *d=(Def){t,name,false,false,0,g->defs}; g->defs=d; see(&g->mem,&g->def_of,t,0,d); see(&g->mem,&g->def_of,name,NAMED_SO,d);
     sb_printf(&g->forwards,"typedef struct %s %s;\n",name,name);
     return d;
 }
@@ -627,9 +635,9 @@ static Text ctype(CG *g, Text t) {
 }
 
 static Item *method(CG *g,Text owner,Text name) {
-    for (int i=0;i<g->p->impl_count;i++) {
+    for (int i=clack_named(&g->p->impls,owner);i>=0;i=g->p->impls.next[i]) {
         Item *it=g->p->all_impls[i];
-        if (eq(it->target_type,owner)) for (int j=0;j<it->method_count;j++) {
+        for (int j=0;j<it->method_count;j++) {
             Item *m=it->methods[j];
             if (eq(last(m->name),name) || eq(m->name,fmt(g,"%s__%s",owner?owner:"",name))) return m;
         }
@@ -812,9 +820,9 @@ static Text glue(CG *g,Text t,int does) {
     bool clone=does==CLONE || does==LOOK;
     Glue *there=seen(&g->glue_of,t,does); if (there) return there->name;
     Text name=fmt(g,"cl_%s_%s",does==LOOK?"look":clone?"clone":does==OWN?"own":"drop",mangled(g,t)),ct=ctype(g,t);
-    for (Glue *p=g->glue;p;p=p->next) if (eq(p->name,name)) name=fmt(g,"%s_%d",name,++g->serial);
+    while (seen(&g->glue_of,name,NAMED_SO)) name=fmt(g,"%s_%d",name,++g->serial);
     Glue *p=arena_alloc(&g->mem,sizeof *p);
-    *p=(Glue){t,name,does,g->glue}; g->glue=p; see(&g->mem,&g->glue_of,t,does,p);
+    *p=(Glue){t,name,does,g->glue}; g->glue=p; see(&g->mem,&g->glue_of,t,does,p); see(&g->mem,&g->glue_of,name,NAMED_SO,p);
     /* Publish a prototype first: e.g. a tree can own a Vec of trees. */
     Text sig=fmt(g,"static %s %s(%s %ssrc%s)",clone?ct:"void",name,ct,clone?"":"*",does==OWN?", bool mine":"");
     sb_printf(&g->protos,"%s;\n",sig);
@@ -4088,11 +4096,11 @@ static bool goes_nowhere(const Expr *e) {
 }
 /* What was declared since these were the last ones is thrown away. */
 static void forget_since(CG *g,Def *defs,Glue *glue) {
-    for (Def *d=g->defs;d && d!=defs;d=d->next) unsee(&g->def_of,d->type,0);
-    for (Glue *p=g->glue;p && p!=glue;p=p->next) unsee(&g->glue_of,p->type,p->does);
+    for (Def *d=g->defs;d && d!=defs;d=d->next) { unsee(&g->def_of,d->type,0); unsee(&g->def_of,d->name,NAMED_SO); }
+    for (Glue *p=g->glue;p && p!=glue;p=p->next) { unsee(&g->glue_of,p->type,p->does); unsee(&g->glue_of,p->name,NAMED_SO); }
 }
 /* `tried` was a copy of g, whose buffers are thrown away: what it looked up stays known, but not what it declared. */
-static void after_trying(CG *g,CG *tried) { forget_since(tried,g->defs,g->glue); g->def_of=tried->def_of; g->glue_of=tried->glue_of; }
+static void after_trying(CG *g,CG *tried) { forget_since(tried,g->defs,g->glue); g->def_of=tried->def_of; g->glue_of=tried->glue_of; g->arg_of=tried->arg_of; }
 /* What a `here` block gives. Where nothing around it tells, its exits and its end do: it is written into buffers that are thrown away. */
 static Text here_type(CG *g,Expr *e,Text want) {
     Text t=e->closure_ret?opened(g,type(g,e->closure_ret),e->closure_ret,false):NULL;
