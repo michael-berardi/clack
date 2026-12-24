@@ -1,4 +1,4 @@
-// What `max`, `min`, `max_by`, `min_by` and `reduce` of `iter_mut` find is changed where it is
+// What `max`, `min`, `max_by`, `min_by`, `reduce` and `last` of `iter_mut` find is changed where it is
 fn p0() { let mut v = vec![1, 2, 3]; if let Some(x) = v.iter_mut().max() { *x = 0; } println!("{:?}", v); }
 fn p1() { let mut v = vec![1, 2, 3]; if let Some(x) = v.iter_mut().min() { *x = 0; } println!("{:?}", v); }
 fn p2() { let mut v = vec![1, 2, 3]; if let Some(x) = v.iter_mut().max_by_key(|x| **x) { *x = 0; } println!("{:?}", v); }
