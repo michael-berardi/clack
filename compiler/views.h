@@ -286,7 +286,7 @@ static bool list_goes(Views *v,Expr *e,Expr *on,Goes to) {
     return false;
 }
 static void method_goes(Views *v,Expr *e,Goes to) {
-    static const char *const reads[]={"len","is_empty","contains","starts_with","ends_with","find","rfind","eq","ne","cmp","to_string","to_uppercase","to_lowercase","replace","parse_i64","parse_f64",NULL};
+    static const char *const reads[]={"len","is_empty","contains","starts_with","ends_with","find","rfind","eq","ne","cmp","to_string","to_uppercase","to_lowercase","replace","parse_i64","parse_f64","as_bytes","bytes","as_ptr",NULL};  /* `as_bytes`: what it gives lies in the text, so it cannot be of a copy */
     static const char *const takes_out[]={"unwrap","expect","unwrap_or","unwrap_or_default","or","cloned","copied",NULL};
     static const char *const asks[]={"is_some","is_none","is_ok","is_err",NULL};
     Expr *on=e->callee?e->callee:e->lhs; const char *n=name(e); Item *f=called_fn(v,e);
