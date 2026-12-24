@@ -145,7 +145,7 @@ static void branch(Lower *l,int cond,Expr *e,int yes,int no) {
 static bool type_refs(const SemaProgram *s,TypeExpr *t,Seen *seen);
 static const char LIBRARY[]="of the library";  /* see `hole` */
 /* What was found for the types of this program, by name: a checker asks the same question for every loan of every place. */
-typedef struct { const char *name; signed char refs,levels; } Known;
+typedef struct { const char *name; signed char refs,levels,cells; } Known;
 static struct { const SemaProgram *of; Known *all; int n,cap; } known_types;
 static Known *known_type(const SemaProgram *s,const char *name) {
     if (known_types.of!=s) { known_types.of=s; free(known_types.all); known_types.all=NULL; known_types.n=known_types.cap=0; }
@@ -161,7 +161,7 @@ static Known *known_type(const SemaProgram *s,const char *name) {
     unsigned h=5381; for (const char *c=name;*c;c++) h=h*33+(unsigned char)*c;
     for (;;h++) {
         Known *k=&known_types.all[h&(unsigned)(known_types.cap-1)];
-        if (!k->name) { size_t n=strlen(name)+1; char *own=malloc(n); memcpy(own,name,n); *k=(Known){own,-1,-1}; known_types.n++; return k; }
+        if (!k->name) { size_t n=strlen(name)+1; char *own=malloc(n); memcpy(own,name,n); *k=(Known){own,-1,-1,-1}; known_types.n++; return k; }
         if (eq(k->name,name)) return k;
     }
 }
@@ -171,8 +171,18 @@ static bool named_refs(const SemaProgram *s,const char *name,Seen *seen) {
     if (known_type(s,name)->refs<0) { bool refs=named_refs_of(s,name,seen); known_type(s,name)->refs=refs; }
     return known_type(s,name)->refs;
 }
+/* What a cell or a lock gives while it is lent, `RefMut` or `MutexGuard`: a reference into it, though no field says so. */
+static bool is_guard(const Item *it) { for (int i=0;it && i<it->attr_count;i++) if (eq(it->attrs[i].name,"lent")) return true; return false; }
+static bool guard_in(const SemaProgram *s,const TypeExpr *t) {
+    if (!t || t->kind==TY_REF || t->kind==TY_FN) return false;
+    for (int i=0;i<t->arg_count;i++) if (guard_in(s,t->args[i])) return true;
+    if (t->kind==TY_INFER) return guard_in(s,t->inner);
+    if (t->kind==TY_NAMED && t->name) NAMED(i,s->types,t->name) if (is_guard(struct_at(s,i)?s->all_structs[i]:NULL)) return true;
+    return false;
+}
 static bool named_refs_of(const SemaProgram *s,const char *name,Seen *seen) {
     for (int i=0;i<seen->n;i++) if (eq(seen->names[i],name)) return false;
+    if (!seen->mut && !seen->own) NAMED(i,s->types,name) if (struct_at(s,i) && is_guard(s->all_structs[i])) return true;
     if (seen->n==(int)(sizeof(seen->names)/sizeof(seen->names[0]))) return !seen->sure; /* too deep to tell */
     seen->names[seen->n++]=name;
     NAMED(i,s->types,name) if (struct_at(s,i))
@@ -194,6 +204,32 @@ static bool type_refs(const SemaProgram *s,TypeExpr *t,Seen *seen) {
     for (int i=0;i<t->arg_count;i++) if (type_refs(s,t->args[i],seen)) return true;
     for (int i=0;t->kind==TY_NAMED && !t->arg_count && container[i];i++) if (eq(t->name,container[i])) return !seen->sure;
     return t->kind==TY_NAMED && t->name && named_refs(s,t->name,seen);
+}
+/* Whether a reference can get into a value of this type through a `&`: it is or has a cell or a lock with room for one, wherever that is. */
+static bool celled(const SemaProgram *s,const TypeExpr *t,int steps);
+static bool named_celled(const SemaProgram *s,const char *name,int steps) {
+    static const char *const cells[]={"Cell__std","RefCell__std","OnceCell__std","Mutex__std","RwLock__std","OnceLock__std",NULL};
+    if (known_type(s,name)->cells>=0) return known_type(s,name)->cells;
+    known_type(s,name)->cells=0;  /* also while it is being looked at: a type inside of itself */
+    bool any=false;
+    NAMED(i,s->types,name) {
+        Item *it=type_at(s,i); if (!it) continue;
+        const char *of=it->target_ref && it->target_ref->name?it->target_ref->name:it->name; Seen seen={.n=0};
+        for (int k=0;cells[k] && !any;k++) any=eq(of,cells[k]) && named_refs(s,name,&seen);
+        for (int j=0;j<it->field_count && !any;j++) any=celled(s,it->fields[j].type,steps+1);
+        for (int j=0;j<it->variant_count && !any;j++) {
+            EnumVariant *v=&it->variants[j];
+            for (int k=0;k<v->tuple_count && !any;k++) any=celled(s,v->tuple_types[k],steps+1);
+            for (int k=0;k<v->struct_field_count && !any;k++) any=celled(s,v->struct_fields[k].type,steps+1);
+        }
+    }
+    known_type(s,name)->cells=any; return any;
+}
+static bool celled(const SemaProgram *s,const TypeExpr *t,int steps) {
+    if (!t || steps>40 || t->kind==TY_FN) return false;
+    if (t->inner && celled(s,t->inner,steps+1)) return true;
+    for (int i=0;i<t->arg_count;i++) if (celled(s,t->args[i],steps+1)) return true;
+    return t->kind==TY_NAMED && t->name && named_celled(s,t->name,steps);
 }
 /* Whether a value of this type is or holds a `&mut`, so that there may be only one of it: 1 yes, 0 no, -1 not known. A `&` can be
  * copied whatever it refers to. */
@@ -219,6 +255,29 @@ static bool end_noticed(const SemaProgram *s,TypeExpr *t,Seen *seen) {
             EnumVariant *v=&it->variants[j];
             for (int k=0;k<v->tuple_count;k++) if (end_noticed(s,v->tuple_types[k],seen)) return true;
             for (int k=0;k<v->struct_field_count;k++) if (end_noticed(s,v->struct_fields[k].type,seen)) return true;
+        }
+    }
+    return false;
+}
+/* Whether the end of a value of this type may look at what its references refer to: a `drop` of the program does, and so does that of a
+ * guard. One of the library otherwise only ends what is in it. */
+static bool end_looks(const SemaProgram *s,TypeExpr *t,Seen *seen) {
+    if (!t || t->kind==TY_REF || t->kind==TY_FN) return false;
+    if (t->inner && end_looks(s,t->inner,seen)) return true;
+    for (int i=0;i<t->arg_count;i++) if (end_looks(s,t->args[i],seen)) return true;
+    if (t->kind!=TY_NAMED || !t->name) return false;
+    for (int i=0;i<seen->n;i++) if (eq(seen->names[i],t->name)) return false;
+    if (seen->n==(int)(sizeof(seen->names)/sizeof(seen->names[0]))) return false;
+    seen->names[seen->n++]=t->name;
+    NAMED(i,s->types,t->name) {
+        Item *it=struct_at(s,i)?s->all_structs[i]:enum_at(s,i); if (!it) continue;
+        Seen refs={.n=0};
+        if (is_guard(it) || (it->on_drop && it->on_drop->span.file_id!=s->library_file && it->on_drop->span.file_id!=s->traits_file && named_refs(s,t->name,&refs))) return true;
+        for (int j=0;j<it->field_count;j++) if (end_looks(s,it->fields[j].type,seen)) return true;
+        for (int j=0;j<it->variant_count;j++) {
+            EnumVariant *v=&it->variants[j];
+            for (int k=0;k<v->tuple_count;k++) if (end_looks(s,v->tuple_types[k],seen)) return true;
+            for (int k=0;k<v->struct_field_count;k++) if (end_looks(s,v->struct_fields[k].type,seen)) return true;
         }
     }
     return false;
@@ -1169,6 +1228,27 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
 static void discard(Lower *l,int v,Expr *e) {
     if (v>=0 && open_block(l)) emit(l,is_copied(l,v)?MIR_NOP:MIR_DROP,-1,v,-1,e);
 }
+/* What has no name and was made since `first` ends here, but for `keep`; whether there was a guard or the like among it. */
+static bool unnamed_end(Lower *l,int first,int keep,Expr *at) {
+    bool any=false;
+    if (l->f->ast_item->generic_count || !open_block(l)) return false;
+    for (int i=l->f->local_count-1;at && i>=first;i--) if (i!=keep && *l->f->locals[i].name=='%') {  /* the newest first */
+        Seen seen={.n=0}; if (end_looks(l->s,full_type(l,i),&seen)) { emit(l,MIR_NOP,-1,i,-1,at)->str_val="ended"; any=true; }
+    }
+    return any;
+}
+/* What has no name ends with its statement, a guard of `cell.borrow().len()`; in `let x = &cell.borrow()` it stays as long as x may. */
+static void temps_end(Lower *l,Stmt *st,int first) {
+    if (l->f->ast_item->generic_count || !open_block(l) || (st->kind==STMT_LET && st->whole)) return;
+    Expr *of=st->kind==STMT_LET?st->let_init:st->expr,*base=of;
+    if (st->kind==STMT_LET && of && of->kind==EXPR_UNARY && of->op==TOK_AMP) {
+        base=operand(of);
+        while (base && (base->kind==EXPR_FIELD || base->kind==EXPR_INDEX || dereference(base))) base=dereference(base)?operand(base):base->lhs?base->lhs:base->callee;
+        Seen seen={.n=0}; TypeExpr *t=base?base->full?base->full:base->known:NULL; while (t && t->kind==TY_INFER) t=t->inner;
+        if (t && end_looks(l->s,t,&seen)) return;
+    }
+    if (unnamed_end(l,first,-1,of)) st->guards_end=true;
+}
 static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
     if (e->here) {
         Here *up=l->here; Loop *loop=l->loop; if (e->closure_ret) want=e->closure_ret;
@@ -1179,6 +1259,7 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
     Scope *outer=l->scope;
     for (int i=0;i<e->stmt_count && open_block(l);i++) {
         Stmt *st=e->stmts[i]; if (!st) continue;
+        int first=l->f->local_count;
         if (st->kind==STMT_LET) {
             int v=lower_value(l,st->let_init,st->let_type);
             if (v<0 && st->let_init && open_block(l)) { v=temp(l,st->let_init); emit(l,MIR_NOP,v,-1,-1,st->let_init); }  /* what gives nothing gives `()` */
@@ -1212,12 +1293,13 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
             }
         } else if (st->kind==STMT_PROVE) emit(l,MIR_PROVE,-1,-1,-1,st->expr);
         else if (st->expr) discard(l,lower_value(l,st->expr,NULL),st->expr);
+        temps_end(l,st,first);
     }
-    int r=lower_value(l,e->tail_expr,want);
+    int first=l->f->local_count,r=lower_value(l,e->tail_expr,want);
     if (r>=0 && open_block(l)) {
         int dst=temp(l,e); transfer(l,dst,r,e->tail_expr); r=dst;
     }
-    if (!e->loose) { cleanup(l,outer,-1,e); l->scope=outer; }
+    if (!e->loose) { unnamed_end(l,first,r,e->tail_expr); cleanup(l,outer,-1,e); l->scope=outer; }
     return r;
 }
 static int lower_if(Lower *l,Expr *e,bool logical,TypeExpr *want) {
@@ -1321,10 +1403,10 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
                 (l->f->locals[v].is_linear || takes(l,p,full_type(l,v))))
                 emit(l,MIR_MOVE,-1,v,-1,scrut);
         }
-        int result=lower_value(l,arm->body,want);
+        int first=l->f->local_count,result=lower_value(l,arm->body,want);
         if (result<0 && open_block(l)) emit(l,MIR_NOP,dst,-1,-1,e);
         else transfer(l,dst,result,arm->body);
-        cleanup(l,outer,-1,arm->body); l->scope=outer; jump(l,end); l->b=no;
+        unnamed_end(l,first,-1,arm->body); cleanup(l,outer,-1,arm->body); l->scope=outer; jump(l,end); l->b=no;
     }
     if (open_block(l)) l->f->blocks[l->b].term=TERM_PANIC;
     l->b=end; return dst;
@@ -2535,7 +2617,7 @@ typedef struct {
     Lower *l;
     DiagList *d;
     State **seen,*head,*tail;
-    uint64_t **live,*held; int words;  /* a bit per place. `held`: at least those that hold loans or had something taken out */
+    uint64_t **live,*held,*looks; int words;  /* `looks`: those whose end looks at what they refer to. The others: a bit per place. `held`: at least those that hold loans or had something taken out */
     LoanNode *nodes;
     int node_count,node_cap;
     int *table,table_cap;  /* the nodes by hash: open addressing, 0 is free */
@@ -2561,9 +2643,9 @@ static int lowest(uint64_t bits) {
 }
 /* Every k that is on, from the lowest up; bits below the current one may change meanwhile. */
 #define EACH(k,bits,words) for (int w_=0;w_<(words);w_++) for (uint64_t rest_=(bits)[w_];rest_;rest_&=rest_-1) for (int k=64*w_+lowest(rest_),one_=1;one_;one_=0)
-static void live_before(MirInst *in,uint64_t *live) {
+static void live_before(Borrow *bc,MirInst *in,uint64_t *live) {
     if (in->dst>=0) off(live,in->dst);
-    if (in->src1>=0 && in->op!=MIR_DROP) on(live,in->src1);
+    if (in->src1>=0 && (in->op!=MIR_DROP || is_on(bc->looks,in->src1))) on(live,in->src1);
     if (in->src2>=0) on(live,in->src2);
 }
 static void live_after(Borrow *bc,MirBlock *b,uint64_t *live) {
@@ -2580,19 +2662,21 @@ static void liveness(Borrow *bc) {
     MirFunc *f=bc->l->f;
     size_t row=sizeof(uint64_t)*(size_t)bc->words;
     uint64_t *live=arena_alloc(bc->l->a,row);
+    bc->looks=arena_alloc(bc->l->a,row); memset(bc->looks,0,row);
+    for (int i=0;i<bc->outside && i<f->local_count;i++) { Seen seen={.n=0}; if (end_looks(bc->l->s,full_type(bc->l,i),&seen)) on(bc->looks,i); }
     for (int i=0;i<f->block_count;i++) { bc->live[i]=arena_alloc(bc->l->a,row*(size_t)(f->blocks[i].inst_count+1)); memset(bc->live[i],0,row); }
     bool changed;
     do {  /* what is live where a block begins */
         changed=false;
         for (int i=f->block_count-1;i>=0;i--) {
             MirBlock *b=&f->blocks[i]; live_after(bc,b,live);
-            for (int j=b->inst_count;j;j--) live_before(&b->insts[j-1],live);
+            for (int j=b->inst_count;j;j--) live_before(bc,&b->insts[j-1],live);
             if (memcmp(bc->live[i],live,row)) { memcpy(bc->live[i],live,row); changed=true; }
         }
     } while (changed);
     for (int i=0;i<f->block_count;i++) {  /* and before each instruction */
         MirBlock *b=&f->blocks[i]; live_after(bc,b,live);
-        for (int j=b->inst_count;j;j--) { memcpy(bc->live[i]+(size_t)j*(size_t)bc->words,live,row); live_before(&b->insts[j-1],live); }
+        for (int j=b->inst_count;j;j--) { memcpy(bc->live[i]+(size_t)j*(size_t)bc->words,live,row); live_before(bc,&b->insts[j-1],live); }
     }
 }
 static int union_loans(Borrow *bc,int set,int other);
@@ -2887,6 +2971,14 @@ static int levels_of(Lower *l,TypeExpr *t,int steps) {
     }
     return most?most:DEEPEST;  /* a container without a word on what it holds */
 }
+/* Whether who has this loan can put something into its origin: it is a `&mut`, or there is a cell in there. */
+static bool cell_at(Borrow *bc,int id) {
+    TypeExpr *t=full_type(bc->l,id); const char *n=bc->l->f->locals[id].type_name;
+    if (t && t->kind!=TY_INFER) return celled(bc->l->s,t,0);
+    while (n && *n=='&') n+=!strncmp(n,"&mut ",5)?5:1;
+    return n && !strpbrk(n,"<([_ ") && named_celled(bc->l->s,n,0);
+}
+static bool written_through(Borrow *bc,LoanNode n) { return (n.kind==BORROWED_MUT && !n.read_only) || cell_at(bc,n.origin); }
 /* A place now holds references with these loans, and so does everything it was borrowed from mutably. */
 static void deposit(Borrow *bc,Place *p,int id,int loans,int depth) {
     if (id<0 || p[id].status!=INIT || !loans) return;
@@ -2907,7 +2999,7 @@ static void deposit(Borrow *bc,Place *p,int id,int loans,int depth) {
     for (int j=own;j;j=bc->nodes[j].next) if (bc->nodes[j].origin!=id) kept=include(bc,kept,bc->nodes[j]); else if (id>=bc->outside) bc->itself[id]=true;
     p[id].loans=kept; on(bc->held,id);
     if (depth<9) for (int j=reach;j;j=bc->nodes[j].next)
-        if (bc->nodes[j].kind==BORROWED_MUT && !bc->nodes[j].read_only && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,loans,depth+1);
+        if (written_through(bc,bc->nodes[j]) && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,loans,depth+1);
 }
 /* `&T` or `&mut T` where no reference is inside of T. */
 static bool is_plain_ref(Lower *l,int id,TypeExpr *t) {
@@ -2924,7 +3016,7 @@ static Item *called(Borrow *bc,MirInst *call) {
 /* Whether each reference in a value of this type is said to be `&'static`. `said`: the type is written somewhere; what one was found to be
  * promises nothing, but the fields of a struct in there do. */
 static bool all_static(const SemaProgram *s,const TypeExpr *t,Seen *seen,bool said) {
-    if (!t || t->kind==TY_INFER || eq(t->name,"_")) return false;
+    if (!t || t->kind==TY_INFER || eq(t->name,"_") || guard_in(s,t)) return false;
     if (t->kind==TY_REF && !(said && t->lasts)) return false;
     if (t->inner && t->kind!=TY_FN && !all_static(s,t->inner,seen,said)) return false;
     for (int i=0;i<t->arg_count && t->kind!=TY_FN;i++) if (!all_static(s,t->args[i],seen,said)) return false;
@@ -2985,6 +3077,15 @@ static TypeExpr *field_static(Borrow *bc,TypeExpr *of,const char *part) {
     return of && type_static(bc->l->s,of,true)?of:NULL;
 }
 static bool holds_refs(Borrow *bc,TypeExpr *t) { Seen seen={.n=0}; t=behind_refs(t); return !t || !complete(t) || type_refs(bc->l->s,t,&seen); }
+/* `cell.set(x)`, `cell.replace(x)`, `once.set(x)`: what a cell takes, it has. */
+static bool own_cell(Borrow *bc,const Item *fn) {
+    static const char *const cells[]={"Cell__std","RefCell__std","OnceCell__std","OnceLock__std",NULL};
+    const char *n=fn?fn->source_name?fn->source_name:fn->name:NULL,*of=fn && fn->target_ref?fn->target_ref->name:NULL;
+    if (!n || !of || (!strstr(n,"set") && !strstr(n,"replace"))) return false;
+    NAMED(i,bc->l->s->types,of) { Item *it=type_at(bc->l->s,i); if (it && it->target_ref && it->target_ref->name) { of=it->target_ref->name; break; } }
+    for (int k=0;cells[k];k++) if (eq(of,cells[k])) return true;
+    return false;
+}
 /* `v.push(r)` and `store(&mut holder,r)`: whatever can be written to and has room for a reference may now hold r. */
 static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,int owner,int owner_loans) {
     static const char *const stores[]={"push","push_str","write_fmt","insert","set","append","extend","resize",NULL};
@@ -3005,7 +3106,8 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
         bool writable=(t && !strncmp(t,"&mut ",5)) || (param && param->kind==TY_REF && param->is_mut) || (whole && whole->kind==TY_REF && whole->is_mut);
         /* Also a `&mut` inside of it: `Option<&mut H>`, `(&mut H, i64)`, a struct with one. */
         for (int k=given[i].loans;k && !writable;k=bc->nodes[k].next) writable=bc->nodes[k].kind==BORROWED_MUT && !bc->nodes[k].read_only;
-        if (!stored && !writable) continue;
+        bool cell=!stored && !writable && cell_at(bc,given[i].place);
+        if (!stored && !writable && !cell) continue;
         Seen seen={.n=0};
         if (param?!type_refs(bc->l->s,param->kind==TY_REF?param->inner:param,&seen):!has_room(bc,given[i].place)) continue;
         int others=0;
@@ -3013,17 +3115,18 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
         for (int j=0;j<count;j++) if (given[j].loans) {
             if (j==i && (library || is_plain_ref(bc->l,given[i].place,param))) continue;  /* one reference: there is no other part */
             if (keyed && given[j].index==1) continue;  /* an index, or a key, of which a Map and a Json keep their own copy */
-            int kept=keeps && to<known->param_count && given[j].index<known->param_count?keeps[to*known->param_count+given[j].index]:ITSELF;
+            if (cell && library && !known && !given[i].receiver) continue;  /* a method of the library only looks at its arguments */
+            int kept=keeps && !(cell && own_cell(bc,known) && !known->params[given[j].index<known->param_count?given[j].index:0].is_self) && to<known->param_count && given[j].index<known->param_count?keeps[to*known->param_count+given[j].index]:ITSELF;
             if (!kept || (!is_ref(bc->l,given[j].place) && !has_room(bc,given[j].place) && !(bc->l->f->locals[given[j].place].keeps && holds_refs(bc,whole)))) continue;  /* `keeps`: a text that a pattern found behind a `&`, or a window */
             bool lent=given[j].receiver && !is_ref(bc->l,given[j].place);  /* the loans of such a one are of what is inside already */
             others=union_loans(bc,others,(kept&ITSELF && !(library && eq(call->str_val,"append"))) || lent?given[j].loans:read_out(bc,given[j].loans));
         }
         if (!others) continue;
-        if (given[i].written) { deposit(bc,p,given[i].place,others,0); deposit(bc,p,owner,others,0);
+        if (given[i].written || cell) { deposit(bc,p,given[i].place,others,0); deposit(bc,p,owner,others,0);
             if (given[i].receiver && owner>=0) for (int j=owner_loans;j;j=bc->nodes[j].next)
-                if (bc->nodes[j].kind==BORROWED_MUT && !bc->nodes[j].read_only && bc->nodes[j].origin!=owner && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,others,0); }
+                if (written_through(bc,bc->nodes[j]) && bc->nodes[j].origin!=owner && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,others,0); }
         for (int j=given[i].loans;j;j=bc->nodes[j].next)
-            if (bc->nodes[j].kind==BORROWED_MUT && !bc->nodes[j].read_only && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,others,0);
+            if (written_through(bc,bc->nodes[j]) && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,others,0);
     }
 }
 /* Whether a value with these loans is or holds a `&mut`. */
@@ -3093,6 +3196,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         }
         Place value={.status=INIT};
         int part=part_number(bc,in->part);
+        if (in->op==MIR_NOP && eq(in->str_val,"ended")) { if (x>=0) { if (lent_directly(bc,p,x)) borrow_error(bc,x,in->span,4); p[x].loans=0; } continue; }
         if (in->op==MIR_NOP && eq(in->str_val,"declared")) { if (x>=0) { p[x]=(Place){.status=UNINIT}; off(bc->held,x); } continue; }
         if (in->op==MIR_NOP && eq(in->str_val,"stopped")) {
             for (int i=(int)in->int_val;i<bc->n;i++) if ((p[i].status==INIT || p[i].status==MIXED) && f->locals[i].is_linear && !emptied(bc,p,i)) { borrow_error(bc,i,in->span,5); break; }
@@ -3160,8 +3264,10 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                 told|=only_str(known->ret_type) && known->body && !clack_only_views(known->texts);  /* it returns copies */
                 told|=known->ret_type && type_static(bc->l->s,known->ret_type,true);  /* `-> &'static str`: only what `gives` says of the body */
                 for (int k=0;k<known->param_count;k++) told|=gives[k]!=0;
+                bool guard=known->param_count && known->params[0].is_self && known->params[0].self_ref && (known->span.file_id==bc->l->s->library_file || known->span.file_id==bc->l->s->traits_file) && guard_in(bc->l->s,known->ret_type); told|=guard;
                 for (int k=0;k<given_count;k++) {
                     int how=given[k].index<known->param_count?gives[given[k].index]:ITSELF;
+                    if (given[k].receiver && guard) how=ITSELF;
                     if (how || !told) payload=union_loans(bc,payload,lent_again(bc,p,known,given[k].index,how==INSIDE || known->gives_inner?given[k].held:given[k].lends));  /* told of another: not of this one */
                 }
             }

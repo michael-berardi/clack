@@ -1,0 +1,1 @@
+use std::cell::RefCell; struct K<'a> { fs: RefCell<Vec<&'a i32>> } fn keep<'a>(k: &K<'a>, a: &'a i32, b: &i32) { if *b > 0 { k.fs.borrow_mut().push(a); } } fn main() { let a = 1; let k = K { fs: Default::default() }; { let b = 2; keep(&k, &a, &b); } println!("{:?}", k.fs.borrow()); }
