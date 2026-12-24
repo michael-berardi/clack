@@ -669,6 +669,10 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     }
     if (eq(want,"Self") || eq(got,"Self") || (*want=='&' && *got=='&' && eq(deref(want),deref(got)) && strncmp(want,"&mut ",5))) return;
     if ((eq(want,"String") && eq(got,"&str")) || (eq(want,"&str") && (eq(got,"String") || eq(got,"&String") || eq(got,"&mut String")))) return;
+    if (eq(want,"&String") && eq(got,"&str")) {  /* the type inference knows which of the two it is */
+        const TypeExpr *t=e->known; while (t && t->kind==TY_INFER) t=t->inner;
+        if (t && t->kind==TY_REF && !t->is_mut) { t=t->inner; while (t && t->kind==TY_INFER) t=t->inner; if (t && t->kind==TY_NAMED && eq(t->name,"String")) return; }
+    }
     if (!strncmp(want,"&&",2) && !strncmp(got,"&&",2)) {  /* `&&w[0]`, of a list of texts */
         const char *a=want,*b=got; while (*a=='&' && *b=='&' && strncmp(a,"&mut ",5) && strncmp(b,"&mut ",5)) a++,b++;
         if (unknown((char *)b) || ((eq(a,"str") || eq(a,"String")) && (eq(b,"str") || eq(b,"String")))) return;

@@ -4013,7 +4013,7 @@ static Value block(CG *g,Expr *e,Text expected) {
             bool parts=list_of_parts(g,st->let_init) && st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_pat->is_mut && !st->let_mut && !st->let_type && stays_whole(g,st->let_pat->name,e,i);
             if (parts) st->let_init->packed=true;
             if (!t && !g->fn->generic_count && clack_gives_ref(st->let_init)) t="&_";
-            if (st->let_pat && st->let_pat->kind==PAT_IDENT && st->let_pat->text==TEXT_VIEW && as_itself(t) && said_text(st->let_init)) t="String";
+            if (st->let_pat && st->let_pat->kind==PAT_IDENT && (st->let_pat->text==TEXT_VIEW || ((st->let_mut || st->let_pat->is_mut) && !g->fn->generic_count)) && as_itself(t) && said_text(st->let_init)) t="String";  /* a name that is given others later: what those are in may end before it */
             Value rhs=st->let_init?eval(g,st->let_init,t):tmp(g,prefer(t,"i64"),NULL);
             alone=st->let_init && lasts_on(g,st->let_init,rhs,first) && !has_refs(g,behind_type(g,rhs.type),0);
             if (st->let_type && st->let_init && known(t) && !empty(t) && empty(rhs.type)) rhs=tmp(g,t,NULL);  /* `let x: T = panic!(..)` does not get here */
@@ -5416,12 +5416,24 @@ static bool said_text(const Expr *e) {
     if (t) { if (t->kind!=TY_REF || t->is_mut) return false; t=t->inner; while (t && t->kind==TY_INFER) t=t->inner; return t && t->kind==TY_NAMED && (eq(t->name,"String") || eq(t->name,"str")); }
     return e && e->resolved_type && (eq(e->resolved_type,"&String") || eq(e->resolved_type,"&str"));
 }
+/* Whether each branch gives a reference to a place that has a name, or a part of one, and none to a value that ends with the branch. */
+static bool all_places(const Expr *e) {
+    if (!e || eq(e->resolved_type,"!")) return true;
+    switch (e->kind) {
+    case EXPR_IDENT: case EXPR_PATH: case EXPR_FIELD: case EXPR_INDEX: case EXPR_STR: case EXPR_RETURN: case EXPR_BREAK: case EXPR_CONTINUE: return true;
+    case EXPR_UNARY: { const Expr *of=e->rhs?e->rhs:e->lhs; return of && (e->op==TOK_AMP || e->op==TOK_STAR) && all_places(of); }
+    case EXPR_BLOCK: case EXPR_UNSAFE: { const Expr *last=e->tail_expr; if (!last && e->stmt_count) { const Stmt *st=e->stmts[e->stmt_count-1]; last=st && st->kind==STMT_EXPR && !st->has_semi?st->expr:NULL; } return all_places(last); }
+    case EXPR_IF: return all_places(e->then_branch) && all_places(e->else_branch);
+    case EXPR_MATCH: for (int i=0;i<e->arm_count;i++) if (!all_places(e->arms[i].body)) return false; return true;
+    default: return false;
+    }
+}
 /* A part of a text goes from a branch or a loop to a name as what it is, and not as a pointer to it: that would be to what ends with the arm. */
 static bool as_itself(Text want) { return !want || eq(want,"&_") || eq(want,"&String"); }
 static Value expr_as(CG *g,Expr *e,Text want) {
     if (e && e->text==TEXT_SAME) return expr(g,e->callee?e->callee:e->lhs,want);
     if (e && cut_here(e)) { Value v=expr_here(g,e,want); v.views=true; return v; }
-    if (e && e->text==TEXT_VIEW && (e->kind==EXPR_IF || e->kind==EXPR_MATCH || e->kind==EXPR_LOOP || e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && as_itself(want) && said_text(e)) want="String";
+    if (e && (e->text==TEXT_VIEW || (e->text==TEXT_AS_IT_IS && !g->fn->generic_count && !all_places(e))) && (e->kind==EXPR_IF || e->kind==EXPR_MATCH || e->kind==EXPR_LOOP || e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && as_itself(want) && said_text(e)) want="String";
     if (e && e->text) { int as=e->text; e->text=TEXT_AS_IT_IS; Value v=expr_as(g,e,want); e->text=as; return as_part(g,e,v,as,want); }
     if (!e || (!e->awaited && !e->stop_scope)) return expr_here(g,e,want);
     if (e->stop_scope) return scoped(g,e,want);
