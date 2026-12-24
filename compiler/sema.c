@@ -217,7 +217,12 @@ static void function(Sema *s, ModuleAst *m, Item *f, bool external, bool axiom) 
         if (!f->is_axiom) error(s,"CL5003",f->span,"extern \"C\" declaration requires explicit #[axiom]",
                                 "Review the FFI contract before trusting it.");
         Item *other=FIND(extern_fn,f->name);
-        if (other && (other->package==f->package || !same_signature(s,other,f))) duplicate(s,f->span,f->name);  /* packages may each declare it */
+        if (other && other->package!=f->package && f->package && !same_signature(s,other,f)) {  /* packages may each declare it, also in a way of their own */
+            const char *mount=s->packages->v[f->package].mount; size_t size=strlen(f->name)+strlen(mount)+3;
+            if (!f->link_name) f->link_name=f->name;
+            f->name=arena_alloc(s->a,size); snprintf(f->name,size,"%s__%s",f->source_name,mount); f->c_name=f->name;
+        } else if (other && other->package==f->package) duplicate(s,f->span,f->name);
+        else if (other && !same_signature(s,other,f)) duplicate(s,f->span,f->name);
         ADD(p->all_extern_fns,p->extern_fn_count,f);
     } else ADD(p->all_fns,p->fn_count,f);
 }
@@ -307,7 +312,7 @@ static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *
                 if (find(it->methods,j,it->methods[j]->name)) duplicate(s,it->methods[j]->span,it->methods[j]->name);
                 if (it->methods[j]->kind!=ITEM_FN) { it->methods[j]->source_name=it->methods[j]->name; continue; }  /* a type or a constant of the impl: see generic.c */
                 function(s,m,it->methods[j],false,false);
-                it->methods[j]->is_method=true;
+                it->methods[j]->is_method=true; it->methods[j]->is_pub|=it->trait_ref!=NULL;
             }
             break;
         case ITEM_EXTERN_BLOCK:
@@ -315,7 +320,7 @@ static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *
             break;
         case ITEM_TRAIT:
             ADD(p->all_traits,p->trait_count,it);
-            for (int j=0;j<it->method_count;j++) { it->methods[j]->module=s->mod_name; it->methods[j]->package=s->package; }  /* what a default does is looked up here */
+            for (int j=0;j<it->method_count;j++) { it->methods[j]->module=s->mod_name; it->methods[j]->package=s->package; it->methods[j]->is_pub=true; }  /* what a default does is looked up here; who can name the trait can call it */
             break;
         default: break;
         }
@@ -763,6 +768,7 @@ static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
     } else {
         char *of=deref(t); while (of && *of=='&') of=deref(of);
         Item *en=FIND(enum,of);
+        if (!en && p->variant && p->name && !eq(p->variant,p->name)) en=FIND(enum,p->name);  /* `E::V(..)` says it itself */
         EnumVariant *v=lookup_variant(en,variant(p));
         if ((p->kind==PAT_ENUM || p->kind==PAT_STRUCT) && !v) {
             const char *n=eq(variant(p),"Self") && s->self?s->self:variant(p);

@@ -791,6 +791,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
         return;
     }
     for (T *in; want->kind == TY_REF && !want->is_mut && got->kind == TY_REF && (in = resolve(got->inner)) && in->kind == TY_REF && resolve(want->inner) && !is_open(resolve(want->inner)) && resolve(want->inner)->kind != TY_REF; got = in) {
+        if (e->kind == EXPR_UNARY && e->op == TOK_AMP && !e->is_mut_ref) { Expr *of = operand(e); of->known = in; *e = *of; continue; }  /* `&v` of a `v` that is a `&T` */
         Expr *of = moved(g, e); of->known = got; *e = *unary(g, TOK_STAR, false, of); e->known = in;  /* a `&&T` where a `&T` is wanted */
     }
     if (want->kind == TY_REF && got->kind == TY_REF && type_item(g, resolve(got->inner)) && !pointer_to(g, got->inner) && !is_open(resolve(want->inner)) && !try_unify(g, got->inner, want->inner)) {
@@ -3500,7 +3501,7 @@ static void write_order(StrBuf *b, Item *it, bool total) {
 static void write_hash(StrBuf *b, Item *it) {
     write_generics(b, it, "Hashed__std");
     sb_push_str(b, "fn hash_of__(&self) -> u64 { ");
-    if (it->kind == ITEM_STRUCT) { sb_push_str(b, "let mut h: u64 = 1; "); for (int i = 0; i < it->field_count; ++i) sb_printf(b, "h = std__mix(h, self.%s.hash_of__()); ", it->fields[i].name); sb_push_str(b, "h"); }
+    if (it->kind == ITEM_STRUCT) { sb_push_str(b, "let mut h: u64 = 1; "); for (int i = 0; i < it->field_count; ++i) sb_printf(b, "h = h.mixed__(self.%s.hash_of__()); ", it->fields[i].name); sb_push_str(b, "h"); }
     else {
         sb_push_str(b, "match self { ");
         for (int i = 0; i < it->variant_count; ++i) {
@@ -3508,7 +3509,7 @@ static void write_hash(StrBuf *b, Item *it) {
             sb_printf(b, "%s::%s", it->name, v->name);
             for (int k = 0; k < n; ++k) { sb_push_str(b, k ? ", " : v->tuple_count ? "(" : " { "); if (!v->tuple_count) sb_printf(b, "%s: ", v->struct_fields[k].name); sb_printf(b, "p%d", k); }
             sb_printf(b, "%s => { let mut h: u64 = %d; ", !n ? "" : v->tuple_count ? ")" : " }", i + 11);
-            for (int k = 0; k < n; ++k) sb_printf(b, "h = std__mix(h, p%d.hash_of__()); ", k);
+            for (int k = 0; k < n; ++k) sb_printf(b, "h = h.mixed__(p%d.hash_of__()); ", k);
             sb_push_str(b, "h } ");
         }
         sb_push_str(b, "} ");
