@@ -1109,7 +1109,7 @@ static void lends_end(CG *g,Binding *scope,int born,Text t,Span at,bool all) {
     if (!all && g->lends) for (Binding *h=g->vars;h && h!=scope;h=h->next) lends_done(g,h->val.code);
 }
 /* A number that is written out, or what a constant of the program has become. */
-static bool number_text(Text c) { while (*c=='(' || *c=='-') c++; return isdigit((unsigned char)*c) || !strcmp(c,"true") || !strcmp(c,"false") || !strncmp(c,"INT64_MIN",9) || !strncmp(c,"INT64_C(",8) || !strncmp(c,"UINT64_C(",9); }
+static bool number_text(Text c) { while (*c=='(' || *c=='-' || !strncmp(c,"clack_u128)",11) || !strncmp(c,"clack_i128)",11)) c+=*c=='c'?11:1; return isdigit((unsigned char)*c) || !strcmp(c,"true") || !strcmp(c,"false") || !strncmp(c,"INT64_MIN",9) || !strncmp(c,"INT64_C(",8) || !strncmp(c,"UINT64_C(",9); }
 static bool number_type(Text t) { return t && (integer(t) || floating(t)); }
 static bool stays(Value x) { return number_text(x.code) && !strstr(x.code,"cl_t") && (integer(x.type) || floating(x.type) || eq(x.type,"bool")); }
 /* A `&` to one is to a place of its own, which is there as long as the program runs. */

@@ -594,9 +594,9 @@ typedef struct ClackJsonOut {
     size_t len, cap;
     unsigned depth;
     bool pretty;
-    bool wide;      /* a f32 is written as the f64 it is: what `to_value` keeps */
+    bool wide;      /* a f32 is written as the f64 it is: what `to_value` keeps; and what no Value holds is refused */
     bool fresh;     /* nothing yet since the last `[` or `{` */
-    ClackString error;  /* what an `impl Serialize` of the program says went wrong */
+    ClackString error;  /* what went wrong, mostly as an `impl Serialize` of the program says */
 } ClackJsonOut;
 void clack_jw_raw(ClackJsonOut *o, const char *s, size_t n);
 void clack_jw_open(ClackJsonOut *o, char c);
@@ -607,6 +607,8 @@ void clack_jw_str(ClackJsonOut *o, ClackString s);
 void clack_jw_char(ClackJsonOut *o, uint32_t c);
 void clack_jw_i64(ClackJsonOut *o, int64_t v);
 void clack_jw_u64(ClackJsonOut *o, uint64_t v);
+void clack_jw_i128(ClackJsonOut *o, clack_i128 v);
+void clack_jw_u128(ClackJsonOut *o, clack_u128 v);
 void clack_jw_f64(ClackJsonOut *o, double v);
 void clack_jw_f32(ClackJsonOut *o, float v);
 ClackMapEntry **clack_jw_sorted(const ClackMap *m);
@@ -633,6 +635,8 @@ bool clack_jr_unit(ClackJsonIn *in, const char *expected);
 char clack_jr_kind(ClackJsonIn *in);
 bool clack_jr_bool(ClackJsonIn *in, bool *out);
 bool clack_jr_i64(ClackJsonIn *in, int64_t *out, int64_t low, int64_t high, const char *type);
+bool clack_jr_i128(ClackJsonIn *in, clack_i128 *out);
+bool clack_jr_u128(ClackJsonIn *in, clack_u128 *out);
 bool clack_jr_u64(ClackJsonIn *in, uint64_t *out, uint64_t high, const char *type);
 bool clack_jr_f64(ClackJsonIn *in, double *out, const char *type);
 char clack_jr_any_number(ClackJsonIn *in, uint64_t *u, double *f);
