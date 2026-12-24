@@ -57,7 +57,7 @@ typedef struct {
     Table by_method, by_trait;                /* lists of impls */
     Work *first, *last;
     Item *fn; T *self, *of_trait, *ret; Env *env; Wait *waits;
-    T **trail; int trail_count; bool trailing;
+    T **trail; int trail_count; bool trailing; bool falling;  /* nothing more is said of a number: it is what one is without a type */
     T ***late; int late_count;                /* types that others still read as they are written: made plain at the very end */
     struct Named { Pattern *p; T *of; } *patterns; int pattern_count;
     const Item *like; const Sub *by;  /* what the function at hand is a copy of, and for which types */
@@ -542,12 +542,17 @@ static Answer implements(G *g, T *of, T *trait, Sub **sub, Impl **found) {
     }
     bool was = g->trailing; g->trailing = true; Answer a = NO;
     if (sub && several(g, of, trait)) { g->trailing = was; if (!was) g->trail_count = 0; --g->deep; return NOT_KNOWN; }
-    T *tries[2] = {of, NULL};
-    if (of->kind == TY_INFER) { tries[0] = named(g, of->name == INT ? "i64" : "f64", 0, NULL, NULL); tries[1] = of; }
-    for (int k = 0; k < 2 && a == NO && tries[k]; ++k) for (List *l = get(g, &g->by_trait, n); l && a == NO; l = l->next) {
+    T *tries[3] = {of, NULL, NULL};
+    if (of->kind == TY_INFER) { tries[0] = named(g, of->name == INT ? "i64" : "f64", 0, NULL, NULL); tries[1] = named(g, of->name == INT ? "i32" : "f32", 0, NULL, NULL); tries[2] = of; }
+    if (of->kind == TY_INFER && sub && !g->falling) {  /* a number without a type: which one, the rest of the function may still say, unless one impl alone fits */
+        int fit = 0; for (List *l = get(g, &g->by_trait, n); l && fit < 2; l = l->next) { int mark = g->trail_count; if (match(g, l->im, of, trait)) ++fit; undo(g, mark); }
+        if (fit > 1) { g->trailing = was; if (!was) g->trail_count = 0; --g->deep; return NOT_KNOWN; }
+        if (fit) { tries[0] = of; tries[1] = tries[2] = NULL; }
+    }
+    for (int k = 0; k < 3 && a == NO && tries[k]; ++k) for (List *l = get(g, &g->by_trait, n); l && a == NO; l = l->next) {
         int mark = g->trail_count;
         Sub *s = match(g, l->im, tries[k], trait);
-        if (s && sub) { a = YES; *sub = s; if (found) *found = l->im; if (of->kind == TY_INFER && !k) unify(g, of, tries[0]); break; }
+        if (s && sub) { a = YES; *sub = s; if (found) *found = l->im; if (of->kind == TY_INFER && tries[k] != of) unify(g, of, tries[k]); break; }
         if (s) a = YES;
         undo(g, mark);
     }
@@ -596,6 +601,14 @@ static T *project(G *g, T *base, const char *name, T *trait, Span at) {
 }
 /* `of` must implement `trait`, and what that says of associated types holds. False: not known yet. */
 static bool open_part(T *t);
+/* Whether it is or holds a number that has no type yet. */
+static bool open_number(T *t) {
+    t = resolve(t);
+    if (!t || t->kind == TY_INFER) return t && t->name;
+    if (open_number(t->inner)) return true;
+    for (int i = 0; i < t->arg_count; ++i) if (open_number(t->args[i])) return true;
+    return false;
+}
 static void require(G *g, T *of, T *trait, Span at, const char *who);
 static bool oblige(G *g, T *of, T *trait, Span at, const char *who) {
     of = resolve(of);
@@ -626,9 +639,10 @@ static bool oblige(G *g, T *of, T *trait, Span at, const char *who) {
         if (!try_unify(g, have, trait->args[i]->inner)) error(g, at, "CL3003", fmt(g, "type mismatch: expected %s, found %s", shown(g, trait->args[i]), shown(g, have)), who);
     }
     /* What the impl asks for in turn says more: `Result<C, E>: FromIterator<Result<T, E>>` where `C: FromIterator<T>`, of a C that is known. */
-    if (im && s && !im->assumed && open_part(trait)) for (int i = 0; i < im->it->bound_count; ++i) {
+    bool some = im && s && !im->assumed && open_part(trait);
+    if (im && s && !im->assumed && (some || open_part(of))) for (int i = 0; i < im->it->bound_count; ++i) {
         T *b = resolve(inst(g, im->it->bounds[i].of, s)), *want = inst(g, im->it->bounds[i].trait, s);
-        if (!is_open(b) && open_part(want)) require(g, b, want, at, who);
+        if ((some && !is_open(b) && open_part(want)) || open_number(b)) require(g, b, want, at, who);
     }
     return true;
 }
@@ -671,10 +685,10 @@ static bool find_method(G *g, T *on, const char *name, T *trait, Found *f) {
         for (int k = 0; t && !m && k < t->bound_count; ++k) if ((m = member(trait_named(g, t->bounds[k].trait->name), name, ITEM_FN))) { at = t->bounds[k].trait; t = trait_named(g, at->name); }
         if (m) { *f = (Found){m, NULL, t, trait_sub(g, t, on, at), on}; return true; }
     }
-    T *tries[2] = {on, NULL};
-    if (on->kind == TY_INFER) { tries[0] = named(g, on->name == INT ? "i64" : "f64", 0, NULL, NULL); tries[1] = on; }
+    T *tries[3] = {on, NULL, NULL};
+    if (on->kind == TY_INFER) { tries[0] = named(g, on->name == INT ? "i64" : "f64", 0, NULL, NULL); tries[1] = named(g, on->name == INT ? "i32" : "f32", 0, NULL, NULL); tries[2] = on; }
     /* The traits of other packages come last: what a package calls is what it has itself, or the library. */
-    for (int pass = trait ? 1 : 0; pass < (trait ? 2 : 3); ++pass) for (int k = 0; k < 2 && tries[k]; ++k) for (List *l = get(g, &g->by_method, name); l; l = l->next) {
+    for (int pass = trait ? 1 : 0; pass < (trait ? 2 : 3); ++pass) for (int k = 0; k < 3 && tries[k]; ++k) for (List *l = get(g, &g->by_method, name); l; l = l->next) {
         Impl *im = l->im; bool far = !trait && im->trait && im->trait->package && (!g->fn || im->trait->package != g->fn->package);
         if ((im->trait != NULL) != (pass > 0) || (!trait && pass && far != (pass == 2)) || (trait && !eq(last(trait->name), im->trait->name))) continue;
         Item *own = im->assumed ? NULL : member(im->it, name, ITEM_FN);
@@ -685,12 +699,12 @@ static bool find_method(G *g, T *on, const char *name, T *trait, Found *f) {
         if (s && im->trait && im->trait->generic_count && !trait) {  /* which of the impls it is, the types around it say */
             undo(g, mark); T *said = bound_says(g, of, im->trait->name), *any = said ? said : named(g, im->trait->name, 0, NULL, NULL);
             if (!said) for (int q = 0; q < im->trait->generic_count; ++q) { T *o = open(g, NULL); ADD(any->args, any->arg_count, o); }
-            if (several(g, of, any)) { g->trailing = was; if (!was) g->trail_count = 0; if (on->kind == TY_INFER && !k) unify(g, on, of); *f = (Found){member(im->trait, name, ITEM_FN), NULL, im->trait, trait_sub(g, im->trait, on, any), on}; return true; }
+            if (several(g, of, any)) { g->trailing = was; if (!was) g->trail_count = 0; if (on->kind == TY_INFER && of != on) unify(g, on, of); *f = (Found){member(im->trait, name, ITEM_FN), NULL, im->trait, trait_sub(g, im->trait, on, any), on}; return true; }
             s = match(g, im, of, said);
         }
         g->trailing = was; if (!was) g->trail_count = 0;
         if (!s) continue;
-        if (on->kind == TY_INFER && !k && !im->library) unify(g, on, of);
+        if (on->kind == TY_INFER && of != on && !im->library) unify(g, on, of);
         if (!trait && im->trait && eq(im->trait->name, "Borrow__std") && !im->assumed && pointer_to(g, on) && !bound_says(g, of, "Borrow__std")) continue;  /* `cell.borrow()` of an `Rc<RefCell<T>>` */
         s->self = on;
         *f = (Found){own ? own : member(im->trait, name, ITEM_FN), im, im->trait, own ? s : trait_sub(g, im->trait, on, im->assumed ? im->ref : inst(g, im->ref, s)), on};
@@ -1478,9 +1492,11 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
             return t;
         }
         if (IS("flatten")) { T *in = plain(item); Found own;
-            if (in && !element(in) && !is_open(in) && type_item(g, in) && find_method(g, in, "next", named(g, "Iterator", 0, NULL, NULL), &own)) {  /* `read_dir(p).into_iter().flatten()`: `.flat_map(|x| x)` */
+            T *whole = resolve(item); const char *way = whole->kind != TY_REF ? "into_iter" : whole->is_mut ? "iter_mut" : "iter";
+            bool own_type = in && !element(in) && !is_open(in) && type_item(g, in), goes = own_type && find_method(g, in, "next", named(g, "Iterator", 0, NULL, NULL), &own);
+            if (goes || (own_type && !is(in, "Option") && !is(in, "Result") && find_method(g, in, way, NULL, &own))) {  /* `read_dir(p).into_iter().flatten()`: `.flat_map(|x| x)`; of a HashMap: `|x| x.iter()` */
                 Expr *f = node(g, EXPR_CLOSURE, e->span); Param p = {.name = fmt(g, "given%d__", ++g->serial), .span = e->span}; Pattern *is = NEW(Pattern);
-                *is = (Pattern){.kind = PAT_IDENT, .name = p.name, .span = e->span}; p.pat = is; ADD(f->closure_params, f->closure_param_count, p); f->rhs = name_expr(g, p.name, e->span);
+                *is = (Pattern){.kind = PAT_IDENT, .name = p.name, .span = e->span}; p.pat = is; ADD(f->closure_params, f->closure_param_count, p); f->rhs = name_expr(g, p.name, e->span); if (!goes) f->rhs = method_expr(g, f->rhs, way, NULL, e->span);
                 e->method_name = e->str_val = "flat_map"; ADD(e->args, e->arg_count, f); return chain(g, e, on, want);
             } if (is(in, "Map") && in->arg_count > 1) return vec(g, item_of(g, NULL, item));
             return element(in) ? vec(g, element(in)) : (is(in, "Option") || is(in, "Result")) && in->arg_count ? vec(g, in->args[0]) : NULL; }
@@ -3460,6 +3476,7 @@ static void fall_back(G *g) {
         }
         if (some) solve(g);
     }
+    if (g->waits) { g->falling = true; solve(g); g->falling = false; }  /* and a number is what one is without a type */
 }
 
 /* ---- one function at a time ---- */

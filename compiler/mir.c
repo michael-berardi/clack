@@ -1258,7 +1258,7 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
         if (one) it=take(l,it,iter,TO_A_LOOP);
         if (one>0 && it>=0 && linear(l->s,list)) { peeked(l,it); owed=true; }  /* each element is owed by the loop's variable */
         Expr *over=e->for_iter;
-        while (over && over->kind==EXPR_METHOD_CALL && !over->arg_count && (eq(name(over),"iter") || eq(name(over),"iter_mut") || eq(name(over),"into_iter")))
+        while (over && over->kind==EXPR_METHOD_CALL && !over->arg_count && (eq(name(over),"iter") || eq(name(over),"iter_mut") || (eq(name(over),"into_iter") && !over->of_type && !over->each)))  /* a type's own `into_iter` took it */
             over=over->callee?over->callee:over->lhs;
         bool through=false,projected=over && over->kind!=EXPR_IDENT && over->kind!=EXPR_PATH;
         int root=e->kind==EXPR_FOR?place_root(l,over,&through):-1;
