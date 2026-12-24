@@ -451,6 +451,7 @@ struct Expr {
     bool open;             /* a number whose type nothing says yet, not even that it is whole */
     bool each;             /* a method of the library that gives an iterator in Rust: its list can go on as a chain */
     bool of_type;          /* a method that the type itself has, as generic.c found out: `iter()` of it is no list */
+    bool of_lists;         /* the other way round: a method of a list, a map or a text that nothing of the program gives */
     bool any_order;        /* a comparison of things of any type that has an order */
     bool checked;          /* the type checker has just been here: the next look takes what it found */
     MatchArm *as_result;   /* a match on an Option: its two arms if it turns out to be a Result */

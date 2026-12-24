@@ -2575,6 +2575,11 @@ static Value method_call(CG *g,Expr *e,Text want) {
     if (!x.movable && !x.fixed && e->arg_count && !clack_mutates_receiver(n) && args_change(g,e,recv,t)) { x=copy(g,x); s=x.code; }
     if (string(t)) return string_method(g,e,x,n,want);
     if (eq(t,"Json")) return json_method(g,e,x,n,want);
+    /* the list itself, not a copy that ends here */
+    if ((generic(t,"Vec") || generic(t,"Map")) && want && *want=='&' && (eq(n,"iter") || eq(n,"iter_mut") || eq(n,"as_slice"))) {
+        if (on.type && *on.type=='&') return on;
+        if (!x.movable && !x.fixed) return val(fmt(g,"&%s",t),fmt(g,"(&%s)",s));
+    }
     if (generic(t,"Vec") || generic(t,"Map")) return container_method(g,e,x,n);
     if (eq(n,"clone")) return copy_as(g,x,CLONE);
     Value done;

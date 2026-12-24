@@ -1390,7 +1390,11 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if (IS("filter_map") || IS("map_while")) { t = open(g, NULL); with(g, a[0], item, NULL, maybe(g, t)); return vec(g, t); }
         if (IS("find_map")) return with(g, a[0], item, NULL, maybe(g, open(g, NULL)));
         if (IS("flat_map")) { t = with(g, a[0], item, NULL, NULL); T *in = plain(t);
-            if (is(in, "String") && a[0]->kind == EXPR_CLOSURE) { Expr *gives = a[0]->rhs, *all = method_expr(g, moved(g, gives), "chars", NULL, e->span); *gives = *all; return vec(g, simple(g, "char")); }  /* `c.to_uppercase()` */ T *one = item_of(g, NULL, t); return vec(g, one ? one : is(in, "Option") && in->arg_count ? in->args[0] : open(g, NULL)); }
+            if (is(in, "String") && a[0]->kind == EXPR_CLOSURE) { Expr *gives = a[0]->rhs, *all = method_expr(g, moved(g, gives), "chars", NULL, e->span); *gives = *all; return vec(g, simple(g, "char")); }  /* `c.to_uppercase()` */
+            Found own; if (a[0]->kind == EXPR_CLOSURE && in && !element(in) && type_item(g, in) && find_method(g, in, "next", named(g, "Iterator", 0, NULL, NULL), &own)) {  /* `map.values()`: all of them */
+                Expr *gives = a[0]->rhs, *was = moved(g, gives), *all = call_expr(g, name_expr(g, "every__", was->span), was, was->span); *gives = *all; t = infer(g, gives, NULL);
+            }
+            T *one = item_of(g, NULL, t); return vec(g, one ? one : is(in, "Option") && in->arg_count ? in->args[0] : open(g, NULL)); }
         if (IS("find")) { with(g, a[0], seen, NULL, truth); return maybe(g, item); }
         if (IS("position") || IS("rposition")) { with(g, a[0], item, NULL, truth); return maybe(g, size); }
         if (IS("any") || IS("all")) { with(g, a[0], item, NULL, truth); return truth; }
@@ -1549,7 +1553,13 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         if (e->targ_count) here(g, &e->targs[0]);
         T *item = assoc(g, base, "Item", NULL, e->span); if (item) collected(g, e, item, want);
     }
-    if (find_method(g, base, n, NULL, &f)) return use_found(g, e, &f, f.fn->param_count && f.fn->params[0].is_self ? 1 : 0, want, DO_METHOD);
+    if (find_method(g, base, n, NULL, &f)) {
+        /* `self` by value of a trait that both `T` and `&T` have: it is the one of the reference */
+        Found r; T *whole = resolve(on);
+        if (!opened && whole->kind == TY_REF && f.trait && f.im && f.im->of->kind != TY_REF && f.fn->param_count && f.fn->params[0].is_self && !f.fn->params[0].self_ref &&
+            find_method(g, whole, n, named(g, f.trait->name, 0, NULL, NULL), &r) && r.im && r.im->of && r.im->of->kind == TY_REF) f = r;
+        return use_found(g, e, &f, f.fn->param_count && f.fn->params[0].is_self ? 1 : 0, want, DO_METHOD);
+    }
     T *whole = resolve(on);
     if (whole && whole->kind == TY_REF && find_method(g, whole, n, NULL, &f) && f.im && !f.im->library && resolve(f.im->of)->kind == TY_REF) return use_found(g, e, &f, 1, want, DO_METHOD);
     if (!e->arg_count && (eq(n, "to_owned") || eq(n, "into_owned") || eq(n, "into_string") || eq(n, "to_vec"))) {  /* a value of its own; there is no Cow, so what one would give is one already */
@@ -2991,6 +3001,9 @@ static void finish(G *g, Expr *e) {
     }
     if (e->kind == EXPR_INT && !e->num_suffix) { T *t = resolve(e->known); if (t && t->kind == TY_NAMED && integer(t->name)) e->resolved_type = t->name; }  /* it is what it is used as */
     if (e->kind == EXPR_FLOAT && !e->num_suffix && is(resolve(e->known), "f32")) e->num_suffix = "f32";
+    if (e->kind == EXPR_METHOD_CALL && callee(e) && (!s || s->what == DO_NOTHING)) {
+        T *on = plain(callee(e)->known); e->of_lists = on && !is_open(on) && (element(on) || is(on, "Map") || text(on)) && !type_item(g, on);
+    }
     if (!s) return;
     struct Site now = *s; *s = (struct Site){0};
     bool each = (now.what == DO_CALL || now.what == DO_METHOD) && now.fn && gives_each(g, now.fn);

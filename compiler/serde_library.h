@@ -116,6 +116,8 @@ static const char *const clack_serde_traits[] = {
     "        match serde_json::from_str::<K>(&quoted) { Ok(x) => Ok(x), Err(e) => match serde_json::from_str::<K>(k) { Ok(x) => Ok(x), Err(_) => Err(e) } }\n",
     "    }\n",
     "}\n",
+    "impl<T: Serialize> Serialize for Box<T> { fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> { to.put__(&self.v[0]) } }\n",
+    "impl<T: Deserialize> Deserialize for Box<T> { fn deserialize<D: Deserializer>(from: D) -> Result<Box<T>, D::Error> { let x: T = from.read__()?; Ok(Box::new(x)) } }\n",
     0
 };
 /* The types of Rust's library in JSON, for a program that names both. */
