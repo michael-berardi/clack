@@ -61,6 +61,7 @@ fn main() -> io::Result<()> {
     println!("{:?}", all.get("k"));
     let mut line = String::new();
     println!("{}", io::stdin().lock().read_line(&mut line)?);
+    io::stdout().flush()?;
     eprintln!("to stderr");
     std::process::exit(if line.is_empty() { 0 } else { 2 });
 }

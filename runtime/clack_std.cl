@@ -11,6 +11,11 @@ extern "C" {
     #[axiom] fn clack_std_pure_utf8_lossy(s: &str) -> String;
     #[axiom] fn clack_std_pure_path_join(a: &str, b: &str) -> String;
     #[axiom] fn clack_std_pure_path_part(p: &str, which: i64, ok: &mut bool) -> String;
+    #[axiom] fn clack_std_pure_utf8_to(b: &[u8]) -> usize;
+    #[axiom] fn clack_std_pure_utf8_more(b: &[u8], at: usize) -> i64;
+    #[axiom] fn clack_std_pure_path_hash(p: &str) -> u64;
+    #[axiom] fn clack_std_pure_hash(p: &str) -> u64;
+    #[axiom] fn clack_std_pure_hash_num(n: u64) -> u64;
     #[axiom] fn clack_std_pure_path_cmp(a: &str, b: &str) -> i64;
     #[axiom] fn clack_std_pure_path_starts(p: &str, with: &str) -> bool;
     #[axiom] fn clack_std_pure_path_ends(p: &str, with: &str) -> bool;
@@ -1082,9 +1087,9 @@ pub fn env__join_paths<P>(all: P) -> Result<OsStr, JoinPathsError> {
 }
 
 //@mod std::env::consts
-//@const OS
-//@const ARCH
-//@const FAMILY
+pub const consts__OS: &str = clack_std_pure_os(0);
+pub const consts__ARCH: &str = clack_std_pure_os(1);
+pub const consts__FAMILY: &str = clack_std_pure_os(2);
 
 //@mod std::time
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -2011,3 +2016,210 @@ impl Drop for AtomicU8 { fn drop(&mut self) { clack_std_atom_drop(self.a); } }
 impl Default for AtomicU8 { fn default() -> AtomicU8 { AtomicU8::new(0) } }
 impl Debug for AtomicU8 { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.load(AtomicOrdering::SeqCst).to_string()) } }
 
+//@mod std::string
+pub struct FromUtf8Error { bytes: Vec<u8>, at: usize }
+impl FromUtf8Error {
+    pub fn into_bytes(self) -> Vec<u8> { self.bytes }
+    pub fn as_bytes(&self) -> &[u8] { &self.bytes }
+    pub fn utf8_error(&self) -> Utf8Error { Utf8Error { at: self.at, more: clack_std_pure_utf8_more(&self.bytes, self.at) } }
+}
+impl Display for FromUtf8Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.utf8_error().show__()) } }
+impl Debug for FromUtf8Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("FromUtf8Error {{ bytes: {:?}, error: {} }}", self.bytes, self.utf8_error().debug__())) } }
+impl Error for FromUtf8Error {}
+pub fn string__from_utf8(b: Vec<u8>) -> Result<String, FromUtf8Error> { let at = clack_std_pure_utf8_to(&b); if at == b.len() { Ok(clack_std_pure_text(&b)) } else { Err(FromUtf8Error { bytes: b, at: at }) } }
+pub fn string__from_utf8_lossy(b: &[u8]) -> String { clack_std_pure_utf8_lossy(&clack_std_pure_text(b)) }
+
+//@mod std::str
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Utf8Error { at: usize, more: i64 }
+impl Utf8Error {
+    pub fn valid_up_to(&self) -> usize { self.at }
+    pub fn error_len(&self) -> Option<usize> { if self.more == 0 { None } else { Some(self.more as usize) } }
+    fn show__(&self) -> String {
+        if self.more == 0 { format!("incomplete utf-8 byte sequence from index {}", self.at) } else { format!("invalid utf-8 sequence of {} bytes from index {}", self.more, self.at) }
+    }
+    fn debug__(&self) -> String { format!("Utf8Error {{ valid_up_to: {}, error_len: {:?} }}", self.at, self.error_len()) }
+}
+impl Display for Utf8Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.show__()) } }
+impl Debug for Utf8Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
+impl Error for Utf8Error {}
+pub fn str__from_utf8(b: &[u8]) -> Result<String, Utf8Error> { let at = clack_std_pure_utf8_to(b); if at == b.len() { Ok(clack_std_pure_text(b)) } else { Err(Utf8Error { at: at, more: clack_std_pure_utf8_more(b, at) }) } }
+
+//@mod std::mem
+pub fn mem__swap<T>(a: &mut T, b: &mut T) { swap__(a, b); }
+pub fn mem__replace<T>(a: &mut T, b: T) -> T { let mut x = b; swap__(a, &mut x); x }
+pub fn mem__take<T: Default>(a: &mut T) -> T { let mut x: T = Default::default(); swap__(a, &mut x); x }
+pub fn mem__drop<T>(x: T) {}
+
+//@mod std::hash
+// What can be a key. `derive(Hash)` writes this for a type of the program (generic.c).
+trait Hashed {
+    fn hash_of__(&self) -> u64;
+    fn hash(&self, to: &mut DefaultHasher) { to.write_u64(self.hash_of__()); }
+}
+impl<N: Num__> Hashed for N { fn hash_of__(&self) -> u64 { clack_std_pure_hash_num(*self as u64) } }
+impl Hashed for bool { fn hash_of__(&self) -> u64 { if *self { 0x9e3779b97f4a7c15 } else { 1 } } }
+impl Hashed for String { fn hash_of__(&self) -> u64 { clack_std_pure_hash(self) } }
+impl Hashed for Path { fn hash_of__(&self) -> u64 { clack_std_pure_path_hash(self.text__()) } }
+impl Hashed for OsStr { fn hash_of__(&self) -> u64 { clack_std_pure_hash(self.text__()) } }
+impl<T: Hashed> Hashed for Vec<T> { fn hash_of__(&self) -> u64 { let mut h = 3; for x in self { h = std__mix(h, x.hash_of__()); } h } }
+impl<T: Hashed> Hashed for Option<T> { fn hash_of__(&self) -> u64 { match self { Some(x) => std__mix(5, x.hash_of__()), None => 7 } } }
+impl<T: Hashed> Hashed for Box<T> { fn hash_of__(&self) -> u64 { self.v[0].hash_of__() } }
+impl<T: Hashed> Hashed for Arc<T> { fn hash_of__(&self) -> u64 { self.v[0].hash_of__() } }
+impl<A: Hashed, B: Hashed> Hashed for (A, B) { fn hash_of__(&self) -> u64 { std__mix(self.0.hash_of__(), self.1.hash_of__()) } }
+impl<A: Hashed, B: Hashed, C: Hashed> Hashed for (A, B, C) { fn hash_of__(&self) -> u64 { std__mix(std__mix(self.0.hash_of__(), self.1.hash_of__()), self.2.hash_of__()) } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed> Hashed for (A, B, C, D) { fn hash_of__(&self) -> u64 { std__mix(std__mix(self.0.hash_of__(), self.1.hash_of__()), std__mix(self.2.hash_of__(), self.3.hash_of__())) } }
+fn std__mix(a: u64, b: u64) -> u64 { (a ^ (a >> 29)).wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(b) }
+
+pub struct DefaultHasher { h: u64 }
+//@name std::collections::hash_map::DefaultHasher DefaultHasher
+impl DefaultHasher {
+    pub fn new() -> DefaultHasher { DefaultHasher { h: 0 } }
+    pub fn finish(&self) -> u64 { clack_std_pure_hash_num(self.h) }
+    pub fn write_u64(&mut self, x: u64) { self.h = std__mix(self.h, x); }
+    pub fn write(&mut self, b: &[u8]) { self.h = std__mix(self.h, b.hash_of__()); }
+}
+impl Default for DefaultHasher { fn default() -> DefaultHasher { DefaultHasher { h: 0 } } }
+
+//@mod std::collections
+// What a key can be looked up by: itself, or what it refers to.
+trait Keyed__<K> { fn keyed__(&self) {} }
+impl<T> Keyed__<T> for T {}
+impl<T> Keyed__<&T> for T {}
+// Keys and values stand in the order they were put in; what is removed is replaced by the last one. `index` finds the place of a key.
+pub struct HashMap<K, V> { keys: Vec<K>, vals: Vec<V>, sums: Vec<u64>, index: Vec<usize> }
+
+impl<K, V> HashMap<K, V> {
+    pub fn new() -> HashMap<K, V> { HashMap { keys: Vec::new(), vals: Vec::new(), sums: Vec::new(), index: Vec::new() } }
+    pub fn with_capacity(n: usize) -> HashMap<K, V> { HashMap { keys: Vec::with_capacity(n), vals: Vec::with_capacity(n), sums: Vec::with_capacity(n), index: Vec::new() } }
+    pub fn from<I>(it: I) -> HashMap<K, V> { let mut m: HashMap<K, V> = HashMap::new(); for (k, v) in it { m.insert(k, v); } m }
+    pub fn from_iter<I>(it: I) -> HashMap<K, V> { let mut m: HashMap<K, V> = HashMap::new(); for (k, v) in it { m.insert(k, v); } m }
+    pub fn len(&self) -> usize { self.keys.len() }
+    pub fn is_empty(&self) -> bool { self.keys.len() == 0 }
+    pub fn capacity(&self) -> usize { self.keys.capacity() }
+    pub fn reserve(&mut self, n: usize) { self.keys.reserve(n); self.vals.reserve(n); }
+    pub fn shrink_to_fit(&mut self) {}
+    pub fn clear(&mut self) { self.keys.clear(); self.vals.clear(); self.sums.clear(); self.index.clear(); }
+    // Where the key is, or where in `index` it would go: `.0` is its place + 1, or 0.
+    fn find__<Q: Keyed__<K>>(&self, k: &Q, sum: u64) -> (usize, usize) {
+        let mask = self.index.len() - 1;
+        let mut at = sum as usize & mask;
+        loop {
+            let i = self.index[at];
+            if i == 0 { return (0, at); }
+            if self.sums[i - 1] == sum && self.keys[i - 1] == *k { return (i, at); }
+            at = (at + 1) & mask;
+        }
+    }
+    fn place__<Q: Keyed__<K>>(&self, k: &Q) -> usize { if self.index.len() == 0 { return 0; } let (i, _) = self.find__(k, k.hash_of__()); i }
+    fn grow__(&mut self) {
+        let mut n = if self.index.len() == 0 { 8 } else { self.index.len() };
+        while (self.keys.len() + 1) * 4 > n * 3 { n *= 2; }
+        if n == self.index.len() { return; }
+        let mut index: Vec<usize> = Vec::with_capacity(n);
+        for _ in 0..n { index.push(0); }
+        for i in 0..self.sums.len() {
+            let mut at = self.sums[i] as usize & (n - 1);
+            while index[at] != 0 { at = (at + 1) & (n - 1); }
+            index[at] = i + 1;
+        }
+        self.index = index;
+    }
+    fn add__(&mut self, k: K, v: V, sum: u64) -> usize {
+        self.grow__();
+        let mask = self.index.len() - 1;
+        let mut at = sum as usize & mask;
+        while self.index[at] != 0 { at = (at + 1) & mask; }
+        self.keys.push(k); self.vals.push(v); self.sums.push(sum);
+        self.index[at] = self.keys.len();
+        self.keys.len() - 1
+    }
+    pub fn insert(&mut self, k: K, v: V) -> Option<V> {
+        let sum = k.hash_of__();
+        let i = if self.index.len() == 0 { 0 } else { let (i, _) = self.find__(&k, sum); i };
+        if i > 0 { return Some(mem__replace(&mut self.vals[i - 1], v)); }
+        self.add__(k, v, sum);
+        None
+    }
+    fn cut__(&mut self, i: usize) -> (K, V) {
+        let mask = self.index.len() - 1;
+        let mut hole = self.sums[i] as usize & mask;
+        while self.index[hole] != i + 1 { hole = (hole + 1) & mask; }
+        let mut at = (hole + 1) & mask;
+        while self.index[at] != 0 {  // what follows moves up, so that no gap is left before it
+            let home = self.sums[self.index[at] - 1] as usize & mask;
+            if (at.wrapping_sub(home) & mask) >= (at.wrapping_sub(hole) & mask) { self.index[hole] = self.index[at]; hole = at; }
+            at = (at + 1) & mask;
+        }
+        self.index[hole] = 0;
+        let last = self.keys.len() - 1;
+        if i != last {
+            let mut at = self.sums[last] as usize & mask;
+            while self.index[at] != last + 1 { at = (at + 1) & mask; }
+            self.index[at] = i + 1;
+        }
+        self.sums.swap_remove(i);
+        (self.keys.swap_remove(i), self.vals.swap_remove(i))
+    }
+    pub fn get<Q: Keyed__<K>>(&self, k: &Q) -> Option<&V> { let i = self.place__(k); if i > 0 { Some(&self.vals[i - 1]) } else { None } }
+    pub fn get_mut<Q: Keyed__<K>>(&mut self, k: &Q) -> Option<&mut V> { let i = self.place__(k); if i > 0 { Some(&mut self.vals[i - 1]) } else { None } }
+    pub fn get_key_value<Q: Keyed__<K>>(&self, k: &Q) -> Option<(&K, &V)> { let i = self.place__(k); if i > 0 { Some((&self.keys[i - 1], &self.vals[i - 1])) } else { None } }
+    pub fn index<Q: Keyed__<K>>(&self, k: &Q) -> &V { let i = self.place__(k); if i == 0 { panic!("there is no such key in the map"); } &self.vals[i - 1] }
+    pub fn contains_key<Q: Keyed__<K>>(&self, k: &Q) -> bool { self.place__(k) > 0 }
+    pub fn remove<Q: Keyed__<K>>(&mut self, k: &Q) -> Option<V> { let i = self.place__(k); if i > 0 { let (_, v) = self.cut__(i - 1); Some(v) } else { None } }
+    pub fn remove_entry<Q: Keyed__<K>>(&mut self, k: &Q) -> Option<(K, V)> { let i = self.place__(k); if i > 0 { Some(self.cut__(i - 1)) } else { None } }
+    pub fn entry(&mut self, k: K) -> Entry<K, V> { let i = self.place__(&k); Entry { m: self, k: k, i: i } }
+    pub fn iter(&self) -> Pairs<K, V> { Pairs { keys: &self.keys, vals: &self.vals, i: 0 } }
+    pub fn iter_mut(&mut self) -> PairsMut<K, V> { PairsMut { keys: &self.keys, vals: &mut self.vals, i: 0 } }
+    pub fn keys(&self) -> Each<K> { Each { v: &self.keys, i: 0 } }
+    pub fn values(&self) -> Each<V> { Each { v: &self.vals, i: 0 } }
+    pub fn values_mut(&mut self) -> &mut Vec<V> { &mut self.vals }
+    pub fn into_iter(self) -> Owned<K, V> { let HashMap { keys, vals, sums, index } = self; let mut k = keys; let mut v = vals; k.reverse(); v.reverse(); Owned { keys: k, vals: v } }
+    pub fn into_keys(self) -> Vec<K> { let HashMap { keys, .. } = self; keys }
+    pub fn into_values(self) -> Vec<V> { let HashMap { vals, .. } = self; vals }
+    pub fn drain(&mut self) -> Owned<K, V> {
+        self.sums.clear(); self.index.clear();
+        let mut keys = mem__replace(&mut self.keys, Vec::new()); let mut vals = mem__replace(&mut self.vals, Vec::new());
+        keys.reverse(); vals.reverse();
+        Owned { keys: keys, vals: vals }
+    }
+    pub fn retain<F: Fn(&K, &mut V) -> bool>(&mut self, f: F) {
+        let mut i = 0;
+        while i < self.keys.len() { if f(&self.keys[i], &mut self.vals[i]) { i += 1; } else { self.cut__(i); } }
+    }
+    pub fn extend<I>(&mut self, it: I) { for (k, v) in it { self.insert(k, v); } }
+}
+impl<K, V> Default for HashMap<K, V> { fn default() -> HashMap<K, V> { HashMap::new() } }
+impl<K: Clone, V: Clone> Clone for HashMap<K, V> { fn clone(&self) -> HashMap<K, V> { HashMap { keys: self.keys.clone(), vals: self.vals.clone(), sums: self.sums.clone(), index: self.index.clone() } } }
+impl<K, V: PartialEq> PartialEq for HashMap<K, V> {
+    fn eq(&self, other: &HashMap<K, V>) -> bool {
+        if self.len() != other.len() { return false; }
+        for i in 0..self.keys.len() { let k = other.place__(&self.keys[i]); if k == 0 || self.vals[i] != other.vals[k - 1] { return false; } }
+        true
+    }
+}
+impl<K: Debug, V: Debug> Debug for HashMap<K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> {
+        let mut s = "{".to_string();
+        for i in 0..self.keys.len() { if i > 0 { s.push_str(", "); } s.push_str(&format!("{:?}: {:?}", self.keys[i], self.vals[i])); }
+        s.push_str("}"); f.write_str(&s)
+    }
+}
+
+pub struct Entry<K, V> { m: &mut HashMap<K, V>, k: K, i: usize }
+impl<K, V> Entry<K, V> {
+    pub fn key(&self) -> &K { &self.k }
+    pub fn or_insert(self, v: V) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add__(k, v, sum) }; &mut m.vals[at] }
+    pub fn or_insert_with<F: Fn() -> V>(self, f: F) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add__(k, f(), sum) }; &mut m.vals[at] }
+    pub fn or_default(self) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add__(k, Default::default(), sum) }; &mut m.vals[at] }
+    pub fn and_modify<F: Fn(&mut V)>(self, f: F) -> Entry<K, V> { if self.i > 0 { f(&mut self.m.vals[self.i - 1]); } self }
+}
+
+pub struct Pairs<K, V> { keys: &Vec<K>, vals: &Vec<V>, i: usize }
+impl<K, V> Iterator for Pairs<K, V> { type Item = (&K, &V); fn next(&mut self) -> Option<(&K, &V)> { if self.i >= self.keys.len() { return None; } self.i += 1; Some((&self.keys[self.i - 1], &self.vals[self.i - 1])) } }
+pub struct PairsMut<K, V> { keys: &Vec<K>, vals: &mut Vec<V>, i: usize }
+impl<K, V> Iterator for PairsMut<K, V> { type Item = (&K, &mut V); fn next(&mut self) -> Option<(&K, &mut V)> { if self.i >= self.keys.len() { return None; } self.i += 1; Some((&self.keys[self.i - 1], &mut self.vals[self.i - 1])) } }
+pub struct Each<T> { v: &Vec<T>, i: usize }
+impl<T> Iterator for Each<T> { type Item = &T; fn next(&mut self) -> Option<&T> { if self.i >= self.v.len() { return None; } self.i += 1; Some(&self.v[self.i - 1]) } }
+pub struct Owned<K, V> { keys: Vec<K>, vals: Vec<V> }
+impl<K, V> Iterator for Owned<K, V> { type Item = (K, V); fn next(&mut self) -> Option<(K, V)> { match self.keys.pop() { Some(k) => match self.vals.pop() { Some(v) => Some((k, v)), None => None }, None => None } } }

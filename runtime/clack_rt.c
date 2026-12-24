@@ -1341,6 +1341,8 @@ static uint64_t siphash13(const uint8_t *in, size_t len) {
 
 static inline uint64_t map_hash(ClackString key) { return siphash13((const uint8_t *)key.data, key.len); }
 
+uint64_t clack_hash_bytes(const void *p, size_t n) { return siphash13(p, n); }
+
 static void map_index_add(ClackMap *m, uint64_t hash, size_t entry) {
     size_t mask = m->index_cap - 1, pos = (size_t)hash & mask;
     while (m->index[pos]) pos = (pos + 1) & mask;

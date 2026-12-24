@@ -607,7 +607,13 @@ static Text local_at(CG *g,Value x);
 static Value macro_call(CG *g,Expr *e,Text expected);
 static void do_return(CG *g,Value x);
 static Expr *operand(Expr *e) { return e->lhs?e->lhs:(e->rhs?e->rhs:e->callee); }
-static Text hint(CG *g,Expr *e) { return e && known(e->resolved_type)?whole(g,canon(g,e->resolved_type)):NULL; }
+/* The type checker calls every tuple the same; in a list of them what they hold is still to be found. */
+static Text no_tuple(CG *g,Text t) {
+    Text at=t?strstr(t,"tuple"):NULL;
+    if (!at || at==t || !strchr("<, [&",at[-1]) || !(at[5]=='>' || at[5]==',' || at[5]==']' || at[5]==';' || !at[5])) return t;
+    return no_tuple(g,fmt(g,"%.*s_%s",(int)(at-t),t,at+5));
+}
+static Text hint(CG *g,Expr *e) { return e && known(e->resolved_type) && !eq(e->resolved_type+strspn(e->resolved_type,"&"),"tuple")?whole(g,no_tuple(g,canon(g,e->resolved_type))):NULL; }
 static Text made(CG *g,Expr *e) { return opened(g,hint(g,e),e,true); }  /* what e makes: the type checker leaves inner parts open too */
 static Text prefer(Text t,Text fallback) { return known(t) && !empty(t)?t:fallback; }
 /* Generate type-specific glue only for types that own runtime storage.
@@ -1525,7 +1531,7 @@ static bool reads_param(Item *fn,const MirFunc *f,int i) {
     return true;
 }
 static bool only_reads(CG *g,Item *fn,int i) {
-    if (!g->mir || !fn->body || fn->is_extern_c || fn->is_no_mangle || fn->generic_count || fn->ensures_count || i>=fn->param_count || i>31) return false;
+    if (!g->mir || !fn->body || fn->swaps || fn->is_extern_c || fn->is_no_mangle || fn->generic_count || fn->ensures_count || i>=fn->param_count || i>31) return false;
     if (g->own_glue && fn->params[i].type && fn->params[i].type->kind!=TY_REF && one_only(g,type(g,fn->params[i].type))) return false;  /* its `drop` runs in there */
     struct MirOf *m=mir_entry(g,fn); uint32_t bit=(uint32_t)1<<i;
     if (!(m->asked&bit)) { m->asked|=bit; if (reads_param(fn,m->f,i)) m->reads|=bit; }
@@ -3100,12 +3106,19 @@ static bool names_part(Pattern *p) {
     return false;
 }
 static bool takes_part(Expr *e) { for (int i=0;i<e->arm_count;i++) if (names_part(e->arms[i].pat)) return true; return false; }
+/* `match s.parse_i64() { Ok(n) => .., Err(_) => .. }`: the arms say which of its two answers is meant. */
+static Text parsed(Expr *e,Expr *cond) {
+    bool whole_=cond && cond->kind==EXPR_METHOD_CALL && eq(cond->method_name,"parse_i64");
+    if (!whole_ && !(cond && cond->kind==EXPR_METHOD_CALL && eq(cond->method_name,"parse_f64"))) return NULL;
+    for (int i=0;i<e->arm_count;i++) if (e->arms[i].pat && (eq(e->arms[i].pat->name,"Ok") || eq(e->arms[i].pat->name,"Err"))) return whole_?"Result<i64,String>":"Result<f64,String>";
+    return NULL;
+}
 static Value branch(CG *g,Expr *e,Text want) {
     bool match=e->kind==EXPR_MATCH;
     if (!match && !e->else_branch) want="()";
     Value out=unit(),matched=unit();
     Expr *cond=e->cond?e->cond:operand(e);
-    Value x=match?eval(g,cond,NULL):reading(g,cond,"bool",true);
+    Value x=match?eval(g,cond,parsed(e,cond)):reading(g,cond,"bool",true);
     bool lent=false,was=g->lent,stands=false,guards=false;
     if (match && eq(x.type,"i64") && cond->kind==EXPR_METHOD_CALL && (eq(cond->method_name,"find") || eq(cond->method_name,"rfind")) && !own_method(g,cond->method_name,true)) {
         Text at=x.code; x=tmp(g,"Option<i64>",fmt(g,"{ .is_some = %s >= 0, .val = %s }",at,at));  /* where it is, or nowhere */
@@ -3777,6 +3790,10 @@ static void emit_once(CG *g,Item *fn,Text owner) {
         }
         g->old=g->vars; g->vars=g->params;
     }
+    if (fn->swaps && fn->param_count==2) {
+        Text a=param_type(g,&fn->params[0],owner)+1; Value x=lookup(g->vars,fn->params[0].name),y=lookup(g->vars,fn->params[1].name);
+        if (!empty(a)) line(g,"%s cl_kept = *%s; *%s = *%s; *%s = cl_kept;",storage(g,a),x.code,x.code,y.code,y.code);
+    }
     g->return_mark=g->drops;
     Value tail=block(g,fn->body,g->ret);
     if (!g->dead) tail=given_up(g,tail);
@@ -4109,7 +4126,7 @@ static void generate(CG *g,StrBuf *out,bool header) {
     if (header) sb_push_str(out,"#ifndef CLACK_GENERATED_H\n#define CLACK_GENERATED_H\n#include <stddef.h>\n#include <stdint.h>\n#include <stdbool.h>\n");
     if (!header) sb_push_str(out,"#ifdef __GNUC__\n#pragma GCC diagnostic ignored \"-Wunused-variable\"\n#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n"
         "#pragma GCC diagnostic ignored \"-Wunused-function\"\n#pragma GCC diagnostic ignored \"-Wunused-but-set-variable\"\n#pragma GCC diagnostic ignored \"-Wunused-label\"\n"
-        "#pragma GCC diagnostic ignored \"-Wunused-value\"\n#endif\n");
+        "#pragma GCC diagnostic ignored \"-Wunused-value\"\n#endif\n#ifdef __clang__\n#pragma clang diagnostic ignored \"-Wparentheses-equality\"\n#endif\n");
     if (g->needs_rt) sb_push_str(out,"#include \"clack_rt.h\"\n");
     if (header) sb_push_str(out,"#ifdef __cplusplus\nextern \"C\" {\n#endif\n");
     StrBuf *sections[]={&g->forwards,&g->types,&g->protos,&g->helpers,&g->body};

@@ -443,6 +443,7 @@ static inline void clack_vec_clear(ClackVec *v) { v->len = 0; }
 void clack_vec_sort_wide(CLACK_LENT ClackVec *v, bool with_sign);
 #endif
 void clack_vec_sort_num(CLACK_LENT ClackVec *v, int kind);  /* 0 unsigned, 1 signed, 2 floating */
+uint64_t clack_hash_bytes(const void *p, size_t n);  /* the same within one run of the program only */
 void clack_vec_sort_str(CLACK_LENT ClackVec *v);
 void clack_vec_reverse(CLACK_LENT ClackVec *v);
 void clack_vec_append(CLACK_LENT ClackVec *v, CLACK_LENT ClackVec *from);

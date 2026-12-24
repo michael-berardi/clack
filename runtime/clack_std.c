@@ -47,6 +47,13 @@ static size_t valid_to(const uint8_t *s, size_t n) {
     }
     return n;
 }
+size_t clack_std_pure_utf8_to(ClackVec b) { return valid_to((const uint8_t *)b.data, b.len); }
+/* How many bytes at `at` are not text; 0 where the list ends within a character. */
+int64_t clack_std_pure_utf8_more(ClackVec b, size_t at) {
+    const uint8_t *s = (const uint8_t *)b.data; size_t bad = 0;
+    if (at >= b.len || one_char(s + at, b.len - at, &bad)) return 0;
+    return s[at] >= 0xC2 && s[at] <= 0xF4 && at + bad == b.len ? 0 : (int64_t)bad;
+}
 bool clack_std_pure_utf8(ClackString s) { return valid_to((const uint8_t *)s.data, s.len) == s.len; }
 ClackString clack_std_pure_utf8_lossy(ClackString s) {
     if (clack_std_pure_utf8(s)) return text(s.data, s.len);
@@ -142,6 +149,13 @@ int64_t clack_std_pure_path_cmp(ClackString a, ClackString b) {
         if (c || x.len != y.len) return c ? (c < 0 ? -1 : 1) : x.len < y.len ? -1 : 1;
     }
 }
+uint64_t clack_std_pure_path_hash(ClackString a) {
+    uint64_t h = 0; size_t i = 0; Part x;
+    while (next_part(a, &i, &x)) h = (h ^ clack_hash_bytes(x.at, x.len)) * UINT64_C(0x9e3779b97f4a7c15) + 1;
+    return h;
+}
+uint64_t clack_std_pure_hash(ClackString s) { return clack_hash_bytes(s.data, s.len); }
+uint64_t clack_std_pure_hash_num(uint64_t n) { return clack_hash_bytes(&n, sizeof n); }
 static size_t starts(ClackString p, ClackString with, bool *yes) {  /* where the rest begins */
     size_t i = 0, j = 0; Part x, y;
     for (;;) {

@@ -78,15 +78,26 @@ static char *std_whole(Sema *s,int file,const char *path) {
 }
 static void std_speaks(Sema *s,int file) { if (file>=0 && file<s->std_files) s->std_file[file]=true; s->std_used=true; }
 static bool std_type(const StdName *e) { return e && e->kind!='f' && e->kind!='c' && e->kind!='T'; }
+/* `String::from_utf8`: what a type of the language has in Rust and Clack's own does not. Here these are functions of a module. */
+static char *std_own(const char *path) {
+    static const char *const own[][2]={{"String::from_utf8","std::string::from_utf8"},{"String::from_utf8_lossy","std::string::from_utf8_lossy"},
+        {"String::from_utf16","std::string::from_utf16"},{"String::from_utf16_lossy","std::string::from_utf16_lossy"},{"str::from_utf8","std::str::from_utf8"}};
+    for (size_t i=0;i<sizeof(own)/sizeof(*own);i++) if (eq(path,own[i][0])) return (char *)own[i][1];
+    return NULL;
+}
 /* Gives everything in the program that is written as a name of the library that name's own. */
 static void std_names(Sema *s) {
     SemaProgram *p=s->p; bool any=false; const char *rest;
     for (int i=0;i<p->use_count && !any;i++) any=std_root(p->all_uses[i]->use_path);
-    for (int i=0;i<p->module_count && !any;i++) {
+    for (int i=0;i<p->module_count;i++) {
         ModuleAst *m=p->modules[i];
         for (int j=0;j<m->type_count && !any;j++) any=m->types[j]->name && std_root(m->types[j]->name);
         for (int j=0;j<m->trait_ref_count && !any;j++) any=m->trait_refs[j]->name && std_root(m->trait_refs[j]->name);
-        for (int j=0;j<m->path_count && !any;j++) any=m->paths[j]->path_len && std_root(m->paths[j]->str_val);
+        for (int j=0;j<m->path_count;j++) {
+            Expr *x=m->paths[j]; char *own=x->path_len==2?std_own(x->str_val):NULL;
+            if (own) rewrite_library(s,x,own);
+            any|=x->path_len && std_root(x->str_val);
+        }
     }
     if (!any) return;
     std_index(s);

@@ -1534,7 +1534,10 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
             typed(l,dst,container_of(l,"Vec",first,NULL));
         }
     }
-    if ((eq(n,"panic")||eq(n,"todo")||eq(n,"unimplemented")||eq(n,"unreachable")) && !method && !known && !made_by && !ffi) {  /* not one of the program */
+    const char *whole_name=!method && target?target->str_val:NULL;
+    bool leaves=(known && known->ret_type && known->ret_type->kind==TY_NAMED && eq(known->ret_type->name,"!")) ||
+        (!known && !made_by && !ffi && whole_name && (eq(whole_name,"process::exit") || eq(whole_name,"std::process::exit")));
+    if (leaves || ((eq(n,"panic")||eq(n,"todo")||eq(n,"unimplemented")||eq(n,"unreachable")) && !method && !known && !made_by && !ffi)) {  /* not one of the program */
         cleanup(l,NULL,-1,e); l->f->blocks[l->b].term=TERM_PANIC;
     }
     return dst;

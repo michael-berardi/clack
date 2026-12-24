@@ -1340,7 +1340,7 @@ static char *call(Sema *s,Expr *e) {
     }
     if (!f) f=ext;
     if (f && f->is_method && method && !vague) for_all_to_use(s,f,s->fn?s->fn->module:s->mod_name,e);
-    bool library=s->fn && s->fn->span.file_id==s->library_file;
+    bool library=e->span.file_id==s->library_file || (s->fn && s->fn->span.file_id==s->library_file);
     if (f && f->is_extern_c) f->is_called=true;
     if (f && f->is_extern_c && library) ;  /* the library's own C part */
     else if (f && f->is_extern_c && s->forbids[s->fn?s->fn->package:0])
@@ -1395,6 +1395,7 @@ static char *call(Sema *s,Expr *e) {
     if (eq(name,"format")||eq(name,"to_string")) return "String";
     if (eq(name,"vec")) return "Vec";
     if (eq(name,"panic") || eq(name,"todo") || eq(name,"unreachable") || eq(name,"unimplemented")) return "!";
+    if (!method && target && (eq(target->str_val,"process::exit") || eq(target->str_val,"std::process::exit"))) return "!";
     if (eq(name,"old") && e->arg_count && (!target || target->path_len<2)) {  /* E::old(..) is a variant of yours */
         if (!method && e->arg_count>1) error(s,"CL3006",e->span,"wrong number of arguments",name);  /* it takes one value */
         return e->args[0]->resolved_type;
@@ -1499,7 +1500,7 @@ static char *infer(Sema *s,Expr *e) {
         if (e->op>=TOK_LT && e->op<=TOK_GE && !unknown(a)) {
             char *da=deref(a);
             if (!integer(da) && !eq(da,"f32") && !eq(da,"f64") && !eq(da,"char") &&
-                !eq(da,"bool") && !eq(da,"String") && !eq(da,"&str"))
+                !eq(da,"bool") && !eq(da,"String") && !eq(da,"&str") && !eq(da,"str"))
                 error(s,"CL3003",e->span,"ordering comparison not supported for this type",da);
         }
         if (e->op>=TOK_EQEQ && e->op<=TOK_GE) return "bool";
@@ -1991,6 +1992,7 @@ static void traits_of_language(Sema *s) {
     collect(s,m,m->items,m->item_count,".",0);
     for (int i=0;i<m->item_count;i++) {
         Item *it=m->items[i]; const char *cut=strstr(it->name?it->name:"","__std");
+        if (it->kind==ITEM_FN) it->swaps=attr(it,"swaps");
         if ((it->kind!=ITEM_STRUCT && it->kind!=ITEM_ENUM) || !cut || it->span.start<std) continue;
         it->source_name=arena_strndup(s->a,it->name,(size_t)(cut-it->name)); it->is_text=attr(it,"text"); it->is_pointer=attr(it,"pointer");
     }

@@ -564,6 +564,7 @@ struct Item {
     int bound_count;
     TypeExpr *trait_ref, *target_ref;  /* impl: both as they are written */
     bool wanted;            /* a type of the library that this program uses */
+    bool swaps;             /* a function of the library that exchanges what its two `&mut` point to */
     bool is_text;           /* a type of the library that is a text to the later stages: Path, OsStr */
     bool is_pointer;        /* one that stands for what is in it, as Box does: Arc, MutexGuard */
     bool is_called;         /* a C function of the library: only what is called is declared */
