@@ -1405,7 +1405,7 @@ static T *pair_or_one(G *g, T *a, T *b) { if (a && b) return pair(g, a, b); T *t
 static bool is_callable(G *g, T *t) { T *a, *r; return signature(g, plain(t), &a, &r); }
 /* `splitn(2, |c| ..)` of a text; the name of a constant is none. */
 static bool takes_last(G *g, Expr *e) {
-    if (!e->arg_count) return false;
+    if (!e->arg_count || eq(name_of(e), "retain")) return false;  /* `retain` of a text is a method like others (clack_methods.cl) */
     Expr *f = e->args[e->arg_count - 1]; while (f->kind == EXPR_UNARY && f->op == TOK_AMP) f = operand(f);
     if (f->kind == EXPR_CLOSURE) return true;
     if ((f->kind != EXPR_PATH && f->kind != EXPR_IDENT) || (f->kind == EXPR_IDENT && f->path_len < 2 && local(g, name_of(f)) && resolve(local(g, name_of(f)))->kind != TY_FN && !is_callable(g, local(g, name_of(f))))) return false;
