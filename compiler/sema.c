@@ -1934,7 +1934,7 @@ static char *call(Sema *s,Expr *e) {
         char *in=recv; while (in && *in=='&') in=deref(in);
         bool open_=unknown(in); for (int i=0;open_ && i<s->p->fn_count;i++) open_=!(s->p->all_fns[i]->is_method && eq(s->p->all_fns[i]->source_name?s->p->all_fns[i]->source_name:s->p->all_fns[i]->name,name));
         const TypeExpr *is=target?target->known:NULL; while (is && (is->kind==TY_INFER || is->kind==TY_REF)) is=is->inner;  /* what generic.c found, where this stage does not know it */
-        if (open_ || (in && (*in=='[' || eq(in,"Vec"))) || (is && (is->kind==TY_SLICE || is->kind==TY_ARRAY || (is->kind==TY_NAMED && eq(is->name,"Vec"))))) {
+        if (open_ || e->of_lists || (in && (*in=='[' || eq(in,"Vec"))) || (is && (is->kind==TY_SLICE || is->kind==TY_ARRAY || (is->kind==TY_NAMED && eq(is->name,"Vec"))))) {
             Expr **of=e->arg_count?&e->args[0]:&target,*from=*of; bool lent=!e->arg_count && recv && *recv=='&';
             if (e->arg_count) { if (from->kind==EXPR_UNARY && from->op==TOK_AMP) from=operand(from); else { char *t=visit(s,from); lent=t && *t=='&'; } }
             if (lent) { Expr *star=arena_alloc(s->a,sizeof(*star)); *star=(Expr){.kind=EXPR_UNARY,.op=TOK_STAR,.span=from->span,.rhs=from}; from=star; }
