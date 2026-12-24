@@ -916,7 +916,8 @@ static Expr *lent_list(X *x,Expr *e) {
 /* `cell.borrow().iter()`: the list stays where it is, and is seen through what `borrow()` gave. */
 static Expr *seen_there(X *x,Expr *of) {
     if (of->kind==EXPR_METHOD_CALL && !of->arg_count && eq(of->method_name,"deref")) of=un(x,TOK_STAR,of,false);
-    return of->kind==EXPR_INDEX || (of->kind==EXPR_UNARY && of->op==TOK_STAR)?un(x,TOK_AMP,of,false):of;
+    const Expr *in=of; while (in && in->kind==EXPR_FIELD) in=in->lhs?in->lhs:in->callee;  /* `m[&k].list.iter()`: a part of what is there. Of a value made here the part is taken */
+    return in && (in->kind==EXPR_INDEX || (in->kind==EXPR_UNARY && in->op==TOK_STAR))?un(x,TOK_AMP,of,false):of;
 }
 static bool is_place(Expr *e) {
     while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || (e->kind==EXPR_UNARY && e->op==TOK_STAR))) e=e->kind==EXPR_UNARY?e->rhs?e->rhs:e->lhs:e->lhs?e->lhs:e->callee;
@@ -1871,9 +1872,17 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
     x->first.ahead->tail_expr=body; if (!x->failed) become(e,x->first.ahead);
     return true;
 }
+/* `f(std::iter::once(x))`: where nothing goes through it here, it is the list of what it gives. */
+static bool expand_maker(const ClosureEnv *v,Expr *e) {
+    const char *n=maker(e); Expr *f=receiver(e);
+    if (!n || !(eq(n,"once") || eq(n,"empty") || eq(n,"repeat_n")) || (f->path_len<3 && v->is_fn(v->sema,f))) return false;
+    Expr *list=mk(start(v,e),EXPR_MACRO_CALL); list->method_name=list->str_val="vec"; list->args=e->args; list->arg_count=e->arg_count; list->known=e->known; list->full=e->full;
+    if (eq(n,"repeat_n")) list->op=TOK_SEMI;
+    *e=*list; return true;
+}
 bool clack_expand(const ClosureEnv *v,Expr *e) {
     int before=v->d->error_count;
-    bool done=e->kind==EXPR_FOR?e->for_iter && expand_chain(v,e):e->kind==EXPR_CALL?expand_call(v,e) || expand_taker(v,e):e->kind==EXPR_METHOD_CALL && e->method_name && receiver(e) &&
+    bool done=e->kind==EXPR_FOR?e->for_iter && expand_chain(v,e):e->kind==EXPR_CALL?expand_maker(v,e) || expand_call(v,e) || expand_taker(v,e):e->kind==EXPR_METHOD_CALL && e->method_name && receiver(e) &&
         (expand_taker(v,e) || expand_step(v,e) || expand_chain(v,e) || expand_ready(v,e) || expand_option(v,e) || expand_list(v,e) || expand_entry(v,e) || expand_other(v,e));
     if (done && v->d->error_count>before) { Span at=e->span; memset(e,0,sizeof(*e)); e->kind=EXPR_TUPLE; e->span=at; }
     return done;

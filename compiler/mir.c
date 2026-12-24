@@ -1422,6 +1422,11 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
                 if (to>=0) l->f->locals[to].keeps=true;
                 if (full && full->kind!=TY_REF && full->kind!=TY_INFER) l->f->locals[to].full=new_type(l,TY_REF,NULL,full);
             }
+            if (st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_type && st->let_init && !l->f->ast_item->generic_count) {
+                /* `let mut rest = line;`: that is a `&str` where only the inference knows it. What is assigned later goes in as it does where the type is written. */
+                int to=lookup(l,st->let_pat->name); const TypeExpr *is=is_type(st->let_init->known);
+                if (to>=0 && refers(is) && !is->is_mut && is->inner && is->inner->kind==TY_NAMED && eq(is->inner->name,"str") && !complete(full_type(l,to))) l->f->locals[to].full=(TypeExpr *)is;
+            }
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && st->let_type) {
                 int to=lookup(l,st->let_pat->name);
                 set_refs(l,to,st->let_type);

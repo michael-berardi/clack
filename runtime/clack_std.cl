@@ -3239,7 +3239,7 @@ pub fn str__from_utf8(b: &[u8]) -> Result<String, Utf8Error> { let at = clack_st
 //@mod std::mem
 //@mod std::hint
 pub fn hint__black_box<T>(x: T) -> T { x }
-pub fn hint__spin_loop() { std::thread::yield_now(); }
+pub fn hint__spin_loop() { clack_std_thread_yield(); }
 //@mod std::mem
 pub fn mem__swap<T>(a: &mut T, b: &mut T) { swap__(a, b); }
 pub fn mem__replace<T>(a: &mut T, b: T) -> T { let mut x = b; swap__(a, &mut x); x }
