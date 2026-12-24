@@ -2390,9 +2390,11 @@ impl<T> RwLock<T> {
 }
 impl<T> Drop for RwLock<T> { fn drop(&mut self) { clack_std_lock_drop(self.m); } }
 impl<T: Default> Default for RwLock<T> { fn default() -> RwLock<T> { RwLock::new(Default::default()) } }
+struct Locked__ {}
+impl Debug for Locked__ { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("<locked>") } }
 impl<T: Debug> Debug for RwLock<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> {
     let poisoned = self.is_poisoned(); let mut d = f.debug_struct("RwLock");  // looks only when nobody writes there
-    match self.try_read() { Ok(g) => { d.field("data", &g.v[0]); } Err(TryLockError::Poisoned(e)) => { let g = e.into_inner(); d.field("data", &g.v[0]); } Err(TryLockError::WouldBlock) => { d.field("data", &"<locked>"); } }
+    match self.try_read() { Ok(g) => { d.field("data", &g.v[0]); } Err(TryLockError::Poisoned(e)) => { let g = e.into_inner(); d.field("data", &g.v[0]); } Err(TryLockError::WouldBlock) => { d.field("data", &Locked__ {}); } }
     d.field("poisoned", &poisoned).finish_non_exhaustive() } }
 
 pub struct WaitTimeoutResult { out: bool }

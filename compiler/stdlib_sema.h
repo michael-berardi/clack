@@ -113,6 +113,32 @@ static char *std_whole(Sema *s,int file,const char *path) {
     char *full=std_led(s,file,arena_strndup(s->a,path,n));
     return full && path[n]?join_path(s,full,path+n+2):full;
 }
+/* `net::UnixStream::pair`, where the module `net` has a `pub use std::os::unix::net::UnixStream;`: what it passes on by its whole name. */
+static char *std_passed(Sema *s,const char *here,const char *path) {
+    if (!path || std_root(path)) return NULL;
+    for (const char *c=path;(c=strstr(c,"::"));c+=2) {
+        size_t n=strcspn(c+2,":"); char *in,*full;
+        if (!module_at(s,here,arena_strndup(s->a,path,(size_t)(c-path)),8,&in) || !(full=std_import(s,-1,in,arena_strndup(s->a,c+2,n),4))) continue;
+        return c[2+n]?join_path(s,full,c+n+4):full;
+    }
+    return NULL;
+}
+static bool declares(Item **items,int n,const char *name,size_t len,int file,Span at) {
+    for (int i=0;i<n;i++) {
+        Item *it=items[i]; if (!it || it->span.file_id!=file) continue;
+        if (it->kind==ITEM_MOD && !it->mod_is_external && at.start>=it->span.start && at.start<it->span.end) return declares(it->mod_items,it->mod_item_count,name,len,file,at);
+    }
+    for (int i=0;i<n;i++) {
+        Item *it=items[i]; const char *is=it?it->source_name?it->source_name:it->name:NULL;
+        if (is && (it->kind==ITEM_STRUCT || it->kind==ITEM_ENUM || it->kind==ITEM_TRAIT || it->kind==ITEM_TYPE_ALIAS) && !strncmp(is,name,len) && !is[len]) return true;
+    }
+    return false;
+}
+/* The same for a name that is written at a place: what a `use` in one module of the file brings in is not what another one declares itself. */
+static char *std_told(Sema *s,const ModuleAst *m,Span at,const char *path) {
+    char *full=std_whole(s,m->file_id,path); if (!full && path) full=std_passed(s,stands_in(m,at),path);
+    return full && !std_root(path) && declares(m->items,m->item_count,path,strcspn(path,":"),m->file_id,at)?NULL:full;
+}
 static void std_speaks(Sema *s,int file) { if (file>=0 && file<s->std_files) s->std_file[file]=true; s->std_used=true; }
 static bool std_type(const StdName *e) { return e && e->kind!='f' && e->kind!='c' && e->kind!='T'; }
 /* `String::from_utf8`: what a type of the language has in Rust and Clack's own does not. Here these are functions of a module. */
@@ -167,7 +193,7 @@ static void std_names(Sema *s) {
         if (m->per_thread || (m->raw && m->file_id!=s->library_file)) std_speaks(s,m->file_id);
         for (int j=0;j<m->inner_attr_count;j++) if (eq(m->inner_attrs[j].name,"rust_std")) std_speaks(s,m->file_id);
         for (int j=0;j<m->type_count;j++) {
-            TypeExpr *t=m->types[j]; char *full=std_whole(s,m->file_id,t->name);
+            TypeExpr *t=m->types[j]; char *full=std_told(s,m,t->span,t->name);
             if (full && eq(full,"std::io::Result") && t->arg_count<2) {
                 TypeExpr *err=arena_alloc(s->a,sizeof(*err)); memset(err,0,sizeof(*err)); err->kind=TY_NAMED; err->name="Error__std"; err->span=t->span;
                 t->name="Result"; ADD(t->args,t->arg_count,err); std_speaks(s,m->file_id); continue;
@@ -184,13 +210,14 @@ static void std_names(Sema *s) {
             const char *c=std_c_type(full); if (c) { t->name=(char *)c; continue; }
             const StdName *e=std_entry(s,full,&rest);
             if (std_type(e) && !*rest) { t->name=e->as; std_speaks(s,m->file_id); }
+            else if (full && strstr(t->name,"::") && !std_root(t->name) && !std_whole(s,m->file_id,t->name)) t->name=full;  /* `x::fmt::Result`: passed on by x */
         }
         for (int j=0;j<m->trait_ref_count;j++) {
-            const StdName *e=std_entry(s,std_whole(s,m->file_id,m->trait_refs[j]->name),&rest);
+            const StdName *e=std_entry(s,std_told(s,m,m->trait_refs[j]->span,m->trait_refs[j]->name),&rest);
             if (e && e->kind=='T' && !*rest) { m->trait_refs[j]->name=e->as; std_speaks(s,m->file_id); }
         }
         for (int j=0;j<m->path_count;j++) {
-            Expr *x=m->paths[j]; char *full=std_whole(s,m->file_id,x->str_val); const StdName *e=std_entry(s,full,&rest);
+            Expr *x=m->paths[j]; char *full=std_told(s,m,x->span,x->str_val); const StdName *e=std_entry(s,full,&rest);
             if (!e) continue;
             if (!clack_is_library_fn(full)) std_speaks(s,m->file_id);
             if (e->kind=='f' || e->kind=='c') continue;
@@ -200,7 +227,7 @@ static void std_names(Sema *s) {
             if (!*rest) x->path_len=0;
         }
         for (int j=0;j<m->pat_count;j++) {
-            const StdName *e=std_entry(s,std_whole(s,m->file_id,m->pats[j]->name),&rest);
+            const StdName *e=std_entry(s,std_told(s,m,m->pats[j]->span,m->pats[j]->name),&rest);
             if (std_type(e) && !*rest) { if (m->pats[j]->variant==m->pats[j]->name) m->pats[j]->variant=e->as; m->pats[j]->name=e->as; std_speaks(s,m->file_id); }
         }
     }
@@ -209,16 +236,33 @@ static void std_names(Sema *s) {
         if (im->target_ref && im->target_ref->kind==TY_NAMED && im->target_type) im->target_type=im->target_ref->name;
     }
 }
+/* `once(x)` after `use std::iter::once;` is `iter::once(x)`, which the later stages know. */
+static void iter_makers(Sema *s) {
+    static const char *const names[]={"once","empty","repeat","repeat_n","repeat_with","from_fn",NULL}; bool any=false; SemaProgram *p=s->p;
+    for (int i=0;i<p->use_count && !any;i++) any=!strncmp(p->all_uses[i]->use_path,"std::iter::",11) || !strncmp(p->all_uses[i]->use_path,"core::iter::",12);
+    for (int i=0;i<p->module_count && any;i++) for (int j=0;j<p->modules[i]->callee_count;j++) {
+        ModuleAst *m=p->modules[i]; Expr *x=m->callees[j]; if (x->kind!=EXPR_IDENT || !x->str_val) continue;
+        char *full=std_whole(s,m->file_id,x->str_val); if (!full || (strncmp(full,"std::iter::",11) && strncmp(full,"core::iter::",12))) continue;
+        const char *n=last(full),*here=stands_in(m,x->span); bool own=false,known=false;
+        for (int k=0;names[k];k++) known|=eq(n,names[k]);
+        for (int k=0;k<p->fn_count && known && !own;k++) own=!p->all_fns[k]->is_method && eq(p->all_fns[k]->name,x->str_val) && same_module(p->all_fns[k]->module,here);
+        if (known && !own) { rewrite_library(s,x,wrap(s,"iter::",n,"")); x->kind=EXPR_PATH; }
+    }
+}
 /* The function or the constant of the library that an expression names. */
 static Item *std_item(Sema *s,Expr *e,char kind) {
     if (!s->std_used || !e || e->names_item || !e->str_val || e->span.file_id>=s->std_files || e->span.file_id<0 || e->on_type) return NULL;
     const char *rest; char *path=NULL;
     if (!e->path_len) path=e->str_val;
     for (int i=0;i<e->path_len;i++) path=join_path(s,path,e->path_segs[i]);
-    char *full=std_whole(s,e->span.file_id,path); const StdName *n=std_entry(s,full,&rest);
+    const char *here=s->fn?s->fn->module:s->mod_name;
+    char *full=std_whole(s,e->span.file_id,path); if (!full) full=std_passed(s,here,path);
+    const StdName *n=std_entry(s,full,&rest);
     if (!n || n->kind!=kind || *rest || (!s->std_file[e->span.file_id] && clack_is_library_fn(full))) return NULL;
-    Item **v=kind=='f'?s->p->all_fns:s->p->all_consts;
-    for (int i=0;i<(kind=='f'?s->p->fn_count:s->p->const_count);i++) if (!v[i]->is_method && eq(v[i]->name,n->as)) return v[i];
+    Item **v=kind=='f'?s->p->all_fns:s->p->all_consts; int count=kind=='f'?s->p->fn_count:s->p->const_count;
+    if (!std_root(path) && !strchr(path,':')) for (int i=0;i<count;i++)  /* the module has one of its own; another module of the file has the `use` */
+        if (!v[i]->is_method && v[i]->span.file_id==e->span.file_id && same_module(v[i]->module,here) && eq(v[i]->source_name?v[i]->source_name:v[i]->name,path)) return NULL;
+    for (int i=0;i<count;i++) if (!v[i]->is_method && eq(v[i]->name,n->as)) return v[i];
     return NULL;
 }
 /* In the text of the library itself every type and trait of it gets its whole name. */

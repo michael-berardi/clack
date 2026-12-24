@@ -864,6 +864,17 @@ static void meet(G *g, T *got, T *want) {
     if (want->kind == TY_REF) { meet(g, got, want->inner); return; }
     if (got->kind == want->kind && got->arg_count == want->arg_count && (got->kind != TY_NAMED || eq(got->name, want->name))) for (int i = 0; i < got->arg_count; ++i) meet(g, got->args[i], want->args[i]);
 }
+/* A number without a type is given as this `dyn`: it is the one that has the traits, and an i64 or f64 where more than one has them. */
+static void number_for(G *g, T *of, T *dyn) {
+    bool whole = of->name == INT; const char *const as[] = {whole ? "i64" : "f64", whole ? "i32" : "f32"};
+    for (int i = 0; i < dyn->arg_count && is_open(resolve(of)); ++i) { Sub *s; implements(g, of, dyn->args[i], &s, NULL); }
+    for (int k = 0; k < 2 && is_open(resolve(of)); ++k) {
+        T *t = named(g, as[k], 0, NULL, NULL); bool has = true;
+        for (int i = 0; i < dyn->arg_count; ++i) has &= implements(g, t, dyn->args[i], NULL, NULL) != NO;
+        if (has) try_unify(g, of, t);
+    }
+    if (is_open(resolve(of))) try_unify(g, of, named(g, as[0], 0, NULL, NULL));
+}
 static bool ends(Expr *e);
 static bool value_branches(Expr *e) { return e->kind == EXPR_IF || e->kind == EXPR_MATCH || ((e->kind == EXPR_BLOCK || e->kind == EXPR_UNSAFE) && (e->tail_expr || e->then_branch)); }
 /* A closure parameter that is written out where the function is called: `Fn(A) -> B` as closures.c has it. */
@@ -915,7 +926,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
     T *to = box_of(want), *from = box_of(got);
     bool boxed = to && to->kind == TY_DYN;
     if (!boxed && want->kind == TY_REF) { to = resolve(want->inner); from = got->kind == TY_REF ? resolve(got->inner) : got; }
-    if (to && to->kind == TY_DYN && from && from->kind == TY_INFER && from->name) { try_unify(g, from, named(g, from->name == INT ? "i64" : "f64", 0, NULL, NULL)); from = resolve(from); }  /* `&5` */
+    if (to && to->kind == TY_DYN && from && from->kind == TY_INFER && from->name) { number_for(g, from, to); from = resolve(from); }  /* `&5` */
     if (to && to->kind == TY_DYN && from && !is_open(from)) {
         if (value_branches(e)) return;  /* each branch did so for itself */
         if (from->kind == TY_DYN && (boxed || (got->is_mut == want->is_mut && !want->is_mut))) {  /* what one says of its types, the other says too */

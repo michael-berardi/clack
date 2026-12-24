@@ -545,8 +545,8 @@ static Text mangled(CG *g,Text t) {
 static Def *declare(CG *g,Text t) {
     for (Def *d=g->defs;d;d=d->next) if (eq(d->type,t)) return d;
     Text name=ident(g,t);
-    if (strchr(t,'<')) {
-        name=fmt(g,"Clack_%s",mangled(g,t));
+    if (strchr(t,'<') || !g->header) {  /* the headers of C have types of their own, `struct rlimit` and more: those of a program are never named like them */
+        name=fmt(g,"Clack_%s",strchr(t,'<')?mangled(g,t):name);
         for (Def *d=g->defs;d;d=d->next) if (eq(d->name,name)) name=fmt(g,"%s_%d",name,++g->serial);
     }
     Def *d=arena_alloc(&g->mem,sizeof *d);
@@ -1117,7 +1117,7 @@ static void lends_end(CG *g,Binding *scope,int born,Text t,Span at,bool all) {
     if (!all && g->lends) for (Binding *h=g->vars;h && h!=scope;h=h->next) lends_done(g,h->val.code);
 }
 /* A number that is written out, or what a constant of the program has become. */
-static bool number_text(Text c) { while (*c=='(' || *c=='-') c++; return isdigit((unsigned char)*c) || !strcmp(c,"true") || !strcmp(c,"false") || !strncmp(c,"INT64_MIN",9) || !strncmp(c,"INT64_C(",8) || !strncmp(c,"UINT64_C(",9); }
+static bool number_text(Text c) { while (*c=='(' || *c=='-' || !strncmp(c,"clack_u128)",11) || !strncmp(c,"clack_i128)",11)) c+=*c=='c'?11:1; return isdigit((unsigned char)*c) || !strcmp(c,"true") || !strcmp(c,"false") || !strncmp(c,"INT64_MIN",9) || !strncmp(c,"INT64_C(",8) || !strncmp(c,"UINT64_C(",9); }
 static bool number_type(Text t) { return t && (integer(t) || floating(t)); }
 static bool stays(Value x) { return number_text(x.code) && !strstr(x.code,"cl_t") && (integer(x.type) || floating(x.type) || eq(x.type,"bool")); }
 /* A `&` to one is to a place of its own, which is there as long as the program runs. */
@@ -5533,7 +5533,7 @@ static bool as_itself(Text want) { return !want || eq(want,"&_") || eq(want,"&St
 static Value expr_as(CG *g,Expr *e,Text want) {
     if (e && e->text==TEXT_SAME) return expr(g,e->callee?e->callee:e->lhs,want);
     if (e && cut_here(e)) { Value v=expr_here(g,e,want); v.views=true; return v; }
-    if (e && (e->text==TEXT_VIEW || (e->text==TEXT_AS_IT_IS && !g->fn->generic_count && !all_places(e))) && (e->kind==EXPR_IF || e->kind==EXPR_MATCH || e->kind==EXPR_LOOP || e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && as_itself(want) && said_text(e)) want="String";
+    if (e && (e->text==TEXT_VIEW || (e->text==TEXT_AS_IT_IS && !g->fn->generic_count && !all_places(e))) && (e->kind==EXPR_IF || e->kind==EXPR_MATCH || e->kind==EXPR_LOOP || e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && want!=g->ret /* the result of a function outlives it: a pointer it is */ && as_itself(want) && said_text(e)) want="String";
     if (e && e->text) { int as=e->text; e->text=TEXT_AS_IT_IS; Value v=expr_as(g,e,want); e->text=as; return as_part(g,e,v,as,want); }
     if (!e || (!e->awaited && !e->stop_scope)) return expr_here(g,e,want);
     if (e->stop_scope) return scoped(g,e,want);

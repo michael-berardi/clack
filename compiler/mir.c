@@ -8,7 +8,7 @@ static char *name(Expr *e) {
     if (!e) return NULL;
     return e->method_name ? e->method_name : e->path_len ? e->path_segs[e->path_len-1] : e->str_val;
 }
-static Expr *operand(Expr *e) { return e->rhs?e->rhs:e->lhs; }
+static Expr *operand(const Expr *e) { return e->rhs?e->rhs:e->lhs; }
 static char *ty(Expr *e) { return e && e->resolved_type?e->resolved_type:"_"; }
 static void *expand(Arena *a,void *old,int n,int *cap,size_t size) {
     if (n<*cap) return old;
@@ -606,7 +606,7 @@ static TypeExpr *library_result(Lower *l,TypeExpr *on,const char *n) {
     if (wrapped && (!strncmp(n,"unwrap",6) || eq(n,"expect"))) return t->args[0];
     return type_refs(l->s,t,&seen)?NULL:new_type(l,TY_INFER,LIBRARY,NULL);  /* made from what has no reference in it */
 }
-static bool dereference(Expr *);
+static bool dereference(const Expr *);
 static int local_named(Lower *,Expr *);
 /* ---- may a value of one type go where another is declared, as far as references go? ---- */
 static bool holds(TypeExpr *t,const TypeExpr *part) {
@@ -1690,7 +1690,7 @@ static int root_place(Lower *l,Expr *e) {
     while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX)) e=e->lhs?e->lhs:e->callee;
     return local_named(l,e);
 }
-static bool dereference(Expr *e) { return e && e->kind==EXPR_UNARY && e->op==TOK_STAR; }
+static bool dereference(const Expr *e) { return e && e->kind==EXPR_UNARY && e->op==TOK_STAR; }
 /* The variable a place starts from; `through` when the path passes an explicit `*` on the way. */
 static int place_root(Lower *l,Expr *e,bool *through) {
     *through=false;
@@ -3138,9 +3138,9 @@ static bool past_shared(Borrow *bc,Expr *e,bool end) {
 }
 static bool through_guard(Borrow *bc,int x,const char *part);
 /* The first field on the way from the value this place starts at. */
-static const char *field_at_base(const Expr *e) {
+static const char *field_at_base(Expr *e) {
     const char *n=NULL; if (e && e->kind==EXPR_UNARY && e->op==TOK_AMP) e=operand(e);
-    for (;e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || dereference(e));e=dereference(e)?operand(e):e->lhs?e->lhs:e->callee) if (e->kind==EXPR_FIELD) n=name((Expr *)e);
+    for (;e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || dereference(e));e=dereference(e)?operand(e):e->lhs?e->lhs:e->callee) if (e->kind==EXPR_FIELD) n=name(e);
     return n;
 }
 /* The loans of a new reference to this place, which starts from x: `&place`, or a method's receiver. `star`: x is a reference. */
@@ -3167,7 +3167,7 @@ static int borrowed(Borrow *bc,Place *p,int x,int part,Expr *place,bool star,boo
     own.through=true;
     own.exact=dereference(place) && operand(place) && (operand(place)->kind==EXPR_IDENT || operand(place)->kind==EXPR_PATH);
     if (!mut && !own.exact) {  /* `&x.s` of a `&&P` goes through both: what it refers to is lent by the inner one, and not by the one that refers to that */
-        int inner=0; const TypeExpr *t=found_out(full_type(bc->l,x)); const Expr *at=place;
+        int inner=0; const TypeExpr *t=found_out(full_type(bc->l,x)); Expr *at=place;
         while (at && !dereference(at) && at->kind!=EXPR_IDENT && at->kind!=EXPR_PATH && (at->kind==EXPR_FIELD || at->kind==EXPR_INDEX)) at=at->lhs?at->lhs:at->callee;
         while (at && dereference(at)) at=operand(at);
         if (at && place!=at && !dereference(place) && (at->kind==EXPR_IDENT || at->kind==EXPR_PATH)) for (;t && t->kind==TY_REF && !t->is_mut;t=found_out(t->inner)) inner++;

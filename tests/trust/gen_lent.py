@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""References that are handed on in every way, and whose owner ends or changes while they are still used: rustc's verdict beside clack's.
+Usage: gen_lent.py path/to/clack [--full] [--count N] [--seed N] [--jobs N] [--keep FOLDER]. What clack accepts runs with the address
+sanitizer, which also writes over what is freed. A program fails the test when it reads what is gone (GONE) or prints another thing than
+rustc's (WRONG). Clack takes some programs that rustc refuses, as it makes a copy of a text there (`copied`): they may print what was
+there, and nothing else. What it refuses and rustc accepts is counted, and named with --full."""
+import concurrent.futures, os, pathlib, random, subprocess, sys, tempfile
+clack = os.path.abspath(sys.argv[1]); full = '--full' in sys.argv
+def option(name, other): return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else other
+jobs = int(option('--jobs', '6'))
+# name: (type of the owner, how it is made, the reference, its type, how the owner is changed)
+SOURCES = {
+ 'whole':    ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', '&o', 'String', 'o.push_str("x")'),
+ 'text':     ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', 'o.as_str()', 'str', 'o.clear()'),
+ 'part':     ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', '&o[1..]', 'str', 'o.clear()'),
+ 'trim':     ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', 'o.trim()', 'str', 'o.push_str("x")'),
+ 'split':    ('String', 'format!("ab cdefghijklmnopqrstuvwxyz{}", 1)', "o.split(' ').next().unwrap()", 'str', 'o.clear()'),
+ 'element':  ('Vec<String>', 'vec![format!("abcdefghijklmnopqrstuvwxyz{}", 1), format!("bcdefghijklmnopqrstuvwxyza{}", 2)]', '&o[0]', 'String', 'o.clear()'),
+ 'get':      ('Vec<String>', 'vec![format!("abcdefghijklmnopqrstuvwxyz{}", 1), format!("bcdefghijklmnopqrstuvwxyza{}", 2)]', 'o.get(1).unwrap()', 'String', 'o.push(String::new())'),
+ 'first':    ('Vec<String>', 'vec![format!("abcdefghijklmnopqrstuvwxyz{}", 1), format!("bcdefghijklmnopqrstuvwxyza{}", 2)]', 'o.first().unwrap()', 'String', 'o.remove(0)'),
+ 'iter':     ('Vec<String>', 'vec![format!("abcdefghijklmnopqrstuvwxyz{}", 1), format!("bcdefghijklmnopqrstuvwxyza{}", 2)]', 'o.iter().next().unwrap()', 'String', 'o.truncate(0)'),
+ 'find':     ('Vec<String>', 'vec![format!("abcdefghijklmnopqrstuvwxyz{}", 1), format!("bcdefghijklmnopqrstuvwxyza{}", 2)]', 'o.iter().find(|x| x.len() == 27).unwrap()', 'String', 'o.clear()'),
+ 'max':      ('Vec<String>', 'vec![format!("abcdefghijklmnopqrstuvwxyz{}", 1), format!("bcdefghijklmnopqrstuvwxyza{}", 2)]', 'o.iter().max_by_key(|x| x.len()).unwrap()', 'String', 'o.clear()'),
+ 'number':   ('Vec<i64>', 'vec![1, 2, 3]', '&o[1]', 'i64', 'o.push(4)'),
+ 'slice':    ('Vec<i64>', 'vec![1, 2, 3]', '&o[1..]', '[i64]', 'o.push(4)'),
+ 'field':    ('P', 'P { s: format!("abcdefghijklmnopqrstuvwxyz{}", 1), v: vec![1] }', '&o.s', 'String', 'o.s = String::new()'),
+ 'method':   ('P', 'P { s: format!("abcdefghijklmnopqrstuvwxyz{}", 1), v: vec![1] }', 'o.name()', 'str', 'o.grow()'),
+ 'value':    ('HashMap<String, String>', 'HashMap::from([("k".to_string(), format!("abcdefghijklmnopqrstuvwxyz{}", 1))])', 'o.get("k").unwrap()', 'String', 'o.clear()'),
+ 'keyed':    ('HashMap<String, String>', 'HashMap::from([("k".to_string(), format!("abcdefghijklmnopqrstuvwxyz{}", 1))])', '&o["k"]', 'String', 'o.remove("k")'),
+ 'values':   ('HashMap<String, String>', 'HashMap::from([("k".to_string(), format!("abcdefghijklmnopqrstuvwxyz{}", 1))])', 'o.values().next().unwrap()', 'String', 'o.clear()'),
+ 'as_ref':   ('Option<String>', 'Some(format!("abcdefghijklmnopqrstuvwxyz{}", 1))', 'o.as_ref().unwrap()', 'String', 'o.take()'),
+ 'as_deref': ('Option<String>', 'Some(format!("abcdefghijklmnopqrstuvwxyz{}", 1))', 'o.as_deref().unwrap()', 'str', 'o = None'),
+ 'boxed':    ('Box<String>', 'Box::new(format!("abcdefghijklmnopqrstuvwxyz{}", 1))', '&*o', 'String', 'o = Box::new(String::new())'),
+ 'counted':  ('Rc<String>', 'Rc::new(format!("abcdefghijklmnopqrstuvwxyz{}", 1))', '&*o', 'String', 'o = Rc::new(String::new())'),
+}
+# how the reference E goes on; D is one that lasts, c a bool that is true
+WAYS = {
+ 'as_is': 'E', 'block': '{ let t = E; t }', 'block2': '{ let t = { E }; let u = t; u }', 'if': 'if c { E } else { D }', 'else': 'if !c { D } else { let t = E; t }',
+ 'match': 'match c { true => E, _ => D }', 'loop': 'loop { if c { break E; } }', 'closure': '(|| E)()', 'some': 'Some(E).unwrap()', 'tuple': '(E, 1).0', 'field': 'S { r: E }.r',
+ 'named_field': '{ let s = S { r: E }; s.r }', 'call': 'id(E)', 'calls': 'id(id(E))', 'two': 'one_of(c, E, D)', 'list': 'vec![E][0]', 'array': '[E, D][0]', 'map': 'Some(E).map(|x| x).unwrap()',
+ 'into_iter': 'vec![E].into_iter().next().unwrap()', 'if_let': 'if let Some(x) = Some(E) { x } else { D }', 'guard': 'match Some(E) { Some(x) if c => x, _ => D }', 'let_else': '{ let Some(x) = Some(E) else { return }; x }',
+ 'or': 'None.unwrap_or(E)', 'and_then': 'Some(1).and_then(|_| Some(E)).unwrap()', 'ok': 'Ok::<_, i32>(E).unwrap()', 'method': 'S { r: E }.get()', 'pair': '{ let (a, _) = (E, 2); a }', 'try': '(|| -> Option<_> { let x = Some(E)?; Some(x) })().unwrap()',
+ 'unsafe': 'unsafe { E }', 'late': '{ let t; t = E; t }', 'set': '{ let mut t = D; if c { t = E; } t }', 'set_loop': '{ let mut t = D; for _ in 0..2 { t = E; } t }', 'filter': 'Some(E).filter(|_| c).unwrap_or(D)', 'cloned': 'Some(&E).cloned().unwrap()',
+ 'collect': '(0..1).map(|_| E).collect::<Vec<_>>()[0]', 'last': '[D, E].iter().copied().last().unwrap()', 'closure_block': '{ let f = || E; f() }', 'boxed': '*Box::new(E)', 'case': 'match (Q::A(E)) { Q::A(x) => x, Q::B => D }',
+}
+ENDS = {
+ 'scope':     'let r; { let o: O = NEW; r = WAY; } show(r);',
+ 'scope_mut': 'let mut r = D; show(r); { let o: O = NEW; r = WAY; } show(r);',
+ 'changed':   'let mut o: O = NEW; let r = WAY; CHANGE; show(r);',
+ 'typed':     'let mut o: O = NEW; let r: &T = WAY; CHANGE; show(r);',
+ 'dropped':   'let o: O = NEW; let r = WAY; drop(o); show(r);',
+ 'replaced':  'let mut o: O = NEW; let r = WAY; o = NEW; show(r); show_o(&o);',
+ 'in_field':  'let mut s = S { r: D }; { let o: O = NEW; s.r = WAY; } show(s.r);',
+ 'in_list':   'let mut l: Vec<&T> = vec![D]; { let o: O = NEW; l.push(WAY); } show(l[l.len() - 1]);',
+ 'in_option': 'let mut l: Option<&T> = None; { let o: O = NEW; l = Some(WAY); } show(l.unwrap());',
+ 'in_map':    'let mut l: HashMap<i32, &T> = HashMap::new(); { let o: O = NEW; l.insert(1, WAY); } show(l[&1]);',
+ 'in_loop':   'let mut r = D; for i in 0..3 { if i > 0 { show(r); } let o: O = NEW; r = WAY; }',
+ 'in_struct': 'let s; { let o: O = NEW; s = S { r: WAY }; } show(s.r);',
+ 'captured':  'let mut o: O = NEW; let r = WAY; let f = || show(r); CHANGE; f();',
+ 'moved':     'let o: O = NEW; let r = WAY; let p = o; show(r); show_o(&p);',
+ 'fine':      'let mut o: O = NEW; { let r = WAY; show(r); } CHANGE; show_o(&o);',
+ 'fine_two':  'let o: O = NEW; let r = WAY; let q = WAY; show(r); show(q); show_o(&o);',
+}
+PRINTS = {'whole': 'ab cdefghijklmnopqrstuvwxyz1', 'text': 'ab cdefghijklmnopqrstuvwxyz1', 'trim': 'ab cdefghijklmnopqrstuvwxyz1', 'part': 'b cdefghijklmnopqrstuvwxyz1', 'split': 'ab', 'get': 'bcdefghijklmnopqrstuvwxyza2', 'max': 'bcdefghijklmnopqrstuvwxyza2'}
+LASTS = {'String': '&d', 'str': 'd.as_str()', 'i64': '&k', '[i64]': '&w[..]'}
+def program(source, way, end):
+    owner, new, e, t, change = SOURCES[source]; d = LASTS[t]
+    way = WAYS[way].replace('E', '\0').replace('D', d).replace('\0', e)
+    body = ENDS[end]
+    for a, b in (('NEW', new), ('WAY', way), ('CHANGE', change), (': O =', f': {owner} ='), ('&T>', f'&{t}>'), ('&T =', f'&{t} ='), ('= D;', f'= {d};'), ('r: D }', f'r: {d} }}'), ('![D]', f'![{d}]')): body = body.replace(a, b)
+    return f'''use std::collections::HashMap; use std::rc::Rc;
+struct P {{ s: String, v: Vec<i64> }}
+impl P {{ fn name(&self) -> &str {{ &self.s }} fn grow(&mut self) {{ self.s.push('x'); self.v.push(1); }} }}
+struct S<'a> {{ r: &'a {t} }}
+impl<'a> S<'a> {{ fn get(&self) -> &'a {t} {{ self.r }} }}
+enum Q<'a> {{ A(&'a {t}), B }}
+fn id(x: &{t}) -> &{t} {{ x }}
+fn one_of<'a>(c: bool, a: &'a {t}, b: &'a {t}) -> &'a {t} {{ if c {{ a }} else {{ b }} }}
+fn show(x: &{t}) {{ println!("{{:?}}", x); }}
+fn show_o(_: &{owner}) {{ println!("owner"); }}
+fn main() {{ let c = std::env::args().count() > 0; let d = "lasts and lasts and lasts".to_string(); let k: i64 = 9; let w: Vec<i64> = vec![7, 8]; if d.len() + k as usize + w.len() == 0 || !c {{ return; }}
+    {body}
+}}
+'''
+work = pathlib.Path(option('--keep', None) or tempfile.mkdtemp(prefix='clack-lent.')); work.mkdir(exist_ok=True)
+cc = work / 'cc'; cc.write_text(f'#!/bin/sh\nexec {os.environ.get("CC", "cc")} -fsanitize=address -fno-omit-frame-pointer "$@"\n'); cc.chmod(0o755)
+env = dict(os.environ, CLACK_CACHE_DIR=str(work / 'cache'), CC=str(cc), ASAN_OPTIONS='detect_stack_use_after_return=1:max_free_fill_size=4096:free_fill_byte=85:detect_leaks=0')
+MAY = {'"lasts and lasts and lasts"', 'owner', '9', '[7, 8]'}
+def out(cmd, **k):
+    try: p = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=120, **k); return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired: return 'timeout', '', ''
+def one(case):
+    n = '-'.join(case); src = program(*case); rs, cl = work / f'{n}.rs', work / f'{n}.cl'; rs.write_text(src); cl.write_text(src)
+    rc, _, err = out(['rustc', '--edition', '2021', '-A', 'warnings', '-o', str(work / f'{n}.r'), str(rs)])
+    codes = sorted({w for l in err.split('\n') if l.startswith('error[') for w in [l[6:11]]})
+    if rc and not (codes and all(k in ('E0505', 'E0506', 'E0499', 'E0502', 'E0503', 'E0597', 'E0515', 'E0716', 'E0373', 'E0381', 'E0382', 'E0384') for k in codes)): return n, 'no program', err.split('\n')[0]
+    mc, _, merr = out([clack, 'build', '-o', str(work / f'{n}.c'), str(cl)], env=env)
+    if mc not in (0, 1): verdict = 'CRASH', f'{mc}'
+    elif mc: verdict = ('ok', '') if rc else ('refused', merr.split('\n')[0])
+    else:
+        b = out([str(work / f'{n}.c')], env=env); gone = [l for l in b[2].split('\n') if 'ERROR: AddressSanitizer' in l]
+        value = {'number': '2', 'slice': '[2, 3]'}.get(case[0]) or '"' + PRINTS.get(case[0], 'abcdefghijklmnopqrstuvwxyz1') + '"'
+        if gone: verdict = 'GONE', gone[0].split('Sanitizer: ')[1].split(' ')[0]
+        elif rc: verdict = ('copied', ' '.join(codes)) if b[0] == 0 and all(l in MAY or l == value for l in b[1].split('\n')[:-1]) else ('GONE', f'{b[0]} {b[1]!r}')
+        else: a = out([str(work / f'{n}.r')]); verdict = ('ok', '') if a[:2] == b[:2] else ('WRONG', f'{b[0]} {b[1]!r} for {a[1]!r}')
+    for x in (work / f'{n}.r', work / f'{n}.c'): x.unlink(missing_ok=True)
+    return (n, *verdict)
+cases = [(s, w, e) for s in SOURCES for w in WAYS for e in ENDS]
+if not full or '--seed' in sys.argv: random.Random(int(option('--seed', '1'))).shuffle(cases)
+if not full or '--count' in sys.argv: cases = cases[:int(option('--count', '160'))]
+count, bad = {}, 0
+with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+    for n, what, more in pool.map(one, cases):
+        count[what] = count.get(what, 0) + 1
+        if what in ('GONE', 'WRONG', 'CRASH'): bad += 1
+        if what in ('GONE', 'WRONG', 'CRASH') or (full and what != 'ok'): print(f'{what} {n}: {more}', flush=True)
+print(('FAIL ' if bad else 'ok   ') + f'{len(cases)} references handed on: ' + ', '.join(f'{v} {k}' for k, v in sorted(count.items())))
+if '--keep' not in sys.argv: subprocess.run(['rm', '-rf', str(work)])
+sys.exit(bool(bad))

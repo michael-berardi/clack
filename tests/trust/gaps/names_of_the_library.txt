@@ -1,0 +1,30 @@
+root
+"x"
+other
+root
+Part(3)
+2
+root
+Part(3)
+true
+Up
+Less(4)
+2s
+Duration { a: 3 }
+true
+Up
+Less
+Less
+Up
+Less(4)
+true
+Up
+Lots(4)
+2 1
+4
+4
+5
+true
+Less
+Up true
+Up
