@@ -1403,6 +1403,10 @@ static T *item_of(G *g, Expr *e, T *t) {
 }
 /* An array that is given away, where a list is made of it. */
 static T *array_as_list(G *g, Expr *a, T *t) {
+    T *lent = resolve(t);
+    if (lent && lent->kind == TY_REF && a->kind != EXPR_UNARY && resolve(lent->inner)->kind != TY_REF && element(resolve(lent->inner))) {  /* a name of a list that is lent gives what `iter()` does */
+        Expr *of = NEW(Expr); struct Site *s = a->site; *of = *a; *a = *method_expr(g, of, lent->is_mut ? "iter_mut" : "iter", NULL, a->span); a->site = s; return infer(g, a, NULL);
+    }
     if (!t || resolve(t)->kind != TY_ARRAY) return t;
     Expr *of = NEW(Expr), *to = name_expr(g, "list_of__", a->span); struct Site *s = a->site; *of = *a; to->names_item = true;
     *a = *call_expr(g, to, of, a->span); a->site = s; return infer(g, a, NULL);
