@@ -893,6 +893,17 @@ void clack_std_time_sleep(uint64_t secs, uint32_t nanos) {
 }
 int64_t clack_std_thread_cpus(void) { long n = sysconf(_SC_NPROCESSORS_ONLN); return n > 0 ? n : 1; }
 void clack_std_thread_yield(void) { sched_yield(); }
+/* The name a debugger and `ps -M` show for this thread; the system keeps 15 or 63 bytes of it. */
+void clack_std_thread_name(ClackString name) {
+    char short_[16]; size_t n = name.len < sizeof(short_) - 1 ? name.len : sizeof(short_) - 1;
+    if (n) memcpy(short_, name.data, n);
+    short_[n] = 0;
+#if defined(__APPLE__)
+    pthread_setname_np(short_);
+#elif defined(__linux__)
+    pthread_setname_np(pthread_self(), short_);
+#endif
+}
 
 /* ---- processes ---- */
 int64_t clack_std_proc_id(int64_t what) { return what == 2 ? errno : what ? getppid() : getpid(); }

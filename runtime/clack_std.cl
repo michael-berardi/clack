@@ -103,6 +103,7 @@ extern "C" {
     #[axiom] fn clack_std_time_sleep(secs: u64, nanos: u32);
     #[axiom] fn clack_std_thread_cpus() -> i64;
     #[axiom] fn clack_std_thread_yield();
+    #[axiom] fn clack_std_thread_name(name: &str);
     #[axiom] fn clack_std_proc_id(what: i64) -> i64;
     #[axiom] fn clack_std_proc_exit(code: i32);
     #[axiom] fn clack_std_proc_abort();
@@ -1279,6 +1280,17 @@ impl Debug for NonZeroUsize { fn fmt(&self, f: &mut Formatter) -> Result<(), Fmt
 //@mod std::thread
 pub fn thread__sleep(d: Duration) { clack_std_time_sleep(d.secs, d.nanos); }
 pub fn thread__yield_now() { clack_std_thread_yield(); }
+// Every thread has the same stack here, so `stack_size` changes nothing.
+pub struct Builder { name: Option<String> }
+impl Builder {
+    pub fn new() -> Builder { Builder { name: None } }
+    pub fn name(self, name: String) -> Builder { Builder { name: Some(name) } }
+    pub fn stack_size(self, bytes: usize) -> Builder { self }
+    pub fn spawn<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(self, f: F) -> Result<JoinHandle<T>, Error> {
+        let name = self.name;
+        Ok(std::thread::spawn(move || { match &name { Some(n) => { clack_std_thread_name(n); } None => {} } f() }))
+    }
+}
 pub fn thread__available_parallelism() -> Result<NonZeroUsize, Error> { Ok(NonZeroUsize { n: clack_std_thread_cpus() as usize }) }
 
 //@mod std::process
