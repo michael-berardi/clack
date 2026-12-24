@@ -1,0 +1,23 @@
+Row { id: Id { n: 7 }, n: 4, s: Some(9) }
+invalid digit found in string at line 1 column 9 | 1 9 true
+invalid type: integer `7`, expected a string at line 1 column 7 | 1 7 true
+5 is odd at line 1 column 16 | 1 16 true
+eight at line 2 column 9 | 2 9 true
+missing field `ten` at line 1 column 17 | 1 17 true
+unknown variant `twelve`, expected one of `a`, `b`, `c` at line 1 column 17 | 1 17 true
+unknown field `f`, expected `a` or `b` at line 1 column 17 | 1 17 true
+number too large to fit in target type at line 1 column 26 | 1 26 true
+Row { id: Id { n: 7 }, n: 4, s: None }
+invalid type: string "4", expected u32 at line 1 column 17 | 1 17 true
+invalid digit found in string at line 1 column 11
+never
+invalid type: integer `1`, expected a boolean at line 1 column 1
+invalid digit found in string
+"12"
+bad: thirteen is unlucky 0
+bad: 14 is worse 0
+bad: x 0
+Err("thirteen is unlucky")
+Err("thirteen is unlucky")
+Err("thirteen is unlucky")
+[34, 49, 34]

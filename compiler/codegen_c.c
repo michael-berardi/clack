@@ -1486,7 +1486,11 @@ static Text three_way(CG *g,Expr *e,Value a,Value b) {
 }
 /* The value that `Default` gives. */
 /* The room a type takes: an array is its elements, though it is kept as a list. */
+static bool in_c_form(CG *g,TypeExpr *of,Text b,Text code,bool back,size_t base,size_t *size,size_t *align,bool *arrays);
+static bool with_array(CG *g,Item *it,int depth);
 static Text c_size(CG *g,TypeExpr *t) {
+    size_t size,align; bool arrays=false;
+    if (t && t->kind==TY_NAMED && with_array(g,user_type(g,type(g,t)),0) && in_c_form(g,t,NULL,NULL,false,0,&size,&align,&arrays)) return fmt(g,"(size_t)%zu",size);
     if (t && t->kind==TY_ARRAY) return fmt(g,"((size_t)%lld * %s)",(long long)t->array_len,c_size(g,t->inner));
     return fmt(g,"sizeof(%s)",storage(g,type(g,t)));
 }
@@ -1496,7 +1500,7 @@ static Value zeros(CG *g,Expr *e,TypeExpr *of) {
     if (of && of->kind==TY_ARRAY) {
         Value v=tmp(g,t,fmt(g,"clack_vec_with_cap(sizeof(%s), %lld)",storage(g,elem(g,t)),(long long)of->array_len)),one=zeros(g,e,of->inner);
         if (managed(g,one.type)) { error(g,e->span,"zeros of an array of arrays are not here yet"); return v; }
-        line(g,"memset(%s.data, 0, %s); %s.len = %lld;",v.code,c_size(g,of),v.code,(long long)of->array_len);
+        Text i=fresh(g); line(g,"for (size_t %s = 0; %s < %s; ++%s) ((unsigned char *)%s.data)[%s] = 0;",i,i,c_size(g,of),i,v.code,i); line(g,"%s.len = %lld;",v.code,(long long)of->array_len);
         return v;
     }
     if (!t || !known(t) || empty(t)) { error(g,e->span,"the type that is to be all zeros is not known here"); return unit(); }
@@ -2258,6 +2262,7 @@ static Value named(CG *g,Expr *e,Text want) {
         Text said=e->args[0]->resolved_type; Value v=deref(g,reading(g,e->args[0],NULL,true)); while (said && *said=='&') said+=!strncmp(said,"&mut ",5)?5:1;
         if (generic(v.type,"Vec") && !(said && !strncmp(said,"Vec",3))) return val("usize",fmt(g,"(%s.len * sizeof(%s))",v.code,storage(g,elem(g,v.type))));
         if (string(v.type) && eq(said,"str")) return val("usize",fmt(g,"%s.len",v.code));
+        { TypeExpr of={.kind=TY_NAMED,.name=(char *)v.type}; if (with_array(g,user_type(g,v.type),0)) return val("usize",c_size(g,&of)); }
         return val("usize",fmt(g,"sizeof(%s)",storage(g,v.type)));
     }
     const Builtin *b=call?builtin(full):NULL;
@@ -3052,7 +3057,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
         return binary(g,e,op,a,b,true);
     }
     error(g,e->span,fmt(g,"cannot resolve method %s.%s",t,n));
-    return unit();
+    return open_itself(t)?val(open_type(g,e,90,"i64"),"0"):unit();  /* what it gives is known once its value is, in another turn */
 }
 
 /* Format strings are not C format strings. Emit literal chunks as data, and

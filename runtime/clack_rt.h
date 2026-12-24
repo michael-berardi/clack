@@ -593,6 +593,7 @@ typedef struct ClackJsonOut {
     bool pretty;
     bool wide;      /* a f32 is written as the f64 it is: what `to_value` keeps */
     bool fresh;     /* nothing yet since the last `[` or `{` */
+    ClackString error;  /* what an `impl Serialize` of the program says went wrong */
 } ClackJsonOut;
 void clack_jw_raw(ClackJsonOut *o, const char *s, size_t n);
 void clack_jw_open(ClackJsonOut *o, char c);
@@ -659,6 +660,7 @@ bool clack_jr_tagged(ClackJsonIn *in, ClackString object, const char *tag, const
 void clack_jr_without(ClackJsonOut *object, const ClackString *keys, int count);
 void clack_jw_spliced(ClackJsonOut *o, ClackJsonOut *from);
 ClackString clack_jr_said(ClackJsonIn *in);
+void clack_jr_custom(ClackJsonIn *in, ClackString msg, size_t line, size_t column);
 
 /* ---- FIPS 180-4 SHA-256 ---- */
 typedef struct ClackSha256Ctx {
