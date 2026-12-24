@@ -656,7 +656,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
 static char *one_less(Sema *s,Expr *e,const char *want,char *got) {
     while (*want=='&' && strncmp(want,"&mut ",5) && want[1]!='&' && !unknown(want+1) && *got=='&' && *deref(got)=='&') {
         if (e->kind==EXPR_UNARY && e->op==TOK_AMP) { Expr *of=operand(e); *e=*of; }
-        else if (!strncmp(got,"&mut ",5)) { Expr *of=arena_alloc(s->a,sizeof(*of)); *of=*e; *e=(Expr){.kind=EXPR_UNARY,.op=TOK_STAR,.span=of->span,.rhs=of,.resolved_type=deref(got)}; }
+        else if (strncmp(got,"&mut ",5) || strncmp(deref(got),"&mut ",5)) { Expr *of=arena_alloc(s->a,sizeof(*of)); *of=*e; *e=(Expr){.kind=EXPR_UNARY,.op=TOK_STAR,.span=of->span,.rhs=of,.resolved_type=deref(got)}; }
         else break;
         got=deref(got);
     }
@@ -2090,6 +2090,7 @@ static char *block(Sema *s,Expr *e) {
             }
             char *decl=st->let_type?type(s,st->let_type):init;
             to_make(s,st->let_init,st->let_type,false);
+            if (st->let_type) init=one_less(s,st->let_init,decl,init);
             check_type(s,st->let_init,decl,init);
             pattern(s,st->let_pat,unknown(decl)?init:decl,st->parted,false,st->let_mut);
             if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && !covers(s,&st->let_pat,1,unknown(decl)?init:decl,st->let_init?st->let_init->known:NULL,NULL,0))
