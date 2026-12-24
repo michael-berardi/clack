@@ -1622,7 +1622,7 @@ static char *call(Sema *s,Expr *e) {
     bool io=io_path(target)||io_path(e);  /* as written: naming the function rewrites the path */
     bool vague=false;
     bool before=s->contract && !method && e->arg_count==1 && target && target->path_len<2 && eq(name,"old");  /* the contract's word, whatever the program calls its own */
-    Item *f=method?e->of_lists?NULL:named_method(s,name,recv,&vague):macro || before?NULL:named_fn(s,target?target:e,name,true),*ext=NULL;
+    Item *f=method?e->of_lists?NULL:e->means && eq(e->means->name,name)?e->means:named_method(s,name,recv,&vague):macro || before?NULL:named_fn(s,target?target:e,name,true),*ext=NULL;
     if (f && !method && f->is_method && f->param_count && f->params[0].is_self && e->arg_count==f->param_count && target->path_len>1) {  /* `Type::method(x, ..)` is `x.method(..)` */
         char *owner=target->path_segs[target->path_len-2];
         e->kind=EXPR_METHOD_CALL; e->method_name=e->str_val=f->name; e->callee=e->args[0]; e->lhs=NULL; e->args++; e->arg_count--;
@@ -1633,7 +1633,7 @@ static char *call(Sema *s,Expr *e) {
     }
     if (target && std_path(target)) io|=io_path(target);
     char *whole=recv; while (whole && *whole=='&') whole=deref(whole);
-    bool perhaps=f && method && unknown(whole) && !type_named(s,whole) && clack_is_library_method(name);  /* or the library's method of that name */
+    bool perhaps=f && method && !e->means && unknown(whole) && !type_named(s,whole) && clack_is_library_method(name);  /* or the library's method of that name */
     vague|=perhaps;
     /* A Json is a handle that all its holders change: `&Json` suffices, and no reference points into one. Where the type is not known
      * here and it may be one, the borrow checker decides. */
@@ -1724,7 +1724,7 @@ static char *call(Sema *s,Expr *e) {
     }
     if (method && unknown(whole) && !e->arg_count && eq(name,"iter_mut")) return "&mut _";  /* the borrow checker makes it `&mut target` */
     if (method && unknown(whole) && !e->arg_count && eq(name,"into_iter") && recv && *recv=='&') return recv;
-    if (eq(name,"format")||eq(name,"to_string")) return "String";
+    if (eq(name,"format") || (eq(name,"to_string") && (method || !target || target->path_len<2 || !eq(target->path_segs[0],"serde_json")))) return "String";
     if (eq(name,"vec")) return "Vec";
     if (eq(name,"panic") || eq(name,"todo") || eq(name,"unreachable") || eq(name,"unimplemented")) return "!";
     if (!method && target && (eq(target->str_val,"process::exit") || eq(target->str_val,"std::process::exit"))) return "!";
