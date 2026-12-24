@@ -624,7 +624,7 @@ static bool is_copied(Lower *l,int id) {
     MirLocal *v=&l->f->locals[id];
     if (v->is_copy || v->is_linear || l->f->ast_item->generic_count) return v->is_copy;
     TypeExpr *t=v->full;
-    if (t && (t->kind==TY_TUPLE || eq(t->name,"Option") || eq(t->name,"Result")) && copied(l,t)==1) v->is_copy=true;
+    if (t && (t->kind==TY_TUPLE || t->kind==TY_ARRAY || eq(t->name,"Option") || eq(t->name,"Result")) && copied(l,t)==1) v->is_copy=true;
     return v->is_copy;
 }
 static void transfer(Lower *l,int dst,int src,Expr *e) {

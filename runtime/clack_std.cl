@@ -2943,6 +2943,21 @@ impl Display for FromUtf8Error { fn fmt(&self, f: &mut Formatter) -> Result<(), 
 impl Debug for FromUtf8Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("FromUtf8Error {{ bytes: {:?}, error: {} }}", self.bytes, self.utf8_error().debug__())) } }
 impl Error for FromUtf8Error {}
 pub fn string__from_utf8(b: Vec<u8>) -> Result<String, FromUtf8Error> { let at = clack_std_pure_utf8_to(&b); if at == b.len() { Ok(clack_std_pure_text(&b)) } else { Err(FromUtf8Error { bytes: b, at: at }) } }
+pub struct FromUtf16Error { odd: bool }
+impl Display for FromUtf16Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("invalid utf-16: lone surrogate found") } }
+impl Debug for FromUtf16Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("FromUtf16Error(())") } }
+impl Error for FromUtf16Error {}
+// The character at `i` and how many numbers it takes; none where half of a pair stands alone.
+fn string__utf16_at(b: &[u16], i: usize) -> (Option<char>, usize) {
+    let n = b[i] as u32;
+    if n < 55296 || n > 57343 { return (char::from_u32(n), 1); }
+    if n > 56319 || i + 1 >= b.len() { return (None, 1); }
+    let m = b[i + 1] as u32;
+    if m < 56320 || m > 57343 { return (None, 1); }
+    (char::from_u32(65536 + ((n - 55296) << 10) + (m - 56320)), 2)
+}
+pub fn string__from_utf16(b: &[u16]) -> Result<String, FromUtf16Error> { let mut s = String::new(); let mut i = 0; while i < b.len() { let (c, n) = string__utf16_at(b, i); match c { Some(c) => { s.push(c); } None => { return Err(FromUtf16Error { odd: true }); } } i += n; } Ok(s) }
+pub fn string__from_utf16_lossy(b: &[u16]) -> String { let mut s = String::new(); let mut i = 0; while i < b.len() { let (c, n) = string__utf16_at(b, i); match c { Some(c) => { s.push(c); } None => { s.push_str("\u{FFFD}"); } } i += n; } s }
 pub fn string__from_utf8_lossy(b: &[u8]) -> String { clack_std_pure_utf8_lossy(&clack_std_pure_text(b)) }
 
 //@mod std::str
