@@ -183,6 +183,11 @@ static Root cut_from(Views *v,Expr *e) {
     }
 }
 /* A text, or an option of some, that is a part of others and goes on. `cut`: it is made here, and can as well be made as a copy. */
+/* `&s` of a text of its own, or a parameter: code generation has always known that those belong to somebody else. */
+static bool as_before(Views *v,Expr *e,Root from) {
+    while (e->kind==EXPR_UNARY && (e->op==TOK_AMP || e->op==TOK_STAR)) e=operand(e);
+    Held *h=held_as(v,e); return from==OWN_PLACE || (h && h->param && lent_text(h->type));
+}
 static void part_goes(Views *v,Expr *e,Goes to,Root from,bool cut) {
     bool views=from==LASTS || from==OWN_PLACE;
     if (to.how==PLACED) {
@@ -190,7 +195,7 @@ static void part_goes(Views *v,Expr *e,Goes to,Root from,bool cut) {
         if (views && to.stays && !v->fn->stores_texts) v->fn->stores_texts=v->changed=true;
         if (views && only_views(to.texts)) mark(v,e,TEXT_VIEW); else if (!cut) mark(v,e,TEXT_COPY);
     } else if (to.how==LOOKED_AT) { if (cut && from!=COPIED) mark(v,e,TEXT_VIEW); }
-    else if (!cut) mark(v,e,to.how==TO_C?TEXT_ZERO:TEXT_COPY);
+    else if (!cut && (to.how==TO_C || !as_before(v,e,from))) mark(v,e,to.how==TO_C?TEXT_ZERO:TEXT_COPY);
 }
 static void binds_texts(Views *v,Pattern *p,TypeExpr *t,unsigned char *from,bool mut) {
     if (!p) return;
@@ -317,9 +322,9 @@ static void method_goes(Views *v,Expr *e,Goes to) {
     if ((!whole || !complete(whole) || (eq(whole->name,"Vec") && !whole->arg_count)) && eq(t,"Vec") && eq(n,"push") && e->arg_count==1 && is_text(v,e->args[0]) && list_goes(v,e,on,to)) return;
     text_goes(v,on,on->kind==EXPR_IDENT || on->kind==EXPR_FIELD?looked:kept);
     { unsigned char *in=texts_in(v,on); if (in && (*in&A_VIEW)) comes(v,to_place(in),NOT_KNOWN); }  /* what this does with the texts in it is not known */
-    static const char *const known[]={"Vec","Map","Option","Result",NULL};
+    static const char *const known[]={"Vec","Map","Option","Result",NULL},*const finds[]={"get","get_mut","contains_key","contains","remove",NULL};
     bool followed=whole?whole->kind!=TY_NAMED || one_of_these(whole->name,known):!untold(t);
-    for (int i=0;i<e->arg_count;i++) { text_goes(v,e->args[i],kept); if (!followed) out_of_sight(v,e->args[i]->full,0); }
+    for (int i=0;i<e->arg_count;i++) { text_goes(v,e->args[i],eq(t,"Map") && one_of_these(n,finds)?looked:kept); if (!followed) out_of_sight(v,e->args[i]->full,0); }
     comes(v,to,is_number(e)?0:NOT_KNOWN);
 }
 static void place_goes(Views *v,Expr *e,Goes to) {
