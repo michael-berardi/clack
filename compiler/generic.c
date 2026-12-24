@@ -4107,8 +4107,10 @@ static void finish_pattern(G *g, Pattern *p) {
     for (int i = 0; i < p->sub_count; ++i) finish_pattern(g, p->subpats[i]);
 }
 static T *parted_type(G *g, Expr *e) { T *t = e ? settled(g, e->known) : NULL; return t && !open_part(t) ? conc(g, t) : NULL; }
+static bool starts_empty(Expr *e);
 static void finish(G *g, Expr *e) {
     if (!e) return;
+    if (starts_empty(e)) e->empty_of = parted_type(g, e);
     struct Site *s = e->site;
     if (s && s->what == DO_KEEP && s->kept->value) captures(g, s->kept);
     if (s && s->what == DO_TASK && !e->task_moves) { Body b = {.k = NEW(Kept), .arm = e}; b.k->env = s->env; e->arm_uses = NULL; walk(g, &b, operand(e), MOVE, false); }

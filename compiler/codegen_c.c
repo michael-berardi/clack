@@ -699,7 +699,7 @@ static Text no_tuple(CG *g,Text t) {
     return no_tuple(g,fmt(g,"%.*s_%s",(int)(at-t),t,at+5));
 }
 static Text hint(CG *g,Expr *e) { return e && known(e->resolved_type) && !eq(e->resolved_type+strspn(e->resolved_type,"&"),"tuple")?whole(g,no_tuple(g,canon(g,e->resolved_type))):NULL; }
-static Text made(CG *g,Expr *e) { return opened(g,hint(g,e),e,true); }  /* what e makes: the type checker leaves inner parts open too */
+static Text made(CG *g,Expr *e) { Text t=hint(g,e); if (e && e->empty_of && (!t || unsaid(t))) t=type(g,e->empty_of); return opened(g,t,e,true); }  /* what e makes: the type checker leaves inner parts open too */
 static Text prefer(Text t,Text fallback) { return known(t) && !empty(t)?t:fallback; }
 /* Generate type-specific glue only for types that own runtime storage.
  * Vec/Map erase their element type at the C boundary, and the runtime only
