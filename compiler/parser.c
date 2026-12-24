@@ -2583,6 +2583,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
                 else if (!strcmp(e->method_name, "block_on")) e->args[0] = awaited(p, arg);
             }
             by_range(p, e);
+            if (!strcmp(e->method_name, "split") && e->arg_count == 1 && e->args[0]->kind == EXPR_CLOSURE) library_name(p, "split_by__");  /* perhaps of a list */
             if (!strcmp(e->method_name, "rev") || !strcmp(e->method_name, "next_back")) library_name(p, "from_end__");
             if (left->kind == EXPR_RANGE && e->arg_count == 1 && !strcmp(e->method_name, "contains")) return finish(p, in_range(p, left, e->args[0]));
             finish(p, e);

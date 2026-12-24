@@ -1917,7 +1917,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         struct Site *s = e->site; Expr *of = callee(e), *f_ = e->args[0], *to = name_expr(g, "array_map__", e->span); to->names_item = true;
         *e = *call_expr(g, to, of, e->span); ADD(e->args, e->arg_count, f_); e->site = s; return infer_any(g, e, want);
     }
-    if (element(base) && callee(e) && ((callee(e)->kind == EXPR_CALL && !of_iter(callee(e))) || callee(e)->kind == EXPR_IDENT || (callee(e)->kind == EXPR_METHOD_CALL && eq(name_of(callee(e)), "split_by__"))) && g->fn && !in_library(g, g->fn)) {  /* an iterator that was kept, or that a closure gave: it is a list here */
+    if (element(base) && callee(e) && ((callee(e)->kind == EXPR_CALL && !of_iter(callee(e))) || callee(e)->kind == EXPR_IDENT) && g->fn && !in_library(g, g->fn)) {  /* an iterator that was kept, or that a closure gave: it is a list here */
         static const char *const going[] = {"any","all","count","filter","map","position","find","filter_map","find_map","fold","sum","product","enumerate","zip","chain","skip","take_while","skip_while","map_while","for_each","flat_map","collect","max_by_key","min_by_key","max_by","min_by","rev","cloned","copied","try_for_each","partition","peekable","next",NULL};
         for (int i = 0; going[i]; ++i) if (eq(n, going[i]) && (callee(e)->kind != EXPR_IDENT || !goes_on(n)) && !find_method(g, base, n, NULL, &f)) { Expr *of = method_expr(g, callee(e), "into_iter", NULL, e->span); if (e->lhs) e->lhs = of; e->callee = of; T *t = infer(g, of, NULL); return method_on(g, e, t, want, done); }
     }
@@ -1961,7 +1961,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         if (taken && (base->arg_count < 2 || !json_value(g, base->args[1]))) break;
         if (eq(n, "last") && walks(g, callee(e)) && !(callee(e)->kind == EXPR_METHOD_CALL && eq(name_of(callee(e)), "iter"))) break;  /* the last that comes */
         if ((!taken && told && !is_open(told) && told->kind != TY_REF && strncmp(lending[i].fn, "option_", 7)) || (e->arg_count && e->args[0]->kind == EXPR_RANGE)) break;  /* a copy is asked for */
-        if (e->arg_count && !strncmp(lending[i].fn, "option_", 7)) { e->method_name = e->str_val = (char *)lending[i].fn; return method_on(g, e, on, want, done); }
+        if (e->arg_count && !strncmp(lending[i].fn, "option_", 7)) { e->method_name = e->str_val = (char *)lending[i].fn; return method_on(g, e, opened ? base : on, want, done); }
         Expr *of = callee(e), *f_ = name_expr(g, lending[i].fn, e->span); f_->names_item = true; struct Site *s = e->site; Span at = e->span; Expr *arg = e->arg_count ? e->args[0] : NULL, *second = e->arg_count > 1 ? e->args[1] : NULL;
         if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, lending[i].mut, of); lent->known = ref(g, base, lending[i].mut); of = lent; }
         memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->callee = f_; e->span = at; e->site = s; ADD(e->args, e->arg_count, of); if (arg) ADD(e->args, e->arg_count, arg); if (second) ADD(e->args, e->arg_count, second);
@@ -2054,7 +2054,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     }
     if (type_item(g, base) && !field_of(g, base, n) && !eq(n, "clone")) {  /* a method of what it derefs to */
         Expr *look_ = callee(e); T *to = dereferenced(g, &look_, base, false);
-        if (to) { bool there = find_method(g, plain(to), n, NULL, &f); return method_on(g, e, base_dereferenced(g, e, on, there ? changes_it(&f, n) : clack_mutates_receiver(n) || eq(n, "get_or_insert_with") || eq(n, "retain") || eq(n, "sort_by") || eq(n, "sort_by_key") || eq(n, "sort_unstable_by") || eq(n, "sort_unstable_by_key")), want, done); }
+        if (to) { bool there = find_method(g, plain(to), n, NULL, &f); return method_on(g, e, base_dereferenced(g, e, on, there ? changes_it(&f, n) : clack_mutates_receiver(n) || (eq(n, "replace") && e->arg_count == 1 && is(plain(to), "Option")) || eq(n, "get_or_insert_with") || eq(n, "retain") || eq(n, "sort_by") || eq(n, "sort_by_key") || eq(n, "sort_unstable_by") || eq(n, "sort_unstable_by_key")), want, done); }
     }
     T *field = field_of(g, base, n), *args, *ret;
     (void)field; (void)args; (void)ret;
@@ -3721,7 +3721,9 @@ static void walk(G *g, Body *b, Expr *e, How how, bool bare) {
         of = callee(e);
         if (of) walk(g, b, of, to_be_called(g, of, e->site), true);
         bool waits = b->arm && of && name_of(of) && eq(last(name_of(of)), "__await");  /* what an arm waits for stays where it is: another turn may go on waiting */
-        for (int i = 0; i < e->arg_count; ++i) walk(g, b, e->args[i], waits ? READ : MOVE, false);
+        const char *made = of && of->path_len == 2 && eq(of->path_segs[0], "serde_json") ? of->path_segs[1] : NULL;
+        bool looks = made && strlen(made) > 2 && eq(made + strlen(made) - 2, "__");  /* what `json!` is made of takes references */
+        for (int i = 0; i < e->arg_count; ++i) walk(g, b, e->args[i], waits || looks ? READ : MOVE, false);
         b->in = save; return;
     case EXPR_METHOD_CALL:
         walk(g, b, callee(e), e->of_range && how == MUT ? MUT : receiver(g, e), true);  /* `&mut v[a..b]` changes v */

@@ -3399,7 +3399,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     for (int i=0;i<out_prog->impl_count && !abstract;i++) for (int j=0;j<out_prog->all_impls[i]->method_count;j++) {
         const char *n=out_prog->all_impls[i]->methods[j]->name; abstract|=eq(n,"iter") || eq(n,"iter_mut") || eq(n,"into_iter") || eq(n,"find") || eq(n,"rfind");
     }
-    out_prog->whole=abstract;
+    out_prog->whole=abstract && methods;
     if (abstract) traits_of_language(&s,methods);
     ordering(&s);
     unique_names(&s);

@@ -1246,6 +1246,10 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
             int field=local(l,NULL,"_",p->subpats[i]->span,false,false);
             MirInst *project=emit(l,MIR_NOP,field,value,-1,e);
             project->str_val="project"; project->int_val=i;
+            if (p->kind==PAT_ENUM && p->sub_count==1 && !p->field_names) {
+                const char *v=p->variant?p->variant:p->name,*n=v; for (const char *c=v;c && *c;c++) if (*c==':') n=c+1;
+                TypeExpr *of=behind_refs(full_type(l,value)); if (of && of->kind==TY_NAMED && eq(of->name,"Result") && (eq(n,"Ok") || eq(n,"Err"))) project->variant=n;
+            }
             project->part=p->kind==PAT_TUPLE?numbered(l,i):p->field_names?p->field_names[i]:NULL;
             if (p->kind==PAT_SLICE) project->part=NULL;
             TypeExpr *whole=full_type(l,value);
@@ -1469,9 +1473,11 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
             l->b=no; continue;
         } else if (p && binding && arm->guard && v>=0 && open_block(l) && !e->peeks && !is_copied(l,v) && !l->f->locals[v].is_linear && !l->f->ast_item->generic_count && only_one(l->s,full_type(l,v))==0) {
             l->f->locals[v].is_copy=true; bind_pattern(l,p,ty(scrut),v,scrut,false,true); l->f->locals[v].is_copy=false; whole_later=true;  /* the same for a name for all of it */
-        } else if (p && p->kind!=PAT_OR && (binding || p->sub_count))
+        } else if (p && p->kind!=PAT_OR && (binding || p->sub_count)) {
             /* A guard only looks: what the pattern takes is taken once it has said yes. */
+            if (v>=0 && !l->f->locals[v].is_linear && names_shared(l,v,scrut)) l->f->locals[v].is_copy=true;
             bind_pattern(l,p,ty(scrut),!e->peeks && !binds_copies(l,scrut) && binds_out(l,p,full_type(l,v))?take(l,v,scrut,TO_A_PATTERN):v,scrut,false,arm->guard || e->peeks);
+        }
         if (arm->guard) {
             for (Scope *sc=l->scope;sc && sc!=outer;sc=sc->prev) if (!e->peeks) l->f->locals[sc->id].only_looked=true;
             Scope *named=l->scope; int guard=lower(l,arm->guard), body=block(l);
@@ -1556,7 +1562,7 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
     e->refs=false;
     for (int i=0;i<e->exit_count;i++) { const char *t=ty(e->exits[i]); e->refs|=*t=='&' && strncmp(t,"&mut ",5) && !eq(t,"&str"); }
     if (dst>=0 && want && want->kind==TY_REF && complete(want)) typed(l,dst,want);
-    Loop loop={head,exit,l->scope,l->loop,e,dst,want,owed}; l->loop=&loop;  /* what it goes over is still there after a `continue` */
+    Loop loop={head,exit,l->scope,l->loop,e,dst,want,owed}; l->loop=&loop;  /* what was made for the list stays when a round ends early, and ends after the loop */
     jump(l,head); l->b=head;
     emit(l,MIR_NOP,-1,held,-1,e)->str_val="loop_head";
     if (e->invariant_expr) emit(l,MIR_INVARIANT,-1,-1,-1,e->invariant_expr);
@@ -2304,7 +2310,8 @@ static bool can_assign(Lower *l,Expr *place) {
     int root=local_named(l,e);
     if (knew || (root>=0 && l->f->locals[root].is_mut)) return true;
     if (root<0 && e && (e->kind==EXPR_IDENT || e->kind==EXPR_PATH)) return true;  /* a static */
-    if (e && (e->kind==EXPR_CALL || e->kind==EXPR_METHOD_CALL)) return true;  /* what a call gives is nobody else's: a MutexGuard, a RefMut */
+    /* What a call gives is nobody else's: a MutexGuard, a RefMut; and so is what comes out of a `?` or a block. */
+    if (e && (e->kind==EXPR_CALL || e->kind==EXPR_METHOD_CALL || e->kind==EXPR_TRY || e->kind==EXPR_BLOCK || e->kind==EXPR_MATCH || e->kind==EXPR_IF || e->kind==EXPR_UNSAFE)) return true;
     if (!l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL3008",place->span,"assignment to an immutable place","Use let mut or a mutable reference.");
     return false;
 }
@@ -2557,6 +2564,7 @@ static int lower_any(Lower *l,Expr *e) {
             bool bare=x>=0 && (spent || !l->f->locals[x].is_linear) && ((all && all->kind==TY_NAMED && (eq(all->name,"Option") ||
                 (eq(all->name,"Result") && all->arg_count>1 && !type_refs(l->s,all->args[1],&seen)))) || (back && !type_refs(l->s,back,&more)));
             int out=x;
+            if (!bare && x>=0 && all && all->kind==TY_NAMED && eq(all->name,"Result")) { MirInst *failed=emit(l,MIR_NOP,-1,x,-1,e); failed->str_val="failed"; failed->variant="Err"; }
             if (bare) { out=local(l,NULL,"_",e->span,false,false); emit(l,MIR_NOP,out,-1,-1,e); }
             if (l->here) finish_here(l,out,e); else finish(l,out,e);
             l->b=ok;
@@ -2808,7 +2816,8 @@ static State *next_waiting(Borrow *bc) {
     }
     return NULL;
 }
-/* Each block after all that lead to it, but for the ways back of loops. */
+/* Each block after all that lead to it, but for the ways back of loops; and what is in a loop before what comes after it, or each loop
+ * would have all that follows looked at once more. */
 static void in_order(Borrow *bc) {
     MirFunc *f=bc->l->f; int n=f->block_count,put=n,top=0; Arena *a=bc->l->a;
     int *stack=arena_alloc(a,sizeof(int)*(size_t)(n+1)); unsigned char *been=arena_alloc(a,(size_t)n+1); memset(been,0,(size_t)n+1);
@@ -2817,7 +2826,7 @@ static void in_order(Borrow *bc) {
     bc->waiting=arena_alloc(a,sizeof(State *)*(size_t)n); memset(bc->waiting,0,sizeof(State *)*(size_t)n);
     stack[top++]=0; been[0]=1;
     while (top) {
-        MirBlock *b=&f->blocks[stack[top-1]]; int to[2]={b->target_true,b->target_false},next=-1;
+        MirBlock *b=&f->blocks[stack[top-1]]; int to[2]={b->target_false,b->target_true},next=-1;
         while (been[b->id]<=2 && next<0) { int t=to[been[b->id]++-1]; if (t>=0 && !been[t]) next=t; }
         if (next>=0) { been[next]=1; stack[top++]=next; continue; }
         put--; bc->order[b->id]=put; bc->block_at[put]=b->id; top--;
@@ -2946,6 +2955,7 @@ static int part_number(Borrow *bc,const char *n) {
 static bool overlap(Borrow *bc,int part,int other) {
     if (!part || !other || part==other) return true;
     const char *a=bc->parts[part-1],*b=bc->parts[other-1];
+    if ((*a=='?')!=(*b=='?')) return true;  /* `?Ok` says which kind of result it is, and nothing of a field */
     while (*a && *a==*b) a++,b++;
     return (!*a && *b=='.') || (!*b && *a=='.');  /* one is a part of the other */
 }
@@ -2973,6 +2983,15 @@ static int placed(Borrow *bc,int set,int part) {
     if (!part) return set;
     int kept=0;
     for (int j=set;j;j=bc->nodes[j].next) { LoanNode v=bc->nodes[j]; v.at=part; kept=include(bc,kept,v); }
+    return kept;
+}
+/* The loans of a result that is an `Ok` here, or an `Err`: nothing of what the other one would have referred to. */
+static int of_variant(Borrow *bc,int set,const char *variant) {
+    if (!variant) return set;
+    int part=part_number(bc,eq(variant,"Ok")?"?Ok":"?Err"),kept=0; bool all=true;
+    for (int j=set;j;j=bc->nodes[j].next) all&=overlap(bc,bc->nodes[j].at,part);
+    if (all) return set;
+    for (int j=set;j;j=bc->nodes[j].next) if (overlap(bc,bc->nodes[j].at,part)) kept=include(bc,kept,bc->nodes[j]);
     return kept;
 }
 /* A loan of the place itself, as opposed to one of what it refers to. */
@@ -3376,6 +3395,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         }
         Place value={.status=INIT};
         int part=part_number(bc,in->part);
+        if (in->op==MIR_NOP && eq(in->str_val,"failed")) { p[x].loans=of_variant(bc,p[x].loans,in->variant); continue; }
         if (in->op==MIR_NOP && eq(in->str_val,"past")) { if (x>=0 && !lent_directly(bc,p,x)) p[x].loans=0; continue; }
         if (in->op==MIR_NOP && eq(in->str_val,"ended")) { if (x>=0) { if (lent_directly(bc,p,x)) borrow_error(bc,x,in->span,4); p[x].loans=0; } continue; }
         if (in->op==MIR_NOP && eq(in->str_val,"declared")) { if (x>=0) { p[x]=(Place){.status=UNINIT}; off(bc->held,x); } continue; }
@@ -3472,6 +3492,8 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             }
             else if (result->refers) value.loans=payload;
             if (items_copied(in->expr_ref,in->str_val)) value.loans=read_out(bc,value.loans);
+            if ((eq(in->str_val,"Ok") || eq(in->str_val,"Err")) && in->expr_ref->kind==EXPR_CALL && constructor(bc->l,in->expr_ref,in->str_val) && !own_variant(bc->l,in->expr_ref->callee?in->expr_ref->callee:in->expr_ref->lhs,in->str_val))
+                value.loans=placed(bc,value.loans,part_number(bc,eq(in->str_val,"Ok")?"?Ok":"?Err"));
             if (eq(in->str_val,"vec") && in->expr_ref->op==TOK_SEMI && (gives_away(bc,payload) || f->locals[z].is_linear)) borrow_error(bc,z,in->span,f->locals[z].is_linear?1:3);
             given_count=0; owner=-1; payload=0;
         } else if (in->op==MIR_NOP && eq(in->str_val,"aggregate")) {
@@ -3480,6 +3502,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             value.loans=payload; payload=0;
         } else if (z>=0 && x>=0 && in->op==MIR_NOP && (eq(in->str_val,"project") || eq(in->str_val,"next"))) {
             /* A pattern or a loop may bind references into x itself, or copies of what is in there. */
+            int was=p[x].loans; if (in->variant) p[x].loans=of_variant(bc,was,in->variant);
             value.loans=is_ref(bc->l,x)?inexact(bc,in->bin_op==TOK_AMP?read_out(bc,p[x].loans):p[x].loans):in_field(bc,p[x].loans,part,false);
             if (f->locals[z].for_good) value.loans=0;
             else if (f->locals[z].window || in->bin_op==TOK_DOTDOT) value.loans=for_reading(bc,inexact(bc,is_ref(bc->l,x) || f->locals[x].window || f->locals[x].claims?p[x].loans:behind(bc,p[x].loans)));  /* it points into what x refers to */
@@ -3490,6 +3513,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             }
             /* A `&mut` seen through a `&` is good only as long as that `&` is: nobody uses it meanwhile. */
             if (f->locals[z].lent) value.loans=for_reading(bc,inexact(bc,p[x].loans));
+            p[x].loans=was;
         } else if (z>=0 && x>=0 && (in->op==MIR_UNOP || in->op==MIR_INDEX) && text_refs(bc->l->s,f->locals[z].type_name,true)) {
             Expr *e=in->expr_ref;
             bool read=in->op==MIR_INDEX || (e && e->kind==EXPR_FIELD) || dereference(e);
