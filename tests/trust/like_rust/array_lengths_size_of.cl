@@ -1,0 +1,1 @@
+use std::mem::size_of; struct R { x: u32, y: u16 } const Z: usize = size_of::<u32>() * 2; fn main() { let a = [0u8; size_of::<R>()]; let b: [u8; size_of::<u64>()] = [2; 8]; let c = [1u8; Z]; println!("{} {:?} {}", a.len(), b, c.len()); }

@@ -353,6 +353,7 @@ static void trait_list(Parser *p, TypeExpr *into) {
         if (i && clack_callable(into->args[i])) { TypeExpr *t = into->args[0]; into->args[0] = into->args[i]; into->args[i] = t; }  /* `Send + Fn()` */
     }
 }
+static Expr *braced_expr(Parser *p);
 static void type_args(Parser *p, TypeExpr *type) {
     if (kind(p) == TOK_SHL) split_token(p, TOK_LT); else expect(p, TOK_LT);  /* `Vec<<T as Trait>::Item>` */
     while (!angle_end(p)) {
@@ -366,6 +367,9 @@ static void type_args(Parser *p, TypeExpr *type) {
         } else if (kind(p) == TOK_INT_LIT) {  /* what a `const N: usize` stands for */
             arg = NEW(p, TypeExpr); char *n = arena_alloc(p->arena, 24);
             *arg = (TypeExpr){.kind = TY_NAMED, .span = here(p), .name = n}; snprintf(n, 24, "%lld", (long long)take(p)->int_val);
+        } else if (kind(p) == TOK_LBRACE) {  /* `Buf<{ N + 1 }>` */
+            arg = NEW(p, TypeExpr); *arg = (TypeExpr){.kind = TY_NAMED, .span = here(p), .name = "this one", .array_len = -1}; arg->length = braced_expr(p);
+            APPEND(p, p->module->arrays, p->module->array_count, arg);
         } else arg = parse_type(p);
         APPEND(p, type->args, type->arg_count, arg);
         if (!eat(p, TOK_COMMA)) break;

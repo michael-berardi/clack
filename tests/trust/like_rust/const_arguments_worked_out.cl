@@ -1,0 +1,1 @@
+const H: usize = 2; struct Buf<const N: usize> { d: [u8; N] } impl<const N: usize> Buf<N> { fn new() -> Self { Buf { d: [0; N] } } } fn f(b: &Buf<{ H * 2 }>) -> usize { b.d.len() } fn main() { let b: Buf<{ H + 2 }> = Buf::new(); println!("{} {}", f(&b), Buf::<{ H + 1 }>::new().d.len()); let c = Buf::<H>::new(); println!("{}", c.d.len()); }
