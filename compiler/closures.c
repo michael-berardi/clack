@@ -595,6 +595,12 @@ static int uses(X *x,Expr *e,const char *n,bool value) {
         for (int i=0;i<e->arg_count;i++) u|=uses(x,e->args[i],n,true);
         return u;
     }
+    case EXPR_CALL: {
+        const Expr *f=e->callee?e->callee:e->lhs; const char *made=f && f->path_len==2 && eq(f->path_segs[0],"serde_json")?f->path_segs[1]:NULL;
+        if (!made || strlen(made)<3 || !eq(made+strlen(made)-2,"__")) break;
+        for (int i=0;i<e->arg_count;i++) u|=uses(x,e->args[i],n,false);  /* what `json!` is made of takes references */
+        return u;
+    }
     case EXPR_MACRO_CALL: { bool look=one_of(e->method_name,shows); for (int i=0;i<e->arg_count;i++) u|=uses(x,e->args[i],n,!look); return u; }
     case EXPR_CLOSURE: {
         for (int i=0;i<e->closure_param_count;i++) if (renames(e->closure_params[i].pat,n)) return 0;

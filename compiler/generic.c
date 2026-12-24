@@ -3721,7 +3721,9 @@ static void walk(G *g, Body *b, Expr *e, How how, bool bare) {
         of = callee(e);
         if (of) walk(g, b, of, to_be_called(g, of, e->site), true);
         bool waits = b->arm && of && name_of(of) && eq(last(name_of(of)), "__await");  /* what an arm waits for stays where it is: another turn may go on waiting */
-        for (int i = 0; i < e->arg_count; ++i) walk(g, b, e->args[i], waits ? READ : MOVE, false);
+        const char *made = of && of->path_len == 2 && eq(of->path_segs[0], "serde_json") ? of->path_segs[1] : NULL;
+        bool looks = made && strlen(made) > 2 && eq(made + strlen(made) - 2, "__");  /* what `json!` is made of takes references */
+        for (int i = 0; i < e->arg_count; ++i) walk(g, b, e->args[i], waits || looks ? READ : MOVE, false);
         b->in = save; return;
     case EXPR_METHOD_CALL:
         walk(g, b, callee(e), e->of_range && how == MUT ? MUT : receiver(g, e), true);  /* `&mut v[a..b]` changes v */

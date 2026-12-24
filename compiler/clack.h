@@ -912,6 +912,7 @@ typedef struct MirInst {
     double float_val;
     char *str_val;
     char *part;           /* the one field of src1 that is read, lent or written; for a value being put together or taken apart, the field it goes to or comes from; NULL: all of it, or not known */
+    const char *variant;  /* "Ok" or "Err": src1 is a Result, and is this one here */
     Expr *expr_ref;       /* original expression for contract prover */
     Span span;
     bool proved_safe;     /* set ONLY by verify.c when statically discharged */
