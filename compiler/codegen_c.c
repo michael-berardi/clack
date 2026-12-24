@@ -1764,7 +1764,7 @@ static bool reads_param(Item *fn,const MirFunc *f,int i) {
 }
 static bool holds_ends(CG *g,Text t);
 static bool only_reads(CG *g,Item *fn,int i) {
-    if (!g->mir || !fn->body || fn->is_extern_c || fn->is_no_mangle || fn->generic_count || fn->ensures_count || i>=fn->param_count || i>31) return false;
+    if (!g->mir || !fn->body || (fn->is_no_mangle && !fn->is_extern_c) || fn->generic_count || fn->ensures_count || i>=fn->param_count || i>31) return false;
     if (g->own_glue && fn->params[i].type && fn->params[i].type->kind!=TY_REF && one_only(g,type(g,fn->params[i].type))) return false;  /* its `drop` runs in there */
     if (fn->params[i].type && fn->params[i].type->kind!=TY_REF && holds_ends(g,type(g,fn->params[i].type))) return false;  /* others see when the end of a channel goes */
     struct MirOf *m=mir_entry(g,fn); uint32_t bit=(uint32_t)1<<i;
@@ -4492,6 +4492,17 @@ static Text signature(CG *g,Item *fn,Text owner) {
     }
     return fmt(g,"%s %s(%s)",ctype(g,ret_type(g,fn,owner)),symbol(g,fn,owner),*args?args:"void");
 }
+/* C only lends what it calls a function with, and releases it itself. A parameter that is changed, kept or given away in there is a copy. */
+static void own_params(CG *g,Item *fn) {
+    int i=fn->param_count;
+    for (Binding *p=g->params;p;p=p->next) {
+        if (--i<0 || !managed(g,p->val.type) || only_reads(g,fn,i)) continue;
+        if (one_only(g,p->val.type)) { error(g,fn->params[i].span,fmt(g,"C only lends a `%s`, and there is one of it: it has a `drop`. Take a `&` to it",p->val.type)); continue; }
+        Text n=fresh(g);
+        line(g,"%s %s = %s;",ctype(g,p->val.type),n,duplicate(g,p->val.type,p->val.code));
+        p->val.code=n; p->val.param=false; track(g,p->val);
+    }
+}
 static void emit_once(CG *g,Item *fn,Text owner) {
     if (g->header && (!fn->is_pub || !fn->is_extern_c || !fn->is_no_mangle)) return;
     g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->stop_mark=NULL; g->stop_label=NULL; g->lends=g->lends_from=NULL; g->births=0; g->written=false; g->return_vars=NULL; g->return_born=0; g->in_here=false; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
@@ -4509,6 +4520,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     line(g,"%s%s {",seen,sig); g->indent++;
     size_t top=g->out->len;
     for (Binding *p=g->params;p;p=p->next) if (!fn->is_extern_c && !p->val.seen) track(g,p->val);
+    if (fn->is_extern_c) own_params(g,fn);
     if (!empty(g->ret)) line(g,"%s cl_result = {0};",ctype(g,g->ret));
     for (int i=0;i<fn->requires_count;i++) assertion(g,fn->requires_clauses[i],MIR_REQUIRE,"requires");
     bool needs_old=false;
