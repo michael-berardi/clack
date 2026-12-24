@@ -329,6 +329,7 @@ typedef struct MatchArm {
     Expr *guard;
     Expr *body;
     Span span;
+    bool check_only;        /* of a variant that is */
 } MatchArm;
 
 typedef struct Param {
@@ -465,6 +466,7 @@ typedef struct EnumVariant {
     int struct_field_count;
     Span span;
     bool is_default;        /* #[default] */
+    bool check_only;        /* of a type that generic items are only checked with */
 } EnumVariant;
 
 struct Item {

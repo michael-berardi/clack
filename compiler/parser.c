@@ -387,7 +387,7 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->kind = !strcmp(ty->name, "_") ? TY_INFER : TY_NAMED;
         if (kind(p) == TOK_LT && (!cast || cast_arguments(p))) type_args(p, ty);
         if (!strcmp(ty->name, "Box") && ty->arg_count == 1 && ty->args[0]->kind == TY_DYN && to_call(ty->args[0])) { *ty = as_fn(ty->args[0]); ty->span = through(p, start); return ty; }
-        if (!strcmp(ty->name, "Box")) p->module->abstract = true;
+        if (!strcmp(ty->name, "Box") || (!strcmp(ty->name, "Option") && ty->arg_count == 1 && ty->args[0]->kind == TY_REF)) p->module->abstract = true;  /* `v.last()` lends there */
         if (ty->kind == TY_NAMED) APPEND(p, p->module->types, p->module->type_count, ty);
     }
     ty->span = through(p, start);

@@ -1564,7 +1564,7 @@ static Expr *copy_expr(G *g, Expr *e, const Sub *s, bool free_) {
     if (e->field_count) { n->fields = arena_alloc(g->a, sizeof(FieldInit) * (size_t)e->field_count); for (int i = 0; i < e->field_count; ++i) { n->fields[i] = e->fields[i]; n->fields[i].value = copy_expr(g, e->fields[i].value, s, free_); } }
     if (e->stmt_count) { n->stmts = arena_alloc(g->a, sizeof(Stmt *) * (size_t)e->stmt_count); for (int i = 0; i < e->stmt_count; ++i) n->stmts[i] = copy_stmt(g, e->stmts[i], s, free_); }
     if (e->arm_count) n->arms = arena_alloc(g->a, sizeof(MatchArm) * (size_t)e->arm_count);
-    for (int i = 0; i < e->arm_count; ++i) n->arms[i] = (MatchArm){copy_pattern(g, e->arms[i].pat, s), copy_expr(g, e->arms[i].guard, s, free_), copy_expr(g, e->arms[i].body, s, free_), e->arms[i].span};
+    for (int i = 0; i < e->arm_count; ++i) n->arms[i] = (MatchArm){copy_pattern(g, e->arms[i].pat, s), copy_expr(g, e->arms[i].guard, s, free_), copy_expr(g, e->arms[i].body, s, free_), e->arms[i].span, e->arms[i].check_only};
     n->cast_type = inst(g, e->cast_type, s); n->closure_ret = inst(g, e->closure_ret, s);
     if (e->closure_param_count) { n->closure_params = arena_alloc(g->a, sizeof(Param) * (size_t)e->closure_param_count); for (int i = 0; i < e->closure_param_count; ++i) { n->closure_params[i] = e->closure_params[i]; n->closure_params[i].type = inst(g, e->closure_params[i].type, s); } }
     if (e->on_type) { n->on_type = inst(g, e->on_type, s); if (e->on_type->of_trait) { T *t = NEW(T); *t = *resolve(n->on_type); t->of_trait = inst(g, e->on_type->of_trait, s); n->on_type = t; } }
@@ -1981,11 +1981,11 @@ static void dispatch(G *g) {
     for (Dyn *d = g->dyns; d; d = d->next) for (int way = 0; way < 3; ++way) {
         Item *it = d->item[way];
         if (!it) continue;
-        it->variants = NULL; it->variant_count = 0;
-        for (int i = 0; i < d->count; ++i) { EnumVariant v = {.name = fmt(g, "V%d", i), .span = it->span}; ADD(v.tuple_types, v.tuple_count, given_as(g, d, i, way)); ADD(it->variants, it->variant_count, v); }
+        it->variants = NULL; it->variant_count = 0; bool real = false;
+        for (int i = 0; i < d->count; ++i) { EnumVariant v = {.name = fmt(g, "V%d", i), .span = it->span, .check_only = only_checked(g, d->of[i])}; real |= !v.check_only; ADD(v.tuple_types, v.tuple_count, given_as(g, d, i, way)); ADD(it->variants, it->variant_count, v); }
         static const struct { int way, of; const char *name; } more[] = {{1, 0, "OfBox"}, {1, 2, "OfMut"}, {2, 0, "OfBox"}, {2, 2, "Again"}};
-        for (int i = 0; i < 4; ++i) if (more[i].way == way && d->item[more[i].of]) { EnumVariant v = {.name = (char *)more[i].name, .span = it->span}; ADD(v.tuple_types, v.tuple_count, ref(g, named(g, d->item[more[i].of]->name, 0, NULL, NULL), way == 2)); ADD(it->variants, it->variant_count, v); }
-        if (!it->variant_count) { EnumVariant v = {.name = "None_", .span = it->span}; ADD(it->variants, it->variant_count, v); }
+        for (int i = 0; i < 4; ++i) if (more[i].way == way && d->item[more[i].of]) { real = true; EnumVariant v = {.name = (char *)more[i].name, .span = it->span}; ADD(v.tuple_types, v.tuple_count, ref(g, named(g, d->item[more[i].of]->name, 0, NULL, NULL), way == 2)); ADD(it->variants, it->variant_count, v); }
+        if (!real) { EnumVariant v = {.name = "None_", .span = it->span}; ADD(it->variants, it->variant_count, v); }
     }
     for (DynFn *f = g->dyn_fns; f; f = f->next) {
         if (f->built) continue;
@@ -2000,7 +2000,7 @@ static void dispatch(G *g) {
                 Item *to = f->of->item[eq(v->name, "OfBox") ? 0 : 2], *fn = dyn_fn(g, f->of->type, eq(v->name, "OfBox") ? 0 : 2, f->like, f->trait);
                 (void)to; body = arm_body(g, f, fn->name, name_expr(g, "x__", at)); body->known = f->fn->ret_type ? f->fn->ret_type : unit(g);
             }
-            MatchArm arm = {.pat = p, .body = body, .span = at}; ADD(m->arms, m->arm_count, arm);
+            MatchArm arm = {.pat = p, .body = body, .span = at, .check_only = v->check_only}; ADD(m->arms, m->arm_count, arm);
         }
         f->fn->body = node(g, EXPR_BLOCK, at); f->fn->body->tail_expr = m;
         work(g, f->fn, self);
@@ -2383,6 +2383,14 @@ void clack_generics_checked(Arena *arena, SemaProgram *p, MirProgram *mir) {
     for (int i = 0; i < mir->func_count; ++i) if (!mir->funcs[i].ast_item->check_only) mir->funcs[k++] = mir->funcs[i];
     mir->func_count = k;
     for (int i = 0; i < p->impl_count; ++i) p->all_impls[i]->method_count = kept(p->all_impls[i]->methods, p->all_impls[i]->method_count);
+    /* Types that were only checked with leave the `dyn` enums, too. */
+    for (int i = 0; i < p->enum_count; ++i) { Item *it = p->all_enums[i]; int n = 0; for (int j = 0; j < it->variant_count; ++j) if (!it->variants[j].check_only) it->variants[n++] = it->variants[j]; it->variant_count = n; }
+    for (int i = 0; i < p->fn_count; ++i) {
+        Expr *m = p->all_fns[i]->body ? p->all_fns[i]->body->tail_expr : NULL; int n = 0;
+        if (!m || m->kind != EXPR_MATCH) continue;
+        for (int j = 0; j < m->arm_count; ++j) if (!m->arms[j].check_only) m->arms[n++] = m->arms[j];
+        m->arm_count = n;
+    }
     p->fn_count = kept(p->all_fns, p->fn_count); p->struct_count = kept(p->all_structs, p->struct_count);
     p->enum_count = kept(p->all_enums, p->enum_count); p->const_count = kept(p->all_consts, p->const_count);
     clack_index_names(arena, p);

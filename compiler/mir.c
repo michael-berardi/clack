@@ -757,28 +757,33 @@ static bool takes(Lower *l,Pattern *p,TypeExpr *whole) {
 }
 /* `keep`: what is matched stays where it is, as while a guard looks at the names, or in `matches!`. */
 /* A `Json` can be changed through a `&`, unlike everything else. A name for part of one, or of what holds one, stays a copy. */
-static bool holds_json(Lower *l,TypeExpr *t,int depth) {
-    if (!t || depth>6) return true;
+typedef struct Within { const char *name; struct Within *next; } Within;  /* the types that have been looked into */
+static bool json_in(Lower *l,TypeExpr *t,Within **in) {
+    if (!t) return true;
     if (t->kind==TY_NAMED && eq(t->name,"Json")) return true;
     if (t->kind==TY_INFER) return true;
-    for (int i=0;i<t->arg_count;i++) if (holds_json(l,t->args[i],depth+1)) return true;
-    if (t->inner && holds_json(l,t->inner,depth+1)) return true;
-    if (t->kind==TY_NAMED && !t->arg_count) NAMED(i,l->s->types,t->name) {
+    for (int i=0;i<t->arg_count;i++) if (json_in(l,t->args[i],in)) return true;
+    if (t->inner && json_in(l,t->inner,in)) return true;
+    if (t->kind!=TY_NAMED || t->arg_count) return false;
+    for (const Within *w=*in;w;w=w->next) if (eq(w->name,t->name)) return false;  /* a type that has itself in it: the rest of it answers */
+    Within *now=arena_alloc(l->a,sizeof(*now)); *now=(Within){t->name,*in}; *in=now;
+    NAMED(i,l->s->types,t->name) {
         Item *s=struct_at(l->s,i),*en=enum_at(l->s,i);
-        for (int j=0;s && j<s->field_count;j++) if (holds_json(l,s->fields[j].type,depth+1)) return true;
+        for (int j=0;s && j<s->field_count;j++) if (json_in(l,s->fields[j].type,in)) return true;
         for (int j=0;en && j<en->variant_count;j++) {
-            for (int k=0;k<en->variants[j].tuple_count;k++) if (holds_json(l,en->variants[j].tuple_types[k],depth+1)) return true;
-            for (int k=0;k<en->variants[j].struct_field_count;k++) if (holds_json(l,en->variants[j].struct_fields[k].type,depth+1)) return true;
+            for (int k=0;k<en->variants[j].tuple_count;k++) if (json_in(l,en->variants[j].tuple_types[k],in)) return true;
+            for (int k=0;k<en->variants[j].struct_field_count;k++) if (json_in(l,en->variants[j].struct_fields[k].type,in)) return true;
         }
     }
     return false;
 }
+static bool holds_json(Lower *l,TypeExpr *t) { Within *seen=NULL; return json_in(l,t,&seen); }
 /* Whether what is matched is a place behind a `&` that a variable leads to: the names are references into it, as in Rust. */
 static bool window_on(Lower *l,Expr *of,int value) {
     if (!of || value<0 || l->f->ast_item->generic_count) return false;
     if (l->f->locals[value].window) return true;
     TypeExpr *t=full_type(l,value);
-    if (!t || t->kind!=TY_REF || t->is_mut || holds_json(l,t,0)) return false;
+    if (!t || t->kind!=TY_REF || t->is_mut || holds_json(l,t)) return false;
     bool through;
     if (of->kind==EXPR_UNARY && of->op==TOK_AMP) return place_root(l,operand(of),&through)>=0;
     /* A parameter that is a `&` is a pointer. What a variable holds may be a copy that only reads like one. */
@@ -1012,7 +1017,7 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
         }
         else if (binds_copies(l,e->for_iter)) {
             TypeExpr *list=behind_refs(all);
-            e->window=list && (list->kind==TY_ARRAY || list->kind==TY_SLICE || (list->kind==TY_NAMED && eq(list->name,"Vec"))) && window_on(l,e->for_iter,it) && !holds_json(l,list,0);
+            e->window=list && (list->kind==TY_ARRAY || list->kind==TY_SLICE || (list->kind==TY_NAMED && eq(list->name,"Vec"))) && window_on(l,e->for_iter,it) && !holds_json(l,list);
             next->bin_op=TOK_AMP; all=list;
             seen_through(l,fv,all?element_type(l,all):NULL,e->for_iter);
             if (e->window && fv>=0) { l->f->locals[fv].window=true; if (only_one(l->s,full_type(l,fv))!=1) l->f->locals[fv].is_copy=true; }
