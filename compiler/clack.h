@@ -398,6 +398,7 @@ typedef struct Param {
     unsigned char lent;   /* of an arm of join! or select!: the place of the caller, 1 to look at, 2 to change */
     bool passed;          /* of an arm: it gets the caller's reference */
     bool taken;           /* of an arm: it was given to it */
+    bool lasts;           /* all that it refers to is there as long as the program runs: `T: 'static`, `&'static self` */
     Span span;
 } Param;
 

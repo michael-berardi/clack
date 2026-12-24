@@ -21,7 +21,7 @@ for san in address thread; do
   fi
 done
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-for name in tasks tasks_values tasks_exits tasks_channels tasks_races tasks_closures tasks_linear tasks_generic tasks_closure_values tasks_std tasks_names tasks_net tasks_arms; do for cc in "" release $checkers; do
+for name in tasks tasks_values tasks_exits tasks_channels tasks_races tasks_closures tasks_linear tasks_generic tasks_closure_values tasks_std tasks_names tasks_net tasks_arms tasks_futures; do for cc in "" release $checkers; do
   rm -rf "$tmp/run"; mkdir "$tmp/run"
   case "$cc" in
     "") "$clack" build -o "$tmp/a" "$root/tests/trust/$name.cl" ;;

@@ -4926,6 +4926,12 @@ static Text body_type(CG *g,Item *task) {
     }
     return found?settled(g,found):NULL;
 }
+/* `f` of an `f: F` with `F: 'static`: whoever calls has shown that what it refers to lasts (mir.c). */
+static bool static_param(CG *g,const Expr *e) {
+    if (e->kind!=EXPR_IDENT || !g->fn) return false;
+    for (int i=0;i<g->fn->param_count;i++) if (g->fn->params[i].lasts && eq(g->fn->params[i].name,e->str_val)) return true;
+    return false;
+}
 /* A spawn: what the body uses goes into a block of memory, and the thread calls the body with it. */
 static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
     Item *task=closure->task;
@@ -4961,7 +4967,7 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
             continue;
         }
         x=x.type && *x.type=='&'?copy(g,deref(g,x)):x;
-        if (has_inside(g,x.type,REFERENCES)) {
+        if (has_inside(g,x.type,REFERENCES) && !static_param(g,closure->args[i])) {
             error(g,closure->args[i]->span,fmt(g,"a task cannot use this: %s holds a reference, and what it refers to may be gone or change while the task runs",x.type));
             return unit();
         }

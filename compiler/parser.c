@@ -29,7 +29,7 @@ typedef struct Inner {
     const char *name;
     char *known;
 } Inner;
-typedef struct TypeParam { struct TypeParam *up; const char *name; } TypeParam;
+typedef struct TypeParam { struct TypeParam *up; const char *name; bool lasts; /* `T: 'static` */ } TypeParam;
 typedef struct Parser {
     TypeParam *params, *lifetimes;  /* those that are known here */
     Arena *arena;
@@ -311,7 +311,7 @@ static bool is_param(Parser *p, const char *n) {
 }
 static void add_param(Parser *p, TypeParam **list, const char *n) {
     TypeParam *t = NEW(p, TypeParam);
-    *t = (TypeParam){*list, n}; *list = t;
+    *t = (TypeParam){*list, n, false}; *list = t;
 }
 /* What a reference to another lifetime would mean is worked out by the borrow checker from what the function does, so the names say nothing it
  * needs. They must exist all the same. */
@@ -334,10 +334,11 @@ static bool marks(const TypeExpr *t) {
     return false;
 }
 static void trait_list(Parser *p, TypeExpr *into) {
-    bool outlives = false;
+    bool outlives = false, lasts = false;
     do {
         if (kind(p) != TOK_IDENT && kind(p) != TOK_LABEL && kind(p) != TOK_QUESTION && kind(p) != TOK_LPAREN && kind(p) != TOK_FOR && kind(p) != TOK_COLONCOLON) break;
-        if (lifetime(p)) { outlives = true; continue; }
+        bool always = kind(p) == TOK_LABEL && text_is(look(p, 0), "'static");
+        if (lifetime(p)) { outlives = true; lasts |= always; continue; }
         bool around = eat(p, TOK_LPAREN);
         bool loose = eat(p, TOK_QUESTION);  /* `?Sized` asks for nothing */
         TypeExpr *t = trait_type(p);
@@ -345,6 +346,7 @@ static void trait_list(Parser *p, TypeExpr *into) {
         if (!loose) APPEND(p, into->args, into->arg_count, t);
         p->module->abstract |= !clack_callable(t) && strcmp(t->name, "Send") && strcmp(t->name, "Sync");
     } while (eat(p, TOK_PLUS));
+    into->lasts = lasts; if (into->kind == TY_DYN) into->outlives = outlives && !lasts;
     for (int i = 0; i < into->arg_count; ++i) {
         into->args[i]->outlives = outlives;
         if (i && clack_callable(into->args[i])) { TypeExpr *t = into->args[0]; into->args[0] = into->args[i]; into->args[i] = t; }  /* `Send + Fn()` */
@@ -353,6 +355,7 @@ static void trait_list(Parser *p, TypeExpr *into) {
 static void type_args(Parser *p, TypeExpr *type) {
     expect(p, TOK_LT);
     while (!angle_end(p)) {
+        if (kind(p) == TOK_LABEL && !text_is(look(p, 0), "'static")) type->outlives = true;
         if (lifetime(p)) { if (!eat(p, TOK_COMMA)) break; continue; }
         TypeExpr *arg;
         if (kind(p) == TOK_IDENT && look(p, 1)->kind == TOK_EQ) {  /* `Item = T` */
@@ -516,6 +519,7 @@ static TypeExpr *trait_type(Parser *p) {
 static void bounds(Parser *p, Item *it, TypeExpr *of) {
     TypeExpr all = {0};
     trait_list(p, &all);
+    if (all.lasts && of->name) for (TypeParam *t = p->params; t; t = t->up) if (!strcmp(t->name, of->name)) { t->lasts = true; break; }
     for (int i = 0; i < all.arg_count; ++i) {
         struct Bound b = {of, all.args[i]};
         p->module->callables += clack_callable(all.args[i]);
@@ -576,6 +580,7 @@ static void where_clause(Parser *p, Item *it) {
 static Param parameter(Parser *p, bool closure) {
     Param param = {.span = here(p)};
     bool ref = eat(p, TOK_AMP);
+    param.lasts = ref && kind(p) == TOK_LABEL && text_is(look(p, 0), "'static");
     if (ref) lifetime(p);
     param.is_mut = eat(p, TOK_MUT);
     param.is_self = kind(p) == TOK_SELF_LOWER;
@@ -2520,6 +2525,21 @@ static bool visibility(Parser *p) {
     }
     return true;
 }
+/* Whether all that a value of this type refers to is there as long as the program runs, because a `T: 'static` says so: 1; 0: it says nothing
+ * of it; -1: something in there is only lent. */
+static int says_static(Parser *p, const TypeExpr *t) {
+    if (!t) return 0;
+    if (t->kind == TY_IMPL) return t->lasts ? 1 : -1;
+    if (t->kind == TY_DYN) return t->outlives ? -1 : 1;  /* `Box<dyn Fn()>`: 'static, unless something else is said */
+    if (t->kind == TY_FN || t->kind == TY_FNITEM) return 0;
+    if ((t->kind == TY_REF && !t->lasts) || t->kind == TY_ASSOC || t->kind == TY_INFER || (t->kind == TY_NAMED && t->outlives)) return -1;
+    for (TypeParam *of = t->name && (t->kind == TY_PARAM || t->kind == TY_NAMED) ? p->params : NULL; of; of = of->up) if (!strcmp(of->name, t->name)) return of->lasts ? 1 : -1;
+    int all = t->kind == TY_REF ? 1 : 0, in = t->inner ? says_static(p, t->inner) : 0;
+    if (in < 0) return -1;
+    all |= in;
+    for (int i = 0; i < t->arg_count; ++i) { if ((in = says_static(p, t->args[i])) < 0) return -1; all |= in; }
+    return all;
+}
 static void function(Parser *p, Item *it) {
     it->kind = ITEM_FN;
     it->name = name(p);
@@ -2551,6 +2571,7 @@ static void function(Parser *p, Item *it) {
     expect(p, TOK_RPAREN);
     if (eat(p, TOK_ARROW)) it->ret_type = parse_type(p);
     where_clause(p, it);
+    for (int i = 0; i < it->param_count; ++i) if (it->params[i].type) it->params[i].lasts = says_static(p, it->params[i].type) > 0;
     while (kind(p) == TOK_REQUIRES || kind(p) == TOK_ENSURES) {
         bool pre = take(p)->kind == TOK_REQUIRES;
         Expr *clause = braced_expr(p);

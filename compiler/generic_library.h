@@ -489,7 +489,7 @@ static const char *const clack_generic_library[] = {
     "impl<T> Future for T { type Output = T; fn wait__(self) -> T { self } }\n",
     "fn later__<T, F: FnOnce() -> T>(run: F) -> Later__<F> { Later__ { run: run } }\n",
     "/* A thread with a closure: a task that calls it. */\n",
-    "fn thread_spawn__<T, F: FnOnce() -> T>(f: F) -> JoinHandle<T> { std::task::spawn(move || f()) }\n",
+    "fn thread_spawn__<T, F: FnOnce() -> T + 'static>(f: F) -> JoinHandle<T> { std::task::spawn(move || f()) }\n",
     "/* What the types of the library have by themselves. These say what a method takes and gives; the code is the compiler's own. */\n",
     "impl<T> Vec<T> {\n",
     "    fn new() -> Vec<T>; fn with_capacity(n: usize) -> Vec<T>;\n",
