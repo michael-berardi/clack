@@ -1,0 +1,1 @@
+struct D(String); impl Drop for D { fn drop(&mut self) { println!("d{}", self.0); } } fn mk(s: &str) -> D { D(s.to_string()) } fn main() { if let Some(ref mut d) = Some(mk("m")) { d.0.push('x'); println!("{}", d.0); } println!("last"); let D(ref n) = mk("k"); println!("{n}"); }

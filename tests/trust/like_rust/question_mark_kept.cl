@@ -1,0 +1,1 @@
+struct D(String); impl Drop for D { fn drop(&mut self) { println!("d{}", self.0); } } fn mk(s: &str) -> Result<D, String> { Ok(D(s.to_string())) } fn f() -> Result<(), String> { let D(z) = &mut mk("z")?; z.push('!'); println!("{z}"); let y = &mk("y")?; println!("{}", y.0); let D(w) = &mk("w").unwrap(); println!("{w}"); Ok(()) } fn main() { println!("{:?}", f()); }

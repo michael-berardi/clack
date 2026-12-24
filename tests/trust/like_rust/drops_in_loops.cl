@@ -1,0 +1,1 @@
+struct D(String); impl Drop for D { fn drop(&mut self) { println!("d{}", self.0); } } fn mk(s: &str) -> D { D(s.to_string()) } fn main() { for i in 0..2 { match &vec![mk(&format!("{i}a")), mk(&format!("{i}b"))][..] { [a, .., b] => println!("{}{}", a.0, b.0), _ => {} } if let Some(x) = &Some(mk("z")) { if i == 0 { continue; } println!("{}", x.0); } } println!("last"); }
