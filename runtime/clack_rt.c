@@ -2623,7 +2623,15 @@ static char jr_number(ClackJsonIn *in, uint64_t *u, double *f) {
         *f = strtod(copy, NULL);
         free(copy);
     } else json_double(&p, start, f);
-    if (!isfinite(*f)) { jr_syntax(in, in->pos, "number out of range"); return 0; }
+    if (!isfinite(*f)) {
+        /* serde_json stops at the digit with which the exponent no longer fits in 32 bits */
+        size_t at = start;
+        while (at < in->pos && in->s[at] != 'e' && in->s[at] != 'E') ++at;
+        if (++at < in->pos && in->s[at] == '+') ++at;
+        for (int64_t e = 0; at < in->pos; ++at) if ((e = e * 10 + in->s[at] - '0') > INT32_MAX) { ++at; break; }
+        jr_syntax(in, at < in->pos ? at : in->pos, "number out of range");
+        return 0;
+    }
     return 'f';
 }
 /* What stands here instead of `expected`. */
