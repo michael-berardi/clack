@@ -370,13 +370,14 @@ static int by_nature(G *g, T *of, const char *trait) {
     for (int i = 0; i < of->arg_count; ++i) if (!is_open(resolve(of->args[i])) && implements(g, resolve(of->args[i]), named(g, trait, 0, NULL, NULL), NULL, NULL) == NO) return 0;
     return 1;
 }
+static T *param_type(G *g, Param *p, const Sub *s, T *self);
 static bool signature(G *g, T *f, T **args, T **ret) {  /* of something that can be called */
     f = plain(f);
     if (f && f->kind == TY_FN) { T *all = type(g, TY_TUPLE, NULL, NULL); all->args = f->args; all->arg_count = f->arg_count; *args = all; *ret = f->inner ? f->inner : unit(g); return true; }
     if (!f || f->kind != TY_FNITEM) return false;
     Sub s = {f->item->generics, f->args, f->item->generic_count, f->inner, NULL, NULL};
     T *all = type(g, TY_TUPLE, NULL, NULL);
-    for (int i = 0; i < f->item->param_count; ++i) ADD(all->args, all->arg_count, inst(g, f->item->params[i].type, &s));
+    for (int i = 0; i < f->item->param_count; ++i) ADD(all->args, all->arg_count, param_type(g, &f->item->params[i], &s, f->inner));
     *args = all; *ret = f->item->ret_type ? inst(g, f->item->ret_type, &s) : unit(g);
     return true;
 }
@@ -854,6 +855,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         T *in_box = box_of(to);
         if (in_box && in_box->kind == TY_DYN && text(plain(from))) { struct Site *s = e->site; *e = *boxed_text(g, callee(e)); e->site = s; T *is = infer(g, e, to); coerce(g, e, is, to); return to; }
         Expr *of = callee(e); struct Site *s = e->site; Expr *f_ = node(g, EXPR_PATH, e->span);
+        if (json_value(g, to) && resolve(to)->kind == TY_NAMED) { *e = *call_expr(g, path_expr(g, "serde_json", "value__", e->span), of, e->span); e->site = s; return infer(g, e, want); }
         f_->on_type = to; f_->str_val = "From::from"; f_->path_segs = arena_alloc(g->a, 2 * sizeof(char *)); f_->path_segs[0] = "From"; f_->path_segs[1] = "from"; f_->path_len = 2;
         Span at = e->span; memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->callee = f_; e->span = at; e->site = s; ADD(e->args, e->arg_count, of);
         return infer(g, e, want);
@@ -1000,6 +1002,11 @@ static T *macro(G *g, Expr *e, T *want) {
     if (eq(n, "panic") || eq(n, "todo") || eq(n, "unreachable") || eq(n, "unimplemented")) return open(g, NULL);
     return unit(g);
 }
+/* `Value::from(x)` is `json!(x)`. */
+static T *json_from(G *g, Expr *e, T *to) {
+    Expr *f = path_expr(g, "serde_json", "value__", e->span), *x = e->args[0]; struct Site *s = e->site;
+    *e = *call_expr(g, f, x, e->span); e->site = s; return to;
+}
 static T *result_of(G *g, T *ok, T *err) { return named(g, "Result", 2, ok, err); }
 /* `serde_json::from_str(..)`, `to_value(..)`, and what `json!` is made of. */
 static T *serde_call(G *g, Expr *e, const char *n, T *want) {
@@ -1094,6 +1101,7 @@ static T *call(G *g, Expr *e, T *want) {
             T *t = infer(g, e->args[0], NULL), *to = resolve(on);
             T *tr = named(g, "From", 1, resolve(t), NULL);
             if (find_method(g, to, "from", tr, &found) && !found.im->library) return use_found(g, e, &found, 0, want, DO_CALL);
+            if (json_value(g, to)) { require(g, plain(t), named(g, "Serialize", 0, NULL, NULL), e->span, NULL); return json_from(g, e, to); }
             if (number(to)) {  /* `i64::from(x)` never loses anything, so it is a cast */
                 Expr *x = e->args[0]; Span at = e->span; struct Site *s = e->site; memset(e, 0, sizeof(*e)); e->kind = EXPR_CAST; e->span = at; e->lhs = x; e->cast_type = to; e->site = s; return to;
             }
@@ -2031,14 +2039,13 @@ static void check_impl(G *g, Impl *im) {
         if (!have && (m->kind == ITEM_FN ? !m->body : m->kind == ITEM_CONST ? !m->init_expr : !m->value_type)) error(g, it->span, "CL3007", fmt(g, "`%s` of the trait `%s` is missing", source(m), t->name), NULL);
         if (!have || m->kind != ITEM_FN) continue;
         bool ok = same_shape(m, have);
+        Sub *own = ok && m->generic_count ? stand_ins(g, have, self, mine, NULL) : mine;  /* `S::Error` of a parameter of its own */
         for (int k = 0; ok && k < m->param_count + 1; ++k) {
             T *a = k < m->param_count ? m->params[k].type : m->ret_type, *b = k < m->param_count ? have->params[k].type : have->ret_type;
             if (k < m->param_count && m->params[k].is_self) continue;
-            Sub names = {m->generics, NULL, m->generic_count, self, its, NULL};
-            names.types = arena_alloc(g->a, sizeof(T *) * (size_t)(m->generic_count + 1));
-            for (int q = 0; q < m->generic_count; ++q) names.types[q] = type(g, TY_PARAM, have->generics[q], NULL);
+            Sub names = {m->generics, own->types, m->generic_count, self, its, NULL};
             if (!a != !b && !(resolve(a ? a : b)->kind == TY_TUPLE && !resolve(a ? a : b)->arg_count)) ok = false;
-            else if (a && b) { int was = g->d->error_count; T *x = inst(g, a, &names), *y = inst(g, b, mine); if (g->d->error_count == was) ok = try_unify(g, x, y) && refs(x) == refs(y); }
+            else if (a && b) { int was = g->d->error_count; T *x = inst(g, a, &names), *y = inst(g, b, own); if (g->d->error_count == was) ok = try_unify(g, x, y) && refs(x) == refs(y); }
         }
         if (!ok) error(g, have->span, "CL3003", fmt(g, "`%s` is not as the trait `%s` has it", source(m), t->name), "The parameters and the result must be the same.");
         else if (m->requires_count || m->ensures_count) error(g, m->span, "CL3003", "a contract in a trait is not carried over to its impls; write it on each of them", source(m));

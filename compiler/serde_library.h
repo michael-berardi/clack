@@ -84,6 +84,8 @@ static const char *const clack_serde_traits[] = {
     "    fn serialize_none(self) -> Result<Self::Ok, Self::Error> { self.put__(&()) }\n",
     "    fn serialize_unit(self) -> Result<Self::Ok, Self::Error> { self.put__(&()) }\n",
     "}\n",
+    "impl Display for Error__serde_json { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.to_string()) } }\n",
+    "impl Error for Error__serde_json {}\n",
     "struct Parts__<S> { to: S, list: bool }\n",
     "impl<S: Serializer> Parts__<S> {\n",
     "    fn serialize_field<T: Serialize>(&mut self, key: &str, x: &T) -> Result<(), S::Error> { self.to.part__(key, x) }\n",
