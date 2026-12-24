@@ -1826,7 +1826,9 @@ static bool of_iter(Expr *e) { Expr *f = callee(e); return f && f->path_len > 1 
 /* `text.split(..)` and its like, written right here. */
 static bool gives_parts(Expr *e) {
     static const char *const names[] = {"split", "rsplit", "splitn", "rsplitn", "split_terminator", "split_inclusive", "split_whitespace", "split_ascii_whitespace", "lines", "matches", "chars", NULL};
-    if (!e || e->kind != EXPR_METHOD_CALL || !callee(e) || !text(plain(callee(e)->known))) return false;
+    if (!e || e->kind != EXPR_METHOD_CALL || !callee(e)) return false;
+    if (is(plain(callee(e)->known), "Path__std") && (eq(name_of(e), "components") || eq(name_of(e), "iter"))) return true;
+    if (!text(plain(callee(e)->known))) return false;
     for (int i = 0; names[i]; ++i) if (eq(name_of(e), names[i])) return true;
     return false;
 }

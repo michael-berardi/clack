@@ -834,6 +834,14 @@ static char *as_slices(Sema *s,char *a,char *b) {
     if (!x || (y && !strcmp(x,y)) || !b || strncmp(a,b,(size_t)(x-a)) || (!y && strcmp(b+(x-a),"]"))) return a;
     size_t n=(size_t)(x-a); a=arena_strndup(s->a,a,n+1); a[n]=']'; return a;
 }
+/* What generic.c found to be a `&[T]`, next to the `&[T; 2]` a: the same T, without a length. */
+static char *lent_slice(Sema *s,const Expr *e,char *a,char *b) {
+    const TypeExpr *t=e->known; while (t && t->kind==TY_INFER) t=t->inner;
+    if (!t || t->kind!=TY_REF || t->is_mut || !a || strncmp(a,"&[",2) || !strrchr(a,';')) return b;
+    t=t->inner; while (t && t->kind==TY_INFER) t=t->inner;
+    if (!t || t->kind!=TY_SLICE) return b;
+    size_t n=(size_t)(strrchr(a,';')-a); a=arena_strndup(s->a,a,n+1); a[n]=']'; return a;
+}
 static char *joined(Sema *s,char *a,char *b) {
     if (eq(b,"!")) return a;
     if (two_texts(a,b)) return "&str";
@@ -1987,7 +1995,9 @@ static char *call(Sema *s,Expr *e) {
     bool io=io_path(target)||io_path(e);  /* as written: naming the function rewrites the path */
     bool vague=false;
     bool before=s->contract && !method && e->arg_count==1 && target && target->path_len<2 && eq(name,"old");  /* the contract's word, whatever the program calls its own */
-    Item *f=method?e->of_lists?NULL:e->means && eq(e->means->name,name)?e->means:named_method(s,name,recv,&vague):macro || before?NULL:named_fn(s,target?target:e,name,true),*ext=NULL;
+    bool of_local=false;  /* what a name of this function holds is called, whatever functions there are */
+    if (!method && !macro && target && target->kind==EXPR_IDENT && target->path_len<2 && !target->names_item) for (Binding *b=s->env;b && !of_local;b=b->next) of_local=eq(b->name,name);
+    Item *f=method?e->of_lists?NULL:e->means && eq(e->means->name,name)?e->means:named_method(s,name,recv,&vague):macro || before || of_local?NULL:named_fn(s,target?target:e,name,true),*ext=NULL;
     if (f && !method && f->is_method && f->param_count && f->params[0].is_self && e->arg_count==f->param_count && target->path_len>1) {  /* `Type::method(x, ..)` is `x.method(..)` */
         char *owner=target->path_segs[target->path_len-2];
         e->handed_over|=target->handed_over;
@@ -2428,6 +2438,7 @@ static char *infer(Sema *s,Expr *e) {
             b=visit(s,e->args[i]);
             if (!i) a=b;
             else if (e->kind==EXPR_ARRAY_LIT) {
+                if (unknown(b)||unknown(deref(b))) b=lent_slice(s,e->args[i],a,b);
                 a=as_slices(s,a,b);
                 check_type(s,e->args[i],a,b);
             }
@@ -2654,7 +2665,8 @@ static Item *closure_taker(void *at,Expr *e,char **type,bool *refers) {
     if (!f || !f->takes_closure) return NULL;
     *type=self_type(s,f); return f;
 }
-static void closure_named(void *at,Expr *e) { if (named_fn(at,e,ename(e),true)) e->handed_over=true; }
+static void closure_named(void *at,Expr *e) { if (e->path_len<2 && !e->names_item && bound(at,ename(e))) return;  /* a closure that a name of this function holds */
+    if (named_fn(at,e,ename(e),true)) e->handed_over=true; }
 static Item *closure_here(void *at) { return ((Sema *)at)->fn; }
 /* `for x in o` and `.. in o.iter()` of an Option or a Result: a loop over a list of one or none. */
 static void over_option(Sema *s,Expr *e) {
