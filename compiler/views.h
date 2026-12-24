@@ -122,7 +122,7 @@ static unsigned char *texts_in(Views *v,Expr *e) {
 static unsigned char *field_texts(Views *v,Expr *e) {
     Expr *base=e->lhs?e->lhs:e->callee; TypeExpr *all=behind_refs(type_of(v,base));
     if (all && all->kind==TY_TUPLE) return of_views(v,all)==1?texts_in(v,base):NULL;
-    TypeExpr *t=of_field(v,e); return t?&t->texts:NULL;
+    TypeExpr *t=of_field(v,e); return t && !hole(t,LIBRARY)?&t->texts:NULL;  /* what is not known is made anew each time: nothing can be noted there */
 }
 static bool in_views(Views *v,Expr *list) { const unsigned char *texts=texts_in(v,list); return texts && *texts && only_views(texts); }
 static bool cuts(Views *v,Expr *e) {

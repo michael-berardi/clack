@@ -1,0 +1,5 @@
+true
+"out\nerr\n"
+HELLO
+8
+x
