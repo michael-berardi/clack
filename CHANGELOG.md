@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- **Closures and iterator chains, as in Rust** ([guide](docs/guide.md#closures)): `v.iter().filter(|x| ..).map(|x| ..).collect()`, the closure methods of `Option`, `Result`, lists, maps and text, closures in variables, and functions that take one (`impl Fn(..)`, `&dyn Fn(..)`). The compiler writes them out as plain loops, and the borrow checker applies its rules to what they do.
+- `as_ref()`, `as_mut()` and `as_deref()` of an `Option` or a `Result`, and `for x in option`.
 - **Patterns as in Rust:** structs (`P { a, b: x, .. }`, `P(a, b)`), patterns inside patterns, `|` at any depth, `name @ pattern`, `ref`, `ref mut`, `&x`, `[first, .., last]`, `..`, in parameters and in `for`; `matches!` with `|` and `if`.
 - A constant in a pattern stands for its value, also inside other patterns: `Some(FIRST | SECOND)`. One that is worked out, such as `3 + 4`, is still refused.
 - `if let` and `while let` chains with `&&`; labelled `break` and `continue`, labelled blocks, `break value`; lifetimes are accepted.

@@ -306,7 +306,8 @@ typedef enum ExprKind {
     EXPR_TRY,         /* expr? */
     EXPR_CLOSURE,     /* |a, b| expr */
     EXPR_RANGE,       /* a..b or a..=b */
-    EXPR_UNSAFE       /* unsafe { ... } */
+    EXPR_UNSAFE,      /* unsafe { ... } */
+    EXPR_SORT         /* `lhs`, a `&mut` to a list, is put in order; `rhs` says whether the element arms[0] names goes behind the one arms[1] names */
 } ExprKind;
 
 typedef struct FieldInit {
@@ -329,6 +330,7 @@ typedef struct Param {
     bool is_self;
     bool self_ref;
     bool self_mut;
+    Pattern *pat;         /* closures: what it is */
     Span span;
 } Param;
 
@@ -395,6 +397,18 @@ struct Expr {
     Param *closure_params;
     int closure_param_count;
     TypeExpr *closure_ret;
+    bool moves;            /* `move |..|` */
+    /* Written out by closures.c */
+    bool here;             /* a block that was the body of a closure: `return` and `?` in it leave only this, with its value */
+    Item *home;            /* a closure, or a body that is written out in another function: the function whose names it uses */
+    bool loose;            /* a block whose variables last as long as what is around it: no name in it can stand for another */
+    bool by_ref;           /* a loop that gives a `&` to each element of what is lent, not a copy */
+    bool open;             /* a number whose type nothing says yet, not even that it is whole */
+    bool any_order;        /* a comparison of things of any type that has an order */
+    bool checked;          /* the type checker has just been here: the next look takes what it found */
+    MatchArm *as_result;   /* a match on an Option: its two arms if it turns out to be a Result */
+    TypeExpr *want;        /* the type that is written where this goes, for `collect` and the like */
+    TypeExpr *turbofish;   /* `m::<T>(..)` */
     /* Resolved type name filled by Sema */
     char *resolved_type;
 };
@@ -464,6 +478,8 @@ struct Item {
     bool is_method;
     char **generics;
     int generic_count;
+    TypeExpr **closures;    /* type parameters that are closures: the name, and in `inner` which */
+    int closure_count;
     /* Fn */
     Param *params;
     int param_count;
@@ -482,6 +498,7 @@ struct Item {
     bool is_bench;
     bool is_no_mangle;
     bool is_axiom;
+    bool takes_closure;     /* written out where it is called, with the closure in place; gone after the type checker */
     /* Struct */
     StructField *fields;
     int field_count;
@@ -565,6 +582,32 @@ typedef struct SemaProgram {
     NameIndex fns, types, methods, externs, variants;
     struct Method { Item *impl, *fn; } *method;
 } SemaProgram;
+
+/* ---- Closures and iterator chains (closures.c) ---- */
+typedef struct ClosureEnv {
+    Arena *a; DiagList *d; void *sema; int *serial;
+    char *(*type_of)(void *,Expr *);                 /* checks an expression ahead of time */
+    Expr *(*held)(void *,const char *);              /* the closure in the variable of this name, or NULL */
+    char *(*local)(void *,const char *,bool *mut);   /* the type of the variable of this name, or NULL */
+    int (*copied)(void *,const char *type);          /* 1 yes, 0 no, -1 not known */
+    bool (*any_own)(void *,const char *method);      /* whether a type of the program has such a method */
+    bool (*own)(void *,const char *method,Expr *on); /* whether this value may have it */
+    int (*takes)(void *,const char *method,const char *type);  /* that method takes its receiver 1: by value, 2: by `&mut`, 3: by `&`; 0: there is none */
+    Item *(*taker)(void *,Expr *call,char **type,bool *refers);  /* the function a call means, if it takes a closure; the type it is a method of */
+    void (*named)(void *,Expr *);                    /* makes the name of a function mean that wherever it is written */
+    Item *(*here)(void *);                           /* the function whose names are used here */
+    int (*is_chain)(void *,const char *);            /* the variable holds what a chain gave: 1 in its order, 2 what is still to come, the next one last */
+    bool (*is_fn)(void *,Expr *);                    /* this name is one of a function of the program */
+    bool (*own_type)(void *,const char *);           /* this is a type of the program */
+    ModuleAst **ready;                               /* what closures.c has in Clack, once it is read */
+} ClosureEnv;
+/* Writes e out as plain code if it is a chain or gives a closure to the library or calls one. False when it is something else. */
+bool clack_expand(const ClosureEnv *env,Expr *e);
+Expr *clack_hold(const ClosureEnv *env,Expr *closure,bool mut,Stmt ***lets,int *count);
+/* `let mut name = e;` in the block `in`, before its statement `from`: true if e is an iterator that is gone through step by step. */
+bool clack_hold_chain(const ClosureEnv *env,Expr *e,const char *name,Expr *in,int from);
+void clack_over_option(Arena *,Expr *e,Expr *on,bool result,bool lend,bool mut,int serial);
+size_t clack_plain_name(const char *name);  /* how much of a name stands in the program */
 
 struct PackageSet;      /* package.h */
 bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,

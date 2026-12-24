@@ -1,0 +1,22 @@
+["a", "b", "c"]
+["x", "", "y"] ["a", "b", "c"]
+3
+[xx] [a-] [a]
+[] []
+true false false
+Some(3) Some(4) None
+true true
+["a\n", "b\n", "\n", "c\n"]
+["c", "b", "a"] ["a", "b"]
+Some(("é", "b c")) ["k", "v=w"]
+Some("ab") None
+1 false
+Ok(1) Err(2) 2
+Ok(1)
+Some(1) None
+[1, 4, 9]
+Some(1355) None
+Err("5 after 4")
+1 3 Err("stop")
+Some([1, 2, 3])
+Some(4)

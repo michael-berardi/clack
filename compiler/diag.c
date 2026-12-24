@@ -36,7 +36,7 @@ static char *copy_str(const char *s) {
     return memcpy(copy, s, n);
 }
 
-/* An item inside a function is `name__3_1` in the compiler, and `name` in the program. */
+/* An item inside a function is `name__3_1` in the compiler, and `name` in the program; a name in a closure is `name'7`. */
 static char *as_written(char *s) {
     char *to = s;
     for (char *at = s; at && *at;) {
@@ -47,6 +47,8 @@ static char *as_written(char *s) {
             for (end = second; isdigit((unsigned char)*end); ++end) {}
             if (end == second || second[-1] != '_' || isalnum((unsigned char)*end) || *end == '_') end = at;
         }
+        if (at > s && at[0] == '\'' && (isalnum((unsigned char)at[-1]) || at[-1] == '_') && isdigit((unsigned char)at[1]))
+            for (end = at + 1; isdigit((unsigned char)*end); ++end) {}
         if (end != at) at = end;
         else *to++ = *at++;
     }

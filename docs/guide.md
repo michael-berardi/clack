@@ -187,6 +187,33 @@ The same on Linux, in Debian 13 on that Mac:
 
 [Raw results](../bench/results/programs-apple-silicon-arm64.json) · [Programs](../bench/suite) · `python3 bench/suite/run_suite.py`
 
+## Closures
+
+Closures and iterator chains are written as in Rust and mean the same:
+
+```rust
+fn retry(times: i64, mut f: impl FnMut(i64) -> Option<i64>) -> Option<i64> {
+    for i in 0..times { if let Some(x) = f(i) { return Some(x); } }
+    None
+}
+fn main() {
+    let names = vec!["ada".to_string(), "bob".to_string()];
+    let long: Vec<String> = names.iter().filter(|n| n.len() > 2).map(|n| n.to_uppercase()).collect();
+    let mut tries = 0;
+    let got = retry(5, |i| { tries += 1; if i == 2 { Some(i * 10) } else { None } });
+    println!("{:?} {:?} {}", long, got, tries);
+}
+```
+
+The compiler writes each one out as a plain loop or `match` where it is used, so a closure is never called through a pointer or allocated. The borrow checker sees that code and applies its rules to it.
+
+- **Closures:** `|x| ..`, `|a, b| { .. }`, `|&x|`, `|(a, b)|`, `|_|`, types for parameters and result, `move`, `return` and `?` inside, and a name for one (`let f = |x| x + 1;`). The name of a function or method works too: `.map(double)`, `.map(str::trim)`.
+- **Your own functions** take one as `impl Fn(i64) -> i64`, `&dyn Fn(..)` or `F: FnOnce(..)`.
+- **Option and Result:** `map`, `and_then`, `map_err`, `unwrap_or_else`, `ok_or_else`, `or_else`, `filter`, `is_some_and`, `is_none_or`, `is_ok_and`, `is_err_and`, `map_or`, `map_or_else`, `inspect`, `get_or_insert_with`; `then` of a `bool`.
+- **Iterators:** `map`, `filter`, `filter_map`, `flat_map`, `flatten`, `enumerate`, `rev`, `take`, `skip`, `take_while`, `skip_while`, `map_while`, `step_by`, `zip`, `chain`, `scan`, `inspect`, `cloned`, `copied`; ended by `collect`, `sum`, `product`, `count`, `fold`, `reduce`, `try_fold`, `for_each`, `try_for_each`, `any`, `all`, `find`, `find_map`, `position`, `rposition`, `min`, `max` (also `_by` and `_by_key`), `last`, `nth`, `partition`, `unzip` or a `for` loop. `std::iter` has `once`, `empty`, `repeat`, `repeat_n`, `repeat_with` and `from_fn`.
+- **Step by step:** `let mut it = v.iter();` with `next`, `peek`, `next_if`, `next_back` and `by_ref`.
+- **`collect`** makes a `Vec`, a `String`, a `Map`, or a `Result` or `Option` of one.
+- **Lists, maps and text:** `sort_by`, `sort_by_key`, `retain`, `dedup_by_key`, `binary_search_by`, `partition_point`; `entry(..).or_insert_with(..)` and `and_modify`; `split`, `find`, `trim_matches`, `starts_with` and the like with a closure or `[',', ';']`.
 ## Patterns and loops
 
 As in Rust:
@@ -217,7 +244,9 @@ A `match` must cover every value, and a `let`, parameter or `for` pattern must a
 **Not there yet:**
 
 - Your own functions and types cannot have type parameters. `Vec`, `Map`, `Option` and `Result` do.
-- There are no closures and no trait objects (`dyn`).
+- A [closure](#closures) can be called, given to the library, or given to a function of yours. It cannot be kept in a struct or a list, returned, or run by a thread, and there are no trait objects (`dyn`). A function that takes a closure cannot call itself.
+- An iterator chain that you give a name (`let it = v.iter().map(..);`) is worked out at that point, not when it is used. So it must have an end, and what its closures print or change happens there.
+- A part of a text (`&s[1..]`) is a new text. A function cannot return a `&str` to a part it cut out itself; return a `String`.
 - A match on whole numbers or characters needs `_`, also when its ranges cover every value.
 - `x[a..b]` is a new value, so `match &mut v[..]` is refused. Write `match v.as_mut_slice()`. The `rest` of `[first, rest @ ..]` is a copy, and cannot be named through a `&mut`.
 - In `v[i] = x`, Clack works out `i` before `x`. Rust does it the other way round, which matters if `x` changes `i`.
