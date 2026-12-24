@@ -654,9 +654,18 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     char msg[256]; snprintf(msg,sizeof(msg),"type mismatch: expected %s, found %s",want,got);
     error(s,"CL3003",e->span,msg,NULL);
 }
-/* `f(&v)` of a `v` that is a `&T` already, where a `&T` is wanted: `f(v)`. */
-static char *one_less(Expr *e,const char *want,char *got) {
-    while (*want=='&' && strncmp(want,"&mut ",5) && want[1]!='&' && !strncmp(got,"&&",2) && strncmp(got+1,"&mut ",5) && !unknown(want+1) && e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref) { Expr *of=operand(e); *e=*of; got++; }
+/* What is a reference to a reference, where a function takes a `&T`: `f(&v)` of a `v` that is a `&T` already is `f(v)`, and `f(v)` of a `&mut &T` is `f(*v)`. */
+static char *one_less(Sema *s,Expr *e,const char *want,char *got) {
+    while (*want=='&' && strncmp(want,"&mut ",5) && want[1]!='&' && !unknown(want+1) && *got=='&' && *deref(got)=='&') {
+        if (e->kind==EXPR_UNARY && e->op==TOK_AMP) { Expr *of=operand(e); *e=*of; }
+        else if (!strncmp(got,"&mut ",5)) { Expr *of=arena_alloc(s->a,sizeof(*of)); *of=*e; *e=(Expr){.kind=EXPR_UNARY,.op=TOK_STAR,.span=of->span,.rhs=of,.resolved_type=deref(got)}; }
+        else break;
+        got=deref(got);
+    }
+    if (!strncmp(want,"&&",2) && *got=='&' && got[1]!='&' && (eq(want+1,got) || (eq(want,"&&str") && eq(got,"&String"))) && e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref) {  /* `f(&m)` of an m that a pattern gives as a `&T`, and that is the T itself here */
+        const TypeExpr *t=operand(e)->known; while (t && t->kind==TY_INFER) t=t->inner;
+        if (t && t->kind==TY_REF) { Expr *of=arena_alloc(s->a,sizeof(*of)); *of=*e; *e=(Expr){.kind=EXPR_UNARY,.op=TOK_AMP,.span=of->span,.rhs=of,.resolved_type=(char *)want}; return (char *)want; }
+    }
     return got;
 }
 /* `text + &more` and `text += &more` only read what they add. */
@@ -1967,7 +1976,7 @@ static char *call(Sema *s,Expr *e) {
         if (f && f->is_extern_c && !f->body && !method && i<f->param_count) raw_argument(s,&e->args[i],f->params[i].type);
         if (f && !vague && i+off<f->param_count) wanted(e->args[i],f->params[i+off].type);
         char *t=visit(s,e->args[i]);
-        if (f && !vague && i+off<f->param_count && !f->generic_count && !(f->span.file_id==s->library_file && *deref(t)=='[' && eq(deref(type(s,f->params[i+off].type)),"Vec"))) { to_make(s,e->args[i],f->params[i+off].type,false); char *to=type(s,f->params[i+off].type); t=one_less(e->args[i],to,t); if (!((f->for_types || (f->is_extern_c && !f->body)) && eq(to,"&String") && eq(t,"&str"))) check_type(s,e->args[i],to,t); }
+        if (f && !vague && i+off<f->param_count && !f->generic_count && !(f->span.file_id==s->library_file && *deref(t)=='[' && eq(deref(type(s,f->params[i+off].type)),"Vec"))) { to_make(s,e->args[i],f->params[i+off].type,false); char *to=type(s,f->params[i+off].type); t=one_less(s,e->args[i],to,t); if (!((f->for_types || (f->is_extern_c && !f->body)) && eq(to,"&String") && eq(t,"&str"))) check_type(s,e->args[i],to,t); }
     }
     if (vague) {
         for (int i=0;i<s->p->fn_count;i++) {

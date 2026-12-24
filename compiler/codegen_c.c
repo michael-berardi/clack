@@ -1147,6 +1147,7 @@ static Value reform(CG *g,Value x,Text t,Expr *e) {
 /* The type of a variable that may be set again, or of what the arms of a branch give: a `&` to a list is kept by value there. */
 static bool mut_slice(const TypeExpr *t) { while (t && t->kind==TY_INFER && t->inner) t=t->inner; return t && t->kind==TY_REF && t->is_mut && t->inner && t->inner->kind==TY_SLICE; }
 static Text as_kept(CG *g,Expr *e,Text t) { return e && list_pointer(t) && (clack_reach(e)==REACH_SHARED || mut_slice(e->full) || mut_slice(e->known))?slice_of(g,t):t; }
+static Text local_ref(CG *g,Text type,Text code) { Text n=fresh(g); line(g,"%s %s = %s;",ctype(g,type),n,code); return n; }
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (empty(x.type) && t && *t=='&' && t[1]!='&' && empty(t+1)) return val(t,"((uint8_t *)(uintptr_t)\"\")");  /* there is nothing to read there */
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
@@ -1165,6 +1166,9 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
         bool made=false;
         if (*x.type=='&') {  /* `&&T` is a pointer to a pointer: match the depth, never pass one for the other */
             size_t have=strspn(x.type,"&"),need=strspn(t,"&");
+            if (have==1 && need==2 && e && e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref && operand(e)->kind==EXPR_IDENT && refers_to(g,canon(g,all_behind(g,t)),canon(g,all_behind(g,x.type)))) {
+                Text one=t+1; x=reform(g,x,one,e); return val(t,fmt(g,"&%s",local_ref(g,one,x.code)));  /* `f(&n)` of the n of a loop that is the number itself here, and a `&` to it in Rust */
+            }
             if (have<need || !refers_to(g,canon(g,all_behind(g,t)),canon(g,all_behind(g,x.type)))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
             for (;have>need;have--) x=behind(g,x);
             return reform(g,x,t,e);
