@@ -2844,6 +2844,7 @@ typedef struct {
     State **seen,**waiting;  /* by block: the states there have been, and those to look at */
     uint64_t *todo; int *order,*block_at;  /* the blocks with such, by their place in the order of the program: what comes first is looked at first */
     uint64_t **live,*held,*looks; int words;  /* `looks`: those whose end looks at what they refer to. The others: a bit per place. `held`: at least those that hold loans or had something taken out */
+    uint64_t *ever; bool unsettled,settled;  /* the places that hold a loan at any time, and whether that has to be known; the second round, where it is */
     LoanNode *nodes;
     int node_count,node_cap;
     int *table,table_cap;  /* the nodes by hash: open addressing, 0 is free */
@@ -3622,6 +3623,17 @@ static Expr *given_expr(const MirInst *in);
 static bool copied_out(Borrow *bc,const Expr *e,int id);
 static int in_view(Borrow *bc,const Given *of);
 static bool lent_text(const TypeExpr *t);
+/* `*k` of a text: what the text refers to, where that is a `&str` in Rust that goes by the name of a text here, or else the text itself, which
+ * nobody can take out of there. Which of them it is, is known once every way through the function was looked at: only a `&str` ever refers to something. */
+static int text_itself(Borrow *bc,int set) {
+    int out=read_out(bc,set);
+    for (int k=set;k;k=bc->nodes[k].next) {
+        int from=bc->nodes[k].origin; if (bc->nodes[k].depth || from>=bc->outside) continue;
+        Seen seen={.n=0}; TypeExpr *t=full_type(bc->l,from); if (bc->l->f->locals[from].parts || (t && t->kind!=TY_INFER && type_refs(bc->l->s,t,&seen))) continue;  /* `vec!["x"]` */
+        if (!bc->settled) bc->unsettled=true; else if (!is_on(bc->ever,from)) out=include(bc,out,bc->nodes[k]);
+    }
+    return out;
+}
 static void check_block(Borrow *bc,MirBlock *b,Place *p) {
     MirFunc *f=bc->l->f;
     int payload=0,owner=-1,owner_loans=0,given_count=0,given_cap=0;
@@ -3633,6 +3645,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
     for (int j=0;j<b->inst_count && !bc->d->error_count;j++) {
         MirInst *in=&b->insts[j]; int x=in->src1,y=in->src2,z=in->dst;
         const uint64_t *live=bc->live[b->id]+(size_t)j*(size_t)bc->words;
+        if (!bc->settled) EACH(k,bc->held,bc->words) if (p[k].loans) on(bc->ever,k);
         EACH(k,bc->held,bc->words) if (!is_on(live,k)) { p[k].loans=0; if (in->src1!=k && !f->locals[k].is_linear) p[k].out=0;  /* what was taken out of a linear one is what it no longer owes */ if (!p[k].out) off(bc->held,k); }
         if (shown) show_step(bc,b,j,p);
         if (own_back && in->op==MIR_DROP && eq(in->str_val,"scope_end")) p[b->ret_local].loans=0;
@@ -3791,7 +3804,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             bool read=in->op==MIR_INDEX || (e && e->kind==EXPR_FIELD) || dereference(e);
             if (e && e->kind==EXPR_UNARY && (e->op==TOK_MINUS || e->op==TOK_BANG)) value.loans=0;  /* a number of its own; `-x` of a type of the program is a call */
             else if (!read) value.loans=inexact(bc,p[x].loans);
-            else if (dereference(e) && text_behind(full_type(bc->l,z))) { value.loans=read_out(bc,p[x].loans); if (!value.loans) value.loans=p[x].loans; }  /* what refers to others goes by the name of a text here and there */
+            else if (dereference(e) && text_behind(full_type(bc->l,z))) value.loans=text_itself(bc,p[x].loans);
             else if (f->locals[x].refs<0) value.loans=0;
             else {
                 value.loans=is_ref(bc->l,x) || (f->locals[x].window && copies_ref(bc->l,e))?read_out(bc,p[x].loans):p[x].loans;
@@ -3908,7 +3921,10 @@ static void ownership(Program *all,Checked *fn) {
         p[i].loans=include(&bc,p[i].loans,(LoanNode){.origin=inner[i],.through=true,.kind=mut?BORROWED_MUT:BORROWED_SHARED,.read_only=shared,.exact=true,.depth=1});
     }
     if (shows(&bc)) show_locals(&bc);
-    in_order(&bc); enqueue(&bc,0,p);
+    in_order(&bc); Place *first=arena_alloc(&tmp,sizeof(Place)*bc.n); memcpy(first,p,sizeof(Place)*bc.n);
+    bc.ever=arena_alloc(&tmp,sizeof(uint64_t)*(size_t)bc.words); memset(bc.ever,0,sizeof(uint64_t)*(size_t)bc.words);
+ again:
+    enqueue(&bc,0,p);
     for (State *s;!d->error_count && (s=next_waiting(&bc));) {
         memcpy(p,s->places,sizeof(Place)*bc.n);
         MirBlock *b=&f->blocks[s->block];
@@ -3920,6 +3936,7 @@ static void ownership(Program *all,Checked *fn) {
                 if (what & ~fn->keeps[i*params+j]) { fn->keeps[i*params+j]|=(unsigned char)what; all->again|=fn->asked; }
             }
     }
+    if (bc.unsettled && !bc.settled && !d->error_count) { bc.settled=true; memset(bc.seen,0,sizeof(State*)*f->block_count); memcpy(p,first,sizeof(Place)*bc.n); goto again; }
     if (f->ast_item->swaps && params==2) {  /* it has no body: what is in the one is in the other from then on */
         if (~fn->keeps[1]&INSIDE || ~fn->keeps[2]&INSIDE) all->again|=fn->asked;
         fn->keeps[1]|=INSIDE; fn->keeps[2]|=INSIDE;
