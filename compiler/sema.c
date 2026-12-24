@@ -1872,6 +1872,10 @@ static void raw_argument(Sema *s,Expr **arg,TypeExpr *to) {
     if (!in) return;
     if (in->kind==EXPR_METHOD_CALL && !in->arg_count && (eq(in->method_name,"as_ptr") || eq(in->method_name,"as_mut_ptr"))) {
         Expr *of=in->callee?in->callee:in->lhs; char *t=visit(s,of);
+        Expr *bytes=of->kind==EXPR_UNARY && of->op==TOK_AMP?operand(of):of,*text=bytes && bytes->kind==EXPR_METHOD_CALL && eq(bytes->method_name,"as_bytes")?bytes->callee:NULL;
+        if (to->kind==TY_REF && to->inner && (eq(to->inner->name,"str") || eq(to->inner->name,"String")) && text && text->kind==EXPR_STR && text->str_len && !text->str_val[text->str_len-1]) {  /* `c"abc"`: declared here as a text, which ends in a zero byte by itself */
+            of=arena_alloc(s->a,sizeof(*of)); *of=*text; of->str_len--; if (!of->str_len) of->str_val=""; t="str";
+        }
         if (*t=='&') of=made(s,EXPR_UNARY,TOK_STAR,of,in->span);
         bool mut=eq(in->method_name,"as_mut_ptr"); in=made(s,EXPR_UNARY,TOK_AMP,of,in->span); in->is_mut_ref=mut;
     } else if (!(in->kind==EXPR_UNARY && in->op==TOK_AMP)) { if (cast) cast->handed=true; return; }
@@ -2898,7 +2902,8 @@ static void types_of_packages(Sema *s) {
             for (int k=e->path_len-(e->kind==EXPR_STRUCT_LIT?1:2);k>=0 && k>=e->path_len-2 && !changed;k--) {
                 char *whole=NULL;
                 for (int q=0;q<=k;q++) whole=join_path(s,whole,e->path_segs[q]);
-                Item *it=type_from(s,stands_in(m,e->span),whole,e->span);
+                char *of=NULL; for (int q=0;k==e->path_len-1 && q<k;q++) of=join_path(s,of,e->path_segs[q]);
+                Item *it=of && has_cases(s,stands_in(m,e->span),of,e->span)?NULL:type_from(s,stands_in(m,e->span),whole,e->span);  /* `Change::Held { .. }` is a case, whatever else is called `Held` */
                 if (it) { e->path_segs[k]=it->name; changed=true; }
             }
             if (!changed && e->kind==EXPR_PATH) {  /* `package::Unit`, a value, and `package::Pair` of `Pair(1, 2)` */

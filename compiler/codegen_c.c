@@ -703,7 +703,7 @@ static Text hint(CG *g,Expr *e) {
     if (e && e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref && eq(e->resolved_type,"&String")) { Expr *in=operand(e); if (in && in->kind==EXPR_METHOD_CALL && in->of_range) return "String"; }  /* a part of a text is a text */
     return e && known(e->resolved_type) && !eq(e->resolved_type+strspn(e->resolved_type,"&"),"tuple")?whole(g,no_tuple(g,canon(g,e->resolved_type))):NULL;
 }
-static Text made(CG *g,Expr *e) { return opened(g,hint(g,e),e,true); }  /* what e makes: the type checker leaves inner parts open too */
+static Text made(CG *g,Expr *e) { Text t=hint(g,e); if (e && e->empty_of && (!t || unsaid(t))) t=type(g,e->empty_of); return opened(g,t,e,true); }  /* what e makes: the type checker leaves inner parts open too */
 static Text prefer(Text t,Text fallback) { return known(t) && !empty(t)?t:fallback; }
 /* Generate type-specific glue only for types that own runtime storage.
  * Vec/Map erase their element type at the C boundary, and the runtime only
@@ -1021,6 +1021,7 @@ static bool refers_to(CG *g,Text want,Text got) {
     for (int i=0;;i++) {
         Text w=arg(g,want,i),h=arg(g,got,i);
         if (!w || !h) return !w && !h;
+        if (string(w) && *h=='&' && string(h+1)) continue;  /* the key of a map where it is, as a part of a tuple: a text of its own there */
         if (!refers_to(g,w,h)) return false;
     }
 }
@@ -1084,7 +1085,10 @@ static bool name_gone(CG *g,Text holder) {
 /* The names since `scope` end here: nothing that stays may rest on one of them. `all`: the value at hand, of type t, is all that stays. */
 static void lends_end(CG *g,Binding *scope,int born,Text t,Span at,bool all) {
     if (g->lends && (!t || empty(t) || !points(g,t))) lent_to(g,NULL);
-    if (g->lends) for (Binding *b=g->vars;b && b!=scope;b=b->next) for (struct Lend *l=g->lends;l;l=l->next) {
+    bool own=true;  /* the value at hand, and not what is around a `?` or `return` in it: that is never done then */
+    if (g->lends) for (Binding *b=g->vars;b && b!=scope;own=true,b=b->next) for (struct Lend *l=g->lends;l;l=l->next) {
+        if (l==g->lends_from) own=false;
+        if (all && !own && !l->holder) continue;
         if (!l->root || !eq(l->root,b->val.code)) continue;
         if (name_gone(g,l->holder)) { l->root=NULL; continue; }
         bool stays=!l->holder;
@@ -1092,7 +1096,10 @@ static void lends_end(CG *g,Binding *scope,int born,Text t,Span at,bool all) {
         if (stays) error(g,at,fmt(g,"`%s` is a copy that ends here, and a reference to it would stay: write `&` and the place it comes from, or `.clone()`",b->name));
         if (!all) l->root=NULL;
     }
-    for (struct Lend *l=g->lends;l;l=l->next) if (l->root && l->born>born) {
+    own=true;
+    for (struct Lend *l=g->lends;l;l=l->next) {
+        if (l==g->lends_from) own=false;
+        if (!l->root || l->born<=born || (all && !own && !l->holder)) continue;
         if (name_gone(g,l->holder)) { l->root=NULL; continue; }
         bool stays=!l->holder;
         if (!stays && !all) { stays=true; for (Binding *h=g->vars;h && h!=scope;h=h->next) if (eq(h->val.code,l->holder)) stays=false; }
@@ -1112,7 +1119,10 @@ static Value number_kept(CG *g,Value x) {
 }
 /* A `&[T]` for a `&Vec<T>` and the other way round, also inside an option, a result, a tuple or a list. */
 static bool same_form(CG *g,Text a,Text b) {
-    if (!a || !b || eq(a,b) || !(strchr(a,'&') && strchr(b,'&')) || !(strstr(a,"&[") || strstr(b,"&["))) return true;
+    if (!a || !b || eq(a,b)) return true;
+    if (*a=='&' && string(a+1) && string(b)) return false;  /* the key of a map, where it is */
+    bool key=strstr(a,"&String") && !strstr(b,"&String");
+    if (!key && (!(strchr(a,'&') && strchr(b,'&')) || !(strstr(a,"&[") || strstr(b,"&[")))) return true;
     if (*a=='&' && *b=='&') return a_slice(a)==a_slice(b) && same_form(g,behind_type(g,a),behind_type(g,b));
     for (int i=0;arg(g,a,i) && arg(g,b,i);i++) if (!same_form(g,arg(g,a,i),arg(g,b,i))) return false;
     return true;
@@ -1121,6 +1131,7 @@ static Value adapt(CG *g,Value x,Text t,Expr *e);
 static Value reform(CG *g,Value x,Text t,Expr *e);
 /* Whether a list has to be made anew for that. */
 static bool list_formed(CG *g,Text a,Text b) {
+    if (*a=='&' && string(a+1) && string(b)) return true;
     if (same_form(g,a,b) || *a=='&' || *b=='&') return false;
     if (generic(b,"Vec")) return true;
     for (int i=0;arg(g,a,i) && arg(g,b,i);i++) if (list_formed(g,arg(g,a,i),arg(g,b,i))) return true;
@@ -1130,6 +1141,7 @@ static bool list_formed(CG *g,Text a,Text b) {
 static Text owned_form(CG *g,Value x,Text t,Expr *e) {
     if (same_form(g,x.type,t)) return managed(g,t)?duplicate(g,t,x.code):x.code;
     if (*x.type=='&' && *t=='&') return reform(g,x,t,e).code;
+    if (*x.type=='&' && string(t)) return duplicate(g,t,behind(g,x).code);
     Text out=local(g,t,NULL).code;
     if (option(t) || result(t)) {
         Text tag=option(t)?"is_some":"is_ok"; line(g,"%s.%s = %s.%s;",out,tag,x.code,tag);
@@ -4019,6 +4031,12 @@ static Value text_out(CG *g,Expr *e,Expr *end,Text *expected) {
 /* `let n = match &p { k => k };`: the type checker calls that a reference, so it has to be one, and not a copy of what it refers to. */
 bool clack_gives_ref(const Expr *e) {
     Text t=e && (e->kind==EXPR_MATCH || e->kind==EXPR_IF || e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE)?e->resolved_type:NULL;
+    if (t && *t!='&' && said_ref(e)) {  /* it lost that; what is copied like a number is as good as a copy */
+        const TypeExpr *of=e->known; while (of->kind==TY_INFER) of=of->inner;
+        if (of->is_mut) return false;
+        of=of->inner; while (of && of->kind==TY_INFER && of->inner) of=of->inner;
+        return of && ((of->kind==TY_NAMED && !eq(of->name,"str") && !number_type(of->name) && !eq(of->name,"bool") && !eq(of->name,"char")) || of->kind==TY_TUPLE);
+    }
     return t && *t=='&' && !starts(t,"&mut ") && !eq(t,"&str") && t[1]!='[';
 }
 /* `let it = v.iter()`, or a part that `chunks` gives: a list that nobody here frees, so its elements are where another list has them. */
@@ -4364,9 +4382,19 @@ static bool gives_view(Expr *e) {
     for (int i=0;of==e && views[i];i++) if (eq(e->method_name,views[i])) return true;
     return false;
 }
+/* `match w { v => &v[1..] }` where it is not told yet what w is: a part of a text or of a list, and no pointer to it, is what the arm gives. */
+static bool gives_part(Expr *e) {
+    for (int i=0;i<e->arm_count;i++) {
+        Expr *of=e->arms[i].body; while (of && of->kind==EXPR_BLOCK && of->tail_expr) of=of->tail_expr;
+        if (of && of->kind==EXPR_UNARY && of->op==TOK_AMP && !of->is_mut_ref) of=operand(of); else continue;
+        if (of && of->kind==EXPR_METHOD_CALL && of->of_range && eq(of->method_name,"slice")) return true;
+    }
+    return false;
+}
 static Value branch(CG *g,Expr *e,Text want) {
     bool match=e->kind==EXPR_MATCH; MatchArm *arms=e->arms;
     if ((!want || eq(want,"&_") || eq(want,"&String")) && gives_view(e)) want="String";  /* each arm gives the text itself: a pointer to a part would be to what ends with its arm */
+    else if (match && eq(want,"&_") && gives_part(e)) want=NULL;
     if (!match && !e->else_branch) want="()";
     Value out=unit(),matched=unit();
     Expr *cond=e->cond?e->cond:operand(e);
@@ -4886,8 +4914,9 @@ static Value try_expr(CG *g,Expr *e) {
         if (b && (result(b->ret) || option(b->ret))) context=b->ret;
     }
     if (is_found(g,sub)) context="Option<usize>";  /* not the position, or -1 */
+    struct Lend *from=g->lends_from; g->lends_from=g->lends;
     Value x=expr(g,sub,context);
-    if (!result(x.type) && !option(x.type)) return x;
+    if (!result(x.type) && !option(x.type)) { g->lends_from=from; return x; }
     bool opt=option(x.type);
     line(g,"if (!%s.%s) {",x.code,opt?"is_some":"is_ok"); g->indent++;
     Drop *mark=g->drops; bool dead=g->dead;
@@ -4906,7 +4935,7 @@ static Value try_expr(CG *g,Expr *e) {
         }
         do_return(g,fail);
     } else line(g,"clack_panic(\"propagation outside Option or Result\", %s);",loc(g,e));
-    leave(g,mark); g->dead=dead;
+    leave(g,mark); g->dead=dead; g->lends_from=from;
     g->indent--; line(g,"}");
     Text t=arg(g,x.type,0);
     Value payload=empty(t)?unit():owned_by(x,val(t,fmt(g,"%s.%s",x.code,opt?"val":"ok")));
@@ -5136,9 +5165,10 @@ static Value expr_here(CG *g,Expr *e,Text want) {
     }
     case EXPR_RETURN: {
         Expr *sub=operand(e); if (!sub) sub=e->tail_expr;
+        struct Lend *from=g->lends_from; g->lends_from=g->lends;
         Value x=eval(g,sub,g->ret);
         if (sub && sub->kind==EXPR_IDENT) x=given_up(g,x);
-        do_return(g,x); return unit();
+        do_return(g,x); g->lends_from=from; return unit();
     }
     case EXPR_BREAK:case EXPR_CONTINUE: {
         struct Jump *to=g->jumps; bool inner=true;  /* C's own `break` leaves only the innermost loop */
