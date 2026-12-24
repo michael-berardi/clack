@@ -690,6 +690,19 @@ static bool part_has(CG *g,Text t,bool clone,int deep) {
 }
 /* There is one of it, whoever has it: it is moved, and never copied for a new owner. */
 static bool one_only(CG *g,Text t) { return part_has(g,t,false,0); }
+/* An end of a channel or the like is in there: others notice when it goes. */
+static bool part_ends(CG *g,Text t,int deep) {
+    if (!t || deep>12 || *t=='&') return false;
+    if (clack_is_sync_type(t)) return true;
+    if (strchr(t,'<')) for (int i=0;arg(g,t,i);i++) if (part_ends(g,arg(g,t,i),deep+1)) return true;
+    Item *it=user_type(g,t); if (!it) return false;
+    for (int i=0;i<it->field_count;i++) if (!it->fields[i].is_ghost && part_ends(g,type(g,it->fields[i].type),deep+1)) return true;
+    for (int i=0;i<it->variant_count;i++) { EnumVariant *v=&it->variants[i];
+        for (int j=0;j<v->tuple_count;j++) if (part_ends(g,type(g,v->tuple_types[j]),deep+1)) return true;
+        for (int j=0;j<v->struct_field_count;j++) if (part_ends(g,type(g,v->struct_fields[j].type),deep+1)) return true; }
+    return false;
+}
+static bool end_seen(CG *g,Text t) { return one_only(g,t) || part_ends(g,t,0); }
 static Text duplicate_as(CG *g,Text t,Text code,int how) {
     if (!managed(g,t)) return code;
     if (how==LOOK && !one_only(g,t) && !part_has(g,t,true,0)) how=CLONE;
@@ -4199,7 +4212,7 @@ static Value entries(CG *g,Expr *it,Value m) {
 }
 static Value loop_of(CG *g,Expr *e) {
     Binding *scope=g->vars; bool dead=g->dead;
-    Drop *outer=g->loop_mark,*mark=g->drops;
+    Drop *outer=g->loop_mark,*mark=g->drops; Value rest=unit();
     Expr *it=e->for_iter?e->for_iter:e->kind==EXPR_FOR?e->lhs:NULL;
     if (e->kind==EXPR_FOR && it && it->kind==EXPR_RANGE) range_loop(g,e,it);
     else {
@@ -4237,7 +4250,11 @@ static Value loop_of(CG *g,Expr *e) {
                 v=deref(g,v);
                 if (result(v.type) || option(v.type)) v=given(g,v,it,NULL);
                 Expr *over=e->then_branch?e->then_branch:e->rhs?e->rhs:e->tail_expr,*root=start_of(g,it);
-                if (!v.movable && !lent && in_reach(v) && one_only(g,v.type) && it->kind!=EXPR_METHOD_CALL) v.movable=true;
+                bool taken_=v.movable || it->kind!=EXPR_METHOD_CALL || eq(it->method_name,"into_iter");
+                if (taken_ && !lent && !v.fixed && !v.seen && in_reach(v) && end_seen(g,v.type)) {
+                    bool passing=false; for (Drop *d=g->drops;d && !passing;d=d->next) passing=d->tmp && !d->label && eq(d->value.code,v.code);
+                    v.movable=true; if (!passing) rest=v;
+                }
                 bool own=v.movable,in_place=false;
                 if (e->window && !own && !v.fixed) { unsigned char seen=v.seen; v=val(v.type,fmt(g,"(*%s)",local_at(g,v))); v.seen=seen; }
                 else if (!own && !v.fixed && managed(g,v.type)) {  /* gone through where it is, if nothing in the loop changes it; the borrow checker sees to that, too */
@@ -4253,7 +4270,7 @@ static Value loop_of(CG *g,Expr *e) {
                 Value one=val(et,fmt(g,"((%s *)%s.data)[%s]",storage(g,et),v.code,i));
                 Watch changed={e->for_var,false,false},taken={e->for_var,false,true};
                 bool stands=e->for_var && !g->whole && managed(g,et) && !g->fn->generic_count && !has_refs(g,et,0) && !changes(g,over,&changed,false);
-                if (own && managed(g,et) && !g->whole && (!stands || one_only(g,et) || changes(g,over,&taken,false))) { one.movable=true; stands=false; }
+                if (own && managed(g,et) && !g->whole && (!stands || end_seen(g,et) || changes(g,over,&taken,false))) { one.movable=true; stands=false; }
                 if (e->window && !own && !v.fixed) { bool through=g->window; g->window=true; let_part(g,e->for_var,one); g->window=through; }
                 else name_it(g,e->for_var,one,stands);
             }
@@ -4271,6 +4288,7 @@ static Value loop_of(CG *g,Expr *e) {
     }
     g->loop_mark=outer;
     leave(g,mark);
+    if (!empty(rest.type) && !g->dead) { drop(g,rest); zero(g,rest); }  /* the loop took the list: what it did not come to ends with it */
     return unit();
 }
 /* Whether a part of the type is not known. */
@@ -4866,7 +4884,10 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     directive(g,fn->span);
     line(g,"%s%s {",seen,sig); g->indent++;
     size_t top=g->out->len;
-    for (Binding *p=g->params;p;p=p->next) if (!fn->is_extern_c && !p->val.seen) track(g,p->val);
+    if (!fn->is_extern_c) for (int n=fn->param_count;n-->0;) {  /* the last one is dropped first */
+        Binding *p=g->params; for (int i=0;p && i<n;i++) p=p->next;
+        if (p && !p->val.seen) track(g,p->val);
+    }
     if (fn->is_extern_c) own_params(g,fn);
     if (!empty(g->ret)) line(g,"%s cl_result = {0};",ctype(g,g->ret));
     for (int i=0;i<fn->requires_count;i++) assertion(g,fn->requires_clauses[i],MIR_REQUIRE,"requires");

@@ -435,24 +435,35 @@ ClackString clack_str_slice(ClackString s, size_t start, size_t end) {
     return start == end ? clack_str_new() : clack_str_from_len(s.data + start, end - start);
 }
 
+static size_t utf8_read(const char *p, size_t len, uint32_t *out);
 static bool ascii_space(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
 static bool digit(char c) { return c >= '0' && c <= '9'; }
 
+/* How many bytes of white space begin at `at`, or end there: Unicode has more of it than ASCII. */
+static size_t space_at(ClackString s, size_t at, bool back) {
+    if (back ? !at : at >= s.len) return 0;
+    if (back) { size_t end = at--; while (at && end - at < 4 && ((unsigned char)s.data[at] & 0xc0) == 0x80) --at; s.len = end; }
+    if ((unsigned char)s.data[at] < 128) return ascii_space(s.data[at]);
+    uint32_t c = 0;
+    size_t n = utf8_read(s.data + at, s.len - at, &c);
+    if (!n || (back && at + n != s.len)) return 0;
+    return c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 ? n : 0;
+}
 ClackString clack_str_trim(ClackString s) {
-    size_t i = 0, j = s.len;
-    while (i < j && ascii_space(s.data[i])) ++i;
-    while (j > i && ascii_space(s.data[j - 1])) --j;
+    size_t i = 0, j = s.len, n;
+    while ((n = space_at(s, i, false))) i += n;
+    while (j > i && (n = space_at(s, j, true))) j -= n;
     return clack_str_slice(s, i, j);
 }
 ClackString clack_str_with_capacity(size_t n) { ClackString s = clack_str_new(); if (n) str_room(&s, n); return s; }
 ClackString clack_str_trim_start(ClackString s) {
-    size_t i = 0;
-    while (i < s.len && ascii_space(s.data[i])) ++i;
+    size_t i = 0, n;
+    while ((n = space_at(s, i, false))) i += n;
     return clack_str_slice(s, i, s.len);
 }
 ClackString clack_str_trim_end(ClackString s) {
-    size_t j = s.len;
-    while (j && ascii_space(s.data[j - 1])) --j;
+    size_t j = s.len, n;
+    while ((n = space_at(s, j, true))) j -= n;
     return clack_str_slice(s, 0, j);
 }
 
