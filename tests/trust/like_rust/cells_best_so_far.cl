@@ -1,0 +1,1 @@
+use std::cell::{Cell, RefCell}; fn main() { let xs = vec![1, 2, 3]; let best: Cell<Option<&i32>> = Cell::new(None); for x in &xs { if best.get().map_or(true, |b| x > b) { best.set(Some(x)); } } println!("{:?}", best.get()); let l = RefCell::new(Vec::new()); xs.iter().for_each(|x| l.borrow_mut().push(x)); println!("{:?}", l.into_inner()); }

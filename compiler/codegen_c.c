@@ -387,7 +387,7 @@ static Text canon(CG *g, Text t) {
         for (Text s=t;*s;s++) if (*s!=' ') *q++=*s;
         *q=0; t=p;
     }
-    if (starts(t,"&mut")) t=t[4]=='['?fmt(g,"&%s",list_name(g,t+4)):fmt(g,"&%s",t+4);
+    if (starts(t,"&mut")) t=fmt(g,"&%s",t+4);
     if (t[0]=='&' && t[1]=='[' && strchr(t,';')) t=fmt(g,"&%s",list_name(g,t+1));
     if (string(t)) return "String";
     if (eq(t,"Self") && g->owner) return g->owner;
@@ -466,7 +466,7 @@ static Text type(CG *g, TypeExpr *t) {
     if (t->kind==TY_INFER) return NULL;
     if (t->kind==TY_REF) {
         if (t->inner && eq(t->inner->name,"str")) return "String";
-        if (!t->is_mut && t->inner && t->inner->kind==TY_SLICE) { Text one=type(g,t->inner->inner); return fmt(g,"&[%s]",one?one:"_"); }
+        if (t->inner && t->inner->kind==TY_SLICE) { Text one=type(g,t->inner->inner); return fmt(g,"&[%s]",one?one:"_"); }
         Text inner=type(g,t->inner);
         return fmt(g,"&%s",inner?inner:"_");
     }
@@ -843,8 +843,12 @@ static Text glue(CG *g,Text t,int does) {
     } else if (option(t) || result(t)) {
         /* Both payload slots are zero-initialized (not a C union). Even a
          * failed out-parameter call can leave an allocated success buffer. */
-        glue_member(g,does,arg(g,t,0),option(t)?"val":"ok");
-        if (result(t)) glue_member(g,does,arg(g,t,1),"err");
+        for (int i=0;i<(option(t)?1:2);i++) {
+            Text in=arg(g,t,i),at=option(t)?"val":i?"err":"ok"; bool one=clone && managed(g,in);  /* a `clone` of the program or of Rc must not see what is not there */
+            if (one) { line(g,"if (%ssrc.%s) {",i?"!":"",option(t)?"is_some":"is_ok"); g->indent++; }
+            glue_member(g,does,in,at);
+            if (one) { g->indent--; line(g,"} else out.%s = (%s){0};",at,storage(g,in)); }
+        }
     } else if (generic(t,"Tuple")) {
         for (int i=0;arg(g,t,i);i++) glue_member(g,does,arg(g,t,i),fmt(g,"f%d",i));
     } else if (it && it->kind==ITEM_ENUM) {
@@ -1140,7 +1144,8 @@ static Value reform(CG *g,Value x,Text t,Expr *e) {
     out.given=given; return out;
 }
 /* The type of a variable that may be set again, or of what the arms of a branch give: a `&` to a list is kept by value there. */
-static Text as_kept(CG *g,Expr *e,Text t) { return e && list_pointer(t) && clack_reach(e)==REACH_SHARED?slice_of(g,t):t; }
+static bool mut_slice(const TypeExpr *t) { while (t && t->kind==TY_INFER && t->inner) t=t->inner; return t && t->kind==TY_REF && t->is_mut && t->inner && t->inner->kind==TY_SLICE; }
+static Text as_kept(CG *g,Expr *e,Text t) { return e && list_pointer(t) && (clack_reach(e)==REACH_SHARED || mut_slice(e->full) || mut_slice(e->known))?slice_of(g,t):t; }
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (empty(x.type) && t && *t=='&' && t[1]!='&' && empty(t+1)) return val(t,"((uint8_t *)(uintptr_t)\"\")");  /* there is nothing to read there */
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
@@ -2319,6 +2324,7 @@ static Value named(CG *g,Expr *e,Text want) {
         }
         g->lent_tmp=true; Value v=local(g,fmt(g,"&[%s]",of),fmt(g,"{ (uint8_t *)(%s), 1, 0, sizeof(%s) }",at,storage(g,of))); v.seen=1; return v;
     }
+    if (call && eq(n,"to_change__") && e->arg_count==1) return expr(g,e->args[0],NULL);
     if (call && eq(n,"for_good__") && e->arg_count==1) {
         Value x=expr(g,e->args[0],NULL),kept=local(g,x.type,transfer(g,x).code); Text of=elem(g,x.type); return val(fmt(g,"&%s",of),fmt(g,"((%s *)%s.data)",storage(g,of),kept.code));
     }
@@ -3845,7 +3851,7 @@ static bool stays_whole(CG *g,Text name,Expr *block,int i) {
     }
     return true;
 }
-static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *e);
+static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *e,bool guards_end);
 /* Whether every value of e is written `&place`, or e does not come back: a name for it is a pointer to that place. */
 static bool lends_places(const Expr *e) {
     if (!e) return false;
@@ -3967,11 +3973,11 @@ static Value block(CG *g,Expr *e,Text expected) {
                 Drop *before=g->drops; bool lent=g->lent_tmp; g->lent_tmp=false;
                 discard(g,expr(g,st->expr,"()")); lent_to(g,NULL);
                 if (!g->lent_tmp) leave(g,before);  /* its temporaries are done with */
-                else { g->vars=known_before; end_temporaries(g,before,known_before,known_before,st->expr); }
+                else { g->vars=known_before; end_temporaries(g,before,known_before,known_before,st->expr,false); }
                 g->lent_tmp|=lent;
             }
         }
-        if (st->kind==STMT_LET && !st->whole) end_temporaries(g,first,known_before,made?made:known_before,st->let_init);
+        if (st->kind==STMT_LET && !st->whole) end_temporaries(g,first,known_before,made?made:known_before,st->let_init,st->guards_end);
     }
     Expr *end=e->tail_expr?e->tail_expr:e->kind==EXPR_UNSAFE?operand(e):NULL;
     if (end) {
@@ -4085,20 +4091,21 @@ static bool may_keep_in(CG *g,Expr *all,Expr *e) {
 static bool may_keep(CG *g,Expr *e) { return may_keep_in(g,e,e); }
 /* The `drop` of a temporary runs when its statement is over. `own`: what comes after it in the list of names is what the statement itself
  * names; from there to `vars` are those of closures that were written out in it, which nobody can use later. */
-static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *e) {
+static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *e,bool guards_end) {
     if (g->dead) return;
     bool asked=false;
     for (Drop *d=g->drops;d && d!=before;d=d->next) {
         if (!d->tmp || !(one_only(g,d->value.type) || holds_ends(g,d->value.type))) continue;  /* others see when the end of a channel goes */
-        bool named=false;
+        bool named=false,refs=false;
         for (Binding *b=g->vars;b && b!=own;b=b->next) {
-            named|=strstr(b->val.code,d->value.code) || has_refs(g,b->val.type,0);
+            named|=strstr(b->val.code,d->value.code)!=NULL; refs|=has_refs(g,b->val.type,0);
             for (Binding *in=own;in && in!=vars && !named;in=in->next) named|=in->val.code && *in->val.code && strstr(b->val.code,in->val.code);
         }
         /* What a lock guards stays where it is when the guard goes: only the lock is given back. */
         Text of=d->value.type; while (result(of) || option(of)) of=arg(g,of,0);
         Item *it=user_type(g,of); bool guard=it && (starts(it->name,"MutexGuard_") || starts(it->name,"TaskGuard_") || starts(it->name,"Ref_") || starts(it->name,"RefMut_")) && it->span.file_id>=0 && starts(file(g,it->span),"clack/");
-        if (named || (!asked && !guard && may_keep(g,e))) { if (named) return; continue; }
+        named|=refs && !(guard && guards_end);
+        if (named || (!asked && !guard && may_keep(g,e))) { if (named && !guards_end) return; continue; }
         asked|=!guard; if (d->kept) line(g,"%s.at = NULL;",d->kept); drop(g,d->value); zero(g,d->value);
     }
 }
@@ -4207,7 +4214,7 @@ static Text parsed(Expr *e,Expr *cond) {
 static Value condition_over(CG *g,Drop *before,Binding *names,Expr *cond,Value x) {
     if (!g->own_glue || g->dead) return x;
     bool some=false; for (Drop *d=g->drops;d && d!=before;d=d->next) some|=d->tmp && one_only(g,d->value.type);
-    if (some) { x=local(g,"bool",x.code); g->vars=names; end_temporaries(g,before,names,names,cond); }
+    if (some) { x=local(g,"bool",x.code); g->vars=names; end_temporaries(g,before,names,names,cond,false); }
     return x;
 }
 /* A `&str` that is no reference to a String: a part of one, or a text that is written out. */
@@ -4799,7 +4806,7 @@ static Value unary(CG *g,Expr *e,Text want) {
         Value a=expr(g,sub,want); g->vars=save_vars;
         return a;
     }
-    if (e->op==TOK_AMP && !e->is_mut_ref && clack_empty_list(sub)) {
+    if (e->op==TOK_AMP && (!e->is_mut_ref || a_slice(want)) && clack_empty_list(sub)) {
         if (a_slice(want) && known(arg(g,want,0)) && !unsaid(want)) return default_of(g,e,want);
         Text t=want && *want=='&' && generic(want+1,"Vec") && known(arg(g,want+1,0))?want:NULL;
         if (!t) { Value a=expr(g,sub,NULL); t=fmt(g,"&%s",a.type); }
@@ -4809,11 +4816,11 @@ static Value unary(CG *g,Expr *e,Text want) {
         Text t=want && *want=='&' && known(want+1) && !unsaid(want+1) && !strchr(want,'$')?behind_type(g,want):type_of(g,sub);
         if (known(t) && !empty(t)) return val(fmt(g,"&%s",t),fmt(g,"(&%s)",lasting(g,sub,t,NULL)));
     }
-    if (e->op==TOK_AMP && !e->is_mut_ref && sub && sub->lent_cut) return cut_out(g,sub);
+    if (e->op==TOK_AMP && (!e->is_mut_ref || e->in_place) && sub && sub->lent_cut) return cut_out(g,sub);
     if (e->op==TOK_AMP && sub && sub->kind==EXPR_CALL && eq(last(path(g,sub->callee?sub->callee:sub->lhs)),"raw_list__")) {  /* what C has, and no copy of it */
         Value a=expr(g,sub,NULL); g->lent_tmp=true; return val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",a.code));
     }
-    if (e->in_place) { Value a=expr(g,sub,NULL); return val(fmt(g,"&%s",*a.type=='&'?behind_type(g,a.type):a.type),fmt(g,"&(%s)",a.code)); }
+    if (e->in_place) { error(g,e->span,"`&mut x[a..b]` is a part of a list; of a text there is none that can be changed"); return unit(); }
     bool plain=e->op==TOK_AMP && !e->is_mut_ref && clack_constant(sub);  /* `&5` where a `&u8` is wanted is a u8 */
     if (a_slice(want) && e->op==TOK_AMP) want=fmt(g,"&%s",behind_type(g,want));
     Value a=expr(g,sub,plain && want && *want=='&' && want[1]!='&' && !open_itself(want+1) && known(want+1)?want+1:e->op==TOK_AMP?plain && number_type(sub->resolved_type)?sub->resolved_type:NULL:want);
@@ -5384,7 +5391,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     }
     if (fn->is_extern_c) own_params(g,fn);
     { int i=fn->param_count;
-      for (Binding *p=g->params;p;p=p->next) if (--i>=0 && fn->params[i].is_mut && fn->params[i].type && fn->params[i].type->kind==TY_REF && !fn->params[i].type->is_mut && list_pointer(p->val.type)) {
+      for (Binding *p=g->params;p;p=p->next) if (--i>=0 && fn->params[i].is_mut && fn->params[i].type && fn->params[i].type->kind==TY_REF && (!fn->params[i].type->is_mut || mut_slice(fn->params[i].type)) && list_pointer(p->val.type)) {
           Text n=fresh(g); line(g,"ClackVec %s = *%s;",n,p->val.code);
           p->val.type=slice_of(g,p->val.type); p->val.code=n; p->val.param=false;
       } }

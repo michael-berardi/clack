@@ -397,7 +397,6 @@ impl<T: Ord> Vec<T> {
     pub fn select_nth_unstable(&mut self, at: usize) { if at >= self.len() { panic!("partition_at_index index {} greater than length of slice {}", at, self.len()); } self.sort(); }
 }
 impl<T> Vec<T> {
-    pub fn put_back__(&mut self, at: usize, part: Vec<T>) { let mut i = at; for x in part { self[i] = x; i += 1; } }
     pub fn as_slice(&self) -> &Vec<T> { self }
     pub fn as_mut_slice(&mut self) -> &mut Vec<T> { self }
     pub fn into_boxed_slice(self) -> Vec<T> { self }
@@ -409,6 +408,15 @@ impl<T> Vec<T> {
     pub fn split_last(&self) -> Option<(&T, &[T])> { let n = self.len(); if n == 0 { None } else { Some((&self[n - 1], &self[..n - 1])) } }
     pub fn split_at(&self, at: usize) -> (&[T], &[T]) { (&self[..at], &self[at..]) }
     pub fn get__(&self, from: usize, end: usize, over: usize) -> Option<&[T]> { let to = if over > 1 { self.len() } else { end + over }; if from > to || to > self.len() { None } else { Some(&self[from..to]) } }
+    pub fn from_end__(&mut self) -> Vec<&mut T> { let all: &[T] = self; let mut i = all.len(); let mut out: Vec<&mut T> = Vec::with_capacity(i); while i > 0 { i -= 1; out.push(to_change__(&all[i])); } out }
+    pub fn split_at_mut(&mut self, at: usize) -> (&mut [T], &mut [T]) { let all: &[T] = self; (to_change__(&all[..at]), to_change__(&all[at..])) }
+    pub fn split_first_mut(&mut self) -> Option<(&mut T, &mut [T])> { if self.len() == 0 { return None; } let all: &[T] = self; Some((to_change__(&all[0]), to_change__(&all[1..]))) }
+    pub fn split_last_mut(&mut self) -> Option<(&mut T, &mut [T])> { let n = self.len(); if n == 0 { return None; } let all: &[T] = self; Some((to_change__(&all[n - 1]), to_change__(&all[..n - 1]))) }
+    pub fn get_mut__(&mut self, from: usize, end: usize, over: usize) -> Option<&mut [T]> { let to = if over > 1 { self.len() } else { end + over }; if from > to || to > self.len() { None } else { Some(&mut self[from..to]) } }
+    pub fn chunks_mut(&mut self, n: usize) -> Vec<&mut [T]> { if n == 0 { panic!("chunk size must be non-zero"); } let all: &[T] = self; let mut out: Vec<&mut [T]> = Vec::new(); let mut i = 0; while i < all.len() { let to = if all.len() - i > n { i + n } else { all.len() }; out.push(to_change__(&all[i..to])); i = to; } out }
+    pub fn chunks_exact_mut(&mut self, n: usize) -> Vec<&mut [T]> { if n == 0 { panic!("chunk size must be non-zero"); } let all: &[T] = self; let mut out: Vec<&mut [T]> = Vec::new(); let mut i = 0; while all.len() - i >= n { out.push(to_change__(&all[i..i + n])); i += n; } out }
+    pub fn rchunks_mut(&mut self, n: usize) -> Vec<&mut [T]> { if n == 0 { panic!("chunk size must be non-zero"); } let all: &[T] = self; let mut out: Vec<&mut [T]> = Vec::new(); let mut to = all.len(); while to > 0 { let from = if to > n { to - n } else { 0 }; out.push(to_change__(&all[from..to])); to = from; } out }
+    pub fn split_mut<F: FnMut(&T) -> bool>(&mut self, f: F) -> Vec<&mut [T]> { let mut f = f; let all: &[T] = self; let mut out: Vec<&mut [T]> = Vec::new(); let mut from = 0; for i in 0..all.len() { if f(&all[i]) { out.push(to_change__(&all[from..i])); from = i + 1; } } out.push(to_change__(&all[from..])); out }
     pub fn windows(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while i + n <= self.len() { out.push(&self[i..i + n]); i += 1; } out }
     pub fn chunks(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while i < self.len() { let to = if i + n < self.len() { i + n } else { self.len() }; out.push(&self[i..to]); i = to; } out }
     pub fn chunks_exact(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while i + n <= self.len() { out.push(&self[i..i + n]); i += n; } out }
@@ -458,6 +466,7 @@ impl<T: Clone> Vec<T> {
     pub fn extend_from_slice(&mut self, more: &[T]) { for x in more { self.push(x.clone()); } }
     pub fn fill(&mut self, x: T) { let n = self.len(); for i in 0..n { self[i] = x.clone(); } }
     pub fn copy_from_slice(&mut self, from: &[T]) { if from.len() != self.len() { panic!("copy_from_slice: source slice length ({}) does not match destination slice length ({})", from.len(), self.len()); } for i in 0..from.len() { self[i] = from[i].clone(); } }
+    pub fn swap_with_slice(&mut self, with: &mut [T]) { if with.len() != self.len() { panic!("destination and source slices have different lengths"); } for i in 0..with.len() { swap__(&mut self[i], &mut with[i]); } }
     pub fn clone_from_slice(&mut self, from: &[T]) { self.copy_from_slice(from); }
     pub fn repeat(&self, n: usize) -> Vec<T> { let mut out = Vec::with_capacity(self.len() * n); for _ in 0..n { out.extend_from_slice(self); } out }
 }

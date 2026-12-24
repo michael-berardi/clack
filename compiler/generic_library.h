@@ -103,6 +103,7 @@ static const char *const clack_generic_library[] = {
     "impl<T: Default, const N: usize> Default for [T; N] { fn default() -> [T; N] { let mut to: Vec<T> = Vec::new(); for _ in 0..N { to.push(T::default()); } array_of__(to) } }\n",
     "impl<T> Default for Vec<T> { fn default() -> Vec<T> { Vec::new() } }\n",
     "impl<T> Default for &[T] { fn default() -> &[T] { &[] } }\n",
+    "impl<T> Default for &mut [T] { fn default() -> &mut [T] { &mut [] } }\n",
     "impl<K, V> Default for Map<K, V> { fn default() -> Map<K, V> { Map::new() } }\n",
     "impl<T> Default for Option<T> { fn default() -> Option<T> { None } }\n",
     "impl Default for () { fn default() -> () { () } }\n",

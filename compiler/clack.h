@@ -429,7 +429,7 @@ struct Expr {
     Expr *lhs;
     Expr *rhs;
     bool is_mut_ref;
-    bool in_place;          /* `&mut cut` of a `cut` that is `&v[a..b]`: the part of v itself, to be changed (windows.h) */
+    bool in_place;          /* `&mut v[a..b]`: the part of v itself, to be changed */
     bool was_method;        /* `x.f(a)` written as `f(&mut x, a)`: a may still look at x */
     bool looked_at;  /* a shared `&` is expected here, and the type checker does not know what it is given */
     bool range_inclusive;
@@ -552,6 +552,7 @@ struct Stmt {
     bool type_found;        /* generic.c found out let_type; the program does not say it */
     Expr *let_init;
     bool let_mut;
+    bool guards_end;  /* mir.c: what its temporaries borrowed or locked is given back when it is over, whatever it made */
     bool whole;            /* a `let` for what a chain goes over: its temporaries last as long as the chain */
     Expr *expr;
     bool has_semi;
@@ -949,6 +950,7 @@ struct MirProgram {
 };
 
 /* Library methods that change what they are called on. */
+bool clack_only_vec(const char *name);  /* what a part of a list does not have */
 bool clack_mutates_receiver(const char *method);
 void clack_mir_sha256(const MirProgram *mir, char out[65]);
 bool clack_build_and_check_mir(Arena *arena, const SemaProgram *sema,

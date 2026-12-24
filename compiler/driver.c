@@ -472,6 +472,7 @@ static bool once_more(Build *b, DiagList *was) {
     if (b->whole || b->sema.whole) return false;
     const char *first = NULL;
     for (int i = 0; i < b->diags.count && !first; ++i) if (b->diags.items[i].level == DIAG_ERROR) first = b->diags.items[i].code;
+    if (!first) return false;  /* it did not get as far as the types: there is no such file */
     bool types = false;
     for (size_t i = 0; i < COUNT(about_types); ++i) types |= eq(first, about_types[i]);
     if (!types) return false;

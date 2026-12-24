@@ -1,0 +1,3 @@
+struct Buf<'a> { data: &'a mut [u8], at: usize }
+impl<'a> Buf<'a> { fn new(data: &'a mut [u8]) -> Self { Buf { data, at: 0 } } fn take(&mut self, n: usize) -> &mut [u8] { let s = &mut self.data[self.at..self.at + n]; self.at += n; s } fn split(self, n: usize) -> (Buf<'a>, Buf<'a>) { let (a, b) = self.data.split_at_mut(n); (Buf::new(a), Buf::new(b)) } fn all(&mut self) -> &mut [u8] { self.data } fn into(self) -> &'a mut [u8] { self.data } }
+fn main() { let mut d = vec![0u8; 8]; let mut b = Buf::new(&mut d[..]); b.take(2).fill(1); b.take(2)[0] = 2; let (mut x, mut y) = b.split(3); x.take(1)[0] = 9; y.all()[0] = 7; let z = y.into(); z[4] = 5; println!("{:?}", d); }

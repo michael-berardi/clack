@@ -1,0 +1,1 @@
+fn main() { let mut e: &mut [i32] = &mut []; println!("{}", e.len()); let mut v = [3, 1, 2]; e = &mut v; e.sort(); println!("{:?}", e); let d: &mut [u8] = Default::default(); println!("{}", d.len()); }
