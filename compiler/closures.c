@@ -1860,7 +1860,6 @@ bool clack_expand(const ClosureEnv *v,Expr *e) {
     if (done && v->d->error_count>before) { Span at=e->span; memset(e,0,sizeof(*e)); e->kind=EXPR_TUPLE; e->span=at; }
     return done;
 }
-/* Whether `name` is called in there. One that is only given away may change things without being `mut`. */
 /* Whether a value of a type that generic.c found is a copy where it is used: 1, 0, or -1 where that cannot be told. */
 static int found_copied(X *x,const TypeExpr *t) {
     while (t && t->kind==TY_INFER) t=t->inner;
