@@ -449,8 +449,8 @@ static bool analyze_as_written(Build *b) {
     SourceFile *root = &b->ss.files[id];
     bool rust = root->is_rust_dialect || eq(extension(path), ".rs");
     TokenList tokens = {0};
-    if (!clack_lex(a, root, rust, &tokens, &b->diags)) { clack_token_list_free(&tokens); return false; }
-    clack_cfg.file = root->path;
+    if (!clack_lex_file(a, &b->ss, id, rust, &tokens, &b->diags)) { clack_token_list_free(&tokens); return false; }
+    clack_cfg.file = b->ss.files[id].path;
     clack_exports_of(a, &b->ss, &b->project.uses, path);
     ModuleAst *mod = clack_parse(a, &tokens, id, b->project.name, &b->diags);
     clack_token_list_free(&tokens);
