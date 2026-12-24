@@ -67,6 +67,7 @@ ClackString clack_std_pure_utf8_lossy(ClackString s) {
     return out;
 }
 ClackString clack_std_pure_text(ClackVec *b) { return b->len ? text((const char *)b->data, b->len) : none(); }
+ClackString clack_std_c_text(size_t p) { const char *s = (const char *)p; return s && *s ? text(s, strlen(s)) : none(); }
 ClackVec clack_std_pure_bytes(ClackString s) {
     ClackVec v = clack_vec_with_cap(1, s.len);
     if (s.len) memcpy(v.data, s.data, s.len);

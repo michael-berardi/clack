@@ -1304,7 +1304,7 @@ static bool expand_chain(const ClosureEnv *v,Expr *e) {
             before(x,n,true,t,path_fn(x,"Vec","new",NULL)); ADD(x->a,tail->args,tail->arg_count,id(x,n)); if (i) end.b=n; else end.a=n;
         }
     } else if (k!=FOR_EACH && k!=BODY) {
-        end.a=fresh(x,"found"); before(x,end.a,true,NULL,id(x,"None")); tail=id(x,end.a);
+        end.a=fresh(x,"found"); before(x,end.a,true,!stored && want && eq(type_name(want),"Option") && whole_type(want)?want:NULL,id(x,"None")); tail=id(x,end.a);
         if (k==POSITION) { end.b=fresh(x,"at"); before(x,end.b,true,NULL,num(x,0,"usize")); }
         if (k==NTH) { end.b=fresh(x,"left"); before(x,end.b,true,NULL,e->args[0]); }
         if (k==MIN_BY_KEY || k==MAX_BY_KEY) { end.b=fresh(x,"key"); before(x,end.b,true,NULL,id(x,"None")); }

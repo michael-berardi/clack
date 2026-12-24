@@ -1,0 +1,38 @@
+Some text bc=d
+Some text e
+Some text a
+Some text e
+Some char .
+Some char e
+Some u8 98
+Some (usize 1, char .)
+Some (usize 7, char e)
+Some i32 1
+Some i32 2
+Some i32 1
+Some i32 2
+Some (usize 2, i32 2)
+Some i32 3
+Some i32 1
+Some text y
+None
+Some text y
+Some usize 1
+Some text y
+Some (text l, i32 2)
+Some (text l, i32 2)
+Some text l
+Some i32 1
+Some text k
+Some i32 2
+Some text a.bc=d.e
+Some text a.bc=d.e
+Some text e
+text a.bc=d.e
+text a.bc=d.
+Some (text a.bc, text d.e)
+Some text .bc=d.e
+Some usize 2
+Some text y
+i32 3
+Some usize 2
