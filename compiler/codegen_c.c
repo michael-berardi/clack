@@ -1382,8 +1382,8 @@ static const struct { Text of,take; } library_takes[]={
     {"ml::","f16_to_f32:1 f32_to_f16:1 bf16_to_f32:1 f32_to_bf16:1 fp8_e4m3_to_f32:1 f32_to_fp8_e4m3:1 fp8_e5m2_to_f32:1 f32_to_fp8_e5m2:1 "
         "dot_f32:2 dot_f64:2 dot_i8:2 dot_q8_f32:3 dequant_i8_f32:3 dequant_q4_f32:2 matmul_f32:5 softmax_f32:1 rmsnorm_f32:3 "
         "gelu_f32:1 silu_f32:1 bytes_to_f32:1 f32_to_bytes:1"},
-    {"serde_json::","from_str:1 from_slice:1 from_value:1 to_string:1 to_string_pretty:1 to_vec:1 to_vec_pretty:1 to_value:1 value__:1 null__:0 taken__:1 put__:2 part__:3 begin__:2 end__:2 read__:1 pointer:2 pointer_mut:2 "
-        "object__:0-100000 array__:0-100000"},
+    {"serde_json::","from_str:1 from_slice:1 from_value:1 to_string:1 to_string_pretty:1 to_vec:1 to_vec_pretty:1 to_value:1 pointer:2 pointer_mut:2 "
+        ""},
     {"json::","parse:1 stringify:1 stringify_pretty:1 stringify_canonical:1"},
     {"crypto::sha256::","hex:1 str:1 file:1"},
     {"encoding::hex::","encode:1 decode:1"},
