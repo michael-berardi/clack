@@ -27,6 +27,7 @@ typedef struct Drop {
     StrBuf *in; size_t from, to;  /* and where that is made */
 } Drop;
 struct Jump { bool left; /* some `break` leaves it */ Expr *of, *bare; struct Jump *up; Drop *mark; Text out, on, want; Value result; struct Binding *vars; int born; };
+#include "seen_names.h"
 typedef struct Glue {
     Text type, name;
     int does;
@@ -121,6 +122,7 @@ typedef struct {
     int births;  /* how many temporaries so far */
     bool json_aside;  /* a `Json` shares what it holds, but never points to a variable */
     bool written;  /* .. with a `&` in the program */
+    SeenNames def_of,glue_of,method_of;  /* where they are in the lists; whether there is a method of a name */
 } CG;
 
 static bool eq(Text a, Text b) { return a && b && !strcmp(a,b); }
@@ -544,14 +546,14 @@ static Text mangled(CG *g,Text t) {
     return save(g,&b);
 }
 static Def *declare(CG *g,Text t) {
-    for (Def *d=g->defs;d;d=d->next) if (eq(d->type,t)) return d;
+    Def *there=seen(&g->def_of,t,0); if (there) return there;
     Text name=ident(g,t);
     if (strchr(t,'<') || !g->header) {  /* the headers of C have types of their own, `struct rlimit` and more: those of a program are never named like them */
         name=fmt(g,"Clack_%s",strchr(t,'<')?mangled(g,t):name);
         for (Def *d=g->defs;d;d=d->next) if (eq(d->name,name)) name=fmt(g,"%s_%d",name,++g->serial);
     }
     Def *d=arena_alloc(&g->mem,sizeof *d);
-    *d=(Def){t,name,false,false,0,g->defs}; g->defs=d;
+    *d=(Def){t,name,false,false,0,g->defs}; g->defs=d; see(&g->mem,&g->def_of,t,0,d);
     sb_printf(&g->forwards,"typedef struct %s %s;\n",name,name);
     return d;
 }
@@ -801,11 +803,11 @@ static void glue_fields(CG *g,int does,StructField *fields,int count,Text prefix
 }
 static Text glue(CG *g,Text t,int does) {
     bool clone=does==CLONE || does==LOOK;
-    for (Glue *p=g->glue;p;p=p->next) if (eq(p->type,t) && p->does==does) return p->name;
+    Glue *there=seen(&g->glue_of,t,does); if (there) return there->name;
     Text name=fmt(g,"cl_%s_%s",does==LOOK?"look":clone?"clone":does==OWN?"own":"drop",mangled(g,t)),ct=ctype(g,t);
     for (Glue *p=g->glue;p;p=p->next) if (eq(p->name,name)) name=fmt(g,"%s_%d",name,++g->serial);
     Glue *p=arena_alloc(&g->mem,sizeof *p);
-    *p=(Glue){t,name,does,g->glue}; g->glue=p;
+    *p=(Glue){t,name,does,g->glue}; g->glue=p; see(&g->mem,&g->glue_of,t,does,p);
     /* Publish a prototype first: e.g. a tree can own a Vec of trees. */
     Text sig=fmt(g,"static %s %s(%s %ssrc%s)",clone?ct:"void",name,ct,clone?"":"*",does==OWN?", bool mine":"");
     sb_printf(&g->protos,"%s;\n",sig);
@@ -1287,7 +1289,7 @@ static Value eval(CG *g,Expr *e,Text t) {
     return x;
 }
 /* Whether a type of the program has a method with this name (`changing`: one that can change or take what it is called on). */
-static bool own_method(CG *g,Text name,bool changing) {
+static bool find_own_method(CG *g,Text name,bool changing) {
     for (int i=0;i<g->p->impl_count;i++) for (int j=0;j<g->p->all_impls[i]->method_count;j++) {
         Item *m=g->p->all_impls[i]->methods[j]; Text n=last(m->name),at=n;
         size_t have=strlen(n),want=strlen(name);
@@ -1295,6 +1297,11 @@ static bool own_method(CG *g,Text name,bool changing) {
         if (eq(at,name) && (at==n || (at-n>2 && at[-1]=='_' && at[-2]=='_')) && (!changing || !m->param_count || !m->params[0].is_self || !m->params[0].self_ref || m->params[0].self_mut)) return true;
     }
     return false;
+}
+static bool own_method(CG *g,Text name,bool changing) {
+    static char yes,no; char *is=seen(&g->method_of,name,changing);
+    if (!is) see(&g->mem,&g->method_of,name,changing,is=find_own_method(g,name,changing)?&yes:&no);
+    return is==&yes;
 }
 /* A method of the library that only looks at what it is called on. */
 static bool looks_only(CG *g,Expr *call) {
@@ -1995,6 +2002,7 @@ bool clack_library_args(Text of,Text name,int *least,int *most) {
         }
     return false;
 }
+#include "no_method.h"
 /* Whether some type of the library has a method of this name. */
 bool clack_is_library_method(Text name) {
     int a,b;
@@ -2808,6 +2816,7 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
             return unit();
         }
     }
+    int least,most; if (!clack_library_args(map?"Map":"Vec",n,&least,&most)) { no_method(g,e,x.type,n); return unit(); }
     Value a=unit();
     if (open_itself(et) && e->arg_count && (eq(n,"push") || eq(n,"insert") || eq(n,"set") || eq(n,"resize"))) {  /* a `&x` that goes in stays a reference */
         Expr *in=e->args[e->arg_count-1];
@@ -2965,7 +2974,7 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
         }
         return opt;
     }
-    error(g,e->span,fmt(g,"unknown container method '%s'",n));
+    no_method(g,e,x.type,n);
     return unit();
 }
 static Value format_args(CG *g,Expr *e,int start,Text onto);
@@ -3245,6 +3254,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
         return local(g,v,fmt(g,"%s.%s ? %s.%s : %s",s,option(t)?"is_some":"is_ok",s,option(t)?"val":"ok",a.code));
     }
     if ((option(t) || result(t)) && !eq(n,"clone")) {
+        Nearest near=nearest_method(g,t,n); if (!x.given && near.best && !eq(near.best,n) && !clack_is_library_method(n)) { no_method(g,e,t,n); return unit(); }
         x=eq(n,"to_string")?unwrapped(g,x,e,false):given(g,x,e,NULL); t=x.type; s=x.code;  /* their one method that is the value's own */
     }
     if (eq(n,"to_string") && !string(t)) return as_string(g,x,NULL);
@@ -3277,7 +3287,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
         }
         return binary(g,e,op,a,b,true);
     }
-    error(g,e->span,fmt(g,"cannot resolve method %s.%s",t,n));
+    no_method(g,e,t,n);
     return open_itself(t)?val(open_type(g,e,90,"i64"),"0"):unit();  /* what it gives is known once its value is, in another turn */
 }
 
@@ -5824,6 +5834,8 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
         if (!g->learnt) for (Open *o=g->open;o;o=o->next) if (!o->type) o->type=o->otherwise;
         diag_free(&said);
         for (int i=0;i<5;i++) if ((parts[i]->len=was[i]),parts[i]->data) parts[i]->data[was[i]]=0;
+        for (Def *d=g->defs;d && d!=defs;d=d->next) unsee(&g->def_of,d->type,0);
+        for (Glue *p=g->glue;p && p!=glue;p=p->next) unsee(&g->glue_of,p->type,p->does);
         g->all_kept=all_kept; g->defs=defs; g->glue=glue; g->shows=shows; g->writers=writers; g->readers=readers; g->ops=ops; g->serial=serial;  /* what was cut off is written again */
         for (Def *d=defs;d;d=d->next) if (d->at>was[1]) d->complete=false;
     }
@@ -6030,7 +6042,7 @@ static void entry(CG *g) {
     g->indent--; line(g,"}");
 }
 static void generate(CG *g,StrBuf *out,bool header) {
-    g->header=header; g->defs=NULL; g->out=&g->body; g->needs_rt=!header;
+    g->header=header; g->defs=NULL; g->def_of=(SeenNames){0}; g->out=&g->body; g->needs_rt=!header;
     const SemaProgram *p=g->p;
     for (int i=0;i<p->struct_count;i++) {
         Item *it=p->all_structs[i];

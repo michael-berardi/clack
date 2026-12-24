@@ -518,7 +518,7 @@ static bool generate_as_known(Build *b) {
 static bool generate(Build *b) {
     DiagList was;
     if (generate_as_known(b)) return true;
-    if (!once_more(b, &was)) return false;
+    if (!once_more(b, &was)) { clack_generic_names(&b->arena, &b->diags); return false; }
     sb_free(&b->c); sb_init(&b->c); sb_free(&b->h); sb_init(&b->h);
     for (int i = 0; i < b->units.n; ++i) sb_free(&b->units.v[i]);
     b->units.n = 0;
@@ -1413,7 +1413,7 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
         ok = true; goto done;
     }
     if (!before && (!analyze(&b) || !distinct_outputs(&b))) goto done;
-    if ((!req->check_only || req->header_out_path) && !generate(&b)) goto done;
+    if ((!verify || req->header_out_path) && !generate(&b)) goto done;  /* a check does it, too: some faults show only there */
     if (!req->check_only && starts_first(&b)) { b.cc = b.quick; strcpy(b.version, b.quick_version); }
     if (!req->check_only && !compile_artifact(&b)) goto done;
     if (!export_reports(&b)) goto done;

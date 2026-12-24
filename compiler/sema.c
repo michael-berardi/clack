@@ -2036,7 +2036,7 @@ static char *call(Sema *s,Expr *e) {
         static const char *const any[]={"unwrap","expect","unwrap_err","unwrap_or","is_some","is_none","is_ok","is_err",NULL};  /* code generation answers for these */
         int least,most; bool known=clack_library_args("String",name,&least,&most);
         for (int i=0;any[i];i++) known|=eq(name,any[i]);
-        if (!known) error(s,"CL3009",e->span,"String has no such method",name);
+        if (!known) { char *near=clack_near_text_method(s->a,name); error(s,"CL3009",e->span,wrap(s,"`String` has no method `",name,"`"),near?wrap(s,"Did you mean `",near,"`?"):NULL); }
     }
     if (!method && !macro && !f) count_function(s,e,target);
     if (f && !method && in_c(s,f)) { ext=f; f=NULL; }
