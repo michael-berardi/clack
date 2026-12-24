@@ -31,7 +31,7 @@ async fn main() {
 | `std::thread::spawn(move \|\| ..)`, `handle.join()` | the same, with a closure or an `fn() -> T`; it is a task like the others, so a panic is an `Err` for who waits, and it has `abort` and `.await` |
 | `handle.await`, `handle.abort()`, `handle.is_finished()` | the same; `.await` gives `Result<T, String>`; also `task::join(handle)` |
 | `tokio::time::timeout(d, op)` | `task::timeout(d, op)` with a `Duration` or a number of milliseconds, gives `Result<T, String>` |
-| `tokio::time::sleep(d)`, `sleep_until`, `interval` | `std::task::sleep(d)`, `sleep_until`, `interval`; also `std::time::sleep_ms(milliseconds)` |
+| `tokio::time::sleep(d)`, `sleep_until`, `interval`, `interval_at` with `set_missed_tick_behavior` and `reset` | the same names in `std::task`; also `std::time::sleep_ms(milliseconds)` |
 | `sync::Mutex`, `RwLock` | `std::task::Mutex`, `RwLock`: `lock().await` gives the guard, and can be stopped; `const_new` for a `static` |
 | `block_on(op)` | `std::task::block_on(op)` |
 | `join!(a, b)` | `join!(a, b)`, gives a tuple |

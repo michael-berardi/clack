@@ -924,6 +924,7 @@ static Expr *lent_list(X *x,Expr *e) {
 static Expr *seen_there(X *x,Expr *of) {
     if (of->kind==EXPR_METHOD_CALL && !of->arg_count && eq(of->method_name,"deref")) of=un(x,TOK_STAR,of,false);
     const Expr *in=of; while (in && in->kind==EXPR_FIELD) in=in->lhs?in->lhs:in->callee;  /* `m[&k].list.iter()`: a part of what is there. Of a value made here the part is taken */
+    if (of->kind==EXPR_METHOD_CALL && of->of_range && eq(of->method_name,"slice")) return un(x,TOK_AMP,of,false);  /* `v[1..].iter()`: a part of v, no copy of it */
     return in && (in->kind==EXPR_INDEX || (in->kind==EXPR_UNARY && in->op==TOK_STAR))?un(x,TOK_AMP,of,false):of;
 }
 static bool is_place(Expr *e) {
@@ -1464,6 +1465,19 @@ static void itself(X *x,Expr *e) {
         in=on;
     }
 }
+/* Whether what comes out of a chain are the elements themselves, to be changed where they are: `v.iter_mut().filter(..)`. */
+static bool changes_items(X *x,const Chain *c) {
+    Expr *f=c->from; bool all=f->kind==EXPR_UNARY && f->op==TOK_AMP && f->is_mut_ref;
+    if (!all && !(f->kind==EXPR_METHOD_CALL && eq(f->method_name,"iter_mut") && !f->arg_count && from_library(x,f) && receiver(f) && !is_map(x,receiver(f)))) return false;
+    for (const Stage *s=c->first;s;s=s->next) if (s->kind!=FILTER && s->kind!=TAKE && s->kind!=SKIP && s->kind!=TAKE_WHILE && s->kind!=SKIP_WHILE && s->kind!=INSPECT) return false;
+    return true;
+}
+/* `Option<&mut _>`: without it the first comparison would say what is found is a copy. */
+static TypeExpr *some_to_change(X *x) {
+    TypeExpr *t=arena_alloc(x->a,3*sizeof(*t)); memset(t,0,3*sizeof(*t));
+    t[2]=(TypeExpr){.kind=TY_NAMED,.name="_",.span=x->at}; t[1]=(TypeExpr){.kind=TY_REF,.is_mut=true,.span=x->at,.inner=&t[2]};
+    t[0]=(TypeExpr){.kind=TY_NAMED,.name="Option",.span=x->at,.arg_count=1,.args=arena_alloc(x->a,sizeof(*t->args))}; t[0].args[0]=&t[1]; return t;
+}
 static bool expand_chain(const ClosureEnv *v,Expr *e) {
     X *x=start(v,e); itself(x,e); bool loop=e->kind==EXPR_FOR,stored=false; EndKind k=NO_END; Expr *on; bool popped=false;
     if (loop) { if (adapter(e->for_iter)==NO_STAGE && !(e->for_iter->kind==EXPR_METHOD_CALL && !e->for_iter->each && (eq(e->for_iter->method_name,"values") || eq(e->for_iter->method_name,"char_indices") || eq(e->for_iter->method_name,"values_mut") || eq(e->for_iter->method_name,"iter_mut"))) &&
@@ -1528,6 +1542,7 @@ static bool expand_chain(const ClosureEnv *v,Expr *e) {
         }
     } else if (k!=FOR_EACH && k!=BODY) {
         TypeExpr *finds=!stored && want && eq(type_name(want),"Option") && whole_type(want)?want:k==POSITION?NULL:e->result && eq(type_name(e->result),"Option")?e->result:found_type(x,e);
+        if (!finds && (k==MIN || k==MAX || k==MIN_BY || k==MAX_BY || k==REDUCE) && changes_items(x,c)) finds=some_to_change(x);
         end.a=fresh(x,"found"); before(x,end.a,true,finds,id(x,"None")); tail=id(x,end.a);
         if (k==POSITION) { end.b=fresh(x,"at"); before(x,end.b,true,NULL,num(x,0,"usize")); }
         if (k==NTH) { end.b=fresh(x,"left"); before(x,end.b,true,NULL,e->args[0]); }
