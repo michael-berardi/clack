@@ -1,0 +1,10 @@
+["a", "kk", "l"] 1
+["a", "kk", "l", "kk", "l"] 1
+["kk", "l"] 1
+["kk", "l"] 1
+["kk", "l", "kk"] 1
+["kk", "l", "kk", "kk"] 1
+["kk", "l", "kk", "kk", "kk"] 1
+["kk", "l", "kk", "kk", "kk", "l", "kk"] 1
+["kk", "l", "kk", "kk", "kk", "l", "kk", "kk"] 1
+kk l kk kk kk l kk kk

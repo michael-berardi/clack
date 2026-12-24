@@ -290,6 +290,7 @@ struct TypeExpr {
     TypeExpr *of_trait;
     struct Item *item;
     bool lasts;             /* `&'static T`, `State<'static, T>` */
+    bool holds_lasting;     /* `Mutex<Vec<&'static str>>`, as it is written: each reference in there lasts. The type that generic.c makes of it does not say so */
     bool any_size;          /* what `T: ?Sized` stands for, while that is found out */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
