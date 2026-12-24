@@ -140,6 +140,49 @@ static void all_unnamed(Arena *a,ModuleAst *m,Item **items,int count) {
         m->abstract|=it->generic_count>0;
     }
 }
+bool clack_is_find(const Expr *e) {
+    return e && e->kind==EXPR_METHOD_CALL && e->arg_count==1 && e->method_name && (!strcmp(e->method_name,"find") || !strcmp(e->method_name,"rfind")) && e->args[0]->kind!=EXPR_CLOSURE;
+}
+static bool named_so(const Expr *e,const char *n) {
+    while (e && e->kind==EXPR_UNARY && (e->op==TOK_AMP || e->op==TOK_STAR)) e=e->rhs?e->rhs:e->lhs;
+    return e && e->kind==EXPR_IDENT && e->str_val && !strcmp(e->str_val,n);
+}
+bool clack_some_or_none(const Expr *e) {
+    if (e && e->kind==EXPR_CALL) e=e->callee?e->callee:e->lhs;
+    return e && e->str_val && (e->kind==EXPR_IDENT || e->kind==EXPR_PATH) && (!strcmp(e->str_val,"None") || !strcmp(e->str_val,"Some"));
+}
+static bool option_pattern(const Pattern *p) {
+    if (!p) return false;
+    if ((p->variant && (!strcmp(p->variant,"Some") || !strcmp(p->variant,"None"))) || (p->name && (!strcmp(p->name,"None") || !strcmp(p->name,"Some")))) return true;
+    for (int i=0;i<p->sub_count;i++) if (option_pattern(p->subpats[i])) return true;
+    return false;
+}
+static bool as_option(const Expr *e,const char *n) {
+    if (!e) return false;
+    if (e->kind==EXPR_METHOD_CALL && named_so(e->callee?e->callee:e->lhs,n)) {
+        static const char *const of[]={"is_some","is_none","unwrap","unwrap_or","unwrap_or_else","unwrap_or_default","expect","map","map_or","map_or_else","and_then","and","or","or_else","ok_or","ok_or_else","filter","is_some_and","is_none_or","iter","take","as_ref","xor","zip","copied","cloned",NULL};
+        for (int i=0;of[i];i++) if (e->method_name && !strcmp(e->method_name,of[i])) return true;
+    }
+    if (e->kind==EXPR_TRY && (named_so(e->lhs,n) || named_so(e->rhs,n) || named_so(e->callee,n))) return true;
+    if (e->kind==EXPR_BINARY && ((named_so(e->lhs,n) && clack_some_or_none(e->rhs)) || (named_so(e->rhs,n) && clack_some_or_none(e->lhs)))) return true;
+    if (e->arm_count) {
+        bool of=named_so(e->cond,n); for (int i=0;!of && e->cond && e->cond->kind==EXPR_TUPLE && i<e->cond->arg_count;i++) of=named_so(e->cond->args[i],n);
+        for (int i=0;of && i<e->arm_count;i++) if (option_pattern(e->arms[i].pat)) return true;
+        for (int i=0;i<e->arm_count;i++) if (as_option(e->arms[i].guard,n) || as_option(e->arms[i].body,n)) return true;
+    }
+    const Expr *in[]={e->lhs,e->rhs,e->callee,e->cond,e->then_branch,e->else_branch,e->for_iter,e->tail_expr};
+    for (size_t i=0;i<sizeof(in)/sizeof(*in);i++) if (as_option(in[i],n)) return true;
+    for (int i=0;i<e->arg_count;i++) if (as_option(e->args[i],n)) return true;
+    for (int i=0;i<e->field_count;i++) if (as_option(e->fields[i].value,n)) return true;
+    for (int i=0;i<e->stmt_count;i++) if (e->stmts[i] && (as_option(e->stmts[i]->let_init,n) || as_option(e->stmts[i]->expr,n))) return true;
+    return false;
+}
+bool clack_used_as_option(const Expr *block,int at) {
+    const Stmt *let=block->stmts[at]; const char *n=let->let_pat && let->let_pat->kind==PAT_IDENT?let->let_pat->name:NULL;
+    if (!n) return false;
+    for (int i=at+1;i<block->stmt_count;i++) if (block->stmts[i] && (as_option(block->stmts[i]->let_init,n) || as_option(block->stmts[i]->expr,n))) return true;
+    return as_option(block->tail_expr,n);
+}
 void clack_closure_params(Arena *a,ModuleAst **m,int count) {
     Ways w={.a=a};
     for (int i=0;i<count;i++) if (m[i]->callables) takers_of(&w,m[i],m[i]->items,m[i]->item_count,false);

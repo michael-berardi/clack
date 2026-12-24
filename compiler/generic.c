@@ -1118,6 +1118,7 @@ static void to_change(G *g, Expr *e) {
 static bool changes_it(const Found *f, const char *n) { return f->im && f->im->library ? clack_mutates_receiver(n) : f->fn->param_count && f->fn->params[0].self_ref && f->fn->params[0].self_mut; }
 /* `self: Box<Self>` */
 static bool in_box(Item *fn) { return fn->self_in_box; }
+static T *vec(G *g, T *of);
 /* A text as a `Box<dyn Error>`. */
 static Expr *boxed_text(G *g, Expr *of) {
     return call_expr(g, path_expr(g, "Box", "new", of->span), call_expr(g, path_expr(g, "TextError", "of__", of->span), of, of->span), of->span);
@@ -1290,6 +1291,8 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         return infer_any(g, e, want);
     }
     if (eq(n, "slice") && e->arg_count == 1 && element(base)) { give(g, e->args[0], named(g, "usize", 0, NULL, NULL)); return named(g, "Vec", 1, element(base), NULL); }  /* `v[1..]` */
+    if (eq(n, "to_vec") && !e->arg_count && element(base)) return vec(g, element(base));
+    if (eq(n, "extend_from_slice") && e->arg_count == 1 && element(base)) { T *of = infer(g, e->args[0], ref(g, base, false)); if (element(plain(of))) meet(g, element(plain(of)), element(base)); return unit(g); }
     if ((eq(n, "as_slice") || eq(n, "as_mut_slice")) && !e->arg_count && element(base)) return ref(g, base, n[3] == 'm');  /* the type checker writes it as `&v` */
     if (eq(n, "try_into") && !e->arg_count && !stand_in(g, base) && !find_method(g, base, n, NULL, &f)) {  /* `T::try_from(x)`, where what is wanted says T */
         T *w = plain(want), *asked = type(g, TY_INFER, NULL, is(w, "Result") && w->arg_count ? w->args[0] : open(g, NULL));
@@ -1386,6 +1389,9 @@ static void first(G *g, Expr *e, T *t) {
     then->kind = STMT_EXPR; then->expr = put; then->has_semi = true; then->span = put->span;
     e->kind = EXPR_BLOCK; ADD(e->stmts, e->stmt_count, let); ADD(e->stmts, e->stmt_count, then);
 }
+/* `text.find("=")`, and that as a number: the position, or -1. */
+static bool found_text(Expr *e) { return clack_is_find(e) && text(plain(callee(e)->known)); }
+static T *position(G *g, Expr *e) { return e->known = named(g, "i64", 0, NULL, NULL); }
 static T *binary(G *g, Expr *e, T *want) {
     if (e->op == TOK_ANDAND || e->op == TOK_OROR) { T *b = named(g, "bool", 0, NULL, NULL); infer(g, e->lhs, b); infer(g, e->rhs, b); return b; }
     bool compare = e->op >= TOK_EQEQ && e->op <= TOK_GE, assign = e->kind == EXPR_ASSIGN, shift = e->op == TOK_SHL || e->op == TOK_SHR || e->op == TOK_SHLEQ || e->op == TOK_SHREQ;
@@ -1395,6 +1401,7 @@ static T *binary(G *g, Expr *e, T *want) {
     }
     T *a = infer(g, e->lhs, compare || assign || !want || !number(resolve(want)) ? NULL : want);
     if (assign) to_change(g, e->lhs);
+    if (found_text(e->lhs)) { T *r = resolve(infer(g, e->rhs, NULL)); if (number(r) && !found_text(e->rhs)) a = position(g, e->lhs); }
     T *l = plain(a), *b;
     if (e->op == TOK_EQ && assign) { give(g, e->rhs, a); first(g, e, a); return unit(g); }
     const char *trait = NULL, *m = operator_method(e->op, &trait); Found f;
@@ -1812,6 +1819,7 @@ static T *block(G *g, Expr *e, T *want) {
             g->held = s->let_init && s->let_init->kind == EXPR_CLOSURE && !to;
             T *v = s->let_init ? infer(g, s->let_init, to) : to;
             if (to && s->let_init) coerce(g, s->let_init, v, to);
+            if (!to && found_text(s->let_init)) { if (clack_used_as_option(e, i)) s->let_type = to = v; else v = position(g, s->let_init); }
             if (!to && s->let_init && s->let_pat && s->let_pat->kind == PAT_IDENT) { struct Untold u = {s, v}; ADD(g->untold, g->untold_count, u); }
             if (s->let_init && s->let_init->kind == EXPR_STR && !s->let_mut && !to) { T *l = NEW(T); *l = *resolve(v); l->lasts = true; v = l; }
             pattern(g, s->let_pat, to ? to : v);
@@ -1982,7 +1990,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
         { Expr *on = callee(e); Found f; if ((on->kind == EXPR_FIELD || on->kind == EXPR_INDEX || (on->kind == EXPR_UNARY && on->op == TOK_STAR)) && resolve(a)->kind != TY_REF && !is_open(plain(a))
             && (find_method(g, plain(a), name_of(e), NULL, &f) ? changes_it(&f, name_of(e)) : !type_item(g, plain(a)) && clack_mutates_receiver(name_of(e)))) to_change(g, on); }
         T *t = method_on(g, e, a, want, &done);
-        if (done) return t;
+        if (done) return want && number(resolve(want)) && found_text(e) ? want : t;
         t = open(g, NULL);
         for (int i = 0; i < e->arg_count; ++i) if (!holds_closure(e->args[i])) infer(g, e->args[i], NULL);
         later(g, (Wait){.what = WAIT_METHOD, .of = a, .trait = want, .result = t, .e = e, .at = e->span, .env = g->env, .ret = g->ret, .frame = g->frame});
@@ -2380,7 +2388,7 @@ static Item *fn_copy(G *g, Item *like, Sub *s, T *self, bool no_body, const char
     if (method && trait && get(g, &g->names, fmt(g, "%s::%s", owner, name))) name = fmt(g, "%s__%s", name, trait);
     n->name = n->c_name = unique(g, owner, name); n->source_name = (char *)source(like); show_as(g, n->name, say);
     n->trait_ref = NULL; n->of_impl = NULL; n->self_in_box = false; n->target_ref = self; n->generics = NULL; n->generic_count = n->bound_count = 0; n->is_method = method; n->check_only = checked;
-    n->is_no_mangle = n->is_test = n->is_bench = false;
+    n->is_no_mangle = n->is_test = n->is_bench = false; n->for_types = true;
     n->params = like->param_count ? arena_alloc(g->a, sizeof(Param) * (size_t)like->param_count) : NULL;
     for (int i = 0; i < like->param_count; ++i) {
         Param *p = &n->params[i]; *p = like->params[i]; p->type = inst(g, p->type, top);

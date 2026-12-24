@@ -551,6 +551,7 @@ struct Item {
     char *module;           /* the path of the module it is in; NULL for the root */
     int package;            /* the package it is in; 0 for the project itself */
     char *c_name;           /* functions: the C symbol of a #[no_mangle] one */
+    bool for_types;         /* generic.c made it, for certain types: one for both `&String` and `&str` */
     char *link_name;        /* a C function known by another name there; its texts, bytes and callbacks are passed as C does */
     bool is_method;
     char **generics;
@@ -712,6 +713,11 @@ bool clack_keeps(const char *method);     /* a method of the library that puts w
 bool clack_consumes(const char *method);  /* one that takes its receiver */
 /* Which parameters are closures that are written out where the function is called, for the functions of these modules. */
 void clack_closure_params(Arena *a, ModuleAst **m, int count);
+/* `text.find("=")` is a position, or -1, where a number is wanted, and an Option as in Rust everywhere else. */
+bool clack_is_find(const Expr *e);
+bool clack_some_or_none(const Expr *e);
+/* What `block->stmts[at]` names is used as an Option further on. */
+bool clack_used_as_option(const Expr *block, int at);
 /* Writes e out as plain code if it is a chain or gives a closure to the library or calls one. False when it is something else. */
 bool clack_expand(const ClosureEnv *env,Expr *e);
 Expr *clack_hold(const ClosureEnv *env,Expr *closure,bool mut,Stmt ***lets,int *count);

@@ -2263,6 +2263,10 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
             return unit();
         }
         if (eq(n,"reverse")) { line(g,"clack_vec_reverse(&%s);",s); return unit(); }
+        if (eq(n,"extend") && e->args[0]->kind==EXPR_METHOD_CALL && e->args[0]->of_range && e->args[0]->arg_count==1 && e->args[0]->args[0]->kind==EXPR_INT && !e->args[0]->args[0]->int_val && !managed(g,et)) {  /* copied from where it is */
+            Expr *of=e->args[0]->callee?e->args[0]->callee:e->args[0]->lhs; Value from=deref(g,expr(g,of,x.type));
+            if (eq(from.type,x.type)) { Text part=fresh(g); line(g,"ClackVec %s = %s;",part,from.code); line(g,"clack_vec_append(&%s, &%s);",s,part); return unit(); }
+        }
         if (eq(n,"extend") || eq(n,"append")) {
             Value from=expr(g,e->args[0],x.type);
             bool lent=from.type && *from.type=='&';
@@ -4166,6 +4170,7 @@ static Value expr_here(CG *g,Expr *e,Text want) {
             Text rhs=hint(g,e->rhs);
             if (integer(rhs)) left=rhs;
         }
+        if (cmp && clack_is_find(e->lhs) && !own_method(g,e->lhs->method_name,true) && (clack_some_or_none(e->rhs) || option(hint(g,e->rhs)))) left="Option<usize>";
         Value a=reading(g,e->lhs,left,still(g,e->rhs));
         Text right=e->op==TOK_SHL || e->op==TOK_SHR || serde_type(user_type(g,a.type),"Value")?NULL:a.type;
         Value b=reading(g,e->rhs,right,true);
@@ -4191,7 +4196,7 @@ static Value expr_here(CG *g,Expr *e,Text want) {
         if (!e->arg_count) return unit();
         Text args="",types="";
         Value *parts=arena_alloc(&g->mem,sizeof(*parts)*(size_t)e->arg_count);
-        for (int i=0;i<e->arg_count;i++) parts[i]=part(g,e->args[i],arg(g,want,i));
+        for (int i=0;i<e->arg_count;i++) { Text to=arg(g,want,i); parts[i]=part(g,e->args[i],to?to:clack_is_find(e->args[i]) && !own_method(g,e->args[i]->method_name,true)?"Option<usize>":NULL); }
         for (int i=e->arg_count;i-->0;) if (parts[i].movable || one_only(g,parts[i].type)) parts[i]=transfer(g,parts[i]); else parts[i].code=duplicate(g,parts[i].type,parts[i].code);
         for (int i=0;i<e->arg_count;i++) { args=join_arg(g,args,parts[i].code); types=join_arg(g,types,parts[i].type); }
         return tmp(g,canon(g,fmt(g,"Tuple<%s>",types)),fmt(g,"{ %s }",args));

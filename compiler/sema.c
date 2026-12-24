@@ -1505,6 +1505,21 @@ static char *call(Sema *s,Expr *e) {
             return visit(s,e);
         }
     }
+    if (method && ((eq(name,"to_vec") && !e->arg_count) || (eq(name,"extend_from_slice") && e->arg_count==1))) {  /* `v[0..]`, and `v.extend(x[0..])` */
+        char *in=recv; while (in && *in=='&') in=deref(in);
+        bool open_=unknown(in); for (int i=0;open_ && i<s->p->fn_count;i++) open_=!(s->p->all_fns[i]->is_method && eq(s->p->all_fns[i]->source_name?s->p->all_fns[i]->source_name:s->p->all_fns[i]->name,name));
+        if (open_ || (in && (*in=='[' || eq(in,"Vec")))) {
+            Expr **of=e->arg_count?&e->args[0]:&target,*from=*of; bool lent=!e->arg_count && recv && *recv=='&';
+            if (e->arg_count) { if (from->kind==EXPR_UNARY && from->op==TOK_AMP) from=operand(from); else { char *t=visit(s,from); lent=t && *t=='&'; } }
+            if (lent) { Expr *star=arena_alloc(s->a,sizeof(*star)); *star=(Expr){.kind=EXPR_UNARY,.op=TOK_STAR,.span=from->span,.rhs=from}; from=star; }
+            if (!from->of_range && from->kind!=EXPR_ARRAY_LIT && from->kind!=EXPR_ARRAY_REPEAT) {
+                Expr *copy=arena_alloc(s->a,sizeof(*copy)),*zero=arena_alloc(s->a,sizeof(*zero)),**arg=arena_alloc(s->a,sizeof(*arg)); *arg=zero; *zero=(Expr){.kind=EXPR_INT,.span=from->span};
+                *copy=(Expr){.kind=EXPR_METHOD_CALL,.span=from->span,.callee=from,.method_name="slice",.str_val="slice",.args=arg,.arg_count=1,.of_range=true}; from=copy;
+            }
+            if (!e->arg_count) { from->known=e->known; from->full=e->full; from->span=e->span; *e=*from; visit(s,e); return "Vec"; }
+            e->args[0]=from; e->method_name=name="extend"; if (e->str_val) e->str_val="extend";
+        }
+    }
     char *over=method ? goes_over(s,e,name,target,recv) : NULL;
     if (over) return over;
     if (!method && target && target->kind!=EXPR_IDENT && target->kind!=EXPR_PATH) visit(s,target);
@@ -1588,7 +1603,7 @@ static char *call(Sema *s,Expr *e) {
         if (f && f->is_extern_c && !f->body && !method && i<f->param_count) raw_argument(s,&e->args[i],f->params[i].type);
         if (f && !vague && i+off<f->param_count) wanted(e->args[i],f->params[i+off].type);
         char *t=visit(s,e->args[i]);
-        if (f && !vague && i+off<f->param_count && !f->generic_count) { to_make(s,e->args[i],f->params[i+off].type,false); check_type(s,e->args[i],type(s,f->params[i+off].type),t); }
+        if (f && !vague && i+off<f->param_count && !f->generic_count) { to_make(s,e->args[i],f->params[i+off].type,false); char *to=type(s,f->params[i+off].type); if (!(f->for_types && eq(to,"&String") && eq(t,"&str"))) check_type(s,e->args[i],to,t); }
     }
     if (vague) {
         for (int i=0;i<s->p->fn_count;i++) {
@@ -1688,6 +1703,14 @@ static char *block(Sema *s,Expr *e) {
             if (st->let_mut && !st->let_type && st->let_init && st->let_pat && st->let_pat->kind==PAT_IDENT) { ClosureEnv env=closure_env(s); turned=clack_hold_chain(&env,st->let_init,st->let_pat->name,e,i+1); }
             char *init=visit(s,st->let_init); Binding *before=s->env;
             chain=chain && st->let_init->kind==EXPR_BLOCK && eq(init,"Vec") && !st->let_init->want && !st->let_init->targ_count;
+            if (!st->let_type && clack_is_find(st->let_init) && (eq(init,"i64") || eq(init,"Option") || eq(init,"_")) && clack_used_as_option(e,i)) {
+                Expr *on=st->let_init->callee?st->let_init->callee:st->let_init->lhs; const char *of=on->resolved_type?on->resolved_type:"";
+                while (*of=='&') of+=!strncmp(of,"&mut ",5)?5:1;
+                if (eq(of,"String") || eq(of,"str")) {
+                    TypeExpr *t=arena_alloc(s->a,sizeof *t),*in=arena_alloc(s->a,sizeof *in),**args=arena_alloc(s->a,sizeof *args); memset(t,0,sizeof *t); memset(in,0,sizeof *in);
+                    in->kind=TY_NAMED; in->name="usize"; in->span=st->span; *args=in; t->kind=TY_NAMED; t->name="Option"; t->span=st->span; t->args=args; t->arg_count=1; st->let_type=t; init="Option";
+                }
+            }
             char *decl=st->let_type?type(s,st->let_type):init;
             to_make(s,st->let_init,st->let_type,false);
             check_type(s,st->let_init,decl,init);
