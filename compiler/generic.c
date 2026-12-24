@@ -2040,7 +2040,8 @@ static T *call(G *g, Expr *e, T *want) {
         for (int i = 0; i < e->arg_count; ++i) infer(g, e->args[i], NULL);
         return open(g, NULL);
     }
-    Item *fn = f->path_len > 1 ? g->h->fn(g->h->sema, g->fn, f) : NULL;
+    bool pathed = f->path_len > 1; Item *fn = pathed ? g->h->fn(g->h->sema, g->fn, f) : NULL;  /* it has its one name afterwards */
+    if (!fn && pathed && (fn = g->h->in_c(g->h->sema, g->fn, f))) return apply(g, e, fn, NULL, NULL, NULL, 0, want, source(fn), NULL);
     if (fn && !fn->is_method) {
         Sub *own; T *ret = apply(g, e, fn, NULL, NULL, NULL, 0, want, source(fn), &own);
         if (fn->generic_count || in_library(g, fn)) { struct Site *s = site(g, e); s->what = DO_CALL; s->fn = fn; s->sub = own; }

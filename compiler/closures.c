@@ -470,6 +470,13 @@ static Expr *root_of(Expr *e) {
     return e;
 }
 static bool is_var(Expr *e,const char *n) { return plain_ident(e) && eq(name_of(e),n); }
+/* Whether a pattern gives something the name n: from there on it is not the variable around the closure. */
+static bool renames(const Pattern *p,const char *n) {
+    if (!p) return false;
+    if ((p->kind==PAT_IDENT || p->kind==PAT_AT) && eq(p->name,n)) return true;
+    for (int i=0;i<p->sub_count;i++) if (renames(p->subpats[i],n)) return true;
+    return false;
+}
 static int uses(X *x,Expr *e,const char *n,bool value) {
     static const char *const shows[]={"println","print","eprintln","eprint","format","panic","assert","assert_eq","assert_ne","debug_assert","unreachable","todo","unimplemented",NULL};
     static const char *const by_value[]={"into_iter","unwrap","expect","unwrap_or","unwrap_or_else","unwrap_or_default","ok","err","ok_or","ok_or_else","map","and_then","map_err","or_else",NULL};
@@ -498,16 +505,22 @@ static int uses(X *x,Expr *e,const char *n,bool value) {
     }
     case EXPR_MACRO_CALL: { bool look=one_of(e->method_name,shows); for (int i=0;i<e->arg_count;i++) u|=uses(x,e->args[i],n,!look); return u; }
     case EXPR_CLOSURE: {
+        for (int i=0;i<e->closure_param_count;i++) if (renames(e->closure_params[i].pat,n)) return 0;
         int in=uses(x,e->rhs,n,true); return in && e->moves?in|GIVEN:in;
     }
     case EXPR_MATCH:u=uses(x,e->cond,n,false); break;
+    case EXPR_FOR:if (e->for_var && eq(e->for_var,n)) return uses(x,e->for_iter,n,true); break;
     default:break;
+    }
+    for (int i=0;i<e->stmt_count;i++) if (renames(e->stmts[i]->let_pat,n)) {
+        for (int k=0;k<=i;k++) u|=uses(x,e->stmts[k]->let_init,n,true)|uses(x,e->stmts[k]->expr,n,true);
+        return u;
     }
     Expr *parts[]={e->lhs,e->rhs==e->then_branch?NULL:e->rhs,e->callee,e->kind==EXPR_MATCH?NULL:e->cond,e->for_iter,e->then_branch,e->else_branch,e->tail_expr};
     for (size_t i=0;i<sizeof(parts)/sizeof(*parts);i++) u|=uses(x,parts[i],n,true);
     for (int i=0;i<e->arg_count;i++) u|=uses(x,e->args[i],n,true);
     for (int i=0;i<e->field_count;i++) u|=uses(x,e->fields[i].value,n,true);
-    for (int i=0;i<e->arm_count;i++) u|=uses(x,e->arms[i].guard,n,false)|uses(x,e->arms[i].body,n,true);
+    for (int i=0;i<e->arm_count;i++) if (!renames(e->arms[i].pat,n)) u|=uses(x,e->arms[i].guard,n,false)|uses(x,e->arms[i].body,n,true);
     for (int i=0;i<e->stmt_count;i++) u|=uses(x,e->stmts[i]->let_init,n,true)|uses(x,e->stmts[i]->expr,n,true);
     return u;
 }
