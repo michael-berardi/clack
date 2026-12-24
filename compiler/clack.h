@@ -289,6 +289,7 @@ struct TypeExpr {
     bool lasts;             /* `&'static T` */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
+    unsigned char texts;    /* of a field: which texts have come there (views.h) */
     bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here; what it points to is not looked at */
 };
 
@@ -306,6 +307,7 @@ typedef enum PatKind {
     PAT_AT,           /* name @ sub */
     PAT_REF,          /* &sub */
     PAT_SLICE,        /* [a, .., z] */
+    PAT_VALUE,        /* a constant, or a decimal number: `value` is compared with `==` */
     PAT_REST          /* .. among other parts */
 } PatKind;
 
@@ -319,12 +321,15 @@ struct Pattern {
     int64_t range_end;
     bool range_inclusive;
     bool bool_val;
-    char *str_val;
+    char *str_val; size_t str_len;
+    struct Expr *value, *value_end;  /* what a path stands for if it names a constant; the ends of a range that are constants */
+    bool from_open, to_open;         /* `..=5`, `5..` */
     Pattern **subpats;
     char **field_names;
     int sub_count;
     bool has_rest;       /* `..` after the named fields */
     int by_ref;          /* `ref` 1, `ref mut` 2: in this name or in one below */
+    unsigned char texts, text;  /* views.h: what has come to this name, and whether it is a view (TEXT_VIEW) or has to be a copy of one */
 };
 
 typedef enum ExprKind {
@@ -387,9 +392,15 @@ typedef struct Param {
     bool self_mut;
     Pattern *pat;         /* closures: what it is */
     bool once;            /* closures: written `&&T`, and `&T` here */
+    unsigned char texts;  /* views.h */
+    unsigned char lent;   /* of an arm of join! or select!: the place of the caller, 1 to look at, 2 to change */
+    bool passed;          /* of an arm: it gets the caller's reference */
+    bool taken;           /* of an arm: it was given to it */
     Span span;
 } Param;
 
+/* What an arm of join! or select! uses of the function around it, and how: 0 looks at it, 1 changes it, 2 takes it. `path`: the part of it. */
+typedef struct ArmUse { const char *name, *path; int how; bool copied; struct ArmUse *next; } ArmUse;
 struct Expr {
     ExprKind kind;
     Span span;
@@ -462,6 +473,7 @@ struct Expr {
     bool moves;            /* `move |..|` */
     bool handed_over;      /* the name of a function, given to one that calls it: whether that may be used was asked where it is written */
     Expr *origin;          /* a closure: what it is a copy of */
+    Expr *stands_for;      /* a closure that generic.c made of an `async` block or a call: that */
     /* Written out by closures.c */
     bool here;             /* the body of a closure or an `async` block with a `return` or a `?` in it: they leave only this, with its value */
     Item *home;            /* a closure, or a body that is written out in another function: the function whose names it uses */
@@ -480,6 +492,11 @@ struct Expr {
     bool makes;            /* a place that is written to: `value["key"]` puts the key there */
     TypeExpr *made;        /* what `serde_json::from_str(..)` and the like have to make, where the program says it */
     TypeExpr *made_type;   /* the same as it stands there: `from_str::<T>(..)` */
+    /* Text that is a part of other text (views.h): it is that part itself; a copy, though it is a part; what C can read, with a zero
+     * behind it; for `x.clone()`, x itself. */
+    enum { TEXT_AS_IT_IS, TEXT_VIEW, TEXT_COPY, TEXT_ZERO, TEXT_SAME } text;
+    bool text_seen_as;
+    unsigned char texts;   /* of a match, or what a `let` takes apart: which texts come there */
     /* Generics (generic.c) */
     TypeExpr *on_type;     /* the type before the last `::`, where it is more than a name: `T::f`, `Stack::<i64>::new`, `<T as Trait>::f` */
     TypeExpr **targs;      /* `f::<A, B>` */
@@ -494,7 +511,10 @@ struct Expr {
     bool async_block;  /* `async { .. }` that stays in its function */
     const char *here_type;  /* what a `here` block gives, once code generation has found out */
     bool spawns;       /* gives a JoinHandle */
-    bool task_moves;   /* a task body takes what it uses; join! and select! copy it */
+    bool task_moves;   /* a task body takes what it uses; an arm of join! or select! only as far as its body does, and works with the rest in its place */
+    int arm_group;     /* an arm: a number for all arms of one join! or select! */
+    ArmUse *arm_uses;
+    bool starred;      /* generic.c: `*b` of a Box, as `b.v[0]`: where the value itself is wanted it is moved out */
     bool apart;        /* generic.c: a block around what has the `.await`, until the types are known */
     Item *task;        /* EXPR_CLOSURE: the body of a task, a function of its own */
 };
@@ -578,6 +598,8 @@ struct Item {
     Param *params;
     int param_count;
     TypeExpr *ret_type;
+    unsigned char texts;    /* which texts it returns (views.h) */
+    bool stores_texts;      /* something it is given may still be held, as a view, when it returns */
     Expr **requires_clauses;
     int requires_count;
     Expr **ensures_clauses;
@@ -586,6 +608,7 @@ struct Item {
     bool is_extern_c;
     bool is_total;
     bool is_never_panics;
+    bool is_async;
     bool is_unconfined;
     bool is_pure;
     bool is_test;
@@ -632,6 +655,7 @@ struct Item {
     bool swaps;             /* a function of the library that exchanges what its two `&mut` point to */
     bool is_text;           /* a type of the library that is a text to the later stages: Path, OsStr */
     bool is_pointer;        /* one that stands for what is in it, as Box does: Arc, MutexGuard */
+    bool for_static;        /* it makes the first value of a `static`: what is lent in there lasts */
     bool is_mut_static;     /* `static mut` */
     struct Item *cell;      /* static: the function that lends the one value of it, which is made when it is first asked for */
     bool gives_own;         /* what it returns holds no reference to `self`, whatever `T` and `Self::Item` are */
@@ -706,6 +730,7 @@ typedef struct SemaProgram {
      * `externs` as in all_extern_fns. `variants` only says whether there is one. */
     NameIndex fns, types, methods, externs, variants;
     struct Method { Item *impl, *fn; } *method;
+    int library_file, traits_file;  /* the library's own sources, or below 0 */
 } SemaProgram;
 
 /* ---- Type parameters and traits (generic.c) ----
@@ -806,9 +831,11 @@ typedef struct MirLocal {
     bool pointer;           /* `let r = &place;`: surely a pointer to that, and never changed */
     bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
+    bool parts;             /* it is or holds a view of a text (views.h), whatever its type says */
     bool peek;              /* a copy read out of a place: nothing is owed for it until it is taken from there */
     int once;               /* `let x;`: the local that is used up when x gets its value, plus one */
     bool gate;              /* .. and that is one of those */
+    unsigned char in_place; /* of an arm: a variable of the function around it, 1 to look at, 2 to change */
     TypeExpr *full;         /* the whole type, with what a container holds, where it is known; type_name leaves that out */
     Span span;
 } MirLocal;
@@ -816,6 +843,7 @@ typedef struct MirLocal {
 /* How a value gives access to what it is about: it is the thing itself, or a reference with only `&mut` on the way, or one with a
  * `&` on the way. Every rule that depends on this asks here, never the spelling `resolved_type`, which may leave it open. */
 typedef enum { REACH_UNKNOWN, REACH_OWNED, REACH_MUT, REACH_SHARED } Reach;
+bool clack_only_views(unsigned char texts);  /* views.h */
 Reach clack_reach_type(const TypeExpr *t);
 Reach clack_reach(const Expr *e);
 bool clack_gives_ref(const Expr *e);  /* whether a variable made from e is a pointer in the generated code, because its type says so */
@@ -946,6 +974,9 @@ const char *clack_library_type(const char *path);  /* what a library function re
 /* How many arguments a method of a library type (`of` is its name, as `Vec` or `i64`) or a function (`of` is "Vec::", "fs::") takes; false when there is none of that name. */
 bool clack_constant(const Expr *e);  /* a number, a bool or a character that is written out */
 bool clack_empty_list(const Expr *e);  /* `[]` */
+/* Whether `&e` is there as long as the program runs (lasting.h). `local`: whether this names a variable. */
+bool clack_lasts(const SemaProgram *p,const Expr *e,bool (*local)(void *,const Expr *),void *at);
+bool clack_type_lasts(const SemaProgram *p,const TypeExpr *t);
 bool clack_library_args(const char *of,const char *name,int *least,int *most);
 bool clack_is_library_method(const char *name);
 const char *clack_library_fn(const char *path);  /* the full name of the library function a path means, or NULL */

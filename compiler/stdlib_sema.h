@@ -164,6 +164,9 @@ static void std_names(Sema *s) {
                 else { *t=*of; if (eq(t->name,"str")) t->name="String"; else ADD(m->types,m->type_count,t); }
                 t->span=at; std_speaks(s,m->file_id); continue;
             }
+            if (full && eq(full,"std::pin::Pin") && t->arg_count==1) {  /* no value moves here while somebody holds a reference to it */
+                TypeExpr *of=t->args[0]; Span at=t->span; *t=*of; t->span=at; if (t->kind==TY_NAMED) ADD(m->types,m->type_count,t); std_speaks(s,m->file_id); continue;
+            }
             const char *c=std_c_type(full); if (c) { t->name=(char *)c; continue; }
             const StdName *e=std_entry(s,full,&rest);
             if (std_type(e) && !*rest) { t->name=e->as; std_speaks(s,m->file_id); }

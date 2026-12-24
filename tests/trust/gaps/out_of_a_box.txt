@@ -1,0 +1,27 @@
+in
+drop 1
+1
+after 1
+moved
+in
+drop 2
+2
+after 2
+have 3
+drop 3
+after 3
+have 4
+5
+in
+drop 6
+6
+in
+drop 7
+7
+drop 8
+9
+10
+drop 10
+drop 9
+drop 5
+drop 4
