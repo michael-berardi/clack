@@ -1,0 +1,22 @@
+Some("t")
+4
+t
+none
+3
+true true
+true
+Row { row_id: 3, names: ["z"], at: None } {"at":null,"names":["z"],"rowId":3}
+56
+true
+boxed invalid type: boolean `true`, expected u32 at line 1 column 13
+Err("bad: EOF while parsing a value at line 1 column 3")
+Holder { kind: Plain, row: Row { row_id: 0, names: [], at: None }, own: Own { size: 12 } } {"kind":"plain","row":{"rowId":0,"names":[],"at":null},"own":{"size":12}}
+Holder { kind: Fancy, row: Row { row_id: 0, names: [], at: None }, own: Own { size: 1 } } false
+["x"]
+{"at":null,"b":true,"f":1.5,"n":4,"new":false,"rowId":3,"s":"t"}
+"changed"
+5 "y" [1,2]
+{"a":null,"k":1}
+none
+"changed" {"at":null,"b":true,"f":1.5,"n":4,"new":false,"rowId":3,"s":null}
+[{"a":1},2] 1

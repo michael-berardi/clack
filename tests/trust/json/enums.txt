@@ -1,0 +1,55 @@
+Started {"type":"started"}
+OutputLine { text: "hi", at: 3 } {"type":"output-line","text":"hi","at":3}
+Closed(Reason { code: -1, message: Some("bye") }) {"type":"closed","code":-1,"message":"bye"}
+Gone {"type":"gone!"}
+{"type":"nope"} => unknown variant `nope`, expected one of `started`, `output-line`, `closed`, `gone!` at line 1 column 14
+{"text":"hi"} => missing field `type` at line 1 column 13
+{"type":"output-line","text":"hi"} => missing field `at`
+5 => invalid type: integer `5`, expected internally tagged enum Event at line 1 column 1
+Unit {"t":"Unit"}
+One("x") {"t":"One","c":"x"}
+Two(1, 2) {"t":"Two","c":[1,2]}
+Fields { a: true } {"t":"Fields","c":{"a":true}}
+{"t":"One"} => missing field `c` at line 1 column 11
+{"c":1} => missing field `t` at line 1 column 7
+Num(5) 5
+Text("t") "t"
+Pair(1, 2) [1,2]
+Named { x: 1.0 } {"x":1.0}
+Nothing null
+true => data did not match any variant of untagged enum Either
+[VeryLow, High, Unknown] ["VERY_LOW","HIGH","UNKNOWN"]
+Settings { font_size: 0, theme: "", cached: 0, deep: Inner { a: 0, b: "" }, list: [], on: None } {"FontSize":0,"Theme":"","Deep":{"a":0,"b":""},"List":[],"On":null}
+Settings { font_size: 3, theme: "", cached: 0, deep: Inner { a: 1, b: "" }, list: [1], on: Some(false) } {"FontSize":3,"Theme":"","Deep":{"a":1,"b":""},"List":[1],"On":false}
+{"Deep":{}} => missing field `a` at line 1 column 10
+{"id":1,"name":"n","own":true,"b":2,"z":{"q":[]}} {
+  "id": 1,
+  "name": "n",
+  "own": true,
+  "b": 2,
+  "z": {
+    "q": []
+  }
+}
+{"id":1,"own":true} => missing field `name` at line 1 column 19
+[1.5,2.0]
+Wrapped { inner: [Meters(3.0), Meters(4.5)] }
+[[1,2],null,"x","s",null]
+Point(4, 5)
+invalid length 1, expected tuple struct Point with 2 elements at line 1 column 3
+trailing characters at line 1 column 6
+invalid length 1, expected a tuple of size 2 at line 1 column 3
+invalid value: integer `-1`, expected u8 at line 1 column 5
+invalid type: map, expected a sequence at line 1 column 0
+invalid type: floating point `1.5`, expected i32 at line 1 column 3
+invalid value: string "ab", expected a character at line 1 column 4
+Reason { code: 7, message: None }
+invalid type: string "x", expected i32 0
+7 [1,"a"]
+{
+  "a": {},
+  "b": [],
+  "c": [
+    []
+  ]
+}

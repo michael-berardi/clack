@@ -334,7 +334,18 @@ static Text is_named(CG *g,Text key,Text name,const Attr *attrs,int count) {
     }
     return test;
 }
+/* A name of a type loses the `&` of a `&str`, so this looks at the type as it is written. */
+static bool borrows(const TypeExpr *t) {
+    if (!t) return false;
+    bool any=t->kind==TY_REF || borrows(t->inner);
+    for (int i=0;i<t->arg_count;i++) any|=borrows(t->args[i]);
+    return any;
+}
+static void owned_only(CG *g,const TypeExpr *t,Span at) {
+    if (borrows(t)) error(g,at,"a reference cannot be read from JSON: nobody owns what it would refer to. Use `String`, or the type itself");
+}
 static Text reads_field(CG *g,StructField *f,Text t,Text place) {
+    if (!f->read_fn) owned_only(g,f->type,f->span);
     if (!f->read_fn) return reads(g,t,place);
     Text name=fmt(g,"cl_read_with_%d",++g->json_fns);
     sb_printf(&g->protos,READ_SIG ";\n",name,storage(g,t));
@@ -442,6 +453,7 @@ static Text reads_payload(CG *g,Text t,Item *it,int i) {
     g->indent=0; g->drops=NULL; g->dead=g->ending=false;
     aside_begin(g,&a,READ_SIG,name,t);
     line(g,"out->tag = %d;",i);
+    for (int k=0;k<v->tuple_count;k++) owned_only(g,v->tuple_types[k],v->span);
     if (v->tuple_count==1) line(g,"return %s;",reads(g,type(g,v->tuple_types[0]),fmt(g,"%sf0",from)));
     else if (v->tuple_count) {
         Text expected=fmt(g,"tuple variant %s::%s",written(it),v->name);
@@ -610,6 +622,7 @@ static Text reader(CG *g,Text t) {
         if (SERDE(it,"transparent") || (it->field_count==1 && tuple_like(it->fields,1)))
             for (int i=0;i<it->field_count && one<0;i++) if (!left_out(g,&it->fields[i],false)) one=i;
         if (one>=0) {
+            owned_only(g,it->fields[one].type,it->fields[one].span);
             for (int i=0;i<it->field_count;i++) if (i!=one) defaults(g,type(g,it->fields[i].type),fmt(g,"out->%s",ident(g,it->fields[i].name)),it->span);
             line(g,"return %s;",reads(g,type(g,it->fields[one].type),fmt(g,"out->%s",ident(g,it->fields[one].name))));
         } else if (it->is_unit) line(g,"return clack_jr_unit(in, \"unit struct %s\");",written(it));
@@ -755,6 +768,7 @@ static Value serde_call(CG *g,Expr *e,Text n,Text expected) {
         else line(g,"%s.ok = clack_jw_done(o);",r.code);
         g->indent--; line(g,"}");
     } else {  /* from_str, from_slice, from_value */
+        owned_only(g,e->made,e->span);
         Text t=e->made?type(g,e->made):result(expected)?arg(g,expected,0):NULL;
         if (!known(t) || strchr(t,'$') || unsaid(t)) {
             error(g,e->span,fmt(g,"it is not known here what serde_json::%s has to make: say the type, as in `let x: T = ..` or `serde_json::%s::<T>(..)`",n,n));
