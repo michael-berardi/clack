@@ -1580,7 +1580,7 @@ static bool builtin_call(Sema *s,Expr *target,const char *name) {
         if (eq(name,b->name) && (eq(b->type,"fn") || unknown(b->type))) return true;
     static const char *const builtins[]={
         "drop","swap","replace","take","min","max","abs","sqrt","pow","exit","sleep",
-        "with_capacity","size_of","size_of__","size_of_val__","raw_slice__","raw_list__","zeroed__","load__","store__","align_of","black_box","print","println","eprint","eprintln","read_line",
+        "with_capacity","size_of","size_of__","size_of_val__","raw_slice__","raw_list__","one_slice__","for_good__","zeroed__","load__","store__","align_of","black_box","print","println","eprint","eprintln","read_line",
         "assert","assert_eq","assert_ne","unimplemented","unreachable","prove","Self",NULL
     };
     for (int i=0;builtins[i];i++) if (eq(name,builtins[i])) return true;
@@ -1858,6 +1858,8 @@ static char *call(Sema *s,Expr *e) {
     if (method && unknown(whole) && !e->arg_count && eq(name,"into_iter") && recv && *recv=='&') return recv;
     if (eq(name,"format") || (eq(name,"to_string") && (method || !target || target->path_len<2 || !eq(target->path_segs[0],"serde_json")))) return "String";
     if (eq(name,"vec")) return "Vec";
+    if (!method && eq(name,"for_good__")) return e->known?wrap(s,"&mut ",type(s,e->known->inner),""):"&mut _";
+    if (!method && eq(name,"one_slice__")) { char *of=e->args[0]->resolved_type; return wrap(s,"&[",of && *of=='&'?deref(of):of,"]"); }
     if (!method && (eq(name,"raw_slice__") || eq(name,"raw_list__"))) {
         if (!s->unsafe_depth) error(s,"CL3103",e->span,"slice::from_raw_parts requires an unsafe block",NULL);
         return eq(name,"raw_list__")?"Vec":wrap(s,"&[",type(s,e->targs[0]),"]");

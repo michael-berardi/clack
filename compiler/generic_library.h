@@ -239,6 +239,7 @@ static const char *const clack_generic_library[] = {
     "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)] struct PhantomData<T>;\n",
     "impl<T> Box<T> {\n",
     "    fn new(x: T) -> Box<T> { Box { v: vec![x] } }\n",
+    "    fn leak(b: Box<T>) -> &'static mut T { let Box { v } = b; for_good__(v) }\n",
     "    fn out__(self) -> T { let Box { v } = self; let mut v = v; v.remove(0) }\n",
     "    fn as_ref(&self) -> &T { &self.v[0] }\n",
     "    fn as_mut(&mut self) -> &mut T { &mut self.v[0] }\n",

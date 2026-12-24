@@ -1828,7 +1828,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         T *w = plain(want), *asked = type(g, TY_INFER, NULL, is(w, "Result") && w->arg_count ? w->args[0] : open(g, NULL));
         Expr *of = callee(e), *from = path_expr(g, "TryFrom", "try_from", e->span); struct Site *s = e->site; Span at = e->span;
         if (of->kind == EXPR_METHOD_CALL && eq(name_of(of), "slice") && element(base)) { of = unary(g, TOK_AMP, false, of); of->known = ref(g, base, false); }
-        asked->of_trait = named(g, "TryFrom", 1, open(g, NULL), NULL); from->on_type = asked;
+        asked->of_trait = named(g, "TryFrom", 1, element(base) ? of->kind == EXPR_UNARY ? of->known : resolve(on) : open(g, NULL), NULL); from->on_type = asked;
         memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->callee = from; e->span = at; e->site = s; ADD(e->args, e->arg_count, of);
         return infer_any(g, e, want);
     }
@@ -1869,6 +1869,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         T *from = resolve(on);
         if (stand_in(g, plain(from)) && implements(g, from, named(g, "Into", 1, to, NULL), NULL, NULL) == YES) { site(g, e)->what = DO_NOTHING; return to; }  /* only checked: the bound says so */
         if (is(resolve(to), "String") && is(from, "char")) { site(g, e)->what = DO_NOTHING; e->method_name = e->str_val = "to_string"; return to; }
+        if (is(resolve(to), "Vec") && from->kind == TY_ARRAY) { if (element(from) && element(resolve(to))) meet(g, element(from), element(resolve(to))); struct Site *s = e->site; *e = *callee(e); if (s) e->site = s; array_as_list(g, e, from); return to; }
         if (try_unify(g, from, to) || (text(plain(from)) && text(resolve(to)))) { site(g, e)->what = text(resolve(to)) ? DO_NOTHING : DO_TYPE; if (text(resolve(to))) e->method_name = e->str_val = "to_string"; else site(g, e)->fn = NULL; return to; }
         T *in_box = box_of(to);
         if (in_box && in_box->kind == TY_DYN && text(plain(from))) { struct Site *s = e->site; *e = *boxed_text(g, callee(e)); e->site = s; T *is = infer(g, e, to); coerce(g, e, is, to); return to; }
@@ -2332,6 +2333,9 @@ static T *call(G *g, Expr *e, T *want) {
         Ask a = {NULL, "a thread", e->args[0]->span, e->args[0]->known}; ADD(g->asks, g->ask_count, a); return t;
     }
     if (!v && f && f->path_len > 1 && !f->on_type && e->arg_count == 2 && eq(f->path_segs[f->path_len - 2], "slice") && (eq(n, "from_raw_parts") || eq(n, "from_raw_parts_mut"))) return raw_parts(g, e, want);
+    if (!v && f && e->arg_count == 1 && ((f->path_len > 1 && !f->on_type && eq(f->path_segs[f->path_len - 2], "slice") && eq(n, "from_ref")) || (f->path_len < 2 && eq(n, "one_slice__")))) {
+        *f = *name_expr(g, "one_slice__", f->span); T *x = resolve(infer(g, e->args[0], NULL)); return e->known = ref(g, type(g, TY_SLICE, NULL, x->kind == TY_REF ? x->inner : x), false); }  /* what stands there, as a list of one */
+    if (!v && f && e->arg_count == 1 && f->path_len < 2 && eq(n, "for_good__")) { T *x = resolve(infer(g, e->args[0], NULL)), *t = ref(g, element(x), true); t->lasts = true; return e->known = t; }  /* the first of a list that nobody frees */
     if (!v && f && e->targ_count == 1 && e->arg_count == 2 && (eq(n, "raw_slice__") || eq(n, "raw_list__"))) return raw_parts(g, e, want);
     if (!v && !f->names_item && f->span.file_id != g->library_file && eq(n, "thread_spawn__")) error(g, f->span, "CL3003", "this name is kept for the language", n);
     if (v || !n) {  /* a value that can be called */
@@ -2415,6 +2419,9 @@ static T *call(G *g, Expr *e, T *want) {
             if (m) { found = (Found){m, NULL, tr, trait_sub(g, tr, on, trait), on}; T *r = use_found(g, e, &found, 0, want, DO_CALL); return r; }
         }
         T *in_box = box_of(resolve(on));
+        if (eq(n, "leak") && e->arg_count == 1 && is(resolve(on), "Box") && text(resolve(infer(g, e->args[0], NULL)))) {  /* a `Box<str>` is a text here */
+            struct Site *s = e->site; *e = *method_expr(g, e->args[0], "leak", NULL, e->span); e->site = s; return infer(g, e, want);
+        }
         if (eq(n, "from") && e->arg_count == 1 && ((in_box && in_box->kind == TY_DYN) || (is(resolve(on), "Box") && box_of(plain(want)) && box_of(plain(want))->kind == TY_DYN)) && !is_open(plain(infer(g, e->args[0], NULL))) && !box_of(plain(e->args[0]->known))) {
             T *to = in_box && in_box->kind == TY_DYN ? on : plain(want); struct Site *s = e->site; *e = text(plain(e->args[0]->known)) ? *boxed_text(g, e->args[0]) : *call_expr(g, path_expr(g, "Box", "new", e->span), e->args[0], e->span); e->site = s; T *is = infer(g, e, to); coerce(g, e, is, to); return to;
         }
