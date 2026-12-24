@@ -3165,6 +3165,7 @@ static bool emptied(Borrow *bc,Place *p,int id) {
     }
     return false;
 }
+#include "mir_show.h"
 static bool lent_part(const TypeExpr *t);
 static bool copied_text(const Expr *e);
 static bool copies_ref(Lower *l,Expr *e);
@@ -3178,13 +3179,14 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
     int payload=0,owner=-1,owner_loans=0,given_count=0,given_cap=0;
     memset(bc->held,0,sizeof(*bc->held)*(size_t)bc->words);
     for (int k=0;k<bc->n;k++) if (p[k].loans || p[k].out) on(bc->held,k);
-    Given *given=NULL;
+    Given *given=NULL; bool shown=shows(bc);
     TypeExpr *back=f->ast_item->ret_type; Seen in_back={.n=0};
     bool own_back=b->term==TERM_RETURN && b->ret_local>=0 && !f->ast_item->generic_count && (!back || (complete(back) && !type_refs(bc->l->s,back,&in_back)));  /* what is returned has no reference in it, whatever it was made of */
     for (int j=0;j<b->inst_count && !bc->d->error_count;j++) {
         MirInst *in=&b->insts[j]; int x=in->src1,y=in->src2,z=in->dst;
         const uint64_t *live=bc->live[b->id]+(size_t)j*(size_t)bc->words;
         EACH(k,bc->held,bc->words) if (!is_on(live,k)) { p[k].loans=0; if (in->src1!=k && !f->locals[k].is_linear) p[k].out=0;  /* what was taken out of a linear one is what it no longer owes */ if (!p[k].out) off(bc->held,k); }
+        if (shown) show_step(bc,b,j,p);
         if (own_back && in->op==MIR_DROP && eq(in->str_val,"scope_end")) p[b->ret_local].loans=0;
         if (in->op==MIR_DROP && x>=0) {
             /* Also where paths were joined (enqueue) and only some of them set x: something still refers to it. */
@@ -3426,6 +3428,7 @@ static void ownership(Program *all,Checked *fn) {
         bool mut=!t || type_refs(scratch.s,t->kind==TY_REF?t->inner:t,&seen);
         p[i].loans=include(&bc,p[i].loans,(LoanNode){.origin=inner[i],.through=true,.kind=mut?BORROWED_MUT:BORROWED_SHARED,.read_only=shared,.exact=true,.depth=1});
     }
+    if (shows(&bc)) show_locals(&bc);
     enqueue(&bc,0,p);
     while (bc.head && !d->error_count) {
         State *s=bc.head; bc.head=s->queue;
@@ -3782,14 +3785,14 @@ bool clack_build_and_check_mir(Arena *arena,const SemaProgram *sema,MirProgram *
     out->funcs=arena_alloc(arena,(sema->fn_count+1)*sizeof(MirFunc));
     Program all={.fns=arena_alloc(arena,(size_t)(sema->fn_count+1)*sizeof(Checked)),.d=diags};
     all.of=arena_alloc(arena,(size_t)(sema->fn_count+1)*sizeof(int)); memset(all.of,0,(size_t)(sema->fn_count+1)*sizeof(int));
-    Late late={0}; late.last=&late.tasks;
+    Late late={0}; late.last=&late.tasks; int aside=0;
     find_stops(arena,sema,&late);
     for (int i=0;i<sema->fn_count;i++) {
         Item *it=sema->all_fns[i]; if (!it->body) continue;
         MirFunc *f=&out->funcs[out->func_count++];
         *f=(MirFunc){.name=it->name,.ast_item=it,.is_total=it->is_total,.is_pure=it->is_pure,.is_never_panics=it->is_never_panics};
         Lower l={.a=arena,.s=sema,.f=f,.d=diags,.late=&late,.stoppable=late.stops && late.stops[i]};
-        lower_function(&l,it);
+        lower_function(&l,it); go_on(diags,&aside);
         size_t pairs=sizeof(bool)*((size_t)it->param_count*(size_t)it->param_count+1);
         unsigned char *keeps=arena_alloc(arena,pairs); memset(keeps,0,pairs);
         unsigned char *gives=arena_alloc(arena,(size_t)it->param_count+1); memset(gives,0,(size_t)it->param_count+1);
@@ -3813,7 +3816,7 @@ bool clack_build_and_check_mir(Arena *arena,const SemaProgram *sema,MirProgram *
         do {
             all.again=false;
             for (int i=0;i<all.count;i++) { all.fns[i].state=UNCHECKED; all.fns[i].asked=false; }
-            for (int i=0;i<all.count && !diags->error_count;i++) if (all.fns[i].state==UNCHECKED) ownership(&all,&all.fns[i]);
+            for (int i=0;i<all.count && !diags->error_count;i++) if (all.fns[i].state==UNCHECKED) { ownership(&all,&all.fns[i]); go_on(diags,&aside); }
         } while (all.again && !diags->error_count);
         memcpy(funcs,out->funcs,(size_t)fns*sizeof(MirFunc));
         for (struct Task *t=late.tasks;t;t=t->next) funcs[out->func_count++]=t->f;
@@ -3821,8 +3824,8 @@ bool clack_build_and_check_mir(Arena *arena,const SemaProgram *sema,MirProgram *
     } else do {
         all.again=false;
         for (int i=0;i<all.count;i++) { all.fns[i].state=UNCHECKED; all.fns[i].asked=false; }
-        for (int i=0;i<all.count && !diags->error_count;i++) if (all.fns[i].state==UNCHECKED) ownership(&all,&all.fns[i]);
+        for (int i=0;i<all.count && !diags->error_count;i++) if (all.fns[i].state==UNCHECKED) { ownership(&all,&all.fns[i]); go_on(diags,&aside); }
     } while (all.again && !diags->error_count);
-    too_late(diags,&late);
+    too_late(diags,&late); diags->error_count+=aside;
     return !diags->error_count;
 }

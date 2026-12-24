@@ -559,7 +559,7 @@ struct Stmt {
     Expr *let_init;
     bool let_mut;
     bool guards_end;  /* mir.c: what its temporaries borrowed or locked is given back when it is over, whatever it made */
-    bool whole;            /* a `let` for what a chain goes over: its temporaries last as long as the chain */
+    bool whole;            /* a `let` for what a chain goes over, or for an argument of a call that is written out: its temporaries last as long as that */
     Expr *expr;
     bool has_semi;
     Item *item;
