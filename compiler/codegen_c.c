@@ -703,7 +703,7 @@ static Text hint(CG *g,Expr *e) {
     if (e && e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref && eq(e->resolved_type,"&String")) { Expr *in=operand(e); if (in && in->kind==EXPR_METHOD_CALL && in->of_range) return "String"; }  /* a part of a text is a text */
     return e && known(e->resolved_type) && !eq(e->resolved_type+strspn(e->resolved_type,"&"),"tuple")?whole(g,no_tuple(g,canon(g,e->resolved_type))):NULL;
 }
-static Text made(CG *g,Expr *e) { return opened(g,hint(g,e),e,true); }  /* what e makes: the type checker leaves inner parts open too */
+static Text made(CG *g,Expr *e) { Text t=hint(g,e); if (e && e->empty_of && (!t || unsaid(t))) t=type(g,e->empty_of); return opened(g,t,e,true); }  /* what e makes: the type checker leaves inner parts open too */
 static Text prefer(Text t,Text fallback) { return known(t) && !empty(t)?t:fallback; }
 /* Generate type-specific glue only for types that own runtime storage.
  * Vec/Map erase their element type at the C boundary, and the runtime only
