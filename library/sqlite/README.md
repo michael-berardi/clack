@@ -41,3 +41,7 @@ Clack runs no code when a value goes out of scope, so:
 - Threads that share a connection wait for each other, call by call. A transaction, `changes` and `last_insert_rowid` belong to the connection and not to a thread, so give each thread its own.
 - A released statement cannot be used again, a cached one included: `prepare_cached` gives a new one.
 - Needs the SQLite library and `sqlite3.h` on the computer that builds. macOS has both; on Linux install the SQLite development package.
+
+## Licence
+
+Apache-2.0, as Clack itself. SQLite itself is not in the package: the system's library is used, and SQLite is in the public domain.

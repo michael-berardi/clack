@@ -46,3 +46,7 @@ The copies of private keys and shared bytes that the package and libsodium make 
 ## Source
 
 `UPSTREAM.txt` names the version, the origin, what was checked and the SHA-256 of each file. To update, take the same files from a newer release after checking its signature.
+
+## Licence
+
+The bindings are Apache-2.0, as Clack itself. libsodium 1.0.23 is under the ISC licence, which is in `LICENSE`; `license` in `clack.toml` names it.
