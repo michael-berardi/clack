@@ -4,6 +4,7 @@
 
 ### Added
 - **Patterns as in Rust:** structs (`P { a, b: x, .. }`, `P(a, b)`), patterns inside patterns, `|` at any depth, `name @ pattern`, `ref`, `ref mut`, `&x`, `[first, .., last]`, `..`, in parameters and in `for`; `matches!` with `|` and `if`.
+- A constant in a pattern stands for its value, also inside other patterns: `Some(FIRST | SECOND)`. One that is worked out, such as `3 + 4`, is still refused.
 - `if let` and `while let` chains with `&&`; labelled `break` and `continue`, labelled blocks, `break value`; lifetimes are accepted.
 - A name bound by `match`, `let` or `for` through a `&` is a reference into what is there, so it can be returned or kept.
 - Two fields of a struct inside a struct can be borrowed at the same time.

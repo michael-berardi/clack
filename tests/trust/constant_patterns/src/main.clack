@@ -1,0 +1,16 @@
+mod ids;
+use ids::{FIRST, SECOND, N1, N2};
+enum E { Aa, Bb(i64), Cc }
+use E::{Aa, Bb, Cc};
+fn known(s: &str) -> bool { matches!(s, FIRST | SECOND) }
+fn num(n: i64) -> bool { match n { N1 | N2 => true, _ => false } }
+fn opt(s: Option<&str>) -> i64 { match s { Some(FIRST | "z") => 1, Some(ids::SECOND) => 2, Some(_) => 3, None => 4 } }
+fn dot(c: char) -> bool { match c { ids::DOT => true, _ => false } }
+fn en(e: E) -> i64 { match e { Aa | Cc => 1, Bb(n) => n } }
+fn main() {
+    println!("{} {} {}", known("a"), known("b"), known("c"));
+    println!("{} {}", num(-7), num(8));
+    println!("{} {} {} {}", opt(Some("a")), opt(Some("b")), opt(Some("q")), opt(None));
+    println!("{} {}", en(E::Cc), en(E::Bb(9)));
+    println!("{} {}", dot('.'), dot('a'));
+}

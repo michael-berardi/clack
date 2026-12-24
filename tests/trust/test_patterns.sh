@@ -13,6 +13,8 @@ for name in patterns labels chains references references_copied; do
   done
   echo "ok   $name"
 done
+(cd "$root/tests/trust/constant_patterns" && "$clack" run 2>&1) | diff "$root/tests/trust/constant_patterns/out.txt" - || { echo "FAIL constant_patterns"; exit 1; }
+echo "ok   constant_patterns"
 count=0
 for f in "$root"/tests/trust/patterns_refused/*.cl; do
   want=$(head -1 "$f" | cut -c4-)

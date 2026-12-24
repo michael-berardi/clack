@@ -418,7 +418,9 @@ static void subpatterns(Parser *p, Pattern *pat, bool fields) {
 
 /* The names a pattern gives, in its order; of `a | b` those of `a`, which gives the same as `b`. */
 static void names_of(Parser *p, const Pattern *pat, char ***names, int *count) {
-    if ((pat->kind == PAT_IDENT || pat->kind == PAT_AT) && pat->name) APPEND(p, *names, *count, pat->name);
+    /* A name with a capital may be a constant or a variant, which only the checker can tell. */
+    if ((pat->kind == PAT_AT || (pat->kind == PAT_IDENT && pat->name && !(pat->name[0] >= 'A' && pat->name[0] <= 'Z'))) && pat->name)
+        APPEND(p, *names, *count, pat->name);
     for (int i = 0; i < pat->sub_count && !(i && pat->kind == PAT_OR); ++i) names_of(p, pat->subpats[i], names, count);
 }
 static Pattern *pattern(Parser *p) {

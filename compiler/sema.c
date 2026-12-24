@@ -572,8 +572,28 @@ static char *element_of(Sema *s,char *t) {
     for (;t[n] && (depth || (t[n]!=';' && t[n]!=']'));n++) depth+=t[n]=='['?1:t[n]==']'?-1:0;
     return arena_strndup(s->a,t+1,n-1);
 }
+/* A constant in a pattern stands for its value, as in Rust. One that is worked out stays refused (CL5001): it would bind a new name. */
+static void constant_pattern(Sema *s,Pattern *p) {
+    bool path=p->kind==PAT_ENUM && !p->sub_count && !p->field_names && !p->has_rest;
+    if (!path && !(p->kind==PAT_IDENT && !p->is_mut && !p->by_ref)) return;
+    char *name=p->name,*segs[2]={p->name,p->variant};
+    Expr *e=NULL,at={.kind=EXPR_PATH,.span=p->span,.path_segs=segs,.path_len=2};
+    bool two=path && p->variant && p->variant!=p->name;
+    if (two) name=p->variant;
+    for (int depth=0;name && depth<8;depth++) {
+        Found f=resolve(s,s->p->all_consts,s->p->const_count,two && !depth?&at:NULL,name);
+        if (f.fits!=1 || f.item->kind!=ITEM_CONST || !(e=f.item->init_expr)) return;
+        name=e->kind==EXPR_IDENT?e->str_val:NULL;
+    }
+    if (!e) return;
+    bool minus=e->kind==EXPR_UNARY && e->op==TOK_MINUS && operand(e) && operand(e)->kind==EXPR_INT;
+    if (minus || e->kind==EXPR_INT || e->kind==EXPR_CHAR) p->kind=PAT_INT,p->int_val=minus?-operand(e)->int_val:e->int_val;
+    else if (e->kind==EXPR_BOOL) p->kind=PAT_BOOL,p->bool_val=e->bool_val;
+    else if (e->kind==EXPR_STR) p->kind=PAT_STR,p->str_val=e->str_val;
+}
 static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
     if (!p || !enter(s,p->span)) return;
+    if (matching) constant_pattern(s,p);
     bool lent=t && !strncmp(t,"&mut ",5) && !shared_way(t);  /* seen through a `&mut`, each part is one as well */
     bool before=s->through_ref;
     if (t && *t=='&' && strncmp(t,"&mut ",5)) s->through_ref=true;
