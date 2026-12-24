@@ -1001,6 +1001,7 @@ static Value number_kept(CG *g,Value x) {
     Text at=fresh(g); line(g,"static %s %s = %s;",ctype(g,x.type),at,x.code); return val(x.type,at);
 }
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
+    if (empty(x.type) && t && *t=='&' && t[1]!='&' && empty(t+1)) return val(t,"((uint8_t *)(uintptr_t)\"\")");  /* there is nothing to read there */
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
     bool lent=x.given && *t=='&' && *x.type!='&' && (option(x.type) || result(x.type));  /* a library value, without a `&` */
     /* The type checker took it for the plain value, and so does who only looks at one. */
