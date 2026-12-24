@@ -1,0 +1,1 @@
+fn parse(s: &str) -> Result<(u8, i16), Box<dyn std::error::Error>> { let (a, b) = s.split_once(',').ok_or("no comma")?; Ok((a.trim().parse()?, b.trim().parse()?)) } fn main() { for s in ["1,2", "256,1", "3,-40000", "x,1", "9", " 7 , -8 ", ",", "+5,+6", "-0,0"] { match parse(s) { Ok(x) => println!("{:?}", x), Err(e) => println!("{s:?}: {e}") } } }

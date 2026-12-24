@@ -1,0 +1,1 @@
+fn go<'s>(s: &'s std::thread::Scope<'s, '_>, v: &'s [i32], t: &'s std::sync::atomic::AtomicI32) { for x in v { s.spawn(move || { t.fetch_add(*x, std::sync::atomic::Ordering::SeqCst); }); } } fn main() { let w = vec![1, 2, 3]; let t = std::sync::atomic::AtomicI32::new(0); std::thread::scope(|s| { go(s, &w, &t); }); println!("{}", t.into_inner()); }

@@ -1,0 +1,1 @@
+fn main() { let mut v = vec![String::from("a"), String::from("b"), String::from("c")]; { let (x, y) = v.split_first_mut().unwrap(); x.push_str(&y[0]); y[1].push_str(x); } let l = v.last_mut().unwrap(); l.push('!'); println!("{:?}", v); v.reverse(); v[..2].reverse(); v[1..].sort(); println!("{:?}", v); }

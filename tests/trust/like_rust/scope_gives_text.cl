@@ -1,0 +1,1 @@
+fn main() { let t = String::from("abc"); let r: &str = std::thread::scope(|s| s.spawn(|| &t[1..]).join().unwrap()); println!("{r}"); let n = std::thread::scope(|s| { let a = s.spawn(|| t.len()); let b = s.spawn(|| t.chars().rev().collect::<String>()); (a.join().unwrap(), b.join().unwrap()) }); println!("{:?}", n); }

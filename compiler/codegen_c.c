@@ -22,6 +22,7 @@ typedef struct Drop {
     Text label;  /* where a `return` goes on that has everything from here on to release */
     int depth;   /* the C block it is declared in */
     bool tmp;
+    bool over;  /* a variable of a chain of closures that was written out: nobody can name it after its statement */
     Text kept;   /* its ClackKept, where a task that panics has to release it */
     StrBuf *in; size_t from, to;  /* and where that is made */
 } Drop;
@@ -3851,7 +3852,7 @@ static bool stays_whole(CG *g,Text name,Expr *block,int i) {
     }
     return true;
 }
-static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *e,bool guards_end);
+static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *e,bool guards_end,bool alone);
 /* Whether every value of e is written `&place`, or e does not come back: a name for it is a pointer to that place. */
 static bool lends_places(const Expr *e) {
     if (!e) return false;
@@ -3920,6 +3921,15 @@ bool clack_gives_ref(const Expr *e) {
 static void claimed(CG *g,Expr *e,Value x) {
     if (x.type && *x.type!='&' && x.seen<2 && !starts(x.code,"(*") && !empty(x.type)) error(g,e->span,"this is a copy and not a reference, so nothing can be lent out of it; give it a name with its type first");
 }
+/* `let r = &made();` keeps what was made until the block ends. */
+static bool lasts_on(CG *g,Expr *init,Value rhs,Drop *before) {
+    if (init->kind!=EXPR_UNARY || init->op!=TOK_AMP || !rhs.code) return false;
+    for (Drop *d=g->drops;d && d!=before;d=d->next) {
+        Text at=d->tmp && d->value.code?strstr(rhs.code,d->value.code):NULL; char after=at?at[strlen(d->value.code)]:'a';
+        if (!isalnum((unsigned char)after) && after!='_') { d->tmp=false; return true; }
+    }
+    return false;
+}
 static Value block(CG *g,Expr *e,Text expected) {
     if (!e) return unit();
     if (e->here) return here_block(g,e,expected);
@@ -3931,7 +3941,7 @@ static Value block(CG *g,Expr *e,Text expected) {
         Stmt *st=e->stmts[i];
         directive(g,st->span);
         if (st->kind==STMT_LET && st->let_init && st->let_init->kind==EXPR_CLOSURE) continue;
-        Drop *first=g->drops; Binding *known_before=g->vars,*made=NULL;
+        Drop *first=g->drops; Binding *known_before=g->vars,*made=NULL; bool alone=false;
         if (st->kind==STMT_LET) {
             Text t=st->let_type?opened(g,type(g,st->let_type),st->let_type,false):NULL;
             if (!known(t)) t=container_hint(g,e,i,st);
@@ -3942,6 +3952,7 @@ static Value block(CG *g,Expr *e,Text expected) {
             if (parts) st->let_init->packed=true;
             if (!t && !g->fn->generic_count && clack_gives_ref(st->let_init)) t="&_";
             Value rhs=st->let_init?eval(g,st->let_init,t):tmp(g,prefer(t,"i64"),NULL);
+            alone=st->let_init && lasts_on(g,st->let_init,rhs,first) && !has_refs(g,behind_type(g,rhs.type),0);
             if (st->let_type && st->let_init && known(t) && !empty(t) && empty(rhs.type)) rhs=tmp(g,t,NULL);  /* `let x: T = panic!(..)` does not get here */
             if (!st->let_type && st->let_init && (st->let_mut || (st->let_pat && st->let_pat->is_mut))) rhs=adapt(g,rhs,as_kept(g,st->let_init,rhs.type),st->let_init);
             made=g->vars;
@@ -3973,11 +3984,11 @@ static Value block(CG *g,Expr *e,Text expected) {
                 Drop *before=g->drops; bool lent=g->lent_tmp; g->lent_tmp=false;
                 discard(g,expr(g,st->expr,"()")); lent_to(g,NULL);
                 if (!g->lent_tmp) leave(g,before);  /* its temporaries are done with */
-                else { g->vars=known_before; end_temporaries(g,before,known_before,known_before,st->expr,false); }
+                else { g->vars=known_before; end_temporaries(g,before,known_before,known_before,st->expr,false,false); }
                 g->lent_tmp|=lent;
             }
         }
-        if (st->kind==STMT_LET && !st->whole) end_temporaries(g,first,known_before,made?made:known_before,st->let_init,st->guards_end);
+        if (st->kind==STMT_LET && !st->whole) end_temporaries(g,first,known_before,made?made:known_before,st->let_init,st->guards_end,alone);
     }
     Expr *end=e->tail_expr?e->tail_expr:e->kind==EXPR_UNSAFE?operand(e):NULL;
     if (end) {
@@ -3992,7 +4003,7 @@ static Value block(CG *g,Expr *e,Text expected) {
             }
         }
     }
-    if (e->loose) return tail;
+    if (e->loose) { for (Drop *d=g->drops;d && d!=mark;d=d->next) d->over=true; return tail; }
     lends_end(g,scope,born,tail.type,end?end->span:e->span,false);
     names_end(g,scope);
     if (g->drops!=mark) {
@@ -4049,6 +4060,7 @@ static Expr *let_in(Expr *e,Text n) {
     }
     for (int i=0;i<8;i++) if ((r=let_in(in[i],n))) return r;
     for (int i=0;i<e->arg_count;i++) if ((r=let_in(e->args[i],n))) return r;
+    for (int i=0;i<e->arm_count;i++) if ((r=let_in(e->arms[i].guard,n)) || (r=let_in(e->arms[i].body,n))) return r;
     return NULL;
 }
 static bool of_temporary(CG *g,Expr *all,Expr *e,int deep) {
@@ -4077,9 +4089,12 @@ static bool may_store(CG *g,Expr *all,Expr *e) {
 }
 static bool may_keep_in(CG *g,Expr *all,Expr *e) {
     if (!e) return false;
+    if (e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref && (operand(e)->kind==EXPR_CALL || operand(e)->kind==EXPR_STRUCT_LIT || operand(e)->kind==EXPR_TUPLE)) return may_keep_in(g,all,operand(e));  /* a temporary itself */
     Expr *on=e->kind==EXPR_ASSIGN?e->lhs:e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref?operand(e):
         e->kind==EXPR_METHOD_CALL && (clack_mutates_receiver(e->method_name) || own_method(g,e->method_name,true))?(e->callee?e->callee:e->lhs):NULL;
-    if (on && room_for_refs(g,on) && may_store(g,all,e)) return true;
+    Expr *own=on && on->kind==EXPR_IDENT && on->path_len<2 && !lookup(g->vars,path(g,on)).code?let_in(all,path(g,on)):NULL;  /* a list that the statement itself makes, as a chain of closures does, ends with it */
+    bool ends=own && own->kind==EXPR_CALL && own->resolved_type && *own->resolved_type!='&' && *own->resolved_type!='_';
+    if (on && !ends && room_for_refs(g,on) && may_store(g,all,e)) return true;
     Expr *in[]={e->lhs,e->rhs,e->callee,e->cond,e->then_branch,e->else_branch,e->tail_expr,e->for_iter};
     for (int i=0;i<8;i++) if (may_keep_in(g,all,in[i])) return true;
     for (int i=0;i<e->arg_count;i++) if (may_keep_in(g,all,e->args[i])) return true;
@@ -4090,15 +4105,15 @@ static bool may_keep_in(CG *g,Expr *all,Expr *e) {
 }
 static bool may_keep(CG *g,Expr *e) { return may_keep_in(g,e,e); }
 /* The `drop` of a temporary runs when its statement is over. `own`: what comes after it in the list of names is what the statement itself
- * names; from there to `vars` are those of closures that were written out in it, which nobody can use later. */
-static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *e,bool guards_end) {
+ * names, `alone`: which refers to nothing but one of them that stays; from there to `vars` are those of closures that were written out in it, which nobody can use later. */
+static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *e,bool guards_end,bool alone) {
     if (g->dead) return;
     bool asked=false;
     for (Drop *d=g->drops;d && d!=before;d=d->next) {
-        if (!d->tmp || !(one_only(g,d->value.type) || holds_ends(g,d->value.type))) continue;  /* others see when the end of a channel goes */
+        if (!(d->tmp || d->over) || !(one_only(g,d->value.type) || holds_ends(g,d->value.type))) continue;  /* others see when the end of a channel goes */
         bool named=false,refs=false;
         for (Binding *b=g->vars;b && b!=own;b=b->next) {
-            named|=strstr(b->val.code,d->value.code)!=NULL; refs|=has_refs(g,b->val.type,0);
+            named|=strstr(b->val.code,d->value.code)!=NULL; refs|=!alone && has_refs(g,b->val.type,0);
             for (Binding *in=own;in && in!=vars && !named;in=in->next) named|=in->val.code && *in->val.code && strstr(b->val.code,in->val.code);
         }
         /* What a lock guards stays where it is when the guard goes: only the lock is given back. */
@@ -4214,7 +4229,7 @@ static Text parsed(Expr *e,Expr *cond) {
 static Value condition_over(CG *g,Drop *before,Binding *names,Expr *cond,Value x) {
     if (!g->own_glue || g->dead) return x;
     bool some=false; for (Drop *d=g->drops;d && d!=before;d=d->next) some|=d->tmp && one_only(g,d->value.type);
-    if (some) { x=local(g,"bool",x.code); g->vars=names; end_temporaries(g,before,names,names,cond,false); }
+    if (some) { x=local(g,"bool",x.code); g->vars=names; end_temporaries(g,before,names,names,cond,false,false); }
     return x;
 }
 /* A `&str` that is no reference to a String: a part of one, or a text that is written out. */
@@ -5143,7 +5158,8 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
             continue;
         }
         x=x.type && *x.type=='&'?copy(g,deref(g,x)):x;
-        if (has_inside(g,x.type,REFERENCES) && !static_param(g,closure->args[i])) {
+        bool waited=g->fn->target_ref && eq(g->fn->target_ref->name,"Scope__std") && starts(file(g,g->fn->span),"clack/");  /* `thread::scope` waits for its threads, and mir.c saw what they borrow */
+        if (!waited && has_inside(g,x.type,REFERENCES) && !static_param(g,closure->args[i])) {
             error(g,closure->args[i]->span,fmt(g,"a task cannot use this: %s holds a reference, and what it refers to may be gone or change while the task runs",x.type));
             return unit();
         }
