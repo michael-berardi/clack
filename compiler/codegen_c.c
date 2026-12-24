@@ -2680,13 +2680,72 @@ static void let_part(CG *g,Text name,Value a) {
 }
 /* Pattern tests short circuit on the discriminant before accessing a union.
  * Emit bindings in a second walk, only after all tests have succeeded. */
+static Text pattern(CG *g,Pattern *p,Value a,bool bindings);
+/* `[a, rest @ .., z]` of a list, a slice or an array. */
+static Text slice_pattern(CG *g,Pattern *p,Value a,bool bindings) {
+    a=deref(g,a);
+    if (!generic(a.type,"Vec") && *a.type!='[') { if (!bindings) error(g,p->span,fmt(g,"a `[..]` pattern is of a list, not of %s",a.type)); return "false"; }
+    int rest=-1;
+    for (int i=0;i<p->sub_count;i++) {
+        Pattern *part=p->subpats[i];
+        if (part->kind==PAT_REST || (part->kind==PAT_AT && part->subpats[0]->kind==PAT_REST)) rest=i;
+    }
+    int fixed=rest<0?p->sub_count:p->sub_count-1,after=rest<0?0:p->sub_count-rest-1;
+    Text et=elem(g,a.type),s=a.code,check=fmt(g,"(%s.len %s %d)",s,rest<0?"==":">=",fixed);
+    for (int i=0;i<p->sub_count;i++) {
+        Pattern *part=p->subpats[i];
+        if (i==rest) {
+            if (bindings && part->kind==PAT_AT) {
+                Value of=local(g,a.type,s);
+                line(g,"%s.data = (void *)((char *)%s.data + %d * sizeof(%s)); %s.len -= %d;",of.code,of.code,i,storage(g,et),of.code,fixed);
+                of.seen=a.seen; let_part(g,part->name,of);
+            }
+            continue;
+        }
+        Text at=rest>=0 && i>rest?fmt(g,"%s.len - %d",s,after-(i-rest-1)):fmt(g,"%d",i);
+        Value x=val(et,fmt(g,"((%s *)%s.data)[%s]",storage(g,et),s,at));
+        x.seen=a.seen;
+        Text one=pattern(g,part,x,bindings);
+        if (!eq(one,"true")) check=fmt(g,"(%s && %s)",check,one);
+    }
+    return check;
+}
 static Text pattern(CG *g,Pattern *p,Value a,bool bindings) {
-    if (!p || p->kind==PAT_WILDCARD) return "true";
+    if (!p || p->kind==PAT_WILDCARD || p->kind==PAT_REST) return "true";
+    if (p->kind==PAT_OR) {  /* without names: a `|` that gives some has been written out as arms of their own */
+        if (bindings) return "true";
+        Text any="false";
+        for (int i=0;i<p->sub_count;i++) any=fmt(g,"%s || %s",any,pattern(g,p->subpats[i],a,false));
+        return fmt(g,"(%s)",any);
+    }
+    if (p->kind==PAT_REF) return pattern(g,p->subpats[0],deref(g,a),bindings);
+    if (p->kind==PAT_AT) {
+        Value all=a; all.movable=false;
+        Text check=pattern(g,p->subpats[0],all,bindings);
+        if (bindings) let_part(g,p->name,all);
+        return check;
+    }
+    if (p->kind!=PAT_IDENT && a.type && *a.type=='&') a=deref(g,a);
+    if (p->kind==PAT_SLICE) return slice_pattern(g,p,a,bindings);
     Text n=last(p->variant?p->variant:p->name),s=a.code,t=a.type;
     if (p->kind==PAT_INT) return fmt(g,"(%s == %s)",s,literal(g,p->int_val,t));
     if (p->kind==PAT_BOOL) return fmt(g,"(%s == %s)",s,p->bool_val?"true":"false");
     if (p->kind==PAT_STR) return fmt(g,"clack_str_eq(%s, (ClackString){.data=%s, .len=%zu})",s,quote(g,p->str_val),strlen(p->str_val));
     if (p->kind==PAT_RANGE) return fmt(g,"(%s >= %s && %s %s %s)",s,literal(g,p->int_val,t),s,p->range_inclusive?"<=":"<",literal(g,p->range_end,t));
+    if (p->kind==PAT_STRUCT) {
+        Item *it=user_type(g,t);
+        Text check="true";
+        for (int i=0;i<p->sub_count;i++) {
+            StructField *sf=it && p->field_names?field(it->fields,it->field_count,p->field_names[i]):NULL;
+            if (!sf) { if (!bindings) error(g,p->span,fmt(g,"%s has no field %s",t,p->field_names?p->field_names[i]:"?")); return "false"; }
+            if (sf->is_ghost) continue;
+            Value x=val(type(g,sf->type),fmt(g,"%s.%s",s,ident(g,p->field_names[i])));
+            x.movable=a.movable && managed(g,x.type); x.seen=a.seen;
+            Text part=pattern(g,p->subpats[i],x,bindings);
+            if (!eq(part,"true")) check=fmt(g,"(%s && %s)",check,part);
+        }
+        return check;
+    }
     int tag=0;
     EnumVariant *v=variant(user_type(g,t),n,&tag);
     Text check="true",member=NULL,mt=NULL;
@@ -3677,7 +3736,7 @@ static void into_callers(CG *g,Item *fn,size_t start) {
 static void emit_fn(CG *g,Item *fn,Text owner) {
     StrBuf *parts[]={&g->forwards,&g->types,&g->protos,&g->helpers,&g->body};
     size_t was[5]; for (int i=0;i<5;i++) was[i]=parts[i]->len;
-    DiagList *diags=g->diags; Def *defs=g->defs; Glue *glue=g->glue;
+    DiagList *diags=g->diags; Def *defs=g->defs; Glue *glue=g->glue,*shows=g->shows;
     int serial=g->serial=0; bool failed=g->failed;
     g->open=NULL;
     for (;;) {
@@ -3694,7 +3753,7 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
         if (!g->learnt) for (Open *o=g->open;o;o=o->next) if (!o->type) o->type=o->otherwise;
         diag_free(&said);
         for (int i=0;i<5;i++) if ((parts[i]->len=was[i]),parts[i]->data) parts[i]->data[was[i]]=0;
-        g->defs=defs; g->glue=glue; g->serial=serial;
+        g->defs=defs; g->glue=glue; g->shows=shows; g->serial=serial;  /* what was cut off is written again */
         for (Def *d=defs;d;d=d->next) if (d->at>was[1]) d->complete=false;
     }
     g->diags=diags; g->failed|=failed;
