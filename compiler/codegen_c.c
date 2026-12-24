@@ -4031,6 +4031,12 @@ bool clack_gives_ref(const Expr *e) {
 static void claimed(CG *g,Expr *e,Value x) {
     if (x.type && *x.type!='&' && x.seen<2 && !starts(x.code,"(*") && !empty(x.type)) error(g,e->span,"this is a copy and not a reference, so nothing can be lent out of it; give it a name with its type first");
 }
+/* A list that is not owned here says where the elements of another are: a name for one of them is a place there. */
+static bool list_elsewhere(CG *g,Value x) {
+    if (!generic(x.type,"Vec") || x.movable) return false;
+    for (Drop *d=g->drops;d;d=d->next) if (eq(d->value.code,x.code)) return false;
+    return true;
+}
 /* `let r = &made();` keeps what was made until the block ends. */
 static bool lasts_on(CG *g,Expr *init,Value rhs,Drop *before) {
     if (init->kind!=EXPR_UNARY || init->op!=TOK_AMP || !rhs.code) return false;
@@ -4772,7 +4778,7 @@ static Value loop_of(CG *g,Expr *e) {
                 let_var(g,e->for_var,val(fmt(g,"&%s",et),fmt(g,"&((%s *)%s.data)[%s]",storage(g,et),v.code,i)));
             } else {
                 bool lent=*v.type=='&';
-                if (e->window && it->claimed) claimed(g,it,v);
+                if (e->window && it->claimed && !list_elsewhere(g,v)) claimed(g,it,v);
                 v=deref(g,v);
                 if (result(v.type) || option(v.type)) v=given(g,v,it,NULL);
                 Expr *over=e->then_branch?e->then_branch:e->rhs?e->rhs:e->tail_expr,*root=start_of(g,it);
