@@ -1,0 +1,5 @@
+Ok(Some(V { n: 1 }))
+Ok(())
+Ok(())
+Ok(Some(V { n: 2 }))
+Err("no") Err("no")

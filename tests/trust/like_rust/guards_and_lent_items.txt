@@ -1,0 +1,6 @@
+same 1 2 e
+Some("y")
+true [Entry { id: 1, closed: Some("x"), text: None }, Entry { id: 2, closed: None, text: Some("t") }, Entry { id: 3, closed: None, text: None }]
+true
+Some(Fp { a: 2 }) Fp { a: 1 }
+1

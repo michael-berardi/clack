@@ -1,0 +1,5 @@
+false
+false
+true
+false
+Ok(2) Ok(1) Err("e") Ok(2)

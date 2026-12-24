@@ -1,0 +1,6 @@
+struct P { n: usize } impl P { fn split(&mut self, by: usize) -> usize { self.n /= by; self.n } fn any(&mut self) -> bool { self.n = 0; true } }
+fn time(l: &str) -> Option<usize> { l.find(',') }
+fn classify(line: &str) -> Option<i32> { let body = if time(line).is_some() { line.get(3..).unwrap_or("") } else { line }; let l = body.to_lowercase(); if !(l.contains("a") || l.contains("b")) { return None; }
+ let has = |n: &[&str]| n.iter().any(|x| l.contains(x)); let code = |codes: &[&str]| l.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| codes.contains(&t)); if has(&["x "]) { Some(1) } else if has(&["429 "]) || code(&["429"]) { Some(2) } else { None } }
+fn fields(listing: &[u8]) -> Option<Vec<String>> { let text = std::str::from_utf8(listing).ok()?.strip_suffix("\n")?; let mut all = Vec::new(); for record in text.split(";") { let field = |key: char| record.split(',').find_map(|part| part.strip_prefix(key)); if matches!(field('c'), Some("a" | "b")) { let n: i32 = field('p')?.parse().ok()?; all.push(n.to_string()); } } Some(all) }
+fn main() { let mut p = P { n: 8 }; println!("{} {}", p.split(2), p.any()); println!("{:?} {:?} {:?}", classify("a-429"), classify("a,b429"), classify("zz")); println!("{:?}", fields(b"ca,p12;cx,p3\n")); }

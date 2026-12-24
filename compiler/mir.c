@@ -791,8 +791,8 @@ static void too_late(DiagList *d,Late *late) {
     else if (late->clone) diag_add(d,DIAG_ERROR,"CL3008",late->at->span,"what holds a `&mut` cannot be cloned","There may be only one `&mut` to a thing. Lend the value (`&x` or `&mut x`) or give it away.");
     else diag_add(d,DIAG_ERROR,"CL3008",late->at->span,"what is or holds a `&mut` cannot be taken out of here","It is behind a reference or in an element, and there may be only one of it. Match on it (`match &mut x { .. }`), lend it (`&mut *x`), or take the whole it is in.");
 }
-static void held_fast(Late *late,Expr *e,bool known) { if (!late->at) *late=(Late){.at=e,.known=known}; }
-static void kept_linear(Late *late,Expr *e) { if (!late->at) *late=(Late){.at=e,.known=true,.linear=true}; }
+static void held_fast(Late *late,Expr *e,bool known) { if (!late->at) late->at=e,late->known=known,late->clone=late->linear=false; }  /* the rest of it, the tasks, stays */
+static void kept_linear(Late *late,Expr *e) { if (!late->at) late->at=e,late->known=late->linear=true,late->clone=false; }
 /* x is the value of e and goes somewhere: to a name or the like, to the names in a pattern, or to a loop that hands out its elements.
  * What is returned is that value on its own. */
 typedef enum { TO_A_NAME, TO_A_PATTERN, TO_A_LOOP } Taker;

@@ -532,6 +532,22 @@ static int64_t known_length(const Expr *e,bool behind) {
     t=t->args[0]; while (t && t->kind==TY_INFER) t=t->inner;
     return t && t->kind==TY_NAMED && isdigit((unsigned char)*t->name)?atoll(t->name):-1;
 }
+/* Two values of one type behind as many `&`, as generic.c has found them, where only one of them is said to be behind one here:
+ * what a pattern takes out of something that is lent is itself lent. */
+static int refs_known(const Expr *e) {
+    int n=0; const TypeExpr *t=e?e->known:NULL;
+    for (;t && (t->kind==TY_INFER || t->kind==TY_REF);t=t->inner) n+=t->kind==TY_REF;
+    return t?n:-1;
+}
+static bool json_known(Sema *s,const Expr *e) {
+    const TypeExpr *t=e?e->known:NULL; while (t && (t->kind==TY_INFER || t->kind==TY_REF)) t=t->inner;
+    return t && t->kind==TY_NAMED && json_type(s,t->name);
+}
+static bool as_far_behind(const Expr *l,const Expr *r,char *a,char *b) {
+    int n=refs_known(l); if (n<0 || n!=refs_known(r) || (*a=='&')==(*b=='&')) return false;
+    while (*a=='&') a=deref(a); while (*b=='&') b=deref(b);
+    return eq(a,b);
+}
 static void check_type(Sema *s,Expr *e,char *want,char *got);
 /* `&9` where a `&u8` is wanted, also at the end of a branch: the number is a u8. */
 static bool lent_literal(Sema *s,Expr *e,char *want) {
@@ -571,7 +587,9 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
         if ((e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && e->tail_expr) check_type(s,e->tail_expr,want,e->tail_expr->resolved_type);
         e->resolved_type=want; return;
     }
-    if (*want=='&' && strncmp(want,"&mut ",5) && *got!='&' && (eq(deref(want),got) || (eq(got,"Vec") && want[1]=='[') || (eq(got,"String") && eq(want,"&str"))) && refers(e)) return;
+    if (*want=='&' && strncmp(want,"&mut ",5) && *got!='&' && (eq(deref(want),got) || (eq(got,"Vec") && want[1]=='[') || (eq(got,"String") && eq(want,"&str"))) && (refers(e) || (e && e->kind==EXPR_IDENT && refs_known(e)==1 && deref(want)[0]!='&'))) return;
+    if (*want=='&' && want[1]=='&' && *got=='&' && got[1]!='&' && e && e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref && refers(operand(e)) && (eq(want+1,got) || (eq(want,"&&str") && eq(got,"&String")))) return;  /* `&name` of a name that is a `&` itself */
+    if (!strncmp(want,"&mut &",6) && eq(want+5,got) && e && e->kind==EXPR_IDENT && refs_known(e)==2) return;  /* the `&T` in an `Option<&T>` that is seen through a `&mut` */
     if (e->kind==EXPR_LOOP && e->exit_count && (integer(want) || eq(want,"f32"))) {
         for (int i=0;i<e->exit_count;i++) check_type(s,e->exits[i],want,e->exits[i]->resolved_type);
         e->resolved_type=want; return;
@@ -616,6 +634,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
             e->resolved_type=want; return;
         }
     }
+    if (want && got && eq(got,"!") && *want=='[') return;  /* what never gets there has no length */
     bool want_fixed_arr = want && *deref(want)=='[' && own_length(deref(want))!=NULL;
     if (want_fixed_arr && unknown(got) && *want=='[' && known_length(e,false)==atoll(own_length(*want=='&'?deref(want):want)+1)) return;
     if (want_fixed_arr && *want=='&' && got && *got=='&' && unknown(deref(got)) && (strncmp(want,"&mut ",5) || !strncmp(got,"&mut ",5)) && known_length(e,true)==atoll(own_length(*want=='&'?deref(want):want)+1)) return;
@@ -929,7 +948,10 @@ static void pattern(Sema *s,Pattern *p,char *t,TypeExpr *full,bool matching,bool
     bool before=s->through_ref,mut_before=s->through_mut;
     if (t && *t=='&') { if (strncmp(t,"&mut ",5)) s->through_ref=true; else s->through_mut=true; }
     if (p->kind==PAT_OR) for (int i=0;i<p->sub_count;i++) pattern(s,p->subpats[i],t,full,matching,mut);
-    else if (p->kind==PAT_REF) pattern(s,p->subpats[0],deref(t),full && full->kind==TY_REF?full->inner:NULL,matching,mut);
+    else if (p->kind==PAT_REF) {
+        char *in=eq(t,"&str")?t:deref(t);  /* a name of a loop over texts is said to be one text: `for &name in NAMES.iter()` */
+        pattern(s,p->subpats[0],in,full && full->kind==TY_REF?full->inner:NULL,matching,mut);
+    }
     else if (p->kind==PAT_REST) error(s,"CL3003",p->span,"`..` cannot stand here",NULL);
     else if (p->kind==PAT_AT) {
         if (matching && const_named(s,p->name)) error(s,"CL5001",p->span,"pattern binding shadows a constant",p->name);
@@ -1235,7 +1257,7 @@ static bool covers(Sema *s,Pattern **pats,int count,char *t,TypeExpr *whole,char
         Pattern **row=arena_alloc(s->a,sizeof(*row)); row[0]=pats[i];
         add_flat(&c,&m,row,1);
     }
-    char *types[1]={t?t:"_"}; if (whole) { char *full=column(&c,whole),*bare=types[0]; while (bare && *bare=='&') bare=deref(bare); if (eq(full,bare) || (eq(bare,"_") && whole->kind==TY_TUPLE)) types[0]=full; }
+    whole=found_out(whole); char *types[1]={t?t:"_"}; if (whole) { char *full=column(&c,whole),*bare=types[0]; while (bare && *bare=='&') bare=deref(bare); if (eq(full,bare) || (eq(bare,"_") && (whole->kind==TY_TUPLE || whole->kind==TY_ARRAY))) types[0]=full; }
     bool all=covered(&c,&m,types,1);
     if (missing) snprintf(missing,size,"%s",c.budget<=0?"the patterns are too many to check; add `_`":*c.missing?c.missing:"_");
     return all;
@@ -1862,7 +1884,7 @@ static char *call(Sema *s,Expr *e) {
     }
     char *recv=method ? visit(s,target) : NULL;
     if (raw_call(s,e,target,name,recv)) return visit(s,e);
-    if (method && e->arg_count==1 && (eq(name,"get") || eq(name,"get_mut")) && json_type(s,plain(recv)) && integer(visit(s,e->args[0])))  /* `value.get(0)`: in a list, by its place */
+    if (method && e->arg_count==1 && (eq(name,"get") || eq(name,"get_mut")) && (json_type(s,plain(recv)) || (unknown(plain(recv)) && (json_known(s,target) || (e->means && impl_with(s,e->means) && json_type(s,impl_with(s,e->means)->target_type))))) && integer(visit(s,e->args[0])))  /* `value.get(0)`: in a list, by its place */
         e->method_name=name=eq(name,"get")?"item__":"item_mut__";
     if (method && !e->arg_count && (eq(name,"as_slice") || eq(name,"as_mut_slice"))) {  /* `v.as_slice()` is `&v` */
         char *in=recv; bool mut=name[3]=='m'; while (in && *in=='&') in=deref(in);
@@ -1973,6 +1995,10 @@ static char *call(Sema *s,Expr *e) {
     if (f && f->param_count!=e->arg_count+off && !(f->is_variadic && e->arg_count>f->param_count) && !method && e->kind!=EXPR_MACRO_CALL)
         error(s,"CL3006",e->span,"wrong number of arguments",name);
     for (int i=0;i<e->arg_count;i++) {
+        if (f && f->is_extern_c && !f->body && !method && i<f->param_count && f->params[i].type && f->params[i].type->kind==TY_FN) {
+            Expr *in=e->args[i]; while (in && in->kind==EXPR_CAST) in=operand(in);  /* `f as *const () as sighandler_t`: the name of a callback */
+            if (in && in!=e->args[i] && (in->kind==EXPR_IDENT || in->kind==EXPR_PATH) && named_fn(s,in,ename(in),false)) e->args[i]=in;
+        }
         if (f && f->is_extern_c && !f->body && !method && i<f->param_count) raw_argument(s,&e->args[i],f->params[i].type);
         if (f && !vague && i+off<f->param_count) wanted(e->args[i],f->params[i+off].type);
         char *t=visit(s,e->args[i]);
@@ -2097,7 +2123,7 @@ static char *block(Sema *s,Expr *e) {
             int goes=0;  /* asked before the name is there: in `let it = it.clone();` the second is the one before */
             if (!chain && !st->let_type && st->let_init && st->let_init->kind==EXPR_METHOD_CALL) { ClosureEnv env=closure_env(s); goes=clack_iterates(&env,st->let_init); }
             pattern(s,st->let_pat,unknown(decl)?init:decl,st->parted,false,st->let_mut);
-            if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && !covers(s,&st->let_pat,1,unknown(decl)?init:decl,st->let_init?st->let_init->known:NULL,NULL,0))
+            if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && !covers(s,&st->let_pat,1,unknown(decl)?init:decl,matched(s,st->let_init),NULL,0))
                 error(s,"CL3004",st->let_pat->span,"this pattern does not match every value; use `let .. else`, `if let` or `match`",NULL);
             bool any=false;
             if (!st->let_init && s->env!=before) s->env->late=true;
@@ -2195,6 +2221,13 @@ static char *infer(Sema *s,Expr *e) {
             if (of->kind==EXPR_METHOD_CALL && of->of_range && eq(of->method_name,"slice")) e->in_place=t && !eq(t,"String") && !eq(t,"str");
             else if (part_in_place(s,e->rhs?&e->rhs:&e->lhs)) a=visit(s,operand(e));
         }
+        if (e->lent_here && a && *a=='&' && strncmp(a,"&mut ",5) && refs_known(e)>0) {
+            int n=0; for (const char *c=a;*c=='&';c++) n++;
+            if (n>=refs_known(e)) { *e=*operand(e); return a; }
+        }
+        if (e->lent_here && a && !strncmp(a,"&mut ",5) && a[5]!='&') {  /* `filter(|e| f(e))` of an `iter_mut()`: what the `&mut` leads to */
+            Expr *star=arena_alloc(s->a,sizeof(*star)); *star=(Expr){.kind=EXPR_UNARY,.op=TOK_STAR,.span=e->span,.rhs=operand(e),.resolved_type=a+5}; e->rhs=star; e->lhs=NULL; return wrap(s,"&",a+5,"");
+        }
         if (e->in_place && !(a && (eq(deref(a),"String") || eq(deref(a),"str")))) {  /* a part of a list has a length of its own that nobody changes: `[T]`, not `Vec<T>` */
             char *of=a && *a=='&'?deref(a):a; size_t n=of?strlen(of):0;
             return n>5 && !strncmp(of,"Vec<",4)?wrap(s,"&mut [",arena_strndup(s->a,of+4,n-5),"]"):eq(of,"Vec")?part_known(e->known)?wrap(s,"&mut [",type(s,part_known(e->known)),"]"):"&mut [_]":wrap(s,"&mut ",of,"");
@@ -2224,7 +2257,7 @@ static char *infer(Sema *s,Expr *e) {
             else {
                 int was=s->d->error_count;
                 bool same=e->op==TOK_EQEQ || e->op==TOK_NEQ;
-                if (!(same && ((a_list(a) && a_list(b)) || json_type(s,deref(a)) || json_type(s,deref(b))))) check_type(s,e->rhs,a,adds_text(e,a,b) || (same && (text_behind(a) && text_behind(b))) || (same && !unknown(a) && eq(behind(a),behind(b)))?a:b);  /* a Vec, a slice and an array compare; code generation looks at what is in them. A JSON value equals text, a number or a bool */
+                if (!(same && ((a_list(a) && a_list(b)) || json_type(s,deref(a)) || json_type(s,deref(b)) || as_far_behind(e->lhs,e->rhs,a,b))) && !(e->op>=TOK_EQEQ && e->op<=TOK_GE && also_ref(e->lhs,a,b))) check_type(s,e->rhs,a,adds_text(e,a,b) || (same && text_behind(a) && text_behind(b)) || (same && !unknown(a) && eq(behind(a),behind(b)))?a:b);  /* a Vec, a slice and an array compare; code generation looks at what is in them. A JSON value equals text, a number or a bool */
                 if (s->d->error_count>was && integer(a)) settle(s,e->lhs,b);
             }
         }
@@ -2264,8 +2297,8 @@ static char *infer(Sema *s,Expr *e) {
         return "_";
     }
     case EXPR_INDEX:
-        a=deref(visit(s,e->lhs)); b=visit(s,e->rhs);
-        if (json_type(s,behind(a))) return (char *)behind(a);
+        a=plain(visit(s,e->lhs)); b=visit(s,e->rhs);
+        if (json_type(s,a)) return a;
         if (!unknown(b) && !integer(b)) {
             char *k=b; while (*k=='&') k=deref(k);
             if ((!unknown(a) && !eq(a,"Map")) || (!eq(k,"String") && !eq(k,"str") && !unknown(k))) error(s,"CL3003",e->span,eq(a,"Map")?"the key of a map is a text":"index must be an integer",NULL);
@@ -2400,7 +2433,7 @@ static char *infer(Sema *s,Expr *e) {
                 b=wrap(s,"&mut ",*held=='['?element_of(s,held):"_","");
             }
             bind(s,e->for_var,b,e->span,false);
-            if (s->env && eq(s->env->name,e->for_var) && *a=='&' && strncmp(a,"&mut ",5)) s->env->refers=true;
+            if (s->env && eq(s->env->name,e->for_var) && (*a=='&'?strncmp(a,"&mut ",5)!=0:refers(over))) s->env->refers=true;
         }
         check_type(s,e->cond,"bool",visit(s,e->cond));
         check_type(s,e->invariant_expr,"bool",visit(s,e->invariant_expr));
