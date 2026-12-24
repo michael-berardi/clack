@@ -3028,13 +3028,27 @@ static const TokenList *task_names(Arena *arena, const TokenList *in) {
     return out;
 }
 
+/* `serde_json::value::Value`, `serde_json::de::from_str`: the modules of serde_json, whose names are all at the top here. */
+static const TokenList *serde_names(Arena *arena, const TokenList *in) {
+    static const char *const mods[] = {"value", "de", "ser", "map", "error", "number"};
+    TokenList *out = NULL;
+    for (int i = 0; i < in->count; ++i) {
+        const Token *t = &in->items[i]; bool some = false;
+        if (i > 1 && i + 1 < in->count && t->kind == TOK_IDENT && in->items[i - 1].kind == TOK_COLONCOLON && in->items[i + 1].kind == TOK_COLONCOLON && token_is(in, i - 2, "serde_json") && !(i > 2 && in->items[i - 3].kind == TOK_DOT))
+            for (int k = 0; k < 6; ++k) some |= token_is(in, i, mods[k]);
+        if (some && !out) { out = arena_alloc(arena, sizeof(*out)); *out = *in; out->items = NULL; out->count = out->cap = 0; for (int k = 0; k < i; ++k) APPENDTO(arena, out->items, out->count, in->items[k]); }
+        if (some) ++i; else if (out) APPENDTO(arena, out->items, out->count, *t);
+    }
+    return out ? out : in;
+}
+
 ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
                        const char *mod_name, DiagList *diags) {
     if (!tokens || !tokens->count || tokens->items[tokens->count-1].kind != TOK_EOF) {
         diag_add(diags, DIAG_ERROR, "CL2001", (Span){file_id,0,0,1,1}, "incomplete token stream", NULL);
         return NULL;
     }
-    tokens = task_names(arena, tokens);
+    tokens = serde_names(arena, task_names(arena, tokens));
     ModuleAst *m = arena_alloc(arena, sizeof(*m));
     m->file_id = file_id;
     m->name = arena_strdup(arena, mod_name ? mod_name : "root");

@@ -1582,6 +1582,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
             if (IS("unwrap_or_else")) return with(g, a[0], err, NULL, in);
             if (IS("filter") && may) { with(g, a[0], lent(g, in), NULL, truth); return base; }
             if (IS("is_some_and") || IS("is_ok_and") || IS("is_none_or")) { with(g, a[0], in, NULL, truth); return truth; }
+            if (IS("is_err_and") && err) { with(g, a[0], err, NULL, truth); return truth; }
             if (IS("inspect")) { with(g, a[0], lent(g, in), NULL, unit(g)); return base; }
             if (IS("get_or_insert_with") && may) { with(g, a[0], NULL, NULL, in); return ref(g, in, true); }
             if (IS("or") || IS("xor")) { give(g, a[0], base); return base; }
@@ -1829,6 +1830,12 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if (eq(n, "extend") && e->arg_count == 1 && (text(base) || element(base) || in_library(g, type_item(g, base))) && is(plain(infer(g, e->args[0], NULL)), "Option")) {  /* one or none */
         Expr *of = e->args[0]; e->args[0] = method_expr(g, of, "many__", NULL, of->span);
     }
+    if (eq(n, "extend") && e->arg_count == 1 && is(base, "Vec") && e->args[0]->known) {  /* an iterator that is a type of its own */
+        T *it = resolve(e->args[0]->known);
+        if (it->kind != TY_REF && type_item(g, it) && !element(it) && !pointer_to(g, it) && implements(g, it, named(g, "Iterator", 0, NULL, NULL), NULL, NULL) == YES) {
+            Expr *of = e->args[0], *all = method_expr(g, of, "collect", NULL, of->span); T *list = vec(g, element(base)); ADD(all->targs, all->targ_count, list); ADD(g->late, g->late_count, &all->targs[0]); e->args[0] = all;
+        }
+    }
     if (eq(n, "extend") && e->arg_count == 1 && element(base) && resolve(element(base))->kind == TY_REF && !resolve(element(base))->is_mut) {  /* where each of them is, and no copies of them */
         Expr *of = e->args[0]; bool iter = of->kind == EXPR_METHOD_CALL && eq(name_of(of), "iter") && !of->arg_count, lent = of->kind == EXPR_UNARY && of->op == TOK_AMP && !of->is_mut_ref;
         T *from = iter || lent ? element(plain(infer(g, iter ? callee(of) : operand(of), NULL))) : NULL;
@@ -1937,6 +1944,9 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         if (n[3] == 'm' && whole->kind == TY_REF && whole->is_mut && callee(e)) {  /* `&mut *v` */
             Expr *of = callee(e), *star = node(g, EXPR_UNARY, e->span); star->op = TOK_STAR; star->rhs = of; star->known = base;
             struct Site *was = e->site; Span at = e->span; memset(e, 0, sizeof(*e)); e->kind = EXPR_UNARY; e->op = TOK_AMP; e->is_mut_ref = true; e->rhs = star; e->span = at; e->site = was; return ref(g, base, true);
+        }
+        if (whole->kind != TY_REF && callee(e) && callee(e)->kind != EXPR_IDENT && callee(e)->kind != EXPR_FIELD) {  /* of what a call gives: later stages may not know that it is a list */
+            Expr *of = callee(e); struct Site *was = e->site; bool mut = n[3] == 'm'; *e = *unary(g, TOK_AMP, mut, of); e->site = was; return ref(g, base, mut);
         }
         return ref(g, base, n[3] == 'm');
     }

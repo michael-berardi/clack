@@ -2833,6 +2833,18 @@ static bool has_cases(Sema *s,const char *here,const char *of,Span at) {
     if (eq(last(of),"Self")) return true;
     Item *it=type_from(s,here,of,at); return it && it->kind==ITEM_ENUM;
 }
+/* `to_vec` after `use serde_json::to_vec;`, where nothing else in the file is called that. */
+static bool serde_fn_in_use(Sema *s,const ModuleAst *m,Expr *e) {
+    if (!s->serde || e->kind!=EXPR_IDENT || e->names_item || !e->str_val) return false;
+    int count; Item **uses=uses_in(s,stands_in(m,e->span),-1,&count);
+    for (int i=0;i<count;i++) {
+        Item *u=uses[i]; if (!eq(u->name,e->str_val) || strncmp(u->use_path,"serde_json::",12) || eq(last(u->use_path),"json") || !clack_library_fn(u->use_path)) continue;
+        for (int j=0;j<m->pat_count;j++) if (m->pats[j]->kind==PAT_IDENT && eq(m->pats[j]->name,e->str_val)) return false;
+        e->kind=EXPR_PATH; e->path_segs=arena_alloc(s->a,sizeof(char *)*2); e->path_segs[0]="serde_json"; e->path_segs[1]=(char *)last(u->use_path); e->path_len=2; e->str_val=u->use_path;
+        return true;
+    }
+    return false;
+}
 static void types_of_packages(Sema *s) {
     cases_in_use(s);
     SemaProgram *p=s->p;
@@ -2889,6 +2901,7 @@ static void types_of_packages(Sema *s) {
         }
         for (int j=0;j<m->path_count;j++) {
             Expr *e=m->paths[j]; bool changed=false;
+            if (!e->path_len && serde_fn_in_use(s,m,e)) continue;
             if (!e->path_len) { Item *it=type_from(s,stands_in(m,e->span),e->str_val,e->span); if (it && !(it->kind==ITEM_TYPE_ALIAS && e->kind==EXPR_IDENT)) e->str_val=it->name; continue; }
             if (eq(e->path_segs[0],"std")) continue;
             if (s->serde && e->path_len>1 && !e->on_type) {
@@ -2898,7 +2911,8 @@ static void types_of_packages(Sema *s) {
             for (int k=e->path_len-(e->kind==EXPR_STRUCT_LIT?1:2);k>=0 && k>=e->path_len-2 && !changed;k--) {
                 char *whole=NULL;
                 for (int q=0;q<=k;q++) whole=join_path(s,whole,e->path_segs[q]);
-                Item *it=type_from(s,stands_in(m,e->span),whole,e->span);
+                char *of=NULL; for (int q=0;k==e->path_len-1 && q<k;q++) of=join_path(s,of,e->path_segs[q]);
+                Item *it=of && has_cases(s,stands_in(m,e->span),of,e->span)?NULL:type_from(s,stands_in(m,e->span),whole,e->span);  /* `Change::Held { .. }` is a case, whatever else is called `Held` */
                 if (it) { e->path_segs[k]=it->name; changed=true; }
             }
             if (!changed && e->kind==EXPR_PATH) {  /* `package::Unit`, a value, and `package::Pair` of `Pair(1, 2)` */
