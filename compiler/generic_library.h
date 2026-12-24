@@ -245,7 +245,7 @@ static const char *const clack_generic_library[] = {
     "    fn as_ref(&self) -> &T { &self.v[0] }\n",
     "    fn as_mut(&mut self) -> &mut T { &mut self.v[0] }\n",
     "}\n",
-    "impl<T: Clone> Clone for Box<T> { fn clone(&self) -> Box<T> { Box { v: self.v.clone() } } }\n",
+    "impl<T: Clone> Clone for Box<T> { fn clone(&self) -> Box<T> { Box::new(self.v[0].clone()) } }\n",
     "impl<T: PartialEq> PartialEq for Box<T> { fn eq(&self, other: &Box<T>) -> bool { self.v[0] == other.v[0] } }\n",
     "impl<T: Eq> Eq for Box<T> {}\n",
     "impl<T: PartialOrd> PartialOrd for Box<T> { fn partial_cmp(&self, other: &Box<T>) -> Option<Ordering> { PartialOrd::partial_cmp(&self.v[0], &other.v[0]) } }\n",
