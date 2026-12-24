@@ -3283,8 +3283,8 @@ void clack_index_names(Arena *a,SemaProgram *p) {
     int methods=0,variants=0,k=0;
     for (int i=0;i<p->impl_count;i++) methods+=p->all_impls[i]->method_count;
     for (int i=0;i<p->enum_count;i++) variants+=p->all_enums[i]->variant_count;
-    const char **v[5]; int n[5]={p->fn_count,p->struct_count+p->enum_count,methods,p->extern_fn_count,variants};
-    for (int i=0;i<5;i++) v[i]=arena_alloc(a,sizeof(char *)*(size_t)(n[i]+1));
+    const char **v[6]; int n[6]={p->fn_count,p->struct_count+p->enum_count,methods,p->extern_fn_count,variants,p->impl_count};
+    for (int i=0;i<6;i++) v[i]=arena_alloc(a,sizeof(char *)*(size_t)(n[i]+1));
     p->method=arena_alloc(a,sizeof(*p->method)*(size_t)(methods+1));
     for (int i=0;i<n[0];i++) v[0][i]=p->all_fns[i]->name;
     for (int i=0;i<n[1];i++) v[1][i]=(i<p->struct_count?p->all_structs[i]:p->all_enums[i-p->struct_count])->name;
@@ -3293,8 +3293,9 @@ void clack_index_names(Arena *a,SemaProgram *p) {
     }
     for (int i=0;i<n[3];i++) v[3][i]=p->all_extern_fns[i]->name;
     k=0; for (int i=0;i<p->enum_count;i++) for (int j=0;j<p->all_enums[i]->variant_count;j++) v[4][k++]=p->all_enums[i]->variants[j].name;
-    NameIndex *to[5]={&p->fns,&p->types,&p->methods,&p->externs,&p->variants};
-    for (int i=0;i<5;i++) *to[i]=by_name(a,v[i],n[i]);
+    for (int i=0;i<n[5];i++) v[5][i]=p->all_impls[i]->target_type;
+    NameIndex *to[6]={&p->fns,&p->types,&p->methods,&p->externs,&p->variants,&p->impls};
+    for (int i=0;i<6;i++) *to[i]=by_name(a,v[i],n[i]);
 }
 /* serde_json is a package that is always there: its types are read when a module of the program names it. */
 static void serde_package(Sema *s) {

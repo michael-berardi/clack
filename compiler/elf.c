@@ -551,10 +551,10 @@ static bool write_debug(Link *l, uint8_t *file) {
             bool wide = type == T(R_AARCH64_ABS64, R_X86_64_64);
             Target t;
             if (!type) continue;
-            if (type == T(R_AARCH64_TLS_DTPREL, R_X86_64_DTPOFF64)) {  /* where in the block of a thread it is */
-                if (!within(r, s, 8) || !find_target(l, k, r, &t) || t.global != NONE) return refuse(l, "debugging information of an unknown form", s->name);
+            if (type == T(R_AARCH64_TLS_DTPREL, R_X86_64_DTPOFF64) || (!ARM && type == T(R_AARCH64_TLS_DTPREL, R_X86_64_DTPOFF32))) {  /* where in the block of a thread it is */
+                if (!within(r, s, type == T(R_AARCH64_TLS_DTPREL, R_X86_64_DTPOFF64) ? 8 : 4) || !find_target(l, k, r, &t) || t.global != NONE) return refuse(l, "debugging information of an unknown form", s->name);
                 uint64_t v = l->objs[t.obj].sects[t.sect].live ? address(l, &t) - l->threads_at : 0;
-                memcpy(to + r->r_offset, &v, 8);
+                memcpy(to + r->r_offset, &v, type == T(R_AARCH64_TLS_DTPREL, R_X86_64_DTPOFF64) ? 8 : 4);
                 continue;
             }
             if ((!wide && type != T(R_AARCH64_ABS32, R_X86_64_32)) || !within(r, s, wide ? 8 : 4)) return refuse(l, "debugging information of an unknown form", s->name);

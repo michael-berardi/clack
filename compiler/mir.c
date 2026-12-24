@@ -2805,10 +2805,13 @@ typedef struct { Status status; int loans; uint64_t out; /* what was taken out o
 enum { DEEPEST=8 };
 /* The ways a whole list changes. */
 typedef enum { FOR_READING, BEHIND, READ_OUT, ANYWHERE, INEXACT, ANY_DEPTH, SHARED_ONLY, CHANGES } Change;
+/* The places of a state, some at a time. A block changes few of them: the rest is that of the state before it, and is kept once. */
+enum { CHUNK=32 };
+typedef struct Chunk { Place p[CHUNK]; bool shared; } Chunk;
 typedef struct State {
     struct State *next,*queue;
     int block; bool waits;  /* it has not been looked at since it last changed */
-    Place places[];
+    Chunk *parts[];
 } State;
 /* What is known of each function once it has been checked. `keeps[i*n+j]`: what argument i refers to may still hold, when the
  * function returns, a reference to what argument j refers to (ITSELF) or one that was found in there (INSIDE). */
@@ -2836,6 +2839,7 @@ typedef struct {
     Lower *l;
     DiagList *d;
     State **seen,**waiting;  /* by block: the states there have been, and those to look at */
+    State *from; Chunk **now;  /* the state that is being looked at; enqueue: what of it is as it was */
     uint64_t *todo; int *order,*block_at;  /* the blocks with such, by their place in the order of the program: what comes first is looked at first */
     uint64_t **live,*held,*looks; int words;  /* `looks`: those whose end looks at what they refer to. The others: a bit per place. `held`: at least those that hold loans or had something taken out */
     LoanNode *nodes;
@@ -2933,41 +2937,60 @@ static void in_order(Borrow *bc) {
         put--; bc->order[b->id]=put; bc->block_at[put]=b->id; top--;
     }
 }
+static int chunks(const Borrow *bc) { return (bc->n+CHUNK-1)/CHUNK; }
+static bool same_places(const Chunk *a,const Place *p) { return !memcmp(a->p,p,sizeof(a->p)); }
+static Chunk *chunk_of(Borrow *bc,const Place *p) { Chunk *c=arena_alloc(bc->l->a,sizeof(*c)); memcpy(c->p,p,sizeof(c->p)); return c; }
+/* Conservative join: what `a` says is true of `q`, too, from here on. */
+static bool join(Borrow *bc,int i,Place *a,const Place *q) {
+    bool changed=false;
+    if (a->status==q->status && a->out==q->out && a->loans==q->loans) return false;
+    if (a->status!=q->status) {
+        /* If either path moved/uninit, mark non-INIT for non-linear; for linear keep INIT if either path might still need consumption. */
+        Status ns;
+        if (bc->l->f->locals[i].is_linear)  /* never set, or moved away: nothing is owed either way */
+            ns=a->status==INIT || q->status==INIT || a->status==MIXED || q->status==MIXED?MIXED:MOVED;
+        else
+            ns=(a->status==MOVED || q->status==MOVED)?MOVED:(a->status==UNINIT || q->status==UNINIT)?UNINIT:INIT;
+        if (ns!=a->status) { a->status=ns; changed=true; }
+    }
+    /* A part taken on one path only is still owed on the other. */
+    if (bc->l->f->locals[i].is_linear && a->out!=q->out && a->status==INIT) { a->status=MIXED; changed=true; }
+    if (a->out!=(a->out|q->out)) { a->out|=q->out; changed=true; }
+    int merged=union_loans(bc,a->loans,q->loans);
+    if (merged!=a->loans) { a->loans=merged; changed=true; }
+    return changed;
+}
 static void enqueue(Borrow *bc,int b,Place *p) {
     if (b<0) return;
-    size_t bytes=sizeof(Place)*bc->n;
-    int seen_count=0;
+    int n=chunks(bc),seen_count=0; Chunk **now=bc->now;
+    for (int c=0;c<n;c++) now[c]=bc->from && same_places(bc->from->parts[c],p+c*CHUNK)?bc->from->parts[c]:NULL;
     for (State *s=bc->seen[b];s;s=s->next) {
-        if (!memcmp(s->places,p,bytes)) return;
+        int c=0; while (c<n && (s->parts[c]==now[c] || same_places(s->parts[c],p+c*CHUNK))) c++;
+        if (c==n) return;
         seen_count++;
     }
     /* Keep exact path-sensitivity for small branch counts, then soundly widen/join per block so large functions stay O(N). */
     if (seen_count>=4) {
         State *w=bc->seen[b];
         bool changed=false;
-        for (int i=0;i<bc->n;i++) {
-            Place *a=&w->places[i], *q=&p[i];
-            if (a->status==q->status && a->out==q->out && a->loans==q->loans) continue;
-            if (a->status!=q->status) {
-                /* Conservative join: if either path moved/uninit, mark non-INIT for non-linear; for linear keep INIT if either path might still need consumption. */
-                Status ns;
-                if (bc->l->f->locals[i].is_linear)  /* never set, or moved away: nothing is owed either way */
-                    ns=a->status==INIT || q->status==INIT || a->status==MIXED || q->status==MIXED?MIXED:MOVED;
-                else
-                    ns=(a->status==MOVED || q->status==MOVED)?MOVED:(a->status==UNINIT || q->status==UNINIT)?UNINIT:INIT;
-                if (ns!=a->status) { a->status=ns; changed=true; }
-            }
-            /* A part taken on one path only is still owed on the other. */
-            if (bc->l->f->locals[i].is_linear && a->out!=q->out && a->status==INIT) { a->status=MIXED; changed=true; }
-            if (a->out!=(a->out|q->out)) { a->out|=q->out; changed=true; }
-            int merged=union_loans(bc,a->loans,q->loans);
-            if (merged!=a->loans) { a->loans=merged; changed=true; }
+        for (int c=0;c<n;c++) {
+            if (w->parts[c]==now[c]) continue;
+            Place as[CHUNK]; bool other=false; memcpy(as,w->parts[c]->p,sizeof(as));
+            for (int i=0;i<CHUNK && c*CHUNK+i<bc->n;i++) other|=join(bc,c*CHUNK+i,&as[i],&p[c*CHUNK+i]);
+            if (!other) continue;
+            if (w->parts[c]->shared) w->parts[c]=chunk_of(bc,as); else memcpy(w->parts[c]->p,as,sizeof(as));
+            changed=true;
         }
         if (changed) wait_for(bc,w);
         return;
     }
-    State *s=arena_alloc(bc->l->a,sizeof(*s)+bytes);
-    *s=(State){.next=bc->seen[b],.block=b}; memcpy(s->places,p,bytes);
+    State *s=arena_alloc(bc->l->a,sizeof(*s)+sizeof(Chunk *)*(size_t)n),*other=bc->seen[b];
+    *s=(State){.next=other,.block=b};
+    for (int c=0;c<n;c++) {
+        Chunk *had=now[c]?now[c]:other && same_places(other->parts[c],p+c*CHUNK)?other->parts[c]:NULL;
+        if (had) had->shared=true; else had=chunk_of(bc,p+c*CHUNK);
+        s->parts[c]=had;
+    }
     bc->seen[b]=s; wait_for(bc,s);
 }
 static bool same_loan(LoanNode a,LoanNode b) {
@@ -3890,8 +3913,9 @@ static void ownership(Program *all,Checked *fn) {
     bc.words=(bc.n+63)/64;
     bc.live=arena_alloc(&tmp,sizeof(uint64_t*)*(size_t)f->block_count); bc.held=arena_alloc(&tmp,sizeof(uint64_t)*(size_t)bc.words);
     liveness(&bc);
-    Place *p=arena_alloc(&tmp,sizeof(Place)*bc.n);
-    memset(p,0,sizeof(Place)*bc.n);
+    size_t room=sizeof(Place)*CHUNK*(size_t)chunks(&bc);
+    Place *p=arena_alloc(&tmp,room); memset(p,0,room);
+    bc.now=arena_alloc(&tmp,sizeof(Chunk *)*(size_t)chunks(&bc));
     for (int i=0;i<bc.n;i++) if (f->locals[i].is_param) p[i].status=INIT;
     for (int i=0;i<bc.outside;i++) if (lent[i]>=0) {
         bool shared=*f->locals[i].type_name=='&' && strncmp(f->locals[i].type_name,"&mut ",5);
@@ -3904,7 +3928,8 @@ static void ownership(Program *all,Checked *fn) {
     if (shows(&bc)) show_locals(&bc);
     in_order(&bc); enqueue(&bc,0,p);
     for (State *s;!d->error_count && (s=next_waiting(&bc));) {
-        memcpy(p,s->places,sizeof(Place)*bc.n);
+        for (int c=0;c<chunks(&bc);c++) memcpy(p+c*CHUNK,s->parts[c]->p,sizeof(s->parts[c]->p));
+        bc.from=s;
         MirBlock *b=&f->blocks[s->block];
         check_block(&bc,b,p);
         /* Parameters are the first locals, in order. */

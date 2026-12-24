@@ -802,7 +802,7 @@ typedef struct SemaProgram {
     bool has_rust_dialect;
     /* By name, once the checker is done. `fns` as in all_fns, `types` as in all_structs and then all_enums, `methods` as in `method` below,
      * `externs` as in all_extern_fns. `variants` only says whether there is one. */
-    NameIndex fns, types, methods, externs, variants;
+    NameIndex fns, types, methods, externs, variants, impls;  /* impls: by the type they are for */
     struct Method { Item *impl, *fn; } *method;
     int library_file, traits_file;  /* the library's own sources, or below 0 */
 } SemaProgram;

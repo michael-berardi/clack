@@ -547,15 +547,16 @@ static Text mangled(CG *g,Text t) {
     }
     return save(g,&b);
 }
+enum { NAMED_SO=64 };  /* in def_of and glue_of: a name that was given, not a type */
 static Def *declare(CG *g,Text t) {
     Def *there=seen(&g->def_of,t,0); if (there) return there;
     Text name=ident(g,t);
     if (strchr(t,'<') || !g->header) {  /* the headers of C have types of their own, `struct rlimit` and more: those of a program are never named like them */
         name=fmt(g,"Clack_%s",strchr(t,'<')?mangled(g,t):name);
-        for (Def *d=g->defs;d;d=d->next) if (eq(d->name,name)) name=fmt(g,"%s_%d",name,++g->serial);
+        while (seen(&g->def_of,name,NAMED_SO)) name=fmt(g,"%s_%d",name,++g->serial);
     }
     Def *d=arena_alloc(&g->mem,sizeof *d);
-    *d=(Def){t,name,false,false,0,g->defs}; g->defs=d; see(&g->mem,&g->def_of,t,0,d);
+    *d=(Def){t,name,false,false,0,g->defs}; g->defs=d; see(&g->mem,&g->def_of,t,0,d); see(&g->mem,&g->def_of,name,NAMED_SO,d);
     sb_printf(&g->forwards,"typedef struct %s %s;\n",name,name);
     return d;
 }
@@ -623,9 +624,9 @@ static Text ctype(CG *g, Text t) {
 }
 
 static Item *method(CG *g,Text owner,Text name) {
-    for (int i=0;i<g->p->impl_count;i++) {
+    for (int i=clack_named(&g->p->impls,owner);i>=0;i=g->p->impls.next[i]) {
         Item *it=g->p->all_impls[i];
-        if (eq(it->target_type,owner)) for (int j=0;j<it->method_count;j++) {
+        for (int j=0;j<it->method_count;j++) {
             Item *m=it->methods[j];
             if (eq(last(m->name),name) || eq(m->name,fmt(g,"%s__%s",owner?owner:"",name))) return m;
         }
@@ -807,9 +808,9 @@ static Text glue(CG *g,Text t,int does) {
     bool clone=does==CLONE || does==LOOK;
     Glue *there=seen(&g->glue_of,t,does); if (there) return there->name;
     Text name=fmt(g,"cl_%s_%s",does==LOOK?"look":clone?"clone":does==OWN?"own":"drop",mangled(g,t)),ct=ctype(g,t);
-    for (Glue *p=g->glue;p;p=p->next) if (eq(p->name,name)) name=fmt(g,"%s_%d",name,++g->serial);
+    while (seen(&g->glue_of,name,NAMED_SO)) name=fmt(g,"%s_%d",name,++g->serial);
     Glue *p=arena_alloc(&g->mem,sizeof *p);
-    *p=(Glue){t,name,does,g->glue}; g->glue=p; see(&g->mem,&g->glue_of,t,does,p);
+    *p=(Glue){t,name,does,g->glue}; g->glue=p; see(&g->mem,&g->glue_of,t,does,p); see(&g->mem,&g->glue_of,name,NAMED_SO,p);
     /* Publish a prototype first: e.g. a tree can own a Vec of trees. */
     Text sig=fmt(g,"static %s %s(%s %ssrc%s)",clone?ct:"void",name,ct,clone?"":"*",does==OWN?", bool mine":"");
     sb_printf(&g->protos,"%s;\n",sig);
@@ -4049,8 +4050,8 @@ static bool goes_nowhere(const Expr *e) {
 }
 /* What was declared since these were the last ones is thrown away. */
 static void forget_since(CG *g,Def *defs,Glue *glue) {
-    for (Def *d=g->defs;d && d!=defs;d=d->next) unsee(&g->def_of,d->type,0);
-    for (Glue *p=g->glue;p && p!=glue;p=p->next) unsee(&g->glue_of,p->type,p->does);
+    for (Def *d=g->defs;d && d!=defs;d=d->next) { unsee(&g->def_of,d->type,0); unsee(&g->def_of,d->name,NAMED_SO); }
+    for (Glue *p=g->glue;p && p!=glue;p=p->next) { unsee(&g->glue_of,p->type,p->does); unsee(&g->glue_of,p->name,NAMED_SO); }
 }
 /* `tried` was a copy of g, whose buffers are thrown away: what it looked up stays known, but not what it declared. */
 static void after_trying(CG *g,CG *tried) { forget_since(tried,g->defs,g->glue); g->def_of=tried->def_of; g->glue_of=tried->glue_of; }
