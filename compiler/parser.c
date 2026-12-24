@@ -569,7 +569,7 @@ static Param parameter(Parser *p, bool closure) {
     param.name = own_name(p, name(p));
     if (param.is_self) {
         param.self_ref = ref;
-        param.self_mut = param.is_mut;
+        param.self_mut = param.is_mut && param.self_ref;  /* `mut self` is a value of its own */
     }
     if (eat(p, TOK_COLON)) param.type = parse_type(p);
     else if (!closure && !param.is_self) fail(p, "expected `:` and a parameter type");
