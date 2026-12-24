@@ -2184,6 +2184,10 @@ static Value construct(CG *g,Expr *e,Text n,Text expected) {
 static Value record(CG *g,Expr *e,Item *it,EnumVariant *v,int tag) {
     Value x=tmp(g,it->name,NULL);
     Text dest=x.code;
+    if (v && e->lends_dyn) {  /* it refers to what the other one does; both kinds of reference have the same parts in the same order */
+        Value a=eval(g,e->args[0],type(g,v->tuple_types[0]));
+        line(g,"_Static_assert(sizeof(%s) == sizeof(*%s), \"\"); memcpy(&%s, %s, sizeof(%s));",dest,a.code,dest,a.code,dest); return x;
+    }
     if (v) {
         line(g,"%s.tag = %d;",dest,tag);
         dest=fmt(g,"%s.u.%s",dest,ident(g,v->name));

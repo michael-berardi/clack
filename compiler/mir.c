@@ -2352,6 +2352,7 @@ static int lower_any(Lower *l,Expr *e) {
         if (result && (result->kind!=TY_INFER || hole(result,LIBRARY) || hole(result,NOTHING))) typed(l,dst,result);
         TokenKind kind=e->op;
         char *part=e->kind==EXPR_FIELD?name(e):NULL;
+        bool lent_dyn=e->lends_dyn;
         if (op==MIR_BORROW_MUT || op==MIR_BORROW_SHARED) {
             Expr *place=cut?cut:operand(e);
             bool through;
@@ -2381,6 +2382,7 @@ static int lower_any(Lower *l,Expr *e) {
             }
             else if (op==MIR_BORROW_SHARED && (l->f->ast_item->for_static || clack_constant(place) || clack_lasts(l->s,cut?cut->lhs:place,names_local,l))) x=-1;  /* `&0` is there as long as the program runs, as in Rust */
             else x=kept_here(l,x,place);
+            if (lent_dyn) kind=TOK_STAR;  /* as `&mut *x` */
         }
         Expr *said_as=e; if (cut) { said_as=arena_alloc(l->a,sizeof(*e)); *said_as=*e; said_as->lhs=NULL; said_as->rhs=cut; }
         MirInst *un=emit(l,op,dst,x,-1,said_as); un->bin_op=kind; un->str_val=name(e); un->part=part;

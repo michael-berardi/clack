@@ -1704,12 +1704,13 @@ static bool gives_parts(Expr *e) {
     return false;
 }
 /* An iterator, also one with a name: `take`, `chain` and `by_ref` of one over bytes are not those of `Read`. */
-static bool walks(G *g, Expr *e) {
+static bool walks_before(G *g, Expr *e, int lets) {
     if (goes_through(e) || gives_parts(e)) return true;
-    if (e && e->kind == EXPR_METHOD_CALL) return eq(name_of(e), "bytes") || eq(name_of(e), "drain") || ((eq(name_of(e), "by_ref") || eq(name_of(e), "clone")) && walks(g, callee(e)));
-    if (e && e->kind == EXPR_IDENT) for (int i = g->untold_count - 1; i >= 0; --i) if (eq(g->untold[i].let->let_pat->name, e->str_val)) return g->untold[i].let->let_init != e && walks(g, g->untold[i].let->let_init);
+    if (e && e->kind == EXPR_METHOD_CALL) return eq(name_of(e), "bytes") || eq(name_of(e), "drain") || ((eq(name_of(e), "by_ref") || eq(name_of(e), "clone")) && walks_before(g, callee(e), lets));
+    if (e && e->kind == EXPR_IDENT) for (int i = lets - 1; i >= 0; --i) if (eq(g->untold[i].let->let_pat->name, e->str_val)) return walks_before(g, g->untold[i].let->let_init, i);  /* in `let c = c.clone()` the other c is the one before */
     return false;
 }
+static bool walks(G *g, Expr *e) { return walks_before(g, e, g->untold_count); }
 /* `boxed.take(4)`: a method that takes `self`, of the impl for a `Box`, gets the Box and not what is in it. */
 static bool whole_box(const Found *f) { return f->im && f->im->trait && is(resolve(f->im->of), "Box") && f->fn->param_count && f->fn->params[0].is_self && !f->fn->params[0].self_ref && !f->fn->self_in_box; }
 static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
@@ -3692,6 +3693,7 @@ static int dyn_way(T *t) {
 static void wrap(G *g, Expr *e, const char *owner, const char *variant, Expr *in) {
     Expr *n = call_expr(g, path_expr(g, owner, variant, e->span), in, e->span); *e = *n;
 }
+static void lends_dyn(Expr *e) { e->lends_dyn = e->args[0]->lends_dyn = true; }
 static void to_dyn(G *g, Expr *e, T *from, T *to) {
     from = settled(g, from); to = settled(g, to);
     if (pointer(to)) {
@@ -3711,7 +3713,7 @@ static void to_dyn(G *g, Expr *e, T *from, T *to) {
     if (!boxed && from->kind != TY_REF) in = unary(g, TOK_AMP, to->is_mut, in);
     if (!boxed && of->kind == TY_DYN) {  /* from a `&mut dyn`, which is lent once more */
         if (way == 2 && !place(in)) { *e = *in; return; }
-        wrap(g, e, it->name, way == 2 ? "Again" : "OfMut", unary(g, TOK_AMP, way == 2, in)); return;
+        wrap(g, e, it->name, way == 2 ? "Again" : "OfMut", unary(g, TOK_AMP, way == 2, in)); lends_dyn(e); return;
     }
     if (!boxed && box_of(of) && box_of(of)->kind == TY_DYN) { wrap(g, e, it->name, "OfBox", in); return; }
     if (way == 1 && from->kind == TY_REF && from->is_mut) in = unary(g, TOK_AMP, false, unary(g, TOK_STAR, false, in));
@@ -3845,6 +3847,7 @@ static void finish(G *g, Expr *e) {
             wrap(g, e, it->name, "OfBox", of);
         } else if (t->kind == TY_REF && !t->is_mut) *e = *of;
         else wrap(g, e, it->name, t->kind != TY_REF ? "OfBox" : mut ? "Again" : "OfMut", unary(g, TOK_AMP, mut, of));
+        if (e->kind == EXPR_CALL && t->kind == TY_REF && t->is_mut && !box_of(plain(t))) lends_dyn(e);
         e->site = was;
     }
     if (e->kind == EXPR_CLOSURE && !e->closure_ret) { T *f = resolve(e->known), *r = f && f->kind == TY_FN ? settled(g, f->inner) : NULL; e->result = r && !open_part(r) && !holds_ref(r) && !(r->kind == TY_TUPLE && !r->arg_count) ? conc(g, r) : NULL; }
