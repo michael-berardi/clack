@@ -8,5 +8,7 @@ fn main() {
     { let pair = (s.trim(), 4); let (w, n) = pair; let r = match w { "z" => &w[2..], v => &v[1..] }; println!("{} {}", r, n); }
     { let (trigger, action) = s.rsplit_once(':').unwrap_or(("", "unknown")); let pair = (s.trim(), 4); let (w, _) = pair; let r = match w { "z" => "zed", v => &v[1..] }; println!("{} {} {}", r, trigger, action); }
     { let (a, _) = s.split_once(":").unwrap(); let (n, (w, _)) = (1, (s.trim(), 4)); let r = match w { v => v.trim() }; println!("{} {} {}", r, a, n); }
+    { let w = s.trim(); let r = w.chars().as_str(); println!("{}", r); }
+    { let v = vec![1, 2, 3]; let pair = (&v[..], 4); let (w, _) = pair; let r = match w { v => &v[1..] }; println!("{:?}", r); }
     s.push_str("more"); println!("{} {}", s, after(&s));
 }

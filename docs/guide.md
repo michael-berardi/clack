@@ -333,7 +333,6 @@ A program that uses none of it is no larger and builds as fast. What differs fro
 - `v.get(i)` and `v.first()` lend the element, as in Rust, once the program names something of `std::` in this list. Without that they give a copy, and a function cannot return a reference to it.
 - A part of a text (`&s[1..]`, `s.trim()`, `strip_prefix`) is a copy, and so is what `Cow::Borrowed` holds. `Cow<str>` is a `String`, so it cannot be taken apart with `match`.
 - A part of a list (`v.chunks(2)`, `v.split_at(1)`, `v.get(1..)`) is a list of its own. A function of yours cannot return `&v[1..]`.
-- `Rc<dyn Trait>` and `Arc<dyn Fn(..)>` are made as that: `let x: Rc<dyn Trait> = Rc::new(..);`. An `Rc<T>` that is there already cannot become one.
 - `s.find(x)` is an `Option` where you use it as one. Compared with a number it is a position, `-1` for nothing.
 - `HashMap` gives its entries in the order they were added, until one is removed.
 

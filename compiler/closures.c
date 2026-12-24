@@ -1804,8 +1804,10 @@ static bool expand_call(const ClosureEnv *v,Expr *e) {
     Expr *c=closure_of(x,f);
     if (c->changes && plain_ident(f) && !f->passed_on) { fail(x,e->span,"CL3008","this closure changes what it names, so it needs `let mut`",c->changes); return true; }
     if (c->closure_param_count!=e->arg_count) { fail(x,e->span,"CL3006","wrong number of arguments",plain_ident(f)?name_of(f):NULL); return true; }
+    bool ends=c->takes_own;  /* what it was given ends with it: an `Rc` is counted, a guard lets go */
+    if (c->gives_alone) for (int i=0;i<e->arg_count;i++) { TypeExpr *t=c->closure_params[i].type; ends|=t && t->kind==TY_NAMED && !eq(t->name,"String") && v->copied(v->sema,t->name)==0; }
     x->first.ahead->tail_expr=apply(x,f->kind==EXPR_CLOSURE?own_captures(x,f):f,args,e->arg_count,false);
-    if (!x->failed) become(e,x->first.ahead);
+    if (!x->failed) { become(e,x->first.ahead); if (ends) e->loose=false; }
     return true;
 }
 static bool fn_type(TypeExpr *t) { while (t && t->kind==TY_REF) t=t->inner; return t && t->kind==TY_FN && t->name; }
@@ -1873,6 +1875,8 @@ static int found_copied(X *x,const TypeExpr *t) {
     if (!t) return -1;
     if (t->kind==TY_REF) return !t->is_mut;
     bool both=t->kind==TY_TUPLE || (t->kind==TY_NAMED && (eq(t->name,"Option") || eq(t->name,"Result")));
+    static const char *const owners[]={"Vec","String","Map","Box","Rc","Arc",NULL};  /* whatever is in them */
+    if (t->kind==TY_NAMED && one_of(t->name,owners)) return 0;
     if (!both) return t->kind==TY_NAMED && t->name?x->v->copied(x->v->sema,t->name):-1;
     int all=t->arg_count?1:-1; for (int i=0;i<t->arg_count && all;i++) { int one=found_copied(x,t->args[i]); if (one<=0) all=one; }
     for (int i=0;i<t->arg_count && all;i++) if (!found_copied(x,t->args[i])) all=0;
@@ -1886,7 +1890,7 @@ Expr *clack_hold(const ClosureEnv *v,Expr *f,bool mut,Stmt ***lets,int *count) {
     X *x=start(v,f); const Subst *s=NULL; bool once=false; f=by_parts(x,f); Expr *plain=f;
     for (Free *k=captured(x,f);k;k=k->next) {
         bool can=false; const char *t=type_named(x,k->name,&can); int u=uses(x,f->rhs,k->name,true),copy_it=v->copied(v->sema,t);
-        if (copy_it<0 && *t!='&') { Used at={k->name,NULL}; within(x,f->rhs,used_as,&at); copy_it=found_copied(x,at.of); }
+        if (copy_it<0 && *t!='&') { Used at={k->name,NULL}; within(x,f->rhs,used_as,&at); copy_it=found_copied(x,at.of?at.of:v->found(v->sema,k->name)); }
         Part *part=part_of(x,k->name); const char *of=part?v->local(v->sema,part->of,NULL):NULL; bool lent=of && *of=='&';  /* a part of what is lent to the function */
         bool reads=*t=='&' && strncmp(t,"&mut ",5),writes=!strncmp(t,"&mut ",5); char *n=fresh(x,k->name); Expr *to=id(x,n),*from=var(x,k->name); from->span=f->span;
         if ((u&WRITTEN) && !mut && !(f->moves && copy_it<0) && !f->changes) f->changes=k->name;
