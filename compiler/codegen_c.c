@@ -15,13 +15,15 @@ typedef const char *Text;
  * for as long as this name is known: it is read in place, and copied only for a new owner. */
 /* `seen`: it belongs to somebody else and is looked at where it is. 2: a name that points into what is behind a `&`; what is made
  * of it is a copy, never another name for the same. */
-typedef struct { Text type, code; bool movable, given, fixed; unsigned char seen; bool param, views, passing, looked; } Value;  /* `looked`: a `&`, never a `&mut`; `views`: every text in it is a part of another (views.h); `passing`: the address of a list made for one call, which nothing may keep */
+typedef struct { Text type, code; bool movable, given, fixed; unsigned char seen; bool param, views, passing, looked, boxed; } Value;  /* `looked`: a `&`, never a `&mut`; `views`: every text in it is a part of another (views.h); `passing`: the address of a list made for one call, which nothing may keep; `boxed`: a part of what is in a Box that is held here */
 typedef struct Drop {
     Value value;
     struct Drop *next;
     Text label;  /* where a `return` goes on that has everything from here on to release */
     int depth;   /* the C block it is declared in */
     bool tmp;
+    Text kept;   /* its ClackKept, where a task that panics has to release it */
+    StrBuf *in; size_t from, to;  /* and where that is made */
 } Drop;
 struct Jump { bool left; /* some `break` leaves it */ Expr *of, *bare; struct Jump *up; Drop *mark; Text out, on, want; Value result; struct Binding *vars; int born; };
 typedef struct Glue {
@@ -87,6 +89,8 @@ typedef struct {
     bool whole; /* the postconditions still read the parameters: nothing is moved out of a variable */
     bool dead;  /* after a `return` or `break`: nothing from here to the end of this C block is reached */
     bool own_glue;  /* some type has a `drop` or a `clone` of its own */
+    bool tasks;     /* a panic may end a task and not the program */
+    int keeps;      /* how many ClackKept this function has */
     bool parts;     /* what is made right now holds nothing but parts of other texts (views.h): a copy of one is that part again */
     bool lent_tmp;  /* something may point to a temporary of this statement */
     bool unwinds;
@@ -796,7 +800,10 @@ static Text glue(CG *g,Text t,int does) {
     if (theirs) line(g,"%s out = %s(&src);",ct,symbol(g,it->on_clone,it->name));
     else if (clone) line(g,"%s out = src;",ct);
     if (does==LOOK && it && it->on_drop) line(g,"out.cl_live = false;");
-    if (does==RELEASE && it && it->on_drop) line(g,"if (src->cl_live) { src->cl_live = false; %s(src); }",symbol(g,it->on_drop,it->name));
+    if (does==RELEASE && it && it->on_drop) {
+        bool own=g->tasks && !starts(file(g,it->span),"clack/");
+        line(g,"if (src->cl_live) { src->cl_live = false; %s%s(src);%s }",own?"++clack_half_done; ":"",symbol(g,it->on_drop,it->name),own?" --clack_half_done;":"");
+    }
     Text access=clone?"src.":"src->";
     bool map=generic(t,"Map") || eq(t,"Map");
     if (theirs) {
@@ -857,11 +864,41 @@ static Value track(CG *g,Value v) {
     if (managed(g,v.type)) {
         Drop *d=arena_alloc(&g->mem,sizeof *d);
         *d=(Drop){.value=v,.next=g->drops,.depth=g->indent}; g->drops=d;
+        if (g->tasks && !string(v.type) && !eq(v.type,"Json") && !generic(v.type,"JoinHandle") && !clack_is_sync_type(v.type) && one_only(g,v.type)) {
+            d->kept=fmt(g,"cl_panic%d",++g->serial);
+            Text end=glue(g,v.type,RELEASE); d->in=g->out; d->from=g->out->len;
+            line(g,"ClackKept %s; clack_keep(cl_panic_at, &%s, &%s, (void (*)(void *))%s);",d->kept,d->kept,v.code,end); d->to=g->out->len; g->keeps++;
+        }
     }
     return v;
 }
+/* Whether nothing in this C can panic: no call but of a few functions, and none of `but`, which goes away. */
+static bool calm(const char *s,const char *end,Text but) {
+    static Text const calls[]={"sizeof","CLACK_STR","INT64_C","UINT64_C","clack_keep","clack_let_go","clack_str_clone","clack_str_part","clack_str_drop","clack_str_new",
+        "clack_sync_clone","clack_vec_new","clack_vec_with_cap","clack_vec_drop","clack_vec_grow","CLACK_UNLIKELY",NULL};
+    size_t n=strlen(but);
+    for (const char *p=s;p<end;p++) {
+        if ((size_t)(end-p)>=n && !strncmp(p,but,n) && !isdigit((unsigned char)p[n])) return false;
+        if (*p!='(') continue;
+        const char *from=p,*to=p;
+        if (from>s && from[-1]==' ') continue;  /* `if (`, `a * (b)`: calls are written without a space */
+        while (from>s && (isalnum((unsigned char)from[-1]) || from[-1]=='_')) from--;
+        if (to==from) { if (from>s && (from[-1]==')' || from[-1]==']')) return false; continue; }  /* a cast; or a call of what is in a variable */
+        bool known_=false; for (int i=0;calls[i] && !known_;i++) known_=strlen(calls[i])==(size_t)(to-from) && !strncmp(calls[i],from,(size_t)(to-from));
+        if (!known_) return false;
+    }
+    return true;
+}
+/* `last`: its scope is over, or it has a new owner. If nothing could panic since it was made, it never had to be known. */
+static void let_go(CG *g,Drop *d,bool last_) {
+    if (!d->kept) return;
+    char *made=d->in==g->out && d->to<=g->out->len?g->out->data+d->from:NULL;
+    if (last_ && !d->label && made && !strncmp(made+strspn(made," "),"ClackKept ",10) && !strncmp(made+strspn(made," ")+10,d->kept,strlen(d->kept)) && calm(g->out->data+d->to,g->out->data+g->out->len,d->kept)) { memset(g->out->data+d->from,' ',d->to-d->from-1); d->kept=NULL; g->keeps--; return; }
+    line(g,"clack_let_go(cl_panic_at, &%s);",d->kept);
+}
+static void drop_kept(CG *g,Drop *d) { let_go(g,d,false); drop(g,d->value); }
 static void cleanup(CG *g,Drop *mark) {
-    for (Drop *d=g->drops;d!=mark;d=d->next) drop(g,d->value);
+    for (Drop *d=g->drops;d!=mark;d=d->next) drop_kept(g,d);
 }
 /* A `return` does not repeat the releases of every scope it leaves. It goes to where the innermost of them releases the same things at
  * its end, and from there to the next one out, until nothing is left. */
@@ -874,7 +911,7 @@ static void leave(CG *g,Drop *mark) {
     bool through=false;
     for (Drop *d=g->drops;d!=mark;d=d->next) {
         if (d->label) { line(g,"%s: ;",d->label); through=true; }
-        if (!g->dead || through) drop(g,d->value);
+        if (!g->dead || through) { let_go(g,d,true); drop(g,d->value); }
     }
     g->drops=mark;
     if (through) line(g,g->dead?"goto %s;":fmt(g,"if (%s) goto %%s;",g->leaving),next_out(g,mark));
@@ -907,7 +944,7 @@ static Value copy_as(CG *g,Value x,int how) {
 static Value copy(CG *g,Value x) { return copy_as(g,x,LOOK); }
 /* Detach a value for a new owner. Clone lvalues before destroying the old
  * destination, including on self-assignment and assignments from a field. */
-static bool in_reach(Value x) { return !strchr(x.code,'*') && !strchr(x.code,'(') && !strchr(x.code,'['); }  /* a variable, or a part of one: not something behind a reference */
+static bool in_reach(Value x) { return x.boxed || (!strchr(x.code,'*') && !strchr(x.code,'(') && !strchr(x.code,'[')); }  /* a variable, or a part of one: not something behind a reference */
 static Value transfer(CG *g,Value x) {
     if (!managed(g,x.type) || x.fixed) return x;
     if (!x.movable && one_only(g,x.type)) {
@@ -916,7 +953,7 @@ static Value transfer(CG *g,Value x) {
     }
     Drop *top=g->drops;
     if (x.movable && top && top->tmp && !top->label && top->depth==g->indent && top->value.code==x.code) {  /* the newest temporary: it just is the new owner's */
-        g->drops=top->next; x.movable=false;
+        g->drops=top->next; x.movable=false; let_go(g,top,true);
         return x;
     }
     Value v=local(g,x.type,x.movable?x.code:duplicate(g,x.type,x.code)); v.given=x.given;
@@ -1200,7 +1237,7 @@ static Value reading(CG *g,Expr *e,Text t,bool quiet) {
     Value x=eval(g,e,t);
     if (!t || *t!='&') x=deref(g,x);
     /* What is taken is taken now: what comes after it may give the variable a new value. */
-    if (!x.movable && known(t) && *t!='&' && in_reach(x) && one_only(g,x.type)) x.movable=true;
+    if (!x.movable && (x.boxed || (known(t) && *t!='&')) && in_reach(x) && one_only(g,x.type)) x.movable=true;
     if (x.movable && !quiet && !starts(x.code,"cl_t")) { Value v=tmp(g,x.type,x.code); v.given=x.given; zero(g,x); return v; }
     return x.movable || quiet?x:copy(g,x);
 }
@@ -2188,6 +2225,7 @@ static Value own_call(CG *g,Expr *e,Text n,Text want);
 static Value drop_now(CG *g,Expr *e) {
     Value x=expr(g,e->args[0],NULL);
     if (e->args[0]->kind==EXPR_IDENT) x=given_up(g,x);
+    if (x.boxed && !x.movable) x.movable=true;
     if (x.movable) x=track(g,transfer(g,x)),x.movable=true;
     if (x.movable) { drop(g,x); zero(g,x); } else discard(g,x);
     return unit();
@@ -3180,6 +3218,29 @@ static Value macro_call(CG *g,Expr *e,Text expected) {
     return unit();
 }
 
+/* The type of a place, from the variable it starts with. */
+static Text held_type(CG *g,Expr *e) {
+    if (!e) return NULL;
+    if (e->kind==EXPR_IDENT && !e->names_item) return lookup(g->vars,path(g,e)).type;
+    if (e->kind==EXPR_INDEX) { Text t=held_type(g,e->lhs); return generic(t,"Vec")?arg(g,t,0):NULL; }
+    if (e->kind!=EXPR_FIELD) return NULL;
+    Text t=held_type(g,operand(e)); Item *it=t && *t!='&'?user_type(g,t):NULL; StructField *f=it?field(it->fields,it->field_count,e->method_name?e->method_name:last(path(g,e))):NULL;
+    return f?type(g,f->type):NULL;
+}
+/* `b.v[0].a.b` of a variable b that is a Box: it can be taken out of there, as Rust allows for a Box alone. */
+static bool in_a_box(CG *g,Expr *e) {
+    bool box=false;
+    for (;;) {
+        while (e && e->kind==EXPR_FIELD) e=operand(e);
+        if (!e || e->kind!=EXPR_INDEX) break;
+        Expr *list=e->lhs,*b=list && list->kind==EXPR_FIELD?operand(list):NULL; if (!b) return false;
+        Text t=held_type(g,b); Item *it=t?user_type(g,t):NULL;
+        if (!it || !eq(it->source_name,"Box") || !g->p || it->span.file_id==0) return false;
+        box=true; e=b;
+    }
+    if (!box || !e || e->kind!=EXPR_IDENT || e->names_item) return false;
+    Value v=lookup(g->vars,path(g,e)); return v.code && v.type && *v.type!='&' && !v.seen;
+}
 static Value field_expr(CG *g,Expr *e) {
     Value x=deref(g,expr(g,operand(e),NULL));
     Text t=x.type,n=e->method_name?e->method_name:last(path(g,e));
@@ -3205,7 +3266,9 @@ static Value field_expr(CG *g,Expr *e) {
         }
         ft=eq(cn,"ok")?"bool":eq(cn,"status")?"i64":"String";
     } else if (eq(n,"len")) ft="usize";
-    return owned_by(x,val(prefer(ft,"i64"),fmt(g,"%s.%s",x.code,cn)));
+    Value out=owned_by(x,val(prefer(ft,"i64"),fmt(g,"%s.%s",x.code,cn)));
+    if (strchr(x.code,'[') && one_only(g,out.type)) out.boxed=in_a_box(g,e);
+    return out;
 }
 /* `i`, `i + 2`, `i - 1`, `i as usize`: a variable and what is added to it. */
 static Expr *index_var(Expr *e,int64_t *plus) {
@@ -3987,7 +4050,7 @@ static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *
         Text of=d->value.type; while (result(of) || option(of)) of=arg(g,of,0);
         Item *it=user_type(g,of); bool guard=it && (starts(it->name,"MutexGuard_") || starts(it->name,"TaskGuard_") || starts(it->name,"Ref_") || starts(it->name,"RefMut_")) && it->span.file_id>=0 && starts(file(g,it->span),"clack/");
         if (named || (!asked && !guard && may_keep(g,e))) { if (named) return; continue; }
-        asked|=!guard; drop(g,d->value); zero(g,d->value);
+        asked|=!guard; if (d->kept) line(g,"%s.at = NULL;",d->kept); drop(g,d->value); zero(g,d->value);
     }
 }
 
@@ -4722,6 +4785,7 @@ static Value sorted(CG *g,Expr *e) {
     Text d=fresh(g),n=fresh(g),t=fresh(g),w=fresh(g),lo=fresh(g),m=fresh(g),hi=fresh(g),i=fresh(g),j=fresh(g),k=fresh(g),in=fresh(g);
     line(g,"%s *%s = (%s *)%s.data; size_t %s = %s.len;",ct,d,ct,l,n,l);
     line(g,"%s *%s = %s > 1 ? clack_alloc((%s / 2 + 1) * 2 * sizeof(%s)) : NULL;",ct,t,n,n,ct);
+    if (g->tasks) line(g,"++clack_half_done;");
     line(g,"for (size_t %s = 1; %s < %s; %s *= 2) for (size_t %s = 0; %s + %s < %s; %s += 2 * %s) {",w,w,n,w,lo,lo,w,n,lo,w); g->indent++;
     line(g,"size_t %s = %s + %s, %s = %s - %s > %s ? %s + %s : %s, %s = 0, %s = %s, %s = %s; bool %s = false;",m,lo,w,hi,n,m,w,m,w,n,i,j,m,k,lo,in);
     line(g,"while (%s < %s && %s < %s) {",i,w,j,hi); g->indent++;
@@ -4736,6 +4800,7 @@ static Value sorted(CG *g,Expr *e) {
     g->indent--; line(g,"}");
     line(g,"if (%s && %s < %s) memcpy(%s + %s, %s + %s, (%s - %s) * sizeof(%s));",in,i,w,d,k,t,i,w,i,ct);
     g->indent--; line(g,"}");
+    if (g->tasks) line(g,"--clack_half_done;");
     line(g,"free(%s);",t);
     return unit();
 }
@@ -5090,7 +5155,7 @@ static Value task_library(CG *g,Expr *e,const Builtin *b,Text expected) {
 static void stop_point(CG *g) {
     if (g->dead) return;
     line(g,"if (clack_stopped()) {"); g->indent++;
-    for (Drop *d=g->drops;d!=g->stop_mark;d=d->next) drop(g,d->value);
+    for (Drop *d=g->drops;d!=g->stop_mark;d=d->next) drop_kept(g,d);
     if (g->stop_label) line(g,"goto %s;",g->stop_label);
     else {
         Text ret=ret_type(g,g->fn,g->owner);  /* not that of an `async` block around this */
@@ -5208,7 +5273,7 @@ static void own_params(CG *g,Item *fn) {
 }
 static void emit_once(CG *g,Item *fn,Text owner) {
     if (g->header && (!fn->is_pub || !fn->is_extern_c || !fn->is_no_mangle)) return;
-    g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->stop_mark=NULL; g->stop_label=NULL; g->lends=g->lends_from=NULL; g->births=0; g->written=false; g->return_vars=NULL; g->return_born=0; g->in_here=false; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
+    g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->stop_mark=NULL; g->stop_label=NULL; g->keeps=0; g->lends=g->lends_from=NULL; g->births=0; g->written=false; g->return_vars=NULL; g->return_born=0; g->in_here=false; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
     if (!g->header) index_proofs(g, fn);
     g->ret=ret_type(g,fn,owner); g->result_name="cl_result"; g->out_label="cl_return"; g->leaving="cl_leaving";
     Text sig=signature(g,fn,owner);
@@ -5287,6 +5352,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     g->dead=false;
     if (g->has_return) line(g,"cl_return: ;");
     if (g->unwinds) sb_insert(g->out,top,"    bool cl_leaving = false;\n");
+    if (g->keeps) sb_insert(g->out,top,"    ClackKept **const cl_panic_at = &clack_kept;\n");
     g->vars=g->params; g->whole=true;
     if (!empty(g->ret)) {
         bind(g,"result",val(g->ret,"cl_result"));
@@ -5315,13 +5381,15 @@ static size_t calls_of(Text body,Text name,StrBuf *out,Text instead) {
     if (out) sb_push_str(out,from);
     return count;
 }
+/* A line that is only there for a panic, or empty: it says nothing of the size of a function. */
+static bool for_panics(Text at) { at+=strspn(at," "); return *at=='\n' || starts(at,"ClackKept ") || starts(at,"clack_let_go("); }
 static void unroll(CG *g,Item *fn,Text owner,size_t start) {
     enum { LEVELS=4, BODY=2400, ALL=48000 };
     if (!g->opt->release_mode || g->header || !fn->body || fn->is_extern_c || !g->out->data) return;
     Text name=symbol(g,fn,owner),sig=strstr(g->out->data+start,fmt(g,"%s(",name)),body=sig?strchr(sig,'{'):NULL;
     size_t size=0;
     for (Text at=body;at && *at;) {  /* without the lines that only say where the source is */
-        size_t n=strcspn(at,"\n"); if (*at!='#') size+=n;
+        size_t n=strcspn(at,"\n"); if (*at!='#' && !for_panics(at)) size+=n;
         at+=n; if (*at) at++;
     }
     size_t calls=body && size<=BODY?calls_of(body,name,NULL,NULL):0;
@@ -5345,7 +5413,7 @@ static void into_callers(CG *g,Item *fn,size_t start) {
     if (!g->opt->release_mode || g->header || !fn->body || fn->is_extern_c || g->calls || !g->out->data) return;
     Text sig=strstr(g->out->data+start,"CLACK_OWN "); size_t size=0;
     for (Text at=sig;at && *at;) {
-        if (*at=='#' && at[-1]=='\n') { at+=strcspn(at,"\n"); continue; }
+        if (at>sig && at[-1]=='\n' && (*at=='#' || for_panics(at))) { at+=strcspn(at,"\n"); if (*at) at++; continue; }
         if (*at=='"') { for (at++;*at && *at!='"';at++) if (*at=='\\' && at[1]) at++; }  /* a name of a file may be long */
         size++; if (*at) at++;
     }
@@ -5619,6 +5687,7 @@ static void generate(CG *g,StrBuf *out,bool header) {
         "#pragma GCC diagnostic ignored \"-Wunused-function\"\n#pragma GCC diagnostic ignored \"-Wunused-but-set-variable\"\n#pragma GCC diagnostic ignored \"-Wunused-label\"\n"
         "#pragma GCC diagnostic ignored \"-Wunused-value\"\n#endif\n#ifdef __clang__\n#pragma clang diagnostic ignored \"-Wparentheses-equality\"\n#endif\n");
     if (g->needs_rt) sb_push_str(out,"#include \"clack_rt.h\"\n");
+    if (g->needs_rt && g->tasks && !header) sb_push_str(out,"static ClackKept **const cl_panic_at __attribute__((unused)) = NULL;\n");
     if (header) sb_push_str(out,"#ifdef __cplusplus\nextern \"C\" {\n#endif\n");
     StrBuf *sections[]={&g->forwards,&g->types,&g->protos,&g->helpers,&g->body};
     for (int i=0;i<5;i++) {
@@ -5636,6 +5705,7 @@ bool clack_codegen_c(const SemaProgram *sema,const MirProgram *mir,
     CG g={.p=sema,.mir=mir,.ss=ss,.opt=opts?opts:&defaults,.diags=diags};
     for (int i=0;i<sema->struct_count;i++) g.own_glue|=sema->all_structs[i]->on_drop || sema->all_structs[i]->on_clone;
     for (int i=0;i<sema->enum_count;i++) g.own_glue|=sema->all_enums[i]->on_drop || sema->all_enums[i]->on_clone;
+    for (int i=0;mir && i<mir->func_count && !g.tasks;i++) g.tasks=starts(mir->funcs[i].name,"cl_task");
     arena_init(&g.mem);
     if (out_c) generate(&g,out_c,false);
     if (out_h && g.opt->emit_c_header) generate(&g,out_h,true);

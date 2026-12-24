@@ -1,0 +1,23 @@
+locals: true ["3", "2", "1"] 1
+moved: true ["1", "pa", "pb", "2", "3"] 1
+given: true ["in-1", "1"] 1
+given well: false ["in-1", "1"] 1
+deep: true ["d0", "d1", "d2", "d3"] 1
+Err("one")
+early1: true ["a"] 1
+Err("invalid digit found in string")
+early2: true ["b", "a"] 1
+early3: true ["c", "b", "a"] 1
+loop: true ["1", "3", "0", "2"] 1
+one
+two
+match: true ["one", "two"] 1
+option: true ["p", "o", "q"] 1
+boxed: true ["cell!", "arc", "box"] 1
+retain: true ["0", "1", "2", "3", "4"] 1
+closure: true ["held"] 1
+assigned: true ["x", "yz"] 1
+map: true ["m1", "m2", "m3"] 1
+unwrap: true ["u"] 1
+1
+true

@@ -2133,6 +2133,28 @@ static Expr *chain(Parser *p, ExprKind k, Span at) {
     e->then_branch->tail_expr = out;
     return finish(p, e);
 }
+/* `for x in &mut v[a..b] { .. }` is `{ let all = &mut v; let at = a; let n = all[at..b].len(); for i in 0..n { let x = &mut all[at + i]; .. } }`. */
+static Expr *loop_in_part(Parser *p, Expr *e, Pattern *apart) {
+    Span at = e->span; Expr *b = node(p, EXPR_BLOCK, at), *whole = e->for_iter, *part = whole->rhs, *body = node(p, EXPR_BLOCK, at);
+    char *all = temporary(p, "all"), *from = temporary(p, "from"), *count = temporary(p, "count"), *i = temporary(p, "at");
+    whole->of_range = false; whole->str_val = NULL; whole->rhs = part->callee;
+    APPEND(p, b->stmts, b->stmt_count, let(p, plain_pattern(p, all, false, at), whole, at));
+    APPEND(p, b->stmts, b->stmt_count, let(p, plain_pattern(p, from, false, at), part->args[0], at));
+    part->callee = named(p, all, at); if (part->lhs) part->lhs = part->callee;
+    part->args[0] = named(p, from, at);
+    Expr *len = node(p, EXPR_METHOD_CALL, at); len->callee = part; len->method_name = len->str_val = "len";
+    APPEND(p, b->stmts, b->stmt_count, let(p, plain_pattern(p, count, false, at), len, at));
+    Expr *range = node(p, EXPR_RANGE, at); range->op = TOK_DOTDOT; range->lhs = node(p, EXPR_INT, at); range->rhs = named(p, count, at);
+    Expr *place = node(p, EXPR_INDEX, at), *sum = node(p, EXPR_BINARY, at), *one = node(p, EXPR_UNARY, at);
+    sum->op = TOK_PLUS; sum->lhs = named(p, from, at); sum->rhs = named(p, i, at);
+    place->lhs = named(p, all, at); place->rhs = sum;
+    one->op = TOK_AMP; one->is_mut_ref = true; one->rhs = place;
+    APPEND(p, body->stmts, body->stmt_count, let(p, apart ? apart : plain_pattern(p, e->for_var, false, at), one, at));
+    body->tail_expr = e->then_branch;
+    e->for_var = i; e->for_iter = range; e->then_branch = finish(p, body);
+    b->tail_expr = e;
+    return finish(p, b);
+}
 static Expr *control(Parser *p) {
     enter(p);
     const Token *t = take(p);
@@ -2176,6 +2198,7 @@ static Expr *control(Parser *p) {
         e->else_branch = kind(p) == TOK_IF ? control(p) : block(p);
     --p->depth;
     finish(p, e);
+    if (k == EXPR_FOR && e->for_iter->kind == EXPR_UNARY && e->for_iter->of_range) return loop_in_part(p, e, apart);
     return apart ? loop_apart(p, e, apart) : e;
 }
 
@@ -2251,7 +2274,7 @@ static Expr *with_parts(Parser *p, Expr *call) {
     if (own && !is_place(on->callee)) { diag_add(p->diags, DIAG_ERROR, "CL3008", at, part_is_new, NULL); return call; }
     for (int i = own ? -1 : 0; i < call->arg_count && n < 8; ++i) {
         Expr *arg = i < 0 ? on : call->args[i], *part = i < 0 ? on : arg->rhs;
-        if (i >= 0 && !(arg->kind == EXPR_UNARY && arg->of_range)) continue;
+        if (i >= 0 && !(arg->kind == EXPR_UNARY && arg->of_range && !arg->str_val && is_place(part->callee))) continue;
         if (!b) b = node(p, EXPR_BLOCK, at);
         char from[40], held[40]; snprintf(from, sizeof(from), "at%d__", ++p->lifted); snprintf(held, sizeof(held), "part%d__", p->lifted);
         char *f = arena_strdup(p->arena, from), *h = arena_strdup(p->arena, held);
@@ -2338,7 +2361,7 @@ static Expr *prefix(Parser *p, bool allow_struct) {
         e->rhs = expr_bp(p, BP_PREFIX, allow_struct);
         if (e->is_mut_ref && is_part(e->rhs)) {
             finish(p, e);
-            if (e->rhs->of_range && is_place(e->rhs->callee)) { e->of_range = true; APPEND(p, p->parts, p->part_count, e); }
+            if (e->rhs->of_range) { e->of_range = true; APPEND(p, p->parts, p->part_count, e); }
             else diag_add(p->diags, DIAG_ERROR, "CL3008", e->span, part_is_new, NULL);
         }
         break;
@@ -2473,6 +2496,12 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
             if (left->kind == EXPR_RANGE && e->arg_count == 1 && !strcmp(e->method_name, "contains")) return finish(p, in_range(p, left, e->args[0]));
             finish(p, e);
             { Expr *with = with_parts(p, e); if (with != e) return finish(p, with); }
+            if (left->of_range && !strcmp(e->method_name, "iter_mut") && !e->arg_count) {  /* what `for` goes through, as `&mut x[a..b]` */
+                Expr *all = node(p, EXPR_UNARY, e->span);
+                all->op = TOK_AMP; all->is_mut_ref = true; all->rhs = left; all->of_range = true; all->str_val = "iter_mut";
+                APPEND(p, p->parts, p->part_count, all);
+                return finish(p, all);
+            }
             if (is_part(left) && clack_mutates_receiver(e->method_name)) diag_add(p->diags, DIAG_ERROR, "CL3008", finish(p, e)->span, part_is_new, NULL);
             if (left && left->kind == EXPR_RANGE && left->lhs && left->rhs && !e->arg_count && e->method_name && !strcmp(e->method_name, "rev")) {
                 left->reversed = !left->reversed;
@@ -2533,6 +2562,14 @@ static bool visibility(Parser *p) {
     }
     return true;
 }
+/* Whether a type parameter is in there. */
+static bool open_type(Parser *p, const TypeExpr *t) {
+    if (!t) return false;
+    if (t->kind == TY_PARAM || t->kind == TY_IMPL || t->kind == TY_ASSOC || t->kind == TY_INFER || open_type(p, t->inner)) return true;
+    for (TypeParam *of = t->kind == TY_NAMED && t->name ? p->params : NULL; of; of = of->up) if (!strcmp(of->name, t->name)) return true;
+    for (int i = 0; i < t->arg_count; ++i) if (open_type(p, t->args[i])) return true;
+    return false;
+}
 /* Whether all that a value of this type refers to is there as long as the program runs, because a `T: 'static` says so: 1; 0: it says nothing
  * of it; -1: something in there is only lent. */
 static int says_static(Parser *p, const TypeExpr *t) {
@@ -2579,7 +2616,7 @@ static void function(Parser *p, Item *it) {
     expect(p, TOK_RPAREN);
     if (eat(p, TOK_ARROW)) it->ret_type = parse_type(p);
     where_clause(p, it);
-    for (int i = 0; i < it->param_count; ++i) if (it->params[i].type) it->params[i].lasts = says_static(p, it->params[i].type) > 0;
+    for (int i = 0; i < it->param_count; ++i) if (it->params[i].type) { it->params[i].lasts = says_static(p, it->params[i].type) > 0; it->params[i].said = !open_type(p, it->params[i].type); }
     while (kind(p) == TOK_REQUIRES || kind(p) == TOK_ENSURES) {
         bool pre = take(p)->kind == TOK_REQUIRES;
         Expr *clause = braced_expr(p);

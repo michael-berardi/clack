@@ -1462,7 +1462,7 @@ static bool gathered(G *g, Expr *e, const char *into, T *item, T *want, T **made
     T *to = e->targ_count ? inst(g, e->targs[0], NULL) : want, *t = to ? resolve(to) : NULL;
     if (t && (is(t, "Result") || is(t, "Option")) && t->arg_count) t = resolve(t->args[0]);
     if (!t || t->kind != TY_NAMED || !type_item(g, t) || box_of(t)) return false;  /* also `sum` of what is no number, as a Duration */
-    Expr *list = moved(g, e); struct Site *s = list->site; list->site = NULL;
+    Expr *list = moved(g, e); struct Site *s = list->site; list->site = NULL; list->known = NULL;
     list->targs = NULL; list->targ_count = 0; T *one = vec(g, texts_lent(g, item)); ADD(list->targs, list->targ_count, one); ADD(g->late, g->late_count, &list->targs[0]);
     if (into) list->method_name = list->str_val = "collect";
     *e = *call_expr(g, name_expr(g, into ? into : "collected__", list->span), list, list->span); e->site = s;
@@ -1908,7 +1908,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         Found r; T *whole = resolve(on);
         if (!opened && whole->kind == TY_REF && f.trait && f.im && f.im->of->kind != TY_REF && f.fn->param_count && f.fn->params[0].is_self && !f.fn->params[0].self_ref &&
             find_method(g, whole, n, named(g, f.trait->name, 0, NULL, NULL), &r) && r.im && r.im->of && r.im->of->kind == TY_REF) f = r;
-        if (f.fn->param_count && f.fn->params[0].is_self && !f.fn->params[0].self_ref && !in_box(f.fn) && !(f.im && f.im->library) && callee(e)->kind == EXPR_INDEX) out_of_box(g, callee(e));
+        if (f.fn->param_count && f.fn->params[0].is_self && !f.fn->params[0].self_ref && !in_box(f.fn) && (!(f.im && f.im->library) || ((is(base, "Option") || is(base, "Result")) && strncmp(n, "as_", 3) && strncmp(n, "is_", 3))) && callee(e)->kind == EXPR_INDEX) out_of_box(g, callee(e));
         return use_found(g, e, &f, f.fn->param_count && f.fn->params[0].is_self ? 1 : 0, want, DO_METHOD);
     }
     T *whole = resolve(on);
@@ -2569,6 +2569,8 @@ static void let_later(G *g, Expr *in, int at) {
     T *kept = open(g, NULL); kept->of_trait = named(g, "Future", 0, NULL, NULL);
     if (some) later_(g, e, kept);
 }
+/* Whether one of the names since `before` has a value of its own that cannot be copied. */
+static bool binds_own(G *g, Env *before) { for (Env *v = g->env; v && v != before; v = v->up) { T *t = resolve(v->type); if (t && t->kind != TY_REF && !is_open(t) && !copies(g, t)) return true; } return false; }
 static T *block(G *g, Expr *e, T *want) {
     Env *save = g->env; T *t = NULL; bool never = false;
     for (int i = 0; i < e->stmt_count; ++i) {
@@ -2584,7 +2586,8 @@ static T *block(G *g, Expr *e, T *want) {
             if (!to && s->let_init && s->let_pat && s->let_pat->kind == PAT_IDENT) { struct Untold u = {s, v}; ADD(g->untold, g->untold_count, u); }
             if (s->let_init && s->let_init->kind == EXPR_STR && !s->let_mut && !to) { T *l = NEW(T); *l = *resolve(v); l->lasts = true; v = l; }
             if (!v) { v = s->let_type = open(g, NULL); ADD(g->late, g->late_count, &s->let_type); }
-            pattern(g, s->let_pat, to ? to : v);
+            Env *bare = g->env; pattern(g, s->let_pat, to ? to : v);
+            if (s->let_init && s->let_init->starred && s->let_pat && s->let_pat->kind != PAT_IDENT && binds_own(g, bare)) out_of_box(g, s->let_init);
         } else if (s->expr) {
             infer(g, s->expr, NULL);
             never |= s->expr->kind == EXPR_RETURN || s->expr->kind == EXPR_BREAK || s->expr->kind == EXPR_CONTINUE;
@@ -2662,7 +2665,7 @@ static T *closure(G *g, Expr *e, T *want) {
         else {
             k = NEW(Kept); k->it = NEW(Item); *k = (Kept){.e = e, .it = k->it, .sig = f, .env = g->env, .in = g->fn, .value = !held, .next = g->all_kept}; g->all_kept = k;
             k->pointer = to_c;
-            Item *it = k->it; it->kind = ITEM_STRUCT; it->span = e->span; it->is_pub = true;
+            Item *it = k->it; it->kind = ITEM_STRUCT; it->found_out = it->captures = true; it->span = e->span; it->is_pub = true;
             it->name = unique(g, "type", fmt(g, "closure%d__", ++g->serial)); it->source_name = "a closure"; show_as(g, it->name, it->source_name);
             if (g->fn) { it->module = g->fn->module; it->package = g->fn->package; it->check_only = g->fn->check_only; }
             *slot(g, &g->types, it->name, true) = it; *slot(g, &g->kept, it->name, true) = k;
@@ -2903,10 +2906,10 @@ static T *infer_any(G *g, Expr *e, T *want) {
     case EXPR_MATCH: {
         Expr *over = e->cond ? e->cond : e->lhs;
         a = infer(g, over, NULL); a = through_boxes(g, e->cond ? &e->cond : &e->lhs, a); T *all = want;
-        T **gave = arena_alloc(g->a, sizeof(T *) * (size_t)(e->arm_count + 1)); Expr **bodies = arena_alloc(g->a, sizeof(Expr *) * (size_t)(e->arm_count + 1));
+        bool own_ = false; T **gave = arena_alloc(g->a, sizeof(T *) * (size_t)(e->arm_count + 1)); Expr **bodies = arena_alloc(g->a, sizeof(Expr *) * (size_t)(e->arm_count + 1));
         for (int i = 0; i < e->arm_count; ++i) {
             Env *save = g->env; MatchArm *arm = &e->arms[i];
-            pattern(g, arm->pat, a);
+            pattern(g, arm->pat, a); own_ |= binds_own(g, save);
             if (arm->guard) infer(g, arm->guard, named(g, "bool", 0, NULL, NULL));
             b = infer(g, arm->body, !want && (lent_number(all) || lent_text(all)) ? NULL : all);
             if (all && want) coerce(g, arm->body, b, want); else if (all && !ends(arm->body)) { if (lent_text(all) && lent_text(b)) { if (!same(g, all, b)) all = ref(g, named(g, "str", 0, NULL, NULL), false); } else meet(g, b, all); }
@@ -2914,6 +2917,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
             gave[i] = b; bodies[i] = arm->body;
             g->env = save; solve(g);
         }
+        over = e->cond ? e->cond : e->lhs; if (own_ && over->starred) out_of_box(g, over);  /* `match *b { P { a, .. } => .. }` */
         if (!want && all) all = level(g, bodies, gave, e->arm_count, all);
         return all ? all : open(g, NULL);
     }
@@ -3146,7 +3150,7 @@ static Item *type_copy(G *g, T *t) {
     if (n) return n;
     n = NEW(Item); *n = *it; *slot(g, &g->made, key, true) = n;
     n->name = unique(g, "type", flat(g, t)); show_as(g, n->name, shown(g, t));
-    n->generics = NULL; n->generic_count = n->bound_count = 0;
+    n->generics = NULL; n->generic_count = n->bound_count = 0; n->found_out = true;
     n->check_only = only_checked(g, t); n->target_ref = t;
     if (depth(t) > 40) { error(g, it->span, "CL3010", "a type that holds itself with ever larger types in it", shown(g, it->generic_count ? named(g, it->name, 0, NULL, NULL) : t)); return n; }
     Sub *s = type_sub(g, it, t);
@@ -3169,7 +3173,7 @@ static Item *dyn_item(G *g, Dyn *d, int way) {
     static const char *const how[] = {"box_", "ref_", "refmut_", "one_"};
     static const char *const as[] = {"Box<%s>", "&%s", "&mut %s", "%s"};
     Item *it = d->item[way] = NEW(Item);
-    it->kind = ITEM_ENUM; it->is_pub = true; it->span = d->type->span; it->is_copy = way & 1;
+    it->kind = ITEM_ENUM; it->is_pub = it->found_out = true; it->span = d->type->span; it->is_copy = way & 1;
     it->name = unique(g, "type", fmt(g, "%s%s", how[way], flat(g, d->type)));
     it->source_name = fmt(g, as[way], shown(g, d->type)); show_as(g, it->name, it->source_name);
     *slot(g, &g->types, it->name, true) = it;
@@ -3899,7 +3903,8 @@ static void function(G *g, Item *fn, T *self) {
     finish(g, fn->body);
     for (int i = 0; i < g->late_count; ++i) *g->late[i] = conc(g, *g->late[i]);
     /* What holds references says so: later stages would take a list of what they refer to. So does what is empty at first: they would guess from what goes in. */
-    for (int i = 0; i < g->untold_count; ++i) { T *of = settled(g, g->untold[i].type); if (of && of->kind == TY_NAMED && of->arg_count && !type_item(g, of) && (holds_ref(of) || starts_empty(g->untold[i].let->let_init)) && !holds_mut(of) && !open_part(of)) g->untold[i].let->let_type = conc(g, of); }
+    /* An iterator with a name is none of these: closures.c makes the list of what is still to come. */
+    for (int i = 0; i < g->untold_count; ++i) { Expr *init = g->untold[i].let->let_init; if (init && (init->each || (init->kind == EXPR_METHOD_CALL && (goes_through(init) || gives_parts(init))))) continue; T *of = settled(g, g->untold[i].type); if (of && of->kind == TY_NAMED && of->arg_count && !type_item(g, of) && (holds_ref(of) || starts_empty(g->untold[i].let->let_init)) && !holds_mut(of) && !open_part(of)) { g->untold[i].let->let_type = conc(g, of); g->untold[i].let->type_found = true; } }
     for (int i = 0; i < g->pattern_count; ++i) { T *of = settled(g, g->patterns[i].of); if (open_part(of)) continue; Pattern *p = g->patterns[i].p; Item *it = type_item(g, of); char *was = p->name; p->name = conc(g, of)->name; if (it && it->kind == ITEM_STRUCT && (!p->variant || !was || eq(p->variant, was))) p->variant = p->name; }
 }
 /* ---- `dyn` ---- */
