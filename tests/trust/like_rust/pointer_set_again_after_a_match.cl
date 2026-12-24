@@ -1,0 +1,1 @@
+fn main() { let mut o = Some(vec![1, 2]); let mut k = Some(vec![3]); let mut p = &o; let s = match &p { Some(s) => &s[0], None => &0 }; p = &k; println!("{} {:?}", s, p); k = None; o = None; println!("{:?} {:?}", k, o); }

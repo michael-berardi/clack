@@ -4079,6 +4079,15 @@ static bool lasts_on(CG *g,Expr *init,Value rhs,Drop *before) {
     }
     return false;
 }
+/* What a function gives is never the address of a variable of its own. The borrow checker refuses the programs that ask for it; this
+ * is for a copy that was made here of what the program only refers to. */
+static void stays_here(CG *g,Value x,Expr *e) {
+    if (!x.code || !x.type || *x.type!='&' || strncmp(x.code,"&(",2)) return;
+    size_t n=strlen(x.code); if (strncmp(x.code+2,"cl_t",4) && strncmp(x.code+2,"v_",2)) return;
+    for (size_t i=2;i+1<n;i++) if (!isalnum((unsigned char)x.code[i]) && x.code[i]!='_' && x.code[i]!='.') return;  /* or of a part of one */
+    if (g->lasting && eq(x.code,fmt(g,"&(%s)",g->lasting))) return;  /* `&41` */
+    error(g,e->span,fmt(g,"this reference, `%s`, is to a copy that ends here; give the name it comes from its type first",x.type));
+}
 static Value block(CG *g,Expr *e,Text expected) {
     if (!e) return unit();
     if (e->here) return here_block(g,e,expected);
@@ -4162,6 +4171,7 @@ static Value block(CG *g,Expr *e,Text expected) {
          * its backing storage. Only the tail escapes this lexical block. */
         if (empty(expected)) { discard(g,tail); tail=unit(); }
         if (!empty(tail.type)) {
+            if (e==g->fn->body && !g->probing && !g->in_here && !g->dead) stays_here(g,tail,end?end:e);
             bool given=tail.given;
             tail=managed(g,tail.type)?transfer(g,tail):local(g,tail.type,tail.code);
             tail.movable=managed(g,tail.type); tail.given=given;
@@ -4908,15 +4918,6 @@ static Value loop(CG *g,Expr *e,Text want) {
     out.movable=managed(g,out.type); out=track(g,out);
     if (out.movable) g->drops->tmp=true;
     return out;
-}
-/* What a function gives is never the address of a variable of its own. The borrow checker refuses the programs that ask for it; this
- * is for a copy that was made here of what the program only refers to. */
-static void stays_here(CG *g,Value x,Expr *e) {
-    if (!x.code || !x.type || *x.type!='&' || strncmp(x.code,"&(",2)) return;
-    size_t n=strlen(x.code); if (strncmp(x.code+2,"cl_t",4) && strncmp(x.code+2,"v_",2)) return;
-    for (size_t i=2;i+1<n;i++) if (!isalnum((unsigned char)x.code[i]) && x.code[i]!='_') return;
-    if (g->lasting && eq(x.code,fmt(g,"&(%s)",g->lasting))) return;  /* `&41` */
-    error(g,e->span,fmt(g,"this reference, `%s`, is to a copy that ends here; give the name it comes from its type first",x.type));
 }
 static void do_return(CG *g,Value x) {
     if (g->probing) g->probed=both(g,g->probed,x.type);

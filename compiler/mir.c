@@ -1295,7 +1295,7 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
         for (int i=0;i<p->sub_count;i++) {
             int field=local(l,NULL,"_",p->subpats[i]->span,false,false);
             MirInst *project=emit(l,MIR_NOP,field,value,-1,e);
-            project->str_val="project"; project->int_val=i;
+            project->str_val="project"; project->int_val=i; project->within=true;
             if (p->kind==PAT_ENUM && p->sub_count==1 && !p->field_names) {
                 const char *v=p->variant?p->variant:p->name,*n=v; for (const char *c=v;c && *c;c++) if (*c==':') n=c+1;
                 TypeExpr *of=behind_refs(full_type(l,value)); if (of && of->kind==TY_NAMED && eq(of->name,"Result") && (eq(n,"Ok") || eq(n,"Err"))) project->variant=n;
@@ -3714,6 +3714,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         } else if (z>=0 && x>=0 && in->op==MIR_NOP && (eq(in->str_val,"project") || eq(in->str_val,"next"))) {
             /* A pattern or a loop may bind references into x itself, or copies of what is in there. */
             int was=p[x].loans; if (in->variant) p[x].loans=of_variant(bc,was,in->variant);
+            if (in->within) for (const TypeExpr *t=full_type(bc->l,x);t && t->kind==TY_REF && !t->is_mut && t->inner && t->inner->kind==TY_REF && !t->inner->is_mut;t=t->inner) p[x].loans=read_out(bc,p[x].loans);  /* `match &o` of an o that is a `&` itself: the names are in what that refers to */
             value.loans=is_ref(bc->l,x)?inexact(bc,in->bin_op==TOK_AMP?read_out(bc,p[x].loans):p[x].loans):in_field(bc,p[x].loans,part,false);
             if (!in->part && eq(in->str_val,"project") && lent_text(f->locals[x].full)) value.loans=p[x].loans;  /* a name for all of a `&str` is that view again */
             if (f->locals[z].for_good) value.loans=0;

@@ -34,6 +34,13 @@ SOURCES = {
  'thing':    ('Vec<P>', 'vec![P { s: format!("t{}", 1), v: vec![1] }, P { s: format!("u{}", 2), v: vec![2] }]', '&o[1]', 'P', 'o.clear()'),
  'found':    ('Vec<P>', 'vec![P { s: format!("t{}", 1), v: vec![1] }, P { s: format!("u{}", 2), v: vec![2] }]', 'o.iter().find(|x| x.v[0] == 2).unwrap()', 'P', 'o.remove(0)'),
  'inner':    ('P', 'P { s: format!("t{}", 1), v: vec![2, 3] }', 'o.v.as_slice()', '[i64]', 'o.grow()'),
+ 'rows':     ('Vec<Vec<i64>>', 'vec![vec![1], vec![2, 3]]', '&o[1]', 'Vec<i64>', 'o.clear()'),
+ 'rows_opt': ('Option<Vec<Vec<i64>>>', 'Some(vec![vec![1], vec![2, 3]])', '&o.as_ref().unwrap()[1]', 'Vec<i64>', 'o = None'),
+ 'rows_max': ('Vec<Vec<i64>>', 'vec![vec![1], vec![2, 3]]', 'o.iter().max_by_key(|x| x.len()).unwrap()', 'Vec<i64>', 'o.remove(0)'),
+ 'rows_map': ('HashMap<String, Vec<i64>>', 'HashMap::from([("k".to_string(), vec![2, 3])])', '&o["k"]', 'Vec<i64>', 'o.clear()'),
+ 'array':    ('Vec<[i64; 2]>', 'vec![[1, 1], [2, 3]]', '&o[1]', '[i64; 2]', 'o.clear()'),
+ 'pairs':    ('Vec<(String, i64)>', 'vec![(format!("t{}", 1), 1), (format!("u{}", 2), 2)]', '&o[1]', '(String, i64)', 'o.clear()'),
+ 'options':  ('Vec<Option<String>>', 'vec![None, Some(format!("u{}", 2))]', '&o[1]', 'Option<String>', 'o.clear()'),
  'counted':  ('Rc<String>', 'Rc::new(format!("abcdefghijklmnopqrstuvwxyz{}", 1))', '&*o', 'String', 'o = Rc::new(String::new())'),
 }
 # how the reference E goes on; D is one that lasts, c a bool that is true
@@ -65,16 +72,23 @@ ENDS = {
  'in_struct': 'let s; { let o: O = NEW; s = S { r: WAY }; } show(s.r);',
  'captured':  'let mut o: O = NEW; let r = WAY; let f = || show(r); CHANGE; f();',
  'moved':     'let o: O = NEW; let r = WAY; let p = o; show(r); show_o(&p);',
+ 'back':      'let o: O = NEW; show(back(&o, D, c));',
+ 'back_set':  'let o: O = NEW; show(back_set(&o, D, c));',
+ 'back_first': 'let o: O = NEW; let r = back_first(&o, D, c); show(r); show_o(&o);',
+ 'back_gone': 'let r; { let o: O = NEW; r = back_set(&o, D, c); } show(r);',
+ 'back_changed': 'let mut o: O = NEW; let r = back_first(&o, D, c); CHANGE; show(r);',
  'fine':      'let mut o: O = NEW; { let r = WAY; show(r); } CHANGE; show_o(&o);',
  'fine_two':  'let o: O = NEW; let r = WAY; let q = WAY; show(r); show(q); show_o(&o);',
 }
 PRINTS = {'whole': 'ab cdefghijklmnopqrstuvwxyz1', 'text': 'ab cdefghijklmnopqrstuvwxyz1', 'trim': 'ab cdefghijklmnopqrstuvwxyz1', 'part': 'b cdefghijklmnopqrstuvwxyz1', 'split': 'ab', 'get': 'bcdefghijklmnopqrstuvwxyza2', 'max': 'bcdefghijklmnopqrstuvwxyza2'}
-LASTS = {'P': '&p', 'String': '&d', 'str': 'd.as_str()', 'i64': '&k', '[i64]': '&w[..]'}
+LASTS = {'P': '&p', 'Vec<i64>': '&w', '[i64; 2]': '&a2', '(String, i64)': '&t2', 'Option<String>': '&o2', 'String': '&d', 'str': 'd.as_str()', 'i64': '&k', '[i64]': '&w[..]'}
 def program(source, way, end):
     owner, new, e, t, change = SOURCES[source]; d = LASTS[t]
-    way = WAYS[way].replace('E', '\0').replace('D', d).replace('\0', e)
-    body = ENDS[end]
-    for a, b in (('NEW', new), ('WAY', way), ('CHANGE', change), (': O =', f': {owner} ='), ('&T>', f'&{t}>'), ('&T =', f'&{t} ='), ('= D;', f'= {d};'), ('r: D }', f'r: {d} }}'), ('![D]', f'![{d}]')): body = body.replace(a, b)
+    plain = WAYS[way].replace('E', '\0'); way = plain.replace('D', d).replace('\0', e); inside = plain.replace('D', 'z').replace('\0', e)
+    body = ENDS[end]; head = f"<'a>(o: &'a {owner}, z: &'a {t}, c: bool) -> &'a {t}"
+    back = {'back': f'fn back{head} {{ {inside} }}', 'back_set': f'fn back_set{head} {{ let mut r = z; if c {{ r = {inside}; }} r }}', 'back_first': f'fn back_first{head} {{ let mut r = {inside}; if !c {{ r = z; }} r }}'}
+    back = '\n'.join(f for n, f in back.items() if n + '(' in body)
+    for a, b in (('NEW', new), ('WAY', way), ('CHANGE', change), (': O =', f': {owner} ='), ('&T>', f'&{t}>'), ('&T =', f'&{t} ='), ('= D;', f'= {d};'), ('o, D,', f'o, {d},'), ('r: D }', f'r: {d} }}'), ('![D]', f'![{d}]')): body = body.replace(a, b)
     return f'''use std::collections::HashMap; use std::rc::Rc;
 #[derive(Debug)] struct P {{ s: String, v: Vec<i64> }}
 impl P {{ fn name(&self) -> &str {{ &self.s }} fn grow(&mut self) {{ self.s.push('x'); self.v.push(1); }} }}
@@ -86,7 +100,8 @@ fn id2<'a, 'b>(x: &'b &'a {t}) -> &'b &'a {t} {{ x }}
 fn one_of<'a>(c: bool, a: &'a {t}, b: &'a {t}) -> &'a {t} {{ if c {{ a }} else {{ b }} }}
 fn show(x: &{t}) {{ println!("{{:?}}", x); }}
 fn show_o(_: &{owner}) {{ println!("owner"); }}
-fn main() {{ let c = std::env::args().count() > 0; let d = "lasts and lasts and lasts".to_string(); let k: i64 = 9; let w: Vec<i64> = vec![7, 8]; let p = P {{ s: d.clone(), v: vec![] }}; if p.v.len() + d.len() + k as usize + w.len() == 0 || !c {{ return; }}
+{back}
+fn main() {{ let c = std::env::args().count() > 0; let d = "lasts and lasts and lasts".to_string(); let k: i64 = 9; let w: Vec<i64> = vec![7, 8]; let a2: [i64; 2] = [7, 8]; let t2 = (d.clone(), 9i64); let o2 = Some(d.clone()); let p = P {{ s: d.clone(), v: vec![] }}; if p.v.len() + d.len() + k as usize + w.len() + a2.len() + t2.0.len() + o2.iter().count() == 0 || !c {{ return; }}
     {body}
 }}
 '''
@@ -94,7 +109,7 @@ work = pathlib.Path(option('--keep', None) or tempfile.mkdtemp(prefix='clack-len
 cc = work / 'cc'; cc.write_text(f'#!/bin/sh\nexec {os.environ.get("CC", "cc")} -fsanitize=address -fno-omit-frame-pointer "$@"\n'); cc.chmod(0o755)
 env = dict(os.environ, CLACK_CACHE_DIR=str(work / 'cache'), CC=str(cc), ASAN_OPTIONS='detect_stack_use_after_return=1:max_free_fill_size=4096:free_fill_byte=85:detect_leaks=0')
 THING = 'P { s: "u2", v: [2] }'
-MAY = {'P { s: "lasts and lasts and lasts", v: [] }', '"lasts and lasts and lasts"', 'owner', '9', '[7, 8]'}
+MAY = {'P { s: "lasts and lasts and lasts", v: [] }', '"lasts and lasts and lasts"', 'owner', '9', '[7, 8]', '("lasts and lasts and lasts", 9)', 'Some("lasts and lasts and lasts")'}
 def out(cmd, **k):
     try: p = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=120, **k); return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired: return 'timeout', '', ''
@@ -108,7 +123,7 @@ def one(case):
     elif mc: verdict = ('ok', '') if rc else ('refused', merr.split('\n')[0])
     else:
         b = out([str(work / f'{n}.c')], env=env); gone = [l for l in b[2].split('\n') if 'ERROR: AddressSanitizer' in l]
-        value = {'number': '2', 'slice': '[2, 3]', 'inner': '[2, 3]', 'thing': THING, 'found': THING}.get(case[0]) or '"' + PRINTS.get(case[0], 'abcdefghijklmnopqrstuvwxyz1') + '"'
+        value = {'number': '2', 'slice': '[2, 3]', 'inner': '[2, 3]', 'thing': THING, **dict.fromkeys(('rows', 'rows_opt', 'rows_max', 'rows_map', 'array'), '[2, 3]'), 'pairs': '("u2", 2)', 'options': 'Some("u2")', 'found': THING}.get(case[0]) or '"' + PRINTS.get(case[0], 'abcdefghijklmnopqrstuvwxyz1') + '"'
         if gone: verdict = 'GONE', gone[0].split('Sanitizer: ')[1].split(' ')[0]
         elif rc: verdict = ('copied', ' '.join(codes)) if b[0] == 0 and all(l in MAY or l == value for l in b[1].split('\n')[:-1]) else ('GONE', f'{b[0]} {b[1]!r}')
         else: a = out([str(work / f'{n}.r')]); verdict = ('ok', '') if a[:2] == b[:2] else ('WRONG', f'{b[0]} {b[1]!r} for {a[1]!r}')
