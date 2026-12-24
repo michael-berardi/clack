@@ -2014,7 +2014,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->callee = name_expr(g, "text_bytes__", at); e->span = at; e->site = s; ADD(e->args, e->arg_count, of);
         return infer_any(g, e, want);
     }
-    if ((eq(n, "sort") || eq(n, "sort_unstable") || (eq(n, "contains") && e->arg_count == 1)) && element(base) && (type_item(g, resolve(element(base))) || (*n == 's' && (compound(resolve(element(base))) || (resolve(element(base))->kind == TY_REF && !text(plain(element(base))))))) && !box_of(element(base)) && !(g->fn && in_library(g, g->fn))) {  /* by the order, or the `==`, of what is in it */
+    if ((eq(n, "sort") || eq(n, "sort_unstable") || (eq(n, "contains") && e->arg_count == 1)) && element(base) && (type_item(g, resolve(element(base))) || (*n == 's' && (compound(resolve(element(base))) || (resolve(element(base))->kind == TY_REF && (!text(plain(element(base))) || resolve(resolve(element(base))->inner)->kind == TY_REF))))) && !box_of(element(base)) && !(g->fn && in_library(g, g->fn))) {  /* by the order, or the `==`, of what is in it */
         bool sort = *n == 's'; Expr *of = callee(e), *f_ = name_expr(g, sort ? "sort__" : "contains__", e->span); struct Site *s = e->site; Span at = e->span; Expr *arg = sort ? NULL : e->args[0];
         if (sort || !by_nature_eq(g, resolve(element(base)))) {
             if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, sort, of); lent->known = ref(g, base, sort); of = lent; }
