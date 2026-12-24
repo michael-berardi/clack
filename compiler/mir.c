@@ -2318,6 +2318,8 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     if (known && !known->generic_count) { if (known->ret_type && complete(known->ret_type)) typed(l,dst,known->ret_type); }
     else if (method && library) {
         TypeExpr *r=library_result(l,full_type(l,args[0]),n);
+        const TypeExpr *said=!r || (hole(r,LIBRARY) && !r->text)?found_out(e->known):NULL;
+        if (said && said->kind==TY_NAMED && eq(said->name,"String")) r=new_type(l,TY_NAMED,"String",NULL);  /* `s.to_uppercase()`: a text of its own, that parts are cut from */
         if (e->wants_place && e->lends==LENDS_PLACE && r && eq(r->name,"Option") && r->arg_count && r->args[0]->kind!=TY_REF) r=container_of(l,"Option",new_type(l,TY_REF,NULL,r->args[0]),NULL);
         typed(l,dst,r);
     }
