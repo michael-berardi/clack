@@ -126,6 +126,7 @@ static void unnamed_params(Arena *a,Item *it,TypeExpr *t) {
         snprintf(n,24,"impl%d",count+1); *t=(TypeExpr){.kind=TY_PARAM,.name=n,.span=t->span};
         ADD(a,it->generics,it->generic_count,n); ADD(a,it->generic_defaults,count,NULL);
         for (int i=0;i<many;i++) ADD(a,it->bounds,it->bound_count,((struct Bound){t,traits[i]}));
+        for (int i=0;i<many;i++) if (!clack_callable(traits[i])) for (int k=0;k<traits[i]->arg_count;k++) unnamed_params(a,it,traits[i]->args[k]);  /* `impl Iterator<Item = impl Borrow<T>>` */
         return;
     }
     unnamed_params(a,it,t->inner);
@@ -137,6 +138,7 @@ static void all_unnamed(Arena *a,ModuleAst *m,Item **items,int count) {
         if (it->kind==ITEM_IMPL || it->kind==ITEM_TRAIT) all_unnamed(a,m,it->methods,it->method_count);
         if (it->kind!=ITEM_FN) continue;
         for (int k=0;k<it->param_count;k++) unnamed_params(a,it,it->params[k].type);
+        for (int k=0,all=it->bound_count;k<all;k++) if (!clack_callable(it->bounds[k].trait)) for (int j=0;j<it->bounds[k].trait->arg_count;j++) unnamed_params(a,it,it->bounds[k].trait->args[j]);
         m->abstract|=it->generic_count>0;
     }
 }

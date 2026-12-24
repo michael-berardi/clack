@@ -463,6 +463,7 @@ impl Error {
         format!("Custom {{ kind: {:?}, error: {:?} }}", self.sort, self.text)
     }
 }
+impl From<NulError> for Error { fn from(e: NulError) -> Error { std__fixed_error(ErrorKind::InvalidInput, "data provided contains a nul byte") } }
 impl From<ErrorKind> for Error { fn from(kind: ErrorKind) -> Error { Error { how: 0, code: 0, sort: kind, text: String::new() } } }
 impl Error for Error {}
 impl Display for Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.show__()) } }
@@ -2851,6 +2852,11 @@ pub const f32__LOG2_10: f32 = 3.32192809488736234787031942948939018;
 pub const f32__LOG10_2: f32 = 0.301029995663981195213738894724493027;
 
 //@mod std::borrow
+pub trait Borrow<T> { fn borrow(&self) -> &T; }
+impl<T> Borrow<T> for T { fn borrow(&self) -> &T { self } }
+impl<T> Borrow<T> for &T { fn borrow(&self) -> &T { *self } }
+impl<T> Borrow<[T]> for Vec<T> { fn borrow(&self) -> &[T] { self } }
+impl Borrow<str> for String { fn borrow(&self) -> &str { self } }
 pub struct Cow<T> { of: T }
 pub fn borrow__cow_borrowed<T: Clone>(x: &T) -> T { x.clone() }
 pub fn borrow__cow_owned<T>(x: T) -> T { x }

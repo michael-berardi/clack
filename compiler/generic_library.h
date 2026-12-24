@@ -241,6 +241,7 @@ static const char *const clack_generic_library[] = {
     "struct Successors__<T, F> { at: Option<T>, f: F }\n",
     "fn successors__<T, F: FnMut(&T) -> Option<T>>(first: Option<T>, f: F) -> Successors__<T, F> { Successors__ { at: first, f: f } }\n",
     "impl<T, F: FnMut(&T) -> Option<T>> Iterator for Successors__<T, F> { type Item = T; fn next(&mut self) -> Option<T> { match option_take__(&mut self.at) { Some(x) => { self.at = (self.f)(&x); Some(x) } None => None } } }\n",
+    "fn pairs_copied__<K: Copy, V: Copy, I: Iterator<Item = (&K, &V)>>(it: I) -> Taken__<(K, V)> { let mut all: Vec<(K, V)> = Vec::new(); let mut it = it; loop { match it.next() { Some((k, v)) => { all.push((*k, *v)); } None => { break; } } } taken__(all) }\n",
     "fn every__<I: Iterator>(it: I) -> Vec<I::Item> { let mut all: Vec<I::Item> = Vec::new(); let mut it = it; loop { match it.next() { Some(x) => { all.push(x); } None => { break; } } } all }\n",
     "fn collected__<T, C: FromIterator<T>>(v: Vec<T>) -> C { FromIterator::from_iter(taken__(v)) }\n",
     "trait DoubleEndedIterator: Iterator { fn next_back(&mut self) -> Option<Self::Item>; }\n",
