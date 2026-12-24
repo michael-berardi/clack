@@ -1,0 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering}; use std::thread; static RUN: AtomicBool = AtomicBool::new(false);
+struct Done(&'static AtomicBool); impl Drop for Done { fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); } }
+struct W { flag: &'static AtomicBool, n: i32 } impl W { fn go(&self) { let f = self.flag; let n = self.n; thread::spawn(move || { f.store(n > 0, Ordering::SeqCst); }).join().unwrap(); } fn all(&self) { let W { flag, n } = self; let (f, n) = (*flag, *n); thread::spawn(move || println!("{} {}", f.load(Ordering::SeqCst), n)).join().unwrap(); } }
+fn aside(running: &'static AtomicBool, work: impl FnOnce() + Send + 'static) -> bool { if running.swap(true, Ordering::SeqCst) { return false; } let done = Done(running); thread::Builder::new().name("t".into()).spawn(move || { let _d = done; work(); }).map(|h| h.join().is_ok()).unwrap_or_else(|_| false) }
+fn main() { let w = W { flag: &RUN, n: 3 }; w.go(); w.all(); RUN.store(false, Ordering::SeqCst); println!("{}", aside(&RUN, || println!("work"))); println!("{}", RUN.load(Ordering::SeqCst)); }

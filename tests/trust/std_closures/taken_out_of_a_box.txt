@@ -1,0 +1,131 @@
+-- 0
+drop 1
+after
+drop 2
+-- 1
+eat 1
+drop 1
+after
+drop 2
+-- 2
+drop 1
+after
+drop 2
+-- 3
+drop 1
+after ssssssssssssssssssss
+drop 2
+-- 4
+eat 1
+drop 1
+eat 2
+drop 2
+after
+-- 5
+drop 2
+eat 1
+drop 1
+after
+-- 6
+2 ssssssssssssssssssss 1
+drop 1
+drop 2
+-- 7
+drop 1
+after
+drop 2
+drop 3
+drop 4
+drop 5
+-- 8
+eat 1
+drop 1
+after
+drop 2
+drop 3
+drop 4
+drop 5
+-- 9
+drop 2
+after
+drop 1
+drop 3
+drop 4
+drop 5
+-- 10
+drop 4
+after
+drop 1
+drop 2
+drop 3
+drop 5
+-- 11
+eat 4
+drop 4
+after
+drop 5
+drop 1
+drop 2
+drop 3
+-- 12
+1
+drop 1
+after
+drop 2
+-- 13
+drop 1
+after
+drop 2
+-- 14
+drop 2
+ssssssssssssssssssss 1
+drop 1
+-- 15
+x
+drop 1
+drop 2
+after
+-- 16
+in 1
+drop 1
+after
+drop 2
+-- 17
+drop 1
+after
+drop 9
+drop 2
+-- 18
+eat 1
+drop 1
+after
+-- 19
+eat 1
+drop 1
+after
+-- 20
+1 ssssssssssssssssssss
+after ssssssssssssssssssss
+drop 1
+drop 2
+drop 3
+drop 4
+drop 5
+-- 21
+3 4 3
+-- 22
+1 ssssssssssssssssssss
+drop 1
+drop 2
+-- 23
+t
+drop 1
+after
+-- 24
+3
+drop 4
+drop 3
+after
+drop 1
+drop 2
+drop 5

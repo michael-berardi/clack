@@ -120,11 +120,11 @@ fn sockets(dir: &str) {
     unsafe {
         let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
         check("socket", fd >= 0);
-        let mut address = libc::sockaddr_un::zeroed();
+        let mut address = std::mem::zeroed::<libc::sockaddr_un>();
         address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        address.sun_path = format!("{}/sock", dir);
-        check("connect", libc::connect(fd, &address, 0) == 0);
-        check("it is a socket", { let mut st = libc::stat::zeroed(); libc::stat(&address.sun_path, &mut st) == 0 });
+        let at = format!("{}/sock", dir); std::ptr::copy_nonoverlapping(at.as_ptr(), address.sun_path.as_mut_ptr().cast(), at.len());
+        check("connect", libc::connect(fd, &address, std::mem::size_of_val(&address) as u32) == 0);
+        check("it is a socket", { let mut st = libc::stat::zeroed(); libc::stat(&at, &mut st) == 0 });
         libc::close(fd);
     }
 }
@@ -146,9 +146,9 @@ fn here(dir: &str) {
         check("renameatx_np", libc::renameatx_np(top, "f", top, "l", libc::RENAME_EXCL) != 0 && libc::errno() == libc::EEXIST);
         libc::close(top);
         let mut fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
-        let mut address = libc::sockaddr_un::zeroed();
-        address.sun_path = format!("{}/sock", dir);
-        libc::connect(fd, &address, 0);
+        let mut address = std::mem::zeroed::<libc::sockaddr_un>();
+        let at = format!("{}/sock", dir); std::ptr::copy_nonoverlapping(at.as_ptr(), address.sun_path.as_mut_ptr().cast(), at.len());
+        libc::connect(fd, &address, std::mem::size_of_val(&address) as u32);
         let mut uid: libc::uid_t = 0;
         let mut gid: libc::gid_t = 0;
         check("getpeereid", libc::getpeereid(fd, &mut uid, &mut gid) == 0 && uid == libc::getuid());

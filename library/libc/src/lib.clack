@@ -450,9 +450,9 @@ extern "C" {
     #[axiom] #[link_name("clackc_open")] pub fn open(path: &str, flags: c_int, ...) -> c_int;
     #[axiom] #[link_name("clackc_openat")] pub fn openat(dirfd: c_int, path: &str, flags: c_int, ...) -> c_int;
     #[axiom] #[link_name("clackc_close")] pub fn close(fd: c_int) -> c_int;
-    #[axiom] #[link_name("clackc_read")] pub fn read(fd: c_int, buffer: &mut Vec<u8>, count: size_t) -> ssize_t;
-    #[axiom] #[link_name("clackc_write")] pub fn write(fd: c_int, buffer: &Vec<u8>, count: size_t) -> ssize_t;
-    #[axiom] #[link_name("clackc_pipe")] pub fn pipe(fds: &mut Vec<c_int>) -> c_int;
+    #[axiom] #[link_name("clackc_read")] pub fn read(fd: c_int, buffer: *mut c_void, count: size_t) -> ssize_t;
+    #[axiom] #[link_name("clackc_write")] pub fn write(fd: c_int, buffer: *const c_void, count: size_t) -> ssize_t;
+    #[axiom] #[link_name("clackc_pipe")] pub fn pipe(fds: *mut c_int) -> c_int;
     #[axiom] #[link_name("clackc_fsync")] pub fn fsync(fd: c_int) -> c_int;
     #[axiom] #[link_name("clackc_flock")] pub fn flock(fd: c_int, operation: c_int) -> c_int;
     #[axiom] #[link_name("clackc_fcntl")] pub fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
@@ -460,7 +460,7 @@ extern "C" {
     #[axiom] #[link_name("clackc_access")] pub fn access(path: &str, mode: c_int) -> c_int;
     #[axiom] #[link_name("clackc_mkfifo")] pub fn mkfifo(path: &str, mode: mode_t) -> c_int;
     #[axiom] #[link_name("clackc_mkdirat")] pub fn mkdirat(dirfd: c_int, path: &str, mode: mode_t) -> c_int;
-    #[axiom] #[link_name("clackc_mkdtemp")] pub fn mkdtemp(template: &mut Vec<u8>) -> *mut c_char;
+    #[axiom] #[link_name("clackc_mkdtemp")] pub fn mkdtemp(template: *mut c_char) -> *mut c_char;
     #[axiom] #[link_name("clackc_unlinkat")] pub fn unlinkat(dirfd: c_int, path: &str, flags: c_int) -> c_int;
     #[axiom] #[link_name("clackc_renameat")] pub fn renameat(from_fd: c_int, from: &str, to_fd: c_int, to: &str) -> c_int;
     #[axiom] #[link_name("clackc_linkat")] pub fn linkat(from_fd: c_int, from: &str, to_fd: c_int, to: &str, flags: c_int) -> c_int;
@@ -472,11 +472,11 @@ extern "C" {
     #[axiom] #[link_name("clackc_readdir")] pub fn readdir(dir: *mut DIR) -> *mut dirent;
     #[axiom] #[link_name("clackc_d_name")] pub fn d_name(entry: *mut dirent) -> *const c_char;
     #[axiom] #[link_name("clackc_closedir")] pub fn closedir(dir: *mut DIR) -> c_int;
-    #[axiom] #[link_name("clackc_getpwuid_r")] pub fn getpwuid_r(uid: uid_t, entry: &mut passwd, buffer: &mut Vec<u8>, length: size_t, result: &mut *mut passwd) -> c_int;
-    #[axiom] #[link_name("clackc_confstr")] pub fn confstr(name: c_int, buffer: &mut Vec<u8>, length: size_t) -> size_t;
+    #[axiom] #[link_name("clackc_getpwuid_r")] pub fn getpwuid_r(uid: uid_t, entry: &mut passwd, buffer: *mut c_char, length: size_t, result: &mut *mut passwd) -> c_int;
+    #[axiom] #[link_name("clackc_confstr")] pub fn confstr(name: c_int, buffer: *mut c_char, length: size_t) -> size_t;
     #[axiom] #[link_name("clackc_socket")] pub fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
     #[axiom] #[link_name("clackc_connect")] pub fn connect(fd: c_int, address: &sockaddr_un, length: socklen_t) -> c_int;
-    #[axiom] #[link_name("clackc_getsockopt")] pub fn getsockopt(fd: c_int, level: c_int, name: c_int, value: &mut Vec<u8>, length: &mut socklen_t) -> c_int;
+    #[axiom] #[link_name("clackc_getsockopt")] pub fn getsockopt(fd: c_int, level: c_int, name: c_int, value: *mut c_void, length: &mut socklen_t) -> c_int;
     #[axiom] #[link_name("clackc_poll")] pub fn poll(fds: &mut pollfd, count: nfds_t, timeout: c_int) -> c_int;
     #[axiom] #[link_name("clackc_clock_gettime")] pub fn clock_gettime(clock: clockid_t, out: &mut timespec) -> c_int;
     #[axiom] #[link_name("clackc_getrlimit")] pub fn getrlimit(resource: c_int, out: &mut rlimit) -> c_int;
@@ -484,16 +484,16 @@ extern "C" {
     #[axiom] #[link_name("clackc_errno")] pub fn errno() -> c_int;
     #[axiom] #[link_name("clackc_set_errno")] pub fn set_errno(value: c_int);
     #[axiom] #[link_name("clackc_strlen")] pub fn strlen(text: *const c_char) -> size_t;
-    #[axiom] #[link_name("clackc_memcpy")] pub fn memcpy(to: &mut Vec<u8>, from: *const c_void, count: size_t);
+    #[axiom] #[link_name("clackc_memcpy")] pub fn memcpy(to: *mut c_void, from: *const c_void, count: size_t);
 }
 #[cfg(target_os = "macos")]
 extern "C" {
     #[axiom] #[link_name("clackc___error")] pub fn __error() -> *mut c_int;
     #[axiom] #[link_name("clackc_getpeereid")] pub fn getpeereid(fd: c_int, uid: &mut uid_t, gid: &mut gid_t) -> c_int;
     #[axiom] #[link_name("clackc_renameatx_np")] pub fn renameatx_np(from_fd: c_int, from: &str, to_fd: c_int, to: &str, flags: c_uint) -> c_int;
-    #[axiom] #[link_name("clackc_sysctl")] pub fn sysctl(name: &mut Vec<c_int>, name_length: c_uint, old: &mut Vec<u8>, old_length: &mut size_t, new: &Vec<u8>, new_length: size_t) -> c_int;
-    #[axiom] #[link_name("clackc_proc_pidinfo")] pub fn proc_pidinfo(pid: c_int, flavor: c_int, argument: u64, buffer: &mut Vec<u8>, size: c_int) -> c_int;
-    #[axiom] #[link_name("clackc_proc_name")] pub fn proc_name(pid: c_int, buffer: &mut Vec<u8>, size: u32) -> c_int;
+    #[axiom] #[link_name("clackc_sysctl")] pub fn sysctl(name: *mut c_int, name_length: c_uint, old: *mut c_void, old_length: *mut size_t, new: *const c_void, new_length: size_t) -> c_int;
+    #[axiom] #[link_name("clackc_proc_pidinfo")] pub fn proc_pidinfo(pid: c_int, flavor: c_int, argument: u64, buffer: *mut c_void, size: c_int) -> c_int;
+    #[axiom] #[link_name("clackc_proc_name")] pub fn proc_name(pid: c_int, buffer: *mut c_void, size: u32) -> c_int;
     #[axiom] #[link_name("clackc_proc_pid_rusage")] pub fn proc_pid_rusage(pid: c_int, flavor: c_int, out: &mut rusage_info_v2) -> c_int;
 }
 #[cfg(target_os = "linux")]
