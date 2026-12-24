@@ -2739,11 +2739,17 @@ static Value as_string(CG *g,Value x,Text spec) {
     }
     return fixed(g,t,strlen(t));
 }
+static bool text_twice(const TypeExpr *t) {
+    for (int i=0;i<2;i++) { while (t && t->kind==TY_INFER) t=t->inner; if (!t || t->kind!=TY_REF || t->is_mut) return false; t=t->inner; }
+    while (t && t->kind==TY_INFER) t=t->inner;
+    return t && t->kind==TY_NAMED && (eq(t->name,"String") || eq(t->name,"str"));
+}
 static Value vector_literal(CG *g,Expr *e,Text want) {
     Text t=generic(want,"Vec")?want:made(g,e);
     Text et=generic(t,"Vec")?arg(g,t,0):NULL;  /* the `<` of a `[Map<String, i64>; 1]` is that of the Map: its first element says what is in it */
     bool repeat=e->kind==EXPR_ARRAY_REPEAT || (e->kind==EXPR_MACRO_CALL && e->op==TOK_SEMI);
     Expr *first=e->arg_count?e->args[0]:e->lhs;
+    if (!known(et) && first && text_twice(first->known)) et="&String";  /* `vec![&o]` of a `&String`: a list of places, not of copies */
     Value a=unit();
     if (first) a=part(g,first,known(et)?et:NULL);
     if (!known(et)) et=first?a.type:open_type(g,e,0,"i64");
