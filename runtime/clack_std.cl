@@ -1801,6 +1801,88 @@ impl<T> OnceLock<T> {
     }
 }
 
+// Of a `static`: `LazyLock::new(f)` is written there as made__(f()), and the whole static is made when it is first asked for.
+#[pointer]
+pub struct LazyLock<T> { v: Vec<T> }
+//@name std::cell::LazyCell LazyLock
+impl<T> LazyLock<T> {
+    fn made__(x: T) -> LazyLock<T> { LazyLock { v: vec![x] } }
+    pub fn force(a: &LazyLock<T>) -> &T { &a.v[0] }
+}
+
+pub struct Barrier { n: usize, held: Mutex<usize>, round: AtomicUsize, all: Condvar }
+pub struct BarrierWaitResult { last: bool }
+impl BarrierWaitResult { pub fn is_leader(&self) -> bool { self.last } }
+impl Barrier {
+    pub fn new(n: usize) -> Barrier { Barrier { n: n, held: Mutex::new(0), round: AtomicUsize::new(0), all: Condvar::new() } }
+    pub fn wait(&self) -> BarrierWaitResult {
+        let mut held = self.held.lock().unwrap();
+        *held += 1;
+        if *held >= self.n { *held = 0; self.round.fetch_add(1, AtomicOrdering::SeqCst); self.all.notify_all(); return BarrierWaitResult { last: true }; }
+        let round = self.round.load(AtomicOrdering::SeqCst);
+        while self.round.load(AtomicOrdering::SeqCst) == round { held = self.all.wait(held).unwrap(); }
+        BarrierWaitResult { last: false }
+    }
+}
+
+//@mod std::cell
+// What is in a cell changes through a `&`: a list of one, which every holder of the cell sees.
+pub struct Cell<T> { v: Vec<T> }
+impl<T> Cell<T> {
+    pub fn new(x: T) -> Cell<T> { Cell { v: vec![x] } }
+    pub fn from(x: T) -> Cell<T> { Cell::new(x) }
+    pub fn replace(&self, x: T) -> T { let mut a = self.v.alias__(); let was = mem__replace(&mut a[0], x); a.forget__(); was }
+    pub fn set(&self, x: T) { let mut a = self.v.alias__(); let was = mem__replace(&mut a[0], x); a.forget__(); }
+    pub fn into_inner(self) -> T { let Cell { v } = self; let mut v = v; v.remove(0) }
+    pub fn get_mut(&mut self) -> &mut T { &mut self.v[0] }
+}
+impl<T: Clone> Cell<T> {
+    pub fn get(&self) -> T { self.v[0].clone() }
+    pub fn update<F: Fn(T) -> T>(&self, f: F) { self.set(f(self.get())); }
+}
+impl<T: Default> Cell<T> { pub fn take(&self) -> T { self.replace(Default::default()) } }
+impl<T: Default> Default for Cell<T> { fn default() -> Cell<T> { Cell::new(Default::default()) } }
+impl<T: Clone> Clone for Cell<T> { fn clone(&self) -> Cell<T> { Cell::new(self.v[0].clone()) } }
+impl<T: PartialEq> PartialEq for Cell<T> { fn eq(&self, other: &Cell<T>) -> bool { self.v[0] == other.v[0] } }
+impl<T: Debug> Debug for Cell<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("Cell {{ value: {:?} }}", self.v[0])) } }
+
+// `lent` holds one number: how many borrow() are out, or -1 while a borrow_mut() is.
+pub struct RefCell<T> { v: Vec<T>, lent: Vec<i64> }
+fn std__lend(lent: &Vec<i64>, by: i64) { let mut a = lent.alias__(); a[0] += by; a.forget__(); }
+#[derive(Debug)]
+pub struct BorrowError;
+impl Display for BorrowError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("already mutably borrowed") } }
+#[derive(Debug)]
+pub struct BorrowMutError;
+impl Display for BorrowMutError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("already borrowed") } }
+impl<T> RefCell<T> {
+    pub fn new(x: T) -> RefCell<T> { RefCell { v: vec![x], lent: vec![0] } }
+    pub fn from(x: T) -> RefCell<T> { RefCell::new(x) }
+    pub fn borrow(&self) -> Ref<T> { if self.lent[0] < 0 { panic!("RefCell already mutably borrowed"); } std__lend(&self.lent, 1); Ref { v: self.v.alias__(), lent: self.lent.alias__() } }
+    pub fn borrow_mut(&self) -> RefMut<T> { if self.lent[0] != 0 { panic!("RefCell already borrowed"); } std__lend(&self.lent, -1); RefMut { v: self.v.alias__(), lent: self.lent.alias__() } }
+    pub fn try_borrow(&self) -> Result<Ref<T>, BorrowError> { if self.lent[0] < 0 { Err(BorrowError) } else { Ok(self.borrow()) } }
+    pub fn try_borrow_mut(&self) -> Result<RefMut<T>, BorrowMutError> { if self.lent[0] != 0 { Err(BorrowMutError) } else { Ok(self.borrow_mut()) } }
+    pub fn replace(&self, x: T) -> T { if self.lent[0] != 0 { panic!("RefCell already borrowed"); } let mut a = self.v.alias__(); let was = mem__replace(&mut a[0], x); a.forget__(); was }
+    pub fn into_inner(self) -> T { let RefCell { v, .. } = self; let mut v = v; v.remove(0) }
+    pub fn get_mut(&mut self) -> &mut T { &mut self.v[0] }
+}
+impl<T: Default> RefCell<T> { pub fn take(&self) -> T { self.replace(Default::default()) } }
+impl<T: Default> Default for RefCell<T> { fn default() -> RefCell<T> { RefCell::new(Default::default()) } }
+impl<T: Clone> Clone for RefCell<T> { fn clone(&self) -> RefCell<T> { RefCell::new(self.v[0].clone()) } }
+impl<T: PartialEq> PartialEq for RefCell<T> { fn eq(&self, other: &RefCell<T>) -> bool { self.v[0] == other.v[0] } }
+impl<T: Debug> Debug for RefCell<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { if self.lent[0] < 0 { f.write_str("RefCell { value: <borrowed> }") } else { f.write_str(&format!("RefCell {{ value: {:?} }}", self.v[0])) } } }
+
+#[pointer]
+pub struct Ref<T> { v: Vec<T>, lent: Vec<i64> }
+impl<T> Drop for Ref<T> { fn drop(&mut self) { std__lend(&self.lent, -1); self.v.forget__(); self.lent.forget__(); } }
+impl<T: Display> Display for Ref<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
+impl<T: Debug> Debug for Ref<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("{:?}", self.v[0])) } }
+#[pointer]
+pub struct RefMut<T> { v: Vec<T>, lent: Vec<i64> }
+impl<T> Drop for RefMut<T> { fn drop(&mut self) { std__lend(&self.lent, 1); self.v.forget__(); self.lent.forget__(); } }
+impl<T: Display> Display for RefMut<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
+impl<T: Debug> Debug for RefMut<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("{:?}", self.v[0])) } }
+
 //@mod std::sync::atomic
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtomicOrdering { Relaxed, Release, Acquire, AcqRel, SeqCst }

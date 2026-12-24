@@ -1568,6 +1568,7 @@ static bool can_assign(Lower *l,Expr *place) {
     int root=local_named(l,e);
     if (knew || (root>=0 && l->f->locals[root].is_mut)) return true;
     if (root<0 && e && (e->kind==EXPR_IDENT || e->kind==EXPR_PATH)) return true;  /* a static */
+    if (e && (e->kind==EXPR_CALL || e->kind==EXPR_METHOD_CALL)) return true;  /* what a call gives is nobody else's: a MutexGuard, a RefMut */
     if (!l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL3008",place->span,"assignment to an immutable place","Use let mut or a mutable reference.");
     return false;
 }

@@ -2991,12 +2991,37 @@ static Value block(CG *g,Expr *e,Text expected) {
     return tail;
 }
 
+/* The type of a place, also where the type checker did not find it out: of a variable, of a field, of an element. */
+static Text place_type(CG *g,Expr *e) {
+    if (!e) return NULL;
+    if (e->kind==EXPR_IDENT && !e->names_item) return lookup(g->vars,e->str_val).type;
+    Text t=hint(g,e); if (t && !unsaid(t)) return t;
+    if (e->kind==EXPR_METHOD_CALL) {  /* of a type of the program or the library: what its method gives */
+        t=place_type(g,operand(e)); while (t && *t=='&') t+=starts(t,"&mut ")?5:1;
+        for (int i=0;t && i<g->p->impl_count;i++) for (int j=0;j<g->p->all_impls[i]->method_count;j++) {
+            Item *im=g->p->all_impls[i],*m=im->methods[j];
+            if (eq(m->name,e->method_name) && eq(im->target_type,t)) return m->ret_type?type(g,m->ret_type):"()";
+        }
+        return NULL;
+    }
+    if (e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && !(e->kind==EXPR_UNARY && e->op==TOK_STAR)) return NULL;
+    t=place_type(g,e->kind==EXPR_UNARY?operand(e):e->lhs?e->lhs:e->callee); while (t && *t=='&') t+=starts(t,"&mut ")?5:1;
+    if (!t || e->kind==EXPR_UNARY) return t;
+    if (e->kind==EXPR_INDEX) return generic(t,"Vec")?elem(g,t):NULL;
+    Item *it=user_type(g,t); Text n=e->method_name?e->method_name:e->str_val;
+    for (int i=0;it && i<it->field_count;i++) if (eq(it->fields[i].name,n)) return type(g,it->fields[i].type);
+    return NULL;
+}
+static bool room_for_refs(CG *g,Expr *on) {
+    Text t=place_type(g,on); while (t && *t=='&') t+=starts(t,"&mut ")?5:1;
+    return has_refs(g,t,0);
+}
 /* Whether something that outlives the statement may point to a temporary of it now: this stores into what has room for a reference. */
 static bool may_keep(CG *g,Expr *e) {
     if (!e) return false;
     Expr *on=e->kind==EXPR_ASSIGN?e->lhs:e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref?operand(e):
         e->kind==EXPR_METHOD_CALL && (clack_mutates_receiver(e->method_name) || own_method(g,e->method_name,true))?(e->callee?e->callee:e->lhs):NULL;
-    if (on) { Text t=hint(g,on); while (t && *t=='&') t++; if (has_refs(g,t,0)) return true; }
+    if (on && room_for_refs(g,on)) return true;
     Expr *in[]={e->lhs,e->rhs,e->callee,e->cond,e->then_branch,e->else_branch,e->tail_expr,e->for_iter};
     for (int i=0;i<8;i++) if (may_keep(g,in[i])) return true;
     for (int i=0;i<e->arg_count;i++) if (may_keep(g,e->args[i])) return true;
