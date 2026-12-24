@@ -3306,7 +3306,7 @@ trait Hashed {
     fn hash_of__(&self) -> u64 { let mut h = DefaultHasher::new(); h.a ^= clack_std_pure_hash_num(1); h.c ^= clack_std_pure_hash_num(2); self.hash(&mut h); h.finish() }
     fn hash<H: Hasher>(&self, to: &mut H);
 }
-impl<N: Num__> Hashed for N { fn hash_of__(&self) -> u64 { clack_std_pure_hash_num(*self as u64) } fn hash<H: Hasher>(&self, to: &mut H) { match size_of__::<N>() { 1 => to.write_u8(*self as u8), 2 => to.write_u16(*self as u16), 4 => to.write_u32(*self as u32), _ => to.write_u64(*self as u64) } } }
+impl<N: Num__> Hashed for N { fn hash_of__(&self) -> u64 { clack_std_pure_hash_num(*self as u64) } fn hash<H: Hasher>(&self, to: &mut H) { match size_of__::<N>() { 1 => to.write_u8(*self as u8), 2 => to.write_u16(*self as u16), 4 => to.write_u32(*self as u32), 16 => to.write_u128(*self as u128), _ => to.write_u64(*self as u64) } } }
 impl Hashed for bool { fn hash_of__(&self) -> u64 { if *self { 0x9e3779b97f4a7c15 } else { 1 } } fn hash<H: Hasher>(&self, to: &mut H) { to.write_u8(if *self { 1 } else { 0 }); } }
 impl Hashed for String { fn hash_of__(&self) -> u64 { clack_std_pure_hash(self) } fn hash<H: Hasher>(&self, to: &mut H) { to.write(self.as_bytes()); to.write_u8(255); } }
 impl Hashed for Path { fn hash_of__(&self) -> u64 { clack_std_pure_path_hash(self.text__()) } fn hash<H: Hasher>(&self, to: &mut H) { path_hash__(self.text__().as_bytes(), to); } }
@@ -3328,6 +3328,10 @@ impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed
 impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed, H: Hashed, I: Hashed, J: Hashed, K: Hashed> Hashed for (A, B, C, D, E, F, G, H, I, J, K) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h = std__mix(h, self.7.hash_of__()); h = std__mix(h, self.8.hash_of__()); h = std__mix(h, self.9.hash_of__()); h = std__mix(h, self.10.hash_of__()); h } fn hash<H: Hasher>(&self, to: &mut H) { self.0.hash(to); self.1.hash(to); self.2.hash(to); self.3.hash(to); self.4.hash(to); self.5.hash(to); self.6.hash(to); self.7.hash(to); self.8.hash(to); self.9.hash(to); self.10.hash(to); } }
 impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed, H: Hashed, I: Hashed, J: Hashed, K: Hashed, L: Hashed> Hashed for (A, B, C, D, E, F, G, H, I, J, K, L) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h = std__mix(h, self.7.hash_of__()); h = std__mix(h, self.8.hash_of__()); h = std__mix(h, self.9.hash_of__()); h = std__mix(h, self.10.hash_of__()); h = std__mix(h, self.11.hash_of__()); h } fn hash<H: Hasher>(&self, to: &mut H) { self.0.hash(to); self.1.hash(to); self.2.hash(to); self.3.hash(to); self.4.hash(to); self.5.hash(to); self.6.hash(to); self.7.hash(to); self.8.hash(to); self.9.hash(to); self.10.hash(to); self.11.hash(to); } }
 impl Hashed for Ordering { fn hash_of__(&self) -> u64 { if self.is_lt() { 1 } else if self.is_gt() { 2 } else { 3 } } fn hash<H: Hasher>(&self, to: &mut H) { to.write_i8(if self.is_lt() { -1 } else if self.is_gt() { 1 } else { 0 }); } }
+impl<T: Hash> Hash for Box<T> {}
+impl<T: Hash> Hash for Arc<T> {}
+impl<K: Hash, V: Hash> Hash for BTreeMap<K, V> {}
+impl<T: Hash> Hash for BTreeSet<T> {}
 impl Hashed for () { fn hash_of__(&self) -> u64 { 13 } fn hash<H: Hasher>(&self, to: &mut H) {} }
 impl<T: Hashed, E: Hashed> Hashed for Result<T, E> {
     fn hash_of__(&self) -> u64 { match self { Ok(x) => std__mix(5, x.hash_of__()), Err(x) => std__mix(7, x.hash_of__()) } }
@@ -3367,6 +3371,8 @@ pub trait Hasher {
     fn write_u64(&mut self, x: u64) { self.write(&x.to_ne_bytes()); }
     fn write_usize(&mut self, x: usize) { self.write(&x.to_ne_bytes()); }
     fn write_i8(&mut self, x: i8) { self.write_u8(x as u8); }
+    fn write_u128(&mut self, x: u128) { self.write(&x.to_ne_bytes()); }
+    fn write_i128(&mut self, x: i128) { self.write_u128(x as u128); }
     fn write_i16(&mut self, x: i16) { self.write_u16(x as u16); }
     fn write_i32(&mut self, x: i32) { self.write_u32(x as u32); }
     fn write_i64(&mut self, x: i64) { self.write_u64(x as u64); }
