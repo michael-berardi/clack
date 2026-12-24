@@ -64,6 +64,15 @@ static Root named_root(Views *v,Held *h) {
 }
 static TypeExpr *of_field(Views *v,Expr *e);
 static bool is_text(Views *v,Expr *e);
+/* Whether Rust calls this a `&str`, or an option of one, for sure. A clone of that is the same part again; one of a `&String` is a text of its own. */
+static bool says_str(const Expr *e) {
+    while (e && e->kind==EXPR_BLOCK && !e->stmt_count && e->tail_expr) e=e->tail_expr;
+    const TypeExpr *t=e?e->known:NULL;  /* `full` says `str` of both */
+    while (t && ((t->kind==TY_INFER && t->inner) || (t->kind==TY_NAMED && eq(t->name,"Option") && t->arg_count))) t=t->kind==TY_INFER?t->inner:t->args[0];
+    if (t && t->kind==TY_REF) { while (t && (t->kind==TY_REF || (t->kind==TY_INFER && t->inner))) t=t->inner; if (t && t->kind==TY_NAMED) return eq(t->name,"str"); }
+    const char *said=e?ty((Expr *)e):""; if (!strncmp(said,"Option<",7)) said+=7;
+    return !strncmp(said,"&str",4);
+}
 /* `s.lines()` and `s.split(..)`: a list of parts. */
 static bool gives_list(Expr *e) { return e->kind==EXPR_METHOD_CALL && ((eq(name(e),"lines") && !e->arg_count) || (eq(name(e),"split") && e->arg_count==1)); }
 static TypeExpr *list_of_views(Lower *l) {
@@ -304,12 +313,13 @@ static void method_goes(Views *v,Expr *e,Goes to) {
         }
         bool read=one_of_these(n,reads);
         if (clack_mutates_receiver(n)) { Held *h=held_as(v,on); if (h) changes_text(v,h->texts); if (on->kind==EXPR_FIELD) { unsigned char *in=field_texts(v,on); if (in) changes_text(v,in); } }
-        if (eq(n,"clone") && !e->arg_count && cut_from(v,on)==LASTS) { mark(v,e,TEXT_SAME); text_goes(v,on,to); return; }  /* a `&str` is copied, not what it refers to */
+        if (eq(n,"clone") && !e->arg_count && says_str(on) && cut_from(v,on)==LASTS) { mark(v,e,TEXT_SAME); text_goes(v,on,to); return; }  /* a `&str` is copied, not what it refers to */
         text_goes(v,on,read?looked:to_c);
         for (int i=0;i<e->arg_count;i++) text_goes(v,e->args[i],read || eq(n,"push_str")?looked:to_c);
         comes(v,to,eq(n,"to_string") || eq(n,"to_uppercase") || eq(n,"to_lowercase") || eq(n,"replace")?ITS_OWN:is_number(e)?0:NOT_KNOWN);
         return;
     }
+    if (wrapped && (eq(n,"cloned") || eq(n,"copied")) && !says_str(on)) { looks_at(v,on); comes(v,to,ITS_OWN); return; }  /* of an `Option<&String>` */
     if (wrapped && one_of_these(n,takes_out)) {
         text_goes(v,on,to);
         for (int i=0;i<e->arg_count;i++) text_goes(v,e->args[i],eq(n,"expect")?looked:to);
