@@ -1,0 +1,1 @@
+fn main() { let s = String::from("k=v=w"); let v = s.splitn(2, |c| c == '=').collect::<Vec<_>>(); println!("{:?}", v); let w: Vec<&str> = s.rsplitn(2, |c: char| c == '=').collect(); println!("{:?}", w); let u: Vec<&str> = s.split(|c| c == '=').collect(); println!("{:?}", u); }

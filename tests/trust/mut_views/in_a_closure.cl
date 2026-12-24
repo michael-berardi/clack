@@ -1,0 +1,1 @@
+fn main() { let mut v = vec![1, 2, 3]; let r = std::panic::catch_unwind(move || { v[0] = 1; v.push(2); v.len() }); println!("{:?}", r.is_ok()); let mut w = vec![1, 2, 3]; let mut f = move || { let s = &mut w[1..]; s[0] += 1; s[0] }; f(); println!("{}", f()); }

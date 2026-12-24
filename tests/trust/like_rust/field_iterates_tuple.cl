@@ -1,0 +1,1 @@
+struct P<I>(I, usize); impl<'a, I: Iterator<Item = &'a String>> P<I> { fn n(&mut self) -> Option<&'a String> { self.1 += 1; self.0.next() } } fn main() { let v = vec!["a".to_string(), "b".to_string()]; let mut p = P(v.iter(), 0); while let Some(s) = p.n() { println!("{s}"); } println!("{}", p.1); }

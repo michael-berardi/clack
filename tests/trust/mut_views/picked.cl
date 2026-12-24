@@ -1,0 +1,4 @@
+fn pick<'a>(v: &'a mut [String], k: &str) -> Option<&'a mut String> { for s in v.iter_mut() { if s == k { return Some(s); } } None }
+fn longest<'a>(a: &'a mut [i32], b: &'a mut [i32]) -> &'a mut [i32] { if a.len() > b.len() { a } else { b } }
+fn main() { let mut v = vec!["a".to_string(), "b".into()]; if let Some(s) = pick(&mut v[1..], "b") { s.push('z'); } println!("{:?}", v); println!("{:?}", pick(&mut v[..1], "q")); let mut a = [1, 2, 3]; let mut b = vec![4]; longest(&mut a, &mut b)[0] = 0; println!("{:?} {:?}", a, b); let (l, r) = a.split_at_mut(1); longest(l, r)[1] = 8; println!("{:?}", a);
+ let s: &[i32] = &mut a[1..]; println!("{:?} {}", s, s.iter().sum::<i32>()); let n = (&mut a[..2]).len(); println!("{n} {:?}", a[..2].iter_mut().map(|x| { *x += 1; *x }).collect::<Vec<_>>()); println!("{}", a[1..].iter_mut().any(|x| *x == 9)); }

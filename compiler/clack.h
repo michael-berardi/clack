@@ -285,6 +285,7 @@ struct TypeExpr {
     int arg_count;
     TypeExpr *inner;
     int64_t array_len;
+    Expr *length;           /* `[T; N + 1]`, until sema.c has worked it out */
     TypeExpr *of_trait;
     struct Item *item;
     bool lasts;             /* `&'static T` */
@@ -292,6 +293,7 @@ struct TypeExpr {
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
     bool bytes;             /* of the library, and a list of its own where Rust gives a `&[u8]` into the value: `as_bytes()` of an OsStr */
+    bool stands;            /* a `&` that a type parameter stands for, in a copy of a generic function */
     unsigned char texts;    /* of a field: which texts have come there (views.h) */
     bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here */
     TypeExpr *points; /* .. and what is there, where that is said; pointers.h reads and writes it */
@@ -427,6 +429,7 @@ struct Expr {
     Expr *lhs;
     Expr *rhs;
     bool is_mut_ref;
+    bool in_place;          /* `&mut v[a..b]`: the part of v itself, to be changed */
     bool was_method;        /* `x.f(a)` written as `f(&mut x, a)`: a may still look at x */
     bool looked_at;  /* a shared `&` is expected here, and the type checker does not know what it is given */
     bool range_inclusive;
@@ -529,6 +532,7 @@ struct Expr {
     ArmUse *arm_uses;
     bool named_later;  /* the call that the name of an `async` block stands for */
     bool starred;      /* generic.c: `*b` of a Box, as `b.v[0]`: where the value itself is wanted it is moved out */
+    bool lends_dyn;    /* generic.c: a `&mut dyn T` lent once more, as `&mut *x`: what it refers to, and not the variable */
     bool apart;        /* generic.c: a block around what has the `.await`, until the types are known */
     Item *task;        /* EXPR_CLOSURE: the body of a task, a function of its own */
 };
@@ -548,6 +552,7 @@ struct Stmt {
     bool type_found;        /* generic.c found out let_type; the program does not say it */
     Expr *let_init;
     bool let_mut;
+    bool guards_end;  /* mir.c: what its temporaries borrowed or locked is given back when it is over, whatever it made */
     bool whole;            /* a `let` for what a chain goes over: its temporaries last as long as the chain */
     Expr *expr;
     bool has_semi;
@@ -591,6 +596,8 @@ typedef struct EnumVariant {
     Attr *attrs;
     int attr_count;
     bool is_default;        /* #[default] */
+    Expr *value;            /* `Lo = 1` */
+    int64_t number;         /* what `as i32` gives, where the enum is `numbered` */
     bool check_only;        /* of a type that generic items are only checked with */
 } EnumVariant;
 
@@ -643,6 +650,7 @@ struct Item {
     bool is_repr_c;
     bool is_copy;
     /* Enum */
+    bool numbered;          /* a variant says its number: that is not its place among them */
     EnumVariant *variants;
     int variant_count;
     /* Impl / Trait */
@@ -686,12 +694,15 @@ struct Item {
     bool check_only;        /* a generic function with stand-ins for its parameters: it is checked, and not compiled */
     bool self_in_box;       /* a method with `self: Box<Self>` */
     struct Item *of_impl;   /* of a method: where it is written */
+    TypeExpr *gives_out;    /* generic.c, of a copy: a `&` that K stands for in `I: Iterator<Item = K>` */
     struct Item *on_drop, *on_debug, *on_eq, *on_order, *on_clone, *on_write, *on_read;  /* struct or enum: what it has of its own for these, where nobody wrote the call */
 };
 
 typedef struct ModuleAst {
     TypeExpr **arrays;      /* `[T; N]` with a name for its length */
     int array_count;
+    Expr **repeats;         /* `[x; N]`, where N is no number */
+    int repeat_count;
     int file_id;
     char *name;
     Attr *inner_attrs;
@@ -939,6 +950,7 @@ struct MirProgram {
 };
 
 /* Library methods that change what they are called on. */
+bool clack_only_vec(const char *name);  /* what a part of a list does not have */
 bool clack_mutates_receiver(const char *method);
 void clack_mir_sha256(const MirProgram *mir, char out[65]);
 bool clack_build_and_check_mir(Arena *arena, const SemaProgram *sema,
@@ -1049,6 +1061,8 @@ bool clack_cas_store_bin(const char *key, const char *src_bin_path,
                          char *out_bin_path, size_t cap);
 CasStats clack_cas_stats(void);
 int clack_cas_gc(void);
+bool clack_cas_use(void);  /* until clack_cas_leave() nothing is removed from the cache */
+void clack_cas_leave(void);
 
 /* ---- Driver & CLI ---- */
 typedef struct BuildRequest {

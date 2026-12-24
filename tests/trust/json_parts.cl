@@ -43,12 +43,12 @@ fn boxed(a: &Json) -> Option<Json> {
 }
 
 fn bytes(s: &str) -> Vec<u8> {
-    s.as_bytes()
+    s.as_bytes().to_vec()
 }
 
 fn letbytes(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
-    b
+    b.to_vec()
 }
 
 fn held(a: &Json) -> Json {

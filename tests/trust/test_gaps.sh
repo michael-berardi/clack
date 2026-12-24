@@ -26,11 +26,13 @@ project() {
   three "$at" "$1/output.txt" "$(basename "$1")"
 }
 checked=$tmp/checked; top=$tmp; count=0; jobs=()
-finish() { for j in ${jobs[@]+"${jobs[@]}"}; do wait "$j" || exit 1; done; jobs=(); }
+bad=0  # all are waited for, also when one failed: the others still use the cache that goes at the end
+finish() { for j in ${jobs[@]+"${jobs[@]}"}; do wait "$j" || bad=1; done; jobs=(); }
 start() { count=$((count + 1)); mkdir "$top/$count"; ( trap - EXIT; tmp=$top/$count; "$@" ) & jobs+=($!); if [ ${#jobs[@]} = 6 ]; then finish; fi; }
 for f in "$dir"/*.cl; do if [ -f "$f" ]; then start program "$f"; fi; done
 for f in "$dir"/projects/*/; do start project "${f%/}"; done
 finish
+[ $bad = 0 ] || exit 1
 echo "ok   $count programs print what they print in Rust"
 count=0
 for f in "$dir"/refused/*.cl; do

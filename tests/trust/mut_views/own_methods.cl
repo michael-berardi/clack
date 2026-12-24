@@ -1,0 +1,3 @@
+trait Scale { fn scale(&mut self, k: i32); fn first_of(&self) -> i32; } impl Scale for [i32] { fn scale(&mut self, k: i32) { for x in self.iter_mut() { *x *= k; } } fn first_of(&self) -> i32 { self[0] } }
+fn apply<F: Fn(&mut [i32])>(v: &mut [i32], f: F) { f(&mut v[1..]); f(v); } fn dynf(v: &mut Vec<i32>, f: &dyn Fn(&mut [i32])) { f(v); f(&mut v[..1]); }
+fn main() { let mut v = vec![1, 2, 3]; v[1..].scale(10); v.scale(2); println!("{:?} {}", v, v[1..].first_of()); apply(&mut v, |s| s[0] += 1); println!("{:?}", v); dynf(&mut v, &|s: &mut [i32]| s[0] = 0); println!("{:?}", v); let mut h: Vec<Box<dyn FnMut(&mut [i32])>> = Vec::new(); h.push(Box::new(|s| s.reverse())); for f in h.iter_mut() { f(&mut v[1..]); } println!("{:?}", v); }

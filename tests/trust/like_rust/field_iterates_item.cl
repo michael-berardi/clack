@@ -1,0 +1,1 @@
+struct St<I: Iterator> { it: I, last: Option<I::Item> } impl<I> St<I> where I: Iterator, I::Item: Copy { fn f(&mut self) -> Option<I::Item> { let b = self.it.next()?; self.last = Some(b); Some(b) } } fn main() { let mut s = St { it: vec![1, 2].into_iter(), last: None }; println!("{:?} {:?}", s.f(), s.last); }

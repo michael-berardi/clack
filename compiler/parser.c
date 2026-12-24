@@ -23,11 +23,15 @@ static void *grow(Arena *arena, void *old, int count, size_t width) {
 } while (0)
 
 #define APPENDTO(arena, list, count, value) do { (list) = grow((arena), (list), (count), sizeof(*(list))); (list)[(count)] = (value); ++(count); } while (0)
-/* The items that stand in a function: each has a name of its own in the module, and `name` where it was written. */
+/* The names a `use` gives, and what each stands for: `a::{b, c as d}` gives b for a::b and d for a::c. */
+typedef struct Leaf { const char *name, *path; struct Leaf *next; } Leaf;
+/* The items that stand in a function: each has a name of its own in the module, and `name` where it was written. So has what a
+ * `use` in a function brings in (`path`), where the file gives that name to something else, too. */
 typedef struct Inner {
     struct Inner *up;
     const char *name;
     char *known;
+    const char *path;
 } Inner;
 typedef struct TypeParam { struct TypeParam *up; const char *name; bool lasts; /* `T: 'static` */ } TypeParam;
 typedef struct Parser {
@@ -42,6 +46,7 @@ typedef struct Parser {
     bool has_split;
     Inner *inner;
     int inner_count;
+    Leaf *given; const TokenList *given_in;  /* every name that a `use` or an item gives in these tokens */
     int exits, lifted;  /* `?` and `return` seen; task bodies and temporaries made */
     int arms;           /* the join! or select! whose arms are made */
     Item ***items;    /* where the items of the module being read go, also those that stand in a function */
@@ -52,8 +57,6 @@ typedef struct Parser {
     Span call;              /* where the outermost macro being expanded was called */
     int expanding, expansions;
     bool gone;              /* `#![cfg(..)]` leaves the file out */
-    Expr **parts;           /* every `&mut x[a..b]`; one with of_range is not an argument yet */
-    int part_count;
     int in_unsafe;  /* how many `unsafe` blocks are open */
     struct Closure_ { const char *name; struct Closure_ *up; } *closures;  /* the names that closures have here */
     struct Future_ { const char *name; bool waits; struct Future_ *up; } *futures;  /* names of `async` blocks that have not run yet; not `waits`: something else by that name */
@@ -160,6 +163,7 @@ static char *known_as(Parser *p, char *n) {
 }
 /* The name of something that is not an item. It would hide the item from here on, and that is more than a reader should have to work out. */
 static char *own_name(Parser *p, char *n) {
+    for (Inner *in = p->inner; in; in = in->up) if (!strcmp(in->name, n)) { if (in->path) return in->known; break; }
     if (known_as(p, n) != n) fail(p, "this is also the name of an item in the same function; give one of them another name");
     return n;
 }
@@ -353,6 +357,7 @@ static void trait_list(Parser *p, TypeExpr *into) {
         if (i && clack_callable(into->args[i])) { TypeExpr *t = into->args[0]; into->args[0] = into->args[i]; into->args[i] = t; }  /* `Send + Fn()` */
     }
 }
+static Expr *braced_expr(Parser *p);
 static void type_args(Parser *p, TypeExpr *type) {
     if (kind(p) == TOK_SHL) split_token(p, TOK_LT); else expect(p, TOK_LT);  /* `Vec<<T as Trait>::Item>` */
     while (!angle_end(p)) {
@@ -366,6 +371,9 @@ static void type_args(Parser *p, TypeExpr *type) {
         } else if (kind(p) == TOK_INT_LIT) {  /* what a `const N: usize` stands for */
             arg = NEW(p, TypeExpr); char *n = arena_alloc(p->arena, 24);
             *arg = (TypeExpr){.kind = TY_NAMED, .span = here(p), .name = n}; snprintf(n, 24, "%lld", (long long)take(p)->int_val);
+        } else if (kind(p) == TOK_LBRACE) {  /* `Buf<{ N + 1 }>` */
+            arg = NEW(p, TypeExpr); *arg = (TypeExpr){.kind = TY_NAMED, .span = here(p), .name = "this one", .array_len = -1}; arg->length = braced_expr(p);
+            APPEND(p, p->module->arrays, p->module->array_count, arg);
         } else arg = parse_type(p);
         APPEND(p, type->args, type->arg_count, arg);
         if (!eat(p, TOK_COMMA)) break;
@@ -426,11 +434,14 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->inner = parse_type(p);
         if (eat(p, TOK_SEMI)) {
             ty->kind = TY_ARRAY;
-            if (kind(p) == TOK_INT_LIT) ty->array_len = take(p)->int_val;
+            if (kind(p) == TOK_INT_LIT && look(p, 1)->kind == TOK_RBRACKET) ty->array_len = take(p)->int_val;
             else if (kind(p) == TOK_IDENT && look(p, 1)->kind == TOK_RBRACKET && is_param(p, text(p, look(p, 0)))) {
                 TypeExpr *n = NEW(p, TypeExpr); *n = (TypeExpr){.kind = TY_PARAM, .span = here(p)}; n->name = name(p); APPEND(p, ty->args, ty->arg_count, n);
             }
-            else { ty->array_len = -1; ty->name = path_name(p); APPEND(p, p->module->arrays, p->module->array_count, ty); }
+            else {
+                ty->array_len = -1; ty->length = expression(p); APPEND(p, p->module->arrays, p->module->array_count, ty);
+                const Expr *n = ty->length; ty->name = (n->kind == EXPR_IDENT || n->kind == EXPR_PATH) && n->str_val ? n->str_val : "this one";
+            }
         }
         expect(p, TOK_RBRACKET);
     } else if (kind(p) == TOK_FN || kind(p) == TOK_LPAREN) {
@@ -781,6 +792,7 @@ static Pattern *single_pattern(Parser *p) {
         } else {
             own_name(p, text(p, &p->tokens->items[from]));
             pat->kind = PAT_IDENT;
+            if (*path >= 'A' && *path <= 'Z') APPEND(p, p->module->pats, p->module->pat_count, pat);  /* perhaps a variant */
             if (kind(p) == TOK_DOTDOT || kind(p) == TOK_DOTDOTEQ) { p->pos = from; pat->value = path_expr(p, false); pattern_range(p, pat); }
             else if (eat(p, TOK_AT)) {
                 Pattern *sub = NEW(p, Pattern);
@@ -949,31 +961,6 @@ static void by_match(Parser *p, Stmt *s, Expr *other) {
     }
     s->let_pat = to; s->let_mut = to->is_mut;
 }
-/* An item in a block can be used in all of the block, also before it. */
-static void inner_items(Parser *p) {
-    const Token *t = p->tokens->items;
-    const Inner *first = p->inner;
-    int deep = 1;
-    for (int i = p->pos; t[i].kind != TOK_EOF; ++i) {
-        TokenKind k = t[i].kind;
-        if (k == TOK_LBRACE || k == TOK_LPAREN || k == TOK_LBRACKET) ++deep;
-        else if ((k == TOK_RBRACE || k == TOK_RPAREN || k == TOK_RBRACKET) && !--deep) break;
-        if (deep != 1 || (k != TOK_FN && k != TOK_STRUCT && k != TOK_ENUM && k != TOK_TRAIT && k != TOK_CONST && k != TOK_STATIC && k != TOK_TYPE)) continue;
-        if (i && t[i-1].kind == TOK_STAR) continue;  /* `*const T` */
-        const Token *n = &t[i + 1 + (k == TOK_STATIC && t[i+1].kind == TOK_MUT)];
-        if (n->kind != TOK_IDENT) continue;
-        Inner *had = p->inner;
-        while (had != first && !text_is(n, had->name)) had = had->up;
-        if (had != first) continue;  /* the other side of a `cfg` */
-        Inner *in = NEW(p, Inner);
-        size_t size = n->len + 32;
-        *in = (Inner){.up = p->inner, .name = text(p, n), .known = arena_alloc(p->arena, size)};
-        snprintf(in->known, size, "%s__%d_%d", in->name, p->module->file_id, ++p->inner_count);
-        p->inner = in;
-    }
-}
-/* The names a `use` gives, and what each stands for: `a::{b, c as d}` gives b for a::b and d for a::c. */
-typedef struct Leaf { const char *name, *path; struct Leaf *next; } Leaf;
 static void leaves(Parser *p, const char *before, const char *tree, size_t len, Leaf **all) {
     const char *open = memchr(tree, '{', len);
     if (open) {
@@ -1013,24 +1000,131 @@ static bool same_thing(const char *a, const char *b) {
     }
     return !strcmp(p[0], p[1]);
 }
+/* `use E::*` of an enum in these tokens gives each of its variants. */
+static void leaves_of_enum(Parser *p, const Leaf *star, Leaf **all) {
+    size_t n = strlen(star->path);
+    if (strcmp(star->name, "*") || n < 4) return;
+    char *of = arena_strndup(p->arena, star->path, n - 3);
+    const char *colon = strrchr(of, ':'), *last = colon ? colon + 1 : of;
+    const Token *t = p->tokens->items;
+    for (int i = 0; t[i].kind != TOK_EOF; ++i) {
+        if (t[i].kind != TOK_ENUM || !text_is(&t[i+1], last)) continue;
+        for (i += 2; t[i].kind != TOK_LBRACE; ++i) if (t[i].kind == TOK_EOF || t[i].kind == TOK_SEMI) return;
+        int end = clack_tree_end(t, i);
+        for (int k = i + 1; k < end; ) {
+            while (t[k].kind == TOK_HASH) k = clack_tree_end(t, k + 1);
+            if (k >= end || t[k].kind != TOK_IDENT) return;
+            Leaf *leaf = NEW(p, Leaf);
+            char *name = text(p, &t[k]), *path = arena_alloc(p->arena, n + t[k].len + 1);
+            sprintf(path, "%s::%s", of, name);
+            *leaf = (Leaf){name, path, *all};
+            *all = leaf;
+            while (k < end && t[k].kind != TOK_COMMA) k = clack_tree_end(t, k);
+            ++k;
+        }
+        return;
+    }
+}
+static void leaves_of_use(Parser *p, const char *tree, Leaf **all) {
+    Leaf *was = *all;
+    leaves(p, "", tree, strlen(tree), all);
+    for (const Leaf *l = *all, *end = was; l != end; l = l->next) leaves_of_enum(p, l, all);
+}
+static bool item_word(TokenKind k) {
+    return k == TOK_FN || k == TOK_STRUCT || k == TOK_ENUM || k == TOK_TRAIT || k == TOK_CONST || k == TOK_STATIC || k == TOK_TYPE;
+}
+static char *use_written(Parser *p, int at) {
+    int end = at;
+    while (p->tokens->items[end].kind != TOK_SEMI && p->tokens->items[end].kind != TOK_EOF) ++end;
+    return join_tokens(p, at, end);
+}
+/* Whether the file gives this name to something else, too: by another `use`, or as an item. */
+static bool given_twice(Parser *p, const Leaf *leaf) {
+    if (p->given_in != p->tokens) {
+        const Token *t = p->tokens->items;
+        p->given = NULL; p->given_in = p->tokens;
+        for (int i = 0; t[i].kind != TOK_EOF; ++i) {
+            if (t[i].kind == TOK_USE) leaves_of_use(p, use_written(p, i + 1), &p->given);
+            else if (item_word(t[i].kind) && t[i+1].kind == TOK_IDENT && !(i && t[i-1].kind == TOK_STAR)) {
+                Leaf *it = NEW(p, Leaf);
+                *it = (Leaf){text(p, &t[i+1]), "", p->given};
+                p->given = it;
+            }
+        }
+    }
+    for (const Leaf *l = p->given; l; l = l->next) if (!strcmp(l->name, leaf->name) && !same_thing(l->path, leaf->path)) return true;
+    return false;
+}
+/* An item in a block can be used in all of the block, also before it. */
+static void inner_items(Parser *p) {
+    const Token *t = p->tokens->items;
+    const Inner *first = p->inner;
+    int deep = 1;
+    for (int i = p->pos; t[i].kind != TOK_EOF; ++i) {
+        TokenKind k = t[i].kind;
+        if (k == TOK_LBRACE || k == TOK_LPAREN || k == TOK_LBRACKET) ++deep;
+        else if ((k == TOK_RBRACE || k == TOK_RPAREN || k == TOK_RBRACKET) && !--deep) break;
+        if (deep == 1 && k == TOK_USE) {
+            Leaf *mine = NULL;
+            leaves_of_use(p, use_written(p, i + 1), &mine);
+            for (const Leaf *l = mine; l; l = l->next) {
+                if (!strcmp(l->name, "_") || !strcmp(l->name, "*") || !given_twice(p, l)) continue;
+                Inner *in = NEW(p, Inner);
+                size_t size = strlen(l->name) + 32;
+                *in = (Inner){.up = p->inner, .name = l->name, .known = arena_alloc(p->arena, size), .path = l->path};
+                snprintf(in->known, size, "%s__%d_%d", in->name, p->module->file_id, ++p->inner_count);
+                p->inner = in;
+            }
+            continue;
+        }
+        if (deep != 1 || !item_word(k)) continue;
+        if (i && t[i-1].kind == TOK_STAR) continue;  /* `*const T` */
+        const Token *n = &t[i + 1 + (k == TOK_STATIC && t[i+1].kind == TOK_MUT)];
+        if (n->kind != TOK_IDENT) continue;
+        Inner *had = p->inner;
+        while (had != first && !text_is(n, had->name)) had = had->up;
+        if (had != first) continue;  /* the other side of a `cfg` */
+        Inner *in = NEW(p, Inner);
+        size_t size = n->len + 32;
+        *in = (Inner){.up = p->inner, .name = text(p, n), .known = arena_alloc(p->arena, size)};
+        snprintf(in->known, size, "%s__%d_%d", in->name, p->module->file_id, ++p->inner_count);
+        p->inner = in;
+    }
+}
 /* It is an item of the module, with a name that only this block knows. */
 static void inner_item(Parser *p) {
     Span at = here(p);
     Item *it = item(p, false);
     if (it->kind == ITEM_MOD) { diag_add(p->diags, DIAG_ERROR, "CL2001", at, "a module cannot stand in a function; put it at the top level of the file", NULL); return; }
-    if (it->kind == ITEM_USE) {  /* the `use` lines of all blocks are those of the module, so a name has one meaning */
-        Leaf *mine = NULL, *others = NULL;
-        leaves(p, "", it->use_path, strlen(it->use_path), &mine);
-        for (int i = 0; i < *p->item_count; ++i) {
-            const Item *u = (*p->items)[i];
-            if (u->kind != ITEM_USE) continue;
-            if (!strcmp(u->use_path, it->use_path)) return;
-            leaves(p, "", u->use_path, strlen(u->use_path), &others);
+    if (it->kind == ITEM_USE) {  /* the `use` lines of all blocks are those of the module; a name that means more than one thing in the file is another there */
+        Leaf *mine = NULL;
+        bool apart = false;
+        leaves_of_use(p, it->use_path, &mine);
+        for (const Leaf *l = mine; l; l = l->next) for (const Inner *in = p->inner; in; in = in->up) {
+            if (!in->path || strcmp(in->name, l->name) || strcmp(in->path, l->path)) continue;
+            Item *one = NEW(p, Item);
+            size_t size = strlen(l->path) + strlen(in->known) + 5;
+            *one = *it;
+            one->name = one->use_path = arena_alloc(p->arena, size);
+            snprintf(one->use_path, size, "%s as %s", l->path, in->known);
+            APPEND(p, *p->items, *p->item_count, one);
+            apart = true;
+            break;
         }
-        bool clash = false;
-        for (const Leaf *a = mine; a; a = a->next) for (const Leaf *b = others; b; b = b->next)
-            clash |= strcmp(a->name, "_") && strcmp(a->name, "*") && !strcmp(a->name, b->name) && !same_thing(a->path, b->path);
-        if (clash) diag_add(p->diags, DIAG_ERROR, "CL2001", at, "another `use` in this file gives this name to something else; write one of them out where it is used", NULL);
+        for (const Leaf *l = mine; l && apart; l = l->next) {
+            bool done = false;
+            for (const Inner *in = p->inner; in && !done; in = in->up) done = in->path && !strcmp(in->name, l->name) && !strcmp(in->path, l->path);
+            const char *colon = strrchr(l->path, ':');
+            if (done) continue;
+            Item *one = NEW(p, Item);
+            size_t size = strlen(l->path) + strlen(l->name) + 5;
+            *one = *it;
+            one->name = one->use_path = arena_alloc(p->arena, size);
+            snprintf(one->use_path, size, strcmp(colon ? colon + 1 : l->path, l->name) ? "%s as %s" : "%s", l->path, l->name);
+            APPEND(p, *p->items, *p->item_count, one);
+        }
+        if (apart) return;
+        for (int i = 0; i < *p->item_count; ++i) if ((*p->items)[i]->kind == ITEM_USE && !strcmp((*p->items)[i]->use_path, it->use_path)) return;
     }
     if (it->kind != ITEM_USE && it->kind != ITEM_IMPL && it->kind != ITEM_EXTERN_BLOCK) it->name = known_as(p, it->name);
     if (it->kind == ITEM_TRAIT) it->trait_name = it->name;
@@ -1039,14 +1133,14 @@ static void inner_item(Parser *p) {
 static void statements(Parser *p, Expr *e);
 static void drop_statements(Parser *p);
 static void items_until_end(Parser *p, Item ***list, int *count);
-typedef struct Mark { int parts, types, arrays, paths, pats, diags, errors, warnings; ClackMacro *macros; Inner *inner; } Mark;
+typedef struct Mark { int types, arrays, repeats, paths, pats, diags, errors, warnings; ClackMacro *macros; Inner *inner; } Mark;
 static Mark mark_here(const Parser *p) {
     const ModuleAst *m = p->module;
-    return (Mark){p->part_count, m->type_count, m->array_count, m->path_count, m->pat_count, p->diags->count, p->diags->error_count, p->diags->warning_count, p->macros, p->inner};
+    return (Mark){m->type_count, m->array_count, m->repeat_count, m->path_count, m->pat_count, p->diags->count, p->diags->error_count, p->diags->warning_count, p->macros, p->inner};
 }
 static void forget(Parser *p, Mark k) {
     ModuleAst *m = p->module;
-    p->part_count = k.parts; m->type_count = k.types; m->array_count = k.arrays; m->path_count = k.paths; m->pat_count = k.pats;
+    m->type_count = k.types; m->array_count = k.arrays; m->repeat_count = k.repeats; m->path_count = k.paths; m->pat_count = k.pats;
     p->diags->count = k.diags; p->diags->error_count = k.errors; p->diags->warning_count = k.warnings;
     p->macros = k.macros; p->inner = k.inner;
 }
@@ -1366,6 +1460,7 @@ static Expr *array(Parser *p) {
             e->arg_count = 0;
             e->lhs = first;
             e->rhs = expression(p);
+            if (e->rhs->kind != EXPR_INT && !(e->rhs->kind == EXPR_IDENT && e->rhs->str_val && is_param(p, e->rhs->str_val))) APPEND(p, p->module->repeats, p->module->repeat_count, e);
             expect(p, TOK_RBRACKET);
         } else {
             if (eat(p, TOK_COMMA)) arguments(p, e, TOK_RBRACKET);
@@ -1936,6 +2031,8 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         return built_in(p, finish(p, e));
     } else if (allow_struct && eat(p, TOK_LBRACE)) struct_lit(p, e);
     if (e->kind == EXPR_IDENT && !e->path_len) for (struct Future_ *f = p->futures; f; f = f->up) if (!strcmp(f->name, seg)) { if (f->waits) { Expr *run = call_of(p, finish(p, e), e->span); run->named_later = true; return finish(p, run); } break; }
+    if (e->path_len > 1 && !strcmp(seg, "leak")) library_name(p, seg);
+    if (e->path_len == 2 && !strcmp(e->path_segs[0], "Default")) p->module->abstract = true;  /* what is wanted says of which type */
     if (e->path_len == 2 && of_language(e->path_segs[0])) { if (!strcmp(seg, "from") || !strcmp(seg, "try_from")) p->module->abstract = true; library_name(p, seg); }
     if (e->path_len || e->kind == EXPR_STRUCT_LIT || (e->kind == EXPR_IDENT && *seg >= 'A' && *seg <= 'Z')) APPEND(p, p->module->paths, p->module->path_count, e);
     return finish(p, e);
@@ -2133,28 +2230,6 @@ static Expr *chain(Parser *p, ExprKind k, Span at) {
     e->then_branch->tail_expr = out;
     return finish(p, e);
 }
-/* `for x in &mut v[a..b] { .. }` is `{ let all = &mut v; let at = a; let n = all[at..b].len(); for i in 0..n { let x = &mut all[at + i]; .. } }`. */
-static Expr *loop_in_part(Parser *p, Expr *e, Pattern *apart) {
-    Span at = e->span; Expr *b = node(p, EXPR_BLOCK, at), *whole = e->for_iter, *part = whole->rhs, *body = node(p, EXPR_BLOCK, at);
-    char *all = temporary(p, "all"), *from = temporary(p, "from"), *count = temporary(p, "count"), *i = temporary(p, "at");
-    whole->of_range = false; whole->str_val = NULL; whole->rhs = part->callee;
-    APPEND(p, b->stmts, b->stmt_count, let(p, plain_pattern(p, all, false, at), whole, at));
-    APPEND(p, b->stmts, b->stmt_count, let(p, plain_pattern(p, from, false, at), part->args[0], at));
-    part->callee = named(p, all, at); if (part->lhs) part->lhs = part->callee;
-    part->args[0] = named(p, from, at);
-    Expr *len = node(p, EXPR_METHOD_CALL, at); len->callee = part; len->method_name = len->str_val = "len";
-    APPEND(p, b->stmts, b->stmt_count, let(p, plain_pattern(p, count, false, at), len, at));
-    Expr *range = node(p, EXPR_RANGE, at); range->op = TOK_DOTDOT; range->lhs = node(p, EXPR_INT, at); range->rhs = named(p, count, at);
-    Expr *place = node(p, EXPR_INDEX, at), *sum = node(p, EXPR_BINARY, at), *one = node(p, EXPR_UNARY, at);
-    sum->op = TOK_PLUS; sum->lhs = named(p, from, at); sum->rhs = named(p, i, at);
-    place->lhs = named(p, all, at); place->rhs = sum;
-    one->op = TOK_AMP; one->is_mut_ref = true; one->rhs = place;
-    APPEND(p, body->stmts, body->stmt_count, let(p, apart ? apart : plain_pattern(p, e->for_var, false, at), one, at));
-    body->tail_expr = e->then_branch;
-    e->for_var = i; e->for_iter = range; e->then_branch = finish(p, body);
-    b->tail_expr = e;
-    return finish(p, b);
-}
 static Expr *control(Parser *p) {
     enter(p);
     const Token *t = take(p);
@@ -2198,7 +2273,6 @@ static Expr *control(Parser *p) {
         e->else_branch = kind(p) == TOK_IF ? control(p) : block(p);
     --p->depth;
     finish(p, e);
-    if (k == EXPR_FOR && e->for_iter->kind == EXPR_UNARY && e->for_iter->of_range) return loop_in_part(p, e, apart);
     return apart ? loop_apart(p, e, apart) : e;
 }
 
@@ -2249,8 +2323,6 @@ static bool is_part(const Expr *e) {
     while (e && (e->kind == EXPR_FIELD || e->kind == EXPR_INDEX)) e = e->lhs;
     return e && e->of_range;
 }
-static const char part_is_new[] = "`x[a..b]` is a new value: a change to it would not reach `x`; give it a name with `let mut` first, or change `x` by index";
-
 /* What can be named twice without doing anything twice. */
 static bool is_place(const Expr *e) {
     while (e && (e->kind == EXPR_FIELD || (e->kind == EXPR_INDEX && e->rhs && (e->rhs->kind == EXPR_INT || (e->rhs->kind == EXPR_IDENT && e->rhs->path_len < 2))))) e = e->lhs;
@@ -2263,37 +2335,21 @@ static Expr *copied_place(Parser *p, const Expr *e) {
     if (e->kind == EXPR_IDENT && e->path_len) { c->path_segs = NULL; c->path_len = 0; APPEND(p, c->path_segs, c->path_len, e->path_segs[0]); APPEND(p, p->module->paths, p->module->path_count, c); }
     return c;
 }
-static void library_name(Parser *p, const char *name);
-/* `f(&mut x[a..b])` is `{ let at = a; let mut part = x.slice(at, b); let r = f(&mut part); x.put_back__(at, part); r }`, and `x[a..b].sort()` the
- * same with `part.sort()`: nothing else can see `x` while the call runs, so it does not show that the part was elsewhere. */
-static Expr *with_parts(Parser *p, Expr *call) {
-    static const char *const changes[] = {"sort", "sort_unstable", "sort_by", "sort_by_key", "sort_unstable_by", "sort_unstable_by_key", "reverse", "fill", "copy_from_slice", "clone_from_slice", "swap", "rotate_left", "rotate_right", NULL};
-    Expr *on = call->kind == EXPR_METHOD_CALL && !call->of_range ? call->callee : NULL, *b = NULL, *back[8]; int n = 0; Span at = call->span;
-    bool own = false;
-    for (int i = 0; on && on->of_range && on->kind == EXPR_METHOD_CALL && changes[i]; ++i) own |= !strcmp(changes[i], call->method_name);
-    if (own && !is_place(on->callee)) { diag_add(p->diags, DIAG_ERROR, "CL3008", at, part_is_new, NULL); return call; }
-    for (int i = own ? -1 : 0; i < call->arg_count && n < 8; ++i) {
-        Expr *arg = i < 0 ? on : call->args[i], *part = i < 0 ? on : arg->rhs;
-        if (i >= 0 && !(arg->kind == EXPR_UNARY && arg->of_range && !arg->str_val && is_place(part->callee))) continue;
-        if (!b) b = node(p, EXPR_BLOCK, at);
-        char from[40], held[40]; snprintf(from, sizeof(from), "at%d__", ++p->lifted); snprintf(held, sizeof(held), "part%d__", p->lifted);
-        char *f = arena_strdup(p->arena, from), *h = arena_strdup(p->arena, held);
-        APPEND(p, b->stmts, b->stmt_count, let(p, plain_pattern(p, f, false, at), part->args[0], at));
-        back[n] = node(p, EXPR_METHOD_CALL, at); back[n]->callee = copied_place(p, part->callee); back[n]->method_name = back[n]->str_val = "put_back__";
-        APPEND(p, back[n]->args, back[n]->arg_count, named(p, f, at)); APPEND(p, back[n]->args, back[n]->arg_count, named(p, h, at)); ++n;
-        part->args[0] = named(p, f, at);
-        Expr *slice = NEW(p, Expr); *slice = *part;
-        APPEND(p, b->stmts, b->stmt_count, let(p, plain_pattern(p, h, true, at), slice, at));
-        if (i < 0) { call->callee = named(p, h, at); if (call->lhs) call->lhs = call->callee; } else { arg->rhs = named(p, h, at); arg->of_range = false; }
-    }
-    if (!b) return call;
-    library_name(p, "put_back__");
-    char *r = arena_strdup(p->arena, "gave__");
-    if (!own) APPEND(p, b->stmts, b->stmt_count, let(p, plain_pattern(p, r, false, at), call, at));
-    else { Stmt *s = NEW(p, Stmt); *s = (Stmt){.kind = STMT_EXPR, .span = at, .expr = call, .has_semi = true}; APPEND(p, b->stmts, b->stmt_count, s); }  /* it gives nothing */
-    for (int i = 0; i < n; ++i) { Stmt *s = NEW(p, Stmt); *s = (Stmt){.kind = STMT_EXPR, .span = at, .expr = back[i], .has_semi = true}; APPEND(p, b->stmts, b->stmt_count, s); }
-    if (!own) b->tail_expr = named(p, r, at);
-    return b;
+/* `&mut x[a..b]`: the part of x itself, to be changed; a place behind a part, `x[a..b][i]`, is reached through that. */
+static Expr *lent_part(Parser *p, Expr *part) {
+    Expr *e = node(p, EXPR_UNARY, part->span);
+    e->op = TOK_AMP; e->is_mut_ref = e->in_place = true; e->rhs = part; return finish(p, e);
+}
+static void through_part(Parser *p, Expr *e) {
+    while (e->lhs && !e->lhs->of_range) e = e->lhs;
+    if (e->lhs) e->lhs = lent_part(p, e->lhs);
+}
+/* What changes a list, and is no method that a text has as well. */
+static bool changes_part(const char *n) {
+    static const char *const all[] = {"sort_by", "sort_by_key", "sort_by_cached_key", "sort_unstable_by", "sort_unstable_by_key", "select_nth_unstable", "fill", "fill_with", "copy_from_slice", "clone_from_slice", "swap_with_slice", "copy_within",
+        "copy_within__", "rotate_left", "rotate_right", "first_mut", "last_mut", "split_first_mut", "split_last_mut", "split_at_mut", "chunks_mut", "chunks_exact_mut", "rchunks_mut", "split_mut", "get_mut__", NULL};
+    for (int i = 0; all[i]; ++i) if (!strcmp(all[i], n)) return true;
+    return clack_mutates_receiver(n);
 }
 
 static Expr *prefix(Parser *p, bool allow_struct) {
@@ -2361,8 +2417,7 @@ static Expr *prefix(Parser *p, bool allow_struct) {
         e->rhs = expr_bp(p, BP_PREFIX, allow_struct);
         if (e->is_mut_ref && is_part(e->rhs)) {
             finish(p, e);
-            if (e->rhs->of_range) { e->of_range = true; APPEND(p, p->parts, p->part_count, e); }
-            else diag_add(p->diags, DIAG_ERROR, "CL3008", e->span, part_is_new, NULL);
+            if (e->rhs->of_range) e->in_place = true; else through_part(p, e->rhs);
         }
         break;
     case TOK_RETURN: case TOK_BREAK: case TOK_CONTINUE:
@@ -2386,7 +2441,7 @@ static Expr *prefix(Parser *p, bool allow_struct) {
         } else if (kind(p) == TOK_LOOP || kind(p) == TOK_WHILE || kind(p) == TOK_FOR) {
             e = control(p);
             Expr *loop = e;
-            if (loop->kind == EXPR_BLOCK) loop = loop->tail_expr;  /* `for (i, x) in v.iter().enumerate()` */
+            while (loop->kind == EXPR_BLOCK) loop = loop->tail_expr;  /* `for (i, x) in v.iter().enumerate()` */
             loop->label = label;
         } else fail(p, "a label stands before a loop or a block");
         e->label = e->kind == EXPR_BLOCK ? NULL : label;
@@ -2416,7 +2471,7 @@ static Expr *part_of_it(Parser *p, Expr *left, Expr *range) {
 }
 /* `v.drain(a..b)` is `v.drain__(a, b, 0)`: 1 for `a..=b`, 2 for `a..`. */
 static void by_range(Parser *p, Expr *e) {
-    static const char *const those[][2] = {{"get","get__"},{"drain","drain__"},{"splice","splice__"},{"replace_range","replace_range__"},{"extend_from_within","extend_from_within__"},{"copy_within","copy_within__"},{"extract_if","extract_if__"},{NULL,NULL}};
+    static const char *const those[][2] = {{"get","get__"},{"get_mut","get_mut__"},{"drain","drain__"},{"splice","splice__"},{"replace_range","replace_range__"},{"extend_from_within","extend_from_within__"},{"copy_within","copy_within__"},{"extract_if","extract_if__"},{NULL,NULL}};
     Expr *r = e->arg_count ? e->args[0] : NULL, **rest = e->args; int more = e->arg_count - 1;
     if (!r || r->kind != EXPR_RANGE) return;
     for (int i = 0; those[i][0]; ++i) if (!strcmp(e->method_name, those[i][0])) {
@@ -2457,7 +2512,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         if (f && e->arg_count == 1 && !strcmp(f, "spawn")) p->module->abstract = true;  /* a thread with a closure */
         if (e->arg_count == 1 && (is_task_path(p, left, "spawn") || is_task_path(p, left, "spawn_blocking")))
             return spawned(p, finish(p, e));
-        { Expr *with = with_parts(p, finish(p, e)); if (with != e) return with; }
+        finish(p, e);
         if (e->arg_count == 1 && is_task_path(p, left, "block_on")) return awaited(p, e->args[0]);
         if (e->arg_count == 2 && is_task_path(p, left, "timeout_at")) {
             e->args[0] = task_call(p, "until__", e->args[0], e->args[0]->span);
@@ -2493,16 +2548,10 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
                 else if (!strcmp(e->method_name, "block_on")) e->args[0] = awaited(p, arg);
             }
             by_range(p, e);
+            if (!strcmp(e->method_name, "rev") || !strcmp(e->method_name, "next_back")) library_name(p, "from_end__");
             if (left->kind == EXPR_RANGE && e->arg_count == 1 && !strcmp(e->method_name, "contains")) return finish(p, in_range(p, left, e->args[0]));
             finish(p, e);
-            { Expr *with = with_parts(p, e); if (with != e) return finish(p, with); }
-            if (left->of_range && !strcmp(e->method_name, "iter_mut") && !e->arg_count) {  /* what `for` goes through, as `&mut x[a..b]` */
-                Expr *all = node(p, EXPR_UNARY, e->span);
-                all->op = TOK_AMP; all->is_mut_ref = true; all->rhs = left; all->of_range = true; all->str_val = "iter_mut";
-                APPEND(p, p->parts, p->part_count, all);
-                return finish(p, all);
-            }
-            if (is_part(left) && clack_mutates_receiver(e->method_name)) diag_add(p->diags, DIAG_ERROR, "CL3008", finish(p, e)->span, part_is_new, NULL);
+            if (is_part(left) && changes_part(e->method_name)) { if (left->of_range) { e->callee = lent_part(p, left); if (e->lhs) e->lhs = e->callee; } else through_part(p, left); }
             if (left && left->kind == EXPR_RANGE && left->lhs && left->rhs && !e->arg_count && e->method_name && !strcmp(e->method_name, "rev")) {
                 left->reversed = !left->reversed;
                 left->span = finish(p, e)->span;
@@ -2545,7 +2594,7 @@ static Expr *parse_bp(Parser *p, int min_bp, bool allow_struct, bool statement) 
             e->op = op->kind;
             if (bp == BP_CAST) e->cast_type = type_inner(p, true);
             else e->rhs = expr_bp(p, bp + (bp != BP_ASSIGN), allow_struct);
-            if (bp == BP_ASSIGN && is_part(left)) diag_add(p->diags, DIAG_ERROR, "CL3008", finish(p, e)->span, part_is_new, NULL);
+            if (bp == BP_ASSIGN && is_part(left) && !left->of_range) through_part(p, left);
             left = finish(p, e);
         }
     }
@@ -2687,6 +2736,7 @@ static void enumeration(Parser *p, Item *it) {
             }
             expect(p, TOK_RPAREN);
         } else if (eat(p, TOK_LBRACE)) fields(p, &v.struct_fields, &v.struct_field_count, false);
+        if (eat(p, TOK_EQ)) { v.value = expression(p); it->numbered = true; }
         v.span = through(p, v.span);
         APPEND(p, it->variants, it->variant_count, v);
         if (!eat(p, TOK_COMMA)) break;
@@ -2956,7 +3006,6 @@ ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
     while (kind(&p) != TOK_EOF) {
         if (!eat(&p, TOK_SEMI)) top_level(&p);
     }
-    for (int i = 0; i < p.part_count; ++i) if (p.parts[i]->of_range) diag_add(diags, DIAG_ERROR, "CL3008", p.parts[i]->span, part_is_new, NULL);
     if (p.gone) m->item_count = 0;
     for (int i = 0; i < m->array_count; ++i) for (int j = 0; j < m->item_count; ++j) {
         const Item *c = m->items[j];

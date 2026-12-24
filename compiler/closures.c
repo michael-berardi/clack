@@ -852,7 +852,7 @@ typedef enum { MAP, FILTER, FILTER_MAP, FLAT_MAP, FLATTEN, ENUMERATE, REV, TAKE,
 static const struct { const char *name; int args; } adapters[]={{"map",1},{"filter",1},{"filter_map",1},{"flat_map",1},{"flatten",0},{"enumerate",0},{"rev",0},{"take",1},{"skip",1},
     {"take_while",1},{"skip_while",1},{"map_while",1},{"zip",1},{"chain",1},{"cloned",0},{"copied",0},{"step_by",1},{"inspect",1},{"scan",2},{"peekable",0},{"fuse",0},{"by_ref",0}};
 typedef struct Chain Chain;
-typedef struct Stage { Kind kind; Expr *f; Chain *other; char *state,*list,*end; Home *home; struct Stage *next; } Stage;  /* `state`: the variable it keeps between two values */
+typedef struct Stage { Kind kind; Expr *f; Chain *other; char *state,*list,*end; bool changes; Home *home; struct Stage *next; } Stage;  /* `state`: the variable it keeps between two values */
 struct Chain { Expr *from; bool reversed,popped;  /* it stays, and gives up one after another */
     Stage *first,*last; Span at; };
 typedef enum { COLLECT, SUM, PRODUCT, COUNT, FOLD, FOR_EACH, ANY, ALL, FIND, FIND_MAP, POSITION, MIN, MAX, MIN_BY, MAX_BY, MIN_BY_KEY, MAX_BY_KEY, LAST, NEXT, NTH, PARTITION, UNZIP, RPOSITION, TRY_FOLD, TRY_FOR_EACH, REDUCE, BODY, NO_END } EndKind;
@@ -882,7 +882,7 @@ static bool from_library(X *x,Expr *e) { return !e->of_type && !(e->means && eq(
 /* Whether e gives one value after another. A list with a name is not one in Rust either, unless a chain was put into it. */
 static bool iterates(X *x,Expr *e) {
     static const char *const sources[]={"iter","iter_mut","into_iter","chars","bytes","lines","split","keys","values","into_values","into_keys","char_indices","values_mut","split_whitespace",
-        "split_ascii_whitespace","splitn","rsplitn","rsplit","split_inclusive","split_terminator","matches","match_indices","windows","chunks","chunks_exact","rchunks","chunk_by","drain","drain__","splice__","extract_if__","split_by__","splitn_by__","rsplitn_by__","rsplit_by__","split_inclusive_by__",
+        "split_ascii_whitespace","splitn","rsplitn","rsplit","split_inclusive","split_terminator","matches","match_indices","windows","chunks","chunks_exact","chunks_mut","chunks_exact_mut","rchunks_mut","split_mut","from_end__","rchunks","chunk_by","drain","drain__","splice__","extract_if__","split_by__","splitn_by__","rsplitn_by__","rsplit_by__","split_inclusive_by__",
         "rsplit_terminator","rmatches","rmatch_indices","encode_utf16",NULL};
     if (!e) return false;
     if (e->each) return true;
@@ -1007,7 +1007,9 @@ static Chain *chain(X *x,Expr *e) {
         if (f->kind==EXPR_RANGE) { before(x,s->state,true,NULL,f->lhs); if (f->rhs) { s->end=fresh(x,"end"); before(x,s->end,false,NULL,f->rhs); } }
         else {
             s->list=fresh(x,"list"); Expr *of=lent_list(x,f);
-            if (of) { before(x,s->list,false,NULL,un(x,TOK_AMP,of,false)); before(x,s->state,true,NULL,num(x,0,"usize")); }
+            if (!of && f->kind==EXPR_UNARY && f->op==TOK_AMP) of=f,s->changes=true;  /* `&mut v` and `v.iter_mut()`: each is changed where it is */
+            if (!of && f->kind==EXPR_METHOD_CALL && eq(f->method_name,"iter_mut") && !f->arg_count && from_library(x,f) && !is_map(x,receiver(f))) { of=receiver(f); s->changes=true; if (of->kind!=EXPR_UNARY || of->op!=TOK_AMP) of=un(x,TOK_AMP,of,true); }
+            if (of) { before(x,s->list,false,NULL,s->changes?of:un(x,TOK_AMP,of,false)); before(x,s->state,true,NULL,num(x,0,"usize")); }
             else {  /* taken from the end, so it is turned round first */
                 if (iterates(x,f)) f=collected(x,chain(x,f));
                 else { char *t=x->v->type_of(x->v->sema,f); if (t && (*t=='[' || *t=='&')) { Chain *each=arena_alloc(x->a,sizeof(*each)); *each=(Chain){.from=f,.at=f->span}; f=collected(x,each); } }  /* an array cannot get shorter */
@@ -1196,7 +1198,7 @@ static void step(X *x,Stage *s,Elem v,End *end) {
             run(x,match2(x,method(x,id(x,s->list),"pop",NULL,NULL),variant(x,"Some",w),inner(x,s->next,(Elem){NULL,both,NULL},end),variant(x,"None",NULL),leaving(x,s->home))); return;
         }
         Expr *in=block(x),*cur=x->cur,*at=id(x,s->state); x->cur=in;
-        let(x,w,false,NULL,s->list?un(x,TOK_AMP,two(x,EXPR_INDEX,TOK_EOF,id(x,s->list),at),false):at);
+        let(x,w,false,NULL,s->list?un(x,TOK_AMP,two(x,EXPR_INDEX,TOK_EOF,id(x,s->list),at),s->changes):at);
         set(x,s->state,TOK_PLUSEQ,num(x,1,s->list?"usize":NULL)); step(x,s->next,(Elem){NULL,both,NULL},end); x->cur=cur;
         if (s->list) run(x,when(x,two(x,EXPR_BINARY,TOK_LT,id(x,s->state),method(x,id(x,s->list),"len",NULL,NULL)),in,leaving(x,s->home)));
         else if (s->end) run(x,when(x,two(x,EXPR_BINARY,s->f->range_inclusive?TOK_LE:TOK_LT,id(x,s->state),id(x,s->end)),in,leaving(x,s->home)));
@@ -1702,6 +1704,9 @@ static const char ready_text[]=
     " fn split_inclusive(&self, f: impl FnMut(char) -> bool) -> Vec<String> { let mut out = Vec::new(); let mut from = 0usize; for (at, c) in self.char_indices() { if f(c) { let to = at + " WIDE "; out.push(self.slice(from, to)); from = to; } } if from < self.len() { out.push(self.slice(from)); } out }\n"
     " fn rsplit(&self, f: impl FnMut(char) -> bool) -> Vec<String> { let mut out = Vec::new(); let mut from = 0usize; for (at, c) in self.char_indices() { if f(c) { out.push(self.slice(from, at)); from = at + " WIDE "; } } out.push(self.slice(from)); out.reverse(); out }\n"
     " fn splitn(&self, n: usize, f: impl FnMut(char) -> bool) -> Vec<String> { let mut out = Vec::new(); let mut from = 0usize; if n == 0 { return out; } for (at, c) in self.char_indices() { if out.len() + 1 >= n { break; } if f(c) { out.push(self.slice(from, at)); from = at + " WIDE "; } } out.push(self.slice(from)); out }\n"
+    " fn rsplitn(&self, n: usize, f: impl FnMut(char) -> bool) -> Vec<String> { let mut out = Vec::new(); if n == 0 { return out; } let mut cuts: Vec<(usize, usize)> = Vec::new(); for (at, c) in self.char_indices() { if f(c) { cuts.push((at, at + " WIDE ")); } } let mut to = self.len(); let mut i = cuts.len(); while i > 0 && out.len() + 1 < n { i -= 1; out.push(self.slice(cuts[i].1, to)); to = cuts[i].0; } out.push(self.slice(0, to)); out }\n"
+    " fn rsplit_once(&self, f: impl FnMut(char) -> bool) -> Option<(String, String)> { let mut from = 0usize; let mut to = 0usize; for (at, c) in self.char_indices() { if f(c) { from = at; to = at + " WIDE "; } } if to == 0 { return None; } Some((self.slice(0, from), self.slice(to))) }\n"
+    " fn match_indices(&self, f: impl FnMut(char) -> bool) -> Vec<(usize, String)> { let mut out = Vec::new(); for (at, c) in self.char_indices() { if f(c) { out.push((at, self.slice(at, at + " WIDE "))); } } out }\n"
     " fn split_once(&self, f: impl FnMut(char) -> bool) -> Option<(String, String)> { for (at, c) in self.char_indices() { if f(c) { return Some((self.slice(0, at), self.slice(at + " WIDE "))); } } None }\n"
     " fn matches(&self, f: impl FnMut(char) -> bool) -> Vec<String> { let mut out = Vec::new(); for (at, c) in self.char_indices() { if f(c) { out.push(self.slice(at, at + " WIDE ")); } } out }\n"
     " fn find(&self, f: impl FnMut(char) -> bool) -> Option<usize> { for (at, c) in self.char_indices() { if f(c) { return Some(at); } } None }\n"
@@ -1744,7 +1749,7 @@ static Expr *any_of(X *x,Expr *f) {
 }
 static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refers,bool library);
 static bool expand_ready(const ClosureEnv *v,Expr *e) {
-    static const char *const names[]={"split","split_terminator","split_inclusive","rsplit","splitn","split_once","matches","find","rfind","contains","starts_with","ends_with","strip_prefix","strip_suffix",
+    static const char *const names[]={"split","split_terminator","split_inclusive","rsplit","splitn","rsplitn","split_once","rsplit_once","matches","match_indices","find","rfind","contains","starts_with","ends_with","strip_prefix","strip_suffix",
         "trim_start_matches","trim_end_matches","trim_matches","binary_search_by","binary_search_by_key","partition_point","get_or_insert_with","retain",NULL};
     const char *n=e->method_name; Expr *f=e->arg_count?e->args[e->arg_count-1]:NULL,*g;
     if (e->kind!=EXPR_METHOD_CALL || !f || !one_of(n,names)) return false;

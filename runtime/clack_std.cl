@@ -62,7 +62,6 @@ extern "C" {
     #[axiom] fn clack_std_fs_write_text(p: &str, s: &str) -> i64;
     #[axiom] fn clack_std_pure_until(from: &[u8], at: usize, to: usize, end: u8, out: &mut Vec<u8>) -> usize;
     #[axiom] fn clack_std_pure_append(out: &mut Vec<u8>, b: &[u8]);
-    #[axiom] fn clack_std_pure_place(at: *const u8) -> usize;
     #[axiom] fn clack_std_pure_see(b: &[u8], at: usize, to: usize) -> Vec<u8>;
     #[axiom] fn clack_std_pure_see_text(s: &str, at: usize) -> Vec<u8>;
     #[axiom] fn clack_std_buf_see(b: i64, out: &mut Vec<u8>) -> i64;
@@ -78,6 +77,8 @@ extern "C" {
     #[axiom] fn clack_std_lock_take(m: i64, alone: i64, wait: bool) -> bool;
     #[axiom] fn clack_std_lock_give(m: i64);
     #[axiom] fn clack_std_lock_drop(m: i64);
+    #[axiom] fn clack_std_lock_bad(m: i64, forget: bool) -> bool;
+    #[axiom] fn clack_std_panicking() -> bool;
     #[axiom] fn clack_std_gate_new() -> i64;
     #[axiom] fn clack_std_gate_take(h: i64, alone: bool, wait: bool) -> bool;
     #[axiom] fn clack_std_gate_give(h: i64);
@@ -785,14 +786,14 @@ impl<R: BufRead> BufRead for &mut R {
 }
 
 impl<R: Read> Read for Box<R> {
-    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { self.v[0].read(out) }
-    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { self.v[0].read_to_end(out) }
-    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> { self.v[0].read_exact(out) }
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { (**self).read(out) }
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { (**self).read_to_end(out) }
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> { (**self).read_exact(out) }
 }
 impl<R: BufRead> BufRead for Box<R> {
-    fn fill_buf(&mut self) -> Result<&[u8], Error> { self.v[0].fill_buf() }
-    fn consume(&mut self, n: usize) { self.v[0].consume(n); }
-    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> { self.v[0].read_until(end, out) }
+    fn fill_buf(&mut self) -> Result<&[u8], Error> { (**self).fill_buf() }
+    fn consume(&mut self, n: usize) { (**self).consume(n); }
+    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> { (**self).read_until(end, out) }
 }
 // What `text.as_bytes()` gives is a list of its own here; reading takes from its front.
 impl Read for Vec<u8> {
@@ -921,10 +922,20 @@ impl<W: Write> Write for &mut W {
     fn flush(&mut self) -> Result<(), Error> { (**self).flush() }
 }
 impl<W: Write> Write for Box<W> {
-    fn write(&mut self, b: &[u8]) -> Result<usize, Error> { self.v[0].write(b) }
-    fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { self.v[0].write_all(b) }
-    fn write_str(&mut self, s: &str) -> Result<(), Error> { self.v[0].write_str(s) }
-    fn flush(&mut self) -> Result<(), Error> { self.v[0].flush() }
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> { (**self).write(b) }
+    fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { (**self).write_all(b) }
+    fn write_str(&mut self, s: &str) -> Result<(), Error> { (**self).write_str(s) }
+    fn flush(&mut self) -> Result<(), Error> { (**self).flush() }
+}
+// A `&mut [u8]` is written over from its start on, and goes on behind that.
+impl Write for &mut [u8] {
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> {
+        let all = mem__take(self); let n = std__least(all.len(), b.len()); let (now, rest) = all.split_at_mut(n);
+        for i in 0..n { now[i] = b[i]; }
+        *self = rest;
+        Ok(n)
+    }
+    fn flush(&mut self) -> Result<(), Error> { Ok(()) }
 }
 impl Write for Vec<u8> {
     fn write(&mut self, b: &[u8]) -> Result<usize, Error> { clack_std_pure_append(self, b); Ok(b.len()) }
@@ -1574,6 +1585,7 @@ impl Debug for NonZeroUsize { fn fmt(&self, f: &mut Formatter) -> Result<(), Fmt
 
 //@mod std::thread
 pub fn thread__sleep(d: Duration) { clack_std_time_sleep(d.secs, d.nanos); }
+pub fn thread__panicking() -> bool { clack_std_panicking() }
 pub fn thread__yield_now() { clack_std_thread_yield(); }
 // Every thread has the same stack here, so `stack_size` changes nothing.
 pub struct Builder { name: Option<String> }
@@ -2204,34 +2216,43 @@ impl<T> Weak<T> {
 impl<T> Clone for Weak<T> { fn clone(&self) -> Weak<T> { if self.n != 0 { clack_std_count_add(self.n, 1); } Weak { v: self.v.alias__(), n: self.n } } }
 impl<T> Drop for Weak<T> { fn drop(&mut self) { if self.n != 0 { clack_std_count_drop(self.n, 1); } self.v.forget__(); } }
 
-// There is no poisoning: a panic ends the program, so no lock is left behind by one. `lock()` gives a Result all the same.
+// A task that panics while it may change what is in a lock leaves it poisoned, as in Rust: `lock()` gives an Err with the guard in it.
 #[derive(Clone)]
 pub struct PoisonError<G> { inner: Vec<G> }
 //@name std::sync::LockResult PoisonError
 
-impl<G> PoisonError<G> { pub fn into_inner(self) -> G { let mut me = self; me.inner.remove(0) } }
+impl<G> PoisonError<G> {
+    pub fn new(g: G) -> PoisonError<G> { PoisonError { inner: vec![g] } }
+    pub fn into_inner(self) -> G { let mut me = self; me.inner.remove(0) }
+    pub fn get_ref(&self) -> &G { &self.inner[0] }
+    pub fn get_mut(&mut self) -> &mut G { &mut self.inner[0] }
+}
+fn sync__lent__<T>(g: MutexGuard<T>) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { if clack_std_lock_bad(g.m, false) { Err(PoisonError::new(g)) } else { Ok(g) } }
+fn sync__tried__<T>(g: MutexGuard<T>) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_bad(g.m, false) { Err(TryLockError::Poisoned(PoisonError::new(g))) } else { Ok(g) } }
 impl<G> Display for PoisonError<G> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("poisoned lock: another task failed inside") } }
 impl<G> Debug for PoisonError<G> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("PoisonError { .. }") } }
 
 pub enum TryLockError<G> { Poisoned(PoisonError<G>), WouldBlock }
-impl<G> Display for TryLockError<G> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("try_lock failed because the operation would block") } }
-impl<G> Debug for TryLockError<G> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("WouldBlock") } }
+impl<G> Display for TryLockError<G> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(match self { TryLockError::Poisoned(_) => "poisoned lock: another task failed inside", TryLockError::WouldBlock => "try_lock failed because the operation would block" }) } }
+impl<G> Debug for TryLockError<G> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(match self { TryLockError::Poisoned(_) => "Poisoned(..)", TryLockError::WouldBlock => "WouldBlock" }) } }
 
 pub struct Mutex<T> { v: Vec<T>, m: i64 }
 
 impl<T> Mutex<T> {
     pub fn new(x: T) -> Mutex<T> { Mutex { v: vec![x], m: clack_std_lock_new(false) } }
-    pub fn lock(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_lock_take(self.m, 1, true); Ok(MutexGuard { v: self.v.alias__(), m: self.m }) }
-    pub fn try_lock(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_take(self.m, 1, false) { Ok(MutexGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
-    pub fn get_mut(&mut self) -> Result<&mut T, PoisonError<i64>> { Ok(&mut self.v[0]) }
-    pub fn into_inner(self) -> Result<T, PoisonError<T>> { let mut me = self; Ok(me.v.remove(0)) }
-    pub fn is_poisoned(&self) -> bool { false }
+    pub fn lock(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_lock_take(self.m, 1, true); sync__lent__(MutexGuard { v: self.v.alias__(), m: self.m }) }
+    pub fn try_lock(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_take(self.m, 1, false) { sync__tried__(MutexGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn get_mut(&mut self) -> Result<&mut T, PoisonError<&mut T>> { if clack_std_lock_bad(self.m, false) { Err(PoisonError::new(&mut self.v[0])) } else { Ok(&mut self.v[0]) } }
+    pub fn into_inner(self) -> Result<T, PoisonError<T>> { let mut me = self; let x = me.v.remove(0); if clack_std_lock_bad(me.m, false) { Err(PoisonError::new(x)) } else { Ok(x) } }
+    pub fn is_poisoned(&self) -> bool { clack_std_lock_bad(self.m, false) }
+    pub fn clear_poison(&self) { clack_std_lock_bad(self.m, true); }
 }
 impl<T> Drop for Mutex<T> { fn drop(&mut self) { clack_std_lock_drop(self.m); } }
 impl<T: Default> Default for Mutex<T> { fn default() -> Mutex<T> { Mutex::new(Default::default()) } }
-impl<T: Debug> Debug for Mutex<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.debug_struct("Mutex").field("data", &self.v[0]).field("poisoned", &false).finish_non_exhaustive() } }
+impl<T: Debug> Debug for Mutex<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.debug_struct("Mutex").field("data", &self.v[0]).field("poisoned", &self.is_poisoned()).finish_non_exhaustive() } }
 
 #[pointer]
+#[lent]
 pub struct MutexGuard<T> { v: Vec<T>, m: i64 }
 //@name std::sync::RwLockReadGuard MutexGuard
 //@name std::sync::RwLockWriteGuard MutexGuard
@@ -2243,14 +2264,18 @@ pub struct RwLock<T> { v: Vec<T>, m: i64 }
 
 impl<T> RwLock<T> {
     pub fn new(x: T) -> RwLock<T> { RwLock { v: vec![x], m: clack_std_lock_new(true) } }
-    pub fn read(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_lock_take(self.m, 0, true); Ok(MutexGuard { v: self.v.alias__(), m: self.m }) }
-    pub fn write(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_lock_take(self.m, 1, true); Ok(MutexGuard { v: self.v.alias__(), m: self.m }) }
-    pub fn try_read(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_take(self.m, 0, false) { Ok(MutexGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
-    pub fn try_write(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_take(self.m, 1, false) { Ok(MutexGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
-    pub fn into_inner(self) -> Result<T, PoisonError<T>> { let mut me = self; Ok(me.v.remove(0)) }
+    pub fn read(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_lock_take(self.m, 0, true); sync__lent__(MutexGuard { v: self.v.alias__(), m: self.m }) }
+    pub fn write(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_lock_take(self.m, 1, true); sync__lent__(MutexGuard { v: self.v.alias__(), m: self.m }) }
+    pub fn try_read(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_take(self.m, 0, false) { sync__tried__(MutexGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn try_write(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_take(self.m, 1, false) { sync__tried__(MutexGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn into_inner(self) -> Result<T, PoisonError<T>> { let mut me = self; let x = me.v.remove(0); if clack_std_lock_bad(me.m, false) { Err(PoisonError::new(x)) } else { Ok(x) } }
+    pub fn get_mut(&mut self) -> Result<&mut T, PoisonError<&mut T>> { if clack_std_lock_bad(self.m, false) { Err(PoisonError::new(&mut self.v[0])) } else { Ok(&mut self.v[0]) } }
+    pub fn is_poisoned(&self) -> bool { clack_std_lock_bad(self.m, false) }
+    pub fn clear_poison(&self) { clack_std_lock_bad(self.m, true); }
 }
 impl<T> Drop for RwLock<T> { fn drop(&mut self) { clack_std_lock_drop(self.m); } }
 impl<T: Default> Default for RwLock<T> { fn default() -> RwLock<T> { RwLock::new(Default::default()) } }
+impl<T: Debug> Debug for RwLock<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.debug_struct("RwLock").field("data", &self.v[0]).field("poisoned", &self.is_poisoned()).finish_non_exhaustive() } }
 
 pub struct WaitTimeoutResult { out: bool }
 impl WaitTimeoutResult { pub fn timed_out(&self) -> bool { self.out } }
@@ -2261,11 +2286,12 @@ impl Condvar {
     pub fn new() -> Condvar { Condvar { c: clack_std_cond_new() } }
     pub fn notify_one(&self) { clack_std_cond_wake(self.c, false); }
     pub fn notify_all(&self) { clack_std_cond_wake(self.c, true); }
-    pub fn wait<T>(&self, g: MutexGuard<T>) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_cond_wait(self.c, g.m, -1); Ok(g) }
+    pub fn wait<T>(&self, g: MutexGuard<T>) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_cond_wait(self.c, g.m, -1); sync__lent__(g) }
     pub fn wait_timeout<T>(&self, g: MutexGuard<T>, d: Duration) -> Result<(MutexGuard<T>, WaitTimeoutResult), PoisonError<(MutexGuard<T>, WaitTimeoutResult)>> {
         let ns = match std__in_ns(d) { Some(n) => n, None => 9223372036854775807 };
         let woken = clack_std_cond_wait(self.c, g.m, ns);
-        Ok((g, WaitTimeoutResult { out: !woken }))
+        let bad = clack_std_lock_bad(g.m, false); let both = (g, WaitTimeoutResult { out: !woken });
+        if bad { Err(PoisonError::new(both)) } else { Ok(both) }
     }
 }
 impl Drop for Condvar { fn drop(&mut self) { clack_std_cond_drop(self.c); } }
@@ -2311,6 +2337,7 @@ impl<T> TaskRwLock<T> {
 }
 impl<T> Drop for TaskRwLock<T> { fn drop(&mut self) { clack_std_gate_drop(self.m); } }
 #[pointer]
+#[lent]
 pub struct TaskGuard<T> { v: Vec<T>, m: i64 }
 //@name std::task::MutexGuard TaskGuard
 //@name std::task::RwLockReadGuard TaskGuard
@@ -2805,11 +2832,13 @@ pub fn thread__with_borrow<T, R>(x: &RefCell<T>, f: impl FnOnce(&T) -> R) -> R {
 pub fn thread__with_borrow_mut<T, R>(x: &RefCell<T>, f: impl FnOnce(&mut T) -> R) -> R { let mut held = x.borrow_mut(); f(&mut held.v[0]) }
 
 #[pointer]
+#[lent]
 pub struct Ref<T> { v: Vec<T>, lent: Vec<i64> }
 impl<T> Drop for Ref<T> { fn drop(&mut self) { std__lend(&self.lent, -1); self.v.forget__(); self.lent.forget__(); } }
 impl<T: Display> Display for Ref<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
 impl<T: Debug> Debug for Ref<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
 #[pointer]
+#[lent]
 pub struct RefMut<T> { v: Vec<T>, lent: Vec<i64> }
 impl<T> Drop for RefMut<T> { fn drop(&mut self) { std__lend(&self.lent, 1); self.v.forget__(); self.lent.forget__(); } }
 impl<T: Display> Display for RefMut<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
@@ -3074,12 +3103,6 @@ impl Debug for Utf8Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtErr
 impl Error for Utf8Error {}
 pub fn str__from_utf8(b: &[u8]) -> Result<String, Utf8Error> { let at = clack_std_pure_utf8_to(b); if at == b.len() { Ok(clack_std_pure_text(b)) } else { Err(Utf8Error { at: at, more: clack_std_pure_utf8_more(b, at) }) } }
 
-//@mod std::boxed
-// A value that nobody drops: it is there as long as the program runs.
-pub fn boxed__leak<T>(b: Box<T>) -> &'static mut T {
-    let mut kept: Vec<T> = Vec::new(); kept.push(*b); let at = unsafe { clack_std_pure_place(kept.as_ptr().cast()) }; kept.forget__();
-    let all: &'static mut [T] = unsafe { std::slice::from_raw_parts_mut(at as *mut T, 1) }; &mut all[0]
-}
 //@mod std::mem
 pub fn mem__swap<T>(a: &mut T, b: &mut T) { swap__(a, b); }
 pub fn mem__replace<T>(a: &mut T, b: T) -> T { let mut x = b; swap__(a, &mut x); x }

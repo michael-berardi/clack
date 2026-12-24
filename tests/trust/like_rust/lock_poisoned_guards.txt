@@ -1,0 +1,8 @@
+Mutex { data: [1], poisoned: false, .. }
+4
+bad 4
+6
+panicking true
+Mutex { data: [1, 2], poisoned: false, .. } false
+true true
+poisoned lock: another task failed inside PoisonError { .. } 0
