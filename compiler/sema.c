@@ -1627,6 +1627,7 @@ static bool written_in(Sema *s,Span at,int package) {
     return false;
 }
 static void for_all_to_use(Sema *s,Item *it,const char *here,Expr *e) {
+    if (e && e->names_item && it->span.file_id==s->library_file) return;  /* the compiler wrote the call: a name that is written was asked about before */
     if (s->packages && !(e && e->handed_over) && !it->is_pub && it->package!=package_of(s,here) && !(e && e->span.file_id && written_in(s,e->span,it->package)))
         error(s,"CL3011",e?e->span:(Span){0},"private to its package; only what is marked `pub` can be used from another",it->source_name);
 }
@@ -1963,6 +1964,7 @@ static char *call(Sema *s,Expr *e) {
     Item *f=method?e->of_lists?NULL:e->means && eq(e->means->name,name)?e->means:named_method(s,name,recv,&vague):macro || before?NULL:named_fn(s,target?target:e,name,true),*ext=NULL;
     if (f && !method && f->is_method && f->param_count && f->params[0].is_self && e->arg_count==f->param_count && target->path_len>1) {  /* `Type::method(x, ..)` is `x.method(..)` */
         char *owner=target->path_segs[target->path_len-2];
+        e->handed_over|=target->handed_over;
         e->kind=EXPR_METHOD_CALL; e->method_name=e->str_val=f->name; e->callee=e->args[0]; e->lhs=NULL; e->args++; e->arg_count--;
         char *r=call(s,e),*t=e->callee->resolved_type; while (t && *t=='&') t=deref(t);
         Item *of=type_named(s,owner);
