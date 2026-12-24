@@ -23,6 +23,8 @@ static Item *struct_at(const SemaProgram *s,int i) { return i<s->struct_count?s-
 static Item *enum_at(const SemaProgram *s,int i) { return i<s->struct_count?NULL:s->all_enums[i-s->struct_count]; }
 typedef struct Scope { int id; struct Scope *prev; } Scope;
 typedef struct Loop { int head,exit; Scope *scope; struct Loop *outer; } Loop;
+/* An `async` block that runs where it is written: `return` and `?` in it go to its end. */
+typedef struct Within { int end,dst; Scope *scope; TypeExpr *want; } Within;
 typedef struct {
     Arena *a;
     const SemaProgram *s;
@@ -34,6 +36,7 @@ typedef struct {
     TypeExpr *want;  /* the declared type of the place the next expression goes to; NULL where nothing is declared */
     struct Late *late;
     Expr *done; int done_x;  /* an expression that has been lowered already, and where its value is */
+    Within *within;
 } Lower;
 /* The first value that cannot leave the place it is in. Said last: where the same value also conflicts with another use, that is the better answer. */
 typedef struct Late { Expr *at; bool known,clone; struct Task *tasks,**last; int task_count; } Late;
@@ -491,6 +494,14 @@ static void cleanup(Lower *l,Scope *until,int keep,Expr *e) {
 }
 static void finish(Lower *l,int value,Expr *e) {
     if (!open_block(l)) return;
+    if (l->within) {
+        if (value<0) emit(l,MIR_NOP,l->within->dst,-1,-1,e);
+        else if (e->kind!=EXPR_TRY) transfer(l,l->within->dst,value,e);
+        else emit(l,l->f->locals[value].is_copy?MIR_ASSIGN:MIR_MOVE,l->within->dst,value,-1,e);
+        cleanup(l,l->within->scope,-1,e);
+        jump(l,l->within->end);
+        return;
+    }
     Item *f=l->f->ast_item;
     for (int i=0;i<f->ensures_count;i++) emit(l,MIR_ENSURE,-1,value,-1,f->ensures_clauses[i]);
     cleanup(l,NULL,value,e);
@@ -754,6 +765,17 @@ static void discard(Lower *l,int v,Expr *e) {
     if (v>=0 && open_block(l)) emit(l,l->f->locals[v].is_copy?MIR_NOP:MIR_DROP,-1,v,-1,e);
 }
 static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
+    if (e->async_exit) {
+        Within *around=l->within,here; Loop *loop=l->loop;
+        here=(Within){.dst=temp(l,e),.end=block(l),.scope=l->scope,.want=want};
+        l->within=&here; l->loop=NULL; e->async_exit=false;
+        int r=lower_block(l,e,want);
+        e->async_exit=true;
+        if (r>=0) transfer(l,here.dst,r,e); else if (open_block(l)) emit(l,MIR_NOP,here.dst,-1,-1,e);
+        jump(l,here.end);
+        l->b=here.end; l->within=around; l->loop=loop;
+        return here.dst;
+    }
     Scope *outer=l->scope;
     for (int i=0;i<e->stmt_count && open_block(l);i++) {
         Stmt *st=e->stmts[i]; if (!st) continue;
@@ -1550,7 +1572,7 @@ static int lower_any(Lower *l,Expr *e) {
     case EXPR_IF: return lower_if(l,e,false,want);
     case EXPR_MATCH: return lower_match(l,e,want);
     case EXPR_WHILE: case EXPR_LOOP: case EXPR_FOR: return lower_loop(l,e);
-    case EXPR_RETURN: x=lower_value(l,operand(e),l->f->ast_item->ret_type); finish(l,x,e); return -1;
+    case EXPR_RETURN: x=lower_value(l,operand(e),l->within?l->within->want:l->f->ast_item->ret_type); finish(l,x,e); return -1;
     case EXPR_CONTINUE: case EXPR_BREAK:
         if (l->loop) {
             cleanup(l,l->loop->scope,-1,e);
@@ -1621,7 +1643,7 @@ static int lower_any(Lower *l,Expr *e) {
             int ok=block(l),err=block(l);
             branch(l,-1,NULL,ok,err); l->b=err;
             /* What leaves the function is `None` or the error, never what the good value would have referred to. */
-            TypeExpr *all=behind_refs(full_type(l,x)),*back=l->f->ast_item->ret_type; Seen seen={.n=0},more={.n=0};
+            TypeExpr *all=behind_refs(full_type(l,x)),*back=l->within?l->within->want:l->f->ast_item->ret_type; Seen seen={.n=0},more={.n=0};
             bool bare=x>=0 && !l->f->locals[x].is_linear && ((all && all->kind==TY_NAMED && (eq(all->name,"Option") ||
                 (eq(all->name,"Result") && all->arg_count>1 && !type_refs(l->s,all->args[1],&seen)))) || (back && !type_refs(l->s,back,&more)));
             int out=x;

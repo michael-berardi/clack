@@ -57,6 +57,7 @@ typedef struct {
     Drop *stop_mark; Text stop_label;  /* the operation of task::timeout around this, if any */
     struct Queued *queued;             /* task bodies to be written */
     bool probing; Text probed;         /* only finding out what a task body returns */
+    Text at_end, leaving, returns;     /* of the `async` block around this that `return` goes to the end of: its label and its variables */
     StrBuf *out;
     Def *defs;
     Binding *vars, *params, *old;
@@ -733,7 +734,7 @@ static void cleanup(CG *g,Drop *mark) {
 /* A `return` does not repeat the releases of every scope it leaves. It goes to where the innermost of them releases the same things at
  * its end, and from there to the next one out, until nothing is left. */
 static Text next_out(CG *g,Drop *d) {
-    if (d==g->return_mark) return "cl_return";
+    if (d==g->return_mark) return g->at_end?g->at_end:"cl_return";
     if (!d->label) d->label=fmt(g,"cl_out%d",++g->serial);
     return d->label;
 }
@@ -744,7 +745,7 @@ static void leave(CG *g,Drop *mark) {
         if (!g->dead || through) drop(g,d->value);
     }
     g->drops=mark;
-    if (through) line(g,g->dead?"goto %s;":"if (cl_leaving) goto %s;",next_out(g,mark));
+    if (through) line(g,"%s",g->dead?fmt(g,"goto %s;",next_out(g,mark)):fmt(g,"if (%s) goto %s;",g->leaving?g->leaving:"cl_leaving",next_out(g,mark)));
 }
 static Value local(CG *g,Text t,Text init) {
     if (empty(t)) { if (init) line(g,"%s;",init); return unit(); }
@@ -3359,10 +3360,28 @@ static Value loop(CG *g,Expr *e) {
     leave(g,mark);
     return unit();
 }
+/* Whether a part of the type is not known. */
+static bool gaps(Text t) {
+    if (t && strstr(t,"i64$")) return true;
+    for (Text at=t;at && (at=strchr(at,'_'));at++)
+        if ((at==t || !(isalnum((unsigned char)at[-1]) || at[-1]=='_')) && !(isalnum((unsigned char)at[1]) || at[1]=='_')) return true;
+    return !known(t);
+}
+/* What two places say of one type: `Result<i64,_>` and `Result<_,String>`. */
+static Text both(CG *g,Text a,Text b) {
+    if (!gaps(a) || !known(b)) return a;
+    if (!known(a) || (open_itself(a) && !open_itself(b))) return b;
+    size_t n=strcspn(a,"<");
+    if (a[n]!='<' || n!=strcspn(b,"<") || strncmp(a,b,n)) return a;
+    Text args="";
+    for (int i=0;arg(g,a,i);i++) { if (!arg(g,b,i)) return a; args=join_arg(g,args,both(g,arg(g,a,i),arg(g,b,i))); }
+    return canon(g,fmt(g,"%.*s<%s>",(int)n,a,args));
+}
 static void do_return(CG *g,Value x) {
-    if (!empty(g->ret) && !empty(x.type)) line(g,"cl_result = %s;",transfer(g,x).code);
+    if (g->probing) g->probed=both(g,g->probed,x.type);
+    if (!empty(g->ret) && !empty(x.type)) line(g,"%s = %s;",g->returns?g->returns:"cl_result",transfer(g,x).code);
     else discard(g,x);
-    if (g->drops!=g->return_mark) { line(g,"cl_leaving = true;"); g->unwinds=true; }
+    if (g->drops!=g->return_mark) { line(g,"%s = true;",g->leaving?g->leaving:"cl_leaving"); g->unwinds=true; }
     line(g,"goto %s;",next_out(g,g->drops));
     g->has_return=true; g->dead=true;
 }
@@ -3388,6 +3407,7 @@ static Value try_expr(CG *g,Expr *e) {
     bool opt=option(x.type);
     line(g,"if (!%s.%s) {",x.code,opt?"is_some":"is_ok"); g->indent++;
     Drop *mark=g->drops; bool dead=g->dead;
+    if (g->probing && !opt) g->probed=both(g,g->probed,fmt(g,"Result<_,%s>",arg(g,x.type,1)));
     if (result(g->ret) || option(g->ret)) {
         Value fail=tmp(g,g->ret,NULL);
         if (result(g->ret)) {
@@ -3453,6 +3473,46 @@ static Value unary(CG *g,Expr *e,Text want) {
     if ((e->op==TOK_TILDE || e->op==TOK_BANG) && !integer(a.type)) { error(g,e->span,fmt(g,"`%s` is for whole numbers%s, and this is %s",e->op==TOK_BANG?"!":"~",e->op==TOK_BANG?" and bool":"",a.type)); return a; }
     if (e->op==TOK_TILDE || e->op==TOK_BANG) return val(a.type,fmt(g,"((%s)~(%s))",ctype(g,a.type),a.code));
     return a;
+}
+/* An `async` block with `?` or `return` in it, which go to its end. */
+static Value async_block(CG *g,Expr *e,Text want) {
+    CG was=*g;
+    if (g->probing || gaps(want)) {
+        want=e->async_type;
+        if (!want) {
+            CG t=*g;
+            t.forwards=t.types=t.protos=t.helpers=t.body=(StrBuf){0}; t.out=&t.body; t.diags=NULL; t.queued=NULL; t.probing=true; t.probed=NULL;
+            t.return_mark=t.drops; t.ret="()"; t.at_end=t.leaving=t.returns="cl_none";
+            Value tail=block(&t,e,NULL);
+            if (!t.dead) t.probed=both(&t,tail.type,t.probed);
+            g->mem=t.mem; g->mir_of=t.mir_of; g->mir_cap=t.mir_cap; g->open=t.open; g->learnt|=t.learnt; g->serial=t.serial;
+            sb_free(&t.forwards); sb_free(&t.types); sb_free(&t.protos); sb_free(&t.helpers); sb_free(&t.body);
+            want=t.probed?t.probed:"()";
+            if (gaps(want) && !strstr(want,"i64$")) { error(g,e->span,"what this `async` block gives is not known here; write its type: `let x: Result<T, E> = async { .. }.await`"); return unit(); }
+            if (!strstr(want,"i64$")) e->async_type=want;
+        }
+        was=*g;
+    }
+    bool nothing=empty(want);
+    g->returns=fresh(g); g->at_end=fresh(g); g->leaving=fresh(g);
+    g->ret=want; g->return_mark=g->drops; g->has_return=g->unwinds=false; g->probing=false;
+    Text result=g->returns; size_t at=g->out->len;
+    line(g,"{"); g->indent++;
+    Value tail=block(g,e,want);
+    if (!g->dead) tail=given_up(g,tail);
+    if (!nothing && !empty(tail.type)) line(g,"%s = %s;",result,transfer(g,tail).code);
+    else discard(g,tail);
+    leave(g,g->return_mark);
+    if (g->has_return) line(g,"%s: ;",g->at_end);
+    g->indent--; line(g,"}");
+    if (g->unwinds) sb_insert(g->out,at,fmt(g,"    bool %s = false;\n",g->leaving));
+    if (!nothing) sb_insert(g->out,at,fmt(g,"    %s %s = {0};\n",ctype(g,want),result));
+    g->returns=was.returns; g->at_end=was.at_end; g->leaving=was.leaving; g->ret=was.ret; g->return_mark=was.return_mark;
+    g->has_return=was.has_return; g->unwinds=was.unwinds; g->dead=was.dead; g->probing=was.probing;
+    if (nothing) return unit();
+    Value r=track(g,val(want,result));
+    r.movable=managed(g,want);
+    return r;
 }
 static Value expr_here(CG *g,Expr *e,Text want) {
     if (!e) return unit();
@@ -3532,7 +3592,7 @@ static Value expr_here(CG *g,Expr *e,Text want) {
         }
         return tmp(g,canon(g,fmt(g,"Tuple<%s>",types)),fmt(g,"{ %s }",args));
     }
-    case EXPR_BLOCK:case EXPR_UNSAFE:return block(g,e,want);
+    case EXPR_BLOCK:case EXPR_UNSAFE:return e->async_exit?async_block(g,e,want):block(g,e,want);
     case EXPR_IF:case EXPR_MATCH:return branch(g,e,want);
     case EXPR_WHILE:case EXPR_LOOP:case EXPR_FOR:return loop(g,e);
     case EXPR_RETURN: {
@@ -3622,7 +3682,7 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
     }
     if (!task->ret_type && task->body->tail_expr) {
         Text found=body_type(g,task);
-        if (!found || strchr(found,'_')) {
+        if (gaps(found)) {
             error(g,e->span,"what this task returns is not known here; write it: `let h: JoinHandle<T> = task::spawn(..)`");
             return unit();
         }
@@ -3699,8 +3759,11 @@ static void stop_point(CG *g) {
     line(g,"if (clack_stopped()) {"); g->indent++;
     for (Drop *d=g->drops;d!=g->stop_mark;d=d->next) drop(g,d->value);
     if (g->stop_label) line(g,"goto %s;",g->stop_label);
-    else if (empty(g->ret)) line(g,"return;");
-    else line(g,"return (%s){0};",ctype(g,g->ret));
+    else {
+        Text ret=ret_type(g,g->fn,g->owner);  /* not that of an `async` block around this */
+        if (empty(ret)) line(g,"return;");
+        else line(g,"return (%s){0};",ctype(g,ret));
+    }
     g->indent--; line(g,"}");
 }
 /* The operation of task::timeout: leaving it early goes to its end, with a zero value that is never looked at. */
@@ -3759,7 +3822,7 @@ static Text signature(CG *g,Item *fn,Text owner) {
 }
 static void emit_once(CG *g,Item *fn,Text owner) {
     if (g->header && (!fn->is_pub || !fn->is_extern_c || !fn->is_no_mangle)) return;
-    g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->stop_mark=NULL; g->stop_label=NULL; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
+    g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->stop_mark=NULL; g->stop_label=g->at_end=g->leaving=g->returns=NULL; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
     if (!g->header) index_proofs(g, fn);
     g->ret=ret_type(g,fn,owner);
     Text sig=signature(g,fn,owner);
@@ -3786,7 +3849,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     }
     g->return_mark=g->drops;
     Value tail=block(g,fn->body,g->probing?NULL:g->ret);
-    if (g->probing) { g->probed=tail.type; return; }
+    if (g->probing) { if (!g->dead) g->probed=both(g,tail.type,g->probed); return; }
     if (!g->dead) tail=given_up(g,tail);
     if (!empty(g->ret) && !empty(tail.type)) line(g,"cl_result = %s;",transfer(g,tail).code);
     else discard(g,tail);

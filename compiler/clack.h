@@ -385,7 +385,8 @@ struct Expr {
     bool awaited;      /* `.await` was written after it: a task that is stopped leaves here */
     bool stop_scope;   /* the operation of task::timeout: stopping leaves only this */
     bool async_block;  /* `async { .. }` that stays in its function */
-    bool async_exit;   /* and has a `?` or `return` in it */
+    bool async_exit;   /* and has a `?` or `return` in it, which go to its end */
+    const char *async_type; /* what such a block gives */
     bool spawns;       /* gives a JoinHandle */
     bool task_moves;   /* a task body takes what it uses; join! and select! copy it */
     Item *task;        /* EXPR_CLOSURE: the body of a task, a function of its own */

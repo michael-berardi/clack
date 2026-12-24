@@ -1140,8 +1140,12 @@ static char *infer(Sema *s,Expr *e) {
     case EXPR_STR: return "&str";
     case EXPR_IDENT: case EXPR_PATH: return lookup(s,e);
     case EXPR_BLOCK:
-        if (e->async_block && e->async_exit)
-            error(s,"CL3013",e->span,"`?` and `return` cannot stand in an `async` block that runs where it is written","Move the block into an `async fn`, or give it to task::spawn.");
+        if (e->async_block || e->stop_scope) {  /* its `?` and `return` go to its end, and no `break` leaves it */
+            int loops=s->loops,within=s->in_task; s->loops=0; s->in_task|=e->async_exit;
+            a=block(s,e);
+            s->loops=loops; s->in_task=within;
+            return e->async_exit && eq(a,"!")?"_":a;
+        }
         return block(s,e);
     case EXPR_UNARY:
         a=visit(s,operand(e));
@@ -1307,6 +1311,7 @@ static char *infer(Sema *s,Expr *e) {
         return a;
     case EXPR_TRY: {
         visit(s,operand(e));
+        if (s->in_task) return "_";
         const char *rt = s->fn && s->fn->ret_type ? s->fn->ret_type->name : NULL;
         if (!rt || (!eq(rt,"Result") && !eq(rt,"Option"))) effects(s,e->span,1);
         return "_";

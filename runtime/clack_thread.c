@@ -661,6 +661,8 @@ static void op_nap(int64_t ms) {
     while (clack_time_monotonic_ns() < until && op_cond_wait(&cond, &mutex, until)) {}
     pthread_mutex_unlock(&mutex);
     op_unwatch();
+    Self *s = self_get();
+    if (s->deadline && s->deadline < until && !op_stopped()) s->late = true;  /* it woke so late that both had passed */
     pthread_cond_destroy(&cond);
     pthread_mutex_destroy(&mutex);
 }

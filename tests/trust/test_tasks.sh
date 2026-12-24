@@ -16,7 +16,7 @@ for san in address thread; do
   fi
 done
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-for name in tasks tasks_values; do for cc in "" release $checkers; do
+for name in tasks tasks_values tasks_exits; do for cc in "" release $checkers; do
   rm -rf "$tmp/run"; mkdir "$tmp/run"
   case "$cc" in
     "") "$clack" build -o "$tmp/a" "$root/tests/trust/$name.cl" ;;
@@ -49,6 +49,5 @@ refused() {  # code, then the program
   ! "$clack" check "$tmp/no.cl" > "$tmp/log" 2>&1 && grep -q "$1" "$tmp/log" || { echo "FAIL not refused: $2"; cat "$tmp/log"; exit 1; }
 }
 refused CL4003 'fn main() { let v = vec![1]; let h = task::spawn(async move { v.len() }); println!("{}", v.len()); }'
-refused CL3013 'fn f() -> Result<(), String> { Ok(()) } fn main() -> Result<(), String> { let a = async { f()?; 1 }; Ok(()) }'
 refused CL2001 'fn f() -> Result<i64, String> { Ok(1) } fn main() -> Result<(), String> { let a = task::timeout(5, f()?); Ok(()) }'
 echo "ok   refused programs"
