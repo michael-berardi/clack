@@ -1,0 +1,1 @@
+#[derive(Debug)] enum T { E(String) } fn line() -> Result<i32, T> { Err(T::E("x".to_string())) } fn go<F>(mut on: F) -> Result<(), T> where F: FnMut(i32) -> bool { loop { let n = line()?; if on(n) { return Ok(()); } } } fn main() { let r = go(|_n| true); let k = match r { Ok(()) => 0, Err(e) => { println!("{:?}", e); 1 } }; println!("{}", k); }

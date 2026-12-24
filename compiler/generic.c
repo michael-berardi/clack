@@ -617,6 +617,7 @@ static T *trait_bind(T *trait, const char *name) {
 static T *assoc(G *g, T *base, const char *name, T *trait, Span at) {
     base = resolve(base);
     if (is_open(base) && !base->name) return NULL;
+    if (trait) { Item *in = trait_named(g, trait->name); if (in && !member(in, name, ITEM_TYPE_ALIAS)) trait = NULL; }  /* `Self::Item` of a `trait DoubleEndedIterator: Iterator` is that of the other */
     Item *owner = type_item(g, base);
     if (owner && owner->kind == ITEM_ENUM && !trait) for (int i = 0; i < owner->variant_count; ++i) if (eq(owner->variants[i].name, name)) return base;
     if (base->kind == TY_DYN) for (int i = 0; i < base->arg_count; ++i) { T *b = trait_bind(base->args[i], name); if (b) return b; }
@@ -1833,6 +1834,19 @@ static bool own_iterator(G *g, T *t) {
     Found f; t = plain(t);
     if (!t || is_open(t) || element(t) || native(t) || is(t, "Range") || is(t, "Map") || is(t, "Option") || is(t, "Result") || !type_item(g, t) || text(t)) return false;
     return find_method(g, t, "next", named(g, "Iterator", 0, NULL, NULL), &f) || (in_library(g, type_item(g, t)) && find_method(g, t, "into_iter", NULL, &f));
+}
+static bool own_iterator(G *g, T *t);
+/* `v.iter().map(f).chain(set.iter())`: a list, and then what has a `next` of its own. The list is gone through one by one, too, from where
+ * its steps start, so that each step is done when its turn comes; nothing of it has a type yet. */
+static void joins_iterator(G *g, Expr *e) {
+    const char *n = name_of(e); if (e->arg_count != 1 || !(eq(n, "chain") || eq(n, "zip")) || (g->fn && in_library(g, g->fn)) || e->args[0]->kind == EXPR_CLOSURE) return;
+    Expr *from = callee(e); while (goes_through(from) && !eq(name_of(from), "iter") && !eq(name_of(from), "iter_mut") && !eq(name_of(from), "into_iter")) from = callee(from);
+    if (from->known || !own_iterator(g, infer(g, e->args[0], NULL))) return;
+    T *t = infer(g, from, NULL); Expr *by = from->kind == EXPR_CALL ? callee(from) : NULL;
+    if (by && by->path_len > 1 && eq(by->path_segs[by->path_len - 2], "iter") && element(plain(t)) && (eq(name_of(by), "once") || eq(name_of(by), "empty") || eq(name_of(by), "repeat_n"))) {
+        Expr *list = method_expr(g, moved(g, from), "collect", NULL, e->span); T *all = vec(g, element(plain(t))); ADD(list->targs, list->targ_count, all); ADD(g->late, g->late_count, &list->targs[0]); *from = *list; t = infer(g, from, NULL);
+    }
+    if (element(plain(t)) || is(plain(t), "Range")) one_by_one(g, from, t);
 }
 /* `boxed.take(4)`: a method that takes `self`, of the impl for a `Box`, gets the Box and not what is in it. */
 static bool whole_box(const Found *f) { return f->im && f->im->trait && is(resolve(f->im->of), "Box") && f->fn->param_count && f->fn->params[0].is_self && !f->fn->params[0].self_ref && !f->fn->self_in_box; }
@@ -3076,6 +3090,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
         if (e->num_suffix && eq(e->num_suffix, "b")) { infer(g, callee(e), NULL); T *t = type(g, TY_ARRAY, NULL, named(g, "u8", 0, NULL, NULL)); t->array_len = (int64_t)e->callee->str_len; return t; }
         of_thread(g, e);
         if (e->kind != EXPR_METHOD_CALL) { T *t = infer(g, e, want); Ask a_ = {NULL, "thread_local", e->span, t}; ADD(g->asks, g->ask_count, a_); return t; }
+        joins_iterator(g, e);
         a = infer(g, callee(e), NULL); bool done;
         if (eq(name_of(e), "cast") && !e->arg_count && resolve(a) && resolve(a)->raw) {  /* the same address */
             T *to = type(g, TY_NAMED, resolve(a)->name, NULL); to->raw = true; to->points = e->targ_count ? e->targs[0] : NULL;

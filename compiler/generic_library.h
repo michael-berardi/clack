@@ -414,6 +414,7 @@ static const char *const clack_generic_library[] = {
     "fn dealt__<T>(it: Box<dyn Iterator<Item = T>>) -> Dealt__<T> { Dealt__ { it: it } }\n",
     "struct Chain<I, J> { it: I, other: J, over: bool }\n",
     "impl<I: Iterator, J: Iterator<Item = I::Item>> Iterator for Chain<I, J> { type Item = I::Item; fn next(&mut self) -> Option<I::Item> { if !self.over { match self.it.next() { Some(x) => { return Some(x); } None => { self.over = true; } } } self.other.next() } }\n",
+    "impl<I: DoubleEndedIterator, J: DoubleEndedIterator<Item = I::Item>> DoubleEndedIterator for Chain<I, J> { fn next_back(&mut self) -> Option<I::Item> { match self.other.next_back() { Some(x) => { return Some(x); } None => {} } if self.over { None } else { self.it.next_back() } } }\n",
     "struct Zip<I, J> { it: I, other: J }\n",
     "impl<I: Iterator, J: Iterator> Iterator for Zip<I, J> { type Item = (I::Item, J::Item); fn next(&mut self) -> Option<(I::Item, J::Item)> { match self.it.next() { Some(a) => match self.other.next() { Some(b) => Some((a, b)), None => None }, None => None } } }\n",
     "/* These lend what is in there, as in Rust. */\n",

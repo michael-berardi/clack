@@ -1191,6 +1191,7 @@ static bool json_in(Lower *l,TypeExpr *t,Within **in) {
 static bool holds_json(Lower *l,TypeExpr *t) { Within *seen=NULL; return json_in(l,t,&seen); }
 /* Whether what is matched is a place behind a `&` that a variable leads to: the names are references into it, as in Rust. */
 static bool window_on(Lower *l,Expr *of,int value);
+static const TypeExpr *is_type(const TypeExpr *t);
 static Expr *listed(Expr *e) {
     while (e->kind==EXPR_METHOD_CALL && !e->arg_count && (eq(name(e),"iter") || eq(name(e),"into_iter")) && !e->of_type && !e->each && (e->callee || e->lhs)) e=e->callee?e->callee:e->lhs;
     return e;
@@ -1215,6 +1216,7 @@ static bool list_lent(Lower *l,Expr *of,int value) {
     if (!t || t->kind!=TY_REF || t->is_mut || (t->inner && t->inner->kind==TY_REF) || holds_json(l,t)) return false;
     Expr *from=listed(of); int root=from->kind==EXPR_IDENT?place_root(l,from,&through):-1;
     if (from->kind!=EXPR_CALL && from->kind!=EXPR_METHOD_CALL && from->kind!=EXPR_TRY && (root<0 || l->f->locals[root].own_list || !is_ref(l,root))) return false;
+    const TypeExpr *is=from!=of && root<0?is_type(from->full?from->full:from->known):NULL; if (is && is->kind!=TY_REF && is->kind!=TY_INFER) return false;  /* `rows()?.iter()`: a list of its own */
     return of->claimed=true;
 }
 static bool window_on(Lower *l,Expr *of,int value) {
@@ -1373,6 +1375,7 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
     if (e->here) {
         Here *up=l->here; Loop *loop=l->loop; if (e->closure_ret) want=e->closure_ret;
         int dst=temp(l,e); Here h={dst,block(l),l->scope,want}; l->here=&h; l->loop=NULL;
+        if (e->closure_ret && complete(e->closure_ret)) typed(l,dst,e->closure_ret);  /* the first `return` in there may be a `?`, which says only half of it */
         e->here=false; int r=lower_block(l,e,want); e->here=true;
         finish_here(l,r,e); l->here=up; l->loop=loop; l->b=h.end; return dst;
     }
@@ -3529,7 +3532,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             if (eq(in->str_val,"field") && in->expr_ref->kind==EXPR_STRUCT_LIT && may_end(bc,p[x].loans)) captured(bc,in->expr_ref);
             if (eq(in->str_val,"field") && in->part && in->expr_ref->kind==EXPR_STRUCT_LIT && may_end(bc,p[x].loans) && field_static(bc,in->expr_ref->full,in->part) && may_end(bc,as_asked(bc,x,p[x].loans,field_static(bc,in->expr_ref->full,in->part),field_value(in->expr_ref,in->part)))) { not_static(bc,in,-1); return; }
             if (receiver && owner>=0) lends=union_loans(bc,lends,owner_loans);
-            else if (receiver && !pointer && in->bin_op!=TOK_MUT && (f->locals[x].window || (text_seen(bc->l,x) && eq(call_of(in),"as_str"))) && p[x].loans) lends=union_loans(bc,lends,p[x].loans);  /* it lends the place its name stands for */
+            else if (receiver && !pointer && in->bin_op!=TOK_MUT && (f->locals[x].window || (f->locals[x].view && f->locals[x].parts) || (text_seen(bc->l,x) && eq(call_of(in),"as_str"))) && p[x].loans) lends=union_loans(bc,lends,p[x].loans);  /* it lends the place its name stands for */
             else if (receiver) {
                 /* Track receiver borrow only if it can escape into the return value (checked at CALL). */
                 /* A receiver that is itself a reference lends what it refers to, not its own place. */
