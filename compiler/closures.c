@@ -1806,6 +1806,12 @@ bool clack_expand(const ClosureEnv *v,Expr *e) {
     if (done && v->d->error_count>before) { Span at=e->span; memset(e,0,sizeof(*e)); e->kind=EXPR_TUPLE; e->span=at; }
     return done;
 }
+/* Whether `name` is called in there. One that is only given away may change things without being `mut`. */
+static bool calls_it(X *x,Expr *e,void *name) {
+    if (e->kind==EXPR_CLOSURE) return within(x,e->rhs,calls_it,name);
+    Expr *f=e->kind==EXPR_CALL?e->callee?e->callee:e->lhs:NULL; return f && is_var(f,name);
+}
+bool clack_calls_name(const ClosureEnv *v,Expr *in,const char *name) { return within(start(v,in),in,calls_it,(void *)name); }
 /* `let f = |x| ..;`: from here on `f` is known as the closure returned. What it names of the variables around it is lent to it or taken by it
  * right here, by a `let` of its own for each, and stays so until its last call, as in Rust. */
 Expr *clack_hold(const ClosureEnv *v,Expr *f,bool mut,Stmt ***lets,int *count) {

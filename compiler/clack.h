@@ -812,6 +812,7 @@ bool clack_some_or_none(const Expr *e);
 bool clack_used_as_option(const Expr *block, int at);
 /* Writes e out as plain code if it is a chain or gives a closure to the library or calls one. False when it is something else. */
 bool clack_expand(const ClosureEnv *env,Expr *e);
+bool clack_calls_name(const ClosureEnv *env,Expr *in,const char *name);
 Expr *clack_hold(const ClosureEnv *env,Expr *closure,bool mut,Stmt ***lets,int *count);
 /* `let mut name = e;` in the block `in`, before its statement `from`: true if e is an iterator that is gone through step by step. */
 int clack_iterates(const ClosureEnv *v,Expr *e);

@@ -863,6 +863,11 @@ static void out_of_box(G *g, Expr *e) {
     if (!in || is_open(in) || in->kind == TY_DYN || copies(g, in) || (g->fn && in_library(g, g->fn) && box_of(g->self))) return;
     struct Site *s = e->site; Expr *now = method_expr(g, b, "out__", NULL, e->span); *e = *now; e->site = s; infer(g, e, NULL);
 }
+/* The name of a function is what closures.c calls. One of the library is compiled only where something names it here. */
+static void by_name(G *g, Expr *e) {
+    struct Site *s = e->site; if (!s || s->what != DO_VALUE) return;
+    s->what = in_library(g, s->fn) && !s->fn->generic_count && !s->fn->is_method && !s->im ? DO_NAME : DO_NOTHING;
+}
 static void coerce(G *g, Expr *e, T *got, T *want) {
     got = resolve(got); want = resolve(want);
     if (!e || !got || !want) return;
@@ -875,7 +880,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
     if (want->kind == TY_FN && (got->kind == TY_FNITEM || (pointer(want) && kept_of(g, got)))) {
         T *args, *ret, *args_, *ret_;
         if (signature(g, got, &args, &ret) && signature(g, want, &args_, &ret_)) { meet(g, args, args_); meet(g, ret, ret_); }
-        if (g->outside || !pointer(want)) { if (e->site && e->site->what == DO_VALUE) e->site->what = DO_NOTHING; return; }
+        if (g->outside || !pointer(want)) { by_name(g, e); return; }
         if (value_branches(e)) return;
         if (kept_of(g, got)) { Ask a = {kept_of(g, got), "fn", e->span, NULL}; ADD(g->asks, g->ask_count, a); }
         given_to(g, want, got, false);
@@ -1456,7 +1461,7 @@ static T *with(G *g, Expr *e, T *a, T *b, T *back) {
     if (b) ADD(sig->args, sig->arg_count, b);
     as_called(g, e); as_closure(g, e, sig);
     T *t = written_out(g, e, sig), *args, *ret;
-    if (t && resolve(t)->kind == TY_FNITEM && e->site && e->site->what == DO_VALUE) e->site->what = DO_NOTHING;  /* its name is what closures.c calls */
+    if (t && resolve(t)->kind == TY_FNITEM) by_name(g, e);  /* its name is what closures.c calls */
     if (t && resolve(t)->kind != TY_FN && signature(g, t, &args, &ret)) { try_unify(g, args, a || b ? pair_or_one(g, a, b) : unit(g)); try_unify(g, ret, sig->inner); }
     return sig->inner;
 }
@@ -2897,7 +2902,9 @@ static T *infer_any(G *g, Expr *e, T *want) {
     case EXPR_CAST: {
         T *to = inst(g, e->cast_type, NULL);
         if (has_dyn(to) || pointer(to)) { struct Site *s = e->site; *e = *operand(e); if (s) e->site = s; coerce(g, e, e->known ? e->known : infer_any(g, e, to), to); return to; }
-        infer(g, operand(e), NULL); return here(g, &e->cast_type);
+        T *from = resolve(infer(g, operand(e), NULL)); struct Site *of = operand(e)->site;
+        if (from && from->kind == TY_FNITEM && of && of->what == DO_VALUE) of->what = from->arg_count ? DO_NAME : DO_NOTHING;  /* where the function is */
+        return here(g, &e->cast_type);
     }
     case EXPR_CALL: return call(g, e, want);
     case EXPR_METHOD_CALL: {
@@ -3349,7 +3356,7 @@ static Item *fn_copy(G *g, Item *like, Sub *s, T *self, bool no_body, const char
         self = settled(g, self); T *like_ = like->of_impl && like->of_impl->target_ref ? resolve(like->of_impl->target_ref) : NULL;
         for (int i = 0; like_ && like_->kind == TY_NAMED && self->kind == TY_NAMED && i < like_->arg_count && i < self->arg_count; ++i)
             if (resolve(like_->args[i])->kind == TY_PARAM && self->args[i]->kind == TY_REF) { T *own = NEW(T); *own = *self->args[i]; own->stands = true; self->args[i] = own; }
-        sb_push_str(&b, "@"); key_of(g, &b, self); checked |= only_checked(g, self);
+        sb_push_str(&b, self->kind == TY_REF && is(plain(self), "str") ? "@str " : "@"); key_of(g, &b, self); checked |= only_checked(g, self);
     }
     Sub *top = NULL, **up = &top;
     for (const Sub *u = s; u; u = u->up) {
@@ -3964,7 +3971,7 @@ static void finish_site(G *g, Expr *e, struct Site *s) {
         if (open_part(t)) { error(g, at, "CL3003", fmt(g, "it is not known here what the parameters of `%s` stand for", shown(g, t)), "Write it out: `let x: T = ..`."); return; }
         const char *n = conc(g, t)->name, *last_ = last(name_of(e)); Item *it = type_item(g, t);
         bool variant = it ? it->kind == ITEM_ENUM : e->kind == EXPR_PATH; ExprKind k = e->kind;
-        if (it && !it->generic_count && !e->on_type && !(e->path_len > 1 && eq(e->path_segs[e->path_len - 2], "Self")) && !eq(last_, "Self")) return;
+        if (it && !it->generic_count && !e->on_type && !(variant && e->path_len < 2) && !(e->path_len > 1 && eq(e->path_segs[e->path_len - 2], "Self")) && !eq(last_, "Self")) return;
         to_name(g, e, variant ? n : NULL, variant ? last_ : n);
         if (!variant) { e->path_len = 0; e->names_item = false; }
         if (k == EXPR_STRUCT_LIT) e->kind = k;
@@ -4097,7 +4104,7 @@ static void function(G *g, Item *fn, T *self) {
     for (int i = 0; i < g->late_count; ++i) *g->late[i] = conc(g, *g->late[i]);
     /* What holds references says so: later stages would take a list of what they refer to. So does what is empty at first: they would guess from what goes in. */
     /* An iterator with a name is none of these: closures.c makes the list of what is still to come. */
-    for (int i = 0; i < g->untold_count; ++i) { Expr *init = g->untold[i].let->let_init; if (init && (init->each || (init->kind == EXPR_METHOD_CALL && walks(g, init)))) continue; T *of = settled(g, g->untold[i].type); Expr *in = init; bool made = in && (in->kind == EXPR_BLOCK || in->kind == EXPR_UNSAFE) && in->tail_expr; if (of && ((of->kind == TY_NAMED && of->arg_count && !type_item(g, of) && (holds_ref(of) || holds_said_number(of) || starts_empty(g->untold[i].let->let_init))) || (of->kind == TY_TUPLE && (holds_said_number(of) || (made && holds_ref(of)))) || (made && of->kind == TY_REF && !of->is_mut && number(resolve(of->inner)))) && !holds_mut(of) && !open_part(of)) { g->untold[i].let->let_type = conc(g, of); g->untold[i].let->type_found = true; } }
+    for (int i = 0; i < g->untold_count; ++i) { Expr *init = g->untold[i].let->let_init; if (init && (init->each || (init->kind == EXPR_METHOD_CALL && walks_by(g, init, i)))) continue; T *of = settled(g, g->untold[i].type); Expr *in = init; bool made = in && (in->kind == EXPR_BLOCK || in->kind == EXPR_UNSAFE) && in->tail_expr; if (of && ((of->kind == TY_NAMED && of->arg_count && !type_item(g, of) && (holds_ref(of) || holds_said_number(of) || starts_empty(g->untold[i].let->let_init))) || (of->kind == TY_TUPLE && (holds_said_number(of) || (made && holds_ref(of)))) || (made && of->kind == TY_REF && !of->is_mut && number(resolve(of->inner)))) && !holds_mut(of) && !open_part(of)) { g->untold[i].let->let_type = conc(g, of); g->untold[i].let->type_found = true; } }
     for (int i = 0; i < g->pattern_count; ++i) { T *of = settled(g, g->patterns[i].of); if (open_part(of)) continue; Pattern *p = g->patterns[i].p; Item *it = type_item(g, of); char *was = p->name; p->name = conc(g, of)->name; if (it && it->kind == ITEM_STRUCT && (!p->variant || !was || eq(p->variant, was))) p->variant = p->name; }
 }
 /* ---- `dyn` ---- */

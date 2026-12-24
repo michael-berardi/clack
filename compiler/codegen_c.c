@@ -2259,6 +2259,10 @@ static Value named(CG *g,Expr *e,Text want) {
         Value x=n==full && !e->names_item?lookup(g->vars,n):(Value){0};  /* a path names an item, whatever variables there are */
         if (x.code) return x;
         Item *c=e->names_item || n==full?find(g->p->all_consts,g->p->const_count,n):NULL;
+        if (c && c->is_extern_c && !c->init_expr) {
+            Text t=type(g,c->value_type); if (!integer(t) && !floating(t) && !eq(t,"bool")) { error(g,e->span,"a variable of C is a number or an address here"); return unit(); }
+            line(g,"extern %s cl_c_%s __asm__(\"%s%s\");",ctype(g,t),c->name,eq(clack_cfg_os(),"macos")?"_":"",c->c_name); return val(t,fmt(g,"cl_c_%s",c->name));
+        }
         if (c && c->init_expr) {  /* a constant is worked out where it was written: no variable here can stand in for its names */
             return constant_value(g,c,want);
         }
@@ -4951,7 +4955,8 @@ static Value expr_here(CG *g,Expr *e,Text want) {
     }
     case EXPR_ASSIGN:return assign(g,e);
     case EXPR_CAST: {
-        Value x=expr(g,operand(e),NULL);
+        Expr *of_=operand(e); Item *fn=(of_->kind==EXPR_IDENT || of_->kind==EXPR_PATH) && eq(of_->resolved_type,"fn")?function(g,path(g,of_)):NULL;
+        Value x=fn && fn->body?val("usize",fmt(g,"((size_t)&%s)",symbol(g,fn,NULL))):expr(g,of_,NULL);
         if (e->cast_type && e->cast_type->raw && (*x.type=='&' || string(x.type))) {  /* where C finds the value, the elements of a list or a text */
             if (!e->handed) error(g,e->span,"the address of a value can only be handed to a C function, right where it is called");
             Value of=deref(g,x);
