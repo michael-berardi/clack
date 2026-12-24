@@ -1,0 +1,1 @@
+fn main() { let mut s = "xyz".to_string(); let t; { let b = s.as_bytes(); t = b[0]; } s.push('a'); let mut v: Vec<&[u8]> = Vec::new(); v.push(s.as_bytes()); v.push("abc".as_bytes()); println!("{} {:?}", t, v); let w: Vec<&[u8]> = ["a", "bc"].iter().map(|x| x.as_bytes()).collect(); println!("{:?}", w); }

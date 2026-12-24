@@ -1,0 +1,4 @@
+pub struct List { pub all: Vec<String> }
+pub fn list(all: Vec<String>) -> List { List { all } }
+#[macro_export]
+macro_rules! params { () => { $crate::list(Vec::new()) }; ($($p:expr),+ $(,)?) => { $crate::list(vec![$(format!("{}", $p)),+]) }; }

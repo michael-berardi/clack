@@ -1,0 +1,10 @@
+Some(5)
+Some("bb")
+Some("bb")
+Some(7)
+yy 0
+[1, 2] 3
+["x", "yy", "z"]
+[(0, "X"), (1, "YY"), (2, "Z")]
+Some(3)
+Some("k")

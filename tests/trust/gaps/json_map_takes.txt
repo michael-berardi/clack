@@ -1,0 +1,9 @@
+"hi"
+{"b":2,"u":1}
+None
+Some(String("x"))
+s
+[1,"x"] true
+c was there
+0 left
+true []
