@@ -450,6 +450,7 @@ static bool analyze_as_written(Build *b) {
     TokenList tokens = {0};
     if (!clack_lex(a, root, rust, &tokens, &b->diags)) { clack_token_list_free(&tokens); return false; }
     clack_cfg.file = root->path;
+    clack_exports_of(a, &b->ss, &b->project.uses, path);
     ModuleAst *mod = clack_parse(a, &tokens, id, b->project.name, &b->diags);
     clack_token_list_free(&tokens);
     if (!mod || b->diags.error_count) return false;

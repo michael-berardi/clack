@@ -1,6 +1,6 @@
 /* What is decided on the tokens of a Rust program: `cfg`, `macro_rules!`, and the macros that give a constant.
  * Nothing here runs for a program that has no `#[cfg]` and no macro. */
-#include "clack.h"
+#include "package.h"
 
 ClackCfg clack_cfg;
 
@@ -88,7 +88,7 @@ typedef struct Expansion {
     TokenList *out;
     ClackRename *renames;
     int serial;
-    const char *error;
+    const char *crate, *error;
 } Expansion;
 
 static bool same(const Token *a, const Token *b) { return a->kind == b->kind && a->len == b->len && !memcmp(a->text, b->text, a->len); }
@@ -334,7 +334,7 @@ static void transcribe(Expansion *x, int i, int j, int depth, int *idx) {
         if (t->kind == TOK_DOLLAR && i + 1 < j) {
             const Token *name = &m[i + 1];
             if (name->kind == TOK_DOLLAR) { put(x, *name); ++i; continue; }
-            if (is_text(name, "crate")) { put(x, *name); ++i; continue; }
+            if (is_text(name, "crate")) { Token to = *name; if (x->crate) { to.text = x->crate; to.len = strlen(x->crate); } put(x, to); ++i; continue; }
             const Bind *v = word_token(name) ? var(x, name) : NULL;
             if (v) {
                 if (v->depth > depth) { x->error = "a fragment that repeats is used outside a repetition"; return; }
@@ -359,7 +359,7 @@ static void transcribe(Expansion *x, int i, int j, int depth, int *idx) {
 
 const char *clack_macro_expand(Arena *arena, const ClackMacro *macro, const Token *in, int from, int to,
                                int serial, TokenList *out, ClackRename **renames) {
-    Expansion x = {.arena = arena, .m = macro->tokens, .in = in, .out = out, .serial = serial};
+    Expansion x = {.arena = arena, .m = macro->tokens, .in = in, .out = out, .serial = serial, .crate = macro->crate};
     *out = (TokenList){0};
     for (int i = macro->from; i < macro->to && !x.error; ) {
         if (!opens(x.m[i].kind)) return "a rule of macro_rules! is `(pattern) => { text };`";
@@ -379,6 +379,77 @@ const char *clack_macro_expand(Arena *arena, const ClackMacro *macro, const Toke
         i = end + (x.m[end].kind == TOK_SEMI);
     }
     return x.error ? x.error : "no rule of this macro matches what it is given";
+}
+
+/* ---- Macros of other files ---- */
+typedef struct Export { int package; ClackMacro *macro; struct Export *next; } Export;
+static struct { Arena *arena; SourceSet *ss; const PackageSet *packages; const char *entry; Export *all; bool *seen; } exports;
+void clack_exports_of(Arena *arena, SourceSet *ss, const PackageSet *packages, const char *entry) {
+    size_t n = sizeof(bool) * (size_t)(packages && packages->n ? packages->n : 1);
+    exports.arena = arena; exports.ss = ss; exports.packages = packages; exports.entry = entry; exports.all = NULL;
+    exports.seen = memset(arena_alloc(arena, n), 0, n);
+}
+static int file_of(const char *path, bool bundled) {
+    for (int i = 0; i < exports.ss->count; ++i) if (!strcmp(exports.ss->files[i].path, path)) return i;
+    return !bundled && clack_file_exists(path) ? sourceset_load(exports.ss, path) : -1;
+}
+/* What the file has for others, and the files of its modules. `dir`: the folder these are in. `all`: `#[macro_use]` stands before its `mod`. */
+static void exports_in(int package, int file, const char *dir, bool all, int depth) {
+    TokenList list = {0}; DiagList unsaid = {0};  /* what is wrong with the file is said when it is read */
+    const SourceFile *sf = &exports.ss->files[file];
+    bool ok = depth < 32 && clack_lex(exports.arena, sf, sf->is_rust_dialect, &list, &unsaid), exported = false, uses = false, built = true;
+    diag_free(&unsaid);
+    for (int i = 0; ok && i < list.count; ++i) {
+        const Token *t = &list.items[i];
+        if (t->kind == TOK_HASH && t[1].kind == TOK_LBRACKET) {
+            int at = i + 4;
+            exported |= is_text(&t[2], "macro_export"); uses |= is_text(&t[2], "macro_use");
+            if (is_text(&t[2], "cfg") && t[3].kind == TOK_LPAREN && !clack_cfg_holds(list.items, &at)) built = false;
+            i = clack_tree_end(list.items, i + 1) - 1;
+            continue;
+        }
+        if (t->kind == TOK_IDENT && is_text(t, "macro_rules") && t[1].kind == TOK_BANG && t[2].kind == TOK_IDENT && opens(t[3].kind)) {
+            int end = clack_tree_end(list.items, i + 3), n = end - i - 3;
+            if (built && (exported || all)) {
+                Token *copy = arena_alloc(exports.arena, sizeof(Token) * (size_t)n); memcpy(copy, &t[3], sizeof(Token) * (size_t)n);
+                ClackMacro *m = arena_alloc(exports.arena, sizeof(*m)); Export *e = arena_alloc(exports.arena, sizeof(*e));
+                *m = (ClackMacro){.name = arena_strndup(exports.arena, t[2].text, t[2].len), .tokens = copy, .from = 1, .to = n - 1};
+                *e = (Export){package, m, exports.all}; exports.all = e;
+            }
+            i = end - 1;
+        } else if (t->kind == TOK_MOD && t[1].kind == TOK_IDENT && t[2].kind == TOK_SEMI && built) {
+            static const char *const suffix[] = {".clack", ".cl", ".rt", ".rs", "/mod.clack", "/mod.cl", "/mod.rs"};
+            char base[4096], path[4096], name[256]; int id = -1;
+            snprintf(name, sizeof(name), "%.*s", (int)t[1].len, t[1].text);
+            clack_path_join_buf(dir, name, base, sizeof(base));
+            for (int k = 0; k < 7 && id < 0; ++k) if (snprintf(path, sizeof(path), "%s%s", base, suffix[k]) < (int)sizeof(path)) id = file_of(path, package && exports.packages->v[package].bundle);
+            if (id >= 0) exports_in(package, id, base, all || uses, depth + 1);
+        }
+        if (t->kind == TOK_PUB && t[1].kind == TOK_LPAREN) i = clack_tree_end(list.items, i + 1) - 1;
+        if (t->kind != TOK_PUB) { exported = uses = false; built = true; }
+    }
+    clack_token_list_free(&list);
+}
+const ClackMacro *clack_exported(Arena *arena, const char *alias, const char *name) {
+    if (!exports.ss) return NULL;
+    int from = clack_cfg.package, of = -1; const PackageSet *set = exports.packages; bool own = !strcmp(alias, "crate");
+    if (from && (!set || from >= set->n)) return NULL;  /* what the compiler adds itself */
+    if (own) of = from;
+    else if (set && from < set->n) for (int i = 0; i < set->v[from].use_count; ++i) if (!strcmp(set->v[from].uses[i].alias, alias)) of = set->v[from].uses[i].to;
+    if (of < 0 || (of && of >= set->n)) return NULL;
+    if (!exports.seen[of]) {
+        exports.seen[of] = true;
+        char dir[4096]; const char *entry = of ? set->v[of].entry : exports.entry;
+        if (!of) clack_dirname(entry, dir, sizeof(dir));
+        int id = file_of(entry, of && set->v[of].bundle);
+        if (id >= 0) exports_in(of, id, of ? set->v[of].dir : dir, false, 0);
+    }
+    for (const Export *e = exports.all; e; e = e->next) if (e->package == of && !strcmp(e->macro->name, name)) {
+        ClackMacro *m = arena_alloc(arena, sizeof(*m)); *m = *e->macro;
+        m->crate = own ? NULL : arena_strdup(arena, alias);
+        return m;
+    }
+    return NULL;
 }
 
 /* ---- Macros that give a constant ---- */

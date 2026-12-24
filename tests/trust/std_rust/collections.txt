@@ -1,0 +1,28 @@
+["a", "b"]
+true false true
+false true {}
+[1, 2] false true true
+1 false
+{"apple": [2], "fig": [1, 3], "pear": [0]}
+apple 1
+fig 2
+pear 1
+Some([1, 3, 9])
+Some([0])
+None
+Some(("apple", [2])) Some(("fig", [1, 3, 9]))
+true 2
+{(1, -5): "a", (1, 5): "b", (2, -1): "c"}
+Some("b")
+1-5a 15bb 2-1c 
+{1: 'a', 3: 'c'} Some('a')
+false
+{Id { kind: "a", n: 7 }, Id { kind: "b", n: 1 }} true
+y z true
+["0", "1", "2"] 3 Some("0") Some("2")
+Some("0")
+Some("2")
+Some("1")
+496512 3 true
+997 998 999 None
+true

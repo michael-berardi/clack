@@ -1,0 +1,5 @@
+pub fn twice(n: i64) -> i64 { 2 * n }
+pub struct Log { pub lines: Vec<String> }
+impl Log { pub fn new() -> Log { Log { lines: Vec::new() } } pub fn add(&mut self, s: String) { self.lines.push(s); } }
+#[macro_export]
+macro_rules! logged { ($($x:expr),*) => { { let mut l = $crate::Log::new(); $( $crate::log!(l, "{}", $x); )* l } }; }
