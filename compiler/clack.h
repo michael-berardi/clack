@@ -714,6 +714,7 @@ struct Item {
     bool swaps;             /* a function of the library that exchanges what its two `&mut` point to */
     bool captures, lends, trusted;  /* a closure; one that was made with something in it that may be gone before the program ends, though its type says `'static`; whether mir.c went by that type */
     bool found_out;         /* a type that generic.c made: what its parts are was found out, and a `'static` in there promises nothing */
+    bool of_text;           /* closures.c: a method that a text has */
     bool is_text;           /* a type of the library that is a text to the later stages: Path, OsStr */
     bool is_pointer;        /* one that stands for what is in it, as Box does: Arc, MutexGuard */
     bool for_static;        /* it makes the first value of a `static`: what is lent in there lasts */

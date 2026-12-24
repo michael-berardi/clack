@@ -1778,7 +1778,7 @@ static const char ready_text[]=
     " fn strip_suffix(&self, f: impl FnMut(char) -> bool) -> Option<&str> { let mut to = 0usize; let mut last = false; for (at, c) in self.char_indices() { to = at; last = f(c); } if last { Some(&self[0..to]) } else { None } }\n"
     " fn trim_start_matches(&self, f: impl FnMut(char) -> bool) -> &str { let mut from = 0usize; for c in self.chars() { if !f(c) { break; } from += " WIDE "; } &self[from..] }\n"
     " fn trim_end_matches(&self, f: impl FnMut(char) -> bool) -> &str { let mut to = 0usize; for (at, c) in self.char_indices() { if !f(c) { to = at + " WIDE "; } } &self[0..to] }\n"
-    " fn trim_matches(&self, f: impl FnMut(char) -> bool) -> &str { let mut from = self.len(); let mut to = 0usize; for (at, c) in self.char_indices() { if !f(c) { if from > at { from = at; } to = at + " WIDE "; } } if from > to { return &self[0..0]; } &self[from..to] }\n"
+    " fn trim_matches(&self, f: impl FnMut(char) -> bool) -> &str { let mut from = self.len(); let mut to = 0usize; for (at, c) in self.char_indices() { if !f(c) { if from > at { from = at; } to = at + " WIDE "; } } if from > to { from = to; } &self[from..to] }\n"
     "}\n"
     "impl Vec {\n"
     " fn binary_search_by(&self, f: impl FnMut(_) -> Ordering) -> Result<usize, usize> { let mut size = self.len(); if size == 0 { return Err(0); } let mut base = 0usize; while size > 1 { let half = size / 2; let mid = base + half; if !f(&self[mid]).is_gt() { base = mid; } size -= half; } let last: Ordering = f(&self[base]); if last.is_eq() { Ok(base) } else if last.is_lt() { Err(base + 1) } else { Err(base) } }\n"
@@ -1827,7 +1827,8 @@ static bool expand_ready(const ClosureEnv *v,Expr *e) {
         for (int j=0;j<m->items[i]->method_count;j++) {
             Item *it=m->items[i]->methods[j]; if (!eq(it->name,n) || it->param_count!=e->arg_count+1) continue;
             if (g) { if (!eq(want,"String")) return false; e->args[e->arg_count-1]=g; }
-            return put_in(v,x,e,it,!known && eq(want,"String")?"String":NULL,refers,true);
+            it->of_text=eq(want,"String");
+            return put_in(v,x,e,it,NULL,refers,true);
         }
     }
     return false;
@@ -1898,14 +1899,23 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
             to=a;
         } else {
             char *n=fresh(x,p->name); TypeExpr *t=p->type; x->self=self; t=copy_type(x,t); x->self=NULL;
-            if (i<off && p->self_ref) a=un(x,TOK_AMP,refers?un(x,TOK_STAR,a,false):a,p->self_mut);
-            let(x,n,p->is_mut && !p->self_ref,library && i<off?text_self(x,e,self):t && t->kind!=TY_INFER?t:NULL,a); x->cur->stmts[x->cur->stmt_count-1]->whole=true; to=id(x,n);  /* what is made for an argument lasts as long as the statement with the call, as in Rust */
+            const TypeExpr *is=library && i<off && p->self_ref && !p->self_mut?known(a):NULL;  /* a `&str` is itself what `&self` is: what is cut from it is a part of the text, and not of the name */
+            bool lent=is?is->kind==TY_REF && !is->is_mut && is->inner && is->inner->kind==TY_NAMED && eq(is->inner->name,"str"):library && i<off && !p->self_mut && eq(v->type_of(v->sema,a),"&str");
+            if (i<off && p->self_ref && !lent) a=un(x,TOK_AMP,refers?un(x,TOK_STAR,a,false):a,p->self_mut);
+            TypeExpr *said=t && t->kind!=TY_INFER && !(library && i<off)?t:NULL;
+            if (library && i<off && !lent && !p->self_mut && f->of_text && (!is || is->kind==TY_NAMED)) {  /* the later stages may not know the type of this one, but it has a method that only a text has */
+                TypeExpr *of=arena_alloc(x->a,sizeof(*of)); *of=(TypeExpr){.kind=TY_NAMED,.name="String",.span=a->span};
+                said=arena_alloc(x->a,sizeof(*said)); *said=(TypeExpr){.kind=TY_REF,.inner=of,.span=a->span};
+            }
+            let(x,n,p->is_mut && !p->self_ref,said,a); x->cur->stmts[x->cur->stmt_count-1]->whole=true; to=id(x,n);  /* what is made for an argument lasts as long as the statement with the call, as in Rust */
         }
         *one=(Subst){p->name,to,s,false}; s=one;
     }
     x->self=self; x->other=true; x->ready=library; x->names_of=f; Expr *body=copy(x,f->body,s); x->names_of=NULL; x->ready=false; TypeExpr *ret=copy_type(x,f->ret_type); x->self=NULL; x->other=false;
     if (body->kind!=EXPR_BLOCK) body=with_tail(x,body);
     body->here=true; body->home=library?NULL:f; body->closure_ret=ret && whole_type(ret)?ret:NULL;
+    if (!body->known) body->known=e->known;  /* the type of the call is that of what stands for it */
+    if (!x->first.ahead->known) x->first.ahead->known=e->known;
     x->first.ahead->tail_expr=body; if (!x->failed) become(e,x->first.ahead);
     return true;
 }
