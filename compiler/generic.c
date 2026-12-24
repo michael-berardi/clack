@@ -198,6 +198,7 @@ static char *flat(G *g, T *t) {
 
 /* ---- the same, or could it be? ---- */
 static void bind(G *g, T *var, T *to) {
+    if (to && to->kind == TY_NAMED && eq(to->name, "str")) { T *own = NEW(T); *own = *to; own->name = "String"; to = own; }  /* what has a name has a size */
     var->inner = to;
     if (g->trailing) ADD(g->trail, g->trail_count, var);
 }
@@ -904,6 +905,8 @@ static T *field_of(G *g, T *t, const char *n) {
 static T *through_boxes(G *g, Expr **at, T *t);
 /* The same for what a method is called on, or a field is taken of. */
 static T *base_through_boxes(G *g, Expr *e, T *t) {
+    Item *own = g->fn && in_library(g, g->fn) ? type_item(g, plain(t)) : NULL;  /* the library reads the fields of its own boxes */
+    for (int i = 0; own && i < own->field_count; ++i) if (eq(own->fields[i].name, name_of(e))) return t;
     Expr *was = callee(e), *now = was; t = through_boxes(g, &now, t);
     if (e->callee == was) e->callee = now;
     if (e->lhs == was) e->lhs = now;
@@ -1257,6 +1260,10 @@ static T *value(G *g, Expr *e, T *want) {
         }
         if (find_method(g, on, n, trait, &found)) {
             Sub *s = fresh(g, found.fn, on, found.sub); T *t = fn_value(g, found.fn, s, on);
+            if (found.im && found.im->library && eq(n, "new") && (is(resolve(on), "Vec") || is(resolve(on), "Map") || text(resolve(on)))) {  /* `or_insert_with(Vec::new)` */
+                struct Site *s = e->site; *e = *name_expr(g, is(resolve(on), "Vec") ? "vec_new__" : is(resolve(on), "Map") ? "map_new__" : "string_new__", e->span); e->site = s;
+                return infer_any(g, e, want);
+            }
             if (found.im && found.im->library) return open(g, NULL);
             struct Site *st = site(g, e); *st = (struct Site){.what = DO_VALUE, .fn = found.fn, .im = found.im, .sub = s, .self = on, .type = t};
             if (found.trait && !found.im) { T *tr = named(g, found.trait->name, 0, NULL, NULL); tr->args = found.sub->types; tr->arg_count = found.sub->count; st->from = NULL; }
@@ -1599,10 +1606,11 @@ static void solve(G *g) {
 
 /* ---- copies ---- */
 static Expr *copy_expr(G *g, Expr *e, const Sub *s, bool free_);
+static Pattern *copy_pattern(G *g, Pattern *p, const Sub *s);
 static Stmt *copy_stmt(G *g, Stmt *s, const Sub *u, bool free_) {
     if (!s) return NULL;
     Stmt *n = NEW(Stmt); *n = *s;
-    n->let_type = inst(g, s->let_type, u); n->let_init = copy_expr(g, s->let_init, u, free_); n->expr = copy_expr(g, s->expr, u, free_);
+    n->let_pat = copy_pattern(g, s->let_pat, u); n->let_type = inst(g, s->let_type, u); n->let_init = copy_expr(g, s->let_init, u, free_); n->expr = copy_expr(g, s->expr, u, free_);
     return n;
 }
 static Pattern *copy_pattern(G *g, Pattern *p, const Sub *s) {
@@ -2029,7 +2037,7 @@ static void function(G *g, Item *fn, T *self) {
     for (int i = 0; i < g->late_count; ++i) *g->late[i] = conc(g, *g->late[i]);
     /* What holds references says so: later stages would take a list of what they refer to. */
     for (int i = 0; i < g->untold_count; ++i) { T *of = settled(g, g->untold[i].type); if (of && of->kind == TY_NAMED && of->arg_count && !type_item(g, of) && holds_ref(of) && !open_part(of)) g->untold[i].let->let_type = conc(g, of); }
-    for (int i = 0; i < g->pattern_count; ++i) { T *of = settled(g, g->patterns[i].of); if (!open_part(of)) { Pattern *p = g->patterns[i].p; Item *it = type_item(g, of); char *was = p->name; p->name = conc(g, of)->name; if (it && it->kind == ITEM_STRUCT && p->variant && eq(p->variant, was)) p->variant = p->name; } }
+    for (int i = 0; i < g->pattern_count; ++i) { T *of = settled(g, g->patterns[i].of); if (!open_part(of)) { Pattern *p = g->patterns[i].p; Item *it = type_item(g, of); char *was = p->name; p->name = conc(g, of)->name; if (it && it->kind == ITEM_STRUCT && p->variant && (!was || eq(p->variant, was))) p->variant = p->name; } }
 }
 /* ---- `dyn` ---- */
 static Expr *arm_body(G *g, DynFn *f, const char *method, Expr *on) {

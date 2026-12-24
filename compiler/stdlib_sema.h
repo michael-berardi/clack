@@ -142,6 +142,12 @@ static void std_names(Sema *s) {
                 TypeExpr *err=arena_alloc(s->a,sizeof(*err)); memset(err,0,sizeof(*err)); err->kind=TY_NAMED; err->name="Error__std"; err->span=t->span;
                 t->name="Result"; ADD(t->args,t->arg_count,err); std_speaks(s,m->file_id); continue;
             }
+            if (full && eq(full,"std::borrow::Cow") && t->arg_count) {  /* what is borrowed is a copy here, so it is what it would own */
+                TypeExpr *of=t->args[t->arg_count-1]; Span at=t->span;
+                if (of->kind==TY_SLICE) { TypeExpr *in=of->inner; t->kind=TY_NAMED; t->name="Vec"; t->args=NULL; t->arg_count=0; ADD(t->args,t->arg_count,in); }
+                else { *t=*of; if (eq(t->name,"str")) t->name="String"; else ADD(m->types,m->type_count,t); }
+                t->span=at; std_speaks(s,m->file_id); continue;
+            }
             const StdName *e=std_entry(s,full,&rest);
             if (std_type(e) && !*rest) { t->name=e->as; std_speaks(s,m->file_id); }
         }
@@ -154,6 +160,7 @@ static void std_names(Sema *s) {
             if (!e) continue;
             if (!clack_is_library_fn(full)) std_speaks(s,m->file_id);
             if (e->kind=='f' || e->kind=='c') continue;
+            if (eq(e->as,"Cow__std") && *rest) { rewrite_library(s,x,eq(rest,"Borrowed")?"std::borrow::cow_borrowed":eq(rest,"from")?"std::borrow::cow_from":"std::borrow::cow_owned"); continue; }
             if (eq(rest,"new") && (eq(e->name,"PathBuf") || eq(e->name,"OsString"))) rest="default";  /* `Path::new` takes something, `PathBuf::new` makes an empty one */
             rewrite_library(s,x,*rest?wrap(s,wrap(s,"",e->as,"::"),rest,""):e->as);
             if (!*rest) x->path_len=0;

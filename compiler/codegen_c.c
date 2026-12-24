@@ -3143,6 +3143,7 @@ static Text place_type(CG *g,Expr *e) {
     Text t=hint(g,e); if (t && !unsaid(t)) return t;
     if (e->kind==EXPR_METHOD_CALL) {  /* of a type of the program or the library: what its method gives */
         t=place_type(g,operand(e)); while (t && *t=='&') t+=starts(t,"&mut ")?5:1;
+        if (t && (option(t) || result(t)) && (starts(e->method_name,"unwrap") || eq(e->method_name,"expect"))) return arg(g,t,0);
         for (int i=0;t && i<g->p->impl_count;i++) for (int j=0;j<g->p->all_impls[i]->method_count;j++) {
             Item *im=g->p->all_impls[i],*m=im->methods[j];
             if (eq(m->name,e->method_name) && eq(im->target_type,t)) return m->ret_type?type(g,m->ret_type):"()";
@@ -3870,10 +3871,10 @@ static Value expr(CG *g,Expr *e,Text want) {
     case EXPR_TUPLE: {
         if (!e->arg_count) return unit();
         Text args="",types="";
-        for (int i=0;i<e->arg_count;i++) {
-            Value a=part(g,e->args[i],arg(g,want,i));
-            args=join_arg(g,args,duplicate(g,a.type,a.code)); types=join_arg(g,types,a.type);
-        }
+        Value *parts=arena_alloc(&g->mem,sizeof(*parts)*(size_t)e->arg_count);
+        for (int i=0;i<e->arg_count;i++) parts[i]=part(g,e->args[i],arg(g,want,i));
+        for (int i=e->arg_count;i-->0;) if (parts[i].movable || one_only(g,parts[i].type)) parts[i]=transfer(g,parts[i]); else parts[i].code=duplicate(g,parts[i].type,parts[i].code);
+        for (int i=0;i<e->arg_count;i++) { args=join_arg(g,args,parts[i].code); types=join_arg(g,types,parts[i].type); }
         return tmp(g,canon(g,fmt(g,"Tuple<%s>",types)),fmt(g,"{ %s }",args));
     }
     case EXPR_BLOCK:case EXPR_UNSAFE:return block(g,e,want);
@@ -3923,6 +3924,7 @@ static Text signature(CG *g,Item *fn,Text owner) {
     for (int i=0;i<fn->param_count;i++) {
         Param *p=&fn->params[i];
         Text t=param_type(g,p,owner),name=p->is_self?"self":p->name;
+        if (!t) { error(g,p->type?p->type->span:fn->span,fmt(g,"the type of `%s` has no form in C: a closure cannot be handed on here; pass the name of a function",name)); t="i64"; }
         Text n=g->header?ident(g,name):fmt(g,"p_%s_%d",ident(g,name),i);
         args=join_arg(g,args,fmt(g,"%s %s",storage(g,t),n));
         if (!g->header) {

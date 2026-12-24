@@ -246,6 +246,7 @@ static const char *const clack_generic_library[] = {
     "fn get_mut__<T>(v: &mut Vec<T>, i: usize) -> Option<&mut T> { if i < v.len() { Some(&mut v[i]) } else { None } }\n",
     "fn map_get__<V>(m: &Map<String, V>, k: &str) -> Option<&V> { if m.contains_key(k) { Some(&m[k]) } else { None } }\n",
     "fn map_get_mut__<V>(m: &mut Map<String, V>, k: &str) -> Option<&mut V> { if m.contains_key(k) { Some(&mut m[k]) } else { None } }\n",
+    "fn vec_new__<T>() -> Vec<T> { Vec::new() } fn map_new__<K, V>() -> Map<K, V> { Map::new() } fn string_new__() -> String { String::new() }\n",
     "fn as_ref__<T>(o: &Option<T>) -> Option<&T> { match o { Some(x) => Some(x), None => None } }\n",
     "fn as_mut__<T>(o: &mut Option<T>) -> Option<&mut T> { match o { Some(x) => Some(x), None => None } }\n",
     "#[derive(Debug, Clone, PartialEq, Eq)] enum IntErrorKind { Empty, InvalidDigit, PosOverflow, NegOverflow, Zero }\n",

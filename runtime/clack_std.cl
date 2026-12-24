@@ -1425,6 +1425,8 @@ impl Debug for SocketAddr { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtEr
 // Where to connect to: a text, a SocketAddr, or a host and a port.
 trait Address { fn text__(&self) -> String; }
 impl Address for String { fn text__(&self) -> String { self.clone() } }
+impl<P: Address> Address for &P { fn text__(&self) -> String { (**self).text__() } }
+impl Address for (&String, u16) { fn text__(&self) -> String { format!("{}:{}", self.0, self.1) } }
 impl Address for SocketAddr { fn text__(&self) -> String { self.show__() } }
 impl Address for (String, u16) { fn text__(&self) -> String { format!("{}:{}", self.0, self.1) } }
 
@@ -1697,13 +1699,13 @@ pub fn mpsc__sync_channel<T>(room: usize) -> (Sender<T>, Receiver<T>) { std__cha
 impl<T> Queue<T> {
     fn len(&self) -> usize { self.items.len() - self.head }
     fn take(&mut self) -> T {
-        let x = std::mem::replace(&mut self.items[self.head], None);
+        let x = mem__replace(&mut self.items[self.head], None);
         self.head += 1;
         self.taken += 1;
         if self.head == self.items.len() { self.items.clear(); self.head = 0; }
         else if self.head > 1024 && self.head * 2 > self.items.len() {
             let mut left: Vec<Option<T>> = Vec::new();
-            for i in self.head..self.items.len() { left.push(std::mem::replace(&mut self.items[i], None)); }
+            for i in self.head..self.items.len() { left.push(mem__replace(&mut self.items[i], None)); }
             self.items = left;
             self.head = 0;
         }
@@ -2532,3 +2534,13 @@ pub const f32__LOG2_E: f32 = 1.44269504088896340735992468100189214;
 pub const f32__LOG10_E: f32 = 0.434294481903251827651128918916605082;
 pub const f32__LOG2_10: f32 = 3.32192809488736234787031942948939018;
 pub const f32__LOG10_2: f32 = 0.301029995663981195213738894724493027;
+
+//@mod std::borrow
+pub struct Cow<T> { of: T }
+pub fn borrow__cow_borrowed<T: Clone>(x: &T) -> T { x.clone() }
+pub fn borrow__cow_owned<T>(x: T) -> T { x }
+pub trait IntoCow__ { type Out; fn cow__(self) -> Self::Out; }
+impl IntoCow__ for String { type Out = String; fn cow__(self) -> String { self } }
+impl IntoCow__ for &String { type Out = String; fn cow__(self) -> String { self.to_string() } }
+impl<T> IntoCow__ for Vec<T> { type Out = Vec<T>; fn cow__(self) -> Vec<T> { self } }
+pub fn borrow__cow_from<T: IntoCow__>(x: T) -> <T as IntoCow__>::Out { IntoCow__::cow__(x) }

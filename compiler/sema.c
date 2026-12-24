@@ -1385,7 +1385,7 @@ static char *call(Sema *s,Expr *e) {
     if (eq(name,"Ok")||eq(name,"Err")) return "Result";
     if (eq(name,"len")||eq(name,"capacity")) return "usize";
     if (eq(name,"is_empty")||eq(name,"is_some")||eq(name,"is_ok")||eq(name,"contains")) return "bool";
-    if (eq(name,"clone")) return deref(recv);
+    if (eq(name,"clone")) return eq(deref(recv),"str")?"String":deref(recv);
     if (method && (integer(whole) || eq(whole,"f32") || eq(whole,"f64")) && !eq(name,"to_string")) {
         int least,most;
         if (clack_library_args(whole,name,&least,&most)) return !strncmp(name,"is_",3)?"bool":whole;
