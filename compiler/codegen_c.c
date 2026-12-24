@@ -4168,6 +4168,7 @@ static Value text_out(CG *g,Expr *e,Expr *end,Text *expected) {
 /* `let n = match &p { k => k };`: the type checker calls that a reference, so it has to be one, and not a copy of what it refers to. */
 bool clack_gives_ref(const Expr *e) {
     Text t=e && (e->kind==EXPR_MATCH || e->kind==EXPR_IF || e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE)?e->resolved_type:NULL;
+    if ((eq(t,"_") || eq(t,"&_")) && said_text(e)) return false;  /* a text: each arm gives a view of it or a pointer to it, and tells which */
     if (t && *t!='&' && said_ref(e)) {  /* it lost that; what is copied like a number is as good as a copy */
         const TypeExpr *of=e->known; while (of->kind==TY_INFER) of=of->inner;
         if (of->is_mut) return false;
