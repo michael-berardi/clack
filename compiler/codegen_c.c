@@ -3770,13 +3770,32 @@ static void test_runner(CG *g) {
         if (!fn->package && (fn->is_test || attr(fn,"test"))) line(g,"%s,",quote(g,shown_name(g,fn)));
     }
     line(g,"NULL"); g->indent--; line(g,"};");
+    /* `#[ignore]` is not run; `#[should_panic]` passes when the test ends with a panic, with the `expected` text in it if one is given. */
+    line(g,"static const struct { bool ignored; const char *panics; } marks[] = {"); g->indent++;
+    for (int i=0;i<g->p->fn_count;i++) {
+        Item *fn=g->p->all_fns[i];
+        if (fn->package || (!fn->is_test && !attr(fn,"test"))) continue;
+        Text panics="NULL";
+        for (int k=0;k<fn->attr_count;k++) if (eq(fn->attrs[k].name,"should_panic")) {
+            Text said=fn->attrs[k].arg;
+            panics=quote(g,!said?"":starts(said,"expected=")?said+9:said);
+        }
+        line(g,"{ %s, %s },",attr(fn,"ignore")?"true":"false",panics);
+    }
+    line(g,"{ false, NULL }"); g->indent--; line(g,"};");
     sb_push_str(g->out,
         "    const char *mode = getenv(\"CLACK_TEST_JSON\");\n"
         "    bool json = mode && !strcmp(mode, \"1\");\n"
         "    for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], \"--json\")) json = true;\n"
-        "    int passed = 0, failed = 0;\n"
+        "    int passed = 0, failed = 0, ignored = 0;\n"
         "    if (json) printf(\"{\\\"schema_version\\\":\\\"" CLACK_SCHEMA_VERSION "\\\",\\\"tests\\\":[\");\n"
         "    for (int i = 0; names[i]; ++i) {\n"
+        "        if (marks[i].ignored) {\n"
+        "            ++ignored;\n"
+        "            if (json) printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"status\\\":\\\"IGNORED\\\",\\\"duration_ns\\\":0}\", i ? \",\" : \"\", names[i]);\n"
+        "            else printf(\"IGNORED %s\\n\", names[i]);\n"
+        "            continue;\n"
+        "        }\n"
         "        ClackVec args = clack_vec_new(sizeof(ClackString));\n"
         "        ClackString flag = clack_str_from_cstr(\"--clack-test-id\");\n"
         "        ClackString id = clack_str_from_i64(i);\n"
@@ -3787,6 +3806,11 @@ static void test_runner(CG *g) {
         "        ClackCmdOutput r = clack_proc_run(program, args, cwd);\n"
         "        long long ns = (long long)((uint64_t)clack_time_monotonic_ns() - (uint64_t)start);\n"
         "        bool ok = r.ok && r.exit_code == 0;\n"
+        "        if (marks[i].panics) {\n"
+        "            ClackString said = clack_str_from_cstr(marks[i].panics);\n"
+        "            ok = !ok && (!said.len || clack_str_contains(r.stderr_str, said));\n"
+        "            clack_str_drop(&said);\n"
+        "        }\n"
         "        if (ok) ++passed; else ++failed;\n"
         "        if (json) {\n"
         "            printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"status\\\":\\\"%s\\\",\\\"duration_ns\\\":%lld}\",\n"
@@ -3801,6 +3825,7 @@ static void test_runner(CG *g) {
         "        clack_str_drop(&r.stdout_str); clack_str_drop(&r.stderr_str);\n"
         "    }\n"
         "    if (json) printf(\"],\\\"passed\\\":%d,\\\"failed\\\":%d}\\n\", passed, failed);\n"
+        "    else if (ignored) printf(\"%d passed; %d failed; %d ignored\\n\", passed, failed, ignored);\n"
         "    else printf(\"%d passed; %d failed\\n\", passed, failed);\n"
         "    return failed != 0;\n");
 }
