@@ -60,7 +60,7 @@ static void parts_in(const SemaProgram *s,const TypeExpr *t,Kinds *in,Kinds *non
     for (int i=0;i<t->arg_count;i++) parts_in(s,t->args[i],in,none,steps+1);
     if (t->kind==TY_TUPLE) return;
     if (t->kind!=TY_NAMED || !t->name) { in->any=true; return; }
-    int plain=plain_kind(t); if (plain==2) in->text=true; else if (plain==1) add_kind(in,t->name);
+    int plain=plain_kind(t); if (plain==2) in->text=true; else if (plain) add_kind(in,t->name);
     if (plain) return;
     bool found=false;
     for (Copies c=copies_of(s,t);c.at>=0;next_copy(s,t,&c)) {
@@ -80,7 +80,8 @@ static void behind_in(const SemaProgram *s,const TypeExpr *t,Kinds *of,Kinds *be
         while (to && (to->kind==TY_ARRAY || to->kind==TY_SLICE || (eq(to->name,"Vec") && to->arg_count==1))) to=found_out(to->kind==TY_NAMED?to->args[0]:to->inner);
         int plain=to && to->kind==TY_NAMED && to->name?plain_kind(to):0; bool found=false;
         if (plain==2) of->text=true;
-        else if (plain==1) add_kind(of,to->name);
+        else if (plain) add_kind(of,to->name);
+        else if (to && to->kind==TY_REF) add_kind(of,"&");  /* a name that is a reference can be referred to like any other */
         else if (to && to->kind==TY_NAMED && to->name && !plain) for (Copies c=copies_of(s,to);c.at>=0;next_copy(s,to,&c)) {
             const Item *it=type_at(s,c.at); found=true;
             if (!it->field_count && !it->variant_count) of->any=true;

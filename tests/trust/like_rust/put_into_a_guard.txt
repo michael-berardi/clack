@@ -1,0 +1,8 @@
+Some(5)
+Some(7)
+9
+5
+None
+3 Mutex { data: "<locked>", poisoned: false, .. }
+Some("x") 3
+RefCell { value: Some(5) }

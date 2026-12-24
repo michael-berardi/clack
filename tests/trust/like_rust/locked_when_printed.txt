@@ -1,0 +1,33 @@
+W { m: Mutex { data: [1], poisoned: false, .. }, r: RwLock { data: Some("a"), poisoned: false, .. } }
+W {
+    m: Mutex {
+        data: [
+            1,
+        ],
+        poisoned: false,
+        ..
+    },
+    r: RwLock {
+        data: Some(
+            "a",
+        ),
+        poisoned: false,
+        ..
+    },
+}
+W { m: Mutex { data: "<locked>", poisoned: false, .. }, r: RwLock { data: <locked>, poisoned: false, .. } } [1] Some("a")
+W {
+    m: Mutex {
+        data: "<locked>",
+        poisoned: false,
+        ..
+    },
+    r: RwLock {
+        data: <locked>,
+        poisoned: false,
+        ..
+    },
+}
+W { m: Mutex { data: [1], poisoned: false, .. }, r: RwLock { data: Some("a"), poisoned: false, .. } } Some("a")
+Mutex { data: 5, poisoned: true, .. }
+Mutex { data: [], poisoned: false, .. }
