@@ -507,6 +507,7 @@ static char *numbered(Lower *,int);
 static bool library_method(Lower *,Expr *,const char *);
 static int place_root(Lower *,Expr *,bool *);
 static char *first_field(Expr *);
+static char *field_path(Lower *,Expr *);
 static TypeExpr *place_type(Lower *,Expr *);
 static int behind_field(Lower *,Expr *);
 /* A name for a part of what a `&` refers to. A `&mut` in there only reads now, and nothing with one inside can be changed or given away. */
@@ -883,7 +884,7 @@ static int lower_loop(Lower *l,Expr *e) {
             ref->kind=EXPR_UNARY; ref->op=TOK_AMP; ref->span=e->for_iter->span; ref->rhs=over; ref->resolved_type="&_";
             held=local(l,NULL,"&_",e->for_iter->span,false,false);
             MirInst *b=emit(l,MIR_BORROW_SHARED,held,root,-1,ref);
-            b->bin_op=through || (projected && is_ref(l,root))?TOK_STAR:TOK_AMP; b->part=first_field(over);
+            b->bin_op=through || (projected && is_ref(l,root))?TOK_STAR:TOK_AMP; b->part=field_path(l,over);
         }
     }
     int head=block(l),body=block(l),exit=block(l);
@@ -959,6 +960,28 @@ static char *first_field(Expr *e) {
         e=e->lhs?e->lhs:e->callee;
     }
     return part;
+}
+/* The fields on the way from a variable to a place, `a.x` for `p.a.x`, as long as each step stays inside the same value: a
+ * reference or an element on the way ends the path, and so does a type that is not known. Borrows of two paths are apart when
+ * neither begins with the other. */
+static char *field_path(Lower *l,Expr *e) {
+    Expr *way[16]; int n=0;
+    for (Expr *at=e;at && (at->kind==EXPR_FIELD || at->kind==EXPR_INDEX || dereference(at));at=dereference(at)?operand(at):at->lhs?at->lhs:at->callee) {
+        if (n==16) return first_field(e);
+        way[n++]=at;
+    }
+    char *path=first_field(e); int i=n;
+    while (i-->0 && dereference(way[i])) {}
+    if (!path || i<0 || way[i]->kind!=EXPR_FIELD) return path;
+    for (;i>0 && way[i-1]->kind==EXPR_FIELD;i--) {
+        TypeExpr *t=place_type(l,way[i]);
+        bool whole=false;
+        if (t && t->kind==TY_NAMED && !t->arg_count) NAMED(j,l->s->types,t->name) if (struct_at(l->s,j)) whole=true;
+        if (!whole) break;
+        size_t size=strlen(path)+strlen(name(way[i-1]))+2; char *longer=arena_alloc(l->a,size);
+        snprintf(longer,size,"%s.%s",path,name(way[i-1])); path=longer;
+    }
+    return path;
 }
 static char *numbered(Lower *l,int i) { char *n=arena_alloc(l->a,12); snprintf(n,12,"%d",i); return n; }
 bool clack_mutates_receiver(const char *n) {
@@ -1347,7 +1370,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         int root=place_root(l,target,&through);
         bool named=root>=0;
         if (!named) root=value_base(l,args[0]);
-        if (root>=0 && root!=args[0]) { MirInst *owner=emit(l,MIR_NOP,-1,root,-1,e); owner->bin_op=write_receiver?TOK_MUT:TOK_AMP; owner->str_val="owner"; owner->part=named?first_field(target):NULL; owner->int_val=through || is_ref(l,root) || behind_field(l,target)>0; }
+        if (root>=0 && root!=args[0]) { MirInst *owner=emit(l,MIR_NOP,-1,root,-1,e); owner->bin_op=write_receiver?TOK_MUT:TOK_AMP; owner->str_val="owner"; owner->part=named?field_path(l,target):NULL; owner->int_val=through || is_ref(l,root) || behind_field(l,target)>0; }
     }
     bool ffi=false;
     if (!method && !path && !known) ffi=clack_named(&l->s->externs,n)>=0;
@@ -1565,7 +1588,7 @@ static int lower_any(Lower *l,Expr *e) {
         if (!open_block(l)) return -1;
         bool through;
         int root=place_root(l,e->lhs,&through);
-        char *part=root>=0?first_field(e->lhs):NULL;
+        char *part=root>=0?field_path(l,e->lhs):NULL;
         if (compound(e->op)!=TOK_EQ) emit(l,MIR_BINOP,x,x,y,e)->bin_op=compound(e->op);
         else {
             if (x>=0 && x!=y && !l->f->locals[x].is_copy) emit(l,MIR_DROP,-1,x,-1,e);
@@ -1643,7 +1666,7 @@ static int lower_any(Lower *l,Expr *e) {
             bool through;
             int root=place_root(l,place,&through);
             if (root>=0) {
-                x=root; part=first_field(place);
+                x=root; part=field_path(l,place);
                 bool projected=place->kind!=EXPR_IDENT && place->kind!=EXPR_PATH;
                 if (through || (projected && (is_ref(l,root) || behind_field(l,place)>0))) kind=TOK_STAR;
             }
@@ -1662,6 +1685,14 @@ static int lower_any(Lower *l,Expr *e) {
             else x=kept_here(l,x,place);
         }
         MirInst *un=emit(l,op,dst,x,-1,e); un->bin_op=kind; un->str_val=name(e); un->part=part;
+        if (e->kind==EXPR_FIELD && open_block(l)) {  /* `p.a.x` is read through `p.a`: of `p` only `a.x` is used */
+            char *path=field_path(l,e); Expr *first=e; int root; bool through;
+            while (first->lhs && first->lhs->kind==EXPR_FIELD) first=first->lhs;
+            if (first!=e && path && strchr(path,'.') && (root=place_root(l,first,&through))>=0) {
+                MirBlock *at=&l->f->blocks[l->b];
+                for (int i=at->inst_count-1;i>=0;i--) if (at->insts[i].expr_ref==first && at->insts[i].src1==root) { at->insts[i].part=path; break; }
+            }
+        }
         /* What a new reference to x refers to holds references if x does, and always when x is one. */
         if (dst>=0 && x>=0 && (op==MIR_BORROW_MUT || op==MIR_BORROW_SHARED) && operand(e) && (operand(e)->kind==EXPR_IDENT || operand(e)->kind==EXPR_PATH))
             l->f->locals[dst].refs=is_ref(l,x)?1:l->f->locals[x].refs;
@@ -1941,14 +1972,26 @@ static int part_number(Borrow *bc,const char *n) {
     bc->parts=expand(bc->l->a,bc->parts,bc->part_count,&bc->part_cap,sizeof(*bc->parts));
     bc->parts[bc->part_count++]=n; return bc->part_count;
 }
-static bool overlap(int part,int other) { return !part || !other || part==other; }
+static bool overlap(Borrow *bc,int part,int other) {
+    if (!part || !other || part==other) return true;
+    const char *a=bc->parts[part-1],*b=bc->parts[other-1];
+    while (*a && *a==*b) a++,b++;
+    return (!*a && *b=='.') || (!*b && *a=='.');  /* one is a part of the other */
+}
+/* The field of the variable itself that a path starts with: what is taken out is noted for those. */
+static int head(Borrow *bc,int part) {
+    const char *dot=part?strchr(bc->parts[part-1],'.'):NULL;
+    if (!dot) return part;
+    size_t n=(size_t)(dot-bc->parts[part-1]); char *first=arena_alloc(bc->l->a,n+1); memcpy(first,bc->parts[part-1],n); first[n]=0;
+    return part_number(bc,first);
+}
 /* The loans of one field of something that holds these, or of a reference to that field when `lent` and what holds them is one itself. */
 static int in_field(Borrow *bc,int set,int part,bool lent) {
     if (!part) return inexact(bc,set);
     int kept=0;
     for (int j=set;j;j=bc->nodes[j].next) {
         LoanNode v=bc->nodes[j];
-        if (!overlap(v.at,part)) continue;
+        if (!overlap(bc,v.at,part)) continue;
         if (v.exact && !v.part && (v.origin>=bc->outside || (lent && !v.depth))) v.part=part;
         v.at=0; v.exact=false; kept=include(bc,kept,v);
     }
@@ -1982,7 +2025,7 @@ static Loan loan(Borrow *bc,Place *p,int id,int part) {
     EACH(i,bc->held,bc->words) if (p[i].status==INIT)
         for (int j=p[i].loans;j;j=bc->nodes[j].next) {
             LoanNode n=bc->nodes[j];
-            if (n.origin==id && n.kind>result && overlap(n.part,part)) result=n.kind;
+            if (n.origin==id && n.kind>result && overlap(bc,n.part,part)) result=n.kind;
         }
     return result;
 }
@@ -2006,7 +2049,7 @@ static void use(Borrow *bc,Place *p,int id,int part,bool consume,bool write,Span
     if (p[id].status!=INIT) {
         borrow_error(bc,id,sp,v->is_linear && moving && (p[id].status==MOVED || p[id].status==MIXED)?1:2); return;
     }
-    if (p[id].out && (!part || p[id].out&(1|out_bit(part)))) { borrow_error(bc,id,sp,p[id].out&1 || still_held(bc,p,id)?3:2); return; }
+    if (p[id].out && (!part || p[id].out&(1|out_bit(head(bc,part))))) { borrow_error(bc,id,sp,p[id].out&1 || still_held(bc,p,id)?3:2); return; }
     Loan active=loan(bc,p,id,part);
     if (active==BORROWED_MUT || (active && (moving || write))) borrow_error(bc,id,sp,3);
     if (moving) p[id]=(Place){.status=MOVED};
@@ -2019,7 +2062,11 @@ static int borrowed(Borrow *bc,Place *p,int x,int part,Expr *place,bool star,boo
     int held=mut?p[x].loans:for_reading(bc,p[x].loans);  /* a `&mut` in there only reads through a `&` */
     if (!star) {
         own.exact=place && (place->kind==EXPR_IDENT || place->kind==EXPR_PATH);  /* `&x`, and no place inside it */
-        TypeExpr *field=part && !is_ref(bc->l,x)?field_type(bc->l,full_type(bc->l,x),bc->parts[part-1]):NULL; Seen seen={.n=0};
+        TypeExpr *field=part && !is_ref(bc->l,x)?full_type(bc->l,x):NULL; Seen seen={.n=0};
+        for (const char *at=part?bc->parts[part-1]:NULL;field && at;at=strchr(at,'.')?strchr(at,'.')+1:NULL) {
+            size_t n=strcspn(at,"."); char *one=arena_alloc(bc->l->a,n+1); memcpy(one,at,n); one[n]=0;
+            field=field_type(bc->l,field,one);
+        }
         if (field && complete(field) && !type_refs(bc->l->s,field,&seen)) held=0;  /* no reference is in there */
         return include(bc,behind(bc,own.exact?held:in_field(bc,held,part,false)),own);
     }
@@ -2090,7 +2137,7 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
     /* Two arguments that both reach one place mutably, however each came by it. */
     for (int i=0;i<count;i++) for (int j=i+1;j<count;j++)
         for (int a=given[i].loans;a;a=bc->nodes[a].next) for (int b=given[j].loans;b;b=bc->nodes[b].next)
-            if (bc->nodes[a].kind==BORROWED_MUT && bc->nodes[b].kind==BORROWED_MUT && bc->nodes[a].origin==bc->nodes[b].origin && overlap(bc->nodes[a].part,bc->nodes[b].part) &&
+            if (bc->nodes[a].kind==BORROWED_MUT && bc->nodes[b].kind==BORROWED_MUT && bc->nodes[a].origin==bc->nodes[b].origin && overlap(bc,bc->nodes[a].part,bc->nodes[b].part) &&
                 !(bc->nodes[a].read_only && bc->nodes[b].read_only)) {
                 borrow_error(bc,bc->nodes[a].origin,call->span,3); return;
             }
@@ -2228,7 +2275,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         }
         bool store=in->op==MIR_NOP && eq(in->str_val,"store") && x>=0 && y>=0;
         bool one=store || (z<0 && eq(in->str_val,"owner")) || in->op==MIR_UNOP || in->op==MIR_BORROW_MUT || in->op==MIR_BORROW_SHARED;
-        if (store && in->only_named && x>=0 && part) p[x].out&=part<64?~out_bit(part):~(uint64_t)0;  /* it is full again */
+        if (store && in->only_named && x>=0 && part && head(bc,part)==part) p[x].out&=part<64?~out_bit(part):~(uint64_t)0;  /* it is full again */
         if (!(in->only_named && !store && x>=0 && p[x].status==INIT && !(p[x].out&1))) use(bc,p,x,one?part:0,in->op==MIR_MOVE,in->op==MIR_BORROW_MUT || in->bin_op==TOK_MUT,in->span);
         if (store && p[y].loans) {  /* through a reference, what it was borrowed from holds the new value too */
             if (in->int_val || maybe_ref(bc->l,x)) deposit(bc,p,x,p[y].loans,0);
