@@ -2400,6 +2400,12 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
         else { int had = g->struct_count + g->enum_count; drain(g); if (g->struct_count + g->enum_count == had) break; continue; }
         if (it->generic_count || it->check_only) continue;
         T *of = i <= given && it->target_ref ? it->target_ref : named(g, it->name, 0, NULL, NULL); bool natural;
+        /* A type that is only named in a field is made by reading JSON: its copy is needed now, with what it has of its own. */
+        for (int k = 0; k < it->field_count; ++k) conc(g, it->fields[k].type);
+        for (int k = 0; k < it->variant_count; ++k) {
+            for (int q = 0; q < it->variants[k].tuple_count; ++q) conc(g, it->variants[k].tuple_types[q]);
+            for (int q = 0; q < it->variants[k].struct_field_count; ++q) conc(g, it->variants[k].struct_fields[q].type);
+        }
         if (trait_named(g, "Serializer")) { serde_fields(g, it->fields, it->field_count); for (int k = 0; k < it->variant_count; ++k) serde_fields(g, it->variants[k].struct_fields, it->variants[k].struct_field_count); }
         for (int q = 0; q < 6; ++q) {
             if (q > 3 && !trait_named(g, "Serializer")) break;
