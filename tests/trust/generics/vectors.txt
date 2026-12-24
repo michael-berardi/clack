@@ -1,0 +1,11 @@
+<1.0,2.0> <2.0,4.0> <4.0,8.0>
+false
+[5] [s]
+[<1.0,2.0>]
+a1 b2
+63
+6 0.75 <3.0,6.0>
+true false true
+true Less Some(Greater)
+Ver { major: 1, minor: 2, tag: "b" }
+        ab|cd      |4

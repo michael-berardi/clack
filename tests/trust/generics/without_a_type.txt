@@ -1,0 +1,10 @@
+b
+P { n: 9, s: "b" }
+P { n: 1, s: "az" } true
+5
+5
+3
+4
+false
+6
+Some(P { n: 7, s: "o" })

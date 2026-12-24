@@ -313,6 +313,24 @@ serde_json::to_string_pretty(&account)?;
 - `write!(to, ..)` is `to.write_fmt(format!(..))`. A `String` has `write_fmt`; give your own type a `write_fmt(&mut self, s: String)` to write to it.
 - `thread_local!` and `include!` are not supported and say so.
 
+## Type parameters and traits
+
+As in Rust:
+
+```clack
+struct Stack<T> { items: Vec<T> }
+impl<T: Clone> Stack<T> { fn top(&self) -> Option<&T> { self.items.last() } }
+trait Shape { const SIDES: i64; type Unit; fn area(&self) -> f64; fn name(&self) -> String { format!("{} sides", Self::SIDES) } }
+fn largest<T: PartialOrd>(v: &[T]) -> &T { .. }
+fn show(x: &impl Shape) -> impl Display { .. }
+let named: Vec<Box<dyn Named>> = vec![Box::new(square), Box::new(circle)];
+```
+
+- **Included:** type, lifetime and `const N: usize` parameters, bounds and `where`, associated types and constants, default methods, traits with parameters, `impl Trait`, `&dyn Trait` and `Box<dyn Trait>`, and `#[derive(..)]`.
+- **Traits of the language:** `Drop`, `Clone`, `Copy`, `Default`, `Debug`, `Display`, `PartialEq`, `PartialOrd`, `Ord`, `From`, `Into`, `TryFrom`, `FromStr`, `Iterator`, `Deref`, `Index`, `IndexMut`, and those of the operators, such as `Add` and `AddAssign`.
+- **Speed:** the compiler makes one plain copy of a function for each set of types it is used with. A `dyn` is a choice between the types your program puts in it.
+- **Checks:** a generic function is also checked by itself, so a missing bound is an error even if nothing calls it. What it promises with `ensures` is proved for each type it is used with. `clack verify --strict` refuses a promise of a generic function that nothing uses.
+
 ## Scope and limits
 
 **Included:** a [package manager](packages.md), a formatter, a test runner, a shared build cache, and a standard library with files, processes, HTTP, sockets, threads, JSON, SHA-256, regular expressions and math. Clack can call C, and can build libraries that C and Python load.
@@ -324,6 +342,8 @@ serde_json::to_string_pretty(&account)?;
 - `impl Trait` in a result stands for the whole result, not for a part of one: `(i64, impl Fn())` is refused. Scoped threads (`thread::scope`) are missing.
 - An iterator chain that you give a name (`let it = v.iter().map(..);`) is worked out at that point, not when it is used. So it must have an end, and what its closures print or change happens there.
 - A part of a text (`&s[1..]`) is a new text. A function cannot return a `&str` to a part it cut out itself; return a `String`.
+- A promise in a trait does not hold for its impls. Write it on each of them.
+- `let x;` without a value is refused.
 - A match on whole numbers or characters needs `_`, also when its ranges cover every value.
 - `x[a..b]` is a new value, so `match &mut v[..]` is refused. Write `match v.as_mut_slice()`. The `rest` of `[first, rest @ ..]` is a copy, and cannot be named through a `&mut`.
 - In `v[i] = x`, Clack works out `i` before `x`. Rust does it the other way round, which matters if `x` changes `i`.

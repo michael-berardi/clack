@@ -1,0 +1,10 @@
+ok 2
+ok v2
+err parse zero Parse("zero")
+top err parse zero
+err parse seven Parse("seven")
+top err parse seven
+err neg -3 Neg(-3)
+top err neg -3
+ok 120
+top err too big

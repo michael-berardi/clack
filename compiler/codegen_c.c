@@ -934,12 +934,12 @@ static void lends(CG *g,Expr *e,bool written) {
     if (!written || e->window || (e->resolved_type && *e->resolved_type=='&' && !eq(e->resolved_type,"&str"))) lend(g,v.code,0);
 }
 static void lends_done(CG *g,Text holder) { for (struct Lend *l=g->lends;l;l=l->next) if (l->holder && eq(l->holder,holder)) l->root=NULL; }
-/* The names since `scope` end here: nothing that stays may rest on one of them. `all`: the value at hand, of type t, is all that stays. */
 /* The names since `scope` are gone, and what was lent to them is free. */
 static void names_end(CG *g,Binding *scope) {
     if (g->lends) for (Binding *h=g->vars;h && h!=scope;h=h->next) lends_done(g,h->val.code);
     g->vars=scope;
 }
+/* The names since `scope` end here: nothing that stays may rest on one of them. `all`: the value at hand, of type t, is all that stays. */
 static void lends_end(CG *g,Binding *scope,int born,Text t,Span at,bool all) {
     if (g->lends && (!t || empty(t) || !points(g,t))) lent_to(g,NULL);
     if (g->lends) for (Binding *b=g->vars;b && b!=scope;b=b->next) for (struct Lend *l=g->lends;l;l=l->next) {
@@ -956,6 +956,15 @@ static void lends_end(CG *g,Binding *scope,int born,Text t,Span at,bool all) {
         l->root=NULL;
     }
     if (!all && g->lends) for (Binding *h=g->vars;h && h!=scope;h=h->next) lends_done(g,h->val.code);
+}
+/* A number that is written out, or what a constant of the program has become. */
+static bool number_text(Text c) { while (*c=='(' || *c=='-') c++; return isdigit((unsigned char)*c) || !strcmp(c,"true") || !strcmp(c,"false") || !strncmp(c,"INT64_MIN",9) || !strncmp(c,"INT64_C(",8) || !strncmp(c,"UINT64_C(",9); }
+static bool number_type(Text t) { return t && (integer(t) || floating(t)); }
+static bool stays(Value x) { return number_text(x.code) && !strstr(x.code,"cl_t") && (integer(x.type) || floating(x.type) || eq(x.type,"bool")); }
+/* A `&` to one is to a place of its own, which is there as long as the program runs. */
+static Value number_kept(CG *g,Value x) {
+    if (!stays(x)) return x;
+    Text at=fresh(g); line(g,"static %s %s = %s;",ctype(g,x.type),at,x.code); return val(x.type,at);
 }
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
@@ -978,7 +987,9 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
             return x;
         }
         if (!refers_to(g,canon(g,t+strspn(t,"&")),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
-        if (!x.movable && (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && e->kind!=EXPR_UNARY))) { x=copy(g,x); if (starts(x.code,"cl_t")) lend(g,x.code,++g->births); }
+        bool kept=stays(x);
+        x=number_kept(g,x);
+        if (!kept && !x.movable && (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && e->kind!=EXPR_UNARY))) { x=copy(g,x); if (starts(x.code,"cl_t")) lend(g,x.code,++g->births); }
         if (x.fixed || strstr(x.code,"cl_t")) g->lent_tmp=true;
         lends(g,e,g->written);
         return val(eq(t,"&_")?fmt(g,"&%s",x.type):t,fmt(g,"&(%s)",x.code));
@@ -1590,6 +1601,10 @@ static const struct { Text of,take; } library_takes[]={
     {"Map::","new:0 with_capacity:1"}
 };
 /* Finds what `of.name(..)` or, with `::` at the end of `of`, `of::name(..)` takes. False when there is none of that name. */
+bool clack_constant(const Expr *e) {
+    if (e && e->kind==EXPR_UNARY && e->op==TOK_MINUS) { const Expr *of=e->rhs?e->rhs:e->lhs?e->lhs:e->callee; return of && (of->kind==EXPR_INT || of->kind==EXPR_FLOAT); }
+    return e && (e->kind==EXPR_INT || e->kind==EXPR_FLOAT || e->kind==EXPR_BOOL || e->kind==EXPR_CHAR);
+}
 bool clack_library_args(Text of,Text name,int *least,int *most) {
     size_t n=name?strlen(name):0;
     of=string(of)?"String":of && *of=='['?"Vec":integer(of)?"number":of && (eq(of,"f32") || eq(of,"f64"))?"float":of;
@@ -3033,6 +3048,7 @@ static void let_part(CG *g,Text name,Value a) {
         lent_to(g,in.code);
         bind(g,name,in); return;
     }
+    if (g->lent && a.type && !empty(a.type)) a=number_kept(g,a);
     if (g->lent && a.type && !empty(a.type)) a=val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",a.code));
     bool stands=false;
     if (name && g->arm && managed(g,a.type)) {
@@ -4025,7 +4041,7 @@ static Value unary(CG *g,Expr *e,Text want) {
         Value a=expr(g,sub,want); g->vars=save_vars;
         return a;
     }
-    Value a=expr(g,sub,e->op==TOK_AMP?NULL:want);
+    Value a=expr(g,sub,e->op==TOK_AMP?clack_constant(sub) && number_type(sub->resolved_type)?sub->resolved_type:NULL:want);
     if (e->op==TOK_AMP) {
         if (e->is_mut_ref && bytes_of(sub) && !a.movable) a=copy(g,a);
         if (string(a.type) && !e->is_mut_ref && !(want && *want=='&') && !a_place(sub)) return a;
@@ -4040,7 +4056,11 @@ static Value unary(CG *g,Expr *e,Text want) {
         if (a.type && *a.type=='&') {  /* a named reference is lent in place, so the callee can point it elsewhere */
             if (!sub || (sub->kind!=EXPR_IDENT && sub->kind!=EXPR_FIELD && sub->kind!=EXPR_INDEX && !(sub->kind==EXPR_UNARY && sub->op==TOK_STAR))) a=copy(g,a);
             a=val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",a.code));
-        } else { a.given=false; if (strstr(a.code,"cl_t")) g->lent_tmp=true; g->written=true; a=adapt(g,a,fmt(g,"&%s",a.type),sub); g->written=false; }
+        } else {
+            a.given=false;
+            if (e->is_mut_ref && number_text(a.code)) a=copy(g,a);  /* a new one each time */
+            else if (clack_constant(sub) && !stays(a)) error(g,e->span,"a reference to this constant is not supported; give it a name with `let` first");  /* the borrow checker takes it to be there for good */
+            if (strstr(a.code,"cl_t")) g->lent_tmp=true; g->written=true; a=adapt(g,a,fmt(g,"&%s",a.type),sub); g->written=false; }
         a.given=given;
         return a;
     }
@@ -4055,6 +4075,9 @@ static Value unary(CG *g,Expr *e,Text want) {
             if (safe(g,e,MIR_UNOP)) return val(a.type,fmt(g,"(-(%s))",a.code));
             return tmp(g,a.type,fmt(g,"clack_neg_i64(%s, %s)",a.code,loc(g,e)));
         }
+        long bits=integer(a.type) && !uns(a.type)?strtol(a.type+1,NULL,10):-1;
+        if (sub && sub->kind==EXPR_INT && bits>=0 && bits<=64 && sub->int_val>=0 && (!bits || bits==64 || sub->int_val<=INT64_C(1)<<(bits-1)))
+            return val(a.type,fmt(g,"(-%lld)",(long long)sub->int_val));
         return binary(g,e,TOK_MINUS,val(a.type,"0"),a,false);
     }
     if (e->op==TOK_BANG && eq(a.type,"bool")) return val("bool",fmt(g,"(!%s)",a.code));

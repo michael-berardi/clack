@@ -498,8 +498,31 @@ static int64_t known_length(const Expr *e) {
     t=t->args[0]; while (t && t->kind==TY_INFER) t=t->inner;
     return t && t->kind==TY_NAMED && isdigit((unsigned char)*t->name)?atoll(t->name):-1;
 }
+static void check_type(Sema *s,Expr *e,char *want,char *got);
+/* `&9` where a `&u8` is wanted, also at the end of a branch: the number is a u8. */
+static bool lent_literal(Sema *s,Expr *e,char *want) {
+    if (!e) return false;
+    if (e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref) {
+        Expr *of=e->rhs?e->rhs:e->lhs?e->lhs:e->callee;
+        if (!clack_constant(of) || !gives_literal(of)) return false;
+        check_type(s,of,deref(want),of->resolved_type); of->resolved_type=deref(want); e->resolved_type=want; return true;
+    }
+    bool some=false;
+    if ((e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && e->tail_expr) some=lent_literal(s,e->tail_expr,want);
+    else if (e->kind==EXPR_IF && e->else_branch) { some=lent_literal(s,e->then_branch,want); some|=lent_literal(s,e->else_branch,want); }
+    else if (e->kind==EXPR_MATCH) for (int i=0;i<e->arm_count;i++) some|=lent_literal(s,e->arms[i].body,want);
+    if (some && (e->kind!=EXPR_IF && e->kind!=EXPR_MATCH)) e->resolved_type=want;
+    return some;
+}
 static void check_type(Sema *s,Expr *e,char *want,char *got) {
     if (!e || s->too_deep || unknown(want)) return;
+    if (*want=='&' && got && *got=='&' && !eq(want,got) && integer(deref(want)) && lent_literal(s,e,want)) {
+        /* What the other branches give still has to fit. */
+        if (e->kind==EXPR_IF) { check_type(s,e->then_branch,want,e->then_branch->resolved_type); check_type(s,e->else_branch,want,e->else_branch->resolved_type); }
+        if (e->kind==EXPR_MATCH) for (int i=0;i<e->arm_count;i++) if (e->arms[i].body) check_type(s,e->arms[i].body,want,e->arms[i].body->resolved_type);
+        if ((e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && e->tail_expr) check_type(s,e->tail_expr,want,e->tail_expr->resolved_type);
+        e->resolved_type=want; return;
+    }
     if (*want=='&' && strncmp(want,"&mut ",5) && *got!='&' && eq(deref(want),got) && refers(e)) return;
     if (e->kind==EXPR_LOOP && e->exit_count && (integer(want) || eq(want,"f32"))) {
         for (int i=0;i<e->exit_count;i++) check_type(s,e->exits[i],want,e->exits[i]->resolved_type);
@@ -605,8 +628,10 @@ static bool shared_way(const char *t) {
 }
 /* Of two branches with references of one kind, the type that says more; of a `&` and a `&mut`, the `&`. One that never ends (`!`) says
  * nothing about the other. */
+static bool two_texts(char *a,char *b) { return a && b && ((!strcmp(a,"&String") && !strcmp(b,"&str")) || (!strcmp(a,"&str") && !strcmp(b,"&String"))); }  /* a `&String` and a `&str` */
 static char *joined(Sema *s,char *a,char *b) {
     if (eq(b,"!")) return a;
+    if (two_texts(a,b)) return "&str";
     if (a && b && *a=='&' && *b=='&') {
         bool x=!strncmp(a,"&mut ",5),y=!strncmp(b,"&mut ",5);
         if (x==y) return unknown(deref(a))?b:a;
@@ -1847,7 +1872,9 @@ static char *infer(Sema *s,Expr *e) {
         a=visit(s,e->then_branch); b=visit(s,e->else_branch);
         if (!e->else_branch) return "()";
         if (integer(b) && gives_literal(e->then_branch) && !gives_literal(e->else_branch)) { check_type(s,e->then_branch,b,a); return b; }
-        check_type(s,e->else_branch,a,b); return joined(s,a,b);
+        if (b && *b=='&' && !eq(a,b) && integer(deref(b)) && lent_literal(s,e->then_branch,b)) a=e->then_branch->resolved_type;
+        if (!two_texts(a,b)) check_type(s,e->else_branch,a,b);
+        return joined(s,a,b);
     case EXPR_MATCH: {
         bool has_guard=false, has_unguarded_catchall=false, open=true;
         a=visit(s,e->cond?e->cond:e->lhs); b="!";
@@ -1865,7 +1892,9 @@ static char *infer(Sema *s,Expr *e) {
                 b=body;
             }
             open&=!integer(body) || gives_literal(arm->body);
-            check_type(s,arm->body,b,body); b=joined(s,b,body);
+            if (*body=='&' && *b=='&' && !eq(b,body) && integer(deref(body))) { bool all=true; for (int k=0;k<i;k++) all&=lent_literal(s,e->arms[k].body,body); if (all) b=body; }
+            if (!two_texts(b,body)) check_type(s,arm->body,b,body);
+            b=joined(s,b,body);
             s->env=save;
         }
         if (has_guard && !has_unguarded_catchall) effects(s,e->span,1);

@@ -1,0 +1,15 @@
+a:go
+b:go
+a:again
+b:again
+idle
+busy1
+busy2
+idle
+6 (1+(2+3)) 5
+[0, 1, 1, 2, 3, 5]
+88
+p
+q
+2 1
+0

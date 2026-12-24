@@ -19,6 +19,10 @@
 - An iterator of your own has the adapters `filter_map`, `flat_map`, `take_while`, `skip_while`, `map_while`, `step_by`, `inspect`, `peekable` and `by_ref`, and can be collected into a `Result`, an `Option`, a `String` or a `Map`.
 - `.and_then(Value::as_str)`, `.map(Into::into)`, `.map(i64::abs)` and `collect::<Result<Vec<_>, _>>()` find their types.
 - `as_ref()`, `as_mut()` and `as_deref()` of an `Option` or a `Result`, and `for x in option`.
+- **Type parameters and traits as in Rust:** on functions, structs, enums and `impl`, with bounds, `where`, `const N: usize`, associated types and constants, default methods, `impl Trait`, `&dyn Trait` and `Box<dyn Trait>`. Each is compiled once for every set of types it is used with. ([Guide](docs/guide.md#type-parameters-and-traits))
+- **The traits of the language for your own types:** operators, `Drop`, `Default`, `PartialOrd`, `Ord`, `From`, `Into`, `TryFrom`, `FromStr`, `Iterator`, `Deref`, `Index` and others.
+- `verify --strict` refuses a promise of a generic function that nothing uses, because it is proved for each type.
+- `&0`, `&true` and `&CONST` can be returned and kept, and take the type that is wanted. `if c { &name } else { "none" }` is a `&str`.
 - **Patterns as in Rust:** structs (`P { a, b: x, .. }`, `P(a, b)`), patterns inside patterns, `|` at any depth, `name @ pattern`, `ref`, `ref mut`, `&x`, `[first, .., last]`, `..`, in parameters and in `for`; `matches!` with `|` and `if`.
 - A constant in a pattern stands for its value, also inside other patterns: `Some(FIRST | SECOND)`. One that is worked out, such as `3 + 4`, is still refused.
 - `if let` and `while let` chains with `&&`; labelled `break` and `continue`, labelled blocks, `break value`; lifetimes are accepted.

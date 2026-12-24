@@ -300,6 +300,8 @@ static const char *const clack_generic_library[] = {
     "impl FromStr for bool { type Err = ParseBoolError; fn from_str(s: &str) -> Result<bool, ParseBoolError> { if s == \"true\" { Ok(true) } else if s == \"false\" { Ok(false) } else { Err(ParseBoolError) } } }\n",
     "impl FromStr for String { type Err = Infallible; fn from_str(s: &str) -> Result<String, Infallible> { Ok(s.to_string()) } }\n",
     "trait Deref { type Target; fn deref(&self) -> &Self::Target; }\n",
+    "trait Index<I> { type Output; fn index(&self, index: I) -> &Self::Output; }\n",
+    "trait IndexMut<I>: Index<I> { fn index_mut(&mut self, index: I) -> &mut Self::Output; }\n",
     "trait DerefMut: Deref { fn deref_mut(&mut self) -> &mut Self::Target; }\n",
     "trait TryFrom<T> { type Error; fn try_from(value: T) -> Result<Self, Self::Error>; }\n",
     "trait TryInto<T> { type Error; fn try_into(self) -> Result<T, Self::Error>; }\n",
