@@ -1,0 +1,43 @@
+small 3
+drop 3
+= 3
+drop 4
+= 44
+small 5
+drop 5
+= 5
+big
+drop 6
+= 6
+big
+drop 7
+= 7
+0
+abc! <> <long> x -
+ek vk v+w
+a b? z?yy
+z?
+Some("bb")
+None
+["bb", "", "a"]
+[1, 2, 3]
+a in
+drop in
+drop a
+--
+rest true
+drop in
+drop b
+--
+true
+drop in
+drop c
+drop 1
+1
+ref 3
+small 3
+drop 3
+after match
+a 4
+drop 4
+drop 5

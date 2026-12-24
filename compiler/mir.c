@@ -393,7 +393,11 @@ static bool shared_first(Expr *over) { return outermost(over->full,ty(over))!=RE
 /* Whether a match or a loop over this binds copies: so it is, as code generation does it (lent_mut), when the type checker saw
  * a shared reference on the way. A reference into such a binding ends with the binding. */
 static bool frozen_root(Lower *,Expr *);
-static bool binds_copies(Lower *l,Expr *over) { return clack_reach(over)==REACH_SHARED || frozen_root(l,over); }
+static int local_named(Lower *,Expr *);
+static bool binds_copies(Lower *l,Expr *over) {
+    int id=over && over->kind==EXPR_IDENT?local_named(l,over):-1;
+    return clack_reach(over)==REACH_SHARED || frozen_root(l,over) || (id>=0 && l->f->locals[id].claims);
+}
 /* serde_json::Value, which is indexed */
 static bool json_type(Lower *l,TypeExpr *t) {
     if (!t || t->kind!=TY_NAMED || !t->name || strncmp(t->name,"Value",5)) return false;
@@ -1085,7 +1089,10 @@ static bool window_on(Lower *l,Expr *of,int value) {
     if (of->kind==EXPR_UNARY && of->op==TOK_AMP) return place_root(l,operand(of),&through)>=0;
     /* A parameter that is a `&` is a pointer. What a variable holds may be a copy that only reads like one. */
     int id=local_named(l,of);
-    return id>=0 && (l->f->locals[id].is_param || l->f->locals[id].pointer);
+    if (id<0) return false;
+    if (l->f->locals[id].is_param || l->f->locals[id].pointer) return true;
+    if (l->f->locals[id].claims) of->claimed=true;
+    return l->f->locals[id].claims;
 }
 /* Whether binding this pattern hands the value itself on to a name. */
 static bool names_whole(Lower *l,Pattern *p,int value) {
@@ -1119,11 +1126,13 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
     } else if (p->kind==PAT_IDENT) {
         int dst=local(l,p->name,t,p->span,mut||p->is_mut,false);
         if (value>=0 && l->f->locals[value].window && !mut && !p->is_mut) {  /* a `&` in Rust: using it does not use it up */
-            l->f->locals[dst].window=true;
+            l->f->locals[dst].window=true; l->f->locals[dst].behind_claim=l->f->locals[value].behind_claim;
             transfer(l,dst,value,e);
             if (dst>=0 && sole(l->s,full_type(l,dst))!=1) l->f->locals[dst].is_copy=true;
         } else transfer(l,dst,value,e);
         if (value>=0 && l->f->locals[value].seen) l->f->locals[dst].seen=true;
+        TypeExpr *full=dst>=0 && !mut && !p->is_mut && !p->by_ref && !l->f->ast_item->generic_count && !l->f->locals[dst].window && !l->f->locals[dst].seen && !binds_copies(l,e)?full_type(l,dst):NULL;
+        if (full && full->kind==TY_REF && !full->is_mut && full->inner && full->inner->kind!=TY_REF) l->f->locals[dst].claims=true;
     } else {
         for (int i=0;i<p->sub_count;i++) {
             int field=local(l,NULL,"_",p->subpats[i]->span,false,false);
@@ -1138,6 +1147,7 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
                 l->f->locals[field].type_name="&Vec"; l->f->locals[field].is_copy=true; typed(l,field,rest);
                 int named=local(l,p->subpats[i]->name,"&Vec",p->subpats[i]->span,false,false); l->f->locals[named].is_copy=true; transfer(l,named,field,e); continue;
             }
+            if (l->f->locals[field].window) { int of=e->kind==EXPR_IDENT?local_named(l,e):-1; l->f->locals[field].behind_claim=(of>=0 && l->f->locals[of].claims) || l->f->locals[value].behind_claim; }
             if (binds_copies(l,e)) { project->bin_op=TOK_AMP; whole=behind_refs(whole); seen_through(l,field,whole?matched_type(l,whole,p,i):NULL,e); l->f->locals[field].seen=true; }
             else if (whole) typed(l,field,matched_type(l,whole,p,i));
             if (value>=0 && l->f->locals[value].is_linear && p->sub_count==1 && !binds_copies(l,e) && !(whole && matched_type(l,whole,p,i))) {
@@ -1424,7 +1434,10 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
             if (e->by_ref && all->kind==TY_REF) for (int i=0;i<2;i++) both->args[i]=new_type(l,TY_REF,NULL,both->args[i]);  /* references to them */
             typed(l,fv,both);
         }
-        else if (e->by_ref && all && all->kind==TY_REF && !all->is_mut) typed(l,fv,new_type(l,TY_REF,NULL,or_unsaid(l,element_type(l,all))));
+        else if (e->by_ref && all && all->kind==TY_REF && !all->is_mut) {
+            TypeExpr *list=behind_refs(all); typed(l,fv,new_type(l,TY_REF,NULL,or_unsaid(l,element_type(l,all))));
+            if (fv>=0 && list && (list->kind==TY_ARRAY || list->kind==TY_SLICE || (list->kind==TY_NAMED && eq(list->name,"Vec")))) l->f->locals[fv].pointer=true;  /* where the element is */
+        }
         else if (binds_copies(l,e->for_iter) || behind) {
             TypeExpr *list=behind_refs(all);
             bool lasts=program_data(l,e->for_iter);
@@ -2791,6 +2804,7 @@ static bool past_shared(Borrow *bc,Expr *e,bool end) {
 static int borrowed(Borrow *bc,Place *p,int x,int part,Expr *place,bool star,bool mut,bool end) {
     LoanNode own={.origin=x,.kind=mut?BORROWED_MUT:BORROWED_SHARED,.part=part};
     if (x<0) return 0;
+    if (!mut && !star && bc->l->f->locals[x].window && bc->l->f->locals[x].behind_claim) return p[x].loans;  /* also where nothing has got there yet: the rounds of a loop come later */
     if (!mut && !star && bc->l->f->locals[x].window && (p[x].loans || bc->l->f->locals[x].for_good)) return p[x].loans;  /* the name stands for a place behind a `&`: what is lent is that */
     if (!mut && p[x].loans && past_shared(bc,place,end)) return for_reading(bc,in_field(bc,is_ref(bc->l,x)?read_out(bc,p[x].loans):p[x].loans,part,false));
     if (mut && !part) p[x].loans=anywhere(bc,p[x].loans);
@@ -3131,7 +3145,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                 for (int k=0;k<known->param_count;k++) told|=gives[k]!=0;
                 for (int k=0;k<given_count;k++) {
                     int how=given[k].index<known->param_count?gives[given[k].index]:ITSELF;
-                    if (how || !told) payload=union_loans(bc,payload,lent_again(bc,p,known,given[k].index,how==INSIDE?given[k].held:given[k].lends));  /* told of another: not of this one */
+                    if (how || !told) payload=union_loans(bc,payload,lent_again(bc,p,known,given[k].index,how==INSIDE || known->gives_inner?given[k].held:given[k].lends));  /* told of another: not of this one */
                 }
             }
             if (copied_text(in->expr_ref) && only_str(full_type(bc->l,z))) value.loans=0;  /* a copy was made of what it gave */
@@ -3161,7 +3175,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             /* A pattern or a loop may bind references into x itself, or copies of what is in there. */
             value.loans=is_ref(bc->l,x)?inexact(bc,in->bin_op==TOK_AMP?read_out(bc,p[x].loans):p[x].loans):in_field(bc,p[x].loans,part,false);
             if (f->locals[z].for_good) value.loans=0;
-            else if (f->locals[z].window || in->bin_op==TOK_DOTDOT) value.loans=for_reading(bc,inexact(bc,is_ref(bc->l,x) || f->locals[x].window?p[x].loans:behind(bc,p[x].loans)));  /* it points into what x refers to */
+            else if (f->locals[z].window || in->bin_op==TOK_DOTDOT) value.loans=for_reading(bc,inexact(bc,is_ref(bc->l,x) || f->locals[x].window || f->locals[x].claims?p[x].loans:behind(bc,p[x].loans)));  /* it points into what x refers to */
             if (text_seen(bc->l,z)) value.loans=union_loans(bc,value.loans,for_reading(bc,inexact(bc,p[x].loans)));  /* it is a `&` in Rust, and `n.as_str()` of it lasts as long as that */
             if (value.loans && in->part && field_static(bc,full_type(bc->l,x),in->part)) {  /* what the field refers to lasts: only the field itself is lent */
                 int own=0; if (is_ref(bc->l,x) || f->locals[x].window) for (int k=value.loans;k;k=bc->nodes[k].next) if (!bc->nodes[k].depth) own=include(bc,own,bc->nodes[k]);

@@ -476,7 +476,8 @@ struct Expr {
     Param *closure_params;
     int closure_param_count;
     TypeExpr *closure_ret;
-    TypeExpr *result;       /* a closure: what generic.c found that it gives, where nothing says it and there is no `&` in it */
+    TypeExpr *result;       /* a closure: what generic.c found that it gives, where nothing says it and there is no `&` in it; a method: the list or option that it gives, if there is one in it */
+    TypeExpr *gives_refs;   /* the same where there is one */
     bool moves;            /* `move |..|` */
     bool in_unsafe;        /* a closure that is written in an `unsafe` block */
     bool handed_over;      /* the name of a function, given to one that calls it: whether that may be used was asked where it is written */
@@ -493,6 +494,8 @@ struct Expr {
     bool of_lists;         /* the other way round: a method of a list, a map or a text that nothing of the program gives */
     bool any_order;        /* a comparison of things of any type that has an order */
     bool checked;          /* the type checker has just been here: the next look takes what it found */
+    bool claimed;          /* what is taken apart is seen as a place that this name refers to; it has to be a pointer */
+    Expr *lends_place;     /* what was `o.as_ref()`: the `&o` that it looks at */
     MatchArm *as_result;   /* a match on an Option: its two arms if it turns out to be a Result */
     TypeExpr *want;        /* the type that is written where this goes, for `collect` and the like */
     /* Resolved type name filled by Sema */
@@ -600,6 +603,7 @@ struct Item {
     char *module;           /* the path of the module it is in; NULL for the root */
     int package;            /* the package it is in; 0 for the project itself */
     char *c_name;           /* functions: the C symbol of a #[no_mangle] one */
+    bool gives_inner;       /* generic.c: by its types, no argument is lent by what it returns; only what is found in one can be */
     bool for_types;         /* generic.c made it, for certain types: one for both `&String` and `&str` */
     char *link_name;        /* a C function known by another name there; its texts, bytes and callbacks are passed as C does */
     bool is_method;
@@ -848,6 +852,8 @@ typedef struct MirLocal {
     bool for_good;          /* a window into a constant or a `static`, which stays where it is */
     bool window;            /* a name a pattern or a loop gives for a place behind a `&`: a borrow of it is one of that place */
     bool pointer;           /* `let r = &place;`: surely a pointer to that, and never changed */
+    bool behind_claim;      /* a part of what such a name refers to */
+    bool claims;            /* a name that a pattern gives, of what is a reference by its type: code generation sees whether it is a pointer */
     bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
     bool refers;            /* what is copied into it here is a reference in Rust: `Some(x)` of an `x` that is a `window` */

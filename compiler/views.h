@@ -624,7 +624,7 @@ static void refers_of(Lower *l) {
             MirBlock *b=&l->f->blocks[i]; bool any=false; int first=-1,on=-1;
             for (int j=0;j<b->inst_count;j++) {
                 MirInst *in=&b->insts[j]; int to=-1; bool given=in->dst<0 && (eq(in->str_val,"arg") || eq(in->str_val,"field"));
-                if (given) { Expr *of=given_expr(in); any|=!(of && (of->text || eq(ty(of),"&str"))) && refers_too(l,in->src1);  /* of a `&str` the views say it */
+                if (given) { Expr *of=given_expr(in); any|=!(of && ((of->text && of->text!=TEXT_COPY) || says_str(of))) && refers_too(l,in->src1);  /* of a `&str` the views say it */
                     if (eq(in->str_val,"arg") && !in->int_val) { first=in->src1; on=in->bin_op==TOK_MUT?first:-1; } }
                 else if (in->op==MIR_ASSIGN || in->op==MIR_MOVE) { if (in->src1>=0 && l->f->locals[in->src1].refers) to=in->dst; }
                 else if (in->op==MIR_CALL) {

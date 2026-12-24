@@ -1,0 +1,1 @@
+fn keep<F: Fn(char) -> bool>(s: &mut String, f: F) { s.retain(|c| f(c)); } fn main() { let mut t = String::from("ééa"); keep(&mut t, |c| c == 'a'); let mut n = 0; keep(&mut t, |c: char| c.is_alphabetic()); t.retain(|_| { n += 1; true }); println!("{} {}", t, n); }

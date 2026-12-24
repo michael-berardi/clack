@@ -82,6 +82,8 @@ typedef struct {
     bool learnt;
     bool cast;  /* `as` cuts off, everything else keeps a number whole */
     struct Jump *jumps;  /* the loops around, the innermost first */
+    int zeroed;     /* how often something was moved out of its place */
+    bool twice;     /* what is dropped here is written a second time, for another way out */
     Text made_ref; /* the last reference to a value without a name that was made because a reference was wanted */
     bool window; /* the pattern at hand is matched against what is behind a `&` */
     bool copies; /* its names are copies, also of what is behind a reference in there */
@@ -744,6 +746,7 @@ static Text duplicate_as(CG *g,Text t,Text code,int how) {
 }
 static Text duplicate(CG *g,Text t,Text code) { return duplicate_as(g,t,code,LOOK); }
 static void zero(CG *g,Value v) {
+    g->zeroed++;
     if (eq(v.type,"Json") || clack_is_sync_type(v.type)) line(g,"%s = NULL;",v.code);
     else line(g,"%s = (%s){0};",v.code,ctype(g,v.type));
 }
@@ -911,7 +914,7 @@ static void leave(CG *g,Drop *mark) {
     bool through=false;
     for (Drop *d=g->drops;d!=mark;d=d->next) {
         if (d->label) { line(g,"%s: ;",d->label); through=true; }
-        if (!g->dead || through) { let_go(g,d,true); drop(g,d->value); }
+        if (!g->dead || through) { let_go(g,d,!g->twice); drop(g,d->value); }
     }
     g->drops=mark;
     if (through) line(g,g->dead?"goto %s;":fmt(g,"if (%s) goto %%s;",g->leaving),next_out(g,mark));
@@ -2501,7 +2504,7 @@ static Value as_string(CG *g,Value x,Text spec) {
     if (eq(t,"char")) {
         return tmp(g,"String",fmt(g,"clack_str_%s_char(%s)",debug?"quoted":"from",s));
     }
-    if (spec && strchr("0123456789.",*spec) && !wide(t)) {
+    if (spec && integer(t) && strchr("0123456789.",*spec) && !wide(t)) {
         Text width=arena_strndup(&g->mem,spec,strcspn(spec,"."));  /* a whole number has no decimals, whatever is asked for */
         return tmp(g,"String",fmt(g,"clack_str_fmt(\"%%%s%s\", (%s)%s)",width,uns(t)?"llu":"lld",uns(t)?"unsigned long long":"long long",s));
     }
@@ -3112,7 +3115,15 @@ static Value format_args(CG *g,Expr *e,int start,Text onto) {
         if (onto) line(g,"clack_str_push_str(&%s, %s);",onto,whole.code);
         return whole;
     }
-    for (int i=0;i<count;i++) args[i]=reading(g,e->args[start+1+i],NULL,still_after(g,e,start+1+i));
+    bool *range=count?arena_alloc(&g->mem,sizeof(bool)*(size_t)count):NULL;
+    for (int i=0;i<count;i++) {
+        Expr *one=e->args[start+1+i]; range[i]=one->kind==EXPR_RANGE;
+        if (!range[i]) { args[i]=reading(g,one,NULL,still_after(g,e,start+1+i)); continue; }
+        args[i]=tmp(g,"String",fmt(g,"clack_str_with_cap(8)"));  /* `{:?}` of `1..3` */
+        if (one->lhs) line(g,"clack_str_push_str(&%s, %s);",args[i].code,as_string(g,eval(g,one->lhs,NULL),"?").code);
+        line(g,"clack_str_push_str(&%s, CLACK_STR(\"%s\", %d));",args[i].code,one->range_inclusive?"..=":"..",one->range_inclusive?3:2);
+        if (one->rhs) line(g,"clack_str_push_str(&%s, %s);",args[i].code,as_string(g,eval(g,one->rhs,NULL),"?").code);
+    }
     g->shown=args; g->shown_count=count; g->shown_at=e->span;
     Value buf=onto?val("String",onto):tmp(g,"String",fmt(g,"clack_str_with_cap(%zu)",strlen(f)+16*(size_t)count));
     int next=0;
@@ -3124,13 +3135,14 @@ static Value format_args(CG *g,Expr *e,int start,Text onto) {
             Text colon=memchr(f,':',(size_t)(end-f));
             Text key=arena_strndup(&g->mem,f+1,(size_t)((colon?colon:end)-(f+1)));
             Text spec=colon?arena_strndup(&g->mem,colon+1,(size_t)(end-colon-1)):NULL;
-            Value a=val(NULL,NULL);
+            Value a=val(NULL,NULL); bool whole=false;
             if (*key && !isdigit((unsigned char)*key)) a=lookup(g->vars,key);
             else {
                 long index=*key?strtol(key,NULL,10):next++;
-                if (index>=0 && index<count) a=args[index];
+                if (index>=0 && index<count) { a=args[index]; whole=range[index]; }
             }
             if (!a.code) error(g,e->span,"missing format argument");
+            else if (whole) line(g,"clack_str_push_str(&%s, %s);",buf.code,a.code);
             else {
                 Value v=deref(g,a); Text t=v.type;
                 bool plain=!spec || !*spec;
@@ -3867,6 +3879,10 @@ bool clack_gives_ref(const Expr *e) {
     Text t=e && (e->kind==EXPR_MATCH || e->kind==EXPR_IF || e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE)?e->resolved_type:NULL;
     return t && *t=='&' && !starts(t,"&mut ") && !eq(t,"&str") && t[1]!='[';
 }
+/* The borrow checker took the names of this pattern for places that the value refers to. */
+static void claimed(CG *g,Expr *e,Value x) {
+    if (x.type && *x.type!='&' && x.seen<2 && !starts(x.code,"(*") && !empty(x.type)) error(g,e->span,"this is a copy and not a reference, so nothing can be lent out of it; give it a name with its type first");
+}
 static Value block(CG *g,Expr *e,Text expected) {
     if (!e) return unit();
     if (e->here) return here_block(g,e,expected);
@@ -3899,6 +3915,7 @@ static Value block(CG *g,Expr *e,Text expected) {
             if (st->let_type) rhs.given=false;  /* the program calls it an option itself */
             if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD) {
                 bool through=g->window,was=g->lent,copies=g->copies; g->copies=st->let_init && st->let_init->copies;
+                if (st->let_init && st->let_init->claimed) claimed(g,st->let_init,rhs);
                 g->window=st->let_init && st->let_init->window; g->lent=!g->window && st->let_init && lent_mut(st->let_init,rhs);
                 if (g->lent) rhs=pointed(g,rhs);  /* `let (a, b) = &mut t;`: the names are references into t */
                 pattern(g,st->let_pat,rhs,true); g->window=through; g->lent=was; g->copies=copies;
@@ -4161,8 +4178,28 @@ static Value condition_over(CG *g,Drop *before,Binding *names,Expr *cond,Value x
     if (some) { x=local(g,"bool",x.code); g->vars=names; end_temporaries(g,before,names,names,cond); }
     return x;
 }
+/* A `&str` that is no reference to a String: a part of one, or a text that is written out. */
+static bool of_text(const Expr *e) {
+    Text t=e->resolved_type; while (t && *t=='&') t++;
+    const TypeExpr *k=e->known; while (k && k->inner && (k->kind==TY_INFER || k->kind==TY_REF)) k=k->inner;
+    return string(t) || (!known(t) && k && k->kind==TY_NAMED && string(k->name));
+}
+static bool gives_view(Expr *e) {
+    static Text const views[]={"as_str","trim","trim_start","trim_end","trim_matches","trim_start_matches","trim_end_matches",NULL};
+    while (e && (e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && e->tail_expr) e=e->tail_expr;
+    if (!e) return false;
+    if (e->kind==EXPR_STR) return true;
+    if (e->kind==EXPR_IF) return e->else_branch && (gives_view(e->then_branch) || gives_view(e->else_branch));
+    if (e->kind==EXPR_MATCH) { for (int i=0;i<e->arm_count;i++) if (gives_view(e->arms[i].body)) return true; return false; }
+    Expr *of=e->kind==EXPR_UNARY && e->op==TOK_AMP?operand(e):e;
+    if (!of || of->kind!=EXPR_METHOD_CALL || !of_text(of)) return false;
+    if (eq(of->method_name,"slice")) return true;
+    for (int i=0;of==e && views[i];i++) if (eq(e->method_name,views[i])) return true;
+    return false;
+}
 static Value branch(CG *g,Expr *e,Text want) {
     bool match=e->kind==EXPR_MATCH; MatchArm *arms=e->arms;
+    if ((!want || eq(want,"&_") || eq(want,"&String")) && gives_view(e)) want="String";  /* each arm gives the text itself: a pointer to a part would be to what ends with its arm */
     if (!match && !e->else_branch) want="()";
     Value out=unit(),matched=unit();
     Expr *cond=e->cond?e->cond:operand(e);
@@ -4182,6 +4219,7 @@ static Value branch(CG *g,Expr *e,Text want) {
             bool ours=*x.type!='&' && in_reach(x);
             x=deref(g,x);
             if (!x.movable && ours && one_only(g,x.type) && takes_part(e)) { Value v=tmp(g,x.type,x.code); zero(g,x); x=v; }
+            if (e->window && cond->claimed) claimed(g,cond,x);
             if (e->window && !x.fixed && !x.movable) { unsigned char seen=x.seen; x=val(x.type,fmt(g,"(*%s)",local_at(g,x))); x.seen=seen; }
             else if (!x.movable) {
                 if (guards || !managed(g,x.type) || x.fixed) x=copy(g,x);
@@ -4213,11 +4251,15 @@ static Value branch(CG *g,Expr *e,Text want) {
         } else if (!i) line(g,"if (%s) {",x.code);
         else line(g,"else {");
         g->indent++;
+        Text taken=NULL; int moves=g->zeroed; Drop *names_mark=g->drops;
         if (match) {
+            if (arm->guard && !lent && !e->window && names_part(arm->pat) && one_only(g,x.type)) { taken=fresh(g); line(g,"%s %s = %s;",ctype(g,x.type),taken,x.code); }
             Expr *arm_was=g->arm,*guard_was=g->guard,*from_was=g->from;
             g->arm=arm->body; g->guard=arm->guard; g->from=cond;
             g->lent=lent; bool through=g->window,copies=g->copies; g->window=e->window; g->copies=cond->copies; lent_names(g,arm->pat,x,over,scope); g->window=through; g->copies=copies; g->lent=was;
             g->arm=arm_was; g->guard=guard_was; g->from=from_was;
+            if (g->zeroed==moves) taken=NULL;
+            names_mark=g->drops;
             if (arm->guard) {
                 Value guard=eval(g,arm->guard,"bool");
                 line(g,"if (%s) {",guard.code); g->indent++;
@@ -4244,7 +4286,15 @@ static Value branch(CG *g,Expr *e,Text want) {
         } else { discard(g,a); lent_to(g,NULL); }
         lends_end(g,scope,born,a.type,sub->span,false); lent_to(g,kept);
         leave(g,body_mark);
-        if (match && arm->guard) { g->indent--; line(g,"}"); g->dead=dead; }  /* a guard that says no goes on to the next arm */
+        if (taken) {  /* the guard only looked: when it says no, what it looked at is where it was */
+            g->twice=true; leave(g,arm_mark); g->twice=false; g->dead=dead;
+            g->indent--; line(g,"} else {"); g->indent++;
+            for (Drop *d=body_mark;d!=arm_mark;d=d->next) {
+                bool name=false; for (Drop *k=names_mark;k!=arm_mark;k=k->next) name|=k==d;
+                let_go(g,d,false); if (!name) drop(g,d->value);
+            }
+            line(g,"%s = %s;",x.code,taken); g->indent--; line(g,"}");
+        } else if (match && arm->guard) { g->indent--; line(g,"}"); g->dead=dead; }  /* a guard that says no goes on to the next arm */
         leave(g,arm_mark);
         g->indent--; line(g,"}");
         names_end(g,scope);
