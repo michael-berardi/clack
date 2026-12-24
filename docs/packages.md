@@ -35,6 +35,10 @@ Keep both files with your source. `clack build`, `run`, `test`, `check` and `ver
 
 `--locked` fails if `clack.lock` would have to change; use it where builds have to be repeatable. `--offline` uses no network.
 
+## The C library
+
+[libc](../library/libc) has the calls, constants and structs of the C library under the names of Rust's `libc` crate, for macOS and Linux on arm64.
+
 ## How versions are chosen
 
 - You write the oldest version that will do. `"1.4"` means 1.4.0 or anything newer before 2.0.0. `"0.3"` means 0.3.0 or anything newer before 0.4.0.

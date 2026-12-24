@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+- **A [libc](library/libc) package:** the calls, constants and structs of the C library that programs use, under the names of Rust's `libc` crate, for macOS and Linux on arm64. Every call needs `unsafe`. A test compares them with what the C compiler says.
+- `#[cfg(target_os = "macos")]` and `"linux"`, `"windows"` leave an item out of a build for another system. It was accepted and ignored before.
+- `#[link_name("symbol")]` on a declaration in `extern "C"` gives it another name in C, so that one symbol can have several signatures, as `objc_msgSend` does. Such a function takes `&str` as a `const char *` (a NUL byte inside is refused), `&Vec<u8>` and other lists of numbers as a pointer to them, and `fn(..)` as a callback: the name of a function of the program that takes and returns those numbers.
+
 ### Fixed
 - **A `#[linear]` value is checked where its type is only inferred** (soundness). `let t = mk()?;` and then nothing was accepted; so were values held in an `Option`, `Result`, list, tuple, enum or struct field, bound by a `match`, or handed out by a `for` loop. All of these are refused now, and so are copying such a value, writing over it, and leaving a loop over such values early. A struct that holds one is used up once each of them has been taken out. Reading a field of one is no longer reported as a second value that is never used.
 - `drop(x)` now builds; it passed the checks and then failed in the C backend.

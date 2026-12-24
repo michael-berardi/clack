@@ -32,6 +32,7 @@ clack add args                   # use a package; also remove, update, install, 
 - **Core types**: `String`, `Vec<T>`, `Map<String, V>`, `Option<T>`, `Result<T, E>`, `Json`
 - **Everyday forms**: `if let`, `while let`, `let Some(x) = o else { return; };`, `for (i, x) in v.iter().enumerate()`, `for (k, v) in &map`, `for c in s.chars()`, `&s[1..]`, `v[..3]`, `b'a'`, `{:?}` of any value, `{:>8}`, `{:#x}`, `{:>w$.2}`, `struct P(i64, i64)`, `P { x: 1, ..other }`, and items inside a function. There are no closures, no `dyn`, no type parameters on your own functions and types, and no patterns for structs.
 - **Packages**: `clack add NAME` writes `clack.toml` and `clack.lock`; call them as `name::function(..)`. Look with `clack search WORDS` before writing an argument parser, CSV, TOML, glob or version code. Details: `docs/packages.md`.
+- **C and the system**: `clack add libc` has the C library under the names of Rust's `libc`. `#[cfg(target_os = "macos")]` leaves items out elsewhere. `#[link_name("sym")]` on an `extern "C"` declaration passes `&str`, `&Vec<u8>` and `fn(..)` callbacks as C does; calls need `unsafe`.
 - **Contracts** (inline — no separate `specs/` or Bazel required):
   ```clack
   #[total]
