@@ -129,6 +129,9 @@ static bool is_float(const char *n) { return eq(n, "f64") || eq(n, "f32"); }
 static bool text(T *t) { return is(t, "String") || is(t, "str"); }
 static bool number(T *t) { return t && ((t->kind == TY_NAMED && (integer(t->name) || is_float(t->name))) || (t->kind == TY_INFER && t->name && *t->name == '{')); }
 static Item *type_item(G *g, T *t) { return t && t->kind == TY_NAMED ? get(g, &g->types, t->name) : NULL; }
+/* Path and OsStr are texts with methods of their own; the later stages know them as String and &str. */
+static bool textual(G *g, T *t) { Item *it = type_item(g, t); return it && it->is_text; }
+static bool in_library(G *g, const Item *it) { return it && it->span.file_id == g->library_file; }
 static bool stand_in(G *g, T *t) { Item *it = type_item(g, t); return it && it->check_only; }
 static void write_type(G *g, StrBuf *b, T *t) {
     t = resolve(t);
@@ -406,6 +409,7 @@ static Answer implements(G *g, T *of, T *trait, Sub **sub, Impl **found) {
     const char *n = last(trait->name);
     if (found) *found = NULL;
     if (callable(n)) { T *a, *r; T *p = plain(of); return is_open(p) ? NOT_KNOWN : signature(g, p, &a, &r) ? YES : NO; }
+    if (of->kind == TY_REF && eq(n, "AsRef")) return implements(g, of->inner, trait, sub, found);
     if (is_open(of) && !of->name) return NOT_KNOWN;
     if (++g->deep > 64) { --g->deep; return NO; }
     int nature = by_nature(g, of, n);
@@ -582,6 +586,8 @@ static Env *variable(G *g, const char *n) { Env *v = g->env; while (v && !eq(v->
 static bool is_plain(G *g, Env *v) { T *in = v && v->plain ? plain(v->type) : NULL; return in && (number(in) || is(in, "bool") || is(in, "char")); }
 static T *local(G *g, const char *n) { Env *v = variable(g, n); return v ? v->type : NULL; }
 static T *box_of(T *t) { t = resolve(t); return is(t, "Box") && t->arg_count ? resolve(t->args[0]) : NULL; }
+/* What a value stands for that is a Box or one of the library's own that work as it does: `v[0]` in it. */
+static T *pointer_to(G *g, T *t) { t = resolve(t); if (box_of(t)) return box_of(t); Item *it = type_item(g, t); return it && it->is_pointer && t->arg_count ? resolve(t->args[0]) : NULL; }
 static bool has_dyn(T *t) {
     t = resolve(t);
     if (!t) return false;
@@ -629,8 +635,8 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
         struct Site *s = site(g, e); s->from = got; s->to = want;
         return;
     }
-    if (want->kind == TY_REF && got->kind == TY_REF && box_of(got->inner) && !is_open(resolve(want->inner)) && !box_of(want->inner)) {
-        T *in = box_of(got->inner);
+    if (want->kind == TY_REF && got->kind == TY_REF && pointer_to(g, got->inner) && !is_open(resolve(want->inner)) && !pointer_to(g, want->inner)) {
+        T *in = pointer_to(g, got->inner);
         if (try_unify(g, in, want->inner)) { struct Site *s = site(g, e); s->from = got; s->to = want; return; }
     }
     meet(g, got, want);
@@ -812,8 +818,8 @@ static T *base_through_boxes(G *g, Expr *e, T *t) {
 }
 /* Goes into the boxes on the way to a place that has what is asked for. */
 static T *through_boxes(G *g, Expr **at, T *t) {
-    if (g->fn && g->fn->span.file_id == g->library_file && is(plain(g->self), "Box")) return t;  /* where Box itself is written */
-    for (T *in; (in = box_of(plain(t))) && in->kind != TY_DYN;) {
+    if (g->fn && in_library(g, g->fn) && pointer_to(g, plain(g->self))) return t;  /* where Box itself is written */
+    for (T *in; (in = pointer_to(g, plain(t))) && in->kind != TY_DYN;) {
         Expr *was = *at; *at = unboxed(g, was); (*at)->known = in; (*at)->lhs->known = named(g, "Vec", 1, in, NULL); (*at)->rhs->known = named(g, "usize", 0, NULL, NULL); t = in;
     }
     return t;
@@ -832,7 +838,14 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         memset(e, 0, sizeof(*e)); e->kind = EXPR_UNARY; e->op = TOK_AMP; e->is_mut_ref = mut; e->rhs = star; e->span = of->span; star->known = in;
         return ref(g, in, mut);
     }
-    if (is(base, "Box") && !find_method(g, base, n, NULL, &f)) { base = plain(base_through_boxes(g, e, base)); if (box_of(base)) base = box_of(base); }
+    if (pointer_to(g, base) && !(g->fn && in_library(g, g->fn) && pointer_to(g, plain(g->self)))) {  /* one level at a time: `a.lock()` of an Arc<Mutex<T>> */
+        for (T *in; !find_method(g, base, n, NULL, &f) && (in = pointer_to(g, base)) && in->kind != TY_DYN; base = plain(in)) {
+            Expr *was = callee(e), *now = unboxed(g, was); now->known = in; now->lhs->known = named(g, "Vec", 1, in, NULL); now->rhs->known = named(g, "usize", 0, NULL, NULL);
+            if (e->callee == was) e->callee = now;
+            if (e->lhs == was) e->lhs = now;
+        }
+        if (box_of(base) && box_of(base)->kind == TY_DYN && !find_method(g, base, n, NULL, &f)) base = box_of(base);
+    }
     if (eq(n, "into") && !e->arg_count) {
         T *to = want && !is_open(resolve(want)) ? want : NULL;
         if (!to) { *done = false; return NULL; }
@@ -1023,9 +1036,10 @@ static T *call(G *g, Expr *e, T *want) {
         if ((!fn || fn->is_method) && eq(n, "drop") && f->path_len < 2) fn = g->dropper;
         if (fn && !fn->is_method) {
             Sub *own; T *ret = apply(g, e, fn, NULL, NULL, NULL, 0, want, source(fn), &own);
-            if (fn->generic_count) { struct Site *s = site(g, e); s->what = DO_CALL; s->fn = fn; s->sub = own; }
+            if (fn->generic_count || in_library(g, fn)) { struct Site *s = site(g, e); s->what = DO_CALL; s->fn = fn; s->sub = own; }
             return ret;
         }
+        if (!fn && (fn = g->h->in_c(g->h->sema, g->fn, f))) return apply(g, e, fn, NULL, NULL, NULL, 0, want, source(fn), NULL);
     }
     if (on) {
         EnumVariant *ev = variant_of(g, on, n, NULL);
@@ -1068,7 +1082,7 @@ static T *call(G *g, Expr *e, T *want) {
     Item *fn = f->path_len > 1 ? g->h->fn(g->h->sema, g->fn, f) : NULL;
     if (fn && !fn->is_method) {
         Sub *own; T *ret = apply(g, e, fn, NULL, NULL, NULL, 0, want, source(fn), &own);
-        if (fn->generic_count) { struct Site *s = site(g, e); s->what = DO_CALL; s->fn = fn; s->sub = own; }
+        if (fn->generic_count || in_library(g, fn)) { struct Site *s = site(g, e); s->what = DO_CALL; s->fn = fn; s->sub = own; }
         return ret;
     }
     for (int i = 0; i < e->arg_count; ++i) { infer(g, e->args[i], NULL); if (e->args[i]->site && e->args[i]->site->what == DO_VALUE) e->args[i]->site->what = DO_NOTHING; }
@@ -1239,7 +1253,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
         a = infer(g, operand(e), e->op == TOK_STAR ? NULL : want);
         if (e->op == TOK_STAR) {
             T *t = resolve(a);
-            if (box_of(t) && box_of(t)->kind != TY_DYN) { Expr *of = operand(e); struct Site *s = e->site; T *in = box_of(t); Expr *u = unboxed(g, of); *e = *u; e->site = s; e->lhs->known = named(g, "Vec", 1, in, NULL); e->rhs->known = named(g, "usize", 0, NULL, NULL); return in; }
+            if (pointer_to(g, t) && pointer_to(g, t)->kind != TY_DYN) { Expr *of = operand(e); struct Site *s = e->site; T *in = pointer_to(g, t); Expr *u = unboxed(g, of); *e = *u; e->site = s; e->lhs->known = named(g, "Vec", 1, in, NULL); e->rhs->known = named(g, "usize", 0, NULL, NULL); return in; }
             return t && t->kind == TY_REF ? t->inner : box_of(t) ? box_of(t) : t;
         }
         {
@@ -1503,8 +1517,19 @@ static char *unique(G *g, const char *owner, const char *name) {
     return n;
 }
 static T *conc(G *g, T *t);
+/* A type of the library is compiled once something of the program has it, and then what it is made of, too. */
+static void want_type(G *g, Item *it) {
+    if (it->wanted) return;
+    it->wanted = true;
+    for (int i = 0; i < it->field_count; ++i) conc(g, it->fields[i].type);
+    for (int i = 0; i < it->variant_count; ++i) {
+        for (int k = 0; k < it->variants[i].tuple_count; ++k) conc(g, it->variants[i].tuple_types[k]);
+        for (int k = 0; k < it->variants[i].struct_field_count; ++k) conc(g, it->variants[i].struct_fields[k].type);
+    }
+}
 static Item *type_copy(G *g, T *t) {
     Item *it = type_item(g, t);
+    if (it && !it->generic_count && in_library(g, it)) want_type(g, it);
     if (!it || !it->generic_count) return it;
     StrBuf b = {0}; key_of(g, &b, t); char *key = arena_strndup(g->a, b.data, b.len); sb_free(&b);
     Item *n = get(g, &g->made, key);
@@ -1551,6 +1576,8 @@ static T *conc(G *g, T *t) {
     if (in && in->kind == TY_DYN) { T *r = named(g, dyn_item(g, dyn_of(g, in), t->kind != TY_REF ? 0 : t->is_mut ? 2 : 1)->name, 0, NULL, NULL); r->span = t->span; return r; }
     if (t->kind == TY_DYN) { error(g, t->span, "CL3003", "a `dyn` has no size of its own: put it in a `Box`, or behind a `&`", shown(g, t)); return named(g, "u8", 0, NULL, NULL); }
     if (t->kind == TY_IMPL) { error(g, t->span, "CL3003", "`impl Trait` stands for the type of an argument only; write the type that is returned", shown(g, t)); return named(g, "u8", 0, NULL, NULL); }
+    if (textual(g, t)) { T *r = named(g, "String", 0, NULL, NULL); r->span = t->span; return r; }
+    if (t->kind == TY_REF && !t->is_mut && textual(g, in)) { T *r = ref(g, named(g, "str", 0, NULL, NULL), false); r->span = t->span; return r; }
     Item *it = type_item(g, t);
     if (it) {
         t = settled(g, t);
@@ -1563,7 +1590,7 @@ static T *conc(G *g, T *t) {
     for (int i = 0; i < t->arg_count; ++i) r->args[i] = conc(g, t->args[i]);
     return r;
 }
-static bool nominal(G *g, T *t) { t = resolve(t); return type_item(g, t) != NULL || (t && t->kind == TY_DYN); }
+static bool nominal(G *g, T *t) { t = resolve(t); return (type_item(g, t) && !textual(g, t)) || (t && t->kind == TY_DYN); }
 static Item *owner_impl(G *g, const char *type_name) {
     Item **at = (Item **)slot(g, &g->owners, type_name, true);
     if (!*at) { Item *it = NEW(Item); it->kind = ITEM_IMPL; it->target_type = it->name = (char *)type_name; *at = it; ADD(g->own, g->own_count, it); }
@@ -1659,7 +1686,7 @@ static Item *meant(G *g, Item *fn, Impl *im, Sub *s, T *self, T *trait, Span at,
         if (own) { n->names = own->generics; n->up = is; is->self = of; fn = own; }
         s = n;
     }
-    if (!im && !s->count && !s->up && !self) return fn;
+    if (!im && !s->count && !s->up && !self && !in_library(g, fn)) return fn;
     bool ours = fn->span.file_id != g->library_file;
     if (im && !im->assumed && ours && !im->it->generic_count && !fn->generic_count && nominal(g, of) && !(type_item(g, of) && type_item(g, of)->generic_count) && member(im->it, source(fn), ITEM_FN) == fn) return fn;
     return fn_copy(g, fn, s, of, im && im->assumed, tr, at);
@@ -1756,7 +1783,7 @@ static void finish_site(G *g, Expr *e, struct Site *s) {
     case DO_INDIRECT: {
         T *f = resolve(s->type); Sub u = {f->item->generics, f->args, f->arg_count, NULL, NULL, NULL}, *own = &u; Impl *im = NULL; T *tr = NULL; Item *like = f->item;
         if (f->inner) { Found found; if (!find_method(g, f->inner, source(like), NULL, &found)) return; u.up = found.sub; im = found.im; like = found.fn; if (!im && found.trait) tr = named(g, found.trait->name, 0, NULL, NULL); }
-        Item *fn = like->check_only || (!like->generic_count && !f->inner) ? like : meant(g, like, im, own, f->inner, tr, at, &natural);
+        Item *fn = like->check_only || (!like->generic_count && !f->inner && !in_library(g, like)) ? like : meant(g, like, im, own, f->inner, tr, at, &natural);
         if (!fn) return;
         Expr *was = callee(e), *to = node(g, EXPR_IDENT, at); to_name(g, to, fn->is_method ? conc(g, f->inner)->name : NULL, fn->name);
         e->lhs = NULL; e->callee = to;
@@ -2147,7 +2174,7 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
     /* What an impl for a type of the program has stays its method, under a name of its own. */
     for (int i = 0; i < p->impl_count; ++i) {
         Item *im = p->all_impls[i]; T *of = im->target_ref;
-        if (of && of->kind == TY_NAMED && type_item(g, of)) for (int k = 0; k < im->method_count && !im->generic_count; ++k) if (im->methods[k]->kind == ITEM_FN && !im->methods[k]->generic_count && im->span.file_id != g->library_file) {
+        if (of && of->kind == TY_NAMED && type_item(g, of) && !textual(g, of)) for (int k = 0; k < im->method_count && !im->generic_count; ++k) if (im->methods[k]->kind == ITEM_FN && !im->methods[k]->generic_count && im->span.file_id != g->library_file) {
             Item *m = im->methods[k]; char *was = m->name; m->source_name = was;
             if (get(g, &g->names, fmt(g, "%s::%s", of->name, was)) && im->trait_ref) m->name = fmt(g, "%s__%s", was, last(im->trait_ref->name));
             m->name = im->trait_ref ? unique(g, of->name, m->name) : m->name; *slot(g, &g->names, fmt(g, "%s::%s", of->name, m->name), true) = m; show_as(g, m->name, was);
@@ -2174,21 +2201,29 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
     for (int i = 0; i < p->fn_count; ++i) { Item *f = p->all_fns[i]; if (!f->is_method && f->body && as_written(g, f)) work(g, f, NULL); }
     for (int i = 0; i < p->impl_count; ++i) {
         Item *im = p->all_impls[i];
-        if (!as_written(g, im) || !im->target_ref || !type_item(g, im->target_ref)) continue;
+        if (!as_written(g, im) || !im->target_ref || !type_item(g, im->target_ref) || textual(g, im->target_ref)) continue;
         T *self = inst(g, im->target_ref, NULL);
         if (type_item(g, self)->generic_count) continue;
         for (int k = 0; k < im->method_count; ++k) if (im->methods[k]->kind == ITEM_FN && im->methods[k]->body && !im->methods[k]->generic_count) work(g, im->methods[k], self);
     }
     drain(g);
+    for (int i = 0; i < p->struct_count + p->enum_count; ++i) {  /* what the program's own types are made of */
+        Item *it = i < p->struct_count ? p->all_structs[i] : p->all_enums[i - p->struct_count];
+        if (!it->generic_count && !in_library(g, it)) { want_type(g, it); it->wanted = false; }
+    }
     /* What runs without a call: `drop`, and what a type has of its own for `{:?}`, `==` and `clone` where it is part of another. */
     static const struct { const char *trait, *method; } unasked[] = {{"Drop", "drop"}, {"Debug", "debug__text"}, {"PartialEq", "eq"}, {"Clone", "clone"}};
     int given = p->struct_count + p->enum_count;
     for (int structs = 0, enums = 0, i = 0; !d->error_count;) {
         Item *it;
-        if (i < given) { it = i < p->struct_count ? p->all_structs[i] : p->all_enums[i - p->struct_count]; ++i; }
+        if (i < given) { it = i < p->struct_count ? p->all_structs[i] : p->all_enums[i - p->struct_count]; ++i; if (in_library(g, it)) continue; }
         else if (structs < g->struct_count) it = g->structs[structs++];
         else if (enums < g->enum_count) it = g->enums[enums++];
-        else { int had = g->struct_count + g->enum_count; drain(g); if (g->struct_count + g->enum_count == had) break; continue; }
+        else {
+            it = NULL;  /* those of the library that have come to be used by now */
+            for (int k = 0; k < given && !it; ++k) { Item *l = k < p->struct_count ? p->all_structs[k] : p->all_enums[k - p->struct_count]; if (l->wanted && !l->is_called) (it = l)->is_called = true; }
+            if (!it) { int had = g->struct_count + g->enum_count, left = 0; drain(g); for (int k = 0; k < given; ++k) { Item *l = k < p->struct_count ? p->all_structs[k] : p->all_enums[k - p->struct_count]; left += l->wanted && !l->is_called; } if (g->struct_count + g->enum_count == had && !left) break; continue; }
+        }
         if (it->generic_count || it->check_only) continue;
         T *of = i <= given && it->target_ref ? it->target_ref : named(g, it->name, 0, NULL, NULL); bool natural;
         for (int q = 0; q < 4; ++q) {
@@ -2209,14 +2244,14 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
     for (int i = 0; i < p->fn_count + g->fn_count; ++i) {
         Item *f = i < p->fn_count ? p->all_fns[i] : g->fns[i - p->fn_count];
         if (i < p->fn_count && (!as_written(g, f) || !f->body)) continue;
-        if (f->of_impl && (f->of_impl->generic_count || !type_item(g, f->target_ref) || type_item(g, f->target_ref)->generic_count)) continue;
+        if (f->of_impl && (f->of_impl->generic_count || !type_item(g, f->target_ref) || textual(g, f->target_ref) || type_item(g, f->target_ref)->generic_count)) continue;
         T *was = g->self; g->self = f->target_ref; g->of_trait = f->trait_ref;
         for (int k = 0; k < f->param_count; ++k) if (f->params[k].type) f->params[k].type = conc(g, inst(g, f->params[k].type, NULL));
         f->ret_type = conc(g, inst(g, f->ret_type, NULL)); g->self = was;
     }
     for (int i = 0; i < p->struct_count + p->enum_count + g->enum_count; ++i) {
         Item *it = i < p->struct_count ? p->all_structs[i] : i < p->struct_count + p->enum_count ? p->all_enums[i - p->struct_count] : g->enums[i - p->struct_count - p->enum_count];
-        if (it->generic_count) continue;
+        if (it->generic_count || (in_library(g, it) && i < p->struct_count + p->enum_count && !it->wanted)) continue;
         for (int k = 0; k < it->field_count; ++k) it->fields[k].type = conc(g, it->fields[k].type);
         for (int k = 0; k < it->variant_count; ++k) {
             for (int q = 0; q < it->variants[k].tuple_count; ++q) it->variants[k].tuple_types[q] = conc(g, it->variants[k].tuple_types[q]);
@@ -2228,7 +2263,7 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
     Item **fns = NULL, **impls = NULL, **structs = NULL, **enums = NULL; int fn_count = 0, impl_count = 0, struct_count = 0, enum_count = 0;
     for (int i = 0; i < p->impl_count; ++i) {
         Item *im = p->all_impls[i], *n;
-        if (!as_written(g, im) || !type_item(g, im->target_ref) || type_item(g, im->target_ref)->generic_count) { for (int k = 0; k < im->method_count; ++k) im->methods[k]->check_only = true; continue; }
+        if (!as_written(g, im) || !type_item(g, im->target_ref) || textual(g, im->target_ref) || type_item(g, im->target_ref)->generic_count) { for (int k = 0; k < im->method_count; ++k) im->methods[k]->check_only = true; continue; }
         n = NEW(Item); *n = *im; n->methods = NULL; n->method_count = 0;
         for (int k = 0; k < im->method_count; ++k) if (im->methods[k]->kind == ITEM_FN && !im->methods[k]->generic_count) ADD(n->methods, n->method_count, im->methods[k]); else im->methods[k]->check_only = true;
         ADD(impls, impl_count, n);
@@ -2236,9 +2271,9 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
     for (int i = 0; i < p->fn_count; ++i) if (as_written(g, p->all_fns[i]) && !p->all_fns[i]->check_only) ADD(fns, fn_count, p->all_fns[i]);
     for (int i = 0; i < g->fn_count; ++i) ADD(fns, fn_count, g->fns[i]);
     for (int i = 0; i < g->own_count; ++i) ADD(impls, impl_count, g->own[i]);
-    for (int i = 0; i < p->struct_count; ++i) if (!p->all_structs[i]->generic_count) ADD(structs, struct_count, p->all_structs[i]);
+    for (int i = 0; i < p->struct_count; ++i) if (!p->all_structs[i]->generic_count && (p->all_structs[i]->wanted || !in_library(g, p->all_structs[i]))) ADD(structs, struct_count, p->all_structs[i]);
     for (int i = 0; i < g->struct_count; ++i) ADD(structs, struct_count, g->structs[i]);
-    for (int i = 0; i < p->enum_count; ++i) if (!p->all_enums[i]->generic_count) ADD(enums, enum_count, p->all_enums[i]);
+    for (int i = 0; i < p->enum_count; ++i) if (!p->all_enums[i]->generic_count && (p->all_enums[i]->wanted || !in_library(g, p->all_enums[i]))) ADD(enums, enum_count, p->all_enums[i]);
     for (int i = 0; i < g->enum_count; ++i) ADD(enums, enum_count, g->enums[i]);
     for (int i = 0; i < g->const_count; ++i) ADD(p->all_consts, p->const_count, g->consts[i]);
     p->all_fns = fns; p->fn_count = fn_count; p->all_impls = impls; p->impl_count = impl_count;

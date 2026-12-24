@@ -58,7 +58,7 @@ ClackString clack_std_pure_utf8_lossy(ClackString s) {
     }
     return out;
 }
-ClackString clack_std_pure_text(ClackVec *b) { return b->len ? text(b->data, b->len) : none(); }
+ClackString clack_std_pure_text(ClackVec *b) { return b->len ? text((const char *)b->data, b->len) : none(); }
 ClackVec clack_std_pure_bytes(ClackString s) {
     ClackVec v = clack_vec_with_cap(1, s.len);
     if (s.len) memcpy(v.data, s.data, s.len);
@@ -245,6 +245,79 @@ ClackString clack_std_pure_duration_as(uint64_t secs, uint32_t nanos, ClackStrin
     return duration(secs, nanos, most > 20 ? 20 : most);
 }
 
+size_t clack_std_pure_until(ClackVec *from, size_t at, size_t to, uint8_t end, ClackVec *out) {
+    uint8_t *start = from->data + at, *hit = memchr(start, end, to - at);
+    size_t n = hit ? (size_t)(hit - start) + 1 : to - at;
+    out->elem_size = 1; clack_vec_reserve(out, n);
+    memcpy(out->data + out->len, start, n); out->len += n;
+    return n;
+}
+static void append(ClackVec *out, const void *from, size_t n) {
+    if (!n) return;
+    out->elem_size = 1; clack_vec_reserve(out, n);
+    memcpy(out->data + out->len, from, n); out->len += n;
+}
+void clack_std_pure_append(ClackVec *out, ClackVec *b) { append(out, b->data, b->len); }
+void clack_std_pure_append_text(ClackVec *out, ClackString s) { append(out, s.data, s.len); }
+uint8_t clack_std_pure_byte(ClackString s, size_t i) { return i < s.len ? (uint8_t)s.data[i] : 0; }
+
+/* ---- what several holders share ---- */
+/* All that hold it strongly have one of the weak ones together. */
+typedef struct { atomic_long strong, weak; } Count;
+static Count *count_of(int64_t n) { return (Count *)(intptr_t)n; }
+int64_t clack_std_count_new(void) {
+    Count *c = clack_alloc(sizeof *c);
+    atomic_init(&c->strong, 1); atomic_init(&c->weak, 1);
+    return (int64_t)(intptr_t)c;
+}
+int64_t clack_std_count_is(int64_t n, int64_t weak) {
+    long strong = atomic_load(&count_of(n)->strong);
+    return !weak ? strong : atomic_load(&count_of(n)->weak) - (strong > 0);
+}
+void clack_std_count_add(int64_t n, int64_t weak) { atomic_fetch_add_explicit(weak ? &count_of(n)->weak : &count_of(n)->strong, 1, memory_order_relaxed); }
+bool clack_std_count_up(int64_t n) {
+    long was = atomic_load(&count_of(n)->strong);
+    while (was) if (atomic_compare_exchange_weak(&count_of(n)->strong, &was, was + 1)) return true;
+    return false;
+}
+/* True when it was the last strong one: what is held is to be released. */
+bool clack_std_count_drop(int64_t n, int64_t weak) {
+    Count *c = count_of(n);
+    if (!weak && atomic_fetch_sub_explicit(&c->strong, 1, memory_order_acq_rel) != 1) return false;
+    if (atomic_fetch_sub_explicit(&c->weak, 1, memory_order_acq_rel) == 1) clack_free(c);
+    return !weak;
+}
+
+/* ---- atomic numbers: 64 bits, cut to the size of their type after each step ---- */
+static _Atomic int64_t *atom_of(int64_t a) { return (_Atomic int64_t *)(intptr_t)a; }
+int64_t clack_std_atom_new(int64_t n) { _Atomic int64_t *a = clack_alloc(sizeof *a); atomic_init(a, n); return (int64_t)(intptr_t)a; }
+void clack_std_atom_drop(int64_t a) { clack_free((void *)(intptr_t)a); }
+static int64_t cut_to(int64_t n, int64_t bits) {
+    return bits == 64 ? n : bits == -32 ? (int64_t)(int32_t)n : (int64_t)((uint64_t)n & ((1ull << bits) - 1));
+}
+int64_t clack_std_atom_do(int64_t a, int64_t what, int64_t x, int64_t bits) {
+    _Atomic int64_t *at = atom_of(a);
+    switch (what) {
+    case 0: return atomic_load(at);
+    case 1: atomic_store(at, x); return 0;
+    case 2: return atomic_exchange(at, x);
+    case 3: if (bits == 64) return atomic_fetch_add(at, x); break;
+    case 4: if (bits == 64) return atomic_fetch_sub(at, x); break;
+    case 5: return atomic_fetch_and(at, x);
+    case 6: return atomic_fetch_or(at, x);
+    case 7: return atomic_fetch_xor(at, x);
+    }
+    int64_t was = atomic_load(at), to;
+    do {
+        to = what == 3 ? cut_to((int64_t)((uint64_t)was + (uint64_t)x), bits) : what == 4 ? cut_to((int64_t)((uint64_t)was - (uint64_t)x), bits)
+           : what == 8 ? (was > x ? was : x) : what == 9 ? (was < x ? was : x)
+           : what == 10 ? ((uint64_t)was > (uint64_t)x ? was : x) : ((uint64_t)was < (uint64_t)x ? was : x);
+    } while (!atomic_compare_exchange_weak(at, &was, to));
+    return was;
+}
+int64_t clack_std_atom_swap_if(int64_t a, int64_t x, int64_t y, bool *ok) { *ok = atomic_compare_exchange_strong(atom_of(a), &x, y); return x; }
+void clack_std_atom_fence(void) { atomic_thread_fence(memory_order_seq_cst); }
+
 #ifndef _WIN32
 #include <dirent.h>
 #include <fcntl.h>
@@ -390,8 +463,9 @@ int64_t clack_std_fd_read_exact(int64_t h, ClackVec *b) {
     return 0;
 }
 int64_t clack_std_fd_read_all(int64_t h, ClackVec *out, int64_t most) { return read_all(fd_of(h)->fd, out, most); }
-int64_t clack_std_fd_write(int64_t h, ClackVec *b) { return write_some(fd_of(h)->fd, b->data, b->len); }
-int64_t clack_std_fd_write_all(int64_t h, ClackVec *b) { return write_all(fd_of(h)->fd, b->data, b->len); }
+int64_t clack_std_fd_write(int64_t h, ClackVec *b) { return write_some(fd_of(h)->fd, (const char *)b->data, b->len); }
+int64_t clack_std_fd_write_text(int64_t h, ClackString s) { return write_all(fd_of(h)->fd, s.data, s.len); }
+int64_t clack_std_fd_write_all(int64_t h, ClackVec *b) { return write_all(fd_of(h)->fd, (const char *)b->data, b->len); }
 /* what: 0 read some, 1 read exactly, 2 write all */
 int64_t clack_std_fd_at(int64_t h, ClackVec *b, uint64_t at, int64_t what) {
     for (size_t done = 0;;) {
@@ -435,27 +509,35 @@ int64_t clack_std_fd_set(int64_t h, int64_t what, int64_t a, int64_t b) {
 }
 
 /* ---- a buffer before a file ---- */
-typedef struct { atomic_long users; int64_t h; bool writes; size_t room, from, to; uint8_t *data; } Buf;
+typedef struct { atomic_long users; int64_t h; size_t room, from, to; uint8_t *data; } Buf;
+int64_t clack_std_buf_keep(int64_t b);
+void clack_std_buf_drop(int64_t h);
 static Buf *buf_of(int64_t b) { return (Buf *)(intptr_t)b; }
+/* Whoever reads the standard input shares one buffer: what one of them has read ahead is there for the next. */
+static _Atomic(Buf *) input;
+static int64_t buf_make(int64_t h, int64_t room);
 int64_t clack_std_buf_new(int64_t h, int64_t room, bool writes) {
+    (void)writes;
+    if (fd_of(h)->fd) return buf_make(h, room);
+    Buf *b = atomic_load(&input);
+    if (!b) {
+        Buf *mine = buf_of(buf_make(h, room));
+        if (atomic_compare_exchange_strong(&input, &b, mine)) b = mine; else clack_std_buf_drop((int64_t)(intptr_t)mine);
+    }
+    return clack_std_buf_keep((int64_t)(intptr_t)b);
+}
+static int64_t buf_make(int64_t h, int64_t room) {
     Buf *b = clack_calloc(1, sizeof *b);
     atomic_init(&b->users, 1);
-    b->h = clack_std_fd_keep(h); b->writes = writes; b->room = room > 0 ? (size_t)room : 8192; b->data = clack_alloc(b->room);
+    b->h = clack_std_fd_keep(h); b->room = room > 0 ? (size_t)room : 8192; b->data = clack_alloc(b->room);
     return (int64_t)(intptr_t)b;
 }
 int64_t clack_std_buf_keep(int64_t b) { if (b) atomic_fetch_add_explicit(&buf_of(b)->users, 1, memory_order_relaxed); return b; }
-int64_t clack_std_buf_flush(int64_t h) {
-    Buf *b = buf_of(h);
-    size_t n = b->to; b->to = 0;
-    return write_all(fd_of(b->h)->fd, (char *)b->data, n);
-}
 void clack_std_buf_drop(int64_t h) {
     if (!h || atomic_fetch_sub_explicit(&buf_of(h)->users, 1, memory_order_acq_rel) != 1) return;
-    if (buf_of(h)->writes) clack_std_buf_flush(h);
     clack_std_fd_drop(buf_of(h)->h);
     clack_free(buf_of(h)->data); clack_free(buf_of(h));
 }
-int64_t clack_std_buf_of(int64_t b) { return buf_of(b)->h; }
 static int64_t more(Buf *b) {  /* 0 at the end */
     if (b->from < b->to) return 1;
     int64_t r = read_some(fd_of(b->h)->fd, b->data, b->room);
@@ -487,7 +569,7 @@ int64_t clack_std_buf_read(int64_t h, ClackVec *out) {
 }
 int64_t clack_std_buf_read_exact(int64_t h, ClackVec *out) {
     for (size_t at = 0; at < out->len;) {
-        ClackVec rest = *out; rest.data = (char *)out->data + at; rest.len -= at;
+        ClackVec rest = *out; rest.data = out->data + at; rest.len -= at;
         int64_t r = clack_std_buf_read(h, &rest);
         if (r <= 0) return r ? r : EOF_EARLY;
         at += (size_t)r;
@@ -503,15 +585,6 @@ int64_t clack_std_buf_read_all(int64_t h, ClackVec *out) {
     int64_t r = read_all(fd_of(b->h)->fd, out, -1);
     return r < 0 ? r : r + (int64_t)n;
 }
-int64_t clack_std_buf_write(int64_t h, ClackVec *from) {
-    Buf *b = buf_of(h);
-    if (b->to + from->len > b->room) { int64_t r = clack_std_buf_flush(h); if (r < 0) return r; }
-    if (from->len >= b->room) { int64_t r = write_all(fd_of(b->h)->fd, from->data, from->len); return r < 0 ? r : (int64_t)from->len; }
-    if (from->len) memcpy(b->data + b->to, from->data, from->len);
-    b->to += from->len;
-    return (int64_t)from->len;
-}
-
 /* ---- files by their path ---- */
 /* flags: 1 read, 2 write, 4 append, 8 empty it, 16 make it, 32 make it and it must be new; from bit 8 on, flags of the system */
 int64_t clack_std_fs_open(ClackString p, int64_t how, int64_t mode) {
@@ -557,15 +630,17 @@ int64_t clack_std_fs_read(ClackString p, ClackVec *out) {
     close(fd);
     return r;
 }
-int64_t clack_std_fs_write(ClackString p, ClackVec *b) {
+static int64_t whole_file(ClackString p, const char *from, size_t n) {
     PATH(at, p);
     int fd; AGAIN(fd, open(at, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666));
     DONE(at);
     if (fd < 0) return FAIL;
-    int64_t r = write_all(fd, b->data, b->len);
+    int64_t r = write_all(fd, from, n);
     close(fd);
     return r;
 }
+int64_t clack_std_fs_write(ClackString p, ClackVec *b) { return whole_file(p, (const char *)b->data, b->len); }
+int64_t clack_std_fs_write_text(ClackString p, ClackString s) { return whole_file(p, s.data, s.len); }
 static int64_t make_all(char *at, mode_t mode) {
     struct stat st;
     if (!*at || !mkdir(at, mode)) return 0;
@@ -826,7 +901,7 @@ typedef struct { char *program, *dir, **argv, **envp; int io[3]; int64_t group; 
 static char *copied(ClackString s) { char *c = clack_alloc(s.len + 1); if (s.len) memcpy(c, s.data, s.len); c[s.len] = 0; return c; }
 static ClackString at_text(ClackVec *v, size_t i) { return ((ClackString *)v->data)[i]; }
 static bool plan(Plan *p, ClackString program, ClackVec *args, ClackVec *envs, ClackVec *how, ClackString dir) {
-    int64_t *h = how->data;
+    int64_t *h = (int64_t *)(void *)how->data;
     bool bad = has_nul(program) || has_nul(dir);
     for (size_t i = 0; i < args->len; ++i) bad |= has_nul(at_text(args, i));
     for (size_t i = 0; i < envs->len; ++i) bad |= has_nul(at_text(envs, i));
@@ -896,7 +971,7 @@ int64_t clack_std_proc_spawn(ClackString program, ClackVec *args, ClackVec *envs
     Plan p; int ours[3] = {-1, -1, -1}, theirs[3] = {-1, -1, -1}, said[2] = {-1, -1};
     if (!plan(&p, program, args, envs, how, dir)) return HAS_NUL;
     clack_io_flush();
-    int64_t r = ways(&p, how->data, ours, theirs);
+    int64_t r = ways(&p, (int64_t *)(void *)how->data, ours, theirs);
     if (!r && make_pipe(said) < 0) r = FAIL;
     pid_t pid = -1;
     if (!r) {
@@ -934,7 +1009,7 @@ int64_t clack_std_proc_exec(ClackString program, ClackVec *args, ClackVec *envs,
     Plan p; int ours[3], theirs[3];
     if (!plan(&p, program, args, envs, how, dir)) return HAS_NUL;
     clack_io_flush();
-    int64_t r = ways(&p, how->data, ours, theirs);
+    int64_t r = ways(&p, (int64_t *)(void *)how->data, ours, theirs);
     if (!r) { become(&p); r = FAIL; }
     return r;
 }
@@ -1070,5 +1145,65 @@ int64_t clack_std_sock_set(int64_t h, int64_t what, int64_t v) {
     else if (what == 3) r = setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
     else r = shutdown(s, v == 0 ? SHUT_RD : v == 1 ? SHUT_WR : SHUT_RDWR);
     return r < 0 ? FAIL : 0;
+}
+
+/* ---- locks ---- */
+static void must(int r, const char *what) { if (r) { fprintf(stderr, "clack: %s: %s\n", what, strerror(r)); abort(); } }
+/* A Mutex locks `one`, a RwLock `many`: only the first can be waited with. */
+typedef struct { bool shared; union { pthread_mutex_t one; pthread_rwlock_t many; }; } Lock;
+static Lock *lock_of(int64_t m) { return (Lock *)(intptr_t)m; }
+int64_t clack_std_lock_new(bool shared) {
+    Lock *l = clack_calloc(1, sizeof *l);
+    l->shared = shared;
+    must(shared ? pthread_rwlock_init(&l->many, NULL) : pthread_mutex_init(&l->one, NULL), "cannot make a lock");
+    return (int64_t)(intptr_t)l;
+}
+bool clack_std_lock_take(int64_t m, int64_t alone, bool wait) {
+    Lock *l = lock_of(m);
+    int r = !l->shared ? (wait ? pthread_mutex_lock(&l->one) : pthread_mutex_trylock(&l->one))
+          : alone ? (wait ? pthread_rwlock_wrlock(&l->many) : pthread_rwlock_trywrlock(&l->many))
+          : (wait ? pthread_rwlock_rdlock(&l->many) : pthread_rwlock_tryrdlock(&l->many));
+    if (!wait && (r == EBUSY || r == EDEADLK)) return false;
+    must(r, "cannot take a lock");
+    return true;
+}
+void clack_std_lock_give(int64_t m) { Lock *l = lock_of(m); must(l->shared ? pthread_rwlock_unlock(&l->many) : pthread_mutex_unlock(&l->one), "cannot give a lock back"); }
+void clack_std_lock_drop(int64_t m) {
+    Lock *l = lock_of(m);
+    if (l->shared) pthread_rwlock_destroy(&l->many); else pthread_mutex_destroy(&l->one);
+    clack_free(l);
+}
+static pthread_cond_t *cond_of(int64_t c) { return (pthread_cond_t *)(intptr_t)c; }
+int64_t clack_std_cond_new(void) {
+    pthread_cond_t *c = clack_calloc(1, sizeof *c);
+    pthread_condattr_t how; pthread_condattr_init(&how);
+#ifndef __APPLE__
+    pthread_condattr_setclock(&how, CLOCK_MONOTONIC);
+#endif
+    must(pthread_cond_init(c, &how), "cannot make a condition"); pthread_condattr_destroy(&how);
+    return (int64_t)(intptr_t)c;
+}
+void clack_std_cond_wake(int64_t c, bool all) { if (all) pthread_cond_broadcast(cond_of(c)); else pthread_cond_signal(cond_of(c)); }
+void clack_std_cond_drop(int64_t c) { pthread_cond_destroy(cond_of(c)); clack_free(cond_of(c)); }
+/* False when the time was over; below zero there is no end to it. */
+bool clack_std_cond_wait(int64_t c, int64_t m, int64_t ns) {
+    pthread_mutex_t *l = &lock_of(m)->one; int r;
+    if (ns < 0) r = pthread_cond_wait(cond_of(c), l);
+    else {
+        struct timespec t = {(time_t)(ns / 1000000000), (long)(ns % 1000000000)};
+#ifdef __APPLE__
+        if (t.tv_sec > 1000000000) t.tv_sec = 1000000000;
+        r = pthread_cond_timedwait_relative_np(cond_of(c), l, &t);
+#else
+        struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+        if (t.tv_sec > 1000000000) t.tv_sec = 1000000000;
+        t.tv_sec += now.tv_sec; t.tv_nsec += now.tv_nsec;
+        if (t.tv_nsec >= 1000000000) { t.tv_nsec -= 1000000000; ++t.tv_sec; }
+        r = pthread_cond_timedwait(cond_of(c), l, &t);
+#endif
+    }
+    if (r == ETIMEDOUT) return false;
+    must(r, "cannot wait for a condition");
+    return true;
 }
 #endif /* !_WIN32 */

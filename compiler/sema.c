@@ -26,6 +26,8 @@ typedef struct Binding {
     bool shared;  /* part of what a shared reference refers to */
     Stmt *open;   /* the `let` that made it from a bare number, such as `let mut i = 0;` */
 } Binding;
+/* A name of Rust's standard library: see stdlib_sema.h. `as`: what it is called in the program. */
+typedef struct StdName { const char *mod,*name; char *as; char kind; bool open; } StdName;
 typedef struct Call {
     int from, to;
     Span span;
@@ -50,6 +52,8 @@ typedef struct {
     char **mods; int mod_count,mod_cap; /* the path of every module */
     const PackageSet *packages; int package; /* the one being collected */
     bool *forbids; /* which packages do without `unsafe` */
+    StdName *std; int std_count; bool std_used,*std_file; int std_files; /* `std_file`: which files speak of Rust's library */
+    int library_file; /* the library's own source, or -1 */
     Item **types; int type_count; /* structs, enums and aliases, once packages give some the same name */
 } Sema;
 static void error(Sema *s, const char *code, Span sp, const char *msg, const char *note) {
@@ -750,6 +754,7 @@ static Item *ambiguous(Sema *s,Expr *e,const char *name,bool report) {
     if (report) error(s,"CL3002",e?e->span:(Span){0},"ambiguous name; write the full module path before it",name);
     return NULL;
 }
+#include "stdlib_sema.h"
 /* What a package does not mark `pub` is its own business, and may change with any version of it. */
 static void for_all_to_use(Sema *s,Item *it,const char *here,Expr *e) {
     if (s->packages && !it->is_pub && it->package!=package_of(s,here))
@@ -764,6 +769,7 @@ static bool relative(Expr *e) { return e && e->path_len>1 && (eq(e->path_segs[0]
 /* The function an expression names, declared here or in C, or NULL. The expression is rewritten to that function's unique
  * name, or to the full path of the library function it stands for. */
 static Item *named_fn(Sema *s,Expr *e,const char *name,bool report) {
+    Item *std=std_item(s,e,'f'); if (std) { rewrite(s,e,std,""); return std; }
     if (!name || std_path(e)) return NULL;
     SemaProgram *p=s->p;
     for (int steps=0;e && e->path_len>1 && steps<64;steps++) {  /* `Alias::new(..)` of a type of this program is that type's */
@@ -807,6 +813,7 @@ static bool in_c(Sema *s,Item *it) {
     return false;
 }
 static Item *named_const(Sema *s,Expr *e,const char *name) {
+    Item *std=std_item(s,e,'c'); if (std) { rewrite(s,e,std,""); return std; }
     if (!name || std_path(e)) return NULL;
     Found c=resolve(s,s->p->all_consts,s->p->const_count,e,name);
     if (c.fits>1) return ambiguous(s,e,name,true);
@@ -1022,7 +1029,10 @@ static char *call(Sema *s,Expr *e) {
     }
     if (!f) f=ext;
     if (f && f->is_method && method && !vague) for_all_to_use(s,f,s->fn?s->fn->module:s->mod_name,e);
-    if (f && f->is_extern_c && s->forbids[s->fn?s->fn->package:0])
+    bool library=s->fn && s->fn->span.file_id==s->library_file;
+    if (f && f->is_extern_c) f->is_called=true;
+    if (f && f->is_extern_c && library) ;  /* the library's own C part */
+    else if (f && f->is_extern_c && s->forbids[s->fn?s->fn->package:0])
         error(s,"CL3105",e->span,"extern C call disallowed under #![forbid(unsafe_code)]",name);
     else if (f && f->is_extern_c && !s->unsafe_depth)
         error(s,"CL3103",e->span,"extern C call requires an unsafe block",name);
@@ -1575,18 +1585,23 @@ void clack_index_names(Arena *a,SemaProgram *p) {
 /* For generic.c, which has names of its own for variables and types. */
 static void from_item(Sema *s,const Item *from) { s->fn=NULL; s->env=NULL; s->mod_name=from?from->module:NULL; }
 static Item *generic_fn(void *sema,const Item *from,Expr *e) { Sema *s=sema; from_item(s,from); Item *f=named_fn(s,e,ename(e),false); return f && !in_c(s,f)?f:NULL; }
+static Item *generic_c(void *sema,const Item *from,Expr *e) { Sema *s=sema; from_item(s,from); Item *f=named_fn(s,e,ename(e),false); return f && in_c(s,f)?f:NULL; }
 static Item *generic_const(void *sema,const Item *from,Expr *e) {
     Sema *s=sema; from_item(s,from);
+    if (std_item(s,e,'c')) return named_const(s,e,ename(e));
     return std_path(e) || resolve(s,s->p->all_consts,s->p->const_count,e,ename(e)).fits!=1?NULL:named_const(s,e,ename(e));
 }
 /* `Ord`, `Display`, `Iterator`, `Box` and so on. What the program calls the same goes before them. */
 static void traits_of_language(Sema *s) {
     StrBuf text={0};
     for (int i=0;clack_generic_library[i];i++) sb_push_str(&text,clack_generic_library[i]);
+    uint32_t std=(uint32_t)text.len;
+    for (int i=0;s->std_used && std_text[i];i++) sb_push_str(&text,std_text[i]);
     int id=sourceset_add_memory(s->ss,"clack/traits.cl",text.data,text.len);
     sb_free(&text);
     TokenList ts={0}; ModuleAst *m=NULL;
-    if (clack_lex(s->a,&s->ss->files[id],false,&ts,s->d)) m=clack_parse(s->a,&ts,id,NULL,s->d);
+    s->library_file=id;
+    if (clack_lex(s->a,&s->ss->files[id],false,&ts,s->d)) { if (s->std_used) std_tokens(s,&ts,std); m=clack_parse(s->a,&ts,id,NULL,s->d); }
     clack_token_list_free(&ts);
     if (!m) return;
     for (int i=0;i<m->item_count;i++) {
@@ -1599,12 +1614,17 @@ static void traits_of_language(Sema *s) {
         for (int j=0;j<m->item_count;j++) if (eq(m->items[j]->target_type,was)) m->items[j]->target_type=n;
     }
     collect(s,m,m->items,m->item_count,".",0);
+    for (int i=0;i<m->item_count;i++) {
+        Item *it=m->items[i]; const char *cut=strstr(it->name?it->name:"","__std");
+        if ((it->kind!=ITEM_STRUCT && it->kind!=ITEM_ENUM) || !cut || it->span.start<std) continue;
+        it->source_name=arena_strndup(s->a,it->name,(size_t)(cut-it->name)); it->is_text=attr(it,"text"); it->is_pointer=attr(it,"pointer");
+    }
 }
 bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
                       const char *base_dir, const PackageSet *packages, SemaProgram *out_prog, DiagList *diags) {
     *out_prog=(SemaProgram){0};
     if (!root_mod) return false;
-    Sema s={.a=arena,.ss=ss,.d=diags,.p=out_prog,.current=-1,.base_dir=base_dir?base_dir:".",
+    Sema s={.a=arena,.ss=ss,.d=diags,.p=out_prog,.current=-1,.base_dir=base_dir?base_dir:".",.library_file=-2,
         .packages=packages && packages->n?packages:NULL};
     size_t some=sizeof(bool)*(size_t)(s.packages?packages->n:1);
     s.forbids=arena_alloc(arena,some); memset(s.forbids,0,some);
@@ -1623,13 +1643,14 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
         collect_file(&s,id,k->mount,(Span){0},k->dir,0,NULL);
     }
     s.package=0;
-    bool abstract=false;
+    std_names(&s);
+    bool abstract=s.std_used;
     for (int i=0;i<out_prog->module_count;i++) abstract|=out_prog->modules[i]->abstract;
     if (abstract) traits_of_language(&s);
     unique_names(&s);
     one_name_each(&s);
     if (abstract && !diags->error_count) {
-        const GenericHost host={&s,generic_fn,generic_const,s.aliases};
+        const GenericHost host={&s,generic_fn,generic_const,generic_c,s.aliases};
         clack_generics(arena,ss,out_prog,&host,diags);
         s.fn=NULL; s.self=NULL; s.env=NULL;
     }
@@ -1677,6 +1698,11 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
             for (Call *c=s.calls;c;c=c->next) if (c->from==u && !vis[c->to]) { vis[c->to]=1; q[qt++]=c->to; }
         }
         if (cyc) error(&s,"CL3104",out_prog->all_fns[start]->span,"recursive call cycle in #[total] function",out_prog->all_fns[start]->name);
+    }
+    if (s.std_used) {  /* of the library's C part, only what the program calls */
+        int k=0;
+        for (int i=0;i<out_prog->extern_fn_count;i++) { Item *f=out_prog->all_extern_fns[i]; if (f->span.file_id!=s.library_file || f->is_called) out_prog->all_extern_fns[k++]=f; }
+        out_prog->extern_fn_count=k;
     }
     clack_index_names(arena,out_prog);
     return !diags->error_count;

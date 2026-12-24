@@ -516,6 +516,10 @@ struct Item {
     struct Bound { TypeExpr *of, *trait; } *bounds;  /* `T: Trait`, wherever it is written; for a trait `Self: Super` */
     int bound_count;
     TypeExpr *trait_ref, *target_ref;  /* impl: both as they are written */
+    bool wanted;            /* a type of the library that this program uses */
+    bool is_text;           /* a type of the library that is a text to the later stages: Path, OsStr */
+    bool is_pointer;        /* one that stands for what is in it, as Box does: Arc, MutexGuard */
+    bool is_called;         /* a C function of the library: only what is called is declared */
     bool check_only;        /* a generic function with stand-ins for its parameters: it is checked, and not compiled */
     struct Item *of_impl;   /* of a method: where it is written */
     struct Item *on_drop, *on_debug, *on_eq, *on_clone;  /* struct or enum: what it has of its own for these, where nobody wrote the call */
@@ -536,6 +540,8 @@ typedef struct ModuleAst {
     int path_count;
     Pattern **pats;    /* every pattern that may name one */
     int pat_count;
+    TypeExpr **trait_refs;  /* every trait that is asked for or implemented */
+    int trait_ref_count;
     char *path;        /* where it is mounted; NULL for the root */
     bool rust_dialect;
     bool strict_linear;
@@ -586,6 +592,7 @@ typedef struct GenericHost {
     void *sema;
     Item *(*fn)(void *sema, const Item *from, Expr *e);      /* the function an expression names; the expression is rewritten to its unique name */
     Item *(*constant)(void *sema, const Item *from, Expr *e);
+    Item *(*in_c)(void *sema, const Item *from, Expr *e);    /* the same for a function in C */
     Item *aliases;
 } GenericHost;
 void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHost *host, DiagList *diags);
@@ -791,8 +798,8 @@ bool clack_cas_ensure_runtime(const char *rt_dir, const char *cc,
 /* Optional runtime modules. The core archive (libclack_rt.a) stays free of
  * sockets, threads and libcurl; each module below is its own lazily built
  * CAS archive, linked only into programs whose generated C references it. */
-enum { CLACK_RT_MOD_HTTP = 1u, CLACK_RT_MOD_NET = 2u, CLACK_RT_MOD_THREAD = 4u, CLACK_RT_MOD_ML = 8u, CLACK_RT_MOD_COUNT = 4 };
-const char *clack_runtime_mod_name(int index);       /* "http", "net", "thread", "ml" */
+enum { CLACK_RT_MOD_HTTP = 1u, CLACK_RT_MOD_NET = 2u, CLACK_RT_MOD_THREAD = 4u, CLACK_RT_MOD_ML = 8u, CLACK_RT_MOD_STD = 16u, CLACK_RT_MOD_COUNT = 5 };
+const char *clack_runtime_mod_name(int index);       /* "http", "net", "thread", "ml", "std" */
 unsigned clack_runtime_mods_used(const char *c_text); /* CLACK_RT_MOD_* bit set */
 /* core_lib_path is the archive returned by clack_cas_ensure_runtime; the
  * module is compiled against the header published beside it. out_deps

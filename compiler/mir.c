@@ -362,7 +362,7 @@ static TypeExpr *library_result(Lower *l,TypeExpr *on,const char *n) {
     if (hole(of,LIBRARY) || (eq(of->name,"Json") && (eq(n,"get") || eq(n,"at") || !strncmp(n,"unwrap",6) || eq(n,"expect")))) return of;
     if (eq(of->name,"Vec") && (eq(n,"remove") || eq(n,"swap_remove"))) return element_type(l,of);
     for (int i=0;own[i];i++) if (eq(n,own[i])) return new_type(l,TY_INFER,LIBRARY,NULL);
-    if (eq(n,"clone") || (eq(of->name,"Vec") && eq(n,"slice"))) return on->kind==TY_REF?on->inner:on;
+    if (eq(n,"clone") || (eq(of->name,"Vec") && (eq(n,"slice") || eq(n,"alias__")))) return on->kind==TY_REF?on->inner:on;
     if (eq(n,"into_iter")) return on;
     if (eq(n,"iter") || eq(n,"iter_mut")) {  /* it refers to what it goes over, and `iter` only to read it */
         bool mut=eq(n,"iter_mut");
@@ -963,7 +963,7 @@ static char *first_field(Expr *e) {
 static char *numbered(Lower *l,int i) { char *n=arena_alloc(l->a,12); snprintf(n,12,"%d",i); return n; }
 bool clack_mutates_receiver(const char *n) {
     static const char *const methods[]={"push","push_str","pop","insert","set","remove","clear","append",
-        "extend","sort","sort_unstable","swap_remove","reverse","truncate","resize","reserve","swap","get_mut","iter_mut","as_mut_slice",NULL};
+        "extend","sort","sort_unstable","swap_remove","reverse","truncate","resize","reserve","swap","get_mut","iter_mut","as_mut_slice","forget__",NULL};
     for (int i=0;methods[i];i++) if (eq(n,methods[i])) return true;
     return false;
 }
@@ -1337,7 +1337,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     if (held>=0) emit(l,MIR_NOP,-1,held,-1,e)->str_val="held";
     if (method && library && !l->f->ast_item->generic_count) {
         TypeExpr *on=full_type(l,args[0]),*held=element_type(l,on);
-        if (eq(n,"clone") || eq(n,"slice")) {
+        if (eq(n,"clone") || eq(n,"slice") || eq(n,"alias__")) {
             int one=only_one(l->s,behind_refs(on)); unsure=one<0;
             if (one>0) { held_fast(l->late,e,true); l->late->clone|=l->late->at==e; }
         }

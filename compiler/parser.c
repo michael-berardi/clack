@@ -399,6 +399,7 @@ static TypeExpr *trait_type(Parser *p) {
     TypeExpr *t = NEW(p, TypeExpr);
     t->kind = TY_NAMED; t->span = here(p);
     t->name = path_name(p);
+    APPEND(p, p->module->trait_refs, p->module->trait_ref_count, t);
     if (kind(p) == TOK_LT) type_args(p, t);
     else if (eat(p, TOK_LPAREN)) {
         TypeExpr *all = NEW(p, TypeExpr);
@@ -1365,6 +1366,7 @@ static void implementation(Parser *p, Item *it, bool trait) {
             it->trait_ref = it->target_ref;
             if (it->trait_ref->kind != TY_NAMED) fail(p, "expected a trait");
             --p->module->type_count;  /* it is not a type */
+            APPEND(p, p->module->trait_refs, p->module->trait_ref_count, it->trait_ref);
             p->module->abstract = true;
             it->target_type = impl_type(p, &it->target_ref);
         } else it->target_type = first;

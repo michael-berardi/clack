@@ -1,12 +1,11 @@
-// The part of Rust's standard library that is written in Clack. A program gets the types and functions it names, and those
-// these use; nothing of it is compiled otherwise (compiler/stdlib_sema.h takes it apart).
+// The part of Rust's standard library that is written in Clack, under Rust's names. It is compiled into the compiler as text, read by a
+// program that names something of it, and only what the program uses goes any further (compiler/stdlib_sema.h).
 //
-// Rules for this file: `//@mod` says which module follows. An item starts in the first column and ends with a brace or a
-// semicolon there; a method starts in the fifth. `AsPath`, `AsText`, `AsTexts` and `AsBytes` take whatever Rust's `AsRef` takes;
-// `AsHandle` takes anything with a field `h`. A method that begins with `std_` always comes along with its type: `std_drop` and
-// `std_copy` run when a value is released or copied, `std_show` and `std_debug` are `{}` and `{:?}`, `std_add__Duration` is `+`.
+// Rules for this file: `//@mod` says which module follows, and every item starts in the first column. What is `pub` can be named by a
+// program: a type or a trait by its name, a function or a constant by what follows the `__`. `//@name path Type` gives a type another
+// name. In the program each type here ends in `__std`. `#[text]` is a type that is a text to the stages after type checking, `#[pointer]`
+// one that stands for the element in its `v`, as a Box does. No bound of a function here is checked before it is used.
 
-//@mod std::path
 extern "C" {
     #[axiom] fn clack_std_pure_utf8(s: &str) -> bool;
     #[axiom] fn clack_std_pure_utf8_lossy(s: &str) -> String;
@@ -50,6 +49,30 @@ extern "C" {
     #[axiom] fn clack_std_fd_read_exact(h: i64, b: &mut [u8]) -> i64;
     #[axiom] fn clack_std_fd_read_all(h: i64, out: &mut Vec<u8>, most: i64) -> i64;
     #[axiom] fn clack_std_fd_write(h: i64, b: &[u8]) -> i64;
+    #[axiom] fn clack_std_fd_write_text(h: i64, s: &str) -> i64;
+    #[axiom] fn clack_std_fs_write_text(p: &str, s: &str) -> i64;
+    #[axiom] fn clack_std_pure_until(from: &[u8], at: usize, to: usize, end: u8, out: &mut Vec<u8>) -> usize;
+    #[axiom] fn clack_std_pure_append(out: &mut Vec<u8>, b: &[u8]);
+    #[axiom] fn clack_std_pure_append_text(out: &mut Vec<u8>, s: &str);
+    #[axiom] fn clack_std_pure_byte(s: &str, i: usize) -> u8;
+    #[axiom] fn clack_std_count_new() -> i64;
+    #[axiom] fn clack_std_count_is(n: i64, weak: i64) -> i64;
+    #[axiom] fn clack_std_count_add(n: i64, weak: i64);
+    #[axiom] fn clack_std_count_up(n: i64) -> bool;
+    #[axiom] fn clack_std_count_drop(n: i64, weak: i64) -> bool;
+    #[axiom] fn clack_std_lock_new(shared: bool) -> i64;
+    #[axiom] fn clack_std_lock_take(m: i64, alone: i64, wait: bool) -> bool;
+    #[axiom] fn clack_std_lock_give(m: i64);
+    #[axiom] fn clack_std_lock_drop(m: i64);
+    #[axiom] fn clack_std_cond_new() -> i64;
+    #[axiom] fn clack_std_cond_wake(c: i64, all: bool);
+    #[axiom] fn clack_std_cond_wait(c: i64, m: i64, ns: i64) -> bool;
+    #[axiom] fn clack_std_cond_drop(c: i64);
+    #[axiom] fn clack_std_atom_new(n: i64) -> i64;
+    #[axiom] fn clack_std_atom_drop(a: i64);
+    #[axiom] fn clack_std_atom_do(a: i64, what: i64, x: i64, y: i64) -> i64;
+    #[axiom] fn clack_std_atom_swap_if(a: i64, x: i64, y: i64, ok: &mut bool) -> i64;
+    #[axiom] fn clack_std_atom_fence();
     #[axiom] fn clack_std_fd_write_all(h: i64, b: &[u8]) -> i64;
     #[axiom] fn clack_std_fd_at(h: i64, b: &mut [u8], at: u64, what: i64) -> i64;
     #[axiom] fn clack_std_fd_seek(h: i64, by: i64, from: i64) -> i64;
@@ -62,9 +85,6 @@ extern "C" {
     #[axiom] fn clack_std_buf_read(b: i64, out: &mut [u8]) -> i64;
     #[axiom] fn clack_std_buf_read_exact(b: i64, out: &mut [u8]) -> i64;
     #[axiom] fn clack_std_buf_read_all(b: i64, out: &mut Vec<u8>) -> i64;
-    #[axiom] fn clack_std_buf_write(b: i64, from: &[u8]) -> i64;
-    #[axiom] fn clack_std_buf_flush(b: i64) -> i64;
-    #[axiom] fn clack_std_buf_of(b: i64) -> i64;
     #[axiom] fn clack_std_env_get(k: &str, ok: &mut bool) -> String;
     #[axiom] fn clack_std_env_put(k: &str, v: &str, there: bool);
     #[axiom] fn clack_std_env_all() -> Vec<String>;
@@ -91,118 +111,143 @@ extern "C" {
     #[axiom] fn clack_std_sock_name(h: i64, peer: bool, e: &mut i64) -> String;
     #[axiom] fn clack_std_sock_set(h: i64, what: i64, v: i64) -> i64;
 }
+//@mod std::path
+// How a path or a name may be given: `AsRef<Path>` and `AsRef<OsStr>` say what fits, and `text__` gives it.
+trait AsText { fn text__(&self) -> &str; }
+impl AsText for String { fn text__(&self) -> &str { self } }
+impl AsRef<Path> for String { fn as_ref(&self) -> &Path { self } }
+impl AsRef<Path> for Path { fn as_ref(&self) -> &Path { self } }
+impl AsRef<Path> for OsStr { fn as_ref(&self) -> &Path { self } }
+impl AsRef<Path> for Component { fn as_ref(&self) -> &Path { self.as_os_str() } }
+impl AsRef<OsStr> for String { fn as_ref(&self) -> &OsStr { self } }
+impl AsRef<OsStr> for Path { fn as_ref(&self) -> &OsStr { self } }
+impl AsRef<OsStr> for OsStr { fn as_ref(&self) -> &OsStr { self } }
+impl AsRef<OsStr> for Component { fn as_ref(&self) -> &OsStr { self.as_os_str() } }
+impl AsText for Component { fn text__(&self) -> &str { self.as_os_str() } }
+fn std__path(s: String) -> Path { s }
+fn std__os(s: String) -> OsStr { s }
 
-#[derive(Clone)]
-pub struct Path { text: String }
+#[derive(Clone, Hash)]
+#[text]
+pub struct Path {}
+//@name std::path::PathBuf Path
 
 impl Path {
-    pub fn new(s: AsText) -> &Path { std_path(s.text.clone()) }
-    pub fn from(s: AsText) -> Path { Path { text: s.text.clone() } }
-    pub fn default() -> Path { Path { text: String::new() } }
-    pub fn as_os_str(&self) -> &OsStr { std_os(self.text.clone()) }
-    pub fn into_os_string(self) -> OsStr { OsStr { text: self.text.clone() } }
-    pub fn as_path(&self) -> &Path { std_path(self.text.clone()) }
-    pub fn to_path_buf(&self) -> Path { Path { text: self.text.clone() } }
-    pub fn into_path_buf(self) -> Path { Path { text: self.text.clone() } }
-    pub fn into_boxed_path(self) -> Path { Path { text: self.text.clone() } }
-    pub fn to_str(&self) -> Option<&str> { if clack_std_pure_utf8(&self.text) { Some(&self.text) } else { None } }
-    pub fn to_string_lossy(&self) -> String { clack_std_pure_utf8_lossy(&self.text) }
-    pub fn display(&self) -> String { clack_std_pure_utf8_lossy(&self.text) }
-    pub fn join(&self, more: AsPath) -> Path { Path { text: clack_std_pure_path_join(&self.text, &more.text) } }
-    pub fn push(&mut self, more: AsPath) { self.text = clack_std_pure_path_join(&self.text, &more.text); }
+    fn text__(&self) -> &str { self }
+    pub fn new<P: AsRef<OsStr>>(s: P) -> &Path { std__path(s.text__().to_string()) }
+    pub fn as_os_str(&self) -> &OsStr { std__os(self.text__().to_string()) }
+    pub fn into_os_string(self) -> OsStr { std__os(self.text__().to_string()) }
+    pub fn as_path(&self) -> &Path { std__path(self.text__().to_string()) }
+    pub fn to_path_buf(&self) -> Path { std__path(self.text__().to_string()) }
+    pub fn into_path_buf(self) -> Path { std__path(self.text__().to_string()) }
+    pub fn into_boxed_path(self) -> Path { std__path(self.text__().to_string()) }
+    pub fn to_str(&self) -> Option<&str> { if clack_std_pure_utf8(self.text__()) { Some(self.text__()) } else { None } }
+    pub fn to_string_lossy(&self) -> String { clack_std_pure_utf8_lossy(self.text__()) }
+    pub fn display(&self) -> String { clack_std_pure_utf8_lossy(self.text__()) }
+    pub fn join<P: AsRef<Path>>(&self, more: P) -> Path { std__path(clack_std_pure_path_join(self.text__(), more.text__())) }
+    pub fn push<P: AsRef<Path>>(&mut self, more: P) { *self = std__path(clack_std_pure_path_join(self.text__(), more.text__())); }
     pub fn pop(&mut self) -> bool {
         let mut ok = false;
-        let up = clack_std_pure_path_part(&self.text, 0, &mut ok);
-        if ok { self.text = up; }
+        let up = clack_std_pure_path_part(self.text__(), 0, &mut ok);
+        if ok { *self = std__path(up); }
         ok
     }
-    pub fn clear(&mut self) { self.text = String::new(); }
+    pub fn clear(&mut self) { *self = std__path(String::new()); }
     pub fn parent(&self) -> Option<&Path> {
         let mut ok = false;
-        let up = clack_std_pure_path_part(&self.text, 0, &mut ok);
-        if ok { Some(Path { text: up }) } else { None }
+        let up = clack_std_pure_path_part(self.text__(), 0, &mut ok);
+        if ok { Some(std__path(up)) } else { None }
     }
     pub fn file_name(&self) -> Option<&OsStr> {
         let mut ok = false;
-        let name = clack_std_pure_path_part(&self.text, 1, &mut ok);
-        if ok { Some(OsStr { text: name }) } else { None }
+        let name = clack_std_pure_path_part(self.text__(), 1, &mut ok);
+        if ok { Some(std__os(name)) } else { None }
     }
     pub fn file_stem(&self) -> Option<&OsStr> {
         let mut ok = false;
-        let name = clack_std_pure_path_part(&self.text, 2, &mut ok);
-        if ok { Some(OsStr { text: name }) } else { None }
+        let name = clack_std_pure_path_part(self.text__(), 2, &mut ok);
+        if ok { Some(std__os(name)) } else { None }
     }
     pub fn extension(&self) -> Option<&OsStr> {
         let mut ok = false;
-        let name = clack_std_pure_path_part(&self.text, 3, &mut ok);
-        if ok { Some(OsStr { text: name }) } else { None }
+        let name = clack_std_pure_path_part(self.text__(), 3, &mut ok);
+        if ok { Some(std__os(name)) } else { None }
     }
-    pub fn set_file_name(&mut self, name: AsText) { self.text = clack_std_pure_path_with(&self.text, &name.text, 0); }
-    pub fn with_file_name(&self, name: AsText) -> Path { Path { text: clack_std_pure_path_with(&self.text, &name.text, 0) } }
-    pub fn with_extension(&self, name: AsText) -> Path { Path { text: clack_std_pure_path_with(&self.text, &name.text, 1) } }
-    pub fn set_extension(&mut self, name: AsText) -> bool {
+    pub fn set_file_name<P: AsRef<OsStr>>(&mut self, name: P) { *self = std__path(clack_std_pure_path_with(self.text__(), name.text__(), 0)); }
+    pub fn with_file_name<P: AsRef<OsStr>>(&self, name: P) -> Path { std__path(clack_std_pure_path_with(self.text__(), name.text__(), 0)) }
+    pub fn with_extension<P: AsRef<OsStr>>(&self, name: P) -> Path { std__path(clack_std_pure_path_with(self.text__(), name.text__(), 1)) }
+    pub fn set_extension<P: AsRef<OsStr>>(&mut self, name: P) -> bool {
         let mut ok = false;
-        clack_std_pure_path_part(&self.text, 1, &mut ok);
-        if ok { self.text = clack_std_pure_path_with(&self.text, &name.text, 1); }
+        clack_std_pure_path_part(self.text__(), 1, &mut ok);
+        if ok { *self = std__path(clack_std_pure_path_with(self.text__(), name.text__(), 1)); }
         ok
     }
-    pub fn is_absolute(&self) -> bool { self.text.starts_with("/") }
-    pub fn is_relative(&self) -> bool { !self.text.starts_with("/") }
-    pub fn has_root(&self) -> bool { self.text.starts_with("/") }
-    pub fn starts_with(&self, other: AsPath) -> bool { clack_std_pure_path_starts(&self.text, &other.text) }
-    pub fn ends_with(&self, other: AsPath) -> bool { clack_std_pure_path_ends(&self.text, &other.text) }
-    pub fn strip_prefix(&self, other: AsPath) -> Result<&Path, StripPrefixError> {
+    pub fn is_absolute(&self) -> bool { self.text__().starts_with("/") }
+    pub fn is_relative(&self) -> bool { !self.text__().starts_with("/") }
+    pub fn has_root(&self) -> bool { self.text__().starts_with("/") }
+    pub fn starts_with<P: AsRef<Path>>(&self, other: P) -> bool { clack_std_pure_path_starts(self.text__(), other.text__()) }
+    pub fn ends_with<P: AsRef<Path>>(&self, other: P) -> bool { clack_std_pure_path_ends(self.text__(), other.text__()) }
+    pub fn strip_prefix<P: AsRef<Path>>(&self, other: P) -> Result<&Path, StripPrefixError> {
         let mut ok = false;
-        let rest = clack_std_pure_path_strip(&self.text, &other.text, &mut ok);
-        if ok { Ok(Path { text: rest }) } else { Err(StripPrefixError { none: 0 }) }
+        let rest = clack_std_pure_path_strip(self.text__(), other.text__(), &mut ok);
+        if ok { Ok(std__path(rest)) } else { Err(StripPrefixError { none: 0 }) }
     }
     pub fn components(&self) -> Vec<Component> {
         let mut out: Vec<Component> = Vec::new();
-        for c in clack_std_pure_path_components(&self.text) {
+        for c in clack_std_pure_path_components(self.text__()) {
             if c == "/" { out.push(Component::RootDir); }
             else if c == "." { out.push(Component::CurDir); }
             else if c == ".." { out.push(Component::ParentDir); }
-            else { out.push(Component::Normal(OsStr { text: c.clone() })); }
+            else { out.push(Component::Normal(std__os(c.clone()))); }
         }
         out
     }
     pub fn iter(&self) -> Vec<OsStr> {
         let mut out: Vec<OsStr> = Vec::new();
-        for c in clack_std_pure_path_components(&self.text) { out.push(OsStr { text: c.clone() }); }
+        for c in clack_std_pure_path_components(self.text__()) { out.push(std__os(c.clone())); }
         out
     }
     pub fn ancestors(&self) -> Vec<Path> {
         let mut out: Vec<Path> = Vec::new();
-        for c in clack_std_pure_path_ancestors(&self.text) { out.push(Path { text: c.clone() }); }
+        for c in clack_std_pure_path_ancestors(self.text__()) { out.push(std__path(c.clone())); }
         out
     }
-    pub fn exists(&self) -> bool { let mut v: Vec<i64> = Vec::new(); clack_std_fs_stat(&self.text, true, &mut v) >= 0 }
+    pub fn exists(&self) -> bool { let mut v: Vec<i64> = Vec::new(); clack_std_fs_stat(self.text__(), true, &mut v) >= 0 }
     pub fn try_exists(&self) -> Result<bool, Error> {
         let mut v: Vec<i64> = Vec::new();
-        let r = clack_std_fs_stat(&self.text, true, &mut v);
+        let r = clack_std_fs_stat(self.text__(), true, &mut v);
         if r >= 0 { return Ok(true); }
         let e = Error::from_raw_os_error((-r) as i32);
         if e.kind() == ErrorKind::NotFound { Ok(false) } else { Err(e) }
     }
-    pub fn is_file(&self) -> bool { match symlink_or(self, true) { Ok(m) => m.is_file(), Err(_) => false } }
-    pub fn is_dir(&self) -> bool { match symlink_or(self, true) { Ok(m) => m.is_dir(), Err(_) => false } }
-    pub fn is_symlink(&self) -> bool { match symlink_or(self, false) { Ok(m) => m.is_symlink(), Err(_) => false } }
-    pub fn metadata(&self) -> Result<Metadata, Error> { symlink_or(self, true) }
-    pub fn symlink_metadata(&self) -> Result<Metadata, Error> { symlink_or(self, false) }
+    pub fn is_file(&self) -> bool { match std__symlink_or(self, true) { Ok(m) => m.is_file(), Err(_) => false } }
+    pub fn is_dir(&self) -> bool { match std__symlink_or(self, true) { Ok(m) => m.is_dir(), Err(_) => false } }
+    pub fn is_symlink(&self) -> bool { match std__symlink_or(self, false) { Ok(m) => m.is_symlink(), Err(_) => false } }
+    pub fn metadata(&self) -> Result<Metadata, Error> { std__symlink_or(self, true) }
+    pub fn symlink_metadata(&self) -> Result<Metadata, Error> { std__symlink_or(self, false) }
     pub fn canonicalize(&self) -> Result<Path, Error> { canonicalize(self) }
     pub fn read_link(&self) -> Result<Path, Error> { read_link(self) }
     pub fn read_dir(&self) -> Result<Vec<Result<DirEntry, Error>>, Error> { read_dir(self) }
-    pub fn std_debug(&self) -> String { format!("{:?}", clack_std_pure_utf8_lossy(&self.text)) }
-    pub fn std_cmp(&self, other: &Path) -> i64 { clack_std_pure_path_cmp(&self.text, &other.text) }
+    pub fn debug__(&self) -> String { format!("{:?}", clack_std_pure_utf8_lossy(self.text__())) }
 }
+impl<P: AsRef<OsStr>> From<P> for Path { fn from(s: P) -> Path { std__path(s.text__().to_string()) } }
+impl Default for Path { fn default() -> Path { std__path(String::new()) } }
+impl PartialEq for Path { fn eq(&self, other: &Path) -> bool { clack_std_pure_path_cmp(self.text__(), other.text__()) == 0 } }
+impl Eq for Path {}
+impl PartialOrd for Path { fn partial_cmp(&self, other: &Path) -> Option<Ordering> { Some(self.cmp(other)) } }
+impl Ord for Path { fn cmp(&self, other: &Path) -> Ordering { clack_std_pure_path_cmp(self.text__(), other.text__()).cmp(&0) } }
+impl Debug for Path { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct StripPrefixError { none: i64 }
 
 impl StripPrefixError {
-    pub fn std_show(&self) -> String { "prefix not found".to_string() }
-    pub fn std_debug(&self) -> String { "StripPrefixError(())".to_string() }
+    pub fn show__(&self) -> String { "prefix not found".to_string() }
+    pub fn debug__(&self) -> String { "StripPrefixError(())".to_string() }
 }
+impl Error for StripPrefixError {}
+impl Display for StripPrefixError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.show__()) } }
+impl Debug for StripPrefixError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Component { RootDir, CurDir, ParentDir, Normal(OsStr) }
@@ -210,46 +255,55 @@ pub enum Component { RootDir, CurDir, ParentDir, Normal(OsStr) }
 impl Component {
     pub fn as_os_str(&self) -> &OsStr {
         match self {
-            Component::RootDir => std_os("/".to_string()),
-            Component::CurDir => std_os(".".to_string()),
-            Component::ParentDir => std_os("..".to_string()),
-            Component::Normal(name) => std_os(name.text.clone()),
+            Component::RootDir => std__os("/".to_string()),
+            Component::CurDir => std__os(".".to_string()),
+            Component::ParentDir => std__os("..".to_string()),
+            Component::Normal(name) => std__os(name.text__().to_string()),
         }
     }
 }
 
-pub const MAIN_SEPARATOR: char = '/';
+pub const path__MAIN_SEPARATOR: char = '/';
+pub const path__MAIN_SEPARATOR_STR: &str = "/";
 
 //@mod std::ffi
-#[derive(Clone)]
-pub struct OsStr { text: String }
+#[derive(Clone, Hash)]
+#[text]
+pub struct OsStr {}
+//@name std::ffi::OsString OsStr
 
 impl OsStr {
-    pub fn new(s: AsText) -> &OsStr { std_os(s.text.clone()) }
-    pub fn from(s: AsText) -> OsStr { OsStr { text: s.text.clone() } }
-    pub fn default() -> OsStr { OsStr { text: String::new() } }
-    pub fn from_bytes(b: AsBytes) -> &OsStr { std_os(clack_std_pure_text(b)) }
-    pub fn from_vec(b: Vec<u8>) -> OsStr { OsStr { text: clack_std_pure_text(&b) } }
-    pub fn as_os_str(&self) -> &OsStr { std_os(self.text.clone()) }
-    pub fn to_os_string(&self) -> OsStr { OsStr { text: self.text.clone() } }
-    pub fn to_str(&self) -> Option<&str> { if clack_std_pure_utf8(&self.text) { Some(&self.text) } else { None } }
-    pub fn to_string_lossy(&self) -> String { clack_std_pure_utf8_lossy(&self.text) }
-    pub fn display(&self) -> String { clack_std_pure_utf8_lossy(&self.text) }
+    fn text__(&self) -> &str { self }
+    pub fn new<P: AsRef<OsStr>>(s: P) -> &OsStr { std__os(s.text__().to_string()) }
+    pub fn from_bytes(b: &[u8]) -> &OsStr { std__os(clack_std_pure_text(b)) }
+    pub fn from_vec(b: Vec<u8>) -> OsStr { std__os(clack_std_pure_text(&b)) }
+    pub fn as_os_str(&self) -> &OsStr { std__os(self.text__().to_string()) }
+    pub fn to_os_string(&self) -> OsStr { std__os(self.text__().to_string()) }
+    pub fn to_str(&self) -> Option<&str> { if clack_std_pure_utf8(self.text__()) { Some(self.text__()) } else { None } }
+    pub fn to_string_lossy(&self) -> String { clack_std_pure_utf8_lossy(self.text__()) }
+    pub fn display(&self) -> String { clack_std_pure_utf8_lossy(self.text__()) }
     pub fn into_string(self) -> Result<String, OsStr> {
-        if clack_std_pure_utf8(&self.text) { Ok(self.text.clone()) } else { Err(OsStr { text: self.text.clone() }) }
+        if clack_std_pure_utf8(self.text__()) { Ok(self.text__().to_string()) } else { Err(std__os(self.text__().to_string())) }
     }
-    pub fn as_bytes(&self) -> Vec<u8> { clack_std_pure_bytes(&self.text) }
-    pub fn as_encoded_bytes(&self) -> Vec<u8> { clack_std_pure_bytes(&self.text) }
-    pub fn into_vec(self) -> Vec<u8> { clack_std_pure_bytes(&self.text) }
-    pub fn len(&self) -> usize { self.text.len() }
-    pub fn is_empty(&self) -> bool { self.text.is_empty() }
-    pub fn push(&mut self, more: AsText) { self.text.push_str(&more.text); }
-    pub fn clear(&mut self) { self.text = String::new(); }
-    pub fn eq_ignore_ascii_case(&self, other: AsText) -> bool { self.text.eq_ignore_ascii_case(&other.text) }
-    pub fn to_ascii_lowercase(&self) -> OsStr { OsStr { text: self.text.to_ascii_lowercase() } }
-    pub fn std_debug(&self) -> String { format!("{:?}", clack_std_pure_utf8_lossy(&self.text)) }
-    pub fn std_cmp(&self, other: &OsStr) -> i64 { if self.text < other.text { -1 } else if self.text > other.text { 1 } else { 0 } }
+    pub fn as_bytes(&self) -> Vec<u8> { clack_std_pure_bytes(self.text__()) }
+    pub fn as_encoded_bytes(&self) -> Vec<u8> { clack_std_pure_bytes(self.text__()) }
+    pub fn into_vec(self) -> Vec<u8> { clack_std_pure_bytes(self.text__()) }
+    pub fn len(&self) -> usize { self.text__().len() }
+    pub fn is_empty(&self) -> bool { self.text__().is_empty() }
+    pub fn push<P: AsRef<OsStr>>(&mut self, more: P) { let mut t = self.text__().to_string(); t.push_str(more.text__()); *self = std__os(t); }
+    pub fn clear(&mut self) { *self = std__os(String::new()); }
+    pub fn eq_ignore_ascii_case<P: AsRef<OsStr>>(&self, other: P) -> bool { self.text__().eq_ignore_ascii_case(other.text__()) }
+    pub fn to_ascii_lowercase(&self) -> OsStr { std__os(self.text__().to_ascii_lowercase()) }
+    pub fn debug__(&self) -> String { format!("{:?}", clack_std_pure_utf8_lossy(self.text__())) }
 }
+impl<P: AsRef<OsStr>> From<P> for OsStr { fn from(s: P) -> OsStr { std__os(s.text__().to_string()) } }
+impl Default for OsStr { fn default() -> OsStr { std__os(String::new()) } }
+impl PartialEq for OsStr { fn eq(&self, other: &OsStr) -> bool { self.text__() == other.text__() } }
+impl PartialEq<str> for OsStr { fn eq(&self, other: &str) -> bool { self.text__() == other } }
+impl Eq for OsStr {}
+impl PartialOrd for OsStr { fn partial_cmp(&self, other: &OsStr) -> Option<Ordering> { Some(self.cmp(other)) } }
+impl Ord for OsStr { fn cmp(&self, other: &OsStr) -> Ordering { self.text__().to_string().cmp(other.text__().to_string()) } }
+impl Debug for OsStr { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
 
 //@mod std::io
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -262,7 +316,7 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-    pub fn std_show(&self) -> String {
+    pub fn show__(&self) -> String {
         match self {
             ErrorKind::NotFound => "entity not found".to_string(),
             ErrorKind::PermissionDenied => "permission denied".to_string(),
@@ -308,8 +362,9 @@ impl ErrorKind {
         }
     }
 }
+impl Display for ErrorKind { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.show__()) } }
 
-fn kind_of(code: i64) -> ErrorKind {
+fn std__kind_of(code: i64) -> ErrorKind {
     match clack_std_pure_errno_kind(code) {
         0 => ErrorKind::NotFound, 1 => ErrorKind::PermissionDenied, 2 => ErrorKind::ConnectionRefused, 3 => ErrorKind::ConnectionReset,
         4 => ErrorKind::HostUnreachable, 5 => ErrorKind::NetworkUnreachable, 6 => ErrorKind::ConnectionAborted, 7 => ErrorKind::NotConnected,
@@ -329,42 +384,45 @@ fn kind_of(code: i64) -> ErrorKind {
 pub struct Error { how: i64, code: i32, sort: ErrorKind, text: String }
 
 impl Error {
-    pub fn new(kind: ErrorKind, text: AsText) -> Error { Error { how: 2, code: 0, sort: kind, text: text.text.clone() } }
-    pub fn other(text: AsText) -> Error { Error { how: 2, code: 0, sort: ErrorKind::Other, text: text.text.clone() } }
-    pub fn from(kind: ErrorKind) -> Error { Error { how: 0, code: 0, sort: kind, text: String::new() } }
-    pub fn from_raw_os_error(code: i32) -> Error { Error { how: 1, code: code, sort: kind_of(code as i64), text: String::new() } }
+    pub fn new<E: Display>(kind: ErrorKind, text: E) -> Error { Error { how: 2, code: 0, sort: kind, text: text.to_string() } }
+    pub fn other<E: Display>(text: E) -> Error { Error { how: 2, code: 0, sort: ErrorKind::Other, text: text.to_string() } }
+    pub fn from_raw_os_error(code: i32) -> Error { Error { how: 1, code: code, sort: std__kind_of(code as i64), text: String::new() } }
     pub fn last_os_error() -> Error { Error::from_raw_os_error(clack_std_proc_id(2) as i32) }
     pub fn kind(&self) -> ErrorKind { self.sort }
     pub fn raw_os_error(&self) -> Option<i32> { if self.how == 1 { Some(self.code) } else { None } }
-    pub fn std_show(&self) -> String {
+    pub fn show__(&self) -> String {
         if self.how == 1 { return format!("{} (os error {})", clack_std_pure_errno_text(self.code as i64), self.code); }
-        if self.how == 0 { return self.sort.std_show(); }
+        if self.how == 0 { return self.sort.show__(); }
         self.text.clone()
     }
-    pub fn std_debug(&self) -> String {
+    pub fn debug__(&self) -> String {
         if self.how == 1 { return format!("Os {{ code: {}, kind: {:?}, message: {:?} }}", self.code, self.sort, clack_std_pure_errno_text(self.code as i64)); }
         if self.how == 0 { return format!("Kind({:?})", self.sort); }
         if self.how == 3 { return format!("Error {{ kind: {:?}, message: {:?} }}", self.sort, self.text); }
         format!("Custom {{ kind: {:?}, error: {:?} }}", self.sort, self.text)
     }
 }
+impl From<ErrorKind> for Error { fn from(kind: ErrorKind) -> Error { Error { how: 0, code: 0, sort: kind, text: String::new() } } }
+impl Error for Error {}
+impl Display for Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.show__()) } }
+impl Debug for Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
 
-fn fixed_error(kind: ErrorKind, text: &str) -> Error { Error { how: 3, code: 0, sort: kind, text: text.to_string() } }
-fn done(r: i64) -> Result<(), Error> { if r < 0 { Err(failed(r)) } else { Ok(()) } }
-fn count_of(r: i64) -> Result<usize, Error> { if r < 0 { Err(failed(r)) } else { Ok(r as usize) } }
-fn failed(r: i64) -> Error {
-    if r == -100001 { return fixed_error(ErrorKind::UnexpectedEof, "failed to fill whole buffer"); }
-    if r == -100002 { return fixed_error(ErrorKind::WriteZero, "failed to write whole buffer"); }
-    if r == -100003 { return fixed_error(ErrorKind::InvalidData, "stream did not contain valid UTF-8"); }
-    if r == -100004 { return fixed_error(ErrorKind::InvalidInput, "file name contained an unexpected NUL byte"); }
-    if r == -100005 { return fixed_error(ErrorKind::InvalidInput, "invalid socket address"); }
-    if r == -100006 { return fixed_error(ErrorKind::InvalidInput, "creating or truncating a file requires write or append access"); }
+fn std__fixed_error(kind: ErrorKind, text: &str) -> Error { Error { how: 3, code: 0, sort: kind, text: text.to_string() } }
+fn std__done(r: i64) -> Result<(), Error> { if r < 0 { Err(std__failed(r)) } else { Ok(()) } }
+fn std__count_of(r: i64) -> Result<usize, Error> { if r < 0 { Err(std__failed(r)) } else { Ok(r as usize) } }
+fn std__failed(r: i64) -> Error {
+    if r == -100001 { return std__fixed_error(ErrorKind::UnexpectedEof, "failed to fill whole buffer"); }
+    if r == -100002 { return std__fixed_error(ErrorKind::WriteZero, "failed to write whole buffer"); }
+    if r == -100003 { return std__fixed_error(ErrorKind::InvalidData, "stream did not contain valid UTF-8"); }
+    if r == -100004 { return std__fixed_error(ErrorKind::InvalidInput, "file name contained an unexpected NUL byte"); }
+    if r == -100005 { return std__fixed_error(ErrorKind::InvalidInput, "invalid socket address"); }
+    if r == -100006 { return std__fixed_error(ErrorKind::InvalidInput, "creating or truncating a file requires write or append access"); }
     if r == -100007 { return Error { how: 2, code: 0, sort: ErrorKind::Uncategorized, text: "failed to lookup address information: nodename nor servname provided, or not known".to_string() }; }
     Error::from_raw_os_error((-r) as i32)
 }
-fn text_from(b: Vec<u8>, onto: &mut String) -> Result<usize, Error> {
+fn std__text_from(b: Vec<u8>, onto: &mut String) -> Result<usize, Error> {
     let s = clack_std_pure_text(&b);
-    if !clack_std_pure_utf8(&s) { return Err(failed(-100003)); }
+    if !clack_std_pure_utf8(&s) { return Err(std__failed(-100003)); }
     onto.push_str(&s);
     Ok(b.len())
 }
@@ -372,188 +430,354 @@ fn text_from(b: Vec<u8>, onto: &mut String) -> Result<usize, Error> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SeekFrom { Start(u64), End(i64), Current(i64) }
 
-pub struct Stdin { h: i64 }
-
-impl Stdin {
-    pub fn lock(&self) -> BufReader { BufReader { h: clack_std_fd_keep(self.h), b: clack_std_buf_new(self.h, 0, false) } }
-    pub fn read_line(&self, onto: &mut String) -> Result<usize, Error> { let r = self.lock(); r.read_line(onto) }
-    pub fn read_to_string(&self, onto: &mut String) -> Result<usize, Error> { let r = self.lock(); r.read_to_string(onto) }
-    pub fn read_to_end(&self, out: &mut Vec<u8>) -> Result<usize, Error> { let r = self.lock(); r.read_to_end(out) }
-    pub fn read(&self, out: &mut [u8]) -> Result<usize, Error> { let r = self.lock(); r.read(out) }
-    pub fn read_exact(&self, out: &mut [u8]) -> Result<(), Error> { let r = self.lock(); r.read_exact(out) }
-    pub fn lines(self) -> Lines { let r = self.lock(); r.lines() }
-    pub fn is_terminal(&self) -> bool { std::io::is_tty() }
-    pub fn as_raw_fd(&self) -> i32 { 0 }
-    pub fn std_drop(&mut self) { clack_std_fd_drop(self.h); }
-    pub fn std_copy(&self) -> Stdin { Stdin { h: clack_std_fd_keep(self.h) } }
-}
-
-pub struct Stdout { h: i64 }
-
-impl Stdout {
-    pub fn lock(&self) -> Stdout { Stdout { h: clack_std_fd_keep(self.h) } }
-    pub fn write(&self, b: AsBytes) -> Result<usize, Error> { std::io::flush(); count_of(clack_std_fd_write(self.h, b)) }
-    pub fn write_all(&self, b: AsBytes) -> Result<(), Error> { std::io::flush(); done(clack_std_fd_write_all(self.h, b)) }
-    pub fn flush(&self) -> Result<(), Error> { std::io::flush(); Ok(()) }
-    pub fn is_terminal(&self) -> bool { if clack_std_fd_raw(self.h) == 1 { std::io::stdout_is_tty() } else { std::io::stderr_is_tty() } }
-    pub fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.h) as i32 }
-    pub fn std_drop(&mut self) { clack_std_fd_drop(self.h); }
-    pub fn std_copy(&self) -> Stdout { Stdout { h: clack_std_fd_keep(self.h) } }
-}
-
-pub fn stdin() -> Stdin { Stdin { h: clack_std_fd_wrap(0) } }
-pub fn stdout() -> Stdout { Stdout { h: clack_std_fd_wrap(1) } }
-pub fn stderr() -> Stdout { Stdout { h: clack_std_fd_wrap(2) } }
-pub fn read_to_string(from: AsHandle) -> Result<String, Error> {
-    let mut b: Vec<u8> = Vec::new();
-    let mut s = String::new();
-    done(clack_std_fd_read_all(from, &mut b, -1))?;
-    text_from(b, &mut s)?;
-    Ok(s)
-}
-pub fn copy(from: AsHandle, to: AsHandle) -> Result<u64, Error> {
-    let mut all: u64 = 0;
-    loop {
-        let mut b: Vec<u8> = Vec::new();
-        done(clack_std_fd_read_all(from, &mut b, 65536))?;
-        if b.is_empty() { return Ok(all); }
-        done(clack_std_fd_write_all(to, &b))?;
-        all += b.len() as u64;
+pub trait Read {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error>;
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> {
+        let mut b: Vec<u8> = vec![0; 32768];
+        let mut all: usize = 0;
+        loop {
+            let n = self.read(&mut b)?;
+            if n == 0 { return Ok(all); }
+            for i in 0..n { out.push(b[i]); }
+            all += n;
+        }
     }
-}
-
-pub struct BufReader { h: i64, b: i64 }
-
-impl BufReader {
-    pub fn new(from: AsHandle) -> BufReader { BufReader { h: clack_std_fd_keep(from), b: clack_std_buf_new(from, 0, false) } }
-    pub fn with_capacity(room: usize, from: AsHandle) -> BufReader { BufReader { h: clack_std_fd_keep(from), b: clack_std_buf_new(from, room as i64, false) } }
-    pub fn read_line(&self, onto: &mut String) -> Result<usize, Error> {
-        let mut b: Vec<u8> = Vec::new();
-        done(clack_std_buf_until(self.b, 10, &mut b))?;
-        text_from(b, onto)
-    }
-    pub fn read_until(&self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> { count_of(clack_std_buf_until(self.b, end, out)) }
-    pub fn read(&self, out: &mut [u8]) -> Result<usize, Error> { count_of(clack_std_buf_read(self.b, out)) }
-    pub fn read_exact(&self, out: &mut [u8]) -> Result<(), Error> { done(clack_std_buf_read_exact(self.b, out)) }
-    pub fn read_to_end(&self, out: &mut Vec<u8>) -> Result<usize, Error> { count_of(clack_std_buf_read_all(self.b, out)) }
-    pub fn read_to_string(&self, onto: &mut String) -> Result<usize, Error> {
-        let mut b: Vec<u8> = Vec::new();
-        done(clack_std_buf_read_all(self.b, &mut b))?;
-        text_from(b, onto)
-    }
-    pub fn lines(self) -> Lines { Lines { b: clack_std_buf_keep(self.b) } }
-    pub fn std_drop(&mut self) { clack_std_buf_drop(self.b); clack_std_fd_drop(self.h); }
-    pub fn std_copy(&self) -> BufReader { BufReader { h: clack_std_fd_keep(self.h), b: clack_std_buf_keep(self.b) } }
-}
-
-pub struct Lines { b: i64 }
-
-impl Lines {
-    pub fn next(&mut self) -> Option<Result<String, Error>> {
-        let mut b: Vec<u8> = Vec::new();
-        let n = clack_std_buf_until(self.b, 10, &mut b);
-        if n == 0 { return None; }
-        if n < 0 { return Some(Err(failed(n))); }
-        if b[b.len() - 1] == 10 { b.pop(); if !b.is_empty() && b[b.len() - 1] == 13 { b.pop(); } }
-        let mut s = String::new();
-        match text_from(b, &mut s) { Ok(_) => Some(Ok(s)), Err(e) => Some(Err(e)) }
-    }
-    pub fn std_drop(&mut self) { clack_std_buf_drop(self.b); }
-    pub fn std_copy(&self) -> Lines { Lines { b: clack_std_buf_keep(self.b) } }
-}
-
-pub struct BufWriter { h: i64, b: i64 }
-
-impl BufWriter {
-    pub fn new(to: AsHandle) -> BufWriter { BufWriter { h: clack_std_fd_keep(to), b: clack_std_buf_new(to, 0, true) } }
-    pub fn with_capacity(room: usize, to: AsHandle) -> BufWriter { BufWriter { h: clack_std_fd_keep(to), b: clack_std_buf_new(to, room as i64, true) } }
-    pub fn write(&self, b: AsBytes) -> Result<usize, Error> { count_of(clack_std_buf_write(self.b, b)) }
-    pub fn write_all(&self, b: AsBytes) -> Result<(), Error> { done(clack_std_buf_write(self.b, b)) }
-    pub fn flush(&self) -> Result<(), Error> { done(clack_std_buf_flush(self.b)) }
-    pub fn get_ref(&self) -> File { File { h: clack_std_fd_keep(self.h) } }
-    pub fn into_inner(self) -> Result<File, Error> { done(clack_std_buf_flush(self.b))?; Ok(File { h: clack_std_fd_keep(self.h) }) }
-    pub fn std_drop(&mut self) { clack_std_buf_drop(self.b); clack_std_fd_drop(self.h); }
-    pub fn std_copy(&self) -> BufWriter { BufWriter { h: clack_std_fd_keep(self.h), b: clack_std_buf_keep(self.b) } }
-}
-
-pub struct Take { h: i64, left: u64 }
-
-impl Take {
-    pub fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> {
-        let n = count_of(clack_std_fd_read_all(self.h, out, self.left as i64))?;
-        self.left -= n as u64;
-        Ok(n)
-    }
-    pub fn read_to_string(&mut self, onto: &mut String) -> Result<usize, Error> {
+    fn read_to_string(&mut self, onto: &mut String) -> Result<usize, Error> {
         let mut b: Vec<u8> = Vec::new();
         self.read_to_end(&mut b)?;
-        text_from(b, onto)
+        std__text_from(b, onto)
     }
-    pub fn limit(&self) -> u64 { self.left }
-    pub fn std_drop(&mut self) { clack_std_fd_drop(self.h); }
-    pub fn std_copy(&self) -> Take { Take { h: clack_std_fd_keep(self.h), left: self.left } }
-}
-
-#[derive(Clone, Debug)]
-pub struct Cursor { bytes: Vec<u8>, at: u64 }
-
-impl Cursor {
-    pub fn new(b: AsBytes) -> Cursor { Cursor { bytes: b.clone(), at: 0 } }
-    pub fn position(&self) -> u64 { self.at }
-    pub fn set_position(&mut self, at: u64) { self.at = at; }
-    pub fn into_inner(self) -> Vec<u8> { self.bytes.clone() }
-    pub fn get_ref(&self) -> Vec<u8> { self.bytes.clone() }
-    pub fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> {
-        let from = min_of(self.at, self.bytes.len() as u64) as usize;
-        let n = self.bytes.len() - from;
-        for i in from..self.bytes.len() { out.push(self.bytes[i]); }
-        self.at += n as u64;
-        Ok(n)
-    }
-    pub fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> {
-        let from = min_of(self.at, self.bytes.len() as u64) as usize;
-        let n = min_of((self.bytes.len() - from) as u64, out.len() as u64) as usize;
-        for i in 0..n { out[i] = self.bytes[from + i]; }
-        self.at += n as u64;
-        Ok(n)
-    }
-    pub fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> {
-        let from = min_of(self.at, self.bytes.len() as u64) as usize;
-        if self.bytes.len() - from < out.len() { self.at = self.bytes.len() as u64; return Err(failed(-100001)); }
-        self.read(out)?;
-        Ok(())
-    }
-    pub fn write_all(&mut self, b: AsBytes) -> Result<(), Error> {
-        for x in b.iter() {
-            let at = self.at as usize;
-            while self.bytes.len() < at { self.bytes.push(0); }
-            if at < self.bytes.len() { self.bytes[at] = x; } else { self.bytes.push(x); }
-            self.at += 1;
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> {
+        let mut at: usize = 0;
+        while at < out.len() {
+            let mut b: Vec<u8> = vec![0; out.len() - at];
+            let n = self.read(&mut b)?;
+            if n == 0 { return Err(std__failed(-100001)); }
+            for i in 0..n { out[at + i] = b[i]; }
+            at += n;
         }
         Ok(())
     }
-    pub fn seek(&mut self, to: SeekFrom) -> Result<u64, Error> {
-        let at = match to {
-            SeekFrom::Start(n) => n as i64,
-            SeekFrom::End(n) => self.bytes.len() as i64 + n,
-            SeekFrom::Current(n) => self.at as i64 + n,
-        };
-        if at < 0 { return Err(fixed_error(ErrorKind::InvalidInput, "invalid seek to a negative or overflowing position")); }
-        self.at = at as u64;
-        Ok(self.at)
+    fn by_ref(&mut self) -> &mut Self { self }
+    fn take(self, n: u64) -> Limited<Self> { Limited { inner: self, left: n } }
+}
+pub trait Write {
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error>;
+    fn flush(&mut self) -> Result<(), Error>;
+    fn write_all(&mut self, b: &[u8]) -> Result<(), Error> {
+        let mut at: usize = 0;
+        while at < b.len() {
+            let n = if at == 0 { self.write(b)? } else { self.write(&b.slice(at, b.len()))? };
+            if n == 0 { return Err(std__fixed_error(ErrorKind::WriteZero, "failed to write whole buffer")); }
+            at += n;
+        }
+        Ok(())
+    }
+    fn write_str(&mut self, s: &str) -> Result<(), Error> { self.write_all(&s.as_bytes()) }
+}
+pub trait BufRead: Read {
+    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error>;
+    fn read_line(&mut self, onto: &mut String) -> Result<usize, Error> {
+        let mut b: Vec<u8> = Vec::new();
+        self.read_until(10, &mut b)?;
+        std__text_from(b, onto)
+    }
+    fn lines(self) -> Lines<Self> { Lines { inner: self } }
+    fn split(self, end: u8) -> Split<Self> { Split { inner: self, end: end } }
+}
+pub trait Seek {
+    fn seek(&mut self, to: SeekFrom) -> Result<u64, Error>;
+    fn rewind(&mut self) -> Result<(), Error> { self.seek(SeekFrom::Start(0))?; Ok(()) }
+    fn stream_position(&mut self) -> Result<u64, Error> { self.seek(SeekFrom::Current(0)) }
+}
+// What has a file of the system: `Source` can be read, `Sink` written.
+trait Handle { fn handle__(&self) -> i64; }
+trait Source: Handle {}
+trait Sink: Handle {}
+impl<H: Source> Read for H {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { std__count_of(clack_std_fd_read(self.handle__(), out)) }
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { std__count_of(clack_std_fd_read_all(self.handle__(), out, -1)) }
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> { std__done(clack_std_fd_read_exact(self.handle__(), out)) }
+}
+impl<H: Sink> Write for H {
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> { std__count_of(clack_std_fd_write(self.handle__(), b)) }
+    fn flush(&mut self) -> Result<(), Error> { Ok(()) }
+    fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { std__done(clack_std_fd_write_all(self.handle__(), b)) }
+    fn write_str(&mut self, s: &str) -> Result<(), Error> { std__done(clack_std_fd_write_text(self.handle__(), s)) }
+}
+
+pub struct Stdin { h: i64 }
+
+impl Stdin {
+    pub fn lock(&self) -> StdinLock { StdinLock { b: clack_std_buf_new(self.h, 0, false) } }
+    pub fn read_line(&self, onto: &mut String) -> Result<usize, Error> { let mut r = self.lock(); r.read_line(onto) }
+    pub fn lines(self) -> Lines<StdinLock> { let r = self.lock(); r.lines() }
+    pub fn is_terminal(&self) -> bool { std::io::is_tty() }
+    pub fn as_raw_fd(&self) -> i32 { 0 }
+}
+impl Read for Stdin {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { let mut r = self.lock(); r.read(out) }
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { let mut r = self.lock(); r.read_to_end(out) }
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> { let mut r = self.lock(); r.read_exact(out) }
+}
+impl Drop for Stdin { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
+
+pub struct StdinLock { b: i64 }
+
+impl Read for StdinLock {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { std__count_of(clack_std_buf_read(self.b, out)) }
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { std__count_of(clack_std_buf_read_all(self.b, out)) }
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> { std__done(clack_std_buf_read_exact(self.b, out)) }
+}
+impl BufRead for StdinLock {
+    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> { std__count_of(clack_std_buf_until(self.b, end, out)) }
+}
+impl Drop for StdinLock { fn drop(&mut self) { clack_std_buf_drop(self.b); } }
+
+pub struct Stdout { h: i64 }
+//@name std::io::Stderr Stdout
+//@name std::io::StdoutLock Stdout
+//@name std::io::StderrLock Stdout
+
+impl Stdout {
+    pub fn lock(&self) -> Stdout { Stdout { h: clack_std_fd_keep(self.h) } }
+    pub fn is_terminal(&self) -> bool { if clack_std_fd_raw(self.h) == 1 { std::io::stdout_is_tty() } else { std::io::stderr_is_tty() } }
+    pub fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.h) as i32 }
+}
+impl Write for Stdout {
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> { std::io::flush(); std__count_of(clack_std_fd_write(self.h, b)) }
+    fn flush(&mut self) -> Result<(), Error> { std::io::flush(); Ok(()) }
+    fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { std::io::flush(); std__done(clack_std_fd_write_all(self.h, b)) }
+    fn write_str(&mut self, s: &str) -> Result<(), Error> { std::io::flush(); std__done(clack_std_fd_write_text(self.h, s)) }
+}
+impl Drop for Stdout { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
+
+pub fn io__stdin() -> Stdin { Stdin { h: clack_std_fd_wrap(0) } }
+pub fn io__stdout() -> Stdout { Stdout { h: clack_std_fd_wrap(1) } }
+pub fn io__stderr() -> Stdout { Stdout { h: clack_std_fd_wrap(2) } }
+pub fn io__read_to_string<R: Read>(from: R) -> Result<String, Error> {
+    let mut r = from;
+    let mut s = String::new();
+    r.read_to_string(&mut s)?;
+    Ok(s)
+}
+pub fn io__copy<R: Read, W: Write>(from: &mut R, to: &mut W) -> Result<u64, Error> {
+    let mut b: Vec<u8> = vec![0; 65536];
+    let mut all: u64 = 0;
+    loop {
+        let n = from.read(&mut b)?;
+        if n == 0 { return Ok(all); }
+        if n == b.len() { to.write_all(&b)?; } else { to.write_all(&b.slice(0, n))?; }
+        all += n as u64;
     }
 }
 
-fn min_of(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub struct BufReader<R> { inner: R, buf: Vec<u8>, at: usize, end: usize }
+
+impl<R: Read> BufReader<R> {
+    pub fn new(inner: R) -> BufReader<R> { BufReader::with_capacity(8192, inner) }
+    pub fn with_capacity(room: usize, inner: R) -> BufReader<R> { BufReader { inner: inner, buf: vec![0; room], at: 0, end: 0 } }
+    pub fn get_ref(&self) -> &R { &self.inner }
+    pub fn get_mut(&mut self) -> &mut R { &mut self.inner }
+    pub fn into_inner(self) -> R { self.inner }
+    fn more(&mut self) -> Result<bool, Error> {
+        if self.at < self.end { return Ok(true); }
+        self.at = 0;
+        self.end = 0;
+        self.end = self.inner.read(&mut self.buf)?;
+        Ok(self.end > 0)
+    }
+}
+impl<R: Read> Read for BufReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> {
+        if self.at == self.end && out.len() >= self.buf.len() { return self.inner.read(out); }
+        if !self.more()? { return Ok(0); }
+        let n = std__least(self.end - self.at, out.len());
+        for i in 0..n { out[i] = self.buf[self.at + i]; }
+        self.at += n;
+        Ok(n)
+    }
+}
+impl<R: Read> BufRead for BufReader<R> {
+    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> {
+        let mut all: usize = 0;
+        loop {
+            if !self.more()? { return Ok(all); }
+            let n = clack_std_pure_until(&self.buf, self.at, self.end, end, out);
+            self.at += n;
+            all += n;
+            if self.buf[self.at - 1] == end { return Ok(all); }
+        }
+    }
+}
+
+pub struct Lines<B> { inner: B }
+
+impl<B: BufRead> Iterator for Lines<B> {
+    type Item = Result<String, Error>;
+    fn next(&mut self) -> Option<Result<String, Error>> {
+        let mut b: Vec<u8> = Vec::new();
+        match self.inner.read_until(10, &mut b) { Ok(n) => { if n == 0 { return None; } } Err(e) => { return Some(Err(e)); } }
+        if b[b.len() - 1] == 10 { b.pop(); if !b.is_empty() && b[b.len() - 1] == 13 { b.pop(); } }
+        let mut s = String::new();
+        match std__text_from(b, &mut s) { Ok(_) => Some(Ok(s)), Err(e) => Some(Err(e)) }
+    }
+}
+
+pub struct Split<B> { inner: B, end: u8 }
+
+impl<B: BufRead> Iterator for Split<B> {
+    type Item = Result<Vec<u8>, Error>;
+    fn next(&mut self) -> Option<Result<Vec<u8>, Error>> {
+        let mut b: Vec<u8> = Vec::new();
+        match self.inner.read_until(self.end, &mut b) { Ok(n) => { if n == 0 { return None; } } Err(e) => { return Some(Err(e)); } }
+        if b[b.len() - 1] == self.end { b.pop(); }
+        Some(Ok(b))
+    }
+}
+
+// The writer is in a list of one so that `into_inner` can take it out.
+pub struct BufWriter<W: Write> { inner: Vec<W>, buf: Vec<u8>, room: usize }
+//@name std::io::LineWriter BufWriter
+
+impl<W: Write> BufWriter<W> {
+    pub fn new(inner: W) -> BufWriter<W> { BufWriter::with_capacity(8192, inner) }
+    pub fn with_capacity(room: usize, inner: W) -> BufWriter<W> { BufWriter { inner: vec![inner], buf: Vec::with_capacity(room), room: room } }
+    pub fn get_ref(&self) -> &W { &self.inner[0] }
+    pub fn get_mut(&mut self) -> &mut W { &mut self.inner[0] }
+    pub fn into_inner(self) -> Result<W, Error> {
+        let mut me = self;
+        me.empty()?;
+        Ok(me.inner.remove(0))
+    }
+    fn empty(&mut self) -> Result<(), Error> {
+        if self.buf.is_empty() { return Ok(()); }
+        let r = self.inner[0].write_all(&self.buf);
+        self.buf.clear();
+        r
+    }
+}
+impl<W: Write> Write for BufWriter<W> {
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> { self.write_all(b)?; Ok(b.len()) }
+    fn write_all(&mut self, b: &[u8]) -> Result<(), Error> {
+        if self.buf.len() + b.len() > self.room { self.empty()?; }
+        if b.len() >= self.room { return self.inner[0].write_all(b); }
+        clack_std_pure_append(&mut self.buf, b);
+        Ok(())
+    }
+    fn write_str(&mut self, s: &str) -> Result<(), Error> {
+        if self.buf.len() + s.len() > self.room { self.empty()?; }
+        if s.len() >= self.room { return self.inner[0].write_str(s); }
+        clack_std_pure_append_text(&mut self.buf, s);
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), Error> { self.empty()?; self.inner[0].flush() }
+}
+impl<W: Write> Drop for BufWriter<W> { fn drop(&mut self) { if !self.inner.is_empty() { let _ = self.empty(); } } }
+
+impl Write for Vec<u8> {
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> { clack_std_pure_append(self, b); Ok(b.len()) }
+    fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { clack_std_pure_append(self, b); Ok(()) }
+    fn write_str(&mut self, s: &str) -> Result<(), Error> { clack_std_pure_append_text(self, s); Ok(()) }
+    fn flush(&mut self) -> Result<(), Error> { Ok(()) }
+}
+
+pub struct Limited<R> { inner: R, left: u64 }
+//@name std::io::Take Limited
+
+impl<R: Read> Limited<R> {
+    pub fn limit(&self) -> u64 { self.left }
+    pub fn set_limit(&mut self, n: u64) { self.left = n; }
+    pub fn into_inner(self) -> R { self.inner }
+}
+impl<R: Read> Read for Limited<R> {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> {
+        if self.left == 0 { return Ok(0); }
+        if out.len() as u64 <= self.left { let n = self.inner.read(out)?; self.left -= n as u64; return Ok(n); }
+        let mut b: Vec<u8> = vec![0; self.left as usize];
+        let n = self.inner.read(&mut b)?;
+        for i in 0..n { out[i] = b[i]; }
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+// What a Cursor can be over.
+trait Content { fn size__(&self) -> usize; fn byte__(&self, i: usize) -> u8; }
+impl Content for Vec<u8> { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { self[i] } }
+impl Content for String { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { clack_std_pure_byte(self, i) } }
+
+#[derive(Clone, Debug)]
+pub struct Cursor<T> { inner: T, pos: u64 }
+
+impl<T> Cursor<T> {
+    pub fn new(inner: T) -> Cursor<T> { Cursor { inner: inner, pos: 0 } }
+    pub fn position(&self) -> u64 { self.pos }
+    pub fn set_position(&mut self, at: u64) { self.pos = at; }
+    pub fn into_inner(self) -> T { self.inner }
+    pub fn get_ref(&self) -> &T { &self.inner }
+    pub fn get_mut(&mut self) -> &mut T { &mut self.inner }
+}
+impl<T: Content> Read for Cursor<T> {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> {
+        let from = std__least(self.pos as usize, self.inner.size__());
+        let n = std__least(self.inner.size__() - from, out.len());
+        for i in 0..n { out[i] = self.inner.byte__(from + i); }
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+impl<T: Content> BufRead for Cursor<T> {
+    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> {
+        let mut n: usize = 0;
+        while (self.pos as usize) < self.inner.size__() {
+            let b = self.inner.byte__(self.pos as usize);
+            out.push(b);
+            self.pos += 1;
+            n += 1;
+            if b == end { break; }
+        }
+        Ok(n)
+    }
+}
+impl<T: Content> Seek for Cursor<T> {
+    fn seek(&mut self, to: SeekFrom) -> Result<u64, Error> {
+        let at = match to {
+            SeekFrom::Start(n) => n as i64,
+            SeekFrom::End(n) => self.inner.size__() as i64 + n,
+            SeekFrom::Current(n) => self.pos as i64 + n,
+        };
+        if at < 0 { return Err(std__fixed_error(ErrorKind::InvalidInput, "invalid seek to a negative or overflowing position")); }
+        self.pos = at as u64;
+        Ok(self.pos)
+    }
+}
+impl Write for Cursor<Vec<u8>> {
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> {
+        for i in 0..b.len() {
+            let at = self.pos as usize;
+            while self.inner.len() < at { self.inner.push(0); }
+            if at < self.inner.len() { self.inner[at] = b[i]; } else { self.inner.push(b[i]); }
+            self.pos += 1;
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> Result<(), Error> { Ok(()) }
+}
+
+pub struct Empty {}
+pub fn io__empty() -> Empty { Empty {} }
+pub fn io__sink() -> Empty { Empty {} }
+//@name std::io::Sink Empty
+impl Read for Empty { fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { Ok(0) } }
+impl Write for Empty { fn write(&mut self, b: &[u8]) -> Result<usize, Error> { Ok(b.len()) } fn flush(&mut self) -> Result<(), Error> { Ok(()) } }
+
+fn std__least(a: usize, b: usize) -> usize { if a < b { a } else { b } }
 
 //@mod std::fmt
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FmtError { none: i64 }
-
-impl FmtError {
-    pub fn std_show(&self) -> String { "an error occurred when formatting an argument".to_string() }
-    pub fn std_debug(&self) -> String { "Error".to_string() }
-}
+pub trait FmtWrite { fn write_str(&mut self, s: &str) -> Result<(), FmtError>; fn write_char(&mut self, c: char) -> Result<(), FmtError> { self.write_str(&c.to_string()) } }
+//@name std::fmt::Write FmtWrite
+impl FmtWrite for String { fn write_str(&mut self, s: &str) -> Result<(), FmtError> { self.push_str(s); Ok(()) } }
 
 //@mod std::fs
 #[derive(Clone)]
@@ -571,7 +795,7 @@ impl Metadata {
     pub fn modified(&self) -> Result<SystemTime, Error> { Ok(SystemTime { ns: self.v[2] * 1000000000 + self.v[3] }) }
     pub fn accessed(&self) -> Result<SystemTime, Error> { Ok(SystemTime { ns: self.v[4] * 1000000000 + self.v[5] }) }
     pub fn created(&self) -> Result<SystemTime, Error> {
-        if self.v[8] < 0 { return Err(fixed_error(ErrorKind::Unsupported, "creation time is not available on this platform currently")); }
+        if self.v[8] < 0 { return Err(std__fixed_error(ErrorKind::Unsupported, "creation time is not available on this platform currently")); }
         Ok(SystemTime { ns: self.v[8] * 1000000000 + self.v[9] })
     }
     pub fn mtime(&self) -> i64 { self.v[2] }
@@ -617,17 +841,18 @@ impl Permissions {
 pub struct DirEntry { dir: String, name: String, mode: i64, ino: i64 }
 
 impl DirEntry {
-    pub fn path(&self) -> Path { Path { text: clack_std_pure_path_join(&self.dir, &self.name) } }
-    pub fn file_name(&self) -> OsStr { OsStr { text: self.name.clone() } }
-    pub fn metadata(&self) -> Result<Metadata, Error> { symlink_or(&self.path(), false) }
+    pub fn path(&self) -> Path { std__path(clack_std_pure_path_join(&self.dir, &self.name)) }
+    pub fn file_name(&self) -> OsStr { std__os(self.name.clone()) }
+    pub fn metadata(&self) -> Result<Metadata, Error> { std__symlink_or(&self.path(), false) }
     pub fn file_type(&self) -> Result<FileType, Error> {
         if self.mode != 0 { return Ok(FileType { mode: self.mode as u32 }); }
-        let m = symlink_or(&self.path(), false)?;
+        let m = std__symlink_or(&self.path(), false)?;
         Ok(m.file_type())
     }
     pub fn ino(&self) -> u64 { self.ino as u64 }
-    pub fn std_debug(&self) -> String { format!("DirEntry({:?})", clack_std_pure_path_join(&self.dir, &self.name)) }
+    pub fn debug__(&self) -> String { format!("DirEntry({:?})", clack_std_pure_path_join(&self.dir, &self.name)) }
 }
+impl Debug for DirEntry { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
 
 #[derive(Clone)]
 pub struct OpenOptions { reads: bool, writes: bool, appends: bool, cuts: bool, makes: bool, fresh: bool, mode: u32, flags: i32 }
@@ -642,7 +867,7 @@ impl OpenOptions {
     pub fn create_new(&mut self, on: bool) -> &mut OpenOptions { self.fresh = on; self }
     pub fn mode(&mut self, mode: u32) -> &mut OpenOptions { self.mode = mode; self }
     pub fn custom_flags(&mut self, flags: i32) -> &mut OpenOptions { self.flags = flags; self }
-    pub fn open(&self, p: AsPath) -> Result<File, Error> {
+    pub fn open<P: AsRef<Path>>(&self, p: P) -> Result<File, Error> {
         let mut how = 0;
         if self.reads { how |= 1; }
         if self.writes { how |= 2; }
@@ -650,65 +875,54 @@ impl OpenOptions {
         if self.cuts { how |= 8; }
         if self.makes { how |= 16; }
         if self.fresh { how |= 32; }
-        let h = clack_std_fs_open(&p.text, how | ((self.flags as i64) << 8), self.mode as i64);
-        if h < 0 { Err(failed(h)) } else { Ok(File { h: h }) }
+        let h = clack_std_fs_open(p.text__(), how | ((self.flags as i64) << 8), self.mode as i64);
+        if h < 0 { Err(std__failed(h)) } else { Ok(File { h: h }) }
     }
 }
 
 pub struct File { h: i64 }
 
+impl Handle for File { fn handle__(&self) -> i64 { self.h } }
+impl Source for File {}
+impl Sink for File {}
 impl File {
-    pub fn open(p: AsPath) -> Result<File, Error> { let h = clack_std_fs_open(&p.text, 1, 438); if h < 0 { Err(failed(h)) } else { Ok(File { h: h }) } }
-    pub fn create(p: AsPath) -> Result<File, Error> { let h = clack_std_fs_open(&p.text, 26, 438); if h < 0 { Err(failed(h)) } else { Ok(File { h: h }) } }
-    pub fn create_new(p: AsPath) -> Result<File, Error> { let h = clack_std_fs_open(&p.text, 35, 438); if h < 0 { Err(failed(h)) } else { Ok(File { h: h }) } }
+    pub fn open<P: AsRef<Path>>(p: P) -> Result<File, Error> { let h = clack_std_fs_open(p.text__(), 1, 438); if h < 0 { Err(std__failed(h)) } else { Ok(File { h: h }) } }
+    pub fn create<P: AsRef<Path>>(p: P) -> Result<File, Error> { let h = clack_std_fs_open(p.text__(), 26, 438); if h < 0 { Err(std__failed(h)) } else { Ok(File { h: h }) } }
+    pub fn create_new<P: AsRef<Path>>(p: P) -> Result<File, Error> { let h = clack_std_fs_open(p.text__(), 35, 438); if h < 0 { Err(std__failed(h)) } else { Ok(File { h: h }) } }
     pub fn options() -> OpenOptions { OpenOptions::new() }
     pub fn from_raw_fd(fd: i32) -> File { File { h: clack_std_fd_wrap(fd as i64) } }
-    pub fn from(from: AsHandle) -> File { File { h: clack_std_fd_keep(from) } }
+    pub fn from<P: Handle>(from: P) -> File { File { h: clack_std_fd_keep(from.handle__()) } }
     pub fn into_raw_fd(self) -> i32 { clack_std_fd_take(self.h) as i32 }
     pub fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.h) as i32 }
     pub fn metadata(&self) -> Result<Metadata, Error> {
         let mut v: Vec<i64> = Vec::new();
-        done(clack_std_fs_fstat(self.h, &mut v))?;
+        std__done(clack_std_fs_fstat(self.h, &mut v))?;
         Ok(Metadata { v: v })
     }
-    pub fn set_permissions(&self, p: Permissions) -> Result<(), Error> { done(clack_std_fd_set(self.h, 0, p.mode as i64, 0)) }
-    pub fn set_len(&self, n: u64) -> Result<(), Error> { done(clack_std_fd_set(self.h, 1, n as i64, 0)) }
-    pub fn set_modified(&self, t: SystemTime) -> Result<(), Error> { done(clack_std_fd_set(self.h, 2, t.ns, 0)) }
-    pub fn lock(&self) -> Result<(), Error> { done(clack_std_fd_set(self.h, 3, 0, 0)) }
-    pub fn lock_shared(&self) -> Result<(), Error> { done(clack_std_fd_set(self.h, 3, 1, 0)) }
-    pub fn unlock(&self) -> Result<(), Error> { done(clack_std_fd_set(self.h, 3, 2, 0)) }
-    pub fn sync_all(&self) -> Result<(), Error> { done(clack_std_fd_sync(self.h, 0)) }
-    pub fn sync_data(&self) -> Result<(), Error> { done(clack_std_fd_sync(self.h, 1)) }
-    pub fn try_clone(&self) -> Result<File, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(failed(h)) } else { Ok(File { h: h }) } }
-    pub fn read(&self, out: &mut [u8]) -> Result<usize, Error> { count_of(clack_std_fd_read(self.h, out)) }
-    pub fn read_exact(&self, out: &mut [u8]) -> Result<(), Error> { done(clack_std_fd_read_exact(self.h, out)) }
-    pub fn read_to_end(&self, out: &mut Vec<u8>) -> Result<usize, Error> { count_of(clack_std_fd_read_all(self.h, out, -1)) }
-    pub fn read_to_string(&self, onto: &mut String) -> Result<usize, Error> {
-        let mut b: Vec<u8> = Vec::new();
-        done(clack_std_fd_read_all(self.h, &mut b, -1))?;
-        text_from(b, onto)
-    }
-    pub fn take(self, n: u64) -> Take { Take { h: clack_std_fd_keep(self.h), left: n } }
-    pub fn by_ref(&self) -> File { File { h: clack_std_fd_keep(self.h) } }
-    pub fn read_at(&self, out: &mut [u8], at: u64) -> Result<usize, Error> { count_of(clack_std_fd_at(self.h, out, at, 0)) }
-    pub fn read_exact_at(&self, out: &mut [u8], at: u64) -> Result<(), Error> { done(clack_std_fd_at(self.h, out, at, 1)) }
-    pub fn write_all_at(&self, b: &[u8], at: u64) -> Result<(), Error> { let mut c = b.clone(); done(clack_std_fd_at(self.h, &mut c, at, 2)) }
-    pub fn write(&self, b: AsBytes) -> Result<usize, Error> { count_of(clack_std_fd_write(self.h, b)) }
-    pub fn write_all(&self, b: AsBytes) -> Result<(), Error> { done(clack_std_fd_write_all(self.h, b)) }
-    pub fn flush(&self) -> Result<(), Error> { Ok(()) }
-    pub fn seek(&self, to: SeekFrom) -> Result<u64, Error> {
+    pub fn set_permissions(&self, p: Permissions) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 0, p.mode as i64, 0)) }
+    pub fn set_len(&self, n: u64) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 1, n as i64, 0)) }
+    pub fn set_modified(&self, t: SystemTime) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 2, t.ns, 0)) }
+    pub fn lock(&self) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 3, 0, 0)) }
+    pub fn lock_shared(&self) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 3, 1, 0)) }
+    pub fn unlock(&self) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 3, 2, 0)) }
+    pub fn sync_all(&self) -> Result<(), Error> { std__done(clack_std_fd_sync(self.h, 0)) }
+    pub fn sync_data(&self) -> Result<(), Error> { std__done(clack_std_fd_sync(self.h, 1)) }
+    pub fn try_clone(&self) -> Result<File, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(std__failed(h)) } else { Ok(File { h: h }) } }
+    pub fn read_at(&self, out: &mut [u8], at: u64) -> Result<usize, Error> { std__count_of(clack_std_fd_at(self.h, out, at, 0)) }
+    pub fn read_exact_at(&self, out: &mut [u8], at: u64) -> Result<(), Error> { std__done(clack_std_fd_at(self.h, out, at, 1)) }
+    pub fn write_all_at(&self, b: &[u8], at: u64) -> Result<(), Error> { let mut c = b.clone(); std__done(clack_std_fd_at(self.h, &mut c, at, 2)) }
+}
+impl Seek for File {
+    fn seek(&mut self, to: SeekFrom) -> Result<u64, Error> {
         let at = match to {
             SeekFrom::Start(n) => clack_std_fd_seek(self.h, n as i64, 0),
             SeekFrom::End(n) => clack_std_fd_seek(self.h, n, 2),
             SeekFrom::Current(n) => clack_std_fd_seek(self.h, n, 1),
         };
-        if at < 0 { Err(failed(at)) } else { Ok(at as u64) }
+        if at < 0 { Err(std__failed(at)) } else { Ok(at as u64) }
     }
-    pub fn rewind(&self) -> Result<(), Error> { done(clack_std_fd_seek(self.h, 0, 0)) }
-    pub fn stream_position(&self) -> Result<u64, Error> { let at = clack_std_fd_seek(self.h, 0, 1); if at < 0 { Err(failed(at)) } else { Ok(at as u64) } }
-    pub fn std_drop(&mut self) { clack_std_fd_drop(self.h); }
-    pub fn std_copy(&self) -> File { File { h: clack_std_fd_keep(self.h) } }
 }
+impl Drop for File { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
 pub struct DirBuilder { all: bool, mode: u32 }
 
@@ -716,134 +930,140 @@ impl DirBuilder {
     pub fn new() -> DirBuilder { DirBuilder { all: false, mode: 511 } }
     pub fn recursive(&mut self, on: bool) -> &mut DirBuilder { self.all = on; self }
     pub fn mode(&mut self, mode: u32) -> &mut DirBuilder { self.mode = mode; self }
-    pub fn create(&self, p: AsPath) -> Result<(), Error> { done(clack_std_fs_mkdir(&p.text, self.mode as i64, self.all)) }
+    pub fn create<P: AsRef<Path>>(&self, p: P) -> Result<(), Error> { std__done(clack_std_fs_mkdir(p.text__(), self.mode as i64, self.all)) }
 }
 
-fn symlink_or(p: &Path, follow: bool) -> Result<Metadata, Error> {
+fn std__symlink_or(p: &Path, follow: bool) -> Result<Metadata, Error> {
     let mut v: Vec<i64> = Vec::new();
-    done(clack_std_fs_stat(&p.text, follow, &mut v))?;
+    std__done(clack_std_fs_stat(p.text__(), follow, &mut v))?;
     Ok(Metadata { v: v })
 }
-pub fn metadata(p: AsPath) -> Result<Metadata, Error> { symlink_or(p, true) }
-pub fn symlink_metadata(p: AsPath) -> Result<Metadata, Error> { symlink_or(p, false) }
-pub fn exists(p: AsPath) -> Result<bool, Error> { p.try_exists() }
-pub fn read(p: AsPath) -> Result<Vec<u8>, Error> {
+pub fn fs__metadata<P: AsRef<Path>>(p: P) -> Result<Metadata, Error> { std__symlink_or(p, true) }
+pub fn fs__symlink_metadata<P: AsRef<Path>>(p: P) -> Result<Metadata, Error> { std__symlink_or(p, false) }
+pub fn fs__exists<P: AsRef<Path>>(p: P) -> Result<bool, Error> { p.try_exists() }
+pub fn fs__read<P: AsRef<Path>>(p: P) -> Result<Vec<u8>, Error> {
     let mut b: Vec<u8> = Vec::new();
-    done(clack_std_fs_read(&p.text, &mut b))?;
+    std__done(clack_std_fs_read(p.text__(), &mut b))?;
     Ok(b)
 }
-pub fn read_to_string(p: AsPath) -> Result<String, Error> {
+pub fn fs__read_to_string<P: AsRef<Path>>(p: P) -> Result<String, Error> {
     let mut b: Vec<u8> = Vec::new();
     let mut s = String::new();
-    done(clack_std_fs_read(&p.text, &mut b))?;
-    text_from(b, &mut s)?;
+    std__done(clack_std_fs_read(p.text__(), &mut b))?;
+    std__text_from(b, &mut s)?;
     Ok(s)
 }
-pub fn write(p: AsPath, b: AsBytes) -> Result<(), Error> { done(clack_std_fs_write(&p.text, b)) }
-pub fn create_dir(p: AsPath) -> Result<(), Error> { done(clack_std_fs_mkdir(&p.text, 511, false)) }
-pub fn create_dir_all(p: AsPath) -> Result<(), Error> { done(clack_std_fs_mkdir(&p.text, 511, true)) }
-pub fn remove_file(p: AsPath) -> Result<(), Error> { done(clack_std_fs_remove(&p.text, 0)) }
-pub fn remove_dir(p: AsPath) -> Result<(), Error> { done(clack_std_fs_remove(&p.text, 1)) }
-pub fn remove_dir_all(p: AsPath) -> Result<(), Error> { done(clack_std_fs_remove(&p.text, 2)) }
-pub fn rename(a: AsPath, b: AsPath) -> Result<(), Error> { done(clack_std_fs_two(&a.text, &b.text, 0)) }
-pub fn hard_link(a: AsPath, b: AsPath) -> Result<(), Error> { done(clack_std_fs_two(&a.text, &b.text, 1)) }
-pub fn copy(a: AsPath, b: AsPath) -> Result<u64, Error> { let n = clack_std_fs_copy(&a.text, &b.text); if n < 0 { Err(failed(n)) } else { Ok(n as u64) } }
-pub fn set_permissions(p: AsPath, to: Permissions) -> Result<(), Error> { done(clack_std_fs_chmod(&p.text, to.mode as i64)) }
-pub fn read_link(p: AsPath) -> Result<Path, Error> {
+// The bytes of a file as they may be given: a text is written from where it is.
+trait Bytes { fn into_file__(&self, p: &str) -> i64; }
+impl Bytes for Vec<u8> { fn into_file__(&self, p: &str) -> i64 { clack_std_fs_write(p, self) } }
+impl Bytes for String { fn into_file__(&self, p: &str) -> i64 { clack_std_fs_write_text(p, self) } }
+pub fn fs__write<P: AsRef<Path>, Q: Bytes>(p: P, b: Q) -> Result<(), Error> { std__done(b.into_file__(p.text__())) }
+pub fn fs__create_dir<P: AsRef<Path>>(p: P) -> Result<(), Error> { std__done(clack_std_fs_mkdir(p.text__(), 511, false)) }
+pub fn fs__create_dir_all<P: AsRef<Path>>(p: P) -> Result<(), Error> { std__done(clack_std_fs_mkdir(p.text__(), 511, true)) }
+pub fn fs__remove_file<P: AsRef<Path>>(p: P) -> Result<(), Error> { std__done(clack_std_fs_remove(p.text__(), 0)) }
+pub fn fs__remove_dir<P: AsRef<Path>>(p: P) -> Result<(), Error> { std__done(clack_std_fs_remove(p.text__(), 1)) }
+pub fn fs__remove_dir_all<P: AsRef<Path>>(p: P) -> Result<(), Error> { std__done(clack_std_fs_remove(p.text__(), 2)) }
+pub fn fs__rename<P: AsRef<Path>, Q: AsRef<Path>>(a: P, b: Q) -> Result<(), Error> { std__done(clack_std_fs_two(a.text__(), b.text__(), 0)) }
+pub fn fs__hard_link<P: AsRef<Path>, Q: AsRef<Path>>(a: P, b: Q) -> Result<(), Error> { std__done(clack_std_fs_two(a.text__(), b.text__(), 1)) }
+pub fn fs__copy<P: AsRef<Path>, Q: AsRef<Path>>(a: P, b: Q) -> Result<u64, Error> { let n = clack_std_fs_copy(a.text__(), b.text__()); if n < 0 { Err(std__failed(n)) } else { Ok(n as u64) } }
+pub fn fs__set_permissions<P: AsRef<Path>>(p: P, to: Permissions) -> Result<(), Error> { std__done(clack_std_fs_chmod(p.text__(), to.mode as i64)) }
+pub fn fs__read_link<P: AsRef<Path>>(p: P) -> Result<Path, Error> {
     let mut e = 0;
-    let s = clack_std_fs_link_text(&p.text, 0, &mut e);
-    if e < 0 { Err(failed(e)) } else { Ok(Path { text: s }) }
+    let s = clack_std_fs_link_text(p.text__(), 0, &mut e);
+    if e < 0 { Err(std__failed(e)) } else { Ok(std__path(s)) }
 }
-pub fn canonicalize(p: AsPath) -> Result<Path, Error> {
+pub fn fs__canonicalize<P: AsRef<Path>>(p: P) -> Result<Path, Error> {
     let mut e = 0;
-    let s = clack_std_fs_link_text(&p.text, 1, &mut e);
-    if e < 0 { Err(failed(e)) } else { Ok(Path { text: s }) }
+    let s = clack_std_fs_link_text(p.text__(), 1, &mut e);
+    if e < 0 { Err(std__failed(e)) } else { Ok(std__path(s)) }
 }
-pub fn read_dir(p: AsPath) -> Result<Vec<Result<DirEntry, Error>>, Error> {
+pub fn fs__read_dir<P: AsRef<Path>>(p: P) -> Result<Vec<Result<DirEntry, Error>>, Error> {
     let mut e = 0;
-    let list = clack_std_fs_list(&p.text, &mut e);
-    if e < 0 { return Err(failed(e)); }
+    let list = clack_std_fs_list(p.text__(), &mut e);
+    if e < 0 { return Err(std__failed(e)); }
     let mut out: Vec<Result<DirEntry, Error>> = Vec::new();
     let mut i = 0;
     while i + 2 < list.len() {
         let mode = list[i + 1].parse_i64().unwrap_or(0);
         let ino = list[i + 2].parse_i64().unwrap_or(0);
-        out.push(Ok(DirEntry { dir: p.text.clone(), name: list[i].clone(), mode: mode, ino: ino }));
+        out.push(Ok(DirEntry { dir: p.text__().to_string(), name: list[i].clone(), mode: mode, ino: ino }));
         i += 3;
     }
     Ok(out)
 }
 
 //@mod std::os::unix::fs
-pub fn symlink(a: AsPath, b: AsPath) -> Result<(), Error> { done(clack_std_fs_two(&a.text, &b.text, 2)) }
-pub fn chown(p: AsPath, uid: Option<u32>, gid: Option<u32>) -> Result<(), Error> {
+pub fn unix_fs__symlink<P: AsRef<Path>, Q: AsRef<Path>>(a: P, b: Q) -> Result<(), Error> { std__done(clack_std_fs_two(a.text__(), b.text__(), 2)) }
+pub fn unix_fs__chown<P: AsRef<Path>>(p: P, uid: Option<u32>, gid: Option<u32>) -> Result<(), Error> {
     let u = match uid { Some(n) => n as i64, None => -1 };
     let g = match gid { Some(n) => n as i64, None => -1 };
-    done(clack_std_fs_chown(&p.text, u, g, true))
+    std__done(clack_std_fs_chown(p.text__(), u, g, true))
 }
 
 //@mod std::os::unix::process
-pub fn parent_id() -> u32 { clack_std_proc_id(1) as u32 }
+pub fn unix_process__parent_id() -> u32 { clack_std_proc_id(1) as u32 }
 
 //@mod std::env
 #[derive(Clone, Debug, PartialEq)]
 pub enum VarError { NotPresent, NotUnicode(OsStr) }
 
 impl VarError {
-    pub fn std_show(&self) -> String {
+    pub fn show__(&self) -> String {
         match self {
             VarError::NotPresent => "environment variable not found".to_string(),
             VarError::NotUnicode(s) => format!("environment variable was not valid unicode: {:?}", s.to_string_lossy()),
         }
     }
 }
+impl Error for VarError {}
+impl Display for VarError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.show__()) } }
 
-pub fn var(k: AsText) -> Result<String, VarError> {
+pub fn env__var<P: AsRef<OsStr>>(k: P) -> Result<String, VarError> {
     let mut ok = false;
-    let v = clack_std_env_get(&k.text, &mut ok);
+    let v = clack_std_env_get(k.text__(), &mut ok);
     if !ok { return Err(VarError::NotPresent); }
-    if !clack_std_pure_utf8(&v) { return Err(VarError::NotUnicode(OsStr { text: v })); }
+    if !clack_std_pure_utf8(&v) { return Err(VarError::NotUnicode(std__os(v))); }
     Ok(v)
 }
-pub fn var_os(k: AsText) -> Option<OsStr> {
+pub fn env__var_os<P: AsRef<OsStr>>(k: P) -> Option<OsStr> {
     let mut ok = false;
-    let v = clack_std_env_get(&k.text, &mut ok);
-    if ok { Some(OsStr { text: v }) } else { None }
+    let v = clack_std_env_get(k.text__(), &mut ok);
+    if ok { Some(std__os(v)) } else { None }
 }
-pub fn set_var(k: AsText, v: AsText) { clack_std_env_put(&k.text, &v.text, true); }
-pub fn remove_var(k: AsText) { clack_std_env_put(&k.text, "", false); }
-pub fn vars() -> Vec<(String, String)> {
+pub fn env__set_var<P: AsRef<OsStr>, Q: AsRef<OsStr>>(k: P, v: Q) { clack_std_env_put(k.text__(), v.text__(), true); }
+pub fn env__remove_var<P: AsRef<OsStr>>(k: P) { clack_std_env_put(k.text__(), "", false); }
+pub fn env__vars() -> Vec<(String, String)> {
     let all = clack_std_env_all();
     let mut out: Vec<(String, String)> = Vec::new();
     let mut i = 0;
     while i + 1 < all.len() { out.push((all[i].clone(), all[i + 1].clone())); i += 2; }
     out
 }
-pub fn vars_os() -> Vec<(OsStr, OsStr)> {
+pub fn env__vars_os() -> Vec<(OsStr, OsStr)> {
     let all = clack_std_env_all();
     let mut out: Vec<(OsStr, OsStr)> = Vec::new();
     let mut i = 0;
-    while i + 1 < all.len() { out.push((OsStr { text: all[i].clone() }, OsStr { text: all[i + 1].clone() })); i += 2; }
+    while i + 1 < all.len() { out.push((std__os(all[i].clone()), std__os(all[i + 1].clone()))); i += 2; }
     out
 }
-pub fn args_os() -> Vec<OsStr> {
+pub fn env__args_os() -> Vec<OsStr> {
     let mut out: Vec<OsStr> = Vec::new();
-    for a in std::env::args() { out.push(OsStr { text: a.clone() }); }
+    for a in std::env::args() { out.push(std__os(a.clone())); }
     out
 }
-pub fn current_dir() -> Result<Path, Error> { env_dir(0) }
-pub fn current_exe() -> Result<Path, Error> { env_dir(1) }
-fn env_dir(what: i64) -> Result<Path, Error> {
+pub fn env__current_dir() -> Result<Path, Error> { std__env_dir(0) }
+pub fn env__current_exe() -> Result<Path, Error> { std__env_dir(1) }
+fn std__env_dir(what: i64) -> Result<Path, Error> {
     let mut e = 0;
     let s = clack_std_env_dir(what, &mut e);
-    if e < 0 { Err(failed(e)) } else { Ok(Path { text: s }) }
+    if e < 0 { Err(std__failed(e)) } else { Ok(std__path(s)) }
 }
-pub fn temp_dir() -> Path { let mut e = 0; Path { text: clack_std_env_dir(2, &mut e) } }
-pub fn home_dir() -> Option<Path> { let mut e = 0; let s = clack_std_env_dir(3, &mut e); if e < 0 { None } else { Some(Path { text: s }) } }
-pub fn set_current_dir(p: AsPath) -> Result<(), Error> { done(clack_std_env_chdir(&p.text)) }
-pub fn split_paths(all: AsText) -> Vec<Path> {
+pub fn env__temp_dir() -> Path { let mut e = 0; std__path(clack_std_env_dir(2, &mut e)) }
+pub fn env__home_dir() -> Option<Path> { let mut e = 0; let s = clack_std_env_dir(3, &mut e); if e < 0 { None } else { Some(std__path(s)) } }
+pub fn env__set_current_dir<P: AsRef<Path>>(p: P) -> Result<(), Error> { std__done(clack_std_env_chdir(p.text__())) }
+pub fn env__split_paths<P: AsRef<OsStr>>(all: P) -> Vec<Path> {
     let mut out: Vec<Path> = Vec::new();
-    for p in all.text.split(":") { out.push(Path { text: p.clone() }); }
+    for p in all.text__().split(":") { out.push(std__path(p.clone())); }
     out
 }
 
@@ -851,27 +1071,29 @@ pub fn split_paths(all: AsText) -> Vec<Path> {
 pub struct JoinPathsError { none: i64 }
 
 impl JoinPathsError {
-    pub fn std_show(&self) -> String { "path segment contains separator `:`".to_string() }
+    pub fn show__(&self) -> String { "path segment contains separator `:`".to_string() }
 }
+impl Error for JoinPathsError {}
+impl Display for JoinPathsError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.show__()) } }
 
-pub fn join_paths(all: AsTexts) -> Result<OsStr, JoinPathsError> {
+pub fn env__join_paths<P>(all: P) -> Result<OsStr, JoinPathsError> {
     for p in all.iter() { if p.contains(":") { return Err(JoinPathsError { none: 0 }); } }
-    Ok(OsStr { text: all.join(":") })
+    Ok(std__os(all.join(":")))
 }
 
 //@mod std::env::consts
-pub fn OS() -> &str { clack_std_pure_os(0) }
-pub fn ARCH() -> &str { clack_std_pure_os(1) }
-pub fn FAMILY() -> &str { clack_std_pure_os(2) }
+//@const OS
+//@const ARCH
+//@const FAMILY
 
 //@mod std::time
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct Duration { secs: u64, nanos: u32 }
 
 impl Duration {
-    pub fn ZERO() -> Duration { Duration { secs: 0, nanos: 0 } }
-    pub fn MAX() -> Duration { Duration { secs: 18446744073709551615, nanos: 999999999 } }
-    pub fn default() -> Duration { Duration { secs: 0, nanos: 0 } }
+    pub const ZERO: Duration = Duration { secs: 0, nanos: 0 };
+    pub const MAX: Duration = Duration { secs: 18446744073709551615, nanos: 999999999 };
+    pub const NANOSECOND: Duration = Duration { secs: 0, nanos: 1 };
     pub fn new(secs: u64, nanos: u32) -> Duration { Duration { secs: secs + (nanos / 1000000000) as u64, nanos: nanos % 1000000000 } }
     pub fn from_secs(n: u64) -> Duration { Duration { secs: n, nanos: 0 } }
     pub fn from_millis(n: u64) -> Duration { Duration { secs: n / 1000, nanos: (n % 1000) as u32 * 1000000 } }
@@ -916,86 +1138,84 @@ impl Duration {
     pub fn saturating_sub(self, o: Duration) -> Duration { match self.checked_sub(o) { Some(d) => d, None => Duration::ZERO } }
     pub fn abs_diff(self, o: Duration) -> Duration { match self.checked_sub(o) { Some(d) => d, None => o.saturating_sub(self) } }
     pub fn mul_f64(self, by: f64) -> Duration { Duration::from_secs_f64(self.as_secs_f64() * by) }
-    pub fn min(self, o: Duration) -> Duration { if self.std_cmp(&o) <= 0 { self } else { o } }
-    pub fn max(self, o: Duration) -> Duration { if self.std_cmp(&o) > 0 { self } else { o } }
-    pub fn std_cmp(&self, o: &Duration) -> i64 {
-        if self.secs != o.secs { return if self.secs < o.secs { -1 } else { 1 }; }
-        if self.nanos != o.nanos { return if self.nanos < o.nanos { -1 } else { 1 }; }
-        0
-    }
-    pub fn std_add__Duration(&self, o: &Duration) -> Duration { self.checked_add(*o).expect("overflow when adding durations") }
-    pub fn std_sub__Duration(&self, o: &Duration) -> Duration { self.checked_sub(*o).expect("overflow when subtracting durations") }
-    pub fn std_mul__u32(&self, n: u32) -> Duration {
+    pub fn debug__(&self) -> String { clack_std_pure_duration(self.secs, self.nanos) }
+}
+impl AddAssign<Duration> for Duration { fn add_assign(&mut self, o: Duration) { *self = *self + o; } }
+impl SubAssign<Duration> for Duration { fn sub_assign(&mut self, o: Duration) { *self = *self - o; } }
+impl Mul<Duration> for u32 { type Output = Duration; fn mul(self, o: Duration) -> Duration { o * self } }
+impl Add<Duration> for Duration { type Output = Duration; fn add(self, o: Duration) -> Duration { self.checked_add(o).expect("overflow when adding durations") } }
+impl Sub<Duration> for Duration { type Output = Duration; fn sub(self, o: Duration) -> Duration { self.checked_sub(o).expect("overflow when subtracting durations") } }
+impl Mul<u32> for Duration { type Output = Duration; fn mul(self, n: u32) -> Duration {
         let ns = self.nanos as u64 * n as u64;
         Duration { secs: self.secs * n as u64 + ns / 1000000000, nanos: (ns % 1000000000) as u32 }
-    }
-    pub fn std_div__u32(&self, n: u32) -> Duration {
+    } }
+impl Div<u32> for Duration { type Output = Duration; fn div(self, n: u32) -> Duration {
         let secs = self.secs / n as u64;
         let rest = self.secs % n as u64;
         Duration { secs: secs, nanos: ((rest * 1000000000 + self.nanos as u64) / n as u64) as u32 }
-    }
-    pub fn std_debug(&self) -> String { clack_std_pure_duration(self.secs, self.nanos) }
-    pub fn std_debug_as(&self, spec: &str) -> String { clack_std_pure_duration_as(self.secs, self.nanos, spec) }
-}
+    } }
+impl Debug for Duration { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&clack_std_pure_duration_as(self.secs, self.nanos, &f.spec.clone())) } }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Instant { ns: i64 }
 
-fn in_ns(d: Duration) -> Option<i64> {
+fn std__in_ns(d: Duration) -> Option<i64> {
     if d.secs > 9223372035 { return None; }
     Some(d.secs as i64 * 1000000000 + d.nanos as i64)
 }
-fn moved(from: i64, d: Duration, back: bool) -> Option<i64> {
-    let n = match in_ns(d) { Some(n) => n, None => return None };
+fn std__moved(from: i64, d: Duration, back: bool) -> Option<i64> {
+    let n = match std__in_ns(d) { Some(n) => n, None => return None };
     if back { if from < -9223372036854775807 + n { None } else { Some(from - n) } }
     else if from > 9223372036854775807 - n { None } else { Some(from + n) }
 }
-fn between(a: i64, b: i64) -> Duration {
+fn std__between(a: i64, b: i64) -> Duration {
     if a <= b { return Duration { secs: 0, nanos: 0 }; }
     Duration::from_nanos((a - b) as u64)
 }
 
 impl Instant {
     pub fn now() -> Instant { Instant { ns: clack_std_time_now(1) } }
-    pub fn elapsed(&self) -> Duration { between(clack_std_time_now(1), self.ns) }
-    pub fn duration_since(&self, o: Instant) -> Duration { between(self.ns, o.ns) }
-    pub fn saturating_duration_since(&self, o: Instant) -> Duration { between(self.ns, o.ns) }
-    pub fn checked_duration_since(&self, o: Instant) -> Option<Duration> { if self.ns < o.ns { None } else { Some(between(self.ns, o.ns)) } }
-    pub fn checked_add(&self, d: Duration) -> Option<Instant> { match moved(self.ns, d, false) { Some(n) => Some(Instant { ns: n }), None => None } }
-    pub fn checked_sub(&self, d: Duration) -> Option<Instant> { match moved(self.ns, d, true) { Some(n) => Some(Instant { ns: n }), None => None } }
-    pub fn std_cmp(&self, o: &Instant) -> i64 { if self.ns < o.ns { -1 } else if self.ns > o.ns { 1 } else { 0 } }
-    pub fn std_add__Duration(&self, d: &Duration) -> Instant { self.checked_add(*d).expect("overflow when adding duration to instant") }
-    pub fn std_sub__Duration(&self, d: &Duration) -> Instant { self.checked_sub(*d).expect("overflow when subtracting duration from instant") }
-    pub fn std_sub__Instant(&self, o: &Instant) -> Duration { between(self.ns, o.ns) }
+    pub fn elapsed(&self) -> Duration { std__between(clack_std_time_now(1), self.ns) }
+    pub fn duration_since(&self, o: Instant) -> Duration { std__between(self.ns, o.ns) }
+    pub fn saturating_duration_since(&self, o: Instant) -> Duration { std__between(self.ns, o.ns) }
+    pub fn checked_duration_since(&self, o: Instant) -> Option<Duration> { if self.ns < o.ns { None } else { Some(std__between(self.ns, o.ns)) } }
+    pub fn checked_add(&self, d: Duration) -> Option<Instant> { match std__moved(self.ns, d, false) { Some(n) => Some(Instant { ns: n }), None => None } }
+    pub fn checked_sub(&self, d: Duration) -> Option<Instant> { match std__moved(self.ns, d, true) { Some(n) => Some(Instant { ns: n }), None => None } }
 }
+impl AddAssign<Duration> for Instant { fn add_assign(&mut self, o: Duration) { *self = *self + o; } }
+impl Add<Duration> for Instant { type Output = Instant; fn add(self, d: Duration) -> Instant { self.checked_add(d).expect("overflow when adding duration to instant") } }
+impl Sub<Duration> for Instant { type Output = Instant; fn sub(self, d: Duration) -> Instant { self.checked_sub(d).expect("overflow when subtracting duration from instant") } }
+impl Sub<Instant> for Instant { type Output = Duration; fn sub(self, o: Instant) -> Duration { std__between(self.ns, o.ns) } }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SystemTime { ns: i64 }
 
 impl SystemTime {
-    pub fn UNIX_EPOCH() -> SystemTime { SystemTime { ns: 0 } }
+    pub const UNIX_EPOCH: SystemTime = SystemTime { ns: 0 };
     pub fn now() -> SystemTime { SystemTime { ns: clack_std_time_now(0) } }
     pub fn elapsed(&self) -> Result<Duration, SystemTimeError> { SystemTime::now().duration_since(*self) }
     pub fn duration_since(&self, o: SystemTime) -> Result<Duration, SystemTimeError> {
-        if self.ns >= o.ns { Ok(between(self.ns, o.ns)) } else { Err(SystemTimeError { by: between(o.ns, self.ns) }) }
+        if self.ns >= o.ns { Ok(std__between(self.ns, o.ns)) } else { Err(SystemTimeError { by: std__between(o.ns, self.ns) }) }
     }
-    pub fn checked_add(&self, d: Duration) -> Option<SystemTime> { match moved(self.ns, d, false) { Some(n) => Some(SystemTime { ns: n }), None => None } }
-    pub fn checked_sub(&self, d: Duration) -> Option<SystemTime> { match moved(self.ns, d, true) { Some(n) => Some(SystemTime { ns: n }), None => None } }
-    pub fn std_cmp(&self, o: &SystemTime) -> i64 { if self.ns < o.ns { -1 } else if self.ns > o.ns { 1 } else { 0 } }
-    pub fn std_add__Duration(&self, d: &Duration) -> SystemTime { self.checked_add(*d).expect("overflow when adding duration to instant") }
-    pub fn std_sub__Duration(&self, d: &Duration) -> SystemTime { self.checked_sub(*d).expect("overflow when subtracting duration from instant") }
+    pub fn checked_add(&self, d: Duration) -> Option<SystemTime> { match std__moved(self.ns, d, false) { Some(n) => Some(SystemTime { ns: n }), None => None } }
+    pub fn checked_sub(&self, d: Duration) -> Option<SystemTime> { match std__moved(self.ns, d, true) { Some(n) => Some(SystemTime { ns: n }), None => None } }
 }
+impl Add<Duration> for SystemTime { type Output = SystemTime; fn add(self, d: Duration) -> SystemTime { self.checked_add(d).expect("overflow when adding duration to instant") } }
+impl Sub<Duration> for SystemTime { type Output = SystemTime; fn sub(self, d: Duration) -> SystemTime { self.checked_sub(d).expect("overflow when subtracting duration from instant") } }
 
-pub fn UNIX_EPOCH() -> SystemTime { SystemTime { ns: 0 } }
+pub const time__UNIX_EPOCH: SystemTime = SystemTime { ns: 0 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SystemTimeError { by: Duration }
 
 impl SystemTimeError {
     pub fn duration(&self) -> Duration { self.by }
-    pub fn std_show(&self) -> String { "second time provided was later than self".to_string() }
-    pub fn std_debug(&self) -> String { format!("SystemTimeError({:?})", self.by) }
+    pub fn show__(&self) -> String { "second time provided was later than self".to_string() }
+    pub fn debug__(&self) -> String { format!("SystemTimeError({:?})", self.by) }
 }
+impl Error for SystemTimeError {}
+impl Display for SystemTimeError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.show__()) } }
+impl Debug for SystemTimeError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
 
 //@mod std::num
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
@@ -1004,14 +1224,16 @@ pub struct NonZeroUsize { n: usize }
 impl NonZeroUsize {
     pub fn new(n: usize) -> Option<NonZeroUsize> { if n == 0 { None } else { Some(NonZeroUsize { n: n }) } }
     pub fn get(self) -> usize { self.n }
-    pub fn std_show(&self) -> String { self.n.to_string() }
-    pub fn std_debug(&self) -> String { self.n.to_string() }
+    pub fn show__(&self) -> String { self.n.to_string() }
+    pub fn debug__(&self) -> String { self.n.to_string() }
 }
+impl Display for NonZeroUsize { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.show__()) } }
+impl Debug for NonZeroUsize { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
 
 //@mod std::thread
-pub fn sleep(d: Duration) { clack_std_time_sleep(d.secs, d.nanos); }
-pub fn yield_now() { clack_std_thread_yield(); }
-pub fn available_parallelism() -> Result<NonZeroUsize, Error> { Ok(NonZeroUsize { n: clack_std_thread_cpus() as usize }) }
+pub fn thread__sleep(d: Duration) { clack_std_time_sleep(d.secs, d.nanos); }
+pub fn thread__yield_now() { clack_std_thread_yield(); }
+pub fn thread__available_parallelism() -> Result<NonZeroUsize, Error> { Ok(NonZeroUsize { n: clack_std_thread_cpus() as usize }) }
 
 //@mod std::process
 #[derive(Clone, Copy, PartialEq)]
@@ -1024,18 +1246,21 @@ impl ExitStatus {
     pub fn code(&self) -> Option<i32> { if self.raw & 127 == 0 { Some((self.raw >> 8) & 255) } else { None } }
     pub fn signal(&self) -> Option<i32> { let s = self.raw & 127; if s != 0 && s != 127 { Some(s) } else { None } }
     pub fn core_dumped(&self) -> bool { self.raw & 127 != 0 && self.raw & 128 != 0 }
-    pub fn std_show(&self) -> String { clack_std_pure_status(self.raw) }
-    pub fn std_debug(&self) -> String { format!("ExitStatus(unix_wait_status({}))", self.raw) }
+    pub fn show__(&self) -> String { clack_std_pure_status(self.raw) }
+    pub fn debug__(&self) -> String { format!("ExitStatus(unix_wait_status({}))", self.raw) }
 }
+impl Display for ExitStatus { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.show__()) } }
+impl Debug for ExitStatus { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
 
 #[derive(Clone, PartialEq)]
 pub struct Output { pub status: ExitStatus, pub stdout: Vec<u8>, pub stderr: Vec<u8> }
 
 impl Output {
-    pub fn std_debug(&self) -> String {
+    pub fn debug__(&self) -> String {
         format!("Output {{ status: {:?}, stdout: {:?}, stderr: {:?} }}", self.status, clack_std_pure_utf8_lossy(&clack_std_pure_text(&self.stdout)), clack_std_pure_utf8_lossy(&clack_std_pure_text(&self.stderr)))
     }
 }
+impl Debug for Output { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
 
 pub struct Stdio { how: i64, h: i64 }
 
@@ -1043,32 +1268,31 @@ impl Stdio {
     pub fn inherit() -> Stdio { Stdio { how: 1, h: 0 } }
     pub fn null() -> Stdio { Stdio { how: 2, h: 0 } }
     pub fn piped() -> Stdio { Stdio { how: 3, h: 0 } }
-    pub fn from(from: AsHandle) -> Stdio { Stdio { how: 4, h: clack_std_fd_keep(from) } }
-    pub fn std_drop(&mut self) { clack_std_fd_drop(self.h); }
-    pub fn std_copy(&self) -> Stdio { Stdio { how: self.how, h: clack_std_fd_keep(self.h) } }
+    pub fn from<P: Handle>(from: P) -> Stdio { Stdio { how: 4, h: clack_std_fd_keep(from.handle__()) } }
 }
+impl Drop for Stdio { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
 pub struct Command { program: String, name: String, words: Vec<String>, envs: Vec<String>, bare: bool, dir: String, group: i64, io: Vec<Stdio>, set: Vec<i64> }
 
 impl Command {
-    pub fn new(program: AsText) -> Command {
-        Command { program: program.text.clone(), name: program.text.clone(), words: Vec::new(), envs: Vec::new(), bare: false, dir: String::new(), group: -1,
+    pub fn new<P: AsRef<OsStr>>(program: P) -> Command {
+        Command { program: program.text__().to_string(), name: program.text__().to_string(), words: Vec::new(), envs: Vec::new(), bare: false, dir: String::new(), group: -1,
             io: vec![Stdio::inherit(), Stdio::inherit(), Stdio::inherit()], set: vec![0, 0, 0] }
     }
-    pub fn arg(&mut self, a: AsText) -> &mut Command { self.words.push(a.text.clone()); self }
-    pub fn args(&mut self, all: AsTexts) -> &mut Command { for a in all.iter() { self.words.push(a.clone()); } self }
-    pub fn arg0(&mut self, a: AsText) -> &mut Command { self.name = a.text.clone(); self }
-    pub fn env(&mut self, k: AsText, v: AsText) -> &mut Command { self.envs.push(k.text.clone()); self.envs.push("=".to_string() + &v.text); self }
-    pub fn env_remove(&mut self, k: AsText) -> &mut Command { self.envs.push(k.text.clone()); self.envs.push(String::new()); self }
+    pub fn arg<P: AsRef<OsStr>>(&mut self, a: P) -> &mut Command { self.words.push(a.text__().to_string()); self }
+    pub fn args<P>(&mut self, all: P) -> &mut Command { for a in all.iter() { self.words.push(a.clone()); } self }
+    pub fn arg0<P: AsRef<OsStr>>(&mut self, a: P) -> &mut Command { self.name = a.text__().to_string(); self }
+    pub fn env<P: AsRef<OsStr>, Q: AsRef<OsStr>>(&mut self, k: P, v: Q) -> &mut Command { self.envs.push(k.text__().to_string()); self.envs.push("=".to_string() + v.text__()); self }
+    pub fn env_remove<P: AsRef<OsStr>>(&mut self, k: P) -> &mut Command { self.envs.push(k.text__().to_string()); self.envs.push(String::new()); self }
     pub fn env_clear(&mut self) -> &mut Command { self.envs.clear(); self.bare = true; self }
-    pub fn current_dir(&mut self, p: AsPath) -> &mut Command { self.dir = p.text.clone(); self }
+    pub fn current_dir<P: AsRef<Path>>(&mut self, p: P) -> &mut Command { self.dir = p.text__().to_string(); self }
     pub fn process_group(&mut self, group: i32) -> &mut Command { self.group = group as i64; self }
     pub fn stdin(&mut self, s: Stdio) -> &mut Command { self.io[0] = s; self.set[0] = 1; self }
     pub fn stdout(&mut self, s: Stdio) -> &mut Command { self.io[1] = s; self.set[1] = 1; self }
     pub fn stderr(&mut self, s: Stdio) -> &mut Command { self.io[2] = s; self.set[2] = 1; self }
-    pub fn get_program(&self) -> &OsStr { std_os(self.program.clone()) }
-    pub fn get_args(&self) -> Vec<OsStr> { let mut out: Vec<OsStr> = Vec::new(); for a in self.words.iter() { out.push(OsStr { text: a.clone() }); } out }
-    pub fn get_current_dir(&self) -> Option<&Path> { if self.dir.is_empty() { None } else { Some(Path { text: self.dir.clone() }) } }
+    pub fn get_program(&self) -> &OsStr { std__os(self.program.clone()) }
+    pub fn get_args(&self) -> Vec<OsStr> { let mut out: Vec<OsStr> = Vec::new(); for a in self.words.iter() { out.push(std__os(a.clone())); } out }
+    pub fn get_current_dir(&self) -> Option<&Path> { if self.dir.is_empty() { None } else { Some(std__path(self.dir.clone())) } }
     pub fn get_envs(&self) -> Vec<(OsStr, Option<OsStr>)> {
         let mut names: Vec<String> = Vec::new();
         let mut i = 0;
@@ -1079,8 +1303,8 @@ impl Command {
             let mut v = String::new();
             let mut j = 0;
             while j < self.envs.len() { if self.envs[j] == n { v = self.envs[j + 1].clone(); } j += 2; }
-            if v.is_empty() { out.push((OsStr { text: n.clone() }, None)); }
-            else { out.push((OsStr { text: n.clone() }, Some(OsStr { text: v.slice(1) }))); }
+            if v.is_empty() { out.push((std__os(n.clone()), None)); }
+            else { out.push((std__os(n.clone()), Some(std__os(v.slice(1))))); }
         }
         out
     }
@@ -1099,7 +1323,7 @@ impl Command {
     fn start(&self, other: i64) -> Result<Child, Error> {
         let mut out: Vec<i64> = Vec::new();
         let h = clack_std_proc_spawn(&self.program, &self.all_words(), &self.envs, &self.plan(other), &self.dir, &mut out);
-        if h < 0 { return Err(failed(h)); }
+        if h < 0 { return Err(std__failed(h)); }
         Ok(Child {
             stdin: if out[0] != 0 { Some(ChildStdin { h: out[0] }) } else { None },
             stdout: if out[1] != 0 { Some(ChildStdout { h: out[1] }) } else { None },
@@ -1110,8 +1334,8 @@ impl Command {
     pub fn spawn(&mut self) -> Result<Child, Error> { self.start(1) }
     pub fn status(&mut self) -> Result<ExitStatus, Error> { let mut c = self.start(1)?; c.wait() }
     pub fn output(&mut self) -> Result<Output, Error> { let c = self.start(3)?; c.wait_with_output() }
-    pub fn exec(&mut self) -> Error { failed(clack_std_proc_exec(&self.program, &self.all_words(), &self.envs, &self.plan(1), &self.dir)) }
-    pub fn std_debug(&self) -> String {
+    pub fn exec(&mut self) -> Error { std__failed(clack_std_proc_exec(&self.program, &self.all_words(), &self.envs, &self.plan(1), &self.dir)) }
+    pub fn debug__(&self) -> String {
         let mut s = String::new();
         if !self.dir.is_empty() { s.push_str(&format!("cd {:?} && ", self.dir)); }
         let mut i = 0;
@@ -1121,50 +1345,42 @@ impl Command {
         s
     }
 }
+impl Debug for Command { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
 
 pub struct ChildStdin { h: i64 }
 
+impl Handle for ChildStdin { fn handle__(&self) -> i64 { self.h } }
+impl Sink for ChildStdin {}
 impl ChildStdin {
-    pub fn write(&self, b: AsBytes) -> Result<usize, Error> { count_of(clack_std_fd_write(self.h, b)) }
-    pub fn write_all(&self, b: AsBytes) -> Result<(), Error> { done(clack_std_fd_write_all(self.h, b)) }
-    pub fn flush(&self) -> Result<(), Error> { Ok(()) }
     pub fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.h) as i32 }
-    pub fn std_drop(&mut self) { clack_std_fd_drop(self.h); }
-    pub fn std_copy(&self) -> ChildStdin { ChildStdin { h: clack_std_fd_keep(self.h) } }
 }
+impl Drop for ChildStdin { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
 pub struct ChildStdout { h: i64 }
+//@name std::process::ChildStderr ChildStdout
 
+impl Handle for ChildStdout { fn handle__(&self) -> i64 { self.h } }
+impl Source for ChildStdout {}
 impl ChildStdout {
-    pub fn read(&self, out: &mut [u8]) -> Result<usize, Error> { count_of(clack_std_fd_read(self.h, out)) }
-    pub fn read_exact(&self, out: &mut [u8]) -> Result<(), Error> { done(clack_std_fd_read_exact(self.h, out)) }
-    pub fn read_to_end(&self, out: &mut Vec<u8>) -> Result<usize, Error> { count_of(clack_std_fd_read_all(self.h, out, -1)) }
-    pub fn read_to_string(&self, onto: &mut String) -> Result<usize, Error> {
-        let mut b: Vec<u8> = Vec::new();
-        done(clack_std_fd_read_all(self.h, &mut b, -1))?;
-        text_from(b, onto)
-    }
-    pub fn take(self, n: u64) -> Take { Take { h: clack_std_fd_keep(self.h), left: n } }
     pub fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.h) as i32 }
-    pub fn std_drop(&mut self) { clack_std_fd_drop(self.h); }
-    pub fn std_copy(&self) -> ChildStdout { ChildStdout { h: clack_std_fd_keep(self.h) } }
 }
+impl Drop for ChildStdout { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
 pub struct Child { pub stdin: Option<ChildStdin>, pub stdout: Option<ChildStdout>, pub stderr: Option<ChildStdout>, p: i64 }
 
 impl Child {
     pub fn id(&self) -> u32 { clack_std_proc_pid(self.p) as u32 }
-    pub fn kill(&mut self) -> Result<(), Error> { done(clack_std_proc_kill(self.p)) }
+    pub fn kill(&mut self) -> Result<(), Error> { std__done(clack_std_proc_kill(self.p)) }
     pub fn wait(&mut self) -> Result<ExitStatus, Error> {
         self.stdin = None;
         let mut raw = 0;
-        done(clack_std_proc_wait(self.p, true, &mut raw))?;
+        std__done(clack_std_proc_wait(self.p, true, &mut raw))?;
         Ok(ExitStatus { raw: raw as i32 })
     }
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, Error> {
         let mut raw = 0;
         let r = clack_std_proc_wait(self.p, false, &mut raw);
-        if r < 0 { return Err(failed(r)); }
+        if r < 0 { return Err(std__failed(r)); }
         if r == 0 { Ok(None) } else { Ok(Some(ExitStatus { raw: raw as i32 })) }
     }
     pub fn wait_with_output(self) -> Result<Output, Error> {
@@ -1174,17 +1390,16 @@ impl Child {
         let mut b: Vec<u8> = Vec::new();
         let x = match &c.stdout { Some(s) => s.h, None => 0 };
         let y = match &c.stderr { Some(s) => s.h, None => 0 };
-        done(clack_std_proc_both(x, &mut a, y, &mut b))?;
+        std__done(clack_std_proc_both(x, &mut a, y, &mut b))?;
         let mut raw = 0;
-        done(clack_std_proc_wait(c.p, true, &mut raw))?;
+        std__done(clack_std_proc_wait(c.p, true, &mut raw))?;
         Ok(Output { status: ExitStatus { raw: raw as i32 }, stdout: a, stderr: b })
     }
-    pub fn std_drop(&mut self) { clack_std_proc_drop(self.p); }
-    pub fn std_keep(&self) { clack_std_proc_keep(self.p); }
 }
+impl Drop for Child { fn drop(&mut self) { clack_std_proc_drop(self.p); } }
 
-pub fn id() -> u32 { clack_std_proc_id(0) as u32 }
-pub fn abort() -> ! { clack_std_proc_abort(); panic!("abort") }
+pub fn process__id() -> u32 { clack_std_proc_id(0) as u32 }
+pub fn process__abort() -> ! { clack_std_proc_abort(); panic!("abort") }
 
 //@mod std::net
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1196,154 +1411,603 @@ pub struct SocketAddr { host: String, port: u16 }
 impl SocketAddr {
     pub fn port(&self) -> u16 { self.port }
     pub fn ip(&self) -> String { self.host.clone() }
-    pub fn std_show(&self) -> String { if self.host.contains(":") { format!("[{}]:{}", self.host, self.port) } else { format!("{}:{}", self.host, self.port) } }
-    pub fn std_debug(&self) -> String { self.std_show() }
+    pub fn show__(&self) -> String { if self.host.contains(":") { format!("[{}]:{}", self.host, self.port) } else { format!("{}:{}", self.host, self.port) } }
+    pub fn debug__(&self) -> String { self.show__() }
 }
+impl Display for SocketAddr { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.show__()) } }
+impl Debug for SocketAddr { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
 
-fn address(s: &str) -> SocketAddr {
+// Where to connect to: a text, a SocketAddr, or a host and a port.
+trait Address { fn text__(&self) -> String; }
+impl Address for String { fn text__(&self) -> String { self.clone() } }
+impl Address for SocketAddr { fn text__(&self) -> String { self.show__() } }
+impl Address for (String, u16) { fn text__(&self) -> String { format!("{}:{}", self.0, self.1) } }
+
+fn std__address(s: &str) -> SocketAddr {
     let at = s.rfind(":").unwrap_or(0);
     let port = s.slice(at + 1).parse_i64().unwrap_or(0);
     SocketAddr { host: s.slice(0, at), port: port as u16 }
 }
-fn wait_ms(d: Option<Duration>) -> i64 {
+fn std__wait_ms(d: Option<Duration>) -> i64 {
     match d { Some(d) => { let ms = d.secs as i64 * 1000 + ((d.nanos + 999999) / 1000000) as i64; if ms == 0 { 1 } else { ms } } None => 0 }
 }
-fn end_of(how: Shutdown) -> i64 { match how { Shutdown::Read => 0, Shutdown::Write => 1, Shutdown::Both => 2 } }
+fn std__end_of(how: Shutdown) -> i64 { match how { Shutdown::Read => 0, Shutdown::Write => 1, Shutdown::Both => 2 } }
 
 pub struct TcpStream { h: i64 }
 
+impl Handle for TcpStream { fn handle__(&self) -> i64 { self.h } }
+impl Source for TcpStream {}
+impl Sink for TcpStream {}
 impl TcpStream {
-    pub fn connect(at: AsText) -> Result<TcpStream, Error> {
-        let h = clack_std_sock_open(&at.text, -1, 0, 0);
-        if h < 0 { Err(failed(h)) } else { Ok(TcpStream { h: h }) }
+    pub fn connect<P: Address>(at: P) -> Result<TcpStream, Error> {
+        let h = clack_std_sock_open(at.text__(), -1, 0, 0);
+        if h < 0 { Err(std__failed(h)) } else { Ok(TcpStream { h: h }) }
     }
     pub fn connect_timeout(at: &SocketAddr, d: Duration) -> Result<TcpStream, Error> {
-        let h = clack_std_sock_open(&at.std_show(), -1, 0, wait_ms(Some(d)));
-        if h < 0 { Err(failed(h)) } else { Ok(TcpStream { h: h }) }
+        let h = clack_std_sock_open(&at.show__(), -1, 0, std__wait_ms(Some(d)));
+        if h < 0 { Err(std__failed(h)) } else { Ok(TcpStream { h: h }) }
     }
-    pub fn peer_addr(&self) -> Result<SocketAddr, Error> { let mut e = 0; let s = clack_std_sock_name(self.h, true, &mut e); if e < 0 { Err(failed(e)) } else { Ok(address(&s)) } }
-    pub fn local_addr(&self) -> Result<SocketAddr, Error> { let mut e = 0; let s = clack_std_sock_name(self.h, false, &mut e); if e < 0 { Err(failed(e)) } else { Ok(address(&s)) } }
-    pub fn set_nodelay(&self, on: bool) -> Result<(), Error> { done(clack_std_sock_set(self.h, 3, if on { 1 } else { 0 })) }
-    pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
-    pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { done(clack_std_sock_set(self.h, 0, wait_ms(d))) }
-    pub fn set_write_timeout(&self, d: Option<Duration>) -> Result<(), Error> { done(clack_std_sock_set(self.h, 1, wait_ms(d))) }
-    pub fn shutdown(&self, how: Shutdown) -> Result<(), Error> { done(clack_std_sock_set(self.h, 4, end_of(how))) }
-    pub fn try_clone(&self) -> Result<TcpStream, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(failed(h)) } else { Ok(TcpStream { h: h }) } }
-    pub fn read(&self, out: &mut [u8]) -> Result<usize, Error> { count_of(clack_std_fd_read(self.h, out)) }
-    pub fn read_exact(&self, out: &mut [u8]) -> Result<(), Error> { done(clack_std_fd_read_exact(self.h, out)) }
-    pub fn read_to_end(&self, out: &mut Vec<u8>) -> Result<usize, Error> { count_of(clack_std_fd_read_all(self.h, out, -1)) }
-    pub fn read_to_string(&self, onto: &mut String) -> Result<usize, Error> {
-        let mut b: Vec<u8> = Vec::new();
-        done(clack_std_fd_read_all(self.h, &mut b, -1))?;
-        text_from(b, onto)
-    }
-    pub fn take(self, n: u64) -> Take { Take { h: clack_std_fd_keep(self.h), left: n } }
-    pub fn write(&self, b: AsBytes) -> Result<usize, Error> { count_of(clack_std_fd_write(self.h, b)) }
-    pub fn write_all(&self, b: AsBytes) -> Result<(), Error> { done(clack_std_fd_write_all(self.h, b)) }
-    pub fn flush(&self) -> Result<(), Error> { Ok(()) }
+    pub fn peer_addr(&self) -> Result<SocketAddr, Error> { let mut e = 0; let s = clack_std_sock_name(self.h, true, &mut e); if e < 0 { Err(std__failed(e)) } else { Ok(std__address(&s)) } }
+    pub fn local_addr(&self) -> Result<SocketAddr, Error> { let mut e = 0; let s = clack_std_sock_name(self.h, false, &mut e); if e < 0 { Err(std__failed(e)) } else { Ok(std__address(&s)) } }
+    pub fn set_nodelay(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 3, if on { 1 } else { 0 })) }
+    pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
+    pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 0, std__wait_ms(d))) }
+    pub fn set_write_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 1, std__wait_ms(d))) }
+    pub fn shutdown(&self, how: Shutdown) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 4, std__end_of(how))) }
+    pub fn try_clone(&self) -> Result<TcpStream, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(std__failed(h)) } else { Ok(TcpStream { h: h }) } }
     pub fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.h) as i32 }
-    pub fn std_drop(&mut self) { clack_std_fd_drop(self.h); }
-    pub fn std_copy(&self) -> TcpStream { TcpStream { h: clack_std_fd_keep(self.h) } }
 }
+impl Drop for TcpStream { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
 pub struct TcpListener { h: i64 }
 
 impl TcpListener {
-    pub fn bind(at: AsText) -> Result<TcpListener, Error> {
-        let h = clack_std_sock_open(&at.text, -1, 1, 0);
-        if h < 0 { Err(failed(h)) } else { Ok(TcpListener { h: h }) }
+    pub fn bind<P: Address>(at: P) -> Result<TcpListener, Error> {
+        let h = clack_std_sock_open(at.text__(), -1, 1, 0);
+        if h < 0 { Err(std__failed(h)) } else { Ok(TcpListener { h: h }) }
     }
     pub fn accept(&self) -> Result<(TcpStream, SocketAddr), Error> {
         let mut from = String::new();
         let h = clack_std_sock_accept(self.h, &mut from);
-        if h < 0 { Err(failed(h)) } else { Ok((TcpStream { h: h }, address(&from))) }
+        if h < 0 { Err(std__failed(h)) } else { Ok((TcpStream { h: h }, std__address(&from))) }
     }
     pub fn incoming(&self) -> Incoming { Incoming { h: clack_std_fd_keep(self.h) } }
-    pub fn local_addr(&self) -> Result<SocketAddr, Error> { let mut e = 0; let s = clack_std_sock_name(self.h, false, &mut e); if e < 0 { Err(failed(e)) } else { Ok(address(&s)) } }
-    pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
-    pub fn try_clone(&self) -> Result<TcpListener, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(failed(h)) } else { Ok(TcpListener { h: h }) } }
+    pub fn local_addr(&self) -> Result<SocketAddr, Error> { let mut e = 0; let s = clack_std_sock_name(self.h, false, &mut e); if e < 0 { Err(std__failed(e)) } else { Ok(std__address(&s)) } }
+    pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
+    pub fn try_clone(&self) -> Result<TcpListener, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(std__failed(h)) } else { Ok(TcpListener { h: h }) } }
     pub fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.h) as i32 }
-    pub fn std_drop(&mut self) { clack_std_fd_drop(self.h); }
-    pub fn std_copy(&self) -> TcpListener { TcpListener { h: clack_std_fd_keep(self.h) } }
 }
+impl Drop for TcpListener { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
 pub struct Incoming { h: i64 }
 
-impl Incoming {
-    pub fn next(&mut self) -> Option<Result<TcpStream, Error>> {
+impl Iterator for Incoming {
+    type Item = Result<TcpStream, Error>;
+    fn next(&mut self) -> Option<Result<TcpStream, Error>> {
         let mut from = String::new();
         let h = clack_std_sock_accept(self.h, &mut from);
-        if h < 0 { Some(Err(failed(h))) } else { Some(Ok(TcpStream { h: h })) }
+        if h < 0 { Some(Err(std__failed(h))) } else { Some(Ok(TcpStream { h: h })) }
     }
-    pub fn std_drop(&mut self) { clack_std_fd_drop(self.h); }
-    pub fn std_copy(&self) -> Incoming { Incoming { h: clack_std_fd_keep(self.h) } }
 }
+impl Drop for Incoming { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
 //@mod std::os::unix::net
 pub struct UnixStream { h: i64 }
 
+impl Handle for UnixStream { fn handle__(&self) -> i64 { self.h } }
+impl Source for UnixStream {}
+impl Sink for UnixStream {}
 impl UnixStream {
-    pub fn connect(at: AsPath) -> Result<UnixStream, Error> {
-        let h = clack_std_sock_open(&at.text, 0, 2, 0);
-        if h < 0 { Err(failed(h)) } else { Ok(UnixStream { h: h }) }
+    pub fn connect<P: AsRef<Path>>(at: P) -> Result<UnixStream, Error> {
+        let h = clack_std_sock_open(at.text__(), 0, 2, 0);
+        if h < 0 { Err(std__failed(h)) } else { Ok(UnixStream { h: h }) }
     }
     pub fn pair() -> Result<(UnixStream, UnixStream), Error> {
         let mut b = 0;
         let a = clack_std_sock_pair(&mut b);
-        if a < 0 { Err(failed(a)) } else { Ok((UnixStream { h: a }, UnixStream { h: b })) }
+        if a < 0 { Err(std__failed(a)) } else { Ok((UnixStream { h: a }, UnixStream { h: b })) }
     }
-    pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
-    pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { done(clack_std_sock_set(self.h, 0, wait_ms(d))) }
-    pub fn set_write_timeout(&self, d: Option<Duration>) -> Result<(), Error> { done(clack_std_sock_set(self.h, 1, wait_ms(d))) }
-    pub fn shutdown(&self, how: Shutdown) -> Result<(), Error> { done(clack_std_sock_set(self.h, 4, end_of(how))) }
-    pub fn try_clone(&self) -> Result<UnixStream, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(failed(h)) } else { Ok(UnixStream { h: h }) } }
+    pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
+    pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 0, std__wait_ms(d))) }
+    pub fn set_write_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 1, std__wait_ms(d))) }
+    pub fn shutdown(&self, how: Shutdown) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 4, std__end_of(how))) }
+    pub fn try_clone(&self) -> Result<UnixStream, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(std__failed(h)) } else { Ok(UnixStream { h: h }) } }
     pub fn from_raw_fd(fd: i32) -> UnixStream { UnixStream { h: clack_std_fd_wrap(fd as i64) } }
-    pub fn read(&self, out: &mut [u8]) -> Result<usize, Error> { count_of(clack_std_fd_read(self.h, out)) }
-    pub fn read_exact(&self, out: &mut [u8]) -> Result<(), Error> { done(clack_std_fd_read_exact(self.h, out)) }
-    pub fn read_to_end(&self, out: &mut Vec<u8>) -> Result<usize, Error> { count_of(clack_std_fd_read_all(self.h, out, -1)) }
-    pub fn read_to_string(&self, onto: &mut String) -> Result<usize, Error> {
-        let mut b: Vec<u8> = Vec::new();
-        done(clack_std_fd_read_all(self.h, &mut b, -1))?;
-        text_from(b, onto)
-    }
-    pub fn take(self, n: u64) -> Take { Take { h: clack_std_fd_keep(self.h), left: n } }
-    pub fn write(&self, b: AsBytes) -> Result<usize, Error> { count_of(clack_std_fd_write(self.h, b)) }
-    pub fn write_all(&self, b: AsBytes) -> Result<(), Error> { done(clack_std_fd_write_all(self.h, b)) }
-    pub fn flush(&self) -> Result<(), Error> { Ok(()) }
     pub fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.h) as i32 }
     pub fn into_raw_fd(self) -> i32 { clack_std_fd_take(self.h) as i32 }
-    pub fn std_drop(&mut self) { clack_std_fd_drop(self.h); }
-    pub fn std_copy(&self) -> UnixStream { UnixStream { h: clack_std_fd_keep(self.h) } }
 }
+impl Drop for UnixStream { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
 pub struct UnixListener { h: i64 }
 
 impl UnixListener {
-    pub fn bind(at: AsPath) -> Result<UnixListener, Error> {
-        let h = clack_std_sock_open(&at.text, 0, 3, 0);
-        if h < 0 { Err(failed(h)) } else { Ok(UnixListener { h: h }) }
+    pub fn bind<P: AsRef<Path>>(at: P) -> Result<UnixListener, Error> {
+        let h = clack_std_sock_open(at.text__(), 0, 3, 0);
+        if h < 0 { Err(std__failed(h)) } else { Ok(UnixListener { h: h }) }
     }
     pub fn accept(&self) -> Result<(UnixStream, String), Error> {
         let mut from = String::new();
         let h = clack_std_sock_accept(self.h, &mut from);
-        if h < 0 { Err(failed(h)) } else { Ok((UnixStream { h: h }, from)) }
+        if h < 0 { Err(std__failed(h)) } else { Ok((UnixStream { h: h }, from)) }
     }
     pub fn incoming(&self) -> UnixIncoming { UnixIncoming { h: clack_std_fd_keep(self.h) } }
-    pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
-    pub fn try_clone(&self) -> Result<UnixListener, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(failed(h)) } else { Ok(UnixListener { h: h }) } }
+    pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
+    pub fn try_clone(&self) -> Result<UnixListener, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(std__failed(h)) } else { Ok(UnixListener { h: h }) } }
     pub fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.h) as i32 }
-    pub fn std_drop(&mut self) { clack_std_fd_drop(self.h); }
-    pub fn std_copy(&self) -> UnixListener { UnixListener { h: clack_std_fd_keep(self.h) } }
 }
+impl Drop for UnixListener { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
 pub struct UnixIncoming { h: i64 }
 
-impl UnixIncoming {
-    pub fn next(&mut self) -> Option<Result<UnixStream, Error>> {
+impl Iterator for UnixIncoming {
+    type Item = Result<UnixStream, Error>;
+    fn next(&mut self) -> Option<Result<UnixStream, Error>> {
         let mut from = String::new();
         let h = clack_std_sock_accept(self.h, &mut from);
-        if h < 0 { Some(Err(failed(h))) } else { Some(Ok(UnixStream { h: h })) }
+        if h < 0 { Some(Err(std__failed(h))) } else { Some(Ok(UnixStream { h: h })) }
     }
-    pub fn std_drop(&mut self) { clack_std_fd_drop(self.h); }
-    pub fn std_copy(&self) -> UnixIncoming { UnixIncoming { h: clack_std_fd_keep(self.h) } }
 }
+impl Drop for UnixIncoming { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
+
+//@mod std::sync
+// `v` is a list of one that all holders share; `n` counts them. Only the last one releases what is in it.
+#[pointer]
+pub struct Arc<T> { v: Vec<T>, n: i64 }
+//@name std::rc::Rc Arc
+
+impl<T> Arc<T> {
+    pub fn new(x: T) -> Arc<T> { Arc { v: vec![x], n: clack_std_count_new() } }
+    pub fn from(x: T) -> Arc<T> { Arc::new(x) }
+    pub fn strong_count(a: &Arc<T>) -> usize { clack_std_count_is(a.n, 0) as usize }
+    pub fn weak_count(a: &Arc<T>) -> usize { clack_std_count_is(a.n, 1) as usize }
+    pub fn ptr_eq(a: &Arc<T>, b: &Arc<T>) -> bool { a.n == b.n }
+    pub fn downgrade(a: &Arc<T>) -> Weak<T> { clack_std_count_add(a.n, 1); Weak { v: a.v.alias__(), n: a.n } }
+    pub fn get_mut(a: &mut Arc<T>) -> Option<&mut T> { if clack_std_count_is(a.n, 0) == 1 && clack_std_count_is(a.n, 1) == 0 { Some(&mut a.v[0]) } else { None } }
+    pub fn try_unwrap(a: Arc<T>) -> Result<T, Arc<T>> { if clack_std_count_is(a.n, 0) != 1 { return Err(a); } let mut b = a; Ok(b.v.remove(0)) }
+    pub fn into_inner(a: Arc<T>) -> Option<T> { if clack_std_count_is(a.n, 0) != 1 { return None; } let mut b = a; Some(b.v.remove(0)) }
+}
+impl<T: Clone> Arc<T> {
+    pub fn make_mut(a: &mut Arc<T>) -> &mut T {
+        if clack_std_count_is(a.n, 0) != 1 || clack_std_count_is(a.n, 1) != 0 { let own = Arc::new(a.v[0].clone()); *a = own; }
+        &mut a.v[0]
+    }
+}
+impl<T> Clone for Arc<T> { fn clone(&self) -> Arc<T> { clack_std_count_add(self.n, 0); Arc { v: self.v.alias__(), n: self.n } } }
+impl<T> Drop for Arc<T> { fn drop(&mut self) { if !clack_std_count_drop(self.n, 0) { self.v.forget__(); } } }
+impl<T: PartialEq> PartialEq for Arc<T> { fn eq(&self, other: &Arc<T>) -> bool { self.v[0] == other.v[0] } }
+impl<T: Display> Display for Arc<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
+impl<T: Debug> Debug for Arc<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("{:?}", self.v[0])) } }
+impl<T: Default> Default for Arc<T> { fn default() -> Arc<T> { Arc::new(Default::default()) } }
+
+pub struct Weak<T> { v: Vec<T>, n: i64 }
+//@name std::rc::Weak Weak
+
+impl<T> Weak<T> {
+    pub fn new() -> Weak<T> { Weak { v: Vec::new(), n: 0 } }
+    pub fn upgrade(&self) -> Option<Arc<T>> { if self.n != 0 && clack_std_count_up(self.n) { Some(Arc { v: self.v.alias__(), n: self.n }) } else { None } }
+    pub fn strong_count(&self) -> usize { if self.n == 0 { 0 } else { clack_std_count_is(self.n, 0) as usize } }
+}
+impl<T> Clone for Weak<T> { fn clone(&self) -> Weak<T> { if self.n != 0 { clack_std_count_add(self.n, 1); } Weak { v: self.v.alias__(), n: self.n } } }
+impl<T> Drop for Weak<T> { fn drop(&mut self) { if self.n != 0 { clack_std_count_drop(self.n, 1); } self.v.forget__(); } }
+
+// There is no poisoning: a panic ends the program, so no lock is left behind by one. `lock()` gives a Result all the same.
+#[derive(Clone)]
+pub struct PoisonError<G> { inner: Vec<G> }
+//@name std::sync::LockResult PoisonError
+
+impl<G> PoisonError<G> { pub fn into_inner(self) -> G { let mut me = self; me.inner.remove(0) } }
+impl<G> Display for PoisonError<G> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("poisoned lock: another task failed inside") } }
+impl<G> Debug for PoisonError<G> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("PoisonError { .. }") } }
+
+pub enum TryLockError<G> { Poisoned(PoisonError<G>), WouldBlock }
+impl<G> Display for TryLockError<G> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("try_lock failed because the operation would block") } }
+impl<G> Debug for TryLockError<G> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("WouldBlock") } }
+
+pub struct Mutex<T> { v: Vec<T>, m: i64 }
+
+impl<T> Mutex<T> {
+    pub fn new(x: T) -> Mutex<T> { Mutex { v: vec![x], m: clack_std_lock_new(false) } }
+    pub fn lock(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_lock_take(self.m, 1, true); Ok(MutexGuard { v: self.v.alias__(), m: self.m }) }
+    pub fn try_lock(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_take(self.m, 1, false) { Ok(MutexGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn get_mut(&mut self) -> Result<&mut T, PoisonError<i64>> { Ok(&mut self.v[0]) }
+    pub fn into_inner(self) -> Result<T, PoisonError<T>> { let mut me = self; Ok(me.v.remove(0)) }
+    pub fn is_poisoned(&self) -> bool { false }
+}
+impl<T> Drop for Mutex<T> { fn drop(&mut self) { clack_std_lock_drop(self.m); } }
+impl<T: Default> Default for Mutex<T> { fn default() -> Mutex<T> { Mutex::new(Default::default()) } }
+impl<T: Debug> Debug for Mutex<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("Mutex {{ data: {:?}, poisoned: false, .. }}", self.v[0])) } }
+
+#[pointer]
+pub struct MutexGuard<T> { v: Vec<T>, m: i64 }
+//@name std::sync::RwLockReadGuard MutexGuard
+//@name std::sync::RwLockWriteGuard MutexGuard
+impl<T> Drop for MutexGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_lock_give(self.m); } }
+impl<T: Display> Display for MutexGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
+impl<T: Debug> Debug for MutexGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("{:?}", self.v[0])) } }
+
+pub struct RwLock<T> { v: Vec<T>, m: i64 }
+
+impl<T> RwLock<T> {
+    pub fn new(x: T) -> RwLock<T> { RwLock { v: vec![x], m: clack_std_lock_new(true) } }
+    pub fn read(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_lock_take(self.m, 0, true); Ok(MutexGuard { v: self.v.alias__(), m: self.m }) }
+    pub fn write(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_lock_take(self.m, 1, true); Ok(MutexGuard { v: self.v.alias__(), m: self.m }) }
+    pub fn try_read(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_take(self.m, 0, false) { Ok(MutexGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn try_write(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_take(self.m, 1, false) { Ok(MutexGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn into_inner(self) -> Result<T, PoisonError<T>> { let mut me = self; Ok(me.v.remove(0)) }
+}
+impl<T> Drop for RwLock<T> { fn drop(&mut self) { clack_std_lock_drop(self.m); } }
+impl<T: Default> Default for RwLock<T> { fn default() -> RwLock<T> { RwLock::new(Default::default()) } }
+
+pub struct WaitTimeoutResult { out: bool }
+impl WaitTimeoutResult { pub fn timed_out(&self) -> bool { self.out } }
+
+pub struct Condvar { c: i64 }
+
+impl Condvar {
+    pub fn new() -> Condvar { Condvar { c: clack_std_cond_new() } }
+    pub fn notify_one(&self) { clack_std_cond_wake(self.c, false); }
+    pub fn notify_all(&self) { clack_std_cond_wake(self.c, true); }
+    pub fn wait<T>(&self, g: MutexGuard<T>) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_cond_wait(self.c, g.m, -1); Ok(g) }
+    pub fn wait_timeout<T>(&self, g: MutexGuard<T>, d: Duration) -> Result<(MutexGuard<T>, WaitTimeoutResult), PoisonError<MutexGuard<T>>> {
+        let ns = match std__in_ns(d) { Some(n) => n, None => 9223372036854775807 };
+        let woken = clack_std_cond_wait(self.c, g.m, ns);
+        Ok((g, WaitTimeoutResult { out: !woken }))
+    }
+}
+impl Drop for Condvar { fn drop(&mut self) { clack_std_cond_drop(self.c); } }
+impl Default for Condvar { fn default() -> Condvar { Condvar::new() } }
+
+// A channel is a queue in a Mutex with a Condvar for each side.
+struct Queue<T> { items: Vec<Option<T>>, head: usize, senders: usize, open: bool, room: i64, taken: usize }
+struct Channel<T> { q: Mutex<Queue<T>>, filled: Condvar, emptied: Condvar }
+
+//@mod std::sync::mpsc
+pub struct Sender<T> { c: Arc<Channel<T>> }
+//@name std::sync::mpsc::SyncSender Sender
+pub struct Receiver<T> { c: Arc<Channel<T>> }
+
+pub struct SendError<T> { value: T }
+impl<T> Display for SendError<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("sending on a closed channel") } }
+impl<T> Debug for SendError<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("SendError { .. }") } }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RecvError;
+impl Display for RecvError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("receiving on a closed channel") } }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TryRecvError { Empty, Disconnected }
+impl Display for TryRecvError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(match self { TryRecvError::Empty => "receiving on an empty channel", TryRecvError::Disconnected => "receiving on a closed channel" }) } }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecvTimeoutError { Timeout, Disconnected }
+impl Display for RecvTimeoutError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(match self { RecvTimeoutError::Timeout => "timed out waiting on channel", RecvTimeoutError::Disconnected => "channel is empty and sending half is closed" }) } }
+pub enum TrySendError<T> { Full(T), Disconnected(T) }
+impl<T> Display for TrySendError<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(match self { TrySendError::Full(_) => "sending on a full channel", TrySendError::Disconnected(_) => "sending on a closed channel" }) } }
+impl<T> Debug for TrySendError<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(match self { TrySendError::Full(_) => "Full(..)", TrySendError::Disconnected(_) => "Disconnected(..)" }) } }
+
+fn std__channel<T>(room: i64) -> (Sender<T>, Receiver<T>) {
+    let c: Arc<Channel<T>> = Arc::new(Channel { q: Mutex::new(Queue { items: Vec::new(), head: 0, senders: 1, open: true, room: room, taken: 0 }), filled: Condvar::new(), emptied: Condvar::new() });
+    (Sender { c: c.clone() }, Receiver { c: c })
+}
+pub fn mpsc__channel<T>() -> (Sender<T>, Receiver<T>) { std__channel(-1) }
+pub fn mpsc__sync_channel<T>(room: usize) -> (Sender<T>, Receiver<T>) { std__channel(room as i64) }
+
+impl<T> Queue<T> {
+    fn len(&self) -> usize { self.items.len() - self.head }
+    fn take(&mut self) -> T {
+        let x = std::mem::replace(&mut self.items[self.head], None);
+        self.head += 1;
+        self.taken += 1;
+        if self.head == self.items.len() { self.items.clear(); self.head = 0; }
+        else if self.head > 1024 && self.head * 2 > self.items.len() {
+            let mut left: Vec<Option<T>> = Vec::new();
+            for i in self.head..self.items.len() { left.push(std::mem::replace(&mut self.items[i], None)); }
+            self.items = left;
+            self.head = 0;
+        }
+        x.unwrap()
+    }
+    fn full(&self) -> bool { self.room >= 0 && self.len() as i64 >= if self.room == 0 { 1 } else { self.room } }
+}
+impl<T> Sender<T> {
+    pub fn send(&self, x: T) -> Result<(), SendError<T>> {
+        let mut q = self.c.q.lock().unwrap();
+        while q.open && q.full() { q = self.c.emptied.wait(q).unwrap(); }
+        if !q.open { return Err(SendError { value: x }); }
+        let mine = q.taken + q.len();
+        q.items.push(Some(x));
+        self.c.filled.notify_one();
+        if q.room == 0 { while q.open && q.taken <= mine { q = self.c.emptied.wait(q).unwrap(); } }  // it is handed over
+        Ok(())
+    }
+    pub fn try_send(&self, x: T) -> Result<(), TrySendError<T>> {
+        let mut q = self.c.q.lock().unwrap();
+        if !q.open { return Err(TrySendError::Disconnected(x)); }
+        if q.full() { return Err(TrySendError::Full(x)); }
+        q.items.push(Some(x));
+        self.c.filled.notify_one();
+        Ok(())
+    }
+}
+impl<T> Clone for Sender<T> { fn clone(&self) -> Sender<T> { let mut q = self.c.q.lock().unwrap(); q.senders += 1; Sender { c: self.c.clone() } } }
+impl<T> Drop for Sender<T> { fn drop(&mut self) { let mut q = self.c.q.lock().unwrap(); q.senders -= 1; if q.senders == 0 { self.c.filled.notify_all(); } } }
+impl<T> Receiver<T> {
+    pub fn recv(&self) -> Result<T, RecvError> {
+        let mut q = self.c.q.lock().unwrap();
+        loop {
+            if q.len() > 0 { let x = q.take(); self.c.emptied.notify_all(); return Ok(x); }
+            if q.senders == 0 { return Err(RecvError); }
+            q = self.c.filled.wait(q).unwrap();
+        }
+    }
+    pub fn try_recv(&self) -> Result<T, TryRecvError> {
+        let mut q = self.c.q.lock().unwrap();
+        if q.len() > 0 { let x = q.take(); self.c.emptied.notify_all(); return Ok(x); }
+        if q.senders == 0 { Err(TryRecvError::Disconnected) } else { Err(TryRecvError::Empty) }
+    }
+    pub fn recv_timeout(&self, d: Duration) -> Result<T, RecvTimeoutError> {
+        let end = std__moved(clack_std_time_now(1), d, false);
+        let mut q = self.c.q.lock().unwrap();
+        loop {
+            if q.len() > 0 { let x = q.take(); self.c.emptied.notify_all(); return Ok(x); }
+            if q.senders == 0 { return Err(RecvTimeoutError::Disconnected); }
+            let left = match end { Some(at) => std__between(at, clack_std_time_now(1)), None => Duration::from_secs(86400) };
+            if left.is_zero() { return Err(RecvTimeoutError::Timeout); }
+            let (g, _) = self.c.filled.wait_timeout(q, left).unwrap();
+            q = g;
+        }
+    }
+    pub fn iter(&self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: true } }
+    pub fn try_iter(&self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: false } }
+    pub fn into_iter(self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: true } }
+}
+impl<T> Drop for Receiver<T> { fn drop(&mut self) { let mut q = self.c.q.lock().unwrap(); q.open = false; q.items.clear(); q.head = 0; self.c.emptied.notify_all(); } }
+pub struct Incomes<T> { c: Arc<Channel<T>>, wait: bool }
+impl<T> Iterator for Incomes<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        let mut q = self.c.q.lock().unwrap();
+        loop {
+            if q.len() > 0 { let x = q.take(); self.c.emptied.notify_all(); return Some(x); }
+            if q.senders == 0 || !self.wait { return None; }
+            q = self.c.filled.wait(q).unwrap();
+        }
+    }
+}
+
+//@mod std::sync
+// Set once; whoever comes second waits for the first.
+pub struct OnceLock<T> { v: Mutex<Vec<T>>, set: AtomicBool }
+//@name std::cell::OnceCell OnceLock
+
+impl<T> OnceLock<T> {
+    pub fn new() -> OnceLock<T> { OnceLock { v: Mutex::new(Vec::new()), set: AtomicBool::new(false) } }
+    pub fn get(&self) -> Option<&T> { if self.set.load(AtomicOrdering::Acquire) { Some(&self.v.v[0][0]) } else { None } }
+    pub fn set(&self, x: T) -> Result<(), T> {
+        let mut g = self.v.lock().unwrap();
+        if g.len() > 0 { return Err(x); }
+        g.push(x);
+        self.set.store(true, AtomicOrdering::Release);
+        Ok(())
+    }
+    pub fn get_or_init<F: Fn() -> T>(&self, f: F) -> &T {
+        if !self.set.load(AtomicOrdering::Acquire) {
+            let mut g = self.v.lock().unwrap();
+            if g.len() == 0 { g.push(f()); self.set.store(true, AtomicOrdering::Release); }
+        }
+        &self.v.v[0][0]
+    }
+}
+
+//@mod std::sync::atomic
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomicOrdering { Relaxed, Release, Acquire, AcqRel, SeqCst }
+//@name std::sync::atomic::Ordering AtomicOrdering
+pub fn atomic__fence(o: AtomicOrdering) { clack_std_atom_fence(); }
+
+pub struct AtomicBool { a: i64 }
+impl AtomicBool {
+    pub fn new(x: bool) -> AtomicBool { AtomicBool { a: clack_std_atom_new((if x { 1 } else { 0 })) } }
+    pub fn load(&self, o: AtomicOrdering) -> bool { clack_std_atom_do(self.a, 0, 0, 0) != 0 }
+    pub fn store(&self, x: bool, o: AtomicOrdering) { clack_std_atom_do(self.a, 1, (if x { 1 } else { 0 }), 0); }
+    pub fn swap(&self, x: bool, o: AtomicOrdering) -> bool { clack_std_atom_do(self.a, 2, (if x { 1 } else { 0 }), 0) != 0 }
+    pub fn compare_exchange(&self, x: bool, y: bool, o: AtomicOrdering, p: AtomicOrdering) -> Result<bool, bool> { let mut ok = false; let was = clack_std_atom_swap_if(self.a, (if x { 1 } else { 0 }), (if y { 1 } else { 0 }), &mut ok) != 0; if ok { Ok(was) } else { Err(was) } }
+    pub fn compare_exchange_weak(&self, x: bool, y: bool, o: AtomicOrdering, p: AtomicOrdering) -> Result<bool, bool> { self.compare_exchange(x, y, o, p) }
+    pub fn into_inner(self) -> bool { self.load(AtomicOrdering::SeqCst) }
+    pub fn fetch_and(&self, x: bool, o: AtomicOrdering) -> bool { clack_std_atom_do(self.a, 5, (if x { 1 } else { 0 }), 8) != 0 }
+    pub fn fetch_or(&self, x: bool, o: AtomicOrdering) -> bool { clack_std_atom_do(self.a, 6, (if x { 1 } else { 0 }), 8) != 0 }
+    pub fn fetch_xor(&self, x: bool, o: AtomicOrdering) -> bool { clack_std_atom_do(self.a, 7, (if x { 1 } else { 0 }), 8) != 0 }
+}
+impl Drop for AtomicBool { fn drop(&mut self) { clack_std_atom_drop(self.a); } }
+impl Default for AtomicBool { fn default() -> AtomicBool { AtomicBool::new(false) } }
+impl Debug for AtomicBool { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.load(AtomicOrdering::SeqCst).to_string()) } }
+
+pub struct AtomicI64 { a: i64 }
+impl AtomicI64 {
+    pub fn new(x: i64) -> AtomicI64 { AtomicI64 { a: clack_std_atom_new((x as i64)) } }
+    pub fn load(&self, o: AtomicOrdering) -> i64 { clack_std_atom_do(self.a, 0, 0, 0) as i64 }
+    pub fn store(&self, x: i64, o: AtomicOrdering) { clack_std_atom_do(self.a, 1, (x as i64), 0); }
+    pub fn swap(&self, x: i64, o: AtomicOrdering) -> i64 { clack_std_atom_do(self.a, 2, (x as i64), 0) as i64 }
+    pub fn compare_exchange(&self, x: i64, y: i64, o: AtomicOrdering, p: AtomicOrdering) -> Result<i64, i64> { let mut ok = false; let was = clack_std_atom_swap_if(self.a, (x as i64), (y as i64), &mut ok) as i64; if ok { Ok(was) } else { Err(was) } }
+    pub fn compare_exchange_weak(&self, x: i64, y: i64, o: AtomicOrdering, p: AtomicOrdering) -> Result<i64, i64> { self.compare_exchange(x, y, o, p) }
+    pub fn into_inner(self) -> i64 { self.load(AtomicOrdering::SeqCst) }
+    pub fn fetch_and(&self, x: i64, o: AtomicOrdering) -> i64 { clack_std_atom_do(self.a, 5, (x as i64), 64) as i64 }
+    pub fn fetch_or(&self, x: i64, o: AtomicOrdering) -> i64 { clack_std_atom_do(self.a, 6, (x as i64), 64) as i64 }
+    pub fn fetch_xor(&self, x: i64, o: AtomicOrdering) -> i64 { clack_std_atom_do(self.a, 7, (x as i64), 64) as i64 }
+    pub fn fetch_add(&self, x: i64, o: AtomicOrdering) -> i64 { clack_std_atom_do(self.a, 3, (x as i64), 64) as i64 }
+    pub fn fetch_sub(&self, x: i64, o: AtomicOrdering) -> i64 { clack_std_atom_do(self.a, 4, (x as i64), 64) as i64 }
+    pub fn fetch_max(&self, x: i64, o: AtomicOrdering) -> i64 { clack_std_atom_do(self.a, 8, (x as i64), 64) as i64 }
+    pub fn fetch_min(&self, x: i64, o: AtomicOrdering) -> i64 { clack_std_atom_do(self.a, 9, (x as i64), 64) as i64 }
+    pub fn fetch_update<F: Fn(i64) -> Option<i64>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<i64, i64> {
+        loop { let was = self.load(p); match f(was) { Some(n) => { if self.compare_exchange(was, n, o, p).is_ok() { return Ok(was); } } None => { return Err(was); } } }
+    }
+}
+impl Drop for AtomicI64 { fn drop(&mut self) { clack_std_atom_drop(self.a); } }
+impl Default for AtomicI64 { fn default() -> AtomicI64 { AtomicI64::new(0) } }
+impl Debug for AtomicI64 { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.load(AtomicOrdering::SeqCst).to_string()) } }
+
+pub struct AtomicU64 { a: i64 }
+impl AtomicU64 {
+    pub fn new(x: u64) -> AtomicU64 { AtomicU64 { a: clack_std_atom_new((x as i64)) } }
+    pub fn load(&self, o: AtomicOrdering) -> u64 { clack_std_atom_do(self.a, 0, 0, 0) as u64 }
+    pub fn store(&self, x: u64, o: AtomicOrdering) { clack_std_atom_do(self.a, 1, (x as i64), 0); }
+    pub fn swap(&self, x: u64, o: AtomicOrdering) -> u64 { clack_std_atom_do(self.a, 2, (x as i64), 0) as u64 }
+    pub fn compare_exchange(&self, x: u64, y: u64, o: AtomicOrdering, p: AtomicOrdering) -> Result<u64, u64> { let mut ok = false; let was = clack_std_atom_swap_if(self.a, (x as i64), (y as i64), &mut ok) as u64; if ok { Ok(was) } else { Err(was) } }
+    pub fn compare_exchange_weak(&self, x: u64, y: u64, o: AtomicOrdering, p: AtomicOrdering) -> Result<u64, u64> { self.compare_exchange(x, y, o, p) }
+    pub fn into_inner(self) -> u64 { self.load(AtomicOrdering::SeqCst) }
+    pub fn fetch_and(&self, x: u64, o: AtomicOrdering) -> u64 { clack_std_atom_do(self.a, 5, (x as i64), 64) as u64 }
+    pub fn fetch_or(&self, x: u64, o: AtomicOrdering) -> u64 { clack_std_atom_do(self.a, 6, (x as i64), 64) as u64 }
+    pub fn fetch_xor(&self, x: u64, o: AtomicOrdering) -> u64 { clack_std_atom_do(self.a, 7, (x as i64), 64) as u64 }
+    pub fn fetch_add(&self, x: u64, o: AtomicOrdering) -> u64 { clack_std_atom_do(self.a, 3, (x as i64), 64) as u64 }
+    pub fn fetch_sub(&self, x: u64, o: AtomicOrdering) -> u64 { clack_std_atom_do(self.a, 4, (x as i64), 64) as u64 }
+    pub fn fetch_max(&self, x: u64, o: AtomicOrdering) -> u64 { clack_std_atom_do(self.a, 10, (x as i64), 64) as u64 }
+    pub fn fetch_min(&self, x: u64, o: AtomicOrdering) -> u64 { clack_std_atom_do(self.a, 11, (x as i64), 64) as u64 }
+    pub fn fetch_update<F: Fn(u64) -> Option<u64>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<u64, u64> {
+        loop { let was = self.load(p); match f(was) { Some(n) => { if self.compare_exchange(was, n, o, p).is_ok() { return Ok(was); } } None => { return Err(was); } } }
+    }
+}
+impl Drop for AtomicU64 { fn drop(&mut self) { clack_std_atom_drop(self.a); } }
+impl Default for AtomicU64 { fn default() -> AtomicU64 { AtomicU64::new(0) } }
+impl Debug for AtomicU64 { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.load(AtomicOrdering::SeqCst).to_string()) } }
+
+pub struct AtomicUsize { a: i64 }
+impl AtomicUsize {
+    pub fn new(x: usize) -> AtomicUsize { AtomicUsize { a: clack_std_atom_new((x as i64)) } }
+    pub fn load(&self, o: AtomicOrdering) -> usize { clack_std_atom_do(self.a, 0, 0, 0) as usize }
+    pub fn store(&self, x: usize, o: AtomicOrdering) { clack_std_atom_do(self.a, 1, (x as i64), 0); }
+    pub fn swap(&self, x: usize, o: AtomicOrdering) -> usize { clack_std_atom_do(self.a, 2, (x as i64), 0) as usize }
+    pub fn compare_exchange(&self, x: usize, y: usize, o: AtomicOrdering, p: AtomicOrdering) -> Result<usize, usize> { let mut ok = false; let was = clack_std_atom_swap_if(self.a, (x as i64), (y as i64), &mut ok) as usize; if ok { Ok(was) } else { Err(was) } }
+    pub fn compare_exchange_weak(&self, x: usize, y: usize, o: AtomicOrdering, p: AtomicOrdering) -> Result<usize, usize> { self.compare_exchange(x, y, o, p) }
+    pub fn into_inner(self) -> usize { self.load(AtomicOrdering::SeqCst) }
+    pub fn fetch_and(&self, x: usize, o: AtomicOrdering) -> usize { clack_std_atom_do(self.a, 5, (x as i64), 64) as usize }
+    pub fn fetch_or(&self, x: usize, o: AtomicOrdering) -> usize { clack_std_atom_do(self.a, 6, (x as i64), 64) as usize }
+    pub fn fetch_xor(&self, x: usize, o: AtomicOrdering) -> usize { clack_std_atom_do(self.a, 7, (x as i64), 64) as usize }
+    pub fn fetch_add(&self, x: usize, o: AtomicOrdering) -> usize { clack_std_atom_do(self.a, 3, (x as i64), 64) as usize }
+    pub fn fetch_sub(&self, x: usize, o: AtomicOrdering) -> usize { clack_std_atom_do(self.a, 4, (x as i64), 64) as usize }
+    pub fn fetch_max(&self, x: usize, o: AtomicOrdering) -> usize { clack_std_atom_do(self.a, 10, (x as i64), 64) as usize }
+    pub fn fetch_min(&self, x: usize, o: AtomicOrdering) -> usize { clack_std_atom_do(self.a, 11, (x as i64), 64) as usize }
+    pub fn fetch_update<F: Fn(usize) -> Option<usize>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<usize, usize> {
+        loop { let was = self.load(p); match f(was) { Some(n) => { if self.compare_exchange(was, n, o, p).is_ok() { return Ok(was); } } None => { return Err(was); } } }
+    }
+}
+impl Drop for AtomicUsize { fn drop(&mut self) { clack_std_atom_drop(self.a); } }
+impl Default for AtomicUsize { fn default() -> AtomicUsize { AtomicUsize::new(0) } }
+impl Debug for AtomicUsize { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.load(AtomicOrdering::SeqCst).to_string()) } }
+
+pub struct AtomicIsize { a: i64 }
+impl AtomicIsize {
+    pub fn new(x: isize) -> AtomicIsize { AtomicIsize { a: clack_std_atom_new((x as i64)) } }
+    pub fn load(&self, o: AtomicOrdering) -> isize { clack_std_atom_do(self.a, 0, 0, 0) as isize }
+    pub fn store(&self, x: isize, o: AtomicOrdering) { clack_std_atom_do(self.a, 1, (x as i64), 0); }
+    pub fn swap(&self, x: isize, o: AtomicOrdering) -> isize { clack_std_atom_do(self.a, 2, (x as i64), 0) as isize }
+    pub fn compare_exchange(&self, x: isize, y: isize, o: AtomicOrdering, p: AtomicOrdering) -> Result<isize, isize> { let mut ok = false; let was = clack_std_atom_swap_if(self.a, (x as i64), (y as i64), &mut ok) as isize; if ok { Ok(was) } else { Err(was) } }
+    pub fn compare_exchange_weak(&self, x: isize, y: isize, o: AtomicOrdering, p: AtomicOrdering) -> Result<isize, isize> { self.compare_exchange(x, y, o, p) }
+    pub fn into_inner(self) -> isize { self.load(AtomicOrdering::SeqCst) }
+    pub fn fetch_and(&self, x: isize, o: AtomicOrdering) -> isize { clack_std_atom_do(self.a, 5, (x as i64), 64) as isize }
+    pub fn fetch_or(&self, x: isize, o: AtomicOrdering) -> isize { clack_std_atom_do(self.a, 6, (x as i64), 64) as isize }
+    pub fn fetch_xor(&self, x: isize, o: AtomicOrdering) -> isize { clack_std_atom_do(self.a, 7, (x as i64), 64) as isize }
+    pub fn fetch_add(&self, x: isize, o: AtomicOrdering) -> isize { clack_std_atom_do(self.a, 3, (x as i64), 64) as isize }
+    pub fn fetch_sub(&self, x: isize, o: AtomicOrdering) -> isize { clack_std_atom_do(self.a, 4, (x as i64), 64) as isize }
+    pub fn fetch_max(&self, x: isize, o: AtomicOrdering) -> isize { clack_std_atom_do(self.a, 8, (x as i64), 64) as isize }
+    pub fn fetch_min(&self, x: isize, o: AtomicOrdering) -> isize { clack_std_atom_do(self.a, 9, (x as i64), 64) as isize }
+    pub fn fetch_update<F: Fn(isize) -> Option<isize>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<isize, isize> {
+        loop { let was = self.load(p); match f(was) { Some(n) => { if self.compare_exchange(was, n, o, p).is_ok() { return Ok(was); } } None => { return Err(was); } } }
+    }
+}
+impl Drop for AtomicIsize { fn drop(&mut self) { clack_std_atom_drop(self.a); } }
+impl Default for AtomicIsize { fn default() -> AtomicIsize { AtomicIsize::new(0) } }
+impl Debug for AtomicIsize { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.load(AtomicOrdering::SeqCst).to_string()) } }
+
+pub struct AtomicI32 { a: i64 }
+impl AtomicI32 {
+    pub fn new(x: i32) -> AtomicI32 { AtomicI32 { a: clack_std_atom_new((x as i64)) } }
+    pub fn load(&self, o: AtomicOrdering) -> i32 { clack_std_atom_do(self.a, 0, 0, 0) as i32 }
+    pub fn store(&self, x: i32, o: AtomicOrdering) { clack_std_atom_do(self.a, 1, (x as i64), 0); }
+    pub fn swap(&self, x: i32, o: AtomicOrdering) -> i32 { clack_std_atom_do(self.a, 2, (x as i64), 0) as i32 }
+    pub fn compare_exchange(&self, x: i32, y: i32, o: AtomicOrdering, p: AtomicOrdering) -> Result<i32, i32> { let mut ok = false; let was = clack_std_atom_swap_if(self.a, (x as i64), (y as i64), &mut ok) as i32; if ok { Ok(was) } else { Err(was) } }
+    pub fn compare_exchange_weak(&self, x: i32, y: i32, o: AtomicOrdering, p: AtomicOrdering) -> Result<i32, i32> { self.compare_exchange(x, y, o, p) }
+    pub fn into_inner(self) -> i32 { self.load(AtomicOrdering::SeqCst) }
+    pub fn fetch_and(&self, x: i32, o: AtomicOrdering) -> i32 { clack_std_atom_do(self.a, 5, (x as i64), -32) as i32 }
+    pub fn fetch_or(&self, x: i32, o: AtomicOrdering) -> i32 { clack_std_atom_do(self.a, 6, (x as i64), -32) as i32 }
+    pub fn fetch_xor(&self, x: i32, o: AtomicOrdering) -> i32 { clack_std_atom_do(self.a, 7, (x as i64), -32) as i32 }
+    pub fn fetch_add(&self, x: i32, o: AtomicOrdering) -> i32 { clack_std_atom_do(self.a, 3, (x as i64), -32) as i32 }
+    pub fn fetch_sub(&self, x: i32, o: AtomicOrdering) -> i32 { clack_std_atom_do(self.a, 4, (x as i64), -32) as i32 }
+    pub fn fetch_max(&self, x: i32, o: AtomicOrdering) -> i32 { clack_std_atom_do(self.a, 8, (x as i64), -32) as i32 }
+    pub fn fetch_min(&self, x: i32, o: AtomicOrdering) -> i32 { clack_std_atom_do(self.a, 9, (x as i64), -32) as i32 }
+    pub fn fetch_update<F: Fn(i32) -> Option<i32>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<i32, i32> {
+        loop { let was = self.load(p); match f(was) { Some(n) => { if self.compare_exchange(was, n, o, p).is_ok() { return Ok(was); } } None => { return Err(was); } } }
+    }
+}
+impl Drop for AtomicI32 { fn drop(&mut self) { clack_std_atom_drop(self.a); } }
+impl Default for AtomicI32 { fn default() -> AtomicI32 { AtomicI32::new(0) } }
+impl Debug for AtomicI32 { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.load(AtomicOrdering::SeqCst).to_string()) } }
+
+pub struct AtomicU32 { a: i64 }
+impl AtomicU32 {
+    pub fn new(x: u32) -> AtomicU32 { AtomicU32 { a: clack_std_atom_new((x as i64)) } }
+    pub fn load(&self, o: AtomicOrdering) -> u32 { clack_std_atom_do(self.a, 0, 0, 0) as u32 }
+    pub fn store(&self, x: u32, o: AtomicOrdering) { clack_std_atom_do(self.a, 1, (x as i64), 0); }
+    pub fn swap(&self, x: u32, o: AtomicOrdering) -> u32 { clack_std_atom_do(self.a, 2, (x as i64), 0) as u32 }
+    pub fn compare_exchange(&self, x: u32, y: u32, o: AtomicOrdering, p: AtomicOrdering) -> Result<u32, u32> { let mut ok = false; let was = clack_std_atom_swap_if(self.a, (x as i64), (y as i64), &mut ok) as u32; if ok { Ok(was) } else { Err(was) } }
+    pub fn compare_exchange_weak(&self, x: u32, y: u32, o: AtomicOrdering, p: AtomicOrdering) -> Result<u32, u32> { self.compare_exchange(x, y, o, p) }
+    pub fn into_inner(self) -> u32 { self.load(AtomicOrdering::SeqCst) }
+    pub fn fetch_and(&self, x: u32, o: AtomicOrdering) -> u32 { clack_std_atom_do(self.a, 5, (x as i64), 32) as u32 }
+    pub fn fetch_or(&self, x: u32, o: AtomicOrdering) -> u32 { clack_std_atom_do(self.a, 6, (x as i64), 32) as u32 }
+    pub fn fetch_xor(&self, x: u32, o: AtomicOrdering) -> u32 { clack_std_atom_do(self.a, 7, (x as i64), 32) as u32 }
+    pub fn fetch_add(&self, x: u32, o: AtomicOrdering) -> u32 { clack_std_atom_do(self.a, 3, (x as i64), 32) as u32 }
+    pub fn fetch_sub(&self, x: u32, o: AtomicOrdering) -> u32 { clack_std_atom_do(self.a, 4, (x as i64), 32) as u32 }
+    pub fn fetch_max(&self, x: u32, o: AtomicOrdering) -> u32 { clack_std_atom_do(self.a, 10, (x as i64), 32) as u32 }
+    pub fn fetch_min(&self, x: u32, o: AtomicOrdering) -> u32 { clack_std_atom_do(self.a, 11, (x as i64), 32) as u32 }
+    pub fn fetch_update<F: Fn(u32) -> Option<u32>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<u32, u32> {
+        loop { let was = self.load(p); match f(was) { Some(n) => { if self.compare_exchange(was, n, o, p).is_ok() { return Ok(was); } } None => { return Err(was); } } }
+    }
+}
+impl Drop for AtomicU32 { fn drop(&mut self) { clack_std_atom_drop(self.a); } }
+impl Default for AtomicU32 { fn default() -> AtomicU32 { AtomicU32::new(0) } }
+impl Debug for AtomicU32 { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.load(AtomicOrdering::SeqCst).to_string()) } }
+
+pub struct AtomicU16 { a: i64 }
+impl AtomicU16 {
+    pub fn new(x: u16) -> AtomicU16 { AtomicU16 { a: clack_std_atom_new((x as i64)) } }
+    pub fn load(&self, o: AtomicOrdering) -> u16 { clack_std_atom_do(self.a, 0, 0, 0) as u16 }
+    pub fn store(&self, x: u16, o: AtomicOrdering) { clack_std_atom_do(self.a, 1, (x as i64), 0); }
+    pub fn swap(&self, x: u16, o: AtomicOrdering) -> u16 { clack_std_atom_do(self.a, 2, (x as i64), 0) as u16 }
+    pub fn compare_exchange(&self, x: u16, y: u16, o: AtomicOrdering, p: AtomicOrdering) -> Result<u16, u16> { let mut ok = false; let was = clack_std_atom_swap_if(self.a, (x as i64), (y as i64), &mut ok) as u16; if ok { Ok(was) } else { Err(was) } }
+    pub fn compare_exchange_weak(&self, x: u16, y: u16, o: AtomicOrdering, p: AtomicOrdering) -> Result<u16, u16> { self.compare_exchange(x, y, o, p) }
+    pub fn into_inner(self) -> u16 { self.load(AtomicOrdering::SeqCst) }
+    pub fn fetch_and(&self, x: u16, o: AtomicOrdering) -> u16 { clack_std_atom_do(self.a, 5, (x as i64), 16) as u16 }
+    pub fn fetch_or(&self, x: u16, o: AtomicOrdering) -> u16 { clack_std_atom_do(self.a, 6, (x as i64), 16) as u16 }
+    pub fn fetch_xor(&self, x: u16, o: AtomicOrdering) -> u16 { clack_std_atom_do(self.a, 7, (x as i64), 16) as u16 }
+    pub fn fetch_add(&self, x: u16, o: AtomicOrdering) -> u16 { clack_std_atom_do(self.a, 3, (x as i64), 16) as u16 }
+    pub fn fetch_sub(&self, x: u16, o: AtomicOrdering) -> u16 { clack_std_atom_do(self.a, 4, (x as i64), 16) as u16 }
+    pub fn fetch_max(&self, x: u16, o: AtomicOrdering) -> u16 { clack_std_atom_do(self.a, 10, (x as i64), 16) as u16 }
+    pub fn fetch_min(&self, x: u16, o: AtomicOrdering) -> u16 { clack_std_atom_do(self.a, 11, (x as i64), 16) as u16 }
+    pub fn fetch_update<F: Fn(u16) -> Option<u16>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<u16, u16> {
+        loop { let was = self.load(p); match f(was) { Some(n) => { if self.compare_exchange(was, n, o, p).is_ok() { return Ok(was); } } None => { return Err(was); } } }
+    }
+}
+impl Drop for AtomicU16 { fn drop(&mut self) { clack_std_atom_drop(self.a); } }
+impl Default for AtomicU16 { fn default() -> AtomicU16 { AtomicU16::new(0) } }
+impl Debug for AtomicU16 { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.load(AtomicOrdering::SeqCst).to_string()) } }
+
+pub struct AtomicU8 { a: i64 }
+impl AtomicU8 {
+    pub fn new(x: u8) -> AtomicU8 { AtomicU8 { a: clack_std_atom_new((x as i64)) } }
+    pub fn load(&self, o: AtomicOrdering) -> u8 { clack_std_atom_do(self.a, 0, 0, 0) as u8 }
+    pub fn store(&self, x: u8, o: AtomicOrdering) { clack_std_atom_do(self.a, 1, (x as i64), 0); }
+    pub fn swap(&self, x: u8, o: AtomicOrdering) -> u8 { clack_std_atom_do(self.a, 2, (x as i64), 0) as u8 }
+    pub fn compare_exchange(&self, x: u8, y: u8, o: AtomicOrdering, p: AtomicOrdering) -> Result<u8, u8> { let mut ok = false; let was = clack_std_atom_swap_if(self.a, (x as i64), (y as i64), &mut ok) as u8; if ok { Ok(was) } else { Err(was) } }
+    pub fn compare_exchange_weak(&self, x: u8, y: u8, o: AtomicOrdering, p: AtomicOrdering) -> Result<u8, u8> { self.compare_exchange(x, y, o, p) }
+    pub fn into_inner(self) -> u8 { self.load(AtomicOrdering::SeqCst) }
+    pub fn fetch_and(&self, x: u8, o: AtomicOrdering) -> u8 { clack_std_atom_do(self.a, 5, (x as i64), 8) as u8 }
+    pub fn fetch_or(&self, x: u8, o: AtomicOrdering) -> u8 { clack_std_atom_do(self.a, 6, (x as i64), 8) as u8 }
+    pub fn fetch_xor(&self, x: u8, o: AtomicOrdering) -> u8 { clack_std_atom_do(self.a, 7, (x as i64), 8) as u8 }
+    pub fn fetch_add(&self, x: u8, o: AtomicOrdering) -> u8 { clack_std_atom_do(self.a, 3, (x as i64), 8) as u8 }
+    pub fn fetch_sub(&self, x: u8, o: AtomicOrdering) -> u8 { clack_std_atom_do(self.a, 4, (x as i64), 8) as u8 }
+    pub fn fetch_max(&self, x: u8, o: AtomicOrdering) -> u8 { clack_std_atom_do(self.a, 10, (x as i64), 8) as u8 }
+    pub fn fetch_min(&self, x: u8, o: AtomicOrdering) -> u8 { clack_std_atom_do(self.a, 11, (x as i64), 8) as u8 }
+    pub fn fetch_update<F: Fn(u8) -> Option<u8>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<u8, u8> {
+        loop { let was = self.load(p); match f(was) { Some(n) => { if self.compare_exchange(was, n, o, p).is_ok() { return Ok(was); } } None => { return Err(was); } } }
+    }
+}
+impl Drop for AtomicU8 { fn drop(&mut self) { clack_std_atom_drop(self.a); } }
+impl Default for AtomicU8 { fn default() -> AtomicU8 { AtomicU8::new(0) } }
+impl Debug for AtomicU8 { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.load(AtomicOrdering::SeqCst).to_string()) } }
+
