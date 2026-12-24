@@ -57,6 +57,7 @@ typedef struct Parser {
     ClackRename *renames;   /* what expansions have named apart */
     Span call;              /* where the outermost macro being expanded was called */
     int expanding, expansions;
+    int including;          /* how many of those only read another file: what is written there has a line of its own */
     bool gone;              /* `#![cfg(..)]` leaves the file out */
     int in_unsafe;  /* how many `unsafe` blocks are open */
     struct Closure_ { const char *name; struct Closure_ *up; } *closures;  /* the names that closures have here */
@@ -1183,12 +1184,20 @@ static ClackMacro *macro_named(const Parser *p, const char *n) {
     while (m && strcmp(m->name, n)) m = m->up;
     return m;
 }
+/* The file that an `include!` at this place stands for, or NULL where there is none. */
+static const ClackMacro *included(Parser *p, Span at) {
+    for (const Included *i = p->module->included; i; i = i->next) if (i->site.file_id == at.file_id && i->site.start == at.start) {
+        ClackMacro *m = NEW(p, ClackMacro); *m = (ClackMacro){.name = "include", .file = i->read}; return m;
+    }
+    return NULL;
+}
 /* `n` tokens before the delimiter, as macro_head says: `name!`, or `package::name!`. */
 static const ClackMacro *macro_called(Parser *p, int n) {
     const Token *t = p->tokens->items + p->pos;
     if (n == 5) { ++t; --n; }
     if (n != 2 && n != 4) return NULL;
     const char *called = text(p, &t[n - 2]);
+    if (n == 2 && !strcmp(called, "include")) return included(p, t[0].span);
     if (n == 4) return clack_exported(p->arena, text(p, &t[0]), called);
     static const char *const known[] = {"println","print","eprintln","eprint","format","vec","write","writeln","panic","assert","assert_eq","assert_ne","macro_rules",NULL};
     const ClackMacro *m = macro_named(p, called);
@@ -1228,10 +1237,11 @@ static void define_macro(Parser *p) {
 static const TokenList *expansion(Parser *p, const ClackMacro *m, Span at) {
     if (p->expanding >= 64 || ++p->expansions > 10000) fail(p, "a macro calls itself without end");
     if (kind(p) != TOK_LPAREN && kind(p) != TOK_LBRACE && kind(p) != TOK_LBRACKET) fail(p, "expected a delimited macro argument list");
-    if (!p->expanding) p->call = at;
+    if (p->expanding == p->including) p->call = at;
     int from = p->pos + 1;
     const Token *in = p->tokens->items;
     skip_tree(p);
+    if (m->file) { ++p->including; return m->file; }
     TokenList *out = NEW(p, TokenList);
     ClackRename *renames = NULL;
     const char *error = clack_macro_expand(p->arena, m, in, from, p->pos - 1, p->expansions, out, &renames);
@@ -1248,6 +1258,7 @@ static const TokenList *expansion(Parser *p, const ClackMacro *m, Span at) {
 }
 static void expansion_done(Parser *p, Stream was) {
     if (kind(p) != TOK_EOF) fail(p, "a macro gave more than can stand where it was called");
+    for (const Included *i = p->module->included; i; i = i->next) if (i->read == p->tokens) { --p->including; break; }
     read_back(p, was);
     --p->expanding;
 }
@@ -1282,7 +1293,7 @@ static void item_macro(Parser *p, Item ***list, int *count) {
         const Token *first = look(p, 1);
         if (!strcmp(called, "thread_local")) { per_thread(p, list, count); eat(p, TOK_SEMI); return; }
         const char *why = !strcmp(called, "compile_error") && first->kind == TOK_STR_LIT ? text(p, first)
-                        : !strcmp(called, "include") ? "include! is not supported; make the file a module" : "no macro_rules! of this name is defined above";
+                        : !strcmp(called, "include") ? "there is no such file: `include!` takes its path as a text, from the folder of the file it is in" : "no macro_rules! of this name is defined above";
         diag_add(p->diags, DIAG_ERROR, "CL2002", at, why, called);
         skip_tree(p);
     }
@@ -1937,7 +1948,7 @@ static Expr *built_in(Parser *p, Expr *e) {
         return call;
     }
     if (!strcmp(e->method_name, "dbg") && e->arg_count == 1) {  /* shows the value and gives it back */
-        Span at = p->expanding ? p->call : e->span;
+        Span at = p->expanding > p->including ? p->call : e->span;
         char where[32];
         snprintf(where, sizeof(where), "[line %u] ", at.line);
         Expr *all = node(p, EXPR_BLOCK, e->span), *show = node(p, EXPR_MACRO_CALL, e->span), *form = node(p, EXPR_STR, e->span), *head = node(p, EXPR_STR, e->span);
@@ -1957,7 +1968,7 @@ static Expr *built_in(Parser *p, Expr *e) {
         return all;
     }
     const char *error = NULL;
-    Expr *r = clack_builtin(p->arena, e, p->expanding ? p->call : e->span, &error);
+    Expr *r = clack_builtin(p->arena, e, p->expanding > p->including ? p->call : e->span, &error);
     if (error) diag_add(p->diags, DIAG_ERROR, "CL2002", e->span, error, NULL);
     return r;
 }
@@ -2034,7 +2045,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
     }
     if (!strcmp(seg, "matches") && kind(p) == TOK_BANG && look(p, 1)->kind == TOK_LPAREN) return matches_macro(p, e->span);
     if (eat(p, TOK_BANG)) {
-        const ClackMacro *m = e->path_len ? NULL : macro_named(p, seg);
+        const ClackMacro *m = e->path_len ? NULL : !strcmp(seg, "include") ? included(p, e->span) : macro_named(p, seg);
         if (m) return expanded_expr(p, m, e->span);
         static const char *const built_ins[] = {"stringify","cfg","format","println","print","eprintln","eprint","vec","write","writeln","panic","assert","assert_eq","assert_ne","debug_assert","debug_assert_eq","debug_assert_ne","unreachable","todo","unimplemented","env","option_env","concat","include_str","include_bytes","line","column","file","module_path","format_args","join","matches","select",NULL};
         bool built = e->path_len != 0;
@@ -2965,7 +2976,7 @@ static void top_level(Parser *p) {
     const TokenList *volatile source = p->tokens;
     if (setjmp(p->recovery)) {
         p->tokens = source;
-        p->expanding = 0;
+        p->expanding = p->including = 0;
         p->depth = 0;
         p->params = p->lifetimes = NULL;
         p->has_split = false;
@@ -3073,12 +3084,16 @@ ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
         diag_add(diags, DIAG_ERROR, "CL2001", (Span){file_id,0,0,1,1}, "incomplete token stream", NULL);
         return NULL;
     }
+    Included *files = tokens->included;
     tokens = serde_names(arena, task_names(arena, tokens));
     ModuleAst *m = arena_alloc(arena, sizeof(*m));
+    m->included = files;
+    for (Included *i = files; i; i = i->next) i->read = serde_names(arena, task_names(arena, &i->tokens));
     m->file_id = file_id;
     m->name = arena_strdup(arena, mod_name ? mod_name : "root");
     m->rust_dialect = tokens->items[tokens->count-1].int_val != 0;
     for (int i = 0; i < tokens->count && !m->serde; ++i) m->serde = (tokens->items[i].len == 10 || tokens->items[i].len == 5) && !memcmp(tokens->items[i].text, "serde_json", tokens->items[i].len);
+    for (const Included *f = files; f; f = f->next) for (int i = 0; i < f->read->count && !m->serde; ++i) m->serde = f->read->items[i].kind == TOK_IDENT && (token_is(f->read, i, "serde_json") || token_is(f->read, i, "serde"));
     for (int i = 0; m->serde && mod_name && i < tokens->count; ++i) {
         const Token *t = &tokens->items[i];
         if (t->len == 12 && (!memcmp(t->text, "JsonWriter__", 12) || !memcmp(t->text, "JsonReader__", 12))) diag_add(diags, DIAG_ERROR, "CL3003", t->span, "this name is kept for the language", NULL);

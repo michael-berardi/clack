@@ -1,0 +1,4 @@
+8 3 6 [1, 2, 7] word
+{"k": 50} b
+said 7
+included_files.cl parts.in:8

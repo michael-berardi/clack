@@ -82,6 +82,8 @@ typedef struct SourceFile {
     char sha256[65];
     bool is_rust_dialect;
     bool in_memory;          /* out of a package: there is no file of its own */
+    bool included;           /* by an `include!`, which stands at `within`: what is in it is in that file, too */
+    struct { int file_id; uint32_t start; } within;
 } SourceFile;
 
 typedef struct SourceSet {
@@ -95,6 +97,8 @@ typedef struct SourceSet {
 } SourceSet;
 
 void sourceset_init(SourceSet *ss);
+/* Another copy of a file: one that is included twice stands in two places. */
+int sourceset_again(SourceSet *ss, int id);
 int sourceset_load(SourceSet *ss, const char *path);
 void sourceset_missing(SourceSet *ss, const char *path);
 int sourceset_add_memory(SourceSet *ss, const char *path, const char *data, size_t len);
@@ -196,11 +200,17 @@ typedef struct TokenList {
     Token *items;
     int count;
     int cap;
+    struct Included *included;
 } TokenList;
+/* What the `include!(..)` of a file stand for: each has the tokens of the other file, which are read where the macro is. */
+typedef struct Included { Span site; int file_id; TokenList tokens; const TokenList *read; struct Included *next; } Included;
 
 bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect,
                TokenList *out, DiagList *diags);
 void clack_token_list_free(TokenList *tl);
+struct SourceSet;
+/* The tokens of a file, and of those that it includes. */
+bool clack_lex_file(Arena *arena, struct SourceSet *ss, int file_id, bool rust_dialect, TokenList *out, DiagList *diags);
 const char *token_kind_name(TokenKind k);
 
 /* ---- cfg and macros (macro.c) ---- */
@@ -223,6 +233,7 @@ typedef struct ClackMacro {
     int from, to;            /* the rules, inside their delimiters */
     const char *crate;       /* what `$crate` is where it is called; NULL: `crate` */
     struct ClackMacro *up;
+    const TokenList *file;   /* `include!`: no rules, but this */
 } ClackMacro;
 typedef struct ClackRename {
     const char *from, *to;
@@ -717,6 +728,7 @@ struct Item {
 };
 
 typedef struct ModuleAst {
+    const Included *included;
     TypeExpr **arrays;      /* `[T; N]` with a name for its length */
     int array_count;
     Expr **repeats;         /* `[x; N]`, where N is no number */
