@@ -4724,6 +4724,7 @@ static Value loop_of(CG *g,Expr *e) {
                 let_var(g,e->for_var,val(fmt(g,"&%s",et),fmt(g,"&((%s *)%s.data)[%s]",storage(g,et),v.code,i)));
             } else {
                 bool lent=*v.type=='&';
+                if (e->window && it->claimed) claimed(g,it,v);
                 v=deref(g,v);
                 if (result(v.type) || option(v.type)) v=given(g,v,it,NULL);
                 Expr *over=e->then_branch?e->then_branch:e->rhs?e->rhs:e->tail_expr,*root=start_of(g,it);

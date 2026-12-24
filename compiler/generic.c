@@ -922,6 +922,11 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
     }
     for (T *in; want->kind == TY_REF && !want->is_mut && got->kind == TY_REF && (in = resolve(got->inner)) && in->kind == TY_REF && resolve(want->inner) && !is_open(resolve(want->inner)) && resolve(want->inner)->kind != TY_REF; got = in) {
         if (e->kind == EXPR_UNARY && e->op == TOK_AMP && !e->is_mut_ref) { Expr *of = operand(e); of->known = in; *e = *of; continue; }  /* `&v` of a `v` that is a `&T` */
+        if (in->is_mut) {  /* `&mut v` of a `v` that is a `&mut T`: what it leads to is only looked at, `&*v` */
+            bool lent = e->kind == EXPR_UNARY && e->op == TOK_AMP; Expr *of = lent ? operand(e) : unary(g, TOK_STAR, false, moved(g, e)); if (!lent) operand(of)->known = got;
+            of->known = in; Expr *star = unary(g, TOK_STAR, false, of); star->known = in->inner;
+            struct Site *s = e->site; *e = *unary(g, TOK_AMP, false, star); e->site = s; in = ref(g, in->inner, false); e->known = in; continue;
+        }
         Expr *of = moved(g, e); of->known = got; *e = *unary(g, TOK_STAR, false, of); e->known = in;  /* a `&&T` where a `&T` is wanted */
     }
     for (T *in; want->kind == TY_REF && want->is_mut && got->kind == TY_REF && got->is_mut && (in = resolve(got->inner)) && in->kind == TY_REF && in->is_mut && resolve(want->inner) && !is_open(resolve(want->inner)) && resolve(want->inner)->kind != TY_REF; got = in) {
@@ -1834,6 +1839,11 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if (eq(n, "clone") && !e->arg_count && stands(g, on) && !resolve(on)->is_mut) { struct Site *s = e->site; Expr own = *callee(e); *e = own; if (s && !e->site) e->site = s; return on; }  /* of a `T` that is a `&` */
     if (eq(n, "clone") && !e->arg_count && twice(on)) { struct Site *s = e->site; *e = *unary(g, TOK_STAR, false, moved(g, callee(e))); e->site = s; return infer_any(g, e, want); }  /* of a `&&T`: the `&T` */
     if (eq(n, "clone") && !e->arg_count && resolve(on)->kind == TY_REF && !resolve(on)->is_mut && callee(e)->kind == EXPR_UNARY && callee(e)->op == TOK_STAR && (stands_for_ref(g, on) || implements(g, base, named(g, "Clone", 0, NULL, NULL), NULL, NULL) == NO)) { struct Site *s = e->site; *e = *callee(e); if (s) e->site = s; return on; }
+    if (eq(n, "as_ref") && !e->arg_count && type_item(g, base) && !pointer_to(g, base) && !shares(base) && !stand_in(g, base) && !is(base, "Option") && !is(base, "Result") && !find_method(g, base, n, NULL, &f) && !dereferenced(g, &(Expr *){callee(e)}, base, false)) {
+        struct Site *s = e->site; Expr *of = callee(e); Span at = e->span;  /* a `Cow` is what it would own: what it refers to is the thing itself */
+        if (resolve(on)->kind == TY_REF) { *e = *of; if (s && !e->site) e->site = s; return on; }
+        memset(e, 0, sizeof(*e)); e->kind = EXPR_UNARY; e->op = TOK_AMP; e->rhs = of; e->span = at; e->site = s; return ref(g, base, false);
+    }
     if (shares(base) && eq(n, "as_ref") && !e->arg_count && base->arg_count) {
         T *in = resolve(base->args[0]); struct Site *s = e->site; Expr *of = unary(g, TOK_STAR, false, callee(e)); if (resolve(on)->kind == TY_REF) of = unary(g, TOK_STAR, false, of);
         if (box_of(in) && box_of(in)->kind == TY_DYN) of = unary(g, TOK_STAR, false, of);

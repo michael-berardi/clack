@@ -1186,6 +1186,17 @@ static bool json_in(Lower *l,TypeExpr *t,Within **in) {
 }
 static bool holds_json(Lower *l,TypeExpr *t) { Within *seen=NULL; return json_in(l,t,&seen); }
 /* Whether what is matched is a place behind a `&` that a variable leads to: the names are references into it, as in Rust. */
+static bool window_on(Lower *l,Expr *of,int value);
+/* A list that a call gives a `&` to, or a name for that: its elements are where the `&` leads. Code generation sees whether it is a pointer. */
+static bool list_lent(Lower *l,Expr *of,int value) {
+    if (!of || value<0 || l->f->ast_item->generic_count) return false;
+    TypeExpr *t=full_type(l,value); bool through;
+    if (!t || t->kind!=TY_REF || t->is_mut || (t->inner && t->inner->kind==TY_REF) || holds_json(l,t)) return false;
+    Expr *from=of;
+    while (from->kind==EXPR_METHOD_CALL && !from->arg_count && (eq(name(from),"iter") || eq(name(from),"into_iter")) && !from->of_type && !from->each && (from->callee || from->lhs)) from=from->callee?from->callee:from->lhs;
+    if (from->kind!=EXPR_CALL && from->kind!=EXPR_METHOD_CALL && from->kind!=EXPR_TRY && !(from->kind==EXPR_IDENT && place_root(l,from,&through)>=0)) return false;
+    return of->claimed=true;
+}
 static bool window_on(Lower *l,Expr *of,int value) {
     if (!of || value<0 || l->f->ast_item->generic_count) return false;
     if (l->f->locals[value].window) return true;
@@ -1611,7 +1622,7 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
         else if (binds_copies(l,e->for_iter) || behind) {
             TypeExpr *list=behind_refs(all);
             bool lasts=program_data(l,e->for_iter);
-            e->window=(behind || lasts || window_on(l,e->for_iter,it)) && list && (list->kind==TY_ARRAY || list->kind==TY_SLICE || (list->kind==TY_NAMED && eq(list->name,"Vec"))) && !holds_json(l,list);
+            e->window=(behind || lasts || window_on(l,e->for_iter,it) || list_lent(l,e->for_iter,it)) && list && (list->kind==TY_ARRAY || list->kind==TY_SLICE || (list->kind==TY_NAMED && eq(list->name,"Vec"))) && !holds_json(l,list);
             next->bin_op=TOK_AMP; all=list;
             seen_through(l,fv,all?element_type(l,all):NULL,e->for_iter);
             if (e->window && fv>=0) { l->f->locals[fv].window=true; l->f->locals[fv].for_good=lasts; if (sole(l->s,full_type(l,fv))!=1) l->f->locals[fv].is_copy=true; }
@@ -2566,7 +2577,9 @@ static int lower_any(Lower *l,Expr *e) {
             if (spent) used_up(l,x,e);  /* the linear part is in the good value, which is not there */
             bool bare=x>=0 && (spent || !l->f->locals[x].is_linear) && ((all && all->kind==TY_NAMED && (eq(all->name,"Option") ||
                 (eq(all->name,"Result") && all->arg_count>1 && !type_refs(l->s,all->args[1],&seen)))) || (back && !type_refs(l->s,back,&more)));
-            int out=x;
+            int out=x; seen.n=0;
+            /* A `None`, or an error without a reference, has nothing of what the good value would have held. */
+            if (x>=0 && all && all->kind==TY_NAMED && (eq(all->name,"Option") || (eq(all->name,"Result") && all->arg_count>1 && complete(all->args[1]) && !type_refs(l->s,all->args[1],&seen)))) emit(l,MIR_NOP,-1,x,-1,e)->str_val="failed";
             if (!bare && x>=0 && all && all->kind==TY_NAMED && eq(all->name,"Result")) { MirInst *failed=emit(l,MIR_NOP,-1,x,-1,e); failed->str_val="failed"; failed->variant="Err"; }
             if (bare) { out=local(l,NULL,"_",e->span,false,false); emit(l,MIR_NOP,out,-1,-1,e); }
             if (l->here) finish_here(l,out,e); else finish(l,out,e);
@@ -3315,7 +3328,8 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
         TypeExpr *param=known && to<known->param_count && !known->params[to].is_self?known->params[to].type:NULL,*whole=full_type(bc->l,given[i].place);
         bool writable=(t && !strncmp(t,"&mut ",5)) || (param && param->kind==TY_REF && param->is_mut) || (whole && whole->kind==TY_REF && whole->is_mut);
         /* Also a `&mut` inside of it: `Option<&mut H>`, `(&mut H, i64)`, a struct with one. */
-        for (int k=given[i].loans;k && !writable;k=bc->nodes[k].next) writable=bc->nodes[k].kind==BORROWED_MUT && !bc->nodes[k].read_only;
+        Seen inner={.n=0,.mut=true}; bool some=!whole || type_refs(bc->l->s,whole,&inner);
+        for (int k=some?given[i].loans:0;k && !writable;k=bc->nodes[k].next) writable=bc->nodes[k].kind==BORROWED_MUT && !bc->nodes[k].read_only;
         bool cell=!stored && !writable && cell_at(bc,given[i].place);
         if (!stored && !writable && !cell) continue;
         Seen seen={.n=0};
@@ -3412,7 +3426,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         }
         Place value={.status=INIT};
         int part=part_number(bc,in->part);
-        if (in->op==MIR_NOP && eq(in->str_val,"failed")) { p[x].loans=of_variant(bc,p[x].loans,in->variant); continue; }
+        if (in->op==MIR_NOP && eq(in->str_val,"failed")) { p[x].loans=in->variant?of_variant(bc,p[x].loans,in->variant):0; continue; }
         if (in->op==MIR_NOP && eq(in->str_val,"past")) { if (x>=0 && !lent_directly(bc,p,x)) p[x].loans=0; continue; }
         if (in->op==MIR_NOP && eq(in->str_val,"ended")) { if (x>=0) { if (lent_directly(bc,p,x)) borrow_error(bc,x,in->span,4); p[x].loans=0; } continue; }
         if (in->op==MIR_NOP && eq(in->str_val,"declared")) { if (x>=0) { p[x]=(Place){.status=UNINIT}; off(bc->held,x); } continue; }
@@ -3482,7 +3496,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             if (gives && may_hold_ref) {  /* what it found in an argument is not lent by the argument */
                 payload=0; bool told=false; for (int j=0;j<known->attr_count;j++) told|=eq(known->attrs[j].name,"fresh");  /* a text of its own, whatever its type says */
                 told|=only_str(known->ret_type) && known->body && !clack_only_views(known->texts);  /* it returns copies */
-                told|=known->ret_type && type_static(bc->l->s,known->ret_type,true);  /* `-> &'static str`: only what `gives` says of the body */
+                told|=known->gives_lasting || (known->ret_type && type_static(bc->l->s,known->ret_type,true));  /* `-> &'static str`: only what `gives` says of the body */
                 for (int k=0;k<known->param_count;k++) told|=gives[k]!=0;
                 bool guard=known->param_count && known->params[0].is_self && known->params[0].self_ref && (known->span.file_id==bc->l->s->library_file || known->span.file_id==bc->l->s->traits_file) && guard_in(bc->l->s,known->ret_type); told|=guard;
                 for (int k=0;k<given_count;k++) {

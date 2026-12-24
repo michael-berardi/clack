@@ -1,0 +1,2 @@
+["first text", "-", "third text"] Some([10, 11, 10]) true
+[1, 2, 3] [(0, "second text"), (1, "third text")]
