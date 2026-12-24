@@ -98,11 +98,19 @@ static char *std_import(Sema *s,int file,const char *module,const char *first,in
     }
     return NULL;
 }
+struct Led { const char *first; char *to; int file,uses; };
+static char *std_led(Sema *s,int file,const char *first) {
+    size_t at=(hash_of(first)^(size_t)file*2654435761u)&4095;
+    if (!s->led) { s->led=arena_alloc(s->a,4096*sizeof(*s->led)); memset(s->led,0,4096*sizeof(*s->led)); }
+    struct Led *l=&s->led[at];
+    if (!l->first || l->file!=file || l->uses!=s->p->use_count || !eq(l->first,first)) { char *to=std_import(s,file,NULL,first,4); *l=(struct Led){first,to,file,s->p->use_count}; }
+    return l->to;
+}
 static char *std_whole(Sema *s,int file,const char *path) {
     if (!path) return NULL;
     if (std_root(path)) return std_as_written(s,path);
     size_t n=strcspn(path,":");
-    char *full=std_import(s,file,NULL,arena_strndup(s->a,path,n),4);
+    char *full=std_led(s,file,arena_strndup(s->a,path,n));
     return full && path[n]?join_path(s,full,path+n+2):full;
 }
 static void std_speaks(Sema *s,int file) { if (file>=0 && file<s->std_files) s->std_file[file]=true; s->std_used=true; }

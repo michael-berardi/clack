@@ -63,6 +63,8 @@ typedef struct {
     Item *aliases;
     char *mod_name; /* module being collected; NULL for the root */
     struct Index *indexes;
+    struct Methods *methods;
+    struct Led *led;  /* what std_whole has found, by file and name */
     struct Known **known; uint64_t *known_hash; int known_cap,known_count;  /* what `resolve` has found */
     char **mods; int mod_count,mod_cap; /* the path of every module */
     const PackageSet *packages; int package; /* the one being collected */
@@ -622,6 +624,46 @@ void clack_check_type(Arena *a,DiagList *d,Expr *e,char *want,char *got) { Sema 
  * it is merely the only one of that name. */
 typedef struct { Item *item; int fits,near; } Found;
 static Found resolve(Sema *,Item **,int,Expr *,const char *);
+static size_t hash_of(const char *c) { uint64_t h=1469598103934665603u; for (;*c;c++) h=(h^(unsigned char)*c)*1099511628211u; return (size_t)(h^h>>29); }
+/* The methods of all impls by name, in their order; the impl and the number of each function; the names of functions that take a closure. */
+typedef struct NamedMethod { Item *im,*fn; struct NamedMethod *next,*last; } NamedMethod;
+typedef struct Methods { int impls,fns; size_t mask,all; NamedMethod **by_name; struct { Item *fn,*im; int at; } *of; const char **takers; } Methods;
+static size_t where_is(const Item *f,size_t mask) { uint64_t h=(uint64_t)(uintptr_t)f*0x9E3779B97F4A7C15u; return (size_t)(h>>32)&mask; }
+static size_t slot_of(const Methods *m,const Item *f) { size_t at=where_is(f,m->all); while (m->of[at].fn && m->of[at].fn!=f) at=(at+1)&m->all; return at; }
+static Methods *methods_of(Sema *s) {
+    SemaProgram *p=s->p; Methods *m=s->methods; if (m && m->impls==p->impl_count && m->fns==p->fn_count) return m;
+    size_t n=0,size=64,all=64; for (int i=0;i<p->impl_count;i++) n+=(size_t)p->all_impls[i]->method_count;
+    while (size<n*2+2*(size_t)p->fn_count) size*=2;
+    all=size; m=arena_alloc(s->a,sizeof(*m)); *m=(Methods){.impls=p->impl_count,.fns=p->fn_count,.mask=size-1,.all=all-1};
+    m->by_name=arena_alloc(s->a,size*sizeof(*m->by_name)); memset(m->by_name,0,size*sizeof(*m->by_name));
+    m->takers=arena_alloc(s->a,size*sizeof(*m->takers)); memset(m->takers,0,size*sizeof(*m->takers));
+    m->of=arena_alloc(s->a,all*sizeof(*m->of)); memset(m->of,0,all*sizeof(*m->of));
+    for (int i=0;i<p->fn_count;i++) {
+        Item *f=p->all_fns[i]; size_t at=slot_of(m,f); if (!m->of[at].fn) { m->of[at].fn=f; m->of[at].at=i; }
+        const char *names[]={f->takes_closure?f->source_name:NULL,f->takes_closure?f->name:NULL};
+        for (int k=0;k<2;k++) if (names[k]) { size_t to=hash_of(names[k])&m->mask; while (m->takers[to] && strcmp(m->takers[to],names[k])) to=(to+1)&m->mask; m->takers[to]=names[k]; }
+    }
+    for (int i=0;i<p->impl_count;i++) for (int j=0;j<p->all_impls[i]->method_count;j++) {
+        Item *im=p->all_impls[i],*f=im->methods[j]; size_t at=slot_of(m,f); if (!m->of[at].fn) { m->of[at].fn=f; m->of[at].at=-1; } if (!m->of[at].im) m->of[at].im=im;
+        if (!f->name) continue;
+        NamedMethod *one=arena_alloc(s->a,sizeof(*one)); *one=(NamedMethod){im,f,NULL,one};
+        size_t to=hash_of(f->name)&m->mask; while (m->by_name[to] && strcmp(m->by_name[to]->fn->name,f->name)) to=(to+1)&m->mask;
+        if (m->by_name[to]) { m->by_name[to]->last->next=one; m->by_name[to]->last=one; } else m->by_name[to]=one;
+    }
+    return s->methods=m;
+}
+static NamedMethod *methods_named(Sema *s,const char *n) {
+    if (!n) return NULL;
+    Methods *m=methods_of(s); size_t at=hash_of(n)&m->mask; while (m->by_name[at] && strcmp(m->by_name[at]->fn->name,n)) at=(at+1)&m->mask;
+    return m->by_name[at];
+}
+static Item *impl_with(Sema *s,const Item *f) { Methods *m=methods_of(s); size_t at=slot_of(m,f); return m->of[at].im; }
+static int fn_number(Sema *s,const Item *f) { Methods *m=methods_of(s); size_t at=slot_of(m,f); return m->of[at].fn?m->of[at].at:-1; }
+static bool takes_one(Sema *s,const char *n) {
+    if (!n) return false;
+    Methods *m=methods_of(s); size_t at=hash_of(n)&m->mask; while (m->takers[at] && strcmp(m->takers[at],n)) at=(at+1)&m->mask;
+    return m->takers[at]!=NULL;
+}
 static bool const_named(Sema *s,const char *name) { return name && resolve(s,s->p->all_consts,s->p->const_count,NULL,name).fits; }
 static void bind(Sema *s,char *name,char *t,Span sp,bool mut) {
     if (!name || eq(name,"_")) return;
@@ -1297,7 +1339,6 @@ static Found walk(Sema *s,Item **items,int n,const char *base,const char *path,W
 }
 /* The names that a list of items has, by hash, and those that `use`s bring in: whether a name is there at all is asked of every call. */
 typedef struct Index { Item **items; int n,uses; size_t mask; Item **by_name; const char **said; struct Index *next; } Index;
-static size_t hash_of(const char *c) { uint64_t h=1469598103934665603u; for (;*c;c++) h=(h^(unsigned char)*c)*1099511628211u; return (size_t)(h^h>>29); }
 static void say(Index *x,const char *n) { if (!n) return; size_t at=hash_of(n)&x->mask; while (x->said[at] && !eq(x->said[at],n)) at=(at+1)&x->mask; x->said[at]=n; }
 static Index *index_of(Sema *s,Item **items,int n) {
     for (Index *x=s->indexes;x;x=x->next) if (x->items==items && x->n==n && x->uses==s->p->use_count) return x;
@@ -1464,10 +1505,9 @@ static Item *named_fn(Sema *s,Expr *e,const char *name,bool report) {
     /* `Vec::new` is the library's, whatever other type has a `new`: only a name without a type before it may be any type's. */
     Item *any=NULL;
     if (q && eq(q,"Self") && s->self) q=s->self;
-    for (int i=0;i<p->impl_count;i++) for (int j=0;j<p->all_impls[i]->method_count;j++) {
-        Item *m=p->all_impls[i]->methods[j];
-        if (!eq(m->name,name)) continue;
-        if (q && eq(p->all_impls[i]->target_type,q)) { Item *t=type_named(s,q); return t && t->kind==ITEM_ENUM && lookup_variant(t,name)?NULL:m; }  /* a variant goes first */
+    for (NamedMethod *of=methods_named(s,name);of;of=of->next) {
+        Item *m=of->fn;
+        if (q && eq(of->im->target_type,q)) { Item *t=type_named(s,q); return t && t->kind==ITEM_ENUM && lookup_variant(t,name)?NULL:m; }  /* a variant goes first */
         if (!any && !q && !eq(name,"drop")) any=m;  /* `drop(x)` is the language's */
     }
     return any;
@@ -1492,10 +1532,8 @@ static Item *named_method(Sema *s,const char *name,char *recv,bool *vague) {
     if (eq(t,"Self") && s->self) t=s->self;
     size_t len=t?strcspn(t,"<"):0;
     bool told=!unknown(t) || type_named(s,t);  /* a type of this program may have a name of one letter */
-    for (int i=0;i<s->p->impl_count;i++) for (int j=0;j<s->p->all_impls[i]->method_count;j++) {
-        const char *of=s->p->all_impls[i]->target_type;
-        Item *m=s->p->all_impls[i]->methods[j];
-        if (!eq(m->name,name)) continue;
+    for (NamedMethod *one=methods_named(s,name);one;one=one->next) {
+        const char *of=one->im->target_type; Item *m=one->fn;
         if (told) { if (of && strcspn(of,"<")==len && !strncmp(of,t,len)) return m; }
         else if (any) *vague=true;
         else any=m;
@@ -1786,7 +1824,7 @@ static char *call(Sema *s,Expr *e) {
             error(s,"CL3104",e->span,"#[total] function cannot call non-total function",name);
     }
     if (f && s->current>=0) {
-        for (int i=0;i<s->p->fn_count;i++) if (s->p->all_fns[i]==f || (vague && s->p->all_fns[i]->is_method && eq(s->p->all_fns[i]->name,name))) {
+        for (int i=vague?0:fn_number(s,f);i>=0 && i<s->p->fn_count;i=vague?i+1:-1) if (s->p->all_fns[i]==f || (vague && s->p->all_fns[i]->is_method && eq(s->p->all_fns[i]->name,name))) {
             Call *c=arena_alloc(s->a,sizeof(*c));
             *c=(Call){s->current,i,e->span,s->calls}; s->calls=c;
         }
@@ -1829,10 +1867,7 @@ static char *call(Sema *s,Expr *e) {
     if (perhaps) return f->ret_type && f->ret_type->kind==TY_REF && f->ret_type->is_mut?"&mut _":"_";  /* no more than how it can be used if it is ours */
     if (f) {
         if (f->ret_type && eq(f->ret_type->name,"Self")) {
-            for (int i=0;i<s->p->impl_count;i++) {
-                Item *it=s->p->all_impls[i];
-                for (int j=0;j<it->method_count;j++) if (it->methods[j]==f) return it->target_type;
-            }
+            Item *it=impl_with(s,f); if (it) return it->target_type;
         }
         return type(s,f->ret_type);
     }
@@ -1891,8 +1926,7 @@ static ClosureEnv closure_env(Sema *s);
 static void wanted(Expr *e,TypeExpr *t);
 /* `let f = |x| ..;`, the i-th statement of e: what it takes from around it gets a `let` of its own before it. */
 static char *self_type(Sema *s,Item *f) {
-    for (int i=0;f->is_method && i<s->p->impl_count;i++) for (int j=0;j<s->p->all_impls[i]->method_count;j++) if (s->p->all_impls[i]->methods[j]==f) return s->p->all_impls[i]->target_type;
-    return NULL;
+    Item *im=f->is_method?impl_with(s,f):NULL; return im?im->target_type:NULL;
 }
 static bool hold_closure(Sema *s,Expr *e,int i) {
     Stmt *st=e->stmts[i],**lets=NULL; int n=0; ClosureEnv env=closure_env(s);
@@ -2329,7 +2363,7 @@ static bool of_library(Sema *s,Item *im) {
 }
 static bool closure_any_own(void *at,const char *n) {
     Sema *s=at;
-    for (int i=0;i<s->p->impl_count;i++) for (int j=0;j<s->p->all_impls[i]->method_count;j++) if (eq(s->p->all_impls[i]->methods[j]->name,n) && !of_library(s,s->p->all_impls[i])) return true;
+    for (NamedMethod *m=methods_named(s,n);m;m=m->next) if (!of_library(s,m->im)) return true;
     return false;
 }
 static bool closure_own(void *at,const char *n,Expr *on) {
@@ -2346,7 +2380,7 @@ static int closure_takes(void *at,const char *n,const char *t) {
 }
 static Item *closure_taker(void *at,Expr *e,char **type,bool *refers) {
     Sema *s=at; Expr *of=e->callee?e->callee:e->lhs; const char *n=e->kind==EXPR_METHOD_CALL?e->method_name:of && (of->kind==EXPR_IDENT || of->kind==EXPR_PATH)?ename(of):NULL;
-    bool any=false; for (int i=0;n && i<s->p->fn_count && !any;i++) any=s->p->all_fns[i]->takes_closure && (eq(s->p->all_fns[i]->source_name,n) || eq(s->p->all_fns[i]->name,n));
+    bool any=takes_one(s,n);
     if (s->contract || (!any && !(n && of->path_len<2 && e->kind==EXPR_CALL))) return NULL;  /* a contract calls no such function, and `old(..)` there is not one */
     Item *f;
     if (e->kind==EXPR_METHOD_CALL && e->of_lists) return NULL;
@@ -2418,10 +2452,7 @@ static bool left_open(TypeExpr *t) {
 static void check_function(Sema *s,Item *f) {
     if (f->takes_closure) return;  /* checked where it is called */
     s->fn=f; s->env=NULL; s->self=NULL; s->unsafe_depth=f->in_unsafe;
-    for (int i=0;i<s->p->impl_count;i++) {
-        Item *it=s->p->all_impls[i];
-        for (int j=0;j<it->method_count;j++) if (it->methods[j]==f) s->self=it->target_type;
-    }
+    { Item *im=impl_with(s,f); if (im) s->self=im->target_type; }
     for (int i=0;i<f->param_count;i++) {
         Param *p=&f->params[i];
         for (Binding *b=s->env;b;b=b->next) if (eq(b->name,p->name)) duplicate(s,p->span,p->name);

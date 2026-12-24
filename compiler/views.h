@@ -350,7 +350,10 @@ static void place_goes(Views *v,Expr *e,Goes to) {
             if (from==LASTS && h && *h->texts==A_LITERAL && to.how!=PLACED) return;  /* it is there for good */
             if (from==LASTS) part_goes(v,e,to,from,false); else comes(v,to,from==OWN_PLACE?ITS_OWN:NOT_KNOWN);
         } else if (h && only_views(h->texts) && *h->texts) { if (*h->texts&A_VIEW) part_goes(v,e,to,LASTS,false); else comes(v,to,A_LITERAL); }
-        else if (h && !*h->texts && (!h->param || of_views(v,behind_refs(h->type))==1)) return;
+        else if (h && !*h->texts && (!h->param || of_views(v,behind_refs(h->type))==1)) {  /* nothing came there yet. Of a list of whole texts nobody keeps count: they go with it */
+            TypeExpr *whole=behind_refs(type_of(v,e)); if (whole && complete(whole) && of_views(v,whole)<0) comes(v,to,NOT_KNOWN);
+            return;
+        }
         else comes(v,to,is_number(e)?0:!h && eq(name(e),"None")?0:NOT_KNOWN);
         return;
     }
