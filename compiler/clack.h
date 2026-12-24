@@ -211,6 +211,7 @@ typedef struct ClackCfg {
     bool test, release;
     int package;             /* the package whose code is read; 0 for the project */
     bool in_package;         /* a package's code: it sees neither `test` nor the project's features */
+    bool whole;              /* the stage that knows all types is asked, whatever the program looks like */
     bool read_outside;       /* env! or include_str!: the sources alone do not say what the program is */
 } ClackCfg;
 extern ClackCfg clack_cfg;
@@ -707,6 +708,7 @@ ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
 typedef struct NameIndex { const char **names; int *slots, *next, *tails; int cap; } NameIndex;
 int clack_named(const NameIndex *x, const char *name);
 typedef struct SemaProgram {
+    bool whole;  /* generic.c has seen it */
     ModuleAst **modules;
     int module_count;
     Item **all_fns;
