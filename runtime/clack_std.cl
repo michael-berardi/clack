@@ -137,6 +137,7 @@ impl AsRef<OsStr> for Component { fn as_ref(&self) -> &OsStr { self.as_os_str() 
 impl AsText for Component { fn text__(&self) -> &str { self.as_os_str() } }
 fn std__path(s: String) -> Path { s }
 fn std__os(s: String) -> OsStr { s }
+fn std__c(s: String) -> CString { s }
 
 #[derive(Clone, Hash)]
 #[text]
@@ -316,6 +317,50 @@ impl Eq for OsStr {}
 impl PartialOrd for OsStr { fn partial_cmp(&self, other: &OsStr) -> Option<Ordering> { Some(self.cmp(other)) } }
 impl Ord for OsStr { fn cmp(&self, other: &OsStr) -> Ordering { self.text__().to_string().cmp(other.text__().to_string()) } }
 impl Debug for OsStr { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
+
+// A text for C, without a 0 in it. A C function is given one as `x.as_ptr()`, and what it gets ends in a 0.
+#[derive(Clone, Hash)]
+#[text]
+pub struct CString {}
+//@name std::ffi::CStr CString
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NulError { at: usize, bytes: Vec<u8> }
+impl NulError {
+    pub fn nul_position(&self) -> usize { self.at }
+    pub fn into_vec(self) -> Vec<u8> { self.bytes }
+}
+impl Display for NulError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("nul byte found in provided data at position: {}", self.at)) } }
+impl Error for NulError {}
+
+// What a CString is made of.
+trait ForC__ { fn for_c__(&self) -> String; }
+impl ForC__ for String { fn for_c__(&self) -> String { self.clone() } }
+impl ForC__ for Vec<u8> { fn for_c__(&self) -> String { clack_std_pure_text(self) } }
+impl<T: ForC__> ForC__ for &T { fn for_c__(&self) -> String { (**self).for_c__() } }
+
+impl CString {
+    fn text__(&self) -> &str { self }
+    pub fn new<T: ForC__>(t: T) -> Result<CString, NulError> {
+        let s = t.for_c__(); let bytes = clack_std_pure_bytes(&s); let mut at = 0usize;
+        while at < bytes.len() { if bytes[at] == 0 { return Err(NulError { at: at, bytes: bytes }); } at += 1; }
+        Ok(std__c(s))
+    }
+    pub fn to_str(&self) -> Result<&str, Utf8Error> { match str__from_utf8(&clack_std_pure_bytes(self.text__())) { Ok(_) => Ok(self.text__()), Err(e) => Err(e) } }
+    pub fn to_string_lossy(&self) -> String { clack_std_pure_utf8_lossy(self.text__()) }
+    pub fn into_string(self) -> Result<String, Utf8Error> { str__from_utf8(&clack_std_pure_bytes(self.text__())) }
+    #[fresh] pub fn as_c_str(&self) -> &CString { std__c(self.text__().to_string()) }
+    pub fn to_owned(&self) -> CString { std__c(self.text__().to_string()) }
+    pub fn to_bytes(&self) -> Vec<u8> { clack_std_pure_bytes(self.text__()) }
+    pub fn as_bytes(&self) -> Vec<u8> { clack_std_pure_bytes(self.text__()) }
+    pub fn into_bytes(self) -> Vec<u8> { clack_std_pure_bytes(self.text__()) }
+    pub fn count_bytes(&self) -> usize { self.text__().len() }
+    pub fn is_empty(&self) -> bool { self.text__().is_empty() }
+}
+impl Default for CString { fn default() -> CString { std__c(String::new()) } }
+impl PartialEq for CString { fn eq(&self, other: &CString) -> bool { self.text__() == other.text__() } }
+impl Eq for CString {}
+impl Debug for CString { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("{:?}", clack_std_pure_utf8_lossy(self.text__()))) } }
 
 //@mod std::io
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -733,6 +778,17 @@ impl<R: Read> Read for Limited<R> {
         for i in 0..n { out[i] = b[i]; }
         self.left -= n as u64;
         Ok(n)
+    }
+}
+impl<R: BufRead> BufRead for Limited<R> {
+    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> {
+        let mut one: Vec<u8> = vec![0]; let mut all: usize = 0;
+        while self.left > 0 {
+            if self.inner.read(&mut one)? == 0 { break; }
+            self.left -= 1; all += 1; out.push(one[0]);
+            if one[0] == end { break; }
+        }
+        Ok(all)
     }
 }
 
@@ -2281,12 +2337,13 @@ impl Default for DefaultHasher { fn default() -> DefaultHasher { DefaultHasher {
 
 //@mod std::collections
 // What a key can be looked up by: itself, or what it refers to.
-trait Keyed__<K> { fn keyed__(&self) {} }
+trait Keyed__<K> { fn is__(&self, k: &K) -> bool; }
 trait Sorted__<K> { fn after__(&self, k: &K) -> Ordering; }
 impl<T: Ord> Sorted__<T> for T { fn after__(&self, k: &T) -> Ordering { Ord::cmp(self, k) } }
 impl<T: Ord> Sorted__<&T> for T { fn after__(&self, k: &&T) -> Ordering { Ord::cmp(self, *k) } }
-impl<T> Keyed__<T> for T {}
-impl<T> Keyed__<&T> for T {}
+impl<T: PartialEq> Keyed__<T> for T { fn is__(&self, k: &T) -> bool { *k == *self } }
+impl<T: PartialEq> Keyed__<&T> for T { fn is__(&self, k: &&T) -> bool { **k == *self } }
+impl<T: PartialEq> Keyed__<Arc<T>> for T { fn is__(&self, k: &Arc<T>) -> bool { k.v[0] == *self } }
 // Keys and values stand in the order they were put in; what is removed is replaced by the last one. `index` finds the place of a key.
 pub struct HashMap<K, V> { keys: Vec<K>, vals: Vec<V>, sums: Vec<u64>, index: Vec<usize> }
 
@@ -2307,7 +2364,7 @@ impl<K, V> HashMap<K, V> {
         loop {
             let i = self.index[at];
             if i == 0 { return (0, at); }
-            if self.sums[i - 1] == sum && self.keys[i - 1] == *k { return (i, at); }
+            if self.sums[i - 1] == sum && k.is__(&self.keys[i - 1]) { return (i, at); }
             at = (at + 1) & mask;
         }
     }

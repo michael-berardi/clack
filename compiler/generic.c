@@ -1614,7 +1614,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         T *result = named(g, "Result", 2, unit(g), named(g, "FmtError", 0, NULL, NULL));
         if (text(base)) { infer(g, e->args[0], NULL); return result; }
     }
-    if (!find_method(g, base, n, NULL, &f) || (f.im && f.im->library && e->arg_count == 1 && takes_closure(g, e->args[0])) || (text(base) && in_library(g, f.fn) && takes_last(g, e)) || (!e->arg_count && (eq(n, "max") || eq(n, "min")))) { T *t = chain(g, e, on, want); if (t) return t; }
+    if (!find_method(g, base, n, NULL, &f) || (f.im && f.im->library && e->arg_count == 1 && takes_closure(g, e->args[0])) || (text(base) && in_library(g, f.fn) && takes_last(g, e)) || (!e->arg_count && (eq(n, "max") || eq(n, "min")))) { T *t = chain(g, e, opened ? base : on, want); if (t) return t; }
     if (find_method(g, base, n, NULL, &f) && in_box(f.fn)) { Expr *now = callee(e); if (e->callee == now) e->callee = whole_; if (e->lhs == now) e->lhs = whole_; }
     if (eq(n, "flat_map") && e->arg_count == 1 && e->args[0]->kind == EXPR_CLOSURE && find_method(g, base, n, NULL, &f)) {
         Expr *c = e->args[0], *gives = c->rhs; while (gives && gives->kind == EXPR_BLOCK && gives->tail_expr) gives = gives->tail_expr;
