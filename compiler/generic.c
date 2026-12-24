@@ -835,6 +835,8 @@ static void out_of_box(G *g, Expr *e) {
 static void coerce(G *g, Expr *e, T *got, T *want) {
     got = resolve(got); want = resolve(want);
     if (!e || !got || !want) return;
+    if (got->raw && got->points && (want->raw ? want->points != NULL : want->kind == TY_REF)) { T *a = resolve(got->points), *b = want->raw ? want->points : want->inner; if (is_open(a)) try_unify(g, a, b); return; }
+    if (got->bytes && want->kind == TY_REF && !want->is_mut && element(resolve(want->inner))) { Expr *in = NEW(Expr); struct Site *s = e->site; *in = *e; in->known = got; *e = *unary(g, TOK_AMP, false, in); e->known = ref(g, got, false); e->site = s; in->site = s && in->kind != EXPR_IDENT ? s : NULL; if (in->site) e->site = NULL; return; }
     if (e->starred) out_of_box(g, e);
     if (pointer(want) && is_open(got) && !got->name && (e->kind == EXPR_PATH || (e->kind == EXPR_IDENT && !local(g, name_of(e))))) {  /* `f64::sqrt`, or a tuple struct */
         as_pointed(g, e, want); if (e->kind == EXPR_CLOSURE) { coerce(g, e, infer(g, e, want), want); return; }
@@ -1150,6 +1152,7 @@ static T *use_found(G *g, Expr *e, Found *f, int skip, T *want, Do what) {
         return ret;
     }
     T *ret = apply(g, e, f->fn, f->im, f->sub, f->self, skip, want, who, &own);
+    if (in_library(g, f->fn) && is(resolve(ret), "Vec") && strstr(source(f->fn), "_bytes") && !(g->fn && in_library(g, g->fn)) && (!strncmp(source(f->fn), "as_", 3) || !strncmp(source(f->fn), "to_bytes", 8))) { T *own_ = NEW(T); *own_ = *resolve(ret); own_->bytes = true; ret = own_; }
     if (f->im && !f->im->assumed && f->im->it->bound_count) require_all(g, f->im->it, f->im->trait && f->sub->names == f->im->trait->generics && f->sub->names != f->im->it->generics ? match(g, f->im, f->self, f->sub->trait) : f->sub, e->span);
     if (f->im && f->im->library) return ret;
     struct Site *s = site(g, e); *s = (struct Site){.what = what, .fn = f->fn, .im = f->im, .sub = own, .self = f->self, .from = s->from, .to = s->to};
@@ -2594,7 +2597,10 @@ static void of_thread(G *g, Expr *e) {
     }
     error(g, e->span, "CL3009", "a thread_local! has no such method", n);
 }
+#include "pointers.h"
 static T *infer_any(G *g, Expr *e, T *want) {
+    if (e->kind == EXPR_UNARY || e->kind == EXPR_FIELD || e->kind == EXPR_ASSIGN || e->kind == EXPR_METHOD_CALL) { T *there = through_pointer(g, e, want); if (there) return there; }
+    if (e->kind == EXPR_CALL && of_pointers(g, e)) return infer_any(g, e, want);
     T *a, *b;
     switch (e->kind) {
     case EXPR_INT: return e->num_suffix ? named(g, e->num_suffix, 0, NULL, NULL) : open(g, is_float(plain(want) ? plain(want)->name : NULL) ? NULL : INT);
