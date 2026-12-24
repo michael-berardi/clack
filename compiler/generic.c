@@ -18,6 +18,7 @@ typedef struct Impl {
     bool assumed;           /* a bound of a stand-in: `ref` has the associated types */
     bool library;           /* only says what the library has */
     bool rest;              /* `impl<T> Future for T`: of what has no other */
+    const char *head;       /* the name of the type it is for, once known to be the same for every use */
 } Impl;
 typedef struct Env { const char *name; T *type; struct Env *up; bool plain, twice; } Env;  /* `plain`: a number that is matched behind a `&`; later stages have it as the number itself; `twice`: a `&T` that is matched behind a `&`, so a `&&T` in Rust */
 typedef enum { DO_NOTHING, DO_CALL, DO_METHOD, DO_VALUE, DO_CONST, DO_TYPE, DO_INDIRECT, DO_LEND, DO_KEEP, DO_CALLED, DO_NAME, DO_TASK, DO_CHANNEL } Do;
@@ -65,7 +66,7 @@ typedef struct {
     struct Named { Pattern *p; T *of; } *patterns; int pattern_count;
     const Item *like; const Sub *by;  /* what the function at hand is a copy of, and for which types */
     struct Untold { Stmt *let; T *type; } *untold; int untold_count;  /* a `let` without a type */
-    Dyn *dyns; DynFn *dyn_fns;
+    Dyn *dyns; DynFn *dyn_fns; bool dyn_new;  /* there is one that needed() has not seen */
     Table names;                              /* those that are taken: `Owner::name`, `::name` */
     int library_file;
     Item **fns, **structs, **enums, **consts, **own; int fn_count, struct_count, enum_count, const_count, own_count;
@@ -155,6 +156,7 @@ static bool is_float(const char *n) { return eq(n, "f64") || eq(n, "f32"); }
 /* How many bits a number type has; `usize` and `isize` have 16 for sure where something goes into them, and no fixed number beyond that. */
 static int room(const char *n) { return eq(n + 1, "size") ? 17 : (int)strtol(n + 1, NULL, 10); }
 static bool text(T *t) { return is(t, "String") || is(t, "str"); }
+static bool textlike(const char *n) { return eq(n, "String") || eq(n, "str"); }
 static bool number(T *t) { return t && ((t->kind == TY_NAMED && (integer(t->name) || is_float(t->name))) || (t->kind == TY_INFER && t->name && *t->name == '{')); }
 static Item *type_item(G *g, T *t) { return t && t->kind == TY_NAMED ? get(g, &g->types, t->name) : NULL; }
 /* Path and OsStr are texts with methods of their own; the later stages know them as String and &str. */
@@ -480,7 +482,7 @@ static bool signature(G *g, T *f, T **args, T **ret) {  /* of something that can
 static bool to_the_letter(T *a, T *b) {
     a = resolve(a); b = resolve(b);
     if (!a || !b || a->kind == TY_PARAM || a->kind == TY_INFER || b->kind == TY_INFER || a->kind == TY_ASSOC || b->kind == TY_ASSOC || b->kind == TY_PARAM) return true;
-    if (a->kind != b->kind || (a->kind == TY_NAMED && !eq(last(a->name), last(b->name)))) return false;
+    if (a->kind != b->kind || (a->kind == TY_NAMED && !eq(a->name, b->name) && !eq(last(a->name), last(b->name)))) return false;
     for (int i = 0; a->kind != TY_ARRAY && i < a->arg_count && i < b->arg_count; ++i) if (!to_the_letter(a->args[i], b->args[i])) return false;
     return to_the_letter(a->inner, b->inner);
 }
@@ -501,8 +503,13 @@ static Sub *match(G *g, Impl *im, T *of, T *trait) {
         }
         return NEW(Sub);
     }
+    T *on = resolve(of);
+    if (im->head && on && (on->kind == TY_NAMED ? !eq(on->name, im->head) && !(text(on) && textlike(im->head)) :
+        on->kind == TY_REF || on->kind == TY_TUPLE || on->kind == TY_DYN || on->kind == TY_PARAM || on->kind == TY_FN || on->kind == TY_FNITEM)) return NULL;  /* most are for another type: unify would say so */
     Sub *s = fresh(g, im->it, NULL, NULL);
     T *t = inst(g, im->of, s);
+    T *for_ = resolve(im->of), *is_for = resolve(t);
+    if (!im->head && for_ && for_->kind == TY_NAMED && is_for && is_for->kind == TY_NAMED && !is(for_, "Self") && eq(for_->name, is_for->name)) im->head = is_for->name;
     if (resolve(t)->kind == TY_REF && of->kind == TY_REF && (resolve(t)->is_mut ? !of->is_mut : of->is_mut && !in_library(g, im->it))) return NULL;  /* what a `&mut R` does, a `&` cannot */
     if (resolve(t)->kind == TY_REF && of->kind == TY_REF && !resolve(t)->is_mut && of->is_mut && resolve(t)->inner && resolve(resolve(t)->inner)->kind == TY_SLICE && im->trait && eq(im->trait->name, "Default")) return NULL;  /* an empty `&[T]` is no `&mut [T]` */
     if (im->trait && eq(im->trait->name, "Write__std")) {  /* a part of a list is written over, a list grows */
@@ -867,7 +874,7 @@ static void given_to(G *g, T *to, T *of, bool now) {
     if (!now && (unsaid(to) || unsaid(of))) return;
     Dyn *d = dyn_of(g, to); of = settled(g, of);
     for (int i = 0; i < d->count; ++i) if (same(g, d->of[i], of)) return;
-    ADD(d->of, d->count, of);
+    ADD(d->of, d->count, of); g->dyn_new = true;
 }
 /* The same type, as far as is known; a reference goes where the value itself is wanted and the other way round, as the later stages have it.
  * What does not fit is theirs to report: they know every rule and say so at the same place. */
@@ -3772,7 +3779,7 @@ static Item *dyn_fn(G *g, T *of, int way, Item *like, T *trait) {
     n->ret_type = inst(g, like->ret_type, s); n->body = NULL; n->gives_inner = only_params(like->ret_type); n->given_whole = written_whole(like);
     Item *im = owner_impl(g, it->name); ADD(im->methods, im->method_count, n);
     ADD(g->fns, g->fn_count, n);
-    DynFn *f = NEW(DynFn), **at = &g->dyn_fns; *f = (DynFn){.of = d, .way = way, .fn = n, .like = like, .trait = trait}; while (*at) at = &(*at)->next; *at = f;
+    DynFn *f = NEW(DynFn), **at = &g->dyn_fns; *f = (DynFn){.of = d, .way = way, .fn = n, .like = like, .trait = trait}; while (*at) at = &(*at)->next; *at = f; g->dyn_new = true;
     return n;
 }
 /* The function a use of a trait's method means, now that all types are known. `by_nature`: the language does this by itself. */
@@ -4494,6 +4501,8 @@ static T *given_as(G *g, Dyn *d, int i, int way) { return way == 3 ? d->of[i] : 
 /* Every type that is given as this `dyn` needs the methods that are called on it. */
 static bool needed(G *g) {
     bool some = false;
+    if (!g->dyn_new) return false;
+    g->dyn_new = false;
     for (DynFn *f = g->dyn_fns; f; f = f->next) for (; f->seen < f->of->count; ++f->seen) {
         if (!f->trait) continue;
         T *of = f->of->of[f->seen]; bool natural; Item *tr = trait_named(g, f->trait->name);

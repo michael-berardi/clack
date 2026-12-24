@@ -78,6 +78,7 @@ typedef struct {
     int library_file; /* the library's own source, or -1 */
     bool serde; /* the program names serde_json */
     int traits_file;
+    struct Lookup *called; /* the same by source_name, once their names are settled */
     Item **types; int type_count; /* structs, enums and aliases, once packages give some the same name */
     Item **declared; int declared_count;  /* C functions that are declared twice, two by two */
 } Sema;
@@ -1542,6 +1543,13 @@ static Found walk(Sema *s,Item **items,int n,const char *base,const char *path,W
     if (!r.fits && colon) r=walk(s,items,n,join_path(s,base,arena_strndup(s->a,path,first)),colon+2,seen,via);
     return r;
 }
+/* The items with this name in the source, in their order: by the index where there is one. */
+static Item *next_called(Item **items,int n,int *i,const Index *x,struct Same **at,const char *name) {
+    if (x) { struct Same *one=*at; if (!one) return NULL; *at=one->next; return one->it; }
+    while (++*i<n) if (!items[*i]->is_method && eq(items[*i]->source_name,name)) return items[*i];
+    return NULL;
+}
+#define EACH_CALLED(i,one,name) struct Same *same_=index?index->same[said_at(index,name)]:NULL; int i=-1; for (Item *one;(one=next_called(items,n,&i,index,&same_,name));)
 static Found look_up(Sema *s,Item **items,int n,Expr *e,const char *name) {
     Found r={0};
     Walk *seen=NULL;
@@ -1568,20 +1576,21 @@ static Found look_up(Sema *s,Item **items,int n,Expr *e,const char *name) {
     if (r.fits || fixed) return r;
     int mine=package_of(s,here);
     if (!strstr(path,"::")) {
-        for (int i=0;i<n;i++) if (!items[i]->is_method && items[i]->package==mine && eq(items[i]->source_name,name)) fit(&r,items[i]);
+        EACH_CALLED(i,one,name) if (one->package==mine) fit(&r,one);
         return r;
     }
     r=walk(s,items,n,root_of(s,here),path,&seen,NULL);
     if (r.fits) return r;
     /* A module may also be named without the ones around it, as long as that leaves no doubt. */
     size_t q=strlen(path)-strlen(name)-2;
-    for (int i=0;i<n;i++) {
-        const char *m=items[i]->module; size_t len=m?strlen(m):0;
-        if (items[i]->is_method || items[i]->package!=mine || !eq(items[i]->source_name,name) || len<q+2) continue;
-        if (!strncmp(m+len-q,path,q) && m[len-q-1]==':') fit(&r,items[i]);
+    EACH_CALLED(i,one,name) {
+        const char *m=one->module; size_t len=m?strlen(m):0;
+        if (one->package!=mine || len<q+2) continue;
+        if (!strncmp(m+len-q,path,q) && m[len-q-1]==':') fit(&r,one);
     }
     return r;
 }
+#undef EACH_CALLED
 /* A program of 200,000 lines asks this millions of times, mostly for the same names: each is looked up once for each module. */
 struct Known { const char *path,*module; Item **items; int n,uses; bool item; Found found; };
 static Found resolve(Sema *s,Item **items,int n,Expr *e,const char *name) {
@@ -2793,10 +2802,11 @@ static void layout_type(Sema *s,TypeExpr *t,unsigned char *marks) {
     if (!t || !enter(s,t->span)) return;
     if (t->kind==TY_ARRAY) layout_type(s,t->inner,marks);
     if (t->kind==TY_NAMED) {
-        int n=s->p->struct_count;
-        for (int i=0;i<n+s->p->enum_count;i++) {
-            Item *it=i<n?s->p->all_structs[i]:s->p->all_enums[i-n];
-            if (eq(it->name,last(t->name))) layout_item(s,i,marks);
+        const char *n=last(t->name);
+        for (int k=0;k<2;k++) {
+            int count=k?s->p->enum_count:s->p->struct_count; if (!count) continue;
+            Lookup *x=lookup_of(s,k?ENUMS:STRUCTS,k?s->p->all_enums:s->p->all_structs,count);
+            for (int i=clack_named(&x->by,n);i>=0;i=x->by.next[i]) layout_item(s,k?s->p->struct_count+i:i,marks);
         }
     }
     if (t->kind==TY_TUPLE || (t->kind==TY_NAMED && (eq(t->name,"Option") || eq(t->name,"Result"))))
@@ -2841,7 +2851,12 @@ static bool means_library(Sema *s,const char *here,const char *path,Span at) {
 }
 static Item *type_seen(Sema *s,const char *here,const char *path,Span at,int steps) {
     const char *n=last(path); Item *own=NULL; int fits=0,owned=0,mine=package_of(s,here); bool hides=false,like=false;
-    for (int i=0;i<s->type_count;i++) if (eq(s->types[i]->source_name,n)) { fits++; hides|=hides_library(s->types[i]); like|=like_library(s,s->types[i]); if (s->types[i]->package==mine) { own=s->types[i]; owned++; } }
+    if (s->type_count && (!s->called || s->called->items!=s->types || s->called->n!=s->type_count)) {
+        Lookup *x=s->called=arena_alloc(s->a,sizeof(*x)); *x=(Lookup){.items=s->types,.n=s->type_count,.names=arena_alloc(s->a,sizeof(char *)*(size_t)s->type_count)};
+        for (int i=0;i<s->type_count;i++) x->names[i]=s->types[i]->source_name?s->types[i]->source_name:"";
+        x->by=by_name(s->a,x->names,s->type_count);
+    }
+    for (int i=s->type_count && n?clack_named(&s->called->by,n):-1;i>=0;i=s->called->by.next[i]) { fits++; hides|=hides_library(s->types[i]); like|=like_library(s,s->types[i]); if (s->types[i]->package==mine) { own=s->types[i]; owned++; } }
     bool plain=!strstr(path,"::");
     if (hides) own=NULL;  /* only where it is defined, or a `use` brings it in */
     if (like && means_library(s,here,path,at)) return NULL;
