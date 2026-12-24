@@ -326,6 +326,13 @@ static bool lifetime(Parser *p) {
 }
 static TypeExpr *trait_type(Parser *p);
 /* `A + B + 'a`, as after `T:`, `impl` and `dyn`. */
+/* A trait that only says something of a type, and has nothing that could be called. */
+static bool marks(const TypeExpr *t) {
+    static const char *const all[] = {"Send", "Sync", "Unpin", "UnwindSafe", "RefUnwindSafe"};
+    const char *n = t->kind == TY_NAMED && t->name ? strrchr(t->name, ':') : NULL; n = n ? n + 1 : t->name;
+    for (size_t i = 0; n && i < sizeof(all) / sizeof(*all); ++i) if (!strcmp(n, all[i])) return true;
+    return false;
+}
 static void trait_list(Parser *p, TypeExpr *into) {
     bool outlives = false;
     do {
@@ -437,6 +444,11 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->span = start;
         trait_list(p, ty);
         if (!ty->arg_count) fail(p, "expected a trait");
+        if (ty->kind == TY_DYN) {  /* `dyn A + Send` goes wherever a `dyn A` does: one type */
+            int n = 0;
+            for (int i = 0; i < ty->arg_count; ++i) if (!marks(ty->args[i])) ty->args[n++] = ty->args[i];
+            if (n) ty->arg_count = n;
+        }
         p->module->callables += clack_to_call(ty);
     } else if (eat(p, TOK_LT)) {  /* `<T as Trait>::Item` */
         ty->kind = TY_ASSOC;
