@@ -337,7 +337,8 @@ static void trait_list(Parser *p, TypeExpr *into) {
     bool outlives = false;
     do {
         if (kind(p) != TOK_IDENT && kind(p) != TOK_LABEL && kind(p) != TOK_QUESTION && kind(p) != TOK_LPAREN && kind(p) != TOK_FOR && kind(p) != TOK_COLONCOLON) break;
-        if (lifetime(p)) { outlives = true; continue; }
+        bool forever = kind(p) == TOK_LABEL && text_is(look(p, 0), "'static");
+        if (lifetime(p)) { outlives = true; into->lasts |= forever; continue; }
         bool around = eat(p, TOK_LPAREN);
         bool loose = eat(p, TOK_QUESTION);  /* `?Sized` asks for nothing */
         TypeExpr *t = trait_type(p);
@@ -353,6 +354,7 @@ static void trait_list(Parser *p, TypeExpr *into) {
 static void type_args(Parser *p, TypeExpr *type) {
     expect(p, TOK_LT);
     while (!angle_end(p)) {
+        if (kind(p) == TOK_LABEL) type->lasts = text_is(look(p, 0), "'static");
         if (lifetime(p)) { if (!eat(p, TOK_COMMA)) break; continue; }
         TypeExpr *arg;
         if (kind(p) == TOK_IDENT && look(p, 1)->kind == TOK_EQ) {  /* `Item = T` */
@@ -516,6 +518,7 @@ static TypeExpr *trait_type(Parser *p) {
 static void bounds(Parser *p, Item *it, TypeExpr *of) {
     TypeExpr all = {0};
     trait_list(p, &all);
+    if (all.lasts) APPEND(p, it->lasting, it->lasting_count, of);
     for (int i = 0; i < all.arg_count; ++i) {
         struct Bound b = {of, all.args[i]};
         p->module->callables += clack_callable(all.args[i]);
@@ -576,6 +579,7 @@ static void where_clause(Parser *p, Item *it) {
 static Param parameter(Parser *p, bool closure) {
     Param param = {.span = here(p)};
     bool ref = eat(p, TOK_AMP);
+    param.self_lasts = ref && kind(p) == TOK_LABEL && text_is(look(p, 0), "'static");
     if (ref) lifetime(p);
     param.is_mut = eat(p, TOK_MUT);
     param.is_self = kind(p) == TOK_SELF_LOWER;
@@ -2520,6 +2524,24 @@ static bool visibility(Parser *p) {
     }
     return true;
 }
+/* Whether all that a value of this type refers to is there as long as the program: `said` are the functions and impls whose bounds hold here. */
+static bool forever(const TypeExpr *t, const Item *fn, const Item *im) {
+    if (!t) return false;
+    if (t->kind == TY_REF || t->kind == TY_IMPL || t->kind == TY_DYN) return t->lasts;
+    if (t->kind == TY_PARAM) {
+        for (int i = 0; fn && i < fn->lasting_count; ++i) if (fn->lasting[i]->kind == TY_PARAM && !strcmp(fn->lasting[i]->name, t->name)) return true;
+        return im && forever(t, im, NULL);
+    }
+    if (t->kind == TY_NAMED && t->lasts) return true;
+    for (int i = 0; i < t->arg_count; ++i) if (!forever(t->args[i], fn, im)) return false;
+    return t->arg_count > 0;
+}
+static void lasting_params(Item *fn, const Item *im) {
+    for (int i = 0; i < fn->param_count; ++i) {
+        Param *q = &fn->params[i];
+        q->lasts |= q->is_self && !q->type ? q->self_lasts || (!q->self_ref && im && forever(im->target_ref, fn, im)) : forever(q->type, fn, im);
+    }
+}
 static void function(Parser *p, Item *it) {
     it->kind = ITEM_FN;
     it->name = name(p);
@@ -2550,7 +2572,7 @@ static void function(Parser *p, Item *it) {
     }
     expect(p, TOK_RPAREN);
     if (eat(p, TOK_ARROW)) it->ret_type = parse_type(p);
-    where_clause(p, it);
+    where_clause(p, it); lasting_params(it, NULL);
     while (kind(p) == TOK_REQUIRES || kind(p) == TOK_ENSURES) {
         bool pre = take(p)->kind == TOK_REQUIRES;
         Expr *clause = braced_expr(p);
@@ -2682,6 +2704,7 @@ static void implementation(Parser *p, Item *it, bool trait) {
     }
     where_clause(p, it);
     members(p, &it->methods, &it->method_count, false);
+    for (int i = 0; i < it->method_count; ++i) if (it->methods[i]->kind == ITEM_FN) lasting_params(it->methods[i], it);
     for (int i = 0; i < it->method_count; ++i) p->module->abstract |= it->methods[i]->kind == ITEM_CONST;
     /* Whoever can use the trait can use what it asks for: no `pub` is written there. */
     if (trait || it->trait_name) for (int i = 0; i < it->method_count; ++i) it->methods[i]->is_pub = true;

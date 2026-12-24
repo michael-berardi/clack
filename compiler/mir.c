@@ -2406,7 +2406,7 @@ typedef struct State {
  * function returns, a reference to what argument j refers to (ITSELF) or one that was found in there (INSIDE). */
 enum { ITSELF=1, INSIDE=2 };
 /* `gives[j]`: the same of what it returns. */
-typedef struct { Lower l; enum { UNCHECKED, CHECKING, CHECKED } state; unsigned char *keeps,*gives; bool asked; } Checked;
+typedef struct { Lower l; enum { UNCHECKED, CHECKING, CHECKED } state; unsigned char *keeps,*gives; bool asked; bool *lasts; /* what an argument refers to goes to a thread */ } Checked;
 typedef struct { Checked *fns; int *of; int count,depth; bool again; DiagList *d; } Program;  /* `of`: by number in all_fns, plus one */
 static void ownership(Program *all,Checked *fn);
 /* The same table for a call of this function, or NULL when it may keep anything: one from C or a generic one. In a circle of
@@ -2423,6 +2423,11 @@ static const unsigned char *known_of(Program *all,const SemaProgram *s,Item *f,b
     return NULL;
 }
 static const unsigned char *kept_by(Program *all,const SemaProgram *s,Item *f) { return known_of(all,s,f,false); }
+static const bool *lasts_of(Program *all,const SemaProgram *s,Item *f) {
+    if (!known_of(all,s,f,false)) return NULL;
+    NAMED(i,s->fns,f->name) if (s->all_fns[i]==f && all->of[i]) return all->fns[all->of[i]-1].lasts;
+    return NULL;
+}
 typedef struct {
     Lower *l;
     DiagList *d;
@@ -2737,6 +2742,15 @@ static int borrowed(Borrow *bc,Place *p,int x,int part,Expr *place,bool star,boo
     if (!own.exact) held=in_field(bc,held,part,is_ref(bc->l,x));
     return own.exact && outermost(full_type(bc->l,x),bc->l->f->locals[x].type_name)==REACH_SHARED?held:include(bc,held,own);
 }
+/* A field whose type is `&'static T`. */
+static bool for_ever(Borrow *bc,int x,int part) {
+    TypeExpr *t=part?full_type(bc->l,x):NULL; if (t && t->kind==TY_REF) t=t->inner;
+    for (const char *at=part?bc->parts[part-1]:NULL;t && at;at=strchr(at,'.')?strchr(at,'.')+1:NULL) {
+        size_t n=strcspn(at,"."); char *one=arena_alloc(bc->l->a,n+1); memcpy(one,at,n); one[n]=0;
+        t=field_type(bc->l,t,one);
+    }
+    return part && t && t->kind==TY_REF && t->lasts && !t->is_mut;
+}
 static const char *referent(const char *t) { return !t || *t!='&'?t:!strncmp(t,"&mut ",5)?t+5:t+1; }
 /* Whether there is room for a reference in what a place holds or, where that is a reference, in what it refers to. */
 static bool has_room(Borrow *bc,int id) {
@@ -2839,6 +2853,21 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
                 if (bc->nodes[j].kind==BORROWED_MUT && !bc->nodes[j].read_only && bc->nodes[j].origin!=owner && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,others,0); }
         for (int j=given[i].loans;j;j=bc->nodes[j].next)
             if (bc->nodes[j].kind==BORROWED_MUT && !bc->nodes[j].read_only && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,others,0);
+    }
+}
+/* What a thread is given has to be there as long as the program: a loan of a variable is an error. What a parameter refers to is the
+ * matter of who calls this function, where its type says so: `F: 'static`. `known`: the type checker found nothing that may be gone. */
+static void has_to_last(Borrow *bc,int loans,Span at,bool known) {
+    Item *fn=bc->l->f->ast_item;
+    for (;loans;loans=bc->nodes[loans].next) {
+        LoanNode v=bc->nodes[loans]; int of=-1;
+        if (v.origin>=bc->outside) { for (int j=0;j<bc->params && of<0;j++) if (v.origin==bc->lent[j] || (bc->lent[j]>=0 && v.origin==bc->inner[j])) of=j; }
+        else if (v.through) continue;  /* what this refers to is among the loans as well */
+        if (of>=0 && of<fn->param_count && fn->params[of].lasts) { if (bc->fn->lasts && !bc->fn->lasts[of]) { bc->fn->lasts[of]=true; bc->all->again|=bc->fn->asked; } continue; }
+        if (known) continue;
+        const char *n=bc->l->f->locals[of>=0?of:v.origin].name; bool named=n && *n!='%' && strncmp(n,"cl_",3); char say[256];
+        snprintf(say,sizeof(say),named?"a thread may go on when `%s`, which this refers to, is gone":"a thread may go on when what this refers to is gone",n);
+        diag_add(bc->d,DIAG_ERROR,"CL4005",at,say,"Give the thread a value of its own: a clone, or an `Arc`."); return;
     }
 }
 /* Whether a value with these loans is or holds a `&mut`. */
@@ -2960,7 +2989,10 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             MirLocal *result=&f->locals[z];
             bool may_hold_ref = result->parts || result_refs(bc->l,in,result->type_name);
             keep_given(bc,p,in,given,given_count,owner,owner_loans);
-            Item *known=called(bc,in); const unsigned char *gives=known?known_of(bc->all,bc->l->s,known,true):NULL;
+            Item *known=called(bc,in); const bool *last=known?lasts_of(bc->all,bc->l->s,known):NULL;
+            bool thread=known && eq(known->source_name,"thread_spawn__"),refers=in->expr_ref && in->expr_ref->must_last;
+            for (int k=0;k<given_count;k++) if (thread || (last && given[k].index<known->param_count && last[given[k].index])) has_to_last(bc,given[k].receiver?given[k].lends:given[k].loans,in->span,thread && !refers);
+            const unsigned char *gives=known?known_of(bc->all,bc->l->s,known,true):NULL;
             if (gives && may_hold_ref) {  /* what it found in an argument is not lent by the argument */
                 payload=0; bool told=false; for (int j=0;j<known->attr_count;j++) told|=eq(known->attrs[j].name,"fresh");  /* a text of its own, whatever its type says */
                 told|=only_str(known->ret_type) && known->body && !clack_only_views(known->texts);  /* it returns copies */
@@ -3008,6 +3040,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             else {
                 value.loans=is_ref(bc->l,x) || (f->locals[x].window && copies_ref(bc->l,e))?read_out(bc,p[x].loans):p[x].loans;
                 if (!dereference(e)) value.loans=in_field(bc,value.loans,in->op==MIR_INDEX?0:part,false);
+                if (in->op!=MIR_INDEX && e && e->kind==EXPR_FIELD && for_ever(bc,x,part)) value.loans=0;
             }
         }
         bool store=in->op==MIR_NOP && eq(in->str_val,"store") && x>=0 && y>=0;
@@ -3424,7 +3457,8 @@ bool clack_build_and_check_mir(Arena *arena,const SemaProgram *sema,MirProgram *
         size_t pairs=sizeof(bool)*((size_t)it->param_count*(size_t)it->param_count+1);
         unsigned char *keeps=arena_alloc(arena,pairs); memset(keeps,0,pairs);
         unsigned char *gives=arena_alloc(arena,(size_t)it->param_count+1); memset(gives,0,(size_t)it->param_count+1);
-        all.fns[all.count++]=(Checked){.l=l,.keeps=keeps,.gives=gives}; all.of[i]=all.count;
+        bool *lasts=arena_alloc(arena,sizeof(bool)*((size_t)it->param_count+1)); memset(lasts,0,sizeof(bool)*((size_t)it->param_count+1));
+        all.fns[all.count++]=(Checked){.l=l,.keeps=keeps,.gives=gives,.lasts=lasts}; all.of[i]=all.count;
     }
     {
         Lower *fns=arena_alloc(arena,(size_t)(all.count+1)*sizeof(*fns)); for (int i=0;i<all.count;i++) fns[i]=all.fns[i].l;
