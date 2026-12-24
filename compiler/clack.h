@@ -33,6 +33,7 @@ void *arena_alloc(Arena *a, size_t size);
 char *arena_strdup(Arena *a, const char *s);
 char *arena_strndup(Arena *a, const char *s, size_t n);
 void arena_free(Arena *a);
+size_t arena_used(const Arena *a);
 
 /* ---- Dynamic String Buffer ---- */
 typedef struct StrBuf {
@@ -463,6 +464,8 @@ struct Expr {
     TypeExpr *full;        /* the whole type, found while the MIR is built; the type checker's own says `_` for much of it */
     /* A method of the library that lends out of its receiver, because there is only one of what an element is or holds: the
      * element's own `&mut`, for reading only, or a reference to the place it is in. */
+    bool unwritten;        /* a call of `deref` or `index` that the program did not write: what it is called on lasts as long as in `&x` */
+    bool wants_place;      /* `v.get(i)` whose element is asked for as a `&T`: it says where that is, and copies nothing */
     enum { LENDS_NOTHING, LENDS_READING, LENDS_PLACE } lends;
     /* The label of a loop, or the one a `break` or `continue` names. A labelled block is a loop that runs once. */
     char *label;
@@ -522,6 +525,7 @@ struct Expr {
     TypeExpr *known;       /* what generic.c found it to be */
     TypeExpr *parted;      /* of a match: the whole type of what it looks at, as later stages have it */
     bool as_plain;         /* a number that is matched behind a `&`: `known` is the reference, and later stages have the number */
+    bool reads_out;        /* a closure `|k| *k` or `|&k| k` */
     bool owned_copy;       /* given where a value of its own is asked for: where it is a reference, a copy of what it refers to is made there */
     struct Site *site;     /* and what it stands for */
     struct Item *means;    /* the method that is called, where generic.c knows it */
@@ -533,6 +537,7 @@ struct Expr {
     bool spawns;       /* gives a JoinHandle */
     bool task_moves;   /* a task body takes what it uses; an arm of join! or select! only as far as its body does, and works with the rest in its place */
     int arm_group;     /* an arm: a number for all arms of one join! or select! */
+    bool one_less;       /* a name whose first `*` is taken off: it is a `&&T` in Rust and a `&T` here */
     bool to_call;         /* an argument of a call that cannot keep it: what is made for it lasts until the call is over */
     ArmUse *arm_uses;
     bool arm_block;       /* the arm was written `async { .. }`: it looks at what it names while it runs, a call has it before */
@@ -559,7 +564,7 @@ struct Stmt {
     Expr *let_init;
     bool let_mut;
     bool guards_end;  /* mir.c: what its temporaries borrowed or locked is given back when it is over, whatever it made */
-    bool whole;            /* a `let` for what a chain goes over: its temporaries last as long as the chain */
+    bool whole;            /* a `let` for what a chain goes over, or for an argument of a call that is written out: its temporaries last as long as that */
     Expr *expr;
     bool has_semi;
     Item *item;
@@ -621,6 +626,7 @@ struct Item {
     bool gives_inner;       /* generic.c: by its types, no argument is lent by what it returns; only what is found in one can be */
     bool for_types;         /* generic.c made it, for certain types: one for both `&String` and `&str` */
     char *link_name;        /* a C function known by another name there; its texts, bytes and callbacks are passed as C does */
+    int number;             /* mir.c: its place among all_fns, plus one */
     bool is_method;
     char **generics;
     int generic_count;
@@ -876,9 +882,11 @@ typedef struct MirLocal {
     bool behind_claim;      /* a part of what such a name refers to */
     bool claims;            /* a name that a pattern gives, of what is a reference by its type: code generation sees whether it is a pointer */
     bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */
+    bool only_looked;       /* a name of a pattern while the condition of its arm is worked out: nothing can be taken out of it yet */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
     bool refers;            /* what is copied into it here is a reference in Rust: `Some(x)` of an `x` that is a `window` */
     bool taken_out;         /* `&x` in a pattern: a copy in Rust, too */
+    bool past;              /* a name in a call that was written out: nobody can use it after the statement of the call */
     bool parts;             /* it is or holds a view of a text (views.h), whatever its type says */
     bool peek;              /* a copy read out of a place: nothing is owed for it until it is taken from there */
     int once;               /* `let x;`: the local that is used up when x gets its value, plus one */

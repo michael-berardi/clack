@@ -19,7 +19,7 @@ typedef struct Impl {
     bool library;           /* only says what the library has */
     bool rest;              /* `impl<T> Future for T`: of what has no other */
 } Impl;
-typedef struct Env { const char *name; T *type; struct Env *up; bool plain; } Env;  /* `plain`: a number that is matched behind a `&`; later stages have it as the number itself */
+typedef struct Env { const char *name; T *type; struct Env *up; bool plain, twice; } Env;  /* `plain`: a number that is matched behind a `&`; later stages have it as the number itself; `twice`: a `&T` that is matched behind a `&`, so a `&&T` in Rust */
 typedef enum { DO_NOTHING, DO_CALL, DO_METHOD, DO_VALUE, DO_CONST, DO_TYPE, DO_INDIRECT, DO_LEND, DO_KEEP, DO_CALLED, DO_NAME, DO_TASK, DO_CHANNEL } Do;
 struct Site {
     Do what;
@@ -802,7 +802,7 @@ static Expr *operand(Expr *e) { return e->rhs ? e->rhs : e->lhs; }
 static Expr *callee(Expr *e) { return e->callee ? e->callee : e->lhs; }
 static const char *name_of(Expr *e) { return !e ? NULL : e->method_name ? e->method_name : e->path_len ? e->path_segs[e->path_len - 1] : e->str_val; }
 static struct Site *site(G *g, Expr *e) { if (!e->site) e->site = NEW(struct Site); return e->site; }
-static void let_name(G *g, const char *n, T *t) { if (!n || eq(n, "_")) return; Env *v = NEW(Env); *v = (Env){n, t, g->env, false}; g->env = v; }
+static void let_name(G *g, const char *n, T *t) { if (!n || eq(n, "_")) return; Env *v = NEW(Env); *v = (Env){n, t, g->env, false, false}; g->env = v; }
 static bool reaches(Env *all, Env *v) { while (all && all != v) all = all->up; return all != NULL; }
 static Env *variable(G *g, const char *n) { Env *v = g->env; while (v && !eq(v->name, n)) v = v->up; return v; }
 /* The variable n is named here; `value`: for more than to call it. */
@@ -935,7 +935,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
         if (x->kind != TY_DYN && find_method(g, resolve(got->inner), "deref", named(g, "Deref", 0, NULL, NULL), &f)) {  /* `&x` where a `&Target` is wanted */
             Expr *of = moved(g, e), *now = method_expr(g, of, want->is_mut ? "deref_mut" : "deref", NULL, of->span); of->known = got;
             if (want->is_mut && !find_method(g, resolve(got->inner), "deref_mut", named(g, "DerefMut", 0, NULL, NULL), &f)) { *e = *of; return; }
-            T *to = use_found(g, now, &f, 1, NULL, DO_METHOD); now->known = to; *e = *now; coerce(g, e, to, want); g->went = want; return;
+            now->unwritten = of->kind == EXPR_UNARY && of->op == TOK_AMP; T *to = use_found(g, now, &f, 1, NULL, DO_METHOD); now->known = to; *e = *now; coerce(g, e, to, want); g->went = want; return;
         }
     }
     if (want->kind == TY_REF && got->kind == TY_REF && pointer_to(g, got->inner) && !is_open(resolve(want->inner)) && !pointer_to(g, want->inner)) {
@@ -1330,7 +1330,8 @@ static void pattern_in(G *g, Pattern *p, T *t, bool by_ref) {
         } else if (is(in, "Option") && in->arg_count && p->sub_count) parts[0] = in->args[0];
         else if (is(in, "Result") && in->arg_count > 1 && p->sub_count) parts[0] = in->args[eq(v, "Err")];
     }
-    for (int i = 0; i < p->sub_count; ++i) { bool lent = seen && resolve(parts[i])->kind != TY_REF; pattern_in(g, p->subpats[i], lent ? ref(g, parts[i], mut) : parts[i], lent && !mut); }
+    for (int i = 0; i < p->sub_count; ++i) { bool lent = seen && resolve(parts[i])->kind != TY_REF; Env *before = g->env; pattern_in(g, p->subpats[i], lent ? ref(g, parts[i], mut) : parts[i], lent && !mut);
+        if (seen && !lent && !mut && !resolve(parts[i])->is_mut && p->subpats[i]->kind == PAT_IDENT && g->env != before && eq(g->env->name, p->subpats[i]->name)) g->env->twice = true; }
 }
 #undef PART_AT
 static void pattern(G *g, Pattern *p, T *t) { pattern_in(g, p, t, false); }
@@ -1356,6 +1357,7 @@ static void loop_by_next(G *g, Expr *e) {
     body->tail_expr = match_; again->then_branch = body; again->invariant_expr = loop->invariant_expr;
     e->kind = EXPR_BLOCK;
     ADD(e->stmts, e->stmt_count, let_stmt(g, "it__", true, loop->for_iter));
+    e->stmts[e->stmt_count - 1]->whole = true;  /* what is made on the way stays until the loop is over: the guard of `for x in m.lock().unwrap().iter_mut()` */
     e->tail_expr = again;
 }
 static T *field_of(G *g, T *t, const char *n) {
@@ -1390,7 +1392,7 @@ static T *dereferenced(G *g, Expr **at, T *t, bool mut) {
     T *of = plain(t); Found f; const char *n = mut ? "deref_mut" : "deref";
     if (!type_item(g, of) || !find_method(g, of, n, named(g, mut ? "DerefMut" : "Deref", 0, NULL, NULL), &f)) return NULL;
     Expr *now = method_expr(g, *at, n, NULL, (*at)->span); T *to = use_found(g, now, &f, 1, NULL, DO_METHOD);
-    now->known = to; *at = now; return to;
+    now->known = to; now->unwritten = true; *at = now; return to;
 }
 static T *base_dereferenced(G *g, Expr *e, T *t, bool mut) {
     Expr *was = callee(e), *now = was; T *to = dereferenced(g, &now, t, mut);
@@ -1402,7 +1404,7 @@ static T *indexed(G *g, Expr *e, T *of) {
     Found f; T *i = resolve(e->rhs->known); of = plain(of);
     if (!type_item(g, of) || !i || !find_method(g, of, "index", named(g, "Index", 1, i, NULL), &f)) return NULL;
     struct Site *s = e->site; Expr *was = moved(g, e), *now = method_expr(g, was->lhs, "index", was->rhs, was->span);
-    T *to = resolve(use_found(g, now, &f, 1, NULL, DO_METHOD)); now->known = to;
+    T *to = resolve(use_found(g, now, &f, 1, NULL, DO_METHOD)); now->known = to; now->unwritten = true;
     *e = *unary(g, TOK_STAR, false, now); e->span = was->span; e->site = s;
     return to->kind == TY_REF ? to->inner : to;
 }
@@ -2945,6 +2947,10 @@ static T *infer_any(G *g, Expr *e, T *want) {
             return ref(g, a, e->is_mut_ref);
         }
         a = infer(g, operand(e), e->op == TOK_STAR ? NULL : want);
+        if (e->op == TOK_STAR && operand(e)->kind == EXPR_IDENT && operand(e)->path_len < 2 && !operand(e)->one_less && a && resolve(a)->kind == TY_REF) {
+            Env *v = variable(g, name_of(operand(e))); struct Site *s = e->site;
+            if (v && v->twice) { *e = *operand(e); if (s && !e->site) e->site = s; e->one_less = true; return a; }
+        }
         if (e->op == TOK_STAR) {
             T *t = resolve(a);
             if (pointer_to(g, t) && pointer_to(g, t)->kind != TY_DYN) { Expr *of = operand(e); struct Site *s = e->site; T *in = pointer_to(g, t); Expr *u = unboxed(g, of); *e = *u; e->site = s; e->starred = true; e->lhs->known = named(g, "Vec", 1, in, NULL); e->rhs->known = named(g, "usize", 0, NULL, NULL); return in; }
@@ -3788,9 +3794,15 @@ static void captures(G *g, Kept *k) {
         c->lent = !e->moves && c->how != MOVE && !shared && !(c->type && c->type->kind == TY_REF);
     }
 }
+static bool reads_out(const Expr *e) {
+    const Pattern *p = e->closure_param_count == 1 ? e->closure_params[0].pat : NULL; const Expr *b = e->rhs; bool star = p && p->kind == PAT_IDENT;
+    if (p && p->kind == PAT_REF) p = p->subpats[0];
+    if (star) b = b && b->kind == EXPR_UNARY && b->op == TOK_STAR ? b->rhs : NULL;
+    return p && p->kind == PAT_IDENT && b && b->kind == EXPR_IDENT && b->path_len < 2 && eq(b->str_val, p->name);
+}
 /* The closure becomes its struct with what it captured, and its body the method. */
 static void keep(G *g, Expr *e, Kept *k) {
-    Body b = {.k = k, .put = true}; Span at = e->span; Item *fn = NEW(Item);
+    Body b = {.k = k, .put = true}; Span at = e->span; Item *fn = NEW(Item); bool out = reads_out(e);
     fn->in_unsafe = k->e->in_unsafe; fn->kind = ITEM_FN; fn->span = at; fn->is_pub = true; fn->module = k->it->module; fn->package = k->it->package; fn->check_only = k->it->check_only;
     if (k->pointer && k->count) { error(g, at, "CL3003", fmt(g, "this closure uses `%s` from around it, and an `fn` has nothing around it", k->all[0].of ? k->all[0].of : k->all[0].name), "Take a `Box<dyn Fn(..)>`, or an `impl Fn(..)`."); return; }
     Expr *body = node(g, EXPR_BLOCK, at); body->tail_expr = operand(e);
@@ -3807,7 +3819,7 @@ static void keep(G *g, Expr *e, Kept *k) {
     T *ret = settled(g, k->sig->inner); fn->ret_type = !ret || is_open(ret) || (ret->kind == TY_TUPLE && !ret->arg_count) ? NULL : conc(g, ret);
     if (!fn->ret_type) { Stmt *s = NEW(Stmt); s->kind = STMT_EXPR; s->expr = body->tail_expr; s->has_semi = true; s->span = at; ADD(body->stmts, body->stmt_count, s); body->tail_expr = NULL; }
     fn->body = body; ADD(g->fns, g->fn_count, fn);
-    T *known = e->known; memset(e, 0, sizeof(*e)); e->span = at; e->known = known;
+    T *known = e->known; memset(e, 0, sizeof(*e)); e->span = at; e->known = known; e->reads_out = out;
     if (k->pointer) { fn->name = fn->c_name = unique(g, NULL, "closure__"); fn->source_name = "a closure"; show_as(g, fn->name, fn->source_name); to_name(g, e, NULL, fn->name); return; }
     fn->name = fn->c_name = "call__"; fn->source_name = "call__"; fn->is_method = true; fn->target_ref = k->type;
     Item *im = owner_impl(g, k->it->name); ADD(im->methods, im->method_count, fn);
@@ -4005,7 +4017,7 @@ static void finish_site(G *g, Expr *e, struct Site *s) {
         Expr *on = callee(e), *n = node(g, EXPR_CALL, at); n->callee = node(g, EXPR_IDENT, at); to_name(g, n->callee, NULL, fn->name);
         ADD(n->args, n->arg_count, as_self(g, on, on->as_plain ? plain(on->known) : on->known, fn));
         for (int i = 0; i < e->arg_count; ++i) ADD(n->args, n->arg_count, e->args[i]);
-        n->was_method = true; *e = *n; return;
+        n->was_method = true; n->unwritten = e->unwritten; *e = *n; return;
     }
     case DO_LEND: { Expr *of = moved(g, e); *e = *unary(g, TOK_AMP, false, of); return; }
     case DO_VALUE: memset(e, 0, sizeof(*e)); e->kind = EXPR_INT; e->num_suffix = "u8"; e->span = at; return;
