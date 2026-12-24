@@ -428,7 +428,7 @@ struct Expr {
     Expr *lhs;
     Expr *rhs;
     bool is_mut_ref;
-    bool in_place;          /* `&mut cut` of a `cut` that is `&v[a..b]`: the part of v itself, to be changed (windows.h) */
+    bool in_place;          /* `&mut v[a..b]`: the part of v itself, to be changed */
     bool was_method;        /* `x.f(a)` written as `f(&mut x, a)`: a may still look at x */
     bool looked_at;  /* a shared `&` is expected here, and the type checker does not know what it is given */
     bool range_inclusive;

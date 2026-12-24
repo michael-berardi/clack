@@ -1670,7 +1670,7 @@ static bool builtin_call(Sema *s,Expr *target,const char *name) {
         if (eq(name,b->name) && (eq(b->type,"fn") || unknown(b->type))) return true;
     static const char *const builtins[]={
         "drop","swap","replace","take","min","max","abs","sqrt","pow","exit","sleep",
-        "with_capacity","size_of","size_of__","size_of_val__","raw_slice__","raw_list__","one_slice__","for_good__","zeroed__","load__","store__","align_of","black_box","print","println","eprint","eprintln","read_line",
+        "with_capacity","size_of","size_of__","size_of_val__","raw_slice__","raw_list__","one_slice__","to_change__","for_good__","zeroed__","load__","store__","align_of","black_box","print","println","eprint","eprintln","read_line",
         "assert","assert_eq","assert_ne","unimplemented","unreachable","prove","Self",NULL
     };
     for (int i=0;builtins[i];i++) if (eq(name,builtins[i])) return true;
@@ -1946,6 +1946,7 @@ static char *call(Sema *s,Expr *e) {
     if (eq(name,"format") || (eq(name,"to_string") && (method || !target || target->path_len<2 || !eq(target->path_segs[0],"serde_json")))) return "String";
     if (eq(name,"vec")) return "Vec";
     if (!method && eq(name,"for_good__")) return e->known?wrap(s,"&mut ",type(s,e->known->inner),""):"&mut _";
+    if (!method && eq(name,"to_change__")) return e->known?wrap(s,"&mut ",type(s,e->known->inner),""):"&mut _";
     if (!method && eq(name,"one_slice__")) { char *of=e->args[0]->resolved_type; return wrap(s,"&[",of && *of=='&'?deref(of):of,"]"); }
     if (!method && (eq(name,"raw_slice__") || eq(name,"raw_list__"))) {
         if (!s->unsafe_depth) error(s,"CL3103",e->span,"slice::from_raw_parts requires an unsafe block",NULL);
@@ -2118,7 +2119,7 @@ static char *infer(Sema *s,Expr *e) {
     case EXPR_UNARY:
         if (e->op==TOK_AMP && e->is_mut_ref) written_to(operand(e));
         a=visit(s,operand(e));
-        if (e->in_place) {  /* a part of a list has a length of its own that nobody changes: `[T]`, not `Vec<T>` */
+        if (e->in_place && !(a && (eq(deref(a),"String") || eq(deref(a),"str")))) {  /* a part of a list has a length of its own that nobody changes: `[T]`, not `Vec<T>` */
             char *of=a && *a=='&'?deref(a):a; size_t n=of?strlen(of):0;
             return n>5 && !strncmp(of,"Vec<",4)?wrap(s,"&mut [",arena_strndup(s->a,of+4,n-5),"]"):eq(of,"Vec")?"&mut [_]":wrap(s,"&mut ",of,"");
         }

@@ -2392,6 +2392,9 @@ static T *call(G *g, Expr *e, T *want) {
     if (!v && f && e->arg_count == 1 && ((f->path_len > 1 && !f->on_type && eq(f->path_segs[f->path_len - 2], "slice") && eq(n, "from_ref")) || (f->path_len < 2 && eq(n, "one_slice__")))) {
         *f = *name_expr(g, "one_slice__", f->span); T *x = resolve(infer(g, e->args[0], NULL)); return e->known = ref(g, type(g, TY_SLICE, NULL, x->kind == TY_REF ? x->inner : x), false); }  /* what stands there, as a list of one */
     if (!v && f && e->arg_count == 1 && f->path_len < 2 && eq(n, "for_good__")) { T *x = resolve(infer(g, e->args[0], NULL)), *t = ref(g, element(x), true); t->lasts = true; return e->known = t; }  /* the first of a list that nobody frees */
+    if (!v && f && e->arg_count == 1 && f->path_len < 2 && eq(n, "to_change__")) {  /* the same part, for who has seen to it that nobody else has it */
+        if (f->span.file_id != g->library_file && f->span.file_id != g->p->library_file) error(g, f->span, "CL3003", "this name is kept for the language", n);
+        T *x = resolve(infer(g, e->args[0], NULL)); return e->known = ref(g, x->kind == TY_REF ? x->inner : x, true); }
     if (!v && f && e->targ_count == 1 && e->arg_count == 2 && (eq(n, "raw_slice__") || eq(n, "raw_list__"))) return raw_parts(g, e, want);
     if (!v && !f->names_item && f->span.file_id != g->library_file && eq(n, "thread_spawn__")) error(g, f->span, "CL3003", "this name is kept for the language", n);
     if (v || !n) {  /* a value that can be called */
@@ -2854,8 +2857,8 @@ static T *infer_any(G *g, Expr *e, T *want) {
             if (closure_type(w)) { a = give(g, operand(e), closure_type(w)); return ref(g, a, e->is_mut_ref); }
             if (w && w->kind == TY_FN && operand(e)->kind == EXPR_CLOSURE) return ref(g, infer(g, operand(e), w), e->is_mut_ref);
             if (w && w->kind == TY_FN) { struct Site *s = e->site; *e = *operand(e); if (s) e->site = s; return infer_any(g, e, want); }  /* `&f` as a `&dyn Fn` */
-            if (e->in_place) { a = resolve(infer(g, operand(e), NULL)); return ref(g, a->kind == TY_REF ? a->inner : a, true); }
             a = infer(g, operand(e), w && w->kind == TY_REF && (!has_dyn(w) || element(resolve(w->inner))) ? w->inner : NULL);
+            if (e->in_place) { to_change(g, callee(operand(e))); if (element(plain(a))) return ref(g, type(g, TY_SLICE, NULL, element(plain(a))), true); }
             if (e->is_mut_ref) to_change(g, operand(e));
             else if (operand(e)->kind == EXPR_METHOD_CALL && operand(e)->of_range && eq(name_of(operand(e)), "slice") && is(resolve(a), "Vec") && element(a)) a = type(g, TY_SLICE, NULL, element(a));  /* a part, and no `Vec` */
             else if (operand(e)->kind == EXPR_METHOD_CALL && operand(e)->of_range && eq(name_of(operand(e)), "slice") && is(resolve(a), "String")) a = simple(g, "str");

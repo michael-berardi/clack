@@ -387,7 +387,7 @@ static Text canon(CG *g, Text t) {
         for (Text s=t;*s;s++) if (*s!=' ') *q++=*s;
         *q=0; t=p;
     }
-    if (starts(t,"&mut")) t=t[4]=='['?fmt(g,"&%s",list_name(g,t+4)):fmt(g,"&%s",t+4);
+    if (starts(t,"&mut")) t=fmt(g,"&%s",t+4);
     if (t[0]=='&' && t[1]=='[' && strchr(t,';')) t=fmt(g,"&%s",list_name(g,t+1));
     if (string(t)) return "String";
     if (eq(t,"Self") && g->owner) return g->owner;
@@ -466,7 +466,7 @@ static Text type(CG *g, TypeExpr *t) {
     if (t->kind==TY_INFER) return NULL;
     if (t->kind==TY_REF) {
         if (t->inner && eq(t->inner->name,"str")) return "String";
-        if (!t->is_mut && t->inner && t->inner->kind==TY_SLICE) { Text one=type(g,t->inner->inner); return fmt(g,"&[%s]",one?one:"_"); }
+        if (t->inner && t->inner->kind==TY_SLICE) { Text one=type(g,t->inner->inner); return fmt(g,"&[%s]",one?one:"_"); }
         Text inner=type(g,t->inner);
         return fmt(g,"&%s",inner?inner:"_");
     }
@@ -2314,6 +2314,7 @@ static Value named(CG *g,Expr *e,Text want) {
         }
         g->lent_tmp=true; Value v=local(g,fmt(g,"&[%s]",of),fmt(g,"{ (uint8_t *)(%s), 1, 0, sizeof(%s) }",at,storage(g,of))); v.seen=1; return v;
     }
+    if (call && eq(n,"to_change__") && e->arg_count==1) return expr(g,e->args[0],NULL);
     if (call && eq(n,"for_good__") && e->arg_count==1) {
         Value x=expr(g,e->args[0],NULL),kept=local(g,x.type,transfer(g,x).code); Text of=elem(g,x.type); return val(fmt(g,"&%s",of),fmt(g,"((%s *)%s.data)",storage(g,of),kept.code));
     }
@@ -4803,11 +4804,11 @@ static Value unary(CG *g,Expr *e,Text want) {
         Text t=want && *want=='&' && known(want+1) && !unsaid(want+1) && !strchr(want,'$')?behind_type(g,want):type_of(g,sub);
         if (known(t) && !empty(t)) return val(fmt(g,"&%s",t),fmt(g,"(&%s)",lasting(g,sub,t,NULL)));
     }
-    if (e->op==TOK_AMP && !e->is_mut_ref && sub && sub->lent_cut) return cut_out(g,sub);
+    if (e->op==TOK_AMP && (!e->is_mut_ref || e->in_place) && sub && sub->lent_cut) return cut_out(g,sub);
     if (e->op==TOK_AMP && sub && sub->kind==EXPR_CALL && eq(last(path(g,sub->callee?sub->callee:sub->lhs)),"raw_list__")) {  /* what C has, and no copy of it */
         Value a=expr(g,sub,NULL); g->lent_tmp=true; return val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",a.code));
     }
-    if (e->in_place) { Value a=expr(g,sub,NULL); return val(fmt(g,"&%s",*a.type=='&'?behind_type(g,a.type):a.type),fmt(g,"&(%s)",a.code)); }
+    if (e->in_place) { error(g,e->span,"`&mut x[a..b]` is a part of a list; of a text there is none that can be changed"); return unit(); }
     bool plain=e->op==TOK_AMP && !e->is_mut_ref && clack_constant(sub);  /* `&5` where a `&u8` is wanted is a u8 */
     if (a_slice(want) && e->op==TOK_AMP) want=fmt(g,"&%s",behind_type(g,want));
     Value a=expr(g,sub,plain && want && *want=='&' && want[1]!='&' && !open_itself(want+1) && known(want+1)?want+1:e->op==TOK_AMP?plain && number_type(sub->resolved_type)?sub->resolved_type:NULL:want);

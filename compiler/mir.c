@@ -2324,7 +2324,7 @@ static int lower_any(Lower *l,Expr *e) {
         return dst;
     case EXPR_UNARY: case EXPR_CAST: case EXPR_FIELD: case EXPR_TRY: {
         Expr *from=e->callee?e->callee:operand(e),*cut=NULL;
-        if (e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref && list_cut(l,from)) {  /* `&v[a..b]` lends v, as `&v[a]` does */
+        if (e->kind==EXPR_UNARY && e->op==TOK_AMP && (!e->is_mut_ref || e->in_place) && list_cut(l,from)) {  /* `&v[a..b]` lends v, as `&v[a]` does */
             cut=arena_alloc(l->a,sizeof(*cut)); *cut=(Expr){.kind=EXPR_INDEX,.span=from->span,.lhs=innermost(l,in_text(from->callee?from->callee:from->lhs)),.rhs=from->arg_count?from->args[0]:NULL,.resolved_type=from->resolved_type};
             x=lower(l,cut->lhs); for (int i=0;i<from->arg_count && open_block(l);i++) lower(l,from->args[i]);
         }
@@ -2353,11 +2353,11 @@ static int lower_any(Lower *l,Expr *e) {
             if (l->here) finish_here(l,out,e); else finish(l,out,e);
             l->b=ok;
         }
-        if (e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref) { changes(l,operand(e),false); never_mut(l,e,operand(e)); }
+        if (e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref) { Expr *of=cut?cut:operand(e); changes(l,of,false); never_mut(l,e,of); }
         MirOp op=e->op==TOK_AMP?(e->is_mut_ref?MIR_BORROW_MUT:MIR_BORROW_SHARED):MIR_UNOP;
         TypeExpr *of=full_type(l,x),*result=NULL;
         if (cut) of=behind_refs(of);
-        if (e->in_place && of && of->kind==TY_REF) of=of->inner;
+        if (e->in_place && cut && element_type(l,of)) of=new_type(l,TY_SLICE,NULL,element_type(l,of));  /* it cannot grow */
         if (op!=MIR_UNOP) { result=new_type(l,TY_REF,NULL,or_unsaid(l,of)); result->is_mut=e->is_mut_ref; }
         else if (dereference(e)) { result=of && of->kind==TY_REF?of->inner:of; if (result==of && of && of->raw && !l->d->error_count) clack_no_star(l->d,e); }
         else if (e->kind==EXPR_FIELD) result=field_type(l,of,name(e));
@@ -2416,7 +2416,7 @@ static int lower_any(Lower *l,Expr *e) {
         return dst;
     }
     case EXPR_CALL: case EXPR_METHOD_CALL: case EXPR_MACRO_CALL: x=lower_call(l,e,want); if (x>=0) task_type(l,e,x);
-        if (x>=0 && e->kind==EXPR_CALL && e->known && (eq(call_name(e),"raw_list__") || eq(call_name(e),"raw_slice__") || eq(call_name(e),"one_slice__") || eq(call_name(e),"for_good__"))) typed(l,x,e->known);
+        if (x>=0 && e->kind==EXPR_CALL && e->known && (eq(call_name(e),"raw_list__") || eq(call_name(e),"raw_slice__") || eq(call_name(e),"one_slice__") || eq(call_name(e),"to_change__") || eq(call_name(e),"for_good__"))) typed(l,x,e->known);
         return x;
     case EXPR_UNSAFE: l->f->unsafe_count++; emit(l,MIR_UNSAFE_MARK,-1,-1,-1,e);
         if (e->stmt_count || e->tail_expr) return lower_block(l,e,want);
@@ -2974,13 +2974,6 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
     bool library=library_method(bc->l,e,call->str_val);
     Item *known=called(bc,call);
     const unsigned char *keeps=kept_by(bc->all,bc->l->s,known);
-    /* Two arguments that both reach one place mutably, however each came by it. */
-    for (int i=0;i<count;i++) for (int j=i+1;j<count;j++)
-        for (int a=given[i].loans;a;a=bc->nodes[a].next) for (int b=given[j].loans;b;b=bc->nodes[b].next)
-            if (bc->nodes[a].kind==BORROWED_MUT && bc->nodes[b].kind==BORROWED_MUT && bc->nodes[a].origin==bc->nodes[b].origin && overlap(bc,bc->nodes[a].part,bc->nodes[b].part) &&
-                !(bc->nodes[a].read_only && bc->nodes[b].read_only)) {
-                borrow_error(bc,bc->nodes[a].origin,call->span,3); return;
-            }
     if (e && !known && (e->kind==EXPR_MACRO_CALL || (e->kind==EXPR_CALL && constructor(bc->l,e,call->str_val)))) return;  /* it is put together, and nothing in it changed */
     for (int i=0;i<count;i++) {
         const char *t=bc->l->f->locals[given[i].place].type_name;
