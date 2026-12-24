@@ -54,7 +54,8 @@ typedef struct Global {                  /* one name known outside its object */
     int got, stub, import, lib;
 } Global;
 
-enum { O_TEXT, O_STUBS, O_CSTRING, O_LIT4, O_LIT8, O_LIT16, O_CONST, O_GOT, O_CONST_DATA, O_DATA, O_BSS, O_COUNT, O_SKIP, O_REFUSE };
+enum { O_TEXT, O_STUBS, O_CSTRING, O_LIT4, O_LIT8, O_LIT16, O_CONST, O_GOT, O_CONST_DATA, O_DATA, O_THREAD_VARS, O_THREAD_DATA, O_THREAD_BSS, O_BSS, O_COUNT, O_SKIP, O_REFUSE };
+#define EMPTY(kind) ((kind) == O_BSS || (kind) == O_THREAD_BSS)  /* only a size: there is nothing of it in a file */
 static const struct { const char *seg, *sect; uint32_t flags; int segment; } outs[O_COUNT] = {
     [O_TEXT] = {"__TEXT", "__text", S_REGULAR | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS, 0},
     [O_STUBS] = {"__TEXT", "__stubs", S_SYMBOL_STUBS | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS, 0},
@@ -66,6 +67,10 @@ static const struct { const char *seg, *sect; uint32_t flags; int segment; } out
     [O_GOT] = {"__DATA_CONST", "__got", S_NON_LAZY_SYMBOL_POINTERS, 1},
     [O_CONST_DATA] = {"__DATA_CONST", "__const", S_REGULAR, 1},
     [O_DATA] = {"__DATA", "__data", S_REGULAR, 2},
+    /* A variable of each thread: three words that say how to find it, and what it holds in a new thread. The last two are one piece. */
+    [O_THREAD_VARS] = {"__DATA", "__thread_vars", S_THREAD_LOCAL_VARIABLES, 2},
+    [O_THREAD_DATA] = {"__DATA", "__thread_data", S_THREAD_LOCAL_REGULAR, 2},
+    [O_THREAD_BSS] = {"__DATA", "__thread_bss", S_THREAD_LOCAL_ZEROFILL, 2},
     [O_BSS] = {"__DATA", "__bss", S_ZEROFILL, 2},
 };
 
@@ -86,7 +91,7 @@ typedef struct Link {
     Fixup *fix;
     int fix_count, fix_cap;
     int got_count, stub_count, import_count;
-    uint64_t got_at, stubs_at;
+    uint64_t got_at, stubs_at, threads_at;
     void *system;
     char *why;
     size_t why_cap;
@@ -124,6 +129,9 @@ static int kind_of(const struct section_64 *s) {
     }
     if (same16(s->segname, "__DATA")) {
         if (type == S_ZEROFILL) return O_BSS;
+        if (type == S_THREAD_LOCAL_VARIABLES) return O_THREAD_VARS;
+        if (type == S_THREAD_LOCAL_REGULAR) return O_THREAD_DATA;
+        if (type == S_THREAD_LOCAL_ZEROFILL) return O_THREAD_BSS;
         if (type != S_REGULAR) return O_REFUSE;
         if (same16(s->sectname, "__data")) return O_DATA;
         return same16(s->sectname, "__const") ? O_CONST_DATA : O_REFUSE;
@@ -227,7 +235,7 @@ static bool read_object(Link *l, Obj *o, bool together) {
         if (s->kind == O_REFUSE && !s->h->size) s->kind = O_SKIP;
         if (s->kind == O_REFUSE) { char n[17] = {0}; memcpy(n, s->h->sectname, 16); return refuse(l, "section of a kind left to the system's linker", arena_strdup(&l->a, n)); }
         if (s->kind == O_SKIP) continue;
-        if (s->kind != O_BSS && (s->h->offset > len || s->h->size > len - s->h->offset)) return refuse(l, "damaged object", o->in->name);
+        if (!EMPTY(s->kind) && (s->h->offset > len || s->h->size > len - s->h->offset)) return refuse(l, "damaged object", o->in->name);
         if (s->h->reloff > len || s->h->nreloc > (len - s->h->reloff) / sizeof(struct relocation_info)) return refuse(l, "damaged object", o->in->name);
         if ((int)s->h->nreloc > most) most = (int)s->h->nreloc;
     }
@@ -295,7 +303,7 @@ static bool read_object(Link *l, Obj *o, bool together) {
 
 static const uint8_t *bytes_of(Link *l, const Atom *a) {
     const Sect *s = &l->objs[a->obj].sects[a->sect];
-    return s->kind == O_BSS ? NULL : l->objs[a->obj].d + s->h->offset + a->from;
+    return EMPTY(s->kind) ? NULL : l->objs[a->obj].d + s->h->offset + a->from;
 }
 /* The first relocation at or after a place in a section. */
 static int first_rel(const Sect *s, uint32_t at) {
@@ -392,6 +400,10 @@ static bool relocate(Link *l, Atom *a, uint8_t *out, const LinkOptions *opt) {
             t.off = (int64_t)(to - o->sects[l->atoms[t.atom].sect].h->addr) - l->atoms[t.atom].from;
         } else return refuse(l, "a relocation without a symbol", o->in->name);
         bool outside = t.global != NONE;
+        if (r.r_type == ARM64_RELOC_TLVP_LOAD_PAGE21 || r.r_type == ARM64_RELOC_TLVP_LOAD_PAGEOFF12) {
+            if (outside || t.header || l->objs[l->atoms[t.atom].obj].sects[l->atoms[t.atom].sect].kind != O_THREAD_VARS) return refuse(l, "a thread's variable of the system", o->in->name);
+            r.r_type = r.r_type == ARM64_RELOC_TLVP_LOAD_PAGE21 ? ARM64_RELOC_GOT_LOAD_PAGE21 : ARM64_RELOC_GOT_LOAD_PAGEOFF12;  /* the same two instructions */
+        }
         if (!out) {
             if (outside) {
                 Global *g = &l->globals[t.global];
@@ -412,6 +424,12 @@ static bool relocate(Link *l, Atom *a, uint8_t *out, const LinkOptions *opt) {
         switch (r.r_type) {
         case ARM64_RELOC_UNSIGNED:
             if (width != 8) return refuse(l, "a short pointer", o->in->name);
+            if (s->kind == O_THREAD_VARS && (uint32_t)r.r_address % 24 == 16) {  /* where in the block of a thread it is */
+                int kind = outside || t.header ? O_REFUSE : l->objs[l->atoms[t.atom].obj].sects[l->atoms[t.atom].sect].kind;
+                if (kind != O_THREAD_DATA && kind != O_THREAD_BSS) return refuse(l, "a thread's variable of an unknown form", o->in->name);
+                if (out) { uint64_t v = to + (r.r_extern ? load(in + at, 8) : 0) - l->threads_at; memcpy(out + at, &v, 8); }
+                break;
+            }
             if (at % 4 || (outs[s->kind].segment == 0)) return refuse(l, "a pointer in code", o->in->name);
             if (out) {
                 uint64_t more = r.r_extern ? load(in + at, 8) : 0;
@@ -676,7 +694,8 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
         if (s->h->align > align[a->out]) align[a->out] = s->h->align;
         PUSH(l, members[a->out], member_count[a->out], member_cap[a->out], i);
     }
-    bool has_const = size[O_GOT] || size[O_CONST_DATA], has_data = size[O_DATA] || size[O_BSS];
+    bool has_const = size[O_GOT] || size[O_CONST_DATA], has_data = size[O_DATA] || size[O_THREAD_VARS] || size[O_THREAD_DATA] || size[O_THREAD_BSS] || size[O_BSS];
+    align[O_THREAD_DATA] = align[O_THREAD_BSS] = align[O_THREAD_DATA] > align[O_THREAD_BSS] ? align[O_THREAD_DATA] : align[O_THREAD_BSS];
     int sections = 0, segs = 0, seg_of[3] = {0, NONE, NONE};
     for (int i = 0; i < O_COUNT; ++i) sections += size[i] != 0;
     seg_of[0] = segs++;
@@ -698,19 +717,19 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
         uint64_t end = at = seg_addr[s];
         for (int i = O_GOT; i <= O_BSS; ++i) if (outs[i].segment == g && size[i]) {
             at = up(at, 1ull << align[i]); addr[i] = at; at += size[i];
-            if (i != O_BSS) end = at;
+            if (!EMPTY(i)) end = at;
         }
         seg_size[s] = up(at - seg_addr[s], PAGE); seg_file[s] = up(end - seg_addr[s], PAGE);
     }
     for (int i = 0; i < l->atom_count; ++i) if (l->atoms[i].live && l->atoms[i].same == NONE) l->atoms[i].addr += addr[l->atoms[i].out];
-    l->got_at = addr[O_GOT]; l->stubs_at = addr[O_STUBS];
+    l->got_at = addr[O_GOT]; l->stubs_at = addr[O_STUBS]; l->threads_at = size[O_THREAD_DATA] ? addr[O_THREAD_DATA] : addr[O_THREAD_BSS];
     uint64_t data_end = seg_off[segs - 1] + seg_file[segs - 1];
 
     /* Then the content. */
     uint8_t *file = calloc(1, data_end ? data_end : 1);
     if (!file) return refuse(l, "out of memory", NULL);
     bool ok = true;
-    for (int i = 0; ok && i < O_COUNT; ++i) for (int k = 0; ok && i != O_BSS && k < member_count[i]; ++k) {
+    for (int i = 0; ok && i < O_COUNT; ++i) for (int k = 0; ok && !EMPTY(i) && k < member_count[i]; ++k) {
         Atom *a = &l->atoms[members[i][k]];
         uint8_t *to = file + seg_off[seg_of[outs[i].segment]] + (a->addr - seg_addr[seg_of[outs[i].segment]]);
         memcpy(to, bytes_of(l, a), a->size);
@@ -796,7 +815,7 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
     uint8_t *p = file;
 #define WRITE(...) do { __VA_ARGS__; memcpy(p, &c, sizeof(c)); p += sizeof(c); } while (0)
     WRITE(struct mach_header_64 c = {MH_MAGIC_64, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL, MH_EXECUTE, (uint32_t)(segs + 2 + 10 + (opt->curl != 0)), (uint32_t)commands,
-        MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE, 0});
+        MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE | (size[O_THREAD_VARS] ? MH_HAS_TLV_DESCRIPTORS : 0), 0});
     WRITE(struct segment_command_64 c = {.cmd = LC_SEGMENT_64, .cmdsize = sizeof(c), .segname = SEG_PAGEZERO, .vmsize = BASE});
     for (int g = 0; g <= 2; ++g) {
         int s = seg_of[g], n = 0;
@@ -806,7 +825,7 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
             .fileoff = seg_off[s], .filesize = seg_file[s], .maxprot = g ? 3 : 5, .initprot = g ? 3 : 5, .nsects = (uint32_t)n, .flags = g == 1 ? SG_READ_ONLY : 0};
             memcpy(c.segname, g == 0 ? "__TEXT" : g == 1 ? "__DATA_CONST" : "__DATA", g == 0 ? 6 : g == 1 ? 12 : 6));
         for (int i = 0; i < O_COUNT; ++i) if (outs[i].segment == g && size[i])
-            WRITE(struct section_64 c = {.addr = addr[i], .size = size[i], .offset = i == O_BSS ? 0 : (uint32_t)(seg_off[s] + addr[i] - seg_addr[s]), .align = align[i], .flags = outs[i].flags,
+            WRITE(struct section_64 c = {.addr = addr[i], .size = size[i], .offset = EMPTY(i) ? 0 : (uint32_t)(seg_off[s] + addr[i] - seg_addr[s]), .align = align[i], .flags = outs[i].flags,
                 .reserved1 = i == O_GOT ? (uint32_t)l->stub_count : 0, .reserved2 = i == O_STUBS ? 12 : 0};
                 memcpy(c.sectname, outs[i].sect, strlen(outs[i].sect)); memcpy(c.segname, outs[i].seg, strlen(outs[i].seg)));
     }
