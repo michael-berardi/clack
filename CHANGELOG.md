@@ -55,6 +55,8 @@
 - `to_uppercase` and `to_lowercase` change every letter that has another case. They changed only a to z. `to_upper` and `to_lower` still do.
 
 ### Fixed
+- `clack cache gc` during a build could take away the runtime that the build was about to link (`no such file or directory: ..libclack_rt.a`). It waits for the builds that use the cache now, and leaves the programs that `clack run` has started.
+- An arm of `join!` that reads a number which another arm changes is refused, as in Rust. It read the number as it had been before.
 - `v.iter().take(2).chain(w)` left out all of `w`; so did `take_while`, `map_while`, `scan` and `zip` before a `chain`.
 - A trait implemented for `&T`, `&mut T` or `Box<T>` as well as for `T`: a method call takes the one that Rust takes, also in generic functions and through `dyn`.
 - A `&mut dyn Trait` can be returned, kept in a struct and given to a generic function.
