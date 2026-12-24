@@ -689,6 +689,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
         const TypeExpr *t=e->known; while (t && t->kind==TY_INFER) t=t->inner;
         if (t && t->kind==TY_REF && !t->is_mut) { t=t->inner; while (t && t->kind==TY_INFER) t=t->inner; if (t && t->kind==TY_NAMED && eq(t->name,"String")) return; }
     }
+    if (eq(want,"&mut &str") && eq(got,"&mut &String") && e->kind==EXPR_UNARY && e->rhs && e->rhs->kind==EXPR_IDENT) return;  /* `swap(&mut a, &mut b)` of two `&String`, whose names hold the text itself */
     if (!strncmp(want,"&&",2) && !strncmp(got,"&&",2)) {  /* `&&w[0]`, of a list of texts */
         const char *a=want,*b=got; while (*a=='&' && *b=='&' && strncmp(a,"&mut ",5) && strncmp(b,"&mut ",5)) a++,b++;
         if (unknown((char *)b) || ((eq(a,"str") || eq(a,"String")) && (eq(b,"str") || eq(b,"String")))) return;
