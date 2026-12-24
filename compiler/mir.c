@@ -2168,7 +2168,7 @@ static void assigned(Lower *l,TypeExpr *want,Expr *e) {
     if (!one || !e || l->d->error_count) return;
     bool sum=e->kind==EXPR_BINARY && (e->op==TOK_PLUS || e->op==TOK_MINUS || e->op==TOK_STAR || e->op==TOK_SLASH || e->op==TOK_PERCENT || e->op==TOK_AMP || e->op==TOK_PIPE || e->op==TOK_CARET);
     if (sum || (e->kind==EXPR_BINARY && (e->op==TOK_SHL || e->op==TOK_SHR))) {  /* as wide as what is in it, a literal as wide as needed */
-        assigned(l,want,e->lhs); if (sum) assigned(l,want,e->rhs);
+        for (int i=0;i<1+sum;i++) { Expr *one_=i?e->rhs:e->lhs; if (*ty(one_)!='&' || !untold(ty(one_))) assigned(l,want,one_); }  /* `*o = b + 1.0` of a b that is lent: what it refers to counts */
         return;
     }
     if (e->kind==EXPR_UNARY && e->op==TOK_MINUS && operand(e) && operand(e)->kind!=EXPR_INT) { assigned(l,want,operand(e)); return; }
