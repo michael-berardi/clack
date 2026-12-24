@@ -2077,13 +2077,15 @@ static char *block(Sema *s,Expr *e) {
             char *decl=st->let_type?type(s,st->let_type):init;
             to_make(s,st->let_init,st->let_type,false);
             check_type(s,st->let_init,decl,init);
+            int goes=0;  /* asked before the name is there: in `let it = it.clone();` the second is the one before */
+            if (!chain && !st->let_type && st->let_init && st->let_init->kind==EXPR_METHOD_CALL) { ClosureEnv env=closure_env(s); goes=clack_iterates(&env,st->let_init); }
             pattern(s,st->let_pat,unknown(decl)?init:decl,st->parted,false,st->let_mut);
             if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && !covers(s,&st->let_pat,1,unknown(decl)?init:decl,st->let_init?st->let_init->known:NULL,NULL,0))
                 error(s,"CL3004",st->let_pat->span,"this pattern does not match every value; use `let .. else`, `if let` or `match`",NULL);
             bool any=false;
             if (!st->let_init && s->env!=before) s->env->late=true;
             if (st->let_type && st->let_pat && st->let_pat->kind==PAT_IDENT && s->env!=before) s->env->full=st->let_type;
-            if (!chain && !st->let_type && st->let_init && st->let_init->kind==EXPR_METHOD_CALL) { ClosureEnv env=closure_env(s); int is=clack_iterates(&env,st->let_init); chain=is!=0; turned|=is==2; }  /* `let it = v.iter();`: gone through later */
+            if (goes) { chain=true; turned|=goes==2; }  /* `let it = v.iter();`: gone through later */
             if ((chain || turned) && s->env!=before) s->env->chain=turned?2:1;
             if (st->let_init && st->let_init->kind==EXPR_CLOSURE && s->env!=before) s->env->closure=st->let_init;
             if (!st->let_type && s->env!=save && s->env!=before && still_open(s,st->let_init,NULL,&any)) s->env->open=st;
