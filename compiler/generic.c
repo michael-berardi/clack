@@ -1504,7 +1504,7 @@ static bool walks(G *g, Expr *e);
 static bool goes_through(Expr *e) {
     static const char *const steps[] = {"iter","iter_mut","into_iter","map","filter","filter_map","flat_map","flatten","enumerate","rev","take","skip","take_while","skip_while","map_while","step_by","chain","zip","cloned","copied","inspect","peekable","fuse",NULL};
     if (!e || e->kind != EXPR_METHOD_CALL) return false;
-    for (int i = 0; steps[i]; ++i) if (eq(name_of(e), steps[i])) return true;
+    for (int i = 0; steps[i]; ++i) if (eq(name_of(e), steps[i])) return e->arg_count || !eq(steps[i], "take");  /* `cell.take()` is none */
     return false;
 }
 /* `unzip` and `partition` into a pair of which one is no list: two lists first, and each is handed over one by one. */
@@ -1734,6 +1734,15 @@ static bool walks_before(G *g, Expr *e, int lets) {
     return false;
 }
 static bool walks(G *g, Expr *e) { return walks_before(g, e, g->untold_count); }
+/* What a field gets: an iterator in one whose type is a parameter stays one, `Pairs { it: v.iter() }`. */
+static T *give_field(G *g, Expr *e, T *of, T *to, Item *it, Sub *s) {
+    if (!of || of->kind != TY_PARAM || !is_open(resolve(to)) || resolve(to)->name) return give(g, e, to);
+    bool asked = asks_each(g, it, s, to);
+    if (!asked && !walks(g, e)) return give(g, e, to);
+    T *t = infer(g, e, NULL), *in = plain(t), *on = e->kind == EXPR_METHOD_CALL && callee(e) ? plain(callee(e)->known) : NULL;
+    if (asked || (in && element(in) && (in->kind != TY_ARRAY || eq(name_of(e), "into_iter")) && !(on && type_item(g, on) && !in_library(g, type_item(g, on))))) t = one_by_one(g, e, t);
+    coerce(g, e, t, to); return t;
+}
 /* `boxed.take(4)`: a method that takes `self`, of the impl for a `Box`, gets the Box and not what is in it. */
 static bool whole_box(const Found *f) { return f->im && f->im->trait && is(resolve(f->im->of), "Box") && f->fn->param_count && f->fn->params[0].is_self && !f->fn->params[0].self_ref && !f->fn->self_in_box; }
 static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
@@ -2447,7 +2456,7 @@ static T *call(G *g, Expr *e, T *want) {
             T *t = eq(n, "Self") ? g->self : inst(g, named(g, n, 0, NULL, NULL), NULL);
             if (want) try_unify(g, t, plain(want));
             Sub *s = type_sub(g, it, t);
-            for (int i = 0; i < e->arg_count; ++i) give(g, e->args[i], i < it->field_count ? inst(g, it->fields[i].type, s) : NULL);
+            for (int i = 0; i < e->arg_count; ++i) { if (i < it->field_count) give_field(g, e->args[i], it->fields[i].type, inst(g, it->fields[i].type, s), it, s); else give(g, e->args[i], NULL); }
             struct Site *st = site(g, f); st->what = DO_TYPE; st->type = t; f->known = t;
             return t;
         }
@@ -2943,14 +2952,15 @@ static T *infer_any(G *g, Expr *e, T *want) {
         if (want && it) try_unify(g, t, plain(want));
         Sub *s = it ? type_sub(g, it, t) : NULL;
         for (int i = 0; i < e->field_count; ++i) {
-            T *to = NULL;
+            T *to = NULL, *of = NULL;
             for (int k = 0; k < count; ++k) if (eq(fields[k].name, e->fields[i].name)) {
                 to = inst(g, fields[k].type, s); T *p = fields[k].type; Expr *f = e->fields[i].value;
                 if (p->kind == TY_PARAM && f && (f->kind == EXPR_CLOSURE || f->kind == EXPR_PATH || f->kind == EXPR_IDENT)) for (int q = 0; q < it->bound_count; ++q) if (it->bounds[q].of->kind == TY_PARAM && eq(it->bounds[q].of->name, p->name) && callable(it->bounds[q].trait->name)) {
                     T *asks = inst(g, it->bounds[q].trait, s); library_fn(g, f, asks); if (f->kind == EXPR_CLOSURE) g->hint = asks;
                 }
+                of = p;
             }
-            give(g, e->fields[i].value, to);
+            give_field(g, e->fields[i].value, of, to, it, s);
         }
         if (e->rhs) give(g, e->rhs, t);
         if (it) { struct Site *st = site(g, e); st->what = DO_TYPE; st->type = t; }
@@ -4172,6 +4182,8 @@ static void assume(G *g, T *of, T *trait, int deep) {
     r->args = args; r->arg_count = n;
     Impl *im = NEW(Impl); *im = (Impl){.it = t, .trait = t, .of = of, .ref = r, .assumed = true};
     known_impl(g, im);
+    Item *is = type_item(g, of);
+    if (eq(last(t->name), "Copy") && is && is->check_only && !is->is_copy && is->field_count == 1 && eq(is->fields[0].name, "is__")) { is->is_copy = true; is->fields[0].type = named(g, "u8", 0, NULL, NULL); }  /* `where I::Item: Copy` */
     for (int i = 0; i < t->method_count; ++i) {
         Item *a = t->methods[i];
         if (a->kind != ITEM_TYPE_ALIAS || trait_bind(r, a->name)) continue;

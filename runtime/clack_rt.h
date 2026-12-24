@@ -808,6 +808,7 @@ extern const ClackStopOps *clack_stop_ops;
 /* What a function has at hand that has a `drop`, in a program with tasks: where a task panics, it runs for each, the newest first. */
 typedef struct ClackKept { struct ClackKept *up; void *at; void (*end)(void *); } ClackKept;
 extern _Thread_local ClackKept *clack_kept;
+extern _Thread_local int clack_panicking;  /* this task has panicked, and drops what it holds */
 extern _Thread_local int clack_half_done;  /* a `drop` of the program runs, or a list is being sorted: what it works on is not touched after a panic */
 /* `list`: where this thread has it, which a function looks up once; NULL where it did not. What is made last goes first, so letting go of
  * one lets go of all that came after it. */

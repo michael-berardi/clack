@@ -1,0 +1,1 @@
+trait A { type T; fn g(&self) -> Self::T; } fn f<K>(k: K) -> [K::T; 2] where K: A, K::T: Copy { let x = k.g(); [x, x] } fn h<K: A>(k: K) -> K::T where K::T: Copy + std::ops::Add<Output = K::T> { let x = k.g(); let y = x; x + y } struct S; impl A for S { type T = i64; fn g(&self) -> i64 { 21 } } fn main() { println!("{:?} {}", f(S), h(S)); }
