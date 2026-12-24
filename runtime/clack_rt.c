@@ -3563,10 +3563,29 @@ ClackString clack_io_read_stdin(void) {
     return out;
 }
 
-void clack_io_print(ClackString s) { if (s.len) fwrite(s.data, 1, s.len, stdout); }
-void clack_io_println(ClackString s) { clack_io_print(s); fputc('\n', stdout); }
-void clack_io_eprint(ClackString s) { if (s.len) fwrite(s.data, 1, s.len, stderr); }
-void clack_io_eprintln(ClackString s) { clack_io_eprint(s); fputc('\n', stderr); }
+/* As in Rust, SIGPIPE is ignored from the start, and a write to a pipe that nobody reads gives an error. What `println!` writes has nobody to
+ * give it to: there the signal ends the program after all, so that `program | head -1` comes to an end, unless it was ignored before. */
+#ifdef CLACK_OS_WINDOWS
+static void nobody_reads(FILE *f) { (void)f; }
+static void ignore_sigpipe(void) {}
+#else
+static bool sigpipe_ends;
+static void nobody_reads(FILE *f) {
+    if (!ferror(f)) return;
+    if (errno == EPIPE && sigpipe_ends) { signal(SIGPIPE, SIG_DFL); raise(SIGPIPE); }
+    clearerr(f);
+}
+static void ignore_sigpipe(void) {
+    struct sigaction was;
+    if (sigaction(SIGPIPE, NULL, &was) || was.sa_handler != SIG_DFL) return;
+    sigpipe_ends = true;
+    signal(SIGPIPE, SIG_IGN);
+}
+#endif
+void clack_io_print(ClackString s) { if (s.len) { fwrite(s.data, 1, s.len, stdout); nobody_reads(stdout); } }
+void clack_io_println(ClackString s) { clack_io_print(s); fputc('\n', stdout); nobody_reads(stdout); }
+void clack_io_eprint(ClackString s) { if (s.len) { fwrite(s.data, 1, s.len, stderr); nobody_reads(stderr); } }
+void clack_io_eprintln(ClackString s) { clack_io_eprint(s); fputc('\n', stderr); nobody_reads(stderr); }
 void clack_io_flush(void) { fflush(stdout); fflush(stderr); }
 
 bool clack_io_read_line(ClackString *out) {
@@ -3992,6 +4011,7 @@ static char **rt_argv;
 void clack_rt_init(int argc, char **argv) {
     rt_argc = argv ? argc : 0;
     rt_argv = argv;
+    ignore_sigpipe();
 #ifdef CLACK_OS_WINDOWS
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
