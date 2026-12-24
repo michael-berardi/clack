@@ -31,6 +31,9 @@ for how in "" "--release" "--strip" "--release --strip"; do
   fi
   ! LC_ALL=C strings -a a | grep -F '.clack-' | grep -v '^%s\.clack-XXXXXX$' || fail "the folder a build worked in is named with '$how'"
 done
+# A function for C stands before `main` in the object: the program still starts with `main`.
+printf 'pub extern "C" fn before() -> i32 { 7 }\nfn main() { println!("main {}", before()); }\n' > c.cl
+for how in "" "--release"; do "$clack" build --no-cache $how -o a c.cl > log 2>&1 && [ "$(./a)" = "main 7" ] || fail "where a program starts, with '$how'"; done
 echo "ok   strip, objcopy, the same twice, no temporary folder"
 
 # A first build must not compile the runtime and start the system's linker: that is three times as slow, and nothing else shows it.

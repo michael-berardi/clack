@@ -666,7 +666,9 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
     }
     int entry = global_named(l, "_main");
     if (l->globals[entry].obj == NONE) return refuse(l, "undefined symbol", "_main");
-    int main_atom = l->objs[l->globals[entry].obj].sym_atom[l->globals[entry].sym];
+    Target start;  /* not always the start of a piece: an object can be one as a whole, with a function of the program before it */
+    if (!symbol_target(l, l->globals[entry].obj, l->globals[entry].sym, &start)) return false;
+    int main_atom = start.atom;
     reach(l, main_atom);
     for (int i = 0; opt->debug && i < l->atom_count && !l->atoms[i].obj; ++i) reach(l, i);
     for (int i = 0; i < l->work_count; ++i) {
@@ -842,7 +844,7 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
     uint8_t *uuid = p + 8;
     WRITE(struct uuid_command c = {.cmd = LC_UUID, .cmdsize = sizeof(c)});
     WRITE(struct build_version_command c = {LC_BUILD_VERSION, sizeof(c), PLATFORM_MACOS, l->objs[0].minos, l->objs[0].sdk ? l->objs[0].sdk : l->objs[0].minos, 0});
-    WRITE(struct entry_point_command c = {LC_MAIN, sizeof(c), l->atoms[main_atom].addr - BASE, 0});
+    WRITE(struct entry_point_command c = {LC_MAIN, sizeof(c), address(l, &start) - BASE, 0});
     NAMED(struct dylib_command, libsystem, {.cmd = LC_LOAD_DYLIB, .dylib = {.name.offset = sizeof(struct dylib_command), .timestamp = 2, .current_version = 0x05000000, .compatibility_version = 0x10000}});
     if (opt->curl) NAMED(struct dylib_command, libcurl, {.cmd = LC_LOAD_DYLIB, .dylib = {.name.offset = sizeof(struct dylib_command), .timestamp = 2, .current_version = 0x90000, .compatibility_version = 0x70000}});
     WRITE(struct linkedit_data_command c = {LC_FUNCTION_STARTS, sizeof(c), e0 + fix_size, start_size});

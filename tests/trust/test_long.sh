@@ -16,7 +16,7 @@ P
 printf 'made once\n13276 700 700 700\n' > "$tmp/want"   # what rustc's program prints
 for how in "" --release; do
   "$clack" build -v $how -o "$tmp/long" "$tmp/long.cl" > "$tmp/said" 2>&1 || { tail -5 "$tmp/said"; exit 1; }
-  [ -z "$how" ] || grep -q 'unit1\.o' "$tmp/said" || { echo "not compiled in parts"; exit 1; }
+  [ -z "$how" ] || grep -q 'part1\.o\|unit1\.o' "$tmp/said" || { echo "not compiled in parts"; exit 1; }
   if grep 'warning:' "$tmp/said"; then exit 1; fi
   "$tmp/long" > "$tmp/got"; diff "$tmp/want" "$tmp/got"
 done
