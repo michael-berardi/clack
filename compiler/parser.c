@@ -22,6 +22,7 @@ static void *grow(Arena *arena, void *old, int count, size_t width) {
     ++(count); \
 } while (0)
 
+#define APPENDTO(arena, list, count, value) do { (list) = grow((arena), (list), (count), sizeof(*(list))); (list)[(count)] = (value); ++(count); } while (0)
 /* The items that stand in a function: each has a name of its own in the module, and `name` where it was written. */
 typedef struct Inner {
     struct Inner *up;
@@ -1320,13 +1321,19 @@ static Expr *path_to(Parser *p, const char *first, const char *second, const cha
     APPEND(p, p->module->paths, p->module->path_count, e);
     return e;
 }
+static bool is_word(char c) { return isalnum((unsigned char)c) || c == '_'; }
 static Expr *task_call(Parser *p, const char *what, Expr *arg, Span at) {
     Expr *e = call_of(p, path_to(p, "std", "task", what, at), at);
     if (arg) APPEND(p, e->args, e->arg_count, arg);
     return e;
 }
-static bool is_task_path(const Expr *e, const char *what) {
+static bool is_task_path(const Parser *p, const Expr *e, const char *what) {
+    if (e && e->kind == EXPR_IDENT && !e->path_len && e->str_val && !strcmp(e->str_val, what)) {  /* after `use std::task::timeout;` */
+        for (int i = 0; i < p->module->item_count; ++i) { const Item *u = p->module->items[i]; const char *at = u->kind == ITEM_USE && u->use_path && !strncmp(u->use_path, "std::", 5) && strstr(u->use_path, "task::") ? strstr(u->use_path, what) : NULL; size_t n = strlen(what); if (at && !is_word(at[-1]) && !is_word(at[n])) return true; }
+        return false;
+    }
     if (!e || e->kind != EXPR_PATH || e->path_len < 2 || e->path_len > 3) return false;
+    if (e->path_len == 2 && !strcmp(e->path_segs[0], "time") && !strcmp(e->path_segs[1], what)) for (int i = 0; i < p->module->item_count; ++i) { const Item *u = p->module->items[i]; if (u->kind == ITEM_USE && u->use_path && !strncmp(u->use_path, "std::", 5) && (strstr(u->use_path, "task as time") || strstr(u->use_path, "self as time"))) return true; }
     return !strcmp(e->path_segs[e->path_len - 2], "task") && !strcmp(e->path_segs[e->path_len - 1], what);
 }
 static char *temporary(Parser *p, const char *what) {
@@ -1397,7 +1404,7 @@ static Expr *spawned(Parser *p, Expr *call) {
         leaves = e->kind == EXPR_TRY || e->kind == EXPR_RETURN;
     no_exits(p, leaves, arg);
     call->args[0] = lift(p, arg, true);
-    call->callee = path_to(p, "std", "task", call->callee->path_segs[call->callee->path_len - 1], call->callee->span);
+    call->callee = path_to(p, "std", "task", call->callee->path_len ? call->callee->path_segs[call->callee->path_len - 1] : call->callee->str_val, call->callee->span);
     call->spawns = true;
     if (!before->stmt_count) return call;
     before->tail_expr = call;
@@ -2194,9 +2201,10 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         arguments(p, e, TOK_RPAREN);
         const char *f = left->path_len ? left->path_segs[left->path_len - 1] : left->kind == EXPR_IDENT ? left->str_val : NULL;
         if (f && e->arg_count == 1 && !strcmp(f, "spawn")) p->module->abstract = true;  /* a thread with a closure */
-        if (e->arg_count == 1 && (is_task_path(left, "spawn") || is_task_path(left, "spawn_blocking")))
+        if (e->arg_count == 1 && (is_task_path(p, left, "spawn") || is_task_path(p, left, "spawn_blocking")))
             return spawned(p, finish(p, e));
-        if (e->arg_count == 2 && is_task_path(left, "timeout")) {
+        if (e->arg_count == 1 && is_task_path(p, left, "block_on")) return awaited(p, e->args[0]);
+        if (e->arg_count == 2 && is_task_path(p, left, "timeout")) {
             no_exits(p, p->exits != before, finish(p, e));
             return timed(p, finish(p, e));
         }
@@ -2581,12 +2589,54 @@ static void top_level(Parser *p) {
     } else next_item(p, &m->items, &m->item_count, false);
 }
 
+/* Names of tokio, as std::task and the rest of the library have them: `tokio::sync::mpsc` is `std::task::mpsc`. The same for tauri::async_runtime. */
+static bool token_is(const TokenList *t, int i, const char *s) { return i < t->count && t->items[i].len == strlen(s) && !memcmp(t->items[i].text, s, t->items[i].len); }
+static void put_word(Arena *arena, TokenList *out, const Token *at, TokenKind k, const char *s) { Token t = *at; t.kind = k; t.text = arena_strdup(arena, s); t.len = strlen(s); APPENDTO(arena, out->items, out->count, t); }
+static int task_name(Arena *arena, const TokenList *in, int i, TokenList *out) {  /* what follows `tokio::`; the next token */
+    const Token *at = &in->items[i]; bool more = in->items[i + 1].kind == TOK_COLONCOLON;
+    if (token_is(in, i, "time") && more && in->items[i + 2].kind == TOK_LBRACE) {  /* `time::{self, Duration}` */
+        put_word(arena, out, at, TOK_IDENT, "task");
+        do {
+            ++i; APPENDTO(arena, out->items, out->count, in->items[i]);
+            if (token_is(in, i, "self") && in->items[i + 1].kind != TOK_AS) { put_word(arena, out, at, TOK_AS, "as"); put_word(arena, out, at, TOK_IDENT, "time"); }
+        } while (in->items[i].kind != TOK_RBRACE && in->items[i].kind != TOK_EOF);
+        return i + 1;
+    }
+    if (token_is(in, i, "sync") || token_is(in, i, "task") || (token_is(in, i, "time") && more)) put_word(arena, out, at, TOK_IDENT, "task");
+    else if (token_is(in, i, "time")) { put_word(arena, out, at, TOK_IDENT, "task"); put_word(arena, out, at, TOK_AS, "as"); put_word(arena, out, at, TOK_IDENT, "time"); }
+    else if (token_is(in, i, "process") || token_is(in, i, "fs") || token_is(in, i, "io") || token_is(in, i, "net")) APPENDTO(arena, out->items, out->count, *at);
+    else { put_word(arena, out, at, TOK_IDENT, "task"); put_word(arena, out, at, TOK_COLONCOLON, "::"); APPENDTO(arena, out->items, out->count, *at); }
+    return i + 1;
+}
+static const TokenList *task_names(Arena *arena, const TokenList *in) {
+    bool any = false;
+    for (int i = 0; i + 2 < in->count && !any; ++i) any = in->items[i].kind == TOK_IDENT && (token_is(in, i, "tokio") || token_is(in, i, "async_runtime"));
+    if (!any) return in;
+    TokenList *out = arena_alloc(arena, sizeof(*out)); *out = *in; out->items = NULL; out->count = 0;
+    for (int i = 0; i < in->count;) {
+        const Token *t = &in->items[i];
+        bool root = t->kind == TOK_IDENT && !(i && in->items[i - 1].kind == TOK_DOT) && i + 2 < in->count && in->items[i + 1].kind == TOK_COLONCOLON;
+        if (root && token_is(in, i, "tauri") && token_is(in, i + 2, "async_runtime")) { put_word(arena, out, t, TOK_IDENT, "std"); put_word(arena, out, t, TOK_COLONCOLON, "::"); put_word(arena, out, t, TOK_IDENT, "task"); i += 3; continue; }
+        if (!root || !token_is(in, i, "tokio") || token_is(in, i + 2, "main") || token_is(in, i + 2, "test")) { APPENDTO(arena, out->items, out->count, *t); ++i; continue; }
+        put_word(arena, out, t, TOK_IDENT, "std"); APPENDTO(arena, out->items, out->count, in->items[i + 1]); i += 2;
+        if (in->items[i].kind != TOK_LBRACE) { i = task_name(arena, in, i, out); continue; }
+        int deep = 0;
+        do {
+            TokenKind k = in->items[i].kind; bool first = deep == 1 && (in->items[i - 1].kind == TOK_LBRACE || in->items[i - 1].kind == TOK_COMMA);
+            if (first && k == TOK_IDENT) { i = task_name(arena, in, i, out); continue; }
+            deep += k == TOK_LBRACE ? 1 : k == TOK_RBRACE ? -1 : 0; APPENDTO(arena, out->items, out->count, in->items[i]); ++i;
+        } while (deep && i < in->count);
+    }
+    return out;
+}
+
 ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
                        const char *mod_name, DiagList *diags) {
     if (!tokens || !tokens->count || tokens->items[tokens->count-1].kind != TOK_EOF) {
         diag_add(diags, DIAG_ERROR, "CL2001", (Span){file_id,0,0,1,1}, "incomplete token stream", NULL);
         return NULL;
     }
+    tokens = task_names(arena, tokens);
     ModuleAst *m = arena_alloc(arena, sizeof(*m));
     m->file_id = file_id;
     m->name = arena_strdup(arena, mod_name ? mod_name : "root");

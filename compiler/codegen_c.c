@@ -3676,7 +3676,7 @@ static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *
         }
         /* What a lock guards stays where it is when the guard goes: only the lock is given back. */
         Text of=d->value.type; while (result(of) || option(of)) of=arg(g,of,0);
-        Item *it=user_type(g,of); bool guard=it && (starts(it->name,"MutexGuard_") || starts(it->name,"Ref_") || starts(it->name,"RefMut_")) && it->span.file_id>=0 && starts(file(g,it->span),"clack/");
+        Item *it=user_type(g,of); bool guard=it && (starts(it->name,"MutexGuard_") || starts(it->name,"TaskGuard_") || starts(it->name,"Ref_") || starts(it->name,"RefMut_")) && it->span.file_id>=0 && starts(file(g,it->span),"clack/");
         if (named || (!asked && !guard && may_keep(g,e))) { if (named) return; continue; }
         asked|=!guard; drop(g,d->value); zero(g,d->value);
     }

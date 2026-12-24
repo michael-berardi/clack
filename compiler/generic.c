@@ -1839,6 +1839,9 @@ static T *task_call(G *g, Expr *e, const char *n) {
         return both;
     }
     if (!e->arg_count || (strncmp(n, "__", 2) && !eq(n, "join"))) return spelled(g, clack_library_type(fmt(g, "task::%s", n)));
+    if (eq(n, "__deadline_push") && is(plain(e->args[0]->known), "Duration__std")) {  /* `timeout(Duration::from_secs(2), ..)` */
+        Expr *ms = name_expr(g, "task__ms__", e->span); ms->names_item = true; e->args[0] = call_expr(g, ms, e->args[0], e->span); infer(g, e->args[0], NULL); return unit(g);
+    }
     T *of = e->args[0]->known, *t = open(g, NULL);
     if (!is_open(plain(of))) { T *gives = task_gives(g, n, of); return gives ? gives : t; }
     later(g, (Wait){.what = WAIT_TASK, .of = of, .name = n, .result = t, .e = e, .at = e->span});

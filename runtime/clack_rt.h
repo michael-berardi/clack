@@ -782,6 +782,7 @@ typedef struct ClackStopOps {
     void (*unwatch)(void);                      /* after unlocking it */
     bool (*cond_wait)(void *cond, void *mutex, int64_t until_ns); /* false when stopped; until: monotonic, 0 for no end */
     void (*panicked)(const char *message);      /* ends the task that panics; comes back where there is none */
+    void (*holds)(int64_t lock, void (*give)(int64_t), bool taken);  /* a lock that is given back when the task that has it panics */
 } ClackStopOps;
 extern const ClackStopOps *clack_stop_ops;
 #if defined(__GNUC__) || defined(__clang__)

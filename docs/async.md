@@ -30,14 +30,18 @@ async fn main() {
 | `spawn_blocking(move \|\| ..)` | `task::spawn_blocking(..)` |
 | `std::thread::spawn(move \|\| ..)`, `handle.join()` | the same, with a closure or an `fn() -> T`; it is a task like the others, so a panic is an `Err` for who waits, and it has `abort` and `.await` |
 | `handle.await`, `handle.abort()`, `handle.is_finished()` | the same; `.await` gives `Result<T, String>`; also `task::join(handle)` |
-| `tokio::time::timeout(d, op)` | `task::timeout(milliseconds, op)`, gives `Result<T, String>` |
-| `tokio::time::sleep(d)`, `interval` | `std::time::sleep_ms(milliseconds)`, in a loop for an interval |
+| `tokio::time::timeout(d, op)` | `task::timeout(d, op)` with a `Duration` or a number of milliseconds, gives `Result<T, String>` |
+| `tokio::time::sleep(d)`, `sleep_until`, `interval` | `std::task::sleep(d)`, `sleep_until`, `interval`; also `std::time::sleep_ms(milliseconds)` |
+| `sync::Mutex`, `RwLock` | `std::task::Mutex`, `RwLock`: `lock().await` gives the guard, and can be stopped; `const_new` for a `static` |
+| `block_on(op)` | `std::task::block_on(op)` |
 | `join!(a, b)` | `join!(a, b)`, gives a tuple |
 | `select! { x = a => .., }` | the same, with `biased;`, without guards and `else` |
 | `sync::mpsc::channel::<T>(n)`, `unbounded_channel` | `std::task::mpsc`, the same names |
 | `sync::oneshot`, `broadcast`, `watch` | `std::task::oneshot`, `broadcast`, `watch` |
 | `sync::Semaphore` | `std::task::Semaphore`, also `static GATE: Semaphore = Semaphore::const_new(4);` |
-| `tokio::process`, `tokio::net`, `tokio::fs` | `std::process`, `std::net`, `std::fs` |
+| `tokio::process`, `tokio::net`, `tokio::fs` | `std::process`, `std::net`, `std::fs`; `Command::output()`, `status()` and `Child::wait()` stop when the time is up, and with `kill_on_drop(true)` the program ends then |
+
+The names on the left can stay as they are: `use tokio::sync::{mpsc, Mutex};` finds what is on the right, and so does `tauri::async_runtime::spawn`.
 
 `task::spawn`, `spawn_blocking` and `timeout` need no `use`; write `use std::task;` for `task::join`.
 
@@ -80,7 +84,7 @@ What a channel carries is told by the first thing that is sent, also from inside
 
 ## Waiting points
 
-A task is stopped, by `abort` or because time is up, only where it waits: at `.await`, and in `sleep_ms`, `channel_recv`, `send`, `recv`, `acquire` and `changed` of the channels above, `net::read`, `write`, `tcp_accept`, `tcp_connect`, `process::run`, `run_timeout`, `pipe_read_line`, `pipe_wait`, `http` requests, and waiting for another task. It leaves there: nothing after that point runs, and what it holds is released. A `std::sync` mutex it still held is unlocked. A request that is stopped is dropped, and a program started with `process::run` or `run_timeout` is ended.
+A task is stopped, by `abort` or because time is up, only where it waits: at `.await`, and in `sleep_ms`, `channel_recv`, `send`, `recv`, `acquire` and `changed` of the channels above, `net::read`, `write`, `tcp_accept`, `tcp_connect`, `process::run`, `run_timeout`, `pipe_read_line`, `pipe_wait`, `http` requests, and waiting for another task. It leaves there: nothing after that point runs, and what it holds is released. A `std::sync` mutex it still held is unlocked, also after a panic, and is not poisoned. A request that is stopped is dropped, and a program started with `process::run` or `run_timeout` is ended.
 
 ## Where it differs from tokio
 
@@ -97,7 +101,7 @@ A task is stopped, by `abort` or because time is up, only where it waits: at `.a
 - A panic in a task is an `Err` for who waits for it (`task panicked: ..`), and the program goes on. The locks, permits and ends of channels the task held are released. Its memory, and files and sockets it had open, are not, and no `drop` of a type of yours runs. In `join!` and `select!` the panic goes on in the caller. A panic in `main`, in a thread of the older `thread::spawn(function, number)` or for lack of memory ends the program.
 - When `main` returns, tasks end with it.
 - A task or an arm cannot use a struct that holds a reference. Nor can an arm use a `broadcast` or `watch` receiver inside a struct: take it out into a variable first.
-- There is no `Notify`, `JoinSet` or `RwLock`. For a set of tasks, keep the handles in a `Vec`, or let each task send its result into one `mpsc` channel and take them as they come.
+- There is no `Notify` or `JoinSet`. For a set of tasks, keep the handles in a `Vec`, or let each task send its result into one `mpsc` channel and take them as they come.
 - The older channels of `std::sync` (`channel_new`) carry `String`, and all receivers take from one queue.
 - Tasks need macOS or Linux.
 

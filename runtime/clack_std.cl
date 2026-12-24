@@ -69,6 +69,10 @@ extern "C" {
     #[axiom] fn clack_std_lock_take(m: i64, alone: i64, wait: bool) -> bool;
     #[axiom] fn clack_std_lock_give(m: i64);
     #[axiom] fn clack_std_lock_drop(m: i64);
+    #[axiom] fn clack_std_gate_new() -> i64;
+    #[axiom] fn clack_std_gate_take(h: i64, alone: bool, wait: bool) -> bool;
+    #[axiom] fn clack_std_gate_give(h: i64);
+    #[axiom] fn clack_std_gate_drop(h: i64);
     #[axiom] fn clack_std_cond_new() -> i64;
     #[axiom] fn clack_std_cond_wake(c: i64, all: bool);
     #[axiom] fn clack_std_cond_wait(c: i64, m: i64, ns: i64) -> bool;
@@ -106,6 +110,7 @@ extern "C" {
     #[axiom] fn clack_std_proc_exec(program: &str, args: &[String], envs: &[String], how: &[i64], cwd: &str) -> i64;
     #[axiom] fn clack_std_proc_keep(h: i64) -> i64;
     #[axiom] fn clack_std_proc_drop(h: i64);
+    #[axiom] fn clack_std_proc_ends(h: i64);
     #[axiom] fn clack_std_proc_pid(h: i64) -> i64;
     #[axiom] fn clack_std_proc_wait(h: i64, block: bool, raw: &mut i64) -> i64;
     #[axiom] fn clack_std_proc_kill(h: i64) -> i64;
@@ -1307,11 +1312,11 @@ impl Stdio {
 }
 impl Drop for Stdio { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
-pub struct Command { program: String, name: String, words: Vec<String>, envs: Vec<String>, bare: bool, dir: String, group: i64, io: Vec<Stdio>, set: Vec<i64> }
+pub struct Command { program: String, name: String, words: Vec<String>, envs: Vec<String>, bare: bool, dir: String, group: i64, ends: bool, io: Vec<Stdio>, set: Vec<i64> }
 
 impl Command {
     pub fn new<P: AsRef<OsStr>>(program: P) -> Command {
-        Command { program: program.text__().to_string(), name: program.text__().to_string(), words: Vec::new(), envs: Vec::new(), bare: false, dir: String::new(), group: -1,
+        Command { program: program.text__().to_string(), name: program.text__().to_string(), words: Vec::new(), envs: Vec::new(), bare: false, dir: String::new(), group: -1, ends: false,
             io: vec![Stdio::inherit(), Stdio::inherit(), Stdio::inherit()], set: vec![0, 0, 0] }
     }
     pub fn arg<P: AsRef<OsStr>>(&mut self, a: P) -> &mut Command { self.words.push(a.text__().to_string()); self }
@@ -1322,6 +1327,7 @@ impl Command {
     pub fn env_remove<P: AsRef<OsStr>>(&mut self, k: P) -> &mut Command { self.envs.push(k.text__().to_string()); self.envs.push(String::new()); self }
     pub fn env_clear(&mut self) -> &mut Command { self.envs.clear(); self.bare = true; self }
     pub fn current_dir<P: AsRef<Path>>(&mut self, p: P) -> &mut Command { self.dir = p.text__().to_string(); self }
+    pub fn kill_on_drop(&mut self, yes: bool) -> &mut Command { self.ends = yes; self }
     pub fn process_group(&mut self, group: i32) -> &mut Command { self.group = group as i64; self }
     pub fn stdin(&mut self, s: Stdio) -> &mut Command { self.io[0] = s; self.set[0] = 1; self }
     pub fn stdout(&mut self, s: Stdio) -> &mut Command { self.io[1] = s; self.set[1] = 1; self }
@@ -1360,6 +1366,7 @@ impl Command {
         let mut out: Vec<i64> = Vec::new();
         let h = clack_std_proc_spawn(&self.program, &self.all_words(), &self.envs, &self.plan(other), &self.dir, &mut out);
         if h < 0 { return Err(std__failed(h)); }
+        if self.ends { clack_std_proc_ends(h); }
         Ok(Child {
             stdin: if out[0] != 0 { Some(ChildStdin { h: out[0] }) } else { None },
             stdout: if out[1] != 0 { Some(ChildStdout { h: out[1] }) } else { None },
@@ -1697,6 +1704,52 @@ impl Default for Condvar { fn default() -> Condvar { Condvar::new() } }
 
 // A channel is a queue in a Mutex with a Condvar for each side.
 struct Queue<T> { items: Vec<Option<T>>, head: usize, senders: usize, open: bool, room: i64, taken: usize }
+//@mod std::task
+// What is waited for with `.await`: a task that is stopped, or whose time is up, waits no longer.
+//@name std::task::Duration Duration
+//@name std::task::Instant Instant
+pub fn task__ms__(d: Duration) -> i64 { let ms = d.as_nanos().div_ceil(1000000); if ms > 9223372036854 { 9223372036854 } else { ms as i64 } }
+pub fn task__sleep(d: Duration) { std::time::sleep_ms(task__ms__(d)); }
+pub fn task__sleep_until(at: Instant) { task__sleep(at.saturating_duration_since(Instant::now())); }
+pub fn task__yield_now() { clack_std_thread_yield(); }
+pub fn task__block_on<T>(x: T) -> T { x }
+pub struct Interval { every: Duration, next: Instant }
+pub fn task__interval(every: Duration) -> Interval { Interval { every: every, next: Instant::now() } }
+impl Interval { pub fn tick(&mut self) -> Instant { let at = self.next; task__sleep_until(at); self.next = at + self.every; at } }
+
+pub struct TaskMutex<T> { v: Vec<T>, m: i64 }
+//@name std::task::Mutex TaskMutex
+impl<T> TaskMutex<T> {
+    pub fn new(x: T) -> TaskMutex<T> { TaskMutex { v: vec![x], m: clack_std_gate_new() } }
+    pub fn const_new(x: T) -> TaskMutex<T> { TaskMutex::new(x) }
+    pub fn lock(&self) -> TaskGuard<T> { let got = clack_std_gate_take(self.m, true, true); TaskGuard { v: self.v.alias__(), m: if got { self.m } else { 0 } } }
+    pub fn blocking_lock(&self) -> TaskGuard<T> { self.lock() }
+    pub fn try_lock(&self) -> Result<TaskGuard<T>, TryLockError<TaskGuard<T>>> { if clack_std_gate_take(self.m, true, false) { Ok(TaskGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn get_mut(&mut self) -> &mut T { &mut self.v[0] }
+    pub fn into_inner(self) -> T { let mut me = self; me.v.remove(0) }
+}
+impl<T> Drop for TaskMutex<T> { fn drop(&mut self) { clack_std_gate_drop(self.m); } }
+impl<T: Default> Default for TaskMutex<T> { fn default() -> TaskMutex<T> { TaskMutex::new(Default::default()) } }
+pub struct TaskRwLock<T> { v: Vec<T>, m: i64 }
+//@name std::task::RwLock TaskRwLock
+impl<T> TaskRwLock<T> {
+    pub fn new(x: T) -> TaskRwLock<T> { TaskRwLock { v: vec![x], m: clack_std_gate_new() } }
+    pub fn const_new(x: T) -> TaskRwLock<T> { TaskRwLock::new(x) }
+    pub fn read(&self) -> TaskGuard<T> { let got = clack_std_gate_take(self.m, false, true); TaskGuard { v: self.v.alias__(), m: if got { self.m } else { 0 } } }
+    pub fn write(&self) -> TaskGuard<T> { let got = clack_std_gate_take(self.m, true, true); TaskGuard { v: self.v.alias__(), m: if got { self.m } else { 0 } } }
+    pub fn into_inner(self) -> T { let mut me = self; me.v.remove(0) }
+}
+impl<T> Drop for TaskRwLock<T> { fn drop(&mut self) { clack_std_gate_drop(self.m); } }
+#[pointer]
+pub struct TaskGuard<T> { v: Vec<T>, m: i64 }
+//@name std::task::MutexGuard TaskGuard
+//@name std::task::RwLockReadGuard TaskGuard
+//@name std::task::RwLockWriteGuard TaskGuard
+impl<T> Drop for TaskGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_gate_give(self.m); } }
+impl<T: Display> Display for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
+impl<T: Debug> Debug for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("{:?}", self.v[0])) } }
+
+//@mod std::sync
 struct Channel<T> { q: Mutex<Queue<T>>, filled: Condvar, emptied: Condvar }
 
 //@mod std::sync::mpsc

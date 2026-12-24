@@ -473,7 +473,7 @@ typedef struct {
     bool no_pipe, running;
     int past;
     Frame *frames;
-    int64_t *held;    /* mutexes */
+    struct Held { int64_t id; void (*give)(int64_t); } *held;    /* mutexes */
     size_t held_len, held_cap;
     ClackEnd *ends;
     Group *building;
@@ -508,21 +508,24 @@ static Self *self_make(void) {
 }
 
 /* Mutexes a task holds, so that one that is stopped or panics does not keep them for ever. */
-static void hold(int64_t id) {
+static void give_mutex(int64_t id) { clack_mutex_unlock(id); }
+static void hold_as(int64_t id, void (*give)(int64_t)) {
     Self *s = self_get();
     if (!s) return;
     if (s->held_len == s->held_cap) s->held = clack_realloc(s->held, (s->held_cap = s->held_cap ? 2 * s->held_cap : 4) * sizeof *s->held);
-    s->held[s->held_len++] = id;
+    s->held[s->held_len++] = (struct Held){id, give};
 }
+static void hold(int64_t id) { hold_as(id, give_mutex); }
 static void let_go(int64_t id) {
     Self *s = self_get();
-    for (size_t i = s ? s->held_len : 0; i-- > 0;) if (s->held[i] == id) {
+    for (size_t i = s ? s->held_len : 0; i-- > 0;) if (s->held[i].id == id) {
         for (; i + 1 < s->held_len; ++i) s->held[i] = s->held[i + 1];
         --s->held_len;
         return;
     }
 }
-static void let_go_from(Self *s, size_t n) { while (s->held_len > n) clack_mutex_unlock(s->held[s->held_len - 1]); }
+static void let_go_from(Self *s, size_t n) { while (s->held_len > n) { struct Held h = s->held[s->held_len - 1]; h.give(h.id); } }
+static void op_holds(int64_t lock, void (*give)(int64_t), bool taken) { if (taken) hold_as(lock, give); else let_go(lock); }
 
 static bool op_stoppable(void) {
     Self *s = self_get();
@@ -677,7 +680,7 @@ static void op_panicked(const char *message) {
     longjmp(s->out, 1);
 }
 static const ClackStopOps stop_ops = {op_stoppable, op_stopped, op_giving_up, op_wake_fd, op_left_ms, op_claim, op_turn, op_nap,
-                                      op_watch, op_unwatch, op_cond_wait, op_panicked};
+                                      op_watch, op_unwatch, op_cond_wait, op_panicked, op_holds};
 
 static void group_release(Group *g) {
     if (atomic_fetch_sub(&g->refs, 1) != 1) return;

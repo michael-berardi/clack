@@ -436,7 +436,12 @@ int64_t clack_std_fd_take(int64_t h) { int fd = fd_of(h)->fd; fd_of(h)->fd = -1;
 static int64_t opened(int fd) { return fd < 0 ? FAIL : clack_std_fd_wrap(fd); }
 int64_t clack_std_fd_dup(int64_t h) { return opened(fcntl(fd_of(h)->fd, F_DUPFD_CLOEXEC, 3)); }
 #define AGAIN(r, call) do { r = (call); } while (r < 0 && errno == EINTR)
-static int64_t read_some(int fd, void *to, size_t n) { ssize_t r; AGAIN(r, read(fd, to, n > INT_MAX ? INT_MAX : n)); return r < 0 ? FAIL : r; }
+/* In a task that is stopped, or where the time is up, a wait for a pipe or a socket ends: what comes then is not looked at. */
+static bool cut_short(void) { if (!clack_stoppable() || !clack_stop_ops->giving_up()) return false; errno = EINTR; return true; }
+static bool given_up(int fd) { if (!clack_stoppable() || clack_wait_fd(fd, false, -1)) return false; errno = EINTR; return true; }
+static int64_t read_some(int fd, void *to, size_t n) {
+    if (given_up(fd)) return FAIL;
+    ssize_t r; AGAIN(r, read(fd, to, n > INT_MAX ? INT_MAX : n)); return r < 0 ? FAIL : r; }
 static int64_t write_some(int fd, const void *from, size_t n) { ssize_t r; AGAIN(r, write(fd, from, n > INT_MAX ? INT_MAX : n)); return r < 0 ? FAIL : r; }
 static int64_t write_all(int fd, const char *from, size_t n) {
     while (n) {
@@ -893,15 +898,28 @@ void clack_std_thread_yield(void) { sched_yield(); }
 int64_t clack_std_proc_id(int64_t what) { return what == 2 ? errno : what ? getppid() : getpid(); }
 void clack_std_proc_exit(int32_t code) { clack_io_flush(); exit(code); }
 void clack_std_proc_abort(void) { abort(); }
-typedef struct { atomic_long users; pid_t pid; bool done; int raw; } Proc;
+typedef struct { atomic_long users; pid_t pid; bool done, ends; int raw; } Proc;
 static Proc *proc_of(int64_t h) { return (Proc *)(intptr_t)h; }
 int64_t clack_std_proc_keep(int64_t h) { if (h) atomic_fetch_add_explicit(&proc_of(h)->users, 1, memory_order_relaxed); return h; }
-void clack_std_proc_drop(int64_t h) { if (h && atomic_fetch_sub_explicit(&proc_of(h)->users, 1, memory_order_acq_rel) == 1) clack_free(proc_of(h)); }
+void clack_std_proc_drop(int64_t h) {
+    if (!h || atomic_fetch_sub_explicit(&proc_of(h)->users, 1, memory_order_acq_rel) != 1) return;
+    Proc *p = proc_of(h);
+    if (p->ends && !p->done && !kill(p->pid, SIGKILL)) { pid_t r; AGAIN(r, waitpid(p->pid, NULL, 0)); (void)r; }
+    clack_free(p);
+}
+/* The program ends with the last one who holds it. */
+void clack_std_proc_ends(int64_t h) { proc_of(h)->ends = true; }
 int64_t clack_std_proc_pid(int64_t h) { return proc_of(h)->pid; }
 int64_t clack_std_proc_wait(int64_t h, bool block, int64_t *raw) {
     Proc *p = proc_of(h);
     if (!p->done) {
-        pid_t r; AGAIN(r, waitpid(p->pid, &p->raw, block ? 0 : WNOHANG));
+        pid_t r; bool look = block && clack_stoppable();
+        for (int64_t ms = 1;; ms = ms < 16 ? ms * 2 : 20) {
+            AGAIN(r, waitpid(p->pid, &p->raw, block && !look ? 0 : WNOHANG));
+            if (r || !look) break;
+            if (cut_short()) return FAIL;
+            clack_stop_ops->nap(ms);
+        }
         if (r < 0) return FAIL;
         if (!r) return 0;
         p->done = true;
@@ -1035,7 +1053,9 @@ int64_t clack_std_proc_both(int64_t a, ClackVec *x, int64_t b, ClackVec *y) {
     struct pollfd p[2] = {{fd_of(a)->fd, POLLIN, 0}, {fd_of(b)->fd, POLLIN, 0}};
     ClackVec *to[2] = {x, y};
     while (p[0].fd >= 0 || p[1].fd >= 0) {
-        int n; AGAIN(n, poll(p, 2, -1));
+        bool look = clack_stoppable();
+        int n; AGAIN(n, poll(p, 2, look ? 20 : -1));
+        if (look && cut_short()) return FAIL;
         if (n < 0) return FAIL;
         for (int i = 0; i < 2; ++i) {
             if (p[i].fd < 0 || !p[i].revents) continue;
@@ -1173,6 +1193,8 @@ int64_t clack_std_lock_new(bool shared) {
     must(shared ? pthread_rwlock_init(&l->many, NULL) : pthread_mutex_init(&l->one, NULL), "cannot make a lock");
     return (int64_t)(intptr_t)l;
 }
+static void held(int64_t m, void (*give)(int64_t), bool taken) { const ClackStopOps *o = CLACK_STOP_OPS; if (o) o->holds(m, give, taken); }
+void clack_std_lock_give(int64_t m);
 bool clack_std_lock_take(int64_t m, int64_t alone, bool wait) {
     Lock *l = lock_of(m);
     int r = !l->shared ? (wait ? pthread_mutex_lock(&l->one) : pthread_mutex_trylock(&l->one))
@@ -1180,14 +1202,45 @@ bool clack_std_lock_take(int64_t m, int64_t alone, bool wait) {
           : (wait ? pthread_rwlock_rdlock(&l->many) : pthread_rwlock_tryrdlock(&l->many));
     if (!wait && (r == EBUSY || r == EDEADLK)) return false;
     must(r, "cannot take a lock");
+    held(m, clack_std_lock_give, true);
     return true;
 }
-void clack_std_lock_give(int64_t m) { Lock *l = lock_of(m); must(l->shared ? pthread_rwlock_unlock(&l->many) : pthread_mutex_unlock(&l->one), "cannot give a lock back"); }
+void clack_std_lock_give(int64_t m) { Lock *l = lock_of(m); held(m, NULL, false); must(l->shared ? pthread_rwlock_unlock(&l->many) : pthread_mutex_unlock(&l->one), "cannot give a lock back"); }
 void clack_std_lock_drop(int64_t m) {
     Lock *l = lock_of(m);
     if (l->shared) pthread_rwlock_destroy(&l->many); else pthread_mutex_destroy(&l->one);
     clack_free(l);
 }
+/* The locks of std::task: who waits for one can be stopped. n: how many read, or -1 for one who writes. */
+typedef struct { pthread_mutex_t lock; pthread_cond_t ready; int64_t n; } Gate;
+static Gate *gate_of(int64_t h) { return (Gate *)(intptr_t)h; }
+int64_t clack_std_gate_new(void) {
+    Gate *g = clack_calloc(1, sizeof *g);
+    must(pthread_mutex_init(&g->lock, NULL), "cannot make a lock"); must(pthread_cond_init(&g->ready, NULL), "cannot make a condition");
+    return (int64_t)(intptr_t)g;
+}
+void clack_std_gate_give(int64_t h);
+bool clack_std_gate_take(int64_t h, bool alone, bool wait) {
+    Gate *g = gate_of(h); bool stop = wait && clack_stoppable(), got = true;
+    if (stop) clack_stop_ops->watch(&g->lock, &g->ready);
+    pthread_mutex_lock(&g->lock);
+    while (alone ? g->n != 0 : g->n < 0) {
+        if (!wait || (stop && !clack_stop_ops->cond_wait(&g->ready, &g->lock, 0))) { got = false; break; }
+        if (!stop) pthread_cond_wait(&g->ready, &g->lock);
+    }
+    if (got) g->n = alone ? -1 : g->n + 1;
+    pthread_mutex_unlock(&g->lock);
+    if (stop) clack_stop_ops->unwatch();
+    if (got) held(h, clack_std_gate_give, true);
+    return got;
+}
+void clack_std_gate_give(int64_t h) {
+    if (!h) return;
+    Gate *g = gate_of(h);
+    held(h, NULL, false);
+    pthread_mutex_lock(&g->lock); g->n = g->n < 0 ? 0 : g->n - 1; pthread_cond_broadcast(&g->ready); pthread_mutex_unlock(&g->lock);
+}
+void clack_std_gate_drop(int64_t h) { Gate *g = gate_of(h); pthread_cond_destroy(&g->ready); pthread_mutex_destroy(&g->lock); clack_free(g); }
 static pthread_cond_t *cond_of(int64_t c) { return (pthread_cond_t *)(intptr_t)c; }
 int64_t clack_std_cond_new(void) {
     pthread_cond_t *c = clack_calloc(1, sizeof *c);
