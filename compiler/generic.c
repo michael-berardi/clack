@@ -3255,6 +3255,14 @@ static void work(G *g, Item *fn, T *self) {
     if (g->last) g->last->next = w; else g->first = w;
     g->last = w;
 }
+/* `Option<T>` of a `T` of the function: Rust has no lifetime of an argument in there, so `q.pop_front()` of a queue of `&N` does not lend the queue. */
+static bool only_params(const T *t) {
+    if (!t) return false;
+    if (t->kind == TY_PARAM) return true;
+    bool known = t->kind == TY_TUPLE || (t->kind == TY_NAMED && (eq(t->name, "Option") || eq(t->name, "Result") || eq(t->name, "Vec"))); if (!known || !t->arg_count) return false;
+    for (int i = 0; i < t->arg_count; ++i) if (!only_params(t->args[i]) && !(t->args[i]->kind == TY_NAMED && !t->args[i]->arg_count && (number(t->args[i]) || is(t->args[i], "bool") || is(t->args[i], "String")))) return false;
+    return true;
+}
 /* The copy of `like` for these types. */
 static Item *fn_copy(G *g, Item *like, Sub *s, T *self, bool no_body, const char *trait, Span at) {
     StrBuf b = {0}; sb_printf(&b, "%p", (void *)like); bool checked = false;
@@ -3295,7 +3303,7 @@ static Item *fn_copy(G *g, Item *like, Sub *s, T *self, bool no_body, const char
             p->self_ref = p->self_mut = false;
         }
     }
-    n->ret_type = inst(g, like->ret_type, top);
+    n->ret_type = inst(g, like->ret_type, top); n->gives_inner = only_params(like->ret_type);
     n->requires_clauses = copy_list(g, like->requires_clauses, like->requires_count, top, self && !method);
     n->ensures_clauses = copy_list(g, like->ensures_clauses, like->ensures_count, top, self && !method);
     if (no_body || !like->body) {  /* a stand-in for whatever a type does */
@@ -3320,7 +3328,7 @@ static Item *dyn_fn(G *g, T *of, int way, Item *like, T *trait) {
     n->params = like->param_count ? arena_alloc(g->a, sizeof(Param) * (size_t)like->param_count) : NULL;
     for (int i = 0; i < like->param_count; ++i) { n->params[i] = like->params[i]; n->params[i].type = inst(g, like->params[i].type, s); if (i) n->params[i].name = fmt(g, "a%d__", i); }
     if (in_box(like)) { n->params[0].type = NULL; if (way) error(g, like->span, "CL3003", "a method that takes `self` in a `Box` cannot be called on a `&dyn`", n->source_name); }
-    n->ret_type = inst(g, like->ret_type, s); n->body = NULL;
+    n->ret_type = inst(g, like->ret_type, s); n->body = NULL; n->gives_inner = only_params(like->ret_type);
     Item *im = owner_impl(g, it->name); ADD(im->methods, im->method_count, n);
     ADD(g->fns, g->fn_count, n);
     DynFn *f = NEW(DynFn), **at = &g->dyn_fns; *f = (DynFn){.of = d, .way = way, .fn = n, .like = like, .trait = trait}; while (*at) at = &(*at)->next; *at = f;

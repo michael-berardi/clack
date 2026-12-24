@@ -3136,7 +3136,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                 for (int k=0;k<known->param_count;k++) told|=gives[k]!=0;
                 for (int k=0;k<given_count;k++) {
                     int how=given[k].index<known->param_count?gives[given[k].index]:ITSELF;
-                    if (how || !told) payload=union_loans(bc,payload,lent_again(bc,p,known,given[k].index,how==INSIDE?given[k].held:given[k].lends));  /* told of another: not of this one */
+                    if (how || !told) payload=union_loans(bc,payload,lent_again(bc,p,known,given[k].index,how==INSIDE || known->gives_inner?given[k].held:given[k].lends));  /* told of another: not of this one */
                 }
             }
             if (copied_text(in->expr_ref) && only_str(full_type(bc->l,z))) value.loans=0;  /* a copy was made of what it gave */

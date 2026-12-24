@@ -603,6 +603,7 @@ struct Item {
     char *module;           /* the path of the module it is in; NULL for the root */
     int package;            /* the package it is in; 0 for the project itself */
     char *c_name;           /* functions: the C symbol of a #[no_mangle] one */
+    bool gives_inner;       /* generic.c: by its types, no argument is lent by what it returns; only what is found in one can be */
     bool for_types;         /* generic.c made it, for certain types: one for both `&String` and `&str` */
     char *link_name;        /* a C function known by another name there; its texts, bytes and callbacks are passed as C does */
     bool is_method;
