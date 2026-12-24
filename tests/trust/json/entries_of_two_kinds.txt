@@ -1,0 +1,4 @@
+{"a": [1, 2]} {1: 5}
+Ok(2)
+{"providers":{"go":{"models":[{"id":1}],"url":"https"}}}
+Err("must be an object")

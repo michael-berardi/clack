@@ -649,6 +649,7 @@ static bool of_address(const Item *fn) {
 }
 static Text symbol(CG *g,Item *fn,Text owner) {
     Text n=last(fn->name);
+    if (fn->is_c_static) return fmt(g,"clack_read_%s",ident(g,n));
     if (of_address(fn)) return fmt(g,"clack_c_%s",ident(g,n));
     if (fn->link_name) return fmt(g,"clack_link_%s",ident(g,fn->name));
     if (fn->is_no_mangle && fn->c_name) return ident(g,fn->c_name);
@@ -2101,6 +2102,7 @@ static Text c_param(CG *g,Item *fn,int i) {
 }
 /* A callback is a function of the program, named where it is passed, that takes and returns exactly numbers of these types. */
 static Value callback(CG *g,Expr *a,TypeExpr *want) {
+    while (a->kind==EXPR_CAST && a->cast_type && (a->cast_type->raw || a->cast_type->kind==TY_FN || eq(type(g,a->cast_type),"usize")) && operand(a)) a=operand(a);  /* `f as *const () as sighandler_t`, as the libc crate wants it */
     Item *cb=a->kind==EXPR_IDENT || a->kind==EXPR_PATH?function(g,path(g,a)):NULL;
     bool fits=cb && cb->body && !cb->generic_count && cb->param_count==want->arg_count;
     for (int k=0;fits && k<want->arg_count;k++) {
@@ -4832,6 +4834,9 @@ static Value unary(CG *g,Expr *e,Text want) {
             if (e->is_mut_ref && number_text(a.code)) a=copy(g,a);  /* a new one each time */
             else if (clack_constant(sub) && !stays(a)) error(g,e->span,"a reference to this constant is not supported; give it a name with `let` first");  /* the borrow checker takes it to be there for good */
             if (strstr(a.code,"cl_t")) g->lent_tmp=true; g->written=true; a=adapt(g,a,fmt(g,"&%s",a.type),sub); g->written=false; }
+        if (!e->is_mut_ref && want && want[0]=='&' && want[1]=='&' && a.type && *a.type=='&' && a.type[1]!='&' && eq(canon(g,want+1),canon(g,a.type))) {  /* `&name` of a name that is a `&` in Rust and the thing itself here */
+            Value p=tmp(g,a.type,a.code); g->lent_tmp=true; a=val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",p.code));
+        }
         a.given=given; a.looked=e->op==TOK_AMP && !e->is_mut_ref;
         return a;
     }
@@ -4951,6 +4956,11 @@ static Value expr_here(CG *g,Expr *e,Text want) {
     }
     case EXPR_ASSIGN:return assign(g,e);
     case EXPR_CAST: {
+        if (e->cast_type && (e->cast_type->raw || integer(type(g,e->cast_type)))) {  /* `f as *const () as usize`: where the function is */
+            Expr *of=operand(e); while (of && of->kind==EXPR_CAST && of->cast_type && (of->cast_type->raw || of->cast_type->kind==TY_FN)) of=operand(of);
+            Item *fn=of && (of->kind==EXPR_IDENT || of->kind==EXPR_PATH) && (of->names_item || of->path_len>1 || !lookup(g->vars,path(g,of)).code)?function(g,path(g,of)):NULL;
+            if (fn && !fn->is_c_static && !fn->generic_count && !fn->is_method) return val("usize",fmt(g,"((size_t)%s)",symbol(g,fn,NULL)));
+        }
         Value x=expr(g,operand(e),NULL);
         if (e->cast_type && e->cast_type->raw && (*x.type=='&' || string(x.type))) {  /* where C finds the value, the elements of a list or a text */
             if (!e->handed) error(g,e->span,"the address of a value can only be handed to a C function, right where it is called");
@@ -5365,6 +5375,12 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     bool exported = fn->is_pub && fn->is_extern_c && fn->is_no_mangle && fn->body && !g->header;
     Text seen=exported?"CLACK_EXPORT ":fn->is_extern_c || g->header || !fn->body?"":"CLACK_OWN ";  /* what stays in this file can be fitted to its callers */
     /* The C name is the declaration's own, so that one symbol may be declared with several signatures, as `objc_msgSend` is. */
+    if (fn->is_c_static) {
+        Text t=g->ret; if (!integer(t) && !floating(t) && !eq(t,"bool")) { error(g,fn->span,"a variable of C is a number or an address here"); return; }
+        sb_printf(&g->protos,"extern %s clack_there_%s __asm__(\"%s%s\");\nstatic inline %s { return clack_there_%s; }\n",ctype(g,t),ident(g,last(fn->name)),eq(clack_cfg_os(),"macos")?"_":"",
+            fn->link_name?fn->link_name:last(fn->source_name),sig,ident(g,last(fn->name)));
+        return;
+    }
     Text c_name=fn->link_name?fn->link_name:of_address(fn)?last(fn->name):NULL;
     Text symbol_of=c_name?fmt(g," __asm__(\"%s%s\")",eq(clack_cfg_os(),"macos")?"_":"",c_name):"";
     sb_printf(&g->protos,"%s%s%s;\n",seen,sig,symbol_of);

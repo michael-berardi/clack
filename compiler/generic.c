@@ -78,6 +78,7 @@ typedef struct {
     ModuleAst *library;
     T **ends; int end_count;                  /* what a body gives that never comes to its end: `()`, where nothing says more */
     struct Leaves { Expr *of; T *gives; struct Leaves *up; } *leaves;  /* the loops and labelled blocks around, and what `break` gives them */
+    T *went;  /* what coerce() has made of an expression by `deref()` */
 } G;
 typedef struct Name { const char *name, *shown; struct Name *next; } Name;
 static _Thread_local Name *shown_names;
@@ -914,7 +915,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
         if (x->kind != TY_DYN && find_method(g, resolve(got->inner), "deref", named(g, "Deref", 0, NULL, NULL), &f)) {  /* `&x` where a `&Target` is wanted */
             Expr *of = moved(g, e), *now = method_expr(g, of, want->is_mut ? "deref_mut" : "deref", NULL, of->span); of->known = got;
             if (want->is_mut && !find_method(g, resolve(got->inner), "deref_mut", named(g, "DerefMut", 0, NULL, NULL), &f)) { *e = *of; return; }
-            T *to = use_found(g, now, &f, 1, NULL, DO_METHOD); now->known = to; *e = *now; coerce(g, e, to, want); return;
+            T *to = use_found(g, now, &f, 1, NULL, DO_METHOD); now->known = to; *e = *now; coerce(g, e, to, want); g->went = want; return;
         }
     }
     if (want->kind == TY_REF && got->kind == TY_REF && pointer_to(g, got->inner) && !is_open(resolve(want->inner)) && !pointer_to(g, want->inner)) {
@@ -929,7 +930,9 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
 static T *give(G *g, Expr *e, T *want) {
     if (!e) return unit(g);
     if (pointer(want) && !e->known && e->kind == EXPR_PATH) as_pointed(g, e, want);
-    T *t = infer(g, e, want); if (want) coerce(g, e, t, want); else if (e->starred) out_of_box(g, e); return t;
+    T *t = infer(g, e, want); if (!want) { if (e->starred) out_of_box(g, e); return t; }
+    T *went = g->went; g->went = NULL; coerce(g, e, t, want); if (g->went) t = g->went;  /* the end of a block that is there now is not taken there again */
+    g->went = went; return t;
 }
 
 /* The type before the last `::`. `trait`: where that is a trait, and the type a question. */
@@ -1034,7 +1037,7 @@ static void as_closure(G *g, Expr *e, T *want) {
     if (e->path_len < 2 && !e->on_type) {
         if (!e->names_item && local(g, name_of(e))) return;
         Item *fn = g->h->fn(g->h->sema, g->fn, e);
-        if (fn && !fn->generic_count && !(fn->is_async && of_future(want->inner))) return;
+        if (fn && !fn->generic_count && !in_library(g, fn) && !(fn->is_async && of_future(want->inner))) return;  /* one of the library is there only where it is called */
     }
     Expr *of = moved(g, e), *body = call_expr(g, of, NULL, of->span);
     e->kind = EXPR_CLOSURE;
@@ -1218,7 +1221,7 @@ static bool pattern_around(G *g, Pattern *p, T *t, bool by_ref) {
     T *whole = resolve(t), *el;
     switch (p->kind) {
     case PAT_OR: for (int i = 0; i < p->sub_count; ++i) pattern_in(g, p->subpats[i], t, by_ref); return true;
-    case PAT_REF: pattern_in(g, p->subpats[0], whole && whole->kind == TY_REF ? whole->inner : t, false); return true;
+    case PAT_REF: pattern_in(g, p->subpats[0], whole && whole->kind == TY_REF && !is(resolve(whole->inner), "str") ? whole->inner : t, false); return true;  /* `for &name in NAMES.iter()`: a text of the loop is one `&str` */
     case PAT_AT: let_name(g, p->name, t); if (p->subpats[0]->kind != PAT_REST) pattern_in(g, p->subpats[0], t, by_ref); return true;
     case PAT_SLICE:
         el = element(plain(t)); if (!el) el = open(g, NULL);
@@ -2897,7 +2900,9 @@ static T *infer_any(G *g, Expr *e, T *want) {
     case EXPR_CAST: {
         T *to = inst(g, e->cast_type, NULL);
         if (has_dyn(to) || pointer(to)) { struct Site *s = e->site; *e = *operand(e); if (s) e->site = s; coerce(g, e, e->known ? e->known : infer_any(g, e, to), to); return to; }
-        infer(g, operand(e), NULL); return here(g, &e->cast_type);
+        T *t = resolve(infer(g, operand(e), NULL)); Expr *of = operand(e);
+        if (t && t->kind == TY_FNITEM && !t->item->generic_count && !t->item->is_method && !in_library(g, t->item) && of->site && of->site->what == DO_VALUE) of->site->what = DO_NOTHING;  /* `f as *const () as usize`: its name says where it is */
+        return here(g, &e->cast_type);
     }
     case EXPR_CALL: return call(g, e, want);
     case EXPR_METHOD_CALL: {
@@ -3037,7 +3042,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
     over_list:;
         Env *save = g->env; T *one = open(g, NULL), *r = resolve(a);
         if (e->for_iter->kind == EXPR_RANGE) one = plain(e->for_iter->lhs->known);
-        else if (is(t, "Map") && t->arg_count > 1) { one = type(g, TY_TUPLE, NULL, NULL); ADD(one->args, one->arg_count, t->args[0]); ADD(one->args, one->arg_count, t->args[1]); }
+        else if (is(t, "Map") && t->arg_count > 1) { one = type(g, TY_TUPLE, NULL, NULL); bool lent = r->kind == TY_REF && type_item(g, t->args[1]); ADD(one->args, one->arg_count, t->args[0]); ADD(one->args, one->arg_count, lent ? ref(g, t->args[1], r->is_mut) : t->args[1]); }
         else if (element(t)) one = r->kind == TY_REF && resolve(element(t))->kind != TY_REF ? ref(g, element(t), r->is_mut) : element(t);
         let_name(g, e->for_var, one);
         if (e->invariant_expr) infer(g, e->invariant_expr, NULL);
@@ -4027,7 +4032,7 @@ static void finish(G *g, Expr *e) {
     if (e->kind == EXPR_INT && !e->num_suffix) { T *t = resolve(e->known); if (t && t->kind == TY_NAMED && integer(t->name)) e->resolved_type = t->name; }  /* it is what it is used as */
     if (e->kind == EXPR_FLOAT && !e->num_suffix && is(resolve(e->known), "f32")) e->num_suffix = "f32";
     if (e->kind == EXPR_METHOD_CALL && callee(e) && (!s || s->what == DO_NOTHING)) {
-        T *on = plain(callee(e)->known); e->of_lists = on && !is_open(on) && (element(on) || is(on, "Map") || text(on)) && !type_item(g, on);
+        T *on = plain(callee(e)->known); e->of_lists = on && !is_open(on) && (element(on) || is(on, "Map") || is(on, "Entry__") || text(on)) && !type_item(g, on);
     }
     if (!s) return;
     struct Site now = *s; *s = (struct Site){0};
