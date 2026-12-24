@@ -1484,6 +1484,54 @@ static bool expand_ready(const ClosureEnv *v,Expr *e) {
     return false;
 }
 /* `f(a, b)` of a variable that holds a closure: its body, with what it was made with. */
+/* ---- values that are taken out of a place, with another put in ---- */
+/* `%out(p)` is `*p`, and leaves nothing there that has to be released. Something is put there before anybody looks again. */
+static void put_there(X *x,const char *to,Expr *value) { run(x,two(x,EXPR_ASSIGN,TOK_EQ,un(x,TOK_STAR,id(x,to),false),value)); }
+/* `mem::take(&mut a)`, `mem::replace(&mut a, b)` and `mem::swap(&mut a, &mut b)`. */
+static bool expand_mem(const ClosureEnv *v,Expr *e) {
+    static const char *const names[]={"take","replace","swap",NULL};
+    Expr *f=e->callee?e->callee:e->lhs; if (!f || (f->kind!=EXPR_IDENT && f->kind!=EXPR_PATH)) return false;
+    const char *n=f->path_len?f->path_segs[f->path_len-1]:f->str_val; if (!n || !one_of(n,names) || f->names_item) return false;
+    v->named(v->sema,f); if (f->path_len<2 || f->names_item) return false;
+    char *full=arena_alloc(v->a,strlen(f->path_segs[f->path_len-2])+strlen(n)+3); sprintf(full,"%s::%s",f->path_segs[f->path_len-2],n);
+    const char *known=clack_library_fn(full); if (!known || strncmp(known,"mem::",5) || e->arg_count!=(*n=='t'?1:2)) return false;
+    X *x=start(v,e); char *to=fresh(x,"place"),*old=fresh(x,"old"),*with=*n=='t'?NULL:fresh(x,"value");
+    let(x,to,false,NULL,e->args[0]); if (with) let(x,with,false,NULL,e->args[1]);
+    let(x,old,false,NULL,fn(x,"%out",id(x,to)));
+    put_there(x,to,!with?fn(x,"%default",NULL):*n=='s'?fn(x,"%out",id(x,with)):id(x,with));
+    if (*n=='s') put_there(x,with,id(x,old)); else x->first.ahead->tail_expr=id(x,old);
+    if (!x->failed) become(e,x->first.ahead);
+    return true;
+}
+/* A place without a call on the way to it. */
+static bool still_place(Expr *e) {
+    while (e && (e->kind==EXPR_FIELD || (e->kind==EXPR_UNARY && e->op==TOK_STAR))) e=receiver(e);
+    return e && (plain_ident(e) || e->kind==EXPR_PATH);
+}
+/* `o.take()`, `o.replace(x)`, `o.insert(x)` and `o.get_or_insert(x)` of an Option. */
+static bool expand_change(const ClosureEnv *v,Expr *e) {
+    static const char *const names[]={"take","replace","insert","get_or_insert",NULL};
+    const char *n=e->method_name; bool said=*n=='%'; n+=said; if (!one_of(n,names) || e->arg_count!=!eq(n,"take")) return false;
+    X *x=start(v,e); if (!said && (iterates(x,receiver(e)) || !from_library(x,e))) return false;
+    const char *t=v->type_of(v->sema,receiver(e)),*of=t; bool refers=!said && t && *t=='&'; while (of && *of=='&') of+=!strncmp(of,"&mut ",5)?5:1;
+    if (said) ; else if (!of || strncmp(of,"Option",6) || (of[6] && of[6]!='<')) return false;
+    char *to=fresh(x,"place"),*old=fresh(x,"old"),*with=e->arg_count?fresh(x,"value"):NULL;
+    Expr *on=receiver(e); bool late=!still_place(on); if (refers) on=un(x,TOK_STAR,on,false);
+    Expr *lent_it=un(x,TOK_AMP,on,true); lent_it->span=e->span;
+    if (late) let(x,to,false,NULL,lent_it);
+    if (with) let(x,with,false,NULL,e->args[0]);  /* it may look at what is there, as in `o.replace(o.unwrap() + 1)` */
+    if (!late) let(x,to,false,NULL,lent_it);
+    if (eq(n,"take") || eq(n,"replace")) {
+        let(x,old,false,NULL,fn(x,"%out",id(x,to))); put_there(x,to,with?some(x,id(x,with)):id(x,"None"));
+        x->first.ahead->tail_expr=id(x,old);
+    } else {
+        if (eq(n,"insert")) put_there(x,to,some(x,id(x,with)));
+        else { Expr *cur=x->cur,*none=block(x); x->cur=none; put_there(x,to,some(x,id(x,with))); x->cur=cur; run(x,when(x,method(x,id(x,to),"is_none",NULL,NULL),none,NULL)); }
+        x->first.ahead->tail_expr=method(x,method(x,id(x,to),"as_mut",NULL,NULL),"unwrap",NULL,NULL);
+    }
+    if (!x->failed) become(e,x->first.ahead);
+    return true;
+}
 static bool expand_call(const ClosureEnv *v,Expr *e) {
     Expr *f=e->kind==EXPR_CALL?e->callee?e->callee:e->lhs:NULL;
     if (!f || !(f->kind==EXPR_CLOSURE || (plain_ident(f) && v->held(v->sema,name_of(f))))) return false;
@@ -1545,8 +1593,8 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
 }
 bool clack_expand(const ClosureEnv *v,Expr *e) {
     int before=v->d->error_count;
-    bool done=e->kind==EXPR_FOR?e->for_iter && expand_chain(v,e):e->kind==EXPR_CALL?expand_call(v,e) || expand_taker(v,e):e->kind==EXPR_METHOD_CALL && e->method_name && receiver(e) &&
-        (expand_taker(v,e) || expand_step(v,e) || expand_chain(v,e) || expand_ready(v,e) || expand_option(v,e) || expand_list(v,e) || expand_entry(v,e) || expand_other(v,e));
+    bool done=e->kind==EXPR_FOR?e->for_iter && expand_chain(v,e):e->kind==EXPR_CALL?expand_call(v,e) || expand_mem(v,e) || expand_taker(v,e):e->kind==EXPR_METHOD_CALL && e->method_name && receiver(e) &&
+        (expand_taker(v,e) || expand_step(v,e) || expand_chain(v,e) || expand_ready(v,e) || expand_change(v,e) || expand_option(v,e) || expand_list(v,e) || expand_entry(v,e) || expand_other(v,e));
     if (done && v->d->error_count>before) { Span at=e->span; memset(e,0,sizeof(*e)); e->kind=EXPR_TUPLE; e->span=at; }
     return done;
 }

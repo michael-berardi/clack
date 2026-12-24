@@ -1334,6 +1334,7 @@ static Value order_method(CG *g,Value a,Text n,Expr *other) {
 static Value own_call(CG *g,Expr *e,Text n,Text want) {
     if (eq(n,"%default")) return default_of(g,e,want);
     Value a=deref(g,expr(g,e->args[0],NULL));
+    if (eq(n,"%out")) { Value x=tmp(g,a.type,a.code); if (managed(g,a.type)) zero(g,a); return x; }
     if (starts(n,"%is_") || eq(n,"%reverse") || eq(n,"%then")) return order_method(g,a,n,e->arg_count>1?e->args[1]:NULL);
     if (!still(g,e->args[1]) && !a.movable) a=copy(g,a);
     Value b=deref(g,expr(g,e->args[1],a.type)); bool some=eq(n,"%partial_cmp");
@@ -1477,6 +1478,7 @@ static const Builtin builtins[]={
     {"http::sse_next","clack_http_sse_next","Option<String>",ENV_OUT},
     RT(net,tcp_connect,"i64"),RT(net,tcp_listen,"i64"),RT(net,tcp_accept,"i64"),RT(net,unix_connect,"i64"),
     RT(net,unix_listen,"i64"),RT(net,read,"String"),RT(net,write,"i64"),RT(net,close,"()"),
+    {"mem::take","","_",DIRECT},{"mem::replace","","_",DIRECT},{"mem::swap","","()",DIRECT},
     {"thread::spawn","clack_thread_spawn","i64",SPAWN},RT(thread,join,"i64"),
     RT(thread,available_parallelism,"i64"),RT(thread,set_affinity,"bool"),
     {"sync::mutex_new","clack_mutex_new","i64",DIRECT},{"sync::mutex_lock","clack_mutex_lock","()",DIRECT},
@@ -1575,6 +1577,7 @@ static const struct { Text of,take; } library_takes[]={
     {"task::mpsc::","channel:1 unbounded_channel:0"},{"task::oneshot::","channel:0"},{"task::broadcast::","channel:1"},{"task::watch::","channel:1"},
     {"task::Semaphore::","new:1 const_new:1"},
     {"net::","tcp_connect:3 tcp_listen:2 tcp_accept:1 unix_connect:1 unix_listen:1 read:2 write:2 close:1"},
+    {"mem::","take:1 replace:2 swap:2"},
     {"thread::","spawn:2 join:1 available_parallelism:0 set_affinity:1"},
     {"sync::","mutex_new:0 mutex_lock:1 mutex_unlock:1 mutex_drop:1 channel_new:0 channel_send:2 channel_recv:1 channel_try_recv:1 "
         "channel_close:1 channel_drop:1 atomic_new:1 atomic_load:2 atomic_store:3 atomic_fetch_add:3 atomic_cas:4 atomic_drop:1"},

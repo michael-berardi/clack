@@ -1481,6 +1481,7 @@ static char *call(Sema *s,Expr *e) {
     }
     if (name && *name=='%' && !method) {  /* made by closures.c */
         for (int i=0;i<e->arg_count;i++) visit(s,e->args[i]);
+        if (eq(name,"%out")) { char *t=e->args[0]->resolved_type; return t && *t=='&'?deref(t):"_"; }
         return eq(name,"%default")?"_":!strncmp(name,"%is_",4)?"bool":eq(name,"%partial_cmp")?"Option":"Ordering";
     }
     char *recv=method ? visit(s,target) : NULL;
@@ -1717,6 +1718,14 @@ static bool writable(Sema *s,Expr *e) {
     Item *c=named_const(s,e,ename(e));
     return c && c->kind==ITEM_STATIC;
 }
+/* A variable, or a part of one, that was not made with `mut`. What the compiler writes itself has names of its own. */
+static bool never_mut(Sema *s,Expr *e) {
+    Expr *root=e; while (root && (root->kind==EXPR_FIELD || root->kind==EXPR_INDEX)) root=root->lhs?root->lhs:root->callee;
+    if (!root || (root->kind!=EXPR_IDENT && root->kind!=EXPR_PATH) || root->path_len>1 || root->names_item) return false;
+    const char *n=ename(root); if (!n || strchr(n,'\'') || strchr(n,'%')) return false;
+    for (Binding *b=s->env;b;b=b->next) if (eq(b->name,n)) return !writable(s,e);
+    return false;
+}
 /* The other arms of such a match share what the closure gives; only what is put around that is new. */
 static void known_later(Expr *e) {
     if (!e || e->resolved_type) return;
@@ -1752,6 +1761,8 @@ static char *infer(Sema *s,Expr *e) {
         a=visit(s,operand(e));
         if (e->op==TOK_AMP && e->is_mut_ref && behind_shared(s,operand(e)))
             error(s,"CL3008",e->span,"cannot be changed through a shared reference","A &mut needs a mutable reference all the way.");
+        else if (e->op==TOK_AMP && e->is_mut_ref && !s->too_deep && never_mut(s,operand(e)))
+            error(s,"CL3008",e->span,"`&mut` of what is not `mut`","Use let mut or a mutable reference.");
         if (e->op==TOK_AMP) return wrap(s,e->is_mut_ref?"&mut ":"&",a,"");
         if (e->op==TOK_STAR && a==ADDRESS) { clack_no_star(s->d,e); return "_"; }
         if (e->op==TOK_STAR) return deref(a);

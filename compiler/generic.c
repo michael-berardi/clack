@@ -1156,10 +1156,18 @@ static T *collected(G *g, Expr *e, T *item, T *want) {
     else if (t->arg_count == 1 && i) try_unify(g, t->args[0], i);
     return to;
 }
+/* `o.take()` and the like of an Option: closures.c writes them out, and is told by the name that it is one. The place itself is changed. */
+static void changes_option(G *g, Expr *e, T *on) {
+    if (*e->method_name == '%') return;
+    e->method_name = e->str_val = fmt(g, "%%%s", e->method_name);
+    if (resolve(on)->kind != TY_REF) return;
+    Expr *of = e->callee ? e->callee : e->lhs, *star = arena_alloc(g->a, sizeof(*star)); memset(star, 0, sizeof(*star));
+    star->kind = EXPR_UNARY; star->op = TOK_STAR; star->rhs = of; star->span = of->span; star->known = plain(on); e->callee = star; e->lhs = NULL;
+}
 /* The methods of the library that take a closure, and those that a chain goes on with. The code is that of closures.c; this says what is given
  * to the closure, and what comes out. NULL: none of them. */
 static T *chain(G *g, Expr *e, T *on, T *want) {
-    const char *n = name_of(e); T *base = plain(on); int count = e->arg_count; Expr **a = e->args; T *truth = simple(g, "bool"), *t;
+    const char *n = name_of(e); if (*n == '%') ++n; T *base = plain(on); int count = e->arg_count; Expr **a = e->args; T *truth = simple(g, "bool"), *t;
 #define IS(x) eq(n, x)
     if ((is(base, "Option") || is(base, "Result")) && base->arg_count) {
         bool may = is(base, "Option"); T *in = base->args[0], *err = may || base->arg_count < 2 ? NULL : base->args[1], *whole = resolve(on);
@@ -1177,6 +1185,8 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
             if (IS("inspect")) { with(g, a[0], lent(g, in), NULL, unit(g)); return base; }
             if (IS("get_or_insert_with") && may) { with(g, a[0], NULL, NULL, in); return ref(g, in, true); }
             if (IS("or") || IS("xor")) { give(g, a[0], base); return base; }
+            if (may && IS("replace")) { changes_option(g, e, on); give(g, a[0], in); return base; }
+            if (may && (IS("insert") || IS("get_or_insert"))) { changes_option(g, e, on); give(g, a[0], in); return ref(g, in, true); }
         }
         if (count == 2 && IS("map_or")) { t = infer(g, a[0], want); T *r_ = with(g, a[1], in, NULL, t); return r_; }
         if (count == 2 && IS("map_or_else")) { t = with(g, a[0], err, NULL, want); return with(g, a[1], in, NULL, t); }
@@ -1186,6 +1196,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
             if ((IS("cloned") || IS("copied")) && may) return maybe(g, resolve(in)->kind == TY_REF ? resolve(in)->inner : in);
             if (IS("flatten")) return in;
             if (IS("unwrap_or_default")) return in;
+            if (IS("take") && may) { changes_option(g, e, on); return base; }
         }
         return NULL;
     }
@@ -1716,6 +1727,14 @@ static T *call(G *g, Expr *e, T *want) {
         return ret;
     }
     if (f->path_len == 2 && eq(f->path_segs[0], "serde_json")) return serde_call(g, e, n, want);
+    const char *mem = f->path_len == 2 ? clack_library_fn(fmt(g, "%s::%s", f->path_segs[0], n)) : NULL;
+    if (mem && !strncmp(mem, "mem::", 5) && e->arg_count == (eq(mem, "mem::take") ? 1 : 2)) {
+        T *in = resolve(infer(g, e->args[0], NULL));
+        if (in->kind != TY_REF || !in->is_mut) error(g, e->args[0]->span, "CL3003", "a `&mut` belongs here", NULL);
+        T *of = in->kind == TY_REF ? in->inner : in;
+        if (e->arg_count > 1) give(g, e->args[1], eq(mem, "mem::swap") ? ref(g, of, true) : of);
+        return eq(mem, "mem::swap") ? unit(g) : of;
+    }
     for (int i = 0; i < e->arg_count; ++i) { infer(g, e->args[i], NULL); if (e->args[i]->site && e->args[i]->site->what == DO_VALUE) e->args[i]->site->what = e->args[i]->targ_count ? DO_NAME : DO_NOTHING; }
     char *path = NULL;
     for (int i = 0; i < f->path_len; ++i) path = path ? fmt(g, "%s::%s", path, f->path_segs[i]) : f->path_segs[i];

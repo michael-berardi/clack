@@ -2185,6 +2185,9 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
             e->kind = EXPR_METHOD_CALL;
             e->callee = left;
             arguments(p, e, TOK_RPAREN);
+            /* `list[0].take()`: whether that is an Option is known when all types are. */
+            const char *m = e->method_name;
+            if (e->arg_count ? e->arg_count == 1 && (!strcmp(m, "replace") || !strcmp(m, "insert") || !strcmp(m, "get_or_insert")) : !strcmp(m, "take")) p->module->abstract = true;
             if (is_part(left) && clack_mutates_receiver(e->method_name)) diag_add(p->diags, DIAG_ERROR, "CL3008", finish(p, e)->span, part_is_new, NULL);
             if (left && left->kind == EXPR_RANGE && left->lhs && left->rhs && !e->arg_count && e->method_name && !strcmp(e->method_name, "rev")) {
                 left->reversed = !left->reversed;

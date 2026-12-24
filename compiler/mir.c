@@ -1360,7 +1360,7 @@ static char *field_path(Lower *l,Expr *e) {
 static char *numbered(Lower *l,int i) { char *n=arena_alloc(l->a,12); snprintf(n,12,"%d",i); return n; }
 bool clack_mutates_receiver(const char *n) {
     static const char *const methods[]={"push","push_str","write_fmt","pop","insert","set","remove","clear","append",
-        "extend","sort","sort_unstable","swap_remove","reverse","truncate","resize","reserve","swap","get_mut","iter_mut","as_mut_slice",NULL};
+        "extend","sort","sort_unstable","swap_remove","reverse","truncate","resize","reserve","swap","get_mut","iter_mut","as_mut_slice","%take","%replace","%insert","%get_or_insert",NULL};
     for (int i=0;methods[i];i++) if (eq(n,methods[i])) return true;
     return false;
 }
@@ -1669,6 +1669,13 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     bool method=e->kind==EXPR_METHOD_CALL;
     Expr *target=e->callee?e->callee:e->lhs;
     char *n=method?name(e):target?name(target):name(e);
+    if (!method && eq(n,"%out")) {  /* all that p refers to leaves, and what it holds goes with it */
+        int from=lower(l,e->args[0]); if (!open_block(l)) return -1;
+        int out=local(l,NULL,"_",e->span,false,false); TypeExpr *of=full_type(l,from);
+        emit(l,MIR_NOP,out,from,-1,e)->str_val="project";
+        typed(l,out,of && of->kind==TY_REF?of->inner:NULL);
+        return out;
+    }
     if (eq(n,"prove") && e->kind==EXPR_MACRO_CALL && e->arg_count==1) { emit(l,MIR_PROVE,-1,-1,-1,e->args[0]); return -1; }
     int count=e->arg_count+(int)method;
     int *args=arena_alloc(l->a,(count+1)*sizeof(int));
