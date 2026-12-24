@@ -82,6 +82,9 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - **`include!`**: the items, statements or expression of a file are read where it stands.
 - A type of yours may have the name of one in a C header, such as `rlimit`.
 - An `Rc<T>`, `Arc<T>` or `Weak<T>` that is there already becomes one of `dyn Trait`, with the same count.
+- **`Arc`, `Rc`, `Weak` and `Box` are one pointer, as in Rust:** 8 bytes, where an `Arc` took 48 and a `Box` 32, and one block of memory with the counts in it. An `Arc<dyn Trait>` takes 16 bytes, and an `Option<String>` 24, where it took 32.
+- `size_of::<T>()` of a type that nothing else in the program uses builds.
+- `if H::is_free(a) { Some(&mut a.v[0]) }` builds where `a` holds references: what a function of a type was only asked no longer stays lent.
 - A field that is said to hold only `&'static` references gets no other, also through `push`, a pattern, a lock or an `Arc`. Such programs were accepted, and a thread could read what was gone.
 - `let mut r = &list[0];` that is given other references later is a reference. It was a copy, and a function that returned it returned the address of that copy.
 - What an arm of `join!` or `select!` changes through a `&mut` from outside, no other arm can use. Two arms may still change two fields.
