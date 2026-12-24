@@ -343,7 +343,7 @@ static void trait_list(Parser *p, TypeExpr *into) {
         bool loose = eat(p, TOK_QUESTION);  /* `?Sized` asks for nothing */
         TypeExpr *t = trait_type(p);
         if (around) expect(p, TOK_RPAREN);
-        if (!loose) APPEND(p, into->args, into->arg_count, t);
+        if (!loose) APPEND(p, into->args, into->arg_count, t); else into->any_size = true;
         p->module->abstract |= !clack_callable(t) && strcmp(t->name, "Send") && strcmp(t->name, "Sync");
     } while (eat(p, TOK_PLUS));
     into->lasts = lasts; if (into->kind == TY_DYN) into->outlives = outlives && !lasts;
@@ -521,6 +521,7 @@ static void bounds(Parser *p, Item *it, TypeExpr *of) {
     TypeExpr all = {0};
     trait_list(p, &all);
     if (all.lasts && of->name) for (TypeParam *t = p->params; t; t = t->up) if (!strcmp(t->name, of->name)) { t->lasts = true; break; }
+    if (all.any_size && of->name) APPEND(p, it->any_size, it->any_size_count, of->name);
     for (int i = 0; i < all.arg_count; ++i) {
         struct Bound b = {of, all.args[i]};
         p->module->callables += clack_callable(all.args[i]);

@@ -601,6 +601,11 @@ pub trait Seek {
     fn seek(&mut self, to: SeekFrom) -> Result<u64, Error>;
     fn rewind(&mut self) -> Result<(), Error> { self.seek(SeekFrom::Start(0))?; Ok(()) }
     fn stream_position(&mut self) -> Result<u64, Error> { self.seek(SeekFrom::Current(0)) }
+    fn seek_relative(&mut self, by: i64) -> Result<(), Error> { self.seek(SeekFrom::Current(by))?; Ok(()) }
+}
+impl<S: Seek> Seek for &mut S {
+    fn seek(&mut self, to: SeekFrom) -> Result<u64, Error> { (**self).seek(to) }
+    fn stream_position(&mut self) -> Result<u64, Error> { (**self).stream_position() }
 }
 // What has a file of the system: `Source` can be read, `Sink` written.
 trait Handle { fn handle__(&self) -> i64; }
@@ -692,6 +697,8 @@ pub struct BufReader<R> { inner: R, buf: Vec<u8>, at: usize, end: usize, seen: S
 impl<R: Read> BufReader<R> {
     pub fn new(inner: R) -> BufReader<R> { BufReader::with_capacity(8192, inner) }
     pub fn with_capacity(room: usize, inner: R) -> BufReader<R> { BufReader { inner: inner, buf: vec![0; room], at: 0, end: 0, seen: std__seen() } }
+    pub fn capacity(&self) -> usize { self.buf.len() }
+    pub fn buffer(&self) -> &[u8] { &self.buf[self.at..self.end] }
     pub fn get_ref(&self) -> &R { &self.inner }
     pub fn get_mut(&mut self) -> &mut R { &mut self.inner }
     pub fn into_inner(self) -> R { self.inner }
@@ -711,6 +718,22 @@ impl<R: Read> Read for BufReader<R> {
         for i in 0..n { out[i] = self.buf[self.at + i]; }
         self.at += n;
         Ok(n)
+    }
+}
+impl<R: Read + Seek> Seek for BufReader<R> {
+    fn seek(&mut self, to: SeekFrom) -> Result<u64, Error> {
+        let ahead = (self.end - self.at) as i64;
+        let to = match to { SeekFrom::Current(n) => SeekFrom::Current(n - ahead), other => other };
+        self.at = 0;
+        self.end = 0;
+        self.inner.seek(to)
+    }
+    fn stream_position(&mut self) -> Result<u64, Error> { Ok(self.inner.stream_position()? - (self.end - self.at) as u64) }
+    fn seek_relative(&mut self, by: i64) -> Result<(), Error> {
+        let at = self.at as i64 + by;
+        if at >= 0 && at <= self.end as i64 { self.at = at as usize; return Ok(()); }
+        self.seek(SeekFrom::Current(by))?;
+        Ok(())
     }
 }
 impl<R: Read> BufRead for BufReader<R> {
@@ -802,6 +825,8 @@ impl<W: Write> BufWriter<W> {
     pub fn new(inner: W) -> BufWriter<W> { BufWriter::with_capacity(8192, inner) }
     pub fn with_capacity(room: usize, inner: W) -> BufWriter<W> { BufWriter { inner: vec![inner], buf: Vec::with_capacity(room), room: room } }
     pub fn get_ref(&self) -> &W { &self.inner[0] }
+    pub fn capacity(&self) -> usize { self.room }
+    pub fn buffer(&self) -> &[u8] { &self.buf }
     pub fn get_mut(&mut self) -> &mut W { &mut self.inner[0] }
     pub fn into_inner(self) -> Result<W, Error> {
         let mut me = self;
@@ -831,6 +856,7 @@ impl<W: Write> Write for BufWriter<W> {
     }
     fn flush(&mut self) -> Result<(), Error> { self.empty()?; self.inner[0].flush() }
 }
+impl<W: Write + Seek> Seek for BufWriter<W> { fn seek(&mut self, to: SeekFrom) -> Result<u64, Error> { self.empty()?; self.inner[0].seek(to) } }
 impl<W: Write> Drop for BufWriter<W> { fn drop(&mut self) { if !self.inner.is_empty() { let _ = self.empty(); } } }
 
 impl<W: Write> Write for &mut W {

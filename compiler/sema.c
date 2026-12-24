@@ -583,7 +583,8 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     bool want_fixed_arr = want && *deref(want)=='[' && strrchr(deref(want),';')!=NULL;
     if (want_fixed_arr && unknown(got) && *want=='[' && known_length(e,false)==atoll(strrchr(want,';')+1)) return;
     if (want_fixed_arr && *want=='&' && got && *got=='&' && unknown(deref(got)) && (strncmp(want,"&mut ",5) || !strncmp(got,"&mut ",5)) && known_length(e,true)==atoll(strrchr(want,';')+1)) return;
-    if (want_fixed_arr && *got!='[' && s->fn && s->fn->source_name && eq(s->fn->source_name,"array_of__")) return;  /* the library, where the length was compared */
+    if (want_fixed_arr && *want=='&' && unknown(got) && known_length(e,true)==atoll(strrchr(want,';')+1)) return;
+    if (want_fixed_arr && got && *got!='[' && s->fn && s->fn->source_name && eq(s->fn->source_name,"array_of__")) return;  /* the library, where the length was compared */
     if (want_fixed_arr && unknown(got)) {
         error(s,"CL3003",e->span,"cannot coerce unknown-length value into fixed-size array",want);
         return;

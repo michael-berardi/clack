@@ -1,0 +1,13 @@
+2 4
+4
+3 long 2 long
+1 4 2
+10
+list pair three
+pair [7, 8, 9] [4, 5]
+[1, 2, 3, 4] [9, 0, 0, 0] [5, 5, 5, 5]
+3 long
+2 long
+[] None
+["x"] None
+[1, 2, 2]

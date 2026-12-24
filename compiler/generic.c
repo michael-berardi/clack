@@ -234,7 +234,7 @@ static char *flat(G *g, T *t) {
 
 /* ---- the same, or could it be? ---- */
 static void bind(G *g, T *var, T *to) {
-    if (to && to->kind == TY_NAMED && eq(to->name, "str")) { T *own = NEW(T); *own = *to; own->name = "String"; to = own; }  /* what has a name has a size */
+    if (to && !var->any_size && to->kind == TY_NAMED && eq(to->name, "str")) { T *own = NEW(T); *own = *to; own->name = "String"; to = own; }  /* what has a name has a size */
     var->inner = to;
     if (g->trailing) ADD(g->trail, g->trail_count, var);
 }
@@ -274,6 +274,7 @@ static bool unify(G *g, T *a, T *b) {
     }
     if (shares(a) && shares(b)) { a = shared_as(g, a); b = shared_as(g, b); }
     if (a->kind == TY_ARRAY && b->kind == TY_ARRAY && (a->arg_count || b->arg_count) && !unify(g, length_of(g, a), length_of(g, b))) return false;
+    if (a->kind == TY_ARRAY && b->kind == TY_ARRAY && !a->arg_count && !b->arg_count && a->array_len > 0 && b->array_len > 0 && a->array_len != b->array_len) return false;
     if (element(a) && element(b)) return unify(g, element(a), element(b));
     if (a->kind != b->kind) return false;
     switch (a->kind) {
@@ -339,6 +340,7 @@ static T *inst(G *g, T *t, const Sub *s) {
     for (int i = t->arg_count; i < n; ++i) {
         Sub sofar = {it->generics, r->args, i, r, NULL, NULL};
         r->args[i] = it->generic_defaults && it->generic_defaults[i] && t->arg_count ? inst(g, it->generic_defaults[i], &sofar) : open(g, NULL);
+        for (int k = 0; k < it->any_size_count && !in_library(g, it); ++k) if (eq(it->any_size[k], it->generics[i]) && r->args[i]->kind == TY_INFER) r->args[i]->any_size = true;
     }
     return r;
 }
@@ -347,6 +349,7 @@ static Sub *fresh(G *g, Item *it, T *self, const Sub *up) {
     *s = (Sub){it->generics, NULL, it->generic_count, self, up, NULL};
     if (it->generic_count) s->types = arena_alloc(g->a, sizeof(T *) * (size_t)it->generic_count);
     for (int i = 0; i < it->generic_count; ++i) s->types[i] = open(g, NULL);
+    for (int i = 0; i < it->any_size_count && !in_library(g, it); ++i) for (int k = 0; k < it->generic_count; ++k) if (eq(it->generics[k], it->any_size[i])) s->types[k]->any_size = true;
     for (int i = 0; i < it->bound_count; ++i) if (it->bounds[i].of->kind == TY_PARAM && eq(last(it->bounds[i].trait->name), "Future"))
         for (int k = 0; k < it->generic_count; ++k) if (eq(it->generics[k], it->bounds[i].of->name)) s->types[k]->of_trait = it->bounds[i].trait;  /* what goes here is not run before it is waited for */
     return s;
@@ -467,6 +470,20 @@ static bool signature(G *g, T *f, T **args, T **ret) {  /* of something that can
     *args = all; *ret = f->item->ret_type ? inst(g, f->item->ret_type, &s) : unit(g);
     return true;
 }
+/* Whether a type is what an impl is written for to the letter: a `Vec`, an array and a part of a list are three types there, and so are
+ * `String` and `str`, which else go for each other. */
+static bool to_the_letter(T *a, T *b) {
+    a = resolve(a); b = resolve(b);
+    if (!a || !b || a->kind == TY_PARAM || a->kind == TY_INFER || b->kind == TY_INFER || a->kind == TY_ASSOC || b->kind == TY_ASSOC || b->kind == TY_PARAM) return true;
+    if (a->kind != b->kind || (a->kind == TY_NAMED && !eq(last(a->name), last(b->name)))) return false;
+    for (int i = 0; a->kind != TY_ARRAY && i < a->arg_count && i < b->arg_count; ++i) if (!to_the_letter(a->args[i], b->args[i])) return false;
+    return to_the_letter(a->inner, b->inner);
+}
+static bool written_for(Impl *im, T *of, T *trait) {
+    if (!to_the_letter(im->of, of)) return false;
+    for (int i = 0; trait && im->ref && i < trait->arg_count && i < im->ref->arg_count; ++i) if (trait->args[i]->kind != TY_BIND && !to_the_letter(im->ref->args[i], trait->args[i])) return false;
+    return true;
+}
 static T *trait_bind(T *trait, const char *name);
 static Sub *match(G *g, Impl *im, T *of, T *trait) {
     if (im->assumed) {
@@ -481,7 +498,9 @@ static Sub *match(G *g, Impl *im, T *of, T *trait) {
     T *t = inst(g, im->of, s);
     if (resolve(t)->kind != TY_INFER && of->kind == TY_INFER && of->name && !(number(resolve(t)))) return NULL;
     if (resolve(t)->kind == TY_ARRAY && of->kind != TY_ARRAY && !is_open(of)) return NULL;  /* a list is no array, */
-    if (of->kind == TY_ARRAY && is(resolve(t), "Vec") && im->ref && eq(last(im->ref->name), "Default")) return NULL;  /* and an array not made like a list */
+    if (of->kind == TY_ARRAY && is(resolve(t), "Vec") && im->ref && (!in_library(g, im->it) || eq(last(im->ref->name), "Default"))) return NULL;  /* and an array not made like a list, nor has it what a program gives lists */
+    if (im->trait && !in_library(g, im->it) && !written_for(im, of, trait))
+        for (List *l = get(g, &g->by_trait, im->trait->name); l; l = l->next) if (l->im != im && !l->im->assumed && !in_library(g, l->im->it) && resolve(l->im->of)->kind != TY_PARAM && written_for(l->im, of, trait)) return NULL;
     if (!unify(g, t, of)) return NULL;
     s->self = of;
     T *r = im->ref ? inst(g, im->ref, s) : NULL; s->trait = r;
@@ -703,6 +722,7 @@ static bool find_method(G *g, T *on, const char *name, T *trait, Found *f) {
         Impl *im = l->im; bool far = !trait && im->trait && im->trait->package && (!g->fn || im->trait->package != g->fn->package);
         if (im->rest || (im->trait != NULL) != (pass > 0) || (!trait && pass && far != (pass == 2)) || (trait && !eq(last(trait->name), im->trait->name))) continue;
         Item *own = im->assumed ? NULL : member(im->it, name, ITEM_FN);
+        if (!pass && own && tries[k]->kind == TY_ARRAY && in_library(g, im->it) && !(own->param_count && own->params[0].is_self)) continue;  /* `Vec::new` makes no array */
         bool was = g->trailing; g->trailing = true; int mark = g->trail_count;
         T *of = tries[k];
         Sub *s = match(g, im, of, trait);
@@ -1829,6 +1849,10 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         T *result = named(g, "Result", 2, unit(g), named(g, "FmtError", 0, NULL, NULL));
         if (text(base)) { infer(g, e->args[0], NULL); return result; }
     }
+    if (callee(e)->kind == EXPR_METHOD_CALL && callee(e)->of_range && eq(name_of(callee(e)), "slice") && (is(base, "Vec") || is(base, "String"))) {  /* `v[1..].say()`: a part is no `Vec` where a program tells them apart */
+        T *part = is(base, "Vec") ? type(g, TY_SLICE, NULL, element(base)) : simple(g, "str");
+        if (find_method(g, part, n, NULL, &f) && f.im && f.im->trait && !in_library(g, f.im->it) && written_for(f.im, part, NULL)) return use_found(g, e, &f, 1, want, DO_METHOD);
+    }
     if (!find_method(g, base, n, NULL, &f) || (f.im && f.im->library && e->arg_count == 1 && takes_closure(g, e->args[0])) || (text(base) && in_library(g, f.fn) && takes_last(g, e)) || (!e->arg_count && (eq(n, "max") || eq(n, "min")))) {
         T *t = chain(g, e, opened ? base : on, want);
         if (t && !is(base, "Option") && !is(base, "Result") && is(resolve(t), "Option") && e->kind == EXPR_METHOD_CALL && !e->want && !e->targ_count) { e->want = t; ADD(g->late, g->late_count, &e->want); }  /* `iter().next()`: for closures.c, which spells it out */
@@ -1942,6 +1966,7 @@ static T *binary(G *g, Expr *e, T *want) {
             *e = *method_expr(g, of->lhs, m, arg, of->span); e->site = s;
             return use_found(g, e, &f, 1, want, DO_METHOD);
         }
+        if (compare && !is_open(r) && r->arg_count) try_unify(g, l, r);  /* `x == PhantomData`, `x == None` */
         if (stand_in(g, l) || (order && !(compare && by_nature(g, l, trait) > 0)) || (!compare && type_item(g, l)))
             error(g, e->span, "CL3003", fmt(g, "`%s` does not implement `%s`, which this operator needs", shown(g, l), trait), NULL);
         return compare ? named(g, "bool", 0, NULL, NULL) : assign ? unit(g) : l;
@@ -2718,9 +2743,10 @@ static T *infer_any(G *g, Expr *e, T *want) {
             if (closure_type(w)) { a = give(g, operand(e), closure_type(w)); return ref(g, a, e->is_mut_ref); }
             if (w && w->kind == TY_FN && operand(e)->kind == EXPR_CLOSURE) return ref(g, infer(g, operand(e), w), e->is_mut_ref);
             if (w && w->kind == TY_FN) { struct Site *s = e->site; *e = *operand(e); if (s) e->site = s; return infer_any(g, e, want); }  /* `&f` as a `&dyn Fn` */
-            a = infer(g, operand(e), w && w->kind == TY_REF && !has_dyn(w) ? w->inner : NULL);
+            a = infer(g, operand(e), w && w->kind == TY_REF && (!has_dyn(w) || element(resolve(w->inner))) ? w->inner : NULL);
             if (e->is_mut_ref) to_change(g, operand(e));
             else if (operand(e)->kind == EXPR_METHOD_CALL && operand(e)->of_range && eq(name_of(operand(e)), "slice") && is(resolve(a), "Vec") && element(a)) a = type(g, TY_SLICE, NULL, element(a));  /* a part, and no `Vec` */
+            else if (operand(e)->kind == EXPR_METHOD_CALL && operand(e)->of_range && eq(name_of(operand(e)), "slice") && is(resolve(a), "String")) a = simple(g, "str");
             return ref(g, a, e->is_mut_ref);
         }
         a = infer(g, operand(e), e->op == TOK_STAR ? NULL : want);
@@ -2799,6 +2825,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
         } else {
             it = eq(n, "Self") ? type_item(g, g->self) : get(g, &g->types, n);
             t = eq(n, "Self") ? g->self : e->on_type ? inst(g, e->on_type, NULL) : inst(g, named(g, n, 0, NULL, NULL), NULL);
+            for (int i = 0; it && it->generic_count == e->targ_count && !eq(n, "Self") && !e->on_type && i < t->arg_count && i < e->targ_count; ++i) try_unify(g, t->args[i], inst(g, e->targs[i], NULL));  /* `Pair::<A, B> { .. }` */
             fields = it ? it->fields : NULL; count = it ? it->field_count : 0;
         }
         if (want && it) try_unify(g, t, plain(want));
@@ -3173,7 +3200,7 @@ static Item *fn_copy(G *g, Item *like, Sub *s, T *self, bool no_body, const char
                 sb_free(&b); return NULL;
             }
             if (depth(n->types[i]) > 40) { error(g, at, "CL3099", "a function that calls itself with ever larger types", source(like)); sb_free(&b); return NULL; }
-            sb_push_str(&b, ";"); key_of(g, &b, n->types[i]); checked |= only_checked(g, n->types[i]);
+            sb_push_str(&b, is(n->types[i], "str") ? ";str " : ";"); key_of(g, &b, n->types[i]); checked |= only_checked(g, n->types[i]);
         }
     }
     char *key = arena_strndup(g->a, b.data, b.len); sb_free(&b);
@@ -3933,7 +3960,7 @@ static T *whole_trait(G *g, Item *trait, T *t, T *self) {
     return r;
 }
 static T *stand_for(G *g, const char *name, bool copy, Span at) {
-    Item *it = NEW(Item); it->kind = ITEM_STRUCT; it->span = at; it->check_only = true; it->is_copy = copy;
+    Item *it = NEW(Item); it->kind = ITEM_STRUCT; it->span = at; it->check_only = it->is_pub = true; it->is_copy = copy;
     it->name = unique(g, "type", fmt(g, "%s__any%d", name, ++g->serial)); it->source_name = (char *)name; show_as(g, it->name, name);
     StructField f = {.name = "is__", .type = named(g, copy ? "u8" : "String", 0, NULL, NULL), .span = at}; ADD(it->fields, it->field_count, f);
     *slot(g, &g->types, it->name, true) = it; ADD(g->structs, g->struct_count, it);
@@ -3975,7 +4002,7 @@ static Sub *stand_ins(G *g, Item *it, T *self, Sub *up, Item *also) {
         const char *n = it->generics[i];
         if (bound_by(it, n, "Length__")) s->types[i] = named(g, fmt(g, "61__%s", n), 0, NULL, NULL);  /* some number */
         else if (bound_by(it, n, NULL) || bound_by(also, n, NULL)) {
-            Item *f = NEW(Item); f->kind = ITEM_FN; f->check_only = true; f->span = it->span; f->name = f->c_name = unique(g, NULL, fmt(g, "%s__any%d", n, ++g->serial)); f->source_name = (char *)n; show_as(g, f->name, n);
+            Item *f = NEW(Item); f->kind = ITEM_FN; f->check_only = f->is_pub = true; f->span = it->span; f->name = f->c_name = unique(g, NULL, fmt(g, "%s__any%d", n, ++g->serial)); f->source_name = (char *)n; show_as(g, f->name, n);
             s->types[i] = type(g, TY_FNITEM, NULL, NULL); s->types[i]->item = f;
         } else s->types[i] = stand_for(g, n, bound_by(it, n, "Copy") || bound_by(also, n, "Copy"), it->span);
     }
@@ -4106,7 +4133,7 @@ static void add_impl(G *g, Item *it) {
             if (l->im->assumed || resolve(im->of)->kind == TY_PARAM || resolve(l->im->of)->kind == TY_PARAM) continue;
             Sub *a = fresh(g, it, NULL, NULL), *b = fresh(g, l->im->it, NULL, NULL); bool was = g->trailing; int mark = g->trail_count; g->trailing = true;
             bool twice = unify(g, inst(g, im->of, a), inst(g, l->im->of, b)) && refs(im->of) == refs(l->im->of) && unify(g, inst(g, im->ref, a), inst(g, l->im->ref, b)); undo(g, mark); g->trailing = was;
-            twice &= (resolve(im->of)->kind == TY_ARRAY) == (resolve(l->im->of)->kind == TY_ARRAY);
+            twice &= written_for(im, l->im->of, l->im->ref);
             if (twice && !it->bound_count) error(g, it->span, "CL3002", fmt(g, "`%s` is implemented twice for `%s`", im->trait->name, shown(g, im->of)), NULL);
         }
     } else im->library = it->span.file_id == g->library_file && it->method_count && it->methods[0]->kind == ITEM_FN && !it->methods[0]->body;
@@ -4174,6 +4201,7 @@ static void library_names(G *g, ModuleAst *m) {
         if (e->path_len > 1 && (eq(e->path_segs[0], "std") || eq(e->path_segs[0], "core") || eq(e->path_segs[0], "alloc")) && (g->h->fn(g->h->sema, NULL, e) || g->h->constant(g->h->sema, NULL, e))) continue;  /* it has its own name now */
         while (e->path_len > 2 && (eq(e->path_segs[0], "std") || eq(e->path_segs[0], "core"))) { ++e->path_segs; --e->path_len; }
         if (e->path_len == 2 && eq(e->path_segs[0], "fmt") && eq(e->path_segs[1], "Error")) { e->path_len = 0; e->kind = EXPR_IDENT; e->str_val = "FmtError"; }
+        if (e->path_len == 2 && eq(e->path_segs[0], "marker") && eq(e->path_segs[1], "PhantomData")) { e->path_len = 0; e->kind = EXPR_IDENT; e->str_val = "PhantomData"; }
         if (e->path_len == 3 && eq(e->path_segs[0], "cmp") && eq(e->path_segs[1], "Ordering")) { ++e->path_segs; --e->path_len; e->str_val = fmt(g, "Ordering::%s", e->path_segs[1]); }
     }
 }
