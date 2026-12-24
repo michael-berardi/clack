@@ -1240,7 +1240,8 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
         } else transfer(l,dst,value,e);
         if (value>=0 && l->f->locals[value].seen) l->f->locals[dst].seen=true;
         TypeExpr *full=dst>=0 && !mut && !p->is_mut && !p->by_ref && !l->f->ast_item->generic_count && !l->f->locals[dst].window && !l->f->locals[dst].seen && !binds_copies(l,e)?full_type(l,dst):NULL;
-        if (full && full->kind==TY_REF && !full->is_mut && full->inner && full->inner->kind!=TY_REF) l->f->locals[dst].claims=true;
+        bool text=full && full->inner && full->inner->kind==TY_NAMED && eq(full->inner->name,"str");  /* a copy of a &str points to the same text */
+        if (full && full->kind==TY_REF && !full->is_mut && full->inner && full->inner->kind!=TY_REF && !text) l->f->locals[dst].claims=true;
     } else {
         for (int i=0;i<p->sub_count;i++) {
             int field=local(l,NULL,"_",p->subpats[i]->span,false,false);
