@@ -105,7 +105,7 @@ static void aside_end(CG *g,Aside *a) {
     g->out=a->out; g->indent=a->indent; g->drops=a->drops; g->dead=a->dead; g->ending=a->ending;
 }
 static bool may_serde(CG *g,Item *it,Text trait,Span at) {
-    if (derives(it,trait) || (it->module && eq(it->module,"serde_json"))) return true;
+    if (derives(it,trait) || (*trait=='S'?it->on_write:it->on_read) || (it->module && eq(it->module,"serde_json"))) return true;
     error(g,at.end?at:it->span,fmt(g,"`%s` is used as JSON here and does not derive %s",written(it),trait));
     return false;
 }
@@ -126,7 +126,22 @@ static Text test_of(CG *g,Item *fn,Text name,Text t,Text code) {
         return NULL;
     }
     Text owner=owner_of(g,fn),p=fn->param_count?param_type(g,&fn->params[0],owner):"";
-    return fmt(g,"%s(%s(%s))",symbol(g,fn,owner),*p=='&'?"&":"",code);
+    return fmt(g,"%s(%s(%s))",symbol(g,fn,owner),*p=='&'?"(void *)(uintptr_t)&":"",code);
+}
+/* A serializer or deserializer of the program: `impl Serialize`, or what `serialize_with` names. */
+static void writes_by(CG *g,Item *fn,Text owner,Text code) {
+    Text rt=type(g,fn->ret_type),r=fresh(g);
+    line(g,"%s %s = %s((void *)(uintptr_t)&(%s), (%s){ .at = (size_t)(uintptr_t)o });",storage(g,rt),r,symbol(g,fn,owner),code,storage(g,"JsonWriter__"));
+    drop(g,val(rt,r));
+}
+static void reader_by(CG *g,Item *fn,Text owner,Text t) {
+    Text rt=type(g,fn->ret_type);
+    line(g,"ClackString raw;"); line(g,"if (!clack_jr_aside(in, &raw)) return false;");
+    line(g,"raw.cap = 1;"); line(g,"ClackJsonIn part = clack_jr_here(in, raw);");
+    line(g,"%s r = %s((%s){ .at = (size_t)(uintptr_t)&part });",storage(g,rt),symbol(g,fn,owner),storage(g,"JsonReader__"));
+    line(g,"bool ok = r.is_ok;"); line(g,"if (ok) *out = r.ok;"); line(g,"else {"); g->indent++; drop(g,val(arg(g,rt,1),"r.err")); g->indent--; line(g,"}");
+    line(g,"return clack_jr_joined(in, &part, ok, false);");
+    (void)t;
 }
 /* Puts the default of a type at a place that is all zeros. */
 static void defaults(CG *g,Text t,Text place,Span at) {
@@ -159,7 +174,7 @@ static void writes_fields(CG *g,StructField *f,int n,Text from,Text rules) {
             line(g,"if (!(%s)) {",test); g->indent++;
         }
         if (SERDE(&f[i],"flatten")) writes_entries(g,t,code,f[i].span);
-        else { line(g,"clack_jw_key(o, %s);",quoted(g,field_name(g,&f[i],rules,true))); writes(g,t,code); }
+        else { line(g,"clack_jw_key(o, %s);",quoted(g,field_name(g,&f[i],rules,true))); if (f[i].write_fn) writes_by(g,f[i].write_fn,owner_of(g,f[i].write_fn),code); else writes(g,t,code); }
         if (cond) { g->indent--; line(g,"}"); }
     }
 }
@@ -252,6 +267,7 @@ static Text writer(CG *g,Text t) {
         line(g,"clack_jw_close(o, ']');");
     } else if (!it) error(g,(Span){0},fmt(g,"a value of type %s cannot be written as JSON",t));
     else if (!may_serde(g,it,"Serialize",g->serde_at)) {}
+    else if (it->on_write) writes_by(g,it->on_write,it->name,"*v");
     else if (it->kind==ITEM_ENUM) {
         line(g,"switch (v->tag) {"); g->indent++;
         for (int i=0;i<it->variant_count;i++) {
@@ -318,6 +334,15 @@ static Text is_named(CG *g,Text key,Text name,const Attr *attrs,int count) {
     }
     return test;
 }
+static Text reads_field(CG *g,StructField *f,Text t,Text place) {
+    if (!f->read_fn) return reads(g,t,place);
+    Text name=fmt(g,"cl_read_with_%d",++g->serial);
+    sb_printf(&g->protos,READ_SIG ";\n",name,storage(g,t));
+    Aside a={.out=g->out,.indent=g->indent,.drops=g->drops,.dead=g->dead,.ending=g->ending};
+    g->indent=0; g->drops=NULL; g->dead=g->ending=false;
+    aside_begin(g,&a,READ_SIG,name,t); reader_by(g,f->read_fn,owner_of(g,f->read_fn),t); aside_end(g,&a);
+    return fmt(g,"%s(in, &%s)",name,place);
+}
 /* The fields of an object, or of a list in their order, to `to` and the name. Ends with a `return` where something is wrong. */
 static void reads_fields(CG *g,StructField *f,int n,Text to,Text rules,Text expected,bool deny,bool kept) {
     int real=0,flat=0; Text *names=arena_alloc(&g->mem,sizeof(Text)*(size_t)(n+1));
@@ -332,7 +357,7 @@ static void reads_fields(CG *g,StructField *f,int n,Text to,Text rules,Text expe
             line(g,"if (clack_jr_next(in)) {"); g->indent++;
             if (kept) drop(g,val(t,place));
             if (kept && managed(g,t)) zero(g,val(t,place));
-            line(g,"if (!%s) return false;",reads(g,t,place)); line(g,"had[%d] = true;",i);
+            line(g,"if (!%s) return false;",reads_field(g,&f[i],t,place)); line(g,"had[%d] = true;",i);
             g->indent--; line(g,"} else if (in->kind) return false;");
             if (!SERDE(&f[i],"default") && !kept) line(g,"else return clack_jr_length(in, %d, %s);",at,quote(g,fmt(g,"%s with %d element%s",expected,real,real==1?"":"s")));
             else line(g,"else goto read;");
@@ -354,7 +379,7 @@ static void reads_fields(CG *g,StructField *f,int n,Text to,Text rules,Text expe
         line(g,"had[%d] = true;",i);
         if (kept) drop(g,val(t,place));
         if (kept && managed(g,t)) zero(g,val(t,place));
-        line(g,"if (!%s) %s;",reads(g,t,place),bad);
+        line(g,"if (!%s) %s;",reads_field(g,&f[i],t,place),bad);
         g->indent--; line(g,"}");
     }
     line(g,"%s{",first?"":"else "); g->indent++;
@@ -394,7 +419,7 @@ static void reads_fields(CG *g,StructField *f,int n,Text to,Text rules,Text expe
         Text t=type(g,f[i].type),place=fmt(g,"%s%s",to,ident(g,f[i].name)),own=SERDE(&f[i],"default");
         bool skipped=left_out(g,&f[i],false);
         if (kept && !own) continue;  /* it has what the default of the whole has */
-        if (!skipped && !own && option(t)) continue;
+        if (!skipped && !own && option(t) && !f[i].read_fn) continue;
         line(g,"if (!had[%d]) {",i); g->indent++;
         if (kept) drop(g,val(t,place));
         if (own && *own) {
@@ -578,6 +603,7 @@ static Text reader(CG *g,Text t) {
         line(g,"else if (kind == 'i') { %s.tag = 1; %s.u.%s.f0 = (int64_t)u; }",to,to,ident(g,"NegInt"));
         line(g,"else { %s.tag = 2; %s.u.%s.f0 = f; }",to,to,ident(g,"Float")); line(g,"return true;");
     } else if (!may_serde(g,it,"Deserialize",g->serde_at)) line(g,"return false;");
+    else if (it->on_read) reader_by(g,it->on_read,it->name,t);
     else if (it->kind==ITEM_ENUM) reads_enum(g,t,it);
     else {
         int one=-1;
@@ -691,6 +717,33 @@ static Value serde_call(CG *g,Expr *e,Text n,Text expected) {
     else if (eq(n,"to_value")) {
         Value x=transfer(g,to_json(g,reading(g,e->args[0],NULL,true)));
         r=tmp(g,fmt(g,"Result<%s,%s>",v,fail),fmt(g,"{ .is_ok = true, .ok = %s }",x.code));
+    } else if (eq(n,"put__") || eq(n,"part__") || eq(n,"begin__") || eq(n,"end__")) {
+        Value at=reading(g,e->args[0],"usize",true),x=deref(g,reading(g,e->args[1],eq(n,"put__")?NULL:eq(n,"part__")?"String":"bool",true)),y=unit();
+        if (eq(n,"part__")) y=deref(g,reading(g,e->args[2],NULL,true));
+        r=tmp(g,fmt(g,"Result<(),%s>",fail),NULL);
+        line(g,"{"); g->indent++;
+        line(g,"ClackJsonOut *o = (ClackJsonOut *)(uintptr_t)%s;",at.code);
+        if (eq(n,"put__")) writes(g,x.type,x.code);
+        else if (eq(n,"part__")) { line(g,"if (%s.len) clack_jw_key(o, %s); else clack_jw_item(o);",x.code,x.code); writes(g,y.type,y.code); }
+        else if (eq(n,"begin__")) line(g,"clack_jw_open(o, %s ? '[' : '{');",x.code);
+        else line(g,"clack_jw_close(o, %s ? ']' : '}');",x.code);
+        line(g,"%s.is_ok = true;",r.code);
+        g->indent--; line(g,"}");
+    } else if (eq(n,"read__")) {
+        Text t=canon(g,type(g,e->made));
+        Value at=reading(g,e->args[0],"usize",true);
+        r=tmp(g,fmt(g,"Result<%s,%s>",t,fail),NULL);
+        line(g,"{"); g->indent++;
+        line(g,"ClackJsonIn *in = (ClackJsonIn *)(uintptr_t)%s;",at.code);
+        line(g,"if (%s) %s.is_ok = true;",reads(g,t,fmt(g,"%s.ok",r.code)),r.code);
+        line(g,"else {"); g->indent++;
+        drop(g,val(t,fmt(g,"%s.ok",r.code)));
+        line(g,"%s.ok = (%s){0};",r.code,storage(g,t));
+        line(g,"ClackString plain = clack_str_clone(in->error);");  /* the function around it may give this error back */
+        line(g,"%s.err = (%s){ .%s = clack_jr_said(in), .%s = in->line, .%s = in->column, .%s = in->kind };",r.code,storage(g,fail),ident(g,"message"),ident(g,"at_line"),ident(g,"at_column"),ident(g,"kind"));
+        line(g,"in->error = plain;");
+        g->indent--; line(g,"}");
+        g->indent--; line(g,"}");
     } else if (starts(n,"to_")) {
         Value x=deref(g,reading(g,e->args[0],NULL,true));
         bool bytes=starts(n,"to_vec");

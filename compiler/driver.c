@@ -422,7 +422,7 @@ static void cleanup_build(Build *b) {
     arena_free(&b->arena);
 }
 
-static bool analyze(Build *b) {
+static bool analyze_as_written(Build *b) {
     Arena *a = &b->arena;
     const char *path = b->project.entry;
     int id = sourceset_load(&b->ss, path);
@@ -438,8 +438,15 @@ static bool analyze(Build *b) {
     if (!clack_sema_check(a, &b->ss, mod, parent_dir(a, path), &b->project.uses, &b->sema, &b->diags) ||
         b->diags.error_count) return false;
     if (!clack_build_and_check_mir(a, &b->sema, &b->mir, &b->diags) || b->diags.error_count) return false;
+    clack_generics_checked(a, &b->sema, &b->mir);
     return clack_verify_mir(a, &b->sema, &b->mir, b->req->verify_strict, &b->proofs, &b->diags)
            && !b->diags.error_count;
+}
+
+static bool analyze(Build *b) {
+    bool ok = analyze_as_written(b);
+    clack_generic_names(&b->arena, &b->diags);
+    return ok;
 }
 
 static bool generate(Build *b) {

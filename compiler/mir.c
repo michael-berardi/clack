@@ -310,6 +310,8 @@ static TypeExpr *serde_named(Lower *l,const char *name) {
 /* What a function of serde_json gives. NULL where it is not known what it has to make. */
 static TypeExpr *serde_result(Lower *l,Expr *e,const char *n) {
     size_t len=strlen(n); TypeExpr *made=NULL;
+    if (eq(n,"put__") || eq(n,"part__") || eq(n,"begin__") || eq(n,"end__")) return container_of(l,"Result",new_type(l,TY_TUPLE,NULL,NULL),serde_named(l,"Error"));
+    if (eq(n,"read__")) return e->made?container_of(l,"Result",e->made,serde_named(l,"Error")):NULL;
     if (len>2 && eq(n+len-2,"__")) return serde_named(l,"Value");
     if (!strncmp(n,"pointer",7)) {
         TypeExpr *to=new_type(l,TY_REF,NULL,serde_named(l,"Value")); to->is_mut=eq(n,"pointer_mut");

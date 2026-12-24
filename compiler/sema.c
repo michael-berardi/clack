@@ -3,6 +3,7 @@
 #include "clack.h"
 #include "package.h"
 #include "serde_library.h"
+#include "generic_library.h"
 
 static bool eq(const char *a, const char *b) { return a && b && !strcmp(a,b); }
 static const char *last(const char *s) {
@@ -55,6 +56,7 @@ typedef struct {
     const PackageSet *packages; int package; /* the one being collected */
     bool *forbids; /* which packages do without `unsafe` */
     bool serde; /* the program names serde_json */
+    int traits_file;
     Item **types; int type_count; /* structs, enums and aliases, once packages give some the same name */
 } Sema;
 /* The types of serde_json by the name that a reader knows. */
@@ -232,10 +234,6 @@ static void add_use(Sema *s,Item *use,const char *before,const char *tree,size_t
     it->use_path=whole; it->name=alias?alias:colon?(char *)colon+1:whole;
     ADD(p->all_uses,p->use_count,it);
 }
-/* Type parameters are parsed, but nothing makes a copy of the item for each type it is used with. */
-static void no_generics(Sema *s,Item *it) {
-    if (it && it->generic_count) error(s,"CL3003",it->span,"type parameters of your own functions and types are not supported; write the type out",it->name);
-}
 static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *dir,int depth) {
     SemaProgram *p=s->p;
     if (depth>128) { error(s,"CL3001",(Span){0},"module nesting limit exceeded",NULL); return; }
@@ -249,8 +247,6 @@ static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *
         Item *it=items[i];
         if (!it) continue;
         it->module=s->mod_name; it->source_name=it->name; it->package=s->package;
-        no_generics(s,it);
-        for (int j=0;j<it->method_count;j++) no_generics(s,it->methods[j]);
         if (it->kind!=ITEM_IMPL && it->kind!=ITEM_USE && it->kind!=ITEM_EXTERN_BLOCK) {
             for (int j=0;j<i;j++) {
                 Item *prev=items[j];
@@ -280,6 +276,7 @@ static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *
             ADD(p->all_impls,p->impl_count,it);
             for (int j=0;j<it->method_count;j++) {
                 if (find(it->methods,j,it->methods[j]->name)) duplicate(s,it->methods[j]->span,it->methods[j]->name);
+                if (it->methods[j]->kind!=ITEM_FN) { it->methods[j]->source_name=it->methods[j]->name; continue; }  /* a type or a constant of the impl: see generic.c */
                 function(s,m,it->methods[j],false,false);
                 it->methods[j]->is_method=true;
             }
@@ -287,6 +284,7 @@ static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *
         case ITEM_EXTERN_BLOCK:
             for (int j=0;j<it->extern_fn_count;j++) function(s,m,it->extern_fns[j],true,it->is_axiom || attr(it,"axiom"));
             break;
+        case ITEM_TRAIT: ADD(p->all_traits,p->trait_count,it); break;
         default: break;
         }
     }
@@ -1332,6 +1330,14 @@ static char *call(Sema *s,Expr *e) {
     bool vague=false;
     bool before=s->contract && !method && e->arg_count==1 && target && target->path_len<2 && eq(name,"old");  /* the contract's word, whatever the program calls its own */
     Item *f=method?named_method(s,name,recv,&vague):macro || before?NULL:named_fn(s,target?target:e,name,true),*ext=NULL;
+    if (f && !method && f->is_method && f->param_count && f->params[0].is_self && e->arg_count==f->param_count && target->path_len>1) {  /* `Type::method(x, ..)` is `x.method(..)` */
+        char *owner=target->path_segs[target->path_len-2];
+        e->kind=EXPR_METHOD_CALL; e->method_name=e->str_val=f->name; e->callee=e->args[0]; e->lhs=NULL; e->args++; e->arg_count--;
+        char *r=call(s,e),*t=e->callee->resolved_type; while (t && *t=='&') t=deref(t);
+        Item *of=type_named(s,owner);
+        if (of && !unknown(t) && !eq(t,of->name) && type_named(s,t)) error(s,"CL3003",e->callee->span,"this is a value of another type",t);
+        return r;
+    }
     if (target && std_path(target)) io|=io_path(target);
     char *whole=recv; while (whole && *whole=='&') whole=deref(whole);
     bool perhaps=f && method && unknown(whole) && !type_named(s,whole) && clack_is_library_method(name);  /* or the library's method of that name */
@@ -1425,7 +1431,12 @@ static char *call(Sema *s,Expr *e) {
         return e->args[0]->resolved_type;
     }
     if (target && target->path_len>1 && eq(target->path_segs[0],"serde_json")) {
-        size_t n=strlen(name); Item *v=n>2 && eq(name+n-2,"__")?serde_value(s):NULL;
+        size_t n=strlen(name);
+        if (n>2 && eq(name+n-2,"__") && strstr(" put__ part__ begin__ end__ read__ ",name)) {
+            if (e->span.file_id!=s->traits_file) error(s,"CL3003",e->span,"this name is kept for the language",name);
+            return "_";
+        }
+        Item *v=n>2 && eq(name+n-2,"__")?serde_value(s):NULL;
         return v?v->name:"_";
     }
     if (target && target->path_len>1) {
@@ -1955,7 +1966,7 @@ static NameIndex by_name(Arena *a,const char **names,int n) {
     }
     return x;
 }
-static void index_names(Arena *a,SemaProgram *p) {
+void clack_index_names(Arena *a,SemaProgram *p) {
     int methods=0,variants=0,k=0;
     for (int i=0;i<p->impl_count;i++) methods+=p->all_impls[i]->method_count;
     for (int i=0;i<p->enum_count;i++) variants+=p->all_enums[i]->variant_count;
@@ -2001,14 +2012,15 @@ static void serde_package(Sema *s) {
     s->package=0;
 }
 /* ---- what `#[serde(..)]` says ---- */
-static Item *serde_fn(Sema *s,Item *it,const char *arg,const char *key) {
+/* The function that `key = "path"` names; with `in`, the one of that name in the module at the path. */
+static Item *serde_fn(Sema *s,Item *it,const char *arg,const char *key,const char *in) {
     size_t n=strlen(key); const char *at=arg?strstr(arg,key):NULL;
     while (at && ((at!=arg && at[-1]!=',') || strncmp(at+n,"=\"",2))) at=strstr(at+1,key);
     if (!at) return NULL;
     at+=n+2; const char *end=strchr(at,'"');
     if (!end) return NULL;
     Expr *e=arena_alloc(s->a,sizeof(*e)); memset(e,0,sizeof(*e));
-    e->kind=EXPR_PATH; e->span=it->span; e->str_val=arena_strndup(s->a,at,(size_t)(end-at));
+    e->kind=EXPR_PATH; e->span=it->span; e->str_val=arena_strndup(s->a,at,(size_t)(end-at)); if (in) e->str_val=join_path(s,e->str_val,(char *)in);
     e->path_segs=arena_alloc(s->a,sizeof(char *)*16);
     for (const char *c=e->str_val;c && e->path_len<16;) {
         const char *to=strstr(c,"::");
@@ -2018,11 +2030,11 @@ static Item *serde_fn(Sema *s,Item *it,const char *arg,const char *key) {
     s->fn=NULL; s->mod_name=it->module; s->self=it->name;
     Item *f=named_fn(s,e,ename(e),false);
     s->self=NULL; s->mod_name=NULL;
-    return f;
+    return f && f->body?f:NULL;  /* what a list or an option has by itself, the compiler writes out */
 }
 static void serde_words(Sema *s,const Attr *a) {
     static const char *const words[]={"rename","rename_all","rename_all_fields","default","skip_serializing_if","skip","skip_serializing","skip_deserializing","flatten","tag",
-        "content","untagged","deny_unknown_fields","alias","transparent","other","bound","crate",NULL};
+        "content","untagged","deny_unknown_fields","alias","transparent","other","bound","crate","with","serialize_with","deserialize_with",NULL};
     bool quoted=false; int deep=0; const char *at=a->arg;
     for (const char *c=at;c && *c;) {
         size_t n=strcspn(c,"=(,"); bool known=false;
@@ -2035,7 +2047,12 @@ static void serde_words(Sema *s,const Attr *a) {
 static void serde_fields(Sema *s,Item *it,StructField *f,int n) {
     for (int i=0;i<n;i++) for (int j=0;j<f[i].attr_count;j++) if (eq(f[i].attrs[j].name,"serde")) {
         serde_words(s,&f[i].attrs[j]);
-        Item *test=serde_fn(s,it,f[i].attrs[j].arg,"skip_serializing_if"),*made=serde_fn(s,it,f[i].attrs[j].arg,"default");
+        Item *test=serde_fn(s,it,f[i].attrs[j].arg,"skip_serializing_if",NULL),*made=serde_fn(s,it,f[i].attrs[j].arg,"default",NULL);
+        Item *write=serde_fn(s,it,f[i].attrs[j].arg,"serialize_with",NULL),*read=serde_fn(s,it,f[i].attrs[j].arg,"deserialize_with",NULL);
+        if (!write) write=serde_fn(s,it,f[i].attrs[j].arg,"with","serialize");
+        if (!read) read=serde_fn(s,it,f[i].attrs[j].arg,"with","deserialize");
+        if (write) f[i].write_fn=write;
+        if (read) f[i].read_fn=read;
         if (test) f[i].skip_if=test;
         if (made) f[i].default_fn=made;
     }
@@ -2043,7 +2060,7 @@ static void serde_fields(Sema *s,Item *it,StructField *f,int n) {
 static void serde_item(Sema *s,Item *it) {
     for (int j=0;j<it->attr_count;j++) if (eq(it->attrs[j].name,"serde")) {
         serde_words(s,&it->attrs[j]);
-        Item *made=serde_fn(s,it,it->attrs[j].arg,"default"); if (made) it->default_fn=made;
+        Item *made=serde_fn(s,it,it->attrs[j].arg,"default",NULL); if (made) it->default_fn=made;
     }
     serde_fields(s,it,it->fields,it->field_count);
     for (int i=0;i<it->variant_count;i++) {
@@ -2056,6 +2073,36 @@ static void serde_names(Sema *s) {
     if (!s->serde) return;
     for (int i=0;i<s->p->struct_count;i++) serde_item(s,s->p->all_structs[i]);
     for (int i=0;i<s->p->enum_count;i++) serde_item(s,s->p->all_enums[i]);
+}
+/* For generic.c, which has names of its own for variables and types. */
+static void from_item(Sema *s,const Item *from) { s->fn=NULL; s->env=NULL; s->mod_name=from?from->module:NULL; }
+static Item *generic_fn(void *sema,const Item *from,Expr *e) { Sema *s=sema; from_item(s,from); Item *f=named_fn(s,e,ename(e),false); return f && !in_c(s,f)?f:NULL; }
+static Item *generic_const(void *sema,const Item *from,Expr *e) {
+    Sema *s=sema; from_item(s,from);
+    return std_path(e) || resolve(s,s->p->all_consts,s->p->const_count,e,ename(e)).fits!=1?NULL:named_const(s,e,ename(e));
+}
+/* `Ord`, `Display`, `Iterator`, `Box` and so on. What the program calls the same goes before them. */
+static void traits_of_language(Sema *s) {
+    StrBuf text={0};
+    for (int i=0;clack_generic_library[i];i++) sb_push_str(&text,clack_generic_library[i]);
+    for (int i=0;s->serde && clack_serde_traits[i];i++) sb_push_str(&text,clack_serde_traits[i]);
+    int id=sourceset_add_memory(s->ss,"clack/traits.cl",text.data,text.len);
+    s->traits_file=id;
+    sb_free(&text);
+    TokenList ts={0}; ModuleAst *m=NULL;
+    if (clack_lex(s->a,&s->ss->files[id],false,&ts,s->d)) m=clack_parse(s->a,&ts,id,NULL,s->d);
+    clack_token_list_free(&ts);
+    if (!m) return;
+    for (int i=0;i<m->item_count;i++) {
+        Item *it=m->items[i];
+        if ((it->kind!=ITEM_STRUCT && it->kind!=ITEM_ENUM) || (!FIND(struct,it->name) && !FIND(enum,it->name) && !alias_named(s,it->name))) continue;
+        char *was=it->name,*n=wrap(s,"",was,"__std"); it->name=n;
+        for (int j=0;j<m->type_count;j++) if (eq(m->types[j]->name,was)) m->types[j]->name=n;
+        for (int j=0;j<m->path_count;j++) { Expr *e=m->paths[j]; if (e->path_len) { if (eq(e->path_segs[0],was)) e->path_segs[0]=n; } else if (eq(e->str_val,was)) e->str_val=n; }
+        for (int j=0;j<m->pat_count;j++) if (eq(m->pats[j]->name,was)) m->pats[j]->name=n;
+        for (int j=0;j<m->item_count;j++) if (eq(m->items[j]->target_type,was)) m->items[j]->target_type=n;
+    }
+    collect(s,m,m->items,m->item_count,".",0);
 }
 bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
                       const char *base_dir, const PackageSet *packages, SemaProgram *out_prog, DiagList *diags) {
@@ -2080,10 +2127,19 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
         collect_file(&s,id,k->mount,(Span){0},k->dir,0,NULL);
     }
     s.package=0;
-    serde_package(&s);
+    serde_package(&s); s.traits_file=-1;
+    bool abstract=false;
+    for (int i=0;i<out_prog->module_count;i++) abstract|=out_prog->modules[i]->abstract;
+    if (abstract) traits_of_language(&s);
     unique_names(&s);
     one_name_each(&s);
     serde_names(&s);
+    if (abstract && !diags->error_count) {
+        const GenericHost host={&s,generic_fn,generic_const,s.aliases};
+        clack_generics(arena,ss,out_prog,&host,diags);
+        s.fn=NULL; s.self=NULL; s.env=NULL;
+    }
+    if (abstract && diags->error_count) return false;  /* what is left has parts that only generic.c knows */
     int layouts=out_prog->struct_count+out_prog->enum_count;
     unsigned char *marks=arena_alloc(arena,layouts+1);
     memset(marks,0,layouts+1);
@@ -2128,6 +2184,6 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
         }
         if (cyc) error(&s,"CL3104",out_prog->all_fns[start]->span,"recursive call cycle in #[total] function",out_prog->all_fns[start]->name);
     }
-    index_names(arena,out_prog);
+    clack_index_names(arena,out_prog);
     return !diags->error_count;
 }

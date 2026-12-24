@@ -224,7 +224,14 @@ typedef enum TypeKind {
     TY_ARRAY,         /* [T; N] */
     TY_TUPLE,         /* (A, B) or () */
     TY_FN,            /* fn(A) -> B */
-    TY_INFER          /* _ */
+    TY_INFER,         /* _ */
+    /* Only until generic.c is done; no later stage sees one of these. */
+    TY_PARAM,         /* T, a type parameter */
+    TY_ASSOC,         /* T::Item or <T as Trait>::Item: `inner` is T, `of_trait` the trait where it is said */
+    TY_DYN,           /* dyn Trait: `args` are the traits */
+    TY_IMPL,          /* impl Trait: the same */
+    TY_BIND,          /* Item = T, among the arguments of a trait */
+    TY_FNITEM         /* the type of a function that is given as a value: `item` */
 } TypeKind;
 
 struct TypeExpr {
@@ -236,6 +243,8 @@ struct TypeExpr {
     int arg_count;
     TypeExpr *inner;
     int64_t array_len;
+    TypeExpr *of_trait;
+    struct Item *item;
 };
 
 typedef enum PatKind {
@@ -400,6 +409,13 @@ struct Expr {
     bool makes;            /* a place that is written to: `value["key"]` puts the key there */
     TypeExpr *made;        /* what `serde_json::from_str(..)` and the like have to make, where the program says it */
     TypeExpr *made_type;   /* the same as it stands there: `from_str::<T>(..)` */
+    /* Generics (generic.c) */
+    TypeExpr *on_type;     /* the type before the last `::`, where it is more than a name: `T::f`, `Stack::<i64>::new`, `<T as Trait>::f` */
+    TypeExpr **targs;      /* `f::<A, B>` */
+    int targ_count;
+    TypeExpr *known;       /* what generic.c found it to be */
+    bool as_plain;         /* a number that is matched behind a `&`: `known` is the reference, and later stages have the number */
+    struct Site *site;     /* and what it stands for */
 };
 
 typedef enum StmtKind {
@@ -444,7 +460,7 @@ typedef struct StructField {
     Span span;
     Attr *attrs;
     int attr_count;
-    struct Item *skip_if, *default_fn;  /* what `#[serde(skip_serializing_if = "f", default = "f")]` names, where that is of this program */
+    struct Item *skip_if, *default_fn, *write_fn, *read_fn;  /* what `#[serde(skip_serializing_if = "f", default = "f", serialize_with = "f", deserialize_with = "f")]` names, where that is of this program */
 } StructField;
 
 typedef struct EnumVariant {
@@ -456,6 +472,7 @@ typedef struct EnumVariant {
     Span span;
     Attr *attrs;
     int attr_count;
+    bool is_default;        /* #[default] */
 } EnumVariant;
 
 struct Item {
@@ -519,6 +536,14 @@ struct Item {
     /* Extern block */
     Item **extern_fns;
     int extern_fn_count;
+    /* Generics: `generics` has the names of the type parameters */
+    TypeExpr **generic_defaults;
+    struct Bound { TypeExpr *of, *trait; } *bounds;  /* `T: Trait`, wherever it is written; for a trait `Self: Super` */
+    int bound_count;
+    TypeExpr *trait_ref, *target_ref;  /* impl: both as they are written */
+    bool check_only;        /* a generic function with stand-ins for its parameters: it is checked, and not compiled */
+    struct Item *of_impl;   /* of a method: where it is written */
+    struct Item *on_drop, *on_debug, *on_eq, *on_clone, *on_write, *on_read;  /* struct or enum: what it has of its own for these, where nobody wrote the call */
 };
 
 typedef struct ModuleAst {
@@ -543,6 +568,7 @@ typedef struct ModuleAst {
     bool default_never_panics;
     bool forbid_unsafe;
     bool serde;             /* it names serde_json */
+    bool abstract;     /* it has type parameters, traits or the like: generic.c has work to do */
 } ModuleAst;
 
 ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
@@ -569,6 +595,8 @@ typedef struct SemaProgram {
     int extern_fn_count;
     Item **all_impls;
     int impl_count;
+    Item **all_traits;
+    int trait_count;
     int unsafe_block_count;
     bool has_rust_dialect;
     /* By name, once the checker is done. `fns` as in all_fns, `types` as in all_structs and then all_enums, `methods` as in `method` below,
@@ -577,7 +605,23 @@ typedef struct SemaProgram {
     struct Method { Item *impl, *fn; } *method;
 } SemaProgram;
 
+/* ---- Type parameters and traits (generic.c) ----
+ * Every generic item is compiled once for each set of types it is used with. When this returns, `p` has only plain functions and types. */
+typedef struct MirProgram MirProgram;
+typedef struct GenericHost {
+    void *sema;
+    Item *(*fn)(void *sema, const Item *from, Expr *e);      /* the function an expression names; the expression is rewritten to its unique name */
+    Item *(*constant)(void *sema, const Item *from, Expr *e);
+    Item *aliases;
+} GenericHost;
+void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHost *host, DiagList *diags);
+/* After the borrow checker: takes out what was there only to be checked. */
+void clack_generics_checked(Arena *arena, SemaProgram *p, MirProgram *mir);
+/* Writes the names of concrete types in messages as a reader knows them: `Stack<i64>`. */
+void clack_generic_names(Arena *arena, DiagList *diags);
+
 struct PackageSet;      /* package.h */
+void clack_index_names(Arena *arena, SemaProgram *p);
 bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
                       const char *base_dir, const struct PackageSet *packages, SemaProgram *out_prog, DiagList *diags);
 
@@ -683,10 +727,10 @@ typedef struct MirFunc {
     int unsafe_count;
 } MirFunc;
 
-typedef struct MirProgram {
+struct MirProgram {
     MirFunc *funcs;
     int func_count;
-} MirProgram;
+};
 
 /* Library methods that change what they are called on. */
 bool clack_mutates_receiver(const char *method);
