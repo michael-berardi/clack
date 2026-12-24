@@ -1,0 +1,1 @@
+fn main() { println!("{:?}", "a.b.c".rsplitn(2, |c| c == '.').collect::<Vec<_>>()); println!("{:?}", "a.b.c".splitn(2, '.').collect::<Vec<_>>()); println!("{:?}", "a1b2c".matches(|c: char| c.is_ascii_digit()).collect::<Vec<_>>()); println!("{:?}", "a.b.c".splitn(9, |c| c == '.').map(|x| x.len()).sum::<usize>()); }

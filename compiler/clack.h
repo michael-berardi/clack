@@ -292,6 +292,7 @@ struct TypeExpr {
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
     bool bytes;             /* of the library, and a list of its own where Rust gives a `&[u8]` into the value: `as_bytes()` of an OsStr */
+    bool stands;            /* a `&` that a type parameter stands for, in a copy of a generic function */
     unsigned char texts;    /* of a field: which texts have come there (views.h) */
     bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here */
     TypeExpr *points; /* .. and what is there, where that is said; pointers.h reads and writes it */
@@ -477,7 +478,8 @@ struct Expr {
     Param *closure_params;
     int closure_param_count;
     TypeExpr *closure_ret;
-    TypeExpr *result;       /* a closure: what generic.c found that it gives, where nothing says it and there is no `&` in it */
+    TypeExpr *result;       /* a closure: what generic.c found that it gives, where nothing says it and there is no `&` in it; a method: the list or option that it gives, if there is one in it */
+    TypeExpr *gives_refs;   /* the same where there is one */
     bool moves;            /* `move |..|` */
     bool in_unsafe;        /* a closure that is written in an `unsafe` block */
     bool handed_over;      /* the name of a function, given to one that calls it: whether that may be used was asked where it is written */
@@ -494,6 +496,8 @@ struct Expr {
     bool of_lists;         /* the other way round: a method of a list, a map or a text that nothing of the program gives */
     bool any_order;        /* a comparison of things of any type that has an order */
     bool checked;          /* the type checker has just been here: the next look takes what it found */
+    bool claimed;          /* what is taken apart is seen as a place that this name refers to; it has to be a pointer */
+    Expr *lends_place;     /* what was `o.as_ref()`: the `&o` that it looks at */
     MatchArm *as_result;   /* a match on an Option: its two arms if it turns out to be a Result */
     TypeExpr *want;        /* the type that is written where this goes, for `collect` and the like */
     /* Resolved type name filled by Sema */
@@ -526,6 +530,7 @@ struct Expr {
     ArmUse *arm_uses;
     bool named_later;  /* the call that the name of an `async` block stands for */
     bool starred;      /* generic.c: `*b` of a Box, as `b.v[0]`: where the value itself is wanted it is moved out */
+    bool lends_dyn;    /* generic.c: a `&mut dyn T` lent once more, as `&mut *x`: what it refers to, and not the variable */
     bool apart;        /* generic.c: a block around what has the `.await`, until the types are known */
     Item *task;        /* EXPR_CLOSURE: the body of a task, a function of its own */
 };
@@ -587,6 +592,8 @@ typedef struct EnumVariant {
     Attr *attrs;
     int attr_count;
     bool is_default;        /* #[default] */
+    Expr *value;            /* `Lo = 1` */
+    int64_t number;         /* what `as i32` gives, where the enum is `numbered` */
     bool check_only;        /* of a type that generic items are only checked with */
 } EnumVariant;
 
@@ -601,6 +608,7 @@ struct Item {
     char *module;           /* the path of the module it is in; NULL for the root */
     int package;            /* the package it is in; 0 for the project itself */
     char *c_name;           /* functions: the C symbol of a #[no_mangle] one */
+    bool gives_inner;       /* generic.c: by its types, no argument is lent by what it returns; only what is found in one can be */
     bool for_types;         /* generic.c made it, for certain types: one for both `&String` and `&str` */
     char *link_name;        /* a C function known by another name there; its texts, bytes and callbacks are passed as C does */
     bool is_method;
@@ -638,6 +646,7 @@ struct Item {
     bool is_repr_c;
     bool is_copy;
     /* Enum */
+    bool numbered;          /* a variant says its number: that is not its place among them */
     EnumVariant *variants;
     int variant_count;
     /* Impl / Trait */
@@ -799,6 +808,7 @@ bool clack_used_as_option(const Expr *block, int at);
 bool clack_expand(const ClosureEnv *env,Expr *e);
 Expr *clack_hold(const ClosureEnv *env,Expr *closure,bool mut,Stmt ***lets,int *count);
 /* `let mut name = e;` in the block `in`, before its statement `from`: true if e is an iterator that is gone through step by step. */
+int clack_iterates(const ClosureEnv *v,Expr *e);
 bool clack_hold_chain(const ClosureEnv *env,Expr *e,const char *name,Expr *in,int from);
 void clack_over_option(Arena *,Expr *e,Expr *on,bool result,bool lend,bool mut,int serial);
 size_t clack_plain_name(const char *name);  /* how much of a name stands in the program */
@@ -848,6 +858,8 @@ typedef struct MirLocal {
     bool for_good;          /* a window into a constant or a `static`, which stays where it is */
     bool window;            /* a name a pattern or a loop gives for a place behind a `&`: a borrow of it is one of that place */
     bool pointer;           /* `let r = &place;`: surely a pointer to that, and never changed */
+    bool behind_claim;      /* a part of what such a name refers to */
+    bool claims;            /* a name that a pattern gives, of what is a reference by its type: code generation sees whether it is a pointer */
     bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
     bool refers;            /* what is copied into it here is a reference in Rust: `Some(x)` of an `x` that is a `window` */
