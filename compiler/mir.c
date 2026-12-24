@@ -1005,14 +1005,15 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
         MirInst *next=emit(l,MIR_NOP,fv,it,-1,e); next->str_val="next";
         TypeExpr *all=full_type(l,it),*map=behind_refs(all);
         if (map && map->kind==TY_NAMED && eq(map->name,"Map") && map->arg_count==2) {  /* copies of its keys and values */
+        int from=local_named(l,e->for_iter); bool behind=(it>=0 && l->f->locals[it].window) || (from>=0 && l->f->locals[from].window);  /* `for x in &list { for y in x { .. } }` */
             TypeExpr *both=new_type(l,TY_TUPLE,NULL,NULL);
             both->args=arena_alloc(l->a,2*sizeof(*both->args)); both->arg_count=2;
             both->args[0]=new_type(l,TY_NAMED,"String",NULL); both->args[1]=map->args[1];
             typed(l,fv,both);
         }
-        else if (binds_copies(l,e->for_iter)) {
+        else if (binds_copies(l,e->for_iter) || behind) {
             TypeExpr *list=behind_refs(all);
-            e->window=list && (list->kind==TY_ARRAY || list->kind==TY_SLICE || (list->kind==TY_NAMED && eq(list->name,"Vec"))) && window_on(l,e->for_iter,it) && !holds_json(l,list,0);
+            e->window=(behind || window_on(l,e->for_iter,it)) && list && (list->kind==TY_ARRAY || list->kind==TY_SLICE || (list->kind==TY_NAMED && eq(list->name,"Vec"))) && !holds_json(l,list,0);
             next->bin_op=TOK_AMP; all=list;
             seen_through(l,fv,all?element_type(l,all):NULL,e->for_iter);
             if (e->window && fv>=0) { l->f->locals[fv].window=true; if (only_one(l->s,full_type(l,fv))!=1) l->f->locals[fv].is_copy=true; }

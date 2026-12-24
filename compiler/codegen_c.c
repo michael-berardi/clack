@@ -73,6 +73,7 @@ typedef struct {
     bool cast;  /* `as` cuts off, everything else keeps a number whole */
     struct Jump *jumps;  /* the loops around, the innermost first */
     bool window; /* the pattern at hand is matched against what is behind a `&` */
+    bool copies; /* its names are copies, also of what is behind a reference in there */
     bool lent;  /* the pattern at hand is matched against something lent with `&mut`: its names are references into that */
     bool whole; /* the postconditions still read the parameters: nothing is moved out of a variable */
     bool dead;  /* after a `return` or `break`: nothing from here to the end of this C block is reached */

@@ -245,6 +245,7 @@ enum { BP_AND_LINK = 5 };  /* one above `&&`: a link of a chain ends there */
 static void type_args(Parser *p, TypeExpr *type) {
     expect(p, TOK_LT);
     while (!angle_end(p)) {
+        if (eat(p, TOK_LABEL)) { if (!eat(p, TOK_COMMA)) break; continue; }  /* a lifetime */
         TypeExpr *arg = parse_type(p);
         APPEND(p, type->args, type->arg_count, arg);
         if (!eat(p, TOK_COMMA)) break;
