@@ -682,6 +682,7 @@ struct Item {
     bool check_only;        /* a generic function with stand-ins for its parameters: it is checked, and not compiled */
     bool self_in_box;       /* a method with `self: Box<Self>` */
     struct Item *of_impl;   /* of a method: where it is written */
+    TypeExpr *gives_out;    /* generic.c, of a copy: a `&` that K stands for in `I: Iterator<Item = K>` */
     struct Item *on_drop, *on_debug, *on_eq, *on_order, *on_clone, *on_write, *on_read;  /* struct or enum: what it has of its own for these, where nobody wrote the call */
 };
 

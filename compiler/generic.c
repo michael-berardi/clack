@@ -498,7 +498,7 @@ static Sub *match(G *g, Impl *im, T *of, T *trait) {
     }
     Sub *s = fresh(g, im->it, NULL, NULL);
     T *t = inst(g, im->of, s);
-    if (resolve(t)->kind == TY_REF && of->kind == TY_REF && resolve(t)->is_mut && !of->is_mut) return NULL;  /* what a `&mut R` does, a `&` cannot */
+    if (resolve(t)->kind == TY_REF && of->kind == TY_REF && (resolve(t)->is_mut ? !of->is_mut : of->is_mut && !in_library(g, im->it))) return NULL;  /* what a `&mut R` does, a `&` cannot */
     if (resolve(t)->kind != TY_INFER && of->kind == TY_INFER && of->name && !(number(resolve(t)))) return NULL;
     if (resolve(t)->kind == TY_ARRAY && of->kind != TY_ARRAY && !is_open(of)) return NULL;  /* a list is no array, */
     if (of->kind == TY_ARRAY && is(resolve(t), "Vec") && im->ref && (!from_std(g, im->it) || eq(last(im->ref->name), "Default"))) return NULL;  /* and an array not made like a list, nor has it what a program gives lists */
@@ -1703,6 +1703,8 @@ static bool gives_parts(Expr *e) {
     for (int i = 0; names[i]; ++i) if (eq(name_of(e), names[i])) return true;
     return false;
 }
+/* Whether a type parameter stands for this `&`. */
+static bool stands(G *g, T *t) { t = resolve(t); return t && t->kind == TY_REF && (t->stands || (g->fn && g->fn->gives_out && same(g, t, g->fn->gives_out))); }
 /* An iterator, also one with a name: `take`, `chain` and `by_ref` of one over bytes are not those of `Read`. */
 static bool walks_before(G *g, Expr *e, int lets) {
     if (goes_through(e) || gives_parts(e)) return true;
@@ -1730,7 +1732,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if (eq(n, "extend") && e->arg_count == 1 && (text(base) || element(base) || in_library(g, type_item(g, base))) && is(plain(infer(g, e->args[0], NULL)), "Option")) {  /* one or none */
         Expr *of = e->args[0]; e->args[0] = method_expr(g, of, "many__", NULL, of->span);
     }
-    if (eq(n, "clone") && !e->arg_count && resolve(on)->kind == TY_REF && resolve(on)->stands && !resolve(on)->is_mut) { struct Site *s = e->site; Expr own = *callee(e); *e = own; if (s && !e->site) e->site = s; return on; }  /* of a `T` that is a `&` */
+    if (eq(n, "clone") && !e->arg_count && stands(g, on) && !resolve(on)->is_mut) { struct Site *s = e->site; Expr own = *callee(e); *e = own; if (s && !e->site) e->site = s; return on; }  /* of a `T` that is a `&` */
     if (eq(n, "clone") && !e->arg_count && twice(on)) { struct Site *s = e->site; *e = *unary(g, TOK_STAR, false, moved(g, callee(e))); e->site = s; return infer_any(g, e, want); }  /* of a `&&T`: the `&T` */
     if (eq(n, "clone") && !e->arg_count && resolve(on)->kind == TY_REF && !resolve(on)->is_mut && callee(e)->kind == EXPR_UNARY && callee(e)->op == TOK_STAR && (stands_for_ref(g, on) || implements(g, base, named(g, "Clone", 0, NULL, NULL), NULL, NULL) == NO)) { struct Site *s = e->site; *e = *callee(e); if (s) e->site = s; return on; }
     if (shares(base) && eq(n, "as_ref") && !e->arg_count && base->arg_count) {
@@ -1920,16 +1922,17 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if (find_method(g, base, n, NULL, &f)) {
         /* `self` or `&mut self` of a trait that both `T` and `&T` have: it is the one of the reference */
         Found r; T *whole = resolve(on);
-        /* What a `&` stands for a type parameter with is the parameter's: `g.n()` of a `G: Tr` is what `Tr` does for the `&`. */
-        T *stands = whole; while (stands->kind == TY_REF && !stands->stands) stands = resolve(stands->inner);
-        if (!opened && stands->kind == TY_REF && (f.im ? f.im->trait != NULL && f.im->of->kind != TY_REF : f.trait && base->kind == TY_DYN) &&
-            find_method(g, stands, n, named(g, f.trait ? f.trait->name : f.im->trait->name, 0, NULL, NULL), &r) && r.im && !in_library(g, r.im->it) && r.im->of && resolve(r.im->of)->kind == TY_REF) f = r;
         Param *me = f.fn->param_count && f.fn->params[0].is_self ? &f.fn->params[0] : NULL;
-        if (!opened && f.trait && !eq(f.trait->name, "Iterator") && (f.im ? f.im->of->kind != TY_REF : base->kind == TY_DYN) && me && (!me->self_ref || me->self_mut))
+        const char *of_trait = f.trait ? f.trait->name : f.im && f.im->trait ? f.im->trait->name : NULL;
+        if (!opened && of_trait && !eq(of_trait, "Iterator") && (f.im ? f.im->of->kind != TY_REF : base->kind == TY_DYN) && me)
+            /* As Rust looks for it: what the receiver is, then a `&` to that, then what it refers to. */
             for (T *t = whole; t->kind == TY_REF; t = resolve(t->inner)) {
-                if (me->self_ref && t->is_mut) continue;  /* `&mut self` of a `&mut &T`: the impl of the `&T` */
-                if (find_method(g, t, n, named(g, f.trait->name, 0, NULL, NULL), &r) && r.im && r.im->of && r.im->of->kind == TY_REF) { f = r; break; }
-                if (!me->self_ref) break;
+                T *in = resolve(t->inner), *tries_[2] = {!me->self_ref ? t : stands(g, t) || (me->self_mut && !t->is_mut) ? NULL : in, me->self_ref ? t : NULL}; bool done_ = false;
+                for (int k = 0; k < 2 && !done_; ++k) if (tries_[k]) {
+                    if (tries_[k]->kind != TY_REF) { done_ = true; break; }
+                    if (find_method(g, tries_[k], n, named(g, of_trait, 0, NULL, NULL), &r) && r.im && r.im->of && resolve(r.im->of)->kind == TY_REF && (!in_library(g, r.im->it) || !me->self_ref || me->self_mut)) { f = r; done_ = true; }
+                }
+                if (done_) break;
             }
         if (f.fn->param_count && f.fn->params[0].is_self && !f.fn->params[0].self_ref && !in_box(f.fn) && (!(f.im && f.im->library) || ((is(base, "Option") || is(base, "Result")) && strncmp(n, "as_", 3) && strncmp(n, "is_", 3))) && callee(e)->kind == EXPR_INDEX) out_of_box(g, callee(e));
         return use_found(g, e, &f, f.fn->param_count && f.fn->params[0].is_self ? 1 : 0, want, DO_METHOD);
@@ -3248,7 +3251,12 @@ static void work(G *g, Item *fn, T *self) {
 /* The copy of `like` for these types. */
 static Item *fn_copy(G *g, Item *like, Sub *s, T *self, bool no_body, const char *trait, Span at) {
     StrBuf b = {0}; sb_printf(&b, "%p", (void *)like); bool checked = false;
-    if (self) { self = settled(g, self); sb_push_str(&b, "@"); key_of(g, &b, self); checked |= only_checked(g, self); }
+    if (self) {
+        self = settled(g, self); T *like_ = like->of_impl && like->of_impl->target_ref ? resolve(like->of_impl->target_ref) : NULL;
+        for (int i = 0; like_ && like_->kind == TY_NAMED && self->kind == TY_NAMED && i < like_->arg_count && i < self->arg_count; ++i)
+            if (resolve(like_->args[i])->kind == TY_PARAM && self->args[i]->kind == TY_REF) { T *own = NEW(T); *own = *self->args[i]; own->stands = true; self->args[i] = own; }
+        sb_push_str(&b, "@"); key_of(g, &b, self); checked |= only_checked(g, self);
+    }
     Sub *top = NULL, **up = &top;
     for (const Sub *u = s; u; u = u->up) {
         Sub *n = NEW(Sub); *n = *u; *up = n; up = (Sub **)&n->up; if (self) n->self = self;
@@ -3285,7 +3293,11 @@ static Item *fn_copy(G *g, Item *like, Sub *s, T *self, bool no_body, const char
             p->self_ref = p->self_mut = false;
         }
     }
-    n->ret_type = inst(g, like->ret_type, top);
+    n->ret_type = inst(g, like->ret_type, top); n->gives_out = NULL;
+    for (int i = 0; i < like->bound_count; ++i) for (int k = 0; k < like->bounds[i].trait->arg_count; ++k) {
+        T *bind = like->bounds[i].trait->args[k], *is = bind->kind == TY_BIND ? resolve(bind->inner) : NULL;
+        if (is && is->kind == TY_PARAM && (is = resolve(inst(g, is, top))) && is->kind == TY_REF) n->gives_out = is;
+    }
     n->requires_clauses = copy_list(g, like->requires_clauses, like->requires_count, top, self && !method);
     n->ensures_clauses = copy_list(g, like->ensures_clauses, like->ensures_count, top, self && !method);
     if (no_body || !like->body) {  /* a stand-in for whatever a type does */
@@ -3299,7 +3311,7 @@ static Item *fn_copy(G *g, Item *like, Sub *s, T *self, bool no_body, const char
     return n;
 }
 static Item *dyn_fn(G *g, T *of, int way, Item *like, T *trait) {
-    Dyn *d = dyn_of(g, of);
+    Dyn *d = dyn_of(g, of); 
     for (DynFn *f = g->dyn_fns; f; f = f->next) if (f->of == d && f->way == way && f->like == like) return f->fn;
     Item *it = dyn_item(g, d, way), *n = NEW(Item); *n = *like;
     Sub *s = trait ? trait_sub(g, trait_named(g, trait->name), of, trait) : NULL;
@@ -3682,11 +3694,18 @@ static void to_name(G *g, Expr *e, const char *owner, const char *n) {
 }
 static int refs(T *t) { int n = 0; for (t = resolve(t); t && t->kind == TY_REF; t = resolve(t->inner)) ++n; return n; }
 static bool place(Expr *e) { return e->kind == EXPR_IDENT || e->kind == EXPR_FIELD || e->kind == EXPR_INDEX || (e->kind == EXPR_UNARY && e->op == TOK_STAR); }
+static void wrap(G *g, Expr *e, const char *owner, const char *variant, Expr *in);
+static void lends_dyn(Expr *e) { e->lends_dyn = e->args[0]->lends_dyn = true; }
+static Item *dyn_item(G *g, Dyn *d, int way);
 /* The receiver as an argument: `&x` or `*x`, as `self` asks for. */
 static Expr *as_self(G *g, Expr *e, T *is, Item *fn) {
     int have = refs(is), want = refs(fn->params[0].type); T *to = resolve(fn->params[0].type);
     for (; have < want; ++have) { bool mut = to->kind == TY_REF && to->is_mut; T *in = e->known; e = unary(g, TOK_AMP, mut, e); if (in && have + 1 == want) e->known = ref(g, in, mut); }
     for (; have > want; --have) e = unary(g, TOK_STAR, false, e);
+    T *own = e->known ? resolve(e->known) : NULL, *in = own && own->kind == TY_REF ? resolve(own->inner) : NULL;
+    if (have == want && in && in->kind == TY_DYN && own->is_mut && place(e)) {  /* `d.take(4)` of a `&mut dyn Read` lends it once more */
+        Expr *one = node(g, EXPR_CALL, e->span); wrap(g, one, dyn_item(g, dyn_of(g, in), 2)->name, "Again", unary(g, TOK_AMP, true, e)); lends_dyn(one); one->known = e->known; return one;
+    }
     return e;
 }
 static int dyn_way(T *t) {
@@ -3698,7 +3717,6 @@ static int dyn_way(T *t) {
 static void wrap(G *g, Expr *e, const char *owner, const char *variant, Expr *in) {
     Expr *n = call_expr(g, path_expr(g, owner, variant, e->span), in, e->span); *e = *n;
 }
-static void lends_dyn(Expr *e) { e->lends_dyn = e->args[0]->lends_dyn = true; }
 static void to_dyn(G *g, Expr *e, T *from, T *to) {
     from = settled(g, from); to = settled(g, to);
     if (pointer(to)) {
