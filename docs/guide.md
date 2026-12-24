@@ -373,4 +373,4 @@ let named: Vec<Box<dyn Named>> = vec![Box::new(square), Box::new(circle)];
 - In `v[i] = x`, Clack works out `i` before `x`. Rust does it the other way round, which matters if `x` changes `i`.
 - A name bound through a `&` is a reference into what is there when the `&` is written out (`match &x`, `for p in &v`, `v.iter()`), or is a parameter or another such name. Otherwise it is a copy and you cannot keep a reference to it, as with `let r = &x; match r { .. }`, with `map.get(..)`, and with anything that holds a `Json`. Write the type of a list that keeps them: `let mut keep: Vec<&String> = Vec::new();`.
 - The prover handles ranges, linear arithmetic and simple counting loops. It reports other facts, such as `result == x * x`, as unproved.
-- The build cache does not shrink by itself. `clack cache gc` empties it.
+- The build cache does not shrink by itself. `clack cache gc` empties it, and waits for the builds that are using it.

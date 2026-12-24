@@ -1059,6 +1059,8 @@ bool clack_cas_store_bin(const char *key, const char *src_bin_path,
                          char *out_bin_path, size_t cap);
 CasStats clack_cas_stats(void);
 int clack_cas_gc(void);
+bool clack_cas_use(void);  /* until clack_cas_leave() nothing is removed from the cache */
+void clack_cas_leave(void);
 
 /* ---- Driver & CLI ---- */
 typedef struct BuildRequest {
