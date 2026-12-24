@@ -1160,13 +1160,37 @@ static void enumeration(Parser *p, Item *it) {
     expect(p, TOK_RBRACE);
 }
 
+const char *clack_cfg_os;
+const char *clack_target_os(const char *target) {
+    return !target ? "linux" : strstr(target, "darwin") ? "macos" : strstr(target, "windows") ? "windows" : "linux";
+}
+/* Whether `#[cfg(target_os = "..")]` leaves this item out. Other forms of `cfg` are not looked at. */
+static bool left_out(const Item *it) {
+    for (int i = 0; i < it->attr_count; ++i) {
+        if (strcmp(it->attrs[i].name, "cfg") || !it->attrs[i].arg) continue;
+        char said[64];
+        size_t n = 0;
+        for (const char *c = it->attrs[i].arg; *c && n + 1 < sizeof(said); ++c) if (*c != ' ' && *c != '"') said[n++] = *c;
+        said[n] = 0;
+        if (strncmp(said, "target_os=", 10)) continue;
+        if (strcmp(said + 10, clack_cfg_os ? clack_cfg_os : clack_target_os(clack_default_target()))) return true;
+    }
+    return false;
+}
+/* One item of a module or a block. One that `cfg` leaves out leaves nothing behind: not the names of types it wrote either. */
+static void listed_item(Parser *p, Item ***list, int *count, bool foreign) {
+    ModuleAst *m = p->module;
+    int types = m->type_count, paths = m->path_count, pats = m->pat_count, arrays = m->array_count;
+    Item *it = item(p, foreign);
+    if (!left_out(it)) { APPEND(p, *list, *count, it); return; }
+    m->type_count = types; m->path_count = paths; m->pat_count = pats; m->array_count = arrays;
+}
 static void members(Parser *p, Item ***list, int *count, bool foreign) {
     expect(p, TOK_LBRACE);
     while (kind(p) != TOK_RBRACE && kind(p) != TOK_EOF) {
         if (eat(p, TOK_SEMI)) continue;
         if (kind(p) == TOK_HASH && look(p, 1)->kind == TOK_BANG) { attribute(p, NULL); continue; }
-        Item *member = item(p, foreign);
-        APPEND(p, *list, *count, member);
+        listed_item(p, list, count, foreign);
     }
     expect(p, TOK_RBRACE);
 }
@@ -1324,8 +1348,7 @@ static void top_level(Parser *p) {
         module_attr(m, &attr);
         APPEND(p, m->inner_attrs, m->inner_attr_count, attr);
     } else {
-        Item *it = item(p, false);
-        APPEND(p, m->items, m->item_count, it);
+        listed_item(p, &m->items, &m->item_count, false);
     }
 }
 

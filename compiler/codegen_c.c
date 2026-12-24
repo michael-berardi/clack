@@ -574,6 +574,7 @@ static Text shown_name(CG *g,Item *fn) {
 }
 static Text symbol(CG *g,Item *fn,Text owner) {
     Text n=last(fn->name);
+    if (fn->link_name) return fmt(g,"clack_link_%s",ident(g,fn->name));
     if (fn->is_no_mangle && fn->c_name) return ident(g,fn->c_name);
     if (fn->is_no_mangle || (fn->is_extern_c && !fn->body) || extern_fn(g,fn->name)==fn) return ident(g,n);
     if (owner) {
@@ -1498,6 +1499,41 @@ static bool holds_mut(CG *g,TypeExpr *t,int deep) {
 }
 /* What a function gets here lets it change something of the caller's. */
 static bool lets_change(CG *g,Param *p) { return (p->is_self && p->self_ref && p->self_mut) || holds_mut(g,p->type,0); }
+static Text symbol(CG *g,Item *fn,Text owner);
+static Item *function(CG *g,Text n);
+/* How a function with a `#[link_name]` takes a text, bytes or a callback: as C does. NULL where it takes what every function does. */
+static Text c_param(CG *g,Item *fn,int i) {
+    TypeExpr *t=fn->link_name && i<fn->param_count?fn->params[i].type:NULL;
+    if (t && t->kind==TY_REF && t->inner) {
+        TypeExpr *of=t->inner;
+        if (eq(of->name,"str") || eq(of->name,"String")) return "const char *";
+        TypeExpr *each=of->kind==TY_SLICE || of->kind==TY_ARRAY?of->inner:eq(of->name,"Vec") && of->arg_count==1?of->args[0]:NULL;
+        Text n=each?type(g,each):NULL;
+        if (n && (integer(n) || floating(n))) return fmt(g,"%s *",ctype(g,n));  /* where its numbers are */
+    }
+    if (t && t->kind==TY_FN) {
+        Text args="";
+        for (int k=0;k<t->arg_count;k++) args=join_arg(g,args,ctype(g,type(g,t->args[k])));
+        Text ret=t->inner?type(g,t->inner):"()";
+        return fmt(g,"__typeof__(%s (*)(%s))",empty(ret)?"void":ctype(g,ret),*args?args:"void");
+    }
+    return NULL;
+}
+/* A callback is a function of the program, named where it is passed, that takes and returns exactly numbers of these types. */
+static Value callback(CG *g,Expr *a,TypeExpr *want) {
+    Item *cb=a->kind==EXPR_IDENT || a->kind==EXPR_PATH?function(g,path(g,a)):NULL;
+    bool fits=cb && cb->body && !cb->generic_count && cb->param_count==want->arg_count;
+    for (int k=0;fits && k<want->arg_count;k++) {
+        Text t=type(g,want->args[k]);
+        fits=(integer(t) || floating(t) || eq(t,"bool")) && eq(t,type(g,cb->params[k].type));
+    }
+    if (fits) {
+        Text r=want->inner?type(g,want->inner):"()",is=ret_type(g,cb,NULL);
+        fits=eq(r,is) && (empty(r) || integer(r) || floating(r) || eq(r,"bool"));
+    }
+    if (!fits) { error(g,a->span,"a callback is the name of a function whose numbers are exactly those of this `fn(..)` type"); return val("fn","0"); }
+    return val("fn",symbol(g,cb,NULL));
+}
 static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
     Text args="";
     int skip=recv.code && fn->param_count?1:0;
@@ -1516,6 +1552,7 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
         TypeExpr *pt=i+skip<fn->param_count?fn->params[i+skip].type:NULL;
         if (pt && pt->kind==TY_REF && pt->inner && pt->inner->kind==TY_INFER) t="&_";  /* a C pointer to whatever it is */
         Expr *a=e->args[i];
+        if (fn->link_name && pt && pt->kind==TY_FN) { values[i+skip]=callback(g,a,pt); continue; }
         if (pt && pt->kind==TY_REF && pt->is_mut && known(t) && !eq(t,"&_") && a->kind==EXPR_UNARY && a->op==TOK_AMP && a->is_mut_ref) {
             /* `&mut place`: the place itself is lent, so it must be exactly of the type written to. */
             Value x=expr(g,a,t);
@@ -1531,6 +1568,9 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
     for (int i=0;i<count;i++) {
         Value v=values[i];
         if (fn->body && !fn->is_extern_c && !only_reads(g,fn,i)) v=transfer(g,v);
+        Text as=c_param(g,fn,i);
+        if (eq(as,"const char *")) v.code=fmt(g,"clack_c_str(%s, %s)",deref(g,v).code,loc(g,e));
+        else if (as && fn->params[i].type->kind==TY_REF) v.code=fmt(g,"(%s)%s.data",as,deref(g,v).code);
         args=join_arg(g,args,v.code);
     }
     g->calls=true;
@@ -3564,7 +3604,8 @@ static Text signature(CG *g,Item *fn,Text owner) {
         Param *p=&fn->params[i];
         Text t=param_type(g,p,owner),name=p->is_self?"self":p->name;
         Text n=g->header?ident(g,name):fmt(g,"p_%s_%d",ident(g,name),i);
-        args=join_arg(g,args,fmt(g,"%s %s",storage(g,t),n));
+        Text as=c_param(g,fn,i);
+        args=join_arg(g,args,fmt(g,"%s %s",as?as:storage(g,t),n));
         if (!g->header) {
             Value v=val(t,n); v.param=true;
             v.seen=*t=='&'?(p->is_self?!p->self_mut:p->type && p->type->kind==TY_REF && !p->type->is_mut):!fn->is_extern_c && only_reads(g,fn,i);
@@ -3581,7 +3622,9 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     Text sig=signature(g,fn,owner);
     bool exported = fn->is_pub && fn->is_extern_c && fn->is_no_mangle && fn->body && !g->header;
     Text seen=exported?"CLACK_EXPORT ":fn->is_extern_c || g->header || !fn->body?"":"CLACK_OWN ";  /* what stays in this file can be fitted to its callers */
-    sb_printf(&g->protos,"%s%s;\n",seen,sig);
+    /* The C name is the declaration's own, so that one symbol may be declared with several signatures, as `objc_msgSend` is. */
+    Text symbol_of=fn->link_name?fmt(g," __asm__(\"%s%s\")",eq(clack_cfg_os,"macos")?"_":"",fn->link_name):"";
+    sb_printf(&g->protos,"%s%s%s;\n",seen,sig,symbol_of);
     if (g->header || !fn->body) return;
     g->params=g->vars;
     directive(g,fn->span);

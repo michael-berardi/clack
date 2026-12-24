@@ -450,6 +450,7 @@ struct Item {
     char *module;           /* the path of the module it is in; NULL for the root */
     int package;            /* the package it is in; 0 for the project itself */
     char *c_name;           /* functions: the C symbol of a #[no_mangle] one */
+    char *link_name;        /* a C function known by another name there; its texts, bytes and callbacks are passed as C does */
     bool is_method;
     char **generics;
     int generic_count;
@@ -523,6 +524,9 @@ typedef struct ModuleAst {
     bool forbid_unsafe;
 } ModuleAst;
 
+/* "macos", "linux" or "windows": what `#[cfg(target_os = "..")]` is asked about. The host's, unless a build names a target. */
+extern const char *clack_cfg_os;
+const char *clack_target_os(const char *target);
 ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
                        const char *mod_name, DiagList *diags);
 

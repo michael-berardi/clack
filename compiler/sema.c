@@ -163,6 +163,12 @@ static void function(Sema *s, ModuleAst *m, Item *f, bool external, bool axiom) 
     f->package=s->package;
     f->c_name=f->name;
     f->is_extern_c |= external;
+    for (int i=0;external && i<f->attr_count;i++) if (eq(f->attrs[i].name,"link_name") && f->attrs[i].arg) {
+        const char *from=f->attrs[i].arg; if (*from=='"') from++;
+        size_t n=strspn(from,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_$");
+        if (!n || from[n+(from[n]=='"')]) error(s,"CL5003",f->attrs[i].span,"`link_name` takes the name of a C symbol",NULL);
+        f->link_name=arena_strndup(s->a,from,n);
+    }
     f->is_axiom |= axiom || attr(f,"axiom");
     f->is_total |= attr(f,"total") || (m && m->default_total);
     f->is_never_panics |= attr(f,"never_panics") || (m && m->default_never_panics);

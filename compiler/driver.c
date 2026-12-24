@@ -430,6 +430,7 @@ static bool analyze(Build *b) {
     SourceFile *root = &b->ss.files[id];
     bool rust = root->is_rust_dialect || eq(extension(path), ".rs");
     TokenList tokens = {0};
+    clack_cfg_os = clack_target_os(b->target);
     if (!clack_lex(a, root, rust, &tokens, &b->diags)) { clack_token_list_free(&tokens); return false; }
     ModuleAst *mod = clack_parse(a, &tokens, id, b->project.name, &b->diags);
     clack_token_list_free(&tokens);

@@ -275,6 +275,13 @@ ClackString clack_str_with_cap(size_t cap);
 ClackString clack_str_from_cstr(const char *s);
 ClackString clack_str_from_len(const char *s, size_t len);
 ClackString clack_str_clone(ClackString s);
+/* What C takes for a text: its bytes and the NUL. A NUL inside would cut it short there, so it is refused. */
+CLACK_NORETURN void clack_panic(const char *msg, const char *file, int line);
+static inline const char *clack_c_str(ClackString s, const char *file, int line) {
+    if (!s.len) return "";
+    if (__builtin_memchr(s.data, 0, s.len) || s.data[s.len]) clack_panic("a text with a NUL byte cannot be passed to C", file, line);
+    return s.data;
+}
 static inline void clack_str_drop(ClackString *s) {
     if (s->cap) free(s->data);
     s->data = NULL;
