@@ -109,8 +109,11 @@ pub fn url_decode_padded(text: &str) -> Result<Vec<u8>, String> {
     decode(&b, n)
 }
 
-/// Bytes from the operating system's random source.
+/// Bytes from the operating system's random source, at most 16 MiB.
 pub fn random_bytes(n: i64) -> Result<Vec<u8>, String> {
+    if n < 0 || n > 16777216 {
+        return Err(format!("cannot get {} random bytes: 0 to 16 MiB", n));
+    }
     let mut out: Vec<u8> = Vec::new();
     if !unsafe {
         clk_enc_random(n, &mut out)
@@ -251,4 +254,25 @@ fn uuids() {
     assert_eq!(uuid_parse("550e8400e29b41d4a716446655440000").unwrap(), "550e8400-e29b-41d4-a716-446655440000");
     assert!(uuid_parse("550e8400-e29b-41d4-a716-44665544000").is_err());
     assert!(uuid_parse("550e8400xe29b-41d4-a716-446655440000").is_err());
+}
+
+#[test]
+fn random_sizes() {
+    assert_eq!(random_bytes(0).unwrap().len(), 0);
+    let a = random_bytes(1000).unwrap();
+    assert_eq!(a.len(), 1000);
+    assert!(url_encode(&a) != url_encode(&random_bytes(1000).unwrap()));
+    assert!(random_bytes(-1).is_err());
+    assert!(random_bytes(16777217).is_err());
+    assert!(random_bytes(9223372036854775807).is_err());
+}
+
+#[test]
+fn padding_in_the_wrong_place() {
+    let bad = vec!["=", "====", "A===", "Zg=", "Zg==Zg==", "=Zg=", "Zh==", "Zm9v===="];
+    for b in bad {
+        assert!(url_decode_padded(b).is_err());
+    }
+    assert_eq!(url_decode_padded("Zm8=").unwrap().len(), 2);
+    assert_eq!(url_decode_padded("").unwrap().len(), 0);
 }

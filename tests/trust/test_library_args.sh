@@ -36,7 +36,7 @@ text = re.sub(r'/\*.*?\*/', '', '\n'.join(open(f, encoding='utf-8').read() for f
 wrong = []; seen = 0
 for name, (symbol, abi) in have.items():
     m = re.search(r'\b%s\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s*[;{]' % re.escape(symbol), text)
-    if not symbol or abi in ('MATH', 'RUN', 'SPAWN', 'RUN_TIMEOUT', 'EXIT_PROC') or not m: continue
+    if not symbol or abi in ('MATH', 'RUN', 'SPAWN', 'RUN_TIMEOUT', 'EXIT_PROC', 'TASK') or not m: continue
     inside = re.sub(r'\([^()]*\)', '', m.group(1)).strip()
     count = 0 if inside in ('', 'void') else len(inside.split(','))
     count -= {'READ_OUT': 2, 'WRITE_OUT': 1, 'ENV_OUT': 1, 'PARSE_OUT': 1, 'FLAG_OUT': 1, 'BYTES': 1}.get(abi, 0); seen += 1

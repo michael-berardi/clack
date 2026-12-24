@@ -1,5 +1,6 @@
 /* The thin layer between Clack and the system's libsqlite3. Connections and statements are named by numbers that are never
- * used twice, so a closed one is an error and not a dangling pointer. One connection belongs to one thread at a time. */
+ * used twice, so a closed one is an error and not a dangling pointer. Each call holds the lock of its connection: threads that
+ * share one wait for each other, and one that closes it does not free it under another. */
 #include <sqlite3.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -11,7 +12,7 @@ typedef struct { uint8_t *data; size_t len, cap, elem_size; } Bytes;  /* Vec<u8>
 #define CACHED 64
 
 typedef struct Stmt { struct Stmt *next; int64_t id; sqlite3_stmt *st; char *sql; int cached, busy, row; } Stmt;
-typedef struct Db { struct Db *next; int64_t id; sqlite3 *db; Stmt *stmts; } Db;
+typedef struct Db { struct Db *next; int64_t id; sqlite3 *db; Stmt *stmts; sqlite3_mutex *lock; int users, closed; } Db;
 
 static Db *open_dbs;
 static int64_t last_id;
@@ -39,11 +40,26 @@ static int64_t db_fail(Str *msg, Db *d, int rc) {
     return fail(msg, code, sqlite3_errmsg(d->db));
 }
 
-static Db *find_db(int64_t id) {
+static void leave_db(Db **at) {
+    Db *d = *at;
+    if (!d) return;
+    sqlite3_mutex_leave(d->lock);
+    sqlite3_mutex_enter(table_lock());
+    int last = !--d->users && d->closed;
+    sqlite3_mutex_leave(table_lock());
+    if (last) { sqlite3_mutex_free(d->lock); free(d); }
+}
+
+/* The open connection with this number, locked until leave_db. */
+static Db *enter_db(int64_t id) {
     sqlite3_mutex_enter(table_lock());
     Db *d = open_dbs;
     while (d && d->id != id) d = d->next;
+    if (d) ++d->users;
     sqlite3_mutex_leave(table_lock());
+    if (!d) return NULL;
+    sqlite3_mutex_enter(d->lock);
+    if (d->closed) leave_db(&d), d = NULL;  /* closed while this thread waited */
     return d;
 }
 
@@ -54,7 +70,8 @@ static int64_t next_id(void) {
     return id;
 }
 
-#define DB(h) Db *d = find_db(h); if (!d) return fail(msg, SQLITE_MISUSE, "the connection is closed")
+#define USE(h) Db *d __attribute__((cleanup(leave_db))) = enter_db(h)
+#define DB(h) USE(h); if (!d) return fail(msg, SQLITE_MISUSE, "the connection is closed")
 #define ST(h, s) DB(h); Stmt *p = d->stmts; while (p && p->id != (s)) p = p->next; \
     if (!p) return fail(msg, SQLITE_MISUSE, "the statement is finalized")
 
@@ -69,6 +86,8 @@ int64_t clack_sq_open(Str path, int64_t flags, int64_t *out, Str *msg) {
         free(d);
         return got;
     }
+    d->lock = sqlite3_mutex_alloc(SQLITE_MUTEX_FAST);
+    if (!d->lock) { sqlite3_close(d->db); free(d); return fail(msg, SQLITE_NOMEM, "out of memory"); }
     sqlite3_extended_result_codes(d->db, 1);
     sqlite3_busy_timeout(d->db, 5000);
     d->id = next_id();
@@ -98,8 +117,8 @@ int64_t clack_sq_close(int64_t h, Str *msg) {
     Db **at = &open_dbs;
     while (*at != d) at = &(*at)->next;
     *at = d->next;
+    d->closed = 1;  /* leave_db of the last user frees it */
     sqlite3_mutex_leave(table_lock());
-    free(d);
     return 0;
 }
 
@@ -109,9 +128,9 @@ int64_t clack_sq_busy_timeout(int64_t h, int64_t ms, Str *msg) {
     return 0;
 }
 
-int64_t clack_sq_changes(int64_t h) { Db *d = find_db(h); return d ? sqlite3_changes(d->db) : 0; }
-int64_t clack_sq_last_rowid(int64_t h) { Db *d = find_db(h); return d ? sqlite3_last_insert_rowid(d->db) : 0; }
-int64_t clack_sq_autocommit(int64_t h) { Db *d = find_db(h); return d ? sqlite3_get_autocommit(d->db) : 0; }
+int64_t clack_sq_changes(int64_t h) { USE(h); return d ? sqlite3_changes(d->db) : 0; }
+int64_t clack_sq_last_rowid(int64_t h) { USE(h); return d ? sqlite3_last_insert_rowid(d->db) : 0; }
+int64_t clack_sq_autocommit(int64_t h) { USE(h); return d ? sqlite3_get_autocommit(d->db) : 0; }
 
 int64_t clack_sq_batch(int64_t h, Str sql, Str *msg) {
     DB(h);
@@ -135,7 +154,11 @@ int64_t clack_sq_prepare(int64_t h, Str sql, int64_t cached, int64_t *out, Str *
     if (sql.len != strlen(sql.data)) return fail(msg, SQLITE_MISUSE, "the SQL has a NUL byte");
     if (cached) {
         for (Stmt *p = d->stmts; p; p = p->next) {
-            if (p->cached && !p->busy && !strcmp(p->sql, sql.data)) { p->busy = 1; *out = p->id; return 0; }
+            if (p->cached && !p->busy && !strcmp(p->sql, sql.data)) {
+                p->busy = 1;
+                *out = p->id = next_id();
+                return 0;
+            }
         }
     }
     sqlite3_stmt *st = NULL, *more = NULL;
@@ -170,13 +193,14 @@ int64_t clack_sq_prepare(int64_t h, Str sql, int64_t cached, int64_t *out, Str *
     return 0;
 }
 
-/* Gives a statement back: a cached one is kept for the next time. */
+/* Gives a statement back: a cached one is kept for the next time, under a new number, so that who gave it back cannot use it. */
 int64_t clack_sq_release(int64_t h, int64_t s, Str *msg) {
     ST(h, s);
     if (!p->cached) { drop_stmt(d, p); return 0; }
     sqlite3_reset(p->st);
     sqlite3_clear_bindings(p->st);
     p->busy = p->row = 0;
+    p->id = 0;
     return 0;
 }
 
@@ -196,12 +220,19 @@ int64_t clack_sq_bind_int(int64_t h, int64_t s, int64_t i, int64_t v, Str *msg) 
 int64_t clack_sq_bind_float(int64_t h, int64_t s, int64_t i, double v, Str *msg) { ST(h, s); BOUND(sqlite3_bind_double(p->st, (int)i, v)); }
 int64_t clack_sq_bind_text(int64_t h, int64_t s, int64_t i, Str v, Str *msg) {
     ST(h, s);
-    BOUND(sqlite3_bind_text64(p->st, (int)i, v.data, v.len, SQLITE_TRANSIENT, SQLITE_UTF8));
+    BOUND(sqlite3_bind_text64(p->st, (int)i, v.data ? v.data : "", v.len, SQLITE_TRANSIENT, SQLITE_UTF8));
 }
 int64_t clack_sq_bind_blob(int64_t h, int64_t s, int64_t i, const Bytes *v, Str *msg) {
     ST(h, s);
     /* A null pointer would bind NULL, not an empty blob. */
     BOUND(v->len ? sqlite3_bind_blob64(p->st, (int)i, v->data, v->len, SQLITE_TRANSIENT) : sqlite3_bind_zeroblob(p->st, (int)i, 0));
+}
+
+/* The number of the parameter with this name, its ':', '@' or '$' included. */
+int64_t clack_sq_parameter(int64_t h, int64_t s, Str name, int64_t *out, Str *msg) {
+    ST(h, s);
+    *out = name.len == strlen(name.data) ? sqlite3_bind_parameter_index(p->st, name.data) : 0;
+    return *out ? 0 : fail(msg, SQLITE_RANGE, "there is no parameter with this name");
 }
 
 int64_t clack_sq_step(int64_t h, int64_t s, Str *msg) {
@@ -215,7 +246,7 @@ int64_t clack_sq_step(int64_t h, int64_t s, Str *msg) {
 }
 
 int64_t clack_sq_column_count(int64_t h, int64_t s) {
-    Db *d = find_db(h);
+    USE(h);
     Stmt *p = d ? d->stmts : NULL;
     while (p && p->id != s) p = p->next;
     if (!p) return 0;
@@ -244,7 +275,7 @@ static int utf8(const unsigned char *s, size_t n) {
 
 /* Returns the SQLite type of a column of the current row and fills the matching place. */
 int64_t clack_sq_column(int64_t h, int64_t s, int64_t i, int64_t *n, double *f, Str *text, Bytes *blob, Str *msg) {
-    Db *d = find_db(h);
+    USE(h);
     Stmt *p = d ? d->stmts : NULL;
     while (p && p->id != s) p = p->next;
     if (!p) return -fail(msg, SQLITE_MISUSE, "the statement is finalized");

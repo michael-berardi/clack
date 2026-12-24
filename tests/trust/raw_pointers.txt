@@ -1,0 +1,10 @@
+null true
+null false
+0
+5
+3
+true true true
+true
+false
+16843009 2 0 [7, 8, 3]
+[9, 9, 9]

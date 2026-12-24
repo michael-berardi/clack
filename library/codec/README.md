@@ -13,7 +13,7 @@ let id = codec::uuid_v4();
 
 - `url_encode(&bytes)`, `url_decode(text)` (no padding), `url_decode_padded(text)`.
 - `uuid_v4()`, `uuid_v4_simple()`, `uuid_parse(text)`, `uuid_version(text)`.
-- `random_bytes(n)`: from the operating system.
+- `random_bytes(n)`: from the operating system, at most 16 MiB.
 
 ## Does not do
 

@@ -12,17 +12,8 @@ fn text(s: &str) -> Value {
     Value::Text(s.to_string())
 }
 
-fn temp_root() -> String {
-    let dir = std::env::var("TMPDIR");
-    if dir.len() == 0 {
-        "/tmp".to_string()
-    } else {
-        dir
-    }
-}
-
 fn temp(name: &str) -> String {
-    let path = format!("{}/clack-sqlite-{}-{}.db", temp_root(), std::time::monotonic_ns(), name);
+    let path = format!("{}/clack-sqlite-{}-{}.db", std::env::temp_dir(), std::time::monotonic_ns(), name);
     let _ = std::fs::remove_file(path.as_str());
     let _ = std::fs::remove_file(format!("{}-wal", path).as_str());
     let _ = std::fs::remove_file(format!("{}-shm", path).as_str());
@@ -225,7 +216,10 @@ fn transactions() {
     assert_eq!(count(&db), 2);
     let open_one: Transaction = db.begin().unwrap();
     assert!(!db.is_autocommit());
-    assert!(db.begin().is_err());
+    match db.begin() {
+        Ok(second) => { rollback(second).unwrap(); assert!(false); }
+        Err(e) => assert_eq!(e.code, 1),
+    }
     db.execute("DELETE FROM t", &none()).unwrap();
     rollback(open_one).unwrap();
     assert_eq!(count(&db), 2);
@@ -320,4 +314,72 @@ fn large_blob() {
     assert_eq!(wrong, 0);
     db.close().unwrap();
     wipe(path.as_str());
+}
+
+#[test]
+fn a_released_cached_statement_is_gone() {
+    let db = open_in_memory().unwrap();
+    let a = db.prepare_cached("SELECT 5").unwrap();
+    a.release().unwrap();
+    assert_eq!(a.step().unwrap_err().code, 21);
+    let b = db.prepare_cached("SELECT 5").unwrap();
+    assert!(b.step().unwrap());
+    assert_eq!(a.release().unwrap_err().code, 21);
+    assert_eq!(a.reset().unwrap_err().code, 21);
+    assert_eq!(b.row().unwrap().int(0).unwrap(), 5);
+    b.release().unwrap();
+    db.close().unwrap();
+}
+
+fn hammer(h: i64) -> i64 {
+    let db = Db { h: h };
+    let mut good: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 2000 {
+        match db.prepare_cached(format!("SELECT {}, 'some text'", i % 90).as_str()) {
+            Ok(st) => {
+                if let Ok(rows) = st.query(&none()) {
+                    if rows.len() == 1 {
+                        good += 1;
+                    }
+                }
+                let _ = st.release();
+            }
+            Err(_) => {}
+        }
+        i += 1;
+    }
+    good
+}
+
+#[test]
+fn threads_on_one_connection() {
+    let db = open_in_memory().unwrap();
+    let a = std::thread::spawn(hammer, db.h);
+    let b = std::thread::spawn(hammer, db.h);
+    let mine = hammer(db.h);
+    assert_eq!(std::thread::join(a) + std::thread::join(b) + mine, 6000);
+    let c = std::thread::spawn(hammer, db.h);
+    let d = std::thread::spawn(hammer, db.h);
+    std::time::sleep_ms(2);
+    db.close().unwrap();
+    let late = std::thread::join(c) + std::thread::join(d);
+    assert!(late <= 4000);
+}
+
+#[test]
+fn parameters_by_name() {
+    let db = open_in_memory().unwrap();
+    table(&db);
+    let sql = "INSERT INTO t (i, s) VALUES (:i, @s)";
+    assert_eq!(db.execute_named(sql, &vec![named("@s", text("x")), named(":i", Value::Int(4))]).unwrap(), 1);
+    let rows = db.query_named("SELECT s FROM t WHERE i = :i OR i = :i + 1", &vec![named(":i", Value::Int(4))]).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text(0).unwrap(), "x".to_string());
+    assert!(db.execute_named(sql, &vec![named("@s", text("x"))]).is_err());
+    assert!(db.execute_named(sql, &vec![named("@s", text("x")), named(":no", Value::Null)]).is_err());
+    assert!(db.execute_named(sql, &vec![named("@s", text("x")), named("@s\0z", Value::Null)]).is_err());
+    assert!(db.execute_named(sql, &vec![named("@s", text("x")), named("@s", Value::Null)]).is_err());
+    assert_eq!(count(&db), 1);
+    db.close().unwrap();
 }

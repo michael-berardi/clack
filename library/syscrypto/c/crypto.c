@@ -67,6 +67,11 @@ int32_t clk_crypto_hkdf_sha256_expand(Vec *prk, Vec *info, size_t length, Vec *o
     return 0;
 }
 
+/* All of the reserved memory, not only the part in use. */
+void clk_crypto_wipe(Vec *secret) {
+    if (secret->cap) memset_s(secret->data, secret->cap, 0, secret->cap);
+}
+
 bool clk_crypto_equal(Vec *a, Vec *b) {
     return a->len == b->len && (a->len == 0 || timingsafe_bcmp(a->data, b->data, a->len) == 0);
 }

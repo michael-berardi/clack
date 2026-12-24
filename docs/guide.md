@@ -187,6 +187,10 @@ The same on Linux, in Debian 13 on that Mac:
 
 [Raw results](../bench/results/programs-apple-silicon-arm64.json) · [Programs](../bench/suite) · `python3 bench/suite/run_suite.py`
 
+## async, tasks and HTTP
+
+`async fn`, `.await`, `task::spawn`, `task::timeout`, `join!` and `select!` build without an event loop: a task is a thread. `std::http` covers what most clients of web services need. See [async, tasks and HTTP](async.md), including where it differs from tokio and reqwest.
+
 ## Closures
 
 Closures and iterator chains are written as in Rust and mean the same:
@@ -242,7 +246,7 @@ There is one rule: **a closure that is only called is written out, and one that 
 - **A value** is a struct with what the closure uses from around it. It is released once, and what it borrows is checked as in any struct. `move` makes that its own.
 - **`Box<dyn Fn(..)>`, `&dyn Fn(..)` and `fn(..) -> ..`** are one of the closures and functions that the program gives as one. A call picks the right one with a `match`, not through a pointer.
 - **`Fn`, `FnMut`, `FnOnce`** mean what they mean in Rust. A closure that changes what it holds is refused where an `Fn` is asked for, and one that gives it away can be called once.
-- **`std::thread::spawn(move || ..)`** gives a `JoinHandle<T>` with `join` and `is_finished`. What the closure holds must be its own: anything borrowed is refused, except text that is written in the program. A panic in a thread ends the program, so `join` never gives an `Err`.
+- **`std::thread::spawn(move || ..)`** gives a `JoinHandle<T>` with `join`, `is_finished` and `abort`, the same as [`task::spawn`](async.md). What the closure holds must be its own: anything borrowed is refused, except text that is written in the program. A panic in there is an `Err` for who joins it, and the program goes on.
 
 An iterator of your own (`impl Iterator for T`) has `map`, `filter`, `filter_map`, `flat_map`, `take_while`, `skip_while`, `map_while`, `step_by`, `inspect`, `enumerate`, `zip`, `chain`, `take`, `skip`, `peekable` and `by_ref`, and ends in `collect`, `sum`, `fold`, `reduce`, `find`, `find_map`, `position`, `any`, `all`, `count`, `last`, `nth`, `min`, `max` (also `_by` and `_by_key`), `partition` or a `for` loop. These run step by step.
 
@@ -332,6 +336,24 @@ A program that uses none of it is no larger and builds as fast. What differs fro
 - `s.find(x)` is an `Option` where you use it as one. Compared with a number it is a position, `-1` for nothing.
 - `HashMap` gives its entries in the order they were added, until one is removed.
 
+## Type parameters and traits
+
+As in Rust:
+
+```clack
+struct Stack<T> { items: Vec<T> }
+impl<T: Clone> Stack<T> { fn top(&self) -> Option<&T> { self.items.last() } }
+trait Shape { const SIDES: i64; type Unit; fn area(&self) -> f64; fn name(&self) -> String { format!("{} sides", Self::SIDES) } }
+fn largest<T: PartialOrd>(v: &[T]) -> &T { .. }
+fn show(x: &impl Shape) -> impl Display { .. }
+let named: Vec<Box<dyn Named>> = vec![Box::new(square), Box::new(circle)];
+```
+
+- **Included:** type, lifetime and `const N: usize` parameters, bounds and `where`, associated types and constants, default methods, traits with parameters, `impl Trait`, `&dyn Trait` and `Box<dyn Trait>`, and `#[derive(..)]`.
+- **Traits of the language:** `Drop`, `Clone`, `Copy`, `Default`, `Debug`, `Display`, `PartialEq`, `PartialOrd`, `Ord`, `From`, `Into`, `TryFrom`, `FromStr`, `Iterator`, `Deref`, `Index`, `IndexMut`, and those of the operators, such as `Add` and `AddAssign`.
+- **Speed:** the compiler makes one plain copy of a function for each set of types it is used with. A `dyn` is a choice between the types your program puts in it.
+- **Checks:** a generic function is also checked by itself, so a missing bound is an error even if nothing calls it. What it promises with `ensures` is proved for each type it is used with. `clack verify --strict` refuses a promise of a generic function that nothing uses.
+
 ## Scope and limits
 
 **Included:** a [package manager](packages.md), a formatter, a test runner, a shared build cache, and a standard library with files, processes, HTTP, sockets, threads, JSON, SHA-256, regular expressions and math. Clack can call C, and can build libraries that C and Python load.
@@ -343,6 +365,8 @@ A program that uses none of it is no larger and builds as fast. What differs fro
 - `impl Trait` in a result stands for the whole result, not for a part of one: `(i64, impl Fn())` is refused. Scoped threads (`thread::scope`) are missing.
 - An iterator chain that you give a name (`let it = v.iter().map(..);`) is worked out at that point, not when it is used. So it must have an end, and what its closures print or change happens there.
 - A part of a text (`&s[1..]`) is a new text. A function cannot return a `&str` to a part it cut out itself; return a `String`.
+- A promise in a trait does not hold for its impls. Write it on each of them.
+- `let x;` without a value is refused.
 - A match on whole numbers or characters needs `_`, also when its ranges cover every value.
 - `x[a..b]` is a new value, so `match &mut v[..]` is refused. Write `match v.as_mut_slice()`. The `rest` of `[first, rest @ ..]` is a copy, and cannot be named through a `&mut`.
 - In `v[i] = x`, Clack works out `i` before `x`. Rust does it the other way round, which matters if `x` changes `i`.

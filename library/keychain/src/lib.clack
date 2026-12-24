@@ -8,6 +8,8 @@ extern "C" {
     #[axiom]
     fn clk_keychain_text(bytes: &Vec<u8>, out: &mut String) -> bool;
     #[axiom]
+    fn clk_keychain_wipe(secret: &mut Vec<u8>);
+    #[axiom]
     fn clk_keychain_message(status: i32, out: &mut String);
 }
 
@@ -32,6 +34,13 @@ pub fn at(path: &str) -> Keychain {
     Keychain {
         own_file: true, file: path.to_string()
     }
+}
+
+/// Overwrites a secret with zeros, all of its reserved memory. Call it before the value goes out of use.
+pub fn wipe(secret: &mut Vec<u8>) {
+    unsafe {
+        clk_keychain_wipe(secret)
+    };
 }
 
 fn problem(what: &str, service: &str, account: &str, status: i32) -> String {
@@ -61,13 +70,15 @@ impl Keychain {
     /// The item as text, or `None` if there is no such item. An item that is not UTF-8 is an error.
     pub fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
         let found = self.get_secret(service, account)?;
-        let Some(bytes) = found else {
+        let Some(mut bytes) = found else {
             return Ok(None);
         };
         let mut text = String::new();
-        if !unsafe {
+        let good = unsafe {
             clk_keychain_text(&bytes, &mut text)
-        } {
+        };
+        wipe(&mut bytes);
+        if !good {
             return Err(format!("Keychain: '{}' for '{}' is not UTF-8 text", service, account));
         }
         Ok(Some(text))
@@ -85,8 +96,10 @@ impl Keychain {
     }
 
     pub fn set(&self, service: &str, account: &str, password: &str) -> Result<(), String> {
-        let bytes: Vec<u8> = password.bytes();
-        self.set_secret(service, account, &bytes)
+        let mut bytes: Vec<u8> = password.bytes();
+        let done = self.set_secret(service, account, &bytes);
+        wipe(&mut bytes);
+        done
     }
 
     /// `true` if the item was deleted, `false` if there was none.
@@ -182,4 +195,66 @@ fn items_in_a_temporary_keychain() {
     if let Err(why) = result {
         panic!("{}", why);
     }
+}
+
+fn threads_path(stamp: i64) -> String {
+    let name = format!("clack-keychain-threads-{}.keychain-db", stamp);
+    std::path::join(std::env::temp_dir().as_str(), name.as_str())
+}
+
+// The number of saves that failed. Every thread makes the item, which another one may have made or deleted just before.
+fn save_and_delete(stamp: i64) -> i64 {
+    let k = at(threads_path(stamp).as_str());
+    let mut failed: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 40 {
+        if k.set("clack.keychain.test", "shared", "value").is_err() {
+            failed += 1;
+        }
+        let _ = k.delete("clack.keychain.test", "shared");
+        i += 1;
+    }
+    failed
+}
+
+#[test]
+fn threads_that_save_the_same_item() {
+    let stamp = std::time::monotonic_ns();
+    let path = threads_path(stamp);
+    std::process::run("/usr/bin/security", vec!["create-keychain", "-p", "test", path.as_str()], ".");
+    let a = std::thread::spawn(save_and_delete, stamp);
+    let b = std::thread::spawn(save_and_delete, stamp);
+    let failed = save_and_delete(stamp) + std::thread::join(a) + std::thread::join(b);
+    std::process::run("/usr/bin/security", vec!["delete-keychain", path.as_str()], ".");
+    assert!(!std::fs::exists(path.as_str()));
+    assert_eq!(failed, 0);
+}
+
+fn is_text(bytes: Vec<u8>) -> bool {
+    let mut out = String::new();
+    unsafe {
+        clk_keychain_text(&bytes, &mut out)
+    }
+}
+
+#[test]
+fn only_utf8_is_text() {
+    assert!(is_text(vec![]));
+    assert!(is_text(vec![97, 0, 98]));
+    assert!(is_text(vec![0xf0, 0x9f, 0x98, 0x80]));
+    assert!(!is_text(vec![0xc0, 0x80]));
+    assert!(!is_text(vec![0xed, 0xa0, 0x80]));
+    assert!(!is_text(vec![0xf4, 0x90, 0x80, 0x80]));
+    assert!(!is_text(vec![97, 0xe2, 0x82]));
+    assert!(!is_text(vec![0x80]));
+}
+
+#[test]
+fn wipe_clears_the_secret() {
+    let mut secret: Vec<u8> = vec![1, 2, 3];
+    wipe(&mut secret);
+    assert_eq!(std::encoding::hex::encode(&secret), "000000");
+    let mut empty: Vec<u8> = Vec::new();
+    wipe(&mut empty);
+    assert!(empty.is_empty());
 }

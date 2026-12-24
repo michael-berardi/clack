@@ -30,6 +30,8 @@ extern "C" {
     #[axiom]
     fn clack_sq_bind_blob(h: i64, s: i64, i: i64, v: &Vec<u8>, msg: &mut String) -> i64;
     #[axiom]
+    fn clack_sq_parameter(h: i64, s: i64, name: &str, out: &mut i64, msg: &mut String) -> i64;
+    #[axiom]
     fn clack_sq_step(h: i64, s: i64, msg: &mut String) -> i64;
     #[axiom]
     fn clack_sq_column_count(h: i64, s: i64) -> i64;
@@ -99,6 +101,16 @@ pub enum Value {
     Float(f64),
     Text(String),
     Blob(Vec<u8>),
+}
+
+/// A value for the parameter called `name`, which is written with its `:`, `@` or `$`.
+pub struct Named {
+    pub name: String,
+    pub value: Value,
+}
+
+pub fn named(name: &str, value: Value) -> Named {
+    Named { name: name.to_string(), value: value }
 }
 
 fn kind(v: &Value) -> String {
@@ -197,7 +209,7 @@ impl Row {
     }
 }
 
-/// An open connection. Call `close` when done. One thread at a time.
+/// An open connection. Call `close` when done. Threads that share one wait for each other.
 pub struct Db {
     h: i64,
 }
@@ -244,22 +256,53 @@ fn word(s: &str, dot: bool) -> bool {
 }
 
 impl Stmt {
+    fn start(&self, count: usize) -> Result<(), Error> {
+        let mut msg = String::new();
+        let rc = unsafe { clack_sq_reset(self.h, self.s, count as i64, &mut msg) };
+        done(rc, &msg)
+    }
+
+    fn put(&self, n: i64, value: &Value) -> Result<(), Error> {
+        let mut msg = String::new();
+        let got = match value {
+            Value::Null => unsafe { clack_sq_bind_null(self.h, self.s, n, &mut msg) },
+            Value::Int(v) => unsafe { clack_sq_bind_int(self.h, self.s, n, *v, &mut msg) },
+            Value::Float(v) => unsafe { clack_sq_bind_float(self.h, self.s, n, *v, &mut msg) },
+            Value::Text(v) => unsafe { clack_sq_bind_text(self.h, self.s, n, v.as_str(), &mut msg) },
+            Value::Blob(v) => unsafe { clack_sq_bind_blob(self.h, self.s, n, &v, &mut msg) },
+        };
+        done(got, &msg)
+    }
+
     /// Resets the statement and binds one value for each parameter.
     pub fn bind(&self, values: &Vec<Value>) -> Result<(), Error> {
-        let mut msg = String::new();
-        let rc = unsafe { clack_sq_reset(self.h, self.s, values.len() as i64, &mut msg) };
-        done(rc, &msg)?;
+        self.start(values.len())?;
         let mut i: usize = 0;
         while i < values.len() {
-            let n = i as i64 + 1;
-            let got = match &values[i] {
-                Value::Null => unsafe { clack_sq_bind_null(self.h, self.s, n, &mut msg) },
-                Value::Int(v) => unsafe { clack_sq_bind_int(self.h, self.s, n, *v, &mut msg) },
-                Value::Float(v) => unsafe { clack_sq_bind_float(self.h, self.s, n, *v, &mut msg) },
-                Value::Text(v) => unsafe { clack_sq_bind_text(self.h, self.s, n, v.as_str(), &mut msg) },
-                Value::Blob(v) => unsafe { clack_sq_bind_blob(self.h, self.s, n, v, &mut msg) },
-            };
-            done(got, &msg)?;
+            self.put(i as i64 + 1, &values[i])?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Like `bind`, by name. Every parameter needs its value, in any order.
+    pub fn bind_named(&self, values: &Vec<Named>) -> Result<(), Error> {
+        self.start(values.len())?;
+        let mut seen: Vec<i64> = Vec::new();
+        let mut i: usize = 0;
+        while i < values.len() {
+            let name = values[i].name.as_str();
+            let mut n: i64 = 0;
+            let mut msg = String::new();
+            let rc = unsafe { clack_sq_parameter(self.h, self.s, name, &mut n, &mut msg) };
+            if rc != 0 {
+                return Err(error(rc, format!("{}: '{}'", msg, name).as_str()));
+            }
+            if seen.contains(&n) {
+                return Err(error(25, format!("the parameter '{}' has two values", name).as_str()));
+            }
+            seen.push(n);
+            self.put(n, &values[i].value)?;
             i += 1;
         }
         Ok(())
@@ -340,16 +383,15 @@ impl Stmt {
         done(rc, &msg)
     }
 
-    fn changed(&self, values: &Vec<Value>) -> Result<i64, Error> {
-        self.bind(values)?;
+    // Both run what is bound.
+    fn changed(&self) -> Result<i64, Error> {
         if self.step()? {
             return Err(error(21, "execute got a row; use query"));
         }
         Ok(unsafe { clack_sq_changes(self.h) })
     }
 
-    fn rows(&self, values: &Vec<Value>, limit: usize) -> Result<Vec<Row>, Error> {
-        self.bind(values)?;
+    fn rows(&self, limit: usize) -> Result<Vec<Row>, Error> {
         let mut out: Vec<Row> = Vec::new();
         while out.len() < limit && self.step()? {
             out.push(self.row()?);
@@ -359,13 +401,29 @@ impl Stmt {
 
     /// Runs a statement that returns no rows; the number of changed rows.
     pub fn execute(&self, values: &Vec<Value>) -> Result<i64, Error> {
-        let out = self.changed(values);
+        self.bind(values)?;
+        let out = self.changed();
+        let _ = self.reset();
+        out
+    }
+
+    pub fn execute_named(&self, values: &Vec<Named>) -> Result<i64, Error> {
+        self.bind_named(values)?;
+        let out = self.changed();
         let _ = self.reset();
         out
     }
 
     pub fn query(&self, values: &Vec<Value>) -> Result<Vec<Row>, Error> {
-        let out = self.rows(values, 9223372036854775807);
+        self.bind(values)?;
+        let out = self.rows(9223372036854775807);
+        let _ = self.reset();
+        out
+    }
+
+    pub fn query_named(&self, values: &Vec<Named>) -> Result<Vec<Row>, Error> {
+        self.bind_named(values)?;
+        let out = self.rows(9223372036854775807);
         let _ = self.reset();
         out
     }
@@ -451,6 +509,20 @@ impl Db {
         out
     }
 
+    pub fn execute_named(&self, sql: &str, values: &Vec<Named>) -> Result<i64, Error> {
+        let st = self.prepare(sql)?;
+        let out = st.execute_named(values);
+        let _ = st.release();
+        out
+    }
+
+    pub fn query_named(&self, sql: &str, values: &Vec<Named>) -> Result<Vec<Row>, Error> {
+        let st = self.prepare(sql)?;
+        let out = st.query_named(values);
+        let _ = st.release();
+        out
+    }
+
     /// Runs several statements without values.
     pub fn execute_batch(&self, sql: &str) -> Result<(), Error> {
         run_batch(self.h, sql)
@@ -466,7 +538,10 @@ impl Db {
     /// The first row, or `None`.
     pub fn query_optional(&self, sql: &str, values: &Vec<Value>) -> Result<Option<Row>, Error> {
         let st = self.prepare(sql)?;
-        let out = st.rows(values, 1);
+        let out = match st.bind(values) {
+            Ok(_) => st.rows(1),
+            Err(e) => Err(e),
+        };
         let _ = st.release();
         let mut rows = out?;
         Ok(rows.pop())

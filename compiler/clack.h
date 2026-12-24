@@ -227,6 +227,7 @@ typedef struct ClackRename {
 } ClackRename;
 
 int clack_tree_end(const Token *tokens, int i);        /* past the token tree at i */
+const char *clack_cfg_os(void);                       /* "macos", "linux" or "windows": the system the program is for */
 bool clack_cfg_holds(const Token *tokens, int *i);     /* reads one cfg predicate */
 const char *clack_macro_expand(Arena *arena, const ClackMacro *macro, const Token *in, int from, int to,
                                int serial, TokenList *out, ClackRename **renames);
@@ -279,6 +280,7 @@ struct TypeExpr {
     struct Item *item;
     bool lasts;             /* `&'static T` */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
+    bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here; what it points to is not looked at */
 };
 
 typedef enum PatKind {
@@ -433,9 +435,13 @@ struct Expr {
     /* The label of a loop, or the one a `break` or `continue` names. A labelled block is a loop that runs once. */
     char *label;
     bool labelled_block;
+    bool handed;           /* a cast to a raw pointer right in the argument of a C function: only there may it be of a reference */
     bool window;           /* the names a match, a loop or a `let` over a `&` gives are references into what it refers to */
+    bool copies;           /* the names a pattern over this gives are copies: a `&` was on the way, and nothing says that they can be `window`s */
     bool peeks;            /* `matches!(x, ..)`: nothing is taken out of x */
     Expr **exits;          /* the `break value` of a loop */
+    bool refs;             /* .. one of them is a reference, so that all are */
+    const char *gives;     /* the C type of that, once code generation has seen it */
     int exit_count;
     /* Closure */
     Param *closure_params;
@@ -444,7 +450,7 @@ struct Expr {
     bool moves;            /* `move |..|` */
     Expr *origin;          /* a closure: what it is a copy of */
     /* Written out by closures.c */
-    bool here;             /* a block that was the body of a closure: `return` and `?` in it leave only this, with its value */
+    bool here;             /* the body of a closure or an `async` block with a `return` or a `?` in it: they leave only this, with its value */
     Item *home;            /* a closure, or a body that is written out in another function: the function whose names it uses */
     bool loose;            /* a block whose variables last as long as what is around it: no name in it can stand for another */
     bool by_ref;           /* a loop that gives a `&` to each element of what is lent, not a copy */
@@ -469,12 +475,16 @@ struct Expr {
     bool as_plain;         /* a number that is matched behind a `&`: `known` is the reference, and later stages have the number */
     struct Site *site;     /* and what it stands for */
     struct Item *means;    /* the method that is called, where generic.c knows it */
+    /* async and std::task, set by the parser */
+    bool awaited;      /* `.await` was written after it: a task that is stopped leaves here */
+    bool stop_scope;   /* the operation of task::timeout, or the body of an arm of select!: stopping leaves only this */
+    bool async_block;  /* `async { .. }` that stays in its function */
+    const char *here_type;  /* what a `here` block gives, once code generation has found out */
+    bool spawns;       /* gives a JoinHandle */
+    bool task_moves;   /* a task body takes what it uses; join! and select! copy it */
+    bool apart;        /* generic.c: a block around what has the `.await`, until the types are known */
+    Item *task;        /* EXPR_CLOSURE: the body of a task, a function of its own */
 };
-/* `5`, `-5`, `true`, `'a'`: `&5` refers to something that is always there. */
-static inline bool plain_literal(const Expr *e) {
-    if (e && e->kind == EXPR_UNARY && e->op == TOK_MINUS) { e = e->lhs ? e->lhs : e->rhs ? e->rhs : e->callee; if (e && e->kind != EXPR_INT && e->kind != EXPR_FLOAT) return false; }
-    return e && (e->kind == EXPR_INT || e->kind == EXPR_FLOAT || e->kind == EXPR_BOOL || e->kind == EXPR_CHAR);
-}
 
 typedef enum StmtKind {
     STMT_LET,
@@ -546,6 +556,7 @@ struct Item {
     char *module;           /* the path of the module it is in; NULL for the root */
     int package;            /* the package it is in; 0 for the project itself */
     char *c_name;           /* functions: the C symbol of a #[no_mangle] one */
+    char *link_name;        /* a C function known by another name there; its texts, bytes and callbacks are passed as C does */
     bool is_method;
     char **generics;
     int generic_count;
@@ -608,6 +619,7 @@ struct Item {
     bool is_pointer;        /* one that stands for what is in it, as Box does: Arc, MutexGuard */
     bool is_mut_static;     /* `static mut` */
     struct Item *cell;      /* static: the function that lends the one value of it, which is made when it is first asked for */
+    bool gives_own;         /* what it returns holds no reference to `self`, whatever `T` and `Self::Item` are */
     bool is_cell;           /* that function: its body is `{ &make() }` */
     bool is_called;         /* a C function of the library: only what is called is declared */
     bool check_only;        /* a generic function with stand-ins for its parameters: it is checked, and not compiled */
@@ -691,7 +703,7 @@ typedef struct GenericHost {
 } GenericHost;
 void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHost *host, DiagList *diags);
 /* After the borrow checker: takes out what was there only to be checked. */
-void clack_generics_checked(Arena *arena, SemaProgram *p, MirProgram *mir);
+void clack_generics_checked(Arena *arena, SemaProgram *p, MirProgram *mir, bool strict, DiagList *diags);
 /* Writes the names of concrete types in messages as a reader knows them: `Stack<i64>`. */
 void clack_generic_names(Arena *arena, DiagList *diags);
 /* ---- Closures and iterator chains (closures.c) ---- */
@@ -726,6 +738,7 @@ bool clack_hold_chain(const ClosureEnv *env,Expr *e,const char *name,Expr *in,in
 void clack_over_option(Arena *,Expr *e,Expr *on,bool result,bool lend,bool mut,int serial);
 size_t clack_plain_name(const char *name);  /* how much of a name stands in the program */
 
+void clack_no_star(DiagList *diags,Expr *e);  /* `*p` of a raw pointer is refused */
 struct PackageSet;      /* package.h */
 void clack_index_names(Arena *arena, SemaProgram *p);
 bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
@@ -768,7 +781,10 @@ typedef struct MirLocal {
     bool seen;              /* the name a pattern gives to what it found behind a `&`, or the part it was bound from */
     bool frozen;            /* a copy bound through a `&mut` to a shared reference: it cannot be changed */
     bool window;            /* a name a pattern or a loop gives for a place behind a `&`: a borrow of it is one of that place */
+    bool pointer;           /* `let r = &place;`: surely a pointer to that, and never changed */
+    bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
+    bool peek;              /* a copy read out of a place: nothing is owed for it until it is taken from there */
     TypeExpr *full;         /* the whole type, with what a container holds, where it is known; type_name leaves that out */
     Span span;
 } MirLocal;
@@ -778,6 +794,7 @@ typedef struct MirLocal {
 typedef enum { REACH_UNKNOWN, REACH_OWNED, REACH_MUT, REACH_SHARED } Reach;
 Reach clack_reach_type(const TypeExpr *t);
 Reach clack_reach(const Expr *e);
+bool clack_gives_ref(const Expr *e);  /* whether a variable made from e is a pointer in the generated code, because its type says so */
 /* Reports it when `e`, of the type `got`, cannot go where a `want` is; a literal becomes one. */
 void clack_check_type(Arena *a,DiagList *d,Expr *e,char *want,char *got);
 
@@ -897,9 +914,13 @@ typedef struct CodegenOpts {
 
 /* Whether a path (`std::json::parse`) names a function of the standard library. */
 int clack_library_method(const char *name);
+const char *clack_sync_type(const char *path);        /* the name of a type of std::task after sema */
+bool clack_is_sync_type(const char *name);
+const char *clack_sync_returns(const char *of,const char *fn);  /* with T for what it carries; `of` ends in :: for a function */
 bool clack_is_library_fn(const char *path);
 const char *clack_library_type(const char *path);  /* what a library function returns; NULL when there is none of that name */
 /* How many arguments a method of a library type (`of` is its name, as `Vec` or `i64`) or a function (`of` is "Vec::", "fs::") takes; false when there is none of that name. */
+bool clack_constant(const Expr *e);  /* a number, a bool or a character that is written out */
 bool clack_library_args(const char *of,const char *name,int *least,int *most);
 bool clack_is_library_method(const char *name);
 const char *clack_library_fn(const char *path);  /* the full name of the library function a path means, or NULL */

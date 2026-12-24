@@ -1,0 +1,42 @@
+200 true true
+/echo?q=a%20b%26c&n=2
+POST Bearer tok tester/1 1
+application/json {"a":1}
+header: true
+basic: Basic bWU6cHc=
+form: application/x-www-form-urlencoded k=v%20w&on=true
+delete: DELETE
+status: 404 true status nothing here
+slow: false timeout true
+refused: false connect
+no redirects: 302
+followed: 200 Bearer tok
+other host: 200 []
+other host, own headers: 200 [] []
+same host, own headers: 200 [Bearer own]
+redirect to a file: false protocol
+header refused: false invalid
+header refused: false invalid
+header refused: false invalid
+header refused: false invalid
+bearer refused: false invalid
+user agent: [invalid]
+address: [invalid]
+method refused: false invalid
+loop: false redirect
+https only: false protocol
+self-signed: false 0 tls
+too large: false too_large
+too large to save: too_large false
+not found is not saved: 404 false
+saved: true 100000 0
+saved empty: true 0
+cannot save: false other
+no proxy: 200
+resolve: 200
+unknown option: false invalid
+under timeout: true true
+aborted: true true
+select: timer
+request dropped: true
+join: status []

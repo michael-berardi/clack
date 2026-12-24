@@ -457,7 +457,7 @@ static bool analyze_as_written(Build *b) {
     if (!clack_sema_check(a, &b->ss, mod, parent_dir(a, path), &b->project.uses, &b->sema, &b->diags) ||
         b->diags.error_count) return false;
     if (!clack_build_and_check_mir(a, &b->sema, &b->mir, &b->diags) || b->diags.error_count) return false;
-    clack_generics_checked(a, &b->sema, &b->mir);
+    clack_generics_checked(a, &b->sema, &b->mir, b->req->verify_strict, &b->diags);
     return clack_verify_mir(a, &b->sema, &b->mir, b->req->verify_strict, &b->proofs, &b->diags)
            && !b->diags.error_count;
 }
@@ -1865,7 +1865,7 @@ static int migrate_file(const char *path, bool walking) {
     const char *patterns[][2] = {
         {"unsafe", "review unsafe blocks and isolate FFI"},
         {"use std::", "check standard library imports against Clack's built-ins"},
-        {"async ", "port async code to an explicit state machine"},
+        {"async ", "async and .await block their thread; replace tokio:: calls with std::task, std::time and std::sync"},
         {".unwrap()", "prefer match or ? for fallible values"},
         {"assert!", "consider requires/ensures or prove! for invariants"},
         {"#[derive", "check supported derives"},

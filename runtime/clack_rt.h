@@ -133,6 +133,7 @@ CLACK_NORETURN void clack_panic_fmt(const char *file, int line, const char *fmt,
 static inline void clack_assert_cond(bool cond, const char *msg, const char *file, int line) {
     if (CLACK_UNLIKELY(!cond)) clack_panic(msg, file, line);
 }
+CLACK_NORETURN void clack_fatal(const char *msg); /* not a panic: the program ends, whichever task this is in */
 CLACK_NORETURN void clack_panic_index(size_t idx, size_t len, const char *file, int line);
 
 static inline size_t clack_bounds_check(size_t idx, size_t len, const char *file, int line) {
@@ -318,6 +319,13 @@ bool clack_once_first(int64_t *once);  /* true for the one that is to make the v
 void clack_once_done(int64_t *once);
 ClackString clack_str_from_len(const char *s, size_t len);
 ClackString clack_str_clone(ClackString s);
+/* What C takes for a text: its bytes and the NUL. A NUL inside would cut it short there, so it is refused. */
+CLACK_NORETURN void clack_panic(const char *msg, const char *file, int line);
+static inline const char *clack_c_str(ClackString s, const char *file, int line) {
+    if (!s.len) return "";
+    if (__builtin_memchr(s.data, 0, s.len) || s.data[s.len]) clack_panic("a text with a NUL byte cannot be passed to C", file, line);
+    return s.data;
+}
 static inline void clack_str_drop(ClackString *s) {
     if (s->cap) free(s->data);
     s->data = NULL;
@@ -722,7 +730,12 @@ typedef struct ClackHttpResponse {
     ClackString headers_json;
     ClackString error;
     bool ok; /* Transport success, including HTTP 4xx and 5xx. */
+    /* "", "status", "timeout", "connect", "tls", "redirect", "protocol", "too_large", "cancelled", "invalid" or "other". */
+    ClackString error_kind;
 } ClackHttpResponse;
+
+ClackHttpResponse clack_http_send(ClackString method, ClackString url, ClackString headers_json,
+                                  ClackString body, ClackString options_json);
 
 ClackHttpResponse clack_http_request(ClackString method, ClackString url,
                                      ClackString headers_json, ClackString body,
@@ -751,8 +764,95 @@ void clack_net_close(int64_t fd);
 typedef int64_t (*ClackThreadFn)(int64_t arg);
 int64_t clack_thread_spawn(ClackThreadFn fn, int64_t arg);
 int64_t clack_thread_join(int64_t handle);
-void clack_thread_detach__(int64_t handle); /* nobody will join it */
 int64_t clack_thread_available_parallelism(void);
+
+/* ---- Tasks and waiting points (std::task) ----
+ * A task is a thread of its own with a small stack. It is stopped only where it waits: the runtime's waiting calls ask
+ * clack_stop_ops whether to give up, and compiled code asks after each `.await`. */
+typedef struct ClackStopOps {
+    bool (*stoppable)(void);   /* whether this thread is a task or has a deadline */
+    bool (*stopped)(void);     /* whether it was aborted, or a wait was cut short by the deadline */
+    bool (*giving_up)(void);   /* asked before it would block: stopped, or the deadline has passed */
+    int (*wake_fd)(void);      /* readable once the task was aborted; -1 where only a deadline can stop */
+    int64_t (*left_ms)(void);  /* until the deadline; -1 without one */
+    int (*claim)(void);        /* asked before something is taken that is there: 1 yes, 0 no, 2 ask again after `turn` */
+    void (*turn)(void);        /* another arm of the same select! is in the middle of something; without a lock held */
+    void (*nap)(int64_t ms);
+    void (*watch)(void *mutex, void *cond);     /* before locking the mutex */
+    void (*unwatch)(void);                      /* after unlocking it */
+    bool (*cond_wait)(void *cond, void *mutex, int64_t until_ns); /* false when stopped; until: monotonic, 0 for no end */
+    void (*panicked)(const char *message);      /* ends the task that panics; comes back where there is none */
+} ClackStopOps;
+extern const ClackStopOps *clack_stop_ops;
+#if defined(__GNUC__) || defined(__clang__)
+#define CLACK_STOP_OPS __atomic_load_n(&clack_stop_ops, __ATOMIC_ACQUIRE)
+#else
+#define CLACK_STOP_OPS clack_stop_ops
+#endif
+static inline bool clack_stoppable(void) { const ClackStopOps *o = CLACK_STOP_OPS; return o && o->stoppable(); }
+static inline bool clack_stopped(void) { const ClackStopOps *o = CLACK_STOP_OPS; return CLACK_UNLIKELY(o != NULL) && o->stopped(); }
+/* For callers without a lock. */
+static inline bool clack_claim(void) {
+    const ClackStopOps *o = CLACK_STOP_OPS;
+    int may = 1;
+    while (o && (may = o->claim()) == 2) o->turn();
+    return may != 0;
+}
+/* Waits until fd can be used. False when stopped, or after timeout_ms (-1: no limit). fd -1 only waits. */
+bool clack_wait_fd(int fd, bool for_write, int64_t timeout_ms);
+
+typedef struct ClackTaskState ClackTaskState;
+typedef struct ClackTask { ClackTaskState *p; } ClackTask;
+/* What the runtime has to know of a type that it keeps values of. */
+typedef struct ClackOps {
+    size_t size;
+    void (*drop)(void *value);
+    void (*own)(void *value, bool mine);  /* the ends of channels in it go to this thread, or to none; NULL where there can be none */
+    void (*clone)(void *to, const void *from);
+} ClackOps;
+typedef void (*ClackTaskRun)(void *env, void *result);  /* result NULL: it never starts, only release env */
+ClackTask clack_task_spawn(ClackTaskRun run, const ClackOps *result, void *env);
+ClackTask clack_task_clone(ClackTask t);
+void clack_task_drop(ClackTask t);
+/* 0: the result was moved to out. 1: it was aborted. 2: the result was taken before. 3: the caller was stopped. 4: it panicked. */
+int clack_task_join(ClackTask t, void *out, size_t size);
+ClackString clack_task_error(ClackTask t, int why);
+/* For join! and select!: an arm that panicked panics here, once all arms are over (`last`). */
+void clack_task_output(ClackTask t, void *out, size_t size, bool last);
+void clack_task_abort(ClackTask t);
+void clack_task_stop(ClackTask t); /* abort, and wait until it has ended */
+bool clack_task_is_finished(ClackTask t);
+void clack_task_deadline_push(int64_t ms);
+bool clack_task_deadline_pop(void);
+void clack_task_yield(void);
+void clack_task_select_begin(bool in_order);
+int64_t clack_task_select_wait(void);
+
+/* ---- Channels of values and semaphores ----
+ * An end is one hold on a channel: a sender, a receiver, a semaphore or a permit of one. It is held by one thread at a time; what a
+ * task still holds when it panics is released, so that nobody waits for it. A value that is sent or received changes its owner. */
+typedef struct ClackEnd ClackEnd;
+typedef enum { CLACK_QUEUE, CLACK_ONCE, CLACK_BROADCAST, CLACK_WATCH, CLACK_PERMITS } ClackSyncKind;
+typedef enum { CLACK_DONE, CLACK_CLOSED, CLACK_NOT_NOW, CLACK_CUT, CLACK_LAGGED } ClackSyncResult;
+/* room: -1 for no limit. first: what a watch holds at the start. */
+ClackEnd *clack_sync_open(ClackSyncKind kind, int64_t room, const ClackOps *ops, void *first, ClackEnd **receiver);
+ClackEnd *clack_sync_clone(ClackEnd *e);
+ClackEnd *clack_sync_subscribe(ClackEnd *e);
+void clack_sync_drop(ClackEnd *e);
+void clack_sync_own(ClackEnd *e, bool mine);
+void clack_sync_close(ClackEnd *e);
+bool clack_sync_is_closed(ClackEnd *e);
+int64_t clack_sync_count(ClackEnd *e, int what);  /* 0: values or permits there, 1: senders, 2: receivers, 3: room */
+/* ms: -1 waits, 0 does not. The value stays the caller's unless this is CLACK_DONE. */
+int clack_sync_send(ClackEnd *e, void *value, int64_t ms);
+int clack_sync_recv(ClackEnd *e, void *out, int64_t ms, uint64_t *lagged);
+int clack_sync_changed(ClackEnd *e);              /* watch: until there is a value not seen; a sender: until no one listens */
+bool clack_sync_unseen(ClackEnd *e);
+void clack_sync_look(ClackEnd *e, void *out, bool seen);
+int clack_sync_acquire(ClackEnd *e, int64_t permits, int64_t ms, ClackEnd **permit);
+void clack_sync_permits(ClackEnd *e, int64_t more);  /* of a permit: 0 forgets it */
+ClackEnd *clack_sync_static(const char *name, int64_t permits);
+ClackString clack_sync_error(ClackEnd *e, int why, uint64_t lagged);
 bool clack_thread_set_affinity(int64_t core_id);
 int64_t clack_atomic_new(int64_t init);
 int64_t clack_atomic_load(int64_t id, int64_t order);

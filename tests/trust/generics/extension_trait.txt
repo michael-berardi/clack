@@ -1,0 +1,3 @@
+4 9
+true false
+Ok(1) Err("no")
