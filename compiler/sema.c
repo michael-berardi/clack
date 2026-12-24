@@ -1636,7 +1636,7 @@ static char *call(Sema *s,Expr *e) {
         if (f && f->is_extern_c && !f->body && !method && i<f->param_count) raw_argument(s,&e->args[i],f->params[i].type);
         if (f && !vague && i+off<f->param_count) wanted(e->args[i],f->params[i+off].type);
         char *t=visit(s,e->args[i]);
-        if (f && !vague && i+off<f->param_count && !f->generic_count && !(f->span.file_id==s->library_file && *deref(t)=='[' && eq(deref(type(s,f->params[i+off].type)),"Vec"))) { to_make(s,e->args[i],f->params[i+off].type,false); char *to=type(s,f->params[i+off].type); if (!(f->for_types && eq(to,"&String") && eq(t,"&str"))) check_type(s,e->args[i],to,t); }
+        if (f && !vague && i+off<f->param_count && !f->generic_count && !(f->span.file_id==s->library_file && *deref(t)=='[' && eq(deref(type(s,f->params[i+off].type)),"Vec"))) { to_make(s,e->args[i],f->params[i+off].type,false); char *to=type(s,f->params[i+off].type); if (!((f->for_types || (f->is_extern_c && !f->body)) && eq(to,"&String") && eq(t,"&str"))) check_type(s,e->args[i],to,t); }
     }
     if (vague) {
         for (int i=0;i<s->p->fn_count;i++) {
@@ -2706,7 +2706,7 @@ static void traits_of_language(Sema *s,bool methods) {
     s->traits_file=id;
     sb_free(&text);
     TokenList ts={0}; ModuleAst *m=NULL;
-    s->library_file=id;
+    s->library_file=s->p->library_file=id;
     if (clack_lex(s->a,&s->ss->files[id],false,&ts,s->d)) { if (s->std_used) std_tokens(s,&ts,std); m=clack_parse(s->a,&ts,id,NULL,s->d); }
     clack_token_list_free(&ts);
     if (!m) return;
@@ -2730,7 +2730,7 @@ static void traits_of_language(Sema *s,bool methods) {
 }
 bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
                       const char *base_dir, const PackageSet *packages, SemaProgram *out_prog, DiagList *diags) {
-    *out_prog=(SemaProgram){0};
+    *out_prog=(SemaProgram){.library_file=-2,.traits_file=-2};
     if (!root_mod) return false;
     Sema s={.a=arena,.ss=ss,.d=diags,.p=out_prog,.current=-1,.base_dir=base_dir?base_dir:".",.library_file=-2,
         .packages=packages && packages->n?packages:NULL};
