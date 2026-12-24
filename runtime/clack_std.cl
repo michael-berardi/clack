@@ -3625,6 +3625,16 @@ impl<T> VecDeque<T> {
 }
 impl<T> Index<usize> for VecDeque<T> { type Output = T; fn index(&self, i: usize) -> &T { match self.get(i) { Some(x) => x, None => { panic!("Out of bounds access"); } } } }
 impl<T> IndexMut<usize> for VecDeque<T> { fn index_mut(&mut self, i: usize) -> &mut T { match self.get_mut(i) { Some(x) => x, None => { panic!("Out of bounds access"); } } } }
+impl<T: Ord> VecDeque<T> { pub fn binary_search(&self, x: &T) -> Result<usize, usize> { self.binary_search_by(|y| y.cmp(x)) } }
+impl<T> VecDeque<T> {
+    pub fn binary_search_by<F: FnMut(&T) -> Ordering>(&self, f: F) -> Result<usize, usize> {
+        let mut size = self.len(); if size == 0 { return Err(0); } let mut base = 0usize;
+        while size > 1 { let half = size / 2; if !f(&self[base + half]).is_gt() { base += half; } size -= half; }
+        let last = f(&self[base]); if last.is_eq() { Ok(base) } else if last.is_lt() { Err(base + 1) } else { Err(base) }
+    }
+    pub fn binary_search_by_key<B: Ord, F: FnMut(&T) -> B>(&self, key: &B, f: F) -> Result<usize, usize> { self.binary_search_by(|y| f(y).cmp(key)) }
+    pub fn partition_point<P: FnMut(&T) -> bool>(&self, p: P) -> usize { let mut from = 0usize; let mut to = self.len(); while from < to { let mid = from + (to - from) / 2; if p(&self[mid]) { from = mid + 1; } else { to = mid; } } from }
+}
 impl<T: PartialEq> VecDeque<T> { pub fn contains(&self, x: &T) -> bool { for y in self.iter() { if *y == *x { return true; } } false } }
 impl<T> Default for VecDeque<T> { fn default() -> VecDeque<T> { VecDeque::new() } }
 impl<T: Clone> Clone for VecDeque<T> { fn clone(&self) -> VecDeque<T> { VecDeque { v: self.v.clone(), gone: self.gone } } }
