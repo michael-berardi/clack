@@ -22,6 +22,8 @@ static int one_kind(CG *g,Item *it) {
 static Text one_of_it(CG *g,Item *it) { return elem(g,type(g,it->fields[0].type)); }
 /* The enum of a `Box<dyn Shape>` that is in the `Arc` itself. */
 static Item *one_dyn(CG *g,Item *it) { Item *in=one_kind(g,it)>ONE_BOX?user_type(g,one_of_it(g,it)):NULL; return in && in->boxed_dyn?in:NULL; }
+/* The value at that address. */
+static Text one_value(CG *g,Text t,Text at) { return fmt(g,"(*(%s *)%s)",storage(g,t),at); }
 static void one_fields(CG *g,StrBuf *b,Item *it) {
     Item *in=one_dyn(g,it);
     if (!in) sb_push_str(b,"    void *v;\n"); else sb_printf(b,"    %s v;\n%s",storage(g,one_of_it(g,it)),in->variants[0].tuple_count?"":"    void *none;\n");

@@ -818,7 +818,7 @@ static Expr *unary(G *g, TokenKind op, bool mut, Expr *of) { Expr *e = node(g, E
 /* What is in a Box: `b.v[0]`. */
 static Expr *unboxed(G *g, Expr *b) {
     Expr *f = node(g, EXPR_FIELD, b->span), *i = node(g, EXPR_INDEX, b->span), *zero = node(g, EXPR_INT, b->span);
-    f->lhs = b; f->method_name = f->str_val = "v"; zero->num_suffix = "usize"; i->lhs = f; i->rhs = zero;
+    f->lhs = b; f->method_name = f->str_val = "v"; f->in_pointer = true; zero->num_suffix = "usize"; i->lhs = f; i->rhs = zero;
     return i;
 }
 static Stmt *let_stmt(G *g, const char *n, bool mut, Expr *init);

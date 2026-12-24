@@ -2620,6 +2620,8 @@ static void show_part(CG *g,Text t,Text code,Text way) {
     if (lines) show_text(g,",\n");
     leave(g,mark);
 }
+/* What a Box holds is shown as if there were no Box. */
+static void show_part_as(CG *g,Text t,Text code,Text way) { Drop *mark=g->drops; line(g,"clack_str_push_str(out, %s);",as_string(g,val(t,code),way).code); leave(g,mark); }
 static Text between(CG *g,int i,Text way) { return on_lines(g,way)?i?"    ":"\n    ":i?", ":""; }
 static void show_fields(CG *g,StructField *f,int count,Text from,Text way) {
     if (!count) return;
@@ -2649,7 +2651,9 @@ static Text shows_type(CG *g,Text t,Text way) {
     if (it && it->on_debug) {
         size_t n=strlen(way)-1; line(g,"ClackString own = %s(&src, CLACK_STR(%s, %zu));",symbol(g,it->on_debug,it->name),quote_n(g,way,n),n);
         line(g,"clack_str_push_str(out, own); clack_str_drop(&own);");
-    } else if (generic(t,"Map")) {
+    } else if (one_kind(g,it)==ONE_WEAK) show_text(g,"(Weak)");
+    else if (one_kind(g,it)) show_part_as(g,one_of_it(g,it),one_dyn(g,it)?"src.v":one_value(g,one_of_it(g,it),"src.v"),way);
+    else if (generic(t,"Map")) {
         Text et=elem(g,t); bool lines=on_lines(g,way);
         show_text(g,"{");
         line(g,"for (size_t i = 0, n = 0; i < src.used; ++i) {"); g->indent++;
@@ -5112,6 +5116,7 @@ static Value unary(CG *g,Expr *e,Text want) {
     bool plain=e->op==TOK_AMP && !e->is_mut_ref && clack_constant(sub);  /* `&5` where a `&u8` is wanted is a u8 */
     if (a_slice(want) && e->op==TOK_AMP) want=fmt(g,"&%s",behind_type(g,want));
     Value a=expr(g,sub,plain && want && *want=='&' && want[1]!='&' && !open_itself(want+1) && known(want+1)?want+1:e->op==TOK_AMP?plain && number_type(sub->resolved_type)?sub->resolved_type:NULL:want);
+    if (e->op==TOK_AMP && a.one) error(g,e->span,"the pointer in a Box or an Arc is no list that can be lent");  /* a fault of the compiler: what is lent is the one, or the value in it */
     if (e->op==TOK_AMP) {
         if (e->is_mut_ref && bytes_of(sub) && !a.movable) a=copy(g,a);
         if (string(a.type) && !e->is_mut_ref && !(want && *want=='&') && !a_place(sub)) return a;

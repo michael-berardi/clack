@@ -2,7 +2,6 @@
  * than look at the value. Their bodies in the library say the same to the stages before; what runs is this. */
 /* The type of the value that the n-th kind of `dyn` has. */
 static Text one_behind(CG *g,Item *dyn,int n) { return one_of_it(g,user_type(g,type(g,dyn->variants[n].tuple_types[0]))); }
-static Text one_value(CG *g,Text t,Text at) { return fmt(g,"(*(%s *)%s)",storage(g,t),at); }
 /* `at` is where the value of `whole` is: what is in it ends, and the memory stays. */
 static void one_ends(CG *g,Item *it,Text whole,Text at) {
     Item *dyn=one_dyn(g,it); Text t=one_of_it(g,it);
@@ -14,18 +13,20 @@ static void one_ends(CG *g,Item *it,Text whole,Text at) {
     }
     line(g,"default: break;"); line(g,"}");
 }
+/* `out` is a Box with a copy of what `from` has. */
+static void box_copied(CG *g,Item *it,Text from,int does) {
+    const TypeExpr *list=it->fields[0].type; bool parts=g->parts; g->parts=clack_only_views(list->texts); Text t=one_of_it(g,it),ct=storage(g,t);
+    line(g,"%s out = {0};",ctype(g,it->name)); line(g,"if (%s.v) {",from); g->indent++;
+    line(g,"%s *to = clack_alloc(sizeof(%s));",ct,ct); line(g,"*to = %s;",duplicate_as(g,t,one_value(g,t,fmt(g,"%s.v",from)),does)); line(g,"out.v = to;");
+    g->indent--; line(g,"}"); g->parts=parts;
+}
 static void one_glue(CG *g,Item *it,int does) {
     int kind=one_kind(g,it); bool clone=does==CLONE || does==LOOK; Text ct=ctype(g,it->name),t=one_of_it(g,it);
     if (clone && kind!=ONE_BOX) {  /* also where only the compiler asked: there is one value, and one more that has it */
         line(g,"%s out = src;",ct); line(g,"if (%s) clack_share_%s(%s);",one_pointer(g,it,"out"),kind==ONE_ARC?"more":"seen",one_pointer(g,it,"out")); return;
     }
     if (does==CLONE && it->on_clone) { line(g,"%s out = %s(&src);",ct,symbol(g,it->on_clone,it->name)); return; }
-    if (clone) {
-        const TypeExpr *list=it->fields[0].type; bool parts=g->parts; g->parts=clack_only_views(list->texts);
-        line(g,"%s out = {0};",ct); line(g,"if (src.v) {"); g->indent++;
-        line(g,"%s *to = clack_alloc(sizeof(%s));",storage(g,t),storage(g,t)); line(g,"*to = %s;",duplicate_as(g,t,one_value(g,t,"src.v"),does)); line(g,"out.v = to;");
-        g->indent--; line(g,"}"); g->parts=parts; return;
-    }
+    if (clone) { box_copied(g,it,"src",does); return; }
     line(g,"void *at = %s;",one_pointer(g,it,"(*src)")); line(g,"if (!at) return;");
     if (does==OWN) { if (kind!=ONE_WEAK) own(g,val(t,one_dyn(g,it)?"src->v":one_value(g,t,"at")),"mine"); return; }
     line(g,"%s = NULL;",one_pointer(g,it,"(*src)"));
@@ -57,6 +58,9 @@ static bool one_body(CG *g,Item *fn,Text owner) {
     if (!owner) for (int i=0;free_ones[i];i++) conv|=eq(n,free_ones[i]);
     if (!kind && !conv) return false;
     Value v[2]={{0}}; for (int i=0;i<fn->param_count && i<2;i++) v[i]=deref(g,lookup(g->vars,fn->params[i].is_self?"self":fn->params[i].name));
+    for (int i=0;i<fn->param_count && i<2;i++) {  /* what this function only reads its caller keeps, and what is kept in here is a copy then */
+        Text t=param_type(g,&fn->params[i],owner); if (v[i].seen && *t!='&' && managed(g,t)) { Text own=fresh(g); line(g,"%s %s = %s;",ctype(g,t),own,duplicate(g,t,v[i].code)); v[i].code=own; }
+    }
     Text a=v[0].code,at=kind && a?one_pointer(g,it,a):NULL;
     if (conv) {  /* the Box says what is in there; both go into one */
         line(g,"%s out = {0};",ctype(g,g->ret));
@@ -78,6 +82,7 @@ static bool one_body(CG *g,Item *fn,Text owner) {
     }
     if (kind==ONE_BOX) {
         if (eq(n,"leak")) { line(g,a_slice(g->ret)?"return *(%s *)%s;":"return (%s)%s;",ctype(g,g->ret),at); return true; }
+        if (eq(n,"clone")) { box_copied(g,it,a,CLONE); line(g,"return out;"); return true; }
         if (!eq(n,"out__")) return false;
         if (empty(t)) line(g,"clack_free(%s);",at); else { line(g,"%s out = %s;",ct,one_value(g,t,at)); line(g,"clack_free(%s); return out;",at); }
         return true;
