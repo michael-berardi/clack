@@ -2184,7 +2184,9 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
                 if (done_) break;
             }
         if (f.fn->param_count && f.fn->params[0].is_self && !f.fn->params[0].self_ref && !in_box(f.fn) && (!(f.im && f.im->library) || ((is(base, "Option") || is(base, "Result")) && strncmp(n, "as_", 3) && strncmp(n, "is_", 3))) && callee(e)->kind == EXPR_INDEX) out_of_box(g, callee(e));
-        return use_found(g, e, &f, f.fn->param_count && f.fn->params[0].is_self ? 1 : 0, want, DO_METHOD);
+        T *gives = use_found(g, e, &f, f.fn->param_count && f.fn->params[0].is_self ? 1 : 0, want, DO_METHOD), *lent_ = resolve(on);
+        /* `into_iter` of a list or a map that is only lent gives what `iter` does: references into it. */
+        return eq(n, "into_iter") && lent_->kind == TY_REF && f.im && f.im->library && (element(base) || is(base, "Map")) ? ref(g, plain(gives), lent_->is_mut) : gives;
     }
     T *whole = resolve(on);
     if (whole && whole->kind == TY_REF && find_method(g, whole, n, NULL, &f) && f.im && !f.im->library && resolve(f.im->of)->kind == TY_REF) return use_found(g, e, &f, 1, want, DO_METHOD);

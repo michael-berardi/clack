@@ -1602,20 +1602,27 @@ static Found resolve(Sema *s,Item **items,int n,Expr *e,const char *name) {
     s->known[at]=k; s->known_hash[at]=h; s->known_count++;
     return k->found;
 }
-/* The library function a `use std::...;` of this module brings in under the name written here, by its full path. */
+/* What a `use std::..;` calls `first` in a module, by its full path; also one that `use super::*;` brings along. */
+static char *library_led(Sema *s,const char *here,const char *first,int hops) {
+    int count; Item **uses=uses_in(s,here,-1,&count);
+    for (int star=0;star<2;star++) for (int i=0;i<count;i++) {
+        Item *u=uses[i]; const char *path=u->use_path,*tail=last(path); char *found;
+        if (star?!eq(tail,"*"):!eq(u->name,first)) continue;
+        if (!strncmp(path,"std::",5)) { if (!star) return (char *)path; continue; }
+        if (!hops || tail-path<3) continue;
+        if (!module_at(s,u->module,arena_strndup(s->a,path,(size_t)(tail-path-2)),8,&found)) continue;
+        char *full=library_led(s,found,star?first:tail,hops-1); if (full) return full;
+    }
+    return NULL;
+}
+/* The library function that a name written here is by such a `use`. */
 static char *library_import(Sema *s,Expr *e) {
     const char *here=s->fn?s->fn->module:s->mod_name,*first=ename(e);
     if (!e || e->names_item || !first) return NULL;
     if (e->path_len>1) first=e->path_segs[0];
-    int count; Item **uses=uses_in(s,here,-1,&count);
-    for (int i=0;i<count;i++) {
-        Item *u=uses[i];
-        if (!eq(u->name,first) || strncmp(u->use_path,"std::",5)) continue;
-        char *full=u->use_path;
-        for (int k=1;k<e->path_len;k++) full=join_path(s,full,e->path_segs[k]);
-        if (clack_is_library_fn(full)) return full;
-    }
-    return NULL;
+    char *full=library_led(s,here,first,4);
+    for (int k=1;full && k<e->path_len;k++) full=join_path(s,full,e->path_segs[k]);
+    return full && clack_is_library_fn(full)?full:NULL;
 }
 /* From here on the expression names this item and nothing else: later stages go by the item's own name. */
 static void rewrite(Sema *s,Expr *e,Item *found,const char *name) {
