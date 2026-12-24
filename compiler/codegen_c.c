@@ -42,6 +42,7 @@ typedef struct Open {
     const void *at;  /* the expression or the written type it belongs to, and which part of that */
     int part, id;
     Text type, otherwise;
+    bool asked;  /* it was open when the body of a task was looked at for what it returns */
     struct Open *next;
 } Open;
 typedef struct {
@@ -382,7 +383,7 @@ static Text open_type(CG *g,const void *at,int part,Text otherwise) {
     while (o && (o->at!=at || o->part!=part)) o=o->next;
     if (!o) {
         o=arena_alloc(&g->mem,sizeof *o);
-        *o=(Open){at,part,g->open?g->open->id+1:1,NULL,otherwise,g->open}; g->open=o;
+        *o=(Open){at,part,g->open?g->open->id+1:1,NULL,otherwise,false,g->open}; g->open=o;
     }
     return o->type?settled(g,o->type):fmt(g,"i64$%d",o->id);
 }
@@ -1591,6 +1592,7 @@ static Value construct(CG *g,Expr *e,Text n,Text expected) {
     Text want=arg(g,t,err?1:0);
     Value v=unit();
     if (e->arg_count) v=eval(g,e->args[0],want);
+    if (e->arg_count && v.type && empty(v.type)) settle(g,want,"()");
     if (!t) {
         if (opt) t=fmt(g,"Option<%s>",none?open_type(g,e,0,"i64"):v.type);
         else t=err?fmt(g,"Result<%s,%s>",open_type(g,e,0,"i64"),v.type):fmt(g,"Result<%s,%s>",v.type,open_type(g,e,1,"String"));
@@ -3512,7 +3514,7 @@ static Value async_block(CG *g,Expr *e,Text want) {
             if (!t.dead) t.probed=both(&t,tail.type,t.probed);
             g->mem=t.mem; g->mir_of=t.mir_of; g->mir_cap=t.mir_cap; g->open=t.open; g->learnt|=t.learnt; g->serial=t.serial;
             sb_free(&t.forwards); sb_free(&t.types); sb_free(&t.protos); sb_free(&t.helpers); sb_free(&t.body);
-            want=t.probed?t.probed:"()";
+            want=t.probed?settled(g,t.probed):"()";
             if (gaps(want) && !strstr(want,"i64$")) { error(g,e->span,"what this `async` block gives is not known here; write its type: `let x: Result<T, E> = async { .. }.await`"); return unit(); }
             if (!strstr(want,"i64$")) e->async_type=want;
         }
@@ -3683,15 +3685,19 @@ static Value waited(CG *g,Value h,Wait how) {
 }
 /* What a task body returns, where no one has written it down: it is written into buffers that are thrown away. */
 static Text body_type(CG *g,Item *task) {
+    for (Open *o=g->open;o;o=o->next) o->asked=!o->type;
     CG t=*g;
     t.forwards=t.types=t.protos=t.helpers=t.body=(StrBuf){0}; t.out=&t.body; t.diags=NULL; t.queued=NULL; t.indent=0; t.probing=true; t.probed=NULL;
     emit_once(&t,task,g->owner);
     g->mem=t.mem; g->mir_of=t.mir_of; g->mir_cap=t.mir_cap;  /* what was made stays */
     sb_free(&t.forwards); sb_free(&t.types); sb_free(&t.protos); sb_free(&t.helpers); sb_free(&t.body);
+    Text found=settled(&t,t.probed);
+    g->mem=t.mem;
     /* A channel that was made outside may carry what is only told in here. */
-    for (Open *o=g->open;o;o=o->next) if (o->type && strchr(o->type,'$') && t.learnt) o->type=NULL;
-    g->learnt|=t.learnt;
-    return t.probed;
+    for (Open *o=g->open;o;o=o->next) if (o->asked && o->type) {
+        if (strchr(o->type,'$')) o->type=NULL; else g->learnt=true;
+    }
+    return found?settled(g,found):NULL;
 }
 /* A spawn: what the body uses goes into a block of memory, and the thread calls the body with it. */
 static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {

@@ -52,6 +52,24 @@ async fn main() {
     println!("followed: {} {}", r.status, member(&r.body, "auth"));
     let r = get(&format!("{}/away", base), "{\"redirects\":3,\"bearer\":\"tok\"}".to_string());
     println!("other host: {} [{}]", r.status, member(&r.body, "auth"));
+    let r = http::send("GET", format!("{}/away", base), "{\"Authorization\":\"Bearer own\",\"Cookie\":\"s=1\"}", "", "{\"redirects\":3}");
+    println!("other host, own headers: {} [{}] [{}]", r.status, member(&r.body, "auth"), member(&r.body, "cookie"));
+    let r = http::send("GET", format!("{}/hop", base), "{\"Authorization\":\"Bearer own\"}", "", "{\"redirects\":3}");
+    println!("same host, own headers: {} [{}]", r.status, member(&r.body, "auth"));
+    let r = get(&format!("{}/file", base), "{\"redirects\":3}".to_string());
+    println!("redirect to a file: {} {}", r.ok, r.error_kind);
+    for bad in vec!["{\"X-A\":\"1\\r\\nX-Extra: 2\"}".to_string(), "{\"X-A: 1\\nX-Extra\":\"2\"}".to_string(), "{\"X-A\":\"1\\u0000\"}".to_string(), "{\"\":\"1\"}".to_string()] {
+        let r = http::send("GET", echo.clone(), bad, "", "{}");
+        println!("header refused: {} {}", r.ok, r.error_kind);
+    }
+    let r = get(&echo, "{\"bearer\":\"tok\\r\\nX-Extra: 2\"}".to_string());
+    println!("bearer refused: {} {}", r.ok, r.error_kind);
+    let r = get(&echo, "{\"user_agent\":\"a\\r\\nX-Extra: 2\"}".to_string());
+    println!("user agent: [{}]", if r.ok { member(&r.body, "extra") } else { r.error_kind.clone() });
+    let r = get(&format!("{}\r\nX-Extra: 2", echo), "{}".to_string());
+    println!("address: [{}]", if r.ok { member(&r.body, "extra") } else { r.error_kind.clone() });
+    let r = http::send("GET\r\nX-Extra: 2", echo.clone(), "{}", "", "{}");
+    println!("method refused: {} {}", r.ok, r.error_kind);
     let r = get(&format!("{}/loop", base), "{\"redirects\":2}".to_string());
     println!("loop: {} {}", r.ok, r.error_kind);
 

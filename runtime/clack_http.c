@@ -363,7 +363,9 @@ static ClackHttpResponse perform(ClackString method, ClackString url, ClackStrin
     pthread_once(&curl_once, init_curl);
     CURLcode res = curl_init_result;
     if (res != CURLE_OK) goto done;
-    if (!valid_method(method) || !url.len || memchr(url.data, 0, url.len)) {
+    bool plain = url.len > 0;
+    for (size_t i = 0; i < url.len; ++i) plain &= (unsigned char)url.data[i] > 32 && url.data[i] != 127;
+    if (!valid_method(method) || !plain) {
         error = "invalid HTTP method or URL";
         goto done;
     }
@@ -411,7 +413,13 @@ static ClackHttpResponse perform(ClackString method, ClackString url, ClackStrin
         SETOPT(FOLLOWLOCATION, 1L);
         SETOPT(MAXREDIRS, (long)o->redirects);
     }
-    if (o->user_agent) SETOPT(USERAGENT, o->user_agent);
+    if (o->user_agent) {
+        if (!header_valid(LIT("User-Agent"), (ClackString){(char *)o->user_agent, strlen(o->user_agent), 0})) {
+            error = "invalid HTTP options: user_agent";
+            goto done;
+        }
+        SETOPT(USERAGENT, o->user_agent);
+    }
     if (o->bearer) {
         if (!header_valid(LIT("Authorization"), (ClackString){(char *)o->bearer, strlen(o->bearer), 0}) || o->basic_user) {
             error = "invalid HTTP options: bearer";
