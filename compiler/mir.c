@@ -804,6 +804,13 @@ static bool held_exactly(int64_t n,int room) {
 /* A number that goes into a list, a map, an option or a variant keeps its value. The type checker does not know what these hold; code
  * generation would cut off what does not fit, without a word. Types of one width are left as they are. */
 static void keeps_value(Lower *l,TypeExpr *want,Expr *e) {
+    if (e && want && want->kind==TY_REF && !want->is_mut && want->inner && want->inner->kind==TY_NAMED && number_width(want->inner->name)) {  /* `&300` */
+        if ((e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && e->tail_expr) keeps_value(l,want,e->tail_expr);
+        else if (e->kind==EXPR_IF && e->else_branch) { keeps_value(l,want,e->then_branch); keeps_value(l,want,e->else_branch); }
+        else if (e->kind==EXPR_MATCH) for (int i=0;i<e->arm_count;i++) keeps_value(l,want,e->arms[i].body);
+        else if (e->kind==EXPR_UNARY && e->op==TOK_AMP && literal_value(operand(e),&(int64_t){0})) keeps_value(l,want->inner,operand(e));
+        return;
+    }
     int room=want && want->kind==TY_NAMED?number_width(want->name):0; int64_t n;
     if (!room || !e || l->d->error_count) return;
     bool block=(e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && e->tail_expr;
