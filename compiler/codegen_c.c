@@ -4047,6 +4047,8 @@ static Value text_out(CG *g,Expr *e,Expr *end,Text *expected) {
     if (open) {
         Expr *of=end->kind==EXPR_UNARY && end->op==TOK_AMP && !end->is_mut_ref?operand(end):NULL; bool part=of && of->kind==EXPR_METHOD_CALL && eq(of->method_name,"slice");
         Text t=part?place_type(g,operand(of)):NULL; while (t && *t=='&') t++;
+        if (end->kind==EXPR_IDENT && !end->names_item) { t=lookup(g->vars,path(g,end)).type; if (t && !eq(t,"String")) t=NULL; }  /* a name that has the text itself */
+        if (end->kind==EXPR_UNARY && end->op==TOK_STAR && said_ref(end) && operand(end)->kind==EXPR_IDENT && !operand(end)->names_item && eq(lookup(g->vars,path(g,operand(end))).type,"&String")) t="String";  /* `let u = &t; *u` of a t that is a text */
         if (gives_view(end) || string(t)) *expected="String";
     }
     Value tail=eval(g,end,*expected);
@@ -4083,6 +4085,15 @@ static bool lasts_on(CG *g,Expr *init,Value rhs,Drop *before) {
     }
     return false;
 }
+/* What a function gives is never the address of a variable of its own. The borrow checker refuses the programs that ask for it; this
+ * is for a copy that was made here of what the program only refers to. */
+static void stays_here(CG *g,Value x,Expr *e) {
+    if (!x.code || !x.type || *x.type!='&' || strncmp(x.code,"&(",2)) return;
+    size_t n=strlen(x.code); if (strncmp(x.code+2,"cl_t",4) && strncmp(x.code+2,"v_",2)) return;
+    for (size_t i=2;i+1<n;i++) if (!isalnum((unsigned char)x.code[i]) && x.code[i]!='_' && x.code[i]!='.') return;  /* or of a part of one */
+    if (g->lasting && eq(x.code,fmt(g,"&(%s)",g->lasting))) return;  /* `&41` */
+    error(g,e->span,fmt(g,"this reference, `%s`, is to a copy that ends here; give the name it comes from its type first",x.type));
+}
 static Value block(CG *g,Expr *e,Text expected) {
     if (!e) return unit();
     if (e->here) return here_block(g,e,expected);
@@ -4106,6 +4117,8 @@ static Value block(CG *g,Expr *e,Text expected) {
             if (!t && !g->fn->generic_count && clack_gives_ref(st->let_init)) t="&_";
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && (st->let_pat->text==TEXT_VIEW || ((st->let_mut || st->let_pat->is_mut) && !g->fn->generic_count)) && as_itself(t) && said_text(st->let_init)) t="String";  /* a name that is given others later: what those are in may end before it */
             Value rhs=st->let_init?eval(g,st->let_init,t):tmp(g,prefer(t,"i64"),NULL);
+            if (st->let_init && eq(rhs.type,"&String") && rhs.code && !strncmp(rhs.code,"&(",2)) for (Drop *d=g->drops;d && d!=first;d=d->next)  /* the name has the text, which would end with the block a pointer to it can leave */
+                if (d->tmp && eq(d->value.type,"String") && eq(rhs.code,fmt(g,"&(%s)",d->value.code))) { rhs=d->value; break; }
             alone=st->let_init && lasts_on(g,st->let_init,rhs,first) && !has_refs(g,behind_type(g,rhs.type),0);
             if (st->let_type && st->let_init && known(t) && !empty(t) && empty(rhs.type)) rhs=tmp(g,t,NULL);  /* `let x: T = panic!(..)` does not get here */
             if (!st->let_type && st->let_init && (st->let_mut || (st->let_pat && st->let_pat->is_mut))) rhs=adapt(g,rhs,as_kept(g,st->let_init,rhs.type),st->let_init);
@@ -4166,6 +4179,7 @@ static Value block(CG *g,Expr *e,Text expected) {
          * its backing storage. Only the tail escapes this lexical block. */
         if (empty(expected)) { discard(g,tail); tail=unit(); }
         if (!empty(tail.type)) {
+            if (e==g->fn->body && !g->probing && !g->in_here && !g->dead) stays_here(g,tail,end?end:e);
             bool given=tail.given;
             tail=managed(g,tail.type)?transfer(g,tail):local(g,tail.type,tail.code);
             tail.movable=managed(g,tail.type); tail.given=given;
@@ -4912,15 +4926,6 @@ static Value loop(CG *g,Expr *e,Text want) {
     out.movable=managed(g,out.type); out=track(g,out);
     if (out.movable) g->drops->tmp=true;
     return out;
-}
-/* What a function gives is never the address of a variable of its own. The borrow checker refuses the programs that ask for it; this
- * is for a copy that was made here of what the program only refers to. */
-static void stays_here(CG *g,Value x,Expr *e) {
-    if (!x.code || !x.type || *x.type!='&' || strncmp(x.code,"&(",2)) return;
-    size_t n=strlen(x.code); if (strncmp(x.code+2,"cl_t",4) && strncmp(x.code+2,"v_",2)) return;
-    for (size_t i=2;i+1<n;i++) if (!isalnum((unsigned char)x.code[i]) && x.code[i]!='_') return;
-    if (g->lasting && eq(x.code,fmt(g,"&(%s)",g->lasting))) return;  /* `&41` */
-    error(g,e->span,fmt(g,"this reference, `%s`, is to a copy that ends here; give the name it comes from its type first",x.type));
 }
 static void do_return(CG *g,Value x) {
     if (g->probing) g->probed=both(g,g->probed,x.type);

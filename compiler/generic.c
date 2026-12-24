@@ -876,6 +876,14 @@ static void number_for(G *g, T *of, T *dyn) {
     if (is_open(resolve(of))) try_unify(g, of, named(g, as[0], 0, NULL, NULL));
 }
 static bool ends(Expr *e);
+/* `{ x }` of an `x: &&T` where a `&T` is wanted: whether its last value has become the `&T`. */
+static bool end_fits(Expr *e, T *in) {
+    if (e->kind != EXPR_BLOCK && e->kind != EXPR_UNSAFE) return false;
+    Expr *end = e->tail_expr; if (!end) return false;
+    if (end->kind == EXPR_BLOCK || end->kind == EXPR_UNSAFE) return end_fits(end, in);
+    T *is = end->kind == EXPR_UNARY && end->op == TOK_STAR && end->known ? resolve((T *)end->known) : NULL;
+    return is && is->kind == TY_REF && resolve(is->inner) && resolve(is->inner)->kind != TY_REF && resolve(in)->kind == TY_REF;
+}
 static bool value_branches(Expr *e) { return e->kind == EXPR_IF || e->kind == EXPR_MATCH || ((e->kind == EXPR_BLOCK || e->kind == EXPR_UNSAFE) && (e->tail_expr || e->then_branch)); }
 /* A closure parameter that is written out where the function is called: `Fn(A) -> B` as closures.c has it. */
 static T *closure_type(T *t) { t = plain(t); return t && t->kind == TY_FN && t->name ? t : NULL; }
@@ -949,6 +957,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
             of->known = in; Expr *star = unary(g, TOK_STAR, false, of); star->known = in->inner;
             struct Site *s = e->site; *e = *unary(g, TOK_AMP, false, star); e->site = s; in = ref(g, in->inner, false); e->known = in; continue;
         }
+        if (end_fits(e, in)) { e->known = in; continue; }  /* what is at the end of the block was taken out already */
         Expr *of = moved(g, e); of->known = got; *e = *unary(g, TOK_STAR, false, of); e->known = in;  /* a `&&T` where a `&T` is wanted */
     }
     for (T *in; want->kind == TY_REF && want->is_mut && got->kind == TY_REF && got->is_mut && (in = resolve(got->inner)) && in->kind == TY_REF && in->is_mut && resolve(want->inner) && !is_open(resolve(want->inner)) && resolve(want->inner)->kind != TY_REF; got = in) {
@@ -1579,6 +1588,7 @@ static bool own_texts(G *g, Expr *e, T *base, T *want, T **made_) {
     if (!find_method(g, base, "collect", NULL, &f)) return false;
     use_found(g, e, &f, 1, own, DO_METHOD); *made_ = to; return true;
 }
+static bool twice(T *t) { t = resolve(t); T *in = t && t->kind == TY_REF ? resolve(t->inner) : NULL; return in && in->kind == TY_REF && !in->is_mut; }
 static bool walks(G *g, Expr *e);
 /* A step of an iterator, not a list that has a name or that a function gave. */
 static bool goes_through(Expr *e) {
@@ -1626,6 +1636,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
             if (IS("ok") && err) return maybe(g, in);
             if (IS("as_deref") && text(plain(in))) { T *s = ref(g, simple(g, "str"), false); return may ? maybe(g, s) : named(g, "Result", 2, s, ref(g, err, false)); }
             if (IS("err") && err) return maybe(g, err);
+            if (IS("cloned") && may && twice(in)) e->method_name = "copied";  /* of a `&&T`: the `&T`, and no T of its own */
             if ((IS("cloned") || IS("copied")) && may) return maybe(g, resolve(in)->kind == TY_REF ? resolve(in)->inner : in);
             if (IS("flatten")) return in;
             if (IS("unwrap_or_default")) return in;
@@ -1675,6 +1686,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if (IS("as_str") && is(resolve(item), "char")) return simple(g, "String");  /* what is left of `s.chars()` */
         if (IS("enumerate")) return vec(g, pair(g, size, item));
         if (IS("peek") && element(base)) return maybe(g, seen);  /* what `next` will give, where it is */
+        if (IS("cloned") && (twice(item) || lent_twice(g, callee(e)))) e->method_name = "copied";
         if (IS("cloned") || IS("copied")) return vec(g, resolve(item)->kind == TY_REF && !lent_twice(g, callee(e)) ? resolve(item)->inner : item);
         if (IS("or_default") && is(base, "Entry__")) return ref(g, base->args[0], true);
         if (IS("values") && is(base, "Map")) return vec(g, ref(g, base->args[1], false));
@@ -1768,7 +1780,6 @@ static bool cased(G *g, Expr *e) {
     if (!e || e->kind != EXPR_METHOD_CALL || e->arg_count || (!eq(name_of(e), "to_uppercase") && !eq(name_of(e), "to_lowercase"))) return false;
     return is(plain(infer(g, callee(e), NULL)), "char");
 }
-static bool twice(T *t) { t = resolve(t); T *in = t && t->kind == TY_REF ? resolve(t->inner) : NULL; return in && in->kind == TY_REF && !in->is_mut; }
 static T *waited(G *g, T *t);
 /* A `T` of the function at hand that is a `&U` in this copy of it: `(*x).clone()` is one of the `T`. */
 static bool stands_for_ref(G *g, T *t) {
