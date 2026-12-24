@@ -1,0 +1,3 @@
+true true false
+Some(P { x: 1, n: "a" })
+true true
