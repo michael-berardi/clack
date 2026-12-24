@@ -1387,9 +1387,8 @@ static Expr *collected(X *x,Chain *c) {
     x->cur=cur; x->loops=depth; x->home=was; return id(x,end.a);
 }
 static void become(Expr *e,Expr *b) {
-    Span at=e->span; b->loose=b->kind==EXPR_BLOCK && !b->here; TypeExpr *want=e->want,*result=e->result,*known=e->known; bool awaited=e->awaited,scope=e->stop_scope;
+    Span at=e->span; b->loose=b->kind==EXPR_BLOCK && !b->here; TypeExpr *want=e->want,*result=e->result; bool awaited=e->awaited,scope=e->stop_scope;
     *e=*b; e->span=at; if (!e->want) e->want=want; if (!e->result) e->result=result;
-    if (!e->known) e->known=known;  /* also that it is a `&`: what is written here does not say so */
     e->awaited|=awaited; e->stop_scope|=scope;  /* what was written after the call, or around it, stays */
 }
 static X *start(const ClosureEnv *v,Expr *e) {
@@ -1637,6 +1636,7 @@ static bool expand_option(const ClosureEnv *v,Expr *e) {
     if (!kind) { m->as_result=arena_alloc(x->a,sizeof(arms[1])); memcpy(m->as_result,arms[1],sizeof(arms[1])); }
     bool plain_as=as && !strstr(n,"deref") && !x->first.ahead->stmt_count;
     if (x->first.ahead->stmt_count) { x->first.ahead->tail_expr=m; m=x->first.ahead; }
+    if (!m->known) m->known=e->known;  /* that it is a `&`, too: what is written here does not say so */
     become(e,m); if (plain_as) e->lends_place=on; return true;
 }
 
