@@ -888,6 +888,13 @@ static int lower_loop(Lower *l,Expr *e) {
          * loop converges in a single pass with zero path-explosion, then refine lo <= var < hi. */
         emit(l, MIR_NOP, var, lo, hi, e)->str_val = "range_elem";
     } else {
+        if (e->kind==EXPR_FOR) {  /* an Option in a variable whose type is known only by now */
+            Expr *on=e->for_iter; bool lent=false,mut=false;
+            if (on->kind==EXPR_METHOD_CALL && !on->arg_count && (eq(name(on),"iter") || eq(name(on),"iter_mut") || eq(name(on),"into_iter"))) { lent=!eq(name(on),"into_iter"); mut=eq(name(on),"iter_mut"); on=on->callee?on->callee:on->lhs; }
+            else while (on->kind==EXPR_BLOCK && !on->stmt_count && on->tail_expr) on=on->tail_expr;
+            TypeExpr *t=place_type(l,on),*of=behind_refs(t);
+            if (of && of->kind==TY_NAMED && (eq(of->name,"Option") || eq(of->name,"Result"))) clack_over_option(l->a,e->for_iter,on,eq(of->name,"Result"),lent && t->kind!=TY_REF,mut,1000000+l->f->local_count);
+        }
         Expr *iter=lend(l,e->for_iter);
         it=lower(l,iter);
         if (e->kind==EXPR_FOR && it>=0 && open_block(l) && !l->f->ast_item->generic_count) {

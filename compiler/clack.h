@@ -582,11 +582,17 @@ typedef struct ClosureEnv {
     Item *(*taker)(void *,Expr *call,char **type,bool *refers);  /* the function a call means, if it takes a closure; the type it is a method of */
     void (*named)(void *,Expr *);                    /* makes the name of a function mean that wherever it is written */
     Item *(*here)(void *);                           /* the function whose names are used here */
-    bool (*is_chain)(void *,const char *);           /* the variable holds what a chain gave */
+    int (*is_chain)(void *,const char *);            /* the variable holds what a chain gave: 1 in its order, 2 what is still to come, the next one last */
+    bool (*is_fn)(void *,Expr *);                    /* this name is one of a function of the program */
+    bool (*own_type)(void *,const char *);           /* this is a type of the program */
+    ModuleAst **ready;                               /* what closures.c has in Clack, once it is read */
 } ClosureEnv;
 /* Writes e out as plain code if it is a chain or gives a closure to the library or calls one. False when it is something else. */
 bool clack_expand(const ClosureEnv *env,Expr *e);
 Expr *clack_hold(const ClosureEnv *env,Expr *closure,bool mut,Stmt ***lets,int *count);
+/* `let mut name = e;` in the block `in`, before its statement `from`: true if e is an iterator that is gone through step by step. */
+bool clack_hold_chain(const ClosureEnv *env,Expr *e,const char *name,Expr *in,int from);
+void clack_over_option(Arena *,Expr *e,Expr *on,bool result,bool lend,bool mut,int serial);
 size_t clack_plain_name(const char *name);  /* how much of a name stands in the program */
 
 struct PackageSet;      /* package.h */

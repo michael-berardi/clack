@@ -25,7 +25,7 @@ typedef struct Binding {
     bool shared;  /* part of what a shared reference refers to */
     Stmt *open;   /* the `let` that made it from a bare number, such as `let mut i = 0;` */
     Expr *closure; /* it holds this one, and every call of it is written out */
-    bool chain;   /* it holds what an iterator chain gave */
+    int chain;    /* it holds what an iterator chain gave; 2: what is still to come, the next one last */
 } Binding;
 typedef struct Call {
     int from, to;
@@ -47,6 +47,7 @@ typedef struct {
     char *self;
     Expr *here;   /* the body of a closure that is written out in this function: `return` and `?` leave that */
     int inlined;  /* how many bodies of other functions are around this */
+    ModuleAst *ready;  /* what closures.c has in Clack */
     int serial;   /* for the names closures.c makes */
     const char *base_dir;
     Item *aliases;
@@ -840,6 +841,7 @@ static Item *named_method(Sema *s,const char *name,char *recv,bool *vague) {
     return any;
 }
 static char *visit(Sema *,Expr *);
+static void over_option(Sema *,Expr *);
 static void wanted(Expr *,TypeExpr *);
 static char *lookup(Sema *s,Expr *e) {
     char *name=ename(e);
@@ -1136,13 +1138,15 @@ static char *block(Sema *s,Expr *e) {
         if (st->kind==STMT_LET) {
             wanted(st->let_init,st->let_type);
             bool chain=st->let_init && st->let_init->kind==EXPR_METHOD_CALL && !st->let_type;
+            bool turned=false;
+            if (st->let_mut && !st->let_type && st->let_init && st->let_pat && st->let_pat->kind==PAT_IDENT) { ClosureEnv env=closure_env(s); turned=clack_hold_chain(&env,st->let_init,st->let_pat->name,e,i+1); }
             char *init=visit(s,st->let_init); Binding *before=s->env;
             chain=chain && st->let_init->kind==EXPR_BLOCK && eq(init,"Vec") && !st->let_init->want && !st->let_init->turbofish;
             char *decl=st->let_type?type(s,st->let_type):init;
             check_type(s,st->let_init,decl,init);
             pattern(s,st->let_pat,unknown(decl)?init:decl,false,st->let_mut);
             bool any=false;
-            if (chain && s->env!=before) s->env->chain=true;
+            if ((chain || turned) && s->env!=before) s->env->chain=turned?2:1;
             if (st->let_init && st->let_init->kind==EXPR_CLOSURE && s->env!=before) s->env->closure=st->let_init;
             if (!st->let_type && s->env!=save && s->env!=before && still_open(s,st->let_init,NULL,&any)) s->env->open=st;
         } else {
@@ -1201,6 +1205,7 @@ static char *infer(Sema *s,Expr *e) {
         return a;
     case EXPR_ASSIGN: case EXPR_BINARY: case EXPR_RANGE:
         a=visit(s,e->lhs); b=visit(s,e->rhs);
+        if (e->kind==EXPR_BINARY && *a=='&' && unknown(deref(a))) a="_";  /* `&n * 2`: what n is comes out later */
         if (!s->too_deep && e->kind==EXPR_ASSIGN && (!writable(s,e->lhs) || behind_shared(s,e->lhs)))
             error(s,"CL3008",e->span,"assignment to an immutable place","Use let mut or a mutable reference.");
         if (e->op==TOK_ANDAND || e->op==TOK_OROR) {
@@ -1242,7 +1247,7 @@ static char *infer(Sema *s,Expr *e) {
     case EXPR_INDEX:
         a=deref(visit(s,e->lhs)); b=visit(s,e->rhs);
         char *key=b; while (key && *key=='&') key=deref(key);
-        if (!unknown(b) && !integer(b) && !(*b=='&' && (eq(key,"String") || eq(key,"str")))) error(s,"CL3003",e->span,"index must be an integer",NULL);
+        if (!unknown(b) && !unknown(key) && !integer(b) && !(*b=='&' && (eq(key,"String") || eq(key,"str") || eq(a,"Map")))) error(s,"CL3003",e->span,"index must be an integer",NULL);
         if (a && *a=='[') return arena_strndup(s->a,a+1,strcspn(a+1,";]"));
         return "_";
     case EXPR_STRUCT_LIT: {
@@ -1336,7 +1341,7 @@ static char *infer(Sema *s,Expr *e) {
             error(s,"CL3104",e->span,"unbounded loop not allowed in #[total] function (no termination measure)",NULL);
         if (e->for_iter) {
             Expr *over=e->for_iter;
-            a=visit(s,over); b="_";
+            over_option(s,over); a=visit(s,over); b="_";
             if (over->kind==EXPR_UNARY && over->is_mut_ref && !strncmp(a,"&mut &mut ",10)) {   /* `&mut *x` of an x that is a `&mut` */
                 Expr *star=arena_alloc(s->a,sizeof(*star)); memset(star,0,sizeof(*star));
                 star->kind=EXPR_UNARY; star->op=TOK_STAR; star->rhs=operand(over); star->span=over->span;
@@ -1408,7 +1413,13 @@ static char *closure_type(void *at,Expr *e) { Sema *s=at; char *t=visit(s,e); if
 static Binding *bound(Sema *s,const char *n) { Binding *b=s->env; while (b && !eq(b->name,n)) b=b->next; return b; }
 static Expr *closure_held(void *at,const char *n) { Binding *b=bound(at,n); return b?b->closure:NULL; }
 static char *closure_local(void *at,const char *n,bool *mut) { Binding *b=bound(at,n); if (b && mut) *mut=b->mut; return b && !b->closure?b->type?b->type:"_":NULL; }
-static bool closure_chain(void *at,const char *n) { Binding *b=bound(at,n); return b && b->chain; }
+static int closure_chain(void *at,const char *n) { Binding *b=bound(at,n); return b?b->chain:0; }
+static bool closure_fn(void *at,Expr *e) {
+    Sema *s=at; const char *n=ename(e); if (e->path_len<2 && !e->names_item && bound(s,n)) return false;
+    for (int i=0;i<s->p->fn_count;i++) if (eq(s->p->all_fns[i]->source_name,n) || eq(s->p->all_fns[i]->name,n)) return named_fn(s,e,n,false)!=NULL;
+    return false;
+}
+static bool closure_type_own(void *at,const char *n) { return type_named(at,n)!=NULL; }
 static int closure_copied(void *at,const char *t) {
     Sema *s=at;
     if (*t=='&') return strncmp(t,"&mut ",5)!=0;
@@ -1447,9 +1458,21 @@ static Item *closure_taker(void *at,Expr *e,char **type,bool *refers) {
 }
 static void closure_named(void *at,Expr *e) { named_fn(at,e,ename(e),true); }
 static Item *closure_here(void *at) { return ((Sema *)at)->fn; }
+/* `for x in o` and `.. in o.iter()` of an Option or a Result: a loop over a list of one or none. */
+static void over_option(Sema *s,Expr *e) {
+    Expr *on=e; bool lent=false,mut=false;
+    if (e->kind==EXPR_RANGE) return;
+    if (e->kind==EXPR_METHOD_CALL && !e->arg_count && (eq(e->method_name,"iter") || eq(e->method_name,"iter_mut") || eq(e->method_name,"into_iter"))) {
+        if (closure_any_own(s,e->method_name)) return;
+        on=e->callee?e->callee:e->lhs; lent=*e->method_name=='i' && e->method_name[1]=='t'; mut=eq(e->method_name,"iter_mut");
+    }
+    char *t=closure_type(s,on),*of=t; while (of && *of=='&') of=deref(of);
+    if (!of || (strncmp(of,"Option",6) && strncmp(of,"Result",6)) || (of[6] && of[6]!='<')) return;
+    clack_over_option(s->a,e,on,*of=='R',lent && *t!='&',mut,++s->serial);
+}
 static ClosureEnv closure_env(Sema *s) {
     return (ClosureEnv){.a=s->a,.d=s->d,.sema=s,.serial=&s->serial,.type_of=closure_type,.held=closure_held,.local=closure_local,.copied=closure_copied,
-        .any_own=closure_any_own,.own=closure_own,.takes=closure_takes,.is_chain=closure_chain,.taker=closure_taker,.named=closure_named,.here=closure_here};
+        .any_own=closure_any_own,.own=closure_own,.takes=closure_takes,.is_chain=closure_chain,.taker=closure_taker,.named=closure_named,.here=closure_here,.is_fn=closure_fn,.own_type=closure_type_own,.ready=&s->ready};
 }
 /* The type that is written where e goes, for the expressions in it that ask for that. */
 static void wanted(Expr *e,TypeExpr *t) {

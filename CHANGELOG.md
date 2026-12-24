@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Closures and iterator chains, as in Rust** ([guide](docs/guide.md#closures)): `v.iter().filter(|x| ..).map(|x| ..).collect()`, the closure methods of `Option`, `Result`, lists, maps and text, closures in variables, and functions that take one (`impl Fn(..)`, `&dyn Fn(..)`). The compiler writes them out as plain loops, and the borrow checker applies its rules to what they do.
+- `as_ref()`, `as_mut()` and `as_deref()` of an `Option` or a `Result`, and `for x in option`.
+
 ## v0.6.2 (2026-12-23)
 
 - **Decimal numbers are rounded after each step, as in Rust.** `a * b + c` was one step with clang on arm64 and two with gcc, so `0.1 * 10.0 - 1.0` printed `5.551115123125783e-17` on a Mac since 0.6.0, and `0` in a Linux program made by gcc. It is `0` everywhere again. The one-step form is `a.mul_add(b, c)`, as in Rust. Loops with much of this arithmetic take longer than before: in our benchmarks the orbits of planets take about 50% longer and the Mandelbrot set about 20%. C is ahead of Clack in those two now, and [Clack is the fastest in 18 of 22](docs/guide.md#measured) instead of 19.
