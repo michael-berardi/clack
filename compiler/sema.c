@@ -62,8 +62,10 @@ typedef struct {
     const char *base_dir;
     Item *aliases;
     char *mod_name; /* module being collected; NULL for the root */
+    bool settled;  /* every item has its name: what is looked up can be kept */
     struct Index *indexes;
     struct Methods *methods;
+    struct Uses *uses;
     struct Led *led;  /* what std_whole has found, by file and name */
     struct Known **known; uint64_t *known_hash; int known_cap,known_count;  /* what `resolve` has found */
     char **mods; int mod_count,mod_cap; /* the path of every module */
@@ -1233,6 +1235,50 @@ static void unique_names(Sema *s) {
     }
 }
 static void fit(Found *r,Item *it) { if (it!=r->item) { r->item=it; r->fits++; } }
+/* The `use`s of each module, and of each file, in the order they are written in. */
+typedef struct Uses { int count; size_t mask; struct Group { const char *module; int file; Item **all; int n,cap; } *modules,*files; } Uses;
+static struct Group *group_of(Uses *u,const char *module,int file) {
+    struct Group *all=file>=0?u->files:u->modules; size_t at=(file>=0?(size_t)file*2654435761u:hash_of(module?module:""))&u->mask;
+    while (all[at].all && (file>=0?all[at].file!=file:!same_module(all[at].module,module))) at=(at+1)&u->mask;
+    return &all[at];
+}
+static Item **uses_in(Sema *s,const char *module,int file,int *n) {
+    SemaProgram *p=s->p; Uses *u=s->uses;
+    if (!u || u->count!=p->use_count) {
+        size_t size=64; while (size<(size_t)p->use_count*2) size*=2;
+        u=arena_alloc(s->a,sizeof(*u)); *u=(Uses){p->use_count,size-1,arena_alloc(s->a,size*sizeof(struct Group)),arena_alloc(s->a,size*sizeof(struct Group))};
+        memset(u->modules,0,size*sizeof(struct Group)); memset(u->files,0,size*sizeof(struct Group)); s->uses=u;
+        for (int i=0;i<p->use_count;i++) for (int k=0;k<2;k++) {
+            Item *it=p->all_uses[i]; int in=k?it->span.file_id:-1; if (k && in<0) continue;
+            struct Group *g=group_of(u,it->module,in); g->module=it->module; g->file=in;
+            if (g->n==g->cap) { Item **more=arena_alloc(s->a,sizeof(*more)*(size_t)(g->cap?g->cap*2:8)); if (g->n) memcpy(more,g->all,sizeof(*more)*(size_t)g->n); g->all=more; g->cap=g->cap?g->cap*2:8; }
+            g->all[g->n++]=it;
+        }
+    }
+    struct Group *g=group_of(u,module,file); *n=g->n; return g->all;
+}
+/* The names that a list of items has, by hash, and those that `use`s bring in: whether a name is there at all is asked of every call. */
+typedef struct Index { Item **items; int n,uses; size_t mask; Item **by_name; const char **said; struct Same { Item *it; struct Same *next,*last; } **same; struct Index *next; } Index;
+static size_t said_at(const Index *x,const char *n) { size_t at=hash_of(n)&x->mask; while (x->said[at] && !eq(x->said[at],n)) at=(at+1)&x->mask; return at; }
+static void say(Index *x,const char *n) { if (n) x->said[said_at(x,n)]=n; }
+static Index *index_of(Sema *s,Item **items,int n) {
+    for (Index *x=s->indexes;x;x=x->next) if (x->items==items && x->n==n && x->uses==s->p->use_count) return x;
+    size_t size=64; while (size<(size_t)(n+s->p->use_count)*2) size*=2;
+    Index *x=arena_alloc(s->a,sizeof(*x)); *x=(Index){items,n,s->p->use_count,size-1,arena_alloc(s->a,size*sizeof(Item*)),arena_alloc(s->a,size*sizeof(char*)),arena_alloc(s->a,size*sizeof(struct Same*)),s->indexes};
+    memset(x->by_name,0,size*sizeof(Item*)); memset(x->said,0,size*sizeof(char*)); memset(x->same,0,size*sizeof(struct Same*)); s->indexes=x;
+    for (int i=0;i<n;i++) if (!items[i]->is_method) {
+        say(x,items[i]->source_name);
+        if (items[i]->source_name) {
+            struct Same *one=arena_alloc(s->a,sizeof(*one)),**first=&x->same[said_at(x,items[i]->source_name)]; *one=(struct Same){items[i],NULL,one};
+            if (*first) { (*first)->last->next=one; (*first)->last=one; } else *first=one;
+        }
+        if (!items[i]->name) continue;
+        size_t at=hash_of(items[i]->name)&x->mask; while (x->by_name[at] && !eq(x->by_name[at]->name,items[i]->name)) at=(at+1)&x->mask;
+        if (!x->by_name[at]) x->by_name[at]=items[i];
+    }
+    for (int i=0;i<s->p->use_count;i++) say(x,s->p->all_uses[i]->name);
+    return x;
+}
 static Item *in_module(Item **items,int n,const char *module,const char *name) {
     for (int i=0;i<n;i++) if (!items[i]->is_method && eq(items[i]->source_name,name) && same_module(items[i]->module,module)) return items[i];
     return NULL;
@@ -1266,7 +1312,10 @@ static bool anchored(Sema *s,const char *here,const char **path,const char **bas
 static Item *at_path(Sema *s,Item **items,int n,const char *base,const char *path) {
     const char *name=last(path);
     size_t prefix=(size_t)(name-path);
-    return in_module(items,n,join_path(s,base,prefix>=2?arena_strndup(s->a,path,prefix-2):NULL),name);
+    const char *module=join_path(s,base,prefix>=2?arena_strndup(s->a,path,prefix-2):NULL);
+    if (!(s->fn || s->settled) || !n) return in_module(items,n,module,name);
+    Index *x=index_of(s,items,n); for (struct Same *one=x->same[said_at(x,name)];one;one=one->next) if (same_module(one->it->module,module)) return one->it;
+    return NULL;
 }
 static bool is_module(Sema *s,const char *path) {
     if (!path || !*path) return true;
@@ -1289,9 +1338,10 @@ static bool module_at(Sema *s,const char *base,const char *path,int hops,char **
     if (is_module(s,*found)) return true;
     const char *colon=strstr(rest,"::");
     size_t first=colon?(size_t)(colon-rest):strlen(rest);
-    for (int i=0;hops && i<s->p->use_count;i++) {
-        Item *u=s->p->all_uses[i];
-        if (same_module(u->module,start) && strlen(u->name)==first && !strncmp(u->name,rest,first) && !eq(last(u->use_path),"*") &&
+    int count=0; Item **uses=hops?uses_in(s,start,-1,&count):NULL;
+    for (int i=0;i<count;i++) {
+        Item *u=uses[i];
+        if (strlen(u->name)==first && !strncmp(u->name,rest,first) && !eq(last(u->use_path),"*") &&
             module_at(s,start,join_path(s,u->use_path,colon?colon+2:NULL),hops-1,found)) return true;
     }
     if (fixed) return false;
@@ -1311,10 +1361,11 @@ static Found walk(Sema *s,Item **items,int n,const char *base,const char *path,W
     if (it) return (Found){it,1,2};
     const char *colon=strstr(path,"::");
     size_t first=colon?(size_t)(colon-path):strlen(path);
-    for (int star=0;star<2 && !r.fits;star++) for (int i=0;i<s->p->use_count;i++) {
-        Item *u=s->p->all_uses[i];
+    int count; Item **uses=uses_in(s,base,-1,&count);
+    for (int star=0;star<2 && !r.fits;star++) for (int i=0;i<count;i++) {
+        Item *u=uses[i];
         const char *from=u->use_path,*tail=last(from),*start;
-        if (!same_module(u->module,base) || eq(tail,"*")!=(star==1)) continue;
+        if (eq(tail,"*")!=(star==1)) continue;
         Found f={0};
         if (star) {
             char *module;
@@ -1337,35 +1388,19 @@ static Found walk(Sema *s,Item **items,int n,const char *base,const char *path,W
     if (!r.fits && colon) r=walk(s,items,n,join_path(s,base,arena_strndup(s->a,path,first)),colon+2,seen,via);
     return r;
 }
-/* The names that a list of items has, by hash, and those that `use`s bring in: whether a name is there at all is asked of every call. */
-typedef struct Index { Item **items; int n,uses; size_t mask; Item **by_name; const char **said; struct Index *next; } Index;
-static void say(Index *x,const char *n) { if (!n) return; size_t at=hash_of(n)&x->mask; while (x->said[at] && !eq(x->said[at],n)) at=(at+1)&x->mask; x->said[at]=n; }
-static Index *index_of(Sema *s,Item **items,int n) {
-    for (Index *x=s->indexes;x;x=x->next) if (x->items==items && x->n==n && x->uses==s->p->use_count) return x;
-    size_t size=64; while (size<(size_t)(n+s->p->use_count)*2) size*=2;
-    Index *x=arena_alloc(s->a,sizeof(*x)); *x=(Index){items,n,s->p->use_count,size-1,arena_alloc(s->a,size*sizeof(Item*)),arena_alloc(s->a,size*sizeof(char*)),s->indexes};
-    memset(x->by_name,0,size*sizeof(Item*)); memset(x->said,0,size*sizeof(char*)); s->indexes=x;
-    for (int i=0;i<n;i++) if (!items[i]->is_method) {
-        say(x,items[i]->source_name); if (!items[i]->name) continue;
-        size_t at=hash_of(items[i]->name)&x->mask; while (x->by_name[at] && !eq(x->by_name[at]->name,items[i]->name)) at=(at+1)&x->mask;
-        if (!x->by_name[at]) x->by_name[at]=items[i];
-    }
-    for (int i=0;i<s->p->use_count;i++) say(x,s->p->all_uses[i]->name);
-    return x;
-}
 static Found look_up(Sema *s,Item **items,int n,Expr *e,const char *name) {
     Found r={0};
     Walk *seen=NULL;
     const char *here=s->fn?s->fn->module:s->mod_name,*base,*path=name;
-    Index *index=s->fn && name && n?index_of(s,items,n):NULL;
+    Index *index=(s->fn || s->settled) && name && n?index_of(s,items,n):NULL;
     if (e && e->names_item) {
         if (index) { size_t at=hash_of(name)&index->mask; while (index->by_name[at] && !eq(index->by_name[at]->name,name)) at=(at+1)&index->mask; return index->by_name[at]?(Found){index->by_name[at],1,2}:r; }
         for (int i=0;i<n;i++) if (!items[i]->is_method && eq(items[i]->name,name)) return (Found){items[i],1,2};
         return r;
     }
-    if (index) { size_t at=hash_of(name)&index->mask; while (index->said[at] && !eq(index->said[at],name)) at=(at+1)&index->mask; if (!index->said[at]) return r; }
+    if (index && !index->said[said_at(index,name)]) return r;
     /* Most names are of a type or of the library: no item has it, and no `use` gives it to one. */
-    bool possible=false;
+    bool possible=index!=NULL;
     for (int i=0;i<n && !possible;i++) possible=!items[i]->is_method && eq(items[i]->source_name,name);
     for (int i=0;i<s->p->use_count && !possible;i++) possible=eq(s->p->all_uses[i]->name,name) && !eq(last(s->p->all_uses[i]->use_path),name);
     if (!possible) return r;
@@ -1397,7 +1432,7 @@ static Found look_up(Sema *s,Item **items,int n,Expr *e,const char *name) {
 struct Known { const char *path,*module; Item **items; int n,uses; bool item; Found found; };
 static Found resolve(Sema *s,Item **items,int n,Expr *e,const char *name) {
     const char *module=s->fn?s->fn->module:s->mod_name; bool item=e && e->names_item; int parts=!item && e && e->path_len>1?e->path_len:0;
-    if (!name || !s->fn) return look_up(s,items,n,e,name);
+    if (!name || !(s->fn || s->settled)) return look_up(s,items,n,e,name);
     uint64_t h=1469598103934665603u^(uint64_t)(uintptr_t)items^(uint64_t)n<<1^item;
     for (const char *c=module?module:"";*c;c++) h=(h^(unsigned char)*c)*1099511628211u;
     for (int i=0;i<(parts?parts:1);i++) { h=(h^':')*1099511628211u; for (const char *c=parts?e->path_segs[i]:name;*c;c++) h=(h^(unsigned char)*c)*1099511628211u; }
@@ -1428,9 +1463,10 @@ static char *library_import(Sema *s,Expr *e) {
     const char *here=s->fn?s->fn->module:s->mod_name,*first=ename(e);
     if (!e || e->names_item || !first) return NULL;
     if (e->path_len>1) first=e->path_segs[0];
-    for (int i=0;i<s->p->use_count;i++) {
-        Item *u=s->p->all_uses[i];
-        if (!same_module(u->module,here) || !eq(u->name,first) || strncmp(u->use_path,"std::",5)) continue;
+    int count; Item **uses=uses_in(s,here,-1,&count);
+    for (int i=0;i<count;i++) {
+        Item *u=uses[i];
+        if (!eq(u->name,first) || strncmp(u->use_path,"std::",5)) continue;
         char *full=u->use_path;
         for (int k=1;k<e->path_len;k++) full=join_path(s,full,e->path_segs[k]);
         if (clack_is_library_fn(full)) return full;
@@ -3013,7 +3049,8 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     serde_names(&s);
     if (abstract && !diags->error_count) {
         const GenericHost host={&s,generic_fn,generic_const,generic_c,s.aliases};
-        clack_generics(arena,ss,out_prog,&host,diags);
+        s.settled=true; clack_generics(arena,ss,out_prog,&host,diags);
+        s.settled=false; s.indexes=NULL; s.methods=NULL; s.known=NULL; s.known_hash=NULL; s.known_cap=s.known_count=0;  /* the program is another one now */
         s.fn=NULL; s.self=NULL; s.env=NULL;
     }
     if (abstract && diags->error_count) return false;  /* what is left has parts that only generic.c knows */

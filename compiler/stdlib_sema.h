@@ -84,9 +84,9 @@ static bool std_shadowed(Sema *s,int file,const char *name) {
 }
 /* What the first part of a path stands for in this file, or in this module where `file` is negative, if a `use` leads to the library. */
 static char *std_import(Sema *s,int file,const char *module,const char *first,int hops) {
-    for (int star=0;star<2;star++) for (int i=0;i<s->p->use_count;i++) {
-        Item *u=s->p->all_uses[i]; const char *path=u->use_path,*tail=last(path),*rest;
-        if (file>=0?u->span.file_id!=file:!same_module(u->module,module)) continue;
+    int count; Item **uses=uses_in(s,module,file,&count);
+    for (int star=0;star<2;star++) for (int i=0;i<count;i++) {
+        Item *u=uses[i]; const char *path=u->use_path,*tail=last(path),*rest;
         if (eq(tail,"*")!=(star==1) || (!star && !eq(u->name,first))) continue;
         if (star && (file<0 || std_shadowed(s,file,first)) && std_root(path)) continue;
         char *before=tail-path>=2?arena_strndup(s->a,path,(size_t)(tail-path-2)):NULL,*found;
