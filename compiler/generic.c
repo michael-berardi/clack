@@ -434,6 +434,8 @@ static int by_nature(G *g, T *of, const char *trait) {
             return 1;
         }
         if (copy && !eq(of->name, "Option") && !eq(of->name, "Result")) return 0;
+        static const char *const in_json[] = {"Vec","Map","Option","Result","String","str","Json","Tuple","()","_",NULL};  /* of what code generation knows by itself: a channel or a socket is no JSON */
+        if (eq(trait, "Serialize") || eq(trait, "Deserialize")) { bool any = false; for (int i = 0; in_json[i]; ++i) any |= eq(of->name, in_json[i]); if (!any) return 0; }
     }
     if (copy && of->kind == TY_SLICE) return 0;
     if (of->inner && !is_open(resolve(of->inner)) && implements(g, resolve(of->inner), named(g, trait, 0, NULL, NULL), NULL, NULL) == NO) return 0;
@@ -4688,6 +4690,7 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
             Found f; T *tr = named(g, unasked[q].trait, 0, NULL, NULL);
             if (q == 2) { tr->args = arena_alloc(g->a, sizeof(T *)); tr->args[0] = of; tr->arg_count = 1; }
             if (!find_method(g, of, unasked[q].method, tr, &f) || !f.im || f.im->assumed || f.im->library) continue;
+            if (q > 4 && of->arg_count) { Impl *im = NULL; if (implements(g, of, tr, NULL, &im) == NO) continue; }  /* a map of what is no JSON is one as well, as long as nobody writes it */
             Item *own = member(f.im->it, unasked[q].method, ITEM_FN);
             Sub *with = fresh(g, f.fn, of, f.sub); if (q > 4 && with->count) with->types[0] = named(g, q == 5 ? "JsonWriter__" : "JsonReader__", 0, NULL, NULL);
             Item *fn = meant(g, f.fn, f.im, with, of, own ? NULL : tr, it->span, &natural);
