@@ -3086,6 +3086,13 @@ static int placed(Borrow *bc,int set,int part) {
     for (int j=set;j;j=bc->nodes[j].next) { LoanNode v=bc->nodes[j]; v.at=part; kept=include(bc,kept,v); }
     return kept;
 }
+/* A list written out whose elements are tuples holds a loan in the field that the tuples hold it in: `for (name, value) in [("a", &x), ("b", &y)]`
+ * gives names that refer to neither x nor y. Whatever else gets into the list is of no field that is known. */
+static bool list_of_tuples(Borrow *bc,int list) { const TypeExpr *t=full_type(bc->l,list); return t && t->kind==TY_ARRAY && t->inner && t->inner->kind==TY_TUPLE; }
+static int of_elements(Borrow *bc,int set) {
+    int kept=0; for (int j=set;j;j=bc->nodes[j].next) { LoanNode v=bc->nodes[j]; v.exact=false; kept=include(bc,kept,v); }
+    return kept;
+}
 /* The loans of a result that is an `Ok` here, or an `Err`: nothing of what the other one would have referred to. */
 static int of_variant(Borrow *bc,int set,const char *variant) {
     if (!variant) return set;
@@ -3693,7 +3700,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                 p[x].loans=anywhere(bc,p[x].loans);
             }
             const Expr *whole=eq(in->str_val,"arg")?given_expr(in):in->part && in->expr_ref->kind==EXPR_STRUCT_LIT?field_value(in->expr_ref,in->part):NULL;
-            int held=text_seen(bc->l,x) || (f->locals[x].parts && copied_text(given_expr(in))) || copied_out(bc,whole,x)?0:placed(bc,p[x].loans,eq(in->str_val,"field")?part:0);
+            int held=text_seen(bc->l,x) || (f->locals[x].parts && copied_text(given_expr(in))) || copied_out(bc,whole,x)?0:eq(in->str_val,"field") && in->expr_ref->kind==EXPR_ARRAY_LIT && full_type(bc->l,x) && full_type(bc->l,x)->kind==TY_TUPLE?of_elements(bc,p[x].loans):placed(bc,p[x].loans,eq(in->str_val,"field")?part:0);
             int lends=receiver && !pointer?behind(bc,held):held;
             if (eq(in->str_val,"arg")) {
                 given=expand(bc->l->a,given,given_count,&given_cap,sizeof(*given));
@@ -3771,7 +3778,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             /* A pattern or a loop may bind references into x itself, or copies of what is in there. */
             int was=p[x].loans; if (in->variant) p[x].loans=of_variant(bc,was,in->variant);
             if (in->within) for (const TypeExpr *t=full_type(bc->l,x);t && t->kind==TY_REF && !t->is_mut && t->inner && t->inner->kind==TY_REF && !t->inner->is_mut;t=t->inner) p[x].loans=read_out(bc,p[x].loans);  /* `match &o` of an o that is a `&` itself: the names are in what that refers to */
-            value.loans=is_ref(bc->l,x)?inexact(bc,in->bin_op==TOK_AMP?read_out(bc,p[x].loans):p[x].loans):in_field(bc,p[x].loans,part,false);
+            value.loans=is_ref(bc->l,x)?inexact(bc,in->bin_op==TOK_AMP?read_out(bc,p[x].loans):p[x].loans):eq(in->str_val,"next") && list_of_tuples(bc,x)?of_elements(bc,p[x].loans):in_field(bc,p[x].loans,part,false);
             if (!in->part && eq(in->str_val,"project") && lent_text(f->locals[x].full)) value.loans=p[x].loans;  /* a name for all of a `&str` is that view again */
             if (f->locals[z].for_good) value.loans=0;
             else if (f->locals[z].window || in->bin_op==TOK_DOTDOT) value.loans=for_reading(bc,inexact(bc,is_ref(bc->l,x) || f->locals[x].window || f->locals[x].claims?p[x].loans:behind(bc,p[x].loans)));  /* it points into what x refers to */
@@ -3792,7 +3799,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             else if (f->locals[x].refs<0) value.loans=0;
             else {
                 value.loans=is_ref(bc->l,x) || (f->locals[x].window && copies_ref(bc->l,e))?read_out(bc,p[x].loans):p[x].loans;
-                if (!dereference(e)) value.loans=in_field(bc,value.loans,in->op==MIR_INDEX?0:part,false);
+                if (!dereference(e)) value.loans=in->op==MIR_INDEX && list_of_tuples(bc,x)?of_elements(bc,value.loans):in_field(bc,value.loans,in->op==MIR_INDEX?0:part,false);
                 if (in->op!=MIR_INDEX && through_guard(bc,x,in->part)) value.loans=read_out(bc,value.loans);
                 if (value.loans && in->op!=MIR_INDEX && in->part && field_static(bc,full_type(bc->l,x),in->part)) value.loans=0;
             }
