@@ -2530,6 +2530,14 @@ static bool visibility(Parser *p) {
     }
     return true;
 }
+/* Whether a type parameter is in there. */
+static bool open_type(Parser *p, const TypeExpr *t) {
+    if (!t) return false;
+    if (t->kind == TY_PARAM || t->kind == TY_IMPL || t->kind == TY_ASSOC || t->kind == TY_INFER || open_type(p, t->inner)) return true;
+    for (TypeParam *of = t->kind == TY_NAMED && t->name ? p->params : NULL; of; of = of->up) if (!strcmp(of->name, t->name)) return true;
+    for (int i = 0; i < t->arg_count; ++i) if (open_type(p, t->args[i])) return true;
+    return false;
+}
 /* Whether all that a value of this type refers to is there as long as the program runs, because a `T: 'static` says so: 1; 0: it says nothing
  * of it; -1: something in there is only lent. */
 static int says_static(Parser *p, const TypeExpr *t) {
@@ -2576,7 +2584,7 @@ static void function(Parser *p, Item *it) {
     expect(p, TOK_RPAREN);
     if (eat(p, TOK_ARROW)) it->ret_type = parse_type(p);
     where_clause(p, it);
-    for (int i = 0; i < it->param_count; ++i) if (it->params[i].type) it->params[i].lasts = says_static(p, it->params[i].type) > 0;
+    for (int i = 0; i < it->param_count; ++i) if (it->params[i].type) { it->params[i].lasts = says_static(p, it->params[i].type) > 0; it->params[i].said = !open_type(p, it->params[i].type); }
     while (kind(p) == TOK_REQUIRES || kind(p) == TOK_ENSURES) {
         bool pre = take(p)->kind == TOK_REQUIRES;
         Expr *clause = braced_expr(p);

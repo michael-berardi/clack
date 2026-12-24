@@ -2630,7 +2630,7 @@ static T *closure(G *g, Expr *e, T *want) {
         else {
             k = NEW(Kept); k->it = NEW(Item); *k = (Kept){.e = e, .it = k->it, .sig = f, .env = g->env, .in = g->fn, .value = !held, .next = g->all_kept}; g->all_kept = k;
             k->pointer = to_c;
-            Item *it = k->it; it->kind = ITEM_STRUCT; it->span = e->span; it->is_pub = true;
+            Item *it = k->it; it->kind = ITEM_STRUCT; it->found_out = it->captures = true; it->span = e->span; it->is_pub = true;
             it->name = unique(g, "type", fmt(g, "closure%d__", ++g->serial)); it->source_name = "a closure"; show_as(g, it->name, it->source_name);
             if (g->fn) { it->module = g->fn->module; it->package = g->fn->package; it->check_only = g->fn->check_only; }
             *slot(g, &g->types, it->name, true) = it; *slot(g, &g->kept, it->name, true) = k;
@@ -3113,7 +3113,7 @@ static Item *type_copy(G *g, T *t) {
     if (n) return n;
     n = NEW(Item); *n = *it; *slot(g, &g->made, key, true) = n;
     n->name = unique(g, "type", flat(g, t)); show_as(g, n->name, shown(g, t));
-    n->generics = NULL; n->generic_count = n->bound_count = 0;
+    n->generics = NULL; n->generic_count = n->bound_count = 0; n->found_out = true;
     n->check_only = only_checked(g, t); n->target_ref = t;
     if (depth(t) > 40) { error(g, it->span, "CL3010", "a type that holds itself with ever larger types in it", shown(g, it->generic_count ? named(g, it->name, 0, NULL, NULL) : t)); return n; }
     Sub *s = type_sub(g, it, t);
@@ -3136,7 +3136,7 @@ static Item *dyn_item(G *g, Dyn *d, int way) {
     static const char *const how[] = {"box_", "ref_", "refmut_", "one_"};
     static const char *const as[] = {"Box<%s>", "&%s", "&mut %s", "%s"};
     Item *it = d->item[way] = NEW(Item);
-    it->kind = ITEM_ENUM; it->is_pub = true; it->span = d->type->span; it->is_copy = way & 1;
+    it->kind = ITEM_ENUM; it->is_pub = it->found_out = true; it->span = d->type->span; it->is_copy = way & 1;
     it->name = unique(g, "type", fmt(g, "%s%s", how[way], flat(g, d->type)));
     it->source_name = fmt(g, as[way], shown(g, d->type)); show_as(g, it->name, it->source_name);
     *slot(g, &g->types, it->name, true) = it;
