@@ -1,0 +1,9 @@
+"0077\nnamed\n" 0
+Err(Some(22))
+true
+"leads\n"
+true
+Err(PermissionDenied)
+NotFound
+last
+new name
