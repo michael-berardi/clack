@@ -434,7 +434,7 @@ static Expr *copy(X *x,Expr *e,const Subst *s) {
         const char *n=name_of(e);
         for (const Subst *k=s;k;k=k->next) if (eq(k->from,n)) {
             const char *self=x->self; bool other=x->other,ready=x->ready; x->self=NULL; x->other=x->ready=false;
-            Expr *r=copy(x,k->to,NULL); x->self=self; x->other=other; x->ready=ready; if (r->kind!=EXPR_CLOSURE) r->span=e->span; r->for_var=e->for_var; return r;
+            Expr *r=copy(x,k->to,NULL); x->self=self; x->other=other; x->ready=ready; if (r->kind!=EXPR_CLOSURE) r->span=e->span; r->for_var=e->for_var; if (!r->known) r->known=e->known; return r;
         }
         note_free(x,n);
     }
