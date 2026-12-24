@@ -15,10 +15,11 @@ for pid in sysinfo::tree(sysinfo::current_pid()) {
 - `pids`, `processes`, `process(pid)`: parent, user, group, start time, resident memory, processor time, name.
 - `tree(root)`, `exe`, `cwd`, `command_line`, `environment`, `current_pid`.
 - `signal(pid, start_time, sig)`: only if it is still the same process.
-- `memory()`, `cpu_ticks()` with `cpu_usage(&before, &after)`, `disk(path)`.
+- `memory()`, `cpu_ticks()` with `cpu_usage(&before, &after)`, `disk(path)`, `disks()` with path, device, kind and sizes of each mounted volume.
 
 ## Does not do
 
 - No processor use per process as a percentage: take `cpu_ns` twice and divide.
-- No list of mounted disks, network or temperatures.
+- No network or temperatures.
+- `available` space is what `df` shows; macOS can free more by deleting purgeable files.
 - macOS hides memory, time and often the command line of other users' processes.

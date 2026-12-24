@@ -18,7 +18,9 @@ extern "C" {
     #[axiom]
     fn clk_si_disk(path: &String, out: &mut Vec<i64>) -> bool;
     #[axiom]
-    fn clk_si_signal(pid: i64, sig: i64) -> bool;
+    fn clk_si_disks(names: &mut Vec<u8>, sizes: &mut Vec<i64>) -> bool;
+    #[axiom]
+    fn clk_si_signal(pid: i64, start: i64, sig: i64) -> bool;
     #[axiom]
     fn clk_si_self() -> i64;
     #[axiom]
@@ -133,19 +135,29 @@ fn entries(pid: i64, environment: bool) -> Option<Vec<String>> {
     } {
         return None;
     }
+    Some(parts(&bytes))
+}
+
+// The texts in `bytes`, each ended by a zero byte; the last one may lack it (on Linux, when a program renamed itself).
+fn parts(bytes: &Vec<u8>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut from: usize = 0;
     let mut i: usize = 0;
     while i < bytes.len() {
         if bytes[i] == 0 {
             out.push(unsafe {
-                clk_si_text(&bytes, from as i64, i as i64)
+                clk_si_text(bytes, from as i64, i as i64)
             });
             from = i + 1;
         }
         i += 1;
     }
-    Some(out)
+    if from < bytes.len() {
+        out.push(unsafe {
+            clk_si_text(bytes, from as i64, bytes.len() as i64)
+        });
+    }
+    out
 }
 
 /// The command line. None when the system does not let this user see it.
@@ -160,15 +172,12 @@ pub fn environment(pid: i64) -> Option<Vec<String>> {
 
 /// Sends a signal only if `pid` is still the process that started at `start_time`.
 pub fn signal(pid: i64, start_time: i64, sig: i64) -> bool {
-    let found = process(pid);
-    match found {
-        Some(p) => p.start_time == start_time && unsafe {
-            clk_si_signal(pid, sig)
-        },
-        None => false,
+    unsafe {
+        clk_si_signal(pid, start_time, sig)
     }
 }
 
+/// `available` is what programs can get without swapping: free, active and inactive pages on macOS, `MemAvailable` on Linux.
 pub struct Memory {
     pub total: i64,
     pub available: i64,
@@ -239,6 +248,36 @@ pub fn disk(path: &str) -> Option<Disk> {
     })
 }
 
+/// A mounted volume. `kind` is the file system, such as apfs.
+pub struct Volume {
+    pub path: String,
+    pub device: String,
+    pub kind: String,
+    pub total: i64,
+    pub available: i64,
+}
+
+/// The mounted volumes, without those that macOS hides from its file manager and those on Linux that have no device.
+pub fn disks() -> Vec<Volume> {
+    let mut names: Vec<u8> = Vec::new();
+    let mut sizes: Vec<i64> = Vec::new();
+    let mut out: Vec<Volume> = Vec::new();
+    if !unsafe {
+        clk_si_disks(&mut names, &mut sizes)
+    } {
+        return out;
+    }
+    let texts = parts(&names);
+    let mut i: usize = 0;
+    while i * 2 + 1 < sizes.len() {
+        out.push(Volume {
+            path: texts[i * 3].clone(), device: texts[i * 3 + 1].clone(), kind: texts[i * 3 + 2].clone(), total: sizes[i * 2], available: sizes[i * 2 + 1]
+        });
+        i += 1;
+    }
+    out
+}
+
 #[test]
 fn this_process() {
     let me = process(current_pid()).unwrap();
@@ -251,6 +290,11 @@ fn this_process() {
     assert!(pids().contains(&me.pid));
     assert!(process(-1).is_none());
     assert!(process(99999999).is_none());
+    // 2^32 more is not the same process.
+    let far = me.pid + 4294967296;
+    assert!(process(far).is_none() && exe(far).is_none() && cwd(far).is_none() && command_line(far).is_none());
+    assert!(!signal(far, me.start_time, 0));
+    assert!(signal(me.pid, me.start_time, 0));
 }
 
 #[test]
@@ -286,4 +330,42 @@ fn memory_processor_and_disk() {
     let d = disk("/").unwrap();
     assert!(d.total >= d.available && d.total > 0);
     assert!(disk("/no/such/path").is_none());
+}
+
+#[test]
+fn volumes() {
+    let all = disks();
+    let root = disk("/").unwrap();
+    let mut found = false;
+    for v in &all {
+        assert!(v.path.starts_with("/") && v.device.len() > 0 && v.kind.len() > 0);
+        assert!(v.total >= v.available);
+        if v.path == "/" {
+            found = true;
+            assert_eq!(v.total, root.total);
+        }
+    }
+    assert!(found);
+}
+
+// The system's own `df` as the judge of the sizes, in blocks of 1024 bytes.
+#[test]
+fn sizes_are_those_of_df() {
+    let r = std::process::run("/bin/df", vec!["-k", "/"]);
+    let line = r.stdout.lines()[1].clone();
+    let mut fields: Vec<String> = Vec::new();
+    for word in line.split(" ") {
+        if word.len() > 0 {
+            fields.push(word.to_string());
+        }
+    }
+    assert_eq!(fields[1], format!("{}", disk("/").unwrap().total / 1024));
+}
+
+#[test]
+fn text_without_a_last_zero_byte() {
+    let bytes: Vec<u8> = vec![97, 0, 0, 98, 99];
+    let p = parts(&bytes);
+    assert_eq!(p.len(), 3);
+    assert_eq!(p[2], "bc");
 }
