@@ -805,6 +805,7 @@ static Expr *unboxed(G *g, Expr *b) {
     f->lhs = b; f->method_name = f->str_val = "v"; zero->num_suffix = "usize"; i->lhs = f; i->rhs = zero;
     return i;
 }
+static Stmt *let_stmt(G *g, const char *n, bool mut, Expr *init);
 static Expr *moved(G *g, Expr *e) { Expr *n = NEW(Expr); *n = *e; memset(e, 0, sizeof(*e)); e->span = n->span; return n; }
 static Expr *operand(Expr *e) { return e->rhs ? e->rhs : e->lhs; }
 static Expr *callee(Expr *e) { return e->callee ? e->callee : e->lhs; }
@@ -957,7 +958,15 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
         if (try_unify(g, in, want->inner)) { struct Site *s = site(g, e); s->from = got; s->to = want; g->went = want; return; }
     }
     if (shares(got) && shares(want) && got->arg_count && want->arg_count && box_of(want->args[0]) && box_of(want->args[0])->kind == TY_DYN && !box_of(got->args[0]) && !is_open(resolve(got->args[0]))) {
-        error(g, e->span, "CL3003", fmt(g, "an `Rc` or `Arc` of `%s` that is there already does not become one of `%s`", shown(g, got->args[0]), shown(g, box_of(want->args[0]))), "Make it as that from the start: `let x: Rc<dyn Trait> = Rc::new(..);`."); return;
+/* `{ let shared__ = e; let inside__: Box<dyn Shape> = arc__inside__(&shared__); arc__as_dyn__(shared__, inside__) }` */
+        if (value_branches(e)) return;
+        bool weak = is(got, "Weak__std"); struct Site *was = e->site; Expr *of = moved(g, e); Env *up = g->env; Span at = of->span; of->site = was;
+        Stmt *let = let_stmt(g, "shared__", false, of); let_name(g, "shared__", got);
+        Expr *in = call_expr(g, name_expr(g, weak ? "weak__inside__" : "arc__inside__", at), unary(g, TOK_AMP, false, name_expr(g, "shared__", at)), at);
+        Stmt *inside = let_stmt(g, "inside__", false, in); inside->let_type = want->args[0]; ADD(g->late, g->late_count, &inside->let_type); coerce(g, in, infer(g, in, NULL), want->args[0]); let_name(g, "inside__", want->args[0]);
+        Expr *now = call_expr(g, name_expr(g, weak ? "weak__as_dyn__" : "arc__as_dyn__", at), name_expr(g, "shared__", at), at); ADD(now->args, now->arg_count, name_expr(g, "inside__", at));
+        infer(g, now, want); g->env = up;
+        e->kind = EXPR_BLOCK; e->tail_expr = now; ADD(e->stmts, e->stmt_count, let); ADD(e->stmts, e->stmt_count, inside); e->known = want; return;
     }
     e->owned_copy = want->kind == TY_NAMED && !want->raw && (got->kind == TY_REF ? !got->is_mut : text(want));
     meet(g, got, want);
@@ -4216,6 +4225,12 @@ static void finish(G *g, Expr *e) {
         else wrap(g, e, it->name, t->kind != TY_REF ? "OfBox" : mut ? "Again" : "OfMut", unary(g, TOK_AMP, mut, of));
         if (e->kind == EXPR_CALL && t->kind == TY_REF && t->is_mut && !box_of(plain(t))) lends_dyn(e);
         e->site = was;
+    }
+    if (e->kind == EXPR_CLOSURE) {
+        T *f = resolve(e->known); Kept *k = kept_of(g, f); if (k) f = resolve(k->sig);
+        T *r = e->closure_ret ? resolve(e->closure_ret) : f && f->kind == TY_FN ? settled(g, f->inner) : NULL;
+        e->gives_alone = r && (number(r) || is(r, "bool") || is(r, "char") || is(r, "String") || (r->kind == TY_TUPLE && !r->arg_count));
+        for (int i = 0; e->gives_alone && f && f->kind == TY_FN && i < f->arg_count; ++i) { T *t = settled(g, f->args[i]); e->takes_own |= t && t->kind == TY_NAMED && !is(t, "String") && !kept_of(g, t) && !is_open(t) && !copies(g, t); }
     }
     if (e->kind == EXPR_CLOSURE && !e->closure_ret) { T *f = resolve(e->known), *r = f && f->kind == TY_FN ? settled(g, f->inner) : NULL; e->gives_refs = r && !open_part(r) && holds_ref(r) && !holds_mut(r) && !holds_fn(r) ? conc(g, r) : NULL; e->result = r && !open_part(r) && !holds_ref(r) && !(r->kind == TY_TUPLE && !r->arg_count) ? conc(g, r) : NULL; }
     if (e->kind == EXPR_METHOD_CALL && e->known) { T *r = settled(g, e->known); if (r && (element(r) || is(r, "Option")) && holds_ref(r) && !holds_mut(r) && !open_part(r)) e->result = conc(g, r); }  /* closures.c makes a variable of it */

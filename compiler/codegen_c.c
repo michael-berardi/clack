@@ -1887,7 +1887,7 @@ static const struct { Text of,take; } library_takes[]={
         "to_lowercase:0 to_uppercase:0 lines:0 nfc:0 find:1 rfind:1 contains:1 starts_with:1 ends_with:1 eq:1 split:1 concat:1 push:1 "
         "push_str:1 write_fmt:1 replace:2 slice:1-2 chars:0 clear:0 to_owned:0"},
     {"Vec","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 pop:0 first:0 last:0 get:1 push:1 join:1 insert:2 set:2 "
-        "capacity:0 sort:0 sort_unstable:0 reverse:0 contains:1 truncate:1 reserve:1 remove:1 swap_remove:1 extend:1 append:1 swap:2 resize:2 concat:0 slice:1-2 alias__:0 forget__:0"},
+        "capacity:0 sort:0 sort_unstable:0 reverse:0 contains:1 truncate:1 reserve:1 remove:1 swap_remove:1 extend:1 append:1 swap:2 resize:2 concat:0 slice:1-2 alias__:0 forget__:0 shell__:1 last__:1"},
     {"Map","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 keys:0 get:1 contains:1 contains_key:1 has:1 remove:1 insert:2 "
         "set:2"},
     {"Option","is_some:0 is_none:0 is_ok:0 is_err:0 unwrap:0 unwrap_err:0 clone:0 to_string:0 expect:1 unwrap_or:1"},
@@ -2803,6 +2803,8 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
     if (eq(n,"reserve")) { line(g,"clack_vec_reserve(&%s, %s);",s,a.code); return unit(); }
     /* Only for the library itself (Arc, MutexGuard): a second name for the same elements, and one name less for them. */
     if (!map && eq(n,"alias__")) return tmp(g,fmt(g,"Vec<%s>",et),s);
+    if (!map && eq(n,"shell__")) { Value of=local(g,"i64",a.code); line(g,"void clack_std_count_shell(int64_t, const char *, ClackVec *); clack_std_count_shell(%s, \"%s\", &%s);",of.code,ct,s); return unit(); }
+    if (!map && eq(n,"last__")) { Value of=local(g,"i64",a.code); line(g,"bool clack_std_count_last(int64_t, ClackVec *);"); return tmp(g,"bool",fmt(g,"clack_std_count_last(%s, &%s)",of.code,s)); }
     if (!map && eq(n,"forget__")) { line(g,"%s = clack_vec_new(sizeof(%s));",s,ct); return unit(); }
     if (eq(n,"truncate") || eq(n,"resize")) {
         Text to=local(g,"usize",a.code).code;

@@ -1804,8 +1804,10 @@ static bool expand_call(const ClosureEnv *v,Expr *e) {
     Expr *c=closure_of(x,f);
     if (c->changes && plain_ident(f) && !f->passed_on) { fail(x,e->span,"CL3008","this closure changes what it names, so it needs `let mut`",c->changes); return true; }
     if (c->closure_param_count!=e->arg_count) { fail(x,e->span,"CL3006","wrong number of arguments",plain_ident(f)?name_of(f):NULL); return true; }
+    bool ends=c->takes_own;  /* what it was given ends with it: an `Rc` is counted, a guard lets go */
+    if (c->gives_alone) for (int i=0;i<e->arg_count;i++) { TypeExpr *t=c->closure_params[i].type; ends|=t && t->kind==TY_NAMED && !eq(t->name,"String") && v->copied(v->sema,t->name)==0; }
     x->first.ahead->tail_expr=apply(x,f->kind==EXPR_CLOSURE?own_captures(x,f):f,args,e->arg_count,false);
-    if (!x->failed) become(e,x->first.ahead);
+    if (!x->failed) { become(e,x->first.ahead); if (ends) e->loose=false; }
     return true;
 }
 static bool fn_type(TypeExpr *t) { while (t && t->kind==TY_REF) t=t->inner; return t && t->kind==TY_FN && t->name; }
