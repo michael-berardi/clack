@@ -1758,6 +1758,10 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
             return method_on(g, e, infer(g, now, NULL), want, done);
         }
     }
+    if ((eq(n, "get") || eq(n, "get_mut")) && e->arg_count == 1 && json_value(g, base)) {  /* `value.get(0)`: in a list, by its place */
+        T *at = resolve(e->args[0]->known ? e->args[0]->known : infer(g, e->args[0], NULL));
+        if (at && ((at->kind == TY_INFER && at->name == INT) || (at->kind == TY_NAMED && integer(at->name)))) e->method_name = e->str_val = (char *)(n = eq(n, "get") ? "item__" : "item_mut__");
+    }
     if (eq(n, "cycle") && !e->arg_count && !(type_item(g, base) && !in_library(g, type_item(g, base)) && find_method(g, base, n, NULL, &f))) {  /* all of it once, and that again and again */
         T *item = item_of(g, callee(e), on); if (!item && find_method(g, base, "next", named(g, "Iterator", 0, NULL, NULL), &f)) item = project(g, base, "Item", named(g, "Iterator", 0, NULL, NULL), e->span);
         if (item) {
@@ -3010,7 +3014,8 @@ static T *infer_any(G *g, Expr *e, T *want) {
     over_list:;
         Env *save = g->env; T *one = open(g, NULL), *r = resolve(a);
         if (e->for_iter->kind == EXPR_RANGE) one = plain(e->for_iter->lhs->known);
-        else if (is(t, "Map") && t->arg_count > 1) { one = type(g, TY_TUPLE, NULL, NULL); ADD(one->args, one->arg_count, t->args[0]); ADD(one->args, one->arg_count, t->args[1]); }
+        else if (is(t, "Map") && t->arg_count > 1) { Env *by = e->for_iter->kind == EXPR_IDENT && e->for_iter->path_len < 2 ? variable(g, name_of(e->for_iter)) : NULL; bool seen = r->kind == TY_REF || (by && by->plain);
+            one = type(g, TY_TUPLE, NULL, NULL); for (int i = 0; i < 2; ++i) { T *of = t->args[i]; bool lent = seen && !is_open(resolve(of)) && resolve(of)->kind != TY_REF && type_item(g, of); ADD(one->args, one->arg_count, lent ? ref(g, of, i && r->kind == TY_REF && r->is_mut) : of); } }
         else if (element(t)) one = r->kind == TY_REF && resolve(element(t))->kind != TY_REF ? ref(g, element(t), r->is_mut) : element(t);
         let_name(g, e->for_var, one);
         if (e->invariant_expr) infer(g, e->invariant_expr, NULL);
@@ -3983,6 +3988,7 @@ static void finish(G *g, Expr *e) {
     if (e->kind == EXPR_FLOAT && !e->num_suffix && is(resolve(e->known), "f32")) e->num_suffix = "f32";
     if (e->kind == EXPR_METHOD_CALL && callee(e) && (!s || s->what == DO_NOTHING)) {
         T *on = plain(callee(e)->known); e->of_lists = on && !is_open(on) && (element(on) || is(on, "Map") || text(on)) && !type_item(g, on);
+        Expr *of = callee(e); e->of_lists |= of->kind == EXPR_METHOD_CALL && of->of_lists && (eq(name_of(of), "entry") || eq(name_of(of), "and_modify"));  /* the entry of such a map */
     }
     if (!s) return;
     struct Site now = *s; *s = (struct Site){0};

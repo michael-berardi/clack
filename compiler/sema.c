@@ -2076,7 +2076,7 @@ static bool writable(Sema *s,Expr *e) {
         if (t && *t=='&') return !strncmp(t,"&mut ",5);
         return eq(t,"_") || writable(s,base);  /* as above */
     }
-    if ((e->kind==EXPR_CALL || e->kind==EXPR_METHOD_CALL) && e->resolved_type && *e->resolved_type!='&') return true;  /* nobody else has it: `cell.borrow_mut().x = 1` */
+    if ((e->kind==EXPR_CALL || e->kind==EXPR_METHOD_CALL || e->kind==EXPR_TRY || e->kind==EXPR_BLOCK || e->kind==EXPR_MATCH || e->kind==EXPR_IF || e->kind==EXPR_UNSAFE) && e->resolved_type && *e->resolved_type!='&') return true;  /* nobody else has it: `cell.borrow_mut().x = 1` */
     if (e->kind!=EXPR_IDENT && e->kind!=EXPR_PATH) return false;
     if (e->path_len<2 && !e->names_item) for (Binding *b=s->env;b;b=b->next) if (eq(b->name,ename(e))) return b->mut;
     Item *c=named_const(s,e,ename(e));
