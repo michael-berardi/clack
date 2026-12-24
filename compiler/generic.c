@@ -2174,7 +2174,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         if (e->targ_count) here(g, &e->targs[0]);
         T *item = assoc(g, base, "Item", NULL, e->span); if (item) collected(g, e, item, want);
     }
-    if (!e->arg_count && (eq(n, "max") || eq(n, "min")) && element(base) && callee(e)->kind == EXPR_METHOD_CALL) return named(g, "Option", 1, ref(g, element(base), false), NULL);  /* the largest that an iterator gives, not `Ord::max` */
+    if (!e->arg_count && (eq(n, "max") || eq(n, "min")) && element(base) && callee(e)->kind == EXPR_METHOD_CALL) return named(g, "Option", 1, ref(g, element(base), resolve(on)->kind == TY_REF && resolve(on)->is_mut && eq(name_of(callee(e)), "iter_mut")), NULL);  /* the largest that an iterator gives, not `Ord::max` */
     if (find_method(g, base, n, NULL, &f)) {
         /* `self` or `&mut self` of a trait that both `T` and `&T` have: it is the one of the reference */
         Found r; T *whole = resolve(on);
@@ -4276,6 +4276,13 @@ static void finish_pattern(G *g, Pattern *p) {
 }
 static T *parted_type(G *g, Expr *e) { T *t = e ? settled(g, e->known) : NULL; return t && !open_part(t) ? conc(g, t) : NULL; }
 static bool starts_empty(Expr *e);
+/* `v.iter_mut().max()`: which of them it is, to be changed where it is. */
+static bool finds_to_change(Expr *e, T *r) {
+    static const char *const ends[] = {"min", "max", "min_by", "max_by", "min_by_key", "max_by_key", "reduce", "last", NULL};
+    T *in = is(r, "Option") && r->arg_count == 1 ? resolve(r->args[0]) : NULL; if (!in || in->kind != TY_REF || !in->is_mut || holds_mut(in->inner)) return false;
+    for (int i = 0; ends[i]; ++i) if (eq(name_of(e), ends[i])) return true;
+    return false;
+}
 static void finish(G *g, Expr *e) {
     if (!e) return;
     if (starts_empty(e)) e->empty_of = parted_type(g, e);
@@ -4318,7 +4325,7 @@ static void finish(G *g, Expr *e) {
         for (int i = 0; e->gives_alone && f && f->kind == TY_FN && i < f->arg_count; ++i) { T *t = settled(g, f->args[i]); e->takes_own |= t && t->kind == TY_NAMED && !is(t, "String") && !kept_of(g, t) && !is_open(t) && !copies(g, t); }
     }
     if (e->kind == EXPR_CLOSURE && !e->closure_ret) { T *f = resolve(e->known), *r = f && f->kind == TY_FN ? settled(g, f->inner) : NULL; e->gives_refs = r && !open_part(r) && holds_ref(r) && !holds_mut(r) && !holds_fn(r) ? conc(g, r) : NULL; e->result = r && !open_part(r) && !holds_ref(r) && !(r->kind == TY_TUPLE && !r->arg_count) ? conc(g, r) : NULL; }
-    if (e->kind == EXPR_METHOD_CALL && e->known) { T *r = settled(g, e->known); if (r && (element(r) || is(r, "Option")) && holds_ref(r) && !holds_mut(r) && !open_part(r)) e->result = conc(g, r); }  /* closures.c makes a variable of it */
+    if (e->kind == EXPR_METHOD_CALL && e->known) { T *r = settled(g, e->known); if (r && (element(r) || is(r, "Option")) && holds_ref(r) && (!holds_mut(r) || finds_to_change(e, r)) && !open_part(r)) e->result = conc(g, r); }  /* closures.c makes a variable of it */
     if (e->kind == EXPR_INT && !e->num_suffix) { T *t = resolve(e->known); if (t && t->kind == TY_NAMED && integer(t->name)) e->resolved_type = t->name; }  /* it is what it is used as */
     if (e->kind == EXPR_FLOAT && !e->num_suffix && is(resolve(e->known), "f32")) e->num_suffix = "f32";
     if (e->kind == EXPR_METHOD_CALL && callee(e) && (!s || s->what == DO_NOTHING)) {
