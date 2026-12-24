@@ -482,7 +482,8 @@ static int uses(X *x,Expr *e,const char *n,bool value) {
     case EXPR_CAST:return uses(x,e->rhs?e->rhs:e->lhs,n,false);
     case EXPR_METHOD_CALL: {
         Expr *on=e->callee?e->callee:e->lhs; int how=0;
-        if (is_var(root_of(on),n)) how=x->v->takes(x->v->sema,e->method_name,on==root_of(on)?x->v->local(x->v->sema,n,NULL):NULL);  /* the program's own method: 1 by value, 2 `&mut self`, 3 `&self` */
+        Item *f=e->means && eq(e->means->name,e->method_name) && e->means->param_count && e->means->params[0].is_self?e->means:NULL;
+        if (is_var(root_of(on),n)) how=f?!f->params[0].self_ref?1:f->params[0].self_mut?2:3:x->v->takes(x->v->sema,e->method_name,on==root_of(on)?x->v->local(x->v->sema,n,NULL):NULL);  /* the program's own method: 1 by value, 2 `&mut self`, 3 `&self` */
         if (is_var(root_of(on),n) && (how==2 || (!how && clack_mutates_receiver(e->method_name)))) u|=WRITTEN;
         u|=uses(x,on,n,how==1 || (!how && one_of(e->method_name,by_value)));
         for (int i=0;i<e->arg_count;i++) u|=uses(x,e->args[i],n,true);

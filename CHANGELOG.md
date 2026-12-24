@@ -23,6 +23,9 @@
 - **Macros:** `concat!`, `env!`, `option_env!`, `stringify!`, `line!`, `column!`, `file!`, `module_path!`, `include_bytes!`, `compile_error!`, `dbg!`, `format_args!`, `write!`, `writeln!`, `debug_assert_eq!` and `debug_assert_ne!`.
 - `#[ignore]`, `#[should_panic]` and `#[should_panic(expected = "..")]` in `clack test`; `#[path = ".."] mod`, and modules in `name/mod.rs`; `*const T`, `*mut T` and `extern "C" fn` are read in types.
 - **Rust's standard library under its own names:** paths, files, `io`, `Command`, time, `HashMap` and the other collections, `Arc`, `Mutex`, `RefCell`, `mpsc`, atomics, sockets, `Cow`, and the methods of text, characters, lists, options, results and numbers. [The guide](docs/guide.md#rusts-standard-library) lists them, and what differs from Rust. A program that uses none of it is no larger.
+- **Closures, generics and JSON work with that library:** iterator chains over every collection, `chars`, `lines`, `Path::components` and `read_dir`; `.map(String::from)`, `.and_then(Path::parent)`, `or_insert_with(|| ..)`; `Rc<dyn Trait>` and `Arc<dyn Fn(..)>`; and the collections, paths, times and shared values in typed JSON.
+- `BinaryHeap`, `Command::envs`, the set operators `|`, `&`, `-` and `^`, and `&mut R` where a `Read` or `Write` is asked for.
+- `let all = v.iter().map(..).collect();` finds its type in what is done with `all` later.
 - `<`, `<=`, `>` and `>=` on options, results, tuples and lists. `find`, `split`, `contains`, `starts_with` and `ends_with` take a list of characters.
 
 ### Changed
@@ -35,6 +38,7 @@
 - `to_uppercase` and `to_lowercase` change every letter that has another case. They changed only a to z. `to_upper` and `to_lower` still do.
 
 ### Fixed
+- A closure or a function that gave `v.iter()` of something behind a `&` could read memory that was no longer there.
 - `s.find("x")?` went on with `-1` where there was nothing to find. It now returns `None`.
 - `let x = loop { break 4; };` did not work: the value of `break` was lost.
 - A guard that said no still used up the matched value.

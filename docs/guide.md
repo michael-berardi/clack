@@ -212,7 +212,7 @@ A closure that is only called is written out as a plain loop or `match` where it
 - **Option and Result:** `map`, `and_then`, `map_err`, `unwrap_or_else`, `ok_or_else`, `or_else`, `filter`, `is_some_and`, `is_none_or`, `is_ok_and`, `is_err_and`, `map_or`, `map_or_else`, `inspect`, `get_or_insert_with`; `then` of a `bool`.
 - **Iterators:** `map`, `filter`, `filter_map`, `flat_map`, `flatten`, `enumerate`, `rev`, `take`, `skip`, `take_while`, `skip_while`, `map_while`, `step_by`, `zip`, `chain`, `scan`, `inspect`, `cloned`, `copied`; ended by `collect`, `sum`, `product`, `count`, `fold`, `reduce`, `try_fold`, `for_each`, `try_for_each`, `any`, `all`, `find`, `find_map`, `position`, `rposition`, `min`, `max` (also `_by` and `_by_key`), `last`, `nth`, `partition`, `unzip` or a `for` loop. `std::iter` has `once`, `empty`, `repeat`, `repeat_n`, `repeat_with` and `from_fn`.
 - **Step by step:** `let mut it = v.iter();` with `next`, `peek`, `next_if`, `next_back` and `by_ref`.
-- **`collect`** makes a `Vec`, a `String`, a `Map`, or a `Result` or `Option` of one.
+- **`collect`** makes a `Vec`, a `String`, a `Map`, any collection of Rust's library (`HashMap`, `BTreeSet`, `VecDeque`, ..), a `PathBuf`, a type with a `FromIterator` of its own, or a `Result` or `Option` of one. What is done with the value later can say which: `let all = v.iter().map(..).collect(); Pool { all }`.
 - **Lists, maps and text:** `sort_by`, `sort_by_key`, `retain`, `dedup_by_key`, `binary_search_by`, `partition_point`; `entry(..).or_insert_with(..)` and `and_modify`; `split`, `find`, `trim_matches`, `starts_with` and the like with a closure or `[',', ';']`.
 
 ### Closures that are kept
@@ -316,18 +316,19 @@ serde_json::to_string_pretty(&account)?;
 - **Files and paths:** `Path`, `PathBuf`, `OsString`, `fs` with `File`, `OpenOptions`, `Metadata`, permissions, symlinks and `read_dir`.
 - **Input and output:** `io::{Read, Write, BufRead, Seek, BufReader, BufWriter, Cursor}`, `io::Error` and `ErrorKind`, `fmt::Write`.
 - **Processes and time:** `process::Command` with `Stdio`, `Child`, `Output` and process groups; `env`; `Duration`, `Instant`, `SystemTime`.
-- **Collections:** `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet` and `VecDeque`, with `entry`.
+- **Collections:** `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque` and `BinaryHeap`, with `entry`, and `&a | &b` and the like for sets.
 - **Sharing:** `Arc`, `Rc`, `Weak`, `Cell`, `RefCell`, `Mutex`, `RwLock`, `Condvar`, `Barrier`, `OnceLock`, `LazyLock`, atomics, `mpsc`.
 - **Sockets:** `TcpStream`, `TcpListener`, `UnixStream`, `UnixListener`.
 - **Values:** the methods of `String`, `char`, `Vec`, `Option`, `Result`, whole numbers and floats; `mem::{take, replace, swap}`, `cmp::{min, max, Reverse}`, `f64::consts`, `TryFrom`, `Cow`.
+
+[Closures and iterator chains](#closures) work on all of it (`map.values().map(..)`, `fs::read_dir(p)?.filter_map(..)`, `m.entry(k).or_insert_with(Vec::new)`, `.and_then(Path::parent)`), and [typed JSON](#json-with-types) reads and writes the collections, `Path`, `Duration`, `Rc`, `RefCell`, `Mutex` and `Box`. A lock taken inside a statement is given back when the statement ends, as in Rust.
 
 A program that uses none of it is no larger and builds as fast. What differs from Rust:
 
 - `v.get(i)` and `v.first()` lend the element, as in Rust, once the program names something of `std::` in this list. Without that they give a copy, and a function cannot return a reference to it.
 - A part of a text (`&s[1..]`, `s.trim()`, `strip_prefix`) is a copy, and so is what `Cow::Borrowed` holds. `Cow<str>` is a `String`, so it cannot be taken apart with `match`.
 - A part of a list (`v.chunks(2)`, `v.split_at(1)`, `v.get(1..)`) is a list of its own. A function of yours cannot return `&v[1..]`.
-- Where Rust asks for a closure (`retain`, `or_insert_with`, `get_or_init`), pass the name of a function.
-- `split`, `chars`, `lines` and the like give a list. Its iterator methods (`next`, `rev`, `map`, `collect`) are not there.
+- `Rc<dyn Trait>` and `Arc<dyn Fn(..)>` are made as that: `let x: Rc<dyn Trait> = Rc::new(..);`. An `Rc<T>` that is there already cannot become one.
 - `s.find(x)` is an `Option` where you use it as one. Compared with a number it is a position, `-1` for nothing.
 - `HashMap` gives its entries in the order they were added, until one is removed.
 

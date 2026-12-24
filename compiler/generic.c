@@ -246,7 +246,9 @@ static T *element(T *t) {
 static bool shares(T *t);
 /* `Arc<dyn Shape>` is an `Arc<Box<dyn Shape>>` here: see inst. */
 static T *shared_as(G *g, T *t) {
-    if (!shares(t) || !t->arg_count || !resolve(t->args[0]) || resolve(t->args[0])->kind != TY_DYN) return t;
+    if (!shares(t) || !t->arg_count || !resolve(t->args[0])) return t;
+    if (resolve(t->args[0])->kind == TY_SLICE) return named(g, t->name, 1, named(g, "Vec", 1, resolve(t->args[0])->inner, NULL), NULL);
+    if (resolve(t->args[0])->kind != TY_DYN) return t;
     return named(g, t->name, 1, named(g, "Box", 1, t->args[0], NULL), NULL);
 }
 static bool unify(G *g, T *a, T *b) {
@@ -324,7 +326,7 @@ static T *inst(G *g, T *t, const Sub *s) {
     int n = t->arg_count > want ? t->arg_count : want;
     r->args = arena_alloc(g->a, sizeof(T *) * (size_t)(n + 1)); r->arg_count = n;
     for (int i = 0; i < t->arg_count; ++i) r->args[i] = inst(g, t->args[i], s);
-    if (n == 1 && shares(t) && resolve(r->args[0]) && resolve(r->args[0])->kind == TY_DYN) r->args[0] = named(g, "Box", 1, r->args[0], NULL);  /* what is shared is behind a pointer of its own */
+    if (n == 1 && shares(t)) r->args[0] = shared_as(g, r)->args[0];  /* what is shared is behind a pointer of its own */
     for (int i = t->arg_count; i < n; ++i) {
         Sub sofar = {it->generics, r->args, i, r, NULL, NULL};
         r->args[i] = it->generic_defaults && it->generic_defaults[i] && t->arg_count ? inst(g, it->generic_defaults[i], &sofar) : open(g, NULL);
@@ -825,6 +827,9 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
     if (want->kind == TY_REF && got->kind == TY_REF && pointer_to(g, got->inner) && !is_open(resolve(want->inner)) && !pointer_to(g, want->inner)) {
         T *in = pointer_to(g, got->inner);
         if (try_unify(g, in, want->inner)) { struct Site *s = site(g, e); s->from = got; s->to = want; return; }
+    }
+    if (shares(got) && shares(want) && got->arg_count && want->arg_count && box_of(want->args[0]) && box_of(want->args[0])->kind == TY_DYN && !box_of(got->args[0]) && !is_open(resolve(got->args[0]))) {
+        error(g, e->span, "CL3003", fmt(g, "an `Rc` or `Arc` of `%s` that is there already does not become one of `%s`", shown(g, got->args[0]), shown(g, box_of(want->args[0]))), "Make it as that from the start: `let x: Rc<dyn Trait> = Rc::new(..);`."); return;
     }
     meet(g, got, want);
 }

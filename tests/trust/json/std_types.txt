@@ -1,0 +1,56 @@
+-- 0
+{"name":"a","tags":["x","y"],"env":{"K":"v"},"dir":"/a/b","wait":{"secs":1,"nanos":500000000}}
+-- 1
+{
+  "name": "a",
+  "tags": [
+    "x",
+    "y"
+  ],
+  "env": {
+    "K": "v"
+  },
+  "dir": "/a/b",
+  "wait": {
+    "secs": 1,
+    "nanos": 500000000
+  }
+}
+-- 2
+true Some("b")
+-- 3
+C { name: "z", tags: {}, env: {}, dir: "x/y", wait: None }
+-- 4
+missing field `dir` at line 1 column 12
+-- 6
+[1, 2] ["p", "q/r"] None 2
+-- 7
+{"up":2,"down":1}
+{Up: 2, Down: 1}
+-- 8
+{"1":"a","2":"b"}
+Some("b")
+-- 9
+["a=1", "b=[true]"]
+-- 10
+6 Some("X")
+-- 11
+["a", "b"]
+Some({"a": 2, "b": 1})
+-- 12
+"/a/b"
+{"d":{"nanos":0,"secs":2},"m":{"k":1},"p":"a"}
+-- 13
+1.000000005s
+missing field `nanos` at line 1 column 10
+-- 14
+true true
+-- 15
+1 Some("x")
+-- 16
+[Up, Down]
+-- 17
+(1, "a", Some(Up))
+-- 18
+true 2
+"v"
