@@ -1,0 +1,15 @@
+Some(34)
+{"text":"héy","n":3,"all":[1,-2]}
+{
+  "text": "héy",
+  "n": 3,
+  "all": [
+    1,
+    -2
+  ]
+}
+no room true false
+true
+Ok(Block { text: "a", n: None, all: [] })
+Err("invalid: EOF while parsing a value at line 1 column 40")
+2

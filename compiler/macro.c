@@ -382,11 +382,12 @@ const char *clack_macro_expand(Arena *arena, const ClackMacro *macro, const Toke
 }
 
 /* ---- Macros of other files ---- */
+typedef struct Uses { int file; TokenList list; struct Uses *next; } Uses;
 typedef struct Export { int package; ClackMacro *macro; struct Export *next; } Export;
-static struct { Arena *arena; SourceSet *ss; const PackageSet *packages; const char *entry; Export *all; bool *seen; } exports;
+static struct { Arena *arena; SourceSet *ss; const PackageSet *packages; const char *entry; Export *all; bool *seen; Uses *uses; } exports;
 void clack_exports_of(Arena *arena, SourceSet *ss, const PackageSet *packages, const char *entry) {
     size_t n = sizeof(bool) * (size_t)(packages && packages->n ? packages->n : 1);
-    exports.arena = arena; exports.ss = ss; exports.packages = packages; exports.entry = entry; exports.all = NULL;
+    exports.arena = arena; exports.ss = ss; exports.packages = packages; exports.entry = entry; exports.all = NULL; exports.uses = NULL;
     exports.seen = memset(arena_alloc(arena, n), 0, n);
 }
 static int file_of(const char *path, bool bundled) {
@@ -450,6 +451,76 @@ const ClackMacro *clack_exported(Arena *arena, const char *alias, const char *na
         return m;
     }
     return NULL;
+}
+
+/* The `use` lines of a file that was read before, for what `use super::*` finds there. */
+static const TokenList *uses_in(int file) {
+    for (const Uses *u = exports.uses; u; u = u->next) if (u->file == file) return &u->list;
+    TokenList list = {0}; DiagList unsaid = {0}; const SourceFile *sf = &exports.ss->files[file];
+    Uses *u = arena_alloc(exports.arena, sizeof(*u)); *u = (Uses){.file = file, .next = exports.uses}; exports.uses = u;
+    if (clack_lex(exports.arena, sf, sf->is_rust_dialect, &list, &unsaid) && list.count) {
+        u->list.items = arena_alloc(exports.arena, sizeof(Token) * (size_t)list.count);
+        for (int i = 0; i < list.count; ++i) for (bool in = list.items[i].kind == TOK_USE; in && i < list.count; ++i) { u->list.items[u->list.count++] = list.items[i]; if (list.items[i].kind == TOK_SEMI) break; }
+    }
+    diag_free(&unsaid); clack_token_list_free(&list);
+    return &u->list;
+}
+/* The file of the module `name` in the folder `dir`, of those that were read. */
+static int module_file(const char *dir, const char *name) {
+    static const char *const suffix[] = {".clack", ".cl", ".rt", ".rs", "/mod.clack", "/mod.cl", "/mod.rs"};
+    char base[4096], path[4096]; clack_path_join_buf(dir, name, base, sizeof(base));
+    for (int k = 0; k < 7; ++k) if (snprintf(path, sizeof(path), "%s%s", base, suffix[k]) < (int)sizeof(path)) for (int i = 0; i < exports.ss->count; ++i) if (!strcmp(exports.ss->files[i].path, path)) return i;
+    return -1;
+}
+static const char *file_part(const char *path) { const char *at = path; for (const char *c = path; *c; ++c) if (*c == '/' || *c == '\\') at = c + 1; return at; }
+static int entry_file(void) {
+    int from = clack_cfg.package; const char *entry = from ? exports.packages->v[from].entry : exports.entry;
+    for (int i = 0; i < exports.ss->count; ++i) if (!strcmp(exports.ss->files[i].path, entry)) return i;
+    return -1;
+}
+/* The file of the module that `file` stands in: `a/b.clack` is one of `a.clack`, and the rest are of the entry. */
+static int file_above(int file) {
+    char dir[4096], up[4096]; const char *path = exports.ss->files[file].path, *name;
+    clack_dirname(path, dir, sizeof(dir));
+    if (!strncmp(file_part(path), "mod.", 4)) { snprintf(up, sizeof(up), "%s", dir); clack_dirname(up, dir, sizeof(dir)); }
+    name = file_part(dir); clack_dirname(dir, up, sizeof(up));
+    int of = module_file(up, name); return of >= 0 && of != file ? of : entry_file();
+}
+static const ClackMacro *used_in(Arena *arena, const TokenList *file, int file_id, const char *n, int depth) {
+    const Token *t = file->items; bool usual = exports.ss && file_id >= 0 && file_id < exports.ss->count && !(clack_cfg.package && (!exports.packages || clack_cfg.package >= exports.packages->n));
+    for (int i = 0; i + 3 < file->count; ++i) {
+        if (t[i].kind != TOK_USE) continue;
+        int from = i + 1 + (t[i + 1].kind == TOK_COLONCOLON), end = from;
+        while (end < file->count && t[end].kind != TOK_SEMI && t[end].kind != TOK_EOF) ++end;
+        i = end;
+        if (t[from + 1].kind != TOK_COLONCOLON) continue;
+        const char *of = arena_strndup(arena, t[from].text, t[from].len), *is = NULL;
+        for (int k = from + 2; k < end && !is; ++k) {
+            if (t[k].kind == TOK_STAR) is = n;
+            if (!is_text(&t[k], n) || t[k + 1].kind == TOK_AS || t[k + 1].kind == TOK_COLONCOLON) continue;
+            is = t[k - 1].kind == TOK_AS && k > from + 3 ? arena_strndup(arena, t[k - 2].text, t[k - 2].len) : n;
+        }
+        if (!is) continue;
+        const ClackMacro *m = clack_exported(arena, of, is);
+        if (m) return m;
+        /* A module of this program: what that one uses. */
+        if (!usual || depth > 8) continue;
+        int at = !strcmp(of, "super") ? file_above(file_id) : !strcmp(of, "crate") ? entry_file() : !strcmp(of, "self") ? file_id : -1, k = from + 2;
+        for (; at >= 0 && k + 1 < end && t[k + 1].kind == TOK_COLONCOLON; k += 2) {
+            if (is_text(&t[k], "super")) { at = file_above(at); continue; }
+            const char *name = arena_strndup(arena, t[k].text, t[k].len), *path = exports.ss->files[at].path; char dir[4096], in[4096];
+            clack_dirname(path, dir, sizeof(dir)); snprintf(in, sizeof(in), "%s", file_part(path)); char *dot = strrchr(in, '.'); if (dot) *dot = 0;
+            if (at != entry_file() && strcmp(in, "mod")) { char below[4096]; clack_path_join_buf(dir, in, below, sizeof(below)); snprintf(dir, sizeof(dir), "%s", below); }
+            at = module_file(dir, name);
+        }
+        if (at >= 0 && at != file_id && (m = used_in(arena, uses_in(at), at, is, depth + 1))) return m;
+    }
+    return NULL;
+}
+/* `use a::{name, b as c};` in this file: the macro of another package or module that `name` is here, or in a module that `use super::*` and its like name. */
+const ClackMacro *clack_macro_used(Arena *arena, const TokenList *file, int file_id, const char *name) {
+    const ClackMacro *m = used_in(arena, file, file_id, name, 0);
+    return m ? m : clack_exported(arena, "crate", name);
 }
 
 /* ---- Macros that give a constant ---- */

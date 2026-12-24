@@ -501,9 +501,9 @@ static void to_make(Sema *s,Expr *e,TypeExpr *want,bool wrapped) {
     if (!wrapped && within(want) && e->kind!=EXPR_IF && e->kind!=EXPR_MATCH && e->kind!=EXPR_BLOCK) to_make(s,e,within(want),true);
 }
 /* How long the array is that e gives, where generic.c found that out; -1 where it did not. */
-static int64_t known_length(const Expr *e) {
+static int64_t known_length(const Expr *e,bool behind) {
     const TypeExpr *t=e?e->known:NULL;
-    while (t && t->kind==TY_INFER) t=t->inner;
+    while (t && (t->kind==TY_INFER || (behind && t->kind==TY_REF))) t=t->inner;
     if (!t || t->kind!=TY_ARRAY) return -1;
     if (!t->arg_count) return t->array_len;
     t=t->args[0]; while (t && t->kind==TY_INFER) t=t->inner;
@@ -580,7 +580,8 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
         }
     }
     bool want_fixed_arr = want && *deref(want)=='[' && strrchr(deref(want),';')!=NULL;
-    if (want_fixed_arr && unknown(got) && *want=='[' && known_length(e)==atoll(strrchr(want,';')+1)) return;
+    if (want_fixed_arr && unknown(got) && *want=='[' && known_length(e,false)==atoll(strrchr(want,';')+1)) return;
+    if (want_fixed_arr && *want=='&' && got && *got=='&' && unknown(deref(got)) && (strncmp(want,"&mut ",5) || !strncmp(got,"&mut ",5)) && known_length(e,true)==atoll(strrchr(want,';')+1)) return;
     if (want_fixed_arr && *got!='[' && s->fn && s->fn->source_name && eq(s->fn->source_name,"array_of__")) return;  /* the library, where the length was compared */
     if (want_fixed_arr && unknown(got)) {
         error(s,"CL3003",e->span,"cannot coerce unknown-length value into fixed-size array",want);
@@ -653,6 +654,14 @@ static bool shared_way(const char *t) {
 static bool two_texts(char *a,char *b) { return a && b && ((!strcmp(a,"&String") && !strcmp(b,"&str")) || (!strcmp(a,"&str") && !strcmp(b,"&String"))); }  /* a `&String` and a `&str` */
 /* A name that a pattern gives through a `&` is seen here as what it refers to: next to a real `&` to the same it is one as well. */
 static bool also_ref(const Expr *e,char *t,char *other) { return t && other && *t!='&' && *other=='&' && strncmp(other,"&mut ",5) && eq(deref(other),t) && refers(e); }
+/* `&[T; 2]` next to a `&[T; 3]` or a `&[T]`: `&[T]`. Anything else stays a. */
+static char *as_slices(Sema *s,char *a,char *b) {
+    if (eq(b,"&[();0]") && a && !strncmp(a,"&[",2)) { char *t=a; a=b; b=t; }  /* `&[]` */
+    if (eq(a,"&[();0]") && b && !strncmp(b,"&[",2)) { char *y=strrchr(b,';'); if (!y) return b; size_t n=(size_t)(y-b); b=arena_strndup(s->a,b,n+1); b[n]=']'; return b; }
+    char *x=a && !strncmp(a,"&[",2)?strrchr(a,';'):NULL,*y=b && !strncmp(b,"&[",2)?strrchr(b,';'):NULL;
+    if (!x || (y && !strcmp(x,y)) || !b || strncmp(a,b,(size_t)(x-a)) || (!y && strcmp(b+(x-a),"]"))) return a;
+    size_t n=(size_t)(x-a); a=arena_strndup(s->a,a,n+1); a[n]=']'; return a;
+}
 static char *joined(Sema *s,char *a,char *b) {
     if (eq(b,"!")) return a;
     if (two_texts(a,b)) return "&str";
@@ -728,24 +737,35 @@ static char *element_of(Sema *s,char *t) {
     for (;t[n] && (depth || (t[n]!=';' && t[n]!=']'));n++) depth+=t[n]=='['?1:t[n]==']'?-1:0;
     return arena_strndup(s->a,t+1,n-1);
 }
-/* A constant in a pattern stands for its value, as in Rust. One that is worked out stays refused (CL5001): it would bind a new name. */
-static void constant_pattern(Sema *s,Pattern *p) {
-    bool path=p->kind==PAT_ENUM && !p->sub_count && !p->field_names && !p->has_rest;
-    if (!path && !(p->kind==PAT_IDENT && !p->is_mut && !p->by_ref)) return;
-    char *name=p->name,*segs[2]={p->name,p->variant};
-    Expr *e=NULL,at={.kind=EXPR_PATH,.span=p->span,.path_segs=segs,.path_len=2};
-    bool two=path && p->variant && p->variant!=p->name;
-    if (two) name=p->variant;
-    for (int depth=0;name && depth<8;depth++) {
-        Found f=resolve(s,s->p->all_consts,s->p->const_count,two && !depth?&at:NULL,name);
-        if (f.fits!=1 || f.item->kind!=ITEM_CONST || !(e=f.item->init_expr)) return;
-        name=e->kind==EXPR_IDENT?e->str_val:NULL;
+/* The pattern that e, the value of the constant c or a part of it, is. What has no such form is compared with `==`. */
+static Item *named_const(Sema *,Expr *,const char *);
+static char *visit(Sema *,Expr *);
+static bool number_of(const Expr *e,int64_t *n) {
+    bool minus=e && e->kind==EXPR_UNARY && e->op==TOK_MINUS; if (minus) e=operand((Expr *)e);
+    if (!e || (e->kind!=EXPR_INT && (minus || e->kind!=EXPR_CHAR))) return false;
+    *n=minus?-e->int_val:e->int_val; return true;
+}
+static bool as_pattern(Sema *s,Pattern *p,Expr *e,Item *c,int depth) {
+    if (!e || depth>8) return false;
+    int64_t n;
+    if (e->kind==EXPR_IDENT || e->kind==EXPR_PATH) {
+        Item *of=named_const(s,e,ename(e));
+        if (of && of->kind==ITEM_CONST && of->init_expr) return as_pattern(s,p,of->init_expr,c?of:NULL,depth+1);
+        if (e->path_len>1) { Item *en=FIND(enum,e->path_segs[e->path_len-2]); if (en && lookup_variant(en,ename(e)) && !lookup_variant(en,ename(e))->tuple_count) { p->kind=PAT_ENUM; p->name=en->name; p->variant=ename(e); return true; } }
     }
-    if (!e) return;
-    bool minus=e->kind==EXPR_UNARY && e->op==TOK_MINUS && operand(e) && operand(e)->kind==EXPR_INT;
-    if (minus || e->kind==EXPR_INT || e->kind==EXPR_CHAR) p->kind=PAT_INT,p->int_val=minus?-operand(e)->int_val:e->int_val;
-    else if (e->kind==EXPR_BOOL) p->kind=PAT_BOOL,p->bool_val=e->bool_val;
-    else if (e->kind==EXPR_STR) p->kind=PAT_STR,p->str_val=e->str_val;
+    if (e->kind==EXPR_UNARY && e->op==TOK_AMP) { Expr *of=operand(e); if (of && (of->kind==EXPR_ARRAY_LIT || of->kind==EXPR_METHOD_CALL)) return as_pattern(s,p,of,c,depth+1); }
+    if (number_of(e,&n)) { p->kind=PAT_INT; p->int_val=n; return true; }
+    if (e->kind==EXPR_BOOL) { p->kind=PAT_BOOL; p->bool_val=e->bool_val; return true; }
+    Expr *text=e->kind==EXPR_METHOD_CALL && e->num_suffix && eq(e->num_suffix,"b")?e->callee:e;
+    if (text->kind==EXPR_STR) { p->kind=PAT_STR; p->str_val=text->str_val; p->str_len=text->str_len; return true; }
+    if (e->kind==EXPR_ARRAY_LIT || (e->kind==EXPR_TUPLE && e->arg_count)) {
+        Pattern **parts=arena_alloc(s->a,sizeof(*parts)*(size_t)(e->arg_count+1)); bool all=true;
+        for (int i=0;i<e->arg_count && all;i++) { parts[i]=arena_alloc(s->a,sizeof(Pattern)); *parts[i]=(Pattern){.span=p->span}; all=as_pattern(s,parts[i],e->args[i],NULL,depth+1); }
+        if (all) { p->kind=e->kind==EXPR_TUPLE?PAT_TUPLE:PAT_SLICE; p->subpats=parts; p->sub_count=e->arg_count; return true; }
+    }
+    if (!c) return false;
+    Expr *v=arena_alloc(s->a,sizeof(*v)); memset(v,0,sizeof(*v)); v->kind=EXPR_IDENT; v->str_val=c->name; v->names_item=true; v->span=p->span;
+    p->kind=PAT_VALUE; p->value=v; return true;
 }
 /* The least or the greatest number of a type, as a pattern has it: the bits of an u64 where the type has no sign. */
 static bool whole_limits(const char *t,int64_t *min,int64_t *max) {
@@ -756,21 +776,38 @@ static bool whole_limits(const char *t,int64_t *min,int64_t *max) {
     else { *max=(int64_t)(UINT64_MAX>>(65-bits)); *min=-*max-1; }
     return true;
 }
-/* The constant that is an end of a range: `LIMIT`, `i32::MIN`. */
-static void range_side(Sema *s,Pattern *p,char **name,int64_t *to) {
-    if (!*name) return;
-    char *path=*name,*sep=strrchr(path,':'); int64_t min,max;
-    if (sep && (eq(sep+1,"MIN") || eq(sep+1,"MAX")) && whole_limits(arena_strndup(s->a,path,(size_t)(sep-1-path)),&min,&max)) { *to=eq(sep+1,"MIN")?min:max; *name=NULL; return; }
-    Pattern one={.kind=sep?PAT_ENUM:PAT_IDENT,.span=p->span,.name=sep?arena_strndup(s->a,path,(size_t)(sep-1-path)):path,.variant=sep?sep+1:NULL};
-    constant_pattern(s,&one);
-    if (one.kind!=PAT_INT) { error(s,"CL3003",p->span,"the end of a range in a pattern is a whole number, a character or a constant that is one",path); return; }
-    *to=one.int_val; *name=NULL;
+/* `LOW..=HIGH`: what the constants are, where they are written out; else code generation works them out. */
+static void range_ends(Sema *s,Pattern *p) {
+    Expr **ends[]={&p->value,&p->value_end}; int64_t *to[]={&p->int_val,&p->range_end};
+    for (int i=0;i<2;i++) {
+        Expr *e=*ends[i]; Item *c=NULL;
+        for (int deep=0;e && deep<8 && (e->kind==EXPR_IDENT || e->kind==EXPR_PATH);deep++) { c=named_const(s,e,ename(e)); if (!c || c->kind!=ITEM_CONST) break; e=c->init_expr; }
+        int64_t min,max;
+        if (e && !c && e->path_len==2 && (eq(ename(e),"MIN") || eq(ename(e),"MAX")) && whole_limits(e->path_segs[0],&min,&max)) { *to[i]=eq(ename(e),"MIN")?min:max; *ends[i]=NULL; continue; }
+        if (e && number_of(e,to[i])) *ends[i]=NULL; else if (*ends[i]) visit(s,*ends[i]);
+    }
+}
+/* A constant in a pattern stands for its value, as in Rust. */
+static void constant_pattern(Sema *s,Pattern *p) {
+    bool path=p->kind==PAT_ENUM && !p->sub_count && !p->field_names && !p->has_rest;
+    if (p->kind==PAT_RANGE) { range_ends(s,p); return; }
+    if (p->kind==PAT_VALUE && p->value && (p->value->kind==EXPR_IDENT || p->value->kind==EXPR_PATH)) {
+        Item *c=named_const(s,p->value,ename(p->value)); if (c && c->kind==ITEM_CONST && c->init_expr) as_pattern(s,p,c->init_expr,c,0);
+        return;
+    }
+    if (!path && !(p->kind==PAT_IDENT && !p->is_mut && !p->by_ref)) return;
+    char *name=p->name,*segs[2]={p->name,p->variant};
+    Expr at={.kind=EXPR_PATH,.span=p->span,.path_segs=segs,.path_len=2};
+    bool two=path && p->variant && p->variant!=p->name;
+    if (two) name=p->variant;
+    if (!name) return;
+    Found f=resolve(s,s->p->all_consts,s->p->const_count,two?&at:NULL,name);
+    if (f.fits==1 && f.item->kind==ITEM_CONST && f.item->init_expr) as_pattern(s,p,f.item->init_expr,f.item,0);
 }
 static bool in_program(Sema *,const char *);
 static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
     if (!p || !enter(s,p->span)) return;
     if (matching) constant_pattern(s,p);
-    if (p->kind==PAT_RANGE) { range_side(s,p,&p->low_name,&p->int_val); range_side(s,p,&p->high_name,&p->range_end); }
     bool lent=t && !strncmp(t,"&mut ",5) && !shared_way(t);  /* seen through a `&mut`, each part is one as well */
     bool before=s->through_ref,mut_before=s->through_mut;
     if (t && *t=='&') { if (strncmp(t,"&mut ",5)) s->through_ref=true; else s->through_mut=true; }
@@ -885,7 +922,16 @@ static bool variant_somewhere(Sema *s,const char *name) {
     for (int i=0;i<s->p->enum_count;i++) { EnumVariant *v=lookup_variant(s->p->all_enums[i],name); if (v && !v->tuple_count && !v->struct_field_count) return true; }
     return eq(name,"None");
 }
-typedef enum { C_NONE, C_BOOL, C_OPTION, C_RESULT, C_ENUM, C_ONE, C_SLICE, C_WHOLE, C_OPEN } Shape;
+typedef enum { C_NONE, C_BOOL, C_OPTION, C_RESULT, C_ENUM, C_ONE, C_SLICE, C_WHOLE, C_OPEN, C_SAID } Shape;
+/* The errors of tokio's channels are texts here, and are matched by the names that they have there: how many a type has. */
+static int said_by(Pattern *p,const char **names) {
+    const char *of=p->kind==PAT_ENUM && p->variant && p->name?p->name:NULL,*type=of?last(of):NULL; int n=0;
+    if (!type || (!eq(type,"RecvError") && !eq(type,"TryRecvError"))) return 0;
+    if (eq(type,"TryRecvError")) names[n++]="Empty";
+    names[n++]=strstr(of,"mpsc") || eq(last(p->variant),"Disconnected")?"Disconnected":"Closed";
+    if (eq(type,"RecvError") || strstr(of,"broadcast") || eq(last(p->variant),"Lagged")) names[n++]="Lagged";
+    return n;
+}
 /* How many rows the matrix of one constructor has, and whether all values of it are covered. `parts` new columns come first. */
 static bool covered(Cover *c,Matrix *m,char **types,int width);
 static bool under(Cover *c,Matrix *m,char **types,int width,int parts,char **part_types,const char *ctor,int field_count,char **fields,int slice) {
@@ -922,9 +968,10 @@ static bool under(Cover *c,Matrix *m,char **types,int width,int parts,char **par
 /* Whole numbers and characters: between two places where a pattern begins or ends, all of them are matched by the same rows. */
 static int by_size(const void *a,const void *b) { uint64_t x=*(const uint64_t *)a,y=*(const uint64_t *)b; return x<y?-1:x>y; }
 static bool in_reach_of(const Pattern *p,uint64_t flip,uint64_t least,uint64_t most,uint64_t *lo,uint64_t *hi) {
-    *lo=p->kind==PAT_RANGE && p->no_low?least:(uint64_t)p->int_val^flip;
-    *hi=p->kind==PAT_INT?*lo:p->no_high?most:(uint64_t)p->range_end^flip;
-    if (p->kind==PAT_RANGE && !p->no_high && !p->range_inclusive) { if (*hi==least) return false; --*hi; }
+    if (p->value || p->value_end) return false;  /* not known here */
+    *lo=p->kind==PAT_RANGE && p->from_open?least:(uint64_t)p->int_val^flip;
+    *hi=p->kind==PAT_INT?*lo:p->to_open?most:(uint64_t)p->range_end^flip;
+    if (p->kind==PAT_RANGE && !p->to_open && !p->range_inclusive) { if (*hi==least) return false; --*hi; }
     return *lo<=*hi;
 }
 static bool whole_covered(Cover *c,Matrix *m,char **types,int width,const char *t) {
@@ -962,7 +1009,7 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
     }
     char *t=types[0]; TypeExpr *whole=full_column(c,t); while (t && *t=='&') t=deref(t);
     Item *en=FIND(enum,t),*st=NULL;
-    Shape shape=C_NONE; int tuple=-1,longest=0;
+    Shape shape=C_NONE; int tuple=-1,longest=0,said=0; const char *says[3];
     if (eq(t,"bool")) shape=C_BOOL;
     else if (eq(t,"Option")) shape=C_OPTION;
     else if (eq(t,"Result")) shape=C_RESULT;
@@ -975,7 +1022,7 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
         else if (p->kind==PAT_TUPLE) { shape=C_ONE; if (p->sub_count>tuple) tuple=p->sub_count; }
         else if (p->kind==PAT_STRUCT) { shape=C_ONE; st=FIND(struct,eq(variant(p),"Self") && s->self?s->self:variant(p)); }
         else if (p->kind==PAT_SLICE) { shape=C_SLICE; if (p->sub_count>longest) longest=p->sub_count; }
-        else if (p->kind==PAT_INT || p->kind==PAT_STR || p->kind==PAT_RANGE) { int64_t a,b; if (shape==C_NONE) shape=p->kind!=PAT_STR && whole_limits(t,&a,&b)?C_WHOLE:C_OPEN; }
+        else if (p->kind==PAT_INT || p->kind==PAT_STR || p->kind==PAT_RANGE || p->kind==PAT_VALUE) { int64_t a,b; if (shape==C_NONE) shape=p->kind!=PAT_STR && whole_limits(t,&a,&b)?C_WHOLE:C_OPEN; }
         else if ((p->kind==PAT_ENUM || p->kind==PAT_IDENT) && shape==C_NONE) {
             const char *n=last(variant(p));
             Item *owner=NULL; int owners=0;
@@ -986,6 +1033,7 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
             if (owners==1) en=owner,shape=C_ENUM;
             else if (p->kind==PAT_ENUM && !owners && (eq(n,"Some") || eq(n,"None"))) shape=C_OPTION;
             else if (p->kind==PAT_ENUM && !owners && (eq(n,"Ok") || eq(n,"Err"))) shape=C_RESULT;
+            else if (p->kind==PAT_ENUM && !owners && (said=said_by(p,says))) shape=C_SAID;
             else if (p->kind==PAT_ENUM) shape=C_OPEN;
         }
     }
@@ -1004,10 +1052,10 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
     }
     m=&flat;
     bool all=false;
-    if (shape==C_BOOL || shape==C_OPTION || shape==C_RESULT || shape==C_ENUM) {
-        int count=shape==C_ENUM?en->variant_count:2; all=true;
+    if (shape==C_BOOL || shape==C_OPTION || shape==C_RESULT || shape==C_ENUM || shape==C_SAID) {
+        int count=shape==C_ENUM?en->variant_count:shape==C_SAID?said:2; all=true;
         for (int i=0;i<count;i++) {
-            const char *v=shape==C_ENUM?en->variants[i].name:shape==C_BOOL?(i?"true":"false"):shape==C_OPTION?(i?"Some":"None"):(i?"Ok":"Err");
+            const char *v=shape==C_ENUM?en->variants[i].name:shape==C_SAID?says[i]:shape==C_BOOL?(i?"true":"false"):shape==C_OPTION?(i?"Some":"None"):(i?"Ok":"Err");
             bool there=false;
             for (int k=0;k<m->count;k++) {
                 Pattern *p=m->rows[k][0];
@@ -1018,9 +1066,9 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
         }
         if (all) {
             for (int i=0;i<count;i++) {
-                const char *v=shape==C_ENUM?en->variants[i].name:shape==C_BOOL?(i?"true":"false"):shape==C_OPTION?(i?"Some":"None"):(i?"Ok":"Err");
+                const char *v=shape==C_ENUM?en->variants[i].name:shape==C_SAID?says[i]:shape==C_BOOL?(i?"true":"false"):shape==C_OPTION?(i?"Some":"None"):(i?"Ok":"Err");
                 EnumVariant *ev=shape==C_ENUM?&en->variants[i]:NULL;
-                int parts=ev?ev->tuple_count+ev->struct_field_count:shape==C_BOOL || (shape==C_OPTION && !i)?0:1;
+                int parts=ev?ev->tuple_count+ev->struct_field_count:shape==C_BOOL || (shape==C_OPTION && !i) || (shape==C_SAID && !eq(v,"Lagged"))?0:1;
                 char **part_types=arena_alloc(s->a,sizeof(*part_types)*(size_t)(parts+1)),**fields=NULL;
                 if (ev && ev->struct_field_count) fields=arena_alloc(s->a,sizeof(*fields)*(size_t)parts);
                 for (int k=0;k<parts;k++) {
@@ -1643,7 +1691,7 @@ static char *call(Sema *s,Expr *e) {
     bool io=io_path(target)||io_path(e);  /* as written: naming the function rewrites the path */
     bool vague=false;
     bool before=s->contract && !method && e->arg_count==1 && target && target->path_len<2 && eq(name,"old");  /* the contract's word, whatever the program calls its own */
-    Item *f=method?e->of_lists?NULL:named_method(s,name,recv,&vague):macro || before?NULL:named_fn(s,target?target:e,name,true),*ext=NULL;
+    Item *f=method?e->of_lists?NULL:e->means && eq(e->means->name,name)?e->means:named_method(s,name,recv,&vague):macro || before?NULL:named_fn(s,target?target:e,name,true),*ext=NULL;
     if (f && !method && f->is_method && f->param_count && f->params[0].is_self && e->arg_count==f->param_count && target->path_len>1) {  /* `Type::method(x, ..)` is `x.method(..)` */
         char *owner=target->path_segs[target->path_len-2];
         e->kind=EXPR_METHOD_CALL; e->method_name=e->str_val=f->name; e->callee=e->args[0]; e->lhs=NULL; e->args++; e->arg_count--;
@@ -1654,7 +1702,7 @@ static char *call(Sema *s,Expr *e) {
     }
     if (target && std_path(target)) io|=io_path(target);
     char *whole=recv; while (whole && *whole=='&') whole=deref(whole);
-    bool perhaps=f && method && unknown(whole) && !type_named(s,whole) && clack_is_library_method(name);  /* or the library's method of that name */
+    bool perhaps=f && method && !e->means && unknown(whole) && !type_named(s,whole) && clack_is_library_method(name);  /* or the library's method of that name */
     vague|=perhaps;
     /* A Json is a handle that all its holders change: `&Json` suffices, and no reference points into one. Where the type is not known
      * here and it may be one, the borrow checker decides. */
@@ -1714,7 +1762,7 @@ static char *call(Sema *s,Expr *e) {
         if (f && f->is_extern_c && !f->body && !method && i<f->param_count) raw_argument(s,&e->args[i],f->params[i].type);
         if (f && !vague && i+off<f->param_count) wanted(e->args[i],f->params[i+off].type);
         char *t=visit(s,e->args[i]);
-        if (f && !vague && i+off<f->param_count && !f->generic_count && !(f->span.file_id==s->library_file && *deref(t)=='[' && eq(deref(type(s,f->params[i+off].type)),"Vec"))) { to_make(s,e->args[i],f->params[i+off].type,false); char *to=type(s,f->params[i+off].type); if (!(f->for_types && eq(to,"&String") && eq(t,"&str"))) check_type(s,e->args[i],to,t); }
+        if (f && !vague && i+off<f->param_count && !f->generic_count && !(f->span.file_id==s->library_file && *deref(t)=='[' && eq(deref(type(s,f->params[i+off].type)),"Vec"))) { to_make(s,e->args[i],f->params[i+off].type,false); char *to=type(s,f->params[i+off].type); if (!((f->for_types || (f->is_extern_c && !f->body)) && eq(to,"&String") && eq(t,"&str"))) check_type(s,e->args[i],to,t); }
     }
     if (vague) {
         for (int i=0;i<s->p->fn_count;i++) {
@@ -1745,7 +1793,7 @@ static char *call(Sema *s,Expr *e) {
     }
     if (method && unknown(whole) && !e->arg_count && eq(name,"iter_mut")) return "&mut _";  /* the borrow checker makes it `&mut target` */
     if (method && unknown(whole) && !e->arg_count && eq(name,"into_iter") && recv && *recv=='&') return recv;
-    if (eq(name,"format")||eq(name,"to_string")) return "String";
+    if (eq(name,"format") || (eq(name,"to_string") && (method || !target || target->path_len<2 || !eq(target->path_segs[0],"serde_json")))) return "String";
     if (eq(name,"vec")) return "Vec";
     if (eq(name,"panic") || eq(name,"todo") || eq(name,"unreachable") || eq(name,"unimplemented")) return "!";
     if (!method && target && (eq(target->str_val,"process::exit") || eq(target->str_val,"std::process::exit"))) return "!";
@@ -1961,7 +2009,10 @@ static char *infer(Sema *s,Expr *e) {
         if (operand(e)->kind==EXPR_UNARY && operand(e)->op==TOK_AMP && e->cast_type && !e->cast_type->raw && integer(type(s,e->cast_type)))
             error(s,"CL3003",e->span,"a reference is not a number",NULL);
         return type(s,e->cast_type);
-    case EXPR_CALL: case EXPR_METHOD_CALL: case EXPR_MACRO_CALL: return call(s,e);
+    case EXPR_METHOD_CALL:
+        if (e->num_suffix && eq(e->num_suffix,"b")) { call(s,e); char *t=arena_alloc(s->a,32); snprintf(t,32,"[u8;%zu]",e->callee->str_len); return t; }  /* `*b"abc"` */
+        return call(s,e);
+    case EXPR_CALL: case EXPR_MACRO_CALL: return call(s,e);
     case EXPR_FIELD: {
         a=visit(s,e->lhs?e->lhs:e->callee);
         if (s->contract==1 && eq(name,"new")) error(s,"CL5002",e->span,".new is not available inside requires","Use the entry value, not a post-state value.");
@@ -2024,7 +2075,10 @@ static char *infer(Sema *s,Expr *e) {
         for (int i=0;i<e->arg_count;i++) {
             b=visit(s,e->args[i]);
             if (!i) a=b;
-            else if (e->kind==EXPR_ARRAY_LIT) check_type(s,e->args[i],a,b);
+            else if (e->kind==EXPR_ARRAY_LIT) {
+                a=as_slices(s,a,b);
+                check_type(s,e->args[i],a,b);
+            }
         }
         if (e->kind==EXPR_TUPLE) return e->arg_count?"tuple":"()";
         char end[40];
@@ -2041,7 +2095,7 @@ static char *infer(Sema *s,Expr *e) {
         if (integer(b) && gives_literal(e->then_branch) && !gives_literal(e->else_branch)) { check_type(s,e->then_branch,b,a); return b; }
         if (b && *b=='&' && !eq(a,b) && integer(deref(b)) && lent_literal(s,e->then_branch,b)) a=e->then_branch->resolved_type;
         if (also_ref(e->then_branch,a,b)) a=b;
-        if (!two_texts(a,b)) check_type(s,e->else_branch,a,b);
+        a=as_slices(s,a,b); if (!two_texts(a,b)) check_type(s,e->else_branch,a,b);
         return joined(s,a,b);
     case EXPR_MATCH: {
         bool has_guard=false, has_unguarded_catchall=false, open=true;
@@ -2063,7 +2117,7 @@ static char *infer(Sema *s,Expr *e) {
             if (*body=='&' && *b=='&' && !eq(b,body) && integer(deref(body))) { bool all=true; for (int k=0;k<i;k++) all&=lent_literal(s,e->arms[k].body,body); if (all) b=body; }
             bool lent=*body=='&' && *b!='&' && *b!='!'; for (int k=0;k<i && lent;k++) lent=eq(e->arms[k].body->resolved_type,"!") || also_ref(e->arms[k].body,b,body);
             if (lent) b=body;
-            if (!two_texts(b,body)) check_type(s,arm->body,b,body);
+            b=as_slices(s,b,body); if (!two_texts(b,body)) check_type(s,arm->body,b,body);
             b=joined(s,b,body);
             s->env=save;
         }
@@ -2427,6 +2481,7 @@ static void types_of_packages(Sema *s) {
     int own_types=p->struct_count+p->enum_count;
 #define OWN_TYPE(i) ((i)<p->struct_count?p->all_structs[i]:p->all_enums[(i)-p->struct_count])
     for (int i=0;i<own_types && !some;i++) for (int j=0;j<i && !some;j++) some=twins(OWN_TYPE(i),OWN_TYPE(j));
+    for (Item *a=s->aliases;a && !some;a=a->next_alias) for (int i=0;i<own_types && !some;i++) some=OWN_TYPE(i)->span.file_id!=s->library_file && eq(a->source_name,OWN_TYPE(i)->source_name);
 #undef OWN_TYPE
     for (int i=0;i<p->trait_count && !some;i++) for (int j=0;j<i && !some;j++) some=twins(p->all_traits[i],p->all_traits[j]);
     if (!some) return;
@@ -2454,7 +2509,7 @@ static void types_of_packages(Sema *s) {
     }
     for (Item *a=s->aliases;a;a=a->next_alias) {
         bool twice=hides_library(a);
-        for (Item *b=s->aliases;b;b=b->next_alias) twice|=a!=b && eq(a->source_name,b->source_name);
+        for (int j=0;j<s->type_count;j++) twice|=a!=s->types[j] && eq(a->source_name,s->types[j]->source_name);
         if (twice) { size_t size=strlen(a->source_name)+24; a->name=arena_alloc(s->a,size); snprintf(a->name,size,"%s__type%d",a->source_name,++nth); }
     }
     for (int i=0;i<p->module_count;i++) {
@@ -2511,13 +2566,14 @@ static bool library_type(const char *n) {
     return !strncmp(n,"Clack",5);
 }
 /* `type R<T> = Result<T, String>;`: what stands on the right, with the types that are given. */
-static TypeExpr *filled(Sema *s,ModuleAst *m,TypeExpr *t,Item *a,TypeExpr **args) {
+static TypeExpr *filled(Sema *s,ModuleAst *m,TypeExpr *t,Item *a,TypeExpr **args,bool trait) {
     if (!t) return NULL;
     if (t->kind==TY_PARAM) for (int i=0;i<a->generic_count;i++) if (eq(a->generics[i],t->name)) return args[i];
-    TypeExpr *n=arena_alloc(s->a,sizeof(*n)); *n=*t; n->inner=filled(s,m,t->inner,a,args); n->of_trait=filled(s,m,t->of_trait,a,args);
+    TypeExpr *n=arena_alloc(s->a,sizeof(*n)); *n=*t; n->inner=filled(s,m,t->inner,a,args,false); n->of_trait=filled(s,m,t->of_trait,a,args,true);
     if (t->arg_count) n->args=arena_alloc(s->a,sizeof(*n->args)*(size_t)t->arg_count);
-    for (int i=0;i<t->arg_count;i++) n->args[i]=filled(s,m,t->args[i],a,args);
-    if (n->kind==TY_NAMED) ADD(m->types,m->type_count,n);
+    for (int i=0;i<t->arg_count;i++) n->args[i]=filled(s,m,t->args[i],a,args,t->kind==TY_DYN || t->kind==TY_IMPL);
+    if (n->kind==TY_NAMED && trait) ADD(m->trait_refs,m->trait_ref_count,n);
+    else if (n->kind==TY_NAMED) ADD(m->types,m->type_count,n);
     return n;
 }
 /* `thread::JoinHandle` and `std::task::JoinHandle`: one type. */
@@ -2596,9 +2652,9 @@ static void one_name_each(Sema *s) {
             Span at=t->span;
             if (a->generic_count) {
                 TypeExpr **args=arena_alloc(s->a,sizeof(*args)*(size_t)a->generic_count); bool all=t->arg_count<=a->generic_count;
-                for (int k=0;k<a->generic_count;k++) { args[k]=k<t->arg_count?t->args[k]:a->generic_defaults[k]?filled(s,s->p->modules[i],a->generic_defaults[k],a,args):NULL; all&=args[k]!=NULL; }
+                for (int k=0;k<a->generic_count;k++) { args[k]=k<t->arg_count?t->args[k]:a->generic_defaults[k]?filled(s,s->p->modules[i],a->generic_defaults[k],a,args,false):NULL; all&=args[k]!=NULL; }
                 if (!all) { error(s,"CL3003",at,"this name for a type takes another number of types",n); break; }
-                *t=*filled(s,s->p->modules[i],a->value_type,a,args);
+                *t=*filled(s,s->p->modules[i],a->value_type,a,args,false);
             } else *t=*a->value_type;
             t->span=at;
         }
@@ -2780,10 +2836,10 @@ static void traits_of_language(Sema *s,bool methods) {
     uint32_t std=(uint32_t)text.len;
     for (int i=0;s->std_used && std_text[i];i++) sb_push_str(&text,std_text[i]);
     int id=sourceset_add_memory(s->ss,"clack/traits.cl",text.data,text.len);
-    s->traits_file=id;
+    s->traits_file=s->p->traits_file=id;
     sb_free(&text);
     TokenList ts={0}; ModuleAst *m=NULL;
-    s->library_file=id;
+    s->library_file=s->p->library_file=id;
     if (clack_lex(s->a,&s->ss->files[id],false,&ts,s->d)) { if (s->std_used) std_tokens(s,&ts,std); m=clack_parse(s->a,&ts,id,NULL,s->d); }
     clack_token_list_free(&ts);
     if (!m) return;
@@ -2807,7 +2863,7 @@ static void traits_of_language(Sema *s,bool methods) {
 }
 bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
                       const char *base_dir, const PackageSet *packages, SemaProgram *out_prog, DiagList *diags) {
-    *out_prog=(SemaProgram){0};
+    *out_prog=(SemaProgram){.library_file=-2,.traits_file=-2};
     if (!root_mod) return false;
     Sema s={.a=arena,.ss=ss,.d=diags,.p=out_prog,.current=-1,.base_dir=base_dir?base_dir:".",.library_file=-2,
         .packages=packages && packages->n?packages:NULL};

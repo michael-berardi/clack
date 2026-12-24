@@ -449,12 +449,14 @@ static size_t space_at(ClackString s, size_t at, bool back) {
     if (!n || (back && at + n != s.len)) return 0;
     return c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 ? n : 0;
 }
-ClackString clack_str_trim(ClackString s) {
+ClackString clack_str_trimmed(ClackString s) {
     size_t i = 0, j = s.len, n;
     while ((n = space_at(s, i, false))) i += n;
     while (j > i && (n = space_at(s, j, true))) j -= n;
-    return clack_str_slice(s, i, j);
+    return clack_str_part(s, i, j);
 }
+ClackString clack_str_zero(ClackString s) { return !s.len ? clack_str_new() : s.data[s.len] ? clack_str_clone(s) : CLACK_STR(s.data, s.len); }
+ClackString clack_str_trim(ClackString s) { return clack_str_clone(clack_str_trimmed(s)); }
 ClackString clack_str_with_capacity(size_t n) { ClackString s = clack_str_new(); if (n) str_room(&s, n); return s; }
 ClackString clack_str_trim_start(ClackString s) {
     size_t i = 0, n;
@@ -1331,6 +1333,38 @@ ClackVec clack_str_lines_packed(ClackString s) {
         const char *nl = memchr(s.data + start, '\n', s.len - start);
         size_t i = nl ? (size_t)(nl - s.data) : s.len;
         packed_part(&v, text, start, nl && i > start && s.data[i - 1] == '\r' ? i - 1 : i);
+        start = i + 1;
+    }
+    return v;
+}
+/* The same, where what the parts are cut from outlives them: no bytes are copied. */
+static void part_of(ClackVec *v, ClackString s, size_t from, size_t to) {
+    if (v->len >= v->cap) clack_vec_grow(v, sizeof(ClackString));
+    ((ClackString *)(void *)v->data)[v->len++] = clack_str_part(s, from, to);
+}
+ClackVec clack_str_split_parts(ClackString s, ClackString delim) {
+    ClackVec v = clack_vec_new(sizeof(ClackString));
+    size_t i = 0;
+    if (!delim.len) {
+        while (i < s.len) {
+            uint32_t cp;
+            size_t n = utf8_read(s.data + i, s.len - i, &cp);
+            if (!n) n = 1;
+            part_of(&v, s, i, i + n);
+            i += n;
+        }
+        return v;
+    }
+    for (size_t j; (j = find_from(s, delim, i)) != SIZE_MAX; i = j + delim.len) part_of(&v, s, i, j);
+    part_of(&v, s, i, s.len);
+    return v;
+}
+ClackVec clack_str_lines_parts(ClackString s) {
+    ClackVec v = clack_vec_new(sizeof(ClackString));
+    for (size_t start = 0; start < s.len;) {
+        const char *nl = memchr(s.data + start, '\n', s.len - start);
+        size_t i = nl ? (size_t)(nl - s.data) : s.len;
+        part_of(&v, s, start, nl && i > start && s.data[i - 1] == '\r' ? i - 1 : i);
         start = i + 1;
     }
     return v;

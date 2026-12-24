@@ -15,7 +15,7 @@ typedef const char *Text;
  * for as long as this name is known: it is read in place, and copied only for a new owner. */
 /* `seen`: it belongs to somebody else and is looked at where it is. 2: a name that points into what is behind a `&`; what is made
  * of it is a copy, never another name for the same. */
-typedef struct { Text type, code; bool movable, given, fixed; unsigned char seen; bool param; } Value;
+typedef struct { Text type, code; bool movable, given, fixed; unsigned char seen; bool param, views; } Value;  /* `views`: every text in it is a part of another (views.h) */
 typedef struct Drop {
     Value value;
     struct Drop *next;
@@ -60,6 +60,7 @@ typedef struct {
     Drop *drops, *loop_mark, *return_mark;
     Drop *stop_mark; Text stop_label;  /* the operation of task::timeout around this, if any */
     struct Queued *queued;             /* task bodies to be written */
+    struct Kept { const Item *of; Text type,name,make; struct Kept *next; } *all_kept; int kept; bool constant;  /* lasting.h; `constant`: the value of a constant is at hand */
     bool in_static;     /* the first value of a `static` is at hand */
     bool probing; Text probed;         /* only finding out what a task body returns */
     StrBuf *out;
@@ -86,6 +87,7 @@ typedef struct {
     bool whole; /* the postconditions still read the parameters: nothing is moved out of a variable */
     bool dead;  /* after a `return` or `break`: nothing from here to the end of this C block is reached */
     bool own_glue;  /* some type has a `drop` or a `clone` of its own */
+    bool parts;     /* what is made right now holds nothing but parts of other texts (views.h): a copy of one is that part again */
     bool lent_tmp;  /* something may point to a temporary of this statement */
     bool unwinds;
     bool calls;     /* the function calls another one of the program */
@@ -690,6 +692,7 @@ static bool part_has(CG *g,Text t,bool clone,int deep) {
 }
 /* There is one of it, whoever has it: it is moved, and never copied for a new owner. */
 static bool one_only(CG *g,Text t) { return part_has(g,t,false,0); }
+static bool with_room(Text t) { return strstr(t,"Vec<") || strstr(t,"Map<"); }  /* there is a list in it, which has a buffer of its own */
 /* An end of a channel or the like is in there: others notice when it goes. */
 static bool part_ends(CG *g,Text t,int deep) {
     if (!t || deep>12 || *t=='&') return false;
@@ -705,6 +708,7 @@ static bool part_ends(CG *g,Text t,int deep) {
 static bool end_seen(CG *g,Text t) { return one_only(g,t) || part_ends(g,t,0); }
 static Text duplicate_as(CG *g,Text t,Text code,int how) {
     if (!managed(g,t)) return code;
+    if (g->parts) return with_room(t)?fmt(g,"clack_vec_clone_raw(%s)",code):code;
     if (how==LOOK && !one_only(g,t) && !part_has(g,t,true,0)) how=CLONE;
     Text fn=string(t)?"clack_str_clone":eq(t,"Json")?"clack_json_clone":generic(t,"JoinHandle")?"clack_task_clone":clack_is_sync_type(t)?"clack_sync_clone":glue(g,t,how);
     return fmt(g,"%s(%s)",fn,code);
@@ -737,9 +741,16 @@ static void glue_member(CG *g,int does,Text t,Text member) {
     else if (does==OWN) own(g,val(t,fmt(g,"src->%s",member)),"mine");
     else drop(g,val(t,fmt(g,"src->%s",member)));
 }
+/* Every text that comes to this field is a part of another (views.h): it is copied as it is, and there is nothing to free. */
+static void glue_place(CG *g,int does,const TypeExpr *t,Text member) {
+    Text n=type(g,(TypeExpr *)t);
+    if (!clack_only_views(t->texts)) { glue_member(g,does,n,member); return; }
+    if (!with_room(n) || does==OWN) return;  /* a list of parts has a buffer of its own */
+    if (does==CLONE || does==LOOK) line(g,"out.%s = clack_vec_clone_raw(src.%s);",member,member); else glue_member(g,does,n,member);
+}
 static void glue_fields(CG *g,int does,StructField *fields,int count,Text prefix) {
     for (int i=0;i<count;i++) if (!fields[i].is_ghost)
-        glue_member(g,does,type(g,fields[i].type),fmt(g,"%s%s",prefix,ident(g,fields[i].name)));
+        glue_place(g,does,fields[i].type,fmt(g,"%s%s",prefix,ident(g,fields[i].name)));
 }
 static Text glue(CG *g,Text t,int does) {
     bool clone=does==CLONE || does==LOOK;
@@ -752,7 +763,7 @@ static Text glue(CG *g,Text t,int does) {
     Text sig=fmt(g,"static %s %s(%s %ssrc%s)",clone?ct:"void",name,ct,clone?"":"*",does==OWN?", bool mine":"");
     sb_printf(&g->protos,"%s;\n",sig);
     StrBuf body={0},*prev=g->out;
-    int indent=g->indent;
+    int indent=g->indent; bool parts=g->parts; g->parts=false;
     g->out=&body; g->indent=0;
     line(g,"%s {",sig); g->indent++;
     Item *it=user_type(g,t);
@@ -802,7 +813,7 @@ static Text glue(CG *g,Text t,int does) {
             Text prefix=fmt(g,"u.%s.",ident(g,v->name));
             line(g,"case %d:",i); g->indent++;
             for (int j=0;j<v->tuple_count;j++)
-                glue_member(g,does,type(g,v->tuple_types[j]),fmt(g,"%sf%d",prefix,j));
+                glue_place(g,does,v->tuple_types[j],fmt(g,"%sf%d",prefix,j));
             glue_fields(g,does,v->struct_fields,v->struct_field_count,prefix);
             line(g,"break;"); g->indent--;
         }
@@ -811,7 +822,7 @@ static Text glue(CG *g,Text t,int does) {
     if (clone) line(g,"return out;");
     g->indent--; line(g,"}\n");
     sb_push_str(&g->helpers,body.data); sb_free(&body);
-    g->out=prev; g->indent=indent;
+    g->out=prev; g->indent=indent; g->parts=parts;
     return name;
 }
 
@@ -864,6 +875,7 @@ static Value fixed(CG *g,Text s,size_t n) {
 static Value copy_as(CG *g,Value x,int how) {
     if (empty(x.type)) return unit();
     if (x.fixed) return x;
+    if (x.views) { Value v=tmp(g,x.type,with_room(x.type)?fmt(g,"clack_vec_clone_raw(%s)",x.code):x.code); v.given=x.given; v.views=true; return v; }
     Value v=tmp(g,x.type,duplicate_as(g,x.type,x.code,how)); v.given=x.given;
     return v;
 }
@@ -887,9 +899,9 @@ static Value transfer(CG *g,Value x) {
     return v;
 }
 static Value deref(CG *g,Value x) {
-    bool given=x.given,param=x.param; unsigned char seen=x.seen;
+    bool given=x.given,param=x.param,views=x.views; unsigned char seen=x.seen;
     while (x.type && *x.type=='&') x=val(x.type+1,fmt(g,"(*(%s))",x.code));
-    x.given=given; x.seen=seen; x.param=param;
+    x.given=given; x.seen=seen; x.param=param; x.views=views;
     return x;
 }
 /* A part of something that stays as it is stays as it is, too. */
@@ -1138,7 +1150,8 @@ static Value part(CG *g,Expr *e,Text t) {
     Text said=e->resolved_type;
     bool amp=e->kind==EXPR_UNARY && e->op==TOK_AMP,ref=amp || (said && *said=='&');
     bool shared=amp?!e->is_mut_ref:said && *said=='&' && strncmp(said,"&mut ",5);
-    if (e->kind==EXPR_IDENT) { Text held=lookup(g->vars,path(g,e)).type; ref=held && *held=='&'; }
+    Value held={0}; if (e->kind==EXPR_IDENT && !e->names_item) held=lookup(g->vars,path(g,e));
+    if (held.code) ref=held.type && *held.type=='&';
     else if (e->full) { ref=e->full->kind==TY_REF; shared=ref && !e->full->is_mut; }  /* the type checker may not have known */
     if (!ref || (shared && (eq(said,"&String") || eq(said,"&str")))) return plain_part(g,e,t);
     Value x=eval(g,e,"&_");
@@ -1869,8 +1882,9 @@ static bool reads_param(Item *fn,const MirFunc *f,int i) {
 static bool holds_ends(CG *g,Text t);
 static bool only_reads(CG *g,Item *fn,int i) {
     if (!g->mir || !fn->body || fn->swaps || (fn->is_no_mangle && !fn->is_extern_c) || fn->generic_count || fn->ensures_count || i>=fn->param_count || i>31) return false;
-    if (g->own_glue && fn->params[i].type && fn->params[i].type->kind!=TY_REF && one_only(g,type(g,fn->params[i].type))) return false;  /* its `drop` runs in there */
-    if (fn->params[i].type && fn->params[i].type->kind!=TY_REF && holds_ends(g,type(g,fn->params[i].type))) return false;  /* others see when the end of a channel goes */
+    TypeExpr *is=fn->params[i].type?fn->params[i].type:fn->params[i].is_self && !fn->params[i].self_ref?fn->target_ref:NULL;
+    if (g->own_glue && is && is->kind!=TY_REF && one_only(g,type(g,is))) return false;  /* its `drop` runs in there */
+    if (is && is->kind!=TY_REF && holds_ends(g,type(g,is))) return false;  /* others see when the end of a channel goes */
     struct MirOf *m=mir_entry(g,fn); uint32_t bit=(uint32_t)1<<i;
     if (!(m->asked&bit)) { m->asked|=bit; if (reads_param(fn,m->f,i)) m->reads|=bit; }
     return m->reads&bit;
@@ -2023,6 +2037,7 @@ static Value given_up(CG *g,Value x);
 static void discard(CG *g,Value a);
 static Value own_call(CG *g,Expr *e,Text n,Text want);
 #include "channels_c.h"
+#include "lasting.h"
 /* `drop(x)`: what x holds is released here, not at the end of its scope. */
 static Value drop_now(CG *g,Expr *e) {
     Value x=expr(g,e->args[0],NULL);
@@ -2045,9 +2060,7 @@ static Value named(CG *g,Expr *e,Text want) {
         if (x.code) return x;
         Item *c=e->names_item || n==full?find(g->p->all_consts,g->p->const_count,n):NULL;
         if (c && c->init_expr) {  /* a constant is worked out where it was written: no variable here can stand in for its names */
-            Binding *here=g->vars; bool within=g->in_static; g->vars=NULL; g->in_static=c->kind==ITEM_STATIC;
-            x=expr(g,c->init_expr,c->value_type?type(g,c->value_type):want); g->vars=here; g->in_static=within;
-            return x;
+            return constant_value(g,c,want);
         }
         if (integer(owner) && eq(n,"BITS")) return val("u32",fmt(g,"%d",strtol(owner+1,NULL,10)?(int)strtol(owner+1,NULL,10):64));
         if (floating(owner)) {
@@ -2589,6 +2602,7 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
     if (eq(n,"as_str")) return x;
     if (eq(n,"as_bytes") || eq(n,"bytes")) {
         /* The bytes of the string itself: whoever keeps them or changes them gets a copy. */
+        if (x.fixed && e->callee && literal_bytes(e)) { Value v=val("Vec<u8>",fmt(g,"(*&%s)",lasting(g,e,"Vec<u8>",NULL))); v.seen=1; return v; }
         Value v=local(g,"Vec<u8>",fmt(g,"{(uint8_t *)%s.data, %s.len, %s.len, 1}",s,s,s)); v.seen=x.seen;
         if (strstr(s,"cl_t")) g->lent_tmp=true;
         return v;
@@ -2637,11 +2651,14 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
         args=join_arg(g,args,a.code);
         if (i<2) part_codes[i]=a.code;
     }
+    bool view=e->text==TEXT_VIEW;
+    if (view && eq(n,"trim")) return tmp(g,"String",fmt(g,"clack_str_trimmed(%s)",args));
     if (eq(n,"slice")) {
         Text from=local(g,"usize",part_codes[0]).code,to=local(g,"usize",e->arg_count>1?part_codes[1]:fmt(g,"%s.len",s)).code;
         line(g,"clack_assert_cond(%s <= %s && %s <= %s.len, \"slice out of bounds\", %s);",from,to,to,s,loc(g,e));
         if (e->of_range) line(g,"clack_assert_cond(clack_str_edge(%s, %s) && clack_str_edge(%s, %s), \"a text is cut in the middle of a character\", %s);",s,from,s,to,loc(g,e));
         args=fmt(g,"%s, %s, %s",s,from,to);
+        if (view) return tmp(g,"String",fmt(g,"clack_str_part(%s)",args));
     }
     if (eq(n,"find") || eq(n,"rfind")) {
         Value i=tmp(g,"i64",fmt(g,"clack_str_%s(%s)",n,args));
@@ -2659,7 +2676,7 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
     if (eq(n,"contains") || eq(n,"starts_with") || eq(n,"ends_with") || eq(n,"eq")) ret="bool";
     if (eq(n,"split") || eq(n,"lines")) ret="Vec<String>";
     if (eq(n,"chars")) ret="Vec<char>";
-    return tmp(g,ret,fmt(g,"clack_str_%s%s(%s)",ident(g,n),parts?"_packed":"",args));
+    return tmp(g,ret,fmt(g,"clack_str_%s%s(%s)",ident(g,n),view && *ret=='V'?"_parts":parts?"_packed":"",args));
 }
 static Value json_method(CG *g,Expr *e,Value x,Text n,Text expected) {
     static Text const kinds[]={"null","bool","int","float","str","array","object"};
@@ -2798,7 +2815,8 @@ static Value method_call(CG *g,Expr *e,Text want) {
     Value on=expr(g,recv,context),x=deref(g,on);
     if (bytes_of(recv) && !x.movable && clack_mutates_receiver(n)) x=on=copy(g,x);
     Text t=x.type,s=x.code;
-    if (generic(t,"JoinHandle") && !e->arg_count && (eq(n,"abort") || eq(n,"is_finished"))) {
+    if (generic(t,"JoinHandle") && !e->arg_count && (eq(n,"abort") || eq(n,"is_finished") || eq(n,"raw__"))) {
+        if (eq(n,"raw__")) return local(g,"i64",fmt(g,"(int64_t)(intptr_t)%s.p",s));
         if (eq(n,"abort")) { line(g,"clack_task_abort(%s);",s); return unit(); }
         return local(g,"bool",fmt(g,"clack_task_is_finished(%s)",s));
     }
@@ -3154,7 +3172,17 @@ static bool changes(CG *g,Expr *e,const Watch *w,bool value) {
     return false;
 }
 static bool has_refs(CG *g,Text t,int deep);
-static bool field_refs(CG *g,StructField *f,int n,int deep) { for (int i=0;i<n;i++) if (has_refs(g,type(g,f[i].type),deep+1)) return true; return false; }
+/* The same of a type as it is written: `&'static T` refers to what lasts. */
+static bool written_refs(CG *g,TypeExpr *t,int deep) {
+    if (t && t->kind==TY_REF && t->lasts && !t->is_mut) return false;
+    if (t && (t->kind==TY_TUPLE || t->kind==TY_ARRAY || t->kind==TY_SLICE || (t->kind==TY_NAMED && t->arg_count)) && deep<32) {
+        if (t->inner && written_refs(g,t->inner,deep+1)) return true;
+        for (int i=0;i<t->arg_count;i++) if (t->args[i]->kind!=TY_INFER && written_refs(g,t->args[i],deep+1)) return true;
+        return false;
+    }
+    return has_refs(g,type(g,t),deep);
+}
+static bool field_refs(CG *g,StructField *f,int n,int deep) { for (int i=0;i<n;i++) if (written_refs(g,f[i].type,deep+1)) return true; return false; }
 static bool has_refs(CG *g,Text t,int deep) {
     static _Thread_local Text in[34];  /* what is being looked into: a type that holds itself adds nothing by that */
     if (!t || deep>32) return true;
@@ -3166,7 +3194,7 @@ static bool has_refs(CG *g,Text t,int deep) {
     Item *it=user_type(g,t); if (!it) return false;
     if (field_refs(g,it->fields,it->field_count,deep)) return true;
     for (int i=0;i<it->variant_count;i++) { EnumVariant *v=&it->variants[i];
-        for (int j=0;j<v->tuple_count;j++) if (has_refs(g,type(g,v->tuple_types[j]),deep+1)) return true;
+        for (int j=0;j<v->tuple_count;j++) if (written_refs(g,v->tuple_types[j],deep+1)) return true;
         if (field_refs(g,v->struct_fields,v->struct_field_count,deep)) return true; }
     return false;
 }
@@ -3243,6 +3271,16 @@ static void let_part(CG *g,Text name,Value a) {
 /* Pattern tests short circuit on the discriminant before accessing a union.
  * Emit bindings in a second walk, only after all tests have succeeded. */
 static Text pattern(CG *g,Pattern *p,Value a,bool bindings);
+static Text local_at(CG *g,Value x);
+/* A function that compares two values of this type: one call, that looks at nothing before it is reached. */
+static Text same_fn(CG *g,Expr *e,Text t) {
+    Text n=fmt(g,"cl_same%d",++g->kept),ct=ctype(g,t); StrBuf body={0},*out=g->out; Drop *drops=g->drops; int indent=g->indent; bool dead=g->dead;
+    g->out=&body; g->indent=1; g->dead=false; g->drops=NULL;
+    Value same=binary(g,e,TOK_EQEQ,val(t,"(*x)"),val(t,"(*y)"),false); same=local(g,"bool",same.code); leave(g,NULL); line(g,"return %s;",same.code);
+    g->out=out; g->indent=indent; g->dead=dead; g->drops=drops;
+    sb_printf(&g->helpers,"static bool %s(%s *x, %s *y) {\n%s}\n",n,ct,ct,body.data?body.data:""); sb_free(&body);
+    return n;
+}
 /* `[a, rest @ .., z]` of a list, a slice or an array. */
 static Text slice_pattern(CG *g,Pattern *p,Value a,bool bindings) {
     a=deref(g,a);
@@ -3302,9 +3340,22 @@ static Text pattern(CG *g,Pattern *p,Value a,bool bindings) {
     Text n=last(p->variant?p->variant:p->name),s=a.code,t=a.type;
     if (p->kind==PAT_INT) return fmt(g,"(%s == %s)",s,literal(g,p->int_val,t));
     if (p->kind==PAT_BOOL) return fmt(g,"(%s == %s)",s,p->bool_val?"true":"false");
-    if (p->kind==PAT_STR) return fmt(g,"clack_str_eq(%s, (ClackString){.data=%s, .len=%zu})",s,quote(g,p->str_val),strlen(p->str_val));
-    if (p->kind==PAT_RANGE && p->no_low) return fmt(g,"(%s %s %s)",s,p->range_inclusive?"<=":"<",literal(g,p->range_end,t));
-    if (p->kind==PAT_RANGE && p->no_high) return fmt(g,"(%s >= %s)",s,literal(g,p->int_val,t));
+    if (p->kind==PAT_STR) {  /* also `b".."` next to a list of bytes */
+        size_t n=p->str_len>strlen(p->str_val)?p->str_len:strlen(p->str_val); if (generic(t,"Vec")) s=fmt(g,"CLACK_STR(%s.data, %s.len)",s,s);
+        return fmt(g,"clack_str_eq(%s, (ClackString){.data=%s, .len=%zu})",s,quote_n(g,p->str_val,n),n);
+    }
+    if (p->kind==PAT_VALUE) {
+        if (bindings) return "true";
+        Value x=deref(g,adapt(g,eval(g,p->value,t),t,p->value));
+        if (integer(t) || floating(t) || eq(t,"bool") || eq(t,"char") || string(t)) return binary(g,p->value,TOK_EQEQ,a,x,false).code;
+        if (!in_reach(x)) x=val(t,fmt(g,"(*%s)",local_at(g,strchr(x.code,'(')==x.code && x.code[1]=='*'?x:val(t,local(g,t,x.code).code))));
+        return fmt(g,"%s(&(%s), &(%s))",same_fn(g,p->value,t),s,x.code);
+    }
+    if (p->kind==PAT_RANGE && (p->from_open || p->to_open || p->value || p->value_end)) {
+        if (bindings) return "true";
+        Text from=p->value?eval(g,p->value,t).code:literal(g,p->int_val,t),to=p->value_end?eval(g,p->value_end,t).code:literal(g,p->range_end,t);
+        return p->to_open?fmt(g,"(%s >= %s)",s,from):p->from_open?fmt(g,"(%s %s %s)",s,p->range_inclusive?"<=":"<",to):fmt(g,"(%s >= %s && %s %s %s)",s,from,s,p->range_inclusive?"<=":"<",to);
+    }
     if (p->kind==PAT_RANGE) return fmt(g,"(%s >= %s && %s %s %s)",s,literal(g,p->int_val,t),s,p->range_inclusive?"<=":"<",literal(g,p->range_end,t));
     if (p->kind==PAT_STRUCT) {
         Item *it=user_type(g,t);
@@ -3321,6 +3372,16 @@ static Text pattern(CG *g,Pattern *p,Value a,bool bindings) {
         return check;
     }
     int tag=0;
+    if (string(t) && p->kind!=PAT_IDENT) {  /* what tokio's channels say when there is nothing to take: texts here */
+        static Text const said[][2]={{"Empty","channel empty"},{"Closed","channel closed"},{"Disconnected","channel closed"},{"Lagged","channel lagged by "},{"Full","no available capacity"}};
+        for (int i=0;i<5;i++) if (eq(n,said[i][0])) {
+            if (i!=3) for (int k=0;k<p->sub_count;k++) if (p->subpats[k]->kind!=PAT_WILDCARD && p->subpats[k]->kind!=PAT_REST) {
+                error(g,p->span,fmt(g,"a channel of tokio does not give the value back that it did not take: write `%s(_)`, and send a clone where it is needed afterwards",n)); break;
+            }
+            if (bindings && p->sub_count==1 && i==3) let_part(g,p->subpats[0]->name,val("u64",fmt(g,"clack_str_number_after(%s, %zu)",s,strlen(said[i][1]))));
+            return i==3?fmt(g,"clack_str_starts_with(%s, CLACK_STR(\"%s\", %zu))",s,said[i][1],strlen(said[i][1])):fmt(g,"clack_str_eq(%s, CLACK_STR(\"%s\", %zu))",s,said[i][1],strlen(said[i][1]));
+        }
+    }
     EnumVariant *v=variant(user_type(g,t),n,&tag);
     Text check="true",member=NULL,mt=NULL;
     if (option(t) && (eq(n,"Some") || eq(n,"None"))) {
@@ -3331,6 +3392,10 @@ static Text pattern(CG *g,Pattern *p,Value a,bool bindings) {
         check=fmt(g,"%s%s.is_ok",err?"!":"",s); member=err?"err":"ok"; mt=arg(g,t,err?1:0);
     } else if (v) check=fmt(g,"(%s.tag == %d)",s,tag);
     else if (p->kind==PAT_IDENT) {
+        if (bindings && p->text && !(p->text==TEXT_VIEW && with_room(a.type)) && !g->window && !g->lent && managed(g,a.type)) {
+            a.movable=false; a=p->text==TEXT_VIEW?string(a.type)?tmp(g,a.type,fmt(g,"clack_str_part(%s, 0, %s.len)",a.code,a.code)):tmp(g,a.type,a.code):tmp(g,a.type,duplicate(g,a.type,a.code));
+            name_it(g,p->name,a,false); return "true";
+        }
         if (bindings) let_part(g,p->name,a);
         return "true";
     } else if (p->kind!=PAT_TUPLE) {
@@ -3732,10 +3797,10 @@ static bool may_keep(CG *g,Expr *e) { return may_keep_in(g,e,e); }
 /* The `drop` of a temporary runs when its statement is over. `own`: what comes after it in the list of names is what the statement itself
  * names; from there to `vars` are those of closures that were written out in it, which nobody can use later. */
 static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *e) {
-    if (!g->own_glue || g->dead) return;
+    if (g->dead) return;
     bool asked=false;
     for (Drop *d=g->drops;d && d!=before;d=d->next) {
-        if (!d->tmp || !one_only(g,d->value.type)) continue;
+        if (!d->tmp || !(one_only(g,d->value.type) || holds_ends(g,d->value.type))) continue;  /* others see when the end of a channel goes */
         bool named=false;
         for (Binding *b=g->vars;b && b!=own;b=b->next) {
             named|=strstr(b->val.code,d->value.code) || has_refs(g,b->val.type,0);
@@ -3901,7 +3966,7 @@ static Value branch(CG *g,Expr *e,Text want) {
         Drop *arm_mark=g->drops;
         MatchArm *arm=match?&arms[i]:NULL;
         if (match) {
-            Text check=pattern(g,arm->pat,x,false);
+            g->out=prev; Text check=pattern(g,arm->pat,x,false); g->out=&body; arm_mark=g->drops;  /* what a constant needs is made before the first arm */
             if (guards) line(g,"if (!%s && (%s)) {",matched.code,check);
             else if (eq(check,"true")) { line(g,i?"else {":"{"); sure=true; }
             else line(g,"%sif (%s) {",i?"else ":"",check);
@@ -4401,6 +4466,10 @@ static Value unary(CG *g,Expr *e,Text want) {
         if (!t) { Value a=expr(g,sub,NULL); t=fmt(g,"&%s",a.type); }
         return val(t,no_list(g,t+1));
     }
+    if (e->op==TOK_AMP && !e->is_mut_ref && sub && (sub->kind!=EXPR_STR || (want && *want=='&')) && lent_for_good(g,sub)) {
+        Text t=want && *want=='&' && known(want+1) && !unsaid(want+1) && !strchr(want,'$')?want+1:type_of(g,sub);
+        if (known(t) && !empty(t)) return val(fmt(g,"&%s",t),fmt(g,"(&%s)",lasting(g,sub,t,NULL)));
+    }
     bool plain=e->op==TOK_AMP && !e->is_mut_ref && clack_constant(sub);  /* `&5` where a `&u8` is wanted is a u8 */
     Value a=expr(g,sub,plain && want && *want=='&' && want[1]!='&' && !open_itself(want+1) && known(want+1)?want+1:e->op==TOK_AMP?plain && number_type(sub->resolved_type)?sub->resolved_type:NULL:want);
     if (e->op==TOK_AMP) {
@@ -4677,7 +4746,28 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
     Value *given=arena_alloc(&g->mem,sizeof(*given)*(size_t)(task->param_count+1));
     for (int i=0;i<task->param_count && i<closure->arg_count;i++) {
         Value x=expr(g,closure->args[i],NULL);
-        if (!closure->task_moves && clack_is_sync_type(deref(g,x).type)) {  /* the arms are over before the caller goes on: they take from its own end */
+        bool lent=task->params[i].lent;
+        if (task->params[i].passed && x.type && *x.type=='&' && x.type[1]) {
+            given[i]=x;
+            TypeExpr *type=NULL,**at=&type; Text t=x.type;
+            for (;*t=='&';t++,at=&(*at)->inner) { *at=arena_alloc(&g->mem,sizeof(**at)); memset(*at,0,sizeof(**at)); (*at)->kind=TY_REF; (*at)->is_mut=task->params[i].type && task->params[i].type->is_mut; }
+            *at=arena_alloc(&g->mem,sizeof(**at)); memset(*at,0,sizeof(**at)); (*at)->kind=TY_NAMED; (*at)->name=(char *)t;
+            task->params[i].type=type;
+            continue;
+        }
+        if (lent) {
+            while (x.type && *x.type=='&') x=deref(g,x);
+            if (known(x.type) && !empty(x.type) && !x.fixed) {
+                given[i]=val(x.type,fmt(g,"&(%s)",x.code));
+                TypeExpr *type=arena_alloc(&g->mem,sizeof(*type)); memset(type,0,sizeof(*type));
+                type->kind=TY_NAMED; type->name=(char *)x.type;
+                task->params[i].type=type;
+                continue;
+            }
+            task->params[i].lent=0;  /* a text of the program itself, or nothing at all */
+        }
+        bool taken=closure->task_moves || task->params[i].taken;
+        if (!taken && clack_is_sync_type(deref(g,x).type)) {  /* the arms are over before the caller goes on: they take from its own end */
             x=deref(g,x); x=val(fmt(g,"&%s",x.type),fmt(g,"&(%s)",x.code)); given[i]=x;
             TypeExpr *type=arena_alloc(&g->mem,sizeof(*type)),*to=arena_alloc(&g->mem,sizeof(*to)); memset(type,0,sizeof(*type)); memset(to,0,sizeof(*to));
             to->kind=TY_NAMED; to->name=(char *)(x.type+1); type->kind=TY_REF; type->inner=to;
@@ -4689,7 +4779,7 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
             error(g,closure->args[i]->span,fmt(g,"a task cannot use this: %s holds a reference, and what it refers to may be gone or change while the task runs",x.type));
             return unit();
         }
-        if (!closure->task_moves && has_inside(g,x.type,READERS)) {
+        if (!taken && has_inside(g,x.type,READERS)) {
             error(g,closure->args[i]->span,"join! and select! work with copies: take the receiver out of this value first, and use it by its own name");
             return unit();
         }
@@ -4724,7 +4814,7 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
     while (*at && (*at)->task!=task) at=&(*at)->next;
     if (!*at) { *at=arena_alloc(&g->mem,sizeof(**at)); **at=(Queued){NULL,task,g->owner}; }
     Text *types=arena_alloc(&g->mem,sizeof(*types)*(size_t)(task->param_count+1));
-    for (int i=0;i<task->param_count;i++) types[i]=ctype(g,given[i].type);
+    for (int i=0;i<task->param_count;i++) types[i]=task->params[i].lent?fmt(g,"%s *",ctype(g,given[i].type)):ctype(g,given[i].type);
     Text ops=ops_of(g,ret);
     StrBuf body={0},*prev=g->out; int indent=g->indent; g->out=&body; g->indent=0;
     if (task->param_count) {
@@ -4742,7 +4832,7 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
         line(g,"cl_env_%s *%s = clack_alloc(sizeof *%s);",sym,env,env);
         for (int i=0;i<task->param_count;i++) {
             line(g,"%s->a%d = %s;",env,i,given[i].code);
-            own(g,val(given[i].type,fmt(g,"%s->a%d",env,i)),"false");  /* they go to the task */
+            if (!task->params[i].lent) own(g,val(given[i].type,fmt(g,"%s->a%d",env,i)),"false");  /* they go to the task */
         }
     }
     return tmp(g,fmt(g,"JoinHandle<%s>",nothing?"()":ret),fmt(g,"clack_task_spawn(cl_run_%s, %s, %s)",sym,ops,env));
@@ -4757,15 +4847,15 @@ static void task_start(CG *g,Item *task,Text owner) {
     if (task->param_count) line(g,"cl_env_%s *e = env;",sym);
     for (int i=0;i<task->param_count;i++) args=join_arg(g,args,fmt(g,"e->a%d",i));
     line(g,"if (!result) {"); g->indent++;  /* it was stopped before it began */
-    for (int i=0;i<task->param_count;i++) drop(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)));
+    for (int i=0;i<task->param_count;i++) if (!task->params[i].lent) drop(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)));
     line(g,"return;"); g->indent--; line(g,"}");
-    for (int i=0;i<task->param_count;i++) own(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)),"true");
+    for (int i=0;i<task->param_count;i++) if (!task->params[i].lent) own(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)),"true");
     if (nothing) line(g,"%s(%s);",sym,args);
     else {
         line(g,"*(%s *)result = %s(%s);",ctype(g,ret),sym,args);
         own(g,val(ret,fmt(g,"(*(%s *)result)",ctype(g,ret))),"false");
     }
-    for (int i=0;i<task->param_count;i++) if (only_reads(g,task,i)) drop(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)));
+    for (int i=0;i<task->param_count;i++) if (!task->params[i].lent && only_reads(g,task,i)) drop(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)));
     g->indent--; line(g,"}\n");
 }
 static Value task_library(CG *g,Expr *e,const Builtin *b,Text expected) {
@@ -4824,7 +4914,46 @@ static Value scoped(CG *g,Expr *e,Text want) {
     r.movable=managed(g,type);
     return r;
 }
+/* `s.trim()` and `s.slice(a, b)` make a part of a text themselves. */
+static bool cut_here(const Expr *e) { return e->kind==EXPR_METHOD_CALL && e->text==TEXT_VIEW && (eq(e->method_name,"slice") || eq(e->method_name,"trim") || eq(e->method_name,"lines") || eq(e->method_name,"split")); }
+/* A call that may give a part of something, and not a text of its own. */
+static bool clack_calls(const Expr *e) { while (e && e->kind==EXPR_UNARY) e=e->rhs?e->rhs:e->lhs; return e && (e->kind==EXPR_CALL || e->kind==EXPR_METHOD_CALL); }
+/* A text as views.h says it goes on, or an option or a tuple of some. */
+static Value made_part(CG *g,Expr *e,Value v,int as,Text want) {
+    if (want && *want=='&' && v.type && *v.type=='&' && as!=TEXT_ZERO) return v;  /* a pointer to a text is asked for, and that is one */
+    if (as==TEXT_VIEW && v.type && v.fixed && string(v.type)) return tmp(g,v.type,v.code);  /* a text of the program: there is nothing to free */
+    if (!v.type || empty(v.type) || v.fixed || (as==TEXT_ZERO && !string(deref(g,v).type))) return v;
+    if (as==TEXT_VIEW && with_room(v.type)) return v;  /* the list goes on, with the views in it */
+    bool made=v.movable && starts(v.code,"cl_t");
+    if (as==TEXT_VIEW && made) return v;
+    if (as==TEXT_COPY && made && !clack_calls(e)) return v;
+    v=deref(g,v); v.movable=false;
+    if (!managed(g,v.type)) return v;
+    bool given=v.given;
+    if (as==TEXT_ZERO) v=tmp(g,v.type,fmt(g,"clack_str_zero(%s)",v.code));
+    else if (as==TEXT_COPY) v=tmp(g,v.type,duplicate(g,v.type,v.code));
+    else { Text t=v.type; if (string(t)) { v=local(g,t,v.code); v=tmp(g,t,fmt(g,"clack_str_part(%s, 0, %s.len)",v.code,v.code)); } else v=tmp(g,t,v.code); }
+    v.given=given; return v;
+}
+static Value as_part(CG *g,Expr *e,Value v,int as,Text want) { v=made_part(g,e,v,as,want); v.views=as==TEXT_VIEW; return v; }
+/* A value that is put together, or taken out of something, right here, and not by a function or by statements of its own. */
+static bool put_together(const Expr *e) {
+    static const char *const out[]={"unwrap","expect","unwrap_or","unwrap_or_default","or",NULL};
+    const Expr *f=e->callee?e->callee:e->lhs;
+    if (e->kind==EXPR_METHOD_CALL) { for (int i=0;out[i];i++) if (eq(e->method_name,out[i])) return true; return false; }
+    if (e->kind==EXPR_CALL) return f && f->str_val && (eq(f->str_val,"Some") || eq(f->str_val,"Ok") || eq(f->str_val,"Err"));
+    if (e->kind==EXPR_MACRO_CALL) return eq(e->method_name,"vec") || eq(e->str_val,"vec");
+    return e->kind==EXPR_TUPLE || e->kind==EXPR_IDENT || e->kind==EXPR_PATH || e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || e->kind==EXPR_UNARY || e->kind==EXPR_TRY;
+}
+static Value expr_as(CG *g,Expr *e,Text want);
 static Value expr(CG *g,Expr *e,Text want) {
+    bool outer=g->parts; g->parts=e && e->text==TEXT_VIEW && put_together(e);
+    Value v=expr_as(g,e,want); g->parts=outer; return v;
+}
+static Value expr_as(CG *g,Expr *e,Text want) {
+    if (e && e->text==TEXT_SAME) return expr(g,e->callee?e->callee:e->lhs,want);
+    if (e && cut_here(e)) { Value v=expr_here(g,e,want); v.views=true; return v; }
+    if (e && e->text) { int as=e->text; e->text=TEXT_AS_IT_IS; Value v=expr_as(g,e,want); e->text=as; return as_part(g,e,v,as,want); }
     if (!e || (!e->awaited && !e->stop_scope)) return expr_here(g,e,want);
     if (e->stop_scope) return scoped(g,e,want);
     Value v=expr_here(g,e,want);
@@ -4850,8 +4979,9 @@ static Text signature(CG *g,Item *fn,Text owner) {
         if (!t) { error(g,p->type?p->type->span:fn->span,fmt(g,"the type of `%s` has no form in C: a closure cannot be handed on here; pass the name of a function",name)); t="i64"; }
         Text n=g->header?ident(g,name):fmt(g,"p_%s_%d",ident(g,name),i);
         Text as=c_param(g,fn,i);
-        args=join_arg(g,args,fmt(g,"%s %s",as?as:storage(g,t),n));
+        args=join_arg(g,args,fmt(g,"%s %s%s",as?as:storage(g,t),p->lent?"*":"",n));
         if (!g->header) {
+            if (p->lent) { Value at=val(t,fmt(g,"(*%s)",n)); at.seen=p->lent==1; bind(g,name,at); continue; }  /* it stays where it is */
             Value v=val(t,n); v.param=true;
             v.seen=*t=='&'?(p->is_self?!p->self_mut:p->type && p->type->kind==TY_REF && !p->type->is_mut):!fn->is_extern_c && only_reads(g,fn,i);
             bind(g,name,v);
@@ -4888,7 +5018,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     size_t top=g->out->len;
     if (!fn->is_extern_c) for (int n=fn->param_count;n-->0;) {  /* the last one is dropped first */
         Binding *p=g->params; for (int i=0;p && i<n;i++) p=p->next;
-        if (p && !p->val.seen) track(g,p->val);
+        if (p && !p->val.seen && !starts(p->val.code,"(*")) track(g,p->val);
     }
     if (fn->is_extern_c) own_params(g,fn);
     if (!empty(g->ret)) line(g,"%s cl_result = {0};",ctype(g,g->ret));
@@ -5015,7 +5145,7 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
     StrBuf *parts[]={&g->forwards,&g->types,&g->protos,&g->helpers,&g->body};
     size_t was[5]; for (int i=0;i<5;i++) was[i]=parts[i]->len;
     DiagList *diags=g->diags; Def *defs=g->defs; Glue *glue=g->glue,*shows=g->shows,*writers=g->writers,*readers=g->readers,*ops=g->ops;
-    int serial=g->serial=0; bool failed=g->failed;
+    int serial=g->serial=0; bool failed=g->failed; struct Kept *all_kept=g->all_kept;
     g->open=NULL;
     for (;;) {
         DiagList said={0};
@@ -5031,7 +5161,7 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
         if (!g->learnt) for (Open *o=g->open;o;o=o->next) if (!o->type) o->type=o->otherwise;
         diag_free(&said);
         for (int i=0;i<5;i++) if ((parts[i]->len=was[i]),parts[i]->data) parts[i]->data[was[i]]=0;
-        g->defs=defs; g->glue=glue; g->shows=shows; g->writers=writers; g->readers=readers; g->ops=ops; g->serial=serial;  /* what was cut off is written again */
+        g->all_kept=all_kept; g->defs=defs; g->glue=glue; g->shows=shows; g->writers=writers; g->readers=readers; g->ops=ops; g->serial=serial;  /* what was cut off is written again */
         for (Def *d=defs;d;d=d->next) if (d->at>was[1]) d->complete=false;
     }
     g->diags=diags; g->failed|=failed;
