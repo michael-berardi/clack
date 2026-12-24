@@ -1638,6 +1638,7 @@ static bool expand_option(const ClosureEnv *v,Expr *e) {
     if (!kind) { m->as_result=arena_alloc(x->a,sizeof(arms[1])); memcpy(m->as_result,arms[1],sizeof(arms[1])); }
     bool plain_as=as && !strstr(n,"deref") && !x->first.ahead->stmt_count;
     if (x->first.ahead->stmt_count) { x->first.ahead->tail_expr=m; m=x->first.ahead; }
+    if (!m->known) m->known=e->known;  /* that it is a `&`, too: what is written here does not say so */
     become(e,m); if (plain_as) e->lends_place=on; return true;
 }
 
