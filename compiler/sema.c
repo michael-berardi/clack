@@ -29,6 +29,7 @@ typedef struct Binding {
     bool shared;  /* part of what a shared reference refers to */
     bool refers;  /* a name a pattern or a loop gives through a `&`: a `&` in Rust */
     bool lent_mut;  /* the same through a `&mut` */
+    TypeExpr *full; /* its type as it is written, where it is */
     Stmt *open;   /* the `let` that made it from a bare number, such as `let mut i = 0;` */
     Expr *closure; /* it holds this one, and every call of it is written out */
     int chain;    /* it holds what an iterator chain gave; 2: what is still to come, the next one last */
@@ -657,6 +658,8 @@ static bool also_ref(const Expr *e,char *t,char *other) { return t && other && *
 static char *as_slices(Sema *s,char *a,char *b) {
     if (eq(b,"&[();0]") && a && !strncmp(a,"&[",2)) { char *t=a; a=b; b=t; }  /* `&[]` */
     if (eq(a,"&[();0]") && b && !strncmp(b,"&[",2)) { char *y=strrchr(b,';'); if (!y) return b; size_t n=(size_t)(y-b); b=arena_strndup(s->a,b,n+1); b[n]=']'; return b; }
+    if (eq(a,"&Vec") && b && !strncmp(b,"&[",2)) { char *t=a; a=b; b=t; }  /* `&v[1..]` */
+    if (eq(b,"&Vec") && a && !strncmp(a,"&[",2)) { char *x=strrchr(a,';'); if (!x) return a; size_t n=(size_t)(x-a); a=arena_strndup(s->a,a,n+1); a[n]=']'; return a; }
     char *x=a && !strncmp(a,"&[",2)?strrchr(a,';'):NULL,*y=b && !strncmp(b,"&[",2)?strrchr(b,';'):NULL;
     if (!x || (y && !strcmp(x,y)) || !b || strncmp(a,b,(size_t)(x-a)) || (!y && strcmp(b+(x-a),"]"))) return a;
     size_t n=(size_t)(x-a); a=arena_strndup(s->a,a,n+1); a[n]=']'; return a;
@@ -766,12 +769,23 @@ static bool as_pattern(Sema *s,Pattern *p,Expr *e,Item *c,int depth) {
     Expr *v=arena_alloc(s->a,sizeof(*v)); memset(v,0,sizeof(*v)); v->kind=EXPR_IDENT; v->str_val=c->name; v->names_item=true; v->span=p->span;
     p->kind=PAT_VALUE; p->value=v; return true;
 }
+/* The least or the greatest number of a type, as a pattern has it: the bits of an u64 where the type has no sign. */
+static bool whole_limits(const char *t,int64_t *min,int64_t *max) {
+    if (eq(t,"char")) { *min=0; *max=0x10ffff; return true; }
+    if (!t || !integer(t)) return false;
+    int bits=isdigit((unsigned char)t[1])?atoi(t+1):64; if (bits>64) return false;
+    if (*t=='u') { *min=0; *max=(int64_t)(UINT64_MAX>>(64-bits)); }
+    else { *max=(int64_t)(UINT64_MAX>>(65-bits)); *min=-*max-1; }
+    return true;
+}
 /* `LOW..=HIGH`: what the constants are, where they are written out; else code generation works them out. */
 static void range_ends(Sema *s,Pattern *p) {
     Expr **ends[]={&p->value,&p->value_end}; int64_t *to[]={&p->int_val,&p->range_end};
     for (int i=0;i<2;i++) {
         Expr *e=*ends[i]; Item *c=NULL;
         for (int deep=0;e && deep<8 && (e->kind==EXPR_IDENT || e->kind==EXPR_PATH);deep++) { c=named_const(s,e,ename(e)); if (!c || c->kind!=ITEM_CONST) break; e=c->init_expr; }
+        int64_t min,max;
+        if (e && !c && e->path_len==2 && (eq(ename(e),"MIN") || eq(ename(e),"MAX")) && whole_limits(e->path_segs[0],&min,&max)) { *to[i]=eq(ename(e),"MIN")?min:max; *ends[i]=NULL; continue; }
         if (e && number_of(e,to[i])) *ends[i]=NULL; else if (*ends[i]) visit(s,*ends[i]);
     }
 }
@@ -877,7 +891,14 @@ static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
  * name that is no variant match everything. What the type of a column can be is read off the patterns in it and, where it is
  * known, the declared type; what cannot be told counts as not covered, so a match is never accepted that can miss a value. */
 typedef struct { Pattern ***rows; int count,cap; } Matrix;
-typedef struct { Sema *s; long budget; char missing[96]; } Cover;
+typedef struct { Sema *s; long budget; char missing[96]; struct { const char *name; TypeExpr *of; } full[256]; int fulls; } Cover;  /* `full`: the whole type behind some of the names */
+static char *column(Cover *c,TypeExpr *t) {
+    while (t && (t->kind==TY_REF || t->kind==TY_INFER)) t=t->inner;
+    char *n=arena_strdup(c->s->a,t?type(c->s,t):"_"); if (!n) n=arena_strdup(c->s->a,"_");
+    if (t && (t->arg_count || t->inner) && c->fulls<(int)(sizeof c->full/sizeof *c->full)) { c->full[c->fulls].name=n; c->full[c->fulls++].of=t; }
+    return n;
+}
+static TypeExpr *full_column(Cover *c,const char *t) { for (int i=0;i<c->fulls;i++) if (c->full[i].name==t) return c->full[i].of; return NULL; }
 static void add_row(Cover *c,Matrix *m,Pattern **row) {
     if (m->count==m->cap) {
         int cap=m->cap?m->cap*2:8; Pattern ***rows=arena_alloc(c->s->a,sizeof(*rows)*(size_t)cap);
@@ -903,7 +924,7 @@ static bool variant_somewhere(Sema *s,const char *name) {
     for (int i=0;i<s->p->enum_count;i++) { EnumVariant *v=lookup_variant(s->p->all_enums[i],name); if (v && !v->tuple_count && !v->struct_field_count) return true; }
     return eq(name,"None");
 }
-typedef enum { C_NONE, C_BOOL, C_OPTION, C_RESULT, C_ENUM, C_ONE, C_SLICE, C_OPEN, C_SAID } Shape;
+typedef enum { C_NONE, C_BOOL, C_OPTION, C_RESULT, C_ENUM, C_ONE, C_SLICE, C_WHOLE, C_OPEN, C_SAID } Shape;
 /* The errors of tokio's channels are texts here, and are matched by the names that they have there: how many a type has. */
 static int said_by(Pattern *p,const char **names) {
     const char *of=p->kind==PAT_ENUM && p->variant && p->name?p->name:NULL,*type=of?last(of):NULL; int n=0;
@@ -946,6 +967,39 @@ static bool under(Cover *c,Matrix *m,char **types,int width,int parts,char **par
     memcpy(next_types+parts,types+1,sizeof(*types)*(size_t)(width-1));
     return covered(c,&next,next_types,parts+width-1);
 }
+/* Whole numbers and characters: between two places where a pattern begins or ends, all of them are matched by the same rows. */
+static int by_size(const void *a,const void *b) { uint64_t x=*(const uint64_t *)a,y=*(const uint64_t *)b; return x<y?-1:x>y; }
+static bool in_reach_of(const Pattern *p,uint64_t flip,uint64_t least,uint64_t most,uint64_t *lo,uint64_t *hi) {
+    if (p->value || p->value_end) return false;  /* not known here */
+    *lo=p->kind==PAT_RANGE && p->from_open?least:(uint64_t)p->int_val^flip;
+    *hi=p->kind==PAT_INT?*lo:p->to_open?most:(uint64_t)p->range_end^flip;
+    if (p->kind==PAT_RANGE && !p->to_open && !p->range_inclusive) { if (*hi==least) return false; --*hi; }
+    return *lo<=*hi;
+}
+static bool whole_covered(Cover *c,Matrix *m,char **types,int width,const char *t) {
+    Sema *s=c->s; int64_t min=0,max=0; whole_limits(t,&min,&max);
+    uint64_t flip=*t=='i'?1ull<<63:0,least=(uint64_t)min^flip,most=(uint64_t)max^flip,lo,hi;
+    uint64_t *from=arena_alloc(s->a,sizeof(*from)*(size_t)(2*m->count+3)); int n=0;
+    from[n++]=least; if (eq(t,"char")) { from[n++]=0xd800; from[n++]=0xe000; }
+    for (int i=0;i<m->count;i++) {
+        Pattern *p=m->rows[i][0]; if (!p || (p->kind!=PAT_INT && p->kind!=PAT_RANGE) || !in_reach_of(p,flip,least,most,&lo,&hi)) continue;
+        from[n++]=lo; if (hi<most) from[n++]=hi+1;
+    }
+    qsort(from,(size_t)n,sizeof(*from),by_size);
+    for (int k=0;k<n;k++) {
+        if ((k && from[k]==from[k-1]) || from[k]>most || (eq(t,"char") && from[k]>=0xd800 && from[k]<0xe000)) continue;
+        if ((c->budget-=m->count)<=0) return false;
+        Matrix rest={0};
+        for (int i=0;i<m->count;i++) {
+            Pattern *p=m->rows[i][0]; bool number=p && (p->kind==PAT_INT || p->kind==PAT_RANGE);
+            if (number?in_reach_of(p,flip,least,most,&lo,&hi) && lo<=from[k] && from[k]<=hi:!p || p->kind==PAT_WILDCARD || p->kind==PAT_IDENT) add_flat(c,&rest,m->rows[i]+1,width-1);
+        }
+        if (covered(c,&rest,types+1,width-1)) continue;
+        if (!*c->missing && !eq(t,"char")) snprintf(c->missing,sizeof(c->missing),flip?"%lld":"%llu",(long long)(from[k]^flip));
+        return false;
+    }
+    return true;
+}
 static bool covered(Cover *c,Matrix *m,char **types,int width) {
     Sema *s=c->s;
     if (--c->budget<=0) return false;
@@ -955,7 +1009,7 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
         int k=0; while (k<width && (!m->rows[i][k] || m->rows[i][k]->kind==PAT_WILDCARD)) k++;
         if (k==width) return true;
     }
-    char *t=types[0]; while (t && *t=='&') t=deref(t);
+    char *t=types[0]; TypeExpr *whole=full_column(c,t); while (t && *t=='&') t=deref(t);
     Item *en=FIND(enum,t),*st=NULL;
     Shape shape=C_NONE; int tuple=-1,longest=0,said=0; const char *says[3];
     if (eq(t,"bool")) shape=C_BOOL;
@@ -970,7 +1024,7 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
         else if (p->kind==PAT_TUPLE) { shape=C_ONE; if (p->sub_count>tuple) tuple=p->sub_count; }
         else if (p->kind==PAT_STRUCT) { shape=C_ONE; st=FIND(struct,eq(variant(p),"Self") && s->self?s->self:variant(p)); }
         else if (p->kind==PAT_SLICE) { shape=C_SLICE; if (p->sub_count>longest) longest=p->sub_count; }
-        else if (p->kind==PAT_INT || p->kind==PAT_STR || p->kind==PAT_RANGE || p->kind==PAT_VALUE) { if (shape==C_NONE) shape=C_OPEN; }
+        else if (p->kind==PAT_INT || p->kind==PAT_STR || p->kind==PAT_RANGE || p->kind==PAT_VALUE) { int64_t a,b; if (shape==C_NONE) shape=p->kind!=PAT_STR && whole_limits(t,&a,&b)?C_WHOLE:C_OPEN; }
         else if ((p->kind==PAT_ENUM || p->kind==PAT_IDENT) && shape==C_NONE) {
             const char *n=last(variant(p));
             Item *owner=NULL; int owners=0;
@@ -1020,8 +1074,8 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
                 char **part_types=arena_alloc(s->a,sizeof(*part_types)*(size_t)(parts+1)),**fields=NULL;
                 if (ev && ev->struct_field_count) fields=arena_alloc(s->a,sizeof(*fields)*(size_t)parts);
                 for (int k=0;k<parts;k++) {
-                    part_types[k]="_";
-                    if (ev && k<ev->tuple_count) part_types[k]=type(s,ev->tuple_types[k]);
+                    part_types[k]=!ev && whole && whole->kind==TY_NAMED && whole->arg_count>(shape==C_RESULT?!i:0)?column(c,whole->args[shape==C_RESULT?!i:0]):"_";
+                    if (ev && k<ev->tuple_count) part_types[k]=column(c,ev->tuple_types[k]);
                     else if (ev) { fields[k]=ev->struct_fields[k-ev->tuple_count].name; part_types[k]=type(s,ev->struct_fields[k-ev->tuple_count].type); }
                 }
                 if (!under(c,m,types,width,parts,part_types,v,parts,fields,-1)) { if (!*c->missing) snprintf(c->missing,sizeof(c->missing),"%s(..)",v); return false; }
@@ -1031,7 +1085,7 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
     } else if (shape==C_ONE) {
         int parts=st?st->field_count:tuple;
         char **part_types=arena_alloc(s->a,sizeof(*part_types)*(size_t)(parts+1)),**fields=arena_alloc(s->a,sizeof(*fields)*(size_t)(parts+1));
-        for (int k=0;k<parts;k++) { fields[k]=st?st->fields[k].name:NULL; part_types[k]=st?type(s,st->fields[k].type):"_"; }
+        for (int k=0;k<parts;k++) { fields[k]=st?st->fields[k].name:NULL; part_types[k]=st?column(c,st->fields[k].type):whole && whole->kind==TY_TUPLE && k<whole->arg_count?column(c,whole->args[k]):"_"; }
         return under(c,m,types,width,parts,part_types,NULL,parts,st?fields:NULL,-1);
     } else if (shape==C_SLICE) {
         /* every length up to one more than the longest pattern: longer ones are matched by the same rows as that one */
@@ -1046,6 +1100,7 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
         }
         return true;
     }
+    else if (shape==C_WHOLE) return whole_covered(c,m,types,width,t);
     /* Not all constructors are there: the rows that match anything here have to cover the rest. */
     Matrix rest={0};
     for (int i=0;i<m->count;i++) {
@@ -1055,16 +1110,32 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
     return covered(c,&rest,types+1,width-1);
 }
 /* Whether these patterns, without the guarded ones, cover every value of the type. */
-static bool covers(Sema *s,Pattern **pats,int count,char *t,char *missing,size_t size) {
+static bool covers(Sema *s,Pattern **pats,int count,char *t,TypeExpr *whole,char *missing,size_t size) {
     Cover c={.s=s,.budget=2000000}; Matrix m={0};
     for (int i=0;i<count;i++) {
         Pattern **row=arena_alloc(s->a,sizeof(*row)); row[0]=pats[i];
         add_flat(&c,&m,row,1);
     }
-    char *types[1]={t?t:"_"};
+    char *types[1]={t?t:"_"}; if (whole) { char *full=column(&c,whole),*bare=types[0]; while (bare && *bare=='&') bare=deref(bare); if (eq(full,bare)) types[0]=full; }
     bool all=covered(&c,&m,types,1);
     if (missing) snprintf(missing,size,"%s",c.budget<=0?"the patterns are too many to check; add `_`":*c.missing?c.missing:"_");
     return all;
+}
+/* The whole type of what is matched, as far as it can be told here. */
+static TypeExpr *matched(Sema *s,Expr *e) {
+    if (!e) return NULL;
+    if (e->known) return e->known;
+    if (e->kind==EXPR_UNARY && e->op==TOK_AMP) return matched(s,operand(e));
+    if (e->kind==EXPR_IDENT && !e->names_item) { for (Binding *b=s->env;b;b=b->next) if (eq(b->name,ename(e))) return b->full; return NULL; }
+    if (e->kind!=EXPR_TUPLE || !e->arg_count) return NULL;
+    TypeExpr *t=arena_alloc(s->a,sizeof(*t)); memset(t,0,sizeof(*t)); t->kind=TY_TUPLE; t->span=e->span;
+    t->args=arena_alloc(s->a,sizeof(*t->args)*(size_t)e->arg_count); t->arg_count=e->arg_count;
+    for (int i=0;i<e->arg_count;i++) if (!(t->args[i]=matched(s,e->args[i]))) {
+        TypeExpr *one=t->args[i]=arena_alloc(s->a,sizeof(*one)); memset(one,0,sizeof(*one)); one->span=e->span;
+        char *n=e->args[i]->resolved_type; while (n && *n=='&') n=deref(n);
+        one->kind=n && (integer(n) || eq(n,"char") || eq(n,"bool"))?TY_NAMED:TY_INFER; one->name=one->kind==TY_NAMED?n:NULL;
+    }
+    return t;
 }
 static void exhaustive(Sema *s,Expr *e,char *t) {
     if (s->too_deep) return;
@@ -1072,7 +1143,7 @@ static void exhaustive(Sema *s,Expr *e,char *t) {
     Pattern **pats=arena_alloc(s->a,sizeof(*pats)*(size_t)e->arm_count); int count=0;
     for (int j=0;j<e->arm_count;j++) if (e->arms[j].pat && !e->arms[j].guard) pats[count++]=e->arms[j].pat;
     char missing[96];
-    if (!covers(s,pats,count,t,missing,sizeof(missing))) error(s,"CL3004",e->span,"non-exhaustive match; missing case",arena_strdup(s->a,missing));
+    if (!covers(s,pats,count,t,matched(s,e->cond?e->cond:e->lhs),missing,sizeof(missing))) error(s,"CL3004",e->span,"non-exhaustive match; missing case",arena_strdup(s->a,missing));
 }
 /* ---- which function or constant a path names ---- */
 static const char *qualifier(Expr *e) { return e && e->path_len>1 ? e->path_segs[e->path_len-2] : NULL; }
@@ -1448,7 +1519,7 @@ static bool builtin_call(Sema *s,Expr *target,const char *name) {
         if (eq(name,b->name) && (eq(b->type,"fn") || unknown(b->type))) return true;
     static const char *const builtins[]={
         "drop","swap","replace","take","min","max","abs","sqrt","pow","exit","sleep",
-        "with_capacity","size_of","size_of__","size_of_val__","align_of","black_box","print","println","eprint","eprintln","read_line",
+        "with_capacity","size_of","size_of__","size_of_val__","raw_slice__","raw_list__","zeroed__","load__","store__","align_of","black_box","print","println","eprint","eprintln","read_line",
         "assert","assert_eq","assert_ne","unimplemented","unreachable","prove","Self",NULL
     };
     for (int i=0;builtins[i];i++) if (eq(name,builtins[i])) return true;
@@ -1726,6 +1797,10 @@ static char *call(Sema *s,Expr *e) {
     if (method && unknown(whole) && !e->arg_count && eq(name,"into_iter") && recv && *recv=='&') return recv;
     if (eq(name,"format") || (eq(name,"to_string") && (method || !target || target->path_len<2 || !eq(target->path_segs[0],"serde_json")))) return "String";
     if (eq(name,"vec")) return "Vec";
+    if (!method && (eq(name,"raw_slice__") || eq(name,"raw_list__"))) {
+        if (!s->unsafe_depth) error(s,"CL3103",e->span,"slice::from_raw_parts requires an unsafe block",NULL);
+        return eq(name,"raw_list__")?"Vec":wrap(s,"&[",type(s,e->targs[0]),"]");
+    }
     if (eq(name,"panic") || eq(name,"todo") || eq(name,"unreachable") || eq(name,"unimplemented")) return "!";
     if (!method && target && (eq(target->str_val,"process::exit") || eq(target->str_val,"std::process::exit"))) return "!";
     if (eq(name,"old") && e->arg_count && (!target || target->path_len<2)) {  /* E::old(..) is a variant of yours */
@@ -1807,10 +1882,11 @@ static char *block(Sema *s,Expr *e) {
             to_make(s,st->let_init,st->let_type,false);
             check_type(s,st->let_init,decl,init);
             pattern(s,st->let_pat,unknown(decl)?init:decl,false,st->let_mut);
-            if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && !covers(s,&st->let_pat,1,unknown(decl)?init:decl,NULL,0))
+            if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && !covers(s,&st->let_pat,1,unknown(decl)?init:decl,st->let_init?st->let_init->known:NULL,NULL,0))
                 error(s,"CL3004",st->let_pat->span,"this pattern does not match every value; use `let .. else`, `if let` or `match`",NULL);
             bool any=false;
             if (!st->let_init && s->env!=before) s->env->late=true;
+            if (st->let_type && st->let_pat && st->let_pat->kind==PAT_IDENT && s->env!=before) s->env->full=st->let_type;
             if ((chain || turned) && s->env!=before) s->env->chain=turned?2:1;
             if (st->let_init && st->let_init->kind==EXPR_CLOSURE && s->env!=before) s->env->closure=st->let_init;
             if (!st->let_type && s->env!=save && s->env!=before && still_open(s,st->let_init,NULL,&any)) s->env->open=st;
@@ -2298,7 +2374,7 @@ static void check_function(Sema *s,Item *f) {
         if (f->body && left_open(p->type)) error(s,"CL3003",p->span,"the type of a parameter cannot be left open",p->name);
         char *t=p->is_self && s->self?s->self:type(s,p->type);
         if (p->is_self && p->self_ref) t=wrap(s,p->self_mut?"&mut ":"&",t,"");
-        bind(s,p->name,t,p->span,p->is_mut);
+        bind(s,p->name,t,p->span,p->is_mut); if (s->env && s->env->name==p->name) s->env->full=p->type;
     }
     if (f->body && left_open(f->ret_type)) error(s,"CL3003",f->ret_type->span,"the type a function returns cannot be left open",f->name);
     s->contract=1;

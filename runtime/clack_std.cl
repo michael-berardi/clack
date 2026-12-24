@@ -31,6 +31,9 @@ extern "C" {
     #[axiom] fn clack_std_pure_text(b: &[u8]) -> String;
     #[axiom] fn clack_std_c_text(p: usize) -> String;
     #[axiom] fn clack_std_pure_bytes(s: &str) -> Vec<u8>;
+    #[axiom] fn clack_std_ptr_text(p: *const i8) -> String;
+    #[axiom] fn clack_std_ptr_at(p: *const i8) -> usize;
+    #[axiom] fn clack_std_ptr_copy(from: *const u8, to: *mut u8, n: usize);
     #[axiom] fn clack_std_pure_os(which: i64) -> String;
     #[axiom] fn clack_std_fs_open(p: &str, flags: i64, mode: i64) -> i64;
     #[axiom] fn clack_std_fs_stat(p: &str, follow: bool, out: &mut Vec<i64>) -> i64;
@@ -379,6 +382,7 @@ impl CString {
     pub fn to_bytes(&self) -> Vec<u8> { clack_std_pure_bytes(self.text__()) }
     pub fn as_bytes(&self) -> Vec<u8> { clack_std_pure_bytes(self.text__()) }
     pub fn into_bytes(self) -> Vec<u8> { clack_std_pure_bytes(self.text__()) }
+    pub fn to_bytes_with_nul(&self) -> Vec<u8> { let mut b = clack_std_pure_bytes(self.text__()); b.push(0); b }
     pub fn count_bytes(&self) -> usize { self.text__().len() }
     pub fn is_empty(&self) -> bool { self.text__().is_empty() }
 }
@@ -1081,7 +1085,6 @@ impl File {
     pub fn create_new<P: AsRef<Path>>(p: P) -> Result<File, Error> { let h = clack_std_fs_open(p.text__(), 35, 438); if h < 0 { Err(std__failed(h)) } else { Ok(File { h: h }) } }
     pub fn options() -> OpenOptions { OpenOptions::new() }
     pub fn from_raw_fd(fd: i32) -> File { File { h: clack_std_fd_wrap(fd as i64) } }
-    pub fn from<P: Handle>(from: P) -> File { File { h: clack_std_fd_keep(from.handle__()) } }
     pub fn into_raw_fd(self) -> i32 { clack_std_fd_take(self.h) as i32 }
     pub fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.h) as i32 }
     pub fn metadata(&self) -> Result<Metadata, Error> {
@@ -1190,6 +1193,38 @@ pub trait AsRawFd { fn as_raw_fd(&self) -> i32; }
 impl<H: Handle> AsRawFd for H { fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.handle__()) as i32 } }
 //@name std::os::unix::io::AsRawFd AsRawFd
 //@name std::os::fd::raw::AsRawFd AsRawFd
+// Closed when it goes, once: what is made of one, or gives one, has the same handle or takes its number out of it.
+pub struct OwnedFd { h: i64 }
+//@name std::os::unix::io::OwnedFd OwnedFd
+impl Handle for OwnedFd { fn handle__(&self) -> i64 { self.h } }
+impl OwnedFd {
+    pub fn from_raw_fd(fd: i32) -> OwnedFd { OwnedFd { h: clack_std_fd_wrap(fd as i64) } }
+    pub fn into_raw_fd(self) -> i32 { clack_std_fd_take(self.h) as i32 }
+    pub fn try_clone(&self) -> Result<OwnedFd, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(std__failed(h)) } else { Ok(OwnedFd { h: h }) } }
+}
+impl Drop for OwnedFd { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
+impl<H: Handle> From<H> for File { fn from(x: H) -> File { File { h: clack_std_fd_keep(x.handle__()) } } }
+impl From<OwnedFd> for TcpStream { fn from(x: OwnedFd) -> TcpStream { TcpStream { h: clack_std_fd_keep(x.h) } } }
+impl From<OwnedFd> for TcpListener { fn from(x: OwnedFd) -> TcpListener { TcpListener { h: clack_std_fd_keep(x.h) } } }
+impl From<OwnedFd> for UnixStream { fn from(x: OwnedFd) -> UnixStream { UnixStream { h: clack_std_fd_keep(x.h) } } }
+impl From<OwnedFd> for UnixListener { fn from(x: OwnedFd) -> UnixListener { UnixListener { h: clack_std_fd_keep(x.h) } } }
+impl From<TcpListener> for OwnedFd { fn from(x: TcpListener) -> OwnedFd { OwnedFd { h: clack_std_fd_keep(x.h) } } }
+impl From<UnixListener> for OwnedFd { fn from(x: UnixListener) -> OwnedFd { OwnedFd { h: clack_std_fd_keep(x.h) } } }
+impl Debug for OwnedFd { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("OwnedFd {{ fd: {} }}", self.as_raw_fd())) } }
+impl<H: Handle> From<H> for OwnedFd { fn from(x: H) -> OwnedFd { OwnedFd { h: clack_std_fd_keep(x.handle__()) } } }
+#[derive(Clone, Copy)]
+pub struct BorrowedFd { fd: i32 }
+//@name std::os::unix::io::BorrowedFd BorrowedFd
+impl BorrowedFd {
+    pub fn borrow_raw(fd: i32) -> BorrowedFd { BorrowedFd { fd: fd } }
+    pub fn as_raw_fd(&self) -> i32 { self.fd }
+    pub fn as_fd(&self) -> BorrowedFd { *self }
+    pub fn try_clone_to_owned(&self) -> Result<OwnedFd, Error> { let of = OwnedFd { h: clack_std_fd_wrap(self.fd as i64) }; let copy = of.try_clone(); clack_std_fd_take(of.h); copy }
+}
+impl Debug for BorrowedFd { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("BorrowedFd {{ fd: {} }}", self.fd)) } }
+pub trait AsFd { fn as_fd(&self) -> BorrowedFd; }
+//@name std::os::unix::io::AsFd AsFd
+impl<H: Handle> AsFd for H { fn as_fd(&self) -> BorrowedFd { BorrowedFd { fd: clack_std_fd_raw(self.handle__()) as i32 } } }
 
 //@mod std::os::unix::fs
 pub fn unix_fs__symlink<P: AsRef<Path>, Q: AsRef<Path>>(a: P, b: Q) -> Result<(), Error> { std__done(clack_std_fs_two(a.text__(), b.text__(), 2)) }
@@ -2881,8 +2916,26 @@ pub fn mem__swap<T>(a: &mut T, b: &mut T) { swap__(a, b); }
 pub fn mem__replace<T>(a: &mut T, b: T) -> T { let mut x = b; swap__(a, &mut x); x }
 pub fn mem__take<T: Default>(a: &mut T) -> T { let mut x: T = Default::default(); swap__(a, &mut x); x }
 pub fn mem__drop<T>(x: T) {}
+pub fn mem__forget<T>(x: T) { let mut kept: Vec<T> = Vec::new(); kept.push(x); kept.forget__(); }
+pub fn mem__zeroed<T>() -> T { zeroed__::<T>() }
+// Zeros until something is written, so that nothing is read that was there before. A type that zeros are no value of is refused.
+pub struct MaybeUninit<T> { pub v__: T }
+impl<T> MaybeUninit<T> {
+    pub fn new(x: T) -> MaybeUninit<T> { MaybeUninit { v__: x } }
+    pub fn uninit() -> MaybeUninit<T> { MaybeUninit { v__: zeroed__::<T>() } }
+    pub fn zeroed() -> MaybeUninit<T> { MaybeUninit { v__: zeroed__::<T>() } }
+    pub fn write(&mut self, x: T) -> &mut T { self.v__ = x; &mut self.v__ }
+    pub fn assume_init(self) -> T { self.v__ }
+    pub fn assume_init_ref(&self) -> &T { &self.v__ }
+    pub fn assume_init_mut(&mut self) -> &mut T { &mut self.v__ }
+}
 pub fn mem__size_of<T>() -> usize { size_of__::<T>() }
 pub fn mem__size_of_val<T>(x: &T) -> usize { size_of_val__(x) }
+
+//@mod std::ptr
+// What `*p` of a raw pointer becomes (compiler/pointers.h). The address went through clack_std_ptr_at.
+pub fn ptr__load__<T>(at: usize) -> T { load__::<T>(at) }
+pub fn ptr__store__<T>(at: usize, x: T) { store__::<T>(at, x); }
 
 //@mod std::cmp
 pub fn cmp__max<T: Ord>(a: T, b: T) -> T { match Ord::cmp(&a, &b) { Ordering::Greater => a, _ => b } }
@@ -3337,6 +3390,8 @@ impl<T> VecDeque<T> {
     pub fn all__(&mut self) -> Vec<T> { let mut all = Vec::new(); loop { match self.pop_front() { Some(x) => { all.push(x); } None => { break; } } } all }
     pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) { let mut kept: VecDeque<T> = VecDeque::new(); loop { match self.pop_front() { Some(x) => { if f(&x) { kept.push_back(x); } } None => { break; } } } self.v = kept.v; self.gone = 0; }
 }
+impl<T> Index<usize> for VecDeque<T> { type Output = T; fn index(&self, i: usize) -> &T { match self.get(i) { Some(x) => x, None => { panic!("Out of bounds access"); } } } }
+impl<T> IndexMut<usize> for VecDeque<T> { fn index_mut(&mut self, i: usize) -> &mut T { match self.get_mut(i) { Some(x) => x, None => { panic!("Out of bounds access"); } } } }
 impl<T: PartialEq> VecDeque<T> { pub fn contains(&self, x: &T) -> bool { for y in self.iter() { if *y == *x { return true; } } false } }
 impl<T> Default for VecDeque<T> { fn default() -> VecDeque<T> { VecDeque::new() } }
 impl<T: Clone> Clone for VecDeque<T> { fn clone(&self) -> VecDeque<T> { VecDeque { v: self.v.clone(), gone: self.gone } } }

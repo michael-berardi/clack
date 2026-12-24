@@ -82,7 +82,7 @@ static TypeExpr *type_of(Views *v,Expr *e) {
     if (e->kind==EXPR_FIELD) return of_field(v,e);
     if (e->kind==EXPR_INDEX) return e->rhs && e->rhs->kind!=EXPR_RANGE?element_type(v->l,type_of(v,e->lhs?e->lhs:e->callee)):NULL;
     if (dereference(e)) { TypeExpr *t=type_of(v,operand(e)); return t && t->kind==TY_REF?t->inner:t; }
-    if (e->kind==EXPR_METHOD_CALL && !e->arg_count && (eq(name(e),"trim") || eq(name(e),"as_str")) && is_text(v,e->callee?e->callee:e->lhs)) return new_type(v->l,TY_REF,NULL,new_type(v->l,TY_NAMED,"String",NULL));
+    if (e->kind==EXPR_METHOD_CALL && !e->arg_count && (clack_trims(name(e)) || eq(name(e),"as_str")) && is_text(v,e->callee?e->callee:e->lhs)) return new_type(v->l,TY_REF,NULL,new_type(v->l,TY_NAMED,"String",NULL));
     return e->full;
 }
 static bool is_text(Views *v,Expr *e) {
@@ -104,7 +104,7 @@ static Root place_of(Views *v,Expr *e) {
 static unsigned char *field_texts(Views *v,Expr *e);
 /* What has come into the list, the option or the like that this place holds. */
 static unsigned char *texts_in(Views *v,Expr *e) {
-    while (e && (dereference(e) || (e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref))) e=operand(e);
+    while (e && (dereference(e) || (e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref) || e->lent_cut)) e=e->lent_cut?e->callee?e->callee:e->lhs:operand(e);
     Held *h=held_as(v,e); if (h) return h->inside==v->inside?h->texts:NULL;
     if (e && e->kind==EXPR_INDEX && e->rhs && e->rhs->kind!=EXPR_RANGE) { Expr *list=e->lhs?e->lhs:e->callee; TypeExpr *one=element_type(v->l,type_of(v,list)); return one && of_views(v,one)==1?texts_in(v,list):NULL; }
     return e && e->kind==EXPR_FIELD?field_texts(v,e):NULL;
@@ -119,7 +119,7 @@ static bool in_views(Views *v,Expr *list) { const unsigned char *texts=texts_in(
 static bool cuts(Views *v,Expr *e) {
     Expr *on=e->callee?e->callee:e->lhs; const char *n=name(e);
     if (e->kind!=EXPR_METHOD_CALL || !on || !is_text(v,on) || method_of(v->l,said(v->l,on),n)) return false;
-    return eq(n,"slice") || (eq(n,"trim") && !e->arg_count);
+    return eq(n,"slice") || (clack_trims(n) && !e->arg_count);
 }
 /* `s.slice(a, b)` by that name is not from Rust: it has always been a text of its own, while s goes on to be changed. */
 static bool new_text(Expr *e) { return e->kind==EXPR_METHOD_CALL && !e->of_range && eq(name(e),"slice"); }
@@ -183,6 +183,11 @@ static Root cut_from(Views *v,Expr *e) {
     }
 }
 /* A text, or an option of some, that is a part of others and goes on. `cut`: it is made here, and can as well be made as a copy. */
+/* `&s` of a text of its own, or a parameter: code generation has always known that those belong to somebody else. */
+static bool as_before(Views *v,Expr *e,Root from) {
+    while (e->kind==EXPR_UNARY && (e->op==TOK_AMP || e->op==TOK_STAR)) e=operand(e);
+    Held *h=held_as(v,e); return from==OWN_PLACE || (h && h->param && lent_text(h->type));
+}
 static void part_goes(Views *v,Expr *e,Goes to,Root from,bool cut) {
     bool views=from==LASTS || from==OWN_PLACE;
     if (to.how==PLACED) {
@@ -190,7 +195,7 @@ static void part_goes(Views *v,Expr *e,Goes to,Root from,bool cut) {
         if (views && to.stays && !v->fn->stores_texts) v->fn->stores_texts=v->changed=true;
         if (views && only_views(to.texts)) mark(v,e,TEXT_VIEW); else if (!cut) mark(v,e,TEXT_COPY);
     } else if (to.how==LOOKED_AT) { if (cut && from!=COPIED) mark(v,e,TEXT_VIEW); }
-    else if (!cut) mark(v,e,to.how==TO_C?TEXT_ZERO:TEXT_COPY);
+    else if (!cut && (to.how==TO_C || !as_before(v,e,from))) mark(v,e,to.how==TO_C?TEXT_ZERO:TEXT_COPY);
 }
 static void binds_texts(Views *v,Pattern *p,TypeExpr *t,unsigned char *from,bool mut) {
     if (!p) return;
@@ -317,9 +322,9 @@ static void method_goes(Views *v,Expr *e,Goes to) {
     if ((!whole || !complete(whole) || (eq(whole->name,"Vec") && !whole->arg_count)) && eq(t,"Vec") && eq(n,"push") && e->arg_count==1 && is_text(v,e->args[0]) && list_goes(v,e,on,to)) return;
     text_goes(v,on,on->kind==EXPR_IDENT || on->kind==EXPR_FIELD?looked:kept);
     { unsigned char *in=texts_in(v,on); if (in && (*in&A_VIEW)) comes(v,to_place(in),NOT_KNOWN); }  /* what this does with the texts in it is not known */
-    static const char *const known[]={"Vec","Map","Option","Result",NULL};
+    static const char *const known[]={"Vec","Map","Option","Result",NULL},*const finds[]={"get","get_mut","contains_key","contains","remove",NULL};
     bool followed=whole?whole->kind!=TY_NAMED || one_of_these(whole->name,known):!untold(t);
-    for (int i=0;i<e->arg_count;i++) { text_goes(v,e->args[i],kept); if (!followed) out_of_sight(v,e->args[i]->full,0); }
+    for (int i=0;i<e->arg_count;i++) { text_goes(v,e->args[i],eq(t,"Map") && one_of_these(n,finds)?looked:kept); if (!followed) out_of_sight(v,e->args[i]->full,0); }
     comes(v,to,is_number(e)?0:NOT_KNOWN);
 }
 static void place_goes(Views *v,Expr *e,Goes to) {
@@ -450,6 +455,7 @@ static void goes(Views *v,Expr *e,Goes to) {
         if (e->op==TOK_STAR) { if (is_text(v,e) || is_text(v,of)) { Root from=cut_from(v,of); looks_at(v,of); if (from==LASTS) part_goes(v,e,to,from,false); else comes(v,to,NOT_KNOWN); } else { looks_at(v,of); comes(v,to,is_number(e)?0:NOT_KNOWN); } return; }
         if (e->op!=TOK_AMP) { looks_at(v,of); return; }
         while (of->kind==EXPR_BLOCK && !of->stmt_count && !of->here && of->tail_expr) of=of->tail_expr;
+        if (of->lent_cut) { looks_at(v,of->callee?of->callee:of->lhs); for (int i=0;i<of->arg_count;i++) looks_at(v,of->args[i]); comes(v,to,NOT_KNOWN); return; }
         if (!is_text(v,of)) { text_goes(v,of,looked); comes(v,to,NOT_KNOWN); return; }
         if (of->kind!=EXPR_IDENT && of->kind!=EXPR_FIELD && of->kind!=EXPR_INDEX && !dereference(of)) { text_goes(v,of,to); return; }
         Root from=cut_from(v,of); looks_at(v,of);
@@ -550,7 +556,7 @@ static Expr *given_expr(const MirInst *in) {
 }
 /* A call of the library that gives what was in `from`: `o.unwrap()` and the like, or a part of a view. */
 static bool hands_on(Lower *l,const MirInst *in,int from) {
-    static const char *const through[]={"unwrap","expect","unwrap_or","unwrap_or_default","or","cloned","copied",NULL},*const part[]={"slice","trim","as_str","lines","split",NULL},*const taken[]={"pop","remove","swap_remove",NULL};
+    static const char *const through[]={"unwrap","expect","unwrap_or","unwrap_or_default","or","cloned","copied",NULL},*const part[]={"slice","trim","trim_start","trim_end","as_str","lines","split",NULL},*const taken[]={"pop","remove","swap_remove",NULL};
     if (!in->expr_ref || !library_method(l,in->expr_ref,in->str_val)) return false;
     if (from>=0 && in->expr_ref->text==TEXT_VIEW && l->f->locals[from].parts && one_of_these(in->str_val,taken)) return true;  /* out of a list of parts */
     return one_of_these(in->str_val,through) || (from>=0 && one_of_these(in->str_val,part) && lent_text(l->f->locals[from].full));
@@ -583,9 +589,40 @@ static void parts_of(Lower *l) {
                 else if (in->op==MIR_CALL) {
                     if (in->dst>=0 && e && e->text==TEXT_VIEW && !l->f->locals[in->dst].parts && gives_list(e) && library_method(l,e,in->str_val)) l->f->locals[in->dst].full=list_of_views(l);
                     if (any && into>=0 && (eq(in->str_val,"push") || eq(in->str_val,"insert")) && library_method(l,e,in->str_val)) has_parts(l,into,false,&more);  /* `v.push(part)` */
-                    if (e && (e->text==TEXT_VIEW || (e->text==TEXT_SAME && !copied_text(e->callee?e->callee:e->lhs)) || (any && !copied_text(e) && (constructor(l,e,in->str_val) || hands_on(l,in,-1))))) has_parts(l,in->dst,e->text==TEXT_VIEW && !e->means && (eq(in->str_val,"slice") || eq(in->str_val,"trim") || eq(in->str_val,"as_str")),&more);
+                    if (e && (e->text==TEXT_VIEW || (e->text==TEXT_SAME && !copied_text(e->callee?e->callee:e->lhs)) || (any && !copied_text(e) && (constructor(l,e,in->str_val) || hands_on(l,in,-1))))) has_parts(l,in->dst,e->text==TEXT_VIEW && !e->means && (eq(in->str_val,"slice") || clack_trims(in->str_val) || eq(in->str_val,"as_str")),&more);
                     any=false;
                 } else if (in->op==MIR_NOP && eq(in->str_val,"aggregate")) { if (any && e && e->kind==EXPR_TUPLE) has_parts(l,in->dst,false,&more); any=false; }
+            }
+        }
+    } while (more);
+}
+/* What is a reference in Rust and a copy here still locks what it was copied from: `Some(x)`, `(x, 1)` or a list of those, where `x` is
+ * the name of an element behind a `&`. So a list is not cleared while somebody who got an `Option<&T>` out of it goes on using that. */
+static bool refers_too(Lower *l,int id) {
+    const MirLocal *v=id>=0?&l->f->locals[id]:NULL;
+    return v && !v->taken_out && !v->parts && (v->window || v->keeps || v->refers || eq(v->type_name,"&String"));
+}
+static void refers_of(Lower *l) {
+    static const char *const through[]={"unwrap","expect","or","unwrap_or",NULL},*const into[]={"push","insert","push_back",NULL};
+    bool more;
+    do {
+        more=false;
+        for (int i=0;i<l->f->block_count;i++) {
+            MirBlock *b=&l->f->blocks[i]; bool any=false; int first=-1,on=-1;
+            for (int j=0;j<b->inst_count;j++) {
+                MirInst *in=&b->insts[j]; int to=-1; bool given=in->dst<0 && (eq(in->str_val,"arg") || eq(in->str_val,"field"));
+                if (given) { Expr *of=given_expr(in); any|=!(of && (of->text || eq(ty(of),"&str"))) && refers_too(l,in->src1);  /* of a `&str` the views say it */
+                    if (eq(in->str_val,"arg") && !in->int_val) { first=in->src1; on=in->bin_op==TOK_MUT?first:-1; } }
+                else if (in->op==MIR_ASSIGN || in->op==MIR_MOVE) { if (in->src1>=0 && l->f->locals[in->src1].refers) to=in->dst; }
+                else if (in->op==MIR_CALL) {
+                    if (any && constructor(l,in->expr_ref,in->str_val)) to=in->dst;
+                    else if (library_method(l,in->expr_ref,in->str_val)) {
+                        if (first>=0 && l->f->locals[first].refers && one_of_these(in->str_val,through)) to=in->dst;
+                        else if (any && one_of_these(in->str_val,into)) to=on;
+                    }
+                    any=false; first=on=-1;
+                } else if (in->op==MIR_NOP && eq(in->str_val,"aggregate")) { if (any && in->expr_ref && in->expr_ref->kind!=EXPR_STRUCT_LIT) to=in->dst; any=false; }
+                if (to>=0 && !l->f->locals[to].refers) l->f->locals[to].refers=more=true;
             }
         }
     } while (more);
