@@ -2895,6 +2895,17 @@ static bool stays_whole(CG *g,Text name,Expr *block,int i) {
     return true;
 }
 static void end_temporaries(CG *g,Drop *before,Binding *vars,Expr *e);
+/* Whether every value of e is written `&place`, or e does not come back: a name for it is a pointer to that place. */
+static bool lends_places(const Expr *e) {
+    if (!e) return false;
+    if (eq(e->resolved_type,"!")) return true;
+    if (e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) return lends_places(e->tail_expr);
+    if (e->kind==EXPR_IF) return e->else_branch && lends_places(e->then_branch) && lends_places(e->else_branch);
+    if (e->kind==EXPR_MATCH) { for (int i=0;i<e->arm_count;i++) if (!lends_places(e->arms[i].body)) return false; return e->arm_count>0; }
+    if (e->kind!=EXPR_UNARY || e->op!=TOK_AMP || e->is_mut_ref) return false;
+    const Expr *on=operand((Expr *)e);
+    return on && (on->kind==EXPR_IDENT || on->kind==EXPR_FIELD || on->kind==EXPR_INDEX || (on->kind==EXPR_UNARY && on->op==TOK_STAR));
+}
 static Value block(CG *g,Expr *e,Text expected) {
     if (!e) return unit();
     if (e->kind!=EXPR_BLOCK && e->kind!=EXPR_UNSAFE) return eval(g,e,expected);
@@ -2908,6 +2919,7 @@ static Value block(CG *g,Expr *e,Text expected) {
         if (st->kind==STMT_LET) {
             Text t=st->let_type?opened(g,type(g,st->let_type),st->let_type,false):NULL;
             if (!known(t)) t=container_hint(g,e,i,st);
+            if (!known(t) && st->let_pat && st->let_pat->kind==PAT_IDENT && lends_places(st->let_init)) t="&_";
             bool parts=list_of_parts(g,st->let_init) && st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_pat->is_mut && !st->let_mut && !st->let_type && stays_whole(g,st->let_pat->name,e,i);
             if (parts) st->let_init->packed=true;
             Value rhs=st->let_init?eval(g,st->let_init,t):tmp(g,prefer(t,"i64"),NULL);

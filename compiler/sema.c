@@ -257,7 +257,7 @@ static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *
             it->is_linear |= attr(it,"linear");
             one_type(s,it);
             ADD(p->all_enums,p->enum_count,it); break;
-        case ITEM_TYPE_ALIAS: if (it->value_type && !it->generic_count) { it->next_alias=s->aliases; s->aliases=it; } break;
+        case ITEM_TYPE_ALIAS: if (it->value_type) { it->next_alias=s->aliases; s->aliases=it; } break;
         case ITEM_CONST: case ITEM_STATIC: ADD(p->all_consts,p->const_count,it); break;
         case ITEM_USE: if (it->use_path) add_use(s,it,"",it->use_path,strlen(it->use_path)); break;
         case ITEM_IMPL:
@@ -452,6 +452,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     }
     if (eq(want,"Self") || eq(got,"Self") || (*want=='&' && *got=='&' && eq(deref(want),deref(got)) && strncmp(want,"&mut ",5))) return;
     if ((eq(want,"String") && eq(got,"&str")) || (eq(want,"&str") && (eq(got,"String") || eq(got,"&String") || eq(got,"&mut String")))) return;
+    if (*want=='&' && *got=='&' && *deref(want)=='[' && !strrchr(want,';') && eq(deref(got),"Vec") && (strncmp(want,"&mut ",5) || !strncmp(got,"&mut ",5))) return;  /* `&v` as a `&[T]`: what is in it, code generation compares */
     if (*deref(want)=='[' && *deref(got)=='[') {
         char *a=strrchr(want,';'),*b=strrchr(got,';');
         /* Allow [T; N] -> [T] slice coercion or matching [T; N] -> [T; N], never [T] -> [T; N]. */
@@ -1491,7 +1492,10 @@ static char *infer(Sema *s,Expr *e) {
     }
     case EXPR_INDEX:
         a=deref(visit(s,e->lhs)); b=visit(s,e->rhs);
-        if (!unknown(b) && !integer(b)) error(s,"CL3003",e->span,"index must be an integer",NULL);
+        if (!unknown(b) && !integer(b)) {
+            char *k=b; while (*k=='&') k=deref(k);
+            if (!eq(a,"Map") || (!eq(k,"String") && !eq(k,"str") && !unknown(k))) error(s,"CL3003",e->span,eq(a,"Map")?"the key of a map is a text":"index must be an integer",NULL);
+        }
         if (a && *a=='[') return arena_strndup(s->a,a+1,strcspn(a+1,";]"));
         return "_";
     case EXPR_STRUCT_LIT: {
@@ -1844,6 +1848,16 @@ static bool library_type(const char *n) {
     for (int i=0;names[i];i++) if (eq(n,names[i])) return true;
     return !strncmp(n,"Clack",5);
 }
+/* `type R<T> = Result<T, String>;`: what stands on the right, with the types that are given. */
+static TypeExpr *filled(Sema *s,ModuleAst *m,TypeExpr *t,Item *a,TypeExpr **args) {
+    if (!t) return NULL;
+    if (t->kind==TY_PARAM) for (int i=0;i<a->generic_count;i++) if (eq(a->generics[i],t->name)) return args[i];
+    TypeExpr *n=arena_alloc(s->a,sizeof(*n)); *n=*t; n->inner=filled(s,m,t->inner,a,args); n->of_trait=filled(s,m,t->of_trait,a,args);
+    if (t->arg_count) n->args=arena_alloc(s->a,sizeof(*n->args)*(size_t)t->arg_count);
+    for (int i=0;i<t->arg_count;i++) n->args[i]=filled(s,m,t->args[i],a,args);
+    if (n->kind==TY_NAMED) ADD(m->types,m->type_count,n);
+    return n;
+}
 static void one_name_each(Sema *s) {
     types_of_packages(s);
     for (int i=0;i<s->p->module_count;i++) for (int j=0;j<s->p->modules[i]->type_count;j++) {
@@ -1851,11 +1865,19 @@ static void one_name_each(Sema *s) {
         for (int steps=0;t->kind==TY_NAMED && t->name && steps<64;steps++) {
             if (!strncmp(t->name,"std::",5)) break;
             const char *n=last(t->name);
-            Item *it=type_named(s,n),*a=it || t->arg_count?NULL:alias_named(s,n);
+            Item *it=type_named(s,n),*a=it?NULL:alias_named(s,n);
+            if (a && t->arg_count && !a->generic_count) a=NULL;
             if (it) t->name=it->name;
             else if (!a && !library_type(n) && n==t->name) error(s,"CL3003",t->span,"there is no type of this name",n);
             if (!a) break;
-            Span at=t->span; *t=*a->value_type; t->span=at;
+            Span at=t->span;
+            if (a->generic_count) {
+                TypeExpr **args=arena_alloc(s->a,sizeof(*args)*(size_t)a->generic_count); bool all=t->arg_count<=a->generic_count;
+                for (int k=0;k<a->generic_count;k++) { args[k]=k<t->arg_count?t->args[k]:a->generic_defaults[k]?filled(s,s->p->modules[i],a->generic_defaults[k],a,args):NULL; all&=args[k]!=NULL; }
+                if (!all) { error(s,"CL3003",at,"this name for a type takes another number of types",n); break; }
+                *t=*filled(s,s->p->modules[i],a->value_type,a,args);
+            } else *t=*a->value_type;
+            t->span=at;
         }
     }
     for (int i=0;i<s->p->impl_count;i++) {
