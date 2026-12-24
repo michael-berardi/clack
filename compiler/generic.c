@@ -1410,7 +1410,12 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
             if (of && of->kind == TY_INFER && of->name && number(resolve(sum))) try_unify(g, of, sum);  /* `vec![1, 2]` is a list of what is asked for */
             return sum;
         }
-        if (IS("collect")) return gathered(g, e, NULL, item, want, &t) ? t : collected(g, e, item, want);
+        if (IS("collect")) {
+            if (gathered(g, e, NULL, item, want, &t)) return t;
+            bool said = e->targ_count || !want || is_open(resolve(want)); t = collected(g, e, item, want);
+            if (!said) { ADD(e->targs, e->targ_count, t); ADD(g->late, g->late_count, &e->targs[0]); }  /* what is wanted there, for closures.c */
+            return t;
+        }
         if (IS("flatten")) { T *in = plain(item); return element(in) ? vec(g, element(in)) : (is(in, "Option") || is(in, "Result")) && in->arg_count ? vec(g, in->args[0]) : NULL; }
         return NULL;
     }
@@ -1526,9 +1531,18 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->callee = from; e->span = at; e->site = s; ADD(e->args, e->arg_count, of);
         return infer_any(g, e, want);
     }
+    if (eq(n, "slice") && e->of_range && text(base)) { for (int i = 0; i < e->arg_count; ++i) give(g, e->args[i], named(g, "usize", 0, NULL, NULL)); return named(g, "String", 0, NULL, NULL); }
     if (eq(n, "slice") && e->arg_count == 1 && element(base)) { give(g, e->args[0], named(g, "usize", 0, NULL, NULL)); return named(g, "Vec", 1, element(base), NULL); }  /* `v[1..]` */
     if ((eq(n, "as_slice") || eq(n, "as_mut_slice")) && !e->arg_count && element(base)) return ref(g, base, n[3] == 'm');  /* the type checker writes it as `&v` */
+    if (element(base) && callee(e) && (callee(e)->kind == EXPR_CALL || callee(e)->kind == EXPR_IDENT || (callee(e)->kind == EXPR_METHOD_CALL && eq(name_of(callee(e)), "split_by__"))) && g->fn && !in_library(g, g->fn)) {  /* an iterator that was kept, or that a closure gave: it is a list here */
+        static const char *const going[] = {"any","all","count","filter","map","position","find","filter_map","find_map","fold","sum","product","enumerate","zip","chain","skip","take_while","skip_while","map_while","for_each","flat_map","collect","max_by_key","min_by_key","max_by","min_by","rev","cloned","copied","try_for_each","partition","peekable","next",NULL};
+        for (int i = 0; going[i]; ++i) if (eq(n, going[i]) && (callee(e)->kind != EXPR_IDENT || !eq(n, "next")) && !find_method(g, base, n, NULL, &f)) { Expr *of = method_expr(g, callee(e), "into_iter", NULL, e->span); if (e->lhs) e->lhs = of; e->callee = of; T *t = infer(g, of, NULL); return method_on(g, e, t, want, done); }
+    }
     if (eq(n, "split") && e->arg_count == 1 && element(base)) n = e->method_name = e->str_val = "split_by__";  /* `list.split(|x| ..)` */
+    if (eq(n, "iter") && !e->arg_count && is(base, "Option") && base->arg_count && callee(e)) {
+        Expr *of = callee(e); if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, false, of); lent->known = ref(g, base, false); of = lent; }
+        struct Site *s = e->site; Expr *list = method_expr(g, of, "many__", NULL, e->span); *e = *method_expr(g, list, "into_iter", NULL, e->span); e->site = s; return infer_any(g, e, want);
+    }
     if (eq(n, "into_iter") && !e->arg_count && is(base, "Option") && base->arg_count && callee(e)) {  /* a list of one or none */
         struct Site *s = e->site; Expr *list = method_expr(g, callee(e), "many__", NULL, e->span); *e = *method_expr(g, list, "into_iter", NULL, e->span); e->site = s; return infer_any(g, e, want);
     }

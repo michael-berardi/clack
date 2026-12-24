@@ -332,6 +332,8 @@ impl<T: Clone> Vec<T> {
 impl<T: PartialEq> Vec<T> {
     pub fn dedup(&mut self) { let mut i = 1; while i < self.len() { if self[i] == self[i - 1] { self.remove(i); } else { i += 1; } } }
     pub fn starts_with(&self, with: &[T]) -> bool { if with.len() > self.len() { return false; } for i in 0..with.len() { if self[i] != with[i] { return false; } } true }
+    pub fn strip_prefix(&self, with: &[T]) -> Option<Vec<T>> { if self.starts_with(with) { Some(self[with.len()..]) } else { None } }
+    pub fn strip_suffix(&self, with: &[T]) -> Option<Vec<T>> { if self.ends_with(with) { Some(self[..self.len() - with.len()]) } else { None } }
     pub fn ends_with(&self, with: &[T]) -> bool { if with.len() > self.len() { return false; } let at = self.len() - with.len(); for i in 0..with.len() { if self[at + i] != with[i] { return false; } } true }
 }
 impl<T: Ord> Vec<T> {

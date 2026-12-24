@@ -2243,6 +2243,20 @@ static void by_range(Parser *p, Expr *e) {
         return;
     }
 }
+/* `(a..=b).contains(&x)` is `{ let in__ = &x; *in__ >= a && *in__ <= b }`. */
+static Expr *in_range(Parser *p, Expr *range, Expr *x) {
+    Span at = range->span; Expr *b = node(p, EXPR_BLOCK, at), *all = NULL; char *n = arena_strdup(p->arena, "in__");
+    APPEND(p, b->stmts, b->stmt_count, let(p, plain_pattern(p, n, false, at), x, at));
+    for (int i = 0; i < 2; ++i) {
+        Expr *end = i ? range->rhs : range->lhs, *is, *it; if (!end) continue;
+        it = node(p, EXPR_UNARY, at); it->op = TOK_STAR; it->rhs = named(p, n, at);
+        is = node(p, EXPR_BINARY, at); is->op = !i ? TOK_GE : range->range_inclusive ? TOK_LE : TOK_LT; is->lhs = it; is->rhs = end;
+        if (all) { Expr *both = node(p, EXPR_BINARY, at); both->op = TOK_ANDAND; both->lhs = all; both->rhs = is; all = both; } else all = is;
+    }
+    if (!all) { all = node(p, EXPR_BOOL, at); all->bool_val = true; }
+    b->tail_expr = all;
+    return b;
+}
 static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
     Expr *e;
     if (op == TOK_LPAREN) {
@@ -2282,6 +2296,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
             library_name(p, e->method_name);
             arguments(p, e, TOK_RPAREN);
             by_range(p, e);
+            if (left->kind == EXPR_RANGE && e->arg_count == 1 && !strcmp(e->method_name, "contains")) return finish(p, in_range(p, left, e->args[0]));
             finish(p, e);
             { Expr *with = with_parts(p, e); if (with != e) return finish(p, with); }
             if (is_part(left) && clack_mutates_receiver(e->method_name)) diag_add(p->diags, DIAG_ERROR, "CL3008", finish(p, e)->span, part_is_new, NULL);
