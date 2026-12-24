@@ -3518,7 +3518,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             if (eq(in->str_val,"field") && in->expr_ref->kind==EXPR_STRUCT_LIT && may_end(bc,p[x].loans)) captured(bc,in->expr_ref);
             if (eq(in->str_val,"field") && in->part && in->expr_ref->kind==EXPR_STRUCT_LIT && may_end(bc,p[x].loans) && field_static(bc,in->expr_ref->full,in->part) && may_end(bc,as_asked(bc,x,p[x].loans,field_static(bc,in->expr_ref->full,in->part),field_value(in->expr_ref,in->part)))) { not_static(bc,in,-1); return; }
             if (receiver && owner>=0) lends=union_loans(bc,lends,owner_loans);
-            else if (receiver && !pointer && in->bin_op!=TOK_MUT && (f->locals[x].window || (text_seen(bc->l,x) && eq(call_of(in),"as_str"))) && p[x].loans) lends=union_loans(bc,lends,p[x].loans);  /* it lends the place its name stands for */
+            else if (receiver && !pointer && in->bin_op!=TOK_MUT && (f->locals[x].window || (f->locals[x].view && f->locals[x].parts) || (text_seen(bc->l,x) && eq(call_of(in),"as_str"))) && p[x].loans) lends=union_loans(bc,lends,p[x].loans);  /* it lends the place its name stands for */
             else if (receiver) {
                 /* Track receiver borrow only if it can escape into the return value (checked at CALL). */
                 /* A receiver that is itself a reference lends what it refers to, not its own place. */
