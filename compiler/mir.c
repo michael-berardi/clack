@@ -2749,7 +2749,8 @@ static State *next_waiting(Borrow *bc) {
     }
     return NULL;
 }
-/* Each block after all that lead to it, but for the ways back of loops. */
+/* Each block after all that lead to it, but for the ways back of loops; and what is in a loop before what comes after it, or each loop
+ * would have all that follows looked at once more. */
 static void in_order(Borrow *bc) {
     MirFunc *f=bc->l->f; int n=f->block_count,put=n,top=0; Arena *a=bc->l->a;
     int *stack=arena_alloc(a,sizeof(int)*(size_t)(n+1)); unsigned char *been=arena_alloc(a,(size_t)n+1); memset(been,0,(size_t)n+1);
@@ -2758,7 +2759,7 @@ static void in_order(Borrow *bc) {
     bc->waiting=arena_alloc(a,sizeof(State *)*(size_t)n); memset(bc->waiting,0,sizeof(State *)*(size_t)n);
     stack[top++]=0; been[0]=1;
     while (top) {
-        MirBlock *b=&f->blocks[stack[top-1]]; int to[2]={b->target_true,b->target_false},next=-1;
+        MirBlock *b=&f->blocks[stack[top-1]]; int to[2]={b->target_false,b->target_true},next=-1;
         while (been[b->id]<=2 && next<0) { int t=to[been[b->id]++-1]; if (t>=0 && !been[t]) next=t; }
         if (next>=0) { been[next]=1; stack[top++]=next; continue; }
         put--; bc->order[b->id]=put; bc->block_at[put]=b->id; top--;
