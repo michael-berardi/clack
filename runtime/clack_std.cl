@@ -893,7 +893,7 @@ impl Content for String { fn size__(&self) -> usize { self.len() } fn byte__(&se
 
 #[derive(Clone)]
 pub struct Cursor<T> { inner: T, pos: u64, seen: Seen }
-impl<T: Debug> Debug for Cursor<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("Cursor {{ inner: {:?}, pos: {} }}", self.inner, self.pos)) } }
+impl<T: Debug> Debug for Cursor<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.debug_struct("Cursor").field("inner", &self.inner).field("pos", &self.pos).finish() } }
 
 impl<T> Cursor<T> {
     pub fn new(inner: T) -> Cursor<T> { Cursor { inner: inner, pos: 0, seen: std__seen() } }
@@ -2017,7 +2017,7 @@ impl<T> Clone for Arc<T> { fn clone(&self) -> Arc<T> { clack_std_count_add(self.
 impl<T> Drop for Arc<T> { fn drop(&mut self) { if !clack_std_count_drop(self.n, 0) { self.v.forget__(); } } }
 impl<T: PartialEq> PartialEq for Arc<T> { fn eq(&self, other: &Arc<T>) -> bool { self.v[0] == other.v[0] } }
 impl<T: Display> Display for Arc<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
-impl<T: Debug> Debug for Arc<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("{:?}", self.v[0])) } }
+impl<T: Debug> Debug for Arc<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
 impl<T: Default> Default for Arc<T> { fn default() -> Arc<T> { Arc::new(Default::default()) } }
 
 pub struct Weak<T> { v: Vec<T>, n: i64 }
@@ -2056,7 +2056,7 @@ impl<T> Mutex<T> {
 }
 impl<T> Drop for Mutex<T> { fn drop(&mut self) { clack_std_lock_drop(self.m); } }
 impl<T: Default> Default for Mutex<T> { fn default() -> Mutex<T> { Mutex::new(Default::default()) } }
-impl<T: Debug> Debug for Mutex<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("Mutex {{ data: {:?}, poisoned: false, .. }}", self.v[0])) } }
+impl<T: Debug> Debug for Mutex<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.debug_struct("Mutex").field("data", &self.v[0]).field("poisoned", &false).finish_non_exhaustive() } }
 
 #[pointer]
 pub struct MutexGuard<T> { v: Vec<T>, m: i64 }
@@ -2064,7 +2064,7 @@ pub struct MutexGuard<T> { v: Vec<T>, m: i64 }
 //@name std::sync::RwLockWriteGuard MutexGuard
 impl<T> Drop for MutexGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_lock_give(self.m); } }
 impl<T: Display> Display for MutexGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
-impl<T: Debug> Debug for MutexGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("{:?}", self.v[0])) } }
+impl<T: Debug> Debug for MutexGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
 
 pub struct RwLock<T> { v: Vec<T>, m: i64 }
 
@@ -2144,7 +2144,7 @@ pub struct TaskGuard<T> { v: Vec<T>, m: i64 }
 //@name std::task::RwLockWriteGuard TaskGuard
 impl<T> Drop for TaskGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_gate_give(self.m); } }
 impl<T: Display> Display for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
-impl<T: Debug> Debug for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("{:?}", self.v[0])) } }
+impl<T: Debug> Debug for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
 
 // Stops a task, and does not keep it from being forgotten.
 pub struct AbortHandle { t: i64 }
@@ -2586,7 +2586,7 @@ impl<T: Default> Cell<T> { pub fn take(&self) -> T { self.replace(Default::defau
 impl<T: Default> Default for Cell<T> { fn default() -> Cell<T> { Cell::new(Default::default()) } }
 impl<T: Clone> Clone for Cell<T> { fn clone(&self) -> Cell<T> { Cell::new(self.v[0].clone()) } }
 impl<T: PartialEq> PartialEq for Cell<T> { fn eq(&self, other: &Cell<T>) -> bool { self.v[0] == other.v[0] } }
-impl<T: Debug> Debug for Cell<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("Cell {{ value: {:?} }}", self.v[0])) } }
+impl<T: Debug> Debug for Cell<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.debug_struct("Cell").field("value", &self.v[0]).finish() } }
 
 // `lent` holds one number: how many borrow() are out, or -1 while a borrow_mut() is.
 pub struct RefCell<T> { v: Vec<T>, lent: Vec<i64> }
@@ -2612,7 +2612,7 @@ impl<T: Default> RefCell<T> { pub fn take(&self) -> T { self.replace(Default::de
 impl<T: Default> Default for RefCell<T> { fn default() -> RefCell<T> { RefCell::new(Default::default()) } }
 impl<T: Clone> Clone for RefCell<T> { fn clone(&self) -> RefCell<T> { RefCell::new(self.v[0].clone()) } }
 impl<T: PartialEq> PartialEq for RefCell<T> { fn eq(&self, other: &RefCell<T>) -> bool { self.v[0] == other.v[0] } }
-impl<T: Debug> Debug for RefCell<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { if self.lent[0] < 0 { f.write_str("RefCell { value: <borrowed> }") } else { f.write_str(&format!("RefCell {{ value: {:?} }}", self.v[0])) } } }
+impl<T: Debug> Debug for RefCell<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { if self.lent[0] < 0 { f.write_str("RefCell { value: <borrowed> }") } else { f.debug_struct("RefCell").field("value", &self.v[0]).finish() } } }
 
 pub fn thread__with<T, R>(x: &T, f: impl FnOnce(&T) -> R) -> R { f(x) }
 pub fn thread__with_borrow<T, R>(x: &RefCell<T>, f: impl FnOnce(&T) -> R) -> R { let held = x.borrow(); f(&held.v[0]) }
@@ -2622,12 +2622,12 @@ pub fn thread__with_borrow_mut<T, R>(x: &RefCell<T>, f: impl FnOnce(&mut T) -> R
 pub struct Ref<T> { v: Vec<T>, lent: Vec<i64> }
 impl<T> Drop for Ref<T> { fn drop(&mut self) { std__lend(&self.lent, -1); self.v.forget__(); self.lent.forget__(); } }
 impl<T: Display> Display for Ref<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
-impl<T: Debug> Debug for Ref<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("{:?}", self.v[0])) } }
+impl<T: Debug> Debug for Ref<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
 #[pointer]
 pub struct RefMut<T> { v: Vec<T>, lent: Vec<i64> }
 impl<T> Drop for RefMut<T> { fn drop(&mut self) { std__lend(&self.lent, 1); self.v.forget__(); self.lent.forget__(); } }
 impl<T: Display> Display for RefMut<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
-impl<T: Debug> Debug for RefMut<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("{:?}", self.v[0])) } }
+impl<T: Debug> Debug for RefMut<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
 
 //@mod std::sync::atomic
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3052,9 +3052,7 @@ impl<K, V: PartialEq> PartialEq for HashMap<K, V> {
 }
 impl<K: Debug, V: Debug> Debug for HashMap<K, V> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> {
-        let mut s = "{".to_string();
-        for i in 0..self.keys.len() { if i > 0 { s.push_str(", "); } s.push_str(&format!("{:?}: {:?}", self.keys[i], self.vals[i])); }
-        s.push_str("}"); f.write_str(&s)
+        let mut all = f.debug_map(); for i in 0..self.keys.len() { all.entry(&self.keys[i], &self.vals[i]); } all.finish()
     }
 }
 
@@ -3111,13 +3109,12 @@ impl<T> HashSet<T> {
 impl<T> Default for HashSet<T> { fn default() -> HashSet<T> { HashSet::new() } }
 impl<T: Clone> Clone for HashSet<T> { fn clone(&self) -> HashSet<T> { HashSet { m: self.m.clone() } } }
 impl<T> PartialEq for HashSet<T> { fn eq(&self, other: &HashSet<T>) -> bool { self.len() == other.len() && self.is_subset(other) } }
-impl<T: Debug> Debug for HashSet<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&std__braces(&self.m.keys)) } }
+impl<T: Debug> Debug for HashSet<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.debug_set().entries(self.m.keys.iter()).finish() } }
 impl<T> FromIterator<T> for HashSet<T> { fn from_iter<I: Iterator<Item = T>>(it: I) -> HashSet<T> { let mut s: HashSet<T> = HashSet::new(); let mut it = it; while let Some(x) = it.next() { s.insert(x); } s } }
 impl<T: Clone> BitAnd for &HashSet<T> { type Output = HashSet<T>; fn bitand(self, other: &HashSet<T>) -> HashSet<T> { let mut s: HashSet<T> = HashSet::new(); for x in self.intersection(other) { s.insert((*x).clone()); } s } }
 impl<T: Clone> BitOr for &HashSet<T> { type Output = HashSet<T>; fn bitor(self, other: &HashSet<T>) -> HashSet<T> { let mut s: HashSet<T> = HashSet::new(); for x in self.union(other) { s.insert((*x).clone()); } s } }
 impl<T: Clone> BitXor for &HashSet<T> { type Output = HashSet<T>; fn bitxor(self, other: &HashSet<T>) -> HashSet<T> { let mut s: HashSet<T> = HashSet::new(); for x in self.symmetric_difference(other) { s.insert((*x).clone()); } s } }
 impl<T: Clone> Sub for &HashSet<T> { type Output = HashSet<T>; fn sub(self, other: &HashSet<T>) -> HashSet<T> { let mut s: HashSet<T> = HashSet::new(); for x in self.difference(other) { s.insert((*x).clone()); } s } }
-fn std__braces<T: Debug>(all: &Vec<T>) -> String { let mut s = "{".to_string(); for i in 0..all.len() { if i > 0 { s.push_str(", "); } s.push_str(&format!("{:?}", all[i])); } s.push_str("}"); s }
 
 // The greatest first. The order inside is that of Rust's own, step by step.
 #[derive(Clone)]
@@ -3159,7 +3156,7 @@ impl<T> BinaryHeap<T> {
     pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) { let mut f = f; let mut kept: Vec<T> = Vec::new(); for x in self.drain() { if f(&x) { kept.push(x); } } *self = BinaryHeap::from(kept); }
 }
 impl<T> Default for BinaryHeap<T> { fn default() -> BinaryHeap<T> { BinaryHeap::new() } }
-impl<T: Debug> Debug for BinaryHeap<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("{:?}", self.v)) } }
+impl<T: Debug> Debug for BinaryHeap<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v, &f.spec)) } }
 impl<T> FromIterator<T> for BinaryHeap<T> { fn from_iter<I: Iterator<Item = T>>(it: I) -> BinaryHeap<T> { let mut v: Vec<T> = Vec::new(); let mut it = it; while let Some(x) = it.next() { v.push(x); } BinaryHeap::from(v) } }
 
 // Keys in order, found by halving.
@@ -3223,9 +3220,7 @@ impl<K: Clone, V: Clone> Clone for BTreeMap<K, V> { fn clone(&self) -> BTreeMap<
 impl<K: PartialEq, V: PartialEq> PartialEq for BTreeMap<K, V> { fn eq(&self, other: &BTreeMap<K, V>) -> bool { self.keys == other.keys && self.vals == other.vals } }
 impl<K: Debug, V: Debug> Debug for BTreeMap<K, V> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> {
-        let mut s = "{".to_string();
-        for i in 0..self.keys.len() { if i > 0 { s.push_str(", "); } s.push_str(&format!("{:?}: {:?}", self.keys[i], self.vals[i])); }
-        s.push_str("}"); f.write_str(&s)
+        let mut all = f.debug_map(); for i in 0..self.keys.len() { all.entry(&self.keys[i], &self.vals[i]); } all.finish()
     }
 }
 impl<K, V> FromIterator<(K, V)> for BTreeMap<K, V> { fn from_iter<I: Iterator<Item = (K, V)>>(it: I) -> BTreeMap<K, V> { let mut m: BTreeMap<K, V> = BTreeMap::new(); let mut it = it; while let Some((k, v)) = it.next() { m.insert(k, v); } m } }
@@ -3283,7 +3278,7 @@ impl<T: Clone> Sub for &BTreeSet<T> { type Output = BTreeSet<T>; fn sub(self, ot
 impl<T> Default for BTreeSet<T> { fn default() -> BTreeSet<T> { BTreeSet::new() } }
 impl<T: Clone> Clone for BTreeSet<T> { fn clone(&self) -> BTreeSet<T> { BTreeSet { m: self.m.clone() } } }
 impl<T: PartialEq> PartialEq for BTreeSet<T> { fn eq(&self, other: &BTreeSet<T>) -> bool { self.m.keys == other.m.keys } }
-impl<T: Debug> Debug for BTreeSet<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&std__braces(&self.m.keys)) } }
+impl<T: Debug> Debug for BTreeSet<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.debug_set().entries(self.m.keys.iter()).finish() } }
 impl<T> FromIterator<T> for BTreeSet<T> { fn from_iter<I: Iterator<Item = T>>(it: I) -> BTreeSet<T> { let mut s: BTreeSet<T> = BTreeSet::new(); let mut it = it; while let Some(x) = it.next() { s.insert(x); } s } }
 
 // The first `gone` places of `v` are of what was taken from the front; they go once they are half of it.
@@ -3341,7 +3336,7 @@ impl<T: PartialEq> VecDeque<T> { pub fn contains(&self, x: &T) -> bool { for y i
 impl<T> Default for VecDeque<T> { fn default() -> VecDeque<T> { VecDeque::new() } }
 impl<T: Clone> Clone for VecDeque<T> { fn clone(&self) -> VecDeque<T> { VecDeque { v: self.v.clone(), gone: self.gone } } }
 impl<T: PartialEq> PartialEq for VecDeque<T> { fn eq(&self, other: &VecDeque<T>) -> bool { if self.len() != other.len() { return false; } for i in 0..self.len() { if self.v[self.gone + i] != other.v[other.gone + i] { return false; } } true } }
-impl<T: Debug> Debug for VecDeque<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { let mut all: Vec<&T> = Vec::new(); for x in self.iter() { all.push(x); } f.write_str(&format!("{:?}", all)) } }
+impl<T: Debug> Debug for VecDeque<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { let mut all: Vec<&T> = Vec::new(); for x in self.iter() { all.push(x); } f.write_str(&debug_like__(&all, &f.spec)) } }
 impl<T> FromIterator<T> for VecDeque<T> { fn from_iter<I: Iterator<Item = T>>(it: I) -> VecDeque<T> { let mut d: VecDeque<T> = VecDeque::new(); let mut it = it; while let Some(x) = it.next() { d.push_back(x); } d } }
 pub struct Queued<T> { d: &VecDeque<T>, i: usize, end: usize }
 impl<T> Iterator for Queued<T> { type Item = &T; fn next(&mut self) -> Option<&T> { if self.i >= self.end { return None; } self.i += 1; self.d.get(self.i - 1) } }

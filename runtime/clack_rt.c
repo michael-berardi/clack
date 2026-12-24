@@ -738,6 +738,14 @@ static bool unseen(uint32_t c) {
     for (size_t i = 0; i < sizeof all / sizeof *all && c >= all[i][0]; ++i) if (c <= all[i][1]) return true;
     return false;
 }
+/* The text with four spaces after each end of a line: a part of what `{:#?}` writes. */
+void clack_str_push_further_in(ClackString *s, ClackString text) {
+    size_t at = 0;
+    for (size_t i = 0; i < text.len; i++) if (text.data[i] == '\n') {
+        clack_str_push_len(s, text.data + at, i + 1 - at); clack_str_push_len(s, "    ", 4); at = i + 1;
+    }
+    clack_str_push_len(s, text.data + at, text.len - at);
+}
 ClackString clack_str_quoted(ClackString s) {
     ClackString out = str_buffer(size_add(s.len, 2));
     clack_str_push_char(&out, '"');

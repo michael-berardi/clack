@@ -356,6 +356,7 @@ static inline void clack_str_push_rune(ClackString *s, uint32_t c) {
 }
 ClackString clack_str_from_char(uint32_t c);
 static inline void clack_str_push_str(ClackString *s, ClackString other) { clack_str_push_len(s, other.data, other.len); }
+void clack_str_push_further_in(ClackString *s, ClackString text);
 void clack_str_own(CLACK_LENT ClackString *s);
 /* The room stays. Text of the program (no room of its own) is not written to. */
 static inline void clack_str_clear(ClackString *s) {
