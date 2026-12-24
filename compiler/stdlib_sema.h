@@ -183,7 +183,7 @@ static void std_names(Sema *s) {
         }
         for (int j=0;j<m->pat_count;j++) {
             const StdName *e=std_entry(s,std_whole(s,m->file_id,m->pats[j]->name),&rest);
-            if (std_type(e) && !*rest) { m->pats[j]->name=e->as; std_speaks(s,m->file_id); }
+            if (std_type(e) && !*rest) { if (m->pats[j]->variant==m->pats[j]->name) m->pats[j]->variant=e->as; m->pats[j]->name=e->as; std_speaks(s,m->file_id); }
         }
     }
     for (int i=0;i<p->impl_count;i++) {
