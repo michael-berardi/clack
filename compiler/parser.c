@@ -762,6 +762,11 @@ static Expr *spawn_of(Parser *p, Expr *body, bool moves, Span at) {
     e->spawns = true;
     return e;
 }
+/* `?` and `return` belong to the function around, and what stands here runs in a function of its own. */
+static void no_exits(Parser *p, bool some, Expr *at) {
+    if (some) diag_add(p->diags, DIAG_ERROR, "CL2001", at->span, "`?` and `return` cannot stand here, outside of an `async` block",
+        "Take the value out before, or write `async { .. }` around it: they go to the end of that block then.");
+}
 /* `task::spawn(work(a.clone()))`: the arguments are worked out here, as they are where a future is made, and the call
  * runs in the task. */
 static Expr *spawned(Parser *p, Expr *call) {
@@ -775,6 +780,10 @@ static Expr *spawned(Parser *p, Expr *call) {
                 (a->kind == EXPR_UNARY && a->op == TOK_AMP)) continue;
             arg->args[i] = named(p, add_value(p, before, "arg", a), a->span);
         }
+    bool leaves = false;
+    for (Expr *e = arg->kind == EXPR_BLOCK || arg->kind == EXPR_CLOSURE ? NULL : arg; e && !leaves; e = e->callee ? e->callee : e->lhs)
+        leaves = e->kind == EXPR_TRY || e->kind == EXPR_RETURN;
+    no_exits(p, leaves, arg);
     call->args[0] = lift(p, arg, true);
     call->callee = path_to(p, "std", "task", call->callee->path_segs[call->callee->path_len - 1], call->callee->span);
     call->spawns = true;
@@ -844,7 +853,9 @@ static Expr *selected(Parser *p, Span at) {
         if (n == 32) fail(p, "select! takes at most 32 arms");
         pats[n] = pattern(p);
         expect(p, TOK_EQ);
+        int before = p->exits;
         futures[n] = expression(p);
+        no_exits(p, p->exits != before, futures[n]);
         if (kind(p) != TOK_FATARROW) fail(p, "expected `=>`; select! has no guards");
         take(p);
         bodies[n] = expression(p);
@@ -974,12 +985,16 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         e->kind = EXPR_MACRO_CALL;
         e->method_name = seg;
         e->op = kind(p);
+        int before = p->exits;
         if (eat(p, TOK_LPAREN)) arguments(p, e, TOK_RPAREN);
         else if (eat(p, TOK_LBRACE)) arguments(p, e, TOK_RBRACE);
         else if (eat(p, TOK_LBRACKET)) arguments(p, e, TOK_RBRACKET);
         else fail(p, "expected a delimited macro argument list");
         names_in_text(p, e);
-        if (!strcmp(seg, "join") && e->op == TOK_LPAREN) return joined(p, finish(p, e));
+        if (!strcmp(seg, "join") && e->op == TOK_LPAREN) {
+            no_exits(p, p->exits != before, e);
+            return joined(p, finish(p, e));
+        }
     } else if (allow_struct && eat(p, TOK_LBRACE)) struct_lit(p, e);
     if (e->path_len || e->kind == EXPR_STRUCT_LIT) APPEND(p, p->module->paths, p->module->path_count, e);
     return finish(p, e);
@@ -1241,8 +1256,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         if (e->arg_count == 1 && (is_task_path(left, "spawn") || is_task_path(left, "spawn_blocking")))
             return spawned(p, finish(p, e));
         if (e->arg_count == 2 && is_task_path(left, "timeout")) {
-            if (p->exits != before) diag_add(p->diags, DIAG_ERROR, "CL2001", finish(p, e)->span,
-                "`?` and `return` cannot stand inside task::timeout; put the operation into an `async fn`", NULL);
+            no_exits(p, p->exits != before, finish(p, e));
             return timed(p, finish(p, e));
         }
     } else if (op == TOK_DOT && kind(p) == TOK_IDENT && text_is(look(p, 0), "await") && look(p, 1)->kind != TOK_LPAREN) {

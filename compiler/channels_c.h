@@ -76,25 +76,29 @@ static Text sync_gives(CG *g,Text s,Text t) {
 }
 /* Whether a value of this type has the end of a channel in it, a reference, or a receiver that knows how far it has read. */
 typedef enum { ENDS, REFERENCES, READERS } Inside;
-static bool has_inside(CG *g,Text t,Inside what,int depth) {
+typedef struct Seen_type { Text type; struct Seen_type *next; } Seen_type;
+static bool inside(CG *g,Text t,Inside what,Seen_type **seen) {
     if (!t) return false;
     if (*t=='&') return what==REFERENCES;
     if (clack_is_sync_type(t)) return what==ENDS || (what==READERS && (generic(t,"BroadcastReceiver") || generic(t,"WatchReceiver")));
-    if (depth>16 || generic(t,"JoinHandle")) return false;
-    for (int i=0;arg(g,t,i);i++) if (has_inside(g,arg(g,t,i),what,depth+1)) return true;
+    if (generic(t,"JoinHandle")) return false;
+    for (int i=0;arg(g,t,i);i++) if (inside(g,arg(g,t,i),what,seen)) return true;
     Item *it=user_type(g,t);
     if (!it) return false;
-    for (int i=0;i<it->field_count;i++) if (has_inside(g,type(g,it->fields[i].type),what,depth+1)) return true;
+    for (Seen_type *s=*seen;s;s=s->next) if (eq(s->type,t)) return false;
+    Seen_type *s=arena_alloc(&g->mem,sizeof *s); *s=(Seen_type){t,*seen}; *seen=s;
+    for (int i=0;i<it->field_count;i++) if (inside(g,type(g,it->fields[i].type),what,seen)) return true;
     for (int i=0;i<it->variant_count;i++) {
         EnumVariant *v=&it->variants[i];
-        for (int j=0;j<v->tuple_count;j++) if (has_inside(g,type(g,v->tuple_types[j]),what,depth+1)) return true;
-        for (int j=0;j<v->struct_field_count;j++) if (has_inside(g,type(g,v->struct_fields[j].type),what,depth+1)) return true;
+        for (int j=0;j<v->tuple_count;j++) if (inside(g,type(g,v->tuple_types[j]),what,seen)) return true;
+        for (int j=0;j<v->struct_field_count;j++) if (inside(g,type(g,v->struct_fields[j].type),what,seen)) return true;
     }
     return false;
 }
+static bool has_inside(CG *g,Text t,Inside what) { Seen_type *seen=NULL; return inside(g,t,what,&seen); }
 /* The ends of channels in v are held by this thread from now on, or by none. */
 static void own(CG *g,Value v,Text mine) {
-    if (!has_inside(g,v.type,ENDS,0)) return;
+    if (!has_inside(g,v.type,ENDS)) return;
     if (clack_is_sync_type(v.type)) line(g,"clack_sync_own(%s, %s);",v.code,mine);
     else line(g,"%s(&%s, %s);",glue(g,v.type,OWN),v.code,mine);
 }
@@ -118,7 +122,7 @@ static Value open_channel(CG *g,Expr *e,const Builtin *b,Text want) {
     } else if (f->args) room=fmt(g,"(int64_t)%s",eval(g,e->args[0],"usize").code);
     if (!t) t=open_type(g,e,200,"_");
     if (unsaid(t)) { error(g,e->span,fmt(g,"what this channel carries is not known here; write it: `%s%s::<T>(..)`",of,name)); return unit(); }
-    if (has_inside(g,t,REFERENCES,0)) { error(g,e->span,fmt(g,"a channel cannot carry %s: it holds a reference, which may be gone when the value arrives",t)); return unit(); }
+    if (has_inside(g,t,REFERENCES)) { error(g,e->span,fmt(g,"a channel cannot carry %s: it holds a reference, which may be gone when the value arrives",t)); return unit(); }
     Text all=sync_gives(g,f->gives,t);
     Value r=tmp(g,all,NULL);
     line(g,"%s.f0 = clack_sync_open(%s, %s, %s, %s, &%s.f1);",r.code,f->symbol,room,open_itself(t)?"NULL":ops_of(g,t),first,r.code);

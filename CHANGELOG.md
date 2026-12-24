@@ -3,12 +3,14 @@
 ## Unreleased
 
 ### Added
-- **`async fn`, `async` blocks and `.await`,** as ordinary code that waits where it stands, and **`std::task`**: `spawn`, `spawn_blocking`, `timeout`, `join`, `abort`, `is_finished`, with `join!` and `select!`. A task that is aborted, or whose time is up, leaves at its next waiting point and releases what it holds. Waits on sockets, processes, channels, sleeps and HTTP requests are cut short. [What differs from tokio](docs/async.md).
+- **`async fn`, `async` blocks and `.await`,** as ordinary code that waits where it stands, and **`std::task`**: `spawn`, `spawn_blocking`, `timeout`, `join`, `abort`, `is_finished`, with `join!` and `select!`. A task that is aborted, or whose time is up, leaves at its next waiting point and releases what it holds. Waits on sockets, processes, channels, sleeps and HTTP requests are cut short. [What differs from tokio](docs/async.md). `?` and `return` in an `async` block go to its end. A panic in a task is an `Err` for who waits for it, and the program goes on.
+- **Channels of any type and semaphores for tasks**: `std::task::mpsc`, `oneshot`, `broadcast`, `watch` and `Semaphore`, with tokio's names. What a task still holds of them when it panics is released.
+- `drop(x)` releases a value at once.
 - **`http::send`** with time limits, bearer and basic authorization, query and form fields, redirects, `https_only`, a size limit and downloads to a file. `HttpResponse` has a new field, `error_kind`, which tells time-outs, connection failures, TLS failures and error statuses apart.
 - `#[tokio::test]` marks a test.
 
 ### Changed
-- HTTP connections use TLS 1.2 or newer.
+- HTTP connections use TLS 1.2 or newer, and an address with a control character or a space in it is refused.
 
 ## v0.6.2 (2026-12-23)
 

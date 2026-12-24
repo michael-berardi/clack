@@ -33,31 +33,73 @@ async fn main() {
 | `tokio::time::sleep(d)`, `interval` | `std::time::sleep_ms(milliseconds)`, in a loop for an interval |
 | `join!(a, b)` | `join!(a, b)`, gives a tuple |
 | `select! { x = a => .., }` | the same, with `biased;`, without guards and `else` |
-| `mpsc`, `oneshot` | `std::sync::channel_new`, `channel_send`, `channel_recv` |
+| `sync::mpsc::channel::<T>(n)`, `unbounded_channel` | `std::task::mpsc`, the same names |
+| `sync::oneshot`, `broadcast`, `watch` | `std::task::oneshot`, `broadcast`, `watch` |
+| `sync::Semaphore` | `std::task::Semaphore`, also `static GATE: Semaphore = Semaphore::const_new(4);` |
 | `tokio::process`, `tokio::net`, `tokio::fs` | `std::process`, `std::net`, `std::fs` |
 
 `task::spawn`, `spawn_blocking` and `timeout` need no `use`; write `use std::task;` for `task::join`.
 
+`?` and `return` in an `async` block go to the end of that block, as in Rust. Where the block does not say its whole type, write it: `let r: Result<i64, String> = async { .. }.await;`.
+
+## Channels and semaphores
+
+```rust
+use std::task::{mpsc, oneshot};
+
+enum Job { Double(i64, oneshot::Sender<i64>) }
+
+async fn work(mut jobs: mpsc::Receiver<Job>) {
+    while let Some(job) = jobs.recv().await {
+        match job { Job::Double(n, back) => { let _ = back.send(n * 2); } }
+    }
+}
+
+async fn main() {
+    let (tx, rx) = mpsc::channel(16);
+    task::spawn(work(rx));
+    let (back, answer) = oneshot::channel();
+    tx.send(Job::Double(21, back)).await.unwrap();
+    println!("{:?}", answer.await);
+}
+```
+
+| type | methods |
+|---|---|
+| `mpsc::Sender<T>`, `UnboundedSender<T>` | `send` (waits while the channel is full), `try_send`, `is_closed`, `closed`, `clone` |
+| `mpsc::Receiver<T>`, `UnboundedReceiver<T>` | `recv` gives `Option<T>`, `try_recv`, `close`, `len`, `is_empty` |
+| `oneshot::Sender<T>`, `Receiver<T>` | `send` gives the value back in `Err` if no one listens; `rx.await`, `try_recv`, `close` |
+| `broadcast::Sender<T>`, `Receiver<T>` | `send`, `subscribe`, `receiver_count`; `recv`, `try_recv`, `resubscribe` |
+| `watch::Sender<T>`, `Receiver<T>` | `send`, `borrow`, `subscribe`; `changed`, `has_changed`, `borrow`, `borrow_and_update` |
+| `Semaphore` | `acquire`, `acquire_many`, `try_acquire`, `add_permits`, `available_permits`, `close`; the permit goes back when it is dropped, or with `drop(permit)` |
+
+Errors are texts, the ones tokio shows: `channel closed`, `no available capacity`, `channel empty`, `channel lagged by 3`, `semaphore closed`. `borrow` gives a copy of the value, so `*rx.borrow()` and `rx.borrow().clone()` are the same. A `Semaphore` is shared with `clone`, without an `Arc`.
+
+What a channel carries is told by the first thing that is sent, also from inside a task. Where nothing tells, write `mpsc::channel::<T>(n)`. A channel cannot carry a reference, or a struct with one in it.
+
 ## Waiting points
 
-A task is stopped, by `abort` or because time is up, only where it waits: at `.await`, and in `sleep_ms`, `channel_recv`, `net::read`, `write`, `tcp_accept`, `tcp_connect`, `process::run`, `run_timeout`, `pipe_read_line`, `pipe_wait`, `http` requests, and waiting for another task. It leaves there: nothing after that point runs, and what it holds is released. A request that is stopped is dropped, and a program started with `process::run` or `run_timeout` is ended.
+A task is stopped, by `abort` or because time is up, only where it waits: at `.await`, and in `sleep_ms`, `channel_recv`, `send`, `recv`, `acquire` and `changed` of the channels above, `net::read`, `write`, `tcp_accept`, `tcp_connect`, `process::run`, `run_timeout`, `pipe_read_line`, `pipe_wait`, `http` requests, and waiting for another task. It leaves there: nothing after that point runs, and what it holds is released. A `std::sync` mutex it still held is unlocked. A request that is stopped is dropped, and a program started with `process::run` or `run_timeout` is ended.
 
 ## Where it differs from tokio
 
 - A future is not a value that waits to be run. `let a = fetch();` runs `fetch` there and then, and `a.await` only gives what it returned. To run two at the same time, use `join!` or `task::spawn`. `task::timeout`, `spawn`, `join!` and `select!` do delay what is written inside them.
 - Every task is a thread. 2000 waiting tasks use about 40 MB and no CPU. There is no limit of worker threads, and no work is moved between them.
 - What a task uses of the function around it becomes its own, as with `async move`; `join!` and `select!` arms get copies, so a change there is not seen outside. A task cannot change a `&mut` of the caller.
-- `?` and `return` cannot stand in an `async` block that runs where it is written, nor inside `task::timeout`. Put it into an `async fn`.
+- `?` and `return` cannot stand in an operation given to `task::timeout`, `spawn`, `join!` or `select!`, except in an `async` block there.
 - What a task returns has to be known. Where it is not, write `let h: JoinHandle<T> = ..`.
 - `task::timeout` cannot interrupt computing, a `mutex_lock`, `process::shell`, `io::read_line`, `fs` or the lookup of a host name. It reports `Err` only if a wait was cut short.
 - `select!`: the first arm that takes something (a message, a connection, data) or finishes wins, and the others are stopped before its branch runs. A losing arm takes nothing from a channel or a socket. The pattern has to match every value.
-- A panic in a task ends the program. When `main` returns, tasks end with it.
-- Channels carry `String`, have no size limit, and every receiver of one channel takes from the same queue. There is no `Notify`, `broadcast`, `watch` or `Semaphore`.
+- A panic in a task is an `Err` for who waits for it (`task panicked: ..`), and the program goes on. The locks, permits and ends of channels the task held are released. Its memory, and files and sockets it had open, are not. In `join!` and `select!` the panic goes on in the caller. A panic in `main`, in a `std::thread` or for lack of memory ends the program.
+- When `main` returns, tasks end with it.
+- A task or an arm cannot use a struct that holds a reference. Nor can an arm use a `broadcast` or `watch` receiver inside a struct: take it out into a variable first.
+- There is no `Notify`, `JoinSet` or `RwLock`. For a set of tasks, keep the handles in a `Vec`, or let each task send its result into one `mpsc` channel and take them as they come.
+- The older channels of `std::sync` (`channel_new`) carry `String`, and all receivers take from one queue.
 - Tasks need macOS or Linux.
 
 ## HTTP
 
-`http::send(method, url, headers_json, body, options_json)` gives an `HttpResponse` with `status`, `ok`, `headers`, `body`, `error` and `error_kind`. `ok` means a response arrived, also for 404. Certificates and host names are always checked, and TLS is 1.2 or newer.
+`http::send(method, url, headers_json, body, options_json)` gives an `HttpResponse` with `status`, `ok`, `headers`, `body`, `error` and `error_kind`. `ok` means a response arrived, also for 404. Certificates and host names are always checked, and TLS is 1.2 or newer. Line breaks in a header, an address, `bearer` or `user_agent` are refused.
 
 | option | meaning |
 |---|---|
@@ -65,7 +107,7 @@ A task is stopped, by `abort` or because time is up, only where it waits: at `.a
 | `bearer`, `basic_user`, `basic_password` | authorization; not sent on to another host |
 | `query`, `form` | objects of texts, numbers and booleans, encoded for you |
 | `user_agent`, `no_proxy`, `resolve` | `resolve` takes `["host:port:address"]` |
-| `redirects` | how many to follow; 0 by default, unlike reqwest |
+| `redirects` | how many to follow; 0 by default, unlike reqwest. `Authorization` and `Cookie` are not sent on to another host; other headers of yours, such as `X-Api-Key`, are, as in reqwest |
 | `https_only` | refuse `http`, also after a redirect |
 | `max_bytes` | refuse a longer response |
 | `save_to` | write a 2xx body to this file (readable by you only); it appears only when complete |
@@ -74,4 +116,4 @@ A JSON body is text with a `Content-Type` header, or use `http::post_json`. An u
 
 `error_kind` is empty, `status` (400 or higher), `timeout` (also while connecting), `connect`, `tls`, `redirect`, `protocol`, `too_large`, `cancelled`, `invalid` or `other`.
 
-Not there: multipart uploads, reading a response body piece by piece (use `save_to`, or `sse_open` for event streams), cookies, and a client that keeps connections open between requests.
+Not there: compressed responses (none are asked for, and one that comes anyway is given as it is), multipart uploads, reading a response body piece by piece (use `save_to`, or `sse_open` for event streams), cookies, and a client that keeps connections open between requests.

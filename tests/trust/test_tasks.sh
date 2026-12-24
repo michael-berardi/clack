@@ -16,7 +16,7 @@ for san in address thread; do
   fi
 done
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-for name in tasks tasks_values tasks_exits tasks_channels; do for cc in "" release $checkers; do
+for name in tasks tasks_values tasks_exits tasks_channels tasks_races; do for cc in "" release $checkers; do
   rm -rf "$tmp/run"; mkdir "$tmp/run"
   case "$cc" in
     "") "$clack" build -o "$tmp/a" "$root/tests/trust/$name.cl" ;;
@@ -59,4 +59,7 @@ refused 'expected String, found i64' 'use std::task::mpsc; async fn main() { let
 refused 'what this channel carries is not known' 'use std::task::mpsc; async fn main() { let (tx, mut rx) = mpsc::unbounded_channel(); println!("{}", rx.recv().await.is_some()); }'
 refused 'take the receiver out' 'use std::task::watch; struct S { rx: watch::Receiver<i64> } async fn main() { let (tx, rx) = watch::channel(1); let s = S { rx: rx }; select! { m = s.rx.changed() => println!("{:?}", m), _ = std::time::sleep_ms(5) => {} } }'
 refused CL3013 'async fn main() { loop { task::timeout(5, async { break; }).await; } }'
+for arm in 'let r = join!(f()?, f());' 'select! { r = f()? => {}, _ = f() => {} }' 'task::spawn(f()?);' 'task::spawn(g()?.run());'; do
+  refused CL2001 "async fn f() -> Result<i64, String> { Ok(1) } async fn main() -> Result<(), String> { $arm Ok(()) }"
+done
 echo "ok   refused programs"

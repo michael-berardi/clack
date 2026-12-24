@@ -1345,8 +1345,8 @@ static const struct { Text of,take; } library_takes[]={
     {"term::","raw_enter:0 raw_exit:0 cols:0 rows:0 read_key:1"},
     {"http::","send:5 request:5 get:1 post_json:3 sse_open:5 sse_status:1 sse_error:1 sse_close:1 sse_next:1"},
     {"task::","spawn:1 spawn_blocking:1 join:1 abort:1 is_finished:1 timeout:2 __deadline_push:1 __deadline_pop:0 __await:1 __output:1 __part:1 __select_begin:1 __select_wait:0"},
-    {"mpsc::","channel:1 unbounded_channel:0"},{"oneshot::","channel:0"},{"broadcast::","channel:1"},{"watch::","channel:1"},
-    {"Semaphore::","new:1 const_new:1"},
+    {"task::mpsc::","channel:1 unbounded_channel:0"},{"task::oneshot::","channel:0"},{"task::broadcast::","channel:1"},{"task::watch::","channel:1"},
+    {"task::Semaphore::","new:1 const_new:1"},
     {"net::","tcp_connect:3 tcp_listen:2 tcp_accept:1 unix_connect:1 unix_listen:1 read:2 write:2 close:1"},
     {"thread::","spawn:2 join:1 available_parallelism:0 set_affinity:1"},
     {"sync::","mutex_new:0 mutex_lock:1 mutex_unlock:1 mutex_drop:1 channel_new:0 channel_send:2 channel_recv:1 channel_try_recv:1 "
@@ -3653,7 +3653,7 @@ static Text ops_of(CG *g,Text t) {
         drop(g,val(t,fmt(g,"(*(%s *)value)",ct)));
         g->indent--; line(g,"}");
         line(g,"static void %s_clone(void *to, const void *from) { *(%s *)to = %s; }",p->name,ct,duplicate(g,t,fmt(g,"(*(const %s *)from)",ct)));
-        bool ends=has_inside(g,t,ENDS,0);
+        bool ends=has_inside(g,t,ENDS);
         if (ends) {
             line(g,"static void %s_own(void *value, bool mine) {",p->name); g->indent++;
             own(g,val(t,fmt(g,"(*(%s *)value)",ct)),"mine");
@@ -3713,11 +3713,11 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
             continue;
         }
         x=x.type && *x.type=='&'?copy(g,deref(g,x)):x;
-        if (has_inside(g,x.type,REFERENCES,0)) {
+        if (has_inside(g,x.type,REFERENCES)) {
             error(g,closure->args[i]->span,fmt(g,"a task cannot use this: %s holds a reference, and what it refers to may be gone or change while the task runs",x.type));
             return unit();
         }
-        if (!closure->task_moves && has_inside(g,x.type,READERS,0)) {
+        if (!closure->task_moves && has_inside(g,x.type,READERS)) {
             error(g,closure->args[i]->span,"join! and select! work with copies: take the receiver out of this value first, and use it by its own name");
             return unit();
         }
