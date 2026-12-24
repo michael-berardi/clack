@@ -58,6 +58,10 @@ extern "C" {
     #[axiom] fn clack_std_fs_write_text(p: &str, s: &str) -> i64;
     #[axiom] fn clack_std_pure_until(from: &[u8], at: usize, to: usize, end: u8, out: &mut Vec<u8>) -> usize;
     #[axiom] fn clack_std_pure_append(out: &mut Vec<u8>, b: &[u8]);
+    #[axiom] fn clack_std_pure_see(b: &[u8], at: usize, to: usize) -> Vec<u8>;
+    #[axiom] fn clack_std_pure_see_text(s: &str, at: usize) -> Vec<u8>;
+    #[axiom] fn clack_std_buf_see(b: i64, out: &mut Vec<u8>) -> i64;
+    #[axiom] fn clack_std_buf_skip(b: i64, n: usize);
     #[axiom] fn clack_std_pure_append_text(out: &mut Vec<u8>, s: &str);
     #[axiom] fn clack_std_pure_byte(s: &str, i: usize) -> u8;
     #[axiom] fn clack_std_count_new() -> i64;
@@ -516,7 +520,7 @@ pub trait Read {
         Ok(())
     }
     fn by_ref(&mut self) -> &mut Self { self }
-    fn take(self, n: u64) -> Limited<Self> { Limited { inner: self, left: n } }
+    fn take(self, n: u64) -> Limited<Self> { Limited { inner: self, left: n, seen: std__seen() } }
 }
 pub trait Write {
     fn write(&mut self, b: &[u8]) -> Result<usize, Error>;
@@ -533,7 +537,17 @@ pub trait Write {
     fn write_str(&mut self, s: &str) -> Result<(), Error> { self.write_all(&s.as_bytes()) }
 }
 pub trait BufRead: Read {
-    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error>;
+    fn fill_buf(&mut self) -> Result<&[u8], Error>;
+    fn consume(&mut self, n: usize);
+    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> {
+        let mut all: usize = 0;
+        loop {
+            let (used, over) = std__until_in(self.fill_buf()?, end, out);
+            self.consume(used);
+            all += used;
+            if over { return Ok(all); }
+        }
+    }
     fn read_line(&mut self, onto: &mut String) -> Result<usize, Error> {
         let mut b: Vec<u8> = Vec::new();
         self.read_until(10, &mut b)?;
@@ -541,6 +555,17 @@ pub trait BufRead: Read {
     }
     fn lines(self) -> Lines<Self> { Lines { inner: self } }
     fn split(self, end: u8) -> Split<Self> { Split { inner: self, end: end } }
+}
+// What `fill_buf` shows of a buffer: a list whose bytes are those of the buffer. It is only read while that is lent, and frees nothing.
+struct Seen { part: Vec<u8> }
+fn std__seen() -> Seen { Seen { part: Vec::new() } }
+impl Drop for Seen { fn drop(&mut self) { self.part.forget__(); } }
+impl Clone for Seen { fn clone(&self) -> Seen { std__seen() } }
+// Takes from b up to `end`, or all of it: how much, and whether that was the last there is to take.
+fn std__until_in(b: &[u8], end: u8, out: &mut Vec<u8>) -> (usize, bool) {
+    if b.len() == 0 { return (0, true); }
+    let n = clack_std_pure_until(b, 0, b.len(), end, out);
+    (n, b[n - 1] == end)
 }
 pub trait Seek {
     fn seek(&mut self, to: SeekFrom) -> Result<u64, Error>;
@@ -566,7 +591,7 @@ impl<H: Sink> Write for H {
 pub struct Stdin { h: i64 }
 
 impl Stdin {
-    pub fn lock(&self) -> StdinLock { StdinLock { b: clack_std_buf_new(self.h, 0, false) } }
+    pub fn lock(&self) -> StdinLock { StdinLock { b: clack_std_buf_new(self.h, 0, false), seen: std__seen() } }
     pub fn read_line(&self, onto: &mut String) -> Result<usize, Error> { let mut r = self.lock(); r.read_line(onto) }
     pub fn lines(self) -> Lines<StdinLock> { let r = self.lock(); r.lines() }
     pub fn is_terminal(&self) -> bool { std::io::is_tty() }
@@ -579,7 +604,7 @@ impl Read for Stdin {
 }
 impl Drop for Stdin { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
-pub struct StdinLock { b: i64 }
+pub struct StdinLock { b: i64, seen: Seen }
 
 impl Read for StdinLock {
     fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { std__count_of(clack_std_buf_read(self.b, out)) }
@@ -587,6 +612,8 @@ impl Read for StdinLock {
     fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> { std__done(clack_std_buf_read_exact(self.b, out)) }
 }
 impl BufRead for StdinLock {
+    fn fill_buf(&mut self) -> Result<&[u8], Error> { std__count_of(clack_std_buf_see(self.b, &mut self.seen.part))?; Ok(&self.seen.part) }
+    fn consume(&mut self, n: usize) { clack_std_buf_skip(self.b, n); }
     fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> { std__count_of(clack_std_buf_until(self.b, end, out)) }
 }
 impl Drop for StdinLock { fn drop(&mut self) { clack_std_buf_drop(self.b); } }
@@ -629,11 +656,11 @@ pub fn io__copy<R: Read, W: Write>(from: &mut R, to: &mut W) -> Result<u64, Erro
     }
 }
 
-pub struct BufReader<R> { inner: R, buf: Vec<u8>, at: usize, end: usize }
+pub struct BufReader<R> { inner: R, buf: Vec<u8>, at: usize, end: usize, seen: Seen }
 
 impl<R: Read> BufReader<R> {
     pub fn new(inner: R) -> BufReader<R> { BufReader::with_capacity(8192, inner) }
-    pub fn with_capacity(room: usize, inner: R) -> BufReader<R> { BufReader { inner: inner, buf: vec![0; room], at: 0, end: 0 } }
+    pub fn with_capacity(room: usize, inner: R) -> BufReader<R> { BufReader { inner: inner, buf: vec![0; room], at: 0, end: 0, seen: std__seen() } }
     pub fn get_ref(&self) -> &R { &self.inner }
     pub fn get_mut(&mut self) -> &mut R { &mut self.inner }
     pub fn into_inner(self) -> R { self.inner }
@@ -656,6 +683,12 @@ impl<R: Read> Read for BufReader<R> {
     }
 }
 impl<R: Read> BufRead for BufReader<R> {
+    fn fill_buf(&mut self) -> Result<&[u8], Error> {
+        self.more()?;
+        self.seen = Seen { part: clack_std_pure_see(&self.buf, self.at, self.end) };
+        Ok(&self.seen.part)
+    }
+    fn consume(&mut self, n: usize) { self.at = std__least(self.at + n, self.end); }
     fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> {
         let mut all: usize = 0;
         loop {
@@ -672,7 +705,11 @@ impl<R: Read> Read for &mut R {
     fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { (**self).read(out) }
     fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { (**self).read_to_end(out) }
 }
-impl<R: BufRead> BufRead for &mut R { fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> { (**self).read_until(end, out) } }
+impl<R: BufRead> BufRead for &mut R {
+    fn fill_buf(&mut self) -> Result<&[u8], Error> { (**self).fill_buf() }
+    fn consume(&mut self, n: usize) { (**self).consume(n); }
+    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> { (**self).read_until(end, out) }
+}
 
 // What `text.as_bytes()` gives is a list of its own here; reading takes from its front.
 impl Read for Vec<u8> {
@@ -682,6 +719,11 @@ impl Read for Vec<u8> {
         self.drain(0..n);
         Ok(n)
     }
+}
+
+impl BufRead for Vec<u8> {
+    fn fill_buf(&mut self) -> Result<&[u8], Error> { Ok(self) }
+    fn consume(&mut self, n: usize) { self.drain(0..n); }
 }
 
 pub struct Lines<B> { inner: B }
@@ -761,7 +803,7 @@ impl Write for Vec<u8> {
     fn flush(&mut self) -> Result<(), Error> { Ok(()) }
 }
 
-pub struct Limited<R> { inner: R, left: u64 }
+pub struct Limited<R> { inner: R, left: u64, seen: Seen }
 //@name std::io::Take Limited
 
 impl<R: Read> Limited<R> {
@@ -781,29 +823,38 @@ impl<R: Read> Read for Limited<R> {
     }
 }
 impl<R: BufRead> BufRead for Limited<R> {
+    fn fill_buf(&mut self) -> Result<&[u8], Error> {
+        if self.left == 0 { self.seen = std__seen(); return Ok(&self.seen.part); }
+        let b = self.inner.fill_buf()?;
+        let n = if (b.len() as u64) < self.left { b.len() } else { self.left as usize };
+        self.seen = Seen { part: clack_std_pure_see(b, 0, n) };
+        Ok(&self.seen.part)
+    }
+    fn consume(&mut self, n: usize) { let n = if (n as u64) < self.left { n } else { self.left as usize }; self.left -= n as u64; self.inner.consume(n); }
     fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> {
-        let mut one: Vec<u8> = vec![0]; let mut all: usize = 0;
-        while self.left > 0 {
-            if self.inner.read(&mut one)? == 0 { break; }
-            self.left -= 1; all += 1; out.push(one[0]);
-            if one[0] == end { break; }
+        let mut all: usize = 0;
+        loop {
+            let (used, over) = std__until_in(self.fill_buf()?, end, out);
+            self.consume(used);
+            all += used;
+            if over { return Ok(all); }
         }
-        Ok(all)
     }
 }
 
 // What a Cursor can be over.
-trait Content { fn size__(&self) -> usize; fn byte__(&self, i: usize) -> u8; }
-impl Content for Vec<u8> { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { self[i] } }
-impl Content for &[u8] { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { self[i] } }
-impl Content for &str { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { clack_std_pure_byte(self, i) } }
-impl Content for String { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { clack_std_pure_byte(self, i) } }
+trait Content { fn size__(&self) -> usize; fn byte__(&self, i: usize) -> u8; fn see__(&self, at: usize) -> Seen; }
+impl Content for Vec<u8> { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { self[i] } fn see__(&self, at: usize) -> Seen { Seen { part: clack_std_pure_see(self, at, self.len()) } } }
+impl Content for &[u8] { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { self[i] } fn see__(&self, at: usize) -> Seen { Seen { part: clack_std_pure_see(self, at, self.len()) } } }
+impl Content for &str { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { clack_std_pure_byte(self, i) } fn see__(&self, at: usize) -> Seen { Seen { part: clack_std_pure_see_text(self, at) } } }
+impl Content for String { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { clack_std_pure_byte(self, i) } fn see__(&self, at: usize) -> Seen { Seen { part: clack_std_pure_see_text(self, at) } } }
 
-#[derive(Clone, Debug)]
-pub struct Cursor<T> { inner: T, pos: u64 }
+#[derive(Clone)]
+pub struct Cursor<T> { inner: T, pos: u64, seen: Seen }
+impl<T: Debug> Debug for Cursor<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("Cursor {{ inner: {:?}, pos: {} }}", self.inner, self.pos)) } }
 
 impl<T> Cursor<T> {
-    pub fn new(inner: T) -> Cursor<T> { Cursor { inner: inner, pos: 0 } }
+    pub fn new(inner: T) -> Cursor<T> { Cursor { inner: inner, pos: 0, seen: std__seen() } }
     pub fn position(&self) -> u64 { self.pos }
     pub fn set_position(&mut self, at: u64) { self.pos = at; }
     pub fn into_inner(self) -> T { self.inner }
@@ -820,6 +871,8 @@ impl<T: Content> Read for Cursor<T> {
     }
 }
 impl<T: Content> BufRead for Cursor<T> {
+    fn fill_buf(&mut self) -> Result<&[u8], Error> { let at = std__least(self.pos as usize, self.inner.size__()); self.seen = self.inner.see__(at); Ok(&self.seen.part) }
+    fn consume(&mut self, n: usize) { self.pos += n as u64; }
     fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> {
         let mut n: usize = 0;
         while (self.pos as usize) < self.inner.size__() {

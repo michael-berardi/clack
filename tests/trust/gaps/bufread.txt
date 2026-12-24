@@ -1,0 +1,20 @@
+"one\n"
+"two two\n"
+"too large"
+"last"
+48
+Some(116)
+4
+"two two\n"
+36
+Some(3)
+3 "cd\n"
+"ef"
+x
+y
+z
+7
+[32, 115]
+2
+Cursor { inner: [1, 2], pos: 0 } 0
+"to a list\nand dyn"
