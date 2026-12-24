@@ -1539,6 +1539,7 @@ static bool with_array(CG *g,Item *it,int depth);
 static Text c_size(CG *g,TypeExpr *t) {
     size_t size,align; bool arrays=false;
     if (t && t->kind==TY_NAMED && with_array(g,user_type(g,type(g,t)),0) && in_c_form(g,t,NULL,NULL,false,0,&size,&align,&arrays)) return fmt(g,"(size_t)%zu",size);
+    if (t && t->kind==TY_NAMED && with_array(g,user_type(g,type(g,t)),0)) error(g,t->span,"the size of a type with an array of this kind in it is not worked out here");
     if (t && t->kind==TY_ARRAY) return fmt(g,"((size_t)%lld * %s)",(long long)t->array_len,c_size(g,t->inner));
     return fmt(g,"sizeof(%s)",storage(g,type(g,t)));
 }
@@ -2259,6 +2260,10 @@ static Value named(CG *g,Expr *e,Text want) {
         Value x=n==full && !e->names_item?lookup(g->vars,n):(Value){0};  /* a path names an item, whatever variables there are */
         if (x.code) return x;
         Item *c=e->names_item || n==full?find(g->p->all_consts,g->p->const_count,n):NULL;
+        if (c && c->is_extern_c && !c->init_expr) {
+            Text t=type(g,c->value_type); if (!integer(t) && !floating(t) && !eq(t,"bool")) { error(g,e->span,"a variable of C is a number or an address here"); return unit(); }
+            line(g,"extern %s cl_c_%s __asm__(\"%s%s\");",ctype(g,t),c->name,eq(clack_cfg_os(),"macos")?"_":"",c->c_name); return val(t,fmt(g,"cl_c_%s",c->name));
+        }
         if (c && c->init_expr) {  /* a constant is worked out where it was written: no variable here can stand in for its names */
             return constant_value(g,c,want);
         }
@@ -2301,7 +2306,7 @@ static Value named(CG *g,Expr *e,Text want) {
     }
     if (call && (eq(n,"raw_slice__") || eq(n,"raw_list__")) && e->targ_count==1 && e->arg_count==2) {
         Text of=type(g,e->targs[0]); Value p=reading(g,e->args[0],"usize",true),many=reading(g,e->args[1],"usize",true);
-        if (!known(of) || managed(g,of)) { error(g,e->span,fmt(g,"C has no list of %s",of?of:"this")); return unit(); }
+        if (!known(of) || (managed(g,of) && e->span.file_id!=g->p->traits_file)) { error(g,e->span,fmt(g,"C has no list of %s",of?of:"this")); return unit(); }
         Value v=local(g,fmt(g,eq(n,"raw_slice__")?"&[%s]":"Vec<%s>",of),fmt(g,"{ (uint8_t *)(uintptr_t)%s, %s, 0, sizeof(%s) }",p.code,many.code,storage(g,of)));
         v.seen=1; return v;
     }
@@ -3137,7 +3142,8 @@ static Value format_args(CG *g,Expr *e,int start,Text onto) {
     Text f=first->str_val?first->str_val:"";
     int count=e->arg_count-start-1;
     Value *args=count?arena_alloc(&g->mem,sizeof(Value)*(size_t)count):NULL;
-    if (!strpbrk(f,"{}")) {
+    Text over=f+(first->str_len?first->str_len:strlen(f));  /* a text may have a zero in it */
+    if (!memchr(f,'{',(size_t)(over-f)) && !memchr(f,'}',(size_t)(over-f))) {
         Value whole=fixed(g,f,first->str_len?first->str_len:strlen(f));
         if (onto) line(g,"clack_str_push_str(&%s, %s);",onto,whole.code);
         return whole;
@@ -3152,13 +3158,13 @@ static Value format_args(CG *g,Expr *e,int start,Text onto) {
         if (one->rhs) line(g,"clack_str_push_str(&%s, %s);",args[i].code,as_string(g,eval(g,one->rhs,NULL),"?").code);
     }
     g->shown=args; g->shown_count=count; g->shown_at=e->span;
-    Value buf=onto?val("String",onto):tmp(g,"String",fmt(g,"clack_str_with_cap(%zu)",strlen(f)+16*(size_t)count));
+    Value buf=onto?val("String",onto):tmp(g,"String",fmt(g,"clack_str_with_cap(%zu)",(size_t)(over-f)+16*(size_t)count));
     int next=0;
-    while (*f) {
+    while (f<over) {
         if ((*f=='{' || *f=='}') && f[1]==*f) {
             line(g,"clack_str_push_char(&%s, '%c');",buf.code,*f); f+=2;
-        } else if (*f=='{' && strchr(f,'}')) {
-            Text end=strchr(f,'}');
+        } else if (*f=='{' && memchr(f,'}',(size_t)(over-f))) {
+            Text end=memchr(f,'}',(size_t)(over-f));
             Text colon=memchr(f,':',(size_t)(end-f));
             Text key=arena_strndup(&g->mem,f+1,(size_t)((colon?colon:end)-(f+1)));
             Text spec=colon?arena_strndup(&g->mem,colon+1,(size_t)(end-colon-1)):NULL;
@@ -3180,7 +3186,7 @@ static Value format_args(CG *g,Expr *e,int start,Text onto) {
             f=end+1;
         } else {
             Text begin=f++;
-            while (*f && *f!='{' && *f!='}') f++;
+            while (f<over && *f!='{' && *f!='}') f++;
             line(g,"clack_str_push_len(&%s, %s, %zu);",buf.code,quote_n(g,begin,(size_t)(f-begin)),(size_t)(f-begin));
         }
     }
@@ -4951,7 +4957,8 @@ static Value expr_here(CG *g,Expr *e,Text want) {
     }
     case EXPR_ASSIGN:return assign(g,e);
     case EXPR_CAST: {
-        Value x=expr(g,operand(e),NULL);
+        Expr *of_=operand(e); Item *fn=(of_->kind==EXPR_IDENT || of_->kind==EXPR_PATH) && eq(of_->resolved_type,"fn")?function(g,path(g,of_)):NULL;
+        Value x=fn && fn->body?val("usize",fmt(g,"((size_t)&%s)",symbol(g,fn,NULL))):expr(g,of_,NULL);
         if (e->cast_type && e->cast_type->raw && (*x.type=='&' || string(x.type))) {  /* where C finds the value, the elements of a list or a text */
             if (!e->handed) error(g,e->span,"the address of a value can only be handed to a C function, right where it is called");
             Value of=deref(g,x);
