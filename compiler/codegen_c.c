@@ -2139,10 +2139,18 @@ static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
     }
     return v;
 }
+/* A `&str`, or a `&String`. It is the caller's, whatever the function does: what it gives back may be a part of it, which would end with
+ * a copy made for the call. A `mut s: &str` is a view of its own of that text. */
+static bool given_text(const Param *p) {
+    const TypeExpr *t=p->type; if (!t || t->kind!=TY_REF || t->is_mut || !t->inner) return false;
+    return t->inner->kind==TY_NAMED && (eq(t->inner->name,"str") || eq(t->inner->name,"String"));
+}
 /* Whether a parameter that is given by value is only looked at in the function, so the caller can keep it: it is not copied for the
  * call, and the function does not release it. */
 static bool reads_param(Item *fn,const MirFunc *f,int i) {
-    if (!f || i>=f->local_count || !f->locals[i].is_param || fn->params[i].is_mut) return false;
+    if (!f || i>=f->local_count || !f->locals[i].is_param) return false;
+    if (!fn->is_extern_c && given_text(&fn->params[i])) return true;
+    if (fn->params[i].is_mut) return false;
     for (int b=0;b<f->block_count;b++) {
         const MirBlock *k=&f->blocks[b];
         if (k->term==TERM_RETURN && k->ret_local==i) return false;
@@ -4023,6 +4031,13 @@ static bool lends_places(const Expr *e) {
     return on && (on->kind==EXPR_IDENT || on->kind==EXPR_FIELD || on->kind==EXPR_INDEX || (on->kind==EXPR_UNARY && on->op==TOK_STAR));
 }
 /* Whether the end of this block is not reached: `.. panic!()`. */
+/* A pointer to a text that was made here, after `first`: the text itself, as it ends before who gets the pointer does. It is moved and not
+ * copied: it may be a part of something, and what is cut from it as well. */
+static Value made_text(CG *g,Value x,Drop *first) {
+    if (eq(x.type,"&String") && x.code && !strncmp(x.code,"&(",2)) for (Drop *d=g->drops;d && d!=first;d=d->next)
+        if (d->tmp && eq(d->value.type,"String") && eq(x.code,fmt(g,"&(%s)",d->value.code))) { x=d->value; x.movable=true; break; }
+    return x;
+}
 static bool goes_nowhere(const Expr *e) {
     if (e && (e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE)) { if (e->tail_expr) return goes_nowhere(e->tail_expr); const Stmt *st=e->stmt_count?e->stmts[e->stmt_count-1]:NULL; return st && st->kind!=STMT_LET && goes_nowhere(st->expr); }
     return e && eq(e->resolved_type,"!");
@@ -4153,8 +4168,7 @@ static Value block(CG *g,Expr *e,Text expected) {
             if (!t && !g->fn->generic_count && clack_gives_ref(st->let_init)) t="&_";
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && (st->let_pat->text==TEXT_VIEW || ((st->let_mut || st->let_pat->is_mut) && !g->fn->generic_count)) && as_itself(t) && said_text(st->let_init)) t="String";  /* a name that is given others later: what those are in may end before it */
             Value rhs=st->let_init?eval(g,st->let_init,t):tmp(g,prefer(t,"i64"),NULL);
-            if (st->let_init && eq(rhs.type,"&String") && rhs.code && !strncmp(rhs.code,"&(",2)) for (Drop *d=g->drops;d && d!=first;d=d->next)  /* the name has the text, which would end with the block a pointer to it can leave */
-                if (d->tmp && eq(d->value.type,"String") && eq(rhs.code,fmt(g,"&(%s)",d->value.code))) { rhs=d->value; break; }
+            if (st->let_init) rhs=made_text(g,rhs,first);
             alone=st->let_init && lasts_on(g,st->let_init,rhs,first) && !has_refs(g,behind_type(g,rhs.type),0);
             if (st->let_type && st->let_init && known(t) && !empty(t) && empty(rhs.type)) rhs=tmp(g,t,NULL);  /* `let x: T = panic!(..)` does not get here */
             if (!st->let_type && st->let_init && (st->let_mut || (st->let_pat && st->let_pat->is_mut))) rhs=adapt(g,rhs,as_kept(g,st->let_init,rhs.type),st->let_init);
@@ -5265,10 +5279,11 @@ static Value expr_here(CG *g,Expr *e,Text want) {
         if (to && e->kind==EXPR_BREAK && sub) {
             Value x=eval(g,sub,to->want);
             if (sub->kind==EXPR_IDENT) x=given_up(g,x);
+            if (!to->want || eq(to->want,"&_") || string(to->want)) x=made_text(g,x,to->mark);
             if (!empty(x.type)) {
-                if (to->of->refs && !to->want && *x.type!='&') { to->of->gives=fmt(g,"&%s",x.type); g->learnt=true; }  /* another one is a reference: all are, and the function is written again */
+                if (to->of->refs && !to->want && *x.type!='&' && !string(x.type)) { to->of->gives=fmt(g,"&%s",x.type); g->learnt=true; }  /* another one is a reference: all are, and the function is written again */
                 if (!to->result.type) { to->want=to->want?to->want:x.type; to->result=val(to->want,fresh(g)); }
-                else if (*to->result.type=='&' && *x.type!='&' && to->of->refs && !to->of->gives) { to->of->gives=to->result.type; g->learnt=true; }
+                else if (*to->result.type=='&' && *x.type!='&' && to->of->refs && !to->of->gives) { to->of->gives=string(x.type) && eq(to->result.type,"&String")?"String":to->result.type; g->learnt=true; }  /* a text that is made in there ends with it: it goes out itself */
                 else if (*x.type!='&' && *to->result.type=='&') error(g,e->span,fmt(g,"type mismatch: expected %s, found %s",to->result.type,x.type));
                 else x=adapt(g,x,to->result.type,sub);  /* a `break` inside sub told the type only now */
                 line(g,"%s = %s;",to->result.code,transfer(g,x).code);
@@ -5687,6 +5702,10 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     size_t top=g->out->len;
     if (!fn->is_extern_c) for (int n=fn->param_count;n-->0;) {  /* the last one is dropped first */
         Binding *p=g->params; for (int i=0;p && i<n;i++) p=p->next;
+        Param *of=&fn->params[fn->param_count-1-n];
+        if (p && of->is_mut && !of->lent && given_text(of) && string(p->val.type) && only_reads(g,fn,fn->param_count-1-n)) {
+            line(g,"%s = clack_str_part(%s, 0, %s.len);",p->val.code,p->val.code,p->val.code); p->val.seen=false; p->val.param=false;
+        }
         if (p && !p->val.seen && !starts(p->val.code,"(*")) track(g,p->val);
     }
     if (fn->is_extern_c) own_params(g,fn);
