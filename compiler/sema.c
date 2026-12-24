@@ -692,6 +692,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     if (eq(want,"&mut &str") && eq(got,"&mut &String") && e->kind==EXPR_UNARY && e->rhs && e->rhs->kind==EXPR_IDENT) return;  /* `swap(&mut a, &mut b)` of two `&String`, whose names hold the text itself */
     if (!strncmp(want,"&&",2) && !strncmp(got,"&&",2)) {  /* `&&w[0]`, of a list of texts */
         const char *a=want,*b=got; while (*a=='&' && *b=='&' && strncmp(a,"&mut ",5) && strncmp(b,"&mut ",5)) a++,b++;
+        if (*a=='[' && !own_length((char *)a) && eq(b,"Vec")) return;  /* `&part` of a `let part = v.as_slice();` */
         if (unknown((char *)b) || ((eq(a,"str") || eq(a,"String")) && (eq(b,"str") || eq(b,"String")))) return;
     }
     if (!strncmp(want,"&mut &[",7) && !own_length(want+6) && eq(got,"&mut &Vec")) return;  /* `&mut &v[1..]` */

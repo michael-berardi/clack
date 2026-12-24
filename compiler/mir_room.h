@@ -12,9 +12,13 @@ static bool first_time(Kinds *k,const Item *it) {
     k->been[k->items++]=it; return true;
 }
 typedef void Walk(const SemaProgram *,const TypeExpr *,Kinds *,Kinds *,int);
+/* The number with which an Arc, a Mutex or a Condvar of the library counts or finds its handle: nothing gives a reference to that. */
+static bool own_count(const SemaProgram *s,const Item *it,const StructField *f) {
+    return it->span.file_id==s->library_file && !f->is_pub && (eq(f->name,"n") || eq(f->name,"m") || eq(f->name,"c")) && f->type && f->type->kind==TY_NAMED && eq(f->type->name,"i64");
+}
 static void walk_item(const SemaProgram *s,const Item *it,Walk *walk,Kinds *a,Kinds *b,int steps) {
     if (it->target_ref) for (int i=0;i<it->target_ref->arg_count;i++) walk(s,it->target_ref->args[i],a,b,steps);
-    for (int j=0;j<it->field_count;j++) walk(s,it->fields[j].type,a,b,steps);
+    for (int j=0;j<it->field_count;j++) if (!own_count(s,it,&it->fields[j])) walk(s,it->fields[j].type,a,b,steps);
     for (int j=0;j<it->variant_count;j++) {
         EnumVariant *v=&it->variants[j];
         for (int k=0;k<v->tuple_count;k++) walk(s,v->tuple_types[k],a,b,steps);
