@@ -38,7 +38,7 @@ typedef struct {
     Item *fn;
     Binding *env;
     int contract; /* 1: precondition, 2: postcondition */
-    int current,depth,unsafe_depth,closure_depth,loops;
+    int current,depth,unsafe_depth,closure_depth, in_task,loops;
     bool too_deep,again;  /* again: the type of an open number was found out, so this function is checked once more */
     unsigned *effects;
     Call *calls;
@@ -550,7 +550,7 @@ static bool std_path(Expr *e) {
 /* Modules of the standard library, which may be written without the std:: prefix. */
 bool clack_std_module(const char *n) {
     static const char *const mods[]={"fs","path","env","process","io","http","net","thread","sync","term","ipc","json","crypto",
-        "sha256","encoding","hex","base64","time","math","ml","float","regex","unicode",NULL};
+        "sha256","encoding","hex","base64","time","math","ml","float","regex","unicode","task",NULL};
     for (int i=0;mods[i];i++) if (eq(n,mods[i])) return true;
     return false;
 }
@@ -853,7 +853,7 @@ static char *lookup(Sema *s,Expr *e) {
 }
 static bool io_path(Expr *e) {
     if (!e) return false;
-    static const char *const mods[]={"fs","process","io","http","net","thread","sync","term","ipc",NULL};
+    static const char *const mods[]={"fs","process","io","http","net","thread","sync","term","ipc","task",NULL};
     for (int i=0;mods[i];i++) {
         size_t n=strlen(mods[i]);
         if (e->path_len>=2 && eq(e->path_segs[0],"std") && eq(e->path_segs[1],mods[i])) return true;
@@ -1139,7 +1139,10 @@ static char *infer(Sema *s,Expr *e) {
     case EXPR_BOOL: return "bool";
     case EXPR_STR: return "&str";
     case EXPR_IDENT: case EXPR_PATH: return lookup(s,e);
-    case EXPR_BLOCK: return block(s,e);
+    case EXPR_BLOCK:
+        if (e->async_block && e->async_exit)
+            error(s,"CL3013",e->span,"`?` and `return` cannot stand in an `async` block that runs where it is written","Move the block into an `async fn`, or give it to task::spawn.");
+        return block(s,e);
     case EXPR_UNARY:
         a=visit(s,operand(e));
         if (e->op==TOK_AMP && e->is_mut_ref && behind_shared(s,operand(e)))
@@ -1311,7 +1314,7 @@ static char *infer(Sema *s,Expr *e) {
     case EXPR_RETURN: case EXPR_BREAK: case EXPR_CONTINUE: {
         Expr *v=operand(e); a=visit(s,v);
         if (e->kind!=EXPR_RETURN && !s->loops) error(s,"CL3013",e->span,e->kind==EXPR_BREAK?"`break` outside a loop":"`continue` outside a loop",NULL);
-        if (e->kind==EXPR_RETURN && s->fn) check_type(s,v?v:e,type(s,s->fn->ret_type),a);
+        if (e->kind==EXPR_RETURN && s->fn && !s->in_task) check_type(s,v?v:e,type(s,s->fn->ret_type),a);
         return "!";
     }
     case EXPR_CLOSURE: {
@@ -1320,8 +1323,9 @@ static char *infer(Sema *s,Expr *e) {
             Param *p=&e->closure_params[i]; bind(s,p->name,p->type?type(s,p->type):"_",p->span,p->is_mut);
         }
         int loops=s->loops; s->loops=0; s->closure_depth++;
+        bool within=s->in_task; s->in_task|=e->task!=NULL;
         visit(s,e->then_branch?e->then_branch:e->tail_expr?e->tail_expr:operand(e));
-        s->closure_depth--; s->loops=loops; s->env=save; s->fn=outer; return "fn";
+        s->closure_depth--; s->loops=loops; s->env=save; s->fn=outer; s->in_task=within; return "fn";
     }
     }
     return "_";
@@ -1501,7 +1505,7 @@ static void types_of_packages(Sema *s) {
 }
 static bool library_type(const char *n) {
     static const char *const names[]={"i8","i16","i32","i64","isize","u8","u16","u32","u64","usize","f32","f64","bool","char","str","String","Vec","Map","Option",
-        "Result","Json","Self","!","_","int","float","void","unit","CmdOutput","ProcessOutput","HttpResponse",NULL};
+        "Result","Json","Self","!","_","int","float","void","unit","CmdOutput","ProcessOutput","HttpResponse","JoinHandle",NULL};
     for (int i=0;names[i];i++) if (eq(n,names[i])) return true;
     return !strncmp(n,"Clack",5);
 }

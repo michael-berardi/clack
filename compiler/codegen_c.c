@@ -54,6 +54,9 @@ typedef struct {
     StrBuf forwards, types, protos, helpers, body;
     Glue *glue;
     Drop *drops, *loop_mark, *return_mark;
+    Drop *stop_mark; Text stop_label;  /* the operation of task::timeout around this, if any */
+    struct Queued *queued;             /* task bodies to be written */
+    bool probing; Text probed;         /* only finding out what a task body returns */
     StrBuf *out;
     Def *defs;
     Binding *vars, *params, *old;
@@ -531,6 +534,7 @@ static Text ctype(CG *g, Text t) {
         Text base=user_type(g,inner)?declare(g,inner)->name:storage(g,inner);
         return fmt(g,"%s *",base);
     }
+    if (generic(t,"JoinHandle") || eq(t,"JoinHandle")) { g->needs_rt=true; return "ClackTask"; }
     bool vec=eq(t,"Vec") || generic(t,"Vec"),map=eq(t,"Map") || generic(t,"Map");
     if (string(t) || eq(t,"Json") || eq(t,"ClackCmdOutput") || eq(t,"ClackHttpResponse") || vec || map) {
         g->needs_rt=true;
@@ -593,6 +597,7 @@ static Text ret_type(CG *g,Item *fn,Text owner) {
     return t?t:"()";
 }
 static Value expr(CG *g,Expr *e,Text expected);
+static void sb_insert(StrBuf *b,size_t at,Text s);
 static Value block(CG *g,Expr *e,Text expected);
 static Value macro_call(CG *g,Expr *e,Text expected);
 static void do_return(CG *g,Value x);
@@ -606,7 +611,7 @@ static Text prefer(Text t,Text fallback) { return known(t) && !empty(t)?t:fallba
 static bool managed(CG *g,Text t) {
     if (!known(t) || empty(t) || *t=='&') return false;
     if (string(t) || eq(t,"Json") || eq(t,"ClackCmdOutput") || eq(t,"ClackHttpResponse") ||
-        generic(t,"Vec") || generic(t,"Map") || eq(t,"Vec") || eq(t,"Map")) return true;
+        generic(t,"Vec") || generic(t,"Map") || eq(t,"Vec") || eq(t,"Map") || generic(t,"JoinHandle")) return true;
     if (option(t) || result(t) || generic(t,"Tuple")) {
         for (int i=0;arg(g,t,i);i++) if (managed(g,arg(g,t,i))) return true;
         return false;
@@ -616,7 +621,7 @@ static bool managed(CG *g,Text t) {
 static Text glue(CG *g,Text t,bool clone);
 static Text duplicate(CG *g,Text t,Text code) {
     if (!managed(g,t)) return code;
-    Text fn=string(t)?"clack_str_clone":eq(t,"Json")?"clack_json_clone":glue(g,t,true);
+    Text fn=string(t)?"clack_str_clone":eq(t,"Json")?"clack_json_clone":generic(t,"JoinHandle")?"clack_task_clone":glue(g,t,true);
     return fmt(g,"%s(%s)",fn,code);
 }
 static void zero(CG *g,Value v) {
@@ -634,6 +639,7 @@ static void drop(CG *g,Value v) {
     /* What was released is not looked at again: either its scope ends, or a new value takes its place. */
     if (string(v.type)) line(g,"clack_str_drop(&%s);",v.code);
     else if (eq(v.type,"Json")) line(g,"clack_json_free(%s);",v.code);
+    else if (generic(v.type,"JoinHandle")) line(g,"clack_task_drop(%s);",v.code);
     else line(g,"%s(&%s);",glue(g,v.type,false),v.code);
 }
 static void glue_member(CG *g,bool clone,Text t,Text member) {
@@ -684,7 +690,7 @@ static Text glue(CG *g,Text t,bool clone) {
         glue_member(g,clone,"String","stdout_str"); glue_member(g,clone,"String","stderr_str");
     } else if (eq(t,"ClackHttpResponse")) {
         glue_member(g,clone,"String","body"); glue_member(g,clone,"String","headers_json");
-        glue_member(g,clone,"String","error");
+        glue_member(g,clone,"String","error"); glue_member(g,clone,"String","error_kind");
     } else if (option(t) || result(t)) {
         /* Both payload slots are zero-initialized (not a C union). Even a
          * failed out-parameter call can leave an allocated success buffer. */
@@ -1185,8 +1191,10 @@ static Value assign(CG *g,Expr *e) {
 
 /* The table records the Clack signature and the calling convention for APIs
  * whose C ABI uses out-parameters. Adapter code stays at the call site. */
-typedef enum { DIRECT, READ_OUT, WRITE_OUT, ENV_OUT, PARSE_OUT, FLAG_OUT, BYTES, RUN, RUN_TIMEOUT, SPAWN, MATH, MATH_BOOL, EXIT_PROC } Abi;
+typedef enum { DIRECT, READ_OUT, WRITE_OUT, ENV_OUT, PARSE_OUT, FLAG_OUT, BYTES, RUN, RUN_TIMEOUT, SPAWN, MATH, MATH_BOOL, EXIT_PROC, TASK } Abi;
 typedef struct { Text name, symbol, ret; Abi abi; } Builtin;
+static Value task_library(CG *g,Expr *e,const Builtin *b,Text expected);
+static void emit_once(CG *g,Item *fn,Text owner);
 #define RT(mod,fn,t) {#mod "::" #fn,"clack_" #mod "_" #fn,t,DIRECT}
 #define MATH_FN(fn) {"math::" #fn,#fn,"f64",MATH}
 #define MATH_PRED(fn) {"math::" #fn,#fn,"bool",MATH_BOOL}
@@ -1220,6 +1228,13 @@ static const Builtin builtins[]={
     {"process::pipe_wait","clack_proc_pipe_wait","i64",DIRECT},
     {"process::pipe_kill","clack_proc_pipe_kill","()",DIRECT},
     RT(term,raw_enter,"bool"),RT(term,raw_exit,"()"),RT(term,cols,"i64"),RT(term,rows,"i64"),RT(term,read_key,"String"),
+    {"task::spawn","clack_task_spawn","_",TASK},{"task::spawn_blocking","clack_task_spawn","_",TASK},
+    {"task::join","clack_task_join","_",TASK},{"task::__await","clack_task_join","_",TASK},{"task::__output","clack_task_join","_",TASK},
+    {"task::abort","clack_task_abort","()",TASK},{"task::is_finished","clack_task_is_finished","bool",TASK},
+    {"task::timeout","clack_task_deadline_push","_",TASK},
+    {"task::deadline_push","clack_task_deadline_push","i64",DIRECT},{"task::deadline_pop","clack_task_deadline_pop","bool",DIRECT},
+    {"task::__select_begin","clack_task_select_begin","()",DIRECT},{"task::__select_wait","clack_task_select_wait","i64",DIRECT},
+    RT(http,send,"ClackHttpResponse"),
     RT(http,request,"ClackHttpResponse"),RT(http,get,"ClackHttpResponse"),RT(http,post_json,"ClackHttpResponse"),
     RT(http,sse_open,"i64"),RT(http,sse_status,"i64"),RT(http,sse_error,"String"),RT(http,sse_close,"()"),
     {"http::sse_next","clack_http_sse_next","Option<String>",ENV_OUT},
@@ -1314,7 +1329,8 @@ static const struct { Text of,take; } library_takes[]={
     {"process::","run:1-3 shell:1 exit:1 run_timeout:4 run_batch:2 pipe_spawn:1-3 pipe_write:2 pipe_read_line:2 pipe_close_stdin:1 pipe_wait:1 "
         "pipe_kill:1"},
     {"term::","raw_enter:0 raw_exit:0 cols:0 rows:0 read_key:1"},
-    {"http::","request:5 get:1 post_json:3 sse_open:5 sse_status:1 sse_error:1 sse_close:1 sse_next:1"},
+    {"http::","send:5 request:5 get:1 post_json:3 sse_open:5 sse_status:1 sse_error:1 sse_close:1 sse_next:1"},
+    {"task::","spawn:1 spawn_blocking:1 join:1 abort:1 is_finished:1 timeout:2 deadline_push:1 deadline_pop:1 __await:1 __output:1 __select_begin:0 __select_wait:0"},
     {"net::","tcp_connect:3 tcp_listen:2 tcp_accept:1 unix_connect:1 unix_listen:1 read:2 write:2 close:1"},
     {"thread::","spawn:2 join:1 available_parallelism:0 set_affinity:1"},
     {"sync::","mutex_new:0 mutex_lock:1 mutex_unlock:1 mutex_drop:1 channel_new:0 channel_send:2 channel_recv:1 channel_try_recv:1 "
@@ -1363,7 +1379,8 @@ Text clack_library_fn(Text path) { const Builtin *b=builtin(path); return b?b->n
 bool clack_is_library_fn(const char *path) { return builtin(path)!=NULL; }
 const char *clack_library_type(const char *path) { const Builtin *b=builtin(path); return b?b->ret:NULL; }
 static Text join_arg(CG *g,Text args,Text next) { return *args?fmt(g,"%s, %s",args,next):next; }
-static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
+static Value library_call(CG *g,Expr *e,const Builtin *b,Text expected) {
+    if (b->abi==TASK) return task_library(g,e,b,expected);
     Text name=b->symbol,t=b->ret,args="";
     Value x=unit(),y=unit(),z=unit();
     if ((b->abi==RUN_TIMEOUT && e->arg_count!=4) || (b->abi==SPAWN && e->arg_count!=2)) {
@@ -1460,6 +1477,22 @@ static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
     }
     }
     return tmp(g,t,fmt(g,"%s(%s)",name,args));
+}
+static void stop_point(CG *g);
+/* A call of the library that waits is a waiting point with or without `.await`: a task that was stopped leaves there,
+ * and does not go round a loop whose waits no longer wait. */
+static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
+    static Text const waits[]={"time::sleep_ms","sync::channel_recv","net::read","net::write","net::tcp_accept","net::tcp_connect",
+        "process::run","process::run_timeout","process::pipe_read_line","process::pipe_wait","http::send","http::request","http::get",
+        "http::post_json","http::sse_next",NULL};
+    Value v=library_call(g,e,b,expected);
+    if (e->awaited) return v;  /* the check follows as for every `.await` */
+    for (int i=0;waits[i];i++) if (eq(b->name,waits[i])) {
+        if (v.type && !empty(v.type) && !managed(g,v.type)) v=local(g,v.type,v.code);
+        stop_point(g);
+        break;
+    }
+    return v;
 }
 /* Whether a parameter that is given by value is only looked at in the function, so the caller can keep it: it is not copied for the
  * call, and the function does not release it. */
@@ -2263,6 +2296,10 @@ static Value method_call(CG *g,Expr *e,Text want) {
     Value on=expr(g,recv,context),x=deref(g,on);
     if (bytes_of(recv) && !x.movable && clack_mutates_receiver(n)) x=on=copy(g,x);
     Text t=x.type,s=x.code;
+    if (generic(t,"JoinHandle") && !e->arg_count && (eq(n,"abort") || eq(n,"is_finished"))) {
+        if (eq(n,"abort")) { line(g,"clack_task_abort(%s);",s); return unit(); }
+        return local(g,"bool",fmt(g,"clack_task_is_finished(%s)",s));
+    }
     Item *fn=method(g,t,n);
     if (fn) return user_call(g,e,fn,t,on.type && *on.type=='&'?on:x);  /* a reference stays one: what it refers to is not copied */
     if (eq(n,"unwrap") || eq(n,"expect") || eq(n,"unwrap_err")) return unwrapped(g,x,e,eq(n,"unwrap_err"));
@@ -2463,7 +2500,7 @@ static Value field_expr(CG *g,Expr *e) {
     } else if (eq(t,"ClackHttpResponse")) {
         /* C member names, not ident(): the struct is declared by the runtime. */
         cn=eq(n,"headers")?"headers_json":eq(n,"code")?"status":eq(n,"success")?"ok":n;
-        if (!eq(cn,"status") && !eq(cn,"ok") && !eq(cn,"body") && !eq(cn,"headers_json") && !eq(cn,"error")) {
+        if (!eq(cn,"status") && !eq(cn,"ok") && !eq(cn,"body") && !eq(cn,"headers_json") && !eq(cn,"error") && !eq(cn,"error_kind")) {
             error(g,e->span,fmt(g,"HttpResponse has no field '%s'",n)); return unit();
         }
         ft=eq(cn,"ok")?"bool":eq(cn,"status")?"i64":"String";
@@ -2807,7 +2844,8 @@ static Value block(CG *g,Expr *e,Text expected) {
             if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD) pattern(g,st->let_pat,rhs,true);
             else {
                 Text name=st->let_pat?st->let_pat->name:NULL;
-                name_it(g,name,rhs,name && st->let_init && !(st->let_pat && st->let_pat->is_mut) && !st->let_mut && stands_for(g,rhs,st->let_init,name,NULL,e,i));
+                if (name && rhs.type && empty(rhs.type)) { discard(g,rhs); bind(g,name,unit()); }  /* `()` is a value too */
+                else name_it(g,name,rhs,name && st->let_init && !(st->let_pat && st->let_pat->is_mut) && !st->let_mut && stands_for(g,rhs,st->let_init,name,NULL,e,i));
             }
         } else if (st->kind==STMT_PROVE) assertion(g,st->expr,MIR_PROVE,"prove!");
         else if (st->kind==STMT_EXPR) {
@@ -3416,7 +3454,7 @@ static Value unary(CG *g,Expr *e,Text want) {
     if (e->op==TOK_TILDE || e->op==TOK_BANG) return val(a.type,fmt(g,"((%s)~(%s))",ctype(g,a.type),a.code));
     return a;
 }
-static Value expr(CG *g,Expr *e,Text want) {
+static Value expr_here(CG *g,Expr *e,Text want) {
     if (!e) return unit();
     Text h=hint(g,e);
     if (open_itself(want) && (e->kind==EXPR_BINARY || e->kind==EXPR_UNARY)) want=NULL;  /* it was checked as what the type checker took it for */
@@ -3510,6 +3548,177 @@ static Value expr(CG *g,Expr *e,Text want) {
     default:error(g,e->span,"expression is not supported by the stage-0 C backend");return unit();
     }
 }
+/* ---- std::task and .await ---- */
+typedef struct Queued { struct Queued *next; Item *task; Text owner; } Queued;
+/* The result of waiting for a task: all of it, or only the value where it cannot have failed (join!, select!). */
+static Value waited(CG *g,Value h,bool value_only) {
+    Text t=arg(g,h.type,0);
+    bool nothing=!t || empty(t);
+    if (value_only) {
+        Value v=nothing?unit():tmp(g,t,NULL);
+        line(g,"if (clack_task_join(%s, %s%s, %s%s%s) == 3) clack_task_stop(%s);",h.code,nothing?"":"&",nothing?"NULL":v.code,
+             nothing?"0":"sizeof ",nothing?"":v.code,"",h.code);
+        return v;
+    }
+    Value r=tmp(g,fmt(g,"Result<%s,String>",nothing?"()":t),NULL);
+    line(g,"switch (clack_task_join(%s, %s%s%s, %s%s%s)) {",h.code,nothing?"NULL":"&",nothing?"":r.code,nothing?"":".ok",
+         nothing?"0":"sizeof ",nothing?"":r.code,nothing?"":".ok");
+    line(g,"case 0: %s.is_ok = true; break;",r.code);
+    line(g,"case 1: %s.err = clack_str_from_cstr(\"task was cancelled\"); break;",r.code);
+    line(g,"case 2: %s.err = clack_str_from_cstr(\"task result was already taken\"); break;",r.code);
+    line(g,"default: %s.err = clack_str_from_cstr(\"stopped while waiting for a task\"); break;",r.code);
+    line(g,"}");
+    return r;
+}
+/* What a task body returns, where no one has written it down: it is written into buffers that are thrown away. */
+static Text body_type(CG *g,Item *task) {
+    CG t=*g;
+    t.forwards=t.types=t.protos=t.helpers=t.body=(StrBuf){0}; t.out=&t.body; t.diags=NULL; t.queued=NULL; t.indent=0; t.probing=true; t.probed=NULL;
+    emit_once(&t,task,g->owner);
+    g->mem=t.mem; g->mir_of=t.mir_of; g->mir_cap=t.mir_cap;  /* what was made stays */
+    sb_free(&t.forwards); sb_free(&t.types); sb_free(&t.protos); sb_free(&t.helpers); sb_free(&t.body);
+    return t.probed;
+}
+/* A spawn: what the body uses goes into a block of memory, and the thread calls the body with it. */
+static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected,bool blocking) {
+    Item *task=closure->task;
+    Value *given=arena_alloc(&g->mem,sizeof(*given)*(size_t)(task->param_count+1));
+    for (int i=0;i<task->param_count && i<closure->arg_count;i++) {
+        Value x=expr(g,closure->args[i],NULL);
+        x=x.type && *x.type=='&'?copy(g,deref(g,x)):x;
+        if (!x.type || empty(x.type) || strchr(x.type,'&')) {
+            error(g,closure->args[i]->span,"a task cannot use a variable that is a reference to something that holds references, or whose type is not known here");
+            return unit();
+        }
+        given[i]=val(x.type,transfer(g,x).code);
+        TypeExpr *type=arena_alloc(&g->mem,sizeof(*type)); memset(type,0,sizeof(*type));
+        type->kind=TY_NAMED; type->name=(char *)x.type;
+        task->params[i].type=type;
+    }
+    if (!task->ret_type && generic(expected,"JoinHandle")) {
+        TypeExpr *type=arena_alloc(&g->mem,sizeof(*type)); memset(type,0,sizeof(*type));
+        type->kind=TY_NAMED; type->name=(char *)arg(g,expected,0);
+        task->ret_type=type;
+    }
+    if (!task->ret_type && task->body->tail_expr) {
+        Text found=body_type(g,task);
+        if (!found || strchr(found,'_')) {
+            error(g,e->span,"what this task returns is not known here; write it: `let h: JoinHandle<T> = task::spawn(..)`");
+            return unit();
+        }
+        TypeExpr *type=arena_alloc(&g->mem,sizeof(*type)); memset(type,0,sizeof(*type));
+        type->kind=TY_NAMED; type->name=(char *)found;
+        task->ret_type=type;
+    }
+    Text ret=ret_type(g,task,g->owner),sym=symbol(g,task,g->owner);
+    bool nothing=empty(ret);
+    Queued **at=&g->queued;
+    while (*at && (*at)->task!=task) at=&(*at)->next;
+    if (!*at) { *at=arena_alloc(&g->mem,sizeof(**at)); **at=(Queued){NULL,task,g->owner}; }
+    Text *types=arena_alloc(&g->mem,sizeof(*types)*(size_t)(task->param_count+1));
+    for (int i=0;i<task->param_count;i++) types[i]=ctype(g,given[i].type);
+    Text result_type=nothing?NULL:ctype(g,ret);
+    StrBuf body={0},*prev=g->out; int indent=g->indent; g->out=&body; g->indent=0;
+    if (task->param_count) {
+        line(g,"#ifndef cl_env_%s",sym); line(g,"#define cl_env_%s cl_env_%s",sym,sym);
+        line(g,"typedef struct {");
+        for (int i=0;i<task->param_count;i++) line(g,"    %s a%d;",types[i],i);
+        line(g,"} cl_env_%s;",sym); line(g,"#endif");
+    }
+    bool owned=!nothing && managed(g,ret);
+    if (owned) {
+        line(g,"#ifndef cl_free_%s",sym); line(g,"#define cl_free_%s cl_free_%s",sym,sym);
+        line(g,"static void cl_free_%s(void *result) {",sym); g->indent++;
+        drop(g,val(ret,fmt(g,"(*(%s *)result)",result_type)));
+        g->indent--; line(g,"}"); line(g,"#endif");
+    }
+    sb_push_len(&g->helpers,body.data,body.len); sb_free(&body);
+    g->out=prev; g->indent=indent;
+    sb_printf(&g->protos,"CLACK_OWN void cl_run_%s(void *env, void *result);\n",sym);
+    Text env="NULL";
+    if (task->param_count) {
+        env=fresh(g);
+        line(g,"cl_env_%s *%s = clack_alloc(sizeof *%s);",sym,env,env);
+        for (int i=0;i<task->param_count;i++) line(g,"%s->a%d = %s;",env,i,given[i].code);
+    }
+    return tmp(g,fmt(g,"JoinHandle<%s>",nothing?"()":ret),fmt(g,"clack_task_spawn(cl_run_%s, %s, %s, %s%s%s, %s)",sym,
+               owned?fmt(g,"cl_free_%s",sym):"NULL",env,nothing?"0":"sizeof(",nothing?"":result_type,nothing?"":")",blocking?"true":"false"));
+}
+/* The function a thread starts in: it calls the body and keeps what it returns. */
+static void task_start(CG *g,Item *task,Text owner) {
+    Text ret=ret_type(g,task,owner),sym=symbol(g,task,owner),args="";
+    bool nothing=empty(ret);
+    g->out=&g->body; g->indent=0; g->fn=task; g->owner=owner;
+    line(g,"CLACK_OWN void cl_run_%s(void *env, void *result) {",sym); g->indent++;
+    line(g,"(void)env; (void)result;");
+    if (task->param_count) line(g,"cl_env_%s *e = env;",sym);
+    for (int i=0;i<task->param_count;i++) args=join_arg(g,args,fmt(g,"e->a%d",i));
+    if (nothing) line(g,"%s(%s);",sym,args);
+    else line(g,"*(%s *)result = %s(%s);",ctype(g,ret),sym,args);
+    for (int i=0;i<task->param_count;i++) if (only_reads(g,task,i)) drop(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)));
+    g->indent--; line(g,"}\n");
+}
+static Value task_library(CG *g,Expr *e,const Builtin *b,Text expected) {
+    Text n=b->name+6;
+    if (!e->arg_count) { error(g,e->span,"std::task function without an argument"); return unit(); }
+    Expr *a=e->args[0];
+    if (eq(n,"spawn") || eq(n,"spawn_blocking")) {
+        if (a->kind!=EXPR_CLOSURE || !a->task) { error(g,e->span,"task::spawn expects a call, an `async` block or a closure without parameters"); return unit(); }
+        return spawn_task(g,e,a,expected,eq(n,"spawn_blocking"));
+    }
+    if (eq(n,"timeout")) { error(g,e->span,"task::timeout expects (milliseconds, operation)"); return unit(); }
+    Value on=expr(g,a,eq(n,"__await")?expected:NULL),h=deref(g,on);
+    if (!generic(h.type,"JoinHandle")) {
+        if (eq(n,"__await")) return on;  /* what has been waited for already */
+        error(g,e->span,"expected a JoinHandle");
+        return unit();
+    }
+    if (eq(n,"abort")) { line(g,"clack_task_abort(%s);",h.code); return unit(); }
+    if (eq(n,"is_finished")) return local(g,"bool",fmt(g,"clack_task_is_finished(%s)",h.code));
+    return waited(g,h,eq(n,"__output"));
+}
+/* Where a task that is stopped, or an operation whose time is up, goes: it releases what it holds and leaves. Nothing
+ * after an `.await` runs then, as when a future is dropped. */
+static void stop_point(CG *g) {
+    if (g->dead) return;
+    line(g,"if (clack_stopped()) {"); g->indent++;
+    for (Drop *d=g->drops;d!=g->stop_mark;d=d->next) drop(g,d->value);
+    if (g->stop_label) line(g,"goto %s;",g->stop_label);
+    else if (empty(g->ret)) line(g,"return;");
+    else line(g,"return (%s){0};",ctype(g,g->ret));
+    g->indent--; line(g,"}");
+}
+/* The operation of task::timeout: leaving it early goes to its end, with a zero value that is never looked at. */
+static Value scoped(CG *g,Expr *e,Text want) {
+    Drop *mark=g->stop_mark,*held=g->drops; Text label=g->stop_label,result=fresh(g),type=NULL;
+    g->stop_mark=g->drops; g->stop_label=fresh(g);
+    size_t at=g->out->len;
+    line(g,"{"); g->indent++;
+    bool awaited=e->awaited; e->awaited=false; e->stop_scope=false;
+    Value v=expr(g,e,want);
+    e->awaited=awaited; e->stop_scope=true;
+    if (v.type && !empty(v.type)) { type=v.type; line(g,"%s = %s;",result,transfer(g,v).code); }
+    else discard(g,v);
+    leave(g,held);
+    g->indent--; line(g,"}");
+    line(g,"%s: ;",g->stop_label);
+    g->stop_mark=mark; g->stop_label=label;
+    if (!type) return unit();
+    sb_insert(g->out,at,fmt(g,"    %s %s = {0};\n",ctype(g,type),result));
+    Value r=track(g,val(type,result));
+    r.movable=managed(g,type);
+    return r;
+}
+static Value expr(CG *g,Expr *e,Text want) {
+    if (!e || (!e->awaited && !e->stop_scope)) return expr_here(g,e,want);
+    if (e->stop_scope) return scoped(g,e,want);
+    Value v=expr_here(g,e,want);
+    if (generic(v.type,"JoinHandle")) v=waited(g,v,false);
+    else if (!v.type || empty(v.type)) { discard(g,v); v=unit(); }
+    else if (!managed(g,v.type)) v=local(g,v.type,v.code);
+    stop_point(g);
+    return v;
+}
 
 /* All returns (including ? propagation) converge at the postcondition checks. */
 static void sb_insert(StrBuf *b,size_t at,Text s) {
@@ -3535,7 +3744,7 @@ static Text signature(CG *g,Item *fn,Text owner) {
 }
 static void emit_once(CG *g,Item *fn,Text owner) {
     if (g->header && (!fn->is_pub || !fn->is_extern_c || !fn->is_no_mangle)) return;
-    g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
+    g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->stop_mark=NULL; g->stop_label=NULL; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
     if (!g->header) index_proofs(g, fn);
     g->ret=ret_type(g,fn,owner);
     Text sig=signature(g,fn,owner);
@@ -3561,7 +3770,8 @@ static void emit_once(CG *g,Item *fn,Text owner) {
         g->old=g->vars; g->vars=g->params;
     }
     g->return_mark=g->drops;
-    Value tail=block(g,fn->body,g->ret);
+    Value tail=block(g,fn->body,g->probing?NULL:g->ret);
+    if (g->probing) { g->probed=tail.type; return; }
     if (!g->dead) tail=given_up(g,tail);
     if (!empty(g->ret) && !empty(tail.type)) line(g,"cl_result = %s;",transfer(g,tail).code);
     else discard(g,tail);
@@ -3851,7 +4061,8 @@ static void generate(CG *g,StrBuf *out,bool header) {
     }
     size_t loose=g->body.len;  /* what comes before the first function goes with the last lines */
     int n=0,methods=0; for (int i=0;i<p->impl_count;i++) methods+=p->all_impls[i]->method_count;
-    Piece *v=arena_alloc(&g->mem,sizeof(*v)*(size_t)(p->fn_count+methods+1)); Text *names=arena_alloc(&g->mem,sizeof(*names)*(size_t)(p->fn_count+methods+1));
+    int most=p->fn_count+methods+1+(g->mir?2*g->mir->func_count:0);
+    Piece *v=arena_alloc(&g->mem,sizeof(*v)*(size_t)most); Text *names=arena_alloc(&g->mem,sizeof(*names)*(size_t)most);
 #define PIECE(fn,owner) do { size_t at_=g->body.len; emit_fn(g,fn,owner); names[n]=symbol(g,fn,owner); v[n++]=(Piece){.from=at_,.len=g->body.len-at_,.exported=(fn)->is_extern_c}; } while (0)
     for (int i=0;i<p->fn_count;i++) {
         Item *fn=p->all_fns[i];
@@ -3860,6 +4071,11 @@ static void generate(CG *g,StrBuf *out,bool header) {
     for (int i=0;i<p->impl_count;i++) {
         Item *impl=p->all_impls[i];
         for (int j=0;j<impl->method_count;j++) PIECE(impl->methods[j],impl->target_type);
+    }
+    for (struct Queued *q=header?NULL:g->queued;q;q=q->next) {  /* one task may start more of them */
+        PIECE(q->task,q->owner);
+        size_t at_=g->body.len; task_start(g,q->task,q->owner);
+        names[n]=fmt(g,"cl_run_%s",symbol(g,q->task,q->owner)); v[n++]=(Piece){.from=at_,.len=g->body.len-at_};
     }
     size_t last_lines=g->body.len;
     if (!header) entry(g);

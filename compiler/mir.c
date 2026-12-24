@@ -36,7 +36,7 @@ typedef struct {
     Expr *done; int done_x;  /* an expression that has been lowered already, and where its value is */
 } Lower;
 /* The first value that cannot leave the place it is in. Said last: where the same value also conflicts with another use, that is the better answer. */
-typedef struct Late { Expr *at; bool known,clone; } Late;
+typedef struct Late { Expr *at; bool known,clone; struct Task *tasks,**last; int task_count; } Late;
 static char *typename_of(Lower *l,TypeExpr *t) {
     if (!t) return "()";
     if (t->kind==TY_NAMED) return t->name?t->name:"_";
@@ -497,6 +497,8 @@ static void finish(Lower *l,int value,Expr *e) {
     MirBlock *b=&l->f->blocks[l->b]; b->term=TERM_RETURN; b->ret_local=value;
 }
 static int lower(Lower *,Expr *);
+static int lower_task(Lower *,Expr *);
+static void task_type(Lower *,Expr *,int);
 static int lower_value(Lower *,Expr *,TypeExpr *);
 static Expr *lend(Lower *,Expr *);
 static Expr *reborrow(Lower *,Expr *,bool);
@@ -1667,11 +1669,12 @@ static int lower_any(Lower *l,Expr *e) {
             l->f->locals[dst].refs=is_ref(l,x)?1:l->f->locals[x].refs;
         return dst;
     }
-    case EXPR_CALL: case EXPR_METHOD_CALL: case EXPR_MACRO_CALL: return lower_call(l,e,want);
+    case EXPR_CALL: case EXPR_METHOD_CALL: case EXPR_MACRO_CALL: x=lower_call(l,e,want); if (x>=0) task_type(l,e,x); return x;
     case EXPR_UNSAFE: l->f->unsafe_count++; emit(l,MIR_UNSAFE_MARK,-1,-1,-1,e);
         if (e->stmt_count || e->tail_expr) return lower_block(l,e,want);
         return lower_value(l,e->then_branch?e->then_branch:operand(e),want);
     case EXPR_CLOSURE:
+        if (e->task) return lower_task(l,e);
         dst=temp(l,e); emit(l,MIR_NOP,dst,-1,-1,e)->str_val="closure"; return dst;
     case EXPR_ARRAY_LIT: case EXPR_ARRAY_REPEAT: case EXPR_TUPLE: case EXPR_STRUCT_LIT: {
         /* Snapshot each field before evaluating subsequent fields. Keep the
@@ -2384,41 +2387,162 @@ void clack_mir_sha256(const MirProgram *mir,char out[65]) {
     for (int i=0;i<mir->func_count;i++) serialize(&data,&mir->funcs[i]);
     clack_sha256_hex_buf((const uint8_t*)data.data,data.len,out); sb_free(&data);
 }
+/* A function, from its parameters to its end. Returns where its value is. */
+static int lower_function(Lower *l,Item *it) {
+    l->b=block(l);
+        for (int j=0;j<it->param_count;j++) {
+            Param *p=&it->params[j];
+            char *t=typename_of(l,p->type);
+            if (p->is_self) for (int k=0;k<l->s->impl_count;k++) {
+                Item *impl=l->s->all_impls[k];
+                for (int m=0;m<impl->method_count;m++) if (impl->methods[m]==it && impl->target_type) {
+                    t=impl->target_type;
+                    if (p->self_ref) {
+                        size_t n=strlen(t)+8; char *ref=arena_alloc(l->a,n);
+                        snprintf(ref,n,"&%s%s",p->self_mut?"mut ":"",t); t=ref;
+                    }
+                }
+            }
+            int id=local(l,p->name,t,p->span,p->is_mut,true);
+            set_refs(l,id,p->type);
+            if (!p->is_self && p->type && complete(p->type)) typed(l,id,p->type);
+        }
+        for (int j=0;j<it->requires_count;j++) emit(l,MIR_REQUIRE,-1,-1,-1,it->requires_clauses[j]);
+        int result=lower_value(l,it->body,it->generic_count?NULL:it->ret_type); finish(l,result,it->body);
+    return result;
+}
+/* ---- tasks ----
+ * The body of a task is a function of its own. Its parameters are what it uses of the function it is written in: that is
+ * known here, and so are their types. `async move`, spawn and spawn_blocking take those values; join! and select! copy them. */
+struct Task { struct Task *next; MirFunc f; Lower l; };
+typedef struct { Lower *l; const char *bound[256]; int bound_count; Expr *used[31]; int used_count; } Uses;
+static void uses(Uses *u,Expr *e);
+static void binds(Uses *u,Pattern *p) {
+    if (!p) return;
+    if (p->kind==PAT_IDENT && u->bound_count<256) u->bound[u->bound_count++]=p->name;
+    for (int i=0;i<p->sub_count;i++) binds(u,p->subpats[i]);
+}
+static void uses(Uses *u,Expr *e) {
+    if (!e) return;
+    if (e->kind==EXPR_IDENT && e->path_len<2) {
+        char *n=e->path_len?e->path_segs[0]:e->str_val;
+        if (!n || lookup(u->l,n)<0) return;
+        for (int i=0;i<u->bound_count;i++) if (eq(u->bound[i],n)) return;
+        for (int i=0;i<u->used_count;i++) if (eq(u->used[i]->str_val,n)) return;
+        if (u->used_count==31) { diag_add(u->l->d,DIAG_ERROR,"CL3006",e->span,"a task uses at most 31 variables; put them into a struct",NULL); return; }
+        Expr *c=arena_alloc(u->l->a,sizeof(*c)); *c=*e; c->str_val=n; c->path_len=0; c->awaited=false;
+        u->used[u->used_count++]=c;
+        return;
+    }
+    if (e->kind==EXPR_CLOSURE) { uses(u,e->rhs); return; }
+    int before=u->bound_count;
+    for (int i=0;i<e->stmt_count;i++) {
+        Stmt *st=e->stmts[i]; if (!st) continue;
+        uses(u,st->let_init); uses(u,st->expr);
+        if (st->kind==STMT_LET) binds(u,st->let_pat);
+    }
+    uses(u,e->cond); uses(u,e->for_iter);
+    if (e->kind==EXPR_FOR && e->for_var && u->bound_count<256) u->bound[u->bound_count++]=e->for_var;
+    uses(u,e->lhs); uses(u,e->rhs==e->then_branch?NULL:e->rhs); uses(u,e->callee==e->lhs?NULL:e->callee);
+    uses(u,e->then_branch); uses(u,e->else_branch==e->then_branch?NULL:e->else_branch);
+    uses(u,e->tail_expr==e->then_branch || e->tail_expr==e->rhs?NULL:e->tail_expr);
+    uses(u,e->invariant_expr);
+    for (int i=0;i<e->arg_count;i++) uses(u,e->args[i]);
+    for (int i=0;i<e->field_count;i++) uses(u,e->fields[i].value);
+    for (int i=0;i<e->arm_count;i++) {
+        int arm=u->bound_count;
+        binds(u,e->arms[i].pat); uses(u,e->arms[i].guard); uses(u,e->arms[i].body);
+        u->bound_count=arm;
+    }
+    u->bound_count=before;
+}
+static int lower_task(Lower *l,Expr *e) {
+    Item *it=e->task;
+    int made=temp(l,e); emit(l,MIR_NOP,made,-1,-1,e)->str_val="closure";
+    if (it->params) return made;
+    Uses u={.l=l};
+    uses(&u,it->body);
+    it->params=arena_alloc(l->a,(size_t)(u.used_count+1)*sizeof(*it->params));
+    memset(it->params,0,(size_t)(u.used_count+1)*sizeof(*it->params));
+    it->param_count=u.used_count;
+    e->args=arena_alloc(l->a,(size_t)(u.used_count+1)*sizeof(*e->args));
+    e->arg_count=u.used_count;
+    for (int i=0;i<u.used_count && open_block(l);i++) {
+        Expr *c=e->args[i]=u.used[i];
+        int x=lookup(l,c->str_val);
+        TypeExpr *t=behind_refs(full_type(l,x));
+        it->params[i]=(Param){.name=c->str_val,.span=c->span,.is_mut=l->f->locals[x].is_mut,.type=t?t:new_type(l,TY_INFER,NULL,NULL)};
+        int from=e->task_moves?lower_value(l,c,NULL):lower(l,c);
+        if (from<0 || !open_block(l)) continue;
+        int slot=temp(l,c);
+        if (e->task_moves) transfer(l,slot,from,c);
+        else emit(l,MIR_NOP,slot,from,-1,c);
+    }
+    struct Task *t=arena_alloc(l->a,sizeof(*t)); memset(t,0,sizeof(*t));
+    t->f=(MirFunc){.name=it->name,.ast_item=it};
+    t->l=(Lower){.a=l->a,.s=l->s,.f=&t->f,.d=l->d,.late=l->late};
+    int result=lower_function(&t->l,it);
+    TypeExpr *ret=!it->body->tail_expr?new_type(l,TY_TUPLE,NULL,NULL):result>=0?full_type(&t->l,result):NULL;
+    if (ret && complete(ret)) it->ret_type=ret;
+    *l->late->last=t; l->late->last=&t->next; l->late->task_count++;
+    return made;
+}
+/* What std::task gives back depends on the task. */
+static void task_type(Lower *l,Expr *e,int x) {
+    Expr *f=e->callee;
+    if (e->kind!=EXPR_CALL || !f || !f->str_val || !strstr(f->str_val,"task::") || !e->arg_count) return;
+    const char *n=strstr(f->str_val,"task::")+6;
+    Expr *a=e->args[0];
+    if (eq(n,"spawn") || eq(n,"spawn_blocking")) {
+        if (a->kind!=EXPR_CLOSURE || !a->task || !a->task->ret_type) return;
+        TypeExpr *h=new_type(l,TY_NAMED,"JoinHandle",NULL);
+        h->args=arena_alloc(l->a,sizeof(*h->args)); h->args[0]=a->task->ret_type; h->arg_count=1;
+        typed(l,x,h);
+        return;
+    }
+    TypeExpr *t=a->full;
+    if (!t || !t->name || !eq(t->name,"JoinHandle") || t->arg_count!=1) { if (eq(n,"__await")) typed(l,x,t); return; }
+    if (eq(n,"__output")) typed(l,x,t->args[0]);
+    else if (eq(n,"join") || eq(n,"__await")) {
+        TypeExpr *r=new_type(l,TY_NAMED,"Result",NULL);
+        r->args=arena_alloc(l->a,2*sizeof(*r->args)); r->args[0]=t->args[0]; r->args[1]=new_type(l,TY_NAMED,"String",NULL); r->arg_count=2;
+        typed(l,x,r);
+    }
+}
 bool clack_build_and_check_mir(Arena *arena,const SemaProgram *sema,MirProgram *out,DiagList *diags) {
     *out=(MirProgram){0};
     out->funcs=arena_alloc(arena,(sema->fn_count+1)*sizeof(MirFunc));
     Program all={.fns=arena_alloc(arena,(size_t)(sema->fn_count+1)*sizeof(Checked)),.d=diags};
     all.of=arena_alloc(arena,(size_t)(sema->fn_count+1)*sizeof(int)); memset(all.of,0,(size_t)(sema->fn_count+1)*sizeof(int));
-    Late late={0};
+    Late late={0}; late.last=&late.tasks;
     for (int i=0;i<sema->fn_count;i++) {
         Item *it=sema->all_fns[i]; if (!it->body) continue;
         MirFunc *f=&out->funcs[out->func_count++];
         *f=(MirFunc){.name=it->name,.ast_item=it,.is_total=it->is_total,.is_pure=it->is_pure,.is_never_panics=it->is_never_panics};
-        Lower l={.a=arena,.s=sema,.f=f,.d=diags,.late=&late}; l.b=block(&l);
-        for (int j=0;j<it->param_count;j++) {
-            Param *p=&it->params[j];
-            char *t=typename_of(&l,p->type);
-            if (p->is_self) for (int k=0;k<sema->impl_count;k++) {
-                Item *impl=sema->all_impls[k];
-                for (int m=0;m<impl->method_count;m++) if (impl->methods[m]==it && impl->target_type) {
-                    t=impl->target_type;
-                    if (p->self_ref) {
-                        size_t n=strlen(t)+8; char *ref=arena_alloc(arena,n);
-                        snprintf(ref,n,"&%s%s",p->self_mut?"mut ":"",t); t=ref;
-                    }
-                }
-            }
-            int id=local(&l,p->name,t,p->span,p->is_mut,true);
-            set_refs(&l,id,p->type);
-            if (!p->is_self && p->type && complete(p->type)) typed(&l,id,p->type);
-        }
-        for (int j=0;j<it->requires_count;j++) emit(&l,MIR_REQUIRE,-1,-1,-1,it->requires_clauses[j]);
-        int result=lower_value(&l,it->body,it->generic_count?NULL:it->ret_type); finish(&l,result,it->body);
+        Lower l={.a=arena,.s=sema,.f=f,.d=diags,.late=&late};
+        lower_function(&l,it);
         size_t pairs=sizeof(bool)*((size_t)it->param_count*(size_t)it->param_count+1);
         unsigned char *keeps=arena_alloc(arena,pairs); memset(keeps,0,pairs);
         all.fns[all.count++]=(Checked){.l=l,.keeps=keeps}; all.of[i]=all.count;
     }
-    do {
+    if (late.task_count) {  /* they are checked like any other function, after those they are written in */
+        int fns=out->func_count,total=fns+late.task_count;
+        Checked *checked=arena_alloc(arena,(size_t)total*sizeof(Checked)); memcpy(checked,all.fns,(size_t)all.count*sizeof(Checked)); all.fns=checked;
+        MirFunc *funcs=arena_alloc(arena,(size_t)total*sizeof(MirFunc));
+        for (struct Task *t=late.tasks;t;t=t->next) {
+            size_t pairs=sizeof(bool)*((size_t)t->f.ast_item->param_count*(size_t)t->f.ast_item->param_count+1);
+            unsigned char *keeps=arena_alloc(arena,pairs); memset(keeps,0,pairs);
+            all.fns[all.count++]=(Checked){.l=t->l,.keeps=keeps};
+        }
+        do {
+            all.again=false;
+            for (int i=0;i<all.count;i++) { all.fns[i].state=UNCHECKED; all.fns[i].asked=false; }
+            for (int i=0;i<all.count && !diags->error_count;i++) if (all.fns[i].state==UNCHECKED) ownership(&all,&all.fns[i]);
+        } while (all.again && !diags->error_count);
+        memcpy(funcs,out->funcs,(size_t)fns*sizeof(MirFunc));
+        for (struct Task *t=late.tasks;t;t=t->next) funcs[out->func_count++]=t->f;
+        out->funcs=funcs;
+    } else do {
         all.again=false;
         for (int i=0;i<all.count;i++) { all.fns[i].state=UNCHECKED; all.fns[i].asked=false; }
         for (int i=0;i<all.count && !diags->error_count;i++) if (all.fns[i].state==UNCHECKED) ownership(&all,&all.fns[i]);
