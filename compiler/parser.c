@@ -3028,6 +3028,30 @@ static const TokenList *task_names(Arena *arena, const TokenList *in) {
     return out;
 }
 
+/* `to_vec(&v)` after `use serde_json::to_vec;` is `serde_json::to_vec(&v)`, unless the file has a function of that name itself. */
+static const TokenList *serde_calls(Arena *arena, const TokenList *in) {
+    static const char *const fns[] = {"from_str", "from_slice", "from_value", "from_reader", "to_string", "to_string_pretty", "to_vec", "to_vec_pretty", "to_value", "to_writer", "to_writer_pretty"};
+    enum { N = sizeof(fns) / sizeof(*fns) };
+    Token as[N] = {{0}}; bool any = false;
+    for (int i = 0; i + 3 < in->count; ++i) {
+        if (in->items[i].kind != TOK_USE || !token_is(in, i + 1, "serde_json")) continue;
+        for (int k = i + 3; k < in->count && in->items[k].kind != TOK_SEMI; ++k) for (int q = 0; q < N; ++q)
+            if (in->items[k].kind == TOK_IDENT && token_is(in, k, fns[q])) { as[q] = in->items[in->items[k + 1].kind == TOK_AS ? k + 2 : k]; any = true; }
+    }
+    if (!any) return in;
+    for (int i = 1; i < in->count; ++i) for (int q = 0; q < N; ++q)
+        if (as[q].text && in->items[i - 1].kind == TOK_FN && in->items[i].len == as[q].len && !memcmp(in->items[i].text, as[q].text, as[q].len)) as[q].text = NULL;
+    TokenList *out = arena_alloc(arena, sizeof(*out)); *out = *in; out->items = NULL; out->count = out->cap = 0; bool use = false;
+    for (int i = 0; i < in->count; ++i) {
+        const Token *t = &in->items[i]; int is = -1; use = t->kind == TOK_USE || (use && t->kind != TOK_SEMI);
+        TokenKind before = i ? in->items[i - 1].kind : TOK_EOF, after = i + 1 < in->count ? in->items[i + 1].kind : TOK_EOF;
+        if (t->kind == TOK_IDENT && !use && before != TOK_DOT && before != TOK_COLONCOLON && (after == TOK_LPAREN || after == TOK_COLONCOLON))
+            for (int q = 0; q < N; ++q) if (as[q].text && t->len == as[q].len && !memcmp(t->text, as[q].text, t->len)) is = q;
+        if (is < 0) { APPENDTO(arena, out->items, out->count, *t); continue; }
+        put_word(arena, out, t, TOK_IDENT, "serde_json"); put_word(arena, out, t, TOK_COLONCOLON, "::"); put_word(arena, out, t, TOK_IDENT, fns[is]);
+    }
+    return out;
+}
 /* `serde_json::value::Value`, `serde_json::de::from_str`: the modules of serde_json, whose names are all at the top here. */
 static const TokenList *serde_names(Arena *arena, const TokenList *in) {
     static const char *const mods[] = {"value", "de", "ser", "map", "error", "number"};
@@ -3039,7 +3063,7 @@ static const TokenList *serde_names(Arena *arena, const TokenList *in) {
         if (some && !out) { out = arena_alloc(arena, sizeof(*out)); *out = *in; out->items = NULL; out->count = out->cap = 0; for (int k = 0; k < i; ++k) APPENDTO(arena, out->items, out->count, in->items[k]); }
         if (some) ++i; else if (out) APPENDTO(arena, out->items, out->count, *t);
     }
-    return out ? out : in;
+    return serde_calls(arena, out ? out : in);
 }
 
 ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
