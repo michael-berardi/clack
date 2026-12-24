@@ -4022,6 +4022,13 @@ static bool goes_nowhere(const Expr *e) {
     if (e && (e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE)) { if (e->tail_expr) return goes_nowhere(e->tail_expr); const Stmt *st=e->stmt_count?e->stmts[e->stmt_count-1]:NULL; return st && st->kind!=STMT_LET && goes_nowhere(st->expr); }
     return e && eq(e->resolved_type,"!");
 }
+/* What was declared since these were the last ones is thrown away. */
+static void forget_since(CG *g,Def *defs,Glue *glue) {
+    for (Def *d=g->defs;d && d!=defs;d=d->next) unsee(&g->def_of,d->type,0);
+    for (Glue *p=g->glue;p && p!=glue;p=p->next) unsee(&g->glue_of,p->type,p->does);
+}
+/* `tried` was a copy of g, whose buffers are thrown away: what it looked up stays known, but not what it declared. */
+static void after_trying(CG *g,CG *tried) { forget_since(tried,g->defs,g->glue); g->def_of=tried->def_of; g->glue_of=tried->glue_of; g->method_of=tried->method_of; }
 /* What a `here` block gives. Where nothing around it tells, its exits and its end do: it is written into buffers that are thrown away. */
 static Text here_type(CG *g,Expr *e,Text want) {
     Text t=e->closure_ret?opened(g,type(g,e->closure_ret),e->closure_ret,false):NULL;
@@ -4033,7 +4040,7 @@ static Text here_type(CG *g,Expr *e,Text want) {
     p.return_mark=p.drops; p.ret="()"; p.out_label=p.leaving=p.result_name="cl_none"; p.dead=false;
     e->here=false; Value tail=block(&p,e,NULL); e->here=true;
     if (!p.dead && !goes_nowhere(e)) p.probed=both(&p,tail.type,p.probed);  /* `.. panic!()` at its end gives nothing: its exits do */
-    g->mem=p.mem; g->mir_of=p.mir_of; g->mir_cap=p.mir_cap; g->open=p.open; g->learnt|=p.learnt; g->serial=p.serial;
+    after_trying(g,&p); g->mem=p.mem; g->mir_of=p.mir_of; g->mir_cap=p.mir_cap; g->open=p.open; g->learnt|=p.learnt; g->serial=p.serial;
     sb_free(&p.forwards); sb_free(&p.types); sb_free(&p.protos); sb_free(&p.helpers); sb_free(&p.body);
     t=p.probed?settled(g,p.probed):"()";
     if (strstr(t,"i64$")) return t;
@@ -5341,7 +5348,7 @@ static Text body_type(CG *g,Item *task) {
     t.forwards=t.types=t.protos=t.helpers=t.body=(StrBuf){0}; t.out=&t.body; t.diags=NULL; t.queued=NULL; t.indent=0; t.probing=true; t.probed=NULL;
     t.jumps=NULL; t.fills=NULL; t.sure=NULL; t.tallies=NULL; t.loop_mark=NULL; t.loops=0; t.arm=t.guard=t.from=NULL; t.window=t.lent=false;  /* nothing of the loops and matches around it */
     emit_once(&t,task,g->owner);
-    g->mem=t.mem; g->mir_of=t.mir_of; g->mir_cap=t.mir_cap;  /* what was made stays */
+    after_trying(g,&t); g->mem=t.mem; g->mir_of=t.mir_of; g->mir_cap=t.mir_cap;  /* what was made stays */
     sb_free(&t.forwards); sb_free(&t.types); sb_free(&t.protos); sb_free(&t.helpers); sb_free(&t.body);
     Text found=settled(&t,t.probed);
     g->mem=t.mem;
@@ -5834,8 +5841,7 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
         if (!g->learnt) for (Open *o=g->open;o;o=o->next) if (!o->type) o->type=o->otherwise;
         diag_free(&said);
         for (int i=0;i<5;i++) if ((parts[i]->len=was[i]),parts[i]->data) parts[i]->data[was[i]]=0;
-        for (Def *d=g->defs;d && d!=defs;d=d->next) unsee(&g->def_of,d->type,0);
-        for (Glue *p=g->glue;p && p!=glue;p=p->next) unsee(&g->glue_of,p->type,p->does);
+        forget_since(g,defs,glue);
         g->all_kept=all_kept; g->defs=defs; g->glue=glue; g->shows=shows; g->writers=writers; g->readers=readers; g->ops=ops; g->serial=serial;  /* what was cut off is written again */
         for (Def *d=defs;d;d=d->next) if (d->at>was[1]) d->complete=false;
     }
