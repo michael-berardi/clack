@@ -109,6 +109,7 @@ typedef struct {
     struct Sure { Text vec, index, data; int64_t below, above; struct Sure *next; } *sure;  /* `vec[index]` was found to be inside before the loop; `data`: where the elements are */
     struct Tally { const Expr *add; Text to, count; Value of; struct Tally *next; } *tallies;  /* `n += 1` in a loop that does nothing else with n */
     Expr *arm, *guard, *from;  /* what the names of the pattern at hand are for */
+    Text put_back;  /* what a list has to get back when the guard says no */
     Text at_file;
     struct MirOf { const Item *item; const MirFunc *f; uint32_t asked, reads; /* per parameter; see only_reads() */ } *mir_of; size_t mir_cap;
     Glue *shows, *writers, *readers;
@@ -1246,6 +1247,10 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
             size_t have=strspn(x.type,"&"),need=strspn(t,"&");
             if (have==1 && need==2 && e && e->to_call && e->kind==EXPR_UNARY && said_ref(operand(e)) && e->op==TOK_AMP && !e->is_mut_ref && operand(e)->kind==EXPR_IDENT && refers_to(g,canon(g,all_behind(g,t)),canon(g,all_behind(g,x.type)))) {
                 Text one=t+1; x=reform(g,x,one,e); return val(t,fmt(g,"&%s",local_ref(g,one,x.code)));  /* `f(&n)` of the n of a loop that is the number itself here, and a `&` to it in Rust */
+            }
+            if (have+1==need && e && e->kind==EXPR_IDENT) for (struct Jump *in=g->jumps;in;in=in->up) if (in->of && in->of->kind==EXPR_FOR && in->of->for_var && eq(in->of->for_var,path(g,e))) {
+                if (!in->of->each_lent) in->of->each_lent=g->learnt=true;  /* the function is written again, with a name that refers to the place in the list */
+                break;
             }
             if (have<need || !refers_to(g,canon(g,all_behind(g,t)),canon(g,all_behind(g,x.type)))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
             for (;have>need;have--) x=behind(g,x);
@@ -3717,7 +3722,7 @@ static void let_part(CG *g,Text name,Value a) {
     if (name && g->arm && managed(g,a.type)) {
         Watch taken={name,false,true};
         /* Out of a value that is nobody else's it can be taken; otherwise the name stands for it there, or gets a copy. */
-        if (a.movable && !g->guard && (one_only(g,a.type) || changes(g,g->arm,&taken,true))) { name_it(g,name,a,false); return; }
+        if (a.movable && (one_only(g,a.type) || (!g->guard && changes(g,g->arm,&taken,true)))) { name_it(g,name,a,false); return; }
         if (a.movable && starts(a.code,"cl_t")) a.seen=true;  /* a temporary: the program has no other way to it */
         a.movable=false;
         stands=stands_for(g,a,g->from,name,g->arm,NULL,0) && !(g->guard && !still(g,g->guard));
@@ -3737,6 +3742,7 @@ static Text same_fn(CG *g,Expr *e,Text t) {
     sb_printf(&g->helpers,"static bool %s(%s *x, %s *y) {\n%s}\n",n,ct,ct,body.data?body.data:""); sb_free(&body);
     return n;
 }
+static bool names_part(Pattern *p);
 /* `[a, rest @ .., z]` of a list, a slice or an array. */
 static Text slice_pattern(CG *g,Pattern *p,Value a,bool bindings) {
     a=deref(g,a);
@@ -3757,6 +3763,13 @@ static Text slice_pattern(CG *g,Pattern *p,Value a,bool bindings) {
                 of.seen=a.seen; name_it(g,part->name,of,true);
             } else if (bindings && part->kind==PAT_AT) {
                 Value of=local(g,a.type,s);
+                if (a.movable && one_only(g,et)) {  /* the rest of an array goes into the name, too: a buffer of its own, and nothing is left in the places */
+                    Text ct=storage(g,et),at=fmt(g,"((%s *)%s.data + %d)",ct,s,i),n=fmt(g,"%s.len - %d",s,fixed);
+                    line(g,"%s = (ClackVec){ .data = (uint8_t *)%s, .len = %s, .elem_size = sizeof(%s) };",of.code,at,n,ct); line(g,"%s = clack_vec_clone_raw(%s);",of.code,of.code);
+                    if (g->guard) { Text kept=local(g,a.type,of.code).code; g->put_back=fmt(g,"%s for (size_t i = 0; i < %s.len; ++i) %s[i] = ((%s *)%s.data)[i];",g->put_back?g->put_back:"",kept,at,ct,kept); }
+                    line(g,"for (size_t i = 0; i < %s.len; ++i) %s[i] = (%s){0};",of.code,at,ct); g->zeroed++;
+                    of=track(g,of); of.movable=true; g->drops->tmp=true; name_it(g,part->name,of,false); continue;
+                }
                 line(g,"%s.data = (void *)((char *)%s.data + %d * sizeof(%s)); %s.len -= %d;",of.code,of.code,i,storage(g,et),of.code,fixed);
                 of.seen=a.seen; let_part(g,part->name,of);
             }
@@ -3764,7 +3777,8 @@ static Text slice_pattern(CG *g,Pattern *p,Value a,bool bindings) {
         }
         Text at=rest>=0 && i>rest?fmt(g,"%s.len - %d",s,after-(i-rest-1)):fmt(g,"%d",i);
         Value x=val(et,fmt(g,"((%s *)%s.data)[%s]",storage(g,et),s,at));
-        x.seen=a.seen;
+        x.movable=a.movable && managed(g,et); x.seen=a.seen;
+        if (bindings && g->guard && x.movable && names_part(part)) { Text kept=local(g,et,x.code).code; g->put_back=fmt(g,"%s %s = %s;",g->put_back?g->put_back:"",x.code,kept); }  /* the guard may say no */
         Text one=pattern(g,part,x,bindings);
         if (!eq(one,"true")) check=fmt(g,"(%s && %s)",check,one);
     }
@@ -4197,6 +4211,7 @@ static Value block(CG *g,Expr *e,Text expected) {
                 if (st->let_init && st->let_init->claimed) claimed(g,st->let_init,rhs);
                 g->window=st->let_init && st->let_init->window; g->lent=!g->window && st->let_init && lent_mut(st->let_init,rhs);
                 if (g->lent) rhs=pointed(g,rhs);  /* `let (a, b) = &mut t;`: the names are references into t */
+                if (!g->window && !g->lent && !rhs.movable && *rhs.type!='&' && in_reach(rhs) && one_only(g,rhs.type)) rhs.movable=true;  /* the names take their parts out of it */
                 pattern(g,st->let_pat,rhs,true); g->window=through; g->lent=was; g->copies=copies;
             }
             else {
@@ -4525,7 +4540,7 @@ static Value branch(CG *g,Expr *e,Text want) {
         else {
             bool ours=*x.type!='&' && in_reach(x);
             x=deref(g,x);
-            if (!x.movable && ours && one_only(g,x.type) && takes_part(e)) { Value v=tmp(g,x.type,x.code); zero(g,x); x=v; }
+            if (!x.movable && ours && one_only(g,x.type) && takes_part(e)) x.movable=true;  /* a part that gets a name is taken out where it is; the rest stays there, and ends when the variable does */
             if (e->window && cond->claimed && !eq(x.type,"String") && !views_another(g,x)) claimed(g,cond,x);  /* a text is itself what a `&str` is here (views.h) */
             if (e->window && !x.fixed && !x.movable) { unsigned char seen=x.seen; x=val(x.type,fmt(g,"(*%s)",local_at(g,x))); x.seen=seen; }
             else if (!x.movable) {
@@ -4558,13 +4573,13 @@ static Value branch(CG *g,Expr *e,Text want) {
         } else if (!i) line(g,"if (%s) {",x.code);
         else line(g,"else {");
         g->indent++;
-        Text taken=NULL; int moves=g->zeroed; Drop *names_mark=g->drops;
+        Text taken=NULL,put_back=NULL; int moves=g->zeroed; Drop *names_mark=g->drops;
         if (match) {
             if (arm->guard && !lent && !e->window && names_part(arm->pat) && one_only(g,x.type)) { taken=fresh(g); line(g,"%s %s = %s;",ctype(g,x.type),taken,x.code); }
-            Expr *arm_was=g->arm,*guard_was=g->guard,*from_was=g->from;
+            Expr *arm_was=g->arm,*guard_was=g->guard,*from_was=g->from; Text back_was=g->put_back; g->put_back=NULL;
             g->arm=arm->body; g->guard=arm->guard; g->from=cond;
             g->lent=lent; bool through=g->window,copies=g->copies; g->window=e->window; g->copies=cond->copies; lent_names(g,arm->pat,x,over,scope); g->window=through; g->copies=copies; g->lent=was;
-            g->arm=arm_was; g->guard=guard_was; g->from=from_was;
+            g->arm=arm_was; g->guard=guard_was; g->from=from_was; put_back=g->put_back; g->put_back=back_was;
             if (g->zeroed==moves) taken=NULL;
             names_mark=g->drops;
             if (arm->guard) {
@@ -4601,7 +4616,7 @@ static Value branch(CG *g,Expr *e,Text want) {
                 bool name=false; for (Drop *k=names_mark;k!=arm_mark;k=k->next) name|=k==d;
                 let_go(g,d,false); if (!name) drop(g,d->value);
             }
-            line(g,"%s = %s;",x.code,taken); g->indent--; line(g,"}");
+            line(g,"%s = %s;%s",x.code,taken,put_back?put_back:""); g->indent--; line(g,"}");
         } else if (match && arm->guard) { g->indent--; line(g,"}"); g->dead=dead; }  /* a guard that says no goes on to the next arm */
         leave(g,arm_mark);
         g->indent--; line(g,"}");
@@ -4896,7 +4911,7 @@ static Value loop_of(CG *g,Expr *e) {
                 let_var(g,e->for_var,val(one,fmt(g,"((%s){ &%s.entries[%s].key, (%s *)%s.entries[%s].val })",storage(g,one),v.code,i,storage(g,et),v.code,i)));
                 rounds(g,e,scope,dead); g->loop_mark=outer; leave(g,mark); return unit();
             }
-            if (lends && generic(deref(g,v).type,"Vec")) {  /* `&` to each element */
+            if ((lends || (e->each_lent && !v.movable && *elem(g,deref(g,v).type)=='&')) && generic(deref(g,v).type,"Vec")) {  /* `&` to each element */
                 if (*v.type=='&') v=pointed(g,v); else if (strpbrk(v.code,"(*[")) v=val(v.type,fmt(g,"(*%s)",local_at(g,v)));
                 Text et=elem(g,v.type),i=fresh(g);
                 line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",i,i,v.code,i); g->indent++;

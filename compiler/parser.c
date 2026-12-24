@@ -499,6 +499,9 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->kind = !strcmp(ty->name, "_") ? TY_INFER : TY_NAMED;
         if ((kind(p) == TOK_LT && (!cast || cast_arguments(p))) || (kind(p) == TOK_SHL && !cast)) type_args(p, ty);
         if (!strcmp(ty->name, "Box") || ((!strcmp(ty->name, "Option") || !strcmp(ty->name, "Vec")) && ty->arg_count == 1 && ty->args[0]->kind == TY_REF && (ty->name[0] == 'O' || !ty->args[0]->inner || ty->args[0]->inner->kind != TY_NAMED || strcmp(ty->args[0]->inner->name, "str")))) p->module->abstract = true;  /* `v.last()` lends there */
+        static const char *const kept[] = {"Chars", "CharIndices", "Bytes", "Lines", "SplitWhitespace", "SplitAsciiWhitespace", "Split", "SplitN", "RSplit", "Iter", "IterMut", "IntoIter", "Drain", "Peekable", "Enumerate"};
+        const char *cut = strrchr(ty->name, ':'), *own = cut ? cut + 1 : ty->name;
+        for (size_t i = 0; i < sizeof(kept) / sizeof(*kept); ++i) if (!strcmp(own, kept[i])) p->module->abstract = true;  /* iterators_kept.h says what these are */
         if (ty->kind == TY_NAMED) APPEND(p, p->module->types, p->module->type_count, ty);
     }
     ty->span = through(p, start);

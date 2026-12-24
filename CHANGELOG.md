@@ -32,6 +32,10 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - A constant in a pattern stands for its value, also inside other patterns: `Some(FIRST | SECOND)`. One that is worked out, such as `3 + 4`, is still refused.
 - `if let` and `while let` chains with `&&`; labelled `break` and `continue`, labelled blocks, `break value`; lifetimes are accepted.
 - A name bound by `match`, `let` or `for` through a `&` is a reference into what is there, so it can be returned or kept.
+- **Iterators that are kept:** in a struct, an enum, a tuple, an option or a list, and handed on by `&mut`, under the names they have in Rust: `Peekable<Chars<'a>>`, `slice::Iter<'a, T>`, `vec::IntoIter<T>`, `Enumerate<..>` and others.
+- A list pattern takes values out of an array: `let [a, b] = pair;`, `[first, rest @ ..]`. The others stay in it.
+- A `match` by value takes only what gets a name. `Some((_, n))` took all of it, so that a value with a `drop` ended there and was gone afterwards.
+- `clack check` names a method that nothing has, with its place and the nearest name. Only `clack build` did.
 - Two fields of a struct inside a struct can be borrowed at the same time.
 - **`macro_rules!`,** with all fragment kinds but `lifetime`, repetitions, macros that call themselves, and macros that make items. A variable that a macro makes does not take the place of one of yours. A macro is known in the file that defines it, below its definition.
 - **`#[cfg]`, `#[cfg_attr]` and `cfg!`** for the system, the processor, `test`, `debug_assertions` and features. `--features a,b` turns features on; `[features] default = [..]` in `clack.toml` names those that are on. What is left out must parse, and is then forgotten.

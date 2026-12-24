@@ -1,0 +1,69 @@
+- 0
+p
+drop p
+- 1
+p q
+drop q
+drop p
+- 2
+p
+drop p
+drop q
+- 3
+p
+drop p
+drop q
+drop r
+- 4
+drop q
+p
+drop p
+- 5
+p 1 q
+drop q
+drop p
+- 6
+in q
+drop q
+p
+drop p
+- 7
+p q 1
+drop q
+drop p
+- 8
+p r
+drop r
+drop p
+end
+drop q
+- 9
+p 2
+drop q
+drop r
+drop p
+- 10
+yq p q
+drop q
+drop p
+after
+z z
+drop z
+after
+drop q
+y r
+drop r
+after
+drop p
+- 11
+p t
+u
+drop q
+drop p
+- 12
+drop p
+3
+drop 3
+end
+drop 1
+drop 2
