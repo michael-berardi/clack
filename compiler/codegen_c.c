@@ -3899,7 +3899,7 @@ static Value branch(CG *g,Expr *e,Text want) {
         } else { discard(g,a); lent_to(g,NULL); }
         lends_end(g,scope,born,a.type,sub->span,false); lent_to(g,kept);
         leave(g,body_mark);
-        if (match && arm->guard) { g->indent--; line(g,"}"); }
+        if (match && arm->guard) { g->indent--; line(g,"}"); g->dead=dead; }  /* a guard that says no goes on to the next arm */
         leave(g,arm_mark);
         g->indent--; line(g,"}");
         names_end(g,scope);

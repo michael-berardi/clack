@@ -1418,7 +1418,12 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
             if (!said) { ADD(e->targs, e->targ_count, t); ADD(g->late, g->late_count, &e->targs[0]); }  /* what is wanted there, for closures.c */
             return t;
         }
-        if (IS("flatten")) { T *in = plain(item); return element(in) ? vec(g, element(in)) : (is(in, "Option") || is(in, "Result")) && in->arg_count ? vec(g, in->args[0]) : NULL; }
+        if (IS("flatten")) { T *in = plain(item); Found own;
+            if (in && !element(in) && !is_open(in) && type_item(g, in) && find_method(g, in, "next", named(g, "Iterator", 0, NULL, NULL), &own)) {  /* `read_dir(p).into_iter().flatten()`: `.flat_map(|x| x)` */
+                Expr *f = node(g, EXPR_CLOSURE, e->span); Param p = {.name = fmt(g, "given%d__", ++g->serial), .span = e->span}; Pattern *is = NEW(Pattern);
+                *is = (Pattern){.kind = PAT_IDENT, .name = p.name, .span = e->span}; p.pat = is; ADD(f->closure_params, f->closure_param_count, p); f->rhs = name_expr(g, p.name, e->span);
+                e->method_name = e->str_val = "flat_map"; ADD(e->args, e->arg_count, f); return chain(g, e, on, want);
+            } return element(in) ? vec(g, element(in)) : (is(in, "Option") || is(in, "Result")) && in->arg_count ? vec(g, in->args[0]) : NULL; }
         return NULL;
     }
     if (count == 1) {
