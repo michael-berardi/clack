@@ -129,6 +129,11 @@ refused "conflicting access to borrowed value" "a library value replaced while a
 fn id(p: &Vec<u8>) -> &u8 { &p[0] }
 fn main() { let mut s = std::encoding::hex::decode("4142"); let e = id(s); s = std::encoding::hex::decode("43"); println!("{}", *e); }
 E
+prints "2 2 65" "a list the library gives, by its name" <<'E'
+fn id(p: &Vec<u8>) -> usize { p.len() }
+struct P { data: &Vec<u8> }
+fn main() { let s = std::encoding::hex::decode("4142"); let p = P { data: s }; println!("{} {} {}", id(s), id(&s), p.data[0]); }
+E
 refused "reference escapes its local storage" "a library value of a function lent to a field that outlives it" <<'E'
 struct P { data: &Vec<u8> }
 fn load() -> P { let v = std::encoding::hex::decode("4142"); P { data: v } }

@@ -69,6 +69,18 @@ fn elements_that_move() {
     let mut l = vec![1, 2, 3, 4]; let mut at = 1; l[at] = { at = 3; 8 }; println!("{:?} {}", l, at);
 }
 
+/* What is lent and goes where a text is asked for is a text of its own from there on: the list may change right after. */
+struct Named { name: String, n: i64 }
+fn emptied(a: String, v: &mut Vec<String>) -> String { v.clear(); a }
+fn both(a: String, b: String) -> String { a + &b }
+fn lent_and_then_changed() {
+    let mut v = vec![format!("one {}", 1), format!("two {}", 2)];
+    let a = Named { name: v.get(0).unwrap(), n: { v.push(format!("three {}", 3)); v.remove(0); 5 } }; println!("{} {}", a.name, a.n);
+    let b = Named { name: if v.len() > 5 { "x".to_string() } else { match v.get(1) { Some(q) => q, None => "none".to_string() } }, n: { v[1] = "new".to_string(); 6 } }; println!("{} {}", b.name, b.n);
+    let mut s = "z".to_string(); s = v.get(1).unwrap(); v[1] = "newer".to_string(); println!("{}", s);
+    println!("{}", both(v.get(1).unwrap(), emptied(v[0], &mut v)));
+}
+
 /* A value of its own is asked for: the copy keeps nothing locked. */
 struct Own { name: String, list: Vec<String>, n: i64 }
 fn kept(a: String, v: &mut Vec<String>) -> String { v.clear(); v.push("instead".to_string()); a }
@@ -85,6 +97,7 @@ fn copies_that_lock_nothing() {
 fn main() {
     copies_that_lock_nothing();
     out_of_a_block();
+    lent_and_then_changed();
     through_a_reference_inside();
     let mut a = vec![format!("aaaaaaaa{}", 1)];
     inside_a_parameter(W { i: I { v: &mut a } });

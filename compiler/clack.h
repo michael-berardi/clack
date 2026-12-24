@@ -464,6 +464,7 @@ struct Expr {
     TypeExpr *full;        /* the whole type, found while the MIR is built; the type checker's own says `_` for much of it */
     /* A method of the library that lends out of its receiver, because there is only one of what an element is or holds: the
      * element's own `&mut`, for reading only, or a reference to the place it is in. */
+    bool wants_place;      /* `v.get(i)` whose element is asked for as a `&T`: it says where that is, and copies nothing */
     enum { LENDS_NOTHING, LENDS_READING, LENDS_PLACE } lends;
     /* The label of a loop, or the one a `break` or `continue` names. A labelled block is a loop that runs once. */
     char *label;

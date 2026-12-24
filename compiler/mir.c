@@ -977,9 +977,15 @@ static void keeps_value(Lower *l,TypeExpr *want,Expr *e) {
     bool rounded=!whole && !real && have>(room==32?16:32) && !(literal_value(e,&n) && held_exactly(n,room));  /* f32 holds whole numbers up to 2^24, f64 up to 2^53 */
     if (whole?real || have>room || sign:real?have>room:rounded) clack_check_type(l->a,l->d,e,want->name,got);
 }
+/* `let s: &T = v.get(i).unwrap()`: a reference to the element itself, and not to a copy that ends with its block. */
+static void place_asked(Expr *e,TypeExpr *want) {
+    if (!want || want->kind!=TY_REF || want->is_mut || !want->inner || eq(want->inner->name,"str") || want->inner->kind==TY_REF || want->inner->kind==TY_DYN || want->inner->kind==TY_SLICE) return;
+    while (e && (e->kind==EXPR_TRY || (e->kind==EXPR_METHOD_CALL && (eq(name(e),"unwrap") || eq(name(e),"expect") || eq(name(e),"unwrap_or"))))) e=e->callee?e->callee:e->lhs;
+    if (e && e->kind==EXPR_METHOD_CALL && lends_element(name(e))) e->wants_place=true;
+}
 /* The value of an expression that goes somewhere: to a name, an argument, a receiver taken by value, a result, a part of something. */
 static int lower_value(Lower *l,Expr *e,TypeExpr *want) {
-    view_lent(l,e,want);
+    view_lent(l,e,want); place_asked(e,want);
     e=lent_as(l,as_wanted(l,e,want),want);
     l->want=want; int x=lower(l,e); l->want=NULL;
     if (x<0 || !open_block(l)) return x;
@@ -2096,7 +2102,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
             if (linear(l->s,behind_refs(on)) && !l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL4002",e->span,"a linear value cannot be copied","It is used exactly once. Lend it (`&x`) instead.");
             if (one>0) { held_fast(l->late,e,true); l->late->clone|=l->late->at==e; }
         }
-        e->lends=lends_element(n) && held && sole(l->s,held)==1?held->kind==TY_REF?LENDS_READING:LENDS_PLACE:LENDS_NOTHING;
+        e->lends=e->wants_place && held && held->kind!=TY_REF?LENDS_PLACE:lends_element(n) && held && sole(l->s,held)==1?held->kind==TY_REF?LENDS_READING:LENDS_PLACE:LENDS_NOTHING;
     }
     if ((borrow_receiver || write_receiver) && !given_up) {
         int root=place_root(l,target,&through);
@@ -2145,7 +2151,11 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     }
     if (known && !method && !known->generic_count) set_refs(l,dst,known->ret_type);
     if (known && !known->generic_count) { if (known->ret_type && complete(known->ret_type)) typed(l,dst,known->ret_type); }
-    else if (method && library) typed(l,dst,library_result(l,full_type(l,args[0]),n));
+    else if (method && library) {
+        TypeExpr *r=library_result(l,full_type(l,args[0]),n);
+        if (e->wants_place && e->lends==LENDS_PLACE && r && eq(r->name,"Option") && r->arg_count && r->args[0]->kind!=TY_REF) r=container_of(l,"Option",new_type(l,TY_REF,NULL,r->args[0]),NULL);
+        typed(l,dst,r);
+    }
     else if (made_by) {
         TypeExpr *r=without_self(l,made_by->ret_type,of);
         if (r && complete(r)) typed(l,dst,r);
@@ -3307,7 +3317,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             else if (one && x>=0) { p[x].out|=in->int_val==WHOLE?1:out_bit(part); on(bc->held,x); }
             continue;
         }
-        if ((in->op==MIR_ASSIGN || in->op==MIR_MOVE) && x>=0) { value=p[x]; if (text_seen(bc->l,x) && (z<0 || !(f->locals[z].seen || f->locals[z].keeps))) value.loans=0; if ((f->locals[x].parts && copied_text(in->expr_ref)) || (z>=0 && *f->locals[z].name=='%' && copied_out(bc,in->expr_ref,x))) value.loans=0;
+        if ((in->op==MIR_ASSIGN || in->op==MIR_MOVE) && x>=0) { value=p[x]; if (text_seen(bc->l,x) && (z<0 || !(f->locals[z].seen || f->locals[z].keeps))) value.loans=0; if ((f->locals[x].parts && copied_text(in->expr_ref)) || (z>=0 && *f->locals[z].name=='%' && copied_out(bc,in->expr_ref,x)) || (z>=0 && in->expr_ref && in->expr_ref->kind==EXPR_ASSIGN && copied_out(bc,in->expr_ref->rhs,x))) value.loans=0;
             else if (z>=0 && f->locals[x].window && !f->locals[z].window && lent_part(full_type(bc->l,x))) value.loans=read_out(bc,value.loans); }  /* a text of its own is made of it */
         if (in->op==MIR_BORROW_MUT || in->op==MIR_BORROW_SHARED) {
             /* `&name` of a name that points into something borrows that, not the name */
