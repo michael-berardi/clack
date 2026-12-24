@@ -8,7 +8,7 @@ static char *name(Expr *e) {
     if (!e) return NULL;
     return e->method_name ? e->method_name : e->path_len ? e->path_segs[e->path_len-1] : e->str_val;
 }
-static Expr *operand(Expr *e) { return e->rhs?e->rhs:e->lhs; }
+static Expr *operand(const Expr *e) { return e->rhs?e->rhs:e->lhs; }
 static char *ty(Expr *e) { return e && e->resolved_type?e->resolved_type:"_"; }
 static void *expand(Arena *a,void *old,int n,int *cap,size_t size) {
     if (n<*cap) return old;
@@ -605,7 +605,7 @@ static TypeExpr *library_result(Lower *l,TypeExpr *on,const char *n) {
     if (wrapped && (!strncmp(n,"unwrap",6) || eq(n,"expect"))) return t->args[0];
     return type_refs(l->s,t,&seen)?NULL:new_type(l,TY_INFER,LIBRARY,NULL);  /* made from what has no reference in it */
 }
-static bool dereference(Expr *);
+static bool dereference(const Expr *);
 static int local_named(Lower *,Expr *);
 /* ---- may a value of one type go where another is declared, as far as references go? ---- */
 static bool holds(TypeExpr *t,const TypeExpr *part) {
@@ -1689,7 +1689,7 @@ static int root_place(Lower *l,Expr *e) {
     while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX)) e=e->lhs?e->lhs:e->callee;
     return local_named(l,e);
 }
-static bool dereference(Expr *e) { return e && e->kind==EXPR_UNARY && e->op==TOK_STAR; }
+static bool dereference(const Expr *e) { return e && e->kind==EXPR_UNARY && e->op==TOK_STAR; }
 /* The variable a place starts from; `through` when the path passes an explicit `*` on the way. */
 static int place_root(Lower *l,Expr *e,bool *through) {
     *through=false;
