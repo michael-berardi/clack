@@ -1703,6 +1703,8 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if (IS("reduce")) { with(g, a[0], item, item, item); return maybe(g, item); }
         if (IS("sort_by") || IS("sort_unstable_by")) { with(g, a[0], lent(g, own), lent(g, own), simple(g, "Ordering")); return unit(g); }
         if (IS("sort_by_key") || IS("sort_unstable_by_key") || IS("sort_by_cached_key") || IS("dedup_by_key")) { with(g, a[0], lent(g, own), NULL, NULL); return unit(g); }
+        if (IS("partition_point") && element(base)) { with(g, a[0], lent(g, own), NULL, truth); return size; }
+        if (IS("binary_search_by") && element(base)) { with(g, a[0], lent(g, own), NULL, simple(g, "Ordering")); return named(g, "Result", 2, size, size); }
         if (IS("retain") && element(base)) { with(g, a[0], lent(g, own), NULL, truth); return unit(g); }
         if (IS("retain") && is(base, "Map")) { with(g, a[0], ref(g, base->args[0], false), ref(g, base->args[1], true), truth); return unit(g); }
         if (IS("skip") || IS("take") || IS("step_by")) { infer(g, a[0], size); return vec(g, item); }
@@ -1713,6 +1715,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         return NULL;
     }
     if (count == 2 && IS("scan")) { t = infer(g, a[0], NULL); T *one = open(g, NULL); with(g, a[1], ref(g, t, true), item, maybe(g, one)); return vec(g, one); }
+    if (count == 2 && IS("binary_search_by_key") && element(base)) { T *key = open(g, NULL); infer(g, a[0], ref(g, key, false)); try_unify(g, resolve(a[0]->known), ref(g, key, false)); with(g, a[1], lent(g, own), NULL, key); return named(g, "Result", 2, size, size); }
     if (count == 2 && IS("fold")) { t = infer(g, a[0], want); return with(g, a[1], t, item, t); }
     if (count == 2 && IS("try_fold")) { t = infer(g, a[0], NULL); t = with(g, a[1], t, item, want); if (!e->want && !e->targ_count && t) { e->want = t; ADD(g->late, g->late_count, &e->want); } return t; }
 #undef IS
@@ -2496,7 +2499,8 @@ static T *call(G *g, Expr *e, T *want) {
         if (e->args[0]->kind == EXPR_CLOSURE) g->hint = to;
     }
     if (on && is(resolve(on), "Box") && eq(n, "new") && e->arg_count == 1 && plain(want) && plain(want)->kind == TY_FN) { struct Site *s = e->site; *e = *e->args[0]; if (s) e->site = s; T *t = infer(g, e, want); coerce(g, e, t, want); return want; }
-    if (!on && (f->path_len < 2 || f->names_item)) {  /* a name alone */
+    Item *built = !on && f->path_len > 1 && !f->names_item ? get(g, &g->types, n) : NULL;  /* `shapes::Pair(1, 2)` of a type with parameters */
+    if (!on && (f->path_len < 2 || f->names_item || (built && built->kind == ITEM_STRUCT && built->generic_count && !built->is_unit && !g->h->fn(g->h->sema, g->fn, f)))) {  /* a name alone */
         if (eq(n, "Some") && e->arg_count == 1) {
             T *w = plain(want), *in = e->targ_count ? inst(g, e->targs[0], NULL) : is(w, "Option") && w->arg_count ? w->args[0] : open(g, NULL);
             give(g, e->args[0], in); return named(g, "Option", 1, in, NULL);
@@ -4173,7 +4177,7 @@ static void function(G *g, Item *fn, T *self) {
     /* What holds references says so: later stages would take a list of what they refer to. So does what is empty at first: they would guess from what goes in. */
     /* An iterator with a name is none of these: closures.c makes the list of what is still to come. */
     for (int i = 0; i < g->untold_count; ++i) { Expr *init = g->untold[i].let->let_init; if (init && (init->each || gives_library_value(g, init) || (init->kind == EXPR_METHOD_CALL && walks_before(g, init, i)))) continue; T *of = settled(g, g->untold[i].type); Expr *in = init; bool made = in && (in->kind == EXPR_BLOCK || in->kind == EXPR_UNSAFE) && in->tail_expr; if (of && ((of->kind == TY_NAMED && of->arg_count && !type_item(g, of) && (holds_ref(of) || holds_said_number(of) || starts_empty(g->untold[i].let->let_init))) || (of->kind == TY_TUPLE && (holds_said_number(of) || (made && holds_ref(of)))) || (made && of->kind == TY_REF && !of->is_mut && number(resolve(of->inner)))) && !holds_mut(of) && !open_part(of)) { g->untold[i].let->let_type = conc(g, of); g->untold[i].let->type_found = true; } }
-    for (int i = 0; i < g->pattern_count; ++i) { T *of = settled(g, g->patterns[i].of); if (open_part(of)) continue; Pattern *p = g->patterns[i].p; Item *it = type_item(g, of); char *was = p->name; p->name = conc(g, of)->name; if (it && it->kind == ITEM_STRUCT && (!p->variant || !was || eq(p->variant, was))) p->variant = p->name; }
+    for (int i = 0; i < g->pattern_count; ++i) { T *of = settled(g, g->patterns[i].of); if (open_part(of)) continue; Pattern *p = g->patterns[i].p; Item *it = type_item(g, of); char *was = p->name; p->name = conc(g, of)->name; if (it && it->kind == ITEM_STRUCT && (!p->variant || !was || eq(p->variant, was) || eq(p->variant, it->name) || eq(p->variant, it->source_name))) p->variant = p->name; }  /* also `std::cmp::Reverse(n)` */
 }
 /* ---- `dyn` ---- */
 static Expr *arm_body(G *g, DynFn *f, const char *method, Expr *on) {

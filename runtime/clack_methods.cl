@@ -478,7 +478,7 @@ impl<T: PartialEq> Vec<T> {
     pub fn ends_with(&self, with: &[T]) -> bool { if with.len() > self.len() { return false; } let at = self.len() - with.len(); for i in 0..with.len() { if self[at + i] != with[i] { return false; } } true }
 }
 impl<T: Ord> Vec<T> {
-    pub fn binary_search(&self, x: &T) -> Result<usize, usize> { let mut from = 0; let mut to = self.len(); while from < to { let mid = from + (to - from) / 2; match Ord::cmp(&self[mid], x) { Ordering::Equal => { return Ok(mid); } Ordering::Less => { from = mid + 1; } Ordering::Greater => { to = mid; } } } Err(from) }
+    pub fn binary_search(&self, x: &T) -> Result<usize, usize> { let mut size = self.len(); if size == 0 { return Err(0); } let mut base = 0usize; while size > 1 { let half = size / 2; if !Ord::cmp(&self[base + half], x).is_gt() { base += half; } size -= half; } let last = Ord::cmp(&self[base], x); if last.is_eq() { Ok(base) } else if last.is_lt() { Err(base + 1) } else { Err(base) } }
 }
 impl<T: PartialOrd> Vec<T> {
     pub fn is_sorted(&self) -> bool { for i in 1..self.len() { match PartialOrd::partial_cmp(&self[i - 1], &self[i]) { Some(Ordering::Greater) => { return false; } None => { return false; } _ => {} } } true }

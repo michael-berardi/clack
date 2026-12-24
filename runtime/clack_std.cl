@@ -3311,6 +3311,7 @@ impl<K, V> HashMap<K, V> {
     pub fn contains_key<Q: Keyed__<K>>(&self, k: &Q) -> bool { self.place__(k) > 0 }
     pub fn remove<Q: Keyed__<K>>(&mut self, k: &Q) -> Option<V> { let i = self.place__(k); if i > 0 { let (_, v) = self.cut__(i - 1); Some(v) } else { None } }
     pub fn remove_entry<Q: Keyed__<K>>(&mut self, k: &Q) -> Option<(K, V)> { let i = self.place__(k); if i > 0 { Some(self.cut__(i - 1)) } else { None } }
+    fn add_entered__(&mut self, k: K, v: V, sum: u64) -> usize { self.add__(k, v, sum) }  /* the key of an entry: entry() lent it to the map already */
     pub fn entry(&mut self, k: K) -> Entry<K, V> { let i = self.place__(&k); Entry { m: self, k: k, i: i } }
     pub fn iter(&self) -> Pairs<K, V> { Pairs { keys: &self.keys, vals: &self.vals, i: 0, end: self.keys.len() } }
     pub fn iter_mut(&mut self) -> PairsMut<K, V> { PairsMut { keys: &self.keys, vals: &mut self.vals, i: 0, end: self.keys.len() } }
@@ -3351,8 +3352,8 @@ pub struct Entry<K, V> { m: &mut HashMap<K, V>, k: K, i: usize }
 impl<K, V> Entry<K, V> {
     pub fn key(&self) -> &K { &self.k }
     pub fn or_insert(self, v: V) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add__(k, v, sum) }; &mut m.vals[at] }
-    pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add__(k, f(), sum) }; &mut m.vals[at] }
-    pub fn or_insert_with_key<F: FnMut(&K) -> V>(self, f: F) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); let v = f(&k); m.add__(k, v, sum) }; &mut m.vals[at] }
+    pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add_entered__(k, f(), sum) }; &mut m.vals[at] }
+    pub fn or_insert_with_key<F: FnMut(&K) -> V>(self, f: F) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); let v = f(&k); m.add_entered__(k, v, sum) }; &mut m.vals[at] }
     pub fn or_default(self) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add__(k, Default::default(), sum) }; &mut m.vals[at] }
     pub fn and_modify<F: FnMut(&mut V)>(self, f: F) -> Entry<K, V> { if self.i > 0 { f(&mut self.m.vals[self.i - 1]); } self }
 }
@@ -3481,6 +3482,7 @@ impl<K, V> BTreeMap<K, V> {
     pub fn contains_key<Q: Sorted__<K>>(&self, k: &Q) -> bool { let (there, _) = self.place__(k); there }
     pub fn remove<Q: Sorted__<K>>(&mut self, k: &Q) -> Option<V> { let (there, i) = self.place__(k); if there { let k = self.keys.remove(i); Some(self.vals.remove(i)) } else { None } }
     pub fn remove_entry<Q: Sorted__<K>>(&mut self, k: &Q) -> Option<(K, V)> { let (there, i) = self.place__(k); if there { Some((self.keys.remove(i), self.vals.remove(i))) } else { None } }
+    fn add_entered__(&mut self, k: K, v: V, i: usize) { self.keys.insert(i, k); self.vals.insert(i, v); }
     pub fn entry(&mut self, k: K) -> TreeEntry<K, V> { let (there, i) = self.place__(&k); TreeEntry { m: self, k: k, there: there, i: i } }
     pub fn between__(&self, from: Option<K>, to: Option<K>, closed: bool) -> (usize, usize) {
         let a = match from { Some(k) => { let (_, i) = self.place__(&k); i } None => 0 };
@@ -3523,8 +3525,8 @@ pub struct TreeEntry<K, V> { m: &mut BTreeMap<K, V>, k: K, there: bool, i: usize
 impl<K, V> TreeEntry<K, V> {
     pub fn key(&self) -> &K { &self.k }
     pub fn or_insert(self, v: V) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.keys.insert(i, k); m.vals.insert(i, v); } &mut m.vals[i] }
-    pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.keys.insert(i, k); m.vals.insert(i, f()); } &mut m.vals[i] }
-    pub fn or_insert_with_key<F: FnMut(&K) -> V>(self, f: F) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { let v = f(&k); m.keys.insert(i, k); m.vals.insert(i, v); } &mut m.vals[i] }
+    pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.add_entered__(k, f(), i); } &mut m.vals[i] }
+    pub fn or_insert_with_key<F: FnMut(&K) -> V>(self, f: F) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { let v = f(&k); m.add_entered__(k, v, i); } &mut m.vals[i] }
     pub fn or_default(self) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.keys.insert(i, k); m.vals.insert(i, Default::default()); } &mut m.vals[i] }
     pub fn and_modify<F: FnMut(&mut V)>(self, f: F) -> TreeEntry<K, V> { if self.there { f(&mut self.m.vals[self.i]); } self }
 }
@@ -3626,6 +3628,16 @@ impl<T> VecDeque<T> {
 }
 impl<T> Index<usize> for VecDeque<T> { type Output = T; fn index(&self, i: usize) -> &T { match self.get(i) { Some(x) => x, None => { panic!("Out of bounds access"); } } } }
 impl<T> IndexMut<usize> for VecDeque<T> { fn index_mut(&mut self, i: usize) -> &mut T { match self.get_mut(i) { Some(x) => x, None => { panic!("Out of bounds access"); } } } }
+impl<T: Ord> VecDeque<T> { pub fn binary_search(&self, x: &T) -> Result<usize, usize> { self.binary_search_by(|y| y.cmp(x)) } }
+impl<T> VecDeque<T> {
+    pub fn binary_search_by<F: FnMut(&T) -> Ordering>(&self, f: F) -> Result<usize, usize> {
+        let mut size = self.len(); if size == 0 { return Err(0); } let mut base = 0usize;
+        while size > 1 { let half = size / 2; if !f(&self[base + half]).is_gt() { base += half; } size -= half; }
+        let last = f(&self[base]); if last.is_eq() { Ok(base) } else if last.is_lt() { Err(base + 1) } else { Err(base) }
+    }
+    pub fn binary_search_by_key<B: Ord, F: FnMut(&T) -> B>(&self, key: &B, f: F) -> Result<usize, usize> { self.binary_search_by(|y| f(y).cmp(key)) }
+    pub fn partition_point<P: FnMut(&T) -> bool>(&self, p: P) -> usize { let mut from = 0usize; let mut to = self.len(); while from < to { let mid = from + (to - from) / 2; if p(&self[mid]) { from = mid + 1; } else { to = mid; } } from }
+}
 impl<T: PartialEq> VecDeque<T> { pub fn contains(&self, x: &T) -> bool { for y in self.iter() { if *y == *x { return true; } } false } }
 impl<T> Default for VecDeque<T> { fn default() -> VecDeque<T> { VecDeque::new() } }
 impl<T: Clone> Clone for VecDeque<T> { fn clone(&self) -> VecDeque<T> { VecDeque { v: self.v.clone(), gone: self.gone } } }
