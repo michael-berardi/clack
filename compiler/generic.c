@@ -1817,6 +1817,12 @@ static T *give_field(G *g, Expr *e, T *of, T *to, Item *it, Sub *s) {
     if (asked || (in && element(in) && (in->kind != TY_ARRAY || eq(name_of(e), "into_iter")) && !(on && type_item(g, on) && !in_library(g, type_item(g, on))))) t = one_by_one(g, e, t);
     coerce(g, e, t, to); return t;
 }
+/* A type with a `next`, or a set, map or queue of the library: closures.c has no loop for it. */
+static bool own_iterator(G *g, T *t) {
+    Found f; t = plain(t);
+    if (!t || is_open(t) || element(t) || native(t) || is(t, "Range") || is(t, "Map") || is(t, "Option") || is(t, "Result") || !type_item(g, t) || text(t)) return false;
+    return find_method(g, t, "next", named(g, "Iterator", 0, NULL, NULL), &f) || (in_library(g, type_item(g, t)) && find_method(g, t, "into_iter", NULL, &f));
+}
 /* `boxed.take(4)`: a method that takes `self`, of the impl for a `Box`, gets the Box and not what is in it. */
 static bool whole_box(const Found *f) { return f->im && f->im->trait && is(resolve(f->im->of), "Box") && f->fn->param_count && f->fn->params[0].is_self && !f->fn->params[0].self_ref && !f->fn->self_in_box; }
 static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
@@ -1831,6 +1837,13 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         for (int i = 0; each[i]; ++i) if (eq(n, each[i])) {
             Expr *was = callee(e), *now = method_expr(g, was, "chars", NULL, was->span); if (e->callee == was) e->callee = now; if (e->lhs == was) e->lhs = now;
             return method_on(g, e, infer(g, now, NULL), want, done);
+        }
+    }
+    if ((eq(n, "chain") || eq(n, "zip")) && e->arg_count == 1 && element(base) && callee(e) && !own_iterator(g, base)) {  /* `list.iter().chain(set.iter())`: the other one is gone through with its `next`, so the list is, too */
+        T *more = plain(infer(g, e->args[0], NULL));
+        if (own_iterator(g, more)) {
+            Expr *was = callee(e), *now = NEW(Expr); *now = *was; if (e->callee == was) e->callee = now; if (e->lhs == was) e->lhs = now;
+            return method_on(g, e, one_by_one(g, now, on), want, done);
         }
     }
     if ((eq(n, "get") || eq(n, "get_mut")) && e->arg_count == 1 && json_value(g, base)) {  /* `value.get(0)`: in a list, by its place */
@@ -3176,7 +3189,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
         Env *save = g->env; T *one = open(g, NULL), *r = resolve(a);
         if (e->for_iter->kind == EXPR_RANGE) one = plain(e->for_iter->lhs->known);
         else if (is(t, "Map") && t->arg_count > 1) { Env *by = e->for_iter->kind == EXPR_IDENT && e->for_iter->path_len < 2 ? variable(g, name_of(e->for_iter)) : NULL; bool seen = r->kind == TY_REF || (by && by->plain);
-            one = type(g, TY_TUPLE, NULL, NULL); for (int i = 0; i < 2; ++i) { T *of = t->args[i]; bool lent = seen && !is_open(resolve(of)) && resolve(of)->kind != TY_REF && type_item(g, of); ADD(one->args, one->arg_count, lent ? ref(g, of, i && r->kind == TY_REF && r->is_mut) : of); } }
+            one = type(g, TY_TUPLE, NULL, NULL); for (int i = 0; i < 2; ++i) { T *of = t->args[i]; bool lent = seen && !is_open(resolve(of)) && resolve(of)->kind != TY_REF && (type_item(g, of) || (e->by_ref && r->kind == TY_REF && !r->is_mut)); ADD(one->args, one->arg_count, lent ? ref(g, of, i && r->kind == TY_REF && r->is_mut) : of); } }
         else if (element(t)) one = r->kind == TY_REF && resolve(element(t))->kind != TY_REF ? ref(g, element(t), r->is_mut) : element(t);
         Expr *body = e->then_branch ? e->then_branch : e->tail_expr; Stmt *first = body && body->stmt_count ? body->stmts[0] : NULL;
         if (r->kind == TY_REF && element(t) && resolve(element(t))->kind == TY_REF && first && first->let_pat && first->let_pat->kind == PAT_REF && first->let_init && first->let_init->kind == EXPR_IDENT && eq(name_of(first->let_init), e->for_var)) one = ref(g, one, r->is_mut);  /* `for &x in &list` of a list of references */
