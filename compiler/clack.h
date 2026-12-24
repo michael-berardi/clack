@@ -388,6 +388,7 @@ struct Expr {
     char *label;
     bool labelled_block;
     bool window;           /* the names a match, a loop or a `let` over a `&` gives are references into what it refers to */
+    bool copies;           /* the names a pattern over this gives are copies: a `&` was on the way, and nothing says that they can be `window`s */
     bool peeks;            /* `matches!(x, ..)`: nothing is taken out of x */
     Expr **exits;          /* the `break value` of a loop */
     int exit_count;

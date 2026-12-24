@@ -602,6 +602,8 @@ static Value expr(CG *g,Expr *e,Text expected);
 static Value block(CG *g,Expr *e,Text expected);
 static Text local_at(CG *g,Value x);
 static Value macro_call(CG *g,Expr *e,Text expected);
+static bool lent_mut(Expr *e,Value v);
+static Value pointed(CG *g,Value v);
 static void do_return(CG *g,Value x);
 static Expr *operand(Expr *e) { return e->lhs?e->lhs:(e->rhs?e->rhs:e->callee); }
 static Text hint(CG *g,Expr *e) { return e && known(e->resolved_type)?whole(g,canon(g,e->resolved_type)):NULL; }
@@ -2727,14 +2729,24 @@ static Text pattern(CG *g,Pattern *p,Value a,bool bindings) {
         for (int i=0;i<p->sub_count;i++) any=fmt(g,"%s || %s",any,pattern(g,p->subpats[i],a,false));
         return fmt(g,"(%s)",any);
     }
-    if (p->kind==PAT_REF) return pattern(g,p->subpats[0],deref(g,a),bindings);
+    if (p->kind==PAT_REF) {  /* `&x` copies out of the reference */
+        bool was=g->lent; g->lent=false;
+        Text check=pattern(g,p->subpats[0],deref(g,a),bindings);
+        g->lent=was; return check;
+    }
     if (p->kind==PAT_AT) {
         Value all=a; all.movable=false;
         Text check=pattern(g,p->subpats[0],all,bindings);
         if (bindings) let_part(g,p->name,all);
         return check;
     }
-    if (p->kind!=PAT_IDENT && a.type && *a.type=='&') a=deref(g,a);
+    if (p->kind!=PAT_IDENT && a.type && *a.type=='&') {
+        a=deref(g,a);
+        if (bindings && !g->copies && !g->window && !g->lent) {  /* a reference in what is matched, as in `match (&a, &mut b)`: the names are references into that */
+            g->lent=true; Text check=pattern(g,p,a,true); g->lent=false;
+            return check;
+        }
+    }
     if (p->kind==PAT_SLICE) return slice_pattern(g,p,a,bindings);
     Text n=last(p->variant?p->variant:p->name),s=a.code,t=a.type;
     if (p->kind==PAT_INT) return fmt(g,"(%s == %s)",s,literal(g,p->int_val,t));
@@ -2875,7 +2887,12 @@ static Value block(CG *g,Expr *e,Text expected) {
                 continue;
             }
             if (st->let_type) rhs.given=false;  /* the program calls it an option itself */
-            if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD) { bool through=g->window; g->window=st->let_init && st->let_init->window; pattern(g,st->let_pat,rhs,true); g->window=through; }
+            if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD) {
+                bool through=g->window,was=g->lent,copies=g->copies; g->copies=st->let_init && st->let_init->copies;
+                g->window=st->let_init && st->let_init->window; g->lent=!g->window && st->let_init && lent_mut(st->let_init,rhs);
+                if (g->lent) rhs=pointed(g,rhs);  /* `let (a, b) = &mut t;`: the names are references into t */
+                pattern(g,st->let_pat,rhs,true); g->window=through; g->lent=was; g->copies=copies;
+            }
             else {
                 Text name=st->let_pat?st->let_pat->name:NULL;
                 name_it(g,name,rhs,name && st->let_init && !(st->let_pat && st->let_pat->is_mut) && !st->let_mut && stands_for(g,rhs,st->let_init,name,NULL,e,i));
@@ -3044,7 +3061,7 @@ static Value branch(CG *g,Expr *e,Text want) {
         if (match) {
             Expr *arm_was=g->arm,*guard_was=g->guard,*from_was=g->from;
             g->arm=arm->body; g->guard=arm->guard; g->from=cond;
-            g->lent=lent; bool through=g->window; g->window=e->window; pattern(g,arm->pat,x,true); g->window=through; g->lent=was;
+            g->lent=lent; bool through=g->window,copies=g->copies; g->window=e->window; g->copies=cond->copies; pattern(g,arm->pat,x,true); g->window=through; g->copies=copies; g->lent=was;
             g->arm=arm_was; g->guard=guard_was; g->from=from_was;
             if (arm->guard) {
                 Value guard=eval(g,arm->guard,"bool");
@@ -3411,6 +3428,7 @@ static Value loop(CG *g,Expr *e,Text want) {
     sb_free(&body);
     if (here.out) line(g,"%s: ;",here.out);
     if (!here.result.type) return unit();
+    if (here.bare) error(g,here.bare->span,"this `break` gives no value, and another one of the loop does");
     Value out=here.result;
     out.movable=managed(g,out.type); out=track(g,out);
     if (out.movable) g->drops->tmp=true;
@@ -3429,7 +3447,6 @@ static bool holds_all(Text to,Text from) {
     if (eq(to,"char")) return false;
     int a=width(to),b=width(from);
     if (floating(to)) return floating(from)?a>=b:b<(a==64?53:24);
-    if (here.bare) error(g,here.bare->span,"this `break` gives no value, and another one of the loop does");
     return !floating(from) && (uns(from)?a>b || (uns(to) && a==b):!uns(to) && a>=b);
 }
 static Value try_expr(CG *g,Expr *e) {
@@ -3608,9 +3625,11 @@ static Value expr(CG *g,Expr *e,Text want) {
             if (sub->kind==EXPR_IDENT) x=given_up(g,x);
             if (!empty(x.type)) {
                 if (!to->result.type) { to->want=to->want?to->want:x.type; to->result=val(to->want,fresh(g)); }
+                else x=adapt(g,x,to->result.type,sub);  /* a `break` inside sub told the type only now */
                 line(g,"%s = %s;",to->result.code,transfer(g,x).code);
             }
         }
+        else if (to && e->kind==EXPR_BREAK) to->bare=e;
         cleanup(g,to?to->mark:g->loop_mark); g->dead=true;
         if (inner) line(g,e->kind==EXPR_BREAK?"break;":"continue;");
         else if (to) {
@@ -3626,11 +3645,9 @@ static Value expr(CG *g,Expr *e,Text want) {
 }
 
 /* All returns (including ? propagation) converge at the postcondition checks. */
-                else x=adapt(g,x,to->result.type,sub);  /* a `break` inside sub told the type only now */
 static void sb_insert(StrBuf *b,size_t at,Text s) {
     size_t n=strlen(s);
     sb_push_str(b,s);
-        else if (to && e->kind==EXPR_BREAK) to->bare=e;
     memmove(b->data+at+n,b->data+at,b->len-n-at);
     memcpy(b->data+at,s,n);
 }

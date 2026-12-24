@@ -834,6 +834,7 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
             int v=lower_value(l,st->let_init,st->let_type);
             char *t=st->let_type && st->let_type->kind!=TY_INFER ? typename_of(l,st->let_type) : ty(st->let_init);
             if (st->let_init && st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && v>=0 && (l->f->locals[v].window || (binds_copies(l,st->let_init) && window_on(l,st->let_init,v)))) st->let_init->window=true;
+            if (st->let_init) st->let_init->copies=binds_copies(l,st->let_init);
             bind_pattern(l,st->let_pat,t,v,st->let_init,st->let_mut,false);
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && st->let_type) {
                 int to=lookup(l,st->let_pat->name);
@@ -897,7 +898,7 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
         else branch(l,c,NULL,yes,no);
         l->b=yes; Scope *outer=l->scope;
         if (!i) e->window=open_block(l) && v>=0 && (l->f->locals[v].window || (binds_copies(l,scrut) && window_on(l,scrut,v)));
-        scrut->window=e->window;
+        scrut->window=e->window; scrut->copies=binds_copies(l,scrut);
         if (p && binding && p->kind==PAT_IDENT && binds_copies(l,scrut) && open_block(l)) {  /* a name for all of it is one for a copy, too */
             int whole=local(l,NULL,"_",p->span,false,false);
             MirInst *project=emit(l,MIR_NOP,whole,v,-1,scrut); project->str_val="project"; project->bin_op=TOK_AMP;
@@ -1004,8 +1005,8 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
         int fv=local(l,e->for_var,"_",e->span,false,false);
         MirInst *next=emit(l,MIR_NOP,fv,it,-1,e); next->str_val="next";
         TypeExpr *all=full_type(l,it),*map=behind_refs(all);
-        if (map && map->kind==TY_NAMED && eq(map->name,"Map") && map->arg_count==2) {  /* copies of its keys and values */
         int from=local_named(l,e->for_iter); bool behind=(it>=0 && l->f->locals[it].window) || (from>=0 && l->f->locals[from].window);  /* `for x in &list { for y in x { .. } }` */
+        if (map && map->kind==TY_NAMED && eq(map->name,"Map") && map->arg_count==2) {  /* copies of its keys and values */
             TypeExpr *both=new_type(l,TY_TUPLE,NULL,NULL);
             both->args=arena_alloc(l->a,2*sizeof(*both->args)); both->arg_count=2;
             both->args[0]=new_type(l,TY_NAMED,"String",NULL); both->args[1]=map->args[1];
