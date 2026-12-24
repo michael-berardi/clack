@@ -1,0 +1,9 @@
+9
+[1, 2, 8, 2]
+0 1
+Some(4) Some(13)
+None [Some(1), Some(5)]
+Some(3)
+a1
+Some("bc") Some("1x!z")
+Some(3)

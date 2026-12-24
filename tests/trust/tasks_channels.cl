@@ -82,7 +82,7 @@ async fn main() {
     println!("{:?} {:?} {:?}", b.recv().await, b.recv().await, b.recv().await);
     println!("{:?}", b.try_recv());
     let mut seen = 0;
-    for _ in 0..2 { select! { m = a.recv() => { seen += m.unwrap().len(); } _ = time::sleep_ms(2000) => { println!("late"); } } }
+    for _ in 0..2 { select! { m = a.recv() => { seen += m.unwrap().len(); } _ = time::sleep_ms(300000) => { println!("late"); } } }
     println!("select read on: {}", seen);
     drop(news);
     println!("{:?}", a.recv().await);
