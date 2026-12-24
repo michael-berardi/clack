@@ -78,6 +78,7 @@ typedef struct {
     ModuleAst *library;
     T **ends; int end_count;                  /* what a body gives that never comes to its end: `()`, where nothing says more */
     struct Leaves { Expr *of; T *gives; struct Leaves *up; } *leaves;  /* the loops and labelled blocks around, and what `break` gives them */
+    T *went;  /* what coerce() has made of an expression by `deref()` */
 } G;
 typedef struct Name { const char *name, *shown; struct Name *next; } Name;
 static _Thread_local Name *shown_names;
@@ -934,7 +935,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
         if (x->kind != TY_DYN && find_method(g, resolve(got->inner), "deref", named(g, "Deref", 0, NULL, NULL), &f)) {  /* `&x` where a `&Target` is wanted */
             Expr *of = moved(g, e), *now = method_expr(g, of, want->is_mut ? "deref_mut" : "deref", NULL, of->span); of->known = got;
             if (want->is_mut && !find_method(g, resolve(got->inner), "deref_mut", named(g, "DerefMut", 0, NULL, NULL), &f)) { *e = *of; return; }
-            T *to = use_found(g, now, &f, 1, NULL, DO_METHOD); now->known = to; *e = *now; coerce(g, e, to, want); return;
+            T *to = use_found(g, now, &f, 1, NULL, DO_METHOD); now->known = to; *e = *now; coerce(g, e, to, want); g->went = want; return;
         }
     }
     if (want->kind == TY_REF && got->kind == TY_REF && pointer_to(g, got->inner) && !is_open(resolve(want->inner)) && !pointer_to(g, want->inner)) {
@@ -950,7 +951,9 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
 static T *give(G *g, Expr *e, T *want) {
     if (!e) return unit(g);
     if (pointer(want) && !e->known && e->kind == EXPR_PATH) as_pointed(g, e, want);
-    T *t = infer(g, e, want); if (want) coerce(g, e, t, want); else if (e->starred) out_of_box(g, e); return t;
+    T *t = infer(g, e, want); if (!want) { if (e->starred) out_of_box(g, e); return t; }
+    T *went = g->went; g->went = NULL; coerce(g, e, t, want); if (g->went) t = g->went;  /* the end of a block that is there now is not taken there again */
+    g->went = went; return t;
 }
 
 /* The type before the last `::`. `trait`: where that is a trait, and the type a question. */
@@ -1055,7 +1058,7 @@ static void as_closure(G *g, Expr *e, T *want) {
     if (e->path_len < 2 && !e->on_type) {
         if (!e->names_item && local(g, name_of(e))) return;
         Item *fn = g->h->fn(g->h->sema, g->fn, e);
-        if (fn && !fn->generic_count && !(fn->is_async && of_future(want->inner))) return;
+        if (fn && !fn->generic_count && !in_library(g, fn) && !(fn->is_async && of_future(want->inner))) return;  /* one of the library is there only where it is called */
     }
     Expr *of = moved(g, e), *body = call_expr(g, of, NULL, of->span);
     e->kind = EXPR_CLOSURE;
@@ -4102,7 +4105,7 @@ static void finish(G *g, Expr *e) {
     if (e->kind == EXPR_INT && !e->num_suffix) { T *t = resolve(e->known); if (t && t->kind == TY_NAMED && integer(t->name)) e->resolved_type = t->name; }  /* it is what it is used as */
     if (e->kind == EXPR_FLOAT && !e->num_suffix && is(resolve(e->known), "f32")) e->num_suffix = "f32";
     if (e->kind == EXPR_METHOD_CALL && callee(e) && (!s || s->what == DO_NOTHING)) {
-        T *on = plain(callee(e)->known); e->of_lists = on && !is_open(on) && (element(on) || is(on, "Map") || text(on)) && !type_item(g, on);
+        T *on = plain(callee(e)->known); e->of_lists = on && !is_open(on) && (element(on) || is(on, "Map") || is(on, "Entry__") || text(on)) && !type_item(g, on);
         Expr *of = callee(e); e->of_lists |= of->kind == EXPR_METHOD_CALL && of->of_lists && (eq(name_of(of), "entry") || eq(name_of(of), "and_modify"));  /* the entry of such a map */
     }
     if (!s) return;

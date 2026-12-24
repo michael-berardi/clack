@@ -1,0 +1,1 @@
+fn main() { let mut o: Option<&str> = None; o.get_or_insert("a"); println!("{:?}", o); o.insert("b"); println!("{:?}", o); let x = o.get_or_insert("c"); *x = "d"; println!("{:?}", o); let mut e: Option<String> = None; e.get_or_insert("s".to_string()).push('t'); println!("{:?}", e); }

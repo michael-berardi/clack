@@ -1,0 +1,7 @@
+use std::path::{Path, PathBuf}; use std::collections::BTreeMap;
+#[derive(Debug)] struct Holder { slot: u32, opening: Option<Key>, harness: String } #[derive(Debug, Clone, PartialEq)] struct Key(String, Option<u32>);
+fn find(home: &Path, id: &str, harness: &str) -> Result<String, String> { if id == "t2" { Ok(format!("{}{}", harness, home.display())) } else { Err("no".into()) } } fn conv(h: &str) -> Key { Key(h.to_string(), None) }
+fn holder_of(holders: &BTreeMap<(PathBuf, String), Holder>, home: &Path, tid: &str, key: &Key) -> Option<(String, u32)> { let itself = holders.get(&(home.to_path_buf(), tid.to_string())).filter(|holder| holder.opening.is_some()); if let Some(itself) = itself { return Some((tid.to_string(), itself.slot)); }
+ holders.iter().find(|((folder, id), holder)| { folder == home && id != tid && match &holder.opening { Some(opening) => opening == key, None => find(home, id, &holder.harness).is_ok_and(|held| conv(&held) == *key), } }).map(|((_, id), holder)| (id.clone(), holder.slot)) }
+fn main() { let mut h = BTreeMap::new(); h.insert((PathBuf::from("/h"), "t1".to_string()), Holder { slot: 1, opening: Some(Key("k".into(), None)), harness: "x".into() }); h.insert((PathBuf::from("/h"), "t2".to_string()), Holder { slot: 2, opening: None, harness: "x".into() });
+ for (t, k) in [("t1", "z"), ("t3", "k"), ("t3", "x/h"), ("t3", "q")] { println!("{:?}", holder_of(&h, Path::new("/h"), t, &conv(k))); } }
