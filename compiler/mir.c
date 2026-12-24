@@ -1635,17 +1635,40 @@ static Item *impl_of(Lower *l,Item *method) {
     if (method) NAMED(i,l->s->methods,method->name) if (l->s->method[i].fn==method) return l->s->method[i].impl;
     return NULL;
 }
-/* The method this type itself defines, or NULL when there is none or the type is not known. */
-static Item *method_of(Lower *l,const char *type,const char *n) {
+/* The methods by type and name, and the number of each function: thousands are named `clone` in a large program. */
+typedef struct { const char *type,*name; size_t len; Item *fn; int number; } OwnMethod;
+static struct { const SemaProgram *of; OwnMethod *all; size_t cap; } own_methods;
+static size_t own_slot(const char *type,size_t len,const char *n) {
+    uint64_t h=1469598103934665603u; for (size_t i=0;i<len;i++) h=(h^(unsigned char)type[i])*1099511628211u;
+    h=(h^255)*1099511628211u; for (;*n;n++) h=(h^(unsigned char)*n)*1099511628211u;
+    size_t at=(size_t)(h^h>>29)&(own_methods.cap-1);
+    return at;
+}
+static OwnMethod *own_method_at(const char *type,size_t len,const char *n) {
+    size_t at=own_slot(type,len,n);
+    for (OwnMethod *m;(m=&own_methods.all[at])->name && !(m->len==len && !strncmp(m->type,type,len) && eq(m->name,n));) at=(at+1)&(own_methods.cap-1);
+    return &own_methods.all[at];
+}
+static void index_methods(const SemaProgram *s) {
+    size_t count=0; for (int i=0;i<s->impl_count;i++) count+=(size_t)s->all_impls[i]->method_count;
+    free(own_methods.all); own_methods.of=s; own_methods.cap=64; while (own_methods.cap<2*count) own_methods.cap*=2;
+    own_methods.all=calloc(own_methods.cap,sizeof *own_methods.all);
+    for (size_t i=0;i<count;i++) {  /* the first of two goes, as in the lists */
+        Item *f=s->method[i].fn; const char *t=s->method[i].impl->target_type; if (!t || !f->name || !strcspn(t,"<")) continue;
+        OwnMethod *m=own_method_at(t,strcspn(t,"<"),f->name); if (!m->name) *m=(OwnMethod){t,f->name,strcspn(t,"<"),f,-1};
+    }
+    for (int i=0;i<s->fn_count;i++) s->all_fns[i]->number=i+1;
+    for (size_t i=0;i<own_methods.cap;i++) { OwnMethod *m=&own_methods.all[i]; if (m->name && m->fn->number>0 && m->fn->number<=s->fn_count && s->all_fns[m->fn->number-1]==m->fn) m->number=m->fn->number-1; }
+}
+static const OwnMethod *known_method(Lower *l,const char *type,const char *n) {
     while (type && *type=='&') type+=!strncmp(type,"&mut ",5)?5:1;
     size_t len=type?strcspn(type,"<"):0;
-    if (!len) return NULL;
-    NAMED(i,l->s->methods,n) {
-        const char *t=l->s->method[i].impl->target_type;
-        if (t && strcspn(t,"<")==len && !strncmp(t,type,len)) return l->s->method[i].fn;
-    }
-    return NULL;
+    if (!len || !n) return NULL;
+    if (own_methods.of!=l->s) index_methods(l->s);
+    const OwnMethod *m=own_method_at(type,len,n); return m->name?m:NULL;
 }
+/* The method this type itself defines, or NULL when there is none or the type is not known. */
+static Item *method_of(Lower *l,const char *type,const char *n) { const OwnMethod *m=known_method(l,type,n); return m?m->fn:NULL; }
 static bool says_self(TypeExpr *t) {
     if (!t) return false;
     if (eq(t->name,"Self") || says_self(t->inner)) return true;
@@ -1669,9 +1692,10 @@ static TypeExpr *without_self(Lower *l,TypeExpr *t,const char *type) {
     for (int i=0;i<t->arg_count;i++) r->args[i]=without_self(l,t->args[i],type);
     return r;
 }
-/* Whether a method call on a value of this type may run this function: the type's own method, or any where it is not known. */
-static bool may_call(Lower *l,const char *type,const char *n,Item *f) {
-    return f->is_method && eq(f->name,n) && (untold(type) || f==method_of(l,type,n));
+/* The functions that a method call on a value of this type may run, by number: one, or all of the name where the type is not known; -1 after the last. */
+static int next_called(Lower *l,const char *type,const char *n,int at) {
+    if (untold(type)) { at=at<0?clack_named(&l->s->fns,n):l->s->fns.next[at]; while (at>=0 && !l->s->all_fns[at]->is_method) at=l->s->fns.next[at]; return at; }
+    const OwnMethod *m=at<0?known_method(l,type,n):NULL; return m && m->fn->is_method?m->number:-1;
 }
 /* The type an expression is known to have, by its name: as the type checker says, or else as found while lowering it. */
 static char *said(Lower *l,Expr *e) {
@@ -1682,18 +1706,17 @@ static char *said(Lower *l,Expr *e) {
 /* A method of the library's own types: no method of this program can be meant. */
 static bool library_method(Lower *l,Expr *e,const char *n) {
     if (!e || e->kind!=EXPR_METHOD_CALL) return false;
-    NAMED(i,l->s->fns,n) if (may_call(l,said(l,e->callee?e->callee:e->lhs),n,l->s->all_fns[i])) return false;
-    return true;
+    return next_called(l,said(l,e->callee?e->callee:e->lhs),n,-1)<0;
 }
 /* Whether what a call returns can hold a reference: by the declared type where there is one. */
 static bool result_refs(Lower *l,MirInst *call,const char *type) {
     Expr *e=call->expr_ref,*target=e?e->callee?e->callee:e->lhs:NULL;
     bool method=e && e->kind==EXPR_METHOD_CALL,declared=false;
     const char *on=method?said(l,target):NULL;
-    if (e && (method || e->kind==EXPR_CALL)) NAMED(i,l->s->fns,call->str_val) {
+    if (e && (method || e->kind==EXPR_CALL)) for (int i=method?next_called(l,on,call->str_val,-1):clack_named(&l->s->fns,call->str_val);i>=0;i=method?next_called(l,on,call->str_val,i):l->s->fns.next[i]) {
         Item *f=l->s->all_fns[i]; Seen seen={.n=0};
         /* `Type::make(..)` names a function of a type, `make(..)` never does. */
-        if (method?!may_call(l,on,call->str_val,f):!eq(f->name,call->str_val) || (f->is_method && (!target || target->path_len<2))) continue;
+        if (!method && f->is_method && (!target || target->path_len<2)) continue;
         if (type_refs(l->s,f->ret_type,&seen)) return true;
         if (says_self(f->ret_type)) { Item *impl=impl_of(l,f); seen.n=0; if (!impl || named_refs(l->s,impl->target_type,&seen)) return true; }
         declared=!f->generic_count;
@@ -1992,9 +2015,10 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     }
     if (own) write_receiver=false;
     bool any_borrows=false;
-    for (int i=0;method && i<l->s->fn_count;i++) {  /* where the type is not known, whatever any of them may do */
-        Item *f=l->s->all_fns[i];
-        if ((own?f==own:may_call(l,said(l,target),n,f)) && f->param_count && f->params[0].is_self) {
+    const char *on_type=method?said(l,target):NULL; bool one_only=false;
+    for (int i=method && !own?next_called(l,on_type,n,-1):-1;own?!one_only:i>=0;i=own?-1:next_called(l,on_type,n,i)) {  /* where the type is not known, whatever any of them may do */
+        Item *f=own?own:l->s->all_fns[i]; one_only=true;
+        if (f->param_count && f->params[0].is_self) {
             borrow_receiver&=f->params[0].self_ref;
             any_borrows|=f->params[0].self_ref;
             write_receiver|=f->params[0].self_ref && f->params[0].self_mut;
@@ -2003,7 +2027,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     Item *known=method?own && own->param_count && own->params[0].is_self?own:NULL:user_fn(l,target,n),*foreign=NULL,*maybe=NULL;
     bool path=target && target->path_len>1;  /* never one of C */
     if (!known && !method && !path) NAMED(i,l->s->externs,n) foreign=l->s->all_extern_fns[i];
-    if (method && !own && !library) NAMED(i,l->s->fns,n) if (!maybe && may_call(l,said(l,target),n,l->s->all_fns[i])) maybe=l->s->all_fns[i];
+    if (method && !own && !library) { int i=next_called(l,said(l,target),n,-1); if (i>=0) maybe=l->s->all_fns[i]; }
     /* What the library does not keep it only looks at, so a `&mut` with a name is lent to it. */
     bool looks=method?library:e->kind==EXPR_CALL && !known && !foreign && !constructor(l,e,n) && !(eq(n,"drop") && !path);
     int held=-1;  /* the list the receiver is in, until the arguments are there */
@@ -2105,7 +2129,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     /* Which function this is depends on a type nobody knows: one of them wants a `&mut`. */
     if (method && !own && !library && untold(said(l,target))) NAMED(i,l->s->fns,n) {
         Item *f=l->s->all_fns[i];
-        for (int j=1;may_call(l,said(l,target),n,f) && j<f->param_count && j<=e->arg_count;j++) must_fit(l,f->params[j].type,full_type(l,args[j]),e->args[j-1]);
+        for (int j=1;f->is_method && j<f->param_count && j<=e->arg_count;j++) must_fit(l,f->params[j].type,full_type(l,args[j]),e->args[j-1]);
     }
     /* The type checker took the only method of this name for this one; it is the library's. */
     bool other=method && library && untold(ty(target));
@@ -2592,7 +2616,7 @@ enum { DEEPEST=8 };
 typedef enum { FOR_READING, BEHIND, READ_OUT, ANYWHERE, INEXACT, ANY_DEPTH, SHARED_ONLY, CHANGES } Change;
 typedef struct State {
     struct State *next,*queue;
-    int block;
+    int block; bool waits;  /* it has not been looked at since it last changed */
     Place places[];
 } State;
 /* What is known of each function once it has been checked. `keeps[i*n+j]`: what argument i refers to may still hold, when the
@@ -2619,7 +2643,8 @@ static const unsigned char *kept_by(Program *all,const SemaProgram *s,Item *f) {
 typedef struct {
     Lower *l;
     DiagList *d;
-    State **seen,*head,*tail;
+    State **seen,**waiting;  /* by block: the states there have been, and those to look at */
+    uint64_t *todo; int *order,*block_at;  /* the blocks with such, by their place in the order of the program: what comes first is looked at first */
     uint64_t **live,*held,*looks; int words;  /* `looks`: those whose end looks at what they refer to. The others: a bit per place. `held`: at least those that hold loans or had something taken out */
     LoanNode *nodes;
     int node_count,node_cap;
@@ -2683,6 +2708,38 @@ static void liveness(Borrow *bc) {
     }
 }
 static int union_loans(Borrow *bc,int set,int other);
+static void wait_for(Borrow *bc,State *s) {
+    if (s->waits) return;
+    if (++bc->states>65536) { diag_add(bc->d,DIAG_ERROR,"CL4005",bc->l->f->ast_item->span,"ownership analysis state limit exceeded",NULL); return; }
+    s->waits=true; s->queue=NULL; on(bc->todo,bc->order[s->block]);
+    State **at=&bc->waiting[s->block]; while (*at) at=&(*at)->queue;
+    *at=s;
+}
+/* The next state to look at: of the first block that has one. */
+static State *next_waiting(Borrow *bc) {
+    int words=(bc->l->f->block_count+63)/64;
+    for (int w=0;w<words;w++) if (bc->todo[w]) {
+        int at=64*w+lowest(bc->todo[w]),b=bc->block_at[at]; State *s=bc->waiting[b];
+        bc->waiting[b]=s->queue; s->waits=false; if (!bc->waiting[b]) off(bc->todo,at);
+        return s;
+    }
+    return NULL;
+}
+/* Each block after all that lead to it, but for the ways back of loops. */
+static void in_order(Borrow *bc) {
+    MirFunc *f=bc->l->f; int n=f->block_count,put=n,top=0; Arena *a=bc->l->a;
+    int *stack=arena_alloc(a,sizeof(int)*(size_t)(n+1)); unsigned char *been=arena_alloc(a,(size_t)n+1); memset(been,0,(size_t)n+1);
+    bc->order=arena_alloc(a,sizeof(int)*(size_t)n); bc->block_at=arena_alloc(a,sizeof(int)*(size_t)n);
+    size_t bits=sizeof(uint64_t)*(size_t)((n+63)/64); bc->todo=arena_alloc(a,bits); memset(bc->todo,0,bits);
+    bc->waiting=arena_alloc(a,sizeof(State *)*(size_t)n); memset(bc->waiting,0,sizeof(State *)*(size_t)n);
+    stack[top++]=0; been[0]=1;
+    while (top) {
+        MirBlock *b=&f->blocks[stack[top-1]]; int to[2]={b->target_true,b->target_false},next=-1;
+        while (been[b->id]<=2 && next<0) { int t=to[been[b->id]++-1]; if (t>=0 && !been[t]) next=t; }
+        if (next>=0) { been[next]=1; stack[top++]=next; continue; }
+        put--; bc->order[b->id]=put; bc->block_at[put]=b->id; top--;
+    }
+}
 static void enqueue(Borrow *bc,int b,Place *p) {
     if (b<0) return;
     size_t bytes=sizeof(Place)*bc->n;
@@ -2713,24 +2770,12 @@ static void enqueue(Borrow *bc,int b,Place *p) {
             int merged=union_loans(bc,a->loans,q->loans);
             if (merged!=a->loans) { a->loans=merged; changed=true; }
         }
-        if (!changed) return;
-        if (++bc->states>65536) {
-            diag_add(bc->d,DIAG_ERROR,"CL4005",bc->l->f->ast_item->span,"ownership analysis state limit exceeded",NULL); return;
-        }
-        State *s=arena_alloc(bc->l->a,sizeof(*s)+bytes);
-        *s=(State){.next=NULL,.block=b}; memcpy(s->places,w->places,bytes);
-        if (!bc->head) bc->head=s; else bc->tail->queue=s;
-        bc->tail=s;
+        if (changed) wait_for(bc,w);
         return;
-    }
-    if (++bc->states>65536) {
-        diag_add(bc->d,DIAG_ERROR,"CL4005",bc->l->f->ast_item->span,"ownership analysis state limit exceeded",NULL); return;
     }
     State *s=arena_alloc(bc->l->a,sizeof(*s)+bytes);
     *s=(State){.next=bc->seen[b],.block=b}; memcpy(s->places,p,bytes);
-    bc->seen[b]=s;
-    if (!bc->head) bc->head=s; else bc->tail->queue=s;
-    bc->tail=s;
+    bc->seen[b]=s; wait_for(bc,s);
 }
 static bool same_loan(LoanNode a,LoanNode b) {
     return a.origin==b.origin && a.next==b.next && a.kind==b.kind && a.through==b.through && a.read_only==b.read_only && a.depth==b.depth &&
@@ -2982,6 +3027,15 @@ static bool cell_at(Borrow *bc,int id) {
     return n && !strpbrk(n,"<([_ ") && named_celled(bc->l->s,n,0);
 }
 static bool written_through(Borrow *bc,LoanNode n) { return (n.kind==BORROWED_MUT && !n.read_only) || cell_at(bc,n.origin); }
+#include "mir_room.h"
+/* Without the loans of places that nothing in here can refer to, by its type. What such a place refers to is another matter, and stays. */
+static int as_far_as_fits(Borrow *bc,int id,int loans) {
+    TypeExpr *holder=NULL; int kept=0; bool less=false;
+    for (int j=loans;j && !less;j=bc->nodes[j].next) less=!bc->nodes[j].through && bc->nodes[j].origin<bc->outside;
+    if (!less || !(holder=full_type(bc->l,id))) return loans;
+    for (int j=loans;j;j=bc->nodes[j].next) { LoanNode v=bc->nodes[j]; if (v.through || v.origin>=bc->outside || may_refer(bc->l->s,holder,full_type(bc->l,v.origin))) kept=include(bc,kept,v); }
+    return kept;
+}
 /* A place now holds references with these loans, and so does everything it was borrowed from mutably. */
 static void deposit(Borrow *bc,Place *p,int id,int loans,int depth) {
     if (id<0 || p[id].status!=INIT || !loans) return;
@@ -2996,9 +3050,9 @@ static void deposit(Borrow *bc,Place *p,int id,int loans,int depth) {
     int reach=p[id].loans,kept=reach;
     loans=inexact(bc,loans);
     /* They are in the place itself, or behind any of the references in it: at every depth its type has. */
-    int own=loans,most=levels(bc->l,full_type(bc->l,id),0);
-    for (int k=1,each=loans;k<most && k<4;k++) own=union_loans(bc,own,each=behind(bc,each));
-    if (most>4) own=union_loans(bc,own,mapped(bc,loans,ANY_DEPTH));
+    int here=as_far_as_fits(bc,id,loans),own=here,most=levels(bc->l,full_type(bc->l,id),0);
+    for (int k=1,each=here;k<most && k<4;k++) own=union_loans(bc,own,each=behind(bc,each));
+    if (most>4) own=union_loans(bc,own,mapped(bc,here,ANY_DEPTH));
     for (int j=own;j;j=bc->nodes[j].next) if (bc->nodes[j].origin!=id) kept=include(bc,kept,bc->nodes[j]); else if (id>=bc->outside) bc->itself[id]=true;
     p[id].loans=kept; on(bc->held,id);
     if (depth<9) for (int j=reach;j;j=bc->nodes[j].next)
@@ -3184,6 +3238,7 @@ static bool emptied(Borrow *bc,Place *p,int id) {
     }
     return false;
 }
+#include "mir_show.h"
 static bool lent_part(const TypeExpr *t);
 static bool copied_text(const Expr *e);
 static bool copies_ref(Lower *l,Expr *e);
@@ -3197,13 +3252,14 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
     int payload=0,owner=-1,owner_loans=0,given_count=0,given_cap=0;
     memset(bc->held,0,sizeof(*bc->held)*(size_t)bc->words);
     for (int k=0;k<bc->n;k++) if (p[k].loans || p[k].out) on(bc->held,k);
-    Given *given=NULL;
+    Given *given=NULL; bool shown=shows(bc);
     TypeExpr *back=f->ast_item->ret_type; Seen in_back={.n=0};
     bool own_back=b->term==TERM_RETURN && b->ret_local>=0 && !f->ast_item->generic_count && (!back || (complete(back) && !type_refs(bc->l->s,back,&in_back)));  /* what is returned has no reference in it, whatever it was made of */
     for (int j=0;j<b->inst_count && !bc->d->error_count;j++) {
         MirInst *in=&b->insts[j]; int x=in->src1,y=in->src2,z=in->dst;
         const uint64_t *live=bc->live[b->id]+(size_t)j*(size_t)bc->words;
         EACH(k,bc->held,bc->words) if (!is_on(live,k)) { p[k].loans=0; if (in->src1!=k && !f->locals[k].is_linear) p[k].out=0;  /* what was taken out of a linear one is what it no longer owes */ if (!p[k].out) off(bc->held,k); }
+        if (shown) show_step(bc,b,j,p);
         if (own_back && in->op==MIR_DROP && eq(in->str_val,"scope_end")) p[b->ret_local].loans=0;
         if (in->op==MIR_DROP && x>=0) {
             /* Also where paths were joined (enqueue) and only some of them set x: something still refers to it. */
@@ -3445,9 +3501,9 @@ static void ownership(Program *all,Checked *fn) {
         bool mut=!t || type_refs(scratch.s,t->kind==TY_REF?t->inner:t,&seen);
         p[i].loans=include(&bc,p[i].loans,(LoanNode){.origin=inner[i],.through=true,.kind=mut?BORROWED_MUT:BORROWED_SHARED,.read_only=shared,.exact=true,.depth=1});
     }
-    enqueue(&bc,0,p);
-    while (bc.head && !d->error_count) {
-        State *s=bc.head; bc.head=s->queue;
+    if (shows(&bc)) show_locals(&bc);
+    in_order(&bc); enqueue(&bc,0,p);
+    for (State *s;!d->error_count && (s=next_waiting(&bc));) {
         memcpy(p,s->places,sizeof(Place)*bc.n);
         MirBlock *b=&f->blocks[s->block];
         check_block(&bc,b,p);
@@ -3463,6 +3519,7 @@ static void ownership(Program *all,Checked *fn) {
         int what=(bc.itself[lent[i]]?ITSELF:0)|(inner[i]>=0 && bc.itself[inner[i]]?INSIDE:0);
         if (what & ~fn->keeps[i*params+i]) { fn->keeps[i*params+i]|=(unsigned char)what; all->again|=fn->asked; }
     }
+    if (getenv("CLACK_SHOW_ROOM")) { size_t b=arena_used(&tmp); if (b>50000000) fprintf(stderr,"%zu MB %s: %d places, %d blocks, %d states, %d loans\n",b>>20,f->name,bc.n,f->block_count,bc.states,bc.node_count); }
     arena_free(&tmp);
     fn->state=CHECKED; all->depth--;
 }
@@ -3801,14 +3858,14 @@ bool clack_build_and_check_mir(Arena *arena,const SemaProgram *sema,MirProgram *
     out->funcs=arena_alloc(arena,(sema->fn_count+1)*sizeof(MirFunc));
     Program all={.fns=arena_alloc(arena,(size_t)(sema->fn_count+1)*sizeof(Checked)),.d=diags};
     all.of=arena_alloc(arena,(size_t)(sema->fn_count+1)*sizeof(int)); memset(all.of,0,(size_t)(sema->fn_count+1)*sizeof(int));
-    Late late={0}; late.last=&late.tasks;
+    index_methods(sema); Late late={0}; late.last=&late.tasks; int aside=0;
     find_stops(arena,sema,&late);
     for (int i=0;i<sema->fn_count;i++) {
         Item *it=sema->all_fns[i]; if (!it->body) continue;
         MirFunc *f=&out->funcs[out->func_count++];
         *f=(MirFunc){.name=it->name,.ast_item=it,.is_total=it->is_total,.is_pure=it->is_pure,.is_never_panics=it->is_never_panics};
         Lower l={.a=arena,.s=sema,.f=f,.d=diags,.late=&late,.stoppable=late.stops && late.stops[i]};
-        lower_function(&l,it);
+        lower_function(&l,it); go_on(diags,&aside);
         size_t pairs=sizeof(bool)*((size_t)it->param_count*(size_t)it->param_count+1);
         unsigned char *keeps=arena_alloc(arena,pairs); memset(keeps,0,pairs);
         unsigned char *gives=arena_alloc(arena,(size_t)it->param_count+1); memset(gives,0,(size_t)it->param_count+1);
@@ -3832,7 +3889,7 @@ bool clack_build_and_check_mir(Arena *arena,const SemaProgram *sema,MirProgram *
         do {
             all.again=false;
             for (int i=0;i<all.count;i++) { all.fns[i].state=UNCHECKED; all.fns[i].asked=false; }
-            for (int i=0;i<all.count && !diags->error_count;i++) if (all.fns[i].state==UNCHECKED) ownership(&all,&all.fns[i]);
+            for (int i=0;i<all.count && !diags->error_count;i++) if (all.fns[i].state==UNCHECKED) { ownership(&all,&all.fns[i]); go_on(diags,&aside); }
         } while (all.again && !diags->error_count);
         memcpy(funcs,out->funcs,(size_t)fns*sizeof(MirFunc));
         for (struct Task *t=late.tasks;t;t=t->next) funcs[out->func_count++]=t->f;
@@ -3840,8 +3897,8 @@ bool clack_build_and_check_mir(Arena *arena,const SemaProgram *sema,MirProgram *
     } else do {
         all.again=false;
         for (int i=0;i<all.count;i++) { all.fns[i].state=UNCHECKED; all.fns[i].asked=false; }
-        for (int i=0;i<all.count && !diags->error_count;i++) if (all.fns[i].state==UNCHECKED) ownership(&all,&all.fns[i]);
+        for (int i=0;i<all.count && !diags->error_count;i++) if (all.fns[i].state==UNCHECKED) { ownership(&all,&all.fns[i]); go_on(diags,&aside); }
     } while (all.again && !diags->error_count);
-    too_late(diags,&late);
+    too_late(diags,&late); diags->error_count+=aside;
     return !diags->error_count;
 }

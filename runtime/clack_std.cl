@@ -3478,6 +3478,7 @@ impl<K, V> BTreeMap<K, V> {
     pub fn get<Q: Sorted__<K>>(&self, k: &Q) -> Option<&V> { let (there, i) = self.place__(k); if there { Some(&self.vals[i]) } else { None } }
     pub fn get_mut<Q: Sorted__<K>>(&mut self, k: &Q) -> Option<&mut V> { let (there, i) = self.place__(k); if there { Some(&mut self.vals[i]) } else { None } }
     pub fn get_key_value<Q: Sorted__<K>>(&self, k: &Q) -> Option<(&K, &V)> { let (there, i) = self.place__(k); if there { Some((&self.keys[i], &self.vals[i])) } else { None } }
+    pub fn index<Q: Sorted__<K>>(&self, k: &Q) -> &V { let (there, i) = self.place__(k); if !there { panic!("there is no such key in the map"); } &self.vals[i] }
     pub fn contains_key<Q: Sorted__<K>>(&self, k: &Q) -> bool { let (there, _) = self.place__(k); there }
     pub fn remove<Q: Sorted__<K>>(&mut self, k: &Q) -> Option<V> { let (there, i) = self.place__(k); if there { let k = self.keys.remove(i); Some(self.vals.remove(i)) } else { None } }
     pub fn remove_entry<Q: Sorted__<K>>(&mut self, k: &Q) -> Option<(K, V)> { let (there, i) = self.place__(k); if there { Some((self.keys.remove(i), self.vals.remove(i))) } else { None } }

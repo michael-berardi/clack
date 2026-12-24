@@ -64,6 +64,8 @@ typedef struct {
     char *mod_name; /* module being collected; NULL for the root */
     bool settled;  /* every item has its name: what is looked up can be kept */
     struct Index *indexes;
+    struct Lookup *lookups[4];  /* types, C functions and the cases of enums by name; see find_fast */
+    bool named;  /* .. which may be kept: no item gets another name now */
     struct Methods *methods;
     struct Uses *uses;
     struct Led *led;  /* what std_whole has found, by file and name */
@@ -107,11 +109,20 @@ static void *grow(Sema *s, void *old, int n, size_t sz) {
     return r;
 }
 #define ADD(v,n,x) do { (v)=grow(s,(v),(n),sizeof(*(v))); (v)[(n)++]=(x); } while (0)
+static NameIndex by_name(Arena *a,const char **names,int n);
 static Item *find(Item **items,int n,const char *name) {
-    for (int i=0;i<n;i++) if (eq(items[i]->name,last(name))) return items[i];
+    name=last(name); if (!name) return NULL;
+    for (int i=0;i<n;i++) { const char *has=items[i]->name; if (has && *has==*name && !strcmp(has,name)) return items[i]; }
     return NULL;
 }
-#define FIND(k,n) find(s->p->all_##k##s,s->p->k##_count,n)
+/* The same for the types and the C functions of a program whose items all have their names: by hash. */
+enum { STRUCTS, ENUMS, EXTERNS, CASES, LOOKUPS };
+typedef struct Lookup { Item **items; int n; NameIndex by; const char **names; Item **of; } Lookup;
+static Item *find_fast(Sema *s,int kind,Item **items,int n,const char *name);
+#define KIND_struct STRUCTS
+#define KIND_enum ENUMS
+#define KIND_extern_fn EXTERNS
+#define FIND(k,n) find_fast(s,KIND_##k,s->p->all_##k##s,s->p->k##_count,n)
 static void collect(Sema *, ModuleAst *, Item **, int, const char *, int);
 static bool same_signature(Sema *,Item *,Item *);
 static char *type(Sema *,TypeExpr *);
@@ -755,6 +766,25 @@ static EnumVariant *lookup_variant(Item *en,const char *name) {
     if (en) for (int i=0;i<en->variant_count;i++) if (eq(en->variants[i].name,last(name))) return &en->variants[i];
     return NULL;
 }
+static Lookup *lookup_of(Sema *s,int kind,Item **items,int n) {
+    Lookup *x=s->lookups[kind]; if (x && x->items==items && x->n==n) return x;
+    int all=0; for (int i=0;i<n;i++) all+=kind==CASES?items[i]->variant_count:1;
+    x=arena_alloc(s->a,sizeof(*x)); *x=(Lookup){.items=items,.n=n,.names=arena_alloc(s->a,sizeof(char *)*(size_t)(all+1)),.of=arena_alloc(s->a,sizeof(Item *)*(size_t)(all+1))};
+    int k=0; for (int i=0;i<n;i++) for (int j=0;j<(kind==CASES?items[i]->variant_count:1);j++) { x->names[k]=kind==CASES?items[i]->variants[j].name:items[i]->name; x->of[k++]=items[i]; }
+    x->by=by_name(s->a,x->names,all); return s->lookups[kind]=x;
+}
+static Item *find_fast(Sema *s,int kind,Item **items,int n,const char *name) {
+    if (!s->named || n<8) return find(items,n,name);
+    Lookup *x=lookup_of(s,kind,items,n); int at=clack_named(&x->by,last(name)); return at<0?NULL:x->of[at];
+}
+/* The first enum that has a case of this name, and the next one after `at`; -1 where there is none. */
+static int next_with_case(Sema *s,const char *name,int at) {
+    name=last(name); if (!name) return -1;
+    if (!s->named) { for (int i=at+1;i<s->p->enum_count;i++) if (lookup_variant(s->p->all_enums[i],name)) return i; return -1; }
+    Lookup *x=lookup_of(s,CASES,s->p->all_enums,s->p->enum_count); int k=at<0?clack_named(&x->by,name):x->by.next[at]; return k;
+}
+static Item *enum_at_case(Sema *s,int at) { return s->named?s->lookups[CASES]->of[at]:s->p->all_enums[at]; }
+#define EACH_WITH_CASE(i,it,name) for (int i=next_with_case(s,name,-1);i>=0 && ((it)=enum_at_case(s,i));i=next_with_case(s,name,i))
 /* `Some`, `None`, `Ok` and `Err` alone are the library's, whatever cases the enums of the program have. */
 static bool library_case(const char *n) { return eq(n,"Some") || eq(n,"None") || eq(n,"Ok") || eq(n,"Err"); }
 static Item *type_named(Sema *s,const char *n);
@@ -983,9 +1013,8 @@ static void pattern(Sema *s,Pattern *p,char *t,TypeExpr *full,bool matching,bool
             if (it) struct_pattern(s,p,it);
             else if (p->sub_count) {
                 /* the variant of an enum that is not known by the type of what is matched */
-                Item *owner=NULL; int owners=0;
-                for (int i=0;i<s->p->enum_count;i++) {
-                    Item *x=s->p->all_enums[i];
+                Item *owner=NULL,*x; int owners=0;
+                EACH_WITH_CASE(i,x,variant(p)) {
                     if (lookup_variant(x,variant(p)) && (!p->variant?!library_case(p->name): !strcmp(p->name,last(x->name)) || eq(x->name,p->name))) owner=x,owners++;
                 }
                 if (owners==1) v=lookup_variant(owner,variant(p));
@@ -1062,7 +1091,7 @@ static void add_flat(Cover *c,Matrix *m,Pattern **row,int width) {
     add_row(c,m,row);
 }
 static bool variant_somewhere(Sema *s,const char *name) {
-    for (int i=0;i<s->p->enum_count;i++) { EnumVariant *v=lookup_variant(s->p->all_enums[i],name); if (v && !v->tuple_count && !v->struct_field_count) return true; }
+    Item *it; EACH_WITH_CASE(i,it,name) { EnumVariant *v=lookup_variant(it,name); if (v && !v->tuple_count && !v->struct_field_count) return true; }
     return eq(name,"None");
 }
 typedef enum { C_NONE, C_BOOL, C_OPTION, C_RESULT, C_ENUM, C_ONE, C_SLICE, C_WHOLE, C_OPEN, C_SAID } Shape;
@@ -1709,7 +1738,7 @@ static char *lookup(Sema *s,Expr *e) {
     if (eq(name,"None")) return "Option";
     if (named_fn(s,e,name,true)) return "fn";
     if (FIND(struct,name)) return name;
-    for (int i=0;i<s->p->enum_count;i++) if (lookup_variant(s->p->all_enums[i],name)) return s->p->all_enums[i]->name;
+    { Item *with; EACH_WITH_CASE(i,with,name) return with->name; }
     if (name && e->kind==EXPR_IDENT && *name>='a' && *name<='z' && !eq(name,"old") && !eq(name,"new"))
         error(s,"CL3005",e->span,"undefined variable",name);
     else if (relative(e) || nowhere(s,e,name)) error(s,"CL3005",e->span,"undefined name",e->str_val?e->str_val:name);
@@ -1966,9 +1995,11 @@ static char *call(Sema *s,Expr *e) {
             error(s,"CL3104",e->span,"#[total] function cannot call non-total function",name);
     }
     if (f && s->current>=0) {
-        for (int i=vague?0:fn_number(s,f);i>=0 && i<s->p->fn_count;i=vague?i+1:-1) if (s->p->all_fns[i]==f || (vague && s->p->all_fns[i]->is_method && eq(s->p->all_fns[i]->name,name))) {
+        NamedMethod *of=vague?methods_named(s,name):NULL;
+        for (int i=fn_number(s,f);i>=0;) {
             Call *c=arena_alloc(s->a,sizeof(*c));
             *c=(Call){s->current,i,e->span,s->calls}; s->calls=c;
+            for (i=-1;of && i<0;of=of->next) if (of->fn!=f && of->fn->is_method) i=fn_number(s,of->fn);
         }
     }
     if (!f) f=ext;
@@ -2005,9 +2036,9 @@ static char *call(Sema *s,Expr *e) {
         if (f && !vague && i+off<f->param_count && !f->generic_count && !(f->span.file_id==s->library_file && *deref(t)=='[' && eq(deref(type(s,f->params[i+off].type)),"Vec"))) { to_make(s,e->args[i],f->params[i+off].type,false); char *to=type(s,f->params[i+off].type); t=one_less(s,e->args[i],to,t); if (!((f->for_types || (f->is_extern_c && !f->body)) && eq(to,"&String") && eq(t,"&str"))) check_type(s,e->args[i],to,t); }
     }
     if (vague) {
-        for (int i=0;i<s->p->fn_count;i++) {
-            Item *m=s->p->all_fns[i];
-            if (m->is_method && eq(m->name,name) && !eq(type(s,m->ret_type),type(s,f->ret_type))) return "_";
+        for (NamedMethod *of=methods_named(s,name);of;of=of->next) {
+            Item *m=of->fn;
+            if (m->is_method && !eq(type(s,m->ret_type),type(s,f->ret_type))) return "_";
         }
     }
     if (perhaps) return f->ret_type && f->ret_type->kind==TY_REF && f->ret_type->is_mut?"&mut _":"_";  /* no more than how it can be used if it is ours */
@@ -2059,7 +2090,7 @@ static char *call(Sema *s,Expr *e) {
         if (FIND(enum,owner)||eq(name,"new")||eq(name,"from")||(eq(owner,"String") && eq(name,"with_capacity"))||eq(owner,"Json")) return owner;
     }
     if (FIND(struct,name)) return name;
-    for (int i=0;i<s->p->enum_count;i++) if (lookup_variant(s->p->all_enums[i],name)) return s->p->all_enums[i]->name;
+    { Item *with; EACH_WITH_CASE(i,with,name) return with->name; }
     if (!method && !macro && !builtin_call(s,target,name))
         error(s,"CL3009",e->span,"undefined function",name);
     return "_";
@@ -2692,6 +2723,7 @@ static void layout_type(Sema *s,TypeExpr *t,unsigned char *marks) {
 }
 /* `a::S`, `crate::a::S` and an alias of S are all S. A type has one name in the whole program, and from here on no other. */
 static Item *type_named(Sema *s,const char *n) {
+    if (s->named) { if (!n || strchr(n,':')) return NULL; Item *it=FIND(struct,n); return it?it:FIND(enum,n); }
     for (int i=0;i<s->p->struct_count+s->p->enum_count;i++) {
         Item *it=i<s->p->struct_count?s->p->all_structs[i]:s->p->all_enums[i-s->p->struct_count];
         if (eq(it->name,n)) return it;
@@ -3376,11 +3408,12 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     serde_names(&s); numbers(&s); lengths(&s);
     if (abstract && !diags->error_count) {
         const GenericHost host={&s,generic_fn,generic_const,generic_c,s.aliases};
-        s.settled=true; clack_generics(arena,ss,out_prog,&host,diags);
-        s.settled=false; s.indexes=NULL; s.methods=NULL; s.known=NULL; s.known_hash=NULL; s.known_cap=s.known_count=0;  /* the program is another one now */
+        s.settled=s.named=true; clack_generics(arena,ss,out_prog,&host,diags);
+        s.settled=s.named=false; memset(s.lookups,0,sizeof(s.lookups)); s.indexes=NULL; s.methods=NULL; s.known=NULL; s.known_hash=NULL; s.known_cap=s.known_count=0;  /* the program is another one now */
         s.fn=NULL; s.self=NULL; s.env=NULL;
     }
     if (abstract && diags->error_count) return false;  /* what is left has parts that only generic.c knows */
+    s.named=true;
     int layouts=out_prog->struct_count+out_prog->enum_count;
     unsigned char *marks=arena_alloc(arena,layouts+1);
     memset(marks,0,layouts+1);

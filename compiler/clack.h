@@ -33,6 +33,7 @@ void *arena_alloc(Arena *a, size_t size);
 char *arena_strdup(Arena *a, const char *s);
 char *arena_strndup(Arena *a, const char *s, size_t n);
 void arena_free(Arena *a);
+size_t arena_used(const Arena *a);
 
 /* ---- Dynamic String Buffer ---- */
 typedef struct StrBuf {
@@ -559,7 +560,7 @@ struct Stmt {
     Expr *let_init;
     bool let_mut;
     bool guards_end;  /* mir.c: what its temporaries borrowed or locked is given back when it is over, whatever it made */
-    bool whole;            /* a `let` for what a chain goes over: its temporaries last as long as the chain */
+    bool whole;            /* a `let` for what a chain goes over, or for an argument of a call that is written out: its temporaries last as long as that */
     Expr *expr;
     bool has_semi;
     Item *item;
@@ -621,6 +622,7 @@ struct Item {
     bool gives_inner;       /* generic.c: by its types, no argument is lent by what it returns; only what is found in one can be */
     bool for_types;         /* generic.c made it, for certain types: one for both `&String` and `&str` */
     char *link_name;        /* a C function known by another name there; its texts, bytes and callbacks are passed as C does */
+    int number;             /* mir.c: its place among all_fns, plus one */
     bool is_method;
     char **generics;
     int generic_count;
