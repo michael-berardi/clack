@@ -61,6 +61,7 @@ bool clack_keeps(const char *n) {
 /* Methods that the library has in Clack, whose closure is a value there: what such a closure uses is kept with it. */
 static bool kept_there(const char *n) {
     static const char *const all[]={"retain","retain_mut","dedup_by","extract_if","pop_if","fill_with","resize_with","is_sorted_by","is_sorted_by_key","chunk_by","replacen","split","splitn","rsplit","rsplitn","split_inclusive",
+        "split_by__","splitn_by__","rsplit_by__","rsplitn_by__","split_inclusive_by__",
         "fetch_update","update","get_or_init",NULL};
     return one_of(n,all);
 }
