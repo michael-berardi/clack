@@ -2061,9 +2061,11 @@ static char *call(Sema *s,Expr *e) {
     bool library=e->span.file_id==s->library_file || (s->fn && s->fn->span.file_id==s->library_file);
     if (f && f->is_extern_c) f->is_called=true;
     if (f && f->is_extern_c && library) ;  /* the library's own C part */
-    else if (f && f->is_extern_c && s->forbids[s->fn?s->fn->package:0])
+    else if (f && f->is_extern_c && !f->body && s->forbids[s->fn?s->fn->package:0])
         error(s,"CL3105",e->span,"extern C call disallowed under #![forbid(unsafe_code)]",name);
-    else if (f && f->is_extern_c && !s->unsafe_depth)
+    else if (f && f->body && f->is_unsafe && f->kind==ITEM_FN && !s->unsafe_depth)
+        error(s,"CL3103",e->span,"the call of an unsafe function requires an unsafe block",name);
+    else if (f && f->is_extern_c && !f->body && !s->unsafe_depth)
         error(s,"CL3103",e->span,"extern C call requires an unsafe block",name);
     if (!method && eq(name,"spawn") && e->arg_count>=1 && e->args[0]) {
         char *cb=ename(e->args[0]);
@@ -2685,6 +2687,7 @@ static Item *closure_taker(void *at,Expr *e,char **type,bool *refers) {
 static void closure_named(void *at,Expr *e) { if (e->path_len<2 && !e->names_item && bound(at,ename(e))) return;  /* a closure that a name of this function holds */
     if (named_fn(at,e,ename(e),true)) e->handed_over=true; }
 static Item *closure_here(void *at) { return ((Sema *)at)->fn; }
+static void closure_constant(void *at,Pattern *p,Item *in) { Sema *s=at; Item *was=s->fn; if (in) s->fn=in; constant_pattern(s,p); s->fn=was; }
 /* `for x in o` and `.. in o.iter()` of an Option or a Result: a loop over a list of one or none. */
 static void over_option(Sema *s,Expr *e) {
     Expr *on=e; bool lent=false,mut=false;
@@ -2699,7 +2702,7 @@ static void over_option(Sema *s,Expr *e) {
 }
 static ClosureEnv closure_env(Sema *s) {
     return (ClosureEnv){.a=s->a,.d=s->d,.sema=s,.serial=&s->serial,.type_of=closure_type,.held=closure_held,.local=closure_local,.found=closure_found,.copied=closure_copied,
-        .any_own=closure_any_own,.own=closure_own,.takes=closure_takes,.is_chain=closure_chain,.taker=closure_taker,.named=closure_named,.here=closure_here,.is_fn=closure_fn,.own_type=closure_type_own,.ready=&s->ready};
+        .any_own=closure_any_own,.own=closure_own,.takes=closure_takes,.is_chain=closure_chain,.taker=closure_taker,.named=closure_named,.here=closure_here,.constant=closure_constant,.is_fn=closure_fn,.own_type=closure_type_own,.ready=&s->ready};
 }
 /* The type that is written where e goes, for the expressions in it that ask for that. */
 static void wanted(Expr *e,TypeExpr *t) {
@@ -2740,7 +2743,7 @@ static bool left_open(TypeExpr *t) {
 }
 static void check_function(Sema *s,Item *f) {
     if (f->takes_closure) return;  /* checked where it is called */
-    s->fn=f; s->env=NULL; s->self=NULL; s->unsafe_depth=f->in_unsafe;
+    s->fn=f; s->env=NULL; s->self=NULL; s->unsafe_depth=f->in_unsafe || f->is_unsafe;
     { Item *im=impl_with(s,f); if (im) s->self=im->target_type; }
     for (int i=0;i<f->param_count;i++) {
         Param *p=&f->params[i];
@@ -2929,13 +2932,45 @@ static void cases_in_use(Sema *s) {
         }
     }
 }
+/* `static F: fn() = f;`: `F()` calls what it holds. Written `{ F }()`, as the call of any other value; for a local of the same name that is no
+ * change. */
+static bool of_function(Sema *s,const TypeExpr *t) {
+    for (int deep=0;t && deep<8;deep++) {
+        if (t->kind==TY_FN) return true;
+        Item *a=t->kind==TY_NAMED && t->name?alias_named(s,last(t->name)):NULL; if (!a) return false;
+        t=a->value_type;
+    }
+    return false;
+}
+static void values_called(Sema *s) {
+    SemaProgram *p=s->p; Item **held=NULL; int n=0;
+    for (int i=0;i<p->const_count;i++) if (of_function(s,p->all_consts[i]->value_type)) ADD(held,n,p->all_consts[i]);
+    Item **as=NULL; int other=0;  /* `use m::F as g;` */
+    for (int i=0;n && i<p->use_count;i++) for (int q=0;q<n && p->all_uses[i]->use_path;q++)
+        if (eq(last(p->all_uses[i]->use_path),held[q]->source_name)) { ADD(as,other,p->all_uses[i]); break; }
+    for (int k=0;n && k<p->module_count;k++) {
+        ModuleAst *m=p->modules[k];
+        for (int j=0;j<m->callee_count;j++) {
+            Expr *e=m->callees[j]; const char *name=ename(e); bool any=false;
+            if (e->kind!=EXPR_IDENT && e->kind!=EXPR_PATH) continue;
+            for (int i=0;i<n && name && !any;i++) any=eq(last(name),held[i]->source_name);
+            for (int i=0;i<other && name && !any;i++) any=e->path_len<2 && eq(as[i]->name,name);
+            if (!any) continue;
+            s->fn=NULL; s->env=NULL; s->mod_name=(char *)stands_in(m,e->span);
+            Found c=resolve(s,p->all_consts,p->const_count,e,name);
+            if (c.fits!=1 || !of_function(s,c.item->value_type)) continue;
+            Expr *value=arena_alloc(s->a,sizeof(*value)); *value=*e;
+            *e=(Expr){.kind=EXPR_BLOCK,.span=value->span,.tail_expr=value}; for (int q=0;q<m->path_count;q++) if (m->paths[q]==e) { m->paths[q]=value; break; }
+        }
+    }
+}
 /* Whether `of::..` is said of a type with cases, so that what follows is one of them and no struct of that name somewhere else. */
 static bool has_cases(Sema *s,const char *here,const char *of,Span at) {
     if (eq(last(of),"Self")) return true;
     Item *it=type_from(s,here,of,at); return it && it->kind==ITEM_ENUM;
 }
 static void types_of_packages(Sema *s) {
-    cases_in_use(s);
+    cases_in_use(s); values_called(s);
     SemaProgram *p=s->p;
     bool some=s->packages && s->packages->n>1;
     for (int i=0;i<p->use_count && !some;i++) some=renames(p->all_uses[i]);

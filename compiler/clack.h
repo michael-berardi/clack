@@ -643,6 +643,7 @@ struct Item {
     int package;            /* the package it is in; 0 for the project itself */
     char *c_name;           /* functions: the C symbol of a #[no_mangle] one */
     bool gives_inner;       /* generic.c: by its types, no argument is lent by what it returns; only what is found in one can be */
+    uint64_t given_whole;   /* .. but the ones that are written `x: T` in there: what is returned can be that value itself, and T a reference */
     bool for_types;         /* generic.c made it, for certain types: one for both `&String` and `&str` */
     char *link_name;        /* a C function known by another name there; its texts, bytes and callbacks are passed as C does */
     int number;             /* mir.c: its place among all_fns, plus one */
@@ -668,6 +669,8 @@ struct Item {
     bool is_unconfined;
     bool is_pure;
     bool is_test;
+    bool is_unsafe;         /* `unsafe fn`: called in an unsafe block only */
+    bool is_start;          /* runs before `main`: from a static in the section of the initializers */
     bool is_bench;
     bool is_no_mangle;
     bool is_axiom;
@@ -764,6 +767,7 @@ typedef struct ModuleAst {
     bool serde;             /* it names serde_json */
     bool abstract;     /* it has type parameters, traits or the like: generic.c has work to do */
     bool per_thread;        /* it has a thread_local!, which is written with the library */
+    bool keeps_chars;       /* `let mut c = s.chars();` */
     int callables;     /* how many `Fn(..)` are in it that are not written out */
 } ModuleAst;
 
@@ -834,6 +838,7 @@ typedef struct ClosureEnv {
     void (*named)(void *,Expr *);                    /* makes the name of a function mean that wherever it is written */
     Item *(*here)(void *);                           /* the function whose names are used here */
     int (*is_chain)(void *,const char *);            /* the variable holds what a chain gave: 1 in its order, 2 what is still to come, the next one last */
+    void (*constant)(void *,Pattern *,Item *in);     /* a name in a pattern that is a constant for that function (NULL: the one at hand) becomes its value */
     bool (*is_fn)(void *,Expr *);                    /* this name is one of a function of the program */
     bool (*own_type)(void *,const char *);           /* this is a type of the program */
     ModuleAst **ready;                               /* what closures.c has in Clack, once it is read */

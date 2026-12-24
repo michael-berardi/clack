@@ -1,0 +1,1 @@
+fn main() { let mut v = serde_json::json!({"a": 1}); let m = v.as_object_mut().unwrap(); let s = m.clone(); assert_eq!(*m, s); m.insert("b".into(), serde_json::json!(2)); assert_ne!(*m, s); println!("{} {}", *m == s, m.len()); let k = &*m; println!("{}", k == &s); }

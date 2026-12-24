@@ -60,7 +60,7 @@ static bool given_up_on(Views *v,Held *h) { return h->inside!=v->inside || (*h->
 static Root named_root(Views *v,Held *h) {
     if (!h || given_up_on(v,h)) return COPIED;
     if (h->param) return lent_text(h->type)?LASTS:named_text(h->type)?OWN_PLACE:of_views(v,h->type)==1 && only_views(h->texts)?LASTS:COPIED;  /* a `&&str` may point to a copy */
-    return only_views(h->texts) || *h->texts==A_POINTER?LASTS:*h->texts==ITS_OWN?OWN_PLACE:COPIED;
+    return only_views(h->texts) || *h->texts==A_POINTER?LASTS:*h->texts==ITS_OWN && !lent_text(h->type)?OWN_PLACE:COPIED;  /* a `&str` that is a copy here is not in the program's sight: the borrow checker looks at what it was cut from */
 }
 static TypeExpr *of_field(Views *v,Expr *e);
 static bool is_text(Views *v,Expr *e);
@@ -91,8 +91,15 @@ static TypeExpr *type_of(Views *v,Expr *e) {
     if (e->kind==EXPR_FIELD) return of_field(v,e);
     if (e->kind==EXPR_INDEX) return e->rhs && e->rhs->kind!=EXPR_RANGE?element_type(v->l,type_of(v,e->lhs?e->lhs:e->callee)):NULL;
     if (dereference(e)) { TypeExpr *t=type_of(v,operand(e)); return t && t->kind==TY_REF?t->inner:t; }
+    if (e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref) { TypeExpr *t=type_of(v,operand(e)); if (lent_text(t)) return new_type(v->l,TY_REF,NULL,t); }  /* `&v` of a `v = s.trim()` */
     if (e->kind==EXPR_METHOD_CALL && !e->arg_count && (clack_trims(name(e)) || eq(name(e),"as_str")) && is_text(v,e->callee?e->callee:e->lhs)) return new_type(v->l,TY_REF,NULL,new_type(v->l,TY_NAMED,"String",NULL));
     return e->full;
+}
+/* The same, but a `&str` where Rust says so, though it is a text of its own here: `chars.as_str()`. */
+static TypeExpr *said_type(Views *v,Expr *e) {
+    TypeExpr *t=type_of(v,e),*said=e?(TypeExpr *)found_out(e->known):NULL;
+    if (!named_text(t) || !said || said->kind!=TY_REF || said->is_mut) return t;
+    TypeExpr *in=(TypeExpr *)found_out(said->inner); return named_text(in)?new_type(v->l,TY_REF,NULL,in):t;
 }
 static bool is_text(Views *v,Expr *e) {
     if (!e) return false;
@@ -423,7 +430,7 @@ static void statement(Views *v,Stmt *st) {
             if (!views) comes(v,to,named_text(t)?ITS_OWN:NOT_KNOWN);
             text_goes(v,st->let_init,views?to:kept);
             if (v->marking) p->text=only_views(&p->texts)?TEXT_VIEW:0;
-            name_text(v,p->name,&p->texts,t?t:type_of(v,st->let_init),p,false,st->let_mut || p->is_mut);
+            name_text(v,p->name,&p->texts,t?t:said_type(v,st->let_init),p,false,st->let_mut || p->is_mut);
         } else {
             unsigned char *from=views && st->let_init?&st->let_init->texts:v->none;
             text_goes(v,st->let_init,views?to_place(from):kept);
@@ -590,14 +597,24 @@ static bool copied_out(Borrow *bc,const Expr *e,int id) {
     Seen seen={.n=0}; return t && complete(t) && !type_refs(bc->l->s,t,&seen);
 }
 /* A call of the library that gives what was in `from`: `o.unwrap()` and the like, or a part of a view. */
+/* The `&str` that a `&&str` refers to, through however many: itself, if it is one. */
+static const TypeExpr *text_through(const TypeExpr *t) {
+    while (t && t->kind==TY_REF && !t->is_mut && !lent_text(t)) t=t->inner;
+    return lent_text(t)?t:NULL;
+}
 static bool hands_on(Lower *l,const MirInst *in,int from) {
     static const char *const through[]={"unwrap","expect","unwrap_or","unwrap_or_default","or","cloned","copied",NULL},*const part[]={"slice","trim","trim_start","trim_end","as_str","lines","split",NULL},*const taken[]={"pop","remove","swap_remove",NULL};
     if (!in->expr_ref || !library_method(l,in->expr_ref,in->str_val)) return false;
     if (from>=0 && in->expr_ref->text==TEXT_VIEW && l->f->locals[from].parts && one_of_these(in->str_val,taken)) return true;  /* out of a list of parts */
-    return one_of_these(in->str_val,through) || (from>=0 && one_of_these(in->str_val,part) && lent_text(l->f->locals[from].full));
+    return one_of_these(in->str_val,through) || (from>=0 && one_of_these(in->str_val,part) && text_through(l->f->locals[from].full));
 }
 /* What a part of this, or the same view again, refers to. A `&str` holds nothing, but what it is cut from stays lent through every part of it. */
-static int in_view(Borrow *bc,const Given *of) { return lent_text(bc->l->f->locals[of->place].full)?of->loans:of->held; }
+static int in_view(Borrow *bc,const Given *of) {
+    const TypeExpr *t=bc->l->f->locals[of->place].full,*text=text_through(t); int loans=of->loans;
+    if (!text) return of->held;
+    for (;t!=text;t=t->inner) loans=read_out(bc,loans);  /* and not the name that holds the `&str` */
+    return loans;
+}
 /* `&t` is given where a `&str` is asked for, and t is one: what t refers to is lent, and not t. */
 static int lent_again(Borrow *bc,const Place *p,const Item *fn,int index,int set) {
     const Param *to=index<fn->param_count?&fn->params[index]:NULL; int all=0;
@@ -633,6 +650,14 @@ static bool text_of_tuple(Lower *l,const MirInst *in) {
     if (!all || all->kind!=TY_TUPLE || i>=all->arg_count) return false;
     same_tuple(&l->f->locals[in->dst],all->args[i]); return lent_text(all->args[i]);
 }
+/* `s = &v` of a `v = t.trim()`, that only now is known to be a `&str`: s is a `&&str`. */
+static void tell_borrowed(Lower *l,const MirInst *in) {
+    if (in->src1<0 || in->dst<0) return;
+    MirLocal *to=&l->f->locals[in->dst]; TypeExpr *of=l->f->locals[in->src1].full;
+    if (!to->full || to->full->kind!=TY_REF || to->full->is_mut || !untold_type(to->full->inner)) return;
+    if (in->op==MIR_BORROW_SHARED && l->f->locals[in->src1].parts && lent_text(of)) to->full=new_type(l,TY_REF,NULL,of);
+    else if ((in->op==MIR_ASSIGN || in->op==MIR_MOVE) && of && of->kind==TY_REF && !of->is_mut && text_through(of) && !lent_text(of)) to->full=of;
+}
 static void parts_of(Lower *l) {
     bool more;
     do {
@@ -642,6 +667,7 @@ static void parts_of(Lower *l) {
             for (int j=0;j<b->inst_count;j++) {
                 MirInst *in=&b->insts[j]; Expr *e=in->expr_ref;
                 bool part=in->src1>=0 && l->f->locals[in->src1].parts;
+                tell_borrowed(l,in);
                 if (in->op==MIR_ASSIGN || in->op==MIR_MOVE) { if (part && in->dst>=0 && !copied_text(e)) same_tuple(&l->f->locals[in->dst],l->f->locals[in->src1].full); if (part && in->dst>=0 && !copied_text(e)) has_parts(l,in->dst,eq(l->f->locals[in->src1].type_name,"&str"),&more); if (part && eq(in->str_val,"field")) any=true; }
                 if (eq(in->str_val,"arg")) { any|=part && !copied_text(given_expr(in)); if (!in->int_val) into=in->bin_op==TOK_MUT?in->src1:-1; }
                 else if (part && in->dst>=0 && ((in->op==MIR_NOP && (eq(in->str_val,"project") || eq(in->str_val,"next"))) || in->op==MIR_UNOP || in->op==MIR_INDEX)) {

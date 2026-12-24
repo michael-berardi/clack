@@ -1,0 +1,3 @@
+struct Q<T> { l: Vec<T> } impl<T> Q<T> { fn new() -> Q<T> { Q { l: Vec::new() } } fn push(&mut self, x: T) { self.l.push(x); } fn pop(&mut self) -> Option<T> { self.l.pop() } fn into(self) -> Option<T> { let mut l = self.l; l.pop() } }
+fn same<X>(x: X) -> X { x } fn first<X: Clone>(x: &X) -> X { x.clone() } fn or<X>(a: Option<X>, b: X) -> X { match a { Some(x) => x, None => b } }
+fn main() { let a = vec![1, 2]; let r; let s; let t; { let mut q = Q::new(); q.push(&a[0]); q.push(&a[1]); r = q.pop().unwrap(); s = q.into().unwrap(); } { let k = &a[1]; t = first(&k); } println!("{} {} {} {} {}", r, s, t, same(&a[0]), or(None, &a[1])); let mut l = vec![1]; let n = same(l.len()); l.push(2); println!("{} {:?}", n, same(l)); }

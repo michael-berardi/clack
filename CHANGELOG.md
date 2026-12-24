@@ -18,6 +18,11 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - HTTP connections use TLS 1.2 or newer, and an address with a control character or a space in it is refused.
 - A part of a text or list (`&s[1..]`, `s.trim()`, `&v[a..b]`, `v.chunks(2)`, `v.split_at(1)`) is that part of the original, as in Rust: nothing is copied, and the original cannot be changed while the part is used.
 
+### Tests
+- **A test program takes Rust's arguments:** `clack test -- name`, `--exact`, `--skip`, `--ignored`, `--include-ignored`, `--list` and `--nocapture`. They were ignored, and every test ran.
+- A test in a module is named with its module, as in Rust: `shop::tests::adds`.
+- What a failed test printed follows its `FAIL` line, and each line shows at once.
+
 ### Language
 - **Closures and iterator chains, as in Rust** ([guide](docs/guide.md#closures)): `v.iter().filter(|x| ..).map(|x| ..).collect()`, the closure methods of `Option`, `Result`, lists, maps and text, closures in variables, and functions that take one (`impl Fn(..)`, `&dyn Fn(..)`). The compiler writes them out as plain loops, and the borrow checker applies its rules to what they do.
 - **Closures that are kept** ([guide](docs/guide.md#closures-that-are-kept)): in a `Box<dyn Fn(..)>`, a struct or a list, returned as `impl Fn(..)`, as an `fn(A) -> B`, and in functions that call themselves. A closure that is only called is still written out and costs nothing.

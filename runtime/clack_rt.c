@@ -219,6 +219,57 @@ void clack_panic_fmt(const char *file, int line, const char *fmt, ...) {
     abort();
 }
 
+/* The next argument from *at on: 'n' a name to look for, 's' a name to leave out, 'o' an option, 0 at the end. */
+static char next_test_arg(const ClackTestArgs *t, int *at, const char **value) {
+    static const char *const with_value[] = {"--test-threads", "--color", "--format", "--logfile", "--shuffle-seed", "-Z"};
+    if (*at >= t->argc) return 0;
+    const char *a = *value = t->argv[(*at)++];
+    if (!strncmp(a, "--skip=", 7)) { *value = a + 7; return 's'; }
+    if (!strcmp(a, "--skip") && *at < t->argc) { *value = t->argv[(*at)++]; return 's'; }
+    if (a[0] != '-') return 'n';
+    for (size_t i = 0; i < sizeof with_value / sizeof *with_value; ++i) if (!strcmp(a, with_value[i]) && *at < t->argc) { ++*at; break; }
+    return 'o';
+}
+
+ClackTestArgs clack_test_args(int argc, char **argv) {
+    static const char *const no_matter[] = {"--test-threads", "--color", "--format", "--logfile", "--shuffle", "--shuffle-seed", "--quiet", "--test", "--report-time", "-q", "-Z", "--"};
+    ClackTestArgs t = {.argc = argc, .argv = argv};
+    const char *a;
+    int at = 1;
+    for (char kind; (kind = next_test_arg(&t, &at, &a));) {
+        if (kind != 'o') continue;
+        if (!strcmp(a, "--json")) t.json = true;
+        else if (!strcmp(a, "--exact")) t.exact = true;
+        else if (!strcmp(a, "--nocapture") || !strcmp(a, "--no-capture") || !strcmp(a, "--show-output")) t.loud = true;
+        else if (!strcmp(a, "--list")) t.list = true;
+        else if (!strcmp(a, "--ignored")) t.only_ignored = true;
+        else if (!strcmp(a, "--include-ignored")) t.also_ignored = true;
+        else {
+            bool known = false;
+            size_t len = strcspn(a, "=");
+            for (size_t i = 0; i < sizeof no_matter / sizeof *no_matter; ++i) known |= strlen(no_matter[i]) == len && !strncmp(a, no_matter[i], len);
+            if (known) continue;
+            fprintf(stderr, "error: a test program has no option %s\n", a);
+            t.bad = true;
+        }
+    }
+    return t;
+}
+
+int clack_test_takes(const ClackTestArgs *t, const char *path, bool ignored) {
+    const char *a;
+    int at = 1;
+    bool named = false, found = false;
+    for (char kind; (kind = next_test_arg(t, &at, &a));) {
+        if (kind == 'o') continue;
+        bool same = t->exact ? !strcmp(path, a) : strstr(path, a) != NULL;
+        if (kind == 's' && same) return 0;
+        if (kind == 'n') { named = true; found |= same; }
+    }
+    if ((named && !found) || (t->only_ignored && !ignored)) return 0;
+    return ignored && !t->only_ignored && !t->also_ignored ? 2 : 1;
+}
+
 /* What cannot be left behind, as a lock of the runtime that is held or no memory, ends the program. */
 void clack_fatal(const char *msg) {
     fprintf(stderr, "fatal: %s\n", msg);
@@ -3945,6 +3996,14 @@ void clack_rt_init(int argc, char **argv) {
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
+#endif
+}
+
+void clack_rt_early(int argc, char **argv) {
+#if defined(__APPLE__) || defined(__GLIBC__)
+    clack_rt_init(argc, argv);
+#else
+    (void)argc; (void)argv;  /* only these two give them to what runs before main */
 #endif
 }
 
