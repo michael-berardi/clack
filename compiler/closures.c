@@ -1853,8 +1853,9 @@ bool clack_expand(const ClosureEnv *v,Expr *e) {
     if (done && v->d->error_count>before) { Span at=e->span; memset(e,0,sizeof(*e)); e->kind=EXPR_TUPLE; e->span=at; }
     return done;
 }
-/* Whether `name` is called in there. One that is only given away may change things without being `mut`. */
+/* Whether `name` is called in there, or lent with `&mut`. One that is only given away may change things without being `mut`. */
 static bool calls_it(X *x,Expr *e,void *name) {
+    if (e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref && is_var(e->rhs?e->rhs:e->lhs,name)) return true;
     if (e->kind==EXPR_CLOSURE) return within(x,e->rhs,calls_it,name);
     Expr *f=e->kind==EXPR_CALL?e->callee?e->callee:e->lhs:NULL; return f && is_var(f,name);
 }
