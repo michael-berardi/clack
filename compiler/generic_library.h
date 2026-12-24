@@ -65,6 +65,8 @@ static const char *const clack_generic_library[] = {
     "impl Default for f32 { fn default() -> f32 { 0.0 } }\n",
     "impl Default for bool { fn default() -> bool { false } }\n",
     "impl Default for String { fn default() -> String { String::new() } }\n",
+    "impl Default for &str { fn default() -> &str { \"\" } }\n",
+    "impl Default for char { fn default() -> char { '\\0' } }\n",
     "impl<T> Default for Vec<T> { fn default() -> Vec<T> { Vec::new() } }\n",
     "impl<K, V> Default for Map<K, V> { fn default() -> Map<K, V> { Map::new() } }\n",
     "impl<T> Default for Option<T> { fn default() -> Option<T> { None } }\n",

@@ -2824,6 +2824,10 @@ bool clack_jr_unknown(ClackJsonIn *in, const char *what, ClackString name, const
 bool clack_jr_long(ClackJsonIn *in) { return jr_syntax(in, in->pos + 1, "trailing characters"); }
 /* An enum is text, or an object with one key: its variant. */
 bool clack_jr_no_enum(ClackJsonIn *in) { jr_peek(in); return in->pos >= in->n ? jr_eof(in, "EOF while parsing a value") : jr_syntax(in, in->pos + 1, "expected value"); }
+bool clack_jr_variant(ClackJsonIn *in, ClackString *name) {
+    if (jr_peek(in) == '}') return clack_jr_no_enum(in);
+    return clack_jr_key(in, name) || (!in->kind && clack_jr_no_enum(in));
+}
 bool clack_jr_end_of_enum(ClackJsonIn *in) {
     if (jr_peek(in) == '}') { ++in->pos; --in->depth; return true; }
     return in->pos >= in->n ? jr_eof(in, "EOF while parsing an object") : jr_syntax(in, in->pos, "expected value");

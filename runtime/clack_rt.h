@@ -568,6 +568,7 @@ bool clack_jr_joined(ClackJsonIn *in, ClackJsonIn *part, bool ok, bool outside);
 void clack_jr_free(ClackJsonIn *in);
 bool clack_jr_long(ClackJsonIn *in);
 bool clack_jr_no_enum(ClackJsonIn *in);
+bool clack_jr_variant(ClackJsonIn *in, ClackString *name);
 bool clack_jr_end_of_enum(ClackJsonIn *in);
 bool clack_jr_tagged(ClackJsonIn *in, ClackString object, const char *tag, const char *content, ClackString *name, ClackString *body, ClackJsonOut *rest);
 void clack_jr_without(ClackJsonOut *object, const ClackString *keys, int count);

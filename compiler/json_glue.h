@@ -487,7 +487,7 @@ static void reads_enum(CG *g,Text t,Item *it) {
         line(g,"char kind = clack_jr_kind(in);");
         line(g,"if (kind == '\"') { if (!clack_jr_text(in, &name, \"\")) return false; }");
         line(g,"else if (kind != '{') return clack_jr_no_enum(in);");
-        line(g,"else if (!clack_jr_open(in, '{', \"\") || !clack_jr_key(in, &name)) return !in->kind && clack_jr_no_enum(in);");
+        line(g,"else if (!clack_jr_open(in, '{', \"\") || !clack_jr_variant(in, &name)) return false;");
     }
     bool first=true;
     for (int i=0;i<it->variant_count;i++) {
@@ -571,7 +571,7 @@ static Text reader(CG *g,Text t) {
         line(g,"out->is_some = true;"); line(g,"return %s;",reads(g,arg(g,t,0),"out->val"));
     } else if (result(t)) {
         line(g,"ClackString key;"); line(g,"if (!clack_jr_open(in, '{', \"enum Result\")) return false;");
-        line(g,"if (!clack_jr_key(in, &key)) return !in->kind && clack_jr_no_enum(in);");
+        line(g,"if (!clack_jr_variant(in, &key)) return false;");
         line(g,"if (clack_str_eq(key, CLACK_STR(\"Ok\", 2))) { out->is_ok = true; if (!%s) return false; }",reads(g,arg(g,t,0),"out->ok"));
         line(g,"else if (clack_str_eq(key, CLACK_STR(\"Err\", 3))) { if (!%s) return false; }",reads(g,arg(g,t,1),"out->err"));
         line(g,"else return clack_jr_unknown(in, \"variant\", key, \"expected `Ok` or `Err`\");"); line(g,"return clack_jr_end_of_enum(in);");

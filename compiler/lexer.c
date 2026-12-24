@@ -425,6 +425,14 @@ bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect, TokenList 
             while (l->pos < sf->len && peek(l, 0) != '\n') next(l);
         } else if (c == '/' && peek(l, 1) == '*') block_comment(l);
         else if (c == 'r' && raw_string(l)) continue;
+        else if (c == 'r' && peek(l, 1) == '#' && ident_start(peek(l, 2))) {  /* r#type: a name, whatever the word means */
+            next(l); next(l);
+            size_t from = l->pos;
+            while (ident_char(peek(l, 0))) next(l);
+            l->tok.text = sf->data + from;
+            l->tok.len = l->pos - from;
+            emit(l, TOK_IDENT);
+        }
         else if (c == 'b' && peek(l, 1) == '\'') { next(l); quoted(l); }  /* b'a' is the number of that letter */
         else if (c == '\'' && label(l)) continue;
         else if (c == '"' || c == '\'') quoted(l);
