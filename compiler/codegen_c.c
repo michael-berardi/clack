@@ -2337,6 +2337,7 @@ static Value laid_out(CG *g,Value x,Text spec) {
     if (floating(t) && f.as=='d' && !(debug && eq(f.digits,"-1"))) return tmp(g,"String",fmt(g,"clack_str_f64_as(%s, %s, %d, %d, %s, %s, %s)",eq(t,"f32") && eq(f.digits,"-1")?fmt(g,"clack_f32_wide(%s)",x.code):x.code,f.digits,f.plus,f.zeros,fill,how,f.width));
     if (f.as!='d') { error(g,g->shown_at,fmt(g,"`{:%s}` is for whole numbers, and this is %s",spec,t)); return x; }
     Value text=as_string(g,x,debug?"?":NULL);
+    if (debug && (string(t) || eq(t,"char"))) return text;  /* `{:8?}` of a text is not as wide as that in Rust either */
     if (floating(t) && !f.how) how="'>'";
     return tmp(g,"String",fmt(g,"clack_str_laid_out(%s, %s, %s, %s, %s)",text.code,fill,how,f.width,f.digits));
 }
@@ -2349,28 +2350,33 @@ static Text written(Item *it) {
     static char cut[256]; return at==end || at<3 || strncmp(n+at-2,"__",2) || at-2>=sizeof cut?n:(snprintf(cut,sizeof cut,"%.*s",(int)(at-2),n),cut);
 }
 static void show_text(CG *g,Text s) { line(g,"clack_str_push_str(out, CLACK_STR(%s, %zu));",quote_n(g,s,strlen(s)),strlen(s)); }
-static void show_part(CG *g,Text t,Text code) {
-    Drop *mark=g->drops;
-    line(g,"clack_str_push_str(out, %s);",as_string(g,val(t,code),"?").code);
+/* `{:#?}`: each part on a line of its own, and what it holds further in. */
+static bool on_lines(CG *g,Text way) { Spec f; return way && strchr(way,'#') && read_spec(g,way,&f) && f.prefix; }
+static void show_part(CG *g,Text t,Text code,Text way) {
+    Drop *mark=g->drops; bool lines=on_lines(g,way);
+    line(g,"%s(out, %s);",lines?"clack_str_push_further_in":"clack_str_push_str",as_string(g,val(t,code),way).code);
+    if (lines) show_text(g,",\n");
     leave(g,mark);
 }
-static void show_fields(CG *g,StructField *f,int count,Text from) {
+static Text between(CG *g,int i,Text way) { return on_lines(g,way)?i?"    ":"\n    ":i?", ":""; }
+static void show_fields(CG *g,StructField *f,int count,Text from,Text way) {
     if (!count) return;
     bool plain=isdigit((unsigned char)*f->name); int n=0;  /* `struct P(i64)` */
-    show_text(g,plain?"(":" { ");
+    bool lines=on_lines(g,way); show_text(g,plain?"(":lines?" {":" { ");
     for (int i=0;i<count;i++) if (!f[i].is_ghost) {
-        if (n++) show_text(g,", ");
+        show_text(g,between(g,n++,way));
         if (!plain) show_text(g,fmt(g,"%s: ",f[i].name));
-        show_part(g,type(g,f[i].type),fmt(g,"%s.%s",from,ident(g,f[i].name)));
+        show_part(g,type(g,f[i].type),fmt(g,"%s.%s",from,ident(g,f[i].name)),way);
     }
-    show_text(g,plain?")":" }");
+    show_text(g,plain?")":lines?"}":" }");
 }
 /* Writes a struct, an enum, a tuple or a map as `{:?}` has it. One function for each type, as a type can hold itself in a list. */
-static Text shows_type(CG *g,Text t) {
-    for (Glue *p=g->shows;p;p=p->next) if (eq(p->type,t)) return p->name;
+static Text shows_type(CG *g,Text t,Text way) {
+    Text key=fmt(g,"%s:%s",t,way);
+    for (Glue *p=g->shows;p;p=p->next) if (eq(p->type,key)) return p->name;
     Text name=fmt(g,"cl_show_%s_%d",mangled(g,t),++g->serial);
     Glue *p=arena_alloc(&g->mem,sizeof *p);
-    *p=(Glue){t,name,0,g->shows}; g->shows=p;
+    *p=(Glue){key,name,0,g->shows}; g->shows=p;
     Text sig=fmt(g,"static void %s(ClackString *out, %s src)",name,ctype(g,t));
     sb_printf(&g->protos,"%s;\n",sig);
     StrBuf body={0},*prev=g->out; int indent=g->indent; Drop *drops=g->drops;
@@ -2379,37 +2385,38 @@ static Text shows_type(CG *g,Text t) {
     line(g,"(void)src;");
     Item *it=user_type(g,t);
     if (it && it->on_debug) {
-        line(g,"ClackString own = %s(&src, CLACK_STR(\"\", 0));",symbol(g,it->on_debug,it->name));
+        size_t n=strlen(way)-1; line(g,"ClackString own = %s(&src, CLACK_STR(%s, %zu));",symbol(g,it->on_debug,it->name),quote_n(g,way,n),n);
         line(g,"clack_str_push_str(out, own); clack_str_drop(&own);");
     } else if (generic(t,"Map")) {
-        Text et=elem(g,t);
+        Text et=elem(g,t); bool lines=on_lines(g,way);
         show_text(g,"{");
         line(g,"for (size_t i = 0, n = 0; i < src.used; ++i) {"); g->indent++;
         line(g,"if (!src.entries[i].key.data) continue;");
-        line(g,"if (n++) clack_str_push_str(out, CLACK_STR(\", \", 2));");
-        show_part(g,"String","src.entries[i].key"); show_text(g,": ");
-        show_part(g,et,fmt(g,"(*(%s *)src.entries[i].val)",storage(g,et)));
+        if (lines) line(g,"clack_str_push_str(out, n++ ? CLACK_STR(\"    \", 4) : CLACK_STR(\"\\n    \", 5));");
+        else line(g,"if (n++) clack_str_push_str(out, CLACK_STR(\", \", 2));");
+        line(g,"{ ClackString key = clack_str_quoted(src.entries[i].key); clack_str_push_str(out, key); clack_str_drop(&key); }"); show_text(g,": ");
+        show_part(g,et,fmt(g,"(*(%s *)src.entries[i].val)",storage(g,et)),way);
         g->indent--; line(g,"}");
         show_text(g,"}");
     } else if (generic(t,"Tuple")) {
         show_text(g,"(");
-        int i=0; for (;arg(g,t,i);i++) { if (i) show_text(g,", "); show_part(g,arg(g,t,i),fmt(g,"src.f%d",i)); }
-        show_text(g,i==1?",)":")");
+        int i=0; for (;arg(g,t,i);i++) { show_text(g,between(g,i,way)); show_part(g,arg(g,t,i),fmt(g,"src.f%d",i),way); }
+        show_text(g,i==1 && !on_lines(g,way)?",)":")");
     } else if (it->kind==ITEM_ENUM) {
         line(g,"switch (src.tag) {"); g->indent++;
         for (int i=0;i<it->variant_count;i++) {
             EnumVariant *v=&it->variants[i]; Text from=fmt(g,"src.u.%s",ident(g,v->name));
             line(g,"case %d:",i); g->indent++;
             Text own=strstr(v->name,"__std"); show_text(g,own?arena_strndup(&g->mem,v->name,(size_t)(own-v->name)):v->name);  /* a type of the library may be called as one of its cases */
-            for (int j=0;j<v->tuple_count;j++) { show_text(g,j?", ":"("); show_part(g,type(g,v->tuple_types[j]),fmt(g,"%s.f%d",from,j)); }
+            for (int j=0;j<v->tuple_count;j++) { if (!j) show_text(g,"("); show_text(g,between(g,j,way)); show_part(g,type(g,v->tuple_types[j]),fmt(g,"%s.f%d",from,j),way); }
             if (v->tuple_count) show_text(g,")");
-            show_fields(g,v->struct_fields,v->struct_field_count,from);
+            show_fields(g,v->struct_fields,v->struct_field_count,from,way);
             line(g,"break;"); g->indent--;
         }
         g->indent--; line(g,"}");
     } else {
         show_text(g,written(it));
-        show_fields(g,it->fields,it->field_count,"src");
+        show_fields(g,it->fields,it->field_count,"src",way);
     }
     g->indent--; line(g,"}\n");
     sb_push_str(&g->helpers,body.data); sb_free(&body);
@@ -2425,20 +2432,22 @@ static Value as_string(CG *g,Value x,Text spec) {
         size_t n=strspn(spec,"0123456789");
         if (spec[n]=='.') { n++; n+=strspn(spec+n,"0123456789"); }
         bool plain=integer(x.type) && !eq(x.type,"char") && !wide(x.type) && n && n<=5 && !spec[n];  /* printf does it */
-        bool parts=(generic(x.type,"Vec") || option(x.type) || result(x.type)) && strchr(spec,'?');  /* it goes for each part */
+        bool parts=(generic(x.type,"Vec") || generic(x.type,"Map") || generic(x.type,"Tuple") || user_type(g,x.type) || option(x.type) || result(x.type)) && strchr(spec,'?');  /* it goes for each part */
         if (!plain && !parts) return laid_out(g,x,spec);
     }
     Text t=x.type,s=x.code;
     bool debug=spec && strchr(spec,'?');  /* as it would be written in a program */
+    bool lines=debug && on_lines(g,spec); Text one_to=lines?"clack_str_push_further_in":"clack_str_push_str";
     if (string(t)) return debug?tmp(g,"String",fmt(g,"clack_str_quoted(%s)",s)):x;
     if (generic(t,"Vec")) {
         Text et=arg(g,t,0),i=fresh(g);
         Value out=tmp(g,"String","CLACK_STR(\"[\", 1)");
         line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",i,i,s,i); g->indent++;
         Drop *mark=g->drops;
-        line(g,"if (%s) clack_str_push_str(&%s, CLACK_STR(\", \", 2));",i,out.code);
+        if (lines) line(g,"clack_str_push_str(&%s, %s ? CLACK_STR(\"    \", 4) : CLACK_STR(\"\\n    \", 5));",out.code,i);
+        else line(g,"if (%s) clack_str_push_str(&%s, CLACK_STR(\", \", 2));",i,out.code);
         Value one=as_string(g,val(et,fmt(g,"((%s *)%s.data)[%s]",storage(g,et),s,i)),debug?spec:"?");
-        line(g,"clack_str_push_str(&%s, %s);",out.code,one.code); leave(g,mark);
+        line(g,"%s(&%s, %s);",one_to,out.code,one.code); if (lines) line(g,"clack_str_push_str(&%s, CLACK_STR(\",\\n\", 2));",out.code); leave(g,mark);
         g->indent--; line(g,"}");
         line(g,"clack_str_push_str(&%s, CLACK_STR(\"]\", 1));",out.code);
         return out;
@@ -2463,13 +2472,14 @@ static Value as_string(CG *g,Value x,Text spec) {
         line(g,"if (%s.%s) {",s,opt?"is_some":"is_ok"); g->indent++;
         Drop *mark=g->drops;
         Value a=as_string(g,val(arg(g,t,0),fmt(g,"%s.%s",s,opt?"val":"ok")),debug?spec:NULL);
-        line(g,"%s = clack_str_fmt(\"%s(%%s)\", %s.data);",out.code,opt?"Some":"Ok",a.code);
+        Text in=lines?"(\\n    ":"(",end=lines?",\\n)":")"; int more=lines?5:0;
+        line(g,"%s = CLACK_STR(\"%s%s\", %d); %s(&%s, %s); clack_str_push_str(&%s, CLACK_STR(\"%s\", %d));",out.code,opt?"Some":"Ok",in,(opt?5:3)+more,one_to,out.code,a.code,out.code,end,lines?3:1);
         leave(g,mark);
         g->indent--; line(g,"} else {"); g->indent++;
         if (opt) line(g,"%s = CLACK_STR(\"None\", 4);",out.code);
         else {
             Value b=as_string(g,val(arg(g,t,1),fmt(g,"%s.err",s)),debug?spec:NULL);
-            line(g,"%s = clack_str_fmt(\"Err(%%s)\", %s.data);",out.code,b.code);
+            line(g,"%s = CLACK_STR(\"Err%s\", %d); %s(&%s, %s); clack_str_push_str(&%s, CLACK_STR(\"%s\", %d));",out.code,in,4+more,one_to,out.code,b.code,out.code,end,lines?3:1);
         }
         leave(g,mark);
         g->indent--; line(g,"}");
@@ -2477,7 +2487,7 @@ static Value as_string(CG *g,Value x,Text spec) {
     }
     if (user_type(g,t) || (generic(t,"Tuple") && known(t)) || (generic(t,"Map") && known(elem(g,t)))) {
         Value out=tmp(g,"String",NULL);
-        line(g,"%s(&%s, %s);",shows_type(g,t),out.code,s);
+        line(g,"%s(&%s, %s);",shows_type(g,t,debug?spec:"?"),out.code,s);
         return out;
     }
     return fixed(g,t,strlen(t));

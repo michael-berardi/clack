@@ -609,7 +609,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     error(s,"CL3003",e->span,msg,NULL);
 }
 /* `text + &more` and `text += &more` only read what they add. */
-static bool text_name(char *t) { return eq(t,"String") || eq(t,"str"); }
+static bool text_name(char *t) { return eq(t,"String") || eq(t,"str") || eq(t,"&str"); }
 static bool adds_text(Expr *e,char *a,char *b) {
     if ((e->op!=TOK_PLUS && e->op!=TOK_PLUSEQ) || !eq(a,"String") || *b!='&') return false;
     while (*b=='&') b=deref(b);
