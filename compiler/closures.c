@@ -906,6 +906,26 @@ static void put_loop(X *x,Expr *loop) {
 }
 static Expr *for_over(X *x,const char *var,Expr *over) { Expr *f=mk(x,EXPR_FOR); f->for_var=(char *)var; f->for_iter=over; f->span=over->span; f->by_ref=true; return f; }
 /* All loops of a chain that starts with `from` and goes through the stages `s`. */
+/* `f().trim().split(' ')`: the parts lie in the text that f gave, which stays until the whole expression is done, as in Rust. */
+static void keep_text(X *x,Expr *from) {
+    static const char *const cuts[]={"split","rsplit","splitn","rsplitn","split_terminator","split_inclusive","split_whitespace","split_ascii_whitespace","lines","matches","match_indices",NULL},
+        *const parts[]={"trim","trim_start","trim_end","trim_matches","trim_start_matches","trim_end_matches","as_str",NULL};
+    if (!from || (from->kind!=EXPR_METHOD_CALL && from->kind!=EXPR_CALL) || !receiver(from)) return;
+    bool call=from->kind==EXPR_CALL; const char *does=call?receiver(from)->str_val:from->method_name; if (!does || (call && !from->arg_count)) return;
+    bool cut=!call && one_of(does,cuts) && from_library(x,from);
+    for (int i=0;cuts[i] && !cut && from->each;i++) { size_t k=strlen(cuts[i]); cut=!strncmp(does,cuts[i],k) && !strncmp(does+k,"__",2); }  /* the one that generic.c made of it */
+    if (!cut) return;
+    Expr *at=call?from->args[0]:receiver(from);
+    for (;;) {
+        if (at->kind==EXPR_METHOD_CALL && receiver(at) && (one_of(at->method_name,parts) || (at->of_range && eq(at->method_name,"slice")))) at=receiver(at);
+        else if (at->kind==EXPR_UNARY && at->op==TOK_AMP && !at->is_mut_ref) at=at->rhs?at->rhs:at->lhs;
+        else break;
+    }
+    if ((at->kind!=EXPR_CALL && at->kind!=EXPR_METHOD_CALL && at->kind!=EXPR_MACRO_CALL && at->kind!=EXPR_BINARY)) return;
+    char *n=fresh(x,"text"); Expr *was=arena_alloc(x->a,sizeof(*was)); *was=*at;
+    let(x,n,false,NULL,was); x->cur->stmts[x->cur->stmt_count-1]->whole=true;
+    Expr *name=id(x,n); name->known=was->known; *at=*name;
+}
 static void loops(X *x,Chain *c,Stage *s,End *end) {
     Stage *cut=NULL;
     for (Stage *t=s;t;t=t->next) if (t->kind==CHAIN) cut=t;
@@ -925,6 +945,7 @@ static void loops(X *x,Chain *c,Stage *s,End *end) {
     if (of && !is_place(of)) {  /* `f().iter()`: what f gave stays until the whole expression is done */
         char *n=fresh(x,"list"); let(x,n,false,NULL,seen_there(x,of)); x->cur->stmts[x->cur->stmt_count-1]->whole=true; from=method(x,id(x,n),"iter",NULL,NULL);
     }
+    keep_text(x,from);
     char *v=fresh(x,"item"); Expr *b=block(x);
     if (c->popped) {
         Expr *l=mk(x,EXPR_LOOP),*in=block(x),*out=block(x),*cur=x->cur; x->cur=out; run(x,mk(x,EXPR_BREAK)); x->cur=b; x->loops++;
