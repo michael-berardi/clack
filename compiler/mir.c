@@ -1499,6 +1499,10 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
     scrut=lend(l,scrut);
     int v=lower(l,scrut);
     if (e->as_result && v>=0) { TypeExpr *t=behind_refs(full_type(l,v)); if (t && eq(t->name,"Result")) e->arms=e->as_result; }
+    if (!open_block(l) && !l->f->ast_item->generic_count) {  /* what is matched is never there, as with `|_| panic!()` written out here */
+        int none=temp(l,e); if (!l->f->locals[none].full && untold(l->f->locals[none].type_name)) l->f->locals[none].type_name="!";
+        return none;
+    }
     int dst=temp(l,e), end=block(l);
     if (want && want->kind==TY_REF && complete(want)) typed(l,dst,want);
     bool names=false;
