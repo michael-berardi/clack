@@ -387,6 +387,7 @@ typedef struct Param {
     Pattern *pat;         /* closures: what it is */
     bool once;            /* closures: written `&&T`, and `&T` here */
     unsigned char lent;   /* of an arm of join! or select!: the place of the caller, 1 to look at, 2 to change; 3 and 4 the same of one that is no reference there */
+    bool taken;           /* of an arm: it was given to it */
     Span span;
 } Param;
 

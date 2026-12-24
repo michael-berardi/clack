@@ -733,7 +733,11 @@ static void *task_main(void *arg) {
         t->run(t->env, NULL);
     } else {
         s->running = true;
-        if (!_setjmp(s->out)) t->run(t->env, t->result);
+        if (!_setjmp(s->out)) {
+            t->run(t->env, t->result);
+            /* It has dropped what was its own by now. What is still here was put where others hold it, and is theirs. */
+            while (s->ends) clack_sync_own(s->ends, false);
+        }
         s->running = false;
     }
     if (s->building) { Group *arms = s->building; s->building = NULL; end_group(arms, -2); }

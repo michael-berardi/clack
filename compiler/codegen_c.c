@@ -3713,10 +3713,10 @@ static bool may_keep(CG *g,Expr *e) { return may_keep_in(g,e,e); }
 /* The `drop` of a temporary runs when its statement is over. `own`: what comes after it in the list of names is what the statement itself
  * names; from there to `vars` are those of closures that were written out in it, which nobody can use later. */
 static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *e) {
-    if (!g->own_glue || g->dead) return;
+    if (g->dead) return;
     bool asked=false;
     for (Drop *d=g->drops;d && d!=before;d=d->next) {
-        if (!d->tmp || !one_only(g,d->value.type)) continue;
+        if (!d->tmp || !(one_only(g,d->value.type) || holds_ends(g,d->value.type))) continue;  /* others see when the end of a channel goes */
         bool named=false;
         for (Binding *b=g->vars;b && b!=own;b=b->next) {
             named|=strstr(b->val.code,d->value.code) || has_refs(g,b->val.type,0);
@@ -4665,7 +4665,8 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
             }
             task->params[i].lent=0;  /* a text of the program itself, or nothing at all */
         }
-        if (!closure->task_moves && clack_is_sync_type(deref(g,x).type)) {  /* the arms are over before the caller goes on: they take from its own end */
+        bool taken=closure->task_moves || task->params[i].taken;
+        if (!taken && clack_is_sync_type(deref(g,x).type)) {  /* the arms are over before the caller goes on: they take from its own end */
             x=deref(g,x); x=val(fmt(g,"&%s",x.type),fmt(g,"&(%s)",x.code)); given[i]=x;
             TypeExpr *type=arena_alloc(&g->mem,sizeof(*type)),*to=arena_alloc(&g->mem,sizeof(*to)); memset(type,0,sizeof(*type)); memset(to,0,sizeof(*to));
             to->kind=TY_NAMED; to->name=(char *)(x.type+1); type->kind=TY_REF; type->inner=to;
@@ -4677,7 +4678,7 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
             error(g,closure->args[i]->span,fmt(g,"a task cannot use this: %s holds a reference, and what it refers to may be gone or change while the task runs",x.type));
             return unit();
         }
-        if (!closure->task_moves && has_inside(g,x.type,READERS)) {
+        if (!taken && has_inside(g,x.type,READERS)) {
             error(g,closure->args[i]->span,"join! and select! work with copies: take the receiver out of this value first, and use it by its own name");
             return unit();
         }

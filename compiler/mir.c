@@ -3225,7 +3225,7 @@ static int lower_task(Lower *l,Expr *e) {
         int x=lookup(l,c->str_val),how=arm_use(l,e,c->str_val,x);
         TypeExpr *whole=full_type(l,x),*t=behind_refs(whole);
         if (first) it->params[i]=(Param){.name=c->str_val,.span=c->span,.is_mut=l->f->locals[x].is_mut,.type=t?t:new_type(l,TY_INFER,NULL,NULL)};
-        if (first) it->params[i].lent=how==0 || how==1?how+(whole && whole->kind==TY_REF?1:3):0;
+        if (first) it->params[i].lent=how==0 || how==1?how+(whole && whole->kind==TY_REF?1:3):0,it->params[i].taken=how==2;
         if (how<0 && !l->d->error_count && ((whole && whole->kind==TY_REF && whole->is_mut) || !strncmp((l->f->locals[x].type_name?l->f->locals[x].type_name:""),"&mut ",5)))
             if (changes_through(l,it->body,c->str_val,true))
             diag_add(l->d,DIAG_ERROR,"CL4004",c->span,"a task cannot change what is around it through a `&mut`","It works with a copy. Let it return the new value.");
