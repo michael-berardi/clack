@@ -3710,6 +3710,7 @@ static Value try_expr(CG *g,Expr *e) {
         const Builtin *b=builtin(path(g,sub->callee?sub->callee:sub));
         if (b && (result(b->ret) || option(b->ret))) context=b->ret;
     }
+    if (sub && sub->kind==EXPR_METHOD_CALL && sub->arg_count==1 && (eq(sub->method_name,"find") || eq(sub->method_name,"rfind")) && !own_method(g,sub->method_name,true)) context="Option<usize>";  /* not the position, or -1 */
     Value x=expr(g,sub,context);
     if (!result(x.type) && !option(x.type)) return x;
     bool opt=option(x.type);

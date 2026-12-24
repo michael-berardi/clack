@@ -205,7 +205,7 @@ fn main() {
 }
 ```
 
-The compiler writes each one out as a plain loop or `match` where it is used, so a closure is never called through a pointer or allocated. The borrow checker sees that code and applies its rules to it.
+A closure that is only called is written out as a plain loop or `match` where it is used. It is never called through a pointer or allocated, and the borrow checker sees that code and applies its rules to it. One that is [kept](#closures-that-are-kept) is a value.
 
 - **Closures:** `|x| ..`, `|a, b| { .. }`, `|&x|`, `|(a, b)|`, `|_|`, types for parameters and result, `move`, `return` and `?` inside, and a name for one (`let f = |x| x + 1;`). The name of a function or method works too: `.map(double)`, `.map(str::trim)`.
 - **Your own functions** take one as `impl Fn(i64) -> i64`, `&dyn Fn(..)` or `F: FnOnce(..)`.
@@ -214,6 +214,37 @@ The compiler writes each one out as a plain loop or `match` where it is used, so
 - **Step by step:** `let mut it = v.iter();` with `next`, `peek`, `next_if`, `next_back` and `by_ref`.
 - **`collect`** makes a `Vec`, a `String`, a `Map`, or a `Result` or `Option` of one.
 - **Lists, maps and text:** `sort_by`, `sort_by_key`, `retain`, `dedup_by_key`, `binary_search_by`, `partition_point`; `entry(..).or_insert_with(..)` and `and_modify`; `split`, `find`, `trim_matches`, `starts_with` and the like with a closure or `[',', ';']`.
+
+### Closures that are kept
+
+A closure can be stored, returned, given to a thread, or given to a function that calls itself:
+
+```clack
+struct Button { label: String, click: Box<dyn Fn(&str) -> usize> }
+
+fn adder(n: i64) -> impl Fn(i64) -> i64 { move |x| x + n }
+
+fn walk(n: i64, each: &dyn Fn(i64)) { if n > 0 { each(n); walk(n - 1, each); } }
+
+fn main() {
+    let extra = 10;
+    let b = Button { label: "ok".to_string(), click: Box::new(move |s| s.len() + extra) };
+    println!("{} {}", b.label, (b.click)("abc"));
+    walk(3, &|n| println!("{}", adder(1)(n)));
+    let words = vec!["a".to_string(), "b".to_string()];
+    let all = std::thread::spawn(move || words.join(",")).join().unwrap();
+    println!("{}", all);
+}
+```
+
+There is one rule: **a closure that is only called is written out, and one that is kept is a value.** The compiler decides it for each parameter by what the function does with it, so there is nothing to write.
+
+- **A value** is a struct with what the closure uses from around it. It is released once, and what it borrows is checked as in any struct. `move` makes that its own.
+- **`Box<dyn Fn(..)>`, `&dyn Fn(..)` and `fn(..) -> ..`** are one of the closures and functions that the program gives as one. A call picks the right one with a `match`, not through a pointer.
+- **`Fn`, `FnMut`, `FnOnce`** mean what they mean in Rust. A closure that changes what it holds is refused where an `Fn` is asked for, and one that gives it away can be called once.
+- **`std::thread::spawn(move || ..)`** gives a `JoinHandle<T>` with `join` and `is_finished`. What the closure holds must be its own: anything borrowed is refused, except text that is written in the program. A panic in a thread ends the program, so `join` never gives an `Err`.
+
+An iterator of your own (`impl Iterator for T`) has `map`, `filter`, `filter_map`, `flat_map`, `take_while`, `skip_while`, `map_while`, `step_by`, `inspect`, `enumerate`, `zip`, `chain`, `take`, `skip`, `peekable` and `by_ref`, and ends in `collect`, `sum`, `fold`, `reduce`, `find`, `find_map`, `position`, `any`, `all`, `count`, `last`, `nth`, `min`, `max` (also `_by` and `_by_key`), `partition` or a `for` loop. These run step by step.
 
 ## Patterns and loops
 
@@ -286,8 +317,7 @@ serde_json::to_string_pretty(&account)?;
 
 **Not there yet:**
 
-- Your own functions and types cannot have type parameters. `Vec`, `Map`, `Option` and `Result` do.
-- A [closure](#closures) can be called, given to the library, or given to a function of yours. It cannot be kept in a struct or a list, returned, or run by a thread, and there are no trait objects (`dyn`). A function that takes a closure cannot call itself.
+- `impl Trait` in a result stands for the whole result, not for a part of one: `(i64, impl Fn())` is refused. Scoped threads (`thread::scope`) are missing.
 - An iterator chain that you give a name (`let it = v.iter().map(..);`) is worked out at that point, not when it is used. So it must have an end, and what its closures print or change happens there.
 - A part of a text (`&s[1..]`) is a new text. A function cannot return a `&str` to a part it cut out itself; return a `String`.
 - A match on whole numbers or characters needs `_`, also when its ranges cover every value.

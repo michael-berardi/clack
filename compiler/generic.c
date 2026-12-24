@@ -30,6 +30,7 @@ struct Site {
 typedef enum { WAIT_BOUND, WAIT_ASSOC, WAIT_METHOD, WAIT_FIELD, WAIT_TRY, WAIT_INDEX } WaitFor;
 typedef struct Wait {
     WaitFor what; T *of, *trait, *result; const char *name; Expr *e; Span at; const char *who;
+    Env *env; T *ret; struct Kept *frame;    /* of a method with a closure, which is looked at once it is known what takes it */
     struct Wait *next;
 } Wait;
 typedef struct Work { Item *fn; T *self; struct Work *next; const Item *like; const Sub *by; } Work;
@@ -1136,6 +1137,16 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         return NULL;
     }
     if (is(base, "String") || is(base, "str")) {
+        static const struct { const char *names; int of; } gives[] = {{" split_whitespace splitn rsplitn rsplit split_terminator split_inclusive split_ascii_whitespace split lines ", 1}, {" split_once rsplit_once split_at ", 2},
+            {" trim trim_start trim_end trim_matches trim_start_matches trim_end_matches repeat replacen to_ascii_lowercase to_ascii_uppercase to_owned as_str ", 3}, {" strip_prefix strip_suffix ", 4}, {" char_indices ", 5}, {" eq_ignore_ascii_case is_char_boundary is_ascii ", 6}};
+        if (count < 1 || !takes_closure(g, a[0])) {
+            const char *in = fmt(g, " %s ", n); T *s = simple(g, "String");
+            for (size_t i = 0; i < sizeof(gives) / sizeof(*gives); ++i) if (strstr(gives[i].names, in)) {
+                for (int k = 0; k < count; ++k) infer(g, a[k], NULL);
+                switch (gives[i].of) { case 1: return vec(g, s); case 2: return eq(n, "split_at") ? pair(g, s, s) : maybe(g, pair(g, s, s)); case 3: return s; case 4: return maybe(g, s); case 5: return vec(g, pair(g, simple(g, "usize"), simple(g, "char"))); default: return truth; }
+            }
+            return NULL;
+        }
         T *letter = simple(g, "char");
         if (count != 1 || !takes_closure(g, a[0])) return NULL;
         with(g, a[0], letter, NULL, truth);
@@ -1722,6 +1733,7 @@ static T *closure(G *g, Expr *e, T *want) {
     if (k) { g->frame = k->frame; return k->pointer ? f : k->type; }
     return f;
 }
+static bool holds_closure(const Expr *e) { while (e && e->kind == EXPR_UNARY && e->op == TOK_AMP) e = e->rhs ? e->rhs : e->lhs; return e && e->kind == EXPR_CLOSURE; }
 static T *infer_any(G *g, Expr *e, T *want) {
     T *a, *b;
     switch (e->kind) {
@@ -1767,8 +1779,8 @@ static T *infer_any(G *g, Expr *e, T *want) {
         T *t = method_on(g, e, a, want, &done);
         if (done) return t;
         t = open(g, NULL);
-        for (int i = 0; i < e->arg_count; ++i) infer(g, e->args[i], NULL);
-        later(g, (Wait){.what = WAIT_METHOD, .of = a, .trait = want, .result = t, .e = e, .at = e->span});
+        for (int i = 0; i < e->arg_count; ++i) if (!holds_closure(e->args[i])) infer(g, e->args[i], NULL);
+        later(g, (Wait){.what = WAIT_METHOD, .of = a, .trait = want, .result = t, .e = e, .at = e->span, .env = g->env, .ret = g->ret, .frame = g->frame});
         return t;
     }
     case EXPR_MACRO_CALL: return macro(g, e, want);
@@ -1919,7 +1931,9 @@ static bool wait_over(G *g, Wait *w) {
     if (w->what == WAIT_ASSOC) { T *t = assoc(g, of, w->name, w->trait, w->at); if (t) try_unify(g, w->result, t); return t != NULL; }
     if (is_open(plain(of)) && !(plain(of) && plain(of)->name)) return false;
     if (w->what == WAIT_METHOD) {
+        Env *env = g->env; T *ret = g->ret; Kept *frame = g->frame; g->env = w->env; g->ret = w->ret; g->frame = w->frame;
         bool done; T *t = method_on(g, w->e, of, eq(name_of(w->e), "into") && !w->trait ? w->result : w->trait, &done);
+        g->env = env; g->ret = ret; g->frame = frame;
         if (done) meet(g, t, w->result);
         return done;
     }
@@ -2632,6 +2646,13 @@ static void function(G *g, Item *fn, T *self) {
     T *t = infer(g, fn->body, fn->ret_type ? g->ret : NULL);
     if (fn->ret_type && !ends(fn->body)) coerce(g, fn->body, t, g->ret);
     solve(g);
+    for (bool some = true; some;) {  /* a closure that goes to a method nobody knows: the type checker finds out */
+        some = false;
+        for (Wait *w = g->waits; w && !some; w = w->next) if (w->what == WAIT_METHOD) for (int i = 0; i < w->e->arg_count; ++i) if (holds_closure(w->e->args[i]) && !w->e->args[i]->known) {
+            g->env = w->env; g->ret = w->ret; g->frame = w->frame; written_out(g, w->e->args[i], NULL); some = true;
+        }
+        if (some) solve(g);
+    }
     for (Wait *w = g->waits; w && g->d->error_count == errors; w = w->next) {
         if (w->what == WAIT_BOUND) error(g, w->at, "CL3003", fmt(g, "it is not known here which type %s%s%s takes", w->who ? "`" : "", w->who ? w->who : "this", w->who ? "`" : ""), fmt(g, "It has to implement `%s`. Write the type out: `let x: T = ..`, or `f::<T>(..)`.", shown(g, w->trait)));
         else if (w->what == WAIT_METHOD && eq(name_of(w->e), "into")) error(g, w->at, "CL3003", "it is not known here what `into` is to make", "Give the result a type: `let x: T = a.into();`.");
