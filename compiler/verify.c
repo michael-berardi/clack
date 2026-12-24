@@ -513,6 +513,7 @@ static Env *copy_env(Context *c,Env *env) {
 static bool widen(Context *c,Env *entry,Env *in) {
     bool changed=false;
     for (int i=0;i<c->f->local_count;i++) {
+        if (!memcmp(&entry->v[i],&in->v[i],sizeof(Value))) continue;
         Value old=entry->v[i],v=in->v[i];
         if (v.dropped && !old.dropped) { changed=true; entry->v[i].dropped=true; }
         if (!old.known && !v.known) continue;

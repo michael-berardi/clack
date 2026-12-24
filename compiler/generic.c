@@ -4,6 +4,9 @@
  *
  * A generic function is also checked once with a stand-in for each parameter, a type of which only the bounds are known. That is where a
  * missing bound or a second use of a value that may not be copied is found, whatever the function is used with. */
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L  /* strdup */
+#endif
 #include "clack.h"
 #include <ctype.h>
 #include <stdarg.h>
@@ -18,6 +21,7 @@ typedef struct Impl {
     bool assumed;           /* a bound of a stand-in: `ref` has the associated types */
     bool library;           /* only says what the library has */
     bool rest;              /* `impl<T> Future for T`: of what has no other */
+    const char *head;       /* the name of the type it is for, once known to be the same for every use */
 } Impl;
 typedef struct Env { const char *name; T *type; struct Env *up; bool plain, twice; } Env;  /* `plain`: a number that is matched behind a `&`; later stages have it as the number itself; `twice`: a `&T` that is matched behind a `&`, so a `&&T` in Rust */
 typedef enum { DO_NOTHING, DO_CALL, DO_METHOD, DO_VALUE, DO_CONST, DO_TYPE, DO_INDIRECT, DO_LEND, DO_KEEP, DO_CALLED, DO_NAME, DO_TASK, DO_CHANNEL } Do;
@@ -65,7 +69,7 @@ typedef struct {
     struct Named { Pattern *p; T *of; } *patterns; int pattern_count;
     const Item *like; const Sub *by;  /* what the function at hand is a copy of, and for which types */
     struct Untold { Stmt *let; T *type; } *untold; int untold_count;  /* a `let` without a type */
-    Dyn *dyns; DynFn *dyn_fns;
+    Dyn *dyns; DynFn *dyn_fns; bool dyn_new;  /* there is one that needed() has not seen */
     Table names;                              /* those that are taken: `Owner::name`, `::name` */
     int library_file;
     Item **fns, **structs, **enums, **consts, **own; int fn_count, struct_count, enum_count, const_count, own_count;
@@ -155,6 +159,7 @@ static bool is_float(const char *n) { return eq(n, "f64") || eq(n, "f32"); }
 /* How many bits a number type has; `usize` and `isize` have 16 for sure where something goes into them, and no fixed number beyond that. */
 static int room(const char *n) { return eq(n + 1, "size") ? 17 : (int)strtol(n + 1, NULL, 10); }
 static bool text(T *t) { return is(t, "String") || is(t, "str"); }
+static bool textlike(const char *n) { return eq(n, "String") || eq(n, "str"); }
 static bool number(T *t) { return t && ((t->kind == TY_NAMED && (integer(t->name) || is_float(t->name))) || (t->kind == TY_INFER && t->name && *t->name == '{')); }
 static Item *type_item(G *g, T *t) { return t && t->kind == TY_NAMED ? get(g, &g->types, t->name) : NULL; }
 /* Path and OsStr are texts with methods of their own; the later stages know them as String and &str. */
@@ -480,7 +485,7 @@ static bool signature(G *g, T *f, T **args, T **ret) {  /* of something that can
 static bool to_the_letter(T *a, T *b) {
     a = resolve(a); b = resolve(b);
     if (!a || !b || a->kind == TY_PARAM || a->kind == TY_INFER || b->kind == TY_INFER || a->kind == TY_ASSOC || b->kind == TY_ASSOC || b->kind == TY_PARAM) return true;
-    if (a->kind != b->kind || (a->kind == TY_NAMED && !eq(last(a->name), last(b->name)))) return false;
+    if (a->kind != b->kind || (a->kind == TY_NAMED && !eq(a->name, b->name) && !eq(last(a->name), last(b->name)))) return false;
     for (int i = 0; a->kind != TY_ARRAY && i < a->arg_count && i < b->arg_count; ++i) if (!to_the_letter(a->args[i], b->args[i])) return false;
     return to_the_letter(a->inner, b->inner);
 }
@@ -501,8 +506,13 @@ static Sub *match(G *g, Impl *im, T *of, T *trait) {
         }
         return NEW(Sub);
     }
+    T *on = resolve(of);
+    if (im->head && on && (on->kind == TY_NAMED ? !eq(on->name, im->head) && !(text(on) && textlike(im->head)) :
+        on->kind == TY_REF || on->kind == TY_TUPLE || on->kind == TY_DYN || on->kind == TY_PARAM || on->kind == TY_FN || on->kind == TY_FNITEM)) return NULL;  /* most are for another type: unify would say so */
     Sub *s = fresh(g, im->it, NULL, NULL);
     T *t = inst(g, im->of, s);
+    T *for_ = resolve(im->of), *is_for = resolve(t);
+    if (!im->head && for_ && for_->kind == TY_NAMED && is_for && is_for->kind == TY_NAMED && !is(for_, "Self") && eq(for_->name, is_for->name)) im->head = is_for->name;
     if (resolve(t)->kind == TY_REF && of->kind == TY_REF && (resolve(t)->is_mut ? !of->is_mut : of->is_mut && !in_library(g, im->it))) return NULL;  /* what a `&mut R` does, a `&` cannot */
     if (resolve(t)->kind == TY_REF && of->kind == TY_REF && !resolve(t)->is_mut && of->is_mut && resolve(t)->inner && resolve(resolve(t)->inner)->kind == TY_SLICE && im->trait && eq(im->trait->name, "Default")) return NULL;  /* an empty `&[T]` is no `&mut [T]` */
     if (im->trait && eq(im->trait->name, "Write__std")) {  /* a part of a list is written over, a list grows */
@@ -784,6 +794,9 @@ static bool would_find(G *g, T *on, const char *n, T *trait, Found *f) {
 
 /* ---- what an expression is ---- */
 static T *infer(G *g, Expr *e, T *want);
+static void part_by_steps(G *g, Expr *e);
+/* The name of a thread_local!, which has a value only through what is asked of it. */
+static bool names_thread_local(G *g, Expr *f);
 static T *infer_any(G *g, Expr *e, T *want);
 static T *use_found(G *g, Expr *e, Found *f, int skip, T *want, Do what);
 static T *block(G *g, Expr *e, T *want);
@@ -867,7 +880,7 @@ static void given_to(G *g, T *to, T *of, bool now) {
     if (!now && (unsaid(to) || unsaid(of))) return;
     Dyn *d = dyn_of(g, to); of = settled(g, of);
     for (int i = 0; i < d->count; ++i) if (same(g, d->of[i], of)) return;
-    ADD(d->of, d->count, of);
+    ADD(d->of, d->count, of); g->dyn_new = true;
 }
 /* The same type, as far as is known; a reference goes where the value itself is wanted and the other way round, as the later stages have it.
  * What does not fit is theirs to report: they know every rule and say so at the same place. */
@@ -1873,6 +1886,7 @@ static bool walks(G *g, Expr *e) { return walks_before(g, e, g->untold_count); }
 static T *give_field(G *g, Expr *e, T *of, T *to, Item *it, Sub *s) {
     if (!of || of->kind != TY_PARAM || !is_open(resolve(to)) || resolve(to)->name) return give(g, e, to);
     bool asked = asks_each(g, it, s, to);
+    if (!asked && e->kind == EXPR_METHOD_CALL && callee(e) && !e->known && !callee(e)->known && !e->arg_count && eq(name_of(e), "chars")) infer(g, callee(e), NULL);
     if (!asked && !walks(g, e)) return give(g, e, to);
     T *t = infer(g, e, NULL), *in = plain(t), *on = e->kind == EXPR_METHOD_CALL && callee(e) ? plain(callee(e)->known) : NULL;
     if (asked || (in && element(in) && (in->kind != TY_ARRAY || eq(name_of(e), "into_iter")) && !(on && type_item(g, on) && !in_library(g, type_item(g, on))))) t = one_by_one(g, e, t);
@@ -2404,6 +2418,7 @@ static Expr *text_expr(G *g, const char *s, Span at) { Expr *e = node(g, EXPR_ST
 static T *macro(G *g, Expr *e, T *want) {
     const char *n = name_of(e);
     if (eq(n, "vec")) {
+        if (!element(plain(want))) for (int i = 0; i < e->arg_count; ++i) part_by_steps(g, e->args[i]);
         T *w = plain(want), *el = element(w), *has = el ? el : open(g, NULL);
         for (int i = 0; i < e->arg_count; ++i) {
             Expr *a = e->args[i];
@@ -2577,11 +2592,16 @@ static T *future_gives(G *g, T *t, Span at) {
 }
 /* `x`, a future, as what it gives. */
 static T *wait_for(G *g, Expr *e) { struct Site *s = e->site; Expr *of = moved(g, e); of->site = s; *e = *method_expr(g, of, "wait__", NULL, of->span); return infer(g, e, NULL); }
+static bool names_thread_local(G *g, Expr *f) {
+    if (!f || (f->kind != EXPR_IDENT && f->kind != EXPR_PATH) || (f->path_len < 2 && local(g, name_of(f)))) return false;
+    const Item *c = g->h->constant(g->h->sema, g->fn, f);
+    return c && c->per_thread;
+}
 static Item *async_called(G *g, Expr *e) {
     Expr *f = callee(e);
     if (e->kind == EXPR_CALL) { if (!f || (f->kind != EXPR_IDENT && f->kind != EXPR_PATH) || (f->path_len < 2 && !f->names_item && local(g, name_of(f)))) return NULL; Item *fn = g->h->fn(g->h->sema, g->fn, f); T *tr, *on; Found found; if (!fn && (on = path_type(g, f, &tr)) && would_find(g, on, last(name_of(f)), tr, &found)) fn = found.fn; return fn && fn->is_async ? fn : NULL; }
     if (e->kind != EXPR_METHOD_CALL || !f || (f->kind != EXPR_IDENT && f->kind != EXPR_FIELD && f->kind != EXPR_CALL && f->kind != EXPR_METHOD_CALL && f->kind != EXPR_UNARY)) return NULL;
-    Item *of_thread = f->kind == EXPR_IDENT || f->kind == EXPR_PATH ? g->h->constant(g->h->sema, g->fn, f) : NULL; if (of_thread && of_thread->per_thread && !(f->path_len < 2 && local(g, name_of(f)))) return NULL;
+    if (names_thread_local(g, f)) return NULL;
     T *on = plain(infer(g, f, NULL)); Found found;
     for (int i = 0; on && i < 4; ++i, on = plain(box_of(on) ? box_of(on) : pointer_to(g, on))) if (!is_open(on) && would_find(g, on, name_of(e), NULL, &found)) return found.fn->is_async ? found.fn : NULL;
     return NULL;
@@ -2719,6 +2739,7 @@ static T *call(G *g, Expr *e, T *want) {
     Item *built = !on && f->path_len > 1 && !f->names_item ? get(g, &g->types, n) : NULL;  /* `shapes::Pair(1, 2)` of a type with parameters */
     if (!on && (f->path_len < 2 || f->names_item || (built && built->kind == ITEM_STRUCT && built->generic_count && !built->is_unit && !g->h->fn(g->h->sema, g->fn, f)))) {  /* a name alone */
         if (eq(n, "Some") && e->arg_count == 1) {
+            if (is_open(plain(want)) || !plain(want)) part_by_steps(g, e->args[0]);
             T *w = plain(want), *in = e->targ_count ? inst(g, e->targs[0], NULL) : is(w, "Option") && w->arg_count ? w->args[0] : open(g, NULL);
             give(g, e->args[0], in); return named(g, "Option", 1, in, NULL);
         }
@@ -2937,6 +2958,7 @@ static void let_later(G *g, Expr *in, int at) {
 /* Whether one of the names since `before` has a value of its own that cannot be copied. */
 static bool binds_own(G *g, Env *before) { for (Env *v = g->env; v && v != before; v = v->up) { T *t = resolve(v->type); if (t && t->kind != TY_REF && !is_open(t) && !copies(g, t)) return true; } return false; }
 #include "rest_of_text.h"
+#include "iterators_kept.h"
 static T *block(G *g, Expr *e, T *want) {
     Env *save = g->env; T *t = NULL; bool never = false;
     for (int i = 0; i < e->stmt_count; ++i) {
@@ -2946,6 +2968,7 @@ static T *block(G *g, Expr *e, T *want) {
             T *to = s->let_type ? here(g, &s->let_type) : NULL;
             g->held = s->let_init && s->let_init->kind == EXPR_CLOSURE && !to;
             if (!to) let_later(g, e, i);
+            if (!to) let_by_steps(g, e, i);
             T *v = s->let_init ? infer(g, s->let_init, to) : to;
             if (to && s->let_init) coerce(g, s->let_init, v, to);
             if (s->let_init && s->let_init->starred && s->let_pat && s->let_pat->kind == PAT_IDENT && !s->let_pat->by_ref) out_of_box(g, s->let_init);
@@ -3285,7 +3308,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
     }
     case EXPR_TUPLE: {
         T *t = type(g, TY_TUPLE, NULL, NULL), *w = plain(want); bool told = w && w->kind == TY_TUPLE && w->arg_count == e->arg_count;
-        for (int i = 0; i < e->arg_count; ++i) { T *one = give(g, e->args[i], told ? w->args[i] : NULL); ADD(t->args, t->arg_count, told ? w->args[i] : one); }
+        for (int i = 0; i < e->arg_count; ++i) { if (!told) part_by_steps(g, e->args[i]); T *one = give(g, e->args[i], told ? w->args[i] : NULL); ADD(t->args, t->arg_count, told ? w->args[i] : one); }
         return t;
     }
     case EXPR_IF:
@@ -3379,6 +3402,7 @@ static T *infer(G *g, Expr *e, T *want) {
     if (!e) return unit(g);
     if (e->known) return e->known;
     apart(g, e); later_(g, e, want);
+    if (want && (e->kind == EXPR_METHOD_CALL || e->kind == EXPR_IDENT) && kept_iterator(g, want) && g->fn && !in_library(g, g->fn)) { by_steps(g, e); if (e->known) return e->known; }
     T *t = infer_any(g, e, want);
     return e->known = t ? t : open(g, NULL);
 }
@@ -3773,7 +3797,7 @@ static Item *dyn_fn(G *g, T *of, int way, Item *like, T *trait) {
     n->ret_type = inst(g, like->ret_type, s); n->body = NULL; n->gives_inner = only_params(like->ret_type); n->given_whole = written_whole(like);
     Item *im = owner_impl(g, it->name); ADD(im->methods, im->method_count, n);
     ADD(g->fns, g->fn_count, n);
-    DynFn *f = NEW(DynFn), **at = &g->dyn_fns; *f = (DynFn){.of = d, .way = way, .fn = n, .like = like, .trait = trait}; while (*at) at = &(*at)->next; *at = f;
+    DynFn *f = NEW(DynFn), **at = &g->dyn_fns; *f = (DynFn){.of = d, .way = way, .fn = n, .like = like, .trait = trait}; while (*at) at = &(*at)->next; *at = f; g->dyn_new = true;
     return n;
 }
 /* The function a use of a trait's method means, now that all types are known. `by_nature`: the language does this by itself. */
@@ -4495,6 +4519,8 @@ static T *given_as(G *g, Dyn *d, int i, int way) { return way == 3 ? d->of[i] : 
 /* Every type that is given as this `dyn` needs the methods that are called on it. */
 static bool needed(G *g) {
     bool some = false;
+    if (!g->dyn_new) return false;
+    g->dyn_new = false;
     for (DynFn *f = g->dyn_fns; f; f = f->next) for (; f->seen < f->of->count; ++f->seen) {
         if (!f->trait) continue;
         T *of = f->of->of[f->seen]; bool natural; Item *tr = trait_named(g, f->trait->name);
@@ -4970,6 +4996,7 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
     G all = {.a = arena, .d = d, .p = p, .h = h, .library_file = -2}, *g = &all;
     shown_names = NULL;
     for (int i = 0; i < ss->count; ++i) if (ss->files[i].in_memory && eq(ss->files[i].path, "clack/traits.cl")) g->library_file = p->traits_file = ss->files[i].id;
+    kept_types(g);
     for (int i = 0; i < p->module_count; ++i) library_names(g, p->modules[i]);
     hashed_by_hand(g);
     for (int i = 0; i < p->impl_count + p->trait_count; ++i) {

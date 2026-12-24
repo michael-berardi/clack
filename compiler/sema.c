@@ -78,6 +78,7 @@ typedef struct {
     int library_file; /* the library's own source, or -1 */
     bool serde; /* the program names serde_json */
     int traits_file;
+    struct Lookup *called; /* the same by source_name, once their names are settled */
     Item **types; int type_count; /* structs, enums and aliases, once packages give some the same name */
     Item **declared; int declared_count;  /* C functions that are declared twice, two by two */
 } Sema;
@@ -1542,6 +1543,13 @@ static Found walk(Sema *s,Item **items,int n,const char *base,const char *path,W
     if (!r.fits && colon) r=walk(s,items,n,join_path(s,base,arena_strndup(s->a,path,first)),colon+2,seen,via);
     return r;
 }
+/* The items with this name in the source, in their order: by the index where there is one. */
+static Item *next_called(Item **items,int n,int *i,const Index *x,struct Same **at,const char *name) {
+    if (x) { struct Same *one=*at; if (!one) return NULL; *at=one->next; return one->it; }
+    while (++*i<n) if (!items[*i]->is_method && eq(items[*i]->source_name,name)) return items[*i];
+    return NULL;
+}
+#define EACH_CALLED(i,one,name) struct Same *same_=index?index->same[said_at(index,name)]:NULL; int i=-1; for (Item *one;(one=next_called(items,n,&i,index,&same_,name));)
 static Found look_up(Sema *s,Item **items,int n,Expr *e,const char *name) {
     Found r={0};
     Walk *seen=NULL;
@@ -1568,20 +1576,21 @@ static Found look_up(Sema *s,Item **items,int n,Expr *e,const char *name) {
     if (r.fits || fixed) return r;
     int mine=package_of(s,here);
     if (!strstr(path,"::")) {
-        for (int i=0;i<n;i++) if (!items[i]->is_method && items[i]->package==mine && eq(items[i]->source_name,name)) fit(&r,items[i]);
+        EACH_CALLED(i,one,name) if (one->package==mine) fit(&r,one);
         return r;
     }
     r=walk(s,items,n,root_of(s,here),path,&seen,NULL);
     if (r.fits) return r;
     /* A module may also be named without the ones around it, as long as that leaves no doubt. */
     size_t q=strlen(path)-strlen(name)-2;
-    for (int i=0;i<n;i++) {
-        const char *m=items[i]->module; size_t len=m?strlen(m):0;
-        if (items[i]->is_method || items[i]->package!=mine || !eq(items[i]->source_name,name) || len<q+2) continue;
-        if (!strncmp(m+len-q,path,q) && m[len-q-1]==':') fit(&r,items[i]);
+    EACH_CALLED(i,one,name) {
+        const char *m=one->module; size_t len=m?strlen(m):0;
+        if (one->package!=mine || len<q+2) continue;
+        if (!strncmp(m+len-q,path,q) && m[len-q-1]==':') fit(&r,one);
     }
     return r;
 }
+#undef EACH_CALLED
 /* A program of 200,000 lines asks this millions of times, mostly for the same names: each is looked up once for each module. */
 struct Known { const char *path,*module; Item **items; int n,uses; bool item; Found found; };
 static Found resolve(Sema *s,Item **items,int n,Expr *e,const char *name) {
@@ -2345,6 +2354,7 @@ static char *infer(Sema *s,Expr *e) {
             error(s,"CL3008",e->span,"cannot be changed through a shared reference","A &mut needs a mutable reference all the way.");
         else if (e->op==TOK_AMP && e->is_mut_ref && !s->too_deep && never_mut(s,operand(e)))
             error(s,"CL3008",e->span,"`&mut` of what is not `mut`","Use let mut or a mutable reference.");
+        if (e->op==TOK_AMP && !e->is_mut_ref && eq(a,"String") && operand(e)->kind==EXPR_METHOD_CALL && operand(e)->of_range) return "&str";  /* `&text[a..b]` */
         if (e->op==TOK_AMP) return wrap(s,e->is_mut_ref?"&mut ":"&",a,"");
         if (e->op==TOK_STAR && a==ADDRESS) { clack_no_star(s->d,e); return "_"; }
         if (e->op==TOK_STAR) return eq(a,"String") && !refers(operand(e))?"str":deref(a);
@@ -2793,10 +2803,11 @@ static void layout_type(Sema *s,TypeExpr *t,unsigned char *marks) {
     if (!t || !enter(s,t->span)) return;
     if (t->kind==TY_ARRAY) layout_type(s,t->inner,marks);
     if (t->kind==TY_NAMED) {
-        int n=s->p->struct_count;
-        for (int i=0;i<n+s->p->enum_count;i++) {
-            Item *it=i<n?s->p->all_structs[i]:s->p->all_enums[i-n];
-            if (eq(it->name,last(t->name))) layout_item(s,i,marks);
+        const char *n=last(t->name);
+        for (int k=0;k<2;k++) {
+            int count=k?s->p->enum_count:s->p->struct_count; if (!count) continue;
+            Lookup *x=lookup_of(s,k?ENUMS:STRUCTS,k?s->p->all_enums:s->p->all_structs,count);
+            for (int i=clack_named(&x->by,n);i>=0;i=x->by.next[i]) layout_item(s,k?s->p->struct_count+i:i,marks);
         }
     }
     if (t->kind==TY_TUPLE || (t->kind==TY_NAMED && (eq(t->name,"Option") || eq(t->name,"Result"))))
@@ -2841,7 +2852,12 @@ static bool means_library(Sema *s,const char *here,const char *path,Span at) {
 }
 static Item *type_seen(Sema *s,const char *here,const char *path,Span at,int steps) {
     const char *n=last(path); Item *own=NULL; int fits=0,owned=0,mine=package_of(s,here); bool hides=false,like=false;
-    for (int i=0;i<s->type_count;i++) if (eq(s->types[i]->source_name,n)) { fits++; hides|=hides_library(s->types[i]); like|=like_library(s,s->types[i]); if (s->types[i]->package==mine) { own=s->types[i]; owned++; } }
+    if (s->type_count && (!s->called || s->called->items!=s->types || s->called->n!=s->type_count)) {
+        Lookup *x=s->called=arena_alloc(s->a,sizeof(*x)); *x=(Lookup){.items=s->types,.n=s->type_count,.names=arena_alloc(s->a,sizeof(char *)*(size_t)s->type_count)};
+        for (int i=0;i<s->type_count;i++) x->names[i]=s->types[i]->source_name?s->types[i]->source_name:"";
+        x->by=by_name(s->a,x->names,s->type_count);
+    }
+    for (int i=s->type_count && n?clack_named(&s->called->by,n):-1;i>=0;i=s->called->by.next[i]) { fits++; hides|=hides_library(s->types[i]); like|=like_library(s,s->types[i]); if (s->types[i]->package==mine) { own=s->types[i]; owned++; } }
     bool plain=!strstr(path,"::");
     if (hides) own=NULL;  /* only where it is defined, or a `use` brings it in */
     if (like && means_library(s,here,path,at)) return NULL;
@@ -3184,6 +3200,23 @@ static void declared_alike(Sema *s) {
     for (int i=0;i<s->declared_count;i+=2) if (!same_signature(s,s->declared[i],s->declared[i+1])) duplicate(s,s->declared[i+1]->span,s->declared[i+1]->name);
 }
 static bool worked_out(Sema *,const Item *,const Expr *,int64_t *,int);
+/* What Clack has no such thing for says so once, and not with an error for each name of it. */
+static bool not_by_hand(Sema *s) {
+    static const char *const poll="a task is a thread in Clack, so nothing is polled by hand: `.await` waits for it, `join!` and `select!` for more than one, and `tokio::time::timeout` for so long",
+        *const alloc="Clack has one allocator, and a program cannot put another in its place";
+    SemaProgram *p=s->p;
+    for (int i=0;i<p->use_count;i++) {
+        const char *path=p->all_uses[i]->use_path; if (!path) continue;
+        if (eq(path,"std::future::poll_fn") || eq(path,"std::task::Poll") || eq(path,"std::task::Context") || eq(path,"std::task::Waker") || eq(path,"futures::future::poll_fn")) { error(s,"CL3005",p->all_uses[i]->span,poll,path); return true; }
+        if (eq(path,"std::alloc::GlobalAlloc")) { error(s,"CL3005",p->all_uses[i]->span,alloc,path); return true; }
+    }
+    for (int i=0;i<p->module_count;i++) for (int j=0;j<p->modules[i]->path_count;j++) {
+        Expr *e=p->modules[i]->paths[j]; if (e->path_len<3 || !eq(e->path_segs[0],"std")) continue;
+        if ((eq(e->path_segs[1],"future") && eq(e->path_segs[2],"poll_fn")) || (eq(e->path_segs[1],"task") && eq(e->path_segs[2],"Poll")) || (e->path_len>3 && eq(e->path_segs[2],"Future") && eq(e->path_segs[3],"poll"))) { error(s,"CL3005",e->span,poll,"poll"); return true; }
+    }
+    for (int i=0;i<p->impl_count;i++) if (p->all_impls[i]->trait_ref && p->all_impls[i]->trait_ref->name && eq(last(p->all_impls[i]->trait_ref->name),"GlobalAlloc")) { error(s,"CL3005",p->all_impls[i]->span,alloc,"GlobalAlloc"); return true; }
+    return false;
+}
 static void one_name_each(Sema *s) {
     sync_types(s);
     types_of_packages(s);
@@ -3201,6 +3234,11 @@ static void one_name_each(Sema *s) {
             if (a && t->arg_count && !a->generic_count) a=NULL;
             int64_t many; Item in={.module=(char *)stands_in(s->p->modules[i],t->span)}; Expr of={.kind=EXPR_IDENT,.str_val=t->name,.span=t->span};
             if (!it && !a && n==t->name && !t->arg_count && !library_type(n) && worked_out(s,&in,&of,&many,0)) { char *c=arena_alloc(s->a,24); snprintf(c,24,"%lld",(long long)many); t->name=c; break; }  /* `Buf<LEN>` */
+            if (!it && !a && n==t->name && !library_type(n)) {  /* `use std::str::Chars;`: see iterators_kept.h */
+                Item *from=NULL;
+                for (int k=0;k<s->p->use_count && !from;k++) { Item *u=s->p->all_uses[k]; if (eq(u->name,n) && same_module(u->module,in.module) && (!strncmp(u->use_path,"std::str::",10) || !strncmp(u->use_path,"std::slice::",12) || !strncmp(u->use_path,"std::vec::",10) || !strncmp(u->use_path,"std::iter::",11))) from=u; }
+                if (from) { t->name=(char *)from->use_path; break; }
+            }
             if (it) t->name=it->name;
             else if (!a && !library_type(n) && (n==t->name || in_program(s,t->name))) error(s,"CL3003",t->span,"there is no type of this name",n);
             if (!a) break;
@@ -3268,8 +3306,8 @@ void clack_index_names(Arena *a,SemaProgram *p) {
     int methods=0,variants=0,k=0;
     for (int i=0;i<p->impl_count;i++) methods+=p->all_impls[i]->method_count;
     for (int i=0;i<p->enum_count;i++) variants+=p->all_enums[i]->variant_count;
-    const char **v[5]; int n[5]={p->fn_count,p->struct_count+p->enum_count,methods,p->extern_fn_count,variants};
-    for (int i=0;i<5;i++) v[i]=arena_alloc(a,sizeof(char *)*(size_t)(n[i]+1));
+    const char **v[6]; int n[6]={p->fn_count,p->struct_count+p->enum_count,methods,p->extern_fn_count,variants,p->impl_count};
+    for (int i=0;i<6;i++) v[i]=arena_alloc(a,sizeof(char *)*(size_t)(n[i]+1));
     p->method=arena_alloc(a,sizeof(*p->method)*(size_t)(methods+1));
     for (int i=0;i<n[0];i++) v[0][i]=p->all_fns[i]->name;
     for (int i=0;i<n[1];i++) v[1][i]=(i<p->struct_count?p->all_structs[i]:p->all_enums[i-p->struct_count])->name;
@@ -3278,8 +3316,9 @@ void clack_index_names(Arena *a,SemaProgram *p) {
     }
     for (int i=0;i<n[3];i++) v[3][i]=p->all_extern_fns[i]->name;
     k=0; for (int i=0;i<p->enum_count;i++) for (int j=0;j<p->all_enums[i]->variant_count;j++) v[4][k++]=p->all_enums[i]->variants[j].name;
-    NameIndex *to[5]={&p->fns,&p->types,&p->methods,&p->externs,&p->variants};
-    for (int i=0;i<5;i++) *to[i]=by_name(a,v[i],n[i]);
+    for (int i=0;i<n[5];i++) v[5][i]=p->all_impls[i]->target_type;
+    NameIndex *to[6]={&p->fns,&p->types,&p->methods,&p->externs,&p->variants,&p->impls};
+    for (int i=0;i<6;i++) *to[i]=by_name(a,v[i],n[i]);
 }
 /* serde_json is a package that is always there: its types are read when a module of the program names it. */
 static void serde_package(Sema *s) {
@@ -3547,6 +3586,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     if (abstract) traits_of_language(&s,methods);
     ordering(&s);
     unique_names(&s);
+    if (not_by_hand(&s)) return false;
     one_name_each(&s); declared_alike(&s); uses_exist(&s);
     serde_names(&s); numbers(&s); lengths(&s);
     if (abstract && !diags->error_count) {

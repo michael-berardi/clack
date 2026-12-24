@@ -20,6 +20,8 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - `to_uppercase` and `to_lowercase` change every letter that has another case. They changed only a to z. `to_upper` and `to_lower` still do.
 - HTTP connections use TLS 1.2 or newer, and an address with a control character or a space in it is refused.
 - A part of a text or list (`&s[1..]`, `s.trim()`, `&v[a..b]`, `v.chunks(2)`, `v.split_at(1)`) is that part of the original, as in Rust: nothing is copied, and the original cannot be changed while the part is used.
+- `v.iter_mut().max()`, `min`, `max_by`, `min_by`, `reduce` and `last` give the element itself, to be changed where it is. What was changed was a copy.
+- A value with a `drop` that goes into a list, a tuple or a case is moved there. In some programs a copy went in, and what was sent through it was lost.
 
 ### Tests
 - **A test program takes Rust's arguments:** `clack test -- name`, `--exact`, `--skip`, `--ignored`, `--include-ignored`, `--list` and `--nocapture`. They were ignored, and every test ran.
@@ -36,6 +38,12 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - A constant in a pattern stands for its value, also inside other patterns: `Some(FIRST | SECOND)`. One that is worked out, such as `3 + 4`, is still refused.
 - `if let` and `while let` chains with `&&`; labelled `break` and `continue`, labelled blocks, `break value`; lifetimes are accepted.
 - A name bound by `match`, `let` or `for` through a `&` is a reference into what is there, so it can be returned or kept.
+- **Iterators that are kept:** in a struct, an enum, a tuple, an option or a list, and handed on by `&mut`, under the names they have in Rust: `Peekable<Chars<'a>>`, `slice::Iter<'a, T>`, `vec::IntoIter<T>`, `Enumerate<..>` and others.
+- What is made in a block that is an argument, `f(unsafe { made().part() })`, lasts as long as the call.
+- A list pattern takes values out of an array: `let [a, b] = pair;`, `[first, rest @ ..]`. The others stay in it.
+- A `match` by value takes only what gets a name. `Some((_, n))` took all of it, so that a value with a `drop` ended there and was gone afterwards.
+- On macOS a program is started without a copy of the whole process first: in one that holds 800 MB it takes as long as in an empty one.
+- `clack check` names a method that nothing has, with its place and the nearest name. Only `clack build` did.
 - Two fields of a struct inside a struct can be borrowed at the same time.
 - **`macro_rules!`,** with all fragment kinds but `lifetime`, repetitions, macros that call themselves, and macros that make items. A variable that a macro makes does not take the place of one of yours. A macro is known in the file that defines it, below its definition.
 - **`#[cfg]`, `#[cfg_attr]` and `cfg!`** for the system, the processor, `test`, `debug_assertions` and features. `--features a,b` turns features on; `[features] default = [..]` in `clack.toml` names those that are on. What is left out must parse, and is then forgotten.
@@ -53,6 +61,8 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - As in Rust, a block ends a `match` arm: `{ .. }` followed by `(a, b) =>` is no longer read as a call.
 - A `match` that only copies, such as `Some(n)` of an `Option<i64>`, no longer uses up what it matches.
 - `verify --strict` refuses a promise of a generic function that nothing uses, because it is proved for each type.
+- `DefaultHasher` gives the numbers it gives in Rust, the same in every run. `impl Hash` and `impl Hasher` by hand work, also for the key of a map.
+- `tokio::time::interval_at`, and `set_missed_tick_behavior`, `reset` and `period` of an interval.
 
 ### Async, tasks and threads
 - **`async fn`, `async` blocks and `.await`,** as ordinary code that waits where it stands, and **`std::task`**: `spawn`, `spawn_blocking`, `timeout`, `join`, `abort`, `is_finished`, with `join!` and `select!`. A task that is aborted, or whose time is up, leaves at its next waiting point and releases what it holds. Waits on sockets, processes, channels, sleeps and HTTP requests are cut short. [What differs from tokio](docs/async.md). `?` and `return` in an `async` block go to its end. A panic in a task is an `Err` for who waits for it, and the program goes on. Closures and chains work in tasks, and tasks in closures; A `#[linear]` value is checked through all of them.

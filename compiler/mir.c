@@ -12,7 +12,7 @@ static Expr *operand(const Expr *e) { return e->rhs?e->rhs:e->lhs; }
 static char *ty(Expr *e) { return e && e->resolved_type?e->resolved_type:"_"; }
 static void *expand(Arena *a,void *old,int n,int *cap,size_t size) {
     if (n<*cap) return old;
-    *cap=n?2*n:8;
+    *cap=n?2*n:size<64?8:2;  /* most blocks have few instructions */
     void *p=arena_alloc(a,size*(size_t)*cap);
     if (n) memcpy(p,old,n*size);
     return p;
@@ -372,7 +372,9 @@ static TypeExpr *spelled(Lower *l,const char *t) {
 static TypeExpr *full_type(Lower *l,int id) {
     if (id<0) return NULL;
     MirLocal *v=&l->f->locals[id];
-    return v->full?v->full:l->f->ast_item->generic_count?NULL:spelled(l,v->type_name);
+    if (v->full || l->f->ast_item->generic_count) return v->full;
+    if (v->spelled!=v->type_name) { v->spelled=v->type_name; v->says=spelled(l,v->type_name); }  /* asked again and again */
+    return v->says;
 }
 static bool complete(TypeExpr *t) {
     if (!t) return true;
@@ -466,6 +468,12 @@ static bool plain_value(Lower *l,int id) {
 static bool text_seen(Lower *l,int id) { TypeExpr *t=l->f->locals[id].seen?full_type(l,id):NULL; return t && t->kind==TY_NAMED && eq(t->name,"String"); }
 /* `&String`: nobody can take the text out of there, so what `*k` gives is still that reference. Of a `&&str` it is the `&str`, which may last longer. */
 static bool text_behind(const TypeExpr *t) { return t && t->kind==TY_REF && !t->is_mut && t->inner && t->inner->kind==TY_NAMED && eq(t->inner->name,"String"); }
+static bool text_taken(const Expr *star,const TypeExpr *of) {
+    const Expr *on=star->rhs?star->rhs:star->lhs; const TypeExpr *said=on?on->known:NULL; bool twice=false;  /* a `&&str` goes by the name `&String` here and there */
+    while (said && said->kind==TY_INFER && said->inner) said=said->inner;
+    if (said && said->kind==TY_REF) { said=said->inner; while (said && said->kind==TY_INFER && said->inner) said=said->inner; twice=said && said->kind==TY_REF; }
+    return text_behind(of) && !twice;
+}
 /* A part of a value seen through a reference is a reference to that part. */
 static TypeExpr *part_of(Lower *l,TypeExpr *whole,TypeExpr *part) {
     if (!part || whole->kind!=TY_REF) return part;
@@ -2504,7 +2512,12 @@ static void find_stops(Arena *a,const SemaProgram *s,Late *late) {
     if (!any) return;
     late->stops=arena_alloc(a,sizeof(bool)*(size_t)(s->fn_count+1)); memset(late->stops,0,sizeof(bool)*(size_t)(s->fn_count+1));
     Stopping r={.s=s,.late=late};
-    do { r.more=false; for (int i=0;i<s->fn_count;i++) reaches(&r,s->all_fns[i]->body,late->stops[i]); } while (r.more);
+    bool *been=arena_alloc(a,sizeof(bool)*(size_t)(s->fn_count+1)),all=true; memset(been,0,sizeof(bool)*(size_t)(s->fn_count+1));
+    do {  /* once more only where the first look did not know that it can be stopped */
+        bool aborts=late->aborts; r.more=false;
+        for (int i=0;i<s->fn_count;i++) if (all || (late->stops[i] && !been[i])) { been[i]=late->stops[i]; reaches(&r,s->all_fns[i]->body,late->stops[i]); }
+        all=aborts!=late->aborts;
+    } while (r.more);
 }
 static void may_stop(Lower *l,Expr *e) {
     if (!l->late || !l->late->stops || !open_block(l) || !(l->stop || l->stoppable)) return;
@@ -2672,13 +2685,15 @@ static int lower_any(Lower *l,Expr *e) {
         TypeExpr *of=full_type(l,x),*result=NULL;
         if (cut) of=behind_refs(of);
         if (e->in_place && cut && element_type(l,of)) of=new_type(l,TY_SLICE,NULL,element_type(l,of));  /* it cannot grow */
-        if (op!=MIR_UNOP) { result=new_type(l,TY_REF,NULL,or_unsaid(l,of)); result->is_mut=e->is_mut_ref; }
-        else if (dereference(e)) { result=of && of->kind==TY_REF && !text_behind(of)?of->inner:of; if (result==of && of && of->raw && !l->d->error_count) clack_no_star(l->d,e); }
+        if (op!=MIR_UNOP && !cut && x>=0 && l->f->locals[x].lent_text) result=of;
+        else if (op!=MIR_UNOP) { result=new_type(l,TY_REF,NULL,or_unsaid(l,of)); result->is_mut=e->is_mut_ref; }
+        else if (dereference(e)) { result=of && of->kind==TY_REF && !text_taken(e,of)?of->inner:of; if (result==of && of && of->raw && !l->d->error_count) clack_no_star(l->d,e); }
         else if (e->kind==EXPR_FIELD) result=field_type(l,of,name(e));
         else if (e->kind==EXPR_TRY && (of=behind_refs(of)) && of->kind==TY_NAMED && of->arg_count && (eq(of->name,"Option") || eq(of->name,"Result"))) result=of->args[0];
         else if (e->kind==EXPR_CAST) result=e->cast_type && e->cast_type->kind==TY_REF && complete(e->cast_type)?e->cast_type:NULL;
         if (e->kind==EXPR_TRY && hole(of,LIBRARY)) result=of;
-        if (dst>=0 && dereference(e) && text_behind(of) && l->f->locals[dst].type_name && *l->f->locals[dst].type_name!='&') l->f->locals[dst].type_name="&String";
+        if (dst>=0 && dereference(e) && text_taken(e,of)) l->f->locals[dst].lent_text=true;
+        if (dst>=0 && dereference(e) && text_taken(e,of) && l->f->locals[dst].type_name && *l->f->locals[dst].type_name!='&') l->f->locals[dst].type_name="&String";
         if (result && (result->kind!=TY_INFER || hole(result,LIBRARY) || hole(result,NOTHING))) typed(l,dst,result);
         TokenKind kind=e->op;
         char *part=e->kind==EXPR_FIELD?name(e):NULL;
@@ -2805,10 +2820,13 @@ typedef struct { Status status; int loans; uint64_t out; /* what was taken out o
 enum { DEEPEST=8 };
 /* The ways a whole list changes. */
 typedef enum { FOR_READING, BEHIND, READ_OUT, ANYWHERE, INEXACT, ANY_DEPTH, SHARED_ONLY, CHANGES } Change;
+/* The places of a state, some at a time. A block changes few of them: the rest is that of the state before it, and is kept once. */
+enum { CHUNK=32 };
+typedef struct Chunk { Place p[CHUNK]; bool shared; } Chunk;
 typedef struct State {
     struct State *next,*queue;
     int block; bool waits;  /* it has not been looked at since it last changed */
-    Place places[];
+    Chunk *parts[];
 } State;
 /* What is known of each function once it has been checked. `keeps[i*n+j]`: what argument i refers to may still hold, when the
  * function returns, a reference to what argument j refers to (ITSELF) or one that was found in there (INSIDE). */
@@ -2836,8 +2854,10 @@ typedef struct {
     Lower *l;
     DiagList *d;
     State **seen,**waiting;  /* by block: the states there have been, and those to look at */
+    State *from; Chunk **now;  /* the state that is being looked at; enqueue: what of it is as it was */
     uint64_t *todo; int *order,*block_at;  /* the blocks with such, by their place in the order of the program: what comes first is looked at first */
     uint64_t **live,*held,*looks; int words;  /* `looks`: those whose end looks at what they refer to. The others: a bit per place. `held`: at least those that hold loans or had something taken out */
+    uint64_t *ever; bool unsettled,settled;  /* the places that hold a loan at any time, and whether that has to be known; the second round, where it is */
     LoanNode *nodes;
     int node_count,node_cap;
     int *table,table_cap;  /* the nodes by hash: open addressing, 0 is free */
@@ -2933,41 +2953,60 @@ static void in_order(Borrow *bc) {
         put--; bc->order[b->id]=put; bc->block_at[put]=b->id; top--;
     }
 }
+static int chunks(const Borrow *bc) { return (bc->n+CHUNK-1)/CHUNK; }
+static bool same_places(const Chunk *a,const Place *p) { return !memcmp(a->p,p,sizeof(a->p)); }
+static Chunk *chunk_of(Borrow *bc,const Place *p) { Chunk *c=arena_alloc(bc->l->a,sizeof(*c)); memcpy(c->p,p,sizeof(c->p)); return c; }
+/* Conservative join: what `a` says is true of `q`, too, from here on. */
+static bool join(Borrow *bc,int i,Place *a,const Place *q) {
+    bool changed=false;
+    if (a->status==q->status && a->out==q->out && a->loans==q->loans) return false;
+    if (a->status!=q->status) {
+        /* If either path moved/uninit, mark non-INIT for non-linear; for linear keep INIT if either path might still need consumption. */
+        Status ns;
+        if (bc->l->f->locals[i].is_linear)  /* never set, or moved away: nothing is owed either way */
+            ns=a->status==INIT || q->status==INIT || a->status==MIXED || q->status==MIXED?MIXED:MOVED;
+        else
+            ns=(a->status==MOVED || q->status==MOVED)?MOVED:(a->status==UNINIT || q->status==UNINIT)?UNINIT:INIT;
+        if (ns!=a->status) { a->status=ns; changed=true; }
+    }
+    /* A part taken on one path only is still owed on the other. */
+    if (bc->l->f->locals[i].is_linear && a->out!=q->out && a->status==INIT) { a->status=MIXED; changed=true; }
+    if (a->out!=(a->out|q->out)) { a->out|=q->out; changed=true; }
+    int merged=union_loans(bc,a->loans,q->loans);
+    if (merged!=a->loans) { a->loans=merged; changed=true; }
+    return changed;
+}
 static void enqueue(Borrow *bc,int b,Place *p) {
     if (b<0) return;
-    size_t bytes=sizeof(Place)*bc->n;
-    int seen_count=0;
+    int n=chunks(bc),seen_count=0; Chunk **now=bc->now;
+    for (int c=0;c<n;c++) now[c]=bc->from && same_places(bc->from->parts[c],p+c*CHUNK)?bc->from->parts[c]:NULL;
     for (State *s=bc->seen[b];s;s=s->next) {
-        if (!memcmp(s->places,p,bytes)) return;
+        int c=0; while (c<n && (s->parts[c]==now[c] || same_places(s->parts[c],p+c*CHUNK))) c++;
+        if (c==n) return;
         seen_count++;
     }
     /* Keep exact path-sensitivity for small branch counts, then soundly widen/join per block so large functions stay O(N). */
     if (seen_count>=4) {
         State *w=bc->seen[b];
         bool changed=false;
-        for (int i=0;i<bc->n;i++) {
-            Place *a=&w->places[i], *q=&p[i];
-            if (a->status==q->status && a->out==q->out && a->loans==q->loans) continue;
-            if (a->status!=q->status) {
-                /* Conservative join: if either path moved/uninit, mark non-INIT for non-linear; for linear keep INIT if either path might still need consumption. */
-                Status ns;
-                if (bc->l->f->locals[i].is_linear)  /* never set, or moved away: nothing is owed either way */
-                    ns=a->status==INIT || q->status==INIT || a->status==MIXED || q->status==MIXED?MIXED:MOVED;
-                else
-                    ns=(a->status==MOVED || q->status==MOVED)?MOVED:(a->status==UNINIT || q->status==UNINIT)?UNINIT:INIT;
-                if (ns!=a->status) { a->status=ns; changed=true; }
-            }
-            /* A part taken on one path only is still owed on the other. */
-            if (bc->l->f->locals[i].is_linear && a->out!=q->out && a->status==INIT) { a->status=MIXED; changed=true; }
-            if (a->out!=(a->out|q->out)) { a->out|=q->out; changed=true; }
-            int merged=union_loans(bc,a->loans,q->loans);
-            if (merged!=a->loans) { a->loans=merged; changed=true; }
+        for (int c=0;c<n;c++) {
+            if (w->parts[c]==now[c]) continue;
+            Place as[CHUNK]; bool other=false; memcpy(as,w->parts[c]->p,sizeof(as));
+            for (int i=0;i<CHUNK && c*CHUNK+i<bc->n;i++) other|=join(bc,c*CHUNK+i,&as[i],&p[c*CHUNK+i]);
+            if (!other) continue;
+            if (w->parts[c]->shared) w->parts[c]=chunk_of(bc,as); else memcpy(w->parts[c]->p,as,sizeof(as));
+            changed=true;
         }
         if (changed) wait_for(bc,w);
         return;
     }
-    State *s=arena_alloc(bc->l->a,sizeof(*s)+bytes);
-    *s=(State){.next=bc->seen[b],.block=b}; memcpy(s->places,p,bytes);
+    State *s=arena_alloc(bc->l->a,sizeof(*s)+sizeof(Chunk *)*(size_t)n),*other=bc->seen[b];
+    *s=(State){.next=other,.block=b};
+    for (int c=0;c<n;c++) {
+        Chunk *had=now[c]?now[c]:other && same_places(other->parts[c],p+c*CHUNK)?other->parts[c]:NULL;
+        if (had) had->shared=true; else had=chunk_of(bc,p+c*CHUNK);
+        s->parts[c]=had;
+    }
     bc->seen[b]=s; wait_for(bc,s);
 }
 static bool same_loan(LoanNode a,LoanNode b) {
@@ -3626,6 +3665,17 @@ static Expr *given_expr(const MirInst *in);
 static bool copied_out(Borrow *bc,const Expr *e,int id);
 static int in_view(Borrow *bc,const Given *of);
 static bool lent_text(const TypeExpr *t);
+/* `*k` of a text: what the text refers to, where that is a `&str` in Rust that goes by the name of a text here, or else the text itself, which
+ * nobody can take out of there. Which of them it is, is known once every way through the function was looked at: only a `&str` ever refers to something. */
+static int text_itself(Borrow *bc,int set) {
+    int out=read_out(bc,set);
+    for (int k=set;k;k=bc->nodes[k].next) {
+        int from=bc->nodes[k].origin; if (bc->nodes[k].depth || from>=bc->outside) continue;
+        Seen seen={.n=0}; TypeExpr *t=full_type(bc->l,from); if (bc->l->f->locals[from].parts || (t && t->kind!=TY_INFER && type_refs(bc->l->s,t,&seen))) continue;  /* `vec!["x"]` */
+        if (!bc->settled) bc->unsettled=true; else if (!is_on(bc->ever,from)) out=include(bc,out,bc->nodes[k]);
+    }
+    return out;
+}
 static void check_block(Borrow *bc,MirBlock *b,Place *p) {
     MirFunc *f=bc->l->f;
     int payload=0,owner=-1,owner_loans=0,given_count=0,given_cap=0;
@@ -3637,6 +3687,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
     for (int j=0;j<b->inst_count && !bc->d->error_count;j++) {
         MirInst *in=&b->insts[j]; int x=in->src1,y=in->src2,z=in->dst;
         const uint64_t *live=bc->live[b->id]+(size_t)j*(size_t)bc->words;
+        if (!bc->settled) EACH(k,bc->held,bc->words) if (p[k].loans) on(bc->ever,k);
         EACH(k,bc->held,bc->words) if (!is_on(live,k)) { p[k].loans=0; if (in->src1!=k && !f->locals[k].is_linear) p[k].out=0;  /* what was taken out of a linear one is what it no longer owes */ if (!p[k].out) off(bc->held,k); }
         if (shown) show_step(bc,b,j,p);
         if (own_back && in->op==MIR_DROP && eq(in->str_val,"scope_end")) p[b->ret_local].loans=0;
@@ -3795,7 +3846,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             bool read=in->op==MIR_INDEX || (e && e->kind==EXPR_FIELD) || dereference(e);
             if (e && e->kind==EXPR_UNARY && (e->op==TOK_MINUS || e->op==TOK_BANG)) value.loans=0;  /* a number of its own; `-x` of a type of the program is a call */
             else if (!read) value.loans=inexact(bc,p[x].loans);
-            else if (dereference(e) && text_behind(full_type(bc->l,x))) value.loans=p[x].loans;
+            else if (dereference(e) && text_behind(full_type(bc->l,z))) value.loans=text_itself(bc,p[x].loans);
             else if (f->locals[x].refs<0) value.loans=0;
             else {
                 value.loans=is_ref(bc->l,x) || (f->locals[x].window && copies_ref(bc->l,e))?read_out(bc,p[x].loans):p[x].loans;
@@ -3873,7 +3924,7 @@ static void ownership(Program *all,Checked *fn) {
     if (!f->local_count) { arena_free(&tmp); fn->state=CHECKED; all->depth--; return; }
     MirLocal *locals=arena_alloc(&tmp,sizeof(MirLocal)*3*(size_t)f->local_count);
     int *lent=arena_alloc(&tmp,sizeof(int)*(size_t)f->local_count),*inner=arena_alloc(&tmp,sizeof(int)*(size_t)f->local_count);
-    memcpy(locals,f->locals,sizeof(MirLocal)*(size_t)f->local_count);
+    memcpy(locals,f->locals,sizeof(MirLocal)*(size_t)f->local_count);  /* what is found out of these from here on ends with `tmp` */
     f->locals=locals;
     for (int i=0;i<bc.outside;i++) {
         MirLocal v=locals[i];
@@ -3900,8 +3951,9 @@ static void ownership(Program *all,Checked *fn) {
     bc.words=(bc.n+63)/64;
     bc.live=arena_alloc(&tmp,sizeof(uint64_t*)*(size_t)f->block_count); bc.held=arena_alloc(&tmp,sizeof(uint64_t)*(size_t)bc.words);
     liveness(&bc);
-    Place *p=arena_alloc(&tmp,sizeof(Place)*bc.n);
-    memset(p,0,sizeof(Place)*bc.n);
+    size_t room=sizeof(Place)*CHUNK*(size_t)chunks(&bc);
+    Place *p=arena_alloc(&tmp,room); memset(p,0,room);
+    bc.now=arena_alloc(&tmp,sizeof(Chunk *)*(size_t)chunks(&bc));
     for (int i=0;i<bc.n;i++) if (f->locals[i].is_param) p[i].status=INIT;
     for (int i=0;i<bc.outside;i++) if (lent[i]>=0) {
         bool shared=*f->locals[i].type_name=='&' && strncmp(f->locals[i].type_name,"&mut ",5);
@@ -3912,9 +3964,13 @@ static void ownership(Program *all,Checked *fn) {
         p[i].loans=include(&bc,p[i].loans,(LoanNode){.origin=inner[i],.through=true,.kind=mut?BORROWED_MUT:BORROWED_SHARED,.read_only=shared,.exact=true,.depth=1});
     }
     if (shows(&bc)) show_locals(&bc);
-    in_order(&bc); enqueue(&bc,0,p);
+    in_order(&bc); Place *first=arena_alloc(&tmp,sizeof(Place)*bc.n); memcpy(first,p,sizeof(Place)*bc.n);
+    bc.ever=arena_alloc(&tmp,sizeof(uint64_t)*(size_t)bc.words); memset(bc.ever,0,sizeof(uint64_t)*(size_t)bc.words);
+ again:
+    enqueue(&bc,0,p);
     for (State *s;!d->error_count && (s=next_waiting(&bc));) {
-        memcpy(p,s->places,sizeof(Place)*bc.n);
+        for (int c=0;c<chunks(&bc);c++) memcpy(p+c*CHUNK,s->parts[c]->p,sizeof(s->parts[c]->p));
+        bc.from=s;
         MirBlock *b=&f->blocks[s->block];
         check_block(&bc,b,p);
         /* Parameters are the first locals, in order. */
@@ -3924,6 +3980,7 @@ static void ownership(Program *all,Checked *fn) {
                 if (what & ~fn->keeps[i*params+j]) { fn->keeps[i*params+j]|=(unsigned char)what; all->again|=fn->asked; }
             }
     }
+    if (bc.unsettled && !bc.settled && !d->error_count) { bc.settled=true; memset(bc.seen,0,sizeof(State*)*f->block_count); memcpy(p,first,sizeof(Place)*bc.n); goto again; }
     if (f->ast_item->swaps && params==2) {  /* it has no body: what is in the one is in the other from then on */
         if (~fn->keeps[1]&INSIDE || ~fn->keeps[2]&INSIDE) all->again|=fn->asked;
         fn->keeps[1]|=INSIDE; fn->keeps[2]|=INSIDE;

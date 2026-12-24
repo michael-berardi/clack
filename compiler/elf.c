@@ -26,7 +26,7 @@
 #endif
 #define STUB T(12u, 8u)
 
-enum { O_RODATA, O_TEXT, O_RELRO, O_DATA, O_BSS, O_COUNT, O_SKIP, O_FRAME, O_DEBUG, O_REFUSE };
+enum { O_RODATA, O_TEXT, O_RELRO, O_DATA, O_BSS, O_TDATA, O_TBSS, O_COUNT, O_SKIP, O_FRAME, O_DEBUG, O_REFUSE };
 
 typedef struct Piece { uint32_t from, size; uint64_t addr; bool live; } Piece;  /* one constant of a section whose equal constants are kept once */
 typedef struct Sect {
@@ -71,6 +71,8 @@ typedef struct Link {
     int rela_count, rela_cap;
     int import_count, stub_count, got_count, pointers;
     uint64_t got_at, stubs_at;
+    uint64_t threads_at;  /* what a new thread's variables hold begins here, */
+    int64_t thread_from;  /* and they are this far from the thread's own pointer */
     Library libs[2];
     char *why;
     size_t why_cap;
@@ -168,7 +170,7 @@ static bool from_library(Link *l, int g) {
 
 /* ---- Reading an object ---- */
 static int kind_of(const Elf64_Shdr *h, const char *name) {
-    const uint64_t known = SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_MERGE | SHF_STRINGS | SHF_INFO_LINK;
+    const uint64_t known = SHF_WRITE | SHF_ALLOC | SHF_EXECINSTR | SHF_MERGE | SHF_STRINGS | SHF_INFO_LINK | SHF_TLS;
     if (h->sh_type == SHT_GROUP || h->sh_type == SHT_SYMTAB_SHNDX) return O_REFUSE;
     if (!(h->sh_flags & SHF_ALLOC)) {
         if (!strcmp(name, ".note.GNU-stack")) return h->sh_flags & SHF_EXECINSTR ? O_REFUSE : O_SKIP;
@@ -181,7 +183,8 @@ static int kind_of(const Elf64_Shdr *h, const char *name) {
     for (int i = 0; i < 5; ++i) if (starts(name, around[i])) return O_REFUSE;
     if (h->sh_flags & ~known || (h->sh_type != SHT_PROGBITS && h->sh_type != SHT_NOBITS)) return O_REFUSE;
     bool text = h->sh_flags & SHF_EXECINSTR, written = h->sh_flags & SHF_WRITE, empty = h->sh_type == SHT_NOBITS;
-    if (text) return written || empty ? O_REFUSE : O_TEXT;
+    if (text) return written || empty || h->sh_flags & SHF_TLS ? O_REFUSE : O_TEXT;
+    if (h->sh_flags & SHF_TLS) return !written ? O_REFUSE : empty ? O_TBSS : O_TDATA;
     if (!written) return empty ? O_REFUSE : O_RODATA;
     return empty ? O_BSS : starts(name, ".data.rel.ro") ? O_RELRO : O_DATA;
 }
@@ -263,7 +266,7 @@ static bool read_object(Link *l, int which) {
         const char *name = o->strs + s->st_name;
         o->ref[y] = NONE;
         if (s->st_shndx != SHN_UNDEF && s->st_shndx != SHN_ABS && s->st_shndx >= o->sect_count) return refuse(l, "a symbol of an unknown form", name);
-        if (type == STT_TLS || type == STT_GNU_IFUNC) return refuse(l, "a symbol of an unknown form", name);
+        if (type == STT_GNU_IFUNC) return refuse(l, "a symbol of an unknown form", name);
         if (bind == STB_LOCAL) continue;
         if (bind != STB_GLOBAL || !*name || s->st_shndx == SHN_ABS) return refuse(l, "a symbol of an unknown form", name);
         int g = o->ref[y] = global_named(l, name);
@@ -320,6 +323,27 @@ static bool loads(const uint8_t *in, const Elf64_Rela *r) {
     uint32_t type = ELF64_R_TYPE(r->r_info);
     return ARM || ((type == R_X86_64_GOTPCRELX || type == R_X86_64_REX_GOTPCRELX) && r->r_offset >= 2 && in[r->r_offset - 2] == 0x8b && r->r_addend == -4);
 }
+/* The variables of a thread. An object asks for their address in the way that also works in a library, by a call; in a program they
+ * are at a fixed distance from the thread's pointer, and the instructions that call are written over, as every linker does. */
+#if ARM
+enum { TLS_FIRST = R_AARCH64_TLSLE_ADD_TPREL_HI12, TLS_LAST = R_AARCH64_TLSLE_LDST64_TPREL_LO12_NC };
+static bool of_thread(uint32_t type) {
+    return (type >= TLS_FIRST && type <= TLS_LAST) || type == R_AARCH64_TLSDESC_ADR_PAGE21 || type == R_AARCH64_TLSDESC_LD64_LO12 || type == R_AARCH64_TLSDESC_ADD_LO12 || type == R_AARCH64_TLSDESC_CALL;
+}
+#else
+static bool of_thread(uint32_t type) { return type == R_X86_64_TLSGD || type == R_X86_64_TLSLD || type == R_X86_64_DTPOFF32 || type == R_X86_64_TPOFF32; }
+/* `lea x(%rip), %rdi; call __tls_get_addr`, which are two relocations: the bytes before the first, and the way to the second. */
+static bool asks_library(const Obj *o, const Sect *s, const uint8_t *in, int i) {
+    static const uint8_t one[] = {0x66, 0x48, 0x8d, 0x3d}, call[] = {0x66, 0x66, 0x48, 0xe8};
+    const Elf64_Rela *r = &s->rel[i];
+    bool all = ELF64_R_TYPE(r->r_info) == R_X86_64_TLSLD;  /* where all of this object's are */
+    uint64_t before = all ? 3 : 4, gap = all ? 5 : 8, at = r->r_offset;
+    if (at < before || r->r_addend != -4 || i + 1 >= s->rel_count || r[1].r_offset != at + gap || !within(&r[1], s, 4)) return false;
+    uint32_t next = ELF64_R_TYPE(r[1].r_info);
+    return (next == R_X86_64_PLT32 || next == R_X86_64_PC32) && !strcmp(o->strs + o->syms[ELF64_R_SYM(r[1].r_info)].st_name, "__tls_get_addr") &&
+        !memcmp(in + at - before, one + all, before) && (all ? in[at + 4] == 0xe8 : !memcmp(in + at + 4, call, 4));
+}
+#endif
 static bool mark(Link *l, int obj, int sect) {
     const Sect *s = &l->objs[obj].sects[sect];
     if (s->h->sh_type == SHT_NOBITS && s->rel_count) return damaged(l, &l->objs[obj]);
@@ -329,8 +353,18 @@ static bool mark(Link *l, int obj, int sect) {
         Target t;
         if (type == 0) continue;
         if (!find_target(l, obj, r, &t)) return false;
+        int kind = t.global == NONE ? l->objs[t.obj].sects[t.sect].out : O_REFUSE;
+        if (of_thread(type) != (kind == O_TDATA || kind == O_TBSS)) return refuse(l, "a thread's variable of an unknown form", s->name);
+        if (of_thread(type)) {
+            if (s->out != O_TEXT) return refuse(l, "a thread's variable of an unknown form", s->name);
+#if !ARM
+            if (type == R_X86_64_TLSGD || type == R_X86_64_TLSLD) { if (!asks_library(&l->objs[obj], s, l->objs[obj].d + s->h->sh_offset, i)) return refuse(l, "a thread's variable of an unknown form", s->name); ++i; }
+#endif
+            if (!reach(l, &t)) return false;
+            continue;
+        }
         if (type == T(R_AARCH64_ABS64, R_X86_64_64)) {
-            if (s->out != O_RELRO && s->out != O_DATA) return refuse(l, "a pointer in code", s->name);
+            if (s->out != O_RELRO && s->out != O_DATA && s->out != O_TDATA) return refuse(l, "a pointer in code", s->name);
             ++l->pointers;
         }
         if (t.global == NONE) {
@@ -364,6 +398,48 @@ static bool relocate(Link *l, int obj, const Sect *s, uint8_t *out) {
             if (here % 8) return refuse(l, "a pointer at an odd address", s->name);
             Elf64_Rela x = {here, g ? ELF64_R_INFO((uint64_t)g->import + 1, type) : ELF64_R_INFO(0, T(R_AARCH64_RELATIVE, R_X86_64_RELATIVE)), g ? r->r_addend : (int64_t)address(l, &t)};
             PUSH(l, l->rela, l->rela_count, l->rela_cap, x);
+            continue;
+        }
+        if (of_thread(type)) {
+            int64_t far = (int64_t)(address(l, &t) - l->threads_at) + l->thread_from;
+            uint32_t op = word(slot);
+#if ARM
+            int shift = 0;
+            if (far < 0 || far >= 1 << 24) return refuse(l, "too many variables of a thread", s->name);
+            switch (type) {
+            case R_AARCH64_TLSDESC_ADR_PAGE21: case R_AARCH64_TLSDESC_LD64_LO12: case R_AARCH64_TLSDESC_ADD_LO12: case R_AARCH64_TLSDESC_CALL:
+                /* adrp x0; ldr xN, [x0]; add x0, x0; blr xN: a number in two halves, and nothing twice. */
+                if (type == R_AARCH64_TLSDESC_ADR_PAGE21 && (op & 0x9f00001fu) == 0x90000000u) op = 0xd2a00000u | (uint32_t)(far >> 16) << 5;
+                else if (type == R_AARCH64_TLSDESC_LD64_LO12 && (op & 0xffc003e0u) == 0xf9400000u) op = 0xf2800000u | (uint32_t)(far & 0xffff) << 5;
+                else if (type == R_AARCH64_TLSDESC_ADD_LO12 ? (op & 0xffc003ffu) == 0x91000000u : type == R_AARCH64_TLSDESC_CALL && (op & 0xfffffc1fu) == 0xd63f0000u) op = 0xd503201fu;
+                else return refuse(l, "an unknown instruction", s->name);
+                break;
+            case R_AARCH64_TLSLE_ADD_TPREL_HI12: op = (op & ~0x003ffc00u) | (uint32_t)(far >> 12) << 10; break;
+            case R_AARCH64_TLSLE_LDST64_TPREL_LO12: case R_AARCH64_TLSLE_LDST64_TPREL_LO12_NC: ++shift; /* fall through */
+            case R_AARCH64_TLSLE_LDST32_TPREL_LO12: case R_AARCH64_TLSLE_LDST32_TPREL_LO12_NC: ++shift; /* fall through */
+            case R_AARCH64_TLSLE_LDST16_TPREL_LO12: case R_AARCH64_TLSLE_LDST16_TPREL_LO12_NC: ++shift; /* fall through */
+            case R_AARCH64_TLSLE_LDST8_TPREL_LO12: case R_AARCH64_TLSLE_LDST8_TPREL_LO12_NC:
+            case R_AARCH64_TLSLE_ADD_TPREL_LO12: case R_AARCH64_TLSLE_ADD_TPREL_LO12_NC: {
+                bool all = type == R_AARCH64_TLSLE_ADD_TPREL_LO12 || type == R_AARCH64_TLSLE_LDST8_TPREL_LO12 || type == R_AARCH64_TLSLE_LDST16_TPREL_LO12 || type == R_AARCH64_TLSLE_LDST32_TPREL_LO12 || type == R_AARCH64_TLSLE_LDST64_TPREL_LO12;
+                uint32_t low = (uint32_t)far & 0xfff;
+                if (low & ((1u << shift) - 1) || (all && far > 0xfff)) return refuse(l, "data at an odd address", s->name);
+                op = (op & ~0x003ffc00u) | (low >> shift) << 10; break;
+            }
+            default: return refuse(l, "a relocation of a kind left to the system's linker", s->name);
+            }
+#else
+            if (far != (int32_t)far) return refuse(l, "too many variables of a thread", s->name);
+            op = (uint32_t)(int32_t)far;
+            if (type == R_X86_64_TLSGD) {
+                static const uint8_t direct[] = {0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0, 0x48, 0x8d, 0x80};  /* mov %fs:0, %rax; lea x(%rax), %rax */
+                memcpy(slot - 4, direct, sizeof(direct)); slot += 8; op += 4; ++i;
+            } else if (type == R_X86_64_TLSLD) {
+                static const uint8_t direct[] = {0x66, 0x66, 0x66, 0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0};
+                memcpy(slot - 3, direct, sizeof(direct)); ++i;
+                continue;
+            }
+#endif
+            memcpy(slot, &op, 4);
             continue;
         }
         to = !g ? address(l, &t) : wants_call(type) ? l->stubs_at + STUB * (unsigned)g->stub + (uint64_t)r->r_addend : l->got_at + 8u * (unsigned)g->got + (uint64_t)r->r_addend;
@@ -475,6 +551,12 @@ static bool write_debug(Link *l, uint8_t *file) {
             bool wide = type == T(R_AARCH64_ABS64, R_X86_64_64);
             Target t;
             if (!type) continue;
+            if (type == T(R_AARCH64_TLS_DTPREL, R_X86_64_DTPOFF64) || (!ARM && type == T(R_AARCH64_TLS_DTPREL, R_X86_64_DTPOFF32))) {  /* where in the block of a thread it is */
+                if (!within(r, s, type == T(R_AARCH64_TLS_DTPREL, R_X86_64_DTPOFF64) ? 8 : 4) || !find_target(l, k, r, &t) || t.global != NONE) return refuse(l, "debugging information of an unknown form", s->name);
+                uint64_t v = l->objs[t.obj].sects[t.sect].live ? address(l, &t) - l->threads_at : 0;
+                memcpy(to + r->r_offset, &v, type == T(R_AARCH64_TLS_DTPREL, R_X86_64_DTPOFF64) ? 8 : 4);
+                continue;
+            }
             if ((!wide && type != T(R_AARCH64_ABS32, R_X86_64_32)) || !within(r, s, wide ? 8 : 4)) return refuse(l, "debugging information of an unknown form", s->name);
             if (!find_target(l, k, r, &t)) return false;
             const Sect *in = t.global == NONE ? &l->objs[t.obj].sects[t.sect] : NULL;
@@ -522,7 +604,7 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
     while (l->work_count) { int s = l->work[--l->work_count], o = l->work[--l->work_count]; if (!mark(l, o, s)) return false; }
 
     /* What goes where within each output section. Equal constants are kept once. */
-    uint64_t size[O_COUNT] = {0}, align[O_COUNT] = {8, 16, 8, 8, 8};
+    uint64_t size[O_COUNT] = {0}, align[O_COUNT] = {8, 16, 8, 8, 8, 1, 1};
     typedef struct Seen { const uint8_t *text; uint32_t size, align; uint64_t at; } Seen;
     size_t cap = 64, constants = 0;
     for (int k = 0; k < count; ++k) for (int i = 0; i < l->objs[k].sect_count; ++i) constants += (size_t)l->objs[k].sects[i].piece_count;
@@ -585,9 +667,11 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
     uint32_t hash[] = {1, (uint32_t)l->import_count + 1, 1, 0, 0, 0, 0};  /* it gives nothing to others */
     int rela_count = l->pointers + l->got_count;
     enum { DYNAMIC = 24 };
+    uint64_t threads = align[O_TDATA] > align[O_TBSS] ? align[O_TDATA] : align[O_TBSS];
+    bool per_thread = size[O_TDATA] || size[O_TBSS];
 
     /* Addresses. Each segment begins on a page of its own in memory, and right after the one before in the file. */
-    enum { S_NULL, S_INTERP, S_HASH, S_DYNSYM, S_DYNSTR, S_VERSYM, S_VERNEED, S_RELA, S_RODATA, S_FRAMES_HEAD, S_FRAMES, S_TEXT, S_STUBS, S_RELRO, S_DYNAMIC, S_GOT, S_PAD, S_DATA, S_BSS, S_FIXED };
+    enum { S_NULL, S_INTERP, S_HASH, S_DYNSYM, S_DYNSTR, S_VERSYM, S_VERNEED, S_RELA, S_RODATA, S_FRAMES_HEAD, S_FRAMES, S_TEXT, S_STUBS, S_TDATA, S_TBSS, S_RELRO, S_DYNAMIC, S_GOT, S_PAD, S_DATA, S_BSS, S_FIXED };
     struct { const char *name; uint32_t type; uint64_t flags, addr, off, size, align, entry; uint32_t link, info; } sec[S_FIXED] = {
         [S_INTERP] = {".interp", SHT_PROGBITS, SHF_ALLOC, .size = strlen(interp) + 1, .align = 1},
         [S_HASH] = {".gnu.hash", SHT_GNU_HASH, SHF_ALLOC, .size = sizeof(hash), .align = 8, .link = S_DYNSYM},
@@ -601,6 +685,8 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
         [S_FRAMES] = {".eh_frame", SHT_PROGBITS, SHF_ALLOC, .size = frames.len, .align = 8},
         [S_TEXT] = {".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, .size = size[O_TEXT], .align = align[O_TEXT]},
         [S_STUBS] = {".plt", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, .size = STUB * (size_t)l->stub_count, .align = 16, .entry = STUB},
+        [S_TDATA] = {".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, .size = size[O_TDATA], .align = threads},
+        [S_TBSS] = {".tbss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, .size = size[O_TBSS], .align = threads},
         [S_RELRO] = {".data.rel.ro", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, .size = size[O_RELRO], .align = align[O_RELRO]},
         [S_DYNAMIC] = {".dynamic", SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, .size = sizeof(Elf64_Dyn) * DYNAMIC, .align = 8, .entry = sizeof(Elf64_Dyn), .link = S_DYNSTR},
         [S_GOT] = {".got", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, .size = 8 * (size_t)l->got_count, .align = 8, .entry = 8},
@@ -608,10 +694,10 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
         [S_DATA] = {".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, .size = size[O_DATA], .align = align[O_DATA]},
         [S_BSS] = {".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, .size = size[O_BSS], .align = align[O_BSS]},
     };
-    static const struct { int first, last; uint32_t flags; } parts[4] = {{S_INTERP, S_FRAMES, PF_R}, {S_TEXT, S_STUBS, PF_R | PF_X}, {S_RELRO, S_PAD, PF_R | PF_W}, {S_DATA, S_BSS, PF_R | PF_W}};
-    Elf64_Phdr ph[10] = {{0}};
+    static const struct { int first, last; uint32_t flags; } parts[4] = {{S_INTERP, S_FRAMES, PF_R}, {S_TEXT, S_STUBS, PF_R | PF_X}, {S_TDATA, S_PAD, PF_R | PF_W}, {S_DATA, S_BSS, PF_R | PF_W}};
+    Elf64_Phdr ph[11] = {{0}};
     bool written = size[O_DATA] || size[O_BSS];
-    int heads = 9 + written, n = 0;
+    int heads = 9 + written + per_thread, n = 0;
     uint64_t off = sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr) * (size_t)heads, addr = off;
     ph[n++] = (Elf64_Phdr){PT_PHDR, PF_R, sizeof(Elf64_Ehdr), sizeof(Elf64_Ehdr), sizeof(Elf64_Ehdr), sizeof(Elf64_Phdr) * (size_t)heads, sizeof(Elf64_Phdr) * (size_t)heads, 8};
     ++n;  /* the loader's name */
@@ -622,6 +708,7 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
         for (int s = parts[k].first; s <= parts[k].last; ++s) {
             sec[s].addr = up(addr, sec[s].align); sec[s].off = file_from + (sec[s].addr - from);
             if (s == S_PAD) sec[s].size = up(addr, ALIGN) - addr;
+            if (s == S_TBSS) continue;  /* only a size: a thread has it, the program does not */
             addr = sec[s].addr + sec[s].size;
             if (s != S_BSS && s != S_PAD) { held = addr - from; off = file_from + held; }
         }
@@ -633,10 +720,15 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
     ph[n++] = (Elf64_Phdr){l->frame_count ? PT_GNU_EH_FRAME : PT_NULL, PF_R, sec[S_FRAMES_HEAD].off, sec[S_FRAMES_HEAD].addr, sec[S_FRAMES_HEAD].addr, sec[S_FRAMES_HEAD].size, sec[S_FRAMES_HEAD].size, 4};
     ph[n++] = (Elf64_Phdr){PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 0, 16};
     ph[n++] = (Elf64_Phdr){PT_GNU_RELRO, PF_R, load[2].p_offset, load[2].p_vaddr, load[2].p_vaddr, load[2].p_filesz, load[2].p_memsz, 1};
+    if (per_thread) {
+        uint64_t from = sec[S_TDATA].addr, all = size[O_TBSS] ? sec[S_TBSS].addr + size[O_TBSS] - from : size[O_TDATA];
+        ph[n++] = (Elf64_Phdr){PT_TLS, PF_R, sec[S_TDATA].off, from, from, size[O_TDATA], all, threads};
+        l->threads_at = from; l->thread_from = ARM ? (int64_t)up(16, threads) : -(int64_t)up(all, threads);
+    }
     if (addr > INT32_MAX) { ok = refuse(l, "a program too large", NULL); goto done; }
 
     /* From here on every address is final. */
-    static const int section_of[O_COUNT] = {S_RODATA, S_TEXT, S_RELRO, S_DATA, S_BSS};
+    static const int section_of[O_COUNT] = {S_RODATA, S_TEXT, S_RELRO, S_DATA, S_BSS, S_TDATA, S_TBSS};
     for (int k = 0; k < count; ++k) for (int i = 0; i < l->objs[k].sect_count; ++i) {
         Sect *s = &l->objs[k].sects[i];
         if (!s->live) continue;
@@ -650,7 +742,7 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
 #define PUT(s, from) memcpy(file + sec[s].off, (from), sec[s].size)
     for (int k = 0; ok && k < count; ++k) for (int i = 0; ok && i < l->objs[k].sect_count; ++i) {
         Sect *s = &l->objs[k].sects[i];
-        if (!s->live || s->out == O_BSS) continue;
+        if (!s->live || s->out == O_BSS || s->out == O_TBSS) continue;
         const uint8_t *data = l->objs[k].d + s->h->sh_offset;
         int o = section_of[s->out];
         if (s->piece_count) for (int p = 0; p < s->piece_count; ++p) { if (s->pieces[p].live) memcpy(file + sec[o].off + (s->pieces[p].addr - sec[o].addr), data + s->pieces[p].from, s->pieces[p].size); }
