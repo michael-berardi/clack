@@ -44,6 +44,8 @@
 - `<`, `<=`, `>` and `>=` on options, results, tuples and lists. `find`, `split`, `contains`, `starts_with` and `ends_with` take a list of characters.
 
 ### Changed
+- `&s[a..b]` that cuts a text in the middle of a character stops the program, as in Rust. It gave a broken text.
+- A call that changes a list or a map in one of its arguments while it still looks at what came out of it is refused (`CL4004`), as in Rust: `v.last().unwrap().replace("a", wipe(&mut v))`. Work out the argument before.
 - `s.as_bytes()` is a `&[u8]` into the text, as in Rust, and no copy. Where a `Vec<u8>` is wanted, write `s.as_bytes().to_vec()`.
 - HTTP connections use TLS 1.2 or newer, and an address with a control character or a space in it is refused.
 - **A `match` that can miss a value is refused** (`CL3004`). Tuples, numbers, text and lists were not checked, and the program stopped when no arm fitted. **Add `_` or the missing cases.**

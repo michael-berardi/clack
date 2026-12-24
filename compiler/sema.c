@@ -658,7 +658,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
 static char *one_less(Sema *s,Expr *e,const char *want,char *got) {
     while (*want=='&' && strncmp(want,"&mut ",5) && want[1]!='&' && !unknown(want+1) && *got=='&' && *deref(got)=='&') {
         if (e->kind==EXPR_UNARY && e->op==TOK_AMP) { Expr *of=operand(e); *e=*of; }
-        else if (!strncmp(got,"&mut ",5)) { Expr *of=arena_alloc(s->a,sizeof(*of)); *of=*e; *e=(Expr){.kind=EXPR_UNARY,.op=TOK_STAR,.span=of->span,.rhs=of,.resolved_type=deref(got)}; }
+        else if (strncmp(got,"&mut ",5) || strncmp(deref(got),"&mut ",5)) { Expr *of=arena_alloc(s->a,sizeof(*of)); *of=*e; *e=(Expr){.kind=EXPR_UNARY,.op=TOK_STAR,.span=of->span,.rhs=of,.resolved_type=deref(got)}; }
         else break;
         got=deref(got);
     }
@@ -2092,6 +2092,7 @@ static char *block(Sema *s,Expr *e) {
             }
             char *decl=st->let_type?type(s,st->let_type):init;
             to_make(s,st->let_init,st->let_type,false);
+            if (st->let_type) init=one_less(s,st->let_init,decl,init);
             check_type(s,st->let_init,decl,init);
             int goes=0;  /* asked before the name is there: in `let it = it.clone();` the second is the one before */
             if (!chain && !st->let_type && st->let_init && st->let_init->kind==EXPR_METHOD_CALL) { ClosureEnv env=closure_env(s); goes=clack_iterates(&env,st->let_init); }
