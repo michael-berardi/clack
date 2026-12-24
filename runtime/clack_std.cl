@@ -1586,8 +1586,10 @@ impl Add<Duration> for Instant { type Output = Instant; fn add(self, d: Duration
 impl Sub<Duration> for Instant { type Output = Instant; fn sub(self, d: Duration) -> Instant { self.checked_sub(d).expect("overflow when subtracting duration from instant") } }
 impl Sub<Instant> for Instant { type Output = Duration; fn sub(self, o: Instant) -> Duration { std__between(self.ns, o.ns) } }
 
+#[hash_as]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SystemTime { ns: i64 }
+impl SystemTime { fn hash_as__<H: Hasher>(&self, to: &mut H) { to.write_i64(self.ns.div_euclid(1000000000)); to.write_u32(self.ns.rem_euclid(1000000000) as u32); } }
 
 impl SystemTime {
     pub const UNIX_EPOCH: SystemTime = SystemTime { ns: 0 };
@@ -1901,8 +1903,10 @@ pub fn process__abort() -> ! { clack_std_proc_abort(); panic!("abort") }
 pub enum Shutdown { Read, Write, Both }
 
 // What an address is for C: 4 or 6, the two halves of its 128 bits, the port, the flow and the scope.
+#[hash_as]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ipv4Addr { bits: u32 }
+impl Ipv4Addr { fn hash_as__<H: Hasher>(&self, to: &mut H) { to.write_u32(self.bits.swap_bytes()); } }
 
 impl Ipv4Addr {
     pub const BITS: u32 = 32;
@@ -1935,8 +1939,10 @@ impl BitAnd for Ipv4Addr { type Output = Ipv4Addr; fn bitand(self, o: Ipv4Addr) 
 impl BitOr for Ipv4Addr { type Output = Ipv4Addr; fn bitor(self, o: Ipv4Addr) -> Ipv4Addr { Ipv4Addr { bits: self.bits | o.bits } } }
 impl Not for Ipv4Addr { type Output = Ipv4Addr; fn not(self) -> Ipv4Addr { Ipv4Addr { bits: self.bits ^ 4294967295 } } }
 
+#[hash_as]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ipv6Addr { hi: u64, lo: u64 }
+impl Ipv6Addr { fn hash_as__<H: Hasher>(&self, to: &mut H) { to.write_u64(self.hi.swap_bytes()); to.write_u64(self.lo.swap_bytes()); } }
 
 impl Ipv6Addr {
     pub const BITS: u32 = 128;
@@ -3298,44 +3304,113 @@ impl<T: Ord> Ord for Reverse<T> { fn cmp(&self, other: &Reverse<T>) -> Ordering 
 
 //@mod std::hash
 // What can be a key. `derive(Hash)` writes this for a type of the program (generic.c).
+// `hash_of__` is for the maps here: quick, and another one each time the program runs. `hash` gives a Hasher byte for byte what Rust gives it.
 trait Hashed {
-    fn hash_of__(&self) -> u64;
-    fn hash(&self, to: &mut DefaultHasher) { to.write_u64(self.hash_of__()); }
+    fn hash_of__(&self) -> u64 { let mut h = DefaultHasher::new(); h.a ^= clack_std_pure_hash_num(1); h.c ^= clack_std_pure_hash_num(2); self.hash(&mut h); h.finish() }
+    fn hash<H: Hasher>(&self, to: &mut H);
 }
-impl<N: Num__> Hashed for N { fn hash_of__(&self) -> u64 { clack_std_pure_hash_num(*self as u64) } }
-impl Hashed for bool { fn hash_of__(&self) -> u64 { if *self { 0x9e3779b97f4a7c15 } else { 1 } } }
-impl Hashed for String { fn hash_of__(&self) -> u64 { clack_std_pure_hash(self) } }
-impl Hashed for Path { fn hash_of__(&self) -> u64 { clack_std_pure_path_hash(self.text__()) } }
-impl Hashed for OsStr { fn hash_of__(&self) -> u64 { clack_std_pure_hash(self.text__()) } }
-impl<T: Hashed> Hashed for Vec<T> { fn hash_of__(&self) -> u64 { let mut h = 3; for x in self { h = std__mix(h, x.hash_of__()); } h } }
-impl<T: Hashed> Hashed for Option<T> { fn hash_of__(&self) -> u64 { match self { Some(x) => std__mix(5, x.hash_of__()), None => 7 } } }
-impl<T: Hashed> Hashed for &T { fn hash_of__(&self) -> u64 { (**self).hash_of__() } }
-impl<T: Hashed> Hashed for Box<T> { fn hash_of__(&self) -> u64 { self.v[0].hash_of__() } }
-impl<T: Hashed> Hashed for Arc<T> { fn hash_of__(&self) -> u64 { self.v[0].hash_of__() } }
-impl<A: Hashed, B: Hashed> Hashed for (A, B) { fn hash_of__(&self) -> u64 { std__mix(self.0.hash_of__(), self.1.hash_of__()) } }
-impl<A: Hashed, B: Hashed, C: Hashed> Hashed for (A, B, C) { fn hash_of__(&self) -> u64 { std__mix(std__mix(self.0.hash_of__(), self.1.hash_of__()), self.2.hash_of__()) } }
-impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed> Hashed for (A, B, C, D) { fn hash_of__(&self) -> u64 { std__mix(std__mix(self.0.hash_of__(), self.1.hash_of__()), std__mix(self.2.hash_of__(), self.3.hash_of__())) } }
-impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed> Hashed for (A, B, C, D, E) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h } }
-impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed> Hashed for (A, B, C, D, E, F) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h } }
-impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed> Hashed for (A, B, C, D, E, F, G) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h } }
-impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed, H: Hashed> Hashed for (A, B, C, D, E, F, G, H) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h = std__mix(h, self.7.hash_of__()); h } }
-impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed, H: Hashed, I: Hashed> Hashed for (A, B, C, D, E, F, G, H, I) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h = std__mix(h, self.7.hash_of__()); h = std__mix(h, self.8.hash_of__()); h } }
-impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed, H: Hashed, I: Hashed, J: Hashed> Hashed for (A, B, C, D, E, F, G, H, I, J) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h = std__mix(h, self.7.hash_of__()); h = std__mix(h, self.8.hash_of__()); h = std__mix(h, self.9.hash_of__()); h } }
-impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed, H: Hashed, I: Hashed, J: Hashed, K: Hashed> Hashed for (A, B, C, D, E, F, G, H, I, J, K) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h = std__mix(h, self.7.hash_of__()); h = std__mix(h, self.8.hash_of__()); h = std__mix(h, self.9.hash_of__()); h = std__mix(h, self.10.hash_of__()); h } }
-impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed, H: Hashed, I: Hashed, J: Hashed, K: Hashed, L: Hashed> Hashed for (A, B, C, D, E, F, G, H, I, J, K, L) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h = std__mix(h, self.7.hash_of__()); h = std__mix(h, self.8.hash_of__()); h = std__mix(h, self.9.hash_of__()); h = std__mix(h, self.10.hash_of__()); h = std__mix(h, self.11.hash_of__()); h } }
+impl<N: Num__> Hashed for N { fn hash_of__(&self) -> u64 { clack_std_pure_hash_num(*self as u64) } fn hash<H: Hasher>(&self, to: &mut H) { match size_of__::<N>() { 1 => to.write_u8(*self as u8), 2 => to.write_u16(*self as u16), 4 => to.write_u32(*self as u32), _ => to.write_u64(*self as u64) } } }
+impl Hashed for bool { fn hash_of__(&self) -> u64 { if *self { 0x9e3779b97f4a7c15 } else { 1 } } fn hash<H: Hasher>(&self, to: &mut H) { to.write_u8(if *self { 1 } else { 0 }); } }
+impl Hashed for String { fn hash_of__(&self) -> u64 { clack_std_pure_hash(self) } fn hash<H: Hasher>(&self, to: &mut H) { to.write(self.as_bytes()); to.write_u8(255); } }
+impl Hashed for Path { fn hash_of__(&self) -> u64 { clack_std_pure_path_hash(self.text__()) } fn hash<H: Hasher>(&self, to: &mut H) { path_hash__(self.text__().as_bytes(), to); } }
+impl Hashed for OsStr { fn hash_of__(&self) -> u64 { clack_std_pure_hash(self.text__()) } fn hash<H: Hasher>(&self, to: &mut H) { to.write_usize(self.text__().len()); to.write(self.text__().as_bytes()); } }
+impl<T: Hashed> Hashed for Vec<T> { fn hash_of__(&self) -> u64 { let mut h = 3; for x in self { h = std__mix(h, x.hash_of__()); } h } fn hash<H: Hasher>(&self, to: &mut H) { to.write_usize(self.len()); for x in self { x.hash(to); } } }
+impl<T: Hashed> Hashed for Option<T> { fn hash_of__(&self) -> u64 { match self { Some(x) => std__mix(5, x.hash_of__()), None => 7 } } fn hash<H: Hasher>(&self, to: &mut H) { match self { Some(x) => { to.write_u64(1); x.hash(to); } None => { to.write_u64(0); } } } }
+impl<T: Hashed> Hashed for &T { fn hash_of__(&self) -> u64 { (**self).hash_of__() } fn hash<H: Hasher>(&self, to: &mut H) { (**self).hash(to); } }
+impl<T: Hashed> Hashed for Box<T> { fn hash_of__(&self) -> u64 { self.v[0].hash_of__() } fn hash<H: Hasher>(&self, to: &mut H) { self.v[0].hash(to); } }
+impl<T: Hashed> Hashed for Arc<T> { fn hash_of__(&self) -> u64 { self.v[0].hash_of__() } fn hash<H: Hasher>(&self, to: &mut H) { self.v[0].hash(to); } }
+impl<A: Hashed, B: Hashed> Hashed for (A, B) { fn hash_of__(&self) -> u64 { std__mix(self.0.hash_of__(), self.1.hash_of__()) } fn hash<H: Hasher>(&self, to: &mut H) { self.0.hash(to); self.1.hash(to); } }
+impl<A: Hashed, B: Hashed, C: Hashed> Hashed for (A, B, C) { fn hash_of__(&self) -> u64 { std__mix(std__mix(self.0.hash_of__(), self.1.hash_of__()), self.2.hash_of__()) } fn hash<H: Hasher>(&self, to: &mut H) { self.0.hash(to); self.1.hash(to); self.2.hash(to); } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed> Hashed for (A, B, C, D) { fn hash_of__(&self) -> u64 { std__mix(std__mix(self.0.hash_of__(), self.1.hash_of__()), std__mix(self.2.hash_of__(), self.3.hash_of__())) } fn hash<H: Hasher>(&self, to: &mut H) { self.0.hash(to); self.1.hash(to); self.2.hash(to); self.3.hash(to); } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed> Hashed for (A, B, C, D, E) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h } fn hash<H: Hasher>(&self, to: &mut H) { self.0.hash(to); self.1.hash(to); self.2.hash(to); self.3.hash(to); self.4.hash(to); } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed> Hashed for (A, B, C, D, E, F) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h } fn hash<H: Hasher>(&self, to: &mut H) { self.0.hash(to); self.1.hash(to); self.2.hash(to); self.3.hash(to); self.4.hash(to); self.5.hash(to); } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed> Hashed for (A, B, C, D, E, F, G) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h } fn hash<H: Hasher>(&self, to: &mut H) { self.0.hash(to); self.1.hash(to); self.2.hash(to); self.3.hash(to); self.4.hash(to); self.5.hash(to); self.6.hash(to); } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed, H: Hashed> Hashed for (A, B, C, D, E, F, G, H) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h = std__mix(h, self.7.hash_of__()); h } fn hash<H: Hasher>(&self, to: &mut H) { self.0.hash(to); self.1.hash(to); self.2.hash(to); self.3.hash(to); self.4.hash(to); self.5.hash(to); self.6.hash(to); self.7.hash(to); } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed, H: Hashed, I: Hashed> Hashed for (A, B, C, D, E, F, G, H, I) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h = std__mix(h, self.7.hash_of__()); h = std__mix(h, self.8.hash_of__()); h } fn hash<H: Hasher>(&self, to: &mut H) { self.0.hash(to); self.1.hash(to); self.2.hash(to); self.3.hash(to); self.4.hash(to); self.5.hash(to); self.6.hash(to); self.7.hash(to); self.8.hash(to); } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed, H: Hashed, I: Hashed, J: Hashed> Hashed for (A, B, C, D, E, F, G, H, I, J) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h = std__mix(h, self.7.hash_of__()); h = std__mix(h, self.8.hash_of__()); h = std__mix(h, self.9.hash_of__()); h } fn hash<H: Hasher>(&self, to: &mut H) { self.0.hash(to); self.1.hash(to); self.2.hash(to); self.3.hash(to); self.4.hash(to); self.5.hash(to); self.6.hash(to); self.7.hash(to); self.8.hash(to); self.9.hash(to); } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed, H: Hashed, I: Hashed, J: Hashed, K: Hashed> Hashed for (A, B, C, D, E, F, G, H, I, J, K) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h = std__mix(h, self.7.hash_of__()); h = std__mix(h, self.8.hash_of__()); h = std__mix(h, self.9.hash_of__()); h = std__mix(h, self.10.hash_of__()); h } fn hash<H: Hasher>(&self, to: &mut H) { self.0.hash(to); self.1.hash(to); self.2.hash(to); self.3.hash(to); self.4.hash(to); self.5.hash(to); self.6.hash(to); self.7.hash(to); self.8.hash(to); self.9.hash(to); self.10.hash(to); } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed, H: Hashed, I: Hashed, J: Hashed, K: Hashed, L: Hashed> Hashed for (A, B, C, D, E, F, G, H, I, J, K, L) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h = std__mix(h, self.7.hash_of__()); h = std__mix(h, self.8.hash_of__()); h = std__mix(h, self.9.hash_of__()); h = std__mix(h, self.10.hash_of__()); h = std__mix(h, self.11.hash_of__()); h } fn hash<H: Hasher>(&self, to: &mut H) { self.0.hash(to); self.1.hash(to); self.2.hash(to); self.3.hash(to); self.4.hash(to); self.5.hash(to); self.6.hash(to); self.7.hash(to); self.8.hash(to); self.9.hash(to); self.10.hash(to); self.11.hash(to); } }
+impl Hashed for Ordering { fn hash_of__(&self) -> u64 { if self.is_lt() { 1 } else if self.is_gt() { 2 } else { 3 } } fn hash<H: Hasher>(&self, to: &mut H) { to.write_i8(if self.is_lt() { -1 } else if self.is_gt() { 1 } else { 0 }); } }
+impl Hashed for () { fn hash_of__(&self) -> u64 { 13 } fn hash<H: Hasher>(&self, to: &mut H) {} }
+impl<T: Hashed, E: Hashed> Hashed for Result<T, E> {
+    fn hash_of__(&self) -> u64 { match self { Ok(x) => std__mix(5, x.hash_of__()), Err(x) => std__mix(7, x.hash_of__()) } }
+    fn hash<H: Hasher>(&self, to: &mut H) { match self { Ok(x) => { to.write_u64(0); x.hash(to); } Err(x) => { to.write_u64(1); x.hash(to); } } }
+}
+impl<K: Hashed, V: Hashed> Hashed for BTreeMap<K, V> {
+    fn hash_of__(&self) -> u64 { std__mix(self.keys.hash_of__(), self.vals.hash_of__()) }
+    fn hash<H: Hasher>(&self, to: &mut H) { to.write_usize(self.keys.len()); for i in 0..self.keys.len() { self.keys[i].hash(to); self.vals[i].hash(to); } }
+}
+impl<T: Hashed> Hashed for BTreeSet<T> { fn hash_of__(&self) -> u64 { self.m.keys.hash_of__() } fn hash<H: Hasher>(&self, to: &mut H) { self.m.keys.hash(to); } }
+impl<T: Hashed> Hashed for VecDeque<T> {
+    fn hash_of__(&self) -> u64 { let mut h = 3; for x in self.iter() { h = std__mix(h, x.hash_of__()); } h }
+    fn hash<H: Hasher>(&self, to: &mut H) { to.write_usize(self.len()); for x in self.iter() { x.hash(to); } }
+}
 trait Mixed { fn mixed__(self, b: u64) -> u64; }
 impl Mixed for u64 { fn mixed__(self, b: u64) -> u64 { std__mix(self, b) } }
 fn std__mix(a: u64, b: u64) -> u64 { (a ^ (a >> 29)).wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(b) }
 
-pub struct DefaultHasher { h: u64 }
+fn path_hash__<H: Hasher>(b: &[u8], to: &mut H) {
+    let mut from = 0usize; let mut bits = 0usize; let mut i = 0usize;
+    while i <= b.len() {
+        if i == b.len() || b[i] == 47 {
+            if i > from { to.write(&b[from..i]); bits = bits.wrapping_add(i - from).rotate_right(2); }
+            from = i + 1;
+            if from < b.len() && b[from] == 46 && (from + 1 == b.len() || b[from + 1] == 47) { from += 1; }
+        }
+        i += 1;
+    }
+    to.write_usize(bits);
+}
+pub trait Hasher {
+    fn finish(&self) -> u64;
+    fn write(&mut self, b: &[u8]);
+    fn write_u8(&mut self, x: u8) { self.write(&[x]); }
+    fn write_u16(&mut self, x: u16) { self.write(&x.to_ne_bytes()); }
+    fn write_u32(&mut self, x: u32) { self.write(&x.to_ne_bytes()); }
+    fn write_u64(&mut self, x: u64) { self.write(&x.to_ne_bytes()); }
+    fn write_usize(&mut self, x: usize) { self.write(&x.to_ne_bytes()); }
+    fn write_i8(&mut self, x: i8) { self.write_u8(x as u8); }
+    fn write_i16(&mut self, x: i16) { self.write_u16(x as u16); }
+    fn write_i32(&mut self, x: i32) { self.write_u32(x as u32); }
+    fn write_i64(&mut self, x: i64) { self.write_u64(x as u64); }
+    fn write_isize(&mut self, x: isize) { self.write_usize(x as usize); }
+}
+// SipHash-1-3 with the key 0, 0. `part` holds the bytes that do not fill a word yet, `len` counts all of them.
+#[derive(Clone, Debug)]
+pub struct DefaultHasher { a: u64, b: u64, c: u64, d: u64, part: u64, len: u64 }
 //@name std::collections::hash_map::DefaultHasher DefaultHasher
 impl DefaultHasher {
-    pub fn new() -> DefaultHasher { DefaultHasher { h: 0 } }
-    pub fn finish(&self) -> u64 { clack_std_pure_hash_num(self.h) }
-    pub fn write_u64(&mut self, x: u64) { self.h = std__mix(self.h, x); }
-    pub fn write(&mut self, b: &[u8]) { self.h = std__mix(self.h, b.hash_of__()); }
+    pub fn new() -> DefaultHasher { DefaultHasher { a: 0x736f6d6570736575, b: 0x646f72616e646f6d, c: 0x6c7967656e657261, d: 0x7465646279746573, part: 0, len: 0 } }
+    fn round__(&mut self) {
+        self.a = self.a.wrapping_add(self.b); self.b = self.b.rotate_left(13) ^ self.a; self.a = self.a.rotate_left(32);
+        self.c = self.c.wrapping_add(self.d); self.d = self.d.rotate_left(16) ^ self.c;
+        self.a = self.a.wrapping_add(self.d); self.d = self.d.rotate_left(21) ^ self.a;
+        self.c = self.c.wrapping_add(self.b); self.b = self.b.rotate_left(17) ^ self.c; self.c = self.c.rotate_left(32);
+    }
+    fn word__(&mut self, w: u64) { self.d ^= w; self.round__(); self.a ^= w; }
+    // The lowest `n` bytes of `x`; what is above them is 0.
+    fn take__(&mut self, x: u64, n: u64) {
+        let have = self.len & 7; self.len = self.len.wrapping_add(n); self.part |= x << (have * 8);
+        if have + n >= 8 { let w = self.part; self.word__(w); self.part = if have == 0 { 0 } else { x >> ((8 - have) * 8) }; }
+    }
 }
-impl Default for DefaultHasher { fn default() -> DefaultHasher { DefaultHasher { h: 0 } } }
+impl Hasher for DefaultHasher {
+    fn finish(&self) -> u64 {
+        let mut h = self.clone(); let w = h.part | ((h.len & 255) << 56); h.word__(w); h.c ^= 255;
+        h.round__(); h.round__(); h.round__(); h.a ^ h.b ^ h.c ^ h.d
+    }
+    fn write(&mut self, b: &[u8]) {
+        let mut i = 0usize; let n = b.len();
+        while i + 8 <= n { let w = b[i] as u64 | (b[i + 1] as u64) << 8 | (b[i + 2] as u64) << 16 | (b[i + 3] as u64) << 24 | (b[i + 4] as u64) << 32 | (b[i + 5] as u64) << 40 | (b[i + 6] as u64) << 48 | (b[i + 7] as u64) << 56; self.take__(w, 8); i += 8; }
+        while i < n { self.take__(b[i] as u64, 1); i += 1; }
+    }
+    fn write_u8(&mut self, x: u8) { self.take__(x as u64, 1); }
+    fn write_u16(&mut self, x: u16) { self.take__(x as u64, 2); }
+    fn write_u32(&mut self, x: u32) { self.take__(x as u64, 4); }
+    fn write_u64(&mut self, x: u64) { self.take__(x, 8); }
+    fn write_usize(&mut self, x: usize) { self.take__(x as u64, 8); }
+}
+impl Default for DefaultHasher { fn default() -> DefaultHasher { DefaultHasher::new() } }
 
 //@mod std::collections
 // What a key can be looked up by: itself, or what it refers to.

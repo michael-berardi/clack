@@ -1,0 +1,37 @@
+{"a":5,"b":{"c":[1]}}
+{"a":1,"b":{"c":2}}
+{"a":null,"b":null}
+{"a":true,"b":true}
+{"a":3,"b":3}
+{"a":1,"b":1}
+{"a":1,"b":1}
+{"a":1,"b":1}
+{"a":1,"b":{"c":[1]}}
+{"a": Number(1), "b": Number(1)}
+{"a":1,"b":{"c":[1]}}
+[1,7]
+{"a":1,"b":{"c":[1]}}
+[7,7]
+{"a":1,"b":{"c":[1]}}
+{"a":"n","b":{"c":["n"]}}
+{"a":9,"b":{"c":[1]}}
+a
+{"a": Number(4), "b": Array [Number(2)]}
+1
+{"a": Number(1), "b": Number(0)}
+{"a": String("a"), "b": String("b")}
+{"a": String("a0"), "b": String("b1")}
+{"a": Number(1), "b": Array [Number(2), Number(3)]}
+{"a": Number(1), "b": String("b")}
+{"a": String("first"), "b": Array [Number(2)]}
+{"a": Number(1), "b": Array []}
+{"a": Number(1), "b": Null}
+{"a": Object {"x": Null}, "b": Array [Number(2)]}
+{"b": Number(7)}
+[Number(1), Array [Number(2)]]
+{"a": Null, "b": Null}
+{"a": Number(1), "b": Number(1)}
+{"q": 10}
+{"a": Number(1), "b": Array [Number(2)]}
+false
+{"a": Number(1), "b": Number(1)}

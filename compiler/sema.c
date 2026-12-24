@@ -2036,7 +2036,7 @@ static char *call(Sema *s,Expr *e) {
         static const char *const any[]={"unwrap","expect","unwrap_err","unwrap_or","is_some","is_none","is_ok","is_err",NULL};  /* code generation answers for these */
         int least,most; bool known=clack_library_args("String",name,&least,&most);
         for (int i=0;any[i];i++) known|=eq(name,any[i]);
-        if (!known) error(s,"CL3009",e->span,"String has no such method",name);
+        if (!known) { char *near=clack_near_text_method(s->a,name); error(s,"CL3009",e->span,wrap(s,"`String` has no method `",name,"`"),near?wrap(s,"Did you mean `",near,"`?"):NULL); }
     }
     if (!method && !macro && !f) count_function(s,e,target);
     if (f && !method && in_c(s,f)) { ext=f; f=NULL; }
@@ -2118,6 +2118,8 @@ static char *call(Sema *s,Expr *e) {
     if (method && unknown(whole) && !e->arg_count && eq(name,"iter_mut")) return "&mut _";  /* the borrow checker makes it `&mut target` */
     if (method && unknown(whole) && !e->arg_count && eq(name,"into_iter") && recv && *recv=='&') return recv;
     if (eq(name,"format") || (eq(name,"to_string") && (method || !target || target->path_len<2 || !eq(target->path_segs[0],"serde_json")))) return "String";
+    if (method && (eq(whole,"str") || eq(whole,"String")) && (eq(name,"to_lowercase") || eq(name,"to_uppercase") || eq(name,"to_ascii_lowercase") || eq(name,"to_ascii_uppercase") ||
+        eq(name,"replace") || eq(name,"replacen") || eq(name,"repeat") || eq(name,"to_owned"))) return "String";  /* a text of its own, whatever it was made of */
     if (eq(name,"vec")) return "Vec";
     if (!method && eq(name,"for_good__")) return e->known?wrap(s,"&mut ",type(s,e->known->inner),""):"&mut _";
     if (!method && eq(name,"to_change__")) return e->known?wrap(s,"&mut ",type(s,e->known->inner),""):"&mut _";

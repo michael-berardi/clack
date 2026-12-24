@@ -28,6 +28,7 @@ typedef struct Drop {
     StrBuf *in; size_t from, to;  /* and where that is made */
 } Drop;
 struct Jump { bool left; /* some `break` leaves it */ Expr *of, *bare; struct Jump *up; Drop *mark; Text out, on, want; Value result; struct Binding *vars; int born; };
+#include "seen_names.h"
 typedef struct Glue {
     Text type, name;
     int does;
@@ -123,6 +124,7 @@ typedef struct {
     int births;  /* how many temporaries so far */
     bool json_aside;  /* a `Json` shares what it holds, but never points to a variable */
     bool written;  /* .. with a `&` in the program */
+    SeenNames def_of,glue_of;  /* where they are in the lists */
 } CG;
 
 static bool eq(Text a, Text b) { return a && b && !strcmp(a,b); }
@@ -546,14 +548,14 @@ static Text mangled(CG *g,Text t) {
     return save(g,&b);
 }
 static Def *declare(CG *g,Text t) {
-    for (Def *d=g->defs;d;d=d->next) if (eq(d->type,t)) return d;
+    Def *there=seen(&g->def_of,t,0); if (there) return there;
     Text name=ident(g,t);
     if (strchr(t,'<') || !g->header) {  /* the headers of C have types of their own, `struct rlimit` and more: those of a program are never named like them */
         name=fmt(g,"Clack_%s",strchr(t,'<')?mangled(g,t):name);
         for (Def *d=g->defs;d;d=d->next) if (eq(d->name,name)) name=fmt(g,"%s_%d",name,++g->serial);
     }
     Def *d=arena_alloc(&g->mem,sizeof *d);
-    *d=(Def){t,name,false,false,0,g->defs}; g->defs=d;
+    *d=(Def){t,name,false,false,0,g->defs}; g->defs=d; see(&g->mem,&g->def_of,t,0,d);
     sb_printf(&g->forwards,"typedef struct %s %s;\n",name,name);
     return d;
 }
@@ -803,11 +805,11 @@ static void glue_fields(CG *g,int does,StructField *fields,int count,Text prefix
 }
 static Text glue(CG *g,Text t,int does) {
     bool clone=does==CLONE || does==LOOK;
-    for (Glue *p=g->glue;p;p=p->next) if (eq(p->type,t) && p->does==does) return p->name;
+    Glue *there=seen(&g->glue_of,t,does); if (there) return there->name;
     Text name=fmt(g,"cl_%s_%s",does==LOOK?"look":clone?"clone":does==OWN?"own":"drop",mangled(g,t)),ct=ctype(g,t);
     for (Glue *p=g->glue;p;p=p->next) if (eq(p->name,name)) name=fmt(g,"%s_%d",name,++g->serial);
     Glue *p=arena_alloc(&g->mem,sizeof *p);
-    *p=(Glue){t,name,does,g->glue}; g->glue=p;
+    *p=(Glue){t,name,does,g->glue}; g->glue=p; see(&g->mem,&g->glue_of,t,does,p);
     /* Publish a prototype first: e.g. a tree can own a Vec of trees. */
     Text sig=fmt(g,"static %s %s(%s %ssrc%s)",clone?ct:"void",name,ct,clone?"":"*",does==OWN?", bool mine":"");
     sb_printf(&g->protos,"%s;\n",sig);
@@ -2010,6 +2012,7 @@ bool clack_library_args(Text of,Text name,int *least,int *most) {
         }
     return false;
 }
+#include "no_method.h"
 /* Whether some type of the library has a method of this name. */
 bool clack_is_library_method(Text name) {
     int a,b;
@@ -2831,6 +2834,7 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
             return unit();
         }
     }
+    int least,most; if (!clack_library_args(map?"Map":"Vec",n,&least,&most)) { no_method(g,e,x.type,n); return unit(); }
     Value a=unit();
     if (open_itself(et) && e->arg_count && (eq(n,"push") || eq(n,"insert") || eq(n,"set") || eq(n,"resize"))) {  /* a `&x` that goes in stays a reference */
         Expr *in=e->args[e->arg_count-1];
@@ -2988,7 +2992,7 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
         }
         return opt;
     }
-    error(g,e->span,fmt(g,"unknown container method '%s'",n));
+    no_method(g,e,x.type,n);
     return unit();
 }
 static Value format_args(CG *g,Expr *e,int start,Text onto);
@@ -3268,6 +3272,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
         return local(g,v,fmt(g,"%s.%s ? %s.%s : %s",s,option(t)?"is_some":"is_ok",s,option(t)?"val":"ok",a.code));
     }
     if ((option(t) || result(t)) && !eq(n,"clone")) {
+        Nearest near=nearest_method(g,t,n); if (!x.given && near.best && !eq(near.best,n) && !clack_is_library_method(n)) { no_method(g,e,t,n); return unit(); }
         x=eq(n,"to_string")?unwrapped(g,x,e,false):given(g,x,e,NULL); t=x.type; s=x.code;  /* their one method that is the value's own */
     }
     if (eq(n,"to_string") && !string(t)) return as_string(g,x,NULL);
@@ -3300,7 +3305,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
         }
         return binary(g,e,op,a,b,true);
     }
-    error(g,e->span,fmt(g,"cannot resolve method %s.%s",t,n));
+    no_method(g,e,t,n);
     return open_itself(t)?val(open_type(g,e,90,"i64"),"0"):unit();  /* what it gives is known once its value is, in another turn */
 }
 
@@ -4042,6 +4047,13 @@ static bool goes_nowhere(const Expr *e) {
     if (e && (e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE)) { if (e->tail_expr) return goes_nowhere(e->tail_expr); const Stmt *st=e->stmt_count?e->stmts[e->stmt_count-1]:NULL; return st && st->kind!=STMT_LET && goes_nowhere(st->expr); }
     return e && eq(e->resolved_type,"!");
 }
+/* What was declared since these were the last ones is thrown away. */
+static void forget_since(CG *g,Def *defs,Glue *glue) {
+    for (Def *d=g->defs;d && d!=defs;d=d->next) unsee(&g->def_of,d->type,0);
+    for (Glue *p=g->glue;p && p!=glue;p=p->next) unsee(&g->glue_of,p->type,p->does);
+}
+/* `tried` was a copy of g, whose buffers are thrown away: what it looked up stays known, but not what it declared. */
+static void after_trying(CG *g,CG *tried) { forget_since(tried,g->defs,g->glue); g->def_of=tried->def_of; g->glue_of=tried->glue_of; }
 /* What a `here` block gives. Where nothing around it tells, its exits and its end do: it is written into buffers that are thrown away. */
 static Text here_type(CG *g,Expr *e,Text want) {
     Text t=e->closure_ret?opened(g,type(g,e->closure_ret),e->closure_ret,false):NULL;
@@ -4053,7 +4065,7 @@ static Text here_type(CG *g,Expr *e,Text want) {
     p.return_mark=p.drops; p.ret="()"; p.out_label=p.leaving=p.result_name="cl_none"; p.dead=false;
     e->here=false; Value tail=block(&p,e,NULL); e->here=true;
     if (!p.dead && !goes_nowhere(e)) p.probed=both(&p,tail.type,p.probed);  /* `.. panic!()` at its end gives nothing: its exits do */
-    g->mem=p.mem; g->mir_of=p.mir_of; g->mir_cap=p.mir_cap; g->open=p.open; g->learnt|=p.learnt; g->serial=p.serial;
+    after_trying(g,&p); g->mem=p.mem; g->mir_of=p.mir_of; g->mir_cap=p.mir_cap; g->open=p.open; g->learnt|=p.learnt; g->serial=p.serial;
     sb_free(&p.forwards); sb_free(&p.types); sb_free(&p.protos); sb_free(&p.helpers); sb_free(&p.body);
     t=p.probed?settled(g,p.probed):"()";
     if (strstr(t,"i64$")) return t;
@@ -4492,7 +4504,8 @@ static bool gives_own_text(const Expr *e) {
 }
 static Value branch(CG *g,Expr *e,Text want) {
     bool match=e->kind==EXPR_MATCH; MatchArm *arms=e->arms;
-    if ((!want || eq(want,"&_") || eq(want,"&String")) && (gives_view(e) || (want!=g->ret && gives_own_text(e)))) want="String";  /* each arm gives the text itself: a pointer to a part would be to what ends with its arm */
+    Text asked=want;
+    if ((!want || eq(want,"&_") || eq(want,"&String")) && (e->own_arms || gives_view(e) || (want!=g->ret && gives_own_text(e)))) want="String";  /* each arm gives the text itself: a pointer to a part would be to what ends with its arm */
     else if (match && eq(want,"&_") && gives_part(e)) want=NULL;
     if (!match && !e->else_branch) want="()";
     Value out=unit(),matched=unit();
@@ -4564,6 +4577,7 @@ static Value branch(CG *g,Expr *e,Text want) {
         Expr *sub=match?arm->body:i?e->else_branch:e->then_branch;
         if (stored) { sub->stmts++; sub->stmt_count--; }
         Value a=block(g,sub,want);
+        if (i && eq(out.type,"&String") && eq(a.type,"String") && !e->own_arms && (!asked || eq(asked,"&_"))) { e->own_arms=true; g->learnt=true; }  /* `{ let b = v[0]; b }`: the name ends with the arm, so all of them give a text of their own, and the function is written again */
         if (a.code && a.code==g->made_ref) { error(g,last_of(sub)->span,fmt(g,"type mismatch: another arm gives a reference, `%s`, and this one a value",a.type)); g->made_ref=NULL; }
         if (stored) { sub->stmts--; sub->stmt_count++; }
         if (!empty(a.type) && !empty(want)) {
@@ -5361,7 +5375,7 @@ static Text body_type(CG *g,Item *task) {
     t.forwards=t.types=t.protos=t.helpers=t.body=(StrBuf){0}; t.out=&t.body; t.diags=NULL; t.queued=NULL; t.indent=0; t.probing=true; t.probed=NULL;
     t.jumps=NULL; t.fills=NULL; t.sure=NULL; t.tallies=NULL; t.loop_mark=NULL; t.loops=0; t.arm=t.guard=t.from=NULL; t.window=t.lent=false;  /* nothing of the loops and matches around it */
     emit_once(&t,task,g->owner);
-    g->mem=t.mem; g->mir_of=t.mir_of; g->mir_cap=t.mir_cap;  /* what was made stays */
+    after_trying(g,&t); g->mem=t.mem; g->mir_of=t.mir_of; g->mir_cap=t.mir_cap;  /* what was made stays */
     sb_free(&t.forwards); sb_free(&t.types); sb_free(&t.protos); sb_free(&t.helpers); sb_free(&t.body);
     Text found=settled(&t,t.probed);
     g->mem=t.mem;
@@ -5858,6 +5872,7 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
         if (!g->learnt) for (Open *o=g->open;o;o=o->next) if (!o->type) o->type=o->otherwise;
         diag_free(&said);
         for (int i=0;i<5;i++) if ((parts[i]->len=was[i]),parts[i]->data) parts[i]->data[was[i]]=0;
+        forget_since(g,defs,glue);
         g->all_kept=all_kept; g->defs=defs; g->glue=glue; g->shows=shows; g->writers=writers; g->readers=readers; g->ops=ops; g->serial=serial;  /* what was cut off is written again */
         for (Def *d=defs;d;d=d->next) if (d->at>was[1]) d->complete=false;
     }
@@ -6083,7 +6098,7 @@ static void entry(CG *g) {
     g->indent--; line(g,"}");
 }
 static void generate(CG *g,StrBuf *out,bool header) {
-    g->header=header; g->defs=NULL; g->out=&g->body; g->needs_rt=!header;
+    g->header=header; g->defs=NULL; g->def_of=(SeenNames){0}; g->out=&g->body; g->needs_rt=!header;
     const SemaProgram *p=g->p;
     for (int i=0;i<p->struct_count;i++) {
         Item *it=p->all_structs[i];

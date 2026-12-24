@@ -433,6 +433,8 @@ struct Expr {
     size_t str_len;
     char *num_suffix;
     bool lent_cut;        /* one of a list, after a `&`: the borrow checker keeps the list as it is meanwhile, and nothing is copied */
+    bool own_arms;          /* an `if` or `match`: one arm gives a text of its own, so all do */
+    bool in_loop;           /* `m.iter_mut()` that a `for` goes over */
     bool of_range;        /* `x[a..b]`, which is written as x.slice(a, b): a new value, not the place */
     char **path_segs;
     int path_len;
@@ -681,6 +683,7 @@ struct Item {
     int field_count;
     bool is_linear;
     bool is_repr_c;
+    const char *repr;       /* `#[repr(u8)]`: the type of the number of a variant */
     bool is_copy;
     /* Enum */
     bool numbered;          /* a variant says its number: that is not its place among them */
@@ -714,7 +717,6 @@ struct Item {
     bool swaps;             /* a function of the library that exchanges what its two `&mut` point to */
     bool captures, lends, trusted;  /* a closure; one that was made with something in it that may be gone before the program ends, though its type says `'static`; whether mir.c went by that type */
     bool found_out;         /* a type that generic.c made: what its parts are was found out, and a `'static` in there promises nothing */
-    bool of_text;           /* closures.c: a method that a text has */
     bool is_text;           /* a type of the library that is a text to the later stages: Path, OsStr */
     bool is_pointer;        /* one that stands for what is in it, as Box does: Arc, MutexGuard */
     bool for_static;        /* it makes the first value of a `static`: what is lent in there lasts */
@@ -1067,6 +1069,7 @@ bool clack_empty_list(const Expr *e);  /* `[]` */
 bool clack_lasts(const SemaProgram *p,const Expr *e,bool (*local)(void *,const Expr *),void *at);
 bool clack_type_lasts(const SemaProgram *p,const TypeExpr *t);
 bool clack_library_args(const char *of,const char *name,int *least,int *most);
+char *clack_near_text_method(Arena *a, const char *name);
 bool clack_is_library_method(const char *name);
 const char *clack_library_fn(const char *path);  /* the full name of the library function a path means, or NULL */
 bool clack_codegen_c(const SemaProgram *sema, const MirProgram *mir,

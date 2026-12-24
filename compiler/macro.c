@@ -270,9 +270,10 @@ static void put(Expansion *x, Token t) {
     }
     out->items[out->count++] = t;
 }
+enum { MARKED = 1 };
 static void put_mark(Expansion *x, TokenKind kind, Span at) {
     const char *s = token_kind_name(kind);
-    put(x, (Token){.kind = kind, .span = at, .text = s, .len = strlen(s)});
+    put(x, (Token){.kind = kind, .span = at, .text = s, .len = strlen(s), .int_val = MARKED});  /* no `(` of the program: `stringify!` leaves it out */
 }
 
 /* A variable that the macro's own text makes must not take the place of one of the caller's, nor the other way round. */
@@ -529,10 +530,15 @@ const ClackMacro *clack_macro_used(Arena *arena, const TokenList *file, int file
 
 /* ---- Macros that give a constant ---- */
 char *clack_stringify(Arena *arena, const Token *t, int from, int to) {
-    StrBuf sb = {0};
+    StrBuf sb = {0}; const Token *last = NULL;
     for (int i = from; i < to; ++i) {
-        if (i > from && t[i].span.start != t[i - 1].span.end) sb_push_char(&sb, ' ');
-        if (t[i].kind == TOK_STR_LIT) sb_push_json_str(&sb, arena_strndup(arena, t[i].text, t[i].len));
+        if ((t[i].kind == TOK_LPAREN || t[i].kind == TOK_RPAREN) && t[i].int_val == MARKED) continue;
+        if (last && t[i].span.start != last->span.end) sb_push_char(&sb, ' ');
+        last = &t[i];
+        const SourceFile *of = exports.ss && t[i].span.file_id >= 0 && t[i].span.file_id < exports.ss->count ? &exports.ss->files[t[i].span.file_id] : NULL;
+        bool quoted = t[i].kind == TOK_STR_LIT || t[i].kind == TOK_CHAR_LIT || (of && of->data && (size_t)t[i].span.start + 1 < of->len && !strncmp(of->data + t[i].span.start, "b'", 2));
+        if (quoted && of && of->data && t[i].span.start < t[i].span.end && (size_t)t[i].span.end <= of->len) sb_push_len(&sb, of->data + t[i].span.start, (size_t)(t[i].span.end - t[i].span.start));  /* as it is written */
+        else if (t[i].kind == TOK_STR_LIT) sb_push_json_str(&sb, arena_strndup(arena, t[i].text, t[i].len));
         else if (t[i].kind == TOK_CHAR_LIT) { sb_push_char(&sb, '\''); sb_push_len(&sb, t[i].text, t[i].len); sb_push_char(&sb, '\''); }
         else sb_push_len(&sb, t[i].text, t[i].len);
     }
