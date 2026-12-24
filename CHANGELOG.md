@@ -6,9 +6,16 @@
 - **Typed JSON as in Rust:** `#[derive(Serialize, Deserialize)]` with the `#[serde(..)]` attributes, `serde_json::from_str`, `to_string`, `to_value` and the like, `serde_json::Value`, `Map` and `json!`. Output, error text, line and column are those of serde_json. Nothing has to be added to a project.
 - `T: Serialize` and `T: DeserializeOwned` as bounds, `impl Serialize` and `impl Deserialize` of your own, and `serialize_with`, `deserialize_with` and `with`.
 - `r#type` and other names that are words of the language.
+- **`async fn`, `async` blocks and `.await`,** as ordinary code that waits where it stands, and **`std::task`**: `spawn`, `spawn_blocking`, `timeout`, `join`, `abort`, `is_finished`, with `join!` and `select!`. A task that is aborted, or whose time is up, leaves at its next waiting point and releases what it holds. Waits on sockets, processes, channels, sleeps and HTTP requests are cut short. [What differs from tokio](docs/async.md). `?` and `return` in an `async` block go to its end. A panic in a task is an `Err` for who waits for it, and the program goes on. Closures and chains work in tasks, and tasks in closures; `std::thread::spawn(move || ..)` is a task, too. A `#[linear]` value is checked through all of them.
+- **Channels of any type and semaphores for tasks**: `std::task::mpsc`, `oneshot`, `broadcast`, `watch` and `Semaphore`, with tokio's names. What a task still holds of them when it panics is released.
+- **`http::send`** with time limits, bearer and basic authorization, query and form fields, redirects, `https_only`, a size limit and downloads to a file. `HttpResponse` has a new field, `error_kind`, which tells time-outs, connection failures, TLS failures and error statuses apart.
+- `#[tokio::test]` marks a test.
+- **A [libc](library/libc) package:** the calls, constants and structs of the C library that programs use, under the names of Rust's `libc` crate, for macOS and Linux on arm64 and x86_64. Every call needs `unsafe`. A test compares them with what the C compiler says.
+- `#[link_name("symbol")]` on a declaration in `extern "C"` gives it another name in C, so that one symbol can have several signatures, as `objc_msgSend` does. Such a function takes `&str` as a `const char *` (a NUL byte inside is refused), `&Vec<u8>` and other lists of numbers as a pointer to them, and `fn(..)` as a callback: the name of a function of the program that takes and returns those numbers.
 - **Closures and iterator chains, as in Rust** ([guide](docs/guide.md#closures)): `v.iter().filter(|x| ..).map(|x| ..).collect()`, the closure methods of `Option`, `Result`, lists, maps and text, closures in variables, and functions that take one (`impl Fn(..)`, `&dyn Fn(..)`). The compiler writes them out as plain loops, and the borrow checker applies its rules to what they do.
 - **Closures that are kept** ([guide](docs/guide.md#closures-that-are-kept)): in a `Box<dyn Fn(..)>`, a struct or a list, returned as `impl Fn(..)`, as an `fn(A) -> B`, and in functions that call themselves. A closure that is only called is still written out and costs nothing.
-- **`std::thread::spawn(move || ..)`** with a `JoinHandle`. A closure that borrows something is refused there.
+- **`std::thread::spawn(move || ..)`** with a `JoinHandle`: one kind of handle for threads and tasks. A closure that borrows something is refused there, and a panic is an `Err` for who joins it.
+- **Generic code with tasks:** `async` functions, tasks, channels and handles of type parameters, and closures that are values in tasks and channels.
 - An iterator of your own has the adapters `filter_map`, `flat_map`, `take_while`, `skip_while`, `map_while`, `step_by`, `inspect`, `peekable` and `by_ref`, and can be collected into a `Result`, an `Option`, a `String` or a `Map`.
 - `.and_then(Value::as_str)`, `.map(Into::into)`, `.map(i64::abs)` and `collect::<Result<Vec<_>, _>>()` find their types.
 - `as_ref()`, `as_mut()` and `as_deref()` of an `Option` or a `Result`, and `for x in option`.
@@ -21,18 +28,28 @@
 - **`#[cfg]`, `#[cfg_attr]` and `cfg!`** for the system, the processor, `test`, `debug_assertions` and features. `--features a,b` turns features on; `[features] default = [..]` in `clack.toml` names those that are on. What is left out must parse, and is then forgotten.
 - **Text of bytes:** `b"..."`, `br"..."`, `c"..."`, and raw names such as `r#type`.
 - **Macros:** `concat!`, `env!`, `option_env!`, `stringify!`, `line!`, `column!`, `file!`, `module_path!`, `include_bytes!`, `compile_error!`, `dbg!`, `format_args!`, `write!`, `writeln!`, `debug_assert_eq!` and `debug_assert_ne!`.
-- `#[ignore]`, `#[should_panic]` and `#[should_panic(expected = "..")]` in `clack test`; `#[path = ".."] mod`, and modules in `name/mod.rs`; `*const T`, `*mut T` and `extern "C" fn` are read in types.
+- `#[ignore]`, `#[should_panic]` and `#[should_panic(expected = "..")]` in `clack test`; `#[path = ".."] mod`, and modules in `name/mod.rs`; `extern "C" fn` is read in types.
+- **`*const T` and `*mut T`** are addresses that only C follows. `ptr::null()`, `p.is_null()` and casts between them work. `v.as_mut_ptr()` and `&mut x as *mut T` can be written right in the argument of a C function; keeping such an address, or `*p`, is refused.
 
 ### Changed
+- HTTP connections use TLS 1.2 or newer, and an address with a control character or a space in it is refused.
 - **A `match` that can miss a value is refused** (`CL3004`). Tuples, numbers, text and lists were not checked, and the program stopped when no arm fitted. **Add `_` or the missing cases.**
 - **A `let` whose pattern does not always fit is refused.** `let Some(x) = o;` gave an empty value when `o` was `None`.
 - A `match` that only copies, such as `Some(n)` of an `Option<i64>`, no longer uses up what it matches.
 - **`#[cfg(..)]` is obeyed.** It was read and ignored, so `#[cfg(test)]` code was part of every build. It is now part of `clack test` only.
+- **`clack check` refuses names that nothing has:** `package::NAME`, `module::NAME`, `Enum::Case` and `use package::name`. Some of these failed only in `clack build` before, and an unused `use` not at all.
+- `&x as usize` is refused. It gave the value of `x`.
 - As in Rust, a block ends a `match` arm: `{ .. }` followed by `(a, b) =>` is no longer read as a call.
 
 ### Fixed
+- `?` in a closure or an `async` block converts the error with `From` where only the end of the block says its type. It gave the unconverted error.
+- `return Ok(true)` in a function that returns a `Result<i64, _>` is refused. It gave `Ok(1)`.
+- `let Pair { a, b } = p;` of a generic struct.
 - `s.find("x")?` went on with `-1` where there was nothing to find. It now returns `None`.
-- `let x = loop { break 4; };` did not work: the value of `break` was lost.
+- **A `#[linear]` value is checked where its type is only inferred** (soundness). `let t = mk()?;` and then nothing was accepted; so were values held in an `Option`, `Result`, list, tuple, enum or struct field, bound by a `match`, or handed out by a `for` loop. All of these are refused now, and so are copying such a value, writing over it, and leaving a loop over such values early. A struct that holds one is used up once each of them has been taken out. Reading a field of one is no longer reported as a second value that is never used. The rules hold through patterns, guards, labels, `break value`, `let`-`else`, `if let` chains and closures. Methods of the library that would lose or copy one, such as `unwrap_or`, are refused.
+- `drop(x)` now builds, and releases what x holds at once; it passed the checks and then failed in the C backend.
+- **A loop without `break` never ends,** so it fits any type: `fn f() -> Result<i64, String> { loop { return Ok(1); } }` no longer fails with `CL3003`. A `loop` left with `break value` has that value, and builds; the value was thrown away before.
+- `?` on a `Result` with a linear value in it, inside a closure or an `async` block, was refused although the value was used.
 - A guard that said no still used up the matched value.
 - An arm after an arm that is a block can start with `(` or `[`.
 - `{:?}` could stop the build with `call to undeclared function 'cl_show_..'`.

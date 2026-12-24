@@ -1,0 +1,9 @@
+abort or finish: 300
+select! took each once: 10
+in order under time limits: 50
+never more than was sent: true true
+panicked 18, permits 2
+Err("task panicked: index out of bounds: index 1 >= length 0")
+true true
+answers: 100
+all heard all: 8 true

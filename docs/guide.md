@@ -187,6 +187,10 @@ The same on Linux, in Debian 13 on that Mac:
 
 [Raw results](../bench/results/programs-apple-silicon-arm64.json) · [Programs](../bench/suite) · `python3 bench/suite/run_suite.py`
 
+## async, tasks and HTTP
+
+`async fn`, `.await`, `task::spawn`, `task::timeout`, `join!` and `select!` build without an event loop: a task is a thread. `std::http` covers what most clients of web services need. See [async, tasks and HTTP](async.md), including where it differs from tokio and reqwest.
+
 ## Closures
 
 Closures and iterator chains are written as in Rust and mean the same:
@@ -242,7 +246,7 @@ There is one rule: **a closure that is only called is written out, and one that 
 - **A value** is a struct with what the closure uses from around it. It is released once, and what it borrows is checked as in any struct. `move` makes that its own.
 - **`Box<dyn Fn(..)>`, `&dyn Fn(..)` and `fn(..) -> ..`** are one of the closures and functions that the program gives as one. A call picks the right one with a `match`, not through a pointer.
 - **`Fn`, `FnMut`, `FnOnce`** mean what they mean in Rust. A closure that changes what it holds is refused where an `Fn` is asked for, and one that gives it away can be called once.
-- **`std::thread::spawn(move || ..)`** gives a `JoinHandle<T>` with `join` and `is_finished`. What the closure holds must be its own: anything borrowed is refused, except text that is written in the program. A panic in a thread ends the program, so `join` never gives an `Err`.
+- **`std::thread::spawn(move || ..)`** gives a `JoinHandle<T>` with `join`, `is_finished` and `abort`, the same as [`task::spawn`](async.md). What the closure holds must be its own: anything borrowed is refused, except text that is written in the program. A panic in there is an `Err` for who joins it, and the program goes on.
 
 An iterator of your own (`impl Iterator for T`) has `map`, `filter`, `filter_map`, `flat_map`, `take_while`, `skip_while`, `map_while`, `step_by`, `inspect`, `enumerate`, `zip`, `chain`, `take`, `skip`, `peekable` and `by_ref`, and ends in `collect`, `sum`, `fold`, `reduce`, `find`, `find_map`, `position`, `any`, `all`, `count`, `last`, `nth`, `min`, `max` (also `_by` and `_by_key`), `partition` or a `for` loop. These run step by step.
 

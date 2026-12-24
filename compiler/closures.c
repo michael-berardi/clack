@@ -333,6 +333,12 @@ static void copy_names(X *x,Expr *r,const Subst *s) {
     if (changed) { Expr *text=arena_alloc(x->a,sizeof(*text)); *text=*r->args[at]; text->str_val=arena_strndup(x->a,b.data,b.len); text->str_len=b.len; r->args[at]=text; }
     sb_free(&b);
 }
+/* The body of a task is a function; a copy of it is another one. */
+static void copy_task(X *x,Expr *r,const Item *from) {
+    Item *it=arena_alloc(x->a,sizeof(*it)); size_t n=strlen(from->name)+16; *it=*from;
+    it->name=arena_alloc(x->a,n); snprintf(it->name,n,"%s_%d",from->name,++*x->v->serial); it->source_name=it->name;
+    it->params=NULL; it->param_count=0; it->ret_type=copy_type(x,from->ret_type); it->body=r->rhs; r->task=it;
+}
 static Expr *copy(X *x,Expr *e,const Subst *s) {
     if (!e) return NULL;
     if (plain_ident(e)) {
@@ -345,7 +351,7 @@ static Expr *copy(X *x,Expr *e,const Subst *s) {
     }
     Expr *r=arena_alloc(x->a,sizeof(*r)); *r=*e;
     if (x->ready) r->span=x->at;
-    r->resolved_type=e->kind==EXPR_INT || e->kind==EXPR_FLOAT?e->resolved_type:NULL; r->full=NULL; r->checked=r->window=false; r->exits=NULL; r->exit_count=0;
+    r->resolved_type=e->kind==EXPR_INT || e->kind==EXPR_FLOAT?e->resolved_type:NULL; r->full=NULL; r->checked=r->window=false; r->exits=NULL; r->exit_count=0; r->here_type=NULL;
     if (e->path_len) { r->path_segs=arena_alloc(x->a,sizeof(char *)*(size_t)e->path_len); memcpy(r->path_segs,e->path_segs,sizeof(char *)*(size_t)e->path_len); }
     if (x->other && plain_ident(e) && (x->v->local(x->v->sema,name_of(e),NULL) || x->v->held(x->v->sema,name_of(e)))) r->names_item=true;
     if (x->self) {
@@ -368,6 +374,7 @@ static Expr *copy(X *x,Expr *e,const Subst *s) {
         if (e->closure_param_count) r->closure_params=arena_alloc(x->a,sizeof(Param)*(size_t)e->closure_param_count);
         for (int i=0;i<e->closure_param_count;i++) { r->closure_params[i]=e->closure_params[i]; r->closure_params[i].type=copy_type(x,e->closure_params[i].type); r->closure_params[i].pat=copy_pattern(x,e->closure_params[i].pat,&in); }
         r->rhs=r->then_branch=r->tail_expr=copy(x,e->rhs,in); r->lhs=NULL;
+        if (e->task) copy_task(x,r,e->task);
         return r;
     }
     if (e->kind==EXPR_SORT) {
@@ -1082,7 +1089,11 @@ static Expr *collected(X *x,Chain *c) {
     loops(x,c,c->first,&end);
     x->cur=cur; x->loops=depth; x->home=was; return id(x,end.a);
 }
-static void become(Expr *e,Expr *b) { Span at=e->span; b->loose=b->kind==EXPR_BLOCK && !b->here; TypeExpr *want=e->want; *e=*b; e->span=at; if (!e->want) e->want=want; }
+static void become(Expr *e,Expr *b) {
+    Span at=e->span; b->loose=b->kind==EXPR_BLOCK && !b->here; TypeExpr *want=e->want; bool awaited=e->awaited,scope=e->stop_scope;
+    *e=*b; e->span=at; if (!e->want) e->want=want;
+    e->awaited|=awaited; e->stop_scope|=scope;  /* what was written after the call, or around it, stays */
+}
 static X *start(const ClosureEnv *v,Expr *e) {
     X *x=arena_alloc(v->a,sizeof(*x)); *x=(X){.v=v,.a=v->a,.at=e->span};
     x->cur=block(x); x->first.ahead=x->cur; x->home=&x->first; return x;
@@ -1104,7 +1115,10 @@ static int gives(Expr *e) {
 }
 /* `let mut it = v.iter();` that `next()` and the like are called on later: a list of what is still to come, the next one last. */
 static const char *const steps[]={"next","peek","next_if","next_back","by_ref",NULL};
-static bool steps_on(X *x,Expr *e,void *name) { (void)x; return e->kind==EXPR_METHOD_CALL && one_of(e->method_name,steps) && is_var(receiver(e),name); }
+static bool steps_on(X *x,Expr *e,void *name) {
+    if (e->kind==EXPR_CLOSURE && e->task) return within(x,e->rhs,steps_on,name);
+    return e->kind==EXPR_METHOD_CALL && one_of(e->method_name,steps) && is_var(receiver(e),name);
+}
 bool clack_hold_chain(const ClosureEnv *v,Expr *e,const char *name,Expr *in,int from) {
     X *x=start(v,e); bool any=false;
     Expr rest={.kind=EXPR_BLOCK,.stmts=in->stmts+from,.stmt_count=in->stmt_count-from,.tail_expr=in->tail_expr};

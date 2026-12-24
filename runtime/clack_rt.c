@@ -185,12 +185,9 @@ void clack_panic(const char *msg, const char *file, int line) {
     clack_panic_fmt(file, line, "%s", msg ? msg : "panic");
 }
 
-void clack_panic_fmt(const char *file, int line, const char *fmt, ...) {
+static void say_panic(const char *file, int line, const char *fmt, va_list ap) {
     fprintf(stderr, "%s:%d: panic: ", file ? file : "<unknown>", line);
-    va_list ap;
-    va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
-    va_end(ap);
     fputc('\n', stderr);
 #ifdef CLACK_HAS_BACKTRACE
     const char *bt = getenv("CLACK_BACKTRACE");
@@ -204,6 +201,27 @@ void clack_panic_fmt(const char *file, int line, const char *fmt, ...) {
         }
     }
 #endif
+    fflush(stderr);
+}
+
+void clack_panic_fmt(const char *file, int line, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    say_panic(file, line, fmt, ap);
+    va_end(ap);
+    if (clack_stop_ops) {
+        char message[512];
+        va_start(ap, fmt);
+        vsnprintf(message, sizeof message, fmt, ap);
+        va_end(ap);
+        clack_stop_ops->panicked(message);
+    }
+    abort();
+}
+
+/* What cannot be left behind, as a lock of the runtime that is held or no memory, ends the program. */
+void clack_fatal(const char *msg) {
+    fprintf(stderr, "fatal: %s\n", msg);
     fflush(stderr);
     abort();
 }
@@ -229,14 +247,14 @@ static size_t size_mul(size_t a, size_t b) {
 void *clack_realloc(void *ptr, size_t n) {
     REQUIRE(n <= PTRDIFF_MAX, "allocation too large");
     void *p = realloc(ptr, n ? n : 1);
-    REQUIRE(p != NULL, "out of memory");
+    if (CLACK_UNLIKELY(!p)) clack_fatal("out of memory");
     return p;
 }
 
 void *clack_alloc(size_t n) {
     REQUIRE(n <= PTRDIFF_MAX, "allocation too large");
     void *p = malloc(n ? n : 1);
-    REQUIRE(p != NULL, "out of memory");
+    if (CLACK_UNLIKELY(!p)) clack_fatal("out of memory");
     return p;
 }
 
@@ -244,7 +262,7 @@ void *clack_calloc(size_t count, size_t size) {
     size_t n = size_mul(count, size);
     REQUIRE(n <= PTRDIFF_MAX, "allocation too large");
     void *p = calloc(1, n ? n : 1);
-    REQUIRE(p != NULL, "out of memory");
+    if (CLACK_UNLIKELY(!p)) clack_fatal("out of memory");
     return p;
 }
 
@@ -1246,10 +1264,23 @@ ClackVec clack_str_to_bytes(ClackString s) {
 
 /* ---- OS-entropy-seeded SipHash-1-3 (HashDoS-proof O(1) map indexing), as in Rust's and Python's maps ---- */
 static uint64_t g_sip_k0 = 0, g_sip_k1 = 0;
+#ifdef CLACK_OS_WINDOWS
 static volatile int g_sip_ready = 0;
+#else
+static atomic_int g_sip_ready = 0;  /* 1: a thread is making the seed */
+#endif
 
 static void sip_init_seed(void) {
+#ifdef CLACK_OS_WINDOWS
     if (g_sip_ready) return;
+#else
+    if (CLACK_LIKELY(atomic_load_explicit(&g_sip_ready, memory_order_acquire) == 2)) return;
+    int none = 0;
+    if (!atomic_compare_exchange_strong(&g_sip_ready, &none, 1)) {
+        while (atomic_load_explicit(&g_sip_ready, memory_order_acquire) != 2) sched_yield();
+        return;
+    }
+#endif
     uint64_t keys[2] = {0, 0};
 #if defined(__APPLE__)
     arc4random_buf(keys, sizeof keys);
@@ -1267,7 +1298,11 @@ static void sip_init_seed(void) {
 #endif
     g_sip_k0 = keys[0];
     g_sip_k1 = keys[1];
+#ifdef CLACK_OS_WINDOWS
     g_sip_ready = 1;
+#else
+    atomic_store_explicit(&g_sip_ready, 2, memory_order_release);
+#endif
 }
 
 static inline uint64_t sip_rotl(uint64_t x, int b) { return (x << b) | (x >> (64 - b)); }
@@ -3874,7 +3909,8 @@ static void run_child(ClackString program, ClackVec args, ClackString cwd,
     for (size_t i = 0; i < args.len; ++i) argv[i + 1] = (char *)c_str(((ClackString *)args.data)[i]);
     int pipes[3][2];
     int made = 0;
-    bool timed = timeout_ms > 0;
+    bool stoppable = clack_stoppable();
+    bool timed = timeout_ms > 0 || stoppable;
     while (atomic_flag_test_and_set(&launch_lock)) sched_yield();
     while (made < 3 && make_pipe(pipes[made])) ++made;
     int64_t start = timed ? clack_time_monotonic_ns() : 0;
@@ -3909,7 +3945,8 @@ static void run_child(ClackString program, ClackVec args, ClackString cwd,
      * The third pipe closes on exec; a written errno distinguishes launch
      * failure from a successful launch returning exit code 127. */
     if (timed) setpgid(child, child);
-    struct pollfd fds[3];
+    struct pollfd fds[4];
+    fds[3] = (struct pollfd){stoppable ? clack_stop_ops->wake_fd() : -1, POLLIN, 0};
     for (int i = 0; i < 3; ++i) fds[i] = (struct pollfd){pipes[i][0], POLLIN, 0};
     int active = 3, launch_error = 0, status = 0;
     bool expired = false, captured = true;
@@ -3924,12 +3961,20 @@ static void run_child(ClackString program, ClackVec args, ClackString cwd,
                 if (waited < 0 && errno == EINTR) continue;
                 if (waited) break;
             }
-            int64_t left = timeout_ms - (clack_time_monotonic_ns() - start) / 1000000;
-            if (left <= 0) { expired = true; break; }
+            int64_t left = -1;
+            if (timeout_ms > 0) {
+                left = timeout_ms - (clack_time_monotonic_ns() - start) / 1000000;
+                if (left <= 0) { expired = true; break; }
+            }
+            if (stoppable) {
+                if (clack_stop_ops->giving_up()) { expired = true; break; }
+                int64_t deadline = clack_stop_ops->left_ms();
+                if (deadline >= 0 && (left < 0 || deadline < left)) left = deadline;
+            }
             delay = left > INT_MAX ? INT_MAX : (int)left;
-            if (!active && delay > 2) delay = 2;
+            if (!active && (delay < 0 || delay > 2)) delay = 2;
         }
-        if (poll(fds, 3, delay) < 0) {
+        if (poll(fds, stoppable ? 4 : 3, delay) < 0) {
             if (errno == EINTR) continue;
             captured = false;
             break;
@@ -4135,7 +4180,38 @@ int64_t clack_time_monotonic_ns(void) {
 #endif
 }
 
+const ClackStopOps *clack_stop_ops;
+
+bool clack_wait_fd(int fd, bool for_write, int64_t timeout_ms) {
+#ifdef CLACK_OS_WINDOWS
+    return fd >= 0;
+#else
+    bool stoppable = clack_stoppable();
+    if (!stoppable && timeout_ms < 0) return true;
+    int64_t start = clack_time_monotonic_ns();
+    /* The first look does not wait: what is there already is taken even when the time is up. */
+    for (int64_t left = 0;;) {
+        if (stoppable && clack_stopped()) return false;
+        struct pollfd p[2] = {{fd, (short)(for_write ? POLLOUT : POLLIN), 0},
+                              {stoppable ? clack_stop_ops->wake_fd() : -1, POLLIN, 0}};
+        int n = poll(p, 2, left > INT_MAX ? INT_MAX : (int)left);
+        if (n < 0 && errno != EINTR) return true; /* let the call report it */
+        if (n > 0 && p[0].revents) return true;
+        left = -1;
+        if (timeout_ms >= 0) {
+            left = timeout_ms - (clack_time_monotonic_ns() - start) / 1000000;
+            if (left <= 0) return false;
+        }
+        if (!stoppable) continue;
+        if (clack_stop_ops->giving_up()) return false;
+        int64_t deadline = clack_stop_ops->left_ms();
+        if (deadline >= 0 && (left < 0 || deadline < left)) left = deadline;
+    }
+#endif
+}
+
 void clack_time_sleep_ms(int64_t ms) {
+    if (ms > 0 && clack_stoppable()) { clack_stop_ops->nap(ms); return; }
     while (ms > 0) {
         int64_t part = ms > 86400000 ? 86400000 : ms;
 #ifdef CLACK_OS_WINDOWS
@@ -4569,16 +4645,19 @@ static ClackPipeProc *pipe_proc_get(int64_t handle) {
 int64_t clack_proc_pipe_spawn(ClackString program, ClackVec args, ClackString cwd) {
     if (!program.data || !program.len) return -1;
     int slot = -1;
+    static atomic_flag slots = ATOMIC_FLAG_INIT;
+    while (atomic_flag_test_and_set(&slots)) sched_yield();
     for (int i = 0; i < CLACK_MAX_PIPE_PROCS; ++i) {
-        if (!g_pipe_procs[i].used) { slot = i; break; }
+        if (!g_pipe_procs[i].used) { slot = i; g_pipe_procs[i].used = true; g_pipe_procs[i].stdin_fd = g_pipe_procs[i].stdout_fd = -1; break; }
     }
+    atomic_flag_clear(&slots);
     if (slot < 0) return -1;
     int in_p[2], out_p[2];
-    if (pipe(in_p) != 0) return -1;
-    if (pipe(out_p) != 0) { close(in_p[0]); close(in_p[1]); return -1; }
+    if (pipe(in_p) != 0) { g_pipe_procs[slot].used = false; return -1; }
+    if (pipe(out_p) != 0) { close(in_p[0]); close(in_p[1]); g_pipe_procs[slot].used = false; return -1; }
     size_t argc = args.len;
     char **argv = (char **)calloc(argc + 2, sizeof(char *));
-    if (!argv) { close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]); return -1; }
+    if (!argv) { close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]); g_pipe_procs[slot].used = false; return -1; }
     argv[0] = program.data;
     ClackString *as = (ClackString *)args.data;
     for (size_t i = 0; i < argc; ++i) argv[i + 1] = as[i].data ? as[i].data : "";
@@ -4600,7 +4679,7 @@ int64_t clack_proc_pipe_spawn(ClackString program, ClackVec args, ClackString cw
     free(argv);
     close(in_p[0]);
     close(out_p[1]);
-    if (pid < 0) { close(in_p[1]); close(out_p[0]); return -1; }
+    if (pid < 0) { close(in_p[1]); close(out_p[0]); g_pipe_procs[slot].used = false; return -1; }
     fcntl(out_p[0], F_SETFL, fcntl(out_p[0], F_GETFL, 0) | O_NONBLOCK);
     ClackPipeProc *p = &g_pipe_procs[slot];
     memset(p, 0, sizeof(*p));
@@ -4635,6 +4714,7 @@ bool clack_proc_pipe_read_line(int64_t handle, int64_t timeout_ms, ClackString *
         if (p->buf_len > 0) {
             char *nl = (char *)memchr(p->buf, '\n', p->buf_len);
             if (nl) {
+                if (!clack_claim()) return false;
                 size_t line_len = (size_t)(nl - p->buf);
                 size_t trim_len = (line_len > 0 && p->buf[line_len - 1] == '\r') ? line_len - 1 : line_len;
                 clack_str_drop(out);
@@ -4645,6 +4725,7 @@ bool clack_proc_pipe_read_line(int64_t handle, int64_t timeout_ms, ClackString *
                 return true;
             }
             if (p->eof) {
+                if (!clack_claim()) return false;
                 clack_str_drop(out);
                 *out = clack_str_from_len(p->buf, p->buf_len);
                 p->buf_len = 0;
@@ -4665,6 +4746,7 @@ bool clack_proc_pipe_read_line(int64_t handle, int64_t timeout_ms, ClackString *
         pfd.fd = p->stdout_fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
+        if (clack_stoppable() && !clack_wait_fd(p->stdout_fd, false, wait_ms)) return false;
         int pr = poll(&pfd, 1, wait_ms);
         if (pr == 0) return false;
         if (pr < 0) {
@@ -4701,7 +4783,13 @@ int64_t clack_proc_pipe_wait(int64_t handle) {
     if (p->stdin_fd >= 0) { close(p->stdin_fd); p->stdin_fd = -1; }
     if (p->stdout_fd >= 0) { close(p->stdout_fd); p->stdout_fd = -1; }
     int status = 0;
-    while (waitpid(p->pid, &status, 0) < 0 && errno == EINTR) {}
+    if (clack_stoppable()) {
+        pid_t done;
+        while (!(done = waitpid(p->pid, &status, WNOHANG)) || (done < 0 && errno == EINTR)) {
+            if (clack_stopped()) return -1;
+            clack_stop_ops->nap(5);
+        }
+    } else while (waitpid(p->pid, &status, 0) < 0 && errno == EINTR) {}
     free(p->buf);
     memset(p, 0, sizeof(*p));
     return WIFEXITED(status) ? (int64_t)WEXITSTATUS(status) : (WIFSIGNALED(status) ? (int64_t)(128 + WTERMSIG(status)) : -1);

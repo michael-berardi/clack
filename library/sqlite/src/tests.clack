@@ -225,7 +225,10 @@ fn transactions() {
     assert_eq!(count(&db), 2);
     let open_one: Transaction = db.begin().unwrap();
     assert!(!db.is_autocommit());
-    assert!(db.begin().is_err());
+    match db.begin() {
+        Ok(second) => { rollback(second).unwrap(); assert!(false); }
+        Err(e) => assert_eq!(e.code, 1),
+    }
     db.execute("DELETE FROM t", &none()).unwrap();
     rollback(open_one).unwrap();
     assert_eq!(count(&db), 2);

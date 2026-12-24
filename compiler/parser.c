@@ -39,6 +39,7 @@ typedef struct Parser {
     bool has_split;
     Inner *inner;
     int inner_count;
+    int exits, lifted;  /* `?` and `return` seen; task bodies and temporaries made */
     Item ***items;    /* where the items of the module being read go, also those that stand in a function */
     int *item_count;
     jmp_buf recovery;
@@ -246,7 +247,7 @@ static void item_attr(Parser *p, Item *it, const Attr *a) {
     if (!strcmp(s, "never_panics")) it->is_never_panics = true;
     if (!strcmp(s, "unconfined")) it->is_unconfined = true;
     if (!strcmp(s, "pure")) it->is_pure = true;
-    if (!strcmp(s, "test")) it->is_test = true;
+    if (!strcmp(s, "test") || !strcmp(s, "tokio::test")) it->is_test = true;
     if (!strcmp(s, "bench")) it->is_bench = true;
     if (!strcmp(s, "no_mangle")) it->is_no_mangle = true;
     if (!strcmp(s, "axiom")) it->is_axiom = true;
@@ -381,14 +382,15 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->is_mut = eat(p, TOK_MUT);
         ty->inner = parse_type(p);
     } else if (kind(p) == TOK_STAR && (look(p, 1)->kind == TOK_CONST || look(p, 1)->kind == TOK_MUT)) {
-        take(p);  /* a raw pointer is read, and then there is no type of this name */
-        bool mut = take(p)->kind == TOK_MUT;
+        take(p); take(p);
+        int known = p->module->type_count;
         TypeExpr *to = parse_type(p);
+        size_t n = to->name ? strlen(to->name) : 0;
+        /* C's own types have no other name here; any other that is written has to be there. */
+        if (n && (!strncmp(to->name, "std::", 5) || !strncmp(to->name, "core::", 6) || (n >= 6 && !strcmp(to->name + n - 6, "c_void")))) p->module->type_count = known;
         ty->kind = TY_NAMED;
-        char *full = arena_alloc(p->arena, (to->name ? strlen(to->name) : 1) + 8);
-        sprintf(full, "*%s %s", mut ? "mut" : "const", to->name ? to->name : "_");
-        ty->name = full;
-        APPEND(p, p->module->types, p->module->type_count, ty);
+        ty->name = "usize";
+        ty->raw = true;
     } else if (kind(p) == TOK_EXTERN || kind(p) == TOK_UNSAFE) {  /* `unsafe extern "C" fn(..)` */
         take(p);
         eat(p, TOK_EXTERN);
@@ -773,6 +775,7 @@ static bool item_start(Parser *p) {
     case TOK_IMPL: case TOK_TRAIT: case TOK_CONST: case TOK_STATIC: case TOK_TYPE:
     case TOK_USE: case TOK_MOD: case TOK_EXTERN: return true;
     case TOK_UNSAFE: return look(p, 1)->kind != TOK_LBRACE;
+    case TOK_IDENT: return text_is(look(p, 0), "async") && (look(p, 1)->kind == TOK_FN || look(p, 1)->kind == TOK_UNSAFE);
     default: return false;
     }
 }
@@ -791,9 +794,12 @@ static Expr *named(Parser *p, char *n, Span at) {
     APPEND(p, e->path_segs, e->path_len, n);
     return e;
 }
+static Pattern *named_or(Pattern *pat);
+static void by_match(Parser *p, Stmt *s, Expr *other);
 static Stmt *let(Parser *p, Pattern *pat, Expr *init, Span at) {
     Stmt *s = NEW(p, Stmt);
     *s = (Stmt){.kind = STMT_LET, .span = at, .let_pat = pat, .let_init = init, .let_mut = pat->is_mut, .has_semi = true};
+    if (named_or(pat)) by_match(p, s, NULL);
     return s;
 }
 static Pattern *plain_pattern(Parser *p, char *n, bool mut, Span at) {
@@ -847,6 +853,11 @@ static Pattern *with_side(Parser *p, Pattern *pat, const Pattern *any, Pattern *
     }
     return pat;
 }
+static bool mut_name(const Pattern *pat, const char *name) {
+    if (pat->name && pat->is_mut && !strcmp(pat->name, name)) return true;
+    for (int i = 0; i < pat->sub_count; ++i) if (mut_name(pat->subpats[i], name)) return true;
+    return false;
+}
 /* An arm whose `a | b` gives names is one arm for `a` and one for `b`, with the same guard and body, tried in this order. */
 static void add_arm(Parser *p, Expr *match, MatchArm arm) {
     Pattern *pat = arm.pat, *any = named_or(pat);
@@ -865,6 +876,28 @@ static Expr *match_one(Parser *p, Pattern *pat, Expr *of, Expr *then, Expr *othe
     add_arm(p, e, yes);
     add_arm(p, e, no);
     return finish(p, e);
+}
+/* `let Some(x) = o else { return };` is `let x = match o { Some(x) => x, _ => { return } };`, and `let (Ok(n) | Err(n)) = r;` is the
+ * same without the last arm. */
+static void by_match(Parser *p, Stmt *s, Expr *other) {
+    char **names = NULL; int count = 0;
+    names_of(p, s->let_pat, &names, &count);
+    Expr *all = count == 1 ? NULL : node(p, EXPR_TUPLE, s->span);
+    Pattern *to = count == 1 ? NULL : NEW(p, Pattern);
+    if (to) { to->kind = PAT_TUPLE; to->span = s->span; }
+    for (int i = 0; i < count; ++i) {
+        Expr *one = named(p, names[i], s->span); Pattern *in = plain_pattern(p, names[i], mut_name(s->let_pat, names[i]), s->span);
+        if (count == 1) { all = one; to = in; }
+        else { APPEND(p, all->args, all->arg_count, one); APPEND(p, to->subpats, to->sub_count, in); }
+    }
+    if (other) s->let_init = match_one(p, s->let_pat, s->let_init, all, other, s->span);
+    else {
+        Expr *one = node(p, EXPR_MATCH, s->span);
+        one->cond = s->let_init;
+        add_arm(p, one, (MatchArm){.pat = s->let_pat, .body = all, .span = s->span});
+        s->let_init = finish(p, one);
+    }
+    s->let_pat = to; s->let_mut = to->is_mut;
 }
 /* An item in a block can be used in all of the block, also before it. */
 static void inner_items(Parser *p) {
@@ -1093,6 +1126,7 @@ static Expr *block(Parser *p) {
     return finish(p, e);
 }
 
+static Expr *path_expr(Parser *p, bool allow_struct);
 /* One statement of the block `e`, or its value. */
 static void statement(Parser *p, Expr *e) {
     if (kind(p) == TOK_HASH) {  /* `#[allow(..)] let x`: the attributes of a statement that is no item */
@@ -1139,20 +1173,8 @@ static void statement(Parser *p, Expr *e) {
         if (eat(p, TOK_EQ)) s->let_init = expression(p);
         else if (!s->let_type) fail(p, "expected `=` and an initializer");
         s->let_init = lent_for(p, s->let_pat, s->let_init);
-        if (s->let_init && eat(p, TOK_ELSE)) {  /* `let Some(x) = o else { return };` */
-            char **names = NULL; int count = 0;
-            names_of(p, s->let_pat, &names, &count);
-            Expr *all = count == 1 ? NULL : node(p, EXPR_TUPLE, s->span);
-            Pattern *to = count == 1 ? NULL : NEW(p, Pattern);
-            if (to) { to->kind = PAT_TUPLE; to->span = s->span; }
-            for (int i = 0; i < count; ++i) {
-                Expr *one = named(p, names[i], s->span); Pattern *in = plain_pattern(p, names[i], false, s->span);
-                if (count == 1) { all = one; to = in; }
-                else { APPEND(p, all->args, all->arg_count, one); APPEND(p, to->subpats, to->sub_count, in); }
-            }
-            s->let_init = match_one(p, s->let_pat, s->let_init, all, block(p), s->span);
-            s->let_pat = to; s->let_mut = false;
-        }
+        Expr *other = s->let_init && eat(p, TOK_ELSE) ? block(p) : NULL;
+        if (other || (s->let_init && named_or(s->let_pat))) by_match(p, s, other);
         s->has_semi = expect(p, TOK_SEMI) != NULL;
     } else if (item_start(p)) {
         inner_item(p);
@@ -1271,6 +1293,226 @@ static void struct_lit(Parser *p, Expr *e) {
     expect(p, TOK_RBRACE);
 }
 
+
+/* ---- async, .await and std::task ----
+ * There is no event loop: an `async fn` is a function and `.await` waits where it stands. What has to run beside the
+ * caller (spawn, join!, select!) becomes a function of its own, run by a thread. */
+static Expr *call_of(Parser *p, Expr *callee, Span at) {
+    Expr *e = node(p, EXPR_CALL, at);
+    e->callee = callee;
+    return e;
+}
+/* `std::task::what`, which needs no `use`. */
+static Expr *path_to(Parser *p, const char *first, const char *second, const char *third, Span at) {
+    const char *part[] = {first, second, third};
+    Expr *e = node(p, EXPR_PATH, at);
+    StrBuf path = {0};
+    for (int i = 0; i < 3 && part[i]; ++i) {
+        APPEND(p, e->path_segs, e->path_len, arena_strdup(p->arena, part[i]));
+        if (i) sb_push_str(&path, "::");
+        sb_push_str(&path, part[i]);
+    }
+    e->str_val = arena_strdup(p->arena, path.data);
+    sb_free(&path);
+    APPEND(p, p->module->paths, p->module->path_count, e);
+    return e;
+}
+static Expr *task_call(Parser *p, const char *what, Expr *arg, Span at) {
+    Expr *e = call_of(p, path_to(p, "std", "task", what, at), at);
+    if (arg) APPEND(p, e->args, e->arg_count, arg);
+    return e;
+}
+static bool is_task_path(const Expr *e, const char *what) {
+    if (!e || e->kind != EXPR_PATH || e->path_len < 2 || e->path_len > 3) return false;
+    return !strcmp(e->path_segs[e->path_len - 2], "task") && !strcmp(e->path_segs[e->path_len - 1], what);
+}
+static char *temporary(Parser *p, const char *what) {
+    char *n = arena_alloc(p->arena, 40);
+    snprintf(n, 40, "cl_%s%d_%d", what, p->module->file_id, ++p->lifted);
+    return n;
+}
+static void add_let(Parser *p, Expr *block, Pattern *pat, Expr *init) {
+    APPEND(p, block->stmts, block->stmt_count, let(p, pat, init, init->span));
+}
+static void do_first(Parser *p, Expr *block, Expr *what) {
+    Stmt *s = NEW(p, Stmt);
+    *s = (Stmt){.kind = STMT_EXPR, .span = what->span, .has_semi = true, .expr = what};
+    APPEND(p, block->stmts, block->stmt_count, s);
+}
+static char *add_value(Parser *p, Expr *block, const char *what, Expr *init) {
+    char *n = temporary(p, what);
+    add_let(p, block, plain_pattern(p, n, false, init->span), init);
+    return n;
+}
+/* The body of a task: what was in the block or the closure, or the call that was written. */
+static Expr *lift(Parser *p, Expr *body, bool moves) {
+    TypeExpr *gives = body->kind == EXPR_CLOSURE && !body->closure_param_count ? body->closure_ret : NULL;
+    if (body->kind == EXPR_CLOSURE && !body->closure_param_count) body = body->rhs;
+    if (body->kind != EXPR_BLOCK || body->stop_scope) {
+        Expr *around = node(p, EXPR_BLOCK, body->span);
+        around->tail_expr = body;
+        body = around;
+    }
+    body->async_block = body->here = false;  /* they leave the function it becomes */
+    Item *it = NEW(p, Item);
+    it->kind = ITEM_FN;
+    it->span = body->span;
+    it->name = it->source_name = temporary(p, "task");
+    it->body = body;
+    it->ret_type = gives;
+    Expr *e = node(p, EXPR_CLOSURE, body->span);
+    e->rhs = e->then_branch = e->tail_expr = body;
+    e->task = it;
+    e->task_moves = e->moves = moves;
+    return e;
+}
+static Expr *spawn_of(Parser *p, Expr *body, bool moves, Span at) {
+    Expr *e = task_call(p, "spawn", lift(p, body, moves), at);
+    e->spawns = true;
+    return e;
+}
+/* `?` and `return` belong to the function around, and what stands here runs in a function of its own. */
+static void no_exits(Parser *p, bool some, Expr *at) {
+    if (some) diag_add(p->diags, DIAG_ERROR, "CL2001", at->span, "`?` and `return` cannot stand here, outside of an `async` block",
+        "Take the value out before, or write `async { .. }` around it: they go to the end of that block then.");
+}
+/* `task::spawn(work(a.clone()))`: the arguments are worked out here, as they are where a future is made, and the call
+ * runs in the task. */
+static Expr *spawned(Parser *p, Expr *call) {
+    Expr *arg = call->args[0], *before = node(p, EXPR_BLOCK, call->span);
+    if (arg->kind == EXPR_IDENT || arg->kind == EXPR_PATH) arg = call_of(p, arg, arg->span);
+    else if ((arg->kind == EXPR_CALL || arg->kind == EXPR_METHOD_CALL) && !arg->spawns)
+        for (int i = 0; i < arg->arg_count; ++i) {
+            Expr *a = arg->args[i];
+            if (a->kind == EXPR_INT || a->kind == EXPR_STR || a->kind == EXPR_BOOL || a->kind == EXPR_FLOAT ||
+                a->kind == EXPR_CHAR || a->kind == EXPR_IDENT || a->kind == EXPR_PATH || a->kind == EXPR_CLOSURE ||
+                (a->kind == EXPR_UNARY && a->op == TOK_AMP)) continue;
+            arg->args[i] = named(p, add_value(p, before, "arg", a), a->span);
+        }
+    bool leaves = false;
+    for (Expr *e = arg->kind == EXPR_BLOCK || arg->kind == EXPR_CLOSURE ? NULL : arg; e && !leaves; e = e->callee ? e->callee : e->lhs)
+        leaves = e->kind == EXPR_TRY || e->kind == EXPR_RETURN;
+    no_exits(p, leaves, arg);
+    call->args[0] = lift(p, arg, true);
+    call->callee = path_to(p, "std", "task", call->callee->path_segs[call->callee->path_len - 1], call->callee->span);
+    call->spawns = true;
+    if (!before->stmt_count) return call;
+    before->tail_expr = call;
+    before->spawns = true;
+    return before;
+}
+/* A handle, or what holds a future, given to timeout, join! or select! is waited for. */
+static Expr *awaited(Parser *p, Expr *left);
+static Expr *waited_for(Parser *p, Expr *op) {
+    if (op->kind == EXPR_UNARY && op->op == TOK_AMP && (op->rhs->kind == EXPR_IDENT || op->rhs->kind == EXPR_FIELD)) op = op->rhs;
+    return op->kind == EXPR_IDENT || op->kind == EXPR_FIELD || op->spawns ? awaited(p, op) : op;
+}
+/* `task::timeout(ms, op)`: a deadline for this thread while op runs. */
+static Expr *timed(Parser *p, Expr *call) {
+    Span at = call->span;
+    Expr *all = node(p, EXPR_BLOCK, at), *op = waited_for(p, call->args[1]);
+    do_first(p, all, task_call(p, "__deadline_push", call->args[0], at));
+    if (op->stop_scope) {
+        Expr *around = node(p, EXPR_BLOCK, op->span);
+        around->tail_expr = op;
+        op = around;
+    }
+    op->stop_scope = true;
+    char *value = add_value(p, all, "timed", op);
+    Expr *choose = node(p, EXPR_IF, at), *late = node(p, EXPR_BLOCK, at), *on_time = node(p, EXPR_BLOCK, at);
+    choose->cond = task_call(p, "__deadline_pop", NULL, at);
+    Expr *why = node(p, EXPR_STR, at);
+    why->str_val = "deadline has elapsed";
+    why->str_len = strlen(why->str_val);
+    Expr *text = call_of(p, path_to(p, "String", "from", NULL, at), at);
+    APPEND(p, text->args, text->arg_count, why);
+    Expr *err = call_of(p, named(p, "Err", at), at), *ok = call_of(p, named(p, "Ok", at), at);
+    APPEND(p, err->args, err->arg_count, text);
+    APPEND(p, ok->args, ok->arg_count, named(p, value, at));
+    late->tail_expr = err;
+    on_time->tail_expr = ok;
+    choose->then_branch = late;
+    choose->else_branch = on_time;
+    all->tail_expr = choose;
+    return all;
+}
+/* `join!(a, b)`: each in a task of its own, then all results. */
+static Expr *joined(Parser *p, Expr *macro) {
+    Span at = macro->span;
+    Expr *all = node(p, EXPR_BLOCK, at), *results = node(p, EXPR_TUPLE, at);
+    for (int i = 0; i < macro->arg_count; ++i) {
+        char *n = add_value(p, all, "join", spawn_of(p, waited_for(p, macro->args[i]), false, macro->args[i]->span));
+        APPEND(p, results->args, results->arg_count, task_call(p, i + 1 < macro->arg_count ? "__part" : "__output", named(p, n, at), at));
+    }
+    all->tail_expr = results;
+    all->awaited = true;
+    return all;
+}
+/* `select! { x = a => .., _ = b => .. }`: the arms run in tasks; the first that takes something or finishes wins and the
+ * others are stopped before its branch runs. */
+static Expr *selected(Parser *p, Span at) {
+    Expr *all = node(p, EXPR_BLOCK, at);
+    Pattern *pats[32];
+    Expr *futures[32], *bodies[32];
+    int n = 0;
+    expect(p, TOK_LBRACE);
+    Expr *in_order = node(p, EXPR_BOOL, at);
+    if (kind(p) == TOK_IDENT && text_is(look(p, 0), "biased")) { take(p); expect(p, TOK_SEMI); in_order->bool_val = true; }
+    while (kind(p) != TOK_RBRACE) {
+        if (n == 32) fail(p, "select! takes at most 32 arms");
+        pats[n] = pattern(p);
+        expect(p, TOK_EQ);
+        int before = p->exits;
+        futures[n] = expression(p);
+        no_exits(p, p->exits != before, futures[n]);
+        if (kind(p) != TOK_FATARROW) fail(p, "expected `=>`; select! has no guards");
+        take(p);
+        bodies[n] = expression(p);
+        ++n;
+        if (!eat(p, TOK_COMMA) && !block_like(bodies[n - 1])) break;
+    }
+    expect(p, TOK_RBRACE);
+    if (!n) fail(p, "select! needs an arm");
+    do_first(p, all, task_call(p, "__select_begin", in_order, at));
+    char *handles[32];
+    for (int i = 0; i < n; ++i) {
+        Expr *arm = spawn_of(p, waited_for(p, futures[i]), false, futures[i]->span);
+        arm->args[0]->stop_scope = true;
+        handles[i] = add_value(p, all, "arm", arm);
+    }
+    Expr *wait = task_call(p, "__select_wait", NULL, at);
+    wait->awaited = true;
+    char *winner = add_value(p, all, "winner", wait);
+    Expr *choose = NULL;
+    for (int i = n - 1; i >= 0; --i) {
+        Expr *branch = node(p, EXPR_BLOCK, bodies[i]->span);
+        add_let(p, branch, pats[i], task_call(p, "__output", named(p, handles[i], at), at));
+        branch->tail_expr = bodies[i];
+        if (!choose) { choose = branch; continue; }
+        Expr *test = node(p, EXPR_IF, at), *is = node(p, EXPR_BINARY, at), *index = node(p, EXPR_INT, at);
+        index->int_val = i;
+        is->lhs = named(p, winner, at);
+        is->op = TOK_EQEQ;
+        is->rhs = index;
+        test->cond = is;
+        test->then_branch = branch;
+        test->else_branch = choose;
+        choose = test;
+    }
+    all->tail_expr = choose;
+    return all;
+}
+/* `x.await` */
+static Expr *awaited(Parser *p, Expr *left) {
+    if (!left->spawns && !left->awaited &&
+        (left->kind == EXPR_CALL || left->kind == EXPR_METHOD_CALL || left->kind == EXPR_BLOCK)) {
+        left->awaited = true;
+        return left;
+    }
+    Expr *e = task_call(p, "__await", left, left->span);
+    e->awaited = true;
+    return e;
+}
 static size_t word(const char *s) {
     size_t n = 0;
     while (isalnum((unsigned char)s[n]) || s[n] == '_' || (unsigned char)s[n] > 127) ++n;
@@ -1503,6 +1745,10 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         sb_free(&path);
     }
     if (!strcmp(seg, "json") && kind(p) == TOK_BANG) { take(p); return json_macro(p); }
+    if (kind(p) == TOK_BANG && !strcmp(seg, "select") && look(p, 1)->kind == TOK_LBRACE) {
+        take(p);
+        return finish(p, selected(p, e->span));
+    }
     if (!strcmp(seg, "matches") && kind(p) == TOK_BANG && look(p, 1)->kind == TOK_LPAREN) return matches_macro(p, e->span);
     if (eat(p, TOK_BANG)) {
         const ClackMacro *m = e->path_len ? NULL : macro_named(p, seg);
@@ -1514,11 +1760,16 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         e->kind = EXPR_MACRO_CALL;
         e->method_name = seg;
         e->op = kind(p);
+        int before = p->exits;
         if (eat(p, TOK_LPAREN)) arguments(p, e, TOK_RPAREN);
         else if (eat(p, TOK_LBRACE)) arguments(p, e, TOK_RBRACE);
         else if (eat(p, TOK_LBRACKET)) arguments(p, e, TOK_RBRACKET);
         else fail(p, "expected a delimited macro argument list");
         names_in_text(p, e);
+        if (!strcmp(seg, "join") && e->op == TOK_LPAREN) {
+            no_exits(p, p->exits != before, e);
+            return joined(p, finish(p, e));
+        }
         return built_in(p, finish(p, e));
     } else if (allow_struct && eat(p, TOK_LBRACE)) struct_lit(p, e);
     if (e->path_len || e->kind == EXPR_STRUCT_LIT) APPEND(p, p->module->paths, p->module->path_count, e);
@@ -1559,8 +1810,25 @@ static Expr *closure(Parser *p, bool allow_struct) {
         expect(p, TOK_PIPE);
     }
     if (eat(p, TOK_ARROW)) e->closure_ret = parse_type(p);
+    int before = p->exits;
     e->rhs = expr_bp(p, 0, allow_struct);
+    p->exits = before;  /* a `?` in it leaves only the closure */
     return finish(p, e);
+}
+/* `async { .. }`, `async move { .. }` and `async |x| ..`; NULL where `async` is only a name. */
+static Expr *async_expr(Parser *p, bool allow_struct) {
+    int moves = look(p, 1)->kind == TOK_IDENT && text_is(look(p, 1), "move");
+    TokenKind next = look(p, 1 + moves)->kind;
+    if (next == TOK_PIPE || next == TOK_OROR) { take(p); return closure(p, allow_struct); }
+    if (next != TOK_LBRACE) return NULL;
+    take(p);
+    if (moves) take(p);
+    int before = p->exits;
+    Expr *e = block(p);
+    e->async_block = true;
+    e->here = p->exits != before;
+    p->exits = before;
+    return e;
 }
 
 static Expr *match_expr(Parser *p) {
@@ -1805,6 +2073,7 @@ static Expr *prefix(Parser *p, bool allow_struct) {
         break;
     case TOK_IDENT: case TOK_OLD: case TOK_NEW_KW: case TOK_SELF_LOWER:
     case TOK_SELF_UPPER: case TOK_COLONCOLON:
+        if (text_is(t, "async") && (e = async_expr(p, allow_struct))) return e;
         if (text_is(t, "move") && (look(p, 1)->kind == TOK_PIPE || look(p, 1)->kind == TOK_OROR)) return closure(p, allow_struct);
         return path_expr(p, allow_struct);
     case TOK_LPAREN: return tuple(p);
@@ -1835,6 +2104,7 @@ static Expr *prefix(Parser *p, bool allow_struct) {
         break;
     case TOK_RETURN: case TOK_BREAK: case TOK_CONTINUE:
         take(p);
+        if (t->kind == TOK_RETURN) ++p->exits;
         e = node(p, t->kind == TOK_RETURN ? EXPR_RETURN : t->kind == TOK_BREAK ? EXPR_BREAK : EXPR_CONTINUE, t->span);
         if (e->kind != EXPR_RETURN && kind(p) == TOK_LABEL) e->label = text(p, take(p));
         if (e->kind != EXPR_CONTINUE && !expr_end(p, allow_struct)) e->rhs = expr_bp(p, 0, allow_struct);
@@ -1886,9 +2156,19 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
     if (op == TOK_LPAREN) {
         e = node(p, EXPR_CALL, left->span);
         e->callee = left;
+        int before = p->exits;
         arguments(p, e, TOK_RPAREN);
         const char *f = left->path_len ? left->path_segs[left->path_len - 1] : left->kind == EXPR_IDENT ? left->str_val : NULL;
         if (f && e->arg_count == 1 && !strcmp(f, "spawn")) p->module->abstract = true;  /* a thread with a closure */
+        if (e->arg_count == 1 && (is_task_path(left, "spawn") || is_task_path(left, "spawn_blocking")))
+            return spawned(p, finish(p, e));
+        if (e->arg_count == 2 && is_task_path(left, "timeout")) {
+            no_exits(p, p->exits != before, finish(p, e));
+            return timed(p, finish(p, e));
+        }
+    } else if (op == TOK_DOT && kind(p) == TOK_IDENT && text_is(look(p, 0), "await") && look(p, 1)->kind != TOK_LPAREN) {
+        take(p);
+        return awaited(p, left);
     } else if (op == TOK_DOT) {
         e = node(p, EXPR_FIELD, left->span);
         e->lhs = left;
@@ -1919,6 +2199,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         expect(p, TOK_RBRACKET);
         if (e->rhs->kind == EXPR_RANGE) e = part_of_it(p, left, e->rhs);
     } else {
+        ++p->exits;
         e = node(p, EXPR_TRY, left->span);
         e->lhs = left;
     }
@@ -2154,6 +2435,7 @@ static Item *item(Parser *p, bool foreign) {
     while (kind(p) == TOK_HASH) item_attribute(p, it);
     bool contract = it->requires_count || it->ensures_count;
     it->is_pub = visibility(p);
+    if (kind(p) == TOK_IDENT && text_is(look(p, 0), "async")) take(p);  /* it runs when it is called */
     eat(p, TOK_UNSAFE);
     if (kind(p) == TOK_CONST && look(p, 1)->kind == TOK_FN) take(p);
     it->is_extern_c = foreign;

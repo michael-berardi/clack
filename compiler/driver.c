@@ -1865,7 +1865,7 @@ static int migrate_file(const char *path, bool walking) {
     const char *patterns[][2] = {
         {"unsafe", "review unsafe blocks and isolate FFI"},
         {"use std::", "check standard library imports against Clack's built-ins"},
-        {"async ", "port async code to an explicit state machine"},
+        {"async ", "async and .await block their thread; replace tokio:: calls with std::task, std::time and std::sync"},
         {".unwrap()", "prefer match or ? for fallible values"},
         {"assert!", "consider requires/ensures or prove! for invariants"},
         {"#[derive", "check supported derives"},

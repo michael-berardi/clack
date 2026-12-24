@@ -28,12 +28,15 @@ static bool listed(const char *list, const Token *name) {
     }
     return false;
 }
+const char *clack_cfg_os(void) {
+    const char *target = clack_cfg.target ? clack_cfg.target : clack_default_target();
+    return strstr(target, "darwin") ? "macos" : strstr(target, "windows") ? "windows" : "linux";
+}
 static bool setting(const Token *key, const Token *value) {
     const char *target = clack_cfg.target ? clack_cfg.target : clack_default_target();
     bool mac = strstr(target, "darwin") != NULL, win = strstr(target, "windows") != NULL;
-    const char *os = mac ? "macos" : win ? "windows" : "linux";
     if (is_text(key, "feature")) return !clack_cfg.in_package && listed(clack_cfg.features, value);
-    if (is_text(key, "target_os")) return is_text(value, os);
+    if (is_text(key, "target_os")) return is_text(value, clack_cfg_os());
     if (is_text(key, "target_family")) return is_text(value, win ? "windows" : "unix");
     if (is_text(key, "target_arch")) return value->len == strcspn(target, "-") && !memcmp(value->text, target, value->len);
     if (is_text(key, "target_vendor")) return is_text(value, mac ? "apple" : win ? "pc" : "unknown");

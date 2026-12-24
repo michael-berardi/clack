@@ -6,7 +6,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 clack="${CLACK:-${1:-$root/build/clack}}"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/clack-patterns.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
 export CLACK_CACHE_DIR="$tmp/cache"
-for name in patterns labels chains references references_copied; do
+for name in patterns patterns_written patterns_long labels break_values chains references references_copied references_named; do
   for mode in "" --release; do
     "$clack" build $mode -o "$tmp/p" "$root/tests/trust/$name.cl" > "$tmp/log" 2>&1 || { cat "$tmp/log"; echo "FAIL $name $mode"; exit 1; }
     "$tmp/p" | diff "$root/tests/trust/$name.txt" - || { echo "FAIL $name $mode"; exit 1; }

@@ -1,0 +1,99 @@
+CL4001 let: a `_` in a struct pattern | fn f() { let W { s: _, n } = w(); }
+CL4001 let: a `..` in a struct pattern | fn f() { let W { n, .. } = w(); }
+CL4001 let: a name that is left | fn f() { let W { s, n } = w(); }
+CL4001 let: one of two fields | fn f() { let Two { a, .. } = two(); close(a); }
+CL4001 let: a linear struct taken apart by `..` | fn f() { let S { .. } = one(); }
+CL4001 let: a linear struct taken apart by `_` | fn f() { let S { h: _ } = one(); }
+CL4001 let: a `_` in a tuple | fn f() { let (a, _) = (one(), one()); close(a); }
+CL4003 let: used after it is taken apart | fn f() { let w = w(); let W { s, n } = w; close(s); close(w.s); }
+CL4001 nested: a `_` | fn f() { match Some(w()) { Some(W { s: _, n }) => {}, None => {} } }
+CL4001 nested: a `..` | fn f() { match Some(two()) { Some(Two { a, .. }) => close(a), None => {} } }
+CL4001 nested: a name that is left | fn f() { match Some(Some(one())) { Some(Some(s)) => {}, _ => {} } }
+CL4001 nested: `_` after `Some(None)` | fn f(o: Option<Option<S>>) { match o { Some(None) => {}, _ => {} } }
+CL4001 a field of a case that is left | fn f(e: E) { match e { E::Both { a, .. } => close(a), E::Has(s) => close(s), E::No | E::Never => {} } }
+CL4001 `|` with a case that has one | fn f(e: E) { match e { E::Both { a, b } => { close(a); close(b); } E::Has(_) | E::No => {}, E::Never => {} } }
+CL4001 `|` of all cases | fn f() { match mk() { Ok(_) | Err(_) => {} } }
+CL4001 `@`: a name that is left | fn f() { match Some(one()) { x @ Some(_) => {}, None => {} } }
+CL4002 `@`: named twice | fn f() { match Some(one()) { x @ Some(y) => { close(y); drop(x); } None => {} } }
+CL3008 a list taken apart by value | fn f() { let v = list(); match v { [a, ..] => close(a), _ => {} } }
+CL4001 a list only looked at | fn f() { match list() { [_, ..] => {}, _ => {} } }
+CL4001 a list looked at and left | fn f() { let v = list(); match v { [_, ..] => drop(v), _ => {} } }
+CL3008 out of a slice pattern | fn f() { let v = list(); match v.as_slice() { [a, ..] => close(*a), _ => {} } drop(v); }
+CL3008 the rest of a list | fn f() { let v = list(); match v { [_, rest @ ..] => drop(rest), _ => {} } drop(v); }
+CL3008 through `&` in a pattern | fn f() { let o = one(); match &o { &x => close(x) } close(o); }
+CL3008 through a reference in a match | fn f() { let o = Some(one()); match &o { Some(x) => close(x), None => {} } drop(o); }
+CL3008 through `ref` | fn f() { let o = Some(one()); match o { Some(ref x) => close(*x), None => {} } drop(o); }
+CL3008 `&x` in a for | fn f() { let v = list(); for &x in &v { close(x); } drop(v); }
+CL4001 for: a tuple with a `_` | fn f() { let v = vec![(1, one())]; for (n, _) in v { } }
+CL4001 for: a name that is left | fn f() { let v = vec![(1, one())]; for (n, s) in v { } }
+CL4001 a parameter that is a pattern | fn f((a, _): (S, S)) { close(a); }
+CL4001 a parameter that is a struct pattern | fn f(W { n, .. }: W) { println!("{}", n); }
+CL4001 a guard that says yes and leaves it | fn f(c: bool) { let o = Some(one()); match o { Some(s) if c => {}, Some(s) => close(s), None => {} } }
+CL4001 a guard over a `_` | fn f(c: bool) { let o = Some(one()); match o { Some(_) if c => {}, Some(s) => close(s), None => {} } }
+CL4001 a guard over anything | fn f(c: bool) { match mk() { _ if c => {}, Ok(s) => close(s), Err(e) => {} } }
+CL4001 a guard that says no, then `_` | fn f(c: bool) { let o = Some(one()); match o { Some(s) if c => close(s), _ => {} } }
+CL4002 a guard that takes it | fn yes(s: S) -> bool { close(s); true } fn f() { let o = Some(one()); match o { Some(s) if yes(s) => {}, Some(s) => close(s), None => {} } }
+CL4001 a name with a guard | fn f(c: bool) { let p = one(); match p { s if c => {}, s => close(s) } }
+CL4001 only `matches!` | fn f() { let o = Some(one()); let b = matches!(o, Some(_)); }
+CL4001 `matches!` of a call | fn f() { let b = matches!(mk(), Ok(_)); }
+CL4002 `matches!` that takes it | fn yes(s: S) -> bool { close(s); true } fn f() { let o = Some(one()); let b = matches!(o, Some(s) if yes(s)); drop(o); }
+CL4001 a field that is matched and left | fn f() { let w = Two { a: one(), b: one() }; match w.a { s => close(s) } }
+CL3008 a field matched behind a reference | fn f(o: &Opt) { match o.s { Some(s) => close(s), None => {} } }
+CL4001 a labelled break past one | fn f(c: bool) { 'a: loop { let s = one(); loop { if c { break 'a; } break; } close(s); break; } }
+CL4001 a labelled continue past one | fn f(c: bool) { 'a: for i in 0..3 { let s = one(); for j in 0..3 { if c { continue 'a; } } close(s); } }
+CL4001 a labelled block left past one | fn f(c: bool) { 'a: { let s = one(); if c { break 'a; } close(s); } }
+CL4001 a loop over them left through a label | fn f(c: bool) { 'a: loop { for s in list() { close(s); if c { break 'a; } } break; } }
+CL4001 a loop over them, the outer one continued | fn f(c: bool) { 'a: for i in 0..2 { for s in list() { close(s); if c { continue 'a; } } } }
+CL4001 a block around a loop over them left | fn f(c: bool) { 'a: { for s in list() { close(s); if c { break 'a; } } } }
+CL4001 a value of a loop that is left | fn f() { let s = loop { break one(); }; }
+CL4001 a value of a loop nobody takes | fn f() { loop { break one(); }; }
+CL4001 a value given past another one | fn f() { let s = loop { let t = one(); break one(); }; close(s); }
+CL4001 a value through a label that is left | fn f(c: bool) { let s = 'a: loop { loop { if c { break 'a one(); } break; } break one(); }; }
+CL4001 a value of a labelled block that is left | fn f(c: bool) { let s = 'a: { if c { break 'a one(); } one() }; }
+CL4001 a value in only one of two breaks used | fn f(c: bool) { let o = loop { if c { break Some(one()); } break None; }; if let Some(s) = o { } }
+CL4002 a value given twice | fn f() { let s = one(); let t = 'a: { break 'a s; }; close(t); close(s); }
+CL4001 let-else: a name that is left | fn f() { let Ok(s) = mk() else { return; }; }
+CL4001 let-else: a `_` | fn f() { let Ok(_) = mk() else { return; }; }
+CL4001 let-else: another one is lost on the way out | fn f() { let t = one(); let Ok(s) = mk() else { return; }; close(s); close(t); }
+CL4001 let-else: the other case has one | fn f(e: E) { let E::Has(s) = e else { return; }; close(s); }
+CL4001 let-else: nested | fn f(o: Option<Two>) { let Some(Two { a, .. }) = o else { return; }; close(a); }
+CL4001 chain: a name that is left | fn f(c: bool) { if c && let Ok(s) = mk() { } }
+CL4001 chain: lost when the next link fails | fn f(c: bool) { if let Ok(s) = mk() && c { close(s); } }
+CL4001 chain: lost when the next `let` fails | fn f() { if let Ok(a) = mk() && let Ok(b) = mk() { close(a); close(b); } }
+CL4001 chain: not reached | fn f(c: bool) { let o = mk(); if c && let Ok(s) = o { close(s); } }
+CL4001 while chain: a name that is left | fn f(c: bool) { while c && let Ok(s) = mk() { } }
+CL4001 while chain: lost when the next link fails | fn f(c: bool) { while let Ok(s) = mk() && c { close(s); } }
+CL4001 closure: only looked at | fn f() { let s = one(); let g = || s.h; g(); }
+CL4002 closure: called twice | fn f() { let s = one(); let g = move || close(s); g(); g(); }
+CL4001 closure: never called | fn f() { let s = one(); let g = move || close(s); }
+CL4002 closure: taken, then used | fn f() { let s = one(); let g = || close(s); g(); close(s); }
+CL4001 closure: called on one path | fn f(c: bool) { let s = one(); let g = move || close(s); if c { g(); } }
+CL4001 closure: taken in a loop | fn f() { let s = one(); (0..3).for_each(|i| close(s)); }
+CL4001 closure: taken for each element | fn f(v: Vec<i64>) { let s = one(); let n: Vec<i64> = v.iter().map(|x| { close(s); *x }).collect(); }
+CL4001 closure: an argument that is left | fn f() { Some(one()).map(|s| s.h); }
+CL4001 closure: elements that are left | fn f() { let n: Vec<i64> = list().into_iter().map(|s| s.h).collect(); }
+CL4001 closure: elements a filter drops | fn f() { for s in list().into_iter().filter(|s| s.h > 1) { close(s); } }
+CL4001 closure: elements after the first few | fn f() { for s in list().into_iter().take(1) { close(s); } }
+CL4001 closure: what it gives is left | fn f() { let g = || one(); let s = g(); }
+CL4001 closure: what it gives is thrown away | fn f() { let g = || one(); g(); }
+CL4001 closure: one made inside and lost by `return` | fn f(c: bool) { let g = |x: i64| -> i64 { let s = one(); if c { return 1; } close(s); x }; g(1); }
+CL4001 closure: one made inside and lost by `?` | fn f() { let g = |o: Option<i64>| -> Option<i64> { let s = one(); let n = o?; close(s); Some(n) }; g(None); }
+CL4001 closure: a loop over them left by `return` | fn f() { let g = || -> i64 { for s in list() { close(s); return 1; } 0 }; g(); }
+CL4001 closure: given to a function that never calls it | fn run(g: impl Fn()) { } fn f() { let s = one(); run(move || close(s)); }
+CL4002 closure: given to a function that calls it twice | fn run(g: impl Fn()) { g(); g(); } fn f() { let s = one(); run(move || close(s)); }
+CL4001 closure: a pattern parameter with a `_` | fn f() { let g = |(a, _): (S, S)| close(a); g((one(), one())); }
+CL4001 closure: a fold that forgets one | fn f() { let s = list().into_iter().fold(one(), |a, b| b); close(s); }
+CL4001 unwrap_or: the other one | fn f() { let o = Some(one()); let s = o.unwrap_or(one()); close(s); }
+CL4001 a match on a path that is left by return | fn f(c: bool) { match mk() { Ok(s) => { if c { return; } close(s); } Err(e) => {} } }
+CL4001 unwrap_or of a call | fn f() { close(mk().unwrap_or(one())); }
+CL4001 a list made longer with copies | fn f() { let mut v = list(); v.resize(3, one()); drop(v); }
+CL4001 an element set anew | fn f() { let mut v = list(); v.set(0, one()); drop(v); }
+CL4001 a copy of a list | fn f() { let v = list(); let u = v.to_vec(); drop(u); drop(v); }
+CL4001 a key of a map set twice | fn f() { let mut m: Map<String, S> = Map::new(); m.set("a", one()); m.set("a", one()); drop(m); }
+CL4001 a key of a map removed | fn f() { let mut m: Map<String, S> = Map::new(); m.remove("a"); drop(m); }
+CL4001 an option filled again | fn f() { let mut o = Some(one()); o.insert(one()); drop(o); }
+CL4001 a field behind a reference set to nothing | fn f(o: &mut Opt) { o.s = None; }
+CL4001 a field set to nothing | fn f() { let mut o = Opt { s: Some(one()) }; o.s = None; drop(o); }
+CL4001 written over through a name in a pattern | fn f(o: &mut Opt) { match &mut o.s { Some(s) => { *s = one(); } None => {} } }
+CL4001 a macro that loses it | macro_rules! lose { ($e:expr) => { { let a = $e; } } } fn f() { lose!(one()); }
+CL4002 a macro that uses it twice | macro_rules! twice { ($e:ident) => { { close($e); close($e); } } } fn f() { let s = one(); twice!(s); }
