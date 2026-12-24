@@ -617,6 +617,16 @@ impl<R: Read> BufRead for BufReader<R> {
     }
 }
 
+// What `text.as_bytes()` gives is a list of its own here; reading takes from its front.
+impl Read for Vec<u8> {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> {
+        let n = std__least(self.len(), out.len());
+        for i in 0..n { out[i] = self[i]; }
+        self.drain(0..n);
+        Ok(n)
+    }
+}
+
 pub struct Lines<B> { inner: B }
 
 impl<B: BufRead> Iterator for Lines<B> {
@@ -711,6 +721,8 @@ impl<R: Read> Read for Limited<R> {
 // What a Cursor can be over.
 trait Content { fn size__(&self) -> usize; fn byte__(&self, i: usize) -> u8; }
 impl Content for Vec<u8> { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { self[i] } }
+impl Content for &[u8] { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { self[i] } }
+impl Content for &str { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { clack_std_pure_byte(self, i) } }
 impl Content for String { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { clack_std_pure_byte(self, i) } }
 
 #[derive(Clone, Debug)]
@@ -2460,6 +2472,17 @@ impl<T> BTreeSet<T> {
     pub fn retain<F: Fn(&T) -> bool>(&mut self, f: F) { let mut i = 0; while i < self.m.keys.len() { if f(&self.m.keys[i]) { i += 1; } else { self.m.keys.remove(i); self.m.vals.pop(); } } }
     pub fn difference(&self, other: &BTreeSet<T>) -> Vec<&T> { let mut all = Vec::new(); for x in self.iter() { if !other.contains(x) { all.push(x); } } all }
     pub fn intersection(&self, other: &BTreeSet<T>) -> Vec<&T> { let mut all = Vec::new(); for x in self.iter() { if other.contains(x) { all.push(x); } } all }
+    pub fn union(&self, other: &BTreeSet<T>) -> Vec<&T> { self.merged__(other, true) }
+    pub fn symmetric_difference(&self, other: &BTreeSet<T>) -> Vec<&T> { self.merged__(other, false) }
+    pub fn merged__(&self, other: &BTreeSet<T>, both: bool) -> Vec<&T> {
+        let mut all: Vec<&T> = Vec::new(); let a = &self.m.keys; let b = &other.m.keys; let mut i = 0; let mut j = 0;
+        while i < a.len() || j < b.len() {
+            if j >= b.len() { all.push(&a[i]); i += 1; }
+            else if i >= a.len() { all.push(&b[j]); j += 1; }
+            else { match Ord::cmp(&a[i], &b[j]) { Ordering::Less => { all.push(&a[i]); i += 1; } Ordering::Greater => { all.push(&b[j]); j += 1; } Ordering::Equal => { if both { all.push(&a[i]); } i += 1; j += 1; } } }
+        }
+        all
+    }
     pub fn is_subset(&self, other: &BTreeSet<T>) -> bool { for x in self.iter() { if !other.contains(x) { return false; } } true }
     pub fn is_superset(&self, other: &BTreeSet<T>) -> bool { other.is_subset(self) }
     pub fn is_disjoint(&self, other: &BTreeSet<T>) -> bool { for x in self.iter() { if other.contains(x) { return false; } } true }

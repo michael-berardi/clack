@@ -1481,7 +1481,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
             e->on_type = NEW(p, TypeExpr);
             *e->on_type = (TypeExpr){.kind = TY_PARAM, .name = seg, .span = e->span};
         }
-        if (!strcmp(seg, "Box")) p->module->abstract = true;
+        if (!strcmp(seg, "Box") || !strcmp(seg, "successors")) p->module->abstract = true;
     }
     e->str_val = seg;
     while (eat(p, TOK_COLONCOLON)) {
@@ -1925,12 +1925,12 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         e->lhs = left;
         e->method_name = kind(p) == TOK_INT_LIT ? text(p, take(p)) : name(p);
         e->str_val = e->method_name;
-        if (!strcmp(e->method_name, "try_into")) p->module->abstract = true;
+        if (!strcmp(e->method_name, "try_into") || !strcmp(e->method_name, "sum") || !strcmp(e->method_name, "product") || !strcmp(e->method_name, "collect")) p->module->abstract = true;  /* what is asked for says what is in the list */
         if (eat(p, TOK_COLONCOLON)) {
             TypeExpr args = {0};
             type_args(p, &args);
             e->targs = args.args; e->targ_count = args.arg_count;
-            if (strcmp(e->method_name, "collect") && strcmp(e->method_name, "sum") && strcmp(e->method_name, "product")) p->module->abstract = true;
+            p->module->abstract = true;
         }
         if (eat(p, TOK_LPAREN)) {
             e->kind = EXPR_METHOD_CALL;

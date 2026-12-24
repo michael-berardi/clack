@@ -185,7 +185,7 @@ void clack_closure_params(Arena *a,ModuleAst **m,int count) {
 }
 
 /* What a name stands for: another expression, or itself where `to` is NULL. */
-typedef struct Subst { const char *from; Expr *to; const struct Subst *next; } Subst;
+typedef struct Subst { const char *from; Expr *to; const struct Subst *next; bool lent; /* the name is a `&` to it in Rust */ } Subst;
 typedef struct Item_ { Expr *e; struct Item_ *two; } Elem;  /* one value that goes through a chain; `two`: a pair that is not put together yet */
 typedef struct Free { const char *name; struct Free *next; } Free;
 /* A chain, or one inside it (`flat_map`): where what it needs is put, before its first loop, and how it is left. */
@@ -289,7 +289,7 @@ static Pattern *copy_pattern(X *x,Pattern *p,const Subst **s) {
     if (x->self && p->kind==PAT_STRUCT && eq(p->name,"Self")) r->name=(char *)x->self;
     if ((p->kind==PAT_IDENT || p->kind==PAT_AT) && p->name && strcmp(p->name,"_")) {
         r->name=fresh(x,p->name);
-        Subst *n=arena_alloc(x->a,sizeof(*n)); *n=(Subst){p->name,id(x,r->name),*s}; *s=n;
+        Subst *n=arena_alloc(x->a,sizeof(*n)); *n=(Subst){p->name,id(x,r->name),*s,false}; *s=n;
     }
     if (p->sub_count) r->subpats=arena_alloc(x->a,sizeof(*r->subpats)*(size_t)p->sub_count);
     for (int i=0;i<p->sub_count;i++) r->subpats[i]=copy_pattern(x,p->subpats[i],s);
@@ -333,6 +333,12 @@ static void copy_names(X *x,Expr *r,const Subst *s) {
     if (changed) { Expr *text=arena_alloc(x->a,sizeof(*text)); *text=*r->args[at]; text->str_val=arena_strndup(x->a,b.data,b.len); text->str_len=b.len; r->args[at]=text; }
     sb_free(&b);
 }
+/* `f(p)` of a `p` that is a `&` to what goes by lends that, and does not hand it over. */
+static Expr *as_given(X *x,Expr *was,Expr *now,const Subst *s) {
+    if (!plain_ident(was) || !plain_ident(now)) return now;
+    for (const Subst *k=s;k;k=k->next) if (eq(k->from,name_of(was))) return k->lent?un(x,TOK_AMP,now,false):now;
+    return now;
+}
 static Expr *copy(X *x,Expr *e,const Subst *s) {
     if (!e) return NULL;
     if (plain_ident(e)) {
@@ -356,6 +362,7 @@ static Expr *copy(X *x,Expr *e,const Subst *s) {
         r->cast_type=copy_type(x,e->cast_type); if (e->targ_count) { r->targs=arena_alloc(x->a,sizeof(*r->targs)*(size_t)e->targ_count); for (int i=0;i<e->targ_count;i++) r->targs[i]=copy_type(x,e->targs[i]); } r->closure_ret=copy_type(x,e->closure_ret);
     }
     r->args=copies(x,e->args,e->arg_count,s);
+    if (e->kind==EXPR_CALL || e->kind==EXPR_METHOD_CALL) for (int i=0;i<e->arg_count;i++) r->args[i]=as_given(x,e->args[i],r->args[i],s);
     r->callee=copy(x,e->callee,s);
     if (e->kind==EXPR_MACRO_CALL) copy_names(x,r,s);
     if (e->field_count) {
@@ -376,7 +383,7 @@ static Expr *copy(X *x,Expr *e,const Subst *s) {
         r->lhs=copy(x,e->lhs,s); r->rhs=copy(x,e->rhs,in); return r;
     }
     if (e->kind==EXPR_FOR && e->for_var) {
-        Subst *n=arena_alloc(x->a,sizeof(*n)); r->for_var=fresh(x,e->for_var); *n=(Subst){e->for_var,id(x,r->for_var),s}; s=n;
+        Subst *n=arena_alloc(x->a,sizeof(*n)); r->for_var=fresh(x,e->for_var); *n=(Subst){e->for_var,id(x,r->for_var),s,false}; s=n;
     }
     for (int w=0;w<2;w++) {
         MatchArm *from=w?e->as_result:e->arms; int n=w?e->as_result?2:0:e->arm_count;
@@ -520,7 +527,7 @@ static Expr *own_captures(X *x,Expr *f) {
     const Subst *s=NULL;
     for (Free *k=captured(x,f);k;k=k->next) {
         char *n=fresh(x,k->name); before(x,n,true,NULL,id(x,k->name));
-        Subst *one=arena_alloc(x->a,sizeof(*one)); *one=(Subst){k->name,id(x,n),s}; s=one;
+        Subst *one=arena_alloc(x->a,sizeof(*one)); *one=(Subst){k->name,id(x,n),s,false}; s=one;
     }
     f=copy(x,f,s); f->moves=false; return f;
 }
@@ -569,7 +576,7 @@ static void bind(X *x,const Param *p,Pattern *q,int refs,Elem v,bool lent,const 
     if (q->kind==PAT_WILDCARD) { if (!v.two && !plain_ident(v.e)) run(x,v.e); return; }
     if (q->kind==PAT_IDENT && !q->is_mut && !t && !refs && !v.two) {
         if (!plain_ident(v.e)) v=kept(x,v,q->name);
-        Subst *n=arena_alloc(x->a,sizeof(*n)); *n=(Subst){q->name,v.e,*s}; *s=n; return;
+        Subst *n=arena_alloc(x->a,sizeof(*n)); *n=(Subst){q->name,v.e,*s,lent}; *s=n; return;
     }
     Expr *e=value_of(x,v);
     while (refs-->0) e=un(x,TOK_STAR,e,false);
@@ -1522,7 +1529,7 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
             if (i<off && p->self_ref) a=un(x,TOK_AMP,refers?un(x,TOK_STAR,a,false):a,p->self_mut);
             let(x,n,p->is_mut && !p->self_ref,t && t->kind!=TY_INFER && !(library && i<off)?t:NULL,a); to=id(x,n);
         }
-        *one=(Subst){p->name,to,s}; s=one;
+        *one=(Subst){p->name,to,s,false}; s=one;
     }
     x->self=self; x->other=true; x->ready=library; Expr *body=copy(x,f->body,s); x->ready=false; TypeExpr *ret=copy_type(x,f->ret_type); x->self=NULL; x->other=false;
     if (body->kind!=EXPR_BLOCK) body=with_tail(x,body);
@@ -1553,7 +1560,7 @@ Expr *clack_hold(const ClosureEnv *v,Expr *f,bool mut,Stmt ***lets,int *count) {
             if (can) { fail(x,f->span,"CL3003","it is not known here whether this closure takes the variable or only looks at it; write its type where it is made",k->name); break; }
             let(x,n,true,NULL,from);
         } else { let(x,n,false,NULL,un(x,TOK_AMP,from,false)); to=un(x,TOK_STAR,to,false); }
-        Subst *one=arena_alloc(x->a,sizeof(*one)); *one=(Subst){k->name,to,s}; s=one;
+        Subst *one=arena_alloc(x->a,sizeof(*one)); *one=(Subst){k->name,to,s,false}; s=one;
     }
     f=copy(x,plain,s); f->moves=false; if (!f->home) f->home=v->here(v->sema);
     *lets=x->first.ahead->stmts; *count=x->first.ahead->stmt_count; return f;

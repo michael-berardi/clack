@@ -2486,7 +2486,11 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                     if (how || !told) payload=union_loans(bc,payload,how==INSIDE?given[k].held:given[k].lends);  /* told of another: not of this one */
                 }
             }
-            if (constructor(bc->l,in->expr_ref,in->str_val) || may_hold_ref)
+            if (may_hold_ref && given_count==1 && given[0].receiver && eq(in->str_val,"clone") && library_method(bc->l,in->expr_ref,"clone") && (given[0].held || given[0].loans)) {
+                /* What a copy refers to is what the first one refers to, and not the first one. */
+                size_t of=strspn(f->locals[given[0].place].type_name,"&"),is=strspn(result->type_name,"&");
+                value.loans=of>is?given[0].loans:given[0].held;
+            } else if (constructor(bc->l,in->expr_ref,in->str_val) || may_hold_ref)
                 value.loans=in->expr_ref->kind==EXPR_METHOD_CALL && in->expr_ref->lends && lends_element(in->str_val)?for_reading(bc,payload):payload;
             else if (given_count && given[0].receiver && library_method(bc->l,in->expr_ref,in->str_val) && !makes_new(in->str_val) &&
                      text_refs(bc->l->s,result->type_name,true)) {
