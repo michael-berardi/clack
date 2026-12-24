@@ -407,6 +407,8 @@ ClackString clack_str_to_lower(ClackString s);
 ClackString clack_str_to_upper(ClackString s);
 ClackString clack_str_replace(ClackString s, ClackString from, ClackString to);
 ClackString clack_str_slice(ClackString s, size_t start, size_t end);
+/* Whether a character begins or ends there. */
+static inline bool clack_str_edge(ClackString s, size_t i) { return !i || i >= s.len || ((unsigned char)s.data[i] & 0xC0) != 0x80; }
 int64_t clack_str_find(ClackString s, ClackString needle);
 int64_t clack_str_rfind(ClackString s, ClackString needle);
 ClackString clack_str_from_i64(int64_t v);
@@ -426,6 +428,7 @@ ClackString clack_str_quoted_char(uint32_t c);
 /* What stands after the colon in `{:*>+#08.2x}`. `how` is one of < ^ > or 0, `as` one of d x X o b. */
 ClackString clack_str_laid_out(ClackString s, const char *fill, char how, size_t width, int64_t most);
 ClackString clack_str_int_as(uint64_t v, bool negative, char as, bool plus, bool prefix, bool zeros, const char *fill, char how, size_t width);
+ClackString clack_str_exp_as(double v, bool single, char as, int64_t digits, bool plus, bool zeros, const char *fill, char how, size_t width);
 ClackString clack_str_f64_as(double v, int64_t digits, bool plus, bool zeros, const char *fill, char how, size_t width);
 struct ClackVec clack_str_chars(ClackString s);
 bool clack_str_parse_i64(ClackString s, int64_t *out);
@@ -852,6 +855,7 @@ ClackEnd *clack_sync_clone(ClackEnd *e);
 ClackEnd *clack_sync_subscribe(ClackEnd *e);
 void clack_sync_drop(ClackEnd *e);
 void clack_sync_own(ClackEnd *e, bool mine);
+uint64_t clack_str_number_after(ClackString s, size_t at);  /* 3 of `channel lagged by 3` */
 void clack_sync_close(ClackEnd *e);
 bool clack_sync_is_closed(ClackEnd *e);
 int64_t clack_sync_count(ClackEnd *e, int what);  /* 0: values or permits there, 1: senders, 2: receivers, 3: room */

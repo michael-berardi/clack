@@ -1,0 +1,17 @@
+2 3 [1, 7] [1, 2, 8]
+5 abc 3
+drop two
+(3, 3)
+after one
+[0, 1, 2]
+Some(5)
+Some(6)
+None [-5, 6]
+42 true
+held 9
+got sent
+drop sent
+0
+[0, 1, 1] 2
+end
+drop one

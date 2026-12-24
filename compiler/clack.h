@@ -233,6 +233,7 @@ struct PackageSet;
 void clack_exports_of(Arena *arena, SourceSet *ss, const struct PackageSet *packages, const char *entry);
 /* `alias::name!` where the package of clack_cfg is read; `crate` is that package itself. NULL if there is none. */
 const ClackMacro *clack_exported(Arena *arena, const char *alias, const char *name);
+const ClackMacro *clack_macro_used(Arena *arena, const TokenList *file, int file_id, const char *name);
 int clack_tree_end(const Token *tokens, int i);        /* past the token tree at i */
 const char *clack_cfg_os(void);                       /* "macos", "linux" or "windows": the system the program is for */
 bool clack_cfg_holds(const Token *tokens, int *i);     /* reads one cfg predicate */
@@ -306,6 +307,7 @@ typedef enum PatKind {
     PAT_AT,           /* name @ sub */
     PAT_REF,          /* &sub */
     PAT_SLICE,        /* [a, .., z] */
+    PAT_VALUE,        /* a constant, or a decimal number: `value` is compared with `==` */
     PAT_REST          /* .. among other parts */
 } PatKind;
 
@@ -319,7 +321,9 @@ struct Pattern {
     int64_t range_end;
     bool range_inclusive;
     bool bool_val;
-    char *str_val;
+    char *str_val; size_t str_len;
+    struct Expr *value, *value_end;  /* what a path stands for if it names a constant; the ends of a range that are constants */
+    bool from_open, to_open;         /* `..=5`, `5..` */
     Pattern **subpats;
     char **field_names;
     int sub_count;
@@ -389,9 +393,14 @@ typedef struct Param {
     Pattern *pat;         /* closures: what it is */
     bool once;            /* closures: written `&&T`, and `&T` here */
     unsigned char texts;  /* views.h */
+    unsigned char lent;   /* of an arm of join! or select!: the place of the caller, 1 to look at, 2 to change */
+    bool passed;          /* of an arm: it gets the caller's reference */
+    bool taken;           /* of an arm: it was given to it */
     Span span;
 } Param;
 
+/* What an arm of join! or select! uses of the function around it, and how: 0 looks at it, 1 changes it, 2 takes it. `path`: the part of it. */
+typedef struct ArmUse { const char *name, *path; int how; bool copied; struct ArmUse *next; } ArmUse;
 struct Expr {
     ExprKind kind;
     Span span;
@@ -502,7 +511,9 @@ struct Expr {
     bool async_block;  /* `async { .. }` that stays in its function */
     const char *here_type;  /* what a `here` block gives, once code generation has found out */
     bool spawns;       /* gives a JoinHandle */
-    bool task_moves;   /* a task body takes what it uses; join! and select! copy it */
+    bool task_moves;   /* a task body takes what it uses; an arm of join! or select! only as far as its body does, and works with the rest in its place */
+    int arm_group;     /* an arm: a number for all arms of one join! or select! */
+    ArmUse *arm_uses;
     bool starred;      /* generic.c: `*b` of a Box, as `b.v[0]`: where the value itself is wanted it is moved out */
     bool apart;        /* generic.c: a block around what has the `.await`, until the types are known */
     Item *task;        /* EXPR_CLOSURE: the body of a task, a function of its own */
@@ -644,6 +655,7 @@ struct Item {
     bool swaps;             /* a function of the library that exchanges what its two `&mut` point to */
     bool is_text;           /* a type of the library that is a text to the later stages: Path, OsStr */
     bool is_pointer;        /* one that stands for what is in it, as Box does: Arc, MutexGuard */
+    bool for_static;        /* it makes the first value of a `static`: what is lent in there lasts */
     bool is_mut_static;     /* `static mut` */
     struct Item *cell;      /* static: the function that lends the one value of it, which is made when it is first asked for */
     bool gives_own;         /* what it returns holds no reference to `self`, whatever `T` and `Self::Item` are */
@@ -823,6 +835,7 @@ typedef struct MirLocal {
     bool peek;              /* a copy read out of a place: nothing is owed for it until it is taken from there */
     int once;               /* `let x;`: the local that is used up when x gets its value, plus one */
     bool gate;              /* .. and that is one of those */
+    unsigned char in_place; /* of an arm: a variable of the function around it, 1 to look at, 2 to change */
     TypeExpr *full;         /* the whole type, with what a container holds, where it is known; type_name leaves that out */
     Span span;
 } MirLocal;
@@ -961,6 +974,9 @@ const char *clack_library_type(const char *path);  /* what a library function re
 /* How many arguments a method of a library type (`of` is its name, as `Vec` or `i64`) or a function (`of` is "Vec::", "fs::") takes; false when there is none of that name. */
 bool clack_constant(const Expr *e);  /* a number, a bool or a character that is written out */
 bool clack_empty_list(const Expr *e);  /* `[]` */
+/* Whether `&e` is there as long as the program runs (lasting.h). `local`: whether this names a variable. */
+bool clack_lasts(const SemaProgram *p,const Expr *e,bool (*local)(void *,const Expr *),void *at);
+bool clack_type_lasts(const SemaProgram *p,const TypeExpr *t);
 bool clack_library_args(const char *of,const char *name,int *least,int *most);
 bool clack_is_library_method(const char *name);
 const char *clack_library_fn(const char *path);  /* the full name of the library function a path means, or NULL */
