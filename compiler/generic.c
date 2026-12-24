@@ -1187,7 +1187,7 @@ static bool pattern_around(G *g, Pattern *p, T *t, bool by_ref) {
         el = element(plain(t)); if (!el) el = open(g, NULL);
         for (int i = 0; i < p->sub_count; ++i) {
             Pattern *one = p->subpats[i]; bool seen = whole && whole->kind == TY_REF && resolve(el)->kind != TY_REF;
-            if (one->kind == PAT_AT && one->subpats[0]->kind == PAT_REST) let_name(g, one->name, type(g, TY_SLICE, NULL, el));
+            if (one->kind == PAT_AT && one->subpats[0]->kind == PAT_REST) { T *rest = type(g, TY_SLICE, NULL, el); let_name(g, one->name, whole && whole->kind == TY_REF ? ref(g, rest, whole->is_mut) : rest); }
             else pattern_in(g, one, seen ? ref(g, el, whole->is_mut) : el, seen && !whole->is_mut);
         }
         return true;
@@ -1207,7 +1207,7 @@ static void pattern_in(G *g, Pattern *p, T *t, bool by_ref) {
         T *each = element(in); if (!each) { each = open(g, NULL); if (is_open(in) && in) unify(g, in, named(g, "Vec", 1, each, NULL)); }
         for (int i = 0; i < p->sub_count; ++i) {
             Pattern *one = p->subpats[i]; bool lent = seen && resolve(each)->kind != TY_REF;
-            if (one->kind == PAT_AT && one->sub_count && one->subpats[0]->kind == PAT_REST) let_name(g, one->name, ref(g, named(g, "Vec", 1, each, NULL), mut));
+            if (one->kind == PAT_AT && one->sub_count && one->subpats[0]->kind == PAT_REST) let_name(g, one->name, ref(g, type(g, TY_SLICE, NULL, each), mut));
             else pattern_in(g, one, lent ? ref(g, each, mut) : each, lent && !mut);
         }
         return;
@@ -1705,6 +1705,12 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if (eq(n, "collect") && !e->arg_count && type_item(g, base)) { T *made_ = NULL; if (own_texts(g, e, base, want, &made_)) return made_; }
     if (eq(n, "write_fmt") && e->arg_count == 1 && !text(base) && !find_method(g, base, n, NULL, &f) && find_method(g, base, "write_str", NULL, &f)) {  /* `write!(f, ..)` to what takes text */
         e->method_name = e->str_val = "write_str"; n = "write_str"; e->args[0] = unary(g, TOK_AMP, false, e->args[0]);
+    }
+    if (eq(n, "as_bytes") && !e->arg_count && text(base) && callee(e) && callee(e)->kind != EXPR_STR && !(g->fn && in_library(g, g->fn))) {  /* a reference into the text */
+        Expr *of = callee(e); struct Site *s = e->site; Span at = e->span;
+        if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, false, of); lent->known = ref(g, base, false); of = lent; }
+        memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->callee = name_expr(g, "text_bytes__", at); e->span = at; e->site = s; ADD(e->args, e->arg_count, of);
+        return infer_any(g, e, want);
     }
     if ((eq(n, "sort") || eq(n, "sort_unstable") || (eq(n, "contains") && e->arg_count == 1)) && element(base) && (type_item(g, resolve(element(base))) || (*n == 's' && (compound(resolve(element(base))) || (resolve(element(base))->kind == TY_REF && !text(plain(element(base))))))) && !box_of(element(base)) && !(g->fn && in_library(g, g->fn))) {  /* by the order, or the `==`, of what is in it */
         bool sort = *n == 's'; Expr *of = callee(e), *f_ = name_expr(g, sort ? "sort__" : "contains__", e->span); struct Site *s = e->site; Span at = e->span; Expr *arg = sort ? NULL : e->args[0];
@@ -2702,6 +2708,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
             if (w && w->kind == TY_FN) { struct Site *s = e->site; *e = *operand(e); if (s) e->site = s; return infer_any(g, e, want); }  /* `&f` as a `&dyn Fn` */
             a = infer(g, operand(e), w && w->kind == TY_REF && !has_dyn(w) ? w->inner : NULL);
             if (e->is_mut_ref) to_change(g, operand(e));
+            else if (operand(e)->kind == EXPR_METHOD_CALL && operand(e)->of_range && eq(name_of(operand(e)), "slice") && is(resolve(a), "Vec") && element(a)) a = type(g, TY_SLICE, NULL, element(a));  /* a part, and no `Vec` */
             return ref(g, a, e->is_mut_ref);
         }
         a = infer(g, operand(e), e->op == TOK_STAR ? NULL : want);

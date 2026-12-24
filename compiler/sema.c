@@ -527,6 +527,7 @@ static bool lent_literal(Sema *s,Expr *e,char *want) {
 }
 static void check_type(Sema *s,Expr *e,char *want,char *got) {
     if (!e || s->too_deep || unknown(want)) return;
+    if (got && eq(want,"&Vec") && !strncmp(got,"&[",2)) return;  /* a part of a list beside all of it; code generation knows what is in them */
     if (*want=='&' && got && *got=='&' && !eq(want,got) && (integer(deref(want)) || eq(deref(want),"f32")) && lent_literal(s,e,want)) {
         /* What the other branches give still has to fit. */
         if (e->kind==EXPR_IF) { check_type(s,e->then_branch,want,e->then_branch->resolved_type); check_type(s,e->else_branch,want,e->else_branch->resolved_type); }
@@ -831,7 +832,8 @@ static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
             else if (part->kind==PAT_AT && part->subpats[0]->kind==PAT_REST) {
                 rests++;
                 if (lent) error(s,"CL3008",part->span,"the rest of a slice cannot be named through a `&mut`; use the indices",part->name);
-                bind(s,part->name,held && *held=='['?wrap(s,"[",element_of(s,held),"]"):"_",part->span,false);
+                part->has_rest=!lent && t && *t=='&';  /* a part of what is lent, and no copy of it */
+                bind(s,part->name,part->has_rest?*each && !eq(each,"_")?wrap(s,"&[",each,"]"):"&Vec":held && *held=='['?wrap(s,"[",element_of(s,held),"]"):"_",part->span,false);
             } else pattern(s,part,each,matching,mut);
         }
         if (rests>1) error(s,"CL3003",p->span,"`..` can stand once in a pattern",NULL);

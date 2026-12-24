@@ -15,7 +15,7 @@ typedef const char *Text;
  * for as long as this name is known: it is read in place, and copied only for a new owner. */
 /* `seen`: it belongs to somebody else and is looked at where it is. 2: a name that points into what is behind a `&`; what is made
  * of it is a copy, never another name for the same. */
-typedef struct { Text type, code; bool movable, given, fixed; unsigned char seen; bool param, views; } Value;  /* `views`: every text in it is a part of another (views.h) */
+typedef struct { Text type, code; bool movable, given, fixed; unsigned char seen; bool param, views, passing; } Value;  /* `views`: every text in it is a part of another (views.h); `passing`: the address of a list made for one call, which nothing may keep */
 typedef struct Drop {
     Value value;
     struct Drop *next;
@@ -1068,7 +1068,7 @@ static Value reform(CG *g,Value x,Text t,Expr *e) {
     bool given=x.given; Value out=x;
     if (*x.type=='&' && *t=='&') {
         if (a_slice(t)) out=val(t,behind(g,x).code);
-        else { Value v=reform(g,behind(g,x),t+1,e); v=local(g,v.type,v.code); out=val(t,fmt(g,"&(%s)",v.code)); }
+        else { bool part=a_slice(x.type); Value v=reform(g,behind(g,x),t+1,e); v=local(g,v.type,v.code); out=val(t,fmt(g,"&(%s)",v.code)); out.passing=part; }
         out.seen=x.seen; out.given=given; out.param=x.param; return out;
     }
     x=local(g,x.type,x.code); out=local(g,t,NULL);
@@ -1209,6 +1209,7 @@ static bool still(CG *g,Expr *e) {
     }
 }
 /* A value that is read soon. `quiet`: nothing that happens before that can change where it comes from, so it is read there. */
+static void to_keep(CG *g,Value x,Expr *e) { if (x.passing) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: a `%s` is kept here, and this is a part of a list, `&[%s]`",x.type,elem(g,behind_type(g,x.type)))); }
 static Value reading(CG *g,Expr *e,Text t,bool quiet) {
     Value x=eval(g,e,t);
     if (!t || *t!='&') x=deref(g,x);
@@ -1225,7 +1226,7 @@ static bool still_after(CG *g,Expr *e,int i) {
 /* A part of a vector, array or tuple whose type is not written: a reference stays one. Taking what it refers to would leave
  * the program changing a copy. Only a string behind a `&` is held as a string, which `join` and the like expect. */
 static Value plain_part(CG *g,Expr *e,Text t) {  /* a value the library gives goes in as the plain one, as into a field or by `push` */
-    Value x=argument(g,e,t);
+    Value x=argument(g,e,t); to_keep(g,x,e);
     if (!x.given || known(t)) return x;
     x=unwrapped(g,x,e,false);
     return x.movable?x:copy(g,x);
@@ -1631,7 +1632,7 @@ static Value assign(CG *g,Expr *e) {
         return unit();
     }
     lent_to(g,NULL);
-    Value b=eval(g,e->rhs,a.type);
+    Value b=eval(g,e->rhs,a.type); to_keep(g,b,e->rhs);
     lent_to(g,a.type && points(g,a.type)?held_by(g,e->lhs):NULL);
     if (op!=TOK_EQ && floating(a.type) && g->loops && e->rhs->kind==EXPR_BINARY) b=local(g,b.type,b.code);  /* a sum over a loop waits for its last step only, not for a product as well */
     if (a.given && !b.given && op==TOK_EQ) error(g,e->span,fmt(g,"type mismatch: expected &%s, found %s",arg(g,a.type+strspn(a.type,"&"),0),b.type));
@@ -2166,6 +2167,7 @@ static Value record(CG *g,Expr *e,Item *it,EnumVariant *v,int tag) {
         StructField *sf=field(v?v->struct_fields:it->fields,v?v->struct_field_count:it->field_count,f->name);
         if (sf && sf->is_ghost) continue;
         Value a=f->value?eval(g,f->value,sf?type(g,sf->type):NULL):lookup(g->vars,f->name);
+        to_keep(g,a,f->value);
         if (a.code) line(g,"%s.%s = %s;",dest,ident(g,f->name),transfer(g,a).code);
     }
     if (e->rhs && !v) {  /* `..other`: the fields that are not named here */
@@ -2499,6 +2501,8 @@ static Value vector_literal(CG *g,Expr *e,Text want) {
     Value a=unit();
     if (first) a=part(g,first,known(et)?et:NULL);
     if (!known(et)) et=first?a.type:open_type(g,e,0,"i64");
+    bool cut=false; for (int i=0;i<e->arg_count;i++) cut|=e->args[i]->kind==EXPR_UNARY && operand(e->args[i]) && operand(e->args[i])->lent_cut;
+    if (cut && list_pointer(et)) { et=slice_of(g,et); a=adapt(g,a,et,first); }  /* `&v` beside `&v[1..]` */
     if (first && !eq(et,a.type) && !(empty(et) && empty(a.type))) { error(g,e->span,"invalid vector element type"); return unit(); }
     t=fmt(g,"Vec<%s>",et);
     Value v=unit();
@@ -2658,9 +2662,10 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
     }
     if (!map && eq(n,"concat")) {
         if (string(et)) return tmp(g,"String",fmt(g,"clack_str_join(%s, CLACK_STR(\"\", 0))",s));
-        if (!generic(et,"Vec")) { error(g,e->span,"concat requires a list of strings or of lists"); return unit(); }
-        Text of=elem(g,et),kt=storage(g,of),i=fresh(g),k=fresh(g),in=fmt(g,"((ClackVec *)%s.data)[%s]",s,i);
-        Value out=tmp(g,et,fmt(g,"clack_vec_new(sizeof(%s))",kt)); Text o=out.code;
+        Text lt=et && *et=='&'?fmt(g,"%s",behind_type(g,et)):et;
+        if (!generic(lt,"Vec") && lt && *lt!='[') { error(g,e->span,"concat requires a list of strings or of lists"); return unit(); }
+        Text of=elem(g,lt),kt=storage(g,of),i=fresh(g),k=fresh(g),in=lt==et?fmt(g,"((ClackVec *)%s.data)[%s]",s,i):behind(g,val(et,fmt(g,"((%s *)%s.data)[%s]",storage(g,et),s,i))).code;
+        Value out=tmp(g,fmt(g,"Vec<%s>",of),fmt(g,"clack_vec_new(sizeof(%s))",kt)); Text o=out.code;
         line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",i,i,s,i); g->indent++;
         line(g,"clack_vec_reserve(&%s, %s.len);",o,in);
         line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",k,k,in,k); g->indent++;
@@ -2685,7 +2690,7 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
     if (map && (eq(n,"contains") || eq(n,"contains_key") || eq(n,"has") || eq(n,"remove")))
         return tmp(g,"bool",fmt(g,"clack_map_%s(&%s, %s)",eq(n,"remove")?"remove":"contains",s,a.code));
     if (eq(n,"push") || eq(n,"insert") || eq(n,"set")) {
-        Value v=e->arg_count>1?reading(g,e->args[1],et,true):a;
+        Value v=e->arg_count>1?reading(g,e->args[1],et,true):a; to_keep(g,v,e);
         settle(g,et,v.type);
         if (!eq(et,v.type)) { error(g,e->span,fmt(g,"type mismatch: this holds %s, and %s goes into it",et,v.type)); return unit(); }
         v=transfer(g,v);
@@ -3458,7 +3463,11 @@ static Text slice_pattern(CG *g,Pattern *p,Value a,bool bindings) {
     for (int i=0;i<p->sub_count;i++) {
         Pattern *part=p->subpats[i];
         if (i==rest) {
-            if (bindings && part->kind==PAT_AT) {
+            if (bindings && part->kind==PAT_AT && part->has_rest) {
+                Text ct=storage(g,et); if (a.movable) g->lent_tmp=true;
+                Value of=val(fmt(g,"&[%s]",et),fmt(g,"(%s){ (uint8_t *)((%s *)%s.data + %d), %s.len - %d, 0, sizeof(%s) }",ctype(g,fmt(g,"&[%s]",et)),ct,s,i,s,fixed,ct));
+                of.seen=a.seen; name_it(g,part->name,of,true);
+            } else if (bindings && part->kind==PAT_AT) {
                 Value of=local(g,a.type,s);
                 line(g,"%s.data = (void *)((char *)%s.data + %d * sizeof(%s)); %s.len -= %d;",of.code,of.code,i,storage(g,et),of.code,fixed);
                 of.seen=a.seen; let_part(g,part->name,of);
