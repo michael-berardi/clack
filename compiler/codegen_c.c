@@ -13,7 +13,9 @@ typedef const char *Text;
 /* `given` marks an option or result of the library that stands for the plain value in it. */
 /* `fixed` is text of the program itself: nobody has to own it. `seen` is a value that belongs to something else, which stays as it is
  * for as long as this name is known: it is read in place, and copied only for a new owner. */
-typedef struct { Text type, code; bool movable, given, fixed, seen, param; } Value;
+/* `seen`: it belongs to somebody else and is looked at where it is. 2: a name that points into what is behind a `&`; what is made
+ * of it is a copy, never another name for the same. */
+typedef struct { Text type, code; bool movable, given, fixed; unsigned char seen; bool param; } Value;
 typedef struct Drop {
     Value value;
     struct Drop *next;
@@ -21,6 +23,7 @@ typedef struct Drop {
     int depth;   /* the C block it is declared in */
     bool tmp;
 } Drop;
+struct Jump { Expr *of; struct Jump *up; Drop *mark; Text out, on, want; Value result; };
 typedef struct Glue {
     Text type, name;
     int clone;
@@ -68,6 +71,8 @@ typedef struct {
     Open *open;
     bool learnt;
     bool cast;  /* `as` cuts off, everything else keeps a number whole */
+    struct Jump *jumps;  /* the loops around, the innermost first */
+    bool window; /* the pattern at hand is matched against what is behind a `&` */
     bool lent;  /* the pattern at hand is matched against something lent with `&mut`: its names are references into that */
     bool whole; /* the postconditions still read the parameters: nothing is moved out of a variable */
     bool dead;  /* after a `return` or `break`: nothing from here to the end of this C block is reached */
@@ -596,6 +601,7 @@ static Text ret_type(CG *g,Item *fn,Text owner) {
 }
 static Value expr(CG *g,Expr *e,Text expected);
 static Value block(CG *g,Expr *e,Text expected);
+static Text local_at(CG *g,Value x);
 static Value macro_call(CG *g,Expr *e,Text expected);
 static void do_return(CG *g,Value x);
 static Expr *operand(Expr *e) { return e->lhs?e->lhs:(e->rhs?e->rhs:e->callee); }
@@ -811,13 +817,13 @@ static Value transfer(CG *g,Value x) {
     return v;
 }
 static Value deref(CG *g,Value x) {
-    bool given=x.given,seen=x.seen,param=x.param;
+    bool given=x.given,param=x.param; unsigned char seen=x.seen;
     while (x.type && *x.type=='&') x=val(x.type+1,fmt(g,"(*(%s))",x.code));
     x.given=given; x.seen=seen; x.param=param;
     return x;
 }
 /* A part of something that stays as it is stays as it is, too. */
-static Value owned_by(Value whole,Value part) { part.seen=whole.seen && !(part.type && *part.type=='&'); return part; }
+static Value owned_by(Value whole,Value part) { part.seen=part.type && *part.type=='&'?0:whole.seen; return part; }
 static Value unwrapped(CG *g,Value x,Expr *e,bool err) {
     bool opt=option(x.type);
     if (!opt && !result(x.type)) {
@@ -2616,7 +2622,8 @@ static bool changes(CG *g,Expr *e,const Watch *w,bool value) {
     if (!e) return false;
     if (e->kind==EXPR_IDENT) return value && eq(last(path(g,e)),w->name) && (w->ref || (w->taken && moved(g,e)));
     switch (e->kind) {
-    case EXPR_INT:case EXPR_FLOAT:case EXPR_BOOL:case EXPR_CHAR:case EXPR_STR:case EXPR_PATH:case EXPR_BREAK:case EXPR_CONTINUE:return false;
+    case EXPR_INT:case EXPR_FLOAT:case EXPR_BOOL:case EXPR_CHAR:case EXPR_STR:case EXPR_PATH:case EXPR_CONTINUE:return false;
+    case EXPR_BREAK:return changes(g,operand(e),w,true);
     case EXPR_CLOSURE:return true;
     case EXPR_ASSIGN:if (starts_at(g,e->lhs,w->name)) return true; return changes(g,e->lhs,w,false) || changes(g,e->rhs,w,true);
     case EXPR_UNARY:if (e->op==TOK_AMP && e->is_mut_ref && starts_at(g,operand(e),w->name)) return true; return changes(g,operand(e),w,false);
@@ -2673,7 +2680,7 @@ static bool args_change(CG *g,Expr *e,Expr *on,Text t) {
 /* Whether a name for a part of what `from` starts at can stand for that part itself, instead of a copy of it: nothing in `body`, or in the
  * statements of `rest` after number i, may change the one or the other. (The borrow checker lets a copy live on when its source changes.) */
 static bool stands_for(CG *g,Value a,Expr *from,Text name,Expr *body,Expr *rest,int i) {
-    if ((in_reach(a) && one_only(g,a.type)) || g->whole || a.movable || a.fixed || !managed(g,a.type) || g->fn->generic_count || has_refs(g,a.type,0)) return false;
+    if ((in_reach(a) && one_only(g,a.type)) || g->whole || a.seen>1 || a.movable || a.fixed || !managed(g,a.type) || g->fn->generic_count || has_refs(g,a.type,0)) return false;
     Watch part={name,false,false},whole={NULL,false,true};
     if (!a.seen) {
         Expr *root=start_of(g,from);
@@ -2704,6 +2711,10 @@ static void name_it(CG *g,Text name,Value a,bool stands) {
 static void let_var(CG *g,Text name,Value a) { name_it(g,name,a,false); }
 /* A name for a part of what is matched. */
 static void let_part(CG *g,Text name,Value a) {
+    if (g->window && name && !eq(name,"_") && a.type && !empty(a.type)) {  /* a reference in Rust: the place itself, under a name */
+        Value in=val(a.type,fmt(g,"(*%s)",local_at(g,a))); in.seen=2;
+        bind(g,name,in); return;
+    }
     if (g->lent && a.type && !empty(a.type)) a=val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",a.code));
     bool stands=false;
     if (name && g->arm && managed(g,a.type)) {
@@ -2718,13 +2729,72 @@ static void let_part(CG *g,Text name,Value a) {
 }
 /* Pattern tests short circuit on the discriminant before accessing a union.
  * Emit bindings in a second walk, only after all tests have succeeded. */
+static Text pattern(CG *g,Pattern *p,Value a,bool bindings);
+/* `[a, rest @ .., z]` of a list, a slice or an array. */
+static Text slice_pattern(CG *g,Pattern *p,Value a,bool bindings) {
+    a=deref(g,a);
+    if (!generic(a.type,"Vec") && *a.type!='[') { if (!bindings) error(g,p->span,fmt(g,"a `[..]` pattern is of a list, not of %s",a.type)); return "false"; }
+    int rest=-1;
+    for (int i=0;i<p->sub_count;i++) {
+        Pattern *part=p->subpats[i];
+        if (part->kind==PAT_REST || (part->kind==PAT_AT && part->subpats[0]->kind==PAT_REST)) rest=i;
+    }
+    int fixed=rest<0?p->sub_count:p->sub_count-1,after=rest<0?0:p->sub_count-rest-1;
+    Text et=elem(g,a.type),s=a.code,check=fmt(g,"(%s.len %s %d)",s,rest<0?"==":">=",fixed);
+    for (int i=0;i<p->sub_count;i++) {
+        Pattern *part=p->subpats[i];
+        if (i==rest) {
+            if (bindings && part->kind==PAT_AT) {
+                Value of=local(g,a.type,s);
+                line(g,"%s.data = (void *)((char *)%s.data + %d * sizeof(%s)); %s.len -= %d;",of.code,of.code,i,storage(g,et),of.code,fixed);
+                of.seen=a.seen; let_part(g,part->name,of);
+            }
+            continue;
+        }
+        Text at=rest>=0 && i>rest?fmt(g,"%s.len - %d",s,after-(i-rest-1)):fmt(g,"%d",i);
+        Value x=val(et,fmt(g,"((%s *)%s.data)[%s]",storage(g,et),s,at));
+        x.seen=a.seen;
+        Text one=pattern(g,part,x,bindings);
+        if (!eq(one,"true")) check=fmt(g,"(%s && %s)",check,one);
+    }
+    return check;
+}
 static Text pattern(CG *g,Pattern *p,Value a,bool bindings) {
-    if (!p || p->kind==PAT_WILDCARD) return "true";
+    if (!p || p->kind==PAT_WILDCARD || p->kind==PAT_REST) return "true";
+    if (p->kind==PAT_OR) {  /* without names: a `|` that gives some has been written out as arms of their own */
+        if (bindings) return "true";
+        Text any="false";
+        for (int i=0;i<p->sub_count;i++) any=fmt(g,"%s || %s",any,pattern(g,p->subpats[i],a,false));
+        return fmt(g,"(%s)",any);
+    }
+    if (p->kind==PAT_REF) return pattern(g,p->subpats[0],deref(g,a),bindings);
+    if (p->kind==PAT_AT) {
+        Value all=a; all.movable=false;
+        Text check=pattern(g,p->subpats[0],all,bindings);
+        if (bindings) let_part(g,p->name,all);
+        return check;
+    }
+    if (p->kind!=PAT_IDENT && a.type && *a.type=='&') a=deref(g,a);
+    if (p->kind==PAT_SLICE) return slice_pattern(g,p,a,bindings);
     Text n=last(p->variant?p->variant:p->name),s=a.code,t=a.type;
     if (p->kind==PAT_INT) return fmt(g,"(%s == %s)",s,literal(g,p->int_val,t));
     if (p->kind==PAT_BOOL) return fmt(g,"(%s == %s)",s,p->bool_val?"true":"false");
     if (p->kind==PAT_STR) return fmt(g,"clack_str_eq(%s, (ClackString){.data=%s, .len=%zu})",s,quote(g,p->str_val),strlen(p->str_val));
     if (p->kind==PAT_RANGE) return fmt(g,"(%s >= %s && %s %s %s)",s,literal(g,p->int_val,t),s,p->range_inclusive?"<=":"<",literal(g,p->range_end,t));
+    if (p->kind==PAT_STRUCT) {
+        Item *it=user_type(g,t);
+        Text check="true";
+        for (int i=0;i<p->sub_count;i++) {
+            StructField *sf=it && p->field_names?field(it->fields,it->field_count,p->field_names[i]):NULL;
+            if (!sf) { if (!bindings) error(g,p->span,fmt(g,"%s has no field %s",t,p->field_names?p->field_names[i]:"?")); return "false"; }
+            if (sf->is_ghost) continue;
+            Value x=val(type(g,sf->type),fmt(g,"%s.%s",s,ident(g,p->field_names[i])));
+            x.movable=a.movable && managed(g,x.type); x.seen=a.seen;
+            Text part=pattern(g,p->subpats[i],x,bindings);
+            if (!eq(part,"true")) check=fmt(g,"(%s && %s)",check,part);
+        }
+        return check;
+    }
     int tag=0;
     EnumVariant *v=variant(user_type(g,t),n,&tag);
     Text check="true",member=NULL,mt=NULL;
@@ -2847,7 +2917,7 @@ static Value block(CG *g,Expr *e,Text expected) {
                 continue;
             }
             if (st->let_type) rhs.given=false;  /* the program calls it an option itself */
-            if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD) pattern(g,st->let_pat,rhs,true);
+            if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD) { bool through=g->window; g->window=st->let_init && st->let_init->window; pattern(g,st->let_pat,rhs,true); g->window=through; }
             else {
                 Text name=st->let_pat?st->let_pat->name:NULL;
                 name_it(g,name,rhs,name && st->let_init && !(st->let_pat && st->let_pat->is_mut) && !st->let_mut && stands_for(g,rhs,st->let_init,name,NULL,e,i));
@@ -2869,7 +2939,7 @@ static Value block(CG *g,Expr *e,Text expected) {
     if (end) {
         directive(g,end->span); tail=eval(g,end,expected);
         /* A name that stands for a part of something ends here, and with it the promise that the something does not change. */
-        if (tail.seen && managed(g,tail.type) && g->vars!=scope && e!=g->fn->body) tail=copy(g,tail);
+        if (tail.seen && managed(g,tail.type) && g->vars!=scope && e!=g->fn->body && !(tail.seen>1 && expected && *expected=='&')) tail=copy(g,tail);
         if (end->kind==EXPR_IDENT) for (Binding *b=g->vars;b && b!=scope;b=b->next) if (b->val.code==tail.code) { tail=given_up(g,tail); break; }
     }
     g->vars=scope;
@@ -3024,9 +3094,10 @@ static Value branch(CG *g,Expr *e,Text want) {
             bool ours=*x.type!='&' && in_reach(x);
             x=deref(g,x);
             if (!x.movable && ours && one_only(g,x.type) && takes_part(e)) { Value v=tmp(g,x.type,x.code); zero(g,x); x=v; }
-            if (!x.movable) {
+            if (e->window && !x.fixed && !x.movable) { unsigned char seen=x.seen; x=val(x.type,fmt(g,"(*%s)",local_at(g,x))); x.seen=seen; }
+            else if (!x.movable) {
                 if (guards || !managed(g,x.type) || x.fixed) x=copy(g,x);
-                else { bool seen=x.seen; x=val(x.type,fmt(g,"(*%s)",local_at(g,x))); x.seen=seen; }  /* looked at where it is: that is done before an arm can change it */
+                else { unsigned char seen=x.seen; x=val(x.type,fmt(g,"(*%s)",local_at(g,x))); x.seen=seen; }  /* looked at where it is: that is done before an arm can change it */
             }
         }
     }
@@ -3053,7 +3124,7 @@ static Value branch(CG *g,Expr *e,Text want) {
         if (match) {
             Expr *arm_was=g->arm,*guard_was=g->guard,*from_was=g->from;
             g->arm=arm->body; g->guard=arm->guard; g->from=cond;
-            g->lent=lent; pattern(g,arm->pat,x,true); g->lent=was;
+            g->lent=lent; bool through=g->window; g->window=e->window; pattern(g,arm->pat,x,true); g->window=through; g->lent=was;
             g->arm=arm_was; g->guard=guard_was; g->from=from_was;
             if (arm->guard) {
                 Value guard=eval(g,arm->guard,"bool");
@@ -3280,8 +3351,10 @@ static Expr *loop_body(Expr *e) {
 /* One round, from after its first line to its closing brace. */
 static void rounds(CG *g,Expr *e,Binding *scope,bool dead) {
     if (e->kind==EXPR_FOR) assertion(g,e->invariant_expr,MIR_INVARIANT,"invariant");
+    struct Jump *in=g->jumps; if (in) in->mark=g->loop_mark;
     g->loops++; discard(g,block(g,loop_body(e),"()")); g->loops--;
     leave(g,g->loop_mark); g->dead=dead;
+    if (in && in->on) line(g,"%s: ;",in->on);
     g->indent--; line(g,"}"); g->vars=scope;
 }
 static void range_rounds(CG *g,Expr *e,Value lo,Value hi) {
@@ -3347,7 +3420,7 @@ static Value entries(CG *g,Expr *it,Value m) {
     leave(g,mark); g->indent--; line(g,"}");
     return out;
 }
-static Value loop(CG *g,Expr *e) {
+static Value loop_of(CG *g,Expr *e) {
     Binding *scope=g->vars; bool dead=g->dead;
     Drop *outer=g->loop_mark,*mark=g->drops;
     Expr *it=e->for_iter?e->for_iter:e->kind==EXPR_FOR?e->lhs:NULL;
@@ -3372,11 +3445,12 @@ static Value loop(CG *g,Expr *e) {
                 Expr *over=e->then_branch?e->then_branch:e->rhs?e->rhs:e->tail_expr,*root=start_of(g,it);
                 if (!v.movable && !lent && in_reach(v) && one_only(g,v.type) && it->kind!=EXPR_METHOD_CALL) v.movable=true;
                 bool own=v.movable,in_place=false;
-                if (!own && !v.fixed && managed(g,v.type)) {  /* gone through where it is, if nothing in the loop changes it; the borrow checker sees to that, too */
+                if (e->window && !own && !v.fixed) { unsigned char seen=v.seen; v=val(v.type,fmt(g,"(*%s)",local_at(g,v))); v.seen=seen; }
+                else if (!own && !v.fixed && managed(g,v.type)) {  /* gone through where it is, if nothing in the loop changes it; the borrow checker sees to that, too */
                     Value r=root?lookup(g->vars,last(path(g,root))):val(NULL,NULL);
                     Watch w={root?last(path(g,root)):NULL,r.type && *r.type=='&',true};
                     in_place=v.seen || (r.code && !changes(g,over,&w,false));
-                    if (in_place) { bool seen=v.seen; v=val(v.type,fmt(g,"(*%s)",local_at(g,v))); v.seen=seen; }
+                    if (in_place) { unsigned char seen=v.seen; v=val(v.type,fmt(g,"(*%s)",local_at(g,v))); v.seen=seen; }
                     else v=copy(g,v);
                 }
                 Text et=string(v.type)?"u8":elem(g,v.type),i=fresh(g);
@@ -3386,7 +3460,8 @@ static Value loop(CG *g,Expr *e) {
                 Watch changed={e->for_var,false,false},taken={e->for_var,false,true};
                 bool stands=e->for_var && !g->whole && managed(g,et) && !g->fn->generic_count && !has_refs(g,et,0) && !changes(g,over,&changed,false);
                 if (own && managed(g,et) && !g->whole && (!stands || one_only(g,et) || changes(g,over,&taken,false))) { one.movable=true; stands=false; }
-                name_it(g,e->for_var,one,stands);
+                if (e->window && !own && !v.fixed) { bool through=g->window; g->window=true; let_part(g,e->for_var,one); g->window=through; }
+                else name_it(g,e->for_var,one,stands);
             }
         } else {
             line(g,"for (;;) {"); g->indent++;
@@ -3403,6 +3478,23 @@ static Value loop(CG *g,Expr *e) {
     g->loop_mark=outer;
     leave(g,mark);
     return unit();
+}
+/* A loop is written into a text of its own: what `break` gives it needs a variable before it, whose type the first `break` tells. */
+static Value loop(CG *g,Expr *e) {
+    struct Jump here={.of=e,.up=g->jumps,.want=e->exit_count?hint(g,e):NULL};
+    StrBuf body={0},*prev=g->out;
+    g->jumps=&here; g->out=&body;
+    loop_of(g,e);
+    g->jumps=here.up; g->out=prev;
+    if (here.result.type) line(g,"%s %s = {0};",ctype(g,here.result.type),here.result.code);
+    if (body.data) sb_push_str(prev,body.data);
+    sb_free(&body);
+    if (here.out) line(g,"%s: ;",here.out);
+    if (!here.result.type) return unit();
+    Value out=here.result;
+    out.movable=managed(g,out.type); out=track(g,out);
+    if (out.movable) g->drops->tmp=true;
+    return out;
 }
 static void do_return(CG *g,Value x) {
     if (!empty(g->ret) && !empty(x.type)) line(g,"cl_result = %s;",transfer(g,x).code);
@@ -3586,9 +3678,27 @@ static Value expr(CG *g,Expr *e,Text want) {
         if (sub && sub->kind==EXPR_IDENT) x=given_up(g,x);
         do_return(g,x); return unit();
     }
-    case EXPR_BREAK:case EXPR_CONTINUE:
-        cleanup(g,g->loop_mark); g->dead=true;
-        line(g,e->kind==EXPR_BREAK?"break;":"continue;");return unit();
+    case EXPR_BREAK:case EXPR_CONTINUE: {
+        struct Jump *to=g->jumps; bool inner=true;  /* C's own `break` leaves only the innermost loop */
+        while (to && (e->label?!eq(to->of->label,e->label):to->of->labelled_block)) { to=to->up; inner=false; }
+        Expr *sub=operand(e);
+        if (to && e->kind==EXPR_BREAK && sub) {
+            Value x=eval(g,sub,to->want);
+            if (sub->kind==EXPR_IDENT) x=given_up(g,x);
+            if (!empty(x.type)) {
+                if (!to->result.type) { to->want=to->want?to->want:x.type; to->result=val(to->want,fresh(g)); }
+                line(g,"%s = %s;",to->result.code,transfer(g,x).code);
+            }
+        }
+        cleanup(g,to?to->mark:g->loop_mark); g->dead=true;
+        if (inner) line(g,e->kind==EXPR_BREAK?"break;":"continue;");
+        else if (to) {
+            Text *label=e->kind==EXPR_BREAK?&to->out:&to->on;
+            if (!*label) *label=fmt(g,"cl_jump%d",++g->serial);
+            line(g,"goto %s;",*label);
+        }
+        return unit();
+    }
     case EXPR_TRY:return try_expr(g,e);
     default:error(g,e->span,"expression is not supported by the stage-0 C backend");return unit();
     }
@@ -3720,7 +3830,7 @@ static void into_callers(CG *g,Item *fn,size_t start) {
 static void emit_fn(CG *g,Item *fn,Text owner) {
     StrBuf *parts[]={&g->forwards,&g->types,&g->protos,&g->helpers,&g->body};
     size_t was[5]; for (int i=0;i<5;i++) was[i]=parts[i]->len;
-    DiagList *diags=g->diags; Def *defs=g->defs; Glue *glue=g->glue;
+    DiagList *diags=g->diags; Def *defs=g->defs; Glue *glue=g->glue,*shows=g->shows;
     int serial=g->serial=0; bool failed=g->failed;
     g->open=NULL;
     for (;;) {
@@ -3737,7 +3847,7 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
         if (!g->learnt) for (Open *o=g->open;o;o=o->next) if (!o->type) o->type=o->otherwise;
         diag_free(&said);
         for (int i=0;i<5;i++) if ((parts[i]->len=was[i]),parts[i]->data) parts[i]->data[was[i]]=0;
-        g->defs=defs; g->glue=glue; g->serial=serial;
+        g->defs=defs; g->glue=glue; g->shows=shows; g->serial=serial;  /* what was cut off is written again */
         for (Def *d=defs;d;d=d->next) if (d->at>was[1]) d->complete=false;
     }
     g->diags=diags; g->failed|=failed;
