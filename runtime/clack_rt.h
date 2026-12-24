@@ -587,7 +587,12 @@ typedef struct ClackHttpResponse {
     ClackString headers_json;
     ClackString error;
     bool ok; /* Transport success, including HTTP 4xx and 5xx. */
+    /* "", "status", "timeout", "connect", "tls", "redirect", "protocol", "too_large", "cancelled", "invalid" or "other". */
+    ClackString error_kind;
 } ClackHttpResponse;
+
+ClackHttpResponse clack_http_send(ClackString method, ClackString url, ClackString headers_json,
+                                  ClackString body, ClackString options_json);
 
 ClackHttpResponse clack_http_request(ClackString method, ClackString url,
                                      ClackString headers_json, ClackString body,
@@ -617,6 +622,44 @@ typedef int64_t (*ClackThreadFn)(int64_t arg);
 int64_t clack_thread_spawn(ClackThreadFn fn, int64_t arg);
 int64_t clack_thread_join(int64_t handle);
 int64_t clack_thread_available_parallelism(void);
+
+/* ---- Tasks and waiting points (std::task) ----
+ * A task is a thread of its own with a small stack. It is stopped only where it waits: the runtime's waiting calls ask
+ * clack_stop_ops whether to give up, and compiled code asks after each `.await`. */
+typedef struct ClackStopOps {
+    bool (*stoppable)(void);   /* whether this thread is a task or has a deadline */
+    bool (*stopped)(void);     /* whether it has to give up now */
+    int (*wake_fd)(void);      /* readable once the task was aborted; -1 where only a deadline can stop */
+    int64_t (*left_ms)(void);  /* until the deadline; -1 without one */
+    bool (*claim)(void);       /* in select!, only one arm may take something */
+    void (*watch)(void *mutex, void *cond);     /* before locking the mutex */
+    void (*unwatch)(void);                      /* after unlocking it */
+    bool (*cond_wait)(void *cond, void *mutex); /* false when stopped */
+} ClackStopOps;
+extern const ClackStopOps *clack_stop_ops;
+bool clack_stoppable(void);
+bool clack_stopped(void);
+bool clack_claim(void);
+/* Waits until fd can be used. False when stopped, or after timeout_ms (-1: no limit). fd -1 only waits. */
+bool clack_wait_fd(int fd, bool for_write, int64_t timeout_ms);
+
+typedef struct ClackTaskState ClackTaskState;
+typedef struct ClackTask { ClackTaskState *p; } ClackTask;
+typedef void (*ClackTaskRun)(void *env, void *result);
+typedef void (*ClackTaskDrop)(void *result);
+ClackTask clack_task_spawn(ClackTaskRun run, ClackTaskDrop drop, void *env, size_t result_size, bool blocking);
+ClackTask clack_task_clone(ClackTask t);
+void clack_task_drop(ClackTask t);
+/* 0: the result was moved to out. 1: it was aborted. 2: the result was taken before. 3: the caller was stopped. */
+int clack_task_join(ClackTask t, void *out, size_t size);
+void clack_task_abort(ClackTask t);
+void clack_task_stop(ClackTask t); /* abort, and wait until it has ended */
+bool clack_task_is_finished(ClackTask t);
+bool clack_task_stopped(void);
+int64_t clack_task_deadline_push(int64_t ms);
+bool clack_task_deadline_pop(int64_t before);
+void clack_task_select_begin(void);
+int64_t clack_task_select_wait(void);
 bool clack_thread_set_affinity(int64_t core_id);
 int64_t clack_atomic_new(int64_t init);
 int64_t clack_atomic_load(int64_t id, int64_t order);

@@ -10,13 +10,14 @@
 #include <curl/curl.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <unistd.h>
 
 static pthread_once_t curl_once = PTHREAD_ONCE_INIT;
 static CURLcode curl_init_result;
 
 static void init_curl(void) {
     curl_init_result = curl_global_init(CURL_GLOBAL_DEFAULT);
-    if (curl_init_result == CURLE_OK) atexit(curl_global_cleanup);
+    /* No atexit cleanup: tasks and streams may still be in a request while the program ends. */
 }
 
 typedef struct Event {
@@ -48,6 +49,11 @@ typedef struct {
     ClackHttpResponse response;
     ClackJson *headers;
     Stream *stream;
+    /* Options of http::send. */
+    int64_t max_bytes, received;
+    char *save_to, *part;
+    FILE *file;
+    bool too_large, write_failed;
 } Transfer;
 
 static bool header_valid(ClackString name, ClackString value) {
@@ -104,6 +110,8 @@ static size_t receive_header(char *ptr, size_t size, size_t count, void *arg) {
         long status = 0;
         curl_easy_getinfo(t->easy, CURLINFO_RESPONSE_CODE, &status);
         t->response.status = status;
+        t->response.body.len = 0;   /* of a redirect that is followed */
+        t->received = 0;
         if (t->stream) {
             pthread_mutex_lock(&t->stream->lock);
             t->stream->status = status;
@@ -137,7 +145,7 @@ static void enqueue_event(Stream *s) {
     if (s->tail) s->tail->next = node;
     else s->head = node;
     s->tail = node;
-    pthread_cond_signal(&s->ready);
+    pthread_cond_broadcast(&s->ready);
     pthread_mutex_unlock(&s->lock);
 }
 
@@ -168,11 +176,32 @@ static void sse_line(Stream *s) {
     }
 }
 
+/* A download is written beside its place and moved there when all of it arrived. */
+static bool open_part(Transfer *t) {
+    size_t n = strlen(t->save_to) + sizeof ".part.XXXXXX";
+    t->part = clack_alloc(n);
+    snprintf(t->part, n, "%s.part.XXXXXX", t->save_to);
+    int fd = mkstemp(t->part);
+    if (fd >= 0 && !(t->file = fdopen(fd, "wb"))) { close(fd); unlink(t->part); }
+    if (!t->file) t->write_failed = true;
+    return t->file != NULL;
+}
+
 static size_t receive_body(char *ptr, size_t size, size_t count, void *arg) {
     Transfer *t = arg;
     Stream *s = t->stream;
     size_t n = size * count;
     if (s && atomic_load(&s->cancel)) return 0;
+    if (!s && t->max_bytes >= 0 && (t->received > t->max_bytes || n > (size_t)(t->max_bytes - t->received))) {
+        t->too_large = true;
+        return 0;
+    }
+    t->received += (int64_t)n;
+    if (t->save_to && t->response.status >= 200 && t->response.status < 300) {
+        if (!t->file && !open_part(t)) return 0;
+        if (fwrite(ptr, 1, n, t->file) != n) { t->write_failed = true; return 0; }
+        return n;
+    }
     if (!s || t->response.status >= 400) {
         clack_str_push_len(&t->response.body, ptr, n);
         return n;
@@ -200,14 +229,136 @@ static bool valid_method(ClackString m) {
            clack_str_eq(m, LIT("DELETE")) || clack_str_eq(m, LIT("HEAD"));
 }
 
-/* Use libcurl's certificate chain and hostname verification defaults. Do
- * not follow redirects or allow non-HTTP protocols for caller-supplied URLs. */
+typedef struct {
+    int64_t timeout_ms, connect_timeout_ms, redirects, max_bytes;
+    bool https_only, no_proxy;
+    ClackJson *json; /* holds the texts below */
+    const char *user_agent, *bearer, *basic_user, *basic_password, *save_to;
+    ClackJson *query, *form, *resolve;
+} Options;
+
+static const char *option_text(ClackJson *v) {
+    return v->kind == CLACK_JSON_STR && v->u.s.len && !memchr(v->u.s.data, 0, v->u.s.len) ? v->u.s.data : NULL;
+}
+
+/* Unknown names and values of the wrong kind are errors: an option that is silently ignored may be a safety one. */
+static bool parse_options(ClackString input, Options *o) {
+    o->json = clack_json_parse(input.len ? input : LIT("{}"), NULL);
+    if (!o->json || o->json->kind != CLACK_JSON_OBJECT) return false;
+    for (size_t i = 0; i < o->json->u.obj.len; ++i) {
+        ClackString k = o->json->u.obj.pairs[i].key;
+        ClackJson *v = o->json->u.obj.pairs[i].val;
+        int64_t *number = NULL;
+        bool *flag = NULL;
+        const char **text = NULL;
+        if (clack_str_eq(k, LIT("timeout_ms"))) number = &o->timeout_ms;
+        else if (clack_str_eq(k, LIT("connect_timeout_ms"))) number = &o->connect_timeout_ms;
+        else if (clack_str_eq(k, LIT("redirects"))) number = &o->redirects;
+        else if (clack_str_eq(k, LIT("max_bytes"))) number = &o->max_bytes;
+        else if (clack_str_eq(k, LIT("https_only"))) flag = &o->https_only;
+        else if (clack_str_eq(k, LIT("no_proxy"))) flag = &o->no_proxy;
+        else if (clack_str_eq(k, LIT("user_agent"))) text = &o->user_agent;
+        else if (clack_str_eq(k, LIT("bearer"))) text = &o->bearer;
+        else if (clack_str_eq(k, LIT("basic_user"))) text = &o->basic_user;
+        else if (clack_str_eq(k, LIT("basic_password"))) text = &o->basic_password;
+        else if (clack_str_eq(k, LIT("save_to"))) text = &o->save_to;
+        else if (clack_str_eq(k, LIT("query")) && v->kind == CLACK_JSON_OBJECT) { o->query = v; continue; }
+        else if (clack_str_eq(k, LIT("form")) && v->kind == CLACK_JSON_OBJECT) { o->form = v; continue; }
+        else if (clack_str_eq(k, LIT("resolve")) && v->kind == CLACK_JSON_ARRAY) { o->resolve = v; continue; }
+        else return false;
+        if (number) {
+            if (v->kind != CLACK_JSON_INT || v->u.i < 0 || v->u.i > INT_MAX) return false;
+            *number = v->u.i;
+        } else if (flag) {
+            if (v->kind != CLACK_JSON_BOOL) return false;
+            *flag = v->u.b;
+        } else if (!(*text = option_text(v)) && !(text == &o->basic_password && v->kind == CLACK_JSON_STR)) return false;
+        else if (!*text) *text = "";
+    }
+    return true;
+}
+
+/* `a=1&b=x%20y` from an object of texts, numbers and booleans. */
+static bool encode_fields(CURL *easy, ClackJson *object, ClackString *out, const char *first) {
+    for (size_t i = 0; i < object->u.obj.len; ++i) {
+        ClackJsonPair *p = &object->u.obj.pairs[i];
+        ClackString value;
+        if (p->val->kind == CLACK_JSON_STR) value = clack_str_clone(p->val->u.s);
+        else if (p->val->kind == CLACK_JSON_INT || p->val->kind == CLACK_JSON_BOOL) value = clack_json_stringify(p->val);
+        else return false;
+        if (p->key.len > INT_MAX || value.len > INT_MAX) { clack_str_drop(&value); return false; }
+        char *k = curl_easy_escape(easy, p->key.data, (int)p->key.len);
+        char *v = curl_easy_escape(easy, value.len ? value.data : "", (int)value.len);
+        clack_str_drop(&value);
+        if (k && v) {
+            clack_str_push_cstr(out, i ? "&" : first);
+            clack_str_push_cstr(out, k);
+            clack_str_push_cstr(out, "=");
+            clack_str_push_cstr(out, v);
+        }
+        bool ok = k && v;
+        curl_free(k);
+        curl_free(v);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static const char *error_kind(CURLcode res) {
+    switch (res) {
+    case CURLE_OK: return "";
+    case CURLE_OPERATION_TIMEDOUT: return "timeout";
+    case CURLE_COULDNT_CONNECT: case CURLE_COULDNT_RESOLVE_HOST: case CURLE_COULDNT_RESOLVE_PROXY: return "connect";
+    case CURLE_SSL_CONNECT_ERROR: case CURLE_PEER_FAILED_VERIFICATION: case CURLE_SSL_CERTPROBLEM:
+    case CURLE_SSL_CIPHER: case CURLE_SSL_CACERT_BADFILE: case CURLE_USE_SSL_FAILED: return "tls";
+    case CURLE_TOO_MANY_REDIRECTS: return "redirect";
+    case CURLE_UNSUPPORTED_PROTOCOL: return "protocol";
+    default: return "other";
+    }
+}
+
+/* In a task, or under task::timeout, the transfer is watched so that it can be given up at once. */
+static CURLcode transfer(CURL *easy, bool *stopped) {
+#if LIBCURL_VERSION_NUM >= 0x074200
+    if (clack_stoppable()) {
+        CURLM *multi = curl_multi_init();
+        if (!multi || curl_multi_add_handle(multi, easy) != CURLM_OK) {
+            if (multi) curl_multi_cleanup(multi);
+            return CURLE_FAILED_INIT;
+        }
+        CURLcode result = CURLE_FAILED_INIT;
+        int running = 1;
+        while (running) {
+            if (clack_stopped()) { *stopped = true; break; }
+            if (curl_multi_perform(multi, &running) != CURLM_OK) break;
+            if (!running) break;
+            int64_t left = clack_stop_ops->left_ms();
+            struct curl_waitfd wake = {clack_stop_ops->wake_fd(), CURL_WAIT_POLLIN, 0};
+            if (curl_multi_poll(multi, &wake, wake.fd >= 0, left < 0 || left > 1000 ? 1000 : (int)left, NULL) != CURLM_OK) break;
+        }
+        int pending;
+        CURLMsg *message;
+        while ((message = curl_multi_info_read(multi, &pending)))
+            if (message->msg == CURLMSG_DONE) result = message->data.result;
+        curl_multi_remove_handle(multi, easy);
+        curl_multi_cleanup(multi);
+        return *stopped ? CURLE_ABORTED_BY_CALLBACK : result;
+    }
+#endif
+    return curl_easy_perform(easy);
+}
+
+/* libcurl's certificate chain and host name verification stay on. TLS is 1.2 or newer. Redirects are followed only
+ * when asked for, and only to HTTP and HTTPS; nothing else is allowed for caller-supplied URLs. */
 static ClackHttpResponse perform(ClackString method, ClackString url, ClackString headers,
-                                 ClackString body, int64_t timeout_ms, bool json, Stream *stream) {
-    Transfer t = {.stream = stream};
+                                 ClackString body, const Options *o, bool json, Stream *stream) {
+    Transfer t = {.stream = stream, .max_bytes = o->max_bytes};
     t.response.body = clack_str_new();
-    struct curl_slist *list = NULL;
-    const char *error = NULL;
+    t.save_to = (char *)o->save_to;
+    struct curl_slist *list = NULL, *resolve = NULL;
+    ClackString full = clack_str_clone(url), fields = clack_str_new();
+    const char *error = NULL, *kind = "invalid";
+    bool stopped = false;
     pthread_once(&curl_once, init_curl);
     CURLcode res = curl_init_result;
     if (res != CURLE_OK) goto done;
@@ -227,48 +378,132 @@ static ClackHttpResponse perform(ClackString method, ClackString url, ClackStrin
 } while (0)
     SETOPT(NOSIGNAL, 1L);
 #if LIBCURL_VERSION_NUM >= 0x075500
-    SETOPT(PROTOCOLS_STR, "http,https");
+    SETOPT(PROTOCOLS_STR, o->https_only ? "https" : "http,https");
+    SETOPT(REDIR_PROTOCOLS_STR, o->https_only ? "https" : "http,https");
 #else
-    SETOPT(PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+    SETOPT(PROTOCOLS, (long)(o->https_only ? CURLPROTO_HTTPS : CURLPROTO_HTTP | CURLPROTO_HTTPS));
+    SETOPT(REDIR_PROTOCOLS, (long)(o->https_only ? CURLPROTO_HTTPS : CURLPROTO_HTTP | CURLPROTO_HTTPS));
 #endif
-    SETOPT(URL, url.data);
+    SETOPT(SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
+    if (o->query) {
+        if (!encode_fields(t.easy, o->query, &full, memchr(full.data, '?', full.len) ? "&" : "?")) {
+            error = "invalid HTTP query: expected texts, numbers or booleans";
+            goto done;
+        }
+    }
+    if (o->form) {
+        if (body.len || !encode_fields(t.easy, o->form, &fields, "")) {
+            error = "invalid HTTP form: expected texts, numbers or booleans, and no body beside it";
+            goto done;
+        }
+        body = fields;
+    }
+    SETOPT(URL, full.data);
     SETOPT(HTTPHEADER, list);
     SETOPT(HEADERFUNCTION, receive_header);
     SETOPT(HEADERDATA, &t);
     SETOPT(WRITEFUNCTION, receive_body);
     SETOPT(WRITEDATA, &t);
-    if (timeout_ms > 0) SETOPT(TIMEOUT_MS, timeout_ms > LONG_MAX ? LONG_MAX : (long)timeout_ms);
+    if (o->timeout_ms > 0) SETOPT(TIMEOUT_MS, (long)o->timeout_ms);
+    if (o->connect_timeout_ms > 0) SETOPT(CONNECTTIMEOUT_MS, (long)o->connect_timeout_ms);
+    if (o->redirects > 0) {
+        SETOPT(FOLLOWLOCATION, 1L);
+        SETOPT(MAXREDIRS, (long)o->redirects);
+    }
+    if (o->user_agent) SETOPT(USERAGENT, o->user_agent);
+    if (o->bearer) {
+        if (!header_valid(LIT("Authorization"), (ClackString){(char *)o->bearer, strlen(o->bearer), 0}) || o->basic_user) {
+            error = "invalid HTTP options: bearer";
+            goto done;
+        }
+        SETOPT(XOAUTH2_BEARER, o->bearer);
+        SETOPT(HTTPAUTH, (long)CURLAUTH_BEARER);
+    }
+    if (o->basic_user) {
+        SETOPT(USERNAME, o->basic_user);
+        SETOPT(PASSWORD, o->basic_password ? o->basic_password : "");
+        SETOPT(HTTPAUTH, (long)CURLAUTH_BASIC);
+    }
+    if (o->no_proxy) SETOPT(PROXY, "");
+    if (o->resolve) {
+        for (size_t i = 0; i < o->resolve->u.arr.len; ++i) {
+            const char *entry = option_text(o->resolve->u.arr.items[i]);
+            if (!entry || !add_header(&resolve, entry)) { error = "invalid HTTP options: resolve"; goto done; }
+        }
+        SETOPT(RESOLVE, resolve);
+    }
     if (clack_str_eq(method, LIT("HEAD"))) {
         SETOPT(NOBODY, 1L);
     } else if (body.len || clack_str_eq(method, LIT("POST"))) {
         SETOPT(POSTFIELDSIZE_LARGE, (curl_off_t)body.len);
         SETOPT(POSTFIELDS, body.len ? body.data : "");
     }
-    SETOPT(CUSTOMREQUEST, method.data);
+    /* Only where curl would not use this method by itself: it would keep it across every redirect. */
+    if (!clack_str_eq(method, LIT("GET")) && !clack_str_eq(method, LIT("HEAD")) && !clack_str_eq(method, LIT("POST")))
+        SETOPT(CUSTOMREQUEST, method.data);
+    else if (clack_str_eq(method, LIT("GET")) && body.len) SETOPT(CUSTOMREQUEST, "GET");
     if (stream) {
         SETOPT(XFERINFOFUNCTION, check_cancel);
         SETOPT(XFERINFODATA, stream);
         SETOPT(NOPROGRESS, 0L);
     }
 #undef SETOPT
-    res = curl_easy_perform(t.easy);
+    res = transfer(t.easy, &stopped);
     long status = 0;
     curl_easy_getinfo(t.easy, CURLINFO_RESPONSE_CODE, &status);
     t.response.status = status;
+    /* An empty download has no first chunk to open the file. */
+    if (res == CURLE_OK && t.save_to && status >= 200 && status < 300 && !t.file && !t.write_failed) open_part(&t);
 done:
+    if (t.file) {
+        if (fclose(t.file)) t.write_failed = true;
+        if (res != CURLE_OK || t.write_failed || rename(t.part, t.save_to)) {
+            if (res == CURLE_OK) t.write_failed = true;
+            unlink(t.part);
+        }
+    }
+    free(t.part);
     if (t.easy) curl_easy_cleanup(t.easy);
     curl_slist_free_all(list);
-    t.response.ok = !error && res == CURLE_OK;
-    if (!error && res != CURLE_OK) error = curl_easy_strerror(res);
+    curl_slist_free_all(resolve);
+    clack_str_drop(&full);
+    clack_str_drop(&fields);
+    t.response.ok = !error && res == CURLE_OK && !t.write_failed;
+    if (!error) {
+        kind = error_kind(res);
+        if (stopped) kind = "cancelled", error = "stopped before the response arrived";
+        else if (t.too_large) kind = "too_large", error = "response is larger than max_bytes";
+        else if (t.write_failed) kind = "other", error = "cannot write the download";
+        else if (res != CURLE_OK) error = curl_easy_strerror(res);
+        else if (t.response.status >= 400) kind = "status";
+    }
     t.response.error = clack_str_from_cstr(error);
+    t.response.error_kind = clack_str_from_cstr(kind);
     t.response.headers_json = t.headers ? clack_json_stringify(t.headers) : clack_str_from_cstr("{}");
     clack_json_free(t.headers);
     return t.response;
 }
 
+static ClackHttpResponse simple(ClackString method, ClackString url, ClackString headers,
+                                ClackString body, int64_t timeout_ms, bool json, Stream *stream) {
+    Options o = {.timeout_ms = timeout_ms > INT_MAX ? INT_MAX : timeout_ms, .max_bytes = -1};
+    return perform(method, url, headers, body, &o, json, stream);
+}
+
+ClackHttpResponse clack_http_send(ClackString method, ClackString url, ClackString headers_json,
+                                  ClackString body, ClackString options_json) {
+    Options o = {.timeout_ms = 30000, .max_bytes = -1};
+    ClackHttpResponse r;
+    if (parse_options(options_json, &o)) r = perform(method, url, headers_json, body, &o, false, NULL);
+    else r = (ClackHttpResponse){0, clack_str_new(), clack_str_from_cstr("{}"),
+                                 clack_str_from_cstr("invalid HTTP options"), false, clack_str_from_cstr("invalid")};
+    clack_json_free(o.json);
+    return r;
+}
+
 ClackHttpResponse clack_http_request(ClackString method, ClackString url, ClackString headers_json,
                                      ClackString body, int64_t timeout_ms) {
-    return perform(method, url, headers_json, body, timeout_ms, false, NULL);
+    return simple(method, url, headers_json, body, timeout_ms, false, NULL);
 }
 
 ClackHttpResponse clack_http_get(ClackString url) {
@@ -276,12 +511,12 @@ ClackHttpResponse clack_http_get(ClackString url) {
 }
 
 ClackHttpResponse clack_http_post_json(ClackString url, ClackString headers_json, ClackString body) {
-    return perform(LIT("POST"), url, headers_json, body, 60000, true, NULL);
+    return simple(LIT("POST"), url, headers_json, body, 60000, true, NULL);
 }
 
 static void *stream_worker(void *arg) {
     Stream *s = arg;
-    ClackHttpResponse r = perform(s->method, s->url, s->headers, s->body, s->timeout_ms, false, s);
+    ClackHttpResponse r = simple(s->method, s->url, s->headers, s->body, s->timeout_ms, false, s);
     clack_str_drop(&s->method);
     clack_str_drop(&s->url);
     clack_str_drop(&s->headers);
@@ -290,6 +525,7 @@ static void *stream_worker(void *arg) {
     clack_str_drop(&s->event);
     clack_str_drop(&s->data);
     clack_str_drop(&r.headers_json);
+    clack_str_drop(&r.error_kind);
     if (r.status >= 400 && r.body.len) {
         clack_str_drop(&r.error);
         r.error = r.body;
@@ -370,8 +606,22 @@ bool clack_http_sse_next(int64_t handle, ClackString *out) {
     Stream *s = stream_lock(handle, false);
     if (!s) return false;
     ++s->readers;
-    while (!s->head && !s->done && !atomic_load(&s->cancel)) pthread_cond_wait(&s->ready, &s->lock);
-    bool received = s->head && !atomic_load(&s->cancel);
+    bool stoppable = clack_stoppable();
+    if (stoppable) {
+        pthread_mutex_unlock(&s->lock);
+        clack_stop_ops->watch(&s->lock, &s->ready);
+        pthread_mutex_lock(&s->lock);
+    }
+    while (!s->head && !s->done && !atomic_load(&s->cancel)) {
+        if (!stoppable) pthread_cond_wait(&s->ready, &s->lock);
+        else if (!clack_stop_ops->cond_wait(&s->ready, &s->lock)) break;
+    }
+    if (stoppable) {  /* this reader still counts, so the stream stays */
+        pthread_mutex_unlock(&s->lock);
+        clack_stop_ops->unwatch();
+        pthread_mutex_lock(&s->lock);
+    }
+    bool received = s->head && !atomic_load(&s->cancel) && !(stoppable && clack_stopped()) && clack_claim();
     if (received) {
         Event *node = s->head;
         s->head = node->next;
@@ -422,8 +672,10 @@ void clack_http_sse_close(int64_t handle) {
 #else
 static ClackHttpResponse unsupported(void) {
     return (ClackHttpResponse){0, clack_str_new(), clack_str_from_cstr("{}"),
-                               clack_str_from_cstr("HTTP unavailable on Windows"), false};
+                               clack_str_from_cstr("HTTP unavailable on Windows"), false, clack_str_from_cstr("other")};
 }
+ClackHttpResponse clack_http_send(ClackString method, ClackString url, ClackString headers_json,
+                                  ClackString body, ClackString options_json) { return unsupported(); }
 ClackHttpResponse clack_http_request(ClackString method, ClackString url, ClackString headers_json,
                                      ClackString body, int64_t timeout_ms) { return unsupported(); }
 ClackHttpResponse clack_http_get(ClackString url) { return unsupported(); }
