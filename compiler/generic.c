@@ -3102,7 +3102,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
             one = type(g, TY_TUPLE, NULL, NULL); for (int i = 0; i < 2; ++i) { T *of = t->args[i]; bool lent = seen && !is_open(resolve(of)) && resolve(of)->kind != TY_REF && type_item(g, of); ADD(one->args, one->arg_count, lent ? ref(g, of, i && r->kind == TY_REF && r->is_mut) : of); } }
         else if (element(t)) one = r->kind == TY_REF && resolve(element(t))->kind != TY_REF ? ref(g, element(t), r->is_mut) : element(t);
         Expr *body = e->then_branch ? e->then_branch : e->tail_expr; Stmt *first = body && body->stmt_count ? body->stmts[0] : NULL;
-        if (r->kind == TY_REF && element(t) && resolve(one)->kind == TY_REF && first && first->let_pat && first->let_pat->kind == PAT_REF && first->let_init && first->let_init->kind == EXPR_IDENT && eq(name_of(first->let_init), e->for_var)) one = ref(g, one, r->is_mut);  /* `for &x in &list` of a list of references */
+        if (r->kind == TY_REF && element(t) && resolve(element(t))->kind == TY_REF && first && first->let_pat && first->let_pat->kind == PAT_REF && first->let_init && first->let_init->kind == EXPR_IDENT && eq(name_of(first->let_init), e->for_var)) one = ref(g, one, r->is_mut);  /* `for &x in &list` of a list of references */
         let_name(g, e->for_var, one);
         if (e->invariant_expr) infer(g, e->invariant_expr, NULL);
         struct Leaves in = {e, NULL, g->leaves}; g->leaves = &in;
@@ -4588,6 +4588,13 @@ static void serde_fields(G *g, StructField *f, int n) {
             f[i].default_fn = meant(g, d.fn, d.im, fresh(g, d.fn, of, d.sub), of, NULL, f[i].span, &natural);
     }
 }
+/* Whether a type that has parameters is part of this one. */
+static bool holds_generic(G *g, T *t) {
+    if (!t) return false;
+    Item *it = t->kind == TY_NAMED && t->arg_count ? type_item(g, t) : NULL; if (it && it->generic_count) return true;
+    for (int i = 0; i < t->arg_count; ++i) if (holds_generic(g, t->args[i])) return true;
+    return holds_generic(g, t->inner);
+}
 void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHost *h, DiagList *d) {
     G all = {.a = arena, .d = d, .p = p, .h = h, .library_file = -2}, *g = &all;
     shown_names = NULL;
@@ -4716,6 +4723,11 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
         T *was = g->self; g->self = f->target_ref; g->of_trait = f->trait_ref;
         for (int k = 0; k < f->param_count; ++k) if (f->params[k].type) f->params[k].type = conc(g, inst(g, f->params[k].type, NULL));
         f->ret_type = conc(g, inst(g, f->ret_type, NULL)); g->self = was;
+    }
+    for (int i = 0; i < p->extern_fn_count; ++i) {  /* `fn get() -> &'static Arc<T>;` of C */
+        Item *f = p->all_extern_fns[i]; if (f->body || !as_written(g, f)) continue;
+        for (int k = 0; k < f->param_count; ++k) if (holds_generic(g, f->params[k].type)) f->params[k].type = conc(g, inst(g, f->params[k].type, NULL));
+        if (holds_generic(g, f->ret_type)) f->ret_type = conc(g, inst(g, f->ret_type, NULL));
     }
     for (int i = 0; i < p->struct_count + p->enum_count + g->enum_count; ++i) {
         Item *it = i < p->struct_count ? p->all_structs[i] : i < p->struct_count + p->enum_count ? p->all_enums[i - p->struct_count] : g->enums[i - p->struct_count - p->enum_count];
