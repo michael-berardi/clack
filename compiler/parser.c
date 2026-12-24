@@ -353,7 +353,7 @@ static void trait_list(Parser *p, TypeExpr *into) {
     }
 }
 static void type_args(Parser *p, TypeExpr *type) {
-    expect(p, TOK_LT);
+    if (kind(p) == TOK_SHL) split_token(p, TOK_LT); else expect(p, TOK_LT);  /* `Vec<<T as Trait>::Item>` */
     while (!angle_end(p)) {
         if (kind(p) == TOK_LABEL && !text_is(look(p, 0), "'static")) type->outlives = true;
         if (lifetime(p)) { if (!eat(p, TOK_COMMA)) break; continue; }
@@ -379,6 +379,7 @@ static bool cast_arguments(Parser *p) {
     for (int i = 1; ; ++i) {
         switch (look(p, i)->kind) {
         case TOK_LT: ++depth; break;
+        case TOK_SHL: depth += 2; break;
         case TOK_SHR: depth -= 2; break;
         case TOK_GT: case TOK_GE: --depth; break;
         case TOK_EOF: case TOK_LBRACE: case TOK_RBRACE: case TOK_SEMI:
@@ -478,7 +479,7 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
     } else {
         ty->name = eat(p, TOK_BANG) ? arena_strdup(p->arena, "!") : path_name(p);
         ty->kind = !strcmp(ty->name, "_") ? TY_INFER : TY_NAMED;
-        if (kind(p) == TOK_LT && (!cast || cast_arguments(p))) type_args(p, ty);
+        if ((kind(p) == TOK_LT && (!cast || cast_arguments(p))) || (kind(p) == TOK_SHL && !cast)) type_args(p, ty);
         if (!strcmp(ty->name, "Box") || ((!strcmp(ty->name, "Option") || !strcmp(ty->name, "Vec")) && ty->arg_count == 1 && ty->args[0]->kind == TY_REF && (ty->name[0] == 'O' || !ty->args[0]->inner || ty->args[0]->inner->kind != TY_NAMED || strcmp(ty->args[0]->inner->name, "str")))) p->module->abstract = true;  /* `v.last()` lends there */
         if (ty->kind == TY_NAMED) APPEND(p, p->module->types, p->module->type_count, ty);
     }
@@ -501,7 +502,7 @@ static TypeExpr *trait_type(Parser *p) {
     t->name = path_name(p);
     if (!strcmp(t->name, "DeserializeOwned") || !strcmp(t->name, "serde::de::DeserializeOwned") || !strcmp(t->name, "de::DeserializeOwned")) t->name = "Deserialize";  /* nothing that is read is borrowed */
     APPEND(p, p->module->trait_refs, p->module->trait_ref_count, t);
-    if (kind(p) == TOK_LT) type_args(p, t);
+    if (kind(p) == TOK_LT || kind(p) == TOK_SHL) type_args(p, t);
     else if (eat(p, TOK_LPAREN)) {
         TypeExpr *all = NEW(p, TypeExpr);
         all->kind = TY_TUPLE; all->span = t->span;
@@ -536,6 +537,7 @@ static void generics(Parser *p, Item *it) {
         if (k == TOK_LT || k == TOK_LPAREN || k == TOK_LBRACKET) ++deep;
         if (k == TOK_GT || k == TOK_RPAREN || k == TOK_RBRACKET) --deep;
         if (k == TOK_SHR) deep -= 2;
+        if (k == TOK_SHL) deep += 2;
         if (deep || (i && look(p, i-1)->kind != TOK_COMMA)) continue;
         if (k == TOK_IDENT) add_param(p, &p->params, text(p, look(p, i)));
         if (k == TOK_CONST && look(p, i+1)->kind == TOK_IDENT) add_param(p, &p->params, text(p, look(p, i+1)));
@@ -1868,7 +1870,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
     e->str_val = seg;
     while (eat(p, TOK_COLONCOLON)) {
         if (kind(p) == TOK_IDENT && (!strcmp(text(p, look(p, 0)), "try_from") || !strcmp(text(p, look(p, 0)), "successors") || (!strcmp(text(p, look(p, 0)), "from_fn") && !strcmp(seg, "array")) || !strncmp(text(p, look(p, 0)), "from_raw_parts", 14))) p->module->abstract = true;
-        if (kind(p) == TOK_LT) {
+        if (kind(p) == TOK_LT || kind(p) == TOK_SHL) {
             TypeExpr args = {0};
             type_args(p, &args);
             if (kind(p) != TOK_COLONCOLON) { if (args.arg_count == 1) e->made_type = args.args[0]; e->targs = args.args; e->targ_count = args.arg_count; continue; }
@@ -2387,7 +2389,7 @@ static Expr *part_of_it(Parser *p, Expr *left, Expr *range) {
 }
 /* `v.drain(a..b)` is `v.drain__(a, b, 0)`: 1 for `a..=b`, 2 for `a..`. */
 static void by_range(Parser *p, Expr *e) {
-    static const char *const those[][2] = {{"get","get__"},{"drain","drain__"},{"splice","splice__"},{"replace_range","replace_range__"},{"extend_from_within","extend_from_within__"},{"copy_within","copy_within__"},{NULL,NULL}};
+    static const char *const those[][2] = {{"get","get__"},{"drain","drain__"},{"splice","splice__"},{"replace_range","replace_range__"},{"extend_from_within","extend_from_within__"},{"copy_within","copy_within__"},{"extract_if","extract_if__"},{NULL,NULL}};
     Expr *r = e->arg_count ? e->args[0] : NULL, **rest = e->args; int more = e->arg_count - 1;
     if (!r || r->kind != EXPR_RANGE) return;
     for (int i = 0; those[i][0]; ++i) if (!strcmp(e->method_name, those[i][0])) {

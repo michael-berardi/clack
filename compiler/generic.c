@@ -484,6 +484,8 @@ static bool written_for(Impl *im, T *of, T *trait) {
     for (int i = 0; trait && im->ref && i < trait->arg_count && i < im->ref->arg_count; ++i) if (trait->args[i]->kind != TY_BIND && !to_the_letter(im->ref->args[i], trait->args[i])) return false;
     return true;
 }
+/* The library that every program has, and what it has of Rust's `std`. */
+static bool from_std(G *g, const Item *it) { return it && (in_library(g, it) || (g->p->library_file > 0 && it->span.file_id == g->p->library_file)); }
 static T *trait_bind(T *trait, const char *name);
 static Sub *match(G *g, Impl *im, T *of, T *trait) {
     if (im->assumed) {
@@ -498,9 +500,9 @@ static Sub *match(G *g, Impl *im, T *of, T *trait) {
     T *t = inst(g, im->of, s);
     if (resolve(t)->kind != TY_INFER && of->kind == TY_INFER && of->name && !(number(resolve(t)))) return NULL;
     if (resolve(t)->kind == TY_ARRAY && of->kind != TY_ARRAY && !is_open(of)) return NULL;  /* a list is no array, */
-    if (of->kind == TY_ARRAY && is(resolve(t), "Vec") && im->ref && (!in_library(g, im->it) || eq(last(im->ref->name), "Default"))) return NULL;  /* and an array not made like a list, nor has it what a program gives lists */
-    if (im->trait && !in_library(g, im->it) && !written_for(im, of, trait))
-        for (List *l = get(g, &g->by_trait, im->trait->name); l; l = l->next) if (l->im != im && !l->im->assumed && !in_library(g, l->im->it) && resolve(l->im->of)->kind != TY_PARAM && written_for(l->im, of, trait)) return NULL;
+    if (of->kind == TY_ARRAY && is(resolve(t), "Vec") && im->ref && (!from_std(g, im->it) || eq(last(im->ref->name), "Default"))) return NULL;  /* and an array not made like a list, nor has it what a program gives lists */
+    if (im->trait && !from_std(g, im->it) && !written_for(im, of, trait))
+        for (List *l = get(g, &g->by_trait, im->trait->name); l; l = l->next) if (l->im != im && !l->im->assumed && !from_std(g, l->im->it) && resolve(l->im->of)->kind != TY_PARAM && written_for(l->im, of, trait)) return NULL;
     if (!unify(g, t, of)) return NULL;
     s->self = of;
     T *r = im->ref ? inst(g, im->ref, s) : NULL; s->trait = r;
@@ -1776,7 +1778,15 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         static const char *const going[] = {"any","all","count","filter","map","position","find","filter_map","find_map","fold","sum","product","enumerate","zip","chain","skip","take_while","skip_while","map_while","for_each","flat_map","collect","max_by_key","min_by_key","max_by","min_by","rev","cloned","copied","try_for_each","partition","peekable","next",NULL};
         for (int i = 0; going[i]; ++i) if (eq(n, going[i]) && (callee(e)->kind != EXPR_IDENT || !goes_on(n)) && !find_method(g, base, n, NULL, &f)) { Expr *of = method_expr(g, callee(e), "into_iter", NULL, e->span); if (e->lhs) e->lhs = of; e->callee = of; T *t = infer(g, of, NULL); return method_on(g, e, t, want, done); }
     }
-    if (eq(n, "split") && e->arg_count == 1 && element(base)) n = e->method_name = e->str_val = "split_by__";  /* `list.split(|x| ..)` */
+    if (element(base) && ((e->arg_count == 1 && (eq(n, "split") || eq(n, "rsplit") || eq(n, "split_inclusive"))) || (e->arg_count == 2 && (eq(n, "splitn") || eq(n, "rsplitn"))))) n = e->method_name = e->str_val = fmt(g, "%s_by__", n);  /* `list.split(|x| ..)` */
+    if (eq(n, "join") && e->arg_count == 1 && element(base) && element(plain(element(base)))) {  /* lists, with one thing or several between them */
+        T *with_ = plain(infer(g, e->args[0], NULL)); n = e->method_name = e->str_val = element(with_) && !element(plain(element(plain(element(base))))) ? "join_list__" : "join_one__";
+    }
+    if (text(base) && ((eq(n, "replace") && e->arg_count == 2) || (eq(n, "replacen") && e->arg_count == 3))) {
+        Expr *f_ = e->args[0]; T *of = f_->kind == EXPR_CLOSURE ? NULL : plain(infer(g, f_, NULL));
+        if (!of || of->kind == TY_FNITEM || of->kind == TY_FN || kept_of(g, of)) n = e->method_name = e->str_val = fmt(g, "%s_by__", n);
+        else if (element(of) && eq(n, "replace")) n = e->method_name = e->str_val = "replace_any__";
+    }
     if (eq(n, "iter") && !e->arg_count && is(base, "Option") && base->arg_count && callee(e)) {
         Expr *of = callee(e); T *in = resolve(base->args[0]);
         if (in->kind == TY_REF && !in->is_mut) { if (!opened && resolve(on)->kind == TY_REF) { of = unary(g, TOK_STAR, false, of); of->known = base; } }  /* the reference in it is what is given: a `&&T` is one here */
