@@ -387,6 +387,7 @@ struct Expr {
     /* The label of a loop, or the one a `break` or `continue` names. A labelled block is a loop that runs once. */
     char *label;
     bool labelled_block;
+    bool window;           /* the names a match, a loop or a `let` over a `&` gives are references into what it refers to */
     bool peeks;            /* `matches!(x, ..)`: nothing is taken out of x */
     Expr **exits;          /* the `break value` of a loop */
     int exit_count;
@@ -604,6 +605,7 @@ typedef struct MirLocal {
     bool view;              /* a copy of a part of what a shared reference refers to: every use of it makes another */
     signed char refs;       /* its value, or what it refers to, can hold references: 1 yes, -1 no, 0 not known */
     bool frozen;            /* a copy bound through a `&mut` to a shared reference: it cannot be changed */
+    bool window;            /* a name a pattern or a loop gives for a place behind a `&`: a borrow of it is one of that place */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
     TypeExpr *full;         /* the whole type, with what a container holds, where it is known; type_name leaves that out */
     Span span;

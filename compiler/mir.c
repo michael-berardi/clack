@@ -756,6 +756,35 @@ static bool takes(Lower *l,Pattern *p,TypeExpr *whole) {
     return false;
 }
 /* `keep`: what is matched stays where it is, as while a guard looks at the names, or in `matches!`. */
+/* A `Json` can be changed through a `&`, unlike everything else. A name for part of one, or of what holds one, stays a copy. */
+static bool holds_json(Lower *l,TypeExpr *t,int depth) {
+    if (!t || depth>6) return true;
+    if (t->kind==TY_NAMED && eq(t->name,"Json")) return true;
+    if (t->kind==TY_INFER) return true;
+    for (int i=0;i<t->arg_count;i++) if (holds_json(l,t->args[i],depth+1)) return true;
+    if (t->inner && holds_json(l,t->inner,depth+1)) return true;
+    if (t->kind==TY_NAMED && !t->arg_count) NAMED(i,l->s->types,t->name) {
+        Item *s=struct_at(l->s,i),*en=enum_at(l->s,i);
+        for (int j=0;s && j<s->field_count;j++) if (holds_json(l,s->fields[j].type,depth+1)) return true;
+        for (int j=0;en && j<en->variant_count;j++) {
+            for (int k=0;k<en->variants[j].tuple_count;k++) if (holds_json(l,en->variants[j].tuple_types[k],depth+1)) return true;
+            for (int k=0;k<en->variants[j].struct_field_count;k++) if (holds_json(l,en->variants[j].struct_fields[k].type,depth+1)) return true;
+        }
+    }
+    return false;
+}
+/* Whether what is matched is a place behind a `&` that a variable leads to: the names are references into it, as in Rust. */
+static bool window_on(Lower *l,Expr *of,int value) {
+    if (!of || value<0 || l->f->ast_item->generic_count) return false;
+    if (l->f->locals[value].window) return true;
+    TypeExpr *t=full_type(l,value);
+    if (!t || t->kind!=TY_REF || t->is_mut || holds_json(l,t,0)) return false;
+    bool through;
+    if (of->kind==EXPR_UNARY && of->op==TOK_AMP) return place_root(l,operand(of),&through)>=0;
+    /* A parameter that is a `&` is a pointer. What a variable holds may be a copy that only reads like one. */
+    int id=local_named(l,of);
+    return id>=0 && l->f->locals[id].is_param;
+}
 static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,bool keep) {
     if (!p || !open_block(l) || p->kind==PAT_OR || p->kind==PAT_REST) return;
     if (p->kind==PAT_REF) bind_pattern(l,p->subpats[0],t,value,e,mut,keep);
@@ -766,7 +795,11 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
         transfer(l,dst,value,e);
     } else if (p->kind==PAT_IDENT) {
         int dst=local(l,p->name,t,p->span,mut||p->is_mut,false);
-        transfer(l,dst,value,e);
+        if (value>=0 && l->f->locals[value].window) {  /* a `&` in Rust: using it does not use it up */
+            l->f->locals[dst].window=true;
+            transfer(l,dst,value,e);
+            if (dst>=0 && only_one(l->s,full_type(l,dst))!=1) l->f->locals[dst].is_copy=true;
+        } else transfer(l,dst,value,e);
     } else {
         for (int i=0;i<p->sub_count;i++) {
             int field=local(l,NULL,"_",p->subpats[i]->span,false,false);
@@ -775,6 +808,7 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
             project->part=p->kind==PAT_TUPLE?numbered(l,i):p->field_names?p->field_names[i]:NULL;
             if (p->kind==PAT_SLICE) project->part=NULL;
             TypeExpr *whole=full_type(l,value);
+            if (value>=0 && e->window && !(p->kind==PAT_SLICE && (p->subpats[i]->kind==PAT_REST || (p->subpats[i]->kind==PAT_AT && p->subpats[i]->subpats[0]->kind==PAT_REST)))) l->f->locals[field].window=true;
             if (binds_copies(l,e)) { project->bin_op=TOK_AMP; whole=behind_refs(whole); seen_through(l,field,whole?matched_type(l,whole,p,i):NULL,e); }
             else if (whole) typed(l,field,matched_type(l,whole,p,i));
             if (value>=0 && l->f->locals[value].is_linear && p->sub_count==1) {
@@ -799,6 +833,7 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
         if (st->kind==STMT_LET) {
             int v=lower_value(l,st->let_init,st->let_type);
             char *t=st->let_type && st->let_type->kind!=TY_INFER ? typename_of(l,st->let_type) : ty(st->let_init);
+            if (st->let_init && st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && v>=0 && (l->f->locals[v].window || (binds_copies(l,st->let_init) && window_on(l,st->let_init,v)))) st->let_init->window=true;
             bind_pattern(l,st->let_pat,t,v,st->let_init,st->let_mut,false);
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && st->let_type) {
                 int to=lookup(l,st->let_pat->name);
@@ -861,9 +896,12 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
         if ((p && p->kind==PAT_WILDCARD) || binding || (!arm->guard && i+1==e->arm_count)) jump(l,yes);
         else branch(l,c,NULL,yes,no);
         l->b=yes; Scope *outer=l->scope;
+        if (!i) e->window=open_block(l) && v>=0 && (l->f->locals[v].window || (binds_copies(l,scrut) && window_on(l,scrut,v)));
+        scrut->window=e->window;
         if (p && binding && p->kind==PAT_IDENT && binds_copies(l,scrut) && open_block(l)) {  /* a name for all of it is one for a copy, too */
             int whole=local(l,NULL,"_",p->span,false,false);
             MirInst *project=emit(l,MIR_NOP,whole,v,-1,scrut); project->str_val="project"; project->bin_op=TOK_AMP;
+            if (e->window) l->f->locals[whole].window=true;
             seen_through(l,whole,behind_refs(full_type(l,v)),scrut);
             bind_pattern(l,p,"_",whole,scrut,false,false);
         } else if (p && p->kind!=PAT_OR && (binding || p->sub_count))
@@ -972,7 +1010,13 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
             both->args[0]=new_type(l,TY_NAMED,"String",NULL); both->args[1]=map->args[1];
             typed(l,fv,both);
         }
-        else if (binds_copies(l,e->for_iter)) { next->bin_op=TOK_AMP; all=behind_refs(all); seen_through(l,fv,all?element_type(l,all):NULL,e->for_iter); }
+        else if (binds_copies(l,e->for_iter)) {
+            TypeExpr *list=behind_refs(all);
+            e->window=list && (list->kind==TY_ARRAY || list->kind==TY_SLICE || (list->kind==TY_NAMED && eq(list->name,"Vec"))) && window_on(l,e->for_iter,it) && !holds_json(l,list,0);
+            next->bin_op=TOK_AMP; all=list;
+            seen_through(l,fv,all?element_type(l,all):NULL,e->for_iter);
+            if (e->window && fv>=0) { l->f->locals[fv].window=true; if (only_one(l->s,full_type(l,fv))!=1) l->f->locals[fv].is_copy=true; }
+        }
         else if (all) typed(l,fv,part_of(l,all,element_type(l,all)));
     }
     Expr *b=e->then_branch?e->then_branch:e->tail_expr;
@@ -2267,7 +2311,9 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         }
         if ((in->op==MIR_ASSIGN || in->op==MIR_MOVE) && x>=0) value=p[x];
         if (in->op==MIR_BORROW_MUT || in->op==MIR_BORROW_SHARED) {
-            value.loans=borrowed(bc,p,x,part,operand(in->expr_ref),in->bin_op==TOK_STAR,in->op==MIR_BORROW_MUT);
+            /* `&name` of a name that points into something borrows that, not the name */
+            if (in->op==MIR_BORROW_SHARED && x>=0 && f->locals[x].window && p[x].loans) value.loans=p[x].loans;
+            else value.loans=borrowed(bc,p,x,part,operand(in->expr_ref),in->bin_op==TOK_STAR,in->op==MIR_BORROW_MUT);
         }
         if (z<0 && x>=0 && eq(in->str_val,"owner")) {
             Expr *call=in->expr_ref;
@@ -2315,6 +2361,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         } else if (z>=0 && x>=0 && in->op==MIR_NOP && (eq(in->str_val,"project") || eq(in->str_val,"next"))) {
             /* A pattern or a loop may bind references into x itself, or copies of what is in there. */
             value.loans=is_ref(bc->l,x)?inexact(bc,in->bin_op==TOK_AMP?read_out(bc,p[x].loans):p[x].loans):in_field(bc,p[x].loans,part,false);
+            if (f->locals[z].window) value.loans=for_reading(bc,inexact(bc,p[x].loans));  /* it points into what x refers to */
             /* A `&mut` seen through a `&` is good only as long as that `&` is: nobody uses it meanwhile. */
             if (f->locals[z].lent) value.loans=for_reading(bc,inexact(bc,p[x].loans));
         } else if (z>=0 && x>=0 && (in->op==MIR_UNOP || in->op==MIR_INDEX) && text_refs(bc->l->s,f->locals[z].type_name,true)) {
@@ -2337,7 +2384,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         }
         use(bc,p,y,0,store,false,in->span);
         if (z>=0) {
-            if (value.loans && plain_value(bc->l,z)) value.loans=0;
+            if (value.loans && !f->locals[z].window && plain_value(bc->l,z)) value.loans=0;
             /* What has no `&mut` in it by its type only reads, whatever else was in the thing it comes from. */
             TypeExpr *t=value.loans?full_type(bc->l,z):NULL; Seen seen={.n=0,.mut=true};
             if (t && !type_refs(bc->l->s,t,&seen)) value.loans=mapped(bc,value.loans,SHARED_ONLY);

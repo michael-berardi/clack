@@ -24,6 +24,7 @@ typedef struct Binding {
     struct Binding *next;
     bool mut;
     bool shared;  /* part of what a shared reference refers to */
+    bool refers;  /* a name a pattern or a loop gives through a `&`: a `&` in Rust */
     Stmt *open;   /* the `let` that made it from a bare number, such as `let mut i = 0;` */
 } Binding;
 typedef struct Call {
@@ -41,7 +42,7 @@ typedef struct {
     Item *fn;
     Binding *env;
     int contract; /* 1: precondition, 2: postcondition */
-    int current,depth,unsafe_depth,closure_depth; struct Looping *loop;
+    int current,depth,unsafe_depth,closure_depth; struct Looping *loop; bool through_ref;
     bool too_deep,again;  /* again: the type of an open number was found out, so this function is checked once more */
     unsigned *effects;
     Call *calls;
@@ -343,6 +344,18 @@ static bool int_literals(Expr *e,char *as) {
     if (as) e->resolved_type=as;
     return true;
 }
+/* Whether every value e gives is a name that is a reference in Rust, or does not come back. */
+static bool refers(const Expr *e) {
+    if (!e) return false;
+    if (e->kind==EXPR_IDENT) return e->window;
+    if (e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) return refers(e->tail_expr);
+    if (e->kind==EXPR_IF) return e->else_branch && (refers(e->then_branch) || eq(e->then_branch->resolved_type,"!")) && (refers(e->else_branch) || eq(e->else_branch->resolved_type,"!"));
+    if (e->kind==EXPR_MATCH) {
+        for (int i=0;i<e->arm_count;i++) if (!refers(e->arms[i].body) && !eq(e->arms[i].body->resolved_type,"!")) return false;
+        return true;
+    }
+    return false;
+}
 /* A shared `&` is expected and the type of what is given is not known here: code generation may lend it without a `&`. */
 static void looked_at(Expr *e) {
     if (!e) return;
@@ -382,6 +395,7 @@ static bool settle(Sema *s,Expr *e,char *want) {
 }
 static void check_type(Sema *s,Expr *e,char *want,char *got) {
     if (!e || s->too_deep || unknown(want)) return;
+    if (*want=='&' && strncmp(want,"&mut ",5) && *got!='&' && eq(deref(want),got) && refers(e)) return;
     if (e->kind==EXPR_LOOP && e->exit_count && (integer(want) || eq(want,"f32"))) {
         for (int i=0;i<e->exit_count;i++) check_type(s,e->exits[i],want,e->exits[i]->resolved_type);
         e->resolved_type=want; return;
@@ -561,6 +575,8 @@ static char *element_of(Sema *s,char *t) {
 static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
     if (!p || !enter(s,p->span)) return;
     bool lent=t && !strncmp(t,"&mut ",5) && !shared_way(t);  /* seen through a `&mut`, each part is one as well */
+    bool before=s->through_ref;
+    if (t && *t=='&' && strncmp(t,"&mut ",5)) s->through_ref=true;
     if (p->kind==PAT_OR) for (int i=0;i<p->sub_count;i++) pattern(s,p->subpats[i],t,matching,mut);
     else if (p->kind==PAT_REF) pattern(s,p->subpats[0],deref(t),matching,mut);
     else if (p->kind==PAT_REST) error(s,"CL3003",p->span,"`..` cannot stand here",NULL);
@@ -612,6 +628,7 @@ static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
                     p->span,"matched_value","rename the binding, then compare it to the constant in a guard");
             }
             if (!v) bind(s,p->name,t,p->span,mut||p->is_mut);
+            if (!v && s->env && eq(s->env->name,p->name)) s->env->refers=s->through_ref;
         }
         Item *st=p->kind==PAT_STRUCT?FIND(struct,eq(variant(p),"Self") && s->self?s->self:variant(p)):NULL;
         for (int i=0;i<p->sub_count;i++) {
@@ -625,6 +642,7 @@ static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
             pattern(s,p->subpats[i],sub,matching,mut);
         }
     }
+    s->through_ref=before;
     s->depth--;
 }
 /* ---- exhaustiveness ----
@@ -1413,7 +1431,10 @@ static char *infer(Sema *s,Expr *e) {
     case EXPR_CHAR: return "char";
     case EXPR_BOOL: return "bool";
     case EXPR_STR: return "&str";
-    case EXPR_IDENT: case EXPR_PATH: return lookup(s,e);
+    case EXPR_IDENT: case EXPR_PATH:
+        e->window=false;
+        if (e->path_len<2 && !e->names_item) for (Binding *b=s->env;b;b=b->next) if (eq(b->name,ename(e))) { e->window=b->refers; break; }
+        return lookup(s,e);
     case EXPR_BLOCK: return block(s,e);
     case EXPR_UNARY:
         a=visit(s,operand(e));
@@ -1551,6 +1572,17 @@ static char *infer(Sema *s,Expr *e) {
         if (e->for_iter) {
             Expr *over=e->for_iter;
             a=visit(s,over); b="_";
+            if (over->kind==EXPR_METHOD_CALL && !over->arg_count && eq(over->method_name,"iter")) {  /* `for x in v.iter()` is `for x in &v` */
+                Expr *of=over->callee?over->callee:over->lhs; char *t=of?of->resolved_type:NULL,*held=t?deref(t):NULL;
+                if (held && (*held=='[' || eq(held,"Vec") || eq(held,"Map")) && strncmp(t,"&mut ",5)) {
+                    if (*t=='&') e->for_iter=of;
+                    else {
+                        Expr *ref=arena_alloc(s->a,sizeof(*ref)); memset(ref,0,sizeof(*ref));
+                        ref->kind=EXPR_UNARY; ref->op=TOK_AMP; ref->rhs=of; ref->span=over->span; e->for_iter=ref;
+                    }
+                    over=e->for_iter; a=visit(s,over);
+                }
+            }
             if (over->kind==EXPR_UNARY && over->is_mut_ref && !strncmp(a,"&mut &mut ",10)) {   /* `&mut *x` of an x that is a `&mut` */
                 Expr *star=arena_alloc(s->a,sizeof(*star)); memset(star,0,sizeof(*star));
                 star->kind=EXPR_UNARY; star->op=TOK_STAR; star->rhs=operand(over); star->span=over->span;
@@ -1565,6 +1597,7 @@ static char *infer(Sema *s,Expr *e) {
                 b=wrap(s,"&mut ",*held=='['?arena_strndup(s->a,held+1,strcspn(held+1,";]")):"_","");
             }
             bind(s,e->for_var,b,e->span,false);
+            if (s->env && eq(s->env->name,e->for_var) && *a=='&' && strncmp(a,"&mut ",5)) s->env->refers=true;
         }
         check_type(s,e->cond,"bool",visit(s,e->cond));
         check_type(s,e->invariant_expr,"bool",visit(s,e->invariant_expr));
