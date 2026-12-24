@@ -5,13 +5,17 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 CLACK=$PWD/build/clack; DIR=$PWD/tests/trust/like_rust; WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
 export CLACK_CACHE_DIR=$WORK/cache
-for f in "$DIR"/*.cl; do
+one() { # a program, in a folder of its own: built both ways, it prints what the text file holds
+  local f=$1 mode w; w=$(mktemp -d "$WORK/one.XXXXXX")
   for mode in "" --release; do
-    "$CLACK" build $mode -o "$WORK/p" "$f"
-    "$WORK/p" > "$WORK/out" 2> "$WORK/err" || { cat "$WORK/err"; echo "FAIL $f $mode"; exit 1; }
-    diff "$WORK/out" "${f%.cl}.txt" || { echo "FAIL $f $mode"; exit 1; }
+    "$CLACK" build $mode -o "$w/p" "$f" > "$w/log" 2>&1 || { cat "$w/log"; echo "FAIL $f $mode does not build"; return 1; }
+    "$w/p" > "$w/out" 2> "$w/err" || { cat "$w/err"; echo "FAIL $f $mode"; return 1; }
+    diff "$w/out" "${f%.cl}.txt" || { echo "FAIL $f $mode"; return 1; }
   done
-done
+  rm -rf "$w"
+}
+export -f one; export CLACK WORK
+printf '%s\0' "$DIR"/*.cl | xargs -0 -n 1 -P "${JOBS:-4}" bash -c 'one "$1"' _
 for f in "$DIR"/refused/*.cl; do
   want=$(head -1 "$f" | cut -c4-)
   if "$CLACK" build -o "$WORK/p" "$f" > "$WORK/out" 2>&1; then echo "FAIL accepted: $f"; exit 1; fi
