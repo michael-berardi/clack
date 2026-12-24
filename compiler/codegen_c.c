@@ -4010,7 +4010,7 @@ static Text here_type(CG *g,Expr *e,Text want) {
     p.forwards=p.types=p.protos=p.helpers=p.body=(StrBuf){0}; p.out=&p.body; p.diags=NULL; p.queued=NULL; p.probing=true; p.probed=NULL; p.lends=p.lends_from=NULL;
     p.return_mark=p.drops; p.ret="()"; p.out_label=p.leaving=p.result_name="cl_none"; p.dead=false;
     e->here=false; Value tail=block(&p,e,NULL); e->here=true;
-    if (!p.dead) p.probed=both(&p,tail.type,p.probed);
+    if (!p.dead && !(empty(tail.type) && known(p.probed))) p.probed=both(&p,tail.type,p.probed);  /* `return text;` and at the end a `panic!`: the exits tell */
     g->mem=p.mem; g->mir_of=p.mir_of; g->mir_cap=p.mir_cap; g->open=p.open; g->learnt|=p.learnt; g->serial=p.serial;
     sb_free(&p.forwards); sb_free(&p.types); sb_free(&p.protos); sb_free(&p.helpers); sb_free(&p.body);
     t=p.probed?settled(g,p.probed):"()";
