@@ -1130,6 +1130,8 @@ static bool asks_each(G *g, const Item *fn, const Sub *s, T *to) {
     for (int i = 0; i < fn->bound_count; ++i) {
         if (of_each(fn->bounds[i].trait->name) && resolve(inst(g, fn->bounds[i].of, s)) == resolve(to)) return true;
     }
+    const Item *around = in_library(g, fn) ? NULL : fn->of_impl;  /* `impl<I: Iterator> Source<I> { fn new(items: I) }` */
+    for (int i = 0; around && i < around->bound_count; ++i) if (of_each(around->bounds[i].trait->name) && resolve(inst(g, around->bounds[i].of, s)) == resolve(to)) return true;
     return false;
 }
 /* `a..b` as an iterator: which function makes it. */
@@ -2701,6 +2703,7 @@ static T *value(G *g, Expr *e, T *want) {
             return inst(g, st->fn->value_type, s);
         }
         if (find_method(g, on, n, trait, &found)) {
+            if (!in_library(g, found.fn)) g->h->to_use(g->h->sema, g->fn, found.fn, e);
             Sub *s = fresh(g, found.fn, on, found.sub); T *t = fn_value(g, found.fn, s, on);
             if (found.im && found.im->library && eq(n, "new") && (is(resolve(on), "Vec") || is(resolve(on), "Map") || text(resolve(on)))) {  /* `or_insert_with(Vec::new)` */
                 struct Site *s = e->site; *e = *name_expr(g, is(resolve(on), "Vec") ? "vec_new__" : is(resolve(on), "Map") ? "map_new__" : "string_new__", e->span); e->site = s;
@@ -2731,6 +2734,7 @@ static T *value(G *g, Expr *e, T *want) {
     }
     Item *fn = g->h->fn(g->h->sema, g->fn, e);
     if (fn && !fn->is_method) {
+        if (!in_library(g, fn)) g->h->to_use(g->h->sema, g->fn, fn, e);  /* who it is given to asks no more */
         Sub *s = fresh(g, fn, NULL, NULL); T *t = fn_value(g, fn, s, NULL);
         for (int i = 0; i < e->targ_count && i < s->count; ++i) unify(g, s->types[i], inst(g, e->targs[i], NULL));
         struct Site *st = site(g, e); st->what = DO_VALUE; st->fn = fn; st->sub = s; st->type = t;
@@ -4092,7 +4096,7 @@ static void finish_site(G *g, Expr *e, struct Site *s) {
         Item *fn = like->check_only || (!like->generic_count && !f->inner && !in_library(g, like)) ? like : meant(g, like, im, own, f->inner, tr, at, &natural);
         if (!fn) return;
         Expr *was = callee(e), *to = node(g, EXPR_IDENT, at); to_name(g, to, fn->is_method ? conc(g, f->inner)->name : NULL, fn->name);
-        e->lhs = NULL; e->callee = to;
+        e->lhs = NULL; e->callee = to; to->handed_over = true;
         if (was->kind == EXPR_CALL || was->kind == EXPR_METHOD_CALL || was->kind == EXPR_BLOCK) {
             Expr *c = moved(g, e); e->kind = EXPR_BLOCK; Stmt *st = NEW(Stmt); st->kind = STMT_EXPR; st->expr = was; st->has_semi = true; st->span = at; ADD(e->stmts, e->stmt_count, st); e->tail_expr = c;
         }
