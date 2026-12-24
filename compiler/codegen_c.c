@@ -1000,6 +1000,20 @@ static Value number_kept(CG *g,Value x) {
     if (!stays(x)) return x;
     Text at=fresh(g); line(g,"static %s %s = %s;",ctype(g,x.type),at,x.code); return val(x.type,at);
 }
+static Value adapt(CG *g,Value x,Text t,Expr *e);
+static Text join_arg(CG *g,Text a,Text b);
+/* A tuple with references to texts where one with texts is wanted, which is how a `(usize, &String)` is kept: its parts one by one. */
+static Value parts_adapted(CG *g,Value x,Text t,Expr *e) {
+    x=copy(g,x); Text all="";
+    for (int i=0;arg(g,t,i);i++) { Value one=adapt(g,val(arg(g,x.type,i),fmt(g,"%s.f%d",x.code,i)),arg(g,t,i),e); all=join_arg(g,all,duplicate(g,one.type,one.code)); }
+    return tmp(g,t,fmt(g,"{ %s }",all));
+}
+static bool parts_lent(CG *g,Text t,Text x) {
+    if (!starts(t,"Tuple<") || !starts(x,"Tuple<")) return false;
+    int i=0; bool any=false;
+    for (;arg(g,t,i) && arg(g,x,i);i++) { Text w=arg(g,t,i),h=arg(g,x,i); if (*w!='&' && *h=='&' && refers_to(g,w,canon(g,h+1))) any=true; else if (!refers_to(g,w,h)) return false; }
+    return any && !arg(g,t,i) && !arg(g,x,i);
+}
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (empty(x.type) && t && *t=='&' && t[1]!='&' && empty(t+1)) return val(t,"((uint8_t *)(uintptr_t)\"\")");  /* there is nothing to read there */
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
@@ -1050,6 +1064,7 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
         }
         return val(t,fmt(g,"((%s)(%s))",ctype(g,t),x.code));
     }
+    if (parts_lent(g,canon(g,t),canon(g,x.type))) return parts_adapted(g,x,canon(g,t),e);
     /* A list, map or option looks the same in C whatever it holds, so what it holds is checked here. */
     if (!refers_to(g,canon(g,t),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
     return x;

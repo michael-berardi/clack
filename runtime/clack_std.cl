@@ -29,6 +29,7 @@ extern "C" {
     #[axiom] fn clack_std_pure_duration_as(secs: u64, nanos: u32, spec: &str) -> String;
     #[axiom] fn clack_std_pure_status(raw: i32) -> String;
     #[axiom] fn clack_std_pure_text(b: &[u8]) -> String;
+    #[axiom] fn clack_std_c_text(p: usize) -> String;
     #[axiom] fn clack_std_pure_bytes(s: &str) -> Vec<u8>;
     #[axiom] fn clack_std_pure_os(which: i64) -> String;
     #[axiom] fn clack_std_fs_open(p: &str, flags: i64, mode: i64) -> i64;
@@ -356,6 +357,8 @@ impl CString {
         while at < bytes.len() { if bytes[at] == 0 { return Err(NulError { at: at, bytes: bytes }); } at += 1; }
         Ok(std__c(s))
     }
+    // A copy of what C has there, up to its 0.
+    #[fresh] pub fn from_ptr(p: *const i8) -> &CString { std__c(clack_std_c_text(p as usize)) }
     pub fn to_str(&self) -> Result<&str, Utf8Error> { match str__from_utf8(&clack_std_pure_bytes(self.text__())) { Ok(_) => Ok(self.text__()), Err(e) => Err(e) } }
     pub fn to_string_lossy(&self) -> String { clack_std_pure_utf8_lossy(self.text__()) }
     pub fn into_string(self) -> Result<String, Utf8Error> { str__from_utf8(&clack_std_pure_bytes(self.text__())) }
