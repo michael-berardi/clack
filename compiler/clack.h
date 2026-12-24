@@ -425,31 +425,76 @@ typedef struct ArmUse { const char *name, *path; int how; bool copied; struct Ar
 struct Expr {
     ExprKind kind;
     Span span;
+    /* Yes or no, one bit each: there are more than a million of these in a large program. What each is for is said at the name. */
+    bool bool_val : 1;
+    bool lent_cut : 1;        /* one of a list, after a `&`: the borrow checker keeps the list as it is meanwhile, and nothing is copied */
+    bool own_arms : 1;          /* an `if` or `match`: one arm gives a text of its own, so all do */
+    bool in_loop : 1;           /* `m.iter_mut()` that a `for` goes over */
+    bool of_range : 1;        /* `x[a..b]`, which is written as x.slice(a, b): a new value, not the place */
+    bool names_item : 1;        /* the type checker found the function or constant this names: never a local of that name */
+    bool is_mut_ref : 1;
+    bool in_place : 1;          /* `&mut v[a..b]`: the part of v itself, to be changed */
+    bool was_method : 1;        /* `x.f(a)` written as `f(&mut x, a)`: a may still look at x */
+    bool looked_at : 1;  /* a shared `&` is expected here, and the type checker does not know what it is given */
+    bool range_inclusive : 1;
+    bool packed : 1;    /* code generation: the strings of this list are kept in one block with it */
+    bool reversed : 1;  /* `(a..b).rev()`: what a loop goes through from the end */
+    bool unwritten : 1;        /* a call of `deref` or `index` that the program did not write: what it is called on lasts as long as in `&x` */
+    bool wants_place : 1;      /* `v.get(i)` whose element is asked for as a `&T`: it says where that is, and copies nothing */
+    bool labelled_block : 1;
+    bool handed : 1;           /* a cast to a raw pointer right in the argument of a C function: only there may it be of a reference. And that reference itself */
+    bool window : 1;           /* the names a match, a loop or a `let` over a `&` gives are references into what it refers to */
+    bool let_else : 1;         /* a match that `let .. else` is short for: its first arm gives the names of the pattern */
+    bool copies : 1;           /* the names a pattern over this gives are copies: a `&` was on the way, and nothing says that they can be `window`s */
+    bool peeks : 1;            /* `matches!(x, ..)`: nothing is taken out of x */
+    bool refs : 1;             /* one of the `exits` is a reference, so that all are */
+    bool lent_here : 1;        /* a `&` that closures.c puts around what a closure is only shown, unless that is one already */
+    bool passed_on : 1;        /* the name of a closure that was given to the function whose body this is */
+    bool takes_own : 1;         /* and it is given something to keep that is no plain value */
+    bool gives_alone : 1;       /* a closure: it gives a number, a text or nothing, so no part of that refers to something */
+    bool moves : 1;            /* `move |..|` */
+    bool in_unsafe : 1;        /* a closure that is written in an `unsafe` block */
+    bool handed_over : 1;      /* the name of a function, given to one that calls it: whether that may be used was asked where it is written */
+    bool here : 1;             /* the body of a closure or an `async` block with a `return` or a `?` in it: they leave only this, with its value */
+    bool loose : 1;            /* a block whose variables last as long as what is around it: no name in it can stand for another */
+    bool by_ref : 1;           /* a loop that gives a `&` to each element of what is lent, not a copy */
+    bool open : 1;             /* a number whose type nothing says yet, not even that it is whole */
+    bool each : 1;             /* a method of the library that gives an iterator in Rust: its list can go on as a chain */
+    bool of_type : 1;          /* a method that the type itself has, as generic.c found out: `iter()` of it is no list */
+    bool of_lists : 1;         /* the other way round: a method of a list, a map or a text that nothing of the program gives */
+    bool any_order : 1;        /* a comparison of things of any type that has an order */
+    bool checked : 1;          /* the type checker has just been here: the next look takes what it found */
+    bool claimed : 1;          /* what is taken apart is seen as a place that this name refers to; it has to be a pointer */
+    bool makes : 1;            /* a place that is written to: `value["key"]` puts the key there */
+    bool text_seen_as : 1;
+    bool as_plain : 1;         /* a number that is matched behind a `&`: `known` is the reference, and later stages have the number */
+    bool reads_out : 1;        /* a closure `|k| *k` or `|&k| k` */
+    bool owned_copy : 1;       /* given where a value of its own is asked for: where it is a reference, a copy of what it refers to is made there */
+    bool awaited : 1;      /* `.await` was written after it: a task that is stopped leaves here */
+    bool stop_scope : 1;   /* the operation of task::timeout, or the body of an arm of select!: stopping leaves only this */
+    bool async_block : 1;  /* `async { .. }` that stays in its function */
+    bool spawns : 1;       /* gives a JoinHandle */
+    bool task_moves : 1;   /* a task body takes what it uses; an arm of join! or select! only as far as its body does, and works with the rest in its place */
+    bool one_less : 1;       /* a name whose first `*` is taken off: it is a `&&T` in Rust and a `&T` here */
+    bool to_call : 1;         /* an argument of a call that cannot keep it: what is made for it lasts until the call is over */
+    bool arm_block : 1;       /* the arm was written `async { .. }`: it looks at what it names while it runs, a call has it before */
+    bool named_later : 1;  /* the call that the name of an `async` block stands for */
+    bool starred : 1;      /* generic.c: `*b` of a Box, as `b.v[0]`: where the value itself is wanted it is moved out */
+    bool lends_name : 1;   /* mir.c: `&n` of an `n: &T` where a `&&T` is wanted: it refers to n itself, also where n stands for the place */
+    bool lends_dyn : 1;    /* generic.c: a `&mut dyn T` lent once more, as `&mut *x`: what it refers to, and not the variable */
+    bool apart : 1;        /* generic.c: a block around what has the `.await`, until the types are known */
     /* Literal / Ident / Path */
     int64_t int_val;
     double float_val;
-    bool bool_val;
     char *str_val;
     size_t str_len;
     char *num_suffix;
-    bool lent_cut;        /* one of a list, after a `&`: the borrow checker keeps the list as it is meanwhile, and nothing is copied */
-    bool own_arms;          /* an `if` or `match`: one arm gives a text of its own, so all do */
-    bool in_loop;           /* `m.iter_mut()` that a `for` goes over */
-    bool of_range;        /* `x[a..b]`, which is written as x.slice(a, b): a new value, not the place */
     char **path_segs;
     int path_len;
-    bool names_item;        /* the type checker found the function or constant this names: never a local of that name */
     /* Operators */
     TokenKind op;
     Expr *lhs;
     Expr *rhs;
-    bool is_mut_ref;
-    bool in_place;          /* `&mut v[a..b]`: the part of v itself, to be changed */
-    bool was_method;        /* `x.f(a)` written as `f(&mut x, a)`: a may still look at x */
-    bool looked_at;  /* a shared `&` is expected here, and the type checker does not know what it is given */
-    bool range_inclusive;
-    bool packed;    /* code generation: the strings of this list are kept in one block with it */
-    bool reversed;  /* `(a..b).rev()`: what a loop goes through from the end */
     /* Cast */
     TypeExpr *cast_type;
     /* Call / Method / Macro */
@@ -478,19 +523,10 @@ struct Expr {
     TypeExpr *full;        /* the whole type, found while the MIR is built; the type checker's own says `_` for much of it */
     /* A method of the library that lends out of its receiver, because there is only one of what an element is or holds: the
      * element's own `&mut`, for reading only, or a reference to the place it is in. */
-    bool unwritten;        /* a call of `deref` or `index` that the program did not write: what it is called on lasts as long as in `&x` */
-    bool wants_place;      /* `v.get(i)` whose element is asked for as a `&T`: it says where that is, and copies nothing */
     enum { LENDS_NOTHING, LENDS_READING, LENDS_PLACE } lends;
     /* The label of a loop, or the one a `break` or `continue` names. A labelled block is a loop that runs once. */
     char *label;
-    bool labelled_block;
-    bool handed;           /* a cast to a raw pointer right in the argument of a C function: only there may it be of a reference. And that reference itself */
-    bool window;           /* the names a match, a loop or a `let` over a `&` gives are references into what it refers to */
-    bool let_else;         /* a match that `let .. else` is short for: its first arm gives the names of the pattern */
-    bool copies;           /* the names a pattern over this gives are copies: a `&` was on the way, and nothing says that they can be `window`s */
-    bool peeks;            /* `matches!(x, ..)`: nothing is taken out of x */
     Expr **exits;          /* the `break value` of a loop */
-    bool refs;             /* .. one of them is a reference, so that all are */
     const char *gives;     /* the C type of that, once code generation has seen it */
     int exit_count;
     /* Closure */
@@ -498,41 +534,22 @@ struct Expr {
     int closure_param_count;
     TypeExpr *closure_ret;
     const char *changes;   /* of a closure in a `let` without `mut`: a variable around it that it changes, so nobody calls it by that name */
-    bool lent_here;        /* a `&` that closures.c puts around what a closure is only shown, unless that is one already */
-    bool passed_on;        /* the name of a closure that was given to the function whose body this is */
-    bool takes_own;         /* and it is given something to keep that is no plain value */
-    bool gives_alone;       /* a closure: it gives a number, a text or nothing, so no part of that refers to something */
     TypeExpr *result;       /* a closure: what generic.c found that it gives, where nothing says it and there is no `&` in it; a method: the list or option that it gives, if there is one in it */
     TypeExpr *gives_refs;   /* the same where there is one */
-    bool moves;            /* `move |..|` */
-    bool in_unsafe;        /* a closure that is written in an `unsafe` block */
-    bool handed_over;      /* the name of a function, given to one that calls it: whether that may be used was asked where it is written */
     Expr *origin;          /* a closure: what it is a copy of */
     Expr *stands_for;      /* a closure that generic.c made of an `async` block or a call: that */
     /* Written out by closures.c */
-    bool here;             /* the body of a closure or an `async` block with a `return` or a `?` in it: they leave only this, with its value */
     Item *home;            /* a closure, or a body that is written out in another function: the function whose names it uses */
-    bool loose;            /* a block whose variables last as long as what is around it: no name in it can stand for another */
-    bool by_ref;           /* a loop that gives a `&` to each element of what is lent, not a copy */
-    bool open;             /* a number whose type nothing says yet, not even that it is whole */
-    bool each;             /* a method of the library that gives an iterator in Rust: its list can go on as a chain */
-    bool of_type;          /* a method that the type itself has, as generic.c found out: `iter()` of it is no list */
-    bool of_lists;         /* the other way round: a method of a list, a map or a text that nothing of the program gives */
-    bool any_order;        /* a comparison of things of any type that has an order */
-    bool checked;          /* the type checker has just been here: the next look takes what it found */
-    bool claimed;          /* what is taken apart is seen as a place that this name refers to; it has to be a pointer */
     Expr *lends_place;     /* what was `o.as_ref()`: the `&o` that it looks at */
     MatchArm *as_result;   /* a match on an Option: its two arms if it turns out to be a Result */
     TypeExpr *want;        /* the type that is written where this goes, for `collect` and the like */
     /* Resolved type name filled by Sema */
     char *resolved_type;
-    bool makes;            /* a place that is written to: `value["key"]` puts the key there */
     TypeExpr *made;        /* what `serde_json::from_str(..)` and the like have to make, where the program says it */
     TypeExpr *made_type;   /* the same as it stands there: `from_str::<T>(..)` */
     /* Text that is a part of other text (views.h): it is that part itself; a copy, though it is a part; what C can read, with a zero
      * behind it; for `x.clone()`, x itself. */
     enum { TEXT_AS_IT_IS, TEXT_VIEW, TEXT_COPY, TEXT_ZERO, TEXT_SAME } text;
-    bool text_seen_as;
     unsigned char texts;   /* of a match, or what a `let` takes apart: which texts come there */
     /* Generics (generic.c) */
     TypeExpr *on_type;     /* the type before the last `::`, where it is more than a name: `T::f`, `Stack::<i64>::new`, `<T as Trait>::f` */
@@ -542,28 +559,12 @@ struct Expr {
     TypeExpr *known;       /* what generic.c found it to be */
     TypeExpr *empty_of;    /* `Vec::new()`, `vec![]`, `None`: the whole type, which nothing in it says */
     TypeExpr *parted;      /* of a match: the whole type of what it looks at, as later stages have it */
-    bool as_plain;         /* a number that is matched behind a `&`: `known` is the reference, and later stages have the number */
-    bool reads_out;        /* a closure `|k| *k` or `|&k| k` */
-    bool owned_copy;       /* given where a value of its own is asked for: where it is a reference, a copy of what it refers to is made there */
     struct Site *site;     /* and what it stands for */
     struct Item *means;    /* the method that is called, where generic.c knows it */
     /* async and std::task, set by the parser */
-    bool awaited;      /* `.await` was written after it: a task that is stopped leaves here */
-    bool stop_scope;   /* the operation of task::timeout, or the body of an arm of select!: stopping leaves only this */
-    bool async_block;  /* `async { .. }` that stays in its function */
     const char *here_type;  /* what a `here` block gives, once code generation has found out */
-    bool spawns;       /* gives a JoinHandle */
-    bool task_moves;   /* a task body takes what it uses; an arm of join! or select! only as far as its body does, and works with the rest in its place */
     int arm_group;     /* an arm: a number for all arms of one join! or select! */
-    bool one_less;       /* a name whose first `*` is taken off: it is a `&&T` in Rust and a `&T` here */
-    bool to_call;         /* an argument of a call that cannot keep it: what is made for it lasts until the call is over */
     ArmUse *arm_uses;
-    bool arm_block;       /* the arm was written `async { .. }`: it looks at what it names while it runs, a call has it before */
-    bool named_later;  /* the call that the name of an `async` block stands for */
-    bool starred;      /* generic.c: `*b` of a Box, as `b.v[0]`: where the value itself is wanted it is moved out */
-    bool lends_name;   /* mir.c: `&n` of an `n: &T` where a `&&T` is wanted: it refers to n itself, also where n stands for the place */
-    bool lends_dyn;    /* generic.c: a `&mut dyn T` lent once more, as `&mut *x`: what it refers to, and not the variable */
-    bool apart;        /* generic.c: a block around what has the `.await`, until the types are known */
     Item *task;        /* EXPR_CLOSURE: the body of a task, a function of its own */
 };
 

@@ -12,7 +12,7 @@ static Expr *operand(const Expr *e) { return e->rhs?e->rhs:e->lhs; }
 static char *ty(Expr *e) { return e && e->resolved_type?e->resolved_type:"_"; }
 static void *expand(Arena *a,void *old,int n,int *cap,size_t size) {
     if (n<*cap) return old;
-    *cap=n?2*n:8;
+    *cap=n?2*n:size<64?8:2;  /* most blocks have few instructions */
     void *p=arena_alloc(a,size*(size_t)*cap);
     if (n) memcpy(p,old,n*size);
     return p;
@@ -2506,7 +2506,12 @@ static void find_stops(Arena *a,const SemaProgram *s,Late *late) {
     if (!any) return;
     late->stops=arena_alloc(a,sizeof(bool)*(size_t)(s->fn_count+1)); memset(late->stops,0,sizeof(bool)*(size_t)(s->fn_count+1));
     Stopping r={.s=s,.late=late};
-    do { r.more=false; for (int i=0;i<s->fn_count;i++) reaches(&r,s->all_fns[i]->body,late->stops[i]); } while (r.more);
+    bool *been=arena_alloc(a,sizeof(bool)*(size_t)(s->fn_count+1)),all=true; memset(been,0,sizeof(bool)*(size_t)(s->fn_count+1));
+    do {  /* once more only where the first look did not know that it can be stopped */
+        bool aborts=late->aborts; r.more=false;
+        for (int i=0;i<s->fn_count;i++) if (all || (late->stops[i] && !been[i])) { been[i]=late->stops[i]; reaches(&r,s->all_fns[i]->body,late->stops[i]); }
+        all=aborts!=late->aborts;
+    } while (r.more);
 }
 static void may_stop(Lower *l,Expr *e) {
     if (!l->late || !l->late->stops || !open_block(l) || !(l->stop || l->stoppable)) return;
