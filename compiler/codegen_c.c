@@ -1368,6 +1368,7 @@ static Value part(CG *g,Expr *e,Text t) {
     bool amp=e->kind==EXPR_UNARY && e->op==TOK_AMP,ref=amp || (said && *said=='&');
     bool shared=amp?!e->is_mut_ref:said && *said=='&' && strncmp(said,"&mut ",5);
     Value held={0}; if (e->kind==EXPR_IDENT && !e->names_item) held=lookup(g->vars,path(g,e));
+    if (held.code && held.seen>1 && held.type && *held.type!='&' && managed(g,held.type) && !string(held.type)) return val(fmt(g,"&%s",held.type),fmt(g,"&%s",held.code));  /* `(items, 1)` of a name for what is behind a `&`: that reference, and not what it refers to */
     if (held.code) { ref=held.type && *held.type=='&'; shared|=held.looked; }
     else if (e->full) { ref=e->full->kind==TY_REF; shared=ref && !e->full->is_mut; }  /* the type checker may not have known */
     if (!ref || (shared && (eq(said,"&String") || eq(said,"&str")))) return plain_part(g,e,t);
@@ -2487,12 +2488,6 @@ static Value named(CG *g,Expr *e,Text want) {
         if (!fn) { fn=function(g,full); owner=NULL; }
         if (fn) return user_call(g,e,fn,owner,val(NULL,NULL));
         if (eq(full,"drop") && e->arg_count==1) return drop_now(g,e);
-        if ((eq(full,"iter::once") && e->arg_count==1) || (eq(full,"iter::empty") && !e->arg_count) || (eq(full,"iter::repeat_n") && e->arg_count==2)) {  /* handed to a function as it is, and no part of a chain: a list */
-            Expr *list=arena_alloc(&g->mem,sizeof *list); *list=*e; list->callee=list->lhs=NULL;
-            if (e->arg_count==2) { list->kind=EXPR_ARRAY_REPEAT; list->lhs=e->args[0]; list->rhs=e->args[1]; list->args=NULL; list->arg_count=0; }
-            else { list->kind=EXPR_MACRO_CALL; list->method_name=list->str_val="vec"; list->path_len=0; }
-            return expr(g,list,want);
-        }
         for (int i=0;i<g->p->module_count;i++) {
             ModuleAst *m=g->p->modules[i];
             for (int j=0;j<m->item_count;j++) {

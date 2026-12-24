@@ -956,7 +956,7 @@ static void by_match(Parser *p, Stmt *s, Expr *other) {
         if (count == 1) { all = one; to = in; }
         else { APPEND(p, all->args, all->arg_count, one); APPEND(p, to->subpats, to->sub_count, in); }
     }
-    if (other) s->let_init = match_one(p, s->let_pat, s->let_init, all, other, s->span);
+    if (other) { s->let_init = match_one(p, s->let_pat, s->let_init, all, other, s->span); s->let_init->let_else = true; }
     else {
         Expr *one = node(p, EXPR_MATCH, s->span);
         one->cond = s->let_init;
