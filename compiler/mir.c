@@ -3247,6 +3247,12 @@ static bool through_guard(Borrow *bc,int x,const char *part) {
     if (t && t->kind==TY_NAMED && t->name) for (Copies c=copies_of(bc->l->s,t);c.at>=0;next_copy(bc->l->s,t,&c)) if (is_guard(type_at(bc->l->s,c.at))) return true;
     return false;
 }
+/* Whether this is the struct with what a closure took, or a reference to it. */
+static bool of_a_closure(Borrow *bc,const TypeExpr *t) {
+    t=found_out(t); while (t && t->kind==TY_REF) t=found_out(t->inner);
+    if (t && t->kind==TY_NAMED && t->name) NAMED(i,bc->l->s->types,t->name) { const Item *it=struct_at(bc->l->s,i); if (it && it->captures) return true; }
+    return false;
+}
 /* Without the loans of places that nothing in here can refer to, by its type. What such a place refers to is another matter, and stays. */
 static int as_far_as_fits(Borrow *bc,int id,int loans) {
     TypeExpr *holder=NULL; int kept=0; bool less=false;
@@ -3623,7 +3629,9 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             if (in->op==MIR_BORROW_SHARED && x>=0 && in->expr_ref && in->expr_ref->lends_name) value.loans=include(bc,behind(bc,p[x].loans),(LoanNode){.origin=x,.kind=BORROWED_SHARED});
             else if (in->op==MIR_BORROW_SHARED && x>=0 && in->int_val && f->locals[x].window) value.loans=include(bc,behind(bc,p[x].loans),(LoanNode){.origin=x,.kind=BORROWED_SHARED,.exact=true});
             else if (in->op==MIR_BORROW_SHARED && x>=0 && ((f->locals[x].window && (p[x].loans || f->locals[x].for_good || f->locals[x].behind_claim)) || (f->locals[x].parts && *f->locals[x].name=='%'))) {
-                value.loans=p[x].loans; const TypeExpr *t=full_type(bc->l,z);
+                const TypeExpr *t=full_type(bc->l,z),*held=full_type(bc->l,x); Expr *of=in->expr_ref && in->expr_ref->kind==EXPR_UNARY?operand(in->expr_ref):NULL;
+                bool taken=f->locals[x].window && held && held->kind==TY_REF && !held->is_mut && of && of->kind==EXPR_UNARY && of->op==TOK_STAR && operand(of) && operand(of)->kind==EXPR_IDENT;  /* `t = *x` of an x that names a `&P` in a list: that `&P`, and not the place where it is */
+                value.loans=taken?read_out(bc,p[x].loans):p[x].loans;
                 if (f->locals[x].parts && ((t && t->kind==TY_REF && t->inner && t->inner->kind==TY_REF) || !strncmp(f->locals[z].type_name,"&&",2))) value.loans=union_loans(bc,value.loans,behind(bc,p[x].loans));  /* `&o.get(0).unwrap()`: a `*` takes the text out of it again */
             }
             else value.loans=borrowed(bc,p,x,part,operand(in->expr_ref),in->bin_op==TOK_STAR,in->op==MIR_BORROW_MUT,false);
@@ -3707,8 +3715,8 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             if (items_copied(in->expr_ref,in->str_val)) value.loans=read_out(bc,value.loans);
             if ((eq(in->str_val,"Ok") || eq(in->str_val,"Err")) && in->expr_ref->kind==EXPR_CALL && constructor(bc->l,in->expr_ref,in->str_val) && !own_variant(bc->l,in->expr_ref->callee?in->expr_ref->callee:in->expr_ref->lhs,in->str_val))
                 value.loans=placed(bc,value.loans,part_number(bc,eq(in->str_val,"Ok")?"?Ok":"?Err"));
-            /* `handle.join()` of a scoped thread: the handle refers to the scope, what the thread gave cannot. */
-            if (value.loans && known && (known->span.file_id==bc->l->s->library_file || known->span.file_id==bc->l->s->traits_file)) value.loans=as_far_as_fits(bc,z,value.loans);
+            /* `handle.join()` of a scoped thread: the handle refers to the scope, what the thread gave cannot. Nor can a closure's value refer to a `bool` that it only asks. */
+            if (value.loans && known && (known->span.file_id==bc->l->s->library_file || known->span.file_id==bc->l->s->traits_file || (given_count && of_a_closure(bc,full_type(bc->l,given[0].place))))) value.loans=as_far_as_fits(bc,z,value.loans);
             if (eq(in->str_val,"vec") && in->expr_ref->op==TOK_SEMI && (gives_away(bc,payload) || f->locals[z].is_linear)) borrow_error(bc,z,in->span,f->locals[z].is_linear?1:3);
             given_count=0; owner=-1; payload=0;
         } else if (in->op==MIR_NOP && eq(in->str_val,"aggregate")) {

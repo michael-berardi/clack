@@ -1,0 +1,1 @@
+struct P { s: String } fn r<'a>(o: &'a Vec<P>, c: bool) -> Option<&'a P> { (|| { if !c { return None; } o.first() })() } fn main() { println!("{}", r(&vec![P { s: "p".to_string() }], true).unwrap().s); }
