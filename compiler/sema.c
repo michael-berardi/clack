@@ -604,6 +604,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     }
     if (unknown(got)||eq(want,got)) return;
     if (*want=='&' && strncmp(want,"&mut ",5) && *got!='&' && eq(deref(want),got)) { const TypeExpr *t=e->known; while (t && t->kind==TY_INFER) t=t->inner; if (e->as_plain || (t && t->kind==TY_REF)) return; }  /* a name that a pattern gives: a `&` in Rust */
+    if (*want!='&' && !integer(want) && (!strncmp(got,"&_",2) || (*got=='&' && eq(deref(got),want)))) { const TypeExpr *t=e->known; while (t && t->kind==TY_INFER) t=t->inner; if (t && t->kind==TY_REF && !t->is_mut) return; }  /* beside a name that a pattern gives */
     { const char *a=want,*b=got; while (*a=='&' && *b=='&' && (strncmp(a,"&mut ",5) || !strncmp(b,"&mut ",5))) { a=deref((char *)a); b=deref((char *)b); } if (a!=want && !want_fixed_arr && unknown(b)) return; }  /* `&mut &_` */
     if (*want!='&' && eq(got,"&mut _")) return;  /* the variable of a loop over `&mut v`: read as what it refers to */
     /* A reference to something whose type is not known here, such as an element: code generation knows, and checks (refers_to). */
