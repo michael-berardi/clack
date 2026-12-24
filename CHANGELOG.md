@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **`macro_rules!`,** with all fragment kinds but `lifetime`, repetitions, macros that call themselves, and macros that make items. A variable that a macro makes does not take the place of one of yours. A macro is known in the file that defines it, below its definition.
+- **`#[cfg]`, `#[cfg_attr]` and `cfg!`** for the system, the processor, `test`, `debug_assertions` and features. `--features a,b` turns features on; `[features] default = [..]` in `clack.toml` names those that are on. What is left out must parse, and is then forgotten.
+- **Text of bytes:** `b"..."`, `br"..."`, `c"..."`, and raw names such as `r#type`.
+- **Macros:** `concat!`, `env!`, `option_env!`, `stringify!`, `line!`, `column!`, `file!`, `module_path!`, `include_bytes!`, `compile_error!`, `dbg!`, `format_args!`, `write!`, `writeln!`, `debug_assert_eq!` and `debug_assert_ne!`.
+- `#[ignore]`, `#[should_panic]` and `#[should_panic(expected = "..")]` in `clack test`; `#[path = ".."] mod`, and modules in `name/mod.rs`; `*const T`, `*mut T` and `extern "C" fn` are read in types.
+
+### Changed
+- **`#[cfg(..)]` is obeyed.** It was read and ignored, so `#[cfg(test)]` code was part of every build. It is now part of `clack test` only.
+- As in Rust, a block ends a `match` arm: `{ .. }` followed by `(a, b) =>` is no longer read as a call.
+
+### Fixed
+- `include_str!` failed in a `--release` build started from another folder.
+- A build was answered from the cache after a file read by `include_str!` had changed.
+- Two functions with a `use std::{..}` each were refused when the two lists ended alike.
+
 ## v0.6.2 (2026-12-23)
 
 - **Decimal numbers are rounded after each step, as in Rust.** `a * b + c` was one step with clang on arm64 and two with gcc, so `0.1 * 10.0 - 1.0` printed `5.551115123125783e-17` on a Mac since 0.6.0, and `0` in a Linux program made by gcc. It is `0` everywhere again. The one-step form is `a.mul_add(b, c)`, as in Rust. Loops with much of this arithmetic take longer than before: in our benchmarks the orbits of planets take about 50% longer and the Mandelbrot set about 20%. C is ahead of Clack in those two now, and [Clack is the fastest in 18 of 22](docs/guide.md#measured) instead of 19.
