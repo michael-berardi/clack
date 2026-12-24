@@ -1638,6 +1638,7 @@ static bool expand_option(const ClosureEnv *v,Expr *e) {
     if (!kind) { m->as_result=arena_alloc(x->a,sizeof(arms[1])); memcpy(m->as_result,arms[1],sizeof(arms[1])); }
     bool plain_as=as && !strstr(n,"deref") && !x->first.ahead->stmt_count;
     if (x->first.ahead->stmt_count) { x->first.ahead->tail_expr=m; m=x->first.ahead; }
+    if (!m->known) m->known=e->known;  /* that it is a `&`, too: what is written here does not say so */
     become(e,m); if (plain_as) e->lends_place=on; return true;
 }
 
@@ -1908,6 +1909,8 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
     x->self=self; x->other=true; x->ready=library!=NULL; x->names_of=f; Expr *body=copy(x,f->body,s); x->names_of=NULL; x->ready=false; TypeExpr *ret=copy_type(x,f->ret_type); x->self=NULL; x->other=false;
     if (body->kind!=EXPR_BLOCK) body=with_tail(x,body);
     body->here=true; body->home=library?NULL:f; body->closure_ret=ret && whole_type(ret)?ret:NULL;
+    if (!body->known) body->known=e->known;  /* the type of the call is that of what stands for it */
+    if (!x->first.ahead->known) x->first.ahead->known=e->known;
     x->first.ahead->tail_expr=body; if (!x->failed) become(e,x->first.ahead);
     return true;
 }

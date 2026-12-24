@@ -1,0 +1,5 @@
+Title of something quite long, more than the inline room | Some("-Title of something quite long, more than the inline room")
+["Title of something quite long, more than the inline room--", "Title of something quite long, more than the inline room", "itle of something quite long, more than the inline room"] TITLE OF SOMETHING QUITE LONG, MORE THAN THE INLINE ROOM
+something
+["Title", "something", "quite", "long,", "inline", "room--"]
+Some("Title of something quite long, more than the inline room")

@@ -9,6 +9,9 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - **A `let` whose pattern does not always fit is refused.** `let Some(x) = o;` gave an empty value when `o` was `None`.
 - **`#[cfg(..)]` is obeyed.** It was read and ignored, so `#[cfg(test)]` code was part of every build. It is now part of `clack test` only.
 - **`clack check` refuses names that nothing has:** `package::NAME`, `module::NAME`, `Enum::Case` and `use package::name`. Some of these failed only in `clack build` before, and an unused `use` not at all.
+- **An `unsafe fn` is called in an `unsafe` block only** (`CL3103`), as in Rust. An `extern "C" fn` of your own, with a body, needs none any more.
+- Paths inside an `Option`, a list, a tuple, a `Result` or a derived type are compared as paths: `Some(a/b/)` equals `Some(a/b)`.
+- A write to a pipe that nobody reads gives a `BrokenPipe` error, as in Rust. It ended the program. `println!` still does, so `program | head` works as before.
 - `&x as usize` is refused. It gave the value of `x`.
 - `&s[a..b]` that cuts a text in the middle of a character stops the program, as in Rust. It gave a broken text.
 - A call that changes a list or a map in one of its arguments while it still looks at what came out of it is refused (`CL4004`), as in Rust: `v.last().unwrap().replace("a", wipe(&mut v))`. Work out the argument before.
@@ -29,6 +32,7 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - **Type parameters and traits as in Rust:** on functions, structs, enums and `impl`, with bounds, `where`, `const N: usize`, associated types and constants, default methods, `impl Trait`, `&dyn Trait` and `Box<dyn Trait>`. Each is compiled once for every set of types it is used with. ([Guide](docs/guide.md#type-parameters-and-traits))
 - **The traits of the language for your own types:** operators, `Drop`, `Default`, `PartialOrd`, `Ord`, `From`, `Into`, `TryFrom`, `FromStr`, `Iterator`, `Deref`, `Index` and others.
 - **Patterns as in Rust:** structs (`P { a, b: x, .. }`, `P(a, b)`), patterns inside patterns, `|` at any depth, `name @ pattern`, `ref`, `ref mut`, `&x`, `[first, .., last]`, `..`, in parameters and in `for`; `matches!` with `|` and `if`.
+- A function that a `static` or a `const` holds is called by its name: `HANDLER(x)`. What a static puts in the section of the initializers (`#[link_section = ".init_array"]`) runs before `main`.
 - A constant in a pattern stands for its value, also inside other patterns: `Some(FIRST | SECOND)`. One that is worked out, such as `3 + 4`, is still refused.
 - `if let` and `while let` chains with `&&`; labelled `break` and `continue`, labelled blocks, `break value`; lifetimes are accepted.
 - A name bound by `match`, `let` or `for` through a `&` is a reference into what is there, so it can be returned or kept.

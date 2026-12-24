@@ -35,7 +35,7 @@ is "default feature and version" "$("$clack" run "$tmp/p" | tr '\n' ' ')" "p 1.2
 is "--features" "$("$clack" run "$tmp/p" --features more | head -1)" "p 1.2.3 true 1 true"
 is "without --features again" "$("$clack" run "$tmp/p" | head -1)" "p 1.2.3 true 0 true"
 is "--release" "$("$clack" run "$tmp/p" --release | head -1)" "p 1.2.3 true 0 false"
-is "test attributes" "$("$clack" test "$tmp/p" | sed 's/ (.*//' | tr '\n' ';')" "PASS passes;IGNORED left_out;PASS panics;PASS panics_for_the_reason;3 passed; 0 failed; 1 ignored;"
+is "test attributes" "$("$clack" test "$tmp/p" | sed 's/ (.*//' | tr '\n' ';')" "PASS tests::passes;IGNORED tests::left_out;PASS tests::panics;PASS tests::panics_for_the_reason;3 passed; 0 failed; 1 ignored;"
 printf '#[test] #[should_panic(expected = "this")] fn t() { panic!("that") }\n#[test] #[should_panic] fn u() {}\nfn main() {}\n' > "$tmp/s.cl"
 is "should_panic that does not" "$("$clack" test "$tmp/s.cl" 2>/dev/null | tail -1 || true)" "0 passed; 2 failed"
 
