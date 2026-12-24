@@ -90,7 +90,7 @@ typedef struct {
     bool dead;  /* after a `return` or `break`: nothing from here to the end of this C block is reached */
     bool own_glue;  /* some type has a `drop` or a `clone` of its own */
     bool tasks;     /* a panic may end a task and not the program */
-    bool keeps;     /* this function has a ClackKept */
+    int keeps;      /* how many ClackKept this function has */
     bool parts;     /* what is made right now holds nothing but parts of other texts (views.h): a copy of one is that part again */
     bool lent_tmp;  /* something may point to a temporary of this statement */
     bool unwinds;
@@ -865,9 +865,9 @@ static Value track(CG *g,Value v) {
         Drop *d=arena_alloc(&g->mem,sizeof *d);
         *d=(Drop){.value=v,.next=g->drops,.depth=g->indent}; g->drops=d;
         if (g->tasks && !string(v.type) && !eq(v.type,"Json") && !generic(v.type,"JoinHandle") && !clack_is_sync_type(v.type) && one_only(g,v.type)) {
-            d->kept=fmt(g,"cl_kept%d",++g->serial);
+            d->kept=fmt(g,"cl_panic%d",++g->serial);
             Text end=glue(g,v.type,RELEASE); d->in=g->out; d->from=g->out->len;
-            line(g,"ClackKept %s; clack_keep(cl_kept_at, &%s, &%s, (void (*)(void *))%s);",d->kept,d->kept,v.code,end); d->to=g->out->len; g->keeps=true;
+            line(g,"ClackKept %s; clack_keep(cl_panic_at, &%s, &%s, (void (*)(void *))%s);",d->kept,d->kept,v.code,end); d->to=g->out->len; g->keeps++;
         }
     }
     return v;
@@ -893,8 +893,8 @@ static bool calm(const char *s,const char *end,Text but) {
 static void let_go(CG *g,Drop *d,bool last_) {
     if (!d->kept) return;
     char *made=d->in==g->out && d->to<=g->out->len?g->out->data+d->from:NULL;
-    if (last_ && !d->label && made && !strncmp(made+strspn(made," "),"ClackKept ",10) && !strncmp(made+strspn(made," ")+10,d->kept,strlen(d->kept)) && calm(g->out->data+d->to,g->out->data+g->out->len,d->kept)) { memset(g->out->data+d->from,' ',d->to-d->from-1); d->kept=NULL; return; }
-    line(g,"clack_let_go(cl_kept_at, &%s);",d->kept);
+    if (last_ && !d->label && made && !strncmp(made+strspn(made," "),"ClackKept ",10) && !strncmp(made+strspn(made," ")+10,d->kept,strlen(d->kept)) && calm(g->out->data+d->to,g->out->data+g->out->len,d->kept)) { memset(g->out->data+d->from,' ',d->to-d->from-1); d->kept=NULL; g->keeps--; return; }
+    line(g,"clack_let_go(cl_panic_at, &%s);",d->kept);
 }
 static void drop_kept(CG *g,Drop *d) { let_go(g,d,false); drop(g,d->value); }
 static void cleanup(CG *g,Drop *mark) {
@@ -4016,7 +4016,7 @@ static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *
         Text of=d->value.type; while (result(of) || option(of)) of=arg(g,of,0);
         Item *it=user_type(g,of); bool guard=it && (starts(it->name,"MutexGuard_") || starts(it->name,"TaskGuard_") || starts(it->name,"Ref_") || starts(it->name,"RefMut_")) && it->span.file_id>=0 && starts(file(g,it->span),"clack/");
         if (named || (!asked && !guard && may_keep(g,e))) { if (named) return; continue; }
-        asked|=!guard; drop_kept(g,d); zero(g,d->value);
+        asked|=!guard; if (d->kept) line(g,"%s.at = NULL;",d->kept); drop(g,d->value); zero(g,d->value);
     }
 }
 
@@ -5232,7 +5232,7 @@ static void own_params(CG *g,Item *fn) {
 }
 static void emit_once(CG *g,Item *fn,Text owner) {
     if (g->header && (!fn->is_pub || !fn->is_extern_c || !fn->is_no_mangle)) return;
-    g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->stop_mark=NULL; g->stop_label=NULL; g->keeps=false; g->lends=g->lends_from=NULL; g->births=0; g->written=false; g->return_vars=NULL; g->return_born=0; g->in_here=false; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
+    g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->stop_mark=NULL; g->stop_label=NULL; g->keeps=0; g->lends=g->lends_from=NULL; g->births=0; g->written=false; g->return_vars=NULL; g->return_born=0; g->in_here=false; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
     if (!g->header) index_proofs(g, fn);
     g->ret=ret_type(g,fn,owner); g->result_name="cl_result"; g->out_label="cl_return"; g->leaving="cl_leaving";
     Text sig=signature(g,fn,owner);
@@ -5311,7 +5311,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     g->dead=false;
     if (g->has_return) line(g,"cl_return: ;");
     if (g->unwinds) sb_insert(g->out,top,"    bool cl_leaving = false;\n");
-    if (g->keeps) sb_insert(g->out,top,"    ClackKept **const cl_kept_at = &clack_kept;\n");
+    if (g->keeps) sb_insert(g->out,top,"    ClackKept **const cl_panic_at = &clack_kept;\n");
     g->vars=g->params; g->whole=true;
     if (!empty(g->ret)) {
         bind(g,"result",val(g->ret,"cl_result"));
@@ -5340,13 +5340,15 @@ static size_t calls_of(Text body,Text name,StrBuf *out,Text instead) {
     if (out) sb_push_str(out,from);
     return count;
 }
+/* A line that is only there for a panic, or empty: it says nothing of the size of a function. */
+static bool for_panics(Text at) { at+=strspn(at," "); return *at=='\n' || starts(at,"ClackKept ") || starts(at,"clack_let_go("); }
 static void unroll(CG *g,Item *fn,Text owner,size_t start) {
     enum { LEVELS=4, BODY=2400, ALL=48000 };
     if (!g->opt->release_mode || g->header || !fn->body || fn->is_extern_c || !g->out->data) return;
     Text name=symbol(g,fn,owner),sig=strstr(g->out->data+start,fmt(g,"%s(",name)),body=sig?strchr(sig,'{'):NULL;
     size_t size=0;
     for (Text at=body;at && *at;) {  /* without the lines that only say where the source is */
-        size_t n=strcspn(at,"\n"); if (*at!='#') size+=n;
+        size_t n=strcspn(at,"\n"); if (*at!='#' && !for_panics(at)) size+=n;
         at+=n; if (*at) at++;
     }
     size_t calls=body && size<=BODY?calls_of(body,name,NULL,NULL):0;
@@ -5370,7 +5372,7 @@ static void into_callers(CG *g,Item *fn,size_t start) {
     if (!g->opt->release_mode || g->header || !fn->body || fn->is_extern_c || g->calls || !g->out->data) return;
     Text sig=strstr(g->out->data+start,"CLACK_OWN "); size_t size=0;
     for (Text at=sig;at && *at;) {
-        if (*at=='#' && at[-1]=='\n') { at+=strcspn(at,"\n"); continue; }
+        if (at>sig && at[-1]=='\n' && (*at=='#' || for_panics(at))) { at+=strcspn(at,"\n"); if (*at) at++; continue; }
         if (*at=='"') { for (at++;*at && *at!='"';at++) if (*at=='\\' && at[1]) at++; }  /* a name of a file may be long */
         size++; if (*at) at++;
     }
@@ -5644,7 +5646,7 @@ static void generate(CG *g,StrBuf *out,bool header) {
         "#pragma GCC diagnostic ignored \"-Wunused-function\"\n#pragma GCC diagnostic ignored \"-Wunused-but-set-variable\"\n#pragma GCC diagnostic ignored \"-Wunused-label\"\n"
         "#pragma GCC diagnostic ignored \"-Wunused-value\"\n#endif\n#ifdef __clang__\n#pragma clang diagnostic ignored \"-Wparentheses-equality\"\n#endif\n");
     if (g->needs_rt) sb_push_str(out,"#include \"clack_rt.h\"\n");
-    if (g->needs_rt && g->tasks && !header) sb_push_str(out,"static ClackKept **const cl_kept_at __attribute__((unused)) = NULL;\n");
+    if (g->needs_rt && g->tasks && !header) sb_push_str(out,"static ClackKept **const cl_panic_at __attribute__((unused)) = NULL;\n");
     if (header) sb_push_str(out,"#ifdef __cplusplus\nextern \"C\" {\n#endif\n");
     StrBuf *sections[]={&g->forwards,&g->types,&g->protos,&g->helpers,&g->body};
     for (int i=0;i<5;i++) {

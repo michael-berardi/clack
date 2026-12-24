@@ -98,10 +98,10 @@ A task is stopped, by `abort` or because time is up, only where it waits: at `.a
 - What a task returns has to be known. Where it is not, write `let h: JoinHandle<T> = ..`.
 - `task::timeout` cannot interrupt computing, a `mutex_lock`, `process::shell`, `io::read_line`, `fs` or the lookup of a host name. It reports `Err` only if a wait was cut short.
 - `select!`: the first arm that takes something (a message, a connection, data) or finishes wins, and the others are stopped before its branch runs. A losing arm takes nothing from a channel or a socket. The pattern has to match every value.
-- A panic in a task is an `Err` for who waits for it (`task panicked: ..`), and the program goes on. The locks, permits and ends of channels the task held are released. Its memory, and files and sockets it had open, are not, and no `drop` of a type of yours runs. In `join!` and `select!` the panic goes on in the caller. A panic in `main`, in a thread of the older `thread::spawn(function, number)` or for lack of memory ends the program.
+- A panic in a task is an `Err` for who waits for it (`task panicked: ..`), and the program goes on. What the task held is dropped, the newest first, as in Rust: the `drop` of your types runs, files and sockets are closed, and locks, permits and ends of channels are released. Memory of plain texts and lists that were in use at that moment is not given back. After a second panic, in one of those drops, the rest of them does not run. In `join!` and `select!` the panic goes on in the caller. A panic in `main`, in a thread of the older `thread::spawn(function, number)` or for lack of memory ends the program.
 - When `main` returns, tasks end with it.
 - A task or an arm cannot use a struct that holds a reference. Nor can an arm use a `broadcast` or `watch` receiver inside a struct: take it out into a variable first.
-- There is no `Notify` or `JoinSet`. For a set of tasks, keep the handles in a `Vec`, or let each task send its result into one `mpsc` channel and take them as they come.
+- There is no `Notify`. A `JoinSet` is there; for one that is told to go on, use an `mpsc` or `oneshot` channel.
 - The older channels of `std::sync` (`channel_new`) carry `String`, and all receivers take from one queue.
 - Tasks need macOS or Linux.
 
