@@ -4679,7 +4679,7 @@ static Value expr_here(CG *g,Expr *e,Text want) {
         }
         bool cmp=(e->op>=TOK_EQEQ && e->op<=TOK_GE);
         Text left=cmp?NULL:integer(want) || floating(want)?want:integer(h) || floating(h)?h:NULL;
-        if (e->lhs && e->lhs->kind==EXPR_INT && !e->lhs->num_suffix && e->rhs && e->rhs->kind!=EXPR_INT) {
+        if (e->op!=TOK_SHL && e->op!=TOK_SHR && e->lhs && e->lhs->kind==EXPR_INT && !e->lhs->num_suffix && e->rhs && e->rhs->kind!=EXPR_INT) {  /* the amount of a shift has a type of its own */
             Text rhs=hint(g,e->rhs);
             if (integer(rhs)) left=rhs;
         }
