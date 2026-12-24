@@ -2960,7 +2960,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
         return binary(g,e,op,a,b,true);
     }
     error(g,e->span,fmt(g,"cannot resolve method %s.%s",t,n));
-    return unit();
+    return open_itself(t)?val(open_type(g,e,90,"i64"),"0"):unit();  /* what it gives is known once its value is, in another turn */
 }
 
 /* Format strings are not C format strings. Emit literal chunks as data, and
