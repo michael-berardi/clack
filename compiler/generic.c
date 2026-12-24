@@ -31,7 +31,7 @@ typedef struct Wait {
     WaitFor what; T *of, *trait, *result; const char *name; Expr *e; Span at; const char *who;
     struct Wait *next;
 } Wait;
-typedef struct Work { Item *fn; T *self; struct Work *next; } Work;
+typedef struct Work { Item *fn; T *self; struct Work *next; const Item *like; const Sub *by; } Work;
 /* `dyn Trait` is an enum of all types that are given as one: the first in a Box, the second by `&`, the third by `&mut`. */
 typedef struct Dyn { T *type; Item *item[3]; T **of; int count; struct Dyn *next; } Dyn;
 typedef struct DynFn { Dyn *of; int way; Item *fn, *like; T *trait; bool built; int seen; struct DynFn *next; } DynFn;
@@ -46,6 +46,7 @@ typedef struct {
     T **trail; int trail_count; bool trailing;
     T ***late; int late_count;                /* types that others still read as they are written: made plain at the very end */
     struct Named { Pattern *p; T *of; } *patterns; int pattern_count;
+    const Item *like; const Sub *by;  /* what the function at hand is a copy of, and for which types */
     struct Untold { Stmt *let; T *type; } *untold; int untold_count;  /* a `let` without a type */
     Dyn *dyns; DynFn *dyn_fns;
     Table names;                              /* those that are taken: `Owner::name`, `::name` */
@@ -534,6 +535,17 @@ static Sub *trait_sub(G *g, Item *trait, T *self, T *ref_) {
     T *t = named(g, trait->name, 0, NULL, NULL); t->args = s->types; t->arg_count = s->count; s->trait = t;
     return s;
 }
+/* `p.as_ref()` of a `P: AsRef<Path>`: what the bound says goes for every copy, whatever else the type can do. */
+static T *bound_says(G *g, T *on, const char *trait) {
+    if (!g->like) return NULL;
+    const Item *from[2] = {g->like, g->like->of_impl};
+    on = plain(on);
+    for (int k = 0; k < 2; ++k) for (int i = 0; from[k] && i < from[k]->bound_count; ++i) {
+        T *t = from[k]->bounds[i].trait;
+        if (eq(last(t->name), trait) && t->arg_count && same(g, plain(inst(g, from[k]->bounds[i].of, g->by)), on)) return inst(g, t, g->by);
+    }
+    return NULL;
+}
 static bool find_method(G *g, T *on, const char *name, T *trait, Found *f) {
     on = resolve(on);
     if (is_open(on) && !on->name) return false;
@@ -555,10 +567,10 @@ static bool find_method(G *g, T *on, const char *name, T *trait, Found *f) {
         Sub *s = match(g, im, of, trait);
         if (!s) undo(g, mark);
         if (s && im->trait && im->trait->generic_count && !trait) {  /* which of the impls it is, the types around it say */
-            undo(g, mark); T *any = named(g, im->trait->name, 0, NULL, NULL);
-            for (int q = 0; q < im->trait->generic_count; ++q) { T *o = open(g, NULL); ADD(any->args, any->arg_count, o); }
+            undo(g, mark); T *said = bound_says(g, of, im->trait->name), *any = said ? said : named(g, im->trait->name, 0, NULL, NULL);
+            if (!said) for (int q = 0; q < im->trait->generic_count; ++q) { T *o = open(g, NULL); ADD(any->args, any->arg_count, o); }
             if (several(g, of, any)) { g->trailing = was; if (!was) g->trail_count = 0; if (on->kind == TY_INFER && !k) unify(g, on, of); *f = (Found){member(im->trait, name, ITEM_FN), NULL, im->trait, trait_sub(g, im->trait, on, any), on}; return true; }
-            s = match(g, im, of, trait);
+            s = match(g, im, of, said);
         }
         g->trailing = was; if (!was) g->trail_count = 0;
         if (!s) continue;
@@ -913,6 +925,11 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if (find_method(g, base, n, NULL, &f)) return use_found(g, e, &f, f.fn->param_count && f.fn->params[0].is_self ? 1 : 0, want, DO_METHOD);
     T *whole = resolve(on);
     if (whole && whole->kind == TY_REF && find_method(g, whole, n, NULL, &f) && f.im && !f.im->library && resolve(f.im->of)->kind == TY_REF) return use_found(g, e, &f, 1, want, DO_METHOD);
+    if (!e->arg_count && (eq(n, "to_owned") || eq(n, "into_owned") || eq(n, "into_string") || eq(n, "to_vec"))) {  /* a value of its own; there is no Cow, so what one would give is one already */
+        bool list = element(base) != NULL;
+        if (text(base) && !eq(n, "to_vec")) { site(g, e)->what = DO_NOTHING; e->method_name = e->str_val = "to_string"; return named(g, "String", 0, NULL, NULL); }
+        if (list || eq(n, "to_owned")) { site(g, e)->what = DO_NOTHING; e->method_name = e->str_val = "clone"; T *own = list ? named(g, "Vec", 1, element(base), NULL) : base; return find_method(g, base, "clone", NULL, &f) ? use_found(g, e, &f, 1, want, DO_METHOD) : own; }
+    }
     T *field = field_of(g, base, n), *args, *ret;
     (void)field; (void)args; (void)ret;
     if (stand_in(g, base) && !eq(n, "clone")) { error(g, e->span, "CL3009", fmt(g, "`%s` has no method `%s`; is a bound missing?", shown(g, base), n), "Only what the bounds of a type parameter say is known of it."); }
@@ -1206,7 +1223,7 @@ static bool abstract(G *g, T *t) {
     if (!t) return false;
     if (t->kind == TY_PARAM || t->kind == TY_ASSOC || t->kind == TY_DYN || t->kind == TY_FNITEM || t->kind == TY_IMPL || t->kind == TY_INFER) return true;
     Item *it = type_item(g, t);
-    if (it && (it->generic_count || is(t, "Self"))) return true;
+    if (it && (it->generic_count || it->is_text || is(t, "Self"))) return true;
     if (abstract(g, t->inner)) return true;
     for (int i = 0; i < t->arg_count; ++i) if (abstract(g, t->args[i])) return true;
     return false;
@@ -1658,7 +1675,7 @@ static Item *owner_impl(G *g, const char *type_name) {
     return *at;
 }
 static void work(G *g, Item *fn, T *self) {
-    Work *w = NEW(Work); *w = (Work){fn, self, NULL};
+    Work *w = NEW(Work); *w = (Work){.fn = fn, .self = self};
     if (g->last) g->last->next = w; else g->first = w;
     g->last = w;
 }
@@ -1712,7 +1729,7 @@ static Item *fn_copy(G *g, Item *like, Sub *s, T *self, bool no_body, const char
     } else n->body = copy_expr(g, like->body, top, self && !method);
     if (method) { Item *im = owner_impl(g, owner); ADD(im->methods, im->method_count, n); }
     ADD(g->fns, g->fn_count, n);
-    work(g, n, self);
+    work(g, n, self); g->last->like = like; g->last->by = top;
     return n;
 }
 static Item *dyn_fn(G *g, T *of, int way, Item *like, T *trait) {
@@ -1976,7 +1993,7 @@ static void dispatch(G *g) {
 }
 static void drain(G *g) {
     for (;;) {
-        while (g->first && g->d->error_count < 200) { Work *w = g->first; g->first = w->next; if (!g->first) g->last = NULL; if (w->fn->body) function(g, w->fn, w->self); }
+        while (g->first && g->d->error_count < 200) { Work *w = g->first; g->first = w->next; if (!g->first) g->last = NULL; if (w->fn->body) { g->like = w->like; g->by = w->by; function(g, w->fn, w->self); g->like = NULL; } }
         g->first = g->last = NULL;
         if (g->d->error_count || (!needed(g) && !g->first)) return;
     }
@@ -2214,6 +2231,7 @@ static void library_names(G *g, ModuleAst *m) {
     }
     for (int i = 0; i < m->path_count; ++i) {
         Expr *e = m->paths[i];
+        if (e->path_len > 1 && (eq(e->path_segs[0], "std") || eq(e->path_segs[0], "core") || eq(e->path_segs[0], "alloc")) && (g->h->fn(g->h->sema, NULL, e) || g->h->constant(g->h->sema, NULL, e))) continue;  /* it has its own name now */
         while (e->path_len > 2 && (eq(e->path_segs[0], "std") || eq(e->path_segs[0], "core"))) { ++e->path_segs; --e->path_len; }
         if (e->path_len == 2 && eq(e->path_segs[0], "fmt") && eq(e->path_segs[1], "Error")) { e->path_len = 0; e->kind = EXPR_IDENT; e->str_val = "FmtError"; }
         if (e->path_len == 3 && eq(e->path_segs[0], "cmp") && eq(e->path_segs[1], "Ordering")) { ++e->path_segs; --e->path_len; e->str_val = fmt(g, "Ordering::%s", e->path_segs[1]); }

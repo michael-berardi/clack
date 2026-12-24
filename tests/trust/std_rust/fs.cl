@@ -84,14 +84,14 @@ fn main() -> io::Result<()> {
         Ok(_) => println!("?"),
         Err(e) => println!("{} {:?} {:?}", e, e, e.raw_os_error()),
     }
-    println!("{:?}", fs::remove_dir(&dir).map_err(|e| e.kind()));
-    println!("{:?}", fs::create_dir(&dir).map_err(|e| e.kind()));
-    println!("{:?}", fs::read_to_string(&dir).map_err(|e| e.kind()));
+    println!("{:?}", fs::remove_dir(&dir).unwrap_err().kind());
+    println!("{:?}", fs::create_dir(&dir).unwrap_err().kind());
+    println!("{:?}", fs::read_to_string(&dir).unwrap_err().kind());
     fs::write(dir.join("bad"), [255u8, 254, 65])?;
-    println!("{:?}", fs::read_to_string(dir.join("bad")).map_err(|e| e.to_string()));
+    println!("{:?}", fs::read_to_string(dir.join("bad")).unwrap_err().to_string());
     fs::write(dir.join("s"), "text")?;
     fs::write(dir.join("s"), String::from("more text"))?;
-    println!("{}", fs::read_to_string(dir.join("s")).unwrap_or_default());
+    println!("{}", fs::read_to_string(dir.join("s"))?);
     fs::remove_file(dir.join("s"))?;
     println!("{} {}", dir.join("s").exists(), file.exists());
     println!("{}", dir.is_dir() && file.is_file() && !dir.join("x").is_dir());

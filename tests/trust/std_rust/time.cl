@@ -2,7 +2,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const WAIT: Duration = Duration::from_millis(1500);
 
-fn now_ms() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) }
+fn now_ms() -> u128 { match SystemTime::now().duration_since(UNIX_EPOCH) { Ok(d) => d.as_millis(), Err(_) => 0 } }
 
 fn main() {
     let d = Duration::from_secs(90) + Duration::from_millis(250);

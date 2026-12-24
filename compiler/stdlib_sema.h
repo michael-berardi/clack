@@ -116,6 +116,7 @@ static void std_names(Sema *s) {
             if (!e) continue;
             if (!clack_is_library_fn(full)) std_speaks(s,m->file_id);
             if (e->kind=='f' || e->kind=='c') continue;
+            if (eq(rest,"new") && (eq(e->name,"PathBuf") || eq(e->name,"OsString"))) rest="default";  /* `Path::new` takes something, `PathBuf::new` makes an empty one */
             rewrite_library(s,x,*rest?wrap(s,wrap(s,"",e->as,"::"),rest,""):e->as);
             if (!*rest) x->path_len=0;
         }

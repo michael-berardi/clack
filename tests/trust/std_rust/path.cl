@@ -9,7 +9,7 @@ impl Place {
     fn file(&self, name: &str) -> PathBuf { self.root().join(name) }
 }
 
-fn parent_of(p: &Path) -> Option<PathBuf> { p.parent().map(|p| p.to_path_buf()) }
+fn parent_of(p: &Path) -> Option<PathBuf> { match p.parent() { Some(p) => Some(p.to_path_buf()), None => None } }
 fn depth<P: AsRef<Path>>(p: P) -> usize { p.as_ref().components().count() }
 
 fn show(p: &Path) {
@@ -54,8 +54,8 @@ fn main() {
     println!("{:?} {:?}", other.root, other.name);
     println!("{:?} {}", parent_of(&full), depth("a/b/c"));
     println!("{} {}", depth(&full), depth(String::from("/a")));
-    if let Some(name) = full.file_name().and_then(|n| n.to_str()) { println!("name {}", name); }
-    let ext = full.extension().and_then(OsStr::to_str).unwrap_or("none");
+    if let Some(name) = full.file_name() { if let Some(name) = name.to_str() { println!("name {}", name); } }
+    let ext = match full.extension() { Some(e) => e.to_str().unwrap_or("none"), None => "none" };
     println!("{}", ext);
     if full.extension() == Some(OsStr::new("log")) { println!("a log"); }
     let mut all = vec![PathBuf::from("b"), PathBuf::from("a/z"), PathBuf::from("a-b"), PathBuf::from("a")];
@@ -68,6 +68,6 @@ fn main() {
     let os: OsString = full.clone().into_os_string();
     println!("{:?} {}", os, os.len());
     for a in Path::new("/a/b/c").ancestors() { println!("{}", a.display()); }
-    let joined: PathBuf = ["a", "b", "c"].iter().collect();
+    let mut joined = PathBuf::new(); for a in ["a", "b", "c"] { joined.push(a); }
     println!("{}", joined.display());
 }
