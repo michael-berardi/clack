@@ -1409,7 +1409,8 @@ int64_t clack_std_sock_set(int64_t h, int64_t what, int64_t v) {
 /* ---- locks ---- */
 static void must(int r, const char *what) { if (r) { fprintf(stderr, "clack: %s: %s\n", what, strerror(r)); abort(); } }
 /* A Mutex locks `one`, a RwLock `many`: only the first can be waited with. */
-typedef struct { bool shared; union { pthread_mutex_t one; pthread_rwlock_t many; }; } Lock;
+/* `alone`: who has it may change what is in it; `late`: it was taken after the panic; `bad`: a task panicked while it had it. */
+typedef struct { bool shared, alone, late; atomic_bool bad; union { pthread_mutex_t one; pthread_rwlock_t many; }; } Lock;
 static Lock *lock_of(int64_t m) { return (Lock *)(intptr_t)m; }
 int64_t clack_std_lock_new(bool shared) {
     Lock *l = clack_calloc(1, sizeof *l);
@@ -1426,10 +1427,18 @@ bool clack_std_lock_take(int64_t m, int64_t alone, bool wait) {
           : (wait ? pthread_rwlock_rdlock(&l->many) : pthread_rwlock_tryrdlock(&l->many));
     if (!wait && (r == EBUSY || r == EDEADLK)) return false;
     must(r, "cannot take a lock");
+    if (!l->shared || alone) { l->alone = true; l->late = clack_panicking != 0; }
     held(m, clack_std_lock_give, true);
     return true;
 }
-void clack_std_lock_give(int64_t m) { Lock *l = lock_of(m); held(m, NULL, false); must(l->shared ? pthread_rwlock_unlock(&l->many) : pthread_mutex_unlock(&l->one), "cannot give a lock back"); }
+void clack_std_lock_give(int64_t m) {
+    Lock *l = lock_of(m); held(m, NULL, false);
+    if (l->alone) { if (clack_panicking && !l->late) atomic_store(&l->bad, true); l->alone = false; }
+    must(l->shared ? pthread_rwlock_unlock(&l->many) : pthread_mutex_unlock(&l->one), "cannot give a lock back");
+}
+/* Whether a task panicked while it had this lock; `forget`: that is over. */
+bool clack_std_lock_bad(int64_t m, bool forget) { Lock *l = lock_of(m); return forget ? atomic_exchange(&l->bad, false) : atomic_load(&l->bad); }
+bool clack_std_panicking(void) { return clack_panicking != 0; }
 void clack_std_lock_drop(int64_t m) {
     Lock *l = lock_of(m);
     if (l->shared) pthread_rwlock_destroy(&l->many); else pthread_mutex_destroy(&l->one);

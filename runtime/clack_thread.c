@@ -692,6 +692,7 @@ static void op_panicked(const char *message) {
     free(s->task->panic);
     s->task->panic = clack_alloc(n);
     memcpy(s->task->panic, message, n);
+    clack_panicking = 1;  /* until the thread ends */
     if (!clack_half_done) {
         clack_half_done = 1;
         for (ClackKept *k; (k = clack_kept);) { clack_kept = k->up; if (k->at) k->end(k->at); }
