@@ -1,0 +1,15 @@
+Err("e")
+None
+Err("Bad")
+Ok(())
+None
+[Err("e"), Ok(())]
+[None, Some(())]
+Some(()) None
+Ok(())
+Ok(())
+Ok(()) Some(())
+()
+1
+Err("e")
+true
