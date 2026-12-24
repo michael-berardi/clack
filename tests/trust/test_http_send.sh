@@ -9,7 +9,7 @@ command -v openssl >/dev/null || { echo "skip: no openssl to make a certificate"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/clack-http.XXXXXX"); server=""
 trap '[ -z "$server" ] || { kill "$server" 2>/dev/null; wait "$server" 2>/dev/null || true; }; rm -rf "$tmp"' EXIT
 export CLACK_CACHE_DIR="$tmp/cache" ASAN_OPTIONS=detect_leaks=0
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 -keyout "$tmp/key" -out "$tmp/cert" 2>/dev/null
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -nodes -days 1 -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 -keyout "$tmp/key" -out "$tmp/cert" 2>/dev/null
 python3 "$root/tests/trust/http_server.py" "$tmp/cert" "$tmp/key" > "$tmp/ports" & server=$!
 for _ in $(seq 100); do [ -s "$tmp/ports" ] && break; sleep 0.1; done
 read -r port tls < "$tmp/ports"
