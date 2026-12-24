@@ -1,0 +1,1 @@
+fn keep(s: &mut String, f: impl Fn(char) -> bool) { s.retain(|c| f(c)); } fn keep2(s: &mut String, f: &dyn Fn(char) -> bool) { s.retain(|c| f(c)); } fn main() { let mut t = String::from("ééab"); keep(&mut t, |c| c != 'a'); keep2(&mut t, &|c| c != 'b'); println!("{}", t); }

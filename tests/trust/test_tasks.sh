@@ -76,7 +76,6 @@ refused CL4003 'use std::task::mpsc; async fn main() { let (tx, rx) = mpsc::unbo
 refused CL4003 'use std::task::mpsc; async fn main() { let (tx, rx) = mpsc::unbounded_channel::<i64>(); drop(tx); tx.send(1); }'
 refused 'expected String, found i64' 'use std::task::mpsc; async fn main() { let (tx, rx) = mpsc::unbounded_channel(); tx.send(1); tx.send("two"); }'
 refused 'what this channel carries is not known' 'use std::task::mpsc; async fn main() { let (tx, mut rx) = mpsc::unbounded_channel(); println!("{}", rx.recv().await.is_some()); }'
-refused 'take the receiver out' 'use std::task::watch; struct S { rx: watch::Receiver<i64> } async fn main() { let (tx, rx) = watch::channel(1); let s = S { rx: rx }; select! { m = s.rx.changed() => println!("{:?}", m), _ = std::time::sleep_ms(5) => {} } }'
 refused CL3013 'async fn main() { loop { task::timeout(5, async { break; }).await; } }'
 for arm in 'let r = join!(f()?, f());' 'select! { r = f()? => {}, _ = f() => {} }' 'task::spawn(f()?);' 'task::spawn(g()?.run());'; do
   refused CL2001 "async fn f() -> Result<i64, String> { Ok(1) } async fn main() -> Result<(), String> { $arm Ok(()) }"

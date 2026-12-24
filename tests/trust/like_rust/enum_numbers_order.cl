@@ -1,0 +1,1 @@
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)] #[repr(i16)] pub enum Lv { Lo = 10, Hi = 1 } mod m { #[derive(Clone, Copy)] pub enum Lv { Lo = 7, #[allow(dead_code)] X = 9 } } fn main() { println!("{} {:?} {} {}", Lv::Lo < Lv::Hi, Lv::Lo.cmp(&Lv::Hi), Lv::Lo as i16, m::Lv::Lo as i16); let mut v = vec![Lv::Hi, Lv::Lo]; v.sort(); println!("{:?}", v); }

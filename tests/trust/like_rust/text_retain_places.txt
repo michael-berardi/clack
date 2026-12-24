@@ -1,0 +1,6 @@
+RefCell { value: "12" }
+{1: "w"}
+yz
+éé 4
+helo ['h', 'e', 'l', 'o']
+Some("k")
