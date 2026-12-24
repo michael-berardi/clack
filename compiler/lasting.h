@@ -16,7 +16,7 @@ static bool type_lasts(const SemaProgram *p,const TypeExpr *t,int deep) {
     if (clack_is_sync_type(t->name) || eq(t->name,"Json") || eq(t->name,"JoinHandle")) return false;
     for (int i=0;i<t->arg_count;i++) if (!type_lasts(p,t->args[i],deep+1)) return false;
     Item *it=type_named(p,t->name); if (!it) return true;
-    if (it->on_drop || (strstr(t->name,"__std") && !starts(t->name,"Duration"))) return false;
+    if (it->on_drop || ((it->span.file_id==p->library_file || it->span.file_id==p->traits_file) && !starts(t->name,"Duration") && !starts(t->name,"Ordering") && !starts(t->name,"PhantomData"))) return false;
     for (int i=0;i<it->field_count;i++) if (!type_lasts(p,it->fields[i].type,deep+1)) return false;
     for (int i=0;i<it->variant_count;i++) {
         EnumVariant *v=&it->variants[i];

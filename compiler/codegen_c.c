@@ -3138,7 +3138,17 @@ static bool changes(CG *g,Expr *e,const Watch *w,bool value) {
     return false;
 }
 static bool has_refs(CG *g,Text t,int deep);
-static bool field_refs(CG *g,StructField *f,int n,int deep) { for (int i=0;i<n;i++) if (has_refs(g,type(g,f[i].type),deep+1)) return true; return false; }
+/* The same of a type as it is written: `&'static T` refers to what lasts. */
+static bool written_refs(CG *g,TypeExpr *t,int deep) {
+    if (t && t->kind==TY_REF && t->lasts && !t->is_mut) return false;
+    if (t && (t->kind==TY_TUPLE || t->kind==TY_ARRAY || t->kind==TY_SLICE || (t->kind==TY_NAMED && t->arg_count)) && deep<32) {
+        if (t->inner && written_refs(g,t->inner,deep+1)) return true;
+        for (int i=0;i<t->arg_count;i++) if (t->args[i]->kind!=TY_INFER && written_refs(g,t->args[i],deep+1)) return true;
+        return false;
+    }
+    return has_refs(g,type(g,t),deep);
+}
+static bool field_refs(CG *g,StructField *f,int n,int deep) { for (int i=0;i<n;i++) if (written_refs(g,f[i].type,deep+1)) return true; return false; }
 static bool has_refs(CG *g,Text t,int deep) {
     static _Thread_local Text in[34];  /* what is being looked into: a type that holds itself adds nothing by that */
     if (!t || deep>32) return true;
@@ -3150,7 +3160,7 @@ static bool has_refs(CG *g,Text t,int deep) {
     Item *it=user_type(g,t); if (!it) return false;
     if (field_refs(g,it->fields,it->field_count,deep)) return true;
     for (int i=0;i<it->variant_count;i++) { EnumVariant *v=&it->variants[i];
-        for (int j=0;j<v->tuple_count;j++) if (has_refs(g,type(g,v->tuple_types[j]),deep+1)) return true;
+        for (int j=0;j<v->tuple_count;j++) if (written_refs(g,v->tuple_types[j],deep+1)) return true;
         if (field_refs(g,v->struct_fields,v->struct_field_count,deep)) return true; }
     return false;
 }

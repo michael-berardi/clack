@@ -706,6 +706,7 @@ typedef struct SemaProgram {
      * `externs` as in all_extern_fns. `variants` only says whether there is one. */
     NameIndex fns, types, methods, externs, variants;
     struct Method { Item *impl, *fn; } *method;
+    int library_file, traits_file;  /* the library's own sources, or below 0 */
 } SemaProgram;
 
 /* ---- Type parameters and traits (generic.c) ----

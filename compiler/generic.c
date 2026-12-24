@@ -2947,7 +2947,10 @@ static Item *const_copy(G *g, struct Site *s, Span at) {
     n->check_only = only_checked(g, self); n->module = NULL;
     n->value_type = inst(g, s->fn->value_type, u); n->init_expr = copy_expr(g, s->fn->init_expr, u, false);
     if (!n->init_expr) {  /* of a stand-in: any value will do */
-        T *t = plain(n->value_type); Expr *e = n->init_expr = node(g, text(t) ? EXPR_STR : is_float(t->name) ? EXPR_FLOAT : is(t, "bool") ? EXPR_BOOL : EXPR_INT, at); e->str_val = "";
+        T *t = plain(n->value_type), *all = resolve(n->value_type); Expr *e;
+        if (t->kind != TY_NAMED || (all->kind == TY_REF && !text(t))) {
+            e = n->init_expr = node(g, EXPR_MACRO_CALL, at); e->method_name = e->str_val = "panic"; Expr *say = node(g, EXPR_STR, at); say->str_val = ""; ADD(e->args, e->arg_count, say);
+        } else e = n->init_expr = node(g, text(t) ? EXPR_STR : is_float(t->name) ? EXPR_FLOAT : is(t, "bool") ? EXPR_BOOL : EXPR_INT, at); e->str_val = "";
     }
     ADD(g->consts, g->const_count, n);
     T *was = g->self; g->self = self; Env *env = g->env; g->env = NULL;

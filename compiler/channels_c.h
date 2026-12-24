@@ -77,6 +77,16 @@ static Text sync_gives(CG *g,Text s,Text t) {
 /* Whether a value of this type has the end of a channel in it, a reference, or a receiver that knows how far it has read. */
 typedef enum { ENDS, REFERENCES, READERS } Inside;
 typedef struct Seen_type { Text type; struct Seen_type *next; } Seen_type;
+static bool inside(CG *g,Text t,Inside what,Seen_type **seen);
+/* A type as it is written: `&'static T` refers to what is there as long as the program runs. */
+static bool inside_written(CG *g,TypeExpr *t,Inside what,Seen_type **seen) {
+    if (!t || what!=REFERENCES) return inside(g,type(g,t),what,seen);
+    if (t->kind==TY_REF && t->lasts && !t->is_mut) return false;
+    if (t->kind!=TY_TUPLE && t->kind!=TY_ARRAY && t->kind!=TY_SLICE && !(t->kind==TY_NAMED && t->arg_count)) return inside(g,type(g,t),what,seen);
+    if (t->inner && inside_written(g,t->inner,what,seen)) return true;
+    for (int i=0;i<t->arg_count;i++) if (inside_written(g,t->args[i],what,seen)) return true;
+    return false;
+}
 static bool inside(CG *g,Text t,Inside what,Seen_type **seen) {
     if (!t) return false;
     if (*t=='&') return what==REFERENCES;
@@ -87,11 +97,11 @@ static bool inside(CG *g,Text t,Inside what,Seen_type **seen) {
     if (!it) return false;
     for (Seen_type *s=*seen;s;s=s->next) if (eq(s->type,t)) return false;
     Seen_type *s=arena_alloc(&g->mem,sizeof *s); *s=(Seen_type){t,*seen}; *seen=s;
-    for (int i=0;i<it->field_count;i++) if (inside(g,type(g,it->fields[i].type),what,seen)) return true;
+    for (int i=0;i<it->field_count;i++) if (inside_written(g,it->fields[i].type,what,seen)) return true;
     for (int i=0;i<it->variant_count;i++) {
         EnumVariant *v=&it->variants[i];
-        for (int j=0;j<v->tuple_count;j++) if (inside(g,type(g,v->tuple_types[j]),what,seen)) return true;
-        for (int j=0;j<v->struct_field_count;j++) if (inside(g,type(g,v->struct_fields[j].type),what,seen)) return true;
+        for (int j=0;j<v->tuple_count;j++) if (inside_written(g,v->tuple_types[j],what,seen)) return true;
+        for (int j=0;j<v->struct_field_count;j++) if (inside_written(g,v->struct_fields[j].type,what,seen)) return true;
     }
     return false;
 }

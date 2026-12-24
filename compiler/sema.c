@@ -653,6 +653,8 @@ static bool two_texts(char *a,char *b) { return a && b && ((!strcmp(a,"&String")
 static bool also_ref(const Expr *e,char *t,char *other) { return t && other && *t!='&' && *other=='&' && strncmp(other,"&mut ",5) && eq(deref(other),t) && refers(e); }
 /* `&[T; 2]` next to a `&[T; 3]` or a `&[T]`: `&[T]`. Anything else stays a. */
 static char *as_slices(Sema *s,char *a,char *b) {
+    if (eq(b,"&[();0]") && a && !strncmp(a,"&[",2)) { char *t=a; a=b; b=t; }  /* `&[]` */
+    if (eq(a,"&[();0]") && b && !strncmp(b,"&[",2)) { char *y=strrchr(b,';'); if (!y) return b; size_t n=(size_t)(y-b); b=arena_strndup(s->a,b,n+1); b[n]=']'; return b; }
     char *x=a && !strncmp(a,"&[",2)?strrchr(a,';'):NULL,*y=b && !strncmp(b,"&[",2)?strrchr(b,';'):NULL;
     if (!x || (y && !strcmp(x,y)) || !b || strncmp(a,b,(size_t)(x-a)) || (!y && strcmp(b+(x-a),"]"))) return a;
     size_t n=(size_t)(x-a); a=arena_strndup(s->a,a,n+1); a[n]=']'; return a;
@@ -2713,10 +2715,10 @@ static void traits_of_language(Sema *s,bool methods) {
     uint32_t std=(uint32_t)text.len;
     for (int i=0;s->std_used && std_text[i];i++) sb_push_str(&text,std_text[i]);
     int id=sourceset_add_memory(s->ss,"clack/traits.cl",text.data,text.len);
-    s->traits_file=id;
+    s->traits_file=s->p->traits_file=id;
     sb_free(&text);
     TokenList ts={0}; ModuleAst *m=NULL;
-    s->library_file=id;
+    s->library_file=s->p->library_file=id;
     if (clack_lex(s->a,&s->ss->files[id],false,&ts,s->d)) { if (s->std_used) std_tokens(s,&ts,std); m=clack_parse(s->a,&ts,id,NULL,s->d); }
     clack_token_list_free(&ts);
     if (!m) return;
@@ -2740,7 +2742,7 @@ static void traits_of_language(Sema *s,bool methods) {
 }
 bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
                       const char *base_dir, const PackageSet *packages, SemaProgram *out_prog, DiagList *diags) {
-    *out_prog=(SemaProgram){0};
+    *out_prog=(SemaProgram){.library_file=-2,.traits_file=-2};
     if (!root_mod) return false;
     Sema s={.a=arena,.ss=ss,.d=diags,.p=out_prog,.current=-1,.base_dir=base_dir?base_dir:".",.library_file=-2,
         .packages=packages && packages->n?packages:NULL};
