@@ -2217,7 +2217,7 @@ impl Condvar {
     pub fn notify_one(&self) { clack_std_cond_wake(self.c, false); }
     pub fn notify_all(&self) { clack_std_cond_wake(self.c, true); }
     pub fn wait<T>(&self, g: MutexGuard<T>) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_cond_wait(self.c, g.m, -1); Ok(g) }
-    pub fn wait_timeout<T>(&self, g: MutexGuard<T>, d: Duration) -> Result<(MutexGuard<T>, WaitTimeoutResult), PoisonError<MutexGuard<T>>> {
+    pub fn wait_timeout<T>(&self, g: MutexGuard<T>, d: Duration) -> Result<(MutexGuard<T>, WaitTimeoutResult), PoisonError<(MutexGuard<T>, WaitTimeoutResult)>> {
         let ns = match std__in_ns(d) { Some(n) => n, None => 9223372036854775807 };
         let woken = clack_std_cond_wait(self.c, g.m, ns);
         Ok((g, WaitTimeoutResult { out: !woken }))

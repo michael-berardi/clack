@@ -1506,7 +1506,7 @@ static char *field_path(Lower *l,Expr *e) {
 static char *numbered(Lower *l,int i) { char *n=arena_alloc(l->a,12); snprintf(n,12,"%d",i); return n; }
 bool clack_mutates_receiver(const char *n) {
     static const char *const methods[]={"push","push_str","write_fmt","pop","insert","set","remove","clear","append",
-        "extend","sort","sort_unstable","swap_remove","reverse","truncate","resize","reserve","swap","get_mut","iter_mut","as_mut_slice","forget__",NULL};
+        "extend","sort","sort_unstable","swap_remove","reverse","truncate","resize","reserve","swap","get_mut","iter_mut","as_mut_slice","forget__","get_or_insert_with","get_or_insert",NULL};
     for (int i=0;methods[i];i++) if (eq(n,methods[i])) return true;
     return false;
 }
@@ -3142,6 +3142,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             if (gives && may_hold_ref) {  /* what it found in an argument is not lent by the argument */
                 payload=0; bool told=false; for (int j=0;j<known->attr_count;j++) told|=eq(known->attrs[j].name,"fresh");  /* a text of its own, whatever its type says */
                 told|=only_str(known->ret_type) && known->body && !clack_only_views(known->texts);  /* it returns copies */
+                told|=known->ret_type && type_static(bc->l->s,known->ret_type,true);  /* `-> &'static str`: only what `gives` says of the body */
                 for (int k=0;k<known->param_count;k++) told|=gives[k]!=0;
                 for (int k=0;k<given_count;k++) {
                     int how=given[k].index<known->param_count?gives[given[k].index]:ITSELF;

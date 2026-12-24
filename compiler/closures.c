@@ -745,6 +745,7 @@ static void bind(X *x,const Param *p,Pattern *q,int refs,Elem v,bool lent,const 
     }
     TypeExpr *t=p?p->type:NULL;
     if (lent && t && !p->once) t=t->kind==TY_REF?t->inner:NULL;
+    if (lent && q->kind==PAT_IDENT && !q->is_mut && plain_ident(v.e)) t=NULL;  /* `|t: &String|` only looks at it: a `let` of that type would take it */
     if (t && !whole_type(t)) t=NULL;
     if (q->kind==PAT_WILDCARD) { if (!v.two && !plain_ident(v.e)) run(x,v.e); return; }
     if (q->kind==PAT_IDENT && !q->is_mut && !t && !refs && !v.two) {
@@ -975,6 +976,7 @@ static Chain *chain(X *x,Expr *e) {
             if (of) { before(x,s->list,false,NULL,un(x,TOK_AMP,of,false)); before(x,s->state,true,NULL,num(x,0,"usize")); }
             else {  /* taken from the end, so it is turned round first */
                 if (iterates(x,f)) f=collected(x,chain(x,f));
+                else { char *t=x->v->type_of(x->v->sema,f); if (t && *t=='[') f=path_fn(x,"Vec","from",f); }  /* an array cannot get shorter */
                 before(x,s->list,true,NULL,f); s->state=NULL; Expr *cur=x->cur; x->cur=x->home->ahead; run(x,method(x,id(x,s->list),"reverse",NULL,NULL)); x->cur=cur;
             }
         }
@@ -1606,7 +1608,7 @@ static bool expand_list(const ClosureEnv *v,Expr *e) {
 }
 static Expr *slot_of(X *x,const char *map,const char *key) { return un(x,TOK_AMP,two(x,EXPR_INDEX,TOK_EOF,un(x,TOK_STAR,id(x,map),false),un(x,TOK_AMP,id(x,key),false)),true); }
 static bool expand_entry(const ClosureEnv *v,Expr *e) {
-    static const char *const names[]={"or_insert","or_insert_with","or_default",NULL};
+    static const char *const names[]={"or_insert","or_insert_with","or_insert_with_key","or_default",NULL};
     if (e->kind!=EXPR_METHOD_CALL || !one_of(e->method_name,names)) return false;
     X *x=start(v,e); Expr *on=receiver(e),*change=NULL;
     if (on && on->kind==EXPR_METHOD_CALL && eq(on->method_name,"and_modify") && on->arg_count==1) { change=on->args[0]; on=receiver(on); }
@@ -1617,7 +1619,8 @@ static bool expand_entry(const ClosureEnv *v,Expr *e) {
     Expr *value=NULL,*none=block(x),*cur=x->cur;
     if (eq(e->method_name,"or_insert") && !simple(e->args[0])) { char *k=fresh(x,"value"); let(x,k,false,NULL,e->args[0]); value=id(x,k); }
     x->cur=none;
-    if (!value) value=!e->arg_count?fn(x,"%default",NULL):eq(e->method_name,"or_insert")?e->args[0]:apply(x,own_captures(x,e->args[0]),NULL,0,false);
+    Elem looked={un(x,TOK_AMP,id(x,key),false),NULL,NULL};
+    if (!value) value=!e->arg_count?fn(x,"%default",NULL):eq(e->method_name,"or_insert")?e->args[0]:apply(x,own_captures(x,e->args[0]),&looked,eq(e->method_name,"or_insert_with_key"),false);
     run(x,method(x,id(x,map),"insert",un(x,TOK_AMP,id(x,key),false),value)); x->cur=cur;
     Expr *some_there=NULL;
     if (change) {
@@ -1647,7 +1650,7 @@ static bool expand_other(const ClosureEnv *v,Expr *e) {
         x->first.ahead->tail_expr=when(x,fn(x,"%is_eq",id(x,a)),b,with_tail(x,id(x,a))); if (!x->failed) become(e,x->first.ahead); return true;
     }
     if ((eq(n,"then") || eq(n,"then_some")) && e->arg_count==1 && (eq(n,"then_some") || callable(x,e->args[0])) && from_library(x,e)) {
-        const char *t=v->type_of(v->sema,receiver(e)); if (!eq(t,"bool")) return false;
+        const char *t=v->type_of(v->sema,receiver(e)); if (!eq(t,"bool") && !(eq(t,"_") && (eq(n,"then_some") || closure_of(x,e->args[0])))) return false;
         char *c=fresh(x,"given"); let(x,c,false,NULL,receiver(e)); Expr *b=block(x),*cur=x->cur,*r;
         if (eq(n,"then_some")) { char *k=fresh(x,"value"); let(x,k,false,NULL,e->args[0]); r=id(x,k); }
         else { Expr *f=own_captures(x,e->args[0]); x->cur=b; r=apply(x,f,NULL,0,false); }

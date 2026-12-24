@@ -360,7 +360,8 @@ static char *type_inner(Sema *s,TypeExpr *t) {
     case TY_REF: return wrap(s,t->is_mut?"&mut ":"&",type(s,t->inner),"");
     case TY_ARRAY: {
         if (t->array_len<0) error(s,"CL3003",t->span,"the length of an array is a number, or a constant of the same file that is one",t->name);
-        char end[40]; snprintf(end,sizeof(end),";%lld]",(long long)t->array_len);
+        TypeExpr *n=t->arg_count?t->args[0]:NULL; while (n && n->kind==TY_INFER) n=n->inner;  /* generic.c has the length there */
+        char end[40]; snprintf(end,sizeof(end),";%lld]",n && n->kind==TY_NAMED && isdigit((unsigned char)*n->name)?atoll(n->name):(long long)t->array_len);
         return wrap(s,"[",type(s,t->inner),end);
     }
     case TY_SLICE: return wrap(s,"[",type(s,t->inner),"]");
@@ -541,7 +542,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
         if ((e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && e->tail_expr) check_type(s,e->tail_expr,want,e->tail_expr->resolved_type);
         e->resolved_type=want; return;
     }
-    if (*want=='&' && strncmp(want,"&mut ",5) && *got!='&' && eq(deref(want),got) && refers(e)) return;
+    if (*want=='&' && strncmp(want,"&mut ",5) && *got!='&' && (eq(deref(want),got) || (eq(got,"Vec") && want[1]=='[') || (eq(got,"String") && eq(want,"&str"))) && refers(e)) return;
     if (e->kind==EXPR_LOOP && e->exit_count && (integer(want) || eq(want,"f32"))) {
         for (int i=0;i<e->exit_count;i++) check_type(s,e->exits[i],want,e->exits[i]->resolved_type);
         e->resolved_type=want; return;
@@ -617,7 +618,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     error(s,"CL3003",e->span,msg,NULL);
 }
 /* `text + &more` and `text += &more` only read what they add. */
-static bool text_name(char *t) { return eq(t,"String") || eq(t,"str") || eq(t,"&str"); }
+static bool text_name(const char *t) { return eq(t,"String") || eq(t,"str") || eq(t,"&str"); }
 static bool adds_text(Expr *e,char *a,char *b) {
     if ((e->op!=TOK_PLUS && e->op!=TOK_PLUSEQ) || !eq(a,"String") || *b!='&') return false;
     while (*b=='&') b=deref(b);
@@ -669,6 +670,7 @@ static bool takes_one(Sema *s,const char *n) {
     return m->takers[at]!=NULL;
 }
 static bool const_named(Sema *s,const char *name) { return name && resolve(s,s->p->all_consts,s->p->const_count,NULL,name).fits; }
+static TypeExpr *matched(Sema *,Expr *);
 static void bind(Sema *s,char *name,char *t,Span sp,bool mut) {
     if (!name || eq(name,"_")) return;
     if (s->contract) {
@@ -856,20 +858,25 @@ static void constant_pattern(Sema *s,Pattern *p) {
     if (f.fits==1 && f.item->kind==ITEM_CONST && f.item->init_expr) as_pattern(s,p,f.item->init_expr,f.item,0);
 }
 static bool in_program(Sema *,const char *);
-static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
+/* `full`: all of the type, where it is known; `t` leaves out what is in an Option or a tuple. */
+static TypeExpr *found_out(TypeExpr *t) { while (t && t->kind==TY_INFER) t=t->inner; return t; }
+static void pattern(Sema *s,Pattern *p,char *t,TypeExpr *full,bool matching,bool mut) {
     if (!p || !enter(s,p->span)) return;
+    full=found_out(full);
+    if (full && (!t || eq(t,"_"))) t=type(s,full);
+    TypeExpr *inside=full; while (inside && inside->kind==TY_REF) inside=found_out(inside->inner);
     if (matching) constant_pattern(s,p);
     bool lent=t && !strncmp(t,"&mut ",5) && !shared_way(t);  /* seen through a `&mut`, each part is one as well */
     bool before=s->through_ref,mut_before=s->through_mut;
     if (t && *t=='&') { if (strncmp(t,"&mut ",5)) s->through_ref=true; else s->through_mut=true; }
-    if (p->kind==PAT_OR) for (int i=0;i<p->sub_count;i++) pattern(s,p->subpats[i],t,matching,mut);
-    else if (p->kind==PAT_REF) pattern(s,p->subpats[0],deref(t),matching,mut);
+    if (p->kind==PAT_OR) for (int i=0;i<p->sub_count;i++) pattern(s,p->subpats[i],t,full,matching,mut);
+    else if (p->kind==PAT_REF) pattern(s,p->subpats[0],deref(t),full && full->kind==TY_REF?full->inner:NULL,matching,mut);
     else if (p->kind==PAT_REST) error(s,"CL3003",p->span,"`..` cannot stand here",NULL);
     else if (p->kind==PAT_AT) {
         if (matching && const_named(s,p->name)) error(s,"CL5001",p->span,"pattern binding shadows a constant",p->name);
         if (lent && names_below(p)) error(s,"CL4004",p->span,"`@` would name the same thing twice, and it could be changed through both names",p->name);
         bind(s,p->name,t,p->span,mut||p->is_mut);
-        if (p->subpats[0]->kind!=PAT_REST) pattern(s,p->subpats[0],t,matching,mut);
+        if (p->subpats[0]->kind!=PAT_REST) pattern(s,p->subpats[0],t,full,matching,mut);
     } else if (p->kind==PAT_SLICE) {
         char *held=deref(t); while (held && *held=='&') held=deref(held);
         char *each=element_of(s,held); int rests=0;
@@ -882,7 +889,7 @@ static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
                 if (lent) error(s,"CL3008",part->span,"the rest of a slice cannot be named through a `&mut`; use the indices",part->name);
                 part->has_rest=!lent && t && *t=='&';  /* a part of what is lent, and no copy of it */
                 bind(s,part->name,part->has_rest?*each && !eq(each,"_")?wrap(s,"&[",each,"]"):"&Vec":held && *held=='['?wrap(s,"[",element_of(s,held),"]"):"_",part->span,false);
-            } else pattern(s,part,each,matching,mut);
+            } else pattern(s,part,each,NULL,matching,mut);
         }
         if (rests>1) error(s,"CL3003",p->span,"`..` can stand once in a pattern",NULL);
     } else {
@@ -922,15 +929,19 @@ static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
             if (!v && s->env && eq(s->env->name,p->name)) { s->env->refers=s->through_ref; s->env->lent_mut=s->through_mut; }
         }
         Item *st=p->kind==PAT_STRUCT?FIND(struct,eq(variant(p),"Self") && s->self?s->self:variant(p)):NULL;
+        if (p->kind==PAT_TUPLE && inside && inside->kind==TY_TUPLE) spread(s,p,inside->arg_count);
         for (int i=0;i<p->sub_count;i++) {
-            char *sub="_";
+            char *sub="_"; TypeExpr *all=NULL;
+            if (p->kind==PAT_TUPLE && inside && inside->kind==TY_TUPLE && i<inside->arg_count) all=inside->args[i];
+            else if (!v && !st && !i && inside && inside->kind==TY_NAMED && (eq(inside->name,"Option") || eq(inside->name,"Result"))) { int at=eq(last(variant(p)),"Err"); if (at<inside->arg_count) all=inside->args[at]; }
+            if (all) sub=type(s,all);
             if (v && i<v->tuple_count) sub=type(s,v->tuple_types[i]);
             if (v && p->field_names) for (int j=0;j<v->struct_field_count;j++)
                 if (eq(v->struct_fields[j].name,p->field_names[i])) sub=type(s,v->struct_fields[j].type);
             if (st && p->field_names) for (int j=0;j<st->field_count;j++)
                 if (eq(st->fields[j].name,p->field_names[i])) sub=type(s,st->fields[j].type);
             if (lent && *sub!='&') sub=wrap(s,"&mut ",sub,"");
-            pattern(s,p->subpats[i],sub,matching,mut);
+            pattern(s,p->subpats[i],sub,all,matching,mut);
         }
     }
     s->through_ref=before; s->through_mut=mut_before;
@@ -1166,7 +1177,7 @@ static bool covers(Sema *s,Pattern **pats,int count,char *t,TypeExpr *whole,char
         Pattern **row=arena_alloc(s->a,sizeof(*row)); row[0]=pats[i];
         add_flat(&c,&m,row,1);
     }
-    char *types[1]={t?t:"_"}; if (whole) { char *full=column(&c,whole),*bare=types[0]; while (bare && *bare=='&') bare=deref(bare); if (eq(full,bare)) types[0]=full; }
+    char *types[1]={t?t:"_"}; if (whole) { char *full=column(&c,whole),*bare=types[0]; while (bare && *bare=='&') bare=deref(bare); if (eq(full,bare) || (eq(bare,"_") && whole->kind==TY_TUPLE)) types[0]=full; }
     bool all=covered(&c,&m,types,1);
     if (missing) snprintf(missing,size,"%s",c.budget<=0?"the patterns are too many to check; add `_`":*c.missing?c.missing:"_");
     return all;
@@ -1663,11 +1674,11 @@ static bool builtin_call(Sema *s,Expr *target,const char *name) {
 }
 static void check_format(Sema *s,Expr *e) {
     if (!e->arg_count || !e->args[0] || e->args[0]->kind!=EXPR_STR) return;
-    int slots=0;
-    for (const char *p=e->args[0]->str_val;p && *p;p++) {
+    int slots=0; const char *text=e->args[0]->str_val,*over=text?text+(e->args[0]->str_len?(size_t)e->args[0]->str_len:strlen(text)):NULL;
+    for (const char *p=text;p && p<over;p++) {
         if ((*p=='{' || *p=='}') && p[1]==*p) { p++; continue; }
         if (*p!='{') continue;
-        const char *end=strchr(p+1,'}');
+        const char *end=memchr(p+1,'}',(size_t)(over-p-1));
         if (!end) break;
         if (p[1]=='}' || p[1]==':') slots++;
         else return; /* named or positional formatting */
@@ -2013,7 +2024,7 @@ static char *block(Sema *s,Expr *e) {
             char *decl=st->let_type?type(s,st->let_type):init;
             to_make(s,st->let_init,st->let_type,false);
             check_type(s,st->let_init,decl,init);
-            pattern(s,st->let_pat,unknown(decl)?init:decl,false,st->let_mut);
+            pattern(s,st->let_pat,unknown(decl)?init:decl,st->let_pat && st->let_pat->kind!=PAT_IDENT?matched(s,st->let_init):NULL,false,st->let_mut);
             if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && !covers(s,&st->let_pat,1,unknown(decl)?init:decl,st->let_init?st->let_init->known:NULL,NULL,0))
                 error(s,"CL3004",st->let_pat->span,"this pattern does not match every value; use `let .. else`, `if let` or `match`",NULL);
             bool any=false;
@@ -2082,6 +2093,8 @@ static char *task_body(Sema *s,Expr *e) {
     s->here=around; s->loop=loops; s->env=save;
     return "fn";
 }
+/* A text, however many references there are to it: `==` looks through them on both sides. */
+static bool text_behind(const char *t) { while (t && *t=='&' && !text_name(t)) t+=!strncmp(t,"&mut ",5)?5:1; return text_name(t); }
 static char *infer(Sema *s,Expr *e) {
     char *a,*b,*name=ename(e);
     Binding *save=s->env;
@@ -2105,7 +2118,7 @@ static char *infer(Sema *s,Expr *e) {
             error(s,"CL3008",e->span,"`&mut` of what is not `mut`","Use let mut or a mutable reference.");
         if (e->op==TOK_AMP) return wrap(s,e->is_mut_ref?"&mut ":"&",a,"");
         if (e->op==TOK_STAR && a==ADDRESS) { clack_no_star(s->d,e); return "_"; }
-        if (e->op==TOK_STAR) return deref(a);
+        if (e->op==TOK_STAR) return eq(a,"String") && !refers(operand(e))?"str":deref(a);
         if (e->op==TOK_MINUS || e->op==TOK_BANG || e->op==TOK_TILDE) { Expr **of=e->rhs?&e->rhs:&e->lhs; return number_behind(s,of,a); }
         if (e->op==TOK_MINUS && eq(a,"bool")) error(s,"CL3003",e->span,"expected numeric operand",NULL);
         return a;
@@ -2124,7 +2137,7 @@ static char *infer(Sema *s,Expr *e) {
             else {
                 int was=s->d->error_count;
                 bool same=e->op==TOK_EQEQ || e->op==TOK_NEQ;
-                if (!(same && ((a_list(a) && a_list(b)) || json_type(s,deref(a)) || json_type(s,deref(b))))) check_type(s,e->rhs,a,adds_text(e,a,b) || (same && text_name(a) && text_name(b))?a:b);  /* a Vec, a slice and an array compare; code generation looks at what is in them. A JSON value equals text, a number or a bool */
+                if (!(same && ((a_list(a) && a_list(b)) || json_type(s,deref(a)) || json_type(s,deref(b))))) check_type(s,e->rhs,a,adds_text(e,a,b) || (same && text_behind(a) && text_behind(b))?a:b);  /* a Vec, a slice and an array compare; code generation looks at what is in them. A JSON value equals text, a number or a bool */
                 if (s->d->error_count>was && integer(a)) settle(s,e->lhs,b);
             }
         }
@@ -2224,6 +2237,7 @@ static char *infer(Sema *s,Expr *e) {
         Expr *len=e->rhs?e->rhs:e->arg_count>1?e->args[1]:NULL;
         if (e->kind==EXPR_ARRAY_LIT) snprintf(end,sizeof(end),";%d]",e->arg_count);
         else if (len && len->kind==EXPR_INT) snprintf(end,sizeof(end),";%lld]",(long long)len->int_val);
+        else if (known_length(e,false)>=0) snprintf(end,sizeof(end),";%lld]",(long long)known_length(e,false));  /* `[0; N]` */
         else strcpy(end,"]");
         return wrap(s,"[",a,end);
     }
@@ -2240,7 +2254,7 @@ static char *infer(Sema *s,Expr *e) {
         bool has_guard=false, has_unguarded_catchall=false, open=true;
         a=visit(s,e->cond?e->cond:e->lhs); b="!";
         for (int i=0;i<e->arm_count;i++) {
-            MatchArm *arm=&e->arms[i]; pattern(s,arm->pat,a,true,false);
+            MatchArm *arm=&e->arms[i]; pattern(s,arm->pat,a,matched(s,e->cond?e->cond:e->lhs),true,false);
             Expr *over=e->cond?e->cond:e->lhs;  /* `match &mut r` of an r that is a shared reference: its parts cannot be changed */
             if (over && !strncmp(a,"&mut ",5) && shared_way(a)) for (Binding *b=s->env;b!=save;b=b->next) b->shared=true;
             if (arm->guard) has_guard=true;

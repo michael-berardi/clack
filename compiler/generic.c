@@ -1219,6 +1219,18 @@ static bool pattern_around(G *g, Pattern *p, T *t, bool by_ref) {
     default: return false;
     }
 }
+/* `(a, .., z)` of a tuple: a `_` for each part that is not named, as later stages may not know how many there are. */
+static void rest_of(G *g, Pattern *p, int parts) {
+    int at = 0; while (at < p->sub_count && p->subpats[at]->kind != PAT_REST) ++at;
+    if (at == p->sub_count || p->sub_count - 1 > parts) return;
+    Pattern **all = arena_alloc(g->a, sizeof(*all) * (size_t)(parts + 1)); int after = p->sub_count - at - 1;
+    for (int i = 0; i < parts; ++i) {
+        if (i < at) all[i] = p->subpats[i];
+        else if (i >= parts - after) all[i] = p->subpats[p->sub_count - (parts - i)];
+        else { all[i] = NEW(Pattern); all[i]->kind = PAT_WILDCARD; all[i]->span = p->subpats[at]->span; }
+    }
+    p->subpats = all; p->sub_count = parts;
+}
 static void pattern_in(G *g, Pattern *p, T *t, bool by_ref) {
     if (!p || pattern_around(g, p, t, by_ref)) return;
     T *whole = resolve(t), *in = plain(t);
@@ -1242,6 +1254,7 @@ static void pattern_in(G *g, Pattern *p, T *t, bool by_ref) {
         if (is_) unify(g, in, is_);
     }
     if (p->kind != PAT_ENUM && p->kind != PAT_TUPLE && p->kind != PAT_STRUCT) return;
+    if (p->kind == PAT_TUPLE && in && in->kind == TY_TUPLE) rest_of(g, p, in->arg_count);
     int rest = -1; for (int i = 0; i < p->sub_count; ++i) if (p->subpats[i]->kind == PAT_REST) rest = i;  /* `(a, .., z)`: the ones after it count from the end */
 #define PART_AT(i, all) (rest < 0 || (i) < rest ? (i) : (i) == rest ? (all) : (all) - (p->sub_count - (i)))
     T **parts = arena_alloc(g->a, sizeof(T *) * (size_t)(p->sub_count + 1));
@@ -1562,6 +1575,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
     if (is(base, "Entry__") && count == 1) {
         if (IS("or_insert")) { give(g, a[0], base->args[0]); return ref(g, base->args[0], true); }
         if (IS("or_insert_with")) { with(g, a[0], NULL, NULL, base->args[0]); return ref(g, base->args[0], true); }
+        if (IS("or_insert_with_key") && base->arg_count > 1) { with(g, a[0], ref(g, base->args[1], false), NULL, base->args[0]); return ref(g, base->args[0], true); }
         if (IS("and_modify")) { with(g, a[0], ref(g, base->args[0], true), NULL, unit(g)); return base; }
     }
     T *item = item_of(g, callee(e), on), *size = simple(g, "usize");
@@ -1613,7 +1627,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         return NULL;
     }
     if (count == 1) {
-        if (IS("entry") && is(base, "Map") && base->arg_count > 1) { give(g, a[0], base->args[0]); return named(g, "Entry__", 1, base->args[1], NULL); }
+        if (IS("entry") && is(base, "Map") && base->arg_count > 1) { give(g, a[0], base->args[0]); return named(g, "Entry__", 2, base->args[1], base->args[0]); }
         if (IS("map")) return vec(g, with(g, a[0], item, NULL, NULL));
         if (IS("for_each")) { with(g, a[0], item, NULL, unit(g)); return unit(g); }
         if (IS("filter") || IS("take_while") || IS("skip_while") || IS("inspect")) { with(g, a[0], seen, NULL, IS("inspect") ? unit(g) : truth); return vec(g, item); }
