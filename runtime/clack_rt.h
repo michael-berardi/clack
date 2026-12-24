@@ -524,12 +524,13 @@ void clack_jw_f32(ClackJsonOut *o, float v);
 ClackMapEntry **clack_jw_sorted(const ClackMap *m);
 ClackString clack_jw_done(ClackJsonOut *o);
 void clack_map_sort(ClackMap *m);
+ClackString clack_json_step(ClackString *path, size_t *at);
 
 typedef struct ClackJsonIn {
     const char *s;
     size_t n, pos;
     unsigned depth;
-    bool fresh;
+    bool fresh, list;       /* nothing yet since the last bracket; what is around is a list */
     bool parts;             /* it was put aside, or is no text of a user: errors have no place in it */
     char kind;              /* of the error: 's' syntax, 'e' the end came too soon, 'd' data; 0 while there is none */
     ClackString error;
@@ -561,7 +562,9 @@ bool clack_jr_twice(ClackJsonIn *in, const char *field);
 bool clack_jr_length(ClackJsonIn *in, size_t n, const char *expected);
 bool clack_jr_unknown(ClackJsonIn *in, const char *what, ClackString name, const char *known);
 ClackJsonIn clack_jr_part(ClackString s);
-bool clack_jr_joined(ClackJsonIn *in, ClackJsonIn *part, bool ok);
+bool clack_jr_outside(ClackJsonIn *in, ClackString msg);
+ClackJsonIn clack_jr_here(const ClackJsonIn *in, ClackString body);
+bool clack_jr_joined(ClackJsonIn *in, ClackJsonIn *part, bool ok, bool outside);
 void clack_jr_free(ClackJsonIn *in);
 bool clack_jr_long(ClackJsonIn *in);
 bool clack_jr_no_enum(ClackJsonIn *in);

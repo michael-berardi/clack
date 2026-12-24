@@ -2457,6 +2457,27 @@ void clack_map_sort(ClackMap *m) {
     if (m->index) map_rebuild(m, m->index_cap / 2);
 }
 
+/* The next name on a way like `/a/b~1c/0`, which starts with a slash; as a place in a list too, or a number no list has. */
+ClackString clack_json_step(ClackString *path, size_t *at) {
+    size_t end = 1, len = 0;
+    while (end < path->len && path->data[end] != '/') ++end;
+    ClackString key = {clack_alloc(end), 0, end - 1};
+    *at = 0;
+    for (size_t i = 1; i < end; ++i) {
+        char c = path->data[i];
+        if (c == '~' && i + 1 < end && (path->data[i + 1] == '0' || path->data[i + 1] == '1')) c = path->data[++i] == '1' ? '/' : '~';
+        key.data[len++] = c;
+        *at = digit(c) && len < 16 ? *at * 10 + (size_t)(c - '0') : SIZE_MAX / 16;
+    }
+    for (size_t i = 0; i < len; ++i) if (!digit(key.data[i])) *at = SIZE_MAX;
+    if (!len || len > 15 || (len > 1 && key.data[0] == '0')) *at = SIZE_MAX;
+    key.data[len] = 0;
+    key.len = len;
+    path->data += end;
+    path->len -= end;
+    return key;
+}
+
 /* ---- reading ---- */
 static inline char jr_at(const ClackJsonIn *in) { return in->pos < in->n ? in->s[in->pos] : 0; }
 static inline char jr_peek(ClackJsonIn *in) {
@@ -2521,8 +2542,8 @@ static bool jr_text(ClackJsonIn *in, ClackString *out) {
             uint32_t cp = 0;
             for (int half = 0; half < 2; ++half) {
                 uint32_t v = 0;
+                if (in->n - in->pos < 4) return jr_eof(in, "EOF while parsing a string");
                 for (int i = 0; i < 4; ++i, ++in->pos) {
-                    if (in->pos >= in->n) return jr_eof(in, "EOF while parsing a string");
                     int d = hex_digit(in->s[in->pos]);
                     if (d < 0) return jr_syntax(in, in->pos + (size_t)(4 - i), "invalid escape");
                     v = 16 * v + (uint32_t)d;
@@ -2723,6 +2744,7 @@ bool clack_jr_next(ClackJsonIn *in) {
     if (in->kind) return false;
     if (in->pos >= in->n) return jr_eof(in, "EOF while parsing a list");
     if (c == ']') { ++in->pos; --in->depth; return false; }
+    in->list = true;
     if (fresh) return true;
     if (c != ',') return jr_syntax(in, in->pos + 1, "expected `,` or `]`");
     ++in->pos;
@@ -2738,6 +2760,7 @@ bool clack_jr_key(ClackJsonIn *in, ClackString *key) {
     if (in->kind) return false;
     if (in->pos >= in->n) return jr_eof(in, "EOF while parsing an object");
     if (c == '}') { ++in->pos; --in->depth; return false; }
+    in->list = false;
     if (!fresh) {
         if (c != ',') return jr_syntax(in, in->pos + 1, "expected `,` or `}`");
         ++in->pos;
@@ -2778,7 +2801,9 @@ bool clack_jr_skip(ClackJsonIn *in) {
 bool clack_jr_aside(ClackJsonIn *in, ClackString *out) {
     jr_peek(in);
     size_t start = in->pos;
+    bool list = in->list;
     if (!clack_jr_skip(in)) return false;
+    in->list = list;
     *out = (ClackString){(char *)(uintptr_t)(in->s + start), in->pos - start, 0};
     return true;
 }
@@ -2814,8 +2839,9 @@ bool clack_jr_tagged(ClackJsonIn *in, ClackString object, const char *tag, const
         if (clack_str_eq(key, t)) {
             if (found) { ok = clack_jr_twice(&part, tag); break; }
             ok = clack_jr_text(&part, name, "variant identifier");
+            in->key_end = (size_t)(object.data - in->s) + part.pos;
             if (ok) { *name = clack_str_from_len(name->data, name->len); found = true; }
-        } else if (content && clack_str_eq(key, c)) ok = clack_jr_aside(&part, body);
+        } else if (content && clack_str_eq(key, c)) { ok = clack_jr_aside(&part, body); body->cap = found; }
         else if (content) ok = clack_jr_skip(&part);
         else {
             clack_jw_key(rest, key);
@@ -2830,7 +2856,7 @@ bool clack_jr_tagged(ClackJsonIn *in, ClackString object, const char *tag, const
         free(rest->data);
         rest->data = NULL;
     }
-    return clack_jr_joined(in, &part, ok);
+    return clack_jr_joined(in, &part, ok, false);
 }
 /* Takes some keys out of an object. */
 void clack_jr_without(ClackJsonOut *object, const ClackString *keys, int count) {
@@ -2870,10 +2896,30 @@ ClackString clack_jr_said(ClackJsonIn *in) {
     clack_str_drop(&msg);
     return all;
 }
-/* A reader for a part that was put aside. What goes wrong there is said of the place where the whole is at. */
+/* A reader for a part that was put aside. What goes wrong there is said of the place where the whole is at, or of none where nothing is
+ * around the whole. */
 ClackJsonIn clack_jr_part(ClackString s) { return (ClackJsonIn){.s = s.data, .n = s.len, .parts = true}; }
-bool clack_jr_joined(ClackJsonIn *in, ClackJsonIn *part, bool ok) {
-    if (!ok) { ClackString msg = part->error; part->error = (ClackString){0}; clack_jr_error(in, msg); }
+bool clack_jr_outside(ClackJsonIn *in, ClackString msg) {
+    char c = in->depth ? jr_peek(in) : 0;
+    if (c == '}' || c == ']') ++in->pos;
+    if (c == ',' && in->list) { ++in->pos; jr_peek(in); }  /* where serde_json is by then */
+    jr_fail(in, in->pos, 'd', msg);
+    if (!in->depth) in->line = in->column = 0;
+    return false;
+}
+/* What was put aside with its tag before it is read where it stands: what goes wrong there has its place in the text. */
+ClackJsonIn clack_jr_here(const ClackJsonIn *in, ClackString body) {
+    if (!body.cap) return clack_jr_part(body);
+    size_t from = (size_t)(body.data - in->s);
+    return (ClackJsonIn){.s = in->s, .n = from + body.len, .pos = from, .depth = in->depth + 1, .parts = in->parts};
+}
+bool clack_jr_joined(ClackJsonIn *in, ClackJsonIn *part, bool ok, bool outside) {
+    if (!ok) {
+        ClackString msg = part->error;
+        part->error = (ClackString){0};
+        if (outside) clack_jr_outside(in, msg); else clack_jr_error(in, msg);
+        if (part->line) { in->line = part->line; in->column = part->column; }
+    }
     clack_jr_free(part);
     return ok;
 }

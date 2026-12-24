@@ -409,25 +409,21 @@ static Item *serde_value(Sema *s) {
     for (int i=0;s->serde && i<s->p->enum_count;i++) if (eq(s->p->all_enums[i]->module,"serde_json") && eq(s->p->all_enums[i]->source_name,"Value")) return s->p->all_enums[i];
     return NULL;
 }
-static bool json_type(Sema *s,const char *t) { Item *v=serde_value(s); return v && eq(t,v->name); }
-/* The i-th type inside `Result<A,B>`. */
-static char *inner_type(Sema *s,const char *t,int i) {
-    const char *at=t?strchr(t,'<'):NULL; int deep=0;
-    if (!at) return "_";
-    for (const char *c=++at;*c;c++) {
-        if (!deep && (*c==',' || *c=='>')) {
-            if (!i--) { while (*at==' ') at++; return arena_strndup(s->a,at,(size_t)(c-at)); }
-            if (*c=='>') break;
-            at=c+1;
-        } else if (strchr("<([",*c)) deep++;
-        else if (strchr(">)]",*c)) deep--;
+/* What stands here is written to, and with it every place on the way. */
+static void written_to(Expr *e) {
+    while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || (e->kind==EXPR_UNARY && e->op==TOK_STAR))) {
+        e->makes=true;
+        e=e->kind==EXPR_UNARY?operand(e):e->lhs?e->lhs:e->callee;
     }
-    return "_";
 }
+static char *plain(char *t) { while (t && *t=='&') t=deref(t); return t; }
+static bool json_type(Sema *s,const char *t) { Item *v=serde_value(s); return v && eq(t,v->name); }
+/* The T of a `Result<T, E>` or an `Option<T>`. */
+static TypeExpr *within(TypeExpr *t) { return t && t->kind==TY_NAMED && t->arg_count && (eq(last(t->name),"Result") || eq(last(t->name),"Option"))?t->args[0]:NULL; }
 /* Tells the `serde_json::from_str(..)` that `e` starts with what it has to make, from what `e` is to be. With `wrapped`, `e` is to give an
  * option or a result with a `want` in it. */
-static void to_make(Sema *s,Expr *e,char *want,bool wrapped) {
-    if (!e || !s->serde || unknown(want)) return;
+static void to_make(Sema *s,Expr *e,TypeExpr *want,bool wrapped) {
+    if (!e || !s->serde || !want) return;
     char *n=ename(e); Expr *from=e->callee?e->callee:e->lhs;
     switch (e->kind) {
     case EXPR_IF: to_make(s,e->then_branch,want,wrapped); to_make(s,e->else_branch,want,wrapped); break;
@@ -445,16 +441,15 @@ static void to_make(Sema *s,Expr *e,char *want,bool wrapped) {
     case EXPR_CALL: {
         char *f=from?ename(from):NULL;
         if (!f) break;
-        if (!wrapped && e->arg_count==1 && (eq(f,"Some") || eq(f,"Ok"))) to_make(s,e->args[0],inner_type(s,want,0),false);
+        if (!wrapped && e->arg_count==1 && (eq(f,"Some") || eq(f,"Ok"))) to_make(s,e->args[0],within(want),false);
         else if (wrapped && !e->made && from->path_len>1 && eq(from->path_segs[0],"serde_json")) e->made=want;
         break;
     }
     default: break;
     }
-    if (!wrapped && (!strncmp(want,"Result<",7) || !strncmp(want,"Option<",7)) && e->kind!=EXPR_IF && e->kind!=EXPR_MATCH && e->kind!=EXPR_BLOCK) to_make(s,e,inner_type(s,want,0),true);
+    if (!wrapped && within(want) && e->kind!=EXPR_IF && e->kind!=EXPR_MATCH && e->kind!=EXPR_BLOCK) to_make(s,e,within(want),true);
 }
 static void check_type(Sema *s,Expr *e,char *want,char *got) {
-    if (!s->too_deep) to_make(s,e,want,false);
     if (!e || s->too_deep || unknown(want)) return;
     if (*want=='&' && strncmp(want,"&mut ",5) && *got!='&' && eq(deref(want),got) && refers(e)) return;
     if (e->kind==EXPR_LOOP && e->exit_count && (integer(want) || eq(want,"f32"))) {
@@ -1309,7 +1304,7 @@ static void count_function(Sema *s,Expr *e,Expr *target) {
 static char *call(Sema *s,Expr *e) {
     bool method=e->kind==EXPR_METHOD_CALL;
     Expr *target=e->callee ? e->callee : e->lhs;
-    if (!method && target && target->made_type) e->made=type(s,target->made_type);
+    if (!method && target && target->made_type) e->made=target->made_type;
     char *name=method ? ename(e) : target ? ename(target) : ename(e);
     name=(char*)last(name);
     bool macro=e->kind==EXPR_MACRO_CALL;
@@ -1319,6 +1314,8 @@ static char *call(Sema *s,Expr *e) {
         if (eq(name,"println") || eq(name,"format")) check_format(s,e);
     }
     char *recv=method ? visit(s,target) : NULL;
+    if (method && e->arg_count==1 && (eq(name,"get") || eq(name,"get_mut")) && json_type(s,plain(recv)) && integer(visit(s,e->args[0])))  /* `value.get(0)`: in a list, by its place */
+        e->method_name=name=eq(name,"get")?"item__":"item_mut__";
     char *over=method ? goes_over(s,e,name,target,recv) : NULL;
     if (over) return over;
     if (!method && target && target->kind!=EXPR_IDENT && target->kind!=EXPR_PATH) visit(s,target);
@@ -1345,6 +1342,7 @@ static char *call(Sema *s,Expr *e) {
     if (method && !vague && target && !handle && (f?f->param_count && f->params[0].is_self && f->params[0].self_ref && f->params[0].self_mut:clack_mutates_receiver(name)) &&
         ((recv && shared_way(recv)) || behind_shared(s,target)))
         error(s,"CL3008",e->span,"cannot be changed through a shared reference","Take &mut self or a &mut reference.");
+    if (method && target && (f?f->param_count && f->params[0].is_self && f->params[0].self_mut:clack_mutates_receiver(name))) written_to(target);
     if (method && !f && !vague) count_args(s,e,whole,name);
     if (method && !f && !vague && (eq(whole,"String") || eq(whole,"str"))) {
         static const char *const any[]={"unwrap","expect","unwrap_err","unwrap_or","is_some","is_none","is_ok","is_err",NULL};  /* code generation answers for these */
@@ -1390,7 +1388,7 @@ static char *call(Sema *s,Expr *e) {
         error(s,"CL3006",e->span,"wrong number of arguments",name);
     for (int i=0;i<e->arg_count;i++) {
         char *t=visit(s,e->args[i]);
-        if (f && !vague && i+off<f->param_count && !f->generic_count) check_type(s,e->args[i],type(s,f->params[i+off].type),t);
+        if (f && !vague && i+off<f->param_count && !f->generic_count) { to_make(s,e->args[i],f->params[i+off].type,false); check_type(s,e->args[i],type(s,f->params[i+off].type),t); }
     }
     if (vague) {
         for (int i=0;i<s->p->fn_count;i++) {
@@ -1455,6 +1453,7 @@ static char *block(Sema *s,Expr *e) {
         if (st->kind==STMT_LET) {
             char *init=visit(s,st->let_init); Binding *before=s->env;
             char *decl=st->let_type?type(s,st->let_type):init;
+            to_make(s,st->let_init,st->let_type,false);
             check_type(s,st->let_init,decl,init);
             pattern(s,st->let_pat,unknown(decl)?init:decl,false,st->let_mut);
             if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && !covers(s,&st->let_pat,1,unknown(decl)?init:decl,NULL,0))
@@ -1503,6 +1502,7 @@ static char *infer(Sema *s,Expr *e) {
         return lookup(s,e);
     case EXPR_BLOCK: return block(s,e);
     case EXPR_UNARY:
+        if (e->op==TOK_AMP && e->is_mut_ref) written_to(operand(e));
         a=visit(s,operand(e));
         if (e->op==TOK_AMP && e->is_mut_ref && behind_shared(s,operand(e)))
             error(s,"CL3008",e->span,"cannot be changed through a shared reference","A &mut needs a mutable reference all the way.");
@@ -1512,6 +1512,7 @@ static char *infer(Sema *s,Expr *e) {
         return a;
     case EXPR_ASSIGN: case EXPR_BINARY: case EXPR_RANGE:
         a=visit(s,e->lhs); b=visit(s,e->rhs);
+        if (e->kind==EXPR_ASSIGN) written_to(e->lhs);
         if (!s->too_deep && e->kind==EXPR_ASSIGN && (!writable(s,e->lhs) || behind_shared(s,e->lhs)))
             error(s,"CL3008",e->span,"assignment to an immutable place","Use let mut or a mutable reference.");
         if (e->op==TOK_ANDAND || e->op==TOK_OROR) {
@@ -1553,7 +1554,7 @@ static char *infer(Sema *s,Expr *e) {
     case EXPR_INDEX:
         a=deref(visit(s,e->lhs)); b=visit(s,e->rhs);
         if (json_type(s,a)) return a;
-        if (!unknown(b) && !integer(b) && !(unknown(a) && s->serde && (eq(b,"&str") || eq(b,"str") || eq(deref(b),"String")))) error(s,"CL3003",e->span,"index must be an integer",NULL);
+        if (!unknown(b) && !integer(b) && !((unknown(a) || !strncmp(a,"Map",3)) && (eq(deref(b),"str") || eq(deref(b),"String")))) error(s,"CL3003",e->span,"index must be an integer",NULL);
         if (a && *a=='[') return arena_strndup(s->a,a+1,strcspn(a+1,";]"));
         return "_";
     case EXPR_STRUCT_LIT: {
@@ -1568,7 +1569,7 @@ static char *infer(Sema *s,Expr *e) {
                     if (!v) continue;
                     int j=0; while (j<v->struct_field_count && !eq(f->name,v->struct_fields[j].name)) j++;
                     if (j==v->struct_field_count) error(s,"CL3007",f->span,"unknown field",f->name);
-                    else check_type(s,f->value,type(s,v->struct_fields[j].type),a);
+                    else { to_make(s,f->value,v->struct_fields[j].type,false); check_type(s,f->value,type(s,v->struct_fields[j].type),a); }
                     for (int k=0;k<i;k++) if (eq(f->name,e->fields[k].name)) duplicate(s,f->span,f->name);
                 }
                 if (e->rhs) error(s,"CL3007",e->rhs->span,"`..` takes the other fields of a struct, not those of an enum",NULL);
@@ -1582,7 +1583,7 @@ static char *infer(Sema *s,Expr *e) {
             if (!it) continue;
             int j=0; while (j<it->field_count && !eq(f->name,it->fields[j].name)) j++;
             if (j==it->field_count) error(s,"CL3007",f->span,"unknown field",f->name);
-            else check_type(s,f->value,type(s,it->fields[j].type),a);
+            else { to_make(s,f->value,it->fields[j].type,false); check_type(s,f->value,type(s,it->fields[j].type),a); }
             for (int k=0;k<i;k++) if (eq(f->name,e->fields[k].name)) duplicate(s,f->span,f->name);
         }
         if (e->rhs) { a=visit(s,e->rhs); if (it) check_type(s,e->rhs,it->name,a); }
@@ -1712,6 +1713,7 @@ static char *infer(Sema *s,Expr *e) {
                 } else if (loop_gives(to->of)) error(s,"CL3003",e->span,"this `break` gives no value, and another one of the loop does",NULL);
             }
         }
+        if (e->kind==EXPR_RETURN && s->fn) to_make(s,v,s->fn->ret_type,false);
         if (e->kind==EXPR_RETURN && s->fn) check_type(s,v?v:e,type(s,s->fn->ret_type),a);
         return "!";
     }
@@ -1783,7 +1785,8 @@ static void check_function(Sema *s,Item *f) {
     if (f->body) do {
         s->again=false; s->env=env; s->calls=calls;
         s->d->count=was.count; s->d->error_count=was.error_count; s->d->warning_count=was.warning_count;
-        check_type(s,f->body,type(s,f->ret_type),visit(s,f->body));
+        char *made=visit(s,f->body); to_make(s,f->body,f->ret_type,false);
+        check_type(s,f->body,type(s,f->ret_type),made);
     } while (s->again && !s->too_deep);
 }
 /* Traverse by-value layout edges only: references and heap containers

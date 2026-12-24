@@ -397,7 +397,8 @@ struct Expr {
     TypeExpr *closure_ret;
     /* Resolved type name filled by Sema */
     char *resolved_type;
-    char *made;            /* what `serde_json::from_str(..)` and the like have to make, where the program says it */
+    bool makes;            /* a place that is written to: `value["key"]` puts the key there */
+    TypeExpr *made;        /* what `serde_json::from_str(..)` and the like have to make, where the program says it */
     TypeExpr *made_type;   /* the same as it stands there: `from_str::<T>(..)` */
 };
 

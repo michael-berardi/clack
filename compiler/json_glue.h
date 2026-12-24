@@ -378,7 +378,7 @@ static void reads_fields(CG *g,StructField *f,int n,Text to,Text rules,Text expe
             line(g,"bool ok = %s;",reads(g,t,place));
             line(g,"in = whole;");
             if (perhaps) line(g,"if (!ok) { clack_jr_free(&part); } else");
-            line(g,"if (!clack_jr_joined(in, &part, ok)) goto bad;");
+            line(g,"if (!clack_jr_joined(in, &part, ok, false)) goto bad;");
             if (it && it->kind==ITEM_STRUCT && !serde_type(it,"Value")) {  /* what it took is not there for the next one */
                 StrBuf keys={0}; int count=0; Text own=field_rules(g,it,NULL);
                 for (int k=0;k<it->field_count;k++) if (!left_out(g,&it->fields[k],false) && !SERDE(&it->fields[k],"flatten"))
@@ -443,7 +443,7 @@ static void reads_enum(CG *g,Text t,Item *it) {
             drop(g,val(t,"(*out)")); line(g,"*out = (%s){0};",storage(g,t));
             g->indent--; line(g,"}");
         }
-        line(g,"return clack_jr_error(in, clack_str_from_cstr(%s));",quote(g,fmt(g,"data did not match any variant of untagged enum %s",written(it)))); return;
+        line(g,"return clack_jr_outside(in, clack_str_from_cstr(%s));",quote(g,fmt(g,"data did not match any variant of untagged enum %s",written(it)))); return;
     }
     Text *names=arena_alloc(&g->mem,sizeof(Text)*(size_t)(it->variant_count+1)); int n=0,other=-1;
     for (int i=0;i<it->variant_count;i++) {
@@ -473,13 +473,14 @@ static void reads_enum(CG *g,Text t,Item *it) {
     if (other>=0) line(g,"if (which < 0) which = %d;",other);
     else {
         line(g,"if (which < 0) {"); g->indent++;
+        if (tag) line(g,"in->pos = in->key_end;");
         line(g,"clack_jr_unknown(in, \"variant\", name, %s);",quote(g,one_of(g,names,n,"variants")));
         if (tag) line(g,"clack_str_drop(&name); free(rest.data);");
         line(g,"return false;"); g->indent--; line(g,"}");
     }
     if (tag) {
         line(g,"clack_str_drop(&name);"); line(g,"bool ok = false;");
-        line(g,"ClackJsonIn part = clack_jr_part(%s);",content?"body":"(ClackString){rest.data, rest.len, 0}");
+        line(g,"ClackJsonIn part = clack_jr_%s;",content?"here(in, body)":"part((ClackString){rest.data, rest.len, 0})");
     } else line(g,"if (kind == '{') {"),g->indent++;
     line(g,"switch (which) {"); g->indent++;
     for (int i=0;i<it->variant_count;i++) {
@@ -487,11 +488,11 @@ static void reads_enum(CG *g,Text t,Item *it) {
         if (SERDE(v,"skip") || SERDE(v,"skip_deserializing")) continue;
         if (!tag) line(g,"case %d: if (!%s(in, out)) return false; break;",i,reads_payload(g,t,it,i));
         else if (unit && !content) line(g,"case %d: out->tag = %d; ok = true; break;",i,i);
-        else if (content) line(g,"case %d: if (body.data) ok = %s(&part, out); else { ok = %s; out->tag = %d; if (!ok) clack_jr_missing(&part, %s); } break;",i,reads_payload(g,t,it,i),unit?"true":"false",i,quote(g,content));
+        else if (content) line(g,"case %d: if (body.data) ok = %s(&part, out); else { ok = %s; out->tag = %d; if (!ok) { clack_jr_missing(&part, %s); part.line = 0; } } break;",i,reads_payload(g,t,it,i),unit?"true":"false",i,quote(g,content));
         else line(g,"case %d: ok = %s(&part, out); break;",i,reads_payload(g,t,it,i));
     }
     g->indent--; line(g,"}");
-    if (tag) { line(g,"free(rest.data);"); line(g,"return clack_jr_joined(in, &part, ok);"); return; }
+    if (tag) { line(g,"free(rest.data);"); line(g,"return clack_jr_joined(in, &part, ok, %s);",content?"false":"true"); return; }
     line(g,"return clack_jr_end_of_enum(in);"); g->indent--; line(g,"}");
     line(g,"switch (which) {"); g->indent++;
     for (int i=0;i<it->variant_count;i++) {
@@ -621,6 +622,14 @@ static Value to_json(CG *g,Value x) {
         return out;
     }
     if (eq(got.type,"bool")) return tmp(g,v,fmt(g,"{ .tag = 1, .u.%s.f0 = %s }",ident(g,"Bool"),got.code));
+    if (integer(got.type) && !eq(got.type,"char")) {
+        Text n=ident(g,"Number"),plus=ident(g,"PosInt"),minus=ident(g,"NegInt");
+        if (uns(got.type)) return tmp(g,v,fmt(g,"{ .tag = 2, .u.%s.f0 = { .tag = 0, .u.%s.f0 = %s } }",n,plus,got.code));
+        out=tmp(g,v,fmt(g,"{ .tag = 2 }"));
+        Text i=fresh(g); line(g,"int64_t %s = %s;",i,got.code);
+        line(g,"if (%s < 0) { %s.u.%s.f0.tag = 1; %s.u.%s.f0.u.%s.f0 = %s; } else %s.u.%s.f0.u.%s.f0 = (uint64_t)%s;",i,out.code,n,out.code,n,minus,i,out.code,n,plus,i);
+        return out;
+    }
     out=tmp(g,v,NULL);
     line(g,"{"); g->indent++;
     line(g,"ClackJsonOut text = {.wide = true}, *o = &text;");
@@ -663,13 +672,21 @@ static Value json_array(CG *g,Expr *e) {
     }
     return all;
 }
+static Text json_helper(CG *g,Text what);
 static Value serde_call(CG *g,Expr *e,Text n,Text expected) {
     Span was=g->serde_at; g->serde_at=e->span; g->needs_rt=true;
     Text fail=serde_name(g,"Error"),v=serde_name(g,"Value");
     Value r=unit();
     if (eq(n,"object__")) r=json_object(g,e);
     else if (eq(n,"array__")) r=json_array(g,e);
-    else if (eq(n,"null__")) { storage(g,v); r=tmp(g,v,NULL); }
+    else if (eq(n,"taken__")) {
+        Value x=deref(g,expr(g,e->args[0],NULL));
+        r=tmp(g,v,x.code); zero(g,x);
+    } else if (starts(n,"pointer")) {
+        Value x=deref(g,expr(g,e->args[0],NULL)),path=reading(g,e->args[1],"String",true);
+        r=tmp(g,fmt(g,"Option<&%s>",v),fmt(g,"{ .val = %s(&%s, %s) }",json_helper(g,"pointer"),x.code,path.code));
+        line(g,"%s.is_some = %s.val != NULL;",r.code,r.code);
+    } else if (eq(n,"null__")) { storage(g,v); r=tmp(g,v,NULL); }
     else if (eq(n,"value__")) r=to_json(g,reading(g,e->args[0],NULL,true));
     else if (eq(n,"to_value")) {
         Value x=transfer(g,to_json(g,reading(g,e->args[0],NULL,true)));
@@ -686,7 +703,7 @@ static Value serde_call(CG *g,Expr *e,Text n,Text expected) {
         else line(g,"%s.ok = clack_jw_done(o);",r.code);
         g->indent--; line(g,"}");
     } else {  /* from_str, from_slice, from_value */
-        Text t=e->made?whole(g,canon(g,e->made)):result(expected)?arg(g,expected,0):NULL;
+        Text t=e->made?type(g,e->made):result(expected)?arg(g,expected,0):NULL;
         if (!known(t) || strchr(t,'$') || unsaid(t)) {
             error(g,e->span,fmt(g,"it is not known here what serde_json::%s has to make: say the type, as in `let x: T = ..` or `serde_json::%s::<T>(..)`",n,n));
             t="i64";
@@ -719,7 +736,7 @@ static Value serde_call(CG *g,Expr *e,Text n,Text expected) {
 }
 /* `value["key"]` and `value[0]`: null where there is nothing. With `make` the place that is written to, which a key makes. */
 static Text json_place(CG *g,Text v,Text place,Value index,bool make,Expr *e) {
-    static Text const sig="static %s *%s(%s *v, %s, ClackString at)";
+    static Text const sig="static %s *%s(%s *v, %s, const char *file, int line)";
     bool key=string(index.type);
     if (!key && !integer(index.type)) { error(g,e->span,fmt(g,"a JSON value is indexed by text or by a number, found %s",index.type)); return place; }
     Text name=fmt(g,"cl_json_%s%s",key?"key":"item",make?"_make":""),ct=storage(g,v);
@@ -761,7 +778,11 @@ static Text json_equals(CG *g,Text v,Text x,Value to) {
 static Value json_index(CG *g,Expr *e,Value x,Expr *store_rhs,TokenKind store_op) {
     Text v=x.type,at=x.code;
     Value k=reading(g,e->rhs,e->rhs->kind==EXPR_INT?"usize":NULL,!store_rhs);
-    if (!store_rhs) return owned_by(x,val(v,json_place(g,v,at,k,g->json_make,e)));
+    if (!store_rhs) {
+        Text to=fresh(g);
+        line(g,"%s *%s = &%s;",storage(g,v),to,json_place(g,v,at,k,e->makes,e));
+        return owned_by(x,val(v,fmt(g,"(*%s)",to)));
+    }
     if (store_op!=TOK_EQ) { error(g,e->span,"only `=` puts something into a JSON value"); return unit(); }
     Value b=transfer(g,to_json(g,reading(g,store_rhs,v,true)));
     Text p=fresh(g);
@@ -790,6 +811,12 @@ static Text json_helper(CG *g,Text what) {
             "            const ClackMapEntry *x = a->%s.entries + i;\n            if (!x->key.data) continue;\n"
             "            const %s *y = clack_map_get_raw((ClackMap *)(uintptr_t)&b->%s, x->key);\n            if (!y || !%s(x->val, y)) return false;\n        }\n"
             "        return true;\n    default: return true;\n    }\n}\n\n",map,map,map,map,ct,map,name);
+    } else if (eq(what,"pointer")) {
+        Text head=fmt(g,"static %s *%s(%s *v, ClackString path)",ct,name,ct);
+        sb_printf(&g->protos,"%s;\n",head);
+        sb_printf(&b,"%s {\n    if (path.len && path.data[0] != '/') return NULL;\n    while (v && path.len) {\n        size_t at;\n"
+            "        ClackString key = clack_json_step(&path, &at);\n        if (v->tag == 5) v = clack_map_get_raw(&v->%s, key);\n"
+            "        else v = v->tag == 4 && at < v->%s.len ? (%s *)v->%s.data + at : NULL;\n        clack_str_drop(&key);\n    }\n    return v;\n}\n\n",head,map,list,ct,list);
     } else {  /* `{:?}` */
         Text head=fmt(g,"static void %s(ClackString *out, const %s *v)",name,ct),as_json=writer(g,v);
         sb_printf(&g->protos,"%s;\n",head);

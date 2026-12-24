@@ -121,17 +121,19 @@ static void close_angle(Parser *p) {
 }
 
 /* Canonical token spelling for attributes, imports, and qualified names. */
-static char *join_tokens(Parser *p, int from, int to) {
+static char *spelled_tokens(Parser *p, int from, int to, bool quotes) {
     StrBuf sb = {0};
     for (int i = from; i < to; ++i) {
         const Token *t = &p->tokens->items[i];
         if (t->kind == TOK_AS) sb_push_str(&sb, " as ");
+        else if (quotes && t->kind == TOK_STR_LIT) { sb_push_char(&sb, '"'); sb_push_len(&sb, t->text, t->len); sb_push_char(&sb, '"'); }
         else sb_push_len(&sb, t->text, t->len);
     }
     char *s = arena_strndup(p->arena, sb.data, sb.len);
     sb_free(&sb);
     return s;
 }
+static char *join_tokens(Parser *p, int from, int to) { return spelled_tokens(p, from, to, false); }
 static char *known_as(Parser *p, char *n) {
     for (Inner *in = p->inner; in; in = in->up) if (!strcmp(in->name, n)) return in->known;
     return n;
@@ -188,7 +190,7 @@ static Attr attribute(Parser *p, Item *it) {
             if (kind(p) == TOK_RPAREN) nested--;
             take(p);
         }
-        a.arg = join_tokens(p, from, p->pos);
+        a.arg = spelled_tokens(p, from, p->pos, !strcmp(a.name, "serde"));  /* a name in quotes may have a comma in it */
         take(p);
     } else if (eat(p, TOK_EQ)) {
         if (kind(p) == TOK_EOF || kind(p) == TOK_RBRACKET) fail(p, "expected attribute value");

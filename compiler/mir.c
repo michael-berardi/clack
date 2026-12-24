@@ -302,6 +302,25 @@ static bool json_type(Lower *l,TypeExpr *t) {
     for (int i=0;i<l->s->enum_count;i++) { const Item *it=l->s->all_enums[i]; if (eq(it->name,t->name)) return eq(it->module,"serde_json") && eq(it->source_name,"Value"); }
     return false;
 }
+static TypeExpr *serde_named(Lower *l,const char *name) {
+    for (int i=0;i<l->s->enum_count;i++) { Item *it=l->s->all_enums[i]; if (eq(it->module,"serde_json") && eq(it->source_name,name)) return new_type(l,TY_NAMED,it->name,NULL); }
+    for (int i=0;i<l->s->struct_count;i++) { Item *it=l->s->all_structs[i]; if (eq(it->module,"serde_json") && eq(it->source_name,name)) return new_type(l,TY_NAMED,it->name,NULL); }
+    return NULL;
+}
+/* What a function of serde_json gives. NULL where it is not known what it has to make. */
+static TypeExpr *serde_result(Lower *l,Expr *e,const char *n) {
+    size_t len=strlen(n); TypeExpr *made=NULL;
+    if (len>2 && eq(n+len-2,"__")) return serde_named(l,"Value");
+    if (!strncmp(n,"pointer",7)) {
+        TypeExpr *to=new_type(l,TY_REF,NULL,serde_named(l,"Value")); to->is_mut=eq(n,"pointer_mut");
+        return container_of(l,"Option",to,NULL);
+    }
+    if (!strncmp(n,"from_",5)) made=e->made;
+    else if (eq(n,"to_value")) made=serde_named(l,"Value");
+    else if (!strncmp(n,"to_string",9)) made=new_type(l,TY_NAMED,"String",NULL);
+    else if (!strncmp(n,"to_vec",6)) made=container_of(l,"Vec",new_type(l,TY_NAMED,"u8",NULL),NULL);
+    return made?container_of(l,"Result",made,serde_named(l,"Error")):NULL;
+}
 static TypeExpr *element_type(Lower *l,TypeExpr *t) {
     t=behind_refs(t);
     if (!t || hole(t,LIBRARY)) return t;
@@ -764,28 +783,34 @@ static bool takes(Lower *l,Pattern *p,TypeExpr *whole) {
 }
 /* `keep`: what is matched stays where it is, as while a guard looks at the names, or in `matches!`. */
 /* A `Json` can be changed through a `&`, unlike everything else. A name for part of one, or of what holds one, stays a copy. */
-static bool holds_json(Lower *l,TypeExpr *t,int depth) {
-    if (!t || depth>6) return true;
+static bool json_in(Lower *l,TypeExpr *t,Seen *seen) {
+    if (!t) return true;
     if (t->kind==TY_NAMED && eq(t->name,"Json")) return true;
     if (t->kind==TY_INFER) return true;
-    for (int i=0;i<t->arg_count;i++) if (holds_json(l,t->args[i],depth+1)) return true;
-    if (t->inner && holds_json(l,t->inner,depth+1)) return true;
+    for (int i=0;i<t->arg_count;i++) if (json_in(l,t->args[i],seen)) return true;
+    if (t->inner && json_in(l,t->inner,seen)) return true;
+    if (t->kind==TY_NAMED && !t->arg_count) {  /* a type can hold itself in a list */
+        for (int i=0;i<seen->n;i++) if (eq(seen->names[i],t->name)) return false;
+        if (seen->n==(int)(sizeof(seen->names)/sizeof(seen->names[0]))) return true;
+        seen->names[seen->n++]=t->name;
+    }
     if (t->kind==TY_NAMED && !t->arg_count) NAMED(i,l->s->types,t->name) {
         Item *s=struct_at(l->s,i),*en=enum_at(l->s,i);
-        for (int j=0;s && j<s->field_count;j++) if (holds_json(l,s->fields[j].type,depth+1)) return true;
+        for (int j=0;s && j<s->field_count;j++) if (json_in(l,s->fields[j].type,seen)) return true;
         for (int j=0;en && j<en->variant_count;j++) {
-            for (int k=0;k<en->variants[j].tuple_count;k++) if (holds_json(l,en->variants[j].tuple_types[k],depth+1)) return true;
-            for (int k=0;k<en->variants[j].struct_field_count;k++) if (holds_json(l,en->variants[j].struct_fields[k].type,depth+1)) return true;
+            for (int k=0;k<en->variants[j].tuple_count;k++) if (json_in(l,en->variants[j].tuple_types[k],seen)) return true;
+            for (int k=0;k<en->variants[j].struct_field_count;k++) if (json_in(l,en->variants[j].struct_fields[k].type,seen)) return true;
         }
     }
     return false;
 }
+static bool holds_json(Lower *l,TypeExpr *t) { Seen seen={.n=0}; return json_in(l,t,&seen); }
 /* Whether what is matched is a place behind a `&` that a variable leads to: the names are references into it, as in Rust. */
 static bool window_on(Lower *l,Expr *of,int value) {
     if (!of || value<0 || l->f->ast_item->generic_count) return false;
     if (l->f->locals[value].window) return true;
     TypeExpr *t=full_type(l,value);
-    if (!t || t->kind!=TY_REF || t->is_mut || holds_json(l,t,0)) return false;
+    if (!t || t->kind!=TY_REF || t->is_mut || holds_json(l,t)) return false;
     bool through;
     if (of->kind==EXPR_UNARY && of->op==TOK_AMP) return place_root(l,operand(of),&through)>=0;
     /* A parameter that is a `&` is a pointer. What a variable holds may be a copy that only reads like one. */
@@ -1019,7 +1044,7 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
         }
         else if (binds_copies(l,e->for_iter)) {
             TypeExpr *list=behind_refs(all);
-            e->window=list && (list->kind==TY_ARRAY || list->kind==TY_SLICE || (list->kind==TY_NAMED && eq(list->name,"Vec"))) && window_on(l,e->for_iter,it) && !holds_json(l,list,0);
+            e->window=list && (list->kind==TY_ARRAY || list->kind==TY_SLICE || (list->kind==TY_NAMED && eq(list->name,"Vec"))) && window_on(l,e->for_iter,it) && !holds_json(l,list);
             next->bin_op=TOK_AMP; all=list;
             seen_through(l,fv,all?element_type(l,all):NULL,e->for_iter);
             if (e->window && fv>=0) { l->f->locals[fv].window=true; if (only_one(l->s,full_type(l,fv))!=1) l->f->locals[fv].is_copy=true; }
@@ -1529,6 +1554,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         /* Only a Json matters: it is changed through a `&` as well. Of the rest it is enough that there is no reference in it. */
         if (r && r->arg_count && eq(r->args[0]->name,"Json")) r=container_of(l,r->name,r->args[0],r->arg_count>1?other:NULL);
         else if (!r || !eq(r->name,"Json")) r=other;
+        if (target && target->path_len==2 && eq(target->path_segs[0],"serde_json")) { TypeExpr *made=serde_result(l,e,n); if (made) r=made; }
         typed(l,dst,r);
     }
     else if (!method && count) {

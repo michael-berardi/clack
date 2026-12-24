@@ -88,7 +88,6 @@ typedef struct {
     struct MirOf { const Item *item; const MirFunc *f; uint32_t asked, reads; /* per parameter; see only_reads() */ } *mir_of; size_t mir_cap;
     Glue *shows, *writers, *readers;
     Span serde_at;      /* the call that needs the reader or writer at hand */
-    bool json_make;     /* what is indexed is written to: `&mut value["key"]` makes the key */
     bool minus;         /* the number at hand has a minus before it */
     Value *shown;       /* what the text being formatted shows, for a width that is one of them */
     int shown_count;
@@ -1267,7 +1266,7 @@ static const Builtin builtins[]={
     {"serde_json::from_str","","Result<_,_>",SERDE},{"serde_json::from_slice","","Result<_,_>",SERDE},{"serde_json::from_value","","Result<_,_>",SERDE},
     {"serde_json::to_string","","Result<String,_>",SERDE},{"serde_json::to_string_pretty","","Result<String,_>",SERDE},
     {"serde_json::to_vec","","Result<Vec<u8>,_>",SERDE},{"serde_json::to_vec_pretty","","Result<Vec<u8>,_>",SERDE},{"serde_json::to_value","","Result<_,_>",SERDE},
-    {"serde_json::object__","","_",SERDE},{"serde_json::array__","","_",SERDE},{"serde_json::value__","","_",SERDE},{"serde_json::null__","","_",SERDE},
+    {"serde_json::object__","","_",SERDE},{"serde_json::array__","","_",SERDE},{"serde_json::value__","","_",SERDE},{"serde_json::null__","","_",SERDE},{"serde_json::taken__","","_",SERDE},{"serde_json::pointer","","_",SERDE},{"serde_json::pointer_mut","","_",SERDE},
     {"crypto::sha256::hex","clack_sha256_hex","String",BYTES},
     {"crypto::sha256::str","clack_sha256_str","String",DIRECT},
     {"crypto::sha256::file","clack_sha256_file","Result<String,String>",FLAG_OUT},
@@ -1342,7 +1341,7 @@ static const struct { Text of,take; } library_takes[]={
     {"ml::","f16_to_f32:1 f32_to_f16:1 bf16_to_f32:1 f32_to_bf16:1 fp8_e4m3_to_f32:1 f32_to_fp8_e4m3:1 fp8_e5m2_to_f32:1 f32_to_fp8_e5m2:1 "
         "dot_f32:2 dot_f64:2 dot_i8:2 dot_q8_f32:3 dequant_i8_f32:3 dequant_q4_f32:2 matmul_f32:5 softmax_f32:1 rmsnorm_f32:3 "
         "gelu_f32:1 silu_f32:1 bytes_to_f32:1 f32_to_bytes:1"},
-    {"serde_json::","from_str:1 from_slice:1 from_value:1 to_string:1 to_string_pretty:1 to_vec:1 to_vec_pretty:1 to_value:1 value__:1 null__:0 "
+    {"serde_json::","from_str:1 from_slice:1 from_value:1 to_string:1 to_string_pretty:1 to_vec:1 to_vec_pretty:1 to_value:1 value__:1 null__:0 taken__:1 pointer:2 pointer_mut:2 "
         "object__:0-100000 array__:0-100000"},
     {"json::","parse:1 stringify:1 stringify_pretty:1 stringify_canonical:1"},
     {"crypto::sha256::","hex:1 str:1 file:1"},
@@ -2288,6 +2287,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
     Value on=expr(g,recv,context),x=deref(g,on);
     if (bytes_of(recv) && !x.movable && clack_mutates_receiver(n)) x=on=copy(g,x);
     Text t=x.type,s=x.code;
+    if (e->arg_count==1 && (eq(n,"get") || eq(n,"get_mut")) && serde_type(user_type(g,t),"Value") && integer(type_of(g,e->args[0]))) n=eq(n,"get")?"item__":"item_mut__";
     Item *fn=method(g,t,n);
     if (fn) return user_call(g,e,fn,t,on.type && *on.type=='&'?on:x);  /* a reference stays one: what it refers to is not copied */
     if (eq(n,"unwrap") || eq(n,"expect") || eq(n,"unwrap_err")) return unwrapped(g,x,e,eq(n,"unwrap_err"));
@@ -2443,7 +2443,7 @@ static Value macro_call(CG *g,Expr *e,Text expected) {
         if (e->arg_count<arity) { error(g,e->span,"not enough assertion arguments"); return unit(); }
         Value a=argument(g,e->args[0],arity==1?"bool":NULL);
         if (arity==2) {
-            Value b=argument(g,e->args[1],a.type);
+            Value b=argument(g,e->args[1],serde_type(user_type(g,a.type),"Value")?NULL:a.type);
             a=binary(g,e,eq(n,"assert_eq")?TOK_EQEQ:TOK_NEQ,a,b,false);
         }
         if (e->arg_count>arity) {
@@ -3584,7 +3584,7 @@ static Value expr(CG *g,Expr *e,Text want) {
             if (integer(rhs)) left=rhs;
         }
         Value a=reading(g,e->lhs,left,still(g,e->rhs));
-        Text right=e->op==TOK_SHL || e->op==TOK_SHR?NULL:a.type;
+        Text right=e->op==TOK_SHL || e->op==TOK_SHR || serde_type(user_type(g,a.type),"Value")?NULL:a.type;
         Value b=reading(g,e->rhs,right,true);
         return binary(g,e,e->op,a,b,false);
     }
@@ -3767,7 +3767,7 @@ static void into_callers(CG *g,Item *fn,size_t start) {
 static void emit_fn(CG *g,Item *fn,Text owner) {
     StrBuf *parts[]={&g->forwards,&g->types,&g->protos,&g->helpers,&g->body};
     size_t was[5]; for (int i=0;i<5;i++) was[i]=parts[i]->len;
-    DiagList *diags=g->diags; Def *defs=g->defs; Glue *glue=g->glue,*shows=g->shows;
+    DiagList *diags=g->diags; Def *defs=g->defs; Glue *glue=g->glue,*shows=g->shows,*writers=g->writers,*readers=g->readers;
     int serial=g->serial=0; bool failed=g->failed;
     g->open=NULL;
     for (;;) {
@@ -3784,7 +3784,7 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
         if (!g->learnt) for (Open *o=g->open;o;o=o->next) if (!o->type) o->type=o->otherwise;
         diag_free(&said);
         for (int i=0;i<5;i++) if ((parts[i]->len=was[i]),parts[i]->data) parts[i]->data[was[i]]=0;
-        g->defs=defs; g->glue=glue; g->shows=shows; g->serial=serial;  /* what was cut off is written again */
+        g->defs=defs; g->glue=glue; g->shows=shows; g->writers=writers; g->readers=readers; g->serial=serial;  /* what was cut off is written again */
         for (Def *d=defs;d;d=d->next) if (d->at>was[1]) d->complete=false;
     }
     g->diags=diags; g->failed|=failed;
