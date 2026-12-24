@@ -4205,7 +4205,7 @@ static void write_order(StrBuf *b, Item *it, bool total) {
                 EnumVariant *v = &it->variants[i]; sb_printf(b, "%s::%s", it->name, v->name);
                 for (int k = 0; k < v->tuple_count; ++k) sb_push_str(b, k ? ", _" : "(_");
                 for (int k = 0; k < v->struct_field_count; ++k) sb_printf(b, "%s%s: _", k ? ", " : " { ", v->struct_fields[k].name);
-                sb_printf(b, "%s => %d, ", v->tuple_count ? ")" : v->struct_field_count ? " }" : "", i);
+                sb_printf(b, "%s => %lld, ", v->tuple_count ? ")" : v->struct_field_count ? " }" : "", it->numbered ? (long long)v->number : (long long)i);
             }
             sb_push_str(b, "};\n");
         }

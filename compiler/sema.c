@@ -2914,6 +2914,56 @@ static Item *generic_const(void *sema,const Item *from,Expr *e) {
     if (std_item(s,e,'c')) return named_const(s,e,ename(e));
     return std_path(e) || resolve(s,s->p->all_consts,s->p->const_count,e,ename(e)).fits!=1?NULL:named_const(s,e,ename(e));
 }
+/* The number that a variant is given: what can be worked out here of literals, constants and other variants. */
+static int64_t cut_to(const char *t,int64_t n) {
+    int w=int_width(t); if (!w || w>=64) return n;
+    uint64_t low=(uint64_t)n&((1ull<<w)-1); return *t=='i' && low>>(w-1)?(int64_t)(low|~((1ull<<w)-1)):(int64_t)low;
+}
+static bool worked_out(Sema *s,const Item *in,const Expr *e,int64_t *n,int depth) {
+    int64_t a,b;
+    if (!e || depth>32) return false;
+    if (e->kind==EXPR_INT || e->kind==EXPR_CHAR) { *n=e->int_val; return true; }
+    if (e->kind==EXPR_BLOCK && !e->stmt_count) return worked_out(s,in,e->tail_expr,n,depth+1);
+    if (e->kind==EXPR_IDENT || e->kind==EXPR_PATH) {
+        Expr of=*e; Item *c=generic_const(s,in,&of);
+        return c && c->kind==ITEM_CONST && worked_out(s,c,c->init_expr,n,depth+1);
+    }
+    if (e->kind==EXPR_CAST) {
+        if (!worked_out(s,in,operand((Expr *)e),n,depth+1) || !e->cast_type || !e->cast_type->name || !integer(e->cast_type->name)) return false;
+        *n=cut_to(e->cast_type->name,*n); return true;
+    }
+    if (e->kind==EXPR_UNARY && worked_out(s,in,operand((Expr *)e),&a,depth+1)) {
+        if (e->op==TOK_MINUS) { *n=(int64_t)(0-(uint64_t)a); return true; }
+        return false;
+    }
+    if (e->kind!=EXPR_BINARY || !worked_out(s,in,e->lhs,&a,depth+1) || !worked_out(s,in,e->rhs,&b,depth+1)) return false;
+    switch (e->op) {
+    case TOK_PLUS: return !__builtin_add_overflow(a,b,n);
+    case TOK_MINUS: return !__builtin_sub_overflow(a,b,n);
+    case TOK_STAR: return !__builtin_mul_overflow(a,b,n);
+    case TOK_SLASH: case TOK_PERCENT: if (!b || (b==-1 && a==INT64_MIN)) return false; *n=e->op==TOK_SLASH?a/b:a%b; return true;
+    case TOK_AMP: *n=a&b; return true;
+    case TOK_PIPE: *n=a|b; return true;
+    case TOK_CARET: *n=a^b; return true;
+    case TOK_SHL: if (b<0 || b>62) return false; *n=(int64_t)((uint64_t)a<<b); return true;
+    case TOK_SHR: if (b<0 || b>62) return false; *n=a>>b; return true;
+    default: return false;
+    }
+}
+static void numbers(Sema *s) {
+    for (int i=0;i<s->p->enum_count;i++) {
+        Item *it=s->p->all_enums[i]; if (!it->numbered) continue;
+        int64_t next=0;
+        for (int k=0;k<it->variant_count;k++) {
+            EnumVariant *v=&it->variants[k];
+            if (v->value && !worked_out(s,it,v->value,&next,0)) error(s,"CL3003",v->value->span,"the number of a variant is made of literals and constants here",v->name);
+            v->number=next;
+            for (int j=0;j<k;j++) if (it->variants[j].number==next) { error(s,"CL3002",v->span,"two variants have the same number",v->name); break; }
+            next=(int64_t)((uint64_t)next+1);
+        }
+    }
+    s->fn=NULL; s->env=NULL; s->mod_name=NULL;
+}
 /* `Ord`, `Display`, `Iterator`, `Box` and so on. What the program calls the same goes before them. */
 static void traits_of_language(Sema *s,bool methods) {
     StrBuf text={0};
@@ -2986,7 +3036,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     ordering(&s);
     unique_names(&s);
     one_name_each(&s); declared_alike(&s); uses_exist(&s);
-    serde_names(&s);
+    serde_names(&s); numbers(&s);
     if (abstract && !diags->error_count) {
         const GenericHost host={&s,generic_fn,generic_const,generic_c,s.aliases};
         clack_generics(arena,ss,out_prog,&host,diags);

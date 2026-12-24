@@ -357,6 +357,12 @@ static EnumVariant *variant(Item *it,Text n,int *tag) {
     }
     return NULL;
 }
+/* What `x as i64` is of an enum: its number, or its place where none is said. */
+static Text number_of(CG *g,Item *it,Text code) {
+    if (!it->numbered) return fmt(g,"((int64_t)%s.tag)",code);
+    Text all=""; for (int i=0;i<it->variant_count;i++) all=fmt(g,"%s%s(int64_t)%lluull",all,i?", ":"",(unsigned long long)it->variants[i].number);
+    return fmt(g,"((const int64_t[]){%s}[%s.tag])",all,code);
+}
 static StructField *field(StructField *fields,int n,Text s) {
     for (int i=0;i<n;i++) if (eq(fields[i].name,s)) return &fields[i];
     return NULL;
@@ -1512,7 +1518,8 @@ static Text three_way(CG *g,Expr *e,Value a,Value b) {
         next_part(g,e,c,x,y,"val",arg(g,t,0)); g->indent--; line(g,"}");
     } else if (it && it->kind==ITEM_STRUCT) { for (int i=0;i<it->field_count;i++) if (!it->fields[i].is_ghost) next_part(g,e,c,x,y,ident(g,it->fields[i].name),type(g,it->fields[i].type)); }
     else if (it && it->kind==ITEM_ENUM) {
-        line(g,"%s = (%s.tag > %s.tag) - (%s.tag < %s.tag);",c,x,y,x,y); line(g,"if (!%s) switch (%s.tag) {",c,x); g->indent++;
+        Text a=number_of(g,it,x),b=number_of(g,it,y);
+        line(g,"%s = (%s > %s) - (%s < %s);",c,a,b,a,b); line(g,"if (!%s) switch (%s.tag) {",c,x); g->indent++;
         for (int i=0;i<it->variant_count;i++) {
             EnumVariant *v=&it->variants[i]; if (!v->tuple_count && !v->struct_field_count) continue;
             line(g,"case %d: {",i); g->indent++; Text prefix=fmt(g,"u.%s",ident(g,v->name));
@@ -2228,6 +2235,7 @@ static Value own_call(CG *g,Expr *e,Text n,Text want);
 static Value drop_now(CG *g,Expr *e) {
     Value x=expr(g,e->args[0],NULL);
     if (e->args[0]->kind==EXPR_IDENT) x=given_up(g,x);
+    if (e->args[0]->kind==EXPR_FIELD && !x.fixed && !x.seen && managed(g,x.type) && end_seen(g,x.type) && in_reach(x) && !strstr(x.code,"->")) x.movable=true;  /* a part goes like the whole: what is left goes at the end of the scope */
     if (x.boxed && !x.movable) x.movable=true;
     if (x.movable) x=track(g,transfer(g,x)),x.movable=true;
     if (x.movable) { drop(g,x); zero(g,x); } else discard(g,x);
@@ -4929,6 +4937,12 @@ static Value expr_here(CG *g,Expr *e,Text want) {
             if (string(of.type)) return val("usize",fmt(g,"((size_t)clack_c_str(%s, %s))",of.code,loc(g,e)));
             if (with_array(g,user_type(g,of.type),0)) error(g,e->span,fmt(g,"%s has an array in it, which C has in another place: declare the C function with `&mut %s`",of.type,of.type));
             return val("usize",eq(of.type,"Vec") || generic(of.type,"Vec") || *of.type=='['?fmt(g,"((size_t)%s.data)",of.code):fmt(g,"((size_t)%s)",x.code));
+        }
+        Item *en=user_type(g,x.type);
+        if (en && en->kind==ITEM_ENUM && *x.type!='&' && integer(type(g,e->cast_type)) && !eq(type(g,e->cast_type),"char")) {
+            for (int i=0;i<en->variant_count;i++) if (en->variants[i].tuple_count || en->variants[i].struct_field_count) { error(g,e->span,"an enum with something in it is not a number: use `match`"); return unit(); }
+            Expr *of=operand(e); int at=0; bool named_=of->kind==EXPR_PATH && variant(en,last(path(g,of)),&at);
+            x=val("i64",named_?fmt(g,"((int64_t)%lluull)",(unsigned long long)(en->numbered?en->variants[at].number:at)):number_of(g,en,x.code));
         }
         g->cast=true; x=adapt(g,x,type(g,e->cast_type),operand(e)); g->cast=false;
         return x;

@@ -589,6 +589,8 @@ typedef struct EnumVariant {
     Attr *attrs;
     int attr_count;
     bool is_default;        /* #[default] */
+    Expr *value;            /* `Lo = 1` */
+    int64_t number;         /* what `as i32` gives, where the enum is `numbered` */
     bool check_only;        /* of a type that generic items are only checked with */
 } EnumVariant;
 
@@ -641,6 +643,7 @@ struct Item {
     bool is_repr_c;
     bool is_copy;
     /* Enum */
+    bool numbered;          /* a variant says its number: that is not its place among them */
     EnumVariant *variants;
     int variant_count;
     /* Impl / Trait */

@@ -2687,6 +2687,7 @@ static void enumeration(Parser *p, Item *it) {
             }
             expect(p, TOK_RPAREN);
         } else if (eat(p, TOK_LBRACE)) fields(p, &v.struct_fields, &v.struct_field_count, false);
+        if (eat(p, TOK_EQ)) { v.value = expression(p); it->numbered = true; }
         v.span = through(p, v.span);
         APPEND(p, it->variants, it->variant_count, v);
         if (!eat(p, TOK_COMMA)) break;
