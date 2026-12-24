@@ -451,6 +451,17 @@ ClackString clack_str_trim(ClackString s) {
     while (j > i && ascii_space(s.data[j - 1])) --j;
     return clack_str_slice(s, i, j);
 }
+ClackString clack_str_with_capacity(size_t n) { ClackString s = clack_str_new(); if (n) str_room(&s, n); return s; }
+ClackString clack_str_trim_start(ClackString s) {
+    size_t i = 0;
+    while (i < s.len && ascii_space(s.data[i])) ++i;
+    return clack_str_slice(s, i, s.len);
+}
+ClackString clack_str_trim_end(ClackString s) {
+    size_t j = s.len;
+    while (j && ascii_space(s.data[j - 1])) --j;
+    return clack_str_slice(s, 0, j);
+}
 
 ClackString clack_str_to_lower(ClackString s) {
     ClackString r = clack_str_clone(s);
@@ -4257,7 +4268,7 @@ int64_t clack_time_monotonic_ns(void) {
 #endif
 }
 
-const ClackStopOps *clack_stop_ops;
+const ClackStopOps *clack_stop_ops = NULL;
 
 bool clack_wait_fd(int fd, bool for_write, int64_t timeout_ms) {
 #ifdef CLACK_OS_WINDOWS
@@ -4730,17 +4741,26 @@ int64_t clack_proc_pipe_spawn(ClackString program, ClackVec args, ClackString cw
     atomic_flag_clear(&slots);
     if (slot < 0) return -1;
     int in_p[2], out_p[2];
-    if (pipe(in_p) != 0) { g_pipe_procs[slot].used = false; return -1; }
-    if (pipe(out_p) != 0) { close(in_p[0]); close(in_p[1]); g_pipe_procs[slot].used = false; return -1; }
     size_t argc = args.len;
     char **argv = (char **)calloc(argc + 2, sizeof(char *));
-    if (!argv) { close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]); g_pipe_procs[slot].used = false; return -1; }
+    if (!argv) { g_pipe_procs[slot].used = false; return -1; }
     argv[0] = program.data;
     ClackString *as = (ClackString *)args.data;
     for (size_t i = 0; i < argc; ++i) argv[i + 1] = as[i].data ? as[i].data : "";
     argv[argc + 1] = NULL;
     fflush(NULL);
+    /* As in run_child: a program that is started meanwhile must not inherit these, or the end of the input never comes. */
+    while (atomic_flag_test_and_set(&launch_lock)) sched_yield();
+    bool in_made = make_pipe(in_p), made = in_made && make_pipe(out_p);
+    if (!made) {
+        atomic_flag_clear(&launch_lock);
+        if (in_made) { close(in_p[0]); close(in_p[1]); }
+        free(argv);
+        g_pipe_procs[slot].used = false;
+        return -1;
+    }
     pid_t pid = fork();
+    if (pid) atomic_flag_clear(&launch_lock);
     if (pid == 0) {
         setpgid(0, 0);
         child_signals();

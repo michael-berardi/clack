@@ -58,6 +58,10 @@ extern "C" {
     #[axiom] fn clack_std_fs_write_text(p: &str, s: &str) -> i64;
     #[axiom] fn clack_std_pure_until(from: &[u8], at: usize, to: usize, end: u8, out: &mut Vec<u8>) -> usize;
     #[axiom] fn clack_std_pure_append(out: &mut Vec<u8>, b: &[u8]);
+    #[axiom] fn clack_std_pure_see(b: &[u8], at: usize, to: usize) -> Vec<u8>;
+    #[axiom] fn clack_std_pure_see_text(s: &str, at: usize) -> Vec<u8>;
+    #[axiom] fn clack_std_buf_see(b: i64, out: &mut Vec<u8>) -> i64;
+    #[axiom] fn clack_std_buf_skip(b: i64, n: usize);
     #[axiom] fn clack_std_pure_append_text(out: &mut Vec<u8>, s: &str);
     #[axiom] fn clack_std_pure_byte(s: &str, i: usize) -> u8;
     #[axiom] fn clack_std_count_new() -> i64;
@@ -69,6 +73,10 @@ extern "C" {
     #[axiom] fn clack_std_lock_take(m: i64, alone: i64, wait: bool) -> bool;
     #[axiom] fn clack_std_lock_give(m: i64);
     #[axiom] fn clack_std_lock_drop(m: i64);
+    #[axiom] fn clack_std_gate_new() -> i64;
+    #[axiom] fn clack_std_gate_take(h: i64, alone: bool, wait: bool) -> bool;
+    #[axiom] fn clack_std_gate_give(h: i64);
+    #[axiom] fn clack_std_gate_drop(h: i64);
     #[axiom] fn clack_std_cond_new() -> i64;
     #[axiom] fn clack_std_cond_wake(c: i64, all: bool);
     #[axiom] fn clack_std_cond_wait(c: i64, m: i64, ns: i64) -> bool;
@@ -99,6 +107,7 @@ extern "C" {
     #[axiom] fn clack_std_time_sleep(secs: u64, nanos: u32);
     #[axiom] fn clack_std_thread_cpus() -> i64;
     #[axiom] fn clack_std_thread_yield();
+    #[axiom] fn clack_std_thread_name(name: &str);
     #[axiom] fn clack_std_proc_id(what: i64) -> i64;
     #[axiom] fn clack_std_proc_exit(code: i32);
     #[axiom] fn clack_std_proc_abort();
@@ -106,14 +115,21 @@ extern "C" {
     #[axiom] fn clack_std_proc_exec(program: &str, args: &[String], envs: &[String], how: &[i64], cwd: &str) -> i64;
     #[axiom] fn clack_std_proc_keep(h: i64) -> i64;
     #[axiom] fn clack_std_proc_drop(h: i64);
+    #[axiom] fn clack_std_proc_ends(h: i64);
     #[axiom] fn clack_std_proc_pid(h: i64) -> i64;
     #[axiom] fn clack_std_proc_wait(h: i64, block: bool, raw: &mut i64) -> i64;
     #[axiom] fn clack_std_proc_kill(h: i64) -> i64;
     #[axiom] fn clack_std_proc_both(a: i64, x: &mut Vec<u8>, b: i64, y: &mut Vec<u8>) -> i64;
-    #[axiom] fn clack_std_sock_open(at: &str, port: i64, what: i64, ms: i64) -> i64;
-    #[axiom] fn clack_std_sock_accept(h: i64, from: &mut String) -> i64;
+    #[axiom] fn clack_std_pure_net_text(hi: u64, lo: u64) -> String;
+    #[axiom] fn clack_std_pure_net_parse(s: &str, what: i64, out: &mut Vec<i64>) -> bool;
+    #[axiom] fn clack_std_pure_net_why(code: i64) -> String;
+    #[axiom] fn clack_std_sock_find(host: &str, port: i64, out: &mut Vec<i64>) -> i64;
+    #[axiom] fn clack_std_sock_open(to: &[i64], what: i64, ms: i64) -> i64;
+    #[axiom] fn clack_std_sock_path(at: &str, what: i64) -> i64;
+    #[axiom] fn clack_std_sock_path_of(h: i64, peer: bool, e: &mut i64) -> String;
+    #[axiom] fn clack_std_sock_accept(h: i64, from: &mut Vec<i64>) -> i64;
     #[axiom] fn clack_std_sock_pair(other: &mut i64) -> i64;
-    #[axiom] fn clack_std_sock_name(h: i64, peer: bool, e: &mut i64) -> String;
+    #[axiom] fn clack_std_sock_name(h: i64, peer: bool, out: &mut Vec<i64>) -> i64;
     #[axiom] fn clack_std_sock_set(h: i64, what: i64, v: i64) -> i64;
 }
 //@mod std::path
@@ -131,6 +147,7 @@ impl AsRef<OsStr> for Component { fn as_ref(&self) -> &OsStr { self.as_os_str() 
 impl AsText for Component { fn text__(&self) -> &str { self.as_os_str() } }
 fn std__path(s: String) -> Path { s }
 fn std__os(s: String) -> OsStr { s }
+fn std__c(s: String) -> CString { s }
 
 #[derive(Clone, Hash)]
 #[text]
@@ -231,9 +248,9 @@ impl Path {
     pub fn is_symlink(&self) -> bool { match std__symlink_or(self, false) { Ok(m) => m.is_symlink(), Err(_) => false } }
     pub fn metadata(&self) -> Result<Metadata, Error> { std__symlink_or(self, true) }
     pub fn symlink_metadata(&self) -> Result<Metadata, Error> { std__symlink_or(self, false) }
-    pub fn canonicalize(&self) -> Result<Path, Error> { canonicalize(self) }
-    pub fn read_link(&self) -> Result<Path, Error> { read_link(self) }
-    pub fn read_dir(&self) -> Result<ReadDir, Error> { read_dir(self) }
+    pub fn canonicalize(&self) -> Result<Path, Error> { fs__canonicalize(self) }
+    pub fn read_link(&self) -> Result<Path, Error> { fs__read_link(self) }
+    pub fn read_dir(&self) -> Result<ReadDir, Error> { fs__read_dir(self) }
     pub fn debug__(&self) -> String { format!("{:?}", clack_std_pure_utf8_lossy(self.text__())) }
 }
 impl<P: AsRef<OsStr>> From<P> for Path { fn from(s: P) -> Path { std__path(s.text__().to_string()) } }
@@ -310,6 +327,50 @@ impl Eq for OsStr {}
 impl PartialOrd for OsStr { fn partial_cmp(&self, other: &OsStr) -> Option<Ordering> { Some(self.cmp(other)) } }
 impl Ord for OsStr { fn cmp(&self, other: &OsStr) -> Ordering { self.text__().to_string().cmp(other.text__().to_string()) } }
 impl Debug for OsStr { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
+
+// A text for C, without a 0 in it. A C function is given one as `x.as_ptr()`, and what it gets ends in a 0.
+#[derive(Clone, Hash)]
+#[text]
+pub struct CString {}
+//@name std::ffi::CStr CString
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NulError { at: usize, bytes: Vec<u8> }
+impl NulError {
+    pub fn nul_position(&self) -> usize { self.at }
+    pub fn into_vec(self) -> Vec<u8> { self.bytes }
+}
+impl Display for NulError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("nul byte found in provided data at position: {}", self.at)) } }
+impl Error for NulError {}
+
+// What a CString is made of.
+trait ForC__ { fn for_c__(&self) -> String; }
+impl ForC__ for String { fn for_c__(&self) -> String { self.clone() } }
+impl ForC__ for Vec<u8> { fn for_c__(&self) -> String { clack_std_pure_text(self) } }
+impl<T: ForC__> ForC__ for &T { fn for_c__(&self) -> String { (**self).for_c__() } }
+
+impl CString {
+    fn text__(&self) -> &str { self }
+    pub fn new<T: ForC__>(t: T) -> Result<CString, NulError> {
+        let s = t.for_c__(); let bytes = clack_std_pure_bytes(&s); let mut at = 0usize;
+        while at < bytes.len() { if bytes[at] == 0 { return Err(NulError { at: at, bytes: bytes }); } at += 1; }
+        Ok(std__c(s))
+    }
+    pub fn to_str(&self) -> Result<&str, Utf8Error> { match str__from_utf8(&clack_std_pure_bytes(self.text__())) { Ok(_) => Ok(self.text__()), Err(e) => Err(e) } }
+    pub fn to_string_lossy(&self) -> String { clack_std_pure_utf8_lossy(self.text__()) }
+    pub fn into_string(self) -> Result<String, Utf8Error> { str__from_utf8(&clack_std_pure_bytes(self.text__())) }
+    #[fresh] pub fn as_c_str(&self) -> &CString { std__c(self.text__().to_string()) }
+    pub fn to_owned(&self) -> CString { std__c(self.text__().to_string()) }
+    pub fn to_bytes(&self) -> Vec<u8> { clack_std_pure_bytes(self.text__()) }
+    pub fn as_bytes(&self) -> Vec<u8> { clack_std_pure_bytes(self.text__()) }
+    pub fn into_bytes(self) -> Vec<u8> { clack_std_pure_bytes(self.text__()) }
+    pub fn count_bytes(&self) -> usize { self.text__().len() }
+    pub fn is_empty(&self) -> bool { self.text__().is_empty() }
+}
+impl Default for CString { fn default() -> CString { std__c(String::new()) } }
+impl PartialEq for CString { fn eq(&self, other: &CString) -> bool { self.text__() == other.text__() } }
+impl Eq for CString {}
+impl Debug for CString { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("{:?}", clack_std_pure_utf8_lossy(self.text__()))) } }
 
 //@mod std::io
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -408,6 +469,7 @@ impl Error {
         format!("Custom {{ kind: {:?}, error: {:?} }}", self.sort, self.text)
     }
 }
+impl From<NulError> for Error { fn from(e: NulError) -> Error { std__fixed_error(ErrorKind::InvalidInput, "data provided contains a nul byte") } }
 impl From<ErrorKind> for Error { fn from(kind: ErrorKind) -> Error { Error { how: 0, code: 0, sort: kind, text: String::new() } } }
 impl Error for Error {}
 impl Display for Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.show__()) } }
@@ -421,9 +483,11 @@ fn std__failed(r: i64) -> Error {
     if r == -100002 { return std__fixed_error(ErrorKind::WriteZero, "failed to write whole buffer"); }
     if r == -100003 { return std__fixed_error(ErrorKind::InvalidData, "stream did not contain valid UTF-8"); }
     if r == -100004 { return std__fixed_error(ErrorKind::InvalidInput, "file name contained an unexpected NUL byte"); }
-    if r == -100005 { return std__fixed_error(ErrorKind::InvalidInput, "invalid socket address"); }
+    if r == -100005 { return std__fixed_error(ErrorKind::TimedOut, "connection timed out"); }
     if r == -100006 { return std__fixed_error(ErrorKind::InvalidInput, "creating or truncating a file requires write or append access"); }
-    if r == -100007 { return Error { how: 2, code: 0, sort: ErrorKind::Uncategorized, text: "failed to lookup address information: nodename nor servname provided, or not known".to_string() }; }
+    if r == -100007 { return std__fixed_error(ErrorKind::InvalidInput, "paths must not contain interior null bytes"); }
+    if r == -100008 { return std__fixed_error(ErrorKind::InvalidInput, "path must be shorter than SUN_LEN"); }
+    if r < -105000 { return Error { how: 2, code: 0, sort: ErrorKind::Uncategorized, text: format!("failed to lookup address information: {}", clack_std_pure_net_why(r)) }; }
     Error::from_raw_os_error((-r) as i32)
 }
 fn std__text_from(b: Vec<u8>, onto: &mut String) -> Result<usize, Error> {
@@ -465,7 +529,7 @@ pub trait Read {
         Ok(())
     }
     fn by_ref(&mut self) -> &mut Self { self }
-    fn take(self, n: u64) -> Limited<Self> { Limited { inner: self, left: n } }
+    fn take(self, n: u64) -> Limited<Self> { Limited { inner: self, left: n, seen: std__seen() } }
 }
 pub trait Write {
     fn write(&mut self, b: &[u8]) -> Result<usize, Error>;
@@ -482,7 +546,17 @@ pub trait Write {
     fn write_str(&mut self, s: &str) -> Result<(), Error> { self.write_all(&s.as_bytes()) }
 }
 pub trait BufRead: Read {
-    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error>;
+    fn fill_buf(&mut self) -> Result<&[u8], Error>;
+    fn consume(&mut self, n: usize);
+    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> {
+        let mut all: usize = 0;
+        loop {
+            let (used, over) = std__until_in(self.fill_buf()?, end, out);
+            self.consume(used);
+            all += used;
+            if over { return Ok(all); }
+        }
+    }
     fn read_line(&mut self, onto: &mut String) -> Result<usize, Error> {
         let mut b: Vec<u8> = Vec::new();
         self.read_until(10, &mut b)?;
@@ -490,6 +564,17 @@ pub trait BufRead: Read {
     }
     fn lines(self) -> Lines<Self> { Lines { inner: self } }
     fn split(self, end: u8) -> Split<Self> { Split { inner: self, end: end } }
+}
+// What `fill_buf` shows of a buffer: a list whose bytes are those of the buffer. It is only read while that is lent, and frees nothing.
+struct Seen { part: Vec<u8> }
+fn std__seen() -> Seen { Seen { part: Vec::new() } }
+impl Drop for Seen { fn drop(&mut self) { self.part.forget__(); } }
+impl Clone for Seen { fn clone(&self) -> Seen { std__seen() } }
+// Takes from b up to `end`, or all of it: how much, and whether that was the last there is to take.
+fn std__until_in(b: &[u8], end: u8, out: &mut Vec<u8>) -> (usize, bool) {
+    if b.len() == 0 { return (0, true); }
+    let n = clack_std_pure_until(b, 0, b.len(), end, out);
+    (n, b[n - 1] == end)
 }
 pub trait Seek {
     fn seek(&mut self, to: SeekFrom) -> Result<u64, Error>;
@@ -515,7 +600,7 @@ impl<H: Sink> Write for H {
 pub struct Stdin { h: i64 }
 
 impl Stdin {
-    pub fn lock(&self) -> StdinLock { StdinLock { b: clack_std_buf_new(self.h, 0, false) } }
+    pub fn lock(&self) -> StdinLock { StdinLock { b: clack_std_buf_new(self.h, 0, false), seen: std__seen() } }
     pub fn read_line(&self, onto: &mut String) -> Result<usize, Error> { let mut r = self.lock(); r.read_line(onto) }
     pub fn lines(self) -> Lines<StdinLock> { let r = self.lock(); r.lines() }
     pub fn is_terminal(&self) -> bool { std::io::is_tty() }
@@ -528,7 +613,7 @@ impl Read for Stdin {
 }
 impl Drop for Stdin { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
-pub struct StdinLock { b: i64 }
+pub struct StdinLock { b: i64, seen: Seen }
 
 impl Read for StdinLock {
     fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { std__count_of(clack_std_buf_read(self.b, out)) }
@@ -536,6 +621,8 @@ impl Read for StdinLock {
     fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> { std__done(clack_std_buf_read_exact(self.b, out)) }
 }
 impl BufRead for StdinLock {
+    fn fill_buf(&mut self) -> Result<&[u8], Error> { std__count_of(clack_std_buf_see(self.b, &mut self.seen.part))?; Ok(&self.seen.part) }
+    fn consume(&mut self, n: usize) { clack_std_buf_skip(self.b, n); }
     fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> { std__count_of(clack_std_buf_until(self.b, end, out)) }
 }
 impl Drop for StdinLock { fn drop(&mut self) { clack_std_buf_drop(self.b); } }
@@ -578,11 +665,11 @@ pub fn io__copy<R: Read, W: Write>(from: &mut R, to: &mut W) -> Result<u64, Erro
     }
 }
 
-pub struct BufReader<R> { inner: R, buf: Vec<u8>, at: usize, end: usize }
+pub struct BufReader<R> { inner: R, buf: Vec<u8>, at: usize, end: usize, seen: Seen }
 
 impl<R: Read> BufReader<R> {
     pub fn new(inner: R) -> BufReader<R> { BufReader::with_capacity(8192, inner) }
-    pub fn with_capacity(room: usize, inner: R) -> BufReader<R> { BufReader { inner: inner, buf: vec![0; room], at: 0, end: 0 } }
+    pub fn with_capacity(room: usize, inner: R) -> BufReader<R> { BufReader { inner: inner, buf: vec![0; room], at: 0, end: 0, seen: std__seen() } }
     pub fn get_ref(&self) -> &R { &self.inner }
     pub fn get_mut(&mut self) -> &mut R { &mut self.inner }
     pub fn into_inner(self) -> R { self.inner }
@@ -605,6 +692,12 @@ impl<R: Read> Read for BufReader<R> {
     }
 }
 impl<R: Read> BufRead for BufReader<R> {
+    fn fill_buf(&mut self) -> Result<&[u8], Error> {
+        self.more()?;
+        self.seen = Seen { part: clack_std_pure_see(&self.buf, self.at, self.end) };
+        Ok(&self.seen.part)
+    }
+    fn consume(&mut self, n: usize) { self.at = std__least(self.at + n, self.end); }
     fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> {
         let mut all: usize = 0;
         loop {
@@ -621,8 +714,22 @@ impl<R: Read> Read for &mut R {
     fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { (**self).read(out) }
     fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { (**self).read_to_end(out) }
 }
-impl<R: BufRead> BufRead for &mut R { fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> { (**self).read_until(end, out) } }
+impl<R: BufRead> BufRead for &mut R {
+    fn fill_buf(&mut self) -> Result<&[u8], Error> { (**self).fill_buf() }
+    fn consume(&mut self, n: usize) { (**self).consume(n); }
+    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> { (**self).read_until(end, out) }
+}
 
+impl<R: Read> Read for Box<R> {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { self.v[0].read(out) }
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { self.v[0].read_to_end(out) }
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> { self.v[0].read_exact(out) }
+}
+impl<R: BufRead> BufRead for Box<R> {
+    fn fill_buf(&mut self) -> Result<&[u8], Error> { self.v[0].fill_buf() }
+    fn consume(&mut self, n: usize) { self.v[0].consume(n); }
+    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> { self.v[0].read_until(end, out) }
+}
 // What `text.as_bytes()` gives is a list of its own here; reading takes from its front.
 impl Read for Vec<u8> {
     fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> {
@@ -631,6 +738,11 @@ impl Read for Vec<u8> {
         self.drain(0..n);
         Ok(n)
     }
+}
+
+impl BufRead for Vec<u8> {
+    fn fill_buf(&mut self) -> Result<&[u8], Error> { Ok(self) }
+    fn consume(&mut self, n: usize) { self.drain(0..n); }
 }
 
 pub struct Lines<B> { inner: B }
@@ -703,6 +815,12 @@ impl<W: Write> Write for &mut W {
     fn write_str(&mut self, s: &str) -> Result<(), Error> { (**self).write_str(s) }
     fn flush(&mut self) -> Result<(), Error> { (**self).flush() }
 }
+impl<W: Write> Write for Box<W> {
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> { self.v[0].write(b) }
+    fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { self.v[0].write_all(b) }
+    fn write_str(&mut self, s: &str) -> Result<(), Error> { self.v[0].write_str(s) }
+    fn flush(&mut self) -> Result<(), Error> { self.v[0].flush() }
+}
 impl Write for Vec<u8> {
     fn write(&mut self, b: &[u8]) -> Result<usize, Error> { clack_std_pure_append(self, b); Ok(b.len()) }
     fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { clack_std_pure_append(self, b); Ok(()) }
@@ -710,7 +828,7 @@ impl Write for Vec<u8> {
     fn flush(&mut self) -> Result<(), Error> { Ok(()) }
 }
 
-pub struct Limited<R> { inner: R, left: u64 }
+pub struct Limited<R> { inner: R, left: u64, seen: Seen }
 //@name std::io::Take Limited
 
 impl<R: Read> Limited<R> {
@@ -729,19 +847,39 @@ impl<R: Read> Read for Limited<R> {
         Ok(n)
     }
 }
+impl<R: BufRead> BufRead for Limited<R> {
+    fn fill_buf(&mut self) -> Result<&[u8], Error> {
+        if self.left == 0 { self.seen = std__seen(); return Ok(&self.seen.part); }
+        let b = self.inner.fill_buf()?;
+        let n = if (b.len() as u64) < self.left { b.len() } else { self.left as usize };
+        self.seen = Seen { part: clack_std_pure_see(b, 0, n) };
+        Ok(&self.seen.part)
+    }
+    fn consume(&mut self, n: usize) { let n = if (n as u64) < self.left { n } else { self.left as usize }; self.left -= n as u64; self.inner.consume(n); }
+    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> {
+        let mut all: usize = 0;
+        loop {
+            let (used, over) = std__until_in(self.fill_buf()?, end, out);
+            self.consume(used);
+            all += used;
+            if over { return Ok(all); }
+        }
+    }
+}
 
 // What a Cursor can be over.
-trait Content { fn size__(&self) -> usize; fn byte__(&self, i: usize) -> u8; }
-impl Content for Vec<u8> { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { self[i] } }
-impl Content for &[u8] { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { self[i] } }
-impl Content for &str { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { clack_std_pure_byte(self, i) } }
-impl Content for String { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { clack_std_pure_byte(self, i) } }
+trait Content { fn size__(&self) -> usize; fn byte__(&self, i: usize) -> u8; fn see__(&self, at: usize) -> Seen; }
+impl Content for Vec<u8> { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { self[i] } fn see__(&self, at: usize) -> Seen { Seen { part: clack_std_pure_see(self, at, self.len()) } } }
+impl Content for &[u8] { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { self[i] } fn see__(&self, at: usize) -> Seen { Seen { part: clack_std_pure_see(self, at, self.len()) } } }
+impl Content for &str { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { clack_std_pure_byte(self, i) } fn see__(&self, at: usize) -> Seen { Seen { part: clack_std_pure_see_text(self, at) } } }
+impl Content for String { fn size__(&self) -> usize { self.len() } fn byte__(&self, i: usize) -> u8 { clack_std_pure_byte(self, i) } fn see__(&self, at: usize) -> Seen { Seen { part: clack_std_pure_see_text(self, at) } } }
 
-#[derive(Clone, Debug)]
-pub struct Cursor<T> { inner: T, pos: u64 }
+#[derive(Clone)]
+pub struct Cursor<T> { inner: T, pos: u64, seen: Seen }
+impl<T: Debug> Debug for Cursor<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("Cursor {{ inner: {:?}, pos: {} }}", self.inner, self.pos)) } }
 
 impl<T> Cursor<T> {
-    pub fn new(inner: T) -> Cursor<T> { Cursor { inner: inner, pos: 0 } }
+    pub fn new(inner: T) -> Cursor<T> { Cursor { inner: inner, pos: 0, seen: std__seen() } }
     pub fn position(&self) -> u64 { self.pos }
     pub fn set_position(&mut self, at: u64) { self.pos = at; }
     pub fn into_inner(self) -> T { self.inner }
@@ -758,6 +896,8 @@ impl<T: Content> Read for Cursor<T> {
     }
 }
 impl<T: Content> BufRead for Cursor<T> {
+    fn fill_buf(&mut self) -> Result<&[u8], Error> { let at = std__least(self.pos as usize, self.inner.size__()); self.seen = self.inner.see__(at); Ok(&self.seen.part) }
+    fn consume(&mut self, n: usize) { self.pos += n as u64; }
     fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> {
         let mut n: usize = 0;
         while (self.pos as usize) < self.inner.size__() {
@@ -1025,6 +1165,12 @@ pub fn fs__read_dir<P: AsRef<Path>>(p: P) -> Result<ReadDir, Error> {
     Ok(ReadDir { left: out })
 }
 
+//@mod std::os::fd
+pub trait AsRawFd { fn as_raw_fd(&self) -> i32; }
+impl<H: Handle> AsRawFd for H { fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.handle__()) as i32 } }
+//@name std::os::unix::io::AsRawFd AsRawFd
+//@name std::os::fd::raw::AsRawFd AsRawFd
+
 //@mod std::os::unix::fs
 pub fn unix_fs__symlink<P: AsRef<Path>, Q: AsRef<Path>>(a: P, b: Q) -> Result<(), Error> { std__done(clack_std_fs_two(a.text__(), b.text__(), 2)) }
 pub fn unix_fs__chown<P: AsRef<Path>>(p: P, uid: Option<u32>, gid: Option<u32>) -> Result<(), Error> {
@@ -1268,6 +1414,17 @@ impl Debug for NonZeroUsize { fn fmt(&self, f: &mut Formatter) -> Result<(), Fmt
 //@mod std::thread
 pub fn thread__sleep(d: Duration) { clack_std_time_sleep(d.secs, d.nanos); }
 pub fn thread__yield_now() { clack_std_thread_yield(); }
+// Every thread has the same stack here, so `stack_size` changes nothing.
+pub struct Builder { name: Option<String> }
+impl Builder {
+    pub fn new() -> Builder { Builder { name: None } }
+    pub fn name(self, name: String) -> Builder { Builder { name: Some(name) } }
+    pub fn stack_size(self, bytes: usize) -> Builder { self }
+    pub fn spawn<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(self, f: F) -> Result<JoinHandle<T>, Error> {
+        let name = self.name;
+        Ok(std::thread::spawn(move || { match &name { Some(n) => { clack_std_thread_name(n); } None => {} } f() }))
+    }
+}
 pub fn thread__available_parallelism() -> Result<NonZeroUsize, Error> { Ok(NonZeroUsize { n: clack_std_thread_cpus() as usize }) }
 
 //@mod std::process
@@ -1307,11 +1464,11 @@ impl Stdio {
 }
 impl Drop for Stdio { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
-pub struct Command { program: String, name: String, words: Vec<String>, envs: Vec<String>, bare: bool, dir: String, group: i64, io: Vec<Stdio>, set: Vec<i64> }
+pub struct Command { program: String, name: String, words: Vec<String>, envs: Vec<String>, bare: bool, dir: String, group: i64, ends: bool, io: Vec<Stdio>, set: Vec<i64> }
 
 impl Command {
     pub fn new<P: AsRef<OsStr>>(program: P) -> Command {
-        Command { program: program.text__().to_string(), name: program.text__().to_string(), words: Vec::new(), envs: Vec::new(), bare: false, dir: String::new(), group: -1,
+        Command { program: program.text__().to_string(), name: program.text__().to_string(), words: Vec::new(), envs: Vec::new(), bare: false, dir: String::new(), group: -1, ends: false,
             io: vec![Stdio::inherit(), Stdio::inherit(), Stdio::inherit()], set: vec![0, 0, 0] }
     }
     pub fn arg<P: AsRef<OsStr>>(&mut self, a: P) -> &mut Command { self.words.push(a.text__().to_string()); self }
@@ -1322,6 +1479,7 @@ impl Command {
     pub fn env_remove<P: AsRef<OsStr>>(&mut self, k: P) -> &mut Command { self.envs.push(k.text__().to_string()); self.envs.push(String::new()); self }
     pub fn env_clear(&mut self) -> &mut Command { self.envs.clear(); self.bare = true; self }
     pub fn current_dir<P: AsRef<Path>>(&mut self, p: P) -> &mut Command { self.dir = p.text__().to_string(); self }
+    pub fn kill_on_drop(&mut self, yes: bool) -> &mut Command { self.ends = yes; self }
     pub fn process_group(&mut self, group: i32) -> &mut Command { self.group = group as i64; self }
     pub fn stdin(&mut self, s: Stdio) -> &mut Command { self.io[0] = s; self.set[0] = 1; self }
     pub fn stdout(&mut self, s: Stdio) -> &mut Command { self.io[1] = s; self.set[1] = 1; self }
@@ -1360,6 +1518,7 @@ impl Command {
         let mut out: Vec<i64> = Vec::new();
         let h = clack_std_proc_spawn(&self.program, &self.all_words(), &self.envs, &self.plan(other), &self.dir, &mut out);
         if h < 0 { return Err(std__failed(h)); }
+        if self.ends { clack_std_proc_ends(h); }
         Ok(Child {
             stdin: if out[0] != 0 { Some(ChildStdin { h: out[0] }) } else { None },
             stdout: if out[1] != 0 { Some(ChildStdout { h: out[1] }) } else { None },
@@ -1441,31 +1600,240 @@ pub fn process__abort() -> ! { clack_std_proc_abort(); panic!("abort") }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shutdown { Read, Write, Both }
 
-#[derive(Clone, PartialEq)]
-pub struct SocketAddr { host: String, port: u16 }
+// What an address is for C: 4 or 6, the two halves of its 128 bits, the port, the flow and the scope.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ipv4Addr { bits: u32 }
+
+impl Ipv4Addr {
+    pub const BITS: u32 = 32;
+    pub const LOCALHOST: Ipv4Addr = Ipv4Addr { bits: 2130706433 };
+    pub const UNSPECIFIED: Ipv4Addr = Ipv4Addr { bits: 0 };
+    pub const BROADCAST: Ipv4Addr = Ipv4Addr { bits: 4294967295 };
+    pub fn new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr { Ipv4Addr { bits: ((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | (d as u32) } }
+    pub fn from_bits(bits: u32) -> Ipv4Addr { Ipv4Addr { bits: bits } }
+    pub fn to_bits(self) -> u32 { self.bits }
+    pub fn from_octets(o: [u8; 4]) -> Ipv4Addr { Ipv4Addr::new(o[0], o[1], o[2], o[3]) }
+    pub fn octets(&self) -> [u8; 4] { [(self.bits >> 24) as u8, ((self.bits >> 16) & 255) as u8, ((self.bits >> 8) & 255) as u8, (self.bits & 255) as u8] }
+    fn top__(&self, n: u32) -> u32 { self.bits >> (32 - n) }
+    pub fn is_unspecified(&self) -> bool { self.bits == 0 }
+    pub fn is_loopback(&self) -> bool { self.top__(8) == 127 }
+    pub fn is_private(&self) -> bool { self.top__(8) == 10 || self.top__(12) == 2753 || self.top__(16) == 49320 }
+    pub fn is_link_local(&self) -> bool { self.top__(16) == 43518 }
+    pub fn is_multicast(&self) -> bool { self.top__(4) == 14 }
+    pub fn is_broadcast(&self) -> bool { self.bits == 4294967295 }
+    pub fn is_documentation(&self) -> bool { let net = self.top__(24); net == 12582914 || net == 12989284 || net == 13303921 }
+    pub fn to_ipv6_compatible(&self) -> Ipv6Addr { Ipv6Addr { hi: 0, lo: self.bits as u64 } }
+    pub fn to_ipv6_mapped(&self) -> Ipv6Addr { Ipv6Addr { hi: 0, lo: 281470681743360 | (self.bits as u64) } }
+    fn show__(&self) -> String { format!("{}.{}.{}.{}", self.bits >> 24, (self.bits >> 16) & 255, (self.bits >> 8) & 255, self.bits & 255) }
+}
+impl Display for Ipv4Addr { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.pad(&self.show__()) } }
+impl Debug for Ipv4Addr { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.pad(&self.show__()) } }
+impl From<[u8; 4]> for Ipv4Addr { fn from(o: [u8; 4]) -> Ipv4Addr { Ipv4Addr::from_octets(o) } }
+impl From<u32> for Ipv4Addr { fn from(bits: u32) -> Ipv4Addr { Ipv4Addr { bits: bits } } }
+impl From<Ipv4Addr> for u32 { fn from(a: Ipv4Addr) -> u32 { a.bits } }
+impl BitAnd for Ipv4Addr { type Output = Ipv4Addr; fn bitand(self, o: Ipv4Addr) -> Ipv4Addr { Ipv4Addr { bits: self.bits & o.bits } } }
+impl BitOr for Ipv4Addr { type Output = Ipv4Addr; fn bitor(self, o: Ipv4Addr) -> Ipv4Addr { Ipv4Addr { bits: self.bits | o.bits } } }
+impl Not for Ipv4Addr { type Output = Ipv4Addr; fn not(self) -> Ipv4Addr { Ipv4Addr { bits: self.bits ^ 4294967295 } } }
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ipv6Addr { hi: u64, lo: u64 }
+
+impl Ipv6Addr {
+    pub const BITS: u32 = 128;
+    pub const LOCALHOST: Ipv6Addr = Ipv6Addr { hi: 0, lo: 1 };
+    pub const UNSPECIFIED: Ipv6Addr = Ipv6Addr { hi: 0, lo: 0 };
+    pub fn new(a: u16, b: u16, c: u16, d: u16, e: u16, f: u16, g: u16, h: u16) -> Ipv6Addr { Ipv6Addr { hi: std__four(a, b, c, d), lo: std__four(e, f, g, h) } }
+    pub fn from_segments(s: [u16; 8]) -> Ipv6Addr { Ipv6Addr::new(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]) }
+    pub fn from_octets(o: [u8; 16]) -> Ipv6Addr { Ipv6Addr { hi: std__eight(o.to_vec(), 0), lo: std__eight(o.to_vec(), 8) } }
+    fn part__(&self, i: u32) -> u16 { ((if i < 4 { self.hi >> (48 - 16 * i) } else { self.lo >> (112 - 16 * i) }) & 65535) as u16 }
+    fn octet__(&self, i: u32) -> u8 { ((if i < 8 { self.hi >> (56 - 8 * i) } else { self.lo >> (120 - 8 * i) }) & 255) as u8 }
+    pub fn segments(&self) -> [u16; 8] { [self.part__(0), self.part__(1), self.part__(2), self.part__(3), self.part__(4), self.part__(5), self.part__(6), self.part__(7)] }
+    pub fn octets(&self) -> [u8; 16] {
+        let mut o: [u8; 16] = [0; 16];
+        for i in 0..16 { o[i] = self.octet__(i as u32); }
+        o
+    }
+    pub fn is_unspecified(&self) -> bool { self.hi == 0 && self.lo == 0 }
+    pub fn is_loopback(&self) -> bool { self.hi == 0 && self.lo == 1 }
+    pub fn is_multicast(&self) -> bool { self.hi >> 56 == 255 }
+    pub fn is_unique_local(&self) -> bool { self.hi >> 57 == 126 }
+    pub fn is_unicast_link_local(&self) -> bool { self.hi >> 54 == 1018 }
+    pub fn to_ipv4_mapped(&self) -> Option<Ipv4Addr> { if self.hi == 0 && self.lo >> 32 == 65535 { Some(Ipv4Addr { bits: (self.lo & 4294967295) as u32 }) } else { None } }
+    pub fn to_ipv4(&self) -> Option<Ipv4Addr> { if self.hi == 0 && (self.lo >> 32 == 65535 || self.lo >> 32 == 0) { Some(Ipv4Addr { bits: (self.lo & 4294967295) as u32 }) } else { None } }
+    pub fn to_canonical(&self) -> IpAddr { match self.to_ipv4_mapped() { Some(a) => IpAddr::V4(a), None => IpAddr::V6(*self) } }
+    fn show__(&self) -> String { clack_std_pure_net_text(self.hi, self.lo) }
+}
+fn std__eight(o: Vec<u8>, from: usize) -> u64 { let mut n: u64 = 0; for i in 0..8 { n = (n << 8) | (o[from + i] as u64); } n }
+fn std__four(a: u16, b: u16, c: u16, d: u16) -> u64 { ((a as u64) << 48) | ((b as u64) << 32) | ((c as u64) << 16) | (d as u64) }
+impl Display for Ipv6Addr { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.pad(&self.show__()) } }
+impl Debug for Ipv6Addr { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.pad(&self.show__()) } }
+impl From<[u8; 16]> for Ipv6Addr { fn from(o: [u8; 16]) -> Ipv6Addr { Ipv6Addr::from_octets(o) } }
+impl From<[u16; 8]> for Ipv6Addr { fn from(s: [u16; 8]) -> Ipv6Addr { Ipv6Addr::from_segments(s) } }
+impl BitAnd for Ipv6Addr { type Output = Ipv6Addr; fn bitand(self, o: Ipv6Addr) -> Ipv6Addr { Ipv6Addr { hi: self.hi & o.hi, lo: self.lo & o.lo } } }
+impl BitOr for Ipv6Addr { type Output = Ipv6Addr; fn bitor(self, o: Ipv6Addr) -> Ipv6Addr { Ipv6Addr { hi: self.hi | o.hi, lo: self.lo | o.lo } } }
+impl Not for Ipv6Addr { type Output = Ipv6Addr; fn not(self) -> Ipv6Addr { Ipv6Addr { hi: self.hi ^ 18446744073709551615, lo: self.lo ^ 18446744073709551615 } } }
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IpAddr { V4(Ipv4Addr), V6(Ipv6Addr) }
+
+impl IpAddr {
+    pub fn is_ipv4(&self) -> bool { match self { IpAddr::V4(_) => true, IpAddr::V6(_) => false } }
+    pub fn is_ipv6(&self) -> bool { !self.is_ipv4() }
+    pub fn is_unspecified(&self) -> bool { match self { IpAddr::V4(a) => a.is_unspecified(), IpAddr::V6(a) => a.is_unspecified() } }
+    pub fn is_loopback(&self) -> bool { match self { IpAddr::V4(a) => a.is_loopback(), IpAddr::V6(a) => a.is_loopback() } }
+    pub fn is_multicast(&self) -> bool { match self { IpAddr::V4(a) => a.is_multicast(), IpAddr::V6(a) => a.is_multicast() } }
+    pub fn to_canonical(&self) -> IpAddr { match self { IpAddr::V4(_) => *self, IpAddr::V6(a) => a.to_canonical() } }
+    fn show__(&self) -> String { match self { IpAddr::V4(a) => a.show__(), IpAddr::V6(a) => a.show__() } }
+}
+impl Display for IpAddr { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.pad(&self.show__()) } }
+impl Debug for IpAddr { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.pad(&self.show__()) } }
+impl From<Ipv4Addr> for IpAddr { fn from(a: Ipv4Addr) -> IpAddr { IpAddr::V4(a) } }
+impl From<Ipv6Addr> for IpAddr { fn from(a: Ipv6Addr) -> IpAddr { IpAddr::V6(a) } }
+// 4 bytes or 16: arrays of different lengths are one type here.
+impl<const N: usize> From<[u8; N]> for IpAddr { fn from(o: [u8; N]) -> IpAddr { if o.len() == 4 { IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], o[3])) } else { IpAddr::V6(Ipv6Addr { hi: std__eight(o.to_vec(), 0), lo: std__eight(o.to_vec(), 8) }) } } }
+impl From<[u16; 8]> for IpAddr { fn from(s: [u16; 8]) -> IpAddr { IpAddr::V6(Ipv6Addr::from_segments(s)) } }
+impl PartialEq<Ipv4Addr> for IpAddr { fn eq(&self, o: &Ipv4Addr) -> bool { match self { IpAddr::V4(a) => a.bits == o.bits, IpAddr::V6(_) => false } } }
+impl PartialEq<Ipv6Addr> for IpAddr { fn eq(&self, o: &Ipv6Addr) -> bool { match self { IpAddr::V4(_) => false, IpAddr::V6(a) => a.hi == o.hi && a.lo == o.lo } } }
+impl PartialEq<IpAddr> for Ipv4Addr { fn eq(&self, o: &IpAddr) -> bool { match o { IpAddr::V4(a) => a.bits == self.bits, IpAddr::V6(_) => false } } }
+impl PartialEq<IpAddr> for Ipv6Addr { fn eq(&self, o: &IpAddr) -> bool { match o { IpAddr::V4(_) => false, IpAddr::V6(a) => a.hi == self.hi && a.lo == self.lo } } }
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SocketAddrV4 { ip: Ipv4Addr, port: u16 }
+
+impl SocketAddrV4 {
+    pub fn new(ip: Ipv4Addr, port: u16) -> SocketAddrV4 { SocketAddrV4 { ip: ip, port: port } }
+    pub fn ip(&self) -> &Ipv4Addr { &self.ip }
+    pub fn port(&self) -> u16 { self.port }
+    pub fn set_ip(&mut self, ip: Ipv4Addr) { self.ip = ip; }
+    pub fn set_port(&mut self, port: u16) { self.port = port; }
+    fn show__(&self) -> String { format!("{}:{}", self.ip.show__(), self.port) }
+}
+impl Display for SocketAddrV4 { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.pad(&self.show__()) } }
+impl Debug for SocketAddrV4 { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.pad(&self.show__()) } }
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SocketAddrV6 { ip: Ipv6Addr, port: u16, flow: u32, scope: u32 }
+
+impl SocketAddrV6 {
+    pub fn new(ip: Ipv6Addr, port: u16, flowinfo: u32, scope_id: u32) -> SocketAddrV6 { SocketAddrV6 { ip: ip, port: port, flow: flowinfo, scope: scope_id } }
+    pub fn ip(&self) -> &Ipv6Addr { &self.ip }
+    pub fn port(&self) -> u16 { self.port }
+    pub fn flowinfo(&self) -> u32 { self.flow }
+    pub fn scope_id(&self) -> u32 { self.scope }
+    pub fn set_ip(&mut self, ip: Ipv6Addr) { self.ip = ip; }
+    pub fn set_port(&mut self, port: u16) { self.port = port; }
+    pub fn set_flowinfo(&mut self, flowinfo: u32) { self.flow = flowinfo; }
+    pub fn set_scope_id(&mut self, scope_id: u32) { self.scope = scope_id; }
+    fn show__(&self) -> String { if self.scope == 0 { format!("[{}]:{}", self.ip.show__(), self.port) } else { format!("[{}%{}]:{}", self.ip.show__(), self.scope, self.port) } }
+}
+impl Display for SocketAddrV6 { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.pad(&self.show__()) } }
+impl Debug for SocketAddrV6 { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.pad(&self.show__()) } }
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SocketAddr { V4(SocketAddrV4), V6(SocketAddrV6) }
 
 impl SocketAddr {
-    pub fn port(&self) -> u16 { self.port }
-    pub fn ip(&self) -> String { self.host.clone() }
-    pub fn show__(&self) -> String { if self.host.contains(":") { format!("[{}]:{}", self.host, self.port) } else { format!("{}:{}", self.host, self.port) } }
-    pub fn debug__(&self) -> String { self.show__() }
+    pub fn new(ip: IpAddr, port: u16) -> SocketAddr { match ip { IpAddr::V4(a) => SocketAddr::V4(SocketAddrV4::new(a, port)), IpAddr::V6(a) => SocketAddr::V6(SocketAddrV6::new(a, port, 0, 0)) } }
+    pub fn ip(&self) -> IpAddr { match self { SocketAddr::V4(a) => IpAddr::V4(a.ip), SocketAddr::V6(a) => IpAddr::V6(a.ip) } }
+    pub fn port(&self) -> u16 { match self { SocketAddr::V4(a) => a.port, SocketAddr::V6(a) => a.port } }
+    pub fn set_ip(&mut self, ip: IpAddr) { *self = SocketAddr::new(ip, self.port()); }
+    pub fn set_port(&mut self, port: u16) { match self { SocketAddr::V4(a) => { a.port = port; } SocketAddr::V6(a) => { a.port = port; } } }
+    pub fn is_ipv4(&self) -> bool { match self { SocketAddr::V4(_) => true, SocketAddr::V6(_) => false } }
+    pub fn is_ipv6(&self) -> bool { !self.is_ipv4() }
+    fn show__(&self) -> String { match self { SocketAddr::V4(a) => a.show__(), SocketAddr::V6(a) => a.show__() } }
+    fn parts__(&self) -> Vec<i64> {
+        match self {
+            SocketAddr::V4(a) => vec![4, 0, a.ip.bits as i64, a.port as i64, 0, 0],
+            SocketAddr::V6(a) => vec![6, a.ip.hi as i64, a.ip.lo as i64, a.port as i64, a.flow as i64, a.scope as i64],
+        }
+    }
 }
-impl Display for SocketAddr { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.show__()) } }
-impl Debug for SocketAddr { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
+impl Display for SocketAddr { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.pad(&self.show__()) } }
+impl Debug for SocketAddr { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.pad(&self.show__()) } }
+impl From<SocketAddrV4> for SocketAddr { fn from(a: SocketAddrV4) -> SocketAddr { SocketAddr::V4(a) } }
+impl From<SocketAddrV6> for SocketAddr { fn from(a: SocketAddrV6) -> SocketAddr { SocketAddr::V6(a) } }
+impl From<([u8; 4], u16)> for SocketAddr { fn from(a: ([u8; 4], u16)) -> SocketAddr { let (ip, port) = a; SocketAddr::new(IpAddr::V4(Ipv4Addr::from_octets(ip)), port) } }
+impl From<([u16; 8], u16)> for SocketAddr { fn from(a: ([u16; 8], u16)) -> SocketAddr { let (ip, port) = a; SocketAddr::new(IpAddr::V6(Ipv6Addr::from_segments(ip)), port) } }
+impl From<(IpAddr, u16)> for SocketAddr { fn from(a: (IpAddr, u16)) -> SocketAddr { SocketAddr::new(a.0, a.1) } }
+impl From<(Ipv4Addr, u16)> for SocketAddr { fn from(a: (Ipv4Addr, u16)) -> SocketAddr { SocketAddr::new(IpAddr::V4(a.0), a.1) } }
+impl From<(Ipv6Addr, u16)> for SocketAddr { fn from(a: (Ipv6Addr, u16)) -> SocketAddr { SocketAddr::new(IpAddr::V6(a.0), a.1) } }
 
-// Where to connect to: a text, a SocketAddr, or a host and a port.
-trait Address { fn text__(&self) -> String; }
-impl Address for String { fn text__(&self) -> String { self.clone() } }
-impl<P: Address> Address for &P { fn text__(&self) -> String { (**self).text__() } }
-impl Address for (&String, u16) { fn text__(&self) -> String { format!("{}:{}", self.0, self.1) } }
-impl Address for SocketAddr { fn text__(&self) -> String { self.show__() } }
-impl Address for (String, u16) { fn text__(&self) -> String { format!("{}:{}", self.0, self.1) } }
-
-fn std__address(s: &str) -> SocketAddr {
-    let at = s.rfind(":").unwrap_or(0);
-    let port = s.slice(at + 1).parse_i64().unwrap_or(0);
-    SocketAddr { host: s.slice(0, at), port: port as u16 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AddrKind { Ip, Ipv4, Ipv6, Socket, SocketV4, SocketV6 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddrParseError(AddrKind);
+impl Display for AddrParseError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> {
+        f.write_str(match self.0 {
+            AddrKind::Ip => "invalid IP address syntax", AddrKind::Ipv4 => "invalid IPv4 address syntax", AddrKind::Ipv6 => "invalid IPv6 address syntax",
+            AddrKind::Socket => "invalid socket address syntax", AddrKind::SocketV4 => "invalid IPv4 socket address syntax", AddrKind::SocketV6 => "invalid IPv6 socket address syntax",
+        })
+    }
 }
+impl Error for AddrParseError {}
+fn std__net_at(p: &Vec<i64>, i: usize) -> SocketAddr {
+    let ip = if p[i] == 4 { IpAddr::V4(Ipv4Addr { bits: p[i + 2] as u32 }) } else { IpAddr::V6(Ipv6Addr { hi: p[i + 1] as u64, lo: p[i + 2] as u64 }) };
+    match ip {
+        IpAddr::V4(a) => SocketAddr::V4(SocketAddrV4 { ip: a, port: p[i + 3] as u16 }),
+        IpAddr::V6(a) => SocketAddr::V6(SocketAddrV6 { ip: a, port: p[i + 3] as u16, flow: p[i + 4] as u32, scope: p[i + 5] as u32 }),
+    }
+}
+// `what`: 1 an IPv4 address, 2 an IPv6 one, 3 either, and 4 more for one with a port.
+fn std__net_read(s: &str, what: i64) -> Option<SocketAddr> { let mut p: Vec<i64> = Vec::new(); if clack_std_pure_net_parse(s, what, &mut p) { Some(std__net_at(&p, 0)) } else { None } }
+impl FromStr for Ipv4Addr { type Err = AddrParseError; fn from_str(s: &str) -> Result<Ipv4Addr, AddrParseError> { match std__net_read(s, 1) { Some(SocketAddr::V4(a)) => Ok(a.ip), _ => Err(AddrParseError(AddrKind::Ipv4)) } } }
+impl FromStr for Ipv6Addr { type Err = AddrParseError; fn from_str(s: &str) -> Result<Ipv6Addr, AddrParseError> { match std__net_read(s, 2) { Some(SocketAddr::V6(a)) => Ok(a.ip), _ => Err(AddrParseError(AddrKind::Ipv6)) } } }
+impl FromStr for IpAddr { type Err = AddrParseError; fn from_str(s: &str) -> Result<IpAddr, AddrParseError> { match std__net_read(s, 3) { Some(a) => Ok(a.ip()), None => Err(AddrParseError(AddrKind::Ip)) } } }
+impl FromStr for SocketAddrV4 { type Err = AddrParseError; fn from_str(s: &str) -> Result<SocketAddrV4, AddrParseError> { match std__net_read(s, 5) { Some(SocketAddr::V4(a)) => Ok(a), _ => Err(AddrParseError(AddrKind::SocketV4)) } } }
+impl FromStr for SocketAddrV6 { type Err = AddrParseError; fn from_str(s: &str) -> Result<SocketAddrV6, AddrParseError> { match std__net_read(s, 6) { Some(SocketAddr::V6(a)) => Ok(a), _ => Err(AddrParseError(AddrKind::SocketV6)) } } }
+impl FromStr for SocketAddr { type Err = AddrParseError; fn from_str(s: &str) -> Result<SocketAddr, AddrParseError> { match std__net_read(s, 7) { Some(a) => Ok(a), None => Err(AddrParseError(AddrKind::Socket)) } } }
+
+// The addresses a name stands for, one after the other.
+#[derive(Clone, Debug)]
+pub struct SocketAddrs { all: Vec<SocketAddr>, at: usize }
+impl Iterator for SocketAddrs { type Item = SocketAddr; fn next(&mut self) -> Option<SocketAddr> { if self.at >= self.all.len() { return None; } self.at += 1; Some(self.all[self.at - 1]) } }
+impl SocketAddrs { pub fn len(&self) -> usize { self.all.len() - self.at } }
+
+pub trait ToSocketAddrs { type Iter; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error>; }
+fn std__one_addr(a: SocketAddr) -> Result<SocketAddrs, Error> { Ok(SocketAddrs { all: vec![a], at: 0 }) }
+fn std__find_addrs(host: &str, port: u16) -> Result<SocketAddrs, Error> {
+    match std__net_read(host, 3) { Some(a) => { let mut b = a; b.set_port(port); return std__one_addr(b); } None => {} }
+    let mut p: Vec<i64> = Vec::new();
+    let r = clack_std_sock_find(host, port as i64, &mut p);
+    if r < 0 { return Err(std__failed(r)); }
+    let mut all: Vec<SocketAddr> = Vec::new();
+    let mut i: usize = 0;
+    while i < p.len() { all.push(std__net_at(&p, i)); i += 6; }
+    Ok(SocketAddrs { all: all, at: 0 })
+}
+impl ToSocketAddrs for String {
+    type Iter = SocketAddrs;
+    fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> {
+        match std__net_read(self, 7) { Some(a) => { return std__one_addr(a); } None => {} }
+        match self.rsplit_once(":") {
+            None => Err(std__fixed_error(ErrorKind::InvalidInput, "invalid socket address")),
+            Some((host, port)) => match port.parse::<u16>() { Ok(n) => std__find_addrs(&host, n), Err(_) => Err(std__fixed_error(ErrorKind::InvalidInput, "invalid port value")) },
+        }
+    }
+}
+impl<A: ToSocketAddrs> ToSocketAddrs for &A { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { (**self).to_socket_addrs() } }
+impl ToSocketAddrs for (&String, u16) { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { std__find_addrs(self.0, self.1) } }
+impl ToSocketAddrs for (String, u16) { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { std__find_addrs(&self.0, self.1) } }
+impl ToSocketAddrs for (IpAddr, u16) { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { std__one_addr(SocketAddr::new(self.0, self.1)) } }
+impl ToSocketAddrs for (Ipv4Addr, u16) { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { std__one_addr(SocketAddr::new(IpAddr::V4(self.0), self.1)) } }
+impl ToSocketAddrs for (Ipv6Addr, u16) { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { std__one_addr(SocketAddr::new(IpAddr::V6(self.0), self.1)) } }
+impl ToSocketAddrs for SocketAddr { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { std__one_addr(*self) } }
+impl ToSocketAddrs for SocketAddrV4 { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { std__one_addr(SocketAddr::V4(*self)) } }
+impl ToSocketAddrs for SocketAddrV6 { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { std__one_addr(SocketAddr::V6(*self)) } }
+impl ToSocketAddrs for Vec<SocketAddr> { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { Ok(SocketAddrs { all: self.clone(), at: 0 }) } }
+
+// Tries one address after the other. `what`: 0 connects, 1 listens.
+fn std__net_open<A: ToSocketAddrs>(to: A, what: i64) -> Result<i64, Error> {
+    let all = to.to_socket_addrs()?;
+    let mut last = std__fixed_error(ErrorKind::InvalidInput, "could not resolve to any addresses");
+    for a in all { let h = clack_std_sock_open(&a.parts__(), what, 0); if h >= 0 { return Ok(h); } last = std__failed(h); }
+    Err(last)
+}
+fn std__net_name(h: i64, peer: bool) -> Result<SocketAddr, Error> { let mut p: Vec<i64> = Vec::new(); let r = clack_std_sock_name(h, peer, &mut p); if r < 0 { Err(std__failed(r)) } else { Ok(std__net_at(&p, 0)) } }
 fn std__wait_ms(d: Option<Duration>) -> i64 {
     match d { Some(d) => { let ms = d.secs as i64 * 1000 + ((d.nanos + 999999) / 1000000) as i64; if ms == 0 { 1 } else { ms } } None => 0 }
 }
@@ -1477,16 +1845,14 @@ impl Handle for TcpStream { fn handle__(&self) -> i64 { self.h } }
 impl Source for TcpStream {}
 impl Sink for TcpStream {}
 impl TcpStream {
-    pub fn connect<P: Address>(at: P) -> Result<TcpStream, Error> {
-        let h = clack_std_sock_open(at.text__(), -1, 0, 0);
+    pub fn connect<A: ToSocketAddrs>(to: A) -> Result<TcpStream, Error> { Ok(TcpStream { h: std__net_open(to, 0)? }) }
+    pub fn connect_timeout(to: &SocketAddr, d: Duration) -> Result<TcpStream, Error> {
+        if d.is_zero() { return Err(std__fixed_error(ErrorKind::InvalidInput, "cannot set a 0 duration timeout")); }
+        let h = clack_std_sock_open(&to.parts__(), 0, std__wait_ms(Some(d)));
         if h < 0 { Err(std__failed(h)) } else { Ok(TcpStream { h: h }) }
     }
-    pub fn connect_timeout(at: &SocketAddr, d: Duration) -> Result<TcpStream, Error> {
-        let h = clack_std_sock_open(&at.show__(), -1, 0, std__wait_ms(Some(d)));
-        if h < 0 { Err(std__failed(h)) } else { Ok(TcpStream { h: h }) }
-    }
-    pub fn peer_addr(&self) -> Result<SocketAddr, Error> { let mut e = 0; let s = clack_std_sock_name(self.h, true, &mut e); if e < 0 { Err(std__failed(e)) } else { Ok(std__address(&s)) } }
-    pub fn local_addr(&self) -> Result<SocketAddr, Error> { let mut e = 0; let s = clack_std_sock_name(self.h, false, &mut e); if e < 0 { Err(std__failed(e)) } else { Ok(std__address(&s)) } }
+    pub fn peer_addr(&self) -> Result<SocketAddr, Error> { std__net_name(self.h, true) }
+    pub fn local_addr(&self) -> Result<SocketAddr, Error> { std__net_name(self.h, false) }
     pub fn set_nodelay(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 3, if on { 1 } else { 0 })) }
     pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
     pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 0, std__wait_ms(d))) }
@@ -1500,17 +1866,14 @@ impl Drop for TcpStream { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 pub struct TcpListener { h: i64 }
 
 impl TcpListener {
-    pub fn bind<P: Address>(at: P) -> Result<TcpListener, Error> {
-        let h = clack_std_sock_open(at.text__(), -1, 1, 0);
-        if h < 0 { Err(std__failed(h)) } else { Ok(TcpListener { h: h }) }
-    }
+    pub fn bind<A: ToSocketAddrs>(at: A) -> Result<TcpListener, Error> { Ok(TcpListener { h: std__net_open(at, 1)? }) }
     pub fn accept(&self) -> Result<(TcpStream, SocketAddr), Error> {
-        let mut from = String::new();
+        let mut from: Vec<i64> = Vec::new();
         let h = clack_std_sock_accept(self.h, &mut from);
-        if h < 0 { Err(std__failed(h)) } else { Ok((TcpStream { h: h }, std__address(&from))) }
+        if h < 0 { Err(std__failed(h)) } else { Ok((TcpStream { h: h }, std__net_at(&from, 0))) }
     }
     pub fn incoming(&self) -> Incoming { Incoming { h: clack_std_fd_keep(self.h) } }
-    pub fn local_addr(&self) -> Result<SocketAddr, Error> { let mut e = 0; let s = clack_std_sock_name(self.h, false, &mut e); if e < 0 { Err(std__failed(e)) } else { Ok(std__address(&s)) } }
+    pub fn local_addr(&self) -> Result<SocketAddr, Error> { std__net_name(self.h, false) }
     pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
     pub fn try_clone(&self) -> Result<TcpListener, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(std__failed(h)) } else { Ok(TcpListener { h: h }) } }
     pub fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.h) as i32 }
@@ -1522,7 +1885,7 @@ pub struct Incoming { h: i64 }
 impl Iterator for Incoming {
     type Item = Result<TcpStream, Error>;
     fn next(&mut self) -> Option<Result<TcpStream, Error>> {
-        let mut from = String::new();
+        let mut from: Vec<i64> = Vec::new();
         let h = clack_std_sock_accept(self.h, &mut from);
         if h < 0 { Some(Err(std__failed(h))) } else { Some(Ok(TcpStream { h: h })) }
     }
@@ -1530,6 +1893,16 @@ impl Iterator for Incoming {
 impl Drop for Incoming { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
 //@mod std::os::unix::net
+#[derive(Clone)]
+pub struct UnixAddr { path: String }
+//@name std::os::unix::net::SocketAddr UnixAddr
+impl UnixAddr {
+    pub fn is_unnamed(&self) -> bool { self.path.is_empty() }
+    pub fn as_pathname(&self) -> Option<&Path> { if self.path.is_empty() { None } else { Some(std__path(self.path.clone())) } }
+}
+impl Debug for UnixAddr { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { if self.path.is_empty() { f.write_str("(unnamed)") } else { f.write_str(&format!("{:?} (pathname)", self.path)) } } }
+fn std__unix_name(h: i64, peer: bool) -> Result<UnixAddr, Error> { let mut e = 0; let s = clack_std_sock_path_of(h, peer, &mut e); if e < 0 { Err(std__failed(e)) } else { Ok(UnixAddr { path: s }) } }
+
 pub struct UnixStream { h: i64 }
 
 impl Handle for UnixStream { fn handle__(&self) -> i64 { self.h } }
@@ -1537,7 +1910,7 @@ impl Source for UnixStream {}
 impl Sink for UnixStream {}
 impl UnixStream {
     pub fn connect<P: AsRef<Path>>(at: P) -> Result<UnixStream, Error> {
-        let h = clack_std_sock_open(at.text__(), 0, 2, 0);
+        let h = clack_std_sock_path(at.text__(), 0);
         if h < 0 { Err(std__failed(h)) } else { Ok(UnixStream { h: h }) }
     }
     pub fn pair() -> Result<(UnixStream, UnixStream), Error> {
@@ -1545,6 +1918,8 @@ impl UnixStream {
         let a = clack_std_sock_pair(&mut b);
         if a < 0 { Err(std__failed(a)) } else { Ok((UnixStream { h: a }, UnixStream { h: b })) }
     }
+    pub fn local_addr(&self) -> Result<UnixAddr, Error> { std__unix_name(self.h, false) }
+    pub fn peer_addr(&self) -> Result<UnixAddr, Error> { std__unix_name(self.h, true) }
     pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
     pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 0, std__wait_ms(d))) }
     pub fn set_write_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 1, std__wait_ms(d))) }
@@ -1560,14 +1935,15 @@ pub struct UnixListener { h: i64 }
 
 impl UnixListener {
     pub fn bind<P: AsRef<Path>>(at: P) -> Result<UnixListener, Error> {
-        let h = clack_std_sock_open(at.text__(), 0, 3, 0);
+        let h = clack_std_sock_path(at.text__(), 1);
         if h < 0 { Err(std__failed(h)) } else { Ok(UnixListener { h: h }) }
     }
-    pub fn accept(&self) -> Result<(UnixStream, String), Error> {
-        let mut from = String::new();
+    pub fn accept(&self) -> Result<(UnixStream, UnixAddr), Error> {
+        let mut from: Vec<i64> = Vec::new();
         let h = clack_std_sock_accept(self.h, &mut from);
-        if h < 0 { Err(std__failed(h)) } else { Ok((UnixStream { h: h }, from)) }
+        if h < 0 { Err(std__failed(h)) } else { Ok((UnixStream { h: h }, std__unix_name(h, true)?)) }
     }
+    pub fn local_addr(&self) -> Result<UnixAddr, Error> { std__unix_name(self.h, false) }
     pub fn incoming(&self) -> UnixIncoming { UnixIncoming { h: clack_std_fd_keep(self.h) } }
     pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
     pub fn try_clone(&self) -> Result<UnixListener, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(std__failed(h)) } else { Ok(UnixListener { h: h }) } }
@@ -1580,7 +1956,7 @@ pub struct UnixIncoming { h: i64 }
 impl Iterator for UnixIncoming {
     type Item = Result<UnixStream, Error>;
     fn next(&mut self) -> Option<Result<UnixStream, Error>> {
-        let mut from = String::new();
+        let mut from: Vec<i64> = Vec::new();
         let h = clack_std_sock_accept(self.h, &mut from);
         if h < 0 { Some(Err(std__failed(h))) } else { Some(Ok(UnixStream { h: h })) }
     }
@@ -1697,6 +2073,52 @@ impl Default for Condvar { fn default() -> Condvar { Condvar::new() } }
 
 // A channel is a queue in a Mutex with a Condvar for each side.
 struct Queue<T> { items: Vec<Option<T>>, head: usize, senders: usize, open: bool, room: i64, taken: usize }
+//@mod std::task
+// What is waited for with `.await`: a task that is stopped, or whose time is up, waits no longer.
+//@name std::task::Duration Duration
+//@name std::task::Instant Instant
+pub fn task__ms__(d: Duration) -> i64 { let ms = d.as_nanos().div_ceil(1000000); if ms > 9223372036854 { 9223372036854 } else { ms as i64 } }
+pub fn task__sleep(d: Duration) { std::time::sleep_ms(task__ms__(d)); }
+pub fn task__sleep_until(at: Instant) { task__sleep(at.saturating_duration_since(Instant::now())); }
+pub fn task__yield_now() { clack_std_thread_yield(); }
+pub fn task__block_on<T>(x: T) -> T { x }
+pub struct Interval { every: Duration, next: Instant }
+pub fn task__interval(every: Duration) -> Interval { Interval { every: every, next: Instant::now() } }
+impl Interval { pub fn tick(&mut self) -> Instant { let at = self.next; task__sleep_until(at); self.next = at + self.every; at } }
+
+pub struct TaskMutex<T> { v: Vec<T>, m: i64 }
+//@name std::task::Mutex TaskMutex
+impl<T> TaskMutex<T> {
+    pub fn new(x: T) -> TaskMutex<T> { TaskMutex { v: vec![x], m: clack_std_gate_new() } }
+    pub fn const_new(x: T) -> TaskMutex<T> { TaskMutex::new(x) }
+    pub fn lock(&self) -> TaskGuard<T> { let got = clack_std_gate_take(self.m, true, true); TaskGuard { v: self.v.alias__(), m: if got { self.m } else { 0 } } }
+    pub fn blocking_lock(&self) -> TaskGuard<T> { self.lock() }
+    pub fn try_lock(&self) -> Result<TaskGuard<T>, TryLockError<TaskGuard<T>>> { if clack_std_gate_take(self.m, true, false) { Ok(TaskGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn get_mut(&mut self) -> &mut T { &mut self.v[0] }
+    pub fn into_inner(self) -> T { let mut me = self; me.v.remove(0) }
+}
+impl<T> Drop for TaskMutex<T> { fn drop(&mut self) { clack_std_gate_drop(self.m); } }
+impl<T: Default> Default for TaskMutex<T> { fn default() -> TaskMutex<T> { TaskMutex::new(Default::default()) } }
+pub struct TaskRwLock<T> { v: Vec<T>, m: i64 }
+//@name std::task::RwLock TaskRwLock
+impl<T> TaskRwLock<T> {
+    pub fn new(x: T) -> TaskRwLock<T> { TaskRwLock { v: vec![x], m: clack_std_gate_new() } }
+    pub fn const_new(x: T) -> TaskRwLock<T> { TaskRwLock::new(x) }
+    pub fn read(&self) -> TaskGuard<T> { let got = clack_std_gate_take(self.m, false, true); TaskGuard { v: self.v.alias__(), m: if got { self.m } else { 0 } } }
+    pub fn write(&self) -> TaskGuard<T> { let got = clack_std_gate_take(self.m, true, true); TaskGuard { v: self.v.alias__(), m: if got { self.m } else { 0 } } }
+    pub fn into_inner(self) -> T { let mut me = self; me.v.remove(0) }
+}
+impl<T> Drop for TaskRwLock<T> { fn drop(&mut self) { clack_std_gate_drop(self.m); } }
+#[pointer]
+pub struct TaskGuard<T> { v: Vec<T>, m: i64 }
+//@name std::task::MutexGuard TaskGuard
+//@name std::task::RwLockReadGuard TaskGuard
+//@name std::task::RwLockWriteGuard TaskGuard
+impl<T> Drop for TaskGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_gate_give(self.m); } }
+impl<T: Display> Display for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
+impl<T: Debug> Debug for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("{:?}", self.v[0])) } }
+
+//@mod std::sync
 struct Channel<T> { q: Mutex<Queue<T>>, filled: Condvar, emptied: Condvar }
 
 //@mod std::sync::mpsc
@@ -2170,6 +2592,7 @@ pub fn mem__replace<T>(a: &mut T, b: T) -> T { let mut x = b; swap__(a, &mut x);
 pub fn mem__take<T: Default>(a: &mut T) -> T { let mut x: T = Default::default(); swap__(a, &mut x); x }
 pub fn mem__drop<T>(x: T) {}
 pub fn mem__size_of<T>() -> usize { size_of__::<T>() }
+pub fn mem__size_of_val<T>(x: &T) -> usize { size_of_val__(x) }
 
 //@mod std::cmp
 pub fn cmp__max<T: Ord>(a: T, b: T) -> T { match Ord::cmp(&a, &b) { Ordering::Greater => a, _ => b } }
@@ -2197,6 +2620,16 @@ impl<T: Hashed> Hashed for Arc<T> { fn hash_of__(&self) -> u64 { self.v[0].hash_
 impl<A: Hashed, B: Hashed> Hashed for (A, B) { fn hash_of__(&self) -> u64 { std__mix(self.0.hash_of__(), self.1.hash_of__()) } }
 impl<A: Hashed, B: Hashed, C: Hashed> Hashed for (A, B, C) { fn hash_of__(&self) -> u64 { std__mix(std__mix(self.0.hash_of__(), self.1.hash_of__()), self.2.hash_of__()) } }
 impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed> Hashed for (A, B, C, D) { fn hash_of__(&self) -> u64 { std__mix(std__mix(self.0.hash_of__(), self.1.hash_of__()), std__mix(self.2.hash_of__(), self.3.hash_of__())) } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed> Hashed for (A, B, C, D, E) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed> Hashed for (A, B, C, D, E, F) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed> Hashed for (A, B, C, D, E, F, G) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed, H: Hashed> Hashed for (A, B, C, D, E, F, G, H) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h = std__mix(h, self.7.hash_of__()); h } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed, H: Hashed, I: Hashed> Hashed for (A, B, C, D, E, F, G, H, I) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h = std__mix(h, self.7.hash_of__()); h = std__mix(h, self.8.hash_of__()); h } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed, H: Hashed, I: Hashed, J: Hashed> Hashed for (A, B, C, D, E, F, G, H, I, J) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h = std__mix(h, self.7.hash_of__()); h = std__mix(h, self.8.hash_of__()); h = std__mix(h, self.9.hash_of__()); h } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed, H: Hashed, I: Hashed, J: Hashed, K: Hashed> Hashed for (A, B, C, D, E, F, G, H, I, J, K) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h = std__mix(h, self.7.hash_of__()); h = std__mix(h, self.8.hash_of__()); h = std__mix(h, self.9.hash_of__()); h = std__mix(h, self.10.hash_of__()); h } }
+impl<A: Hashed, B: Hashed, C: Hashed, D: Hashed, E: Hashed, F: Hashed, G: Hashed, H: Hashed, I: Hashed, J: Hashed, K: Hashed, L: Hashed> Hashed for (A, B, C, D, E, F, G, H, I, J, K, L) { fn hash_of__(&self) -> u64 { let mut h: u64 = 9; h = std__mix(h, self.0.hash_of__()); h = std__mix(h, self.1.hash_of__()); h = std__mix(h, self.2.hash_of__()); h = std__mix(h, self.3.hash_of__()); h = std__mix(h, self.4.hash_of__()); h = std__mix(h, self.5.hash_of__()); h = std__mix(h, self.6.hash_of__()); h = std__mix(h, self.7.hash_of__()); h = std__mix(h, self.8.hash_of__()); h = std__mix(h, self.9.hash_of__()); h = std__mix(h, self.10.hash_of__()); h = std__mix(h, self.11.hash_of__()); h } }
+trait Mixed { fn mixed__(self, b: u64) -> u64; }
+impl Mixed for u64 { fn mixed__(self, b: u64) -> u64 { std__mix(self, b) } }
 fn std__mix(a: u64, b: u64) -> u64 { (a ^ (a >> 29)).wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(b) }
 
 pub struct DefaultHasher { h: u64 }
@@ -2211,12 +2644,13 @@ impl Default for DefaultHasher { fn default() -> DefaultHasher { DefaultHasher {
 
 //@mod std::collections
 // What a key can be looked up by: itself, or what it refers to.
-trait Keyed__<K> { fn keyed__(&self) {} }
+trait Keyed__<K> { fn is__(&self, k: &K) -> bool; }
 trait Sorted__<K> { fn after__(&self, k: &K) -> Ordering; }
 impl<T: Ord> Sorted__<T> for T { fn after__(&self, k: &T) -> Ordering { Ord::cmp(self, k) } }
 impl<T: Ord> Sorted__<&T> for T { fn after__(&self, k: &&T) -> Ordering { Ord::cmp(self, *k) } }
-impl<T> Keyed__<T> for T {}
-impl<T> Keyed__<&T> for T {}
+impl<T: PartialEq> Keyed__<T> for T { fn is__(&self, k: &T) -> bool { *k == *self } }
+impl<T: PartialEq> Keyed__<&T> for T { fn is__(&self, k: &&T) -> bool { **k == *self } }
+impl<T: PartialEq> Keyed__<Arc<T>> for T { fn is__(&self, k: &Arc<T>) -> bool { k.v[0] == *self } }
 // Keys and values stand in the order they were put in; what is removed is replaced by the last one. `index` finds the place of a key.
 pub struct HashMap<K, V> { keys: Vec<K>, vals: Vec<V>, sums: Vec<u64>, index: Vec<usize> }
 
@@ -2237,7 +2671,7 @@ impl<K, V> HashMap<K, V> {
         loop {
             let i = self.index[at];
             if i == 0 { return (0, at); }
-            if self.sums[i - 1] == sum && self.keys[i - 1] == *k { return (i, at); }
+            if self.sums[i - 1] == sum && k.is__(&self.keys[i - 1]) { return (i, at); }
             at = (at + 1) & mask;
         }
     }
@@ -2667,6 +3101,11 @@ pub const f32__LOG2_10: f32 = 3.32192809488736234787031942948939018;
 pub const f32__LOG10_2: f32 = 0.301029995663981195213738894724493027;
 
 //@mod std::borrow
+pub trait Borrow<T> { fn borrow(&self) -> &T; }
+impl<T> Borrow<T> for T { fn borrow(&self) -> &T { self } }
+impl<T> Borrow<T> for &T { fn borrow(&self) -> &T { *self } }
+impl<T> Borrow<[T]> for Vec<T> { fn borrow(&self) -> &[T] { self } }
+impl Borrow<str> for String { fn borrow(&self) -> &str { self } }
 pub struct Cow<T> { of: T }
 pub fn borrow__cow_borrowed<T: Clone>(x: &T) -> T { x.clone() }
 pub fn borrow__cow_owned<T>(x: T) -> T { x }

@@ -13,6 +13,7 @@
 #include "clack_rt.h"
 
 #ifndef CLACK_OS_WINDOWS
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -259,10 +260,14 @@ static void mutex_release(Mutex *m) {
 
 static void hold(int64_t id);
 static void let_go(int64_t id);
+static void leave_turn(void);
 void clack_mutex_lock(int64_t id) {
     Mutex *m = (Mutex *)acquire(id, MUTEX, false);
     if (!m) return;
-    if (pthread_mutex_lock(&m->lock)) mutex_release(m);
+    int failed = pthread_mutex_trylock(&m->lock);
+    /* Whoever has it may be another arm of the same select!, which waits for its turn. */
+    if (failed == EBUSY) { leave_turn(); failed = pthread_mutex_lock(&m->lock); }
+    if (failed) mutex_release(m);
     else hold(id);
 }
 
@@ -446,6 +451,10 @@ typedef struct Group {
 /* An arm of select! that takes something has the turn until it waits again or is over, and the others take nothing as long. So an arm is
  * stopped between two waits only as a future is dropped between two polls: what it took and finished with is not lost. */
 static pthread_mutex_t turns = PTHREAD_MUTEX_INITIALIZER;
+/* Where something can come between a check and a wait. A test puts a sleep here. */
+#ifndef CLACK_TASK_GAP
+#define CLACK_TASK_GAP() ((void)0)
+#endif
 
 struct ClackTaskState {
     pthread_mutex_t lock;       /* what it waits on */
@@ -473,7 +482,7 @@ typedef struct {
     bool no_pipe, running;
     int past;
     Frame *frames;
-    int64_t *held;    /* mutexes */
+    struct Held { int64_t id; void (*give)(int64_t); } *held;    /* mutexes */
     size_t held_len, held_cap;
     ClackEnd *ends;
     Group *building;
@@ -508,21 +517,24 @@ static Self *self_make(void) {
 }
 
 /* Mutexes a task holds, so that one that is stopped or panics does not keep them for ever. */
-static void hold(int64_t id) {
+static void give_mutex(int64_t id) { clack_mutex_unlock(id); }
+static void hold_as(int64_t id, void (*give)(int64_t)) {
     Self *s = self_get();
     if (!s) return;
     if (s->held_len == s->held_cap) s->held = clack_realloc(s->held, (s->held_cap = s->held_cap ? 2 * s->held_cap : 4) * sizeof *s->held);
-    s->held[s->held_len++] = id;
+    s->held[s->held_len++] = (struct Held){id, give};
 }
+static void hold(int64_t id) { hold_as(id, give_mutex); }
 static void let_go(int64_t id) {
     Self *s = self_get();
-    for (size_t i = s ? s->held_len : 0; i-- > 0;) if (s->held[i] == id) {
+    for (size_t i = s ? s->held_len : 0; i-- > 0;) if (s->held[i].id == id) {
         for (; i + 1 < s->held_len; ++i) s->held[i] = s->held[i + 1];
         --s->held_len;
         return;
     }
 }
-static void let_go_from(Self *s, size_t n) { while (s->held_len > n) clack_mutex_unlock(s->held[s->held_len - 1]); }
+static void let_go_from(Self *s, size_t n) { while (s->held_len > n) { struct Held h = s->held[s->held_len - 1]; h.give(h.id); } }
+static void op_holds(int64_t lock, void (*give)(int64_t), bool taken) { if (taken) hold_as(lock, give); else let_go(lock); }
 
 static bool op_stoppable(void) {
     Self *s = self_get();
@@ -544,22 +556,25 @@ static void end_turn(ClackTaskState *t) {
         pthread_cond_broadcast(&t->group->cond);
     }
 }
+static void leave_turn(void) {
+    Self *s = self_get();
+    ClackTaskState *t = s ? s->task : NULL;
+    if (!t || !t->group) return;
+    pthread_mutex_lock(&turns);
+    uint32_t me = (uint32_t)1 << t->index;
+    if (!(t->group->parked & me)) {
+        t->group->parked |= me;
+        pthread_cond_broadcast(&t->group->cond);
+    }
+    end_turn(t);
+    pthread_mutex_unlock(&turns);
+}
 static bool op_giving_up(void) {
     Self *s = self_get();
     if (!s) return false;
     if (op_stopped()) return true;
     if (s->deadline && clack_time_monotonic_ns() >= s->deadline) return s->late = true;
-    ClackTaskState *t = s->task;
-    if (t && t->group) {
-        pthread_mutex_lock(&turns);
-        uint32_t me = (uint32_t)1 << t->index;
-        if (!(t->group->parked & me)) {
-            t->group->parked |= me;
-            pthread_cond_broadcast(&t->group->cond);
-        }
-        end_turn(t);
-        pthread_mutex_unlock(&turns);
-    }
+    leave_turn();
     return false;
 }
 static int op_wake_fd(void) {
@@ -677,7 +692,7 @@ static void op_panicked(const char *message) {
     longjmp(s->out, 1);
 }
 static const ClackStopOps stop_ops = {op_stoppable, op_stopped, op_giving_up, op_wake_fd, op_left_ms, op_claim, op_turn, op_nap,
-                                      op_watch, op_unwatch, op_cond_wait, op_panicked};
+                                      op_watch, op_unwatch, op_cond_wait, op_panicked, op_holds};
 
 static void group_release(Group *g) {
     if (atomic_fetch_sub(&g->refs, 1) != 1) return;
@@ -946,8 +961,10 @@ int64_t clack_task_select_wait(void) {
             /* op_giving_up takes `turns` itself. */
             pthread_mutex_unlock(&turns);
             bool stop = op_giving_up();
+            CLACK_TASK_GAP();
             pthread_mutex_lock(&turns);
-            if (stop && g->winner == -1) break;
+            /* An abort in between has signalled already, when nobody waited yet. */
+            if ((stop || op_stopped()) && g->winner == -1) break;
             if (g->winner == -1) cond_until(&g->cond, &turns, s->deadline);
         }
     }

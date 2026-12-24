@@ -1,0 +1,9 @@
+Some(45)
+true true
+"hi\n"
+true
+true
+true
+1
+true
+["0", "1", "2"]

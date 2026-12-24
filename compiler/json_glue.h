@@ -346,7 +346,7 @@ static void owned_only(CG *g,const TypeExpr *t,Span at) {
 }
 static Text reads_field(CG *g,StructField *f,Text t,Text place) {
     if (!f->read_fn) owned_only(g,f->type,f->span);
-    if (!f->read_fn) return reads(g,t,place);
+    if (!f->read_fn) return reads(g,sized(g,f->type),place);
     Text name=fmt(g,"cl_read_with_%d",++g->json_fns);
     sb_printf(&g->protos,READ_SIG ";\n",name,storage(g,t));
     Aside a={.out=g->out,.indent=g->indent,.drops=g->drops,.dead=g->dead,.ending=g->ending};
@@ -454,13 +454,13 @@ static Text reads_payload(CG *g,Text t,Item *it,int i) {
     aside_begin(g,&a,READ_SIG,name,t);
     line(g,"out->tag = %d;",i);
     for (int k=0;k<v->tuple_count;k++) owned_only(g,v->tuple_types[k],v->span);
-    if (v->tuple_count==1) line(g,"return %s;",reads(g,type(g,v->tuple_types[0]),fmt(g,"%sf0",from)));
+    if (v->tuple_count==1) line(g,"return %s;",reads(g,sized(g,v->tuple_types[0]),fmt(g,"%sf0",from)));
     else if (v->tuple_count) {
         Text expected=fmt(g,"tuple variant %s::%s",written(it),v->name);
         line(g,"if (!clack_jr_open(in, '[', %s)) return false;",quote(g,expected));
         for (int k=0;k<v->tuple_count;k++) {
             line(g,"if (!clack_jr_next(in)) return !in->kind && clack_jr_length(in, %d, %s);",k,quote(g,fmt(g,"%s with %d elements",expected,v->tuple_count)));
-            line(g,"if (!%s) return false;",reads(g,type(g,v->tuple_types[k]),fmt(g,"%sf%d",from,k)));
+            line(g,"if (!%s) return false;",reads(g,sized(g,v->tuple_types[k]),fmt(g,"%sf%d",from,k)));
         }
         line(g,"if (clack_jr_next(in)) return clack_jr_long(in);"); line(g,"return !in->kind;");
     } else if (v->struct_field_count)
@@ -566,7 +566,12 @@ static Text reader(CG *g,Text t) {
         line(g,"while (clack_jr_next(in)) {"); g->indent++;
         line(g,"%s one = {0};",ec); line(g,"bool ok = %s;",reads(g,et,"one")); line(g,"clack_vec_push_raw(out, &one);");
         line(g,"if (!ok) return false;");
-        g->indent--; line(g,"}"); line(g,"return !in->kind;");
+        Text many=arg(g,t,1);
+        if (many) {
+            Text expected=quote(g,eq(many,"#0")?"an empty array":fmt(g,"an array of length %s",many+1));
+            line(g,"if (out->len == %s) { if (clack_jr_next(in)) return clack_jr_long(in); return !in->kind; }",many+1);
+            g->indent--; line(g,"}"); line(g,"return !in->kind && (out->len == %s || clack_jr_length(in, out->len, %s));",many+1,expected);
+        } else { g->indent--; line(g,"}"); line(g,"return !in->kind;"); }
     } else if (generic(t,"Map")) {
         Text et=elem(g,t),ec=storage(g,et);
         line(g,"if (!clack_jr_open(in, '{', \"a map\")) return false;");
@@ -624,7 +629,7 @@ static Text reader(CG *g,Text t) {
         if (one>=0) {
             owned_only(g,it->fields[one].type,it->fields[one].span);
             for (int i=0;i<it->field_count;i++) if (i!=one) defaults(g,type(g,it->fields[i].type),fmt(g,"out->%s",ident(g,it->fields[i].name)),it->span);
-            line(g,"return %s;",reads(g,type(g,it->fields[one].type),fmt(g,"out->%s",ident(g,it->fields[one].name))));
+            line(g,"return %s;",reads(g,sized(g,it->fields[one].type),fmt(g,"out->%s",ident(g,it->fields[one].name))));
         } else if (it->is_unit) line(g,"return clack_jr_unit(in, \"unit struct %s\");",written(it));
         else {
             Text whole=SERDE(it,"default"); bool tuple=tuple_like(it->fields,it->field_count);
@@ -747,7 +752,7 @@ static Value serde_call(CG *g,Expr *e,Text n,Text expected) {
         r=tmp(g,fmt(g,"Result<%s,%s>",t,fail),NULL);
         line(g,"{"); g->indent++;
         line(g,"ClackJsonIn *in = (ClackJsonIn *)(uintptr_t)%s;",at.code);
-        line(g,"if (%s) %s.is_ok = true;",reads(g,t,fmt(g,"%s.ok",r.code)),r.code);
+        line(g,"if (%s) %s.is_ok = true;",reads(g,e->made?sized(g,e->made):t,fmt(g,"%s.ok",r.code)),r.code);
         line(g,"else {"); g->indent++;
         drop(g,val(t,fmt(g,"%s.ok",r.code)));
         line(g,"%s.ok = (%s){0};",r.code,storage(g,t));
@@ -788,7 +793,7 @@ static Value serde_call(CG *g,Expr *e,Text n,Text expected) {
             line(g,"ClackJsonIn reader = {.s = (const char *)%s.data, .n = %s.len}, *in = &reader;",x.code,x.code);
             if (!bytes && !string(x.type)) error(g,e->args[0]->span,fmt(g,"serde_json::%s reads text or bytes, found %s",n,x.type));
         }
-        line(g,"if (%s && clack_jr_end(in)) %s.is_ok = true;",reads(g,t,fmt(g,"%s.ok",r.code)),r.code);
+        line(g,"if (%s && clack_jr_end(in)) %s.is_ok = true;",reads(g,e->made?sized(g,e->made):t,fmt(g,"%s.ok",r.code)),r.code);
         line(g,"else {"); g->indent++;
         drop(g,val(t,fmt(g,"%s.ok",r.code)));
         line(g,"%s.ok = (%s){0};",r.code,storage(g,t));

@@ -1,0 +1,9 @@
+fn main() {
+    let v: Vec<f32> = vec![1.0, 2.0];
+    println!("{:?}", <[f32; 2]>::try_from(v).ok());
+    println!("{:?}", <[u8; 2]>::try_from(vec![1u8, 2, 3]).ok());
+    println!("{:?}", Some(vec![1u8, 2]).and_then(|b| <[u8; 2]>::try_from(b).ok()));
+    let s: &[u8] = &[1, 2]; let a: [u8; 2] = s.try_into().unwrap(); println!("{:?}", a);
+    println!("{:?}", <[u8; 2]>::try_from(s).ok()); println!("{:?}", <[u8; 2]>::try_from(&s[..1]).is_err());
+    let f = [0u8; 4]; println!("{}", u32::from_le_bytes(f[0..4].try_into().unwrap()));
+}

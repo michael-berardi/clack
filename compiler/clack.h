@@ -288,6 +288,7 @@ struct TypeExpr {
     bool lasts;             /* `&'static T` */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     unsigned char texts;    /* of a field: which texts have come there (views.h) */
+    bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
     bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here; what it points to is not looked at */
 };
 
@@ -387,6 +388,7 @@ typedef struct Param {
     bool self_mut;
     Pattern *pat;         /* closures: what it is */
     unsigned char texts;  /* views.h */
+    bool once;            /* closures: written `&&T`, and `&T` here */
     Span span;
 } Param;
 
@@ -409,6 +411,7 @@ struct Expr {
     Expr *lhs;
     Expr *rhs;
     bool is_mut_ref;
+    bool was_method;        /* `x.f(a)` written as `f(&mut x, a)`: a may still look at x */
     bool looked_at;  /* a shared `&` is expected here, and the type checker does not know what it is given */
     bool range_inclusive;
     bool packed;    /* code generation: the strings of this list are kept in one block with it */
@@ -457,7 +460,9 @@ struct Expr {
     Param *closure_params;
     int closure_param_count;
     TypeExpr *closure_ret;
+    TypeExpr *result;       /* a closure: what generic.c found that it gives, where nothing says it and there is no `&` in it */
     bool moves;            /* `move |..|` */
+    bool handed_over;      /* the name of a function, given to one that calls it: whether that may be used was asked where it is written */
     Expr *origin;          /* a closure: what it is a copy of */
     /* Written out by closures.c */
     bool here;             /* the body of a closure or an `async` block with a `return` or a `?` in it: they leave only this, with its value */
@@ -596,6 +601,7 @@ struct Item {
     bool is_bench;
     bool is_no_mangle;
     bool is_axiom;
+    bool is_variadic;      /* C: `, ...` after the parameters */
     bool takes_closure;     /* written out where it is called, with the closure in place; gone after the type checker */
     /* Struct */
     bool is_unit;           /* `struct S;` */
@@ -635,6 +641,7 @@ struct Item {
     bool swaps;             /* a function of the library that exchanges what its two `&mut` point to */
     bool is_text;           /* a type of the library that is a text to the later stages: Path, OsStr */
     bool is_pointer;        /* one that stands for what is in it, as Box does: Arc, MutexGuard */
+    bool for_static;        /* it makes the first value of a `static`: what is lent in there lasts */
     bool is_mut_static;     /* `static mut` */
     struct Item *cell;      /* static: the function that lends the one value of it, which is made when it is first asked for */
     bool gives_own;         /* what it returns holds no reference to `self`, whatever `T` and `Self::Item` are */
@@ -951,6 +958,10 @@ bool clack_is_library_fn(const char *path);
 const char *clack_library_type(const char *path);  /* what a library function returns; NULL when there is none of that name */
 /* How many arguments a method of a library type (`of` is its name, as `Vec` or `i64`) or a function (`of` is "Vec::", "fs::") takes; false when there is none of that name. */
 bool clack_constant(const Expr *e);  /* a number, a bool or a character that is written out */
+bool clack_empty_list(const Expr *e);  /* `[]` */
+/* Whether `&e` is there as long as the program runs (lasting.h). `local`: whether this names a variable. */
+bool clack_lasts(const SemaProgram *p,const Expr *e,bool (*local)(void *,const Expr *),void *at);
+bool clack_type_lasts(const SemaProgram *p,const TypeExpr *t);
 bool clack_library_args(const char *of,const char *name,int *least,int *most);
 bool clack_is_library_method(const char *name);
 const char *clack_library_fn(const char *path);  /* the full name of the library function a path means, or NULL */

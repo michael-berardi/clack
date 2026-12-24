@@ -1,0 +1,9 @@
+mod w;
+use p::Child;
+use std::sync::mpsc;
+struct A { tx: mpsc::Sender<i64>, c: Option<Box<dyn Child>> }
+fn main() {
+    let (tx, rx) = mpsc::channel(); let a = A { tx, c: Some(p::one()) };
+    a.tx.send(4).unwrap(); println!("{} {} {}", rx.recv().unwrap(), a.c.unwrap().id(), p::Sender { x: 1 }.x);
+    println!("{}", w::run());
+}

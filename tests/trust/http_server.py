@@ -29,7 +29,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/missing":
             self.reply(404, b"nothing here")
         elif path == "/slow":
-            time.sleep(5)
+            time.sleep(600)
             self.reply(200, b"late")
         elif path == "/hop":
             self.reply(302, headers=[("Location", "/echo")])

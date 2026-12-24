@@ -393,6 +393,7 @@ static inline int clack_str_cmp(ClackString a, ClackString b) {
 bool clack_str_contains(ClackString s, ClackString needle);
 bool clack_str_starts_with(ClackString s, ClackString prefix);
 bool clack_str_ends_with(ClackString s, ClackString suffix);
+ClackString clack_str_with_capacity(size_t n);
 ClackString clack_str_trim(ClackString s);
 /* A part of a text: the bytes stay where they are, and nobody frees them here. There is no zero behind it unless there was one. */
 static inline ClackString clack_str_part(ClackString s, size_t from, size_t to) { return CLACK_STR(s.data + from, to - from); }
@@ -400,6 +401,8 @@ ClackString clack_str_trimmed(ClackString s);
 struct ClackVec clack_str_split_parts(ClackString s, ClackString delim);
 struct ClackVec clack_str_lines_parts(ClackString s);
 ClackString clack_str_zero(ClackString s);  /* as it is when there is a zero behind it, else a copy */
+ClackString clack_str_trim_start(ClackString s);
+ClackString clack_str_trim_end(ClackString s);
 ClackString clack_str_to_lower(ClackString s);
 ClackString clack_str_to_upper(ClackString s);
 ClackString clack_str_replace(ClackString s, ClackString from, ClackString to);
@@ -790,6 +793,7 @@ typedef struct ClackStopOps {
     void (*unwatch)(void);                      /* after unlocking it */
     bool (*cond_wait)(void *cond, void *mutex, int64_t until_ns); /* false when stopped; until: monotonic, 0 for no end */
     void (*panicked)(const char *message);      /* ends the task that panics; comes back where there is none */
+    void (*holds)(int64_t lock, void (*give)(int64_t), bool taken);  /* a lock that is given back when the task that has it panics */
 } ClackStopOps;
 extern const ClackStopOps *clack_stop_ops;
 #if defined(__GNUC__) || defined(__clang__)

@@ -36,6 +36,7 @@
 - **`*const T` and `*mut T`** are addresses that only C follows. `ptr::null()`, `p.is_null()` and casts between them work. `v.as_mut_ptr()` and `&mut x as *mut T` can be written right in the argument of a C function; keeping such an address, or `*p`, is refused.
 - **Rust's standard library under its own names:** paths, files, `io`, `Command`, time, `HashMap` and the other collections, `Arc`, `Mutex`, `RefCell`, `mpsc`, atomics, sockets, `Cow`, and the methods of text, characters, lists, options, results and numbers. [The guide](docs/guide.md#rusts-standard-library) lists them, and what differs from Rust. A program that uses none of it is no larger.
 - **Closures, generics and JSON work with that library:** iterator chains over every collection, `chars`, `lines`, `Path::components` and `read_dir`; `.map(String::from)`, `.and_then(Path::parent)`, `or_insert_with(|| ..)`; `Rc<dyn Trait>` and `Arc<dyn Fn(..)>`; and the collections, paths, times and shared values in typed JSON.
+- **Tasks and the standard library together:** `Arc<Mutex<..>>` in tasks, `std::task::Mutex` and `RwLock`, `Duration` in `timeout` and `sleep`, `Command` with a time limit and `kill_on_drop`. The names `tokio::..` and `tauri::async_runtime::..` lead there.
 - `BinaryHeap`, `Command::envs`, the set operators `|`, `&`, `-` and `^`, and `&mut R` where a `Read` or `Write` is asked for.
 - `let all = v.iter().map(..).collect();` finds its type in what is done with `all` later.
 - `<`, `<=`, `>` and `>=` on options, results, tuples and lists. `find`, `split`, `contains`, `starts_with` and `ends_with` take a list of characters.
@@ -53,6 +54,9 @@
 - `to_uppercase` and `to_lowercase` change every letter that has another case. They changed only a to z. `to_upper` and `to_lower` still do.
 
 ### Fixed
+- An abort that came just before a `select!` began to wait was lost, and the task went on until one of its arms was over.
+- A program started with `process::pipe_spawn` held the pipes of those started before it, so that they never saw the end of their input.
+- A handle such as `sync::mutex_new()` can be used more than once in a task.
 - A closure or a function that gave `v.iter()` of something behind a `&` could read memory that was no longer there.
 - `?` in a closure or an `async` block converts the error with `From` where only the end of the block says its type. It gave the unconverted error.
 - `return Ok(true)` in a function that returns a `Result<i64, _>` is refused. It gave `Ok(1)`.

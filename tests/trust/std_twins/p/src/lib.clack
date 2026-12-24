@@ -1,0 +1,3 @@
+pub trait Child { fn id(&self) -> i64; }
+pub struct Sender { pub x: i64 }
+pub fn one() -> Box<dyn Child> { struct C; impl Child for C { fn id(&self) -> i64 { 7 } } Box::new(C) }

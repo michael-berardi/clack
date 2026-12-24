@@ -447,6 +447,11 @@ static TypeExpr *library_result(Lower *l,TypeExpr *on,const char *n) {
     static const char *const own[]={"len","is_empty","keys","remove","contains","contains_key","has","join","is_some","is_none","is_ok","is_err",NULL};
     TypeExpr *of=behind_refs(on);
     if (!of) return NULL;
+    static const char *const texts[]={"trim","trim_start","trim_end","slice","as_str",NULL};
+    if (of->text || (of->kind==TY_NAMED && (eq(of->name,"String") || eq(of->name,"str")))) {  /* a text of its own, and copied like the `&str` it is in Rust */
+        for (int i=0;texts[i];i++) if (eq(n,texts[i])) { TypeExpr *t=new_type(l,TY_INFER,LIBRARY,NULL); t->text=true; return t; }
+        if (of->text) return new_type(l,TY_INFER,LIBRARY,NULL);
+    }
     if (hole(of,LIBRARY) || (eq(of->name,"Json") && (eq(n,"get") || eq(n,"at") || !strncmp(n,"unwrap",6) || eq(n,"expect")))) return of;
     if (eq(of->name,"Vec") && (eq(n,"remove") || eq(n,"swap_remove"))) return element_type(l,of);
     for (int i=0;own[i];i++) if (eq(n,own[i])) return new_type(l,TY_INFER,LIBRARY,NULL);
@@ -736,7 +741,13 @@ static bool of_text(Expr *part,const char *type) {
     Expr *of=part->callee; TypeExpr *t=of?behind_refs(of->full):NULL;
     const char *said=of && !t?ty(of):NULL;
     while (said && *said=='&') said+=!strncmp(said,"&mut ",5)?5:1;
-    return eq(type,"String") || (t?t->kind==TY_NAMED && (eq(t->name,"String") || eq(t->name,"str")):eq(said,"String") || eq(said,"str"));
+    return eq(type,"String") || (t && t->text) || (t?t->kind==TY_NAMED && (eq(t->name,"String") || eq(t->name,"str")):eq(said,"String") || eq(said,"str"));
+}
+static bool names_local(void *at,const Expr *e) { return local_named(at,(Expr *)e)>=0; }
+/* `&mut X` of a constant, or `&X` of one that can be changed behind a `&`, is to a new value each time. */
+static bool changed_constant(Lower *l,Expr *e,bool mut) {
+    for (int i=0;i<l->s->const_count;i++) { Item *c=l->s->all_consts[i]; if (c->kind==ITEM_CONST && c->value_type && eq(c->name,name(e))) return mut || !clack_type_lasts(l->s,c->value_type); }
+    return false;
 }
 /* `&f()`: a value without a name lasts as long as the block it is made in, and no reference to it any longer. */
 static int kept_here(Lower *l,int x,Expr *e) {
@@ -1078,8 +1089,8 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
                     emit(l,MIR_CONST_BOOL,gate,-1,-1,at); l->f->locals[to].once=gate+1;
                 }
             }
-            if (st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_mut && !st->let_pat->is_mut && !st->let_type && st->let_init &&
-                (clack_gives_ref(st->let_init) || (st->let_init->kind==EXPR_UNARY && st->let_init->op==TOK_AMP && !st->let_init->is_mut_ref && window_on(l,st->let_init,v)))) {
+            if (st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_mut && !st->let_pat->is_mut && (!st->let_type || (st->let_type->kind==TY_REF && !st->let_type->is_mut)) && st->let_init &&
+                (clack_gives_ref(st->let_init) || ((st->let_init->kind==EXPR_IDENT || (st->let_init->kind==EXPR_UNARY && st->let_init->op==TOK_AMP && !st->let_init->is_mut_ref)) && window_on(l,st->let_init,v)))) {
                 int to=lookup(l,st->let_pat->name); if (to>=0) l->f->locals[to].pointer=true;
             }
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_type && clack_gives_ref(st->let_init) && !l->f->ast_item->generic_count) {
@@ -1691,6 +1702,23 @@ static bool takes_handle(Lower *l,Expr *f,int arg) {
     for (int i=0;n && all[i];i++) if (eq(n,all[i])) return true;
     return false;
 }
+/* `f(&mut x, a)` that was `x.f(a)`: the place, which is only looked at until a is there. */
+static Expr *lent_later(Lower *l,Expr *e) {
+    Expr *first=e->was_method && e->arg_count>1?e->args[0]:NULL; bool through;
+    if (!first || l->f->ast_item->generic_count) return NULL;
+    bool made=first->kind==EXPR_UNARY && first->op==TOK_AMP && first->is_mut_ref; Expr *place=made?operand(first):first;
+    if (place_root(l,place,&through)<0) return NULL;
+    if (!made) {  /* a `&mut` with a name is lent on */
+        TypeExpr *t=first->full?first->full:place_type(l,first); if (!t || t->kind!=TY_REF || !t->is_mut) return NULL;
+        place=arena_alloc(l->a,sizeof(*place)); memset(place,0,sizeof(*place));
+        place->kind=EXPR_UNARY; place->op=TOK_STAR; place->rhs=first; place->span=first->span; place->resolved_type="_";
+    }
+    for (Expr *at=place;at->kind==EXPR_FIELD || at->kind==EXPR_INDEX || dereference(at);at=dereference(at)?operand(at):at->lhs?at->lhs:at->callee)
+        if (at->kind==EXPR_INDEX && at->rhs && at->rhs->kind!=EXPR_INT && at->rhs->kind!=EXPR_IDENT) return NULL;  /* it is worked out once */
+    Expr *ref=arena_alloc(l->a,sizeof(*ref)); memset(ref,0,sizeof(*ref));
+    ref->kind=EXPR_UNARY; ref->op=TOK_AMP; ref->rhs=place; ref->span=first->span; ref->resolved_type="&_";
+    return ref;
+}
 static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     bool method=e->kind==EXPR_METHOD_CALL;
     Expr *target=e->callee?e->callee:e->lhs;
@@ -1752,7 +1780,11 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     bool looks=method?library:e->kind==EXPR_CALL && !known && !foreign && !constructor(l,e,n) && !(eq(n,"drop") && !path);
     int held=-1;  /* the list the receiver is in, until the arguments are there */
     bool given_up=false,unsure=false;  /* the receiver, for good; whether that is behind a reference and perhaps holds a `&mut` */
-    for (int i=0;i<count;i++) {
+    Expr *seen=method?NULL:lent_later(l,e); int looked=-1;
+    if (seen) { looked=lower(l,seen); if (!open_block(l)) return -1; }
+    for (int k=0;k<count;k++) {
+        int i=seen?(k+1)%count:k;
+        if (seen && !i && looked>=0) emit(l,MIR_NOP,-1,looked,-1,e)->str_val="held";
         Expr *arg=method && !i?target:e->args[i-(int)method];
         if (method && !i) {
             int x=lowered?first:lower(l,arg);
@@ -1880,7 +1912,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         TypeExpr *r=t?spelled(l,t):NULL,*other=new_type(l,TY_INFER,LIBRARY,NULL);
         /* Only a Json matters: it is changed through a `&` as well. Of the rest it is enough that there is no reference in it. */
         if (r && r->arg_count && eq(r->args[0]->name,"Json")) r=container_of(l,r->name,r->args[0],r->arg_count>1?other:NULL);
-        else if (!r || !eq(r->name,"Json")) r=other;
+        else if (!r || (!eq(r->name,"Json") && (!number_width(r->name) || *r->name=='f') && !eq(r->name,"bool"))) r=other;  /* a handle of a mutex is a number; a decimal one is as wide as is wanted */
         if (target && target->path_len==2 && eq(target->path_segs[0],"serde_json")) { TypeExpr *made=serde_result(l,e,n); if (made) r=made; }
         typed(l,dst,r);
     }
@@ -2208,11 +2240,11 @@ static int lower_any(Lower *l,Expr *e) {
                     else if (*l->f->locals[from].name=='%' && !l->f->ast_item->generic_count) { Scope *sc=arena_alloc(l->a,sizeof(*sc)); *sc=(Scope){from,l->scope}; l->scope=sc; }  /* as in kept_here */
                 }
             }
-            else if (place && (place->kind==EXPR_IDENT || place->kind==EXPR_PATH)) x=-1;
+            else if (place && (place->kind==EXPR_IDENT || place->kind==EXPR_PATH) && !changed_constant(l,place,op==MIR_BORROW_MUT)) x=-1;
             else if (place && place->of_range && x>=0 && of_text(place,l->f->locals[x].type_name)) {  /* `&s[a..b]` is a text of its own here, as `s.trim()` is */
                 return x;
             }
-            else if (op==MIR_BORROW_SHARED && clack_constant(place)) x=-1;  /* `&0` is there as long as the program runs, as in Rust */
+            else if (op==MIR_BORROW_SHARED && (l->f->ast_item->for_static || clack_constant(place) || clack_lasts(l->s,place,names_local,l))) x=-1;  /* `&0` is there as long as the program runs, as in Rust */
             else x=kept_here(l,x,place);
         }
         MirInst *un=emit(l,op,dst,x,-1,e); un->bin_op=kind; un->str_val=name(e); un->part=part;
@@ -2734,7 +2766,7 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
             int kept=keeps && to<known->param_count && given[j].index<known->param_count?keeps[to*known->param_count+given[j].index]:ITSELF;
             if (!kept || (!is_ref(bc->l,given[j].place) && !has_room(bc,given[j].place))) continue;
             bool lent=given[j].receiver && !is_ref(bc->l,given[j].place);  /* the loans of such a one are of what is inside already */
-            others=union_loans(bc,others,kept&ITSELF || lent?given[j].loans:read_out(bc,given[j].loans));
+            others=union_loans(bc,others,(kept&ITSELF && !(library && eq(call->str_val,"append"))) || lent?given[j].loans:read_out(bc,given[j].loans));
         }
         if (!others) continue;
         if (given[i].written) { deposit(bc,p,given[i].place,others,0); deposit(bc,p,owner,others,0);

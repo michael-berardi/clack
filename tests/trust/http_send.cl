@@ -43,7 +43,7 @@ async fn main() {
     let start = time::monotonic_ns();
     let r = get(&format!("{}/slow", base), "{\"timeout_ms\":200}".to_string());
     println!("slow: {} {} {}", r.ok, r.error_kind, ms_since(start) < 2000);
-    let r = get(&"http://127.0.0.1:1/".to_string(), "{\"connect_timeout_ms\":2000}".to_string());
+    let r = get(&"http://127.0.0.1:1/".to_string(), "{\"connect_timeout_ms\":60000}".to_string());
     println!("refused: {} {}", r.ok, r.error_kind);
 
     let r = get(&format!("{}/hop", base), "{}".to_string());

@@ -1,0 +1,151 @@
+"1.2.3.4" 1.2.3.4 [1, 2, 3, 4] false false false false false false false ::102:304 ::ffff:1.2.3.4
+"0.0.0.0" 0.0.0.0 [0, 0, 0, 0] true false false false false false false :: ::ffff:0.0.0.0
+"127.9.9.9" 127.9.9.9 [127, 9, 9, 9] false true false false false false false ::7f09:909 ::ffff:127.9.9.9
+"10.0.0.1" 10.0.0.1 [10, 0, 0, 1] false false true false false false false ::a00:1 ::ffff:10.0.0.1
+"172.16.0.1" 172.16.0.1 [172, 16, 0, 1] false false true false false false false ::ac10:1 ::ffff:172.16.0.1
+"172.32.0.1" 172.32.0.1 [172, 32, 0, 1] false false false false false false false ::ac20:1 ::ffff:172.32.0.1
+"192.168.3.4" 192.168.3.4 [192, 168, 3, 4] false false true false false false false ::c0a8:304 ::ffff:192.168.3.4
+"169.254.1.1" 169.254.1.1 [169, 254, 1, 1] false false false true false false false ::a9fe:101 ::ffff:169.254.1.1
+"224.0.0.1" 224.0.0.1 [224, 0, 0, 1] false false false false true false false ::e000:1 ::ffff:224.0.0.1
+"240.0.0.1" 240.0.0.1 [240, 0, 0, 1] false false false false false false false ::f000:1 ::ffff:240.0.0.1
+"255.255.255.255" 255.255.255.255 [255, 255, 255, 255] false false false false false true false ::ffff:ffff ::ffff:255.255.255.255
+"192.0.2.1" 192.0.2.1 [192, 0, 2, 1] false false false false false false true ::c000:201 ::ffff:192.0.2.1
+"198.51.100.7" 198.51.100.7 [198, 51, 100, 7] false false false false false false true ::c633:6407 ::ffff:198.51.100.7
+"203.0.113.9" 203.0.113.9 [203, 0, 113, 9] false false false false false false true ::cb00:7109 ::ffff:203.0.113.9
+"" invalid IPv4 address syntax AddrParseError(Ipv4)
+"1.2.3" invalid IPv4 address syntax AddrParseError(Ipv4)
+"1.2.3.4.5" invalid IPv4 address syntax AddrParseError(Ipv4)
+"1.2.3.256" invalid IPv4 address syntax AddrParseError(Ipv4)
+"01.2.3.4" invalid IPv4 address syntax AddrParseError(Ipv4)
+"1.2.3.0004" invalid IPv4 address syntax AddrParseError(Ipv4)
+" 1.2.3.4" invalid IPv4 address syntax AddrParseError(Ipv4)
+"1.2.3.4 " invalid IPv4 address syntax AddrParseError(Ipv4)
+"a.b.c.d" invalid IPv4 address syntax AddrParseError(Ipv4)
+"1..2.3" invalid IPv4 address syntax AddrParseError(Ipv4)
+"1.2.3.+4" invalid IPv4 address syntax AddrParseError(Ipv4)
+"::" :: [0, 0, 0, 0, 0, 0, 0, 0] true false false false false Some(0.0.0.0) None ::
+"::1" ::1 [0, 0, 0, 0, 0, 0, 0, 1] false true false false false Some(0.0.0.1) None ::1
+"1::" 1:: [1, 0, 0, 0, 0, 0, 0, 0] false false false false false None None 1::
+"2001:db8::1" 2001:db8::1 [8193, 3512, 0, 0, 0, 0, 0, 1] false false false false false None None 2001:db8::1
+"2001:0db8:0000:0000:0001:0000:0000:0001" 2001:db8::1:0:0:1 [8193, 3512, 0, 0, 1, 0, 0, 1] false false false false false None None 2001:db8::1:0:0:1
+"1:0:0:2:0:0:0:3" 1:0:0:2::3 [1, 0, 0, 2, 0, 0, 0, 3] false false false false false None None 1:0:0:2::3
+"1:0:2:3:4:5:6:7" 1:0:2:3:4:5:6:7 [1, 0, 2, 3, 4, 5, 6, 7] false false false false false None None 1:0:2:3:4:5:6:7
+"1:2:3:4:5:6:7:8" 1:2:3:4:5:6:7:8 [1, 2, 3, 4, 5, 6, 7, 8] false false false false false None None 1:2:3:4:5:6:7:8
+"::ffff:127.0.0.1" ::ffff:127.0.0.1 [0, 0, 0, 0, 0, 65535, 32512, 1] false false false false false Some(127.0.0.1) Some(127.0.0.1) 127.0.0.1
+"::ffff:7f00:1" ::ffff:127.0.0.1 [0, 0, 0, 0, 0, 65535, 32512, 1] false false false false false Some(127.0.0.1) Some(127.0.0.1) 127.0.0.1
+"::1.2.3.4" ::102:304 [0, 0, 0, 0, 0, 0, 258, 772] false false false false false Some(1.2.3.4) None ::102:304
+"1:2:3:4:5:6:1.2.3.4" 1:2:3:4:5:6:102:304 [1, 2, 3, 4, 5, 6, 258, 772] false false false false false None None 1:2:3:4:5:6:102:304
+"64:ff9b::1.2.3.4" 64:ff9b::102:304 [100, 65435, 0, 0, 0, 0, 258, 772] false false false false false None None 64:ff9b::102:304
+"fe80::1" fe80::1 [65152, 0, 0, 0, 0, 0, 0, 1] false false false false true None None fe80::1
+"fc00::1" fc00::1 [64512, 0, 0, 0, 0, 0, 0, 1] false false false true false None None fc00::1
+"fd12:3456::" fd12:3456:: [64786, 13398, 0, 0, 0, 0, 0, 0] false false false true false None None fd12:3456::
+"ff02::1" ff02::1 [65282, 0, 0, 0, 0, 0, 0, 1] false false true false false None None ff02::1
+"FE80::ABCD" fe80::abcd [65152, 0, 0, 0, 0, 0, 0, 43981] false false false false true None None fe80::abcd
+"::ffff:0:0" ::ffff:0.0.0.0 [0, 0, 0, 0, 0, 65535, 0, 0] false false false false false Some(0.0.0.0) Some(0.0.0.0) 0.0.0.0
+"1:2:3:4:5:6:7::" 1:2:3:4:5:6:7:0 [1, 2, 3, 4, 5, 6, 7, 0] false false false false false None None 1:2:3:4:5:6:7:0
+"::2:3:4:5:6:7:8" 0:2:3:4:5:6:7:8 [0, 2, 3, 4, 5, 6, 7, 8] false false false false false None None 0:2:3:4:5:6:7:8
+"1::3:4:5:6:7:8" 1:0:3:4:5:6:7:8 [1, 0, 3, 4, 5, 6, 7, 8] false false false false false None None 1:0:3:4:5:6:7:8
+"0:0:1::" 0:0:1:: [0, 0, 1, 0, 0, 0, 0, 0] false false false false false None None 0:0:1::
+"" invalid IPv6 address syntax AddrParseError(Ipv6)
+":" invalid IPv6 address syntax AddrParseError(Ipv6)
+":::" invalid IPv6 address syntax AddrParseError(Ipv6)
+"1:2:3:4:5:6:7" invalid IPv6 address syntax AddrParseError(Ipv6)
+"1:2:3:4:5:6:7:8:9" invalid IPv6 address syntax AddrParseError(Ipv6)
+"12345::" invalid IPv6 address syntax AddrParseError(Ipv6)
+"g::" invalid IPv6 address syntax AddrParseError(Ipv6)
+"::1::" invalid IPv6 address syntax AddrParseError(Ipv6)
+"1:2:3:4:5:6:7:1.2.3.4" invalid IPv6 address syntax AddrParseError(Ipv6)
+"::1.2.3" invalid IPv6 address syntax AddrParseError(Ipv6)
+"fe80::1%3" invalid IPv6 address syntax AddrParseError(Ipv6)
+"[::1]" invalid IPv6 address syntax AddrParseError(Ipv6)
+"1:2:3:4:5:6:7:8::" invalid IPv6 address syntax AddrParseError(Ipv6)
+"127.0.0.1" four 127.0.0.1 true
+"::1" six ::1 true
+"::ffff:127.0.0.1" six ::ffff:127.0.0.1 true
+"localhost" invalid IP address syntax AddrParseError(Ip)
+"" invalid IP address syntax AddrParseError(Ip)
+"8.8.8.8" four 8.8.8.8 false
+"1.2.3.4:5" invalid IP address syntax AddrParseError(Ip)
+"127.0.0.1:80" 127.0.0.1:80 127.0.0.1:80 127.0.0.1 80 true false
+  four 127.0.0.1 80
+  invalid IPv6 socket address syntax
+"127.0.0.1" invalid socket address syntax AddrParseError(Socket)
+  invalid IPv4 socket address syntax
+  invalid IPv6 socket address syntax
+"[::1]:443" [::1]:443 [::1]:443 ::1 443 false true
+  invalid IPv4 socket address syntax
+  six ::1 443 0 0
+"[fe80::1%7]:22" [fe80::1%7]:22 [fe80::1%7]:22 fe80::1 22 false true
+  invalid IPv4 socket address syntax
+  six fe80::1 22 0 7
+"[::1]" invalid socket address syntax AddrParseError(Socket)
+  invalid IPv4 socket address syntax
+  invalid IPv6 socket address syntax
+"::1:80" invalid socket address syntax AddrParseError(Socket)
+  invalid IPv4 socket address syntax
+  invalid IPv6 socket address syntax
+"1.2.3.4:65536" invalid socket address syntax AddrParseError(Socket)
+  invalid IPv4 socket address syntax
+  invalid IPv6 socket address syntax
+"1.2.3.4:" invalid socket address syntax AddrParseError(Socket)
+  invalid IPv4 socket address syntax
+  invalid IPv6 socket address syntax
+"1.2.3.4:00080" 1.2.3.4:80 1.2.3.4:80 1.2.3.4 80 true false
+  four 1.2.3.4 80
+  invalid IPv6 socket address syntax
+"[::ffff:1.2.3.4]:1" [::ffff:1.2.3.4]:1 [::ffff:1.2.3.4]:1 ::ffff:1.2.3.4 1 false true
+  invalid IPv4 socket address syntax
+  six ::ffff:1.2.3.4 1 0 0
+"localhost:80" invalid socket address syntax AddrParseError(Socket)
+  invalid IPv4 socket address syntax
+  invalid IPv6 socket address syntax
+"[1.2.3.4]:80" invalid socket address syntax AddrParseError(Socket)
+  invalid IPv4 socket address syntax
+  invalid IPv6 socket address syntax
+"[::1%]:1" invalid socket address syntax AddrParseError(Socket)
+  invalid IPv4 socket address syntax
+  invalid IPv6 socket address syntax
+"[::1%4294967296]:1" invalid socket address syntax AddrParseError(Socket)
+  invalid IPv4 socket address syntax
+  invalid IPv6 socket address syntax
+127.0.0.1 0.0.0.0 255.255.255.255
+::1 :: 32 128
+[    192.168.0.7] [192.168.0.7    ] [  192.168.0.7  ] [   2001:db8::1:0:0:1] [192.168.0.7    ]
+3232235527 192.168.0.7
+3232235527 0.0.0.1
+1.2.3.4 1:2:3:4:5:6:7:8 1:203:405:607:809:a0b:c0d:e0f
+[32, 1, 13, 184, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1]
+192.168.0.7 2001:db8::1:0:0:1 true true
+9.8.7.6 2001:db8::1:0:0:1
+192.168.0.0 192.168.9.7 63.87.255.248
+Greater
+false true true true
+false false 127.0.0.1
+192.168.0.7:8080 192.168.0.7
+192.168.0.7:9
+[2001:db8::1:0:0:1]:9 [2001:db8::1:0:0:1]:9 [         [2001:db8::1:0:0:1]:9]
+[2001:db8::1:0:0:1%3]:1 2 3
+[::1]:77 [::1]:77
+127.0.0.1:2 127.0.0.1:2
+127.0.0.1:3000
+192.168.0.7:3000
+six 2001:db8::1:0:0:1
+Some(2) Some(2) 3
+{1.1.1.1:2, 1.1.1.1:9, 2.2.2.2:1, [::1]:1}
+[1.1.1.1, 9.9.9.9, 192.168.0.7]
+true false true
+Some(::1) Some(1.2.3.4) None
+Ok(1.2.3.4) Err(AddrParseError(Ipv4))
+127.0.0.1:80
+[::1]:80
+10.0.0.1:443
+10.0.0.2:443
+192.168.0.7:1 192.168.0.7:2
+[2001:db8::1:0:0:1]:3 [2001:db8::1:0:0:1]:9
+[2001:db8::1:0:0:1]:9
+[2001:db8::1:0:0:1]:9
+127.0.0.1:2
+invalid socket address InvalidInput Error { kind: InvalidInput, message: "invalid socket address" }
+invalid port value InvalidInput Error { kind: InvalidInput, message: "invalid port value" }
+invalid port value InvalidInput Error { kind: InvalidInput, message: "invalid port value" }
+[127.0.0.1:81]

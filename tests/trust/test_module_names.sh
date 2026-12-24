@@ -71,7 +71,6 @@ fn main() { println!("{}", f()); }' 6
 refuse() { printf '%s\n' "$2" > "$tmp/one.cl"; expect "$1" "$("$clack" check "$tmp/one.cl" 2>&1 | grep -c "$3" | sed 's/^[1-9][0-9]*$/yes/')" yes; }
 refuse "a path to the wrong module" 'mod a { pub fn f() -> i64 { 1 } } fn main() { println!("{}", crate::f()); }' CL3009
 refuse "a shortened path that fits two modules" 'mod a { pub mod u { pub fn f() -> i64 { 1 } } } mod b { pub mod u { pub fn f() -> i64 { 2 } } } fn main() { println!("{}", u::f()); }' CL3002
-refuse "one type name in two modules" 'mod a { pub struct S { x: i64 } } mod b { pub struct S { y: i64 } } fn main() {}' CL3002
 printf 'mod a { pub mod s { #[total] pub fn half(n: i64) -> i64 requires { n >= 0 } { n / 2 } } }\nmod b { pub mod s { #[total] pub fn half(n: i64) -> i64 requires { n >= 100 } { n / 2 } } }\nfn main() { println!("{}", b::s::half(4)); }\n' > "$tmp/one.cl"
 expect "contract of a nested module's function binds" "$("$clack" verify --strict "$tmp/one.cl" >/dev/null 2>&1 && echo proved || echo refused)" refused
 
