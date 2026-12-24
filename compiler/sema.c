@@ -68,6 +68,7 @@ typedef struct {
     bool serde; /* the program names serde_json */
     int traits_file;
     Item **types; int type_count; /* structs, enums and aliases, once packages give some the same name */
+    Item **declared; int declared_count;  /* C functions that are declared twice, two by two */
 } Sema;
 /* The types of serde_json by the name that a reader knows. */
 static const char *as_known(Sema *s,const char *text) {
@@ -223,7 +224,10 @@ static void function(Sema *s, ModuleAst *m, Item *f, bool external, bool axiom) 
             const char *mount=s->packages->v[f->package].mount; size_t size=strlen(f->name)+strlen(mount)+3;
             if (!f->link_name) f->link_name=f->name;
             f->name=arena_alloc(s->a,size); snprintf(f->name,size,"%s__%s",f->source_name,mount); f->c_name=f->name;
-        } else if (other && other->package==f->package) { if (same_signature(s,other,f) && other->is_variadic==f->is_variadic) return; duplicate(s,f->span,f->name); }
+        } else if (other && other->package==f->package) {  /* what the names of its types stand for is known later: see declared_alike() */
+            Item **more=arena_alloc(s->a,sizeof(Item *)*(size_t)(s->declared_count+2)); if (s->declared_count) memcpy(more,s->declared,sizeof(Item *)*(size_t)s->declared_count);
+            more[s->declared_count++]=other; more[s->declared_count++]=f; s->declared=more; return;
+        }
         else if (other && !same_signature(s,other,f)) duplicate(s,f->span,f->name);
         ADD(p->all_extern_fns,p->extern_fn_count,f);
     } else ADD(p->all_fns,p->fn_count,f);
@@ -1789,7 +1793,7 @@ static bool writable(Sema *s,Expr *e) {
 }
 /* A variable, or a part of one, that was not made with `mut`. What the compiler writes itself has names of its own. */
 static bool never_mut(Sema *s,Expr *e) {
-    if (e && e->resolved_type && !strncmp(e->resolved_type,"&mut ",5)) return false;  /* it is lent on: `visit(f)` of an `f: &mut dyn FnMut()` */
+    if (!e || !e->resolved_type || eq(e->resolved_type,"_") || !strncmp(e->resolved_type,"&mut ",5) || !strncmp(e->resolved_type,"refmut_",7)) return false;  /* it is lent on: `visit(f)` of an `f: &mut dyn FnMut()` */
     Expr *root=e; while (root && (root->kind==EXPR_FIELD || root->kind==EXPR_INDEX)) root=root->lhs?root->lhs:root->callee;
     if (!root || (root->kind!=EXPR_IDENT && root->kind!=EXPR_PATH) || root->path_len>1 || root->names_item) return false;
     const char *n=ename(root); if (!n || strchr(n,'\'') || strchr(n,'%')) return false;
@@ -2490,6 +2494,9 @@ static void uses_exist(Sema *s) {
         if (!there) error(s,"CL3005",u->span,"this package has nothing of this name",n);
     }
 }
+static void declared_alike(Sema *s) {
+    for (int i=0;i<s->declared_count;i+=2) if (!same_signature(s,s->declared[i],s->declared[i+1])) duplicate(s,s->declared[i+1]->span,s->declared[i+1]->name);
+}
 static void one_name_each(Sema *s) {
     sync_types(s);
     types_of_packages(s);
@@ -2754,7 +2761,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     if (abstract) traits_of_language(&s,methods);
     ordering(&s);
     unique_names(&s);
-    one_name_each(&s); uses_exist(&s);
+    one_name_each(&s); declared_alike(&s); uses_exist(&s);
     serde_names(&s);
     if (abstract && !diags->error_count) {
         const GenericHost host={&s,generic_fn,generic_const,generic_c,s.aliases};
