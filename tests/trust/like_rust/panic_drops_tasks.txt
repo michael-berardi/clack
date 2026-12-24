@@ -1,0 +1,25 @@
+true
+await: ["s1", "s2", "b", "a"]
+true
+dyn: ["t", "t", "w1", "w2", "a"]
+Ok(-1)
+true
+sender: ["sent"]
+true
+true
+true
+loud: ["s2", "y*", "x"]
+true
+true
+1
+lock: ["x", "in the lock!"]
+true
+channel: ["m2", "m1"]
+true
+select: ["s2", "o"]
+true
+timeout: ["s2", "o"]
+true
+abort: ["s1", "p", "o"]
+true
+Ok("kept")

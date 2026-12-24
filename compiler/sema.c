@@ -62,6 +62,8 @@ typedef struct {
     const char *base_dir;
     Item *aliases;
     char *mod_name; /* module being collected; NULL for the root */
+    struct Index *indexes;
+    struct Known **known; uint64_t *known_hash; int known_cap,known_count;  /* what `resolve` has found */
     char **mods; int mod_count,mod_cap; /* the path of every module */
     const PackageSet *packages; int package; /* the one being collected */
     bool *forbids; /* which packages do without `unsafe` */
@@ -308,7 +310,7 @@ static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *
             ADD(p->all_impls,p->impl_count,it);
             for (int j=0;j<it->method_count;j++) {
                 if (find(it->methods,j,it->methods[j]->name)) duplicate(s,it->methods[j]->span,it->methods[j]->name);
-                if (it->methods[j]->kind!=ITEM_FN) { it->methods[j]->source_name=it->methods[j]->name; continue; }  /* a type or a constant of the impl: see generic.c */
+                if (it->methods[j]->kind!=ITEM_FN) { Item *c=it->methods[j]; c->source_name=c->name; c->module=s->mod_name; c->package=s->package; c->is_pub|=it->trait_ref!=NULL; continue; }  /* a type or a constant of the impl: see generic.c */
                 function(s,m,it->methods[j],false,false);
                 it->methods[j]->is_method=true; it->methods[j]->is_pub|=it->trait_ref!=NULL;
             }
@@ -583,7 +585,8 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     bool want_fixed_arr = want && *deref(want)=='[' && strrchr(deref(want),';')!=NULL;
     if (want_fixed_arr && unknown(got) && *want=='[' && known_length(e,false)==atoll(strrchr(want,';')+1)) return;
     if (want_fixed_arr && *want=='&' && got && *got=='&' && unknown(deref(got)) && (strncmp(want,"&mut ",5) || !strncmp(got,"&mut ",5)) && known_length(e,true)==atoll(strrchr(want,';')+1)) return;
-    if (want_fixed_arr && *got!='[' && s->fn && s->fn->source_name && eq(s->fn->source_name,"array_of__")) return;  /* the library, where the length was compared */
+    if (want_fixed_arr && *want=='&' && unknown(got) && known_length(e,true)==atoll(strrchr(want,';')+1)) return;
+    if (want_fixed_arr && got && *got!='[' && s->fn && s->fn->source_name && eq(s->fn->source_name,"array_of__")) return;  /* the library, where the length was compared */
     if (want_fixed_arr && unknown(got)) {
         error(s,"CL3003",e->span,"cannot coerce unknown-length value into fixed-size array",want);
         return;
@@ -1293,14 +1296,34 @@ static Found walk(Sema *s,Item **items,int n,const char *base,const char *path,W
     if (!r.fits && colon) r=walk(s,items,n,join_path(s,base,arena_strndup(s->a,path,first)),colon+2,seen,via);
     return r;
 }
-static Found resolve(Sema *s,Item **items,int n,Expr *e,const char *name) {
+/* The names that a list of items has, by hash, and those that `use`s bring in: whether a name is there at all is asked of every call. */
+typedef struct Index { Item **items; int n,uses; size_t mask; Item **by_name; const char **said; struct Index *next; } Index;
+static size_t hash_of(const char *c) { uint64_t h=1469598103934665603u; for (;*c;c++) h=(h^(unsigned char)*c)*1099511628211u; return (size_t)(h^h>>29); }
+static void say(Index *x,const char *n) { if (!n) return; size_t at=hash_of(n)&x->mask; while (x->said[at] && !eq(x->said[at],n)) at=(at+1)&x->mask; x->said[at]=n; }
+static Index *index_of(Sema *s,Item **items,int n) {
+    for (Index *x=s->indexes;x;x=x->next) if (x->items==items && x->n==n && x->uses==s->p->use_count) return x;
+    size_t size=64; while (size<(size_t)(n+s->p->use_count)*2) size*=2;
+    Index *x=arena_alloc(s->a,sizeof(*x)); *x=(Index){items,n,s->p->use_count,size-1,arena_alloc(s->a,size*sizeof(Item*)),arena_alloc(s->a,size*sizeof(char*)),s->indexes};
+    memset(x->by_name,0,size*sizeof(Item*)); memset(x->said,0,size*sizeof(char*)); s->indexes=x;
+    for (int i=0;i<n;i++) if (!items[i]->is_method) {
+        say(x,items[i]->source_name); if (!items[i]->name) continue;
+        size_t at=hash_of(items[i]->name)&x->mask; while (x->by_name[at] && !eq(x->by_name[at]->name,items[i]->name)) at=(at+1)&x->mask;
+        if (!x->by_name[at]) x->by_name[at]=items[i];
+    }
+    for (int i=0;i<s->p->use_count;i++) say(x,s->p->all_uses[i]->name);
+    return x;
+}
+static Found look_up(Sema *s,Item **items,int n,Expr *e,const char *name) {
     Found r={0};
     Walk *seen=NULL;
     const char *here=s->fn?s->fn->module:s->mod_name,*base,*path=name;
+    Index *index=s->fn && name && n?index_of(s,items,n):NULL;
     if (e && e->names_item) {
+        if (index) { size_t at=hash_of(name)&index->mask; while (index->by_name[at] && !eq(index->by_name[at]->name,name)) at=(at+1)&index->mask; return index->by_name[at]?(Found){index->by_name[at],1,2}:r; }
         for (int i=0;i<n;i++) if (!items[i]->is_method && eq(items[i]->name,name)) return (Found){items[i],1,2};
         return r;
     }
+    if (index) { size_t at=hash_of(name)&index->mask; while (index->said[at] && !eq(index->said[at],name)) at=(at+1)&index->mask; if (!index->said[at]) return r; }
     /* Most names are of a type or of the library: no item has it, and no `use` gives it to one. */
     bool possible=false;
     for (int i=0;i<n && !possible;i++) possible=!items[i]->is_method && eq(items[i]->source_name,name);
@@ -1329,6 +1352,36 @@ static Found resolve(Sema *s,Item **items,int n,Expr *e,const char *name) {
         if (!strncmp(m+len-q,path,q) && m[len-q-1]==':') fit(&r,items[i]);
     }
     return r;
+}
+/* A program of 200,000 lines asks this millions of times, mostly for the same names: each is looked up once for each module. */
+struct Known { const char *path,*module; Item **items; int n,uses; bool item; Found found; };
+static Found resolve(Sema *s,Item **items,int n,Expr *e,const char *name) {
+    const char *module=s->fn?s->fn->module:s->mod_name; bool item=e && e->names_item; int parts=!item && e && e->path_len>1?e->path_len:0;
+    if (!name || !s->fn) return look_up(s,items,n,e,name);
+    uint64_t h=1469598103934665603u^(uint64_t)(uintptr_t)items^(uint64_t)n<<1^item;
+    for (const char *c=module?module:"";*c;c++) h=(h^(unsigned char)*c)*1099511628211u;
+    for (int i=0;i<(parts?parts:1);i++) { h=(h^':')*1099511628211u; for (const char *c=parts?e->path_segs[i]:name;*c;c++) h=(h^(unsigned char)*c)*1099511628211u; }
+    if (parts) for (const char *c=name;*c;c++) h=(h^(unsigned char)*c)*1099511628211u;
+    if ((s->known_count+1)*2>s->known_cap) {
+        int cap=s->known_cap?s->known_cap*2:4096; struct Known **more=arena_alloc(s->a,sizeof(*more)*(size_t)cap); memset(more,0,sizeof(*more)*(size_t)cap);
+        uint64_t *hashes=arena_alloc(s->a,sizeof(*hashes)*(size_t)cap);
+        for (int i=0;i<s->known_cap;i++) if (s->known[i]) { size_t at=s->known_hash[i]&(size_t)(cap-1); while (more[at]) at=(at+1)&(size_t)(cap-1); more[at]=s->known[i]; hashes[at]=s->known_hash[i]; }
+        s->known=more; s->known_hash=hashes; s->known_cap=cap;
+    }
+    size_t at=h&(size_t)(s->known_cap-1);
+    for (;s->known[at];at=(at+1)&(size_t)(s->known_cap-1)) {
+        struct Known *k=s->known[at];
+        if (s->known_hash[at]!=h || k->items!=items || k->n!=n || k->uses!=s->p->use_count || k->item!=item || !same_module(k->module,module)) continue;
+        const char *p=k->path; bool same=true;
+        for (int i=0;i<parts && same;i++) { size_t len=strlen(e->path_segs[i]); same=!strncmp(p,e->path_segs[i],len) && p[len]==' '; p+=same?len+1:0; }
+        if (same && eq(p,name)) return k->found;
+    }
+    StrBuf b={0}; for (int i=0;i<parts;i++) { sb_push_str(&b,e->path_segs[i]); sb_push_char(&b,' '); } sb_push_str(&b,name);
+    struct Known *k=arena_alloc(s->a,sizeof(*k)); *k=(struct Known){arena_strndup(s->a,b.data,b.len),module,items,n,s->p->use_count,item,{0}}; sb_free(&b);
+    k->found=look_up(s,items,n,e,name);
+    at=h&(size_t)(s->known_cap-1); while (s->known[at]) at=(at+1)&(size_t)(s->known_cap-1);
+    s->known[at]=k; s->known_hash[at]=h; s->known_count++;
+    return k->found;
 }
 /* The library function a `use std::...;` of this module brings in under the name written here, by its full path. */
 static char *library_import(Sema *s,Expr *e) {
@@ -1368,8 +1421,14 @@ static Item *ambiguous(Sema *s,Expr *e,const char *name,bool report) {
 }
 #include "stdlib_sema.h"
 /* What a package does not mark `pub` is its own business, and may change with any version of it. */
+/* The value of a constant, the default of a trait and the copy of a generic function are looked at from elsewhere, too: what
+ * counts is also the package whose file the name is written in. */
+static bool written_in(Sema *s,Span at,int package) {
+    for (int i=0;i<s->p->module_count;i++) if (s->p->modules[i]->file_id==at.file_id) return package_of(s,s->p->modules[i]->path)==package;
+    return false;
+}
 static void for_all_to_use(Sema *s,Item *it,const char *here,Expr *e) {
-    if (s->packages && !(e && e->handed_over) && !it->is_pub && it->package!=package_of(s,here))
+    if (s->packages && !(e && e->handed_over) && !it->is_pub && it->package!=package_of(s,here) && !(e && e->span.file_id && written_in(s,e->span,it->package)))
         error(s,"CL3011",e?e->span:(Span){0},"private to its package; only what is marked `pub` can be used from another",it->source_name);
 }
 static Item *type_named(Sema *s,const char *n);
