@@ -621,6 +621,7 @@ struct Item {
     bool gives_inner;       /* generic.c: by its types, no argument is lent by what it returns; only what is found in one can be */
     bool for_types;         /* generic.c made it, for certain types: one for both `&String` and `&str` */
     char *link_name;        /* a C function known by another name there; its texts, bytes and callbacks are passed as C does */
+    int number;             /* mir.c: its place among all_fns, plus one */
     bool is_method;
     char **generics;
     int generic_count;

@@ -6,9 +6,16 @@ static bool shows(const Borrow *bc) {
     if (!asked) { asked=true; of=getenv("CLACK_SHOW_LOANS"); }
     return of && bc->l->f->name && strstr(bc->l->f->name,of);
 }
+static void show_type(const TypeExpr *t,int steps) {
+    if (!t || steps>8) { fputs("?",stderr); return; }
+    if (t->kind==TY_REF) fputs(t->is_mut?"&mut ":"&",stderr); else if (t->kind!=TY_NAMED) fprintf(stderr,"kind%d",(int)t->kind); else fputs(t->name?t->name:"-",stderr);
+    if (t->inner) show_type(t->inner,steps+1);
+    for (int i=0;i<t->arg_count;i++) { fputs(i?",":"<",stderr); show_type(t->args[i],steps+1); }
+    if (t->arg_count) fputs(">",stderr);
+}
 static void show_locals(const Borrow *bc) {
     fprintf(stderr,"== %s, %d places, outside from %d, inside from %d\n",bc->l->f->name,bc->n,bc->outside,bc->inside);
-    for (int i=0;i<bc->n;i++) { MirLocal *v=&bc->l->f->locals[i]; fprintf(stderr,"  %d %s: %s%s%s%s%s refs=%d\n",i,v->name?v->name:"-",v->type_name?v->type_name:"?",v->window?" window":"",v->lent?" lent":"",v->view?" view":"",v->parts?" parts":"",v->refs); }
+    for (int i=0;i<bc->n;i++) { MirLocal *v=&bc->l->f->locals[i]; fprintf(stderr,"  %d %s: %s%s%s%s%s refs=%d ",i,v->name?v->name:"-",v->type_name?v->type_name:"?",v->window?" window":"",v->lent?" lent":"",v->view?" view":"",v->parts?" parts":"",v->refs); show_type(full_type(bc->l,i),0); fputc('\n',stderr); }
 }
 static void show_loans(const Borrow *bc,int set) {
     for (int k=set;k;k=bc->nodes[k].next) { LoanNode n=bc->nodes[k]; fprintf(stderr," %s%d%s%s@%d",n.kind==BORROWED_MUT?n.read_only?"r":"m":"",n.origin,n.through?"*":"",n.exact?"!":"",n.depth); if (n.part) fprintf(stderr,".%s",bc->parts[n.part-1]); if (n.at) fprintf(stderr," in .%s",bc->parts[n.at-1]); }

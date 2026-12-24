@@ -1635,17 +1635,40 @@ static Item *impl_of(Lower *l,Item *method) {
     if (method) NAMED(i,l->s->methods,method->name) if (l->s->method[i].fn==method) return l->s->method[i].impl;
     return NULL;
 }
-/* The method this type itself defines, or NULL when there is none or the type is not known. */
-static Item *method_of(Lower *l,const char *type,const char *n) {
+/* The methods by type and name, and the number of each function: thousands are named `clone` in a large program. */
+typedef struct { const char *type,*name; size_t len; Item *fn; int number; } OwnMethod;
+static struct { const SemaProgram *of; OwnMethod *all; size_t cap; } own_methods;
+static size_t own_slot(const char *type,size_t len,const char *n) {
+    uint64_t h=1469598103934665603u; for (size_t i=0;i<len;i++) h=(h^(unsigned char)type[i])*1099511628211u;
+    h=(h^255)*1099511628211u; for (;*n;n++) h=(h^(unsigned char)*n)*1099511628211u;
+    size_t at=(size_t)(h^h>>29)&(own_methods.cap-1);
+    return at;
+}
+static OwnMethod *own_method_at(const char *type,size_t len,const char *n) {
+    size_t at=own_slot(type,len,n);
+    for (OwnMethod *m;(m=&own_methods.all[at])->name && !(m->len==len && !strncmp(m->type,type,len) && eq(m->name,n));) at=(at+1)&(own_methods.cap-1);
+    return &own_methods.all[at];
+}
+static void index_methods(const SemaProgram *s) {
+    size_t count=0; for (int i=0;i<s->impl_count;i++) count+=(size_t)s->all_impls[i]->method_count;
+    free(own_methods.all); own_methods.of=s; own_methods.cap=64; while (own_methods.cap<2*count) own_methods.cap*=2;
+    own_methods.all=calloc(own_methods.cap,sizeof *own_methods.all);
+    for (size_t i=0;i<count;i++) {  /* the first of two goes, as in the lists */
+        Item *f=s->method[i].fn; const char *t=s->method[i].impl->target_type; if (!t || !f->name || !strcspn(t,"<")) continue;
+        OwnMethod *m=own_method_at(t,strcspn(t,"<"),f->name); if (!m->name) *m=(OwnMethod){t,f->name,strcspn(t,"<"),f,-1};
+    }
+    for (int i=0;i<s->fn_count;i++) s->all_fns[i]->number=i+1;
+    for (size_t i=0;i<own_methods.cap;i++) { OwnMethod *m=&own_methods.all[i]; if (m->name && m->fn->number>0 && m->fn->number<=s->fn_count && s->all_fns[m->fn->number-1]==m->fn) m->number=m->fn->number-1; }
+}
+static const OwnMethod *known_method(Lower *l,const char *type,const char *n) {
     while (type && *type=='&') type+=!strncmp(type,"&mut ",5)?5:1;
     size_t len=type?strcspn(type,"<"):0;
-    if (!len) return NULL;
-    NAMED(i,l->s->methods,n) {
-        const char *t=l->s->method[i].impl->target_type;
-        if (t && strcspn(t,"<")==len && !strncmp(t,type,len)) return l->s->method[i].fn;
-    }
-    return NULL;
+    if (!len || !n) return NULL;
+    if (own_methods.of!=l->s) index_methods(l->s);
+    const OwnMethod *m=own_method_at(type,len,n); return m->name?m:NULL;
 }
+/* The method this type itself defines, or NULL when there is none or the type is not known. */
+static Item *method_of(Lower *l,const char *type,const char *n) { const OwnMethod *m=known_method(l,type,n); return m?m->fn:NULL; }
 static bool says_self(TypeExpr *t) {
     if (!t) return false;
     if (eq(t->name,"Self") || says_self(t->inner)) return true;
@@ -1673,6 +1696,12 @@ static TypeExpr *without_self(Lower *l,TypeExpr *t,const char *type) {
 static bool may_call(Lower *l,const char *type,const char *n,Item *f) {
     return f->is_method && eq(f->name,n) && (untold(type) || f==method_of(l,type,n));
 }
+/* The functions that a method call on a value of this type may run, by number: one, or all of the name where the type is not known; -1 after the last. */
+static int next_called(Lower *l,const char *type,const char *n,int at) {
+    if (untold(type)) { at=at<0?clack_named(&l->s->fns,n):l->s->fns.next[at]; while (at>=0 && !l->s->all_fns[at]->is_method) at=l->s->fns.next[at]; return at; }
+    const OwnMethod *m=at<0?known_method(l,type,n):NULL; return m && m->fn->is_method?m->number:-1;
+}
+#define CALLED(i,l,type,n) for (int i=next_called(l,type,n,-1);i>=0;i=next_called(l,type,n,i))
 /* The type an expression is known to have, by its name: as the type checker says, or else as found while lowering it. */
 static char *said(Lower *l,Expr *e) {
     char *t=ty(e);
@@ -1682,18 +1711,17 @@ static char *said(Lower *l,Expr *e) {
 /* A method of the library's own types: no method of this program can be meant. */
 static bool library_method(Lower *l,Expr *e,const char *n) {
     if (!e || e->kind!=EXPR_METHOD_CALL) return false;
-    NAMED(i,l->s->fns,n) if (may_call(l,said(l,e->callee?e->callee:e->lhs),n,l->s->all_fns[i])) return false;
-    return true;
+    return next_called(l,said(l,e->callee?e->callee:e->lhs),n,-1)<0;
 }
 /* Whether what a call returns can hold a reference: by the declared type where there is one. */
 static bool result_refs(Lower *l,MirInst *call,const char *type) {
     Expr *e=call->expr_ref,*target=e?e->callee?e->callee:e->lhs:NULL;
     bool method=e && e->kind==EXPR_METHOD_CALL,declared=false;
     const char *on=method?said(l,target):NULL;
-    if (e && (method || e->kind==EXPR_CALL)) NAMED(i,l->s->fns,call->str_val) {
+    if (e && (method || e->kind==EXPR_CALL)) for (int i=method?next_called(l,on,call->str_val,-1):clack_named(&l->s->fns,call->str_val);i>=0;i=method?next_called(l,on,call->str_val,i):l->s->fns.next[i]) {
         Item *f=l->s->all_fns[i]; Seen seen={.n=0};
         /* `Type::make(..)` names a function of a type, `make(..)` never does. */
-        if (method?!may_call(l,on,call->str_val,f):!eq(f->name,call->str_val) || (f->is_method && (!target || target->path_len<2))) continue;
+        if (!method && f->is_method && (!target || target->path_len<2)) continue;
         if (type_refs(l->s,f->ret_type,&seen)) return true;
         if (says_self(f->ret_type)) { Item *impl=impl_of(l,f); seen.n=0; if (!impl || named_refs(l->s,impl->target_type,&seen)) return true; }
         declared=!f->generic_count;
@@ -2003,7 +2031,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     Item *known=method?own && own->param_count && own->params[0].is_self?own:NULL:user_fn(l,target,n),*foreign=NULL,*maybe=NULL;
     bool path=target && target->path_len>1;  /* never one of C */
     if (!known && !method && !path) NAMED(i,l->s->externs,n) foreign=l->s->all_extern_fns[i];
-    if (method && !own && !library) NAMED(i,l->s->fns,n) if (!maybe && may_call(l,said(l,target),n,l->s->all_fns[i])) maybe=l->s->all_fns[i];
+    if (method && !own && !library) { int i=next_called(l,said(l,target),n,-1); if (i>=0) maybe=l->s->all_fns[i]; }
     /* What the library does not keep it only looks at, so a `&mut` with a name is lent to it. */
     bool looks=method?library:e->kind==EXPR_CALL && !known && !foreign && !constructor(l,e,n) && !(eq(n,"drop") && !path);
     int held=-1;  /* the list the receiver is in, until the arguments are there */
@@ -2982,6 +3010,15 @@ static bool cell_at(Borrow *bc,int id) {
     return n && !strpbrk(n,"<([_ ") && named_celled(bc->l->s,n,0);
 }
 static bool written_through(Borrow *bc,LoanNode n) { return (n.kind==BORROWED_MUT && !n.read_only) || cell_at(bc,n.origin); }
+#include "mir_room.h"
+/* Without the loans of places that nothing in here can refer to, by its type. What such a place refers to is another matter, and stays. */
+static int as_far_as_fits(Borrow *bc,int id,int loans) {
+    TypeExpr *holder=NULL; int kept=0; bool less=false;
+    for (int j=loans;j && !less;j=bc->nodes[j].next) less=!bc->nodes[j].through && bc->nodes[j].origin<bc->outside;
+    if (!less || !(holder=full_type(bc->l,id))) return loans;
+    for (int j=loans;j;j=bc->nodes[j].next) { LoanNode v=bc->nodes[j]; if (v.through || v.origin>=bc->outside || may_refer(bc->l->s,holder,full_type(bc->l,v.origin))) kept=include(bc,kept,v); }
+    return kept;
+}
 /* A place now holds references with these loans, and so does everything it was borrowed from mutably. */
 static void deposit(Borrow *bc,Place *p,int id,int loans,int depth) {
     if (id<0 || p[id].status!=INIT || !loans) return;
@@ -2996,9 +3033,9 @@ static void deposit(Borrow *bc,Place *p,int id,int loans,int depth) {
     int reach=p[id].loans,kept=reach;
     loans=inexact(bc,loans);
     /* They are in the place itself, or behind any of the references in it: at every depth its type has. */
-    int own=loans,most=levels(bc->l,full_type(bc->l,id),0);
-    for (int k=1,each=loans;k<most && k<4;k++) own=union_loans(bc,own,each=behind(bc,each));
-    if (most>4) own=union_loans(bc,own,mapped(bc,loans,ANY_DEPTH));
+    int here=as_far_as_fits(bc,id,loans),own=here,most=levels(bc->l,full_type(bc->l,id),0);
+    for (int k=1,each=here;k<most && k<4;k++) own=union_loans(bc,own,each=behind(bc,each));
+    if (most>4) own=union_loans(bc,own,mapped(bc,here,ANY_DEPTH));
     for (int j=own;j;j=bc->nodes[j].next) if (bc->nodes[j].origin!=id) kept=include(bc,kept,bc->nodes[j]); else if (id>=bc->outside) bc->itself[id]=true;
     p[id].loans=kept; on(bc->held,id);
     if (depth<9) for (int j=reach;j;j=bc->nodes[j].next)
@@ -3785,7 +3822,7 @@ bool clack_build_and_check_mir(Arena *arena,const SemaProgram *sema,MirProgram *
     out->funcs=arena_alloc(arena,(sema->fn_count+1)*sizeof(MirFunc));
     Program all={.fns=arena_alloc(arena,(size_t)(sema->fn_count+1)*sizeof(Checked)),.d=diags};
     all.of=arena_alloc(arena,(size_t)(sema->fn_count+1)*sizeof(int)); memset(all.of,0,(size_t)(sema->fn_count+1)*sizeof(int));
-    Late late={0}; late.last=&late.tasks; int aside=0;
+    index_methods(sema); Late late={0}; late.last=&late.tasks; int aside=0;
     find_stops(arena,sema,&late);
     for (int i=0;i<sema->fn_count;i++) {
         Item *it=sema->all_fns[i]; if (!it->body) continue;
