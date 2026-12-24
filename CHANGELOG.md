@@ -18,6 +18,7 @@
 - A guard that said no still used up the matched value.
 - An arm after an arm that is a block can start with `(` or `[`.
 - `{:?}` could stop the build with `call to undeclared function 'cl_show_..'`.
+- A reference to a copy that ends before it is refused when the program is built (`CL6001`), with the name of the copy. Rust accepts some of these programs; writing `&` and the place, or `.clone()`, makes them work here.
 
 ## v0.6.2 (2026-12-23)
 
