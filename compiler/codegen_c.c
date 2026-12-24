@@ -1368,6 +1368,7 @@ static Value part(CG *g,Expr *e,Text t) {
     bool amp=e->kind==EXPR_UNARY && e->op==TOK_AMP,ref=amp || (said && *said=='&');
     bool shared=amp?!e->is_mut_ref:said && *said=='&' && strncmp(said,"&mut ",5);
     Value held={0}; if (e->kind==EXPR_IDENT && !e->names_item) held=lookup(g->vars,path(g,e));
+    if (held.code && held.seen>1 && held.type && *held.type!='&' && managed(g,held.type) && !string(held.type)) return val(fmt(g,"&%s",held.type),fmt(g,"&%s",held.code));  /* `(items, 1)` of a name for what is behind a `&`: that reference, and not what it refers to */
     if (held.code) { ref=held.type && *held.type=='&'; shared|=held.looked; }
     else if (e->full) { ref=e->full->kind==TY_REF; shared=ref && !e->full->is_mut; }  /* the type checker may not have known */
     if (!ref || (shared && (eq(said,"&String") || eq(said,"&str")))) return plain_part(g,e,t);
@@ -1511,6 +1512,18 @@ static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
         Value test=binary(g,e,TOK_EQEQ,lhs,rhs,false);
         line(g,"%s = %s;",same.code,test.code);
         g->indent--; line(g,"}");
+        return val("bool",fmt(g,"%s%s",op==TOK_NEQ?"!":"",same.code));
+    }
+    if (cmp && generic(t,"Map")) {  /* the same keys, whatever their order, each with the same value */
+        Text et=elem(g,t),ct=storage(g,et),i=fresh(g),l=fresh(g),r=fresh(g),v=fresh(g);
+        line(g,"ClackMap *%s = &(ClackMap[]){%s}[0], *%s = &(ClackMap[]){%s}[0];",l,x,r,y);
+        Value same=tmp(g,"bool",fmt(g,"%s->len == %s->len",l,r));
+        line(g,"for (size_t %s = 0; %s && %s < %s->used; ++%s) if (%s->entries[%s].key.data) {",i,same.code,i,l,i,l,i); g->indent++;
+        line(g,"%s *%s = clack_map_get_raw(%s, %s->entries[%s].key); %s = %s != NULL;",ct,v,r,l,i,same.code,v);
+        line(g,"if (%s) {",same.code); g->indent++;
+        Value one=binary(g,e,TOK_EQEQ,val(et,fmt(g,"(*(%s *)%s->entries[%s].val)",ct,l,i)),val(et,fmt(g,"(*%s)",v)),false);
+        line(g,"%s = %s;",same.code,one.code);
+        g->indent--; line(g,"}"); g->indent--; line(g,"}");
         return val("bool",fmt(g,"%s%s",op==TOK_NEQ?"!":"",same.code));
     }
     if (cmp && user_type(g,t)) {
@@ -2487,12 +2500,6 @@ static Value named(CG *g,Expr *e,Text want) {
         if (!fn) { fn=function(g,full); owner=NULL; }
         if (fn) return user_call(g,e,fn,owner,val(NULL,NULL));
         if (eq(full,"drop") && e->arg_count==1) return drop_now(g,e);
-        if ((eq(full,"iter::once") && e->arg_count==1) || (eq(full,"iter::empty") && !e->arg_count) || (eq(full,"iter::repeat_n") && e->arg_count==2)) {  /* handed to a function as it is, and no part of a chain: a list */
-            Expr *list=arena_alloc(&g->mem,sizeof *list); *list=*e; list->callee=list->lhs=NULL;
-            if (e->arg_count==2) { list->kind=EXPR_ARRAY_REPEAT; list->lhs=e->args[0]; list->rhs=e->args[1]; list->args=NULL; list->arg_count=0; }
-            else { list->kind=EXPR_MACRO_CALL; list->method_name=list->str_val="vec"; list->path_len=0; }
-            return expr(g,list,want);
-        }
         for (int i=0;i<g->p->module_count;i++) {
             ModuleAst *m=g->p->modules[i];
             for (int j=0;j<m->item_count;j++) {
@@ -4061,7 +4068,7 @@ static Value text_out(CG *g,Expr *e,Expr *end,Text *expected) {
     if (open) {
         Expr *of=end->kind==EXPR_UNARY && end->op==TOK_AMP && !end->is_mut_ref?operand(end):NULL; bool part=of && of->kind==EXPR_METHOD_CALL && eq(of->method_name,"slice");
         Text t=part?place_type(g,operand(of)):NULL; while (t && *t=='&') t++;
-        if (end->kind==EXPR_IDENT && !end->names_item) { t=lookup(g->vars,path(g,end)).type; if (t && !eq(t,"String")) t=NULL; }  /* a name that has the text itself */
+        if (end->kind==EXPR_IDENT && !end->names_item && said_ref(end)) { t=lookup(g->vars,path(g,end)).type; if (t && !eq(t,"String")) t=NULL; }  /* a name that has the text itself */
         if (end->kind==EXPR_UNARY && end->op==TOK_STAR && said_ref(end) && operand(end)->kind==EXPR_IDENT && !operand(end)->names_item && eq(lookup(g->vars,path(g,operand(end))).type,"&String")) t="String";  /* `let u = &t; *u` of a t that is a text */
         if (gives_view(end) || string(t)) *expected="String";
     }

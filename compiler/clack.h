@@ -484,6 +484,7 @@ struct Expr {
     bool labelled_block;
     bool handed;           /* a cast to a raw pointer right in the argument of a C function: only there may it be of a reference. And that reference itself */
     bool window;           /* the names a match, a loop or a `let` over a `&` gives are references into what it refers to */
+    bool let_else;         /* a match that `let .. else` is short for: its first arm gives the names of the pattern */
     bool copies;           /* the names a pattern over this gives are copies: a `&` was on the way, and nothing says that they can be `window`s */
     bool peeks;            /* `matches!(x, ..)`: nothing is taken out of x */
     Expr **exits;          /* the `break value` of a loop */

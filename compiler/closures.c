@@ -1888,6 +1888,7 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
                 if (!a->closure_ret && t->inner && whole_type(t->inner) && !(t->inner->kind==TY_REF)) a->closure_ret=t->inner;  /* what it gives is said by the function */
                 for (int k=0;k<t->arg_count;k++) if (!a->closure_params[k].type && whole_type(t->args[k]) && t->args[k]->kind!=TY_REF && a->closure_params[k].pat->kind==PAT_IDENT) a->closure_params[k].type=t->args[k];
             }
+            else if (c && !c->closure_ret && !c->result && !c->gives_refs && t->inner && whole_type(t->inner) && t->inner->kind!=TY_REF) c->closure_ret=t->inner;  /* the same where it has a name: `let no = |_| Err(..);` says only half of it */
             if (plain_ident(a) && !a->passed_on) { Expr *it=arena_alloc(x->a,sizeof(*it)); *it=*a; it->passed_on=true; a=it; }
             to=a;
         } else {
