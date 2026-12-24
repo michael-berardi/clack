@@ -1,21 +1,13 @@
-use std::collections::HashMap;
-trait Z { fn z(&self) -> i64 { 1 } }
-struct P { n: i64 }
-impl Z for P {}
-fn pair(l: &str) -> Option<(String, i32)> { let mut p = l.split(' '); Some((p.next()?.to_string(), p.next()?.parse().ok()?)) }
+// An iterator that has a name: taken from its end, cloned in a closure, and stepped by a closure that is kept.
+use std::sync::Mutex;
 fn main() {
-    let t = String::from("a b\nc d\n\nbody\nmore");
-    let mut it = t.lines(); println!("{:?} {:?}", it.next(), it.next()); println!("{:?}", it.collect::<Vec<_>>());
-    println!("{:?} {:?}", pair("x 1"), pair("y"));
-    let mut lines = t.lines(); let mut heads = Vec::new();
-    for l in lines.by_ref() { if l.is_empty() { break; } heads.push(l.to_string()); }
-    println!("{:?} {}", heads, lines.collect::<Vec<_>>().join("|"));
-    let v = vec![P { n: 1 }, P { n: 2 }, P { n: 3 }];
-    let mut big = v.iter().filter(|p| p.n > 1); println!("{:?} {:?}", big.next().map(|p| p.n), big.next().map(|p| p.z())); println!("{}", big.next().is_none());
-    let words = t.split_whitespace(); let up: Vec<String> = words.map(|w| w.to_uppercase()).collect(); println!("{:?}", up);
-    let mut parts = "k=v=w".splitn(2, '='); if let (Some(k), Some(v)) = (parts.next(), parts.next()) { println!("{k} {v}"); }
-    let mut kv = "a=1;b=2".split(';').map(|p| { let mut q = p.split('='); (q.next().unwrap(), q.next().unwrap()) });
-    let first = kv.next(); let m: HashMap<&str, &str> = kv.collect(); println!("{:?} {:?}", first, m);
-    let mut w = "one two three".split(' ').peekable(); while let Some(x) = w.next() { print!("{x}{}", if w.peek().is_some() { "," } else { "\n" }); }
-    let mut c = "ab".chars(); println!("{:?} {}", c.next(), c.as_str());
+    let _m = Mutex::new(1); let v = vec![1, 2, 3];
+    let it = v.iter(); println!("{:?} {:?}", it.rev().next(), v);
+    let it = v.iter(); let r: Vec<i32> = it.rev().map(|x| x * 2).collect(); println!("{:?} {:?}", r, v);
+    let names = vec!["a".to_string(), "b".to_string()]; let it = names.iter(); for x in it.rev() { print!("{x} "); } println!("{}", names.len());
+    let it = v.iter(); let has = |k: i32| it.clone().any(|x| *x == k); println!("{} {}", has(2), has(9));
+    let it = v.iter(); let above = |k: i32| it.clone().filter(|x| **x > k).count(); println!("{} {}", above(2), above(0));
+    let mut it = "a b c".split(' '); let mut two = || (it.next(), it.next()); println!("{:?} {:?}", two(), two());
+    let mut it = v.clone().into_iter(); { let mut one = || it.next(); one(); } println!("{:?} {:?}", it.next(), it.next());
+    let mut c = "key=value".chars(); let mut part = || { let mut k = String::new(); while let Some(x) = c.next() { if x == '=' { break; } k.push(x); } k }; let k = part(); let w = part(); println!("{k} {w}");
 }

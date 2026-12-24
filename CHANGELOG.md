@@ -2,29 +2,27 @@
 
 ## Unreleased
 
-### Added
-- **Typed JSON as in Rust:** `#[derive(Serialize, Deserialize)]` with the `#[serde(..)]` attributes, `serde_json::from_str`, `to_string`, `to_value` and the like, `serde_json::Value`, `Map` and `json!`. Output, error text, line and column are those of serde_json. Nothing has to be added to a project.
-- `T: Serialize` and `T: DeserializeOwned` as bounds, `impl Serialize` and `impl Deserialize` of your own, and `serialize_with`, `deserialize_with` and `with`.
-- `r#type` and other names that are words of the language.
-- **`async fn`, `async` blocks and `.await`,** as ordinary code that waits where it stands, and **`std::task`**: `spawn`, `spawn_blocking`, `timeout`, `join`, `abort`, `is_finished`, with `join!` and `select!`. A task that is aborted, or whose time is up, leaves at its next waiting point and releases what it holds. Waits on sockets, processes, channels, sleeps and HTTP requests are cut short. [What differs from tokio](docs/async.md). `?` and `return` in an `async` block go to its end. A panic in a task is an `Err` for who waits for it, and the program goes on. Closures and chains work in tasks, and tasks in closures; `std::thread::spawn(move || ..)` is a task, too. A `#[linear]` value is checked through all of them.
-- **Channels of any type and semaphores for tasks**: `std::task::mpsc`, `oneshot`, `broadcast`, `watch` and `Semaphore`, with tokio's names. What a task still holds of them when it panics is released.
-- **`http::send`** with time limits, bearer and basic authorization, query and form fields, redirects, `https_only`, a size limit and downloads to a file. `HttpResponse` has a new field, `error_kind`, which tells time-outs, connection failures, TLS failures and error statuses apart.
-- `#[tokio::test]` marks a test.
-- **A [libc](library/libc) package:** the calls, constants and structs of the C library that programs use, under the names of Rust's `libc` crate, for macOS and Linux on arm64 and x86_64. Every call needs `unsafe`. A test compares them with what the C compiler says.
-- `#[link_name("symbol")]` on a declaration in `extern "C"` gives it another name in C, so that one symbol can have several signatures, as `objc_msgSend` does. Such a function takes `&str` as a `const char *` (a NUL byte inside is refused), `&Vec<u8>` and other lists of numbers as a pointer to them, and `fn(..)` as a callback: the name of a function of the program that takes and returns those numbers.
+This release reads much more Rust: closures, type parameters and traits, `async`, typed JSON, macros and the standard library under its own names. It also refuses some programs that 0.6.2 accepted and ran wrongly.
+
+### Changes that can break your code
+- **A `match` that can miss a value is refused** (`CL3004`). Tuples, numbers, text and lists were not checked, and the program stopped when no arm fitted. **Add `_` or the missing cases.**
+- **A `let` whose pattern does not always fit is refused.** `let Some(x) = o;` gave an empty value when `o` was `None`.
+- **`#[cfg(..)]` is obeyed.** It was read and ignored, so `#[cfg(test)]` code was part of every build. It is now part of `clack test` only.
+- **`clack check` refuses names that nothing has:** `package::NAME`, `module::NAME`, `Enum::Case` and `use package::name`. Some of these failed only in `clack build` before, and an unused `use` not at all.
+- `&x as usize` is refused. It gave the value of `x`.
+- `&s[a..b]` that cuts a text in the middle of a character stops the program, as in Rust. It gave a broken text.
+- A call that changes a list or a map in one of its arguments while it still looks at what came out of it is refused (`CL4004`), as in Rust: `v.last().unwrap().replace("a", wipe(&mut v))`. Work out the argument before.
+- `s.as_bytes()` is a `&[u8]` into the text, as in Rust, and no copy. Where a `Vec<u8>` is wanted, write `s.as_bytes().to_vec()`.
+- **Numbers print as in Rust.** `{}` never has an exponent: `1e21` was `1e+21`. `{:?}` has one from `1e16` and below `1e-4`. Infinity is `inf`; it was `Infinity`. JSON is as it was.
+- `to_uppercase` and `to_lowercase` change every letter that has another case. They changed only a to z. `to_upper` and `to_lower` still do.
+- HTTP connections use TLS 1.2 or newer, and an address with a control character or a space in it is refused.
+- A part of a text or list (`&s[1..]`, `s.trim()`, `&v[a..b]`, `v.chunks(2)`, `v.split_at(1)`) is that part of the original, as in Rust: nothing is copied, and the original cannot be changed while the part is used.
+
+### Language
 - **Closures and iterator chains, as in Rust** ([guide](docs/guide.md#closures)): `v.iter().filter(|x| ..).map(|x| ..).collect()`, the closure methods of `Option`, `Result`, lists, maps and text, closures in variables, and functions that take one (`impl Fn(..)`, `&dyn Fn(..)`). The compiler writes them out as plain loops, and the borrow checker applies its rules to what they do.
 - **Closures that are kept** ([guide](docs/guide.md#closures-that-are-kept)): in a `Box<dyn Fn(..)>`, a struct or a list, returned as `impl Fn(..)`, as an `fn(A) -> B`, and in functions that call themselves. A closure that is only called is still written out and costs nothing.
-- **`std::thread::spawn(move || ..)`** with a `JoinHandle`: one kind of handle for threads and tasks. A closure that borrows something is refused there, and a panic is an `Err` for who joins it.
-- **`std::thread::scope`** and `Builder::spawn_scoped`: threads that borrow what is around them. The borrow checker sees what each of them uses until all have ended. A `Cell` or `RefCell` that several threads could reach is refused, also in `thread::spawn`.
-- References that `for x in v.iter_mut()` hands out can be kept in a list.
-- **Generic code with tasks:** `async` functions, tasks, channels and handles of type parameters, and closures that are values in tasks and channels.
-- An iterator of your own has the adapters `filter_map`, `flat_map`, `take_while`, `skip_while`, `map_while`, `step_by`, `inspect`, `peekable` and `by_ref`, and can be collected into a `Result`, an `Option`, a `String` or a `Map`.
-- `.and_then(Value::as_str)`, `.map(Into::into)`, `.map(i64::abs)` and `collect::<Result<Vec<_>, _>>()` find their types.
-- `as_ref()`, `as_mut()` and `as_deref()` of an `Option` or a `Result`, and `for x in option`.
 - **Type parameters and traits as in Rust:** on functions, structs, enums and `impl`, with bounds, `where`, `const N: usize`, associated types and constants, default methods, `impl Trait`, `&dyn Trait` and `Box<dyn Trait>`. Each is compiled once for every set of types it is used with. ([Guide](docs/guide.md#type-parameters-and-traits))
 - **The traits of the language for your own types:** operators, `Drop`, `Default`, `PartialOrd`, `Ord`, `From`, `Into`, `TryFrom`, `FromStr`, `Iterator`, `Deref`, `Index` and others.
-- `verify --strict` refuses a promise of a generic function that nothing uses, because it is proved for each type.
-- `&0`, `&true` and `&CONST` can be returned and kept, and take the type that is wanted. `if c { &name } else { "none" }` is a `&str`.
 - **Patterns as in Rust:** structs (`P { a, b: x, .. }`, `P(a, b)`), patterns inside patterns, `|` at any depth, `name @ pattern`, `ref`, `ref mut`, `&x`, `[first, .., last]`, `..`, in parameters and in `for`; `matches!` with `|` and `if`.
 - A constant in a pattern stands for its value, also inside other patterns: `Some(FIRST | SECOND)`. One that is worked out, such as `3 + 4`, is still refused.
 - `if let` and `while let` chains with `&&`; labelled `break` and `continue`, labelled blocks, `break value`; lifetimes are accepted.
@@ -32,33 +30,38 @@
 - Two fields of a struct inside a struct can be borrowed at the same time.
 - **`macro_rules!`,** with all fragment kinds but `lifetime`, repetitions, macros that call themselves, and macros that make items. A variable that a macro makes does not take the place of one of yours. A macro is known in the file that defines it, below its definition.
 - **`#[cfg]`, `#[cfg_attr]` and `cfg!`** for the system, the processor, `test`, `debug_assertions` and features. `--features a,b` turns features on; `[features] default = [..]` in `clack.toml` names those that are on. What is left out must parse, and is then forgotten.
-- **Text of bytes:** `b"..."`, `br"..."`, `c"..."`, and raw names such as `r#type`.
 - **Macros:** `concat!`, `env!`, `option_env!`, `stringify!`, `line!`, `column!`, `file!`, `module_path!`, `include_bytes!`, `compile_error!`, `dbg!`, `format_args!`, `write!`, `writeln!`, `debug_assert_eq!` and `debug_assert_ne!`.
+- **Text of bytes:** `b"..."`, `br"..."`, `c"..."`, and raw names such as `r#type`.
+- `r#type` and other names that are words of the language.
 - `#[ignore]`, `#[should_panic]` and `#[should_panic(expected = "..")]` in `clack test`; `#[path = ".."] mod`, and modules in `name/mod.rs`; `extern "C" fn` is read in types.
-- **`*const T` and `*mut T`** are addresses that only C follows. `ptr::null()`, `p.is_null()` and casts between them work. `v.as_mut_ptr()` and `&mut x as *mut T` can be written right in the argument of a C function; keeping such an address, or `*p`, is refused.
+- `&0`, `&true` and `&CONST` can be returned and kept, and take the type that is wanted. `if c { &name } else { "none" }` is a `&str`.
+- `let all = v.iter().map(..).collect();` finds its type in what is done with `all` later.
+- `.and_then(Value::as_str)`, `.map(Into::into)`, `.map(i64::abs)` and `collect::<Result<Vec<_>, _>>()` find their types.
+- `as_ref()`, `as_mut()` and `as_deref()` of an `Option` or a `Result`, and `for x in option`.
+- References that `for x in v.iter_mut()` hands out can be kept in a list.
+- An iterator of your own has the adapters `filter_map`, `flat_map`, `take_while`, `skip_while`, `map_while`, `step_by`, `inspect`, `peekable` and `by_ref`, and can be collected into a `Result`, an `Option`, a `String` or a `Map`.
+- `<`, `<=`, `>` and `>=` on options, results, tuples and lists. `find`, `split`, `contains`, `starts_with` and `ends_with` take a list of characters.
+- As in Rust, a block ends a `match` arm: `{ .. }` followed by `(a, b) =>` is no longer read as a call.
+- A `match` that only copies, such as `Some(n)` of an `Option<i64>`, no longer uses up what it matches.
+- `verify --strict` refuses a promise of a generic function that nothing uses, because it is proved for each type.
+
+### Async, tasks and threads
+- **`async fn`, `async` blocks and `.await`,** as ordinary code that waits where it stands, and **`std::task`**: `spawn`, `spawn_blocking`, `timeout`, `join`, `abort`, `is_finished`, with `join!` and `select!`. A task that is aborted, or whose time is up, leaves at its next waiting point and releases what it holds. Waits on sockets, processes, channels, sleeps and HTTP requests are cut short. [What differs from tokio](docs/async.md). `?` and `return` in an `async` block go to its end. A panic in a task is an `Err` for who waits for it, and the program goes on. Closures and chains work in tasks, and tasks in closures; A `#[linear]` value is checked through all of them.
+- **Channels of any type and semaphores for tasks**: `std::task::mpsc`, `oneshot`, `broadcast`, `watch` and `Semaphore`, with tokio's names. What a task still holds of them when it panics is released.
+- **Generic code with tasks:** `async` functions, tasks, channels and handles of type parameters, and closures that are values in tasks and channels.
+- **`std::thread::spawn(move || ..)`** with a `JoinHandle`: one kind of handle for threads and tasks. A closure that borrows something is refused there, and a panic is an `Err` for who joins it.
+- **`std::thread::scope`** and `Builder::spawn_scoped`: threads that borrow what is around them. The borrow checker sees what each of them uses until all have ended. A `Cell` or `RefCell` that several threads could reach is refused, also in `thread::spawn`.
+- `#[tokio::test]` marks a test.
+- **Tasks and the standard library together:** `Arc<Mutex<..>>` in tasks, `std::task::Mutex` and `RwLock`, `Duration` in `timeout` and `sleep`, `Command` with a time limit and `kill_on_drop`. The names `tokio::..` and `tauri::async_runtime::..` lead there.
+
+### Standard library, JSON and HTTP
 - **Rust's standard library under its own names:** paths, files, `io`, `Command`, time, `HashMap` and the other collections, `Arc`, `Mutex`, `RefCell`, `mpsc`, atomics, sockets, `Cow`, and the methods of text, characters, lists, options, results and numbers. [The guide](docs/guide.md#rusts-standard-library) lists them, and what differs from Rust. A program that uses none of it is no larger.
 - **Closures, generics and JSON work with that library:** iterator chains over every collection, `chars`, `lines`, `Path::components` and `read_dir`; `.map(String::from)`, `.and_then(Path::parent)`, `or_insert_with(|| ..)`; `Rc<dyn Trait>` and `Arc<dyn Fn(..)>`; and the collections, paths, times and shared values in typed JSON.
-- **Tasks and the standard library together:** `Arc<Mutex<..>>` in tasks, `std::task::Mutex` and `RwLock`, `Duration` in `timeout` and `sleep`, `Command` with a time limit and `kill_on_drop`. The names `tokio::..` and `tauri::async_runtime::..` lead there.
+- **Typed JSON as in Rust:** `#[derive(Serialize, Deserialize)]` with the `#[serde(..)]` attributes, `serde_json::from_str`, `to_string`, `to_value` and the like, `serde_json::Value`, `Map` and `json!`. Output, error text, line and column are those of serde_json. Nothing has to be added to a project.
+- `T: Serialize` and `T: DeserializeOwned` as bounds, `impl Serialize` and `impl Deserialize` of your own, and `serialize_with`, `deserialize_with` and `with`.
 - `BinaryHeap`, `Command::envs`, the set operators `|`, `&`, `-` and `^`, and `&mut R` where a `Read` or `Write` is asked for.
-- `let all = v.iter().map(..).collect();` finds its type in what is done with `all` later.
-- `<`, `<=`, `>` and `>=` on options, results, tuples and lists. `find`, `split`, `contains`, `starts_with` and `ends_with` take a list of characters.
-
-### Changed
-- `&s[a..b]` that cuts a text in the middle of a character stops the program, as in Rust. It gave a broken text.
-- A call that changes a list or a map in one of its arguments while it still looks at what came out of it is refused (`CL4004`), as in Rust: `v.last().unwrap().replace("a", wipe(&mut v))`. Work out the argument before.
-- `s.as_bytes()` is a `&[u8]` into the text, as in Rust, and no copy. Where a `Vec<u8>` is wanted, write `s.as_bytes().to_vec()`.
-- HTTP connections use TLS 1.2 or newer, and an address with a control character or a space in it is refused.
-- **A `match` that can miss a value is refused** (`CL3004`). Tuples, numbers, text and lists were not checked, and the program stopped when no arm fitted. **Add `_` or the missing cases.**
-- **A `let` whose pattern does not always fit is refused.** `let Some(x) = o;` gave an empty value when `o` was `None`.
-- A `match` that only copies, such as `Some(n)` of an `Option<i64>`, no longer uses up what it matches.
-- **`#[cfg(..)]` is obeyed.** It was read and ignored, so `#[cfg(test)]` code was part of every build. It is now part of `clack test` only.
-- **`clack check` refuses names that nothing has:** `package::NAME`, `module::NAME`, `Enum::Case` and `use package::name`. Some of these failed only in `clack build` before, and an unused `use` not at all.
-- `&x as usize` is refused. It gave the value of `x`.
-- As in Rust, a block ends a `match` arm: `{ .. }` followed by `(a, b) =>` is no longer read as a call.
-- **Numbers print as in Rust.** `{}` never has an exponent: `1e21` was `1e+21`. `{:?}` has one from `1e16` and below `1e-4`. Infinity is `inf`; it was `Infinity`. JSON is as it was.
-- `to_uppercase` and `to_lowercase` change every letter that has another case. They changed only a to z. `to_upper` and `to_lower` still do.
-
-### Fixed
+- **`http::send`** with time limits, bearer and basic authorization, query and form fields, redirects, `https_only`, a size limit and downloads to a file. `HttpResponse` has a new field, `error_kind`, which tells time-outs, connection failures, TLS failures and error statuses apart.
+- `?` makes a `Box<dyn Error>` of an error or a `&str`.
 - `let it = v.iter();` refers to `v` and copies nothing; before, it could copy the whole list, and a list of values with a `drop` was refused.
 - The elements of a list with a name for its iterator (`let it = v.iter(); for x in it { r = &x[0]; }`) and of the parts that `chunks` and `windows` give are where the list has them, and can be kept as long as it is there.
 - `std::fs::write` takes whatever is given as `impl AsRef<[u8]>`. `Source::new(v.into_iter())` works where the `impl` asks for `I: Iterator`. A private function of a package can be given to `std::thread::spawn` in it.
@@ -66,33 +69,50 @@
 - `(a..b).rev()` that is boxed (`Box<dyn Iterator>`) or given to a function that takes `impl Iterator` goes from the end; it went from the front. `for x in` a `Box<dyn Iterator>` and `list.extend(it)` of any iterator are taken.
 - Numbers are Rust's to the last bit: `powi` multiplies instead of calling C's `pow`, and `tanh`, `atan`, `exp_m1` and the like of an `f32` are its own functions and no longer those of `f64`, rounded.
 - A socket or a pipe that is set to nonblocking says `WouldBlock` in a thread, too; there it waited, for ever if nothing came.
+- `i128` and `u128` in JSON are read and written whole; they were cut to 64 bits.
+- **`include!`**: the items, statements or expression of a file are read where it stands.
+- A type of yours may have the name of one in a C header, such as `rlimit`.
+- An `Rc<T>`, `Arc<T>` or `Weak<T>` that is there already becomes one of `dyn Trait`, with the same count.
+- A field that is said to hold only `&'static` references gets no other, also through `push`, a pattern, a lock or an `Arc`. Such programs were accepted, and a thread could read what was gone.
+- `let mut r = &list[0];` that is given other references later is a reference. It was a copy, and a function that returned it returned the address of that copy.
+- What an arm of `join!` or `select!` changes through a `&mut` from outside, no other arm can use. Two arms may still change two fields.
+- What a closure is given ends when the closure returns, as in Rust. A lock guard given to one stayed until the end of the statement, and the next `lock()` in it waited for ever.
+- `Option<&T>` is compared with `Option<T>`'s `as_ref()` in either order, also by `assert_eq!`; an iterator with a name can be reversed, cloned in a closure and stepped by a closure that is kept; `std::ptr::eq`.
+
+### C and packages
+- **`*const T` and `*mut T`** are addresses that only C follows. `ptr::null()`, `p.is_null()` and casts between them work. `v.as_mut_ptr()` and `&mut x as *mut T` can be written right in the argument of a C function; keeping such an address, or `*p`, is refused.
+- `#[link_name("symbol")]` on a declaration in `extern "C"` gives it another name in C, so that one symbol can have several signatures, as `objc_msgSend` does. Such a function takes `&str` as a `const char *` (a NUL byte inside is refused), `&Vec<u8>` and other lists of numbers as a pointer to them, and `fn(..)` as a callback: the name of a function of the program that takes and returns those numbers.
+- **A [libc](library/libc) package:** the calls, constants and structs of the C library that programs use, under the names of Rust's `libc` crate, for macOS and Linux on arm64 and x86_64. Every call needs `unsafe`. A test compares them with what the C compiler says.
+- **New packages:** `codec` (URL-safe base64, UUIDs), `datetime`, `keychain` (macOS), `pty`, `sodium` (Ed25519, X25519, ChaCha20-Poly1305 from libsodium 1.0.23, ISC licence), `sqlite` (the system's SQLite), `syscrypto` (random bytes, SHA-256, HMAC, HKDF; macOS), `sysinfo` and `unixsocket`. Add one with `clack add NAME`.
+
+### Fixed
+- **A `#[linear]` value is checked where its type is only inferred** (soundness). `let t = mk()?;` and then nothing was accepted; so were values held in an `Option`, `Result`, list, tuple, enum or struct field, bound by a `match`, or handed out by a `for` loop. All of these are refused now, and so are copying such a value, writing over it, and leaving a loop over such values early. A struct that holds one is used up once each of them has been taken out. Reading a field of one is no longer reported as a second value that is never used. The rules hold through patterns, guards, labels, `break value`, `let`-`else`, `if let` chains and closures. Methods of the library that would lose or copy one, such as `unwrap_or`, are refused.
 - What has a `drop`, and so also an `Rc`, an `Arc` and a struct with one in it, is moved out of a field where a method takes it by value (`self.engine.run()`), where it goes into a list or a tuple (`vec![w.e]`), and out of a `Box<dyn FnOnce()>`. It was copied with everything in it, and what was then written to the copy was lost, without a word. A loop over a list behind a guard (`for k in cell.borrow().iter()`) went through such a copy, too. To use a field after it was moved is refused (`CL4003`).
-- `clack cache gc` during a build could take away the runtime that the build was about to link (`no such file or directory: ..libclack_rt.a`). It waits for the builds that use the cache now, and leaves the programs that `clack run` has started.
-- An arm of `join!` that reads a number which another arm changes is refused, as in Rust. It read the number as it had been before.
+- A closure or a function that gave `v.iter()` of something behind a `&` could read memory that was no longer there.
+- An `if` or `match` with a `&T` in one arm and a struct `T` in another could read memory that was no longer there. It is refused, as in Rust.
+- A reference to a copy that ends before it is refused when the program is built (`CL6001`), with the name of the copy. Rust accepts some of these programs; writing `&` and the place, or `.clone()`, makes them work here.
+- `s.find("x")?` went on with `-1` where there was nothing to find. It now returns `None`.
+- `return Ok(true)` in a function that returns a `Result<i64, _>` is refused. It gave `Ok(1)`.
+- `?` in a closure or an `async` block converts the error with `From` where only the end of the block says its type. It gave the unconverted error.
 - `v.iter().take(2).chain(w)` left out all of `w`; so did `take_while`, `map_while`, `scan` and `zip` before a `chain`.
 - A trait implemented for `&T`, `&mut T` or `Box<T>` as well as for `T`: a method call takes the one that Rust takes, also in generic functions and through `dyn`.
 - A `&mut dyn Trait` can be returned, kept in a struct and given to a generic function.
-- An abort that came just before a `select!` began to wait was lost, and the task went on until one of its arms was over.
-- A program started with `process::pipe_spawn` held the pipes of those started before it, so that they never saw the end of their input.
-- A handle such as `sync::mutex_new()` can be used more than once in a task.
-- A closure or a function that gave `v.iter()` of something behind a `&` could read memory that was no longer there.
-- `?` in a closure or an `async` block converts the error with `From` where only the end of the block says its type. It gave the unconverted error.
-- `return Ok(true)` in a function that returns a `Result<i64, _>` is refused. It gave `Ok(1)`.
 - `let Pair { a, b } = p;` of a generic struct.
-- `s.find("x")?` went on with `-1` where there was nothing to find. It now returns `None`.
-- **A `#[linear]` value is checked where its type is only inferred** (soundness). `let t = mk()?;` and then nothing was accepted; so were values held in an `Option`, `Result`, list, tuple, enum or struct field, bound by a `match`, or handed out by a `for` loop. All of these are refused now, and so are copying such a value, writing over it, and leaving a loop over such values early. A struct that holds one is used up once each of them has been taken out. Reading a field of one is no longer reported as a second value that is never used. The rules hold through patterns, guards, labels, `break value`, `let`-`else`, `if let` chains and closures. Methods of the library that would lose or copy one, such as `unwrap_or`, are refused.
 - `drop(x)` now builds, and releases what x holds at once; it passed the checks and then failed in the C backend.
 - **A loop without `break` never ends,** so it fits any type: `fn f() -> Result<i64, String> { loop { return Ok(1); } }` no longer fails with `CL3003`. A `loop` left with `break value` has that value, and builds; the value was thrown away before.
 - `?` on a `Result` with a linear value in it, inside a closure or an `async` block, was refused although the value was used.
 - A guard that said no still used up the matched value.
 - An arm after an arm that is a block can start with `(` or `[`.
+- `&5` can be the value of an arm or of a function, and can be a `&u8` or a `&f32`. It was always a `&i64`.
+- An arm of `join!` that reads a number which another arm changes is refused, as in Rust. It read the number as it had been before.
+- An abort that came just before a `select!` began to wait was lost, and the task went on until one of its arms was over.
+- A program started with `process::pipe_spawn` held the pipes of those started before it, so that they never saw the end of their input.
+- A handle such as `sync::mutex_new()` can be used more than once in a task.
 - `{:?}` could stop the build with `call to undeclared function 'cl_show_..'`.
 - `include_str!` failed in a `--release` build started from another folder.
 - A build was answered from the cache after a file read by `include_str!` had changed.
 - Two functions with a `use std::{..}` each were refused when the two lists ended alike.
-- An `if` or `match` with a `&T` in one arm and a struct `T` in another could read memory that was no longer there. It is refused, as in Rust.
-- `&5` can be the value of an arm or of a function, and can be a `&u8` or a `&f32`. It was always a `&i64`.
-- A reference to a copy that ends before it is refused when the program is built (`CL6001`), with the name of the copy. Rust accepts some of these programs; writing `&` and the place, or `.clone()`, makes them work here.
+- `clack cache gc` during a build could take away the runtime that the build was about to link (`no such file or directory: ..libclack_rt.a`). It waits for the builds that use the cache now, and leaves the programs that `clack run` has started.
 
 ## v0.6.2 (2026-12-23)
 

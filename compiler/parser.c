@@ -2562,6 +2562,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
     if (op == TOK_LPAREN) {
         e = node(p, EXPR_CALL, left->span);
         e->callee = left;
+        if (left->kind == EXPR_IDENT) APPEND(p, p->module->callees, p->module->callee_count, left);
         int before = p->exits;
         arguments(p, e, TOK_RPAREN);
         const char *f = left->path_len ? left->path_segs[left->path_len - 1] : left->kind == EXPR_IDENT ? left->str_val : NULL;

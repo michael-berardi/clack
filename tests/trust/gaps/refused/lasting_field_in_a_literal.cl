@@ -1,0 +1,3 @@
+// CL4005
+// A list of its own that is put into such a field in a struct literal
+use std::sync::{Arc, Mutex}; trait O: Send + Sync { fn f(&self) -> i32; } struct S { seen: Mutex<Vec<&'static str>> } impl O for S { fn f(&self) -> i32 { self.seen.lock().unwrap().push("f"); 4 } } struct Q { s: &'static str } impl O for Q { fn f(&self) -> i32 { 5 } }  struct L { s: Vec<&'static str> } impl O for L { fn f(&self) -> i32 { 5 } }  struct M { s: Mutex<&'static str> } impl O for M { fn f(&self) -> i32 { 5 } }  struct Z<'a> { s: Mutex<Vec<&'a str>> } fn main() { let t = "abc".to_string(); let v = vec![t.as_str()]; let m = S { seen: Mutex::new(v) }; m.f(); }

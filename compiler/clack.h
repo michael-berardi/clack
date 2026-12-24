@@ -301,6 +301,7 @@ struct TypeExpr {
     TypeExpr *of_trait;
     struct Item *item;
     bool lasts;             /* `&'static T`, `State<'static, T>` */
+    bool holds_lasting;     /* `Mutex<Vec<&'static str>>`, as it is written: each reference in there lasts. The type that generic.c makes of it does not say so */
     bool any_size;          /* what `T: ?Sized` stands for, while that is found out */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
@@ -743,6 +744,7 @@ typedef struct ModuleAst {
     int type_count;
     Expr **paths;      /* every expression that may name a type: `T::f`, `T { .. }` */
     int path_count;
+    Expr **callees; int callee_count; /* `f` of every `f(..)` */
     bool methods;  /* it calls something that clack_methods.cl may have */
     Pattern **pats;    /* every pattern that may name one */
     int pat_count;
@@ -937,6 +939,7 @@ typedef struct MirInst {
     char *str_val;
     char *part;           /* the one field of src1 that is read, lent or written; for a value being put together or taken apart, the field it goes to or comes from; NULL: all of it, or not known */
     const char *variant;  /* "Ok" or "Err": src1 is a Result, and is this one here */
+    bool within;              /* a pattern takes a part of what this is, and not all of it */
     Expr *expr_ref;       /* original expression for contract prover */
     Span span;
     bool proved_safe;     /* set ONLY by verify.c when statically discharged */
