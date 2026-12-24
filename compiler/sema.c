@@ -1872,6 +1872,10 @@ static void raw_argument(Sema *s,Expr **arg,TypeExpr *to) {
     if (!in) return;
     if (in->kind==EXPR_METHOD_CALL && !in->arg_count && (eq(in->method_name,"as_ptr") || eq(in->method_name,"as_mut_ptr"))) {
         Expr *of=in->callee?in->callee:in->lhs; char *t=visit(s,of);
+        Expr *bytes=of->kind==EXPR_UNARY && of->op==TOK_AMP?operand(of):of,*text=bytes && bytes->kind==EXPR_METHOD_CALL && eq(bytes->method_name,"as_bytes")?bytes->callee:NULL;
+        if (to->kind==TY_REF && to->inner && (eq(to->inner->name,"str") || eq(to->inner->name,"String")) && text && text->kind==EXPR_STR && text->str_len && !text->str_val[text->str_len-1]) {  /* `c"abc"`: declared here as a text, which ends in a zero byte by itself */
+            of=arena_alloc(s->a,sizeof(*of)); *of=*text; of->str_len--; if (!of->str_len) of->str_val=""; t="str";
+        }
         if (*t=='&') of=made(s,EXPR_UNARY,TOK_STAR,of,in->span);
         bool mut=eq(in->method_name,"as_mut_ptr"); in=made(s,EXPR_UNARY,TOK_AMP,of,in->span); in->is_mut_ref=mut;
     } else if (!(in->kind==EXPR_UNARY && in->op==TOK_AMP)) { if (cast) cast->handed=true; return; }
