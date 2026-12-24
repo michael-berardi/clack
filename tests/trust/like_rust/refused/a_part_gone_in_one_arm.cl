@@ -1,0 +1,2 @@
+// CL4003
+use std::sync::{Arc, Mutex}; struct E { q: Arc<Mutex<Vec<i32>>> } impl E { fn run(self, n: i32) { self.q.lock().unwrap().push(n); } fn new(q: &Arc<Mutex<Vec<i32>>>) -> E { E { q: q.clone() } } } struct W { e: E, f: E, n: i32 } fn main() { let q = Arc::new(Mutex::new(Vec::new())); let mut w = W { e: E::new(&q), f: E::new(&q), n: 1 }; if w.n == 1 { w.e.run(1); } w.e.run(2); println!("{:?} {}", q.lock().unwrap(), Arc::strong_count(&q)); }

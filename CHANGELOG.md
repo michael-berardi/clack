@@ -59,6 +59,7 @@
 - `to_uppercase` and `to_lowercase` change every letter that has another case. They changed only a to z. `to_upper` and `to_lower` still do.
 
 ### Fixed
+- What has a `drop`, and so also an `Rc`, an `Arc` and a struct with one in it, is moved out of a field where a method takes it by value (`self.engine.run()`), where it goes into a list or a tuple (`vec![w.e]`), and out of a `Box<dyn FnOnce()>`. It was copied with everything in it, and what was then written to the copy was lost, without a word. A loop over a list behind a guard (`for k in cell.borrow().iter()`) went through such a copy, too. To use a field after it was moved is refused (`CL4003`).
 - `clack cache gc` during a build could take away the runtime that the build was about to link (`no such file or directory: ..libclack_rt.a`). It waits for the builds that use the cache now, and leaves the programs that `clack run` has started.
 - An arm of `join!` that reads a number which another arm changes is refused, as in Rust. It read the number as it had been before.
 - `v.iter().take(2).chain(w)` left out all of `w`; so did `take_while`, `map_while`, `scan` and `zip` before a `chain`.

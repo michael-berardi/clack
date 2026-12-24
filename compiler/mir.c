@@ -259,6 +259,27 @@ static bool end_noticed(const SemaProgram *s,TypeExpr *t,Seen *seen) {
     }
     return false;
 }
+/* Whether a value of this type has a `drop`, its own or that of something in it: code generation moves it out of a field, and never copies it. */
+static bool has_drop(const SemaProgram *s,TypeExpr *t,Seen *seen) {
+    if (!t || t->kind==TY_REF || t->kind==TY_INFER || t->kind==TY_FN) return false;
+    if (t->inner && has_drop(s,t->inner,seen)) return true;
+    for (int i=0;i<t->arg_count;i++) if (has_drop(s,t->args[i],seen)) return true;
+    if (t->kind!=TY_NAMED || !t->name) return false;
+    for (int i=0;i<seen->n;i++) if (eq(seen->names[i],t->name)) return false;
+    if (seen->n==(int)(sizeof(seen->names)/sizeof(seen->names[0]))) return false;
+    seen->names[seen->n++]=t->name;
+    NAMED(i,s->types,t->name) {
+        Item *it=struct_at(s,i)?s->all_structs[i]:enum_at(s,i); if (!it) continue;
+        if (it->on_drop) return true;
+        for (int j=0;j<it->field_count;j++) if (has_drop(s,it->fields[j].type,seen)) return true;
+        for (int j=0;j<it->variant_count;j++) {
+            EnumVariant *v=&it->variants[j];
+            for (int k=0;k<v->tuple_count;k++) if (has_drop(s,v->tuple_types[k],seen)) return true;
+            for (int k=0;k<v->struct_field_count;k++) if (has_drop(s,v->struct_fields[k].type,seen)) return true;
+        }
+    }
+    return false;
+}
 /* Whether the end of a value of this type may look at what its references refer to: a `drop` of the program does, and so does that of a
  * guard. One of the library otherwise only ends what is in it. */
 static bool end_looks(const SemaProgram *s,TypeExpr *t,Seen *seen) {
@@ -822,6 +843,7 @@ static int take(Lower *l,int x,Expr *e,Taker to) {
     bool once=linear(l->s,t);
     /* A name for a `&mut T` seen through a `&` is a `&T` here, and `*` of it is still that `&mut`. */
     if (seen>=0 && l->f->locals[seen].lent && is_ref(l,seen) && !l->f->locals[x].is_copy) held_fast(l->late,e,true);
+    if (one<=0 && to==TO_A_NAME && e->kind==EXPR_FIELD) { Seen seen_={.n=0}; if (way_out(l,e,&root)==PART_OF && root>=0 && !is_ref(l,root) && has_drop(l->s,t,&seen_)) one=1; }
     if (!one || never(l,x)) return x;
     Way way=way_out(l,e,&root);
     if (way==WHOLE && root>=0) {
@@ -3364,6 +3386,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         }
         if (in->op==MIR_NOP && eq(in->str_val,"take")) {
             int one=y>=0?sole(bc->l->s,full_type(bc->l,y)):0;
+            Seen seen={.n=0}; if (one<=0 && y>=0 && in->int_val==PART_OF && has_drop(bc->l->s,full_type(bc->l,y),&seen)) one=1;
             if (one<0) one=gives_away(bc,p[y].loans)?-1:0;  /* the type is not known, but what it holds is */
             if (one && in->int_val==HELD_FAST) { if (y>=0 && linear(bc->l->s,full_type(bc->l,y))) kept_linear(bc->l->late,in->expr_ref); else held_fast(bc->l->late,in->expr_ref,one>0); }
             else if (one && x>=0) { p[x].out|=in->int_val==WHOLE?1:out_bit(part); on(bc->held,x); }

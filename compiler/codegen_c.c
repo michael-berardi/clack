@@ -1271,9 +1271,17 @@ static bool still_after(CG *g,Expr *e,int i) {
     while (++i<e->arg_count) if (!still(g,e->args[i])) return false;
     return true;
 }
+static bool in_a_box(CG *g,Expr *e);
+/* The type of a value that is there once and goes into something whose type is not written, `vec![w.e]` or `(w.e, 2)`. */
+static Text once_there(CG *g,Expr *e) {
+    const TypeExpr *t=e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX)?e->known:NULL; while (t && t->kind==TY_INFER) t=t->inner;
+    Text is=t && t->kind!=TY_REF && t->kind!=TY_DYN?type(g,(TypeExpr *)t):NULL;
+    return known(is) && *is!='&' && one_only(g,is)?is:NULL;
+}
 /* A part of a vector, array or tuple whose type is not written: a reference stays one. Taking what it refers to would leave
  * the program changing a copy. Only a string behind a `&` is held as a string, which `join` and the like expect. */
 static Value plain_part(CG *g,Expr *e,Text t) {  /* a value the library gives goes in as the plain one, as into a field or by `push` */
+    if (!known(t)) { Text is=once_there(g,e); if (is) t=is; }
     Value x=argument(g,e,t); to_keep(g,x,e);
     if (!x.given || known(t)) return x;
     x=unwrapped(g,x,e,false);
@@ -2170,8 +2178,9 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
         Text t=param_type(g,&fn->params[0],owner);
         bool was=g->written; g->written=fn->gives_own;  /* `it.next()` gives what `it` refers to, and nothing of `it` */
         Value x=adapt(g,recv,t,e->lhs?e->lhs:e->callee); g->written=was;
+        bool one=!x.movable && known(t) && *t!='&' && one_only(g,x.type); if (one && (in_reach(x) || in_a_box(g,e->lhs?e->lhs:e->callee))) x.boxed=x.movable=true;  /* `w.e.run()` takes the e of w, as `run(w.e)` does; what is not in reach is refused in transfer() */
         if (x.movable && !starts(x.code,"cl_t") && !still_after(g,e,-1)) { Value v=tmp(g,x.type,x.code); zero(g,x); x=v; }
-        values[0]=x.movable || (still_after(g,e,-1) && (*t=='&' || only_reads(g,fn,0)) && !(may_change && *t!='&'))?x:copy(g,x);
+        values[0]=x.movable || one || (still_after(g,e,-1) && (*t=='&' || only_reads(g,fn,0)) && !(may_change && *t!='&'))?x:copy(g,x);
     }
     for (int i=0;i<e->arg_count;i++) {
         Text t=i+skip<fn->param_count?param_type(g,&fn->params[i+skip],owner):NULL;
@@ -4728,7 +4737,7 @@ static Value loop_of(CG *g,Expr *e) {
                 else if (!own && !v.fixed && managed(g,v.type)) {  /* gone through where it is, if nothing in the loop changes it; the borrow checker sees to that, too */
                     Value r=root?lookup(g->vars,last(path(g,root))):val(NULL,NULL);
                     Watch w={root?last(path(g,root)):NULL,r.type && *r.type=='&',true};
-                    in_place=v.seen || (r.code && !changes(g,over,&w,false));
+                    in_place=v.seen || (r.code && !changes(g,over,&w,false)) || one_only(g,v.type);  /* `for k in cell.borrow().iter()`: a copy of an Rc or the like would be another one */
                     if (in_place) { unsigned char seen=v.seen; v=val(v.type,fmt(g,"(*%s)",local_at(g,v))); v.seen=seen; }
                     else v=copy(g,v);
                 }
