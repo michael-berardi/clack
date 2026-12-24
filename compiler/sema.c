@@ -27,6 +27,7 @@ typedef struct Binding {
     bool mut;
     bool shared;  /* part of what a shared reference refers to */
     bool refers;  /* a name a pattern or a loop gives through a `&`: a `&` in Rust */
+    bool lent_mut;  /* the same through a `&mut` */
     Stmt *open;   /* the `let` that made it from a bare number, such as `let mut i = 0;` */
     Expr *closure; /* it holds this one, and every call of it is written out */
     int chain;    /* it holds what an iterator chain gave; 2: what is still to come, the next one last */
@@ -47,7 +48,7 @@ typedef struct {
     Item *fn;
     Binding *env;
     int contract; /* 1: precondition, 2: postcondition */
-    int current,depth,unsafe_depth; struct Looping *loop; bool through_ref;
+    int current,depth,unsafe_depth; struct Looping *loop; bool through_ref,through_mut;
     bool too_deep,again;  /* again: the type of an open number was found out, so this function is checked once more */
     unsigned *effects;
     Call *calls;
@@ -745,8 +746,8 @@ static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
     if (!p || !enter(s,p->span)) return;
     if (matching) constant_pattern(s,p);
     bool lent=t && !strncmp(t,"&mut ",5) && !shared_way(t);  /* seen through a `&mut`, each part is one as well */
-    bool before=s->through_ref;
-    if (t && *t=='&' && strncmp(t,"&mut ",5)) s->through_ref=true;
+    bool before=s->through_ref,mut_before=s->through_mut;
+    if (t && *t=='&') { if (strncmp(t,"&mut ",5)) s->through_ref=true; else s->through_mut=true; }
     if (p->kind==PAT_OR) for (int i=0;i<p->sub_count;i++) pattern(s,p->subpats[i],t,matching,mut);
     else if (p->kind==PAT_REF) pattern(s,p->subpats[0],deref(t),matching,mut);
     else if (p->kind==PAT_REST) error(s,"CL3003",p->span,"`..` cannot stand here",NULL);
@@ -803,7 +804,7 @@ static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
                     p->span,"matched_value","rename the binding, then compare it to the constant in a guard");
             }
             if (!v) bind(s,p->name,t,p->span,mut||p->is_mut);
-            if (!v && s->env && eq(s->env->name,p->name)) s->env->refers=s->through_ref;
+            if (!v && s->env && eq(s->env->name,p->name)) { s->env->refers=s->through_ref; s->env->lent_mut=s->through_mut; }
         }
         Item *st=p->kind==PAT_STRUCT?FIND(struct,eq(variant(p),"Self") && s->self?s->self:variant(p)):NULL;
         for (int i=0;i<p->sub_count;i++) {
@@ -817,7 +818,7 @@ static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
             pattern(s,p->subpats[i],sub,matching,mut);
         }
     }
-    s->through_ref=before;
+    s->through_ref=before; s->through_mut=mut_before;
     s->depth--;
 }
 /* ---- exhaustiveness ----
@@ -1761,7 +1762,7 @@ static bool never_mut(Sema *s,Expr *e) {
     Expr *root=e; while (root && (root->kind==EXPR_FIELD || root->kind==EXPR_INDEX)) root=root->lhs?root->lhs:root->callee;
     if (!root || (root->kind!=EXPR_IDENT && root->kind!=EXPR_PATH) || root->path_len>1 || root->names_item) return false;
     const char *n=ename(root); if (!n || strchr(n,'\'') || strchr(n,'%')) return false;
-    for (Binding *b=s->env;b;b=b->next) if (eq(b->name,n)) return !writable(s,e);
+    for (Binding *b=s->env;b;b=b->next) if (eq(b->name,n)) return !b->lent_mut && !(b->type && (!strncmp(b->type,"&mut ",5) || strchr(b->type,'_'))) && !writable(s,e);  /* the borrow checker knows more types */
     return false;
 }
 /* The other arms of such a match share what the closure gives; only what is put around that is new. */

@@ -558,6 +558,15 @@ static void changes(Lower *l,Expr *place,bool followed) {
     if (on==REACH_SHARED) refuse(l,place,true);
     else if (on==REACH_UNKNOWN) refuse(l,place,false);
 }
+static int place_root(Lower *,Expr *,bool *);
+static int behind_field(Lower *,Expr *);
+/* `&mut v` of a variable, or a part of one, that was not made with `mut`. What the compiler writes itself has names of its own. */
+static void never_mut(Lower *l,Expr *place) {
+    bool through; int root=place_root(l,place,&through); if (root<0 || through || l->f->ast_item->generic_count || l->d->error_count) return;
+    MirLocal *v=&l->f->locals[root]; TypeExpr *t=full_type(l,root);
+    if (v->is_mut || v->window || v->view || v->lent || v->pointer || v->keeps || is_ref(l,root) || !t || t->kind==TY_REF || t->kind==TY_INFER || strpbrk(v->name,"'%") || strstr(v->name,"__") || behind_field(l,place)>0) return;
+    diag_add(l->d,DIAG_ERROR,"CL3008",place->span,"`&mut` of what is not `mut`","Use let mut or a mutable reference.");
+}
 /* An option, a result or a tuple of what is copied is copied itself. */
 static bool is_copied(Lower *l,int id) {
     MirLocal *v=&l->f->locals[id];
@@ -621,11 +630,11 @@ static char *place_said(Lower *,Expr *);
 static int lower_any(Lower *,Expr *);
 static char *numbered(Lower *,int);
 static bool library_method(Lower *,Expr *,const char *);
-static int place_root(Lower *,Expr *,bool *);
+
 static char *first_field(Expr *);
 static char *field_path(Lower *,Expr *);
 static TypeExpr *place_type(Lower *,Expr *);
-static int behind_field(Lower *,Expr *);
+
 /* A name for a part of what a `&` refers to. A `&mut` in there only reads now, and nothing with one inside can be changed or given away. */
 static void seen_through(Lower *l,int id,TypeExpr *part,Expr *over) {
     MirLocal *v=&l->f->locals[id]; Seen seen={.n=0,.mut=true};
@@ -2184,7 +2193,7 @@ static int lower_any(Lower *l,Expr *e) {
             if (l->here) finish_here(l,out,e); else finish(l,out,e);
             l->b=ok;
         }
-        if (e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref) changes(l,operand(e),false);
+        if (e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref) { changes(l,operand(e),false); never_mut(l,operand(e)); }
         MirOp op=e->op==TOK_AMP?(e->is_mut_ref?MIR_BORROW_MUT:MIR_BORROW_SHARED):MIR_UNOP;
         TypeExpr *of=full_type(l,x),*result=NULL;
         if (op!=MIR_UNOP) { result=new_type(l,TY_REF,NULL,or_unsaid(l,of)); result->is_mut=e->is_mut_ref; }

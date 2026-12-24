@@ -2276,7 +2276,11 @@ static T *level(G *g, Expr **at, T **of, int n, T *all) {
         T *t = resolve(of[i]);
         if (!at[i] || ends(at[i]) || !t || t->kind != TY_REF) continue;
         T *in = plain(t); Expr **e = &at[i];
-        if (!lent_number(t)) { if (!text(in)) error(g, at[i]->span, "CL3003", fmt(g, "type mismatch: expected %s, found %s", shown(g, plain_), shown(g, t)), NULL); continue; }
+        if (!lent_number(t)) { if (!text(in)) { error(g, at[i]->span, "CL3003", fmt(g, "type mismatch: expected %s, found %s", shown(g, plain_), shown(g, t)), NULL); continue; }
+            while ((*e)->kind == EXPR_BLOCK && (*e)->tail_expr) { (*e)->known = plain_; e = &(*e)->tail_expr; }
+            if ((*e)->kind == EXPR_STR || value_branches(*e)) continue;
+            Expr *own = moved(g, *e); own->known = t; **e = *method_expr(g, own, "to_string", NULL, own->span); (*e)->known = plain_; continue;  /* a text of its own, next to another */
+        }
         while ((*e)->kind == EXPR_BLOCK && (*e)->tail_expr) { (*e)->known = in; e = &(*e)->tail_expr; }
         for (T *r = t; r->kind == TY_REF; r = resolve(r->inner)) { Expr *of_ = moved(g, *e); of_->known = r; **e = *unary(g, TOK_STAR, false, of_); (*e)->known = r->inner; }
     }
