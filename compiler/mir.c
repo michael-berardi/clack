@@ -3149,7 +3149,7 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
         bool keyed=library && given[i].receiver && (eq(call->str_val,"insert") || eq(call->str_val,"set"));
         for (int j=0;j<count;j++) if (given[j].loans) {
             if (j==i && (library || is_plain_ref(bc->l,given[i].place,param))) continue;  /* one reference: there is no other part */
-            if (j==i && (entry || entered) && !given[i].index) continue;
+            if (j==i && (entry || entered || placed) && !given[i].index) continue;
             if (placed && given[j].index==1) continue;  /* the key of an entry */
             if (keyed && given[j].index==1) continue;  /* an index, or a key, of which a Map and a Json keep their own copy */
             if (cell && library && !known && !given[i].receiver) continue;  /* a method of the library only looks at its arguments */

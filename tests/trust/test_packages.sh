@@ -411,7 +411,9 @@ fn main() { println!("{} {} {} {} {} {} {} {} {}", inside::M::SEVEN.own(), insid
         write(kept, {'notes/mine.txt': 'x', 'packages/mine.txt': 'x'})
         run('cache', 'gc', CLACK_CACHE_DIR=str(kept))
         left = sorted(str(p.relative_to(kept)) for p in kept.rglob('*') if p.is_file())
-        assert left == ['.clack.lock', '.clack.use', 'notes/mine.txt', 'packages/mine.txt'], left  # the two are locks
+        # The two locks stay: another build may have them open, and one made anew would not be the same lock.
+        assert left == ['.clack.lock', '.clack.use', 'notes/mine.txt', 'packages/mine.txt'], left
+        assert not (kept / '.clack.use').read_bytes()
         # A copy in the project needs neither the store nor a network.
         run('vendor', cwd=net, **web)
     finally:
