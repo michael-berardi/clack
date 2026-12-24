@@ -3473,6 +3473,9 @@ impl Borrow<str> for String { fn borrow(&self) -> &str { self } }
 pub struct Cow<T> { of: T }
 pub fn borrow__cow_borrowed<T: Clone>(x: &T) -> T { x.clone() }
 pub fn borrow__cow_owned<T>(x: T) -> T { x }
+// A `Cow` is what it would own, so that is what is changed, too.
+pub trait InCow__ { fn to_mut(&mut self) -> &mut Self; }
+impl<T> InCow__ for T { fn to_mut(&mut self) -> &mut T { self } }
 pub trait IntoCow__ { type Out; fn cow__(self) -> Self::Out; }
 impl IntoCow__ for String { type Out = String; fn cow__(self) -> String { self } }
 impl IntoCow__ for &String { type Out = String; fn cow__(self) -> String { self.to_string() } }
