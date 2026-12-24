@@ -2040,6 +2040,8 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         if (map) t->args[0]=new_type(l,TY_NAMED,"String",NULL);
         typed(l,dst,t);
     }
+    else if (!method && !known && count==1 && eq(n,"from") && target && target->path_len==2 && eq(target->path_segs[0],"Vec") && element_type(l,full_type(l,args[0])))
+        typed(l,dst,container_of(l,"Vec",element_type(l,full_type(l,args[0])),NULL));  /* `Vec::from([a, b])` */
     else if (!method && !known && !ffi && !constructor(l,e,n)) {
         const char *path=target?target->str_val:NULL;
         if (target && target->path_len>1) {
@@ -2372,7 +2374,8 @@ static int lower_any(Lower *l,Expr *e) {
             Expr *place=cut?cut:operand(e);
             bool through;
             int root=place_root(l,place,&through);
-            if (cut && root<0 && (l->f->ast_item->for_static || clack_lasts(l->s,cut->lhs,names_local,l))) x=-1;  /* a part of a constant */
+            if (place && place->kind==EXPR_CALL && eq(call_name(place),"raw_list__")) x=-1;  /* what a raw pointer points to is nobody's here */
+            else if (cut && root<0 && (l->f->ast_item->for_static || clack_lasts(l->s,cut->lhs,names_local,l))) x=-1;  /* a part of a constant */
             else if (root>=0) {
                 x=root; part=field_path(l,place);
                 bool projected=place->kind!=EXPR_IDENT && place->kind!=EXPR_PATH;

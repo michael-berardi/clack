@@ -331,6 +331,7 @@ static T *inst(G *g, T *t, const Sub *s) {
     if (eq(t->name, "serde_json::Map")) t->name = "Map";  /* its other name */
     Item *it = type_item(g, t);
     int want = it && !it->check_only ? it->generic_count : 0;
+    if (t->raw && t->points) { T *r = NEW(T); *r = *t; r->points = inst(g, t->points, s); return r; }
     if (!t->inner && !t->arg_count && !want) return t;
     T *r = NEW(T); *r = *t; r->inner = t->inner ? inst(g, t->inner, s) : NULL;
     if (t->arg_count > want && it) { error(g, t->span, "CL3003", "this type has fewer parameters than are given", it->source_name); r->arg_count = t->arg_count = want; }
@@ -902,6 +903,12 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
         if (e->kind == EXPR_UNARY && e->op == TOK_AMP && !e->is_mut_ref) { Expr *of = operand(e); of->known = in; *e = *of; continue; }  /* `&v` of a `v` that is a `&T` */
         Expr *of = moved(g, e); of->known = got; *e = *unary(g, TOK_STAR, false, of); e->known = in;  /* a `&&T` where a `&T` is wanted */
     }
+    for (T *in; want->kind == TY_REF && want->is_mut && got->kind == TY_REF && got->is_mut && (in = resolve(got->inner)) && in->kind == TY_REF && in->is_mut && resolve(want->inner) && !is_open(resolve(want->inner)) && resolve(want->inner)->kind != TY_REF; got = in) {
+        bool lent = e->kind == EXPR_UNARY && e->op == TOK_AMP && e->is_mut_ref; Expr *of = lent ? operand(e) : unary(g, TOK_STAR, false, moved(g, e));  /* `&mut v` of a `v` that is a `&mut T`: `&mut *v` */
+        if (!lent) operand(of)->known = got;
+        of->known = in; Expr *star = unary(g, TOK_STAR, false, of); star->known = in->inner;
+        struct Site *s = e->site; *e = *unary(g, TOK_AMP, true, star); e->site = s; e->known = in;
+    }
     if (want->kind == TY_REF && got->kind == TY_REF && type_item(g, resolve(got->inner)) && !pointer_to(g, got->inner) && !is_open(resolve(want->inner)) && !try_unify(g, got->inner, want->inner)) {
         T *x = resolve(want->inner); Found f;
         if (x->kind != TY_DYN && find_method(g, resolve(got->inner), "deref", named(g, "Deref", 0, NULL, NULL), &f)) {  /* `&x` where a `&Target` is wanted */
@@ -1051,15 +1058,20 @@ static void as_closure(G *g, Expr *e, T *want) {
     e->rhs = body;
 }
 /* `.map(f)` of an f that is a value: `.map(|a| f(a))`. */
+static Stmt *let_stmt(G *g, const char *n, bool mut, Expr *init);
 static void as_called(G *g, Expr *e) {
     Expr *of = e; while (of->kind == EXPR_UNARY && of->op == TOK_AMP && operand(of)) of = operand(of);
-    if (of->kind != EXPR_IDENT && of->kind != EXPR_FIELD) return;
+    bool made = of->kind == EXPR_CALL || of->kind == EXPR_METHOD_CALL;  /* `.map_err(failed("copy"))`: worked out once, before anything is given to it */
+    if (of->kind != EXPR_IDENT && of->kind != EXPR_FIELD && !made) return;
     if (of->kind == EXPR_IDENT && (of->path_len > 1 || of->names_item || !local(g, name_of(of)))) return;
     T *t = plain(of->kind == EXPR_IDENT ? local(g, name_of(of)) : infer(g, of, NULL)), *args, *ret;
     if (box_of(t)) t = plain(box_of(t));
     Kept *k = kept_of(g, t);
     if (!t || (k && !k->value && of->kind == EXPR_IDENT) || t->kind == TY_FN || !signature(g, t, &args, &ret)) return;
-    Expr *body = call_expr(g, moved(g, of), NULL, of->span); memset(e, 0, sizeof(*e)); e->kind = EXPR_CLOSURE; e->span = body->span;
+    Expr *body = moved(g, of); const char *name = made ? fmt(g, "called%d__", ++g->serial) : NULL; Stmt *first = made ? let_stmt(g, name, false, body) : NULL;
+    body = call_expr(g, made ? name_expr(g, name, of->span) : body, NULL, of->span); memset(e, 0, sizeof(*e)); e->span = body->span;
+    if (made) { e->kind = EXPR_BLOCK; ADD(e->stmts, e->stmt_count, first); e = e->tail_expr = node(g, EXPR_CLOSURE, body->span); }
+    e->kind = EXPR_CLOSURE;
     for (int i = 0; i < args->arg_count; ++i) {
         Param p = {.name = fmt(g, "given%d__", ++g->serial), .span = e->span}; Pattern *is = NEW(Pattern);
         *is = (Pattern){.kind = PAT_IDENT, .name = p.name, .span = e->span}; p.pat = is;
@@ -3953,6 +3965,7 @@ static void finish_pattern(G *g, Pattern *p) {
     finish(g, p->value); finish(g, p->value_end);
     for (int i = 0; i < p->sub_count; ++i) finish_pattern(g, p->subpats[i]);
 }
+static T *parted_type(G *g, Expr *e) { T *t = e ? settled(g, e->known) : NULL; return t && !open_part(t) ? conc(g, t) : NULL; }
 static void finish(G *g, Expr *e) {
     if (!e) return;
     struct Site *s = e->site;
@@ -3962,7 +3975,11 @@ static void finish(G *g, Expr *e) {
     for (int i = 0; i < 9; ++i) { bool seen = false; for (int k = 0; k < i; ++k) seen |= parts[k] == parts[i]; if (!seen) finish(g, parts[i]); }
     for (int i = 0; i < e->arg_count; ++i) finish(g, e->args[i]);
     for (int i = 0; i < e->field_count; ++i) finish(g, e->fields[i].value);
-    for (int i = 0; i < e->stmt_count; ++i) { finish_pattern(g, e->stmts[i]->let_pat); finish(g, e->stmts[i]->let_init); finish(g, e->stmts[i]->expr); }
+    for (int i = 0; i < e->stmt_count; ++i) {
+        Stmt *st = e->stmts[i]; finish_pattern(g, st->let_pat); finish(g, st->let_init); finish(g, st->expr);
+        if (st->let_pat && st->let_pat->kind != PAT_IDENT && st->let_init) st->parted = parted_type(g, st->let_init);
+    }
+    if (e->kind == EXPR_MATCH) e->parted = parted_type(g, e->cond ? e->cond : e->lhs);
     for (int i = 0; i < e->arm_count; ++i) { finish_pattern(g, e->arms[i].pat); finish(g, e->arms[i].guard); finish(g, e->arms[i].body); }
     if (e->apart && e->awaited && !e->stop_scope && is(plain(e->tail_expr->known), "JoinHandle") && !(e->tail_expr->kind == EXPR_CALL && callee(e->tail_expr)->str_val && strstr(callee(e->tail_expr)->str_val, "task::__"))) {
         /* `work().await` where work() gives a task: waited for by name, so that every later stage sees what it gives */

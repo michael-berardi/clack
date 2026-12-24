@@ -516,6 +516,7 @@ struct Expr {
     TypeExpr **targs;      /* `f::<A, B>` */
     int targ_count;
     TypeExpr *known;       /* what generic.c found it to be */
+    TypeExpr *parted;      /* of a match: the whole type of what it looks at, as later stages have it */
     bool as_plain;         /* a number that is matched behind a `&`: `known` is the reference, and later stages have the number */
     struct Site *site;     /* and what it stands for */
     struct Item *means;    /* the method that is called, where generic.c knows it */
@@ -554,6 +555,7 @@ struct Stmt {
     Expr *expr;
     bool has_semi;
     Item *item;
+    TypeExpr *parted;      /* the whole type of what `let_pat` takes apart, as later stages have it */
 };
 
 typedef enum ItemKind {
