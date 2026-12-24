@@ -652,6 +652,7 @@ static T *bound_says(G *g, T *on, const char *trait) {
     }
     return NULL;
 }
+static T *pointer_to(G *g, T *t);
 static bool find_method(G *g, T *on, const char *name, T *trait, Found *f) {
     on = resolve(on);
     if (is_open(on) && !on->name) return false;
@@ -682,6 +683,7 @@ static bool find_method(G *g, T *on, const char *name, T *trait, Found *f) {
         g->trailing = was; if (!was) g->trail_count = 0;
         if (!s) continue;
         if (on->kind == TY_INFER && !k && !im->library) unify(g, on, of);
+        if (!trait && im->trait && eq(im->trait->name, "Borrow__std") && !im->assumed && pointer_to(g, on) && !bound_says(g, of, "Borrow__std")) continue;  /* `cell.borrow()` of an `Rc<RefCell<T>>` */
         s->self = on;
         *f = (Found){own ? own : member(im->trait, name, ITEM_FN), im, im->trait, own ? s : trait_sub(g, im->trait, on, im->assumed ? im->ref : inst(g, im->ref, s)), on};
         if (!own && !im->assumed) f->im = im;
@@ -1280,6 +1282,7 @@ static bool compound(T *t) { return t && (t->kind == TY_TUPLE || element(t) || i
 static T *vec(G *g, T *of) { return named(g, "Vec", 1, of, NULL); }
 static T *maybe(G *g, T *of) { return named(g, "Option", 1, of, NULL); }
 static T *pair(G *g, T *a, T *b) { T *t = type(g, TY_TUPLE, NULL, NULL); ADD(t->args, t->arg_count, a); ADD(t->args, t->arg_count, b); return t; }
+static bool lent_twice(G *g, Expr *e);
 static T *lent(G *g, T *t) { T *r = resolve(t); return r && r->kind == TY_REF ? t : ref(g, t, false); }
 static T *simple(G *g, const char *n) { return named(g, n, 0, NULL, NULL); }
 /* What going through a value gives, one after the other; NULL for what nothing is known of. */
@@ -1431,7 +1434,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if (IS("rev") || IS("peekable") || IS("fuse") || IS("into_iter") || IS("iter") || IS("by_ref")) return is(base, "Range") ? (IS("rev") ? on : NULL) : IS("rev") || IS("peekable") || IS("fuse") ? on : NULL;
         if (IS("as_str") && is(resolve(item), "char")) return simple(g, "String");  /* what is left of `s.chars()` */
         if (IS("enumerate")) return vec(g, pair(g, size, item));
-        if (IS("cloned") || IS("copied")) return vec(g, resolve(item)->kind == TY_REF ? resolve(item)->inner : item);
+        if (IS("cloned") || IS("copied")) return vec(g, resolve(item)->kind == TY_REF && !lent_twice(g, callee(e)) ? resolve(item)->inner : item);
         if (IS("or_default") && is(base, "Entry__")) return ref(g, base->args[0], true);
         if (IS("values") && is(base, "Map")) return vec(g, ref(g, base->args[1], false));
         if (IS("values_mut") && is(base, "Map")) return vec(g, ref(g, base->args[1], true));
@@ -1502,6 +1505,33 @@ static bool cased(G *g, Expr *e) {
 }
 static bool twice(T *t) { t = resolve(t); T *in = t && t->kind == TY_REF ? resolve(t->inner) : NULL; return in && in->kind == TY_REF && !in->is_mut; }
 static T *waited(G *g, T *t);
+/* A `T` of the function at hand that is a `&U` in this copy of it: `(*x).clone()` is one of the `T`. */
+static bool stands_for_ref(G *g, T *t) {
+    for (const Sub *s = g->like ? g->by : NULL; s; s = s->up) for (int i = 0; i < s->count; ++i) if (resolve(s->types[i])->kind == TY_REF && same(g, s->types[i], t)) return true;
+    return false;
+}
+/* What is gone through is a list of `&T`, seen through a `&`: one of them is a `&&T`, which is written `&T` here. */
+static bool lent_twice(G *g, Expr *e) {
+    static const char *const same_ones[] = {"filter","rev","skip","take","skip_while","take_while","step_by","inspect","peekable","fuse","by_ref","chain","into_iter","iter",NULL};
+    for (; e && e->kind == EXPR_METHOD_CALL && callee(e); e = callee(e)) {
+        bool on = false; for (int i = 0; same_ones[i]; ++i) on |= eq(name_of(e), same_ones[i]);
+        if (!on) return false;
+        T *whole = resolve(infer(g, callee(e), NULL)), *el = element(plain(whole)); el = el ? resolve(el) : NULL;
+        if (el && el->kind == TY_REF && (whole->kind == TY_REF || (eq(name_of(e), "iter") && callee(e)->kind != EXPR_METHOD_CALL))) return true;
+    }
+    return false;
+}
+/* `set.extend(&list)`, as `Extend<&T>` has it: of what is lent there, copies go in. */
+static void copied_into(G *g, Expr *e, T *into) {
+    T *t = one_by_one(g, e->args[0], infer(g, e->args[0], NULL)), *it = plain(t); Sub *s; Impl *im;
+    if (is_open(it) || implements(g, it, named(g, "Iterator", 0, NULL, NULL), &s, &im) != YES) return;
+    T *item = resolve(project(g, it, "Item", named(g, "Iterator", 0, NULL, NULL), e->span)), *to = resolve(into->args[0]);
+    const char *how = NULL;
+    if (into->arg_count == 1 && item && item->kind == TY_REF && !is_open(to) && (to->kind != TY_REF ? !(text(to) && is(resolve(item->inner), "str")) : resolve(item->inner)->kind == TY_REF && resolve(to->inner)->kind != TY_REF)) how = "copied";
+    if (into->arg_count == 2 && item && item->kind == TY_TUPLE && item->arg_count == 2 && resolve(item->args[0])->kind == TY_REF && resolve(item->args[1])->kind == TY_REF && !is_open(to) && to->kind != TY_REF) how = "pairs_copied__";
+    if (!how) return;
+    Expr *of = e->args[0]; e->args[0] = into->arg_count == 1 ? method_expr(g, of, how, NULL, of->span) : call_expr(g, name_expr(g, how, of->span), of, of->span);
+}
 static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     const char *n = name_of(e); Found f;
     T *base = plain(on);
@@ -1514,9 +1544,10 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
             return method_on(g, e, infer(g, now, NULL), want, done);
         }
     }
+    if (eq(n, "extend") && e->arg_count == 1 && type_item(g, base) && in_library(g, type_item(g, base)) && base->arg_count && !(g->fn && in_library(g, g->fn))) copied_into(g, e, base);
     if (eq(n, "extend") && e->arg_count == 1 && cased(g, e->args[0])) { Expr *of = e->args[0]; e->args[0] = method_expr(g, of, "chars", NULL, of->span); }
     if (eq(n, "clone") && !e->arg_count && twice(on)) { struct Site *s = e->site; *e = *unary(g, TOK_STAR, false, moved(g, callee(e))); e->site = s; return infer_any(g, e, want); }  /* of a `&&T`: the `&T` */
-    if (eq(n, "clone") && !e->arg_count && resolve(on)->kind == TY_REF && !resolve(on)->is_mut && callee(e)->kind == EXPR_UNARY && callee(e)->op == TOK_STAR) { struct Site *s = e->site; *e = *callee(e); if (s) e->site = s; return on; }
+    if (eq(n, "clone") && !e->arg_count && resolve(on)->kind == TY_REF && !resolve(on)->is_mut && callee(e)->kind == EXPR_UNARY && callee(e)->op == TOK_STAR && (stands_for_ref(g, on) || implements(g, base, named(g, "Clone", 0, NULL, NULL), NULL, NULL) == NO)) { struct Site *s = e->site; *e = *callee(e); if (s) e->site = s; return on; }
     if (shares(base) && eq(n, "as_ref") && !e->arg_count && base->arg_count) {
         T *in = resolve(base->args[0]); struct Site *s = e->site; Expr *of = unary(g, TOK_STAR, false, callee(e)); if (resolve(on)->kind == TY_REF) of = unary(g, TOK_STAR, false, of);
         if (box_of(in) && box_of(in)->kind == TY_DYN) of = unary(g, TOK_STAR, false, of);

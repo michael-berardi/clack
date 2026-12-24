@@ -1,0 +1,6 @@
+[((A, None, true, 1, "x"), 10), ((B, None, true, 1, "x"), 1)]
+{(A, Some("z"), false, 3, "q"), (B, None, false, 3, "q")}
+true
+true
+(0, "", false, 0, 0.0)
+Greater

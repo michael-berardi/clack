@@ -1804,6 +1804,7 @@ static void library_name(Parser *p, const char *name) {
 static Expr *path_expr(Parser *p, bool allow_struct) {
     Expr *e = node(p, EXPR_IDENT, here(p));
     char *seg;
+    int type_ends = 1;  /* the parts of the path that name the type */
     if (eat(p, TOK_LT)) {  /* `<T as Trait>::f` */
         e->on_type = parse_type(p);
         seg = e->on_type->name ? e->on_type->name : "_";
@@ -1830,9 +1831,10 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
             e->on_type = NEW(p, TypeExpr);
             *e->on_type = (TypeExpr){.kind = TY_NAMED, .name = e->path_len ? join_path(p, e) : seg, .args = args.args, .arg_count = args.arg_count, .span = e->span};
             APPEND(p, p->module->types, p->module->type_count, e->on_type);
+            type_ends = e->path_len ? e->path_len : 1;
             continue;
         }
-        if (e->on_type && e->path_len > 1) {  /* `T::Item::f` */
+        if (e->on_type && e->path_len > type_ends) {  /* `T::Item::f` */
             TypeExpr *t = NEW(p, TypeExpr);
             *t = (TypeExpr){.kind = TY_ASSOC, .inner = e->on_type, .name = seg, .span = e->span};
             e->on_type = t;
@@ -1945,6 +1947,27 @@ static Expr *async_expr(Parser *p, bool allow_struct) {
     return e;
 }
 
+static Expr *copied_place(Parser *p, const Expr *e);
+static bool is_place(const Expr *e);
+/* `match x { Some(ref a) if a == b => .., Some(a) => .. }`: the first arm lends, and the second takes. One `match` for each. */
+static Expr *lent_then_taken(Parser *p, Expr *e) {
+    int lent = 0;
+    while (lent < e->arm_count && e->arms[lent].pat->by_ref && e->arms[lent].guard) ++lent;
+    if (!lent || lent == e->arm_count || e->cond->kind != EXPR_UNARY || e->cond->op != TOK_AMP) return e;
+    bool names = false;
+    for (int i = lent; i < e->arm_count; ++i) { if (e->arms[i].pat->by_ref) return e; names |= gives_names(e->arms[i].pat); }
+    Expr *again = names && is_place(e->cond->rhs) ? copied_place(p, e->cond->rhs) : NULL;
+    if (!again) return e;
+    Expr *rest = node(p, EXPR_MATCH, e->span);
+    rest->cond = again;
+    for (int i = lent; i < e->arm_count; ++i) APPEND(p, rest->arms, rest->arm_count, e->arms[i]);
+    e->arm_count = lent;
+    Pattern *any = NEW(p, Pattern);
+    *any = (Pattern){.kind = PAT_WILDCARD, .span = e->span};
+    MatchArm other = {.pat = any, .body = finish(p, rest), .span = e->span};
+    APPEND(p, e->arms, e->arm_count, other);
+    return e;
+}
 static Expr *match_expr(Parser *p) {
     Expr *e = node(p, EXPR_MATCH, take(p)->span);
     e->cond = expr_bp(p, 0, false);
@@ -1964,7 +1987,7 @@ static Expr *match_expr(Parser *p) {
         if (!eat(p, TOK_COMMA) && !block_like(arm.body)) break;
     }
     expect(p, TOK_RBRACE);
-    return finish(p, e);
+    return finish(p, lent_then_taken(p, e));
 }
 
 /* `for (i, x) in list.enumerate() { .. }` counts in a variable of its own; any other pattern takes apart what the loop gives. */
