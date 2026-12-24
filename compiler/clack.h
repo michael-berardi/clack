@@ -605,7 +605,7 @@ typedef struct StructField {
     char *name;
     TypeExpr *type;
     bool is_pub;
-    bool is_ghost;
+    bool is_ghost, may_end;  /* may_end: what a closure took with it here may be gone before the program ends (mir.c) */
     Expr *ghost_inv;
     Span span;
     Attr *attrs;

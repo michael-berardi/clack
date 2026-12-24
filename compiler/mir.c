@@ -24,7 +24,7 @@ static Item *enum_at(const SemaProgram *s,int i) { return i<s->struct_count?NULL
 typedef struct Scope { int id; struct Scope *prev; } Scope;
 typedef struct Loop { int head,exit; Scope *scope; struct Loop *outer; Expr *of; int dst; TypeExpr *want; bool owes; /* it hands out linear values: it cannot be left early */ } Loop;
 /* The body of a closure that is written out where it is used, or an `async` block: `return` and `?` in it go to its end, with its value. */
-typedef struct Here { int dst,end; Scope *scope; TypeExpr *ret; } Here;
+typedef struct Here { int dst,end; Scope *scope; TypeExpr *ret; int first; } Here;  /* first: the places from there on were made in it */
 typedef struct {
     Arena *a;
     const SemaProgram *s;
@@ -771,13 +771,21 @@ static void finish(Lower *l,int value,Expr *e) {
     cleanup(l,NULL,value,e);
     MirBlock *b=&l->f->blocks[l->b]; b->term=TERM_RETURN; b->ret_local=value;
 }
+typedef struct { Span at[16]; int n; } Lasting;
+static bool unnamed_between(Lower *,int,int,int,const Lasting *,Expr *);
 /* The value of a closure's body, given early. */
-static void finish_here(Lower *l,int value,Expr *e) {
+static void finish_here(Lower *l,int value,Expr *e,bool early) {
     if (!open_block(l)) return;
     for (Loop *in=l->loop;in;in=in->outer) if (in->owes) left_early(l,e);
     Here *h=l->here;
     if (value>=0) transfer(l,h->dst,value,e); else emit(l,MIR_NOP,h->dst,-1,-1,e);
-    cleanup(l,h->scope,-1,e); jump(l,h->end);
+    int end=l->f->local_count;  /* what has a name and what has none, the newest first */
+    for (Scope *sc=l->scope;sc && sc!=h->scope;sc=sc->prev) {
+        if (early && sc->id<end && sc->id>=h->first) { unnamed_between(l,sc->id+1,end,h->dst,NULL,e); end=sc->id; }
+        emit(l,MIR_DROP,-1,sc->id,-1,e)->str_val="scope_end";
+    }
+    if (early) unnamed_between(l,h->first,end,h->dst,NULL,e);
+    jump(l,h->end);
 }
 static const TypeExpr *found_out(const TypeExpr *t);
 static int refs_deep(const TypeExpr *t) { int n=0; for (;t;t=t->inner) if (t->kind==TY_REF) n++; else if (t->kind!=TY_INFER) return n; return -1; }
@@ -1334,7 +1342,6 @@ static void discard(Lower *l,int v,Expr *e) {
 }
 /* Where something without a name comes from that lasts as long as the name of its `let`: `&f()`, also of a part of it, and in a tuple,
  * a struct or a list as it is written, `S { x: &f() }`. */
-typedef struct { Span at[16]; int n; } Lasting;
 static void lasting(Expr *e,Lasting *all) {
     if (!e) return;
     if (e->kind==EXPR_CALL && e->unwritten && e->arg_count) { lasting(e->args[0],all); return; }  /* `&m.lock().unwrap()` where what is in the lock is wanted */
@@ -1359,10 +1366,10 @@ static void lasting(Expr *e,Lasting *all) {
     if (e->kind==EXPR_BLOCK) lasting(e->tail_expr,all);
 }
 /* What has no name and was made since `first` ends here, but for `keep` and what lasts; whether there was a guard or the like among it. */
-static bool unnamed_end(Lower *l,int first,int keep,const Lasting *stay,Expr *at) {
+static bool unnamed_between(Lower *l,int first,int end,int keep,const Lasting *stay,Expr *at) {
     bool any=false,stays=false;
     if (l->f->ast_item->generic_count || !open_block(l)) return false;
-    for (int i=l->f->local_count-1;at && i>=first;i--) if (i!=keep && l->f->locals[i].past) emit(l,MIR_NOP,-1,i,-1,at)->str_val="past";
+    for (int i=end-1;at && i>=first;i--) if (i!=keep && l->f->locals[i].past) emit(l,MIR_NOP,-1,i,-1,at)->str_val="past";
     else if (i!=keep && *l->f->locals[i].name=='%') {  /* the newest first */
         Seen seen={.n=0}; if (!end_looks(l->s,full_type(l,i),&seen)) continue;
         bool lasts=false; Span is=l->f->locals[i].span;
@@ -1371,6 +1378,7 @@ static bool unnamed_end(Lower *l,int first,int keep,const Lasting *stay,Expr *at
     }
     return any && !stays;
 }
+static bool unnamed_end(Lower *l,int first,int keep,const Lasting *stay,Expr *at) { return unnamed_between(l,first,l->f->local_count,keep,stay,at); }
 /* What has no name ends with its statement, a guard of `cell.borrow().len()`; in `let x = &cell.borrow()` it stays as long as x may. */
 static void temps_end(Lower *l,Stmt *st,int first) {
     if (l->f->ast_item->generic_count || !open_block(l) || (st->kind==STMT_LET && st->whole)) return;
@@ -1380,10 +1388,10 @@ static void temps_end(Lower *l,Stmt *st,int first) {
 static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
     if (e->here) {
         Here *up=l->here; Loop *loop=l->loop; if (e->closure_ret) want=e->closure_ret;
-        int dst=temp(l,e); Here h={dst,block(l),l->scope,want}; l->here=&h; l->loop=NULL;
+        int dst=temp(l,e); Here h={dst,block(l),l->scope,want,l->f->local_count}; l->here=&h; l->loop=NULL;
         if (e->closure_ret && complete(e->closure_ret)) typed(l,dst,e->closure_ret);  /* the first `return` in there may be a `?`, which says only half of it */
         e->here=false; int r=lower_block(l,e,want); e->here=true;
-        finish_here(l,r,e); l->here=up; l->loop=loop; l->b=h.end; return dst;
+        finish_here(l,r,e,false); l->here=up; l->loop=loop; l->b=h.end; return dst;
     }
     Scope *outer=l->scope; int begin=l->f->local_count;
     for (int i=0;i<e->stmt_count && open_block(l);i++) {
@@ -2529,7 +2537,7 @@ static int lower_any(Lower *l,Expr *e) {
     case EXPR_MATCH: return lower_match(l,e,want);
     case EXPR_WHILE: case EXPR_LOOP: case EXPR_FOR: return lower_loop(l,e,want);
     case EXPR_RETURN:
-        if (l->here) { x=lower_value(l,operand(e),l->here->ret); finish_here(l,x,e); return -1; }
+        if (l->here) { x=lower_value(l,operand(e),l->here->ret); finish_here(l,x,e,true); return -1; }
         x=lower_value(l,operand(e),l->f->ast_item->ret_type); finish(l,x,e); return -1;
     case EXPR_CONTINUE: case EXPR_BREAK:
         {
@@ -2638,7 +2646,7 @@ static int lower_any(Lower *l,Expr *e) {
             if (x>=0 && all && all->kind==TY_NAMED && (eq(all->name,"Option") || (eq(all->name,"Result") && all->arg_count>1 && complete(all->args[1]) && !type_refs(l->s,all->args[1],&seen)))) emit(l,MIR_NOP,-1,x,-1,e)->str_val="failed";
             if (!bare && x>=0 && all && all->kind==TY_NAMED && eq(all->name,"Result")) { MirInst *failed=emit(l,MIR_NOP,-1,x,-1,e); failed->str_val="failed"; failed->variant="Err"; }
             if (bare) { out=local(l,NULL,"_",e->span,false,false); emit(l,MIR_NOP,out,-1,-1,e); }
-            if (l->here) finish_here(l,out,e); else finish(l,out,e);
+            if (l->here) finish_here(l,out,e,true); else finish(l,out,e);
             l->b=ok;
         }
         if (e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref) { Expr *of=cut?cut:operand(e); changes(l,of,false); never_mut(l,e,of); }
@@ -3354,9 +3362,12 @@ static bool may_end(Borrow *bc,int loans) {
 static const Expr *argument_of(const MirInst *call,int index) { const Expr *e=call->expr_ref; int i=index-(e && e->kind==EXPR_METHOD_CALL); return e && i>=0 && i<e->arg_count?e->args[i]:NULL; }
 static const Expr *field_value(const Expr *e,const char *n) { for (int i=0;i<e->field_count;i++) if (eq(e->fields[i].name,n)) return e->fields[i].value; return NULL; }
 /* A closure is made with this in it, which may be gone before the program ends. */
-static void captured(Borrow *bc,const Expr *e) {
+static void captured(Borrow *bc,const Expr *e,const char *part) {
     const char *n=e->str_val; if (!n) return;
-    NAMED(i,bc->l->s->types,n) { Item *it=struct_at(bc->l->s,i); if (it && it->captures && !it->lends) { it->lends=true; bc->all->again|=it->trusted; } }
+    NAMED(i,bc->l->s->types,n) { Item *it=struct_at(bc->l->s,i); if (!it || !it->captures) continue;
+        bool news=!it->lends; it->lends=true;
+        for (int j=0;j<it->field_count;j++) if ((!part || eq(it->fields[j].name,part)) && !it->fields[j].may_end) news=it->fields[j].may_end=true;
+        bc->all->again|=news && it->trusted; }
 }
 /* The loans of what gets there where `want` is asked for: a `&&T` that is given for a `&T` is read. */
 static int as_asked(Borrow *bc,int place,int loans,const TypeExpr *want,const Expr *given) {
@@ -3382,6 +3393,13 @@ static TypeExpr *field_static(Borrow *bc,TypeExpr *of,const char *part) {
         of=field_type(bc->l,of,one);
     }
     return of && type_static(bc->l->s,of,true)?of:NULL;
+}
+/* The same for what a closure took with it, as `r` in `move || f(r)`: as long as no such closure was given anything there that may end. */
+static bool taken_static(Borrow *bc,int from,const char *part) {
+    TypeExpr *of=behind_refs(full_type(bc->l,from)); if (!part || strchr(part,'.') || !of || of->kind!=TY_NAMED || !of->name) return false;
+    NAMED(i,bc->l->s->types,of->name) { Item *it=struct_at(bc->l->s,i); if (!it || !it->captures) continue;
+        for (int j=0;j<it->field_count;j++) if (eq(it->fields[j].name,part) && !it->fields[j].may_end && type_static(bc->l->s,it->fields[j].type,true)) { it->trusted=true; return true; } }
+    return false;
 }
 static bool holds_refs(Borrow *bc,TypeExpr *t) { Seen seen={.n=0}; t=behind_refs(t); return !t || !complete(t) || type_refs(bc->l->s,t,&seen); }
 /* The entry of a map has the key, whose type is that of the keys in the map: `map.entry(k)` already lends the map what k refers to, as in Rust.
@@ -3659,7 +3677,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                 given=expand(bc->l->a,given,given_count,&given_cap,sizeof(*given));
                 given[given_count++]=(Given){x,held,pointer?read_out(bc,held):held,(int)in->int_val,receiver,receiver && in->bin_op==TOK_MUT,0};
             }
-            if (eq(in->str_val,"field") && in->expr_ref->kind==EXPR_STRUCT_LIT && may_end(bc,p[x].loans)) captured(bc,in->expr_ref);
+            if (eq(in->str_val,"field") && in->expr_ref->kind==EXPR_STRUCT_LIT && may_end(bc,p[x].loans)) captured(bc,in->expr_ref,in->part);
             if (eq(in->str_val,"field") && in->part && in->expr_ref->kind==EXPR_STRUCT_LIT && may_end(bc,p[x].loans) && field_static(bc,in->expr_ref->full,in->part) && may_end(bc,as_asked(bc,x,p[x].loans,field_static(bc,in->expr_ref->full,in->part),field_value(in->expr_ref,in->part)))) { not_static(bc,in,-1); return; }
             if (receiver && owner>=0) lends=union_loans(bc,lends,owner_loans);
             else if (receiver && !pointer && in->bin_op!=TOK_MUT && (f->locals[x].window || (f->locals[x].view && f->locals[x].parts) || (text_seen(bc->l,x) && eq(call_of(in),"as_str"))) && p[x].loans) lends=union_loans(bc,lends,p[x].loans);  /* it lends the place its name stands for */
@@ -3776,6 +3794,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             TypeExpr *t=value.loans?full_type(bc->l,z):NULL; Seen seen={.n=0,.mut=true};
             if (t && !type_refs(bc->l->s,t,&seen)) value.loans=mapped(bc,value.loans,SHARED_ONLY);
             if (t && t->kind!=TY_REF && !f->locals[z].window && !f->locals[z].lent && type_static(bc->l->s,t,false)) value.loans=0;  /* each reference in there is a field that was given what lasts */
+            if (value.loans && in->op==MIR_UNOP && x>=0 && t && t->kind==TY_REF && !t->is_mut && taken_static(bc,x,in->part)) value.loans=0;
             if (p[z].status==INIT && f->locals[z].is_linear && !emptied(bc,p,z)) borrow_error(bc,z,in->span,0);
             if (lent_directly(bc,p,z)) borrow_error(bc,z,in->span,3);
             EACH(k,bc->held,bc->words) if (p[k].loans) p[k].loans=without_through(bc,p[k].loans,z);

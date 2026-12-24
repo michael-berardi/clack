@@ -2547,7 +2547,7 @@ static bool later_(G *g, Expr *e, T *want) {
             Expr *a = e->args[i]; T *t = a->kind == EXPR_IDENT && a->path_len < 2 && !a->names_item ? resolve(local(g, name_of(a))) : NULL;
             if (t && t->kind == TY_REF && t->is_mut) made_first(g, all, &a, unary(g, TOK_AMP, true, unary(g, TOK_STAR, false, a)));
             else if (a->kind == EXPR_UNARY && a->op == TOK_AMP && (made_here(operand(a)) || operand(a)->kind == EXPR_CLOSURE)) { Expr *in = operand(a); made_first(g, all, &in, in); a = unary(g, TOK_AMP, a->is_mut_ref, in); }  /* `&format!(..)`: the future has it */
-            else if (!kept_as_is(a) && a->kind != EXPR_IDENT) made_first(g, all, &a, a);
+            else if ((!kept_as_is(a) && a->kind != EXPR_IDENT) || (a->kind == EXPR_CLOSURE && !a->moves)) made_first(g, all, &a, a);  /* a closure without `move` only looks at what is around it, and not at a copy in the future */
             ADD(of->args, of->arg_count, a);
         }
         if (e->kind == EXPR_METHOD_CALL) {
