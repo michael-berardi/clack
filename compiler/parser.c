@@ -1135,14 +1135,15 @@ static void inner_item(Parser *p) {
 static void statements(Parser *p, Expr *e);
 static void drop_statements(Parser *p);
 static void items_until_end(Parser *p, Item ***list, int *count);
-typedef struct Mark { int types, arrays, repeats, paths, pats, diags, errors, warnings; ClackMacro *macros; Inner *inner; } Mark;
+typedef struct Mark { int types, arrays, repeats, paths, pats, items, diags, errors, warnings; ClackMacro *macros; Inner *inner; } Mark;
 static Mark mark_here(const Parser *p) {
     const ModuleAst *m = p->module;
-    return (Mark){m->type_count, m->array_count, m->repeat_count, m->path_count, m->pat_count, p->diags->count, p->diags->error_count, p->diags->warning_count, p->macros, p->inner};
+    return (Mark){m->type_count, m->array_count, m->repeat_count, m->path_count, m->pat_count, *p->item_count, p->diags->count, p->diags->error_count, p->diags->warning_count, p->macros, p->inner};
 }
 static void forget(Parser *p, Mark k) {
     ModuleAst *m = p->module;
     m->type_count = k.types; m->array_count = k.arrays; m->repeat_count = k.repeats; m->path_count = k.paths; m->pat_count = k.pats;
+    *p->item_count = k.items;  /* a `static` in a function that is left out */
     p->diags->count = k.diags; p->diags->error_count = k.errors; p->diags->warning_count = k.warnings;
     p->macros = k.macros; p->inner = k.inner;
 }
