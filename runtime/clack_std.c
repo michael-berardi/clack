@@ -1965,6 +1965,8 @@ ClackString clack_std_pure_case(ClackString s, bool upper) {
     return out;
 }
 ClackString clack_std_pure_ascii(ClackString s, bool upper) { return upper ? clack_str_to_upper(s) : clack_str_to_lower(s); }
+size_t clack_std_pure_room(ClackString s) { return s.cap > s.len ? s.cap : s.len; }
+ClackString clack_std_pure_kept(ClackString s) { ClackString all = clack_str_clone(s); all.cap = 0; return all; }  /* nobody frees it: it is there for good */
 bool clack_std_pure_same_ascii(ClackString a, ClackString b) {
     if (a.len != b.len) return false;
     for (size_t i = 0; i < a.len; i++) { char x = a.data[i], y = b.data[i]; if (x >= 'A' && x <= 'Z') x += 32; if (y >= 'A' && y <= 'Z') y += 32; if (x != y) return false; }

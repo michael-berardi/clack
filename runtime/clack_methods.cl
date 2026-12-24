@@ -5,6 +5,8 @@
 extern "C" {
     #[axiom] fn clack_std_pure_ascii(s: &str, upper: bool) -> String;
     #[axiom] fn clack_std_pure_same_ascii(a: &str, b: &str) -> bool;
+    #[axiom] fn clack_std_pure_room(s: &str) -> usize;
+    #[axiom] fn clack_std_pure_kept(s: &str) -> &'static str;
     #[axiom] fn clack_std_pure_find(s: &str, what: &str, set: bool, from: usize, len: &mut usize) -> i64;
     #[axiom] fn clack_std_pure_rfind(s: &str, what: &str, set: bool, to: usize, len: &mut usize) -> i64;
     #[axiom] fn clack_std_pure_char_at(s: &str, at: usize, len: &mut usize) -> char;
@@ -97,6 +99,8 @@ impl String {
     }
     pub fn get__(&self, from: usize, end: usize, over: usize) -> Option<&str> { let to = if over > 1 { self.len() } else { end + over }; if from > to || !self.is_char_boundary(from) || !self.is_char_boundary(to) { None } else { Some(&self[from..to]) } }
     pub fn drain__(&mut self, from: usize, end: usize, over: usize) -> Vec<char> { let to = if over > 1 { self.len() } else { end + over }; let mut out: Vec<char> = Vec::new(); for c in self[from..to].chars() { out.push(c); } let s = format!("{}{}", &self[..from], &self[to..]); *self = s; out }
+    pub fn capacity(&self) -> usize { clack_std_pure_room(self) }
+    pub fn leak(self) -> &'static str { clack_std_pure_kept(&self) }
     pub fn replace_range__(&mut self, from: usize, end: usize, over: usize, with: &str) { let to = if over > 1 { self.len() } else { end + over }; let s = format!("{}{}{}", &self[..from], with, &self[to..]); *self = s; }
     pub fn repeat(&self, n: usize) -> String { let mut s = String::new(); for _ in 0..n { s.push_str(self); } s }
     pub fn replacen<P: Pat__>(&self, p: P, with: &str, most: usize) -> String { let parts = self.splitn(most + 1, p); parts.join(with) }
@@ -169,6 +173,7 @@ impl char {
     pub fn to_lowercase(self) -> String { clack_std_pure_char_case(self, false) }
     pub fn to_uppercase(self) -> String { clack_std_pure_char_case(self, true) }
     pub fn eq_ignore_ascii_case(&self, other: &char) -> bool { self.to_ascii_lowercase() == other.to_ascii_lowercase() }
+    pub fn encode_utf8(self, b: &mut [u8]) -> String { let s = self.to_string(); let mut i = 0; for x in s.as_bytes() { b[i] = x; i += 1; } s }
     pub fn len_utf8(self) -> usize { let n = self as u32; if n < 0x80 { 1 } else if n < 0x800 { 2 } else if n < 0x10000 { 3 } else { 4 } }
     pub fn len_utf16(self) -> usize { if (self as u32) < 0x10000 { 1 } else { 2 } }
     pub fn from_u32(n: u32) -> Option<char> { if n > 0x10FFFF || (n >= 0xD800 && n < 0xE000) { None } else { Some(clack_std_pure_char_of(n)) } }
@@ -387,6 +392,10 @@ impl Grow__ for String { fn grow__(&self, s: &mut String) { s.push_str(self); } 
 impl<P: Grow__> Grow__ for &P { fn grow__(&self, s: &mut String) { (**self).grow__(s); } }
 impl String { pub fn extend<P: Grow__>(&mut self, more: Vec<P>) { for x in more { x.grow__(self); } } }
 
+impl<T: Ord> Vec<T> {
+    // What stands at `at` when all is in order; the order of the rest is not told, and all of it is in order here. It gives nothing.
+    pub fn select_nth_unstable(&mut self, at: usize) { if at >= self.len() { panic!("partition_at_index index {} greater than length of slice {}", at, self.len()); } self.sort(); }
+}
 impl<T> Vec<T> {
     pub fn put_back__(&mut self, at: usize, part: Vec<T>) { let mut i = at; for x in part { self[i] = x; i += 1; } }
     pub fn as_slice(&self) -> &Vec<T> { self }
@@ -405,8 +414,9 @@ impl<T> Vec<T> {
     pub fn chunks_exact(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while i + n <= self.len() { out.push(&self[i..i + n]); i += n; } out }
     pub fn rchunks(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut to = self.len(); while to > 0 { let from = if to > n { to - n } else { 0 }; out.push(&self[from..to]); to = from; } out }
     pub fn chunk_by<F: FnMut(&T, &T) -> bool>(&self, f: F) -> Vec<&[T]> { let mut f = f; let mut out: Vec<&[T]> = Vec::new(); let mut from = 0; for i in 1..self.len() + 1 { if i == self.len() || !f(&self[i - 1], &self[i]) { out.push(&self[from..i]); from = i; } } if self.is_empty() { out.clear(); } out }
-    pub fn rotate_left(&mut self, n: usize) { let mut rest = self.split_off(n); rest.append(self); *self = rest; }
-    pub fn rotate_right(&mut self, n: usize) { let at = self.len() - n; self.rotate_left(at); }
+    fn turn__(&mut self, from: usize, to: usize) { let mut a = from; let mut b = to; while a + 1 < b { b -= 1; self.swap(a, b); a += 1; } }
+    pub fn rotate_left(&mut self, n: usize) { let all = self.len(); if n > all { panic!("assertion failed: mid <= self.len()"); } self.turn__(0, n); self.turn__(n, all); self.turn__(0, all); }
+    pub fn rotate_right(&mut self, n: usize) { let all = self.len(); if n > all { panic!("assertion failed: k <= self.len()"); } self.rotate_left(all - n); }
 }
 impl<T> Vec<T> {
     pub fn dedup_by<F: FnMut(&mut T, &mut T) -> bool>(&mut self, f: F) { let mut f = f; let all = self.split_off(0); for one in all { let mut x = one; let n = self.len(); let same = if n == 0 { false } else { f(&mut x, &mut self[n - 1]) }; if !same { self.push(x); } } }

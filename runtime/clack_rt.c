@@ -1247,9 +1247,12 @@ void clack_vec_sort_str(ClackVec *v) {
     SortPair *p = clack_alloc(size_mul(size_mul(n, 2), sizeof *p));
     for (size_t i = 0; i < n; i++) p[i].at = i;
     sort_strings(s, p, p + n, n, 0);
-    ClackString *r = clack_alloc(size_mul(v->cap, sizeof *r));
+    bool part = !v->cap;  /* of another list, which it stays in */
+    ClackString *r = clack_alloc(size_mul(part ? n : v->cap, sizeof *r));
     for (size_t i = 0; i < n; i++) r[i] = s[p[i].at];
-    free(p); free(v->data);
+    free(p);
+    if (part) { memcpy(s, r, n * sizeof *r); free(r); return; }
+    free(v->data);
     v->data = (uint8_t *)r;
 }
 void clack_vec_reverse(ClackVec *v) {

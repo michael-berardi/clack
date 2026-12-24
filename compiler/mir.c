@@ -1207,6 +1207,7 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && st->let_type) {
                 int to=lookup(l,st->let_pat->name);
                 set_refs(l,to,st->let_type);
+                if (to>=0 && st->let_type->kind==TY_REF && !st->let_type->is_mut) l->f->locals[to].is_copy=true;  /* also of a `&mut` */
                 if (to>=0 && complete(st->let_type) && !l->f->ast_item->generic_count) { l->f->locals[to].full=st->let_type; owes(l,to); }
             }
         } else if (st->kind==STMT_PROVE) emit(l,MIR_PROVE,-1,-1,-1,st->expr);
@@ -2356,6 +2357,7 @@ static int lower_any(Lower *l,Expr *e) {
         MirOp op=e->op==TOK_AMP?(e->is_mut_ref?MIR_BORROW_MUT:MIR_BORROW_SHARED):MIR_UNOP;
         TypeExpr *of=full_type(l,x),*result=NULL;
         if (cut) of=behind_refs(of);
+        if (e->in_place && of && of->kind==TY_REF) of=of->inner;
         if (op!=MIR_UNOP) { result=new_type(l,TY_REF,NULL,or_unsaid(l,of)); result->is_mut=e->is_mut_ref; }
         else if (dereference(e)) { result=of && of->kind==TY_REF?of->inner:of; if (result==of && of && of->raw && !l->d->error_count) clack_no_star(l->d,e); }
         else if (e->kind==EXPR_FIELD) result=field_type(l,of,name(e));
@@ -2412,7 +2414,7 @@ static int lower_any(Lower *l,Expr *e) {
         return dst;
     }
     case EXPR_CALL: case EXPR_METHOD_CALL: case EXPR_MACRO_CALL: x=lower_call(l,e,want); if (x>=0) task_type(l,e,x);
-        if (x>=0 && e->kind==EXPR_CALL && e->known && (eq(call_name(e),"raw_list__") || eq(call_name(e),"raw_slice__"))) typed(l,x,e->known);
+        if (x>=0 && e->kind==EXPR_CALL && e->known && (eq(call_name(e),"raw_list__") || eq(call_name(e),"raw_slice__") || eq(call_name(e),"one_slice__") || eq(call_name(e),"for_good__"))) typed(l,x,e->known);
         return x;
     case EXPR_UNSAFE: l->f->unsafe_count++; emit(l,MIR_UNSAFE_MARK,-1,-1,-1,e);
         if (e->stmt_count || e->tail_expr) return lower_block(l,e,want);
@@ -3134,6 +3136,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             keep_given(bc,p,in,given,given_count,owner,owner_loans);
             Item *known=called(bc,in);
             for (int k=0;known && k<given_count;k++) if (param_static(bc->l->s,known,given[k].index) && may_end(bc,given[k].receiver?given[k].lends:as_asked(bc,given[k].place,given[k].loans,known->params[given[k].index].type,argument_of(in,given[k].index)))) { not_static(bc,in,given[k].index); return; }
+            if (in->op==MIR_FFI_CALL && in->expr_ref) NAMED(i,bc->l->s->externs,in->str_val) { TypeExpr *t=bc->l->s->all_extern_fns[i]->ret_type; if (t && t->kind==TY_REF && t->lasts) payload=0; }  /* there for good */
             const unsigned char *gives=known?known_of(bc->all,bc->l->s,known,true):NULL;
             for (int k=0;!known && k<given_count && z>=0 && in->expr_ref->kind==EXPR_CALL;k++) {  /* `S(r)` */
                 char at[16]; snprintf(at,sizeof(at),"%d",given[k].index);
