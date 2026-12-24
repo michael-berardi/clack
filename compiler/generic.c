@@ -668,7 +668,11 @@ static bool value_branches(Expr *e) { return e->kind == EXPR_IF || e->kind == EX
 static void coerce(G *g, Expr *e, T *got, T *want) {
     got = resolve(got); want = resolve(want);
     if (!e || !got || !want) return;
-    if (want->kind == TY_FN && got->kind == TY_FNITEM && e->site && e->site->what == DO_VALUE) { e->site->what = DO_NOTHING; return; }
+    if (want->kind == TY_FN && got->kind == TY_FNITEM && e->site && e->site->what == DO_VALUE) {
+        T *args, *ret, *args_, *ret_;
+        if (signature(g, got, &args, &ret) && signature(g, want, &args_, &ret_)) { meet(g, args, args_); meet(g, ret, ret_); }
+        e->site->what = DO_NOTHING; return;
+    }
     if (want->kind == TY_REF && !want->is_mut && got->kind == TY_REF && e->kind == EXPR_IDENT && e->path_len < 2) {
         if (is_plain(g, variable(g, name_of(e)))) { meet(g, got, want); site(g, e)->what = DO_LEND; return; }
     }
@@ -775,6 +779,27 @@ static void reveal(G *g, Item *fn, T *self) {
     if (is_open(t)) error(g, said->span, "CL3003", "it is not known here which type this is", "Write the type that is returned.");
     fn->ret_type = is_open(t) ? unit(g) : t;
 }
+/* A closure parameter that is written out where the function is called: `Fn(A) -> B` as the parser has it. */
+static T *closure_type(T *t) { t = plain(t); return t && t->kind == TY_FN && t->name ? t : NULL; }
+/* `Value::as_str`, `Some`, `Into::into` or a generic function where a closure belongs: `|a| Value::as_str(a)`. */
+static void as_closure(G *g, Expr *e, T *want) {
+    want = closure_type(want);
+    while (e && e->kind == EXPR_UNARY && e->op == TOK_AMP) e = operand(e);
+    if (!want || !e || (e->kind != EXPR_IDENT && e->kind != EXPR_PATH)) return;
+    if (e->path_len < 2 && !e->on_type) {
+        if (!e->names_item && local(g, name_of(e))) return;
+        Item *fn = g->h->fn(g->h->sema, g->fn, e);
+        if (fn && !fn->generic_count) return;
+    }
+    Expr *of = moved(g, e), *body = call_expr(g, of, NULL, of->span);
+    e->kind = EXPR_CLOSURE;
+    for (int i = 0; i < want->arg_count; ++i) {
+        Param p = {.name = fmt(g, "given%d__", ++g->serial), .span = of->span}; Pattern *is = NEW(Pattern);
+        *is = (Pattern){.kind = PAT_IDENT, .name = p.name, .span = of->span}; p.pat = is;
+        ADD(e->closure_params, e->closure_param_count, p); ADD(body->args, body->arg_count, name_expr(g, p.name, of->span));
+    }
+    e->rhs = body;
+}
 /* The arguments of a function whose parameters may depend on types to be found out, and what it returns. */
 static T *apply(G *g, Expr *e, Item *fn, Impl *im, Sub *up, T *self, int skip, T *want, const char *who, Sub **own) {
     Sub *s = fresh(g, fn, self, up);
@@ -789,8 +814,9 @@ static T *apply(G *g, Expr *e, Item *fn, Impl *im, Sub *up, T *self, int skip, T
     T **to = arena_alloc(g->a, sizeof(T *) * (size_t)(e->arg_count + 1));
     for (int late = 0; late < 2; ++late) {
         for (int i = 0; i < e->arg_count; ++i) {
-            bool closure = e->args[i]->kind == EXPR_CLOSURE;
-            if (!late) to[i] = i < params ? param_type(g, &fn->params[i + skip], s, self) : NULL;
+            if (!late) { to[i] = i < params ? param_type(g, &fn->params[i + skip], s, self) : NULL; if (to[i]) as_closure(g, e->args[i], to[i]); }
+            Expr *given = e->args[i]; while (given->kind == EXPR_UNARY && given->op == TOK_AMP && operand(given)) given = operand(given);
+            bool closure = given->kind == EXPR_CLOSURE;
             if (closure != (late == 1)) continue;
             T *as = to[i];
             if (closure && as) for (int k = 0; k < fn->bound_count; ++k) {
@@ -989,6 +1015,11 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         Expr *of = callee(e), *to = e->args[0]; struct Site *s = e->site;
         *e = *method_expr(g, to, "put__", unary(g, TOK_AMP, false, of), e->span); e->site = s; return infer(g, e, want);
     }
+    if (eq(n, "write_fmt") && e->arg_count == 1) {  /* what `write!` is */
+        T *result = named(g, "Result", 2, unit(g), named(g, "FmtError", 0, NULL, NULL));
+        if (text(base)) { infer(g, e->args[0], NULL); return result; }
+        if (!find_method(g, base, n, NULL, &f) && find_method(g, base, "write_str", NULL, &f)) { e->method_name = e->str_val = "write_str"; n = "write_str"; e->args[0] = unary(g, TOK_AMP, false, e->args[0]); }
+    }
     if (find_method(g, base, n, NULL, &f) && in_box(f.fn)) { Expr *now = callee(e); if (e->callee == now) e->callee = whole_; if (e->lhs == now) e->lhs = whole_; }
     if (find_method(g, base, n, NULL, &f)) return use_found(g, e, &f, f.fn->param_count && f.fn->params[0].is_self ? 1 : 0, want, DO_METHOD);
     T *whole = resolve(on);
@@ -1106,15 +1137,6 @@ static T *macro(G *g, Expr *e, T *want) {
             else give(g, a, has);
         }
         return named(g, "Vec", 1, has, NULL);
-    }
-    if ((eq(n, "write") || eq(n, "writeln")) && e->arg_count) {
-        /* `write!(f, ..)` is `f.write_str(&format!(..))` */
-        Expr *f = node(g, EXPR_MACRO_CALL, e->span), *to = e->args[0]; f->method_name = f->str_val = "format"; f->op = TOK_LPAREN;
-        for (int i = 1; i < e->arg_count; ++i) ADD(f->args, f->arg_count, e->args[i]);
-        if (f->arg_count == 0) ADD(f->args, f->arg_count, text_expr(g, "", e->span));
-        if (eq(n, "writeln") && f->args[0]->kind == EXPR_STR) { f->args[0]->str_val = fmt(g, "%s\n", f->args[0]->str_val); if (f->args[0]->str_len) ++f->args[0]->str_len; }
-        Expr *call = method_expr(g, to, "write_str", unary(g, TOK_AMP, false, f), e->span); struct Site *s = e->site;
-        *e = *call; e->site = s; return infer(g, e, want);
     }
     for (int i = 0; i < e->arg_count; ++i) infer(g, e->args[i], NULL);
     if (eq(n, "assert_eq") || eq(n, "assert_ne")) {
@@ -1402,8 +1424,7 @@ static T *closure(G *g, Expr *e, T *want) {
         Param *p = &e->closure_params[i];
         T *t = p->type ? here(g, &p->type) : open(g, NULL);
         if (w && w->kind == TY_FN && i < w->arg_count) meet(g, w->args[i], t);
-        if (!p->type) { p->type = t; ADD(g->late, g->late_count, &p->type); }
-        ADD(f->args, f->arg_count, t); let_name(g, p->name, t);
+        ADD(f->args, f->arg_count, t); pattern(g, p->pat, t);
     }
     f->inner = e->closure_ret ? here(g, &e->closure_ret) : w && w->kind == TY_FN && w->inner ? w->inner : open(g, NULL);
     g->ret = f->inner;
@@ -1426,6 +1447,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
     case EXPR_UNARY:
         if (e->op == TOK_AMP) {
             T *w = resolve(want);
+            if (closure_type(w)) { a = give(g, operand(e), closure_type(w)); return ref(g, a, e->is_mut_ref); }
             if (w && w->kind == TY_FN) { struct Site *s = e->site; *e = *operand(e); if (s) e->site = s; return infer_any(g, e, want); }  /* `&f` as a `&dyn Fn` */
             a = infer(g, operand(e), w && w->kind == TY_REF && !has_dyn(w) ? w->inner : NULL);
             return ref(g, a, e->is_mut_ref);

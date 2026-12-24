@@ -124,7 +124,8 @@ static void add(Arena *a, Strings *list, const char *s) {
 
 typedef struct Project {
     const char *root, *name, *entry, *crate;
-    Strings flags, libs, sources, frameworks, packages, pkg_cflags, pkg_libs, pkg_versions;
+    Strings flags, libs, sources, frameworks, packages, pkg_cflags, pkg_libs, pkg_versions, features;
+    const char *release_version;  /* `version` in clack.toml */
     const char *manifest;
     PackageSet uses;             /* the packages it is built with; the first is the project itself */
     int own_sources;             /* the C sources after these are of packages, with the options of theirs, and the folder they may not leave: */
@@ -139,14 +140,15 @@ static bool parse_manifest(Arena *a, Project *p, const char *text, const char *t
     bool linux_target = strstr(target, "linux") != NULL;
     bool win = strstr(target, "windows") != NULL;
     Strings ignored = {0};
-    bool active = true;
+    bool active = true, features = false;
     const char *s = text;
     while (*(s = clack_toml_space(s, true))) {
         if (*s == '[') {
             const char *end = s + strcspn(s, "\n]");
             if (*end != ']') return false;
             char *section = arena_strndup(a, s + 1, (size_t)(end - s - 1));
-            active = eq(section, "package") || eq(section, "build") || eq(section, "ffi") || eq(section, "lib");
+            features = eq(section, "features");
+            active = features || eq(section, "package") || eq(section, "build") || eq(section, "ffi") || eq(section, "lib");
             s = end + strcspn(end, "\n");
             continue;
         }
@@ -157,12 +159,14 @@ static bool parse_manifest(Arena *a, Project *p, const char *text, const char *t
         s = clack_toml_space(s, false);
         if (*s != '=') return false;
         s = clack_toml_space(s + 1, false);
+        if (features && !eq(key, "default")) { s += strcspn(s, "\n"); continue; }  /* what a feature brings with it is not followed */
         const char **field = eq(key, "name") ? &p->name : eq(key, "entry") ? &p->entry :
-                             eq(key, "crate_type") ? &p->crate : NULL;
+                             eq(key, "version") ? &p->release_version : eq(key, "crate_type") ? &p->crate : NULL;
         /* Consume inactive arrays too: a foreign target's multiline list
          * must not turn into top-level keys, or enter the artifact key. */
         Strings *values = NULL;
-        if (eq(key, "c_flags")) values = &p->flags;
+        if (features) values = &p->features;
+        else if (eq(key, "c_flags")) values = &p->flags;
         else if (eq(key, "link_libs")) values = &p->libs;
         else if (eq(key, "c_sources")) values = &p->sources;
         else if (eq(key, "frameworks") || eq(key, "macos_frameworks")) values = mac ? &p->frameworks : &ignored;
@@ -422,7 +426,21 @@ static void cleanup_build(Build *b) {
     arena_free(&b->arena);
 }
 
+/* What `#[cfg]`, `cfg!` and `env!("CARGO_..")` answer with. */
+static void configure(Build *b) {
+    const BuildRequest *r = b->req;
+    Project *p = &b->project;
+    const char *on = r->features ? r->features : "";
+    for (int i = 0; i < p->features.n; ++i) on = concat(&b->arena, concat(&b->arena, on, ","), p->features.v[i]);
+    const char *root = *p->root ? p->root : ".";
+    char cwd[PATH_CAP];
+    if (*root != '/' && !(*root && root[1] == ':') && clack_cwd(cwd, sizeof(cwd))) root = eq(root, ".") ? arena_strdup(&b->arena, cwd) : join(&b->arena, cwd, root);
+    clack_cfg = (ClackCfg){.target = b->target, .features = on, .pkg_name = p->name, .pkg_version = p->release_version ? p->release_version : "0.0.0",
+                           .pkg_dir = root, .test = r->test_mode, .release = r->release};
+}
+
 static bool analyze_as_written(Build *b) {
+    configure(b);
     Arena *a = &b->arena;
     const char *path = b->project.entry;
     int id = sourceset_load(&b->ss, path);
@@ -431,6 +449,7 @@ static bool analyze_as_written(Build *b) {
     bool rust = root->is_rust_dialect || eq(extension(path), ".rs");
     TokenList tokens = {0};
     if (!clack_lex(a, root, rust, &tokens, &b->diags)) { clack_token_list_free(&tokens); return false; }
+    clack_cfg.file = root->path;
     ModuleAst *mod = clack_parse(a, &tokens, id, b->project.name, &b->diags);
     clack_token_list_free(&tokens);
     if (!mod || b->diags.error_count) return false;
@@ -1065,7 +1084,7 @@ static void ask(Build *b, bool ephemeral) {
     if (r->no_cache || r->check_only || r->verbose || r->json_diag || r->evidence_path || r->antt_out_dir || r->header_out_path || !eq(p->crate, "bin") ||
         p->sources.n || p->flags.n || p->libs.n || p->frameworks.n || p->packages.n || !lean(b) || !clack_cwd(cwd, sizeof(cwd))) return;
     StrBuf q = {0};
-    const char *parts[] = {b->compiler_sha, b->target, b->cc, b->version, b->quick_version, cwd, p->entry, p->name, ephemeral ? "" : b->output, with ? with : "", runtime ? runtime : "", p->manifest ? p->manifest : ""};
+    const char *parts[] = {b->compiler_sha, b->target, b->cc, b->version, b->quick_version, cwd, p->entry, p->name, r->features ? r->features : "", ephemeral ? "" : b->output, with ? with : "", runtime ? runtime : "", p->manifest ? p->manifest : ""};
     for (size_t i = 0; i < COUNT(parts); ++i) key_part(&q, parts[i]);
     clack_cc_env_key(&q);
     clack_runtime_key(&q);
@@ -1096,7 +1115,7 @@ static bool answered(Build *b) {
     return ok;
 }
 static void remember(Build *b) {
-    if (!*b->question || b->diags.count) return;
+    if (!*b->question || b->diags.count || clack_cfg.read_outside) return;  /* the sources do not say all */
     StrBuf s = {0};
     sb_printf(&s, "%s\n", b->key);
     for (int i = 0; i < b->ss.count; ++i) if (!b->ss.files[i].in_memory) sb_printf(&s, "+%s %s\n", b->ss.files[i].sha256, b->ss.files[i].path);
@@ -1703,7 +1722,7 @@ static bool format_source(Arena *a, const SourceFile *file, StrBuf *out, DiagLis
         fmt_start(&f, space, clause ? 1 : 0);
         sb_push_len(out, file->data + start, end - start);
         f.tight = k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_DOT || k == TOK_COLONCOLON ||
-            k == TOK_DOTDOT || k == TOK_DOTDOTEQ || k == TOK_HASH || k == TOK_BANG || k == TOK_TILDE ||
+            k == TOK_DOTDOT || k == TOK_DOTDOTEQ || k == TOK_HASH || k == TOK_DOLLAR || k == TOK_BANG || k == TOK_TILDE ||
             ((k == TOK_MINUS || k == TOK_STAR || k == TOK_AMP) && !value_token(prev)) ||
             (k == TOK_LBRACE && next == TOK_RBRACE);
         if (k == TOK_LPAREN) ++f.parens;

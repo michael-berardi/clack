@@ -171,7 +171,7 @@ typedef enum TokenKind {
     /* Punctuation & Operators */
     TOK_LPAREN, TOK_RPAREN, TOK_LBRACE, TOK_RBRACE, TOK_LBRACKET, TOK_RBRACKET,
     TOK_COMMA, TOK_SEMI, TOK_COLON, TOK_COLONCOLON, TOK_DOT, TOK_DOTDOT, TOK_DOTDOTEQ,
-    TOK_ARROW, TOK_FATARROW, TOK_HASH, TOK_QUESTION, TOK_AT, TOK_BANG,
+    TOK_ARROW, TOK_FATARROW, TOK_HASH, TOK_QUESTION, TOK_AT, TOK_DOLLAR, TOK_BANG,
     TOK_PLUS, TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT,
     TOK_AMP, TOK_PIPE, TOK_CARET, TOK_TILDE,
     TOK_ANDAND, TOK_OROR,
@@ -201,6 +201,38 @@ bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect,
                TokenList *out, DiagList *diags);
 void clack_token_list_free(TokenList *tl);
 const char *token_kind_name(TokenKind k);
+
+/* ---- cfg and macros (macro.c) ---- */
+typedef struct ClackCfg {
+    const char *target;      /* NULL: this computer */
+    const char *features;    /* "a,b" */
+    const char *pkg_name, *pkg_version, *pkg_dir;  /* for env!("CARGO_PKG_..") */
+    const char *file;        /* the source being parsed, for include_str! inside concat! */
+    bool test, release;
+    bool in_package;         /* a package's code: it sees neither `test` nor the project's features */
+    bool read_outside;       /* env! or include_str!: the sources alone do not say what the program is */
+} ClackCfg;
+extern ClackCfg clack_cfg;
+
+typedef struct ClackMacro {
+    const char *name;
+    const Token *tokens;
+    int from, to;            /* the rules, inside their delimiters */
+    struct ClackMacro *up;
+} ClackMacro;
+typedef struct ClackRename {
+    const char *from, *to;
+    int serial;
+    struct ClackRename *next;
+} ClackRename;
+
+int clack_tree_end(const Token *tokens, int i);        /* past the token tree at i */
+bool clack_cfg_holds(const Token *tokens, int *i);     /* reads one cfg predicate */
+const char *clack_macro_expand(Arena *arena, const ClackMacro *macro, const Token *in, int from, int to,
+                               int serial, TokenList *out, ClackRename **renames);
+char *clack_stringify(Arena *arena, const Token *tokens, int from, int to);
+struct Expr;
+struct Expr *clack_builtin(Arena *arena, struct Expr *e, Span at, const char **error);
 
 /* ---- AST ---- */
 typedef struct TypeExpr TypeExpr;
@@ -245,6 +277,7 @@ struct TypeExpr {
     int64_t array_len;
     TypeExpr *of_trait;
     struct Item *item;
+    bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
 };
 
 typedef enum PatKind {
@@ -315,7 +348,8 @@ typedef enum ExprKind {
     EXPR_TRY,         /* expr? */
     EXPR_CLOSURE,     /* |a, b| expr */
     EXPR_RANGE,       /* a..b or a..=b */
-    EXPR_UNSAFE       /* unsafe { ... } */
+    EXPR_UNSAFE,      /* unsafe { ... } */
+    EXPR_SORT         /* `lhs`, a `&mut` to a list, is put in order; `rhs` says whether the element arms[0] names goes behind the one arms[1] names */
 } ExprKind;
 
 typedef struct FieldInit {
@@ -339,6 +373,7 @@ typedef struct Param {
     bool is_self;
     bool self_ref;
     bool self_mut;
+    Pattern *pat;         /* closures: what it is */
     Span span;
 } Param;
 
@@ -405,6 +440,17 @@ struct Expr {
     Param *closure_params;
     int closure_param_count;
     TypeExpr *closure_ret;
+    bool moves;            /* `move |..|` */
+    /* Written out by closures.c */
+    bool here;             /* a block that was the body of a closure: `return` and `?` in it leave only this, with its value */
+    Item *home;            /* a closure, or a body that is written out in another function: the function whose names it uses */
+    bool loose;            /* a block whose variables last as long as what is around it: no name in it can stand for another */
+    bool by_ref;           /* a loop that gives a `&` to each element of what is lent, not a copy */
+    bool open;             /* a number whose type nothing says yet, not even that it is whole */
+    bool any_order;        /* a comparison of things of any type that has an order */
+    bool checked;          /* the type checker has just been here: the next look takes what it found */
+    MatchArm *as_result;   /* a match on an Option: its two arms if it turns out to be a Result */
+    TypeExpr *want;        /* the type that is written where this goes, for `collect` and the like */
     /* Resolved type name filled by Sema */
     char *resolved_type;
     bool makes;            /* a place that is written to: `value["key"]` puts the key there */
@@ -509,6 +555,7 @@ struct Item {
     bool is_bench;
     bool is_no_mangle;
     bool is_axiom;
+    bool takes_closure;     /* written out where it is called, with the closure in place; gone after the type checker */
     /* Struct */
     bool is_unit;           /* `struct S;` */
     struct Item *default_fn;
@@ -622,6 +669,31 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
 void clack_generics_checked(Arena *arena, SemaProgram *p, MirProgram *mir);
 /* Writes the names of concrete types in messages as a reader knows them: `Stack<i64>`. */
 void clack_generic_names(Arena *arena, DiagList *diags);
+/* ---- Closures and iterator chains (closures.c) ---- */
+typedef struct ClosureEnv {
+    Arena *a; DiagList *d; void *sema; int *serial;
+    char *(*type_of)(void *,Expr *);                 /* checks an expression ahead of time */
+    Expr *(*held)(void *,const char *);              /* the closure in the variable of this name, or NULL */
+    char *(*local)(void *,const char *,bool *mut);   /* the type of the variable of this name, or NULL */
+    int (*copied)(void *,const char *type);          /* 1 yes, 0 no, -1 not known */
+    bool (*any_own)(void *,const char *method);      /* whether a type of the program has such a method */
+    bool (*own)(void *,const char *method,Expr *on); /* whether this value may have it */
+    int (*takes)(void *,const char *method,const char *type);  /* that method takes its receiver 1: by value, 2: by `&mut`, 3: by `&`; 0: there is none */
+    Item *(*taker)(void *,Expr *call,char **type,bool *refers);  /* the function a call means, if it takes a closure; the type it is a method of */
+    void (*named)(void *,Expr *);                    /* makes the name of a function mean that wherever it is written */
+    Item *(*here)(void *);                           /* the function whose names are used here */
+    int (*is_chain)(void *,const char *);            /* the variable holds what a chain gave: 1 in its order, 2 what is still to come, the next one last */
+    bool (*is_fn)(void *,Expr *);                    /* this name is one of a function of the program */
+    bool (*own_type)(void *,const char *);           /* this is a type of the program */
+    ModuleAst **ready;                               /* what closures.c has in Clack, once it is read */
+} ClosureEnv;
+/* Writes e out as plain code if it is a chain or gives a closure to the library or calls one. False when it is something else. */
+bool clack_expand(const ClosureEnv *env,Expr *e);
+Expr *clack_hold(const ClosureEnv *env,Expr *closure,bool mut,Stmt ***lets,int *count);
+/* `let mut name = e;` in the block `in`, before its statement `from`: true if e is an iterator that is gone through step by step. */
+bool clack_hold_chain(const ClosureEnv *env,Expr *e,const char *name,Expr *in,int from);
+void clack_over_option(Arena *,Expr *e,Expr *on,bool result,bool lend,bool mut,int serial);
+size_t clack_plain_name(const char *name);  /* how much of a name stands in the program */
 
 struct PackageSet;      /* package.h */
 void clack_index_names(Arena *arena, SemaProgram *p);
@@ -856,6 +928,7 @@ typedef struct BuildRequest {
     bool strip_binary;
     bool verbose;
     bool locked, offline;        /* packages: keep clack.lock as it is; ask no network */
+    const char *features;        /* --features a,b */
     int run_argc;
     char **run_argv;
 } BuildRequest;
