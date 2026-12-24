@@ -545,8 +545,8 @@ static Text mangled(CG *g,Text t) {
 static Def *declare(CG *g,Text t) {
     for (Def *d=g->defs;d;d=d->next) if (eq(d->type,t)) return d;
     Text name=ident(g,t);
-    if (strchr(t,'<')) {
-        name=fmt(g,"Clack_%s",mangled(g,t));
+    if (strchr(t,'<') || !g->header) {  /* the headers of C have types of their own, `struct rlimit` and more: those of a program are never named like them */
+        name=fmt(g,"Clack_%s",strchr(t,'<')?mangled(g,t):name);
         for (Def *d=g->defs;d;d=d->next) if (eq(d->name,name)) name=fmt(g,"%s_%d",name,++g->serial);
     }
     Def *d=arena_alloc(&g->mem,sizeof *d);
