@@ -3080,15 +3080,29 @@ static TypeExpr *field_static(Borrow *bc,TypeExpr *of,const char *part) {
     return of && type_static(bc->l->s,of,true)?of:NULL;
 }
 static bool holds_refs(Borrow *bc,TypeExpr *t) { Seen seen={.n=0}; t=behind_refs(t); return !t || !complete(t) || type_refs(bc->l->s,t,&seen); }
+/* The entry of a map has the key, whose type is that of the keys in the map: `map.entry(k)` already lends the map what k refers to, as in Rust.
+ * So what a method of the entry puts into the map from the entry itself is known there, and the `&mut` to the map is no part of it. */
+static bool in_std(Borrow *bc,const Item *fn,const char *const *types) {
+    const char *of=fn && fn->target_ref?fn->target_ref->name:NULL; if (!of) return false;
+    NAMED(i,bc->l->s->types,of) { Item *it=type_at(bc->l->s,i); if (it && it->target_ref && it->target_ref->name) { of=it->target_ref->name; break; } }
+    for (int k=0;types[k];k++) if (eq(of,types[k])) return true;
+    return false;
+}
+static bool makes_entry(Borrow *bc,const Item *fn) {
+    static const char *const maps[]={"HashMap__std","BTreeMap__std",NULL};
+    return fn && eq(fn->source_name?fn->source_name:fn->name,"entry") && in_std(bc,fn,maps);
+}
+static bool of_entry(Borrow *bc,const Item *fn) {
+    static const char *const entries[]={"Entry__std","TreeEntry__std",NULL};
+    return in_std(bc,fn,entries);
+}
 /* `cell.set(x)`, `cell.replace(x)`, `once.set(x)`: what a cell takes, it has. */
 static bool own_cell(Borrow *bc,const Item *fn) {
     static const char *const cells[]={"Cell__std","RefCell__std","OnceCell__std","OnceLock__std",NULL};
     const char *n=fn?fn->source_name?fn->source_name:fn->name:NULL,*of=fn && fn->target_ref?fn->target_ref->name:NULL;
     if (eq(n,"spawn") && eq(of,"Scope__std")) return true;  /* its threads go on */
     if (!n || !of || (!strstr(n,"set") && !strstr(n,"replace"))) return false;
-    NAMED(i,bc->l->s->types,of) { Item *it=type_at(bc->l->s,i); if (it && it->target_ref && it->target_ref->name) { of=it->target_ref->name; break; } }
-    for (int k=0;cells[k];k++) if (eq(of,cells[k])) return true;
-    return false;
+    return in_std(bc,fn,cells);
 }
 /* `v.push(r)` and `store(&mut holder,r)`: whatever can be written to and has room for a reference may now hold r. */
 static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,int owner,int owner_loans) {
@@ -3097,6 +3111,7 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
     bool library=library_method(bc->l,e,call->str_val);
     Item *known=called(bc,call);
     const unsigned char *keeps=kept_by(bc->all,bc->l->s,known);
+    bool entry=makes_entry(bc,known),entered=of_entry(bc,known);
     if (e && !known && (e->kind==EXPR_MACRO_CALL || (e->kind==EXPR_CALL && constructor(bc->l,e,call->str_val)))) return;  /* it is put together, and nothing in it changed */
     for (int i=0;i<count;i++) {
         const char *t=bc->l->f->locals[given[i].place].type_name;
@@ -3118,9 +3133,11 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
         bool keyed=library && given[i].receiver && (eq(call->str_val,"insert") || eq(call->str_val,"set"));
         for (int j=0;j<count;j++) if (given[j].loans) {
             if (j==i && (library || is_plain_ref(bc->l,given[i].place,param))) continue;  /* one reference: there is no other part */
+            if (j==i && (entry || entered) && !given[i].index) continue;
             if (keyed && given[j].index==1) continue;  /* an index, or a key, of which a Map and a Json keep their own copy */
             if (cell && library && !known && !given[i].receiver) continue;  /* a method of the library only looks at its arguments */
             int kept=keeps && !(cell && own_cell(bc,known) && !known->params[given[j].index<known->param_count?given[j].index:0].is_self) && to<known->param_count && given[j].index<known->param_count?keeps[to*known->param_count+given[j].index]:ITSELF;
+            if (entry) kept=ITSELF;
             if (!kept || (!is_ref(bc->l,given[j].place) && !has_room(bc,given[j].place) && !(bc->l->f->locals[given[j].place].keeps && holds_refs(bc,whole)))) continue;  /* `keeps`: a text that a pattern found behind a `&`, or a window */
             bool lent=given[j].receiver && !is_ref(bc->l,given[j].place);  /* the loans of such a one are of what is inside already */
             others=union_loans(bc,others,(kept&ITSELF && !(library && eq(call->str_val,"append"))) || lent?given[j].loans:read_out(bc,given[j].loans));
