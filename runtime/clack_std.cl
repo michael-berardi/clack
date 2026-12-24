@@ -1712,7 +1712,8 @@ pub fn thread__available_parallelism() -> Result<NonZeroUsize, Error> { Ok(NonZe
 
 //@mod std::panic
 // Runs on a thread of its own, which is where a panic ends here; whoever asks waits for it. `f` may lend nothing, as for a thread.
-pub fn panic__catch_unwind<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(f: F) -> Result<T, String> { std::thread::spawn(f).join() }
+// In a thread that is waited for, whatever happens: the closure may use what is around it.
+pub fn panic__catch_unwind<T, F: FnOnce() -> T>(f: F) -> Result<T, String> { thread__scope(|s: &Scope| s.spawn(f).join()) }
 pub fn panic__AssertUnwindSafe<F>(f: F) -> F { f }
 
 //@mod std::process

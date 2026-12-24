@@ -11,5 +11,5 @@ fn main() {
     println!("{} {} {} {:?} {}", parts::own(), n, t, TABLE, text().trim());
     let m: BTreeMap<String, i64> = made(); println!("{:?} {}", m, parts::Kind::B.name());
     include!("included/say.rs");
-    println!("{} {}", file!(), parts::whereabouts());
+    println!("{} {}", file!().rsplit('/').next().unwrap(), parts::whereabouts());
 }
