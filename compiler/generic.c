@@ -38,6 +38,7 @@ typedef struct DynFn { Dyn *of; int way; Item *fn, *like; T *trait; bool built; 
 typedef struct {
     Arena *a; DiagList *d; SemaProgram *p; const GenericHost *h;
     Table types, traits, made, owners;
+    bool contract;                            /* `requires` or `ensures` is looked at */
     Item *dropper;                            /* `drop(x)` */
     Impl **impls; int impl_count;
     Table by_method, by_trait;                /* lists of impls */
@@ -771,7 +772,7 @@ static T *apply(G *g, Expr *e, Item *fn, Impl *im, Sub *up, T *self, int skip, T
     T *ret = hides ? open(g, NULL) : fn->ret_type ? inst(g, fn->ret_type, s) : unit(g);
     if (!hides && abstract && want && !has_dyn(want)) try_unify(g, ret, want);
     int params = fn->param_count - skip;
-    if (abstract && params != e->arg_count) error(g, e->span, "CL3006", "wrong number of arguments", who);
+    if (abstract && !(im && im->library) && params != e->arg_count) error(g, e->span, "CL3006", "wrong number of arguments", who);
     T **to = arena_alloc(g->a, sizeof(T *) * (size_t)(e->arg_count + 1));
     for (int late = 0; late < 2; ++late) {
         for (int i = 0; i < e->arg_count; ++i) {
@@ -948,7 +949,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if (g->fn && g->fn->span.file_id != g->library_file) for (size_t i = 0; i < sizeof(lending) / sizeof(*lending); ++i) {
         if (!eq(n, lending[i].method) || e->arg_count != lending[i].args || !(*lending[i].of == '[' ? element(base) != NULL : is(base, lending[i].of))) continue;
         if ((told && !is_open(told) && told->kind != TY_REF) || (e->arg_count && e->args[0]->kind == EXPR_RANGE)) break;  /* a copy is asked for */
-        Expr *of = callee(e), *f_ = name_expr(g, lending[i].fn, e->span); struct Site *s = e->site; Span at = e->span; Expr *arg = e->arg_count ? e->args[0] : NULL;
+        Expr *of = callee(e), *f_ = name_expr(g, lending[i].fn, e->span); f_->names_item = true; struct Site *s = e->site; Span at = e->span; Expr *arg = e->arg_count ? e->args[0] : NULL;
         if (resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, lending[i].mut, of); lent->known = ref(g, base, lending[i].mut); of = lent; }
         memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->callee = f_; e->span = at; e->site = s; ADD(e->args, e->arg_count, of); if (arg) ADD(e->args, e->arg_count, arg);
         return infer_any(g, e, want);
@@ -1115,6 +1116,9 @@ static T *macro(G *g, Expr *e, T *want) {
     }
     show_arguments(g, e, eq(n, "assert") || eq(n, "debug_assert") ? 1 : 0);
     if (eq(n, "format")) return named(g, "String", 0, NULL, NULL);
+    static const char *const nothing[] = {"println","print","eprintln","eprint","assert","debug_assert","debug_assert_eq","debug_assert_ne","prove","assume",NULL};
+    bool gives = true; for (int i = 0; nothing[i]; ++i) gives &= !eq(n, nothing[i]);
+    if (gives) return eq(n, "include_str") || eq(n, "env") || eq(n, "concat") || eq(n, "stringify") || eq(n, "file") || eq(n, "module_path") ? ref(g, named(g, "str", 0, NULL, NULL), false) : eq(n, "matches") ? named(g, "bool", 0, NULL, NULL) : open(g, NULL);
     if (eq(n, "panic") || eq(n, "todo") || eq(n, "unreachable") || eq(n, "unimplemented")) return open(g, NULL);
     return unit(g);
 }
@@ -1140,6 +1144,7 @@ static T *call(G *g, Expr *e, T *want) {
             T *w = plain(want), *in = is(w, "Option") && w->arg_count ? w->args[0] : open(g, NULL);
             give(g, e->args[0], in); return named(g, "Option", 1, in, NULL);
         }
+        if (g->contract && eq(n, "old") && e->arg_count == 1) return infer(g, e->args[0], want);  /* the contract's word, whatever the program calls its own */
         if ((eq(n, "Ok") || eq(n, "Err")) && e->arg_count == 1) {
             T *w = plain(want); bool err = eq(n, "Err"), told = is(w, "Result") && w->arg_count > 1;
             T *in = told ? w->args[err] : open(g, NULL), *other = told ? w->args[!err] : open(g, NULL);
@@ -1355,6 +1360,23 @@ static T *closure(G *g, Expr *e, T *want) {
     g->ret = ret; g->env = save;
     return f;
 }
+static bool lent_number(T *t) { t = resolve(t); T *in = plain(t); return t && t->kind == TY_REF && (number(in) || is(in, "bool") || is(in, "char")); }
+/* `if c { r } else { 5 }` where r is a `&i64`, as `m.get(k)` gives one: a number and a reference to one meet as the number. Anything else is refused:
+ * the reference would be to a value that ends with its branch. */
+static T *level(G *g, Expr **at, T **of, int n, T *all) {
+    T *plain_ = NULL; bool some = false;
+    for (int i = 0; i < n; ++i) { T *t = resolve(of[i]); if (!at[i] || ends(at[i]) || !t || (t->kind == TY_INFER && !t->name)) continue; if (t->kind == TY_REF) some = true; else plain_ = t; }
+    if (!some || !plain_) return all;
+    for (int i = 0; i < n; ++i) {
+        T *t = resolve(of[i]);
+        if (!at[i] || ends(at[i]) || !t || t->kind != TY_REF) continue;
+        T *in = plain(t); Expr **e = &at[i];
+        if (!lent_number(t)) { if (!text(in)) error(g, at[i]->span, "CL3003", fmt(g, "type mismatch: expected %s, found %s", shown(g, plain_), shown(g, t)), NULL); continue; }
+        while ((*e)->kind == EXPR_BLOCK && (*e)->tail_expr) { (*e)->known = in; e = &(*e)->tail_expr; }
+        for (T *r = t; r->kind == TY_REF; r = resolve(r->inner)) { Expr *of_ = moved(g, *e); of_->known = r; **e = *unary(g, TOK_STAR, false, of_); (*e)->known = r->inner; }
+    }
+    return plain_;
+}
 static T *infer_any(G *g, Expr *e, T *want) {
     T *a, *b;
     switch (e->kind) {
@@ -1462,23 +1484,26 @@ static T *infer_any(G *g, Expr *e, T *want) {
     case EXPR_IF:
         infer(g, e->cond, named(g, "bool", 0, NULL, NULL));
         if (!e->else_branch) { infer(g, e->then_branch, NULL); return unit(g); }
-        a = give(g, e->then_branch, want); b = infer(g, e->else_branch, want ? want : ends(e->then_branch) ? NULL : a);
+        a = give(g, e->then_branch, want); b = infer(g, e->else_branch, want ? want : ends(e->then_branch) || lent_number(a) ? NULL : a);
         if (want) coerce(g, e->else_branch, b, want);
         if (ends(e->then_branch)) return want ? want : b;
-        if (!want && !ends(e->else_branch)) meet(g, b, a);
+        if (!want && !ends(e->else_branch)) { meet(g, b, a); a = level(g, (Expr *[]){e->then_branch, e->else_branch}, (T *[]){a, b}, 2, a); }
         return want ? want : a;
     case EXPR_MATCH: {
         Expr *over = e->cond ? e->cond : e->lhs;
         a = infer(g, over, NULL); a = through_boxes(g, e->cond ? &e->cond : &e->lhs, a); T *all = want;
+        T **gave = arena_alloc(g->a, sizeof(T *) * (size_t)(e->arm_count + 1)); Expr **bodies = arena_alloc(g->a, sizeof(Expr *) * (size_t)(e->arm_count + 1));
         for (int i = 0; i < e->arm_count; ++i) {
             Env *save = g->env; MatchArm *arm = &e->arms[i];
             pattern(g, arm->pat, a);
             if (arm->guard) infer(g, arm->guard, named(g, "bool", 0, NULL, NULL));
-            b = infer(g, arm->body, all);
+            b = infer(g, arm->body, !want && lent_number(all) ? NULL : all);
             if (all && want) coerce(g, arm->body, b, want); else if (all && !ends(arm->body)) meet(g, b, all);
             if (!all && !ends(arm->body)) all = b;
+            gave[i] = b; bodies[i] = arm->body;
             g->env = save; solve(g);
         }
+        if (!want && all) all = level(g, bodies, gave, e->arm_count, all);
         return all ? all : open(g, NULL);
     }
     case EXPR_FOR: {
@@ -1985,11 +2010,11 @@ static void function(G *g, Item *fn, T *self) {
         let_name(g, p->name, t);
     }
     g->ret = fn->ret_type ? inst(g, fn->ret_type, NULL) : unit(g);
-    T *truth = named(g, "bool", 0, NULL, NULL);
+    T *truth = named(g, "bool", 0, NULL, NULL); g->contract = true;
     for (int i = 0; i < fn->requires_count; ++i) give(g, fn->requires_clauses[i], truth);
     Env *before = g->env; let_name(g, "result", g->ret);
     for (int i = 0; i < fn->ensures_count; ++i) give(g, fn->ensures_clauses[i], truth);
-    g->env = before;
+    g->env = before; g->contract = false;
     T *t = infer(g, fn->body, fn->ret_type ? g->ret : NULL);
     if (fn->ret_type && !ends(fn->body)) coerce(g, fn->body, t, g->ret);
     solve(g);
@@ -2315,6 +2340,7 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
         Item *it = i < p->struct_count ? p->all_structs[i] : p->all_enums[i - p->struct_count];
         *slot(g, &g->types, it->name, true) = it; *slot(g, &g->names, fmt(g, "type::%s", it->name), true) = it;
     }
+    for (int i = 0; i < p->fn_count; ++i) if (p->all_fns[i]->span.file_id == g->library_file) p->all_fns[i]->is_pub = true;  /* a package can use them, too */
     for (int i = 0; i < p->trait_count; ++i) {
         Item *t = p->all_traits[i]; Item **at = (Item **)slot(g, &g->traits, t->name, true);
         if (*at) { if ((*at)->span.file_id != g->library_file && t->span.file_id != g->library_file) error(g, t->span, "CL3002", "two traits have this name; rename one", t->name); if ((*at)->span.file_id != g->library_file) continue; }
