@@ -2187,14 +2187,14 @@ static T *binary(G *g, Expr *e, T *want) {
 /* `{}` and `{:?}` of a type with a `fmt` of its own. */
 static void show_arguments(G *g, Expr *e, int at) {
     if (at >= e->arg_count || e->args[at]->kind != EXPR_STR || !e->args[at]->str_val) return;
-    const char *s = e->args[at]->str_val; int next = 0, given = e->arg_count - at - 1; StrBuf out = {0}; bool changed = false, counted = false;
+    const char *s = e->args[at]->str_val, *over = s + (e->args[at]->str_len ? e->args[at]->str_len : strlen(s)); int next = 0, given = e->arg_count - at - 1; StrBuf out = {0}; bool changed = false, counted = false;
     int *uses = memset(arena_alloc(g->a, sizeof(int) * (size_t)(given + 1)), 0, sizeof(int) * (size_t)(given + 1));
-    for (const char *c = s; *c; ++c) if (*c == '{') { if (c[1] == '{') { ++c; continue; } int i = isdigit((unsigned char)c[1]) ? atoi(c + 1) : (counted = true, next++); if (i < given) ++uses[i]; }
-    if (counted && next != given && !strchr(s, '$')) { bool all = true; for (int i = 0; i < given; ++i) all &= uses[i] > 0; if (!all || next > given) return; }  /* reported by the checker */
+    for (const char *c = s; c < over; ++c) if (*c == '{') { if (c[1] == '{') { ++c; continue; } int i = isdigit((unsigned char)c[1]) ? atoi(c + 1) : (counted = true, next++); if (i < given) ++uses[i]; }
+    if (counted && next != given && !memchr(s, '$', (size_t)(over - s))) { bool all = true; for (int i = 0; i < given; ++i) all &= uses[i] > 0; if (!all || next > given) return; }  /* reported by the checker */
     next = 0;
-    while (*s) {
+    while (s < over) {
         if (*s != '{' || s[1] == '{') { sb_push_len(&out, s, *s == '{' ? 2 : 1); s += *s == '{' ? 2 : 1; continue; }
-        const char *end = strchr(s, '}');
+        const char *end = memchr(s, '}', (size_t)(over - s));
         if (!end) break;
         const char *colon = memchr(s, ':', (size_t)(end - s)), *spec = colon ? colon + 1 : end;
         int i = isdigit((unsigned char)s[1]) ? atoi(s + 1) : next++;
@@ -3666,10 +3666,10 @@ static void walk(G *g, Body *b, Expr *e, How how, bool bare);
 static void walk_text(G *g, Body *b, Expr *e) {  /* `{x}` names a variable, too */
     int at = 0; while (at < e->arg_count && at < 3 && (!e->args[at] || e->args[at]->kind != EXPR_STR)) ++at;
     if (at == e->arg_count || at == 3 || !e->args[at]->str_val) return;
-    const char *t = e->args[at]->str_val; StrBuf out = {0}; bool changed = false;
-    while (*t) {
+    const char *t = e->args[at]->str_val, *over = t + (e->args[at]->str_len ? e->args[at]->str_len : strlen(t)); StrBuf out = {0}; bool changed = false;
+    while (t < over) {
         if (*t != '{' || t[1] == '{') { int n = *t == '{' ? 2 : 1; sb_push_len(&out, t, (size_t)n); t += n; continue; }
-        const char *end = strchr(t, '}'); if (!end) { sb_push_str(&out, t); break; }
+        const char *end = memchr(t, '}', (size_t)(over - t)); if (!end) { sb_push_len(&out, t, (size_t)(over - t)); break; }
         for (sb_push_char(&out, *t++); t < end;) {
             size_t n = 0; while (t + n < end && (isalnum((unsigned char)t[n]) || t[n] == '_')) ++n;
             if (!n || isdigit((unsigned char)*t) || !(t[-1] == '{' || t[n] == '$')) { sb_push_len(&out, t, n ? n : 1); t += n ? n : 1; continue; }

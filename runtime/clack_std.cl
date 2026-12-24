@@ -114,6 +114,15 @@ extern "C" {
     #[axiom] fn clack_std_thread_cpus() -> i64;
     #[axiom] fn clack_std_thread_yield();
     #[axiom] fn clack_std_thread_name(name: &str);
+    #[axiom] fn clack_std_seat_named(name: &str);
+    #[axiom] fn clack_std_seat_mine() -> i64;
+    #[axiom] fn clack_std_seat_of(task: i64) -> i64;
+    #[axiom] fn clack_std_seat_keep(seat: i64) -> i64;
+    #[axiom] fn clack_std_seat_drop(seat: i64);
+    #[axiom] fn clack_std_seat_wake(seat: i64);
+    #[axiom] fn clack_std_seat_wait(nanos: i64);
+    #[axiom] fn clack_std_seat_id(seat: i64) -> u64;
+    #[axiom] fn clack_std_seat_name(seat: i64, out: &mut String) -> bool;
     #[axiom] fn clack_std_proc_id(what: i64) -> i64;
     #[axiom] fn clack_std_proc_exit(code: i32);
     #[axiom] fn clack_std_proc_abort();
@@ -291,12 +300,23 @@ impl Error for StripPrefixError {}
 impl Display for StripPrefixError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.show__()) } }
 impl Debug for StripPrefixError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
 
+// What a path of Windows begins with; no path has it here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Prefix { Verbatim(&OsStr), VerbatimUNC(&OsStr, &OsStr), VerbatimDisk(u8), DeviceNS(&OsStr), UNC(&OsStr, &OsStr), Disk(u8) }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefixComponent { raw: &OsStr, parsed: Prefix }
+impl PrefixComponent {
+    pub fn kind(&self) -> Prefix { self.parsed.clone() }
+    #[fresh] pub fn as_os_str(&self) -> &OsStr { std__os(self.raw.text__().to_string()) }
+}
+
 #[derive(Clone, Debug, PartialEq)]
-pub enum Component { RootDir, CurDir, ParentDir, Normal(&OsStr) }
+pub enum Component { Prefix(PrefixComponent), RootDir, CurDir, ParentDir, Normal(&OsStr) }
 
 impl Component {
     #[fresh] pub fn as_os_str(&self) -> &OsStr {
         match self {
+            Component::Prefix(p) => p.as_os_str(),
             Component::RootDir => std__os("/".to_string()),
             Component::CurDir => std__os(".".to_string()),
             Component::ParentDir => std__os("..".to_string()),
@@ -1166,6 +1186,16 @@ impl OpenOptions {
     }
 }
 
+// What `set_times` sets: a time that is not named stays as it is.
+#[derive(Clone, Copy, Debug)]
+pub struct FileTimes { accessed: Option<SystemTime>, modified: Option<SystemTime> }
+impl FileTimes {
+    pub fn new() -> FileTimes { FileTimes { accessed: None, modified: None } }
+    pub fn set_accessed(self, t: SystemTime) -> FileTimes { FileTimes { accessed: Some(t), modified: self.modified } }
+    pub fn set_modified(self, t: SystemTime) -> FileTimes { FileTimes { accessed: self.accessed, modified: Some(t) } }
+}
+impl Default for FileTimes { fn default() -> FileTimes { FileTimes::new() } }
+
 pub struct File { h: i64 }
 
 impl Handle for File { fn handle__(&self) -> i64 { self.h } }
@@ -1187,6 +1217,12 @@ impl File {
     pub fn set_permissions(&self, p: Permissions) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 0, p.mode as i64, 0)) }
     pub fn set_len(&self, n: u64) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 1, n as i64, 0)) }
     pub fn set_modified(&self, t: SystemTime) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 2, t.ns, 0)) }
+    pub fn set_times(&self, t: FileTimes) -> Result<(), Error> {
+        let mut how = 0; let mut m = 0; let mut a = 0;
+        if let Some(at) = t.modified { how |= 1; m = at.ns; }
+        if let Some(at) = t.accessed { how |= 2; a = at.ns; }
+        std__done(clack_std_fd_set(self.h, 4 + how, m, a))
+    }
     pub fn lock(&self) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 3, 0, 0)) }
     pub fn lock_shared(&self) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 3, 1, 0)) }
     pub fn unlock(&self) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 3, 2, 0)) }
@@ -1587,6 +1623,24 @@ impl Debug for NonZeroUsize { fn fmt(&self, f: &mut Formatter) -> Result<(), Fmt
 pub fn thread__sleep(d: Duration) { clack_std_time_sleep(d.secs, d.nanos); }
 pub fn thread__panicking() -> bool { clack_std_panicking() }
 pub fn thread__yield_now() { clack_std_thread_yield(); }
+// A thread as others see it: `unpark` lets its next `park` go on, also when that comes later.
+pub struct Thread { seat: i64, name: Option<String> }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ThreadId { nr: u64 }
+impl Debug for ThreadId { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("ThreadId({})", self.nr)) } }
+fn std__seated(seat: i64) -> Thread { let mut name = String::new(); let has = clack_std_seat_name(seat, &mut name); Thread { seat: seat, name: if has { Some(name) } else { None } } }
+impl Thread {
+    pub fn unpark(&self) { clack_std_seat_wake(self.seat); }
+    pub fn id(&self) -> ThreadId { ThreadId { nr: clack_std_seat_id(self.seat) } }
+    pub fn name(&self) -> Option<&str> { match &self.name { Some(n) => Some(n), None => None } }
+}
+impl Clone for Thread { fn clone(&self) -> Thread { std__seated(clack_std_seat_keep(self.seat)) } }
+impl Drop for Thread { fn drop(&mut self) { clack_std_seat_drop(self.seat); } }
+impl Debug for Thread { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("Thread {{ id: {:?}, name: {:?}, .. }}", self.id(), self.name)) } }
+pub fn thread__current() -> Thread { std__seated(clack_std_seat_mine()) }
+pub fn thread__park() { clack_std_seat_wait(-1); }
+pub fn thread__park_timeout(d: Duration) { let n = d.as_nanos(); clack_std_seat_wait(if n > 9223372036854775807 { 9223372036854775807 } else { n as i64 }); }
+impl<T> JoinHandle<T> { pub fn thread(&self) -> Thread { std__seated(clack_std_seat_of(self.raw__())) } }
 // Every thread has the same stack here, so `stack_size` changes nothing.
 pub struct Builder { name: Option<String> }
 impl Builder {
@@ -1595,11 +1649,11 @@ impl Builder {
     pub fn stack_size(self, bytes: usize) -> Builder { self }
     pub fn spawn<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(self, f: F) -> Result<JoinHandle<T>, Error> {
         let name = self.name;
-        Ok(std::thread::spawn(move || { match &name { Some(n) => { clack_std_thread_name(n); } None => {} } f() }))
+        Ok(std::thread::spawn(move || { match &name { Some(n) => { clack_std_thread_name(n); clack_std_seat_named(n); } None => {} } f() }))
     }
     pub fn spawn_scoped<T, F: FnOnce() -> T>(self, s: &Scope, f: F) -> Result<ScopedJoinHandle<T>, Error> {
         let name = self.name;
-        Ok(s.spawn(move || { match &name { Some(n) => { clack_std_thread_name(n); } None => {} } f() }))
+        Ok(s.spawn(move || { match &name { Some(n) => { clack_std_thread_name(n); clack_std_seat_named(n); } None => {} } f() }))
     }
 }
 // Threads that may use what is around them, because `scope` waits for all of them, also when something panics. `s`: how many still run, and

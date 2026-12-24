@@ -456,7 +456,11 @@ static pthread_mutex_t turns = PTHREAD_MUTEX_INITIALIZER;
 #define CLACK_TASK_GAP() ((void)0)
 #endif
 
+/* What `std::thread::Thread` names: where a thread parks. It stays as long as someone knows it, also when the thread is over. */
+typedef struct Seat { atomic_int refs; pthread_mutex_t lock; pthread_cond_t cond; bool go; uint64_t id; char *name; size_t name_len; } Seat;
+
 struct ClackTaskState {
+    _Atomic(Seat *) seat;
     pthread_mutex_t lock;       /* what it waits on */
     pthread_mutex_t done_lock;  /* done and taken */
     pthread_cond_t done_cond;
@@ -488,6 +492,7 @@ typedef struct {
     ClackEnd *ends;
     Group *building;
     char *pending;    /* an arm of join! panicked */
+    _Atomic(Seat *) seat; /* of a thread that is no task */
     jmp_buf out;
 } Self;
 
@@ -502,8 +507,40 @@ static pthread_key_t self_key;
 static pthread_once_t self_once = PTHREAD_ONCE_INIT;
 static const ClackStopOps stop_ops;
 
+static atomic_uint_fast64_t seats = 2;  /* 1 is the main thread */
+static void seat_release(Seat *t) {
+    if (!t || atomic_fetch_sub(&t->refs, 1) != 1) return;
+    pthread_cond_destroy(&t->cond);
+    pthread_mutex_destroy(&t->lock);
+    free(t->name);
+    free(t);
+}
+static bool main_thread(void) {
+#if defined(__APPLE__)
+    return pthread_main_np() != 0;
+#elif defined(__linux__)
+    return getpid() == (pid_t)syscall(SYS_gettid);
+#else
+    return false;
+#endif
+}
+/* The seat at `at`, made by whoever asks first. */
+static Seat *seat_at(_Atomic(Seat *) *at, bool of_main) {
+    Seat *t = atomic_load(at), *none = NULL;
+    if (t) return t;
+    t = clack_calloc(1, sizeof *t);
+    if (pthread_mutex_init(&t->lock, NULL) || pthread_cond_init(&t->cond, NULL)) clack_fatal("cannot set up a thread");
+    atomic_init(&t->refs, 1);
+    if (of_main) { t->id = 1; t->name = clack_calloc(1, 5); memcpy(t->name, "main", 4); t->name_len = 4; }
+    else t->id = atomic_fetch_add(&seats, 1);
+    if (atomic_compare_exchange_strong(at, &none, t)) return t;
+    seat_release(t);
+    return none;
+}
+static void self_free(void *p) { seat_release(atomic_load(&((Self *)p)->seat)); free(p); }
+
 static void make_key(void) {
-    if (pthread_key_create(&self_key, free)) clack_fatal("cannot set up tasks");
+    if (pthread_key_create(&self_key, self_free)) clack_fatal("cannot set up tasks");
     __atomic_store_n(&clack_stop_ops, &stop_ops, __ATOMIC_RELEASE);
 }
 static Self *self_get(void) { return CLACK_STOP_OPS ? pthread_getspecific(self_key) : NULL; }
@@ -712,6 +749,51 @@ static ClackTaskState *task_at(int64_t t) { return (ClackTaskState *)(intptr_t)t
 int64_t clack_std_task_keep(int64_t t) { atomic_fetch_add(&task_at(t)->refs, 1); return t; }
 void clack_std_task_drop(int64_t t) { if (t) task_release(task_at(t)); }
 void clack_std_task_abort(int64_t t) { clack_task_abort((ClackTask){task_at(t)}); }
+static Seat *seat_mine(void) { Self *s = self_make(); return s->task ? seat_at(&s->task->seat, false) : seat_at(&s->seat, main_thread()); }
+int64_t clack_std_seat_keep(int64_t h) { atomic_fetch_add(&((Seat *)(intptr_t)h)->refs, 1); return h; }
+void clack_std_seat_drop(int64_t h) { seat_release((Seat *)(intptr_t)h); }
+int64_t clack_std_seat_mine(void) { return clack_std_seat_keep((int64_t)(intptr_t)seat_mine()); }
+int64_t clack_std_seat_of(int64_t task) { return clack_std_seat_keep((int64_t)(intptr_t)seat_at(&task_at(task)->seat, false)); }
+uint64_t clack_std_seat_id(int64_t h) { return ((Seat *)(intptr_t)h)->id; }
+void clack_std_seat_named(ClackString name) {
+    Seat *t = seat_mine();
+    char *own = clack_calloc(1, name.len + 1);
+    if (name.len) memcpy(own, name.data, name.len);
+    pthread_mutex_lock(&t->lock);
+    char *was = t->name; t->name = own; t->name_len = name.len;
+    pthread_mutex_unlock(&t->lock);
+    free(was);
+}
+bool clack_std_seat_name(int64_t h, ClackString *out) {
+    Seat *t = (Seat *)(intptr_t)h;
+    pthread_mutex_lock(&t->lock);
+    bool has = t->name != NULL;
+    if (has) clack_str_push_len(out, t->name, t->name_len);
+    pthread_mutex_unlock(&t->lock);
+    return has;
+}
+void clack_std_seat_wake(int64_t h) {
+    Seat *t = (Seat *)(intptr_t)h;
+    pthread_mutex_lock(&t->lock);
+    t->go = true;
+    pthread_cond_signal(&t->cond);
+    pthread_mutex_unlock(&t->lock);
+}
+/* Until someone wakes this thread, or `ns` are over; below 0: for as long as it takes. */
+void clack_std_seat_wait(int64_t ns) {
+    Seat *t = seat_mine();
+    int64_t now = clack_time_monotonic_ns(), until = ns < 0 ? 0 : ns > INT64_MAX - now ? INT64_MAX : now + ns;
+    bool stoppable = op_stoppable();
+    if (stoppable) op_watch(&t->lock, &t->cond);
+    pthread_mutex_lock(&t->lock);
+    while (!t->go && (ns < 0 || clack_time_monotonic_ns() < until)) {
+        if (!stoppable) cond_until(&t->cond, &t->lock, until);
+        else if (!op_cond_wait(&t->cond, &t->lock, until)) break;
+    }
+    t->go = false;
+    pthread_mutex_unlock(&t->lock);
+    if (stoppable) op_unwatch();
+}
 bool clack_std_task_over(int64_t t) { return atomic_load(&task_at(t)->done); }
 int64_t clack_std_bell_new(void) {
     Bell *b = clack_calloc(1, sizeof *b);
@@ -786,6 +868,7 @@ static void task_release(ClackTaskState *t) {
     pthread_mutex_destroy(&t->lock);
     free(t->result);
     free(t->panic);
+    seat_release(atomic_load(&t->seat));
     free(t);
 }
 static void end_group(Group *g, int winner);
