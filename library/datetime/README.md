@@ -17,6 +17,7 @@ println!("{}", datetime::format_time(&now, "%Y-%m-%d %H:%M").unwrap());
 - `format_time(&t, pattern)`, `parse(text, pattern)`, `parse_with_offset`. Codes are listed in the source.
 - `civil`, `fields`, `at_utc`, `at_offset`, `add_days`, `days_between`, `weekday` (1 is Monday), `is_leap`, `days_in_month`.
 - `resolve_local`, `local_single`, `local_earliest`: daylight saving gaps and repeats.
+- `add_ms` keeps a fixed offset and finds the local one again. `since_ms` rounds down.
 - Durations are milliseconds: `seconds`, `minutes`, `hours`, `days`, `add_ms`, `since_ms`, `compare`.
 
 ## Does not do
