@@ -4190,10 +4190,10 @@ static Value expr_here(CG *g,Expr *e,Text want) {
     case EXPR_TUPLE: {
         if (!e->arg_count) return unit();
         Text args="",types="";
-        for (int i=0;i<e->arg_count;i++) {
-            Value a=part(g,e->args[i],arg(g,want,i));
-            args=join_arg(g,args,duplicate(g,a.type,a.code)); types=join_arg(g,types,a.type);
-        }
+        Value *parts=arena_alloc(&g->mem,sizeof(*parts)*(size_t)e->arg_count);
+        for (int i=0;i<e->arg_count;i++) parts[i]=part(g,e->args[i],arg(g,want,i));
+        for (int i=e->arg_count;i-->0;) if (parts[i].movable || one_only(g,parts[i].type)) parts[i]=transfer(g,parts[i]); else parts[i].code=duplicate(g,parts[i].type,parts[i].code);
+        for (int i=0;i<e->arg_count;i++) { args=join_arg(g,args,parts[i].code); types=join_arg(g,types,parts[i].type); }
         return tmp(g,canon(g,fmt(g,"Tuple<%s>",types)),fmt(g,"{ %s }",args));
     }
     case EXPR_BLOCK:case EXPR_UNSAFE:case EXPR_IF:case EXPR_MATCH:case EXPR_WHILE:case EXPR_LOOP:case EXPR_FOR: {
