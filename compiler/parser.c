@@ -353,6 +353,7 @@ static void trait_list(Parser *p, TypeExpr *into) {
         if (i && clack_callable(into->args[i])) { TypeExpr *t = into->args[0]; into->args[0] = into->args[i]; into->args[i] = t; }  /* `Send + Fn()` */
     }
 }
+static Expr *braced_expr(Parser *p);
 static void type_args(Parser *p, TypeExpr *type) {
     if (kind(p) == TOK_SHL) split_token(p, TOK_LT); else expect(p, TOK_LT);  /* `Vec<<T as Trait>::Item>` */
     while (!angle_end(p)) {
@@ -366,6 +367,9 @@ static void type_args(Parser *p, TypeExpr *type) {
         } else if (kind(p) == TOK_INT_LIT) {  /* what a `const N: usize` stands for */
             arg = NEW(p, TypeExpr); char *n = arena_alloc(p->arena, 24);
             *arg = (TypeExpr){.kind = TY_NAMED, .span = here(p), .name = n}; snprintf(n, 24, "%lld", (long long)take(p)->int_val);
+        } else if (kind(p) == TOK_LBRACE) {  /* `Buf<{ N + 1 }>` */
+            arg = NEW(p, TypeExpr); *arg = (TypeExpr){.kind = TY_NAMED, .span = here(p), .name = "this one", .array_len = -1}; arg->length = braced_expr(p);
+            APPEND(p, p->module->arrays, p->module->array_count, arg);
         } else arg = parse_type(p);
         APPEND(p, type->args, type->arg_count, arg);
         if (!eat(p, TOK_COMMA)) break;
@@ -426,11 +430,14 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->inner = parse_type(p);
         if (eat(p, TOK_SEMI)) {
             ty->kind = TY_ARRAY;
-            if (kind(p) == TOK_INT_LIT) ty->array_len = take(p)->int_val;
+            if (kind(p) == TOK_INT_LIT && look(p, 1)->kind == TOK_RBRACKET) ty->array_len = take(p)->int_val;
             else if (kind(p) == TOK_IDENT && look(p, 1)->kind == TOK_RBRACKET && is_param(p, text(p, look(p, 0)))) {
                 TypeExpr *n = NEW(p, TypeExpr); *n = (TypeExpr){.kind = TY_PARAM, .span = here(p)}; n->name = name(p); APPEND(p, ty->args, ty->arg_count, n);
             }
-            else { ty->array_len = -1; ty->name = path_name(p); APPEND(p, p->module->arrays, p->module->array_count, ty); }
+            else {
+                ty->array_len = -1; ty->length = expression(p); APPEND(p, p->module->arrays, p->module->array_count, ty);
+                const Expr *n = ty->length; ty->name = (n->kind == EXPR_IDENT || n->kind == EXPR_PATH) && n->str_val ? n->str_val : "this one";
+            }
         }
         expect(p, TOK_RBRACKET);
     } else if (kind(p) == TOK_FN || kind(p) == TOK_LPAREN) {
@@ -1039,14 +1046,14 @@ static void inner_item(Parser *p) {
 static void statements(Parser *p, Expr *e);
 static void drop_statements(Parser *p);
 static void items_until_end(Parser *p, Item ***list, int *count);
-typedef struct Mark { int parts, types, arrays, paths, pats, diags, errors, warnings; ClackMacro *macros; Inner *inner; } Mark;
+typedef struct Mark { int parts, types, arrays, repeats, paths, pats, diags, errors, warnings; ClackMacro *macros; Inner *inner; } Mark;
 static Mark mark_here(const Parser *p) {
     const ModuleAst *m = p->module;
-    return (Mark){p->part_count, m->type_count, m->array_count, m->path_count, m->pat_count, p->diags->count, p->diags->error_count, p->diags->warning_count, p->macros, p->inner};
+    return (Mark){p->part_count, m->type_count, m->array_count, m->repeat_count, m->path_count, m->pat_count, p->diags->count, p->diags->error_count, p->diags->warning_count, p->macros, p->inner};
 }
 static void forget(Parser *p, Mark k) {
     ModuleAst *m = p->module;
-    p->part_count = k.parts; m->type_count = k.types; m->array_count = k.arrays; m->path_count = k.paths; m->pat_count = k.pats;
+    p->part_count = k.parts; m->type_count = k.types; m->array_count = k.arrays; m->repeat_count = k.repeats; m->path_count = k.paths; m->pat_count = k.pats;
     p->diags->count = k.diags; p->diags->error_count = k.errors; p->diags->warning_count = k.warnings;
     p->macros = k.macros; p->inner = k.inner;
 }
@@ -1369,6 +1376,7 @@ static Expr *array(Parser *p) {
             e->arg_count = 0;
             e->lhs = first;
             e->rhs = expression(p);
+            if (e->rhs->kind != EXPR_INT && !(e->rhs->kind == EXPR_IDENT && e->rhs->str_val && is_param(p, e->rhs->str_val))) APPEND(p, p->module->repeats, p->module->repeat_count, e);
             expect(p, TOK_RBRACKET);
         } else {
             if (eat(p, TOK_COMMA)) arguments(p, e, TOK_RBRACKET);

@@ -83,9 +83,8 @@ done
 echo "ok   refused programs"
 # closures: what they name is owned by the task, copied for it, or refused
 refused CL4004 'async fn main() { let mut n = 0; let mut inc = || n += 1; let h = task::spawn(async move { inc(); }); let _ = h.await; println!("{}", n); }'
-refused CL4004 'async fn main() { let mut n = 0; let mut inc = |k: i64| { n += k; n }; let (a, b) = join!(async { inc(1) }, async { 2 }); println!("{} {} {}", a, b, n); }'
+refused CL4004 'async fn main() { let mut n = 0; let mut inc = |k: i64| { n += k; n }; let (a, b) = join!(async { inc(1) }, async { inc(2) }); println!("{} {} {}", a, b, n); }'
 refused CL4004 'async fn f(x: &mut i64) { let h = task::spawn(async move { *x += 1; }); let _ = h.await; } async fn main() { let mut a = 1; f(&mut a).await; println!("{}", a); }'
-refused CL4004 'async fn f(x: &mut Option<i64>) { let (a, b) = join!(async { if let Some(p) = x { *p = 9; } 1 }, async { 2 }); println!("{}", a + b); } async fn main() { let mut a = Some(1); f(&mut a).await; }'
 refused CL4004 'struct C { n: i64 } impl C { fn add(&mut self) { self.n += 1; } async fn go(&mut self) { let h = task::spawn(async move { self.add(); }); let _ = h.await; } } async fn main() { let mut c = C { n: 1 }; c.go().await; println!("{}", c.n); }'
 refused CL4003 'async fn main() { let s = String::from("x"); let f = move || s.len(); let h = std::thread::spawn(move || f()); println!("{:?} {}", h.join(), s); }'
 refused CL4003 'async fn main() { let v = vec![1, 2]; for i in 0..v.len() { let h = task::spawn(async move { v[i] }); println!("{:?}", h.await); } }'

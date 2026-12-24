@@ -35,7 +35,7 @@ static bool open_windows(Parser *p, Expr *b, Expr *e) {
     return any;
 }
 typedef struct { Expr *call; Pattern *pat; } Chunks;
-static bool in_pieces(const Expr *e) { return e && e->kind == EXPR_METHOD_CALL && e->arg_count == 1 && (!strcmp(e->method_name, "chunks_mut") || !strcmp(e->method_name, "chunks_exact_mut")); }
+static bool in_pieces(const Expr *e) { return e && e->kind == EXPR_METHOD_CALL && e->arg_count == 1 && (!strcmp(e->method_name, "chunks_mut") || !strcmp(e->method_name, "chunks_exact_mut") || !strcmp(e->method_name, "rchunks_mut")); }
 static Chunks chunks_in(Expr *e, Pattern *pat) {
     static const char *const same[] = {"skip", "take", "rev", "step_by", "into_iter", NULL};
     if (!e || e->kind != EXPR_METHOD_CALL || e->of_range) return (Chunks){0};
@@ -52,7 +52,7 @@ static Expr *loop_in_windows(Parser *p, Expr *e, Pattern *apart) {
     Span at = e->span; Expr *b = node(p, EXPR_BLOCK, at), *body = node(p, EXPR_BLOCK, at); bool any = !(e->for_iter->kind == EXPR_UNARY) && open_windows(p, b, e->for_iter);
     Pattern *pat = apart ? apart : plain_pattern(p, e->for_var, false, at);
     for (Chunks c; (c = chunks_in(e->for_iter, pat)).call; any = true) {
-        Expr *on = receiver_of(c.call); bool exact = strcmp(c.call->method_name, "chunks_mut") != 0;
+        Expr *on = receiver_of(c.call); bool exact = !strcmp(c.call->method_name, "chunks_exact_mut"), back = *c.call->method_name == 'r';
         char *all = temporary(p, "all"), *size = temporary(p, "size"), *count = temporary(p, "count"), *i = temporary(p, "at"), *to = temporary(p, "to");
         if (on->of_range) { Expr *part = lent_as(p, on, true, at); part->of_range = true; open_window(p, b, part); set_down(p, b, all, false, part, at); }
         else set_down(p, b, all, false, lent_as(p, on, true, at), at);
@@ -67,7 +67,11 @@ static Expr *loop_in_windows(Parser *p, Expr *e, Pattern *apart) {
             over->cond = of_two(p, TOK_GT, named(p, to, at), length_of(p, all, at), at); APPEND(p, then->stmts, then->stmt_count, s); over->then_branch = then;
             APPEND(p, body->stmts, body->stmt_count, t);
         }
-        Pattern *was = NEW(p, Pattern); *was = *c.pat; Expr *w = window(p, body, all, from, named(p, to, at), at);
+        if (back) {  /* the same, counted from the end */
+            char *first = temporary(p, "from"); set_down(p, body, first, false, of_two(p, TOK_MINUS, length_of(p, all, at), named(p, to, at), at), at);
+            end = of_two(p, TOK_MINUS, length_of(p, all, at), from, at); from = named(p, first, at);
+        } else end = named(p, to, at);
+        Pattern *was = NEW(p, Pattern); *was = *c.pat; Expr *w = window(p, body, all, from, end, at);
         APPEND(p, body->stmts, body->stmt_count, let(p, was, w, at));
         *c.pat = *plain_pattern(p, i, false, at);
         Expr *range = node(p, EXPR_RANGE, at); range->op = TOK_DOTDOT; range->lhs = whole_number(p, 0, at); range->rhs = named(p, count, at); *c.call = *range;

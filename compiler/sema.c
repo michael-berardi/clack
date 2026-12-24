@@ -359,7 +359,7 @@ static char *type_inner(Sema *s,TypeExpr *t) {
     case TY_NAMED: return eq(t->name,"Self") && s->self ? s->self : t->name;
     case TY_REF: return wrap(s,t->is_mut?"&mut ":"&",type(s,t->inner),"");
     case TY_ARRAY: {
-        if (t->array_len<0) error(s,"CL3003",t->span,"the length of an array is a number, or a constant of the same file that is one",t->name);
+        if (t->array_len<0) error(s,"CL3003",t->span,"the length of an array is made of numbers and constants here",t->name);
         TypeExpr *n=t->arg_count?t->args[0]:NULL; while (n && n->kind==TY_INFER) n=n->inner;  /* generic.c has the length there */
         char end[40]; snprintf(end,sizeof(end),";%lld]",n && n->kind==TY_NAMED && isdigit((unsigned char)*n->name)?atoll(n->name):(long long)t->array_len);
         return wrap(s,"[",type(s,t->inner),end);
@@ -534,6 +534,14 @@ static bool lent_literal(Sema *s,Expr *e,char *want) {
 }
 static void check_type(Sema *s,Expr *e,char *want,char *got) {
     if (!e || s->too_deep || unknown(want)) return;
+    if (*want=='[' && got && !strncmp(got,"Vec",3) && (e->kind==EXPR_METHOD_CALL || e->kind==EXPR_CALL)) {  /* `5u64.to_be_bytes()` */
+        const Expr *f=e->callee?e->callee:e->lhs,*on=e->kind==EXPR_METHOD_CALL?f:e->arg_count?e->args[0]:NULL; const char *n=e->kind==EXPR_METHOD_CALL?ename(e):f?ename((Expr *)f):NULL,*t=on?on->resolved_type:NULL;
+        if (n && (strstr(n,"to_be_bytes") || strstr(n,"to_le_bytes") || strstr(n,"to_ne_bytes"))) {
+            char end[8]; while (t && *t=='&') t++;
+            snprintf(end,sizeof(end),";%d]",eq(t,"f64")?8:eq(t,"f32")?4:int_width(t)/8);
+            if (!strncmp(want,"[u8;",4) && eq(want+3,end)) return;
+        }
+    }
     if (got && eq(want,"&Vec") && !strncmp(got,"&[",2)) return;  /* a part of a list beside all of it; code generation knows what is in them */
     if (*want=='&' && got && *got=='&' && !eq(want,got) && (integer(deref(want)) || eq(deref(want),"f32")) && lent_literal(s,e,want)) {
         /* What the other branches give still has to fit. */
@@ -597,6 +605,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
         return;
     }
     if (unknown(got)||eq(want,got)) return;
+    { const char *a=want,*b=got; while (*a=='&' && *b=='&' && (strncmp(a,"&mut ",5) || !strncmp(b,"&mut ",5))) { a=deref((char *)a); b=deref((char *)b); } if (a!=want && !want_fixed_arr && unknown(b)) return; }  /* `&mut &_` */
     if (*want!='&' && eq(got,"&mut _")) return;  /* the variable of a loop over `&mut v`: read as what it refers to */
     /* A reference to something whose type is not known here, such as an element: code generation knows, and checks (refers_to). */
     if (!want_fixed_arr && *want=='&' && *got=='&' && unknown(deref(got)) && (strncmp(want,"&mut ",5) || !strncmp(got,"&mut ",5))) return;
@@ -674,7 +683,6 @@ static bool takes_one(Sema *s,const char *n) {
     return m->takers[at]!=NULL;
 }
 static bool const_named(Sema *s,const char *name) { return name && resolve(s,s->p->all_consts,s->p->const_count,NULL,name).fits; }
-static TypeExpr *matched(Sema *,Expr *);
 static void bind(Sema *s,char *name,char *t,Span sp,bool mut) {
     if (!name || eq(name,"_")) return;
     if (s->contract) {
@@ -862,12 +870,21 @@ static void constant_pattern(Sema *s,Pattern *p) {
     if (f.fits==1 && f.item->kind==ITEM_CONST && f.item->init_expr) as_pattern(s,p,f.item->init_expr,f.item,0);
 }
 static bool in_program(Sema *,const char *);
+static bool library_type(const char *);
+/* A type that generic.c found out, as the checks here write it; "_" where that has another name by now, as a `Receiver<T>` of one T has. */
+static bool said_so(const TypeExpr *t) {
+    while (t && (t->kind==TY_REF || (t->kind==TY_INFER && t->inner))) t=t->inner;
+    if (!t || (t->kind!=TY_NAMED && t->kind!=TY_ARRAY && t->kind!=TY_SLICE && t->kind!=TY_TUPLE && t->kind!=TY_FN)) return false;
+    if ((t->kind==TY_ARRAY || t->kind==TY_SLICE) && !said_so(t->inner)) return false;
+    return t->kind!=TY_NAMED || !t->arg_count || (library_type(t->name) && !strstr(t->name,"__"));
+}
+static char *type_said(Sema *s,TypeExpr *t) { return said_so(t)?type(s,t):"_"; }
 /* `full`: all of the type, where it is known; `t` leaves out what is in an Option or a tuple. */
 static TypeExpr *found_out(TypeExpr *t) { while (t && t->kind==TY_INFER) t=t->inner; return t; }
 static void pattern(Sema *s,Pattern *p,char *t,TypeExpr *full,bool matching,bool mut) {
     if (!p || !enter(s,p->span)) return;
     full=found_out(full);
-    if (full && (!t || eq(t,"_"))) t=type(s,full);
+    if (full && (!t || eq(t,"_"))) t=type_said(s,full);
     TypeExpr *inside=full; while (inside && inside->kind==TY_REF) inside=found_out(inside->inner);
     if (matching) constant_pattern(s,p);
     bool lent=t && !strncmp(t,"&mut ",5) && !shared_way(t);  /* seen through a `&mut`, each part is one as well */
@@ -938,7 +955,7 @@ static void pattern(Sema *s,Pattern *p,char *t,TypeExpr *full,bool matching,bool
             char *sub="_"; TypeExpr *all=NULL;
             if (p->kind==PAT_TUPLE && inside && inside->kind==TY_TUPLE && i<inside->arg_count) all=inside->args[i];
             else if (!v && !st && !i && inside && inside->kind==TY_NAMED && (eq(inside->name,"Option") || eq(inside->name,"Result"))) { int at=eq(last(variant(p)),"Err"); if (at<inside->arg_count) all=inside->args[at]; }
-            if (all) sub=type(s,all);
+            if (all) sub=type_said(s,all);
             if (v && i<v->tuple_count) sub=type(s,v->tuple_types[i]);
             if (v && p->field_names) for (int j=0;j<v->struct_field_count;j++)
                 if (eq(v->struct_fields[j].name,p->field_names[i])) sub=type(s,v->struct_fields[j].type);
@@ -2030,7 +2047,7 @@ static char *block(Sema *s,Expr *e) {
             char *decl=st->let_type?type(s,st->let_type):init;
             to_make(s,st->let_init,st->let_type,false);
             check_type(s,st->let_init,decl,init);
-            pattern(s,st->let_pat,unknown(decl)?init:decl,st->let_pat && st->let_pat->kind!=PAT_IDENT?matched(s,st->let_init):NULL,false,st->let_mut);
+            pattern(s,st->let_pat,unknown(decl)?init:decl,st->parted,false,st->let_mut);
             if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && !covers(s,&st->let_pat,1,unknown(decl)?init:decl,st->let_init?st->let_init->known:NULL,NULL,0))
                 error(s,"CL3004",st->let_pat->span,"this pattern does not match every value; use `let .. else`, `if let` or `match`",NULL);
             bool any=false;
@@ -2264,7 +2281,7 @@ static char *infer(Sema *s,Expr *e) {
         bool has_guard=false, has_unguarded_catchall=false, open=true;
         a=visit(s,e->cond?e->cond:e->lhs); b="!";
         for (int i=0;i<e->arm_count;i++) {
-            MatchArm *arm=&e->arms[i]; pattern(s,arm->pat,a,matched(s,e->cond?e->cond:e->lhs),true,false);
+            MatchArm *arm=&e->arms[i]; pattern(s,arm->pat,a,e->parted,true,false);
             Expr *over=e->cond?e->cond:e->lhs;  /* `match &mut r` of an r that is a shared reference: its parts cannot be changed */
             if (over && !strncmp(a,"&mut ",5) && shared_way(a)) for (Binding *b=s->env;b!=save;b=b->next) b->shared=true;
             if (arm->guard) has_guard=true;
@@ -2813,6 +2830,7 @@ static void uses_exist(Sema *s) {
 static void declared_alike(Sema *s) {
     for (int i=0;i<s->declared_count;i+=2) if (!same_signature(s,s->declared[i],s->declared[i+1])) duplicate(s,s->declared[i+1]->span,s->declared[i+1]->name);
 }
+static bool worked_out(Sema *,const Item *,const Expr *,int64_t *,int);
 static void one_name_each(Sema *s) {
     sync_types(s);
     types_of_packages(s);
@@ -2827,6 +2845,8 @@ static void one_name_each(Sema *s) {
             const char *n=last(t->name);
             Item *it=type_named(s,n),*a=it?NULL:alias_named(s,n);
             if (a && t->arg_count && !a->generic_count) a=NULL;
+            int64_t many; Item in={.module=(char *)stands_in(s->p->modules[i],t->span)}; Expr of={.kind=EXPR_IDENT,.str_val=t->name,.span=t->span};
+            if (!it && !a && n==t->name && !t->arg_count && !library_type(n) && worked_out(s,&in,&of,&many,0)) { char *c=arena_alloc(s->a,24); snprintf(c,24,"%lld",(long long)many); t->name=c; break; }  /* `Buf<LEN>` */
             if (it) t->name=it->name;
             else if (!a && !library_type(n) && (n==t->name || in_program(s,t->name))) error(s,"CL3003",t->span,"there is no type of this name",n);
             if (!a) break;
@@ -3017,9 +3037,28 @@ static bool worked_out(Sema *s,const Item *in,const Expr *e,int64_t *n,int depth
     if (!e || depth>32) return false;
     if (e->kind==EXPR_INT || e->kind==EXPR_CHAR) { *n=e->int_val; return true; }
     if (e->kind==EXPR_BLOCK && !e->stmt_count) return worked_out(s,in,e->tail_expr,n,depth+1);
+    if (e->kind==EXPR_PATH && e->path_len>1 && integer(e->path_segs[e->path_len-2])) {
+        const char *t=e->path_segs[e->path_len-2],*what=e->path_segs[e->path_len-1]; int w=int_width(t);
+        if (eq(what,"BITS")) { *n=w; return true; }
+        if ((!eq(what,"MAX") && !eq(what,"MIN")) || w>64 || (w==64 && *t=='u' && eq(what,"MAX"))) return false;
+        int64_t top=*t=='u'?(int64_t)((1ull<<w)-1):(int64_t)((1ull<<(w-1))-1); *n=eq(what,"MAX")?top:*t=='u'?0:-top-1; return true;
+    }
     if (e->kind==EXPR_IDENT || e->kind==EXPR_PATH) {
         Expr of=*e; Item *c=generic_const(s,in,&of);
         return c && c->kind==ITEM_CONST && worked_out(s,c,c->init_expr,n,depth+1);
+    }
+    if (e->kind==EXPR_CALL && !e->arg_count) {  /* `size_of::<u64>()` */
+        const Expr *f=e->callee?e->callee:e->lhs; TypeExpr *of=f && f->targ_count==1?f->targs[0]:e->targ_count==1?e->targs[0]:NULL;
+        if (!f || !eq(ename((Expr *)f),"size_of") || !of || of->kind!=TY_NAMED || of->raw) return false;
+        *n=integer(of->name)?int_width(of->name)/8:eq(of->name,"f64")?8:eq(of->name,"f32") || eq(of->name,"char")?4:eq(of->name,"bool")?1:0;
+        return *n>0;
+    }
+    if (e->kind==EXPR_CAST && operand((Expr *)e)->kind==EXPR_PATH && operand((Expr *)e)->path_len>1) {  /* `Kind::Count as usize` */
+        const Expr *of=operand((Expr *)e);
+        for (int i=0;i<s->p->enum_count;i++) for (int k=0;eq(s->p->all_enums[i]->name,of->path_segs[of->path_len-2]) && k<s->p->all_enums[i]->variant_count;k++) {
+            const Item *en=s->p->all_enums[i]; if (!eq(en->variants[k].name,of->path_segs[of->path_len-1])) continue;
+            *n=cut_to(e->cast_type?e->cast_type->name:NULL,en->numbered?en->variants[k].number:k); return e->cast_type && integer(e->cast_type->name);
+        }
     }
     if (e->kind==EXPR_CAST) {
         if (!worked_out(s,in,operand((Expr *)e),n,depth+1) || !e->cast_type || !e->cast_type->name || !integer(e->cast_type->name)) return false;
@@ -3053,6 +3092,30 @@ static void numbers(Sema *s) {
             v->number=next;
             for (int j=0;j<k;j++) if (it->variants[j].number==next) { error(s,"CL3002",v->span,"two variants have the same number",v->name); break; }
             next=(int64_t)((uint64_t)next+1);
+        }
+    }
+    s->fn=NULL; s->env=NULL; s->mod_name=NULL;
+}
+/* The lengths of arrays, as numbers from here on, and constants that are made of others. */
+static void lengths(Sema *s) {
+    for (int i=0;i<s->p->const_count;i++) {
+        Item *c=s->p->all_consts[i]; int64_t n; TypeExpr *t=c->value_type;
+        if (c->kind!=ITEM_CONST || !c->init_expr || c->init_expr->kind==EXPR_INT || !t || t->kind!=TY_NAMED || !integer(t->name) || t->raw) continue;
+        if (!worked_out(s,c,c->init_expr,&n,0) || n<0 || cut_to(t->name,n)!=n) continue;
+        Expr *is=arena_alloc(s->a,sizeof(*is)); *is=(Expr){.kind=EXPR_INT,.int_val=n,.num_suffix=t->name,.span=c->init_expr->span}; c->init_expr=is;
+    }
+    for (int i=0;i<s->p->module_count;i++) {
+        ModuleAst *m=s->p->modules[i]; int64_t n; Item in={0};
+        for (int j=0;j<m->array_count;j++) {
+            TypeExpr *t=m->arrays[j]; if (t->array_len>=0 || !t->length) continue;
+            in.module=(char *)stands_in(m,t->span);
+            if (worked_out(s,&in,t->length,&n,0) && n>=0) { t->array_len=n; if (t->kind==TY_NAMED) { t->name=arena_alloc(s->a,24); snprintf(t->name,24,"%lld",(long long)n); t->array_len=0; } }
+            else if (t->kind==TY_NAMED) error(s,"CL3003",t->span,"this is made of numbers and constants here",NULL);
+        }
+        for (int j=0;j<m->repeat_count;j++) {
+            Expr *e=m->repeats[j]; in.module=(char *)stands_in(m,e->span);
+            if (!worked_out(s,&in,e->rhs,&n,0) || n<0) continue;
+            Expr *many=arena_alloc(s->a,sizeof(*many)); *many=(Expr){.kind=EXPR_INT,.int_val=n,.num_suffix="usize",.span=e->rhs->span}; e->rhs=many;
         }
     }
     s->fn=NULL; s->env=NULL; s->mod_name=NULL;
@@ -3129,7 +3192,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     ordering(&s);
     unique_names(&s);
     one_name_each(&s); declared_alike(&s); uses_exist(&s);
-    serde_names(&s); numbers(&s);
+    serde_names(&s); numbers(&s); lengths(&s);
     if (abstract && !diags->error_count) {
         const GenericHost host={&s,generic_fn,generic_const,generic_c,s.aliases};
         s.settled=true; clack_generics(arena,ss,out_prog,&host,diags);

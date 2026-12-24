@@ -1,0 +1,1 @@
+const N: usize = 4; struct S { a: [u8; N + 1], b: [u8; 2 * N], c: [i32; { N - 1 }] } fn main() { let s = S { a: [0; N + 1], b: [0; 2 * N], c: [7; N - 1] }; println!("{} {} {:?}", s.a.len(), s.b.len(), s.c); let v: [u8; 1 << 3] = [1; 8]; println!("{:?}", v); }

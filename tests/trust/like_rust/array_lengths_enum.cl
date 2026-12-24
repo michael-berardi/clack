@@ -1,0 +1,1 @@
+#[derive(Clone, Copy)] enum E { A, B, Count } const NAMES: [&str; E::Count as usize] = ["a", "b"]; struct S { n: [u32; E::Count as usize] } fn main() { let mut s = S { n: [0; E::Count as usize] }; s.n[E::B as usize] += 2; println!("{:?} {}", s.n, NAMES[E::A as usize]); }

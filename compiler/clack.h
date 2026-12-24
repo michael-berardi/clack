@@ -285,6 +285,7 @@ struct TypeExpr {
     int arg_count;
     TypeExpr *inner;
     int64_t array_len;
+    Expr *length;           /* `[T; N + 1]`, until sema.c has worked it out */
     TypeExpr *of_trait;
     struct Item *item;
     bool lasts;             /* `&'static T` */
@@ -516,6 +517,7 @@ struct Expr {
     TypeExpr **targs;      /* `f::<A, B>` */
     int targ_count;
     TypeExpr *known;       /* what generic.c found it to be */
+    TypeExpr *parted;      /* of a match: the whole type of what it looks at, as later stages have it */
     bool as_plain;         /* a number that is matched behind a `&`: `known` is the reference, and later stages have the number */
     struct Site *site;     /* and what it stands for */
     struct Item *means;    /* the method that is called, where generic.c knows it */
@@ -554,6 +556,7 @@ struct Stmt {
     Expr *expr;
     bool has_semi;
     Item *item;
+    TypeExpr *parted;      /* the whole type of what `let_pat` takes apart, as later stages have it */
 };
 
 typedef enum ItemKind {
@@ -697,6 +700,8 @@ struct Item {
 typedef struct ModuleAst {
     TypeExpr **arrays;      /* `[T; N]` with a name for its length */
     int array_count;
+    Expr **repeats;         /* `[x; N]`, where N is no number */
+    int repeat_count;
     int file_id;
     char *name;
     Attr *inner_attrs;
