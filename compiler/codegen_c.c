@@ -23,7 +23,7 @@ typedef struct Drop {
     int depth;   /* the C block it is declared in */
     bool tmp;
 } Drop;
-struct Jump { bool left; /* some `break` leaves it */ Expr *of, *bare; struct Jump *up; Drop *mark; Text out, on, want; Value result; };
+struct Jump { bool left; /* some `break` leaves it */ Expr *of, *bare; struct Jump *up; Drop *mark; Text out, on, want; Value result; struct Binding *vars; int born; };
 typedef struct Glue {
     Text type, name;
     int does;
@@ -72,6 +72,7 @@ typedef struct {
     size_t proof_cap;
     Text owner, ret;
     Text result_name, out_label, leaving;  /* where a `return` puts its value and goes: those of the function, or of a closure written out in it */
+    struct Binding *return_vars; int return_born; bool in_here;  /* what there was before the closure or block that `return` leaves */
     int indent, serial, eq_depth, loops;
     bool header, needs_rt, failed, has_return;
     Open *open;
@@ -98,6 +99,11 @@ typedef struct {
     Value *shown;       /* what the text being formatted shows, for a width that is one of them */
     int shown_count;
     Span shown_at;
+    /* `root`, a variable that holds a copy where the checks before saw a reference, was lent without a word to `holder`; to the value at hand if that is NULL. */
+    struct Lend { Text holder, root; int born; /* for a temporary */ struct Lend *next; } *lends, *lends_from;  /* the value at hand starts at the second one */
+    int births;  /* how many temporaries so far */
+    bool json_aside;  /* a `Json` shares what it holds, but never points to a variable */
+    bool written;  /* .. with a `&` in the program */
 } CG;
 
 static bool eq(Text a, Text b) { return a && b && !strcmp(a,b); }
@@ -613,6 +619,7 @@ static Value block(CG *g,Expr *e,Text expected);
 static Text local_at(CG *g,Value x);
 static Value macro_call(CG *g,Expr *e,Text expected);
 static bool lent_mut(Expr *e,Value v);
+static bool has_refs(CG *g,Text t,int deep);
 static bool a_place(Expr *e);
 static Value pointed(CG *g,Value v);
 static void do_return(CG *g,Value x);
@@ -870,6 +877,45 @@ static bool narrower(Text to,Text from) {
     if (open_itself(to) || open_itself(from) || !(integer(to) || floating(to)) || !(integer(from) || floating(from))) return false;
     return floating(from)?!floating(to) || width(from)>width(to):!floating(to) && width(from)>width(to);
 }
+static bool lent_already(CG *g,Text holder,Text root) {
+    for (struct Lend *l=g->lends;l;l=l->next) if (l->root && l->holder && eq(l->holder,holder) && eq(l->root,root)) return true;
+    return false;
+}
+static bool points(CG *g,Text t) { g->json_aside=true; bool yes=has_refs(g,t,0); g->json_aside=false; return yes; }
+/* The value at hand goes to `holder`, or with NULL is done with. */
+static void lent_to(CG *g,Text holder) {
+    for (struct Lend *l=g->lends;l && l!=g->lends_from;l=l->next) if (l->root && !l->holder) { if (holder && !lent_already(g,holder,l->root)) l->holder=holder; else l->root=NULL; }
+}
+static void lend(CG *g,Text root,int born) { struct Lend *l=arena_alloc(&g->mem,sizeof(*l)); *l=(struct Lend){NULL,root,born,g->lends}; g->lends=l; }
+/* What is read from `holder` rests on what that does. */
+static void lent_by(CG *g,Text holder) { for (struct Lend *l=g->lends;l;l=l->next) if (l->root && l->holder && eq(l->holder,holder)) lend(g,l->root,l->born); }
+/* The address of a part of the variable e starts at is taken. */
+static void lends(CG *g,Expr *e,bool written) {
+    while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX)) e=e->lhs?e->lhs:e->callee;
+    if (!e || e->kind!=EXPR_IDENT || e->path_len>1) return;
+    Value v=lookup(g->vars,path(g,e));
+    if (!v.code || !v.type || *v.type=='&' || !starts(v.code,"v_")) return;
+    if (!written || e->window || (e->resolved_type && *e->resolved_type=='&' && !eq(e->resolved_type,"&str"))) lend(g,v.code,0);
+}
+static void lends_done(CG *g,Text holder) { for (struct Lend *l=g->lends;l;l=l->next) if (l->holder && eq(l->holder,holder)) l->root=NULL; }
+/* The names since `scope` end here: nothing that stays may rest on one of them. `all`: the value at hand, of type t, is all that stays. */
+static void lends_end(CG *g,Binding *scope,int born,Text t,Span at,bool all) {
+    if (g->lends && (!t || empty(t) || !points(g,t))) lent_to(g,NULL);
+    if (g->lends) for (Binding *b=g->vars;b && b!=scope;b=b->next) for (struct Lend *l=g->lends;l;l=l->next) {
+        if (!l->root || !eq(l->root,b->val.code)) continue;
+        bool stays=!l->holder;
+        if (!stays && !all) { stays=true; for (Binding *h=g->vars;h && h!=scope;h=h->next) if (eq(h->val.code,l->holder)) stays=false; }
+        if (stays) error(g,at,fmt(g,"`%s` is a copy that ends here, and a reference to it would stay: write `&` and the place it comes from, or `.clone()`",b->name));
+        if (!all) l->root=NULL;
+    }
+    for (struct Lend *l=g->lends;l;l=l->next) if (l->root && l->born>born) {
+        bool stays=!l->holder;
+        if (!stays && !all) { stays=true; for (Binding *h=g->vars;h && h!=scope;h=h->next) if (eq(h->val.code,l->holder)) stays=false; }
+        if (stays) error(g,at,"this is a copy that ends here, and a reference to it would stay: write `&` and the place it comes from, or `.clone()`");
+        l->root=NULL;
+    }
+    if (!all && g->lends) for (Binding *h=g->vars;h && h!=scope;h=h->next) lends_done(g,h->val.code);
+}
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
     bool lent=x.given && *t=='&' && *x.type!='&' && (option(x.type) || result(x.type));  /* a library value, without a `&` */
@@ -891,8 +937,9 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
             return x;
         }
         if (!refers_to(g,canon(g,t+strspn(t,"&")),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
-        if (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && e->kind!=EXPR_UNARY)) x=copy(g,x);
+        if (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && e->kind!=EXPR_UNARY)) { x=copy(g,x); if (starts(x.code,"cl_t")) lend(g,x.code,++g->births); }
         if (x.fixed || strstr(x.code,"cl_t")) g->lent_tmp=true;
+        lends(g,e,g->written);
         return val(eq(t,"&_")?fmt(g,"&%s",x.type):t,fmt(g,"&(%s)",x.code));
     }
     x=deref(g,x);
@@ -917,7 +964,12 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (!refers_to(g,canon(g,t),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
     return x;
 }
-static Value eval(CG *g,Expr *e,Text t) { return adapt(g,expr(g,e,t),t,e); }
+static Value eval(CG *g,Expr *e,Text t) {
+    struct Lend *before=g->lends;
+    Value x=adapt(g,expr(g,e,t),t,e);
+    if (g->lends!=before && !empty(x.type) && !points(g,x.type)) for (struct Lend *l=g->lends;l && l!=before;l=l->next) if (!l->holder) l->root=NULL;
+    return x;
+}
 /* Whether a type of the program has a method with this name (`changing`: one that can change or take what it is called on). */
 static bool own_method(CG *g,Text name,bool changing) {
     for (int i=0;i<g->p->impl_count;i++) for (int j=0;j<g->p->all_impls[i]->method_count;j++) {
@@ -1239,11 +1291,18 @@ static Value index_expr(CG *g,Expr *e,Expr *store_rhs,TokenKind store_op);
 /* The type of an expression that is generated later: worked out here, and the code thrown away. */
 static Text type_of(CG *g,Expr *e) {
     StrBuf unused={0},*out=g->out; Drop *drops=g->drops; DiagList *diags=g->diags; bool failed=g->failed;
+    struct Lend *lent=g->lends,*from=g->lends_from; g->lends_from=lent;
     g->out=&unused; g->diags=NULL;
     Text t=expr(g,e,NULL).type;
     g->out=out; g->drops=drops; g->diags=diags; g->failed=failed;
     sb_free(&unused);
+    g->lends=lent; g->lends_from=from;
     return t;
+}
+static Text held_by(CG *g,Expr *e) {
+    while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || e->kind==EXPR_UNARY)) e=e->kind==EXPR_UNARY?operand(e):e->lhs?e->lhs:e->callee;
+    Text code=e && e->kind==EXPR_IDENT?lookup(g->vars,path(g,e)).code:NULL;
+    return code?code:"?";
 }
 static Value assign(CG *g,Expr *e) {
     TokenKind op=TOK_EQ;
@@ -1286,7 +1345,9 @@ static Value assign(CG *g,Expr *e) {
         line(g,"%s = %s;",a.code,b.code);
         return unit();
     }
+    lent_to(g,NULL);
     Value b=eval(g,e->rhs,a.type);
+    lent_to(g,a.type && points(g,a.type)?held_by(g,e->lhs):NULL);
     if (op!=TOK_EQ && floating(a.type) && g->loops && e->rhs->kind==EXPR_BINARY) b=local(g,b.type,b.code);  /* a sum over a loop waits for its last step only, not for a product as well */
     if (a.given && !b.given && op==TOK_EQ) error(g,e->span,fmt(g,"type mismatch: expected &%s, found %s",arg(g,a.type+strspn(a.type,"&"),0),b.type));
     if (op!=TOK_EQ) b=binary(g,e,op,a,b,false);
@@ -2819,12 +2880,12 @@ static bool changes(CG *g,Expr *e,const Watch *w,bool value) {
     for (int i=0;i<e->stmt_count;i++) if (changes(g,e->stmts[i]->let_init,w,true) || changes(g,e->stmts[i]->expr,w,true)) return true;
     return false;
 }
-/* Whether a value of this type may lead to something that is not its own: it is a reference, or has one somewhere in it. */
 static bool has_refs(CG *g,Text t,int deep);
 static bool field_refs(CG *g,StructField *f,int n,int deep) { for (int i=0;i<n;i++) if (has_refs(g,type(g,f[i].type),deep+1)) return true; return false; }
 static bool has_refs(CG *g,Text t,int deep) {
     if (!t || deep>8) return true;
-    if (strchr(t,'&') || eq(t,"Json")) return true;
+    if (strchr(t,'&')) return true;
+    if (eq(t,"Json")) return !g->json_aside;
     if (strchr(t,'<')) { for (int i=0;arg(g,t,i);i++) if (has_refs(g,arg(g,t,i),deep+1)) return true; return false; }
     Item *it=user_type(g,t); if (!it) return false;
     if (field_refs(g,it->fields,it->field_count,deep)) return true;
@@ -2878,6 +2939,7 @@ static void name_it(CG *g,Text name,Value a,bool stands) {
     line(g,"%s %s = %s;",ctype(g,a.type),n,stands?a.code:transfer(g,a).code);
     bool given=a.given;
     a=val(a.type,n); a.given=given; a.seen=stands;
+    lent_to(g,points(g,a.type)?n:NULL);
     if (!stands) track(g,a);
     bind(g,name,a);
 }
@@ -2886,6 +2948,7 @@ static void let_var(CG *g,Text name,Value a) { name_it(g,name,a,false); }
 static void let_part(CG *g,Text name,Value a) {
     if (g->window && name && !eq(name,"_") && a.type && !empty(a.type)) {  /* a reference in Rust: the place itself, under a name */
         Value in=val(a.type,fmt(g,"(*%s)",local_at(g,a))); in.seen=2;
+        lent_to(g,in.code);
         bind(g,name,in); return;
     }
     if (g->lent && a.type && !empty(a.type)) a=val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",a.code));
@@ -3089,7 +3152,7 @@ static Text here_type(CG *g,Expr *e,Text want) {
     if (!g->probing && !gaps(want)) return want;
     if (e->here_type) return e->here_type;
     CG p=*g;
-    p.forwards=p.types=p.protos=p.helpers=p.body=(StrBuf){0}; p.out=&p.body; p.diags=NULL; p.queued=NULL; p.probing=true; p.probed=NULL;
+    p.forwards=p.types=p.protos=p.helpers=p.body=(StrBuf){0}; p.out=&p.body; p.diags=NULL; p.queued=NULL; p.probing=true; p.probed=NULL; p.lends=p.lends_from=NULL;
     p.return_mark=p.drops; p.ret="()"; p.out_label=p.leaving=p.result_name="cl_none"; p.dead=false;
     e->here=false; Value tail=block(&p,e,NULL); e->here=true;
     if (!p.dead) p.probed=both(&p,tail.type,p.probed);
@@ -3111,8 +3174,11 @@ static Value here_block(CG *g,Expr *e,Text want) {
     bool has=g->has_return,unwinds=g->unwinds,dead=g->dead;
     Value out=local(g,t,NULL); Text n=fresh(g);
     g->ret=t; g->result_name=out.code; g->out_label=fmt(g,"%s_end",n); g->leaving=fmt(g,"%s_leaving",n); g->return_mark=g->drops; g->has_return=g->unwinds=false;
+    Binding *vars_was=g->return_vars; int born_was=g->return_born; bool in_was=g->in_here;
+    g->return_vars=g->vars; g->return_born=g->births; g->in_here=true;
     StrBuf body={0},*prev=g->out; g->out=&body;
     e->here=false; Value tail=block(g,e,t); e->here=true;
+    lent_to(g,g->dead?NULL:out.code);
     if (!g->dead) { if (!empty(t) && !empty(tail.type)) line(g,"%s = %s;",out.code,transfer(g,adapt(g,tail,t,e)).code); else discard(g,tail); }
     leave(g,g->return_mark);
     g->out=prev;
@@ -3121,16 +3187,22 @@ static Value here_block(CG *g,Expr *e,Text want) {
     if (g->has_return) line(g,"%s: ;",g->out_label);
     g->ret=ret; g->result_name=result_was; g->out_label=label; g->leaving=leaving; g->return_mark=mark; g->loop_mark=loop;
     g->has_return=has; g->unwinds=unwinds; g->dead=dead; g->probing=probing;
+    g->return_vars=vars_was; g->return_born=born_was; g->in_here=in_was; lent_by(g,out.code); lends_done(g,out.code);
     t=settled(g,t); out.type=t;  /* told by the body, if by nothing before it */
     if (empty(t)) return unit();
     out=track(g,out); out.movable=managed(g,t); if (out.movable) g->drops->tmp=true;
     return out;
 }
+/* `let n = match &p { k => k };`: the type checker calls that a reference, so it has to be one, and not a copy of what it refers to. */
+bool clack_gives_ref(const Expr *e) {
+    Text t=e && (e->kind==EXPR_MATCH || e->kind==EXPR_IF || e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE)?e->resolved_type:NULL;
+    return t && *t=='&' && !starts(t,"&mut ") && !eq(t,"&str") && t[1]!='[';
+}
 static Value block(CG *g,Expr *e,Text expected) {
     if (!e) return unit();
     if (e->here) return here_block(g,e,expected);
     if (e->kind!=EXPR_BLOCK && e->kind!=EXPR_UNSAFE) return eval(g,e,expected);
-    Binding *scope=g->vars;
+    Binding *scope=g->vars; int born=g->births;
     Drop *mark=g->drops;
     Value tail=unit();
     for (int i=0;i<e->stmt_count;i++) {
@@ -3142,6 +3214,7 @@ static Value block(CG *g,Expr *e,Text expected) {
             if (!known(t)) t=container_hint(g,e,i,st);
             bool parts=list_of_parts(g,st->let_init) && st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_pat->is_mut && !st->let_mut && !st->let_type && stays_whole(g,st->let_pat->name,e,i);
             if (parts) st->let_init->packed=true;
+            if (!t && !g->fn->generic_count && clack_gives_ref(st->let_init)) t="&_";
             Value rhs=st->let_init?eval(g,st->let_init,t):tmp(g,prefer(t,"i64"),NULL);
             if (parts) {
                 name_it(g,st->let_pat->name,rhs,false);
@@ -3168,7 +3241,7 @@ static Value block(CG *g,Expr *e,Text expected) {
             if (!st->has_semi && !e->tail_expr && i==e->stmt_count-1) tail=eval(g,st->expr,expected);
             else {
                 Drop *before=g->drops; bool lent=g->lent_tmp; g->lent_tmp=false;
-                discard(g,expr(g,st->expr,"()"));
+                discard(g,expr(g,st->expr,"()")); lent_to(g,NULL);
                 if (!g->lent_tmp) leave(g,before);  /* its temporaries are done with */
                 g->lent_tmp|=lent;
             }
@@ -3182,6 +3255,7 @@ static Value block(CG *g,Expr *e,Text expected) {
         if (end->kind==EXPR_IDENT) for (Binding *b=g->vars;b && b!=scope;b=b->next) if (b->val.code==tail.code) { tail=given_up(g,tail); break; }
     }
     if (e->loose) return tail;
+    lends_end(g,scope,born,tail.type,end?end->span:e->span,false);
     g->vars=scope;
     if (g->drops!=mark) {
         /* Materialize even a scalar projection (e.g. s.len) before dropping
@@ -3282,6 +3356,11 @@ static bool count_once(CG *g,Expr *e,Value *cond,int skip) {
     }
     return true;
 }
+/* The names of a pattern rest on what the value they are taken from does. */
+static void lent_names(CG *g,Pattern *p,Value x,Text over,Binding *scope) {
+    pattern(g,p,x,true);
+    if (g->lends) for (Binding *b=g->vars;b && b!=scope;b=b->next) if (b->val.type && (*b->val.code=='(' || points(g,b->val.type))) { lent_by(g,over); lent_to(g,b->val.code); }
+}
 static Value branch(CG *g,Expr *e,Text want) {
     bool match=e->kind==EXPR_MATCH; MatchArm *arms=e->arms;
     if (!match && !e->else_branch) want="()";
@@ -3306,16 +3385,20 @@ static Value branch(CG *g,Expr *e,Text want) {
             }
         }
     }
+    Text over=NULL;
+    if (match) {
+        lends(g,cond,false); over=fmt(g,"#%p",(void *)cond); lent_to(g,over);
+    } else lent_to(g,NULL);
     bool stored=!match && store_once(g,e,&x);
     if (!match && count_once(g,e,&x,stored)) return unit();
     guards=false;
     if (match) for (int i=0;i<e->arm_count;i++) guards|=arms[i].guard!=NULL;
     if (guards) matched=tmp(g,"bool","false");
     StrBuf body={0},*prev=g->out;
-    g->out=&body;
+    g->out=&body; Text kept=fmt(g,"#%p",(void *)e);
     int count=match?e->arm_count:e->else_branch?2:1; bool sure=false,dead=g->dead;
     for (int i=0;i<count && !sure;i++) {
-        Binding *scope=g->vars; g->dead=dead;
+        Binding *scope=g->vars; g->dead=dead; int born=g->births;
         Drop *arm_mark=g->drops;
         MatchArm *arm=match?&arms[i]:NULL;
         if (match) {
@@ -3329,7 +3412,7 @@ static Value branch(CG *g,Expr *e,Text want) {
         if (match) {
             Expr *arm_was=g->arm,*guard_was=g->guard,*from_was=g->from;
             g->arm=arm->body; g->guard=arm->guard; g->from=cond;
-            g->lent=lent; bool through=g->window,copies=g->copies; g->window=e->window; g->copies=cond->copies; pattern(g,arm->pat,x,true); g->window=through; g->copies=copies; g->lent=was;
+            g->lent=lent; bool through=g->window,copies=g->copies; g->window=e->window; g->copies=cond->copies; lent_names(g,arm->pat,x,over,scope); g->window=through; g->copies=copies; g->lent=was;
             g->arm=arm_was; g->guard=guard_was; g->from=from_was;
             if (arm->guard) {
                 Value guard=eval(g,arm->guard,"bool");
@@ -3352,7 +3435,8 @@ static Value branch(CG *g,Expr *e,Text want) {
             }
             if (!a.given) stands=false;  /* one arm with an option of the program, and the whole is one */
             line(g,"%s = %s;",out.code,transfer(g,a).code);
-        } else discard(g,a);
+        } else { discard(g,a); lent_to(g,NULL); }
+        lends_end(g,scope,born,a.type,sub->span,false); lent_to(g,kept);
         leave(g,body_mark);
         if (match && arm->guard) { g->indent--; line(g,"}"); }
         leave(g,arm_mark);
@@ -3365,6 +3449,7 @@ static Value branch(CG *g,Expr *e,Text want) {
     sb_free(&body);
     if (guards) line(g,"if (!%s) clack_panic(\"non-exhaustive match\", %s);",matched.code,loc(g,e));
     else if (match && !sure) line(g,count?"else clack_panic(\"non-exhaustive match\", %s);":"clack_panic(\"non-exhaustive match\", %s);",loc(g,e));
+    lent_by(g,kept); lends_done(g,kept); if (over) lends_done(g,over);
     out.movable=managed(g,out.type);
     out=track(g,out); out.given=stands;
     if (out.movable) g->drops->tmp=true;
@@ -3721,9 +3806,10 @@ static Text both(CG *g,Text a,Text b) {
 /* A loop is written into a text of its own: what `break` gives it needs a variable before it, whose type the first `break` tells. */
 static Value loop(CG *g,Expr *e,Text want) {
     Text said=hint(g,e);  /* the type checker leaves out what it does not know, as in `&_` and `tuple` */
+    if (eq(want,"&_")) want=NULL;  /* what `break` gives tells */
     if (e->gives) want=e->gives;
     else if (!known(want) || empty(want)) want=known(said) && !e->refs && !strpbrk(said,"&_[") && !eq(said,"tuple")?opened(g,said,e,false):NULL;
-    struct Jump here={.of=e,.up=g->jumps,.want=e->exit_count?want:NULL};
+    struct Jump here={.of=e,.up=g->jumps,.vars=g->vars,.born=g->births,.want=e->exit_count?want:NULL};
     StrBuf body={0},*prev=g->out;
     g->jumps=&here; g->out=&body;
     loop_of(g,e);
@@ -3736,13 +3822,14 @@ static Value loop(CG *g,Expr *e,Text want) {
     if (e->kind==EXPR_LOOP && !here.left) g->dead=true;  /* nothing comes after it */
     if (!here.result.type) return unit();
     if (here.bare) error(g,here.bare->span,"this `break` gives no value, and another one of the loop does");
-    Value out=here.result;
+    Value out=here.result; lent_by(g,out.code); lends_done(g,out.code);
     out.movable=managed(g,out.type); out=track(g,out);
     if (out.movable) g->drops->tmp=true;
     return out;
 }
 static void do_return(CG *g,Value x) {
     if (g->probing) g->probed=both(g,g->probed,x.type);
+    lends_end(g,g->return_vars,g->return_born,x.type,g->fn->span,true); lent_to(g,g->in_here?g->result_name:NULL);
     if (!empty(g->ret) && !empty(x.type)) line(g,"%s = %s;",g->result_name,transfer(g,x).code);
     else discard(g,x);
     if (g->drops!=g->return_mark) { line(g,"%s = true;",g->leaving); g->unwinds=true; }
@@ -3816,7 +3903,7 @@ static Value unary(CG *g,Expr *e,Text want) {
         if (a.type && *a.type=='&') {  /* a named reference is lent in place, so the callee can point it elsewhere */
             if (!sub || (sub->kind!=EXPR_IDENT && sub->kind!=EXPR_FIELD && sub->kind!=EXPR_INDEX && !(sub->kind==EXPR_UNARY && sub->op==TOK_STAR))) a=copy(g,a);
             a=val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",a.code));
-        } else { a.given=false; if (strstr(a.code,"cl_t")) g->lent_tmp=true; a=adapt(g,a,fmt(g,"&%s",a.type),sub); }
+        } else { a.given=false; if (strstr(a.code,"cl_t")) g->lent_tmp=true; g->written=true; a=adapt(g,a,fmt(g,"&%s",a.type),sub); g->written=false; }
         a.given=given;
         return a;
     }
@@ -3883,6 +3970,7 @@ static Value expr_here(CG *g,Expr *e,Text want) {
         return fixed(g,e->str_val?e->str_val:"",e->str_len?e->str_len:e->str_val?strlen(e->str_val):0);
     case EXPR_IDENT: {
         Value x=named(g,e,want);
+        if (g->lends && x.code) lent_by(g,x.code);
         if (!x.movable && !x.seen && managed(g,x.type) && moved(g,e)) x.movable=true;
         return x;
     }
@@ -3947,9 +4035,11 @@ static Value expr_here(CG *g,Expr *e,Text want) {
         }
         return tmp(g,canon(g,fmt(g,"Tuple<%s>",types)),fmt(g,"{ %s }",args));
     }
-    case EXPR_BLOCK:case EXPR_UNSAFE:return block(g,e,want);
-    case EXPR_IF:case EXPR_MATCH:return branch(g,e,want);
-    case EXPR_WHILE:case EXPR_LOOP:case EXPR_FOR:return loop(g,e,want);
+    case EXPR_BLOCK:case EXPR_UNSAFE:case EXPR_IF:case EXPR_MATCH:case EXPR_WHILE:case EXPR_LOOP:case EXPR_FOR: {
+        struct Lend *from=g->lends_from; g->lends_from=g->lends;
+        Value x=e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE?block(g,e,want):e->kind==EXPR_IF || e->kind==EXPR_MATCH?branch(g,e,want):loop(g,e,want);
+        g->lends_from=from; return x;
+    }
     case EXPR_RETURN: {
         Expr *sub=operand(e); if (!sub) sub=e->tail_expr;
         Value x=eval(g,sub,g->ret);
@@ -3971,6 +4061,7 @@ static Value expr_here(CG *g,Expr *e,Text want) {
                 else if (*x.type!='&' && *to->result.type=='&') error(g,e->span,fmt(g,"type mismatch: expected %s, found %s",to->result.type,x.type));
                 else x=adapt(g,x,to->result.type,sub);  /* a `break` inside sub told the type only now */
                 line(g,"%s = %s;",to->result.code,transfer(g,x).code);
+                lends_end(g,to->vars,to->born,x.type,sub->span,true); lent_to(g,to->result.code);
             }
         }
         else if (to && e->kind==EXPR_BREAK) to->bare=e;
@@ -4243,7 +4334,7 @@ static Text signature(CG *g,Item *fn,Text owner) {
 }
 static void emit_once(CG *g,Item *fn,Text owner) {
     if (g->header && (!fn->is_pub || !fn->is_extern_c || !fn->is_no_mangle)) return;
-    g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->stop_mark=NULL; g->stop_label=NULL; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
+    g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->stop_mark=NULL; g->stop_label=NULL; g->lends=g->lends_from=NULL; g->births=0; g->written=false; g->return_vars=NULL; g->return_born=0; g->in_here=false; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
     if (!g->header) index_proofs(g, fn);
     g->ret=ret_type(g,fn,owner); g->result_name="cl_result"; g->out_label="cl_return"; g->leaving="cl_leaving";
     Text sig=signature(g,fn,owner);

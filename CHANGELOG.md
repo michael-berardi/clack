@@ -44,6 +44,7 @@
 - `include_str!` failed in a `--release` build started from another folder.
 - A build was answered from the cache after a file read by `include_str!` had changed.
 - Two functions with a `use std::{..}` each were refused when the two lists ended alike.
+- A reference to a copy that ends before it is refused when the program is built (`CL6001`), with the name of the copy. Rust accepts some of these programs; writing `&` and the place, or `.clone()`, makes them work here.
 
 ## v0.6.2 (2026-12-23)
 

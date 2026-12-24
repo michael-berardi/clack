@@ -697,6 +697,7 @@ typedef struct MirLocal {
     signed char refs;       /* its value, or what it refers to, can hold references: 1 yes, -1 no, 0 not known */
     bool frozen;            /* a copy bound through a `&mut` to a shared reference: it cannot be changed */
     bool window;            /* a name a pattern or a loop gives for a place behind a `&`: a borrow of it is one of that place */
+    bool pointer;           /* `let r = &place;`: surely a pointer to that, and never changed */
     bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
     bool peek;              /* a copy read out of a place: nothing is owed for it until it is taken from there */
@@ -709,6 +710,7 @@ typedef struct MirLocal {
 typedef enum { REACH_UNKNOWN, REACH_OWNED, REACH_MUT, REACH_SHARED } Reach;
 Reach clack_reach_type(const TypeExpr *t);
 Reach clack_reach(const Expr *e);
+bool clack_gives_ref(const Expr *e);  /* whether a variable made from e is a pointer in the generated code, because its type says so */
 /* Reports it when `e`, of the type `got`, cannot go where a `want` is; a literal becomes one. */
 void clack_check_type(Arena *a,DiagList *d,Expr *e,char *want,char *got);
 

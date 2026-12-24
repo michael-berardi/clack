@@ -943,7 +943,7 @@ static bool window_on(Lower *l,Expr *of,int value) {
     if (of->kind==EXPR_UNARY && of->op==TOK_AMP) return place_root(l,operand(of),&through)>=0;
     /* A parameter that is a `&` is a pointer. What a variable holds may be a copy that only reads like one. */
     int id=local_named(l,of);
-    return id>=0 && l->f->locals[id].is_param;
+    return id>=0 && (l->f->locals[id].is_param || l->f->locals[id].pointer);
 }
 /* Whether binding this pattern hands the value itself on to a name. */
 static bool names_whole(Lower *l,Pattern *p,int value) {
@@ -1024,6 +1024,16 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
             if (st->let_init && st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && v>=0 && (l->f->locals[v].window || (binds_copies(l,st->let_init) && window_on(l,st->let_init,v)))) st->let_init->window=true;
             if (st->let_init) st->let_init->copies=binds_copies(l,st->let_init);
             bind_pattern(l,st->let_pat,t,v,st->let_init,st->let_mut,false);
+            if (st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_mut && !st->let_pat->is_mut && !st->let_type && st->let_init &&
+                (clack_gives_ref(st->let_init) || (st->let_init->kind==EXPR_UNARY && st->let_init->op==TOK_AMP && !st->let_init->is_mut_ref && window_on(l,st->let_init,v)))) {
+                int to=lookup(l,st->let_pat->name); if (to>=0) l->f->locals[to].pointer=true;
+            }
+            if (st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_type && clack_gives_ref(st->let_init) && !l->f->ast_item->generic_count) {
+                /* A pointer, however the names in its arms are seen: what it is borrowed from stays lent. */
+                int to=lookup(l,st->let_pat->name); TypeExpr *full=to>=0?full_type(l,to):NULL;
+                if (to>=0) l->f->locals[to].keeps=true;
+                if (full && full->kind!=TY_REF && full->kind!=TY_INFER) l->f->locals[to].full=new_type(l,TY_REF,NULL,full);
+            }
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && st->let_type) {
                 int to=lookup(l,st->let_pat->name);
                 set_refs(l,to,st->let_type);
