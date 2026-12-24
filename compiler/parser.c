@@ -240,6 +240,7 @@ static Expr *expr_bp(Parser *p, int min_bp, bool allow_struct) {
 static Expr *expression(Parser *p) { return expr_bp(p, 0, true); }
 static Expr *block(Parser *p);
 static Item *item(Parser *p, bool foreign);
+enum { BP_AND_LINK = 5 };  /* one above `&&`: a link of a chain ends there */
 
 static void type_args(Parser *p, TypeExpr *type) {
     expect(p, TOK_LT);
@@ -275,6 +276,7 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
     if (kind(p) == TOK_AMP || kind(p) == TOK_ANDAND) {
         if (!eat(p, TOK_AMP)) split_token(p, TOK_AMP);
         ty->kind = TY_REF;
+        eat(p, TOK_LABEL);
         ty->is_mut = eat(p, TOK_MUT);
         ty->inner = parse_type(p);
     } else if (eat(p, TOK_LBRACKET)) {
@@ -317,6 +319,7 @@ static TypeExpr *parse_type(Parser *p) { return type_inner(p, false); }
 static void bounds(Parser *p) {
     do {
         eat(p, TOK_QUESTION);
+        if (eat(p, TOK_LABEL)) continue;
         parse_type(p);
         if (eat(p, TOK_LPAREN)) {
             while (kind(p) != TOK_RPAREN) {
@@ -331,6 +334,11 @@ static void bounds(Parser *p) {
 static void generics(Parser *p, Item *it) {
     if (!eat(p, TOK_LT)) return;
     while (!angle_end(p)) {
+        if (eat(p, TOK_LABEL)) {  /* a lifetime: Clack works out how long a reference lives */
+            if (eat(p, TOK_COLON)) do eat(p, TOK_LABEL); while (eat(p, TOK_PLUS));
+            if (!eat(p, TOK_COMMA)) break;
+            continue;
+        }
         eat(p, TOK_CONST);
         char *param = name(p);
         APPEND(p, it->generics, it->generic_count, param);
@@ -373,15 +381,18 @@ static int64_t pattern_integer(Parser *p) {
     return neg ? (int64_t)(0 - (uint64_t)n) : n;
 }
 
+static Pattern *single_pattern(Parser *p);
 static void subpatterns(Parser *p, Pattern *pat, bool fields) {
     TokenKind close = fields ? TOK_RBRACE : TOK_RPAREN;
     int names = 0;
     while (kind(p) != close) {
         Pattern *sub;
         if (fields) {
-            if (eat(p, TOK_DOTDOT)) { eat(p, TOK_COMMA); break; }
+            if (eat(p, TOK_DOTDOT)) { eat(p, TOK_COMMA); pat->has_rest = true; break; }
             Span start = here(p);
+            int by_ref = eat(p, TOK_REF) ? 1 : 0;
             bool mut = eat(p, TOK_MUT);
+            if (by_ref && mut) by_ref = 2;
             char *field = name(p);
             APPEND(p, pat->field_names, names, field);
             if (eat(p, TOK_COLON)) sub = pattern(p);
@@ -389,27 +400,83 @@ static void subpatterns(Parser *p, Pattern *pat, bool fields) {
                 sub = NEW(p, Pattern);
                 sub->kind = PAT_IDENT;
                 sub->name = own_name(p, field);
-                sub->is_mut = mut;
+                sub->is_mut = mut && !by_ref;
+                sub->by_ref = by_ref;
                 sub->span = through(p, start);
             }
+        } else if (kind(p) == TOK_DOTDOT) {
+            sub = NEW(p, Pattern);
+            sub->kind = PAT_REST;
+            sub->span = take(p)->span;
         } else sub = pattern(p);
+        if (sub->by_ref > pat->by_ref) pat->by_ref = sub->by_ref;
         APPEND(p, pat->subpats, pat->sub_count, sub);
         if (!eat(p, TOK_COMMA)) break;
     }
     expect(p, close);
 }
 
+/* The names a pattern gives, in its order; of `a | b` those of `a`, which gives the same as `b`. */
+static void names_of(Parser *p, const Pattern *pat, char ***names, int *count) {
+    if ((pat->kind == PAT_IDENT || pat->kind == PAT_AT) && pat->name) APPEND(p, *names, *count, pat->name);
+    for (int i = 0; i < pat->sub_count && !(i && pat->kind == PAT_OR); ++i) names_of(p, pat->subpats[i], names, count);
+}
 static Pattern *pattern(Parser *p) {
+    Span at = here(p);
+    eat(p, TOK_PIPE);
+    Pattern *first = single_pattern(p);
+    if (kind(p) != TOK_PIPE) return first;
+    Pattern *any = NEW(p, Pattern);
+    any->kind = PAT_OR;
+    any->span = at;
+    any->by_ref = first->by_ref;
+    APPEND(p, any->subpats, any->sub_count, first);
+    char **names = NULL; int count = 0;
+    names_of(p, first, &names, &count);
+    while (eat(p, TOK_PIPE)) {
+        Pattern *next = single_pattern(p);
+        if (next->by_ref > any->by_ref) any->by_ref = next->by_ref;
+        APPEND(p, any->subpats, any->sub_count, next);
+        char **other = NULL; int n = 0, found = 0;
+        names_of(p, next, &other, &n);
+        for (int i = 0; i < count; ++i) for (int k = 0; k < n; ++k) if (!strcmp(names[i], other[k])) { ++found; break; }
+        if (n != count || found != count) diag_add(p->diags, DIAG_ERROR, "CL2001", through(p, at), "each side of `|` gives the same names", NULL);
+    }
+    any->span = through(p, at);
+    return any;
+}
+static Pattern *single_pattern(Parser *p) {
     enter(p);
     Pattern *pat = NEW(p, Pattern);
     pat->span = here(p);
-    eat(p, TOK_REF);
+    pat->by_ref = eat(p, TOK_REF) ? 1 : 0;
     pat->is_mut = eat(p, TOK_MUT);
+    if (pat->by_ref && pat->is_mut) { pat->by_ref = 2; pat->is_mut = false; }
     switch (kind(p)) {
+    case TOK_AMP: case TOK_ANDAND:
+        if (!eat(p, TOK_AMP)) split_token(p, TOK_AMP);
+        eat(p, TOK_MUT);
+        pat->kind = PAT_REF;
+        APPEND(p, pat->subpats, pat->sub_count, single_pattern(p));
+        break;
+    case TOK_LBRACKET:
+        take(p);
+        pat->kind = PAT_SLICE;
+        while (kind(p) != TOK_RBRACKET) {
+            Pattern *part;
+            if (kind(p) == TOK_DOTDOT) { part = NEW(p, Pattern); part->kind = PAT_REST; part->span = take(p)->span; }
+            else part = pattern(p);
+            if (part->by_ref > pat->by_ref) pat->by_ref = part->by_ref;
+            APPEND(p, pat->subpats, pat->sub_count, part);
+            if (!eat(p, TOK_COMMA)) break;
+        }
+        expect(p, TOK_RBRACKET);
+        break;
     case TOK_LPAREN:
         take(p);
         pat->kind = PAT_TUPLE;
         subpatterns(p, pat, false);
+        if (pat->sub_count == 1 && pat->subpats[0]->kind != PAT_REST && p->tokens->items[p->pos-2].kind != TOK_COMMA) pat = pat->subpats[0];  /* `(a | b)` */
         break;
     case TOK_CHAR_LIT: case TOK_INT_LIT: case TOK_MINUS:
         pat->kind = PAT_INT;
@@ -444,6 +511,14 @@ static Pattern *pattern(Parser *p) {
         } else {
             own_name(p, text(p, &p->tokens->items[from]));
             pat->kind = PAT_IDENT;
+            if (eat(p, TOK_AT)) {
+                Pattern *sub = NEW(p, Pattern);
+                if (kind(p) == TOK_DOTDOT) { sub->kind = PAT_REST; sub->span = take(p)->span; }
+                else sub = single_pattern(p);
+                pat->kind = PAT_AT;
+                if (sub->by_ref > pat->by_ref) pat->by_ref = sub->by_ref;
+                APPEND(p, pat->subpats, pat->sub_count, sub);
+            }
         }
         break;
     }
@@ -488,11 +563,6 @@ static Expr *braced_expr(Parser *p) {
     return e;
 }
 
-/* The names a pattern gives, in its order. */
-static void names_of(Parser *p, const Pattern *pat, char ***names, int *count) {
-    if (pat->kind == PAT_IDENT && pat->name) APPEND(p, *names, *count, pat->name);
-    for (int i = 0; i < pat->sub_count; ++i) names_of(p, pat->subpats[i], names, count);
-}
 static Expr *named(Parser *p, char *n, Span at) {
     Expr *e = node(p, EXPR_IDENT, at);
     e->str_val = n;
@@ -509,13 +579,69 @@ static Pattern *plain_pattern(Parser *p, char *n, bool mut, Span at) {
     *pat = (Pattern){.kind = n ? PAT_IDENT : PAT_WILDCARD, .name = n, .is_mut = mut, .span = at};
     return pat;
 }
+/* `match x { Some(ref mut a) => .. }` is `match &mut x { Some(a) => .. }`. */
+static Expr *lent_for(Parser *p, const Pattern *pat, Expr *of) {
+    /* `v.as_slice()` and `v.as_mut_slice()` that a `[..]` pattern takes apart are `&v` and `&mut v`. */
+    if (pat->kind == PAT_SLICE && of && of->kind == EXPR_METHOD_CALL && !of->arg_count && (!strcmp(of->method_name, "as_slice") || !strcmp(of->method_name, "as_mut_slice"))) {
+        Expr *e = node(p, EXPR_UNARY, of->span);
+        e->op = TOK_AMP;
+        e->is_mut_ref = of->method_name[3] == 'm';
+        e->rhs = of->callee ? of->callee : of->lhs;
+        return e;
+    }
+    if (!pat->by_ref || !of || (of->kind == EXPR_UNARY && of->op == TOK_AMP)) return of;
+    Expr *e = node(p, EXPR_UNARY, of->span);
+    e->op = TOK_AMP;
+    e->is_mut_ref = pat->by_ref == 2;
+    e->rhs = of;
+    return e;
+}
+static bool gives_names(const Pattern *pat) {
+    if (pat->kind == PAT_IDENT || pat->kind == PAT_AT) return true;
+    for (int i = 0; i < pat->sub_count; ++i) if (gives_names(pat->subpats[i])) return true;
+    return false;
+}
+/* The first `a | b` with names in it, at any depth. */
+static Pattern *named_or(Pattern *pat) {
+    if (pat->kind == PAT_OR && gives_names(pat)) return pat;
+    for (int i = 0; i < pat->sub_count; ++i) {
+        Pattern *found = named_or(pat->subpats[i]);
+        if (found) return found;
+    }
+    return NULL;
+}
+/* `pat` with `side` where `any` stands. */
+static Pattern *with_side(Parser *p, Pattern *pat, const Pattern *any, Pattern *side) {
+    if (pat == any) return side;
+    for (int i = 0; i < pat->sub_count; ++i) {
+        Pattern *sub = with_side(p, pat->subpats[i], any, side);
+        if (sub == pat->subpats[i]) continue;
+        Pattern *one = NEW(p, Pattern);
+        *one = *pat;
+        one->subpats = arena_alloc(p->arena, sizeof(*one->subpats) * (size_t)pat->sub_count);
+        memcpy(one->subpats, pat->subpats, sizeof(*one->subpats) * (size_t)pat->sub_count);
+        one->subpats[i] = sub;
+        return one;
+    }
+    return pat;
+}
+/* An arm whose `a | b` gives names is one arm for `a` and one for `b`, with the same guard and body, tried in this order. */
+static void add_arm(Parser *p, Expr *match, MatchArm arm) {
+    Pattern *pat = arm.pat, *any = named_or(pat);
+    if (!any) { APPEND(p, match->arms, match->arm_count, arm); return; }
+    for (int i = 0; i < any->sub_count; ++i) {
+        if (match->arm_count >= 1024) { diag_add(p->diags, DIAG_ERROR, "CL2001", pat->span, "too many ways through the `|` of this pattern; write it as several arms", NULL); return; }
+        arm.pat = with_side(p, pat, any, any->subpats[i]);
+        add_arm(p, match, arm);
+    }
+}
 /* `match of { pat => then, _ => other }`, which is what `if let`, `while let` and `let .. else` are short for. */
 static Expr *match_one(Parser *p, Pattern *pat, Expr *of, Expr *then, Expr *other, Span at) {
     Expr *e = node(p, EXPR_MATCH, at);
     MatchArm yes = {.pat = pat, .body = then, .span = pat->span}, no = {.pat = plain_pattern(p, NULL, false, at), .body = other, .span = other->span};
-    e->cond = of;
-    APPEND(p, e->arms, e->arm_count, yes);
-    APPEND(p, e->arms, e->arm_count, no);
+    e->cond = lent_for(p, pat, of);
+    add_arm(p, e, yes);
+    add_arm(p, e, no);
     return finish(p, e);
 }
 /* An item in a block can be used in all of the block, also before it. */
@@ -570,6 +696,7 @@ static Expr *block(Parser *p) {
             if (eat(p, TOK_COLON)) s->let_type = parse_type(p);
             if (eat(p, TOK_EQ)) s->let_init = expression(p);
             else if (!s->let_type) fail(p, "expected `=` and an initializer");
+            s->let_init = lent_for(p, s->let_pat, s->let_init);
             if (s->let_init && eat(p, TOK_ELSE)) {  /* `let Some(x) = o else { return };` */
                 char **names = NULL; int count = 0;
                 names_of(p, s->let_pat, &names, &count);
@@ -734,6 +861,12 @@ static void names_in_text(Parser *p, Expr *e) {
     } else e->arg_count = given;
     sb_free(&out);
 }
+static Expr *flag(Parser *p, bool value, Span at) {
+    Expr *e = node(p, EXPR_BOOL, at);
+    e->bool_val = value;
+    return e;
+}
+static Expr *matches_macro(Parser *p, Span at);
 static Expr *path_expr(Parser *p, bool allow_struct) {
     Expr *e = node(p, EXPR_IDENT, here(p));
     eat(p, TOK_COLONCOLON);
@@ -759,6 +892,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         e->str_val = arena_strdup(p->arena, path.data);
         sb_free(&path);
     }
+    if (!strcmp(seg, "matches") && kind(p) == TOK_BANG && look(p, 1)->kind == TOK_LPAREN) return matches_macro(p, e->span);
     if (eat(p, TOK_BANG)) {
         e->kind = EXPR_MACRO_CALL;
         e->method_name = seg;
@@ -773,6 +907,23 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
     return finish(p, e);
 }
 
+/* `matches!(x, a | b if c)` is `match x { a | b if c => true, _ => false }` that takes nothing out of x. */
+static Expr *matches_macro(Parser *p, Span at) {
+    take(p); take(p);
+    Expr *e = node(p, EXPR_MATCH, at);
+    e->peeks = true;
+    e->cond = expression(p);
+    expect(p, TOK_COMMA);
+    MatchArm yes = {.span = here(p), .body = flag(p, true, at)}, no = {.span = at, .pat = plain_pattern(p, NULL, false, at), .body = flag(p, false, at)};
+    yes.pat = pattern(p);
+    if (eat(p, TOK_IF)) yes.guard = expression(p);
+    eat(p, TOK_COMMA);
+    expect(p, TOK_RPAREN);
+    e->cond = lent_for(p, yes.pat, e->cond);
+    add_arm(p, e, yes);
+    add_arm(p, e, no);
+    return finish(p, e);
+}
 static Expr *closure(Parser *p, bool allow_struct) {
     Expr *e = node(p, EXPR_CLOSURE, here(p));
     if (!eat(p, TOK_OROR)) {
@@ -800,9 +951,10 @@ static Expr *match_expr(Parser *p) {
         arm.pat = pattern(p);
         if (eat(p, TOK_IF)) arm.guard = expression(p);
         expect(p, TOK_FATARROW);
-        arm.body = expression(p);
+        arm.body = parse_bp(p, 0, true, true);  /* an arm that is a block ends at its `}`: `(a, b)` and `[..]` after it are patterns */
         arm.span = through(p, arm.span);
-        APPEND(p, e->arms, e->arm_count, arm);
+        e->cond = lent_for(p, arm.pat, e->cond);
+        add_arm(p, e, arm);
         if (!eat(p, TOK_COMMA) && !block_like(arm.body)) break;
     }
     expect(p, TOK_RBRACE);
@@ -832,13 +984,76 @@ static Expr *loop_apart(Parser *p, Expr *loop, Pattern *pat) {
         loop = finish(p, all);
     } else {
         loop->for_var = "item__";
-        APPEND(p, ahead, count, let(p, pat, named(p, "item__", pat->span), pat->span));
+        APPEND(p, ahead, count, let(p, pat, lent_for(p, pat, named(p, "item__", pat->span)), pat->span));
     }
     for (int i = 0; i < body->stmt_count; ++i) APPEND(p, ahead, count, body->stmts[i]);
     body->stmts = ahead; body->stmt_count = count;
     return loop;
 }
 
+static Expr *control(Parser *p);
+/* Whether the condition at hand is a chain: a `let` and a `&&`, as in `a && let P = b` or `let P = a && b`. */
+static bool chained(Parser *p) {
+    int deep = 0;
+    bool pattern = false, let = false, and = false;
+    for (int i = 0; look(p, i)->kind != TOK_EOF; ++i) {
+        TokenKind k = look(p, i)->kind;
+        if (k == TOK_LPAREN || k == TOK_LBRACKET || (pattern && k == TOK_LBRACE)) ++deep;
+        else if (k == TOK_RPAREN || k == TOK_RBRACKET || (pattern && k == TOK_RBRACE)) --deep;
+        else if (deep) continue;
+        else if (k == TOK_LET) pattern = let = true;
+        else if (k == TOK_EQ) pattern = false;
+        else if (k == TOK_ANDAND && !pattern) and = true;
+        else if (k == TOK_LBRACE || k == TOK_SEMI) break;
+    }
+    return let && and;
+}
+/* The links from here on, around `inner`: a `let` is a match and anything else an `if`, each doing nothing when it does not fit. */
+static Expr *links(Parser *p, Expr **body, bool loops, Span at) {
+    Pattern *pat = NULL;
+    if (eat(p, TOK_LET)) { pat = pattern(p); expect(p, TOK_EQ); }
+    Expr *of = expr_bp(p, BP_AND_LINK, false), *inner;
+    if (eat(p, TOK_ANDAND)) inner = links(p, body, loops, at);
+    else {
+        if (loops && eat(p, TOK_INVARIANT)) braced_expr(p);
+        Expr *then = block(p);
+        inner = node(p, EXPR_BLOCK, at);
+        if (loops) {  /* the body, then the next round */
+            Stmt *s = NEW(p, Stmt);
+            *s = (Stmt){.kind = STMT_EXPR, .span = then->span, .expr = then, .has_semi = true};
+            APPEND(p, inner->stmts, inner->stmt_count, s);
+            inner->tail_expr = node(p, EXPR_CONTINUE, at);
+        } else {
+            inner->tail_expr = node(p, EXPR_BREAK, at);
+            inner->tail_expr->label = "'chain__";
+            inner->tail_expr->rhs = then;
+        }
+        *body = then;
+    }
+    if (pat) return match_one(p, pat, of, inner, node(p, EXPR_BLOCK, at), at);
+    Expr *e = node(p, EXPR_IF, at);
+    e->cond = of;
+    e->then_branch = inner;
+    return finish(p, e);
+}
+/* `if a && let .. { x } else { y }` is `'c: { if a { match .. { P => break 'c x, _ => {} } } y }`, and a `while` of that kind
+ * a `loop` that goes on from the innermost of them and breaks otherwise. */
+static Expr *chain(Parser *p, ExprKind k, Span at) {
+    Expr *body = NULL;
+    Stmt *s = NEW(p, Stmt);
+    *s = (Stmt){.kind = STMT_EXPR, .span = at, .expr = links(p, &body, k == EXPR_WHILE, at), .has_semi = true};
+    Expr *e = node(p, EXPR_LOOP, at);
+    e->then_branch = node(p, EXPR_BLOCK, at);
+    APPEND(p, e->then_branch->stmts, e->then_branch->stmt_count, s);
+    Expr *out = node(p, EXPR_BREAK, at);
+    if (k == EXPR_IF) {
+        out->label = e->label = "'chain__";
+        e->labelled_block = true;
+        out->rhs = !eat(p, TOK_ELSE) ? node(p, EXPR_BLOCK, at) : kind(p) == TOK_IF ? control(p) : block(p);
+    }
+    e->then_branch->tail_expr = out;
+    return finish(p, e);
+}
 static Expr *control(Parser *p) {
     enter(p);
     const Token *t = take(p);
@@ -846,10 +1061,14 @@ static Expr *control(Parser *p) {
                  t->kind == TOK_FOR ? EXPR_FOR : EXPR_WHILE;
     Expr *e = node(p, k, t->span);
     Pattern *apart = NULL;
+    if (k != EXPR_LOOP && k != EXPR_FOR && chained(p)) {
+        --p->depth;
+        return chain(p, k, t->span);
+    }
     if (k != EXPR_LOOP && k != EXPR_FOR && eat(p, TOK_LET)) {
         Pattern *pat = pattern(p);
         expect(p, TOK_EQ);
-        Expr *of = expr_bp(p, 0, false);
+        Expr *of = expr_bp(p, BP_AND_LINK, false);
         if (k == EXPR_WHILE && eat(p, TOK_INVARIANT)) e->invariant_expr = braced_expr(p);
         Expr *then = block(p), *other;
         if (k == EXPR_IF) other = !eat(p, TOK_ELSE) ? node(p, EXPR_BLOCK, t->span) : kind(p) == TOK_IF ? control(p) : block(p);
@@ -863,8 +1082,8 @@ static Expr *control(Parser *p) {
         return finish(p, e);
     }
     if (k == EXPR_FOR) {
-        if (kind(p) == TOK_LPAREN) apart = pattern(p);
-        else e->for_var = own_name(p, name(p));
+        if (kind(p) == TOK_IDENT && look(p, 1)->kind == TOK_IN) e->for_var = own_name(p, name(p));
+        else apart = pattern(p);
         expect(p, TOK_IN);
         e->for_iter = expr_bp(p, 0, false);
     } else if (k == EXPR_WHILE || k == EXPR_IF) {
@@ -975,8 +1194,29 @@ static Expr *prefix(Parser *p, bool allow_struct) {
     case TOK_RETURN: case TOK_BREAK: case TOK_CONTINUE:
         take(p);
         e = node(p, t->kind == TOK_RETURN ? EXPR_RETURN : t->kind == TOK_BREAK ? EXPR_BREAK : EXPR_CONTINUE, t->span);
+        if (e->kind != EXPR_RETURN && kind(p) == TOK_LABEL) e->label = text(p, take(p));
         if (e->kind != EXPR_CONTINUE && !expr_end(p, allow_struct)) e->rhs = expr_bp(p, 0, allow_struct);
         break;
+    case TOK_LABEL: {
+        char *label = text(p, take(p));
+        expect(p, TOK_COLON);
+        if (kind(p) == TOK_LBRACE) {  /* `'a: { .. }` is `'a: loop { break 'a { .. } }` that `break` and `continue` without a label pass */
+            Expr *out = node(p, EXPR_BREAK, t->span);
+            out->label = label;
+            e = node(p, EXPR_LOOP, t->span);
+            e->labelled_block = true;
+            e->then_branch = node(p, EXPR_BLOCK, t->span);
+            out->rhs = block(p);
+            e->then_branch->tail_expr = out;
+        } else if (kind(p) == TOK_LOOP || kind(p) == TOK_WHILE || kind(p) == TOK_FOR) {
+            e = control(p);
+            Expr *loop = e;
+            if (loop->kind == EXPR_BLOCK) loop = loop->tail_expr;  /* `for (i, x) in v.iter().enumerate()` */
+            loop->label = label;
+        } else fail(p, "a label stands before a loop or a block");
+        e->label = e->kind == EXPR_BLOCK ? NULL : label;
+        break;
+    }
     default: fail(p, "expected an expression");
     }
     return finish(p, e);
@@ -1084,8 +1324,18 @@ static void function(Parser *p, Item *it) {
     it->is_never_panics |= p->module->default_never_panics;
     generics(p, it);
     expect(p, TOK_LPAREN);
+    Stmt **apart = NULL; int apart_count = 0;
     while (kind(p) != TOK_RPAREN) {
-        Param param = parameter(p, false);
+        Param param;
+        TokenKind next = look(p, 1)->kind;
+        if (kind(p) == TOK_LPAREN || kind(p) == TOK_LBRACKET || (kind(p) == TOK_AMP && next == TOK_LPAREN) || (kind(p) == TOK_IDENT && (next == TOK_LBRACE || next == TOK_LPAREN || next == TOK_COLONCOLON))) {
+            Pattern *pat = pattern(p);  /* `(a, b): (i64, i64)`, `P { x, .. }: P`: a parameter of its own, taken apart first thing */
+            expect(p, TOK_COLON);
+            char *known = arena_alloc(p->arena, 16);
+            snprintf(known, 16, "arg__%d", it->param_count);
+            param = (Param){.name = known, .type = parse_type(p), .span = pat->span};
+            APPEND(p, apart, apart_count, let(p, pat, lent_for(p, pat, named(p, known, pat->span)), pat->span));
+        } else param = parameter(p, false);
         APPEND(p, it->params, it->param_count, param);
         if (!eat(p, TOK_COMMA)) break;
     }
@@ -1099,6 +1349,10 @@ static void function(Parser *p, Item *it) {
         else APPEND(p, it->ensures_clauses, it->ensures_count, clause);
     }
     if (!eat(p, TOK_SEMI)) it->body = block(p);
+    if (it->body && apart_count) {
+        for (int i = 0; i < it->body->stmt_count; ++i) APPEND(p, apart, apart_count, it->body->stmts[i]);
+        it->body->stmts = apart; it->body->stmt_count = apart_count;
+    }
 }
 
 static void fields(Parser *p, StructField **list, int *count, bool tuple_form) {
