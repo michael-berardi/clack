@@ -485,6 +485,8 @@ struct Expr {
     const char *changes;   /* of a closure in a `let` without `mut`: a variable around it that it changes, so nobody calls it by that name */
     bool lent_here;        /* a `&` that closures.c puts around what a closure is only shown, unless that is one already */
     bool passed_on;        /* the name of a closure that was given to the function whose body this is */
+    bool takes_own;         /* and it is given something to keep that is no plain value */
+    bool gives_alone;       /* a closure: it gives a number, a text or nothing, so no part of that refers to something */
     TypeExpr *result;       /* a closure: what generic.c found that it gives, where nothing says it and there is no `&` in it; a method: the list or option that it gives, if there is one in it */
     TypeExpr *gives_refs;   /* the same where there is one */
     bool moves;            /* `move |..|` */

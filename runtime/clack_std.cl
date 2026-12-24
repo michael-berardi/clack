@@ -2306,7 +2306,10 @@ impl<T: Clone> Arc<T> {
     }
 }
 impl<T> Clone for Arc<T> { fn clone(&self) -> Arc<T> { clack_std_count_add(self.n, 0); Arc { v: self.v.alias__(), n: self.n } } }
-impl<T> Drop for Arc<T> { fn drop(&mut self) { if !clack_std_count_drop(self.n, 0) { self.v.forget__(); } } }
+impl<T> Drop for Arc<T> { fn drop(&mut self) { if !self.v.last__(self.n) { self.v.forget__(); } } }
+// An `Arc<T>` that is there already as an `Arc<dyn Trait>`: `b` is the `T` in it as that `dyn`, the count stays the same one.
+fn arc__inside__<T>(a: &Arc<T>) -> Box<T> { Box { v: a.v.alias__() } }
+fn arc__as_dyn__<T, U>(a: Arc<T>, b: U) -> Arc<U> { clack_std_count_add(a.n, 0); let mut v = vec![b]; v.shell__(a.n); Arc { v: v, n: a.n } }
 impl<T: PartialEq> PartialEq for Arc<T> { fn eq(&self, other: &Arc<T>) -> bool { self.v[0] == other.v[0] } }
 impl<T: Display> Display for Arc<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
 impl<T: Debug> Debug for Arc<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
@@ -2320,6 +2323,8 @@ impl<T> Weak<T> {
     pub fn upgrade(&self) -> Option<Arc<T>> { if self.n != 0 && clack_std_count_up(self.n) { Some(Arc { v: self.v.alias__(), n: self.n }) } else { None } }
     pub fn strong_count(&self) -> usize { if self.n == 0 { 0 } else { clack_std_count_is(self.n, 0) as usize } }
 }
+fn weak__inside__<T>(a: &Weak<T>) -> Box<T> { Box { v: a.v.alias__() } }
+fn weak__as_dyn__<T, U>(a: Weak<T>, b: U) -> Weak<U> { if a.n == 0 { return Weak::new(); } clack_std_count_add(a.n, 1); let mut v = vec![b]; v.shell__(a.n); Weak { v: v, n: a.n } }
 impl<T> Clone for Weak<T> { fn clone(&self) -> Weak<T> { if self.n != 0 { clack_std_count_add(self.n, 1); } Weak { v: self.v.alias__(), n: self.n } } }
 impl<T> Drop for Weak<T> { fn drop(&mut self) { if self.n != 0 { clack_std_count_drop(self.n, 1); } self.v.forget__(); } }
 
