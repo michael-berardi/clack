@@ -4056,7 +4056,7 @@ static Value text_out(CG *g,Expr *e,Expr *end,Text *expected) {
     if (open) {
         Expr *of=end->kind==EXPR_UNARY && end->op==TOK_AMP && !end->is_mut_ref?operand(end):NULL; bool part=of && of->kind==EXPR_METHOD_CALL && eq(of->method_name,"slice");
         Text t=part?place_type(g,operand(of)):NULL; while (t && *t=='&') t++;
-        if (end->kind==EXPR_IDENT && !end->names_item) { t=lookup(g->vars,path(g,end)).type; if (t && !eq(t,"String")) t=NULL; }  /* a name that has the text itself */
+        if (end->kind==EXPR_IDENT && !end->names_item && said_ref(end)) { t=lookup(g->vars,path(g,end)).type; if (t && !eq(t,"String")) t=NULL; }  /* a name that has the text itself */
         if (end->kind==EXPR_UNARY && end->op==TOK_STAR && said_ref(end) && operand(end)->kind==EXPR_IDENT && !operand(end)->names_item && eq(lookup(g->vars,path(g,operand(end))).type,"&String")) t="String";  /* `let u = &t; *u` of a t that is a text */
         if (gives_view(end) || string(t)) *expected="String";
     }

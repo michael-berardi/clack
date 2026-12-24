@@ -3809,7 +3809,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             if (t && t->kind!=TY_REF && !f->locals[z].window && !f->locals[z].lent && type_static(bc->l->s,t,false)) value.loans=0;  /* each reference in there is a field that was given what lasts */
             if (value.loans && in->op==MIR_UNOP && x>=0 && t && t->kind==TY_REF && !t->is_mut && taken_static(bc,x,in->part)) value.loans=0;
             if (p[z].status==INIT && f->locals[z].is_linear && !emptied(bc,p,z)) borrow_error(bc,z,in->span,0);
-            if (lent_directly(bc,p,z)) borrow_error(bc,z,in->span,in->expr_ref && in->expr_ref->kind==EXPR_FOR?4:3);  /* the name of a loop ends with each round */
+            if (lent_directly(bc,p,z)) borrow_error(bc,z,in->span,in->op==MIR_NOP && eq(in->str_val,"next")?4:3);
             EACH(k,bc->held,bc->words) if (p[k].loans) p[k].loans=without_through(bc,p[k].loans,z);
             value.loans=without_through(bc,value.loans,z);
             p[z]=value; if (value.loans || value.out) on(bc->held,z);
