@@ -1139,6 +1139,8 @@ static bool asks_each(G *g, const Item *fn, const Sub *s, T *to) {
     for (int i = 0; i < fn->bound_count; ++i) {
         if (of_each(fn->bounds[i].trait->name) && resolve(inst(g, fn->bounds[i].of, s)) == resolve(to)) return true;
     }
+    const Item *around = in_library(g, fn) ? NULL : fn->of_impl;  /* `impl<I: Iterator> Source<I> { fn new(items: I) }` */
+    for (int i = 0; around && i < around->bound_count; ++i) if (of_each(around->bounds[i].trait->name) && resolve(inst(g, around->bounds[i].of, s)) == resolve(to)) return true;
     return false;
 }
 /* `a..b` as an iterator: which function makes it. */
@@ -1651,6 +1653,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if (IS("rev") || IS("peekable") || IS("fuse") || IS("into_iter") || IS("iter") || IS("by_ref")) return is(base, "Range") ? (IS("rev") ? on : NULL) : IS("rev") || IS("peekable") || IS("fuse") ? on : NULL;
         if (IS("as_str") && is(resolve(item), "char")) return simple(g, "String");  /* what is left of `s.chars()` */
         if (IS("enumerate")) return vec(g, pair(g, size, item));
+        if (IS("peek") && element(base)) return maybe(g, seen);  /* what `next` will give, where it is */
         if (IS("cloned") || IS("copied")) return vec(g, resolve(item)->kind == TY_REF && !lent_twice(g, callee(e)) ? resolve(item)->inner : item);
         if (IS("or_default") && is(base, "Entry__")) return ref(g, base->args[0], true);
         if (IS("values") && is(base, "Map")) return vec(g, ref(g, base->args[1], false));
@@ -1896,6 +1899,16 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
                 Expr *list = method_expr(g, k && !walks(g, with[k]) ? method_expr(g, with[k], t->kind == TY_REF ? "iter" : "into_iter", NULL, at) : with[k], "collect", NULL, at); T *whole = vec(g, texts_lent(g, item)); ADD(list->targs, list->targ_count, whole); ADD(g->late, g->late_count, &list->targs[0]); with[k] = list; }
             Expr *now = all[i].op != TOK_EOF ? node(g, EXPR_BINARY, at) : method_expr(g, with[0], n, unary(g, TOK_AMP, false, with[1]), at);
             if (all[i].op != TOK_EOF) { now->op = all[i].op; now->lhs = with[0]; now->rhs = with[1]; }
+            *e = *now; e->site = s; return infer(g, e, want);
+        }
+    }
+    if (e->arg_count == 1 && (number(base) || is(base, "bool") || is(base, "char")) && !is_open(base)) {  /* `n.eq(&0)`: `n == 0` */
+        static const struct { const char *name; TokenKind op; } all[] = {{"eq",TOK_EQEQ},{"ne",TOK_NEQ},{"lt",TOK_LT},{"le",TOK_LE},{"gt",TOK_GT},{"ge",TOK_GE}};
+        for (size_t i = 0; i < sizeof(all) / sizeof(*all); ++i) if (eq(n, all[i].name)) {
+            Expr *with[2] = {callee(e), e->args[0]}; T *of[2] = {resolve(on), resolve(infer(g, e->args[0], ref(g, base, false)))}; struct Site *s = e->site;
+            if (of[1]->kind != TY_REF || !try_unify(g, plain(of[1]), base)) break;
+            for (int k = 0; k < 2; ++k) for (; of[k]->kind == TY_REF; of[k] = resolve(of[k]->inner)) with[k] = with[k]->kind == EXPR_UNARY && with[k]->op == TOK_AMP ? operand(with[k]) : unary(g, TOK_STAR, false, with[k]);
+            Expr *now = node(g, EXPR_BINARY, e->span); now->op = all[i].op; now->lhs = with[0]; now->rhs = with[1];
             *e = *now; e->site = s; return infer(g, e, want);
         }
     }
@@ -2724,6 +2737,7 @@ static T *value(G *g, Expr *e, T *want) {
             return inst(g, st->fn->value_type, s);
         }
         if (find_method(g, on, n, trait, &found)) {
+            if (!in_library(g, found.fn)) g->h->to_use(g->h->sema, g->fn, found.fn, e);
             Sub *s = fresh(g, found.fn, on, found.sub); T *t = fn_value(g, found.fn, s, on);
             if (found.im && found.im->library && eq(n, "new") && (is(resolve(on), "Vec") || is(resolve(on), "Map") || text(resolve(on)))) {  /* `or_insert_with(Vec::new)` */
                 struct Site *s = e->site; *e = *name_expr(g, is(resolve(on), "Vec") ? "vec_new__" : is(resolve(on), "Map") ? "map_new__" : "string_new__", e->span); e->site = s;
@@ -2754,6 +2768,7 @@ static T *value(G *g, Expr *e, T *want) {
     }
     Item *fn = g->h->fn(g->h->sema, g->fn, e);
     if (fn && !fn->is_method) {
+        if (!in_library(g, fn)) g->h->to_use(g->h->sema, g->fn, fn, e);  /* who it is given to asks no more */
         Sub *s = fresh(g, fn, NULL, NULL); T *t = fn_value(g, fn, s, NULL);
         for (int i = 0; i < e->targ_count && i < s->count; ++i) unify(g, s->types[i], inst(g, e->targs[i], NULL));
         struct Site *st = site(g, e); st->what = DO_VALUE; st->fn = fn; st->sub = s; st->type = t;
@@ -4115,7 +4130,7 @@ static void finish_site(G *g, Expr *e, struct Site *s) {
         Item *fn = like->check_only || (!like->generic_count && !f->inner && !in_library(g, like)) ? like : meant(g, like, im, own, f->inner, tr, at, &natural);
         if (!fn) return;
         Expr *was = callee(e), *to = node(g, EXPR_IDENT, at); to_name(g, to, fn->is_method ? conc(g, f->inner)->name : NULL, fn->name);
-        e->lhs = NULL; e->callee = to;
+        e->lhs = NULL; e->callee = to; to->handed_over = true;
         if (was->kind == EXPR_CALL || was->kind == EXPR_METHOD_CALL || was->kind == EXPR_BLOCK) {
             Expr *c = moved(g, e); e->kind = EXPR_BLOCK; Stmt *st = NEW(Stmt); st->kind = STMT_EXPR; st->expr = was; st->has_semi = true; st->span = at; ADD(e->stmts, e->stmt_count, st); e->tail_expr = c;
         }

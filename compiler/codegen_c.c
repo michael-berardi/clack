@@ -4039,6 +4039,12 @@ bool clack_gives_ref(const Expr *e) {
     }
     return t && *t=='&' && !starts(t,"&mut ") && !eq(t,"&str") && t[1]!='[';
 }
+/* `let it = v.iter()`, or a part that `chunks` gives: a list that nobody here frees, so its elements are where another list has them. */
+static bool views_another(CG *g,Value x) {
+    if (x.movable || !in_reach(x) || !generic(x.type,"Vec")) return false;
+    if (!x.seen) for (Drop *d=g->drops;d;d=d->next) if (eq(d->value.code,x.code)) return false;
+    return true;
+}
 /* The borrow checker took the names of this pattern for places that the value refers to. */
 static void claimed(CG *g,Expr *e,Value x) {
     if (x.type && *x.type!='&' && x.seen<2 && !starts(x.code,"(*") && !empty(x.type)) error(g,e->span,"this is a copy and not a reference, so nothing can be lent out of it; give it a name with its type first");
@@ -4083,6 +4089,7 @@ static Value block(CG *g,Expr *e,Text expected) {
                 g->vars->val.seen=true;  /* what is taken out of it is copied */
                 continue;
             }
+            if (clack_names_list(st) && generic(rhs.type,"Vec") && !rhs.movable && !g->fn->generic_count) { rhs=val(fmt(g,"&%s",rhs.type),fmt(g,"&(%s)",rhs.code)); rhs.looked=true; }  /* it refers to the list, as in Rust, and nothing is copied */
             if (st->let_type) rhs.given=false;  /* the program calls it an option itself */
             if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD) {
                 bool through=g->window,was=g->lent,copies=g->copies; g->copies=st->let_init && st->let_init->copies;
@@ -4375,9 +4382,19 @@ static bool gives_view(Expr *e) {
     for (int i=0;of==e && views[i];i++) if (eq(e->method_name,views[i])) return true;
     return false;
 }
+/* `match w { v => &v[1..] }` where it is not told yet what w is: a part of a text or of a list, and no pointer to it, is what the arm gives. */
+static bool gives_part(Expr *e) {
+    for (int i=0;i<e->arm_count;i++) {
+        Expr *of=e->arms[i].body; while (of && of->kind==EXPR_BLOCK && of->tail_expr) of=of->tail_expr;
+        if (of && of->kind==EXPR_UNARY && of->op==TOK_AMP && !of->is_mut_ref) of=operand(of); else continue;
+        if (of && of->kind==EXPR_METHOD_CALL && of->of_range && eq(of->method_name,"slice")) return true;
+    }
+    return false;
+}
 static Value branch(CG *g,Expr *e,Text want) {
     bool match=e->kind==EXPR_MATCH; MatchArm *arms=e->arms;
     if ((!want || eq(want,"&_") || eq(want,"&String")) && gives_view(e)) want="String";  /* each arm gives the text itself: a pointer to a part would be to what ends with its arm */
+    else if (match && eq(want,"&_") && gives_part(e)) want=NULL;
     if (!match && !e->else_branch) want="()";
     Value out=unit(),matched=unit();
     Expr *cond=e->cond?e->cond:operand(e);
@@ -4784,7 +4801,7 @@ static Value loop_of(CG *g,Expr *e) {
                 let_var(g,e->for_var,val(fmt(g,"&%s",et),fmt(g,"&((%s *)%s.data)[%s]",storage(g,et),v.code,i)));
             } else {
                 bool lent=*v.type=='&';
-                if (e->window && it->claimed) claimed(g,it,v);
+                if (e->window && it->claimed && !views_another(g,v)) claimed(g,it,v);
                 v=deref(g,v);
                 if (result(v.type) || option(v.type)) v=given(g,v,it,NULL);
                 Expr *over=e->then_branch?e->then_branch:e->rhs?e->rhs:e->tail_expr,*root=start_of(g,it);

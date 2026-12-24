@@ -2578,6 +2578,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
             e->callee = left;
             library_name(p, e->method_name); if (!strcmp(e->method_name, "cast") || (!strcmp(e->method_name, "as_bytes") && left->kind != EXPR_STR)) p->module->abstract = true;
             arguments(p, e, TOK_RPAREN);
+            if (e->arg_count == 1 && strlen(e->method_name) == 2 && strstr("eq ne lt le gt ge", e->method_name)) p->module->abstract = true;  /* `n.eq(&0)` */
             if (e->arg_count == 1) {  /* of a JoinSet or a Runtime: what they are given is a task by then */
                 Expr *arg = e->args[0]; bool work = !strcmp(e->method_name, "spawn") && arg->kind == EXPR_BLOCK && arg->async_block;
                 if (work || (!strcmp(e->method_name, "spawn_blocking") && arg->kind == EXPR_CLOSURE)) { e->args[0] = finish(p, spawn_of(p, arg, true, arg->span)); p->module->abstract = true; }

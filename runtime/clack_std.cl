@@ -59,7 +59,6 @@ extern "C" {
     #[axiom] fn clack_std_fd_read_all(h: i64, out: &mut Vec<u8>, most: i64) -> i64;
     #[axiom] fn clack_std_fd_write(h: i64, b: &[u8]) -> i64;
     #[axiom] fn clack_std_fd_write_text(h: i64, s: &str) -> i64;
-    #[axiom] fn clack_std_fs_write_text(p: &str, s: &str) -> i64;
     #[axiom] fn clack_std_pure_until(from: &[u8], at: usize, to: usize, end: u8, out: &mut Vec<u8>) -> usize;
     #[axiom] fn clack_std_pure_append(out: &mut Vec<u8>, b: &[u8]);
     #[axiom] fn clack_std_pure_see(b: &[u8], at: usize, to: usize) -> Vec<u8>;
@@ -1298,10 +1297,7 @@ pub fn fs__read_to_string<P: AsRef<Path>>(p: P) -> Result<String, Error> {
     Ok(s)
 }
 // The bytes of a file as they may be given: a text is written from where it is.
-trait Bytes { fn into_file__(&self, p: &str) -> i64; }
-impl Bytes for Vec<u8> { fn into_file__(&self, p: &str) -> i64 { clack_std_fs_write(p, self) } }
-impl Bytes for String { fn into_file__(&self, p: &str) -> i64 { clack_std_fs_write_text(p, self) } }
-pub fn fs__write<P: AsRef<Path>, Q: AsRef<[u8]>>(p: P, b: Q) -> Result<(), Error> { std__done(b.into_file__(p.text__())) }
+pub fn fs__write<P: AsRef<Path>, Q: AsRef<[u8]>>(p: P, b: Q) -> Result<(), Error> { let all: &[u8] = b.as_ref(); std__done(clack_std_fs_write(p.text__(), all)) }
 pub fn fs__create_dir<P: AsRef<Path>>(p: P) -> Result<(), Error> { std__done(clack_std_fs_mkdir(p.text__(), 511, false)) }
 pub fn fs__create_dir_all<P: AsRef<Path>>(p: P) -> Result<(), Error> { std__done(clack_std_fs_mkdir(p.text__(), 511, true)) }
 pub fn fs__remove_file<P: AsRef<Path>>(p: P) -> Result<(), Error> { std__done(clack_std_fs_remove(p.text__(), 0)) }
@@ -1377,7 +1373,18 @@ pub trait AsFd { fn as_fd(&self) -> BorrowedFd; }
 //@name std::os::unix::io::AsFd AsFd
 impl<H: Handle> AsFd for H { fn as_fd(&self) -> BorrowedFd { BorrowedFd { fd: clack_std_fd_raw(self.handle__()) as i32 } } }
 
+//@mod std::os::unix::ffi
+// What these add is with the types themselves; `Trait::f(&x)` is `x.f()` (compiler/pointers.h).
+pub trait OsStrExt {}
+pub trait OsStringExt {}
+
 //@mod std::os::unix::fs
+pub trait MetadataExt {}
+pub trait PermissionsExt {}
+pub trait FileTypeExt {}
+pub trait OpenOptionsExt {}
+pub trait DirBuilderExt {}
+pub trait FileExt {}
 pub fn unix_fs__symlink<P: AsRef<Path>, Q: AsRef<Path>>(a: P, b: Q) -> Result<(), Error> { std__done(clack_std_fs_two(a.text__(), b.text__(), 2)) }
 pub fn unix_fs__chown<P: AsRef<Path>>(p: P, uid: Option<u32>, gid: Option<u32>) -> Result<(), Error> {
     let u = match uid { Some(n) => n as i64, None => -1 };
@@ -1387,6 +1394,7 @@ pub fn unix_fs__chown<P: AsRef<Path>>(p: P, uid: Option<u32>, gid: Option<u32>) 
 
 //@mod std::os::unix::process
 pub trait CommandExt {}
+pub trait ExitStatusExt {}
 pub fn unix_process__parent_id() -> u32 { clack_std_proc_id(1) as u32 }
 
 //@mod std::env
