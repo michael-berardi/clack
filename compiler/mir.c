@@ -690,10 +690,18 @@ static bool is_copied(Lower *l,int id) {
     if (t && (t->kind==TY_TUPLE || t->kind==TY_ARRAY || eq(t->name,"Option") || eq(t->name,"Result")) && copied(l,t)==1) v->is_copy=true;
     return v->is_copy;
 }
+/* A name that is a `&` in Rust, whatever stands for it here: `let t = s.trim_matches(..)` has a text of its own, and `t` can still be used
+ * as often as one likes. */
+static bool names_shared(Lower *l,int src,const Expr *e) {
+    if (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_PATH) || !e->known || local_named(l,(Expr *)e)!=src) return false;
+    const TypeExpr *t=e->known; while (t && t->kind==TY_INFER && t->inner) t=t->inner;
+    return t && t->kind==TY_REF && !t->is_mut;
+}
 static void transfer(Lower *l,int dst,int src,Expr *e) {
     if (!open_block(l) || src<0) return;
     is_copied(l,src);
     MirLocal *v=&l->f->locals[src];
+    if (!v->is_copy && !v->is_linear && names_shared(l,src,e)) v->is_copy=true;
     if (dst>=0 && !l->f->locals[dst].refs) l->f->locals[dst].refs=v->refs;
     if (dst>=0 && v->view && v->is_copy) l->f->locals[dst].view=true;
     if (dst>=0 && v->frozen) l->f->locals[dst].frozen=true;

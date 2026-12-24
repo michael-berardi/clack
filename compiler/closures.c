@@ -775,6 +775,7 @@ static Elem kept(X *x,Elem v,const char *base) {
 /* `lent`: the closure gets a `&` to the value, which stands here for itself. */
 static void bind(X *x,const Param *p,Pattern *q,int refs,Elem v,bool lent,const Subst **s) {
     for (;q->kind==PAT_REF;q=q->subpats[0]) refs++;
+    bool through=lent && !refs;  /* `|(a, _)|` of what is lent looks at the parts */
     if (lent && refs) refs--;
     if (q->kind==PAT_TUPLE && q->sub_count==2 && v.two) {
         for (int i=0;i<2;i++) bind(x,NULL,q->subpats[i],0,v.two[i],false,s);
@@ -791,6 +792,7 @@ static void bind(X *x,const Param *p,Pattern *q,int refs,Elem v,bool lent,const 
     }
     Expr *e=value_of(x,v);
     while (refs-->0) e=un(x,TOK_STAR,e,false);
+    if (through && !v.two && q->kind!=PAT_IDENT) e=un(x,TOK_AMP,e,false);
     q=copy_pattern(x,q,s);
     put(x,STMT_LET,q,t,e);
 }
