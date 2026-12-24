@@ -1539,7 +1539,7 @@ static bool expand_option(const ClosureEnv *v,Expr *e) {
     bool eager=eq(n,"ok_or") || eq(n,"map_or"); Expr *given=eq(n,"ok_or")?f:eager?g:NULL;
     bool moves=(takes && f->kind==EXPR_CLOSURE && f->moves) || (g && g->kind==EXPR_CLOSURE && g->moves) || (takes && f->kind==EXPR_BLOCK && in_block(f)) || (g && g->kind==EXPR_BLOCK && in_block(g));
     if (moves || (eager && !simple(given))) {  /* the value first, then what else there is */
-        char *was=fresh(x,"value"); let(x,was,false,NULL,on); on=id(x,was);
+        char *was=fresh(x,"value"); let(x,was,false,NULL,on); x->cur->stmts[x->cur->stmt_count-1]->whole=true; on=id(x,was);  /* what is made on the way to it stays until the statement is done: a guard */
         if (eager && !simple(given)) { char *k=fresh(x,"other"); let(x,k,false,NULL,given); given=id(x,k); }
         if (!eq(n,"ok_or") && f) f=own_captures(x,f);
         if (g && !eager) g=own_captures(x,g);
