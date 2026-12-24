@@ -2568,6 +2568,11 @@ void clack_jw_u64(ClackJsonOut *o, uint64_t v) {
     char buf[24], *end = buf + sizeof buf, *p = decimal_u64(end, v);
     clack_jw_raw(o, p, (size_t)(end - p));
 }
+void clack_jw_wide(ClackJsonOut *o, clack_u128 v, bool with_sign) {
+    ClackString s = with_sign ? clack_str_from_i128((clack_i128)v) : clack_str_from_u128(v);
+    clack_jw_raw(o, s.data, s.len);
+    clack_str_drop(&s);
+}
 /* `n` digits, the first of them times ten to the power `exp`, as serde_json lays a float out: 1.0, 0.00001, 1e-6, 1.5e+16. */
 static void jw_digits(ClackJsonOut *o, bool minus, const char *digits, int n, int exp, int least, int widest) {
     char buf[64];
@@ -2892,6 +2897,32 @@ bool clack_jr_u64(ClackJsonIn *in, uint64_t *out, uint64_t high, const char *typ
     if (!k) return false;
     if (k == 'i' || u > high) return jr_out_of(in, k, u, type);
     *out = u;
+    return true;
+}
+/* 128 bits, as serde_json reads them: from text the digits alone, and from a value that is there already what a u64 or an i64 holds. */
+bool clack_jr_wide(ClackJsonIn *in, clack_u128 *out, bool with_sign, const char *type) {
+    char c = jr_peek(in);
+    if (in->parts) {
+        if (with_sign && c == '-') { int64_t v; if (!clack_jr_i64(in, &v, INT64_MIN, INT64_MAX, type)) return false; *out = (clack_u128)(clack_i128)v; return true; }
+        uint64_t v; if (!clack_jr_u64(in, &v, UINT64_MAX, type)) return false;
+        *out = v; return true;
+    }
+    if (in->pos >= in->n) return jr_eof(in, "EOF while parsing a value");
+    bool minus = c == '-', large = false;
+    if (minus && !with_sign) return jr_syntax(in, in->pos + 1, "number out of range");
+    if (minus) ++in->pos;
+    if (!digit(jr_at(in))) return jr_syntax(in, in->pos + 1, "invalid number");
+    clack_u128 v = 0, most = !with_sign ? UINT128_MAX : (clack_u128)INT128_MAX + minus;
+    if (jr_at(in) == '0') {
+        ++in->pos;
+        if (digit(jr_at(in))) return jr_syntax(in, in->pos + 1, "invalid number");
+    } else for (; digit(jr_at(in)); ++in->pos) {
+        unsigned d = (unsigned)(jr_at(in) - '0');
+        if (v > (most - d) / 10) large = true;
+        if (!large) v = v * 10 + d;
+    }
+    if (large) return jr_syntax(in, in->pos, "number out of range");
+    *out = minus ? (clack_u128)0 - v : v;
     return true;
 }
 bool clack_jr_f64(ClackJsonIn *in, double *out, const char *type) {
