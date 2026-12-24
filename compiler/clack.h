@@ -290,8 +290,10 @@ struct TypeExpr {
     bool lasts;             /* `&'static T` */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
+    bool bytes;             /* of the library, and a list of its own where Rust gives a `&[u8]` into the value: `as_bytes()` of an OsStr */
     unsigned char texts;    /* of a field: which texts have come there (views.h) */
-    bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here; what it points to is not looked at */
+    bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here */
+    TypeExpr *points; /* .. and what is there, where that is said; pointers.h reads and writes it */
 };
 
 typedef enum PatKind {
@@ -516,6 +518,7 @@ struct Expr {
     bool task_moves;   /* a task body takes what it uses; an arm of join! or select! only as far as its body does, and works with the rest in its place */
     int arm_group;     /* an arm: a number for all arms of one join! or select! */
     ArmUse *arm_uses;
+    bool named_later;  /* the call that the name of an `async` block stands for */
     bool starred;      /* generic.c: `*b` of a Box, as `b.v[0]`: where the value itself is wanted it is moved out */
     bool apart;        /* generic.c: a block around what has the `.await`, until the types are known */
     Item *task;        /* EXPR_CLOSURE: the body of a task, a function of its own */
