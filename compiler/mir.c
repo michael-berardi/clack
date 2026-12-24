@@ -37,6 +37,7 @@ typedef struct {
     TypeExpr *want;  /* the declared type of the place the next expression goes to; NULL where nothing is declared */
     struct Late *late;
     Expr *arm[32]; int arm_count,arms;  /* of the join! or select! that is made */
+    int *arm_holds,held_count,held_cap;  /* what its arms have through references */
     struct Stop *stop; bool stoppable;  /* the operation of task::timeout around this; the whole function may be stopped at an `.await` */
     Expr *done; int done_x;  /* an expression that has been lowered already, and where its value is */
 } Lower;
@@ -4020,13 +4021,19 @@ static bool stale(const Expr *one,const ArmUse *a,const Expr *other,const ArmUse
 }
 /* Arms run at the same time, so what one of them changes no other may use. */
 static void arms_agree(Lower *l,Expr *e) {
-    if (l->arms!=e->arm_group) { l->arms=e->arm_group; l->arm_count=0; }
+    if (l->arms!=e->arm_group) { l->arms=e->arm_group; l->arm_count=l->held_count=0; }
     for (int i=0;i<l->arm_count;i++) for (ArmUse *a=l->arm[i]->arm_uses;a;a=a->next) for (ArmUse *b=e->arm_uses;b;b=b->next)
         if ((((a->how==1 || b->how==1) && !a->copied && !b->copied) || stale(l->arm[i],a,e,b,false) || stale(e,b,l->arm[i],a,true)) && eq(a->name,b->name) && parts_meet(a->path,b->path) && lookup(l,(char *)a->name)>=0) {
             if (!l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL4004",e->span,"two arms of one join! or select! use the same variable, and one of them changes it",a->name);
             return;
         }
     if (l->arm_count<32) l->arm[l->arm_count++]=e;
+}
+/* What an arm has through a reference of the function around it, it has until all arms are over: an arm after it cannot change what that refers to. */
+static void hold(Lower *l,Expr *e,int slot,const TypeExpr *of) {
+    if (slot<0 || !e->arm_group || !of || of->kind!=TY_REF) return;
+    l->arm_holds=expand(l->a,l->arm_holds,l->held_count,&l->held_cap,sizeof(*l->arm_holds));
+    l->arm_holds[l->held_count++]=slot;
 }
 static int lower_task(Lower *l,Expr *e) {
     Item *it=e->task; bool first=!it->params;
@@ -4041,6 +4048,7 @@ static int lower_task(Lower *l,Expr *e) {
         for (int i=0;i<u.used_count;i++) e->args[i]=u.used[i];
     }
     if (e->arm_group) arms_agree(l,e);
+    int before=e->arm_group?l->held_count:0;
     for (int i=0;i<e->arg_count && open_block(l);i++) {
         Expr *c=e->args[i];
         int x=lookup(l,c->str_val),how=arm_use(l,e,c->str_val,x);
@@ -4057,7 +4065,24 @@ static int lower_task(Lower *l,Expr *e) {
             Expr *ref=arena_alloc(l->a,sizeof(*ref)),*place=c; memset(ref,0,sizeof(*ref));
             if (whole && whole->kind==TY_REF) { place=arena_alloc(l->a,sizeof(*place)); memset(place,0,sizeof(*place)); place->kind=EXPR_UNARY; place->op=TOK_STAR; place->rhs=c; place->span=c->span; }
             ref->kind=EXPR_UNARY; ref->op=TOK_AMP; ref->is_mut_ref=how==1; ref->rhs=place; ref->span=c->span; ref->resolved_type=how?"&mut _":"&_";
-            lower(l,ref);
+            bool parts=false; for (ArmUse *u=e->arm_uses;u;u=u->next) if (eq(u->name,c->str_val)) { parts=u->path && *u->path; if (!parts) break; }
+            if (!parts) hold(l,e,lower(l,ref),whole);
+            else for (ArmUse *u=e->arm_uses;u;u=u->next) if (eq(u->name,c->str_val)) {  /* only the fields that it names: another arm may have a `&mut` to the next one */
+                bool inside=false,earlier=true,change=false;  /* one reference for each place, to all of it that the arm names */
+                for (ArmUse *o=e->arm_uses;o;o=o->next) {
+                    if (o==u) { earlier=false; continue; }
+                    if (!eq(o->name,u->name) || !parts_meet(o->path,u->path)) continue;
+                    size_t n=strlen(o->path),m=strlen(u->path); inside|=n<m || (n==m && earlier); change|=o->how==1;
+                }
+                if (inside) continue;
+                change|=u->how==1;
+                Expr *one=arena_alloc(l->a,sizeof(*one)); *one=*ref; one->rhs=c; one->is_mut_ref=change; one->resolved_type=change?"&mut _":"&_";
+                for (const char *at=u->path;*at;) {
+                    size_t n=strcspn(at,"."); Expr *field=arena_alloc(l->a,sizeof(*field)); memset(field,0,sizeof(*field));
+                    field->kind=EXPR_FIELD; field->lhs=one->rhs; field->method_name=field->str_val=arena_strndup(l->a,at,n); field->span=c->span; one->rhs=field; at+=n+(at[n]=='.');
+                }
+                hold(l,e,lower(l,one),whole);
+            }
             continue;
         }
         bool moves=e->task_moves || how==2;
@@ -4067,6 +4092,7 @@ static int lower_task(Lower *l,Expr *e) {
         if (moves) { transfer(l,slot,from,c); used_up(l,slot,c); }  /* the task owes it from here on */
         else emit(l,MIR_NOP,slot,from,-1,c);
     }
+    for (int i=0;i<before && open_block(l);i++) emit(l,MIR_NOP,-1,l->arm_holds[i],-1,e)->str_val="held";
     if (!first) return made;
     struct Task *t=arena_alloc(l->a,sizeof(*t)); memset(t,0,sizeof(*t));
     t->f=(MirFunc){.name=it->name,.ast_item=it};
