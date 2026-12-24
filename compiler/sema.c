@@ -106,7 +106,11 @@ static bool collect_file(Sema *s,int id,const char *name,Span at,const char *dir
     SourceFile *sf=&s->ss->files[id];
     TokenList ts={0};
     if (!clack_lex(s->a,sf,sf->is_rust_dialect,&ts,s->d)) { clack_token_list_free(&ts); return false; }
+    bool within=clack_cfg.in_package;
+    clack_cfg.in_package=s->package!=0;
+    clack_cfg.file=sf->path;
     ModuleAst *m=clack_parse(s->a,&ts,id,name,s->d);
+    clack_cfg.in_package=within;
     clack_token_list_free(&ts);
     if (!m) return false;
     m->rust_dialect |= sf->is_rust_dialect;
@@ -123,7 +127,9 @@ static void load_mod(Sema *s,Item *it,const char *dir,int depth) {
         s->mods=grown;
     }
     s->mods[s->mod_count++]=join_path(s,s->mod_name,it->name);
-    static const char *suffix[]={".clack",".cl",".rt",".rs","/mod.clack","/mod.cl"};
+    static const char *suffix[]={".clack",".cl",".rt",".rs","/mod.clack","/mod.cl","/mod.rs"};
+    const char *stands=NULL;  /* `#[path = ".."]`: from the folder of the file that says it */
+    for (int i=0;i<it->attr_count;i++) if (eq(it->attrs[i].name,"path")) stands=it->attrs[i].arg;
     char base[4096],path[4096];
     clack_path_join_buf(dir,it->name,base,sizeof(base));
     if (!it->mod_is_external) {
@@ -133,10 +139,18 @@ static void load_mod(Sema *s,Item *it,const char *dir,int depth) {
         return;
     }
     int id=-1;
-    for (int pass=0;pass<2 && id<0;pass++) {
+    if (stands) {
+        char here[4096];
+        clack_dirname(s->ss->files[it->span.file_id].path,here,sizeof(here));
+        clack_path_join_buf(here,stands,path,sizeof(path));
+        for (int j=0;j<s->ss->count;j++) if (eq(s->ss->files[j].path,path)) id=j;
+        if (id<0 && !(s->package && s->packages->v[s->package].bundle)) id=sourceset_load(s->ss,path);
+        clack_dirname(path,base,sizeof(base));
+    }
+    for (int pass=0;pass<2 && id<0 && !stands;pass++) {
         if (pass && eq(dir,s->base_dir)) break;
         if (pass) clack_path_join_buf(s->base_dir,it->name,base,sizeof(base));
-        for (int i=0;i<6;i++) {
+        for (int i=0;i<7;i++) {
             if (snprintf(path,sizeof(path),"%s%s",base,suffix[i]) >= (int)sizeof(path)) continue;
             for (int j=0;j<s->ss->count;j++) if (eq(s->ss->files[j].path,path)) id=j;
             bool bundled=s->package && s->packages->v[s->package].bundle;  /* its files are all in the set already */
@@ -960,6 +974,11 @@ static char *call(Sema *s,Expr *e) {
     char *name=method ? ename(e) : target ? ename(target) : ename(e);
     name=(char*)last(name);
     bool macro=e->kind==EXPR_MACRO_CALL;
+    if (macro && eq(name,"module_path")) {  /* the module is known here */
+        char *path=join_path(s,clack_cfg.pkg_name,s->mod_name);
+        e->kind=EXPR_STR; e->str_val=path?path:"main"; e->str_len=strlen(e->str_val);
+        return "str";
+    }
     if (macro && name) {
         size_t len=strlen(name);
         if (len && name[len-1]=='!') name=arena_strndup(s->a,name,len-1);

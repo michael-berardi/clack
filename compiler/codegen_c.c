@@ -2408,14 +2408,10 @@ static Value macro_call(CG *g,Expr *e,Text expected) {
         Value whole_file=local(g,"String",fmt(g,"CLACK_STR(%s, %zu)",lit,size)); whole_file.fixed=true;
         return whole_file;
     }
-    if (eq(n,"cfg")) {
-        Expr *a=e->arg_count?e->args[0]:NULL;
-        Text key=path(g,a),v=key;
-        if (a && a->rhs) { key=path(g,a->lhs); v=path(g,a->rhs); }
-        if (eq(v,"debug_assertions")) return val("bool",g->opt->release_mode?"false":"true");
-        if (eq(v,"test")) return val("bool",g->opt->emit_test_runner?"true":"false");
-        if (eq(v,"unix")) return val("bool","(strcmp(CLACK_OS_NAME, \"windows\") != 0)");
-        return val("bool",fmt(g,"(strcmp(%s, %s) == 0)",eq(key,"target_arch") || eq(v,"x86_64") || eq(v,"aarch64")?"CLACK_ARCH_NAME":"CLACK_OS_NAME",quote(g,v)));
+    if (eq(n,"file")) {
+        Text shown=file(g,e->span);
+        Value name=local(g,"String",fmt(g,"CLACK_STR(%s, %zu)",quote(g,shown),strlen(shown))); name.fixed=true;
+        return name;
     }
     if (eq(n,"assert") || eq(n,"assert_eq") || eq(n,"assert_ne") || eq(n,"prove") || eq(n,"debug_assert")) {
         if (eq(n,"debug_assert") && g->opt->release_mode) return unit();
