@@ -3137,9 +3137,9 @@ static bool past_shared(Borrow *bc,Expr *e,bool end) {
 }
 static bool through_guard(Borrow *bc,int x,const char *part);
 /* The first field on the way from the value this place starts at. */
-static const char *field_at_base(const Expr *e) {
+static const char *field_at_base(Expr *e) {
     const char *n=NULL; if (e && e->kind==EXPR_UNARY && e->op==TOK_AMP) e=operand(e);
-    for (;e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || dereference(e));e=dereference(e)?operand(e):e->lhs?e->lhs:e->callee) if (e->kind==EXPR_FIELD) n=name((Expr *)e);
+    for (;e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || dereference(e));e=dereference(e)?operand(e):e->lhs?e->lhs:e->callee) if (e->kind==EXPR_FIELD) n=name(e);
     return n;
 }
 /* The loans of a new reference to this place, which starts from x: `&place`, or a method's receiver. `star`: x is a reference. */
@@ -3166,7 +3166,7 @@ static int borrowed(Borrow *bc,Place *p,int x,int part,Expr *place,bool star,boo
     own.through=true;
     own.exact=dereference(place) && operand(place) && (operand(place)->kind==EXPR_IDENT || operand(place)->kind==EXPR_PATH);
     if (!mut && !own.exact) {  /* `&x.s` of a `&&P` goes through both: what it refers to is lent by the inner one, and not by the one that refers to that */
-        int inner=0; const TypeExpr *t=found_out(full_type(bc->l,x)); const Expr *at=place;
+        int inner=0; const TypeExpr *t=found_out(full_type(bc->l,x)); Expr *at=place;
         while (at && !dereference(at) && at->kind!=EXPR_IDENT && at->kind!=EXPR_PATH && (at->kind==EXPR_FIELD || at->kind==EXPR_INDEX)) at=at->lhs?at->lhs:at->callee;
         while (at && dereference(at)) at=operand(at);
         if (at && place!=at && !dereference(place) && (at->kind==EXPR_IDENT || at->kind==EXPR_PATH)) for (;t && t->kind==TY_REF && !t->is_mut;t=found_out(t->inner)) inner++;
