@@ -74,8 +74,8 @@ typedef struct {
     Item *fn;
     const MirFunc *cur_mir;
     /* O(1) per-function proof index keyed by AST Expr* */
-    struct ProofEntry { const Expr *expr; MirOp op; TokenKind bin; Text type; bool ok, u32_div; } *proof_tab;
-    size_t proof_cap;
+    struct ProofEntry { const Expr *expr; MirOp op; TokenKind bin; Text type; bool ok, u32_div; } *proof_tab, *proof_all;
+    size_t proof_cap,proof_room;  /* what is used, and what there is */
     Text owner, ret;
     Text lasting;  /* the `static` made last */
     Text result_name, out_label, leaving;  /* where a `return` puts its value and goes: those of the function, or of a closure written out in it */
@@ -125,6 +125,7 @@ typedef struct {
     bool json_aside;  /* a `Json` shares what it holds, but never points to a variable */
     bool written;  /* .. with a `&` in the program */
     SeenNames def_of,glue_of;  /* where they are in the lists */
+    SeenNames arg_of;  /* the parts of a type's name, which are asked for millions of times */
 } CG;
 
 static bool eq(Text a, Text b) { return a && b && !strcmp(a,b); }
@@ -250,6 +251,7 @@ static struct MirOf *mir_entry(CG *g, const Item *fn) {
 static const MirFunc *mir_of(CG *g, const Item *fn) { return g->mir && fn ? mir_entry(g, fn)->f : NULL; }
 static void index_proofs(CG *g, Item *fn) {
     g->cur_mir = NULL;
+    struct ProofEntry *had = g->proof_all;
     g->proof_tab = NULL;
     g->proof_cap = 0;
     if (!g->mir || !fn) return;
@@ -260,7 +262,8 @@ static void index_proofs(CG *g, Item *fn) {
     for (int b = 0; b < mf->block_count; b++) total += (size_t)mf->blocks[b].inst_count;
     size_t cap = 32;
     while (cap < total * 2 + 16) cap <<= 1;
-    struct ProofEntry *tab = arena_alloc(&g->mem, cap * sizeof(*tab));
+    struct ProofEntry *tab = cap <= g->proof_room ? had : arena_alloc(&g->mem, cap * sizeof(*tab));
+    if (tab != had) { g->proof_all = tab; g->proof_room = cap; }
     memset(tab, 0, cap * sizeof(*tab));
     size_t mask = cap - 1;
     for (int b = 0; b < mf->block_count; b++) {
@@ -507,10 +510,14 @@ static Text arg(CG *g,Text t,int i) {
     if (a_slice(t)) t=behind_type(g,t);
     Text a=t?strchr(t,'<'):NULL;
     if (!a) return NULL;
-    int depth=0;
+    int depth=0,which=i; Text known=seen(&g->arg_of,t,which); if (known) return known;
     for (Text p=++a;*p;p++) {
         if (!depth && (*p==',' || *p=='>')) {
-            if (!i--) return canon(g,arena_strndup(&g->mem,a,(size_t)(p-a)));
+            if (!i--) {
+                Text part=arena_strndup(&g->mem,a,(size_t)(p-a)); known=canon(g,part);
+                if (!eq(part,"Self")) see(&g->mem,&g->arg_of,arena_strdup(&g->mem,t),which,(void *)known);
+                return known;
+            }
             if (*p=='>') return NULL;
             a=p+1;
         } else if (*p=='<') depth++;
@@ -4054,7 +4061,7 @@ static void forget_since(CG *g,Def *defs,Glue *glue) {
     for (Glue *p=g->glue;p && p!=glue;p=p->next) { unsee(&g->glue_of,p->type,p->does); unsee(&g->glue_of,p->name,NAMED_SO); }
 }
 /* `tried` was a copy of g, whose buffers are thrown away: what it looked up stays known, but not what it declared. */
-static void after_trying(CG *g,CG *tried) { forget_since(tried,g->defs,g->glue); g->def_of=tried->def_of; g->glue_of=tried->glue_of; }
+static void after_trying(CG *g,CG *tried) { forget_since(tried,g->defs,g->glue); g->def_of=tried->def_of; g->glue_of=tried->glue_of; g->arg_of=tried->arg_of; }
 /* What a `here` block gives. Where nothing around it tells, its exits and its end do: it is written into buffers that are thrown away. */
 static Text here_type(CG *g,Expr *e,Text want) {
     Text t=e->closure_ret?opened(g,type(g,e->closure_ret),e->closure_ret,false):NULL;

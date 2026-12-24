@@ -923,6 +923,7 @@ typedef struct MirLocal {
     bool gate;              /* .. and that is one of those */
     unsigned char in_place; /* of an arm: a variable of the function around it, 1 to look at, 2 to change */
     TypeExpr *full;         /* the whole type, with what a container holds, where it is known; type_name leaves that out */
+    const char *spelled; TypeExpr *says;  /* mir.c: the type that the name `spelled` says */
     Span span;
 } MirLocal;
 

@@ -372,7 +372,9 @@ static TypeExpr *spelled(Lower *l,const char *t) {
 static TypeExpr *full_type(Lower *l,int id) {
     if (id<0) return NULL;
     MirLocal *v=&l->f->locals[id];
-    return v->full?v->full:l->f->ast_item->generic_count?NULL:spelled(l,v->type_name);
+    if (v->full || l->f->ast_item->generic_count) return v->full;
+    if (v->spelled!=v->type_name) { v->spelled=v->type_name; v->says=spelled(l,v->type_name); }  /* asked again and again */
+    return v->says;
 }
 static bool complete(TypeExpr *t) {
     if (!t) return true;
@@ -3886,7 +3888,7 @@ static void ownership(Program *all,Checked *fn) {
     if (!f->local_count) { arena_free(&tmp); fn->state=CHECKED; all->depth--; return; }
     MirLocal *locals=arena_alloc(&tmp,sizeof(MirLocal)*3*(size_t)f->local_count);
     int *lent=arena_alloc(&tmp,sizeof(int)*(size_t)f->local_count),*inner=arena_alloc(&tmp,sizeof(int)*(size_t)f->local_count);
-    memcpy(locals,f->locals,sizeof(MirLocal)*(size_t)f->local_count);
+    memcpy(locals,f->locals,sizeof(MirLocal)*(size_t)f->local_count);  /* what is found out of these from here on ends with `tmp` */
     f->locals=locals;
     for (int i=0;i<bc.outside;i++) {
         MirLocal v=locals[i];
