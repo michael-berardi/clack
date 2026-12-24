@@ -1450,7 +1450,7 @@ static bool gathered(G *g, Expr *e, const char *into, T *item, T *want, T **made
     T *to = e->targ_count ? inst(g, e->targs[0], NULL) : want, *t = to ? resolve(to) : NULL;
     if (t && (is(t, "Result") || is(t, "Option")) && t->arg_count) t = resolve(t->args[0]);
     if (!t || t->kind != TY_NAMED || !type_item(g, t) || box_of(t)) return false;  /* also `sum` of what is no number, as a Duration */
-    Expr *list = moved(g, e); struct Site *s = list->site; list->site = NULL;
+    Expr *list = moved(g, e); struct Site *s = list->site; list->site = NULL; list->known = NULL;
     list->targs = NULL; list->targ_count = 0; T *one = vec(g, texts_lent(g, item)); ADD(list->targs, list->targ_count, one); ADD(g->late, g->late_count, &list->targs[0]);
     if (into) list->method_name = list->str_val = "collect";
     *e = *call_expr(g, name_expr(g, into ? into : "collected__", list->span), list, list->span); e->site = s;
