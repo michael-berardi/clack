@@ -1,0 +1,1 @@
+use std::rc::Rc; #[derive(Debug)] pub struct Own { a: Rc<i64> } pub fn both() -> String { format!("{:?}", Own { a: Rc::new(n()) }) } pub mod inner { use std::path::Path; pub fn x() -> usize { Path::new("a/b").components().count() + super::n() as usize } }

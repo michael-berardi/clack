@@ -11,7 +11,7 @@ typedef struct { enum { LOOKED_AT, TO_C, KEPT, PLACED } how; unsigned char *text
 typedef struct Around { const char *label; bool block; Goes to; struct Around *up; } Around;
 typedef struct { Lower *l; Item *fn; Held *held; Around *loops; Goes back; Goes *here; int inside; bool changed,marking; unsigned char *none; } Views;
 typedef enum { LASTS, OWN_PLACE, FOR_NOW, COPIED } Root;  /* what a text is cut from */
-static const Goes looked={LOOKED_AT,NULL,false},to_c={TO_C,NULL,false},kept={KEPT,NULL,false};
+static const Goes looked={LOOKED_AT,NULL,false},to_c={TO_C,NULL,false},kept={KEPT,NULL,false},owned={KEPT,NULL,true};  /* `owned`: a String is asked for */
 static Goes to_place(unsigned char *texts) { return (Goes){PLACED,texts,false}; }
 static void text_goes(Views *v,Expr *e,Goes to);
 static Root cut_from(Views *v,Expr *e);
@@ -193,9 +193,9 @@ static Root cut_from(Views *v,Expr *e) {
 }
 /* A text, or an option of some, that is a part of others and goes on. `cut`: it is made here, and can as well be made as a copy. */
 /* `&s` of a text of its own, or a parameter: code generation has always known that those belong to somebody else. */
-static bool as_before(Views *v,Expr *e,Root from) {
+static bool as_before(Views *v,Expr *e,Goes to,Root from) {
     while (e->kind==EXPR_UNARY && (e->op==TOK_AMP || e->op==TOK_STAR)) e=operand(e);
-    if (e->kind==EXPR_METHOD_CALL || e->kind==EXPR_CALL) return false;  /* what a function gives is a part since this step only */
+    if ((e->kind==EXPR_METHOD_CALL || e->kind==EXPR_CALL) && to.stays) return false;  /* who takes it frees it */
     Held *h=held_as(v,e); return from==OWN_PLACE || (h && h->param && lent_text(h->type));
 }
 static void part_goes(Views *v,Expr *e,Goes to,Root from,bool cut) {
@@ -205,7 +205,7 @@ static void part_goes(Views *v,Expr *e,Goes to,Root from,bool cut) {
         if (views && to.stays && !v->fn->stores_texts) v->fn->stores_texts=v->changed=true;
         if (views && only_views(to.texts)) mark(v,e,TEXT_VIEW); else if (!cut) mark(v,e,TEXT_COPY);
     } else if (to.how==LOOKED_AT) { if (cut && from!=COPIED) mark(v,e,TEXT_VIEW); }
-    else if (!cut && (to.how==TO_C || !as_before(v,e,from))) mark(v,e,to.how==TO_C?TEXT_ZERO:TEXT_COPY);
+    else if (!cut && (to.how==TO_C || !as_before(v,e,to,from))) mark(v,e,to.how==TO_C?TEXT_ZERO:TEXT_COPY);
 }
 static void binds_texts(Views *v,Pattern *p,TypeExpr *t,unsigned char *from,bool mut) {
     if (!p) return;
@@ -445,6 +445,7 @@ static void block_goes(Views *v,Expr *e,Goes to) {
 static void goes(Views *v,Expr *e,Goes to);
 static void text_goes(Views *v,Expr *e,Goes to) {
     if (!e) return;
+    if (to.how==KEPT && e->owned_copy) to=owned;
     goes(v,e,to);
     /* What goes to a place of views is one, however it was made: code generation must not make a text of its own there. */
     if (v->marking && !e->text_seen_as && to.how==PLACED && *to.texts && only_views(to.texts) && !is_number(e) && e->kind!=EXPR_RETURN && e->kind!=EXPR_BREAK) mark(v,e,TEXT_VIEW);

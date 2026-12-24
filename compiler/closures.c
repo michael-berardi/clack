@@ -1599,6 +1599,7 @@ static bool expand_option(const ClosureEnv *v,Expr *e) {
         if (inside->stmt_count) { inside->tail_expr=no; no=inside; }
         x->cur=cur;
         bool used=!eq(n,"is_err_and") && !eq(n,"err");
+        if (as && !r && !strstr(n,"deref")) yes->lends_place=on;  /* it holds a `&`, however the name in it is seen */
         arms[r][0]=(MatchArm){.pat=variant(x,r?"Ok":"Some",used?val:"_"),.body=yes,.span=x->at};
         arms[r][1]=(MatchArm){.pat=variant(x,r?"Err":"None",r?named?why:"_":NULL),.body=no,.span=x->at};
     }

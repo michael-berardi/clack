@@ -24,6 +24,7 @@ const char *token_kind_name(TokenKind k) {
 
 void clack_token_list_free(TokenList *tl) {
     if (!tl) return;
+    for (Included *i = tl->included; i; i = i->next) free(i->tokens.items);
     free(tl->items);
     *tl = (TokenList){0};
 }
@@ -450,4 +451,33 @@ bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect, TokenList 
         else punctuation(l);
     }
     return errors == diags->error_count;
+}
+
+/* `include!("file")`: the path is from the folder of the file that says it. A file that is not there is told of where the macro is read,
+ * which `#[cfg]` may leave out. */
+static bool include_files(Arena *arena, SourceSet *ss, int in, bool rust, const TokenList *from, int depth, TokenList *all, DiagList *diags) {
+    for (int i = 0; depth < 16 && i + 3 < from->count; ++i) {
+        const Token *t = &from->items[i];
+        if (t->kind != TOK_IDENT || t->len != 7 || memcmp(t->text, "include", 7) || t[1].kind != TOK_BANG || t[3].kind != TOK_STR_LIT || t[2].kind == TOK_IDENT) continue;
+        char dir[4096], path[4096], *name = arena_strndup(arena, t[3].text, t[3].len);
+        clack_dirname(ss->files[in].path, dir, sizeof(dir));
+        clack_path_join_buf(dir, name, path, sizeof(path));
+        int id = -1;
+        for (int k = 0; k < ss->count && id < 0; ++k) if (!strcmp(ss->files[k].path, path)) id = k;
+        if (id < 0 && !ss->files[in].in_memory) id = sourceset_load(ss, path);
+        if (id < 0) continue;
+        if (id == in || ss->files[id].included) id = sourceset_again(ss, id);
+        ss->files[id].included = true; ss->files[id].within.file_id = in; ss->files[id].within.start = t->span.start;
+        Included *file = arena_alloc(arena, sizeof(*file));
+        *file = (Included){.site = t->span, .file_id = id, .next = all->included};
+        SourceFile text = ss->files[id];
+        bool read = clack_lex(arena, &text, rust || text.is_rust_dialect, &file->tokens, diags);
+        all->included = file;
+        if (!read || !include_files(arena, ss, id, rust, &file->tokens, depth + 1, all, diags)) return false;
+    }
+    return true;
+}
+bool clack_lex_file(Arena *arena, SourceSet *ss, int file_id, bool rust_dialect, TokenList *out, DiagList *diags) {
+    SourceFile text = ss->files[file_id];
+    return clack_lex(arena, &text, rust_dialect, out, diags) && include_files(arena, ss, file_id, rust_dialect, out, 0, out, diags);
 }

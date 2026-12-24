@@ -520,7 +520,7 @@ static int snapshot(SourceSet *ss, const char *path, char *data, size_t len) {
     sf->path = duplicate(path);
     sf->data = data;
     sf->len = len;
-    sf->in_memory = false;
+    sf->in_memory = sf->included = false;
     const char *ext = strrchr(path, '.');
     sf->is_rust_dialect = ext && !strcmp(ext, ".rs");
     clack_sha256_hex_buf((const uint8_t *)data, len, sf->sha256);
@@ -546,6 +546,14 @@ int sourceset_add_memory(SourceSet *ss, const char *path, const char *data, size
     id = snapshot(ss, path, copy, len);
     ss->files[id].in_memory = true;
     return id;
+}
+
+int sourceset_again(SourceSet *ss, int id) {
+    size_t len = ss->files[id].len; bool in_memory = ss->files[id].in_memory;
+    char *copy = resize(NULL, len + 1); memcpy(copy, ss->files[id].data, len + 1);
+    int again = snapshot(ss, ss->files[id].path, copy, len);
+    ss->files[again].in_memory = in_memory; ss->files[again].is_rust_dialect = ss->files[id].is_rust_dialect;
+    return again;
 }
 
 void sourceset_missing(SourceSet *ss, const char *path) {

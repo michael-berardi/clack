@@ -75,6 +75,7 @@ typedef struct {
     struct ProofEntry { const Expr *expr; MirOp op; TokenKind bin; Text type; bool ok, u32_div; } *proof_tab;
     size_t proof_cap;
     Text owner, ret;
+    Text lasting;  /* the `static` made last */
     Text result_name, out_label, leaving;  /* where a `return` puts its value and goes: those of the function, or of a closure written out in it */
     struct Binding *return_vars; int return_born; bool in_here;  /* what there was before the closure or block that `return` leaves */
     int indent, serial, eq_depth, loops;
@@ -1123,7 +1124,7 @@ static bool stays(Value x) { return number_text(x.code) && !strstr(x.code,"cl_t"
 /* A `&` to one is to a place of its own, which is there as long as the program runs. */
 static Value number_kept(CG *g,Value x) {
     if (!stays(x)) return x;
-    Text at=fresh(g); line(g,"static %s %s = %s;",ctype(g,x.type),at,x.code); return val(x.type,at);
+    Text at=fresh(g); line(g,"static %s %s = %s;",ctype(g,x.type),at,x.code); g->lasting=at; return val(x.type,at);
 }
 /* A `&[T]` for a `&Vec<T>` and the other way round, also inside an option, a result, a tuple or a list. */
 static bool same_form(CG *g,Text a,Text b) {
@@ -1210,7 +1211,9 @@ static Value reform(CG *g,Value x,Text t,Expr *e) {
 }
 /* The type of a variable that may be set again, or of what the arms of a branch give: a `&` to a list is kept by value there. */
 static bool mut_slice(const TypeExpr *t) { while (t && t->kind==TY_INFER && t->inner) t=t->inner; return t && t->kind==TY_REF && t->is_mut && t->inner && t->inner->kind==TY_SLICE; }
-static Text as_kept(CG *g,Expr *e,Text t) { return e && list_pointer(t) && (clack_reach(e)==REACH_SHARED || mut_slice(e->full) || mut_slice(e->known))?slice_of(g,t):t; }
+/* `&v[0]` of a list of lists or of arrays: the program said `&Vec`, which is a pointer to that place wherever the name goes. Only a `&[T]` is kept by value. */
+static bool to_a_list(const TypeExpr *t) { while (t && t->kind==TY_INFER && t->inner) t=t->inner; if (!t || t->kind!=TY_REF) return false; t=t->inner; while (t && t->kind==TY_INFER && t->inner) t=t->inner; return t && (t->kind==TY_ARRAY || (t->kind==TY_NAMED && eq(t->name,"Vec"))); }
+static Text as_kept(CG *g,Expr *e,Text t) { return e && list_pointer(t) && !to_a_list(e->known) && (clack_reach(e)==REACH_SHARED || mut_slice(e->full) || mut_slice(e->known))?slice_of(g,t):t; }
 /* Whether an expression is a `&` by its type, also where it is the thing itself here. */
 static bool said_text(const Expr *e); static bool as_itself(Text want);
 static bool said_ref(const Expr *e) { const TypeExpr *t=e?e->known:NULL; while (t && t->kind==TY_INFER) t=t->inner; return t && t->kind==TY_REF; }
@@ -4910,9 +4913,19 @@ static Value loop(CG *g,Expr *e,Text want) {
     if (out.movable) g->drops->tmp=true;
     return out;
 }
+/* What a function gives is never the address of a variable of its own. The borrow checker refuses the programs that ask for it; this
+ * is for a copy that was made here of what the program only refers to. */
+static void stays_here(CG *g,Value x,Expr *e) {
+    if (!x.code || !x.type || *x.type!='&' || strncmp(x.code,"&(",2)) return;
+    size_t n=strlen(x.code); if (strncmp(x.code+2,"cl_t",4) && strncmp(x.code+2,"v_",2)) return;
+    for (size_t i=2;i+1<n;i++) if (!isalnum((unsigned char)x.code[i]) && x.code[i]!='_') return;
+    if (g->lasting && eq(x.code,fmt(g,"&(%s)",g->lasting))) return;  /* `&41` */
+    error(g,e->span,fmt(g,"this reference, `%s`, is to a copy that ends here; give the name it comes from its type first",x.type));
+}
 static void do_return(CG *g,Value x) {
     if (g->probing) g->probed=both(g,g->probed,x.type);
     lends_end(g,g->return_vars,g->return_born,x.type,g->fn->span,true); lent_to(g,g->in_here?g->result_name:NULL);
+    if (!g->in_here && !g->probing) stays_here(g,x,g->fn->body);
     if (!empty(g->ret) && !empty(x.type)) line(g,"%s = %s;",g->result_name,transfer(g,x).code);
     else discard(g,x);
     if (g->drops!=g->return_mark) { line(g,"%s = true;",g->leaving); g->unwinds=true; }
@@ -5526,7 +5539,12 @@ static bool all_places(const Expr *e) {
     switch (e->kind) {
     case EXPR_IDENT: case EXPR_PATH: case EXPR_FIELD: case EXPR_INDEX: case EXPR_STR: case EXPR_RETURN: case EXPR_BREAK: case EXPR_CONTINUE: return true;
     case EXPR_UNARY: { const Expr *of=e->rhs?e->rhs:e->lhs; return of && (e->op==TOK_AMP || e->op==TOK_STAR) && all_places(of); }
-    case EXPR_BLOCK: case EXPR_UNSAFE: { const Expr *last=e->tail_expr; if (!last && e->stmt_count) { const Stmt *st=e->stmts[e->stmt_count-1]; last=st && st->kind==STMT_EXPR && !st->has_semi?st->expr:NULL; } return all_places(last); }
+    case EXPR_BLOCK: case EXPR_UNSAFE: { const Expr *last=e->tail_expr; if (!last && e->stmt_count) { const Stmt *st=e->stmts[e->stmt_count-1]; last=st && st->kind==STMT_EXPR && !st->has_semi?st->expr:NULL; }
+        if (last && last->kind==EXPR_IDENT) for (int i=0;i<e->stmt_count;i++) {  /* a `let mut` of this block holds the text itself, see block() */
+            const Stmt *st=e->stmts[i]; const Pattern *p=st && st->kind==STMT_LET?st->let_pat:NULL;
+            if (p && p->kind==PAT_IDENT && (st->let_mut || p->is_mut) && eq(p->name,last->str_val)) return false;
+        }
+        return all_places(last); }
     case EXPR_IF: return all_places(e->then_branch) && all_places(e->else_branch);
     case EXPR_MATCH: for (int i=0;i<e->arm_count;i++) if (!all_places(e->arms[i].body)) return false; return true;
     default: return false;
@@ -5666,7 +5684,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     Value tail=block(g,fn->body,g->probing?NULL:g->ret);
     if (g->probing) { if (!g->dead) g->probed=both(g,tail.type,g->probed); return; }
     if (!g->dead) tail=given_up(g,tail);
-    if (!empty(g->ret) && !empty(tail.type)) line(g,"cl_result = %s;",transfer(g,tail).code);
+    if (!empty(g->ret) && !empty(tail.type)) { stays_here(g,tail,fn->body->tail_expr?fn->body->tail_expr:fn->body); line(g,"cl_result = %s;",transfer(g,tail).code); }
     else discard(g,tail);
     leave(g,g->return_mark);
     g->dead=false;

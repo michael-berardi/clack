@@ -1,0 +1,9 @@
+// items of a module, with a macro and an include of their own
+use std::collections::HashSet;
+macro_rules! two { ($($x:expr),*) => { [$($x * 2),*] } }
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind { A, B }
+impl Kind { pub fn name(self) -> &'static str { match self { Kind::A => "a", Kind::B => "b" } } }
+pub fn twice(n: i64) -> i64 { let s: HashSet<i64> = two!(n).into_iter().collect(); s.len() as i64 * two!(n)[0] }
+pub fn whereabouts() -> String { format!("{}:{}", file!().rsplit('/').next().unwrap(), line!()) }
+include!("deep.rs");

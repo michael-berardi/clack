@@ -23,3 +23,7 @@ for pid in sysinfo::tree(sysinfo::current_pid()) {
 - No network or temperatures.
 - `available` space is what `df` shows; macOS can free more by deleting purgeable files.
 - macOS hides memory, time and often the command line of other users' processes.
+
+## Licence
+
+Apache-2.0, as Clack itself.

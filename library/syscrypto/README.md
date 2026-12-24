@@ -39,3 +39,7 @@ println!("{}", syscrypto::base64url_encode(&key));
 - No Ed25519, X25519 or ChaCha20-Poly1305. macOS has no public C functions for them, and this package does not write its own.
 - No password hashing.
 - A key in a `Vec<u8>` is not wiped from memory when it is dropped: call `wipe`. The text that `base64url_encode` makes of a key cannot be wiped.
+
+## Licence
+
+Apache-2.0, as Clack itself.

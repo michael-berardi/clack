@@ -127,6 +127,20 @@ static Item *find_fast(Sema *s,int kind,Item **items,int n,const char *name);
 static void collect(Sema *, ModuleAst *, Item **, int, const char *, int);
 static bool same_signature(Sema *,Item *,Item *);
 static char *type(Sema *,TypeExpr *);
+/* What is in a file that is included stands in the one that includes it: where `at` is in `file`, if it is there at all. */
+static bool stands_at(const Included *all,Span in,Span at) {
+    for (int steps=0;at.file_id!=in.file_id && steps<16;steps++) {
+        const Included *of=all; while (of && of->file_id!=at.file_id) of=of->next;
+        if (!of) return false;
+        at=of->site;
+    }
+    return at.file_id==in.file_id && at.start>=in.start && at.start<in.end;
+}
+static int home(Sema *s,int file) { while (file>=0 && file<s->ss->count && s->ss->files[file].included) file=s->ss->files[file].within.file_id; return file; }
+static bool lies_in(Sema *s,Span in,Span at) {
+    while (at.file_id!=in.file_id && at.file_id>=0 && at.file_id<s->ss->count && s->ss->files[at.file_id].included) { SourceFile *of=&s->ss->files[at.file_id]; at.file_id=of->within.file_id; at.start=of->within.start; }
+    return at.file_id==in.file_id && at.start>=in.start && at.start<in.end;
+}
 static bool same_module(const char *a,const char *b) { return a==b || eq(a,b); }
 /* `a` and `b` joined as a module path; either may be empty, and the root is NULL. */
 static char *join_path(Sema *s,const char *a,const char *b) {
@@ -153,7 +167,8 @@ static bool collect_file(Sema *s,int id,const char *name,Span at,const char *dir
     }
     SourceFile *sf=&s->ss->files[id];
     TokenList ts={0};
-    if (!clack_lex(s->a,sf,sf->is_rust_dialect,&ts,s->d)) { clack_token_list_free(&ts); return false; }
+    if (!clack_lex_file(s->a,s->ss,id,sf->is_rust_dialect,&ts,s->d)) { clack_token_list_free(&ts); return false; }
+    sf=&s->ss->files[id];  /* what it includes was put beside it */
     bool within=clack_cfg.in_package;
     int package=clack_cfg.package;
     clack_cfg.in_package=s->package!=0; clack_cfg.package=s->package;
@@ -674,6 +689,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
         const TypeExpr *t=e->known; while (t && t->kind==TY_INFER) t=t->inner;
         if (t && t->kind==TY_REF && !t->is_mut) { t=t->inner; while (t && t->kind==TY_INFER) t=t->inner; if (t && t->kind==TY_NAMED && eq(t->name,"String")) return; }
     }
+    if (eq(want,"&mut &str") && eq(got,"&mut &String") && e->kind==EXPR_UNARY && e->rhs && e->rhs->kind==EXPR_IDENT) return;  /* `swap(&mut a, &mut b)` of two `&String`, whose names hold the text itself */
     if (!strncmp(want,"&&",2) && !strncmp(got,"&&",2)) {  /* `&&w[0]`, of a list of texts */
         const char *a=want,*b=got; while (*a=='&' && *b=='&' && strncmp(a,"&mut ",5) && strncmp(b,"&mut ",5)) a++,b++;
         if (unknown((char *)b) || ((eq(a,"str") || eq(a,"String")) && (eq(b,"str") || eq(b,"String")))) return;
@@ -1376,7 +1392,7 @@ static Item **uses_in(Sema *s,const char *module,int file,int *n) {
         u=arena_alloc(s->a,sizeof(*u)); *u=(Uses){p->use_count,size-1,arena_alloc(s->a,size*sizeof(struct Group)),arena_alloc(s->a,size*sizeof(struct Group))};
         memset(u->modules,0,size*sizeof(struct Group)); memset(u->files,0,size*sizeof(struct Group)); s->uses=u;
         for (int i=0;i<p->use_count;i++) for (int k=0;k<2;k++) {
-            Item *it=p->all_uses[i]; int in=k?it->span.file_id:-1; if (k && in<0) continue;
+            Item *it=p->all_uses[i]; int in=k?home(s,it->span.file_id):-1; if (k && in<0) continue;
             struct Group *g=group_of(u,it->module,in); g->module=it->module; g->file=in;
             if (g->n==g->cap) { Item **more=arena_alloc(s->a,sizeof(*more)*(size_t)(g->cap?g->cap*2:8)); if (g->n) memcpy(more,g->all,sizeof(*more)*(size_t)g->n); g->all=more; g->cap=g->cap?g->cap*2:8; }
             g->all[g->n++]=it;
@@ -1628,7 +1644,7 @@ static const char *stands_in(const ModuleAst *m,Span at);
 /* The value of a constant, the default of a trait and the copy of a generic function are looked at from elsewhere, too: what
  * counts is also the package whose file the name is written in. */
 static bool written_in(Sema *s,Span at,int package) {
-    for (int i=0;i<s->p->module_count;i++) if (s->p->modules[i]->file_id==at.file_id) return package_of(s,s->p->modules[i]->path)==package;
+    for (int i=0;i<s->p->module_count;i++) if (s->p->modules[i]->file_id==home(s,at.file_id)) return package_of(s,s->p->modules[i]->path)==package;
     return false;
 }
 static void for_all_to_use(Sema *s,Item *it,const char *here,Expr *e) {
@@ -2823,7 +2839,7 @@ static const char *stands_in(const ModuleAst *m,Span at) {
     const char *here=m->path; Item **items=m->items; int count=m->item_count;
     for (int i=0;i<count;i++) {
         Item *it=items[i];
-        if (!it || it->kind!=ITEM_MOD || it->mod_is_external || it->span.file_id!=at.file_id || at.start<it->span.start || at.start>=it->span.end) continue;
+        if (!it || it->kind!=ITEM_MOD || it->mod_is_external || !stands_at(m->included,it->span,at)) continue;
         Item *in=NULL; for (int j=0;j<it->mod_item_count && !in;j++) in=it->mod_items[j];
         if (!in) break;
         here=in->module; items=it->mod_items; count=it->mod_item_count; i=-1;
@@ -2852,7 +2868,7 @@ static bool renamed_std(Sema *s,const Item *it) { return it->span.file_id==s->li
 /* The innermost function that a place is in. */
 static Item *fn_around(Sema *s,Span at) {
     Item *in=NULL;
-    for (int i=0;i<s->p->fn_count;i++) { Item *f=s->p->all_fns[i]; if (f->body && f->span.file_id==at.file_id && f->span.start<=at.start && at.start<f->span.end && (!in || f->span.start>=in->span.start)) in=f; }
+    for (int i=0;i<s->p->fn_count;i++) { Item *f=s->p->all_fns[i]; if (f->body && lies_in(s,f->span,at) && (!in || lies_in(s,in->span,f->span))) in=f; }
     return in;
 }
 /* `use Level::{Low, High};`: from here on `Low` is written `Level::Low`, so that no other enum with such a case is meant. */
@@ -2866,10 +2882,10 @@ static void cases_in_use(Sema *s) {
         if (!some) continue;
         Item *in=fn_around(s,u->span);
         for (int k=0;k<p->module_count;k++) {
-            ModuleAst *m=p->modules[k]; if (m->file_id!=u->span.file_id) continue;
+            ModuleAst *m=p->modules[k]; if (m->file_id!=home(s,u->span.file_id)) continue;
             for (int j=0;j<m->path_count;j++) {
                 Expr *e=m->paths[j]; if (e->path_len>1 || e->names_item || !e->str_val || e->kind==EXPR_STRUCT_LIT || (!all && !eq(e->str_val,u->name)) || !same_module(stands_in(m,e->span),u->module)) continue;
-                if (in && !(e->span.start>=in->span.start && e->span.start<in->span.end)) continue;
+                if (in && !lies_in(s,in->span,e->span)) continue;
                 if (all) {
                     bool there=false,other=false;
                     for (int q=0;q<p->enum_count;q++) there|=eq(p->all_enums[q]->source_name?p->all_enums[q]->source_name:p->all_enums[q]->name,type) && lookup_variant(p->all_enums[q],e->str_val);

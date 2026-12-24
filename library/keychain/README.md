@@ -32,3 +32,7 @@ Errors name the service, the account and the system's status, never the secret.
 - An empty service or account is refused, because the system reads it as "any".
 - It uses the `SecKeychain` calls, which Apple marks deprecated. They are what reads the login keychain's file items.
 - The tests make their own keychain file with `/usr/bin/security` and delete it.
+
+## Licence
+
+Apache-2.0, as Clack itself.

@@ -82,7 +82,7 @@ Measured with Clack 0.6.0 and 0.6.2 on one Apple silicon Mac. The program in the
 clack add args
 ```
 
-Nothing in a package runs when you add it, and altered content is refused. So far there are six: [args, color, csv, glob, semver and toml](packages).
+Nothing in a package runs when you add it, and altered content is refused. There are [16 so far](docs/packages.md#whats-there), from command-line flags and TOML to SQLite, the macOS Keychain and pseudo-terminals.
 
 A first install of 200 packages from a registry on the same computer takes 52 ms. Bun, the next fastest of the six others we measured, takes 211 ms. [How packages work and all results](docs/packages.md)
 
