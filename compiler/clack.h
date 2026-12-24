@@ -805,6 +805,7 @@ bool clack_used_as_option(const Expr *block, int at);
 bool clack_expand(const ClosureEnv *env,Expr *e);
 Expr *clack_hold(const ClosureEnv *env,Expr *closure,bool mut,Stmt ***lets,int *count);
 /* `let mut name = e;` in the block `in`, before its statement `from`: true if e is an iterator that is gone through step by step. */
+int clack_iterates(const ClosureEnv *v,Expr *e);
 bool clack_hold_chain(const ClosureEnv *env,Expr *e,const char *name,Expr *in,int from);
 void clack_over_option(Arena *,Expr *e,Expr *on,bool result,bool lend,bool mut,int serial);
 size_t clack_plain_name(const char *name);  /* how much of a name stands in the program */

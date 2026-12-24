@@ -286,7 +286,7 @@ static bool list_goes(Views *v,Expr *e,Expr *on,Goes to) {
     return false;
 }
 static void method_goes(Views *v,Expr *e,Goes to) {
-    static const char *const reads[]={"len","is_empty","contains","starts_with","ends_with","find","rfind","eq","ne","cmp","to_string","to_uppercase","to_lowercase","replace","parse_i64","parse_f64","as_bytes","bytes",NULL};
+    static const char *const reads[]={"len","is_empty","contains","starts_with","ends_with","find","rfind","eq","ne","cmp","to_string","to_uppercase","to_lowercase","replace","parse_i64","parse_f64","as_bytes","bytes","as_ptr",NULL};  /* `as_bytes`: what it gives lies in the text, so it cannot be of a copy */
     static const char *const takes_out[]={"unwrap","expect","unwrap_or","unwrap_or_default","or","cloned","copied",NULL};
     static const char *const asks[]={"is_some","is_none","is_ok","is_err",NULL};
     Expr *on=e->callee?e->callee:e->lhs; const char *n=name(e); Item *f=called_fn(v,e);
@@ -350,7 +350,10 @@ static void place_goes(Views *v,Expr *e,Goes to) {
             if (from==LASTS && h && *h->texts==A_LITERAL && to.how!=PLACED) return;  /* it is there for good */
             if (from==LASTS) part_goes(v,e,to,from,false); else comes(v,to,from==OWN_PLACE?ITS_OWN:NOT_KNOWN);
         } else if (h && only_views(h->texts) && *h->texts) { if (*h->texts&A_VIEW) part_goes(v,e,to,LASTS,false); else comes(v,to,A_LITERAL); }
-        else if (h && !*h->texts && (h->param?of_views(v,behind_refs(h->type))==1:!(h->type && complete(h->type) && of_views(v,behind_refs(h->type))<0))) return;  /* a list of `String`s is never one of parts, though nothing was seen to come into it */
+        else if (h && !*h->texts && (!h->param || of_views(v,behind_refs(h->type))==1)) {  /* nothing came there yet. Of a list of whole texts nobody keeps count: they go with it */
+            TypeExpr *whole=behind_refs(type_of(v,e)); if (whole && complete(whole) && of_views(v,whole)<0) comes(v,to,NOT_KNOWN);
+            return;
+        }
         else comes(v,to,is_number(e)?0:!h && eq(name(e),"None")?0:NOT_KNOWN);
         return;
     }

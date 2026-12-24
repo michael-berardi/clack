@@ -468,7 +468,7 @@ static bool analyze_as_written(Build *b) {
  * without it, or a method that is written in Clack is called on something nobody took for a text, goes through it after all. If that finds
  * fault, too, what was said first stands. */
 static bool once_more(Build *b, DiagList *was) {
-    static const char *const about_types[] = {"CL3003", "CL3009", "CL6001"};
+    static const char *const about_types[] = {"CL3003", "CL3008", "CL3009", "CL4003", "CL4004", "CL4005", "CL6001"};
     if (b->whole || b->sema.whole) return false;
     const char *first = NULL;
     for (int i = 0; i < b->diags.count && !first; ++i) if (b->diags.items[i].level == DIAG_ERROR) first = b->diags.items[i].code;
