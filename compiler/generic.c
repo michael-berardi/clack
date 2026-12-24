@@ -945,7 +945,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
     }
     if (want->kind == TY_REF && got->kind == TY_REF && pointer_to(g, got->inner) && !is_open(resolve(want->inner)) && !pointer_to(g, want->inner)) {
         T *in = pointer_to(g, got->inner);
-        if (try_unify(g, in, want->inner)) { struct Site *s = site(g, e); s->from = got; s->to = want; return; }
+        if (try_unify(g, in, want->inner)) { struct Site *s = site(g, e); s->from = got; s->to = want; g->went = want; return; }
     }
     if (shares(got) && shares(want) && got->arg_count && want->arg_count && box_of(want->args[0]) && box_of(want->args[0])->kind == TY_DYN && !box_of(got->args[0]) && !is_open(resolve(got->args[0]))) {
         error(g, e->span, "CL3003", fmt(g, "an `Rc` or `Arc` of `%s` that is there already does not become one of `%s`", shown(g, got->args[0]), shown(g, box_of(want->args[0]))), "Make it as that from the start: `let x: Rc<dyn Trait> = Rc::new(..);`."); return;
@@ -1661,6 +1661,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if (IS("sum") || IS("product")) {
             T *sum = e->targ_count ? inst(g, e->targs[0], NULL) : want && !is_open(resolve(want)) ? want : plain(item), *of = plain(item);
             if (of && of->kind == TY_INFER && of->name && number(resolve(sum))) try_unify(g, of, sum);  /* `vec![1, 2]` is a list of what is asked for */
+            if (!e->targ_count) { ADD(e->targs, e->targ_count, sum); ADD(g->late, g->late_count, &e->targs[0]); }  /* for closures.c */
             return sum;
         }
         if (IS("collect")) {
@@ -1835,6 +1836,22 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
             if (lent) of = method_expr(g, operand(of), "iter", NULL, of->span);
             Expr *all = method_expr(g, of, "collect", NULL, of->span); T *list = vec(g, element(base)); ADD(all->targs, all->targ_count, list); ADD(g->late, g->late_count, &all->targs[0]); e->args[0] = all;
         }
+    }
+    if (e->arg_count == 1 && walks(g, callee(e)) && element(base)) {  /* `a.iter().eq(b.iter())`: one after the other, as two lists are compared */
+        static const struct { const char *name; TokenKind op; } all[] = {{"eq",TOK_EQEQ},{"ne",TOK_NEQ},{"lt",TOK_LT},{"le",TOK_LE},{"gt",TOK_GT},{"ge",TOK_GE},{"cmp",TOK_EOF},{"partial_cmp",TOK_EOF}};
+        for (size_t i = 0; i < sizeof(all) / sizeof(*all); ++i) if (eq(n, all[i].name)) {
+            Expr *with[2] = {callee(e), e->args[0]}; T *of = resolve(infer(g, e->args[0], NULL)); struct Site *s = e->site; Span at = e->span;
+            if (!of || !element(plain(of))) break;
+            for (int k = 0; k < 2; ++k) { T *t = k ? of : resolve(on), *item = item_of(g, with[k], t); if (!item) item = element(plain(t));
+                Expr *list = method_expr(g, k && !walks(g, with[k]) ? method_expr(g, with[k], t->kind == TY_REF ? "iter" : "into_iter", NULL, at) : with[k], "collect", NULL, at); T *whole = vec(g, texts_lent(g, item)); ADD(list->targs, list->targ_count, whole); ADD(g->late, g->late_count, &list->targs[0]); with[k] = list; }
+            Expr *now = all[i].op != TOK_EOF ? node(g, EXPR_BINARY, at) : method_expr(g, with[0], n, unary(g, TOK_AMP, false, with[1]), at);
+            if (all[i].op != TOK_EOF) { now->op = all[i].op; now->lhs = with[0]; now->rhs = with[1]; }
+            *e = *now; e->site = s; return infer(g, e, want);
+        }
+    }
+    if (eq(n, "clone_from") && e->arg_count == 1 && !stand_in(g, base) && !find_method(g, base, n, NULL, &f)) {  /* `x = y.clone()` */
+        Expr *to = callee(e); struct Site *s = e->site; Span at = e->span; T *t = resolve(on); if (t->kind == TY_REF) { to = unary(g, TOK_STAR, false, to); t = resolve(t->inner); }
+        Expr *put = node(g, EXPR_ASSIGN, at); put->op = TOK_EQ; put->lhs = to; put->rhs = method_expr(g, e->args[0], "clone", NULL, at); *e = *put; e->site = s; return infer(g, e, want);
     }
     if (eq(n, "clone") && !e->arg_count && stands(g, on) && !resolve(on)->is_mut) { struct Site *s = e->site; Expr own = *callee(e); *e = own; if (s && !e->site) e->site = s; return on; }  /* of a `T` that is a `&` */
     if (eq(n, "clone") && !e->arg_count && twice(on)) { struct Site *s = e->site; *e = *unary(g, TOK_STAR, false, moved(g, callee(e))); e->site = s; return infer_any(g, e, want); }  /* of a `&&T`: the `&T` */

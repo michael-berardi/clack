@@ -1419,6 +1419,10 @@ static bool expand_step(const ClosureEnv *v,Expr *e) {
     if (eq(n,"next_back") && !e->arg_count) {
         become(e,when(x,method(x,on,"is_empty",NULL,NULL),with_tail(x,id(x,"None")),with_tail(x,fn(x,"Some",method(x,copy(x,on,NULL),"remove",num(x,0,"usize"),NULL))))); return true;
     }
+    if (eq(n,"nth") && e->arg_count==1) {  /* what comes before it is gone, too */
+        char *skip=fresh(x,"skip"); let(x,skip,false,NULL,e->args[0]); Expr *f=for_over(x,fresh(x,"at"),two(x,EXPR_RANGE,TOK_DOTDOT,num(x,0,"usize"),id(x,skip))),*in=block(x),*cur=x->cur; f->by_ref=false; f->then_branch=in; x->cur=in; run(x,method(x,copy(x,on,NULL),"pop",NULL,NULL)); x->cur=cur; run(x,f);
+        x->first.ahead->tail_expr=method(x,copy(x,on,NULL),"pop",NULL,NULL); become(e,x->first.ahead); return true;
+    }
     if (eq(n,"next_if") && e->arg_count==1 && callable(x,e->args[0])) {
         char *w=fresh(x,"item"),*yes=fresh(x,"yes"); Elem one={id(x,w),NULL,NULL}; Expr *in=block(x),*cur=x->cur; x->cur=in; in->tail_expr=apply(x,own_captures(x,e->args[0]),&one,1,false); x->cur=cur;
         let(x,yes,false,NULL,match2(x,method(x,un(x,TOK_AMP,on,false),"last",NULL,NULL),variant(x,"Some",w),in,variant(x,"None",NULL),truth(x,false)));

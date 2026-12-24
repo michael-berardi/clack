@@ -5405,7 +5405,9 @@ static bool put_together(const Expr *e) {
 static Value expr_as(CG *g,Expr *e,Text want);
 static Value expr(CG *g,Expr *e,Text want) {
     bool outer=g->parts; g->parts=e && e->text==TEXT_VIEW && put_together(e);
-    Value v=expr_as(g,e,want); g->parts=outer; return v;
+    Value v=expr_as(g,e,want); g->parts=outer;
+    v.type=settled(g,v.type);  /* what an open type was found to be in the meantime counts from here on */
+    return v;
 }
 static Value expr_as(CG *g,Expr *e,Text want) {
     if (e && e->text==TEXT_SAME) return expr(g,e->callee?e->callee:e->lhs,want);
