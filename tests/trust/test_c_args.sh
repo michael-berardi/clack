@@ -47,12 +47,12 @@ for how in "" "--release"; do
 done
 echo "ok   raw pointers"
 decl='extern "C" { #[axiom] #[link_name("memset")] fn set(to: *mut u8, byte: i32, n: usize) -> *mut u8; } struct P { a: *mut i64 }'
-only="only C can read or write"; handed="handed to a C function"
-refuse "a read through one" "$only" "$decl fn f(p: *const usize) -> usize { unsafe { *p } } fn main() {}"
-refuse "a write through one" "$only" "$decl fn f(p: *mut i64) { unsafe { *p = 3; } } fn main() {}"
-refuse "a read through one in a field" "$only" "$decl fn f(p: &P) -> i64 { unsafe { *p.a } } fn main() {}"
-refuse "a read through one from C" "$only" "$decl fn main() { let mut n = 1u8; unsafe { let p = set(&mut n, 0, 1); println!(\"{}\", *p); } }"
-refuse "a read through one in an option" "$only" "$decl fn f(o: Option<*mut i64>) -> i64 { match o { Some(p) => *p, None => 0 } } fn main() {}"
+handed="handed to a C function"
+refuse "a read through one outside unsafe" CL3103 "$decl fn f(p: *const usize) -> usize { *p } fn main() {}"
+refuse "a write through one outside unsafe" CL3103 "$decl fn f(p: *mut i64) { *p = 3; } fn main() {}"
+refuse "a read through one in an option outside unsafe" CL3103 "$decl fn f(o: Option<*mut i64>) -> i64 { match o { Some(p) => *p, None => 0 } } fn main() {}"
+echo "$decl fn f(p: &P) -> i64 { unsafe { *p.a } } fn main() { let mut n = 1u8; unsafe { let p = set(&mut n, 7, 1); println!(\"{}\", *p); *p = 9; println!(\"{}\", *p); } }" > "$tmp/through.cl"
+[ "$("$clack" run "$tmp/through.cl" 2>&1 | tr '\n' ' ')" = "7 9 " ] && echo "ok   what an address says is read and written in unsafe" || { echo "FAIL through one"; "$clack" run "$tmp/through.cl"; exit 1; }
 refuse "the address of a variable that is kept" "$handed" "$decl fn main() { let mut n = 1; let p = &mut n as *mut i32; }"
 refuse "the address of a list that is kept" "$handed" "$decl fn main() { let v = vec![1u8]; let p = v.as_ptr(); }"
 refuse "the address of a variable that is returned" "$handed" "$decl fn f(n: &mut i32) -> *mut i32 { n as *mut i32 } fn main() {}"
