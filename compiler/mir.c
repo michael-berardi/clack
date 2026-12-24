@@ -736,6 +736,25 @@ static bool binds_out(Lower *l,Pattern *p,TypeExpr *whole) {
     for (int i=0;i<p->sub_count;i++) if (binds_out(l,p->subpats[i],whole?matched_type(l,whole,p,i):NULL)) return true;
     return false;
 }
+/* Whether a pattern gives a name to what is not a `Copy` value in Rust, or may not be one: only then is what is matched used up.
+ * `match o { Some(n) => .. }` of an `Option<i64>` leaves `o` as it is. */
+static bool plain_copy(Lower *l,TypeExpr *t) {
+    static const char *const plain[]={"i8","i16","i32","i64","i128","isize","u8","u16","u32","u64","u128","usize","bool","f32","f64","char","()",NULL};
+    if (!t) return false;
+    if (t->kind==TY_NAMED) for (int i=0;plain[i];i++) if (eq(t->name,plain[i])) return true;
+    if (t->kind==TY_TUPLE || (t->kind==TY_NAMED && (eq(t->name,"Option") || eq(t->name,"Result")))) {
+        for (int i=0;i<t->arg_count;i++) if (!plain_copy(l,t->args[i])) return false;
+        return t->kind==TY_TUPLE || t->arg_count;
+    }
+    return copied(l,t)==1;
+}
+static bool takes(Lower *l,Pattern *p,TypeExpr *whole) {
+    if (!p || p->kind==PAT_WILDCARD || p->kind==PAT_REST) return false;
+    if (p->kind==PAT_REF) return false;  /* `&p` only matches what can be copied out of a reference */
+    if (p->kind==PAT_AT || (p->kind==PAT_IDENT && !names_variant(l,whole && whole->kind==TY_NAMED?whole->name:NULL,p->name))) if (!plain_copy(l,whole)) return true;
+    for (int i=0;i<p->sub_count;i++) if (takes(l,p->subpats[i],p->kind==PAT_AT || p->kind==PAT_OR?whole:whole?matched_type(l,whole,p,i):NULL)) return true;
+    return false;
+}
 /* `keep`: what is matched stays where it is, as while a guard looks at the names, or in `matches!`. */
 static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,bool keep) {
     if (!p || !open_block(l) || p->kind==PAT_OR || p->kind==PAT_REST) return;
@@ -764,7 +783,7 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
             }
             bind_pattern(l,p->subpats[i],"_",field,e,mut,keep);
         }
-        if (!keep && p->kind!=PAT_SLICE && value>=0 && !l->f->locals[value].is_copy && !frozen_root(l,e)) {
+        if (!keep && p->kind!=PAT_SLICE && value>=0 && !l->f->locals[value].is_copy && !frozen_root(l,e) && (l->f->locals[value].is_linear || takes(l,p,full_type(l,value)))) {
             if (p->sub_count) emit(l,MIR_MOVE,-1,value,-1,e);
             else emit(l,MIR_DROP,-1,value,-1,e);
         }
@@ -853,7 +872,8 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
         if (arm->guard) {
             int guard=lower(l,arm->guard), body=block(l);
             branch(l,guard,arm->guard,body,no); l->b=body;
-            if (!e->peeks && p && p->kind!=PAT_SLICE && p->kind!=PAT_OR && p->sub_count && v>=0 && open_block(l) && !l->f->locals[v].is_copy && !frozen_root(l,scrut))
+            if (!e->peeks && p && p->kind!=PAT_SLICE && p->kind!=PAT_OR && p->sub_count && v>=0 && open_block(l) && !l->f->locals[v].is_copy && !frozen_root(l,scrut) &&
+                (l->f->locals[v].is_linear || takes(l,p,full_type(l,v))))
                 emit(l,MIR_MOVE,-1,v,-1,scrut);
         }
         int result=lower_value(l,arm->body,want);

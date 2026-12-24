@@ -1546,7 +1546,7 @@ static char *infer(Sema *s,Expr *e) {
         exhaustive(s,e,a); return b;
     }
     case EXPR_FOR: case EXPR_LOOP: case EXPR_WHILE:
-        if (s->fn && s->fn->is_total && e->kind!=EXPR_FOR)
+        if (s->fn && s->fn->is_total && e->kind!=EXPR_FOR && !e->labelled_block)
             error(s,"CL3104",e->span,"unbounded loop not allowed in #[total] function (no termination measure)",NULL);
         if (e->for_iter) {
             Expr *over=e->for_iter;

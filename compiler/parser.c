@@ -240,6 +240,7 @@ static Expr *expr_bp(Parser *p, int min_bp, bool allow_struct) {
 static Expr *expression(Parser *p) { return expr_bp(p, 0, true); }
 static Expr *block(Parser *p);
 static Item *item(Parser *p, bool foreign);
+enum { BP_AND_LINK = 5 };  /* one above `&&`: a link of a chain ends there */
 
 static void type_args(Parser *p, TypeExpr *type) {
     expect(p, TOK_LT);
@@ -979,6 +980,69 @@ static Expr *loop_apart(Parser *p, Expr *loop, Pattern *pat) {
     return loop;
 }
 
+static Expr *control(Parser *p);
+/* Whether the condition at hand is a chain: a `let` and a `&&`, as in `a && let P = b` or `let P = a && b`. */
+static bool chained(Parser *p) {
+    int deep = 0;
+    bool pattern = false, let = false, and = false;
+    for (int i = 0; look(p, i)->kind != TOK_EOF; ++i) {
+        TokenKind k = look(p, i)->kind;
+        if (k == TOK_LPAREN || k == TOK_LBRACKET || (pattern && k == TOK_LBRACE)) ++deep;
+        else if (k == TOK_RPAREN || k == TOK_RBRACKET || (pattern && k == TOK_RBRACE)) --deep;
+        else if (deep) continue;
+        else if (k == TOK_LET) pattern = let = true;
+        else if (k == TOK_EQ) pattern = false;
+        else if (k == TOK_ANDAND && !pattern) and = true;
+        else if (k == TOK_LBRACE || k == TOK_SEMI) break;
+    }
+    return let && and;
+}
+/* The links from here on, around `inner`: a `let` is a match and anything else an `if`, each doing nothing when it does not fit. */
+static Expr *links(Parser *p, Expr **body, bool loops, Span at) {
+    Pattern *pat = NULL;
+    if (eat(p, TOK_LET)) { pat = pattern(p); expect(p, TOK_EQ); }
+    Expr *of = expr_bp(p, BP_AND_LINK, false), *inner;
+    if (eat(p, TOK_ANDAND)) inner = links(p, body, loops, at);
+    else {
+        if (loops && eat(p, TOK_INVARIANT)) braced_expr(p);
+        Expr *then = block(p);
+        inner = node(p, EXPR_BLOCK, at);
+        if (loops) {  /* the body, then the next round */
+            Stmt *s = NEW(p, Stmt);
+            *s = (Stmt){.kind = STMT_EXPR, .span = then->span, .expr = then, .has_semi = true};
+            APPEND(p, inner->stmts, inner->stmt_count, s);
+            inner->tail_expr = node(p, EXPR_CONTINUE, at);
+        } else {
+            inner->tail_expr = node(p, EXPR_BREAK, at);
+            inner->tail_expr->label = "'chain__";
+            inner->tail_expr->rhs = then;
+        }
+        *body = then;
+    }
+    if (pat) return match_one(p, pat, of, inner, node(p, EXPR_BLOCK, at), at);
+    Expr *e = node(p, EXPR_IF, at);
+    e->cond = of;
+    e->then_branch = inner;
+    return finish(p, e);
+}
+/* `if a && let .. { x } else { y }` is `'c: { if a { match .. { P => break 'c x, _ => {} } } y }`, and a `while` of that kind
+ * a `loop` that goes on from the innermost of them and breaks otherwise. */
+static Expr *chain(Parser *p, ExprKind k, Span at) {
+    Expr *body = NULL;
+    Stmt *s = NEW(p, Stmt);
+    *s = (Stmt){.kind = STMT_EXPR, .span = at, .expr = links(p, &body, k == EXPR_WHILE, at), .has_semi = true};
+    Expr *e = node(p, EXPR_LOOP, at);
+    e->then_branch = node(p, EXPR_BLOCK, at);
+    APPEND(p, e->then_branch->stmts, e->then_branch->stmt_count, s);
+    Expr *out = node(p, EXPR_BREAK, at);
+    if (k == EXPR_IF) {
+        out->label = e->label = "'chain__";
+        e->labelled_block = true;
+        out->rhs = !eat(p, TOK_ELSE) ? node(p, EXPR_BLOCK, at) : kind(p) == TOK_IF ? control(p) : block(p);
+    }
+    e->then_branch->tail_expr = out;
+    return finish(p, e);
+}
 static Expr *control(Parser *p) {
     enter(p);
     const Token *t = take(p);
@@ -986,10 +1050,14 @@ static Expr *control(Parser *p) {
                  t->kind == TOK_FOR ? EXPR_FOR : EXPR_WHILE;
     Expr *e = node(p, k, t->span);
     Pattern *apart = NULL;
+    if (k != EXPR_LOOP && k != EXPR_FOR && chained(p)) {
+        --p->depth;
+        return chain(p, k, t->span);
+    }
     if (k != EXPR_LOOP && k != EXPR_FOR && eat(p, TOK_LET)) {
         Pattern *pat = pattern(p);
         expect(p, TOK_EQ);
-        Expr *of = expr_bp(p, 0, false);
+        Expr *of = expr_bp(p, BP_AND_LINK, false);
         if (k == EXPR_WHILE && eat(p, TOK_INVARIANT)) e->invariant_expr = braced_expr(p);
         Expr *then = block(p), *other;
         if (k == EXPR_IF) other = !eat(p, TOK_ELSE) ? node(p, EXPR_BLOCK, t->span) : kind(p) == TOK_IF ? control(p) : block(p);
