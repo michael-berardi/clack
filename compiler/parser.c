@@ -1205,7 +1205,10 @@ static void statement(Parser *p, Expr *e) {
         s->let_mut = s->let_pat->is_mut;
         if (eat(p, TOK_COLON)) s->let_type = parse_type(p);
         if (eat(p, TOK_EQ)) s->let_init = expression(p);
-        else if (!s->let_type) fail(p, "expected `=` and an initializer");
+        else {  /* `let x;`: what is put there later says the type */
+            if (s->let_pat->kind != PAT_IDENT) fail(p, "expected `=` and an initializer");
+            p->module->abstract |= !s->let_type;
+        }
         s->let_init = lent_for(p, s->let_pat, s->let_init);
         Expr *of = s->let_init && s->let_init->kind == EXPR_METHOD_CALL && !s->let_init->arg_count && !strcmp(s->let_init->method_name, "clone") ? (s->let_init->callee ? s->let_init->callee : s->let_init->lhs) : s->let_init;
         if (of && of->kind == EXPR_IDENT && of->str_val) for (struct Closure_ *c = p->closures; c; c = c->up) p->module->abstract |= !strcmp(c->name, of->str_val);  /* `let g = f;`: a value */

@@ -779,6 +779,8 @@ typedef struct MirLocal {
     bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
     bool peek;              /* a copy read out of a place: nothing is owed for it until it is taken from there */
+    int once;               /* `let x;`: the local that is used up when x gets its value, plus one */
+    bool gate;              /* .. and that is one of those */
     TypeExpr *full;         /* the whole type, with what a container holds, where it is known; type_name leaves that out */
     Span span;
 } MirLocal;

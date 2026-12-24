@@ -25,6 +25,7 @@ typedef struct Binding {
     char *name, *type;
     struct Binding *next;
     bool mut;
+    bool late;    /* `let x;`: it may get its value once, `mut` or not */
     bool shared;  /* part of what a shared reference refers to */
     bool refers;  /* a name a pattern or a loop gives through a `&`: a `&` in Rust */
     Stmt *open;   /* the `let` that made it from a bare number, such as `let mut i = 0;` */
@@ -1719,6 +1720,7 @@ static char *block(Sema *s,Expr *e) {
             if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && !covers(s,&st->let_pat,1,unknown(decl)?init:decl,NULL,0))
                 error(s,"CL3004",st->let_pat->span,"this pattern does not match every value; use `let .. else`, `if let` or `match`",NULL);
             bool any=false;
+            if (!st->let_init && s->env!=before) s->env->late=true;
             if ((chain || turned) && s->env!=before) s->env->chain=turned?2:1;
             if (st->let_init && st->let_init->kind==EXPR_CLOSURE && s->env!=before) s->env->closure=st->let_init;
             if (!st->let_type && s->env!=save && s->env!=before && still_open(s,st->let_init,NULL,&any)) s->env->open=st;
@@ -1732,6 +1734,10 @@ static char *block(Sema *s,Expr *e) {
     s->here=around; s->loop=loops; if (e->home) { s->inlined--; s->fn=fn; s->self=self; }
     if (e->here && unknown(t)) t="_";
     s->env=save; return t;
+}
+static bool late(Sema *s,Expr *e) {
+    if (e && e->kind==EXPR_IDENT && e->path_len<2 && !e->names_item) for (Binding *b=s->env;b;b=b->next) if (eq(b->name,ename(e))) return b->late;
+    return false;
 }
 static bool writable(Sema *s,Expr *e) {
     if (!e || s->too_deep) return false;
@@ -1797,7 +1803,7 @@ static char *infer(Sema *s,Expr *e) {
         if (e->kind==EXPR_ASSIGN) written_to(e->lhs);
         if (calculates(e->op)) { if (e->kind==EXPR_BINARY) a=number_behind(s,&e->lhs,a); b=number_behind(s,&e->rhs,b); }
         if (e->kind==EXPR_BINARY && *a=='&' && unknown(deref(a))) a="_";  /* `&n * 2`: what n is comes out later */
-        if (!s->too_deep && e->kind==EXPR_ASSIGN && (!writable(s,e->lhs) || behind_shared(s,e->lhs)))
+        if (!s->too_deep && e->kind==EXPR_ASSIGN && (!(e->op==TOK_EQ && late(s,e->lhs)) && (!writable(s,e->lhs) || behind_shared(s,e->lhs))))
             error(s,"CL3008",e->span,"assignment to an immutable place","Use let mut or a mutable reference.");
         if (e->op==TOK_ANDAND || e->op==TOK_OROR) {
             check_type(s,e->lhs,"bool",a); check_type(s,e->rhs,"bool",b); return "bool";

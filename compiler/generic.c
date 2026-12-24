@@ -1854,6 +1854,7 @@ static T *block(G *g, Expr *e, T *want) {
             if (!to && found_text(s->let_init)) { if (clack_used_as_option(e, i)) s->let_type = to = v; else v = position(g, s->let_init); }
             if (!to && s->let_init && s->let_pat && s->let_pat->kind == PAT_IDENT) { struct Untold u = {s, v}; ADD(g->untold, g->untold_count, u); }
             if (s->let_init && s->let_init->kind == EXPR_STR && !s->let_mut && !to) { T *l = NEW(T); *l = *resolve(v); l->lasts = true; v = l; }
+            if (!v) { v = s->let_type = open(g, NULL); ADD(g->late, g->late_count, &s->let_type); }
             pattern(g, s->let_pat, to ? to : v);
         } else if (s->expr) {
             infer(g, s->expr, NULL);

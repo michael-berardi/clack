@@ -1058,6 +1058,14 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
             if (st->let_init && st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && v>=0 && (l->f->locals[v].window || (binds_copies(l,st->let_init) && window_on(l,st->let_init,v)))) st->let_init->window=true;
             if (st->let_init) st->let_init->copies=binds_copies(l,st->let_init);
             bind_pattern(l,st->let_pat,t,v,st->let_init,st->let_mut,false);
+            if (!st->let_init && st->let_pat && st->let_pat->kind==PAT_IDENT) {  /* nothing is in it yet */
+                int to=lookup(l,st->let_pat->name); Expr *at=arena_alloc(l->a,sizeof(*at)); *at=(Expr){.kind=EXPR_IDENT,.span=st->span,.str_val=st->let_pat->name};
+                emit(l,MIR_NOP,-1,to,-1,at)->str_val="declared";
+                if (!st->let_mut && !st->let_pat->is_mut) {
+                    int gate=local(l,NULL,"bool",st->span,false,false); l->f->locals[gate].gate=true; l->f->locals[gate].is_copy=false;
+                    emit(l,MIR_CONST_BOOL,gate,-1,-1,at); l->f->locals[to].once=gate+1;
+                }
+            }
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_mut && !st->let_pat->is_mut && !st->let_type && st->let_init &&
                 (clack_gives_ref(st->let_init) || (st->let_init->kind==EXPR_UNARY && st->let_init->op==TOK_AMP && !st->let_init->is_mut_ref && window_on(l,st->let_init,v)))) {
                 int to=lookup(l,st->let_pat->name); if (to>=0) l->f->locals[to].pointer=true;
@@ -2087,6 +2095,8 @@ static int lower_any(Lower *l,Expr *e) {
         char *part=root>=0?field_path(l,e->lhs):NULL;
         if (compound(e->op)!=TOK_EQ) emit(l,MIR_BINOP,x,x,y,e)->bin_op=compound(e->op);
         else {
+            int late=local_named(l,e->lhs); late=late>=0?l->f->locals[late].once:0;
+            if (late) emit(l,MIR_MOVE,-1,late-1,-1,e);
             if (x>=0 && x!=y && !l->f->locals[x].is_copy) emit(l,MIR_DROP,-1,x,-1,e);
             transfer(l,x,y,e);
         }
@@ -2551,6 +2561,7 @@ static void borrow_error(Borrow *bc,int id,Span sp,int err) {
     static const char *code[]={"CL4001","CL4002","CL4003","CL4004","CL4005","CL4001"};
     static const char *msg[]={"linear value not consumed on this path","linear value consumed twice","use of moved or uninitialized value","conflicting access to borrowed value","reference escapes its local storage","a linear value is held where this can be stopped"};
     const char *n=bc->l->f->locals[id].name;
+    if (bc->l->f->locals[id].gate) { diag_add(bc->d,DIAG_ERROR,"CL3008",sp,"this may have a value already, and there is no `mut`","Write `let mut` to give it another one."); return; }
     diag_add(bc->d,DIAG_ERROR,code[err],sp,msg[err],n && (*n=='%' || !strncmp(n,"cl_",3))?NULL:n);  /* a value without a name */
 }
 static uint64_t out_bit(int part) { return part<64?(uint64_t)1<<part:1; }
@@ -2750,6 +2761,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         }
         Place value={.status=INIT};
         int part=part_number(bc,in->part);
+        if (in->op==MIR_NOP && eq(in->str_val,"declared")) { if (x>=0) { p[x]=(Place){.status=UNINIT}; off(bc->held,x); } continue; }
         if (in->op==MIR_NOP && eq(in->str_val,"stopped")) {
             for (int i=(int)in->int_val;i<bc->n;i++) if ((p[i].status==INIT || p[i].status==MIXED) && f->locals[i].is_linear && !emptied(bc,p,i)) { borrow_error(bc,i,in->span,5); break; }
             if (b->term==TERM_PANIC) return;
