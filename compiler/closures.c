@@ -1858,7 +1858,6 @@ static bool calls_it(X *x,Expr *e,void *name) {
     if (e->kind==EXPR_CLOSURE) return within(x,e->rhs,calls_it,name);
     Expr *f=e->kind==EXPR_CALL?e->callee?e->callee:e->lhs:NULL; return f && is_var(f,name);
 }
-bool clack_calls_name(const ClosureEnv *v,Expr *in,const char *name) { return within(start(v,in),in,calls_it,(void *)name); }
 /* Whether a value of a type that generic.c found is a copy where it is used: 1, 0, or -1 where that cannot be told. */
 static int found_copied(X *x,const TypeExpr *t) {
     while (t && t->kind==TY_INFER) t=t->inner;
