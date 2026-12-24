@@ -208,7 +208,7 @@ static bool type_refs(const SemaProgram *s,TypeExpr *t,Seen *seen) {
 /* Whether a reference can get into a value of this type through a `&`: it is or has a cell or a lock with room for one, wherever that is. */
 static bool celled(const SemaProgram *s,const TypeExpr *t,int steps);
 static bool named_celled(const SemaProgram *s,const char *name,int steps) {
-    static const char *const cells[]={"Cell__std","RefCell__std","OnceCell__std","Mutex__std","RwLock__std","OnceLock__std",NULL};
+    static const char *const cells[]={"Cell__std","RefCell__std","OnceCell__std","Mutex__std","RwLock__std","OnceLock__std","Scope__std",NULL};
     if (known_type(s,name)->cells>=0) return known_type(s,name)->cells;
     known_type(s,name)->cells=0;  /* also while it is being looked at: a type inside of itself */
     bool any=false;
@@ -1145,7 +1145,10 @@ static bool window_on(Lower *l,Expr *of,int value) {
     TypeExpr *t=full_type(l,value);
     if (!t || t->kind!=TY_REF || t->is_mut || holds_json(l,t)) return false;
     bool through;
-    if (of->kind==EXPR_UNARY && of->op==TOK_AMP) return place_root(l,operand(of),&through)>=0;
+    if (of->kind==EXPR_UNARY && of->op==TOK_AMP) {
+        Expr *in=operand(of); bool made=in && (in->kind==EXPR_CALL || in->kind==EXPR_METHOD_CALL || in->kind==EXPR_STRUCT_LIT || in->kind==EXPR_TUPLE);
+        return (made && t->inner && t->inner->kind!=TY_REF) || place_root(l,in,&through)>=0;  /* a temporary is there until the statement ends */
+    }
     /* A parameter that is a `&` is a pointer. What a variable holds may be a copy that only reads like one. */
     int id=local_named(l,of);
     if (id<0) return false;
@@ -3081,6 +3084,7 @@ static bool holds_refs(Borrow *bc,TypeExpr *t) { Seen seen={.n=0}; t=behind_refs
 static bool own_cell(Borrow *bc,const Item *fn) {
     static const char *const cells[]={"Cell__std","RefCell__std","OnceCell__std","OnceLock__std",NULL};
     const char *n=fn?fn->source_name?fn->source_name:fn->name:NULL,*of=fn && fn->target_ref?fn->target_ref->name:NULL;
+    if (eq(n,"spawn") && eq(of,"Scope__std")) return true;  /* its threads go on */
     if (!n || !of || (!strstr(n,"set") && !strstr(n,"replace"))) return false;
     NAMED(i,bc->l->s->types,of) { Item *it=type_at(bc->l->s,i); if (it && it->target_ref && it->target_ref->name) { of=it->target_ref->name; break; } }
     for (int k=0;cells[k];k++) if (eq(of,cells[k])) return true;
@@ -3699,6 +3703,54 @@ static void told(Lower *l,int x,TypeExpr *t) {
     if (t && hole(l->f->locals[x].full,LIBRARY)) l->f->locals[x].full=NULL;
     typed(l,x,t);
 }
+/* What two threads would change at once if a value of this type went to another one: a `Cell` or `RefCell` behind an `Arc` or a `&`, and not
+ * behind a lock. NULL where there is none, or where the program says `unsafe impl Send` or `Sync`. */
+typedef struct { Seen own,shared; } Raced;
+static bool vouched(const SemaProgram *s,const char *name) {
+    for (int i=0;i<s->impl_count;i++) {
+        const Item *im=s->all_impls[i]; const char *n=im->trait_ref?im->trait_ref->name:NULL,*at=n?strrchr(n,':'):NULL; if (at) n=at+1;
+        if (n && (eq(n,"Send") || eq(n,"Sync")) && (eq(im->target_type,name) || (im->target_ref && eq(im->target_ref->name,name)))) return true;
+    }
+    return false;
+}
+static const char *raced(const SemaProgram *s,const TypeExpr *t,bool shared,Raced *r) {
+    const char *found=NULL;
+    if (!t || t->kind==TY_FN || t->kind==TY_DYN) return NULL;
+    if (t->kind==TY_REF) return raced(s,t->inner,shared || !t->is_mut,r);
+    if (t->inner && (found=raced(s,t->inner,shared,r))) return found;
+    for (int i=0;i<t->arg_count;i++) if ((found=raced(s,t->args[i],shared,r))) return found;
+    if (t->kind!=TY_NAMED || !t->name) return NULL;
+    Seen *seen=shared?&r->shared:&r->own;
+    for (int i=0;i<seen->n;i++) if (eq(seen->names[i],t->name)) return NULL;
+    if (seen->n==(int)(sizeof(seen->names)/sizeof(seen->names[0]))) return NULL;
+    seen->names[seen->n++]=t->name;
+    NAMED(i,s->types,t->name) {
+        Item *it=type_at(s,i); if (!it) continue;
+        const char *of=it->target_ref && it->target_ref->name?it->target_ref->name:it->name;
+        bool cell=eq(of,"Cell__std") || eq(of,"RefCell__std");
+        if (cell && shared) return *of=='C'?"Cell":"RefCell";
+        if (vouched(s,it->name) || vouched(s,of)) return NULL;
+        bool inner=eq(of,"Arc__std") || eq(of,"Weak__std") || eq(of,"RwLock__std") || eq(of,"OnceLock__std")?true:eq(of,"Mutex__std") || !strncmp(of,"TaskMutex",9)?false:shared;
+        for (int j=0;j<it->field_count;j++) if ((found=raced(s,it->fields[j].type,inner,r))) return found;
+        for (int j=0;j<it->variant_count;j++) {
+            EnumVariant *v=&it->variants[j];
+            for (int k=0;k<v->tuple_count;k++) if ((found=raced(s,v->tuple_types[k],inner,r))) return found;
+            for (int k=0;k<v->struct_field_count;k++) if ((found=raced(s,v->struct_fields[k].type,inner,r))) return found;
+        }
+    }
+    return NULL;
+}
+static void goes_to_thread(Lower *l,Expr *task) {
+    if (l->f->ast_item->generic_count) return;
+    for (int i=0;i<task->arg_count && !l->d->error_count;i++) {
+        Raced r={0}; int x=lookup(l,task->args[i]->str_val); if (x<0) continue;
+        TypeExpr *t=full_type(l,x); const char *what=raced(l->s,t,false,&r); if (!what) continue;
+        Span at=task->args[i]->span;
+        if (t->kind==TY_NAMED && t->name) NAMED(k,l->s->types,t->name) { Item *it=type_at(l->s,k); if (it && it->captures) at=it->span; }  /* the closure that thread::spawn was given */
+        char *say=arena_alloc(l->a,96); snprintf(say,96,"a `%s` cannot be used by several threads at once",what);
+        diag_add(l->d,DIAG_ERROR,"CL3003",at,say,"Use a `Mutex`, an `RwLock` or an atomic.");
+    }
+}
 /* What std::task gives back depends on the task. */
 static void task_type(Lower *l,Expr *e,int x) {
     Expr *f=e->callee;
@@ -3707,6 +3759,7 @@ static void task_type(Lower *l,Expr *e,int x) {
     const char *n=strstr(f->str_val,"task::")+6;
     Expr *a=e->args[0];
     if (eq(n,"spawn") || eq(n,"spawn_blocking")) {
+        if (a->kind==EXPR_CLOSURE && a->task) goes_to_thread(l,a);
         if (a->kind!=EXPR_CLOSURE || !a->task || !a->task->ret_type) return;
         TypeExpr *h=new_type(l,TY_NAMED,"JoinHandle",NULL);
         h->args=arena_alloc(l->a,sizeof(*h->args)); h->args[0]=a->task->ret_type; h->arg_count=1;

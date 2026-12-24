@@ -1597,6 +1597,50 @@ impl Builder {
         let name = self.name;
         Ok(std::thread::spawn(move || { match &name { Some(n) => { clack_std_thread_name(n); } None => {} } f() }))
     }
+    pub fn spawn_scoped<T, F: FnOnce() -> T>(self, s: &Scope, f: F) -> Result<ScopedJoinHandle<T>, Error> {
+        let name = self.name;
+        Ok(s.spawn(move || { match &name { Some(n) => { clack_std_thread_name(n); } None => {} } f() }))
+    }
+}
+// Threads that may use what is around them, because `scope` waits for all of them, also when something panics. `s`: how many still run, and
+// how many failed that nobody joined.
+#[lent]
+pub struct Scope { s: Arc<Mutex<(usize, usize)>>, bell: Arc<Condvar> }
+struct ScopeTurn { s: Arc<Mutex<(usize, usize)>>, bell: Arc<Condvar>, ok: bool }
+impl Drop for ScopeTurn {
+    fn drop(&mut self) { let mut g = self.s.lock().unwrap_or_else(|p| p.into_inner()); g.0 -= 1; if !self.ok { g.1 += 1; } self.bell.notify_all(); }
+}
+pub struct ScopedJoinHandle<T> { h: JoinHandle<()>, got: Arc<Mutex<Option<T>>>, s: Arc<Mutex<(usize, usize)>> }
+impl<T> ScopedJoinHandle<T> {
+    pub fn join(self) -> Result<T, String> {
+        let ScopedJoinHandle { h, got, s } = self;
+        match std::task::join(h) {
+            Ok(_) => { let mut g = got.lock().unwrap_or_else(|p| p.into_inner()); let x = mem__replace(&mut *g, None); Ok(x.unwrap()) }
+            Err(e) => { let mut g = s.lock().unwrap_or_else(|p| p.into_inner()); g.1 -= 1; Err(e) }
+        }
+    }
+    pub fn is_finished(&self) -> bool { self.h.is_finished() }
+}
+impl Scope {
+    pub fn spawn<T, F: FnOnce() -> T>(&self, f: F) -> ScopedJoinHandle<T> {
+        { let mut g = self.s.lock().unwrap_or_else(|p| p.into_inner()); g.0 += 1; }
+        let turn = ScopeTurn { s: self.s.clone(), bell: self.bell.clone(), ok: false };
+        let got: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None)); let put = got.clone();
+        let h = std::task::spawn(move || {
+            let mut turn = turn; let put = put; let x = f();
+            { let mut g = put.lock().unwrap_or_else(|p| p.into_inner()); *g = Some(x); }
+            drop(put); turn.ok = true;
+        });
+        ScopedJoinHandle { h: h, got: got, s: self.s.clone() }
+    }
+    fn wait__(&self) -> usize { let mut g = self.s.lock().unwrap_or_else(|p| p.into_inner()); while g.0 > 0 { g = self.bell.wait(g).unwrap_or_else(|p| p.into_inner()); } g.1 }
+}
+impl Drop for Scope { fn drop(&mut self) { self.wait__(); } }
+pub fn thread__scope<T, F: FnOnce(&Scope) -> T>(f: F) -> T {
+    let s = Scope { s: Arc::new(Mutex::new((0, 0))), bell: Arc::new(Condvar::new()) };
+    let r = f(&s);
+    if s.wait__() > 0 { panic!("a scoped thread panicked"); }
+    r
 }
 pub fn thread__available_parallelism() -> Result<NonZeroUsize, Error> { Ok(NonZeroUsize { n: clack_std_thread_cpus() as usize }) }
 

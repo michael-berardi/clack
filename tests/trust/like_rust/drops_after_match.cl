@@ -1,0 +1,1 @@
+struct D(String); impl Drop for D { fn drop(&mut self) { println!("d{}", self.0); } } fn mk(s: &str) -> D { D(s.to_string()) } fn main() { match &Some(mk("m")) { Some(d) => println!("{}", d.0), None => {} } println!("last"); }

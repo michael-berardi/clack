@@ -2443,9 +2443,6 @@ static T *call(G *g, Expr *e, T *want) {
     const char *n = f && (f->kind == EXPR_IDENT || f->kind == EXPR_PATH) ? last(name_of(f)) : NULL;
     T *v = n && f->path_len < 2 && !f->names_item ? local(g, n) : NULL;
     bool path_ = f && f->path_len > 1 && eq(f->path_segs[f->path_len - 2], "thread");
-    if (!v && path_ && eq(n, "scope") && e->arg_count == 1 && !f->on_type && !g->h->fn(g->h->sema, g->fn, f)) {
-        error(g, f->span, "CL3003", "scoped threads are not here yet", "Use `thread::spawn(move || ..)`, give each thread a clone of an `Arc`, and `join` them."); return open(g, NULL);
-    }
     if (!v && eq(n, "spawn") && e->arg_count == 1 && !f->on_type && (path_ || (f->path_len < 2 && !g->h->fn(g->h->sema, g->fn, f)))) {  /* a thread with a closure */
         *f = *name_expr(g, "thread_spawn__", f->span); f->names_item = true; T *t = call(g, e, want);
         Ask a = {NULL, "a thread", e->args[0]->span, e->args[0]->known}; ADD(g->asks, g->ask_count, a); return t;
@@ -2759,14 +2756,14 @@ static bool try_ready(G *g, Expr *e, T *of, T *result) {
     T *from = resolve(in->args[1]), *to = resolve(ret->args[1]);
     if (is_open(from) || is_open(to)) return false;
     if (try_unify(g, from, to)) return true;
-    Found f; Expr *fail; T *w = box_of(to); bool boxed = w && w->kind == TY_DYN, words = from_text(to, from);
+    Found f; Expr *fail; T *w = box_of(to); bool boxed = w && w->kind == TY_DYN, words = from_text(to, from), says = text(from) || (from->kind == TY_REF && text(resolve(from->inner)));
     if (!words && !find_method(g, to, "from", named(g, "From", 1, from, NULL), &f) && !boxed) {
         error(g, e->span, "CL3003", fmt(g, "`?` gives a `%s` where the function returns a `%s`, and that does not implement `From<%s>`", shown(g, from), shown(g, to), shown(g, from)), NULL);
         return true;
     }
     Expr *err = name_expr(g, "e__", e->span);
     if (words) fail = method_expr(g, err, "to_string", NULL, e->span);
-    else if (boxed && !text(from)) { Expr *b = path_expr(g, "Box", "new", e->span); fail = call_expr(g, b, err, e->span); }
+    else if (boxed && !says) { Expr *b = path_expr(g, "Box", "new", e->span); fail = call_expr(g, b, err, e->span); }
     else {
         if (boxed) { Expr *b = path_expr(g, "Box", "new", e->span), *t = path_expr(g, "TextError", "of__", e->span); fail = call_expr(g, b, call_expr(g, t, err, e->span), e->span); }
         else { Expr *p = path_expr(g, "From", "from", e->span); p->on_type = to; fail = call_expr(g, p, err, e->span); }

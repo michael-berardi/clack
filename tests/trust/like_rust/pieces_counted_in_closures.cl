@@ -1,0 +1,1 @@
+fn main() { let mut a = vec![0; 6]; let mut out: Vec<Box<dyn FnMut() + '_>> = Vec::new(); for (i, c) in a.chunks_mut(2).enumerate() { out.push(Box::new(move || { for x in c.iter_mut() { *x = i as i32; } })); } for f in out.iter_mut() { f(); } drop(out); println!("{:?}", a); }
