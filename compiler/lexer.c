@@ -12,7 +12,7 @@ static const char *const names[] = {
     "true", "false", "self", "Self", "unsafe", "extern", "where", "ref",
     "requires", "ensures", "invariant", "ghost", "old", "new",
     "(", ")", "{", "}", "[", "]", ",", ";", ":", "::", ".", "..", "..=",
-    "->", "=>", "#", "?", "@", "!", "+", "-", "*", "/", "%",
+    "->", "=>", "#", "?", "@", "$", "!", "+", "-", "*", "/", "%",
     "&", "|", "^", "~", "&&", "||", "=", "==", "!=", "<", "<=", ">", ">=",
     "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="
 };
@@ -293,6 +293,7 @@ static uint32_t escape(Lexer *l) {
 
 static void quoted(Lexer *l) {
     unsigned char quote = next(l);
+    bool byte = l->sf->data[l->tok.span.start] == 'b', c_string = l->sf->data[l->tok.span.start] == 'c';
     StrBuf value = {0};
     size_t count = 0;
     while (l->pos < l->sf->len && peek(l, 0) != quote) {
@@ -305,6 +306,7 @@ static void quoted(Lexer *l) {
                 continue;
             }
             cp = escape(l);
+            if (byte && quote == '"') { sb_push_char(&value, (char)cp); if (cp > 255) error(l, "a byte string has ASCII characters and escapes up to \\xff"); ++count; continue; }
         } else if (c >= 128) {
             unsigned more = c < 0xc2 || c > 0xf4 ? 0 : c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
             cp = c & (0x7f >> (more + 1));
@@ -315,6 +317,7 @@ static void quoted(Lexer *l) {
             }
         }
         if (quote == '\'') l->tok.int_val = cp;
+        else if (byte && cp > 127) error(l, "a byte string has ASCII characters and escapes up to \\xff");
         utf8(&value, cp);
         ++count;
     }
@@ -324,7 +327,9 @@ static void quoted(Lexer *l) {
     l->tok.text = arena_strndup(l->arena, value.data, value.len);
     l->tok.len = value.len;
     sb_free(&value);
-    if (quote == '\'' && l->sf->data[l->tok.span.start] == 'b') {
+    if (byte && quote == '"') l->tok.num_suffix = "b";
+    if (c_string) l->tok.num_suffix = "c";
+    if (quote == '\'' && byte) {
         if (l->tok.int_val > (l->sf->data[l->tok.span.start + 2] == '\\' ? 255 : 127)) error(l, "a byte literal has one ASCII character, or an escape up to \\xff");
         l->tok.num_suffix = "u8";
         emit(l, TOK_INT_LIT);
@@ -333,11 +338,11 @@ static void quoted(Lexer *l) {
     emit(l, quote == '\'' ? TOK_CHAR_LIT : TOK_STR_LIT);
 }
 
-static bool raw_string(Lexer *l) {
+static bool raw_string(Lexer *l, size_t lead) {  /* `r".."`, or with lead 1 `br".."` */
     size_t marks = 0;
-    while (peek(l, 1 + marks) == '#') ++marks;
-    if (peek(l, 1 + marks) != '"') return false;
-    for (size_t i = 0; i < marks + 2; ++i) next(l);
+    while (peek(l, lead + 1 + marks) == '#') ++marks;
+    if (peek(l, lead + 1 + marks) != '"') return false;
+    for (size_t i = 0; i < lead + marks + 2; ++i) next(l);
     size_t start = l->pos;
     while (l->pos < l->sf->len) {
         if (next(l) != '"') continue;
@@ -347,6 +352,10 @@ static bool raw_string(Lexer *l) {
         l->tok.len = l->pos - 1 - start;
         l->tok.text = arena_strndup(l->arena, l->sf->data + start, l->tok.len);
         while (n--) next(l);
+        if (lead) {
+            for (size_t i = 0; i < l->tok.len; ++i) if ((unsigned char)l->tok.text[i] > 127) { error(l, "a byte string has ASCII characters only"); break; }
+            l->tok.num_suffix = "b";
+        }
         emit(l, TOK_STR_LIT);
         return true;
     }
@@ -413,8 +422,16 @@ bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect, TokenList 
         if (c == '/' && peek(l, 1) == '/') {
             while (l->pos < sf->len && peek(l, 0) != '\n') next(l);
         } else if (c == '/' && peek(l, 1) == '*') block_comment(l);
-        else if (c == 'r' && raw_string(l)) continue;
-        else if (c == 'b' && peek(l, 1) == '\'') { next(l); quoted(l); }  /* b'a' is the number of that letter */
+        else if (c == 'r' && raw_string(l, 0)) continue;
+        else if (c == 'b' && peek(l, 1) == 'r' && raw_string(l, 1)) continue;
+        else if (c == 'r' && peek(l, 1) == '#' && ident_start(peek(l, 2))) {  /* `r#type` is the name `type` */
+            next(l); next(l);
+            while (ident_char(peek(l, 0))) next(l);
+            l->tok.len = l->pos - l->tok.span.start - 2;
+            l->tok.text = l->sf->data + l->tok.span.start + 2;
+            emit(l, TOK_IDENT);
+        }
+        else if ((c == 'b' && (peek(l, 1) == '\'' || peek(l, 1) == '"')) || (c == 'c' && peek(l, 1) == '"')) { next(l); quoted(l); }  /* b'a' is the number of that letter */
         else if (c == '"' || c == '\'') quoted(l);
         else if (digit(c)) number(l);
         else if (ident_start(c)) identifier(l);

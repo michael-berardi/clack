@@ -1696,7 +1696,7 @@ static bool format_source(Arena *a, const SourceFile *file, StrBuf *out, DiagLis
         fmt_start(&f, space, clause ? 1 : 0);
         sb_push_len(out, file->data + start, end - start);
         f.tight = k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_DOT || k == TOK_COLONCOLON ||
-            k == TOK_DOTDOT || k == TOK_DOTDOTEQ || k == TOK_HASH || k == TOK_BANG || k == TOK_TILDE ||
+            k == TOK_DOTDOT || k == TOK_DOTDOTEQ || k == TOK_HASH || k == TOK_DOLLAR || k == TOK_BANG || k == TOK_TILDE ||
             ((k == TOK_MINUS || k == TOK_STAR || k == TOK_AMP) && !value_token(prev)) ||
             (k == TOK_LBRACE && next == TOK_RBRACE);
         if (k == TOK_LPAREN) ++f.parens;
