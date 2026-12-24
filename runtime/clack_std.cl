@@ -810,6 +810,7 @@ impl<R: Read> Read for Box<R> {
     fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { (**self).read_to_end(out) }
     fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> { (**self).read_exact(out) }
 }
+impl<I: Iterator> Iterator for Box<I> { type Item = I::Item; fn next(&mut self) -> Option<I::Item> { (**self).next() } }
 impl<R: BufRead> BufRead for Box<R> {
     fn fill_buf(&mut self) -> Result<&[u8], Error> { (**self).fill_buf() }
     fn consume(&mut self, n: usize) { (**self).consume(n); }
@@ -3201,6 +3202,10 @@ impl Debug for Utf8Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtErr
 impl Error for Utf8Error {}
 pub fn str__from_utf8(b: &[u8]) -> Result<String, Utf8Error> { let at = clack_std_pure_utf8_to(b); if at == b.len() { Ok(clack_std_pure_text(b)) } else { Err(Utf8Error { at: at, more: clack_std_pure_utf8_more(b, at) }) } }
 
+//@mod std::mem
+//@mod std::hint
+pub fn hint__black_box<T>(x: T) -> T { x }
+pub fn hint__spin_loop() { std::thread::yield_now(); }
 //@mod std::mem
 pub fn mem__swap<T>(a: &mut T, b: &mut T) { swap__(a, b); }
 pub fn mem__replace<T>(a: &mut T, b: T) -> T { let mut x = b; swap__(a, &mut x); x }

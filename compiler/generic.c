@@ -1135,8 +1135,9 @@ static bool asks_each(G *g, const Item *fn, const Sub *s, T *to) {
 /* `a..b` as an iterator: which function makes it. */
 static bool ticks(G *g, Expr *e) {
     if (e->kind != EXPR_RANGE || !e->lhs) return false;
-    bool closed = e->range_inclusive; Expr *from = e->lhs, *to = e->rhs; struct Site *s = e->site; Span at = e->span;
+    bool closed = e->range_inclusive, back = e->reversed; Expr *from = e->lhs, *to = e->rhs; struct Site *s = e->site; Span at = e->span;
     *e = *call_expr(g, name_expr(g, !to ? "ticks_on__" : closed ? "ticks_to__" : "ticks__", at), from, at); if (to) ADD(e->args, e->arg_count, to);
+    if (back) { Expr *of = moved(g, e); *e = *method_expr(g, of, "rev", NULL, at); }
     e->site = s; return true;
 }
 static T *one_by_one(G *g, Expr *e, T *t) {
@@ -1751,6 +1752,24 @@ static bool lent_twice(G *g, Expr *e) {
     }
     return false;
 }
+static bool native(T *t);
+/* A `Box<dyn Iterator>` is one itself: this is what goes through it. */
+static Expr *dealt(G *g, Expr *of, Expr *box, T *base) {
+    Expr *now = call_expr(g, name_expr(g, "dealt__", of->span), box, of->span); T *item = assoc(g, base, "Item", NULL, of->span); if (item) ADD(now->targs, now->targ_count, item);
+    return now;
+}
+static bool boxed_iterator(G *g, T *t) { Found f; T *in = resolve(t)->kind == TY_REF ? NULL : box_of(t); return in && in->kind == TY_DYN && find_method(g, in, "next", named(g, "Iterator", 0, NULL, NULL), &f) && f.trait && eq(f.trait->name, "Iterator"); }
+/* `list.extend(it)` of what is no list and has a `next`: all of it first, as a list of the same. */
+static void all_of_it(G *g, Expr *e, T *into) {
+    Expr *of = e->args[0]; T *t = infer(g, of, NULL), *to = element(into); Found f;
+    if (boxed_iterator(g, t)) t = infer(g, of = e->args[0] = dealt(g, of, of, box_of(t)), NULL);
+    T *it = plain(t);
+    if (is_open(it) || element(it) || native(it) || is(it, "Range") || is(it, "Map") || !type_item(g, it) || !find_method(g, it, "next", named(g, "Iterator", 0, NULL, NULL), &f)) return;
+    T *item = resolve(project(g, it, "Item", named(g, "Iterator", 0, NULL, NULL), e->span)); if (!item || is_open(item)) return;
+    if (item->kind == TY_REF && !item->is_mut && resolve(to)->kind != TY_REF && !text(item->inner)) { of = method_expr(g, of, "copied", NULL, of->span); item = resolve(item->inner); }
+    try_unify(g, to, item);
+    Expr *all = method_expr(g, of, "collect", NULL, of->span); T *list = vec(g, to); ADD(all->targs, all->targ_count, list); ADD(g->late, g->late_count, &all->targs[0]); e->args[0] = all;
+}
 /* `set.extend(&list)`, as `Extend<&T>` has it: of what is lent there, copies go in. */
 static void copied_into(G *g, Expr *e, T *into) {
     T *t = one_by_one(g, e->args[0], infer(g, e->args[0], NULL)), *it = plain(t); Sub *s; Impl *im;
@@ -1836,6 +1855,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if (eq(n, "extend") && e->arg_count == 1 && (text(base) || element(base) || in_library(g, type_item(g, base))) && is(plain(infer(g, e->args[0], NULL)), "Option")) {  /* one or none */
         Expr *of = e->args[0]; e->args[0] = method_expr(g, of, "many__", NULL, of->span);
     }
+    if (eq(n, "extend") && e->arg_count == 1 && element(base) && !(g->fn && in_library(g, g->fn))) all_of_it(g, e, base);
     if (eq(n, "extend") && e->arg_count == 1 && element(base) && resolve(element(base))->kind == TY_REF && !resolve(element(base))->is_mut) {  /* where each of them is, and no copies of them */
         Expr *of = e->args[0]; bool iter = of->kind == EXPR_METHOD_CALL && eq(name_of(of), "iter") && !of->arg_count, lent = of->kind == EXPR_UNARY && of->op == TOK_AMP && !of->is_mut_ref;
         T *from = iter || lent ? element(plain(infer(g, iter ? callee(of) : operand(of), NULL))) : NULL;
@@ -1889,7 +1909,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         if (box_of(base) && box_of(base)->kind == TY_DYN && (!find_method(g, base, n, NULL, &f) || (f.fn->span.file_id == g->library_file && !whole_box(&f) && find_method(g, box_of(base), n, NULL, &f)))) base = box_of(base);
     }
     if (base->kind == TY_DYN && resolve(on)->kind != TY_REF && box_of(on) && !eq(n, "wait__") && find_method(g, base, n, named(g, "Iterator", 0, NULL, NULL), &f) && f.trait && eq(f.trait->name, "Iterator") && f.fn->span.file_id == g->library_file && f.fn->param_count && (f.fn->generic_count || !f.fn->params[0].self_ref)) {
-        Expr *was = callee(e), *now = call_expr(g, name_expr(g, "dealt__", was->span), whole_, was->span); T *item = assoc(g, base, "Item", NULL, was->span); if (item) ADD(now->targs, now->targ_count, item); if (e->callee == was) e->callee = now; if (e->lhs == was) e->lhs = now;  /* a `Box<dyn Iterator>` is one itself */
+        Expr *was = callee(e), *now = dealt(g, was, whole_, base); if (e->callee == was) e->callee = now; if (e->lhs == was) e->lhs = now;  /* a `Box<dyn Iterator>` is one itself */
         return method_on(g, e, infer(g, now, NULL), want, done);
     }
     if ((eq(n, "into_boxed_str") && text(base)) || (eq(n, "into_boxed_slice") && element(base))) { Expr *of = callee(e); struct Site *s = e->site; Expr own = *of; *e = own; if (s && !e->site) e->site = s; return on; }  /* a `Box<str>` is a String here */
@@ -3127,6 +3147,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
     case EXPR_FOR: {
         a = infer(g, e->for_iter, NULL); T *t = plain(a); Found f;
         if (cased(g, e->for_iter)) { e->for_iter = method_expr(g, e->for_iter, "chars", NULL, e->for_iter->span); t = plain(a = infer(g, e->for_iter, NULL)); }
+        if (boxed_iterator(g, a)) t = plain(a = infer(g, e->for_iter = dealt(g, e->for_iter, e->for_iter, box_of(a)), NULL));
         if (box_of(t)) t = plain(a = through_boxes(g, &e->for_iter, a));
         if (!is_open(t) && !element(t) && !native(t) && !is(t, "Range") && !is(t, "Map")) {
             T *lent = resolve(a); const char *by = lent->kind == TY_REF ? lent->is_mut ? "iter_mut" : "iter" : "into_iter";
