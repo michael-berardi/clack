@@ -17,7 +17,7 @@ fn fds() {
 fn main() {
     fds();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    println!("{}", rt.block_on(async { let mut set = JoinSet::new(); for i in 0..4u64 { set.spawn(async move { tokio::time::sleep(Duration::from_millis(i * 40)).await; if i == 2 { panic!("two"); } i }); } let mut s = String::new(); while let Some(r) = set.join_next().await { s += &match r { Ok(n) => n.to_string(), Err(e) => format!("[{}]", e.is_panic()) }; } s }));
+    println!("{}", rt.block_on(async { let mut set = JoinSet::new(); for i in 0..4u64 { set.spawn(async move { tokio::time::sleep(Duration::from_millis(i * 400)).await; if i == 2 { panic!("two"); } i }); } let mut s = String::new(); while let Some(r) = set.join_next().await { s += &match r { Ok(n) => n.to_string(), Err(e) => format!("[{}]", e.is_panic()) }; } s }));
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         println!("{}", timeout_at(Instant::from_std(std::time::Instant::now()) + Duration::from_millis(20), tokio::time::sleep(Duration::from_secs(5))).await.is_err());
