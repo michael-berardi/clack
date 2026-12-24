@@ -2,6 +2,7 @@
 name = "sysinfo"
 version = "1.0.0"
 description = "Processes, parents, command lines, memory, CPU and disk space."
+license = "Apache-2.0"
 
 [build]
 c_sources = ["c/sysinfo.c"]

@@ -18,3 +18,7 @@ let id = codec::uuid_v4();
 ## Does not do
 
 - Only version 4 UUIDs are made.
+
+## Licence
+
+Apache-2.0, as Clack itself.

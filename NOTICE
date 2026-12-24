@@ -12,3 +12,10 @@ ownership, path-sensitive borrow checking, MIR-centered contracts
 #[never_panics], #[unconfined]), Rust dialect compatibility, and AnTT proof
 export, extending them into a fast, cross-platform (macOS, Linux, Windows),
 content-addressed, agent-first toolchain.
+
+library/sodium, and the sodium package in packages/, hold unchanged files of
+libsodium 1.0.23 (https://libsodium.org), Copyright 2013-2026 Frank Denis, ISC
+licence: library/sodium/LICENSE, the files in library/sodium/UPSTREAM.txt.
+
+library/sqlite links the SQLite library of the system, which is in the public
+domain (https://sqlite.org/copyright.html). No SQLite code is included.
