@@ -906,7 +906,8 @@ typedef enum { REACH_UNKNOWN, REACH_OWNED, REACH_MUT, REACH_SHARED } Reach;
 bool clack_only_views(unsigned char texts);  /* views.h */
 Reach clack_reach_type(const TypeExpr *t);
 Reach clack_reach(const Expr *e);
-bool clack_gives_ref(const Expr *e);  /* whether a variable made from e is a pointer in the generated code, because its type says so */
+bool clack_gives_ref(const Expr *e);
+bool clack_names_list(const Stmt *st);  /* `let it = v.iter();` */  /* whether a variable made from e is a pointer in the generated code, because its type says so */
 /* Reports it when `e`, of the type `got`, cannot go where a `want` is; a literal becomes one. */
 void clack_check_type(Arena *a,DiagList *d,Expr *e,char *want,char *got);
 
