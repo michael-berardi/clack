@@ -288,6 +288,7 @@ struct TypeExpr {
     TypeExpr *of_trait;
     struct Item *item;
     bool lasts;             /* `&'static T` */
+    bool any_size;          /* what `T: ?Sized` stands for, while that is found out */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
     bool bytes;             /* of the library, and a list of its own where Rust gives a `&[u8]` into the value: `as_bytes()` of an OsStr */
@@ -540,6 +541,7 @@ struct Stmt {
     Span span;
     Pattern *let_pat;
     TypeExpr *let_type;
+    bool type_found;        /* generic.c found out let_type; the program does not say it */
     Expr *let_init;
     bool let_mut;
     bool whole;            /* a `let` for what a chain goes over: its temporaries last as long as the chain */
@@ -657,6 +659,7 @@ struct Item {
     int extern_fn_count;
     /* Generics: `generics` has the names of the type parameters */
     TypeExpr **generic_defaults;
+    char **any_size; int any_size_count;  /* the parameters with `?Sized`: such a T can be `str` */
     struct Bound { TypeExpr *of, *trait; } *bounds;  /* `T: Trait`, wherever it is written; for a trait `Self: Super` */
     int bound_count;
     TypeExpr *trait_ref, *target_ref;  /* impl: both as they are written */

@@ -314,7 +314,7 @@ static void method_goes(Views *v,Expr *e,Goes to) {
         bool read=one_of_these(n,reads);
         if (clack_mutates_receiver(n)) { Held *h=held_as(v,on); if (h) changes_text(v,h->texts); if (on->kind==EXPR_FIELD) { unsigned char *in=field_texts(v,on); if (in) changes_text(v,in); } }
         if (eq(n,"clone") && !e->arg_count && says_str(on) && cut_from(v,on)==LASTS) { mark(v,e,TEXT_SAME); text_goes(v,on,to); return; }  /* a `&str` is copied, not what it refers to */
-        text_goes(v,on,read?looked:to_c);
+        text_goes(v,on,read || eq(n,"as_bytes")?looked:to_c);  /* the bytes are lent, and end where they end */
         for (int i=0;i<e->arg_count;i++) text_goes(v,e->args[i],read || eq(n,"push_str")?looked:to_c);
         comes(v,to,eq(n,"to_string") || eq(n,"to_uppercase") || eq(n,"to_lowercase") || eq(n,"replace")?ITS_OWN:is_number(e)?0:NOT_KNOWN);
         return;

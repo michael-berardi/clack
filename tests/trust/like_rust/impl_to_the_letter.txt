@@ -1,0 +1,8 @@
+str x | String a | str y | String a
+Vec [1, 2, 3] | slice [2, 3] | two [7, 8]
+Vec [1, 2, 3] | slice [1] | two [5, 6]
+Strings ["q"] | strs ["q"]
+maybe Vec | maybe two
+&str x | String a | &String a
+&[] [1, 2] | Vec [1, 2, 3] | two [3, 4]
+&str z | String a

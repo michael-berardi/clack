@@ -314,7 +314,7 @@ static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *
             ADD(p->all_impls,p->impl_count,it);
             for (int j=0;j<it->method_count;j++) {
                 if (find(it->methods,j,it->methods[j]->name)) duplicate(s,it->methods[j]->span,it->methods[j]->name);
-                if (it->methods[j]->kind!=ITEM_FN) { it->methods[j]->source_name=it->methods[j]->name; continue; }  /* a type or a constant of the impl: see generic.c */
+                if (it->methods[j]->kind!=ITEM_FN) { Item *c=it->methods[j]; c->source_name=c->name; c->module=s->mod_name; c->package=s->package; c->is_pub|=it->trait_ref!=NULL; continue; }  /* a type or a constant of the impl: see generic.c */
                 function(s,m,it->methods[j],false,false);
                 it->methods[j]->is_method=true; it->methods[j]->is_pub|=it->trait_ref!=NULL;
             }
@@ -589,7 +589,8 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     bool want_fixed_arr = want && *deref(want)=='[' && strrchr(deref(want),';')!=NULL;
     if (want_fixed_arr && unknown(got) && *want=='[' && known_length(e,false)==atoll(strrchr(want,';')+1)) return;
     if (want_fixed_arr && *want=='&' && got && *got=='&' && unknown(deref(got)) && (strncmp(want,"&mut ",5) || !strncmp(got,"&mut ",5)) && known_length(e,true)==atoll(strrchr(want,';')+1)) return;
-    if (want_fixed_arr && *got!='[' && s->fn && s->fn->source_name && eq(s->fn->source_name,"array_of__")) return;  /* the library, where the length was compared */
+    if (want_fixed_arr && *want=='&' && unknown(got) && known_length(e,true)==atoll(strrchr(want,';')+1)) return;
+    if (want_fixed_arr && got && *got!='[' && s->fn && s->fn->source_name && eq(s->fn->source_name,"array_of__")) return;  /* the library, where the length was compared */
     if (want_fixed_arr && unknown(got)) {
         error(s,"CL3003",e->span,"cannot coerce unknown-length value into fixed-size array",want);
         return;
@@ -1497,8 +1498,14 @@ static Item *ambiguous(Sema *s,Expr *e,const char *name,bool report) {
 }
 #include "stdlib_sema.h"
 /* What a package does not mark `pub` is its own business, and may change with any version of it. */
+/* The value of a constant, the default of a trait and the copy of a generic function are looked at from elsewhere, too: what
+ * counts is also the package whose file the name is written in. */
+static bool written_in(Sema *s,Span at,int package) {
+    for (int i=0;i<s->p->module_count;i++) if (s->p->modules[i]->file_id==at.file_id) return package_of(s,s->p->modules[i]->path)==package;
+    return false;
+}
 static void for_all_to_use(Sema *s,Item *it,const char *here,Expr *e) {
-    if (s->packages && !(e && e->handed_over) && !it->is_pub && it->package!=package_of(s,here))
+    if (s->packages && !(e && e->handed_over) && !it->is_pub && it->package!=package_of(s,here) && !(e && e->span.file_id && written_in(s,e->span,it->package)))
         error(s,"CL3011",e?e->span:(Span){0},"private to its package; only what is marked `pub` can be used from another",it->source_name);
 }
 static Item *type_named(Sema *s,const char *n);
@@ -1991,7 +1998,7 @@ static char *block(Sema *s,Expr *e) {
             wanted(st->let_init,st->let_type);
             bool chain=st->let_init && st->let_init->kind==EXPR_METHOD_CALL && !st->let_type;
             bool turned=false;
-            if (st->let_mut && !st->let_type && st->let_init && st->let_pat && st->let_pat->kind==PAT_IDENT) { ClosureEnv env=closure_env(s); turned=clack_hold_chain(&env,st->let_init,st->let_pat->name,e,i+1); }
+            if (st->let_mut && (!st->let_type || st->type_found) && st->let_init && st->let_pat && st->let_pat->kind==PAT_IDENT) { ClosureEnv env=closure_env(s); turned=clack_hold_chain(&env,st->let_init,st->let_pat->name,e,i+1); }
             char *init=visit(s,st->let_init); Binding *before=s->env;
             chain=chain && st->let_init->kind==EXPR_BLOCK && eq(init,"Vec") && !st->let_init->want && !st->let_init->targ_count;
             if (!st->let_type && clack_is_find(st->let_init) && (eq(init,"i64") || eq(init,"Option") || eq(init,"_")) && clack_used_as_option(e,i)) {
