@@ -1671,7 +1671,7 @@ static int lower_any(Lower *l,Expr *e) {
                 x=lower_value(l,operand(e),to->want);
                 if (!open_block(l)) return -1;
                 if (x<0) emit(l,MIR_NOP,to->dst,-1,-1,e); else transfer(l,to->dst,x,operand(e));
-            }
+            } else if (e->kind==EXPR_BREAK && to->dst>=0) emit(l,MIR_NOP,to->dst,-1,-1,e);  /* `break 'a;` of a block without a value */
             cleanup(l,to->scope,-1,e);
             jump(l,e->kind==EXPR_BREAK?to->exit:to->head);
         }

@@ -32,8 +32,7 @@ typedef struct Call {
     Span span;
     struct Call *next;
 } Call;
-typedef struct Looping { Expr *of; struct Looping *up; char *value; bool broken; } Looping;
-static bool loop_gives(const Expr *loop) { return loop->exit_count>0; }
+typedef struct Looping { Expr *of; struct Looping *up; char *value; bool broken; Expr *bare; } Looping;  /* bare: a `break` without a value */
 typedef struct {
     Arena *a;
     SemaProgram *p;
@@ -1608,6 +1607,7 @@ static char *infer(Sema *s,Expr *e) {
             s->loop=in.up; s->env=save;
             if (e->exit_count) {  /* `break value`: all of them give the same type */
                 for (int i=0;i<e->exit_count;i++) check_type(s,e->exits[i],in.value,e->exits[i]->resolved_type);
+                if (in.bare && !unknown(in.value) && !eq(in.value,"()") && !eq(in.value,"!")) error(s,"CL3003",in.bare->span,"this `break` gives no value, and another one of the loop does",NULL);
                 return in.value;
             }
             return e->kind==EXPR_LOOP && !in.broken?"!":"()";
@@ -1642,7 +1642,7 @@ static char *infer(Sema *s,Expr *e) {
                     more[loop->exit_count++]=v; loop->exits=more;
                     if (integer(a) && integer(to->value) && !gives_literal(v)) to->value=a;
                     else to->value=joined(s,to->value,a);
-                } else if (loop_gives(to->of)) error(s,"CL3003",e->span,"this `break` gives no value, and another one of the loop does",NULL);
+                } else to->bare=e;
             }
         }
         if (e->kind==EXPR_RETURN && s->fn) check_type(s,v?v:e,type(s,s->fn->ret_type),a);

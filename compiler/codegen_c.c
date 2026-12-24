@@ -23,7 +23,7 @@ typedef struct Drop {
     int depth;   /* the C block it is declared in */
     bool tmp;
 } Drop;
-struct Jump { Expr *of; struct Jump *up; Drop *mark; Text out, on, want; Value result; };
+struct Jump { Expr *of, *bare; struct Jump *up; Drop *mark; Text out, on, want; Value result; };
 typedef struct Glue {
     Text type, name;
     bool clone;
@@ -3397,8 +3397,10 @@ static Value loop_of(CG *g,Expr *e) {
     return unit();
 }
 /* A loop is written into a text of its own: what `break` gives it needs a variable before it, whose type the first `break` tells. */
-static Value loop(CG *g,Expr *e) {
-    struct Jump here={.of=e,.up=g->jumps,.want=e->exit_count?hint(g,e):NULL};
+static Value loop(CG *g,Expr *e,Text want) {
+    Text said=hint(g,e);  /* the type checker leaves out what it does not know, as in `&_` and `tuple` */
+    if (!known(want) || empty(want)) want=known(said) && !strpbrk(said,"&_[") && !eq(said,"tuple")?said:NULL;
+    struct Jump here={.of=e,.up=g->jumps,.want=e->exit_count?want:NULL};
     StrBuf body={0},*prev=g->out;
     g->jumps=&here; g->out=&body;
     loop_of(g,e);
@@ -3426,6 +3428,7 @@ static bool holds_all(Text to,Text from) {
     if (eq(to,"char")) return false;
     int a=width(to),b=width(from);
     if (floating(to)) return floating(from)?a>=b:b<(a==64?53:24);
+    if (here.bare) error(g,here.bare->span,"this `break` gives no value, and another one of the loop does");
     return !floating(from) && (uns(from)?a>b || (uns(to) && a==b):!uns(to) && a>=b);
 }
 static Value try_expr(CG *g,Expr *e) {
@@ -3588,7 +3591,7 @@ static Value expr(CG *g,Expr *e,Text want) {
     }
     case EXPR_BLOCK:case EXPR_UNSAFE:return block(g,e,want);
     case EXPR_IF:case EXPR_MATCH:return branch(g,e,want);
-    case EXPR_WHILE:case EXPR_LOOP:case EXPR_FOR:return loop(g,e);
+    case EXPR_WHILE:case EXPR_LOOP:case EXPR_FOR:return loop(g,e,want);
     case EXPR_RETURN: {
         Expr *sub=operand(e); if (!sub) sub=e->tail_expr;
         Value x=eval(g,sub,g->ret);
@@ -3622,9 +3625,11 @@ static Value expr(CG *g,Expr *e,Text want) {
 }
 
 /* All returns (including ? propagation) converge at the postcondition checks. */
+                else x=adapt(g,x,to->result.type,sub);  /* a `break` inside sub told the type only now */
 static void sb_insert(StrBuf *b,size_t at,Text s) {
     size_t n=strlen(s);
     sb_push_str(b,s);
+        else if (to && e->kind==EXPR_BREAK) to->bare=e;
     memmove(b->data+at+n,b->data+at,b->len-n-at);
     memcpy(b->data+at,s,n);
 }
