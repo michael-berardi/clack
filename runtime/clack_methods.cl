@@ -166,7 +166,14 @@ impl<N: Int__> N {
     pub fn checked_rem(self, x: N) -> Option<N> { if x == 0 || (self < 0 && self == N::MIN && x.wrapping_add(1) == 0) { None } else { Some(self % x) } }
     pub fn checked_neg(self) -> Option<N> { let zero: N = 0; zero.checked_sub(self) }
     pub fn checked_abs(self) -> Option<N> { if self < 0 { self.checked_neg() } else { Some(self) } }
-    pub fn checked_pow(self, n: u32) -> Option<N> { let mut r: N = 1; let mut i = 0; while i < n { match r.checked_mul(self) { Some(x) => { r = x; } None => { return None; } } i += 1; } Some(r) }
+    pub fn checked_pow(self, n: u32) -> Option<N> {
+        let mut r: N = 1; let mut by = self; let mut left = n;
+        while left > 0 {
+            if left % 2 == 1 { match r.checked_mul(by) { Some(x) => { r = x; } None => { return None; } } }
+            left = left / 2; if left > 0 { match by.checked_mul(by) { Some(x) => { by = x; } None => { return None; } } }
+        }
+        Some(r)
+    }
     pub fn saturating_add(self, x: N) -> N { match self.checked_add(x) { Some(r) => r, None => if x < 0 { N::MIN } else { N::MAX } } }
     pub fn saturating_sub(self, x: N) -> N { match self.checked_sub(x) { Some(r) => r, None => if x < 0 { N::MAX } else { N::MIN } } }
     pub fn saturating_mul(self, x: N) -> N { match self.checked_mul(x) { Some(r) => r, None => if (self < 0) != (x < 0) { N::MIN } else { N::MAX } } }
@@ -174,6 +181,27 @@ impl<N: Int__> N {
     pub fn overflowing_add(self, x: N) -> (N, bool) { (self.wrapping_add(x), self.checked_add(x).is_none()) }
     pub fn overflowing_sub(self, x: N) -> (N, bool) { (self.wrapping_sub(x), self.checked_sub(x).is_none()) }
     pub fn overflowing_mul(self, x: N) -> (N, bool) { (self.wrapping_mul(x), self.checked_mul(x).is_none()) }
+    pub fn overflowing_neg(self) -> (N, bool) { let zero: N = 0; zero.overflowing_sub(self) }
+    pub fn overflowing_abs(self) -> (N, bool) { if self < 0 { self.overflowing_neg() } else { (self, false) } }
+    pub fn overflowing_shl(self, n: u32) -> (N, bool) { (self.wrapping_shl(n), n >= self.bits__()) }
+    pub fn overflowing_shr(self, n: u32) -> (N, bool) { (self.wrapping_shr(n), n >= self.bits__()) }
+    pub fn overflowing_pow(self, n: u32) -> (N, bool) { (self.wrapping_pow(n), self.checked_pow(n).is_none()) }
+    pub fn wrapping_abs(self) -> N { if self < 0 { let zero: N = 0; zero.wrapping_sub(self) } else { self } }
+    pub fn wrapping_pow(self, n: u32) -> N { let mut r: N = 1; let mut by = self; let mut left = n; while left > 0 { if left % 2 == 1 { r = r.wrapping_mul(by); } by = by.wrapping_mul(by); left = left / 2; } r }
+    pub fn checked_shl(self, n: u32) -> Option<N> { if n >= self.bits__() { None } else { Some(self << n) } }
+    pub fn checked_shr(self, n: u32) -> Option<N> { if n >= self.bits__() { None } else { Some(self >> n) } }
+    pub fn checked_rem_euclid(self, x: N) -> Option<N> { match self.checked_rem(x) { Some(_) => Some(self.rem_euclid(x)), None => None } }
+    pub fn checked_div_euclid(self, x: N) -> Option<N> { match self.checked_div(x) { Some(_) => Some(self.div_euclid(x)), None => None } }
+    pub fn checked_add_signed(self, x: <N as Signed__>::Of) -> Option<N> { let by = x as N; if x < 0 { let zero: N = 0; self.checked_sub(zero.wrapping_sub(by)) } else { self.checked_add(by) } }
+    pub fn saturating_add_signed(self, x: <N as Signed__>::Of) -> N { match self.checked_add_signed(x) { Some(r) => r, None => if x < 0 { N::MIN } else { N::MAX } } }
+    pub fn wrapping_add_signed(self, x: <N as Signed__>::Of) -> N { self.wrapping_add(x as N) }
+    pub fn overflowing_add_signed(self, x: <N as Signed__>::Of) -> (N, bool) { (self.wrapping_add(x as N), self.checked_add_signed(x).is_none()) }
+    pub fn checked_add_unsigned(self, x: <N as Unsigned__>::Of) -> Option<N> { let r = self.wrapping_add(x as N); if r < self { None } else { Some(r) } }
+    pub fn checked_sub_unsigned(self, x: <N as Unsigned__>::Of) -> Option<N> { let r = self.wrapping_sub(x as N); if r > self { None } else { Some(r) } }
+    pub fn saturating_add_unsigned(self, x: <N as Unsigned__>::Of) -> N { match self.checked_add_unsigned(x) { Some(r) => r, None => N::MAX } }
+    pub fn saturating_sub_unsigned(self, x: <N as Unsigned__>::Of) -> N { match self.checked_sub_unsigned(x) { Some(r) => r, None => N::MIN } }
+    pub fn wrapping_add_unsigned(self, x: <N as Unsigned__>::Of) -> N { self.wrapping_add(x as N) }
+    pub fn wrapping_sub_unsigned(self, x: <N as Unsigned__>::Of) -> N { self.wrapping_sub(x as N) }
     pub fn abs_diff(self, x: N) -> <N as Unsigned__>::Of { if self < x { x.wrapping_sub(self) as <N as Unsigned__>::Of } else { self.wrapping_sub(x) as <N as Unsigned__>::Of } }
     pub fn unsigned_abs(self) -> <N as Unsigned__>::Of { if self < 0 { let zero: N = 0; zero.wrapping_sub(self) as <N as Unsigned__>::Of } else { self as <N as Unsigned__>::Of } }
     pub fn rem_euclid(self, x: N) -> N { let r = self % x; if r < 0 { if x < 0 { r.wrapping_sub(x) } else { r + x } } else { r } }
@@ -185,8 +213,14 @@ impl<N: Int__> N {
     pub fn count_zeros(self) -> u32 { self.bits__() - self.count_ones() }
     pub fn leading_zeros(self) -> u32 { let all = self.bits__(); let mut n = 0; while n < all && (self >> (all - 1 - n)) & 1 == 0 { n += 1; } n }
     pub fn trailing_zeros(self) -> u32 { let all = self.bits__(); let mut n = 0; while n < all && (self >> n) & 1 == 0 { n += 1; } n }
+    pub fn leading_ones(self) -> u32 { (!self).leading_zeros() }
+    pub fn trailing_ones(self) -> u32 { (!self).trailing_zeros() }
+    pub fn reverse_bits(self) -> N { let all = self.bits__(); let mut r: N = 0; let mut i = 0; while i < all { if (self >> i) & 1 == 1 { let one: N = 1; r = r | (one << (all - 1 - i)); } i += 1; } r }
     pub fn is_power_of_two(self) -> bool { self > 0 && self & (self - 1) == 0 }
     pub fn next_power_of_two(self) -> N { let mut p: N = 1; while p < self { p = p * 2; } p }
+    pub fn checked_next_power_of_two(self) -> Option<N> { let mut p: N = 1; while p < self { match p.checked_mul(2) { Some(x) => { p = x; } None => { return None; } } } Some(p) }
+    pub fn checked_next_multiple_of(self, x: N) -> Option<N> { match self.checked_rem(x) { Some(r) => if r == 0 { Some(self) } else { self.checked_add(x - r) }, None => None } }
+    pub fn is_multiple_of(self, x: N) -> bool { if x == 0 { self == 0 } else { self % x == 0 } }
     pub fn signum(self) -> N { if self > 0 { 1 } else if self == 0 { 0 } else { let zero: N = 0; zero.wrapping_sub(1) } }
     pub fn is_negative(self) -> bool { self < 0 }
     pub fn is_positive(self) -> bool { self > 0 }
@@ -204,9 +238,27 @@ impl<N: Int__> N {
     pub fn from_ne_bytes(b: Vec<u8>) -> N { N::from_le_bytes(b) }
     pub fn from_be_bytes(b: Vec<u8>) -> N { let mut r: N = 0; let mut i = 0; while i < b.len() { r = r | ((b[b.len() - 1 - i] as N) << (8 * i as u32)); i += 1; } r }
     pub fn isqrt(self) -> N { let mut x = clack_std_pure_math(self as f64, 0.0, 0) as N; while x > 0 && x > self / x { x = x - 1; } while x + 1 <= self / (x + 1) { x = x + 1; } x }
-    pub fn ilog2(self) -> u32 { self.bits__() - 1 - self.leading_zeros() }
-    pub fn ilog10(self) -> u32 { let mut n = 0; let mut x = self; while x > 9 { x = x / 10; n += 1; } n }
+    pub fn checked_isqrt(self) -> Option<N> { if self < 0 { None } else { Some(self.isqrt()) } }
+    pub fn checked_ilog2(self) -> Option<u32> { if self > 0 { Some(self.bits__() - 1 - self.leading_zeros()) } else { None } }
+    pub fn checked_ilog(self, base: N) -> Option<u32> { if self <= 0 || base < 2 { return None; } let mut n = 0; let mut x = self; while x >= base { x = x / base; n += 1; } Some(n) }
+    pub fn checked_ilog10(self) -> Option<u32> { self.checked_ilog(10) }
+    pub fn ilog2(self) -> u32 { self.checked_ilog2().expect("argument of integer logarithm must be positive") }
+    pub fn ilog10(self) -> u32 { self.checked_ilog(10).expect("argument of integer logarithm must be positive") }
+    pub fn ilog(self, base: N) -> u32 { self.checked_ilog(base).expect("argument of integer logarithm must be positive") }
 }
+trait Signed__ { type Of; }
+impl Signed__ for i8 { type Of = i8; }
+impl Signed__ for i16 { type Of = i16; }
+impl Signed__ for i32 { type Of = i32; }
+impl Signed__ for i64 { type Of = i64; }
+impl Signed__ for i128 { type Of = i128; }
+impl Signed__ for isize { type Of = isize; }
+impl Signed__ for u8 { type Of = i8; }
+impl Signed__ for u16 { type Of = i16; }
+impl Signed__ for u32 { type Of = i32; }
+impl Signed__ for u64 { type Of = i64; }
+impl Signed__ for u128 { type Of = i128; }
+impl Signed__ for usize { type Of = isize; }
 trait Unsigned__ { type Of; }
 impl Unsigned__ for i8 { type Of = u8; }
 impl Unsigned__ for i16 { type Of = u16; }

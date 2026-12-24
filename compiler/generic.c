@@ -1719,6 +1719,10 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     T *field = field_of(g, base, n), *args, *ret;
     (void)field; (void)args; (void)ret;
     if (stand_in(g, base) && eq(n, "text__") && g->fn && in_library(g, g->fn)) { site(g, e)->what = DO_NOTHING; return ref(g, named(g, "str", 0, NULL, NULL), false); }  /* only checked: what `AsRef<Path>` fits has it */
+    if (stand_in(g, base) && eq(n, "hash_of__") && g->fn && in_library(g, g->fn)) {  /* only checked: a key of a map */
+        if (implements(g, base, named(g, "Hash", 0, NULL, NULL), NULL, NULL) == NO) error(g, e->span, "CL3003", fmt(g, "`%s` does not implement `Hash`, which a key needs", shown(g, base)), NULL);
+        site(g, e)->what = DO_NOTHING; return named(g, "u64", 0, NULL, NULL);
+    }
     if (stand_in(g, base) && !eq(n, "clone")) { error(g, e->span, "CL3009", fmt(g, "`%s` has no method `%s`; is a bound missing?", shown(g, base), n), "Only what the bounds of a type parameter say is known of it."); }
     if (eq(n, "clone")) {
         if (stand_in(g, base) && implements(g, base, named(g, "Clone", 0, NULL, NULL), NULL, NULL) == NO) error(g, e->span, "CL3009", fmt(g, "`%s` has no method `clone`; is the bound `Clone` missing?", shown(g, base)), NULL);

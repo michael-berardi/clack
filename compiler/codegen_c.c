@@ -2112,7 +2112,7 @@ static Value named(CG *g,Expr *e,Text want) {
 }
 
 /* `*>+#08.2x` in `{:*>+#08.2x}` */
-typedef struct { Text fill; char how; bool plus,prefix,zeros; Text width,digits; char as; } Spec;
+typedef struct { Text fill; char how; bool plus,prefix,zeros; Text width,digits; char as; bool hex; } Spec;
 static Text spec_number(CG *g,Text *at) {
     size_t n=strspn(*at,"0123456789");
     if (!n || n>9) return NULL;
@@ -2133,16 +2133,19 @@ static bool read_spec(CG *g,Text at,Spec *s) {
     if (*at=='0' && at[1]!='$') { s->zeros=true; at++; }
     if (isdigit((unsigned char)*at) && !(s->width=spec_number(g,&at))) return false;
     if (*at=='.') { at++; if (!(s->digits=spec_number(g,&at))) return false; }
-    if (*at && strchr("xXob?",*at)) s->as=*at++;
+    if ((*at=='x' || *at=='X') && at[1]=='?') { s->as=*at; s->hex=true; at+=2; }  /* the whole numbers in there, that way */
+    if (*at && strchr("xXobeE?",*at)) s->as=*at++;
     return !*at;
 }
 static Value as_string(CG *g,Value x,Text spec);
 static Value laid_out(CG *g,Value x,Text spec) {
     Spec f; Text t=x.type;
-    if (!read_spec(g,spec,&f)) { error(g,g->shown_at,fmt(g,"the format `{:%s}` is not known; it is `{:[[fill]< ^ or >][+][#][0][width][.decimals][x X o b or ?]}`",spec)); return x; }
+    if (!read_spec(g,spec,&f)) { error(g,g->shown_at,fmt(g,"the format `{:%s}` is not known; it is `{:[[fill]< ^ or >][+][#][0][width][.decimals][x X o b e E or ?]}`",spec)); return x; }
     Text fill=quote(g,f.fill),how=f.how?fmt(g,"'%c'",f.how):"0";
-    bool debug=f.as=='?';
-    if (debug) f.as='d';
+    bool debug=f.as=='?' || f.hex;
+    if (f.as=='?' || (f.hex && (!integer(t) || eq(t,"char")))) f.as='d';
+    if ((f.as=='e' || f.as=='E') && (floating(t) || (integer(t) && !eq(t,"char"))))
+        return tmp(g,"String",fmt(g,"clack_str_exp_as((double)%s, %s, '%c', %s, %d, %d, %s, %s, %s)",x.code,eq(t,"f32")?"true":"false",f.as,f.digits,f.plus,f.zeros,fill,how,f.width));
     if (integer(t) && !eq(t,"char")) {
         Text n=local(g,t,x.code).code;
         bool sign=!uns(t) && f.as=='d';
@@ -2624,6 +2627,7 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
     if (eq(n,"slice")) {
         Text from=local(g,"usize",part_codes[0]).code,to=local(g,"usize",e->arg_count>1?part_codes[1]:fmt(g,"%s.len",s)).code;
         line(g,"clack_assert_cond(%s <= %s && %s <= %s.len, \"slice out of bounds\", %s);",from,to,to,s,loc(g,e));
+        if (e->of_range) line(g,"clack_assert_cond(clack_str_edge(%s, %s) && clack_str_edge(%s, %s), \"a text is cut in the middle of a character\", %s);",s,from,s,to,loc(g,e));
         args=fmt(g,"%s, %s, %s",s,from,to);
     }
     if (eq(n,"find") || eq(n,"rfind")) {
