@@ -1,0 +1,5 @@
+Settings { first_name: "a", known_paths: [], type: Some(WithNumber(3)) }
+{"firstName":"a","kind":{"with_number":3}}
+unknown field `neverThere`, expected one of `firstName`, `knownPaths`, `kind` at line 1 column 29
+null "plain_one"
+true

@@ -1,0 +1,47 @@
+{"paneId":"a","isActive":true,"count":0,"kind":"terminal_view","scale":1.0}
+{"paneId":"a\né","isActive":true,"count":0,"title":"t","kind":{"other":-5},"scale":2.5,"tags":["x","y"]}
+error: invalid value: integer `70000`, expected u16 at line 1 column 71
+error: missing field `kind` at line 1 column 30
+error: invalid type: integer `1`, expected a boolean at line 2 column 13
+error: unknown field `extra`, expected one of `paneId`, `isActive`, `count`, `title`, `kind`, `scale`, `tags` at line 1 column 21
+error: duplicate field `paneId` at line 1 column 22
+error: unknown variant `nothing`, expected one of `terminal_view`, `web_view`, `other`, `sized` at line 1 column 17
+error: EOF while parsing an object at line 1 column 13
+error: trailing comma at line 1 column 15
+error: invalid type: integer `1`, expected a string at line 1 column 2
+error: EOF while parsing a value at line 1 column 3
+error: EOF while parsing a value at line 1 column 0
+{"a":{"k":2,"z":1},"b":[1,-2,3.5,1e+300,"x",null,true]}
+{
+  "a": {
+    "k": 2,
+    "z": 1
+  },
+  "b": [
+    1,
+    -2,
+    3.5,
+    1e+300,
+    "x",
+    null,
+    true
+  ]
+}
+Object {"a": Object {"k": Number(2), "z": Number(1)}, "b": Array [Number(1), Number(-2), Number(3.5), Number(1e+300), String("x"), Null, Bool(true)]}
+2
+3.5
+null
+-2
+is x
+is 1
+{"list":[1,2,{"deep":null}],"name":"n","none":null,"on":true,"pane":{"x":1.5}} n
+same
+{"count":7,"isActive":false,"kind":"web_view","paneId":"q","scale":1e+17}
+true
+{
+  "paneId": "q",
+  "isActive": false,
+  "count": 7,
+  "kind": "web_view",
+  "scale": 1e+17
+}

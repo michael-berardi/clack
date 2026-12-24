@@ -8,6 +8,7 @@ $Srcs = @(
   "$Root\compiler\lexer.c",
   "$Root\compiler\macro.c",
   "$Root\compiler\parser.c",
+  "$Root\compiler\closures.c",
   "$Root\compiler\sema.c",
   "$Root\compiler\generic.c",
   "$Root\compiler\mir.c",

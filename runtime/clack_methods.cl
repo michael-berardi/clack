@@ -106,15 +106,6 @@ impl String {
     pub fn as_deref(&self) -> &str { self }
 }
 
-#[derive(Clone, PartialEq, Eq)] pub struct TryFromIntError { kind: IntErrorKind }
-impl Display for TryFromIntError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("out of range integral type conversion attempted") } }
-impl Debug for TryFromIntError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("TryFromIntError({:?})", self.kind)) } }
-impl Error for TryFromIntError {}
-pub trait TryFrom<T> { type Error; fn try_from(value: T) -> Result<Self, Self::Error>; }
-pub trait TryInto<T> { type Error; fn try_into(self) -> Result<T, Self::Error>; }
-impl<T, U: TryFrom<T>> TryInto<U> for T { type Error = <U as TryFrom<T>>::Error; fn try_into(self) -> Result<U, Self::Error> { TryFrom::try_from(self) } }
-impl<N: Int__, M: Int__> TryFrom<M> for N { type Error = TryFromIntError; fn try_from(x: M) -> Result<N, TryFromIntError> { let r = x as N; if r as M == x && (r < 0) == (x < 0) { Ok(r) } else { Err(TryFromIntError { kind: if x < 0 { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow } }) } } }
-
 impl char {
     pub fn is_ascii(&self) -> bool { (*self as u32) < 128 }
     pub fn is_ascii_digit(&self) -> bool { *self >= '0' && *self <= '9' }
@@ -354,32 +345,17 @@ impl Join__ for &String { type Out = String; fn all__(v: &Vec<&String>) -> Strin
 impl<T: Clone> Join__ for Vec<T> { type Out = Vec<T>; fn all__(v: &Vec<Vec<T>>) -> Vec<T> { let mut s: Vec<T> = Vec::new(); for x in v { s.extend_from_slice(x); } s } }
 
 impl<T> Option<T> {
-    pub fn ok_or<E>(self, e: E) -> Result<T, E> { match self { Some(x) => Ok(x), None => Err(e) } }
     pub fn or(self, x: Option<T>) -> Option<T> { match self { Some(y) => Some(y), None => x } }
     pub fn and<U>(self, x: Option<U>) -> Option<U> { match self { Some(_) => x, None => None } }
     pub fn xor(self, x: Option<T>) -> Option<T> { match self { Some(a) => match x { Some(_) => None, None => Some(a) }, None => x } }
     pub fn zip<U>(self, x: Option<U>) -> Option<(T, U)> { match self { Some(a) => match x { Some(b) => Some((a, b)), None => None }, None => None } }
-    pub fn as_deref(&self) -> Option<&T> { match self { Some(x) => Some(x), None => None } }
-    pub fn as_deref_mut(&mut self) -> Option<&mut T> { match self { Some(x) => Some(x), None => None } }
     pub fn as_slice(&self) -> Vec<&T> { let mut v = Vec::new(); match self { Some(x) => { v.push(x); } None => {} } v }
 }
-impl<T: Default> Option<T> { pub fn unwrap_or_default(self) -> T { match self { Some(x) => x, None => Default::default() } } }
-impl<T: Clone> Option<&T> {
-    pub fn cloned(self) -> Option<T> { match self { Some(x) => Some(x.clone()), None => None } }
-    pub fn copied(self) -> Option<T> { match self { Some(x) => Some(x.clone()), None => None } }
-}
-impl<T> Option<Option<T>> { pub fn flatten(self) -> Option<T> { match self { Some(x) => x, None => None } } }
 impl<T, E> Option<Result<T, E>> { pub fn transpose(self) -> Result<Option<T>, E> { match self { Some(Ok(x)) => Ok(Some(x)), Some(Err(e)) => Err(e), None => Ok(None) } } }
 
 impl<T, E> Result<T, E> {
-    pub fn ok(self) -> Option<T> { match self { Ok(x) => Some(x), Err(_) => None } }
-    pub fn err(self) -> Option<E> { match self { Ok(_) => None, Err(e) => Some(e) } }
     pub fn or<F>(self, x: Result<T, F>) -> Result<T, F> { match self { Ok(y) => Ok(y), Err(_) => x } }
     pub fn and<U>(self, x: Result<U, E>) -> Result<U, E> { match self { Ok(_) => x, Err(e) => Err(e) } }
-    pub fn as_ref(&self) -> Result<&T, &E> { match self { Ok(x) => Ok(x), Err(e) => Err(e) } }
-    pub fn as_mut(&mut self) -> Result<&mut T, &mut E> { match self { Ok(x) => Ok(x), Err(e) => Err(e) } }
-    pub fn as_deref(&self) -> Result<&T, &E> { match self { Ok(x) => Ok(x), Err(e) => Err(e) } }
 }
 impl<T: Debug, E> Result<T, E> { pub fn expect_err(self, s: &str) -> E { match self { Ok(x) => { panic!("{}: {:?}", s, x); } Err(e) => e } } }
-impl<T: Default, E> Result<T, E> { pub fn unwrap_or_default(self) -> T { match self { Ok(x) => x, Err(_) => Default::default() } } }
 impl<T, E> Result<Option<T>, E> { pub fn transpose(self) -> Option<Result<T, E>> { match self { Ok(Some(x)) => Some(Ok(x)), Ok(None) => None, Err(e) => Some(Err(e)) } } }

@@ -178,7 +178,7 @@ typedef enum TokenKind {
     TOK_EQ, TOK_EQEQ, TOK_NEQ, TOK_LT, TOK_LE, TOK_GT, TOK_GE,
     TOK_SHL, TOK_SHR,
     TOK_PLUSEQ, TOK_MINUSEQ, TOK_STAREQ, TOK_SLASHEQ, TOK_PERCENTEQ,
-    TOK_AMPEQ, TOK_PIPEEQ, TOK_CARETEQ
+    TOK_AMPEQ, TOK_PIPEEQ, TOK_CARETEQ, TOK_SHLEQ, TOK_SHREQ
 } TokenKind;
 
 typedef struct Token {
@@ -277,6 +277,8 @@ struct TypeExpr {
     int64_t array_len;
     TypeExpr *of_trait;
     struct Item *item;
+    bool lasts;             /* `&'static T` */
+    bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
 };
 
 typedef enum PatKind {
@@ -347,7 +349,8 @@ typedef enum ExprKind {
     EXPR_TRY,         /* expr? */
     EXPR_CLOSURE,     /* |a, b| expr */
     EXPR_RANGE,       /* a..b or a..=b */
-    EXPR_UNSAFE       /* unsafe { ... } */
+    EXPR_UNSAFE,      /* unsafe { ... } */
+    EXPR_SORT         /* `lhs`, a `&mut` to a list, is put in order; `rhs` says whether the element arms[0] names goes behind the one arms[1] names */
 } ExprKind;
 
 typedef struct FieldInit {
@@ -361,6 +364,7 @@ typedef struct MatchArm {
     Expr *guard;
     Expr *body;
     Span span;
+    bool check_only;        /* of a variant that is */
 } MatchArm;
 
 typedef struct Param {
@@ -370,6 +374,7 @@ typedef struct Param {
     bool is_self;
     bool self_ref;
     bool self_mut;
+    Pattern *pat;         /* closures: what it is */
     Span span;
 } Param;
 
@@ -436,8 +441,25 @@ struct Expr {
     Param *closure_params;
     int closure_param_count;
     TypeExpr *closure_ret;
+    bool moves;            /* `move |..|` */
+    Expr *origin;          /* a closure: what it is a copy of */
+    /* Written out by closures.c */
+    bool here;             /* a block that was the body of a closure: `return` and `?` in it leave only this, with its value */
+    Item *home;            /* a closure, or a body that is written out in another function: the function whose names it uses */
+    bool loose;            /* a block whose variables last as long as what is around it: no name in it can stand for another */
+    bool by_ref;           /* a loop that gives a `&` to each element of what is lent, not a copy */
+    bool open;             /* a number whose type nothing says yet, not even that it is whole */
+    bool each;             /* a method of the library that gives an iterator in Rust: its list can go on as a chain */
+    bool of_type;          /* a method that the type itself has, as generic.c found out: `iter()` of it is no list */
+    bool any_order;        /* a comparison of things of any type that has an order */
+    bool checked;          /* the type checker has just been here: the next look takes what it found */
+    MatchArm *as_result;   /* a match on an Option: its two arms if it turns out to be a Result */
+    TypeExpr *want;        /* the type that is written where this goes, for `collect` and the like */
     /* Resolved type name filled by Sema */
     char *resolved_type;
+    bool makes;            /* a place that is written to: `value["key"]` puts the key there */
+    TypeExpr *made;        /* what `serde_json::from_str(..)` and the like have to make, where the program says it */
+    TypeExpr *made_type;   /* the same as it stands there: `from_str::<T>(..)` */
     /* Generics (generic.c) */
     TypeExpr *on_type;     /* the type before the last `::`, where it is more than a name: `T::f`, `Stack::<i64>::new`, `<T as Trait>::f` */
     TypeExpr **targs;      /* `f::<A, B>` */
@@ -492,6 +514,9 @@ typedef struct StructField {
     bool is_ghost;
     Expr *ghost_inv;
     Span span;
+    Attr *attrs;
+    int attr_count;
+    struct Item *skip_if, *default_fn, *write_fn, *read_fn;  /* what `#[serde(skip_serializing_if = "f", default = "f", serialize_with = "f", deserialize_with = "f")]` names, where that is of this program */
 } StructField;
 
 typedef struct EnumVariant {
@@ -501,7 +526,10 @@ typedef struct EnumVariant {
     StructField *struct_fields;
     int struct_field_count;
     Span span;
+    Attr *attrs;
+    int attr_count;
     bool is_default;        /* #[default] */
+    bool check_only;        /* of a type that generic items are only checked with */
 } EnumVariant;
 
 struct Item {
@@ -536,7 +564,10 @@ struct Item {
     bool is_bench;
     bool is_no_mangle;
     bool is_axiom;
+    bool takes_closure;     /* written out where it is called, with the closure in place; gone after the type checker */
     /* Struct */
+    bool is_unit;           /* `struct S;` */
+    struct Item *default_fn;
     StructField *fields;
     int field_count;
     bool is_linear;
@@ -579,7 +610,7 @@ struct Item {
     bool check_only;        /* a generic function with stand-ins for its parameters: it is checked, and not compiled */
     bool self_in_box;       /* a method with `self: Box<Self>` */
     struct Item *of_impl;   /* of a method: where it is written */
-    struct Item *on_drop, *on_debug, *on_eq, *on_clone;  /* struct or enum: what it has of its own for these, where nobody wrote the call */
+    struct Item *on_drop, *on_debug, *on_eq, *on_order, *on_clone, *on_write, *on_read;  /* struct or enum: what it has of its own for these, where nobody wrote the call */
 };
 
 typedef struct ModuleAst {
@@ -606,7 +637,9 @@ typedef struct ModuleAst {
     bool default_total;
     bool default_never_panics;
     bool forbid_unsafe;
+    bool serde;             /* it names serde_json */
     bool abstract;     /* it has type parameters, traits or the like: generic.c has work to do */
+    int callables;     /* how many `Fn(..)` are in it that are not written out */
 } ModuleAst;
 
 ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
@@ -658,6 +691,37 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
 void clack_generics_checked(Arena *arena, SemaProgram *p, MirProgram *mir);
 /* Writes the names of concrete types in messages as a reader knows them: `Stack<i64>`. */
 void clack_generic_names(Arena *arena, DiagList *diags);
+/* ---- Closures and iterator chains (closures.c) ---- */
+typedef struct ClosureEnv {
+    Arena *a; DiagList *d; void *sema; int *serial;
+    char *(*type_of)(void *,Expr *);                 /* checks an expression ahead of time */
+    Expr *(*held)(void *,const char *);              /* the closure in the variable of this name, or NULL */
+    char *(*local)(void *,const char *,bool *mut);   /* the type of the variable of this name, or NULL */
+    int (*copied)(void *,const char *type);          /* 1 yes, 0 no, -1 not known */
+    bool (*any_own)(void *,const char *method);      /* whether a type of the program has such a method */
+    bool (*own)(void *,const char *method,Expr *on); /* whether this value may have it */
+    int (*takes)(void *,const char *method,const char *type);  /* that method takes its receiver 1: by value, 2: by `&mut`, 3: by `&`; 0: there is none */
+    Item *(*taker)(void *,Expr *call,char **type,bool *refers);  /* the function a call means, if it takes a closure; the type it is a method of */
+    void (*named)(void *,Expr *);                    /* makes the name of a function mean that wherever it is written */
+    Item *(*here)(void *);                           /* the function whose names are used here */
+    int (*is_chain)(void *,const char *);            /* the variable holds what a chain gave: 1 in its order, 2 what is still to come, the next one last */
+    bool (*is_fn)(void *,Expr *);                    /* this name is one of a function of the program */
+    bool (*own_type)(void *,const char *);           /* this is a type of the program */
+    ModuleAst **ready;                               /* what closures.c has in Clack, once it is read */
+} ClosureEnv;
+bool clack_callable(const TypeExpr *t);   /* a trait that says what can be called: `Fn(A) -> B` */
+bool clack_to_call(const TypeExpr *t);    /* `dyn Fn(A) -> B`, `impl Fn(A) -> B` */
+bool clack_keeps(const char *method);     /* a method of the library that puts what it is given somewhere */
+bool clack_consumes(const char *method);  /* one that takes its receiver */
+/* Which parameters are closures that are written out where the function is called, for the functions of these modules. */
+void clack_closure_params(Arena *a, ModuleAst **m, int count);
+/* Writes e out as plain code if it is a chain or gives a closure to the library or calls one. False when it is something else. */
+bool clack_expand(const ClosureEnv *env,Expr *e);
+Expr *clack_hold(const ClosureEnv *env,Expr *closure,bool mut,Stmt ***lets,int *count);
+/* `let mut name = e;` in the block `in`, before its statement `from`: true if e is an iterator that is gone through step by step. */
+bool clack_hold_chain(const ClosureEnv *env,Expr *e,const char *name,Expr *in,int from);
+void clack_over_option(Arena *,Expr *e,Expr *on,bool result,bool lend,bool mut,int serial);
+size_t clack_plain_name(const char *name);  /* how much of a name stands in the program */
 
 struct PackageSet;      /* package.h */
 void clack_index_names(Arena *arena, SemaProgram *p);
@@ -698,6 +762,7 @@ typedef struct MirLocal {
     bool is_param;
     bool view;              /* a copy of a part of what a shared reference refers to: every use of it makes another */
     signed char refs;       /* its value, or what it refers to, can hold references: 1 yes, -1 no, 0 not known */
+    bool seen;              /* the name a pattern gives to what it found behind a `&`, or the part it was bound from */
     bool frozen;            /* a copy bound through a `&mut` to a shared reference: it cannot be changed */
     bool window;            /* a name a pattern or a loop gives for a place behind a `&`: a borrow of it is one of that place */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */

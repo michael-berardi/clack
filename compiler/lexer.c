@@ -14,12 +14,12 @@ static const char *const names[] = {
     "(", ")", "{", "}", "[", "]", ",", ";", ":", "::", ".", "..", "..=",
     "->", "=>", "#", "?", "@", "$", "!", "+", "-", "*", "/", "%",
     "&", "|", "^", "~", "&&", "||", "=", "==", "!=", "<", "<=", ">", ">=",
-    "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="
+    "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="
 };
-_Static_assert(sizeof(names)/sizeof(*names) == TOK_CARETEQ + 1, "incomplete token table");
+_Static_assert(sizeof(names)/sizeof(*names) == TOK_SHREQ + 1, "incomplete token table");
 
 const char *token_kind_name(TokenKind k) {
-    return (unsigned)k <= TOK_CARETEQ ? names[k] : "unknown token";
+    return (unsigned)k <= TOK_SHREQ ? names[k] : "unknown token";
 }
 
 void clack_token_list_free(TokenList *tl) {
@@ -388,7 +388,7 @@ static void block_comment(Lexer *l) {
 static void punctuation(Lexer *l) {
     size_t best = 0;
     TokenKind kind = TOK_EOF;
-    for (int k = TOK_LPAREN; k <= TOK_CARETEQ; ++k) {
+    for (int k = TOK_LPAREN; k <= TOK_SHREQ; ++k) {
         if (*names[k] != peek(l, 0)) continue;
         size_t len = strlen(names[k]);
         if (len > best && len <= l->sf->len - l->pos && !memcmp(names[k], l->sf->data + l->pos, len)) {
@@ -433,6 +433,7 @@ bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect, TokenList 
         if (c == '/' && peek(l, 1) == '/') {
             while (l->pos < sf->len && peek(l, 0) != '\n') next(l);
         } else if (c == '/' && peek(l, 1) == '*') block_comment(l);
+        else if (c == '\'' && label(l)) continue;
         else if (c == 'r' && raw_string(l, 0)) continue;
         else if (c == 'b' && peek(l, 1) == 'r' && raw_string(l, 1)) continue;
         else if (c == 'r' && peek(l, 1) == '#' && ident_start(peek(l, 2))) {  /* `r#type` is the name `type` */
@@ -443,7 +444,6 @@ bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect, TokenList 
             emit(l, TOK_IDENT);
         }
         else if ((c == 'b' && (peek(l, 1) == '\'' || peek(l, 1) == '"')) || (c == 'c' && peek(l, 1) == '"')) { next(l); quoted(l); }  /* b'a' is the number of that letter */
-        else if (c == '\'' && label(l)) continue;
         else if (c == '"' || c == '\'') quoted(l);
         else if (digit(c)) number(l);
         else if (ident_start(c)) identifier(l);

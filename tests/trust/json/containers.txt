@@ -1,0 +1,3 @@
+{"a":{"x":1,"y":2},"b":{"q":["w"]}} Doc { a: Pairs { all: [("x", 1), ("y", 2)] }, b: Some(Pairs { all: [("q", ["w"])] }) }
+{"d":{"a":{"x":1,"y":2},"b":{"q":["w"]}},"p":{"k":null}}
+invalid type: boolean `true`, expected i32 at line 1 column 15

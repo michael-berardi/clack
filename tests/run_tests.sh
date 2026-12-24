@@ -90,7 +90,7 @@ expect_diag "trust/unknown-never-proved (CL5010)" CL5010 "$CLACK" verify --stric
 
 # 4. Rattle-hole trust regressions
 cat << 'CL' > "$TMP/shadow.cl"
-const LIMIT: i64 = 100;
+const LIMIT: i64 = 99 + 1;
 fn f(x: i64) -> bool { match x { LIMIT => true, _ => false } }
 fn main() { let _ = f(1); }
 CL

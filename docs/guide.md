@@ -187,6 +187,65 @@ The same on Linux, in Debian 13 on that Mac:
 
 [Raw results](../bench/results/programs-apple-silicon-arm64.json) · [Programs](../bench/suite) · `python3 bench/suite/run_suite.py`
 
+## Closures
+
+Closures and iterator chains are written as in Rust and mean the same:
+
+```rust
+fn retry(times: i64, mut f: impl FnMut(i64) -> Option<i64>) -> Option<i64> {
+    for i in 0..times { if let Some(x) = f(i) { return Some(x); } }
+    None
+}
+fn main() {
+    let names = vec!["ada".to_string(), "bob".to_string()];
+    let long: Vec<String> = names.iter().filter(|n| n.len() > 2).map(|n| n.to_uppercase()).collect();
+    let mut tries = 0;
+    let got = retry(5, |i| { tries += 1; if i == 2 { Some(i * 10) } else { None } });
+    println!("{:?} {:?} {}", long, got, tries);
+}
+```
+
+A closure that is only called is written out as a plain loop or `match` where it is used. It is never called through a pointer or allocated, and the borrow checker sees that code and applies its rules to it. One that is [kept](#closures-that-are-kept) is a value.
+
+- **Closures:** `|x| ..`, `|a, b| { .. }`, `|&x|`, `|(a, b)|`, `|_|`, types for parameters and result, `move`, `return` and `?` inside, and a name for one (`let f = |x| x + 1;`). The name of a function or method works too: `.map(double)`, `.map(str::trim)`.
+- **Your own functions** take one as `impl Fn(i64) -> i64`, `&dyn Fn(..)` or `F: FnOnce(..)`.
+- **Option and Result:** `map`, `and_then`, `map_err`, `unwrap_or_else`, `ok_or_else`, `or_else`, `filter`, `is_some_and`, `is_none_or`, `is_ok_and`, `is_err_and`, `map_or`, `map_or_else`, `inspect`, `get_or_insert_with`; `then` of a `bool`.
+- **Iterators:** `map`, `filter`, `filter_map`, `flat_map`, `flatten`, `enumerate`, `rev`, `take`, `skip`, `take_while`, `skip_while`, `map_while`, `step_by`, `zip`, `chain`, `scan`, `inspect`, `cloned`, `copied`; ended by `collect`, `sum`, `product`, `count`, `fold`, `reduce`, `try_fold`, `for_each`, `try_for_each`, `any`, `all`, `find`, `find_map`, `position`, `rposition`, `min`, `max` (also `_by` and `_by_key`), `last`, `nth`, `partition`, `unzip` or a `for` loop. `std::iter` has `once`, `empty`, `repeat`, `repeat_n`, `repeat_with` and `from_fn`.
+- **Step by step:** `let mut it = v.iter();` with `next`, `peek`, `next_if`, `next_back` and `by_ref`.
+- **`collect`** makes a `Vec`, a `String`, a `Map`, or a `Result` or `Option` of one.
+- **Lists, maps and text:** `sort_by`, `sort_by_key`, `retain`, `dedup_by_key`, `binary_search_by`, `partition_point`; `entry(..).or_insert_with(..)` and `and_modify`; `split`, `find`, `trim_matches`, `starts_with` and the like with a closure or `[',', ';']`.
+
+### Closures that are kept
+
+A closure can be stored, returned, given to a thread, or given to a function that calls itself:
+
+```clack
+struct Button { label: String, click: Box<dyn Fn(&str) -> usize> }
+
+fn adder(n: i64) -> impl Fn(i64) -> i64 { move |x| x + n }
+
+fn walk(n: i64, each: &dyn Fn(i64)) { if n > 0 { each(n); walk(n - 1, each); } }
+
+fn main() {
+    let extra = 10;
+    let b = Button { label: "ok".to_string(), click: Box::new(move |s| s.len() + extra) };
+    println!("{} {}", b.label, (b.click)("abc"));
+    walk(3, &|n| println!("{}", adder(1)(n)));
+    let words = vec!["a".to_string(), "b".to_string()];
+    let all = std::thread::spawn(move || words.join(",")).join().unwrap();
+    println!("{}", all);
+}
+```
+
+There is one rule: **a closure that is only called is written out, and one that is kept is a value.** The compiler decides it for each parameter by what the function does with it, so there is nothing to write.
+
+- **A value** is a struct with what the closure uses from around it. It is released once, and what it borrows is checked as in any struct. `move` makes that its own.
+- **`Box<dyn Fn(..)>`, `&dyn Fn(..)` and `fn(..) -> ..`** are one of the closures and functions that the program gives as one. A call picks the right one with a `match`, not through a pointer.
+- **`Fn`, `FnMut`, `FnOnce`** mean what they mean in Rust. A closure that changes what it holds is refused where an `Fn` is asked for, and one that gives it away can be called once.
+- **`std::thread::spawn(move || ..)`** gives a `JoinHandle<T>` with `join` and `is_finished`. What the closure holds must be its own: anything borrowed is refused, except text that is written in the program. A panic in a thread ends the program, so `join` never gives an `Err`.
+
+An iterator of your own (`impl Iterator for T`) has `map`, `filter`, `filter_map`, `flat_map`, `take_while`, `skip_while`, `map_while`, `step_by`, `inspect`, `enumerate`, `zip`, `chain`, `take`, `skip`, `peekable` and `by_ref`, and ends in `collect`, `sum`, `fold`, `reduce`, `find`, `find_map`, `position`, `any`, `all`, `count`, `last`, `nth`, `min`, `max` (also `_by` and `_by_key`), `partition` or a `for` loop. These run step by step.
+
 ## Patterns and loops
 
 As in Rust:
@@ -207,6 +266,40 @@ let line = loop { if let Some(l) = next() { break l; } };
 ```
 
 A `match` must cover every value, and a `let`, parameter or `for` pattern must always fit, or the program is refused. `&mut p.a.x` and `&mut p.a.y` can be held at the same time.
+
+## JSON with types
+
+`serde` and `serde_json` are spelled as in Rust and are part of Clack. There is nothing to add to a project.
+
+```clack
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Account {
+    user_id: u32,
+    #[serde(default)] tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")] plan: Option<Plan>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Plan { Free, Paid { until: String } }
+
+fn load(text: &str) -> Result<Account, serde_json::Error> { serde_json::from_str(text) }
+
+let v = json!({ "userId": 7, "plan": { "kind": "free" } });
+v["plan"]["kind"].as_str();                  // Some("free"); `v["no"]["such"]` is null
+let account: Account = serde_json::from_value(v)?;
+serde_json::to_string_pretty(&account)?;
+```
+
+- **Attributes:** `rename`, `rename_all`, `rename_all_fields`, `alias`, `default`, `skip`, `skip_serializing`, `skip_deserializing`, `skip_serializing_if`, `flatten`, `tag`, `content`, `untagged`, `other`, `transparent`, `deny_unknown_fields`, `with`, `serialize_with`, `deserialize_with`. Any other is refused.
+- **Functions:** `from_str`, `from_slice`, `from_value`, `to_string`, `to_vec`, both also with `_pretty`, and `to_value`. `T: Serialize`, `T: DeserializeOwned` and an `impl Serialize` or `impl Deserialize` of your own work too.
+- **The same text, the same errors.** The tests compare with what cargo prints for the same file, including the line and column of an error.
+- **A type without the derive is refused** when the program is built, as is an attribute that names a function you do not have.
+- A `&str` in a struct can be written but not read: use `String`. `to_writer`, `from_reader` and `Error::custom` are not there yet, and an enum with a `tag` is not read from a list.
+- Decimal numbers are read exactly, as serde_json does with its `float_roundtrip` feature. Without that feature, serde_json can be off in the last digit.
 
 ## Rust syntax
 
@@ -246,8 +339,9 @@ A program that uses none of it is no larger and builds as fast. What differs fro
 
 **Not there yet:**
 
-- Your own functions and types cannot have type parameters. `Vec`, `Map`, `Option` and `Result` do.
-- There are no closures and no trait objects (`dyn`).
+- `impl Trait` in a result stands for the whole result, not for a part of one: `(i64, impl Fn())` is refused. Scoped threads (`thread::scope`) are missing.
+- An iterator chain that you give a name (`let it = v.iter().map(..);`) is worked out at that point, not when it is used. So it must have an end, and what its closures print or change happens there.
+- A part of a text (`&s[1..]`) is a new text. A function cannot return a `&str` to a part it cut out itself; return a `String`.
 - A match on whole numbers or characters needs `_`, also when its ranges cover every value.
 - `x[a..b]` is a new value, so `match &mut v[..]` is refused. Write `match v.as_mut_slice()`. The `rest` of `[first, rest @ ..]` is a copy, and cannot be named through a `&mut`.
 - In `v[i] = x`, Clack works out `i` before `x`. Rust does it the other way round, which matters if `x` changes `i`.

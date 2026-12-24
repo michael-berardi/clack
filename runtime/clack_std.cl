@@ -137,6 +137,7 @@ fn std__os(s: String) -> OsStr { s }
 pub struct Path {}
 //@name std::path::PathBuf Path
 
+impl<P: AsRef<Path>> FromIterator<P> for Path { fn from_iter<I: Iterator<Item = P>>(it: I) -> Path { let mut all = Path::new("").to_path_buf(); let mut it = it; while let Some(p) = it.next() { all.push(p); } all } }
 impl Path {
     fn text__(&self) -> &str { self }
     pub fn new<P: AsRef<OsStr>>(s: P) -> &Path { std__path(s.text__().to_string()) }
@@ -1147,6 +1148,8 @@ impl Duration {
 }
 impl AddAssign<Duration> for Duration { fn add_assign(&mut self, o: Duration) { *self = *self + o; } }
 impl SubAssign<Duration> for Duration { fn sub_assign(&mut self, o: Duration) { *self = *self - o; } }
+impl Sum<Duration> for Duration { fn add_up__<I: Iterator<Item = Duration>>(it: I) -> Duration { let mut all = Duration::from_secs(0); let mut it = it; while let Some(d) = it.next() { all = all + d; } all } }
+impl Sum<&Duration> for Duration { fn add_up__<I: Iterator<Item = &Duration>>(it: I) -> Duration { let mut all = Duration::from_secs(0); let mut it = it; while let Some(d) = it.next() { all = all + *d; } all } }
 impl Mul<Duration> for u32 { type Output = Duration; fn mul(self, o: Duration) -> Duration { o * self } }
 impl Add<Duration> for Duration { type Output = Duration; fn add(self, o: Duration) -> Duration { self.checked_add(o).expect("overflow when adding durations") } }
 impl Sub<Duration> for Duration { type Output = Duration; fn sub(self, o: Duration) -> Duration { self.checked_sub(o).expect("overflow when subtracting durations") } }
@@ -2264,10 +2267,10 @@ impl<K, V> HashMap<K, V> {
     pub fn remove<Q: Keyed__<K>>(&mut self, k: &Q) -> Option<V> { let i = self.place__(k); if i > 0 { let (_, v) = self.cut__(i - 1); Some(v) } else { None } }
     pub fn remove_entry<Q: Keyed__<K>>(&mut self, k: &Q) -> Option<(K, V)> { let i = self.place__(k); if i > 0 { Some(self.cut__(i - 1)) } else { None } }
     pub fn entry(&mut self, k: K) -> Entry<K, V> { let i = self.place__(&k); Entry { m: self, k: k, i: i } }
-    pub fn iter(&self) -> Pairs<K, V> { Pairs { keys: &self.keys, vals: &self.vals, i: 0 } }
-    pub fn iter_mut(&mut self) -> PairsMut<K, V> { PairsMut { keys: &self.keys, vals: &mut self.vals, i: 0 } }
-    pub fn keys(&self) -> Each<K> { Each { v: &self.keys, i: 0 } }
-    pub fn values(&self) -> Each<V> { Each { v: &self.vals, i: 0 } }
+    pub fn iter(&self) -> Pairs<K, V> { Pairs { keys: &self.keys, vals: &self.vals, i: 0, end: self.keys.len() } }
+    pub fn iter_mut(&mut self) -> PairsMut<K, V> { PairsMut { keys: &self.keys, vals: &mut self.vals, i: 0, end: self.keys.len() } }
+    pub fn keys(&self) -> Each<K> { Each { v: &self.keys, i: 0, end: self.keys.len() } }
+    pub fn values(&self) -> Each<V> { Each { v: &self.vals, i: 0, end: self.vals.len() } }
     pub fn values_mut(&mut self) -> &mut Vec<V> { &mut self.vals }
     pub fn into_iter(self) -> Owned<K, V> { let HashMap { keys, vals, sums, index } = self; let mut k = keys; let mut v = vals; k.reverse(); v.reverse(); Owned { keys: k, vals: v } }
     pub fn into_keys(self) -> Vec<K> { let HashMap { keys, .. } = self; keys }
@@ -2282,7 +2285,7 @@ impl<K, V> HashMap<K, V> {
         let mut i = 0;
         while i < self.keys.len() { if f(&self.keys[i], &mut self.vals[i]) { i += 1; } else { self.cut__(i); } }
     }
-    pub fn extend<I>(&mut self, it: I) { for (k, v) in it { self.insert(k, v); } }
+    pub fn extend<I: Iterator<Item = (K, V)>>(&mut self, it: I) { let mut it = it; while let Some((k, v)) = it.next() { self.insert(k, v); } }
 }
 impl<K, V> Default for HashMap<K, V> { fn default() -> HashMap<K, V> { HashMap::new() } }
 impl<K: Clone, V: Clone> Clone for HashMap<K, V> { fn clone(&self) -> HashMap<K, V> { HashMap { keys: self.keys.clone(), vals: self.vals.clone(), sums: self.sums.clone(), index: self.index.clone() } } }
@@ -2310,14 +2313,19 @@ impl<K, V> Entry<K, V> {
     pub fn and_modify<F: Fn(&mut V)>(self, f: F) -> Entry<K, V> { if self.i > 0 { f(&mut self.m.vals[self.i - 1]); } self }
 }
 
-pub struct Pairs<K, V> { keys: &Vec<K>, vals: &Vec<V>, i: usize }
-impl<K, V> Iterator for Pairs<K, V> { type Item = (&K, &V); fn next(&mut self) -> Option<(&K, &V)> { if self.i >= self.keys.len() { return None; } self.i += 1; Some((&self.keys[self.i - 1], &self.vals[self.i - 1])) } }
-pub struct PairsMut<K, V> { keys: &Vec<K>, vals: &mut Vec<V>, i: usize }
-impl<K, V> Iterator for PairsMut<K, V> { type Item = (&K, &mut V); fn next(&mut self) -> Option<(&K, &mut V)> { if self.i >= self.keys.len() { return None; } self.i += 1; Some((&self.keys[self.i - 1], &mut self.vals[self.i - 1])) } }
-pub struct Each<T> { v: &Vec<T>, i: usize }
-impl<T> Iterator for Each<T> { type Item = &T; fn next(&mut self) -> Option<&T> { if self.i >= self.v.len() { return None; } self.i += 1; Some(&self.v[self.i - 1]) } }
+pub struct Pairs<K, V> { keys: &Vec<K>, vals: &Vec<V>, i: usize, end: usize }
+impl<K, V> Iterator for Pairs<K, V> { type Item = (&K, &V); fn next(&mut self) -> Option<(&K, &V)> { if self.i >= self.end { return None; } self.i += 1; Some((&self.keys[self.i - 1], &self.vals[self.i - 1])) } }
+impl<K, V> DoubleEndedIterator for Pairs<K, V> { fn next_back(&mut self) -> Option<(&K, &V)> { if self.i >= self.end { return None; } self.end -= 1; Some((&self.keys[self.end], &self.vals[self.end])) } }
+impl<K, V> Pairs<K, V> { pub fn len(&self) -> usize { self.end - self.i } }
+pub struct PairsMut<K, V> { keys: &Vec<K>, vals: &mut Vec<V>, i: usize, end: usize }
+impl<K, V> Iterator for PairsMut<K, V> { type Item = (&K, &mut V); fn next(&mut self) -> Option<(&K, &mut V)> { if self.i >= self.end { return None; } self.i += 1; Some((&self.keys[self.i - 1], &mut self.vals[self.i - 1])) } }
+pub struct Each<T> { v: &Vec<T>, i: usize, end: usize }
+impl<T> Iterator for Each<T> { type Item = &T; fn next(&mut self) -> Option<&T> { if self.i >= self.end { return None; } self.i += 1; Some(&self.v[self.i - 1]) } }
+impl<T> DoubleEndedIterator for Each<T> { fn next_back(&mut self) -> Option<&T> { if self.i >= self.end { return None; } self.end -= 1; Some(&self.v[self.end]) } }
+impl<T> Each<T> { pub fn len(&self) -> usize { self.end - self.i } }
 pub struct Owned<K, V> { keys: Vec<K>, vals: Vec<V> }
 impl<K, V> Iterator for Owned<K, V> { type Item = (K, V); fn next(&mut self) -> Option<(K, V)> { match self.keys.pop() { Some(k) => match self.vals.pop() { Some(v) => Some((k, v)), None => None }, None => None } } }
+impl<K, V> DoubleEndedIterator for Owned<K, V> { fn next_back(&mut self) -> Option<(K, V)> { if self.keys.len() == 0 { return None; } Some((self.keys.remove(0), self.vals.remove(0))) } }
 impl<K, V> FromIterator<(K, V)> for HashMap<K, V> { fn from_iter<I: Iterator<Item = (K, V)>>(it: I) -> HashMap<K, V> { let mut m: HashMap<K, V> = HashMap::new(); let mut it = it; while let Some((k, v)) = it.next() { m.insert(k, v); } m } }
 
 pub struct HashSet<T> { m: HashMap<T, bool> }
@@ -2336,7 +2344,7 @@ impl<T> HashSet<T> {
     pub fn iter(&self) -> Each<T> { self.m.keys() }
     pub fn into_iter(self) -> Vec<T> { let HashSet { m } = self; m.into_keys() }
     pub fn drain(&mut self) -> Vec<T> { let mut all = Vec::new(); for (k, _) in self.m.drain() { all.push(k); } all }
-    pub fn extend<I>(&mut self, it: I) { for x in it { self.insert(x); } }
+    pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) { let mut it = it; while let Some(x) = it.next() { self.insert(x); } }
     pub fn retain<F: Fn(&T) -> bool>(&mut self, f: F) { let mut i = 0; while i < self.m.keys.len() { if f(&self.m.keys[i]) { i += 1; } else { self.m.cut__(i); } } }
     pub fn difference(&self, other: &HashSet<T>) -> Vec<&T> { let mut all = Vec::new(); for x in self.iter() { if !other.contains(x) { all.push(x); } } all }
     pub fn intersection(&self, other: &HashSet<T>) -> Vec<&T> { let mut all = Vec::new(); for x in self.iter() { if other.contains(x) { all.push(x); } } all }
@@ -2383,14 +2391,22 @@ impl<K, V> BTreeMap<K, V> {
     pub fn remove<Q: Sorted__<K>>(&mut self, k: &Q) -> Option<V> { let (there, i) = self.place__(k); if there { let k = self.keys.remove(i); Some(self.vals.remove(i)) } else { None } }
     pub fn remove_entry<Q: Sorted__<K>>(&mut self, k: &Q) -> Option<(K, V)> { let (there, i) = self.place__(k); if there { Some((self.keys.remove(i), self.vals.remove(i))) } else { None } }
     pub fn entry(&mut self, k: K) -> TreeEntry<K, V> { let (there, i) = self.place__(&k); TreeEntry { m: self, k: k, there: there, i: i } }
+    pub fn between__(&self, from: Option<K>, to: Option<K>, closed: bool) -> (usize, usize) {
+        let a = match from { Some(k) => { let (_, i) = self.place__(&k); i } None => 0 };
+        let b = match to { Some(k) => { let (there, i) = self.place__(&k); if there && closed { i + 1 } else { i } } None => self.keys.len() };
+        if a > b { panic!("range start is greater than range end in BTreeMap"); }
+        (a, b)
+    }
+    pub fn range__(&self, from: Option<K>, to: Option<K>, closed: bool) -> Pairs<K, V> { let (a, b) = self.between__(from, to, closed); Pairs { keys: &self.keys, vals: &self.vals, i: a, end: b } }
+    pub fn range_mut__(&mut self, from: Option<K>, to: Option<K>, closed: bool) -> PairsMut<K, V> { let (a, b) = self.between__(from, to, closed); PairsMut { keys: &self.keys, vals: &mut self.vals, i: a, end: b } }
     pub fn first_key_value(&self) -> Option<(&K, &V)> { if self.keys.len() == 0 { None } else { Some((&self.keys[0], &self.vals[0])) } }
     pub fn last_key_value(&self) -> Option<(&K, &V)> { let n = self.keys.len(); if n == 0 { None } else { Some((&self.keys[n - 1], &self.vals[n - 1])) } }
     pub fn pop_first(&mut self) -> Option<(K, V)> { if self.keys.len() == 0 { None } else { Some((self.keys.remove(0), self.vals.remove(0))) } }
     pub fn pop_last(&mut self) -> Option<(K, V)> { let n = self.keys.len(); if n == 0 { None } else { Some((self.keys.remove(n - 1), self.vals.remove(n - 1))) } }
-    pub fn iter(&self) -> Pairs<K, V> { Pairs { keys: &self.keys, vals: &self.vals, i: 0 } }
-    pub fn iter_mut(&mut self) -> PairsMut<K, V> { PairsMut { keys: &self.keys, vals: &mut self.vals, i: 0 } }
-    pub fn keys(&self) -> Each<K> { Each { v: &self.keys, i: 0 } }
-    pub fn values(&self) -> Each<V> { Each { v: &self.vals, i: 0 } }
+    pub fn iter(&self) -> Pairs<K, V> { Pairs { keys: &self.keys, vals: &self.vals, i: 0, end: self.keys.len() } }
+    pub fn iter_mut(&mut self) -> PairsMut<K, V> { PairsMut { keys: &self.keys, vals: &mut self.vals, i: 0, end: self.keys.len() } }
+    pub fn keys(&self) -> Each<K> { Each { v: &self.keys, i: 0, end: self.keys.len() } }
+    pub fn values(&self) -> Each<V> { Each { v: &self.vals, i: 0, end: self.vals.len() } }
     pub fn values_mut(&mut self) -> &mut Vec<V> { &mut self.vals }
     pub fn into_iter(self) -> Owned<K, V> { let BTreeMap { keys, vals } = self; let mut k = keys; let mut v = vals; k.reverse(); v.reverse(); Owned { keys: k, vals: v } }
     pub fn into_keys(self) -> Vec<K> { let BTreeMap { keys, .. } = self; keys }
@@ -2399,7 +2415,7 @@ impl<K, V> BTreeMap<K, V> {
         let mut i = 0;
         while i < self.keys.len() { if f(&self.keys[i], &mut self.vals[i]) { i += 1; } else { self.keys.remove(i); self.vals.remove(i); } }
     }
-    pub fn extend<I>(&mut self, it: I) { for (k, v) in it { self.insert(k, v); } }
+    pub fn extend<I: Iterator<Item = (K, V)>>(&mut self, it: I) { let mut it = it; while let Some((k, v)) = it.next() { self.insert(k, v); } }
 }
 impl<K, V> Default for BTreeMap<K, V> { fn default() -> BTreeMap<K, V> { BTreeMap::new() } }
 impl<K: Clone, V: Clone> Clone for BTreeMap<K, V> { fn clone(&self) -> BTreeMap<K, V> { BTreeMap { keys: self.keys.clone(), vals: self.vals.clone() } } }
@@ -2425,6 +2441,7 @@ impl<K, V> TreeEntry<K, V> {
 
 pub struct BTreeSet<T> { m: BTreeMap<T, bool> }
 impl<T> BTreeSet<T> {
+    pub fn range__(&self, from: Option<T>, to: Option<T>, closed: bool) -> Each<T> { let (a, b) = self.m.between__(from, to, closed); Each { v: &self.m.keys, i: a, end: b } }
     pub fn new() -> BTreeSet<T> { BTreeSet { m: BTreeMap::new() } }
     pub fn from(it: Vec<T>) -> BTreeSet<T> { let mut s: BTreeSet<T> = BTreeSet::new(); for x in it { s.insert(x); } s }
     pub fn len(&self) -> usize { self.m.len() }
@@ -2439,7 +2456,7 @@ impl<T> BTreeSet<T> {
     pub fn pop_last(&mut self) -> Option<T> { match self.m.pop_last() { Some((k, _)) => Some(k), None => None } }
     pub fn iter(&self) -> Each<T> { self.m.keys() }
     pub fn into_iter(self) -> Vec<T> { let BTreeSet { m } = self; m.into_keys() }
-    pub fn extend<I>(&mut self, it: I) { for x in it { self.insert(x); } }
+    pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) { let mut it = it; while let Some(x) = it.next() { self.insert(x); } }
     pub fn retain<F: Fn(&T) -> bool>(&mut self, f: F) { let mut i = 0; while i < self.m.keys.len() { if f(&self.m.keys[i]) { i += 1; } else { self.m.keys.remove(i); self.m.vals.pop(); } } }
     pub fn difference(&self, other: &BTreeSet<T>) -> Vec<&T> { let mut all = Vec::new(); for x in self.iter() { if !other.contains(x) { all.push(x); } } all }
     pub fn intersection(&self, other: &BTreeSet<T>) -> Vec<&T> { let mut all = Vec::new(); for x in self.iter() { if other.contains(x) { all.push(x); } } all }
@@ -2480,10 +2497,26 @@ impl<T> VecDeque<T> {
     pub fn back_mut(&mut self) -> Option<&mut T> { let n = self.len(); if n == 0 { None } else { self.get_mut(n - 1) } }
     pub fn remove(&mut self, i: usize) -> Option<T> { if i < self.len() { self.v.remove(self.gone + i) } else { None } }
     pub fn truncate(&mut self, n: usize) { while self.len() > n { self.v.pop(); } }
-    pub fn extend<I>(&mut self, it: I) { for x in it { self.push_back(x); } }
-    pub fn iter(&self) -> Queued<T> { Queued { d: self, i: 0 } }
-    pub fn into_iter(self) -> Vec<T> { let mut d = self; d.drain__() }
-    pub fn drain__(&mut self) -> Vec<T> { let mut all = Vec::new(); loop { match self.pop_front() { Some(x) => { all.push(x); } None => { break; } } } all }
+    pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) { let mut it = it; while let Some(x) = it.next() { self.push_back(x); } }
+    pub fn flat__(&mut self) { if self.gone > 0 { let rest = self.v.split_off(self.gone); self.v = rest; self.gone = 0; } }
+    pub fn drain__(&mut self, from: usize, to: usize, kind: usize) -> Vec<T> {
+        let n = self.len(); let end = if kind == 2 { n } else if kind == 1 { to + 1 } else { to };
+        if from > end { panic!("slice index starts at {} but ends at {}", from, end); }
+        if end > n { panic!("range end index {} out of range for slice of length {}", end, n); }
+        self.flat__(); let mut some: Vec<T> = Vec::new(); let mut rest = self.v.split_off(end); let cut = self.v.split_off(from);
+        for x in cut { match x { Some(y) => { some.push(y); } None => {} } }
+        self.v.append(&mut rest); some
+    }
+    pub fn insert(&mut self, i: usize, x: T) { if i > self.len() { panic!("index out of bounds"); } self.v.insert(self.gone + i, Some(x)); }
+    pub fn swap(&mut self, a: usize, b: usize) { if a >= self.len() || b >= self.len() { panic!("assertion failed: i < self.len()"); } self.v.swap(self.gone + a, self.gone + b); }
+    pub fn append(&mut self, other: &mut VecDeque<T>) { loop { match other.pop_front() { Some(x) => { self.push_back(x); } None => { break; } } } }
+    pub fn split_off(&mut self, at: usize) -> VecDeque<T> { if at > self.len() { panic!("`at` out of bounds"); } let rest = self.v.split_off(self.gone + at); VecDeque { v: rest, gone: 0 } }
+    pub fn rotate_left(&mut self, n: usize) { if n > self.len() { panic!("assertion failed: n <= self.len()"); } for _i in 0..n { match self.pop_front() { Some(x) => { self.push_back(x); } None => {} } } }
+    pub fn rotate_right(&mut self, n: usize) { if n > self.len() { panic!("assertion failed: n <= self.len()"); } for _i in 0..n { match self.pop_back() { Some(x) => { self.push_front(x); } None => {} } } }
+    pub fn iter_mut(&mut self) -> QueuedMut<T> { let n = self.len(); QueuedMut { d: self, i: 0, end: n } }
+    pub fn iter(&self) -> Queued<T> { Queued { d: self, i: 0, end: self.len() } }
+    pub fn into_iter(self) -> Vec<T> { let mut d = self; d.all__() }
+    pub fn all__(&mut self) -> Vec<T> { let mut all = Vec::new(); loop { match self.pop_front() { Some(x) => { all.push(x); } None => { break; } } } all }
     pub fn retain<F: Fn(&T) -> bool>(&mut self, f: F) { let mut kept: VecDeque<T> = VecDeque::new(); loop { match self.pop_front() { Some(x) => { if f(&x) { kept.push_back(x); } } None => { break; } } } self.v = kept.v; self.gone = 0; }
 }
 impl<T: PartialEq> VecDeque<T> { pub fn contains(&self, x: &T) -> bool { for y in self.iter() { if *y == *x { return true; } } false } }
@@ -2492,8 +2525,12 @@ impl<T: Clone> Clone for VecDeque<T> { fn clone(&self) -> VecDeque<T> { VecDeque
 impl<T: PartialEq> PartialEq for VecDeque<T> { fn eq(&self, other: &VecDeque<T>) -> bool { if self.len() != other.len() { return false; } for i in 0..self.len() { if self.v[self.gone + i] != other.v[other.gone + i] { return false; } } true } }
 impl<T: Debug> Debug for VecDeque<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { let mut all: Vec<&T> = Vec::new(); for x in self.iter() { all.push(x); } f.write_str(&format!("{:?}", all)) } }
 impl<T> FromIterator<T> for VecDeque<T> { fn from_iter<I: Iterator<Item = T>>(it: I) -> VecDeque<T> { let mut d: VecDeque<T> = VecDeque::new(); let mut it = it; while let Some(x) = it.next() { d.push_back(x); } d } }
-pub struct Queued<T> { d: &VecDeque<T>, i: usize }
-impl<T> Iterator for Queued<T> { type Item = &T; fn next(&mut self) -> Option<&T> { self.i += 1; self.d.get(self.i - 1) } }
+pub struct Queued<T> { d: &VecDeque<T>, i: usize, end: usize }
+impl<T> Iterator for Queued<T> { type Item = &T; fn next(&mut self) -> Option<&T> { if self.i >= self.end { return None; } self.i += 1; self.d.get(self.i - 1) } }
+impl<T> DoubleEndedIterator for Queued<T> { fn next_back(&mut self) -> Option<&T> { if self.i >= self.end { return None; } self.end -= 1; self.d.get(self.end) } }
+impl<T> Queued<T> { pub fn len(&self) -> usize { self.end - self.i } }
+pub struct QueuedMut<T> { d: &mut VecDeque<T>, i: usize, end: usize }
+impl<T> Iterator for QueuedMut<T> { type Item = &mut T; fn next(&mut self) -> Option<&mut T> { if self.i >= self.end { return None; } self.i += 1; self.d.get_mut(self.i - 1) } }
 
 //@mod std::f64::consts
 pub const f64__PI: f64 = 3.14159265358979323846264338327950288;
