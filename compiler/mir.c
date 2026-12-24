@@ -484,6 +484,7 @@ static void transfer(Lower *l,int dst,int src,Expr *e) {
     if (dst>=0 && v->view && v->is_copy) l->f->locals[dst].view=true;
     if (dst>=0 && v->frozen) l->f->locals[dst].frozen=true;
     if (dst>=0 && v->lent && v->view) l->f->locals[dst].lent=true;
+    if (dst>=0 && (v->window || v->keeps) && *l->f->locals[dst].name=='%') l->f->locals[dst].keeps=true;
     if (dst>=0 && !never(l,src) && !l->f->ast_item->generic_count) {
         TypeExpr *from=full_type(l,src); bool open=untold(l->f->locals[dst].type_name);
         if (l->f->locals[dst].full) must_fit(l,l->f->locals[dst].full,from,e);
@@ -795,7 +796,7 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
         transfer(l,dst,value,e);
     } else if (p->kind==PAT_IDENT) {
         int dst=local(l,p->name,t,p->span,mut||p->is_mut,false);
-        if (value>=0 && l->f->locals[value].window) {  /* a `&` in Rust: using it does not use it up */
+        if (value>=0 && l->f->locals[value].window && !mut && !p->is_mut) {  /* a `&` in Rust: using it does not use it up */
             l->f->locals[dst].window=true;
             transfer(l,dst,value,e);
             if (dst>=0 && only_one(l->s,full_type(l,dst))!=1) l->f->locals[dst].is_copy=true;
@@ -815,10 +816,10 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
                 l->f->locals[field].is_linear=true;
                 l->f->locals[field].is_copy=false;
             }
-            bind_pattern(l,p->subpats[i],"_",field,e,mut,keep);
             TypeExpr *part=binds_copies(l,e)?NULL:full_type(l,field);
             if (part && part->kind==TY_NAMED) NAMED(k,l->s->types,part->name) if (type_at(l->s,k)->is_linear) { l->f->locals[field].is_linear=true; l->f->locals[field].is_copy=false; }
             if (!keep && p->subpats[i]->kind==PAT_WILDCARD && l->f->locals[field].is_linear && !binds_copies(l,e)) emit(l,MIR_DROP,-1,field,-1,e)->str_val="scope_end";  /* `_` leaves it unused */
+            bind_pattern(l,p->subpats[i],"_",field,e,mut,keep);
         }
         if (!keep && p->kind!=PAT_SLICE && value>=0 && !l->f->locals[value].is_copy && !frozen_root(l,e) && (l->f->locals[value].is_linear || takes(l,p,full_type(l,value)))) {
             if (p->sub_count) emit(l,MIR_MOVE,-1,value,-1,e);
@@ -975,6 +976,8 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
     }
     int head=block(l),body=block(l),exit=block(l);
     int dst=e->exit_count?temp(l,e):-1;
+    e->refs=false;
+    for (int i=0;i<e->exit_count;i++) { const char *t=ty(e->exits[i]); e->refs|=*t=='&' && strncmp(t,"&mut ",5) && !eq(t,"&str"); }
     if (dst>=0 && want && want->kind==TY_REF && complete(want)) typed(l,dst,want);
     Loop loop={head,exit,save,l->loop,e,dst,want}; l->loop=&loop;
     jump(l,head); l->b=head;
@@ -1675,6 +1678,8 @@ static int lower_any(Lower *l,Expr *e) {
             if (e->kind==EXPR_BREAK && operand(e)) {
                 x=lower_value(l,operand(e),to->want);
                 if (!open_block(l)) return -1;
+                TypeExpr *given=x>=0 && to->of->refs?full_type(l,x):NULL;
+                if (given && given->kind!=TY_REF && given->kind!=TY_INFER) typed(l,to->dst,new_type(l,TY_REF,NULL,given));
                 if (x<0) emit(l,MIR_NOP,to->dst,-1,-1,e); else transfer(l,to->dst,x,operand(e));
             } else if (e->kind==EXPR_BREAK && to->dst>=0) emit(l,MIR_NOP,to->dst,-1,-1,e);  /* `break 'a;` of a block without a value */
             cleanup(l,to->scope,-1,e);
@@ -2389,7 +2394,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         }
         use(bc,p,y,0,store,false,in->span);
         if (z>=0) {
-            if (value.loans && !f->locals[z].window && plain_value(bc->l,z)) value.loans=0;
+            if (value.loans && !f->locals[z].window && !f->locals[z].keeps && plain_value(bc->l,z)) value.loans=0;
             /* What has no `&mut` in it by its type only reads, whatever else was in the thing it comes from. */
             TypeExpr *t=value.loans?full_type(bc->l,z):NULL; Seen seen={.n=0,.mut=true};
             if (t && !type_refs(bc->l->s,t,&seen)) value.loans=mapped(bc,value.loans,SHARED_ONLY);

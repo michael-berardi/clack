@@ -603,6 +603,7 @@ static Value block(CG *g,Expr *e,Text expected);
 static Text local_at(CG *g,Value x);
 static Value macro_call(CG *g,Expr *e,Text expected);
 static bool lent_mut(Expr *e,Value v);
+static bool a_place(Expr *e);
 static Value pointed(CG *g,Value v);
 static void do_return(CG *g,Value x);
 static Expr *operand(Expr *e) { return e->lhs?e->lhs:(e->rhs?e->rhs:e->callee); }
@@ -2816,6 +2817,11 @@ static void assertion(CG *g,Expr *e,MirOp op,Text name) {
     Value c=eval(g,e,"bool");
     line(g,"clack_assert_cond(%s, \"%s failed\", %s);",c.code,name,loc(g,e));
 }
+/* A variable, or a part of one: a reference to it is a pointer to it. */
+static bool a_place(Expr *e) {
+    while (e && ((e->kind==EXPR_FIELD) || (e->kind==EXPR_INDEX && e->rhs && e->rhs->kind!=EXPR_RANGE) || (e->kind==EXPR_UNARY && e->op==TOK_STAR))) e=e->kind==EXPR_UNARY?operand(e):e->lhs?e->lhs:e->callee;
+    return e && e->kind==EXPR_IDENT;
+}
 static Value given_up(CG *g,Value x) {  /* a variable whose scope ends here: what it has goes along. What a temporary holds without owning it, like a part of a Json, does not. */
     if (!g->whole && !starts(x.code,"cl_t") && !x.seen && !x.fixed && managed(g,x.type) && !strpbrk(x.code,".[(* ")) x.movable=true;
     return x;
@@ -2895,6 +2901,10 @@ static Value block(CG *g,Expr *e,Text expected) {
             }
             else {
                 Text name=st->let_pat?st->let_pat->name:NULL;
+                if (rhs.seen>1 && !st->let_type && name && !st->let_mut && !st->let_pat->is_mut) {  /* another name for what a name of a pattern refers to */
+                    bool through=g->window; g->window=true; let_part(g,name,rhs); g->window=through;
+                    continue;
+                }
                 name_it(g,name,rhs,name && st->let_init && !(st->let_pat && st->let_pat->is_mut) && !st->let_mut && stands_for(g,rhs,st->let_init,name,NULL,e,i));
             }
         } else if (st->kind==STMT_PROVE) assertion(g,st->expr,MIR_PROVE,"prove!");
@@ -3417,7 +3427,8 @@ static Value loop_of(CG *g,Expr *e) {
 /* A loop is written into a text of its own: what `break` gives it needs a variable before it, whose type the first `break` tells. */
 static Value loop(CG *g,Expr *e,Text want) {
     Text said=hint(g,e);  /* the type checker leaves out what it does not know, as in `&_` and `tuple` */
-    if (!known(want) || empty(want)) want=known(said) && !strpbrk(said,"&_[") && !eq(said,"tuple")?said:NULL;
+    if (e->gives) want=e->gives;
+    else if (!known(want) || empty(want)) want=known(said) && !e->refs && !strpbrk(said,"&_[") && !eq(said,"tuple")?said:NULL;
     struct Jump here={.of=e,.up=g->jumps,.want=e->exit_count?want:NULL};
     StrBuf body={0},*prev=g->out;
     g->jumps=&here; g->out=&body;
@@ -3495,7 +3506,7 @@ static Value unary(CG *g,Expr *e,Text want) {
     Value a=expr(g,sub,e->op==TOK_AMP?NULL:want);
     if (e->op==TOK_AMP) {
         if (e->is_mut_ref && bytes_of(sub) && !a.movable) a=copy(g,a);
-        if (string(a.type) && !e->is_mut_ref && !(want && *want=='&')) return a;
+        if (string(a.type) && !e->is_mut_ref && !(want && *want=='&') && !a_place(sub)) return a;
         bool given=a.given;
         if (given && !e->is_mut_ref && want && *want=='&' && want[1]!='&' && !open_itself(want+1) && *a.type!='&' &&
             (option(a.type) || result(a.type)) && refers_to(g,canon(g,want+1),canon(g,arg(g,a.type,0)))) {
@@ -3624,7 +3635,10 @@ static Value expr(CG *g,Expr *e,Text want) {
             Value x=eval(g,sub,to->want);
             if (sub->kind==EXPR_IDENT) x=given_up(g,x);
             if (!empty(x.type)) {
+                if (to->of->refs && !to->want && *x.type!='&') { to->of->gives=fmt(g,"&%s",x.type); g->learnt=true; }  /* another one is a reference: all are, and the function is written again */
                 if (!to->result.type) { to->want=to->want?to->want:x.type; to->result=val(to->want,fresh(g)); }
+                else if (*to->result.type=='&' && *x.type!='&' && to->of->refs && !to->of->gives) { to->of->gives=to->result.type; g->learnt=true; }
+                else if (*x.type!='&' && *to->result.type=='&') error(g,e->span,fmt(g,"type mismatch: expected %s, found %s",to->result.type,x.type));
                 else x=adapt(g,x,to->result.type,sub);  /* a `break` inside sub told the type only now */
                 line(g,"%s = %s;",to->result.code,transfer(g,x).code);
             }

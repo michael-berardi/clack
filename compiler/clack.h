@@ -391,6 +391,8 @@ struct Expr {
     bool copies;           /* the names a pattern over this gives are copies: a `&` was on the way, and nothing says that they can be `window`s */
     bool peeks;            /* `matches!(x, ..)`: nothing is taken out of x */
     Expr **exits;          /* the `break value` of a loop */
+    bool refs;             /* .. one of them is a reference, so that all are */
+    const char *gives;     /* the C type of that, once code generation has seen it */
     int exit_count;
     /* Closure */
     Param *closure_params;
@@ -607,6 +609,7 @@ typedef struct MirLocal {
     signed char refs;       /* its value, or what it refers to, can hold references: 1 yes, -1 no, 0 not known */
     bool frozen;            /* a copy bound through a `&mut` to a shared reference: it cannot be changed */
     bool window;            /* a name a pattern or a loop gives for a place behind a `&`: a borrow of it is one of that place */
+    bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
     TypeExpr *full;         /* the whole type, with what a container holds, where it is known; type_name leaves that out */
     Span span;
