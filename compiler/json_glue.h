@@ -188,7 +188,7 @@ static void writes_map(CG *g,Text t,Text code) {
     line(g,"free(%s);",list);
 }
 static void writes_entries(CG *g,Text t,Text code,Span at) {
-    while (*t=='&') { t++; code=fmt(g,"(*(%s))",code); }
+    while (*t=='&') { code=behind_code(g,t,code); t=behind_type(g,t); }
     Item *it=user_type(g,t);
     if (generic(t,"Map")) { line(g,"{"); g->indent++; writes_map(g,t,code); g->indent--; line(g,"}"); }
     else if (option(t)) {
@@ -302,7 +302,7 @@ static Text writer(CG *g,Text t) {
 /* Writes one value of type t. */
 static void writes(CG *g,Text t,Text code) {
     t=canon(g,t);
-    while (*t=='&') { t++; code=fmt(g,"(*(%s))",code); }
+    while (*t=='&') { code=behind_code(g,t,code); t=behind_type(g,t); }
     t=canon(g,t);
     if (string(t)) line(g,"clack_jw_str(o, %s);",code);
     else if (eq(t,"bool")) line(g,"clack_jw_raw(o, %s ? \"true\" : \"false\", %s ? 4 : 5);",code,code);
