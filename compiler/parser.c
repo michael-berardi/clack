@@ -46,6 +46,7 @@ typedef struct Parser {
     bool has_split;
     Inner *inner;
     int inner_count;
+    Leaf *of_c; const TokenList *of_c_in;    /* the variables of C that these tokens declare */
     Leaf *given; const TokenList *given_in;  /* every name that a `use` or an item gives in these tokens */
     int exits, lifted;  /* `?` and `return` seen; task bodies and temporaries made */
     int arms;           /* the join! or select! whose arms are made */
@@ -1040,6 +1041,25 @@ static char *use_written(Parser *p, int at) {
     while (p->tokens->items[end].kind != TOK_SEMI && p->tokens->items[end].kind != TOK_EOF) ++end;
     return join_tokens(p, at, end);
 }
+/* `static NAME: T;`, which has no value here: a variable of C. */
+static bool variable_of_c(Parser *p, const char *n) {
+    if (p->of_c_in != p->tokens) {
+        const Token *t = p->tokens->items;
+        p->of_c = NULL; p->of_c_in = p->tokens;
+        for (int i = 0; t[i].kind != TOK_EOF; ++i) {
+            if (t[i].kind != TOK_STATIC) continue;
+            int at = i + 1 + (t[i+1].kind == TOK_MUT), end = at + 1;
+            if (t[at].kind != TOK_IDENT || t[end].kind != TOK_COLON) continue;
+            while (t[end].kind != TOK_SEMI && t[end].kind != TOK_EQ && t[end].kind != TOK_RBRACE && t[end].kind != TOK_EOF) end = clack_tree_end(t, end);
+            if (t[end].kind != TOK_SEMI) continue;
+            Leaf *it = NEW(p, Leaf);
+            *it = (Leaf){text(p, &t[at]), "", p->of_c};
+            p->of_c = it;
+        }
+    }
+    for (const Leaf *l = p->of_c; l; l = l->next) if (!strcmp(l->name, n)) return true;
+    return false;
+}
 /* Whether the file gives this name to something else, too: by another `use`, or as an item. */
 static bool given_twice(Parser *p, const Leaf *leaf) {
     if (p->given_in != p->tokens) {
@@ -1360,6 +1380,7 @@ static void statement(Parser *p, Expr *e) {
         s->kind = STMT_LET;
         s->let_pat = pattern(p);
         s->let_mut = s->let_pat->is_mut;
+        p->module->abstract |= s->let_pat->kind == PAT_SLICE;  /* how many there are is said by a type */
         if (eat(p, TOK_COLON)) s->let_type = parse_type(p);
         if (eat(p, TOK_EQ)) s->let_init = expression(p);
         else {  /* `let x;`: what is put there later says the type */
@@ -2042,6 +2063,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
     if (e->path_len == 2 && !strcmp(e->path_segs[0], "Default")) p->module->abstract = true;  /* what is wanted says of which type */
     if (e->path_len == 2 && of_language(e->path_segs[0])) { if (!strcmp(seg, "from") || !strcmp(seg, "try_from")) p->module->abstract = true; library_name(p, seg); }
     if (e->path_len || e->kind == EXPR_STRUCT_LIT || (e->kind == EXPR_IDENT && *seg >= 'A' && *seg <= 'Z')) APPEND(p, p->module->paths, p->module->path_count, e);
+    if (e->kind == EXPR_IDENT && !e->path_len && kind(p) != TOK_LPAREN && variable_of_c(p, seg)) return finish(p, call_of(p, finish(p, e), e->span));
     return finish(p, e);
 }
 
@@ -2886,6 +2908,10 @@ static Item *item(Parser *p, bool foreign) {
             it->init_expr = expression(p);
         }
         if (p->local_end == TOK_EOF || kind(p) != p->local_end) expect(p, TOK_SEMI);
+        if (foreign && it->kind == ITEM_STATIC) {
+            if (it->init_expr) fail(p, "a variable of C has its value there");
+            it->kind = ITEM_FN; it->is_c_static = true; it->ret_type = it->value_type; it->value_type = NULL; it->is_mut_static = false;
+        }
         break;
     case TOK_TYPE:
         it->kind = ITEM_TYPE_ALIAS;
