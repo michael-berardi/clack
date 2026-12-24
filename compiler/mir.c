@@ -3172,6 +3172,7 @@ static bool only_str(const TypeExpr *t);
 static bool hands_on(Lower *l,const MirInst *in,int from);
 static int lent_again(Borrow *bc,const Place *p,const Item *fn,int index,int set);
 static Expr *given_expr(const MirInst *in);
+static bool copied_out(Borrow *bc,const Expr *e,int id);
 static void check_block(Borrow *bc,MirBlock *b,Place *p) {
     MirFunc *f=bc->l->f;
     int payload=0,owner=-1,owner_loans=0,given_count=0,given_cap=0;
@@ -3214,7 +3215,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             else if (one && x>=0) { p[x].out|=in->int_val==WHOLE?1:out_bit(part); on(bc->held,x); }
             continue;
         }
-        if ((in->op==MIR_ASSIGN || in->op==MIR_MOVE) && x>=0) { value=p[x]; if (text_seen(bc->l,x) && (z<0 || !(f->locals[z].seen || f->locals[z].keeps))) value.loans=0; if (f->locals[x].parts && copied_text(in->expr_ref)) value.loans=0;
+        if ((in->op==MIR_ASSIGN || in->op==MIR_MOVE) && x>=0) { value=p[x]; if (text_seen(bc->l,x) && (z<0 || !(f->locals[z].seen || f->locals[z].keeps))) value.loans=0; if ((f->locals[x].parts && copied_text(in->expr_ref)) || (z>=0 && *f->locals[z].name=='%' && copied_out(bc,in->expr_ref,x))) value.loans=0;
             else if (z>=0 && f->locals[x].window && !f->locals[z].window && lent_part(full_type(bc->l,x))) value.loans=read_out(bc,value.loans); }  /* a text of its own is made of it */
         if (in->op==MIR_BORROW_MUT || in->op==MIR_BORROW_SHARED) {
             /* `&name` of a name that points into something borrows that, not the name */
@@ -3233,7 +3234,8 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             if (receiver && in->bin_op==TOK_MUT) {
                 p[x].loans=anywhere(bc,p[x].loans);
             }
-            int held=text_seen(bc->l,x) || (f->locals[x].parts && copied_text(given_expr(in)))?0:placed(bc,p[x].loans,eq(in->str_val,"field")?part:0);
+            const Expr *whole=eq(in->str_val,"arg")?given_expr(in):in->part && in->expr_ref->kind==EXPR_STRUCT_LIT?field_value(in->expr_ref,in->part):NULL;
+            int held=text_seen(bc->l,x) || (f->locals[x].parts && copied_text(given_expr(in))) || copied_out(bc,whole,x)?0:placed(bc,p[x].loans,eq(in->str_val,"field")?part:0);
             int lends=receiver && !pointer?behind(bc,held):held;
             if (eq(in->str_val,"arg")) {
                 given=expand(bc->l->a,given,given_count,&given_cap,sizeof(*given));
