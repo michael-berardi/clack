@@ -292,11 +292,16 @@ impl Display for StripPrefixError { fn fmt(&self, f: &mut Formatter) -> Result<(
 impl Debug for StripPrefixError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Component { RootDir, CurDir, ParentDir, Normal(&OsStr) }
+pub enum Component { Prefix(PrefixComponent), RootDir, CurDir, ParentDir, Normal(&OsStr) }
+/* The `C:` of a path of Windows. No path here begins with one, so none is ever made. */
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefixComponent { raw: &OsStr }
+impl PrefixComponent { #[fresh] pub fn as_os_str(&self) -> &OsStr { std__os(self.raw.text__().to_string()) } }
 
 impl Component {
     #[fresh] pub fn as_os_str(&self) -> &OsStr {
         match self {
+            Component::Prefix(p) => std__os(p.raw.text__().to_string()),
             Component::RootDir => std__os("/".to_string()),
             Component::CurDir => std__os(".".to_string()),
             Component::ParentDir => std__os("..".to_string()),
