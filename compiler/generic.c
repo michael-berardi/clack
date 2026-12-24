@@ -3520,6 +3520,36 @@ static Item *dyn_item(G *g, Dyn *d, int way) {
     return it;
 }
 /* The type as the later stages know it. */
+/* Whether there is a `&` among the arguments of this type, and each one is a `&'static`: 1; 0 where one is not, or a closure or a `dyn` may have one; -1 without any. */
+static int lasting(G *g, T *t) {
+    t = resolve(t);
+    if (!t) return -1;
+    if (t->kind == TY_DYN || t->kind == TY_FN || t->kind == TY_INFER || (t->kind == TY_REF && !t->lasts) || kept_of(g, t)) return 0;
+    int all = t->kind == TY_REF ? 1 : -1, one = t->inner ? lasting(g, t->inner) : -1;
+    if (!one) return 0;
+    if (one > 0) all = 1;
+    for (int i = 0; i < t->arg_count; ++i) { if (!(one = lasting(g, t->args[i]))) return 0; if (one > 0) all = 1; }
+    return all;
+}
+/* Whether what is written in this type itself has a `&` that need not last: `struct G<'a, T> { a: &'a str, t: T }`. */
+static bool own_ref(G *g, T *t, int deep);
+static bool own_refs(G *g, Item *it, int deep) {
+    if (!it) return false;
+    if (deep > 6) return true;
+    for (int i = 0; i < it->field_count; ++i) if (own_ref(g, it->fields[i].type, deep)) return true;
+    for (int i = 0; i < it->variant_count; ++i) {
+        for (int k = 0; k < it->variants[i].tuple_count; ++k) if (own_ref(g, it->variants[i].tuple_types[k], deep)) return true;
+        for (int k = 0; k < it->variants[i].struct_field_count; ++k) if (own_ref(g, it->variants[i].struct_fields[k].type, deep)) return true;
+    }
+    return false;
+}
+static bool own_ref(G *g, T *t, int deep) {
+    t = resolve(t);
+    if (!t) return false;
+    if (t->kind == TY_DYN || t->kind == TY_FN || (t->kind == TY_REF && !t->lasts) || own_ref(g, t->inner, deep)) return true;
+    for (int i = 0; i < t->arg_count; ++i) if (own_ref(g, t->args[i], deep)) return true;
+    return t->kind == TY_NAMED && own_refs(g, type_item(g, t), deep + 1);
+}
 static T *conc(G *g, T *t) {
     t = resolve(t);
     if (!t) return NULL;
@@ -3537,6 +3567,7 @@ static T *conc(G *g, T *t) {
     if (it) {
         t = settled(g, t);
         T *r = NEW(T); *r = *t; r->args = NULL; r->arg_count = 0; r->name = type_copy(g, t)->name;
+        r->holds_lasting = lasting(g, t) == 1 && !own_refs(g, it, 0);
         return r;
     }
     if (!t->inner && !t->arg_count) return t;

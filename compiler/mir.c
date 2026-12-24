@@ -3308,6 +3308,7 @@ static bool all_static(const SemaProgram *s,const TypeExpr *t,Seen *seen,bool sa
     if (t->inner && t->kind!=TY_FN && !all_static(s,t->inner,seen,said)) return false;
     for (int i=0;i<t->arg_count && t->kind!=TY_FN;i++) if (!all_static(s,t->args[i],seen,said)) return false;
     if (t->kind!=TY_NAMED || !t->name) return true;
+    if (said && t->holds_lasting) return true;
     for (int i=0;i<seen->n;i++) if (eq(seen->names[i],t->name)) return true;
     if (seen->n==(int)(sizeof(seen->names)/sizeof(seen->names[0]))) return false;
     seen->names[seen->n++]=t->name;
@@ -3405,6 +3406,65 @@ static bool items_copied(const Expr *e,const char *n) {
     }
     return false;
 }
+/* Whether what is written through something with these loans goes into a field that is said to hold only what lasts: `s.v.push(r)` of a
+ * `v: Vec<&'static str>`. Who reads that field later relies on it. */
+static TypeExpr *static_target(Borrow *bc,int through) {
+    for (int j=through;j;j=bc->nodes[j].next) {
+        LoanNode v=bc->nodes[j]; if (!written_through(bc,v)) continue;
+        TypeExpr *t=full_type(bc->l,v.origin),*field=v.part?field_static(bc,t,bc->parts[v.part-1]):NULL;
+        if (field) return field;
+        if (type_static(bc->l->s,t=behind_refs(t),false)) return t;
+    }
+    return NULL;
+}
+/* Whether each `&` in this type is one to a text. */
+static bool refers_to_str(const TypeExpr *t) {
+    if (!t) return true;
+    if (t->kind==TY_REF) return !t->is_mut && t->inner && (eq(t->inner->name,"str") || eq(t->inner->name,"String"));
+    if (t->kind==TY_INFER || eq(t->name,"_") || !refers_to_str(t->inner)) return false;
+    for (int i=0;i<t->arg_count;i++) if (!refers_to_str(t->args[i])) return false;
+    return t->kind!=TY_NAMED || t->arg_count || !eq(t->name,"Vec");
+}
+/* Whether a value of this type has a text of its own in it, which a `&str` may refer to; what a `&` in there refers to is not in it. */
+static bool owns_text(const SemaProgram *s,const TypeExpr *t,Seen *seen) {
+    if (!t || t->kind==TY_REF) return false;
+    if (t->kind==TY_INFER || eq(t->name,"_") || eq(t->name,"String") || eq(t->name,"Json") || owns_text(s,t->inner,seen)) return true;
+    for (int i=0;i<t->arg_count;i++) if (owns_text(s,t->args[i],seen)) return true;
+    if (t->kind!=TY_NAMED || !t->name) return false;
+    for (int i=0;i<seen->n;i++) if (eq(seen->names[i],t->name)) return false;
+    if (seen->n==(int)(sizeof(seen->names)/sizeof(seen->names[0]))) return true;
+    seen->names[seen->n++]=t->name;
+    NAMED(i,s->types,t->name) {
+        Item *it=struct_at(s,i)?s->all_structs[i]:enum_at(s,i); if (!it) continue;
+        for (int j=0;j<it->field_count;j++) if (owns_text(s,it->fields[j].type,seen)) return true;
+        for (int j=0;j<it->variant_count;j++) {
+            for (int k=0;k<it->variants[j].tuple_count;k++) if (owns_text(s,it->variants[j].tuple_types[k],seen)) return true;
+            for (int k=0;k<it->variants[j].struct_field_count;k++) if (owns_text(s,it->variants[j].struct_fields[k].type,seen)) return true;
+        }
+    }
+    return false;
+}
+/* Whether what this place gives there may end: `v.push(x)` of an `x: &&'static str` reads x, and what x is in may go. */
+static bool ends_in_static(Borrow *bc,int place,int loans,TypeExpr *into,const Expr *given) {
+    if (!may_end(bc,loans)) return false;
+    TypeExpr *t=full_type(bc->l,place),*other[]={given?given->full:NULL,given?given->result:NULL};
+    for (int i=0;i<2 && (!t || !complete(t) || (eq(t->name,"Vec") && !t->arg_count));i++) if (other[i]) t=other[i];
+    if (type_static(bc->l->s,behind_refs(t),false)) return false;
+    int want=levels(bc->l,into,0),have=t && complete(t)?levels(bc->l,t,0):0,named=bc->l->f->locals[place].window;
+    for (const char *n=bc->l->f->locals[place].type_name;n && *n=='&';named++) n+=!strncmp(n,"&mut ",5)?5:1;
+    if (named>have) have=named;
+    for (;have>want;have--) loans=read_out(bc,loans);
+    bool text_only=want==1 && have<=1 && refers_to_str(into);
+    for (;loans;loans=bc->nodes[loans].next) {  /* what the caller has in a field that is said to last does */
+        LoanNode v=bc->nodes[loans]; if (v.origin<bc->outside && v.through) continue;
+        TypeExpr *of=full_type(bc->l,v.origin),*in=NULL; for (int i=0;i<bc->params;i++) if (bc->inner[i]==v.origin) of=full_type(bc->l,i);
+        if (v.part) in=field_static(bc,of,bc->parts[v.part-1]);
+        if (in && v.origin>=bc->inside) continue;  /* what the references in there refer to */
+        if (!in && type_static(bc->l->s,behind_refs(of),false)) in=behind_refs(of);
+        Seen seen={.n=0}; if (!in || !text_only || owns_text(bc->l->s,in,&seen)) return true;  /* a `&str` from a list of `&'static str` is one of those, or was read out of there */
+    }
+    return false;
+}
 /* `v.push(r)` and `store(&mut holder,r)`: whatever can be written to and has room for a reference may now hold r. */
 static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,int owner,int owner_loans) {
     static const char *const stores[]={"push","push_str","write_fmt","insert","set","append","extend","resize","replace","get_or_insert",NULL};
@@ -3431,7 +3491,8 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
         if (!stored && !writable && !cell) continue;
         Seen seen={.n=0};
         if (param?!type_refs(bc->l->s,param->kind==TY_REF?param->inner:param,&seen):!has_room(bc,given[i].place)) continue;
-        int others=0;
+        int others=0; TypeExpr *lasting=library || keeps?static_target(bc,given[i].loans):NULL;
+        if (!lasting && (library || keeps) && given[i].receiver && owner>=0) lasting=static_target(bc,owner_loans);
         bool keyed=library && given[i].receiver && (eq(call->str_val,"insert") || eq(call->str_val,"set"));
         for (int j=0;j<count;j++) if (given[j].loans) {
             if (j==i && (library || is_plain_ref(bc->l,given[i].place,param))) continue;  /* one reference: there is no other part */
@@ -3443,7 +3504,9 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
             if (entry) kept=ITSELF;
             if (!kept || (!is_ref(bc->l,given[j].place) && !has_room(bc,given[j].place) && !(bc->l->f->locals[given[j].place].keeps && holds_refs(bc,whole)))) continue;  /* `keeps`: a text that a pattern found behind a `&`, or a window */
             bool lent=given[j].receiver && !is_ref(bc->l,given[j].place);  /* the loans of such a one are of what is inside already */
-            others=union_loans(bc,others,(kept&ITSELF && !(library && eq(call->str_val,"append"))) || lent?given[j].loans:read_out(bc,given[j].loans));
+            int these=(kept&ITSELF && !(library && eq(call->str_val,"append"))) || lent?given[j].loans:read_out(bc,given[j].loans);
+            others=union_loans(bc,others,these);
+            if (lasting && ends_in_static(bc,given[j].place,these,lasting,argument_of(call,given[j].index))) { not_static(bc,call,given[j].index); return; }
         }
         if (!others) continue;
         if (given[i].written || cell) { deposit(bc,p,given[i].place,others,0); deposit(bc,p,owner,others,0);
@@ -3675,6 +3738,8 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         if (store && in->only_named && x>=0 && part) p[x].out=part_back(bc,p[x].out,part);  /* it is full again */
         if (!(in->only_named && !store && x>=0 && p[x].status==INIT && !(p[x].out&1))) use(bc,p,x,one?part:0,in->op==MIR_MOVE,in->op==MIR_BORROW_MUT || in->bin_op==TOK_MUT,in->span);
         if (store && in->part && may_end(bc,p[y].loans) && field_static(bc,full_type(bc->l,x),in->part) && may_end(bc,as_asked(bc,y,p[y].loans,field_static(bc,full_type(bc->l,x),in->part),in->expr_ref?in->expr_ref->rhs:NULL))) { not_static(bc,in,-1); return; }
+        TypeExpr *lasting=store && p[y].loans && (in->int_val || maybe_ref(bc->l,x))?static_target(bc,p[x].loans):NULL;
+        if (lasting && ends_in_static(bc,y,p[y].loans,lasting,in->expr_ref?in->expr_ref->rhs:NULL)) { not_static(bc,in,-1); return; }
         if (store && p[y].loans) {  /* through a reference, what it was borrowed from holds the new value too */
             if (in->int_val || maybe_ref(bc->l,x) || through_guard(bc,x,in->part?in->part:in->expr_ref?field_at_base(in->expr_ref->lhs):NULL)) deposit(bc,p,x,p[y].loans,0);
             else { p[x].loans=union_loans(bc,p[x].loans,placed(bc,p[y].loans,part)); on(bc->held,x); }
@@ -3748,7 +3813,7 @@ static void ownership(Program *all,Checked *fn) {
     bc.inside=f->local_count;
     for (int i=0;i<bc.outside;i++) {
         inner[i]=-1;
-        if (lent[i]<0 || !has_room(&bc,i)) continue;
+        if (lent[i]<0 || !has_room(&bc,i) || (i<params && type_static(l->s,behind_refs(full_type(&scratch,i)),l->f->ast_item->params[i].said))) continue;  /* nor where it lasts: `v: &V` of a struct that has only `&'static` */
         MirLocal v=locals[i]; v.full=NULL; v.type_name="_"; v.refs=0; v.is_linear=false;
         v.id=inner[i]=f->local_count; locals[f->local_count++]=v;
     }
