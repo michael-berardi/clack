@@ -4071,6 +4071,7 @@ static Value block(CG *g,Expr *e,Text expected) {
                 g->vars->val.seen=true;  /* what is taken out of it is copied */
                 continue;
             }
+            if (clack_names_list(st) && generic(rhs.type,"Vec") && !rhs.movable && !g->fn->generic_count) { rhs=val(fmt(g,"&%s",rhs.type),fmt(g,"&(%s)",rhs.code)); rhs.looked=true; }  /* it refers to the list, as in Rust, and nothing is copied */
             if (st->let_type) rhs.given=false;  /* the program calls it an option itself */
             if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD) {
                 bool through=g->window,was=g->lent,copies=g->copies; g->copies=st->let_init && st->let_init->copies;

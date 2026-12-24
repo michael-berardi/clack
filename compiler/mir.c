@@ -1195,11 +1195,18 @@ static Expr *listed(Expr *e) {
     while (e->kind==EXPR_METHOD_CALL && !e->arg_count && (eq(name(e),"iter") || eq(name(e),"into_iter")) && !e->of_type && !e->each && (e->callee || e->lhs)) e=e->callee?e->callee:e->lhs;
     return e;
 }
-/* Whether the name of `let it = init;` has a list of its own: `v.iter()` is that of v, but that of a field or of an `if` is made. */
-static bool lists_itself(Expr *init,bool mut) {
-    if (!init) return false;
+/* `let it = v.iter();` or `= self.rows.iter()`: code generation makes `it` a pointer to that list. */
+bool clack_names_list(const Stmt *st) {
+    if (st->kind!=STMT_LET || !st->let_init || st->let_mut || st->let_type || !st->let_pat || st->let_pat->kind!=PAT_IDENT || st->let_pat->is_mut) return false;
+    Expr *of=listed(st->let_init); if (of==st->let_init || !eq(name(st->let_init),"iter")) return false;
+    while (of && of->kind==EXPR_FIELD) of=of->lhs?of->lhs:of->callee;
+    return of && of->kind==EXPR_IDENT;
+}
+/* Whether the name has a list of its own: that of an `if`, or one that goes on by `next`, is made. */
+static bool lists_itself(const Stmt *st) {
+    Expr *init=st->let_init; if (!init) return false;
     if (init->kind==EXPR_IF || init->kind==EXPR_MATCH || init->kind==EXPR_BLOCK || init->kind==EXPR_UNSAFE) return !clack_gives_ref(init);
-    Expr *of=listed(init); return of!=init && (mut || of->kind!=EXPR_IDENT);
+    return listed(init)!=init && !clack_names_list(st);
 }
 /* A list that a call gives a `&` to, or a name for that: its elements are where the `&` leads. Code generation sees whether it is a pointer. */
 static bool list_lent(Lower *l,Expr *of,int value) {
@@ -1246,6 +1253,7 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
     if (p->kind==PAT_REF) {
         bind_pattern(l,p->subpats[0],t,value,e,mut,keep);
         int to=p->subpats[0]->kind==PAT_IDENT?lookup(l,p->subpats[0]->name):-1; if (to>=0) { l->f->locals[to].taken_out=true; l->f->locals[to].claims=false; TypeExpr *is=full_type(l,to); if (is && is->kind==TY_REF && is->inner && !eq(is->inner->name,"str") && !p->subpats[0]->by_ref && all && all->kind==TY_REF && (all->inner && all->inner->kind==TY_REF)==(is->inner->kind==TY_REF)) l->f->locals[to].full=is->inner; }  /* a copy of what was there */
+        if (to>=0 && all && all->kind==TY_REF && !l->f->ast_item->generic_count) { TypeExpr *own=full_type(l,to); if (own && linear(l->s,own)) { if (!l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL3008",p->span,"a linear value cannot be taken out of here","It is behind a reference, and it is used exactly once. Take the whole it is in."); } }
     }
     else if (p->kind==PAT_AT) {
         for (int i=0;owed && all && i<p->subpats[0]->sub_count;i++) if (names_linear(l,p->subpats[0],all) && p->subpats[0]->kind!=PAT_REST) {
@@ -1382,7 +1390,7 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
                 (clack_gives_ref(st->let_init) || ((st->let_init->kind==EXPR_IDENT || (st->let_init->kind==EXPR_UNARY && st->let_init->op==TOK_AMP && !st->let_init->is_mut_ref)) && window_on(l,st->let_init,v)))) {
                 int to=lookup(l,st->let_pat->name); if (to>=0) l->f->locals[to].pointer=true;
             }
-            if (st->let_pat && st->let_pat->kind==PAT_IDENT && lists_itself(st->let_init,st->let_mut || st->let_pat->is_mut)) { int to=lookup(l,st->let_pat->name); if (to>=0) l->f->locals[to].own_list=true; }
+            if (st->let_pat && st->let_pat->kind==PAT_IDENT && lists_itself(st)) { int to=lookup(l,st->let_pat->name); if (to>=0) l->f->locals[to].own_list=true; }
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_type && clack_gives_ref(st->let_init) && !l->f->ast_item->generic_count) {
                 /* A pointer, however the names in its arms are seen: what it is borrowed from stays lent. */
                 int to=lookup(l,st->let_pat->name); TypeExpr *full=to>=0?full_type(l,to):NULL;
