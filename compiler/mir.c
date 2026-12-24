@@ -1503,7 +1503,7 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
     e->refs=false;
     for (int i=0;i<e->exit_count;i++) { const char *t=ty(e->exits[i]); e->refs|=*t=='&' && strncmp(t,"&mut ",5) && !eq(t,"&str"); }
     if (dst>=0 && want && want->kind==TY_REF && complete(want)) typed(l,dst,want);
-    Loop loop={head,exit,save,l->loop,e,dst,want,owed}; l->loop=&loop;
+    Loop loop={head,exit,l->scope,l->loop,e,dst,want,owed}; l->loop=&loop;  /* what was made for the list stays when a round ends early, and ends after the loop */
     jump(l,head); l->b=head;
     emit(l,MIR_NOP,-1,held,-1,e)->str_val="loop_head";
     if (e->invariant_expr) emit(l,MIR_INVARIANT,-1,-1,-1,e->invariant_expr);
@@ -2247,7 +2247,8 @@ static bool can_assign(Lower *l,Expr *place) {
     int root=local_named(l,e);
     if (knew || (root>=0 && l->f->locals[root].is_mut)) return true;
     if (root<0 && e && (e->kind==EXPR_IDENT || e->kind==EXPR_PATH)) return true;  /* a static */
-    if (e && (e->kind==EXPR_CALL || e->kind==EXPR_METHOD_CALL)) return true;  /* what a call gives is nobody else's: a MutexGuard, a RefMut */
+    /* What a call gives is nobody else's: a MutexGuard, a RefMut; and so is what comes out of a `?` or a block. */
+    if (e && (e->kind==EXPR_CALL || e->kind==EXPR_METHOD_CALL || e->kind==EXPR_TRY || e->kind==EXPR_BLOCK || e->kind==EXPR_MATCH || e->kind==EXPR_IF || e->kind==EXPR_UNSAFE)) return true;
     if (!l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL3008",place->span,"assignment to an immutable place","Use let mut or a mutable reference.");
     return false;
 }
