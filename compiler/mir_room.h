@@ -55,7 +55,7 @@ static Copies copies_of(const SemaProgram *s,const TypeExpr *t) {
 static void parts_in(const SemaProgram *s,const TypeExpr *t,Kinds *in,Kinds *none,int steps) {
     t=found_out(t); if (in->any) return;
     if (!t || steps>60 || t->raw) { in->any=true; return; }
-    if (t->kind==TY_REF) { if (t->is_mut) parts_in(s,t->inner,in,none,steps+1); return; }
+    if (t->kind==TY_REF) { add_kind(in,"&"); if (t->is_mut) parts_in(s,t->inner,in,none,steps+1); return; }  /* a `&&T` can be of the reference itself */
     if (t->kind==TY_ARRAY || t->kind==TY_SLICE) { parts_in(s,t->inner,in,none,steps+1); return; }
     for (int i=0;i<t->arg_count;i++) parts_in(s,t->args[i],in,none,steps+1);
     if (t->kind==TY_TUPLE) return;
@@ -86,7 +86,7 @@ static void behind_in(const SemaProgram *s,const TypeExpr *t,Kinds *of,Kinds *be
             if (!it->field_count && !it->variant_count) of->any=true;
             add_kind(of,it->target_ref && it->target_ref->name?it->target_ref->name:it->name);
         }
-        if (!plain && !found && !(to && to->kind==TY_REF)) of->any=true;
+        if (to && to->kind==TY_REF) add_kind(of,"&"); else if (!plain && !found) of->any=true;
         behind_in(s,t->inner,of,been,steps+1); return;
     }
     if (t->kind==TY_ARRAY || t->kind==TY_SLICE) { behind_in(s,t->inner,of,been,steps+1); return; }

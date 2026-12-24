@@ -699,7 +699,10 @@ static Text no_tuple(CG *g,Text t) {
     if (!at || at==t || !strchr("<, [&",at[-1]) || !(at[5]=='>' || at[5]==',' || at[5]==']' || at[5]==';' || !at[5])) return t;
     return no_tuple(g,fmt(g,"%.*s_%s",(int)(at-t),t,at+5));
 }
-static Text hint(CG *g,Expr *e) { return e && known(e->resolved_type) && !eq(e->resolved_type+strspn(e->resolved_type,"&"),"tuple")?whole(g,no_tuple(g,canon(g,e->resolved_type))):NULL; }
+static Text hint(CG *g,Expr *e) {
+    if (e && e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref && eq(e->resolved_type,"&String")) { Expr *in=operand(e); if (in && in->kind==EXPR_METHOD_CALL && in->of_range) return "String"; }  /* a part of a text is a text */
+    return e && known(e->resolved_type) && !eq(e->resolved_type+strspn(e->resolved_type,"&"),"tuple")?whole(g,no_tuple(g,canon(g,e->resolved_type))):NULL;
+}
 static Text made(CG *g,Expr *e) { return opened(g,hint(g,e),e,true); }  /* what e makes: the type checker leaves inner parts open too */
 static Text prefer(Text t,Text fallback) { return known(t) && !empty(t)?t:fallback; }
 /* Generate type-specific glue only for types that own runtime storage.
@@ -3082,7 +3085,7 @@ static Value json_method(CG *g,Expr *e,Value x,Text n,Text expected) {
 }
 /* What a number can do: `x.sqrt()` is `std::math::sqrt(x)`. */
 static bool number_method(CG *g,Expr *e,Value x,Text n,Value *out) {
-    static const struct { Text name,c; } fns[]={{"ln","log"},{"powf","pow"},{"powi","pow"},{"abs","fabs"},{"min","fmin"},{"max","fmax"},{"mul_add","fma"}};
+    static const struct { Text name,c; } fns[]={{"ln","log"},{"powf","pow"},{"powi","clack_powi"},{"abs","fabs"},{"min","fmin"},{"max","fmax"},{"mul_add","fma"}};
     int least,most; Text t=x.type;
     if (eq(t,"char") && !e->arg_count && (eq(n,"to_uppercase") || eq(n,"to_lowercase"))) {
         line(g,"ClackString clack_std_pure_char_case(uint32_t, bool);");
@@ -3119,7 +3122,7 @@ static bool number_method(CG *g,Expr *e,Value x,Text n,Value *out) {
     Text c=n;
     for (size_t i=0;i<sizeof(fns)/sizeof(fns[0]);i++) if (eq(n,fns[i].name)) c=fns[i].c;
     Text args=x.code;
-    if (e->arg_count) args=join_arg(g,args,eq(n,"powi")?fmt(g,"(double)%s",a.code):a.code);
+    if (e->arg_count) args=join_arg(g,args,a.code);
     if (e->arg_count>1) args=join_arg(g,args,b.code);
     *out=val(t,fmt(g,"%s%s(%s)",c,eq(t,"f32")?"f":"",args));
     if (e->arg_count) *out=tmp(g,t,out->code);
@@ -5454,7 +5457,9 @@ static bool put_together(const Expr *e) {
 static Value expr_as(CG *g,Expr *e,Text want);
 static Value expr(CG *g,Expr *e,Text want) {
     bool outer=g->parts; g->parts=e && e->text==TEXT_VIEW && put_together(e);
-    Value v=expr_as(g,e,want); g->parts=outer; return v;
+    Value v=expr_as(g,e,want); g->parts=outer;
+    v.type=settled(g,v.type);  /* what an open type was found to be in the meantime counts from here on */
+    return v;
 }
 static Value expr_as(CG *g,Expr *e,Text want) {
     if (e && e->text==TEXT_SAME) return expr(g,e->callee?e->callee:e->lhs,want);

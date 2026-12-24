@@ -1,0 +1,2 @@
+use std::collections::BTreeMap;
+fn main() { let m: BTreeMap<String, i64> = [("b".to_string(), 2), ("a".to_string(), 1), ("c".to_string(), 3)].into_iter().collect(); let mut x: Vec<(&String, &i64)> = m.iter().filter(|(k, _)| k.as_str() != "b").collect(); x.sort_by(|a, b| b.0.cmp(a.0)); println!("{:?}", x); let once = std::iter::once("p").chain(["q", "r"].iter().copied()); for p in once { println!("{}", p); } }
