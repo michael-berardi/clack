@@ -47,7 +47,6 @@ typedef struct Parser {
     Span call;              /* where the outermost macro being expanded was called */
     int expanding, expansions;
     bool gone;              /* `#![cfg(..)]` leaves the file out */
-    int callables;          /* how many `Fn(..)` there are that stand for a value */
 } Parser;
 
 static const Token *look(Parser *p, int offset) {
@@ -316,7 +315,6 @@ static bool lifetime(Parser *p) {
 }
 static TypeExpr *trait_type(Parser *p);
 /* `A + B + 'a`, as after `T:`, `impl` and `dyn`. */
-static bool callable(const TypeExpr *t);
 static void trait_list(Parser *p, TypeExpr *into) {
     bool outlives = false;
     do {
@@ -327,11 +325,11 @@ static void trait_list(Parser *p, TypeExpr *into) {
         TypeExpr *t = trait_type(p);
         if (around) expect(p, TOK_RPAREN);
         if (!loose) APPEND(p, into->args, into->arg_count, t);
-        p->module->abstract |= !callable(t) && strcmp(t->name, "Send") && strcmp(t->name, "Sync");
+        p->module->abstract |= !clack_callable(t) && strcmp(t->name, "Send") && strcmp(t->name, "Sync");
     } while (eat(p, TOK_PLUS));
     for (int i = 0; i < into->arg_count; ++i) {
         into->args[i]->outlives = outlives;
-        if (i && callable(into->args[i])) { TypeExpr *t = into->args[0]; into->args[0] = into->args[i]; into->args[i] = t; }  /* `Send + Fn()` */
+        if (i && clack_callable(into->args[i])) { TypeExpr *t = into->args[0]; into->args[0] = into->args[i]; into->args[i] = t; }  /* `Send + Fn()` */
     }
 }
 static void type_args(Parser *p, TypeExpr *type) {
@@ -370,14 +368,6 @@ static bool cast_arguments(Parser *p) {
     }
 }
 
-/* A trait that says what can be called: `Fn(A) -> B`, whose arguments are a tuple. */
-static bool callable(const TypeExpr *t) {
-    const char *n = t && t->name ? strrchr(t->name, ':') : NULL;
-    n = n ? n + 1 : t ? t->name : NULL;
-    return n && (!strcmp(n, "Fn") || !strcmp(n, "FnMut") || !strcmp(n, "FnOnce")) && t->arg_count && t->args[0]->kind == TY_TUPLE;
-}
-/* `dyn Fn(A) -> B` or `impl Fn(A) -> B`. */
-static bool to_call(const TypeExpr *t) { return t && (t->kind == TY_DYN || t->kind == TY_IMPL) && t->arg_count && callable(t->args[0]); }
 static TypeExpr *type_inner(Parser *p, bool cast) {
     enter(p);
     TypeExpr *ty = NEW(p, TypeExpr);
@@ -433,7 +423,7 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->span = start;
         trait_list(p, ty);
         if (!ty->arg_count) fail(p, "expected a trait");
-        p->callables += to_call(ty);
+        p->module->callables += clack_to_call(ty);
     } else if (eat(p, TOK_LT)) {  /* `<T as Trait>::Item` */
         ty->kind = TY_ASSOC;
         ty->inner = parse_type(p);
@@ -499,7 +489,7 @@ static void bounds(Parser *p, Item *it, TypeExpr *of) {
     trait_list(p, &all);
     for (int i = 0; i < all.arg_count; ++i) {
         struct Bound b = {of, all.args[i]};
-        p->callables += callable(all.args[i]);
+        p->module->callables += clack_callable(all.args[i]);
         APPEND(p, it->bounds, it->bound_count, b);
     }
 }
@@ -552,22 +542,6 @@ static void where_clause(Parser *p, Item *it) {
         expect(p, TOK_COLON);
         bounds(p, it, of);
     } while (eat(p, TOK_COMMA) && (is_name(kind(p)) || kind(p) == TOK_LABEL || kind(p) == TOK_LT || kind(p) == TOK_AMP || kind(p) == TOK_LBRACKET || kind(p) == TOK_LPAREN));
-}
-/* `x: &impl Trait` is a type parameter without a name. */
-static void unnamed_params(Parser *p, Item *it, TypeExpr *t) {
-    if (!t) return;
-    if (t->kind == TY_IMPL) {
-        char *n = arena_alloc(p->arena, 24); int count = it->generic_count;
-        snprintf(n, 24, "impl%d", it->generic_count + 1);
-        TypeExpr **traits = t->args; int many = t->arg_count;
-        *t = (TypeExpr){.kind = TY_PARAM, .name = n, .span = t->span};
-        APPEND(p, it->generics, it->generic_count, n);
-        APPEND(p, it->generic_defaults, count, (TypeExpr *)NULL);
-        for (int i = 0; i < many; ++i) { struct Bound b = {t, traits[i]}; APPEND(p, it->bounds, it->bound_count, b); }
-        return;
-    }
-    unnamed_params(p, it, t->inner);
-    for (int i = 0; i < t->arg_count; ++i) unnamed_params(p, it, t->args[i]);
 }
 
 static Param parameter(Parser *p, bool closure) {
@@ -1985,77 +1959,6 @@ static bool visibility(Parser *p) {
     }
     return true;
 }
-/* Whether a type parameter is there, or anything that `what` picks out. */
-static int names_param(const TypeExpr *t, const char *n) {
-    if (!t) return 0;
-    int found = (t->kind == TY_PARAM && !strcmp(t->name, n)) + names_param(t->inner, n) + names_param(t->of_trait, n);
-    for (int i = 0; i < t->arg_count; ++i) found += names_param(t->args[i], n);
-    return found;
-}
-static bool gives_unnamed(const TypeExpr *t) {
-    if (!t) return false;
-    if (t->kind == TY_IMPL || to_call(t) || gives_unnamed(t->inner)) return true;
-    for (int i = 0; i < t->arg_count; ++i) if (gives_unnamed(t->args[i])) return true;
-    return false;
-}
-static bool gives_closure(const Item *it, const Expr *a) {
-    while (a && a->kind == EXPR_UNARY) a = a->rhs ? a->rhs : a->lhs;
-    if (!a || a->kind == EXPR_CLOSURE) return a != NULL;
-    for (int i = 0; a->kind == EXPR_IDENT && i < it->param_count; ++i) if (it->params[i].name && !strcmp(it->params[i].name, a->str_val)) {
-        const TypeExpr *t = it->params[i].type;
-        while (t && t->kind == TY_REF) t = t->inner;
-        if (to_call(t)) return true;
-        for (int k = 0; t && t->kind == TY_PARAM && k < it->bound_count; ++k) if (callable(it->bounds[k].trait) && it->bounds[k].of->kind == TY_PARAM && !strcmp(it->bounds[k].of->name, t->name)) return true;
-    }
-    return false;
-}
-/* Whether `it` calls itself in e with a closure, its own or a new one. */
-static bool calls_itself(const Item *it, const Expr *e) {
-    if (!e) return false;
-    const Expr *f = e->kind == EXPR_CALL ? e->callee : NULL;
-    const char *n = e->kind == EXPR_METHOD_CALL ? e->method_name : f && f->path_len ? f->path_segs[f->path_len-1] : f && f->kind == EXPR_IDENT ? f->str_val : NULL;
-    int self = it->param_count && it->params[0].is_self && e->kind == EXPR_METHOD_CALL;
-    if (n && !strcmp(n, it->name) && e->arg_count + self == it->param_count) for (int i = 0; i < e->arg_count; ++i) if (gives_closure(it, e->args[i])) return true;
-    const Expr *parts[] = {e->lhs, e->rhs, e->callee, e->tail_expr, e->cond, e->then_branch, e->else_branch, e->for_iter};
-    for (int i = 0; i < 8; ++i) if (calls_itself(it, parts[i])) return true;
-    for (int i = 0; i < e->arg_count; ++i) if (calls_itself(it, e->args[i])) return true;
-    for (int i = 0; i < e->field_count; ++i) if (calls_itself(it, e->fields[i].value)) return true;
-    for (int i = 0; i < e->stmt_count; ++i) if (calls_itself(it, e->stmts[i]->let_init) || calls_itself(it, e->stmts[i]->expr)) return true;
-    for (int i = 0; i < e->arm_count; ++i) if (calls_itself(it, e->arms[i].guard) || calls_itself(it, e->arms[i].body)) return true;
-    return false;
-}
-/* One rule for closures. A parameter that is only called while the function runs is written out where the function is called, with the closure
- * in its place: it is a TY_FN with the name of its trait. What may stay is a value like any other, and generic.c gives it a type: where a
- * lifetime says so (`impl Fn() + 'static`, `&'a dyn Fn()`), where the function returns such a thing, and where it calls itself. */
-static void with_closures(Parser *p, Item *it) {
-    bool stays = gives_unnamed(it->ret_type) || calls_itself(it, it->body);
-    for (int i = 0; i < it->param_count && !stays; ++i) {
-        TypeExpr *t = it->params[i].type, *sig = NULL;
-        bool outlives = false;
-        while (t && t->kind == TY_REF) { outlives |= t->outlives; t = t->inner; }
-        if (to_call(t)) sig = t->args[0];
-        for (int k = 0; t && t->kind == TY_PARAM && k < it->bound_count; ++k)
-            if (callable(it->bounds[k].trait) && it->bounds[k].of->kind == TY_PARAM && !strcmp(it->bounds[k].of->name, t->name)) sig = it->bounds[k].trait;
-        if (!sig || sig->outlives || outlives) continue;
-        int at = -1;
-        if (t->kind == TY_PARAM) {
-            int named_ = names_param(it->ret_type, t->name);
-            for (int k = 0; k < it->param_count; ++k) named_ += names_param(it->params[k].type, t->name);
-            for (int k = 0; k < it->bound_count; ++k) named_ += names_param(it->bounds[k].trait, t->name) + (it->bounds[k].of->kind != TY_PARAM && names_param(it->bounds[k].of, t->name));
-            for (int k = 0; k < it->generic_count; ++k) if (!strcmp(it->generics[k], t->name)) at = k;
-            if (named_ > 1 || at < 0) continue;  /* of the impl, or part of another type */
-            int left = 0;
-            for (int k = 0; k < it->bound_count; ++k) if (it->bounds[k].of->kind != TY_PARAM || strcmp(it->bounds[k].of->name, t->name)) it->bounds[left++] = it->bounds[k];
-            it->bound_count = left;
-            for (int k = at; k + 1 < it->generic_count; ++k) { it->generics[k] = it->generics[k+1]; it->generic_defaults[k] = it->generic_defaults[k+1]; }
-            --it->generic_count;
-        }
-        *t = (TypeExpr){.kind = TY_FN, .name = strrchr(sig->name, ':') ? strrchr(sig->name, ':') + 1 : sig->name, .span = t->span, .args = sig->args[0]->args, .arg_count = sig->args[0]->arg_count, .inner = sig->inner};
-        it->takes_closure = true;
-        --p->callables;
-    }
-    for (int i = 0; i < it->param_count; ++i) unnamed_params(p, it, it->params[i].type);
-}
 static void function(Parser *p, Item *it) {
     it->kind = ITEM_FN;
     it->name = name(p);
@@ -2095,7 +1998,6 @@ static void function(Parser *p, Item *it) {
         for (int i = 0; i < it->body->stmt_count; ++i) APPEND(p, apart, apart_count, it->body->stmts[i]);
         it->body->stmts = apart; it->body->stmt_count = apart_count;
     }
-    with_closures(p, it);
 }
 
 static void fields(Parser *p, StructField **list, int *count, bool tuple_form) {
@@ -2317,7 +2219,7 @@ static Item *item(Parser *p, bool foreign) {
     default: fail(p, "expected an item declaration");
     }
     p->params = params; p->lifetimes = lifetimes;
-    p->module->abstract |= it->generic_count > 0;
+    if (it->kind != ITEM_FN) p->module->abstract |= it->generic_count > 0;  /* of a function once it is known which of them are closures */
     it->span = through(p, it->span);
     --p->depth;
     return it;
@@ -2373,7 +2275,6 @@ ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
         if (!eat(&p, TOK_SEMI)) top_level(&p);
     }
     if (p.gone) m->item_count = 0;
-    m->abstract |= p.callables > 0;
     for (int i = 0; i < m->array_count; ++i) for (int j = 0; j < m->item_count; ++j) {
         const Item *c = m->items[j];
         if (c->kind == ITEM_CONST && !strcmp(c->name, m->arrays[i]->name) && c->init_expr && c->init_expr->kind == EXPR_INT) m->arrays[i]->array_len = c->init_expr->int_val;

@@ -2352,6 +2352,7 @@ static void traits_of_language(Sema *s) {
     if (clack_lex(s->a,&s->ss->files[id],false,&ts,s->d)) m=clack_parse(s->a,&ts,id,NULL,s->d);
     clack_token_list_free(&ts);
     if (!m) return;
+    clack_closure_params(s->a,&m,1);
     for (int i=0;i<m->item_count;i++) {
         Item *it=m->items[i];
         if ((it->kind!=ITEM_STRUCT && it->kind!=ITEM_ENUM) || (!FIND(struct,it->name) && !FIND(enum,it->name) && !alias_named(s,it->name))) continue;
@@ -2387,6 +2388,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     }
     s.package=0;
     serde_package(&s); s.traits_file=-1;
+    clack_closure_params(arena,out_prog->modules,out_prog->module_count);
     bool abstract=false;
     for (int i=0;i<out_prog->module_count;i++) abstract|=out_prog->modules[i]->abstract;
     if (abstract) traits_of_language(&s);

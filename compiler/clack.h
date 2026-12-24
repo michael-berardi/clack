@@ -619,6 +619,7 @@ typedef struct ModuleAst {
     bool forbid_unsafe;
     bool serde;             /* it names serde_json */
     bool abstract;     /* it has type parameters, traits or the like: generic.c has work to do */
+    int callables;     /* how many `Fn(..)` are in it that are not written out */
 } ModuleAst;
 
 ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
@@ -687,6 +688,10 @@ typedef struct ClosureEnv {
     bool (*own_type)(void *,const char *);           /* this is a type of the program */
     ModuleAst **ready;                               /* what closures.c has in Clack, once it is read */
 } ClosureEnv;
+bool clack_callable(const TypeExpr *t);   /* a trait that says what can be called: `Fn(A) -> B` */
+bool clack_to_call(const TypeExpr *t);    /* `dyn Fn(A) -> B`, `impl Fn(A) -> B` */
+/* Which parameters are closures that are written out where the function is called, for the functions of these modules. */
+void clack_closure_params(Arena *a, ModuleAst **m, int count);
 /* Writes e out as plain code if it is a chain or gives a closure to the library or calls one. False when it is something else. */
 bool clack_expand(const ClosureEnv *env,Expr *e);
 Expr *clack_hold(const ClosureEnv *env,Expr *closure,bool mut,Stmt ***lets,int *count);
