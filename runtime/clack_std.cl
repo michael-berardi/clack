@@ -1682,8 +1682,8 @@ impl Stdio {
     pub fn inherit() -> Stdio { Stdio { how: 1, h: 0 } }
     pub fn null() -> Stdio { Stdio { how: 2, h: 0 } }
     pub fn piped() -> Stdio { Stdio { how: 3, h: 0 } }
-    pub fn from<P: Handle>(from: P) -> Stdio { Stdio { how: 4, h: clack_std_fd_keep(from.handle__()) } }
 }
+impl<P: Handle> From<P> for Stdio { fn from(from: P) -> Stdio { Stdio { how: 4, h: clack_std_fd_keep(from.handle__()) } } }
 impl Drop for Stdio { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
 pub struct Command { program: String, name: String, words: Vec<String>, envs: Vec<String>, bare: bool, dir: String, group: i64, uid: i64, gid: i64, ends: bool, io: Vec<Stdio>, set: Vec<i64>, before: Vec<Box<dyn FnMut() -> Result<(), Error>>> }
@@ -1711,9 +1711,9 @@ impl Command {
     // In the new process, before the program starts: only what a signal handler may do is right there, as in Rust.
     pub fn pre_exec<F: FnMut() -> Result<(), Error> + Send + Sync + 'static>(&mut self, f: F) -> &mut Command { self.before.push(Box::new(f)); self }
     fn hooks(&mut self) -> Result<(), Error> { for i in 0..self.before.len() { (self.before[i])()?; } Ok(()) }
-    pub fn stdin(&mut self, s: Stdio) -> &mut Command { self.io[0] = s; self.set[0] = 1; self }
-    pub fn stdout(&mut self, s: Stdio) -> &mut Command { self.io[1] = s; self.set[1] = 1; self }
-    pub fn stderr(&mut self, s: Stdio) -> &mut Command { self.io[2] = s; self.set[2] = 1; self }
+    pub fn stdin<T: Into<Stdio>>(&mut self, s: T) -> &mut Command { self.io[0] = s.into(); self.set[0] = 1; self }
+    pub fn stdout<T: Into<Stdio>>(&mut self, s: T) -> &mut Command { self.io[1] = s.into(); self.set[1] = 1; self }
+    pub fn stderr<T: Into<Stdio>>(&mut self, s: T) -> &mut Command { self.io[2] = s.into(); self.set[2] = 1; self }
     pub fn get_program(&self) -> &OsStr { std__os(self.program.clone()) }
     pub fn get_args(&self) -> Vec<OsStr> { let mut out: Vec<OsStr> = Vec::new(); for a in self.words.iter() { out.push(std__os(a.clone())); } out }
     pub fn get_current_dir(&self) -> Option<&Path> { if self.dir.is_empty() { None } else { Some(std__path(self.dir.clone())) } }
@@ -3541,6 +3541,9 @@ impl<T> BTreeSet<T> {
     pub fn clear(&mut self) { self.m.clear(); }
     pub fn insert(&mut self, x: T) -> bool { let (there, i) = self.m.place__(&x); if there { return false; } self.m.keys.insert(i, x); self.m.vals.push(true); true }
     pub fn contains<Q: Sorted__<T>>(&self, x: &Q) -> bool { self.m.contains_key(x) }
+    pub fn get<Q: Sorted__<T>>(&self, x: &Q) -> Option<&T> { let (there, i) = self.m.place__(x); if there { Some(&self.m.keys[i]) } else { None } }
+    pub fn take<Q: Sorted__<T>>(&mut self, x: &Q) -> Option<T> { match self.m.remove_entry(x) { Some((k, _)) => Some(k), None => None } }
+    pub fn replace(&mut self, x: T) -> Option<T> { let (there, i) = self.m.place__(&x); if there { return Some(mem__replace(&mut self.m.keys[i], x)); } self.m.keys.insert(i, x); self.m.vals.push(true); None }
     pub fn remove<Q: Sorted__<T>>(&mut self, x: &Q) -> bool { self.m.remove(x).is_some() }
     pub fn first(&self) -> Option<&T> { if self.m.keys.len() == 0 { None } else { Some(&self.m.keys[0]) } }
     pub fn last(&self) -> Option<&T> { let n = self.m.keys.len(); if n == 0 { None } else { Some(&self.m.keys[n - 1]) } }
