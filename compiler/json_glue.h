@@ -87,7 +87,7 @@ typedef struct { StrBuf body,*out; int indent; Drop *drops; bool dead,ending; } 
 /* False when it is there already; else its body goes to `a` until aside_end. */
 static bool aside(CG *g,Aside *a,Glue **list,Text t,Text what,Text sig,Text *name) {
     for (Glue *p=*list;p;p=p->next) if (eq(p->type,t)) { *name=p->name; return false; }
-    *name=fmt(g,"cl_%s_%s_%d",what,mangled(g,t),++g->serial);
+    *name=fmt(g,"cl_%s_%s_%d",what,mangled(g,t),++g->json_fns);
     Glue *p=arena_alloc(&g->mem,sizeof *p);
     *p=(Glue){t,*name,false,*list}; *list=p;
     sb_printf(&g->protos,sig,*name,storage(g,t)); sb_push_str(&g->protos,";\n");
@@ -336,7 +336,7 @@ static Text is_named(CG *g,Text key,Text name,const Attr *attrs,int count) {
 }
 static Text reads_field(CG *g,StructField *f,Text t,Text place) {
     if (!f->read_fn) return reads(g,t,place);
-    Text name=fmt(g,"cl_read_with_%d",++g->serial);
+    Text name=fmt(g,"cl_read_with_%d",++g->json_fns);
     sb_printf(&g->protos,READ_SIG ";\n",name,storage(g,t));
     Aside a={.out=g->out,.indent=g->indent,.drops=g->drops,.dead=g->dead,.ending=g->ending};
     g->indent=0; g->drops=NULL; g->dead=g->ending=false;
@@ -436,7 +436,7 @@ static void reads_fields(CG *g,StructField *f,int n,Text to,Text rules,Text expe
 /* What a variant holds, read from where `in` is, in a function of its own. */
 static Text reads_payload(CG *g,Text t,Item *it,int i) {
     EnumVariant *v=&it->variants[i];
-    Text name=fmt(g,"cl_read_%s_%d",ident(g,v->name),++g->serial),from=fmt(g,"out->u.%s.",ident(g,v->name)),ct=storage(g,t);
+    Text name=fmt(g,"cl_read_in_%s_%d",ident(g,v->name),++g->json_fns),from=fmt(g,"out->u.%s.",ident(g,v->name)),ct=storage(g,t);
     sb_printf(&g->protos,READ_SIG ";\n",name,ct);
     Aside a={.out=g->out,.indent=g->indent,.drops=g->drops,.dead=g->dead,.ending=g->ending};
     g->indent=0; g->drops=NULL; g->dead=g->ending=false;
@@ -506,7 +506,7 @@ static void reads_enum(CG *g,Text t,Item *it) {
     if (tag) {
         line(g,"clack_str_drop(&name);"); line(g,"bool ok = false;");
         line(g,"ClackJsonIn part = clack_jr_%s;",content?"here(in, body)":"part((ClackString){rest.data, rest.len, 0})");
-    } else line(g,"if (kind == '{') {"),g->indent++;
+    } else line(g,"if (kind == '{') {"),g->indent++,line(g,"if (!clack_jr_colon(in)) return false;");
     line(g,"switch (which) {"); g->indent++;
     for (int i=0;i<it->variant_count;i++) {
         EnumVariant *v=&it->variants[i]; bool unit=!v->tuple_count && !v->struct_field_count;
@@ -572,8 +572,8 @@ static Text reader(CG *g,Text t) {
     } else if (result(t)) {
         line(g,"ClackString key;"); line(g,"if (!clack_jr_open(in, '{', \"enum Result\")) return false;");
         line(g,"if (!clack_jr_variant(in, &key)) return false;");
-        line(g,"if (clack_str_eq(key, CLACK_STR(\"Ok\", 2))) { out->is_ok = true; if (!%s) return false; }",reads(g,arg(g,t,0),"out->ok"));
-        line(g,"else if (clack_str_eq(key, CLACK_STR(\"Err\", 3))) { if (!%s) return false; }",reads(g,arg(g,t,1),"out->err"));
+        line(g,"if (clack_str_eq(key, CLACK_STR(\"Ok\", 2))) { out->is_ok = true; if (!clack_jr_colon(in) || !%s) return false; }",reads(g,arg(g,t,0),"out->ok"));
+        line(g,"else if (clack_str_eq(key, CLACK_STR(\"Err\", 3))) { if (!clack_jr_colon(in) || !%s) return false; }",reads(g,arg(g,t,1),"out->err"));
         line(g,"else return clack_jr_unknown(in, \"variant\", key, \"expected `Ok` or `Err`\");"); line(g,"return clack_jr_end_of_enum(in);");
     } else if (generic(t,"Tuple")) {
         int n=0; while (arg(g,t,n)) n++;
@@ -643,8 +643,7 @@ static Value to_json(CG *g,Value x) {
     storage(g,v);
     Value out;
     if (string(got.type)) {
-        Value s=transfer(g,copy(g,val("String",got.code)));
-        out=tmp(g,v,fmt(g,"{ .tag = 3, .u.%s.f0 = %s }",ident(g,"String"),x.fixed?fmt(g,"clack_str_clone(%s)",got.code):s.code));
+        out=tmp(g,v,fmt(g,"{ .tag = 3, .u.%s.f0 = %s }",ident(g,"String"),x.fixed?fmt(g,"clack_str_clone(%s)",got.code):transfer(g,copy(g,val("String",got.code))).code));
         return out;
     }
     if (eq(got.type,"bool")) return tmp(g,v,fmt(g,"{ .tag = 1, .u.%s.f0 = %s }",ident(g,"Bool"),got.code));

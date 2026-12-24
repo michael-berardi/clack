@@ -88,6 +88,7 @@ typedef struct {
     Text at_file;
     struct MirOf { const Item *item; const MirFunc *f; uint32_t asked, reads; /* per parameter; see only_reads() */ } *mir_of; size_t mir_cap;
     Glue *shows, *writers, *readers;
+    int json_fns;       /* how many there are so far; `serial` starts again with each function */
     Span serde_at;      /* the call that needs the reader or writer at hand */
     bool minus;         /* the number at hand has a minus before it */
     Value *shown;       /* what the text being formatted shows, for a width that is one of them */

@@ -2825,8 +2825,18 @@ bool clack_jr_long(ClackJsonIn *in) { return jr_syntax(in, in->pos + 1, "trailin
 /* An enum is text, or an object with one key: its variant. */
 bool clack_jr_no_enum(ClackJsonIn *in) { jr_peek(in); return in->pos >= in->n ? jr_eof(in, "EOF while parsing a value") : jr_syntax(in, in->pos + 1, "expected value"); }
 bool clack_jr_variant(ClackJsonIn *in, ClackString *name) {
-    if (jr_peek(in) == '}') return clack_jr_no_enum(in);
-    return clack_jr_key(in, name) || (!in->kind && clack_jr_no_enum(in));
+    if (jr_peek(in) != '"') return clack_jr_no_enum(in);
+    in->fresh = in->list = false;
+    return jr_text(in, name);
+}
+/* What comes after that name, which is known by now. */
+bool clack_jr_colon(ClackJsonIn *in) {
+    char c = jr_peek(in);
+    in->key_end = in->pos;
+    if (in->pos >= in->n) return jr_eof(in, "EOF while parsing an object");
+    if (c != ':') return jr_syntax(in, in->pos + 1, "expected `:`");
+    ++in->pos;
+    return true;
 }
 bool clack_jr_end_of_enum(ClackJsonIn *in) {
     if (jr_peek(in) == '}') { ++in->pos; --in->depth; return true; }
@@ -2844,6 +2854,7 @@ bool clack_jr_tagged(ClackJsonIn *in, ClackString object, const char *tag, const
             if (found) { ok = clack_jr_twice(&part, tag); break; }
             ok = clack_jr_text(&part, name, "variant identifier");
             in->key_end = (size_t)(object.data - in->s) + part.pos;
+            if (!ok) in->pos = in->key_end;
             if (ok) { *name = clack_str_from_len(name->data, name->len); found = true; }
         } else if (content && clack_str_eq(key, c)) { ok = clack_jr_aside(&part, body); body->cap = found; }
         else if (content) ok = clack_jr_skip(&part);
