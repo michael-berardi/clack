@@ -31,7 +31,7 @@ typedef struct Wait {
     WaitFor what; T *of, *trait, *result; const char *name; Expr *e; Span at; const char *who;
     struct Wait *next;
 } Wait;
-typedef struct Work { Item *fn; T *self; struct Work *next; } Work;
+typedef struct Work { Item *fn; T *self; struct Work *next; const Item *like; const Sub *by; } Work;
 /* `dyn Trait` is an enum of all types that are given as one: the first in a Box, the second by `&`, the third by `&mut`. */
 typedef struct Dyn { T *type; Item *item[3]; T **of; int count; struct Dyn *next; } Dyn;
 typedef struct DynFn { Dyn *of; int way; Item *fn, *like; T *trait; bool built; int seen; struct DynFn *next; } DynFn;
@@ -46,6 +46,7 @@ typedef struct {
     T **trail; int trail_count; bool trailing;
     T ***late; int late_count;                /* types that others still read as they are written: made plain at the very end */
     struct Named { Pattern *p; T *of; } *patterns; int pattern_count;
+    const Item *like; const Sub *by;  /* what the function at hand is a copy of, and for which types */
     struct Untold { Stmt *let; T *type; } *untold; int untold_count;  /* a `let` without a type */
     Dyn *dyns; DynFn *dyn_fns;
     Table names;                              /* those that are taken: `Owner::name`, `::name` */
@@ -420,6 +421,22 @@ static bool several(G *g, T *of, T *trait) {
     for (List *l = get(g, &g->by_trait, last(trait->name)); l && fit < 2; l = l->next) { int mark = g->trail_count; if (match(g, l->im, of, trait)) ++fit; undo(g, mark); }
     return fit > 1;
 }
+/* How many bits a number type has; `usize` and `isize` have 16 for sure where something goes into them, and no fixed number beyond that. */
+static int room(const char *n) { return eq(n + 1, "size") ? 17 : (int)strtol(n + 1, NULL, 10); }
+/* What a String is made from: a `&str` or a `char`. */
+static bool from_text(T *to, T *from) { return is(to, "String") && ((from->kind == TY_REF && text(resolve(from->inner))) || is(from, "char")); }
+static bool widens(T *to, T *from) {
+    if (to->kind != TY_NAMED || from->kind != TY_NAMED || !number(to)) return false;
+    if (is(from, "bool")) return !is_float(to->name);
+    if (is(from, "char")) return is(to, "u32") || is(to, "u64") || is(to, "u128");
+    if (!number(from)) return false;
+    int a = room(to->name), b = room(from->name);
+    if (is_float(from->name)) return is_float(to->name) && a >= b;
+    if (is_float(to->name)) return b < (a == 64 ? 53 : 24);
+    if (a == 17) return b <= (*to->name == *from->name ? 16 : 8) && (*from->name == 'u' || *to->name == 'i');
+    if (b == 17) return false;
+    return *from->name == 'u' ? a > b : *to->name == 'i' && a > b;
+}
 static Answer implements(G *g, T *of, T *trait, Sub **sub, Impl **found) {
     of = resolve(of);
     const char *n = last(trait->name);
@@ -444,6 +461,14 @@ static Answer implements(G *g, T *of, T *trait, Sub **sub, Impl **found) {
         if (s && sub) { a = YES; *sub = s; if (found) *found = l->im; if (of->kind == TY_INFER && !k) unify(g, of, tries[0]); break; }
         if (s) a = YES;
         undo(g, mark);
+    }
+    if (a == NO && (eq(n, "Into") || eq(n, "From")) && trait->arg_count == 1) {  /* what every type has: `From<T> for T`, and `Into` where there is a `From` */
+        T *to = resolve(eq(n, "Into") ? trait->args[0] : of), *from = resolve(eq(n, "Into") ? of : trait->args[0]);
+        int mark = g->trail_count;
+        if (eq(n, "Into") && !is_open(to) && is_open(from) && from->name) { Sub *is; g->trailing = was; a = implements(g, to, named(g, "From", 1, from, NULL), &is, NULL); g->trailing = true; }  /* `f(12)`: the one number it can be made from */
+        else if (is_open(to) || is_open(from)) a = NOT_KNOWN;
+        else if (from_text(to, from) || widens(to, from) || unify(g, to, from)) a = YES;
+        else { undo(g, mark); if (eq(n, "Into")) a = implements(g, to, named(g, "From", 1, from, NULL), sub, found); }
     }
     g->trailing = was; if (!was) g->trail_count = 0;
     --g->deep;
@@ -526,6 +551,17 @@ static Sub *trait_sub(G *g, Item *trait, T *self, T *ref_) {
     T *t = named(g, trait->name, 0, NULL, NULL); t->args = s->types; t->arg_count = s->count; s->trait = t;
     return s;
 }
+/* `p.as_ref()` of a `P: AsRef<Path>`: what the bound says goes for every copy, whatever else the type can do. */
+static T *bound_says(G *g, T *on, const char *trait) {
+    if (!g->like) return NULL;
+    const Item *from[2] = {g->like, g->like->of_impl};
+    on = plain(on);
+    for (int k = 0; k < 2; ++k) for (int i = 0; from[k] && i < from[k]->bound_count; ++i) {
+        T *t = from[k]->bounds[i].trait;
+        if (eq(last(t->name), trait) && t->arg_count && same(g, plain(inst(g, from[k]->bounds[i].of, g->by)), on)) return inst(g, t, g->by);
+    }
+    return NULL;
+}
 static bool find_method(G *g, T *on, const char *name, T *trait, Found *f) {
     on = resolve(on);
     if (is_open(on) && !on->name) return false;
@@ -547,8 +583,8 @@ static bool find_method(G *g, T *on, const char *name, T *trait, Found *f) {
         Sub *s = match(g, im, of, trait);
         if (!s) undo(g, mark);
         if (s && im->trait && im->trait->generic_count && !trait) {  /* which of the impls it is, the types around it say */
-            undo(g, mark); T *any = named(g, im->trait->name, 0, NULL, NULL);
-            for (int q = 0; q < im->trait->generic_count; ++q) { T *o = open(g, NULL); ADD(any->args, any->arg_count, o); }
+            undo(g, mark); T *said = bound_says(g, of, im->trait->name), *any = said ? said : named(g, im->trait->name, 0, NULL, NULL);
+            if (!said) for (int q = 0; q < im->trait->generic_count; ++q) { T *o = open(g, NULL); ADD(any->args, any->arg_count, o); }
             if (several(g, of, any)) { g->trailing = was; if (!was) g->trail_count = 0; if (on->kind == TY_INFER && !k) unify(g, on, of); *f = (Found){member(im->trait, name, ITEM_FN), NULL, im->trait, trait_sub(g, im->trait, on, any), on}; return true; }
             s = match(g, im, of, trait);
         }
@@ -934,9 +970,12 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     Expr *whole_ = callee(e);
     if (is(base, "Box") && !find_method(g, base, n, NULL, &f)) { base = plain(base_through_boxes(g, e, base)); if (box_of(base)) base = box_of(base); }
     if (eq(n, "into") && !e->arg_count) {
-        T *to = want && !is_open(resolve(want)) ? want : NULL;
+        T *to = want && !is_open(resolve(want)) ? want : NULL, *said = to ? NULL : bound_says(g, on, "Into");
+        if (said) to = said->args[0];
         if (!to) { *done = false; return NULL; }
         T *from = resolve(on);
+        if (stand_in(g, plain(from)) && implements(g, from, named(g, "Into", 1, to, NULL), NULL, NULL) == YES) { site(g, e)->what = DO_NOTHING; return to; }  /* only checked: the bound says so */
+        if (is(resolve(to), "String") && is(from, "char")) { site(g, e)->what = DO_NOTHING; e->method_name = e->str_val = "to_string"; return to; }
         if (try_unify(g, from, to) || (text(plain(from)) && text(resolve(to)))) { site(g, e)->what = text(resolve(to)) ? DO_NOTHING : DO_TYPE; if (text(resolve(to))) e->method_name = e->str_val = "to_string"; else site(g, e)->fn = NULL; return to; }
         T *in_box = box_of(to);
         if (in_box && in_box->kind == TY_DYN && text(plain(from))) { struct Site *s = e->site; *e = *boxed_text(g, callee(e)); e->site = s; T *is = infer(g, e, to); coerce(g, e, is, to); return to; }
@@ -1201,6 +1240,7 @@ static T *call(G *g, Expr *e, T *want) {
             if (number(to)) {  /* `i64::from(x)` never loses anything, so it is a cast */
                 Expr *x = e->args[0]; Span at = e->span; struct Site *s = e->site; memset(e, 0, sizeof(*e)); e->kind = EXPR_CAST; e->span = at; e->lhs = x; e->cast_type = to; e->site = s; return to;
             }
+            if (from_text(to, resolve(t))) { Expr *x = e->args[0]; struct Site *s = e->site; *e = *method_expr(g, x, "to_string", NULL, e->span); e->site = s; return to; }
             if (try_unify(g, t, to)) { Expr *x = e->args[0]; struct Site *s = e->site; *e = *x; if (s) e->site = s; return to; }
         }
         if (eq(n, "deserialize") && e->arg_count == 1 && trait_named(g, "Deserializer") && resolve(on)->kind != TY_INFER && !find_method(g, on, n, trait, &found)) {
@@ -1622,7 +1662,7 @@ static Expr *copy_expr(G *g, Expr *e, const Sub *s, bool free_) {
     if (e->field_count) { n->fields = arena_alloc(g->a, sizeof(FieldInit) * (size_t)e->field_count); for (int i = 0; i < e->field_count; ++i) { n->fields[i] = e->fields[i]; n->fields[i].value = copy_expr(g, e->fields[i].value, s, free_); } }
     if (e->stmt_count) { n->stmts = arena_alloc(g->a, sizeof(Stmt *) * (size_t)e->stmt_count); for (int i = 0; i < e->stmt_count; ++i) n->stmts[i] = copy_stmt(g, e->stmts[i], s, free_); }
     if (e->arm_count) n->arms = arena_alloc(g->a, sizeof(MatchArm) * (size_t)e->arm_count);
-    for (int i = 0; i < e->arm_count; ++i) n->arms[i] = (MatchArm){copy_pattern(g, e->arms[i].pat, s), copy_expr(g, e->arms[i].guard, s, free_), copy_expr(g, e->arms[i].body, s, free_), e->arms[i].span};
+    for (int i = 0; i < e->arm_count; ++i) n->arms[i] = (MatchArm){copy_pattern(g, e->arms[i].pat, s), copy_expr(g, e->arms[i].guard, s, free_), copy_expr(g, e->arms[i].body, s, free_), e->arms[i].span, e->arms[i].check_only};
     n->cast_type = inst(g, e->cast_type, s); n->closure_ret = inst(g, e->closure_ret, s);
     if (e->closure_param_count) { n->closure_params = arena_alloc(g->a, sizeof(Param) * (size_t)e->closure_param_count); for (int i = 0; i < e->closure_param_count; ++i) { n->closure_params[i] = e->closure_params[i]; n->closure_params[i].type = inst(g, e->closure_params[i].type, s); } }
     if (e->on_type) { n->on_type = inst(g, e->on_type, s); if (e->on_type->of_trait) { T *t = NEW(T); *t = *resolve(n->on_type); t->of_trait = inst(g, e->on_type->of_trait, s); n->on_type = t; } }
@@ -1743,7 +1783,7 @@ static Item *owner_impl(G *g, const char *type_name) {
     return *at;
 }
 static void work(G *g, Item *fn, T *self) {
-    Work *w = NEW(Work); *w = (Work){fn, self, NULL};
+    Work *w = NEW(Work); *w = (Work){.fn = fn, .self = self};
     if (g->last) g->last->next = w; else g->first = w;
     g->last = w;
 }
@@ -1797,7 +1837,7 @@ static Item *fn_copy(G *g, Item *like, Sub *s, T *self, bool no_body, const char
     } else n->body = copy_expr(g, like->body, top, self && !method);
     if (method) { Item *im = owner_impl(g, owner); ADD(im->methods, im->method_count, n); }
     ADD(g->fns, g->fn_count, n);
-    work(g, n, self);
+    work(g, n, self); g->last->like = like; g->last->by = top;
     return n;
 }
 static Item *dyn_fn(G *g, T *of, int way, Item *like, T *trait) {
@@ -2039,11 +2079,11 @@ static void dispatch(G *g) {
     for (Dyn *d = g->dyns; d; d = d->next) for (int way = 0; way < 3; ++way) {
         Item *it = d->item[way];
         if (!it) continue;
-        it->variants = NULL; it->variant_count = 0;
-        for (int i = 0; i < d->count; ++i) { EnumVariant v = {.name = fmt(g, "V%d", i), .span = it->span}; ADD(v.tuple_types, v.tuple_count, given_as(g, d, i, way)); ADD(it->variants, it->variant_count, v); }
+        it->variants = NULL; it->variant_count = 0; bool real = false;
+        for (int i = 0; i < d->count; ++i) { EnumVariant v = {.name = fmt(g, "V%d", i), .span = it->span, .check_only = only_checked(g, d->of[i])}; real |= !v.check_only; ADD(v.tuple_types, v.tuple_count, given_as(g, d, i, way)); ADD(it->variants, it->variant_count, v); }
         static const struct { int way, of; const char *name; } more[] = {{1, 0, "OfBox"}, {1, 2, "OfMut"}, {2, 0, "OfBox"}, {2, 2, "Again"}};
-        for (int i = 0; i < 4; ++i) if (more[i].way == way && d->item[more[i].of]) { EnumVariant v = {.name = (char *)more[i].name, .span = it->span}; ADD(v.tuple_types, v.tuple_count, ref(g, named(g, d->item[more[i].of]->name, 0, NULL, NULL), way == 2)); ADD(it->variants, it->variant_count, v); }
-        if (!it->variant_count) { EnumVariant v = {.name = "None_", .span = it->span}; ADD(it->variants, it->variant_count, v); }
+        for (int i = 0; i < 4; ++i) if (more[i].way == way && d->item[more[i].of]) { real = true; EnumVariant v = {.name = (char *)more[i].name, .span = it->span}; ADD(v.tuple_types, v.tuple_count, ref(g, named(g, d->item[more[i].of]->name, 0, NULL, NULL), way == 2)); ADD(it->variants, it->variant_count, v); }
+        if (!real) { EnumVariant v = {.name = "None_", .span = it->span}; ADD(it->variants, it->variant_count, v); }
     }
     for (DynFn *f = g->dyn_fns; f; f = f->next) {
         if (f->built) continue;
@@ -2058,7 +2098,7 @@ static void dispatch(G *g) {
                 Item *to = f->of->item[eq(v->name, "OfBox") ? 0 : 2], *fn = dyn_fn(g, f->of->type, eq(v->name, "OfBox") ? 0 : 2, f->like, f->trait);
                 (void)to; body = arm_body(g, f, fn->name, name_expr(g, "x__", at)); body->known = f->fn->ret_type ? f->fn->ret_type : unit(g);
             }
-            MatchArm arm = {.pat = p, .body = body, .span = at}; ADD(m->arms, m->arm_count, arm);
+            MatchArm arm = {.pat = p, .body = body, .span = at, .check_only = v->check_only}; ADD(m->arms, m->arm_count, arm);
         }
         f->fn->body = node(g, EXPR_BLOCK, at); f->fn->body->tail_expr = m;
         work(g, f->fn, self);
@@ -2066,7 +2106,7 @@ static void dispatch(G *g) {
 }
 static void drain(G *g) {
     for (;;) {
-        while (g->first && g->d->error_count < 200) { Work *w = g->first; g->first = w->next; if (!g->first) g->last = NULL; if (w->fn->body) function(g, w->fn, w->self); }
+        while (g->first && g->d->error_count < 200) { Work *w = g->first; g->first = w->next; if (!g->first) g->last = NULL; if (w->fn->body) { g->like = w->like; g->by = w->by; function(g, w->fn, w->self); g->like = NULL; } }
         g->first = g->last = NULL;
         if (g->d->error_count || (!needed(g) && !g->first)) return;
     }
@@ -2470,6 +2510,14 @@ void clack_generics_checked(Arena *arena, SemaProgram *p, MirProgram *mir) {
     for (int i = 0; i < mir->func_count; ++i) if (!mir->funcs[i].ast_item->check_only) mir->funcs[k++] = mir->funcs[i];
     mir->func_count = k;
     for (int i = 0; i < p->impl_count; ++i) p->all_impls[i]->method_count = kept(p->all_impls[i]->methods, p->all_impls[i]->method_count);
+    /* Types that were only checked with leave the `dyn` enums, too. */
+    for (int i = 0; i < p->enum_count; ++i) { Item *it = p->all_enums[i]; int n = 0; for (int j = 0; j < it->variant_count; ++j) if (!it->variants[j].check_only) it->variants[n++] = it->variants[j]; it->variant_count = n; }
+    for (int i = 0; i < p->fn_count; ++i) {
+        Expr *m = p->all_fns[i]->body ? p->all_fns[i]->body->tail_expr : NULL; int n = 0;
+        if (!m || m->kind != EXPR_MATCH) continue;
+        for (int j = 0; j < m->arm_count; ++j) if (!m->arms[j].check_only) m->arms[n++] = m->arms[j];
+        m->arm_count = n;
+    }
     p->fn_count = kept(p->all_fns, p->fn_count); p->struct_count = kept(p->all_structs, p->struct_count);
     p->enum_count = kept(p->all_enums, p->enum_count); p->const_count = kept(p->all_consts, p->const_count);
     clack_index_names(arena, p);
