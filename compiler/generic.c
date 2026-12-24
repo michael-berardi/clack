@@ -2489,6 +2489,8 @@ static void let_later(G *g, Expr *in, int at) {
     T *kept = open(g, NULL); kept->of_trait = named(g, "Future", 0, NULL, NULL);
     if (some) later_(g, e, kept);
 }
+/* Whether one of the names since `before` has a value of its own that cannot be copied. */
+static bool binds_own(G *g, Env *before) { for (Env *v = g->env; v && v != before; v = v->up) { T *t = resolve(v->type); if (t && t->kind != TY_REF && !is_open(t) && !copies(g, t)) return true; } return false; }
 static T *block(G *g, Expr *e, T *want) {
     Env *save = g->env; T *t = NULL; bool never = false;
     for (int i = 0; i < e->stmt_count; ++i) {
@@ -2504,7 +2506,8 @@ static T *block(G *g, Expr *e, T *want) {
             if (!to && s->let_init && s->let_pat && s->let_pat->kind == PAT_IDENT) { struct Untold u = {s, v}; ADD(g->untold, g->untold_count, u); }
             if (s->let_init && s->let_init->kind == EXPR_STR && !s->let_mut && !to) { T *l = NEW(T); *l = *resolve(v); l->lasts = true; v = l; }
             if (!v) { v = s->let_type = open(g, NULL); ADD(g->late, g->late_count, &s->let_type); }
-            pattern(g, s->let_pat, to ? to : v);
+            Env *bare = g->env; pattern(g, s->let_pat, to ? to : v);
+            if (s->let_init && s->let_init->starred && s->let_pat && s->let_pat->kind != PAT_IDENT && binds_own(g, bare)) out_of_box(g, s->let_init);
         } else if (s->expr) {
             infer(g, s->expr, NULL);
             never |= s->expr->kind == EXPR_RETURN || s->expr->kind == EXPR_BREAK || s->expr->kind == EXPR_CONTINUE;
@@ -2820,10 +2823,10 @@ static T *infer_any(G *g, Expr *e, T *want) {
     case EXPR_MATCH: {
         Expr *over = e->cond ? e->cond : e->lhs;
         a = infer(g, over, NULL); a = through_boxes(g, e->cond ? &e->cond : &e->lhs, a); T *all = want;
-        T **gave = arena_alloc(g->a, sizeof(T *) * (size_t)(e->arm_count + 1)); Expr **bodies = arena_alloc(g->a, sizeof(Expr *) * (size_t)(e->arm_count + 1));
+        bool own_ = false; T **gave = arena_alloc(g->a, sizeof(T *) * (size_t)(e->arm_count + 1)); Expr **bodies = arena_alloc(g->a, sizeof(Expr *) * (size_t)(e->arm_count + 1));
         for (int i = 0; i < e->arm_count; ++i) {
             Env *save = g->env; MatchArm *arm = &e->arms[i];
-            pattern(g, arm->pat, a);
+            pattern(g, arm->pat, a); own_ |= binds_own(g, save);
             if (arm->guard) infer(g, arm->guard, named(g, "bool", 0, NULL, NULL));
             b = infer(g, arm->body, !want && (lent_number(all) || lent_text(all)) ? NULL : all);
             if (all && want) coerce(g, arm->body, b, want); else if (all && !ends(arm->body)) { if (lent_text(all) && lent_text(b)) { if (!same(g, all, b)) all = ref(g, named(g, "str", 0, NULL, NULL), false); } else meet(g, b, all); }
@@ -2831,6 +2834,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
             gave[i] = b; bodies[i] = arm->body;
             g->env = save; solve(g);
         }
+        over = e->cond ? e->cond : e->lhs; if (own_ && over->starred) out_of_box(g, over);  /* `match *b { P { a, .. } => .. }` */
         if (!want && all) all = level(g, bodies, gave, e->arm_count, all);
         return all ? all : open(g, NULL);
     }

@@ -15,7 +15,7 @@ typedef const char *Text;
  * for as long as this name is known: it is read in place, and copied only for a new owner. */
 /* `seen`: it belongs to somebody else and is looked at where it is. 2: a name that points into what is behind a `&`; what is made
  * of it is a copy, never another name for the same. */
-typedef struct { Text type, code; bool movable, given, fixed; unsigned char seen; bool param, views; } Value;  /* `views`: every text in it is a part of another (views.h) */
+typedef struct { Text type, code; bool movable, given, fixed; unsigned char seen; bool param, views, boxed; } Value;  /* `views`: every text in it is a part of another (views.h); `boxed`: a part of what is in a Box that is held here */
 typedef struct Drop {
     Value value;
     struct Drop *next;
@@ -907,7 +907,7 @@ static Value copy_as(CG *g,Value x,int how) {
 static Value copy(CG *g,Value x) { return copy_as(g,x,LOOK); }
 /* Detach a value for a new owner. Clone lvalues before destroying the old
  * destination, including on self-assignment and assignments from a field. */
-static bool in_reach(Value x) { return !strchr(x.code,'*') && !strchr(x.code,'(') && !strchr(x.code,'['); }  /* a variable, or a part of one: not something behind a reference */
+static bool in_reach(Value x) { return x.boxed || (!strchr(x.code,'*') && !strchr(x.code,'(') && !strchr(x.code,'[')); }  /* a variable, or a part of one: not something behind a reference */
 static Value transfer(CG *g,Value x) {
     if (!managed(g,x.type) || x.fixed) return x;
     if (!x.movable && one_only(g,x.type)) {
@@ -1213,7 +1213,7 @@ static Value reading(CG *g,Expr *e,Text t,bool quiet) {
     Value x=eval(g,e,t);
     if (!t || *t!='&') x=deref(g,x);
     /* What is taken is taken now: what comes after it may give the variable a new value. */
-    if (!x.movable && known(t) && *t!='&' && in_reach(x) && one_only(g,x.type)) x.movable=true;
+    if (!x.movable && (x.boxed || (known(t) && *t!='&')) && in_reach(x) && one_only(g,x.type)) x.movable=true;
     if (x.movable && !quiet && !starts(x.code,"cl_t")) { Value v=tmp(g,x.type,x.code); v.given=x.given; zero(g,x); return v; }
     return x.movable || quiet?x:copy(g,x);
 }
@@ -2193,6 +2193,7 @@ static Value own_call(CG *g,Expr *e,Text n,Text want);
 static Value drop_now(CG *g,Expr *e) {
     Value x=expr(g,e->args[0],NULL);
     if (e->args[0]->kind==EXPR_IDENT) x=given_up(g,x);
+    if (x.boxed && !x.movable) x.movable=true;
     if (x.movable) x=track(g,transfer(g,x)),x.movable=true;
     if (x.movable) { drop(g,x); zero(g,x); } else discard(g,x);
     return unit();
@@ -3171,6 +3172,29 @@ static Value macro_call(CG *g,Expr *e,Text expected) {
     return unit();
 }
 
+/* The type of a place, from the variable it starts with. */
+static Text held_type(CG *g,Expr *e) {
+    if (!e) return NULL;
+    if (e->kind==EXPR_IDENT && !e->names_item) return lookup(g->vars,path(g,e)).type;
+    if (e->kind==EXPR_INDEX) { Text t=held_type(g,e->lhs); return generic(t,"Vec")?arg(g,t,0):NULL; }
+    if (e->kind!=EXPR_FIELD) return NULL;
+    Text t=held_type(g,operand(e)); Item *it=t && *t!='&'?user_type(g,t):NULL; StructField *f=it?field(it->fields,it->field_count,e->method_name?e->method_name:last(path(g,e))):NULL;
+    return f?type(g,f->type):NULL;
+}
+/* `b.v[0].a.b` of a variable b that is a Box: it can be taken out of there, as Rust allows for a Box alone. */
+static bool in_a_box(CG *g,Expr *e) {
+    bool box=false;
+    for (;;) {
+        while (e && e->kind==EXPR_FIELD) e=operand(e);
+        if (!e || e->kind!=EXPR_INDEX) break;
+        Expr *list=e->lhs,*b=list && list->kind==EXPR_FIELD?operand(list):NULL; if (!b) return false;
+        Text t=held_type(g,b); Item *it=t?user_type(g,t):NULL;
+        if (!it || !eq(it->source_name,"Box") || !g->p || it->span.file_id==0) return false;
+        box=true; e=b;
+    }
+    if (!box || !e || e->kind!=EXPR_IDENT || e->names_item) return false;
+    Value v=lookup(g->vars,path(g,e)); return v.code && v.type && *v.type!='&' && !v.seen;
+}
 static Value field_expr(CG *g,Expr *e) {
     Value x=deref(g,expr(g,operand(e),NULL));
     Text t=x.type,n=e->method_name?e->method_name:last(path(g,e));
@@ -3196,7 +3220,9 @@ static Value field_expr(CG *g,Expr *e) {
         }
         ft=eq(cn,"ok")?"bool":eq(cn,"status")?"i64":"String";
     } else if (eq(n,"len")) ft="usize";
-    return owned_by(x,val(prefer(ft,"i64"),fmt(g,"%s.%s",x.code,cn)));
+    Value out=owned_by(x,val(prefer(ft,"i64"),fmt(g,"%s.%s",x.code,cn)));
+    if (strchr(x.code,'[') && one_only(g,out.type)) out.boxed=in_a_box(g,e);
+    return out;
 }
 /* `i`, `i + 2`, `i - 1`, `i as usize`: a variable and what is added to it. */
 static Expr *index_var(Expr *e,int64_t *plus) {
