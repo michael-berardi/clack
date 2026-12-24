@@ -27,6 +27,7 @@
 
 /* Internal tool and artifact helpers implemented alongside the CAS. */
 bool clack_executable_path(char *, size_t);
+bool clack_compiler_id(char [65]);
 enum { SPAWN_ERRORS, SPAWN_MERGE_ERRORS, SPAWN_DROP_ERRORS };
 int clack_spawn(const char *const *, StrBuf *, int, bool);
 bool clack_cwd(char *, size_t);
@@ -1403,7 +1404,7 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
         }
         find_quick(&b);
         char exe[PATH_CAP];
-        if (!clack_executable_path(exe, sizeof(exe)) || !clack_sha256_file_hex(exe, b.compiler_sha)) {
+        if (!(req->evidence_path ? clack_executable_path(exe, sizeof(exe)) && clack_sha256_file_hex(exe, b.compiler_sha) : clack_compiler_id(b.compiler_sha))) {  /* evidence names the file itself */
             complain("cannot hash compiler executable", "clack"); goto done;
         }
     }
