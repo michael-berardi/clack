@@ -636,8 +636,9 @@ static Item *function(CG *g,Text n) {
     int at=clack_named(&g->p->fns,n);
     Item *it=at<0?extern_fn(g,n):g->p->all_fns[at];
     if (it && !owner_of(g,it)) return it;
-    for (int i=clack_named(&g->p->fns,last(n));i>=0;i=g->p->fns.next[i]) if (!owner_of(g,g->p->all_fns[i])) return g->p->all_fns[i];
-    return extern_fn(g,last(n));
+    bool iter=!strncmp(n,"iter::",6) || !strncmp(n,"std::iter::",11);  /* `std::iter::once(x)` is never a function `once` that somebody else has */
+    for (int i=clack_named(&g->p->fns,last(n));i>=0;i=g->p->fns.next[i]) if (!owner_of(g,g->p->all_fns[i]) && !(iter && !eq(last(g->p->all_fns[i]->module?g->p->all_fns[i]->module:""),"iter"))) return g->p->all_fns[i];
+    return iter?NULL:extern_fn(g,last(n));
 }
 /* A function as its author would write it, for test and benchmark reports. */
 static Text shown_name(CG *g,Item *fn) {
@@ -2486,6 +2487,12 @@ static Value named(CG *g,Expr *e,Text want) {
         if (!fn) { fn=function(g,full); owner=NULL; }
         if (fn) return user_call(g,e,fn,owner,val(NULL,NULL));
         if (eq(full,"drop") && e->arg_count==1) return drop_now(g,e);
+        if ((eq(full,"iter::once") && e->arg_count==1) || (eq(full,"iter::empty") && !e->arg_count) || (eq(full,"iter::repeat_n") && e->arg_count==2)) {  /* handed to a function as it is, and no part of a chain: a list */
+            Expr *list=arena_alloc(&g->mem,sizeof *list); *list=*e; list->callee=list->lhs=NULL;
+            if (e->arg_count==2) { list->kind=EXPR_ARRAY_REPEAT; list->lhs=e->args[0]; list->rhs=e->args[1]; list->args=NULL; list->arg_count=0; }
+            else { list->kind=EXPR_MACRO_CALL; list->method_name=list->str_val="vec"; list->path_len=0; }
+            return expr(g,list,want);
+        }
         for (int i=0;i<g->p->module_count;i++) {
             ModuleAst *m=g->p->modules[i];
             for (int j=0;j<m->item_count;j++) {
