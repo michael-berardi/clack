@@ -2293,7 +2293,10 @@ impl<T> Mutex<T> {
 }
 impl<T> Drop for Mutex<T> { fn drop(&mut self) { clack_std_lock_drop(self.m); } }
 impl<T: Default> Default for Mutex<T> { fn default() -> Mutex<T> { Mutex::new(Default::default()) } }
-impl<T: Debug> Debug for Mutex<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.debug_struct("Mutex").field("data", &self.v[0]).field("poisoned", &self.is_poisoned()).finish_non_exhaustive() } }
+impl<T: Debug> Debug for Mutex<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> {
+    let poisoned = self.is_poisoned(); let mut d = f.debug_struct("Mutex");  // looks only when nobody writes there
+    match self.try_lock() { Ok(g) => { d.field("data", &g.v[0]); } Err(TryLockError::Poisoned(e)) => { let g = e.into_inner(); d.field("data", &g.v[0]); } Err(TryLockError::WouldBlock) => { d.field("data", &"<locked>"); } }
+    d.field("poisoned", &poisoned).finish_non_exhaustive() } }
 
 #[pointer]
 #[lent]
@@ -2319,7 +2322,10 @@ impl<T> RwLock<T> {
 }
 impl<T> Drop for RwLock<T> { fn drop(&mut self) { clack_std_lock_drop(self.m); } }
 impl<T: Default> Default for RwLock<T> { fn default() -> RwLock<T> { RwLock::new(Default::default()) } }
-impl<T: Debug> Debug for RwLock<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.debug_struct("RwLock").field("data", &self.v[0]).field("poisoned", &self.is_poisoned()).finish_non_exhaustive() } }
+impl<T: Debug> Debug for RwLock<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> {
+    let poisoned = self.is_poisoned(); let mut d = f.debug_struct("RwLock");  // looks only when nobody writes there
+    match self.try_read() { Ok(g) => { d.field("data", &g.v[0]); } Err(TryLockError::Poisoned(e)) => { let g = e.into_inner(); d.field("data", &g.v[0]); } Err(TryLockError::WouldBlock) => { d.field("data", &"<locked>"); } }
+    d.field("poisoned", &poisoned).finish_non_exhaustive() } }
 
 pub struct WaitTimeoutResult { out: bool }
 impl WaitTimeoutResult { pub fn timed_out(&self) -> bool { self.out } }

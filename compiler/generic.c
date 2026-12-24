@@ -1959,7 +1959,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         if (taken && (base->arg_count < 2 || !json_value(g, base->args[1]))) break;
         if (eq(n, "last") && walks(g, callee(e)) && !(callee(e)->kind == EXPR_METHOD_CALL && eq(name_of(callee(e)), "iter"))) break;  /* the last that comes */
         if ((!taken && told && !is_open(told) && told->kind != TY_REF && strncmp(lending[i].fn, "option_", 7)) || (e->arg_count && e->args[0]->kind == EXPR_RANGE)) break;  /* a copy is asked for */
-        if (e->arg_count && !strncmp(lending[i].fn, "option_", 7)) { e->method_name = e->str_val = (char *)lending[i].fn; return method_on(g, e, on, want, done); }
+        if (e->arg_count && !strncmp(lending[i].fn, "option_", 7)) { e->method_name = e->str_val = (char *)lending[i].fn; return method_on(g, e, opened ? base : on, want, done); }
         Expr *of = callee(e), *f_ = name_expr(g, lending[i].fn, e->span); f_->names_item = true; struct Site *s = e->site; Span at = e->span; Expr *arg = e->arg_count ? e->args[0] : NULL, *second = e->arg_count > 1 ? e->args[1] : NULL;
         if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, lending[i].mut, of); lent->known = ref(g, base, lending[i].mut); of = lent; }
         memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->callee = f_; e->span = at; e->site = s; ADD(e->args, e->arg_count, of); if (arg) ADD(e->args, e->arg_count, arg); if (second) ADD(e->args, e->arg_count, second);
