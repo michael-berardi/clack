@@ -68,6 +68,7 @@ typedef struct {
     bool serde; /* the program names serde_json */
     int traits_file;
     Item **types; int type_count; /* structs, enums and aliases, once packages give some the same name */
+    Item **declared; int declared_count;  /* C functions that are declared twice, two by two */
 } Sema;
 /* The types of serde_json by the name that a reader knows. */
 static const char *as_known(Sema *s,const char *text) {
@@ -223,7 +224,10 @@ static void function(Sema *s, ModuleAst *m, Item *f, bool external, bool axiom) 
             const char *mount=s->packages->v[f->package].mount; size_t size=strlen(f->name)+strlen(mount)+3;
             if (!f->link_name) f->link_name=f->name;
             f->name=arena_alloc(s->a,size); snprintf(f->name,size,"%s__%s",f->source_name,mount); f->c_name=f->name;
-        } else if (other && other->package==f->package) { if (same_signature(s,other,f) && other->is_variadic==f->is_variadic) return; duplicate(s,f->span,f->name); }
+        } else if (other && other->package==f->package) {  /* what the names of its types stand for is known later: see declared_alike() */
+            Item **more=arena_alloc(s->a,sizeof(Item *)*(size_t)(s->declared_count+2)); if (s->declared_count) memcpy(more,s->declared,sizeof(Item *)*(size_t)s->declared_count);
+            more[s->declared_count++]=other; more[s->declared_count++]=f; s->declared=more; return;
+        }
         else if (other && !same_signature(s,other,f)) duplicate(s,f->span,f->name);
         ADD(p->all_extern_fns,p->extern_fn_count,f);
     } else ADD(p->all_fns,p->fn_count,f);
@@ -645,6 +649,8 @@ static bool shared_way(const char *t) {
 /* Of two branches with references of one kind, the type that says more; of a `&` and a `&mut`, the `&`. One that never ends (`!`) says
  * nothing about the other. */
 static bool two_texts(char *a,char *b) { return a && b && ((!strcmp(a,"&String") && !strcmp(b,"&str")) || (!strcmp(a,"&str") && !strcmp(b,"&String"))); }  /* a `&String` and a `&str` */
+/* A name that a pattern gives through a `&` is seen here as what it refers to: next to a real `&` to the same it is one as well. */
+static bool also_ref(const Expr *e,char *t,char *other) { return t && other && *t!='&' && *other=='&' && strncmp(other,"&mut ",5) && eq(deref(other),t) && refers(e); }
 static char *joined(Sema *s,char *a,char *b) {
     if (eq(b,"!")) return a;
     if (two_texts(a,b)) return "&str";
@@ -1785,6 +1791,15 @@ static bool writable(Sema *s,Expr *e) {
     Item *c=named_const(s,e,ename(e));
     return c && c->kind==ITEM_STATIC;
 }
+/* A variable, or a part of one, that was not made with `mut`. What the compiler writes itself has names of its own. */
+static bool never_mut(Sema *s,Expr *e) {
+    if (!e || !e->resolved_type || eq(e->resolved_type,"_") || !strncmp(e->resolved_type,"&mut ",5) || !strncmp(e->resolved_type,"refmut_",7)) return false;  /* it is lent on: `visit(f)` of an `f: &mut dyn FnMut()` */
+    Expr *root=e; while (root && (root->kind==EXPR_FIELD || root->kind==EXPR_INDEX)) root=root->lhs?root->lhs:root->callee;
+    if (!root || (root->kind!=EXPR_IDENT && root->kind!=EXPR_PATH) || root->path_len>1 || root->names_item) return false;
+    const char *n=ename(root); if (!n || strchr(n,'\'') || strchr(n,'%')) return false;
+    for (Binding *b=s->env;b;b=b->next) if (eq(b->name,n)) return !writable(s,e);
+    return false;
+}
 /* The other arms of such a match share what the closure gives; only what is put around that is new. */
 static void known_later(Expr *e) {
     if (!e || e->resolved_type) return;
@@ -1820,6 +1835,8 @@ static char *infer(Sema *s,Expr *e) {
         a=visit(s,operand(e));
         if (e->op==TOK_AMP && e->is_mut_ref && behind_shared(s,operand(e)))
             error(s,"CL3008",e->span,"cannot be changed through a shared reference","A &mut needs a mutable reference all the way.");
+        else if (e->op==TOK_AMP && e->is_mut_ref && !s->too_deep && never_mut(s,operand(e)))
+            error(s,"CL3008",e->span,"`&mut` of what is not `mut`","Use let mut or a mutable reference.");
         if (e->op==TOK_AMP) return wrap(s,e->is_mut_ref?"&mut ":"&",a,"");
         if (e->op==TOK_STAR && a==ADDRESS) { clack_no_star(s->d,e); return "_"; }
         if (e->op==TOK_STAR) return deref(a);
@@ -1944,6 +1961,7 @@ static char *infer(Sema *s,Expr *e) {
         if (!e->else_branch) return "()";
         if (integer(b) && gives_literal(e->then_branch) && !gives_literal(e->else_branch)) { check_type(s,e->then_branch,b,a); return b; }
         if (b && *b=='&' && !eq(a,b) && integer(deref(b)) && lent_literal(s,e->then_branch,b)) a=e->then_branch->resolved_type;
+        if (also_ref(e->then_branch,a,b)) a=b;
         if (!two_texts(a,b)) check_type(s,e->else_branch,a,b);
         return joined(s,a,b);
     case EXPR_MATCH: {
@@ -1964,6 +1982,8 @@ static char *infer(Sema *s,Expr *e) {
             }
             open&=!integer(body) || gives_literal(arm->body);
             if (*body=='&' && *b=='&' && !eq(b,body) && integer(deref(body))) { bool all=true; for (int k=0;k<i;k++) all&=lent_literal(s,e->arms[k].body,body); if (all) b=body; }
+            bool lent=*body=='&' && *b!='&' && *b!='!'; for (int k=0;k<i && lent;k++) lent=eq(e->arms[k].body->resolved_type,"!") || also_ref(e->arms[k].body,b,body);
+            if (lent) b=body;
             if (!two_texts(b,body)) check_type(s,arm->body,b,body);
             b=joined(s,b,body);
             s->env=save;
@@ -2120,7 +2140,10 @@ static bool closure_any_own(void *at,const char *n) {
     return false;
 }
 static bool closure_own(void *at,const char *n,Expr *on) {
-    Sema *s=at; bool vague=false; char *t=closure_type(at,on);
+    Sema *s=at; bool vague=false; Expr *root=on;
+    while (root && (root->kind==EXPR_METHOD_CALL || root->kind==EXPR_FIELD || root->kind==EXPR_UNARY || root->kind==EXPR_INDEX)) root=root->callee?root->callee:root->lhs?root->lhs:root->rhs;
+    if (root && root->kind==EXPR_IDENT && root->str_val && strchr(root->str_val,'\'') && !bound(s,root->str_val)) return false;  /* a name of a loop that is still being written: generic.c has said so of a type of the program */
+    char *t=closure_type(at,on);
     char *of=t; while (of && *of=='&') of=deref(of);
     return !(unknown(of) && !type_named(s,of)) && named_method(s,n,t,&vague)!=NULL;
 }
@@ -2471,6 +2494,9 @@ static void uses_exist(Sema *s) {
         if (!there) error(s,"CL3005",u->span,"this package has nothing of this name",n);
     }
 }
+static void declared_alike(Sema *s) {
+    for (int i=0;i<s->declared_count;i+=2) if (!same_signature(s,s->declared[i],s->declared[i+1])) duplicate(s,s->declared[i+1]->span,s->declared[i+1]->name);
+}
 static void one_name_each(Sema *s) {
     sync_types(s);
     types_of_packages(s);
@@ -2735,7 +2761,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     if (abstract) traits_of_language(&s,methods);
     ordering(&s);
     unique_names(&s);
-    one_name_each(&s); uses_exist(&s);
+    one_name_each(&s); declared_alike(&s); uses_exist(&s);
     serde_names(&s);
     if (abstract && !diags->error_count) {
         const GenericHost host={&s,generic_fn,generic_const,generic_c,s.aliases};

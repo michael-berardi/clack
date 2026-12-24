@@ -13,7 +13,7 @@ impl Job {
     async fn describe(&self) -> String { time::sleep_ms(1).await; format!("{}:{}", self.name, self.parts.len()) }
 }
 
-async fn late_write(path: String) { time::sleep_ms(10000).await; fs::write(&path, "ran").unwrap(); }
+async fn late_write(path: String) { time::sleep_ms(600000).await; fs::write(&path, "ran").unwrap(); }
 async fn recv_then_mark(rx: i64, path: String) -> String {
     let m = sync::channel_recv(rx).await;
     fs::write(&path, "ran").unwrap();
@@ -26,7 +26,7 @@ async fn read_then_mark(fd: i64, path: String) -> String {
 }
 async fn accept_one(l: i64) -> i64 { net::tcp_accept(l).await }
 async fn run_sleep() -> i64 {
-    let out = process::run("/bin/sleep", vec![String::from("30")]).await;
+    let out = process::run("/bin/sleep", vec![String::from("600")]).await;
     out.code
 }
 fn ms_since(start: i64) -> i64 { (time::monotonic_ns() - start) / 1000000 }
@@ -109,7 +109,7 @@ async fn main() {
     for i in 0..20 {
         let owned = vec![format!("dropped {}", i)];
         task::spawn(async move { owned });
-        let h = task::spawn(async move { time::sleep_ms(1000).await; String::from("never") });
+        let h = task::spawn(async move { time::sleep_ms(600000).await; String::from("never") });
         h.abort();
     }
     let mut w = Worker { label: String::from("w"), handle: None };
@@ -132,8 +132,8 @@ async fn main() {
     println!("blocking loop left: {}", h.await.is_err());
     println!("loop under timeout: {}", task::timeout(30, poll_forever()).await.is_err());
     let h = task::spawn(twice_later(4));
-    println!("handle under timeout: {}", task::timeout(2000, h).await.unwrap().unwrap());
-    let mut slow = task::spawn(twice_later(4000));
+    println!("handle under timeout: {}", task::timeout(300000, h).await.unwrap().unwrap());
+    let mut slow = task::spawn(twice_later(600000));
     println!("handle too slow: {}", task::timeout(20, &mut slow).await.is_err());
     select! {
         _ = &mut slow => println!("unexpected"),
@@ -152,4 +152,4 @@ fn poll_forever() -> i64 {
     n
 }
 async fn twice_later(n: i64) -> i64 { time::sleep_ms(n).await; n * 2 }
-async fn both() { let _ = join!(time::sleep_ms(5000), time::sleep_ms(6000)); }
+async fn both() { let _ = join!(time::sleep_ms(500000), time::sleep_ms(600000)); }

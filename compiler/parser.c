@@ -1484,10 +1484,29 @@ static Expr *waited_for(Parser *p, Expr *op) {
     if (op->kind == EXPR_UNARY && op->op == TOK_AMP && (op->rhs->kind == EXPR_IDENT || op->rhs->kind == EXPR_FIELD)) op = op->rhs;
     return op->kind == EXPR_IDENT || op->kind == EXPR_FIELD || op->spawns ? awaited(p, op) : op;
 }
+/* The arguments of a future are worked out where it is made, so a `?` among them belongs to the function around. */
+static void arguments_first(Parser *p, Expr *before, Expr *arg) {
+    if ((arg->kind != EXPR_CALL && arg->kind != EXPR_METHOD_CALL) || arg->spawns) return;
+    for (int i = 0; i < arg->arg_count; ++i) {
+        Expr *a = arg->args[i];
+        if (a->kind == EXPR_INT || a->kind == EXPR_STR || a->kind == EXPR_BOOL || a->kind == EXPR_FLOAT ||
+            a->kind == EXPR_CHAR || a->kind == EXPR_IDENT || a->kind == EXPR_PATH || a->kind == EXPR_CLOSURE) continue;
+        arg->args[i] = named(p, add_value(p, before, "arg", a), a->span);
+    }
+}
 /* `task::timeout(ms, op)`: a deadline for this thread while op runs. */
-static Expr *timed(Parser *p, Expr *call) {
+static Expr *timed(Parser *p, Expr *call, bool exits) {
     Span at = call->span;
-    Expr *all = node(p, EXPR_BLOCK, at), *op = waited_for(p, call->args[1]);
+    Expr *all = node(p, EXPR_BLOCK, at);
+    if (exits) {
+        Expr *of = call->args[1];
+        arguments_first(p, all, of);
+        bool leaves = false;
+        for (Expr *e = of->kind == EXPR_BLOCK || of->kind == EXPR_CLOSURE ? NULL : of; e && !leaves; e = e->callee ? e->callee : e->lhs)
+            leaves = e->kind == EXPR_TRY || e->kind == EXPR_RETURN;
+        no_exits(p, leaves || of->kind == EXPR_BLOCK, of);
+    }
+    Expr *op = waited_for(p, call->args[1]);
     do_first(p, all, task_call(p, "__deadline_push", call->args[0], at));
     if (op->stop_scope) {
         Expr *around = node(p, EXPR_BLOCK, op->span);
@@ -1785,6 +1804,7 @@ static void library_name(Parser *p, const char *name) {
 static Expr *path_expr(Parser *p, bool allow_struct) {
     Expr *e = node(p, EXPR_IDENT, here(p));
     char *seg;
+    int type_ends = 1;  /* the parts of the path that name the type */
     if (eat(p, TOK_LT)) {  /* `<T as Trait>::f` */
         e->on_type = parse_type(p);
         seg = e->on_type->name ? e->on_type->name : "_";
@@ -1811,9 +1831,10 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
             e->on_type = NEW(p, TypeExpr);
             *e->on_type = (TypeExpr){.kind = TY_NAMED, .name = e->path_len ? join_path(p, e) : seg, .args = args.args, .arg_count = args.arg_count, .span = e->span};
             APPEND(p, p->module->types, p->module->type_count, e->on_type);
+            type_ends = e->path_len ? e->path_len : 1;
             continue;
         }
-        if (e->on_type && e->path_len > 1) {  /* `T::Item::f` */
+        if (e->on_type && e->path_len > type_ends) {  /* `T::Item::f` */
             TypeExpr *t = NEW(p, TypeExpr);
             *t = (TypeExpr){.kind = TY_ASSOC, .inner = e->on_type, .name = seg, .span = e->span};
             e->on_type = t;
@@ -1926,6 +1947,27 @@ static Expr *async_expr(Parser *p, bool allow_struct) {
     return e;
 }
 
+static Expr *copied_place(Parser *p, const Expr *e);
+static bool is_place(const Expr *e);
+/* `match x { Some(ref a) if a == b => .., Some(a) => .. }`: the first arm lends, and the second takes. One `match` for each. */
+static Expr *lent_then_taken(Parser *p, Expr *e) {
+    int lent = 0;
+    while (lent < e->arm_count && e->arms[lent].pat->by_ref && e->arms[lent].guard) ++lent;
+    if (!lent || lent == e->arm_count || e->cond->kind != EXPR_UNARY || e->cond->op != TOK_AMP) return e;
+    bool names = false;
+    for (int i = lent; i < e->arm_count; ++i) { if (e->arms[i].pat->by_ref) return e; names |= gives_names(e->arms[i].pat); }
+    Expr *again = names && is_place(e->cond->rhs) ? copied_place(p, e->cond->rhs) : NULL;
+    if (!again) return e;
+    Expr *rest = node(p, EXPR_MATCH, e->span);
+    rest->cond = again;
+    for (int i = lent; i < e->arm_count; ++i) APPEND(p, rest->arms, rest->arm_count, e->arms[i]);
+    e->arm_count = lent;
+    Pattern *any = NEW(p, Pattern);
+    *any = (Pattern){.kind = PAT_WILDCARD, .span = e->span};
+    MatchArm other = {.pat = any, .body = finish(p, rest), .span = e->span};
+    APPEND(p, e->arms, e->arm_count, other);
+    return e;
+}
 static Expr *match_expr(Parser *p) {
     Expr *e = node(p, EXPR_MATCH, take(p)->span);
     e->cond = expr_bp(p, 0, false);
@@ -1945,7 +1987,7 @@ static Expr *match_expr(Parser *p) {
         if (!eat(p, TOK_COMMA) && !block_like(arm.body)) break;
     }
     expect(p, TOK_RBRACE);
-    return finish(p, e);
+    return finish(p, lent_then_taken(p, e));
 }
 
 /* `for (i, x) in list.enumerate() { .. }` counts in a variable of its own; any other pattern takes apart what the loop gives. */
@@ -2342,8 +2384,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         { Expr *with = with_parts(p, finish(p, e)); if (with != e) return with; }
         if (e->arg_count == 1 && is_task_path(p, left, "block_on")) return awaited(p, e->args[0]);
         if (e->arg_count == 2 && is_task_path(p, left, "timeout")) {
-            no_exits(p, p->exits != before, finish(p, e));
-            return timed(p, finish(p, e));
+            return timed(p, finish(p, e), p->exits != before);
         }
     } else if (op == TOK_DOT && kind(p) == TOK_IDENT && text_is(look(p, 0), "await") && look(p, 1)->kind != TOK_LPAREN) {
         take(p);

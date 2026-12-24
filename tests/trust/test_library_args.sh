@@ -30,7 +30,7 @@ for m in re.finditer(r'RT\((\w+),(\w+),"[^"]*"\)|MATH_(?:FN|PRED)\((\w+)\)|FS_WR
     elif fs: have[f'fs::{fs}'] = (f'clack_fs_{rt}', 'WRITE_OUT')
     elif not name.endswith('__'): have[name] = (symbol, abi)  # those are written by the compiler alone
 functions = {of + n: c for of, t in takes.items() if '::' in of for n, c in t.items()}
-extra = {'Vec::new', 'Vec::with_capacity', 'Map::new', 'Map::with_capacity'}  # made in place, without a function of their own
+extra = {'String::with_capacity', 'Vec::new', 'Vec::with_capacity', 'Map::new', 'Map::with_capacity'}  # made in place, without a function of their own
 say(len(have) > 150 and set(have) | extra == set(functions), f'the table has all {len(functions)} functions of the library and no others', str(set(have) ^ set(functions) ^ extra))
 text = re.sub(r'/\*.*?\*/', '', '\n'.join(open(f, encoding='utf-8').read() for f in glob.glob(f'{root}/runtime/**/*.[ch]', recursive=True)), flags=re.S)
 wrong = []; seen = 0

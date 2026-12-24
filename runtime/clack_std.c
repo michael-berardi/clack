@@ -273,6 +273,10 @@ static void append(ClackVec *out, const void *from, size_t n) {
     memcpy(out->data + out->len, from, n); out->len += n;
 }
 void clack_std_pure_append(ClackVec *out, ClackVec *b) { append(out, b->data, b->len); }
+/* A part of b, seen and not owned (Seen, clack_std.cl). */
+static ClackVec see(const void *from, size_t n) { return (ClackVec){n ? (uint8_t *)(uintptr_t)from : NULL, n, 0, 1}; }
+ClackVec clack_std_pure_see(ClackVec *b, size_t at, size_t to) { return see(to > at ? b->data + at : NULL, to - at); }
+ClackVec clack_std_pure_see_text(ClackString s, size_t at) { return see(s.len > at ? s.data + at : NULL, s.len - at); }
 void clack_std_pure_append_text(ClackVec *out, ClackString s) { append(out, s.data, s.len); }
 uint8_t clack_std_pure_byte(ClackString s, size_t i) { return i < s.len ? (uint8_t)s.data[i] : 0; }
 
@@ -593,6 +597,13 @@ int64_t clack_std_buf_until(int64_t h, uint8_t end, ClackVec *out) {
     }
     return (int64_t)(out->len - had);
 }
+int64_t clack_std_buf_see(int64_t h, ClackVec *out) {
+    Buf *b = buf_of(h); int64_t r = more(b);
+    if (r < 0) return r;
+    *out = (ClackVec){b->data + b->from, b->to - b->from, 0, 1};
+    return 0;
+}
+void clack_std_buf_skip(int64_t h, size_t n) { Buf *b = buf_of(h); b->from += n < b->to - b->from ? n : b->to - b->from; }
 int64_t clack_std_buf_read(int64_t h, ClackVec *out) {
     Buf *b = buf_of(h); int64_t r = out->len ? more(b) : 0;
     if (r <= 0) return r;
