@@ -841,6 +841,11 @@ static void kept_linear(Late *late,Expr *e) { if (!late->at) late->at=e,late->kn
 /* x is the value of e and goes somewhere: to a name or the like, to the names in a pattern, or to a loop that hands out its elements.
  * What is returned is that value on its own. */
 typedef enum { TO_A_NAME, TO_A_PATTERN, TO_A_LOOP } Taker;
+/* A part of a variable that goes for good when it is taken, as there is something with a `drop` in it. */
+static bool drops_out(Lower *l,Expr *e,TypeExpr *t) {
+    int root=-1; Seen seen={.n=0};
+    return e->kind==EXPR_FIELD && way_out(l,e,&root)==PART_OF && root>=0 && !is_ref(l,root) && has_drop(l->s,t,&seen);
+}
 static int take(Lower *l,int x,Expr *e,Taker to) {
     if (x<0 || !e || !open_block(l) || l->f->ast_item->generic_count) return x;
     if (!(local_named(l,e)>=0 || e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || dereference(e))) return x;
@@ -850,7 +855,7 @@ static int take(Lower *l,int x,Expr *e,Taker to) {
     /* A name for a `&mut T` seen through a `&` is a `&T` here, and `*` of it is still that `&mut`. */
     if (seen>=0 && l->f->locals[seen].lent && is_ref(l,seen) && !l->f->locals[x].is_copy) held_fast(l->late,e,true);
     bool drops=false;
-    if (one<=0 && to==TO_A_NAME && e->kind==EXPR_FIELD) { Seen seen_={.n=0}; if (way_out(l,e,&root)==PART_OF && root>=0 && !is_ref(l,root) && has_drop(l->s,t,&seen_)) one=drops=true; }
+    if (one<=0 && to==TO_A_NAME && drops_out(l,e,t)) { way_out(l,e,&root); one=drops=true; }
     if (!one || never(l,x)) return x;
     Way way=way_out(l,e,&root);
     if (way==WHOLE && root>=0) {
@@ -2201,7 +2206,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
             }
             if (!borrow_receiver || (library && consumes(n))) {
                 TypeExpr *t=full_type(l,x);
-                given_up=borrow_receiver && !(t && t->kind==TY_REF) && sole(l->s,t);
+                given_up=borrow_receiver && !(t && t->kind==TY_REF) && (sole(l->s,t) || (t && !l->f->ast_item->generic_count && drops_out(l,arg,t)));
                 unsure=t && t->kind==TY_REF && sole(l->s,behind_refs(t))<0;
                 x=take_receiver(l,x,arg);
                 TypeExpr *on=full_type(l,x);
@@ -3761,7 +3766,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             if (t && !type_refs(bc->l->s,t,&seen)) value.loans=mapped(bc,value.loans,SHARED_ONLY);
             if (t && t->kind!=TY_REF && !f->locals[z].window && !f->locals[z].lent && type_static(bc->l->s,t,false)) value.loans=0;  /* each reference in there is a field that was given what lasts */
             if (p[z].status==INIT && f->locals[z].is_linear && !emptied(bc,p,z)) borrow_error(bc,z,in->span,0);
-            if (lent_directly(bc,p,z)) borrow_error(bc,z,in->span,3);
+            if (lent_directly(bc,p,z)) borrow_error(bc,z,in->span,in->expr_ref && in->expr_ref->kind==EXPR_FOR?4:3);  /* the name of a loop ends with each round */
             EACH(k,bc->held,bc->words) if (p[k].loans) p[k].loans=without_through(bc,p[k].loans,z);
             value.loans=without_through(bc,value.loans,z);
             p[z]=value; if (value.loans || value.out) on(bc->held,z);

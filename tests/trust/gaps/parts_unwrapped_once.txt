@@ -1,0 +1,35 @@
+1
+drop p
+end
+in
+drop p
+end
+1
+drop p
+end
+drop q
+end 2
+drop p
+drop q
+end 1
+drop p
+drop q
+end true
+drop p
+drop p
+t
+u
+drop p
+end
+1
+drop x
+1
+drop x
+1
+drop x
+1 1
+drop x
+1
+drop x
+2
+drop yy

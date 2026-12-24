@@ -1002,6 +1002,7 @@ static Value unwrapped(CG *g,Value x,Expr *e,bool err) {
     Text t=arg(g,x.type,err?1:0);
     Value payload=empty(t)?unit():owned_by(x,val(t,fmt(g,"%s.%s",x.code,opt?"val":(err?"err":"ok"))));
     payload.movable=x.movable && managed(g,t);
+    if (!payload.movable && !x.given && in_reach(x) && one_only(g,t)) { Value out=tmp(g,t,payload.code); zero(g,payload); return out; }  /* it is taken out of a variable: what is done with it is done to the one there is, not to a copy */
     return payload;
 }
 /* What the library gives as a plain value may come as an option here, and is taken out of it. What the program itself has as an
@@ -1324,14 +1325,15 @@ static bool still(CG *g,Expr *e) {
 }
 /* A value that is read soon. `quiet`: nothing that happens before that can change where it comes from, so it is read there. */
 static void to_keep(CG *g,Value x,Expr *e) { if (x.passing) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: a `%s` is kept here, and this is a part of a list, `&[%s]`",x.type,elem(g,behind_type(g,x.type)))); }
-static Value reading(CG *g,Expr *e,Text t,bool quiet) {
+static Value read_as(CG *g,Expr *e,Text t,bool quiet,bool kept) {
     Value x=eval(g,e,t);
     if (!t || *t!='&') x=deref(g,x);
-    /* What is taken is taken now: what comes after it may give the variable a new value. */
-    if (!x.movable && (x.boxed || (known(t) && *t!='&')) && in_reach(x) && one_only(g,x.type)) x.movable=true;
+    /* What is taken is taken now: what comes after it may give the variable a new value. `kept`: it goes into a list, a tuple or a case. */
+    if (!x.movable && (x.boxed || kept || (known(t) && *t!='&')) && in_reach(x) && one_only(g,x.type)) x.movable=true;
     if (x.movable && !quiet && !starts(x.code,"cl_t")) { Value v=tmp(g,x.type,x.code); v.given=x.given; zero(g,x); return v; }
     return x.movable || quiet?x:copy(g,x);
 }
+static Value reading(CG *g,Expr *e,Text t,bool quiet) { return read_as(g,e,t,quiet,false); }
 static Value argument(CG *g,Expr *e,Text t) { return reading(g,e,t,false); }
 /* The type that e is worked out as next to a t it is compared with: an `Option<String>` stays one next to an `Option<&String>`. */
 static Text beside(CG *g,Text t,Expr *e) {
@@ -1354,7 +1356,7 @@ static Text once_there(CG *g,Expr *e) {
  * the program changing a copy. Only a string behind a `&` is held as a string, which `join` and the like expect. */
 static Value plain_part(CG *g,Expr *e,Text t) {  /* a value the library gives goes in as the plain one, as into a field or by `push` */
     if (!known(t)) { Text is=once_there(g,e); if (is) t=is; }
-    Value x=argument(g,e,t); to_keep(g,x,e);
+    Value x=read_as(g,e,t,false,!known(t)); to_keep(g,x,e);
     if (!x.given || known(t)) return x;
     x=unwrapped(g,x,e,false);
     return x.movable?x:copy(g,x);
@@ -4976,6 +4978,7 @@ static Value try_expr(CG *g,Expr *e) {
     Text t=arg(g,x.type,0);
     Value payload=empty(t)?unit():owned_by(x,val(t,fmt(g,"%s.%s",x.code,opt?"val":"ok")));
     payload.movable=x.movable && managed(g,t);
+    if (!payload.movable && !x.given && in_reach(x) && one_only(g,t)) { Value out=tmp(g,t,payload.code); zero(g,payload); return out; }  /* as in unwrapped() */
     return payload;
 }
 /* `&v[a..b]`: a header of its own for what stays where it is. */
