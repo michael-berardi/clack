@@ -131,7 +131,7 @@ static Text test_of(CG *g,Item *fn,Text name,Text t,Text code) {
 /* Puts the default of a type at a place that is all zeros. */
 static void defaults(CG *g,Text t,Text place,Span at) {
     if (generic(t,"Vec")) line(g,"%s = clack_vec_new(sizeof(%s));",place,storage(g,elem(g,t)));
-    else if (generic(t,"Map")) line(g,"%s = clack_map_new(sizeof(%s));",place,storage(g,elem(g,t)));
+    else if (generic(t,"Map")) line(g,"%s = %s;",place,empty_map(g,elem(g,t)));
     else if (string(t)) line(g,"%s = clack_str_new();",place);
     else if (generic(t,"Tuple")) { for (int i=0;arg(g,t,i);i++) defaults(g,arg(g,t,i),fmt(g,"%s.f%d",place,i),at); }
     else {

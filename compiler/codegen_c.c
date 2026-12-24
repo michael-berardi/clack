@@ -673,7 +673,7 @@ static Text glue(CG *g,Text t,bool clone) {
         Text et=elem(g,t),ec=storage(g,et);
         /* An inactive payload or a moved handle is all zeros, not a valid
          * runtime constructor argument (the element size would be zero). */
-        if (clone && map) line(g,"if (src.val_size) out = clack_map_new(src.val_size);");
+        if (clone && map) line(g,"if (src.val_size) { out = clack_map_new(src.val_size); out.sorted = src.sorted; }");
         if (clone && !map) line(g,"if (src.elem_size) out = clack_vec_clone_raw(src);");
         if (managed(g,et) || (clone && map)) {
             line(g,"for (size_t i = 0; i < %s%s; ++i) {",access,map?"used":"len"); g->indent++;
@@ -996,6 +996,10 @@ static Text json_equal(CG *g,Value a,Value b);
 static Value json_index(CG *g,Expr *e,Value x,Expr *store_rhs,TokenKind store_op);
 /* Whether this is a type of serde_json. */
 static bool serde_type(Item *it,Text name) { return it && eq(it->module,"serde_json") && eq(it->source_name,name); }
+/* A map with nothing in it. One of JSON values keeps its keys in order, as serde_json::Map does. */
+static Text empty_map(CG *g,Text of) {
+    return fmt(g,serde_type(user_type(g,of),"Value")?"(ClackMap){.val_size = sizeof(%s), .sorted = true}":"clack_map_new(sizeof(%s))",storage(g,of));
+}
 /* Never compare padding or inactive union storage. */
 static Text field_eq(CG *g,Expr *e,Text x,Text y,Text member,Text t) {
     if (empty(t)) return "true";
@@ -1644,7 +1648,7 @@ static Value named(CG *g,Expr *e,Text want) {
             Value cap=eval(g,e->args[0],"usize");
             return tmp(g,t,fmt(g,"clack_vec_with_cap(sizeof(%s), %s)",ct,cap.code));
         }
-        return tmp(g,t,fmt(g,"clack_%s_new(sizeof(%s))",map?"map":"vec",ct));
+        return tmp(g,t,map?empty_map(g,elem(g,t)):fmt(g,"clack_vec_new(sizeof(%s))",ct));
     }
     const Builtin *b=call?builtin(full):NULL;
     if (b) return library(g,e,b,want);
@@ -1913,7 +1917,7 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
     if (eq(n,"clone")) return copy(g,x);
     if (map && eq(n,"keys")) return tmp(g,"Vec<String>",fmt(g,"clack_map_keys(&%s)",s));
     if (eq(n,"clear")) {
-        if (map) { drop(g,x); line(g,"%s = clack_map_new(sizeof(%s));",s,ct); }
+        if (map) { drop(g,x); line(g,"%s = %s;",s,empty_map(g,et)); }
         else {  /* the list keeps its room */
             if (managed(g,et)) {
                 Text i=fresh(g);
