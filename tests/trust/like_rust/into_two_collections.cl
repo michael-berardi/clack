@@ -16,7 +16,7 @@ mod r_ne {
 struct T(String); impl T { fn s(&self) -> &str { &self.0 } } pub fn main() { let v = vec![T("1".into()), T("2".into())]; let k: Vec<&str> = v.iter().map(|t| t.s()).filter(|s| *s != "2").collect(); println!("{:?}", k); }
 }
 mod d1 {
-pub fn main() { let mut s = "héllo wörld".to_string(); for c in s.drain(..3) { print!("{}|", c); } println!("{}", s); let t: String = s.drain(1..4).collect(); println!("{} {}", t, s); let n = s.drain(..).filter(|c| *c == 'r').count(); println!("{} {:?}", n, s); let mut u = "abc".to_string(); u.drain(..1); let w = u.drain(..).rev().collect::<String>(); println!("{:?} {:?}", u, w); }
+pub fn main() { let mut s = "héllo wörld".to_string(); for c in s.drain(..3) { print!("{}|", c); } println!("{}", s); let t: String = s.drain(1..4).collect(); println!("{} {}", t, s); let n = s.drain(..).filter(|c| *c == 'r').count(); println!("{} {:?}", n, s); let mut u = "abc".to_string(); u.drain(..1); println!("{} {:?}", 1, u.drain(..).rev().collect::<String>()); }
 }
 mod e2 {
 pub fn main() { for (i, x) in ["r", "g"].iter().cycle().enumerate().take(3) { print!("{}{} ", i, x); } println!(); let v = vec!["a".to_string(), "b".to_string()]; let w: Vec<String> = v.iter().cloned().cycle().take(5).collect(); println!("{:?}", w); }

@@ -251,7 +251,10 @@ typedef struct {
     char *label; bool body;  /* the label of the loop that is written out goes to the one its body has just been put into */
     bool ready;          /* it is one of the library's: what goes wrong in it is the call's */
     bool other;          /* it is from another function: a variable here is not what a name in it means */
+    struct Part *parts;  /* what closures use of variables around them, where that is not all of one */
 } X;
+/* `v.a.b` of a variable `v` around a closure, which uses no more of it: that is what is lent to the closure or taken by it. */
+typedef struct Part { const char *name,*of,*path; char *type; Expr *e; struct Part *next; } Part;
 
 /* ---- making expressions ---- */
 static Expr *mk(X *x,ExprKind k) { Expr *e=arena_alloc(x->a,sizeof(*e)); memset(e,0,sizeof(*e)); e->kind=k; e->span=x->at; return e; }
@@ -569,30 +572,114 @@ static int uses(X *x,Expr *e,const char *n,bool value) {
     for (int i=0;i<e->stmt_count;i++) u|=uses(x,e->stmts[i]->let_init,n,true)|uses(x,e->stmts[i]->expr,n,true);
     return u;
 }
+static Part *part_of(X *x,const char *n) { Part *p=x->parts; while (p && !eq(p->name,n)) p=p->next; return p; }
+static char *type_named(X *x,const char *n,bool *mut) { Part *p=part_of(x,n); if (p && mut) *mut=false; return p?p->type:x->v->local(x->v->sema,n,mut); }
+static Expr *var(X *x,const char *n) { Part *p=part_of(x,n); return p?copy(x,p->e,NULL):id(x,n); }
 /* The variables around a closure that it names. */
 static Free *captured(X *x,Expr *f) {
     Free *was=x->seen,*all; int serial=*x->v->serial; bool watch=x->watch;
     x->seen=NULL; x->watch=true; copy(x,f,NULL); all=x->seen; x->seen=was; x->watch=watch; *x->v->serial=serial;
     Free *r=NULL;
-    for (Free *k=all;k;k=k->next) if (x->v->local(x->v->sema,k->name,NULL)) { Free *n=arena_alloc(x->a,sizeof(*n)); *n=(Free){k->name,r}; r=n; }
+    for (Free *k=all;k;k=k->next) if (type_named(x,k->name,NULL)) { Free *n=arena_alloc(x->a,sizeof(*n)); *n=(Free){k->name,r}; r=n; }
     return r;
+}
+
+/* ---- parts of variables ---- */
+typedef struct Split { const char *of; bool moves,put; const Expr *skip; Part *found; } Split;
+static const char *field_of(const Expr *e) { return e->kind==EXPR_FIELD?e->method_name?e->method_name:e->str_val:NULL; }
+static const TypeExpr *known(const Expr *e) { const TypeExpr *t=e->known; while (t && t->kind==TY_INFER) t=t->inner; return t; }
+static bool in_tuple(const Expr *e) { const TypeExpr *t=known(e); return t && t->kind==TY_TUPLE && t->arg_count; }
+/* The longest part of the variable that can be lent or taken for itself: through structs and tuples that are in it, not through what it points to. */
+static Expr *own_part(X *x,Expr *e,const Split *w,char **path,char **type) {
+    if (is_var(e,w->of)) { *path=""; *type=x->v->local(x->v->sema,w->of,NULL); return e; }
+    if (e->kind!=EXPR_FIELD || !field_of(e)) return NULL;
+    Expr *in=e->lhs?e->lhs:e->callee; char *up,*t; Expr *p=in?own_part(x,in,w,&up,&t):NULL;
+    if (!p || p!=in) { if (p) { *path=up; *type=t; } return p; }
+    const char *s=t; if (!w->moves) { if (!strncmp(s,"&mut ",5)) s+=5; else if (*s=='&') s++; }
+    *path=up; *type=t;
+    bool tuple=in_tuple(in); if (!tuple && (!x->v->own_type(x->v->sema,s) || x->v->takes(x->v->sema,"deref",s))) return p;
+    char *of=tuple?NULL:x->v->type_of(x->v->sema,copy(x,e,NULL)); const TypeExpr *is=known(e);
+    if (!of || *of=='_') of=is && is->kind==TY_NAMED && is->name && !is->arg_count?is->name:is && (tuple || is->kind==TY_TUPLE)?"_":NULL;
+    if (!of || *of=='!') return p;
+    if (w->moves && x->v->takes(x->v->sema,"drop",s) && x->v->copied(x->v->sema,of)!=1) return p;
+    size_t n=strlen(up)+strlen(field_of(e))+2; *path=arena_alloc(x->a,n); snprintf(*path,n,"%s.%s",up,field_of(e)); *type=of; return e;
+}
+static bool goes_into(const char *path,const char *part) { size_t n=strlen(part); return !strncmp(path,part,n) && (!path[n] || path[n]=='.'); }
+static bool split_at(X *x,Expr *e,void *with) {
+    Split *w=with;
+    if (e==w->skip) { w->skip=e->kind==EXPR_FIELD?e->lhs?e->lhs:e->callee:NULL; return false; }
+    if (e->kind==EXPR_CLOSURE) return within(x,e->rhs,split_at,w);
+    if (e->as_result) return true;
+    if (e->kind==EXPR_CALL && e->callee && e->callee->kind==EXPR_FIELD && is_var(root_of(e->callee),w->of)) return true;
+    if (e->kind!=EXPR_FIELD || !is_var(root_of(e),w->of)) return false;
+    char *path,*type; Expr *p=own_part(x,e,w,&path,&type);
+    if (!p) return false;  /* `v.a[i].b`: `v.a` comes later */
+    if (p->kind!=EXPR_FIELD) return true;
+    if (!w->put) {
+        Part *one=arena_alloc(x->a,sizeof(*one)); *one=(Part){.name=fresh(x,w->of),.of=w->of,.path=path,.type=type,.e=copy(x,p,NULL),.next=w->found}; w->found=one;
+        w->skip=e->lhs?e->lhs:e->callee; return false;
+    }
+    for (Expr *at=p;at->kind==EXPR_FIELD;at=at->lhs?at->lhs:at->callee) {  /* the shortest one of them is what the closure has */
+        char *is,*t; if (own_part(x,at,w,&is,&t)!=at) break;
+        for (Part *k=w->found;k;k=k->next) if (eq(k->path,is)) { Span span=at->span; *at=*id(x,k->name); at->span=span; w->skip=NULL; return false; }
+    }
+    return true;
+}
+/* The closure with a name of its own for each part it uses, where it uses no variable as a whole. */
+static Expr *by_parts(X *x,Expr *f) {
+    for (Free *k=captured(x,f);k;k=k->next) {
+        const char *t=part_of(x,k->name)?NULL:x->v->local(x->v->sema,k->name,NULL); if (!t) continue;
+        const char *s=t; if (!f->moves) { if (!strncmp(s,"&mut ",5)) s+=5; else if (*s=='&') s++; }
+        if (*s!='_' && !eq(s,"tuple") && !x->v->own_type(x->v->sema,s)) continue;
+        Split w={.of=k->name,.moves=f->moves}; Expr *g=copy(x,f,NULL);
+        if (within(x,g->rhs,split_at,&w) || !w.found) continue;
+        Part *left=NULL;
+        for (Part *p=w.found,*next;p;p=next) {
+            bool in=false; next=p->next;
+            for (Part *o=left;o && !in;o=o->next) in=goes_into(p->path,o->path);
+            for (Part *o=next;o && !in;o=o->next) in=goes_into(p->path,o->path);
+            if (!in) { p->next=left; left=p; }
+        }
+        w.found=left; w.put=true; w.skip=NULL;
+        if (within(x,g->rhs,split_at,&w)) continue;
+        g->then_branch=g->tail_expr=g->rhs;
+        Part *was=x->parts,*last=left; while (last->next) last=last->next;
+        last->next=was; x->parts=left; bool whole=false;
+        for (Free *o=captured(x,g);o;o=o->next) whole|=eq(o->name,k->name);
+        if (whole) x->parts=was; else f=g;
+    }
+    return f;
 }
 
 static bool number(const char *n);
 /* ---- using a closure ---- */
+/* The closure that `{ let a = b.clone(); move |x| .. }` gives; NULL for any other. */
+static Expr *in_block(Expr *f) {
+    while (f && f->kind==EXPR_BLOCK && !f->async_block && !f->apart && !f->label) f=f->tail_expr;
+    return f && f->kind==EXPR_CLOSURE && !f->task?f:NULL;
+}
 /* The closure an argument is, or that the variable it names holds; NULL for anything else. */
 static Expr *closure_of(X *x,Expr *f) {
     while (f && f->kind==EXPR_UNARY && f->op==TOK_AMP) f=f->rhs?f->rhs:f->lhs;
-    if (f && f->kind==EXPR_CLOSURE) return f;
+    if (f && (f->kind==EXPR_CLOSURE || in_block(f))) return in_block(f)?in_block(f):f;
     return plain_ident(f)?x->v->held(x->v->sema,name_of(f)):NULL;
 }
 static bool callable(X *x,Expr *f) { return f && (closure_of(x,f) || f->kind==EXPR_PATH || f->kind==EXPR_IDENT); }
 /* `move`: what it names is its own from where it is made. Each such name is a variable of its own, made before the rest. */
 static Expr *own_captures(X *x,Expr *f) {
+    if (f && f->kind==EXPR_BLOCK && in_block(f)) {  /* what is before the closure is done once, where it is made */
+        const Subst *s=NULL; Expr *cur=x->cur; x->cur=x->home->ahead;
+        for (;f->kind==EXPR_BLOCK;f=f->tail_expr) for (int i=0;i<f->stmt_count;i++) {
+            Stmt *st=arena_alloc(x->a,sizeof(*st)); *st=*f->stmts[i];
+            st->let_init=copy(x,st->let_init,s); st->expr=copy(x,st->expr,s); st->let_pat=copy_pattern(x,st->let_pat,&s); ADD(x->a,x->cur->stmts,x->cur->stmt_count,st);
+        }
+        f=copy(x,f,s); x->cur=cur;
+
+    }
     if (!f || f->kind!=EXPR_CLOSURE || !f->moves) return f;
-    const Subst *s=NULL;
+    const Subst *s=NULL; f=by_parts(x,f);
     for (Free *k=captured(x,f);k;k=k->next) {
-        char *n=fresh(x,k->name); before(x,n,true,NULL,id(x,k->name));
+        char *n=fresh(x,k->name); before(x,n,true,NULL,var(x,k->name));
         Subst *one=arena_alloc(x->a,sizeof(*one)); *one=(Subst){k->name,id(x,n),s,false}; s=one;
     }
     f=copy(x,f,s); f->moves=false; return f;
@@ -1351,7 +1438,7 @@ static bool expand_option(const ClosureEnv *v,Expr *e) {
     if (!kind && (eq(n,"unwrap_or_else") || eq(n,"or_else") || eq(n,"map_or_else"))) kind=c?c->closure_param_count?2:1:0;
     if (eq(n,"map_or_else")) together(x,f,g);
     bool eager=eq(n,"ok_or") || eq(n,"map_or"); Expr *given=eq(n,"ok_or")?f:eager?g:NULL;
-    bool moves=(takes && f->kind==EXPR_CLOSURE && f->moves) || (g && g->kind==EXPR_CLOSURE && g->moves);
+    bool moves=(takes && f->kind==EXPR_CLOSURE && f->moves) || (g && g->kind==EXPR_CLOSURE && g->moves) || (takes && f->kind==EXPR_BLOCK && in_block(f)) || (g && g->kind==EXPR_BLOCK && in_block(g));
     if (moves || (eager && !simple(given))) {  /* the value first, then what else there is */
         char *was=fresh(x,"value"); let(x,was,false,NULL,on); on=id(x,was);
         if (eager && !simple(given)) { char *k=fresh(x,"other"); let(x,k,false,NULL,given); given=id(x,k); }
@@ -1630,6 +1717,7 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
                 for (int k=0;k<t->arg_count;k++) { char *n=fresh(x,"value"); given[k]=(Elem){id(x,n),NULL,NULL}; ADD(x->a,f->closure_params,f->closure_param_count,((Param){.name=n,.pat=pat(x,PAT_IDENT,n,false),.span=a->span})); }
                 v->named(v->sema,a); f->rhs=f->then_branch=f->tail_expr=apply(x,a,given,t->arg_count,false); a=f;
             }
+            if (a->kind==EXPR_BLOCK && in_block(a)) a=own_captures(x,a);
             Expr *c=closure_of(x,a);
             if (!c && a->kind!=EXPR_IDENT && a->kind!=EXPR_PATH) { fail(x,a->span,"CL3003","a closure or the name of a function belongs here",p->name); return true; }
             if (c && c->closure_param_count!=t->arg_count) { char *m=arena_alloc(x->a,64); snprintf(m,64,"this closure has to take %d argument%s",t->arg_count,t->arg_count==1?"":"s"); fail(x,c->span,"CL3006",m,p->name); return true; }
@@ -1663,16 +1751,17 @@ bool clack_expand(const ClosureEnv *v,Expr *e) {
 /* `let f = |x| ..;`: from here on `f` is known as the closure returned. What it names of the variables around it is lent to it or taken by it
  * right here, by a `let` of its own for each, and stays so until its last call, as in Rust. */
 Expr *clack_hold(const ClosureEnv *v,Expr *f,bool mut,Stmt ***lets,int *count) {
-    X *x=start(v,f); const Subst *s=NULL; Expr *plain=f;
+    X *x=start(v,f); const Subst *s=NULL; f=by_parts(x,f); Expr *plain=f;
     for (Free *k=captured(x,f);k;k=k->next) {
-        bool can=false; const char *t=v->local(v->sema,k->name,&can); int u=uses(x,f->rhs,k->name,true),copy_it=v->copied(v->sema,t);
-        bool reads=*t=='&' && strncmp(t,"&mut ",5),writes=!strncmp(t,"&mut ",5); char *n=fresh(x,k->name); Expr *to=id(x,n),*from=id(x,k->name); from->span=f->span;
+        bool can=false; const char *t=type_named(x,k->name,&can); int u=uses(x,f->rhs,k->name,true),copy_it=v->copied(v->sema,t);
+        Part *part=part_of(x,k->name); const char *of=part?v->local(v->sema,part->of,NULL):NULL; bool lent=of && *of=='&';  /* a part of what is lent to the function */
+        bool reads=*t=='&' && strncmp(t,"&mut ",5),writes=!strncmp(t,"&mut ",5); char *n=fresh(x,k->name); Expr *to=id(x,n),*from=var(x,k->name); from->span=f->span;
         if ((u&WRITTEN) && !mut && !(f->moves && copy_it<0)) { fail(x,f->span,"CL3008","this closure changes what it names, so it needs `let mut`",k->name); break; }
         if (f->moves || reads) let(x,n,true,NULL,from);
         else if (writes) { Expr *r=un(x,TOK_AMP,un(x,TOK_STAR,from,false),(u&WRITTEN)!=0 || (u&GIVEN)!=0); let(x,n,false,NULL,r); }
         else if (u&WRITTEN) { let(x,n,false,NULL,un(x,TOK_AMP,from,true)); to=un(x,TOK_STAR,to,false); }
-        else if ((u&GIVEN) && !copy_it) let(x,n,true,NULL,from);
-        else if ((u&GIVEN) && copy_it<0) {
+        else if ((u&GIVEN) && !copy_it && !lent) let(x,n,true,NULL,from);
+        else if ((u&GIVEN) && copy_it<0 && !lent) {
             if (can) { fail(x,f->span,"CL3003","it is not known here whether this closure takes the variable or only looks at it; write its type where it is made",k->name); break; }
             let(x,n,true,NULL,from);
         } else { let(x,n,false,NULL,un(x,TOK_AMP,from,false)); to=un(x,TOK_STAR,to,false); }

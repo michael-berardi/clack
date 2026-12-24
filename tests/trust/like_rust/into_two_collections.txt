@@ -12,6 +12,6 @@ M(0)
 h|é|llo wörld
 lo  lwörld
 1 ""
-"" "cb"
+1 "cb"
 0r 1g 2r 
 ["a", "b", "a", "b", "a"]
