@@ -976,7 +976,7 @@ static Chain *chain(X *x,Expr *e) {
             if (of) { before(x,s->list,false,NULL,un(x,TOK_AMP,of,false)); before(x,s->state,true,NULL,num(x,0,"usize")); }
             else {  /* taken from the end, so it is turned round first */
                 if (iterates(x,f)) f=collected(x,chain(x,f));
-                else { char *t=x->v->type_of(x->v->sema,f); if (t && *t=='[') f=path_fn(x,"Vec","from",f); }  /* an array cannot get shorter */
+                else { char *t=x->v->type_of(x->v->sema,f); if (t && *t=='[') { Chain *each=arena_alloc(x->a,sizeof(*each)); *each=(Chain){.from=f,.at=f->span}; f=collected(x,each); } }  /* an array cannot get shorter */
                 before(x,s->list,true,NULL,f); s->state=NULL; Expr *cur=x->cur; x->cur=x->home->ahead; run(x,method(x,id(x,s->list),"reverse",NULL,NULL)); x->cur=cur;
             }
         }

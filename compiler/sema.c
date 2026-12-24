@@ -597,6 +597,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
         return;
     }
     if (unknown(got)||eq(want,got)) return;
+    { const char *a=want,*b=got; while (*a=='&' && *b=='&' && (strncmp(a,"&mut ",5) || !strncmp(b,"&mut ",5))) { a=deref((char *)a); b=deref((char *)b); } if (a!=want && !want_fixed_arr && unknown(b)) return; }  /* `&mut &_` */
     if (*want!='&' && eq(got,"&mut _")) return;  /* the variable of a loop over `&mut v`: read as what it refers to */
     /* A reference to something whose type is not known here, such as an element: code generation knows, and checks (refers_to). */
     if (!want_fixed_arr && *want=='&' && *got=='&' && unknown(deref(got)) && (strncmp(want,"&mut ",5) || !strncmp(got,"&mut ",5))) return;
@@ -670,7 +671,6 @@ static bool takes_one(Sema *s,const char *n) {
     return m->takers[at]!=NULL;
 }
 static bool const_named(Sema *s,const char *name) { return name && resolve(s,s->p->all_consts,s->p->const_count,NULL,name).fits; }
-static TypeExpr *matched(Sema *,Expr *);
 static void bind(Sema *s,char *name,char *t,Span sp,bool mut) {
     if (!name || eq(name,"_")) return;
     if (s->contract) {
@@ -2024,7 +2024,7 @@ static char *block(Sema *s,Expr *e) {
             char *decl=st->let_type?type(s,st->let_type):init;
             to_make(s,st->let_init,st->let_type,false);
             check_type(s,st->let_init,decl,init);
-            pattern(s,st->let_pat,unknown(decl)?init:decl,st->let_pat && st->let_pat->kind!=PAT_IDENT?matched(s,st->let_init):NULL,false,st->let_mut);
+            pattern(s,st->let_pat,unknown(decl)?init:decl,st->parted,false,st->let_mut);
             if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD && !covers(s,&st->let_pat,1,unknown(decl)?init:decl,st->let_init?st->let_init->known:NULL,NULL,0))
                 error(s,"CL3004",st->let_pat->span,"this pattern does not match every value; use `let .. else`, `if let` or `match`",NULL);
             bool any=false;
@@ -2254,7 +2254,7 @@ static char *infer(Sema *s,Expr *e) {
         bool has_guard=false, has_unguarded_catchall=false, open=true;
         a=visit(s,e->cond?e->cond:e->lhs); b="!";
         for (int i=0;i<e->arm_count;i++) {
-            MatchArm *arm=&e->arms[i]; pattern(s,arm->pat,a,matched(s,e->cond?e->cond:e->lhs),true,false);
+            MatchArm *arm=&e->arms[i]; pattern(s,arm->pat,a,e->parted,true,false);
             Expr *over=e->cond?e->cond:e->lhs;  /* `match &mut r` of an r that is a shared reference: its parts cannot be changed */
             if (over && !strncmp(a,"&mut ",5) && shared_way(a)) for (Binding *b=s->env;b!=save;b=b->next) b->shared=true;
             if (arm->guard) has_guard=true;
