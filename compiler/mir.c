@@ -3402,7 +3402,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             if (gives && may_hold_ref) {  /* what it found in an argument is not lent by the argument */
                 payload=0; bool told=false; for (int j=0;j<known->attr_count;j++) told|=eq(known->attrs[j].name,"fresh");  /* a text of its own, whatever its type says */
                 told|=only_str(known->ret_type) && known->body && !clack_only_views(known->texts);  /* it returns copies */
-                told|=known->ret_type && type_static(bc->l->s,known->ret_type,true);  /* `-> &'static str`: only what `gives` says of the body */
+                told|=known->gives_lasting || (known->ret_type && type_static(bc->l->s,known->ret_type,true));  /* `-> &'static str`: only what `gives` says of the body */
                 for (int k=0;k<known->param_count;k++) told|=gives[k]!=0;
                 bool guard=known->param_count && known->params[0].is_self && known->params[0].self_ref && (known->span.file_id==bc->l->s->library_file || known->span.file_id==bc->l->s->traits_file) && guard_in(bc->l->s,known->ret_type); told|=guard;
                 for (int k=0;k<given_count;k++) {
