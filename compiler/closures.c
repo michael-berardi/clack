@@ -637,7 +637,7 @@ static Expr *apply(X *x,Expr *f,Elem *args,int n,bool lent) {
         char *r=fresh(x,"value"); let(x,r,false,c->closure_ret,body); return id(x,r);
     }
     Expr *b=body->kind==EXPR_BLOCK?body:with_tail(x,body);
-    b->here=true; b->closure_ret=c->closure_ret; return b;
+    b->here=true; b->closure_ret=c->closure_ret?c->closure_ret:c->result; return b;
 }
 
 /* `for x in o` of an Option or a Result: a loop over a list of one or none, which takes the place of `on` in e. */

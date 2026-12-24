@@ -456,6 +456,7 @@ struct Expr {
     Param *closure_params;
     int closure_param_count;
     TypeExpr *closure_ret;
+    TypeExpr *result;       /* a closure: what generic.c found that it gives, where nothing says it and there is no `&` in it */
     bool moves;            /* `move |..|` */
     Expr *origin;          /* a closure: what it is a copy of */
     /* Written out by closures.c */

@@ -2719,7 +2719,7 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
             int kept=keeps && to<known->param_count && given[j].index<known->param_count?keeps[to*known->param_count+given[j].index]:ITSELF;
             if (!kept || (!is_ref(bc->l,given[j].place) && !has_room(bc,given[j].place))) continue;
             bool lent=given[j].receiver && !is_ref(bc->l,given[j].place);  /* the loans of such a one are of what is inside already */
-            others=union_loans(bc,others,kept&ITSELF || lent?given[j].loans:read_out(bc,given[j].loans));
+            others=union_loans(bc,others,(kept&ITSELF && !(library && eq(call->str_val,"append"))) || lent?given[j].loans:read_out(bc,given[j].loans));
         }
         if (!others) continue;
         if (given[i].written) { deposit(bc,p,given[i].place,others,0); deposit(bc,p,owner,others,0);
