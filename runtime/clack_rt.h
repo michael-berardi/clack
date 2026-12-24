@@ -382,6 +382,10 @@ static inline void clack_str_drop(ClackString *s) {
     s->data = NULL;
     s->len = s->cap = 0;
 }
+/* Each text has an address, also an empty one: an `Option<String>` is None where there is none (compiler/shared.h). */
+static inline ClackString clack_str_some(ClackString s) { return CLACK_UNLIKELY(!s.data) ? CLACK_STR("", 0) : s; }
+/* An `Option<String>` whose text was put there first: whether it counts. */
+static inline void clack_str_there(ClackString *s, bool is) { if (!is) clack_str_drop(s); else *s = clack_str_some(*s); }
 /* The common case is done in place. A string that has to move is given to the runtime and comes back as a value: its address is not
  * known outside of the function that has it. */
 ClackString clack_str_pushed(ClackString s, const char *p, size_t len);

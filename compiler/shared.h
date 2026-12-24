@@ -1,3 +1,12 @@
+/* An `Option` of a text needs no room of its own to say whether there is one: each text has an address, also an empty one, and None has none.
+ * `is_some` is that address, so `val` is set after it, and what sets `is_some` last says so with clack_str_there. */
+static bool text_option(CG *g,Text t) { return option(t) && eq(storage(g,arg(g,t,0)),"ClackString"); }
+/* `Some(code)` as C writes it. */
+static Text some_form(CG *g,Text t,Text code) { return text_option(g,t)?fmt(g,"{ .val = %s }",code):fmt(g,"{ .is_some = true, .val = %s }",code); }
+/* The value is in x already: whether it counts. */
+static void set_some(CG *g,Text t,Text x,Text there) {
+    if (text_option(g,t)) line(g,"clack_str_there(&%s.val, %s);",x,there); else line(g,"%s.is_some = %s;",x,there);
+}
 /* `Box<T>`, `Arc<T>` (which `Rc<T>` is as well) and `Weak<T>` of the library are one pointer in C, to one block of memory with the value in it.
  * Before the value of an `Arc` are its two counts (clack_share_new, clack_rt.h). The library writes them as a struct with a list of one in it,
  * `v`, and that is what every stage before this one sees: `b.v[0]` is the value. What the library does with `v` as a whole is written here

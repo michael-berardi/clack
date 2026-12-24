@@ -568,7 +568,8 @@ static Text aggregate(CG *g,Text t,Item *it) {
     d->busy=true;
     StrBuf b={0};
     sb_printf(&b,"struct %s {\n",d->name);
-    if (option(t)) sb_printf(&b,"    bool is_some;\n    %s val;\n",storage(g,arg(g,t,0)));
+    if (text_option(g,t)) sb_push_str(&b,"    union { ClackString val; size_t is_some; };\n");
+    else if (option(t)) sb_printf(&b,"    bool is_some;\n    %s val;\n",storage(g,arg(g,t,0)));
     else if (result(t)) {
         Text ok=storage(g,arg(g,t,0)),err=storage(g,arg(g,t,1));
         sb_printf(&b,"    bool is_ok;\n    %s ok;\n    %s err;\n",ok,err);
@@ -1483,7 +1484,7 @@ static void order(CG *g,Expr *e,Text t,Text x,Text y,Text r) {
     if (integer(t) || floating(t) || eq(t,"bool")) { line(g,"%s = %s < %s ? -1 : %s > %s ? 1 : %s == %s ? 0 : 2;",r,x,y,x,y,x,y); return; }
     if (option(t) || result(t)) {
         Text tag=option(t)?"is_some":"is_ok",f=option(t)?"val":"ok",v=arg(g,t,0);
-        line(g,"%s = %s(int)%s.%s - (int)%s.%s%s;",r,option(t)?"":"-(",x,tag,y,tag,option(t)?"":")");
+        line(g,"%s = %s!!%s.%s - !!%s.%s%s;",r,option(t)?"":"-(",x,tag,y,tag,option(t)?"":")");
         line(g,"if (!%s && %s.%s) {",r,x,tag); g->indent++; order(g,e,v,fmt(g,"%s.%s",x,f),fmt(g,"%s.%s",y,f),r); g->indent--;
         if (result(t)) { line(g,"} else if (!%s) {",r); g->indent++; order(g,e,arg(g,t,1),fmt(g,"%s.err",x),fmt(g,"%s.err",y),r); g->indent--; }
         line(g,"}"); return;
@@ -1570,7 +1571,7 @@ static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
     if (cmp && (option(t) || result(t))) {
         bool opt=option(t);
         Text tag=opt?"is_some":"is_ok",f=opt?"val":"ok",v=arg(g,t,0);
-        Value same=tmp(g,"bool",fmt(g,"%s.%s == %s.%s",x,tag,y,tag));  /* only what is there is looked at */
+        Value same=tmp(g,"bool",fmt(g,"!%s.%s == !%s.%s",x,tag,y,tag));  /* only what is there is looked at */
         if (!empty(v)) {
             line(g,"if (%s && %s.%s) {",same.code,x,tag); g->indent++;
             Text w=opt && option(b.type)?arg(g,b.type,0):v;  /* the one may refer to what the other has */
@@ -1650,7 +1651,7 @@ static Text three_way(CG *g,Expr *e,Value a,Value b) {
         line(g,"if (!%s) %s = (%s.len > %s.len) - (%s.len < %s.len);",c,c,x,y,x,y);
     } else if (generic(t,"Tuple")) { for (int i=0;arg(g,t,i);i++) next_part(g,e,c,x,y,fmt(g,"f%d",i),arg(g,t,i)); }
     else if (option(t)) {
-        line(g,"%s = (int)%s.is_some - (int)%s.is_some;",c,x,y); line(g,"if (%s.is_some) {",x); g->indent++;
+        line(g,"%s = !!%s.is_some - !!%s.is_some;",c,x,y); line(g,"if (%s.is_some) {",x); g->indent++;
         next_part(g,e,c,x,y,"val",arg(g,t,0)); g->indent--; line(g,"}");
     } else if (it && it->kind==ITEM_STRUCT) { for (int i=0;i<it->field_count;i++) if (!it->fields[i].is_ghost) next_part(g,e,c,x,y,ident(g,it->fields[i].name),type(g,it->fields[i].type)); }
     else if (it && it->kind==ITEM_ENUM) {
@@ -1802,7 +1803,7 @@ static Value assign(CG *g,Expr *e) {
         Value b=expr(g,e->rhs,a.type);
         if (!b.given || !eq(b.type,a.type)) {
             b=transfer(g,adapt(g,b,t,e->rhs));
-            b=val(a.type,fmt(g,"((%s){.%s = true, .%s = %s})",ctype(g,a.type),option(a.type)?"is_some":"is_ok",option(a.type)?"val":"ok",b.code));
+            b=val(a.type,option(a.type)?fmt(g,"((%s)%s)",ctype(g,a.type),some_form(g,a.type,b.code)):fmt(g,"((%s){.is_ok = true, .ok = %s})",ctype(g,a.type),b.code));
         } else b=transfer(g,b);
         drop(g,a);
         line(g,"%s = %s;",a.code,b.code);
@@ -2113,10 +2114,14 @@ static Value library_call(CG *g,Expr *e,const Builtin *b,Text expected) {
         Value r=tmp(g,t,NULL);
         Text tag=fmt(g,"%s.%s",r.code,opt?"is_some":"is_ok"),v=fmt(g,"%s.%s",r.code,opt?"val":"ok");
         Text err=opt?"NULL":fmt(g,"&%s.err",r.code);
+        if (opt && b->abi!=PARSE_OUT && b->abi!=FLAG_OUT) set_some(g,t,r.code,b->abi==READ_OUT?fmt(g,"%s(%s, &%s, %s)",name,args,v,err):b->abi==WRITE_OUT?fmt(g,"%s(%s, %s)",name,args,err):fmt(g,"%s(%s)",name,join_arg(g,args,fmt(g,"&%s",v))));
+        else if (text_option(g,t) && b->abi==FLAG_OUT) { Text ok=fresh(g); line(g,"bool %s;",ok); line(g,"%s = %s(%s, &%s);",v,name,args,ok); set_some(g,t,r.code,ok); }
+        else {
         if (b->abi==READ_OUT) line(g,"%s = %s(%s, &%s, %s);",tag,name,args,v,err);
         if (b->abi==WRITE_OUT) line(g,"%s = %s(%s, %s);",tag,name,args,err);
         if (b->abi==ENV_OUT) line(g,"%s = %s(%s);",tag,name,join_arg(g,args,fmt(g,"&%s",v)));
         if (b->abi==FLAG_OUT) line(g,"%s = %s(%s, &%s);",v,name,args,tag);
+        }
         if (b->abi==PARSE_OUT) {
             line(g,"%s = %s(%s, %s);",v,name,args,err);
             line(g,"%s = (%s != NULL);",tag,v);
@@ -2365,7 +2370,8 @@ static Value construct(CG *g,Expr *e,Text n,Text expected) {
     }
     if (none) return tmp(g,t,NULL);
     v=transfer(g,v);
-    return tmp(g,t,fmt(g,"{ .%s = %s, .%s = %s }",opt?"is_some":"is_ok",err?"false":"true",opt?"val":(err?"err":"ok"),v.code));
+    if (opt) return tmp(g,t,some_form(g,t,text_option(g,t)?fmt(g,"clack_str_some(%s)",v.code):v.code));
+    return tmp(g,t,fmt(g,"{ .is_ok = %s, .%s = %s }",err?"false":"true",err?"err":"ok",v.code));
 }
 static Value record(CG *g,Expr *e,Item *it,EnumVariant *v,int tag) {
     Value x=tmp(g,it->name,NULL);
@@ -3258,7 +3264,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
             error(g,e->span,"predicate requires an Option or Result value");
             return val("bool","false");
         }
-        Text pred=option(t)?fmt(g,"%s.is_some",s):result(t)?fmt(g,"%s.is_ok",s):eq(t,"Json")?fmt(g,"(%s != NULL)",s):"true";
+        Text pred=option(t)?fmt(g,text_option(g,t)?"(%s.is_some != 0)":"%s.is_some",s):result(t)?fmt(g,"%s.is_ok",s):eq(t,"Json")?fmt(g,"(%s != NULL)",s):"true";
         return val("bool",fmt(g,"%s%s",eq(n,"is_none") || eq(n,"is_err")?"!":"",pred));
     }
     if (eq(n,"unwrap_or") && e->arg_count) {
