@@ -836,9 +836,11 @@ static char *as_slices(Sema *s,char *a,char *b) {
 }
 /* What generic.c found to be a `&[T]`, next to the `&[T; 2]` a: the same T, without a length. */
 static char *lent_slice(Sema *s,const Expr *e,char *a,char *b) {
+    bool star=e->kind==EXPR_UNARY && e->op==TOK_STAR;  /* `*x` of a `&&[T]`, which is seen as a `&[T]` there */
     const TypeExpr *t=e->known; while (t && t->kind==TY_INFER) t=t->inner;
-    if (!t || t->kind!=TY_REF || t->is_mut || !a || strncmp(a,"&[",2) || !strrchr(a,';')) return b;
-    t=t->inner; while (t && t->kind==TY_INFER) t=t->inner;
+    if (!t || (t->kind!=TY_REF && !star) || t->is_mut || !a || strncmp(a,"&[",2) || !strrchr(a,';')) return b;
+    if (t->kind==TY_REF) t=t->inner;
+    while (t && t->kind==TY_INFER) t=t->inner;
     if (!t || t->kind!=TY_SLICE) return b;
     size_t n=(size_t)(strrchr(a,';')-a); a=arena_strndup(s->a,a,n+1); a[n]=']'; return a;
 }
@@ -1898,6 +1900,10 @@ static void raw_argument(Sema *s,Expr **arg,TypeExpr *to) {
         return;
     }
     if (!to || (!to->raw && to->kind!=TY_REF)) return;
+    for (Expr *way=*arg;to->raw && way && way->kind==EXPR_IF && way->else_branch;) {  /* `if v.is_empty() { null_mut() } else { v.as_mut_ptr() }`: each way by itself */
+        Expr *ends[]={way->then_branch,way->else_branch}; for (int i=0;i<2;i++) if (ends[i] && (ends[i]->kind==EXPR_BLOCK || ends[i]->kind==EXPR_UNSAFE) && ends[i]->tail_expr) raw_argument(s,&ends[i]->tail_expr,to);
+        way=way->else_branch->kind==EXPR_IF?way->else_branch:NULL; if (!way) return;
+    }
     Expr *in=*arg,*cast=NULL;
     for (bool on=true;on && in;) {  /* `.cast()` says what it points to, and the declaration does that */
         Expr *under=in->kind==EXPR_METHOD_CALL?in->callee?in->callee:in->lhs:NULL;
@@ -2176,6 +2182,7 @@ static bool hold_closure(Sema *s,Expr *e,int i) {
     memcpy(all,e->stmts,sizeof(*all)*(size_t)i); memcpy(all+i,lets,sizeof(*all)*(size_t)n); memcpy(all+i+n,e->stmts+i,sizeof(*all)*(size_t)(e->stmt_count-i));
     e->stmts=all; e->stmt_count+=n; return true;
 }
+#include "addresses.h"
 static char *block(Sema *s,Expr *e) {
     Binding *save=s->env;
     Expr *around=s->here; struct Looping *loops=s->loop; Item *fn=s->fn; char *self=s->self;
@@ -2189,6 +2196,7 @@ static char *block(Sema *s,Expr *e) {
     char *t="()";
     for (int i=0;i<e->stmt_count;i++) {
         Stmt *st=e->stmts[i]; if (!st) continue;
+        if (st->kind==STMT_LET && address_handed(s,e,i)) { i--; continue; }
         if (st->kind==STMT_LET && st->let_init && st->let_init->kind==EXPR_CLOSURE && hold_closure(s,e,i)) st=e->stmts[i];
         if (st->kind==STMT_LET) {
             wanted(st->let_init,st->let_type);

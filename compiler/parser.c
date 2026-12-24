@@ -1509,6 +1509,9 @@ static Expr *array(Parser *p) {
         } else {
             if (eat(p, TOK_COMMA)) arguments(p, e, TOK_RBRACKET);
             else expect(p, TOK_RBRACKET);
+            int lists = 0;  /* `[&["a", "b"], more]`: what the other is says how long they may be */
+            for (int i = 0; i < e->arg_count; ++i) lists += e->args[i]->kind == EXPR_UNARY && e->args[i]->op == TOK_AMP && e->args[i]->rhs && e->args[i]->rhs->kind == EXPR_ARRAY_LIT;
+            if (lists && lists < e->arg_count) p->module->abstract = true;
         }
     }
     return finish(p, e);
