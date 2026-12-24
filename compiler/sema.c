@@ -856,7 +856,16 @@ static bool variant_somewhere(Sema *s,const char *name) {
     for (int i=0;i<s->p->enum_count;i++) { EnumVariant *v=lookup_variant(s->p->all_enums[i],name); if (v && !v->tuple_count && !v->struct_field_count) return true; }
     return eq(name,"None");
 }
-typedef enum { C_NONE, C_BOOL, C_OPTION, C_RESULT, C_ENUM, C_ONE, C_SLICE, C_OPEN } Shape;
+typedef enum { C_NONE, C_BOOL, C_OPTION, C_RESULT, C_ENUM, C_ONE, C_SLICE, C_OPEN, C_SAID } Shape;
+/* The errors of tokio's channels are texts here, and are matched by the names that they have there: how many a type has. */
+static int said_by(Pattern *p,const char **names) {
+    const char *of=p->kind==PAT_ENUM && p->variant && p->name?p->name:NULL,*type=of?last(of):NULL; int n=0;
+    if (!type || (!eq(type,"RecvError") && !eq(type,"TryRecvError"))) return 0;
+    if (eq(type,"TryRecvError")) names[n++]="Empty";
+    names[n++]=strstr(of,"mpsc") || eq(last(p->variant),"Disconnected")?"Disconnected":"Closed";
+    if (eq(type,"RecvError") || strstr(of,"broadcast") || eq(last(p->variant),"Lagged")) names[n++]="Lagged";
+    return n;
+}
 /* How many rows the matrix of one constructor has, and whether all values of it are covered. `parts` new columns come first. */
 static bool covered(Cover *c,Matrix *m,char **types,int width);
 static bool under(Cover *c,Matrix *m,char **types,int width,int parts,char **part_types,const char *ctor,int field_count,char **fields,int slice) {
@@ -901,7 +910,7 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
     }
     char *t=types[0]; while (t && *t=='&') t=deref(t);
     Item *en=FIND(enum,t),*st=NULL;
-    Shape shape=C_NONE; int tuple=-1,longest=0;
+    Shape shape=C_NONE; int tuple=-1,longest=0,said=0; const char *says[3];
     if (eq(t,"bool")) shape=C_BOOL;
     else if (eq(t,"Option")) shape=C_OPTION;
     else if (eq(t,"Result")) shape=C_RESULT;
@@ -925,6 +934,7 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
             if (owners==1) en=owner,shape=C_ENUM;
             else if (p->kind==PAT_ENUM && !owners && (eq(n,"Some") || eq(n,"None"))) shape=C_OPTION;
             else if (p->kind==PAT_ENUM && !owners && (eq(n,"Ok") || eq(n,"Err"))) shape=C_RESULT;
+            else if (p->kind==PAT_ENUM && !owners && (said=said_by(p,says))) shape=C_SAID;
             else if (p->kind==PAT_ENUM) shape=C_OPEN;
         }
     }
@@ -943,10 +953,10 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
     }
     m=&flat;
     bool all=false;
-    if (shape==C_BOOL || shape==C_OPTION || shape==C_RESULT || shape==C_ENUM) {
-        int count=shape==C_ENUM?en->variant_count:2; all=true;
+    if (shape==C_BOOL || shape==C_OPTION || shape==C_RESULT || shape==C_ENUM || shape==C_SAID) {
+        int count=shape==C_ENUM?en->variant_count:shape==C_SAID?said:2; all=true;
         for (int i=0;i<count;i++) {
-            const char *v=shape==C_ENUM?en->variants[i].name:shape==C_BOOL?(i?"true":"false"):shape==C_OPTION?(i?"Some":"None"):(i?"Ok":"Err");
+            const char *v=shape==C_ENUM?en->variants[i].name:shape==C_SAID?says[i]:shape==C_BOOL?(i?"true":"false"):shape==C_OPTION?(i?"Some":"None"):(i?"Ok":"Err");
             bool there=false;
             for (int k=0;k<m->count;k++) {
                 Pattern *p=m->rows[k][0];
@@ -957,9 +967,9 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
         }
         if (all) {
             for (int i=0;i<count;i++) {
-                const char *v=shape==C_ENUM?en->variants[i].name:shape==C_BOOL?(i?"true":"false"):shape==C_OPTION?(i?"Some":"None"):(i?"Ok":"Err");
+                const char *v=shape==C_ENUM?en->variants[i].name:shape==C_SAID?says[i]:shape==C_BOOL?(i?"true":"false"):shape==C_OPTION?(i?"Some":"None"):(i?"Ok":"Err");
                 EnumVariant *ev=shape==C_ENUM?&en->variants[i]:NULL;
-                int parts=ev?ev->tuple_count+ev->struct_field_count:shape==C_BOOL || (shape==C_OPTION && !i)?0:1;
+                int parts=ev?ev->tuple_count+ev->struct_field_count:shape==C_BOOL || (shape==C_OPTION && !i) || (shape==C_SAID && !eq(v,"Lagged"))?0:1;
                 char **part_types=arena_alloc(s->a,sizeof(*part_types)*(size_t)(parts+1)),**fields=NULL;
                 if (ev && ev->struct_field_count) fields=arena_alloc(s->a,sizeof(*fields)*(size_t)parts);
                 for (int k=0;k<parts;k++) {

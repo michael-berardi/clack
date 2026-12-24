@@ -127,6 +127,14 @@ extern "C" {
     #[axiom] fn clack_std_sock_open(to: &[i64], what: i64, ms: i64) -> i64;
     #[axiom] fn clack_std_sock_path(at: &str, what: i64) -> i64;
     #[axiom] fn clack_std_sock_task(h: i64, on: bool) -> i64;
+    #[axiom] fn clack_std_bell_new() -> i64;
+    #[axiom] fn clack_std_bell_drop(b: i64);
+    #[axiom] fn clack_std_bell_of(b: i64, task: i64);
+    #[axiom] fn clack_std_bell_next(b: i64, wait: bool) -> i64;
+    #[axiom] fn clack_std_task_keep(task: i64) -> i64;
+    #[axiom] fn clack_std_task_drop(task: i64);
+    #[axiom] fn clack_std_task_abort(task: i64);
+    #[axiom] fn clack_std_task_over(task: i64) -> bool;
     #[axiom] fn clack_std_sock_wait(h: i64, write: bool) -> i64;
     #[axiom] fn clack_std_sock_try(h: i64, b: &mut [u8], write: bool) -> i64;
     #[axiom] fn clack_std_sock_who(h: i64, out: &mut Vec<i64>) -> i64;
@@ -1364,6 +1372,8 @@ fn std__between(a: i64, b: i64) -> Duration {
 }
 
 impl Instant {
+    pub fn from_std(at: Instant) -> Instant { at }  // tokio's: one type here
+    pub fn into_std(self) -> Instant { self }
     pub fn now() -> Instant { Instant { ns: clack_std_time_now(1) } }
     pub fn elapsed(&self) -> Duration { std__between(clack_std_time_now(1), self.ns) }
     pub fn duration_since(&self, o: Instant) -> Duration { std__between(self.ns, o.ns) }
@@ -1488,6 +1498,9 @@ impl Command {
     pub fn env_remove<P: AsRef<OsStr>>(&mut self, k: P) -> &mut Command { self.envs.push(k.text__().to_string()); self.envs.push(String::new()); self }
     pub fn env_clear(&mut self) -> &mut Command { self.envs.clear(); self.bare = true; self }
     pub fn current_dir<P: AsRef<Path>>(&mut self, p: P) -> &mut Command { self.dir = p.text__().to_string(); self }
+    pub fn as_std(&self) -> &Command { self }  // tokio's: one type here
+    pub fn as_std_mut(&mut self) -> &mut Command { self }
+    pub fn into_std(self) -> Command { self }
     pub fn kill_on_drop(&mut self, yes: bool) -> &mut Command { self.ends = yes; self }
     pub fn process_group(&mut self, group: i32) -> &mut Command { self.group = group as i64; self }
     pub fn stdin(&mut self, s: Stdio) -> &mut Command { self.io[0] = s; self.set[0] = 1; self }
@@ -2089,6 +2102,7 @@ struct Queue<T> { items: Vec<Option<T>>, head: usize, senders: usize, open: bool
 pub fn task__ms__(d: Duration) -> i64 { let ms = d.as_nanos().div_ceil(1000000); if ms > 9223372036854 { 9223372036854 } else { ms as i64 } }
 pub fn task__sleep(d: Duration) { std::time::sleep_ms(task__ms__(d)); }
 pub fn task__sleep_until(at: Instant) { task__sleep(at.saturating_duration_since(Instant::now())); }
+pub fn task__until__(at: Instant) -> Duration { at.saturating_duration_since(Instant::now()) }
 pub fn task__yield_now() { clack_std_thread_yield(); }
 pub fn task__block_on<T>(x: T) -> T { x }
 pub struct Interval { every: Duration, next: Instant }
@@ -2127,6 +2141,92 @@ impl<T> Drop for TaskGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_st
 impl<T: Display> Display for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
 impl<T: Debug> Debug for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("{:?}", self.v[0])) } }
 
+// Stops a task, and does not keep it from being forgotten.
+pub struct AbortHandle { t: i64 }
+//@name std::task::AbortHandle AbortHandle
+impl AbortHandle {
+    pub fn abort(&self) { clack_std_task_abort(self.t); }
+    pub fn is_finished(&self) -> bool { clack_std_task_over(self.t) }
+}
+impl Clone for AbortHandle { fn clone(&self) -> AbortHandle { AbortHandle { t: clack_std_task_keep(self.t) } } }
+impl Drop for AbortHandle { fn drop(&mut self) { clack_std_task_drop(self.t); } }
+
+// Tasks that are waited for in the order in which they end: each rings the bell when it is over. `spawn` is given a task that runs (the
+// compiler makes it of an `async` block, a call or a closure).
+pub struct JoinSet<T> { tasks: Vec<JoinHandle<T>>, bell: i64 }
+//@name std::task::JoinSet JoinSet
+impl<T> JoinSet<T> {
+    pub fn new() -> JoinSet<T> { JoinSet { tasks: Vec::new(), bell: clack_std_bell_new() } }
+    pub fn spawn(&mut self, task: JoinHandle<T>) -> AbortHandle {
+        let t = task.raw__();
+        clack_std_bell_of(self.bell, t);
+        self.tasks.push(task);
+        AbortHandle { t: clack_std_task_keep(t) }
+    }
+    pub fn spawn_blocking(&mut self, task: JoinHandle<T>) -> AbortHandle { self.spawn(task) }
+    pub fn len(&self) -> usize { self.tasks.len() }
+    pub fn is_empty(&self) -> bool { self.tasks.len() == 0 }
+    fn next__(&mut self, wait: bool) -> Option<Result<T, String>> {
+        if self.tasks.len() == 0 { return None; }
+        let t = clack_std_bell_next(self.bell, wait);
+        if t == 0 { return None; }
+        let mut at: usize = 0;
+        while at < self.tasks.len() && self.tasks[at].raw__() != t { at += 1; }
+        if at == self.tasks.len() { return None; }
+        let task = self.tasks.remove(at);
+        Some(std::task::join(task))
+    }
+    pub fn join_next(&mut self) -> Option<Result<T, String>> { self.next__(true) }
+    pub fn try_join_next(&mut self) -> Option<Result<T, String>> { self.next__(false) }
+    pub fn join_all(self) -> Vec<T> {
+        let mut me = self;
+        let mut all: Vec<T> = Vec::new();
+        loop { match me.join_next() { Some(Ok(x)) => all.push(x), Some(Err(why)) => panic!("{}", why), None => { return all; } } }
+    }
+    pub fn abort_all(&mut self) { for i in 0..self.tasks.len() { clack_std_task_abort(self.tasks[i].raw__()); } }
+    pub fn detach_all(&mut self) { self.tasks.clear(); clack_std_bell_drop(self.bell); self.bell = clack_std_bell_new(); }
+    pub fn shutdown(&mut self) { self.abort_all(); while self.tasks.len() > 0 { if self.next__(true).is_none() { return; } } }
+}
+impl<T> Drop for JoinSet<T> { fn drop(&mut self) { self.abort_all(); clack_std_bell_drop(self.bell); } }
+impl<T> Default for JoinSet<T> { fn default() -> JoinSet<T> { JoinSet::new() } }
+
+//@mod std::task::runtime
+// A task is a thread, so there is nothing to set up.
+pub struct RuntimeBuilder { set: i64 }
+//@name std::task::runtime::Builder RuntimeBuilder
+impl RuntimeBuilder {
+    pub fn new_current_thread() -> RuntimeBuilder { RuntimeBuilder { set: 0 } }
+    pub fn new_multi_thread() -> RuntimeBuilder { RuntimeBuilder { set: 0 } }
+    pub fn enable_all(&mut self) -> &mut RuntimeBuilder { self }
+    pub fn enable_io(&mut self) -> &mut RuntimeBuilder { self }
+    pub fn enable_time(&mut self) -> &mut RuntimeBuilder { self }
+    pub fn worker_threads(&mut self, n: usize) -> &mut RuntimeBuilder { if n == 0 { panic!("Worker threads cannot be set to 0"); } self }
+    pub fn max_blocking_threads(&mut self, n: usize) -> &mut RuntimeBuilder { if n == 0 { panic!("Max blocking threads cannot be set to 0"); } self }
+    pub fn thread_name<N: Into<String>>(&mut self, name: N) -> &mut RuntimeBuilder { self }
+    pub fn thread_stack_size(&mut self, n: usize) -> &mut RuntimeBuilder { self }
+    pub fn build(&mut self) -> Result<Runtime, Error> { Ok(Runtime { tasks: 0 }) }
+}
+pub struct Runtime { tasks: i64 }
+impl Runtime {
+    pub fn new() -> Result<Runtime, Error> { Ok(Runtime { tasks: 0 }) }
+    pub fn block_on<T>(&self, done: T) -> T { done }
+    pub fn spawn<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { task }
+    pub fn spawn_blocking<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { task }
+    pub fn handle(&self) -> RuntimeHandle { RuntimeHandle { tasks: 0 } }
+    pub fn shutdown_background(self) {}
+    pub fn shutdown_timeout(self, d: Duration) {}
+}
+#[derive(Clone)]
+pub struct RuntimeHandle { tasks: i64 }
+//@name std::task::runtime::Handle RuntimeHandle
+impl RuntimeHandle {
+    pub fn current() -> RuntimeHandle { RuntimeHandle { tasks: 0 } }
+    pub fn block_on<T>(&self, done: T) -> T { done }
+    pub fn spawn<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { task }
+    pub fn spawn_blocking<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { task }
+}
+
+//@mod std::task
 // What tokio::io and tokio::net have. A wait in them ends when the task is stopped or its time is up, as every other one in a task.
 //@mod std::io
 //@name std::io::AsyncRead Read

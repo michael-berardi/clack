@@ -55,6 +55,7 @@ typedef struct Parser {
     Expr **parts;           /* every `&mut x[a..b]`; one with of_range is not an argument yet */
     int part_count;
     struct Closure_ { const char *name; struct Closure_ *up; } *closures;  /* the names that closures have here */
+    struct Future_ { const char *name; bool waits; struct Future_ *up; } *futures;  /* names of `async` blocks that have not run yet; not `waits`: something else by that name */
     TokenKind local_end;    /* in thread_local!: what closes it; TOK_EOF elsewhere */
     bool foreign;           /* in `extern "C"`, where an `fn` is one of C */
 } Parser;
@@ -1182,16 +1183,23 @@ static Expr *block(Parser *p) {
     expect(p, TOK_LBRACE);
     Inner *around = p->inner;
     ClackMacro *macros = p->macros;
+    struct Future_ *futures = p->futures;
     inner_items(p);
     statements(p, e);
     expect(p, TOK_RBRACE);
     p->inner = around;
+    p->futures = futures;
     p->macros = macros;
     --p->depth;
     return finish(p, e);
 }
 
 static Expr *path_expr(Parser *p, bool allow_struct);
+/* The names of this pattern are from here on that of an `async` block, or of anything but one. */
+static void binds_again(Parser *p, const Pattern *pat, bool waits) {
+    if ((pat->kind == PAT_IDENT || pat->kind == PAT_AT) && pat->name) { struct Future_ *f = NEW(p, struct Future_); *f = (struct Future_){pat->name, waits, p->futures}; p->futures = f; }
+    for (int i = 0; i < pat->sub_count; ++i) binds_again(p, pat->subpats[i], false);
+}
 /* One statement of the block `e`, or its value. */
 static void statement(Parser *p, Expr *e) {
     if (kind(p) == TOK_HASH) {  /* `#[allow(..)] let x`: the attributes of a statement that is no item */
@@ -1242,6 +1250,13 @@ static void statement(Parser *p, Expr *e) {
             p->module->abstract |= !s->let_type;
         }
         s->let_init = lent_for(p, s->let_pat, s->let_init);
+        bool later = s->let_init && s->let_init->kind == EXPR_BLOCK && s->let_init->async_block && !s->let_init->awaited && !s->let_type && s->let_pat->kind == PAT_IDENT && s->let_pat->name;
+        if (later) {  /* it runs where it is waited for: it is a closure until then */
+            Expr *run = node(p, EXPR_CLOSURE, s->let_init->span), *does = s->let_init;
+            run->moves = does->moves; does->async_block = does->here = does->moves = false;
+            run->rhs = does; s->let_init = run; s->let_mut = s->let_pat->is_mut = true; p->module->abstract = true;
+        }
+        if (later || p->futures) binds_again(p, s->let_pat, later);
         Expr *of = s->let_init && s->let_init->kind == EXPR_METHOD_CALL && !s->let_init->arg_count && !strcmp(s->let_init->method_name, "clone") ? (s->let_init->callee ? s->let_init->callee : s->let_init->lhs) : s->let_init;
         if (of && of->kind == EXPR_IDENT && of->str_val) for (struct Closure_ *c = p->closures; c; c = c->up) p->module->abstract |= !strcmp(c->name, of->str_val);  /* `let g = f;`: a value */
         if (of && of->kind == EXPR_CLOSURE && s->let_pat && s->let_pat->kind == PAT_IDENT) { struct Closure_ *c = arena_alloc(p->arena, sizeof(*c)); *c = (struct Closure_){s->let_pat->name, p->closures}; p->closures = c; }
@@ -1537,6 +1552,7 @@ static Expr *timed(Parser *p, Expr *call, bool exits) {
 /* `join!(a, b)`: each in a task of its own, then all results. */
 static Expr *joined(Parser *p, Expr *macro) {
     Span at = macro->span;
+    p->module->abstract = true;  /* generic.c finds out what the arms use, and how */
     Expr *all = node(p, EXPR_BLOCK, at), *results = node(p, EXPR_TUPLE, at);
     p->arms = ++p->lifted;
     for (int i = 0; i < macro->arg_count; ++i) {
@@ -1550,6 +1566,7 @@ static Expr *joined(Parser *p, Expr *macro) {
 /* `select! { x = a => .., _ = b => .. }`: the arms run in tasks; the first that takes something or finishes wins and the
  * others are stopped before its branch runs. */
 static Expr *selected(Parser *p, Span at) {
+    p->module->abstract = true;
     Expr *all = node(p, EXPR_BLOCK, at);
     Pattern *pats[32];
     Expr *futures[32], *bodies[32];
@@ -1891,6 +1908,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         }
         return built_in(p, finish(p, e));
     } else if (allow_struct && eat(p, TOK_LBRACE)) struct_lit(p, e);
+    if (e->kind == EXPR_IDENT && !e->path_len) for (struct Future_ *f = p->futures; f; f = f->up) if (!strcmp(f->name, seg)) { if (f->waits) return finish(p, call_of(p, finish(p, e), e->span)); break; }
     if (e->path_len == 2 && of_language(e->path_segs[0])) { if (!strcmp(seg, "from") || !strcmp(seg, "try_from")) p->module->abstract = true; library_name(p, seg); }
     if (e->path_len || e->kind == EXPR_STRUCT_LIT || (e->kind == EXPR_IDENT && *seg >= 'A' && *seg <= 'Z')) APPEND(p, p->module->paths, p->module->path_count, e);
     return finish(p, e);
@@ -2388,6 +2406,10 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
             return spawned(p, finish(p, e));
         { Expr *with = with_parts(p, finish(p, e)); if (with != e) return with; }
         if (e->arg_count == 1 && is_task_path(p, left, "block_on")) return awaited(p, e->args[0]);
+        if (e->arg_count == 2 && is_task_path(p, left, "timeout_at")) {
+            e->args[0] = task_call(p, "until__", e->args[0], e->args[0]->span);
+            return timed(p, finish(p, e), p->exits != before);
+        }
         if (e->arg_count == 2 && is_task_path(p, left, "timeout")) {
             return timed(p, finish(p, e), p->exits != before);
         }
@@ -2412,6 +2434,11 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
             e->callee = left;
             library_name(p, e->method_name);
             arguments(p, e, TOK_RPAREN);
+            if (e->arg_count == 1) {  /* of a JoinSet or a Runtime: what they are given is a task by then */
+                Expr *arg = e->args[0]; bool work = !strcmp(e->method_name, "spawn") && arg->kind == EXPR_BLOCK && arg->async_block;
+                if (work || (!strcmp(e->method_name, "spawn_blocking") && arg->kind == EXPR_CLOSURE)) { e->args[0] = finish(p, spawn_of(p, arg, true, arg->span)); p->module->abstract = true; }
+                else if (!strcmp(e->method_name, "block_on")) e->args[0] = awaited(p, arg);
+            }
             by_range(p, e);
             if (left->kind == EXPR_RANGE && e->arg_count == 1 && !strcmp(e->method_name, "contains")) return finish(p, in_range(p, left, e->args[0]));
             finish(p, e);

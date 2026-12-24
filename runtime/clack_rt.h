@@ -846,6 +846,7 @@ ClackEnd *clack_sync_clone(ClackEnd *e);
 ClackEnd *clack_sync_subscribe(ClackEnd *e);
 void clack_sync_drop(ClackEnd *e);
 void clack_sync_own(ClackEnd *e, bool mine);
+uint64_t clack_str_number_after(ClackString s, size_t at);  /* 3 of `channel lagged by 3` */
 void clack_sync_close(ClackEnd *e);
 bool clack_sync_is_closed(ClackEnd *e);
 int64_t clack_sync_count(ClackEnd *e, int what);  /* 0: values or permits there, 1: senders, 2: receivers, 3: room */

@@ -386,7 +386,8 @@ typedef struct Param {
     bool self_mut;
     Pattern *pat;         /* closures: what it is */
     bool once;            /* closures: written `&&T`, and `&T` here */
-    unsigned char lent;   /* of an arm of join! or select!: the place of the caller, 1 to look at, 2 to change; 3 and 4 the same of one that is no reference there */
+    unsigned char lent;   /* of an arm of join! or select!: the place of the caller, 1 to look at, 2 to change */
+    bool passed;          /* of an arm: it gets the caller's reference */
     bool taken;           /* of an arm: it was given to it */
     Span span;
 } Param;
@@ -814,7 +815,7 @@ typedef struct MirLocal {
     bool peek;              /* a copy read out of a place: nothing is owed for it until it is taken from there */
     int once;               /* `let x;`: the local that is used up when x gets its value, plus one */
     bool gate;              /* .. and that is one of those */
-    unsigned char in_place; /* of an arm: a variable of the function around it, 1 to look at, 2 to change; and 3 or 4 where that is no reference */
+    unsigned char in_place; /* of an arm: a variable of the function around it, 1 to look at, 2 to change */
     TypeExpr *full;         /* the whole type, with what a container holds, where it is known; type_name leaves that out */
     Span span;
 } MirLocal;

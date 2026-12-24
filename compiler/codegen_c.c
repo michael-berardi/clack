@@ -2781,7 +2781,8 @@ static Value method_call(CG *g,Expr *e,Text want) {
     Value on=expr(g,recv,context),x=deref(g,on);
     if (bytes_of(recv) && !x.movable && clack_mutates_receiver(n)) x=on=copy(g,x);
     Text t=x.type,s=x.code;
-    if (generic(t,"JoinHandle") && !e->arg_count && (eq(n,"abort") || eq(n,"is_finished"))) {
+    if (generic(t,"JoinHandle") && !e->arg_count && (eq(n,"abort") || eq(n,"is_finished") || eq(n,"raw__"))) {
+        if (eq(n,"raw__")) return local(g,"i64",fmt(g,"(int64_t)(intptr_t)%s.p",s));
         if (eq(n,"abort")) { line(g,"clack_task_abort(%s);",s); return unit(); }
         return local(g,"bool",fmt(g,"clack_task_is_finished(%s)",s));
     }
@@ -3302,6 +3303,16 @@ static Text pattern(CG *g,Pattern *p,Value a,bool bindings) {
         return check;
     }
     int tag=0;
+    if (string(t) && p->kind!=PAT_IDENT) {  /* what tokio's channels say when there is nothing to take: texts here */
+        static Text const said[][2]={{"Empty","channel empty"},{"Closed","channel closed"},{"Disconnected","channel closed"},{"Lagged","channel lagged by "},{"Full","no available capacity"}};
+        for (int i=0;i<5;i++) if (eq(n,said[i][0])) {
+            if (i!=3) for (int k=0;k<p->sub_count;k++) if (p->subpats[k]->kind!=PAT_WILDCARD && p->subpats[k]->kind!=PAT_REST) {
+                error(g,p->span,fmt(g,"a channel of tokio does not give the value back that it did not take: write `%s(_)`, and send a clone where it is needed afterwards",n)); break;
+            }
+            if (bindings && p->sub_count==1 && i==3) let_part(g,p->subpats[0]->name,val("u64",fmt(g,"clack_str_number_after(%s, %zu)",s,strlen(said[i][1]))));
+            return i==3?fmt(g,"clack_str_starts_with(%s, CLACK_STR(\"%s\", %zu))",s,said[i][1],strlen(said[i][1])):fmt(g,"clack_str_eq(%s, CLACK_STR(\"%s\", %zu))",s,said[i][1],strlen(said[i][1]));
+        }
+    }
     EnumVariant *v=variant(user_type(g,t),n,&tag);
     Text check="true",member=NULL,mt=NULL;
     if (option(t) && (eq(n,"Some") || eq(n,"None"))) {
@@ -4654,6 +4665,14 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
     for (int i=0;i<task->param_count && i<closure->arg_count;i++) {
         Value x=expr(g,closure->args[i],NULL);
         bool lent=task->params[i].lent;
+        if (task->params[i].passed && x.type && *x.type=='&' && x.type[1]) {
+            given[i]=x;
+            TypeExpr *type=NULL,**at=&type; Text t=x.type;
+            for (;*t=='&';t++,at=&(*at)->inner) { *at=arena_alloc(&g->mem,sizeof(**at)); memset(*at,0,sizeof(**at)); (*at)->kind=TY_REF; (*at)->is_mut=task->params[i].type && task->params[i].type->is_mut; }
+            *at=arena_alloc(&g->mem,sizeof(**at)); memset(*at,0,sizeof(**at)); (*at)->kind=TY_NAMED; (*at)->name=(char *)t;
+            task->params[i].type=type;
+            continue;
+        }
         if (lent) {
             while (x.type && *x.type=='&') x=deref(g,x);
             if (known(x.type) && !empty(x.type) && !x.fixed) {
@@ -4841,7 +4860,7 @@ static Text signature(CG *g,Item *fn,Text owner) {
         Text as=c_param(g,fn,i);
         args=join_arg(g,args,fmt(g,"%s %s%s",as?as:storage(g,t),p->lent?"*":"",n));
         if (!g->header) {
-            if (p->lent) { Value at=val(t,fmt(g,"(*%s)",n)); at.seen=p->lent&1; bind(g,name,at); continue; }  /* it stays where it is */
+            if (p->lent) { Value at=val(t,fmt(g,"(*%s)",n)); at.seen=p->lent==1; bind(g,name,at); continue; }  /* it stays where it is */
             Value v=val(t,n); v.param=true;
             v.seen=*t=='&'?(p->is_self?!p->self_mut:p->type && p->type->kind==TY_REF && !p->type->is_mut):!fn->is_extern_c && only_reads(g,fn,i);
             bind(g,name,v);

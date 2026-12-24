@@ -587,7 +587,7 @@ static void transfer(Lower *l,int dst,int src,Expr *e) {
     }
     if (v->in_place && !v->is_copy) {  /* the variable of who waits for this arm, which has not given it away */
         TypeExpr *is=v->full; bool counted=is && is->kind==TY_NAMED && is->name && (eq(is->name,"JoinHandle") || clack_is_sync_type(is->name));  /* what `.await` is written after */
-        if (v->in_place>2 && !counted && !l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL4004",e?e->span:v->span,"an arm of join! or select! cannot take this out of the function around it","Write `async move { .. }`, or give it a clone.");
+        if (!counted && !l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL4004",e?e->span:v->span,"an arm of join! or select! cannot take this out of the function around it","Write `async move { .. }`, or give it a clone.");
         emit(l,MIR_ASSIGN,dst,src,-1,e); return;
     }
     emit(l,v->is_copy?MIR_ASSIGN:MIR_MOVE,dst,src,-1,e);
@@ -1659,7 +1659,7 @@ static bool keeps_linear(const char *n,const TypeExpr *on) {
         "is_some","is_none","is_ok","is_err","contains_key","keys","clone","slice",NULL};  /* the last two are answered elsewhere */
     if (on->kind==TY_NAMED && eq(on->name,"Map") && (eq(n,"insert") || eq(n,"remove"))) return false;  /* what was there before is lost */
     if (on->kind==TY_NAMED && eq(on->name,"Option") && eq(n,"insert")) return false;
-    if (on->kind==TY_NAMED && eq(on->name,"JoinHandle")) return eq(n,"is_finished");  /* `abort` would lose what it gives */
+    if (on->kind==TY_NAMED && eq(on->name,"JoinHandle")) return eq(n,"is_finished") || eq(n,"raw__");  /* `abort` would lose what it gives */
     for (int i=0;all[i];i++) if (eq(n,all[i])) return true;
     return false;
 }
@@ -3183,13 +3183,13 @@ static bool changes_through(Lower *l,Expr *e,const char *n,bool value) {
     return false;
 }
 /* How an arm of join! or select! uses x: 0 looks at it where it is, 1 changes it there, 2 takes it, 3 has a copy (of a number, say). -1: it is no
- * arm, or the name came into it with a closure that was written out there; then it has a copy, too. */
+ * arm, or the name is that of a copy a closure made that was written out there. */
 static int arm_use(Lower *l,Expr *e,const char *n,int x) {
     if (!e->arm_group || e->task_moves || x<0) return -1;
     int how=-1; bool copied=true;
     for (ArmUse *u=e->arm_uses;u;u=u->next) if (eq(u->name,n)) { if (u->how>how) how=u->how; copied&=u->copied; }
     TypeExpr *t=full_type(l,x); bool ref=t && t->kind==TY_REF;
-    if (how<0) return -1;
+    if (how<0) return ref?t->is_mut:-1;  /* a closure works with what is there through a reference of its own */
     if (e->moves && !ref) return 2;
     return how==0 && copied?3:how==2 && ref?1:how;
 }
@@ -3225,7 +3225,8 @@ static int lower_task(Lower *l,Expr *e) {
         int x=lookup(l,c->str_val),how=arm_use(l,e,c->str_val,x);
         TypeExpr *whole=full_type(l,x),*t=behind_refs(whole);
         if (first) it->params[i]=(Param){.name=c->str_val,.span=c->span,.is_mut=l->f->locals[x].is_mut,.type=t?t:new_type(l,TY_INFER,NULL,NULL)};
-        if (first) it->params[i].lent=how==0 || how==1?how+(whole && whole->kind==TY_REF?1:3):0,it->params[i].taken=how==2;
+        bool lent=how==0 || how==1,ref=whole && whole->kind==TY_REF;
+        if (first) { Param *p=&it->params[i]; p->lent=lent && !ref?how+1:0; p->taken=how==2; if ((p->passed=lent && ref)) p->type=whole; }
         if (how<0 && !l->d->error_count && ((whole && whole->kind==TY_REF && whole->is_mut) || !strncmp((l->f->locals[x].type_name?l->f->locals[x].type_name:""),"&mut ",5)))
             if (changes_through(l,it->body,c->str_val,true))
             diag_add(l->d,DIAG_ERROR,"CL4004",c->span,"a task cannot change what is around it through a `&mut`","It works with a copy. Let it return the new value.");
