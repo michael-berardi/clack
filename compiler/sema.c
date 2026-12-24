@@ -2116,6 +2116,8 @@ static char *call(Sema *s,Expr *e) {
     if (method && unknown(whole) && !e->arg_count && eq(name,"iter_mut")) return "&mut _";  /* the borrow checker makes it `&mut target` */
     if (method && unknown(whole) && !e->arg_count && eq(name,"into_iter") && recv && *recv=='&') return recv;
     if (eq(name,"format") || (eq(name,"to_string") && (method || !target || target->path_len<2 || !eq(target->path_segs[0],"serde_json")))) return "String";
+    if (method && (eq(whole,"str") || eq(whole,"String")) && (eq(name,"to_lowercase") || eq(name,"to_uppercase") || eq(name,"to_ascii_lowercase") || eq(name,"to_ascii_uppercase") ||
+        eq(name,"replace") || eq(name,"replacen") || eq(name,"repeat") || eq(name,"to_owned"))) return "String";  /* a text of its own, whatever it was made of */
     if (eq(name,"vec")) return "Vec";
     if (!method && eq(name,"for_good__")) return e->known?wrap(s,"&mut ",type(s,e->known->inner),""):"&mut _";
     if (!method && eq(name,"to_change__")) return e->known?wrap(s,"&mut ",type(s,e->known->inner),""):"&mut _";

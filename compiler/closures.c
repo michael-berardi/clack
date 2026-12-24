@@ -1804,7 +1804,7 @@ static Expr *any_of(X *x,Expr *f) {
     for (int i=0;i<f->arg_count;i++) { Expr *one=two(x,EXPR_BINARY,TOK_EQEQ,id(x,n),f->args[i]); all=all?two(x,EXPR_BINARY,TOK_OROR,all,one):one; }
     ADD(x->a,c->closure_params,c->closure_param_count,((Param){.name=n,.pat=pat(x,PAT_IDENT,n,false),.span=f->span})); c->rhs=c->then_branch=c->tail_expr=all; return c;
 }
-static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refers,bool library);
+static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refers,const char *library);
 static bool expand_ready(const ClosureEnv *v,Expr *e) {
     static const char *const names[]={"split","split_terminator","split_inclusive","rsplit","splitn","rsplitn","split_once","rsplit_once","matches","match_indices","find","rfind","contains","starts_with","ends_with","strip_prefix","strip_suffix",
         "trim_start_matches","trim_end_matches","trim_matches","binary_search_by","binary_search_by_key","partition_point","get_or_insert_with","retain",NULL};
@@ -1824,7 +1824,7 @@ static bool expand_ready(const ClosureEnv *v,Expr *e) {
         for (int j=0;j<m->items[i]->method_count;j++) {
             Item *it=m->items[i]->methods[j]; if (!eq(it->name,n) || it->param_count!=e->arg_count+1) continue;
             if (g) { if (!eq(want,"String")) return false; e->args[e->arg_count-1]=g; }
-            return put_in(v,x,e,it,NULL,refers,true);
+            return put_in(v,x,e,it,NULL,refers,want);
         }
     }
     return false;
@@ -1854,9 +1854,13 @@ static bool expand_taker(const ClosureEnv *v,Expr *e) {
     if (e->kind==EXPR_METHOD_CALL && iterates(start(v,e),receiver(e))) return false;
     Item *f=v->taker(v->sema,e,&self,&refers);
     if (!f) return false;
-    return put_in(v,start(v,e),e,f,self,refers,false);
+    return put_in(v,start(v,e),e,f,self,refers,NULL);
 }
-static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refers,bool library) {
+static TypeExpr *text_lent(X *x) {
+    TypeExpr *t=arena_alloc(x->a,sizeof(*t)),*r=arena_alloc(x->a,sizeof(*r)); *t=(TypeExpr){.kind=TY_NAMED,.name="str"}; *r=(TypeExpr){.kind=TY_REF,.inner=t}; return r;
+}
+static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refers,const char *library) {
+    bool on_text=library && eq(library,"String");  /* `library`: the type a function of the library is one of, or NULL */
     int off=e->kind==EXPR_METHOD_CALL && f->param_count && f->params[0].is_self; const Subst *s=NULL;
     if (f->requires_count || f->ensures_count) { fail(x,f->span,"CL3003","a function that takes a closure has no contract",f->source_name); return true; }
     if (f->param_count!=e->arg_count+off || (e->kind==EXPR_METHOD_CALL && !off)) { fail(x,e->span,"CL3006","wrong number of arguments",f->source_name); return true; }
@@ -1889,11 +1893,12 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
         } else {
             char *n=fresh(x,p->name); TypeExpr *t=p->type; x->self=self; t=copy_type(x,t); x->self=NULL;
             if (i<off && p->self_ref) a=un(x,TOK_AMP,refers?un(x,TOK_STAR,a,false):a,p->self_mut);
-            let(x,n,p->is_mut && !p->self_ref,t && t->kind!=TY_INFER && !(library && i<off)?t:NULL,a); x->cur->stmts[x->cur->stmt_count-1]->whole=true; to=id(x,n);  /* what is made for an argument lasts as long as the statement with the call, as in Rust */
+            if (library && i<off) t=on_text?text_lent(x):NULL;  /* a text is known as one, also where its type is not found out yet */
+            let(x,n,p->is_mut && !p->self_ref,t && t->kind!=TY_INFER?t:NULL,a); x->cur->stmts[x->cur->stmt_count-1]->whole=true; to=id(x,n);  /* what is made for an argument lasts as long as the statement with the call, as in Rust */
         }
         *one=(Subst){p->name,to,s,false}; s=one;
     }
-    x->self=self; x->other=true; x->ready=library; Expr *body=copy(x,f->body,s); x->ready=false; TypeExpr *ret=copy_type(x,f->ret_type); x->self=NULL; x->other=false;
+    x->self=self; x->other=true; x->ready=library!=NULL; Expr *body=copy(x,f->body,s); x->ready=false; TypeExpr *ret=copy_type(x,f->ret_type); x->self=NULL; x->other=false;
     if (body->kind!=EXPR_BLOCK) body=with_tail(x,body);
     body->here=true; body->home=library?NULL:f; body->closure_ret=ret && whole_type(ret)?ret:NULL;
     x->first.ahead->tail_expr=body; if (!x->failed) become(e,x->first.ahead);
