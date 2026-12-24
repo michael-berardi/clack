@@ -1,0 +1,16 @@
+{"a": 6}
+1 {"k": [1]}
+in
+out
+3
+drop one
+--
+in
+out
+drop two
+3
+in
+out
+drop three
+--
+[3, 5, 7] 6
