@@ -2138,6 +2138,9 @@ static void made_first(G *g, Expr *before, Expr **a, Expr *init) {  /* `let arg 
 }
 static bool later_(G *g, Expr *e, T *want) {
     if (!want || e->awaited || e->stop_scope || e->spawns || e->apart || !of_future(want)) return false;
+    if (e->named_later && e->kind == EXPR_CALL && !e->arg_count) {  /* `let a = async { .. }; f(a)` */
+        struct Site *s = e->site; Expr *from = e->origin; *e = *call_expr(g, name_expr(g, "later__", e->span), callee(e), e->span); e->callee->names_item = true; e->site = s; e->origin = from; return true;
+    }
     bool block_ = e->kind == EXPR_BLOCK && e->async_block, moves = block_ ? e->moves : true; Item *fn = block_ ? NULL : async_called(g, e);
     if (!block_ && !fn) return false;
     Expr *all = node(g, EXPR_BLOCK, e->span), *f = node(g, EXPR_CLOSURE, e->span), *of = NEW(Expr); struct Site *s = e->site;
@@ -2202,6 +2205,7 @@ static T *call(G *g, Expr *e, T *want) {
     if (v || !n) {  /* a value that can be called */
         T *t = v ? v : infer(g, f, NULL), *args, *ret;
         if (v) { used(g, n, false); f->known = v; }
+        if (!e->arg_count && future_gives(g, t, e->span)) { struct Site *s = e->site; bool awaited = e->awaited, scope = e->stop_scope; Expr *of = f; *e = *of; e->known = NULL; T *r = wait_for(g, e); if (!e->site) e->site = s; e->awaited |= awaited; e->stop_scope |= scope; return r; }  /* a task that runs a future */
         Expr **at = e->callee ? &e->callee : &e->lhs; bool both = e->callee && e->callee == e->lhs;
         t = through_boxes(g, at, t); if (both) e->lhs = e->callee;
         T *in = plain(t); if (box_of(in)) in = box_of(in);
@@ -2414,6 +2418,30 @@ static bool abstract(G *g, T *t) {
 }
 /* A type that is written in a body: from here on with its open parts tied to what is found out. */
 static T *here(G *g, T **at) { T *t = inst(g, *at, NULL); if (abstract(g, t)) { *at = t; ADD(g->late, g->late_count, at); } return t; }
+/* Whether `n` is only waited for or handed on in e, so that it may be a future; a program may also use what an `async fn` gives as it is. */
+static bool handed_on(Expr *e, const char *n) {
+    if (!e) return true;
+    if (e->kind == EXPR_IDENT && e->path_len < 2 && eq(name_of(e), n)) return false;
+    bool call_ = e->kind == EXPR_CALL || e->kind == EXPR_METHOD_CALL;
+    Expr *parts[] = {e->lhs, e->rhs, e->callee, e->cond, e->for_iter, e->tail_expr, e->then_branch, e->else_branch};
+    for (int i = 0; i < 8; ++i) { bool seen = call_ && !e->arg_count && parts[i] && parts[i]->kind == EXPR_IDENT && e->kind == EXPR_CALL; for (int k = 0; k < i; ++k) seen |= parts[k] == parts[i]; if (!seen && !handed_on(parts[i], n)) return false; }
+    for (int i = 0; i < e->arg_count; ++i) { Expr *a = e->args[i]; if (!(call_ && a->kind == EXPR_IDENT) && !handed_on(a, n)) return false; }
+    for (int i = 0; i < e->field_count; ++i) if (!handed_on(e->fields[i].value, n)) return false;
+    for (int i = 0; i < e->stmt_count; ++i) if (!handed_on(e->stmts[i]->let_init, n) || !handed_on(e->stmts[i]->expr, n)) return false;
+    for (int i = 0; i < e->arm_count; ++i) if (!handed_on(e->arms[i].guard, n) || !handed_on(e->arms[i].body, n)) return false;
+    return true;
+}
+/* `let a = work(x);` of an `async fn`: it runs when a is waited for. */
+static void let_later(G *g, Expr *in, int at) {
+    Stmt *s = in->stmts[at]; Expr *e = s->let_init; bool some = false;
+    if (!e || s->let_type || (e->kind != EXPR_CALL && e->kind != EXPR_METHOD_CALL) || e->awaited || e->spawns || e->stop_scope || !s->let_pat || s->let_pat->kind != PAT_IDENT || !s->let_pat->name || !trait_named(g, "Future") || !async_called(g, e)) return;
+    for (int i = at + 1; i <= in->stmt_count; ++i) {
+        Expr *parts[2] = {i < in->stmt_count ? in->stmts[i]->let_init : in->tail_expr, i < in->stmt_count ? in->stmts[i]->expr : NULL};
+        for (int k = 0; k < 2; ++k) { if (!handed_on(parts[k], s->let_pat->name)) return; some |= parts[k] != NULL; }
+    }
+    T *kept = open(g, NULL); kept->of_trait = named(g, "Future", 0, NULL, NULL);
+    if (some) later_(g, e, kept);
+}
 static T *block(G *g, Expr *e, T *want) {
     Env *save = g->env; T *t = NULL; bool never = false;
     for (int i = 0; i < e->stmt_count; ++i) {
@@ -2421,6 +2449,7 @@ static T *block(G *g, Expr *e, T *want) {
         if (s->kind == STMT_LET) {
             T *to = s->let_type ? here(g, &s->let_type) : NULL;
             g->held = s->let_init && s->let_init->kind == EXPR_CLOSURE && !to;
+            if (!to) let_later(g, e, i);
             T *v = s->let_init ? infer(g, s->let_init, to) : to;
             if (to && s->let_init) coerce(g, s->let_init, v, to);
             if (s->let_init && s->let_init->starred && s->let_pat && s->let_pat->kind == PAT_IDENT && !s->let_pat->by_ref) out_of_box(g, s->let_init);
