@@ -276,6 +276,13 @@ ClackString clack_str_with_cap(size_t cap);
 ClackString clack_str_from_cstr(const char *s);
 ClackString clack_str_from_len(const char *s, size_t len);
 ClackString clack_str_clone(ClackString s);
+/* What C takes for a text: its bytes and the NUL. A NUL inside would cut it short there, so it is refused. */
+CLACK_NORETURN void clack_panic(const char *msg, const char *file, int line);
+static inline const char *clack_c_str(ClackString s, const char *file, int line) {
+    if (!s.len) return "";
+    if (__builtin_memchr(s.data, 0, s.len) || s.data[s.len]) clack_panic("a text with a NUL byte cannot be passed to C", file, line);
+    return s.data;
+}
 static inline void clack_str_drop(ClackString *s) {
     if (s->cap) free(s->data);
     s->data = NULL;
@@ -316,6 +323,13 @@ void clack_str_push_f64(CLACK_LENT ClackString *s, double v);
 ClackString clack_str_concat(ClackString a, ClackString b);
 static inline bool clack_str_eq(ClackString a, ClackString b) {
     return a.len == b.len && (!a.len || !memcmp(a.data, b.data, a.len));
+}
+/* The order of `total_cmp`: -NaN, -infinity, .. -0.0, 0.0, .. infinity, NaN. */
+static inline int clack_total_cmp(double a, double b) {
+    int64_t x, y;
+    memcpy(&x, &a, sizeof x); memcpy(&y, &b, sizeof y);
+    x ^= (int64_t)((uint64_t)(x >> 63) >> 1); y ^= (int64_t)((uint64_t)(y >> 63) >> 1);
+    return (x > y) - (x < y);
 }
 int clack_str_cmp_rest(ClackString a, ClackString b);
 static inline int clack_str_cmp(ClackString a, ClackString b) {

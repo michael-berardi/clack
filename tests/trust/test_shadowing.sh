@@ -10,7 +10,7 @@ with tempfile.TemporaryDirectory() as tmp:
     cmd = [sys.argv[1], 'verify', '--strict', '--json', src]
 
     def reject(function, code):
-        src.write_text('const LIMIT: i64 = 7;\n' + function + '\nfn main() {}\n')
+        src.write_text('const LIMIT: i64 = 3 + 4;\n' + function + '\nfn main() {}\n')
         run = subprocess.run(cmd, capture_output=True, text=True)
         assert run.returncode == 1, (function, run)
         errors = [d for d in json.loads(run.stdout)['diagnostics'] if d['level'] == 'error']

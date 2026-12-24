@@ -309,11 +309,15 @@ $own
 fn wrap() -> Result<i64, u8> { let x = err()?; Ok(x) }
 fn main() { println!("{}", wrap().is_ok()); }
 E
-for use in 'o[0]' 'o.len()' '{ let mut n = 0; for x in o { n = x; } n }'; do
+for use in 'o[0]' 'o.len()'; do
   refused "this is an Option<Vec<u8>>, not the value in it" "$use" <<E
 fn main() { let mut o = None; o = Some(vec![7u8]); println!("{}", $use); }
 E
 done
+# A loop over an Option gives what is in it, as in Rust.
+refused 'expected i64, found Vec<u8>' 'for x in o' <<'E'
+fn main() { let mut o = None; o = Some(vec![7u8]); println!("{}", { let mut n = 0; for x in o { n = x; } n }); }
+E
 prints "42 7 3 true" "what the library gives, taken out" <<'E'
 fn main() { let s = "42".parse_i64().unwrap(); let t: i64 = "7".parse_i64().unwrap(); let o: Option<i64> = Some(3); println!("{} {} {} {}", s, t, o.to_string(), std::env::var("PATH").is_some()); }
 E

@@ -1,0 +1,503 @@
+/* What is decided on the tokens of a Rust program: `cfg`, `macro_rules!`, and the macros that give a constant.
+ * Nothing here runs for a program that has no `#[cfg]` and no macro. */
+#include "clack.h"
+
+ClackCfg clack_cfg;
+
+static bool is_text(const Token *t, const char *s) { return strlen(s) == t->len && !memcmp(t->text, s, t->len); }
+static bool opens(TokenKind k) { return k == TOK_LPAREN || k == TOK_LBRACE || k == TOK_LBRACKET; }
+static bool closes(TokenKind k) { return k == TOK_RPAREN || k == TOK_RBRACE || k == TOK_RBRACKET; }
+
+int clack_tree_end(const Token *t, int i) {
+    int deep = 0;
+    do {
+        if (t[i].kind == TOK_EOF) return i;
+        if (opens(t[i].kind)) ++deep;
+        else if (closes(t[i].kind)) --deep;
+        ++i;
+    } while (deep > 0);
+    return i;
+}
+
+/* ---- cfg ---- */
+static bool listed(const char *list, const Token *name) {
+    for (const char *s = list; s && *s; ) {
+        size_t n = strcspn(s, ",");
+        if (n == name->len && !memcmp(s, name->text, n)) return true;
+        s += n + (s[n] == ',');
+    }
+    return false;
+}
+const char *clack_cfg_os(void) {
+    const char *target = clack_cfg.target ? clack_cfg.target : clack_default_target();
+    return strstr(target, "darwin") ? "macos" : strstr(target, "windows") ? "windows" : "linux";
+}
+static bool setting(const Token *key, const Token *value) {
+    const char *target = clack_cfg.target ? clack_cfg.target : clack_default_target();
+    bool mac = strstr(target, "darwin") != NULL, win = strstr(target, "windows") != NULL;
+    if (is_text(key, "feature")) return !clack_cfg.in_package && listed(clack_cfg.features, value);
+    if (is_text(key, "target_os")) return is_text(value, clack_cfg_os());
+    if (is_text(key, "target_family")) return is_text(value, win ? "windows" : "unix");
+    if (is_text(key, "target_arch")) return value->len == strcspn(target, "-") && !memcmp(value->text, target, value->len);
+    if (is_text(key, "target_vendor")) return is_text(value, mac ? "apple" : win ? "pc" : "unknown");
+    if (is_text(key, "target_env")) return is_text(value, strstr(target, "msvc") ? "msvc" : strstr(target, "gnu") ? "gnu" : "");
+    if (is_text(key, "target_pointer_width")) return is_text(value, "64");
+    if (is_text(key, "target_endian")) return is_text(value, "little");
+    return false;
+}
+bool clack_cfg_holds(const Token *t, int *i) {
+    const Token *name = &t[*i];
+    if (name->kind == TOK_EOF || closes(name->kind)) return false;
+    ++*i;
+    if (t[*i].kind == TOK_LPAREN) {
+        bool all = is_text(name, "all"), negate = is_text(name, "not"), result = all;
+        for (++*i; t[*i].kind != TOK_RPAREN && t[*i].kind != TOK_EOF; ) {
+            int before = *i;
+            bool one = clack_cfg_holds(t, i);
+            result = all ? result && one : result || one;
+            if (t[*i].kind == TOK_COMMA || *i == before) ++*i;
+        }
+        if (t[*i].kind == TOK_RPAREN) ++*i;
+        return negate ? !result : (all || is_text(name, "any")) && result;
+    }
+    if (t[*i].kind == TOK_EQ && t[*i + 1].kind == TOK_STR_LIT) {
+        *i += 2;
+        return setting(name, &t[*i - 1]);
+    }
+    if (is_text(name, "true") || is_text(name, "false")) return name->kind == TOK_TRUE;
+    if (is_text(name, "test")) return clack_cfg.test && !clack_cfg.in_package;
+    if (is_text(name, "debug_assertions")) return !clack_cfg.release;
+    bool win = strstr(clack_cfg.target ? clack_cfg.target : clack_default_target(), "windows") != NULL;
+    if (is_text(name, "unix")) return !win;
+    return win && is_text(name, "windows");
+}
+
+/* ---- macro_rules ---- */
+enum { DEPTH = 8, OUTPUT_LIMIT = 1 << 20 };
+typedef struct Bind {
+    const Token *name;
+    int depth, idx[DEPTH];
+    int from, to;
+    bool wrap;             /* an expression of more than one token tree stays one thing where it is put */
+    struct Bind *next;
+} Bind;
+typedef struct Expansion {
+    Arena *arena;
+    const Token *m, *in;   /* the rules and what the macro was called with */
+    Bind *binds, *vars;    /* what was matched; what the matcher names, and how deeply */
+    TokenList *out;
+    ClackRename *renames;
+    int serial;
+    const char *error;
+} Expansion;
+
+static bool same(const Token *a, const Token *b) { return a->kind == b->kind && a->len == b->len && !memcmp(a->text, b->text, a->len); }
+static bool same_name(const Token *a, const Token *b) { return a->len == b->len && !memcmp(a->text, b->text, a->len); }
+static bool word_token(const Token *t) { return t->kind == TOK_IDENT || (t->kind >= TOK_FN && t->kind <= TOK_NEW_KW); }
+
+/* Past `<..>` when t[i] is `<`. */
+static int angles(const Token *t, int i, int to) {
+    int deep = 0;
+    while (i < to) {
+        TokenKind k = t[i].kind;
+        if (opens(k)) { i = clack_tree_end(t, i); continue; }
+        if (k == TOK_LT) ++deep; else if (k == TOK_SHL) deep += 2;
+        else if (k == TOK_GT) --deep; else if (k == TOK_SHR) deep -= 2;
+        ++i;
+        if (deep <= 0) break;
+    }
+    return i;
+}
+/* Where a fragment of this kind that starts at `a` ends; -1 if there is none. */
+static int fragment(const Token *t, const Token *kind, int a, int to, bool *known) {
+    *known = true;
+    if (is_text(kind, "vis")) {
+        if (a < to && t[a].kind == TOK_PUB) return a + 1 < to && t[a + 1].kind == TOK_LPAREN ? clack_tree_end(t, a + 1) : a + 1;
+        return a;
+    }
+    if (a >= to) return -1;
+    if (is_text(kind, "tt")) return closes(t[a].kind) ? -1 : clack_tree_end(t, a);
+    if (is_text(kind, "ident")) return word_token(&t[a]) && !is_text(&t[a], "_") ? a + 1 : -1;
+    if (is_text(kind, "block")) return t[a].kind == TOK_LBRACE ? clack_tree_end(t, a) : -1;
+    if (is_text(kind, "literal")) {
+        int i = a + (t[a].kind == TOK_MINUS);
+        TokenKind k = i < to ? t[i].kind : TOK_EOF;
+        return k == TOK_INT_LIT || k == TOK_FLOAT_LIT || k == TOK_STR_LIT || k == TOK_CHAR_LIT || k == TOK_TRUE || k == TOK_FALSE ? i + 1 : -1;
+    }
+    if (is_text(kind, "item")) {
+        for (int i = a; i < to; ) {
+            if (t[i].kind == TOK_SEMI) return i + 1;
+            if (t[i].kind == TOK_LBRACE) return clack_tree_end(t, i);
+            i = clack_tree_end(t, i);
+        }
+        return -1;
+    }
+    if (is_text(kind, "meta")) {
+        int i = a + 1;
+        while (i + 1 < to && t[i].kind == TOK_COLONCOLON) i += 2;
+        if (i < to && opens(t[i].kind)) return clack_tree_end(t, i);
+        if (i < to && t[i].kind == TOK_EQ) return clack_tree_end(t, i + 1);
+        return i;
+    }
+    bool expr = is_text(kind, "expr") || is_text(kind, "expr_2021") || is_text(kind, "stmt");
+    bool type = is_text(kind, "ty") || is_text(kind, "path"), pat = is_text(kind, "pat") || is_text(kind, "pat_param");
+    if (!expr && !type && !pat) { *known = false; return -1; }
+    int i = a;
+    while (i < to) {
+        TokenKind k = t[i].kind;
+        if (k == TOK_COMMA || k == TOK_SEMI || k == TOK_FATARROW || closes(k)) break;
+        if (pat && (k == TOK_EQ || k == TOK_IF || k == TOK_IN || (k == TOK_PIPE && is_text(kind, "pat_param")))) break;
+        if (type && (k == TOK_EQ || k == TOK_PIPE || k == TOK_COLON || k == TOK_GT || k == TOK_SHR || k == TOK_AS || (k == TOK_LBRACE && i > a))) break;
+        if (type && (k == TOK_LT || k == TOK_SHL)) { i = angles(t, i, to); continue; }
+        if (k == TOK_COLONCOLON && i + 1 < to && t[i + 1].kind == TOK_LT) { i = angles(t, i + 1, to); continue; }
+        if (expr && k == TOK_AS) {  /* the commas of `as Map<K, V>` are in the type */
+            for (++i; i < to && (word_token(&t[i]) || t[i].kind == TOK_COLONCOLON); ++i) {}
+            if (i < to && t[i].kind == TOK_LT) i = angles(t, i, to);
+            continue;
+        }
+        if (expr && k == TOK_PIPE) {  /* the commas of `|a, b|` are in the closure */
+            TokenKind before = i == a ? TOK_EOF : t[i - 1].kind;
+            if (i == a || (before >= TOK_EQ && before <= TOK_CARETEQ) || (i > a && is_text(&t[i - 1], "move"))) {
+                for (++i; i < to && t[i].kind != TOK_PIPE; i = clack_tree_end(t, i)) {}
+                if (i < to) ++i;
+                continue;
+            }
+        }
+        i = clack_tree_end(t, i);
+    }
+    return i > a ? i : -1;
+}
+
+/* `$( .. ) sep? op` at i: where the group ends, the separator, the operator; returns what comes after. */
+static int repetition(const Token *t, int i, int *end, const Token **sep, TokenKind *op) {
+    int k = clack_tree_end(t, i + 1);
+    *end = k - 1;
+    *sep = NULL;
+    if (t[k].kind != TOK_STAR && t[k].kind != TOK_PLUS && t[k].kind != TOK_QUESTION) *sep = &t[k++];
+    else if (t[k].kind == TOK_QUESTION && (t[k + 1].kind == TOK_STAR || t[k + 1].kind == TOK_PLUS)) *sep = &t[k++];
+    *op = t[k].kind;
+    return k + 1;
+}
+
+static bool match(Expansion *x, int i, int j, int *pos, int to, int depth, int *idx) {
+    const Token *m = x->m, *in = x->in;
+    while (i < j && !x->error) {
+        if (m[i].kind == TOK_DOLLAR && m[i + 1].kind == TOK_LPAREN) {
+            int end, count = 0;
+            const Token *sep; TokenKind op;
+            int after = repetition(m, i, &end, &sep, &op);
+            if (depth >= DEPTH) { x->error = "a macro pattern repeats too deeply"; return false; }
+            for (;;) {
+                Bind *kept = x->binds;
+                int at = *pos;
+                if (count && sep) {
+                    if (at >= to || !same(&in[at], sep)) break;
+                    ++at;
+                }
+                int from = at;
+                idx[depth] = count;
+                if (at >= to || !match(x, i + 2, end, &at, to, depth + 1, idx) || at == from) { x->binds = kept; break; }
+                *pos = at;
+                ++count;
+                if (op == TOK_QUESTION) break;
+            }
+            if (op == TOK_PLUS && !count) return false;
+            i = after;
+            continue;
+        }
+        if (m[i].kind == TOK_DOLLAR && i + 3 < j && word_token(&m[i + 1]) && m[i + 2].kind == TOK_COLON) {
+            bool known;
+            int end = fragment(in, &m[i + 3], *pos, to, &known);
+            if (!known) { x->error = "a macro pattern asks for a kind of fragment that is not known: ident, expr, literal, ty, tt, pat, block, stmt, path, vis, meta and item are"; return false; }
+            if (end < 0) return false;
+            Bind *b = arena_alloc(x->arena, sizeof(*b));
+            *b = (Bind){.name = &m[i + 1], .depth = depth, .from = *pos, .to = end, .next = x->binds};
+            memcpy(b->idx, idx, sizeof(b->idx));
+            b->wrap = (is_text(&m[i + 3], "expr") || is_text(&m[i + 3], "expr_2021")) && end > *pos && clack_tree_end(in, *pos) < end;
+            x->binds = b;
+            *pos = end;
+            i += 4;
+            continue;
+        }
+        if (*pos >= to) return false;
+        if (opens(m[i].kind)) {
+            if (in[*pos].kind != m[i].kind) return false;
+            int mine = clack_tree_end(m, i), theirs = clack_tree_end(in, *pos), at = *pos + 1;
+            if (!match(x, i + 1, mine - 1, &at, theirs - 1, depth, idx) || at != theirs - 1) return false;
+            *pos = theirs;
+            i = mine;
+            continue;
+        }
+        if (!same(&m[i], &in[*pos])) return false;
+        ++i; ++*pos;
+    }
+    return !x->error;
+}
+
+static void declared(Expansion *x, int i, int j, int depth) {
+    const Token *m = x->m;
+    for (; i < j; ++i) {
+        if (m[i].kind == TOK_DOLLAR && m[i + 1].kind == TOK_LPAREN) {
+            int end; const Token *sep; TokenKind op;
+            int after = repetition(m, i, &end, &sep, &op);
+            declared(x, i + 2, end, depth + 1);
+            i = after - 1;
+        } else if (m[i].kind == TOK_DOLLAR && i + 3 < j && m[i + 2].kind == TOK_COLON) {
+            Bind *v = arena_alloc(x->arena, sizeof(*v));
+            *v = (Bind){.name = &m[i + 1], .depth = depth, .next = x->vars};
+            x->vars = v;
+            i += 3;
+        }
+    }
+}
+static const Bind *var(const Expansion *x, const Token *name) {
+    for (const Bind *v = x->vars; v; v = v->next) if (same_name(v->name, name)) return v;
+    return NULL;
+}
+
+static void put(Expansion *x, Token t) {
+    TokenList *out = x->out;
+    if (out->count == out->cap) {
+        if (out->cap >= OUTPUT_LIMIT) { x->error = "a macro gives too many tokens"; return; }
+        int cap = out->cap ? 2 * out->cap : 64;
+        Token *items = arena_alloc(x->arena, (size_t)cap * sizeof(*items));
+        if (out->count) memcpy(items, out->items, (size_t)out->count * sizeof(*items));
+        out->items = items; out->cap = cap;
+    }
+    out->items[out->count++] = t;
+}
+static void put_mark(Expansion *x, TokenKind kind, Span at) {
+    const char *s = token_kind_name(kind);
+    put(x, (Token){.kind = kind, .span = at, .text = s, .len = strlen(s)});
+}
+
+/* A variable that the macro's own text makes must not take the place of one of the caller's, nor the other way round. */
+static void made_name(Expansion *x, const Token *m, int i) {
+    const Token *t = &m[i];
+    TokenKind next = m[i + 1].kind;
+    if (t->kind != TOK_IDENT || m[i - 1].kind == TOK_DOLLAR || next == TOK_LPAREN || next == TOK_COLONCOLON || next == TOK_LBRACE ||
+        next == TOK_BANG || m[i - 1].kind == TOK_COLONCOLON || is_text(t, "_") || (*t->text >= 'A' && *t->text <= 'Z')) return;
+    for (ClackRename *r = x->renames; r; r = r->next) if (strlen(r->from) == t->len && !memcmp(r->from, t->text, t->len)) return;
+    ClackRename *r = arena_alloc(x->arena, sizeof(*r));
+    char *to = arena_alloc(x->arena, t->len + 24);
+    snprintf(to, t->len + 24, "%.*s__m%d", (int)t->len, t->text, x->serial);
+    *r = (ClackRename){.from = arena_strndup(x->arena, t->text, t->len), .to = to, .serial = x->serial, .next = x->renames};
+    x->renames = r;
+}
+static void made_names(Expansion *x, int from, int to) {
+    const Token *m = x->m;
+    for (int i = from; i < to; ++i) {
+        if (m[i].kind == TOK_LET || m[i].kind == TOK_FOR) {
+            for (int j = i + 1; j < to && m[j].kind != TOK_EQ && m[j].kind != TOK_COLON && m[j].kind != TOK_IN && m[j].kind != TOK_SEMI; ++j) made_name(x, m, j);
+        } else if (m[i].kind == TOK_FATARROW) {
+            int deep = 0;
+            for (int j = i - 1; j > from; --j) {
+                TokenKind k = m[j].kind;
+                if (k == TOK_RPAREN) ++deep;
+                else if (k == TOK_LPAREN) --deep;
+                else if (!deep && (k == TOK_COMMA || k == TOK_LBRACE || k == TOK_RBRACE)) break;
+                made_name(x, m, j);
+            }
+        }
+    }
+}
+
+static void transcribe(Expansion *x, int i, int j, int depth, int *idx) {
+    const Token *m = x->m;
+    for (; i < j && !x->error; ++i) {
+        const Token *t = &m[i];
+        if (t->kind == TOK_DOLLAR && i + 1 < j && m[i + 1].kind == TOK_LPAREN) {
+            int end, count = -1;
+            const Token *sep; TokenKind op;
+            int after = repetition(m, i, &end, &sep, &op);
+            for (int k = i + 2; k < end; ++k) {
+                if (m[k].kind != TOK_DOLLAR || !word_token(&m[k + 1])) continue;
+                const Bind *v = var(x, &m[k + 1]);
+                if (!v || v->depth <= depth) continue;
+                int n = 0;
+                for (const Bind *b = x->binds; b; b = b->next)
+                    if (same_name(b->name, v->name) && !memcmp(b->idx, idx, (size_t)depth * sizeof(int)) && b->idx[depth] >= n) n = b->idx[depth] + 1;
+                if (count >= 0 && n != count && v->depth == depth + 1) { x->error = "two fragments in one repetition of a macro were matched different numbers of times"; return; }
+                if (n > count) count = n;
+            }
+            if (count < 0) { x->error = "a macro repeats text in which no fragment repeats"; return; }
+            for (int c = 0; c < count && !x->error; ++c) {
+                if (c && sep) put(x, *sep);
+                idx[depth] = c;
+                transcribe(x, i + 2, end, depth + 1, idx);
+                if (x->out->count >= OUTPUT_LIMIT) x->error = "a macro gives too many tokens";
+            }
+            idx[depth] = 0;
+            i = after - 1;
+            continue;
+        }
+        if (t->kind == TOK_DOLLAR && i + 1 < j) {
+            const Token *name = &m[i + 1];
+            if (name->kind == TOK_DOLLAR) { put(x, *name); ++i; continue; }
+            if (is_text(name, "crate")) { put(x, *name); ++i; continue; }
+            const Bind *v = word_token(name) ? var(x, name) : NULL;
+            if (v) {
+                if (v->depth > depth) { x->error = "a fragment that repeats is used outside a repetition"; return; }
+                const Bind *b = x->binds;
+                while (b && !(same_name(b->name, name) && !memcmp(b->idx, idx, (size_t)v->depth * sizeof(int)))) b = b->next;
+                if (!b) { x->error = "a fragment of a macro has no match here"; return; }
+                if (b->wrap) put_mark(x, TOK_LPAREN, x->in[b->from].span);
+                for (int k = b->from; k < b->to; ++k) put(x, x->in[k]);
+                if (b->wrap) put_mark(x, TOK_RPAREN, x->in[b->to - 1].span);
+                ++i;
+                continue;
+            }
+        }
+        Token out = *t;
+        if (t->kind == TOK_STR_LIT) out.int_val = x->serial;  /* `{name}` in it means the macro's own `name` */
+        if (t->kind == TOK_IDENT && m[i - 1].kind != TOK_DOT && m[i - 1].kind != TOK_COLONCOLON && m[i + 1].kind != TOK_COLONCOLON && m[i + 1].kind != TOK_LPAREN &&
+            !(m[i + 1].kind == TOK_COLON && (m[i - 1].kind == TOK_LBRACE || m[i - 1].kind == TOK_COMMA)))
+            for (const ClackRename *r = x->renames; r; r = r->next) if (is_text(t, r->from)) { out.text = r->to; out.len = strlen(r->to); break; }
+        put(x, out);
+    }
+}
+
+const char *clack_macro_expand(Arena *arena, const ClackMacro *macro, const Token *in, int from, int to,
+                               int serial, TokenList *out, ClackRename **renames) {
+    Expansion x = {.arena = arena, .m = macro->tokens, .in = in, .out = out, .serial = serial};
+    *out = (TokenList){0};
+    for (int i = macro->from; i < macro->to && !x.error; ) {
+        if (!opens(x.m[i].kind)) return "a rule of macro_rules! is `(pattern) => { text };`";
+        int matcher = clack_tree_end(x.m, i);
+        if (x.m[matcher].kind != TOK_FATARROW || !opens(x.m[matcher + 1].kind)) return "a rule of macro_rules! is `(pattern) => { text };`";
+        int end = clack_tree_end(x.m, matcher + 1), pos = from, idx[DEPTH] = {0};
+        x.binds = x.vars = NULL;
+        if (match(&x, i + 1, matcher - 1, &pos, to, 0, idx) && pos == to) {
+            declared(&x, i + 1, matcher - 1, 0);
+            made_names(&x, matcher + 2, end - 1);
+            transcribe(&x, matcher + 2, end - 1, 0, idx);
+            Span at = x.m[end - 1].span;
+            put(&x, (Token){.kind = TOK_EOF, .span = at, .text = "", .len = 0});
+            *renames = x.renames;
+            return x.error;
+        }
+        i = end + (x.m[end].kind == TOK_SEMI);
+    }
+    return x.error ? x.error : "no rule of this macro matches what it is given";
+}
+
+/* ---- Macros that give a constant ---- */
+char *clack_stringify(Arena *arena, const Token *t, int from, int to) {
+    StrBuf sb = {0};
+    for (int i = from; i < to; ++i) {
+        if (i > from && t[i].span.start != t[i - 1].span.end) sb_push_char(&sb, ' ');
+        if (t[i].kind == TOK_STR_LIT) sb_push_json_str(&sb, arena_strndup(arena, t[i].text, t[i].len));
+        else if (t[i].kind == TOK_CHAR_LIT) { sb_push_char(&sb, '\''); sb_push_len(&sb, t[i].text, t[i].len); sb_push_char(&sb, '\''); }
+        else sb_push_len(&sb, t[i].text, t[i].len);
+    }
+    char *s = arena_strndup(arena, sb.data ? sb.data : "", sb.len);
+    sb_free(&sb);
+    return s;
+}
+
+static Expr *node(Arena *a, ExprKind kind, Span at) {
+    Expr *e = arena_alloc(a, sizeof(*e));
+    e->kind = kind;
+    e->span = at;
+    return e;
+}
+static Expr *text_expr(Arena *a, const char *s, size_t n, Span at) {
+    Expr *e = node(a, EXPR_STR, at);
+    e->str_val = arena_strndup(a, s, n);
+    e->str_len = n;
+    return e;
+}
+static const char *from_project(const char *name) {
+    if (!strcmp(name, "CARGO_PKG_NAME")) return clack_cfg.pkg_name;
+    if (!strcmp(name, "CARGO_PKG_VERSION")) return clack_cfg.pkg_version;
+    if (!strcmp(name, "CARGO_MANIFEST_DIR")) return clack_cfg.pkg_dir;
+    return NULL;
+}
+/* What `include_str!` in a `concat!` reads: elsewhere the code generator reads it. */
+static Expr *included(Arena *a, Expr *e) {
+    if (e->kind != EXPR_MACRO_CALL || strcmp(e->method_name, "include_str") || e->arg_count != 1 || e->args[0]->kind != EXPR_STR || !clack_cfg.file) return e;
+    const char *path = e->args[0]->str_val;
+    char dir[4096], joined_path[8192];
+    if (*path != '/' && *path != '\\' && !(*path && path[1] == ':')) {
+        clack_dirname(clack_cfg.file, dir, sizeof(dir));
+        clack_path_join_buf(dir, path, joined_path, sizeof(joined_path));
+        path = joined_path;
+    }
+    size_t len = 0;
+    char *data = clack_read_file_all(path, &len);
+    if (!data) return e;
+    Expr *r = text_expr(a, data, len, e->span);
+    free(data);
+    return r;
+}
+/* One part of `concat!`. */
+static bool joined(StrBuf *sb, const Expr *e) {
+    bool minus = e->kind == EXPR_UNARY && e->op == TOK_MINUS;
+    if (minus) { sb_push_char(sb, '-'); e = e->rhs; }
+    if (e->kind == EXPR_INT) { sb_printf(sb, "%llu", (unsigned long long)e->int_val); return true; }
+    if (e->kind == EXPR_FLOAT) {
+        char s[40];
+        for (int digits = 1; digits <= 17; ++digits) {
+            snprintf(s, sizeof(s), "%.*g", digits, e->float_val);
+            if (strtod(s, NULL) == e->float_val) break;
+        }
+        sb_push_str(sb, s);
+        return true;
+    }
+    if (minus) return false;
+    if (e->kind == EXPR_BOOL) { sb_push_str(sb, e->bool_val ? "true" : "false"); return true; }
+    if (e->kind == EXPR_STR || e->kind == EXPR_CHAR) { sb_push_len(sb, e->str_val, e->str_len); return true; }
+    return false;
+}
+
+/* A macro whose value is known once its arguments are read. `at` is where it was called. Returns `e` if it is none of these. */
+Expr *clack_builtin(Arena *a, Expr *e, Span at, const char **error) {
+    const char *n = e->method_name;
+    if (!strcmp(n, "line") || !strcmp(n, "column")) {
+        Expr *r = node(a, EXPR_INT, e->span);
+        r->int_val = *n == 'l' ? at.line : at.col;
+        r->num_suffix = "u32";
+        return r;
+    }
+    if (!strcmp(n, "concat")) {
+        StrBuf sb = {0};
+        for (int i = 0; i < e->arg_count; ++i) if (!joined(&sb, included(a, e->args[i]))) *error = "concat! joins literals only";
+        Expr *r = text_expr(a, sb.data ? sb.data : "", sb.len, e->span);
+        sb_free(&sb);
+        return r;
+    }
+    if (!strcmp(n, "env") || !strcmp(n, "option_env")) {
+        if (!e->arg_count || e->args[0]->kind != EXPR_STR) { *error = "env! takes the name of a variable as a string"; return e; }
+        const char *value = getenv(e->args[0]->str_val);
+        if (!value) value = from_project(e->args[0]->str_val);
+        clack_cfg.read_outside = true;
+        if (*n == 'e') {
+            if (!value) { *error = e->arg_count > 1 && e->args[1]->kind == EXPR_STR ? e->args[1]->str_val : "env!: this environment variable is not set when the program is built"; return e; }
+            return text_expr(a, value, strlen(value), e->span);
+        }
+        Expr *callee = node(a, EXPR_IDENT, e->span);
+        callee->str_val = value ? "Some" : "None";
+        if (!value) return callee;
+        Expr *r = node(a, EXPR_CALL, e->span);
+        r->callee = callee;
+        r->args = arena_alloc(a, sizeof(Expr *));
+        r->args[r->arg_count++] = text_expr(a, value, strlen(value), e->span);
+        return r;
+    }
+    if (!strcmp(n, "compile_error")) {
+        *error = e->arg_count && e->args[0]->kind == EXPR_STR ? e->args[0]->str_val : "compile_error!";
+        return e;
+    }
+    if (!strcmp(n, "include_str")) clack_cfg.read_outside = true;
+    if (!strcmp(n, "include_bytes")) {
+        clack_cfg.read_outside = true;
+        e->method_name = "include_str";
+        if (e->callee) e->callee->str_val = "include_str";
+        e->str_val = "include_str";
+        Expr *r = node(a, EXPR_METHOD_CALL, e->span);
+        r->callee = e;
+        r->method_name = r->str_val = "as_bytes";
+        return r;
+    }
+    return e;
+}

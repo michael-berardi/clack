@@ -1,0 +1,9 @@
+[package]
+name = "unixsocket"
+version = "1.0.0"
+description = "Unix sockets with timeouts, exact reads and the identity of the peer."
+
+[build]
+c_sources = ["c/unixsocket.c"]
+
+[dependencies]

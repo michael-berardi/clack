@@ -30,9 +30,12 @@ clack add args                   # use a package; also remove, update, install, 
 
 - **Primitives**: `bool`, `i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, `f64`, `char`, `()`. Decimal arithmetic rounds after each step, as in Rust; `a.mul_add(b, c)` rounds once
 - **Core types**: `String`, `Vec<T>`, `Map<String, V>`, `Option<T>`, `Result<T, E>`, `Json`
-- **Everyday forms**: `if let`, `while let`, `let Some(x) = o else { return; };`, `for (i, x) in v.iter().enumerate()`, `for (k, v) in &map`, `for c in s.chars()`, `&s[1..]`, `v[..3]`, `b'a'`, `{:?}` of any value, `{:>8}`, `{:#x}`, `{:>w$.2}`, `struct P(i64, i64)`, `P { x: 1, ..other }`, and items inside a function. There are no closures (except the body of a task), no `dyn`, no type parameters on your own functions and types, and no patterns for structs.
-- **Packages**: `clack add NAME` writes `clack.toml` and `clack.lock`; call them as `name::function(..)`. Look with `clack search WORDS` before writing an argument parser, CSV, TOML, glob or version code. Details: `docs/packages.md`.
+- **Everyday forms**: `if let`, `while let`, `let Some(x) = o else { return; };`, `for (i, x) in v.iter().enumerate()`, `for (k, v) in &map`, `for c in s.chars()`, `&s[1..]`, `v[..3]`, `b'a'`, `{:?}` of any value, `{:>8}`, `{:#x}`, `{:>w$.2}`, `struct P(i64, i64)`, `P { x: 1, ..other }`, and items inside a function. Patterns are those of Rust (structs, nesting, `|`, `@`, `ref`, `[first, .., last]`, guards, `matches!`), with `if let` chains, labelled loops and `break value`. There are no type parameters on your own functions and types.
+- **Closures and iterator chains** as in Rust, written out as plain loops: `v.iter().filter(|x| **x > 2).map(|x| x * 2).collect::<Vec<_>>()`, `o.map(|x| ..)`, `r.map_err(|e| ..)?`, `v.sort_by(|a, b| b.cmp(a))`, `let mut it = v.iter(); it.next()`, and functions with `f: impl Fn(i64) -> i64` or `f: &dyn Fn(..)`. A closure cannot be kept in a struct or list, or returned; a thread runs one only as the body of a task; and a function that takes one cannot call itself. A chain with a name is worked out where it gets the name.
 - **async and tasks**: `async fn` and `.await` are ordinary blocking code; `task::spawn(work(x))` or `task::spawn(async move { .. })` gives a `JoinHandle<T>` (`.await`, `.abort()`); `task::timeout(ms, op)`, `join!`, `select!`. Channels of any type: `use std::task::{mpsc, oneshot, broadcast, watch, Semaphore};` with tokio's methods (`mpsc::channel::<T>(n)`, `tx.send(v).await`, `rx.recv().await`); errors are texts. A panic in a task is an `Err` at its `.await`. Sleeping is `std::time::sleep_ms`. HTTP with limits and error kinds: `http::send(method, url, headers_json, body, options_json)`. Differences from tokio: `docs/async.md`.
+- **As in Rust**: `macro_rules!`, `#[cfg]`/`cfg!` (`--features a,b`, `[features] default`), `b"..."`, `env!`, `concat!`, `include_str!`, `write!`, `#[ignore]`, `#[should_panic]`, `#[path]`. No `thread_local!` or `include!`.
+- **Packages**: `clack add NAME` writes `clack.toml` and `clack.lock`; call them as `name::function(..)`. Look with `clack search WORDS` before writing an argument parser, CSV, TOML, glob or version code. Details: `docs/packages.md`.
+- **C and the system**: `clack add libc` has the C library under the names of Rust's `libc`. `#[cfg(target_os = "macos")]` leaves items out elsewhere. `#[link_name("sym")]` on an `extern "C"` declaration passes `&str`, `&Vec<u8>` and `fn(..)` callbacks as C does; calls need `unsafe`. `*const T` and `*mut T` are addresses that only C follows: `ptr::null_mut()`, `p.is_null()`, and `v.as_mut_ptr()` or `&mut x as *mut T` right in the argument of a C function; no `*p`.
 - **Contracts** (inline — no separate `specs/` or Bazel required):
   ```clack
   #[total]
@@ -48,7 +51,7 @@ clack add args                   # use a package; also remove, update, install, 
 - **Linearity**: `#[linear]` structs MUST be consumed exactly once on every path (`CL4001`/`CL4002`). Normal structs are affine (`Drop`) by default unless `#![strict_linear]` is active.
 - **Path-sensitive borrows**: Returning a borrow in one branch of `if`/`match` does not block borrowing in sibling branches.
 - **Contract safety rules**:
-  - Never bind a pattern variable with the same name as a `const` (`CL5001`).
+  - A `const` in a pattern stands for its value if it is written as a plain literal. One that is worked out is refused (`CL5001`).
   - Never reference `.new` inside `requires { ... }` (`CL5002`).
   - Every `extern "C"` declaration must carry `#[axiom]` (`CL5003`).
 - **Batteries-included modular stdlib** (compiled once & demand-linked from global CAS — zero bloat when unused):

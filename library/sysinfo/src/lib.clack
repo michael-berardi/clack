@@ -1,0 +1,289 @@
+extern "C" {
+    #[axiom]
+    fn clk_si_pids(out: &mut Vec<i64>) -> bool;
+    #[axiom]
+    fn clk_si_stat(pid: i64, out: &mut Vec<i64>) -> bool;
+    #[axiom]
+    fn clk_si_name(pid: i64, out: &mut Vec<u8>) -> bool;
+    #[axiom]
+    fn clk_si_exe(pid: i64, out: &mut Vec<u8>) -> bool;
+    #[axiom]
+    fn clk_si_cwd(pid: i64, out: &mut Vec<u8>) -> bool;
+    #[axiom]
+    fn clk_si_args(pid: i64, environment: bool, out: &mut Vec<u8>) -> bool;
+    #[axiom]
+    fn clk_si_memory(out: &mut Vec<i64>) -> bool;
+    #[axiom]
+    fn clk_si_cpu(out: &mut Vec<i64>) -> bool;
+    #[axiom]
+    fn clk_si_disk(path: &String, out: &mut Vec<i64>) -> bool;
+    #[axiom]
+    fn clk_si_signal(pid: i64, sig: i64) -> bool;
+    #[axiom]
+    fn clk_si_self() -> i64;
+    #[axiom]
+    fn clk_si_text(v: &Vec<u8>, from: i64, to: i64) -> String;
+}
+
+/// `start_time` is in seconds since 1970 and, with `pid`, tells a process from a later one with the same number.
+/// `memory` (resident bytes) and `cpu_ns` are known only when `measured`: macOS hides them for other users' processes.
+pub struct Process {
+    pub pid: i64,
+    pub parent: i64,
+    pub user: i64,
+    pub group: i64,
+    pub start_time: i64,
+    pub memory: i64,
+    pub cpu_ns: i64,
+    pub measured: bool,
+    pub name: String,
+}
+
+fn text_of(bytes: &Vec<u8>) -> String {
+    unsafe {
+        clk_si_text(bytes, 0, bytes.len() as i64)
+    }
+}
+
+pub fn current_pid() -> i64 {
+    unsafe {
+        clk_si_self()
+    }
+}
+
+pub fn pids() -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    let _ = unsafe {
+        clk_si_pids(&mut out)
+    };
+    out
+}
+
+pub fn process(pid: i64) -> Option<Process> {
+    let mut s: Vec<i64> = Vec::new();
+    if !unsafe {
+        clk_si_stat(pid, &mut s)
+    } {
+        return None;
+    }
+    let mut name: Vec<u8> = Vec::new();
+    let _ = unsafe {
+        clk_si_name(pid, &mut name)
+    };
+    Some(Process {
+        pid: pid, parent: s[0], user: s[1], group: s[2], start_time: s[3], memory: s[4], cpu_ns: s[5], measured: s[6] == 1, name: text_of(&name)
+    })
+}
+
+/// Every process that is still there when it is looked at.
+pub fn processes() -> Vec<Process> {
+    let mut out: Vec<Process> = Vec::new();
+    for pid in pids() {
+        if let Some(p) = process(pid) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The process and everything it started, directly or not, parents before children.
+pub fn tree(root: i64) -> Vec<i64> {
+    let all = processes();
+    let mut out: Vec<i64> = Vec::new();
+    if process(root).is_none() {
+        return out;
+    }
+    out.push(root);
+    let mut i: usize = 0;
+    while i < out.len() {
+        for p in &all {
+            if p.parent == out[i] && p.pid != p.parent && !out.contains(&p.pid) {
+                out.push(p.pid);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+pub fn exe(pid: i64) -> Option<String> {
+    let mut out: Vec<u8> = Vec::new();
+    if !unsafe {
+        clk_si_exe(pid, &mut out)
+    } {
+        return None;
+    }
+    Some(text_of(&out))
+}
+
+pub fn cwd(pid: i64) -> Option<String> {
+    let mut out: Vec<u8> = Vec::new();
+    if !unsafe {
+        clk_si_cwd(pid, &mut out)
+    } {
+        return None;
+    }
+    Some(text_of(&out))
+}
+
+fn entries(pid: i64, environment: bool) -> Option<Vec<String>> {
+    let mut bytes: Vec<u8> = Vec::new();
+    if !unsafe {
+        clk_si_args(pid, environment, &mut bytes)
+    } {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut from: usize = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            out.push(unsafe {
+                clk_si_text(&bytes, from as i64, i as i64)
+            });
+            from = i + 1;
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// The command line. None when the system does not let this user see it.
+pub fn command_line(pid: i64) -> Option<Vec<String>> {
+    entries(pid, false)
+}
+
+/// NAME=value entries as the process was started with them. macOS leaves them out for protected system programs.
+pub fn environment(pid: i64) -> Option<Vec<String>> {
+    entries(pid, true)
+}
+
+/// Sends a signal only if `pid` is still the process that started at `start_time`.
+pub fn signal(pid: i64, start_time: i64, sig: i64) -> bool {
+    let found = process(pid);
+    match found {
+        Some(p) => p.start_time == start_time && unsafe {
+            clk_si_signal(pid, sig)
+        },
+        None => false,
+    }
+}
+
+pub struct Memory {
+    pub total: i64,
+    pub available: i64,
+}
+
+pub fn memory() -> Option<Memory> {
+    let mut out: Vec<i64> = Vec::new();
+    if !unsafe {
+        clk_si_memory(&mut out)
+    } {
+        return None;
+    }
+    Some(Memory {
+        total: out[0], available: out[1]
+    })
+}
+
+/// Processor ticks since the system started.
+pub struct CpuTicks {
+    pub busy: i64,
+    pub total: i64,
+}
+
+pub fn cpu_ticks() -> Option<CpuTicks> {
+    let mut out: Vec<i64> = Vec::new();
+    if !unsafe {
+        clk_si_cpu(&mut out)
+    } {
+        return None;
+    }
+    Some(CpuTicks {
+        busy: out[0], total: out[1]
+    })
+}
+
+/// Percent of all processors in use between two readings, 0 to 100. Wait at least 200 ms between them.
+pub fn cpu_usage(before: &CpuTicks, after: &CpuTicks) -> f64 {
+    let total = after.total - before.total;
+    if total <= 0 {
+        return 0.0;
+    }
+    let p = (after.busy - before.busy) as f64 * 100.0 / total as f64;
+    if p < 0.0 {
+        0.0
+    } else if p > 100.0 {
+        100.0
+    } else {
+        p
+    }
+}
+
+pub struct Disk {
+    pub total: i64,
+    pub available: i64,
+}
+
+/// The volume that holds `path`.
+pub fn disk(path: &str) -> Option<Disk> {
+    let p = path.to_string();
+    let mut out: Vec<i64> = Vec::new();
+    if !unsafe {
+        clk_si_disk(&p, &mut out)
+    } {
+        return None;
+    }
+    Some(Disk {
+        total: out[0], available: out[1]
+    })
+}
+
+#[test]
+fn this_process() {
+    let me = process(current_pid()).unwrap();
+    assert!(me.parent > 0 && me.measured && me.memory > 0 && me.start_time > 1700000000);
+    assert!(me.name.len() > 0);
+    assert!(exe(me.pid).unwrap().starts_with("/"));
+    assert!(cwd(me.pid).unwrap().starts_with("/"));
+    assert!(command_line(me.pid).unwrap().len() > 0);
+    assert!(environment(me.pid).unwrap().len() > 0);
+    assert!(pids().contains(&me.pid));
+    assert!(process(-1).is_none());
+    assert!(process(99999999).is_none());
+}
+
+#[test]
+fn child_tree_and_signal() {
+    let h = std::process::pipe_spawn("/bin/sh", vec!["-c", "export X=1; read line"], ".");
+    assert!(h >= 0);
+    let found = tree(current_pid());
+    assert!(found.len() >= 2);
+    let mut child: i64 = 0;
+    let mut started: i64 = 0;
+    for pid in &found {
+        let line = command_line(pid).unwrap_or(Vec::new());
+        if line.len() == 3 && line[2] == "export X=1; read line" {
+            child = pid;
+            started = process(pid).unwrap().start_time;
+        }
+    }
+    assert!(child > 0);
+    assert!(!signal(child, started - 100, 9));
+    assert!(signal(child, started, 9));
+    let _ = std::process::pipe_wait(h);
+}
+
+#[test]
+fn memory_processor_and_disk() {
+    let m = memory().unwrap();
+    assert!(m.total > 0 && m.available > 0 && m.available <= m.total);
+    let a = cpu_ticks().unwrap();
+    std::time::sleep_ms(200);
+    let b = cpu_ticks().unwrap();
+    let use_now = cpu_usage(&a, &b);
+    assert!(b.total > a.total && use_now >= 0.0 && use_now <= 100.0);
+    let d = disk("/").unwrap();
+    assert!(d.total >= d.available && d.total > 0);
+    assert!(disk("/no/such/path").is_none());
+}
