@@ -395,12 +395,13 @@ static bool in_name(char c) { return c=='_' || c=='\'' || (c>='0' && c<='9') || 
 /* `{x}` and `{:w$}` name variables, too. What stands for more than a variable becomes one more argument. */
 static void copy_names(X *x,Expr *r,const Subst *s) {
     int at=0; while (at<r->arg_count && at<3 && (!r->args[at] || r->args[at]->kind!=EXPR_STR)) at++;
-    if (at==r->arg_count || at==3 || eq(r->method_name,"vec") || !r->args[at]->str_val || !strchr(r->args[at]->str_val,'{')) return;
-    const char *t=r->args[at]->str_val; StrBuf b={0}; bool changed=false;
-    while (*t) {
+    if (at==r->arg_count || at==3 || eq(r->method_name,"vec") || !r->args[at]->str_val || !r->args[at]->str_val) return;
+    const char *t=r->args[at]->str_val,*over=t+(r->args[at]->str_len?r->args[at]->str_len:strlen(t)); StrBuf b={0}; bool changed=false;
+    if (!memchr(t,'{',(size_t)(over-t))) return;
+    while (t<over) {
         if (*t!='{') { sb_push_char(&b,*t++); continue; }
         if (t[1]=='{') { sb_push_str(&b,"{{"); t+=2; continue; }
-        const char *end=strchr(t,'}'); if (!end) { sb_push_str(&b,t); break; }
+        const char *end=memchr(t,'}',(size_t)(over-t)); if (!end) { sb_push_len(&b,t,(size_t)(over-t)); break; }
         for (sb_push_char(&b,*t++);t<end;) {
             size_t n=0; while (t+n<end && in_name(t[n])) n++;
             bool named=n && !(*t>='0' && *t<='9') && (t[-1]=='{' || t[n]=='$');
@@ -777,7 +778,7 @@ static Elem kept(X *x,Elem v,const char *base) {
         Elem *both=arena_alloc(x->a,2*sizeof(*both)); both[0]=kept(x,(Elem){v.e->args[0],NULL,NULL},base); both[1]=kept(x,(Elem){v.e->args[1],NULL,NULL},base);
         return (Elem){NULL,both,v.as};
     }
-    char *n=fresh(x,base); let(x,n,false,NULL,v.e); return (Elem){id(x,n),NULL,NULL};
+    char *n=fresh(x,base); let(x,n,false,v.e->kind==EXPR_TUPLE?v.as:NULL,v.e); return (Elem){id(x,n),NULL,NULL};  /* what is a `&` in a tuple stays one */
 }
 /* `lent`: the closure gets a `&` to the value, which stands here for itself. */
 static void bind(X *x,const Param *p,Pattern *q,int refs,Elem v,bool lent,const Subst **s) {

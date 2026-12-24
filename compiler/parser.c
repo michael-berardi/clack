@@ -1806,11 +1806,12 @@ static void names_in_text(Parser *p, Expr *e) {
     for (int i = 0; i < 15; ++i) if (!strcmp(told[i], e->method_name)) at = i < 9 ? 0 : i < 13 ? 1 : 2;
     if (at < 0 || at >= given) return;
     Expr *text = e->args[at];
-    if (text->kind != EXPR_STR || !text->str_val || (text->str_len && text->str_len != strlen(text->str_val))) return;
+    if (text->kind != EXPR_STR || !text->str_val) return;
+    const char *over = text->str_val + (text->str_len ? text->str_len : strlen(text->str_val));  /* a text may have a zero in it */
     StrBuf out = {0};
     bool stars = strstr(text->str_val, ".*") != NULL;  /* `{:.*}` takes two: first how many decimals. Then every argument gets its number written */
     int next = 0;
-    for (const char *s = text->str_val; *s;) {
+    for (const char *s = text->str_val; s < over;) {
         if (*s != '{' || s[1] == '{') { sb_push_len(&out, s, *s == '{' ? 2 : 1); s += *s == '{' ? 2 : 1; continue; }
         sb_push_str(&out, "{");
         size_t n = word(++s);
@@ -1819,7 +1820,7 @@ static void names_in_text(Parser *p, Expr *e) {
         if (stars) { const char *end = strchr(s, '}'), *star = strstr(s, ".*"); if (end && star && star < end) decimals = next++; }
         if (n && (s[n] == '}' || s[n] == ':')) { shown_name(p, e, at, given, s, n, &out); some = true; s += n; }
         else if (stars && (*s == '}' || *s == ':')) { sb_printf(&out, "%d", next++); some = true; }
-        while (*s && *s != '}') {
+        while (s < over && *s != '}') {
             if (decimals >= 0 && *s == '.' && s[1] == '*') { sb_printf(&out, ".%d$", decimals); s += 2; }
             else if (*s != ':' && (n = word(s)) && s[n] == '$') { shown_name(p, e, at, given, s, n, &out); some = true; s += n; }
             else sb_push_len(&out, s++, 1);

@@ -222,16 +222,27 @@ static Item *std_item(Sema *s,Expr *e,char kind) {
     return NULL;
 }
 /* In the text of the library itself every type and trait of it gets its whole name. */
+static void std_token(Sema *s,TokenList *ts,int i) {
+    Token *t=&ts->items[i];
+    if (*t->text<'A' || *t->text>'Z' || (i && ts->items[i-1].kind==TOK_DOT)) return;
+    for (int k=0;k<s->std_count;k++) {
+        const StdName *e=&s->std[k];
+        size_t n=strlen(e->as);
+        if (e->kind=='f' || e->kind=='c' || n!=t->len+5 || strncmp(e->as,t->text,t->len)) continue;
+        if (eq(e->as,"Error__std") && i && ts->items[i-1].kind==TOK_IMPL && i+1<ts->count && ts->items[i+1].kind==TOK_FOR) return;  /* `impl Error for Error`: the trait and io::Error */
+        t->text=e->as; t->len=n; return;
+    }
+}
 static void std_tokens(Sema *s,TokenList *ts,uint32_t from) {
+    int cases=0;  /* how deep in the braces of an enum; its cases keep their names, also where a type is called the same */
     for (int i=0;i<ts->count;i++) {
-        Token *t=&ts->items[i];
-        if (t->span.start<from || t->kind!=TOK_IDENT || *t->text<'A' || *t->text>'Z' || (i && ts->items[i-1].kind==TOK_DOT)) continue;
-        for (int k=0;k<s->std_count;k++) {
-            const StdName *e=&s->std[k];
-            size_t n=strlen(e->as);
-            if (e->kind=='f' || e->kind=='c' || n!=t->len+5 || strncmp(e->as,t->text,t->len)) continue;
-            if (eq(e->as,"Error__std") && i && ts->items[i-1].kind==TOK_IMPL && i+1<ts->count && ts->items[i+1].kind==TOK_FOR) break;  /* `impl Error for Error`: the trait and io::Error */
-            t->text=e->as; t->len=n; break;
+        Token *t=&ts->items[i]; TokenKind k=t->kind;
+        if (t->span.start<from) continue;
+        if (k==TOK_ENUM) { while (i<ts->count && ts->items[i].kind!=TOK_LBRACE) { if (ts->items[i].kind==TOK_IDENT) std_token(s,ts,i); i++; } cases=1; continue; }
+        if (cases) {
+            cases+=k==TOK_LBRACE || k==TOK_LPAREN || k==TOK_LBRACKET?1:k==TOK_RBRACE || k==TOK_RPAREN || k==TOK_RBRACKET?-1:0;
+            if (cases==1 && k==TOK_IDENT) continue;
         }
+        if (k==TOK_IDENT && !(i && ts->items[i-1].kind==TOK_COLONCOLON)) std_token(s,ts,i);
     }
 }
