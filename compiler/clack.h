@@ -762,6 +762,7 @@ typedef struct ModuleAst {
     bool serde;             /* it names serde_json */
     bool abstract;     /* it has type parameters, traits or the like: generic.c has work to do */
     bool per_thread;        /* it has a thread_local!, which is written with the library */
+    bool keeps_chars;       /* `let mut c = s.chars();` */
     int callables;     /* how many `Fn(..)` are in it that are not written out */
 } ModuleAst;
 

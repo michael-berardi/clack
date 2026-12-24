@@ -1717,6 +1717,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         }
         if (IS("count")) return size;
         if (IS("next_back") && goes_through(callee(e)) && !is(base, "Range")) { Expr *back = method_expr(g, callee(e), "rev", NULL, e->span); e->callee = back; if (e->lhs) e->lhs = back; e->method_name = e->str_val = "next"; infer(g, back, NULL); return maybe(g, item); }
+        if (IS("next_back") && element(base) && callee(e)->kind == EXPR_IDENT) return maybe(g, item);  /* `it.next_back()` of what has a name */
         if (IS("last") && (is(base, "Range") || walks(g, callee(e)))) return maybe(g, item);
         if (IS("min") || IS("max") || IS("next")) return is(base, "Range") || element(base) ? maybe(g, item) : NULL;
         if ((IS("sum") || IS("product")) && gathered(g, e, IS("sum") ? "summed__" : "multiplied__", item, want, &t)) return t;
@@ -2897,9 +2898,11 @@ static void let_later(G *g, Expr *in, int at) {
 }
 /* Whether one of the names since `before` has a value of its own that cannot be copied. */
 static bool binds_own(G *g, Env *before) { for (Env *v = g->env; v && v != before; v = v->up) { T *t = resolve(v->type); if (t && t->kind != TY_REF && !is_open(t) && !copies(g, t)) return true; } return false; }
+#include "rest_of_text.h"
 static T *block(G *g, Expr *e, T *want) {
     Env *save = g->env; T *t = NULL; bool never = false;
     for (int i = 0; i < e->stmt_count; ++i) {
+        if (e->stmts[i]->kind == STMT_LET) keeps_text(g, e, i);
         Stmt *s = e->stmts[i];
         if (s->kind == STMT_LET) {
             T *to = s->let_type ? here(g, &s->let_type) : NULL;
