@@ -140,14 +140,14 @@ pub struct Path {}
 impl<P: AsRef<Path>> FromIterator<P> for Path { fn from_iter<I: Iterator<Item = P>>(it: I) -> Path { let mut all = Path::new("").to_path_buf(); let mut it = it; while let Some(p) = it.next() { all.push(p); } all } }
 impl Path {
     fn text__(&self) -> &str { self }
-    pub fn new<P: AsRef<OsStr>>(s: P) -> &Path { std__path(s.text__().to_string()) }
-    pub fn as_os_str(&self) -> &OsStr { std__os(self.text__().to_string()) }
+    #[fresh] pub fn new<P: AsRef<OsStr>>(s: P) -> &Path { std__path(s.text__().to_string()) }
+    #[fresh] pub fn as_os_str(&self) -> &OsStr { std__os(self.text__().to_string()) }
     pub fn into_os_string(self) -> OsStr { std__os(self.text__().to_string()) }
-    pub fn as_path(&self) -> &Path { std__path(self.text__().to_string()) }
+    #[fresh] pub fn as_path(&self) -> &Path { std__path(self.text__().to_string()) }
     pub fn to_path_buf(&self) -> Path { std__path(self.text__().to_string()) }
     pub fn into_path_buf(self) -> Path { std__path(self.text__().to_string()) }
     pub fn into_boxed_path(self) -> Path { std__path(self.text__().to_string()) }
-    pub fn to_str(&self) -> Option<&str> { if clack_std_pure_utf8(self.text__()) { Some(self.text__()) } else { None } }
+    #[fresh] pub fn to_str(&self) -> Option<&str> { if clack_std_pure_utf8(self.text__()) { Some(self.text__().to_string()) } else { None } }
     pub fn to_string_lossy(&self) -> String { clack_std_pure_utf8_lossy(self.text__()) }
     pub fn display(&self) -> String { clack_std_pure_utf8_lossy(self.text__()) }
     pub fn join<P: AsRef<Path>>(&self, more: P) -> Path { std__path(clack_std_pure_path_join(self.text__(), more.text__())) }
@@ -159,22 +159,22 @@ impl Path {
         ok
     }
     pub fn clear(&mut self) { *self = std__path(String::new()); }
-    pub fn parent(&self) -> Option<&Path> {
+    #[fresh] pub fn parent(&self) -> Option<&Path> {
         let mut ok = false;
         let up = clack_std_pure_path_part(self.text__(), 0, &mut ok);
         if ok { Some(std__path(up)) } else { None }
     }
-    pub fn file_name(&self) -> Option<&OsStr> {
+    #[fresh] pub fn file_name(&self) -> Option<&OsStr> {
         let mut ok = false;
         let name = clack_std_pure_path_part(self.text__(), 1, &mut ok);
         if ok { Some(std__os(name)) } else { None }
     }
-    pub fn file_stem(&self) -> Option<&OsStr> {
+    #[fresh] pub fn file_stem(&self) -> Option<&OsStr> {
         let mut ok = false;
         let name = clack_std_pure_path_part(self.text__(), 2, &mut ok);
         if ok { Some(std__os(name)) } else { None }
     }
-    pub fn extension(&self) -> Option<&OsStr> {
+    #[fresh] pub fn extension(&self) -> Option<&OsStr> {
         let mut ok = false;
         let name = clack_std_pure_path_part(self.text__(), 3, &mut ok);
         if ok { Some(std__os(name)) } else { None }
@@ -193,7 +193,7 @@ impl Path {
     pub fn has_root(&self) -> bool { self.text__().starts_with("/") }
     pub fn starts_with<P: AsRef<Path>>(&self, other: P) -> bool { clack_std_pure_path_starts(self.text__(), other.text__()) }
     pub fn ends_with<P: AsRef<Path>>(&self, other: P) -> bool { clack_std_pure_path_ends(self.text__(), other.text__()) }
-    pub fn strip_prefix<P: AsRef<Path>>(&self, other: P) -> Result<&Path, StripPrefixError> {
+    #[fresh] pub fn strip_prefix<P: AsRef<Path>>(&self, other: P) -> Result<&Path, StripPrefixError> {
         let mut ok = false;
         let rest = clack_std_pure_path_strip(self.text__(), other.text__(), &mut ok);
         if ok { Ok(std__path(rest)) } else { Err(StripPrefixError { none: 0 }) }
@@ -259,7 +259,7 @@ impl Debug for StripPrefixError { fn fmt(&self, f: &mut Formatter) -> Result<(),
 pub enum Component { RootDir, CurDir, ParentDir, Normal(OsStr) }
 
 impl Component {
-    pub fn as_os_str(&self) -> &OsStr {
+    #[fresh] pub fn as_os_str(&self) -> &OsStr {
         match self {
             Component::RootDir => std__os("/".to_string()),
             Component::CurDir => std__os(".".to_string()),
@@ -280,12 +280,12 @@ pub struct OsStr {}
 
 impl OsStr {
     fn text__(&self) -> &str { self }
-    pub fn new<P: AsRef<OsStr>>(s: P) -> &OsStr { std__os(s.text__().to_string()) }
-    pub fn from_bytes(b: &[u8]) -> &OsStr { std__os(clack_std_pure_text(b)) }
+    #[fresh] pub fn new<P: AsRef<OsStr>>(s: P) -> &OsStr { std__os(s.text__().to_string()) }
+    #[fresh] pub fn from_bytes(b: &[u8]) -> &OsStr { std__os(clack_std_pure_text(b)) }
     pub fn from_vec(b: Vec<u8>) -> OsStr { std__os(clack_std_pure_text(&b)) }
-    pub fn as_os_str(&self) -> &OsStr { std__os(self.text__().to_string()) }
+    #[fresh] pub fn as_os_str(&self) -> &OsStr { std__os(self.text__().to_string()) }
     pub fn to_os_string(&self) -> OsStr { std__os(self.text__().to_string()) }
-    pub fn to_str(&self) -> Option<&str> { if clack_std_pure_utf8(self.text__()) { Some(self.text__()) } else { None } }
+    #[fresh] pub fn to_str(&self) -> Option<&str> { if clack_std_pure_utf8(self.text__()) { Some(self.text__().to_string()) } else { None } }
     pub fn to_string_lossy(&self) -> String { clack_std_pure_utf8_lossy(self.text__()) }
     pub fn display(&self) -> String { clack_std_pure_utf8_lossy(self.text__()) }
     pub fn into_string(self) -> Result<String, OsStr> {
@@ -1809,7 +1809,7 @@ impl<T> OnceLock<T> {
         self.set.store(true, AtomicOrdering::Release);
         Ok(())
     }
-    pub fn get_or_init<F: Fn() -> T>(&self, f: F) -> &T {
+    pub fn get_or_init<F: FnMut() -> T>(&self, f: F) -> &T {
         if !self.set.load(AtomicOrdering::Acquire) {
             let mut g = self.v.lock().unwrap();
             if g.len() == 0 { g.push(f()); self.set.store(true, AtomicOrdering::Release); }
@@ -1855,7 +1855,7 @@ impl<T> Cell<T> {
 }
 impl<T: Clone> Cell<T> {
     pub fn get(&self) -> T { self.v[0].clone() }
-    pub fn update<F: Fn(T) -> T>(&self, f: F) { self.set(f(self.get())); }
+    pub fn update<F: FnMut(T) -> T>(&self, f: F) { self.set(f(self.get())); }
 }
 impl<T: Default> Cell<T> { pub fn take(&self) -> T { self.replace(Default::default()) } }
 impl<T: Default> Default for Cell<T> { fn default() -> Cell<T> { Cell::new(Default::default()) } }
@@ -1939,7 +1939,7 @@ impl AtomicI64 {
     pub fn fetch_sub(&self, x: i64, o: AtomicOrdering) -> i64 { clack_std_atom_do(self.a, 4, (x as i64), 64) as i64 }
     pub fn fetch_max(&self, x: i64, o: AtomicOrdering) -> i64 { clack_std_atom_do(self.a, 8, (x as i64), 64) as i64 }
     pub fn fetch_min(&self, x: i64, o: AtomicOrdering) -> i64 { clack_std_atom_do(self.a, 9, (x as i64), 64) as i64 }
-    pub fn fetch_update<F: Fn(i64) -> Option<i64>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<i64, i64> {
+    pub fn fetch_update<F: FnMut(i64) -> Option<i64>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<i64, i64> {
         loop { let was = self.load(p); match f(was) { Some(n) => { if self.compare_exchange(was, n, o, p).is_ok() { return Ok(was); } } None => { return Err(was); } } }
     }
 }
@@ -1963,7 +1963,7 @@ impl AtomicU64 {
     pub fn fetch_sub(&self, x: u64, o: AtomicOrdering) -> u64 { clack_std_atom_do(self.a, 4, (x as i64), 64) as u64 }
     pub fn fetch_max(&self, x: u64, o: AtomicOrdering) -> u64 { clack_std_atom_do(self.a, 10, (x as i64), 64) as u64 }
     pub fn fetch_min(&self, x: u64, o: AtomicOrdering) -> u64 { clack_std_atom_do(self.a, 11, (x as i64), 64) as u64 }
-    pub fn fetch_update<F: Fn(u64) -> Option<u64>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<u64, u64> {
+    pub fn fetch_update<F: FnMut(u64) -> Option<u64>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<u64, u64> {
         loop { let was = self.load(p); match f(was) { Some(n) => { if self.compare_exchange(was, n, o, p).is_ok() { return Ok(was); } } None => { return Err(was); } } }
     }
 }
@@ -1987,7 +1987,7 @@ impl AtomicUsize {
     pub fn fetch_sub(&self, x: usize, o: AtomicOrdering) -> usize { clack_std_atom_do(self.a, 4, (x as i64), 64) as usize }
     pub fn fetch_max(&self, x: usize, o: AtomicOrdering) -> usize { clack_std_atom_do(self.a, 10, (x as i64), 64) as usize }
     pub fn fetch_min(&self, x: usize, o: AtomicOrdering) -> usize { clack_std_atom_do(self.a, 11, (x as i64), 64) as usize }
-    pub fn fetch_update<F: Fn(usize) -> Option<usize>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<usize, usize> {
+    pub fn fetch_update<F: FnMut(usize) -> Option<usize>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<usize, usize> {
         loop { let was = self.load(p); match f(was) { Some(n) => { if self.compare_exchange(was, n, o, p).is_ok() { return Ok(was); } } None => { return Err(was); } } }
     }
 }
@@ -2011,7 +2011,7 @@ impl AtomicIsize {
     pub fn fetch_sub(&self, x: isize, o: AtomicOrdering) -> isize { clack_std_atom_do(self.a, 4, (x as i64), 64) as isize }
     pub fn fetch_max(&self, x: isize, o: AtomicOrdering) -> isize { clack_std_atom_do(self.a, 8, (x as i64), 64) as isize }
     pub fn fetch_min(&self, x: isize, o: AtomicOrdering) -> isize { clack_std_atom_do(self.a, 9, (x as i64), 64) as isize }
-    pub fn fetch_update<F: Fn(isize) -> Option<isize>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<isize, isize> {
+    pub fn fetch_update<F: FnMut(isize) -> Option<isize>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<isize, isize> {
         loop { let was = self.load(p); match f(was) { Some(n) => { if self.compare_exchange(was, n, o, p).is_ok() { return Ok(was); } } None => { return Err(was); } } }
     }
 }
@@ -2035,7 +2035,7 @@ impl AtomicI32 {
     pub fn fetch_sub(&self, x: i32, o: AtomicOrdering) -> i32 { clack_std_atom_do(self.a, 4, (x as i64), -32) as i32 }
     pub fn fetch_max(&self, x: i32, o: AtomicOrdering) -> i32 { clack_std_atom_do(self.a, 8, (x as i64), -32) as i32 }
     pub fn fetch_min(&self, x: i32, o: AtomicOrdering) -> i32 { clack_std_atom_do(self.a, 9, (x as i64), -32) as i32 }
-    pub fn fetch_update<F: Fn(i32) -> Option<i32>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<i32, i32> {
+    pub fn fetch_update<F: FnMut(i32) -> Option<i32>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<i32, i32> {
         loop { let was = self.load(p); match f(was) { Some(n) => { if self.compare_exchange(was, n, o, p).is_ok() { return Ok(was); } } None => { return Err(was); } } }
     }
 }
@@ -2059,7 +2059,7 @@ impl AtomicU32 {
     pub fn fetch_sub(&self, x: u32, o: AtomicOrdering) -> u32 { clack_std_atom_do(self.a, 4, (x as i64), 32) as u32 }
     pub fn fetch_max(&self, x: u32, o: AtomicOrdering) -> u32 { clack_std_atom_do(self.a, 10, (x as i64), 32) as u32 }
     pub fn fetch_min(&self, x: u32, o: AtomicOrdering) -> u32 { clack_std_atom_do(self.a, 11, (x as i64), 32) as u32 }
-    pub fn fetch_update<F: Fn(u32) -> Option<u32>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<u32, u32> {
+    pub fn fetch_update<F: FnMut(u32) -> Option<u32>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<u32, u32> {
         loop { let was = self.load(p); match f(was) { Some(n) => { if self.compare_exchange(was, n, o, p).is_ok() { return Ok(was); } } None => { return Err(was); } } }
     }
 }
@@ -2083,7 +2083,7 @@ impl AtomicU16 {
     pub fn fetch_sub(&self, x: u16, o: AtomicOrdering) -> u16 { clack_std_atom_do(self.a, 4, (x as i64), 16) as u16 }
     pub fn fetch_max(&self, x: u16, o: AtomicOrdering) -> u16 { clack_std_atom_do(self.a, 10, (x as i64), 16) as u16 }
     pub fn fetch_min(&self, x: u16, o: AtomicOrdering) -> u16 { clack_std_atom_do(self.a, 11, (x as i64), 16) as u16 }
-    pub fn fetch_update<F: Fn(u16) -> Option<u16>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<u16, u16> {
+    pub fn fetch_update<F: FnMut(u16) -> Option<u16>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<u16, u16> {
         loop { let was = self.load(p); match f(was) { Some(n) => { if self.compare_exchange(was, n, o, p).is_ok() { return Ok(was); } } None => { return Err(was); } } }
     }
 }
@@ -2107,7 +2107,7 @@ impl AtomicU8 {
     pub fn fetch_sub(&self, x: u8, o: AtomicOrdering) -> u8 { clack_std_atom_do(self.a, 4, (x as i64), 8) as u8 }
     pub fn fetch_max(&self, x: u8, o: AtomicOrdering) -> u8 { clack_std_atom_do(self.a, 10, (x as i64), 8) as u8 }
     pub fn fetch_min(&self, x: u8, o: AtomicOrdering) -> u8 { clack_std_atom_do(self.a, 11, (x as i64), 8) as u8 }
-    pub fn fetch_update<F: Fn(u8) -> Option<u8>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<u8, u8> {
+    pub fn fetch_update<F: FnMut(u8) -> Option<u8>>(&self, o: AtomicOrdering, p: AtomicOrdering, f: F) -> Result<u8, u8> {
         loop { let was = self.load(p); match f(was) { Some(n) => { if self.compare_exchange(was, n, o, p).is_ok() { return Ok(was); } } None => { return Err(was); } } }
     }
 }
@@ -2293,7 +2293,7 @@ impl<K, V> HashMap<K, V> {
         keys.reverse(); vals.reverse();
         Owned { keys: keys, vals: vals }
     }
-    pub fn retain<F: Fn(&K, &mut V) -> bool>(&mut self, f: F) {
+    pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, f: F) {
         let mut i = 0;
         while i < self.keys.len() { if f(&self.keys[i], &mut self.vals[i]) { i += 1; } else { self.cut__(i); } }
     }
@@ -2320,9 +2320,9 @@ pub struct Entry<K, V> { m: &mut HashMap<K, V>, k: K, i: usize }
 impl<K, V> Entry<K, V> {
     pub fn key(&self) -> &K { &self.k }
     pub fn or_insert(self, v: V) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add__(k, v, sum) }; &mut m.vals[at] }
-    pub fn or_insert_with<F: Fn() -> V>(self, f: F) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add__(k, f(), sum) }; &mut m.vals[at] }
+    pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add__(k, f(), sum) }; &mut m.vals[at] }
     pub fn or_default(self) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add__(k, Default::default(), sum) }; &mut m.vals[at] }
-    pub fn and_modify<F: Fn(&mut V)>(self, f: F) -> Entry<K, V> { if self.i > 0 { f(&mut self.m.vals[self.i - 1]); } self }
+    pub fn and_modify<F: FnMut(&mut V)>(self, f: F) -> Entry<K, V> { if self.i > 0 { f(&mut self.m.vals[self.i - 1]); } self }
 }
 
 pub struct Pairs<K, V> { keys: &Vec<K>, vals: &Vec<V>, i: usize, end: usize }
@@ -2357,7 +2357,7 @@ impl<T> HashSet<T> {
     pub fn into_iter(self) -> Vec<T> { let HashSet { m } = self; m.into_keys() }
     pub fn drain(&mut self) -> Vec<T> { let mut all = Vec::new(); for (k, _) in self.m.drain() { all.push(k); } all }
     pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) { let mut it = it; while let Some(x) = it.next() { self.insert(x); } }
-    pub fn retain<F: Fn(&T) -> bool>(&mut self, f: F) { let mut i = 0; while i < self.m.keys.len() { if f(&self.m.keys[i]) { i += 1; } else { self.m.cut__(i); } } }
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) { let mut i = 0; while i < self.m.keys.len() { if f(&self.m.keys[i]) { i += 1; } else { self.m.cut__(i); } } }
     pub fn difference(&self, other: &HashSet<T>) -> Vec<&T> { let mut all = Vec::new(); for x in self.iter() { if !other.contains(x) { all.push(x); } } all }
     pub fn intersection(&self, other: &HashSet<T>) -> Vec<&T> { let mut all = Vec::new(); for x in self.iter() { if other.contains(x) { all.push(x); } } all }
     pub fn union(&self, other: &HashSet<T>) -> Vec<&T> { let mut all = Vec::new(); for x in self.iter() { all.push(x); } for x in other.iter() { if !self.contains(x) { all.push(x); } } all }
@@ -2371,7 +2371,54 @@ impl<T: Clone> Clone for HashSet<T> { fn clone(&self) -> HashSet<T> { HashSet { 
 impl<T> PartialEq for HashSet<T> { fn eq(&self, other: &HashSet<T>) -> bool { self.len() == other.len() && self.is_subset(other) } }
 impl<T: Debug> Debug for HashSet<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&std__braces(&self.m.keys)) } }
 impl<T> FromIterator<T> for HashSet<T> { fn from_iter<I: Iterator<Item = T>>(it: I) -> HashSet<T> { let mut s: HashSet<T> = HashSet::new(); let mut it = it; while let Some(x) = it.next() { s.insert(x); } s } }
+impl<T: Clone> BitAnd for &HashSet<T> { type Output = HashSet<T>; fn bitand(self, other: &HashSet<T>) -> HashSet<T> { let mut s: HashSet<T> = HashSet::new(); for x in self.intersection(other) { s.insert((*x).clone()); } s } }
+impl<T: Clone> BitOr for &HashSet<T> { type Output = HashSet<T>; fn bitor(self, other: &HashSet<T>) -> HashSet<T> { let mut s: HashSet<T> = HashSet::new(); for x in self.union(other) { s.insert((*x).clone()); } s } }
+impl<T: Clone> BitXor for &HashSet<T> { type Output = HashSet<T>; fn bitxor(self, other: &HashSet<T>) -> HashSet<T> { let mut s: HashSet<T> = HashSet::new(); for x in self.symmetric_difference(other) { s.insert((*x).clone()); } s } }
+impl<T: Clone> Sub for &HashSet<T> { type Output = HashSet<T>; fn sub(self, other: &HashSet<T>) -> HashSet<T> { let mut s: HashSet<T> = HashSet::new(); for x in self.difference(other) { s.insert((*x).clone()); } s } }
 fn std__braces<T: Debug>(all: &Vec<T>) -> String { let mut s = "{".to_string(); for i in 0..all.len() { if i > 0 { s.push_str(", "); } s.push_str(&format!("{:?}", all[i])); } s.push_str("}"); s }
+
+// The greatest first. The order inside is that of Rust's own, step by step.
+#[derive(Clone)]
+pub struct BinaryHeap<T> { v: Vec<T> }
+impl<T> BinaryHeap<T> {
+    pub fn new() -> BinaryHeap<T> { BinaryHeap { v: Vec::new() } }
+    pub fn with_capacity(n: usize) -> BinaryHeap<T> { BinaryHeap { v: Vec::with_capacity(n) } }
+    pub fn from(it: Vec<T>) -> BinaryHeap<T> { let mut h: BinaryHeap<T> = BinaryHeap { v: it }; let mut n = h.v.len() / 2; while n > 0 { n -= 1; h.down__(n); } h }
+    pub fn len(&self) -> usize { self.v.len() }
+    pub fn is_empty(&self) -> bool { self.v.len() == 0 }
+    pub fn clear(&mut self) { self.v.clear(); }
+    pub fn peek(&self) -> Option<&T> { if self.v.len() == 0 { None } else { Some(&self.v[0]) } }
+    fn less__(&self, a: usize, b: usize) -> bool { Ord::cmp(&self.v[a], &self.v[b]) == Ordering::Less }
+    fn up__(&mut self, from: usize) { let mut i = from; while i > 0 { let up = (i - 1) / 2; if !self.less__(up, i) { break; } self.v.swap(i, up); i = up; } }
+    fn down__(&mut self, from: usize) {
+        let n = self.v.len(); let mut i = from; let mut c = 2 * i + 1;
+        while c + 1 < n { if !self.less__(c + 1, c) { c += 1; } if !self.less__(i, c) { return; } self.v.swap(i, c); i = c; c = 2 * i + 1; }
+        if c + 1 == n && self.less__(i, c) { self.v.swap(i, c); }
+    }
+    pub fn push(&mut self, x: T) { self.v.push(x); let n = self.v.len(); self.up__(n - 1); }
+    pub fn pop(&mut self) -> Option<T> {
+        let n = self.v.len(); if n == 0 { return None; }
+        let x = self.v.swap_remove(0);
+        if n > 2 {  // all the way down, and up again from there
+            let n = n - 1; let mut i = 0; let mut c = 1;
+            while c + 1 < n { if !self.less__(c + 1, c) { c += 1; } self.v.swap(i, c); i = c; c = 2 * i + 1; }
+            if c + 1 == n { self.v.swap(i, c); i = c; }
+            self.up__(i);
+        }
+        Some(x)
+    }
+    pub fn iter(&self) -> Each<T> { Each { v: &self.v, i: 0, end: self.v.len() } }
+    pub fn into_iter(self) -> Vec<T> { let BinaryHeap { v } = self; v }
+    pub fn into_vec(self) -> Vec<T> { let BinaryHeap { v } = self; v }
+    pub fn into_sorted_vec(self) -> Vec<T> { let BinaryHeap { v } = self; let mut v = v; v.sort_by(|a, b| Ord::cmp(a, b)); v }
+    pub fn drain(&mut self) -> Vec<T> { mem__replace(&mut self.v, Vec::new()) }
+    pub fn append(&mut self, other: &mut BinaryHeap<T>) { for x in other.drain() { self.push(x); } }
+    pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) { let mut it = it; while let Some(x) = it.next() { self.push(x); } }
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) { let mut f = f; let mut kept: Vec<T> = Vec::new(); for x in self.drain() { if f(&x) { kept.push(x); } } *self = BinaryHeap::from(kept); }
+}
+impl<T> Default for BinaryHeap<T> { fn default() -> BinaryHeap<T> { BinaryHeap::new() } }
+impl<T: Debug> Debug for BinaryHeap<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("{:?}", self.v)) } }
+impl<T> FromIterator<T> for BinaryHeap<T> { fn from_iter<I: Iterator<Item = T>>(it: I) -> BinaryHeap<T> { let mut v: Vec<T> = Vec::new(); let mut it = it; while let Some(x) = it.next() { v.push(x); } BinaryHeap::from(v) } }
 
 // Keys in order, found by halving.
 pub struct BTreeMap<K, V> { keys: Vec<K>, vals: Vec<V> }
@@ -2423,7 +2470,7 @@ impl<K, V> BTreeMap<K, V> {
     pub fn into_iter(self) -> Owned<K, V> { let BTreeMap { keys, vals } = self; let mut k = keys; let mut v = vals; k.reverse(); v.reverse(); Owned { keys: k, vals: v } }
     pub fn into_keys(self) -> Vec<K> { let BTreeMap { keys, .. } = self; keys }
     pub fn into_values(self) -> Vec<V> { let BTreeMap { vals, .. } = self; vals }
-    pub fn retain<F: Fn(&K, &mut V) -> bool>(&mut self, f: F) {
+    pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, f: F) {
         let mut i = 0;
         while i < self.keys.len() { if f(&self.keys[i], &mut self.vals[i]) { i += 1; } else { self.keys.remove(i); self.vals.remove(i); } }
     }
@@ -2446,9 +2493,9 @@ pub struct TreeEntry<K, V> { m: &mut BTreeMap<K, V>, k: K, there: bool, i: usize
 impl<K, V> TreeEntry<K, V> {
     pub fn key(&self) -> &K { &self.k }
     pub fn or_insert(self, v: V) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.keys.insert(i, k); m.vals.insert(i, v); } &mut m.vals[i] }
-    pub fn or_insert_with<F: Fn() -> V>(self, f: F) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.keys.insert(i, k); m.vals.insert(i, f()); } &mut m.vals[i] }
+    pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.keys.insert(i, k); m.vals.insert(i, f()); } &mut m.vals[i] }
     pub fn or_default(self) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.keys.insert(i, k); m.vals.insert(i, Default::default()); } &mut m.vals[i] }
-    pub fn and_modify<F: Fn(&mut V)>(self, f: F) -> TreeEntry<K, V> { if self.there { f(&mut self.m.vals[self.i]); } self }
+    pub fn and_modify<F: FnMut(&mut V)>(self, f: F) -> TreeEntry<K, V> { if self.there { f(&mut self.m.vals[self.i]); } self }
 }
 
 pub struct BTreeSet<T> { m: BTreeMap<T, bool> }
@@ -2469,7 +2516,7 @@ impl<T> BTreeSet<T> {
     pub fn iter(&self) -> Each<T> { self.m.keys() }
     pub fn into_iter(self) -> Vec<T> { let BTreeSet { m } = self; m.into_keys() }
     pub fn extend<I: Iterator<Item = T>>(&mut self, it: I) { let mut it = it; while let Some(x) = it.next() { self.insert(x); } }
-    pub fn retain<F: Fn(&T) -> bool>(&mut self, f: F) { let mut i = 0; while i < self.m.keys.len() { if f(&self.m.keys[i]) { i += 1; } else { self.m.keys.remove(i); self.m.vals.pop(); } } }
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) { let mut i = 0; while i < self.m.keys.len() { if f(&self.m.keys[i]) { i += 1; } else { self.m.keys.remove(i); self.m.vals.pop(); } } }
     pub fn difference(&self, other: &BTreeSet<T>) -> Vec<&T> { let mut all = Vec::new(); for x in self.iter() { if !other.contains(x) { all.push(x); } } all }
     pub fn intersection(&self, other: &BTreeSet<T>) -> Vec<&T> { let mut all = Vec::new(); for x in self.iter() { if other.contains(x) { all.push(x); } } all }
     pub fn union(&self, other: &BTreeSet<T>) -> Vec<&T> { self.merged__(other, true) }
@@ -2487,6 +2534,10 @@ impl<T> BTreeSet<T> {
     pub fn is_superset(&self, other: &BTreeSet<T>) -> bool { other.is_subset(self) }
     pub fn is_disjoint(&self, other: &BTreeSet<T>) -> bool { for x in self.iter() { if other.contains(x) { return false; } } true }
 }
+impl<T: Clone> BitAnd for &BTreeSet<T> { type Output = BTreeSet<T>; fn bitand(self, other: &BTreeSet<T>) -> BTreeSet<T> { let mut s: BTreeSet<T> = BTreeSet::new(); for x in self.intersection(other) { s.insert((*x).clone()); } s } }
+impl<T: Clone> BitOr for &BTreeSet<T> { type Output = BTreeSet<T>; fn bitor(self, other: &BTreeSet<T>) -> BTreeSet<T> { let mut s: BTreeSet<T> = BTreeSet::new(); for x in self.union(other) { s.insert((*x).clone()); } s } }
+impl<T: Clone> BitXor for &BTreeSet<T> { type Output = BTreeSet<T>; fn bitxor(self, other: &BTreeSet<T>) -> BTreeSet<T> { let mut s: BTreeSet<T> = BTreeSet::new(); for x in self.symmetric_difference(other) { s.insert((*x).clone()); } s } }
+impl<T: Clone> Sub for &BTreeSet<T> { type Output = BTreeSet<T>; fn sub(self, other: &BTreeSet<T>) -> BTreeSet<T> { let mut s: BTreeSet<T> = BTreeSet::new(); for x in self.difference(other) { s.insert((*x).clone()); } s } }
 impl<T> Default for BTreeSet<T> { fn default() -> BTreeSet<T> { BTreeSet::new() } }
 impl<T: Clone> Clone for BTreeSet<T> { fn clone(&self) -> BTreeSet<T> { BTreeSet { m: self.m.clone() } } }
 impl<T: PartialEq> PartialEq for BTreeSet<T> { fn eq(&self, other: &BTreeSet<T>) -> bool { self.m.keys == other.m.keys } }
@@ -2540,7 +2591,7 @@ impl<T> VecDeque<T> {
     pub fn iter(&self) -> Queued<T> { Queued { d: self, i: 0, end: self.len() } }
     pub fn into_iter(self) -> Vec<T> { let mut d = self; d.all__() }
     pub fn all__(&mut self) -> Vec<T> { let mut all = Vec::new(); loop { match self.pop_front() { Some(x) => { all.push(x); } None => { break; } } } all }
-    pub fn retain<F: Fn(&T) -> bool>(&mut self, f: F) { let mut kept: VecDeque<T> = VecDeque::new(); loop { match self.pop_front() { Some(x) => { if f(&x) { kept.push_back(x); } } None => { break; } } } self.v = kept.v; self.gone = 0; }
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) { let mut kept: VecDeque<T> = VecDeque::new(); loop { match self.pop_front() { Some(x) => { if f(&x) { kept.push_back(x); } } None => { break; } } } self.v = kept.v; self.gone = 0; }
 }
 impl<T: PartialEq> VecDeque<T> { pub fn contains(&self, x: &T) -> bool { for y in self.iter() { if *y == *x { return true; } } false } }
 impl<T> Default for VecDeque<T> { fn default() -> VecDeque<T> { VecDeque::new() } }

@@ -69,6 +69,12 @@ static const StdName *std_entry(Sema *s,const char *path,const char **rest) {
     }
     return NULL;
 }
+/* `mpsc` after `use std::sync::*`. */
+static bool std_module(Sema *s,const char *path) {
+    size_t n=strlen(path);
+    for (int i=0;i<s->std_count;i++) { const char *m=s->std[i].mod; if (!strncmp(m,path,n) && (!m[n] || m[n]==':')) return true; }
+    return false;
+}
 static bool std_shadowed(Sema *s,int file,const char *name) {
     SemaProgram *p=s->p;
     for (int i=0;i<p->struct_count;i++) if (p->all_structs[i]->span.file_id==file && eq(p->all_structs[i]->source_name,name)) return true;
@@ -87,7 +93,7 @@ static char *std_import(Sema *s,int file,const char *module,const char *first,in
         if (std_root(path)) {
             if (!star) return std_as_written(s,path);
             char *whole=join_path(s,before,first);
-            if (std_entry(s,whole,&rest)) return std_as_written(s,whole);
+            if (std_entry(s,whole,&rest) || std_module(s,std_as_written(s,whole))) return std_as_written(s,whole);
         } else if (hops && before && module_at(s,u->module,before,8,&found) && (found=std_import(s,-1,found,star?first:tail,hops-1))) return found;
     }
     return NULL;

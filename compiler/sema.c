@@ -2384,6 +2384,7 @@ static void traits_of_language(Sema *s,bool methods) {
     for (int i=0;clack_generic_library[i];i++) sb_push_str(&text,clack_generic_library[i]);
     for (int i=0;s->serde && clack_serde_traits[i];i++) sb_push_str(&text,clack_serde_traits[i]);
     for (int i=0;methods && methods_text[i];i++) sb_push_str(&text,methods_text[i]);
+    for (int i=0;s->serde && s->std_used && clack_serde_std[i];i++) sb_push_str(&text,clack_serde_std[i]);
     uint32_t std=(uint32_t)text.len;
     for (int i=0;s->std_used && std_text[i];i++) sb_push_str(&text,std_text[i]);
     int id=sourceset_add_memory(s->ss,"clack/traits.cl",text.data,text.len);

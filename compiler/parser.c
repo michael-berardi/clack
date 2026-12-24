@@ -7,6 +7,8 @@
 
 #define NEW(p, T) ((T *)arena_alloc((p)->arena, sizeof(T)))
 /* Lists in the public AST have a length but no capacity. Grow at powers of 2. */
+/* `c.to_uppercase()`, whose letters are gone through one by one in Rust. */
+static bool cased(const Expr *e) { return e && e->kind == EXPR_METHOD_CALL && !e->arg_count && e->method_name && (!strcmp(e->method_name, "to_uppercase") || !strcmp(e->method_name, "to_lowercase")); }
 static void *grow(Arena *arena, void *old, int count, size_t width) {
     if (count && (count & (count - 1))) return old;
     if (count > INT_MAX/2 || (size_t)count > SIZE_MAX / 2 / width) abort();
@@ -1481,11 +1483,11 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
             e->on_type = NEW(p, TypeExpr);
             *e->on_type = (TypeExpr){.kind = TY_PARAM, .name = seg, .span = e->span};
         }
-        if (!strcmp(seg, "Box") || !strcmp(seg, "successors")) p->module->abstract = true;
+        if (!strcmp(seg, "Box")) p->module->abstract = true;
     }
     e->str_val = seg;
     while (eat(p, TOK_COLONCOLON)) {
-        if (kind(p) == TOK_IDENT && !strcmp(text(p, look(p, 0)), "try_from")) p->module->abstract = true;
+        if (kind(p) == TOK_IDENT && (!strcmp(text(p, look(p, 0)), "try_from") || !strcmp(text(p, look(p, 0)), "successors"))) p->module->abstract = true;
         if (kind(p) == TOK_LT) {
             TypeExpr args = {0};
             type_args(p, &args);
@@ -1534,7 +1536,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         return built_in(p, finish(p, e));
     } else if (allow_struct && eat(p, TOK_LBRACE)) struct_lit(p, e);
     if (e->path_len == 2 && of_language(e->path_segs[0])) { if (!strcmp(seg, "from") || !strcmp(seg, "try_from")) p->module->abstract = true; library_name(p, seg); }
-    if (e->path_len || e->kind == EXPR_STRUCT_LIT) APPEND(p, p->module->paths, p->module->path_count, e);
+    if (e->path_len || e->kind == EXPR_STRUCT_LIT || (e->kind == EXPR_IDENT && *seg >= 'A' && *seg <= 'Z')) APPEND(p, p->module->paths, p->module->path_count, e);
     return finish(p, e);
 }
 
@@ -1723,6 +1725,7 @@ static Expr *control(Parser *p) {
         else apart = pattern(p);
         expect(p, TOK_IN);
         e->for_iter = expr_bp(p, 0, false);
+        if (cased(e->for_iter)) p->module->abstract = true;
     } else if (k == EXPR_WHILE || k == EXPR_IF) {
         if (k == EXPR_WHILE && eat(p, TOK_INVARIANT)) e->invariant_expr = braced_expr(p);
         e->cond = expr_bp(p, 0, false);
@@ -1925,14 +1928,14 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         e->lhs = left;
         e->method_name = kind(p) == TOK_INT_LIT ? text(p, take(p)) : name(p);
         e->str_val = e->method_name;
-        if (!strcmp(e->method_name, "try_into") || !strcmp(e->method_name, "sum") || !strcmp(e->method_name, "product") || !strcmp(e->method_name, "collect")) p->module->abstract = true;  /* what is asked for says what is in the list */
+        if (!strcmp(e->method_name, "try_into") || !strcmp(e->method_name, "sum") || !strcmp(e->method_name, "product") || !strcmp(e->method_name, "collect") || !strcmp(e->method_name, "flat_map") || !strcmp(e->method_name, "extend") || cased(left)) p->module->abstract = true;  /* what is asked for says what is in the list */
         if (eat(p, TOK_COLONCOLON)) {
             TypeExpr args = {0};
             type_args(p, &args);
             e->targs = args.args; e->targ_count = args.arg_count;
             p->module->abstract = true;
         }
-        if (eat(p, TOK_LPAREN)) {
+        if ((*e->method_name < '0' || *e->method_name > '9') && eat(p, TOK_LPAREN)) {
             e->kind = EXPR_METHOD_CALL;
             e->callee = left;
             library_name(p, e->method_name);

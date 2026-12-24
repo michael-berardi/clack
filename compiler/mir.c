@@ -2479,7 +2479,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             keep_given(bc,p,in,given,given_count,owner,owner_loans);
             Item *known=called(bc,in); const unsigned char *gives=known?known_of(bc->all,bc->l->s,known,true):NULL;
             if (gives && may_hold_ref) {  /* what it found in an argument is not lent by the argument */
-                payload=0; bool told=false;
+                payload=0; bool told=false; for (int j=0;j<known->attr_count;j++) told|=eq(known->attrs[j].name,"fresh");  /* a text of its own, whatever its type says */
                 for (int k=0;k<known->param_count;k++) told|=gives[k]!=0;
                 for (int k=0;k<given_count;k++) {
                     int how=given[k].index<known->param_count?gives[given[k].index]:ITSELF;

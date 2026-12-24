@@ -1111,7 +1111,7 @@ static int gives(Expr *e) {
     return 0;
 }
 /* `let mut it = v.iter();` that `next()` and the like are called on later: a list of what is still to come, the next one last. */
-static const char *const steps[]={"next","peek","next_if","next_back","by_ref",NULL};
+static const char *const steps[]={"next","peek","next_if","next_back","by_ref","as_str",NULL};
 static bool steps_on(X *x,Expr *e,void *name) { (void)x; return e->kind==EXPR_METHOD_CALL && one_of(e->method_name,steps) && is_var(receiver(e),name); }
 bool clack_hold_chain(const ClosureEnv *v,Expr *e,const char *name,Expr *in,int from) {
     X *x=start(v,e); bool any=false;
@@ -1124,11 +1124,17 @@ bool clack_hold_chain(const ClosureEnv *v,Expr *e,const char *name,Expr *in,int 
     Expr *was=arena_alloc(x->a,sizeof(*was)); *was=*e; Chain *c=chain(x,was); Expr *list=collected(x,c),*cur=x->cur; x->cur=x->first.ahead; run(x,method(x,list,"reverse",NULL,NULL)); x->cur=cur;
     x->first.ahead->tail_expr=id(x,name_of(list)); become(e,x->first.ahead); return true;
 }
+static bool expand_chain(const ClosureEnv *v,Expr *e);
 static bool expand_step(const ClosureEnv *v,Expr *e) {
     if (e->kind!=EXPR_METHOD_CALL || !one_of(e->method_name,steps)) return false;
     X *x=start(v,e); Expr *on=receiver(e); const char *n=e->method_name;
     if (!turned_ident(x,on)) return false;
     if (eq(n,"peek") && !e->arg_count) { become(e,method(x,un(x,TOK_AMP,on,false),"last",NULL,NULL)); return true; }
+    if (eq(n,"as_str") && !e->arg_count) {  /* what is left of `s.chars()` */
+        TypeExpr *text=arena_alloc(x->a,sizeof(*text)); *text=(TypeExpr){.kind=TY_NAMED,.name="String",.span=e->span};
+        Expr *all=method(x,method(x,method(x,on,"iter",NULL,NULL),"rev",NULL,NULL),"collect",NULL,NULL); ADD(x->a,all->targs,all->targ_count,text);
+        become(e,all); return expand_chain(v,e);
+    }
     if (eq(n,"next_back") && !e->arg_count) {
         become(e,when(x,method(x,on,"is_empty",NULL,NULL),with_tail(x,id(x,"None")),with_tail(x,fn(x,"Some",method(x,copy(x,on,NULL),"remove",num(x,0,"usize"),NULL))))); return true;
     }
