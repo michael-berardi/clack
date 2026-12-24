@@ -1,0 +1,14 @@
+use lib::{constants, larger, logged as with_log, Log};
+#[macro_use]
+mod shared;
+mod other;
+constants! { ONE = 1, TWO = 2 }
+fn main() {
+    println!("{} {}", larger!(3, 4), lib::larger!(ONE + TWO));
+    let mut l = Log::new();
+    lib::log!(l, "{}-{}", 1, "x");
+    lib::log!(l, "plain");
+    println!("{:?} {:?}", l.lines, with_log!(1, "b").lines);
+    println!("{} {}", lib::seven(), other::sum());
+    println!("{}", square!(5));
+}

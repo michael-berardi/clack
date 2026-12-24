@@ -35,7 +35,7 @@ typedef struct Parser {
     Arena *arena;
     DiagList *diags;
     ModuleAst *module;
-    const TokenList *tokens;
+    const TokenList *tokens, *file;  /* `file`: all of the file, also where the tokens of a macro are read */
     int pos, depth;
     Span previous;
     Token split;
@@ -1012,6 +1012,38 @@ static ClackMacro *macro_named(const Parser *p, const char *n) {
     while (m && strcmp(m->name, n)) m = m->up;
     return m;
 }
+/* `use a::{name, b as c};` in this file: the macro of another package or module that `n` is here. */
+static const ClackMacro *macro_used(Parser *p, const char *n) {
+    const Token *t = p->file->items;
+    for (int i = 0; i + 3 < p->file->count; ++i) {
+        if (t[i].kind != TOK_USE) continue;
+        int from = i + 1 + (t[i + 1].kind == TOK_COLONCOLON), end = from;
+        while (end < p->file->count && t[end].kind != TOK_SEMI && t[end].kind != TOK_EOF) ++end;
+        if (t[from + 1].kind != TOK_COLONCOLON) continue;
+        const char *of = text(p, &t[from]), *is = NULL;
+        for (int k = from + 2; k < end && !is; ++k) {
+            if (t[k].kind == TOK_STAR) is = n;
+            if (!text_is(&t[k], n) || t[k + 1].kind == TOK_AS || t[k + 1].kind == TOK_COLONCOLON) continue;
+            is = t[k - 1].kind == TOK_AS && k > from + 3 ? text(p, &t[k - 2]) : n;
+        }
+        const ClackMacro *m = is ? clack_exported(p->arena, of, is) : NULL;
+        if (m) return m;
+        i = end;
+    }
+    return clack_exported(p->arena, "crate", n);
+}
+/* `n` tokens before the delimiter, as macro_head says: `name!`, or `package::name!`. */
+static const ClackMacro *macro_called(Parser *p, int n) {
+    const Token *t = p->tokens->items + p->pos;
+    if (n == 5) { ++t; --n; }
+    if (n != 2 && n != 4) return NULL;
+    const char *called = text(p, &t[n - 2]);
+    if (n == 4) return clack_exported(p->arena, text(p, &t[0]), called);
+    static const char *const known[] = {"println","print","eprintln","eprint","format","vec","write","writeln","panic","assert","assert_eq","assert_ne","macro_rules",NULL};
+    const ClackMacro *m = macro_named(p, called);
+    for (int i = 0; !m && known[i]; ++i) if (!strcmp(called, known[i])) return NULL;
+    return m ? m : macro_used(p, called);
+}
 /* `name!` followed by a delimiter, or a path and `!`: how many tokens stand before the delimiter. 0 if this is none. */
 static int macro_head(const Parser *p) {
     if (p->has_split) return 0;
@@ -1074,8 +1106,8 @@ static void item_macro(Parser *p, Item ***list, int *count) {
     if (defines_macro(p)) { define_macro(p); return; }
     int n = macro_head(p);
     char *called = text(p, &p->tokens->items[p->pos + n - 2]);
+    const ClackMacro *m = macro_called(p, n);
     for (int i = 0; i < n; ++i) take(p);
-    const ClackMacro *m = n == 2 ? macro_named(p, called) : NULL;
     if (m) {
         Stream was = read_from(p, expansion(p, m, through(p, at)));
         ++p->expanding;
@@ -1097,7 +1129,7 @@ static void next_item(Parser *p, Item ***list, int *count, bool foreign) {
     if (unbuilt(p)) {
         Mark k = mark_here(p);
         while (kind(p) == TOK_HASH) attribute(p, NULL);
-        if (macro_head(p)) { int n = macro_head(p); for (int i = 0; i < n + defines_macro(p); ++i) take(p); skip_tree(p); eat(p, TOK_SEMI); }
+        if (macro_head(p)) { int n = macro_head(p) + defines_macro(p); for (int i = 0; i < n; ++i) take(p); skip_tree(p); eat(p, TOK_SEMI); }
         else item(p, foreign);
         forget(p, k);
         return;
@@ -1145,14 +1177,15 @@ static void statement(Parser *p, Expr *e) {
         else p->pos = was;
     }
     if (defines_macro(p)) { define_macro(p); return; }
-    if (kind(p) == TOK_IDENT && look(p, 1)->kind == TOK_BANG && macro_head(p) == 2) {
-        const ClackMacro *m = macro_named(p, text(p, look(p, 0)));
+    int head = macro_head(p);
+    if (head) {
+        const ClackMacro *m = macro_called(p, head);
         if (m) {
             const Token *t = p->tokens->items;
-            TokenKind after = t[clack_tree_end(t, p->pos + 2)].kind;
-            if (t[p->pos + 2].kind == TOK_LBRACE || after == TOK_SEMI || after == TOK_RBRACE || after == TOK_EOF) {
+            TokenKind after = t[clack_tree_end(t, p->pos + head)].kind;
+            if (t[p->pos + head].kind == TOK_LBRACE || after == TOK_SEMI || after == TOK_RBRACE || after == TOK_EOF) {
                 Span at = here(p);
-                take(p); take(p);
+                for (int i = 0; i < head; ++i) take(p);
                 Stream was = read_from(p, expansion(p, m, at));
                 ++p->expanding;
                 inner_items(p);
@@ -1767,6 +1800,8 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         e->str_val = arena_strdup(p->arena, path.data);
         sb_free(&path);
     }
+    const ClackMacro *theirs = kind(p) == TOK_BANG && e->path_len == 2 ? clack_exported(p->arena, e->path_segs[0], seg) : NULL;
+    if (theirs) { take(p); return expanded_expr(p, theirs, e->span); }
     if (!strcmp(seg, "json") && kind(p) == TOK_BANG) { take(p); return json_macro(p); }
     if (kind(p) == TOK_BANG && !strcmp(seg, "select") && look(p, 1)->kind == TOK_LBRACE) {
         take(p);
@@ -1776,6 +1811,10 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
     if (eat(p, TOK_BANG)) {
         const ClackMacro *m = e->path_len ? NULL : macro_named(p, seg);
         if (m) return expanded_expr(p, m, e->span);
+        static const char *const built_ins[] = {"stringify","cfg","format","println","print","eprintln","eprint","vec","write","writeln","panic","assert","assert_eq","assert_ne","debug_assert","debug_assert_eq","debug_assert_ne","unreachable","todo","unimplemented","env","option_env","concat","include_str","include_bytes","line","column","file","module_path","format_args","join","matches","select",NULL};
+        bool built = e->path_len != 0;
+        for (int i = 0; !built && built_ins[i]; ++i) built = !strcmp(built_ins[i], seg);
+        if (!built && (m = macro_used(p, seg))) return expanded_expr(p, m, e->span);
         if (!strcmp(seg, "stringify") || !strcmp(seg, "cfg")) return raw_macro(p, e->span, *seg == 'c');
         if (!strcmp(seg, "debug_assert_eq")) seg = "assert_eq", e->str_val = seg;
         if (!strcmp(seg, "debug_assert_ne")) seg = "assert_ne", e->str_val = seg;
@@ -2716,7 +2755,7 @@ ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
         const Token *t = &tokens->items[i];
         if (t->len == 12 && (!memcmp(t->text, "JsonWriter__", 12) || !memcmp(t->text, "JsonReader__", 12))) diag_add(diags, DIAG_ERROR, "CL3003", t->span, "this name is kept for the language", NULL);
     }
-    Parser p = {.arena = arena, .diags = diags, .module = m, .tokens = tokens, .items = &m->items, .item_count = &m->item_count};
+    Parser p = {.arena = arena, .diags = diags, .module = m, .tokens = tokens, .file = tokens, .items = &m->items, .item_count = &m->item_count};
     while (kind(&p) != TOK_EOF) {
         if (!eat(&p, TOK_SEMI)) top_level(&p);
     }

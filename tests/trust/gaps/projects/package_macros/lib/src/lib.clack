@@ -1,0 +1,14 @@
+mod deep;
+pub use deep::{Log, twice};
+/// The larger one, and how it was called.
+#[macro_export]
+macro_rules! larger { ($a:expr, $b:expr) => { { let (a, b) = ($a, $b); $crate::twice(if a > b { a } else { b }) } }; ($a:expr) => { $crate::larger!($a, 0) }; }
+#[macro_export]
+macro_rules! log { ($log:expr, $($arg:tt)*) => { $log.add(format!($($arg)*)) }; }
+#[macro_export]
+macro_rules! constants { ($($name:ident = $value:expr),* $(,)?) => { $(pub const $name: i64 = $value;)* }; }
+#[cfg(target_os = "none")]
+#[macro_export]
+macro_rules! never { () => { 1 }; }
+macro_rules! own { () => { 7 }; }
+pub fn seven() -> i64 { own!() + crate::larger!(1) }
