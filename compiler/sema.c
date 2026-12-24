@@ -601,6 +601,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     }
     if (eq(want,"Self") || eq(got,"Self") || (*want=='&' && *got=='&' && eq(deref(want),deref(got)) && strncmp(want,"&mut ",5))) return;
     if ((eq(want,"String") && eq(got,"&str")) || (eq(want,"&str") && (eq(got,"String") || eq(got,"&String") || eq(got,"&mut String")))) return;
+    if (!strncmp(want,"&mut &[",7) && !strrchr(want,';') && eq(got,"&mut &Vec")) return;  /* `&mut &v[1..]` */
     if (*want=='&' && *got=='&' && *deref(want)=='[' && !strrchr(want,';') && eq(deref(got),"Vec") && (strncmp(want,"&mut ",5) || !strncmp(got,"&mut ",5))) return;  /* `&v` as a `&[T]`: what is in it, code generation compares */
     if (*deref(want)=='[' && *deref(got)=='[') {
         char *a=strrchr(want,';'),*b=strrchr(got,';');

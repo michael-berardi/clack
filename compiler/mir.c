@@ -1633,6 +1633,14 @@ static char *place_said(Lower *l,Expr *e) {
     TypeExpr *t=eq(ty(e),"_") || eq(ty(e),"&mut _")?place_type(l,e):NULL;
     return t && t->kind!=TY_INFER?typename_of(l,t):ty(e);
 }
+/* A reference to a reference, seen through to the last one, as an index and a call do it: `b[n..]` of a `&mut &[u8]` lends `**b`, not `*b`. */
+static Expr *innermost(Lower *l,Expr *e) {
+    for (TypeExpr *t=place_type(l,e);t && t->kind==TY_REF && t->inner && t->inner->kind==TY_REF;t=t->inner) {
+        Expr *star=arena_alloc(l->a,sizeof(*star)); memset(star,0,sizeof(*star));
+        star->kind=EXPR_UNARY; star->span=e->span; star->op=TOK_STAR; star->rhs=e; star->resolved_type=typename_of(l,t->inner); star->full=t->inner; e=star;
+    }
+    return e;
+}
 static Expr *reborrow(Lower *l,Expr *arg,bool mut) {
     char *said=place_said(l,arg);
     Expr *star=arena_alloc(l->a,sizeof(*star)),*ref=arena_alloc(l->a,sizeof(*ref));
@@ -2303,7 +2311,7 @@ static int lower_any(Lower *l,Expr *e) {
     case EXPR_UNARY: case EXPR_CAST: case EXPR_FIELD: case EXPR_TRY: {
         Expr *from=e->callee?e->callee:operand(e),*cut=NULL;
         if (e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref && list_cut(l,from)) {  /* `&v[a..b]` lends v, as `&v[a]` does */
-            cut=arena_alloc(l->a,sizeof(*cut)); *cut=(Expr){.kind=EXPR_INDEX,.span=from->span,.lhs=in_text(from->callee?from->callee:from->lhs),.rhs=from->arg_count?from->args[0]:NULL,.resolved_type=from->resolved_type};
+            cut=arena_alloc(l->a,sizeof(*cut)); *cut=(Expr){.kind=EXPR_INDEX,.span=from->span,.lhs=innermost(l,in_text(from->callee?from->callee:from->lhs)),.rhs=from->arg_count?from->args[0]:NULL,.resolved_type=from->resolved_type};
             x=lower(l,cut->lhs); for (int i=0;i<from->arg_count && open_block(l);i++) lower(l,from->args[i]);
         }
         else x=e->kind==EXPR_CAST?lower_value(l,from,e->cast_type && e->cast_type->kind==TY_REF?e->cast_type:NULL):lower(l,from);

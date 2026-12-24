@@ -929,17 +929,19 @@ static void keep_text(X *x,Expr *from) {
 static void loops(X *x,Chain *c,Stage *s,End *end) {
     Stage *cut=NULL;
     for (Stage *t=s;t;t=t->next) if (t->kind==CHAIN) cut=t;
-    if (cut) {  /* first the one, then the other */
-        Stage *first=NULL,**at=&first;
-        for (Stage *t=s;t!=cut;t=t->next) { *at=arena_alloc(x->a,sizeof(Stage)); **at=*t; at=&(*at)->next; }
-        *at=cut->next; loops(x,c,first,end);
-        for (at=&first,s=cut->other->first;s;s=s->next) { *at=arena_alloc(x->a,sizeof(Stage)); **at=*s; at=&(*at)->next; }
-        *at=cut->next;
-        Expr *cur=x->cur,*b=x->home->stop?block(x):NULL;
-        if (b) { x->cur=b; }
-        loops(x,cut->other,first,end); x->cur=cur;
-        if (b) run(x,when(x,un(x,TOK_BANG,id(x,x->home->stop),false),b,NULL));
-        return;
+    if (cut) {  /* first the one, then the other; what ends one of them, as `take` does, does not end the other */
+        Expr *cur=x->cur; Home *was=x->home;
+        for (int i=0;i<2;i++) {
+            Stage *part=NULL,**at=&part,*from=i?cut->other->first:s; Home *h=arena_alloc(x->a,sizeof(*h));
+            Expr *b=NULL;
+            for (Home *up=was;i && up;up=up->up) if (up->stop) {
+                b=block(x); run(x,when(x,un(x,TOK_BANG,id(x,up->stop),false),b,NULL)); x->cur=b;
+            }
+            *h=(Home){.ahead=x->cur,.loops=x->loops,.up=was};
+            for (Stage *t=from;t && t!=cut;t=t->next) { *at=arena_alloc(x->a,sizeof(Stage)); **at=*t; (*at)->home=h; h->many|=t->kind==CHAIN; at=&(*at)->next; }
+            *at=cut->next; x->home=h; loops(x,i?cut->other:c,part,end); x->home=was;
+        }
+        x->cur=cur; return;
     }
     Expr *from=c->from,*of=lent_list(x,from); Span was=x->at; x->at=c->at;
     if (of && !is_place(of)) {  /* `f().iter()`: what f gave stays until the whole expression is done */
