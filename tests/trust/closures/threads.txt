@@ -1,0 +1,8 @@
+Work { id: 1, words: ["ab", "cde"] } 5 1
+3048
+Ok("LIT")
+5
+[0, 0]
+[1, 1]
+[2, 4]
+in a thread

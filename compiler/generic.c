@@ -19,7 +19,7 @@ typedef struct Impl {
     bool library;           /* only says what the library has */
 } Impl;
 typedef struct Env { const char *name; T *type; struct Env *up; bool plain; } Env;  /* `plain`: a number that is matched behind a `&`; later stages have it as the number itself */
-typedef enum { DO_NOTHING, DO_CALL, DO_METHOD, DO_VALUE, DO_CONST, DO_TYPE, DO_INDIRECT, DO_LEND, DO_KEEP, DO_CALLED } Do;
+typedef enum { DO_NOTHING, DO_CALL, DO_METHOD, DO_VALUE, DO_CONST, DO_TYPE, DO_INDIRECT, DO_LEND, DO_KEEP, DO_CALLED, DO_NAME } Do;
 struct Site {
     Do what;
     Item *fn; Impl *im; Sub *sub; T *self;   /* the function, before a copy is made */
@@ -45,7 +45,7 @@ typedef struct Kept {
     Capture *all; int count;
     struct Kept *next;
 } Kept;
-typedef struct Ask { Kept *of; const char *trait; Span at; } Ask;
+typedef struct Ask { Kept *of; const char *trait; Span at; T *type; } Ask;  /* `type`: of what goes to a thread */
 typedef struct Dyn { T *type; Item *item[4], *call; T **of; int count; struct Dyn *next; } Dyn;
 typedef struct DynFn { Dyn *of; int way; Item *fn, *like; T *trait; bool built; int seen; struct DynFn *next; } DynFn;
 typedef struct {
@@ -556,7 +556,7 @@ static bool oblige(G *g, T *of, T *trait, Span at, const char *who) {
         T *f = plain(of), *args, *ret;
         if (is_open(f)) return false;
         if (!signature(g, f, &args, &ret)) { error(g, at, "CL3003", fmt(g, "`%s` cannot be called; %s takes a function here", shown(g, of), who ? who : "this"), shown(g, trait)); return true; }
-        if (kept_of(g, f)) { Ask a = {kept_of(g, f), n, at}; ADD(g->asks, g->ask_count, a); }
+        if (kept_of(g, f)) { Ask a = {kept_of(g, f), n, at, NULL}; ADD(g->asks, g->ask_count, a); }
         T *want = trait->arg_count ? resolve(trait->args[0]) : unit(g);
         if (want->arg_count != args->arg_count) { error(g, at, "CL3006", fmt(g, "a function of %d is needed here, and this takes %d", want->arg_count, args->arg_count), shown(g, trait)); return true; }
         if (!try_unify(g, args, want) || !try_unify(g, ret, trait->inner ? trait->inner : unit(g))) {
@@ -725,7 +725,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
         if (signature(g, got, &args, &ret) && signature(g, want, &args_, &ret_)) { meet(g, args, args_); meet(g, ret, ret_); }
         if (g->outside || !pointer(want)) { if (e->site && e->site->what == DO_VALUE) e->site->what = DO_NOTHING; return; }
         if (value_branches(e)) return;
-        if (kept_of(g, got)) { Ask a = {kept_of(g, got), "fn", e->span}; ADD(g->asks, g->ask_count, a); }
+        if (kept_of(g, got)) { Ask a = {kept_of(g, got), "fn", e->span, NULL}; ADD(g->asks, g->ask_count, a); }
         Dyn *d = dyn_of(g, want); int i = 0; while (i < d->count && !same(g, d->of[i], got)) ++i;
         if (i == d->count) ADD(d->of, d->count, got);
         struct Site *s = site(g, e); s->from = got; s->to = want; return;
@@ -1444,6 +1444,12 @@ static T *call(G *g, Expr *e, T *want) {
     if (f && f->targ_count && !e->targ_count) { e->targs = f->targs; e->targ_count = f->targ_count; }
     const char *n = f && (f->kind == EXPR_IDENT || f->kind == EXPR_PATH) ? last(name_of(f)) : NULL;
     T *v = n && f->path_len < 2 && !f->names_item ? local(g, n) : NULL;
+    bool path_ = f && f->path_len > 1 && eq(f->path_segs[f->path_len - 2], "thread");
+    if (!v && eq(n, "spawn") && e->arg_count == 1 && !f->on_type && (path_ || (f->path_len < 2 && !g->h->fn(g->h->sema, g->fn, f)))) {  /* a thread with a closure */
+        *f = *name_expr(g, "thread_spawn__", f->span); f->names_item = true; T *t = call(g, e, want);
+        Ask a = {NULL, "a thread", e->args[0]->span, e->args[0]->known}; ADD(g->asks, g->ask_count, a); return t;
+    }
+    if (!v && !f->names_item && f->span.file_id != g->library_file && (eq(n, "thread_main__") || eq(n, "thread_left__") || eq(n, "thread_spawn__"))) error(g, f->span, "CL3003", "this name is kept for the language", n);
     if (v || !n) {  /* a value that can be called */
         T *t = v ? v : infer(g, f, NULL), *args, *ret;
         if (v) { used(g, n, false); f->known = v; }
@@ -1540,7 +1546,7 @@ static T *call(G *g, Expr *e, T *want) {
         return ret;
     }
     if (f->path_len == 2 && eq(f->path_segs[0], "serde_json")) return serde_call(g, e, n, want);
-    for (int i = 0; i < e->arg_count; ++i) { infer(g, e->args[i], NULL); if (e->args[i]->site && e->args[i]->site->what == DO_VALUE) e->args[i]->site->what = DO_NOTHING; }
+    for (int i = 0; i < e->arg_count; ++i) { infer(g, e->args[i], NULL); if (e->args[i]->site && e->args[i]->site->what == DO_VALUE) e->args[i]->site->what = e->args[i]->targ_count ? DO_NAME : DO_NOTHING; }
     char *path = NULL;
     for (int i = 0; i < f->path_len; ++i) path = path ? fmt(g, "%s::%s", path, f->path_segs[i]) : f->path_segs[i];
     return path ? spelled(g, clack_library_type(path)) : open(g, NULL);
@@ -1626,6 +1632,7 @@ static T *block(G *g, Expr *e, T *want) {
             T *v = s->let_init ? infer(g, s->let_init, to) : to;
             if (to && s->let_init) coerce(g, s->let_init, v, to);
             if (!to && s->let_init && s->let_pat && s->let_pat->kind == PAT_IDENT) { struct Untold u = {s, v}; ADD(g->untold, g->untold_count, u); }
+            if (s->let_init && s->let_init->kind == EXPR_STR && !s->let_mut && !to) { T *l = NEW(T); *l = *resolve(v); l->lasts = true; v = l; }
             pattern(g, s->let_pat, to ? to : v);
         } else if (s->expr) {
             infer(g, s->expr, NULL);
@@ -1799,6 +1806,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
             t = eq(n, "Self") ? g->self : e->on_type ? inst(g, e->on_type, NULL) : inst(g, named(g, n, 0, NULL, NULL), NULL);
             fields = it ? it->fields : NULL; count = it ? it->field_count : 0;
         }
+        if (it && it->span.file_id == g->library_file && e->span.file_id != g->library_file && eq(it->name, "JoinHandle__")) error(g, e->span, "CL3003", "this name is kept for the language", it->name);
         if (want && it) try_unify(g, t, plain(want));
         Sub *s = it ? type_sub(g, it, t) : NULL;
         for (int i = 0; i < e->field_count; ++i) {
@@ -2410,10 +2418,35 @@ static void keep(G *g, Expr *e, Kept *k) {
     k->it->is_copy = copy && k->count;
     ADD(g->structs, g->struct_count, k->it);
 }
+/* Whether something in a value of this type may be gone before a thread is done with it. */
+static bool borrows(G *g, T *t, const char **what, int deep) {
+    t = resolve(t);
+    if (!t || deep > 12) return false;
+    if (t->kind == TY_REF) return !t->lasts;
+    Kept *k = kept_of(g, t);
+    if (k) for (int i = 0; i < k->count; ++i) if (k->all[i].lent || borrows(g, k->all[i].type, what, deep + 1)) { *what = k->all[i].name; return true; }
+    if (is(t, "Json")) return true;  /* all who hold it change the same one */
+    Item *it = k ? NULL : type_item(g, t); Sub *s = it ? type_sub(g, it, t) : NULL;
+    for (int i = 0; it && i < it->field_count; ++i) if (borrows(g, inst(g, it->fields[i].type, s), what, deep + 1)) return true;
+    for (int i = 0; it && i < it->variant_count; ++i) {
+        for (int j = 0; j < it->variants[i].tuple_count; ++j) if (borrows(g, inst(g, it->variants[i].tuple_types[j], s), what, deep + 1)) return true;
+        for (int j = 0; j < it->variants[i].struct_field_count; ++j) if (borrows(g, inst(g, it->variants[i].struct_fields[j].type, s), what, deep + 1)) return true;
+    }
+    if (t->kind == TY_DYN) { Dyn *d = dyn_of(g, t); for (int i = 0; i < d->count; ++i) if (borrows(g, d->of[i], what, deep + 1)) return true; return false; }
+    if (t->kind == TY_FN || t->kind == TY_FNITEM) return false;
+    if (t->inner && borrows(g, t->inner, what, deep + 1)) return true;
+    for (int i = 0; i < t->arg_count; ++i) if (borrows(g, t->args[i], what, deep + 1)) return true;
+    return false;
+}
 /* What was asked of the closures: one that changes what it holds is no `Fn`, one that gives it away can be called once. */
 static void answer(G *g) {
     for (int i = 0; i < g->ask_count; ++i) {
-        Ask *a = &g->asks[i]; int most = eq(a->trait, "Fn") ? 0 : eq(a->trait, "FnMut") ? 1 : 2; Kept *k = a->of; const char *what = "";
+        Ask *a = &g->asks[i]; const char *borrowed = NULL;
+        if (a->type) {
+            if (borrows(g, a->type, &borrowed, 0)) error(g, a->at, "CL4005", borrowed ? fmt(g, "a thread may go on when `%s`, which this refers to, is gone", borrowed) : "a thread may go on when what this refers to is gone", "Write `move ||`, and give the thread a value of its own: a clone, or an `Arc`.");
+            continue;
+        }
+        int most = eq(a->trait, "Fn") ? 0 : eq(a->trait, "FnMut") ? 1 : 2; Kept *k = a->of; const char *what = "";
         if (eq(a->trait, "fn") && k->count) { error(g, a->at, "CL3003", fmt(g, "this closure uses `%s` from around it, and an `fn` has nothing around it", k->all[0].name), "Take a `Box<dyn Fn(..)>`, or an `impl Fn(..)`."); continue; }
         if (!k->value || k->kind <= most) continue;
         for (int c = 0; c < k->count; ++c) if ((int)k->all[c].how == k->kind) what = k->all[c].name;
@@ -2527,6 +2560,7 @@ static void finish_site(G *g, Expr *e, struct Site *s) {
         }
         return;
     }
+    case DO_NAME: { Item *fn = meant(g, s->fn, s->im, s->sub, s->self, NULL, at, &natural); if (fn) { to_name(g, e, NULL, fn->name); e->targ_count = 0; } return; }
     case DO_KEEP: if (s->kept->value) keep(g, e, s->kept); return;
     case DO_CALLED: {
         if (s->kept && !s->kept->value) return;

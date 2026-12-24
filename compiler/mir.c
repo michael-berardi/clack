@@ -1148,7 +1148,7 @@ static char *field_path(Lower *l,Expr *e) {
 static char *numbered(Lower *l,int i) { char *n=arena_alloc(l->a,12); snprintf(n,12,"%d",i); return n; }
 bool clack_mutates_receiver(const char *n) {
     static const char *const methods[]={"push","push_str","write_fmt","pop","insert","set","remove","clear","append",
-        "extend","sort","sort_unstable","swap_remove","reverse","truncate","resize","reserve","swap","get_mut","iter_mut","as_mut_slice",NULL};
+        "extend","sort","sort_unstable","swap_remove","reverse","truncate","resize","reserve","swap","get_mut","iter_mut","as_mut_slice","raw__","adopt__",NULL};
     for (int i=0;methods[i];i++) if (eq(n,methods[i])) return true;
     return false;
 }

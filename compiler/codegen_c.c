@@ -1367,6 +1367,7 @@ static const Builtin builtins[]={
     RT(net,tcp_connect,"i64"),RT(net,tcp_listen,"i64"),RT(net,tcp_accept,"i64"),RT(net,unix_connect,"i64"),
     RT(net,unix_listen,"i64"),RT(net,read,"String"),RT(net,write,"i64"),RT(net,close,"()"),
     {"thread::spawn","clack_thread_spawn","i64",SPAWN},RT(thread,join,"i64"),
+    {"thread::detach__","clack_thread_detach__","()",DIRECT},  /* for the language itself: see JoinHandle__ */
     RT(thread,available_parallelism,"i64"),RT(thread,set_affinity,"bool"),
     {"sync::mutex_new","clack_mutex_new","i64",DIRECT},{"sync::mutex_lock","clack_mutex_lock","()",DIRECT},
     {"sync::mutex_unlock","clack_mutex_unlock","()",DIRECT},{"sync::mutex_drop","clack_mutex_drop","()",DIRECT},
@@ -2145,6 +2146,10 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
         line(g,"((%s *)%s.data)[%s] = %s;",ct,s,j,k);
         return unit();
     }
+    if (!map && eq(n,"raw__")) {  /* what is in it, as a number that goes to a thread; `adopt__` takes it up there */
+        Value at=tmp(g,"i64",fmt(g,"(int64_t)(uintptr_t)%s.data",s)); line(g,"%s = clack_vec_new(sizeof(%s));",s,ct); return at;
+    }
+    if (!map && eq(n,"adopt__")) { line(g,"%s = (ClackVec){(uint8_t *)(uintptr_t)%s, 1, 1, sizeof(%s)};",s,a.code,ct); return unit(); }
     if (!map && (eq(n,"remove") || eq(n,"swap_remove"))) {
         Text i=local(g,"usize",a.code).code;
         line(g,"clack_bounds_check(%s, %s.len, %s);",i,s,loc(g,e));

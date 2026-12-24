@@ -699,6 +699,7 @@ void clack_net_close(int64_t fd);
 typedef int64_t (*ClackThreadFn)(int64_t arg);
 int64_t clack_thread_spawn(ClackThreadFn fn, int64_t arg);
 int64_t clack_thread_join(int64_t handle);
+void clack_thread_detach__(int64_t handle); /* nobody will join it */
 int64_t clack_thread_available_parallelism(void);
 bool clack_thread_set_affinity(int64_t core_id);
 int64_t clack_atomic_new(int64_t init);

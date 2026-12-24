@@ -277,6 +277,7 @@ struct TypeExpr {
     int64_t array_len;
     TypeExpr *of_trait;
     struct Item *item;
+    bool lasts;             /* `&'static T` */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
 };
 

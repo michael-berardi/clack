@@ -376,6 +376,7 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
     if (kind(p) == TOK_AMP || kind(p) == TOK_ANDAND) {
         if (!eat(p, TOK_AMP)) split_token(p, TOK_AMP);
         ty->kind = TY_REF;
+        ty->lasts = kind(p) == TOK_LABEL && text_is(look(p, 0), "'static");
         ty->outlives = lifetime(p);
         ty->is_mut = eat(p, TOK_MUT);
         ty->inner = parse_type(p);
@@ -1886,6 +1887,8 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         e = node(p, EXPR_CALL, left->span);
         e->callee = left;
         arguments(p, e, TOK_RPAREN);
+        const char *f = left->path_len ? left->path_segs[left->path_len - 1] : left->kind == EXPR_IDENT ? left->str_val : NULL;
+        if (f && e->arg_count == 1 && !strcmp(f, "spawn")) p->module->abstract = true;  /* a thread with a closure */
     } else if (op == TOK_DOT) {
         e = node(p, EXPR_FIELD, left->span);
         e->lhs = left;

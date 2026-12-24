@@ -1371,6 +1371,8 @@ static void count_function(Sema *s,Expr *e,Expr *target) {
 static char *call(Sema *s,Expr *e) {
     bool method=e->kind==EXPR_METHOD_CALL;
     Expr *target=e->callee ? e->callee : e->lhs;
+    const char *inner=method?e->method_name:target && target->path_len?target->path_segs[target->path_len-1]:NULL;
+    if ((eq(inner,"raw__") || eq(inner,"adopt__") || eq(inner,"detach__")) && e->span.file_id!=s->traits_file) error(s,"CL3003",e->span,"this name is kept for the language",inner);
     if (!method && target && target->made_type) e->made=target->made_type;
     char *name=method ? ename(e) : target ? ename(target) : ename(e);
     name=(char*)last(name);
@@ -2156,11 +2158,18 @@ static TypeExpr *filled(Sema *s,ModuleAst *m,TypeExpr *t,Item *a,TypeExpr **args
     if (n->kind==TY_NAMED) ADD(m->types,m->type_count,n);
     return n;
 }
+/* `thread::JoinHandle`, or the name alone after a `use`: what a thread with a closure gives, which has a name of its own. */
+static bool thread_handle(Sema *s,const char *n) {
+    if (eq(n,"thread::JoinHandle") || eq(n,"std::thread::JoinHandle")) return true;
+    for (int i=0;eq(n,"JoinHandle") && i<s->p->use_count;i++) if (eq(s->p->all_uses[i]->use_path,"std::thread::JoinHandle")) return true;
+    return false;
+}
 static void one_name_each(Sema *s) {
     types_of_packages(s);
     for (int i=0;i<s->p->module_count;i++) for (int j=0;j<s->p->modules[i]->type_count;j++) {
         TypeExpr *t=s->p->modules[i]->types[j];
         for (int steps=0;t->kind==TY_NAMED && t->name && steps<64;steps++) {
+            if (strstr(t->name,"JoinHandle") && thread_handle(s,t->name)) t->name="JoinHandle__";
             if (eq(t->name,"std::cmp::Ordering") || eq(t->name,"cmp::Ordering")) t->name="Ordering";
             if (!strncmp(t->name,"std::",5)) break;
             const char *n=last(t->name);

@@ -100,11 +100,13 @@ typedef struct {
     pthread_t thread;
     ClackThreadFn fn;
     int64_t arg, result;
+    atomic_int over;  /* 1: it has ended, or nobody will join it. Whoever comes second frees it */
 } Thread;
 
 static void *thread_main(void *arg) {
     Thread *t = arg;
     t->result = t->fn(t->arg);
+    if (atomic_exchange(&t->over, 1)) free(t);
     return NULL;
 }
 
@@ -139,6 +141,18 @@ int64_t clack_thread_join(int64_t handle) {
     int64_t result = t->result;
     free(t);
     return result;
+}
+
+void clack_thread_detach__(int64_t handle) {
+    size_t s = shard_of(handle);
+    pthread_mutex_lock(&shard_locks[s]);
+    Handle **link = lookup(handle);
+    Thread *t = *link && (*link)->kind == THREAD ? (Thread *)*link : NULL;
+    if (t) *link = t->handle.next;
+    pthread_mutex_unlock(&shard_locks[s]);
+    if (!t) return;
+    pthread_detach(t->thread);
+    if (atomic_exchange(&t->over, 1)) free(t);
 }
 
 int64_t clack_thread_available_parallelism(void) {
@@ -435,6 +449,7 @@ ClackString clack_proc_run_batch(ClackString cmds_json, int64_t max_parallel) {
 #else
 int64_t clack_thread_spawn(ClackThreadFn fn, int64_t arg) { return -1; }
 int64_t clack_thread_join(int64_t handle) { return -1; }
+void clack_thread_detach__(int64_t handle) {}
 int64_t clack_mutex_new(void) { return -1; }
 void clack_mutex_lock(int64_t id) {}
 void clack_mutex_unlock(int64_t id) {}

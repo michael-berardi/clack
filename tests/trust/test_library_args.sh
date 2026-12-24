@@ -64,7 +64,9 @@ for of, t in methods.items():
                 for k, off in counts(c): lines.append(f'fn f{len(lines)}(x: {amp}{ty}) {{ x.{n}({args(k)}); }}'); expect[len(lines)] = (off, f'{amp}{ty}.{n} with {k}')
 for path, c in functions.items():
     for std in (('std::',) if path[0].islower() else ('',)):
-        for k, off in counts(c): lines.append(f'fn f{len(lines)}() {{ {std}{path}{'::<i64>' if path.startswith('serde_json::from_') else ''}({args(k)}); }}'); expect[len(lines)] = (off, f'{path} with {k}')
+        for k, off in counts(c):
+            if (path, k) == ('thread::spawn', 1): continue  # with a closure
+            lines.append(f'fn f{len(lines)}() {{ {std}{path}{'::<i64>' if path.startswith('serde_json::from_') else ''}({args(k)}); }}'); expect[len(lines)] = (off, f'{path} with {k}')
 wrong, size = [], 40
 def chunk(i):
     got = errors('\n'.join(lines[i:i + size]) + '\nfn main() {}\n')
