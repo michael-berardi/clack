@@ -633,7 +633,7 @@ static void pattern_range(Parser *p, Pattern *pat) {
     pat->kind = PAT_RANGE;
     pat->range_inclusive = take(p)->kind == TOK_DOTDOTEQ;
     if (kind(p) == TOK_IDENT && !text_is(look(p, 0), "if")) pat->value_end = path_expr(p, false);
-    else if (kind(p) == TOK_INT_LIT || kind(p) == TOK_CHAR_LIT || kind(p) == TOK_MINUS) pat->range_end = pattern_integer(p);
+    else if (kind(p) == TOK_INT_LIT || kind(p) == TOK_CHAR_LIT || kind(p) == TOK_MINUS || pat->range_inclusive) pat->range_end = pattern_integer(p);  /* an `..=` needs an end */
     else pat->to_open = true;
 }
 static void subpatterns(Parser *p, Pattern *pat, bool fields) {

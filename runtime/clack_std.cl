@@ -2878,6 +2878,7 @@ pub fn mem__swap<T>(a: &mut T, b: &mut T) { swap__(a, b); }
 pub fn mem__replace<T>(a: &mut T, b: T) -> T { let mut x = b; swap__(a, &mut x); x }
 pub fn mem__take<T: Default>(a: &mut T) -> T { let mut x: T = Default::default(); swap__(a, &mut x); x }
 pub fn mem__drop<T>(x: T) {}
+pub fn mem__forget<T>(x: T) { let mut kept: Vec<T> = Vec::new(); kept.push(x); kept.forget__(); }
 pub fn mem__size_of<T>() -> usize { size_of__::<T>() }
 pub fn mem__size_of_val<T>(x: &T) -> usize { size_of_val__(x) }
 
@@ -3334,6 +3335,8 @@ impl<T> VecDeque<T> {
     pub fn all__(&mut self) -> Vec<T> { let mut all = Vec::new(); loop { match self.pop_front() { Some(x) => { all.push(x); } None => { break; } } } all }
     pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) { let mut kept: VecDeque<T> = VecDeque::new(); loop { match self.pop_front() { Some(x) => { if f(&x) { kept.push_back(x); } } None => { break; } } } self.v = kept.v; self.gone = 0; }
 }
+impl<T> Index<usize> for VecDeque<T> { type Output = T; fn index(&self, i: usize) -> &T { match self.get(i) { Some(x) => x, None => { panic!("Out of bounds access"); } } } }
+impl<T> IndexMut<usize> for VecDeque<T> { fn index_mut(&mut self, i: usize) -> &mut T { match self.get_mut(i) { Some(x) => x, None => { panic!("Out of bounds access"); } } } }
 impl<T: PartialEq> VecDeque<T> { pub fn contains(&self, x: &T) -> bool { for y in self.iter() { if *y == *x { return true; } } false } }
 impl<T> Default for VecDeque<T> { fn default() -> VecDeque<T> { VecDeque::new() } }
 impl<T: Clone> Clone for VecDeque<T> { fn clone(&self) -> VecDeque<T> { VecDeque { v: self.v.clone(), gone: self.gone } } }
