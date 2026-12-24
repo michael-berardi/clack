@@ -7,11 +7,18 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/clack-linear.XXXXXX"); trap 'rm -rf "$tmp"' EXI
 export CLACK_CACHE_DIR="$tmp/cache"
 "$clack" build -o "$tmp/a" "$root/tests/trust/linear.cl" > "$tmp/log" 2>&1 || { echo "FAIL linear.cl"; cat "$tmp/log"; exit 1; }
 "$tmp/a" > "$tmp/out" && diff "$root/tests/trust/linear.txt" "$tmp/out" && echo "ok   each value used once"
+for how in "" "--release"; do
+  "$clack" build $how -o "$tmp/a" "$root/tests/trust/linear_patterns.cl" > "$tmp/log" 2>&1 || { echo "FAIL linear_patterns.cl $how"; cat "$tmp/log"; exit 1; }
+  "$tmp/a" > "$tmp/out" && diff "$root/tests/trust/linear_patterns.txt" "$tmp/out" && echo "ok   the same through patterns, labels and closures $how"
+done
 cat > "$tmp/head.cl" <<'CL'
 #[linear] struct S { h: i64 }
 struct W { s: S, n: i64 }
 struct Two { a: S, b: S }
-enum E { Has(S), No }
+enum E { Has(S), Both { a: S, b: S }, No, Never }
+struct Opt { s: Option<S> }
+fn w() -> W { W { s: one(), n: 1 } }
+fn two() -> Two { Two { a: one(), b: one() } }
 fn one() -> S { S { h: 1 } }
 fn mk() -> Result<S, String> { Ok(one()) }
 fn close(s: S) { drop(s); }
@@ -57,4 +64,9 @@ refuse "unwrapped twice" CL4002 'fn f() { let o = Some(one()); close(o.unwrap())
 refuse "unwrapped and left" CL4001 'fn f() { let s = mk().unwrap(); }'
 refuse "a branch that gives it" CL4001 'fn f(c: bool) { let x = if c { one() } else { one() }; }'
 refuse "skipped in a round" CL4001 'fn f() { let mut i = 0; while i < 2 { let s = one(); if i > 0 { close(s); } i += 1; } }'
+count=0
+while IFS= read -r line; do  # the code, what it is, a function
+  what=${line#* }; refuse "${what%% | *}" "${line%% *}" "${line#* | }"; count=$((count + 1))
+done < "$root/tests/trust/linear_refused.txt"
+echo "ok   $count more ways, through patterns, labels, let-else, chains and closures"
 [ "$bad" = 0 ] && echo "ok   each way of losing or doubling one is refused"
