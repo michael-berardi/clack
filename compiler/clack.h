@@ -233,6 +233,7 @@ struct PackageSet;
 void clack_exports_of(Arena *arena, SourceSet *ss, const struct PackageSet *packages, const char *entry);
 /* `alias::name!` where the package of clack_cfg is read; `crate` is that package itself. NULL if there is none. */
 const ClackMacro *clack_exported(Arena *arena, const char *alias, const char *name);
+const ClackMacro *clack_macro_used(Arena *arena, const TokenList *file, int file_id, const char *name);
 int clack_tree_end(const Token *tokens, int i);        /* past the token tree at i */
 const char *clack_cfg_os(void);                       /* "macos", "linux" or "windows": the system the program is for */
 bool clack_cfg_holds(const Token *tokens, int *i);     /* reads one cfg predicate */

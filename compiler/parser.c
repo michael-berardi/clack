@@ -1024,26 +1024,6 @@ static ClackMacro *macro_named(const Parser *p, const char *n) {
     while (m && strcmp(m->name, n)) m = m->up;
     return m;
 }
-/* `use a::{name, b as c};` in this file: the macro of another package or module that `n` is here. */
-static const ClackMacro *macro_used(Parser *p, const char *n) {
-    const Token *t = p->file->items;
-    for (int i = 0; i + 3 < p->file->count; ++i) {
-        if (t[i].kind != TOK_USE) continue;
-        int from = i + 1 + (t[i + 1].kind == TOK_COLONCOLON), end = from;
-        while (end < p->file->count && t[end].kind != TOK_SEMI && t[end].kind != TOK_EOF) ++end;
-        if (t[from + 1].kind != TOK_COLONCOLON) continue;
-        const char *of = text(p, &t[from]), *is = NULL;
-        for (int k = from + 2; k < end && !is; ++k) {
-            if (t[k].kind == TOK_STAR) is = n;
-            if (!text_is(&t[k], n) || t[k + 1].kind == TOK_AS || t[k + 1].kind == TOK_COLONCOLON) continue;
-            is = t[k - 1].kind == TOK_AS && k > from + 3 ? text(p, &t[k - 2]) : n;
-        }
-        const ClackMacro *m = is ? clack_exported(p->arena, of, is) : NULL;
-        if (m) return m;
-        i = end;
-    }
-    return clack_exported(p->arena, "crate", n);
-}
 /* `n` tokens before the delimiter, as macro_head says: `name!`, or `package::name!`. */
 static const ClackMacro *macro_called(Parser *p, int n) {
     const Token *t = p->tokens->items + p->pos;
@@ -1054,7 +1034,7 @@ static const ClackMacro *macro_called(Parser *p, int n) {
     static const char *const known[] = {"println","print","eprintln","eprint","format","vec","write","writeln","panic","assert","assert_eq","assert_ne","macro_rules",NULL};
     const ClackMacro *m = macro_named(p, called);
     for (int i = 0; !m && known[i]; ++i) if (!strcmp(called, known[i])) return NULL;
-    return m ? m : macro_used(p, called);
+    return m ? m : clack_macro_used(p->arena, p->file, p->module->file_id, called);
 }
 /* `name!` followed by a delimiter, or a path and `!`: how many tokens stand before the delimiter. 0 if this is none. */
 static int macro_head(const Parser *p) {
@@ -1867,7 +1847,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         static const char *const built_ins[] = {"stringify","cfg","format","println","print","eprintln","eprint","vec","write","writeln","panic","assert","assert_eq","assert_ne","debug_assert","debug_assert_eq","debug_assert_ne","unreachable","todo","unimplemented","env","option_env","concat","include_str","include_bytes","line","column","file","module_path","format_args","join","matches","select",NULL};
         bool built = e->path_len != 0;
         for (int i = 0; !built && built_ins[i]; ++i) built = !strcmp(built_ins[i], seg);
-        if (!built && (m = macro_used(p, seg))) return expanded_expr(p, m, e->span);
+        if (!built && (m = clack_macro_used(p->arena, p->file, p->module->file_id, seg))) return expanded_expr(p, m, e->span);
         if (!strcmp(seg, "stringify") || !strcmp(seg, "cfg")) return raw_macro(p, e->span, *seg == 'c');
         if (!strcmp(seg, "debug_assert_eq")) seg = "assert_eq", e->str_val = seg;
         if (!strcmp(seg, "debug_assert_ne")) seg = "assert_ne", e->str_val = seg;
