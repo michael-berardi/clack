@@ -1682,7 +1682,7 @@ static char *call(Sema *s,Expr *e) {
         if (f && f->is_extern_c && !f->body && !method && i<f->param_count) raw_argument(s,&e->args[i],f->params[i].type);
         if (f && !vague && i+off<f->param_count) wanted(e->args[i],f->params[i+off].type);
         char *t=visit(s,e->args[i]);
-        if (f && !vague && i+off<f->param_count && !f->generic_count && !(f->span.file_id==s->library_file && *deref(t)=='[' && eq(deref(type(s,f->params[i+off].type)),"Vec"))) { to_make(s,e->args[i],f->params[i+off].type,false); char *to=type(s,f->params[i+off].type); if (!(f->for_types && eq(to,"&String") && eq(t,"&str"))) check_type(s,e->args[i],to,t); }
+        if (f && !vague && i+off<f->param_count && !f->generic_count && !(f->span.file_id==s->library_file && *deref(t)=='[' && eq(deref(type(s,f->params[i+off].type)),"Vec"))) { to_make(s,e->args[i],f->params[i+off].type,false); char *to=type(s,f->params[i+off].type); if (!((f->for_types || (f->is_extern_c && !f->body)) && eq(to,"&String") && eq(t,"&str"))) check_type(s,e->args[i],to,t); }
     }
     if (vague) {
         for (int i=0;i<s->p->fn_count;i++) {

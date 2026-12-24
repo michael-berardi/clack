@@ -1,0 +1,6 @@
+H { k: W("one"), t: (1, "two"), o: Some("one"), v: ["two", "one", "lit"] }
+H { k: P { a: "two", n: 3 }, t: (2, "lit"), o: Some("lit"), v: ["two", "one", "lit", "one"] }
+["one", "two", "two", "lit", "one", "lit", "two", "two", "one", "one", "lit", "lit", "two", "one", "lit", "lit"] two
+Some(("two", 3))
+ne one
+["two", "one"]

@@ -1623,6 +1623,8 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     }
     if (eq(n, "slice") && e->of_range && text(base)) { for (int i = 0; i < e->arg_count; ++i) give(g, e->args[i], named(g, "usize", 0, NULL, NULL)); return named(g, "String", 0, NULL, NULL); }
     if (eq(n, "slice") && e->arg_count == 1 && element(base)) { give(g, e->args[0], named(g, "usize", 0, NULL, NULL)); return named(g, "Vec", 1, element(base), NULL); }  /* `v[1..]` */
+    if (eq(n, "slice") && text(base) && e->arg_count) { for (int i = 0; i < e->arg_count; ++i) give(g, e->args[i], named(g, "usize", 0, NULL, NULL)); return named(g, "String", 0, NULL, NULL); }  /* `s[1..]` */
+    if ((eq(n, "trim") || eq(n, "as_str")) && text(base) && !e->arg_count) return ref(g, named(g, "String", 0, NULL, NULL), false);
     if (eq(n, "to_vec") && !e->arg_count && element(base)) return vec(g, element(base));
     if (eq(n, "extend_from_slice") && e->arg_count == 1 && element(base)) { T *of = infer(g, e->args[0], ref(g, base, false)); if (element(plain(of))) meet(g, element(plain(of)), element(base)); return unit(g); }
     if ((eq(n, "as_slice") || eq(n, "as_mut_slice")) && !e->arg_count && element(base)) return ref(g, base, n[3] == 'm');  /* the type checker writes it as `&v` */
@@ -3895,7 +3897,7 @@ static void serde_fields(G *g, StructField *f, int n) {
 void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHost *h, DiagList *d) {
     G all = {.a = arena, .d = d, .p = p, .h = h, .library_file = -2}, *g = &all;
     shown_names = NULL;
-    for (int i = 0; i < ss->count; ++i) if (ss->files[i].in_memory && eq(ss->files[i].path, "clack/traits.cl")) g->library_file = ss->files[i].id;
+    for (int i = 0; i < ss->count; ++i) if (ss->files[i].in_memory && eq(ss->files[i].path, "clack/traits.cl")) g->library_file = p->traits_file = ss->files[i].id;
     for (int i = 0; i < p->module_count; ++i) library_names(g, p->modules[i]);
     for (int i = 0; i < p->impl_count + p->trait_count; ++i) {
         Item *it = i < p->impl_count ? p->all_impls[i] : p->all_traits[i - p->impl_count];

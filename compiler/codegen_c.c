@@ -15,7 +15,7 @@ typedef const char *Text;
  * for as long as this name is known: it is read in place, and copied only for a new owner. */
 /* `seen`: it belongs to somebody else and is looked at where it is. 2: a name that points into what is behind a `&`; what is made
  * of it is a copy, never another name for the same. */
-typedef struct { Text type, code; bool movable, given, fixed; unsigned char seen; bool param; } Value;
+typedef struct { Text type, code; bool movable, given, fixed; unsigned char seen; bool param, views; } Value;  /* `views`: every text in it is a part of another (views.h) */
 typedef struct Drop {
     Value value;
     struct Drop *next;
@@ -87,6 +87,7 @@ typedef struct {
     bool whole; /* the postconditions still read the parameters: nothing is moved out of a variable */
     bool dead;  /* after a `return` or `break`: nothing from here to the end of this C block is reached */
     bool own_glue;  /* some type has a `drop` or a `clone` of its own */
+    bool parts;     /* what is made right now holds nothing but parts of other texts (views.h): a copy of one is that part again */
     bool lent_tmp;  /* something may point to a temporary of this statement */
     bool unwinds;
     bool calls;     /* the function calls another one of the program */
@@ -691,8 +692,10 @@ static bool part_has(CG *g,Text t,bool clone,int deep) {
 }
 /* There is one of it, whoever has it: it is moved, and never copied for a new owner. */
 static bool one_only(CG *g,Text t) { return part_has(g,t,false,0); }
+static bool with_room(Text t) { return strstr(t,"Vec<") || strstr(t,"Map<"); }  /* there is a list in it, which has a buffer of its own */
 static Text duplicate_as(CG *g,Text t,Text code,int how) {
     if (!managed(g,t)) return code;
+    if (g->parts) return with_room(t)?fmt(g,"clack_vec_clone_raw(%s)",code):code;
     if (how==LOOK && !one_only(g,t) && !part_has(g,t,true,0)) how=CLONE;
     Text fn=string(t)?"clack_str_clone":eq(t,"Json")?"clack_json_clone":generic(t,"JoinHandle")?"clack_task_clone":clack_is_sync_type(t)?"clack_sync_clone":glue(g,t,how);
     return fmt(g,"%s(%s)",fn,code);
@@ -725,9 +728,16 @@ static void glue_member(CG *g,int does,Text t,Text member) {
     else if (does==OWN) own(g,val(t,fmt(g,"src->%s",member)),"mine");
     else drop(g,val(t,fmt(g,"src->%s",member)));
 }
+/* Every text that comes to this field is a part of another (views.h): it is copied as it is, and there is nothing to free. */
+static void glue_place(CG *g,int does,const TypeExpr *t,Text member) {
+    Text n=type(g,(TypeExpr *)t);
+    if (!clack_only_views(t->texts)) { glue_member(g,does,n,member); return; }
+    if (!with_room(n) || does==OWN) return;  /* a list of parts has a buffer of its own */
+    if (does==CLONE || does==LOOK) line(g,"out.%s = clack_vec_clone_raw(src.%s);",member,member); else glue_member(g,does,n,member);
+}
 static void glue_fields(CG *g,int does,StructField *fields,int count,Text prefix) {
     for (int i=0;i<count;i++) if (!fields[i].is_ghost)
-        glue_member(g,does,type(g,fields[i].type),fmt(g,"%s%s",prefix,ident(g,fields[i].name)));
+        glue_place(g,does,fields[i].type,fmt(g,"%s%s",prefix,ident(g,fields[i].name)));
 }
 static Text glue(CG *g,Text t,int does) {
     bool clone=does==CLONE || does==LOOK;
@@ -740,7 +750,7 @@ static Text glue(CG *g,Text t,int does) {
     Text sig=fmt(g,"static %s %s(%s %ssrc%s)",clone?ct:"void",name,ct,clone?"":"*",does==OWN?", bool mine":"");
     sb_printf(&g->protos,"%s;\n",sig);
     StrBuf body={0},*prev=g->out;
-    int indent=g->indent;
+    int indent=g->indent; bool parts=g->parts; g->parts=false;
     g->out=&body; g->indent=0;
     line(g,"%s {",sig); g->indent++;
     Item *it=user_type(g,t);
@@ -790,7 +800,7 @@ static Text glue(CG *g,Text t,int does) {
             Text prefix=fmt(g,"u.%s.",ident(g,v->name));
             line(g,"case %d:",i); g->indent++;
             for (int j=0;j<v->tuple_count;j++)
-                glue_member(g,does,type(g,v->tuple_types[j]),fmt(g,"%sf%d",prefix,j));
+                glue_place(g,does,v->tuple_types[j],fmt(g,"%sf%d",prefix,j));
             glue_fields(g,does,v->struct_fields,v->struct_field_count,prefix);
             line(g,"break;"); g->indent--;
         }
@@ -799,7 +809,7 @@ static Text glue(CG *g,Text t,int does) {
     if (clone) line(g,"return out;");
     g->indent--; line(g,"}\n");
     sb_push_str(&g->helpers,body.data); sb_free(&body);
-    g->out=prev; g->indent=indent;
+    g->out=prev; g->indent=indent; g->parts=parts;
     return name;
 }
 
@@ -852,6 +862,7 @@ static Value fixed(CG *g,Text s,size_t n) {
 static Value copy_as(CG *g,Value x,int how) {
     if (empty(x.type)) return unit();
     if (x.fixed) return x;
+    if (x.views) { Value v=tmp(g,x.type,with_room(x.type)?fmt(g,"clack_vec_clone_raw(%s)",x.code):x.code); v.given=x.given; v.views=true; return v; }
     Value v=tmp(g,x.type,duplicate_as(g,x.type,x.code,how)); v.given=x.given;
     return v;
 }
@@ -875,9 +886,9 @@ static Value transfer(CG *g,Value x) {
     return v;
 }
 static Value deref(CG *g,Value x) {
-    bool given=x.given,param=x.param; unsigned char seen=x.seen;
+    bool given=x.given,param=x.param,views=x.views; unsigned char seen=x.seen;
     while (x.type && *x.type=='&') x=val(x.type+1,fmt(g,"(*(%s))",x.code));
-    x.given=given; x.seen=seen; x.param=param;
+    x.given=given; x.seen=seen; x.param=param; x.views=views;
     return x;
 }
 /* A part of something that stays as it is stays as it is, too. */
@@ -2623,10 +2634,13 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
         args=join_arg(g,args,a.code);
         if (i<2) part_codes[i]=a.code;
     }
+    bool view=e->text==TEXT_VIEW;
+    if (view && eq(n,"trim")) return tmp(g,"String",fmt(g,"clack_str_trimmed(%s)",args));
     if (eq(n,"slice")) {
         Text from=local(g,"usize",part_codes[0]).code,to=local(g,"usize",e->arg_count>1?part_codes[1]:fmt(g,"%s.len",s)).code;
         line(g,"clack_assert_cond(%s <= %s && %s <= %s.len, \"slice out of bounds\", %s);",from,to,to,s,loc(g,e));
         args=fmt(g,"%s, %s, %s",s,from,to);
+        if (view) return tmp(g,"String",fmt(g,"clack_str_part(%s)",args));
     }
     if (eq(n,"find") || eq(n,"rfind")) {
         Value i=tmp(g,"i64",fmt(g,"clack_str_%s(%s)",n,args));
@@ -2644,7 +2658,7 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
     if (eq(n,"contains") || eq(n,"starts_with") || eq(n,"ends_with") || eq(n,"eq")) ret="bool";
     if (eq(n,"split") || eq(n,"lines")) ret="Vec<String>";
     if (eq(n,"chars")) ret="Vec<char>";
-    return tmp(g,ret,fmt(g,"clack_str_%s%s(%s)",ident(g,n),parts?"_packed":"",args));
+    return tmp(g,ret,fmt(g,"clack_str_%s%s(%s)",ident(g,n),view && *ret=='V'?"_parts":parts?"_packed":"",args));
 }
 static Value json_method(CG *g,Expr *e,Value x,Text n,Text expected) {
     static Text const kinds[]={"null","bool","int","float","str","array","object"};
@@ -3349,6 +3363,10 @@ static Text pattern(CG *g,Pattern *p,Value a,bool bindings) {
         check=fmt(g,"%s%s.is_ok",err?"!":"",s); member=err?"err":"ok"; mt=arg(g,t,err?1:0);
     } else if (v) check=fmt(g,"(%s.tag == %d)",s,tag);
     else if (p->kind==PAT_IDENT) {
+        if (bindings && p->text && !(p->text==TEXT_VIEW && with_room(a.type)) && !g->window && !g->lent && managed(g,a.type)) {
+            a.movable=false; a=p->text==TEXT_VIEW?string(a.type)?tmp(g,a.type,fmt(g,"clack_str_part(%s, 0, %s.len)",a.code,a.code)):tmp(g,a.type,a.code):tmp(g,a.type,duplicate(g,a.type,a.code));
+            name_it(g,p->name,a,false); return "true";
+        }
         if (bindings) let_part(g,p->name,a);
         return "true";
     } else if (p->kind!=PAT_TUPLE) {
@@ -4841,7 +4859,46 @@ static Value scoped(CG *g,Expr *e,Text want) {
     r.movable=managed(g,type);
     return r;
 }
+/* `s.trim()` and `s.slice(a, b)` make a part of a text themselves. */
+static bool cut_here(const Expr *e) { return e->kind==EXPR_METHOD_CALL && e->text==TEXT_VIEW && (eq(e->method_name,"slice") || eq(e->method_name,"trim") || eq(e->method_name,"lines") || eq(e->method_name,"split")); }
+/* A call that may give a part of something, and not a text of its own. */
+static bool clack_calls(const Expr *e) { while (e && e->kind==EXPR_UNARY) e=e->rhs?e->rhs:e->lhs; return e && (e->kind==EXPR_CALL || e->kind==EXPR_METHOD_CALL); }
+/* A text as views.h says it goes on, or an option or a tuple of some. */
+static Value made_part(CG *g,Expr *e,Value v,int as,Text want) {
+    if (want && *want=='&' && v.type && *v.type=='&' && as!=TEXT_ZERO) return v;  /* a pointer to a text is asked for, and that is one */
+    if (as==TEXT_VIEW && v.type && v.fixed && string(v.type)) return tmp(g,v.type,v.code);  /* a text of the program: there is nothing to free */
+    if (!v.type || empty(v.type) || v.fixed || (as==TEXT_ZERO && !string(deref(g,v).type))) return v;
+    if (as==TEXT_VIEW && with_room(v.type)) return v;  /* the list goes on, with the views in it */
+    bool made=v.movable && starts(v.code,"cl_t");
+    if (as==TEXT_VIEW && made) return v;
+    if (as==TEXT_COPY && made && !clack_calls(e)) return v;
+    v=deref(g,v); v.movable=false;
+    if (!managed(g,v.type)) return v;
+    bool given=v.given;
+    if (as==TEXT_ZERO) v=tmp(g,v.type,fmt(g,"clack_str_zero(%s)",v.code));
+    else if (as==TEXT_COPY) v=tmp(g,v.type,duplicate(g,v.type,v.code));
+    else { Text t=v.type; if (string(t)) { v=local(g,t,v.code); v=tmp(g,t,fmt(g,"clack_str_part(%s, 0, %s.len)",v.code,v.code)); } else v=tmp(g,t,v.code); }
+    v.given=given; return v;
+}
+static Value as_part(CG *g,Expr *e,Value v,int as,Text want) { v=made_part(g,e,v,as,want); v.views=as==TEXT_VIEW; return v; }
+/* A value that is put together, or taken out of something, right here, and not by a function or by statements of its own. */
+static bool put_together(const Expr *e) {
+    static const char *const out[]={"unwrap","expect","unwrap_or","unwrap_or_default","or",NULL};
+    const Expr *f=e->callee?e->callee:e->lhs;
+    if (e->kind==EXPR_METHOD_CALL) { for (int i=0;out[i];i++) if (eq(e->method_name,out[i])) return true; return false; }
+    if (e->kind==EXPR_CALL) return f && f->str_val && (eq(f->str_val,"Some") || eq(f->str_val,"Ok") || eq(f->str_val,"Err"));
+    if (e->kind==EXPR_MACRO_CALL) return eq(e->method_name,"vec") || eq(e->str_val,"vec");
+    return e->kind==EXPR_TUPLE || e->kind==EXPR_IDENT || e->kind==EXPR_PATH || e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || e->kind==EXPR_UNARY || e->kind==EXPR_TRY;
+}
+static Value expr_as(CG *g,Expr *e,Text want);
 static Value expr(CG *g,Expr *e,Text want) {
+    bool outer=g->parts; g->parts=e && e->text==TEXT_VIEW && put_together(e);
+    Value v=expr_as(g,e,want); g->parts=outer; return v;
+}
+static Value expr_as(CG *g,Expr *e,Text want) {
+    if (e && e->text==TEXT_SAME) return expr(g,e->callee?e->callee:e->lhs,want);
+    if (e && cut_here(e)) { Value v=expr_here(g,e,want); v.views=true; return v; }
+    if (e && e->text) { int as=e->text; e->text=TEXT_AS_IT_IS; Value v=expr_as(g,e,want); e->text=as; return as_part(g,e,v,as,want); }
     if (!e || (!e->awaited && !e->stop_scope)) return expr_here(g,e,want);
     if (e->stop_scope) return scoped(g,e,want);
     Value v=expr_here(g,e,want);
