@@ -72,6 +72,7 @@ typedef struct {
     bool learnt;
     bool cast;  /* `as` cuts off, everything else keeps a number whole */
     struct Jump *jumps;  /* the loops around, the innermost first */
+    Text made_ref; /* the last reference to a value without a name that was made because a reference was wanted */
     bool window; /* the pattern at hand is matched against what is behind a `&` */
     bool lent;  /* the pattern at hand is matched against something lent with `&mut`: its names are references into that */
     bool whole; /* the postconditions still read the parameters: nothing is moved out of a variable */
@@ -904,6 +905,7 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
     }
     settle(g,t,x.type);
     if (t[0]=='&') {
+        bool made=false;
         if (*x.type=='&') {  /* `&&T` is a pointer to a pointer: match the depth, never pass one for the other */
             size_t have=strspn(x.type,"&"),need=strspn(t,"&");
             if (have<need || !refers_to(g,canon(g,t+need),canon(g,x.type+have))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
@@ -911,9 +913,11 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
             return x;
         }
         if (!refers_to(g,canon(g,t+strspn(t,"&")),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
-        if (!x.movable && (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && e->kind!=EXPR_UNARY))) x=copy(g,x);
+        if (!x.movable && (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && e->kind!=EXPR_UNARY))) { x=copy(g,x); made=true; }
         if (x.fixed || strstr(x.code,"cl_t")) g->lent_tmp=true;
-        return val(eq(t,"&_")?fmt(g,"&%s",x.type):t,fmt(g,"&(%s)",x.code));
+        made|=x.movable;
+        x=val(eq(t,"&_")?fmt(g,"&%s",x.type):t,fmt(g,"&(%s)",x.code)); if (made) g->made_ref=x.code;
+        return x;
     }
     x=deref(g,x);
     if ((result(x.type) || option(x.type)) && eq(arg(g,x.type,0),t)) {
@@ -3115,7 +3119,13 @@ static Value block(CG *g,Expr *e,Text expected) {
         directive(g,end->span); tail=eval(g,end,expected);
         /* A name that stands for a part of something ends here, and with it the promise that the something does not change. */
         if (tail.seen && managed(g,tail.type) && g->vars!=scope && e!=g->fn->body && !(tail.seen>1 && expected && *expected=='&')) tail=copy(g,tail);
-        if (end->kind==EXPR_IDENT) for (Binding *b=g->vars;b && b!=scope;b=b->next) if (b->val.code==tail.code) { tail=given_up(g,tail); break; }
+        if (end->kind==EXPR_IDENT) for (Binding *b=g->vars;b && b!=scope;b=b->next) {
+            if (b->val.code==tail.code) { tail=given_up(g,tail); break; }
+            if (b->name && eq(b->name,end->str_val)) {
+                if (tail.type && *tail.type=='&' && b->val.type && *b->val.type!='&' && in_reach(b->val)) error(g,end->span,fmt(g,"type mismatch: expected a reference, `%s`, found a value that ends here",tail.type));
+                break;
+            }
+        }
     }
     g->vars=scope;
     if (g->drops!=mark) {
@@ -3344,6 +3354,7 @@ static Value branch(CG *g,Expr *e,Text want) {
         Expr *sub=match?arm->body:i?e->else_branch:e->then_branch;
         if (stored) { sub->stmts++; sub->stmt_count--; }
         Value a=block(g,sub,want);
+        if (a.code && a.code==g->made_ref) { error(g,last_of(sub)->span,fmt(g,"type mismatch: another arm gives a reference, `%s`, and this one a value",a.type)); g->made_ref=NULL; }
         if (stored) { sub->stmts--; sub->stmt_count++; }
         if (!empty(a.type) && !empty(want)) {
             if (empty(out.type)) {
@@ -3762,7 +3773,8 @@ static Value unary(CG *g,Expr *e,Text want) {
         Value a=expr(g,sub,want); g->vars=save_vars;
         return a;
     }
-    Value a=expr(g,sub,e->op==TOK_AMP?NULL:want);
+    bool plain=e->op==TOK_AMP && !e->is_mut_ref && plain_literal(sub);  /* `&5` where a `&u8` is wanted is a u8 */
+    Value a=expr(g,sub,plain && want && *want=='&' && want[1]!='&' && !open_itself(want+1) && known(want+1)?want+1:e->op==TOK_AMP?NULL:want);
     if (e->op==TOK_AMP) {
         if (e->is_mut_ref && bytes_of(sub) && !a.movable) a=copy(g,a);
         if (string(a.type) && !e->is_mut_ref && !(want && *want=='&')) return a;
@@ -3777,7 +3789,9 @@ static Value unary(CG *g,Expr *e,Text want) {
         if (a.type && *a.type=='&') {  /* a named reference is lent in place, so the callee can point it elsewhere */
             if (!sub || (sub->kind!=EXPR_IDENT && sub->kind!=EXPR_FIELD && sub->kind!=EXPR_INDEX && !(sub->kind==EXPR_UNARY && sub->op==TOK_STAR))) a=copy(g,a);
             a=val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",a.code));
-        } else { a.given=false; if (strstr(a.code,"cl_t")) g->lent_tmp=true; a=adapt(g,a,fmt(g,"&%s",a.type),sub); }
+        } else { a.given=false; if (strstr(a.code,"cl_t")) g->lent_tmp=true;
+            if (plain && !managed(g,a.type)) { Text n=fresh(g); line(g,"static %s %s = %s;",ctype(g,a.type),n,sub->op==TOK_MINUS && sub->kind==EXPR_UNARY?fmt(g,"-%s",expr(g,operand(sub),a.type).code):a.code); a=val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",n)); }
+            else a=adapt(g,a,fmt(g,"&%s",a.type),sub); }
         a.given=given;
         return a;
     }

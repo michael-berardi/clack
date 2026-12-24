@@ -446,6 +446,11 @@ struct Expr {
     bool as_plain;         /* a number that is matched behind a `&`: `known` is the reference, and later stages have the number */
     struct Site *site;     /* and what it stands for */
 };
+/* `5`, `-5`, `true`, `'a'`: `&5` refers to something that is always there. */
+static inline bool plain_literal(const Expr *e) {
+    if (e && e->kind == EXPR_UNARY && e->op == TOK_MINUS) { e = e->lhs ? e->lhs : e->rhs ? e->rhs : e->callee; if (e && e->kind != EXPR_INT && e->kind != EXPR_FLOAT) return false; }
+    return e && (e->kind == EXPR_INT || e->kind == EXPR_FLOAT || e->kind == EXPR_BOOL || e->kind == EXPR_CHAR);
+}
 
 typedef enum StmtKind {
     STMT_LET,

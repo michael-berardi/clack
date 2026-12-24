@@ -416,6 +416,9 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
         e->resolved_type=want; return;
     }
     if (*want=='&' && strncmp(want,"&mut ",5) && unknown(got)) looked_at(e);
+    if (*want=='&' && strncmp(want,"&mut ",5) && e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref && plain_literal(operand(e)) && (integer(deref(want)) || eq(deref(want),"f32"))) {  /* `&5` as a `&u8` */
+        check_type(s,operand(e),deref(want),operand(e)->resolved_type); e->resolved_type=want; return;
+    }
     if (eq(want,"f32") && float_literals(e,NULL)) { float_literals(e,want); return; }
     if (integer(want) || eq(want,"f32")) {
         /* A join's inferred type may come from just one arm. Check every

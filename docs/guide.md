@@ -216,6 +216,28 @@ A `match` must cover every value, and a `let`, parameter or `for` pattern must a
 - `write!(to, ..)` is `to.write_fmt(format!(..))`. A `String` has `write_fmt`; give your own type a `write_fmt(&mut self, s: String)` to write to it.
 - `thread_local!` and `include!` are not supported and say so.
 
+## Rust's standard library
+
+`use std::..` finds these under the names and with the meaning they have in Rust:
+
+- **Files and paths:** `Path`, `PathBuf`, `OsString`, `fs` with `File`, `OpenOptions`, `Metadata`, permissions, symlinks and `read_dir`.
+- **Input and output:** `io::{Read, Write, BufRead, Seek, BufReader, BufWriter, Cursor}`, `io::Error` and `ErrorKind`, `fmt::Write`.
+- **Processes and time:** `process::Command` with `Stdio`, `Child`, `Output` and process groups; `env`; `Duration`, `Instant`, `SystemTime`.
+- **Collections:** `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet` and `VecDeque`, with `entry`.
+- **Sharing:** `Arc`, `Rc`, `Weak`, `Cell`, `RefCell`, `Mutex`, `RwLock`, `Condvar`, `Barrier`, `OnceLock`, `LazyLock`, atomics, `mpsc`.
+- **Sockets:** `TcpStream`, `TcpListener`, `UnixStream`, `UnixListener`.
+- **Values:** the methods of `String`, `char`, `Vec`, `Option`, `Result`, whole numbers and floats; `mem::{take, replace, swap}`, `cmp::{min, max, Reverse}`, `f64::consts`, `TryFrom`, `Cow`.
+
+A program that uses none of it is no larger and builds as fast. What differs from Rust:
+
+- `v.get(i)` and `v.first()` lend the element, as in Rust, once the program names something of `std::` in this list. Without that they give a copy, and a function cannot return a reference to it.
+- A part of a text (`&s[1..]`, `s.trim()`, `strip_prefix`) is a copy, and so is what `Cow::Borrowed` holds. `Cow<str>` is a `String`, so it cannot be taken apart with `match`.
+- A part of a list (`v.chunks(2)`, `v.split_at(1)`, `v.get(1..)`) is a list of its own. A function of yours cannot return `&v[1..]`.
+- Where Rust asks for a closure (`retain`, `or_insert_with`, `get_or_init`), pass the name of a function.
+- `split`, `chars`, `lines` and the like give a list. Its iterator methods (`next`, `rev`, `map`, `collect`) are not there.
+- `s.find(x)` is an `Option` where you use it as one. Compared with a number it is a position, `-1` for nothing.
+- `HashMap` gives its entries in the order they were added, until one is removed.
+
 ## Scope and limits
 
 **Included:** a [package manager](packages.md), a formatter, a test runner, a shared build cache, and a standard library with files, processes, HTTP, sockets, threads, JSON, SHA-256, regular expressions and math. Clack can call C, and can build libraries that C and Python load.

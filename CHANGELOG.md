@@ -12,6 +12,8 @@
 - **Text of bytes:** `b"..."`, `br"..."`, `c"..."`, and raw names such as `r#type`.
 - **Macros:** `concat!`, `env!`, `option_env!`, `stringify!`, `line!`, `column!`, `file!`, `module_path!`, `include_bytes!`, `compile_error!`, `dbg!`, `format_args!`, `write!`, `writeln!`, `debug_assert_eq!` and `debug_assert_ne!`.
 - `#[ignore]`, `#[should_panic]` and `#[should_panic(expected = "..")]` in `clack test`; `#[path = ".."] mod`, and modules in `name/mod.rs`; `*const T`, `*mut T` and `extern "C" fn` are read in types.
+- **Rust's standard library under its own names:** paths, files, `io`, `Command`, time, `HashMap` and the other collections, `Arc`, `Mutex`, `RefCell`, `mpsc`, atomics, sockets, `Cow`, and the methods of text, characters, lists, options, results and numbers. [The guide](docs/guide.md#rusts-standard-library) lists them, and what differs from Rust. A program that uses none of it is no larger.
+- `<`, `<=`, `>` and `>=` on options, results, tuples and lists. `find`, `split`, `contains`, `starts_with` and `ends_with` take a list of characters.
 
 ### Changed
 - **A `match` that can miss a value is refused** (`CL3004`). Tuples, numbers, text and lists were not checked, and the program stopped when no arm fitted. **Add `_` or the missing cases.**
@@ -19,6 +21,8 @@
 - A `match` that only copies, such as `Some(n)` of an `Option<i64>`, no longer uses up what it matches.
 - **`#[cfg(..)]` is obeyed.** It was read and ignored, so `#[cfg(test)]` code was part of every build. It is now part of `clack test` only.
 - As in Rust, a block ends a `match` arm: `{ .. }` followed by `(a, b) =>` is no longer read as a call.
+- **Numbers print as in Rust.** `{}` never has an exponent: `1e21` was `1e+21`. `{:?}` has one from `1e16` and below `1e-4`. Infinity is `inf`; it was `Infinity`. JSON is as it was.
+- `to_uppercase` and `to_lowercase` change every letter that has another case. They changed only a to z. `to_upper` and `to_lower` still do.
 
 ### Fixed
 - `let x = loop { break 4; };` did not work: the value of `break` was lost.
@@ -28,6 +32,8 @@
 - `include_str!` failed in a `--release` build started from another folder.
 - A build was answered from the cache after a file read by `include_str!` had changed.
 - Two functions with a `use std::{..}` each were refused when the two lists ended alike.
+- An `if` or `match` with a `&T` in one arm and a struct `T` in another could read memory that was no longer there. It is refused, as in Rust.
+- `&5` can be the value of an arm or of a function, and can be a `&u8` or a `&f32`. It was always a `&i64`.
 
 ## v0.6.2 (2026-12-23)
 
