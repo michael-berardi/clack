@@ -1,0 +1,1 @@
+pub struct Local {} impl Local { pub fn n(&self) -> i64 { 1 } pub fn m() -> i64 { 2 } }

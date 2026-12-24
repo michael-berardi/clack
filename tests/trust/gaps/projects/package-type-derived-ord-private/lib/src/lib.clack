@@ -1,0 +1,3 @@
+// A derived PartialOrd on a package type cannot be used from outside: CL3011 "partial_cmp".
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub struct D { pub n: i64 }

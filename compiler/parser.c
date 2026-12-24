@@ -53,6 +53,8 @@ typedef struct Parser {
     bool gone;              /* `#![cfg(..)]` leaves the file out */
     Expr **parts;           /* every `&mut x[a..b]`; one with of_range is not an argument yet */
     int part_count;
+    struct Closure_ { const char *name; struct Closure_ *up; } *closures;  /* the names that closures have here */
+    TokenKind local_end;    /* in thread_local!: what closes it; TOK_EOF elsewhere */
     bool foreign;           /* in `extern "C"`, where an `fn` is one of C */
 } Parser;
 
@@ -959,6 +961,16 @@ static void leaves(Parser *p, const char *before, const char *tree, size_t len, 
     *leaf = (Leaf){alias ? alias : colon ? colon + 1 : path, path, *all};
     *all = leaf;
 }
+/* Two paths of the standard library may lead to one thing: `std::os::unix::io` is `std::os::fd`, and `core` is a part of `std`. */
+static bool same_thing(const char *a, const char *b) {
+    const char *p[2] = {a, b};
+    for (int i = 0; i < 2; ++i) {
+        if (!strncmp(p[i], "core::", 6) || !strncmp(p[i], "std::", 5)) p[i] = strchr(p[i], ':'); else return !strcmp(a, b);
+        if (!strncmp(p[i], "::os::unix::io::", 16)) p[i] += 14; else if (!strncmp(p[i], "::os::fd::", 10)) p[i] += 8;
+        else if (strstr(p[i], "::os::")) return !strcmp(a, b);
+    }
+    return !strcmp(p[0], p[1]);
+}
 /* It is an item of the module, with a name that only this block knows. */
 static void inner_item(Parser *p) {
     Span at = here(p);
@@ -975,7 +987,7 @@ static void inner_item(Parser *p) {
         }
         bool clash = false;
         for (const Leaf *a = mine; a; a = a->next) for (const Leaf *b = others; b; b = b->next)
-            clash |= strcmp(a->name, "_") && strcmp(a->name, "*") && !strcmp(a->name, b->name) && strcmp(a->path, b->path);
+            clash |= strcmp(a->name, "_") && strcmp(a->name, "*") && !strcmp(a->name, b->name) && !same_thing(a->path, b->path);
         if (clash) diag_add(p->diags, DIAG_ERROR, "CL2001", at, "another `use` in this file gives this name to something else; write one of them out where it is used", NULL);
     }
     if (it->kind != ITEM_USE && it->kind != ITEM_IMPL && it->kind != ITEM_EXTERN_BLOCK) it->name = known_as(p, it->name);
@@ -1100,6 +1112,20 @@ static void expansion_done(Parser *p, Stream was) {
     read_back(p, was);
     --p->expanding;
 }
+/* `thread_local! { static N: T = init; }`. The last `;` may be left out. */
+static void per_thread(Parser *p, Item ***list, int *count) {
+    TokenKind k = take(p)->kind, end = k == TOK_LBRACE ? TOK_RBRACE : k == TOK_LPAREN ? TOK_RPAREN : TOK_RBRACKET;
+    p->module->abstract = p->module->per_thread = true;
+    while (kind(p) != end && kind(p) != TOK_EOF) {
+        p->local_end = end;
+        Item *it = item(p, false);
+        p->local_end = TOK_EOF;
+        if (it->kind != ITEM_STATIC || !it->init_expr || it->is_mut_static) { diag_add(p->diags, DIAG_ERROR, "CL2001", it->span, "thread_local! holds `static NAME: Type = value;`", NULL); return; }
+        it->per_thread = true;
+        APPEND(p, *list, *count, it);
+    }
+    expect(p, end);
+}
 /* A macro where an item can stand. */
 static void item_macro(Parser *p, Item ***list, int *count) {
     Span at = here(p);
@@ -1115,8 +1141,8 @@ static void item_macro(Parser *p, Item ***list, int *count) {
         expansion_done(p, was);
     } else {
         const Token *first = look(p, 1);
-        const char *why = !strcmp(called, "thread_local") ? "thread_local! is not supported: a `static` would be one value for all threads"
-                        : !strcmp(called, "compile_error") && first->kind == TOK_STR_LIT ? text(p, first)
+        if (!strcmp(called, "thread_local")) { per_thread(p, list, count); eat(p, TOK_SEMI); return; }
+        const char *why = !strcmp(called, "compile_error") && first->kind == TOK_STR_LIT ? text(p, first)
                         : !strcmp(called, "include") ? "include! is not supported; make the file a module" : "no macro_rules! of this name is defined above";
         diag_add(p->diags, DIAG_ERROR, "CL2002", at, why, called);
         skip_tree(p);
@@ -1210,8 +1236,14 @@ static void statement(Parser *p, Expr *e) {
         s->let_mut = s->let_pat->is_mut;
         if (eat(p, TOK_COLON)) s->let_type = parse_type(p);
         if (eat(p, TOK_EQ)) s->let_init = expression(p);
-        else if (!s->let_type) fail(p, "expected `=` and an initializer");
+        else {  /* `let x;`: what is put there later says the type */
+            if (s->let_pat->kind != PAT_IDENT) fail(p, "expected `=` and an initializer");
+            p->module->abstract |= !s->let_type;
+        }
         s->let_init = lent_for(p, s->let_pat, s->let_init);
+        Expr *of = s->let_init && s->let_init->kind == EXPR_METHOD_CALL && !s->let_init->arg_count && !strcmp(s->let_init->method_name, "clone") ? (s->let_init->callee ? s->let_init->callee : s->let_init->lhs) : s->let_init;
+        if (of && of->kind == EXPR_IDENT && of->str_val) for (struct Closure_ *c = p->closures; c; c = c->up) p->module->abstract |= !strcmp(c->name, of->str_val);  /* `let g = f;`: a value */
+        if (of && of->kind == EXPR_CLOSURE && s->let_pat && s->let_pat->kind == PAT_IDENT) { struct Closure_ *c = arena_alloc(p->arena, sizeof(*c)); *c = (struct Closure_){s->let_pat->name, p->closures}; p->closures = c; }
         Expr *other = s->let_init && eat(p, TOK_ELSE) ? block(p) : NULL;
         if (other || (s->let_init && named_or(s->let_pat))) by_match(p, s, other);
         s->has_semi = expect(p, TOK_SEMI) != NULL;
@@ -2557,6 +2589,8 @@ static void implementation(Parser *p, Item *it, bool trait) {
     }
     where_clause(p, it);
     members(p, &it->methods, &it->method_count, false);
+    /* Whoever can use the trait can use what it asks for: no `pub` is written there. */
+    if (trait || it->trait_name) for (int i = 0; i < it->method_count; ++i) it->methods[i]->is_pub = true;
 }
 
 static void use_tree(Parser *p) {
@@ -2624,8 +2658,11 @@ static Item *item(Parser *p, bool foreign) {
         it->name = name(p);
         expect(p, TOK_COLON);
         it->value_type = parse_type(p);
-        if (eat(p, TOK_EQ)) it->init_expr = expression(p);
-        expect(p, TOK_SEMI);
+        if (eat(p, TOK_EQ)) {
+            if (p->local_end != TOK_EOF && kind(p) == TOK_CONST && look(p, 1)->kind == TOK_LBRACE) take(p);  /* `const { .. }` */
+            it->init_expr = expression(p);
+        }
+        if (p->local_end == TOK_EOF || kind(p) != p->local_end) expect(p, TOK_SEMI);
         break;
     case TOK_TYPE:
         it->kind = ITEM_TYPE_ALIAS;
@@ -2755,7 +2792,7 @@ ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
         const Token *t = &tokens->items[i];
         if (t->len == 12 && (!memcmp(t->text, "JsonWriter__", 12) || !memcmp(t->text, "JsonReader__", 12))) diag_add(diags, DIAG_ERROR, "CL3003", t->span, "this name is kept for the language", NULL);
     }
-    Parser p = {.arena = arena, .diags = diags, .module = m, .tokens = tokens, .file = tokens, .items = &m->items, .item_count = &m->item_count};
+    Parser p = {.arena = arena, .diags = diags, .module = m, .tokens = tokens, .file = tokens, .local_end = TOK_EOF, .items = &m->items, .item_count = &m->item_count};
     while (kind(&p) != TOK_EOF) {
         if (!eat(&p, TOK_SEMI)) top_level(&p);
     }

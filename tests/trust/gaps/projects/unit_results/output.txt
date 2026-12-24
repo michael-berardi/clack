@@ -1,0 +1,1 @@
+Ok(()) Err("Bad(-1)") Some(()) Err("Bad(-1)") true

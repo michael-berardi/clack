@@ -2032,6 +2032,10 @@ impl<T: Clone> Clone for RefCell<T> { fn clone(&self) -> RefCell<T> { RefCell::n
 impl<T: PartialEq> PartialEq for RefCell<T> { fn eq(&self, other: &RefCell<T>) -> bool { self.v[0] == other.v[0] } }
 impl<T: Debug> Debug for RefCell<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { if self.lent[0] < 0 { f.write_str("RefCell { value: <borrowed> }") } else { f.write_str(&format!("RefCell {{ value: {:?} }}", self.v[0])) } } }
 
+pub fn thread__with<T, R>(x: &T, f: impl FnOnce(&T) -> R) -> R { f(x) }
+pub fn thread__with_borrow<T, R>(x: &RefCell<T>, f: impl FnOnce(&T) -> R) -> R { let held = x.borrow(); f(&held.v[0]) }
+pub fn thread__with_borrow_mut<T, R>(x: &RefCell<T>, f: impl FnOnce(&mut T) -> R) -> R { let mut held = x.borrow_mut(); f(&mut held.v[0]) }
+
 #[pointer]
 pub struct Ref<T> { v: Vec<T>, lent: Vec<i64> }
 impl<T> Drop for Ref<T> { fn drop(&mut self) { std__lend(&self.lent, -1); self.v.forget__(); self.lent.forget__(); } }

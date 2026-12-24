@@ -1843,7 +1843,7 @@ static bool reads_param(Item *fn,const MirFunc *f,int i) {
 }
 static bool holds_ends(CG *g,Text t);
 static bool only_reads(CG *g,Item *fn,int i) {
-    if (!g->mir || !fn->body || fn->swaps || fn->is_extern_c || fn->is_no_mangle || fn->generic_count || fn->ensures_count || i>=fn->param_count || i>31) return false;
+    if (!g->mir || !fn->body || fn->swaps || (fn->is_no_mangle && !fn->is_extern_c) || fn->generic_count || fn->ensures_count || i>=fn->param_count || i>31) return false;
     if (g->own_glue && fn->params[i].type && fn->params[i].type->kind!=TY_REF && one_only(g,type(g,fn->params[i].type))) return false;  /* its `drop` runs in there */
     if (fn->params[i].type && fn->params[i].type->kind!=TY_REF && holds_ends(g,type(g,fn->params[i].type))) return false;  /* others see when the end of a channel goes */
     struct MirOf *m=mir_entry(g,fn); uint32_t bit=(uint32_t)1<<i;
@@ -2361,6 +2361,10 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
             return unit();
         }
         if (eq(n,"reverse")) { line(g,"clack_vec_reverse(&%s);",s); return unit(); }
+        if (eq(n,"extend") && e->args[0]->kind==EXPR_METHOD_CALL && e->args[0]->of_range && e->args[0]->arg_count==1 && e->args[0]->args[0]->kind==EXPR_INT && !e->args[0]->args[0]->int_val && !managed(g,et)) {  /* copied from where it is */
+            Expr *of=e->args[0]->callee?e->args[0]->callee:e->args[0]->lhs; Value from=deref(g,expr(g,of,x.type));
+            if (eq(from.type,x.type)) { Text part=fresh(g); line(g,"ClackVec %s = %s;",part,from.code); line(g,"clack_vec_append(&%s, &%s);",s,part); return unit(); }
+        }
         if (eq(n,"extend") || eq(n,"append")) {
             Value from=expr(g,e->args[0],x.type);
             bool lent=from.type && *from.type=='&';
@@ -4437,6 +4441,7 @@ static Value expr_here(CG *g,Expr *e,Text want) {
     case EXPR_INT: case EXPR_CHAR: {
         if (open_itself(want) && e->int_val>127) want=NULL;  /* a small number fits every type it may turn out to be, this one is an i64 */
         Text t=e->kind==EXPR_CHAR?"char":(e->num_suffix && integer(e->num_suffix))?e->num_suffix:integer(want)?want:integer(h)?h:"i64";
+        if (t==want && open_itself(t)) { Open *o=open_number(g,(int)strtol(t+4,NULL,10)); if (o) o->otherwise=e->kind==EXPR_CHAR?"char":"i64"; }  /* where nothing else tells, it is what a number is */
         if (e->int_val<0 && !uns(t) && !wide(t) && !g->minus) error(g,e->span,fmt(g,"this number does not fit into %s; write `: u64` or end it with `u64`",t));
         return val(t,literal(g,e->int_val,t));
     }
@@ -4487,6 +4492,7 @@ static Value expr_here(CG *g,Expr *e,Text want) {
             Text rhs=hint(g,e->rhs);
             if (integer(rhs)) left=rhs;
         }
+        if (cmp && clack_is_find(e->lhs) && !own_method(g,e->lhs->method_name,true) && (clack_some_or_none(e->rhs) || option(hint(g,e->rhs)))) left="Option<usize>";
         Value a=reading(g,e->lhs,left,still(g,e->rhs));
         Text right=e->op==TOK_SHL || e->op==TOK_SHR || serde_type(user_type(g,a.type),"Value")?NULL:a.type;
         Value b=reading(g,e->rhs,right,true);
@@ -4512,7 +4518,7 @@ static Value expr_here(CG *g,Expr *e,Text want) {
         if (!e->arg_count) return unit();
         Text args="",types="";
         Value *parts=arena_alloc(&g->mem,sizeof(*parts)*(size_t)e->arg_count);
-        for (int i=0;i<e->arg_count;i++) parts[i]=part(g,e->args[i],arg(g,want,i));
+        for (int i=0;i<e->arg_count;i++) { Text to=arg(g,want,i); parts[i]=part(g,e->args[i],to?to:clack_is_find(e->args[i]) && !own_method(g,e->args[i]->method_name,true)?"Option<usize>":NULL); }
         for (int i=e->arg_count;i-->0;) if (parts[i].movable || one_only(g,parts[i].type)) parts[i]=transfer(g,parts[i]); else parts[i].code=duplicate(g,parts[i].type,parts[i].code);
         for (int i=0;i<e->arg_count;i++) { args=join_arg(g,args,parts[i].code); types=join_arg(g,types,parts[i].type); }
         return tmp(g,canon(g,fmt(g,"Tuple<%s>",types)),fmt(g,"{ %s }",args));
@@ -4815,6 +4821,17 @@ static Text signature(CG *g,Item *fn,Text owner) {
     }
     return fmt(g,"%s %s(%s)",ctype(g,ret_type(g,fn,owner)),symbol(g,fn,owner),*args?args:"void");
 }
+/* C only lends what it calls a function with, and releases it itself. A parameter that is changed, kept or given away in there is a copy. */
+static void own_params(CG *g,Item *fn) {
+    int i=fn->param_count;
+    for (Binding *p=g->params;p;p=p->next) {
+        if (--i<0 || !managed(g,p->val.type) || only_reads(g,fn,i)) continue;
+        if (one_only(g,p->val.type)) { error(g,fn->params[i].span,fmt(g,"C only lends a `%s`, and there is one of it: it has a `drop`. Take a `&` to it",p->val.type)); continue; }
+        Text n=fresh(g);
+        line(g,"%s %s = %s;",ctype(g,p->val.type),n,duplicate(g,p->val.type,p->val.code));
+        p->val.code=n; p->val.param=false; track(g,p->val);
+    }
+}
 static void emit_once(CG *g,Item *fn,Text owner) {
     if (g->header && (!fn->is_pub || !fn->is_extern_c || !fn->is_no_mangle)) return;
     g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->stop_mark=NULL; g->stop_label=NULL; g->lends=g->lends_from=NULL; g->births=0; g->written=false; g->return_vars=NULL; g->return_born=0; g->in_here=false; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
@@ -4832,6 +4849,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     line(g,"%s%s {",seen,sig); g->indent++;
     size_t top=g->out->len;
     for (Binding *p=g->params;p;p=p->next) if (!fn->is_extern_c && !p->val.seen) track(g,p->val);
+    if (fn->is_extern_c) own_params(g,fn);
     if (!empty(g->ret)) line(g,"%s cl_result = {0};",ctype(g,g->ret));
     for (int i=0;i<fn->requires_count;i++) assertion(g,fn->requires_clauses[i],MIR_REQUIRE,"requires");
     bool needs_old=false;
@@ -4848,13 +4866,32 @@ static void emit_once(CG *g,Item *fn,Text owner) {
         Text a=param_type(g,&fn->params[0],owner)+1; Value x=lookup(g->vars,fn->params[0].name),y=lookup(g->vars,fn->params[1].name);
         if (!empty(a)) line(g,"%s cl_kept = *%s; *%s = *%s; *%s = cl_kept;",storage(g,a),x.code,x.code,y.code,y.code);
     }
+    if (fn->is_cell && fn->per_thread) {
+        Text t=starts(g->ret,"&")?g->ret+1:g->ret,end=fmt(g,"%s__end",symbol(g,fn,owner)); bool drops=managed(g,t);
+        if (drops) sb_printf(&g->protos,"static void %s(void *);\n",end);
+        line(g,"static _Thread_local %s cl_cell; static _Thread_local char cl_there;",storage(g,t));
+        line(g,"if (cl_there != 1) {"); g->indent++;
+        line(g,"if (cl_there) clack_panic(\"a thread_local! is used while it is made\", %s);",loc(g,fn->body));
+        line(g,"cl_there = 2;");
+        line(g,"cl_cell = %s;",transfer(g,eval(g,operand(fn->body->tail_expr),t)).code);
+        line(g,"cl_there = 1;");
+        if (drops) line(g,"clack_at_thread_end(%s, &cl_cell);",end);
+        g->indent--; line(g,"}");
+        line(g,t==g->ret?"return clack_str_clone(cl_cell);":"return &cl_cell;"); g->indent--; line(g,"}\n");
+        if (drops) {
+            line(g,"static void %s(void *cl_x) {",end); g->indent++;
+            drop(g,val(t,fmt(g,"(*(%s *)cl_x)",storage(g,t))));
+            g->indent--; line(g,"}\n");
+        }
+        return;
+    }
     if (fn->is_cell) {
-        Text t=g->ret+(starts(g->ret,"&mut ")?5:1);
+        Text t=g->ret+(starts(g->ret,"&mut ")?5:starts(g->ret,"&")?1:0);  /* a `&String` is the text itself */
         line(g,"static %s cl_cell; static int64_t cl_once;",storage(g,t));
         line(g,"if (clack_once_first(&cl_once)) {"); g->indent++;
         line(g,"cl_cell = %s;",transfer(g,eval(g,operand(fn->body->tail_expr),t)).code);
         line(g,"clack_once_done(&cl_once);"); g->indent--; line(g,"}");
-        line(g,"return &cl_cell;"); g->indent--; line(g,"}\n");
+        line(g,t==g->ret?"return clack_str_clone(cl_cell);":"return &cl_cell;"); g->indent--; line(g,"}\n");
         return;
     }
     g->return_mark=g->drops;

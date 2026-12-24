@@ -1,0 +1,3 @@
+// write! / f.write_str inside a package: CL3011 "write_str" is private (built-in items are not pub for packages).
+pub struct E;
+impl std::fmt::Display for E { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "no entry") } }

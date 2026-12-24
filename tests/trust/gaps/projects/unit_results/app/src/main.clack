@@ -1,0 +1,1 @@
+fn main() { println!("{:?} {:?} {:?} {:?} {}", lib::a(1), lib::a(-1), lib::b(1), lib::c(-1), lib::d(1)); }

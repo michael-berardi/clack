@@ -1,0 +1,15 @@
+mod a; mod b;
+use a::Node;
+use a::Show;
+struct Pending { x: i64 }
+mod inner { pub struct Pending { pub y: String } impl Pending { pub fn y(&self) -> &str { &self.y } } pub fn make() -> Pending { Pending { y: "in".to_string() } } }
+fn all(v: &[Node], w: &Vec<b::Node>) -> usize { v.len() + w.len() }
+fn main() {
+    let n = Node::new(); let m = b::Node::new();
+    println!("{:?} {:?} {:?} {:?}", n, m, n.state(), m.state());
+    println!("{} {}", n.show(), b::Show::show(&m));
+    println!("{} {}", serde_json::to_string(&n.state()).unwrap(), serde_json::to_string(&m.state()).unwrap());
+    match m.state() { b::State::On { why } => println!("{}", why), b::State::Idle => {} }
+    if let a::State::On(i) = n.state() { println!("{}", i); }
+    println!("{} {} {}", Pending { x: 3 }.x, inner::make().y(), all(&[n], &vec![m]));
+}

@@ -567,6 +567,7 @@ struct Item {
     char *module;           /* the path of the module it is in; NULL for the root */
     int package;            /* the package it is in; 0 for the project itself */
     char *c_name;           /* functions: the C symbol of a #[no_mangle] one */
+    bool for_types;         /* generic.c made it, for certain types: one for both `&String` and `&str` */
     char *link_name;        /* a C function known by another name there; its texts, bytes and callbacks are passed as C does */
     bool is_method;
     char **generics;
@@ -631,6 +632,7 @@ struct Item {
     bool is_mut_static;     /* `static mut` */
     struct Item *cell;      /* static: the function that lends the one value of it, which is made when it is first asked for */
     bool gives_own;         /* what it returns holds no reference to `self`, whatever `T` and `Self::Item` are */
+    bool per_thread;        /* in `thread_local!`: each thread has a value of its own; also of the function that lends it */
     bool is_cell;           /* that function: its body is `{ &make() }` */
     bool is_called;         /* a C function of the library: only what is called is declared */
     bool check_only;        /* a generic function with stand-ins for its parameters: it is checked, and not compiled */
@@ -665,6 +667,7 @@ typedef struct ModuleAst {
     bool forbid_unsafe;
     bool serde;             /* it names serde_json */
     bool abstract;     /* it has type parameters, traits or the like: generic.c has work to do */
+    bool per_thread;        /* it has a thread_local!, which is written with the library */
     int callables;     /* how many `Fn(..)` are in it that are not written out */
 } ModuleAst;
 
@@ -741,6 +744,11 @@ bool clack_keeps(const char *method);     /* a method of the library that puts w
 bool clack_consumes(const char *method);  /* one that takes its receiver */
 /* Which parameters are closures that are written out where the function is called, for the functions of these modules. */
 void clack_closure_params(Arena *a, ModuleAst **m, int count);
+/* `text.find("=")` is a position, or -1, where a number is wanted, and an Option as in Rust everywhere else. */
+bool clack_is_find(const Expr *e);
+bool clack_some_or_none(const Expr *e);
+/* What `block->stmts[at]` names is used as an Option further on. */
+bool clack_used_as_option(const Expr *block, int at);
 /* Writes e out as plain code if it is a chain or gives a closure to the library or calls one. False when it is something else. */
 bool clack_expand(const ClosureEnv *env,Expr *e);
 Expr *clack_hold(const ClosureEnv *env,Expr *closure,bool mut,Stmt ***lets,int *count);
@@ -796,6 +804,8 @@ typedef struct MirLocal {
     bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
     bool peek;              /* a copy read out of a place: nothing is owed for it until it is taken from there */
+    int once;               /* `let x;`: the local that is used up when x gets its value, plus one */
+    bool gate;              /* .. and that is one of those */
     TypeExpr *full;         /* the whole type, with what a container holds, where it is known; type_name leaves that out */
     Span span;
 } MirLocal;

@@ -1,0 +1,5 @@
+extern "C" { #[axiom] fn call_taker(); }
+// C only lends the String of an extern "C" function, but moving it out is accepted without a word: freed here and by C again.
+#[no_mangle]
+pub extern "C" fn taker(text: String) -> i64 { let kept = text; kept.len() as i64 }
+fn main() { unsafe { call_taker() }; println!("fine"); }

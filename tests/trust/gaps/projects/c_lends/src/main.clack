@@ -1,0 +1,11 @@
+extern "C" { #[axiom] fn call_all(); }
+struct Kept { text: String }
+fn eat(text: String) -> i64 { let own = text; own.len() as i64 }
+#[no_mangle] pub extern "C" fn reads(text: String) -> i64 { text.len() as i64 }
+#[no_mangle] pub extern "C" fn moves(text: String) -> i64 { let kept = Kept { text }; eat(kept.text) }
+#[no_mangle] pub extern "C" fn grows(mut text: String) -> i64 { text.push_str(" and longer than it was before, by a lot"); text.len() as i64 }
+#[no_mangle] pub extern "C" fn gives(text: String) -> String { text }
+#[no_mangle] pub extern "C" fn either(text: String, take: bool) -> i64 { if take { return eat(text); } text.len() as i64 }
+#[no_mangle] pub extern "C" fn shadows(text: String) -> i64 { let text = text.clone() + "!"; text.len() as i64 }
+#[no_mangle] pub extern "C" fn list(mut all: Vec<String>) -> i64 { let last = all.pop().unwrap(); all.push(last.clone()); all.push(last); all.len() as i64 }
+fn main() { unsafe { call_all() }; let mine = "of the program".to_string(); println!("{} {}", unsafe { moves(mine.clone()) }, unsafe { gives(mine) }); }
