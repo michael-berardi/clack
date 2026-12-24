@@ -75,6 +75,8 @@ char *arena_strdup(Arena *a, const char *s) {
     return s ? arena_strndup(a, s, strlen(s)) : NULL;
 }
 
+size_t arena_used(const Arena *a) { size_t all=0; for (ArenaBlock *b=a->head;b;b=b->next) all+=b->cap; return all; }
+
 void arena_free(Arena *a) {
     while (a->head) {
         ArenaBlock *b = a->head;

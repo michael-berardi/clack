@@ -33,6 +33,7 @@ void *arena_alloc(Arena *a, size_t size);
 char *arena_strdup(Arena *a, const char *s);
 char *arena_strndup(Arena *a, const char *s, size_t n);
 void arena_free(Arena *a);
+size_t arena_used(const Arena *a);
 
 /* ---- Dynamic String Buffer ---- */
 typedef struct StrBuf {
@@ -524,6 +525,7 @@ struct Expr {
     TypeExpr *known;       /* what generic.c found it to be */
     TypeExpr *parted;      /* of a match: the whole type of what it looks at, as later stages have it */
     bool as_plain;         /* a number that is matched behind a `&`: `known` is the reference, and later stages have the number */
+    bool reads_out;        /* a closure `|k| *k` or `|&k| k` */
     bool owned_copy;       /* given where a value of its own is asked for: where it is a reference, a copy of what it refers to is made there */
     struct Site *site;     /* and what it stands for */
     struct Item *means;    /* the method that is called, where generic.c knows it */
@@ -561,7 +563,7 @@ struct Stmt {
     Expr *let_init;
     bool let_mut;
     bool guards_end;  /* mir.c: what its temporaries borrowed or locked is given back when it is over, whatever it made */
-    bool whole;            /* a `let` for what a chain goes over: its temporaries last as long as the chain */
+    bool whole;            /* a `let` for what a chain goes over, or for an argument of a call that is written out: its temporaries last as long as that */
     Expr *expr;
     bool has_semi;
     Item *item;
@@ -623,6 +625,7 @@ struct Item {
     bool gives_inner;       /* generic.c: by its types, no argument is lent by what it returns; only what is found in one can be */
     bool for_types;         /* generic.c made it, for certain types: one for both `&String` and `&str` */
     char *link_name;        /* a C function known by another name there; its texts, bytes and callbacks are passed as C does */
+    int number;             /* mir.c: its place among all_fns, plus one */
     bool is_method;
     char **generics;
     int generic_count;
@@ -878,6 +881,7 @@ typedef struct MirLocal {
     bool behind_claim;      /* a part of what such a name refers to */
     bool claims;            /* a name that a pattern gives, of what is a reference by its type: code generation sees whether it is a pointer */
     bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */
+    bool only_looked;       /* a name of a pattern while the condition of its arm is worked out: nothing can be taken out of it yet */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
     bool refers;            /* what is copied into it here is a reference in Rust: `Some(x)` of an `x` that is a `window` */
     bool taken_out;         /* `&x` in a pattern: a copy in Rust, too */

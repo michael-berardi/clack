@@ -775,6 +775,7 @@ static Elem kept(X *x,Elem v,const char *base) {
 /* `lent`: the closure gets a `&` to the value, which stands here for itself. */
 static void bind(X *x,const Param *p,Pattern *q,int refs,Elem v,bool lent,const Subst **s) {
     for (;q->kind==PAT_REF;q=q->subpats[0]) refs++;
+    bool through=lent && !refs;  /* `|(a, _)|` of what is lent looks at the parts */
     if (lent && refs) refs--;
     if (q->kind==PAT_TUPLE && q->sub_count==2 && v.two) {
         for (int i=0;i<2;i++) bind(x,NULL,q->subpats[i],0,v.two[i],false,s);
@@ -791,6 +792,7 @@ static void bind(X *x,const Param *p,Pattern *q,int refs,Elem v,bool lent,const 
     }
     Expr *e=value_of(x,v);
     while (refs-->0) e=un(x,TOK_STAR,e,false);
+    if (through && !v.two && q->kind!=PAT_IDENT) e=un(x,TOK_AMP,e,false);
     q=copy_pattern(x,q,s);
     put(x,STMT_LET,q,t,e);
 }
@@ -1377,7 +1379,7 @@ static int gives(Expr *e) {
 /* `let mut it = v.iter();` that `next()` and the like are called on later: a list of what is still to come, the next one last. */
 static const char *const steps[]={"next","peek","next_if","next_back","by_ref","as_str",NULL};
 static bool steps_on(X *x,Expr *e,void *name) {
-    if (e->kind==EXPR_CLOSURE && e->task) return within(x,e->rhs,steps_on,name);
+    if (e->kind==EXPR_CLOSURE) return within(x,e->rhs,steps_on,name);
     return e->kind==EXPR_METHOD_CALL && one_of(e->method_name,steps) && is_var(receiver(e),name);
 }
 /* 2: a copy of a list that is turned round, as clack_hold_chain makes one. */
@@ -1655,7 +1657,8 @@ static bool expand_entry(const ClosureEnv *v,Expr *e) {
     if (!on || on->kind!=EXPR_METHOD_CALL || !eq(on->method_name,"entry") || on->arg_count!=1 || !from_library(x,on) || e->arg_count!=!eq(e->method_name,"or_default")) return false;
     char *map=fresh(x,"map"),*key=fresh(x,"key"),*slot=fresh(x,"value");
     Expr *lent_it=un(x,TOK_AMP,receiver(on),true); lent_it->span=on->span;
-    let(x,map,false,NULL,lent_it); let(x,key,false,NULL,on->args[0]);
+    let(x,map,false,NULL,lent_it); x->cur->stmts[x->cur->stmt_count-1]->whole=true;  /* a guard it goes through is there until all of this is done */
+    let(x,key,false,NULL,on->args[0]); x->cur->stmts[x->cur->stmt_count-1]->whole=true;
     Expr *value=NULL,*none=block(x),*cur=x->cur;
     if (eq(e->method_name,"or_insert") && !simple(e->args[0])) { char *k=fresh(x,"value"); let(x,k,false,NULL,e->args[0]); value=id(x,k); }
     x->cur=none;
@@ -1834,7 +1837,7 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
         } else {
             char *n=fresh(x,p->name); TypeExpr *t=p->type; x->self=self; t=copy_type(x,t); x->self=NULL;
             if (i<off && p->self_ref) a=un(x,TOK_AMP,refers?un(x,TOK_STAR,a,false):a,p->self_mut);
-            let(x,n,p->is_mut && !p->self_ref,t && t->kind!=TY_INFER && !(library && i<off)?t:NULL,a); to=id(x,n);
+            let(x,n,p->is_mut && !p->self_ref,t && t->kind!=TY_INFER && !(library && i<off)?t:NULL,a); x->cur->stmts[x->cur->stmt_count-1]->whole=true; to=id(x,n);  /* what is made for an argument lasts as long as the statement with the call, as in Rust */
         }
         *one=(Subst){p->name,to,s,false}; s=one;
     }

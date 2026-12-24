@@ -1355,7 +1355,7 @@ static void loop_by_next(G *g, Expr *e) {
     ADD(match_->arms, match_->arm_count, some); ADD(match_->arms, match_->arm_count, none);
     body->tail_expr = match_; again->then_branch = body; again->invariant_expr = loop->invariant_expr;
     e->kind = EXPR_BLOCK;
-    ADD(e->stmts, e->stmt_count, let_stmt(g, "it__", true, loop->for_iter));
+    Stmt *over = let_stmt(g, "it__", true, loop->for_iter); over->whole = true; ADD(e->stmts, e->stmt_count, over);  /* a guard in there lasts as long as the loop */
     e->tail_expr = again;
 }
 static T *field_of(G *g, T *t, const char *n) {
@@ -3788,9 +3788,15 @@ static void captures(G *g, Kept *k) {
         c->lent = !e->moves && c->how != MOVE && !shared && !(c->type && c->type->kind == TY_REF);
     }
 }
+static bool reads_out(const Expr *e) {
+    const Pattern *p = e->closure_param_count == 1 ? e->closure_params[0].pat : NULL; const Expr *b = e->rhs; bool star = p && p->kind == PAT_IDENT;
+    if (p && p->kind == PAT_REF) p = p->subpats[0];
+    if (star) b = b && b->kind == EXPR_UNARY && b->op == TOK_STAR ? b->rhs : NULL;
+    return p && p->kind == PAT_IDENT && b && b->kind == EXPR_IDENT && b->path_len < 2 && eq(b->str_val, p->name);
+}
 /* The closure becomes its struct with what it captured, and its body the method. */
 static void keep(G *g, Expr *e, Kept *k) {
-    Body b = {.k = k, .put = true}; Span at = e->span; Item *fn = NEW(Item);
+    Body b = {.k = k, .put = true}; Span at = e->span; Item *fn = NEW(Item); bool out = reads_out(e);
     fn->in_unsafe = k->e->in_unsafe; fn->kind = ITEM_FN; fn->span = at; fn->is_pub = true; fn->module = k->it->module; fn->package = k->it->package; fn->check_only = k->it->check_only;
     if (k->pointer && k->count) { error(g, at, "CL3003", fmt(g, "this closure uses `%s` from around it, and an `fn` has nothing around it", k->all[0].of ? k->all[0].of : k->all[0].name), "Take a `Box<dyn Fn(..)>`, or an `impl Fn(..)`."); return; }
     Expr *body = node(g, EXPR_BLOCK, at); body->tail_expr = operand(e);
@@ -3807,7 +3813,7 @@ static void keep(G *g, Expr *e, Kept *k) {
     T *ret = settled(g, k->sig->inner); fn->ret_type = !ret || is_open(ret) || (ret->kind == TY_TUPLE && !ret->arg_count) ? NULL : conc(g, ret);
     if (!fn->ret_type) { Stmt *s = NEW(Stmt); s->kind = STMT_EXPR; s->expr = body->tail_expr; s->has_semi = true; s->span = at; ADD(body->stmts, body->stmt_count, s); body->tail_expr = NULL; }
     fn->body = body; ADD(g->fns, g->fn_count, fn);
-    T *known = e->known; memset(e, 0, sizeof(*e)); e->span = at; e->known = known;
+    T *known = e->known; memset(e, 0, sizeof(*e)); e->span = at; e->known = known; e->reads_out = out;
     if (k->pointer) { fn->name = fn->c_name = unique(g, NULL, "closure__"); fn->source_name = "a closure"; show_as(g, fn->name, fn->source_name); to_name(g, e, NULL, fn->name); return; }
     fn->name = fn->c_name = "call__"; fn->source_name = "call__"; fn->is_method = true; fn->target_ref = k->type;
     Item *im = owner_impl(g, k->it->name); ADD(im->methods, im->method_count, fn);
