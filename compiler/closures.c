@@ -969,7 +969,11 @@ static Chain *chain(X *x,Expr *e) {
             if (eq(e->method_name,"into_keys")) e->method_name=e->str_val="keys";
             bool every=eq(e->method_name,"iter_mut") && !x->loops && is_map(x,receiver(e));
             if (every || eq(e->method_name,"values_mut")) {  /* one key after another, and what is there */
-                char *k=fresh(x,"key"); Expr *on=receiver(e),*it=un(x,TOK_AMP,two(x,EXPR_INDEX,TOK_EOF,copy(x,on,NULL),un(x,TOK_AMP,id(x,k),false)),true);
+                char *k=fresh(x,"key"); Expr *on=receiver(e);
+                if (!is_place(on)) {  /* `v.as_object_mut().unwrap().iter_mut()`: asked for once */
+                    char *n=fresh(x,"map"); before(x,n,true,NULL,on); x->home->ahead->stmts[x->home->ahead->stmt_count-1]->whole=true; Expr *name=id(x,n); name->known=on->known; on=name;
+                }
+                Expr *it=un(x,TOK_AMP,two(x,EXPR_INDEX,TOK_EOF,copy(x,on,NULL),un(x,TOK_AMP,id(x,k),false)),true);
                 if (every) { Expr *both=mk(x,EXPR_TUPLE); ADD(x->a,both->args,both->arg_count,un(x,TOK_AMP,id(x,k),false)); ADD(x->a,both->args,both->arg_count,it); it=both; }
                 c->from=method(x,on,"keys",NULL,NULL); append(c,stage(x,MAP,lambda(x,k,it)));
             }
@@ -1112,6 +1116,11 @@ static void loops(X *x,Chain *c,Stage *s,End *end) {
     Expr *from=c->from,*of=lent_list(x,from); Span was=x->at; x->at=c->at;
     if (of && !is_place(of)) {  /* `f().iter()`: what f gave stays until the whole expression is done */
         char *n=fresh(x,"list"); let(x,n,false,NULL,seen_there(x,of)); x->cur->stmts[x->cur->stmt_count-1]->whole=true; from=method(x,id(x,n),"iter",NULL,NULL);
+    } else if (from->kind==EXPR_METHOD_CALL && eq(from->method_name,"iter_mut") && !from->arg_count && from_library(x,from) && receiver(from) && !is_place(receiver(from))) {  /* `f().iter_mut()`: the same */
+        Expr *on=receiver(from); char *n=fresh(x,"list");
+        if (on->kind==EXPR_METHOD_CALL && !on->arg_count && eq(on->method_name,"deref_mut")) on=un(x,TOK_STAR,on,false);
+        if (on->kind==EXPR_INDEX || on->kind==EXPR_FIELD || (on->kind==EXPR_UNARY && on->op==TOK_STAR)) on=un(x,TOK_AMP,on,true);  /* the list behind a guard, not a copy of it */
+        let(x,n,true,NULL,on); x->cur->stmts[x->cur->stmt_count-1]->whole=true; Expr *name=id(x,n); name->known=on->known; from=method(x,name,"iter_mut",NULL,NULL);
     }
     keep_text(x,from);
     char *v=fresh(x,"item"); Expr *b=block(x);

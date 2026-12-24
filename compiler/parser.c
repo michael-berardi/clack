@@ -1395,6 +1395,12 @@ static void statement(Parser *p, Expr *e) {
         if (eat(p, TOK_COLON)) s->let_type = parse_type(p);
         if (eat(p, TOK_EQ)) s->let_init = expression(p);
         else {  /* `let x;`: what is put there later says the type */
+            bool names = s->let_pat->kind == PAT_TUPLE && !s->let_type;
+            for (int i = 0; names && i < s->let_pat->sub_count; ++i) names = s->let_pat->subpats[i]->kind == PAT_IDENT;
+            if (names && s->let_pat->sub_count && kind(p) == TOK_SEMI) {  /* `let (a, b);`: one after the other */
+                for (int i = 0; i < s->let_pat->sub_count; ++i) { Stmt *one = let(p, s->let_pat->subpats[i], NULL, s->let_pat->subpats[i]->span); APPEND(p, e->stmts, e->stmt_count, one); }
+                p->module->abstract = true; take(p); return;
+            }
             if (s->let_pat->kind != PAT_IDENT) fail(p, "expected `=` and an initializer");
             p->module->abstract |= !s->let_type;
         }
@@ -1503,6 +1509,9 @@ static Expr *array(Parser *p) {
         } else {
             if (eat(p, TOK_COMMA)) arguments(p, e, TOK_RBRACKET);
             else expect(p, TOK_RBRACKET);
+            int lists = 0;  /* `[&["a", "b"], more]`: what the other is says how long they may be */
+            for (int i = 0; i < e->arg_count; ++i) lists += e->args[i]->kind == EXPR_UNARY && e->args[i]->op == TOK_AMP && e->args[i]->rhs && e->args[i]->rhs->kind == EXPR_ARRAY_LIT;
+            if (lists && lists < e->arg_count) p->module->abstract = true;
         }
     }
     return finish(p, e);
@@ -2599,6 +2608,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
             by_range(p, e);
             if (!strcmp(e->method_name, "split") && e->arg_count == 1 && e->args[0]->kind == EXPR_CLOSURE) library_name(p, "split_by__");  /* perhaps of a list */
             if (!strcmp(e->method_name, "rev") || !strcmp(e->method_name, "next_back")) library_name(p, "from_end__");
+            if (!strcmp(e->method_name, "next_back")) p->module->abstract = true;
             if (left->kind == EXPR_RANGE && e->arg_count == 1 && !strcmp(e->method_name, "contains")) return finish(p, in_range(p, left, e->args[0]));
             finish(p, e);
             if (is_part(left) && changes_part(e->method_name)) { if (left->of_range) { e->callee = lent_part(p, left); if (e->lhs) e->lhs = e->callee; } else through_part(p, left); }
@@ -2619,6 +2629,39 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         e = node(p, EXPR_TRY, left->span);
         e->lhs = left;
     }
+    return finish(p, e);
+}
+
+/* The left side of `(a, b.c, _) = ..` as a pattern of new names; what is to be put where goes to `puts`, in order. */
+static Pattern *taken_apart(Parser *p, Expr *to, Expr *puts) {
+    if (to->kind == EXPR_IDENT && to->str_val && to->path_len < 2 && !strcmp(to->str_val, "_")) return plain_pattern(p, NULL, false, to->span);
+    if (to->kind == EXPR_TUPLE || to->kind == EXPR_ARRAY_LIT) {
+        Pattern *all = NEW(p, Pattern);
+        *all = (Pattern){.kind = to->kind == EXPR_TUPLE ? PAT_TUPLE : PAT_SLICE, .span = to->span};
+        for (int i = 0; i < to->arg_count; ++i) {
+            Expr *e = to->args[i]; Pattern *sub;
+            if (e->kind == EXPR_RANGE && !e->lhs && !e->rhs && !e->range_inclusive) { sub = NEW(p, Pattern); *sub = (Pattern){.kind = PAT_REST, .span = e->span}; }
+            else sub = taken_apart(p, e, puts);
+            APPEND(p, all->subpats, all->sub_count, sub);
+        }
+        return all;
+    }
+    char *n = temporary(p, "part");
+    Expr *put = node(p, EXPR_ASSIGN, to->span);
+    put->op = TOK_EQ; put->lhs = to; put->rhs = named(p, n, to->span);
+    if (is_part(to) && !to->of_range) through_part(p, to);
+    Stmt *s = NEW(p, Stmt);
+    *s = (Stmt){.kind = STMT_EXPR, .span = to->span, .expr = finish(p, put), .has_semi = true};
+    APPEND(p, puts->stmts, puts->stmt_count, s);
+    return plain_pattern(p, n, false, to->span);
+}
+/* `(a, b) = (b, a)` is `{ let (x, y) = (b, a); a = x; b = y; }`: all of the right side is there before anything is changed. */
+static Expr *assign_parts(Parser *p, Expr *to, Expr *from) {
+    Expr *puts = node(p, EXPR_BLOCK, to->span), *e = node(p, EXPR_BLOCK, to->span);
+    Pattern *pat = taken_apart(p, to, puts);
+    p->module->abstract = true;  /* the places say the types of the parts */
+    APPEND(p, e->stmts, e->stmt_count, let(p, pat, from, to->span));
+    for (int i = 0; i < puts->stmt_count; ++i) APPEND(p, e->stmts, e->stmt_count, puts->stmts[i]);
     return finish(p, e);
 }
 
@@ -2644,6 +2687,7 @@ static Expr *parse_bp(Parser *p, int min_bp, bool allow_struct, bool statement) 
             e->op = op->kind;
             if (bp == BP_CAST) e->cast_type = type_inner(p, true);
             else e->rhs = expr_bp(p, bp + (bp != BP_ASSIGN), allow_struct);
+            if (op->kind == TOK_EQ && (left->kind == EXPR_TUPLE || left->kind == EXPR_ARRAY_LIT)) { left = assign_parts(p, left, e->rhs); continue; }
             if (bp == BP_ASSIGN && is_part(left) && !left->of_range) through_part(p, left);
             left = finish(p, e);
         }

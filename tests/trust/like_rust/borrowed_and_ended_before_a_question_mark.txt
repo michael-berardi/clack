@@ -1,0 +1,11 @@
+commit
+Ok(101)
+Err("busy")
+rollback
+Ok(6)
+rollback
+Err("used")
+rollback
+Err("read")
+rollback
+Ok(8)

@@ -55,6 +55,11 @@ echo "$decl fn f(p: &P) -> i64 { unsafe { *p.a } } fn main() { let mut n = 1u8; 
 [ "$("$clack" run "$tmp/through.cl" 2>&1 | tr '\n' ' ')" = "7 9 " ] && echo "ok   what an address says is read and written in unsafe" || { echo "FAIL through one"; "$clack" run "$tmp/through.cl"; exit 1; }
 refuse "the address of a variable that is kept" "$handed" "$decl fn main() { let mut n = 1; let p = &mut n as *mut i32; }"
 refuse "the address of a list that is kept" "$handed" "$decl fn main() { let v = vec![1u8]; let p = v.as_ptr(); }"
+len='extern "C" { #[axiom] fn strlen(p: *const u8) -> usize; }'
+refuse "a named address of a list that grows before the call" "$handed" "$len fn main() { let mut a = vec![65u8, 0]; let q = a.as_ptr(); a.push(1); let n = unsafe { strlen(q) }; }"
+refuse "a named address that is used again after the list is gone" "$handed" "$len fn main() { let a = vec![65u8, 0]; let q = a.as_ptr(); let n = unsafe { strlen(q) }; drop(a); let m = unsafe { strlen(q) }; }"
+refuse "a named address of what has another meaning at the call" "$handed" "$len fn main() { let a = b\"abc\\0\"; let q = a.as_ptr(); let a = 1; let n = unsafe { strlen(q) }; println!(\"{}\", a); }"
+"$clack" run "$root/tests/trust/address_named.cl" 2>&1 | diff "$root/tests/trust/address_named.txt" - && echo "ok   a named address that is handed on in the next call" || { echo "FAIL address_named.cl"; exit 1; }
 refuse "the address of a variable that is returned" "$handed" "$decl fn f(n: &mut i32) -> *mut i32 { n as *mut i32 } fn main() {}"
 refuse "a list that is only lent, to be written" CL3008 "$decl fn f(v: &Vec<u8>) { unsafe { set(v.as_mut_ptr(), 1, 1); } } fn main() {}"
 refuse "one to a type that is not there" "no type of this name" "$decl fn f(p: *const Nope) {} fn main() {}"

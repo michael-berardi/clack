@@ -692,6 +692,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     if (eq(want,"&mut &str") && eq(got,"&mut &String") && e->kind==EXPR_UNARY && e->rhs && e->rhs->kind==EXPR_IDENT) return;  /* `swap(&mut a, &mut b)` of two `&String`, whose names hold the text itself */
     if (!strncmp(want,"&&",2) && !strncmp(got,"&&",2)) {  /* `&&w[0]`, of a list of texts */
         const char *a=want,*b=got; while (*a=='&' && *b=='&' && strncmp(a,"&mut ",5) && strncmp(b,"&mut ",5)) a++,b++;
+        if (*a=='[' && !own_length((char *)a) && eq(b,"Vec")) return;  /* `&part` of a `let part = v.as_slice();` */
         if (unknown((char *)b) || ((eq(a,"str") || eq(a,"String")) && (eq(b,"str") || eq(b,"String")))) return;
     }
     if (!strncmp(want,"&mut &[",7) && !own_length(want+6) && eq(got,"&mut &Vec")) return;  /* `&mut &v[1..]` */
@@ -834,6 +835,16 @@ static char *as_slices(Sema *s,char *a,char *b) {
     char *x=a && !strncmp(a,"&[",2)?strrchr(a,';'):NULL,*y=b && !strncmp(b,"&[",2)?strrchr(b,';'):NULL;
     if (!x || (y && !strcmp(x,y)) || !b || strncmp(a,b,(size_t)(x-a)) || (!y && strcmp(b+(x-a),"]"))) return a;
     size_t n=(size_t)(x-a); a=arena_strndup(s->a,a,n+1); a[n]=']'; return a;
+}
+/* What generic.c found to be a `&[T]`, next to the `&[T; 2]` a: the same T, without a length. */
+static char *lent_slice(Sema *s,const Expr *e,char *a,char *b) {
+    bool star=e->kind==EXPR_UNARY && e->op==TOK_STAR;  /* `*x` of a `&&[T]`, which is seen as a `&[T]` there */
+    const TypeExpr *t=e->known; while (t && t->kind==TY_INFER) t=t->inner;
+    if (!t || (t->kind!=TY_REF && !star) || t->is_mut || !a || strncmp(a,"&[",2) || !strrchr(a,';')) return b;
+    if (t->kind==TY_REF) t=t->inner;
+    while (t && t->kind==TY_INFER) t=t->inner;
+    if (!t || t->kind!=TY_SLICE) return b;
+    size_t n=(size_t)(strrchr(a,';')-a); a=arena_strndup(s->a,a,n+1); a[n]=']'; return a;
 }
 static char *joined(Sema *s,char *a,char *b) {
     if (eq(b,"!")) return a;
@@ -1601,20 +1612,27 @@ static Found resolve(Sema *s,Item **items,int n,Expr *e,const char *name) {
     s->known[at]=k; s->known_hash[at]=h; s->known_count++;
     return k->found;
 }
-/* The library function a `use std::...;` of this module brings in under the name written here, by its full path. */
+/* What a `use std::..;` calls `first` in a module, by its full path; also one that `use super::*;` brings along. */
+static char *library_led(Sema *s,const char *here,const char *first,int hops) {
+    int count; Item **uses=uses_in(s,here,-1,&count);
+    for (int star=0;star<2;star++) for (int i=0;i<count;i++) {
+        Item *u=uses[i]; const char *path=u->use_path,*tail=last(path); char *found;
+        if (star?!eq(tail,"*"):!eq(u->name,first)) continue;
+        if (!strncmp(path,"std::",5)) { if (!star) return (char *)path; continue; }
+        if (!hops || tail-path<3) continue;
+        if (!module_at(s,u->module,arena_strndup(s->a,path,(size_t)(tail-path-2)),8,&found)) continue;
+        char *full=library_led(s,found,star?first:tail,hops-1); if (full) return full;
+    }
+    return NULL;
+}
+/* The library function that a name written here is by such a `use`. */
 static char *library_import(Sema *s,Expr *e) {
     const char *here=s->fn?s->fn->module:s->mod_name,*first=ename(e);
     if (!e || e->names_item || !first) return NULL;
     if (e->path_len>1) first=e->path_segs[0];
-    int count; Item **uses=uses_in(s,here,-1,&count);
-    for (int i=0;i<count;i++) {
-        Item *u=uses[i];
-        if (!eq(u->name,first) || strncmp(u->use_path,"std::",5)) continue;
-        char *full=u->use_path;
-        for (int k=1;k<e->path_len;k++) full=join_path(s,full,e->path_segs[k]);
-        if (clack_is_library_fn(full)) return full;
-    }
-    return NULL;
+    char *full=library_led(s,here,first,4);
+    for (int k=1;full && k<e->path_len;k++) full=join_path(s,full,e->path_segs[k]);
+    return full && clack_is_library_fn(full)?full:NULL;
 }
 /* From here on the expression names this item and nothing else: later stages go by the item's own name. */
 static void rewrite(Sema *s,Expr *e,Item *found,const char *name) {
@@ -1885,6 +1903,10 @@ static void raw_argument(Sema *s,Expr **arg,TypeExpr *to) {
         return;
     }
     if (!to || (!to->raw && to->kind!=TY_REF)) return;
+    for (Expr *way=*arg;to->raw && way && way->kind==EXPR_IF && way->else_branch;) {  /* `if v.is_empty() { null_mut() } else { v.as_mut_ptr() }`: each way by itself */
+        Expr *ends[]={way->then_branch,way->else_branch}; for (int i=0;i<2;i++) if (ends[i] && (ends[i]->kind==EXPR_BLOCK || ends[i]->kind==EXPR_UNSAFE) && ends[i]->tail_expr) raw_argument(s,&ends[i]->tail_expr,to);
+        way=way->else_branch->kind==EXPR_IF?way->else_branch:NULL; if (!way) return;
+    }
     Expr *in=*arg,*cast=NULL;
     for (bool on=true;on && in;) {  /* `.cast()` says what it points to, and the declaration does that */
         Expr *under=in->kind==EXPR_METHOD_CALL?in->callee?in->callee:in->lhs:NULL;
@@ -1982,7 +2004,9 @@ static char *call(Sema *s,Expr *e) {
     bool io=io_path(target)||io_path(e);  /* as written: naming the function rewrites the path */
     bool vague=false;
     bool before=s->contract && !method && e->arg_count==1 && target && target->path_len<2 && eq(name,"old");  /* the contract's word, whatever the program calls its own */
-    Item *f=method?e->of_lists?NULL:e->means && eq(e->means->name,name)?e->means:named_method(s,name,recv,&vague):macro || before?NULL:named_fn(s,target?target:e,name,true),*ext=NULL;
+    bool of_local=false;  /* what a name of this function holds is called, whatever functions there are */
+    if (!method && !macro && target && target->kind==EXPR_IDENT && target->path_len<2 && !target->names_item) for (Binding *b=s->env;b && !of_local;b=b->next) of_local=eq(b->name,name);
+    Item *f=method?e->of_lists?NULL:e->means && eq(e->means->name,name)?e->means:named_method(s,name,recv,&vague):macro || before || of_local?NULL:named_fn(s,target?target:e,name,true),*ext=NULL;
     if (f && !method && f->is_method && f->param_count && f->params[0].is_self && e->arg_count==f->param_count && target->path_len>1) {  /* `Type::method(x, ..)` is `x.method(..)` */
         char *owner=target->path_segs[target->path_len-2];
         e->handed_over|=target->handed_over;
@@ -2161,6 +2185,7 @@ static bool hold_closure(Sema *s,Expr *e,int i) {
     memcpy(all,e->stmts,sizeof(*all)*(size_t)i); memcpy(all+i,lets,sizeof(*all)*(size_t)n); memcpy(all+i+n,e->stmts+i,sizeof(*all)*(size_t)(e->stmt_count-i));
     e->stmts=all; e->stmt_count+=n; return true;
 }
+#include "addresses.h"
 static char *block(Sema *s,Expr *e) {
     Binding *save=s->env;
     Expr *around=s->here; struct Looping *loops=s->loop; Item *fn=s->fn; char *self=s->self;
@@ -2174,6 +2199,7 @@ static char *block(Sema *s,Expr *e) {
     char *t="()";
     for (int i=0;i<e->stmt_count;i++) {
         Stmt *st=e->stmts[i]; if (!st) continue;
+        if (st->kind==STMT_LET && address_handed(s,e,i)) { i--; continue; }
         if (st->kind==STMT_LET && st->let_init && st->let_init->kind==EXPR_CLOSURE && hold_closure(s,e,i)) st=e->stmts[i];
         if (st->kind==STMT_LET) {
             wanted(st->let_init,st->let_type);
@@ -2427,6 +2453,7 @@ static char *infer(Sema *s,Expr *e) {
             b=visit(s,e->args[i]);
             if (!i) a=b;
             else if (e->kind==EXPR_ARRAY_LIT) {
+                if (unknown(b)||unknown(deref(b))) b=lent_slice(s,e->args[i],a,b);
                 a=as_slices(s,a,b);
                 check_type(s,e->args[i],a,b);
             }
@@ -2653,7 +2680,8 @@ static Item *closure_taker(void *at,Expr *e,char **type,bool *refers) {
     if (!f || !f->takes_closure) return NULL;
     *type=self_type(s,f); return f;
 }
-static void closure_named(void *at,Expr *e) { if (named_fn(at,e,ename(e),true)) e->handed_over=true; }
+static void closure_named(void *at,Expr *e) { if (e->path_len<2 && !e->names_item && bound(at,ename(e))) return;  /* a closure that a name of this function holds */
+    if (named_fn(at,e,ename(e),true)) e->handed_over=true; }
 static Item *closure_here(void *at) { return ((Sema *)at)->fn; }
 /* `for x in o` and `.. in o.iter()` of an Option or a Result: a loop over a list of one or none. */
 static void over_option(Sema *s,Expr *e) {

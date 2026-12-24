@@ -1,0 +1,8 @@
+Status { model: Step { done: true, detail: "Go" }, ready: true }
+Readiness { ready: true, detail: "mine" }
+Status { model: Step { done: true, detail: "ok" }, ready: true }
+Status { model: Step { done: true, detail: "ok" }, ready: true }
+Step { done: true, detail: "ok" }
+Step { done: true, detail: "in" }
+Status { model: Step { done: false, detail: "no" }, ready: false }
+Status { model: Step { done: false, detail: "Go" }, ready: false }

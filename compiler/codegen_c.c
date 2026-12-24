@@ -4049,6 +4049,8 @@ static Value text_out(CG *g,Expr *e,Expr *end,Text *expected) {
     if (open) {
         Expr *of=end->kind==EXPR_UNARY && end->op==TOK_AMP && !end->is_mut_ref?operand(end):NULL; bool part=of && of->kind==EXPR_METHOD_CALL && eq(of->method_name,"slice");
         Text t=part?place_type(g,operand(of)):NULL; while (t && *t=='&') t++;
+        if (end->kind==EXPR_IDENT && !end->names_item) { t=lookup(g->vars,path(g,end)).type; if (t && !eq(t,"String")) t=NULL; }  /* a name that has the text itself */
+        if (end->kind==EXPR_UNARY && end->op==TOK_STAR && said_ref(end) && operand(end)->kind==EXPR_IDENT && !operand(end)->names_item && eq(lookup(g->vars,path(g,operand(end))).type,"&String")) t="String";  /* `let u = &t; *u` of a t that is a text */
         if (gives_view(end) || string(t)) *expected="String";
     }
     Value tail=eval(g,end,*expected);
@@ -4085,6 +4087,15 @@ static bool lasts_on(CG *g,Expr *init,Value rhs,Drop *before) {
     }
     return false;
 }
+/* What a function gives is never the address of a variable of its own. The borrow checker refuses the programs that ask for it; this
+ * is for a copy that was made here of what the program only refers to. */
+static void stays_here(CG *g,Value x,Expr *e) {
+    if (!x.code || !x.type || *x.type!='&' || strncmp(x.code,"&(",2)) return;
+    size_t n=strlen(x.code); if (strncmp(x.code+2,"cl_t",4) && strncmp(x.code+2,"v_",2)) return;
+    for (size_t i=2;i+1<n;i++) if (!isalnum((unsigned char)x.code[i]) && x.code[i]!='_' && x.code[i]!='.') return;  /* or of a part of one */
+    if (g->lasting && eq(x.code,fmt(g,"&(%s)",g->lasting))) return;  /* `&41` */
+    error(g,e->span,fmt(g,"this reference, `%s`, is to a copy that ends here; give the name it comes from its type first",x.type));
+}
 static Value block(CG *g,Expr *e,Text expected) {
     if (!e) return unit();
     if (e->here) return here_block(g,e,expected);
@@ -4108,6 +4119,8 @@ static Value block(CG *g,Expr *e,Text expected) {
             if (!t && !g->fn->generic_count && clack_gives_ref(st->let_init)) t="&_";
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && (st->let_pat->text==TEXT_VIEW || ((st->let_mut || st->let_pat->is_mut) && !g->fn->generic_count)) && as_itself(t) && said_text(st->let_init)) t="String";  /* a name that is given others later: what those are in may end before it */
             Value rhs=st->let_init?eval(g,st->let_init,t):tmp(g,prefer(t,"i64"),NULL);
+            if (st->let_init && eq(rhs.type,"&String") && rhs.code && !strncmp(rhs.code,"&(",2)) for (Drop *d=g->drops;d && d!=first;d=d->next)  /* the name has the text, which would end with the block a pointer to it can leave */
+                if (d->tmp && eq(d->value.type,"String") && eq(rhs.code,fmt(g,"&(%s)",d->value.code))) { rhs=d->value; break; }
             alone=st->let_init && lasts_on(g,st->let_init,rhs,first) && !has_refs(g,behind_type(g,rhs.type),0);
             if (st->let_type && st->let_init && known(t) && !empty(t) && empty(rhs.type)) rhs=tmp(g,t,NULL);  /* `let x: T = panic!(..)` does not get here */
             if (!st->let_type && st->let_init && (st->let_mut || (st->let_pat && st->let_pat->is_mut))) rhs=adapt(g,rhs,as_kept(g,st->let_init,rhs.type),st->let_init);
@@ -4168,6 +4181,7 @@ static Value block(CG *g,Expr *e,Text expected) {
          * its backing storage. Only the tail escapes this lexical block. */
         if (empty(expected)) { discard(g,tail); tail=unit(); }
         if (!empty(tail.type)) {
+            if (e==g->fn->body && !g->probing && !g->in_here && !g->dead) stays_here(g,tail,end?end:e);
             bool given=tail.given;
             tail=managed(g,tail.type)?transfer(g,tail):local(g,tail.type,tail.code);
             tail.movable=managed(g,tail.type); tail.given=given;
@@ -4419,9 +4433,18 @@ static bool gives_part(Expr *e) {
     }
     return false;
 }
+/* Whether an arm gives a text of its own, `format!(..)` or `p.name`: then all of them do, also one that found a text in a list. A name may be
+ * that of a reference, so it tells nothing. */
+static bool gives_own_text(const Expr *e) {
+    while (e && (e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && e->tail_expr) e=e->tail_expr;
+    if (!e) return false;
+    if (e->kind==EXPR_IF) return e->else_branch && (gives_own_text(e->then_branch) || gives_own_text(e->else_branch));
+    if (e->kind==EXPR_MATCH) { for (int i=0;i<e->arm_count;i++) if (gives_own_text(e->arms[i].body)) return true; return false; }
+    return (e->kind==EXPR_MACRO_CALL || e->kind==EXPR_METHOD_CALL || e->kind==EXPR_CALL || e->kind==EXPR_FIELD) && eq(e->resolved_type,"String") && !e->window;
+}
 static Value branch(CG *g,Expr *e,Text want) {
     bool match=e->kind==EXPR_MATCH; MatchArm *arms=e->arms;
-    if ((!want || eq(want,"&_") || eq(want,"&String")) && gives_view(e)) want="String";  /* each arm gives the text itself: a pointer to a part would be to what ends with its arm */
+    if ((!want || eq(want,"&_") || eq(want,"&String")) && (gives_view(e) || (want!=g->ret && gives_own_text(e)))) want="String";  /* each arm gives the text itself: a pointer to a part would be to what ends with its arm */
     else if (match && eq(want,"&_") && gives_part(e)) want=NULL;
     if (!match && !e->else_branch) want="()";
     Value out=unit(),matched=unit();
@@ -4914,15 +4937,6 @@ static Value loop(CG *g,Expr *e,Text want) {
     out.movable=managed(g,out.type); out=track(g,out);
     if (out.movable) g->drops->tmp=true;
     return out;
-}
-/* What a function gives is never the address of a variable of its own. The borrow checker refuses the programs that ask for it; this
- * is for a copy that was made here of what the program only refers to. */
-static void stays_here(CG *g,Value x,Expr *e) {
-    if (!x.code || !x.type || *x.type!='&' || strncmp(x.code,"&(",2)) return;
-    size_t n=strlen(x.code); if (strncmp(x.code+2,"cl_t",4) && strncmp(x.code+2,"v_",2)) return;
-    for (size_t i=2;i+1<n;i++) if (!isalnum((unsigned char)x.code[i]) && x.code[i]!='_') return;
-    if (g->lasting && eq(x.code,fmt(g,"&(%s)",g->lasting))) return;  /* `&41` */
-    error(g,e->span,fmt(g,"this reference, `%s`, is to a copy that ends here; give the name it comes from its type first",x.type));
 }
 static void do_return(CG *g,Value x) {
     if (g->probing) g->probed=both(g,g->probed,x.type);
@@ -5536,6 +5550,18 @@ static bool said_text(const Expr *e) {
     if (t) { if (t->kind!=TY_REF || t->is_mut) return false; t=t->inner; while (t && t->kind==TY_INFER) t=t->inner; return t && t->kind==TY_NAMED && (eq(t->name,"String") || eq(t->name,"str")); }
     return e && e->resolved_type && (eq(e->resolved_type,"&String") || eq(e->resolved_type,"&str"));
 }
+static bool all_places(const Expr *e);
+/* The same for the last value of a block, of which `end` statements come before: a name of the block is what it was given there. */
+static bool all_places_of(const Expr *e,int end,const Expr *last) {
+    const Expr *named=last; while (named && named->kind==EXPR_UNARY && (named->op==TOK_AMP || named->op==TOK_STAR)) named=named->rhs?named->rhs:named->lhs;
+    if (named && named->kind==EXPR_IDENT) for (int i=end-1;i>=0;i--) {
+        const Stmt *st=e->stmts[i]; const Pattern *p=st && st->kind==STMT_LET?st->let_pat:NULL;
+        if (!p || p->kind!=PAT_IDENT || !eq(p->name,named->str_val)) continue;
+        if (st->let_mut || p->is_mut) return false;  /* it holds the text itself, see block() */
+        return st->let_init && all_places_of(e,i,st->let_init);
+    }
+    return all_places(last);
+}
 /* Whether each branch gives a reference to a place that has a name, or a part of one, and none to a value that ends with the branch. */
 static bool all_places(const Expr *e) {
     if (!e || eq(e->resolved_type,"!")) return true;
@@ -5543,11 +5569,7 @@ static bool all_places(const Expr *e) {
     case EXPR_IDENT: case EXPR_PATH: case EXPR_FIELD: case EXPR_INDEX: case EXPR_STR: case EXPR_RETURN: case EXPR_BREAK: case EXPR_CONTINUE: return true;
     case EXPR_UNARY: { const Expr *of=e->rhs?e->rhs:e->lhs; return of && (e->op==TOK_AMP || e->op==TOK_STAR) && all_places(of); }
     case EXPR_BLOCK: case EXPR_UNSAFE: { const Expr *last=e->tail_expr; if (!last && e->stmt_count) { const Stmt *st=e->stmts[e->stmt_count-1]; last=st && st->kind==STMT_EXPR && !st->has_semi?st->expr:NULL; }
-        if (last && last->kind==EXPR_IDENT) for (int i=0;i<e->stmt_count;i++) {  /* a `let mut` of this block holds the text itself, see block() */
-            const Stmt *st=e->stmts[i]; const Pattern *p=st && st->kind==STMT_LET?st->let_pat:NULL;
-            if (p && p->kind==PAT_IDENT && (st->let_mut || p->is_mut) && eq(p->name,last->str_val)) return false;
-        }
-        return all_places(last); }
+        return all_places_of(e,e->stmt_count,last); }
     case EXPR_IF: return all_places(e->then_branch) && all_places(e->else_branch);
     case EXPR_MATCH: for (int i=0;i<e->arm_count;i++) if (!all_places(e->arms[i].body)) return false; return true;
     default: return false;
