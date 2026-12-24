@@ -1,0 +1,5 @@
+x q
+y q
+z q
+w 1 q
+B_BAD B u
