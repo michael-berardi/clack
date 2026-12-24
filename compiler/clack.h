@@ -666,6 +666,8 @@ struct Item {
     bool is_unconfined;
     bool is_pure;
     bool is_test;
+    bool is_unsafe;         /* `unsafe fn`: called in an unsafe block only */
+    bool is_start;          /* runs before `main`: from a static in the section of the initializers */
     bool is_bench;
     bool is_no_mangle;
     bool is_axiom;

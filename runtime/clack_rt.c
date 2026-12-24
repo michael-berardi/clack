@@ -3999,6 +3999,14 @@ void clack_rt_init(int argc, char **argv) {
 #endif
 }
 
+void clack_rt_early(int argc, char **argv) {
+#if defined(__APPLE__) || defined(__GLIBC__)
+    clack_rt_init(argc, argv);
+#else
+    (void)argc; (void)argv;  /* only these two give them to what runs before main */
+#endif
+}
+
 ClackVec clack_env_args(void) {
     ClackVec args = clack_vec_new(sizeof(ClackString));
     for (int i = 0; i < rt_argc; ++i) push_string(&args, clack_str_from_cstr(rt_argv[i]));

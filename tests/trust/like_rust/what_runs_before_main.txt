@@ -1,0 +1,2 @@
+before main 0
+42 Some(["set", "early"])

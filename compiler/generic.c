@@ -2259,6 +2259,31 @@ static void first(G *g, Expr *e, T *t) {
 /* `text.find("=")`, and that as a number: the position, or -1. */
 static bool found_text(Expr *e) { return clack_is_find(e) && text(plain(callee(e)->known)); }
 static T *position(G *g, Expr *e) { return e->known = named(g, "i64", 0, NULL, NULL); }
+/* Whether a path, or another type that is a text to the later stages, is part of this one. */
+static bool has_paths(G *g, T *t, int depth) {
+    t = resolve(t); if (!t || depth > 8) return false;
+    if (textual(g, t)) return true;
+    if (t->inner && has_paths(g, t->inner, depth + 1)) return true;
+    if (t->kind == TY_NAMED && !eq(t->name, "Option") && !eq(t->name, "Result") && !eq(t->name, "Vec")) return false;
+    for (int i = 0; i < t->arg_count; ++i) if (has_paths(g, t->args[i], depth + 1)) return true;
+    return false;
+}
+/* `a == b` of an option, a list, a tuple or a result with a path in it: a function of the library compares it part by part. */
+static bool same_by_parts(G *g, Expr *e, T *a, T *b) {
+    T *t = plain(a); const char *f = is(t, "Option") ? "same_option__" : is(t, "Result") ? "same_result__" : element(t) ? "same_list__" : NULL;
+    if (t && t->kind == TY_TUPLE && t->arg_count > 1 && t->arg_count < 7) f = fmt(g, "same_%d__", t->arg_count);
+    if (!f || !has_paths(g, t, 0)) return false;
+    Expr *of = moved(g, e), *parts[] = {of->lhs, of->rhs}, *call = NULL; T *types[] = {a, b};
+    for (int i = 0; i < 2; ++i) {
+        T *at = resolve(types[i]); Expr *x = parts[i];
+        if (at->kind != TY_REF) { x = unary(g, TOK_AMP, false, x); x->known = ref(g, types[i], false); }
+        for (; at->kind == TY_REF && resolve(at->inner)->kind == TY_REF; at = resolve(at->inner)) { x = unary(g, TOK_STAR, false, x); x->known = at->inner; }
+        if (!call) call = call_expr(g, name_expr(g, f, of->span), x, of->span); else ADD(call->args, call->arg_count, x);
+    }
+    struct Site *s = of->site; bool other = of->op == TOK_NEQ;
+    *e = other ? *unary(g, TOK_BANG, false, call) : *call; e->span = of->span; e->site = s;
+    return true;
+}
 static T *binary(G *g, Expr *e, T *want) {
     if (e->op == TOK_ANDAND || e->op == TOK_OROR) { T *b = named(g, "bool", 0, NULL, NULL); infer(g, e->lhs, b); infer(g, e->rhs, b); return b; }
     bool compare = e->op >= TOK_EQEQ && e->op <= TOK_GE, assign = e->kind == EXPR_ASSIGN, shift = e->op == TOK_SHL || e->op == TOK_SHR || e->op == TOK_SHLEQ || e->op == TOK_SHREQ;
@@ -2293,6 +2318,10 @@ static T *binary(G *g, Expr *e, T *want) {
         return compare ? named(g, "bool", 0, NULL, NULL) : assign ? unit(g) : l;
     }
     b = infer(g, e->rhs, shift || !number(l) ? NULL : l);
+    if (e->op == TOK_EQEQ || e->op == TOK_NEQ) {
+        meet(g, plain(b), l);
+        if (same_by_parts(g, e, a, b)) return infer_any(g, e, want);
+    }
     if (!shift) {
         T *r = plain(b);
         if (!native(r) && !compare && number(l)) {  /* `2.0 * v` */
@@ -2358,7 +2387,7 @@ static T *macro(G *g, Expr *e, T *want) {
         if (e->arg_count > 1) {
             T *a = plain(e->args[0]->known), *b = plain(e->args[1]->known); meet(g, b, a);
             Found f;
-            if (!native(a) && type_item(g, a) && find_method(g, a, "eq", named(g, "PartialEq", 1, b, NULL), &f)) {  /* `assert!(a == b)` */
+            if ((!native(a) && type_item(g, a) && find_method(g, a, "eq", named(g, "PartialEq", 1, b, NULL), &f)) || (!type_item(g, a) && has_paths(g, a, 0))) {  /* `assert!(a == b)` */
                 Expr *same_ = node(g, EXPR_BINARY, e->span); same_->op = eq(n, "assert_eq") ? TOK_EQEQ : TOK_NEQ; same_->lhs = e->args[0]; same_->rhs = e->args[1];
                 infer(g, same_, NULL);
                 Expr **rest = NULL; int count = 0; ADD(rest, count, same_);
@@ -4592,6 +4621,35 @@ static void write_generics(StrBuf *b, Item *it, const char *trait) {
     for (int i = 0; i < it->generic_count; ++i) sb_printf(b, "%s%s", i ? ", " : "<", it->generics[i]);
     sb_printf(b, "%s {\n", it->generic_count ? ">" : "");
 }
+/* A type that derives its `==` and has a path in it. */
+static bool holds_paths(G *g, Item *it) {
+    for (int i = 0; i < it->field_count; ++i) if (has_paths(g, it->fields[i].type, 0)) return true;
+    for (int i = 0; i < it->variant_count; ++i) {
+        EnumVariant *v = &it->variants[i];
+        for (int k = 0; k < v->tuple_count; ++k) if (has_paths(g, v->tuple_types[k], 0)) return true;
+        for (int k = 0; k < v->struct_field_count; ++k) if (has_paths(g, v->struct_fields[k].type, 0)) return true;
+    }
+    return false;
+}
+static void write_eq(StrBuf *b, Item *it) {
+    write_generics(b, it, "PartialEq"); sb_push_str(b, "fn eq(&self, other: &Self) -> bool { ");
+    if (it->kind == ITEM_STRUCT) { sb_push_str(b, "true"); for (int i = 0; i < it->field_count; ++i) sb_printf(b, " && &self.%s == &other.%s", it->fields[i].name, it->fields[i].name); }
+    else {
+        sb_push_str(b, "match self { ");
+        for (int i = 0; i < it->variant_count; ++i) {
+            EnumVariant *v = &it->variants[i]; int n = v->tuple_count ? v->tuple_count : v->struct_field_count;
+            for (int side = 0; side < 2; ++side) {
+                sb_printf(b, "%s::%s", it->name, v->name);
+                for (int k = 0; k < n; ++k) { sb_push_str(b, k ? ", " : v->tuple_count ? "(" : " { "); if (!v->tuple_count) sb_printf(b, "%s: ", v->struct_fields[k].name); sb_printf(b, "%c%d", side ? 'q' : 'p', k); }
+                sb_printf(b, "%s => %s", !n ? "" : v->tuple_count ? ")" : " }", side ? "true" : "match other { ");
+            }
+            for (int k = 0; k < n; ++k) sb_printf(b, " && p%d == q%d", k, k);
+            sb_push_str(b, it->variant_count > 1 ? ", _ => false }, " : " }, ");
+        }
+        sb_push_str(b, "}");
+    }
+    sb_push_str(b, " } }\n");
+}
 static void write_default(StrBuf *b, Item *it) {
     write_generics(b, it, "Default"); sb_push_str(b, "fn default() -> Self { ");
     if (it->kind == ITEM_ENUM) { for (int i = 0; i < it->variant_count; ++i) if (it->variants[i].is_default) sb_printf(b, "%s::%s", it->name, it->variants[i].name); }
@@ -4882,6 +4940,7 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
         }
         if (derives(it, "PartialOrd")) write_order(&b, it, false);
         if (derives(it, "Ord")) write_order(&b, it, true);
+        if (derives(it, "PartialEq") && !it->is_text && holds_paths(g, it)) write_eq(&b, it);
         if (derives(it, "Hash") && !it->is_text && trait_named(g, "Hashed__std")) write_hash(&b, it);
         ModuleAst *m = b.len ? read_items(g, b.data, b.len, it->span) : NULL;
         for (int k = 0; m && k < m->item_count; ++k) { for (int q = 0; q < m->items[k]->method_count; ++q) { Item *f = m->items[k]->methods[q]; f->module = it->module; f->package = it->package; f->source_name = f->name; } m->items[k]->generic_count = it->generic_count; add_impl(g, m->items[k]); if (!it->generic_count) for (int q = 0; q < m->items[k]->method_count; ++q) { Item *f = m->items[k]->methods[q]; f->is_method = true; f->name = f->c_name = unique(g, it->name, f->name); Item *o = owner_impl(g, it->name); ADD(o->methods, o->method_count, f); ADD(g->fns, g->fn_count, f); work(g, f, named(g, it->name, 0, NULL, NULL)); } }

@@ -1301,6 +1301,30 @@ static void item_macro(Parser *p, Item ***list, int *count) {
     }
     eat(p, TOK_SEMI);
 }
+static Expr *call_of(Parser *p, Expr *callee, Span at);
+/* `#[link_section = ".init_array"] static F: extern "C" fn() = f;`: the system calls what is in this section before `main`. A static has no
+ * section here, so a function of its own calls it, which the C compiler puts there. */
+static void starts_program(Parser *p, const Item *it, Item ***list, int *count) {
+    static const char *const sections[] = {"__mod_init_func", ".init_array", ".CRT$XCU", ".ctors"};
+    bool early = false;
+    for (int i = 0; it->kind == ITEM_STATIC && i < it->attr_count; ++i)
+        for (int k = 0; k < 4 && it->attrs[i].arg && !strcmp(it->attrs[i].name, "link_section"); ++k) early |= strstr(it->attrs[i].arg, sections[k]) != NULL;
+    if (!early) return;
+    if (!it->value_type || it->value_type->kind != TY_FN) {
+        diag_add(p->diags, DIAG_ERROR, "CL2001", it->span, "what runs before `main` is one function: `static NAME: extern \"C\" fn() = name;`", NULL);
+        return;
+    }
+    Item *fn = NEW(p, Item);
+    fn->kind = ITEM_FN;
+    fn->span = it->span;
+    fn->is_start = true;
+    fn->name = temporary(p, "start");
+    fn->body = node(p, EXPR_BLOCK, it->span);
+    Expr *called = named(p, it->name, it->span);
+    APPEND(p, p->module->callees, p->module->callee_count, called);
+    fn->body->tail_expr = call_of(p, called, it->span);
+    APPEND(p, *list, *count, fn);
+}
 /* The next item of a list, unless it is left out or is a macro. */
 static void next_item(Parser *p, Item ***list, int *count, bool foreign) {
     if (eat(p, TOK_SEMI)) return;
@@ -1322,6 +1346,7 @@ static void next_item(Parser *p, Item ***list, int *count, bool foreign) {
     if (macro) { skip_attributes(p); item_macro(p, list, count); return; }
     Item *it = item(p, foreign);
     APPEND(p, *list, *count, it);
+    starts_program(p, it, list, count);
 }
 static void items_until_end(Parser *p, Item ***list, int *count) {
     while (kind(p) != TOK_EOF) next_item(p, list, count, false);
@@ -2564,7 +2589,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
     if (op == TOK_LPAREN) {
         e = node(p, EXPR_CALL, left->span);
         e->callee = left;
-        if (left->kind == EXPR_IDENT) APPEND(p, p->module->callees, p->module->callee_count, left);
+        if (left->kind == EXPR_IDENT || left->kind == EXPR_PATH) APPEND(p, p->module->callees, p->module->callee_count, left);
         int before = p->exits;
         arguments(p, e, TOK_RPAREN);
         const char *f = left->path_len ? left->path_segs[left->path_len - 1] : left->kind == EXPR_IDENT ? left->str_val : NULL;
@@ -2931,7 +2956,7 @@ static Item *item(Parser *p, bool foreign) {
     bool contract = it->requires_count || it->ensures_count;
     it->is_pub = visibility(p);
     if (kind(p) == TOK_IDENT && text_is(look(p, 0), "async")) { take(p); it->is_async = true; }  /* it runs when it is called, or when it is waited for: later_ in generic.c */
-    eat(p, TOK_UNSAFE);
+    it->is_unsafe = eat(p, TOK_UNSAFE);
     if (kind(p) == TOK_CONST && look(p, 1)->kind == TOK_FN) take(p);
     it->is_extern_c = foreign;
     if (eat(p, TOK_EXTERN)) {

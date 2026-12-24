@@ -6050,6 +6050,9 @@ static void bench_runner(CG *g) {
     line(g,"return 0;");
 }
 static void entry(CG *g) {
+    int starts_=0;
+    for (int i=0;i<g->p->fn_count;i++) if (g->p->all_fns[i]->is_start)
+        line(g,"__attribute__((constructor)) static void clack_start%d(int argc, char **argv) { clack_rt_early(argc, argv); %s(); }",starts_++,symbol(g,g->p->all_fns[i],NULL));
     if (g->opt->staticlib_mode) return;
     Item *main_fn=function(g,"main");
     if (!main_fn && !g->opt->emit_bench_runner && !g->opt->emit_test_runner) {
