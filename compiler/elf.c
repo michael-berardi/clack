@@ -408,10 +408,10 @@ static bool relocate(Link *l, int obj, const Sect *s, uint8_t *out) {
             if (far < 0 || far >= 1 << 24) return refuse(l, "too many variables of a thread", s->name);
             switch (type) {
             case R_AARCH64_TLSDESC_ADR_PAGE21: case R_AARCH64_TLSDESC_LD64_LO12: case R_AARCH64_TLSDESC_ADD_LO12: case R_AARCH64_TLSDESC_CALL:
-                /* adrp x0; ldr x1, [x0]; add x0, x0; blr x1: a number in two halves, and nothing twice. */
+                /* adrp x0; ldr xN, [x0]; add x0, x0; blr xN: a number in two halves, and nothing twice. */
                 if (type == R_AARCH64_TLSDESC_ADR_PAGE21 && (op & 0x9f00001fu) == 0x90000000u) op = 0xd2a00000u | (uint32_t)(far >> 16) << 5;
-                else if (type == R_AARCH64_TLSDESC_LD64_LO12 && (op & 0xffc003ffu) == 0xf9400001u) op = 0xf2800000u | (uint32_t)(far & 0xffff) << 5;
-                else if (type == R_AARCH64_TLSDESC_ADD_LO12 ? (op & 0xffc003ffu) == 0x91000000u : type == R_AARCH64_TLSDESC_CALL && op == 0xd63f0020u) op = 0xd503201fu;
+                else if (type == R_AARCH64_TLSDESC_LD64_LO12 && (op & 0xffc003e0u) == 0xf9400000u) op = 0xf2800000u | (uint32_t)(far & 0xffff) << 5;
+                else if (type == R_AARCH64_TLSDESC_ADD_LO12 ? (op & 0xffc003ffu) == 0x91000000u : type == R_AARCH64_TLSDESC_CALL && (op & 0xfffffc1fu) == 0xd63f0000u) op = 0xd503201fu;
                 else return refuse(l, "an unknown instruction", s->name);
                 break;
             case R_AARCH64_TLSLE_ADD_TPREL_HI12: op = (op & ~0x003ffc00u) | (uint32_t)(far >> 12) << 10; break;
