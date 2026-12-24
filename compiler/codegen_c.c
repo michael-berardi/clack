@@ -23,7 +23,7 @@ typedef struct Drop {
 } Drop;
 typedef struct Glue {
     Text type, name;
-    bool clone;
+    int clone;
     struct Glue *next;
 } Glue;
 typedef struct Binding {
@@ -71,6 +71,7 @@ typedef struct {
     bool lent;  /* the pattern at hand is matched against something lent with `&mut`: its names are references into that */
     bool whole; /* the postconditions still read the parameters: nothing is moved out of a variable */
     bool dead;  /* after a `return` or `break`: nothing from here to the end of this C block is reached */
+    bool own_glue;  /* some type has a `drop` or a `clone` of its own */
     bool lent_tmp;  /* something may point to a temporary of this statement */
     bool unwinds;
     bool calls;     /* the function calls another one of the program */
@@ -513,6 +514,7 @@ static Text aggregate(CG *g,Text t,Item *it) {
         }
         sb_push_str(&b,"    } u;\n");
     } else if (it) fields(g,&b,it->fields,it->field_count,"    ");
+    if (it && it->on_drop) sb_push_str(&b,"    bool cl_live;\n");  /* it was made, and not moved: `drop` has to run */
     sb_push_str(&b,"};\n\n");
     sb_push_str(&g->types,b.data); sb_free(&b);
     d->complete=true; d->busy=false; d->at=g->types.len;
@@ -613,20 +615,40 @@ static bool managed(CG *g,Text t) {
     }
     return user_type(g,t)!=NULL;
 }
-static Text glue(CG *g,Text t,bool clone);
-static Text duplicate(CG *g,Text t,Text code) {
+enum { DROP, CLONE, LOOK };  /* LOOK: a copy that nobody but the compiler asked for. It has no `drop` to run, and no `clone` of the program is called for it */
+static Text glue(CG *g,Text t,int clone);
+/* What a type has of its own for `drop` (or `clone`), or one of the types in it. */
+static bool part_has(CG *g,Text t,bool clone,int deep);
+static bool fields_have(CG *g,StructField *f,int n,bool clone,int deep) { for (int i=0;i<n;i++) if (!f[i].is_ghost && part_has(g,type(g,f[i].type),clone,deep+1)) return true; return false; }
+static bool part_has(CG *g,Text t,bool clone,int deep) {
+    if (!g->own_glue || !t || deep>12 || *t=='&') return false;
+    if (strchr(t,'<')) { for (int i=0;arg(g,t,i);i++) if (part_has(g,arg(g,t,i),clone,deep+1)) return true; return false; }
+    Item *it=user_type(g,t); if (!it) return false;
+    if ((clone?it->on_clone:it->on_drop) || fields_have(g,it->fields,it->field_count,clone,deep)) return true;
+    for (int i=0;i<it->variant_count;i++) { EnumVariant *v=&it->variants[i];
+        for (int j=0;j<v->tuple_count;j++) if (part_has(g,type(g,v->tuple_types[j]),clone,deep+1)) return true;
+        if (fields_have(g,v->struct_fields,v->struct_field_count,clone,deep)) return true; }
+    return false;
+}
+/* There is one of it, whoever has it: it is moved, and never copied for a new owner. */
+static bool one_only(CG *g,Text t) { return part_has(g,t,false,0); }
+static Text duplicate_as(CG *g,Text t,Text code,int how) {
     if (!managed(g,t)) return code;
-    Text fn=string(t)?"clack_str_clone":eq(t,"Json")?"clack_json_clone":glue(g,t,true);
+    if (how==LOOK && !one_only(g,t) && !part_has(g,t,true,0)) how=CLONE;
+    Text fn=string(t)?"clack_str_clone":eq(t,"Json")?"clack_json_clone":glue(g,t,how);
     return fmt(g,"%s(%s)",fn,code);
 }
+static Text duplicate(CG *g,Text t,Text code) { return duplicate_as(g,t,code,LOOK); }
 static void zero(CG *g,Value v) {
     if (eq(v.type,"Json")) line(g,"%s = NULL;",v.code);
     else line(g,"%s = (%s){0};",v.code,ctype(g,v.type));
 }
 static Item *function(CG *g,Text n);
 /* When `main` is over, the system takes back all memory at once. A release build does not go over it piece by piece first. (What is
- * not optimized does, so that a tool that looks for leaks finds none.) Nothing but memory is ever released here. */
+ * not optimized does, so that a tool that looks for leaks finds none.) Nothing but memory is ever released here, unless a type has a
+ * `drop` of its own. */
 static bool ends_program(CG *g) {
+    if (g->own_glue) return false;
     return g->opt->release_mode && !g->opt->emit_test_runner && g->fn==function(g,"main");
 }
 static void drop(CG *g,Value v) {
@@ -636,18 +658,18 @@ static void drop(CG *g,Value v) {
     else if (eq(v.type,"Json")) line(g,"clack_json_free(%s);",v.code);
     else line(g,"%s(&%s);",glue(g,v.type,false),v.code);
 }
-static void glue_member(CG *g,bool clone,Text t,Text member) {
+static void glue_member(CG *g,int clone,Text t,Text member) {
     if (!managed(g,t)) return;
-    if (clone) line(g,"out.%s = %s;",member,duplicate(g,t,fmt(g,"src.%s",member)));
+    if (clone) line(g,"out.%s = %s;",member,duplicate_as(g,t,fmt(g,"src.%s",member),clone));
     else drop(g,val(t,fmt(g,"src->%s",member)));
 }
-static void glue_fields(CG *g,bool clone,StructField *fields,int count,Text prefix) {
+static void glue_fields(CG *g,int clone,StructField *fields,int count,Text prefix) {
     for (int i=0;i<count;i++) if (!fields[i].is_ghost)
         glue_member(g,clone,type(g,fields[i].type),fmt(g,"%s%s",prefix,ident(g,fields[i].name)));
 }
-static Text glue(CG *g,Text t,bool clone) {
+static Text glue(CG *g,Text t,int clone) {
     for (Glue *p=g->glue;p;p=p->next) if (eq(p->type,t) && p->clone==clone) return p->name;
-    Text name=fmt(g,"cl_%s_%s",clone?"clone":"drop",mangled(g,t)),ct=ctype(g,t);
+    Text name=fmt(g,"cl_%s_%s",clone==LOOK?"look":clone?"clone":"drop",mangled(g,t)),ct=ctype(g,t);
     for (Glue *p=g->glue;p;p=p->next) if (eq(p->name,name)) name=fmt(g,"%s_%d",name,++g->serial);
     Glue *p=arena_alloc(&g->mem,sizeof *p);
     *p=(Glue){t,name,clone,g->glue}; g->glue=p;
@@ -658,11 +680,16 @@ static Text glue(CG *g,Text t,bool clone) {
     int indent=g->indent;
     g->out=&body; g->indent=0;
     line(g,"%s {",sig); g->indent++;
-    if (clone) line(g,"%s out = src;",ct);
-    Text access=clone?"src.":"src->";
     Item *it=user_type(g,t);
+    bool own=clone==CLONE && it && it->on_clone;
+    if (own) line(g,"%s out = %s(&src);",ct,symbol(g,it->on_clone,it->name));
+    else if (clone) line(g,"%s out = src;",ct);
+    if (clone==LOOK && it && it->on_drop) line(g,"out.cl_live = false;");
+    if (!clone && it && it->on_drop) line(g,"if (src->cl_live) { src->cl_live = false; %s(src); }",symbol(g,it->on_drop,it->name));
+    Text access=clone?"src.":"src->";
     bool map=generic(t,"Map") || eq(t,"Map");
-    if (map || generic(t,"Vec") || eq(t,"Vec")) {
+    if (own) {
+    } else if (map || generic(t,"Vec") || eq(t,"Vec")) {
         Text et=elem(g,t),ec=storage(g,et);
         /* An inactive payload or a moved handle is all zeros, not a valid
          * runtime constructor argument (the element size would be zero). */
@@ -674,9 +701,9 @@ static Text glue(CG *g,Text t,bool clone) {
             Text item=map?fmt(g,"(*(%s *)%sentries[i].val)",ec,access):fmt(g,"((%s *)%sdata)[i]",ec,access);
             if (!clone) drop(g,val(et,item));
             else if (map) {
-                line(g,"%s value = %s;",ec,duplicate(g,et,item));
+                line(g,"%s value = %s;",ec,duplicate_as(g,et,item,clone));
                 line(g,"clack_map_set_raw(&out, src.entries[i].key, &value);");
-            } else line(g,"((%s *)out.data)[i] = %s;",ec,duplicate(g,et,item));
+            } else line(g,"((%s *)out.data)[i] = %s;",ec,duplicate_as(g,et,item,clone));
             g->indent--; line(g,"}");
         }
         if (!clone) line(g,"clack_%s_drop(src);",map?"map":"vec");
@@ -758,16 +785,22 @@ static Value fixed(CG *g,Text s,size_t n) {
     v.fixed=true;
     return v;
 }
-static Value copy(CG *g,Value x) {
+static Value copy_as(CG *g,Value x,int how) {
     if (empty(x.type)) return unit();
     if (x.fixed) return x;
-    Value v=tmp(g,x.type,duplicate(g,x.type,x.code)); v.given=x.given;
+    Value v=tmp(g,x.type,duplicate_as(g,x.type,x.code,how)); v.given=x.given;
     return v;
 }
+static Value copy(CG *g,Value x) { return copy_as(g,x,LOOK); }
 /* Detach a value for a new owner. Clone lvalues before destroying the old
  * destination, including on self-assignment and assignments from a field. */
+static bool in_reach(Value x) { return !strchr(x.code,'*') && !strchr(x.code,'(') && !strchr(x.code,'['); }  /* a variable, or a part of one: not something behind a reference */
 static Value transfer(CG *g,Value x) {
     if (!managed(g,x.type) || x.fixed) return x;
+    if (!x.movable && one_only(g,x.type)) {
+        if (!in_reach(x)) error(g,g->fn?g->fn->span:(Span){0},fmt(g,"a `%s` cannot be moved out of what is only borrowed here: it has a `drop`, and there is one of it",x.type));
+        x.movable=true;
+    }
     Drop *top=g->drops;
     if (x.movable && top && top->tmp && !top->label && top->depth==g->indent && top->value.code==x.code) {  /* the newest temporary: it just is the new owner's */
         g->drops=top->next; x.movable=false;
@@ -864,7 +897,7 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
             return x;
         }
         if (!refers_to(g,canon(g,t+strspn(t,"&")),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
-        if (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && e->kind!=EXPR_UNARY)) x=copy(g,x);
+        if (!x.movable && (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && e->kind!=EXPR_UNARY))) x=copy(g,x);
         if (x.fixed || strstr(x.code,"cl_t")) g->lent_tmp=true;
         return val(eq(t,"&_")?fmt(g,"&%s",x.type):t,fmt(g,"&(%s)",x.code));
     }
@@ -934,6 +967,7 @@ static Value reading(CG *g,Expr *e,Text t,bool quiet) {
     Value x=eval(g,e,t);
     if (!t || *t!='&') x=deref(g,x);
     /* What is taken is taken now: what comes after it may give the variable a new value. */
+    if (!x.movable && known(t) && *t!='&' && in_reach(x) && one_only(g,x.type)) x.movable=true;
     if (x.movable && !quiet && !starts(x.code,"cl_t")) { Value v=tmp(g,x.type,x.code); v.given=x.given; zero(g,x); return v; }
     return x.movable || quiet?x:copy(g,x);
 }
@@ -993,6 +1027,7 @@ static Text field_eq(CG *g,Expr *e,Text x,Text y,Text member,Text t) {
 }
 static Text record_eq(CG *g,Expr *e,Text x,Text y,Item *it) {
     Text pred="true";
+    if (it->on_eq) return fmt(g,"%s(&%s, &%s)",symbol(g,it->on_eq,it->name),x,y);
     if (it->kind==ITEM_STRUCT) {
         for (int i=0;i<it->field_count;i++) {
             StructField *f=&it->fields[i];
@@ -1480,6 +1515,7 @@ static bool reads_param(Item *fn,const MirFunc *f,int i) {
 }
 static bool only_reads(CG *g,Item *fn,int i) {
     if (!g->mir || !fn->body || fn->is_extern_c || fn->is_no_mangle || fn->generic_count || fn->ensures_count || i>=fn->param_count || i>31) return false;
+    if (g->own_glue && fn->params[i].type && fn->params[i].type->kind!=TY_REF && one_only(g,type(g,fn->params[i].type))) return false;  /* its `drop` runs in there */
     struct MirOf *m=mir_entry(g,fn); uint32_t bit=(uint32_t)1<<i;
     if (!(m->asked&bit)) { m->asked|=bit; if (reads_param(fn,m->f,i)) m->reads|=bit; }
     return m->reads&bit;
@@ -1575,9 +1611,11 @@ static Value record(CG *g,Expr *e,Item *it,EnumVariant *v,int tag) {
             StructField *f=&it->fields[i];
             int j=0; while (j<e->field_count && !eq(e->fields[j].name,f->name)) j++;
             if (j<e->field_count || f->is_ghost) continue;
-            line(g,"%s.%s = %s;",dest,ident(g,f->name),transfer(g,copy(g,val(type(g,f->type),fmt(g,"%s.%s",from.code,ident(g,f->name))))).code);
+            Value part=val(type(g,f->type),fmt(g,"%s.%s",from.code,ident(g,f->name))); if (!one_only(g,part.type)) part=copy(g,part);
+            line(g,"%s.%s = %s;",dest,ident(g,f->name),transfer(g,part).code);
         }
     }
+    if (it->on_drop) line(g,"%s.cl_live = true;",x.code);
     return x;
 }
 static Value named(CG *g,Expr *e,Text want) {
@@ -1738,7 +1776,10 @@ static Text shows_type(CG *g,Text t) {
     line(g,"%s {",sig); g->indent++;
     line(g,"(void)src;");
     Item *it=user_type(g,t);
-    if (generic(t,"Map")) {
+    if (it && it->on_debug) {
+        line(g,"ClackString own = %s(&src, CLACK_STR(\"\", 0));",symbol(g,it->on_debug,it->name));
+        line(g,"clack_str_push_str(out, own); clack_str_drop(&own);");
+    } else if (generic(t,"Map")) {
         Text et=elem(g,t);
         show_text(g,"{");
         line(g,"for (size_t i = 0, n = 0; i < src.used; ++i) {"); g->indent++;
@@ -1886,7 +1927,7 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
     if (eq(n,"len")) return val("usize",fmt(g,"%s.len",s));
     if (eq(n,"is_empty")) return val("bool",fmt(g,"(%s.len == 0)",s));
     if (eq(n,"iter") || eq(n,"iter_mut") || eq(n,"into_iter")) return x;
-    if (eq(n,"clone")) return copy(g,x);
+    if (eq(n,"clone")) return copy_as(g,x,CLONE);
     if (map && eq(n,"keys")) return tmp(g,"Vec<String>",fmt(g,"clack_map_keys(&%s)",s));
     if (eq(n,"clear")) {
         if (map) { drop(g,x); line(g,"%s = clack_map_new(sizeof(%s));",s,ct); }
@@ -2296,7 +2337,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
     if (string(t)) return string_method(g,e,x,n,want);
     if (eq(t,"Json")) return json_method(g,e,x,n,want);
     if (generic(t,"Vec") || generic(t,"Map")) return container_method(g,e,x,n);
-    if (eq(n,"clone")) return copy(g,x);
+    if (eq(n,"clone")) return copy_as(g,x,CLONE);
     Value done;
     if ((integer(t) || floating(t)) && number_method(g,e,x,n,&done)) return done;
     if (eq(n,"wrapping_neg")) return binary(g,e,TOK_MINUS,val(t,"0"),x,true);
@@ -2632,7 +2673,7 @@ static bool args_change(CG *g,Expr *e,Expr *on,Text t) {
 /* Whether a name for a part of what `from` starts at can stand for that part itself, instead of a copy of it: nothing in `body`, or in the
  * statements of `rest` after number i, may change the one or the other. (The borrow checker lets a copy live on when its source changes.) */
 static bool stands_for(CG *g,Value a,Expr *from,Text name,Expr *body,Expr *rest,int i) {
-    if (g->whole || a.movable || a.fixed || !managed(g,a.type) || g->fn->generic_count || has_refs(g,a.type,0)) return false;
+    if ((in_reach(a) && one_only(g,a.type)) || g->whole || a.movable || a.fixed || !managed(g,a.type) || g->fn->generic_count || has_refs(g,a.type,0)) return false;
     Watch part={name,false,false},whole={NULL,false,true};
     if (!a.seen) {
         Expr *root=start_of(g,from);
@@ -2668,7 +2709,7 @@ static void let_part(CG *g,Text name,Value a) {
     if (name && g->arm && managed(g,a.type)) {
         Watch taken={name,false,true};
         /* Out of a value that is nobody else's it can be taken; otherwise the name stands for it there, or gets a copy. */
-        if (a.movable && !g->guard && changes(g,g->arm,&taken,true)) { name_it(g,name,a,false); return; }
+        if (a.movable && !g->guard && (one_only(g,a.type) || changes(g,g->arm,&taken,true))) { name_it(g,name,a,false); return; }
         if (a.movable && starts(a.code,"cl_t")) a.seen=true;  /* a temporary: the program has no other way to it */
         a.movable=false;
         stands=stands_for(g,a,g->from,name,g->arm,NULL,0) && !(g->guard && !still(g,g->guard));
@@ -2783,6 +2824,7 @@ static bool stays_whole(CG *g,Text name,Expr *block,int i) {
     }
     return true;
 }
+static void end_temporaries(CG *g,Drop *before,Binding *vars,Expr *e);
 static Value block(CG *g,Expr *e,Text expected) {
     if (!e) return unit();
     if (e->kind!=EXPR_BLOCK && e->kind!=EXPR_UNSAFE) return eval(g,e,expected);
@@ -2792,6 +2834,7 @@ static Value block(CG *g,Expr *e,Text expected) {
     for (int i=0;i<e->stmt_count;i++) {
         Stmt *st=e->stmts[i];
         directive(g,st->span);
+        Drop *first=g->drops; Binding *known_before=g->vars;
         if (st->kind==STMT_LET) {
             Text t=st->let_type?opened(g,type(g,st->let_type),st->let_type,false):NULL;
             if (!known(t)) t=container_hint(g,e,i,st);
@@ -2816,9 +2859,11 @@ static Value block(CG *g,Expr *e,Text expected) {
                 Drop *before=g->drops; bool lent=g->lent_tmp; g->lent_tmp=false;
                 discard(g,expr(g,st->expr,"()"));
                 if (!g->lent_tmp) leave(g,before);  /* its temporaries are done with */
+                else end_temporaries(g,before,known_before,st->expr);
                 g->lent_tmp|=lent;
             }
         }
+        if (st->kind==STMT_LET) end_temporaries(g,first,known_before,st->let_init);
     }
     Expr *end=e->tail_expr?e->tail_expr:e->kind==EXPR_UNSAFE?operand(e):NULL;
     if (end) {
@@ -2844,6 +2889,33 @@ static Value block(CG *g,Expr *e,Text expected) {
         if (tail.movable) g->drops->tmp=true;
     }
     return tail;
+}
+
+/* Whether something that outlives the statement may point to a temporary of it now: this stores into what has room for a reference. */
+static bool may_keep(CG *g,Expr *e) {
+    if (!e) return false;
+    Expr *on=e->kind==EXPR_ASSIGN?e->lhs:e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref?operand(e):
+        e->kind==EXPR_METHOD_CALL && (clack_mutates_receiver(e->method_name) || own_method(g,e->method_name,true))?(e->callee?e->callee:e->lhs):NULL;
+    if (on) { Text t=hint(g,on); while (t && *t=='&') t++; if (has_refs(g,t,0)) return true; }
+    Expr *in[]={e->lhs,e->rhs,e->callee,e->cond,e->then_branch,e->else_branch,e->tail_expr,e->for_iter};
+    for (int i=0;i<8;i++) if (may_keep(g,in[i])) return true;
+    for (int i=0;i<e->arg_count;i++) if (may_keep(g,e->args[i])) return true;
+    for (int i=0;i<e->field_count;i++) if (may_keep(g,e->fields[i].value)) return true;
+    for (int i=0;i<e->arm_count;i++) if (may_keep(g,e->arms[i].guard) || may_keep(g,e->arms[i].body)) return true;
+    for (int i=0;i<e->stmt_count;i++) if (may_keep(g,e->stmts[i]->let_init) || may_keep(g,e->stmts[i]->expr)) return true;
+    return false;
+}
+/* The `drop` of a temporary runs when its statement is over. */
+static void end_temporaries(CG *g,Drop *before,Binding *vars,Expr *e) {
+    if (!g->own_glue || g->dead) return;
+    bool asked=false;
+    for (Drop *d=g->drops;d && d!=before;d=d->next) {
+        if (!d->tmp || !one_only(g,d->value.type)) continue;
+        bool named=false;
+        for (Binding *b=g->vars;b && b!=vars;b=b->next) named|=strstr(b->val.code,d->value.code) || has_refs(g,b->val.type,0);
+        if (named || (!asked && may_keep(g,e))) return;
+        asked=true; drop(g,d->value); zero(g,d->value);
+    }
 }
 
 /* Buffer branch bodies so the join variable can be declared before the
@@ -2927,6 +2999,13 @@ static bool count_once(CG *g,Expr *e,Value *cond,int skip) {
     }
     return true;
 }
+static bool names_part(Pattern *p) {
+    if (!p) return false;
+    if (p->kind==PAT_IDENT) return true;
+    for (int i=0;i<p->sub_count;i++) if (names_part(p->subpats[i])) return true;
+    return false;
+}
+static bool takes_part(Expr *e) { for (int i=0;i<e->arm_count;i++) if (names_part(e->arms[i].pat)) return true; return false; }
 static Value branch(CG *g,Expr *e,Text want) {
     bool match=e->kind==EXPR_MATCH;
     if (!match && !e->else_branch) want="()";
@@ -2942,7 +3021,9 @@ static Value branch(CG *g,Expr *e,Text want) {
         lent=lent_mut(cond,x);
         if (lent) x=pointed(g,x);
         else {
+            bool ours=*x.type!='&' && in_reach(x);
             x=deref(g,x);
+            if (!x.movable && ours && one_only(g,x.type) && takes_part(e)) { Value v=tmp(g,x.type,x.code); zero(g,x); x=v; }
             if (!x.movable) {
                 if (guards || !managed(g,x.type) || x.fixed) x=copy(g,x);
                 else { bool seen=x.seen; x=val(x.type,fmt(g,"(*%s)",local_at(g,x))); x.seen=seen; }  /* looked at where it is: that is done before an arm can change it */
@@ -3285,9 +3366,11 @@ static Value loop(CG *g,Expr *e) {
                 g->loop_mark=g->drops;
                 let_var(g,e->for_var,val(fmt(g,"&%s",et),fmt(g,"&((%s *)%s.data)[%s]",storage(g,et),v.code,i)));
             } else {
+                bool lent=*v.type=='&';
                 v=deref(g,v);
                 if (result(v.type) || option(v.type)) v=given(g,v,it,NULL);
                 Expr *over=e->then_branch?e->then_branch:e->rhs?e->rhs:e->tail_expr,*root=start_of(g,it);
+                if (!v.movable && !lent && in_reach(v) && one_only(g,v.type) && it->kind!=EXPR_METHOD_CALL) v.movable=true;
                 bool own=v.movable,in_place=false;
                 if (!own && !v.fixed && managed(g,v.type)) {  /* gone through where it is, if nothing in the loop changes it; the borrow checker sees to that, too */
                     Value r=root?lookup(g->vars,last(path(g,root))):val(NULL,NULL);
@@ -3302,7 +3385,7 @@ static Value loop(CG *g,Expr *e) {
                 Value one=val(et,fmt(g,"((%s *)%s.data)[%s]",storage(g,et),v.code,i));
                 Watch changed={e->for_var,false,false},taken={e->for_var,false,true};
                 bool stands=e->for_var && !g->whole && managed(g,et) && !g->fn->generic_count && !has_refs(g,et,0) && !changes(g,over,&changed,false);
-                if (own && managed(g,et) && !g->whole && (!stands || changes(g,over,&taken,false))) { one.movable=true; stands=false; }
+                if (own && managed(g,et) && !g->whole && (!stands || one_only(g,et) || changes(g,over,&taken,false))) { one.movable=true; stands=false; }
                 name_it(g,e->for_var,one,stands);
             }
         } else {
@@ -3884,6 +3967,8 @@ bool clack_codegen_c(const SemaProgram *sema,const MirProgram *mir,
                      StrBuf *out_c,StrBuf *out_h,DiagList *diags) {
     CodegenOpts defaults={0};
     CG g={.p=sema,.mir=mir,.ss=ss,.opt=opts?opts:&defaults,.diags=diags};
+    for (int i=0;i<sema->struct_count;i++) g.own_glue|=sema->all_structs[i]->on_drop || sema->all_structs[i]->on_clone;
+    for (int i=0;i<sema->enum_count;i++) g.own_glue|=sema->all_enums[i]->on_drop || sema->all_enums[i]->on_clone;
     arena_init(&g.mem);
     if (out_c) generate(&g,out_c,false);
     if (out_h && g.opt->emit_c_header) generate(&g,out_h,true);
