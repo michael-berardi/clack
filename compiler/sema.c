@@ -2328,6 +2328,7 @@ static void types_of_packages(Sema *s) {
     int own_types=p->struct_count+p->enum_count;
 #define OWN_TYPE(i) ((i)<p->struct_count?p->all_structs[i]:p->all_enums[(i)-p->struct_count])
     for (int i=0;i<own_types && !some;i++) for (int j=0;j<i && !some;j++) some=twins(OWN_TYPE(i),OWN_TYPE(j));
+    for (Item *a=s->aliases;a && !some;a=a->next_alias) for (int i=0;i<own_types && !some;i++) some=OWN_TYPE(i)->span.file_id!=s->library_file && eq(a->source_name,OWN_TYPE(i)->source_name);
 #undef OWN_TYPE
     for (int i=0;i<p->trait_count && !some;i++) for (int j=0;j<i && !some;j++) some=twins(p->all_traits[i],p->all_traits[j]);
     if (!some) return;
@@ -2355,7 +2356,7 @@ static void types_of_packages(Sema *s) {
     }
     for (Item *a=s->aliases;a;a=a->next_alias) {
         bool twice=hides_library(a);
-        for (Item *b=s->aliases;b;b=b->next_alias) twice|=a!=b && eq(a->source_name,b->source_name);
+        for (int j=0;j<s->type_count;j++) twice|=a!=s->types[j] && eq(a->source_name,s->types[j]->source_name);
         if (twice) { size_t size=strlen(a->source_name)+24; a->name=arena_alloc(s->a,size); snprintf(a->name,size,"%s__type%d",a->source_name,++nth); }
     }
     for (int i=0;i<p->module_count;i++) {

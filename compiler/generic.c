@@ -1092,7 +1092,7 @@ static T *use_found(G *g, Expr *e, Found *f, int skip, T *want, Do what) {
         return ret;
     }
     T *ret = apply(g, e, f->fn, f->im, f->sub, f->self, skip, want, who, &own);
-    if (f->im && !f->im->assumed && f->im->it->bound_count) require_all(g, f->im->it, f->im->trait && f->sub->names == f->im->trait->generics && f->sub->names != f->im->it->generics ? match(g, f->im, f->self, NULL) : f->sub, e->span);
+    if (f->im && !f->im->assumed && f->im->it->bound_count) require_all(g, f->im->it, f->im->trait && f->sub->names == f->im->trait->generics && f->sub->names != f->im->it->generics ? match(g, f->im, f->self, f->sub->trait) : f->sub, e->span);
     if (f->im && f->im->library) return ret;
     struct Site *s = site(g, e); *s = (struct Site){.what = what, .fn = f->fn, .im = f->im, .sub = own, .self = f->self, .from = s->from, .to = s->to};
     return ret;
