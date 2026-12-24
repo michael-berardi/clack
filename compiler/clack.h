@@ -408,6 +408,7 @@ struct Expr {
     Expr *lhs;
     Expr *rhs;
     bool is_mut_ref;
+    bool was_method;        /* `x.f(a)` written as `f(&mut x, a)`: a may still look at x */
     bool looked_at;  /* a shared `&` is expected here, and the type checker does not know what it is given */
     bool range_inclusive;
     bool packed;    /* code generation: the strings of this list are kept in one block with it */

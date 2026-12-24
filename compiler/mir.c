@@ -1680,6 +1680,23 @@ static bool takes_handle(Lower *l,Expr *f,int arg) {
     for (int i=0;n && all[i];i++) if (eq(n,all[i])) return true;
     return false;
 }
+/* `f(&mut x, a)` that was `x.f(a)`: the place, which is only looked at until a is there. */
+static Expr *lent_later(Lower *l,Expr *e) {
+    Expr *first=e->was_method && e->arg_count>1?e->args[0]:NULL; bool through;
+    if (!first || l->f->ast_item->generic_count) return NULL;
+    bool made=first->kind==EXPR_UNARY && first->op==TOK_AMP && first->is_mut_ref; Expr *place=made?operand(first):first;
+    if (place_root(l,place,&through)<0) return NULL;
+    if (!made) {  /* a `&mut` with a name is lent on */
+        TypeExpr *t=first->full?first->full:place_type(l,first); if (!t || t->kind!=TY_REF || !t->is_mut) return NULL;
+        place=arena_alloc(l->a,sizeof(*place)); memset(place,0,sizeof(*place));
+        place->kind=EXPR_UNARY; place->op=TOK_STAR; place->rhs=first; place->span=first->span; place->resolved_type="_";
+    }
+    for (Expr *at=place;at->kind==EXPR_FIELD || at->kind==EXPR_INDEX || dereference(at);at=dereference(at)?operand(at):at->lhs?at->lhs:at->callee)
+        if (at->kind==EXPR_INDEX && at->rhs && at->rhs->kind!=EXPR_INT && at->rhs->kind!=EXPR_IDENT) return NULL;  /* it is worked out once */
+    Expr *ref=arena_alloc(l->a,sizeof(*ref)); memset(ref,0,sizeof(*ref));
+    ref->kind=EXPR_UNARY; ref->op=TOK_AMP; ref->rhs=place; ref->span=first->span; ref->resolved_type="&_";
+    return ref;
+}
 static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     bool method=e->kind==EXPR_METHOD_CALL;
     Expr *target=e->callee?e->callee:e->lhs;
@@ -1741,7 +1758,11 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     bool looks=method?library:e->kind==EXPR_CALL && !known && !foreign && !constructor(l,e,n) && !(eq(n,"drop") && !path);
     int held=-1;  /* the list the receiver is in, until the arguments are there */
     bool given_up=false,unsure=false;  /* the receiver, for good; whether that is behind a reference and perhaps holds a `&mut` */
-    for (int i=0;i<count;i++) {
+    Expr *seen=method?NULL:lent_later(l,e); int looked=-1;
+    if (seen) { looked=lower(l,seen); if (!open_block(l)) return -1; }
+    for (int k=0;k<count;k++) {
+        int i=seen?(k+1)%count:k;
+        if (seen && !i && looked>=0) emit(l,MIR_NOP,-1,looked,-1,e)->str_val="held";
         Expr *arg=method && !i?target:e->args[i-(int)method];
         if (method && !i) {
             int x=lowered?first:lower(l,arg);
