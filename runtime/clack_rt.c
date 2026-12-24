@@ -4344,6 +4344,8 @@ int64_t clack_time_monotonic_ns(void) {
 }
 
 const ClackStopOps *clack_stop_ops = NULL;
+_Thread_local ClackKept *clack_kept;
+_Thread_local int clack_half_done;
 
 bool clack_wait_fd(int fd, bool for_write, int64_t timeout_ms) {
 #ifdef CLACK_OS_WINDOWS
