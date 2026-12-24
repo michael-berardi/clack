@@ -1856,8 +1856,9 @@ static bool reads_param(Item *fn,const MirFunc *f,int i) {
 static bool holds_ends(CG *g,Text t);
 static bool only_reads(CG *g,Item *fn,int i) {
     if (!g->mir || !fn->body || fn->swaps || (fn->is_no_mangle && !fn->is_extern_c) || fn->generic_count || fn->ensures_count || i>=fn->param_count || i>31) return false;
-    if (g->own_glue && fn->params[i].type && fn->params[i].type->kind!=TY_REF && one_only(g,type(g,fn->params[i].type))) return false;  /* its `drop` runs in there */
-    if (fn->params[i].type && fn->params[i].type->kind!=TY_REF && holds_ends(g,type(g,fn->params[i].type))) return false;  /* others see when the end of a channel goes */
+    TypeExpr *is=fn->params[i].type?fn->params[i].type:fn->params[i].is_self && !fn->params[i].self_ref?fn->target_ref:NULL;
+    if (g->own_glue && is && is->kind!=TY_REF && one_only(g,type(g,is))) return false;  /* its `drop` runs in there */
+    if (is && is->kind!=TY_REF && holds_ends(g,type(g,is))) return false;  /* others see when the end of a channel goes */
     struct MirOf *m=mir_entry(g,fn); uint32_t bit=(uint32_t)1<<i;
     if (!(m->asked&bit)) { m->asked|=bit; if (reads_param(fn,m->f,i)) m->reads|=bit; }
     return m->reads&bit;

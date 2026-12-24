@@ -1942,6 +1942,7 @@ static Expr *async_expr(Parser *p, bool allow_struct) {
     int before = p->exits;
     Expr *e = block(p);
     e->async_block = true;
+    e->moves = moves;
     e->here = p->exits != before;
     p->exits = before;
     return e;
@@ -2667,7 +2668,7 @@ static Item *item(Parser *p, bool foreign) {
     while (kind(p) == TOK_HASH) item_attribute(p, it);
     bool contract = it->requires_count || it->ensures_count;
     it->is_pub = visibility(p);
-    if (kind(p) == TOK_IDENT && text_is(look(p, 0), "async")) take(p);  /* it runs when it is called */
+    if (kind(p) == TOK_IDENT && text_is(look(p, 0), "async")) { take(p); it->is_async = true; }  /* it runs when it is called, or when it is waited for: later_ in generic.c */
     eat(p, TOK_UNSAFE);
     if (kind(p) == TOK_CONST && look(p, 1)->kind == TOK_FN) take(p);
     it->is_extern_c = foreign;
