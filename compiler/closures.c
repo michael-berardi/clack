@@ -1351,6 +1351,7 @@ static Expr *collected(X *x,Chain *c) {
 }
 static void become(Expr *e,Expr *b) {
     Span at=e->span; b->loose=b->kind==EXPR_BLOCK && !b->here; TypeExpr *want=e->want; bool awaited=e->awaited,scope=e->stop_scope;
+    if (b->loose) for (int i=0;i<b->stmt_count;i++) if (b->stmts[i]->kind==STMT_LET) b->stmts[i]->whole=true;  /* what the call is given: what has no name in it lasts as long as the statement the call is in */
     *e=*b; e->span=at; if (!e->want) e->want=want;
     e->awaited|=awaited; e->stop_scope|=scope;  /* what was written after the call, or around it, stays */
 }

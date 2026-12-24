@@ -1237,26 +1237,50 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
 static void discard(Lower *l,int v,Expr *e) {
     if (v>=0 && open_block(l)) emit(l,is_copied(l,v)?MIR_NOP:MIR_DROP,-1,v,-1,e);
 }
-/* What has no name and was made since `first` ends here, but for `keep`; whether there was a guard or the like among it. */
-static bool unnamed_end(Lower *l,int first,int keep,Expr *at) {
-    bool any=false;
-    if (l->f->ast_item->generic_count || !open_block(l)) return false;
-    for (int i=l->f->local_count-1;at && i>=first;i--) if (i!=keep && *l->f->locals[i].name=='%') {  /* the newest first */
-        Seen seen={.n=0}; if (end_looks(l->s,full_type(l,i),&seen)) { emit(l,MIR_NOP,-1,i,-1,at)->str_val="ended"; any=true; }
+/* Where something without a name comes from that lasts as long as the name of its `let`: `&f()`, also of a part of it, and in a tuple,
+ * a struct or a list as it is written, `S { x: &f() }`. */
+typedef struct { Span at[16]; int n; } Lasting;
+static void lasting(Expr *e,Lasting *all) {
+    if (!e) return;
+    if (e->kind==EXPR_CALL && e->unwritten && e->arg_count) { lasting(e->args[0],all); return; }  /* `&m.lock().unwrap()` where what is in the lock is wanted */
+    if (e->kind==EXPR_METHOD_CALL && e->unwritten) { lasting(e->callee?e->callee:e->lhs,all); return; }
+    if (e->kind==EXPR_UNARY && e->op==TOK_AMP) {
+        Expr *of=operand(e); Expr *next;
+        for (;of;of=next) {
+            if (of->kind==EXPR_FIELD || of->kind==EXPR_INDEX) next=of->lhs?of->lhs:of->callee;
+            else if (dereference(of)) next=operand(of);
+            else if (of->kind==EXPR_CALL && of->unwritten && of->arg_count) next=of->args[0];
+            else if (of->kind==EXPR_METHOD_CALL && of->unwritten) next=of->callee?of->callee:of->lhs;
+            else if (of->kind==EXPR_UNARY && of->op==TOK_AMP) next=operand(of);
+            else break;
+        }
+        if (of && of->kind!=EXPR_IDENT && all->n<(int)(sizeof(all->at)/sizeof(all->at[0]))) all->at[all->n++]=of->span;
+        lasting(of,all); return;
     }
-    return any;
+    Expr *f=e->kind==EXPR_CALL && !e->was_method?e->callee?e->callee:e->lhs:NULL; const char *made=f && (f->kind==EXPR_IDENT || f->kind==EXPR_PATH)?f->path_len?f->path_segs[f->path_len-1]:name(f):NULL;
+    if (e->kind==EXPR_TUPLE || e->kind==EXPR_ARRAY_LIT || (made && isupper((unsigned char)*made))) for (int i=0;i<e->arg_count;i++) lasting(e->args[i],all);
+    if (e->kind==EXPR_STRUCT_LIT) for (int i=0;i<e->field_count;i++) lasting(e->fields[i].value,all);
+    if (e->kind==EXPR_CAST) lasting(operand(e),all);
+    if (e->kind==EXPR_BLOCK) lasting(e->tail_expr,all);
+}
+/* What has no name and was made since `first` ends here, but for `keep` and what lasts; whether there was a guard or the like among it. */
+static bool unnamed_end(Lower *l,int first,int keep,const Lasting *stay,Expr *at) {
+    bool any=false,stays=false;
+    if (l->f->ast_item->generic_count || !open_block(l)) return false;
+    for (int i=l->f->local_count-1;at && i>=first;i--) if (i!=keep && l->f->locals[i].past) emit(l,MIR_NOP,-1,i,-1,at)->str_val="past";
+    else if (i!=keep && *l->f->locals[i].name=='%') {  /* the newest first */
+        Seen seen={.n=0}; if (!end_looks(l->s,full_type(l,i),&seen)) continue;
+        bool lasts=false; Span is=l->f->locals[i].span;
+        for (int k=0;stay && k<stay->n;k++) lasts|=stay->at[k].start==is.start && stay->at[k].end==is.end && stay->at[k].file_id==is.file_id;
+        if (lasts) stays=true; else { emit(l,MIR_NOP,-1,i,-1,at)->str_val="ended"; any=true; }
+    }
+    return any && !stays;
 }
 /* What has no name ends with its statement, a guard of `cell.borrow().len()`; in `let x = &cell.borrow()` it stays as long as x may. */
 static void temps_end(Lower *l,Stmt *st,int first) {
     if (l->f->ast_item->generic_count || !open_block(l) || (st->kind==STMT_LET && st->whole)) return;
-    Expr *of=st->kind==STMT_LET?st->let_init:st->expr,*base=of;
-    if (st->kind==STMT_LET && of && of->kind==EXPR_UNARY && of->op==TOK_AMP) {
-        base=operand(of);
-        while (base && (base->kind==EXPR_FIELD || base->kind==EXPR_INDEX || dereference(base))) base=dereference(base)?operand(base):base->lhs?base->lhs:base->callee;
-        Seen seen={.n=0}; TypeExpr *t=base?base->full?base->full:base->known:NULL; while (t && t->kind==TY_INFER) t=t->inner;
-        if (t && end_looks(l->s,t,&seen)) return;
-    }
-    if (unnamed_end(l,first,-1,of)) st->guards_end=true;
+    Lasting stay={.n=0}; if (st->kind==STMT_LET) lasting(st->let_init,&stay);
+    if (unnamed_end(l,first,-1,&stay,st->kind==STMT_LET?st->let_init:st->expr)) st->guards_end=true;
 }
 static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
     if (e->here) {
@@ -1265,7 +1289,7 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
         e->here=false; int r=lower_block(l,e,want); e->here=true;
         finish_here(l,r,e); l->here=up; l->loop=loop; l->b=h.end; return dst;
     }
-    Scope *outer=l->scope;
+    Scope *outer=l->scope; int begin=l->f->local_count;
     for (int i=0;i<e->stmt_count && open_block(l);i++) {
         Stmt *st=e->stmts[i]; if (!st) continue;
         int first=l->f->local_count;
@@ -1308,7 +1332,8 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
     if (r>=0 && open_block(l)) {
         int dst=temp(l,e); transfer(l,dst,r,e->tail_expr); r=dst;
     }
-    if (!e->loose) { unnamed_end(l,first,r,e->tail_expr); cleanup(l,outer,-1,e); l->scope=outer; }
+    if (e->loose) for (int i=begin;i<l->f->local_count;i++) if (*l->f->locals[i].name!='%' && i!=r) l->f->locals[i].past=true;
+    if (!e->loose) { unnamed_end(l,first,r,NULL,e->tail_expr); cleanup(l,outer,-1,e); l->scope=outer; }
     return r;
 }
 static int lower_if(Lower *l,Expr *e,bool logical,TypeExpr *want) {
@@ -1415,7 +1440,7 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
         int first=l->f->local_count,result=lower_value(l,arm->body,want);
         if (result<0 && open_block(l)) emit(l,MIR_NOP,dst,-1,-1,e);
         else transfer(l,dst,result,arm->body);
-        unnamed_end(l,first,-1,arm->body); cleanup(l,outer,-1,arm->body); l->scope=outer; jump(l,end); l->b=no;
+        unnamed_end(l,first,-1,NULL,arm->body); cleanup(l,outer,-1,arm->body); l->scope=outer; jump(l,end); l->b=no;
     }
     if (open_block(l)) l->f->blocks[l->b].term=TERM_PANIC;
     l->b=end; return dst;
@@ -2658,7 +2683,7 @@ static int lowest(uint64_t bits) {
 #define EACH(k,bits,words) for (int w_=0;w_<(words);w_++) for (uint64_t rest_=(bits)[w_];rest_;rest_&=rest_-1) for (int k=64*w_+lowest(rest_),one_=1;one_;one_=0)
 static void live_before(Borrow *bc,MirInst *in,uint64_t *live) {
     if (in->dst>=0) off(live,in->dst);
-    if (in->src1>=0 && (in->op!=MIR_DROP || is_on(bc->looks,in->src1))) on(live,in->src1);
+    if (in->src1>=0 && ((in->op!=MIR_DROP && !(in->op==MIR_NOP && eq(in->str_val,"past"))) || is_on(bc->looks,in->src1))) on(live,in->src1);
     if (in->src2>=0) on(live,in->src2);
 }
 static void live_after(Borrow *bc,MirBlock *b,uint64_t *live) {
@@ -3226,6 +3251,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         }
         Place value={.status=INIT};
         int part=part_number(bc,in->part);
+        if (in->op==MIR_NOP && eq(in->str_val,"past")) { if (x>=0 && !lent_directly(bc,p,x)) p[x].loans=0; continue; }
         if (in->op==MIR_NOP && eq(in->str_val,"ended")) { if (x>=0) { if (lent_directly(bc,p,x)) borrow_error(bc,x,in->span,4); p[x].loans=0; } continue; }
         if (in->op==MIR_NOP && eq(in->str_val,"declared")) { if (x>=0) { p[x]=(Place){.status=UNINIT}; off(bc->held,x); } continue; }
         if (in->op==MIR_NOP && eq(in->str_val,"stopped")) {

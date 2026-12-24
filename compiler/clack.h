@@ -463,6 +463,7 @@ struct Expr {
     TypeExpr *full;        /* the whole type, found while the MIR is built; the type checker's own says `_` for much of it */
     /* A method of the library that lends out of its receiver, because there is only one of what an element is or holds: the
      * element's own `&mut`, for reading only, or a reference to the place it is in. */
+    bool unwritten;        /* a call of `deref` or `index` that the program did not write: what it is called on lasts as long as in `&x` */
     bool wants_place;      /* `v.get(i)` whose element is asked for as a `&T`: it says where that is, and copies nothing */
     enum { LENDS_NOTHING, LENDS_READING, LENDS_PLACE } lends;
     /* The label of a loop, or the one a `break` or `continue` names. A labelled block is a loop that runs once. */
@@ -880,6 +881,7 @@ typedef struct MirLocal {
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
     bool refers;            /* what is copied into it here is a reference in Rust: `Some(x)` of an `x` that is a `window` */
     bool taken_out;         /* `&x` in a pattern: a copy in Rust, too */
+    bool past;              /* a name in a call that was written out: nobody can use it after the statement of the call */
     bool parts;             /* it is or holds a view of a text (views.h), whatever its type says */
     bool peek;              /* a copy read out of a place: nothing is owed for it until it is taken from there */
     int once;               /* `let x;`: the local that is used up when x gets its value, plus one */
