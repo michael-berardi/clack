@@ -229,7 +229,7 @@ static int copied(Lower *l,TypeExpr *t) {
         return all;
     }
     if (t->kind!=TY_NAMED) return -1;
-    if (eq(t->name,"String") || eq(t->name,"Vec") || eq(t->name,"Map")) return 0;
+    if (eq(t->name,"String") || eq(t->name,"Vec") || eq(t->name,"Map") || clack_is_sync_type(t->name)) return 0;
     NAMED(i,l->s->types,t->name) {
         Item *it=type_at(l->s,i);
         return it->is_copy && !it->is_linear && only_one(l->s,t)!=1;
@@ -1313,7 +1313,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     if (!known && !method && !path) NAMED(i,l->s->externs,n) foreign=l->s->all_extern_fns[i];
     if (method && !own && !library) NAMED(i,l->s->fns,n) if (!maybe && may_call(l,said(l,target),n,l->s->all_fns[i])) maybe=l->s->all_fns[i];
     /* What the library does not keep it only looks at, so a `&mut` with a name is lent to it. */
-    bool looks=method?library:e->kind==EXPR_CALL && !known && !foreign && !constructor(l,e,n);
+    bool looks=method?library:e->kind==EXPR_CALL && !known && !foreign && !constructor(l,e,n) && !(eq(n,"drop") && !path);
     int held=-1;  /* the list the receiver is in, until the arguments are there */
     bool given_up=false,unsure=false;  /* the receiver, for good; whether that is behind a reference and perhaps holds a `&mut` */
     for (int i=0;i<count;i++) {
@@ -2509,9 +2509,48 @@ static int lower_task(Lower *l,Expr *e) {
     *l->late->last=t; l->late->last=&t->next; l->late->task_count++;
     return made;
 }
+/* The type a function of a channel gives, from its text in channels_c.h; `carried` is what the channel is for. */
+static TypeExpr *sync_said(Lower *l,const char **s,TypeExpr *carried) {
+    size_t n=0; const char *at=*s;
+    if (*at=='(' && at[1]==')') { *s+=2; return new_type(l,TY_TUPLE,NULL,NULL); }
+    while (isalnum((unsigned char)at[n])) n++;
+    char *name=arena_strndup(l->a,at,n);
+    *s+=n;
+    if (eq(name,"T")) return carried;
+    TypeExpr *t=*at=='('?new_type(l,TY_TUPLE,NULL,NULL):new_type(l,TY_NAMED,name,NULL);
+    if (**s!='<' && **s!='(') return t;
+    t->args=arena_alloc(l->a,2*sizeof(*t->args));
+    while (**s!='>' && **s!=')') { ++*s; t->args[t->arg_count++]=sync_said(l,s,carried); }
+    ++*s;
+    return t;
+}
+static bool sync_call(Lower *l,Expr *e,int x) {
+    Expr *f=e->callee?e->callee:e->lhs; const char *gives=NULL; TypeExpr *carried=NULL;
+    if (e->kind==EXPR_METHOD_CALL) {
+        TypeExpr *on=f?behind_refs(f->full?f->full:place_type(l,f)):NULL;
+        if (!on || on->kind!=TY_NAMED || !clack_is_sync_type(on->name)) return false;
+        if (eq(name(e),"clone")) { l->f->locals[x].full=NULL; typed(l,x,on); return true; }
+        gives=clack_sync_returns(on->name,name(e)); carried=on->arg_count?on->args[0]:NULL;
+    } else if (e->kind==EXPR_CALL && f && f->str_val && clack_library_fn(f->str_val)) {
+        const char *full=clack_library_fn(f->str_val),*n=full;
+        if (strncmp(full,"task::",6)) return false;
+        for (const char *c=full+6;(c=strstr(c,"::"));c+=2) n=c+2;
+        if (n!=full) gives=clack_sync_returns(arena_strndup(l->a,full+6,(size_t)(n-full-6)),n);
+        else if (eq(full,"task::__await") && e->arg_count && (carried=behind_refs(e->args[0]->full)) && carried->kind==TY_NAMED && clack_is_sync_type(carried->name)) {
+            gives=clack_sync_returns(carried->name,"__await"); carried=carried->arg_count?carried->args[0]:NULL;
+        }
+        if (f->turbofish) carried=f->turbofish;
+        else if (eq(full,"task::watch::channel") && e->arg_count) carried=e->args[0]->full;
+    }
+    if (!gives) return false;
+    if (hole(l->f->locals[x].full,LIBRARY)) l->f->locals[x].full=NULL;  /* this says more */
+    typed(l,x,sync_said(l,&gives,carried?carried:new_type(l,TY_INFER,LIBRARY,NULL)));  /* no channel carries a reference */
+    return true;
+}
 /* What std::task gives back depends on the task. */
 static void task_type(Lower *l,Expr *e,int x) {
     Expr *f=e->callee;
+    if (sync_call(l,e,x)) return;
     if (e->kind!=EXPR_CALL || !f || !f->str_val || !strstr(f->str_val,"task::") || !e->arg_count) return;
     const char *n=strstr(f->str_val,"task::")+6;
     Expr *a=e->args[0];

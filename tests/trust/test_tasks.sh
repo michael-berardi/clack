@@ -16,7 +16,7 @@ for san in address thread; do
   fi
 done
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-for name in tasks tasks_values tasks_exits; do for cc in "" release $checkers; do
+for name in tasks tasks_values tasks_exits tasks_channels; do for cc in "" release $checkers; do
   rm -rf "$tmp/run"; mkdir "$tmp/run"
   case "$cc" in
     "") "$clack" build -o "$tmp/a" "$root/tests/trust/$name.cl" ;;
@@ -46,8 +46,17 @@ CL
 echo "ok   2000 tasks"
 refused() {  # code, then the program
   printf '%s\n' "$2" > "$tmp/no.cl"
-  ! "$clack" check "$tmp/no.cl" > "$tmp/log" 2>&1 && grep -q "$1" "$tmp/log" || { echo "FAIL not refused: $2"; cat "$tmp/log"; exit 1; }
+  ! "$clack" build -o "$tmp/no" "$tmp/no.cl" > "$tmp/log" 2>&1 && grep -q "$1" "$tmp/log" || { echo "FAIL not refused: $2"; cat "$tmp/log"; exit 1; }
 }
 refused CL4003 'fn main() { let v = vec![1]; let h = task::spawn(async move { v.len() }); println!("{}", v.len()); }'
 refused CL2001 'fn f() -> Result<i64, String> { Ok(1) } fn main() -> Result<(), String> { let a = task::timeout(5, f()?); Ok(()) }'
+refused 'channel cannot carry &Vec<i64>' 'use std::task::mpsc; async fn main() { let (tx, mut rx) = mpsc::unbounded_channel(); { let v = vec![1]; tx.send(&v); } let r = rx.recv().await.unwrap(); println!("{}", r[0]); }'
+refused 'channel cannot carry H' 'use std::task::mpsc; struct H { r: &Vec<i64> } async fn main() { let (tx, mut rx) = mpsc::unbounded_channel(); { let v = vec![1]; tx.send(H { r: &v }); } println!("{}", rx.recv().await.is_some()); }'
+refused 'H holds a reference' 'struct H { r: &Vec<i64> } async fn f(h: H) -> i64 { h.r[0] } fn start() -> JoinHandle<i64> { let v = vec![1]; task::spawn(f(H { r: &v })) } async fn main() { println!("{:?}", start().await); }'
+refused CL4003 'use std::task::mpsc; async fn main() { let (tx, rx) = mpsc::unbounded_channel::<Vec<i64>>(); let v = vec![1]; tx.send(v); println!("{}", v.len()); }'
+refused CL4003 'use std::task::mpsc; async fn main() { let (tx, rx) = mpsc::unbounded_channel::<i64>(); drop(tx); tx.send(1); }'
+refused 'expected String, found i64' 'use std::task::mpsc; async fn main() { let (tx, rx) = mpsc::unbounded_channel(); tx.send(1); tx.send("two"); }'
+refused 'what this channel carries is not known' 'use std::task::mpsc; async fn main() { let (tx, mut rx) = mpsc::unbounded_channel(); println!("{}", rx.recv().await.is_some()); }'
+refused 'take the receiver out' 'use std::task::watch; struct S { rx: watch::Receiver<i64> } async fn main() { let (tx, rx) = watch::channel(1); let s = S { rx: rx }; select! { m = s.rx.changed() => println!("{:?}", m), _ = std::time::sleep_ms(5) => {} } }'
+refused CL3013 'async fn main() { loop { task::timeout(5, async { break; }).await; } }'
 echo "ok   refused programs"

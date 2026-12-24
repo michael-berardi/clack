@@ -949,6 +949,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         if (kind(p) == TOK_LT) {
             TypeExpr args = {0};
             type_args(p, &args);
+            e->turbofish = args.arg_count == 1 ? args.args[0] : NULL;
             continue;
         }
         if (!e->path_len) APPEND(p, e->path_segs, e->path_len, e->str_val);

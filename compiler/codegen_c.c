@@ -23,7 +23,7 @@ typedef struct Drop {
 } Drop;
 typedef struct Glue {
     Text type, name;
-    bool clone;
+    int does;
     struct Glue *next;
 } Glue;
 typedef struct Binding {
@@ -56,6 +56,7 @@ typedef struct {
     Drop *drops, *loop_mark, *return_mark;
     Drop *stop_mark; Text stop_label;  /* the operation of task::timeout around this, if any */
     struct Queued *queued;             /* task bodies to be written */
+    bool in_static;     /* the first value of a `static` is at hand */
     bool probing; Text probed;         /* only finding out what a task body returns */
     Text at_end, leaving, returns;     /* of the `async` block around this that `return` goes to the end of: its label and its variables */
     StrBuf *out;
@@ -536,6 +537,7 @@ static Text ctype(CG *g, Text t) {
         return fmt(g,"%s *",base);
     }
     if (generic(t,"JoinHandle") || eq(t,"JoinHandle")) { g->needs_rt=true; return "ClackTask"; }
+    if (clack_is_sync_type(t)) { g->needs_rt=true; return "ClackEnd *"; }
     bool vec=eq(t,"Vec") || generic(t,"Vec"),map=eq(t,"Map") || generic(t,"Map");
     if (string(t) || eq(t,"Json") || eq(t,"ClackCmdOutput") || eq(t,"ClackHttpResponse") || vec || map) {
         g->needs_rt=true;
@@ -612,21 +614,23 @@ static Text prefer(Text t,Text fallback) { return known(t) && !empty(t)?t:fallba
 static bool managed(CG *g,Text t) {
     if (!known(t) || empty(t) || *t=='&') return false;
     if (string(t) || eq(t,"Json") || eq(t,"ClackCmdOutput") || eq(t,"ClackHttpResponse") ||
-        generic(t,"Vec") || generic(t,"Map") || eq(t,"Vec") || eq(t,"Map") || generic(t,"JoinHandle")) return true;
+        generic(t,"Vec") || generic(t,"Map") || eq(t,"Vec") || eq(t,"Map") || generic(t,"JoinHandle") || clack_is_sync_type(t)) return true;
     if (option(t) || result(t) || generic(t,"Tuple")) {
         for (int i=0;arg(g,t,i);i++) if (managed(g,arg(g,t,i))) return true;
         return false;
     }
     return user_type(g,t)!=NULL;
 }
-static Text glue(CG *g,Text t,bool clone);
+enum { RELEASE, CLONE, OWN };  /* what glue() does with a value */
+static Text glue(CG *g,Text t,int does);
+static void own(CG *g,Value v,Text mine);
 static Text duplicate(CG *g,Text t,Text code) {
     if (!managed(g,t)) return code;
-    Text fn=string(t)?"clack_str_clone":eq(t,"Json")?"clack_json_clone":generic(t,"JoinHandle")?"clack_task_clone":glue(g,t,true);
+    Text fn=string(t)?"clack_str_clone":eq(t,"Json")?"clack_json_clone":generic(t,"JoinHandle")?"clack_task_clone":clack_is_sync_type(t)?"clack_sync_clone":glue(g,t,CLONE);
     return fmt(g,"%s(%s)",fn,code);
 }
 static void zero(CG *g,Value v) {
-    if (eq(v.type,"Json")) line(g,"%s = NULL;",v.code);
+    if (eq(v.type,"Json") || clack_is_sync_type(v.type)) line(g,"%s = NULL;",v.code);
     else line(g,"%s = (%s){0};",v.code,ctype(g,v.type));
 }
 static Item *function(CG *g,Text n);
@@ -641,25 +645,28 @@ static void drop(CG *g,Value v) {
     if (string(v.type)) line(g,"clack_str_drop(&%s);",v.code);
     else if (eq(v.type,"Json")) line(g,"clack_json_free(%s);",v.code);
     else if (generic(v.type,"JoinHandle")) line(g,"clack_task_drop(%s);",v.code);
-    else line(g,"%s(&%s);",glue(g,v.type,false),v.code);
+    else if (clack_is_sync_type(v.type)) line(g,"clack_sync_drop(%s);",v.code);
+    else line(g,"%s(&%s);",glue(g,v.type,RELEASE),v.code);
 }
-static void glue_member(CG *g,bool clone,Text t,Text member) {
+static void glue_member(CG *g,int does,Text t,Text member) {
     if (!managed(g,t)) return;
-    if (clone) line(g,"out.%s = %s;",member,duplicate(g,t,fmt(g,"src.%s",member)));
+    if (does==CLONE) line(g,"out.%s = %s;",member,duplicate(g,t,fmt(g,"src.%s",member)));
+    else if (does==OWN) own(g,val(t,fmt(g,"src->%s",member)),"mine");
     else drop(g,val(t,fmt(g,"src->%s",member)));
 }
-static void glue_fields(CG *g,bool clone,StructField *fields,int count,Text prefix) {
+static void glue_fields(CG *g,int does,StructField *fields,int count,Text prefix) {
     for (int i=0;i<count;i++) if (!fields[i].is_ghost)
-        glue_member(g,clone,type(g,fields[i].type),fmt(g,"%s%s",prefix,ident(g,fields[i].name)));
+        glue_member(g,does,type(g,fields[i].type),fmt(g,"%s%s",prefix,ident(g,fields[i].name)));
 }
-static Text glue(CG *g,Text t,bool clone) {
-    for (Glue *p=g->glue;p;p=p->next) if (eq(p->type,t) && p->clone==clone) return p->name;
-    Text name=fmt(g,"cl_%s_%s",clone?"clone":"drop",mangled(g,t)),ct=ctype(g,t);
+static Text glue(CG *g,Text t,int does) {
+    bool clone=does==CLONE;
+    for (Glue *p=g->glue;p;p=p->next) if (eq(p->type,t) && p->does==does) return p->name;
+    Text name=fmt(g,"cl_%s_%s",clone?"clone":does==OWN?"own":"drop",mangled(g,t)),ct=ctype(g,t);
     for (Glue *p=g->glue;p;p=p->next) if (eq(p->name,name)) name=fmt(g,"%s_%d",name,++g->serial);
     Glue *p=arena_alloc(&g->mem,sizeof *p);
-    *p=(Glue){t,name,clone,g->glue}; g->glue=p;
+    *p=(Glue){t,name,does,g->glue}; g->glue=p;
     /* Publish a prototype first: e.g. a tree can own a Vec of trees. */
-    Text sig=fmt(g,"static %s %s(%s %ssrc)",clone?ct:"void",name,ct,clone?"":"*");
+    Text sig=fmt(g,"static %s %s(%s %ssrc%s)",clone?ct:"void",name,ct,clone?"":"*",does==OWN?", bool mine":"");
     sb_printf(&g->protos,"%s;\n",sig);
     StrBuf body={0},*prev=g->out;
     int indent=g->indent;
@@ -679,26 +686,27 @@ static Text glue(CG *g,Text t,bool clone) {
             line(g,"for (size_t i = 0; i < %s%s; ++i) {",access,map?"used":"len"); g->indent++;
             if (map) line(g,"if (!%sentries[i].key.data) continue;",access);
             Text item=map?fmt(g,"(*(%s *)%sentries[i].val)",ec,access):fmt(g,"((%s *)%sdata)[i]",ec,access);
-            if (!clone) drop(g,val(et,item));
+            if (does==OWN) own(g,val(et,item),"mine");
+            else if (!clone) drop(g,val(et,item));
             else if (map) {
                 line(g,"%s value = %s;",ec,duplicate(g,et,item));
                 line(g,"clack_map_set_raw(&out, src.entries[i].key, &value);");
             } else line(g,"((%s *)out.data)[i] = %s;",ec,duplicate(g,et,item));
             g->indent--; line(g,"}");
         }
-        if (!clone) line(g,"clack_%s_drop(src);",map?"map":"vec");
+        if (does==RELEASE) line(g,"clack_%s_drop(src);",map?"map":"vec");
     } else if (eq(t,"ClackCmdOutput")) {
-        glue_member(g,clone,"String","stdout_str"); glue_member(g,clone,"String","stderr_str");
+        glue_member(g,does,"String","stdout_str"); glue_member(g,does,"String","stderr_str");
     } else if (eq(t,"ClackHttpResponse")) {
-        glue_member(g,clone,"String","body"); glue_member(g,clone,"String","headers_json");
-        glue_member(g,clone,"String","error"); glue_member(g,clone,"String","error_kind");
+        glue_member(g,does,"String","body"); glue_member(g,does,"String","headers_json");
+        glue_member(g,does,"String","error"); glue_member(g,does,"String","error_kind");
     } else if (option(t) || result(t)) {
         /* Both payload slots are zero-initialized (not a C union). Even a
          * failed out-parameter call can leave an allocated success buffer. */
-        glue_member(g,clone,arg(g,t,0),option(t)?"val":"ok");
-        if (result(t)) glue_member(g,clone,arg(g,t,1),"err");
+        glue_member(g,does,arg(g,t,0),option(t)?"val":"ok");
+        if (result(t)) glue_member(g,does,arg(g,t,1),"err");
     } else if (generic(t,"Tuple")) {
-        for (int i=0;arg(g,t,i);i++) glue_member(g,clone,arg(g,t,i),fmt(g,"f%d",i));
+        for (int i=0;arg(g,t,i);i++) glue_member(g,does,arg(g,t,i),fmt(g,"f%d",i));
     } else if (it && it->kind==ITEM_ENUM) {
         line(g,"switch (%stag) {",access); g->indent++;
         for (int i=0;i<it->variant_count;i++) {
@@ -706,12 +714,12 @@ static Text glue(CG *g,Text t,bool clone) {
             Text prefix=fmt(g,"u.%s.",ident(g,v->name));
             line(g,"case %d:",i); g->indent++;
             for (int j=0;j<v->tuple_count;j++)
-                glue_member(g,clone,type(g,v->tuple_types[j]),fmt(g,"%sf%d",prefix,j));
-            glue_fields(g,clone,v->struct_fields,v->struct_field_count,prefix);
+                glue_member(g,does,type(g,v->tuple_types[j]),fmt(g,"%sf%d",prefix,j));
+            glue_fields(g,does,v->struct_fields,v->struct_field_count,prefix);
             line(g,"break;"); g->indent--;
         }
         g->indent--; line(g,"}");
-    } else if (it) glue_fields(g,clone,it->fields,it->field_count,"");
+    } else if (it) glue_fields(g,does,it->fields,it->field_count,"");
     if (clone) line(g,"return out;");
     g->indent--; line(g,"}\n");
     sb_push_str(&g->helpers,body.data); sb_free(&body);
@@ -1233,6 +1241,10 @@ static const Builtin builtins[]={
     {"task::join","clack_task_join","_",TASK},{"task::__await","clack_task_join","_",TASK},{"task::__output","clack_task_output","_",TASK},{"task::__part","clack_task_output","_",TASK},
     {"task::abort","clack_task_abort","()",TASK},{"task::is_finished","clack_task_is_finished","bool",TASK},
     {"task::timeout","clack_task_deadline_push","_",TASK},
+    {"task::mpsc::channel","clack_sync_open","_",TASK},{"task::mpsc::unbounded_channel","clack_sync_open","_",TASK},
+    {"task::oneshot::channel","clack_sync_open","_",TASK},{"task::broadcast::channel","clack_sync_open","_",TASK},
+    {"task::watch::channel","clack_sync_open","_",TASK},{"task::Semaphore::new","clack_sync_open","Semaphore",TASK},
+    {"task::Semaphore::const_new","clack_sync_static","Semaphore",TASK},
     {"task::__deadline_push","clack_task_deadline_push","()",DIRECT},{"task::__deadline_pop","clack_task_deadline_pop","bool",DIRECT},
     {"task::__select_begin","clack_task_select_begin","()",DIRECT},{"task::__select_wait","clack_task_select_wait","i64",DIRECT},
     RT(http,send,"ClackHttpResponse"),
@@ -1332,6 +1344,8 @@ static const struct { Text of,take; } library_takes[]={
     {"term::","raw_enter:0 raw_exit:0 cols:0 rows:0 read_key:1"},
     {"http::","send:5 request:5 get:1 post_json:3 sse_open:5 sse_status:1 sse_error:1 sse_close:1 sse_next:1"},
     {"task::","spawn:1 spawn_blocking:1 join:1 abort:1 is_finished:1 timeout:2 __deadline_push:1 __deadline_pop:0 __await:1 __output:1 __part:1 __select_begin:1 __select_wait:0"},
+    {"mpsc::","channel:1 unbounded_channel:0"},{"oneshot::","channel:0"},{"broadcast::","channel:1"},{"watch::","channel:1"},
+    {"Semaphore::","new:1 const_new:1"},
     {"net::","tcp_connect:3 tcp_listen:2 tcp_accept:1 unix_connect:1 unix_listen:1 read:2 write:2 close:1"},
     {"thread::","spawn:2 join:1 available_parallelism:0 set_affinity:1"},
     {"sync::","mutex_new:0 mutex_lock:1 mutex_unlock:1 mutex_drop:1 channel_new:0 channel_send:2 channel_recv:1 channel_try_recv:1 "
@@ -1614,6 +1628,10 @@ static Value record(CG *g,Expr *e,Item *it,EnumVariant *v,int tag) {
     }
     return x;
 }
+static bool gaps(Text t);
+static Text ops_of(CG *g,Text t);
+static void discard(CG *g,Value v);
+#include "channels_c.h"
 static Value named(CG *g,Expr *e,Text want) {
     bool call=e->kind==EXPR_CALL;
     Text full=path(g,call && e->callee?e->callee:e),owner=NULL;
@@ -1627,8 +1645,8 @@ static Value named(CG *g,Expr *e,Text want) {
         if (x.code) return x;
         Item *c=e->names_item || n==full?find(g->p->all_consts,g->p->const_count,n):NULL;
         if (c && c->init_expr) {  /* a constant is worked out where it was written: no variable here can stand in for its names */
-            Binding *here=g->vars; g->vars=NULL;
-            x=expr(g,c->init_expr,c->value_type?type(g,c->value_type):want); g->vars=here;
+            Binding *here=g->vars; bool within=g->in_static; g->vars=NULL; g->in_static=c->kind==ITEM_STATIC;
+            x=expr(g,c->init_expr,c->value_type?type(g,c->value_type):want); g->vars=here; g->in_static=within;
             return x;
         }
         if (integer(owner) && (eq(n,"MAX") || eq(n,"MIN"))) {
@@ -1641,6 +1659,12 @@ static Value named(CG *g,Expr *e,Text want) {
     Expr *named=e->callee?e->callee:e->lhs;
     bool ours=call && named && named->names_item;  /* a function of the program with that name */
     if (call && eq(n,"new") && !owner && !ours && e->arg_count) return expr(g,e->args[0],want);
+    if (call && eq(n,"drop") && !owner && !ours && e->arg_count==1 && !function(g,n)) {
+        Value x=expr(g,e->args[0],NULL);
+        if (x.movable) x=track(g,transfer(g,x)),x.movable=true;
+        if (x.movable) { drop(g,x); zero(g,x); }
+        return unit();
+    }
     if (call && eq(n,"old") && !owner && !ours && e->arg_count) {
         Binding *save_vars=g->vars; g->vars=g->old;
         Value x=expr(g,e->args[0],want); g->vars=save_vars;
@@ -1764,7 +1788,7 @@ static Text shows_type(CG *g,Text t) {
     for (Glue *p=g->shows;p;p=p->next) if (eq(p->type,t)) return p->name;
     Text name=fmt(g,"cl_show_%s_%d",mangled(g,t),++g->serial);
     Glue *p=arena_alloc(&g->mem,sizeof *p);
-    *p=(Glue){t,name,false,g->shows}; g->shows=p;
+    *p=(Glue){t,name,0,g->shows}; g->shows=p;
     Text sig=fmt(g,"static void %s(ClackString *out, %s src)",name,ctype(g,t));
     sb_printf(&g->protos,"%s;\n",sig);
     StrBuf body={0},*prev=g->out; int indent=g->indent; Drop *drops=g->drops;
@@ -2301,6 +2325,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
         if (eq(n,"abort")) { line(g,"clack_task_abort(%s);",s); return unit(); }
         return local(g,"bool",fmt(g,"clack_task_is_finished(%s)",s));
     }
+    if (sync_fn(t,n)) return sync_method(g,e,e->args,e->arg_count,x,sync_fn(t,n));
     Item *fn=method(g,t,n);
     if (fn) return user_call(g,e,fn,t,on.type && *on.type=='&'?on:x);  /* a reference stays one: what it refers to is not copied */
     if (eq(n,"unwrap") || eq(n,"expect") || eq(n,"unwrap_err")) return unwrapped(g,x,e,eq(n,"unwrap_err"));
@@ -3617,7 +3642,7 @@ static Text ops_of(CG *g,Text t) {
     Glue *p=arena_alloc(&g->mem,sizeof *p);
     Text name=fmt(g,"cl_ops_%s",mangled(g,t));
     for (Glue *o=g->ops;o;o=o->next) if (eq(o->name,name)) name=fmt(g,"%s_%d",name,++g->serial);
-    *p=(Glue){t,name,false,g->ops}; g->ops=p;
+    *p=(Glue){t,name,0,g->ops}; g->ops=p;
     Text ct=ctype(g,t);
     StrBuf body={0},*prev=g->out; int indent=g->indent; g->out=&body; g->indent=0;
     bool ending=g->ending; g->ending=false;
@@ -3626,7 +3651,13 @@ static Text ops_of(CG *g,Text t) {
         drop(g,val(t,fmt(g,"(*(%s *)value)",ct)));
         g->indent--; line(g,"}");
         line(g,"static void %s_clone(void *to, const void *from) { *(%s *)to = %s; }",p->name,ct,duplicate(g,t,fmt(g,"(*(const %s *)from)",ct)));
-        line(g,"static const ClackOps %s = {sizeof(%s), %s_drop, NULL, %s_clone};",p->name,ct,p->name,p->name);
+        bool ends=has_inside(g,t,ENDS,0);
+        if (ends) {
+            line(g,"static void %s_own(void *value, bool mine) {",p->name); g->indent++;
+            own(g,val(t,fmt(g,"(*(%s *)value)",ct)),"mine");
+            g->indent--; line(g,"}");
+        }
+        line(g,"static const ClackOps %s = {sizeof(%s), %s_drop, %s%s, %s_clone};",p->name,ct,p->name,ends?p->name:"NULL",ends?"_own":"",p->name);
     } else line(g,"static const ClackOps %s = {sizeof(%s), NULL, NULL, NULL};",p->name,ct);
     sb_push_len(&g->helpers,body.data,body.len); sb_free(&body);
     g->out=prev; g->indent=indent; g->ending=ending;
@@ -3657,6 +3688,9 @@ static Text body_type(CG *g,Item *task) {
     emit_once(&t,task,g->owner);
     g->mem=t.mem; g->mir_of=t.mir_of; g->mir_cap=t.mir_cap;  /* what was made stays */
     sb_free(&t.forwards); sb_free(&t.types); sb_free(&t.protos); sb_free(&t.helpers); sb_free(&t.body);
+    /* A channel that was made outside may carry what is only told in here. */
+    for (Open *o=g->open;o;o=o->next) if (o->type && strchr(o->type,'$') && t.learnt) o->type=NULL;
+    g->learnt|=t.learnt;
     return t.probed;
 }
 /* A spawn: what the body uses goes into a block of memory, and the thread calls the body with it. */
@@ -3665,7 +3699,22 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
     Value *given=arena_alloc(&g->mem,sizeof(*given)*(size_t)(task->param_count+1));
     for (int i=0;i<task->param_count && i<closure->arg_count;i++) {
         Value x=expr(g,closure->args[i],NULL);
+        if (!closure->task_moves && clack_is_sync_type(deref(g,x).type)) {  /* the arms are over before the caller goes on: they take from its own end */
+            x=deref(g,x); x=val(fmt(g,"&%s",x.type),fmt(g,"&(%s)",x.code)); given[i]=x;
+            TypeExpr *type=arena_alloc(&g->mem,sizeof(*type)),*to=arena_alloc(&g->mem,sizeof(*to)); memset(type,0,sizeof(*type)); memset(to,0,sizeof(*to));
+            to->kind=TY_NAMED; to->name=(char *)(x.type+1); type->kind=TY_REF; type->inner=to;
+            task->params[i].type=type;
+            continue;
+        }
         x=x.type && *x.type=='&'?copy(g,deref(g,x)):x;
+        if (has_inside(g,x.type,REFERENCES,0)) {
+            error(g,closure->args[i]->span,fmt(g,"a task cannot use this: %s holds a reference, and what it refers to may be gone or change while the task runs",x.type));
+            return unit();
+        }
+        if (!closure->task_moves && has_inside(g,x.type,READERS,0)) {
+            error(g,closure->args[i]->span,"join! and select! work with copies: take the receiver out of this value first, and use it by its own name");
+            return unit();
+        }
         if (!x.type || empty(x.type) || strchr(x.type,'&')) {
             error(g,closure->args[i]->span,"a task cannot use a variable that is a reference to something that holds references, or whose type is not known here");
             return unit();
@@ -3675,6 +3724,7 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
         type->kind=TY_NAMED; type->name=(char *)x.type;
         task->params[i].type=type;
     }
+    for (int i=0;i<task->param_count;i++) if (strchr(given[i].type,'$')) { body_type(g,task); break; }
     if (!task->ret_type && generic(expected,"JoinHandle")) {
         TypeExpr *type=arena_alloc(&g->mem,sizeof(*type)); memset(type,0,sizeof(*type));
         type->kind=TY_NAMED; type->name=(char *)arg(g,expected,0);
@@ -3712,7 +3762,10 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
     if (task->param_count) {
         env=fresh(g);
         line(g,"cl_env_%s *%s = clack_alloc(sizeof *%s);",sym,env,env);
-        for (int i=0;i<task->param_count;i++) line(g,"%s->a%d = %s;",env,i,given[i].code);
+        for (int i=0;i<task->param_count;i++) {
+            line(g,"%s->a%d = %s;",env,i,given[i].code);
+            own(g,val(given[i].type,fmt(g,"%s->a%d",env,i)),"false");  /* they go to the task */
+        }
     }
     return tmp(g,fmt(g,"JoinHandle<%s>",nothing?"()":ret),fmt(g,"clack_task_spawn(cl_run_%s, %s, %s)",sym,ops,env));
 }
@@ -3728,13 +3781,18 @@ static void task_start(CG *g,Item *task,Text owner) {
     line(g,"if (!result) {"); g->indent++;  /* it was stopped before it began */
     for (int i=0;i<task->param_count;i++) drop(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)));
     line(g,"return;"); g->indent--; line(g,"}");
+    for (int i=0;i<task->param_count;i++) own(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)),"true");
     if (nothing) line(g,"%s(%s);",sym,args);
-    else line(g,"*(%s *)result = %s(%s);",ctype(g,ret),sym,args);
+    else {
+        line(g,"*(%s *)result = %s(%s);",ctype(g,ret),sym,args);
+        own(g,val(ret,fmt(g,"(*(%s *)result)",ctype(g,ret))),"false");
+    }
     for (int i=0;i<task->param_count;i++) if (only_reads(g,task,i)) drop(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)));
     g->indent--; line(g,"}\n");
 }
 static Value task_library(CG *g,Expr *e,const Builtin *b,Text expected) {
     Text n=b->name+6;
+    if (strstr(n,"::")) return open_channel(g,e,b,expected);
     if (!e->arg_count) { error(g,e->span,"std::task function without an argument"); return unit(); }
     Expr *a=e->args[0];
     if (eq(n,"spawn") || eq(n,"spawn_blocking")) {
@@ -3743,6 +3801,7 @@ static Value task_library(CG *g,Expr *e,const Builtin *b,Text expected) {
     }
     if (eq(n,"timeout")) { error(g,e->span,"task::timeout expects (milliseconds, operation)"); return unit(); }
     Value on=expr(g,a,eq(n,"__await")?expected:NULL),h=deref(g,on);
+    if (eq(n,"__await") && sync_fn(h.type,n)) return sync_method(g,e,NULL,0,h,sync_fn(h.type,n));
     if (!generic(h.type,"JoinHandle")) {
         if (eq(n,"__await")) return on;  /* what has been waited for already */
         error(g,e->span,"expected a JoinHandle");

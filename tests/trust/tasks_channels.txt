@@ -1,0 +1,24 @@
+said hi
+asked: Ok(49)
+counted 45
+after the receiver: Err("channel closed") closed=true
+["part 0", "part 1", "part 2"]
+Err("channel empty") Ok(()) Err("no available capacity")
+full: Err("deadline has elapsed")
+Some(1) Err("channel empty")
+Err("channel closed") None
+Some(7) None true
+Err("channel closed")
+Err("nobody")
+Ok(2)
+Ok("one")
+Err("channel lagged by 1") Ok("two") Ok("three")
+Err("channel empty")
+select read on: 8
+Err("channel closed")
+Ok("done") now done
+Some("worker 4") Some(40) Some(40)
+None None
+6 of 6 behind the gate, 2 free
+true true
+true

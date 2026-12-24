@@ -1273,6 +1273,17 @@ void clack_sync_permits(ClackEnd *e, int64_t more) {
     else { c->permits += more; wake_one(&c->readers); }
     pthread_mutex_unlock(&c->lock);
 }
+ClackString clack_sync_error(ClackEnd *e, int why, uint64_t lagged) {
+    bool permits = e->of->kind == CLACK_PERMITS;
+    if (why == CLACK_LAGGED) {
+        char text[64];
+        snprintf(text, sizeof text, "channel lagged by %llu", (unsigned long long)lagged);
+        return clack_str_from_cstr(text);
+    }
+    return clack_str_from_cstr(why == CLACK_CLOSED ? (permits ? "semaphore closed" : "channel closed") :
+                               why == CLACK_NOT_NOW ? (permits ? "no permits available" : e->role == SENDER ? "no available capacity" : "channel empty") :
+                               "stopped while waiting");
+}
 /* A semaphore that is a `static`: the first use makes it, and it stays. */
 ClackEnd *clack_sync_static(const char *name, int64_t permits) {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;

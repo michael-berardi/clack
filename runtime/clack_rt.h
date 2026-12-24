@@ -710,6 +710,7 @@ void clack_sync_look(ClackEnd *e, void *out, bool seen);
 int clack_sync_acquire(ClackEnd *e, int64_t permits, int64_t ms, ClackEnd **permit);
 void clack_sync_permits(ClackEnd *e, int64_t more);  /* of a permit: 0 forgets it */
 ClackEnd *clack_sync_static(const char *name, int64_t permits);
+ClackString clack_sync_error(ClackEnd *e, int why, uint64_t lagged);
 bool clack_thread_set_affinity(int64_t core_id);
 int64_t clack_atomic_new(int64_t init);
 int64_t clack_atomic_load(int64_t id, int64_t order);

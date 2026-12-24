@@ -1511,10 +1511,27 @@ static void types_of_packages(Sema *s) {
 static bool library_type(const char *n) {
     static const char *const names[]={"i8","i16","i32","i64","isize","u8","u16","u32","u64","usize","f32","f64","bool","char","str","String","Vec","Map","Option",
         "Result","Json","Self","!","_","int","float","void","unit","CmdOutput","ProcessOutput","HttpResponse","JoinHandle",NULL};
+    if (clack_is_sync_type(n)) return true;
     for (int i=0;names[i];i++) if (eq(n,names[i])) return true;
     return !strncmp(n,"Clack",5);
 }
+/* `mpsc::Sender` after `use std::task::mpsc;`, and `std::task::mpsc::Sender`: the types of std::task have names of their own from here on. */
+static void sync_types(Sema *s) {
+    for (int i=0;i<s->p->module_count;i++) for (int j=0;j<s->p->modules[i]->type_count;j++) {
+        TypeExpr *t=s->p->modules[i]->types[j];
+        if (t->kind!=TY_NAMED || !t->name) continue;
+        const char *path=t->name,*colon=strstr(path,"::"),*found=clack_sync_type(path);
+        size_t first=colon?(size_t)(colon-path):strlen(path);
+        for (int k=0;!found && k<s->p->use_count;k++) {
+            Item *u=s->p->all_uses[k];
+            if (!same_module(u->module,s->p->modules[i]->path) || strncmp(u->use_path,"std::",5) || strlen(u->name)!=first || strncmp(u->name,path,first)) continue;
+            found=clack_sync_type(join_path(s,u->use_path,colon?colon+2:NULL));
+        }
+        if (found) t->name=(char *)found;
+    }
+}
 static void one_name_each(Sema *s) {
+    sync_types(s);
     types_of_packages(s);
     for (int i=0;i<s->p->module_count;i++) for (int j=0;j<s->p->modules[i]->type_count;j++) {
         TypeExpr *t=s->p->modules[i]->types[j];

@@ -379,6 +379,7 @@ struct Expr {
     Param *closure_params;
     int closure_param_count;
     TypeExpr *closure_ret;
+    TypeExpr *turbofish;   /* the last `::<T>` in a path */
     /* Resolved type name filled by Sema */
     char *resolved_type;
     /* async and std::task, set by the parser */
@@ -726,6 +727,9 @@ typedef struct CodegenOpts {
 } CodegenOpts;
 
 /* Whether a path (`std::json::parse`) names a function of the standard library. */
+const char *clack_sync_type(const char *path);        /* the name of a type of std::task after sema */
+bool clack_is_sync_type(const char *name);
+const char *clack_sync_returns(const char *of,const char *fn);  /* with T for what it carries; `of` ends in :: for a function */
 bool clack_is_library_fn(const char *path);
 const char *clack_library_type(const char *path);  /* what a library function returns; NULL when there is none of that name */
 /* How many arguments a method of a library type (`of` is its name, as `Vec` or `i64`) or a function (`of` is "Vec::", "fs::") takes; false when there is none of that name. */
