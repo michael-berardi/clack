@@ -2895,12 +2895,13 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     serde_package(&s); s.traits_file=-1;
     std_names(&s);
     clack_closure_params(arena,out_prog->modules,out_prog->module_count);
-    bool abstract=s.std_used || s.packages,methods=s.std_used;
+    bool abstract=s.std_used || s.packages || clack_cfg.whole,methods=s.std_used || clack_cfg.whole;
     for (int i=0;i<out_prog->module_count;i++) { abstract|=out_prog->modules[i]->abstract; methods|=out_prog->modules[i]->methods; }
     /* A type with an `iter()` or a `find()` of its own: whose it is has to be known of every value, also of one out of a tuple. */
     for (int i=0;i<out_prog->impl_count && !abstract;i++) for (int j=0;j<out_prog->all_impls[i]->method_count;j++) {
         const char *n=out_prog->all_impls[i]->methods[j]->name; abstract|=eq(n,"iter") || eq(n,"iter_mut") || eq(n,"into_iter") || eq(n,"find") || eq(n,"rfind");
     }
+    out_prog->whole=abstract;
     if (abstract) traits_of_language(&s,methods);
     ordering(&s);
     unique_names(&s);

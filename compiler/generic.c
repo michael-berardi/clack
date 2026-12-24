@@ -1650,6 +1650,13 @@ static bool goes_on(const char *n) {
 }
 /* `std::iter::once(x)` and the like, which closures.c writes out as they are. */
 static bool of_iter(Expr *e) { Expr *f = callee(e); return f && f->path_len > 1 && eq(f->path_segs[f->path_len - 2], "iter"); }
+/* `text.split(..)` and its like, written right here. */
+static bool gives_parts(Expr *e) {
+    static const char *const names[] = {"split", "rsplit", "splitn", "rsplitn", "split_terminator", "split_inclusive", "split_whitespace", "split_ascii_whitespace", "lines", "matches", "chars", NULL};
+    if (!e || e->kind != EXPR_METHOD_CALL || !callee(e) || !text(plain(callee(e)->known))) return false;
+    for (int i = 0; names[i]; ++i) if (eq(name_of(e), names[i])) return true;
+    return false;
+}
 static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     const char *n = name_of(e); Found f;
     T *base = plain(on);
@@ -1771,6 +1778,9 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         {"[", "first", "first__", 0, false}, {"[", "last", "last__", 0, false}, {"[", "get", "get__", 1, false}, {"[", "first_mut", "first_mut__", 0, true}, {"[", "last_mut", "last_mut__", 0, true}, {"[", "get_mut", "get_mut__", 1, true},
         {"Map", "get", "map_get__", 1, false}, {"Map", "get_mut", "map_get_mut__", 1, true}, {"Map", "remove", "map_remove__", 1, true}, {"Map", "insert", "map_insert__", 2, true}, {"Option", "as_ref", "as_ref__", 0, false}, {"Option", "as_mut", "as_mut__", 0, true}, {"Result", "as_ref", "result_as_ref__", 0, false}, {"Result", "as_mut", "result_as_mut__", 0, true},
         {"Option", "take", "option_take__", 0, true}, {"Option", "replace", "option_replace__", 1, true}, {"Option", "insert", "option_insert__", 1, true}, {"Option", "get_or_insert", "option_get_or_insert__", 1, true}};
+    if ((eq(n, "last") || eq(n, "next_back")) && !e->arg_count && element(base) && gives_parts(callee(e)) && !(g->fn && g->fn->span.file_id == g->library_file)) {  /* of an iterator, which is a list here: what is taken out of it does not refer to it */
+        e->method_name = e->str_val = "pop"; return method_on(g, e, on, want, done);
+    }
     T *asks = plain(want); T *told = is(asks, "Option") && asks->arg_count ? resolve(asks->args[0]) : NULL;
     if (g->fn && g->fn->span.file_id != g->library_file) for (size_t i = 0; i < sizeof(lending) / sizeof(*lending); ++i) {
         if (!eq(n, lending[i].method) || e->arg_count != lending[i].args || !(*lending[i].of == '[' ? element(base) != NULL : is(base, lending[i].of))) continue;
@@ -3763,6 +3773,13 @@ static void fall_back(G *g) {
     }
     if (g->waits) { g->falling = true; solve(g); g->falling = false; }  /* and a number is what one is without a type */
 }
+/* `Vec::new()`, `Vec::with_capacity(n)`, `vec![]` and `None`: what it is made with does not say what it is one of. */
+static bool starts_empty(Expr *e) {
+    if (e && e->kind == EXPR_MACRO_CALL) return eq(name_of(e), "vec") && !e->arg_count;
+    if (e && (e->kind == EXPR_IDENT || e->kind == EXPR_PATH)) return eq(e->str_val, "None");
+    const char *n = e && e->kind == EXPR_CALL && callee(e) ? callee(e)->str_val : NULL;
+    return n && (eq(n, "Vec::new") || eq(n, "Vec::with_capacity"));
+}
 
 /* ---- one function at a time ---- */
 static void function(G *g, Item *fn, T *self) {
@@ -3802,8 +3819,8 @@ static void function(G *g, Item *fn, T *self) {
     for (int i = 0; i < fn->ensures_count; ++i) finish(g, fn->ensures_clauses[i]);
     finish(g, fn->body);
     for (int i = 0; i < g->late_count; ++i) *g->late[i] = conc(g, *g->late[i]);
-    /* What holds references says so: later stages would take a list of what they refer to. */
-    for (int i = 0; i < g->untold_count; ++i) { T *of = settled(g, g->untold[i].type); if (of && of->kind == TY_NAMED && of->arg_count && !type_item(g, of) && holds_ref(of) && !holds_mut(of) && !open_part(of)) g->untold[i].let->let_type = conc(g, of); }
+    /* What holds references says so: later stages would take a list of what they refer to. So does what is empty at first: they would guess from what goes in. */
+    for (int i = 0; i < g->untold_count; ++i) { T *of = settled(g, g->untold[i].type); if (of && of->kind == TY_NAMED && of->arg_count && !type_item(g, of) && (holds_ref(of) || starts_empty(g->untold[i].let->let_init)) && !holds_mut(of) && !open_part(of)) g->untold[i].let->let_type = conc(g, of); }
     for (int i = 0; i < g->pattern_count; ++i) { T *of = settled(g, g->patterns[i].of); if (open_part(of)) continue; Pattern *p = g->patterns[i].p; Item *it = type_item(g, of); char *was = p->name; p->name = conc(g, of)->name; if (it && it->kind == ITEM_STRUCT && (!p->variant || !was || eq(p->variant, was))) p->variant = p->name; }
 }
 /* ---- `dyn` ---- */

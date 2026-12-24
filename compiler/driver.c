@@ -365,6 +365,7 @@ typedef struct Build {
     SemaProgram sema;
     MirProgram mir;
     VerifyReport proofs;
+    bool whole;  /* see once_more */
     StrBuf c, h;
     struct CUnits units;  /* the parts of a long program; none when it is compiled as one */
     const BuildRequest *req;
@@ -436,7 +437,7 @@ static void configure(Build *b) {
     char cwd[PATH_CAP];
     if (*root != '/' && !(*root && root[1] == ':') && clack_cwd(cwd, sizeof(cwd))) root = eq(root, ".") ? arena_strdup(&b->arena, cwd) : join(&b->arena, cwd, root);
     clack_cfg = (ClackCfg){.target = b->target, .features = on, .pkg_name = p->name, .pkg_version = p->release_version ? p->release_version : "0.0.0",
-                           .pkg_dir = root, .test = r->test_mode, .release = r->release};
+                           .pkg_dir = root, .test = r->test_mode, .release = r->release, .whole = b->whole};
 }
 
 static bool analyze_as_written(Build *b) {
@@ -463,13 +464,35 @@ static bool analyze_as_written(Build *b) {
            && !b->diags.error_count;
 }
 
+/* Most small programs do without the stage that works out every type (generic.c), and are built faster for it. One where a type is not known
+ * without it, or a method that is written in Clack is called on something nobody took for a text, goes through it after all. If that finds
+ * fault, too, what was said first stands. */
+static bool once_more(Build *b, DiagList *was) {
+    static const char *const about_types[] = {"CL3003", "CL3009", "CL6001"};
+    if (b->whole || b->sema.whole) return false;
+    const char *first = NULL;
+    for (int i = 0; i < b->diags.count && !first; ++i) if (b->diags.items[i].level == DIAG_ERROR) first = b->diags.items[i].code;
+    bool types = false;
+    for (size_t i = 0; i < COUNT(about_types); ++i) types |= eq(first, about_types[i]);
+    if (!types) return false;
+    *was = b->diags; diag_init(&b->diags);
+    b->sema = (SemaProgram){0}; b->mir = (MirProgram){0}; b->proofs = (VerifyReport){0}; b->whole = true;
+    return true;
+}
+static bool settled(Build *b, DiagList *was, bool ok) {
+    if (ok) diag_free(was); else { diag_free(&b->diags); b->diags = *was; }
+    return ok;
+}
+
 static bool analyze(Build *b) {
+    DiagList was;
     bool ok = analyze_as_written(b);
+    if (!ok && once_more(b, &was)) ok = settled(b, &was, analyze_as_written(b));
     clack_generic_names(&b->arena, &b->diags);
     return ok;
 }
 
-static bool generate(Build *b) {
+static bool generate_as_known(Build *b) {
     const BuildRequest *r = b->req;
     CodegenOpts opts = {
         .emit_line_directives = true,
@@ -489,6 +512,18 @@ static bool generate(Build *b) {
         complain("cannot write header", r->header_out_path); return false;
     }
     return true;
+}
+
+static bool generate(Build *b) {
+    DiagList was;
+    if (generate_as_known(b)) return true;
+    if (!once_more(b, &was)) return false;
+    sb_free(&b->c); sb_init(&b->c); sb_free(&b->h); sb_init(&b->h);
+    for (int i = 0; i < b->units.n; ++i) sb_free(&b->units.v[i]);
+    b->units.n = 0;
+    bool ok = settled(b, &was, analyze_as_written(b) && generate_as_known(b));
+    clack_generic_names(&b->arena, &b->diags);
+    return ok;
 }
 
 static int tool(Build *b, const char **argv, int n, bool quiet) {
