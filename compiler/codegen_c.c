@@ -82,6 +82,8 @@ typedef struct {
     bool learnt;
     bool cast;  /* `as` cuts off, everything else keeps a number whole */
     struct Jump *jumps;  /* the loops around, the innermost first */
+    int zeroed;     /* how often something was moved out of its place */
+    bool twice;     /* what is dropped here is written a second time, for another way out */
     Text made_ref; /* the last reference to a value without a name that was made because a reference was wanted */
     bool window; /* the pattern at hand is matched against what is behind a `&` */
     bool copies; /* its names are copies, also of what is behind a reference in there */
@@ -744,6 +746,7 @@ static Text duplicate_as(CG *g,Text t,Text code,int how) {
 }
 static Text duplicate(CG *g,Text t,Text code) { return duplicate_as(g,t,code,LOOK); }
 static void zero(CG *g,Value v) {
+    g->zeroed++;
     if (eq(v.type,"Json") || clack_is_sync_type(v.type)) line(g,"%s = NULL;",v.code);
     else line(g,"%s = (%s){0};",v.code,ctype(g,v.type));
 }
@@ -911,7 +914,7 @@ static void leave(CG *g,Drop *mark) {
     bool through=false;
     for (Drop *d=g->drops;d!=mark;d=d->next) {
         if (d->label) { line(g,"%s: ;",d->label); through=true; }
-        if (!g->dead || through) { let_go(g,d,true); drop(g,d->value); }
+        if (!g->dead || through) { let_go(g,d,!g->twice); drop(g,d->value); }
     }
     g->drops=mark;
     if (through) line(g,g->dead?"goto %s;":fmt(g,"if (%s) goto %%s;",g->leaving),next_out(g,mark));
@@ -4248,11 +4251,15 @@ static Value branch(CG *g,Expr *e,Text want) {
         } else if (!i) line(g,"if (%s) {",x.code);
         else line(g,"else {");
         g->indent++;
+        Text taken=NULL; int moves=g->zeroed; Drop *names_mark=g->drops;
         if (match) {
+            if (arm->guard && !lent && !e->window && names_part(arm->pat) && one_only(g,x.type)) { taken=fresh(g); line(g,"%s %s = %s;",ctype(g,x.type),taken,x.code); }
             Expr *arm_was=g->arm,*guard_was=g->guard,*from_was=g->from;
             g->arm=arm->body; g->guard=arm->guard; g->from=cond;
             g->lent=lent; bool through=g->window,copies=g->copies; g->window=e->window; g->copies=cond->copies; lent_names(g,arm->pat,x,over,scope); g->window=through; g->copies=copies; g->lent=was;
             g->arm=arm_was; g->guard=guard_was; g->from=from_was;
+            if (g->zeroed==moves) taken=NULL;
+            names_mark=g->drops;
             if (arm->guard) {
                 Value guard=eval(g,arm->guard,"bool");
                 line(g,"if (%s) {",guard.code); g->indent++;
@@ -4279,7 +4286,15 @@ static Value branch(CG *g,Expr *e,Text want) {
         } else { discard(g,a); lent_to(g,NULL); }
         lends_end(g,scope,born,a.type,sub->span,false); lent_to(g,kept);
         leave(g,body_mark);
-        if (match && arm->guard) { g->indent--; line(g,"}"); g->dead=dead; }  /* a guard that says no goes on to the next arm */
+        if (taken) {  /* the guard only looked: when it says no, what it looked at is where it was */
+            g->twice=true; leave(g,arm_mark); g->twice=false; g->dead=dead;
+            g->indent--; line(g,"} else {"); g->indent++;
+            for (Drop *d=body_mark;d!=arm_mark;d=d->next) {
+                bool name=false; for (Drop *k=names_mark;k!=arm_mark;k=k->next) name|=k==d;
+                let_go(g,d,false); if (!name) drop(g,d->value);
+            }
+            line(g,"%s = %s;",x.code,taken); g->indent--; line(g,"}");
+        } else if (match && arm->guard) { g->indent--; line(g,"}"); g->dead=dead; }  /* a guard that says no goes on to the next arm */
         leave(g,arm_mark);
         g->indent--; line(g,"}");
         names_end(g,scope);
