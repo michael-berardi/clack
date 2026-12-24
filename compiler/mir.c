@@ -3009,7 +3009,7 @@ static bool is_plain_ref(Lower *l,int id,TypeExpr *t) {
     if (!t) t=full_type(l,id);
     return t && t->kind==TY_REF && levels(l,t,0)==1;
 }
-typedef struct { int place,loans,held,index; bool receiver,written; int lends; } Given;  /* `held`: of the values inside it; `lends`: of what the result may be */
+typedef struct { int place,loans,held,index; bool receiver,written; int lends,keys; bool entry; } Given;  /* `held`: of the values inside it; `lends`: of what the result may be */
 /* The function of the program that this call is of. */
 static Item *called(Borrow *bc,MirInst *call) {
     Expr *e=call->expr_ref,*target=e?e->callee?e->callee:e->lhs:NULL;
@@ -3090,18 +3090,20 @@ static bool own_cell(Borrow *bc,const Item *fn) {
     for (int k=0;cells[k];k++) if (eq(of,cells[k])) return true;
     return false;
 }
-/* Of what a value holds, that which one of its own parts may put into `to`. In `g.entry(k)` the entry has the `&mut` to the guard g and
- * the key: the map in the lock gets the key, and cannot get the way to itself where its type has no room for a `&mut`. */
-static int put_there(Borrow *bc,const Place *p,int own,int to) {
-    Seen seen={.n=0,.mut=true}; TypeExpr *t=full_type(bc->l,to);
-    if (!t || !complete(t) || type_refs(bc->l->s,t,&seen)) return own;
-    int all=0;
-    for (int k=own;k;k=bc->nodes[k].next) {
-        LoanNode n=bc->nodes[k]; bool way=false;
-        if (n.kind==BORROWED_MUT && guard_in(bc->l->s,full_type(bc->l,n.origin))) for (int j=(way=n.origin==to)?0:p[n.origin].loans;j && !way;j=bc->nodes[j].next) way=bc->nodes[j].origin==to;
-        if (!way) all=include(bc,all,n);
+/* The entry of a map, as `m.entry(k)` gives it: it has the `&mut` to the map in one field and the key in another. */
+static bool is_entry(const SemaProgram *s,const char *type) {
+    if (type) NAMED(i,s->types,type) {
+        Item *it=struct_at(s,i)?s->all_structs[i]:NULL; if (!it || (it->span.file_id!=s->library_file && it->span.file_id!=s->traits_file)) continue;
+        const char *of=it->target_ref && it->target_ref->name?it->target_ref->name:it->name;
+        if (!strncmp(of,"Entry",5) || !strncmp(of,"TreeEntry",9)) return it->field_count>2 && eq(it->fields[0].name,"m") && eq(it->fields[1].name,"k");
     }
-    return all;
+    return false;
+}
+/* What such an entry puts into the map is the key, and never its way to the map. */
+static int key_of(Borrow *bc,int own) {
+    int all=0,part=part_number(bc,"m");
+    for (int k=own;k;k=bc->nodes[k].next) if (bc->nodes[k].at!=part) all=include(bc,all,bc->nodes[k]);
+    return inexact(bc,all);
 }
 /* `v.push(r)` and `store(&mut holder,r)`: whatever can be written to and has room for a reference may now hold r. */
 static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,int owner,int owner_loans) {
@@ -3127,7 +3129,7 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
         if (!stored && !writable && !cell) continue;
         Seen seen={.n=0};
         if (param?!type_refs(bc->l->s,param->kind==TY_REF?param->inner:param,&seen):!has_room(bc,given[i].place)) continue;
-        int others=0,own=0;
+        int others=0;
         bool keyed=library && given[i].receiver && (eq(call->str_val,"insert") || eq(call->str_val,"set"));
         for (int j=0;j<count;j++) if (given[j].loans) {
             if (j==i && (library || is_plain_ref(bc->l,given[i].place,param))) continue;  /* one reference: there is no other part */
@@ -3136,16 +3138,15 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
             int kept=keeps && !(cell && own_cell(bc,known) && !known->params[given[j].index<known->param_count?given[j].index:0].is_self) && to<known->param_count && given[j].index<known->param_count?keeps[to*known->param_count+given[j].index]:ITSELF;
             if (!kept || (!is_ref(bc->l,given[j].place) && !has_room(bc,given[j].place) && !(bc->l->f->locals[given[j].place].keeps && holds_refs(bc,whole)))) continue;  /* `keeps`: a text that a pattern found behind a `&`, or a window */
             bool lent=given[j].receiver && !is_ref(bc->l,given[j].place);  /* the loans of such a one are of what is inside already */
-            int *all=j==i?&own:&others;
-            *all=union_loans(bc,*all,(kept&ITSELF && !(library && eq(call->str_val,"append"))) || lent?given[j].loans:read_out(bc,given[j].loans));
+            int loans=(kept&ITSELF && !(library && eq(call->str_val,"append"))) || lent?given[j].loans:read_out(bc,given[j].loans);
+            others=union_loans(bc,others,j==i && given[j].entry?given[j].keys:loans);
         }
-        int rest=others; others=union_loans(bc,others,own);
         if (!others) continue;
         if (given[i].written || cell) { deposit(bc,p,given[i].place,others,0); deposit(bc,p,owner,others,0);
             if (given[i].receiver && owner>=0) for (int j=owner_loans;j;j=bc->nodes[j].next)
                 if (written_through(bc,bc->nodes[j]) && bc->nodes[j].origin!=owner && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,others,0); }
         for (int j=given[i].loans;j;j=bc->nodes[j].next)
-            if (written_through(bc,bc->nodes[j]) && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,own?union_loans(bc,rest,put_there(bc,p,own,bc->nodes[j].origin)):others,0);
+            if (written_through(bc,bc->nodes[j]) && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,others,0);
     }
 }
 /* Whether a value with these loans is or holds a `&mut`. */
@@ -3254,7 +3255,8 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             int lends=receiver && !pointer?behind(bc,held):held;
             if (eq(in->str_val,"arg")) {
                 given=expand(bc->l->a,given,given_count,&given_cap,sizeof(*given));
-                given[given_count++]=(Given){x,held,pointer?read_out(bc,held):held,(int)in->int_val,receiver,receiver && in->bin_op==TOK_MUT,0};
+                given[given_count++]=(Given){x,held,pointer?read_out(bc,held):held,(int)in->int_val,receiver,receiver && in->bin_op==TOK_MUT,0,0,false};
+                if (is_entry(bc->l->s,f->locals[x].type_name)) { given[given_count-1].entry=true; given[given_count-1].keys=key_of(bc,p[x].loans); }
             }
             if (eq(in->str_val,"field") && in->expr_ref->kind==EXPR_STRUCT_LIT && may_end(bc,p[x].loans)) captured(bc,in->expr_ref);
             if (eq(in->str_val,"field") && in->part && in->expr_ref->kind==EXPR_STRUCT_LIT && may_end(bc,p[x].loans) && field_static(bc,in->expr_ref->full,in->part) && may_end(bc,as_asked(bc,x,p[x].loans,field_static(bc,in->expr_ref->full,in->part),field_value(in->expr_ref,in->part)))) { not_static(bc,in,-1); return; }
@@ -3286,10 +3288,13 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                 told|=known->ret_type && type_static(bc->l->s,known->ret_type,true);  /* `-> &'static str`: only what `gives` says of the body */
                 for (int k=0;k<known->param_count;k++) told|=gives[k]!=0;
                 bool guard=known->param_count && known->params[0].is_self && known->params[0].self_ref && (known->span.file_id==bc->l->s->library_file || known->span.file_id==bc->l->s->traits_file) && guard_in(bc->l->s,known->ret_type); told|=guard;
+                bool entry=eq(known->source_name?known->source_name:known->name,"entry") && is_entry(bc->l->s,result->type_name);
                 for (int k=0;k<given_count;k++) {
                     int how=given[k].index<known->param_count?gives[given[k].index]:ITSELF;
                     if (given[k].receiver && guard) how=ITSELF;
-                    if (how || !told) payload=union_loans(bc,payload,lent_again(bc,p,known,given[k].index,how==INSIDE || known->gives_inner?given[k].held:given[k].lends));  /* told of another: not of this one */
+                    if (!how && told) continue;
+                    int lent=lent_again(bc,p,known,given[k].index,how==INSIDE || known->gives_inner?given[k].held:given[k].lends);
+                    payload=union_loans(bc,payload,entry?placed(bc,lent,part_number(bc,given[k].receiver?"m":"k")):lent);  /* told of another: not of this one */
                 }
             }
             if (copied_text(in->expr_ref) && only_str(full_type(bc->l,z))) value.loans=0;  /* a copy was made of what it gave */
