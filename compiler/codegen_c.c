@@ -1580,6 +1580,8 @@ static Value record(CG *g,Expr *e,Item *it,EnumVariant *v,int tag) {
     }
     return x;
 }
+static Value given_up(CG *g,Value x);
+static void discard(CG *g,Value a);
 static Value named(CG *g,Expr *e,Text want) {
     bool call=e->kind==EXPR_CALL;
     Text full=path(g,call && e->callee?e->callee:e),owner=NULL;
@@ -1640,6 +1642,11 @@ static Value named(CG *g,Expr *e,Text want) {
         Item *fn=owner?method(g,owner,n):NULL;
         if (!fn) { fn=function(g,full); owner=NULL; }
         if (fn) return user_call(g,e,fn,owner,val(NULL,NULL));
+        if (eq(full,"drop") && e->arg_count==1) {  /* the end of a value: what it holds is released with its scope */
+            Value x=eval(g,e->args[0],NULL);
+            if (e->args[0]->kind==EXPR_IDENT) x=given_up(g,x);
+            discard(g,x); return unit();
+        }
         for (int i=0;i<g->p->module_count;i++) {
             ModuleAst *m=g->p->modules[i];
             for (int j=0;j<m->item_count;j++) {

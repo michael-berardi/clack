@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **A `#[linear]` value is checked where its type is only inferred** (soundness). `let t = mk()?;` and then nothing was accepted; so were values held in an `Option`, `Result`, list, tuple, enum or struct field, bound by a `match`, or handed out by a `for` loop. All of these are refused now, and so are copying such a value, writing over it, and leaving a loop over such values early. A struct that holds one is used up once each of them has been taken out. Reading a field of one is no longer reported as a second value that is never used.
+- `drop(x)` now builds; it passed the checks and then failed in the C backend.
+
 ## v0.6.2 (2026-12-23)
 
 - **Decimal numbers are rounded after each step, as in Rust.** `a * b + c` was one step with clang on arm64 and two with gcc, so `0.1 * 10.0 - 1.0` printed `5.551115123125783e-17` on a Mac since 0.6.0, and `0` in a Linux program made by gcc. It is `0` everywhere again. The one-step form is `a.mul_add(b, c)`, as in Rust. Loops with much of this arithmetic take longer than before: in our benchmarks the orbits of planets take about 50% longer and the Mandelbrot set about 20%. C is ahead of Clack in those two now, and [Clack is the fastest in 18 of 22](docs/guide.md#measured) instead of 19.

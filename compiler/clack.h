@@ -590,6 +590,7 @@ typedef struct MirLocal {
     signed char refs;       /* its value, or what it refers to, can hold references: 1 yes, -1 no, 0 not known */
     bool frozen;            /* a copy bound through a `&mut` to a shared reference: it cannot be changed */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
+    bool peek;              /* a copy read out of a place: nothing is owed for it until it is taken from there */
     TypeExpr *full;         /* the whole type, with what a container holds, where it is known; type_name leaves that out */
     Span span;
 } MirLocal;
