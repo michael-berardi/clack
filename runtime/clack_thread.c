@@ -471,6 +471,7 @@ struct ClackTaskState {
     void *env, *result;
     char *panic;
     Group *group;
+    struct Bell *bell;          /* of the JoinSet it is in; with done_lock */
 };
 
 typedef struct Frame { struct Frame *up; int64_t deadline; size_t held; } Frame;
@@ -694,6 +695,71 @@ static void op_panicked(const char *message) {
 static const ClackStopOps stop_ops = {op_stoppable, op_stopped, op_giving_up, op_wake_fd, op_left_ms, op_claim, op_turn, op_nap,
                                       op_watch, op_unwatch, op_cond_wait, op_panicked, op_holds};
 
+/* What a JoinSet waits for: the tasks of it that are over, in the order in which they ended. Each is kept until it is taken from here. */
+typedef struct Bell { pthread_mutex_t lock; Line line; atomic_int refs; ClackTaskState **over; size_t head, len, cap; } Bell;
+static void task_release(ClackTaskState *t);
+static Bell *bell_at(int64_t b) { return (Bell *)(intptr_t)b; }
+static ClackTaskState *task_at(int64_t t) { return (ClackTaskState *)(intptr_t)t; }
+int64_t clack_std_task_keep(int64_t t) { atomic_fetch_add(&task_at(t)->refs, 1); return t; }
+void clack_std_task_drop(int64_t t) { if (t) task_release(task_at(t)); }
+void clack_std_task_abort(int64_t t) { clack_task_abort((ClackTask){task_at(t)}); }
+bool clack_std_task_over(int64_t t) { return atomic_load(&task_at(t)->done); }
+int64_t clack_std_bell_new(void) {
+    Bell *b = clack_calloc(1, sizeof *b);
+    if (pthread_mutex_init(&b->lock, NULL)) clack_fatal("cannot make a set of tasks");
+    atomic_init(&b->refs, 1);
+    return (int64_t)(intptr_t)b;
+}
+void clack_std_bell_drop(int64_t h) {
+    Bell *b = bell_at(h);
+    if (!b || atomic_fetch_sub(&b->refs, 1) != 1) return;
+    for (; b->head < b->len; ++b->head) task_release(b->over[b->head]);
+    pthread_mutex_destroy(&b->lock);
+    free(b->over);
+    free(b);
+}
+static void ring(Bell *b, ClackTaskState *t) {
+    atomic_fetch_add(&t->refs, 1);
+    pthread_mutex_lock(&b->lock);
+    if (b->len == b->cap) b->over = clack_realloc(b->over, (b->cap = b->cap ? 2 * b->cap : 8) * sizeof *b->over);
+    b->over[b->len++] = t;
+    wake_one(&b->line);
+    pthread_mutex_unlock(&b->lock);
+    clack_std_bell_drop((int64_t)(intptr_t)b);
+}
+void clack_std_bell_of(int64_t h, int64_t task) {
+    Bell *b = bell_at(h); ClackTaskState *t = task_at(task);
+    atomic_fetch_add(&b->refs, 1);
+    pthread_mutex_lock(&t->done_lock);
+    bool over = atomic_load(&t->done);
+    if (!over) t->bell = b;
+    pthread_mutex_unlock(&t->done_lock);
+    if (over) ring(b, t);
+}
+/* The next one, which the set still holds; 0 where nothing is over and it does not wait, or who waited was stopped. */
+int64_t clack_std_bell_next(int64_t h, bool wait) {
+    Bell *b = bell_at(h);
+    bool stoppable = wait && op_stoppable(), again = false;
+    Waiter w = {NULL, PTHREAD_COND_INITIALIZER, false};
+    ClackTaskState *t = NULL;
+    if (stoppable) op_watch(&b->lock, &w.ready);
+    pthread_mutex_lock(&b->lock);
+    for (;;) {
+        if (b->head < b->len) {
+            int may = !stoppable ? 1 : op_stopped() ? 0 : op_claim();
+            if (may == 2) { pthread_mutex_unlock(&b->lock); op_turn(); pthread_mutex_lock(&b->lock); continue; }
+            if (may) { t = b->over[b->head++]; if (b->head == b->len) b->head = b->len = 0; }
+            break;
+        }
+        if (!wait || wait_in(&b->line, &b->lock, &w, stoppable, 0, again)) break;
+        again = true;
+    }
+    pthread_mutex_unlock(&b->lock);
+    if (stoppable) op_unwatch();
+    pthread_cond_destroy(&w.ready);
+    if (t) task_release(t);
+    return (int64_t)(intptr_t)t;
+}
 static void group_release(Group *g) {
     if (atomic_fetch_sub(&g->refs, 1) != 1) return;
     pthread_cond_destroy(&g->cond);
@@ -733,7 +799,11 @@ static void *task_main(void *arg) {
         t->run(t->env, NULL);
     } else {
         s->running = true;
-        if (!_setjmp(s->out)) t->run(t->env, t->result);
+        if (!_setjmp(s->out)) {
+            t->run(t->env, t->result);
+            /* It has dropped what was its own by now. What is still here was put where others hold it, and is theirs. */
+            while (s->ends) clack_sync_own(s->ends, false);
+        }
         s->running = false;
     }
     if (s->building) { Group *arms = s->building; s->building = NULL; end_group(arms, -2); }
@@ -748,7 +818,10 @@ static void *task_main(void *arg) {
     pthread_mutex_lock(&t->done_lock);
     atomic_store(&t->done, true);
     pthread_cond_broadcast(&t->done_cond);
+    Bell *bell = t->bell;
+    t->bell = NULL;
     pthread_mutex_unlock(&t->done_lock);
+    if (bell) ring(bell, t);
     if (g) {
         Group *busy = g;
         pthread_mutex_lock(&turns);
@@ -1290,6 +1363,11 @@ void clack_sync_permits(ClackEnd *e, int64_t more) {
     if (e->role == PERMIT) e->at = 0;
     else { c->permits += more; wake_one(&c->readers); }
     pthread_mutex_unlock(&c->lock);
+}
+uint64_t clack_str_number_after(ClackString s, size_t at) {
+    uint64_t n = 0;
+    for (; at < s.len && s.data[at] >= '0' && s.data[at] <= '9'; ++at) n = 10 * n + (uint64_t)(s.data[at] - '0');
+    return n;
 }
 ClackString clack_sync_error(ClackEnd *e, int why, uint64_t lagged) {
     bool permits = e->of->kind == CLACK_PERMITS;

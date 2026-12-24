@@ -2797,7 +2797,8 @@ static Value method_call(CG *g,Expr *e,Text want) {
     Value on=expr(g,recv,context),x=deref(g,on);
     if (bytes_of(recv) && !x.movable && clack_mutates_receiver(n)) x=on=copy(g,x);
     Text t=x.type,s=x.code;
-    if (generic(t,"JoinHandle") && !e->arg_count && (eq(n,"abort") || eq(n,"is_finished"))) {
+    if (generic(t,"JoinHandle") && !e->arg_count && (eq(n,"abort") || eq(n,"is_finished") || eq(n,"raw__"))) {
+        if (eq(n,"raw__")) return local(g,"i64",fmt(g,"(int64_t)(intptr_t)%s.p",s));
         if (eq(n,"abort")) { line(g,"clack_task_abort(%s);",s); return unit(); }
         return local(g,"bool",fmt(g,"clack_task_is_finished(%s)",s));
     }
@@ -3353,6 +3354,16 @@ static Text pattern(CG *g,Pattern *p,Value a,bool bindings) {
         return check;
     }
     int tag=0;
+    if (string(t) && p->kind!=PAT_IDENT) {  /* what tokio's channels say when there is nothing to take: texts here */
+        static Text const said[][2]={{"Empty","channel empty"},{"Closed","channel closed"},{"Disconnected","channel closed"},{"Lagged","channel lagged by "},{"Full","no available capacity"}};
+        for (int i=0;i<5;i++) if (eq(n,said[i][0])) {
+            if (i!=3) for (int k=0;k<p->sub_count;k++) if (p->subpats[k]->kind!=PAT_WILDCARD && p->subpats[k]->kind!=PAT_REST) {
+                error(g,p->span,fmt(g,"a channel of tokio does not give the value back that it did not take: write `%s(_)`, and send a clone where it is needed afterwards",n)); break;
+            }
+            if (bindings && p->sub_count==1 && i==3) let_part(g,p->subpats[0]->name,val("u64",fmt(g,"clack_str_number_after(%s, %zu)",s,strlen(said[i][1]))));
+            return i==3?fmt(g,"clack_str_starts_with(%s, CLACK_STR(\"%s\", %zu))",s,said[i][1],strlen(said[i][1])):fmt(g,"clack_str_eq(%s, CLACK_STR(\"%s\", %zu))",s,said[i][1],strlen(said[i][1]));
+        }
+    }
     EnumVariant *v=variant(user_type(g,t),n,&tag);
     Text check="true",member=NULL,mt=NULL;
     if (option(t) && (eq(n,"Some") || eq(n,"None"))) {
@@ -3768,10 +3779,10 @@ static bool may_keep(CG *g,Expr *e) { return may_keep_in(g,e,e); }
 /* The `drop` of a temporary runs when its statement is over. `own`: what comes after it in the list of names is what the statement itself
  * names; from there to `vars` are those of closures that were written out in it, which nobody can use later. */
 static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *e) {
-    if (!g->own_glue || g->dead) return;
+    if (g->dead) return;
     bool asked=false;
     for (Drop *d=g->drops;d && d!=before;d=d->next) {
-        if (!d->tmp || !one_only(g,d->value.type)) continue;
+        if (!d->tmp || !(one_only(g,d->value.type) || holds_ends(g,d->value.type))) continue;  /* others see when the end of a channel goes */
         bool named=false;
         for (Binding *b=g->vars;b && b!=own;b=b->next) {
             named|=strstr(b->val.code,d->value.code) || has_refs(g,b->val.type,0);
@@ -4712,7 +4723,28 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
     Value *given=arena_alloc(&g->mem,sizeof(*given)*(size_t)(task->param_count+1));
     for (int i=0;i<task->param_count && i<closure->arg_count;i++) {
         Value x=expr(g,closure->args[i],NULL);
-        if (!closure->task_moves && clack_is_sync_type(deref(g,x).type)) {  /* the arms are over before the caller goes on: they take from its own end */
+        bool lent=task->params[i].lent;
+        if (task->params[i].passed && x.type && *x.type=='&' && x.type[1]) {
+            given[i]=x;
+            TypeExpr *type=NULL,**at=&type; Text t=x.type;
+            for (;*t=='&';t++,at=&(*at)->inner) { *at=arena_alloc(&g->mem,sizeof(**at)); memset(*at,0,sizeof(**at)); (*at)->kind=TY_REF; (*at)->is_mut=task->params[i].type && task->params[i].type->is_mut; }
+            *at=arena_alloc(&g->mem,sizeof(**at)); memset(*at,0,sizeof(**at)); (*at)->kind=TY_NAMED; (*at)->name=(char *)t;
+            task->params[i].type=type;
+            continue;
+        }
+        if (lent) {
+            while (x.type && *x.type=='&') x=deref(g,x);
+            if (known(x.type) && !empty(x.type) && !x.fixed) {
+                given[i]=val(x.type,fmt(g,"&(%s)",x.code));
+                TypeExpr *type=arena_alloc(&g->mem,sizeof(*type)); memset(type,0,sizeof(*type));
+                type->kind=TY_NAMED; type->name=(char *)x.type;
+                task->params[i].type=type;
+                continue;
+            }
+            task->params[i].lent=0;  /* a text of the program itself, or nothing at all */
+        }
+        bool taken=closure->task_moves || task->params[i].taken;
+        if (!taken && clack_is_sync_type(deref(g,x).type)) {  /* the arms are over before the caller goes on: they take from its own end */
             x=deref(g,x); x=val(fmt(g,"&%s",x.type),fmt(g,"&(%s)",x.code)); given[i]=x;
             TypeExpr *type=arena_alloc(&g->mem,sizeof(*type)),*to=arena_alloc(&g->mem,sizeof(*to)); memset(type,0,sizeof(*type)); memset(to,0,sizeof(*to));
             to->kind=TY_NAMED; to->name=(char *)(x.type+1); type->kind=TY_REF; type->inner=to;
@@ -4724,7 +4756,7 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
             error(g,closure->args[i]->span,fmt(g,"a task cannot use this: %s holds a reference, and what it refers to may be gone or change while the task runs",x.type));
             return unit();
         }
-        if (!closure->task_moves && has_inside(g,x.type,READERS)) {
+        if (!taken && has_inside(g,x.type,READERS)) {
             error(g,closure->args[i]->span,"join! and select! work with copies: take the receiver out of this value first, and use it by its own name");
             return unit();
         }
@@ -4759,7 +4791,7 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
     while (*at && (*at)->task!=task) at=&(*at)->next;
     if (!*at) { *at=arena_alloc(&g->mem,sizeof(**at)); **at=(Queued){NULL,task,g->owner}; }
     Text *types=arena_alloc(&g->mem,sizeof(*types)*(size_t)(task->param_count+1));
-    for (int i=0;i<task->param_count;i++) types[i]=ctype(g,given[i].type);
+    for (int i=0;i<task->param_count;i++) types[i]=task->params[i].lent?fmt(g,"%s *",ctype(g,given[i].type)):ctype(g,given[i].type);
     Text ops=ops_of(g,ret);
     StrBuf body={0},*prev=g->out; int indent=g->indent; g->out=&body; g->indent=0;
     if (task->param_count) {
@@ -4777,7 +4809,7 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
         line(g,"cl_env_%s *%s = clack_alloc(sizeof *%s);",sym,env,env);
         for (int i=0;i<task->param_count;i++) {
             line(g,"%s->a%d = %s;",env,i,given[i].code);
-            own(g,val(given[i].type,fmt(g,"%s->a%d",env,i)),"false");  /* they go to the task */
+            if (!task->params[i].lent) own(g,val(given[i].type,fmt(g,"%s->a%d",env,i)),"false");  /* they go to the task */
         }
     }
     return tmp(g,fmt(g,"JoinHandle<%s>",nothing?"()":ret),fmt(g,"clack_task_spawn(cl_run_%s, %s, %s)",sym,ops,env));
@@ -4792,15 +4824,15 @@ static void task_start(CG *g,Item *task,Text owner) {
     if (task->param_count) line(g,"cl_env_%s *e = env;",sym);
     for (int i=0;i<task->param_count;i++) args=join_arg(g,args,fmt(g,"e->a%d",i));
     line(g,"if (!result) {"); g->indent++;  /* it was stopped before it began */
-    for (int i=0;i<task->param_count;i++) drop(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)));
+    for (int i=0;i<task->param_count;i++) if (!task->params[i].lent) drop(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)));
     line(g,"return;"); g->indent--; line(g,"}");
-    for (int i=0;i<task->param_count;i++) own(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)),"true");
+    for (int i=0;i<task->param_count;i++) if (!task->params[i].lent) own(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)),"true");
     if (nothing) line(g,"%s(%s);",sym,args);
     else {
         line(g,"*(%s *)result = %s(%s);",ctype(g,ret),sym,args);
         own(g,val(ret,fmt(g,"(*(%s *)result)",ctype(g,ret))),"false");
     }
-    for (int i=0;i<task->param_count;i++) if (only_reads(g,task,i)) drop(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)));
+    for (int i=0;i<task->param_count;i++) if (!task->params[i].lent && only_reads(g,task,i)) drop(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)));
     g->indent--; line(g,"}\n");
 }
 static Value task_library(CG *g,Expr *e,const Builtin *b,Text expected) {
@@ -4924,8 +4956,9 @@ static Text signature(CG *g,Item *fn,Text owner) {
         if (!t) { error(g,p->type?p->type->span:fn->span,fmt(g,"the type of `%s` has no form in C: a closure cannot be handed on here; pass the name of a function",name)); t="i64"; }
         Text n=g->header?ident(g,name):fmt(g,"p_%s_%d",ident(g,name),i);
         Text as=c_param(g,fn,i);
-        args=join_arg(g,args,fmt(g,"%s %s",as?as:storage(g,t),n));
+        args=join_arg(g,args,fmt(g,"%s %s%s",as?as:storage(g,t),p->lent?"*":"",n));
         if (!g->header) {
+            if (p->lent) { Value at=val(t,fmt(g,"(*%s)",n)); at.seen=p->lent==1; bind(g,name,at); continue; }  /* it stays where it is */
             Value v=val(t,n); v.param=true;
             v.seen=*t=='&'?(p->is_self?!p->self_mut:p->type && p->type->kind==TY_REF && !p->type->is_mut):!fn->is_extern_c && only_reads(g,fn,i);
             bind(g,name,v);
@@ -4960,7 +4993,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     directive(g,fn->span);
     line(g,"%s%s {",seen,sig); g->indent++;
     size_t top=g->out->len;
-    for (Binding *p=g->params;p;p=p->next) if (!fn->is_extern_c && !p->val.seen) track(g,p->val);
+    for (Binding *p=g->params;p;p=p->next) if (!fn->is_extern_c && !p->val.seen && !starts(p->val.code,"(*")) track(g,p->val);
     if (fn->is_extern_c) own_params(g,fn);
     if (!empty(g->ret)) line(g,"%s cl_result = {0};",ctype(g,g->ret));
     for (int i=0;i<fn->requires_count;i++) assertion(g,fn->requires_clauses[i],MIR_REQUIRE,"requires");

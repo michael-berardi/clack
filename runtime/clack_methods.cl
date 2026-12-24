@@ -35,6 +35,9 @@ impl String {
     pub fn make_ascii_uppercase(&mut self) { let s = clack_std_pure_ascii(self, true); *self = s; }
     pub fn eq_ignore_ascii_case(&self, other: &str) -> bool { clack_std_pure_same_ascii(self, other) }
     pub fn to_owned(&self) -> String { self.to_string() }
+    // of what a task that did not get to its end gives: tokio's JoinError
+    pub fn is_cancelled(&self) -> bool { self == "task was cancelled" }
+    pub fn is_panic(&self) -> bool { self.starts_with("task panicked: ") }
     pub fn into_owned(self) -> String { self }
     pub fn into_string(self) -> String { self }
     pub fn as_mut_str(&mut self) -> &mut String { self }
