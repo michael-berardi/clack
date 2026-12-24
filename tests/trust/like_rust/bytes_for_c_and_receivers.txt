@@ -1,0 +1,11 @@
+Some("mac") None Some("")
+Err("data provided does not contain a nul")
+Ok("hello")
+data provided contains an interior nul byte at byte position 2
+data provided is not nul terminated
+"a"
+[127.0.0.1:2]
+late
+true 4
+Ok(7)
+late
