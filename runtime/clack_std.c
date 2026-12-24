@@ -71,6 +71,7 @@ size_t clack_std_ptr_at(size_t p) { if (!p) clack_panic("null pointer dereferenc
 ClackString clack_std_ptr_text(size_t p) { const char *s = (const char *)(uintptr_t)clack_std_ptr_at(p); size_t n = strlen(s); return n ? text(s, n) : none(); }
 void clack_std_ptr_copy(size_t from, size_t to, size_t n) { if (n) memcpy((void *)(uintptr_t)clack_std_ptr_at(to), (const void *)(uintptr_t)clack_std_ptr_at(from), n); }
 ClackString clack_std_pure_text(ClackVec *b) { return b->len ? text((const char *)b->data, b->len) : none(); }
+ClackString clack_std_c_text(size_t p) { const char *s = (const char *)p; return s && *s ? text(s, strlen(s)) : none(); }
 ClackVec clack_std_pure_bytes(ClackString s) {
     ClackVec v = clack_vec_with_cap(1, s.len);
     if (s.len) memcpy(v.data, s.data, s.len);

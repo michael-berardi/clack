@@ -1,0 +1,5 @@
+use given::{params, List};
+mod c;
+mod d;
+pub fn go() -> usize { c::tag(params!["a", 1, 2.5]) }
+pub fn two() -> usize { d::four() + d::e::eight() }

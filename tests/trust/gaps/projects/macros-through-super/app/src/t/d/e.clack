@@ -1,0 +1,2 @@
+use crate::t::*;
+pub fn eight() -> usize { params![].all.len() + params!["x"].all.len() }

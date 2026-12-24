@@ -29,6 +29,7 @@ extern "C" {
     #[axiom] fn clack_std_pure_duration_as(secs: u64, nanos: u32, spec: &str) -> String;
     #[axiom] fn clack_std_pure_status(raw: i32) -> String;
     #[axiom] fn clack_std_pure_text(b: &[u8]) -> String;
+    #[axiom] fn clack_std_c_text(p: usize) -> String;
     #[axiom] fn clack_std_pure_bytes(s: &str) -> Vec<u8>;
     #[axiom] fn clack_std_ptr_text(p: *const i8) -> String;
     #[axiom] fn clack_std_ptr_at(p: *const i8) -> usize;
@@ -372,6 +373,8 @@ impl CString {
         while at < bytes.len() { if bytes[at] == 0 { return Err(NulError { at: at, bytes: bytes }); } at += 1; }
         Ok(std__c(s))
     }
+    // A copy of what C has there, up to its 0.
+    #[fresh] pub fn from_ptr(p: *const i8) -> &CString { std__c(clack_std_c_text(p as usize)) }
     pub fn to_str(&self) -> Result<&str, Utf8Error> { match str__from_utf8(&clack_std_pure_bytes(self.text__())) { Ok(_) => Ok(self.text__()), Err(e) => Err(e) } }
     pub fn to_string_lossy(&self) -> String { clack_std_pure_utf8_lossy(self.text__()) }
     pub fn into_string(self) -> Result<String, Utf8Error> { str__from_utf8(&clack_std_pure_bytes(self.text__())) }
@@ -2923,6 +2926,7 @@ pub fn mem__swap<T>(a: &mut T, b: &mut T) { swap__(a, b); }
 pub fn mem__replace<T>(a: &mut T, b: T) -> T { let mut x = b; swap__(a, &mut x); x }
 pub fn mem__take<T: Default>(a: &mut T) -> T { let mut x: T = Default::default(); swap__(a, &mut x); x }
 pub fn mem__drop<T>(x: T) {}
+pub fn mem__forget<T>(x: T) { let mut kept: Vec<T> = Vec::new(); kept.push(x); kept.forget__(); }
 pub fn mem__zeroed<T>() -> T { zeroed__::<T>() }
 // Zeros until something is written, so that nothing is read that was there before. A type that zeros are no value of is refused.
 pub struct MaybeUninit<T> { pub v__: T }
@@ -3396,6 +3400,8 @@ impl<T> VecDeque<T> {
     pub fn all__(&mut self) -> Vec<T> { let mut all = Vec::new(); loop { match self.pop_front() { Some(x) => { all.push(x); } None => { break; } } } all }
     pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) { let mut kept: VecDeque<T> = VecDeque::new(); loop { match self.pop_front() { Some(x) => { if f(&x) { kept.push_back(x); } } None => { break; } } } self.v = kept.v; self.gone = 0; }
 }
+impl<T> Index<usize> for VecDeque<T> { type Output = T; fn index(&self, i: usize) -> &T { match self.get(i) { Some(x) => x, None => { panic!("Out of bounds access"); } } } }
+impl<T> IndexMut<usize> for VecDeque<T> { fn index_mut(&mut self, i: usize) -> &mut T { match self.get_mut(i) { Some(x) => x, None => { panic!("Out of bounds access"); } } } }
 impl<T: PartialEq> VecDeque<T> { pub fn contains(&self, x: &T) -> bool { for y in self.iter() { if *y == *x { return true; } } false } }
 impl<T> Default for VecDeque<T> { fn default() -> VecDeque<T> { VecDeque::new() } }
 impl<T: Clone> Clone for VecDeque<T> { fn clone(&self) -> VecDeque<T> { VecDeque { v: self.v.clone(), gone: self.gone } } }

@@ -327,6 +327,13 @@ static bool lifetime(Parser *p) {
 }
 static TypeExpr *trait_type(Parser *p);
 /* `A + B + 'a`, as after `T:`, `impl` and `dyn`. */
+/* A trait that only says something of a type, and has nothing that could be called. */
+static bool marks(const TypeExpr *t) {
+    static const char *const all[] = {"Send", "Sync", "Unpin", "UnwindSafe", "RefUnwindSafe"};
+    const char *n = t->kind == TY_NAMED && t->name ? strrchr(t->name, ':') : NULL; n = n ? n + 1 : t->name;
+    for (size_t i = 0; n && i < sizeof(all) / sizeof(*all); ++i) if (!strcmp(n, all[i])) return true;
+    return false;
+}
 static void trait_list(Parser *p, TypeExpr *into) {
     bool outlives = false;
     do {
@@ -440,6 +447,11 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->span = start;
         trait_list(p, ty);
         if (!ty->arg_count) fail(p, "expected a trait");
+        if (ty->kind == TY_DYN) {  /* `dyn A + Send` goes wherever a `dyn A` does: one type */
+            int n = 0;
+            for (int i = 0; i < ty->arg_count; ++i) if (!marks(ty->args[i])) ty->args[n++] = ty->args[i];
+            if (n) ty->arg_count = n;
+        }
         p->module->callables += clack_to_call(ty);
     } else if (eat(p, TOK_LT)) {  /* `<T as Trait>::Item` */
         ty->kind = TY_ASSOC;
@@ -464,7 +476,7 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->name = eat(p, TOK_BANG) ? arena_strdup(p->arena, "!") : path_name(p);
         ty->kind = !strcmp(ty->name, "_") ? TY_INFER : TY_NAMED;
         if (kind(p) == TOK_LT && (!cast || cast_arguments(p))) type_args(p, ty);
-        if (!strcmp(ty->name, "Box") || (!strcmp(ty->name, "Option") && ty->arg_count == 1 && ty->args[0]->kind == TY_REF)) p->module->abstract = true;  /* `v.last()` lends there */
+        if (!strcmp(ty->name, "Box") || ((!strcmp(ty->name, "Option") || !strcmp(ty->name, "Vec")) && ty->arg_count == 1 && ty->args[0]->kind == TY_REF && (ty->name[0] == 'O' || !ty->args[0]->inner || ty->args[0]->inner->kind != TY_NAMED || strcmp(ty->args[0]->inner->name, "str")))) p->module->abstract = true;  /* `v.last()` lends there */
         if (ty->kind == TY_NAMED) APPEND(p, p->module->types, p->module->type_count, ty);
     }
     ty->span = through(p, start);
@@ -624,7 +636,7 @@ static void pattern_range(Parser *p, Pattern *pat) {
     pat->kind = PAT_RANGE;
     pat->range_inclusive = take(p)->kind == TOK_DOTDOTEQ;
     if (kind(p) == TOK_IDENT && !text_is(look(p, 0), "if")) pat->value_end = path_expr(p, false);
-    else if (kind(p) == TOK_INT_LIT || kind(p) == TOK_CHAR_LIT || kind(p) == TOK_MINUS) pat->range_end = pattern_integer(p);
+    else if (kind(p) == TOK_INT_LIT || kind(p) == TOK_CHAR_LIT || kind(p) == TOK_MINUS || pat->range_inclusive) pat->range_end = pattern_integer(p);  /* an `..=` needs an end */
     else pat->to_open = true;
 }
 static void subpatterns(Parser *p, Pattern *pat, bool fields) {
@@ -1849,7 +1861,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
     }
     e->str_val = seg;
     while (eat(p, TOK_COLONCOLON)) {
-        if (kind(p) == TOK_IDENT && (!strcmp(text(p, look(p, 0)), "try_from") || !strcmp(text(p, look(p, 0)), "successors") || (!strcmp(text(p, look(p, 0)), "from_fn") && !strcmp(seg, "array")))) p->module->abstract = true;
+        if (kind(p) == TOK_IDENT && (!strcmp(text(p, look(p, 0)), "try_from") || !strcmp(text(p, look(p, 0)), "successors") || (!strcmp(text(p, look(p, 0)), "from_fn") && !strcmp(seg, "array")) || !strncmp(text(p, look(p, 0)), "from_raw_parts", 14))) p->module->abstract = true;
         if (kind(p) == TOK_LT) {
             TypeExpr args = {0};
             type_args(p, &args);
@@ -1913,7 +1925,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         }
         return built_in(p, finish(p, e));
     } else if (allow_struct && eat(p, TOK_LBRACE)) struct_lit(p, e);
-    if (e->kind == EXPR_IDENT && !e->path_len) for (struct Future_ *f = p->futures; f; f = f->up) if (!strcmp(f->name, seg)) { if (f->waits) return finish(p, call_of(p, finish(p, e), e->span)); break; }
+    if (e->kind == EXPR_IDENT && !e->path_len) for (struct Future_ *f = p->futures; f; f = f->up) if (!strcmp(f->name, seg)) { if (f->waits) { Expr *run = call_of(p, finish(p, e), e->span); run->named_later = true; return finish(p, run); } break; }
     if (e->path_len == 2 && of_language(e->path_segs[0])) { if (!strcmp(seg, "from") || !strcmp(seg, "try_from")) p->module->abstract = true; library_name(p, seg); }
     if (e->path_len || e->kind == EXPR_STRUCT_LIT || (e->kind == EXPR_IDENT && *seg >= 'A' && *seg <= 'Z')) APPEND(p, p->module->paths, p->module->path_count, e);
     return finish(p, e);
@@ -2440,7 +2452,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         if ((*e->method_name < '0' || *e->method_name > '9') && eat(p, TOK_LPAREN)) {
             e->kind = EXPR_METHOD_CALL;
             e->callee = left;
-            library_name(p, e->method_name);
+            library_name(p, e->method_name); if (!strcmp(e->method_name, "cast")) p->module->abstract = true;
             arguments(p, e, TOK_RPAREN);
             if (e->arg_count == 1) {  /* of a JoinSet or a Runtime: what they are given is a task by then */
                 Expr *arg = e->args[0]; bool work = !strcmp(e->method_name, "spawn") && arg->kind == EXPR_BLOCK && arg->async_block;
