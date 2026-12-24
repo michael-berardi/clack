@@ -961,7 +961,7 @@ static void pattern(Sema *s,Pattern *p,char *t,TypeExpr *full,bool matching,bool
                 if (eq(v->struct_fields[j].name,p->field_names[i])) sub=type(s,v->struct_fields[j].type);
             if (st && p->field_names) for (int j=0;j<st->field_count;j++)
                 if (eq(st->fields[j].name,p->field_names[i])) sub=type(s,st->fields[j].type);
-            if (lent && *sub!='&') sub=wrap(s,"&mut ",sub,"");
+            if (lent && (*sub!='&' || all)) sub=wrap(s,"&mut ",sub,"");  /* a `&str` in there is a `&mut &str` */
             pattern(s,p->subpats[i],sub,all,matching,mut);
         }
     }

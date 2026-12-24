@@ -1,3 +1,0 @@
-["a long enough text"] 1
-["a text in an option"] None 19
-["a text of the block"] 19
