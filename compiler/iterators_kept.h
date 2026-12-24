@@ -1,7 +1,7 @@
 /* Iterators that are kept: in a field, in a tuple, or behind a `&mut`. A list that is gone through where it stands is written out as a loop by
  * closures.c; what is handed to others in the middle of it is one of the iterators of the library, and std's names for them mean those. */
 static const struct { const char *in, *name; int args; const char *is, *of; } kept_names[] = {
-    {"str", "Chars", 0, "Taken__", "char"}, {"str", "Bytes", 0, "Taken__", "u8"}, {"str", "CharIndices", 0, "Taken__", "(usize,char)"},
+    {"str", "Chars", 0, "Chars__", NULL}, {"str", "Bytes", 0, "Taken__", "u8"}, {"str", "CharIndices", 0, "Taken__", "(usize,char)"},
     {"str", "Lines", 0, "Taken__", "&str"}, {"str", "SplitWhitespace", 0, "Taken__", "&str"}, {"str", "SplitAsciiWhitespace", 0, "Taken__", "&str"},
     {"str", "Split", 1, "Taken__", "&str"}, {"str", "SplitN", 1, "Taken__", "&str"}, {"str", "RSplit", 1, "Taken__", "&str"},
     {"slice", "Iter", 1, "Lent__", NULL}, {"slice", "IterMut", 1, "LentMut__", NULL}, {"vec", "IntoIter", 1, "Taken__", NULL}, {"vec", "Drain", 1, "Taken__", NULL},
@@ -29,6 +29,7 @@ static int kept_name(G *g, const T *t) {
 }
 /* What an iterator of the library gives; NULL when that depends on a type parameter. */
 static T *kept_item(G *g, T *t) {
+    if (t->kind == TY_NAMED && t->name && eq(t->name, "Chars__")) return named(g, "char", 0, NULL, NULL);
     if (t->kind != TY_NAMED || !t->name || !t->arg_count) return NULL;
     if (eq(t->name, "Taken__")) return t->args[0];
     if (eq(t->name, "Lent__") || eq(t->name, "LentMut__")) return ref(g, t->args[0], eq(t->name, "LentMut__"));
@@ -77,7 +78,10 @@ static void by_steps(G *g, Expr *e) {
     Expr *from = e; while (goes_through(from) && !eq(name_of(from), "iter") && !eq(name_of(from), "iter_mut") && !eq(name_of(from), "into_iter")) from = callee(from);
     for (Expr *step = e; step != from; step = callee(step)) if (step->known) return;
     if (!from || (from == e && e->known)) return;
-    T *t = infer(g, from, NULL); if (element(plain(t)) || is(plain(t), "Range")) one_by_one(g, from, t);
+    T *t = infer(g, from, NULL), *on = from->kind == EXPR_METHOD_CALL && eq(name_of(from), "chars") && !from->arg_count ? resolve(callee(from)->known) : NULL;
+    if (on && text(plain(on)) && element(plain(t))) {
+        Expr *of = callee(from), *lent = on->kind == TY_REF ? of : unary(g, TOK_AMP, false, of); struct Site *s = from->site; *from = *call_expr(g, name_expr(g, "chars__", from->span), lent, from->span); from->site = s; infer(g, from, NULL);
+    } else if (element(plain(t)) || is(plain(t), "Range")) one_by_one(g, from, t);
     if (from == e) e->known = NULL;
 }
 /* One that is made right here and goes into a tuple, an option or a list with others. `[1, 2].map(f)` is an array, and no iterator. */

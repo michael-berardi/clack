@@ -37,6 +37,7 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - `if let` and `while let` chains with `&&`; labelled `break` and `continue`, labelled blocks, `break value`; lifetimes are accepted.
 - A name bound by `match`, `let` or `for` through a `&` is a reference into what is there, so it can be returned or kept.
 - **Iterators that are kept:** in a struct, an enum, a tuple, an option or a list, and handed on by `&mut`, under the names they have in Rust: `Peekable<Chars<'a>>`, `slice::Iter<'a, T>`, `vec::IntoIter<T>`, `Enumerate<..>` and others.
+- What is made in a block that is an argument, `f(unsafe { made().part() })`, lasts as long as the call.
 - A list pattern takes values out of an array: `let [a, b] = pair;`, `[first, rest @ ..]`. The others stay in it.
 - A `match` by value takes only what gets a name. `Some((_, n))` took all of it, so that a value with a `drop` ended there and was gone afterwards.
 - On macOS a program is started without a copy of the whole process first: in one that holds 800 MB it takes as long as in an empty one.

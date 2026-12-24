@@ -928,6 +928,7 @@ static Expr *seen_there(X *x,Expr *of) {
     if (of->kind==EXPR_METHOD_CALL && !of->arg_count && eq(of->method_name,"deref")) of=un(x,TOK_STAR,of,false);
     const Expr *in=of; while (in && in->kind==EXPR_FIELD) in=in->lhs?in->lhs:in->callee;  /* `m[&k].list.iter()`: a part of what is there. Of a value made here the part is taken */
     bool part=of->kind==EXPR_METHOD_CALL && of->of_range && eq(of->method_name,"slice");  /* `v[1..].iter()`: a part of v, no copy of it */
+    const TypeExpr *gives=in && in!=of && (in->kind==EXPR_CALL || in->kind==EXPR_METHOD_CALL)?known(in):NULL; part|=gives && gives->kind==TY_REF;  /* `c.deref().list.iter()`: of what a reference leads to */
     return part || (in && (in->kind==EXPR_INDEX || (in->kind==EXPR_UNARY && in->op==TOK_STAR)))?un(x,TOK_AMP,of,false):of;
 }
 static bool is_place(Expr *e) {

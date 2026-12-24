@@ -1497,12 +1497,20 @@ static void statements(Parser *p, Expr *e) {
     }
 }
 
+/* `f(unsafe { made().part() })`: what is made in there lasts as long as the call. */
+static void lasts_with_call(Expr *e) {
+    for (; e && (e->kind == EXPR_BLOCK || e->kind == EXPR_UNSAFE) && !e->stmt_count && !e->async_block && !e->here; e = e->tail_expr ? e->tail_expr : e->then_branch) {
+        if (!e->tail_expr && !e->then_branch) return;
+        e->loose = true;
+    }
+}
 static void arguments(Parser *p, Expr *e, TokenKind close) {
     while (kind(p) != close) {
         skip_unbuilt(p, false);
         if (kind(p) == close) break;
         skip_attributes(p);
         Expr *arg = expression(p);
+        if (e->kind != EXPR_MACRO_CALL) lasts_with_call(arg);
         APPEND(p, e->args, e->arg_count, arg);
         if (e->kind == EXPR_MACRO_CALL && close == TOK_RBRACKET && e->arg_count == 1 && eat(p, TOK_SEMI)) {
             Expr *repeat = node(p, EXPR_ARRAY_REPEAT, arg->span);
