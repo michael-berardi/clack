@@ -27,7 +27,7 @@ struct Site {
     T *from, *to;                             /* a value of one type goes where a `dyn` is wanted */
     struct Kept *kept;
 };
-typedef enum { WAIT_BOUND, WAIT_ASSOC, WAIT_METHOD, WAIT_FIELD, WAIT_TRY, WAIT_INDEX, WAIT_COLLECT, WAIT_TASK } WaitFor;
+typedef enum { WAIT_BOUND, WAIT_ASSOC, WAIT_METHOD, WAIT_FIELD, WAIT_TRY, WAIT_INDEX, WAIT_COLLECT, WAIT_PUT, WAIT_TASK } WaitFor;
 typedef struct Wait {
     WaitFor what; T *of, *trait, *result; const char *name; Expr *e; Span at; const char *who;
     Env *env; T *ret; struct Kept *frame;    /* of a method with a closure, which is looked at once it is known what takes it */
@@ -324,6 +324,7 @@ static T *inst(G *g, T *t, const Sub *s) {
         }
         return project(g, of, t->name, t->of_trait ? inst(g, t->of_trait, s) : tr, t->span);
     }
+    if (eq(t->name, "serde_json::Map")) t->name = "Map";  /* its other name */
     Item *it = type_item(g, t);
     int want = it && !it->check_only ? it->generic_count : 0;
     if (!t->inner && !t->arg_count && !want) return t;
@@ -594,6 +595,8 @@ static T *project(G *g, T *base, const char *name, T *trait, Span at) {
     return t;
 }
 /* `of` must implement `trait`, and what that says of associated types holds. False: not known yet. */
+static bool open_part(T *t);
+static void require(G *g, T *of, T *trait, Span at, const char *who);
 static bool oblige(G *g, T *of, T *trait, Span at, const char *who) {
     of = resolve(of);
     const char *n = last(trait->name);
@@ -621,6 +624,11 @@ static bool oblige(G *g, T *of, T *trait, Span at, const char *who) {
     for (int i = 0; i < trait->arg_count; ++i) if (trait->args[i]->kind == TY_BIND) {
         T *have = project(g, of, trait->args[i]->name, trait, at);
         if (!try_unify(g, have, trait->args[i]->inner)) error(g, at, "CL3003", fmt(g, "type mismatch: expected %s, found %s", shown(g, trait->args[i]), shown(g, have)), who);
+    }
+    /* What the impl asks for in turn says more: `Result<C, E>: FromIterator<Result<T, E>>` where `C: FromIterator<T>`, of a C that is known. */
+    if (im && s && !im->assumed && open_part(trait)) for (int i = 0; i < im->it->bound_count; ++i) {
+        T *b = resolve(inst(g, im->it->bounds[i].of, s)), *want = inst(g, im->it->bounds[i].trait, s);
+        if (!is_open(b) && open_part(want)) require(g, b, want, at, who);
     }
     return true;
 }
@@ -697,6 +705,7 @@ static T *use_found(G *g, Expr *e, Found *f, int skip, T *want, Do what);
 static T *block(G *g, Expr *e, T *want);
 static T *here(G *g, T **at);
 static void solve(G *g);
+static void fall_back(G *g);
 static Expr *node(G *g, ExprKind k, Span at) { Expr *e = NEW(Expr); e->kind = k; e->span = at; return e; }
 static Expr *name_expr(G *g, const char *n, Span at) { Expr *e = node(g, EXPR_IDENT, at); e->str_val = (char *)n; return e; }
 static Expr *path_expr(G *g, const char *type_name, const char *n, Span at) {
@@ -932,7 +941,7 @@ static void reveal(G *g, Item *fn, T *self) {
     bool first = g->first_look; Kept *frame = g->frame; g->first_look = true; g->frame = NULL;
     T *all = g->ret = open(g, NULL); if (callable(said->args[0]->name)) all->of_trait = inst(g, said->args[0], NULL);
     T *t = give(g, copy_expr(g, fn->body, NULL, false), all);
-    solve(g);
+    solve(g); fall_back(g);
     t = settled(g, is_open(resolve(all)) ? t : all);
     if (!is_open(t)) for (int i = 0; i < said->arg_count; ++i) require(g, t, inst(g, said->args[i], NULL), said->span, source(fn));
     solve(g);
@@ -1096,6 +1105,7 @@ static T *use_found(G *g, Expr *e, Found *f, int skip, T *want, Do what) {
     return ret;
 }
 static void pattern_in(G *g, Pattern *p, T *t, bool by_ref);
+static T *simple(G *g, const char *n);
 /* `a | b`, `&p`, `n @ p` and `[a, .., b]`; false for any other. */
 static bool pattern_around(G *g, Pattern *p, T *t, bool by_ref) {
     T *whole = resolve(t), *el;
@@ -1130,6 +1140,10 @@ static void pattern_in(G *g, Pattern *p, T *t, bool by_ref) {
             else pattern_in(g, one, lent ? ref(g, each, mut) : each, lent && !mut);
         }
         return;
+    }
+    if (in && is_open(in) && !in->name) {  /* a literal says what is looked at: `matches!(s.as_ref(), "a" | "b")` */
+        T *is_ = p->kind == PAT_STR ? seen ? simple(g, "str") : ref(g, simple(g, "str"), false) : p->kind == PAT_BOOL ? simple(g, "bool") : NULL;
+        if (is_) unify(g, in, is_);
     }
     if (p->kind != PAT_ENUM && p->kind != PAT_TUPLE && p->kind != PAT_STRUCT) return;
     int rest = -1; for (int i = 0; i < p->sub_count; ++i) if (p->subpats[i]->kind == PAT_REST) rest = i;  /* `(a, .., z)`: the ones after it count from the end */
@@ -1314,6 +1328,15 @@ static T *with(G *g, Expr *e, T *a, T *b, T *back) {
     if (t && resolve(t)->kind != TY_FN && signature(g, t, &args, &ret)) { try_unify(g, args, a || b ? pair_or_one(g, a, b) : unit(g)); try_unify(g, ret, sig->inner); }
     return sig->inner;
 }
+/* `into` is made of what is `item`, one by one: what its `FromIterator` says of the two. */
+static void put_into(G *g, T *into, T *item, Expr *e) {
+    into = resolve(into); T *i = resolve(item);
+    if (!into || !i) return;
+    if (is_open(into)) { later(g, (Wait){.what = WAIT_PUT, .of = into, .trait = item, .e = e, .at = e->span}); return; }
+    if (element(into)) { try_unify(g, element(into), i); return; }
+    if (is(into, "Map") && into->arg_count > 1 && i->kind == TY_TUPLE && i->arg_count == 2) { try_unify(g, into->args[0], i->args[0]); try_unify(g, into->args[1], i->args[1]); return; }
+    if (type_item(g, into) && !box_of(into)) { Sub *s; Impl *im; implements(g, into, named(g, "FromIterator", 1, i, NULL), &s, &im); }
+}
 /* What a chain is collected into: what it says, or what is wanted. */
 static T *collected(G *g, Expr *e, T *item, T *want) {
     T *to = e->targ_count ? here(g, &e->targs[0]) : want && !is_open(resolve(want)) ? want : NULL, *t = to ? resolve(to) : NULL, *i = resolve(item);
@@ -1322,7 +1345,7 @@ static T *collected(G *g, Expr *e, T *item, T *want) {
         return t_;
     }
     if ((is(t, "Result") || is(t, "Option")) && t->arg_count && i && i->kind == TY_NAMED && eq(i->name, t->name)) {
-        T *in = resolve(t->args[0]); if (element(in)) try_unify(g, element(in), i->args[0]);
+        put_into(g, t->args[0], i->args[0], e);
         if (is(t, "Result") && i->arg_count > 1 && t->arg_count > 1) try_unify(g, t->args[1], i->args[1]);
     } else if (is(t, "Map") && i && i->kind == TY_TUPLE && i->arg_count == 2) { if (t->arg_count > 1) { try_unify(g, t->args[0], i->args[0]); try_unify(g, t->args[1], i->args[1]); } }
     else if (t->arg_count == 1 && i) try_unify(g, t->args[0], i);
@@ -1455,7 +1478,8 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
                 Expr *f = node(g, EXPR_CLOSURE, e->span); Param p = {.name = fmt(g, "given%d__", ++g->serial), .span = e->span}; Pattern *is = NEW(Pattern);
                 *is = (Pattern){.kind = PAT_IDENT, .name = p.name, .span = e->span}; p.pat = is; ADD(f->closure_params, f->closure_param_count, p); f->rhs = name_expr(g, p.name, e->span);
                 e->method_name = e->str_val = "flat_map"; ADD(e->args, e->arg_count, f); return chain(g, e, on, want);
-            } return element(in) ? vec(g, element(in)) : (is(in, "Option") || is(in, "Result")) && in->arg_count ? vec(g, in->args[0]) : NULL; }
+            } if (is(in, "Map") && in->arg_count > 1) return vec(g, item_of(g, NULL, item));
+            return element(in) ? vec(g, element(in)) : (is(in, "Option") || is(in, "Result")) && in->arg_count ? vec(g, in->args[0]) : NULL; }
         return NULL;
     }
     if (count == 1) {
@@ -1487,7 +1511,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if (IS("skip") || IS("take") || IS("step_by")) { infer(g, a[0], size); return vec(g, item); }
         if (IS("try_for_each")) { t = with(g, a[0], item, NULL, want && !is_open(resolve(want)) ? want : NULL); if (!e->want && !e->targ_count && t) { e->want = t; ADD(g->late, g->late_count, &e->want); } return t; }
         if (IS("zip")) { t = infer(g, a[0], NULL); T *other = item_of(g, a[0], t); return other ? vec(g, pair(g, item, other)) : NULL; }
-        if (IS("chain")) { infer(g, a[0], NULL); return vec(g, item); }
+        if (IS("chain")) { T *more = item_of(g, a[0], infer(g, a[0], NULL)); if (more) try_unify(g, item, more); return vec(g, item); }
         if ((IS("windows") || IS("chunks") || IS("chunks_exact")) && element(base)) { infer(g, a[0], size); return vec(g, ref(g, vec(g, own), false)); }
         return NULL;
     }
@@ -1502,6 +1526,8 @@ static bool cased(G *g, Expr *e) {
 }
 static bool twice(T *t) { t = resolve(t); T *in = t && t->kind == TY_REF ? resolve(t->inner) : NULL; return in && in->kind == TY_REF && !in->is_mut; }
 static T *waited(G *g, T *t);
+/* `std::iter::once` and the like, which closures.c writes out itself. */
+static bool of_iter(const Expr *f) { return f && f->path_len > 1 && eq(f->path_segs[f->path_len - 2], "iter"); }
 static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     const char *n = name_of(e); Found f;
     T *base = plain(on);
@@ -1515,6 +1541,9 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         }
     }
     if (eq(n, "extend") && e->arg_count == 1 && cased(g, e->args[0])) { Expr *of = e->args[0]; e->args[0] = method_expr(g, of, "chars", NULL, of->span); }
+    if (eq(n, "extend") && e->arg_count == 1 && (text(base) || element(base) || in_library(g, type_item(g, base))) && is(plain(infer(g, e->args[0], NULL)), "Option")) {  /* one or none */
+        Expr *of = e->args[0]; e->args[0] = method_expr(g, of, "many__", NULL, of->span);
+    }
     if (eq(n, "clone") && !e->arg_count && twice(on)) { struct Site *s = e->site; *e = *unary(g, TOK_STAR, false, moved(g, callee(e))); e->site = s; return infer_any(g, e, want); }  /* of a `&&T`: the `&T` */
     if (eq(n, "clone") && !e->arg_count && resolve(on)->kind == TY_REF && !resolve(on)->is_mut && callee(e)->kind == EXPR_UNARY && callee(e)->op == TOK_STAR) { struct Site *s = e->site; *e = *callee(e); if (s) e->site = s; return on; }
     if (shares(base) && eq(n, "as_ref") && !e->arg_count && base->arg_count) {
@@ -1580,16 +1609,18 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         struct Site *s = e->site; Expr *of = callee(e), *f_ = e->args[0], *to = name_expr(g, "array_map__", e->span); to->names_item = true;
         *e = *call_expr(g, to, of, e->span); ADD(e->args, e->arg_count, f_); e->site = s; return infer_any(g, e, want);
     }
-    if (element(base) && callee(e) && (callee(e)->kind == EXPR_CALL || callee(e)->kind == EXPR_IDENT || (callee(e)->kind == EXPR_METHOD_CALL && eq(name_of(callee(e)), "split_by__"))) && g->fn && !in_library(g, g->fn)) {  /* an iterator that was kept, or that a closure gave: it is a list here */
+    if (element(base) && callee(e) && ((callee(e)->kind == EXPR_CALL && !of_iter(callee(callee(e)))) || callee(e)->kind == EXPR_IDENT || (callee(e)->kind == EXPR_METHOD_CALL && eq(name_of(callee(e)), "split_by__"))) && g->fn && !in_library(g, g->fn)) {  /* an iterator that was kept, or that a closure gave: it is a list here */
         static const char *const going[] = {"any","all","count","filter","map","position","find","filter_map","find_map","fold","sum","product","enumerate","zip","chain","skip","take_while","skip_while","map_while","for_each","flat_map","collect","max_by_key","min_by_key","max_by","min_by","rev","cloned","copied","try_for_each","partition","peekable","next",NULL};
         for (int i = 0; going[i]; ++i) if (eq(n, going[i]) && (callee(e)->kind != EXPR_IDENT || !eq(n, "next")) && !find_method(g, base, n, NULL, &f)) { Expr *of = method_expr(g, callee(e), "into_iter", NULL, e->span); if (e->lhs) e->lhs = of; e->callee = of; T *t = infer(g, of, NULL); return method_on(g, e, t, want, done); }
     }
     if (eq(n, "split") && e->arg_count == 1 && element(base)) n = e->method_name = e->str_val = "split_by__";  /* `list.split(|x| ..)` */
     if (eq(n, "iter") && !e->arg_count && is(base, "Option") && base->arg_count && callee(e)) {
-        Expr *of = callee(e); if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, false, of); lent->known = ref(g, base, false); of = lent; }
+        Expr *of = callee(e); T *in = resolve(base->args[0]);
+        if (in->kind == TY_REF && !in->is_mut) { if (!opened && resolve(on)->kind == TY_REF) { of = unary(g, TOK_STAR, false, of); of->known = base; } }  /* the reference in it is what is given: a `&&T` is one here */
+        else if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, false, of); lent->known = ref(g, base, false); of = lent; }
         struct Site *s = e->site; Expr *list = method_expr(g, of, "many__", NULL, e->span); *e = *method_expr(g, list, "into_iter", NULL, e->span); e->site = s; return infer_any(g, e, want);
     }
-    if (eq(n, "into_iter") && !e->arg_count && is(base, "Option") && base->arg_count && callee(e)) {  /* a list of one or none */
+    if (eq(n, "into_iter") && !e->arg_count && (is(base, "Option") || (is(base, "Result") && resolve(on)->kind != TY_REF)) && base->arg_count && callee(e)) {  /* a list of one or none */
         struct Site *s = e->site; Expr *list = method_expr(g, callee(e), "many__", NULL, e->span); *e = *method_expr(g, list, "into_iter", NULL, e->span); e->site = s; return infer_any(g, e, want);
     }
     if (eq(n, "try_into") && !e->arg_count && !stand_in(g, base) && !find_method(g, base, n, NULL, &f)) {  /* `T::try_from(x)`, where what is wanted says T */
@@ -1602,7 +1633,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     }
     static const struct { const char *of, *method, *fn; int args; bool mut; } lending[] = {
         {"[", "first", "first__", 0, false}, {"[", "last", "last__", 0, false}, {"[", "get", "get__", 1, false}, {"[", "first_mut", "first_mut__", 0, true}, {"[", "last_mut", "last_mut__", 0, true}, {"[", "get_mut", "get_mut__", 1, true},
-        {"Map", "get", "map_get__", 1, false}, {"Map", "get_mut", "map_get_mut__", 1, true}, {"Option", "as_ref", "as_ref__", 0, false}, {"Option", "as_mut", "as_mut__", 0, true},
+        {"Map", "get", "map_get__", 1, false}, {"Map", "get_mut", "map_get_mut__", 1, true}, {"Option", "as_ref", "as_ref__", 0, false}, {"Option", "as_mut", "as_mut__", 0, true}, {"Result", "as_ref", "result_as_ref__", 0, false}, {"Result", "as_mut", "result_as_mut__", 0, true},
         {"Option", "take", "option_take__", 0, true}, {"Option", "replace", "option_replace__", 1, true}, {"Option", "insert", "option_insert__", 1, true}, {"Option", "get_or_insert", "option_get_or_insert__", 1, true}};
     T *asks = plain(want); T *told = is(asks, "Option") && asks->arg_count ? resolve(asks->args[0]) : NULL;
     if (g->fn && g->fn->span.file_id != g->library_file) for (size_t i = 0; i < sizeof(lending) / sizeof(*lending); ++i) {
@@ -2578,6 +2609,7 @@ static bool wait_over(G *g, Wait *w) {
         if (!gathered(g, w->e, NULL, w->trait, of, &made)) { collected(g, w->e, w->trait, of); ADD(w->e->targs, w->e->targ_count, of); ADD(g->late, g->late_count, &w->e->targs[0]); }
         g->env = env; g->ret = ret; g->frame = frame; return true;
     }
+    if (w->what == WAIT_PUT) { put_into(g, of, w->trait, w->e); return true; }
     if (w->what == WAIT_FIELD) { T *t = field_of(g, base_through_boxes(g, w->e, of), w->name); if (t) meet(g, t, w->result); return true; }
     if (w->what == WAIT_INDEX) { T *in = through_boxes(g, &w->e->lhs, of), *t = element(plain(in)); if (!t) t = is(plain(in), "Map") && plain(in)->arg_count > 1 ? plain(in)->args[1] : indexed(g, w->e, in); if (t) meet(g, t, w->result); return true; }
     if (w->what == WAIT_TASK) { T *t = task_gives(g, w->name, of); if (t) meet(g, t, w->result); return true; }
@@ -3373,6 +3405,17 @@ static void finish(G *g, Expr *e) {
     e->known = known; e->site = NULL;
 }
 
+/* What Rust falls back on where nothing in the function says more: a text seen `as_ref()` is a `str`, which is all that a `Cow<str>` can be seen as. */
+static void fall_back(G *g) {
+    for (bool some = true; some;) {
+        some = false;
+        for (Wait *w = g->waits; w && !some; w = w->next) if (w->what == WAIT_BOUND && eq(last(w->trait->name), "AsRef") && w->trait->arg_count && text(plain(w->of))) {
+            T *to = resolve(w->trait->args[0]); if (is_open(to)) some = unify(g, to, named(g, "str", 0, NULL, NULL));
+        }
+        if (some) solve(g);
+    }
+}
+
 /* ---- one function at a time ---- */
 static void function(G *g, Item *fn, T *self) {
     int errors = g->d->error_count;
@@ -3392,7 +3435,7 @@ static void function(G *g, Item *fn, T *self) {
     g->env = before; g->contract = false;
     T *t = infer(g, fn->body, fn->ret_type ? g->ret : NULL);
     if (fn->ret_type && !ends(fn->body)) coerce(g, fn->body, t, g->ret);
-    solve(g);
+    solve(g); fall_back(g);
     for (bool some = true; some;) {  /* a closure that goes to a method nobody knows: the type checker finds out */
         some = false;
         for (Wait *w = g->waits; w && !some; w = w->next) if (w->what == WAIT_METHOD) for (int i = 0; i < w->e->arg_count; ++i) if (holds_closure(w->e->args[i]) && !w->e->args[i]->known) {

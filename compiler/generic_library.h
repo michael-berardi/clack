@@ -378,6 +378,8 @@ static const char *const clack_generic_library[] = {
     "fn as_ref__<T>(o: &Option<T>) -> Option<&T> { match o { Some(x) => Some(x), None => None } }\n",
     "fn as_deref__<T>(o: &Option<Box<T>>) -> Option<&T> { match o { Some(x) => Some(&**x), None => None } }\n",
     "fn as_deref_mut__<T>(o: &mut Option<Box<T>>) -> Option<&mut T> { match o { Some(x) => Some(&mut **x), None => None } }\n",
+    "fn result_as_ref__<T, E>(r: &Result<T, E>) -> Result<&T, &E> { match r { Ok(x) => Ok(x), Err(e) => Err(e) } }\n",
+    "fn result_as_mut__<T, E>(r: &mut Result<T, E>) -> Result<&mut T, &mut E> { match r { Ok(x) => Ok(x), Err(e) => Err(e) } }\n",
     "fn as_mut__<T>(o: &mut Option<T>) -> Option<&mut T> { match o { Some(x) => Some(x), None => None } }\n",
     "#[derive(Debug, Clone, PartialEq, Eq)] enum IntErrorKind { Empty, InvalidDigit, PosOverflow, NegOverflow, Zero }\n",
     "#[derive(Debug, Clone, PartialEq, Eq)] struct ParseIntError { kind: IntErrorKind }\n",

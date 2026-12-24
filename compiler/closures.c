@@ -730,7 +730,7 @@ static const char *maker(Expr *e) {
     const char *n=f->path_segs[f->path_len-1]; return one_of(n,names) && e->arg_count==(eq(n,"empty")?0:eq(n,"repeat_n")?2:1)?n:NULL;
 }
 /* A chain has no methods of the program, and must not be looked at for its type: that would write it out as a list. */
-static bool from_library(X *x,Expr *e) { return !e->of_type && (e->of_lists || !x->v->any_own(x->v->sema,e->method_name) || iterates(x,receiver(e)) || !x->v->own(x->v->sema,e->method_name,receiver(e))); }
+static bool from_library(X *x,Expr *e) { return !e->of_type && !(e->means && eq(e->means->name,e->method_name)) && (e->of_lists || !x->v->any_own(x->v->sema,e->method_name) || iterates(x,receiver(e)) || !x->v->own(x->v->sema,e->method_name,receiver(e))); }
 /* Whether e gives one value after another. A list with a name is not one in Rust either, unless a chain was put into it. */
 static bool iterates(X *x,Expr *e) {
     static const char *const sources[]={"iter","iter_mut","into_iter","chars","bytes","lines","split","keys","values","into_values","into_keys","char_indices","values_mut","split_whitespace",
