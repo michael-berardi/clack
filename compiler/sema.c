@@ -1622,6 +1622,7 @@ static Item *ambiguous(Sema *s,Expr *e,const char *name,bool report) {
     if (report) error(s,"CL3002",e?e->span:(Span){0},"ambiguous name; write the full module path before it",name);
     return NULL;
 }
+static const char *stands_in(const ModuleAst *m,Span at);
 #include "stdlib_sema.h"
 /* What a package does not mark `pub` is its own business, and may change with any version of it. */
 /* The value of a constant, the default of a trait and the copy of a generic function are looked at from elsewhere, too: what
@@ -3449,7 +3450,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     }
     s.package=0;
     serde_package(&s); s.traits_file=-1;
-    std_names(&s);
+    std_names(&s); iter_makers(&s);
     clack_closure_params(arena,out_prog->modules,out_prog->module_count);
     bool abstract=s.std_used || s.packages || clack_cfg.whole,methods=s.std_used || clack_cfg.whole;
     for (int i=0;i<out_prog->module_count;i++) { abstract|=out_prog->modules[i]->abstract; methods|=out_prog->modules[i]->methods; }

@@ -94,7 +94,7 @@ silent = {'push', 'push_str', 'clear', 'insert', 'set', 'sort', 'sort_unstable',
 def use(of, n, late):
     k = takes[of][n][0]; a = given.get((of, n)) or ', '.join([{'number': '2', 'float': '1.5'}.get(of, '"b"')] * k); call = f'x.{n}({a})'; pre = before.get((of, n), setup[of])
     if not pre: return ''  # there is no error in one of these
-    if n == 'alias__': return ''  # for the library itself: two names for one list, of which one is given up with forget__
+    if n in ('alias__', 'shell__', 'last__'): return ''  # for the library itself: two names for one list, of which one is given up with forget__; what an Arc counts
     if late: pre += ' let o = Some(x); match o { Some(x) => {'
     end = '}, None => {} } }' if late else '}'
     show = {'String': 'println!("{}", x);', 'Vec': 'println!("{}", x.join("|"));', 'Map': 'println!("{}", x.get("k").unwrap());' if n not in ('clear', 'remove') else 'println!("{}", x.len());', 'Json': 'println!("{}", x);'}.get(of, '')
