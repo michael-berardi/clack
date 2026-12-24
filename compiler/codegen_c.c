@@ -1208,6 +1208,7 @@ static Text record_eq(CG *g,Expr *e,Text x,Text y,Item *it) {
 /* The first part that differs decides, as in Rust: r becomes -1, 0 or 1, and 2 where a NaN has no place. */
 static void order(CG *g,Expr *e,Text t,Text x,Text y,Text r) {
     if (empty(t)) return;
+    if (*t=='&' && !string(t)) { order(g,e,t+1,fmt(g,"(*(%s))",x),fmt(g,"(*(%s))",y),r); return; }  /* what they refer to */
     if (string(t)) { line(g,"{ int c = clack_str_cmp(%s, %s); %s = c < 0 ? -1 : c > 0; }",x,y,r); return; }
     if (integer(t) || floating(t) || eq(t,"bool")) { line(g,"%s = %s < %s ? -1 : %s > %s ? 1 : %s == %s ? 0 : 2;",r,x,y,x,y,x,y); return; }
     if (option(t) || result(t)) {
@@ -1231,6 +1232,10 @@ static void order(CG *g,Expr *e,Text t,Text x,Text y,Text r) {
     error(g,e->span,fmt(g,"%s has no order; does it lack #[derive(PartialOrd)]?",t));
 }
 static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
+    if (op>=TOK_EQEQ && op<=TOK_GE && a.type && b.type) {  /* two references in an option or a list: what they refer to is compared, not where it is */
+        while (*a.type=='&' && !string(a.type)) a=val(a.type+1,fmt(g,"(*(%s))",a.code));
+        while (*b.type=='&' && !string(b.type)) b=val(b.type+1,fmt(g,"(*(%s))",b.code));
+    }
     Text t=a.type, x=a.code, y=b.code, sign=opstr(op);
     Text same=op==TOK_EQEQ || op==TOK_NEQ?json_equal(g,a,b):NULL;
     if (same) return val("bool",fmt(g,"%s%s",op==TOK_NEQ?"!":"",same));
@@ -1283,13 +1288,19 @@ static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
     if (cmp && (option(t) || result(t))) {
         bool opt=option(t);
         Text tag=opt?"is_some":"is_ok",f=opt?"val":"ok",v=arg(g,t,0);
-        Text ok=empty(v)?"true":binary(g,e,TOK_EQEQ,val(v,fmt(g,"%s.%s",x,f)),val(v,fmt(g,"%s.%s",y,f)),false).code;
-        Text err="true";
-        if (!opt) {
-            Text et=arg(g,t,1);
-            if (!empty(et)) err=binary(g,e,TOK_EQEQ,val(et,fmt(g,"%s.err",x)),val(et,fmt(g,"%s.err",y)),false).code;
+        Value same=tmp(g,"bool",fmt(g,"%s.%s == %s.%s",x,tag,y,tag));  /* only what is there is looked at */
+        if (!empty(v)) {
+            line(g,"if (%s && %s.%s) {",same.code,x,tag); g->indent++;
+            line(g,"%s = %s;",same.code,binary(g,e,TOK_EQEQ,val(v,fmt(g,"%s.%s",x,f)),val(v,fmt(g,"%s.%s",y,f)),false).code);
+            g->indent--; line(g,"}");
         }
-        return val("bool",fmt(g,"%s(%s.%s == %s.%s && (%s.%s ? %s : %s))",op==TOK_NEQ?"!":"",x,tag,y,tag,x,tag,ok,err));
+        Text et=opt?NULL:arg(g,t,1);
+        if (et && !empty(et)) {
+            line(g,"if (%s && !%s.%s) {",same.code,x,tag); g->indent++;
+            line(g,"%s = %s;",same.code,binary(g,e,TOK_EQEQ,val(et,fmt(g,"%s.err",x)),val(et,fmt(g,"%s.err",y)),false).code);
+            g->indent--; line(g,"}");
+        }
+        return val("bool",fmt(g,"%s%s",op==TOK_NEQ?"!":"",same.code));
     }
     if (cmp) return val("bool",fmt(g,"(%s %s %s)",x,sign,y));
     if (floating(t) && op==TOK_PERCENT) return val(t,fmt(g,"fmod(%s, %s)",x,y));
