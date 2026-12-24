@@ -41,7 +41,7 @@ typedef struct Work { Item *fn; T *self; struct Work *next; const Item *like; co
 typedef enum { READ, MUT, MOVE } How;
 typedef struct Capture { const char *name; T *type; How how; bool lent; } Capture;
 typedef struct Kept {
-    Expr *e; Item *it, *in; T *type, *sig; Env *env; bool value, pointer; int kind;  /* kind: Fn, FnMut, FnOnce */
+    Expr *e; Item *it, *in; T *type, *sig; Env *env; bool value, pointer, done; int kind;  /* kind: Fn, FnMut, FnOnce */
     struct Kept **uses; int use_count; struct Kept *frame;
     Capture *all; int count;
     struct Kept *next;
@@ -362,6 +362,7 @@ static bool callable(const char *trait) { trait = last(trait); return eq(trait, 
 typedef enum { NO, YES, NOT_KNOWN } Answer;
 static Answer implements(G *g, T *of, T *trait, Sub **sub, Impl **found);
 /* What the language itself says of a type: 1 yes, 0 no, -1 it does not decide this. */
+static const char *not_copied(G *g, Kept *k, bool copy);
 static int by_nature(G *g, T *of, const char *trait) {
     static const char *const marks[] = {"Send","Sync","Sized","Unpin","UnwindSafe","RefUnwindSafe",NULL};
     if (eq(trait, "Num__") || eq(trait, "Whole__") || eq(trait, "Int__") || eq(trait, "Float__") || eq(trait, "Native__")) {
@@ -396,7 +397,8 @@ static int by_nature(G *g, T *of, const char *trait) {
         if (number(of) || eq(of->name, "bool") || eq(of->name, "char") || eq(of->name, "!")) return 1;
         Item *it = type_item(g, of);
         if (it) {
-            if (eq(trait, "Clone") && get(g, &g->kept, it->name)) return 1;  /* `answer` finds out whether it can */
+            Kept *k = eq(trait, "Clone") ? get(g, &g->kept, it->name) : NULL;
+            if (k) return !k->done || !not_copied(g, k, false);  /* before it is done, `answer` finds out whether it can */
             if (it->check_only) return -1;
             if (copy && it->is_copy) return 1;
             if (eq(it->module, "serde_json") && (eq(trait, "Serialize") || eq(trait, "Deserialize"))) return !eq(it->source_name, "Error");
@@ -2711,7 +2713,7 @@ static void keep(G *g, Expr *e, Kept *k) {
         StructField f = {.name = (char *)field_name(c->name), .type = conc(g, t), .span = at}; ADD(k->it->fields, k->it->field_count, f);
         FieldInit init = {.name = f.name, .value = x, .span = at}; ADD(e->fields, e->field_count, init);
     }
-    k->it->is_copy = copy;
+    k->it->is_copy = copy; k->done = true;
     ADD(g->structs, g->struct_count, k->it);
 }
 /* Whether something in a value of this type may be gone before a thread is done with it. */
