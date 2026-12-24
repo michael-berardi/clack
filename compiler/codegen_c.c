@@ -60,6 +60,7 @@ typedef struct {
     Drop *drops, *loop_mark, *return_mark;
     Drop *stop_mark; Text stop_label;  /* the operation of task::timeout around this, if any */
     struct Queued *queued;             /* task bodies to be written */
+    struct Kept { const Item *of; Text type,name,make; struct Kept *next; } *all_kept; int kept; bool constant;  /* lasting.h; `constant`: the value of a constant is at hand */
     bool in_static;     /* the first value of a `static` is at hand */
     bool probing; Text probed;         /* only finding out what a task body returns */
     StrBuf *out;
@@ -2010,6 +2011,7 @@ static Value given_up(CG *g,Value x);
 static void discard(CG *g,Value a);
 static Value own_call(CG *g,Expr *e,Text n,Text want);
 #include "channels_c.h"
+#include "lasting.h"
 /* `drop(x)`: what x holds is released here, not at the end of its scope. */
 static Value drop_now(CG *g,Expr *e) {
     Value x=expr(g,e->args[0],NULL);
@@ -2032,9 +2034,7 @@ static Value named(CG *g,Expr *e,Text want) {
         if (x.code) return x;
         Item *c=e->names_item || n==full?find(g->p->all_consts,g->p->const_count,n):NULL;
         if (c && c->init_expr) {  /* a constant is worked out where it was written: no variable here can stand in for its names */
-            Binding *here=g->vars; bool within=g->in_static; g->vars=NULL; g->in_static=c->kind==ITEM_STATIC;
-            x=expr(g,c->init_expr,c->value_type?type(g,c->value_type):want); g->vars=here; g->in_static=within;
-            return x;
+            return constant_value(g,c,want);
         }
         if (integer(owner) && eq(n,"BITS")) return val("u32",fmt(g,"%d",strtol(owner+1,NULL,10)?(int)strtol(owner+1,NULL,10):64));
         if (floating(owner)) {
@@ -2573,6 +2573,7 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
     if (eq(n,"as_str")) return x;
     if (eq(n,"as_bytes") || eq(n,"bytes")) {
         /* The bytes of the string itself: whoever keeps them or changes them gets a copy. */
+        if (x.fixed && e->callee && literal_bytes(e)) { Value v=val("Vec<u8>",fmt(g,"(*&%s)",lasting(g,e,"Vec<u8>",NULL))); v.seen=1; return v; }
         Value v=local(g,"Vec<u8>",fmt(g,"{(uint8_t *)%s.data, %s.len, %s.len, 1}",s,s,s)); v.seen=x.seen;
         if (strstr(s,"cl_t")) g->lent_tmp=true;
         return v;
@@ -4377,6 +4378,10 @@ static Value unary(CG *g,Expr *e,Text want) {
         if (!t) { Value a=expr(g,sub,NULL); t=fmt(g,"&%s",a.type); }
         return val(t,no_list(g,t+1));
     }
+    if (e->op==TOK_AMP && !e->is_mut_ref && sub && (sub->kind!=EXPR_STR || (want && *want=='&')) && lent_for_good(g,sub)) {
+        Text t=want && *want=='&' && known(want+1) && !unsaid(want+1) && !strchr(want,'$')?want+1:type_of(g,sub);
+        if (known(t) && !empty(t)) return val(fmt(g,"&%s",t),fmt(g,"(&%s)",lasting(g,sub,t,NULL)));
+    }
     bool plain=e->op==TOK_AMP && !e->is_mut_ref && clack_constant(sub);  /* `&5` where a `&u8` is wanted is a u8 */
     Value a=expr(g,sub,plain && want && *want=='&' && want[1]!='&' && !open_itself(want+1) && known(want+1)?want+1:e->op==TOK_AMP?plain && number_type(sub->resolved_type)?sub->resolved_type:NULL:want);
     if (e->op==TOK_AMP) {
@@ -4988,7 +4993,7 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
     StrBuf *parts[]={&g->forwards,&g->types,&g->protos,&g->helpers,&g->body};
     size_t was[5]; for (int i=0;i<5;i++) was[i]=parts[i]->len;
     DiagList *diags=g->diags; Def *defs=g->defs; Glue *glue=g->glue,*shows=g->shows,*writers=g->writers,*readers=g->readers,*ops=g->ops;
-    int serial=g->serial=0; bool failed=g->failed;
+    int serial=g->serial=0; bool failed=g->failed; struct Kept *all_kept=g->all_kept;
     g->open=NULL;
     for (;;) {
         DiagList said={0};
@@ -5004,7 +5009,7 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
         if (!g->learnt) for (Open *o=g->open;o;o=o->next) if (!o->type) o->type=o->otherwise;
         diag_free(&said);
         for (int i=0;i<5;i++) if ((parts[i]->len=was[i]),parts[i]->data) parts[i]->data[was[i]]=0;
-        g->defs=defs; g->glue=glue; g->shows=shows; g->writers=writers; g->readers=readers; g->ops=ops; g->serial=serial;  /* what was cut off is written again */
+        g->all_kept=all_kept; g->defs=defs; g->glue=glue; g->shows=shows; g->writers=writers; g->readers=readers; g->ops=ops; g->serial=serial;  /* what was cut off is written again */
         for (Def *d=defs;d;d=d->next) if (d->at>was[1]) d->complete=false;
     }
     g->diags=diags; g->failed|=failed;

@@ -742,6 +742,12 @@ static bool of_text(Expr *part,const char *type) {
     while (said && *said=='&') said+=!strncmp(said,"&mut ",5)?5:1;
     return eq(type,"String") || (t && t->text) || (t?t->kind==TY_NAMED && (eq(t->name,"String") || eq(t->name,"str")):eq(said,"String") || eq(said,"str"));
 }
+static bool names_local(void *at,const Expr *e) { return local_named(at,(Expr *)e)>=0; }
+/* `&mut X` of a constant, or `&X` of one that can be changed behind a `&`, is to a new value each time. */
+static bool changed_constant(Lower *l,Expr *e,bool mut) {
+    for (int i=0;i<l->s->const_count;i++) { Item *c=l->s->all_consts[i]; if (c->kind==ITEM_CONST && c->value_type && eq(c->name,name(e))) return mut || !clack_type_lasts(l->s,c->value_type); }
+    return false;
+}
 /* `&f()`: a value without a name lasts as long as the block it is made in, and no reference to it any longer. */
 static int kept_here(Lower *l,int x,Expr *e) {
     if (x<0 || !open_block(l) || l->f->ast_item->generic_count) return x;
@@ -2233,11 +2239,11 @@ static int lower_any(Lower *l,Expr *e) {
                     else if (*l->f->locals[from].name=='%' && !l->f->ast_item->generic_count) { Scope *sc=arena_alloc(l->a,sizeof(*sc)); *sc=(Scope){from,l->scope}; l->scope=sc; }  /* as in kept_here */
                 }
             }
-            else if (place && (place->kind==EXPR_IDENT || place->kind==EXPR_PATH)) x=-1;
+            else if (place && (place->kind==EXPR_IDENT || place->kind==EXPR_PATH) && !changed_constant(l,place,op==MIR_BORROW_MUT)) x=-1;
             else if (place && place->of_range && x>=0 && of_text(place,l->f->locals[x].type_name)) {  /* `&s[a..b]` is a text of its own here, as `s.trim()` is */
                 return x;
             }
-            else if (op==MIR_BORROW_SHARED && (clack_constant(place) || clack_empty_list(place))) x=-1;  /* `&0` is there as long as the program runs, as in Rust */
+            else if (op==MIR_BORROW_SHARED && (l->f->ast_item->for_static || clack_constant(place) || clack_lasts(l->s,place,names_local,l))) x=-1;  /* `&0` is there as long as the program runs, as in Rust */
             else x=kept_here(l,x,place);
         }
         MirInst *un=emit(l,op,dst,x,-1,e); un->bin_op=kind; un->str_val=name(e); un->part=part;

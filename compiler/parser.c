@@ -2252,6 +2252,7 @@ static Expr *prefix(Parser *p, bool allow_struct) {
             bytes->callee = finish(p, e);
             bytes->method_name = bytes->str_val = "as_bytes";
             e = bytes;
+            if (*t->num_suffix == 'b') { bytes->num_suffix = "b"; e = node(p, EXPR_UNARY, t->span); e->op = TOK_AMP; e->rhs = finish(p, bytes); }  /* .. which is a `&` */
         }
         break;
     case TOK_IDENT: case TOK_OLD: case TOK_GHOST: case TOK_NEW_KW: case TOK_SELF_LOWER:

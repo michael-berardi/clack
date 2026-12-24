@@ -2439,6 +2439,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
     }
     case EXPR_CALL: return call(g, e, want);
     case EXPR_METHOD_CALL: {
+        if (e->num_suffix && eq(e->num_suffix, "b")) { infer(g, callee(e), NULL); T *t = type(g, TY_ARRAY, NULL, named(g, "u8", 0, NULL, NULL)); t->array_len = (int64_t)e->callee->str_len; return t; }
         of_thread(g, e);
         if (e->kind != EXPR_METHOD_CALL) { T *t = infer(g, e, want); Ask a_ = {NULL, "thread_local", e->span, t}; ADD(g->asks, g->ask_count, a_); return t; }
         a = infer(g, callee(e), NULL); bool done;
@@ -3819,7 +3820,7 @@ static void make_cell(G *g, Item *it) {
         Expr *n = name_expr(g, of->name, it->span); n->names_item = true;
         it->init_expr = call_expr(g, path_expr(g, "LazyLock__std", "made__", it->span), call_expr(g, n, NULL, it->span), it->span);
     }
-    make->kind = ITEM_FN; make->span = it->span; make->module = it->module; make->package = it->package; make->ret_type = t;
+    make->kind = ITEM_FN; make->for_static = !it->per_thread; make->span = it->span; make->module = it->module; make->package = it->package; make->ret_type = t;
     make->name = fmt(g, "make__%s", it->name); make->source_name = it->source_name ? it->source_name : it->name;
     *cell = *make; cell->name = fmt(g, "cell__%s", it->name); cell->is_cell = true; cell->per_thread = it->per_thread; cell->ret_type = ref(g, t, it->is_mut_static);
     make->body = node(g, EXPR_BLOCK, it->span); make->body->tail_expr = it->init_expr;

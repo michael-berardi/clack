@@ -651,6 +651,12 @@ static bool shared_way(const char *t) {
 static bool two_texts(char *a,char *b) { return a && b && ((!strcmp(a,"&String") && !strcmp(b,"&str")) || (!strcmp(a,"&str") && !strcmp(b,"&String"))); }  /* a `&String` and a `&str` */
 /* A name that a pattern gives through a `&` is seen here as what it refers to: next to a real `&` to the same it is one as well. */
 static bool also_ref(const Expr *e,char *t,char *other) { return t && other && *t!='&' && *other=='&' && strncmp(other,"&mut ",5) && eq(deref(other),t) && refers(e); }
+/* `&[T; 2]` next to a `&[T; 3]` or a `&[T]`: `&[T]`. Anything else stays a. */
+static char *as_slices(Sema *s,char *a,char *b) {
+    char *x=a && !strncmp(a,"&[",2)?strrchr(a,';'):NULL,*y=b && !strncmp(b,"&[",2)?strrchr(b,';'):NULL;
+    if (!x || (y && !strcmp(x,y)) || !b || strncmp(a,b,(size_t)(x-a)) || (!y && strcmp(b+(x-a),"]"))) return a;
+    size_t n=(size_t)(x-a); a=arena_strndup(s->a,a,n+1); a[n]=']'; return a;
+}
 static char *joined(Sema *s,char *a,char *b) {
     if (eq(b,"!")) return a;
     if (two_texts(a,b)) return "&str";
@@ -1882,7 +1888,10 @@ static char *infer(Sema *s,Expr *e) {
         if (operand(e)->kind==EXPR_UNARY && operand(e)->op==TOK_AMP && e->cast_type && !e->cast_type->raw && integer(type(s,e->cast_type)))
             error(s,"CL3003",e->span,"a reference is not a number",NULL);
         return type(s,e->cast_type);
-    case EXPR_CALL: case EXPR_METHOD_CALL: case EXPR_MACRO_CALL: return call(s,e);
+    case EXPR_METHOD_CALL:
+        if (e->num_suffix && eq(e->num_suffix,"b")) { call(s,e); char *t=arena_alloc(s->a,32); snprintf(t,32,"[u8;%zu]",e->callee->str_len); return t; }  /* `*b"abc"` */
+        return call(s,e);
+    case EXPR_CALL: case EXPR_MACRO_CALL: return call(s,e);
     case EXPR_FIELD: {
         a=visit(s,e->lhs?e->lhs:e->callee);
         if (s->contract==1 && eq(name,"new")) error(s,"CL5002",e->span,".new is not available inside requires","Use the entry value, not a post-state value.");
@@ -1945,7 +1954,10 @@ static char *infer(Sema *s,Expr *e) {
         for (int i=0;i<e->arg_count;i++) {
             b=visit(s,e->args[i]);
             if (!i) a=b;
-            else if (e->kind==EXPR_ARRAY_LIT) check_type(s,e->args[i],a,b);
+            else if (e->kind==EXPR_ARRAY_LIT) {
+                a=as_slices(s,a,b);
+                check_type(s,e->args[i],a,b);
+            }
         }
         if (e->kind==EXPR_TUPLE) return e->arg_count?"tuple":"()";
         char end[40];
@@ -1962,7 +1974,7 @@ static char *infer(Sema *s,Expr *e) {
         if (integer(b) && gives_literal(e->then_branch) && !gives_literal(e->else_branch)) { check_type(s,e->then_branch,b,a); return b; }
         if (b && *b=='&' && !eq(a,b) && integer(deref(b)) && lent_literal(s,e->then_branch,b)) a=e->then_branch->resolved_type;
         if (also_ref(e->then_branch,a,b)) a=b;
-        if (!two_texts(a,b)) check_type(s,e->else_branch,a,b);
+        a=as_slices(s,a,b); if (!two_texts(a,b)) check_type(s,e->else_branch,a,b);
         return joined(s,a,b);
     case EXPR_MATCH: {
         bool has_guard=false, has_unguarded_catchall=false, open=true;
@@ -1984,7 +1996,7 @@ static char *infer(Sema *s,Expr *e) {
             if (*body=='&' && *b=='&' && !eq(b,body) && integer(deref(body))) { bool all=true; for (int k=0;k<i;k++) all&=lent_literal(s,e->arms[k].body,body); if (all) b=body; }
             bool lent=*body=='&' && *b!='&' && *b!='!'; for (int k=0;k<i && lent;k++) lent=eq(e->arms[k].body->resolved_type,"!") || also_ref(e->arms[k].body,b,body);
             if (lent) b=body;
-            if (!two_texts(b,body)) check_type(s,arm->body,b,body);
+            b=as_slices(s,b,body); if (!two_texts(b,body)) check_type(s,arm->body,b,body);
             b=joined(s,b,body);
             s->env=save;
         }
