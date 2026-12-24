@@ -15,7 +15,7 @@
 #include <math.h>
 #include <time.h>
 
-enum { EOF_EARLY = -100001, WROTE_NONE = -100002, HAS_NUL = -100004, HAS_NUL_PATH = -100007, LONG_PATH = -100008, LATE = -100005, CUT_WITHOUT_WRITE = -100006, NO_HOST = -110000 };
+enum { EOF_EARLY = -100001, WROTE_NONE = -100002, HAS_NUL = -100004, HAS_NUL_PATH = -100007, LONG_PATH = -100008, LATE = -100005, CUT_WITHOUT_WRITE = -100006, NO_HOST = -110000, EOF_IN_TASK = -100009 };
 
 static ClackString text(const char *s, size_t n) { return clack_str_from_len(s, n); }
 static ClackString none(void) { return clack_str_new(); }
@@ -422,12 +422,13 @@ ClackString clack_std_pure_status(int32_t raw) {
 ClackString clack_std_pure_os(int64_t which) { return clack_str_from_cstr(which == 1 ? CLACK_ARCH_NAME : which ? "unix" : CLACK_OS_NAME); }
 
 /* ---- an open file, for as many values as there are ---- */
-typedef struct { atomic_long users; int fd; } Fd;
+/* `waits`: it never blocks in the system, and is waited for here, as every socket of tokio::net is. */
+typedef struct { atomic_long users; int fd; atomic_bool waits; } Fd;
 static int64_t write_stopping(int fd, const void *from, size_t n);
 static Fd *fd_of(int64_t h) { return (Fd *)(intptr_t)h; }
 int64_t clack_std_fd_wrap(int64_t fd) {
     Fd *f = clack_alloc(sizeof *f);
-    atomic_init(&f->users, 1); f->fd = (int)fd;
+    atomic_init(&f->users, 1); atomic_init(&f->waits, false); f->fd = (int)fd;
     return (int64_t)(intptr_t)f;
 }
 int64_t clack_std_fd_keep(int64_t h) { if (h) atomic_fetch_add_explicit(&fd_of(h)->users, 1, memory_order_relaxed); return h; }
@@ -450,16 +451,25 @@ static int64_t read_some(int fd, void *to, size_t n) {
 static int64_t write_some(int fd, const void *from, size_t n) {
     if (clack_stoppable()) return write_stopping(fd, from, n);
     ssize_t r; AGAIN(r, write(fd, from, n > INT_MAX ? INT_MAX : n)); return r < 0 ? FAIL : r; }
-static int64_t write_all(int fd, const char *from, size_t n) {
+/* Whether to go on after a call that found nothing to do: only where the waiting is done here, and once there is something. */
+static bool wait_here(Fd *f, bool write) {
+    if ((errno != EAGAIN && errno != EWOULDBLOCK) || !atomic_load_explicit(&f->waits, memory_order_relaxed)) return false;
+    if (clack_stoppable()) { if (clack_wait_fd(f->fd, write, -1)) return true; errno = EINTR; return false; }
+    struct pollfd p = {f->fd, write ? POLLOUT : POLLIN, 0}; int r; AGAIN(r, poll(&p, 1, -1)); return r > 0;
+}
+static int64_t get(Fd *f, void *to, size_t n) { int64_t r; do r = read_some(f->fd, to, n); while (r < 0 && wait_here(f, false)); return r; }
+static int64_t put(Fd *f, const void *from, size_t n) { int64_t r; do r = write_some(f->fd, from, n); while (r < 0 && wait_here(f, true)); return r; }
+static int64_t write_all(Fd *f, const char *from, size_t n) {
     while (n) {
-        int64_t r = write_some(fd, from, n);
+        int64_t r = put(f, from, n);
         if (r <= 0) return r ? r : WROTE_NONE;
         from += r; n -= (size_t)r;
     }
     return 0;
 }
 /* Everything there is, or no more than `most`. */
-static int64_t read_all(int fd, ClackVec *out, int64_t most) {
+static int64_t read_all(Fd *f, ClackVec *out, int64_t most) {
+    int fd = f->fd;
     size_t had = out->len, room = 8192;
     struct stat st;
     if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0) {
@@ -472,7 +482,7 @@ static int64_t read_all(int fd, ClackVec *out, int64_t most) {
         if (most >= 0 && (int64_t)(out->len - had + want) > most) want = (size_t)(most - (int64_t)(out->len - had));
         if (!want) break;
         clack_vec_reserve(out, want);
-        int64_t r = read_some(fd, (char *)out->data + out->len, want);
+        int64_t r = get(f, (char *)out->data + out->len, want);
         if (r < 0) return r;
         if (!r) break;
         out->len += (size_t)r;
@@ -480,19 +490,19 @@ static int64_t read_all(int fd, ClackVec *out, int64_t most) {
     }
     return (int64_t)(out->len - had);
 }
-int64_t clack_std_fd_read(int64_t h, ClackVec *b) { return read_some(fd_of(h)->fd, b->data, b->len); }
+int64_t clack_std_fd_read(int64_t h, ClackVec *b) { return get(fd_of(h), b->data, b->len); }
 int64_t clack_std_fd_read_exact(int64_t h, ClackVec *b) {
     for (size_t at = 0; at < b->len;) {
-        int64_t r = read_some(fd_of(h)->fd, (char *)b->data + at, b->len - at);
-        if (r <= 0) return r ? r : EOF_EARLY;
+        int64_t r = get(fd_of(h), (char *)b->data + at, b->len - at);
+        if (r <= 0) return r ? r : atomic_load_explicit(&fd_of(h)->waits, memory_order_relaxed) ? EOF_IN_TASK : EOF_EARLY;
         at += (size_t)r;
     }
     return 0;
 }
-int64_t clack_std_fd_read_all(int64_t h, ClackVec *out, int64_t most) { return read_all(fd_of(h)->fd, out, most); }
-int64_t clack_std_fd_write(int64_t h, ClackVec *b) { return write_some(fd_of(h)->fd, (const char *)b->data, b->len); }
-int64_t clack_std_fd_write_text(int64_t h, ClackString s) { return write_all(fd_of(h)->fd, s.data, s.len); }
-int64_t clack_std_fd_write_all(int64_t h, ClackVec *b) { return write_all(fd_of(h)->fd, (const char *)b->data, b->len); }
+int64_t clack_std_fd_read_all(int64_t h, ClackVec *out, int64_t most) { return read_all(fd_of(h), out, most); }
+int64_t clack_std_fd_write(int64_t h, ClackVec *b) { return put(fd_of(h), b->data, b->len); }
+int64_t clack_std_fd_write_text(int64_t h, ClackString s) { return write_all(fd_of(h), s.data, s.len); }
+int64_t clack_std_fd_write_all(int64_t h, ClackVec *b) { return write_all(fd_of(h), (const char *)b->data, b->len); }
 /* what: 0 read some, 1 read exactly, 2 write all */
 int64_t clack_std_fd_at(int64_t h, ClackVec *b, uint64_t at, int64_t what) {
     for (size_t done = 0;;) {
@@ -616,7 +626,7 @@ int64_t clack_std_buf_read_all(int64_t h, ClackVec *out) {
     clack_vec_reserve(out, n);
     if (n) memcpy((char *)out->data + out->len, b->data + b->from, n);
     out->len += n; b->from = b->to = 0;
-    int64_t r = read_all(fd_of(b->h)->fd, out, -1);
+    int64_t r = read_all(fd_of(b->h), out, -1);
     return r < 0 ? r : r + (int64_t)n;
 }
 /* ---- files by their path ---- */
@@ -660,7 +670,7 @@ int64_t clack_std_fs_read(ClackString p, ClackVec *out) {
     int fd; AGAIN(fd, open(at, O_RDONLY | O_CLOEXEC));
     DONE(at);
     if (fd < 0) return FAIL;
-    int64_t r = read_all(fd, out, -1);
+    Fd f = {.fd = fd}; int64_t r = read_all(&f, out, -1);
     close(fd);
     return r;
 }
@@ -669,7 +679,7 @@ static int64_t whole_file(ClackString p, const char *from, size_t n) {
     int fd; AGAIN(fd, open(at, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666));
     DONE(at);
     if (fd < 0) return FAIL;
-    int64_t r = write_all(fd, from, n);
+    Fd f = {.fd = fd}; int64_t r = write_all(&f, from, n);
     close(fd);
     return r;
 }
@@ -756,9 +766,9 @@ int64_t clack_std_fs_copy(ClackString a, ClackString b) {
             static const size_t room = 1 << 17;
             struct stat to;
             if (!fstat(out, &to) && S_ISREG(to.st_mode)) fchmod(out, st.st_mode & 07777);
-            char *b_ = clack_alloc(room);
+            char *b_ = clack_alloc(room); Fd to_ = {.fd = out};
             for (int64_t n; r >= 0 && (n = read_some(in, b_, room)) != 0;) {
-                int64_t w = n < 0 ? n : write_all(out, b_, (size_t)n);
+                int64_t w = n < 0 ? n : write_all(&to_, b_, (size_t)n);
                 r = w < 0 ? w : r + n;
             }
             clack_free(b_);
@@ -1074,7 +1084,7 @@ int64_t clack_std_proc_exec(ClackString program, ClackVec *args, ClackVec *envs,
 /* Reads both to their ends at the same time, so that neither fills up while the other is waited for. */
 int64_t clack_std_proc_both(int64_t a, ClackVec *x, int64_t b, ClackVec *y) {
     x->elem_size = y->elem_size = 1;
-    if (!a || !b) return a ? read_all(fd_of(a)->fd, x, -1) : b ? read_all(fd_of(b)->fd, y, -1) : 0;
+    if (!a || !b) return a ? read_all(fd_of(a), x, -1) : b ? read_all(fd_of(b), y, -1) : 0;
     struct pollfd p[2] = {{fd_of(a)->fd, POLLIN, 0}, {fd_of(b)->fd, POLLIN, 0}};
     ClackVec *to[2] = {x, y};
     while (p[0].fd >= 0 || p[1].fd >= 0) {
@@ -1104,21 +1114,19 @@ static int new_socket(int family) {
 #endif
     return s;
 }
-/* In a task a write takes what there is room for, so that it can be stopped where nobody reads. */
+/* In a task a write takes what there is room for, so that it can be stopped where nobody reads. macOS does not know MSG_DONTWAIT
+ * for a write; there, as with a pipe, there is room for this much once the system says that there is some. */
 static int64_t write_stopping(int fd, const void *from, size_t n) {
-    struct stat st; bool sock = false, pipe_ = false;
-    if (!fstat(fd, &st)) { sock = S_ISSOCK(st.st_mode); pipe_ = S_ISFIFO(st.st_mode); }
-    int flags = fcntl(fd, F_GETFL); bool waits = flags >= 0 && !(flags & O_NONBLOCK);
-    for (;;) {
-        if ((sock || pipe_) && waits && !clack_wait_fd(fd, true, -1)) { errno = EINTR; return FAIL; }
-        ssize_t r = sock ? send(fd, from, n > INT_MAX ? INT_MAX : n,
-#ifdef MSG_NOSIGNAL
-            MSG_NOSIGNAL |
+    struct stat st; bool full = !fstat(fd, &st) && (S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode)); int flags = full ? fcntl(fd, F_GETFL) : 0;
+    if (full && flags >= 0 && !(flags & O_NONBLOCK)) {
+        if (!clack_wait_fd(fd, true, -1)) { errno = EINTR; return FAIL; }
+        size_t room = PIPE_BUF;
+#ifdef __APPLE__
+        if (S_ISSOCK(st.st_mode)) { int low = 0; socklen_t size = sizeof low; room = !getsockopt(fd, SOL_SOCKET, SO_SNDLOWAT, &low, &size) && low > 0 ? (size_t)low : 1; }
 #endif
-            MSG_DONTWAIT) : write(fd, from, pipe_ && waits && n > PIPE_BUF ? PIPE_BUF : n > INT_MAX ? INT_MAX : n);
-        if (r >= 0) return r;
-        if (errno != EINTR && !(sock && waits && (errno == EAGAIN || errno == EWOULDBLOCK))) return FAIL;
+        if (n > room) n = room;
     }
+    ssize_t r; AGAIN(r, write(fd, from, n > INT_MAX ? INT_MAX : n)); return r < 0 ? FAIL : r;
 }
 static int connect_within(int s, const struct sockaddr *to, socklen_t n, int64_t ms) {
     bool stop = clack_stoppable(); int flags = fcntl(s, F_GETFL);
@@ -1296,7 +1304,7 @@ int64_t clack_std_sock_path(ClackString at, int64_t what) {
 }
 int64_t clack_std_sock_accept(int64_t h, ClackVec *from) {
     struct sockaddr_storage a; socklen_t n; int s, fd = fd_of(h)->fd; int64_t v[6];
-    do { if (given_up(fd)) return FAIL; n = sizeof a; s = accept(fd, (struct sockaddr *)&a, &n); } while (s < 0 && errno == EINTR);
+    do { if (given_up(fd)) return FAIL; n = sizeof a; s = accept(fd, (struct sockaddr *)&a, &n); } while (s < 0 && (errno == EINTR || wait_here(fd_of(h), false)));
     if (s < 0) return FAIL;
     fcntl(s, F_SETFD, FD_CLOEXEC);
 #ifdef SO_NOSIGPIPE
@@ -1332,6 +1340,38 @@ ClackString clack_std_sock_path_of(int64_t h, bool peer, int64_t *e) {
     *e = name_of(h, peer, (struct sockaddr *)&a, &n) < 0 ? FAIL : 0;
     size_t most = n > offsetof(struct sockaddr_un, sun_path) ? n - offsetof(struct sockaddr_un, sun_path) : 0;
     return *e || !most ? none() : text(a.sun_path, strnlen(a.sun_path, most));
+}
+/* on: it is one of tokio::net from here on; otherwise what is left is a socket that says when it would block. */
+int64_t clack_std_sock_task(int64_t h, bool on) {
+    if (h > 0) { atomic_store(&fd_of(h)->waits, on); if (on) fcntl(fd_of(h)->fd, F_SETFL, fcntl(fd_of(h)->fd, F_GETFL) | O_NONBLOCK); }
+    return h;
+}
+int64_t clack_std_sock_wait(int64_t h, bool write) {
+    int fd = fd_of(h)->fd; struct pollfd p = {fd, write ? POLLOUT : POLLIN, 0}; int r;
+    if (clack_stoppable()) { if (!clack_wait_fd(fd, write, -1)) { errno = EINTR; return FAIL; } return 0; }
+    AGAIN(r, poll(&p, 1, -1)); return r < 0 ? FAIL : 0;
+}
+int64_t clack_std_sock_try(int64_t h, ClackVec *b, bool write) {
+    ssize_t r;
+    AGAIN(r, write ? send(fd_of(h)->fd, b->data, b->len, 0) : recv(fd_of(h)->fd, b->data, b->len, 0));
+    return r < 0 ? FAIL : r;
+}
+/* Whose process is at the other end: user, group and, where the system says it, the process. */
+int64_t clack_std_sock_who(int64_t h, ClackVec *out) {
+    int64_t v[3] = {0, 0, -1}; int fd = fd_of(h)->fd;
+#ifdef __linux__
+    struct ucred c; socklen_t n = sizeof c;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &c, &n) < 0) return FAIL;
+    v[0] = c.uid; v[1] = c.gid; v[2] = c.pid;
+#else
+    uid_t u; gid_t g; if (getpeereid(fd, &u, &g) < 0) return FAIL;
+    v[0] = u; v[1] = g;
+#ifdef LOCAL_PEERPID
+    pid_t p; socklen_t n = sizeof p; if (!getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &p, &n)) v[2] = p;
+#endif
+#endif
+    out->elem_size = sizeof(int64_t); for (int i = 0; i < 3; ++i) clack_vec_push_raw(out, &v[i]);
+    return 0;
 }
 /* what: 0 how long a read waits, 1 a write, 2 not at all, 3 no delay, 4 the end of one way or both */
 int64_t clack_std_sock_set(int64_t h, int64_t what, int64_t v) {

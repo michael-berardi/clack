@@ -53,7 +53,7 @@ static const char *const clack_serde_library[] = {
     "    pub fn is_syntax(&self) -> bool { self.kind == 115 }\n",
     "    pub fn is_eof(&self) -> bool { self.kind == 101 }\n",
     "    pub fn is_data(&self) -> bool { self.kind == 100 }\n",
-    "    pub fn is_io(&self) -> bool { false }\n",
+    "    pub fn is_io(&self) -> bool { self.kind == 105 }\n",
     "    pub fn to_string(&self) -> String { self.message.clone() }\n",
     "}\n",
     0
@@ -135,6 +135,9 @@ static const char *const clack_serde_std[] = {
     HOLDS_("RefCell__std", "&*self.borrow()"), HOLDS_("Mutex__std", "&*self.lock().unwrap()"), HOLDS_("RwLock__std", "&*self.read().unwrap()"), HOLDS_("Arc__std", "&self.v[0]"),
     "impl Serialize for Path__std { fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> { to.serialize_str(self.text__()) } }\n",
     "impl Deserialize for Path__std { fn deserialize<D: Deserializer>(from: D) -> Result<Path__std, D::Error> { let s: String = from.read__()?; Ok(std__path(s)) } }\n",
+    "fn json_io__(e: Error__std) -> Error__serde_json { Error__serde_json { message: e.to_string(), at_line: 0, at_column: 0, kind: 105 } }\n",
+    "fn json_write__<W: Write__std>(to: W, made: Result<Vec<u8>, Error__serde_json>) -> Result<(), Error__serde_json> { let mut to = to; match made { Ok(b) => match to.write_all(&b) { Ok(_) => Ok(()), Err(e) => Err(json_io__(e)) }, Err(e) => Err(e) } }\n",
+    "fn json_read__<R: Read__std>(from: R) -> Result<Vec<u8>, Error__serde_json> { let mut from = from; let mut all: Vec<u8> = Vec::new(); match from.read_to_end(&mut all) { Ok(_) => Ok(all), Err(e) => Err(json_io__(e)) } }\n",
     "#[derive(Serialize, Deserialize)] #[serde(rename = \"Duration\")] struct Lasting__ { secs: u64, nanos: u32 }\n",
     "impl Serialize for Duration__std { fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> { to.put__(&Lasting__ { secs: self.secs, nanos: self.nanos }) } }\n",
     "impl Deserialize for Duration__std { fn deserialize<D: Deserializer>(from: D) -> Result<Duration__std, D::Error> { let d: Lasting__ = from.read__()?; Ok(Duration__std::new(d.secs, d.nanos)) } }\n",
