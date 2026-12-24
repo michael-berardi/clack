@@ -2884,8 +2884,11 @@ static bool changes(CG *g,Expr *e,const Watch *w,bool value) {
 static bool has_refs(CG *g,Text t,int deep);
 static bool field_refs(CG *g,StructField *f,int n,int deep) { for (int i=0;i<n;i++) if (has_refs(g,type(g,f[i].type),deep+1)) return true; return false; }
 static bool has_refs(CG *g,Text t,int deep) {
+    static _Thread_local Text in[10];  /* what is being looked into: a type that holds itself adds nothing by that */
     if (!t || deep>8) return true;
     if (strchr(t,'&') || eq(t,"Json")) return true;
+    for (int i=0;i<deep;i++) if (in[i] && eq(in[i],t)) return false;
+    in[deep]=t;
     if (strchr(t,'<')) { for (int i=0;arg(g,t,i);i++) if (has_refs(g,arg(g,t,i),deep+1)) return true; return false; }
     Item *it=user_type(g,t); if (!it) return false;
     if (field_refs(g,it->fields,it->field_count,deep)) return true;
@@ -3502,6 +3505,13 @@ static Text parsed(Expr *e,Expr *cond) {
     for (int i=0;i<e->arm_count;i++) if (e->arms[i].pat && (eq(e->arms[i].pat->name,"Ok") || eq(e->arms[i].pat->name,"Err"))) return whole_?"Result<i64,String>":"Result<f64,String>";
     return NULL;
 }
+/* What a condition, or a side of `&&` and `||`, needed is over once it is known: a lock is given back before anything else runs. */
+static Value condition_over(CG *g,Drop *before,Binding *names,Expr *cond,Value x) {
+    if (!g->own_glue || g->dead) return x;
+    bool some=false; for (Drop *d=g->drops;d && d!=before;d=d->next) some|=d->tmp && one_only(g,d->value.type);
+    if (some) { x=local(g,"bool",x.code); g->vars=names; end_temporaries(g,before,names,names,cond); }
+    return x;
+}
 static Value branch(CG *g,Expr *e,Text want) {
     bool match=e->kind==EXPR_MATCH; MatchArm *arms=e->arms;
     if (!match && !e->else_branch) want="()";
@@ -3509,10 +3519,7 @@ static Value branch(CG *g,Expr *e,Text want) {
     Expr *cond=e->cond?e->cond:operand(e);
     Drop *before=g->drops; Binding *known_before=g->vars;
     Value x=match?eval(g,cond,parsed(e,cond)):reading(g,cond,"bool",true);
-    if (!match && g->own_glue && !g->dead) {  /* what the condition needed is over before the arms begin */
-        bool some=false; for (Drop *d=g->drops;d && d!=before;d=d->next) some|=d->tmp && one_only(g,d->value.type);
-        if (some) { x=local(g,"bool",x.code); g->vars=known_before; end_temporaries(g,before,known_before,known_before,cond); }
-    }
+    if (!match) x=condition_over(g,before,known_before,cond,x);
     if (match && e->as_result && result(deref(g,x).type)) arms=e->as_result;
     bool lent=false,was=g->lent,stands=false,guards=false;
     if (match && eq(x.type,"i64") && is_found(g,cond)) {
@@ -4104,7 +4111,9 @@ static Value expr(CG *g,Expr *e,Text want) {
         if (e->op==TOK_ANDAND || e->op==TOK_OROR) {
             /* C's own operator, where the right side is one expression: nothing to do before it, nothing to release after it. */
             StrBuf ahead={0},*out=g->out; Drop *before; bool quiet=still(g,e->rhs);
+            Drop *first=g->drops; Binding *names=g->vars;
             Value v=quiet?reading(g,e->lhs,"bool",true):argument(g,e->lhs,"bool");
+            v=condition_over(g,first,names,e->lhs,v);
             before=g->drops;
             if (quiet) {
                 g->out=&ahead; g->indent++; Value b=eval(g,e->rhs,"bool"); g->indent--; g->out=out;

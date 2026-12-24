@@ -467,6 +467,7 @@ struct Expr {
     TypeExpr *known;       /* what generic.c found it to be */
     bool as_plain;         /* a number that is matched behind a `&`: `known` is the reference, and later stages have the number */
     struct Site *site;     /* and what it stands for */
+    struct Item *means;    /* the method that is called, where generic.c knows it */
 };
 /* `5`, `-5`, `true`, `'a'`: `&5` refers to something that is always there. */
 static inline bool plain_literal(const Expr *e) {

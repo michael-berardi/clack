@@ -1963,7 +1963,7 @@ static Item *closure_taker(void *at,Expr *e,char **type,bool *refers) {
     if (s->contract || (!any && !(n && of->path_len<2 && e->kind==EXPR_CALL))) return NULL;  /* a contract calls no such function, and `old(..)` there is not one */
     Item *f;
     if (e->kind==EXPR_METHOD_CALL) {
-        bool vague=false; char *t=closure_type(s,of); f=named_method(s,n,t,&vague); *refers=t && *t=='&';
+        bool vague=false; char *t=closure_type(s,of); f=e->means && eq(e->means->name,n)?e->means:named_method(s,n,t,&vague); *refers=t && *t=='&';
         if (f && f->takes_closure && vague) { error(s,"CL3003",e->span,"it is not known here which method this is; give what it is called on a type",n); return NULL; }
     } else {
         if (of->path_len<2 && !of->names_item && bound(s,n)) return NULL;

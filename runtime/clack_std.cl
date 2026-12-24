@@ -617,6 +617,12 @@ impl<R: Read> BufRead for BufReader<R> {
     }
 }
 
+impl<R: Read> Read for &mut R {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { (**self).read(out) }
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { (**self).read_to_end(out) }
+}
+impl<R: BufRead> BufRead for &mut R { fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> { (**self).read_until(end, out) } }
+
 // What `text.as_bytes()` gives is a list of its own here; reading takes from its front.
 impl Read for Vec<u8> {
     fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> {
@@ -691,6 +697,12 @@ impl<W: Write> Write for BufWriter<W> {
 }
 impl<W: Write> Drop for BufWriter<W> { fn drop(&mut self) { if !self.inner.is_empty() { let _ = self.empty(); } } }
 
+impl<W: Write> Write for &mut W {
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> { (**self).write(b) }
+    fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { (**self).write_all(b) }
+    fn write_str(&mut self, s: &str) -> Result<(), Error> { (**self).write_str(s) }
+    fn flush(&mut self) -> Result<(), Error> { (**self).flush() }
+}
 impl Write for Vec<u8> {
     fn write(&mut self, b: &[u8]) -> Result<usize, Error> { clack_std_pure_append(self, b); Ok(b.len()) }
     fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { clack_std_pure_append(self, b); Ok(()) }

@@ -686,6 +686,11 @@ static Expr *lent_list(X *x,Expr *e) {
     if (e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref) return e->rhs?e->rhs:e->lhs;
     return e->kind==EXPR_METHOD_CALL && eq(e->method_name,"iter") && !e->arg_count && from_library(x,e)?receiver(e):NULL;
 }
+/* `cell.borrow().iter()`: the list stays where it is, and is seen through what `borrow()` gave. */
+static Expr *seen_there(X *x,Expr *of) {
+    if (of->kind==EXPR_METHOD_CALL && !of->arg_count && eq(of->method_name,"deref")) of=un(x,TOK_STAR,of,false);
+    return of->kind==EXPR_INDEX || (of->kind==EXPR_UNARY && of->op==TOK_STAR)?un(x,TOK_AMP,of,false):of;
+}
 static bool is_place(Expr *e) {
     while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || (e->kind==EXPR_UNARY && e->op==TOK_STAR))) e=e->kind==EXPR_UNARY?e->rhs?e->rhs:e->lhs:e->lhs?e->lhs:e->callee;
     return e && (e->kind==EXPR_IDENT || e->kind==EXPR_PATH);
@@ -840,7 +845,7 @@ static void loops(X *x,Chain *c,Stage *s,End *end) {
     }
     Expr *from=c->from,*of=lent_list(x,from); Span was=x->at; x->at=c->at;
     if (of && !is_place(of)) {  /* `f().iter()`: what f gave stays until the whole expression is done */
-        char *n=fresh(x,"list"); let(x,n,false,NULL,of); x->cur->stmts[x->cur->stmt_count-1]->whole=true; from=method(x,id(x,n),"iter",NULL,NULL);
+        char *n=fresh(x,"list"); let(x,n,false,NULL,seen_there(x,of)); x->cur->stmts[x->cur->stmt_count-1]->whole=true; from=method(x,id(x,n),"iter",NULL,NULL);
     }
     char *v=fresh(x,"item"); Expr *b=block(x);
     if (c->popped) {

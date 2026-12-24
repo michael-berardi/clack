@@ -187,6 +187,8 @@ static const char *const clack_generic_library[] = {
     "impl FromIterator<()> for () { fn from_iter<I: Iterator<Item = ()>>(it: I) { let mut it = it; loop { match it.next() { Some(_) => {} None => { break; } } } } }\n",
     "impl FromIterator<char> for String { fn from_iter<I: Iterator<Item = char>>(it: I) -> String { let mut all = String::new(); let mut it = it; loop { match it.next() { Some(x) => { all.push(x); } None => { break; } } } all } }\n",
     "impl FromIterator<String> for String { fn from_iter<I: Iterator<Item = String>>(it: I) -> String { let mut all = String::new(); let mut it = it; loop { match it.next() { Some(x) => { all.push_str(&x); } None => { break; } } } all } }\n",
+    "impl FromIterator<&str> for String { fn from_iter<I: Iterator<Item = &str>>(it: I) -> String { let mut all = String::new(); let mut it = it; loop { match it.next() { Some(x) => { all.push_str(x); } None => { break; } } } all } }\n",
+    "impl FromIterator<&char> for String { fn from_iter<I: Iterator<Item = &char>>(it: I) -> String { let mut all = String::new(); let mut it = it; loop { match it.next() { Some(x) => { all.push(*x); } None => { break; } } } all } }\n",
     "impl<V> FromIterator<(String, V)> for Map<String, V> { fn from_iter<I: Iterator<Item = (String, V)>>(it: I) -> Map<String, V> { let mut all: Map<String, V> = Map::new(); let mut it = it; loop { match it.next() { Some((k, x)) => { all.insert(k, x); } None => { break; } } } all } }\n",
     "trait Sum<A> { fn add_up__<I: Iterator<Item = A>>(it: I) -> Self; }\n",
     "impl<N: Num__> Sum<N> for N { fn add_up__<I: Iterator<Item = N>>(it: I) -> N { let mut all = 0 as N; let mut it = it; loop { match it.next() { Some(x) => { all = all + x; } None => { break; } } } all } }\n",

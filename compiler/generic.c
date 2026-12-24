@@ -27,7 +27,7 @@ struct Site {
     T *from, *to;                             /* a value of one type goes where a `dyn` is wanted */
     struct Kept *kept;
 };
-typedef enum { WAIT_BOUND, WAIT_ASSOC, WAIT_METHOD, WAIT_FIELD, WAIT_TRY, WAIT_INDEX } WaitFor;
+typedef enum { WAIT_BOUND, WAIT_ASSOC, WAIT_METHOD, WAIT_FIELD, WAIT_TRY, WAIT_INDEX, WAIT_COLLECT } WaitFor;
 typedef struct Wait {
     WaitFor what; T *of, *trait, *result; const char *name; Expr *e; Span at; const char *who;
     Env *env; T *ret; struct Kept *frame;    /* of a method with a closure, which is looked at once it is known what takes it */
@@ -1254,7 +1254,10 @@ static T *with(G *g, Expr *e, T *a, T *b, T *back) {
 /* What a chain is collected into: what it says, or what is wanted. */
 static T *collected(G *g, Expr *e, T *item, T *want) {
     T *to = e->targ_count ? here(g, &e->targs[0]) : want && !is_open(resolve(want)) ? want : NULL, *t = to ? resolve(to) : NULL, *i = resolve(item);
-    if (!to) return open(g, NULL);
+    if (!to) {  /* what is done with it later says so: `let all = v.iter().map(..).collect(); Pool { all }` */
+        T *t_ = open(g, NULL); if (!e->targ_count) later(g, (Wait){.what = WAIT_COLLECT, .of = t_, .trait = item, .result = t_, .e = e, .at = e->span, .env = g->env, .ret = g->ret, .frame = g->frame});
+        return t_;
+    }
     if ((is(t, "Result") || is(t, "Option")) && t->arg_count && i && i->kind == TY_NAMED && eq(i->name, t->name)) {
         T *in = resolve(t->args[0]); if (element(in)) try_unify(g, element(in), i->args[0]);
         if (is(t, "Result") && i->arg_count > 1 && t->arg_count > 1) try_unify(g, t->args[1], i->args[1]);
@@ -1408,7 +1411,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         return NULL;
     }
     if (count == 2 && IS("fold")) { t = infer(g, a[0], want); return with(g, a[1], t, item, t); }
-    if (count == 2 && IS("try_fold")) { t = infer(g, a[0], NULL); return with(g, a[1], t, item, want); }
+    if (count == 2 && IS("try_fold")) { t = infer(g, a[0], NULL); t = with(g, a[1], t, item, want); if (!e->want && !e->targ_count && t) { e->want = t; ADD(g->late, g->late_count, &e->want); } return t; }
 #undef IS
     return NULL;
 }
@@ -2272,6 +2275,12 @@ static bool wait_over(G *g, Wait *w) {
         if (done) meet(g, t, w->result);
         return done;
     }
+    if (w->what == WAIT_COLLECT) {
+        if (w->e->kind != EXPR_METHOD_CALL || !eq(name_of(w->e), "collect") || w->e->targ_count) return true;
+        Env *env = g->env; T *ret = g->ret, *made = NULL; Kept *frame = g->frame; g->env = w->env; g->ret = w->ret; g->frame = w->frame;
+        if (!gathered(g, w->e, NULL, w->trait, of, &made)) { collected(g, w->e, w->trait, of); ADD(w->e->targs, w->e->targ_count, of); ADD(g->late, g->late_count, &w->e->targs[0]); }
+        g->env = env; g->ret = ret; g->frame = frame; return true;
+    }
     if (w->what == WAIT_FIELD) { T *t = field_of(g, base_through_boxes(g, w->e, of), w->name); if (t) meet(g, t, w->result); return true; }
     if (w->what == WAIT_INDEX) { T *t = element(plain(through_boxes(g, &w->e->lhs, of))); if (t) meet(g, t, w->result); return true; }
     T *in = plain(of);
@@ -2907,7 +2916,7 @@ static void finish_site(G *g, Expr *e, struct Site *s) {
         }
         Item *fn = meant(g, s->fn, s->im, s->sub, s->self, s->type, at, &natural);
         if (!fn) return;
-        if (fn->is_method) { if (!eq(fn->name, name_of(e))) e->method_name = e->str_val = fn->name; return; }
+        if (fn->is_method) { if (!eq(fn->name, name_of(e))) e->method_name = e->str_val = fn->name; e->means = fn; return; }
         Expr *on = callee(e), *n = node(g, EXPR_CALL, at); n->callee = node(g, EXPR_IDENT, at); to_name(g, n->callee, NULL, fn->name);
         ADD(n->args, n->arg_count, as_self(g, on, on->as_plain ? plain(on->known) : on->known, fn));
         for (int i = 0; i < e->arg_count; ++i) ADD(n->args, n->arg_count, e->args[i]);
