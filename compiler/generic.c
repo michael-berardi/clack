@@ -396,6 +396,7 @@ static int by_nature(G *g, T *of, const char *trait) {
         if (number(of) || eq(of->name, "bool") || eq(of->name, "char") || eq(of->name, "!")) return 1;
         Item *it = type_item(g, of);
         if (it) {
+            if (eq(trait, "Clone") && get(g, &g->kept, it->name)) return 1;  /* `answer` finds out whether it can */
             if (it->check_only) return -1;
             if (copy && it->is_copy) return 1;
             if (eq(it->module, "serde_json") && (eq(trait, "Serialize") || eq(trait, "Deserialize"))) return !eq(it->source_name, "Error");
@@ -416,6 +417,15 @@ static void show_as(G *g, const char *name, const char *text_);
 static T *box_of(T *t) { t = resolve(t); return is(t, "Box") && t->arg_count ? resolve(t->args[0]) : NULL; }
 static Kept *kept_of(G *g, T *t) { t = resolve(t); return g->kept.count && t && t->kind == TY_NAMED ? get(g, &g->kept, t->name) : NULL; }
 /* `fn(A) -> B` */
+static T *settled(G *g, T *t);
+/* Why a closure cannot be copied, as `Clone` or `Copy` asks; NULL where it can. */
+static const char *not_copied(G *g, Kept *k, bool copy) {
+    for (int i = 0; i < k->count; ++i) {
+        Capture *c = &k->all[i]; T *t = settled(g, c->type);
+        if (c->lent ? c->how == MUT : !t || (t->kind == TY_REF ? t->is_mut : implements(g, t, named(g, copy ? "Copy" : "Clone", 0, NULL, NULL), NULL, NULL) != YES)) return c->name;
+    }
+    return NULL;
+}
 static bool pointer(T *t) { t = resolve(t); return t && t->kind == TY_FN && !t->name; }
 /* The `Fn(A) -> B` of a `dyn` of it. */
 static T *to_call(T *t) { t = resolve(t); return t && t->kind == TY_DYN && t->arg_count && callable(t->args[0]->name) ? t->args[0] : NULL; }
@@ -574,6 +584,7 @@ static bool oblige(G *g, T *of, T *trait, Span at, const char *who) {
         return true;
     }
     if (is_open(of) && !of->name) return false;
+    if ((eq(n, "Clone") || eq(n, "Copy")) && kept_of(g, of)) { Ask a = {kept_of(g, of), eq(n, "Copy") ? "Copy" : "Clone", at, NULL}; ADD(g->asks, g->ask_count, a); a.of->value = true; return true; }  /* what it captures says */
     if (!trait_named(g, n) && !eq(n, "DeserializeOwned") && by_nature(g, of, n) < 0) { error(g, trait->span.line ? trait->span : at, "CL3003", "there is no trait of this name", n); return true; }
     Sub *s = NULL; Impl *im = NULL;
     Answer a = implements(g, of, trait, &s, &im);
@@ -713,7 +724,6 @@ static bool unsaid(T *t) {  /* a part of it may still turn out to be anything, o
     for (int i = 0; i < t->arg_count; ++i) if (unsaid(t->args[i])) return true;
     return false;
 }
-static T *settled(G *g, T *t);
 static Dyn *dyn_of(G *g, T *t) {
     t = settled(g, t);
     for (Dyn *d = g->dyns; d; d = d->next) if (same(g, d->type, t)) return d;
@@ -853,7 +863,6 @@ static void library_own(G *g, Item *fn) {
     ADD(g->fns, g->fn_count, fn); work(g, fn, NULL);
 }
 static Expr *copy_expr(G *g, Expr *e, const Sub *s, bool free_);
-static T *settled(G *g, T *t);
 static bool hidden(T *t) { t = resolve(t); return t && t->kind == TY_IMPL; }
 /* `-> impl Trait`: the type is what the body gives. That is found out on a copy of the body, and written where the `impl` was. */
 static void reveal(G *g, Item *fn, T *self) {
@@ -2702,7 +2711,7 @@ static void keep(G *g, Expr *e, Kept *k) {
         StructField f = {.name = (char *)field_name(c->name), .type = conc(g, t), .span = at}; ADD(k->it->fields, k->it->field_count, f);
         FieldInit init = {.name = f.name, .value = x, .span = at}; ADD(e->fields, e->field_count, init);
     }
-    k->it->is_copy = copy && k->count;
+    k->it->is_copy = copy;
     ADD(g->structs, g->struct_count, k->it);
 }
 /* Whether something in a value of this type may be gone before a thread is done with it. */
@@ -2736,6 +2745,11 @@ static void answer(G *g) {
             continue;
         }
         int most = eq(a->trait, "Fn") ? 0 : eq(a->trait, "FnMut") ? 1 : 2; Kept *k = a->of; const char *what = "";
+        if (*a->trait == 'C') {
+            const char *held = not_copied(g, k, eq(a->trait, "Copy"));
+            if (held) error(g, a->at, "CL3003", fmt(g, "this closure is no `%s`, because the `%s` it uses is not", a->trait, held), NULL);
+            continue;
+        }
         if (eq(a->trait, "fn") && k->count) { error(g, a->at, "CL3003", fmt(g, "this closure uses `%s` from around it, and an `fn` has nothing around it", k->all[0].name), "Take a `Box<dyn Fn(..)>`, or an `impl Fn(..)`."); continue; }
         if (!k->value || k->kind <= most) continue;
         for (int c = 0; c < k->count; ++c) if ((int)k->all[c].how == k->kind) what = k->all[c].name;

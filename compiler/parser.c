@@ -48,6 +48,7 @@ typedef struct Parser {
     Span call;              /* where the outermost macro being expanded was called */
     int expanding, expansions;
     bool gone;              /* `#![cfg(..)]` leaves the file out */
+    struct Closure_ { const char *name; struct Closure_ *up; } *closures;  /* the names that closures have here */
     bool foreign;           /* in `extern "C"`, where an `fn` is one of C */
 } Parser;
 
@@ -1173,6 +1174,9 @@ static void statement(Parser *p, Expr *e) {
         if (eat(p, TOK_EQ)) s->let_init = expression(p);
         else if (!s->let_type) fail(p, "expected `=` and an initializer");
         s->let_init = lent_for(p, s->let_pat, s->let_init);
+        Expr *of = s->let_init && s->let_init->kind == EXPR_METHOD_CALL && !s->let_init->arg_count && !strcmp(s->let_init->method_name, "clone") ? (s->let_init->callee ? s->let_init->callee : s->let_init->lhs) : s->let_init;
+        if (of && of->kind == EXPR_IDENT && of->str_val) for (struct Closure_ *c = p->closures; c; c = c->up) p->module->abstract |= !strcmp(c->name, of->str_val);  /* `let g = f;`: a value */
+        if (of && of->kind == EXPR_CLOSURE && s->let_pat && s->let_pat->kind == PAT_IDENT) { struct Closure_ *c = arena_alloc(p->arena, sizeof(*c)); *c = (struct Closure_){s->let_pat->name, p->closures}; p->closures = c; }
         Expr *other = s->let_init && eat(p, TOK_ELSE) ? block(p) : NULL;
         if (other || (s->let_init && named_or(s->let_pat))) by_match(p, s, other);
         s->has_semi = expect(p, TOK_SEMI) != NULL;
