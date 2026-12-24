@@ -555,7 +555,7 @@ static Answer implements(G *g, T *of, T *trait, Sub **sub, Impl **found) {
         if (s) a = YES;
         undo(g, mark);
     }
-    if (a == NO && eq(n, "Future") && !is_open(of)) for (List *l = get(g, &g->by_trait, n); l; l = l->next) if (l->im->rest) {
+    if (a == NO && eq(n, "Future") && !is_open(of) && of->kind != TY_FN && of->kind != TY_FNITEM && !kept_of(g, of)) for (List *l = get(g, &g->by_trait, n); l; l = l->next) if (l->im->rest) {
         Sub *s = match(g, l->im, of, NULL); a = YES; if (sub) *sub = s; if (found) *found = l->im;
     }
     if (a == NO && (eq(n, "Into") || eq(n, "From")) && trait->arg_count == 1) {  /* what every type has: `From<T> for T`, and `Into` where there is a `From` */
@@ -1057,6 +1057,12 @@ static T *one_by_one(G *g, Expr *e, T *t) {
     if (!in_library(g, type_item(g, in)) || !find_method(g, in, by, NULL, &f)) return t;
     of = moved(g, e); *e = *method_expr(g, of, by, NULL, at); return one_by_one(g, e, infer(g, e, NULL));
 }
+static bool bound_by(Item *it, const char *param, const char *trait);
+static bool reads_from(Item *fn, int i) {
+    T *p = i < fn->param_count ? resolve(fn->params[i].type) : NULL; Item *from[2] = {fn, fn->of_impl};
+    for (int k = 0; p && p->kind == TY_PARAM && k < 2; ++k) if (bound_by(from[k], p->name, "Read__std") || bound_by(from[k], p->name, "BufRead__std")) return true;
+    return false;
+}
 static bool nominal(G *g, T *t);
 static bool in_box(Item *fn);
 /* A method without type parameters, of a type without any: it is used as it is written. */
@@ -1096,6 +1102,9 @@ static T *apply(G *g, Expr *e, Item *fn, Impl *im, Sub *up, T *self, int skip, T
             bool each = to[i] && asks_each(g, fn, s, to[i]);  /* before it is looked at: that may say what `I` is */
             T *t = closure_type(to[i]) ? written_out(g, e->args[i], as) : infer(g, e->args[i], each ? NULL : as);
             if (each) t = one_by_one(g, e->args[i], t);
+            if (!closure && as && is_open(resolve(as)) && resolve(t) && resolve(t)->kind == TY_REF && !resolve(t)->is_mut && is(resolve(element(resolve(resolve(t)->inner))), "u8") && reads_from(fn, i + skip)) {  /* `f(&bytes[..])` of an `R: Read`: the reader goes on in a list of its own */
+                Expr *of = moved(g, e->args[i]); *e->args[i] = *method_expr(g, of, "to_vec", NULL, of->span); t = infer(g, e->args[i], NULL);
+            }
             if (to[i]) coerce(g, e->args[i], t, to[i]);
             g->outside = false;
         }
@@ -1913,7 +1922,23 @@ static T *json_from(G *g, Expr *e, T *to) {
 }
 static T *result_of(G *g, T *ok, T *err) { return named(g, "Result", 2, ok, err); }
 /* `serde_json::from_str(..)`, `to_value(..)`, and what `json!` is made of. */
+/* `to_writer(w, x)` is `json_write__(w, to_vec(x))`, and `from_reader(r)` is `json_read__(r).and_then(|all| from_slice(&all))`. */
+static T *serde_stream(G *g, Expr *e, const char *n, T *want) {
+    bool writes = !strncmp(n, "to_writer", 9); struct Site *s = e->site; Span at = e->span;
+    if (e->arg_count != 1 + writes || !trait_named(g, writes ? "Write__std" : "Read__std")) return NULL;
+    Expr *f = name_expr(g, writes ? "json_write__" : "json_read__", at), *now = call_expr(g, f, e->args[0], at); f->names_item = true;
+    Expr *in = call_expr(g, path_expr(g, "serde_json", !writes ? "from_slice" : eq(n, "to_writer") ? "to_vec" : "to_vec_pretty", at), NULL, at);
+    if (writes) { ADD(in->args, in->arg_count, e->args[1]); ADD(now->args, now->arg_count, in); }
+    else {
+        if (e->targ_count == 2) ADD(in->targs, in->targ_count, e->targs[1]);
+        Param p = {.name = fmt(g, "given%d__", ++g->serial), .span = at}; Pattern *is = NEW(Pattern); *is = (Pattern){.kind = PAT_IDENT, .name = p.name, .span = at}; p.pat = is;
+        ADD(in->args, in->arg_count, unary(g, TOK_AMP, false, name_expr(g, p.name, at)));
+        Expr *then = node(g, EXPR_CLOSURE, at); ADD(then->closure_params, then->closure_param_count, p); then->rhs = in; now = method_expr(g, now, "and_then", then, at);
+    }
+    *e = *now; e->site = s; return infer(g, e, want);
+}
 static T *serde_call(G *g, Expr *e, const char *n, T *want) {
+    if (!strncmp(n, "to_writer", 9) || eq(n, "from_reader")) { T *t = serde_stream(g, e, n, want); if (t) return t; }
     size_t len = strlen(n); bool inner = len > 2 && eq(n + len - 2, "__"), reads = !strncmp(n, "from_", 5) || eq(n, "read__");
     T *made = NULL, *truth = resolve(want);
     if (reads) {
