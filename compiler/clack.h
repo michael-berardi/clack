@@ -805,6 +805,7 @@ typedef struct ClosureEnv {
     char *(*type_of)(void *,Expr *);                 /* checks an expression ahead of time */
     Expr *(*held)(void *,const char *);              /* the closure in the variable of this name, or NULL */
     char *(*local)(void *,const char *,bool *mut);   /* the type of the variable of this name, or NULL */
+    TypeExpr *(*found)(void *,const char *);         /* the same with all that it holds, where that is known */
     int (*copied)(void *,const char *type);          /* 1 yes, 0 no, -1 not known */
     bool (*any_own)(void *,const char *method);      /* whether a type of the program has such a method */
     bool (*own)(void *,const char *method,Expr *on); /* whether this value may have it */

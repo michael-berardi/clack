@@ -30,6 +30,7 @@ typedef struct Binding {
     bool refers;  /* a name a pattern or a loop gives through a `&`: a `&` in Rust */
     bool lent_mut;  /* the same through a `&mut` */
     TypeExpr *full; /* its type as it is written, where it is */
+    TypeExpr *found;  /* or as generic.c found that of what it is made of */
     Stmt *open;   /* the `let` that made it from a bare number, such as `let mut i = 0;` */
     Expr *closure; /* it holds this one, and every call of it is written out */
     int chain;    /* it holds what an iterator chain gave; 2: what is still to come, the next one last */
@@ -2113,6 +2114,20 @@ static void wanted(Expr *e,TypeExpr *t);
 static char *self_type(Sema *s,Item *f) {
     Item *im=f->is_method?impl_with(s,f):NULL; return im?im->target_type:NULL;
 }
+static Binding *bound(Sema *s,const char *n);
+/* What a call gives by the type its function is declared with, also through `?` and `unwrap`; NULL where that says nothing. */
+static TypeExpr *declared_of(Sema *s,Expr *e,int deep) {
+    if (!e || deep>8) return NULL;
+    bool opens=e->kind==EXPR_TRY || (e->kind==EXPR_METHOD_CALL && (eq(e->method_name,"unwrap") || eq(e->method_name,"expect")));
+    if (opens) {
+        TypeExpr *of=declared_of(s,e->callee?e->callee:e->lhs?e->lhs:e->rhs,deep+1);
+        return of && of->kind==TY_NAMED && of->arg_count && (eq(of->name,"Result") || eq(of->name,"Option"))?of->args[0]:NULL;
+    }
+    Item *f=NULL;
+    if (e->kind==EXPR_METHOD_CALL) f=e->means;
+    else if (e->kind==EXPR_CALL) { Expr *to=e->callee?e->callee:e->lhs; if (to && (to->kind==EXPR_IDENT || to->kind==EXPR_PATH) && !(to->path_len<2 && !to->names_item && bound(s,ename(to)))) f=named_fn(s,to,ename(to),false); }
+    return f && !f->generic_count && !f->is_async?f->ret_type:NULL;
+}
 static bool hold_closure(Sema *s,Expr *e,int i) {
     Stmt *st=e->stmts[i],**lets=NULL; int n=0; ClosureEnv env=closure_env(s);
     if (st->let_init->checked || !st->let_pat || st->let_pat->kind!=PAT_IDENT) return false;
@@ -2163,6 +2178,7 @@ static char *block(Sema *s,Expr *e) {
             bool any=false;
             if (!st->let_init && s->env!=before) s->env->late=true;
             if (st->let_type && st->let_pat && st->let_pat->kind==PAT_IDENT && s->env!=before) s->env->full=st->let_type;
+            if (st->let_init && st->let_pat && st->let_pat->kind==PAT_IDENT && s->env && s->env!=before && s->env->name==st->let_pat->name) s->env->found=st->let_init->known?st->let_init->known:declared_of(s,st->let_init,0);
             if (goes) { chain=true; turned|=goes==2; }  /* `let it = v.iter();`: gone through later */
             if ((chain || turned) && s->env!=before) s->env->chain=turned?2:1;
             if (st->let_init && st->let_init->kind==EXPR_CLOSURE && s->env!=before) s->env->closure=st->let_init;
@@ -2555,6 +2571,7 @@ static char *closure_type(void *at,Expr *e) { Sema *s=at; char *t=visit(s,e); if
 static Binding *bound(Sema *s,const char *n) { Binding *b=s->env; while (b && !eq(b->name,n)) b=b->next; return b; }
 static Expr *closure_held(void *at,const char *n) { Binding *b=bound(at,n); return b?b->closure:NULL; }
 static char *closure_local(void *at,const char *n,bool *mut) { Binding *b=bound(at,n); if (b && mut) *mut=b->mut; return b && !b->closure?b->type?b->type:"_":NULL; }
+static TypeExpr *closure_found(void *at,const char *n) { Binding *b=bound(at,n); return b?b->full?b->full:b->found:NULL; }
 static int closure_chain(void *at,const char *n) { Binding *b=bound(at,n); return b?b->chain:0; }
 static bool closure_fn(void *at,Expr *e) {
     Sema *s=at; const char *n=ename(e); if (e->path_len<2 && !e->names_item && bound(s,n)) return false;
@@ -2623,7 +2640,7 @@ static void over_option(Sema *s,Expr *e) {
     clack_over_option(s->a,e,on,*of=='R',lent && *t!='&',mut,++s->serial);
 }
 static ClosureEnv closure_env(Sema *s) {
-    return (ClosureEnv){.a=s->a,.d=s->d,.sema=s,.serial=&s->serial,.type_of=closure_type,.held=closure_held,.local=closure_local,.copied=closure_copied,
+    return (ClosureEnv){.a=s->a,.d=s->d,.sema=s,.serial=&s->serial,.type_of=closure_type,.held=closure_held,.local=closure_local,.found=closure_found,.copied=closure_copied,
         .any_own=closure_any_own,.own=closure_own,.takes=closure_takes,.is_chain=closure_chain,.taker=closure_taker,.named=closure_named,.here=closure_here,.is_fn=closure_fn,.own_type=closure_type_own,.ready=&s->ready};
 }
 /* The type that is written where e goes, for the expressions in it that ask for that. */

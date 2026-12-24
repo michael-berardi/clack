@@ -1191,6 +1191,7 @@ static bool json_in(Lower *l,TypeExpr *t,Within **in) {
 static bool holds_json(Lower *l,TypeExpr *t) { Within *seen=NULL; return json_in(l,t,&seen); }
 /* Whether what is matched is a place behind a `&` that a variable leads to: the names are references into it, as in Rust. */
 static bool window_on(Lower *l,Expr *of,int value);
+static const TypeExpr *is_type(const TypeExpr *t);
 static Expr *listed(Expr *e) {
     while (e->kind==EXPR_METHOD_CALL && !e->arg_count && (eq(name(e),"iter") || eq(name(e),"into_iter")) && !e->of_type && !e->each && (e->callee || e->lhs)) e=e->callee?e->callee:e->lhs;
     return e;
@@ -1215,6 +1216,7 @@ static bool list_lent(Lower *l,Expr *of,int value) {
     if (!t || t->kind!=TY_REF || t->is_mut || (t->inner && t->inner->kind==TY_REF) || holds_json(l,t)) return false;
     Expr *from=listed(of); int root=from->kind==EXPR_IDENT?place_root(l,from,&through):-1;
     if (from->kind!=EXPR_CALL && from->kind!=EXPR_METHOD_CALL && from->kind!=EXPR_TRY && (root<0 || l->f->locals[root].own_list || !is_ref(l,root))) return false;
+    const TypeExpr *is=from!=of && root<0?is_type(from->full?from->full:from->known):NULL; if (is && is->kind!=TY_REF && is->kind!=TY_INFER) return false;  /* `rows()?.iter()`: a list of its own */
     return of->claimed=true;
 }
 static bool window_on(Lower *l,Expr *of,int value) {
