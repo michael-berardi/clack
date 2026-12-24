@@ -695,7 +695,6 @@ static int64_t whole_file(ClackString p, const char *from, size_t n) {
     return r;
 }
 int64_t clack_std_fs_write(ClackString p, ClackVec *b) { return whole_file(p, (const char *)b->data, b->len); }
-int64_t clack_std_fs_write_text(ClackString p, ClackString s) { return whole_file(p, s.data, s.len); }
 static int64_t make_all(char *at, mode_t mode) {
     struct stat st;
     if (!*at || !mkdir(at, mode)) return 0;

@@ -3233,6 +3233,7 @@ static void serde_names(Sema *s) {
 /* For generic.c, which has names of its own for variables and types. */
 static void from_item(Sema *s,const Item *from) { s->fn=NULL; s->env=NULL; s->mod_name=from?from->module:NULL; }
 static Item *generic_fn(void *sema,const Item *from,Expr *e) { Sema *s=sema; from_item(s,from); Item *f=named_fn(s,e,ename(e),false); return f && f->kind==ITEM_FN && !in_c(s,f)?f:NULL; }
+static void generic_use(void *sema,const Item *from,Item *it,Expr *e) { Sema *s=sema; from_item(s,from); for_all_to_use(s,it,s->fn?s->fn->module:s->mod_name,e); }
 static Item *generic_c(void *sema,const Item *from,Expr *e) { Sema *s=sema; from_item(s,from); Item *f=named_fn(s,e,ename(e),false); return f && in_c(s,f)?f:NULL; }
 static Item *generic_const(void *sema,const Item *from,Expr *e) {
     Sema *s=sema; from_item(s,from);
@@ -3406,7 +3407,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     one_name_each(&s); declared_alike(&s); uses_exist(&s);
     serde_names(&s); numbers(&s); lengths(&s);
     if (abstract && !diags->error_count) {
-        const GenericHost host={&s,generic_fn,generic_const,generic_c,s.aliases};
+        const GenericHost host={&s,generic_fn,generic_const,generic_c,generic_use,s.aliases};
         s.settled=s.named=true; clack_generics(arena,ss,out_prog,&host,diags);
         s.settled=s.named=false; memset(s.lookups,0,sizeof(s.lookups)); s.indexes=NULL; s.methods=NULL; s.known=NULL; s.known_hash=NULL; s.known_cap=s.known_count=0;  /* the program is another one now */
         s.fn=NULL; s.self=NULL; s.env=NULL;

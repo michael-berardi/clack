@@ -790,6 +790,7 @@ typedef struct GenericHost {
     Item *(*fn)(void *sema, const Item *from, Expr *e);      /* the function an expression names; the expression is rewritten to its unique name */
     Item *(*constant)(void *sema, const Item *from, Expr *e);
     Item *(*in_c)(void *sema, const Item *from, Expr *e);    /* the same for a function in C */
+    void (*to_use)(void *sema, const Item *from, Item *fn, Expr *e);   /* an error where the name of a function that is private to another package is written */
     Item *aliases;
 } GenericHost;
 void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHost *host, DiagList *diags);

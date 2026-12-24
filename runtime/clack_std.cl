@@ -59,7 +59,6 @@ extern "C" {
     #[axiom] fn clack_std_fd_read_all(h: i64, out: &mut Vec<u8>, most: i64) -> i64;
     #[axiom] fn clack_std_fd_write(h: i64, b: &[u8]) -> i64;
     #[axiom] fn clack_std_fd_write_text(h: i64, s: &str) -> i64;
-    #[axiom] fn clack_std_fs_write_text(p: &str, s: &str) -> i64;
     #[axiom] fn clack_std_pure_until(from: &[u8], at: usize, to: usize, end: u8, out: &mut Vec<u8>) -> usize;
     #[axiom] fn clack_std_pure_append(out: &mut Vec<u8>, b: &[u8]);
     #[axiom] fn clack_std_pure_see(b: &[u8], at: usize, to: usize) -> Vec<u8>;
@@ -1267,10 +1266,7 @@ pub fn fs__read_to_string<P: AsRef<Path>>(p: P) -> Result<String, Error> {
     Ok(s)
 }
 // The bytes of a file as they may be given: a text is written from where it is.
-trait Bytes { fn into_file__(&self, p: &str) -> i64; }
-impl Bytes for Vec<u8> { fn into_file__(&self, p: &str) -> i64 { clack_std_fs_write(p, self) } }
-impl Bytes for String { fn into_file__(&self, p: &str) -> i64 { clack_std_fs_write_text(p, self) } }
-pub fn fs__write<P: AsRef<Path>, Q: AsRef<[u8]>>(p: P, b: Q) -> Result<(), Error> { std__done(b.into_file__(p.text__())) }
+pub fn fs__write<P: AsRef<Path>, Q: AsRef<[u8]>>(p: P, b: Q) -> Result<(), Error> { let all: &[u8] = b.as_ref(); std__done(clack_std_fs_write(p.text__(), all)) }
 pub fn fs__create_dir<P: AsRef<Path>>(p: P) -> Result<(), Error> { std__done(clack_std_fs_mkdir(p.text__(), 511, false)) }
 pub fn fs__create_dir_all<P: AsRef<Path>>(p: P) -> Result<(), Error> { std__done(clack_std_fs_mkdir(p.text__(), 511, true)) }
 pub fn fs__remove_file<P: AsRef<Path>>(p: P) -> Result<(), Error> { std__done(clack_std_fs_remove(p.text__(), 0)) }
