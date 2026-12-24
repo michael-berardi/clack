@@ -1581,6 +1581,7 @@ impl Instant {
     pub fn checked_sub(&self, d: Duration) -> Option<Instant> { match std__moved(self.ns, d, true) { Some(n) => Some(Instant { ns: n }), None => None } }
 }
 impl AddAssign<Duration> for Instant { fn add_assign(&mut self, o: Duration) { *self = *self + o; } }
+impl SubAssign<Duration> for Instant { fn sub_assign(&mut self, o: Duration) { *self = *self - o; } }
 impl Add<Duration> for Instant { type Output = Instant; fn add(self, d: Duration) -> Instant { self.checked_add(d).expect("overflow when adding duration to instant") } }
 impl Sub<Duration> for Instant { type Output = Instant; fn sub(self, d: Duration) -> Instant { self.checked_sub(d).expect("overflow when subtracting duration from instant") } }
 impl Sub<Instant> for Instant { type Output = Duration; fn sub(self, o: Instant) -> Duration { std__between(self.ns, o.ns) } }
@@ -1600,6 +1601,8 @@ impl SystemTime {
 }
 impl Add<Duration> for SystemTime { type Output = SystemTime; fn add(self, d: Duration) -> SystemTime { self.checked_add(d).expect("overflow when adding duration to instant") } }
 impl Sub<Duration> for SystemTime { type Output = SystemTime; fn sub(self, d: Duration) -> SystemTime { self.checked_sub(d).expect("overflow when subtracting duration from instant") } }
+impl AddAssign<Duration> for SystemTime { fn add_assign(&mut self, o: Duration) { *self = *self + o; } }
+impl SubAssign<Duration> for SystemTime { fn sub_assign(&mut self, o: Duration) { *self = *self - o; } }
 
 pub const time__UNIX_EPOCH: SystemTime = SystemTime { ns: 0 };
 
@@ -2419,6 +2422,15 @@ impl Default for Condvar { fn default() -> Condvar { Condvar::new() } }
 
 // A channel is a queue in a Mutex with a Condvar for each side.
 struct Queue<T> { items: Vec<Option<T>>, head: usize, senders: usize, open: bool, room: i64, taken: usize }
+//@mod std::future
+// A future that never ends: only a task that is stopped, or whose time is up, leaves it.
+pub struct Pending<T> { none: Option<T> }
+pub fn future__pending<T>() -> Pending<T> { Pending { none: None } }
+impl<T> Future for Pending<T> { type Output = T; fn wait__(self) -> T { loop { std::time::sleep_ms(3600000); } } }
+pub struct Ready<T> { x: T }
+pub fn future__ready<T>(x: T) -> Ready<T> { Ready { x: x } }
+impl<T> Ready<T> { pub fn into_inner(self) -> T { let Ready { x } = self; x } }
+impl<T> Future for Ready<T> { type Output = T; fn wait__(self) -> T { let Ready { x } = self; x } }
 //@mod std::task
 // What is waited for with `.await`: a task that is stopped, or whose time is up, waits no longer.
 //@name std::task::Duration Duration

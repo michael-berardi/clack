@@ -2690,7 +2690,7 @@ static T *call(G *g, Expr *e, T *want) {
         }
         if (number(resolve(on)) && resolve(on)->name && e->arg_count == 1 && (eq(n, "from_ne_bytes") || eq(n, "from_le_bytes") || eq(n, "from_be_bytes"))) {  /* as many bytes as it has */
             static const char *const wide[][2] = {{"8", "1"}, {"16", "2"}, {"32", "4"}, {"64", "8"}, {"size", "8"}, {"128", "16"}}; const char *size = resolve(on)->name + 1;
-            for (int i = 0; i < 6; ++i) if (eq(size, wide[i][0])) { T *bytes = type(g, TY_ARRAY, NULL, named(g, "u8", 0, NULL, NULL)); T *l = named(g, wide[i][1], 0, NULL, NULL); ADD(bytes->args, bytes->arg_count, l); infer(g, e->args[0], bytes); }
+            for (int i = 0; i < 6; ++i) if (eq(size, wide[i][0])) { T *bytes = type(g, TY_ARRAY, NULL, named(g, "u8", 0, NULL, NULL)); T *l = named(g, wide[i][1], 0, NULL, NULL); ADD(bytes->args, bytes->arg_count, l); T *t = infer(g, e->args[0], bytes); if (is_open(resolve(t))) try_unify(g, bytes, t); }
         }
         bool from_same = eq(n, "from") && e->arg_count == 1 && !is_open(resolve(on));
         if (from_same) {
@@ -3076,7 +3076,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
             if (closure_type(w)) { a = give(g, operand(e), closure_type(w)); return ref(g, a, e->is_mut_ref); }
             if (w && w->kind == TY_FN && operand(e)->kind == EXPR_CLOSURE) return ref(g, infer(g, operand(e), w), e->is_mut_ref);
             if (w && w->kind == TY_FN) { struct Site *s = e->site; *e = *operand(e); if (s) e->site = s; return infer_any(g, e, want); }  /* `&f` as a `&dyn Fn` */
-            a = infer(g, operand(e), w && w->kind == TY_REF && (!has_dyn(w) || element(resolve(w->inner))) ? w->inner : NULL);
+            a = infer(g, operand(e), w && w->kind == TY_REF && (!has_dyn(w) || element(resolve(w->inner)) || (operand(e)->kind == EXPR_CLOSURE && to_call(resolve(w->inner)))) ? w->inner : NULL);  /* `&|s| ..` for a `&dyn Fn(&str)`: that says what it is given */
             if (e->in_place) { Expr in_it = {.kind = EXPR_INDEX, .lhs = callee(operand(e)), .span = e->span}; to_change(g, &in_it); if (element(plain(a))) return ref(g, type(g, TY_SLICE, NULL, element(plain(a))), true); }
             if (e->is_mut_ref) to_change(g, operand(e));
             else if (operand(e)->kind == EXPR_METHOD_CALL && operand(e)->of_range && eq(name_of(operand(e)), "slice") && is(resolve(a), "Vec") && element(a)) a = type(g, TY_SLICE, NULL, element(a));  /* a part, and no `Vec` */

@@ -1,0 +1,5 @@
+Some(12) None
+[2, 3]
+true
+None
+770
