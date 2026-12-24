@@ -2098,6 +2098,11 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if ((eq(n, "last") || eq(n, "next_back")) && !e->arg_count && element(base) && gives_parts(callee(e)) && !(g->fn && g->fn->span.file_id == g->library_file)) {  /* of an iterator, which is a list here: what is taken out of it does not refer to it */
         e->method_name = e->str_val = "pop"; return method_on(g, e, on, want, done);
     }
+    if (eq(n, "keys") && !e->arg_count && is(base, "Map") && base->arg_count > 1 && json_value(g, base->args[1]) && g->fn && g->fn->span.file_id != g->library_file) {  /* the keys of a `serde_json::Map` are lent; those of Clack's own are copies */
+        Expr *of = callee(e), *f_ = name_expr(g, "map_keys__", e->span); f_->names_item = true; struct Site *s = e->site;
+        if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, false, of); lent->known = ref(g, base, false); of = lent; }
+        *e = *method_expr(g, call_expr(g, f_, of, e->span), "into_iter", NULL, e->span); e->site = s; return infer(g, e, want);
+    }
     T *asks = plain(want); T *told = is(asks, "Option") && asks->arg_count ? resolve(asks->args[0]) : NULL;
     if (g->fn && g->fn->span.file_id != g->library_file) for (size_t i = 0; i < sizeof(lending) / sizeof(*lending); ++i) {
         if (!eq(n, lending[i].method) || e->arg_count != lending[i].args || !(*lending[i].of == '[' ? element(base) != NULL : is(base, lending[i].of))) continue;
@@ -2541,7 +2546,7 @@ static bool later_(G *g, Expr *e, T *want) {
         for (int i = 0; i < e->arg_count; ++i) {  /* the arguments are worked out here */
             Expr *a = e->args[i]; T *t = a->kind == EXPR_IDENT && a->path_len < 2 && !a->names_item ? resolve(local(g, name_of(a))) : NULL;
             if (t && t->kind == TY_REF && t->is_mut) made_first(g, all, &a, unary(g, TOK_AMP, true, unary(g, TOK_STAR, false, a)));
-            else if (a->kind == EXPR_UNARY && a->op == TOK_AMP && made_here(operand(a))) { Expr *in = operand(a); made_first(g, all, &in, in); a = unary(g, TOK_AMP, a->is_mut_ref, in); }  /* `&format!(..)`: the future has it */
+            else if (a->kind == EXPR_UNARY && a->op == TOK_AMP && (made_here(operand(a)) || operand(a)->kind == EXPR_CLOSURE)) { Expr *in = operand(a); made_first(g, all, &in, in); a = unary(g, TOK_AMP, a->is_mut_ref, in); }  /* `&format!(..)`: the future has it */
             else if (!kept_as_is(a) && a->kind != EXPR_IDENT) made_first(g, all, &a, a);
             ADD(of->args, of->arg_count, a);
         }
@@ -3269,6 +3274,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
         Env *save = g->env; T *one = open(g, NULL), *r = resolve(a);
         if (e->for_iter->kind == EXPR_RANGE) one = plain(e->for_iter->lhs->known);
         else if (is(t, "Map") && t->arg_count > 1) { Env *by = e->for_iter->kind == EXPR_IDENT && e->for_iter->path_len < 2 ? variable(g, name_of(e->for_iter)) : NULL; bool seen = r->kind == TY_REF || (by && by->plain);
+            if (r->kind == TY_REF && !r->is_mut && !is_open(t)) e->by_ref = true;  /* a `&` to each key and value, and no copies */
             one = type(g, TY_TUPLE, NULL, NULL); for (int i = 0; i < 2; ++i) { T *of = t->args[i]; bool lent = seen && !is_open(resolve(of)) && resolve(of)->kind != TY_REF && (type_item(g, of) || (e->by_ref && r->kind == TY_REF && !r->is_mut)); ADD(one->args, one->arg_count, lent ? ref(g, of, i && r->kind == TY_REF && r->is_mut) : of); } }
         else if (element(t)) one = r->kind == TY_REF && resolve(element(t))->kind != TY_REF ? ref(g, element(t), r->is_mut) : element(t);
         Expr *body = e->then_branch ? e->then_branch : e->tail_expr; Stmt *first = body && body->stmt_count ? body->stmts[0] : NULL;
