@@ -1463,6 +1463,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if (IS("values_mut") && is(base, "Map")) return vec(g, ref(g, base->args[1], true));
         if (IS("into_values") && is(base, "Map")) return vec(g, base->args[1]);
         if (IS("count")) return size;
+        if (IS("last") && is(base, "Range")) return maybe(g, item);
         if (IS("min") || IS("max") || IS("next")) return is(base, "Range") || element(base) ? maybe(g, item) : NULL;
         if ((IS("sum") || IS("product")) && gathered(g, e, IS("sum") ? "summed__" : "multiplied__", item, want, &t)) return t;
         if (IS("sum") || IS("product")) {
@@ -1500,6 +1501,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
             T *one = item_of(g, NULL, t); return vec(g, one ? one : is(in, "Option") && in->arg_count ? in->args[0] : open(g, NULL)); }
         if (IS("find")) { with(g, a[0], seen, NULL, truth); return maybe(g, item); }
         if (IS("position") || IS("rposition")) { with(g, a[0], item, NULL, truth); return maybe(g, size); }
+        if (IS("nth") || IS("nth_back")) { infer(g, a[0], size); return is(base, "Range") || element(base) ? maybe(g, item) : NULL; }
         if (IS("any") || IS("all")) { with(g, a[0], item, NULL, truth); return truth; }
         if (IS("partition")) { with(g, a[0], seen, NULL, truth); T *v = vec(g, item), *w = plain(want);
             for (int i = 0; w && w->kind == TY_TUPLE && i < w->arg_count; ++i) if (element(resolve(w->args[i]))) try_unify(g, element(resolve(w->args[i])), item);
@@ -1670,16 +1672,18 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     }
     static const struct { const char *of, *method, *fn; int args; bool mut; } lending[] = {
         {"[", "first", "first__", 0, false}, {"[", "last", "last__", 0, false}, {"[", "get", "get__", 1, false}, {"[", "first_mut", "first_mut__", 0, true}, {"[", "last_mut", "last_mut__", 0, true}, {"[", "get_mut", "get_mut__", 1, true},
-        {"Map", "get", "map_get__", 1, false}, {"Map", "get_mut", "map_get_mut__", 1, true}, {"Option", "as_ref", "as_ref__", 0, false}, {"Option", "as_mut", "as_mut__", 0, true}, {"Result", "as_ref", "result_as_ref__", 0, false}, {"Result", "as_mut", "result_as_mut__", 0, true},
+        {"Map", "get", "map_get__", 1, false}, {"Map", "get_mut", "map_get_mut__", 1, true}, {"Map", "remove", "map_remove__", 1, true}, {"Map", "insert", "map_insert__", 2, true}, {"Option", "as_ref", "as_ref__", 0, false}, {"Option", "as_mut", "as_mut__", 0, true}, {"Result", "as_ref", "result_as_ref__", 0, false}, {"Result", "as_mut", "result_as_mut__", 0, true},
         {"Option", "take", "option_take__", 0, true}, {"Option", "replace", "option_replace__", 1, true}, {"Option", "insert", "option_insert__", 1, true}, {"Option", "get_or_insert", "option_get_or_insert__", 1, true}};
     T *asks = plain(want); T *told = is(asks, "Option") && asks->arg_count ? resolve(asks->args[0]) : NULL;
     if (g->fn && g->fn->span.file_id != g->library_file) for (size_t i = 0; i < sizeof(lending) / sizeof(*lending); ++i) {
         if (!eq(n, lending[i].method) || e->arg_count != lending[i].args || !(*lending[i].of == '[' ? element(base) != NULL : is(base, lending[i].of))) continue;
-        if ((told && !is_open(told) && told->kind != TY_REF && strncmp(lending[i].fn, "option_", 7)) || (e->arg_count && e->args[0]->kind == EXPR_RANGE)) break;  /* a copy is asked for */
+        bool taken = eq(n, "remove") || eq(n, "insert");  /* a `serde_json::Map` gives what was there; Clack's own says whether there was one, or nothing */
+        if (taken && (base->arg_count < 2 || !json_value(g, base->args[1]))) break;
+        if ((!taken && told && !is_open(told) && told->kind != TY_REF && strncmp(lending[i].fn, "option_", 7)) || (e->arg_count && e->args[0]->kind == EXPR_RANGE)) break;  /* a copy is asked for */
         if (e->arg_count && !strncmp(lending[i].fn, "option_", 7)) { e->method_name = e->str_val = (char *)lending[i].fn; return method_on(g, e, on, want, done); }
-        Expr *of = callee(e), *f_ = name_expr(g, lending[i].fn, e->span); f_->names_item = true; struct Site *s = e->site; Span at = e->span; Expr *arg = e->arg_count ? e->args[0] : NULL;
+        Expr *of = callee(e), *f_ = name_expr(g, lending[i].fn, e->span); f_->names_item = true; struct Site *s = e->site; Span at = e->span; Expr *arg = e->arg_count ? e->args[0] : NULL, *second = e->arg_count > 1 ? e->args[1] : NULL;
         if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, lending[i].mut, of); lent->known = ref(g, base, lending[i].mut); of = lent; }
-        memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->callee = f_; e->span = at; e->site = s; ADD(e->args, e->arg_count, of); if (arg) ADD(e->args, e->arg_count, arg);
+        memset(e, 0, sizeof(*e)); e->kind = EXPR_CALL; e->callee = f_; e->span = at; e->site = s; ADD(e->args, e->arg_count, of); if (arg) ADD(e->args, e->arg_count, arg); if (second) ADD(e->args, e->arg_count, second);
         return infer_any(g, e, want);
     }
     if ((eq(n, "as_deref") || eq(n, "as_deref_mut")) && !e->arg_count && is(base, "Option") && base->arg_count && !text(plain(base->args[0])) && !is_open(resolve(base->args[0]))) {
