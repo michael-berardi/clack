@@ -1046,7 +1046,7 @@ static T *apply(G *g, Expr *e, Item *fn, Impl *im, Sub *up, T *self, int skip, T
     if (!hides && abstract && want && !has_dyn(want)) try_unify(g, ret, want);
     int params = fn->param_count - skip;
     int least, most;
-    if (abstract && params != e->arg_count && !(im && im->library && im->of && clack_library_args(last(im->of->name), who, &least, &most) && e->arg_count >= least && e->arg_count <= most)) error(g, e->span, "CL3006", "wrong number of arguments", who);
+    if (abstract && params != e->arg_count && !(fn->is_variadic && e->arg_count > params) && !(im && im->library && im->of && clack_library_args(last(im->of->name), who, &least, &most) && e->arg_count >= least && e->arg_count <= most)) error(g, e->span, "CL3006", "wrong number of arguments", who);
     T **to = arena_alloc(g->a, sizeof(T *) * (size_t)(e->arg_count + 1));
     for (int late = 0; late < 2; ++late) {
         for (int i = 0; i < e->arg_count; ++i) {
@@ -1995,6 +1995,7 @@ static T *call(G *g, Expr *e, T *want) {
         Expr *of = e->args[0]; struct Site *s = e->site; T *t = one_by_one(g, of, infer(g, of, NULL)); *e = *of; if (s && !e->site) e->site = s; return t;
     }
     T *trait, *on = path_type(g, f, &trait);
+    if (on && !trait && resolve(on)->kind == TY_ARRAY && eq(n, "try_from") && e->arg_count == 1) trait = named(g, "TryFrom", 1, infer(g, e->args[0], NULL), NULL);  /* from a list or a part of one: what is given says which */
     if (on && shares(on) && (eq(n, "new") || eq(n, "from")) && e->arg_count == 1 && shares(plain(want)) && box_of(plain(want)->args[0]) && box_of(plain(want)->args[0])->kind == TY_DYN && !is(plain(on)->args[0], "Box")) {
         Expr *of = callee(e->args[0]); bool boxed = false;
         if (e->args[0]->kind == EXPR_CALL && of && of->path_len == 2 && eq(of->path_segs[0], "Box")) boxed = true;

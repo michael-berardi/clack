@@ -1,0 +1,3 @@
+use std::process::{Child, Command};
+fn wait(mut c: Child) -> bool { c.wait().unwrap().success() }
+pub fn run() -> bool { wait(Command::new("/usr/bin/true").spawn().unwrap()) }

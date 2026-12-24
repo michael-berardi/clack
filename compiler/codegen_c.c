@@ -1933,7 +1933,8 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
     for (int i=0;i<count;i++) {
         Value v=values[i];
         if (fn->body && !fn->is_extern_c && !only_reads(g,fn,i)) v=transfer(g,v);
-        Text as=c_param(g,fn,i);
+        Text as=i<fn->param_count?c_param(g,fn,i):NULL;
+        if (i>=fn->param_count && (managed(g,v.type) || *v.type=='&')) error(g,e->span,"C takes numbers and addresses after the parameters it names; use `as_ptr()`");
         if (eq(as,"const char *")) v.code=fmt(g,"clack_c_str(%s, %s)",deref(g,v).code,loc(g,e));
         else if (as && fn->params[i].type->kind==TY_REF) v.code=fmt(g,"(%s)%s.data",as,deref(g,v).code);
         args=join_arg(g,args,v.code);
@@ -4819,7 +4820,7 @@ static Text signature(CG *g,Item *fn,Text owner) {
             bind(g,name,v);
         }
     }
-    return fmt(g,"%s %s(%s)",ctype(g,ret_type(g,fn,owner)),symbol(g,fn,owner),*args?args:"void");
+    return fmt(g,"%s %s(%s%s)",ctype(g,ret_type(g,fn,owner)),symbol(g,fn,owner),*args?args:"void",fn->is_variadic?", ...":"");
 }
 /* C only lends what it calls a function with, and releases it itself. A parameter that is changed, kept or given away in there is a copy. */
 static void own_params(CG *g,Item *fn) {

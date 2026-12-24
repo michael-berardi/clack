@@ -88,7 +88,7 @@ static char *text(Parser *p, const Token *t) {
     return arena_strndup(p->arena, t->text, t->len);
 }
 static bool is_name(TokenKind k) {
-    return k == TOK_IDENT || k == TOK_SELF_LOWER || k == TOK_SELF_UPPER || k == TOK_NEW_KW || k == TOK_OLD;
+    return k == TOK_IDENT || k == TOK_SELF_LOWER || k == TOK_SELF_UPPER || k == TOK_NEW_KW || k == TOK_OLD || k == TOK_GHOST;
 }
 static _Noreturn void fail(Parser *p, const char *msg) {
     diag_add(p->diags, DIAG_ERROR, "CL2001", here(p), msg, NULL);
@@ -2212,8 +2212,8 @@ static Expr *prefix(Parser *p, bool allow_struct) {
             e = bytes;
         }
         break;
-    case TOK_IDENT: case TOK_OLD: case TOK_NEW_KW: case TOK_SELF_LOWER:
-    case TOK_SELF_UPPER: case TOK_COLONCOLON:
+    case TOK_IDENT: case TOK_OLD: case TOK_GHOST: case TOK_NEW_KW: case TOK_SELF_LOWER:
+    case TOK_SELF_UPPER: case TOK_COLONCOLON: case TOK_LT:
         if (text_is(t, "async") && (e = async_expr(p, allow_struct))) return e;
         if (text_is(t, "move") && (look(p, 1)->kind == TOK_PIPE || look(p, 1)->kind == TOK_OROR)) return closure(p, allow_struct);
         return path_expr(p, allow_struct);
@@ -2442,6 +2442,9 @@ static void function(Parser *p, Item *it) {
         skip_unbuilt(p, true);
         if (kind(p) == TOK_RPAREN) break;
         skip_attributes(p);
+        if (p->foreign && it->param_count && kind(p) == TOK_DOTDOT && look(p, 1)->kind == TOK_DOT) {  /* `...`, as `open` has it in C */
+            take(p); take(p); it->is_variadic = true; break;
+        }
         Param param;
         TokenKind next = look(p, 1)->kind;
         if (kind(p) == TOK_LPAREN || kind(p) == TOK_LBRACKET || (kind(p) == TOK_AMP && next == TOK_LPAREN) || (kind(p) == TOK_IDENT && (next == TOK_LBRACE || next == TOK_LPAREN || next == TOK_COLONCOLON))) {
@@ -2479,7 +2482,7 @@ static void fields(Parser *p, StructField **list, int *count, bool tuple_form) {
         StructField f = {.span = here(p)};
         while (kind(p) == TOK_HASH) one_attribute(p, NULL, &f.attrs, &f.attr_count);
         f.is_pub = visibility(p);
-        f.is_ghost = eat(p, TOK_GHOST);
+        f.is_ghost = look(p, 1)->kind != TOK_COLON && eat(p, TOK_GHOST);
         if (tuple_form) {
             char index[32];
             snprintf(index, sizeof(index), "%d", *count);

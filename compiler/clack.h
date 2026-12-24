@@ -590,6 +590,7 @@ struct Item {
     bool is_bench;
     bool is_no_mangle;
     bool is_axiom;
+    bool is_variadic;      /* C: `, ...` after the parameters */
     bool takes_closure;     /* written out where it is called, with the closure in place; gone after the type checker */
     /* Struct */
     bool is_unit;           /* `struct S;` */

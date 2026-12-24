@@ -223,7 +223,7 @@ static void function(Sema *s, ModuleAst *m, Item *f, bool external, bool axiom) 
             const char *mount=s->packages->v[f->package].mount; size_t size=strlen(f->name)+strlen(mount)+3;
             if (!f->link_name) f->link_name=f->name;
             f->name=arena_alloc(s->a,size); snprintf(f->name,size,"%s__%s",f->source_name,mount); f->c_name=f->name;
-        } else if (other && other->package==f->package) duplicate(s,f->span,f->name);
+        } else if (other && other->package==f->package) { if (same_signature(s,other,f) && other->is_variadic==f->is_variadic) return; duplicate(s,f->span,f->name); }
         else if (other && !same_signature(s,other,f)) duplicate(s,f->span,f->name);
         ADD(p->all_extern_fns,p->extern_fn_count,f);
     } else ADD(p->all_fns,p->fn_count,f);
@@ -325,7 +325,7 @@ static char *wrap(Sema *s,const char *prefix,const char *type,const char *suffix
     return r;
 }
 static bool same_signature(Sema *s,Item *a,Item *b) {
-    if (a->param_count!=b->param_count || !eq(type(s,a->ret_type),type(s,b->ret_type))) return false;
+    if (a->param_count!=b->param_count || a->is_variadic!=b->is_variadic || !eq(type(s,a->ret_type),type(s,b->ret_type))) return false;
     for (int i=0;i<a->param_count;i++) if (!eq(type(s,a->params[i].type),type(s,b->params[i].type))) return false;
     return true;
 }
@@ -1624,7 +1624,7 @@ static char *call(Sema *s,Expr *e) {
         }
     }
     int off=method && f && f->param_count && f->params[0].is_self;
-    if (f && f->param_count!=e->arg_count+off && !method && e->kind!=EXPR_MACRO_CALL)
+    if (f && f->param_count!=e->arg_count+off && !(f->is_variadic && e->arg_count>f->param_count) && !method && e->kind!=EXPR_MACRO_CALL)
         error(s,"CL3006",e->span,"wrong number of arguments",name);
     for (int i=0;i<e->arg_count;i++) {
         if (f && f->is_extern_c && !f->body && !method && i<f->param_count) raw_argument(s,&e->args[i],f->params[i].type);
@@ -2315,6 +2315,8 @@ static const char *stands_in(const ModuleAst *m,Span at) {
     return here;
 }
 static Item *type_from(Sema *s,const char *here,const char *path,Span at) { return type_seen(s,here,path,at,0); }
+/* A type of the library that the program has one of the same name as: it is `Child__std` by now, and `Child` is the program's. */
+static bool renamed_std(Sema *s,const Item *it) { return it->span.file_id==s->library_file && strstr(it->name,"__std"); }
 static void types_of_packages(Sema *s) {
     SemaProgram *p=s->p;
     bool some=s->packages && s->packages->n>1;
@@ -2329,8 +2331,8 @@ static void types_of_packages(Sema *s) {
     int cap=p->struct_count+p->enum_count+p->trait_count;
     for (Item *a=s->aliases;a;a=a->next_alias) cap++;
     s->types=arena_alloc(s->a,sizeof(Item *)*(size_t)(cap+1));
-    for (int i=0;i<p->struct_count;i++) s->types[s->type_count++]=p->all_structs[i];
-    for (int i=0;i<p->enum_count;i++) s->types[s->type_count++]=p->all_enums[i];
+    for (int i=0;i<p->struct_count;i++) if (!renamed_std(s,p->all_structs[i])) s->types[s->type_count++]=p->all_structs[i];
+    for (int i=0;i<p->enum_count;i++) if (!renamed_std(s,p->all_enums[i])) s->types[s->type_count++]=p->all_enums[i];
     for (Item *a=s->aliases;a;a=a->next_alias) s->types[s->type_count++]=a;
     for (int i=0;i<p->trait_count;i++) if (p->all_traits[i]->span.file_id!=s->library_file) s->types[s->type_count++]=p->all_traits[i];
     for (int i=0;i<s->type_count;i++) for (int j=0;j<s->type_count;j++) {
@@ -2461,7 +2463,7 @@ static void uses_exist(Sema *s) {
         bool there=eq(s->packages->v[to].mount,"serde_json") && (eq(n,"json") || eq(n,"Map") || clack_library_fn(join_path(s,"serde_json",n)));
 #define ANY(list,count) for (int j=0;j<(count) && !there;j++) there=(list)[j]->package==to && eq((list)[j]->source_name,n)
         ANY(p->all_fns,p->fn_count); ANY(p->all_extern_fns,p->extern_fn_count); ANY(p->all_consts,p->const_count);
-        ANY(p->all_structs,p->struct_count); ANY(p->all_enums,p->enum_count);
+        ANY(p->all_structs,p->struct_count); ANY(p->all_enums,p->enum_count); ANY(p->all_traits,p->trait_count);
 #undef ANY
         for (Item *a=s->aliases;a && !there;a=a->next_alias) there=a->package==to && eq(a->source_name,n);
         for (int j=0;j<p->use_count && !there;j++) there=package_of(s,p->all_uses[j]->module)==to && (eq(p->all_uses[j]->name,n) || eq(p->all_uses[j]->name,"*"));

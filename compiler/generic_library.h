@@ -432,6 +432,8 @@ static const char *const clack_generic_library[] = {
     "impl Error for TryFromSliceError {}\n",
     "impl<T: Copy, const N: usize> TryFrom<&[T]> for [T; N] { type Error = TryFromSliceError; fn try_from(value: &[T]) -> Result<[T; N], TryFromSliceError> {\n",
     "    if value.len() != N || N == 0 { return Err(TryFromSliceError); } let mut all = [value[0]; N]; for i in 0..N { all[i] = value[i]; } Ok(all) } }\n",
+    "impl<T: Copy, const N: usize> TryFrom<Vec<T>> for [T; N] { type Error = Vec<T>; fn try_from(value: Vec<T>) -> Result<[T; N], Vec<T>> {\n",
+    "    if value.len() != N || N == 0 { return Err(value); } let mut all = [value[0]; N]; for i in 0..N { all[i] = value[i]; } Ok(all) } }\n",
     "/* A thread with a closure: a task that calls it. */\n",
     "fn thread_spawn__<T, F: FnOnce() -> T>(f: F) -> JoinHandle<T> { std::task::spawn(move || f()) }\n",
     "/* What the types of the library have by themselves. These say what a method takes and gives; the code is the compiler's own. */\n",
