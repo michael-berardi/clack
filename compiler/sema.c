@@ -274,6 +274,8 @@ static void add_use(Sema *s,Item *use,const char *before,const char *tree,size_t
     it->use_path=whole; it->name=alias?alias:colon?(char *)colon+1:whole;
     ADD(p->all_uses,p->use_count,it);
 }
+/* A module has its name among the types, so a function or a constant beside it may have the same: `mod up; fn up() { up::go() }`. */
+static bool is_value(const Item *it) { return it->kind==ITEM_FN || it->kind==ITEM_CONST || it->kind==ITEM_STATIC; }
 static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *dir,int depth) {
     SemaProgram *p=s->p;
     if (depth>128) { error(s,"CL3001",(Span){0},"module nesting limit exceeded",NULL); return; }
@@ -290,7 +292,7 @@ static void collect(Sema *s, ModuleAst *m, Item **items, int count, const char *
         if (it->kind!=ITEM_IMPL && it->kind!=ITEM_USE && it->kind!=ITEM_EXTERN_BLOCK) {
             for (int j=0;j<i;j++) {
                 Item *prev=items[j];
-                if (prev && prev->kind!=ITEM_IMPL && prev->kind!=ITEM_USE && eq(prev->name,it->name))
+                if (prev && prev->kind!=ITEM_IMPL && prev->kind!=ITEM_USE && eq(prev->name,it->name) && !(prev->kind==ITEM_MOD && is_value(it)) && !(it->kind==ITEM_MOD && is_value(prev)))
                     duplicate(s,it->span,it->name);
             }
         }

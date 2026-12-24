@@ -26,10 +26,11 @@ with tempfile.TemporaryDirectory() as tmp:
     writer.start()
     seen = set()
     try:
-        for i in range(40):
+        i = 0
+        for _ in range(400):
             before = writes
             subprocess.run([sys.argv[1], 'build', src, '-o', exe, '--emit-evidence', report], check=True)
-            assert writes > before, 'background writer did not run during the build'
+            if writes == before: continue  # on a busy machine the writer may not have had its turn: that build shows nothing
             data = json.loads(report.read_text())
             digest = data['sources'][0]['sha256']
             assert digest in outputs, digest
@@ -37,8 +38,10 @@ with tempfile.TemporaryDirectory() as tmp:
             actual = subprocess.check_output([exe], text=True)
             assert actual == outputs[digest], (digest, actual)
             seen.add(digest)
-            if i >= 15 and len(seen) == 2:
+            i += 1
+            if i >= 16 and len(seen) == 2:
                 break
+        assert i >= 16, 'background writer did not run during the builds'
         assert seen == set(outputs), seen
     finally:
         stop.set()
