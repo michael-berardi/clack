@@ -62,6 +62,7 @@ extern "C" {
     #[axiom] fn clack_std_fs_write_text(p: &str, s: &str) -> i64;
     #[axiom] fn clack_std_pure_until(from: &[u8], at: usize, to: usize, end: u8, out: &mut Vec<u8>) -> usize;
     #[axiom] fn clack_std_pure_append(out: &mut Vec<u8>, b: &[u8]);
+    #[axiom] fn clack_std_pure_place(at: *const u8) -> usize;
     #[axiom] fn clack_std_pure_see(b: &[u8], at: usize, to: usize) -> Vec<u8>;
     #[axiom] fn clack_std_pure_see_text(s: &str, at: usize) -> Vec<u8>;
     #[axiom] fn clack_std_buf_see(b: i64, out: &mut Vec<u8>) -> i64;
@@ -786,14 +787,14 @@ impl<R: BufRead> BufRead for &mut R {
 }
 
 impl<R: Read> Read for Box<R> {
-    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { self.v[0].read(out) }
-    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { self.v[0].read_to_end(out) }
-    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> { self.v[0].read_exact(out) }
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { (**self).read(out) }
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { (**self).read_to_end(out) }
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> { (**self).read_exact(out) }
 }
 impl<R: BufRead> BufRead for Box<R> {
-    fn fill_buf(&mut self) -> Result<&[u8], Error> { self.v[0].fill_buf() }
-    fn consume(&mut self, n: usize) { self.v[0].consume(n); }
-    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> { self.v[0].read_until(end, out) }
+    fn fill_buf(&mut self) -> Result<&[u8], Error> { (**self).fill_buf() }
+    fn consume(&mut self, n: usize) { (**self).consume(n); }
+    fn read_until(&mut self, end: u8, out: &mut Vec<u8>) -> Result<usize, Error> { (**self).read_until(end, out) }
 }
 // What `text.as_bytes()` gives is a list of its own here; reading takes from its front.
 impl Read for Vec<u8> {
@@ -922,10 +923,10 @@ impl<W: Write> Write for &mut W {
     fn flush(&mut self) -> Result<(), Error> { (**self).flush() }
 }
 impl<W: Write> Write for Box<W> {
-    fn write(&mut self, b: &[u8]) -> Result<usize, Error> { self.v[0].write(b) }
-    fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { self.v[0].write_all(b) }
-    fn write_str(&mut self, s: &str) -> Result<(), Error> { self.v[0].write_str(s) }
-    fn flush(&mut self) -> Result<(), Error> { self.v[0].flush() }
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> { (**self).write(b) }
+    fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { (**self).write_all(b) }
+    fn write_str(&mut self, s: &str) -> Result<(), Error> { (**self).write_str(s) }
+    fn flush(&mut self) -> Result<(), Error> { (**self).flush() }
 }
 impl Write for Vec<u8> {
     fn write(&mut self, b: &[u8]) -> Result<usize, Error> { clack_std_pure_append(self, b); Ok(b.len()) }
@@ -1193,6 +1194,28 @@ impl Seek for File {
             SeekFrom::Start(n) => clack_std_fd_seek(self.h, n as i64, 0),
             SeekFrom::End(n) => clack_std_fd_seek(self.h, n, 2),
             SeekFrom::Current(n) => clack_std_fd_seek(self.h, n, 1),
+        };
+        if at < 0 { Err(std__failed(at)) } else { Ok(at as u64) }
+    }
+}
+// A file, and a connection, is read and written through a `&` to it as well: the system has its place.
+impl Read for &File {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { std__count_of(clack_std_fd_read((**self).h, out)) }
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { std__count_of(clack_std_fd_read_all((**self).h, out, -1)) }
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> { std__done(clack_std_fd_read_exact((**self).h, out)) }
+}
+impl Write for &File {
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> { std__count_of(clack_std_fd_write((**self).h, b)) }
+    fn flush(&mut self) -> Result<(), Error> { Ok(()) }
+    fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { std__done(clack_std_fd_write_all((**self).h, b)) }
+    fn write_str(&mut self, s: &str) -> Result<(), Error> { std__done(clack_std_fd_write_text((**self).h, s)) }
+}
+impl Seek for &File {
+    fn seek(&mut self, to: SeekFrom) -> Result<u64, Error> {
+        let at = match to {
+            SeekFrom::Start(n) => clack_std_fd_seek((**self).h, n as i64, 0),
+            SeekFrom::End(n) => clack_std_fd_seek((**self).h, n, 2),
+            SeekFrom::Current(n) => clack_std_fd_seek((**self).h, n, 1),
         };
         if at < 0 { Err(std__failed(at)) } else { Ok(at as u64) }
     }
@@ -2001,6 +2024,17 @@ pub struct TcpStream { h: i64 }
 impl Handle for TcpStream { fn handle__(&self) -> i64 { self.h } }
 impl Source for TcpStream {}
 impl Sink for TcpStream {}
+impl Read for &TcpStream {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { std__count_of(clack_std_fd_read((**self).h, out)) }
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { std__count_of(clack_std_fd_read_all((**self).h, out, -1)) }
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> { std__done(clack_std_fd_read_exact((**self).h, out)) }
+}
+impl Write for &TcpStream {
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> { std__count_of(clack_std_fd_write((**self).h, b)) }
+    fn flush(&mut self) -> Result<(), Error> { Ok(()) }
+    fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { std__done(clack_std_fd_write_all((**self).h, b)) }
+    fn write_str(&mut self, s: &str) -> Result<(), Error> { std__done(clack_std_fd_write_text((**self).h, s)) }
+}
 impl TcpStream {
     pub fn connect<A: ToSocketAddrs>(to: A) -> Result<TcpStream, Error> { Ok(TcpStream { h: std__net_open(to, 0)? }) }
     pub fn connect_timeout(to: &SocketAddr, d: Duration) -> Result<TcpStream, Error> {
@@ -2065,6 +2099,17 @@ pub struct UnixStream { h: i64 }
 impl Handle for UnixStream { fn handle__(&self) -> i64 { self.h } }
 impl Source for UnixStream {}
 impl Sink for UnixStream {}
+impl Read for &UnixStream {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> { std__count_of(clack_std_fd_read((**self).h, out)) }
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> { std__count_of(clack_std_fd_read_all((**self).h, out, -1)) }
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), Error> { std__done(clack_std_fd_read_exact((**self).h, out)) }
+}
+impl Write for &UnixStream {
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> { std__count_of(clack_std_fd_write((**self).h, b)) }
+    fn flush(&mut self) -> Result<(), Error> { Ok(()) }
+    fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { std__done(clack_std_fd_write_all((**self).h, b)) }
+    fn write_str(&mut self, s: &str) -> Result<(), Error> { std__done(clack_std_fd_write_text((**self).h, s)) }
+}
 impl UnixStream {
     pub fn connect<P: AsRef<Path>>(at: P) -> Result<UnixStream, Error> {
         let h = clack_std_sock_path(at.text__(), 0);
@@ -3045,6 +3090,12 @@ impl Debug for Utf8Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtErr
 impl Error for Utf8Error {}
 pub fn str__from_utf8(b: &[u8]) -> Result<String, Utf8Error> { let at = clack_std_pure_utf8_to(b); if at == b.len() { Ok(clack_std_pure_text(b)) } else { Err(Utf8Error { at: at, more: clack_std_pure_utf8_more(b, at) }) } }
 
+//@mod std::boxed
+// A value that nobody drops: it is there as long as the program runs.
+pub fn boxed__leak<T>(b: Box<T>) -> &'static mut T {
+    let mut kept: Vec<T> = Vec::new(); kept.push(*b); let at = unsafe { clack_std_pure_place(kept.as_ptr().cast()) }; kept.forget__();
+    let all: &'static mut [T] = unsafe { std::slice::from_raw_parts_mut(at as *mut T, 1) }; &mut all[0]
+}
 //@mod std::mem
 pub fn mem__swap<T>(a: &mut T, b: &mut T) { swap__(a, b); }
 pub fn mem__replace<T>(a: &mut T, b: T) -> T { let mut x = b; swap__(a, &mut x); x }
@@ -3250,6 +3301,7 @@ impl<K, V> Entry<K, V> {
     pub fn key(&self) -> &K { &self.k }
     pub fn or_insert(self, v: V) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add__(k, v, sum) }; &mut m.vals[at] }
     pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add__(k, f(), sum) }; &mut m.vals[at] }
+    pub fn or_insert_with_key<F: FnMut(&K) -> V>(self, f: F) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); let v = f(&k); m.add__(k, v, sum) }; &mut m.vals[at] }
     pub fn or_default(self) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add__(k, Default::default(), sum) }; &mut m.vals[at] }
     pub fn and_modify<F: FnMut(&mut V)>(self, f: F) -> Entry<K, V> { if self.i > 0 { f(&mut self.m.vals[self.i - 1]); } self }
 }
@@ -3420,6 +3472,7 @@ impl<K, V> TreeEntry<K, V> {
     pub fn key(&self) -> &K { &self.k }
     pub fn or_insert(self, v: V) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.keys.insert(i, k); m.vals.insert(i, v); } &mut m.vals[i] }
     pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.keys.insert(i, k); m.vals.insert(i, f()); } &mut m.vals[i] }
+    pub fn or_insert_with_key<F: FnMut(&K) -> V>(self, f: F) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { let v = f(&k); m.keys.insert(i, k); m.vals.insert(i, v); } &mut m.vals[i] }
     pub fn or_default(self) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.keys.insert(i, k); m.vals.insert(i, Default::default()); } &mut m.vals[i] }
     pub fn and_modify<F: FnMut(&mut V)>(self, f: F) -> TreeEntry<K, V> { if self.there { f(&mut self.m.vals[self.i]); } self }
 }

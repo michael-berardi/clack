@@ -517,6 +517,7 @@ struct Expr {
     TypeExpr **targs;      /* `f::<A, B>` */
     int targ_count;
     TypeExpr *known;       /* what generic.c found it to be */
+    TypeExpr *parted;      /* of a match: the whole type of what it looks at, as later stages have it */
     bool as_plain;         /* a number that is matched behind a `&`: `known` is the reference, and later stages have the number */
     struct Site *site;     /* and what it stands for */
     struct Item *means;    /* the method that is called, where generic.c knows it */
@@ -555,6 +556,7 @@ struct Stmt {
     Expr *expr;
     bool has_semi;
     Item *item;
+    TypeExpr *parted;      /* the whole type of what `let_pat` takes apart, as later stages have it */
 };
 
 typedef enum ItemKind {
@@ -691,6 +693,7 @@ struct Item {
     bool check_only;        /* a generic function with stand-ins for its parameters: it is checked, and not compiled */
     bool self_in_box;       /* a method with `self: Box<Self>` */
     struct Item *of_impl;   /* of a method: where it is written */
+    TypeExpr *gives_out;    /* generic.c, of a copy: a `&` that K stands for in `I: Iterator<Item = K>` */
     struct Item *on_drop, *on_debug, *on_eq, *on_order, *on_clone, *on_write, *on_read;  /* struct or enum: what it has of its own for these, where nobody wrote the call */
 };
 

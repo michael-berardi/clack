@@ -118,7 +118,7 @@ static bool std_type(const StdName *e) { return e && e->kind!='f' && e->kind!='c
 /* `String::from_utf8`: what a type of the language has in Rust and Clack's own does not. Here these are functions of a module. */
 static char *std_own(const char *path) {
     static const char *const own[][2]={{"String::from_utf8","std::string::from_utf8"},{"String::from_utf8_lossy","std::string::from_utf8_lossy"},
-        {"String::from_utf16","std::string::from_utf16"},{"String::from_utf16_lossy","std::string::from_utf16_lossy"},{"str::from_utf8","std::str::from_utf8"}};
+        {"String::from_utf16","std::string::from_utf16"},{"String::from_utf16_lossy","std::string::from_utf16_lossy"},{"str::from_utf8","std::str::from_utf8"},{"Box::leak","std::boxed::leak"}};
     if (!strncmp(path,"std::",5) || !strncmp(path,"core::",6)) {  /* `std::f64::MAX` is `f64::MAX` */
         const char *of=strchr(path,':')+2; size_t n=strcspn(of,":");
         return n>1 && n<6 && strchr("iuf",*of) && (isdigit((unsigned char)of[1]) || !strncmp(of+1,"size:",5)) && of[n]==':' && !strchr(of+n+2,':')?(char *)of:NULL;

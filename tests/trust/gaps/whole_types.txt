@@ -1,0 +1,12 @@
+5 7 kept!
+Some("p")
+p
+made copy
+made copy
+Err("copy: 5") Ok(6)
+2 Some(2)
+[1, 3, 3]
+[("a", 1), ("b", 2)]
+"x\01\0y"
+{"four": 6}
+"two 3"

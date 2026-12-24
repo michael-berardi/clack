@@ -2301,7 +2301,7 @@ static Value named(CG *g,Expr *e,Text want) {
     }
     if (call && (eq(n,"raw_slice__") || eq(n,"raw_list__")) && e->targ_count==1 && e->arg_count==2) {
         Text of=type(g,e->targs[0]); Value p=reading(g,e->args[0],"usize",true),many=reading(g,e->args[1],"usize",true);
-        if (!known(of) || managed(g,of)) { error(g,e->span,fmt(g,"C has no list of %s",of?of:"this")); return unit(); }
+        if (!known(of) || (managed(g,of) && e->span.file_id!=g->p->traits_file)) { error(g,e->span,fmt(g,"C has no list of %s",of?of:"this")); return unit(); }
         Value v=local(g,fmt(g,eq(n,"raw_slice__")?"&[%s]":"Vec<%s>",of),fmt(g,"{ (uint8_t *)(uintptr_t)%s, %s, 0, sizeof(%s) }",p.code,many.code,storage(g,of)));
         v.seen=1; return v;
     }
@@ -3136,7 +3136,8 @@ static Value format_args(CG *g,Expr *e,int start,Text onto) {
     Text f=first->str_val?first->str_val:"";
     int count=e->arg_count-start-1;
     Value *args=count?arena_alloc(&g->mem,sizeof(Value)*(size_t)count):NULL;
-    if (!strpbrk(f,"{}")) {
+    Text over=f+(first->str_len?first->str_len:strlen(f));  /* a text may have a zero in it */
+    if (!memchr(f,'{',(size_t)(over-f)) && !memchr(f,'}',(size_t)(over-f))) {
         Value whole=fixed(g,f,first->str_len?first->str_len:strlen(f));
         if (onto) line(g,"clack_str_push_str(&%s, %s);",onto,whole.code);
         return whole;
@@ -3151,13 +3152,13 @@ static Value format_args(CG *g,Expr *e,int start,Text onto) {
         if (one->rhs) line(g,"clack_str_push_str(&%s, %s);",args[i].code,as_string(g,eval(g,one->rhs,NULL),"?").code);
     }
     g->shown=args; g->shown_count=count; g->shown_at=e->span;
-    Value buf=onto?val("String",onto):tmp(g,"String",fmt(g,"clack_str_with_cap(%zu)",strlen(f)+16*(size_t)count));
+    Value buf=onto?val("String",onto):tmp(g,"String",fmt(g,"clack_str_with_cap(%zu)",(size_t)(over-f)+16*(size_t)count));
     int next=0;
-    while (*f) {
+    while (f<over) {
         if ((*f=='{' || *f=='}') && f[1]==*f) {
             line(g,"clack_str_push_char(&%s, '%c');",buf.code,*f); f+=2;
-        } else if (*f=='{' && strchr(f,'}')) {
-            Text end=strchr(f,'}');
+        } else if (*f=='{' && memchr(f,'}',(size_t)(over-f))) {
+            Text end=memchr(f,'}',(size_t)(over-f));
             Text colon=memchr(f,':',(size_t)(end-f));
             Text key=arena_strndup(&g->mem,f+1,(size_t)((colon?colon:end)-(f+1)));
             Text spec=colon?arena_strndup(&g->mem,colon+1,(size_t)(end-colon-1)):NULL;
@@ -3179,7 +3180,7 @@ static Value format_args(CG *g,Expr *e,int start,Text onto) {
             f=end+1;
         } else {
             Text begin=f++;
-            while (*f && *f!='{' && *f!='}') f++;
+            while (f<over && *f!='{' && *f!='}') f++;
             line(g,"clack_str_push_len(&%s, %s, %zu);",buf.code,quote_n(g,begin,(size_t)(f-begin)),(size_t)(f-begin));
         }
     }
