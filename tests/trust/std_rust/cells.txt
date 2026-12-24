@@ -1,0 +1,16 @@
+start
+words
+2 b
+Some(2) false
+21
+a
+b
+2 ["x", "y"] 2
+true
+State { name: "new", seen: [3, 4] } 4 2
+State { name: "new", seen: [3, 4] } RefCell { value: State { name: "z", seen: [] } }
+5 6 Cell { value: 6 }
+Some("in") None
+true true
+true
+true

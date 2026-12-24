@@ -9,6 +9,29 @@ static const char *const std_text[]={
 #include "std_library.h"
     NULL
 };
+/* The methods of numbers, texts and lists that are written in Clack (runtime/clack_methods.cl). */
+static const char *const methods_text[]={
+#include "methods_library.h"
+    NULL
+};
+/* Whether one of them has this name: 2 when it takes the library to know what is meant, 1 when a list or a map has one too that the
+ * compiler has code for. A program that calls none of them never reads the text. */
+int clack_library_method(const char *name) {
+    static const char *const both[]={"pop","remove","insert","truncate","as_ref","as_mut","starts_with","ends_with","extend","concat","to_uppercase","to_lowercase","acos","asin","atan","atan2","cbrt","copysign","cosh","exp2","hypot","is_infinite","log","log10","log2","mul_add","sinh","tanh","wrapping_shl","wrapping_shr",NULL};
+    static const char *names[1024]; static size_t lens[1024]; static bool ready;
+    if (!ready) {
+        for (int i=0;methods_text[i];i++) for (const char *at=methods_text[i];(at=strstr(at,"pub fn "));) {
+            at+=7; size_t n=strcspn(at,"<(");
+            uint32_t h=2166136261u; for (size_t k=0;k<n;k++) h=(h^(unsigned char)at[k])*16777619u;
+            for (h&=1023;names[h] && !(lens[h]==n && !strncmp(names[h],at,n));) h=(h+1)&1023;
+            names[h]=at; lens[h]=n;
+        }
+        ready=true;
+    }
+    size_t n=strlen(name); uint32_t h=2166136261u; for (size_t k=0;k<n;k++) h=(h^(unsigned char)name[k])*16777619u;
+    for (h&=1023;names[h];h=(h+1)&1023) if (lens[h]==n && !strncmp(names[h],name,n)) { for (int i=0;both[i];i++) if (eq(both[i],name)) return 1; return 2; }
+    return 0;
+}
 static bool std_root(const char *p) { return !strncmp(p,"std::",5) || !strncmp(p,"core::",6) || !strncmp(p,"alloc::",7); }
 static char *std_as_written(Sema *s,const char *p) { return !strncmp(p,"std::",5)?(char *)p:wrap(s,"std",strstr(p,"::"),""); }
 /* One entry for everything the library has at its outermost level. */
@@ -82,6 +105,10 @@ static bool std_type(const StdName *e) { return e && e->kind!='f' && e->kind!='c
 static char *std_own(const char *path) {
     static const char *const own[][2]={{"String::from_utf8","std::string::from_utf8"},{"String::from_utf8_lossy","std::string::from_utf8_lossy"},
         {"String::from_utf16","std::string::from_utf16"},{"String::from_utf16_lossy","std::string::from_utf16_lossy"},{"str::from_utf8","std::str::from_utf8"}};
+    if (!strncmp(path,"std::",5) || !strncmp(path,"core::",6)) {  /* `std::f64::MAX` is `f64::MAX` */
+        const char *of=strchr(path,':')+2; size_t n=strcspn(of,":");
+        return n>1 && n<6 && strchr("iuf",*of) && (isdigit((unsigned char)of[1]) || !strncmp(of+1,"size:",5)) && of[n]==':' && !strchr(of+n+2,':')?(char *)of:NULL;
+    }
     for (size_t i=0;i<sizeof(own)/sizeof(*own);i++) if (eq(path,own[i][0])) return (char *)own[i][1];
     return NULL;
 }
@@ -94,7 +121,7 @@ static void std_names(Sema *s) {
         for (int j=0;j<m->type_count && !any;j++) any=m->types[j]->name && std_root(m->types[j]->name);
         for (int j=0;j<m->trait_ref_count && !any;j++) any=m->trait_refs[j]->name && std_root(m->trait_refs[j]->name);
         for (int j=0;j<m->path_count;j++) {
-            Expr *x=m->paths[j]; char *own=x->path_len==2?std_own(x->str_val):NULL;
+            Expr *x=m->paths[j]; char *own=x->path_len==2 || x->path_len==3?std_own(x->str_val):NULL;
             if (own) rewrite_library(s,x,own);
             any|=x->path_len && std_root(x->str_val);
         }

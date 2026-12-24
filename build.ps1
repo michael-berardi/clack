@@ -24,8 +24,10 @@ $Srcs = @(
 )
 
 # The part of the standard library that is written in Clack, as text in the compiler.
-$Std = Get-Content "$Root\runtime\clack_std.cl" | ForEach-Object { '"' + $_.Replace('\', '\\').Replace('"', '\"') + '\n",' }
-[IO.File]::WriteAllLines("$Root\build\std_library.h", $Std)
+foreach ($Part in "std", "methods") {
+  $Text = Get-Content "$Root\runtime\clack_$Part.cl" | ForEach-Object { '"' + $_.Replace('\', '\\').Replace('"', '\"') + '\n",' }
+  [IO.File]::WriteAllLines("$Root\build\$($Part)_library.h", $Text)
+}
 
 $RootEsc = $Root.Replace('\', '/')
 if (Get-Command cl.exe -ErrorAction SilentlyContinue) {

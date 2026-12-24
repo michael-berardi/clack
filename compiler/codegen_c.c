@@ -1075,10 +1075,39 @@ static Text record_eq(CG *g,Expr *e,Text x,Text y,Item *it) {
     line(g,"default: break;"); g->indent--; line(g,"}");
     return same.code;
 }
+/* The first part that differs decides, as in Rust: r becomes -1, 0 or 1, and 2 where a NaN has no place. */
+static void order(CG *g,Expr *e,Text t,Text x,Text y,Text r) {
+    if (empty(t)) return;
+    if (string(t)) { line(g,"{ int c = clack_str_cmp(%s, %s); %s = c < 0 ? -1 : c > 0; }",x,y,r); return; }
+    if (integer(t) || floating(t) || eq(t,"bool")) { line(g,"%s = %s < %s ? -1 : %s > %s ? 1 : %s == %s ? 0 : 2;",r,x,y,x,y,x,y); return; }
+    if (option(t) || result(t)) {
+        Text tag=option(t)?"is_some":"is_ok",f=option(t)?"val":"ok",v=arg(g,t,0);
+        line(g,"%s = %s(int)%s.%s - (int)%s.%s%s;",r,option(t)?"":"-(",x,tag,y,tag,option(t)?"":")");
+        line(g,"if (!%s && %s.%s) {",r,x,tag); g->indent++; order(g,e,v,fmt(g,"%s.%s",x,f),fmt(g,"%s.%s",y,f),r); g->indent--;
+        if (result(t)) { line(g,"} else if (!%s) {",r); g->indent++; order(g,e,arg(g,t,1),fmt(g,"%s.err",x),fmt(g,"%s.err",y),r); g->indent--; }
+        line(g,"}"); return;
+    }
+    if (generic(t,"Tuple")) {
+        int n=0; line(g,"%s = 0;",r);
+        for (;arg(g,t,n);n++) { line(g,"if (!%s) {",r); g->indent++; order(g,e,arg(g,t,n),fmt(g,"%s.f%d",x,n),fmt(g,"%s.f%d",y,n),r); g->indent--; line(g,"}"); }
+        return;
+    }
+    if (generic(t,"Vec")) {
+        Text et=elem(g,t),ct=storage(g,et),i=fresh(g); line(g,"%s = 0;",r);
+        line(g,"for (size_t %s = 0; !%s && %s < %s.len && %s < %s.len; ++%s) {",i,r,i,x,i,y,i); g->indent++;
+        order(g,e,et,fmt(g,"((%s *)%s.data)[%s]",ct,x,i),fmt(g,"((%s *)%s.data)[%s]",ct,y,i),r); g->indent--; line(g,"}");
+        line(g,"if (!%s) %s = %s.len < %s.len ? -1 : %s.len > %s.len;",r,r,x,y,x,y); return;
+    }
+    error(g,e->span,fmt(g,"%s has no order; does it lack #[derive(PartialOrd)]?",t));
+}
 static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
     Text t=a.type, x=a.code, y=b.code, sign=opstr(op);
     bool cmp=(op>=TOK_EQEQ && op<=TOK_GE);
     if (!sign) { error(g,e->span,"unsupported binary operator"); return unit(); }
+    if (cmp && op!=TOK_EQEQ && op!=TOK_NEQ && (option(t) || result(t) || generic(t,"Vec") || generic(t,"Tuple") || user_type(g,t))) {
+        Text r=fresh(g); line(g,"int %s = 0;",r); order(g,e,t,x,y,r);
+        return val("bool",fmt(g,op==TOK_LT?"(%s == -1)":op==TOK_LE?"(%s <= 0)":op==TOK_GT?"(%s == 1)":"((unsigned)%s < 2)",r));
+    }
     if (string(t)) {
         if (op==TOK_PLUS && a.movable) {  /* nobody else has the left one: the right one goes on its end */
             line(g,"clack_str_push_str(&%s, %s);",x,y);
@@ -1342,7 +1371,7 @@ static const struct { Text of,take; } library_takes[]={
         "to_lowercase:0 to_uppercase:0 lines:0 nfc:0 find:1 rfind:1 contains:1 starts_with:1 ends_with:1 eq:1 split:1 concat:1 push:1 "
         "push_str:1 write_fmt:1 replace:2 slice:1-2 chars:0 clear:0"},
     {"Vec","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 pop:0 first:0 last:0 get:1 push:1 join:1 insert:2 set:2 "
-        "capacity:0 sort:0 sort_unstable:0 reverse:0 contains:1 truncate:1 reserve:1 remove:1 swap_remove:1 extend:1 append:1 swap:2 resize:2 slice:1-2 alias__:0 forget__:0"},
+        "capacity:0 sort:0 sort_unstable:0 reverse:0 contains:1 truncate:1 reserve:1 remove:1 swap_remove:1 extend:1 append:1 swap:2 resize:2 concat:0 slice:1-2 alias__:0 forget__:0"},
     {"Map","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 keys:0 get:1 contains:1 contains_key:1 has:1 remove:1 insert:2 "
         "set:2"},
     {"Option","is_some:0 is_none:0 is_ok:0 is_err:0 unwrap:0 unwrap_err:0 clone:0 to_string:0 expect:1 unwrap_or:1"},
@@ -1652,6 +1681,12 @@ static Value named(CG *g,Expr *e,Text want) {
             x=expr(g,c->init_expr,c->value_type?type(g,c->value_type):want); g->vars=here;
             return x;
         }
+        if (integer(owner) && eq(n,"BITS")) return val("u32",fmt(g,"%d",strtol(owner+1,NULL,10)?(int)strtol(owner+1,NULL,10):64));
+        if (floating(owner)) {
+            static Text const whole[][3]={{"MAX","0x1.fffffffffffffp+1023","0x1.fffffep+127f"},{"MIN","(-0x1.fffffffffffffp+1023)","(-0x1.fffffep+127f)"},{"NAN","((double)NAN)","NAN"},{"INFINITY","((double)INFINITY)","INFINITY"},
+                {"NEG_INFINITY","(-(double)INFINITY)","(-INFINITY)"},{"EPSILON","0x1p-52","0x1p-23f"},{"MIN_POSITIVE","0x1p-1022","0x1p-126f"}};
+            for (size_t i=0;i<sizeof(whole)/sizeof(*whole);i++) if (eq(n,whole[i][0])) return val(owner,whole[i][eq(owner,"f32")?2:1]);
+        }
         if (integer(owner) && (eq(n,"MAX") || eq(n,"MIN"))) {
             int bits=(int)strtol(owner+1,NULL,10);
             return val(owner,uns(owner) && eq(n,"MIN")?"0":fmt(g,"%sINT%d_%s",uns(owner)?"U":"",bits?bits:64,n));
@@ -1680,6 +1715,7 @@ static Value named(CG *g,Expr *e,Text want) {
         }
         return tmp(g,t,fmt(g,"clack_%s_new(sizeof(%s))",map?"map":"vec",ct));
     }
+    if (call && eq(n,"size_of__") && e->targ_count) return val("usize",fmt(g,"sizeof(%s)",storage(g,type(g,e->targs[0]))));
     const Builtin *b=call?builtin(full):NULL;
     if (b) return library(g,e,b,want);
     Item *it=user_type(g,owner?owner:prefer(want,hint(g,e)));
@@ -1867,8 +1903,7 @@ static Value as_string(CG *g,Value x,Text spec) {
         return tmp(g,"String",fmt(g,"clack_str_fmt(\"%%%s%s\", (%s)%s)",width,uns(t)?"llu":"lld",uns(t)?"unsigned long long":"long long",s));
     }
     if (floating(t)) {
-        Text shown=fmt(g,"clack_str_from_%s(%s)",t,s);
-        return tmp(g,"String",debug?fmt(g,"clack_str_with_point(%s)",shown):shown);
+        return tmp(g,"String",debug?fmt(g,eq(t,"f32")?"clack_str_debug_f64(clack_f32_wide(%s))":"clack_str_debug_f64(%s)",s):fmt(g,"clack_str_from_%s(%s)",t,s));
     }
     if (integer(t)) return tmp(g,"String",fmt(g,"clack_str_from_%s(%s)",wide(t)?t:uns(t)?"u64":"i64",s));
     if (option(t) || result(t)) {
@@ -2057,6 +2092,20 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
         else line(g,"((%s *)%s.data)[%s] = ((%s *)%s.data)[%s.len];",ct,s,i,ct,s,s);
         return out;
     }
+    if (!map && eq(n,"concat")) {
+        if (string(et)) return tmp(g,"String",fmt(g,"clack_str_join(%s, CLACK_STR(\"\", 0))",s));
+        if (!generic(et,"Vec")) { error(g,e->span,"concat requires a list of strings or of lists"); return unit(); }
+        Text of=elem(g,et),kt=storage(g,of),i=fresh(g),k=fresh(g),in=fmt(g,"((ClackVec *)%s.data)[%s]",s,i);
+        Value out=tmp(g,et,fmt(g,"clack_vec_new(sizeof(%s))",kt)); Text o=out.code;
+        line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",i,i,s,i); g->indent++;
+        line(g,"clack_vec_reserve(&%s, %s.len);",o,in);
+        line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",k,k,in,k); g->indent++;
+        Drop *mark=g->drops; Text part=fmt(g,"((%s *)%s.data)[%s]",kt,in,k);
+        if (managed(g,of)) part=duplicate(g,of,part);
+        line(g,"((%s *)%s.data)[%s.len] = %s; ++%s.len;",kt,o,o,part,o); leave(g,mark);
+        g->indent--; line(g,"}"); g->indent--; line(g,"}");
+        return out;
+    }
     if (eq(n,"join")) {
         if (!string(et)) { error(g,e->span,"join requires a vector of strings"); return unit(); }
         return tmp(g,"String",fmt(g,"clack_str_join(%s, %s)",s,a.code));
@@ -2175,6 +2224,20 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
             if (c->kind==EXPR_CHAR && c->int_val>0 && c->int_val<128) { char one[2]={(char)c->int_val,0}; a=fixed(g,arena_strdup(&g->mem,one),1); }
             else a=as_string(g,a,NULL);
         }
+        else {
+            Value l=deref(g,a); Text one=(generic(l.type,"Vec") || (l.type && *l.type=='['))?elem(g,l.type):NULL;
+            if (eq(one,"char") && !i) {  /* any of these characters */
+                bool split=eq(n,"split"),there=eq(n,"contains"),starts_=eq(n,"starts_with"),ends_=eq(n,"ends_with"),last_=eq(n,"rfind");
+                if (split) { line(g,"ClackVec clack_std_pure_split_set(ClackString, ClackVec);"); return tmp(g,"Vec<String>",fmt(g,"clack_std_pure_split_set(%s, %s)",s,l.code)); }
+                if (there || starts_ || ends_ || last_ || eq(n,"find")) {
+                    line(g,"int64_t clack_std_pure_find_set(ClackString, ClackVec, int);");
+                    Text at=local(g,"i64",fmt(g,"clack_std_pure_find_set(%s, %s, %d)",s,l.code,starts_?1:ends_?2:last_?3:0)).code;
+                    if (there || starts_ || ends_) return val("bool",fmt(g,"(%s >= 0)",at));
+                    Text t=option(expected)?expected:hint(g,e);
+                    return option(t)?tmp(g,t,fmt(g,"{ .is_some = %s >= 0, .val = (%s)%s }",at,storage(g,arg(g,t,0)),at)):val("i64",at);
+                }
+            }
+        }
         args=join_arg(g,args,a.code);
         if (i<2) part_codes[i]=a.code;
     }
@@ -2189,8 +2252,10 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
         if (option(t)) return tmp(g,t,fmt(g,"{ .is_some = %s >= 0, .val = (%s)%s }",i.code,storage(g,arg(g,t,0)),i.code));
         return i;
     }
-    if (eq(n,"to_lowercase")) n="to_lower";
-    if (eq(n,"to_uppercase")) n="to_upper";
+    if (eq(n,"to_lowercase") || eq(n,"to_uppercase")) {
+        line(g,"ClackString clack_std_pure_case(ClackString, bool);");
+        return tmp(g,"String",fmt(g,"clack_std_pure_case(%s, %s)",s,eq(n,"to_uppercase")?"true":"false"));
+    }
     if (eq(n,"to_string")) n="clone";
     if (eq(n,"push") || eq(n,"push_str")) return tmp(g,"()",fmt(g,"clack_str_%s(&%s)",eq(n,"push")?"push_char":"push_str",args));
     Text ret="String";
@@ -2268,6 +2333,10 @@ static Value json_method(CG *g,Expr *e,Value x,Text n,Text expected) {
 static bool number_method(CG *g,Expr *e,Value x,Text n,Value *out) {
     static const struct { Text name,c; } fns[]={{"ln","log"},{"powf","pow"},{"powi","pow"},{"abs","fabs"},{"min","fmin"},{"max","fmax"},{"mul_add","fma"}};
     int least,most; Text t=x.type;
+    if (eq(t,"char") && !e->arg_count && (eq(n,"to_uppercase") || eq(n,"to_lowercase"))) {
+        line(g,"ClackString clack_std_pure_char_case(uint32_t, bool);");
+        *out=tmp(g,"String",fmt(g,"clack_std_pure_char_case(%s, %s)",x.code,eq(n,"to_uppercase")?"true":"false")); return true;
+    }
     if (!clack_library_args(t,n,&least,&most) || most!=e->arg_count || eq(n,"clone") || eq(n,"to_string") || starts(n,"wrapping_")) return false;
     x=e->arg_count?copy(g,x):x;
     Value a=e->arg_count?reading(g,e->args[0],eq(n,"powi")?"i64":eq(n,"pow")?"u32":t,e->arg_count<2 || still_after(g,e,0)):unit();
@@ -2904,6 +2973,81 @@ static bool list_of_parts(CG *g,Expr *e) {
     if (!e || e->kind!=EXPR_METHOD_CALL || !(eq(e->method_name,"lines")?!e->arg_count:eq(e->method_name,"split") && e->arg_count==1)) return false;
     return !own_method(g,e->method_name,false) && !g->whole && !g->fn->generic_count;
 }
+/* Whether `{:?}` shows argument k of a macro that prints. */
+static bool shown_debug(Expr *m,int k) {
+    int at=0; while (at<m->arg_count && (!m->args[at] || m->args[at]->kind!=EXPR_STR || !strchr(m->args[at]->str_val?m->args[at]->str_val:"",'{'))) at++;
+    if (at>=k || at>=m->arg_count) return false;
+    int next=at+1;
+    for (Text c=m->args[at]->str_val;*c;c++) if (*c=='{') {
+        if (c[1]=='{') { c++; continue; }
+        size_t n=strcspn(c,"}"); int of=isdigit((unsigned char)c[1])?at+1+atoi(c+1):next++;
+        if (of==k && n && c[n-1]=='?') return true;
+        c+=n; if (!*c) break;
+    }
+    return false;
+}
+static bool is_found(Expr *e) { return e && e->kind==EXPR_METHOD_CALL && e->arg_count==1 && (eq(e->method_name,"find") || eq(e->method_name,"rfind")); }
+static Expr *last_of(Expr *e) { while (e && ((e->kind==EXPR_BLOCK && e->tail_expr) || (e->kind==EXPR_UNARY && e->op==TOK_AMP))) e=e->kind==EXPR_BLOCK?e->tail_expr:operand(e); return e; }
+static bool some_or_none(Expr *e) {
+    e=last_of(e); Expr *f=e && e->kind==EXPR_CALL?operand(e):e;
+    return f && (f->kind==EXPR_IDENT || f->kind==EXPR_PATH) && (eq(f->str_val,"Some") || eq(f->str_val,"None"));
+}
+static void found_beside(Expr *a,Expr *b) {
+    a=last_of(a); b=last_of(b);
+    if (is_found(a) && some_or_none(b)) a->resolved_type="Option<usize>";
+    if (is_found(b) && some_or_none(a)) b->resolved_type="Option<usize>";
+}
+static void mark_found(Expr *e) {
+    if (!e) return;
+    if (e->kind==EXPR_BINARY) found_beside(e->lhs,e->rhs);
+    if (e->kind==EXPR_CALL && e->arg_count==2) found_beside(e->args[0],e->args[1]);  /* `a < b` where an impl compares */
+    if (e->kind==EXPR_IF) found_beside(e->then_branch,e->else_branch);
+    if (e->kind==EXPR_MATCH) for (int i=0;i<e->arm_count;i++) for (int k=0;k<e->arm_count;k++) if (i!=k) found_beside(e->arms[i].body,e->arms[k].body);
+    if (e->kind==EXPR_MACRO_CALL) {
+        if (e->arg_count>1) found_beside(e->args[0],e->args[1]);
+        for (int k=1;k<e->arg_count;k++) if (is_found(e->args[k]) && shown_debug(e,k)) e->args[k]->resolved_type="Option<usize>";
+    }
+    Expr *parts[]={e->lhs,e->rhs,e->callee==e->lhs?NULL:e->callee,e->cond,e->for_iter,e->then_branch,e->else_branch,e->tail_expr};
+    for (size_t i=0;i<sizeof(parts)/sizeof(parts[0]);i++) mark_found(parts[i]);
+    for (int i=0;i<e->arg_count;i++) mark_found(e->args[i]);
+    for (int i=0;i<e->field_count;i++) mark_found(e->fields[i].value);
+    for (int i=0;i<e->arm_count;i++) { mark_found(e->arms[i].guard); mark_found(e->arms[i].body); }
+    for (int i=0;i<e->stmt_count;i++) { mark_found(e->stmts[i]->let_init); mark_found(e->stmts[i]->expr); }
+}
+/* `let i = s.find(x)` is a number, -1 for nothing, and an option where the program goes on to use it as one. */
+static bool asked_as_option(Expr *e,Text name) {
+    if (!e) return false;
+    Expr *of=e->kind==EXPR_METHOD_CALL || e->kind==EXPR_TRY?operand(e):e->kind==EXPR_MATCH?e->cond?e->cond:e->lhs:NULL;
+    while (of && of->kind==EXPR_UNARY) of=operand(of);
+    if (of && of->kind==EXPR_IDENT && eq(of->str_val,name)) {
+        if (e->kind==EXPR_TRY) return true;
+        static Text const asks[]={"is_some","is_none","unwrap","unwrap_or","unwrap_or_default","unwrap_or_else","expect","map","map_or","and_then","or","or_else","ok_or","filter","is_some_and","is_none_or","as_ref","iter","zip","xor","and",NULL};
+        for (int i=0;e->kind==EXPR_METHOD_CALL && asks[i];i++) if (eq(e->method_name,asks[i])) return true;
+        for (int i=0;e->kind==EXPR_MATCH && i<e->arm_count;i++) if (e->arms[i].pat && (eq(e->arms[i].pat->name,"Some") || eq(e->arms[i].pat->name,"None"))) return true;
+    }
+    if (e->kind==EXPR_BINARY && ((some_or_none(e->lhs) && e->rhs->kind==EXPR_IDENT && eq(e->rhs->str_val,name)) || (some_or_none(e->rhs) && e->lhs->kind==EXPR_IDENT && eq(e->lhs->str_val,name)))) return true;
+    if (e->kind==EXPR_MACRO_CALL) for (int k=0;k<e->arg_count;k++) {
+        Expr *a=e->args[k]; while (a && a->kind==EXPR_UNARY) a=operand(a);
+        if (a && a->kind==EXPR_IDENT && eq(a->str_val,name) && (shown_debug(e,k) || (k<2 && e->arg_count>1 && some_or_none(e->args[1-k])))) return true;
+    }
+    Expr *parts[]={e->lhs,e->rhs,e->callee==e->lhs?NULL:e->callee,e->cond,e->for_iter,e->then_branch,e->else_branch,e->tail_expr};
+    for (size_t i=0;i<sizeof(parts)/sizeof(parts[0]);i++) if (asked_as_option(parts[i],name)) return true;
+    for (int i=0;i<e->arg_count;i++) if (asked_as_option(e->args[i],name)) return true;
+    for (int i=0;i<e->field_count;i++) if (asked_as_option(e->fields[i].value,name)) return true;
+    for (int i=0;i<e->arm_count;i++) if (asked_as_option(e->arms[i].guard,name) || asked_as_option(e->arms[i].body,name)) return true;
+    for (int i=0;i<e->stmt_count;i++) if (asked_as_option(e->stmts[i]->let_init,name) || asked_as_option(e->stmts[i]->expr,name)) return true;
+    return false;
+}
+static Text found_hint(Expr *block,int i,Stmt *st) {
+    Expr *f=st->let_init;
+    if (!f || f->kind!=EXPR_METHOD_CALL || f->arg_count!=1 || !(eq(f->method_name,"find") || eq(f->method_name,"rfind")) || !st->let_pat || st->let_pat->kind!=PAT_IDENT) return NULL;
+    for (int k=i+1;k<=block->stmt_count;k++) {
+        Stmt *next=k<block->stmt_count?block->stmts[k]:NULL;
+        if (next?asked_as_option(next->let_init,st->let_pat->name) || asked_as_option(next->expr,st->let_pat->name):asked_as_option(block->tail_expr,st->let_pat->name)) return "Option<usize>";
+        if (next && next->let_pat && next->let_pat->kind==PAT_IDENT && eq(next->let_pat->name,st->let_pat->name)) break;
+    }
+    return NULL;
+}
 static bool stays_whole(CG *g,Text name,Expr *block,int i) {
     Watch w={name,false,true};
     for (int k=i+1;k<=block->stmt_count;k++) {
@@ -2937,6 +3081,7 @@ static Value block(CG *g,Expr *e,Text expected) {
         if (st->kind==STMT_LET) {
             Text t=st->let_type?opened(g,type(g,st->let_type),st->let_type,false):NULL;
             if (!known(t)) t=container_hint(g,e,i,st);
+            if (!known(t) || !st->let_type) { Text f=found_hint(e,i,st); if (f && !option(t)) t=f; }
             if (!known(t) && st->let_pat && st->let_pat->kind==PAT_IDENT && lends_places(st->let_init)) t="&_";
             bool parts=list_of_parts(g,st->let_init) && st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_pat->is_mut && !st->let_mut && !st->let_type && stays_whole(g,st->let_pat->name,e,i);
             if (parts) st->let_init->packed=true;
@@ -3903,6 +4048,7 @@ static void into_callers(CG *g,Item *fn,size_t start) {
 }
 /* Until no type is open any more. Mostly that is once; each time more is known than before, so it ends. */
 static void emit_fn(CG *g,Item *fn,Text owner) {
+    mark_found(fn->body);
     StrBuf *parts[]={&g->forwards,&g->types,&g->protos,&g->helpers,&g->body};
     size_t was[5]; for (int i=0;i<5;i++) was[i]=parts[i]->len;
     DiagList *diags=g->diags; Def *defs=g->defs; Glue *glue=g->glue,*shows=g->shows;

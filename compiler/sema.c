@@ -1193,7 +1193,7 @@ static bool builtin_call(Sema *s,Expr *target,const char *name) {
         if (eq(name,b->name) && (eq(b->type,"fn") || unknown(b->type))) return true;
     static const char *const builtins[]={
         "drop","swap","replace","take","min","max","abs","sqrt","pow","exit","sleep",
-        "with_capacity","size_of","align_of","black_box","print","println","eprint","eprintln","read_line",
+        "with_capacity","size_of","size_of__","align_of","black_box","print","println","eprint","eprintln","read_line",
         "assert","assert_eq","assert_ne","unimplemented","unreachable","prove","Self",NULL
     };
     for (int i=0;builtins[i];i++) if (eq(name,builtins[i])) return true;
@@ -1363,7 +1363,7 @@ static char *call(Sema *s,Expr *e) {
         error(s,"CL3006",e->span,"wrong number of arguments",name);
     for (int i=0;i<e->arg_count;i++) {
         char *t=visit(s,e->args[i]);
-        if (f && !vague && i+off<f->param_count && !f->generic_count) check_type(s,e->args[i],type(s,f->params[i+off].type),t);
+        if (f && !vague && i+off<f->param_count && !f->generic_count && !(f->span.file_id==s->library_file && *deref(t)=='[' && eq(deref(type(s,f->params[i+off].type)),"Vec"))) check_type(s,e->args[i],type(s,f->params[i+off].type),t);
     }
     if (vague) {
         for (int i=0;i<s->p->fn_count;i++) {
@@ -1501,7 +1501,8 @@ static char *infer(Sema *s,Expr *e) {
         if (e->op>=TOK_LT && e->op<=TOK_GE && !unknown(a)) {
             char *da=deref(a);
             if (!integer(da) && !eq(da,"f32") && !eq(da,"f64") && !eq(da,"char") &&
-                !eq(da,"bool") && !eq(da,"String") && !eq(da,"&str") && !eq(da,"str"))
+                !eq(da,"bool") && !eq(da,"String") && !eq(da,"&str") && !eq(da,"str") &&
+                *da!='[' && *da!='(' && !eq(da,"tuple") && !eq(da,"Option") && !eq(da,"Result") && !eq(da,"Vec"))
                 error(s,"CL3003",e->span,"ordering comparison not supported for this type",da);
         }
         if (e->op>=TOK_EQEQ && e->op<=TOK_GE) return "bool";
@@ -1969,9 +1970,10 @@ static Item *generic_const(void *sema,const Item *from,Expr *e) {
     return std_path(e) || resolve(s,s->p->all_consts,s->p->const_count,e,ename(e)).fits!=1?NULL:named_const(s,e,ename(e));
 }
 /* `Ord`, `Display`, `Iterator`, `Box` and so on. What the program calls the same goes before them. */
-static void traits_of_language(Sema *s) {
+static void traits_of_language(Sema *s,bool methods) {
     StrBuf text={0};
     for (int i=0;clack_generic_library[i];i++) sb_push_str(&text,clack_generic_library[i]);
+    for (int i=0;methods && methods_text[i];i++) sb_push_str(&text,methods_text[i]);
     uint32_t std=(uint32_t)text.len;
     for (int i=0;s->std_used && std_text[i];i++) sb_push_str(&text,std_text[i]);
     int id=sourceset_add_memory(s->ss,"clack/traits.cl",text.data,text.len);
@@ -2022,9 +2024,9 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     }
     s.package=0;
     std_names(&s);
-    bool abstract=s.std_used;
-    for (int i=0;i<out_prog->module_count;i++) abstract|=out_prog->modules[i]->abstract;
-    if (abstract) traits_of_language(&s);
+    bool abstract=s.std_used,methods=s.std_used;
+    for (int i=0;i<out_prog->module_count;i++) { abstract|=out_prog->modules[i]->abstract; methods|=out_prog->modules[i]->methods; }
+    if (abstract) traits_of_language(&s,methods);
     unique_names(&s);
     one_name_each(&s);
     if (abstract && !diags->error_count) {

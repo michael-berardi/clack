@@ -543,11 +543,14 @@ bool clack_str_parse_f64(ClackString s, double *out) {
     return ok;
 }
 
-/* Shortest round-trip decimal, using ECMAScript's fixed/exponential cutoffs.
- * Search increasing significant precision, then place the point ourselves. */
-static size_t decimal_f64(char out[64], double v) {
-    if (v == 0) { out[0] = '0'; return 1; }
+/* Shortest round-trip decimal. Search increasing significant precision, then place the point ourselves.
+ * JSON has ECMAScript's cutoffs between fixed and exponential, `{:?}` has Rust's, and `{}` is never exponential. */
+typedef enum { FOR_JSON, FOR_DISPLAY, FOR_DEBUG } DecimalStyle;
+enum { DECIMAL_ROOM = 352 };
+static size_t decimal_f64(char *out, size_t room, double v, DecimalStyle style) {
     size_t len = 0;
+    if (style != FOR_JSON && signbit(v)) { out[len++] = '-'; v = -v; }
+    if (v == 0) { out[len++] = '0'; return len; }
     if (v < 0) { out[len++] = '-'; v = -v; }
     char buf[64], digits[24];
     int n = 0, exp = 0;
@@ -578,7 +581,7 @@ static size_t decimal_f64(char out[64], double v) {
         }
     }
     while (n > 1 && digits[n - 1] == '0') --n;
-    bool scientific = exp < -6 || exp >= 21;
+    bool scientific = style == FOR_JSON ? exp < -6 || exp >= 21 : style == FOR_DEBUG && (exp < -4 || exp >= 16);
     int point = scientific ? 1 : exp + 1;
     if (point <= 0) out[len++] = '0';
     for (int i = point < 0 ? point : 0; i < n || i < point; ++i) {
@@ -586,19 +589,20 @@ static size_t decimal_f64(char out[64], double v) {
         out[len++] = i < 0 || i >= n ? '0' : digits[i];
     }
     if (scientific) {
-        int count = snprintf(out + len, 64 - len, "e%+d", exp);
-        REQUIRE(count > 0 && (size_t)count < 64 - len, "invalid exponent");
+        int count = snprintf(out + len, room - len, style == FOR_JSON ? "e%+d" : "e%d", exp);
+        REQUIRE(count > 0 && (size_t)count < room - len, "invalid exponent");
         len += (size_t)count;
     }
     return len;
 }
 
-ClackString clack_str_from_f64(double v) {
-    if (!isfinite(v)) return clack_str_from_cstr(isnan(v) ? "NaN" : v < 0 ? "-Infinity" : "Infinity");
-    char buf[64];
-    size_t len = decimal_f64(buf, v);
+static ClackString text_of_f64(double v, DecimalStyle style) {
+    if (!isfinite(v)) return clack_str_from_cstr(isnan(v) ? "NaN" : v < 0 ? "-inf" : "inf");
+    char buf[DECIMAL_ROOM];
+    size_t len = decimal_f64(buf, sizeof buf, v, style);
     return clack_str_from_len(buf, len);
 }
+ClackString clack_str_from_f64(double v) { return text_of_f64(v, FOR_DISPLAY); }
 
 /* The double that is written with as few digits as this float needs: 0.1f is 0.1, not 0.10000000149011612. */
 double clack_f32_wide(float v) {
@@ -611,8 +615,9 @@ double clack_f32_wide(float v) {
     return strtod(buf, NULL);
 }
 ClackString clack_str_from_f32(float v) { return clack_str_from_f64(clack_f32_wide(v)); }
-/* `{:?}` of 1.0 is 1.0. Takes s over. */
-ClackString clack_str_with_point(ClackString s) {
+/* `{:?}` of 1.0 is 1.0, and of 1e16 it is 1e16. */
+ClackString clack_str_debug_f64(double v) {
+    ClackString s = text_of_f64(v, FOR_DEBUG);
     for (size_t i = 0; i < s.len; ++i) if (!strchr("-0123456789", s.data[i])) return s;
     clack_str_push_len(&s, ".0", 2);
     return s;
@@ -2256,7 +2261,7 @@ static void json_write(JsonOutput *out, const ClackJson *v, JsonStyle style, uns
             return;
         }
         char buf[64];
-        size_t n = decimal_f64(buf, f);
+        size_t n = decimal_f64(buf, sizeof buf, f, FOR_JSON);
         json_bytes(out, buf, n);
         return;
     }

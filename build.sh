@@ -39,7 +39,7 @@ for r in "${READY[@]}"; do
   "$CC" "${RTFLAGS[@]}" ${RTCORE[@]+"${RTCORE[@]}"} -pthread -c "$ROOT/runtime/clack_$r.c" -o "$OBJ/runtime/clack_$r.o" & pids+=($!)
 done
 # The part of the standard library that is written in Clack, as text in the compiler.
-sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$/\\n",/' "$ROOT/runtime/clack_std.cl" > "$OBJ/std_library.h"
+for t in std methods; do sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$/\\n",/' "$ROOT/runtime/clack_$t.cl" > "$OBJ/${t}_library.h"; done
 for s in "${SRCS[@]}"; do
   [ "$s" = embed ] && continue
   "$CC" $CFLAGS -DCLACK_ROOT_DIR="\"$ROOT\"" -I"$ROOT/compiler" -I"$ROOT/runtime" -I"$OBJ" -c "$ROOT/compiler/$s.c" -o "$OBJ/$s.o" & pids+=($!)

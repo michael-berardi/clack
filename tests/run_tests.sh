@@ -1076,7 +1076,7 @@ fn f(a: f64, b: f64, c: f64) -> f64 { a * b + c }
 fn main() {
     let mut last = 0.0;
     for _ in 0..3 { last = f(0.1, 10.0, -1.0); }
-    println!("{} {} {}", f(0.1, 10.0, -1.0), last, (0.1).mul_add(10.0, -1.0));
+    println!("{} {} {:?}", f(0.1, 10.0, -1.0), last, (0.1).mul_add(10.0, -1.0));
 }
 CL
 rounding=""

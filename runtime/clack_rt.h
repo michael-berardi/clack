@@ -392,7 +392,7 @@ ClackString clack_str_int_as_wide(clack_u128 v, bool negative, char as, bool plu
 #endif
 ClackString clack_str_from_f64(double v);
 ClackString clack_str_from_f32(float v);
-ClackString clack_str_with_point(ClackString s);
+ClackString clack_str_debug_f64(double v);
 double clack_f32_wide(float v);
 ClackString clack_str_from_bool(bool v);
 ClackString clack_str_quoted(ClackString s);

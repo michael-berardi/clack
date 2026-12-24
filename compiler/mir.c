@@ -623,6 +623,13 @@ static void view_lent(Lower *l,Expr *e,TypeExpr *want) {
     memset(e,0,sizeof(*e)); e->kind=EXPR_UNARY; e->op=TOK_AMP; e->rhs=of; e->span=of->span;
     e->resolved_type=arena_alloc(l->a,n); snprintf(e->resolved_type,n,"&%s",said);
 }
+/* Whether `x[a..b]` is a part of a text, and not of a list. */
+static bool of_text(Expr *part,const char *type) {
+    Expr *of=part->callee; TypeExpr *t=of?behind_refs(of->full):NULL;
+    const char *said=of && !t?ty(of):NULL;
+    while (said && *said=='&') said+=!strncmp(said,"&mut ",5)?5:1;
+    return eq(type,"String") || (t?t->kind==TY_NAMED && (eq(t->name,"String") || eq(t->name,"str")):eq(said,"String") || eq(said,"str"));
+}
 /* `&f()`: a value without a name lasts as long as the block it is made in, and no reference to it any longer. */
 static int kept_here(Lower *l,int x,Expr *e) {
     if (x<0 || !open_block(l) || l->f->ast_item->generic_count) return x;
@@ -1784,6 +1791,9 @@ static int lower_any(Lower *l,Expr *e) {
                 }
             }
             else if (place && (place->kind==EXPR_IDENT || place->kind==EXPR_PATH)) x=-1;
+            else if (place && place->of_range && x>=0 && of_text(place,l->f->locals[x].type_name)) {  /* `&s[a..b]` is a text of its own here, as `s.trim()` is */
+                return x;
+            }
             else x=kept_here(l,x,place);
         }
         MirInst *un=emit(l,op,dst,x,-1,e); un->bin_op=kind; un->str_val=name(e); un->part=part;

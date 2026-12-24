@@ -590,6 +590,7 @@ typedef struct ModuleAst {
     int type_count;
     Expr **paths;      /* every expression that may name a type: `T::f`, `T { .. }` */
     int path_count;
+    bool methods;  /* it calls something that clack_methods.cl may have */
     Pattern **pats;    /* every pattern that may name one */
     int pat_count;
     TypeExpr **trait_refs;  /* every trait that is asked for or implemented */
@@ -822,6 +823,7 @@ typedef struct CodegenOpts {
 } CodegenOpts;
 
 /* Whether a path (`std::json::parse`) names a function of the standard library. */
+int clack_library_method(const char *name);
 bool clack_is_library_fn(const char *path);
 const char *clack_library_type(const char *path);  /* what a library function returns; NULL when there is none of that name */
 /* How many arguments a method of a library type (`of` is its name, as `Vec` or `i64`) or a function (`of` is "Vec::", "fs::") takes; false when there is none of that name. */

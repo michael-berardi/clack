@@ -1406,6 +1406,17 @@ static Expr *built_in(Parser *p, Expr *e) {
     if (error) diag_add(p->diags, DIAG_ERROR, "CL2002", e->span, error, NULL);
     return r;
 }
+static bool of_language(const char *n) {
+    static const char *const all[] = {"i64","usize","i32","u8","u64","u32","f64","char","f32","i8","i16","i128","isize","u16","u128",NULL};
+    for (int i = 0; all[i]; ++i) if (!strcmp(n, all[i])) return true;
+    return false;
+}
+/* A method that is written in Clack takes the library, and with it the stage that knows types with parameters (generic.c). */
+static void library_name(Parser *p, const char *name) {
+    int k = name ? clack_library_method(name) : 0;
+    if (k) p->module->methods = true;
+    if (k > 1) p->module->abstract = true;
+}
 static Expr *path_expr(Parser *p, bool allow_struct) {
     Expr *e = node(p, EXPR_IDENT, here(p));
     char *seg;
@@ -1473,6 +1484,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         names_in_text(p, e);
         return built_in(p, finish(p, e));
     } else if (allow_struct && eat(p, TOK_LBRACE)) struct_lit(p, e);
+    if (e->path_len == 2 && of_language(e->path_segs[0])) { if (!strcmp(seg, "from") || !strcmp(seg, "try_from")) p->module->abstract = true; library_name(p, seg); }
     if (e->path_len || e->kind == EXPR_STRUCT_LIT) APPEND(p, p->module->paths, p->module->path_count, e);
     return finish(p, e);
 }
@@ -1828,6 +1840,24 @@ static Expr *part_of_it(Parser *p, Expr *left, Expr *range) {
     if (to) APPEND(p, e->args, e->arg_count, to);
     return e;
 }
+/* `v.drain(a..b)` is `v.drain__(a, b, 0)`: 1 for `a..=b`, 2 for `a..`. */
+static void by_range(Parser *p, Expr *e) {
+    static const char *const those[][2] = {{"get","get__"},{"drain","drain__"},{"splice","splice__"},{"replace_range","replace_range__"},{"extend_from_within","extend_from_within__"},{"copy_within","copy_within__"},{NULL,NULL}};
+    Expr *r = e->arg_count ? e->args[0] : NULL, **rest = e->args; int more = e->arg_count - 1;
+    if (!r || r->kind != EXPR_RANGE) return;
+    for (int i = 0; those[i][0]; ++i) if (!strcmp(e->method_name, those[i][0])) {
+        Expr *zero = node(p, EXPR_INT, r->span), *over = node(p, EXPR_INT, r->span);
+        over->int_val = !r->rhs ? 2 : r->range_inclusive;
+        e->args = NULL; e->arg_count = 0;
+        APPEND(p, e->args, e->arg_count, r->lhs ? r->lhs : zero);
+        APPEND(p, e->args, e->arg_count, r->rhs ? r->rhs : zero);
+        APPEND(p, e->args, e->arg_count, over);
+        for (int k = 0; k < more; ++k) APPEND(p, e->args, e->arg_count, rest[k + 1]);
+        e->method_name = e->str_val = (char *)those[i][1];
+        library_name(p, e->method_name);
+        return;
+    }
+}
 static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
     Expr *e;
     if (op == TOK_LPAREN) {
@@ -1848,7 +1878,9 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         if (eat(p, TOK_LPAREN)) {
             e->kind = EXPR_METHOD_CALL;
             e->callee = left;
+            library_name(p, e->method_name);
             arguments(p, e, TOK_RPAREN);
+            by_range(p, e);
             if (is_part(left) && clack_mutates_receiver(e->method_name)) diag_add(p->diags, DIAG_ERROR, "CL3008", finish(p, e)->span, part_is_new, NULL);
             if (left && left->kind == EXPR_RANGE && left->lhs && left->rhs && !e->arg_count && e->method_name && !strcmp(e->method_name, "rev")) {
                 left->reversed = !left->reversed;

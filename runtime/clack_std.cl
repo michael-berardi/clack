@@ -2132,6 +2132,15 @@ pub fn mem__swap<T>(a: &mut T, b: &mut T) { swap__(a, b); }
 pub fn mem__replace<T>(a: &mut T, b: T) -> T { let mut x = b; swap__(a, &mut x); x }
 pub fn mem__take<T: Default>(a: &mut T) -> T { let mut x: T = Default::default(); swap__(a, &mut x); x }
 pub fn mem__drop<T>(x: T) {}
+pub fn mem__size_of<T>() -> usize { size_of__::<T>() }
+
+//@mod std::cmp
+pub fn cmp__max<T: Ord>(a: T, b: T) -> T { match Ord::cmp(&a, &b) { Ordering::Greater => a, _ => b } }
+pub fn cmp__min<T: Ord>(a: T, b: T) -> T { match Ord::cmp(&a, &b) { Ordering::Greater => b, _ => a } }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reverse<T>(pub T);
+impl<T: Ord> PartialOrd for Reverse<T> { fn partial_cmp(&self, other: &Reverse<T>) -> Option<Ordering> { Some(Ord::cmp(&other.0, &self.0)) } }
+impl<T: Ord> Ord for Reverse<T> { fn cmp(&self, other: &Reverse<T>) -> Ordering { Ord::cmp(&other.0, &self.0) } }
 
 //@mod std::hash
 // What can be a key. `derive(Hash)` writes this for a type of the program (generic.c).
@@ -2461,8 +2470,8 @@ impl<T> VecDeque<T> {
         if self.gone > 16 && self.gone * 2 > self.v.len() { let rest = self.v.split_off(self.gone); self.v = rest; self.gone = 0; }
         x
     }
-    pub fn get(&self, i: usize) -> Option<&T> { if i < self.len() { self.v[self.gone + i].as_ref() } else { None } }
-    pub fn get_mut(&mut self, i: usize) -> Option<&mut T> { if i < self.len() { self.v[self.gone + i].as_mut() } else { None } }
+    pub fn get(&self, i: usize) -> Option<&T> { if i < self.len() { as_ref__(&self.v[self.gone + i]) } else { None } }
+    pub fn get_mut(&mut self, i: usize) -> Option<&mut T> { if i < self.len() { as_mut__(&mut self.v[self.gone + i]) } else { None } }
     pub fn front(&self) -> Option<&T> { self.get(0) }
     pub fn back(&self) -> Option<&T> { let n = self.len(); if n == 0 { None } else { self.get(n - 1) } }
     pub fn front_mut(&mut self) -> Option<&mut T> { self.get_mut(0) }
@@ -2483,3 +2492,43 @@ impl<T: Debug> Debug for VecDeque<T> { fn fmt(&self, f: &mut Formatter) -> Resul
 impl<T> FromIterator<T> for VecDeque<T> { fn from_iter<I: Iterator<Item = T>>(it: I) -> VecDeque<T> { let mut d: VecDeque<T> = VecDeque::new(); let mut it = it; while let Some(x) = it.next() { d.push_back(x); } d } }
 pub struct Queued<T> { d: &VecDeque<T>, i: usize }
 impl<T> Iterator for Queued<T> { type Item = &T; fn next(&mut self) -> Option<&T> { self.i += 1; self.d.get(self.i - 1) } }
+
+//@mod std::f64::consts
+pub const f64__PI: f64 = 3.14159265358979323846264338327950288;
+pub const f64__TAU: f64 = 6.28318530717958647692528676655900577;
+pub const f64__E: f64 = 2.71828182845904523536028747135266250;
+pub const f64__SQRT_2: f64 = 1.41421356237309504880168872420969808;
+pub const f64__LN_2: f64 = 0.693147180559945309417232121458176568;
+pub const f64__LN_10: f64 = 2.30258509299404568401799145468436421;
+pub const f64__FRAC_PI_2: f64 = 1.57079632679489661923132169163975144;
+pub const f64__FRAC_PI_3: f64 = 1.04719755119659774615421446109316763;
+pub const f64__FRAC_PI_4: f64 = 0.785398163397448309615660845819875721;
+pub const f64__FRAC_PI_6: f64 = 0.52359877559829887307710723054658381;
+pub const f64__FRAC_PI_8: f64 = 0.39269908169872415480783042290993786;
+pub const f64__FRAC_1_PI: f64 = 0.318309886183790671537767526745028724;
+pub const f64__FRAC_2_PI: f64 = 0.636619772367581343075535053490057448;
+pub const f64__FRAC_1_SQRT_2: f64 = 0.707106781186547524400844362104849039;
+pub const f64__LOG2_E: f64 = 1.44269504088896340735992468100189214;
+pub const f64__LOG10_E: f64 = 0.434294481903251827651128918916605082;
+pub const f64__LOG2_10: f64 = 3.32192809488736234787031942948939018;
+pub const f64__LOG10_2: f64 = 0.301029995663981195213738894724493027;
+
+//@mod std::f32::consts
+pub const f32__PI: f32 = 3.14159265358979323846264338327950288;
+pub const f32__TAU: f32 = 6.28318530717958647692528676655900577;
+pub const f32__E: f32 = 2.71828182845904523536028747135266250;
+pub const f32__SQRT_2: f32 = 1.41421356237309504880168872420969808;
+pub const f32__LN_2: f32 = 0.693147180559945309417232121458176568;
+pub const f32__LN_10: f32 = 2.30258509299404568401799145468436421;
+pub const f32__FRAC_PI_2: f32 = 1.57079632679489661923132169163975144;
+pub const f32__FRAC_PI_3: f32 = 1.04719755119659774615421446109316763;
+pub const f32__FRAC_PI_4: f32 = 0.785398163397448309615660845819875721;
+pub const f32__FRAC_PI_6: f32 = 0.52359877559829887307710723054658381;
+pub const f32__FRAC_PI_8: f32 = 0.39269908169872415480783042290993786;
+pub const f32__FRAC_1_PI: f32 = 0.318309886183790671537767526745028724;
+pub const f32__FRAC_2_PI: f32 = 0.636619772367581343075535053490057448;
+pub const f32__FRAC_1_SQRT_2: f32 = 0.707106781186547524400844362104849039;
+pub const f32__LOG2_E: f32 = 1.44269504088896340735992468100189214;
+pub const f32__LOG10_E: f32 = 0.434294481903251827651128918916605082;
+pub const f32__LOG2_10: f32 = 3.32192809488736234787031942948939018;
+pub const f32__LOG10_2: f32 = 0.301029995663981195213738894724493027;
