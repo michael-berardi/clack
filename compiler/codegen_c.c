@@ -1126,7 +1126,8 @@ static Value part(CG *g,Expr *e,Text t) {
     Text said=e->resolved_type;
     bool amp=e->kind==EXPR_UNARY && e->op==TOK_AMP,ref=amp || (said && *said=='&');
     bool shared=amp?!e->is_mut_ref:said && *said=='&' && strncmp(said,"&mut ",5);
-    if (e->kind==EXPR_IDENT) { Text held=lookup(g->vars,path(g,e)).type; ref=held && *held=='&'; }
+    Value held={0}; if (e->kind==EXPR_IDENT && !e->names_item) held=lookup(g->vars,path(g,e));
+    if (held.code) ref=held.type && *held.type=='&';
     else if (e->full) { ref=e->full->kind==TY_REF; shared=ref && !e->full->is_mut; }  /* the type checker may not have known */
     if (!ref || (shared && (eq(said,"&String") || eq(said,"&str")))) return plain_part(g,e,t);
     Value x=eval(g,e,"&_");
@@ -3237,6 +3238,16 @@ static void let_part(CG *g,Text name,Value a) {
 /* Pattern tests short circuit on the discriminant before accessing a union.
  * Emit bindings in a second walk, only after all tests have succeeded. */
 static Text pattern(CG *g,Pattern *p,Value a,bool bindings);
+static Text local_at(CG *g,Value x);
+/* A function that compares two values of this type: one call, that looks at nothing before it is reached. */
+static Text same_fn(CG *g,Expr *e,Text t) {
+    Text n=fmt(g,"cl_same%d",++g->kept),ct=ctype(g,t); StrBuf body={0},*out=g->out; Drop *drops=g->drops; int indent=g->indent; bool dead=g->dead;
+    g->out=&body; g->indent=1; g->dead=false; g->drops=NULL;
+    Value same=binary(g,e,TOK_EQEQ,val(t,"(*x)"),val(t,"(*y)"),false); same=local(g,"bool",same.code); leave(g,NULL); line(g,"return %s;",same.code);
+    g->out=out; g->indent=indent; g->dead=dead; g->drops=drops;
+    sb_printf(&g->helpers,"static bool %s(%s *x, %s *y) {\n%s}\n",n,ct,ct,body.data?body.data:""); sb_free(&body);
+    return n;
+}
 /* `[a, rest @ .., z]` of a list, a slice or an array. */
 static Text slice_pattern(CG *g,Pattern *p,Value a,bool bindings) {
     a=deref(g,a);
@@ -3296,7 +3307,22 @@ static Text pattern(CG *g,Pattern *p,Value a,bool bindings) {
     Text n=last(p->variant?p->variant:p->name),s=a.code,t=a.type;
     if (p->kind==PAT_INT) return fmt(g,"(%s == %s)",s,literal(g,p->int_val,t));
     if (p->kind==PAT_BOOL) return fmt(g,"(%s == %s)",s,p->bool_val?"true":"false");
-    if (p->kind==PAT_STR) return fmt(g,"clack_str_eq(%s, (ClackString){.data=%s, .len=%zu})",s,quote(g,p->str_val),strlen(p->str_val));
+    if (p->kind==PAT_STR) {  /* also `b".."` next to a list of bytes */
+        size_t n=p->str_len>strlen(p->str_val)?p->str_len:strlen(p->str_val); if (generic(t,"Vec")) s=fmt(g,"CLACK_STR(%s.data, %s.len)",s,s);
+        return fmt(g,"clack_str_eq(%s, (ClackString){.data=%s, .len=%zu})",s,quote_n(g,p->str_val,n),n);
+    }
+    if (p->kind==PAT_VALUE) {
+        if (bindings) return "true";
+        Value x=deref(g,adapt(g,eval(g,p->value,t),t,p->value));
+        if (integer(t) || floating(t) || eq(t,"bool") || eq(t,"char") || string(t)) return binary(g,p->value,TOK_EQEQ,a,x,false).code;
+        if (!in_reach(x)) x=val(t,fmt(g,"(*%s)",local_at(g,strchr(x.code,'(')==x.code && x.code[1]=='*'?x:val(t,local(g,t,x.code).code))));
+        return fmt(g,"%s(&(%s), &(%s))",same_fn(g,p->value,t),s,x.code);
+    }
+    if (p->kind==PAT_RANGE && (p->from_open || p->to_open || p->value || p->value_end)) {
+        if (bindings) return "true";
+        Text from=p->value?eval(g,p->value,t).code:literal(g,p->int_val,t),to=p->value_end?eval(g,p->value_end,t).code:literal(g,p->range_end,t);
+        return p->to_open?fmt(g,"(%s >= %s)",s,from):p->from_open?fmt(g,"(%s %s %s)",s,p->range_inclusive?"<=":"<",to):fmt(g,"(%s >= %s && %s %s %s)",s,from,s,p->range_inclusive?"<=":"<",to);
+    }
     if (p->kind==PAT_RANGE) return fmt(g,"(%s >= %s && %s %s %s)",s,literal(g,p->int_val,t),s,p->range_inclusive?"<=":"<",literal(g,p->range_end,t));
     if (p->kind==PAT_STRUCT) {
         Item *it=user_type(g,t);
@@ -3893,7 +3919,7 @@ static Value branch(CG *g,Expr *e,Text want) {
         Drop *arm_mark=g->drops;
         MatchArm *arm=match?&arms[i]:NULL;
         if (match) {
-            Text check=pattern(g,arm->pat,x,false);
+            g->out=prev; Text check=pattern(g,arm->pat,x,false); g->out=&body; arm_mark=g->drops;  /* what a constant needs is made before the first arm */
             if (guards) line(g,"if (!%s && (%s)) {",matched.code,check);
             else if (eq(check,"true")) { line(g,i?"else {":"{"); sure=true; }
             else line(g,"%sif (%s) {",i?"else ":"",check);
