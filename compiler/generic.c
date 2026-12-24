@@ -755,6 +755,9 @@ static T *apply(G *g, Expr *e, Item *fn, Impl *im, Sub *up, T *self, int skip, T
                 T *sig = inst(g, fn->bounds[k].trait, s); as = type(g, TY_FN, NULL, sig->inner);
                 if (sig->arg_count) { as->args = sig->args[0]->args; as->arg_count = sig->args[0]->arg_count; }
             }
+            if (e->args[i]->kind == EXPR_ARRAY_LIT && in_library(g, fn) && is(resolve(as), "Vec")) {  /* `HashSet::from([1, 2])` is given a list */
+                e->args[i]->kind = EXPR_MACRO_CALL; e->args[i]->method_name = "vec"; e->args[i]->op = TOK_LBRACKET;
+            }
             T *t = infer(g, e->args[i], as);
             if (to[i]) coerce(g, e->args[i], t, to[i]);
         }

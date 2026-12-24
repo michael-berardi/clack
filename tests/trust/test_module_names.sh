@@ -199,8 +199,8 @@ CL
 expect "a new, a from and an insert of one's own beside the library's" "$("$clack" run "$tmp/new.cl" 2>&1 | tail -1)" "1 4 0 4 9"
 refuse "a parameter of a type left open" 'fn f(v: &_) -> i64 { *v } fn main() { let v: Vec<i32> = vec![1, 2]; println!("{}", f(&v[0])); }' CL3003
 refuse "a result of a type left open" 'fn f() -> Vec<_> { vec![1] } fn main() { println!("{}", f().len()); }' CL3003
-refuse "a function with type parameters" 'fn id<T>(v: T) -> T { v } fn main() { println!("{}", id(1)); }' CL3003
-refuse "a method with type parameters" 'struct P { v: i64 } impl P { fn a<T>(&self, x: T) -> i64 { self.v } } fn main() { println!("{}", P { v: 3 }.v); }' CL3003
-refuse "a type with type parameters" 'struct P<T> { v: T } fn main() { let p = P { v: 3 }; println!("{}", p.v); }' CL3003
+expect "a function with type parameters" "$(printf '%s\n' 'fn id<T>(v: T) -> T { v } fn main() { println!("{}", id(1)); }' > "$tmp/typed.cl"; "$clack" run "$tmp/typed.cl" 2>&1)" "1"
+expect "a method with type parameters" "$(printf '%s\n' 'struct P { v: i64 } impl P { fn a<T>(&self, x: T) -> i64 { self.v } } fn main() { println!("{}", P { v: 3 }.v); }' > "$tmp/typed.cl"; "$clack" run "$tmp/typed.cl" 2>&1)" "3"
+expect "a type with type parameters" "$(printf '%s\n' 'struct P<T> { v: T } fn main() { let p = P { v: 3 }; println!("{}", p.v); }' > "$tmp/typed.cl"; "$clack" run "$tmp/typed.cl" 2>&1)" "3"
 one "a type's functions and variants by another name" 'struct P { x: i64 } impl P { fn new(x: i64) -> P { P { x: x } } } type A = P; type B = A; enum E { One(i64), Two } type F = E; mod m { pub struct Q { pub n: i64 } impl Q { pub fn new(n: i64) -> Q { Q { n: n } } } pub type R = Q; } fn main() { let a = A::new(3); let b = B::new(4); let r = m::R::new(5); let e = F::One(6); match e { F::One(n) => println!("{} {} {} {}", a.x, b.x, r.n, n), F::Two => {} } }' '3 4 5 6'
 exit "$bad"

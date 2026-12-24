@@ -2166,6 +2166,9 @@ impl Default for DefaultHasher { fn default() -> DefaultHasher { DefaultHasher {
 //@mod std::collections
 // What a key can be looked up by: itself, or what it refers to.
 trait Keyed__<K> { fn keyed__(&self) {} }
+trait Sorted__<K> { fn after__(&self, k: &K) -> Ordering; }
+impl<T: Ord> Sorted__<T> for T { fn after__(&self, k: &T) -> Ordering { Ord::cmp(self, k) } }
+impl<T: Ord> Sorted__<&T> for T { fn after__(&self, k: &&T) -> Ordering { Ord::cmp(self, *k) } }
 impl<T> Keyed__<T> for T {}
 impl<T> Keyed__<&T> for T {}
 // Keys and values stand in the order they were put in; what is removed is replaced by the last one. `index` finds the place of a key.
@@ -2174,9 +2177,8 @@ pub struct HashMap<K, V> { keys: Vec<K>, vals: Vec<V>, sums: Vec<u64>, index: Ve
 impl<K, V> HashMap<K, V> {
     pub fn new() -> HashMap<K, V> { HashMap { keys: Vec::new(), vals: Vec::new(), sums: Vec::new(), index: Vec::new() } }
     pub fn with_capacity(n: usize) -> HashMap<K, V> { HashMap { keys: Vec::with_capacity(n), vals: Vec::with_capacity(n), sums: Vec::with_capacity(n), index: Vec::new() } }
-    pub fn from<I>(it: I) -> HashMap<K, V> { let mut m: HashMap<K, V> = HashMap::new(); for (k, v) in it { m.insert(k, v); } m }
-    pub fn from_iter<I>(it: I) -> HashMap<K, V> { let mut m: HashMap<K, V> = HashMap::new(); for (k, v) in it { m.insert(k, v); } m }
-    pub fn len(&self) -> usize { self.keys.len() }
+    pub fn from(it: Vec<(K, V)>) -> HashMap<K, V> { let mut m: HashMap<K, V> = HashMap::new(); for (k, v) in it { m.insert(k, v); } m }
+        pub fn len(&self) -> usize { self.keys.len() }
     pub fn is_empty(&self) -> bool { self.keys.len() == 0 }
     pub fn capacity(&self) -> usize { self.keys.capacity() }
     pub fn reserve(&mut self, n: usize) { self.keys.reserve(n); self.vals.reserve(n); }
@@ -2305,3 +2307,179 @@ pub struct Each<T> { v: &Vec<T>, i: usize }
 impl<T> Iterator for Each<T> { type Item = &T; fn next(&mut self) -> Option<&T> { if self.i >= self.v.len() { return None; } self.i += 1; Some(&self.v[self.i - 1]) } }
 pub struct Owned<K, V> { keys: Vec<K>, vals: Vec<V> }
 impl<K, V> Iterator for Owned<K, V> { type Item = (K, V); fn next(&mut self) -> Option<(K, V)> { match self.keys.pop() { Some(k) => match self.vals.pop() { Some(v) => Some((k, v)), None => None }, None => None } } }
+impl<K, V> FromIterator<(K, V)> for HashMap<K, V> { fn from_iter<I: Iterator<Item = (K, V)>>(it: I) -> HashMap<K, V> { let mut m: HashMap<K, V> = HashMap::new(); let mut it = it; while let Some((k, v)) = it.next() { m.insert(k, v); } m } }
+
+pub struct HashSet<T> { m: HashMap<T, bool> }
+impl<T> HashSet<T> {
+    pub fn new() -> HashSet<T> { HashSet { m: HashMap::new() } }
+    pub fn with_capacity(n: usize) -> HashSet<T> { HashSet { m: HashMap::with_capacity(n) } }
+    pub fn from(it: Vec<T>) -> HashSet<T> { let mut s: HashSet<T> = HashSet::new(); for x in it { s.insert(x); } s }
+    pub fn len(&self) -> usize { self.m.len() }
+    pub fn is_empty(&self) -> bool { self.m.len() == 0 }
+    pub fn clear(&mut self) { self.m.clear(); }
+    pub fn insert(&mut self, x: T) -> bool { if self.m.contains_key(&x) { return false; } self.m.insert(x, true); true }
+    pub fn contains<Q: Keyed__<T>>(&self, x: &Q) -> bool { self.m.contains_key(x) }
+    pub fn get<Q: Keyed__<T>>(&self, x: &Q) -> Option<&T> { let i = self.m.place__(x); if i > 0 { Some(&self.m.keys[i - 1]) } else { None } }
+    pub fn remove<Q: Keyed__<T>>(&mut self, x: &Q) -> bool { self.m.remove(x).is_some() }
+    pub fn take<Q: Keyed__<T>>(&mut self, x: &Q) -> Option<T> { match self.m.remove_entry(x) { Some((k, _)) => Some(k), None => None } }
+    pub fn iter(&self) -> Each<T> { self.m.keys() }
+    pub fn into_iter(self) -> Vec<T> { let HashSet { m } = self; m.into_keys() }
+    pub fn drain(&mut self) -> Vec<T> { let mut all = Vec::new(); for (k, _) in self.m.drain() { all.push(k); } all }
+    pub fn extend<I>(&mut self, it: I) { for x in it { self.insert(x); } }
+    pub fn retain<F: Fn(&T) -> bool>(&mut self, f: F) { let mut i = 0; while i < self.m.keys.len() { if f(&self.m.keys[i]) { i += 1; } else { self.m.cut__(i); } } }
+    pub fn difference(&self, other: &HashSet<T>) -> Vec<&T> { let mut all = Vec::new(); for x in self.iter() { if !other.contains(x) { all.push(x); } } all }
+    pub fn intersection(&self, other: &HashSet<T>) -> Vec<&T> { let mut all = Vec::new(); for x in self.iter() { if other.contains(x) { all.push(x); } } all }
+    pub fn union(&self, other: &HashSet<T>) -> Vec<&T> { let mut all = Vec::new(); for x in self.iter() { all.push(x); } for x in other.iter() { if !self.contains(x) { all.push(x); } } all }
+    pub fn symmetric_difference(&self, other: &HashSet<T>) -> Vec<&T> { let mut all = self.difference(other); for x in other.iter() { if !self.contains(x) { all.push(x); } } all }
+    pub fn is_subset(&self, other: &HashSet<T>) -> bool { for x in self.iter() { if !other.contains(x) { return false; } } true }
+    pub fn is_superset(&self, other: &HashSet<T>) -> bool { other.is_subset(self) }
+    pub fn is_disjoint(&self, other: &HashSet<T>) -> bool { for x in self.iter() { if other.contains(x) { return false; } } true }
+}
+impl<T> Default for HashSet<T> { fn default() -> HashSet<T> { HashSet::new() } }
+impl<T: Clone> Clone for HashSet<T> { fn clone(&self) -> HashSet<T> { HashSet { m: self.m.clone() } } }
+impl<T> PartialEq for HashSet<T> { fn eq(&self, other: &HashSet<T>) -> bool { self.len() == other.len() && self.is_subset(other) } }
+impl<T: Debug> Debug for HashSet<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&std__braces(&self.m.keys)) } }
+impl<T> FromIterator<T> for HashSet<T> { fn from_iter<I: Iterator<Item = T>>(it: I) -> HashSet<T> { let mut s: HashSet<T> = HashSet::new(); let mut it = it; while let Some(x) = it.next() { s.insert(x); } s } }
+fn std__braces<T: Debug>(all: &Vec<T>) -> String { let mut s = "{".to_string(); for i in 0..all.len() { if i > 0 { s.push_str(", "); } s.push_str(&format!("{:?}", all[i])); } s.push_str("}"); s }
+
+// Keys in order, found by halving.
+pub struct BTreeMap<K, V> { keys: Vec<K>, vals: Vec<V> }
+impl<K, V> BTreeMap<K, V> {
+    pub fn new() -> BTreeMap<K, V> { BTreeMap { keys: Vec::new(), vals: Vec::new() } }
+    pub fn from(it: Vec<(K, V)>) -> BTreeMap<K, V> { let mut m: BTreeMap<K, V> = BTreeMap::new(); for (k, v) in it { m.insert(k, v); } m }
+    pub fn len(&self) -> usize { self.keys.len() }
+    pub fn is_empty(&self) -> bool { self.keys.len() == 0 }
+    pub fn clear(&mut self) { self.keys.clear(); self.vals.clear(); }
+    // Where the key is, or where it would go.
+    fn place__<Q: Sorted__<K>>(&self, k: &Q) -> (bool, usize) {
+        let mut from = 0; let mut to = self.keys.len();
+        while from < to {
+            let mid = from + (to - from) / 2;
+            match k.after__(&self.keys[mid]) { Ordering::Equal => { return (true, mid); } Ordering::Greater => { from = mid + 1; } Ordering::Less => { to = mid; } }
+        }
+        (false, from)
+    }
+    pub fn insert(&mut self, k: K, v: V) -> Option<V> {
+        let (there, i) = self.place__(&k);
+        if there { return Some(mem__replace(&mut self.vals[i], v)); }
+        self.keys.insert(i, k); self.vals.insert(i, v);
+        None
+    }
+    pub fn get<Q: Sorted__<K>>(&self, k: &Q) -> Option<&V> { let (there, i) = self.place__(k); if there { Some(&self.vals[i]) } else { None } }
+    pub fn get_mut<Q: Sorted__<K>>(&mut self, k: &Q) -> Option<&mut V> { let (there, i) = self.place__(k); if there { Some(&mut self.vals[i]) } else { None } }
+    pub fn get_key_value<Q: Sorted__<K>>(&self, k: &Q) -> Option<(&K, &V)> { let (there, i) = self.place__(k); if there { Some((&self.keys[i], &self.vals[i])) } else { None } }
+    pub fn contains_key<Q: Sorted__<K>>(&self, k: &Q) -> bool { let (there, _) = self.place__(k); there }
+    pub fn remove<Q: Sorted__<K>>(&mut self, k: &Q) -> Option<V> { let (there, i) = self.place__(k); if there { let k = self.keys.remove(i); Some(self.vals.remove(i)) } else { None } }
+    pub fn remove_entry<Q: Sorted__<K>>(&mut self, k: &Q) -> Option<(K, V)> { let (there, i) = self.place__(k); if there { Some((self.keys.remove(i), self.vals.remove(i))) } else { None } }
+    pub fn entry(&mut self, k: K) -> TreeEntry<K, V> { let (there, i) = self.place__(&k); TreeEntry { m: self, k: k, there: there, i: i } }
+    pub fn first_key_value(&self) -> Option<(&K, &V)> { if self.keys.len() == 0 { None } else { Some((&self.keys[0], &self.vals[0])) } }
+    pub fn last_key_value(&self) -> Option<(&K, &V)> { let n = self.keys.len(); if n == 0 { None } else { Some((&self.keys[n - 1], &self.vals[n - 1])) } }
+    pub fn pop_first(&mut self) -> Option<(K, V)> { if self.keys.len() == 0 { None } else { Some((self.keys.remove(0), self.vals.remove(0))) } }
+    pub fn pop_last(&mut self) -> Option<(K, V)> { let n = self.keys.len(); if n == 0 { None } else { Some((self.keys.remove(n - 1), self.vals.remove(n - 1))) } }
+    pub fn iter(&self) -> Pairs<K, V> { Pairs { keys: &self.keys, vals: &self.vals, i: 0 } }
+    pub fn iter_mut(&mut self) -> PairsMut<K, V> { PairsMut { keys: &self.keys, vals: &mut self.vals, i: 0 } }
+    pub fn keys(&self) -> Each<K> { Each { v: &self.keys, i: 0 } }
+    pub fn values(&self) -> Each<V> { Each { v: &self.vals, i: 0 } }
+    pub fn values_mut(&mut self) -> &mut Vec<V> { &mut self.vals }
+    pub fn into_iter(self) -> Owned<K, V> { let BTreeMap { keys, vals } = self; let mut k = keys; let mut v = vals; k.reverse(); v.reverse(); Owned { keys: k, vals: v } }
+    pub fn into_keys(self) -> Vec<K> { let BTreeMap { keys, .. } = self; keys }
+    pub fn into_values(self) -> Vec<V> { let BTreeMap { vals, .. } = self; vals }
+    pub fn retain<F: Fn(&K, &mut V) -> bool>(&mut self, f: F) {
+        let mut i = 0;
+        while i < self.keys.len() { if f(&self.keys[i], &mut self.vals[i]) { i += 1; } else { self.keys.remove(i); self.vals.remove(i); } }
+    }
+    pub fn extend<I>(&mut self, it: I) { for (k, v) in it { self.insert(k, v); } }
+}
+impl<K, V> Default for BTreeMap<K, V> { fn default() -> BTreeMap<K, V> { BTreeMap::new() } }
+impl<K: Clone, V: Clone> Clone for BTreeMap<K, V> { fn clone(&self) -> BTreeMap<K, V> { BTreeMap { keys: self.keys.clone(), vals: self.vals.clone() } } }
+impl<K: PartialEq, V: PartialEq> PartialEq for BTreeMap<K, V> { fn eq(&self, other: &BTreeMap<K, V>) -> bool { self.keys == other.keys && self.vals == other.vals } }
+impl<K: Debug, V: Debug> Debug for BTreeMap<K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> {
+        let mut s = "{".to_string();
+        for i in 0..self.keys.len() { if i > 0 { s.push_str(", "); } s.push_str(&format!("{:?}: {:?}", self.keys[i], self.vals[i])); }
+        s.push_str("}"); f.write_str(&s)
+    }
+}
+impl<K, V> FromIterator<(K, V)> for BTreeMap<K, V> { fn from_iter<I: Iterator<Item = (K, V)>>(it: I) -> BTreeMap<K, V> { let mut m: BTreeMap<K, V> = BTreeMap::new(); let mut it = it; while let Some((k, v)) = it.next() { m.insert(k, v); } m } }
+
+pub struct TreeEntry<K, V> { m: &mut BTreeMap<K, V>, k: K, there: bool, i: usize }
+//@name std::collections::btree_map::Entry TreeEntry
+impl<K, V> TreeEntry<K, V> {
+    pub fn key(&self) -> &K { &self.k }
+    pub fn or_insert(self, v: V) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.keys.insert(i, k); m.vals.insert(i, v); } &mut m.vals[i] }
+    pub fn or_insert_with<F: Fn() -> V>(self, f: F) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.keys.insert(i, k); m.vals.insert(i, f()); } &mut m.vals[i] }
+    pub fn or_default(self) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.keys.insert(i, k); m.vals.insert(i, Default::default()); } &mut m.vals[i] }
+    pub fn and_modify<F: Fn(&mut V)>(self, f: F) -> TreeEntry<K, V> { if self.there { f(&mut self.m.vals[self.i]); } self }
+}
+
+pub struct BTreeSet<T> { m: BTreeMap<T, bool> }
+impl<T> BTreeSet<T> {
+    pub fn new() -> BTreeSet<T> { BTreeSet { m: BTreeMap::new() } }
+    pub fn from(it: Vec<T>) -> BTreeSet<T> { let mut s: BTreeSet<T> = BTreeSet::new(); for x in it { s.insert(x); } s }
+    pub fn len(&self) -> usize { self.m.len() }
+    pub fn is_empty(&self) -> bool { self.m.len() == 0 }
+    pub fn clear(&mut self) { self.m.clear(); }
+    pub fn insert(&mut self, x: T) -> bool { let (there, i) = self.m.place__(&x); if there { return false; } self.m.keys.insert(i, x); self.m.vals.push(true); true }
+    pub fn contains<Q: Sorted__<T>>(&self, x: &Q) -> bool { self.m.contains_key(x) }
+    pub fn remove<Q: Sorted__<T>>(&mut self, x: &Q) -> bool { self.m.remove(x).is_some() }
+    pub fn first(&self) -> Option<&T> { if self.m.keys.len() == 0 { None } else { Some(&self.m.keys[0]) } }
+    pub fn last(&self) -> Option<&T> { let n = self.m.keys.len(); if n == 0 { None } else { Some(&self.m.keys[n - 1]) } }
+    pub fn pop_first(&mut self) -> Option<T> { match self.m.pop_first() { Some((k, _)) => Some(k), None => None } }
+    pub fn pop_last(&mut self) -> Option<T> { match self.m.pop_last() { Some((k, _)) => Some(k), None => None } }
+    pub fn iter(&self) -> Each<T> { self.m.keys() }
+    pub fn into_iter(self) -> Vec<T> { let BTreeSet { m } = self; m.into_keys() }
+    pub fn extend<I>(&mut self, it: I) { for x in it { self.insert(x); } }
+    pub fn retain<F: Fn(&T) -> bool>(&mut self, f: F) { let mut i = 0; while i < self.m.keys.len() { if f(&self.m.keys[i]) { i += 1; } else { self.m.keys.remove(i); self.m.vals.pop(); } } }
+    pub fn difference(&self, other: &BTreeSet<T>) -> Vec<&T> { let mut all = Vec::new(); for x in self.iter() { if !other.contains(x) { all.push(x); } } all }
+    pub fn intersection(&self, other: &BTreeSet<T>) -> Vec<&T> { let mut all = Vec::new(); for x in self.iter() { if other.contains(x) { all.push(x); } } all }
+    pub fn is_subset(&self, other: &BTreeSet<T>) -> bool { for x in self.iter() { if !other.contains(x) { return false; } } true }
+    pub fn is_superset(&self, other: &BTreeSet<T>) -> bool { other.is_subset(self) }
+    pub fn is_disjoint(&self, other: &BTreeSet<T>) -> bool { for x in self.iter() { if other.contains(x) { return false; } } true }
+}
+impl<T> Default for BTreeSet<T> { fn default() -> BTreeSet<T> { BTreeSet::new() } }
+impl<T: Clone> Clone for BTreeSet<T> { fn clone(&self) -> BTreeSet<T> { BTreeSet { m: self.m.clone() } } }
+impl<T: PartialEq> PartialEq for BTreeSet<T> { fn eq(&self, other: &BTreeSet<T>) -> bool { self.m.keys == other.m.keys } }
+impl<T: Debug> Debug for BTreeSet<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&std__braces(&self.m.keys)) } }
+impl<T> FromIterator<T> for BTreeSet<T> { fn from_iter<I: Iterator<Item = T>>(it: I) -> BTreeSet<T> { let mut s: BTreeSet<T> = BTreeSet::new(); let mut it = it; while let Some(x) = it.next() { s.insert(x); } s } }
+
+// The first `gone` places of `v` are of what was taken from the front; they go once they are half of it.
+pub struct VecDeque<T> { v: Vec<Option<T>>, gone: usize }
+impl<T> VecDeque<T> {
+    pub fn new() -> VecDeque<T> { VecDeque { v: Vec::new(), gone: 0 } }
+    pub fn with_capacity(n: usize) -> VecDeque<T> { VecDeque { v: Vec::with_capacity(n), gone: 0 } }
+    pub fn from(it: Vec<T>) -> VecDeque<T> { let mut d: VecDeque<T> = VecDeque::new(); for x in it { d.push_back(x); } d }
+    pub fn len(&self) -> usize { self.v.len() - self.gone }
+    pub fn is_empty(&self) -> bool { self.v.len() == self.gone }
+    pub fn clear(&mut self) { self.v.clear(); self.gone = 0; }
+    pub fn push_back(&mut self, x: T) { self.v.push(Some(x)); }
+    pub fn push_front(&mut self, x: T) { if self.gone > 0 { self.gone -= 1; self.v[self.gone] = Some(x); } else { self.v.insert(0, Some(x)); } }
+    pub fn pop_back(&mut self) -> Option<T> { if self.len() == 0 { return None; } match self.v.pop() { Some(x) => x, None => None } }
+    pub fn pop_front(&mut self) -> Option<T> {
+        if self.len() == 0 { return None; }
+        let x = mem__replace(&mut self.v[self.gone], None);
+        self.gone += 1;
+        if self.gone > 16 && self.gone * 2 > self.v.len() { let rest = self.v.split_off(self.gone); self.v = rest; self.gone = 0; }
+        x
+    }
+    pub fn get(&self, i: usize) -> Option<&T> { if i < self.len() { self.v[self.gone + i].as_ref() } else { None } }
+    pub fn get_mut(&mut self, i: usize) -> Option<&mut T> { if i < self.len() { self.v[self.gone + i].as_mut() } else { None } }
+    pub fn front(&self) -> Option<&T> { self.get(0) }
+    pub fn back(&self) -> Option<&T> { let n = self.len(); if n == 0 { None } else { self.get(n - 1) } }
+    pub fn front_mut(&mut self) -> Option<&mut T> { self.get_mut(0) }
+    pub fn back_mut(&mut self) -> Option<&mut T> { let n = self.len(); if n == 0 { None } else { self.get_mut(n - 1) } }
+    pub fn remove(&mut self, i: usize) -> Option<T> { if i < self.len() { self.v.remove(self.gone + i) } else { None } }
+    pub fn truncate(&mut self, n: usize) { while self.len() > n { self.v.pop(); } }
+    pub fn extend<I>(&mut self, it: I) { for x in it { self.push_back(x); } }
+    pub fn iter(&self) -> Queued<T> { Queued { d: self, i: 0 } }
+    pub fn into_iter(self) -> Vec<T> { let mut d = self; d.drain__() }
+    pub fn drain__(&mut self) -> Vec<T> { let mut all = Vec::new(); loop { match self.pop_front() { Some(x) => { all.push(x); } None => { break; } } } all }
+    pub fn retain<F: Fn(&T) -> bool>(&mut self, f: F) { let mut kept: VecDeque<T> = VecDeque::new(); loop { match self.pop_front() { Some(x) => { if f(&x) { kept.push_back(x); } } None => { break; } } } self.v = kept.v; self.gone = 0; }
+}
+impl<T: PartialEq> VecDeque<T> { pub fn contains(&self, x: &T) -> bool { for y in self.iter() { if *y == *x { return true; } } false } }
+impl<T> Default for VecDeque<T> { fn default() -> VecDeque<T> { VecDeque::new() } }
+impl<T: Clone> Clone for VecDeque<T> { fn clone(&self) -> VecDeque<T> { VecDeque { v: self.v.clone(), gone: self.gone } } }
+impl<T: PartialEq> PartialEq for VecDeque<T> { fn eq(&self, other: &VecDeque<T>) -> bool { if self.len() != other.len() { return false; } for i in 0..self.len() { if self.v[self.gone + i] != other.v[other.gone + i] { return false; } } true } }
+impl<T: Debug> Debug for VecDeque<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { let mut all: Vec<&T> = Vec::new(); for x in self.iter() { all.push(x); } f.write_str(&format!("{:?}", all)) } }
+impl<T> FromIterator<T> for VecDeque<T> { fn from_iter<I: Iterator<Item = T>>(it: I) -> VecDeque<T> { let mut d: VecDeque<T> = VecDeque::new(); let mut it = it; while let Some(x) = it.next() { d.push_back(x); } d } }
+pub struct Queued<T> { d: &VecDeque<T>, i: usize }
+impl<T> Iterator for Queued<T> { type Item = &T; fn next(&mut self) -> Option<&T> { self.i += 1; self.d.get(self.i - 1) } }
