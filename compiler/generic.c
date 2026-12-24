@@ -1636,6 +1636,14 @@ static bool holds_ref(T *t) {
     for (int i = 0; i < t->arg_count; ++i) if (holds_ref(t->args[i])) return true;
     return false;
 }
+/* A `&mut` that goes into a list with a type that is written is lent; into one without, it is moved. */
+static bool holds_mut(T *t) {
+    t = resolve(t);
+    if (!t) return false;
+    if ((t->kind == TY_REF && t->is_mut) || holds_mut(t->inner)) return true;
+    for (int i = 0; i < t->arg_count; ++i) if (holds_mut(t->args[i])) return true;
+    return false;
+}
 static bool only_checked(G *g, T *t) {
     t = resolve(t);
     if (!t) return false;
@@ -1995,7 +2003,7 @@ static void function(G *g, Item *fn, T *self) {
     finish(g, fn->body);
     for (int i = 0; i < g->late_count; ++i) *g->late[i] = conc(g, *g->late[i]);
     /* What holds references says so: later stages would take a list of what they refer to. */
-    for (int i = 0; i < g->untold_count; ++i) { T *of = settled(g, g->untold[i].type); if (of && of->kind == TY_NAMED && of->arg_count && !type_item(g, of) && holds_ref(of) && !open_part(of)) g->untold[i].let->let_type = conc(g, of); }
+    for (int i = 0; i < g->untold_count; ++i) { T *of = settled(g, g->untold[i].type); if (of && of->kind == TY_NAMED && of->arg_count && !type_item(g, of) && holds_ref(of) && !holds_mut(of) && !open_part(of)) g->untold[i].let->let_type = conc(g, of); }
     for (int i = 0; i < g->pattern_count; ++i) { T *of = settled(g, g->patterns[i].of); if (!open_part(of)) g->patterns[i].p->name = conc(g, of)->name; }
 }
 /* ---- `dyn` ---- */
