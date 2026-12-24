@@ -5538,6 +5538,18 @@ static bool said_text(const Expr *e) {
     if (t) { if (t->kind!=TY_REF || t->is_mut) return false; t=t->inner; while (t && t->kind==TY_INFER) t=t->inner; return t && t->kind==TY_NAMED && (eq(t->name,"String") || eq(t->name,"str")); }
     return e && e->resolved_type && (eq(e->resolved_type,"&String") || eq(e->resolved_type,"&str"));
 }
+static bool all_places(const Expr *e);
+/* The same for the last value of a block, of which `end` statements come before: a name of the block is what it was given there. */
+static bool all_places_of(const Expr *e,int end,const Expr *last) {
+    const Expr *named=last; while (named && named->kind==EXPR_UNARY && (named->op==TOK_AMP || named->op==TOK_STAR)) named=named->rhs?named->rhs:named->lhs;
+    if (named && named->kind==EXPR_IDENT) for (int i=end-1;i>=0;i--) {
+        const Stmt *st=e->stmts[i]; const Pattern *p=st && st->kind==STMT_LET?st->let_pat:NULL;
+        if (!p || p->kind!=PAT_IDENT || !eq(p->name,named->str_val)) continue;
+        if (st->let_mut || p->is_mut) return false;  /* it holds the text itself, see block() */
+        return st->let_init && all_places_of(e,i,st->let_init);
+    }
+    return all_places(last);
+}
 /* Whether each branch gives a reference to a place that has a name, or a part of one, and none to a value that ends with the branch. */
 static bool all_places(const Expr *e) {
     if (!e || eq(e->resolved_type,"!")) return true;
@@ -5545,11 +5557,7 @@ static bool all_places(const Expr *e) {
     case EXPR_IDENT: case EXPR_PATH: case EXPR_FIELD: case EXPR_INDEX: case EXPR_STR: case EXPR_RETURN: case EXPR_BREAK: case EXPR_CONTINUE: return true;
     case EXPR_UNARY: { const Expr *of=e->rhs?e->rhs:e->lhs; return of && (e->op==TOK_AMP || e->op==TOK_STAR) && all_places(of); }
     case EXPR_BLOCK: case EXPR_UNSAFE: { const Expr *last=e->tail_expr; if (!last && e->stmt_count) { const Stmt *st=e->stmts[e->stmt_count-1]; last=st && st->kind==STMT_EXPR && !st->has_semi?st->expr:NULL; }
-        if (last && last->kind==EXPR_IDENT) for (int i=0;i<e->stmt_count;i++) {  /* a `let mut` of this block holds the text itself, see block() */
-            const Stmt *st=e->stmts[i]; const Pattern *p=st && st->kind==STMT_LET?st->let_pat:NULL;
-            if (p && p->kind==PAT_IDENT && (st->let_mut || p->is_mut) && eq(p->name,last->str_val)) return false;
-        }
-        return all_places(last); }
+        return all_places_of(e,e->stmt_count,last); }
     case EXPR_IF: return all_places(e->then_branch) && all_places(e->else_branch);
     case EXPR_MATCH: for (int i=0;i<e->arm_count;i++) if (!all_places(e->arms[i].body)) return false; return true;
     default: return false;

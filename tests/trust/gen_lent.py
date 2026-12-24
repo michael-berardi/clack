@@ -55,6 +55,11 @@ WAYS = {
  'swap': '{ let mut a = D; let mut b = E; std::mem::swap(&mut a, &mut b); a }', 'get_or_insert': '*None.get_or_insert(E)', 'entry': '*HashMap::new().entry(1).or_insert(E)',
  'cell': '{ let k = std::cell::RefCell::new(None); *k.borrow_mut() = Some(E); let x = k.borrow().unwrap(); x }', 'lock': '{ let k = std::sync::Mutex::new(vec![]); k.lock().unwrap().push(E); let x = k.lock().unwrap().pop(); x.unwrap() }',
  'twice': '{ let t = E; let u = &t; *u }', 'given_twice': '{ let t = E; *id2(&t) }', 'loop_name': '{ let mut t = D; for x in [E].iter() { t = *x; } t }', 'thread': 'std::thread::scope(|s| s.spawn(|| E).join().unwrap())',
+ 'arm_star': 'if c { let t = E; let k = &t; *k } else { D }', 'arm_named': 'if c { let t = { let k = E; k }; t } else { let q = D; q }', 'match_named': 'match c { true => { let t = E; let u = t; u } false => D }',
+ 'break_named': 'loop { let t = E; if c { break t; } }', 'break_star': 'loop { let t = E; let k = &t; if c { break *k; } }', 'set_named': '{ let mut t = D; for _ in 0..2 { let k = E; t = k; } t }', 'while_let': '{ let mut t = D; let mut n = Some(E); while let Some(x) = n.take() { t = x; } t }',
+ 'set_star': '{ let mut t = D; { let k = E; let u = &k; t = *u; } t }', 'arm_deep': 'if c { match Some(E) { Some(x) => { let y = x; y } None => D } } else { D }', 'shadow': '{ let t = E; let t = { t }; let t = t; t }', 'tuple_let': '{ let t = (D, E); let (_, x) = t; x }',
+ 'tuple_ref': '{ let t = (D, E); let (_, x) = &t; *x }', 'struct_let': '{ let s = S { r: E }; let S { r } = s; r }', 'struct_ref': '{ let s = S { r: E }; let S { r } = &s; *r }', 'list_iter': '{ let l = vec![D, E]; let mut t = D; for x in &l { t = *x; } t }', 'fold': '[E].iter().fold(D, |_, x| *x)',
+ 'closure_arg': '(|x| x)(E)', 'return': '(|| { if c { return E; } D })()',
  'case': 'match (Q::A(E)) { Q::A(x) => x, Q::B => D }',
 }
 ENDS = {
