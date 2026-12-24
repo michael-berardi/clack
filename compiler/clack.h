@@ -567,6 +567,9 @@ struct Item {
     bool swaps;             /* a function of the library that exchanges what its two `&mut` point to */
     bool is_text;           /* a type of the library that is a text to the later stages: Path, OsStr */
     bool is_pointer;        /* one that stands for what is in it, as Box does: Arc, MutexGuard */
+    bool is_mut_static;     /* `static mut` */
+    struct Item *cell;      /* static: the function that lends the one value of it, which is made when it is first asked for */
+    bool is_cell;           /* that function: its body is `{ &make() }` */
     bool is_called;         /* a C function of the library: only what is called is declared */
     bool check_only;        /* a generic function with stand-ins for its parameters: it is checked, and not compiled */
     bool self_in_box;       /* a method with `self: Box<Self>` */

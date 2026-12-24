@@ -4090,3 +4090,22 @@ int64_t clack_proc_pipe_wait(int64_t h) { (void)h; return -1; }
 void clack_proc_pipe_kill(int64_t h) { (void)h; }
 #endif
 #endif /* CLACK_SHA_ONLY */
+#ifndef CLACK_SHA_ONLY
+#include <stdatomic.h>
+/* ---- a value of a `static`, made when it is first asked for: 0 not yet, 1 somebody is making it, 2 there ---- */
+bool clack_once_first(int64_t *once) {
+    _Atomic int64_t *o = (_Atomic int64_t *)once;
+    if (atomic_load_explicit(o, memory_order_acquire) == 2) return false;
+    int64_t none = 0;
+    if (atomic_compare_exchange_strong(o, &none, 1)) return true;
+    for (int tries = 0; atomic_load_explicit(o, memory_order_acquire) != 2; ++tries) {
+#ifdef _WIN32
+        Sleep(tries > 50);
+#else
+        if (tries < 50) sched_yield(); else nanosleep(&(struct timespec){0, 100000}, NULL);
+#endif
+    }
+    return false;
+}
+void clack_once_done(int64_t *once) { atomic_store_explicit((_Atomic int64_t *)once, 2, memory_order_release); }
+#endif

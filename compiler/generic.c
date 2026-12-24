@@ -1235,6 +1235,10 @@ static T *value(G *g, Expr *e, T *want) {
     }
     if (eq(n, "None")) { T *w = plain(want); return is(w, "Option") ? w : named(g, "Option", 1, open(g, NULL), NULL); }
     Item *c = g->h->constant(g->h->sema, g->fn, e);
+    if (c && c->cell) {  /* what the function of it lends */
+        Expr *f = name_expr(g, c->cell->name, e->span), *whole = NEW(Expr); f->names_item = true; *whole = *unary(g, TOK_STAR, false, call_expr(g, f, NULL, e->span));
+        *e = *whole; return infer(g, e, want);
+    }
     if (c) return c->value_type ? inst(g, c->value_type, NULL) : open(g, NULL);
     Item *it = eq(n, "Self") ? type_item(g, g->self) : get(g, &g->types, n);
     if (it && it->kind == ITEM_STRUCT && e->path_len < 2) {
@@ -2303,6 +2307,22 @@ static void library_names(G *g, ModuleAst *m) {
         if (e->path_len == 3 && eq(e->path_segs[0], "cmp") && eq(e->path_segs[1], "Ordering")) { ++e->path_segs; --e->path_len; e->str_val = fmt(g, "Ordering::%s", e->path_segs[1]); }
     }
 }
+/* A `static` is one value that everyone sees: `fn make() -> T { init }`, and `fn cell() -> &'static T`, for which codegen_c.c keeps
+ * what make() gave the first time. Numbers and texts nobody can change stay constants. */
+static void make_cell(G *g, Item *it) {
+    T *t = it->value_type;
+    if (it->kind != ITEM_STATIC || !it->init_expr || !t) return;
+    if (!it->is_mut_static && (t->kind != TY_NAMED || integer(t->name) || is_float(t->name) || eq(t->name, "bool") || eq(t->name, "char")) && t->kind != TY_TUPLE) return;
+    Item *make = NEW(Item), *cell = NEW(Item);
+    make->kind = ITEM_FN; make->span = it->span; make->module = it->module; make->package = it->package; make->ret_type = t;
+    make->name = fmt(g, "make__%s", it->name); make->source_name = it->source_name ? it->source_name : it->name;
+    *cell = *make; cell->name = fmt(g, "cell__%s", it->name); cell->is_cell = true; cell->ret_type = ref(g, t, it->is_mut_static);
+    make->body = node(g, EXPR_BLOCK, it->span); make->body->tail_expr = it->init_expr;
+    Expr *f = name_expr(g, make->name, it->span); f->names_item = true;
+    cell->body = node(g, EXPR_BLOCK, it->span); cell->body->tail_expr = unary(g, TOK_AMP, it->is_mut_static, call_expr(g, f, NULL, it->span));
+    it->init_expr = NULL; it->cell = cell;
+    ADD(g->p->all_fns, g->p->fn_count, make); ADD(g->p->all_fns, g->p->fn_count, cell);
+}
 void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHost *h, DiagList *d) {
     G all = {.a = arena, .d = d, .p = p, .h = h, .library_file = -2}, *g = &all;
     shown_names = NULL;
@@ -2322,6 +2342,7 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
         *at = t;
         for (int k = 0; k < t->method_count; ++k) if (!t->methods[k]->source_name) t->methods[k]->source_name = t->methods[k]->name;
     }
+    for (int i = 0; i < p->const_count; ++i) make_cell(g, p->all_consts[i]);
     for (int i = 0; i < p->fn_count; ++i) { Item *f = p->all_fns[i]; if (!f->is_method) *slot(g, &g->names, fmt(g, "::%s", f->name), true) = f; if (f->span.file_id == g->library_file && eq(f->name, "drop__it")) g->dropper = f; }
     for (int i = 0; i < p->const_count; ++i) *slot(g, &g->names, fmt(g, "::%s", p->all_consts[i]->name), true) = p->all_consts[i];
     /* What an impl for a type of the program has stays its method, under a name of its own. */

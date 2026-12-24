@@ -2131,6 +2131,7 @@ static Loan loan(Borrow *bc,Place *p,int id,int part) {
     return result;
 }
 static void borrow_error(Borrow *bc,int id,Span sp,int err) {
+    if (bc->l->f->ast_item->is_cell) return;  /* it lends what codegen_c.c keeps for as long as the program runs */
     static const char *code[]={"CL4001","CL4002","CL4003","CL4004","CL4005"};
     static const char *msg[]={"linear value not consumed on this path","linear value consumed twice","use of moved or uninitialized value","conflicting access to borrowed value","reference escapes its local storage"};
     diag_add(bc->d,DIAG_ERROR,code[err],sp,msg[err],bc->l->f->locals[id].name);

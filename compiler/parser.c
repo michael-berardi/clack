@@ -2128,7 +2128,7 @@ static Item *item(Parser *p, bool foreign) {
     case TOK_IMPL: case TOK_TRAIT: implementation(p, it, k == TOK_TRAIT); break;
     case TOK_CONST: case TOK_STATIC:
         it->kind = k == TOK_CONST ? ITEM_CONST : ITEM_STATIC;
-        if (k == TOK_STATIC) eat(p, TOK_MUT);
+        if (k == TOK_STATIC && eat(p, TOK_MUT)) it->is_mut_static = true;
         it->name = name(p);
         expect(p, TOK_COLON);
         it->value_type = parse_type(p);

@@ -314,6 +314,8 @@ typedef struct ClackStr {
 static inline ClackString clack_str_new(void) { return CLACK_STR("", 0); }
 ClackString clack_str_with_cap(size_t cap);
 ClackString clack_str_from_cstr(const char *s);
+bool clack_once_first(int64_t *once);  /* true for the one that is to make the value; every other one waits for it */
+void clack_once_done(int64_t *once);
 ClackString clack_str_from_len(const char *s, size_t len);
 ClackString clack_str_clone(ClackString s);
 static inline void clack_str_drop(ClackString *s) {

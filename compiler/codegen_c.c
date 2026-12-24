@@ -3794,6 +3794,15 @@ static void emit_once(CG *g,Item *fn,Text owner) {
         Text a=param_type(g,&fn->params[0],owner)+1; Value x=lookup(g->vars,fn->params[0].name),y=lookup(g->vars,fn->params[1].name);
         if (!empty(a)) line(g,"%s cl_kept = *%s; *%s = *%s; *%s = cl_kept;",storage(g,a),x.code,x.code,y.code,y.code);
     }
+    if (fn->is_cell) {
+        Text t=g->ret+(starts(g->ret,"&mut ")?5:1);
+        line(g,"static %s cl_cell; static int64_t cl_once;",storage(g,t));
+        line(g,"if (clack_once_first(&cl_once)) {"); g->indent++;
+        line(g,"cl_cell = %s;",transfer(g,eval(g,operand(fn->body->tail_expr),t)).code);
+        line(g,"clack_once_done(&cl_once);"); g->indent--; line(g,"}");
+        line(g,"return &cl_cell;"); g->indent--; line(g,"}\n");
+        return;
+    }
     g->return_mark=g->drops;
     Value tail=block(g,fn->body,g->ret);
     if (!g->dead) tail=given_up(g,tail);
