@@ -1667,12 +1667,12 @@ static int lower_loop(Lower *l,Expr *e,TypeExpr *want) {
             if (fv>=0 && list && (list->kind==TY_ARRAY || list->kind==TY_SLICE || (list->kind==TY_NAMED && eq(list->name,"Vec")))) l->f->locals[fv].pointer=true;  /* where the element is */
         }
         else if (binds_copies(l,e->for_iter) || behind) {
-            TypeExpr *list=behind_refs(all);
+            TypeExpr *list=behind_refs(all); bool refers=all && all->kind==TY_REF && !all->is_mut;
             bool lasts=program_data(l,e->for_iter);
             e->window=(behind || lasts || window_on(l,e->for_iter,it) || list_lent(l,e->for_iter,it)) && list && (list->kind==TY_ARRAY || list->kind==TY_SLICE || (list->kind==TY_NAMED && eq(list->name,"Vec"))) && !holds_json(l,list);
             next->bin_op=TOK_AMP; all=list;
             seen_through(l,fv,all?element_type(l,all):NULL,e->for_iter);
-            if (e->window && fv>=0) { l->f->locals[fv].window=true; l->f->locals[fv].for_good=lasts; if (sole(l->s,full_type(l,fv))!=1) l->f->locals[fv].is_copy=true; }
+            if (e->window && fv>=0) { l->f->locals[fv].window=true; l->f->locals[fv].behind_claim=refers; l->f->locals[fv].for_good=lasts; if (sole(l->s,full_type(l,fv))!=1) l->f->locals[fv].is_copy=true; }
         }
         else if (all) typed(l,fv,part_of(l,all,element_type(l,all)));
     }
@@ -2326,7 +2326,11 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     }
     else if (!method && count && !own_variant(l,target,n)) {
         TypeExpr *first=full_type(l,args[0]);
-        if (eq(n,"Some")) typed(l,dst,container_of(l,"Option",first,NULL));
+        if (eq(n,"Some")) {
+            const Expr *lent=e->lends_place;  /* what `as_ref()` became: it holds a `&`, however the name in it is seen */
+            if (first && lent && lent->kind==EXPR_UNARY && lent->op==TOK_AMP && !lent->is_mut_ref && first->kind!=TY_REF && first->kind!=TY_INFER && !(first->kind==TY_NAMED && (eq(first->name,"String") || eq(first->name,"str")))) first=new_type(l,TY_REF,NULL,first);
+            typed(l,dst,container_of(l,"Option",first,NULL));
+        }
         else if (eq(n,"Ok")) typed(l,dst,container_of(l,"Result",first,or_nothing(l,NULL)));
         else if (eq(n,"Err")) typed(l,dst,container_of(l,"Result",or_nothing(l,NULL),or_unsaid(l,first)));
         else if (eq(n,"vec") && e->kind==EXPR_MACRO_CALL) {
@@ -3137,9 +3141,9 @@ static bool past_shared(Borrow *bc,Expr *e,bool end) {
 }
 static bool through_guard(Borrow *bc,int x,const char *part);
 /* The first field on the way from the value this place starts at. */
-static const char *field_at_base(const Expr *e) {
+static const char *field_at_base(Expr *e) {
     const char *n=NULL; if (e && e->kind==EXPR_UNARY && e->op==TOK_AMP) e=operand(e);
-    for (;e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || dereference(e));e=dereference(e)?operand(e):e->lhs?e->lhs:e->callee) if (e->kind==EXPR_FIELD) n=name((Expr *)e);
+    for (;e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || dereference(e));e=dereference(e)?operand(e):e->lhs?e->lhs:e->callee) if (e->kind==EXPR_FIELD) n=name(e);
     return n;
 }
 /* The loans of a new reference to this place, which starts from x: `&place`, or a method's receiver. `star`: x is a reference. */
@@ -3166,7 +3170,7 @@ static int borrowed(Borrow *bc,Place *p,int x,int part,Expr *place,bool star,boo
     own.through=true;
     own.exact=dereference(place) && operand(place) && (operand(place)->kind==EXPR_IDENT || operand(place)->kind==EXPR_PATH);
     if (!mut && !own.exact) {  /* `&x.s` of a `&&P` goes through both: what it refers to is lent by the inner one, and not by the one that refers to that */
-        int inner=0; const TypeExpr *t=found_out(full_type(bc->l,x)); const Expr *at=place;
+        int inner=0; const TypeExpr *t=found_out(full_type(bc->l,x)); Expr *at=place;
         while (at && !dereference(at) && at->kind!=EXPR_IDENT && at->kind!=EXPR_PATH && (at->kind==EXPR_FIELD || at->kind==EXPR_INDEX)) at=at->lhs?at->lhs:at->callee;
         while (at && dereference(at)) at=operand(at);
         if (at && place!=at && !dereference(place) && (at->kind==EXPR_IDENT || at->kind==EXPR_PATH)) for (;t && t->kind==TY_REF && !t->is_mut;t=found_out(t->inner)) inner++;
@@ -3293,6 +3297,10 @@ static bool is_plain_ref(Lower *l,int id,TypeExpr *t) {
     return t && t->kind==TY_REF && levels(l,t,0)==1;
 }
 typedef struct { int place,loans,held,index; bool receiver,written; int lends; } Given;  /* `held`: of the values inside it; `lends`: of what the result may be */
+/* `first`, `last` and `get` of a list: what they give is lent by the list, also where code generation copies a text out of it. */
+static bool gives_element(Borrow *bc,const Item *fn) {
+    return fn && fn->span.file_id==bc->l->s->library_file && (!strncmp(fn->name,"first__",7) || !strncmp(fn->name,"last__",6) || !strncmp(fn->name,"get__",5));
+}
 /* The function of the program that this call is of. */
 static Item *callee(Borrow *bc,MirInst *call) {
     Expr *e=call->expr_ref,*target=e?e->callee?e->callee:e->lhs:NULL;
@@ -3550,7 +3558,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             /* `&name` of a name that points into something borrows that, not the name */
             if (in->op==MIR_BORROW_SHARED && x>=0 && in->expr_ref && in->expr_ref->lends_name) value.loans=include(bc,behind(bc,p[x].loans),(LoanNode){.origin=x,.kind=BORROWED_SHARED});
             else if (in->op==MIR_BORROW_SHARED && x>=0 && in->int_val && f->locals[x].window) value.loans=include(bc,behind(bc,p[x].loans),(LoanNode){.origin=x,.kind=BORROWED_SHARED,.exact=true});
-            else if (in->op==MIR_BORROW_SHARED && x>=0 && ((f->locals[x].window && (p[x].loans || f->locals[x].for_good)) || (f->locals[x].parts && *f->locals[x].name=='%'))) value.loans=p[x].loans;
+            else if (in->op==MIR_BORROW_SHARED && x>=0 && ((f->locals[x].window && (p[x].loans || f->locals[x].for_good || f->locals[x].behind_claim)) || (f->locals[x].parts && *f->locals[x].name=='%'))) value.loans=p[x].loans;
             else value.loans=borrowed(bc,p,x,part,operand(in->expr_ref),in->bin_op==TOK_STAR,in->op==MIR_BORROW_MUT,false);
         }
         if (z<0 && x>=0 && eq(in->str_val,"owner")) {
@@ -3611,7 +3619,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                 }
             }
             static const char *const others[]={"unwrap_or","or","get_or_insert","insert","replace",NULL};  /* what these are given is as good as what was there */
-            if (copied_text(in->expr_ref) && only_str(full_type(bc->l,z))) value.loans=0;  /* a copy was made of what it gave */
+            if (copied_text(in->expr_ref) && only_str(full_type(bc->l,z)) && !gives_element(bc,known)) value.loans=0;  /* a copy was made of what it gave */
             else if (given_count && in->expr_ref->text==TEXT_SAME) value.loans=in_view(bc,&given[0]);  /* `t.clone()` of a view is that view */
             else if (result->parts && given_count && given[0].receiver && hands_on(bc->l,in,given[0].place)) {  /* the option is taken apart, or the view is cut: what was in it goes on */
                 value.loans=0; for (int k=0;k<given_count;k++) value.loans=union_loans(bc,value.loans,k && one_of_these(in->str_val,others)?given[k].loans:in_view(bc,&given[k]));
