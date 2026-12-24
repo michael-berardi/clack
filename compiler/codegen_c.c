@@ -15,6 +15,7 @@ typedef const char *Text;
  * for as long as this name is known: it is read in place, and copied only for a new owner. */
 /* `seen`: it belongs to somebody else and is looked at where it is. 2: a name that points into what is behind a `&`; what is made
  * of it is a copy, never another name for the same. */
+typedef struct OwnName { Text name; bool changes; } OwnName;
 typedef struct { Text type, code; bool movable, given, fixed; unsigned char seen; bool param, views, passing, looked, boxed; } Value;  /* `looked`: a `&`, never a `&mut`; `views`: every text in it is a part of another (views.h); `passing`: the address of a list made for one call, which nothing may keep; `boxed`: a part of what is in a Box that is held here */
 typedef struct Drop {
     Value value;
@@ -93,6 +94,7 @@ typedef struct {
     bool lent;  /* the pattern at hand is matched against something lent with `&mut`: its names are references into that */
     bool whole; /* the postconditions still read the parameters: nothing is moved out of a variable */
     bool dead;  /* after a `return` or `break`: nothing from here to the end of this C block is reached */
+    struct OwnName *owned; size_t owned_cap;  /* the names of all methods of the program's types */
     bool own_glue;  /* some type has a `drop` or a `clone` of its own */
     bool tasks;     /* a panic may end a task and not the program */
     int keeps;      /* how many ClackKept this function has */
@@ -1286,15 +1288,28 @@ static Value eval(CG *g,Expr *e,Text t) {
     if (g->lends!=before && !empty(x.type) && !points(g,x.type)) for (struct Lend *l=g->lends;l && l!=before;l=l->next) if (!l->holder) l->root=NULL;
     return x;
 }
+static OwnName *own_name(CG *g,Text name) {
+    size_t h=5381; for (Text c=name;*c;c++) h=h*33^(unsigned char)*c;
+    for (h&=g->owned_cap-1;g->owned[h].name && strcmp(g->owned[h].name,name);h=(h+1)&(g->owned_cap-1)) {}
+    return &g->owned[h];
+}
 /* Whether a type of the program has a method with this name (`changing`: one that can change or take what it is called on). */
 static bool own_method(CG *g,Text name,bool changing) {
+    if (!g->owned || !name) return false;
+    const OwnName *of=own_name(g,name); return changing?of->changes:of->name!=NULL;
+}
+/* .. all of them, once: this is asked of nearly every call there is. `a__get` has the name `get`, too. */
+static void find_own_methods(CG *g) {
+    size_t n=0; g->owned=NULL;
+    for (int i=0;i<g->p->impl_count;i++) for (int j=0;j<g->p->all_impls[i]->method_count;j++) { n++; for (Text at=last(g->p->all_impls[i]->methods[j]->name);*at;at++) n+=at[0]=='_' && at[1]=='_'; }
+    if (!n) return;
+    for (g->owned_cap=16;g->owned_cap<n*2;g->owned_cap*=2) {}
+    g->owned=arena_alloc(&g->mem,sizeof(*g->owned)*g->owned_cap); memset(g->owned,0,sizeof(*g->owned)*g->owned_cap);
     for (int i=0;i<g->p->impl_count;i++) for (int j=0;j<g->p->all_impls[i]->method_count;j++) {
-        Item *m=g->p->all_impls[i]->methods[j]; Text n=last(m->name),at=n;
-        size_t have=strlen(n),want=strlen(name);
-        if (have>=want) at=n+have-want;
-        if (eq(at,name) && (at==n || (at-n>2 && at[-1]=='_' && at[-2]=='_')) && (!changing || !m->param_count || !m->params[0].is_self || !m->params[0].self_ref || m->params[0].self_mut)) return true;
+        const Item *m=g->p->all_impls[i]->methods[j]; bool changes=!m->param_count || !m->params[0].is_self || !m->params[0].self_ref || m->params[0].self_mut;
+        Text all=last(m->name);
+        for (Text at=all;at==all || *at;at++) if (at==all || (at-all>2 && at[-1]=='_' && at[-2]=='_')) { OwnName *of=own_name(g,at); of->name=at; of->changes|=changes; }
     }
-    return false;
 }
 /* A method of the library that only looks at what it is called on. */
 static bool looks_only(CG *g,Expr *call) {
@@ -1512,6 +1527,16 @@ static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
         Value test=binary(g,e,TOK_EQEQ,lhs,rhs,false);
         line(g,"%s = %s;",same.code,test.code);
         g->indent--; line(g,"}");
+        return val("bool",fmt(g,"%s%s",op==TOK_NEQ?"!":"",same.code));
+    }
+    if (cmp && generic(t,"Map")) {  /* the same keys with the same values, in whatever order */
+        Text et=elem(g,t),ct=storage(g,et),i=fresh(g),at=fresh(g),one=local_at(g,a),two=local_at(g,b);
+        Value same=tmp(g,"bool",fmt(g,"%s->len == %s->len",one,two));
+        line(g,"for (size_t %s = 0; %s && %s < %s->used; ++%s) if (%s->entries[%s].key.data) {",i,same.code,i,one,i,one,i); g->indent++;
+        line(g,"void *%s = clack_map_get_raw(%s, %s->entries[%s].key);",at,two,one,i); line(g,"%s = %s != NULL;",same.code,at);
+        line(g,"if (%s) {",same.code); g->indent++;
+        line(g,"%s = %s;",same.code,binary(g,e,TOK_EQEQ,val(et,fmt(g,"(*(%s *)%s->entries[%s].val)",ct,one,i)),val(et,fmt(g,"(*(%s *)%s)",ct,at)),false).code);
+        g->indent--; line(g,"}"); g->indent--; line(g,"}");
         return val("bool",fmt(g,"%s%s",op==TOK_NEQ?"!":"",same.code));
     }
     if (cmp && user_type(g,t)) {
@@ -5821,22 +5846,31 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
 /* ---- A long program in parts ----
  * Each part has all types, all declarations and its share of the functions, and besides a copy of every small function that these
  * call, for the C compiler to put into its callers. Where the parts begin only depends on the program. */
-typedef struct Piece { size_t from,len,weight; int own; bool exported; int *calls; int call_count,call_cap,wanted; } Piece;
+typedef struct Piece { size_t from,len,weight; int own; bool exported,alone; int *calls; int call_count,call_cap,wanted; } Piece;
 enum { UNIT=220000, SMALL=1600, MOST_UNITS=24 };
 static size_t weight_of(Text s,size_t n) {  /* without the lines that only say where the source is */
     size_t w=0;
     for (size_t i=0;i<n;) { size_t k=0; while (i+k<n && s[i+k]!='\n') k++; if (s[i]!='#') w+=k; i+=k+1; }
     return w;
 }
+/* A variable in there that stays: the cell of a `static`. There is one of it, so there is no second copy of the function. */
+static bool holds_static(Text s,size_t n) {
+    for (size_t i=0;i+7<n;i++) {
+        if (s[i]=='"') { for (i++;i<n && s[i]!='"';i++) if (s[i]=='\\') i++; continue; }
+        if (s[i]=='s' && !strncmp(s+i,"static ",7) && (!i || !(isalnum((unsigned char)s[i-1]) || s[i-1]=='_')) && strncmp(s+i+7,"const ",6)) return true;
+    }
+    return false;
+}
 static void want_small(Piece *v,int i,int unit) {
     for (int k=0;k<v[i].call_count;k++) {
         Piece *c=&v[v[i].calls[k]];
-        if (c->own==unit || c->wanted==unit+1 || c->exported || c->weight>SMALL) continue;
+        if (c->own==unit || c->wanted==unit+1 || c->exported || c->alone || c->weight>SMALL) continue;
         c->wanted=unit+1; want_small(v,v[i].calls[k],unit);
     }
 }
 static void divide(CG *g,Piece *v,Text *names,int n,Text head,Text tail,size_t tail_len) {
     size_t all=0; for (int i=0;i<n;i++) all+=v[i].weight=weight_of(g->body.data+v[i].from,v[i].len);
+    for (int i=0;i<n;i++) v[i].alone=v[i].weight<=SMALL && holds_static(g->body.data+v[i].from,v[i].len);
     int units=(int)(all/UNIT)+1; if (units>MOST_UNITS) units=MOST_UNITS;
     if (units<2) return;
     size_t cap=64; while (cap<4*(size_t)n) cap*=2;
@@ -5875,9 +5909,9 @@ static void divide(CG *g,Piece *v,Text *names,int n,Text head,Text tail,size_t t
         StrBuf *b=&out->v[u];
         sb_push_str(b,"#define CLACK_OWN CLACK_PART\n"); sb_push_str(b,head);
         for (int i=0;i<n;i++) if (v[i].own==u) want_small(v,i,u);
-        sb_push_str(b,"\n#undef CLACK_OWN\n#define CLACK_OWN CLACK_COPY\n");
+        sb_push_str(b,"\n#undef CLACK_OWN\n#define CLACK_OWN CLACK_COPY\n#pragma push_macro(\"CLACK_SMALL\")\n#undef CLACK_SMALL\n#define CLACK_SMALL __attribute__((always_inline))\n");
         for (int i=0;i<n;i++) if (v[i].wanted==u+1) sb_push_len(b,g->body.data+v[i].from,v[i].len);
-        sb_push_str(b,"\n#undef CLACK_OWN\n#define CLACK_OWN CLACK_PART\n");
+        sb_push_str(b,"\n#pragma pop_macro(\"CLACK_SMALL\")\n#undef CLACK_OWN\n#define CLACK_OWN CLACK_PART\n");
         for (int i=0;i<n;i++) if (v[i].own==u) sb_push_len(b,g->body.data+v[i].from,v[i].len);
         if (!u) sb_push_len(b,tail,tail_len);
     }
@@ -6074,6 +6108,7 @@ bool clack_codegen_c(const SemaProgram *sema,const MirProgram *mir,
                      StrBuf *out_c,StrBuf *out_h,DiagList *diags) {
     CodegenOpts defaults={0};
     CG g={.p=sema,.mir=mir,.ss=ss,.opt=opts?opts:&defaults,.diags=diags};
+    find_own_methods(&g);
     for (int i=0;i<sema->struct_count;i++) g.own_glue|=sema->all_structs[i]->on_drop || sema->all_structs[i]->on_clone;
     for (int i=0;i<sema->enum_count;i++) g.own_glue|=sema->all_enums[i]->on_drop || sema->all_enums[i]->on_clone;
     for (int i=0;mir && i<mir->func_count && !g.tasks;i++) g.tasks=starts(mir->funcs[i].name,"cl_task");
