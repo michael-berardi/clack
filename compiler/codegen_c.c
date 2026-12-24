@@ -2066,6 +2066,13 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
         return out;
     }
     if (eq(n,"join")) {
+        if (et && *et=='&' && string(et+1)) {  /* a list of `&String` */
+            Value out=tmp(g,"String","clack_str_new()"); Text i=fresh(g);
+            line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",i,i,s,i); g->indent++;
+            line(g,"if (%s) clack_str_push_str(&%s, %s);",i,out.code,a.code);
+            line(g,"clack_str_push_str(&%s, *((%s *)%s.data)[%s]);",out.code,ctype(g,et),s,i); g->indent--; line(g,"}");
+            return out;
+        }
         if (!string(et)) { error(g,e->span,"join requires a vector of strings"); return unit(); }
         return tmp(g,"String",fmt(g,"clack_str_join(%s, %s)",s,a.code));
     }
