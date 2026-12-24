@@ -1655,6 +1655,9 @@ static const char ready_text[]=
     " fn split_inclusive(&self, f: impl FnMut(char) -> bool) -> Vec<String> { let mut out = Vec::new(); let mut from = 0usize; for (at, c) in self.char_indices() { if f(c) { let to = at + " WIDE "; out.push(self.slice(from, to)); from = to; } } if from < self.len() { out.push(self.slice(from)); } out }\n"
     " fn rsplit(&self, f: impl FnMut(char) -> bool) -> Vec<String> { let mut out = Vec::new(); let mut from = 0usize; for (at, c) in self.char_indices() { if f(c) { out.push(self.slice(from, at)); from = at + " WIDE "; } } out.push(self.slice(from)); out.reverse(); out }\n"
     " fn splitn(&self, n: usize, f: impl FnMut(char) -> bool) -> Vec<String> { let mut out = Vec::new(); let mut from = 0usize; if n == 0 { return out; } for (at, c) in self.char_indices() { if out.len() + 1 >= n { break; } if f(c) { out.push(self.slice(from, at)); from = at + " WIDE "; } } out.push(self.slice(from)); out }\n"
+    " fn rsplitn(&self, n: usize, f: impl FnMut(char) -> bool) -> Vec<String> { let mut out = Vec::new(); if n == 0 { return out; } let mut cuts: Vec<(usize, usize)> = Vec::new(); for (at, c) in self.char_indices() { if f(c) { cuts.push((at, at + " WIDE ")); } } let mut to = self.len(); let mut i = cuts.len(); while i > 0 && out.len() + 1 < n { i -= 1; out.push(self.slice(cuts[i].1, to)); to = cuts[i].0; } out.push(self.slice(0, to)); out }\n"
+    " fn rsplit_once(&self, f: impl FnMut(char) -> bool) -> Option<(String, String)> { let mut from = 0usize; let mut to = 0usize; for (at, c) in self.char_indices() { if f(c) { from = at; to = at + " WIDE "; } } if to == 0 { return None; } Some((self.slice(0, from), self.slice(to))) }\n"
+    " fn match_indices(&self, f: impl FnMut(char) -> bool) -> Vec<(usize, String)> { let mut out = Vec::new(); for (at, c) in self.char_indices() { if f(c) { out.push((at, self.slice(at, at + " WIDE "))); } } out }\n"
     " fn split_once(&self, f: impl FnMut(char) -> bool) -> Option<(String, String)> { for (at, c) in self.char_indices() { if f(c) { return Some((self.slice(0, at), self.slice(at + " WIDE "))); } } None }\n"
     " fn matches(&self, f: impl FnMut(char) -> bool) -> Vec<String> { let mut out = Vec::new(); for (at, c) in self.char_indices() { if f(c) { out.push(self.slice(at, at + " WIDE ")); } } out }\n"
     " fn find(&self, f: impl FnMut(char) -> bool) -> Option<usize> { for (at, c) in self.char_indices() { if f(c) { return Some(at); } } None }\n"
@@ -1697,7 +1700,7 @@ static Expr *any_of(X *x,Expr *f) {
 }
 static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refers,bool library);
 static bool expand_ready(const ClosureEnv *v,Expr *e) {
-    static const char *const names[]={"split","split_terminator","split_inclusive","rsplit","splitn","split_once","matches","find","rfind","contains","starts_with","ends_with","strip_prefix","strip_suffix",
+    static const char *const names[]={"split","split_terminator","split_inclusive","rsplit","splitn","rsplitn","split_once","rsplit_once","matches","match_indices","find","rfind","contains","starts_with","ends_with","strip_prefix","strip_suffix",
         "trim_start_matches","trim_end_matches","trim_matches","binary_search_by","binary_search_by_key","partition_point","get_or_insert_with","retain",NULL};
     const char *n=e->method_name; Expr *f=e->arg_count?e->args[e->arg_count-1]:NULL,*g;
     if (e->kind!=EXPR_METHOD_CALL || !f || !one_of(n,names)) return false;

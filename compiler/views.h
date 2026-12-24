@@ -331,7 +331,7 @@ static void method_goes(Views *v,Expr *e,Goes to) {
     /* `let mut v = Vec::new(); v.push(text)`: what it holds is seen only here */
     if ((!whole || !complete(whole) || (eq(whole->name,"Vec") && !whole->arg_count)) && eq(t,"Vec") && eq(n,"push") && e->arg_count==1 && is_text(v,e->args[0]) && list_goes(v,e,on,to)) return;
     text_goes(v,on,on->kind==EXPR_IDENT || on->kind==EXPR_FIELD?looked:kept);
-    { unsigned char *in=texts_in(v,on); if (in && (*in&A_VIEW)) comes(v,to_place(in),NOT_KNOWN); }  /* what this does with the texts in it is not known */
+    { unsigned char *in=texts_in(v,on); if (in && ((*in&A_VIEW) || clack_mutates_receiver(n))) comes(v,to_place(in),NOT_KNOWN); }  /* what this does with the texts in it is not known */
     static const char *const known[]={"Vec","Map","Option","Result",NULL},*const finds[]={"get","get_mut","contains_key","contains","remove",NULL};
     bool followed=whole?whole->kind!=TY_NAMED || one_of_these(whole->name,known):!untold(t);
     for (int i=0;i<e->arg_count;i++) { text_goes(v,e->args[i],eq(t,"Map") && one_of_these(n,finds)?looked:kept); if (!followed) out_of_sight(v,e->args[i]->full,0); }
@@ -350,7 +350,7 @@ static void place_goes(Views *v,Expr *e,Goes to) {
             if (from==LASTS && h && *h->texts==A_LITERAL && to.how!=PLACED) return;  /* it is there for good */
             if (from==LASTS) part_goes(v,e,to,from,false); else comes(v,to,from==OWN_PLACE?ITS_OWN:NOT_KNOWN);
         } else if (h && only_views(h->texts) && *h->texts) { if (*h->texts&A_VIEW) part_goes(v,e,to,LASTS,false); else comes(v,to,A_LITERAL); }
-        else if (h && !*h->texts && (!h->param || of_views(v,behind_refs(h->type))==1)) return;
+        else if (h && !*h->texts && (h->param?of_views(v,behind_refs(h->type))==1:!(h->type && complete(h->type) && of_views(v,behind_refs(h->type))<0))) return;  /* a list of `String`s is never one of parts, though nothing was seen to come into it */
         else comes(v,to,is_number(e)?0:!h && eq(name(e),"None")?0:NOT_KNOWN);
         return;
     }

@@ -1553,6 +1553,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         for (int i = 0; lists[i]; ++i) if (IS(lists[i])) return vec(g, ref(g, simple(g, "str"), false));
         for (int i = 0; tests[i]; ++i) if (IS(tests[i])) return truth;
         if (IS("find") || IS("rfind")) return maybe(g, size_);
+        if (IS("match_indices")) return vec(g, pair(g, size_, ref(g, simple(g, "str"), false)));
         if (IS("split_once") || IS("rsplit_once")) return maybe(g, pair(g, ref(g, simple(g, "str"), false), ref(g, simple(g, "str"), false)));
         if (IS("strip_prefix") || IS("strip_suffix")) return maybe(g, ref(g, simple(g, "str"), false));
         return !strncmp(n, "trim", 4) ? ref(g, simple(g, "str"), false) : IS("replace") ? simple(g, "String") : open(g, NULL);
