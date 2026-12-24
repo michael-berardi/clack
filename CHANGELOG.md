@@ -73,6 +73,11 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - **`include!`**: the items, statements or expression of a file are read where it stands.
 - A type of yours may have the name of one in a C header, such as `rlimit`.
 - An `Rc<T>`, `Arc<T>` or `Weak<T>` that is there already becomes one of `dyn Trait`, with the same count.
+- A field that is said to hold only `&'static` references gets no other, also through `push`, a pattern, a lock or an `Arc`. Such programs were accepted, and a thread could read what was gone.
+- `let mut r = &list[0];` that is given other references later is a reference. It was a copy, and a function that returned it returned the address of that copy.
+- What an arm of `join!` or `select!` changes through a `&mut` from outside, no other arm can use. Two arms may still change two fields.
+- What a closure is given ends when the closure returns, as in Rust. A lock guard given to one stayed until the end of the statement, and the next `lock()` in it waited for ever.
+- `Option<&T>` is compared with `Option<T>`'s `as_ref()` in either order, also by `assert_eq!`; an iterator with a name can be reversed, cloned in a closure and stepped by a closure that is kept; `std::ptr::eq`.
 
 ### C and packages
 - **`*const T` and `*mut T`** are addresses that only C follows. `ptr::null()`, `p.is_null()` and casts between them work. `v.as_mut_ptr()` and `&mut x as *mut T` can be written right in the argument of a C function; keeping such an address, or `*p`, is refused.
