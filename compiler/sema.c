@@ -2245,7 +2245,7 @@ static char *block(Sema *s,Expr *e) {
     }
     if (e->tail_expr) t=visit(s,e->tail_expr);
     s->here=around; s->loop=loops; if (e->home) { s->inlined--; s->fn=fn; s->self=self; }
-    if (e->here && unknown(t)) t="_";
+    if (e->here && (unknown(t) || eq(t,"!"))) t="_";  /* where its end is not reached, a `return` in it is */
     s->env=save; return t;
 }
 static bool late(Sema *s,Expr *e) {
