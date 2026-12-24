@@ -3087,42 +3087,48 @@ static void top_level(Parser *p) {
     } else next_item(p, &m->items, &m->item_count, false);
 }
 
+/* A file read again under other names has about as many tokens as before: room for them is made once. */
+static void room(Arena *arena, TokenList *out, int n) { out->cap = n + n / 16 + 16; out->count = 0; out->items = arena_alloc(arena, sizeof(*out->items) * (size_t)out->cap); }
+static void put(Arena *arena, TokenList *out, Token t) {
+    if (out->count == out->cap) { TokenList old = *out; room(arena, out, 2 * old.count); memcpy(out->items, old.items, sizeof(*old.items) * (size_t)old.count); out->count = old.count; }
+    out->items[out->count++] = t;
+}
 /* Names of tokio, as std::task and the rest of the library have them: `tokio::sync::mpsc` is `std::task::mpsc`. The same for tauri::async_runtime. */
 static bool token_is(const TokenList *t, int i, const char *s) { return i < t->count && t->items[i].len == strlen(s) && !memcmp(t->items[i].text, s, t->items[i].len); }
-static void put_word(Arena *arena, TokenList *out, const Token *at, TokenKind k, const char *s) { Token t = *at; t.kind = k; t.text = arena_strdup(arena, s); t.len = strlen(s); APPENDTO(arena, out->items, out->count, t); }
+static void put_word(Arena *arena, TokenList *out, const Token *at, TokenKind k, const char *s) { Token t = *at; t.kind = k; t.text = arena_strdup(arena, s); t.len = strlen(s); put(arena, out, t); }
 static int task_name(Arena *arena, const TokenList *in, int i, TokenList *out) {  /* what follows `tokio::`; the next token */
     const Token *at = &in->items[i]; bool more = in->items[i + 1].kind == TOK_COLONCOLON;
     if (token_is(in, i, "time") && more && in->items[i + 2].kind == TOK_LBRACE) {  /* `time::{self, Duration}` */
         put_word(arena, out, at, TOK_IDENT, "task");
         do {
-            ++i; APPENDTO(arena, out->items, out->count, in->items[i]);
+            ++i; put(arena, out, in->items[i]);
             if (token_is(in, i, "self") && in->items[i + 1].kind != TOK_AS) { put_word(arena, out, at, TOK_AS, "as"); put_word(arena, out, at, TOK_IDENT, "time"); }
         } while (in->items[i].kind != TOK_RBRACE && in->items[i].kind != TOK_EOF);
         return i + 1;
     }
     if (token_is(in, i, "sync") || token_is(in, i, "task") || (token_is(in, i, "time") && more)) put_word(arena, out, at, TOK_IDENT, "task");
     else if (token_is(in, i, "time")) { put_word(arena, out, at, TOK_IDENT, "task"); put_word(arena, out, at, TOK_AS, "as"); put_word(arena, out, at, TOK_IDENT, "time"); }
-    else if (token_is(in, i, "process") || token_is(in, i, "fs") || token_is(in, i, "io")) APPENDTO(arena, out->items, out->count, *at);
-    else { put_word(arena, out, at, TOK_IDENT, "task"); put_word(arena, out, at, TOK_COLONCOLON, "::"); APPENDTO(arena, out->items, out->count, *at); }
+    else if (token_is(in, i, "process") || token_is(in, i, "fs") || token_is(in, i, "io")) put(arena, out, *at);
+    else { put_word(arena, out, at, TOK_IDENT, "task"); put_word(arena, out, at, TOK_COLONCOLON, "::"); put(arena, out, *at); }
     return i + 1;
 }
 static const TokenList *task_names(Arena *arena, const TokenList *in) {
     bool any = false;
     for (int i = 0; i + 2 < in->count && !any; ++i) any = in->items[i].kind == TOK_IDENT && (token_is(in, i, "tokio") || token_is(in, i, "async_runtime"));
     if (!any) return in;
-    TokenList *out = arena_alloc(arena, sizeof(*out)); *out = *in; out->items = NULL; out->count = 0;
+    TokenList *out = arena_alloc(arena, sizeof(*out)); *out = *in; room(arena, out, in->count);
     for (int i = 0; i < in->count;) {
         const Token *t = &in->items[i];
         bool root = t->kind == TOK_IDENT && !(i && in->items[i - 1].kind == TOK_DOT) && i + 2 < in->count && in->items[i + 1].kind == TOK_COLONCOLON;
         if (root && token_is(in, i, "tauri") && token_is(in, i + 2, "async_runtime")) { put_word(arena, out, t, TOK_IDENT, "std"); put_word(arena, out, t, TOK_COLONCOLON, "::"); put_word(arena, out, t, TOK_IDENT, "task"); i += 3; continue; }
-        if (!root || !token_is(in, i, "tokio") || token_is(in, i + 2, "main") || token_is(in, i + 2, "test")) { APPENDTO(arena, out->items, out->count, *t); ++i; continue; }
-        put_word(arena, out, t, TOK_IDENT, "std"); APPENDTO(arena, out->items, out->count, in->items[i + 1]); i += 2;
+        if (!root || !token_is(in, i, "tokio") || token_is(in, i + 2, "main") || token_is(in, i + 2, "test")) { put(arena, out, *t); ++i; continue; }
+        put_word(arena, out, t, TOK_IDENT, "std"); put(arena, out, in->items[i + 1]); i += 2;
         if (in->items[i].kind != TOK_LBRACE) { i = task_name(arena, in, i, out); continue; }
         int deep = 0;
         do {
             TokenKind k = in->items[i].kind; bool first = deep == 1 && (in->items[i - 1].kind == TOK_LBRACE || in->items[i - 1].kind == TOK_COMMA);
             if (first && k == TOK_IDENT) { i = task_name(arena, in, i, out); continue; }
-            deep += k == TOK_LBRACE ? 1 : k == TOK_RBRACE ? -1 : 0; APPENDTO(arena, out->items, out->count, in->items[i]); ++i;
+            deep += k == TOK_LBRACE ? 1 : k == TOK_RBRACE ? -1 : 0; put(arena, out, in->items[i]); ++i;
         } while (deep && i < in->count);
     }
     return out;
@@ -3141,13 +3147,13 @@ static const TokenList *serde_calls(Arena *arena, const TokenList *in) {
     if (!any) return in;
     for (int i = 1; i < in->count; ++i) for (int q = 0; q < N; ++q)
         if (as[q].text && in->items[i - 1].kind == TOK_FN && in->items[i].len == as[q].len && !memcmp(in->items[i].text, as[q].text, as[q].len)) as[q].text = NULL;
-    TokenList *out = arena_alloc(arena, sizeof(*out)); *out = *in; out->items = NULL; out->count = out->cap = 0; bool use = false;
+    TokenList *out = arena_alloc(arena, sizeof(*out)); *out = *in; room(arena, out, in->count); bool use = false;
     for (int i = 0; i < in->count; ++i) {
         const Token *t = &in->items[i]; int is = -1; use = t->kind == TOK_USE || (use && t->kind != TOK_SEMI);
         TokenKind before = i ? in->items[i - 1].kind : TOK_EOF, after = i + 1 < in->count ? in->items[i + 1].kind : TOK_EOF;
         if (t->kind == TOK_IDENT && !use && before != TOK_DOT && before != TOK_COLONCOLON && (after == TOK_LPAREN || after == TOK_COLONCOLON))
             for (int q = 0; q < N; ++q) if (as[q].text && t->len == as[q].len && !memcmp(t->text, as[q].text, t->len)) is = q;
-        if (is < 0) { APPENDTO(arena, out->items, out->count, *t); continue; }
+        if (is < 0) { put(arena, out, *t); continue; }
         put_word(arena, out, t, TOK_IDENT, "serde_json"); put_word(arena, out, t, TOK_COLONCOLON, "::"); put_word(arena, out, t, TOK_IDENT, fns[is]);
     }
     return out;
@@ -3160,8 +3166,8 @@ static const TokenList *serde_names(Arena *arena, const TokenList *in) {
         const Token *t = &in->items[i]; bool some = false;
         if (i > 1 && i + 1 < in->count && t->kind == TOK_IDENT && in->items[i - 1].kind == TOK_COLONCOLON && in->items[i + 1].kind == TOK_COLONCOLON && token_is(in, i - 2, "serde_json") && !(i > 2 && in->items[i - 3].kind == TOK_DOT))
             for (int k = 0; k < 6; ++k) some |= token_is(in, i, mods[k]);
-        if (some && !out) { out = arena_alloc(arena, sizeof(*out)); *out = *in; out->items = NULL; out->count = out->cap = 0; for (int k = 0; k < i; ++k) APPENDTO(arena, out->items, out->count, in->items[k]); }
-        if (some) ++i; else if (out) APPENDTO(arena, out->items, out->count, *t);
+        if (some && !out) { out = arena_alloc(arena, sizeof(*out)); *out = *in; room(arena, out, in->count); for (int k = 0; k < i; ++k) put(arena, out, in->items[k]); }
+        if (some) ++i; else if (out) put(arena, out, *t);
     }
     return serde_calls(arena, out ? out : in);
 }
