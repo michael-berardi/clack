@@ -1084,7 +1084,10 @@ static bool name_gone(CG *g,Text holder) {
 /* The names since `scope` end here: nothing that stays may rest on one of them. `all`: the value at hand, of type t, is all that stays. */
 static void lends_end(CG *g,Binding *scope,int born,Text t,Span at,bool all) {
     if (g->lends && (!t || empty(t) || !points(g,t))) lent_to(g,NULL);
-    if (g->lends) for (Binding *b=g->vars;b && b!=scope;b=b->next) for (struct Lend *l=g->lends;l;l=l->next) {
+    bool own=true;  /* the value at hand, and not what is around a `?` or `return` in it: that is never done then */
+    if (g->lends) for (Binding *b=g->vars;b && b!=scope;own=true,b=b->next) for (struct Lend *l=g->lends;l;l=l->next) {
+        if (l==g->lends_from) own=false;
+        if (all && !own && !l->holder) continue;
         if (!l->root || !eq(l->root,b->val.code)) continue;
         if (name_gone(g,l->holder)) { l->root=NULL; continue; }
         bool stays=!l->holder;
@@ -1092,7 +1095,10 @@ static void lends_end(CG *g,Binding *scope,int born,Text t,Span at,bool all) {
         if (stays) error(g,at,fmt(g,"`%s` is a copy that ends here, and a reference to it would stay: write `&` and the place it comes from, or `.clone()`",b->name));
         if (!all) l->root=NULL;
     }
-    for (struct Lend *l=g->lends;l;l=l->next) if (l->root && l->born>born) {
+    own=true;
+    for (struct Lend *l=g->lends;l;l=l->next) {
+        if (l==g->lends_from) own=false;
+        if (!l->root || l->born<=born || (all && !own && !l->holder)) continue;
         if (name_gone(g,l->holder)) { l->root=NULL; continue; }
         bool stays=!l->holder;
         if (!stays && !all) { stays=true; for (Binding *h=g->vars;h && h!=scope;h=h->next) if (eq(h->val.code,l->holder)) stays=false; }
@@ -4885,8 +4891,9 @@ static Value try_expr(CG *g,Expr *e) {
         if (b && (result(b->ret) || option(b->ret))) context=b->ret;
     }
     if (is_found(g,sub)) context="Option<usize>";  /* not the position, or -1 */
+    struct Lend *from=g->lends_from; g->lends_from=g->lends;
     Value x=expr(g,sub,context);
-    if (!result(x.type) && !option(x.type)) return x;
+    if (!result(x.type) && !option(x.type)) { g->lends_from=from; return x; }
     bool opt=option(x.type);
     line(g,"if (!%s.%s) {",x.code,opt?"is_some":"is_ok"); g->indent++;
     Drop *mark=g->drops; bool dead=g->dead;
@@ -4905,7 +4912,7 @@ static Value try_expr(CG *g,Expr *e) {
         }
         do_return(g,fail);
     } else line(g,"clack_panic(\"propagation outside Option or Result\", %s);",loc(g,e));
-    leave(g,mark); g->dead=dead;
+    leave(g,mark); g->dead=dead; g->lends_from=from;
     g->indent--; line(g,"}");
     Text t=arg(g,x.type,0);
     Value payload=empty(t)?unit():owned_by(x,val(t,fmt(g,"%s.%s",x.code,opt?"val":"ok")));
@@ -5135,9 +5142,10 @@ static Value expr_here(CG *g,Expr *e,Text want) {
     }
     case EXPR_RETURN: {
         Expr *sub=operand(e); if (!sub) sub=e->tail_expr;
+        struct Lend *from=g->lends_from; g->lends_from=g->lends;
         Value x=eval(g,sub,g->ret);
         if (sub && sub->kind==EXPR_IDENT) x=given_up(g,x);
-        do_return(g,x); return unit();
+        do_return(g,x); g->lends_from=from; return unit();
     }
     case EXPR_BREAK:case EXPR_CONTINUE: {
         struct Jump *to=g->jumps; bool inner=true;  /* C's own `break` leaves only the innermost loop */
