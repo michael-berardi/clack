@@ -591,6 +591,7 @@ static TypeExpr *library_result(Lower *l,TypeExpr *on,const char *n) {
     }
     if (hole(of,LIBRARY) || (eq(of->name,"Json") && (eq(n,"get") || eq(n,"at") || !strncmp(n,"unwrap",6) || eq(n,"expect")))) return of;
     if (eq(of->name,"Vec") && (eq(n,"remove") || eq(n,"swap_remove"))) return element_type(l,of);
+    if (eq(of->name,"Vec") && (eq(n,"join") || eq(n,"concat"))) { TypeExpr *one=behind_refs(element_type(l,of)); if (one && one->kind==TY_NAMED && (eq(one->name,"String") || eq(one->name,"str"))) return new_type(l,TY_NAMED,"String",NULL); }
     for (int i=0;own[i];i++) if (eq(n,own[i])) return new_type(l,TY_INFER,LIBRARY,NULL);
     if (eq(n,"clone") || (eq(of->name,"Vec") && (eq(n,"slice") || eq(n,"alias__")))) return on->kind==TY_REF?on->inner:on;
     if (eq(n,"into_iter")) return on;

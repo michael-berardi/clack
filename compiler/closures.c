@@ -1827,7 +1827,7 @@ static bool expand_ready(const ClosureEnv *v,Expr *e) {
         for (int j=0;j<m->items[i]->method_count;j++) {
             Item *it=m->items[i]->methods[j]; if (!eq(it->name,n) || it->param_count!=e->arg_count+1) continue;
             if (g) { if (!eq(want,"String")) return false; e->args[e->arg_count-1]=g; }
-            return put_in(v,x,e,it,NULL,refers,true);
+            return put_in(v,x,e,it,!known && eq(want,"String")?"String":NULL,refers,true);
         }
     }
     return false;
@@ -1858,6 +1858,12 @@ static bool expand_taker(const ClosureEnv *v,Expr *e) {
     Item *f=v->taker(v->sema,e,&self,&refers);
     if (!f) return false;
     return put_in(v,start(v,e),e,f,self,refers,false);
+}
+/* What such a method cuts a part of is a text. Where nobody says so of a name, the borrow checker would take the part for a copy that ends here. */
+static TypeExpr *text_self(X *x,Expr *e,const char *self) {
+    static const char *const parts[]={"matches","strip_prefix","strip_suffix","trim_start_matches","trim_end_matches","trim_matches",NULL};
+    if (!self || !eq(self,"String") || !plain_ident(receiver(e)) || !one_of(e->method_name,parts)) return NULL;
+    TypeExpr *t=arena_alloc(x->a,2*sizeof(*t)); memset(t,0,2*sizeof(*t)); t[1]=(TypeExpr){.kind=TY_NAMED,.name="String",.span=x->at}; t[0]=(TypeExpr){.kind=TY_REF,.span=x->at,.inner=&t[1]}; return t;
 }
 static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refers,bool library) {
     int off=e->kind==EXPR_METHOD_CALL && f->param_count && f->params[0].is_self; const Subst *s=NULL;
@@ -1893,7 +1899,7 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
         } else {
             char *n=fresh(x,p->name); TypeExpr *t=p->type; x->self=self; t=copy_type(x,t); x->self=NULL;
             if (i<off && p->self_ref) a=un(x,TOK_AMP,refers?un(x,TOK_STAR,a,false):a,p->self_mut);
-            let(x,n,p->is_mut && !p->self_ref,t && t->kind!=TY_INFER && !(library && i<off)?t:NULL,a); x->cur->stmts[x->cur->stmt_count-1]->whole=true; to=id(x,n);  /* what is made for an argument lasts as long as the statement with the call, as in Rust */
+            let(x,n,p->is_mut && !p->self_ref,library && i<off?text_self(x,e,self):t && t->kind!=TY_INFER?t:NULL,a); x->cur->stmts[x->cur->stmt_count-1]->whole=true; to=id(x,n);  /* what is made for an argument lasts as long as the statement with the call, as in Rust */
         }
         *one=(Subst){p->name,to,s,false}; s=one;
     }
