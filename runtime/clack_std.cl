@@ -2301,7 +2301,7 @@ impl<T> Arc<T> {
     fn sole__(a: &Arc<T>) -> bool { a.v.is_empty() }
     pub fn ptr_eq(a: &Arc<T>, b: &Arc<T>) -> bool { a.v.len() == b.v.len() }
     pub fn downgrade(a: &Arc<T>) -> Weak<T> { Weak { v: a.v.alias__() } }
-    pub fn get_mut(a: &mut Arc<T>) -> Option<&mut T> { if Arc::sole__(a) { Some(&mut a.v[0]) } else { None } }
+    pub fn get_mut(a: &mut Arc<T>) -> Option<&mut T> { let one = Arc::sole__(a); if one { Some(&mut a.v[0]) } else { None } }
     pub fn try_unwrap(a: Arc<T>) -> Result<T, Arc<T>> { if a.v.is_empty() { return Err(a); } let mut b = a; Ok(b.v.remove(0)) }
     pub fn into_inner(a: Arc<T>) -> Option<T> { if a.v.is_empty() { return None; } let mut b = a; Some(b.v.remove(0)) }
 }
