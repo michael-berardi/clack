@@ -1,0 +1,4 @@
+pub(crate) struct Row { pub a: i64 }
+struct Signal { n: i64 }
+impl Signal { fn new() -> Signal { Signal { n: 1 } } }
+pub fn go() -> i64 { let s = Signal::new(); let r = Row { a: 2 }; s.n + r.a }

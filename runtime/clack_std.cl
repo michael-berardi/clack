@@ -62,7 +62,6 @@ extern "C" {
     #[axiom] fn clack_std_fs_write_text(p: &str, s: &str) -> i64;
     #[axiom] fn clack_std_pure_until(from: &[u8], at: usize, to: usize, end: u8, out: &mut Vec<u8>) -> usize;
     #[axiom] fn clack_std_pure_append(out: &mut Vec<u8>, b: &[u8]);
-    #[axiom] fn clack_std_pure_place(at: *const u8) -> usize;
     #[axiom] fn clack_std_pure_see(b: &[u8], at: usize, to: usize) -> Vec<u8>;
     #[axiom] fn clack_std_pure_see_text(s: &str, at: usize) -> Vec<u8>;
     #[axiom] fn clack_std_buf_see(b: i64, out: &mut Vec<u8>) -> i64;
@@ -927,6 +926,16 @@ impl<W: Write> Write for Box<W> {
     fn write_all(&mut self, b: &[u8]) -> Result<(), Error> { (**self).write_all(b) }
     fn write_str(&mut self, s: &str) -> Result<(), Error> { (**self).write_str(s) }
     fn flush(&mut self) -> Result<(), Error> { (**self).flush() }
+}
+// A `&mut [u8]` is written over from its start on, and goes on behind that.
+impl Write for &mut [u8] {
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> {
+        let all = mem__take(self); let n = std__least(all.len(), b.len()); let (now, rest) = all.split_at_mut(n);
+        for i in 0..n { now[i] = b[i]; }
+        *self = rest;
+        Ok(n)
+    }
+    fn flush(&mut self) -> Result<(), Error> { Ok(()) }
 }
 impl Write for Vec<u8> {
     fn write(&mut self, b: &[u8]) -> Result<usize, Error> { clack_std_pure_append(self, b); Ok(b.len()) }
@@ -3138,12 +3147,6 @@ impl Debug for Utf8Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtErr
 impl Error for Utf8Error {}
 pub fn str__from_utf8(b: &[u8]) -> Result<String, Utf8Error> { let at = clack_std_pure_utf8_to(b); if at == b.len() { Ok(clack_std_pure_text(b)) } else { Err(Utf8Error { at: at, more: clack_std_pure_utf8_more(b, at) }) } }
 
-//@mod std::boxed
-// A value that nobody drops: it is there as long as the program runs.
-pub fn boxed__leak<T>(b: Box<T>) -> &'static mut T {
-    let mut kept: Vec<T> = Vec::new(); kept.push(*b); let at = unsafe { clack_std_pure_place(kept.as_ptr().cast()) }; kept.forget__();
-    let all: &'static mut [T] = unsafe { std::slice::from_raw_parts_mut(at as *mut T, 1) }; &mut all[0]
-}
 //@mod std::mem
 pub fn mem__swap<T>(a: &mut T, b: &mut T) { swap__(a, b); }
 pub fn mem__replace<T>(a: &mut T, b: T) -> T { let mut x = b; swap__(a, &mut x); x }

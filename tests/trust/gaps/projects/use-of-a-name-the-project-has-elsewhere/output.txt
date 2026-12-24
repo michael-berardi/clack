@@ -1,0 +1,12 @@
+3
+15
+[5, 5]
+[4, 4]
+Gone
+Unknown("one")
+Dead(3)
+Gone
+Live(6)
+Unknown("big")
+Unknown Known(3)
+Unknown("x") Live(2) Gone

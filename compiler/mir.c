@@ -678,7 +678,7 @@ static int behind_field(Lower *,Expr *);
 static void never_mut(Lower *l,Expr *written,Expr *place) {
     bool through; int root=place_root(l,place,&through); if (root<0 || through || l->f->ast_item->generic_count || l->d->error_count) return;
     MirLocal *v=&l->f->locals[root]; TypeExpr *t=full_type(l,root);
-    if (written->span.start==place->span.start) return;  /* `v.iter_mut()` and the like: nobody wrote a `&mut` */
+    if (written->span.start==place->span.start && !written->in_place) return;  /* `v.iter_mut()` and the like: nobody wrote a `&mut` */
     if (v->is_mut || v->window || v->view || v->lent || v->pointer || v->keeps || is_ref(l,root) || !t || t->kind==TY_REF || t->kind==TY_INFER || (t->name && !strncmp(t->name,"refmut_",7)) || strpbrk(v->name,"'%") || strstr(v->name,"__") || behind_field(l,place)>0) return;
     diag_add(l->d,DIAG_ERROR,"CL3008",place->span,"`&mut` of what is not `mut`","Use let mut or a mutable reference.");
 }
@@ -1201,7 +1201,7 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
             if (p->kind==PAT_SLICE) project->part=NULL;
             TypeExpr *whole=full_type(l,value);
             if (value>=0 && e->window && !(p->kind==PAT_SLICE && (p->subpats[i]->kind==PAT_REST || (p->subpats[i]->kind==PAT_AT && p->subpats[i]->subpats[0]->kind==PAT_REST)))) l->f->locals[field].window=true;
-            if (p->kind==PAT_SLICE && p->subpats[i]->kind==PAT_AT && p->subpats[i]->has_rest) {  /* it refers to the list, as `&v[1..]` does */
+            if (p->kind==PAT_SLICE && p->subpats[i]->kind==PAT_AT && p->subpats[i]->has_rest && !(whole && whole->kind==TY_REF && whole->is_mut)) {  /* it refers to the list, as `&v[1..]` does */
                 TypeExpr *each=element_type(l,whole),*rest=each?new_type(l,TY_REF,NULL,new_type(l,TY_SLICE,NULL,each)):NULL; project->bin_op=TOK_DOTDOT;
                 l->f->locals[field].type_name="&Vec"; l->f->locals[field].is_copy=true; typed(l,field,rest);
                 int named=local(l,p->subpats[i]->name,"&Vec",p->subpats[i]->span,false,false); l->f->locals[named].is_copy=true; transfer(l,named,field,e); continue;
@@ -1587,6 +1587,13 @@ static char *field_path(Lower *l,Expr *e) {
     return path;
 }
 static char *numbered(Lower *l,int i) { char *n=arena_alloc(l->a,12); snprintf(n,12,"%d",i); return n; }
+/* What makes a list longer or shorter: a `Vec` has it, a part of one or an array does not. */
+bool clack_only_vec(const char *n) {
+    static const char *const those[]={"push","pop","pop_if","clear","reserve","reserve_exact","shrink_to","shrink_to_fit","capacity","truncate","append","insert","remove","swap_remove","extend","extend_from_slice","extend_from_within","extend_from_within__",
+        "resize","resize_with","retain","retain_mut","dedup","dedup_by","dedup_by_key","drain","drain__","splice","splice__","extract_if","extract_if__","split_off","leak",NULL};
+    for (int i=0;those[i];i++) if (eq(n,those[i])) return true;
+    return false;
+}
 bool clack_mutates_receiver(const char *n) {
     static const char *const methods[]={"push","push_str","write_fmt","pop","insert","set","remove","clear","append",
         "extend","sort","sort_unstable","swap_remove","reverse","truncate","resize","reserve","swap","get_mut","iter_mut","as_mut_slice","forget__","get_or_insert_with","get_or_insert",NULL};
@@ -2408,7 +2415,14 @@ static int lower_any(Lower *l,Expr *e) {
         return dst;
     case EXPR_UNARY: case EXPR_CAST: case EXPR_FIELD: case EXPR_TRY: {
         Expr *from=e->callee?e->callee:operand(e),*cut=NULL;
-        if (e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref && list_cut(l,from)) {  /* `&v[a..b]` lends v, as `&v[a]` does */
+        if (e->kind==EXPR_UNARY && e->op==TOK_AMP && from && from->of_range && !list_cut(l,from)) {  /* what it is a part of, says what that gives */
+            Expr *of=from->callee?from->callee:from->lhs;
+            if (untold(ty(of)) && !(of->full && complete(of->full)) && !(of->known && complete(of->known)) && !place_type(l,of)) {
+                int made=lower(l,of); if (!open_block(l)) return -1;
+                if (made>=0) { l->done=of; l->done_x=made; if (complete(full_type(l,made))) of->full=full_type(l,made); }
+            }
+        }
+        if (e->kind==EXPR_UNARY && e->op==TOK_AMP && (!e->is_mut_ref || e->in_place) && list_cut(l,from)) {  /* `&v[a..b]` lends v, as `&v[a]` does */
             cut=arena_alloc(l->a,sizeof(*cut)); *cut=(Expr){.kind=EXPR_INDEX,.span=from->span,.lhs=innermost(l,in_text(from->callee?from->callee:from->lhs)),.rhs=from->arg_count?from->args[0]:NULL,.resolved_type=from->resolved_type};
             x=lower(l,cut->lhs); for (int i=0;i<from->arg_count && open_block(l);i++) lower(l,from->args[i]);
         }
@@ -2437,11 +2451,11 @@ static int lower_any(Lower *l,Expr *e) {
             if (l->here) finish_here(l,out,e); else finish(l,out,e);
             l->b=ok;
         }
-        if (e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref) { changes(l,operand(e),false); never_mut(l,e,operand(e)); }
+        if (e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref) { Expr *of=cut?cut:operand(e); changes(l,of,false); never_mut(l,e,of); }
         MirOp op=e->op==TOK_AMP?(e->is_mut_ref?MIR_BORROW_MUT:MIR_BORROW_SHARED):MIR_UNOP;
         TypeExpr *of=full_type(l,x),*result=NULL;
         if (cut) of=behind_refs(of);
-        if (e->in_place && of && of->kind==TY_REF) of=of->inner;
+        if (e->in_place && cut && element_type(l,of)) of=new_type(l,TY_SLICE,NULL,element_type(l,of));  /* it cannot grow */
         if (op!=MIR_UNOP) { result=new_type(l,TY_REF,NULL,or_unsaid(l,of)); result->is_mut=e->is_mut_ref; }
         else if (dereference(e)) { result=of && of->kind==TY_REF?of->inner:of; if (result==of && of && of->raw && !l->d->error_count) clack_no_star(l->d,e); }
         else if (e->kind==EXPR_FIELD) result=field_type(l,of,name(e));
@@ -2480,6 +2494,7 @@ static int lower_any(Lower *l,Expr *e) {
             else if (place && place->of_range && x>=0 && of_text(place,l->f->locals[x].type_name)) {  /* `&s[a..b]` is a text of its own here, as `s.trim()` is */
                 return x;
             }
+            else if (clack_empty_list(place)) x=-1;  /* also a `&mut []`: there is nothing in it to change */
             else if (op==MIR_BORROW_SHARED && (l->f->ast_item->for_static || clack_constant(place) || clack_lasts(l->s,cut?cut->lhs:place,names_local,l))) x=-1;  /* `&0` is there as long as the program runs, as in Rust */
             else x=kept_here(l,x,place);
             if (lent_dyn) kind=TOK_STAR;  /* as `&mut *x` */
@@ -2501,7 +2516,7 @@ static int lower_any(Lower *l,Expr *e) {
         return dst;
     }
     case EXPR_CALL: case EXPR_METHOD_CALL: case EXPR_MACRO_CALL: x=lower_call(l,e,want); if (x>=0) task_type(l,e,x);
-        if (x>=0 && e->kind==EXPR_CALL && e->known && (eq(call_name(e),"raw_list__") || eq(call_name(e),"raw_slice__") || eq(call_name(e),"one_slice__") || eq(call_name(e),"for_good__"))) typed(l,x,e->known);
+        if (x>=0 && e->kind==EXPR_CALL && e->known && (eq(call_name(e),"raw_list__") || eq(call_name(e),"raw_slice__") || eq(call_name(e),"one_slice__") || eq(call_name(e),"to_change__") || eq(call_name(e),"for_good__"))) typed(l,x,e->known);
         return x;
     case EXPR_UNSAFE: l->f->unsafe_count++; emit(l,MIR_UNSAFE_MARK,-1,-1,-1,e);
         if (e->stmt_count || e->tail_expr) return lower_block(l,e,want);
@@ -2567,8 +2582,7 @@ typedef enum { FREE, BORROWED_SHARED, BORROWED_MUT } Loan;
  * way from the origin, whatever references lie before it. For a place outside this function it is what that field refers to.
  * `at`: the holder is a struct or a tuple, or refers to one, and has the loan in this field. `exact`: the loan is of the origin
  * itself and not perhaps of something further inside, so that a field of the one is that field of the other. */
-/* `item`: of one of the things that a loop hands out, each only once, so that two of these never meet. */
-typedef struct { int origin,next; Loan kind; bool through,read_only,exact,item; int depth,part,at; } LoanNode;
+typedef struct { int origin,next; Loan kind; bool through,read_only,exact; int depth,part,at; } LoanNode;
 typedef struct { Status status; int loans; uint64_t out; /* what was taken out of it: bit 0 all of it, bit n its n-th field */ } Place;
 enum { DEEPEST=8 };
 /* The ways a whole list changes. */
@@ -2717,10 +2731,10 @@ static void enqueue(Borrow *bc,int b,Place *p) {
 }
 static bool same_loan(LoanNode a,LoanNode b) {
     return a.origin==b.origin && a.next==b.next && a.kind==b.kind && a.through==b.through && a.read_only==b.read_only && a.depth==b.depth &&
-        a.exact==b.exact && a.item==b.item && a.part==b.part && a.at==b.at;
+        a.exact==b.exact && a.part==b.part && a.at==b.at;
 }
 static int slot_of(Borrow *bc,LoanNode n) {
-    uint32_t h=(uint32_t)n.origin*2654435761u^(uint32_t)n.next*40503u^((uint32_t)n.kind<<4|(uint32_t)n.depth<<8|(uint32_t)n.through<<1|(uint32_t)n.read_only)*2246822519u^((uint32_t)n.part<<9^(uint32_t)n.at<<1^(uint32_t)n.exact^(uint32_t)n.item<<30)*3266489917u;
+    uint32_t h=(uint32_t)n.origin*2654435761u^(uint32_t)n.next*40503u^((uint32_t)n.kind<<4|(uint32_t)n.depth<<8|(uint32_t)n.through<<1|(uint32_t)n.read_only)*2246822519u^((uint32_t)n.part<<9^(uint32_t)n.at<<1^(uint32_t)n.exact)*3266489917u;
     int at=(int)((h^h>>15)&(uint32_t)(bc->table_cap-1));
     while (bc->table[at] && !same_loan(bc->nodes[bc->table[at]],n)) at=(at+1)&(bc->table_cap-1);
     return at;
@@ -2730,7 +2744,7 @@ static int include(Borrow *bc,int set,LoanNode n) {
     for (int i=set;i;i=bc->nodes[i].next) {
         LoanNode o=bc->nodes[i];
         if (o.origin==n.origin && o.kind>=n.kind && o.through<=n.through && o.read_only<=n.read_only && o.depth==n.depth &&
-            (!o.part || o.part==n.part) && (!o.at || o.at==n.at) && o.exact<=n.exact && o.item<=n.item) return set;
+            (!o.part || o.part==n.part) && (!o.at || o.at==n.at) && o.exact<=n.exact) return set;
     }
     n.next=set;
     if (2*bc->node_count>=bc->table_cap) {
@@ -2781,12 +2795,6 @@ static int mapped(Borrow *bc,int set,Change how) {
         if (i<old_cap) done[i]=out+1;
     }
     return out;
-}
-/* The same loans for one of the things that a loop goes through. */
-static int as_items(Borrow *bc,int set) {
-    int all=0;
-    for (;set;set=bc->nodes[set].next) { LoanNode n=bc->nodes[set]; n.item=n.item || (n.kind==BORROWED_MUT && !n.read_only); all=include(bc,all,n); }
-    return all;
 }
 /* The loans of a shared reference to what these were borrowed for. */
 static int for_reading(Borrow *bc,int set) { return mapped(bc,set,FOR_READING); }
@@ -3086,13 +3094,6 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
     bool library=library_method(bc->l,e,call->str_val);
     Item *known=called(bc,call);
     const unsigned char *keeps=kept_by(bc->all,bc->l->s,known);
-    /* Two arguments that both reach one place mutably, however each came by it. */
-    for (int i=0;i<count;i++) for (int j=i+1;j<count;j++)
-        for (int a=given[i].loans;a;a=bc->nodes[a].next) for (int b=given[j].loans;b;b=bc->nodes[b].next)
-            if (bc->nodes[a].kind==BORROWED_MUT && bc->nodes[b].kind==BORROWED_MUT && !(bc->nodes[a].item && bc->nodes[b].item) && bc->nodes[a].origin==bc->nodes[b].origin && overlap(bc,bc->nodes[a].part,bc->nodes[b].part) &&
-                !(bc->nodes[a].read_only && bc->nodes[b].read_only)) {
-                borrow_error(bc,bc->nodes[a].origin,call->span,3); return;
-            }
     if (e && !known && (e->kind==EXPR_MACRO_CALL || (e->kind==EXPR_CALL && constructor(bc->l,e,call->str_val)))) return;  /* it is put together, and nothing in it changed */
     for (int i=0;i<count;i++) {
         const char *t=bc->l->f->locals[given[i].place].type_name;
@@ -3297,7 +3298,6 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         } else if (z>=0 && x>=0 && in->op==MIR_NOP && (eq(in->str_val,"project") || eq(in->str_val,"next"))) {
             /* A pattern or a loop may bind references into x itself, or copies of what is in there. */
             value.loans=is_ref(bc->l,x)?inexact(bc,in->bin_op==TOK_AMP?read_out(bc,p[x].loans):p[x].loans):in_field(bc,p[x].loans,part,false);
-            if (eq(in->str_val,"next")) value.loans=as_items(bc,value.loans);
             if (f->locals[z].for_good) value.loans=0;
             else if (f->locals[z].window || in->bin_op==TOK_DOTDOT) value.loans=for_reading(bc,inexact(bc,is_ref(bc->l,x) || f->locals[x].window || f->locals[x].claims?p[x].loans:behind(bc,p[x].loans)));  /* it points into what x refers to */
             if (text_seen(bc->l,z)) value.loans=union_loans(bc,value.loans,for_reading(bc,inexact(bc,p[x].loans)));  /* it is a `&` in Rust, and `n.as_str()` of it lasts as long as that */

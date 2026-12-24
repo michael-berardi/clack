@@ -44,6 +44,7 @@
 - `<`, `<=`, `>` and `>=` on options, results, tuples and lists. `find`, `split`, `contains`, `starts_with` and `ends_with` take a list of characters.
 
 ### Changed
+- `s.as_bytes()` is a `&[u8]` into the text, as in Rust, and no copy. Where a `Vec<u8>` is wanted, write `s.as_bytes().to_vec()`.
 - HTTP connections use TLS 1.2 or newer, and an address with a control character or a space in it is refused.
 - **A `match` that can miss a value is refused** (`CL3004`). Tuples, numbers, text and lists were not checked, and the program stopped when no arm fitted. **Add `_` or the missing cases.**
 - **A `let` whose pattern does not always fit is refused.** `let Some(x) = o;` gave an empty value when `o` was `None`.
@@ -56,6 +57,9 @@
 - `to_uppercase` and `to_lowercase` change every letter that has another case. They changed only a to z. `to_upper` and `to_lower` still do.
 
 ### Fixed
+- `v.iter().take(2).chain(w)` left out all of `w`; so did `take_while`, `map_while`, `scan` and `zip` before a `chain`.
+- A trait implemented for `&T`, `&mut T` or `Box<T>` as well as for `T`: a method call takes the one that Rust takes, also in generic functions and through `dyn`.
+- A `&mut dyn Trait` can be returned, kept in a struct and given to a generic function.
 - An abort that came just before a `select!` began to wait was lost, and the task went on until one of its arms was over.
 - A program started with `process::pipe_spawn` held the pipes of those started before it, so that they never saw the end of their input.
 - A handle such as `sync::mutex_new()` can be used more than once in a task.

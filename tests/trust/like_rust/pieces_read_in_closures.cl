@@ -1,0 +1,1 @@
+fn main() { let a = vec![1; 6]; let mut out: Vec<Box<dyn Fn() -> i32 + '_>> = Vec::new(); for c in a.chunks(2) { out.push(Box::new(move || c[0])); } for (i, c) in a.chunks(4).enumerate() { out.push(Box::new(move || c[i])); } println!("{:?}", out.iter().map(|f| f()).sum::<i32>()); }

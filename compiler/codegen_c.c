@@ -387,7 +387,7 @@ static Text canon(CG *g, Text t) {
         for (Text s=t;*s;s++) if (*s!=' ') *q++=*s;
         *q=0; t=p;
     }
-    if (starts(t,"&mut")) t=t[4]=='['?fmt(g,"&%s",list_name(g,t+4)):fmt(g,"&%s",t+4);
+    if (starts(t,"&mut")) t=fmt(g,"&%s",t+4);
     if (t[0]=='&' && t[1]=='[' && strchr(t,';')) t=fmt(g,"&%s",list_name(g,t+1));
     if (string(t)) return "String";
     if (eq(t,"Self") && g->owner) return g->owner;
@@ -466,7 +466,7 @@ static Text type(CG *g, TypeExpr *t) {
     if (t->kind==TY_INFER) return NULL;
     if (t->kind==TY_REF) {
         if (t->inner && eq(t->inner->name,"str")) return "String";
-        if (!t->is_mut && t->inner && t->inner->kind==TY_SLICE) { Text one=type(g,t->inner->inner); return fmt(g,"&[%s]",one?one:"_"); }
+        if (t->inner && t->inner->kind==TY_SLICE) { Text one=type(g,t->inner->inner); return fmt(g,"&[%s]",one?one:"_"); }
         Text inner=type(g,t->inner);
         return fmt(g,"&%s",inner?inner:"_");
     }
@@ -1144,7 +1144,8 @@ static Value reform(CG *g,Value x,Text t,Expr *e) {
     out.given=given; return out;
 }
 /* The type of a variable that may be set again, or of what the arms of a branch give: a `&` to a list is kept by value there. */
-static Text as_kept(CG *g,Expr *e,Text t) { return e && list_pointer(t) && clack_reach(e)==REACH_SHARED?slice_of(g,t):t; }
+static bool mut_slice(const TypeExpr *t) { while (t && t->kind==TY_INFER && t->inner) t=t->inner; return t && t->kind==TY_REF && t->is_mut && t->inner && t->inner->kind==TY_SLICE; }
+static Text as_kept(CG *g,Expr *e,Text t) { return e && list_pointer(t) && (clack_reach(e)==REACH_SHARED || mut_slice(e->full) || mut_slice(e->known))?slice_of(g,t):t; }
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (empty(x.type) && t && *t=='&' && t[1]!='&' && empty(t+1)) return val(t,"((uint8_t *)(uintptr_t)\"\")");  /* there is nothing to read there */
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
@@ -2263,6 +2264,10 @@ static Value named(CG *g,Expr *e,Text want) {
         Value x=n==full && !e->names_item?lookup(g->vars,n):(Value){0};  /* a path names an item, whatever variables there are */
         if (x.code) return x;
         Item *c=e->names_item || n==full?find(g->p->all_consts,g->p->const_count,n):NULL;
+        if (c && c->is_extern_c && !c->init_expr) {
+            Text t=type(g,c->value_type); if (!integer(t) && !floating(t) && !eq(t,"bool")) { error(g,e->span,"a variable of C is a number or an address here"); return unit(); }
+            line(g,"extern %s cl_c_%s __asm__(\"%s%s\");",ctype(g,t),c->name,eq(clack_cfg_os(),"macos")?"_":"",c->c_name); return val(t,fmt(g,"cl_c_%s",c->name));
+        }
         if (c && c->init_expr) {  /* a constant is worked out where it was written: no variable here can stand in for its names */
             return constant_value(g,c,want);
         }
@@ -2319,6 +2324,7 @@ static Value named(CG *g,Expr *e,Text want) {
         }
         g->lent_tmp=true; Value v=local(g,fmt(g,"&[%s]",of),fmt(g,"{ (uint8_t *)(%s), 1, 0, sizeof(%s) }",at,storage(g,of))); v.seen=1; return v;
     }
+    if (call && eq(n,"to_change__") && e->arg_count==1) return expr(g,e->args[0],NULL);
     if (call && eq(n,"for_good__") && e->arg_count==1) {
         Value x=expr(g,e->args[0],NULL),kept=local(g,x.type,transfer(g,x).code); Text of=elem(g,x.type); return val(fmt(g,"&%s",of),fmt(g,"((%s *)%s.data)",storage(g,of),kept.code));
     }
@@ -4800,7 +4806,7 @@ static Value unary(CG *g,Expr *e,Text want) {
         Value a=expr(g,sub,want); g->vars=save_vars;
         return a;
     }
-    if (e->op==TOK_AMP && !e->is_mut_ref && clack_empty_list(sub)) {
+    if (e->op==TOK_AMP && (!e->is_mut_ref || a_slice(want)) && clack_empty_list(sub)) {
         if (a_slice(want) && known(arg(g,want,0)) && !unsaid(want)) return default_of(g,e,want);
         Text t=want && *want=='&' && generic(want+1,"Vec") && known(arg(g,want+1,0))?want:NULL;
         if (!t) { Value a=expr(g,sub,NULL); t=fmt(g,"&%s",a.type); }
@@ -4810,11 +4816,11 @@ static Value unary(CG *g,Expr *e,Text want) {
         Text t=want && *want=='&' && known(want+1) && !unsaid(want+1) && !strchr(want,'$')?behind_type(g,want):type_of(g,sub);
         if (known(t) && !empty(t)) return val(fmt(g,"&%s",t),fmt(g,"(&%s)",lasting(g,sub,t,NULL)));
     }
-    if (e->op==TOK_AMP && !e->is_mut_ref && sub && sub->lent_cut) return cut_out(g,sub);
+    if (e->op==TOK_AMP && (!e->is_mut_ref || e->in_place) && sub && sub->lent_cut) return cut_out(g,sub);
     if (e->op==TOK_AMP && sub && sub->kind==EXPR_CALL && eq(last(path(g,sub->callee?sub->callee:sub->lhs)),"raw_list__")) {  /* what C has, and no copy of it */
         Value a=expr(g,sub,NULL); g->lent_tmp=true; return val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",a.code));
     }
-    if (e->in_place) { Value a=expr(g,sub,NULL); return val(fmt(g,"&%s",*a.type=='&'?behind_type(g,a.type):a.type),fmt(g,"&(%s)",a.code)); }
+    if (e->in_place) { error(g,e->span,"`&mut x[a..b]` is a part of a list; of a text there is none that can be changed"); return unit(); }
     bool plain=e->op==TOK_AMP && !e->is_mut_ref && clack_constant(sub);  /* `&5` where a `&u8` is wanted is a u8 */
     if (a_slice(want) && e->op==TOK_AMP) want=fmt(g,"&%s",behind_type(g,want));
     Value a=expr(g,sub,plain && want && *want=='&' && want[1]!='&' && !open_itself(want+1) && known(want+1)?want+1:e->op==TOK_AMP?plain && number_type(sub->resolved_type)?sub->resolved_type:NULL:want);
@@ -4956,7 +4962,8 @@ static Value expr_here(CG *g,Expr *e,Text want) {
     }
     case EXPR_ASSIGN:return assign(g,e);
     case EXPR_CAST: {
-        Value x=expr(g,operand(e),NULL);
+        Expr *of_=operand(e); Item *fn=(of_->kind==EXPR_IDENT || of_->kind==EXPR_PATH) && eq(of_->resolved_type,"fn")?function(g,path(g,of_)):NULL;
+        Value x=fn && fn->body?val("usize",fmt(g,"((size_t)&%s)",symbol(g,fn,NULL))):expr(g,of_,NULL);
         if (e->cast_type && e->cast_type->raw && (*x.type=='&' || string(x.type))) {  /* where C finds the value, the elements of a list or a text */
             if (!e->handed) error(g,e->span,"the address of a value can only be handed to a C function, right where it is called");
             Value of=deref(g,x);
@@ -5385,7 +5392,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     }
     if (fn->is_extern_c) own_params(g,fn);
     { int i=fn->param_count;
-      for (Binding *p=g->params;p;p=p->next) if (--i>=0 && fn->params[i].is_mut && fn->params[i].type && fn->params[i].type->kind==TY_REF && !fn->params[i].type->is_mut && list_pointer(p->val.type)) {
+      for (Binding *p=g->params;p;p=p->next) if (--i>=0 && fn->params[i].is_mut && fn->params[i].type && fn->params[i].type->kind==TY_REF && (!fn->params[i].type->is_mut || mut_slice(fn->params[i].type)) && list_pointer(p->val.type)) {
           Text n=fresh(g); line(g,"ClackVec %s = *%s;",n,p->val.code);
           p->val.type=slice_of(g,p->val.type); p->val.code=n; p->val.param=false;
       } }

@@ -651,29 +651,31 @@ typedef HANDLE Lock;
 #else
 typedef int Lock;
 #endif
-static bool cas_lock(const char *root, Lock *lock) {
+typedef enum { LOCK_ALONE, LOCK_SHARED, LOCK_TRY_ALONE } LockHow;
+static bool lock_file(const char *root, const char *name, LockHow how, Lock *lock) {
     char path[PATH_CAP];
-    if (!join(path, sizeof(path), root, ".clack.lock")) return false;
+    if (!join(path, sizeof(path), root, name)) return false;
 #ifdef _WIN32
     OVERLAPPED pos = {0};
     *lock = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (*lock == INVALID_HANDLE_VALUE) return false;
-    if (LockFileEx(*lock, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &pos)) return true;
+    if (LockFileEx(*lock, (how == LOCK_SHARED ? 0 : LOCKFILE_EXCLUSIVE_LOCK) | (how == LOCK_TRY_ALONE ? LOCKFILE_FAIL_IMMEDIATELY : 0), 0, 1, 0, &pos)) return true;
     CloseHandle(*lock);
 #else
     struct flock fl = {0};
-    fl.l_type = F_WRLCK;
+    fl.l_type = how == LOCK_SHARED ? F_RDLCK : F_WRLCK;
     fl.l_whence = SEEK_SET;
     *lock = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (*lock < 0) return false;
     do {
-        if (!fcntl(*lock, F_SETLKW, &fl)) return true;
+        if (!fcntl(*lock, how == LOCK_TRY_ALONE ? F_SETLK : F_SETLKW, &fl)) return true;
     } while (errno == EINTR);
     close(*lock);
 #endif
     return false;
 }
+static bool cas_lock(const char *root, Lock *lock) { return lock_file(root, ".clack.lock", LOCK_ALONE, lock); }
 
 static void cas_unlock(Lock lock) {
 #ifdef _WIN32
@@ -682,6 +684,20 @@ static void cas_unlock(Lock lock) {
     close(lock);
 #endif
 }
+
+/* A build links what it found in the cache, or what it put there, long after it looked: `clack cache gc` waits until no build
+ * is under way, and a build that begins meanwhile waits for it. */
+#define USE_LOCK ".clack.use"
+static Lock using;
+static int users;
+bool clack_cas_use(void) {
+    char root[PATH_CAP];
+    if (users) { ++users; return true; }
+    clack_cas_root(root, sizeof(root));
+    if (!*root || !clack_is_dir(root) || !lock_file(root, USE_LOCK, LOCK_SHARED, &using)) return false;  /* a cache that cannot be written is not emptied either */
+    users = 1; return true;
+}
+void clack_cas_leave(void) { if (users && !--users) cas_unlock(using); }
 
 #define RT_HEADER "clack_rt.h"
 #define RT_PCH RT_HEADER ".pch"  /* before 0.6 a cache could hold one */
@@ -964,6 +980,22 @@ static bool run_artifact(const char *name) {
     return n && (!id[n] || !strcmp(id + n, ".exe"));
 }
 
+/* `clack_run_<process>_<time>`: a program that `clack run` has built and is about to start, or has started. */
+static bool run_in_use(const char *name) {
+    char *end;
+    long pid = strtol(name + 10, &end, 10);
+    if (*end != '_' || pid <= 0) return false;
+#ifdef _WIN32
+    HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
+    if (!p) return false;
+    bool runs = WaitForSingleObject(p, 0) == WAIT_TIMEOUT;
+    CloseHandle(p);
+    return runs;
+#else
+    return !kill((pid_t)pid, 0) || errno != ESRCH;
+#endif
+}
+
 static void visit_entry(CasStats *stats, char *path, const char *name, Folder in, bool gc) {
     int64_t size;
     if (gc && left_behind(name) && plain_file(path, true)) { remove_all(path); return; }
@@ -999,7 +1031,7 @@ static void visit_entry(CasStats *stats, char *path, const char *name, Folder in
         keyed |= in == ALL_OURS || (in == PACKAGES && is_hex64(name));
         if ((!keyed && !(in == RUNS && run_artifact(name))) || !plain_file(path, false)) return;
         size = clack_file_size_bytes(path);
-        if (gc && remove(path)) return;
+        if (gc && ((!keyed && run_in_use(name)) || remove(path))) return;
     }
     ++stats->entry_count;
     if (size > 0) stats->total_bytes += size;
@@ -1040,10 +1072,14 @@ static CasStats walk_cache(bool gc) {
     CasStats stats = {0};
     clack_cas_root(stats.root_dir, sizeof(stats.root_dir));
     if (!*stats.root_dir || !clack_is_dir(stats.root_dir)) return stats;
-    Lock lock;
-    if (gc && !cas_lock(stats.root_dir, &lock)) { stats.entry_count = -1; return stats; }
+    Lock lock, all;
+    if (gc && !lock_file(stats.root_dir, USE_LOCK, LOCK_TRY_ALONE, &all)) {
+        fprintf(stderr, "clack: waiting for the builds that use this cache\n");
+        if (!lock_file(stats.root_dir, USE_LOCK, LOCK_ALONE, &all)) { stats.entry_count = -1; return stats; }
+    }
+    if (gc && !cas_lock(stats.root_dir, &lock)) { cas_unlock(all); stats.entry_count = -1; return stats; }
     walk_dir(&stats, stats.root_dir, ENTRIES, gc);
-    if (gc) cas_unlock(lock);
+    if (gc) { cas_unlock(lock); cas_unlock(all); }
     return stats;
 }
 

@@ -23,13 +23,15 @@ program() {
   cp "$f" "$tmp/f.cl"; "$clack" fmt "$tmp/f.cl" > /dev/null; one "$tmp/f.cl" "$dir/$name.txt" "$name after clack fmt"
 }
 checked=$tmp/checked; top=$tmp; count=0; jobs=()
-finish() { for j in ${jobs[@]+"${jobs[@]}"}; do wait "$j" || exit 1; done; jobs=(); }
+bad=0  # all are waited for, also when one failed: the others still use the cache that goes at the end
+finish() { for j in ${jobs[@]+"${jobs[@]}"}; do wait "$j" || bad=1; done; jobs=(); }
 for f in "$dir"/*.cl; do
   count=$((count + 1)); mkdir "$top/$count"
   ( trap - EXIT; tmp=$top/$count; program "$f" ) & jobs+=($!)
   if [ ${#jobs[@]} = 6 ]; then finish; fi
 done
 finish
+[ $bad = 0 ] || exit 1
 echo "ok   $count programs print what they print in Rust"
 count=0
 for f in "$dir"/refused/*.cl; do

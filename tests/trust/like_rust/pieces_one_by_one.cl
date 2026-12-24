@@ -1,0 +1,1 @@
+fn main() { let mut v = vec![0, 1, 2, 3]; let mut it = v.chunks_mut(2); let a = it.next().unwrap(); let b = it.next().unwrap(); a[0] = b[1]; std::mem::swap(&mut a[1], &mut b[0]); println!("{:?}", v); }

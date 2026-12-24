@@ -429,7 +429,7 @@ struct Expr {
     Expr *lhs;
     Expr *rhs;
     bool is_mut_ref;
-    bool in_place;          /* `&mut cut` of a `cut` that is `&v[a..b]`: the part of v itself, to be changed (windows.h) */
+    bool in_place;          /* `&mut v[a..b]`: the part of v itself, to be changed */
     bool was_method;        /* `x.f(a)` written as `f(&mut x, a)`: a may still look at x */
     bool looked_at;  /* a shared `&` is expected here, and the type checker does not know what it is given */
     bool range_inclusive;
@@ -813,6 +813,7 @@ bool clack_some_or_none(const Expr *e);
 bool clack_used_as_option(const Expr *block, int at);
 /* Writes e out as plain code if it is a chain or gives a closure to the library or calls one. False when it is something else. */
 bool clack_expand(const ClosureEnv *env,Expr *e);
+bool clack_calls_name(const ClosureEnv *env,Expr *in,const char *name);
 Expr *clack_hold(const ClosureEnv *env,Expr *closure,bool mut,Stmt ***lets,int *count);
 /* `let mut name = e;` in the block `in`, before its statement `from`: true if e is an iterator that is gone through step by step. */
 int clack_iterates(const ClosureEnv *v,Expr *e);
@@ -949,6 +950,7 @@ struct MirProgram {
 };
 
 /* Library methods that change what they are called on. */
+bool clack_only_vec(const char *name);  /* what a part of a list does not have */
 bool clack_mutates_receiver(const char *method);
 void clack_mir_sha256(const MirProgram *mir, char out[65]);
 bool clack_build_and_check_mir(Arena *arena, const SemaProgram *sema,
@@ -1059,6 +1061,8 @@ bool clack_cas_store_bin(const char *key, const char *src_bin_path,
                          char *out_bin_path, size_t cap);
 CasStats clack_cas_stats(void);
 int clack_cas_gc(void);
+bool clack_cas_use(void);  /* until clack_cas_leave() nothing is removed from the cache */
+void clack_cas_leave(void);
 
 /* ---- Driver & CLI ---- */
 typedef struct BuildRequest {

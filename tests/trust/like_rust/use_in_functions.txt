@@ -1,0 +1,7 @@
+2 1
+1 2
+Down(1) Down(3) None Up
+Down { by: 7 } Down { by: 6 } Up
+Up Off Up Down(-1) Up Down(0)
+[Down(1), Down(2)] 4 [97, 98] -1 4
+Some(Off)

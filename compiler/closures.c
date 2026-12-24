@@ -551,7 +551,8 @@ static int uses(X *x,Expr *e,const char *n,bool value) {
     case EXPR_METHOD_CALL: {
         Expr *on=e->callee?e->callee:e->lhs; int how=0;
         Item *f=e->means && eq(e->means->name,e->method_name) && e->means->param_count && e->means->params[0].is_self?e->means:NULL;
-        if (is_var(root_of(on),n)) how=f?!f->params[0].self_ref?1:f->params[0].self_mut?2:3:x->v->takes(x->v->sema,e->method_name,on==root_of(on)?x->v->local(x->v->sema,n,NULL):NULL);  /* the program's own method: 1 by value, 2 `&mut self`, 3 `&self` */
+        if (e->of_lists && !f) how=0;  /* of a text, a list or a map, whatever types of the program have a method of that name */
+        else if (is_var(root_of(on),n)) how=f?!f->params[0].self_ref?1:f->params[0].self_mut?2:3:x->v->takes(x->v->sema,e->method_name,on==root_of(on)?x->v->local(x->v->sema,n,NULL):NULL);  /* the program's own method: 1 by value, 2 `&mut self`, 3 `&self` */
         if (is_var(root_of(on),n) && (how==2 || (!how && clack_mutates_receiver(e->method_name)))) u|=WRITTEN;
         u|=uses(x,on,n,how==1 || (!how && one_of(e->method_name,by_value)));
         for (int i=0;i<e->arg_count;i++) u|=uses(x,e->args[i],n,true);
@@ -848,7 +849,7 @@ static bool from_library(X *x,Expr *e) { return !e->of_type && !(e->means && eq(
 /* Whether e gives one value after another. A list with a name is not one in Rust either, unless a chain was put into it. */
 static bool iterates(X *x,Expr *e) {
     static const char *const sources[]={"iter","iter_mut","into_iter","chars","bytes","lines","split","keys","values","into_values","into_keys","char_indices","values_mut","split_whitespace",
-        "split_ascii_whitespace","splitn","rsplitn","rsplit","split_inclusive","split_terminator","matches","match_indices","windows","chunks","chunks_exact","rchunks","chunk_by","drain","drain__","splice__","extract_if__","split_by__","splitn_by__","rsplitn_by__","rsplit_by__","split_inclusive_by__",
+        "split_ascii_whitespace","splitn","rsplitn","rsplit","split_inclusive","split_terminator","matches","match_indices","windows","chunks","chunks_exact","chunks_mut","chunks_exact_mut","rchunks_mut","split_mut","from_end__","rchunks","chunk_by","drain","drain__","splice__","extract_if__","split_by__","splitn_by__","rsplitn_by__","rsplit_by__","split_inclusive_by__",
         "rsplit_terminator","rmatches","rmatch_indices","encode_utf16",NULL};
     if (!e) return false;
     if (e->each) return true;
@@ -978,7 +979,7 @@ static Chain *chain(X *x,Expr *e) {
             if (of) { before(x,s->list,false,NULL,s->changes?of:un(x,TOK_AMP,of,false)); before(x,s->state,true,NULL,num(x,0,"usize")); }
             else {  /* taken from the end, so it is turned round first */
                 if (iterates(x,f)) f=collected(x,chain(x,f));
-                else { char *t=x->v->type_of(x->v->sema,f); if (t && *t=='[') { Chain *each=arena_alloc(x->a,sizeof(*each)); *each=(Chain){.from=f,.at=f->span}; f=collected(x,each); } }  /* an array cannot get shorter */
+                else { char *t=x->v->type_of(x->v->sema,f); if (t && (*t=='[' || *t=='&')) { Chain *each=arena_alloc(x->a,sizeof(*each)); *each=(Chain){.from=f,.at=f->span}; f=collected(x,each); } }  /* an array cannot get shorter */
                 before(x,s->list,true,NULL,f); s->state=NULL; Expr *cur=x->cur; x->cur=x->home->ahead; run(x,method(x,id(x,s->list),"reverse",NULL,NULL)); x->cur=cur;
             }
         }
@@ -1806,10 +1807,19 @@ bool clack_expand(const ClosureEnv *v,Expr *e) {
     if (done && v->d->error_count>before) { Span at=e->span; memset(e,0,sizeof(*e)); e->kind=EXPR_TUPLE; e->span=at; }
     return done;
 }
+/* Whether `name` is called in there. One that is only given away may change things without being `mut`. */
+static bool calls_it(X *x,Expr *e,void *name) {
+    if (e->kind==EXPR_CLOSURE) return within(x,e->rhs,calls_it,name);
+    Expr *f=e->kind==EXPR_CALL?e->callee?e->callee:e->lhs:NULL; return f && is_var(f,name);
+}
+bool clack_calls_name(const ClosureEnv *v,Expr *in,const char *name) { return within(start(v,in),in,calls_it,(void *)name); }
 /* `let f = |x| ..;`: from here on `f` is known as the closure returned. What it names of the variables around it is lent to it or taken by it
  * right here, by a `let` of its own for each, and stays so until its last call, as in Rust. */
 Expr *clack_hold(const ClosureEnv *v,Expr *f,bool mut,Stmt ***lets,int *count) {
     X *x=start(v,f); const Subst *s=NULL; f=by_parts(x,f); Expr *plain=f;
+    for (Free *k=captured(x,f);k && !mut;k=k->next) {  /* it gives something away, so it can be called only once, and that needs no `mut` */
+        bool can=false; const char *t=type_named(x,k->name,&can); mut=(uses(x,f->rhs,k->name,true)&GIVEN) && *t!='&' && !can && !v->copied(v->sema,t);
+    }
     for (Free *k=captured(x,f);k;k=k->next) {
         bool can=false; const char *t=type_named(x,k->name,&can); int u=uses(x,f->rhs,k->name,true),copy_it=v->copied(v->sema,t);
         Part *part=part_of(x,k->name); const char *of=part?v->local(v->sema,part->of,NULL):NULL; bool lent=of && *of=='&';  /* a part of what is lent to the function */

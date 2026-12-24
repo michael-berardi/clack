@@ -1,0 +1,2 @@
+fn f(v: &mut [i32]) { match v { [] => {} [a] => *a = 1, [a, .., b] => std::mem::swap(a, b) } } fn g(v: &mut [i32]) { if let [first, rest @ ..] = v { *first += 1; g(rest); } }
+fn main() { let mut v = vec![1, 2, 3, 4]; f(&mut v); f(&mut v[1..2]); println!("{:?}", v); g(&mut v[1..]); println!("{:?}", v); if let [a, b] = &mut v[..2] { *a = 10; *b = 20; } println!("{:?}", v); let s: Option<&mut [i32]> = Some(&mut v[2..]); if let Some(s) = s { s[0] = 30; } println!("{:?}", v); }

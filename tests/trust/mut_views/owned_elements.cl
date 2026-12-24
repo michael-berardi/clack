@@ -1,0 +1,3 @@
+struct D(String); impl Drop for D { fn drop(&mut self) { println!("drop {}", self.0); } }
+fn main() { let mut v = vec![D("a".into()), D("b".into()), D("c".into())]; { let s = &mut v[1..]; s[0] = D("x".into()); s[1].0.push('!'); let t = std::mem::replace(&mut s[1], D("y".into())); println!("took {}", t.0); } println!("end");
+ let mut w = vec![vec![1], vec![2, 3], vec![4]]; w[1..].reverse(); w[..2].iter_mut().for_each(|x| x.push(9)); println!("{:?}", w); w[1..].clone_from_slice(&[vec![7], vec![8]]); println!("{:?}", w); for x in &mut w[..] { x.clear(); } println!("{:?}", w); w[0..2].fill(vec![1, 2]); println!("{:?}", w); }

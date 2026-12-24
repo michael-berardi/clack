@@ -1,0 +1,2 @@
+use std::io::{Read, Write, Cursor};
+fn main() -> std::io::Result<()> { let mut c = Cursor::new(vec![1u8, 2, 3, 4, 5, 6, 7, 8]); let mut b = [0u8; 8]; c.read_exact(&mut b[2..5])?; println!("{:?}", b); let n = c.read(&mut b[6..])?; println!("{n} {:?}", b); let k = (&mut b[..3]).write(&[9, 9, 9, 9])?; println!("{k} {:?}", b); { let mut out: &mut [u8] = &mut b; out.write_all(&[1, 1])?; out.write_all(&[2])?; println!("{}", out.len()); } println!("{:?}", b); Ok(()) }
