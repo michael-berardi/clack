@@ -21,6 +21,7 @@ typedef struct Drop {
     int depth;   /* the C block it is declared in */
     bool tmp;
 } Drop;
+struct Jump { Expr *of; struct Jump *up; Drop *mark; Text out, on, want; Value result; };
 typedef struct Glue {
     Text type, name;
     bool clone;
@@ -68,6 +69,7 @@ typedef struct {
     Open *open;
     bool learnt;
     bool cast;  /* `as` cuts off, everything else keeps a number whole */
+    struct Jump *jumps;  /* the loops around, the innermost first */
     bool lent;  /* the pattern at hand is matched against something lent with `&mut`: its names are references into that */
     bool whole; /* the postconditions still read the parameters: nothing is moved out of a variable */
     bool dead;  /* after a `return` or `break`: nothing from here to the end of this C block is reached */
@@ -2575,7 +2577,8 @@ static bool changes(CG *g,Expr *e,const Watch *w,bool value) {
     if (!e) return false;
     if (e->kind==EXPR_IDENT) return value && eq(last(path(g,e)),w->name) && (w->ref || (w->taken && moved(g,e)));
     switch (e->kind) {
-    case EXPR_INT:case EXPR_FLOAT:case EXPR_BOOL:case EXPR_CHAR:case EXPR_STR:case EXPR_PATH:case EXPR_BREAK:case EXPR_CONTINUE:return false;
+    case EXPR_INT:case EXPR_FLOAT:case EXPR_BOOL:case EXPR_CHAR:case EXPR_STR:case EXPR_PATH:case EXPR_CONTINUE:return false;
+    case EXPR_BREAK:return changes(g,operand(e),w,true);
     case EXPR_CLOSURE:return true;
     case EXPR_ASSIGN:if (starts_at(g,e->lhs,w->name)) return true; return changes(g,e->lhs,w,false) || changes(g,e->rhs,w,true);
     case EXPR_UNARY:if (e->op==TOK_AMP && e->is_mut_ref && starts_at(g,operand(e),w->name)) return true; return changes(g,operand(e),w,false);
@@ -3199,8 +3202,10 @@ static Expr *loop_body(Expr *e) {
 /* One round, from after its first line to its closing brace. */
 static void rounds(CG *g,Expr *e,Binding *scope,bool dead) {
     if (e->kind==EXPR_FOR) assertion(g,e->invariant_expr,MIR_INVARIANT,"invariant");
+    struct Jump *in=g->jumps; if (in) in->mark=g->loop_mark;
     g->loops++; discard(g,block(g,loop_body(e),"()")); g->loops--;
     leave(g,g->loop_mark); g->dead=dead;
+    if (in && in->on) line(g,"%s: ;",in->on);
     g->indent--; line(g,"}"); g->vars=scope;
 }
 static void range_rounds(CG *g,Expr *e,Value lo,Value hi) {
@@ -3266,7 +3271,7 @@ static Value entries(CG *g,Expr *it,Value m) {
     leave(g,mark); g->indent--; line(g,"}");
     return out;
 }
-static Value loop(CG *g,Expr *e) {
+static Value loop_of(CG *g,Expr *e) {
     Binding *scope=g->vars; bool dead=g->dead;
     Drop *outer=g->loop_mark,*mark=g->drops;
     Expr *it=e->for_iter?e->for_iter:e->kind==EXPR_FOR?e->lhs:NULL;
@@ -3320,6 +3325,23 @@ static Value loop(CG *g,Expr *e) {
     g->loop_mark=outer;
     leave(g,mark);
     return unit();
+}
+/* A loop is written into a text of its own: what `break` gives it needs a variable before it, whose type the first `break` tells. */
+static Value loop(CG *g,Expr *e) {
+    struct Jump here={.of=e,.up=g->jumps,.want=e->exit_count?hint(g,e):NULL};
+    StrBuf body={0},*prev=g->out;
+    g->jumps=&here; g->out=&body;
+    loop_of(g,e);
+    g->jumps=here.up; g->out=prev;
+    if (here.result.type) line(g,"%s %s = {0};",ctype(g,here.result.type),here.result.code);
+    if (body.data) sb_push_str(prev,body.data);
+    sb_free(&body);
+    if (here.out) line(g,"%s: ;",here.out);
+    if (!here.result.type) return unit();
+    Value out=here.result;
+    out.movable=managed(g,out.type); out=track(g,out);
+    if (out.movable) g->drops->tmp=true;
+    return out;
 }
 static void do_return(CG *g,Value x) {
     if (!empty(g->ret) && !empty(x.type)) line(g,"cl_result = %s;",transfer(g,x).code);
@@ -3503,9 +3525,27 @@ static Value expr(CG *g,Expr *e,Text want) {
         if (sub && sub->kind==EXPR_IDENT) x=given_up(g,x);
         do_return(g,x); return unit();
     }
-    case EXPR_BREAK:case EXPR_CONTINUE:
-        cleanup(g,g->loop_mark); g->dead=true;
-        line(g,e->kind==EXPR_BREAK?"break;":"continue;");return unit();
+    case EXPR_BREAK:case EXPR_CONTINUE: {
+        struct Jump *to=g->jumps; bool inner=true;  /* C's own `break` leaves only the innermost loop */
+        while (to && (e->label?!eq(to->of->label,e->label):to->of->labelled_block)) { to=to->up; inner=false; }
+        Expr *sub=operand(e);
+        if (to && e->kind==EXPR_BREAK && sub) {
+            Value x=eval(g,sub,to->want);
+            if (sub->kind==EXPR_IDENT) x=given_up(g,x);
+            if (!empty(x.type)) {
+                if (!to->result.type) { to->want=to->want?to->want:x.type; to->result=val(to->want,fresh(g)); }
+                line(g,"%s = %s;",to->result.code,transfer(g,x).code);
+            }
+        }
+        cleanup(g,to?to->mark:g->loop_mark); g->dead=true;
+        if (inner) line(g,e->kind==EXPR_BREAK?"break;":"continue;");
+        else if (to) {
+            Text *label=e->kind==EXPR_BREAK?&to->out:&to->on;
+            if (!*label) *label=fmt(g,"cl_jump%d",++g->serial);
+            line(g,"goto %s;",*label);
+        }
+        return unit();
+    }
     case EXPR_TRY:return try_expr(g,e);
     default:error(g,e->span,"expression is not supported by the stage-0 C backend");return unit();
     }

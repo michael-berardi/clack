@@ -275,6 +275,7 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
     if (kind(p) == TOK_AMP || kind(p) == TOK_ANDAND) {
         if (!eat(p, TOK_AMP)) split_token(p, TOK_AMP);
         ty->kind = TY_REF;
+        eat(p, TOK_LABEL);
         ty->is_mut = eat(p, TOK_MUT);
         ty->inner = parse_type(p);
     } else if (eat(p, TOK_LBRACKET)) {
@@ -317,6 +318,7 @@ static TypeExpr *parse_type(Parser *p) { return type_inner(p, false); }
 static void bounds(Parser *p) {
     do {
         eat(p, TOK_QUESTION);
+        if (eat(p, TOK_LABEL)) continue;
         parse_type(p);
         if (eat(p, TOK_LPAREN)) {
             while (kind(p) != TOK_RPAREN) {
@@ -331,6 +333,11 @@ static void bounds(Parser *p) {
 static void generics(Parser *p, Item *it) {
     if (!eat(p, TOK_LT)) return;
     while (!angle_end(p)) {
+        if (eat(p, TOK_LABEL)) {  /* a lifetime: Clack works out how long a reference lives */
+            if (eat(p, TOK_COLON)) do eat(p, TOK_LABEL); while (eat(p, TOK_PLUS));
+            if (!eat(p, TOK_COMMA)) break;
+            continue;
+        }
         eat(p, TOK_CONST);
         char *param = name(p);
         APPEND(p, it->generics, it->generic_count, param);
@@ -975,8 +982,29 @@ static Expr *prefix(Parser *p, bool allow_struct) {
     case TOK_RETURN: case TOK_BREAK: case TOK_CONTINUE:
         take(p);
         e = node(p, t->kind == TOK_RETURN ? EXPR_RETURN : t->kind == TOK_BREAK ? EXPR_BREAK : EXPR_CONTINUE, t->span);
+        if (e->kind != EXPR_RETURN && kind(p) == TOK_LABEL) e->label = text(p, take(p));
         if (e->kind != EXPR_CONTINUE && !expr_end(p, allow_struct)) e->rhs = expr_bp(p, 0, allow_struct);
         break;
+    case TOK_LABEL: {
+        char *label = text(p, take(p));
+        expect(p, TOK_COLON);
+        if (kind(p) == TOK_LBRACE) {  /* `'a: { .. }` is `'a: loop { break 'a { .. } }` that `break` and `continue` without a label pass */
+            Expr *out = node(p, EXPR_BREAK, t->span);
+            out->label = label;
+            e = node(p, EXPR_LOOP, t->span);
+            e->labelled_block = true;
+            e->then_branch = node(p, EXPR_BLOCK, t->span);
+            out->rhs = block(p);
+            e->then_branch->tail_expr = out;
+        } else if (kind(p) == TOK_LOOP || kind(p) == TOK_WHILE || kind(p) == TOK_FOR) {
+            e = control(p);
+            Expr *loop = e;
+            if (loop->kind == EXPR_BLOCK) loop = loop->tail_expr;  /* `for (i, x) in v.iter().enumerate()` */
+            loop->label = label;
+        } else fail(p, "a label stands before a loop or a block");
+        e->label = e->kind == EXPR_BLOCK ? NULL : label;
+        break;
+    }
     default: fail(p, "expected an expression");
     }
     return finish(p, e);

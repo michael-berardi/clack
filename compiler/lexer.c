@@ -5,7 +5,7 @@
 
 /* Keep spelling in one table for diagnostics and maximal-munch scanning. */
 static const char *const names[] = {
-    "end of file", "identifier", "integer", "float", "string", "character",
+    "end of file", "identifier", "integer", "float", "string", "label", "character",
     "fn", "let", "mut", "pub", "struct", "enum", "impl", "trait",
     "type", "const", "static", "mod", "use", "as", "in", "for",
     "while", "loop", "if", "else", "match", "return", "break", "continue",
@@ -150,6 +150,17 @@ static void identifier(Lexer *l) {
         }
     }
     emit(l, TOK_IDENT);
+}
+
+/* `'name` with no closing quote after it is a label or a lifetime; `'a'` is a character. */
+static bool label(Lexer *l) {
+    if (!ident_start(peek(l, 1))) return false;
+    size_t n = 2;
+    while (ident_char(peek(l, n))) ++n;
+    if (peek(l, n) == '\'') return false;
+    while (n--) next(l);
+    emit(l, TOK_LABEL);
+    return true;
 }
 
 static bool suffix(const char *s, size_t len, const char *name) {
@@ -415,6 +426,7 @@ bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect, TokenList 
         } else if (c == '/' && peek(l, 1) == '*') block_comment(l);
         else if (c == 'r' && raw_string(l)) continue;
         else if (c == 'b' && peek(l, 1) == '\'') { next(l); quoted(l); }  /* b'a' is the number of that letter */
+        else if (c == '\'' && label(l)) continue;
         else if (c == '"' || c == '\'') quoted(l);
         else if (digit(c)) number(l);
         else if (ident_start(c)) identifier(l);

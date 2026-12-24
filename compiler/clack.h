@@ -158,6 +158,7 @@ typedef enum TokenKind {
     TOK_INT_LIT,
     TOK_FLOAT_LIT,
     TOK_STR_LIT,
+    TOK_LABEL,   /* `'name` of a loop or a lifetime */
     TOK_CHAR_LIT,
     /* Keywords */
     TOK_FN, TOK_LET, TOK_MUT, TOK_PUB, TOK_STRUCT, TOK_ENUM, TOK_IMPL, TOK_TRAIT,
@@ -375,6 +376,11 @@ struct Expr {
     /* A method of the library that lends out of its receiver, because there is only one of what an element is or holds: the
      * element's own `&mut`, for reading only, or a reference to the place it is in. */
     enum { LENDS_NOTHING, LENDS_READING, LENDS_PLACE } lends;
+    /* The label of a loop, or the one a `break` or `continue` names. A labelled block is a loop that runs once. */
+    char *label;
+    bool labelled_block;
+    Expr **exits;          /* the `break value` of a loop */
+    int exit_count;
     /* Closure */
     Param *closure_params;
     int closure_param_count;

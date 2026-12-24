@@ -30,6 +30,8 @@ typedef struct Call {
     Span span;
     struct Call *next;
 } Call;
+typedef struct Looping { Expr *of; struct Looping *up; char *value; bool broken; } Looping;
+static bool loop_gives(const Expr *loop) { return loop->exit_count>0; }
 typedef struct {
     Arena *a;
     SemaProgram *p;
@@ -38,7 +40,7 @@ typedef struct {
     Item *fn;
     Binding *env;
     int contract; /* 1: precondition, 2: postcondition */
-    int current,depth,unsafe_depth,closure_depth,loops;
+    int current,depth,unsafe_depth,closure_depth; struct Looping *loop;
     bool too_deep,again;  /* again: the type of an open number was found out, so this function is checked once more */
     unsigned *effects;
     Call *calls;
@@ -379,6 +381,10 @@ static bool settle(Sema *s,Expr *e,char *want) {
 }
 static void check_type(Sema *s,Expr *e,char *want,char *got) {
     if (!e || s->too_deep || unknown(want)) return;
+    if (e->kind==EXPR_LOOP && e->exit_count && (integer(want) || eq(want,"f32"))) {
+        for (int i=0;i<e->exit_count;i++) check_type(s,e->exits[i],want,e->exits[i]->resolved_type);
+        e->resolved_type=want; return;
+    }
     if (*want=='&' && strncmp(want,"&mut ",5) && unknown(got)) looked_at(e);
     if (eq(want,"f32") && float_literals(e,NULL)) { float_literals(e,want); return; }
     if (integer(want) || eq(want,"f32")) {
@@ -1293,7 +1299,17 @@ static char *infer(Sema *s,Expr *e) {
         }
         check_type(s,e->cond,"bool",visit(s,e->cond));
         check_type(s,e->invariant_expr,"bool",visit(s,e->invariant_expr));
-        s->loops++; visit(s,e->then_branch?e->then_branch:e->tail_expr); s->loops--; s->env=save; return "()";
+        {
+            Looping in={.of=e,.up=s->loop,.value="!"};
+            e->exit_count=0; s->loop=&in;
+            visit(s,e->then_branch?e->then_branch:e->tail_expr);
+            s->loop=in.up; s->env=save;
+            if (e->exit_count) {  /* `break value`: all of them give the same type */
+                for (int i=0;i<e->exit_count;i++) check_type(s,e->exits[i],in.value,e->exits[i]->resolved_type);
+                return in.value;
+            }
+            return e->kind==EXPR_LOOP && !in.broken?"!":"()";
+        }
     case EXPR_UNSAFE:
         if (s->forbids[s->fn?s->fn->package:0])
             error(s,"CL3105",e->span,"unsafe block disallowed under #![forbid(unsafe_code)]",NULL);
@@ -1310,7 +1326,23 @@ static char *infer(Sema *s,Expr *e) {
     }
     case EXPR_RETURN: case EXPR_BREAK: case EXPR_CONTINUE: {
         Expr *v=operand(e); a=visit(s,v);
-        if (e->kind!=EXPR_RETURN && !s->loops) error(s,"CL3013",e->span,e->kind==EXPR_BREAK?"`break` outside a loop":"`continue` outside a loop",NULL);
+        if (e->kind!=EXPR_RETURN) {
+            Looping *to=s->loop;
+            while (to && (e->label?!eq(to->of->label,e->label):to->of->labelled_block)) to=to->up;
+            if (!to) error(s,"CL3013",e->span,e->label?"there is no loop with this label around here":e->kind==EXPR_BREAK?"`break` outside a loop":"`continue` outside a loop",e->label);
+            else if (e->kind==EXPR_CONTINUE && to->of->labelled_block) error(s,"CL3013",e->span,"a labelled block cannot be continued, only left with `break`",e->label);
+            else if (e->kind==EXPR_BREAK) {
+                to->broken=true;
+                if (v && to->of->kind!=EXPR_LOOP) error(s,"CL3013",e->span,"only `loop` and a labelled block give a value with `break`",NULL);
+                else if (v) {
+                    Expr *loop=to->of; Expr **more=arena_alloc(s->a,sizeof(*more)*(size_t)(loop->exit_count+1));
+                    if (loop->exit_count) memcpy(more,loop->exits,sizeof(*more)*(size_t)loop->exit_count);
+                    more[loop->exit_count++]=v; loop->exits=more;
+                    if (integer(a) && integer(to->value) && !gives_literal(v)) to->value=a;
+                    else to->value=joined(s,to->value,a);
+                } else if (loop_gives(to->of)) error(s,"CL3003",e->span,"this `break` gives no value, and another one of the loop does",NULL);
+            }
+        }
         if (e->kind==EXPR_RETURN && s->fn) check_type(s,v?v:e,type(s,s->fn->ret_type),a);
         return "!";
     }
@@ -1319,9 +1351,9 @@ static char *infer(Sema *s,Expr *e) {
         for (int i=0;i<e->closure_param_count;i++) {
             Param *p=&e->closure_params[i]; bind(s,p->name,p->type?type(s,p->type):"_",p->span,p->is_mut);
         }
-        int loops=s->loops; s->loops=0; s->closure_depth++;
+        struct Looping *around=s->loop; s->loop=NULL; s->closure_depth++;
         visit(s,e->then_branch?e->then_branch:e->tail_expr?e->tail_expr:operand(e));
-        s->closure_depth--; s->loops=loops; s->env=save; s->fn=outer; return "fn";
+        s->closure_depth--; s->loop=around; s->env=save; s->fn=outer; return "fn";
     }
     }
     return "_";
