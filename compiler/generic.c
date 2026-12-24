@@ -1875,6 +1875,9 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         if (!opened && whole->kind == TY_REF && f.trait && f.im && f.im->of->kind != TY_REF && f.fn->param_count && f.fn->params[0].is_self && !f.fn->params[0].self_ref &&
             find_method(g, whole, n, named(g, f.trait->name, 0, NULL, NULL), &r) && r.im && r.im->of && r.im->of->kind == TY_REF) f = r;
         if (f.fn->param_count && f.fn->params[0].is_self && !f.fn->params[0].self_ref && !in_box(f.fn) && (!(f.im && f.im->library) || ((is(base, "Option") || is(base, "Result")) && strncmp(n, "as_", 3) && strncmp(n, "is_", 3))) && callee(e)->kind == EXPR_INDEX) out_of_box(g, callee(e));
+        if (f.trait && (eq(f.trait->name, "Read__std") || eq(f.trait->name, "BufRead__std")) && !f.fn->params[0].self_ref && whole->kind == TY_REF && !whole->is_mut && is(resolve(element(base)), "u8")) {  /* `bytes[..].take(4)`: the reader goes on in a list of its own */
+            Expr *of = callee(e), *own = method_expr(g, of, "to_vec", NULL, of->span); if (e->callee == of) e->callee = own; if (e->lhs == of) e->lhs = own; return method_on(g, e, infer(g, own, NULL), want, done);
+        }
         return use_found(g, e, &f, f.fn->param_count && f.fn->params[0].is_self ? 1 : 0, want, DO_METHOD);
     }
     T *whole = resolve(on);
