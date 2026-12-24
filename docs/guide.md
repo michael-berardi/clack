@@ -187,6 +187,27 @@ The same on Linux, in Debian 13 on that Mac:
 
 [Raw results](../bench/results/programs-apple-silicon-arm64.json) · [Programs](../bench/suite) · `python3 bench/suite/run_suite.py`
 
+## Patterns and loops
+
+As in Rust:
+
+```clack
+let Point { x, y: up, .. } = point;            // structs, also `P(a, b)`, in `let`, parameters and `for`
+match shape {
+    Shape::Box(w, h @ 1..=9) if w > h => ..,   // guards, `@`, ranges
+    Shape::Dot(Some(1 | 2)) | Shape::None => .., // `|` at any depth, patterns inside patterns
+    Shape::Line(ref mut from, ..) => ..,        // `ref`, `ref mut`, `&x`, `..`
+    _ => ..,
+}
+match items.as_slice() { [] => .., [first, .., last] => .., [one] => .. }
+if let Some(a) = left && a > 0 && let Some(b) = right { .. }   // also `while let`
+matches!(state, State::Open | State::Half)
+let total = 'search: { for v in &list { if *v > 9 { break 'search *v; } } 0 };
+let line = loop { if let Some(l) = next() { break l; } };
+```
+
+A `match` must cover every value, and a `let`, parameter or `for` pattern must always fit, or the program is refused. `&mut p.a.x` and `&mut p.a.y` can be held at the same time.
+
 ## Scope and limits
 
 **Included:** a [package manager](packages.md), a formatter, a test runner, a shared build cache, and a standard library with files, processes, HTTP, sockets, threads, JSON, SHA-256, regular expressions and math. Clack can call C, and can build libraries that C and Python load.
@@ -197,9 +218,9 @@ The same on Linux, in Debian 13 on that Mac:
 
 - Your own functions and types cannot have type parameters. `Vec`, `Map`, `Option` and `Result` do.
 - There are no closures and no trait objects (`dyn`).
-- A pattern can take apart an enum or a tuple, but not a struct. Use its fields: `p.a`.
-- Two fields of one struct can be borrowed at the same time, but not two fields of a struct inside it (`&mut p.a.x` with `&mut p.a.y`).
+- A match on whole numbers or characters needs `_`, also when its ranges cover every value.
+- `x[a..b]` is a new value, so `match &mut v[..]` is refused. Write `match v.as_mut_slice()`. The `rest` of `[first, rest @ ..]` is a copy, and cannot be named through a `&mut`.
 - In `v[i] = x`, Clack works out `i` before `x`. Rust does it the other way round, which matters if `x` changes `i`.
-- A `match` or a loop over a `&` gives copies, so you cannot keep a reference to what it binds. Use the index: `&v[i]`.
+- A name bound through a `&` is a reference into what is there when the `&` is written out (`match &x`, `for p in &v`, `v.iter()`), or is a parameter or another such name. Otherwise it is a copy and you cannot keep a reference to it, as with `let r = &x; match r { .. }`, with `map.get(..)`, and with anything that holds a `Json`. Write the type of a list that keeps them: `let mut keep: Vec<&String> = Vec::new();`.
 - The prover handles ranges, linear arithmetic and simple counting loops. It reports other facts, such as `result == x * x`, as unproved.
 - The build cache does not shrink by itself. `clack cache gc` empties it.

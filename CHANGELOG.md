@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Patterns as in Rust:** structs (`P { a, b: x, .. }`, `P(a, b)`), patterns inside patterns, `|` at any depth, `name @ pattern`, `ref`, `ref mut`, `&x`, `[first, .., last]`, `..`, in parameters and in `for`; `matches!` with `|` and `if`.
+- `if let` and `while let` chains with `&&`; labelled `break` and `continue`, labelled blocks, `break value`; lifetimes are accepted.
+- A name bound by `match`, `let` or `for` through a `&` is a reference into what is there, so it can be returned or kept.
+- Two fields of a struct inside a struct can be borrowed at the same time.
+
+### Changed
+- **A `match` that can miss a value is refused** (`CL3004`). Tuples, numbers, text and lists were not checked, and the program stopped when no arm fitted. **Add `_` or the missing cases.**
+- **A `let` whose pattern does not always fit is refused.** `let Some(x) = o;` gave an empty value when `o` was `None`.
+- A `match` that only copies, such as `Some(n)` of an `Option<i64>`, no longer uses up what it matches.
+
+### Fixed
+- `let x = loop { break 4; };` did not work: the value of `break` was lost.
+- A guard that said no still used up the matched value.
+- An arm after an arm that is a block can start with `(` or `[`.
+- `{:?}` could stop the build with `call to undeclared function 'cl_show_..'`.
+
 ## v0.6.2 (2026-12-23)
 
 - **Decimal numbers are rounded after each step, as in Rust.** `a * b + c` was one step with clang on arm64 and two with gcc, so `0.1 * 10.0 - 1.0` printed `5.551115123125783e-17` on a Mac since 0.6.0, and `0` in a Linux program made by gcc. It is `0` everywhere again. The one-step form is `a.mul_add(b, c)`, as in Rust. Loops with much of this arithmetic take longer than before: in our benchmarks the orbits of planets take about 50% longer and the Mandelbrot set about 20%. C is ahead of Clack in those two now, and [Clack is the fastest in 18 of 22](docs/guide.md#measured) instead of 19.
