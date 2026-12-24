@@ -1,0 +1,52 @@
+44bc103b1f8540ed 1u8
+44bc103b1f8540ed 1i8
+1dcbe1ce95dcba8e -1i16
+182e2c74c37b7090 1u32
+4ca5fd6aa5c00243 -5i64
+6634b0bda4fe8a7b 7usize
+44bc103b1f8540ed true
+196b21d8dedae3bd 'x'
+51ce68ad4f2e4a52 "text of nine"
+87214fb52f310fef "text".to_string()
+7038a6268d64a5c1 vec![1u8, 2, 3]
+bc87eb5af6d70cea [1u32, 2, 3]
+12fd23afeb13a092 vec!["a", "b"]
+788a457079956b8d Some(3u32)
+bd60acb658c79e45 None::<u32>
+57963eba3528fa42 (1u8, "a", 3u64)
+77465d2fae1023a1 b"abcdefghijklmnop"
+e312b45aae995026 P { a: 1, b: "q".into(), c: Some(vec![9]), d: (-1, true, 'z') }
+72d430842539071d T(1, 2)
+d1fba762150c532c Z
+bd60acb658c79e45 E::A
+23a5d0f36a07c6bc E::B(3)
+5d337fded375ca2c E::C { x: 1 }
+486b06067755d7c9 R::X
+e42ac84d0dce8937 R::Y
+acc5b14672913377 R::Q
+9e4a435109d103c9 N::X
+e92c8510479b947c N::Y
+d802bc8160805c24 Only::This(4)
+da512403de630c20 Path::new("/a//b/./c")
+e5f5d81d1bcc96f1 PathBuf::from("a/b/")
+d9127419e9f03fd2 Path::new("./a")
+bd60acb658c79e45 Path::new("/")
+5efaa56e1b6d9df7 Path::new("a/.")
+0293bf4a4d028e0a std::ffi::OsString::from("os")
+6ddea7885ad627bd Duration::from_millis(1500)
+58fc05256bcc82e2 Ipv4Addr::new(127, 0, 0, 1)
+30c60993fa6dbd5c "10.0.0.1".parse::<IpAddr>().unwrap()
+8fb8e1dba4b18a6d "[::1]:80".parse::<SocketAddr>().unwrap()
+1f160b7f77609317 BTreeMap::from([(1u8, "a"), (2, "b")])
+63e5c4b7d6e7b61b BTreeSet::from([3i32, 1])
+438cd3379aa31735 VecDeque::from([3i32, 1])
+cdc915681702006f Arc::new(5u32)
+ebd3e4fd8943240a Box::new("b".to_string())
+140a39b2593befce &Box::new(4u16)
+c8d92d1fe77b6f16 Ok::<u8, String>(1)
+8bf958c16cc27134 Err::<u8, String>("e".into())
+30406ea523c53def 1u8.cmp(&2)
+44bc103b1f8540ed std::io::ErrorKind::NotFound == std::io::ErrorKind::NotFound
+1f1257490b73c57e &["x", "y"][..]
+d05a7fe521a8dfcc d05a7fe521a8dfcc
+[30406ea523c53def, 735b2f4734cda621, 2b64b303f5fe3e22, adb3865a13b33962, a8961e7452121dc5, c78353794b60e9bf, a40b78034d18df1b, c92d713e518f1df2, 92f145e7177d034f, 7a2e7943aff2568b, f9e73d9262c21fd1, b046f00ce1bde012, c7ea38edabc07d90, 64ab14c331c5535b, 16fd06bc0b7baf12, cca9c7766bc828a2, 498fed0a0eff45a2, 65a13d0d61976eb6, a35d58a2b0b60bc6, 1847f415099cf87d]

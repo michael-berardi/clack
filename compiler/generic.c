@@ -2124,6 +2124,11 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, false, of); lent->known = ref(g, base, false); of = lent; }
         *e = *method_expr(g, call_expr(g, f_, of, e->span), "into_iter", NULL, e->span); e->site = s; return infer(g, e, want);
     }
+    if (eq(n, "iter_mut") && !e->arg_count && is(base, "Map") && base->arg_count > 1 && json_value(g, base->args[1]) && g->fn && g->fn->span.file_id != g->library_file && !e->in_loop) {  /* its pairs can be kept */
+        Expr *of = callee(e), *f_ = name_expr(g, "map_pairs_mut__", e->span); f_->names_item = true; struct Site *s = e->site;
+        if (opened || resolve(on)->kind != TY_REF) { Expr *lent = unary(g, TOK_AMP, true, of); lent->known = ref(g, base, true); of = lent; }
+        *e = *method_expr(g, call_expr(g, f_, of, e->span), "into_iter", NULL, e->span); e->site = s; return infer(g, e, want);
+    }
     T *asks = plain(want); T *told = is(asks, "Option") && asks->arg_count ? resolve(asks->args[0]) : NULL;
     if (g->fn && g->fn->span.file_id != g->library_file) for (size_t i = 0; i < sizeof(lending) / sizeof(*lending); ++i) {
         if (!eq(n, lending[i].method) || e->arg_count != lending[i].args || !(*lending[i].of == '[' ? element(base) != NULL : is(base, lending[i].of))) continue;
@@ -2239,6 +2244,9 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if (stand_in(g, base) && eq(n, "hash_of__") && g->fn && in_library(g, g->fn)) {  /* only checked: a key of a map */
         if (implements(g, base, named(g, "Hash", 0, NULL, NULL), NULL, NULL) == NO) error(g, e->span, "CL3003", fmt(g, "`%s` does not implement `Hash`, which a key needs", shown(g, base)), NULL);
         site(g, e)->what = DO_NOTHING; return named(g, "u64", 0, NULL, NULL);
+    }
+    if (stand_in(g, base) && eq(n, "hash") && e->arg_count == 1 && implements(g, base, named(g, "Hash", 0, NULL, NULL), NULL, NULL) == YES) {  /* only checked: `T: Hash` */
+        infer(g, e->args[0], NULL); site(g, e)->what = DO_NOTHING; return type(g, TY_TUPLE, NULL, NULL);
     }
     if (stand_in(g, base) && !eq(n, "clone")) { error(g, e->span, "CL3009", fmt(g, "`%s` has no method `%s`; is a bound missing?", shown(g, base), n), "Only what the bounds of a type parameter say is known of it."); }
     if (eq(n, "clone")) {
@@ -3306,10 +3314,16 @@ static T *infer_any(G *g, Expr *e, T *want) {
         return all ? all : open(g, NULL);
     }
     case EXPR_FOR: {
+        if (e->for_iter->kind == EXPR_METHOD_CALL && eq(name_of(e->for_iter), "iter_mut")) e->for_iter->in_loop = true;
         a = infer(g, e->for_iter, NULL); T *t = plain(a); Found f;
         if (cased(g, e->for_iter)) { e->for_iter = method_expr(g, e->for_iter, "chars", NULL, e->for_iter->span); t = plain(a = infer(g, e->for_iter, NULL)); }
         if (boxed_iterator(g, a)) t = plain(a = infer(g, e->for_iter = dealt(g, e->for_iter, e->for_iter, box_of(a)), NULL));
         if (box_of(t)) t = plain(a = through_boxes(g, &e->for_iter, a));
+        if (is(t, "Map") && t->arg_count > 1 && resolve(a)->kind == TY_REF && resolve(a)->is_mut && !(e->for_iter->kind == EXPR_METHOD_CALL && eq(name_of(e->for_iter), "iter_mut"))) {  /* `for (k, v) in &mut m` */
+            Expr *on = e->for_iter; if (on->kind == EXPR_UNARY && on->op == TOK_AMP) on = operand(on);
+            if (on->kind == EXPR_UNARY && on->op == TOK_STAR && plain(operand(on)->known) == t) on = operand(on);
+            e->for_iter = method_expr(g, on, "iter_mut", NULL, on->span); e->for_iter->in_loop = true; t = plain(a = infer(g, e->for_iter, NULL));
+        }
         if (!is_open(t) && !element(t) && !native(t) && !is(t, "Range") && !is(t, "Map")) {
             T *lent = resolve(a); const char *by = lent->kind == TY_REF ? lent->is_mut ? "iter_mut" : "iter" : "into_iter";
             if (type_item(g, t) && in_library(g, type_item(g, t)) && find_method(g, t, by, NULL, &f)) {  /* `for x in &map` */
@@ -3327,8 +3341,9 @@ static T *infer_any(G *g, Expr *e, T *want) {
         Env *save = g->env; T *one = open(g, NULL), *r = resolve(a);
         if (e->for_iter->kind == EXPR_RANGE) one = plain(e->for_iter->lhs->known);
         else if (is(t, "Map") && t->arg_count > 1) { Env *by = e->for_iter->kind == EXPR_IDENT && e->for_iter->path_len < 2 ? variable(g, name_of(e->for_iter)) : NULL; bool seen = r->kind == TY_REF || (by && by->plain);
+            bool each = r->kind == TY_REF && r->is_mut && e->for_iter->kind == EXPR_METHOD_CALL && eq(name_of(e->for_iter), "iter_mut");
             if (r->kind == TY_REF && !r->is_mut && !is_open(t)) e->by_ref = true;  /* a `&` to each key and value, and no copies */
-            one = type(g, TY_TUPLE, NULL, NULL); for (int i = 0; i < 2; ++i) { T *of = t->args[i]; bool lent = seen && !is_open(resolve(of)) && resolve(of)->kind != TY_REF && (type_item(g, of) || (e->by_ref && r->kind == TY_REF && !r->is_mut)); ADD(one->args, one->arg_count, lent ? ref(g, of, i && r->kind == TY_REF && r->is_mut) : of); } }
+            one = type(g, TY_TUPLE, NULL, NULL); for (int i = 0; i < 2; ++i) { T *of = t->args[i]; bool lent = each || (seen && !is_open(resolve(of)) && resolve(of)->kind != TY_REF && (type_item(g, of) || (e->by_ref && r->kind == TY_REF && !r->is_mut))); ADD(one->args, one->arg_count, lent ? ref(g, of, i && r->kind == TY_REF && r->is_mut) : of); } }
         else if (element(t)) one = r->kind == TY_REF && resolve(element(t))->kind != TY_REF ? ref(g, element(t), r->is_mut) : element(t);
         Expr *body = e->then_branch ? e->then_branch : e->tail_expr; Stmt *first = body && body->stmt_count ? body->stmts[0] : NULL;
         if (r->kind == TY_REF && element(t) && resolve(element(t))->kind == TY_REF && first && first->let_pat && first->let_pat->kind == PAT_REF && first->let_init && first->let_init->kind == EXPR_IDENT && eq(name_of(first->let_init), e->for_var)) one = ref(g, one, r->is_mut);  /* `for &x in &list` of a list of references */
@@ -4728,24 +4743,37 @@ static void write_order(StrBuf *b, Item *it, bool total) {
     }
     sb_printf(b, "%s\n}\n}\n", equal);
 }
-/* `derive(Hash)`: what makes the type a key of a HashMap (runtime/clack_std.cl). */
+/* `derive(Hash)`: what makes the type a key of a HashMap, and what it gives to a Hasher, as in Rust (runtime/clack_std.cl): of an enum with
+ * more than one case first the number of the case, as wide as `repr` says. */
 static void write_hash(StrBuf *b, Item *it) {
     write_generics(b, it, "Hashed__std");
-    sb_push_str(b, "fn hash_of__(&self) -> u64 { ");
-    if (it->kind == ITEM_STRUCT) { sb_push_str(b, "let mut h: u64 = 1; "); for (int i = 0; i < it->field_count; ++i) sb_printf(b, "h = h.mixed__(self.%s.hash_of__()); ", it->fields[i].name); sb_push_str(b, "h"); }
-    else {
-        sb_push_str(b, "match self { ");
-        for (int i = 0; i < it->variant_count; ++i) {
-            EnumVariant *v = &it->variants[i]; int n = v->tuple_count ? v->tuple_count : v->struct_field_count;
-            sb_printf(b, "%s::%s", it->name, v->name);
-            for (int k = 0; k < n; ++k) { sb_push_str(b, k ? ", " : v->tuple_count ? "(" : " { "); if (!v->tuple_count) sb_printf(b, "%s: ", v->struct_fields[k].name); sb_printf(b, "p%d", k); }
-            sb_printf(b, "%s => { let mut h: u64 = %d; ", !n ? "" : v->tuple_count ? ")" : " }", i + 11);
-            for (int k = 0; k < n; ++k) sb_printf(b, "h = h.mixed__(p%d.hash_of__()); ", k);
-            sb_push_str(b, "h } ");
+    for (int feeds = 0; feeds < 2; ++feeds) {
+        const char *one = feeds ? "%s%s.hash(to); " : "h = h.mixed__(%s%s.hash_of__()); ";
+        sb_push_str(b, feeds ? "fn hash<H__: Hasher__std>(&self, to: &mut H__) { " : "fn hash_of__(&self) -> u64 { ");
+        bool as_bytes = false;
+        for (int i = 0; feeds && i < it->attr_count; ++i) as_bytes |= eq(it->attrs[i].name, "hash_as");  /* a type of the library that keeps something else than Rust's does */
+        if (as_bytes) sb_push_str(b, "self.hash_as__(to); ");
+        else if (it->kind == ITEM_STRUCT) {
+            if (!feeds) sb_push_str(b, "let mut h: u64 = 1; ");
+            for (int i = 0; i < it->field_count; ++i) sb_printf(b, one, "self.", it->fields[i].name);
+            if (!feeds) sb_push_str(b, "h");
+        } else {
+            sb_push_str(b, "match self { ");
+            for (int i = 0; i < it->variant_count; ++i) {
+                EnumVariant *v = &it->variants[i]; int n = v->tuple_count ? v->tuple_count : v->struct_field_count; char at[16];
+                sb_printf(b, "%s::%s", it->name, v->name);
+                for (int k = 0; k < n; ++k) { sb_push_str(b, k ? ", " : v->tuple_count ? "(" : " { "); if (!v->tuple_count) sb_printf(b, "%s: ", v->struct_fields[k].name); sb_printf(b, "p%d", k); }
+                sb_printf(b, "%s => { ", !n ? "" : v->tuple_count ? ")" : " }");
+                if (!feeds) sb_printf(b, "let mut h: u64 = %d; ", i + 11);
+                else if (it->variant_count > 1) sb_printf(b, "to.write_%s(%lld); ", it->repr ? it->repr : "isize", it->numbered ? (long long)v->number : (long long)i);
+                for (int k = 0; k < n; ++k) { snprintf(at, sizeof at, "%d", k); sb_printf(b, one, "p", at); }
+                sb_push_str(b, feeds ? "} " : "h } ");
+            }
+            sb_push_str(b, "} ");
         }
         sb_push_str(b, "} ");
     }
-    sb_push_str(b, "} }\n");
+    sb_push_str(b, "}\n");
 }
 /* Reads items that are written here; they are said to be at `at`. */
 static ModuleAst *read_items(G *g, const char *s, size_t n, Span at) {
@@ -4927,11 +4955,22 @@ static bool holds_generic(G *g, T *t) {
     for (int i = 0; i < t->arg_count; ++i) if (holds_generic(g, t->args[i])) return true;
     return holds_generic(g, t->inner);
 }
+/* `impl Hash for T { fn hash<H: Hasher>(..) {..} }`: what the library's own trait asks for, and the word that it is there. */
+static void hashed_by_hand(G *g) {
+    SemaProgram *p = g->p; bool there = false; int count = p->impl_count;
+    for (int i = 0; i < p->trait_count; ++i) there |= eq(p->all_traits[i]->name, "Hashed__std");
+    for (int i = 0; there && i < count; ++i) {
+        Item *im = p->all_impls[i], *says; if (!im->trait_ref || !eq(last(im->trait_ref->name), "Hash") || !im->method_count) continue;
+        says = NEW(Item); *says = *im; says->methods = NULL; says->method_count = 0; ADD(p->all_impls, p->impl_count, says);
+        im->trait_ref = named(g, "Hashed__std", 0, NULL, NULL); im->trait_name = "Hashed__std";
+    }
+}
 void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHost *h, DiagList *d) {
     G all = {.a = arena, .d = d, .p = p, .h = h, .library_file = -2}, *g = &all;
     shown_names = NULL;
     for (int i = 0; i < ss->count; ++i) if (ss->files[i].in_memory && eq(ss->files[i].path, "clack/traits.cl")) g->library_file = p->traits_file = ss->files[i].id;
     for (int i = 0; i < p->module_count; ++i) library_names(g, p->modules[i]);
+    hashed_by_hand(g);
     for (int i = 0; i < p->impl_count + p->trait_count; ++i) {
         Item *it = i < p->impl_count ? p->all_impls[i] : p->all_traits[i - p->impl_count];
         for (int k = 0; k < it->method_count; ++k) { Item *f = it->methods[k]; T *self = f->param_count && f->params[0].is_self ? plain(f->params[0].type) : NULL; f->self_in_box = is(self, "Box") || (self && shares(self)); }
@@ -4980,7 +5019,7 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
         if (derives(it, "PartialEq") && !it->is_text && holds_paths(g, it)) write_eq(&b, it);
         if (derives(it, "Hash") && !it->is_text && trait_named(g, "Hashed__std")) write_hash(&b, it);
         ModuleAst *m = b.len ? read_items(g, b.data, b.len, it->span) : NULL;
-        for (int k = 0; m && k < m->item_count; ++k) { for (int q = 0; q < m->items[k]->method_count; ++q) { Item *f = m->items[k]->methods[q]; f->module = it->module; f->package = it->package; f->source_name = f->name; } m->items[k]->generic_count = it->generic_count; add_impl(g, m->items[k]); if (!it->generic_count) for (int q = 0; q < m->items[k]->method_count; ++q) { Item *f = m->items[k]->methods[q]; f->is_method = true; f->name = f->c_name = unique(g, it->name, f->name); Item *o = owner_impl(g, it->name); ADD(o->methods, o->method_count, f); ADD(g->fns, g->fn_count, f); work(g, f, named(g, it->name, 0, NULL, NULL)); } }
+        for (int k = 0; m && k < m->item_count; ++k) { for (int q = 0; q < m->items[k]->method_count; ++q) { Item *f = m->items[k]->methods[q]; f->module = it->module; f->package = it->package; f->source_name = f->name; } m->items[k]->generic_count = it->generic_count; add_impl(g, m->items[k]); if (!it->generic_count) for (int q = 0; q < m->items[k]->method_count; ++q) { Item *f = m->items[k]->methods[q]; f->is_method = true; if (f->generic_count) continue; f->name = f->c_name = unique(g, it->name, f->name); Item *o = owner_impl(g, it->name); ADD(o->methods, o->method_count, f); ADD(g->fns, g->fn_count, f); work(g, f, named(g, it->name, 0, NULL, NULL)); } }
         sb_free(&b);
     }
     if (d->error_count) return;

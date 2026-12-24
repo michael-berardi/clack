@@ -953,6 +953,8 @@ static Expr *without_argument(X *x,Expr *f) {  /* `|| x` where something is give
     ADD(x->a,c->closure_params,c->closure_param_count,((Param){.name="_",.pat=pat(x,PAT_WILDCARD,"_",false),.span=x->at})); return c;
 }
 static bool is_map(X *x,Expr *e) {
+    const TypeExpr *of=known(e); while (of && of->kind==TY_REF) { of=of->inner; while (of && of->kind==TY_INFER) of=of->inner; }
+    if (of && of->kind==TY_NAMED && of->name && eq(of->name,"Map")) return true;
     char *t=x->v->type_of(x->v->sema,e); while (t && *t=='&') t+=!strncmp(t,"&mut ",5)?5:1; size_t n=t?strcspn(t,"<"):0;
     return n>=3 && !strncmp(t+n-3,"Map",3);
 }
@@ -1756,19 +1758,19 @@ static bool expand_other(const ClosureEnv *v,Expr *e) {
     return false;
 }
 /* ---- the library's own functions that take a closure ---- */
-/* In Clack itself, and written out where they are called like those of a program. `_` is any type. A part of a text is a text here. */
+/* In Clack itself, and written out where they are called like those of a program. `_` is any type. */
 #define WIDE "(if (c as u32) < 128u32 { 1usize } else if (c as u32) < 2048u32 { 2usize } else if (c as u32) < 65536u32 { 3usize } else { 4usize })"  /* the bytes of c */
 static const char ready_text[]=
     "impl String {\n"
-    " fn split(&self, f: impl FnMut(char) -> bool) -> Vec<String> { let mut out = Vec::new(); let mut from = 0usize; for (at, c) in self.char_indices() { if f(c) { out.push(self.slice(from, at)); from = at + " WIDE "; } } out.push(self.slice(from)); out }\n"
-    " fn split_terminator(&self, f: impl FnMut(char) -> bool) -> Vec<String> { let mut out = Vec::new(); let mut from = 0usize; for (at, c) in self.char_indices() { if f(c) { out.push(self.slice(from, at)); from = at + " WIDE "; } } if from < self.len() { out.push(self.slice(from)); } out }\n"
-    " fn split_inclusive(&self, f: impl FnMut(char) -> bool) -> Vec<String> { let mut out = Vec::new(); let mut from = 0usize; for (at, c) in self.char_indices() { if f(c) { let to = at + " WIDE "; out.push(self.slice(from, to)); from = to; } } if from < self.len() { out.push(self.slice(from)); } out }\n"
-    " fn rsplit(&self, f: impl FnMut(char) -> bool) -> Vec<String> { let mut out = Vec::new(); let mut from = 0usize; for (at, c) in self.char_indices() { if f(c) { out.push(self.slice(from, at)); from = at + " WIDE "; } } out.push(self.slice(from)); out.reverse(); out }\n"
-    " fn splitn(&self, n: usize, f: impl FnMut(char) -> bool) -> Vec<String> { let mut out = Vec::new(); let mut from = 0usize; if n == 0 { return out; } for (at, c) in self.char_indices() { if out.len() + 1 >= n { break; } if f(c) { out.push(self.slice(from, at)); from = at + " WIDE "; } } out.push(self.slice(from)); out }\n"
-    " fn rsplitn(&self, n: usize, f: impl FnMut(char) -> bool) -> Vec<String> { let mut out = Vec::new(); if n == 0 { return out; } let mut cuts: Vec<(usize, usize)> = Vec::new(); for (at, c) in self.char_indices() { if f(c) { cuts.push((at, at + " WIDE ")); } } let mut to = self.len(); let mut i = cuts.len(); while i > 0 && out.len() + 1 < n { i -= 1; out.push(self.slice(cuts[i].1, to)); to = cuts[i].0; } out.push(self.slice(0, to)); out }\n"
-    " fn rsplit_once(&self, f: impl FnMut(char) -> bool) -> Option<(String, String)> { let mut from = 0usize; let mut to = 0usize; for (at, c) in self.char_indices() { if f(c) { from = at; to = at + " WIDE "; } } if to == 0 { return None; } Some((self.slice(0, from), self.slice(to))) }\n"
-    " fn match_indices(&self, f: impl FnMut(char) -> bool) -> Vec<(usize, String)> { let mut out = Vec::new(); for (at, c) in self.char_indices() { if f(c) { out.push((at, self.slice(at, at + " WIDE "))); } } out }\n"
-    " fn split_once(&self, f: impl FnMut(char) -> bool) -> Option<(String, String)> { for (at, c) in self.char_indices() { if f(c) { return Some((self.slice(0, at), self.slice(at + " WIDE "))); } } None }\n"
+    " fn split(&self, f: impl FnMut(char) -> bool) -> Vec<&str> { let mut out = Vec::new(); let mut from = 0usize; for (at, c) in self.char_indices() { if f(c) { out.push(&self[from..at]); from = at + " WIDE "; } } out.push(&self[from..]); out }\n"
+    " fn split_terminator(&self, f: impl FnMut(char) -> bool) -> Vec<&str> { let mut out = Vec::new(); let mut from = 0usize; for (at, c) in self.char_indices() { if f(c) { out.push(&self[from..at]); from = at + " WIDE "; } } if from < self.len() { out.push(&self[from..]); } out }\n"
+    " fn split_inclusive(&self, f: impl FnMut(char) -> bool) -> Vec<&str> { let mut out = Vec::new(); let mut from = 0usize; for (at, c) in self.char_indices() { if f(c) { let to = at + " WIDE "; out.push(&self[from..to]); from = to; } } if from < self.len() { out.push(&self[from..]); } out }\n"
+    " fn rsplit(&self, f: impl FnMut(char) -> bool) -> Vec<&str> { let mut out = Vec::new(); let mut from = 0usize; for (at, c) in self.char_indices() { if f(c) { out.push(&self[from..at]); from = at + " WIDE "; } } out.push(&self[from..]); out.reverse(); out }\n"
+    " fn splitn(&self, n: usize, f: impl FnMut(char) -> bool) -> Vec<&str> { let mut out = Vec::new(); let mut from = 0usize; if n == 0 { return out; } for (at, c) in self.char_indices() { if out.len() + 1 >= n { break; } if f(c) { out.push(&self[from..at]); from = at + " WIDE "; } } out.push(&self[from..]); out }\n"
+    " fn rsplitn(&self, n: usize, f: impl FnMut(char) -> bool) -> Vec<&str> { let mut out = Vec::new(); if n == 0 { return out; } let mut cuts: Vec<(usize, usize)> = Vec::new(); for (at, c) in self.char_indices() { if f(c) { cuts.push((at, at + " WIDE ")); } } let mut to = self.len(); let mut i = cuts.len(); while i > 0 && out.len() + 1 < n { i -= 1; out.push(&self[cuts[i].1..to]); to = cuts[i].0; } out.push(&self[..to]); out }\n"
+    " fn rsplit_once(&self, f: impl FnMut(char) -> bool) -> Option<(&str, &str)> { let mut from = 0usize; let mut to = 0usize; for (at, c) in self.char_indices() { if f(c) { from = at; to = at + " WIDE "; } } if to == 0 { return None; } Some((&self[..from], &self[to..])) }\n"
+    " fn match_indices(&self, f: impl FnMut(char) -> bool) -> Vec<(usize, &str)> { let mut out = Vec::new(); for (at, c) in self.char_indices() { if f(c) { out.push((at, &self[at..at + " WIDE "])); } } out }\n"
+    " fn split_once(&self, f: impl FnMut(char) -> bool) -> Option<(&str, &str)> { for (at, c) in self.char_indices() { if f(c) { return Some((&self[..at], &self[at + " WIDE "..])); } } None }\n"
     " fn matches(&self, f: impl FnMut(char) -> bool) -> Vec<&str> { let mut out = Vec::new(); for (at, c) in self.char_indices() { if f(c) { out.push(&self[at..at + " WIDE "]); } } out }\n"
     " fn find(&self, f: impl FnMut(char) -> bool) -> Option<usize> { for (at, c) in self.char_indices() { if f(c) { return Some(at); } } None }\n"
     " fn rfind(&self, f: impl FnMut(char) -> bool) -> Option<usize> { let mut found: Option<usize> = None; for (at, c) in self.char_indices() { if f(c) { found = Some(at); } } found }\n"
@@ -1776,10 +1778,10 @@ static const char ready_text[]=
     " fn starts_with(&self, f: impl FnMut(char) -> bool) -> bool { for c in self.chars() { return f(c); } false }\n"
     " fn ends_with(&self, f: impl FnMut(char) -> bool) -> bool { let mut last = false; for c in self.chars() { last = f(c); } last }\n"
     " fn strip_prefix(&self, f: impl FnMut(char) -> bool) -> Option<&str> { for c in self.chars() { if f(c) { return Some(&self[" WIDE "..]); } break; } None }\n"
-    " fn strip_suffix(&self, f: impl FnMut(char) -> bool) -> Option<&str> { let mut to = 0usize; let mut last = false; for (at, c) in self.char_indices() { to = at; last = f(c); } if last { Some(&self[0..to]) } else { None } }\n"
+    " fn strip_suffix(&self, f: impl FnMut(char) -> bool) -> Option<&str> { let mut to = 0usize; let mut last = false; for (at, c) in self.char_indices() { to = at; last = f(c); } if last { Some(&self[..to]) } else { None } }\n"
     " fn trim_start_matches(&self, f: impl FnMut(char) -> bool) -> &str { let mut from = 0usize; for c in self.chars() { if !f(c) { break; } from += " WIDE "; } &self[from..] }\n"
-    " fn trim_end_matches(&self, f: impl FnMut(char) -> bool) -> &str { let mut to = 0usize; for (at, c) in self.char_indices() { if !f(c) { to = at + " WIDE "; } } &self[0..to] }\n"
-    " fn trim_matches(&self, f: impl FnMut(char) -> bool) -> &str { let mut from = self.len(); let mut to = 0usize; for (at, c) in self.char_indices() { if !f(c) { if from > at { from = at; } to = at + " WIDE "; } } if from > to { return &self[0..0]; } &self[from..to] }\n"
+    " fn trim_end_matches(&self, f: impl FnMut(char) -> bool) -> &str { let mut to = 0usize; for (at, c) in self.char_indices() { if !f(c) { to = at + " WIDE "; } } &self[..to] }\n"
+    " fn trim_matches(&self, f: impl FnMut(char) -> bool) -> &str { let mut from = self.len(); let mut to = 0usize; for (at, c) in self.char_indices() { if !f(c) { if from > at { from = at; } to = at + " WIDE "; } } if from > to { return &self[..0]; } &self[from..to] }\n"
     "}\n"
     "impl Vec {\n"
     " fn binary_search_by(&self, f: impl FnMut(_) -> Ordering) -> Result<usize, usize> { let mut size = self.len(); if size == 0 { return Err(0); } let mut base = 0usize; while size > 1 { let half = size / 2; let mid = base + half; if !f(&self[mid]).is_gt() { base = mid; } size -= half; } let last: Ordering = f(&self[base]); if last.is_eq() { Ok(base) } else if last.is_lt() { Err(base + 1) } else { Err(base) } }\n"
@@ -1808,7 +1810,7 @@ static Expr *any_of(X *x,Expr *f) {
     for (int i=0;i<f->arg_count;i++) { Expr *one=two(x,EXPR_BINARY,TOK_EQEQ,id(x,n),f->args[i]); all=all?two(x,EXPR_BINARY,TOK_OROR,all,one):one; }
     ADD(x->a,c->closure_params,c->closure_param_count,((Param){.name=n,.pat=pat(x,PAT_IDENT,n,false),.span=f->span})); c->rhs=c->then_branch=c->tail_expr=all; return c;
 }
-static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refers,bool library);
+static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refers,const char *library);
 static bool expand_ready(const ClosureEnv *v,Expr *e) {
     static const char *const names[]={"split","split_terminator","split_inclusive","rsplit","splitn","rsplitn","split_once","rsplit_once","matches","match_indices","find","rfind","contains","starts_with","ends_with","strip_prefix","strip_suffix",
         "trim_start_matches","trim_end_matches","trim_matches","binary_search_by","binary_search_by_key","partition_point","get_or_insert_with","retain",NULL};
@@ -1828,7 +1830,7 @@ static bool expand_ready(const ClosureEnv *v,Expr *e) {
         for (int j=0;j<m->items[i]->method_count;j++) {
             Item *it=m->items[i]->methods[j]; if (!eq(it->name,n) || it->param_count!=e->arg_count+1) continue;
             if (g) { if (!eq(want,"String")) return false; e->args[e->arg_count-1]=g; }
-            return put_in(v,x,e,it,NULL,refers,true);
+            return put_in(v,x,e,it,NULL,refers,want);
         }
     }
     return false;
@@ -1858,9 +1860,14 @@ static bool expand_taker(const ClosureEnv *v,Expr *e) {
     if (e->kind==EXPR_METHOD_CALL && iterates(start(v,e),receiver(e))) return false;
     Item *f=v->taker(v->sema,e,&self,&refers);
     if (!f) return false;
-    return put_in(v,start(v,e),e,f,self,refers,false);
+    return put_in(v,start(v,e),e,f,self,refers,NULL);
 }
-static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refers,bool library) {
+static TypeExpr *text_lent(X *x) {
+    TypeExpr *t=arena_alloc(x->a,sizeof(*t)),*r=arena_alloc(x->a,sizeof(*r)); *t=(TypeExpr){.kind=TY_NAMED,.name="str"}; *r=(TypeExpr){.kind=TY_REF,.inner=t}; return r;
+}
+static bool is_open_text(X *x,Expr *of) { const char *t=x->v->type_of(x->v->sema,of); return !t || eq(t,"_") || eq(t,"&_"); }
+static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refers,const char *library) {
+    bool on_text=library && eq(library,"String");  /* `library`: the type a function of the library is one of, or NULL */
     int off=e->kind==EXPR_METHOD_CALL && f->param_count && f->params[0].is_self; const Subst *s=NULL;
     if (f->requires_count || f->ensures_count) { fail(x,f->span,"CL3003","a function that takes a closure has no contract",f->source_name); return true; }
     if (f->param_count!=e->arg_count+off || (e->kind==EXPR_METHOD_CALL && !off)) { fail(x,e->span,"CL3006","wrong number of arguments",f->source_name); return true; }
@@ -1893,14 +1900,17 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
             to=a;
         } else {
             char *n=fresh(x,p->name); TypeExpr *t=p->type; x->self=self; t=copy_type(x,t); x->self=NULL;
-            if (i<off && p->self_ref) a=un(x,TOK_AMP,refers?un(x,TOK_STAR,a,false):a,p->self_mut);
-            let(x,n,p->is_mut && !p->self_ref,t && t->kind!=TY_INFER && !(library && i<off)?t:NULL,a); x->cur->stmts[x->cur->stmt_count-1]->whole=true; to=id(x,n);  /* what is made for an argument lasts as long as the statement with the call, as in Rust */
+            if (i<off && p->self_ref) a=un(x,TOK_AMP,refers || (on_text && is_open_text(x,a) && is_place(a))?un(x,TOK_STAR,a,false):a,p->self_mut);
+            if (library && i<off) t=on_text && is_open_text(x,receiver(e))?text_lent(x):NULL;  /* a text is known as one, also where its type is not found out yet */
+            let(x,n,p->is_mut && !p->self_ref,t && t->kind!=TY_INFER?t:NULL,a); x->cur->stmts[x->cur->stmt_count-1]->whole=true; to=id(x,n);  /* what is made for an argument lasts as long as the statement with the call, as in Rust */
         }
         *one=(Subst){p->name,to,s,false}; s=one;
     }
-    x->self=self; x->other=true; x->ready=library; x->names_of=f; Expr *body=copy(x,f->body,s); x->names_of=NULL; x->ready=false; TypeExpr *ret=copy_type(x,f->ret_type); x->self=NULL; x->other=false;
+    x->self=self; x->other=true; x->ready=library!=NULL; x->names_of=f; Expr *body=copy(x,f->body,s); x->names_of=NULL; x->ready=false; TypeExpr *ret=copy_type(x,f->ret_type); x->self=NULL; x->other=false;
     if (body->kind!=EXPR_BLOCK) body=with_tail(x,body);
     body->here=true; body->home=library?NULL:f; body->closure_ret=ret && whole_type(ret)?ret:NULL;
+    if (!body->known) body->known=e->known;  /* the type of the call is that of what stands for it */
+    if (!x->first.ahead->known) x->first.ahead->known=e->known;
     x->first.ahead->tail_expr=body; if (!x->failed) become(e,x->first.ahead);
     return true;
 }

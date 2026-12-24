@@ -433,6 +433,8 @@ struct Expr {
     size_t str_len;
     char *num_suffix;
     bool lent_cut;        /* one of a list, after a `&`: the borrow checker keeps the list as it is meanwhile, and nothing is copied */
+    bool own_arms;          /* an `if` or `match`: one arm gives a text of its own, so all do */
+    bool in_loop;           /* `m.iter_mut()` that a `for` goes over */
     bool of_range;        /* `x[a..b]`, which is written as x.slice(a, b): a new value, not the place */
     char **path_segs;
     int path_len;
@@ -681,6 +683,7 @@ struct Item {
     int field_count;
     bool is_linear;
     bool is_repr_c;
+    const char *repr;       /* `#[repr(u8)]`: the type of the number of a variant */
     bool is_copy;
     /* Enum */
     bool numbered;          /* a variant says its number: that is not its place among them */
@@ -1066,6 +1069,7 @@ bool clack_empty_list(const Expr *e);  /* `[]` */
 bool clack_lasts(const SemaProgram *p,const Expr *e,bool (*local)(void *,const Expr *),void *at);
 bool clack_type_lasts(const SemaProgram *p,const TypeExpr *t);
 bool clack_library_args(const char *of,const char *name,int *least,int *most);
+char *clack_near_text_method(Arena *a, const char *name);
 bool clack_is_library_method(const char *name);
 const char *clack_library_fn(const char *path);  /* the full name of the library function a path means, or NULL */
 bool clack_codegen_c(const SemaProgram *sema, const MirProgram *mir,
