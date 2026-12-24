@@ -19,7 +19,7 @@ typedef struct Impl {
     bool library;           /* only says what the library has */
     bool rest;              /* `impl<T> Future for T`: of what has no other */
 } Impl;
-typedef struct Env { const char *name; T *type; struct Env *up; bool plain; } Env;  /* `plain`: a number that is matched behind a `&`; later stages have it as the number itself */
+typedef struct Env { const char *name; T *type; struct Env *up; bool plain, twice; } Env;  /* `plain`: a number that is matched behind a `&`; later stages have it as the number itself; `twice`: a `&T` that is matched behind a `&`, so a `&&T` in Rust */
 typedef enum { DO_NOTHING, DO_CALL, DO_METHOD, DO_VALUE, DO_CONST, DO_TYPE, DO_INDIRECT, DO_LEND, DO_KEEP, DO_CALLED, DO_NAME, DO_TASK, DO_CHANNEL } Do;
 struct Site {
     Do what;
@@ -802,7 +802,7 @@ static Expr *operand(Expr *e) { return e->rhs ? e->rhs : e->lhs; }
 static Expr *callee(Expr *e) { return e->callee ? e->callee : e->lhs; }
 static const char *name_of(Expr *e) { return !e ? NULL : e->method_name ? e->method_name : e->path_len ? e->path_segs[e->path_len - 1] : e->str_val; }
 static struct Site *site(G *g, Expr *e) { if (!e->site) e->site = NEW(struct Site); return e->site; }
-static void let_name(G *g, const char *n, T *t) { if (!n || eq(n, "_")) return; Env *v = NEW(Env); *v = (Env){n, t, g->env, false}; g->env = v; }
+static void let_name(G *g, const char *n, T *t) { if (!n || eq(n, "_")) return; Env *v = NEW(Env); *v = (Env){n, t, g->env, false, false}; g->env = v; }
 static bool reaches(Env *all, Env *v) { while (all && all != v) all = all->up; return all != NULL; }
 static Env *variable(G *g, const char *n) { Env *v = g->env; while (v && !eq(v->name, n)) v = v->up; return v; }
 /* The variable n is named here; `value`: for more than to call it. */
@@ -1330,7 +1330,8 @@ static void pattern_in(G *g, Pattern *p, T *t, bool by_ref) {
         } else if (is(in, "Option") && in->arg_count && p->sub_count) parts[0] = in->args[0];
         else if (is(in, "Result") && in->arg_count > 1 && p->sub_count) parts[0] = in->args[eq(v, "Err")];
     }
-    for (int i = 0; i < p->sub_count; ++i) { bool lent = seen && resolve(parts[i])->kind != TY_REF; pattern_in(g, p->subpats[i], lent ? ref(g, parts[i], mut) : parts[i], lent && !mut); }
+    for (int i = 0; i < p->sub_count; ++i) { bool lent = seen && resolve(parts[i])->kind != TY_REF; Env *before = g->env; pattern_in(g, p->subpats[i], lent ? ref(g, parts[i], mut) : parts[i], lent && !mut);
+        if (seen && !lent && !mut && !resolve(parts[i])->is_mut && p->subpats[i]->kind == PAT_IDENT && g->env != before && eq(g->env->name, p->subpats[i]->name)) g->env->twice = true; }
 }
 #undef PART_AT
 static void pattern(G *g, Pattern *p, T *t) { pattern_in(g, p, t, false); }
@@ -1355,7 +1356,8 @@ static void loop_by_next(G *g, Expr *e) {
     ADD(match_->arms, match_->arm_count, some); ADD(match_->arms, match_->arm_count, none);
     body->tail_expr = match_; again->then_branch = body; again->invariant_expr = loop->invariant_expr;
     e->kind = EXPR_BLOCK;
-    Stmt *over = let_stmt(g, "it__", true, loop->for_iter); over->whole = true; ADD(e->stmts, e->stmt_count, over);  /* a guard in there lasts as long as the loop */
+    ADD(e->stmts, e->stmt_count, let_stmt(g, "it__", true, loop->for_iter));
+    e->stmts[e->stmt_count - 1]->whole = true;  /* what is made on the way stays until the loop is over: the guard of `for x in m.lock().unwrap().iter_mut()` */
     e->tail_expr = again;
 }
 static T *field_of(G *g, T *t, const char *n) {
@@ -2945,6 +2947,10 @@ static T *infer_any(G *g, Expr *e, T *want) {
             return ref(g, a, e->is_mut_ref);
         }
         a = infer(g, operand(e), e->op == TOK_STAR ? NULL : want);
+        if (e->op == TOK_STAR && operand(e)->kind == EXPR_IDENT && operand(e)->path_len < 2 && !operand(e)->one_less && a && resolve(a)->kind == TY_REF) {
+            Env *v = variable(g, name_of(operand(e))); struct Site *s = e->site;
+            if (v && v->twice) { *e = *operand(e); if (s && !e->site) e->site = s; e->one_less = true; return a; }
+        }
         if (e->op == TOK_STAR) {
             T *t = resolve(a);
             if (pointer_to(g, t) && pointer_to(g, t)->kind != TY_DYN) { Expr *of = operand(e); struct Site *s = e->site; T *in = pointer_to(g, t); Expr *u = unboxed(g, of); *e = *u; e->site = s; e->starred = true; e->lhs->known = named(g, "Vec", 1, in, NULL); e->rhs->known = named(g, "usize", 0, NULL, NULL); return in; }

@@ -690,12 +690,21 @@ static bool is_copied(Lower *l,int id) {
     if (t && (t->kind==TY_TUPLE || t->kind==TY_ARRAY || eq(t->name,"Option") || eq(t->name,"Result")) && copied(l,t)==1) v->is_copy=true;
     return v->is_copy;
 }
-/* A name that is a `&` in Rust, whatever stands for it here: `let t = s.trim_matches(..)` has a text of its own, and `t` can still be used
- * as often as one likes. */
+/* Whether a value of this type is copied in Rust, and is so because of a `&` in it. */
+static bool copies_a_ref(Lower *l,const TypeExpr *t,bool *ref) {
+    while (t && t->kind==TY_INFER && t->inner) t=t->inner;
+    if (!t) return false;
+    if (t->kind==TY_REF) { *ref=true; return !t->is_mut; }
+    if (t->kind==TY_ARRAY) return copies_a_ref(l,t->inner,ref);
+    if (t->kind!=TY_TUPLE && !((eq(t->name,"Option") || eq(t->name,"Result")) && t->arg_count)) return copied(l,(TypeExpr *)t)==1;
+    for (int i=0;i<t->arg_count;i++) if (!copies_a_ref(l,t->args[i],ref)) return false;
+    return true;
+}
+/* A name that is a `&` in Rust, or an option or a tuple of some, whatever stands for it here: `let t = s.trim_matches(..)` has a text of its
+ * own, and `t` can still be used as often as one likes. */
 static bool names_shared(Lower *l,int src,const Expr *e) {
     if (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_PATH) || !e->known || local_named(l,(Expr *)e)!=src) return false;
-    const TypeExpr *t=e->known; while (t && t->kind==TY_INFER && t->inner) t=t->inner;
-    return t && t->kind==TY_REF && !t->is_mut;
+    bool ref=false; return copies_a_ref(l,e->known,&ref) && ref;
 }
 static void transfer(Lower *l,int dst,int src,Expr *e) {
     if (!open_block(l) || src<0) return;
@@ -1748,9 +1757,12 @@ static char *said(Lower *l,Expr *e) {
     if (!e || !untold(t) || !e->full) return t;
     return hole(behind_refs(e->full),LIBRARY)?"std":typename_of(l,e->full);
 }
-/* A method of the library's own types: no method of this program can be meant. */
+/* A method of the library's own types: no method of this program can be meant. Nobody writes a `clone` of a tuple or an array. */
 static bool library_method(Lower *l,Expr *e,const char *n) {
     if (!e || e->kind!=EXPR_METHOD_CALL) return false;
+    const Expr *on=e->callee?e->callee:e->lhs; const TypeExpr *t=on && eq(n,"clone")?on->full:NULL;
+    while (t && t->inner && (t->kind==TY_REF || t->kind==TY_INFER)) t=t->inner;
+    if (t && (t->kind==TY_TUPLE || t->kind==TY_ARRAY)) return true;
     return next_called(l,said(l,e->callee?e->callee:e->lhs),n,-1)<0;
 }
 /* Whether what a call returns can hold a reference: by the declared type where there is one. */
