@@ -4414,7 +4414,7 @@ static Value branch(CG *g,Expr *e,Text want) {
             bool ours=*x.type!='&' && in_reach(x);
             x=deref(g,x);
             if (!x.movable && ours && one_only(g,x.type) && takes_part(e)) { Value v=tmp(g,x.type,x.code); zero(g,x); x=v; }
-            if (e->window && cond->claimed && !eq(x.type,"String")) claimed(g,cond,x);  /* a text is itself what a `&str` is here (views.h) */
+            if (e->window && cond->claimed && !eq(x.type,"String") && !views_another(g,x)) claimed(g,cond,x);  /* a text is itself what a `&str` is here (views.h) */
             if (e->window && !x.fixed && !x.movable) { unsigned char seen=x.seen; x=val(x.type,fmt(g,"(*%s)",local_at(g,x))); x.seen=seen; }
             else if (!x.movable) {
                 if (guards || !managed(g,x.type) || x.fixed) x=copy(g,x);
