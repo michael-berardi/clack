@@ -2335,6 +2335,7 @@ static int lower_any(Lower *l,Expr *e) {
         MirOp op=e->op==TOK_AMP?(e->is_mut_ref?MIR_BORROW_MUT:MIR_BORROW_SHARED):MIR_UNOP;
         TypeExpr *of=full_type(l,x),*result=NULL;
         if (cut) of=behind_refs(of);
+        if (e->in_place && of && of->kind==TY_REF) of=of->inner;
         if (op!=MIR_UNOP) { result=new_type(l,TY_REF,NULL,or_unsaid(l,of)); result->is_mut=e->is_mut_ref; }
         else if (dereference(e)) { result=of && of->kind==TY_REF?of->inner:of; if (result==of && of && of->raw && !l->d->error_count) clack_no_star(l->d,e); }
         else if (e->kind==EXPR_FIELD) result=field_type(l,of,name(e));

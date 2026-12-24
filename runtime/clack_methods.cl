@@ -405,8 +405,9 @@ impl<T> Vec<T> {
     pub fn chunks_exact(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while i + n <= self.len() { out.push(&self[i..i + n]); i += n; } out }
     pub fn rchunks(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut to = self.len(); while to > 0 { let from = if to > n { to - n } else { 0 }; out.push(&self[from..to]); to = from; } out }
     pub fn chunk_by<F: FnMut(&T, &T) -> bool>(&self, f: F) -> Vec<&[T]> { let mut f = f; let mut out: Vec<&[T]> = Vec::new(); let mut from = 0; for i in 1..self.len() + 1 { if i == self.len() || !f(&self[i - 1], &self[i]) { out.push(&self[from..i]); from = i; } } if self.is_empty() { out.clear(); } out }
-    pub fn rotate_left(&mut self, n: usize) { let mut rest = self.split_off(n); rest.append(self); *self = rest; }
-    pub fn rotate_right(&mut self, n: usize) { let at = self.len() - n; self.rotate_left(at); }
+    fn turn__(&mut self, from: usize, to: usize) { let mut a = from; let mut b = to; while a + 1 < b { b -= 1; self.swap(a, b); a += 1; } }
+    pub fn rotate_left(&mut self, n: usize) { let all = self.len(); if n > all { panic!("assertion failed: mid <= self.len()"); } self.turn__(0, n); self.turn__(n, all); self.turn__(0, all); }
+    pub fn rotate_right(&mut self, n: usize) { let all = self.len(); if n > all { panic!("assertion failed: k <= self.len()"); } self.rotate_left(all - n); }
 }
 impl<T> Vec<T> {
     pub fn dedup_by<F: FnMut(&mut T, &mut T) -> bool>(&mut self, f: F) { let mut f = f; let all = self.split_off(0); for one in all { let mut x = one; let n = self.len(); let same = if n == 0 { false } else { f(&mut x, &mut self[n - 1]) }; if !same { self.push(x); } } }

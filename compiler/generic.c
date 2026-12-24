@@ -1401,6 +1401,12 @@ static T *item_of(G *g, Expr *e, T *t) {
     if (!el) return NULL;
     return behind && resolve(el)->kind != TY_REF ? ref(g, el, mut) : el;
 }
+/* An array that is given away, where a list is made of it. */
+static T *array_as_list(G *g, Expr *a, T *t) {
+    if (!t || resolve(t)->kind != TY_ARRAY) return t;
+    Expr *of = NEW(Expr), *to = name_expr(g, "list_of__", a->span); struct Site *s = a->site; *of = *a; to->names_item = true;
+    *a = *call_expr(g, to, of, a->span); a->site = s; return infer(g, a, NULL);
+}
 static T *pair_or_one(G *g, T *a, T *b) { if (a && b) return pair(g, a, b); T *t = type(g, TY_TUPLE, NULL, NULL); if (a) ADD(t->args, t->arg_count, a); return t; }
 static bool is_callable(G *g, T *t) { T *a, *r; return signature(g, plain(t), &a, &r); }
 /* `splitn(2, |c| ..)` of a text; the name of a constant is none. */
@@ -1642,7 +1648,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if (IS("retain") && is(base, "Map")) { with(g, a[0], ref(g, base->args[0], false), ref(g, base->args[1], true), truth); return unit(g); }
         if (IS("skip") || IS("take") || IS("step_by")) { infer(g, a[0], size); return vec(g, item); }
         if (IS("try_for_each")) { t = with(g, a[0], item, NULL, want && !is_open(resolve(want)) ? want : NULL); if (!e->want && !e->targ_count && t) { e->want = t; ADD(g->late, g->late_count, &e->want); } return t; }
-        if (IS("zip")) { t = infer(g, a[0], NULL); T *other = item_of(g, a[0], t); return other ? vec(g, pair(g, item, other)) : NULL; }
+        if (IS("zip")) { t = array_as_list(g, a[0], infer(g, a[0], NULL)); T *other = item_of(g, a[0], t); return other ? vec(g, pair(g, item, other)) : NULL; }
         if (IS("chain")) { T *more = item_of(g, a[0], infer(g, a[0], NULL)); if (more) try_unify(g, item, more); return vec(g, item); }
         if ((IS("windows") || IS("chunks") || IS("chunks_exact")) && element(base)) { infer(g, a[0], size); return vec(g, ref(g, type(g, TY_SLICE, NULL, own), false)); }
         return NULL;
@@ -2427,6 +2433,13 @@ static T *call(G *g, Expr *e, T *want) {
                 Expr *x = e->args[0]; Span at = e->span; struct Site *s = e->site; memset(e, 0, sizeof(*e)); e->kind = EXPR_CAST; e->span = at; e->lhs = x; e->cast_type = to; e->site = s; return to;
             }
             if (from_text(to, resolve(t))) { Expr *x = e->args[0]; struct Site *s = e->site; *e = *method_expr(g, x, "to_string", NULL, e->span); e->site = s; return to; }
+            T *given_ = resolve(t);
+            if (is(to, "Vec") && given_->kind == TY_ARRAY) { if (element(to) && element(given_)) meet(g, element(given_), element(to)); Expr *x = e->args[0]; struct Site *s = e->site; *e = *x; if (s) e->site = s; array_as_list(g, e, given_); return to; }
+            if (is(to, "Vec") && given_->kind == TY_REF && (element(plain(t)) || text(plain(t)))) {  /* a copy of what is lent */
+                Expr *x = e->args[0]; struct Site *s = e->site; if (text(plain(t))) x = method_expr(g, x, "as_bytes", NULL, e->span);
+                *e = *method_expr(g, x, "to_vec", NULL, e->span); e->site = s; T *all = infer(g, e, NULL); if (element(plain(all)) && element(to)) meet(g, element(plain(all)), element(to)); return to;
+            }
+            if (is(to, "Vec") && text(given_)) { struct Site *s = e->site; *e = *method_expr(g, method_expr(g, e->args[0], "as_bytes", NULL, e->span), "to_vec", NULL, e->span); e->site = s; infer(g, e, NULL); if (element(to)) meet(g, named(g, "u8", 0, NULL, NULL), element(to)); return to; }
             if (try_unify(g, t, to)) { Expr *x = e->args[0]; struct Site *s = e->site; *e = *x; if (s) e->site = s; return to; }
         }
         if (eq(n, "deserialize") && e->arg_count == 1 && trait_named(g, "Deserializer") && resolve(on)->kind != TY_INFER && !find_method(g, on, n, trait, &found)) {
@@ -2778,6 +2791,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
             if (closure_type(w)) { a = give(g, operand(e), closure_type(w)); return ref(g, a, e->is_mut_ref); }
             if (w && w->kind == TY_FN && operand(e)->kind == EXPR_CLOSURE) return ref(g, infer(g, operand(e), w), e->is_mut_ref);
             if (w && w->kind == TY_FN) { struct Site *s = e->site; *e = *operand(e); if (s) e->site = s; return infer_any(g, e, want); }  /* `&f` as a `&dyn Fn` */
+            if (e->in_place) { a = resolve(infer(g, operand(e), NULL)); return ref(g, a->kind == TY_REF ? a->inner : a, true); }
             a = infer(g, operand(e), w && w->kind == TY_REF && (!has_dyn(w) || element(resolve(w->inner))) ? w->inner : NULL);
             if (e->is_mut_ref) to_change(g, operand(e));
             else if (operand(e)->kind == EXPR_METHOD_CALL && operand(e)->of_range && eq(name_of(operand(e)), "slice") && is(resolve(a), "Vec") && element(a)) a = type(g, TY_SLICE, NULL, element(a));  /* a part, and no `Vec` */

@@ -2027,6 +2027,10 @@ static char *infer(Sema *s,Expr *e) {
     case EXPR_UNARY:
         if (e->op==TOK_AMP && e->is_mut_ref) written_to(operand(e));
         a=visit(s,operand(e));
+        if (e->in_place) {  /* a part of a list has a length of its own that nobody changes: `[T]`, not `Vec<T>` */
+            char *of=a && *a=='&'?deref(a):a; size_t n=of?strlen(of):0;
+            return n>5 && !strncmp(of,"Vec<",4)?wrap(s,"&mut [",arena_strndup(s->a,of+4,n-5),"]"):eq(of,"Vec")?"&mut [_]":wrap(s,"&mut ",of,"");
+        }
         if (e->op==TOK_AMP && e->is_mut_ref && behind_shared(s,operand(e)))
             error(s,"CL3008",e->span,"cannot be changed through a shared reference","A &mut needs a mutable reference all the way.");
         else if (e->op==TOK_AMP && e->is_mut_ref && !s->too_deep && never_mut(s,operand(e)))
