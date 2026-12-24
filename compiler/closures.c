@@ -58,6 +58,12 @@ bool clack_keeps(const char *n) {
     static const char *const keeps[]={"push","push_back","push_front","insert","send","replace","store","set","or_insert","get_or_insert","spawn",NULL};
     return one_of(n,keeps);
 }
+/* Methods that the library has in Clack, whose closure is a value there: what such a closure uses is kept with it. */
+static bool kept_there(const char *n) {
+    static const char *const all[]={"retain","retain_mut","dedup_by","extract_if","pop_if","fill_with","resize_with","is_sorted_by","is_sorted_by_key","chunk_by","replacen","split","splitn","rsplit","rsplitn","split_inclusive",
+        "fetch_update","update","get_or_init",NULL};
+    return one_of(n,all);
+}
 /* `into`: the parameter that the closure literal around e goes to; -1 where there is none, -2 where that literal is kept. */
 static void goes(Ways *w,const Expr *e,int into) {
     if (!e) return;
@@ -81,7 +87,7 @@ static void goes(Ways *w,const Expr *e,int into) {
                 if (into==-2 && q>=0) w->t[q].stays=true;
             }
             if (known) continue;
-            bool kept=!method || clack_keeps(n);
+            bool kept=!method || clack_keeps(n) || kept_there(n);
             if (q<0) goes(w,arg->rhs,kept || into==-2?-2:into); else if (kept || into==-2) w->t[q].stays=true;
         }
         return;

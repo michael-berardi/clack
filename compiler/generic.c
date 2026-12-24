@@ -1545,6 +1545,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
             }
             return NULL;
         }
+        if (IS("retain")) return NULL;  /* a method written in the library, like any other */
         T *letter = simple(g, "char");
         for (int i = 0; i + 1 < count; ++i) infer(g, a[i], size_);
         with(g, a[count - 1], letter, NULL, truth);
