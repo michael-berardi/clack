@@ -3947,6 +3947,20 @@ static Value here_block(CG *g,Expr *e,Text want) {
     out=track(g,out); out.movable=managed(g,t); if (out.movable) g->drops->tmp=true;
     return out;
 }
+static bool gives_view(Expr *e);
+static Text place_type(CG *g,Expr *e);
+/* What a block gives. Where that is a part of a text it is the text itself: a pointer to it would be to what ends with the block. */
+static Value text_out(CG *g,Expr *e,Expr *end,Text *expected) {
+    bool open=!e->loose && e!=g->fn->body && (!*expected || eq(*expected,"&_") || eq(*expected,"&String"));
+    if (open) {
+        Expr *of=end->kind==EXPR_UNARY && end->op==TOK_AMP && !end->is_mut_ref?operand(end):NULL; bool part=of && of->kind==EXPR_METHOD_CALL && eq(of->method_name,"slice");
+        Text t=part?place_type(g,operand(of)):NULL; while (t && *t=='&') t++;
+        if (gives_view(end) || string(t)) *expected="String";
+    }
+    Value tail=eval(g,end,*expected);
+    if (open && eq(tail.type,"&String")) for (Drop *d=g->drops;d;d=d->next) if (d->tmp && eq(tail.code,fmt(g,"&(%s)",d->value.code))) { *expected="String"; return d->value; }  /* a block in it gave one */
+    return tail;
+}
 /* `let n = match &p { k => k };`: the type checker calls that a reference, so it has to be one, and not a copy of what it refers to. */
 bool clack_gives_ref(const Expr *e) {
     Text t=e && (e->kind==EXPR_MATCH || e->kind==EXPR_IF || e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE)?e->resolved_type:NULL;
@@ -4014,7 +4028,7 @@ static Value block(CG *g,Expr *e,Text expected) {
             }
         } else if (st->kind==STMT_PROVE) assertion(g,st->expr,MIR_PROVE,"prove!");
         else if (st->kind==STMT_EXPR) {
-            if (!st->has_semi && !e->tail_expr && i==e->stmt_count-1) tail=eval(g,st->expr,expected);
+            if (!st->has_semi && !e->tail_expr && i==e->stmt_count-1) tail=text_out(g,e,st->expr,&expected);
             else {
                 Drop *before=g->drops; bool lent=g->lent_tmp; g->lent_tmp=false;
                 discard(g,expr(g,st->expr,"()")); lent_to(g,NULL);
@@ -4027,7 +4041,7 @@ static Value block(CG *g,Expr *e,Text expected) {
     }
     Expr *end=e->tail_expr?e->tail_expr:e->kind==EXPR_UNSAFE?operand(e):NULL;
     if (end) {
-        directive(g,end->span); tail=eval(g,end,expected);
+        directive(g,end->span); tail=text_out(g,e,end,&expected);
         /* A name that stands for a part of something ends here, and with it the promise that the something does not change. */
         if (tail.seen && managed(g,tail.type) && g->vars!=scope && e!=g->fn->body && !(tail.seen>1 && expected && *expected=='&')) tail=copy(g,tail);
         if (end->kind==EXPR_IDENT) for (Binding *b=g->vars;b && b!=scope;b=b->next) {
@@ -4281,7 +4295,9 @@ static bool gives_view(Expr *e) {
     if (e->kind==EXPR_IF) return e->else_branch && (gives_view(e->then_branch) || gives_view(e->else_branch));
     if (e->kind==EXPR_MATCH) { for (int i=0;i<e->arm_count;i++) if (gives_view(e->arms[i].body)) return true; return false; }
     Expr *of=e->kind==EXPR_UNARY && e->op==TOK_AMP?operand(e):e;
-    if (!of || of->kind!=EXPR_METHOD_CALL || !of_text(of)) return false;
+    if (!of || of->kind!=EXPR_METHOD_CALL) return false;
+    if (eq(of->method_name,"slice") && (of->text==TEXT_VIEW || of->text==TEXT_COPY)) return true;  /* views.h looks only at texts */
+    if (!of_text(of)) return false;
     if (eq(of->method_name,"slice")) return true;
     for (int i=0;of==e && views[i];i++) if (eq(e->method_name,views[i])) return true;
     return false;
@@ -4308,7 +4324,7 @@ static Value branch(CG *g,Expr *e,Text want) {
             bool ours=*x.type!='&' && in_reach(x);
             x=deref(g,x);
             if (!x.movable && ours && one_only(g,x.type) && takes_part(e)) { Value v=tmp(g,x.type,x.code); zero(g,x); x=v; }
-            if (e->window && cond->claimed) claimed(g,cond,x);
+            if (e->window && cond->claimed && !eq(x.type,"String")) claimed(g,cond,x);  /* a text is itself what a `&str` is here (views.h) */
             if (e->window && !x.fixed && !x.movable) { unsigned char seen=x.seen; x=val(x.type,fmt(g,"(*%s)",local_at(g,x))); x.seen=seen; }
             else if (!x.movable) {
                 if (guards || !managed(g,x.type) || x.fixed) x=copy(g,x);
