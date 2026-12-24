@@ -896,7 +896,12 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
     if (to && to->kind == TY_DYN && from && from->kind == TY_INFER && from->name) { try_unify(g, from, named(g, from->name == INT ? "i64" : "f64", 0, NULL, NULL)); from = resolve(from); }  /* `&5` */
     if (to && to->kind == TY_DYN && from && !is_open(from)) {
         if (value_branches(e)) return;  /* each branch did so for itself */
-        if (from->kind == TY_DYN && (boxed || (got->is_mut == want->is_mut && !want->is_mut))) return;
+        if (from->kind == TY_DYN && (boxed || (got->is_mut == want->is_mut && !want->is_mut))) {  /* what one says of its types, the other says too */
+            for (int i = 0; i < to->arg_count; ++i) for (int k = 0; k < from->arg_count; ++k) if (eq(to->args[i]->name, from->args[k]->name)) {
+                meet(g, from->args[k], to->args[i]); if (from->args[k]->inner && to->args[i]->inner) meet(g, from->args[k]->inner, to->args[i]->inner);
+            }
+            return;
+        }
         if (from->kind != TY_DYN && !(box_of(from) && box_of(from)->kind == TY_DYN)) {
             for (int i = 0; i < to->arg_count; ++i) require(g, from, to->args[i], e->span, shown(g, to));
             given_to(g, to, from, false);
@@ -1223,7 +1228,7 @@ static bool pattern_around(G *g, Pattern *p, T *t, bool by_ref) {
     T *whole = resolve(t), *el;
     switch (p->kind) {
     case PAT_OR: for (int i = 0; i < p->sub_count; ++i) pattern_in(g, p->subpats[i], t, by_ref); return true;
-    case PAT_REF: pattern_in(g, p->subpats[0], whole && whole->kind == TY_REF ? whole->inner : t, false); return true;
+    case PAT_REF: pattern_in(g, p->subpats[0], whole && whole->kind == TY_REF && !is(resolve(whole->inner), "str") ? whole->inner : t, false); return true;  /* a `str` has no name of its own: that was a `&&str` */
     case PAT_AT: let_name(g, p->name, t); if (p->subpats[0]->kind != PAT_REST) pattern_in(g, p->subpats[0], t, by_ref); return true;
     case PAT_SLICE:
         el = element(plain(t)); if (!el) el = open(g, NULL);
@@ -3017,6 +3022,8 @@ static T *infer_any(G *g, Expr *e, T *want) {
         else if (is(t, "Map") && t->arg_count > 1) { Env *by = e->for_iter->kind == EXPR_IDENT && e->for_iter->path_len < 2 ? variable(g, name_of(e->for_iter)) : NULL; bool seen = r->kind == TY_REF || (by && by->plain);
             one = type(g, TY_TUPLE, NULL, NULL); for (int i = 0; i < 2; ++i) { T *of = t->args[i]; bool lent = seen && !is_open(resolve(of)) && resolve(of)->kind != TY_REF && type_item(g, of); ADD(one->args, one->arg_count, lent ? ref(g, of, i && r->kind == TY_REF && r->is_mut) : of); } }
         else if (element(t)) one = r->kind == TY_REF && resolve(element(t))->kind != TY_REF ? ref(g, element(t), r->is_mut) : element(t);
+        Expr *body = e->then_branch ? e->then_branch : e->tail_expr; Stmt *first = body && body->stmt_count ? body->stmts[0] : NULL;
+        if (r->kind == TY_REF && element(t) && resolve(one)->kind == TY_REF && first && first->let_pat && first->let_pat->kind == PAT_REF && first->let_init && first->let_init->kind == EXPR_IDENT && eq(name_of(first->let_init), e->for_var)) one = ref(g, one, r->is_mut);  /* `for &x in &list` of a list of references */
         let_name(g, e->for_var, one);
         if (e->invariant_expr) infer(g, e->invariant_expr, NULL);
         struct Leaves in = {e, NULL, g->leaves}; g->leaves = &in;

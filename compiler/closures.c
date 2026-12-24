@@ -192,6 +192,32 @@ bool clack_used_as_option(const Expr *block,int at) {
     for (int i=at+1;i<block->stmt_count;i++) if (block->stmts[i] && (as_option(block->stmts[i]->let_init,n) || as_option(block->stmts[i]->expr,n))) return true;
     return as_option(block->tail_expr,n);
 }
+/* The call of an `async fn` that is not awaited right there is a future, and what the function is given is kept in it. */
+static void in_futures(Ways *w,const Expr *e) {
+    if (!e) return;
+    const Expr *f=e->kind==EXPR_CALL?e->callee?e->callee:e->lhs:NULL; bool method=e->kind==EXPR_METHOD_CALL;
+    if ((f || method) && !e->awaited) {
+        const char *n=method?e->method_name:f->path_len?f->path_segs[f->path_len-1]:f->kind==EXPR_IDENT?f->str_val:NULL;
+        for (int k=0;n && k<w->n;k++) {
+            Taker *t=&w->t[k]; int off=method && t->f->param_count && t->f->params[0].is_self;
+            if (t->f->is_async && t->f->param_count==e->arg_count+off && eq(t->f->name,n)) t->stays=true;
+        }
+    }
+    const Expr *parts[]={e->lhs,e->rhs,e->callee,e->tail_expr,e->cond,e->then_branch,e->else_branch,e->for_iter};
+    for (int i=0;i<8;i++) { bool seen=false; for (int k=0;k<i;k++) seen|=parts[k]==parts[i]; if (!seen) in_futures(w,parts[i]); }
+    for (int i=0;i<e->arg_count;i++) in_futures(w,e->args[i]);
+    for (int i=0;i<e->field_count;i++) in_futures(w,e->fields[i].value);
+    for (int i=0;i<e->stmt_count;i++) { in_futures(w,e->stmts[i]->let_init); in_futures(w,e->stmts[i]->expr); }
+    for (int i=0;i<e->arm_count;i++) { in_futures(w,e->arms[i].guard); in_futures(w,e->arms[i].body); }
+}
+static void futures_in(Ways *w,Item **items,int count) {
+    for (int i=0;i<count;i++) {
+        Item *it=items[i];
+        if (it->kind==ITEM_MOD) futures_in(w,it->mod_items,it->mod_item_count);
+        if (it->kind==ITEM_IMPL || it->kind==ITEM_TRAIT) futures_in(w,it->methods,it->method_count);
+        if (it->kind==ITEM_FN) in_futures(w,it->body);
+    }
+}
 void clack_closure_params(Arena *a,ModuleAst **m,int count) {
     Ways w={.a=a};
     for (int i=0;i<count;i++) if (m[i]->callables) takers_of(&w,m[i],m[i]->items,m[i]->item_count,false);
@@ -200,6 +226,8 @@ void clack_closure_params(Arena *a,ModuleAst **m,int count) {
         Expr *b=w.t[i].f->body; if (!b) continue;
         goes(&w,b,-1);
     }
+    bool async=false; for (int i=0;i<w.n;i++) async|=w.t[i].f->is_async;
+    for (int i=0;async && i<count;i++) futures_in(&w,m[i]->items,m[i]->item_count);
     /* A function that comes back to itself with a closure cannot be written out in itself. */
     bool *seen=arena_alloc(a,(size_t)w.n+1); int *todo=arena_alloc(a,sizeof(int)*(size_t)(w.n+1));
     for (int i=0;i<w.n;i++) {
