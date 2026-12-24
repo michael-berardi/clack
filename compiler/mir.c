@@ -1548,6 +1548,12 @@ static Expr *as_wanted(Lower *l,Expr *e,TypeExpr *want) {
     return ref;
 }
 /* The declared type of the i-th argument of something that keeps it: a variant, `Some`, `vec!`, `v.push(..)`. */
+/* `Level::Some`: a case of an enum of the program, not the library's. */
+static bool own_variant(Lower *l,Expr *target,const char *n) {
+    if (!target || target->path_len<2) return false;
+    NAMED(i,l->s->types,target->path_segs[target->path_len-2]) for (int j=0;enum_at(l->s,i) && j<enum_at(l->s,i)->variant_count;j++) if (eq(enum_at(l->s,i)->variants[j].name,n)) return true;
+    return false;
+}
 static TypeExpr *kept_type(Lower *l,Expr *e,const char *n,Expr *target,int i,TypeExpr *want) {
     want=behind_refs(want);
     if (e->kind==EXPR_METHOD_CALL) {
@@ -1558,7 +1564,7 @@ static TypeExpr *kept_type(Lower *l,Expr *e,const char *n,Expr *target,int i,Typ
         if (eq(on->name,"Map") && on->arg_count==2 && (eq(n,"insert") || eq(n,"set")) && i==1) return on->args[1];
         return (eq(on->name,"Option") || eq(on->name,"Result")) && on->arg_count && eq(n,"unwrap_or") && !i?on->args[0]:NULL;
     }
-    bool named=want && want->kind==TY_NAMED;
+    bool named=want && want->kind==TY_NAMED,own=own_variant(l,target,n);
     if (e->kind==EXPR_MACRO_CALL) {
         TypeExpr *held=eq(n,"vec") && (i==0 || e->op!=TOK_SEMI) && named?element_type(l,want):NULL;
         if (!held && i && eq(n,"vec") && e->op!=TOK_SEMI) {  /* without a type written, the first element says it */
@@ -1567,8 +1573,8 @@ static TypeExpr *kept_type(Lower *l,Expr *e,const char *n,Expr *target,int i,Typ
         }
         return held && !i && e->args[0]->kind==EXPR_ARRAY_REPEAT?new_type(l,TY_ARRAY,NULL,held):held;  /* `vec![x; n]` is made of an array */
     }
-    if (named && eq(want->name,"Option") && eq(n,"Some")) return want->arg_count?want->args[0]:NULL;
-    if (named && eq(want->name,"Result") && (eq(n,"Ok") || eq(n,"Err"))) return want->arg_count>(eq(n,"Err")?1:0)?want->args[eq(n,"Err")?1:0]:NULL;
+    if (named && !own && eq(want->name,"Option") && eq(n,"Some")) return want->arg_count?want->args[0]:NULL;
+    if (named && !own && eq(want->name,"Result") && (eq(n,"Ok") || eq(n,"Err"))) return want->arg_count>(eq(n,"Err")?1:0)?want->args[eq(n,"Err")?1:0]:NULL;
     const char *owner=target && target->path_len>1?target->path_segs[target->path_len-2]:NULL;
     if (owner) NAMED(k,l->s->types,owner) if (enum_at(l->s,k) && !enum_at(l->s,k)->generic_count)
         for (int j=0;j<enum_at(l->s,k)->variant_count;j++) {
@@ -1858,7 +1864,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         if (target && target->path_len==2 && eq(target->path_segs[0],"serde_json")) { TypeExpr *made=serde_result(l,e,n); if (made) r=made; }
         typed(l,dst,r);
     }
-    else if (!method && count) {
+    else if (!method && count && !own_variant(l,target,n)) {
         TypeExpr *first=full_type(l,args[0]);
         if (eq(n,"Some")) typed(l,dst,container_of(l,"Option",first,NULL));
         else if (eq(n,"Ok")) typed(l,dst,container_of(l,"Result",first,or_nothing(l,NULL)));

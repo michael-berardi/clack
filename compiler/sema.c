@@ -462,6 +462,7 @@ static bool json_type(Sema *s,const char *t) { Item *v=serde_value(s); return v 
 static TypeExpr *within(TypeExpr *t) { return t && t->kind==TY_NAMED && t->arg_count && (eq(last(t->name),"Result") || eq(last(t->name),"Option"))?t->args[0]:NULL; }
 /* Tells the `serde_json::from_str(..)` that `e` starts with what it has to make, from what `e` is to be. With `wrapped`, `e` is to give an
  * option or a result with a `want` in it. */
+static Item *own_case(Sema *s,Expr *e);
 static void to_make(Sema *s,Expr *e,TypeExpr *want,bool wrapped) {
     if (!e || !s->serde || !want) return;
     char *n=ename(e); Expr *from=e->callee?e->callee:e->lhs;
@@ -481,7 +482,7 @@ static void to_make(Sema *s,Expr *e,TypeExpr *want,bool wrapped) {
     case EXPR_CALL: {
         char *f=from?ename(from):NULL;
         if (!f) break;
-        if (!wrapped && e->arg_count==1 && (eq(f,"Some") || eq(f,"Ok"))) to_make(s,e->args[0],within(want),false);
+        if (!wrapped && e->arg_count==1 && (eq(f,"Some") || eq(f,"Ok")) && !own_case(s,from)) to_make(s,e->args[0],within(want),false);
         else if (wrapped && !e->made && from->path_len>1 && eq(from->path_segs[0],"serde_json")) e->made=want;
         break;
     }
@@ -620,6 +621,15 @@ static char *variant(Pattern *p) { return p ? (p->variant ? p->variant : p->name
 static EnumVariant *lookup_variant(Item *en,const char *name) {
     if (en) for (int i=0;i<en->variant_count;i++) if (eq(en->variants[i].name,last(name))) return &en->variants[i];
     return NULL;
+}
+/* `Some`, `None`, `Ok` and `Err` alone are the library's, whatever cases the enums of the program have. */
+static bool library_case(const char *n) { return eq(n,"Some") || eq(n,"None") || eq(n,"Ok") || eq(n,"Err"); }
+static Item *type_named(Sema *s,const char *n);
+/* `Level::None(..)` of an enum of the program that has such a case. */
+static Item *own_case(Sema *s,Expr *e) {
+    if (!e || e->path_len<2) return NULL;
+    const char *q=e->path_segs[e->path_len-2]; Item *it=type_named(s,eq(q,"Self")?s->self:q);
+    return it && it->kind==ITEM_ENUM && lookup_variant(it,e->path_segs[e->path_len-1])?it:NULL;
 }
 /* Whether there is a shared reference on the way: `&T`, or a `&mut` to one. Nothing is changed through that. */
 static bool shared_way(const char *t) {
@@ -765,7 +775,7 @@ static void pattern(Sema *s,Pattern *p,char *t,bool matching,bool mut) {
                 Item *owner=NULL; int owners=0;
                 for (int i=0;i<s->p->enum_count;i++) {
                     Item *x=s->p->all_enums[i];
-                    if (lookup_variant(x,variant(p)) && (!p->variant || !strcmp(p->name,last(x->name)) || eq(x->name,p->name))) owner=x,owners++;
+                    if (lookup_variant(x,variant(p)) && (!p->variant?!library_case(p->name): !strcmp(p->name,last(x->name)) || eq(x->name,p->name))) owner=x,owners++;
                 }
                 if (owners==1) v=lookup_variant(owner,variant(p));
                 else if (eq(variant(p),"Some") || eq(variant(p),"Ok") || eq(variant(p),"Err")) spread(s,p,1);
@@ -897,7 +907,7 @@ static bool covered(Cover *c,Matrix *m,char **types,int width) {
             Item *owner=NULL; int owners=0;
             for (int k=0;p->kind==PAT_ENUM && k<s->p->enum_count;k++) {
                 Item *x=s->p->all_enums[k];
-                if (lookup_variant(x,n) && (!p->variant || eq(x->name,p->name) || eq(last(x->name),p->name))) owner=x,owners++;
+                if (lookup_variant(x,n) && (!p->variant?!library_case(n): eq(x->name,p->name) || eq(last(x->name),p->name))) owner=x,owners++;
             }
             if (owners==1) en=owner,shape=C_ENUM;
             else if (p->kind==PAT_ENUM && !owners && (eq(n,"Some") || eq(n,"None"))) shape=C_OPTION;
@@ -1310,6 +1320,7 @@ static char *lookup(Sema *s,Expr *e) {
     Item *c=named_const(s,e,name);
     if (c) return c->value_type?type(s,c->value_type):c->init_expr?c->init_expr->resolved_type:"_";
     if (s->contract==2 && eq(name,"result")) return type(s,s->fn->ret_type);
+    if (own_case(s,e)) return own_case(s,e)->name;
     Item *cases=e->path_len>1?FIND(enum,e->path_segs[e->path_len-2]):NULL;
     if (cases) {
         if (!lookup_variant(cases,name) && !named_fn(s,e,name,false)) error(s,"CL3005",e->span,"this enum has no such case",name);
@@ -1595,6 +1606,7 @@ static char *call(Sema *s,Expr *e) {
         }
         return type(s,f->ret_type);
     }
+    if (own_case(s,target)) return own_case(s,target)->name;
     if (eq(name,"Some")) return "Option";
     if (eq(name,"Ok")||eq(name,"Err")) return "Result";
     if (eq(name,"len")||eq(name,"capacity")) return "usize";
@@ -2190,15 +2202,25 @@ static Item *type_named(Sema *s,const char *n) {
 /* With packages, two types may have one name, and a `use` may give one another. The later of them gets another, with its package in it, and every place that
  * writes the name is looked at from the module it stands in. */
 static bool renames(Item *u) { return u->use_path && !eq(u->name,last(u->use_path)) && !eq(last(u->use_path),"*") && strncmp(u->use_path,"std::",5); }
+static bool library_type(const char *n);
+/* `type Result<T> = ..`, as a program or a package may have for itself: what is not in reach of it means the library's. */
+static bool hides_library(const Item *it) { return it->kind==ITEM_TYPE_ALIAS && library_type(it->source_name); }
+/* The module around a place in a file: also one that is written in there, `mod x { .. }`. */
+static const char *module_around(Sema *s,Item **items,int n,const char *here,Span at) {
+    for (int i=0;i<n;i++) if (items[i]->kind==ITEM_MOD && !items[i]->mod_is_external && items[i]->span.start<=at.start && at.start<items[i]->span.end)
+        return module_around(s,items[i]->mod_items,items[i]->mod_item_count,join_path(s,here,items[i]->name),at);
+    return here;
+}
 static Item *type_from(Sema *s,const char *here,const char *path,Span at) {
-    const char *n=last(path); Item *own=NULL; int fits=0,mine=package_of(s,here);
-    for (int i=0;i<s->type_count;i++) if (eq(s->types[i]->source_name,n)) { fits++; if (s->types[i]->package==mine) own=s->types[i]; }
+    const char *n=last(path); Item *own=NULL; int fits=0,owned=0,mine=package_of(s,here); bool hides=false;
+    for (int i=0;i<s->type_count;i++) if (eq(s->types[i]->source_name,n)) { fits++; hides|=hides_library(s->types[i]); if (s->types[i]->package==mine) { own=s->types[i]; owned++; } }
     bool plain=!strstr(path,"::");
+    if (hides) own=NULL;  /* only where it is defined, or a `use` brings it in */
     for (int i=0;!fits && plain && i<s->p->use_count;i++) {  /* `use a::T as U;` */
         Item *u=s->p->all_uses[i];
         if (eq(u->name,n) && same_module(u->module,here) && renames(u)) return type_from(s,here,u->use_path,at);
     }
-    if (!fits || (own && plain)) return own;
+    if (!fits || (owned==1 && own && plain)) return own;
     Walk *seen=NULL; const char *base,*rest=path;
     bool fixed=anchored(s,here,&rest,&base);
     Found f=walk(s,s->types,s->type_count,fixed?base:here,rest,&seen,NULL);
@@ -2210,6 +2232,7 @@ static void types_of_packages(Sema *s) {
     SemaProgram *p=s->p;
     bool some=s->packages && s->packages->n>1;
     for (int i=0;i<p->use_count && !some;i++) some=renames(p->all_uses[i]);
+    for (Item *a=s->aliases;a && !some;a=a->next_alias) { some=hides_library(a); for (Item *b=a->next_alias;b && !some;b=b->next_alias) some=eq(a->name,b->name); }
     if (!some) return;
     int cap=p->struct_count+p->enum_count;
     for (Item *a=s->aliases;a;a=a->next_alias) cap++;
@@ -2226,11 +2249,18 @@ static void types_of_packages(Sema *s) {
         it->name=arena_alloc(s->a,size); snprintf(it->name,size,"%s__%s",it->source_name,mount);
         break;
     }
+    int nth=0;
+    for (Item *a=s->aliases;a;a=a->next_alias) {
+        bool twice=hides_library(a);
+        for (Item *b=s->aliases;b;b=b->next_alias) twice|=a!=b && eq(a->source_name,b->source_name);
+        if (twice) { size_t size=strlen(a->source_name)+24; a->name=arena_alloc(s->a,size); snprintf(a->name,size,"%s__type%d",a->source_name,++nth); }
+    }
     for (int i=0;i<p->module_count;i++) {
         ModuleAst *m=p->modules[i];
+        if (s->traits_file>0 && m->file_id==s->traits_file) continue;  /* the library's own */
         for (int j=0;j<m->type_count;j++) {
             TypeExpr *t=m->types[j];
-            Item *it=t->name && strncmp(t->name,"std::",5)?type_from(s,m->path,t->name,t->span):NULL;
+            Item *it=t->name && strncmp(t->name,"std::",5)?type_from(s,module_around(s,m->items,m->item_count,m->path,t->span),t->name,t->span):NULL;
             if (it) t->name=it->name;
         }
         for (int j=0;j<m->path_count;j++) {
@@ -2242,6 +2272,12 @@ static void types_of_packages(Sema *s) {
                 for (int q=0;q<=k;q++) whole=join_path(s,whole,e->path_segs[q]);
                 Item *it=type_from(s,m->path,whole,e->span);
                 if (it) { e->path_segs[k]=it->name; changed=true; }
+            }
+            if (!changed && e->kind==EXPR_PATH) {  /* `package::Unit`, a value */
+                char *whole=NULL;
+                for (int q=0;q<e->path_len;q++) whole=join_path(s,whole,e->path_segs[q]);
+                Item *it=type_from(s,m->path,whole,e->span);
+                if (it && it->kind==ITEM_STRUCT && it->is_unit) { e->path_segs+=e->path_len-1; e->path_segs[0]=it->name; e->path_len=1; changed=true; }
             }
             if (!changed) continue;
             char *whole=NULL;
@@ -2334,7 +2370,10 @@ static void one_name_each(Sema *s) {
         TypeExpr *t=s->p->modules[i]->types[j];
         for (int steps=0;t->kind==TY_NAMED && t->name && steps<64;steps++) {
             if (eq(t->name,"std::cmp::Ordering") || eq(t->name,"cmp::Ordering")) t->name="Ordering";
+            static const char *const whole[]={"std::result::Result","std::option::Option","std::string::String","std::vec::Vec",NULL};
+            for (int k=0;whole[k];k++) if (eq(t->name,whole[k])) t->name=(char *)last(whole[k]);
             if (!strncmp(t->name,"std::",5)) break;
+            if (library_type(t->name)) break;  /* what the program calls so where this stands has a name of its own by now */
             const char *n=last(t->name);
             Item *it=type_named(s,n),*a=it?NULL:alias_named(s,n);
             if (a && t->arg_count && !a->generic_count) a=NULL;

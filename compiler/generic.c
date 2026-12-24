@@ -195,6 +195,10 @@ static void key_of(G *g, StrBuf *b, T *t) {
     t = resolve(t);
     if (!t) { sb_push_str(b, "()"); return; }
     sb_printf(b, "%d%s", (int)t->kind, t->is_mut ? "m" : "");
+    if (t->kind == TY_DYN) {  /* `dyn a::T` is `dyn T`: a trait is known by its name alone */
+        for (int i = 0; i < t->arg_count; ++i) { T one = *t->args[i]; one.name = (char *)last(one.name); sb_push_str(b, i ? "," : "<"); key_of(g, b, &one); }
+        sb_push_str(b, ">"); return;
+    }
     if (t->kind == TY_FNITEM) sb_printf(b, "%p", (void *)t->item);
     else if (t->name) sb_push_str(b, eq(t->name, "str") ? "String" : t->name);
     if (t->kind == TY_ARRAY) sb_printf(b, ";%lld", (long long)t->array_len);
@@ -741,6 +745,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
     T *to = box_of(want), *from = box_of(got);
     bool boxed = to && to->kind == TY_DYN;
     if (!boxed && want->kind == TY_REF) { to = resolve(want->inner); from = got->kind == TY_REF ? resolve(got->inner) : got; }
+    if (to && to->kind == TY_DYN && from && from->kind == TY_INFER && from->name) { try_unify(g, from, named(g, from->name == INT ? "i64" : "f64", 0, NULL, NULL)); from = resolve(from); }  /* `&5` */
     if (to && to->kind == TY_DYN && from && !is_open(from)) {
         if (value_branches(e)) return;  /* each branch did so for itself */
         if (from->kind == TY_DYN && (boxed || (got->is_mut == want->is_mut && !want->is_mut))) return;
@@ -1780,6 +1785,10 @@ static T *value(G *g, Expr *e, T *want) {
         struct Site *st = site(g, e); st->what = DO_VALUE; st->fn = fn; st->sub = s; st->type = t;
         return t;
     }
+    if (it && it->kind == ITEM_STRUCT && it->is_unit && !it->generic_count && !fn) {  /* `module::Unit` */
+        e->kind = EXPR_IDENT; e->path_len = 0; e->str_val = it->name;
+        return named(g, it->name, 0, NULL, NULL);
+    }
     return open(g, NULL);
 }
 static bool abstract(G *g, T *t) {
@@ -2770,11 +2779,25 @@ static void to_dyn(G *g, Expr *e, T *from, T *to) {
     if (way == 1 && from->kind == TY_REF && from->is_mut) in = unary(g, TOK_AMP, false, unary(g, TOK_STAR, false, in));
     for (int i = 0; i < d->count; ++i) if (same(g, d->of[i], of)) { wrap(g, e, it->name, fmt(g, "V%d", i), in); return; }
 }
+/* What `fn` of a trait is on a `dyn` of it, or of a trait that asks for it: NULL where neither has it. */
+static Item *of_dyn(G *g, T *of, Expr *on, Item *fn) {
+    for (int i = 0; i < of->arg_count; ++i) {
+        Item *t = trait_named(g, of->args[i]->name);
+        if (member(t, source(fn), ITEM_FN) == fn) return dyn_fn(g, of, dyn_way(on->known), fn, of->args[i]);
+        for (int k = 0; t && k < t->bound_count; ++k) if (member(trait_named(g, t->bounds[k].trait->name), source(fn), ITEM_FN) == fn) return dyn_fn(g, of, dyn_way(on->known), fn, t->bounds[k].trait);
+    }
+    return NULL;
+}
 static void finish_site(G *g, Expr *e, struct Site *s) {
     bool natural = false; Span at = e->span;
     switch (s->what) {
     case DO_CALL: {
         T *of = resolve(s->self);
+        T *dyn = box_of(of) ? box_of(of) : of;
+        if (dyn && dyn->kind == TY_DYN && !s->im && e->arg_count) {  /* `Display::fmt(&x, f)`, of a `dyn` or of a box with one */
+            Item *fn = of_dyn(g, dyn, e->args[0], s->fn);
+            if (fn) { Expr *n = method_expr(g, e->args[0], fn->name, NULL, at); for (int i = 1; i < e->arg_count; ++i) ADD(n->args, n->arg_count, e->args[i]); *e = *n; return; }
+        }
         Item *fn = meant(g, s->fn, s->im, s->sub, s->self, s->type, at, &natural);
         if (natural && e->arg_count) { Expr *n = method_expr(g, e->args[0], source(s->fn), NULL, at); for (int i = 1; i < e->arg_count; ++i) ADD(n->args, n->arg_count, e->args[i]); *e = *n; return; }
         if (!fn) return;
@@ -2919,6 +2942,7 @@ static Expr *arm_body(G *g, DynFn *f, const char *method, Expr *on) {
     for (int i = 1; i < f->fn->param_count; ++i) ADD(e->args, e->arg_count, name_expr(g, f->fn->params[i].name, f->fn->span));
     return e;
 }
+static bool derives_debug(G *g, T *of, T *trait) { Impl *im = NULL; return eq(last(trait->name), "Debug") && implements(g, of, named(g, "Debug", 0, NULL, NULL), NULL, &im) == YES && !im; }
 static T *given_as(G *g, Dyn *d, int i, int way) { return way == 3 ? d->of[i] : way ? ref(g, d->of[i], way == 2) : named(g, "Box", 1, d->of[i], NULL); }
 /* Every type that is given as this `dyn` needs the methods that are called on it. */
 static bool needed(G *g) {
@@ -2952,6 +2976,13 @@ static void dispatch(G *g) {
             EnumVariant *v = &it->variants[i]; Pattern *p = variant_pattern(g, v->name, v->tuple_count ? "x__" : NULL, at); p->name = it->name; Expr *body;
             if (!v->tuple_count) { body = node(g, EXPR_MACRO_CALL, at); body->method_name = body->str_val = "unreachable"; body->op = TOK_LPAREN; }
             else if (*v->name == 'V' && !f->trait) { body = arm_body(g, f, NULL, name_expr(g, "x__", at)); body->kind = EXPR_CALL; }
+            else if (*v->name == 'V' && f->way && derives_debug(g, f->of->of[i], f->trait)) {  /* its `Debug` is derived: there is no method to call */
+                Expr *x = name_expr(g, "x__", at);
+                body = arm_body(g, f, NULL, name_expr(g, eq(source(f->like), "fmt") ? "derived_fmt__" : "derived_debug__", at)); body->kind = EXPR_CALL;
+                if (f->way > 1) x = unary(g, TOK_AMP, false, f->way == 2 ? unary(g, TOK_STAR, false, x) : x);
+                Expr **args = NULL; int n = 0; ADD(args, n, x); for (int k = 0; k < body->arg_count; ++k) ADD(args, n, body->args[k]);
+                body->args = args; body->arg_count = n;
+            }
             else if (*v->name == 'V') body = arm_body(g, f, source(f->like), name_expr(g, "x__", at));
             else {
                 Item *to = f->of->item[eq(v->name, "OfBox") ? 0 : 2], *fn = dyn_fn(g, f->of->type, eq(v->name, "OfBox") ? 0 : 2, f->like, f->trait);

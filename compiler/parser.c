@@ -2403,6 +2403,8 @@ static void implementation(Parser *p, Item *it, bool trait) {
     }
     where_clause(p, it);
     members(p, &it->methods, &it->method_count, false);
+    /* Whoever can use the trait can use what it asks for: no `pub` is written there. */
+    if (trait || it->trait_name) for (int i = 0; i < it->method_count; ++i) it->methods[i]->is_pub = true;
 }
 
 static void use_tree(Parser *p) {
