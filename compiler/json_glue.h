@@ -119,7 +119,7 @@ static Text test_of(CG *g,Item *fn,Text name,Text t,Text code) {
     if (!fn) {
         Text n=last(name);
         if (eq(n,"is_none") && option(t)) return fmt(g,"!(%s).is_some",code);
-        if (eq(n,"is_some") && option(t)) return fmt(g,"(%s).is_some",code);
+        if (eq(n,"is_some") && option(t)) return fmt(g,"!!(%s).is_some",code);
         if (eq(n,"is_empty") && (string(t) || generic(t,"Vec") || generic(t,"Map"))) return fmt(g,"!(%s).len",code);
         if (eq(n,"is_null") && serde_type(user_type(g,t),"Value")) return fmt(g,"(%s).tag == 0",code);
         if (eq(n,"not") && eq(t,"bool")) return fmt(g,"!(%s)",code);
@@ -589,7 +589,8 @@ static Text reader(CG *g,Text t) {
         g->indent--; line(g,"}"); line(g,"if (in->kind) return false;"); line(g,"clack_map_sort(out);"); line(g,"return true;");
     } else if (option(t)) {
         line(g,"if (clack_jr_null(in)) return true;"); line(g,"if (in->kind) return false;");
-        line(g,"out->is_some = true;"); line(g,"return %s;",reads(g,arg(g,t,0),"out->val"));
+        if (text_option(g,t)) { line(g,"if (!%s) { clack_str_there(&out->val, false); return false; }",reads(g,arg(g,t,0),"out->val")); line(g,"clack_str_there(&out->val, true); return true;"); }
+        else { line(g,"out->is_some = true;"); line(g,"return %s;",reads(g,arg(g,t,0),"out->val")); }
     } else if (result(t)) {
         line(g,"ClackString key;"); line(g,"if (!clack_jr_open(in, '{', \"enum Result\")) return false;");
         line(g,"if (!clack_jr_variant(in, &key)) return false;");

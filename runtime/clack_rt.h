@@ -300,6 +300,52 @@ void *clack_calloc(size_t count, size_t size);
 void *clack_realloc(void *ptr, size_t n);
 void clack_free(void *ptr);
 
+/* ---- What several holders share ----
+ * An `Arc` is a pointer to the value; the counts are before it, in the same block. All that hold it strongly have one of the weak ones together. */
+#ifndef __cplusplus
+typedef struct ClackShare { int64_t strong, weak; } ClackShare;
+#define CLACK_SHARE(at) ((ClackShare *)(void *)((char *)(at) - sizeof(ClackShare)))
+#define CLACK_SHARE_ALONE INT64_MAX  /* `weak`, while somebody looks whether he is the only one */
+static inline void *clack_share_new(size_t n) {
+    ClackShare *c = clack_alloc(sizeof *c + n);
+    c->strong = c->weak = 1;
+    return c + 1;
+}
+static inline void clack_share_more(void *at) { __atomic_fetch_add(&CLACK_SHARE(at)->strong, 1, __ATOMIC_RELAXED); }
+/* One more that does not keep the value. */
+static inline void clack_share_seen(void *at) {
+    int64_t was = __atomic_load_n(&CLACK_SHARE(at)->weak, __ATOMIC_RELAXED);
+    for (;;) {
+        if (was == CLACK_SHARE_ALONE) was = __atomic_load_n(&CLACK_SHARE(at)->weak, __ATOMIC_RELAXED);
+        else if (__atomic_compare_exchange_n(&CLACK_SHARE(at)->weak, &was, was + 1, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    }
+}
+static inline void clack_share_unseen(void *at) { if (__atomic_fetch_sub(&CLACK_SHARE(at)->weak, 1, __ATOMIC_ACQ_REL) == 1) clack_free(CLACK_SHARE(at)); }
+/* True when it was the last that keeps the value: that is to be released, and then clack_share_unseen. */
+static inline bool clack_share_less(void *at) { return __atomic_fetch_sub(&CLACK_SHARE(at)->strong, 1, __ATOMIC_ACQ_REL) == 1; }
+/* The value is taken out, if nobody else keeps it. */
+static inline bool clack_share_take(void *at) { int64_t one = 1; return __atomic_compare_exchange_n(&CLACK_SHARE(at)->strong, &one, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); }
+/* A strong one more, where there still is one. */
+static inline bool clack_share_up(void *at) {
+    int64_t was = __atomic_load_n(&CLACK_SHARE(at)->strong, __ATOMIC_RELAXED);
+    while (was) if (__atomic_compare_exchange_n(&CLACK_SHARE(at)->strong, &was, was + 1, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return true;
+    return false;
+}
+static inline size_t clack_share_strong(void *at) { return (size_t)__atomic_load_n(&CLACK_SHARE(at)->strong, __ATOMIC_RELAXED); }
+static inline size_t clack_share_weak(void *at) {
+    int64_t weak = __atomic_load_n(&CLACK_SHARE(at)->weak, __ATOMIC_RELAXED);
+    return weak == CLACK_SHARE_ALONE ? 0 : (size_t)(weak - (clack_share_strong(at) > 0));
+}
+/* Whether this holder is the only one, strong or weak. Nobody becomes a weak one while it is looked at. */
+static inline bool clack_share_sole(void *at) {
+    int64_t one = 1;
+    if (!__atomic_compare_exchange_n(&CLACK_SHARE(at)->weak, &one, CLACK_SHARE_ALONE, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return false;
+    bool sole = __atomic_load_n(&CLACK_SHARE(at)->strong, __ATOMIC_ACQUIRE) == 1;
+    __atomic_store_n(&CLACK_SHARE(at)->weak, 1, __ATOMIC_RELEASE);
+    return sole;
+}
+#endif
+
 /* ---- Strings (UTF-8, always NUL-terminated) ----
  * `cap` says who has the bytes: 0 for text that is part of the program (or, for a moment, of something else), which is never freed
  * or written to; anything else is a buffer of its own from malloc, with room for `cap` bytes and the NUL. */
@@ -336,6 +382,10 @@ static inline void clack_str_drop(ClackString *s) {
     s->data = NULL;
     s->len = s->cap = 0;
 }
+/* Each text has an address, also an empty one: an `Option<String>` is None where there is none (compiler/shared.h). */
+static inline ClackString clack_str_some(ClackString s) { return CLACK_UNLIKELY(!s.data) ? CLACK_STR("", 0) : s; }
+/* An `Option<String>` whose text was put there first: whether it counts. */
+static inline void clack_str_there(ClackString *s, bool is) { if (!is) clack_str_drop(s); else *s = clack_str_some(*s); }
 /* The common case is done in place. A string that has to move is given to the runtime and comes back as a value: its address is not
  * known outside of the function that has it. */
 ClackString clack_str_pushed(ClackString s, const char *p, size_t len);

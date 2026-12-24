@@ -821,7 +821,7 @@ static Expr *unary(G *g, TokenKind op, bool mut, Expr *of) { Expr *e = node(g, E
 /* What is in a Box: `b.v[0]`. */
 static Expr *unboxed(G *g, Expr *b) {
     Expr *f = node(g, EXPR_FIELD, b->span), *i = node(g, EXPR_INDEX, b->span), *zero = node(g, EXPR_INT, b->span);
-    f->lhs = b; f->method_name = f->str_val = "v"; zero->num_suffix = "usize"; i->lhs = f; i->rhs = zero;
+    f->lhs = b; f->method_name = f->str_val = "v"; f->in_pointer = true; zero->num_suffix = "usize"; i->lhs = f; i->rhs = zero;
     return i;
 }
 static Stmt *let_stmt(G *g, const char *n, bool mut, Expr *init);
@@ -2687,6 +2687,7 @@ static T *call(G *g, Expr *e, T *want) {
     if (!v && f && e->arg_count == 1 && f->path_len < 2 && eq(n, "to_change__")) {  /* the same part, for who has seen to it that nobody else has it */
         if (f->span.file_id != g->library_file && f->span.file_id != g->p->library_file) error(g, f->span, "CL3003", "this name is kept for the language", n);
         T *x = resolve(infer(g, e->args[0], NULL)); return e->known = ref(g, x->kind == TY_REF ? x->inner : x, true); }
+    if (!v && f && e->targ_count == 1 && !e->arg_count && (eq(n, "size_of__") || eq(n, "zeroed__"))) here(g, &e->targs[0]);  /* a type that nothing else may use: `size_of::<Option<Arc<str>>>()` */
     if (!v && f && e->targ_count == 1 && e->arg_count == 2 && (eq(n, "raw_slice__") || eq(n, "raw_list__"))) return raw_parts(g, e, want);
     if (!v && !f->names_item && f->span.file_id != g->library_file && eq(n, "thread_spawn__")) error(g, f->span, "CL3003", "this name is kept for the language", n);
     if (v || !n) {  /* a value that can be called */
@@ -3615,7 +3616,7 @@ static Item *dyn_item(G *g, Dyn *d, int way) {
     static const char *const how[] = {"box_", "ref_", "refmut_", "one_"};
     static const char *const as[] = {"Box<%s>", "&%s", "&mut %s", "%s"};
     Item *it = d->item[way] = NEW(Item);
-    it->kind = ITEM_ENUM; it->is_pub = it->found_out = true; it->span = d->type->span; it->is_copy = way & 1;
+    it->kind = ITEM_ENUM; it->is_pub = it->found_out = true; it->span = d->type->span; it->is_copy = way & 1; it->boxed_dyn = !way;
     it->name = unique(g, "type", fmt(g, "%s%s", how[way], flat(g, d->type)));
     it->source_name = fmt(g, as[way], shown(g, d->type)); show_as(g, it->name, it->source_name);
     *slot(g, &g->types, it->name, true) = it;

@@ -179,7 +179,8 @@ static Value sync_method(CG *g,Expr *e,Expr **args,int count,Value x,const SyncF
         Text lagged=fresh(g);
         line(g,"uint64_t %s = 0;",lagged);
         line(g,"int %s = clack_sync_recv(%s, %s%s%s, %d, &%s);",why,on,nothing?"NULL":"&",nothing?"":r.code,nothing?"":option(gives)?".val":".ok",f->ms,lagged);
-        line(g,"%s.%s = %s == CLACK_DONE;",r.code,option(gives)?"is_some":"is_ok",why);
+        if (option(gives)) set_some(g,gives,r.code,fmt(g,"%s == CLACK_DONE",why));
+        else line(g,"%s.is_ok = %s == CLACK_DONE;",r.code,why);
         if (!option(gives)) line(g,"if (%s) %s.err = clack_sync_error(%s, %s, %s);",why,r.code,on,why,lagged);
     } else if (f->does==ACQUIRE) {
         Text n=count?fmt(g,"(int64_t)%s",eval(g,args[0],"usize").code):"1";
