@@ -366,8 +366,24 @@ impl ForC__ for String { fn for_c__(&self) -> String { self.clone() } }
 impl ForC__ for Vec<u8> { fn for_c__(&self) -> String { clack_std_pure_text(self) } }
 impl<T: ForC__> ForC__ for &T { fn for_c__(&self) -> String { (**self).for_c__() } }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+//@name std::ffi::FromBytesUntilNulError UntilNulError
+pub struct UntilNulError {}
+impl Display for UntilNulError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("data provided does not contain a nul") } }
+impl Error for UntilNulError {}
+#[derive(Clone, Debug, PartialEq, Eq)]
+//@name std::ffi::FromBytesWithNulError WithNulError
+pub enum WithNulError { InteriorNul { position: usize }, NotNulTerminated }
+impl Display for WithNulError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { match self { WithNulError::InteriorNul { position } => f.write_str(&format!("data provided contains an interior nul byte at byte position {}", position)), WithNulError::NotNulTerminated => f.write_str("data provided is not nul terminated") } } }
+impl Error for WithNulError {}
+
 impl CString {
     fn text__(&self) -> &str { self }
+    pub fn from_bytes_until_nul(b: &[u8]) -> Result<CString, UntilNulError> { let mut at = 0usize; while at < b.len() { if b[at] == 0 { return Ok(std__c(clack_std_pure_text(&b[..at]))); } at += 1; } Err(UntilNulError {}) }
+    pub fn from_bytes_with_nul(b: &[u8]) -> Result<CString, WithNulError> {
+        let mut at = 0usize; while at < b.len() && b[at] != 0 { at += 1; }
+        if at >= b.len() { Err(WithNulError::NotNulTerminated) } else if at + 1 < b.len() { Err(WithNulError::InteriorNul { position: at }) } else { Ok(std__c(clack_std_pure_text(&b[..at]))) }
+    }
     pub fn new<T: ForC__>(t: T) -> Result<CString, NulError> {
         let s = t.for_c__(); let bytes = clack_std_pure_bytes(&s); let mut at = 0usize;
         while at < bytes.len() { if bytes[at] == 0 { return Err(NulError { at: at, bytes: bytes }); } at += 1; }
@@ -551,6 +567,7 @@ pub trait Read {
     }
     fn by_ref(&mut self) -> &mut Self { self }
     fn take(self, n: u64) -> Limited<Self> { Limited { inner: self, left: n, seen: std__seen() } }
+    fn chain<N: Read>(self, next: N) -> Chained<Self, N> { Chained { first: self, second: next, over: false } }
 }
 pub trait Write {
     fn write(&mut self, b: &[u8]) -> Result<usize, Error>;
@@ -789,6 +806,42 @@ impl Read for Vec<u8> {
 impl BufRead for Vec<u8> {
     fn fill_buf(&mut self) -> Result<&[u8], Error> { Ok(self) }
     fn consume(&mut self, n: usize) { self.drain(0..n); }
+}
+
+// One reader after the other.
+pub struct Chained<A, B> { first: A, second: B, over: bool }
+//@name std::io::Chain Chained
+impl<A: Read, B: Read> Read for Chained<A, B> {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> {
+        if !self.over {
+            let n = self.first.read(out)?;
+            if n > 0 || out.len() == 0 { return Ok(n); }
+            self.over = true;
+        }
+        self.second.read(out)
+    }
+}
+impl<A: BufRead, B: BufRead> BufRead for Chained<A, B> {
+    fn fill_buf(&mut self) -> Result<&[u8], Error> {
+        if !self.over && self.first.fill_buf()?.len() == 0 { self.over = true; }
+        if self.over { self.second.fill_buf() } else { self.first.fill_buf() }
+    }
+    fn consume(&mut self, n: usize) { if self.over { self.second.consume(n); } else { self.first.consume(n); } }
+}
+impl<A, B> Chained<A, B> { pub fn into_inner(self) -> (A, B) { (self.first, self.second) } }
+
+// A `&[u8]` goes on over the bytes it refers to.
+impl Read for &[u8] {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Error> {
+        let n = std__least(self.len(), out.len());
+        for i in 0..n { out[i] = self[i]; }
+        *self = &self[n..];
+        Ok(n)
+    }
+}
+impl BufRead for &[u8] {
+    fn fill_buf(&mut self) -> Result<&[u8], Error> { Ok(*self) }
+    fn consume(&mut self, n: usize) { *self = &self[n..]; }
 }
 
 pub struct Lines<B> { inner: B }
@@ -1925,7 +1978,7 @@ impl ToSocketAddrs for (Ipv6Addr, u16) { type Iter = SocketAddrs; fn to_socket_a
 impl ToSocketAddrs for SocketAddr { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { std__one_addr(*self) } }
 impl ToSocketAddrs for SocketAddrV4 { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { std__one_addr(SocketAddr::V4(*self)) } }
 impl ToSocketAddrs for SocketAddrV6 { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { std__one_addr(SocketAddr::V6(*self)) } }
-impl ToSocketAddrs for Vec<SocketAddr> { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { Ok(SocketAddrs { all: self.clone(), at: 0 }) } }
+impl ToSocketAddrs for Vec<SocketAddr> { type Iter = SocketAddrs; fn to_socket_addrs(&self) -> Result<SocketAddrs, Error> { Ok(SocketAddrs { all: self.to_vec(), at: 0 }) } }
 
 // Tries one address after the other. `what`: 0 connects, 1 listens.
 fn std__net_open<A: ToSocketAddrs>(to: A, what: i64) -> Result<i64, Error> {
@@ -2164,7 +2217,7 @@ impl Condvar {
     pub fn notify_one(&self) { clack_std_cond_wake(self.c, false); }
     pub fn notify_all(&self) { clack_std_cond_wake(self.c, true); }
     pub fn wait<T>(&self, g: MutexGuard<T>) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_cond_wait(self.c, g.m, -1); Ok(g) }
-    pub fn wait_timeout<T>(&self, g: MutexGuard<T>, d: Duration) -> Result<(MutexGuard<T>, WaitTimeoutResult), PoisonError<MutexGuard<T>>> {
+    pub fn wait_timeout<T>(&self, g: MutexGuard<T>, d: Duration) -> Result<(MutexGuard<T>, WaitTimeoutResult), PoisonError<(MutexGuard<T>, WaitTimeoutResult)>> {
         let ns = match std__in_ns(d) { Some(n) => n, None => 9223372036854775807 };
         let woken = clack_std_cond_wait(self.c, g.m, ns);
         Ok((g, WaitTimeoutResult { out: !woken }))
@@ -2943,6 +2996,21 @@ impl Display for FromUtf8Error { fn fmt(&self, f: &mut Formatter) -> Result<(), 
 impl Debug for FromUtf8Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("FromUtf8Error {{ bytes: {:?}, error: {} }}", self.bytes, self.utf8_error().debug__())) } }
 impl Error for FromUtf8Error {}
 pub fn string__from_utf8(b: Vec<u8>) -> Result<String, FromUtf8Error> { let at = clack_std_pure_utf8_to(&b); if at == b.len() { Ok(clack_std_pure_text(&b)) } else { Err(FromUtf8Error { bytes: b, at: at }) } }
+pub struct FromUtf16Error { odd: bool }
+impl Display for FromUtf16Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("invalid utf-16: lone surrogate found") } }
+impl Debug for FromUtf16Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("FromUtf16Error(())") } }
+impl Error for FromUtf16Error {}
+// The character at `i` and how many numbers it takes; none where half of a pair stands alone.
+fn string__utf16_at(b: &[u16], i: usize) -> (Option<char>, usize) {
+    let n = b[i] as u32;
+    if n < 55296 || n > 57343 { return (char::from_u32(n), 1); }
+    if n > 56319 || i + 1 >= b.len() { return (None, 1); }
+    let m = b[i + 1] as u32;
+    if m < 56320 || m > 57343 { return (None, 1); }
+    (char::from_u32(65536 + ((n - 55296) << 10) + (m - 56320)), 2)
+}
+pub fn string__from_utf16(b: &[u16]) -> Result<String, FromUtf16Error> { let mut s = String::new(); let mut i = 0; while i < b.len() { let (c, n) = string__utf16_at(b, i); match c { Some(c) => { s.push(c); } None => { return Err(FromUtf16Error { odd: true }); } } i += n; } Ok(s) }
+pub fn string__from_utf16_lossy(b: &[u16]) -> String { let mut s = String::new(); let mut i = 0; while i < b.len() { let (c, n) = string__utf16_at(b, i); match c { Some(c) => { s.push(c); } None => { s.push_str("\u{FFFD}"); } } i += n; } s }
 pub fn string__from_utf8_lossy(b: &[u8]) -> String { clack_std_pure_utf8_lossy(&clack_std_pure_text(b)) }
 
 //@mod std::str

@@ -1224,6 +1224,8 @@ static void binds_again(Parser *p, const Pattern *pat, bool waits) {
     for (int i = 0; i < pat->sub_count; ++i) binds_again(p, pat->subpats[i], false);
 }
 /* One statement of the block `e`, or its value. */
+static Expr *in_windows(Parser *p, Expr *b, Expr *e);
+static void split_in_place(Parser *p, Expr *b, Stmt *s);
 static void statement(Parser *p, Expr *e) {
     if (kind(p) == TOK_HASH) {  /* `#[allow(..)] let x`: the attributes of a statement that is no item */
         const Token *t = p->tokens->items;
@@ -1272,6 +1274,7 @@ static void statement(Parser *p, Expr *e) {
             if (s->let_pat->kind != PAT_IDENT) fail(p, "expected `=` and an initializer");
             p->module->abstract |= !s->let_type;
         }
+        s->let_init = in_windows(p, e, s->let_init); split_in_place(p, e, s);
         s->let_init = lent_for(p, s->let_pat, s->let_init);
         bool later = s->let_init && s->let_init->kind == EXPR_BLOCK && s->let_init->async_block && !s->let_init->awaited && !s->let_type && s->let_pat->kind == PAT_IDENT && s->let_pat->name;
         if (later) {  /* it runs where it is waited for: it is a closure until then */
@@ -1297,7 +1300,7 @@ static void statement(Parser *p, Expr *e) {
         s->has_semi = eat(p, TOK_SEMI);
     } else {
         s->kind = STMT_EXPR;
-        s->expr = parse_bp(p, 0, true, true);
+        s->expr = in_windows(p, e, parse_bp(p, 0, true, true));
         s->has_semi = eat(p, TOK_SEMI);
         if (!s->has_semi) drop_statements(p);
         if (!s->has_semi && (kind(p) == TOK_RBRACE || kind(p) == TOK_EOF)) {
@@ -1940,6 +1943,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         return built_in(p, finish(p, e));
     } else if (allow_struct && eat(p, TOK_LBRACE)) struct_lit(p, e);
     if (e->kind == EXPR_IDENT && !e->path_len) for (struct Future_ *f = p->futures; f; f = f->up) if (!strcmp(f->name, seg)) { if (f->waits) { Expr *run = call_of(p, finish(p, e), e->span); run->named_later = true; return finish(p, run); } break; }
+    if (e->path_len > 1 && !strcmp(seg, "leak")) library_name(p, seg);
     if (e->path_len == 2 && of_language(e->path_segs[0])) { if (!strcmp(seg, "from") || !strcmp(seg, "try_from")) p->module->abstract = true; library_name(p, seg); }
     if (e->path_len || e->kind == EXPR_STRUCT_LIT || (e->kind == EXPR_IDENT && *seg >= 'A' && *seg <= 'Z')) APPEND(p, p->module->paths, p->module->path_count, e);
     return finish(p, e);
@@ -2159,6 +2163,7 @@ static Expr *loop_in_part(Parser *p, Expr *e, Pattern *apart) {
     b->tail_expr = e;
     return finish(p, b);
 }
+#include "windows.h"
 static Expr *control(Parser *p) {
     enter(p);
     const Token *t = take(p);
@@ -2203,6 +2208,7 @@ static Expr *control(Parser *p) {
     --p->depth;
     finish(p, e);
     if (k == EXPR_FOR && e->for_iter->kind == EXPR_UNARY && e->for_iter->of_range) return loop_in_part(p, e, apart);
+    if (k == EXPR_FOR) { Expr *in = loop_in_windows(p, e, apart); if (in) return in; }
     return apart ? loop_apart(p, e, apart) : e;
 }
 
@@ -2390,7 +2396,7 @@ static Expr *prefix(Parser *p, bool allow_struct) {
         } else if (kind(p) == TOK_LOOP || kind(p) == TOK_WHILE || kind(p) == TOK_FOR) {
             e = control(p);
             Expr *loop = e;
-            if (loop->kind == EXPR_BLOCK) loop = loop->tail_expr;  /* `for (i, x) in v.iter().enumerate()` */
+            while (loop->kind == EXPR_BLOCK) loop = loop->tail_expr;  /* `for (i, x) in v.iter().enumerate()` */
             loop->label = label;
         } else fail(p, "a label stands before a loop or a block");
         e->label = e->kind == EXPR_BLOCK ? NULL : label;

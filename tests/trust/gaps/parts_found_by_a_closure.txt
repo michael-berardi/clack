@@ -1,0 +1,5 @@
+["k", "v=w"]
+["one", "two=three four"] 0
+["one", "two", "three four"] a text in its place
+one=two=three
+four

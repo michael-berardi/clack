@@ -2301,6 +2301,19 @@ static Value named(CG *g,Expr *e,Text want) {
         Value v=local(g,fmt(g,eq(n,"raw_slice__")?"&[%s]":"Vec<%s>",of),fmt(g,"{ (uint8_t *)(uintptr_t)%s, %s, 0, sizeof(%s) }",p.code,many.code,storage(g,of)));
         v.seen=1; return v;
     }
+    if (call && eq(n,"one_slice__") && e->arg_count==1) {
+        Expr *lent=e->args[0],*place=lent->kind==EXPR_UNARY && lent->op==TOK_AMP?operand(lent):NULL; Value x=expr(g,place?place:lent,NULL); Text of=x.type,at=x.code;
+        if (!of || empty(of)) { error(g,e->span,"a list of one needs something to refer to"); return unit(); }
+        if (place && !a_place(place) && !starts(x.code,"cl_t")) { x=tmp(g,x.type,x.code); at=x.code; }
+        if (!place && *of=='&') of=behind_type(g,of); else {
+            if (!place && g->ret && strstr(g->ret,"&[")) error(g,e->span,"a list of one text that is lent cannot leave the function here; lend the variable itself, `slice::from_ref(&name)`");
+            at=fmt(g,"&(%s)",at);
+        }
+        g->lent_tmp=true; Value v=local(g,fmt(g,"&[%s]",of),fmt(g,"{ (uint8_t *)(%s), 1, 0, sizeof(%s) }",at,storage(g,of))); v.seen=1; return v;
+    }
+    if (call && eq(n,"for_good__") && e->arg_count==1) {
+        Value x=expr(g,e->args[0],NULL),kept=local(g,x.type,transfer(g,x).code); Text of=elem(g,x.type); return val(fmt(g,"&%s",of),fmt(g,"((%s *)%s.data)",storage(g,of),kept.code));
+    }
     if (call && eq(n,"size_of__") && e->targ_count) return val("usize",c_size(g,e->targs[0]));
     if (call && eq(n,"zeroed__") && e->targ_count) return zeros(g,e,e->targs[0]);
     if (call && (eq(n,"load__") || eq(n,"store__")) && e->targ_count) {  /* what C has there, wherever that is */
@@ -4790,6 +4803,7 @@ static Value unary(CG *g,Expr *e,Text want) {
     if (e->op==TOK_AMP && sub && sub->kind==EXPR_CALL && eq(last(path(g,sub->callee?sub->callee:sub->lhs)),"raw_list__")) {  /* what C has, and no copy of it */
         Value a=expr(g,sub,NULL); g->lent_tmp=true; return val(fmt(g,"&%s",a.type),fmt(g,"&(%s)",a.code));
     }
+    if (e->in_place) { Value a=expr(g,sub,NULL); return val(fmt(g,"&%s",*a.type=='&'?behind_type(g,a.type):a.type),fmt(g,"&(%s)",a.code)); }
     bool plain=e->op==TOK_AMP && !e->is_mut_ref && clack_constant(sub);  /* `&5` where a `&u8` is wanted is a u8 */
     if (a_slice(want) && e->op==TOK_AMP) want=fmt(g,"&%s",behind_type(g,want));
     Value a=expr(g,sub,plain && want && *want=='&' && want[1]!='&' && !open_itself(want+1) && known(want+1)?want+1:e->op==TOK_AMP?plain && number_type(sub->resolved_type)?sub->resolved_type:NULL:want);
