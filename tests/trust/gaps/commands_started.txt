@@ -1,0 +1,16 @@
+echo Some(0) "a b\n" ""
+path Some(3) "out\n" "err\n"
+none err NotFound
+none2 err NotFound
+noexec err PermissionDenied
+dir Some(0) "/usr\n" ""
+baddir err NotFound
+env Some(0) "1-\n" ""
+clear Some(0) "Z=9\n" ""
+nameenv Some(0) "2\n" ""
+sig None "" ""
+pipe Some(0) "y\n" ""
+in and out Some(0)
+Some(7) false
+true
+None

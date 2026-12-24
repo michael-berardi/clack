@@ -428,6 +428,7 @@ struct Expr {
     /* Yes or no, one bit each: there are more than a million of these in a large program. What each is for is said at the name. */
     bool bool_val : 1;
     bool lent_cut : 1;        /* one of a list, after a `&`: the borrow checker keeps the list as it is meanwhile, and nothing is copied */
+    bool each_lent : 1;         /* a `for` over references: its name is handed on as the `&&T` that it is in Rust */
     bool own_arms : 1;          /* an `if` or `match`: one arm gives a text of its own, so all do */
     bool in_loop : 1;           /* `m.iter_mut()` that a `for` goes over */
     bool of_range : 1;        /* `x[a..b]`, which is written as x.slice(a, b): a new value, not the place */

@@ -499,6 +499,9 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->kind = !strcmp(ty->name, "_") ? TY_INFER : TY_NAMED;
         if ((kind(p) == TOK_LT && (!cast || cast_arguments(p))) || (kind(p) == TOK_SHL && !cast)) type_args(p, ty);
         if (!strcmp(ty->name, "Box") || ((!strcmp(ty->name, "Option") || !strcmp(ty->name, "Vec")) && ty->arg_count == 1 && ty->args[0]->kind == TY_REF && (ty->name[0] == 'O' || !ty->args[0]->inner || ty->args[0]->inner->kind != TY_NAMED || strcmp(ty->args[0]->inner->name, "str")))) p->module->abstract = true;  /* `v.last()` lends there */
+        static const char *const kept[] = {"Chars", "CharIndices", "Bytes", "Lines", "SplitWhitespace", "SplitAsciiWhitespace", "Split", "SplitN", "RSplit", "Iter", "IterMut", "IntoIter", "Drain", "Peekable", "Enumerate"};
+        const char *cut = strrchr(ty->name, ':'), *own = cut ? cut + 1 : ty->name;
+        for (size_t i = 0; i < sizeof(kept) / sizeof(*kept); ++i) if (!strcmp(own, kept[i])) p->module->abstract = true;  /* iterators_kept.h says what these are */
         if (ty->kind == TY_NAMED) APPEND(p, p->module->types, p->module->type_count, ty);
     }
     ty->span = through(p, start);
@@ -1494,12 +1497,20 @@ static void statements(Parser *p, Expr *e) {
     }
 }
 
+/* `f(unsafe { made().part() })`: what is made in there lasts as long as the call. */
+static void lasts_with_call(Expr *e) {
+    for (; e && (e->kind == EXPR_BLOCK || e->kind == EXPR_UNSAFE) && !e->stmt_count && !e->async_block && !e->here; e = e->tail_expr ? e->tail_expr : e->then_branch) {
+        if (!e->tail_expr && !e->then_branch) return;
+        e->loose = true;
+    }
+}
 static void arguments(Parser *p, Expr *e, TokenKind close) {
     while (kind(p) != close) {
         skip_unbuilt(p, false);
         if (kind(p) == close) break;
         skip_attributes(p);
         Expr *arg = expression(p);
+        if (e->kind != EXPR_MACRO_CALL) lasts_with_call(arg);
         APPEND(p, e->args, e->arg_count, arg);
         if (e->kind == EXPR_MACRO_CALL && close == TOK_RBRACKET && e->arg_count == 1 && eat(p, TOK_SEMI)) {
             Expr *repeat = node(p, EXPR_ARRAY_REPEAT, arg->span);

@@ -794,6 +794,7 @@ static bool would_find(G *g, T *on, const char *n, T *trait, Found *f) {
 
 /* ---- what an expression is ---- */
 static T *infer(G *g, Expr *e, T *want);
+static void part_by_steps(G *g, Expr *e);
 static T *infer_any(G *g, Expr *e, T *want);
 static T *use_found(G *g, Expr *e, Found *f, int skip, T *want, Do what);
 static T *block(G *g, Expr *e, T *want);
@@ -1883,6 +1884,7 @@ static bool walks(G *g, Expr *e) { return walks_before(g, e, g->untold_count); }
 static T *give_field(G *g, Expr *e, T *of, T *to, Item *it, Sub *s) {
     if (!of || of->kind != TY_PARAM || !is_open(resolve(to)) || resolve(to)->name) return give(g, e, to);
     bool asked = asks_each(g, it, s, to);
+    if (!asked && e->kind == EXPR_METHOD_CALL && callee(e) && !e->known && !callee(e)->known && !e->arg_count && eq(name_of(e), "chars")) infer(g, callee(e), NULL);
     if (!asked && !walks(g, e)) return give(g, e, to);
     T *t = infer(g, e, NULL), *in = plain(t), *on = e->kind == EXPR_METHOD_CALL && callee(e) ? plain(callee(e)->known) : NULL;
     if (asked || (in && element(in) && (in->kind != TY_ARRAY || eq(name_of(e), "into_iter")) && !(on && type_item(g, on) && !in_library(g, type_item(g, on))))) t = one_by_one(g, e, t);
@@ -2414,6 +2416,7 @@ static Expr *text_expr(G *g, const char *s, Span at) { Expr *e = node(g, EXPR_ST
 static T *macro(G *g, Expr *e, T *want) {
     const char *n = name_of(e);
     if (eq(n, "vec")) {
+        if (!element(plain(want))) for (int i = 0; i < e->arg_count; ++i) part_by_steps(g, e->args[i]);
         T *w = plain(want), *el = element(w), *has = el ? el : open(g, NULL);
         for (int i = 0; i < e->arg_count; ++i) {
             Expr *a = e->args[i];
@@ -2728,6 +2731,7 @@ static T *call(G *g, Expr *e, T *want) {
     Item *built = !on && f->path_len > 1 && !f->names_item ? get(g, &g->types, n) : NULL;  /* `shapes::Pair(1, 2)` of a type with parameters */
     if (!on && (f->path_len < 2 || f->names_item || (built && built->kind == ITEM_STRUCT && built->generic_count && !built->is_unit && !g->h->fn(g->h->sema, g->fn, f)))) {  /* a name alone */
         if (eq(n, "Some") && e->arg_count == 1) {
+            if (is_open(plain(want)) || !plain(want)) part_by_steps(g, e->args[0]);
             T *w = plain(want), *in = e->targ_count ? inst(g, e->targs[0], NULL) : is(w, "Option") && w->arg_count ? w->args[0] : open(g, NULL);
             give(g, e->args[0], in); return named(g, "Option", 1, in, NULL);
         }
@@ -2946,6 +2950,7 @@ static void let_later(G *g, Expr *in, int at) {
 /* Whether one of the names since `before` has a value of its own that cannot be copied. */
 static bool binds_own(G *g, Env *before) { for (Env *v = g->env; v && v != before; v = v->up) { T *t = resolve(v->type); if (t && t->kind != TY_REF && !is_open(t) && !copies(g, t)) return true; } return false; }
 #include "rest_of_text.h"
+#include "iterators_kept.h"
 static T *block(G *g, Expr *e, T *want) {
     Env *save = g->env; T *t = NULL; bool never = false;
     for (int i = 0; i < e->stmt_count; ++i) {
@@ -2955,6 +2960,7 @@ static T *block(G *g, Expr *e, T *want) {
             T *to = s->let_type ? here(g, &s->let_type) : NULL;
             g->held = s->let_init && s->let_init->kind == EXPR_CLOSURE && !to;
             if (!to) let_later(g, e, i);
+            if (!to) let_by_steps(g, e, i);
             T *v = s->let_init ? infer(g, s->let_init, to) : to;
             if (to && s->let_init) coerce(g, s->let_init, v, to);
             if (s->let_init && s->let_init->starred && s->let_pat && s->let_pat->kind == PAT_IDENT && !s->let_pat->by_ref) out_of_box(g, s->let_init);
@@ -3294,7 +3300,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
     }
     case EXPR_TUPLE: {
         T *t = type(g, TY_TUPLE, NULL, NULL), *w = plain(want); bool told = w && w->kind == TY_TUPLE && w->arg_count == e->arg_count;
-        for (int i = 0; i < e->arg_count; ++i) { T *one = give(g, e->args[i], told ? w->args[i] : NULL); ADD(t->args, t->arg_count, told ? w->args[i] : one); }
+        for (int i = 0; i < e->arg_count; ++i) { if (!told) part_by_steps(g, e->args[i]); T *one = give(g, e->args[i], told ? w->args[i] : NULL); ADD(t->args, t->arg_count, told ? w->args[i] : one); }
         return t;
     }
     case EXPR_IF:
@@ -3388,6 +3394,7 @@ static T *infer(G *g, Expr *e, T *want) {
     if (!e) return unit(g);
     if (e->known) return e->known;
     apart(g, e); later_(g, e, want);
+    if (want && (e->kind == EXPR_METHOD_CALL || e->kind == EXPR_IDENT) && kept_iterator(g, want) && g->fn && !in_library(g, g->fn)) { by_steps(g, e); if (e->known) return e->known; }
     T *t = infer_any(g, e, want);
     return e->known = t ? t : open(g, NULL);
 }
@@ -4981,6 +4988,7 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
     G all = {.a = arena, .d = d, .p = p, .h = h, .library_file = -2}, *g = &all;
     shown_names = NULL;
     for (int i = 0; i < ss->count; ++i) if (ss->files[i].in_memory && eq(ss->files[i].path, "clack/traits.cl")) g->library_file = p->traits_file = ss->files[i].id;
+    kept_types(g);
     for (int i = 0; i < p->module_count; ++i) library_names(g, p->modules[i]);
     hashed_by_hand(g);
     for (int i = 0; i < p->impl_count + p->trait_count; ++i) {

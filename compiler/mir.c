@@ -468,6 +468,12 @@ static bool plain_value(Lower *l,int id) {
 static bool text_seen(Lower *l,int id) { TypeExpr *t=l->f->locals[id].seen?full_type(l,id):NULL; return t && t->kind==TY_NAMED && eq(t->name,"String"); }
 /* `&String`: nobody can take the text out of there, so what `*k` gives is still that reference. Of a `&&str` it is the `&str`, which may last longer. */
 static bool text_behind(const TypeExpr *t) { return t && t->kind==TY_REF && !t->is_mut && t->inner && t->inner->kind==TY_NAMED && eq(t->inner->name,"String"); }
+static bool text_taken(const Expr *star,const TypeExpr *of) {
+    const Expr *on=star->rhs?star->rhs:star->lhs; const TypeExpr *said=on?on->known:NULL; bool twice=false;  /* a `&&str` goes by the name `&String` here and there */
+    while (said && said->kind==TY_INFER && said->inner) said=said->inner;
+    if (said && said->kind==TY_REF) { said=said->inner; while (said && said->kind==TY_INFER && said->inner) said=said->inner; twice=said && said->kind==TY_REF; }
+    return text_behind(of) && !twice;
+}
 /* A part of a value seen through a reference is a reference to that part. */
 static TypeExpr *part_of(Lower *l,TypeExpr *whole,TypeExpr *part) {
     if (!part || whole->kind!=TY_REF) return part;
@@ -2680,12 +2686,12 @@ static int lower_any(Lower *l,Expr *e) {
         if (cut) of=behind_refs(of);
         if (e->in_place && cut && element_type(l,of)) of=new_type(l,TY_SLICE,NULL,element_type(l,of));  /* it cannot grow */
         if (op!=MIR_UNOP) { result=new_type(l,TY_REF,NULL,or_unsaid(l,of)); result->is_mut=e->is_mut_ref; }
-        else if (dereference(e)) { result=of && of->kind==TY_REF && !text_behind(of)?of->inner:of; if (result==of && of && of->raw && !l->d->error_count) clack_no_star(l->d,e); }
+        else if (dereference(e)) { result=of && of->kind==TY_REF && !text_taken(e,of)?of->inner:of; if (result==of && of && of->raw && !l->d->error_count) clack_no_star(l->d,e); }
         else if (e->kind==EXPR_FIELD) result=field_type(l,of,name(e));
         else if (e->kind==EXPR_TRY && (of=behind_refs(of)) && of->kind==TY_NAMED && of->arg_count && (eq(of->name,"Option") || eq(of->name,"Result"))) result=of->args[0];
         else if (e->kind==EXPR_CAST) result=e->cast_type && e->cast_type->kind==TY_REF && complete(e->cast_type)?e->cast_type:NULL;
         if (e->kind==EXPR_TRY && hole(of,LIBRARY)) result=of;
-        if (dst>=0 && dereference(e) && text_behind(of) && l->f->locals[dst].type_name && *l->f->locals[dst].type_name!='&') l->f->locals[dst].type_name="&String";
+        if (dst>=0 && dereference(e) && text_taken(e,of) && l->f->locals[dst].type_name && *l->f->locals[dst].type_name!='&') l->f->locals[dst].type_name="&String";
         if (result && (result->kind!=TY_INFER || hole(result,LIBRARY) || hole(result,NOTHING))) typed(l,dst,result);
         TokenKind kind=e->op;
         char *part=e->kind==EXPR_FIELD?name(e):NULL;
@@ -2849,6 +2855,7 @@ typedef struct {
     State *from; Chunk **now;  /* the state that is being looked at; enqueue: what of it is as it was */
     uint64_t *todo; int *order,*block_at;  /* the blocks with such, by their place in the order of the program: what comes first is looked at first */
     uint64_t **live,*held,*looks; int words;  /* `looks`: those whose end looks at what they refer to. The others: a bit per place. `held`: at least those that hold loans or had something taken out */
+    uint64_t *ever; bool unsettled,settled;  /* the places that hold a loan at any time, and whether that has to be known; the second round, where it is */
     LoanNode *nodes;
     int node_count,node_cap;
     int *table,table_cap;  /* the nodes by hash: open addressing, 0 is free */
@@ -3646,6 +3653,17 @@ static Expr *given_expr(const MirInst *in);
 static bool copied_out(Borrow *bc,const Expr *e,int id);
 static int in_view(Borrow *bc,const Given *of);
 static bool lent_text(const TypeExpr *t);
+/* `*k` of a text: what the text refers to, where that is a `&str` in Rust that goes by the name of a text here, or else the text itself, which
+ * nobody can take out of there. Which of them it is, is known once every way through the function was looked at: only a `&str` ever refers to something. */
+static int text_itself(Borrow *bc,int set) {
+    int out=read_out(bc,set);
+    for (int k=set;k;k=bc->nodes[k].next) {
+        int from=bc->nodes[k].origin; if (bc->nodes[k].depth || from>=bc->outside) continue;
+        Seen seen={.n=0}; TypeExpr *t=full_type(bc->l,from); if (bc->l->f->locals[from].parts || (t && t->kind!=TY_INFER && type_refs(bc->l->s,t,&seen))) continue;  /* `vec!["x"]` */
+        if (!bc->settled) bc->unsettled=true; else if (!is_on(bc->ever,from)) out=include(bc,out,bc->nodes[k]);
+    }
+    return out;
+}
 static void check_block(Borrow *bc,MirBlock *b,Place *p) {
     MirFunc *f=bc->l->f;
     int payload=0,owner=-1,owner_loans=0,given_count=0,given_cap=0;
@@ -3657,6 +3675,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
     for (int j=0;j<b->inst_count && !bc->d->error_count;j++) {
         MirInst *in=&b->insts[j]; int x=in->src1,y=in->src2,z=in->dst;
         const uint64_t *live=bc->live[b->id]+(size_t)j*(size_t)bc->words;
+        if (!bc->settled) EACH(k,bc->held,bc->words) if (p[k].loans) on(bc->ever,k);
         EACH(k,bc->held,bc->words) if (!is_on(live,k)) { p[k].loans=0; if (in->src1!=k && !f->locals[k].is_linear) p[k].out=0;  /* what was taken out of a linear one is what it no longer owes */ if (!p[k].out) off(bc->held,k); }
         if (shown) show_step(bc,b,j,p);
         if (own_back && in->op==MIR_DROP && eq(in->str_val,"scope_end")) p[b->ret_local].loans=0;
@@ -3815,7 +3834,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             bool read=in->op==MIR_INDEX || (e && e->kind==EXPR_FIELD) || dereference(e);
             if (e && e->kind==EXPR_UNARY && (e->op==TOK_MINUS || e->op==TOK_BANG)) value.loans=0;  /* a number of its own; `-x` of a type of the program is a call */
             else if (!read) value.loans=inexact(bc,p[x].loans);
-            else if (dereference(e) && text_behind(full_type(bc->l,x))) value.loans=p[x].loans;
+            else if (dereference(e) && text_behind(full_type(bc->l,z))) value.loans=text_itself(bc,p[x].loans);
             else if (f->locals[x].refs<0) value.loans=0;
             else {
                 value.loans=is_ref(bc->l,x) || (f->locals[x].window && copies_ref(bc->l,e))?read_out(bc,p[x].loans):p[x].loans;
@@ -3933,7 +3952,10 @@ static void ownership(Program *all,Checked *fn) {
         p[i].loans=include(&bc,p[i].loans,(LoanNode){.origin=inner[i],.through=true,.kind=mut?BORROWED_MUT:BORROWED_SHARED,.read_only=shared,.exact=true,.depth=1});
     }
     if (shows(&bc)) show_locals(&bc);
-    in_order(&bc); enqueue(&bc,0,p);
+    in_order(&bc); Place *first=arena_alloc(&tmp,sizeof(Place)*bc.n); memcpy(first,p,sizeof(Place)*bc.n);
+    bc.ever=arena_alloc(&tmp,sizeof(uint64_t)*(size_t)bc.words); memset(bc.ever,0,sizeof(uint64_t)*(size_t)bc.words);
+ again:
+    enqueue(&bc,0,p);
     for (State *s;!d->error_count && (s=next_waiting(&bc));) {
         for (int c=0;c<chunks(&bc);c++) memcpy(p+c*CHUNK,s->parts[c]->p,sizeof(s->parts[c]->p));
         bc.from=s;
@@ -3946,6 +3968,7 @@ static void ownership(Program *all,Checked *fn) {
                 if (what & ~fn->keeps[i*params+j]) { fn->keeps[i*params+j]|=(unsigned char)what; all->again|=fn->asked; }
             }
     }
+    if (bc.unsettled && !bc.settled && !d->error_count) { bc.settled=true; memset(bc.seen,0,sizeof(State*)*f->block_count); memcpy(p,first,sizeof(Place)*bc.n); goto again; }
     if (f->ast_item->swaps && params==2) {  /* it has no body: what is in the one is in the other from then on */
         if (~fn->keeps[1]&INSIDE || ~fn->keeps[2]&INSIDE) all->again|=fn->asked;
         fn->keeps[1]|=INSIDE; fn->keeps[2]|=INSIDE;

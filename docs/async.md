@@ -88,6 +88,7 @@ A task is stopped, by `abort` or because time is up, only where it waits: at `.a
 
 ## Where it differs from tokio
 
+- Nothing is polled by hand: `Future::poll`, `poll_fn`, `Poll` and `Context` are refused with `CL3005`. `.await`, `join!`, `select!` and `timeout` do what they are mostly used for.
 - What an `async fn` or an `async` block gives runs where it is waited for, as in Rust: `let a = fetch();` does nothing until `a.await`, and one that is dropped never runs. It can be given to a function (`F: Future<Output = T>`), returned (`impl Future`), and kept (`Pin<Box<dyn Future<Output = T>>>`). It then runs to its end in one go, in the thread that waits: `poll`, `Context` and `Waker` are not there. To run two at the same time, use `join!` or `task::spawn`. A program that uses what an `async fn` gives as a plain value, without `.await`, gets the value: there the call runs at once.
 - Every task is a thread. 2000 waiting tasks use about 40 MB and no CPU. There is no limit of worker threads, and no work is moved between them.
 - What a task uses of the function around it becomes its own, as with `async move`; What one arm of `join!` or `select!` changes is changed outside, too; a variable that one arm changes and another one uses is refused, as in Rust (`CL4004`). Changing something of the caller through a `&mut` in a task is refused (`CL4004`), also in a closure that the task calls. Reading through one gives the task a copy.
