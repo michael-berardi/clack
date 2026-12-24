@@ -1,0 +1,9 @@
+[package]
+name = "pty"
+version = "1.0.0"
+description = "Run a program on a pseudo-terminal: spawn, read, write, resize, exit status, signal the process group."
+
+[build]
+c_sources = ["c/pty.c"]
+
+[dependencies]
