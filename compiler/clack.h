@@ -246,7 +246,13 @@ typedef enum PatKind {
     PAT_STR,          /* "foo" */
     PAT_ENUM,         /* Some(x) or Foo::Bar(a, b) or Foo::Baz { x, y } */
     PAT_TUPLE,        /* (a, b) */
-    PAT_RANGE         /* 0..10 or 0..=10 */
+    PAT_RANGE,        /* 0..10 or 0..=10 */
+    PAT_STRUCT,       /* P { a, b: x, .. } or P(a, b) of a struct; the type checker tells it from a variant */
+    PAT_OR,           /* a | b */
+    PAT_AT,           /* name @ sub */
+    PAT_REF,          /* &sub */
+    PAT_SLICE,        /* [a, .., z] */
+    PAT_REST          /* .. among other parts */
 } PatKind;
 
 struct Pattern {
@@ -263,6 +269,8 @@ struct Pattern {
     Pattern **subpats;
     char **field_names;
     int sub_count;
+    bool has_rest;       /* `..` after the named fields */
+    int by_ref;          /* `ref` 1, `ref mut` 2: in this name or in one below */
 };
 
 typedef enum ExprKind {
@@ -379,6 +387,7 @@ struct Expr {
     /* The label of a loop, or the one a `break` or `continue` names. A labelled block is a loop that runs once. */
     char *label;
     bool labelled_block;
+    bool peeks;            /* `matches!(x, ..)`: nothing is taken out of x */
     Expr **exits;          /* the `break value` of a loop */
     int exit_count;
     /* Closure */

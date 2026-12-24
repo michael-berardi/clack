@@ -327,6 +327,17 @@ static TypeExpr *matched_type(Lower *l,TypeExpr *whole,Pattern *p,int i) {
     TypeExpr *t=behind_refs(whole);
     const char *n=p->variant?p->variant:p->name;
     for (const char *c=n;c && *c;c++) if (*c==':') n=c+1;
+    if (p->kind==PAT_SLICE) {
+        Pattern *part=p->subpats[i];
+        bool rest=part->kind==PAT_REST || (part->kind==PAT_AT && part->subpats[0]->kind==PAT_REST);
+        TypeExpr *each=element_type(l,whole);
+        if (rest) return t && t->kind!=TY_INFER && each?part_of(l,whole,t->kind==TY_NAMED?t:new_type(l,TY_SLICE,NULL,each)):NULL;
+        return each?part_of(l,whole,each):NULL;
+    }
+    if (p->kind==PAT_STRUCT) {
+        TypeExpr *part=p->field_names?field_type(l,t,p->field_names[i]):NULL;
+        return part?part_of(l,whole,part):NULL;
+    }
     if (!t || hole(t,LIBRARY)) return t;
     if (eq(t->name,"Json")) return t;
     if (t->kind==TY_TUPLE) return i<t->arg_count?part_of(l,whole,t->args[i]):NULL;
@@ -718,14 +729,23 @@ static bool names_variant(Lower *l,const char *type,const char *n) {
     return false;
 }
 static bool binds_out(Lower *l,Pattern *p,TypeExpr *whole) {
-    if (!p) return false;
+    if (!p || p->kind==PAT_OR || p->kind==PAT_SLICE) return false;
+    if (p->kind==PAT_REF) return binds_out(l,p->subpats[0],behind_refs(whole));
+    if (p->kind==PAT_AT && only_one(l->s,whole)) return true;
     if (p->kind==PAT_IDENT && !p->sub_count) return !names_variant(l,whole && whole->kind==TY_NAMED?whole->name:NULL,p->name) && only_one(l->s,whole);
     for (int i=0;i<p->sub_count;i++) if (binds_out(l,p->subpats[i],whole?matched_type(l,whole,p,i):NULL)) return true;
     return false;
 }
-static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut) {
-    if (!p || !open_block(l)) return;
-    if (p->kind==PAT_IDENT) {
+/* `keep`: what is matched stays where it is, as while a guard looks at the names, or in `matches!`. */
+static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,bool keep) {
+    if (!p || !open_block(l) || p->kind==PAT_OR || p->kind==PAT_REST) return;
+    if (p->kind==PAT_REF) bind_pattern(l,p->subpats[0],t,value,e,mut,keep);
+    else if (p->kind==PAT_AT) {
+        bind_pattern(l,p->subpats[0],"_",value,e,mut,true);
+        if (!open_block(l)) return;
+        int dst=local(l,p->name,t,p->span,mut||p->is_mut,false);
+        transfer(l,dst,value,e);
+    } else if (p->kind==PAT_IDENT) {
         int dst=local(l,p->name,t,p->span,mut||p->is_mut,false);
         transfer(l,dst,value,e);
     } else {
@@ -734,6 +754,7 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut)
             MirInst *project=emit(l,MIR_NOP,field,value,-1,e);
             project->str_val="project"; project->int_val=i;
             project->part=p->kind==PAT_TUPLE?numbered(l,i):p->field_names?p->field_names[i]:NULL;
+            if (p->kind==PAT_SLICE) project->part=NULL;
             TypeExpr *whole=full_type(l,value);
             if (binds_copies(l,e)) { project->bin_op=TOK_AMP; whole=behind_refs(whole); seen_through(l,field,whole?matched_type(l,whole,p,i):NULL,e); }
             else if (whole) typed(l,field,matched_type(l,whole,p,i));
@@ -741,9 +762,9 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut)
                 l->f->locals[field].is_linear=true;
                 l->f->locals[field].is_copy=false;
             }
-            bind_pattern(l,p->subpats[i],"_",field,e,mut);
+            bind_pattern(l,p->subpats[i],"_",field,e,mut,keep);
         }
-        if (value>=0 && !l->f->locals[value].is_copy && !frozen_root(l,e)) {
+        if (!keep && p->kind!=PAT_SLICE && value>=0 && !l->f->locals[value].is_copy && !frozen_root(l,e)) {
             if (p->sub_count) emit(l,MIR_MOVE,-1,value,-1,e);
             else emit(l,MIR_DROP,-1,value,-1,e);
         }
@@ -759,7 +780,7 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
         if (st->kind==STMT_LET) {
             int v=lower_value(l,st->let_init,st->let_type);
             char *t=st->let_type && st->let_type->kind!=TY_INFER ? typename_of(l,st->let_type) : ty(st->let_init);
-            bind_pattern(l,st->let_pat,t,v,st->let_init,st->let_mut);
+            bind_pattern(l,st->let_pat,t,v,st->let_init,st->let_mut,false);
             if (st->let_pat && st->let_pat->kind==PAT_IDENT && st->let_type) {
                 int to=lookup(l,st->let_pat->name);
                 set_refs(l,to,st->let_type);
@@ -803,7 +824,7 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
     int dst=temp(l,e), end=block(l);
     if (want && want->kind==TY_REF && complete(want)) typed(l,dst,want);
     bool names=false;
-    for (int i=0;i<e->arm_count;i++) names|=e->arms[i].pat && (e->arms[i].pat->sub_count || e->arms[i].pat->kind==PAT_IDENT);
+    for (int i=0;i<e->arm_count;i++) names|=e->arms[i].pat && e->arms[i].pat->kind!=PAT_OR && (e->arms[i].pat->sub_count || e->arms[i].pat->kind==PAT_IDENT);
     if (names && v>=0 && open_block(l) && !l->f->ast_item->generic_count && !never(l,v) && clack_reach(scrut)==REACH_UNKNOWN) refuse(l,scrut,false);
     for (int i=0;i<e->arm_count && open_block(l);i++) {
         MatchArm *arm=&e->arms[i]; Pattern *p=arm->pat;
@@ -825,12 +846,15 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
             int whole=local(l,NULL,"_",p->span,false,false);
             MirInst *project=emit(l,MIR_NOP,whole,v,-1,scrut); project->str_val="project"; project->bin_op=TOK_AMP;
             seen_through(l,whole,behind_refs(full_type(l,v)),scrut);
-            bind_pattern(l,p,"_",whole,scrut,false);
-        } else if (p && (binding || p->sub_count))
-            bind_pattern(l,p,ty(scrut),!binds_copies(l,scrut) && binds_out(l,p,full_type(l,v))?take(l,v,scrut,TO_A_PATTERN):v,scrut,false);
+            bind_pattern(l,p,"_",whole,scrut,false,false);
+        } else if (p && p->kind!=PAT_OR && (binding || p->sub_count))
+            /* A guard only looks: what the pattern takes is taken once it has said yes. */
+            bind_pattern(l,p,ty(scrut),!e->peeks && !binds_copies(l,scrut) && binds_out(l,p,full_type(l,v))?take(l,v,scrut,TO_A_PATTERN):v,scrut,false,arm->guard || e->peeks);
         if (arm->guard) {
             int guard=lower(l,arm->guard), body=block(l);
             branch(l,guard,arm->guard,body,no); l->b=body;
+            if (!e->peeks && p && p->kind!=PAT_SLICE && p->kind!=PAT_OR && p->sub_count && v>=0 && open_block(l) && !l->f->locals[v].is_copy && !frozen_root(l,scrut))
+                emit(l,MIR_MOVE,-1,v,-1,scrut);
         }
         int result=lower_value(l,arm->body,want);
         if (result<0 && open_block(l)) emit(l,MIR_NOP,dst,-1,-1,e);
