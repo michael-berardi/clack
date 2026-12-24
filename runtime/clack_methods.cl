@@ -96,7 +96,7 @@ impl String {
         out
     }
     pub fn get__(&self, from: usize, end: usize, over: usize) -> Option<&str> { let to = if over > 1 { self.len() } else { end + over }; if from > to || !self.is_char_boundary(from) || !self.is_char_boundary(to) { None } else { Some(&self[from..to]) } }
-    pub fn drain__(&mut self, from: usize, end: usize, over: usize) -> String { let to = if over > 1 { self.len() } else { end + over }; let out = self[from..to].to_string(); let s = format!("{}{}", &self[..from], &self[to..]); *self = s; out }
+    pub fn drain__(&mut self, from: usize, end: usize, over: usize) -> Vec<char> { let to = if over > 1 { self.len() } else { end + over }; let mut out: Vec<char> = Vec::new(); for c in self[from..to].chars() { out.push(c); } let s = format!("{}{}", &self[..from], &self[to..]); *self = s; out }
     pub fn replace_range__(&mut self, from: usize, end: usize, over: usize, with: &str) { let to = if over > 1 { self.len() } else { end + over }; let s = format!("{}{}{}", &self[..from], with, &self[to..]); *self = s; }
     pub fn repeat(&self, n: usize) -> String { let mut s = String::new(); for _ in 0..n { s.push_str(self); } s }
     pub fn replacen<P: Pat__>(&self, p: P, with: &str, most: usize) -> String { let parts = self.splitn(most + 1, p); parts.join(with) }

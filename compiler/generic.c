@@ -1662,6 +1662,14 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
             return method_on(g, e, infer(g, now, NULL), want, done);
         }
     }
+    if (eq(n, "cycle") && !e->arg_count && !(type_item(g, base) && !in_library(g, type_item(g, base)) && find_method(g, base, n, NULL, &f))) {  /* all of it once, and that again and again */
+        T *item = item_of(g, callee(e), on); if (!item && find_method(g, base, "next", named(g, "Iterator", 0, NULL, NULL), &f)) item = project(g, base, "Item", named(g, "Iterator", 0, NULL, NULL), e->span);
+        if (item) {
+            Expr *list = moved(g, e); struct Site *s = list->site; list->site = NULL; list->method_name = list->str_val = "collect";
+            T *all = vec(g, texts_lent(g, item)); ADD(list->targs, list->targ_count, all); ADD(g->late, g->late_count, &list->targs[0]);
+            *e = *call_expr(g, name_expr(g, "cycled__", list->span), list, list->span); e->site = s; return infer(g, e, NULL);
+        }
+    }
     if (eq(n, "extend") && e->arg_count == 1 && type_item(g, base) && in_library(g, type_item(g, base)) && base->arg_count && find_method(g, base, "extend", NULL, &f) && !(g->fn && in_library(g, g->fn))) copied_into(g, e, base);
     if (eq(n, "extend") && e->arg_count == 1 && cased(g, e->args[0])) { Expr *of = e->args[0]; e->args[0] = method_expr(g, of, "chars", NULL, of->span); }
     if (eq(n, "extend") && e->arg_count == 1 && (text(base) || element(base) || in_library(g, type_item(g, base))) && is(plain(infer(g, e->args[0], NULL)), "Option")) {  /* one or none */
@@ -2062,7 +2070,7 @@ static T *serde_call(G *g, Expr *e, const char *n, T *want) {
 static T *one_by_one(G *g, Expr *e, T *t);
 static T *made_one_by_one(G *g, Expr *e, Expr *f, const char *n) {
     if (f->path_len < 2 || !eq(f->path_segs[f->path_len - 2], "iter")) return NULL;
-    if (eq(n, "empty") && !e->arg_count) return vec(g, open(g, NULL));
+    if (eq(n, "empty") && !e->arg_count) return vec(g, f->targ_count == 1 ? inst(g, f->targs[0], NULL) : e->targ_count == 1 ? inst(g, e->targs[0], NULL) : open(g, NULL));
     if ((eq(n, "once") || eq(n, "repeat")) && e->arg_count == 1) return vec(g, infer(g, e->args[0], NULL));
     if (eq(n, "repeat_n") && e->arg_count == 2) { T *t = infer(g, e->args[0], NULL); infer(g, e->args[1], simple(g, "usize")); return vec(g, t); }
     if (eq(n, "successors") && e->arg_count == 2) { *f = *name_expr(g, "successors__", f->span); f->names_item = true; return infer_any(g, e, NULL); }
@@ -2962,6 +2970,22 @@ static bool holds_ref(T *t) {
     return false;
 }
 /* A `&mut` that goes into a list with a type that is written is lent; into one without, it is moved. */
+static bool holds_fn(T *t) {
+    t = resolve(t);
+    if (!t || t->kind == TY_FN || t->kind == TY_FNITEM || t->kind == TY_DYN) return t != NULL;
+    if (holds_fn(t->inner)) return true;
+    for (int i = 0; i < t->arg_count; ++i) if (holds_fn(t->args[i])) return true;
+    return false;
+}
+/* Whether a number in there is of a type that a number is not of by itself. */
+static bool holds_said_number(T *t) {
+    t = resolve(t);
+    if (!t || t->kind == TY_FN || t->kind == TY_FNITEM || t->kind == TY_DYN) return false;
+    if (number(t)) return !is(t, "i64") && !is(t, "f64");
+    if (holds_said_number(t->inner)) return true;
+    for (int i = 0; i < t->arg_count; ++i) if (holds_said_number(t->args[i])) return true;
+    return false;
+}
 static bool holds_mut(T *t) {
     t = resolve(t);
     if (!t) return false;
@@ -3668,7 +3692,8 @@ static void finish(G *g, Expr *e) {
         else wrap(g, e, it->name, t->kind != TY_REF ? "OfBox" : mut ? "Again" : "OfMut", unary(g, TOK_AMP, mut, of));
         e->site = was;
     }
-    if (e->kind == EXPR_CLOSURE && !e->closure_ret) { T *f = resolve(e->known), *r = f && f->kind == TY_FN ? settled(g, f->inner) : NULL; e->result = r && !open_part(r) && !holds_ref(r) && !(r->kind == TY_TUPLE && !r->arg_count) ? conc(g, r) : NULL; }
+    if (e->kind == EXPR_CLOSURE && !e->closure_ret) { T *f = resolve(e->known), *r = f && f->kind == TY_FN ? settled(g, f->inner) : NULL; e->gives_refs = r && !open_part(r) && holds_ref(r) && !holds_mut(r) && !holds_fn(r) ? conc(g, r) : NULL; e->result = r && !open_part(r) && !holds_ref(r) && !(r->kind == TY_TUPLE && !r->arg_count) ? conc(g, r) : NULL; }
+    if (e->kind == EXPR_METHOD_CALL && e->known) { T *r = settled(g, e->known); if (r && (element(r) || is(r, "Option")) && holds_ref(r) && !holds_mut(r) && !open_part(r)) e->result = conc(g, r); }  /* closures.c makes a variable of it */
     if (e->kind == EXPR_INT && !e->num_suffix) { T *t = resolve(e->known); if (t && t->kind == TY_NAMED && integer(t->name)) e->resolved_type = t->name; }  /* it is what it is used as */
     if (e->kind == EXPR_FLOAT && !e->num_suffix && is(resolve(e->known), "f32")) e->num_suffix = "f32";
     if (e->kind == EXPR_METHOD_CALL && callee(e) && (!s || s->what == DO_NOTHING)) {
@@ -3734,7 +3759,7 @@ static void function(G *g, Item *fn, T *self) {
     finish(g, fn->body);
     for (int i = 0; i < g->late_count; ++i) *g->late[i] = conc(g, *g->late[i]);
     /* What holds references says so: later stages would take a list of what they refer to. */
-    for (int i = 0; i < g->untold_count; ++i) { T *of = settled(g, g->untold[i].type); if (of && of->kind == TY_NAMED && of->arg_count && !type_item(g, of) && holds_ref(of) && !holds_mut(of) && !open_part(of)) g->untold[i].let->let_type = conc(g, of); }
+    for (int i = 0; i < g->untold_count; ++i) { T *of = settled(g, g->untold[i].type); Expr *in = g->untold[i].let->let_init; bool made = in && (in->kind == EXPR_BLOCK || in->kind == EXPR_UNSAFE) && in->tail_expr; if (of && ((of->kind == TY_NAMED && of->arg_count && !type_item(g, of) && (holds_ref(of) || holds_said_number(of))) || (of->kind == TY_TUPLE && (holds_said_number(of) || (made && holds_ref(of)))) || (made && of->kind == TY_REF && !of->is_mut && number(resolve(of->inner)))) && !holds_mut(of) && !open_part(of)) g->untold[i].let->let_type = conc(g, of); }
     for (int i = 0; i < g->pattern_count; ++i) { T *of = settled(g, g->patterns[i].of); if (open_part(of)) continue; Pattern *p = g->patterns[i].p; Item *it = type_item(g, of); char *was = p->name; p->name = conc(g, of)->name; if (it && it->kind == ITEM_STRUCT && (!p->variant || !was || eq(p->variant, was))) p->variant = p->name; }
 }
 /* ---- `dyn` ---- */

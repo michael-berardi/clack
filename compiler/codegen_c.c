@@ -2304,7 +2304,7 @@ static Value as_string(CG *g,Value x,Text spec) {
     if (eq(t,"char")) {
         return tmp(g,"String",fmt(g,"clack_str_%s_char(%s)",debug?"quoted":"from",s));
     }
-    if (spec && strchr("0123456789.",*spec) && !wide(t)) {
+    if (spec && integer(t) && strchr("0123456789.",*spec) && !wide(t)) {
         Text width=arena_strndup(&g->mem,spec,strcspn(spec,"."));  /* a whole number has no decimals, whatever is asked for */
         return tmp(g,"String",fmt(g,"clack_str_fmt(\"%%%s%s\", (%s)%s)",width,uns(t)?"llu":"lld",uns(t)?"unsigned long long":"long long",s));
     }
@@ -2912,7 +2912,15 @@ static Value format_args(CG *g,Expr *e,int start,Text onto) {
         if (onto) line(g,"clack_str_push_str(&%s, %s);",onto,whole.code);
         return whole;
     }
-    for (int i=0;i<count;i++) args[i]=reading(g,e->args[start+1+i],NULL,still_after(g,e,start+1+i));
+    bool *range=count?arena_alloc(&g->mem,sizeof(bool)*(size_t)count):NULL;
+    for (int i=0;i<count;i++) {
+        Expr *one=e->args[start+1+i]; range[i]=one->kind==EXPR_RANGE;
+        if (!range[i]) { args[i]=reading(g,one,NULL,still_after(g,e,start+1+i)); continue; }
+        args[i]=tmp(g,"String",fmt(g,"clack_str_with_cap(8)"));  /* `{:?}` of `1..3` */
+        if (one->lhs) line(g,"clack_str_push_str(&%s, %s);",args[i].code,as_string(g,eval(g,one->lhs,NULL),"?").code);
+        line(g,"clack_str_push_str(&%s, CLACK_STR(\"%s\", %d));",args[i].code,one->range_inclusive?"..=":"..",one->range_inclusive?3:2);
+        if (one->rhs) line(g,"clack_str_push_str(&%s, %s);",args[i].code,as_string(g,eval(g,one->rhs,NULL),"?").code);
+    }
     g->shown=args; g->shown_count=count; g->shown_at=e->span;
     Value buf=onto?val("String",onto):tmp(g,"String",fmt(g,"clack_str_with_cap(%zu)",strlen(f)+16*(size_t)count));
     int next=0;
@@ -2924,13 +2932,14 @@ static Value format_args(CG *g,Expr *e,int start,Text onto) {
             Text colon=memchr(f,':',(size_t)(end-f));
             Text key=arena_strndup(&g->mem,f+1,(size_t)((colon?colon:end)-(f+1)));
             Text spec=colon?arena_strndup(&g->mem,colon+1,(size_t)(end-colon-1)):NULL;
-            Value a=val(NULL,NULL);
+            Value a=val(NULL,NULL); bool whole=false;
             if (*key && !isdigit((unsigned char)*key)) a=lookup(g->vars,key);
             else {
                 long index=*key?strtol(key,NULL,10):next++;
-                if (index>=0 && index<count) a=args[index];
+                if (index>=0 && index<count) { a=args[index]; whole=range[index]; }
             }
             if (!a.code) error(g,e->span,"missing format argument");
+            else if (whole) line(g,"clack_str_push_str(&%s, %s);",buf.code,a.code);
             else {
                 Value v=deref(g,a); Text t=v.type;
                 bool plain=!spec || !*spec;
@@ -3638,6 +3647,10 @@ bool clack_gives_ref(const Expr *e) {
     Text t=e && (e->kind==EXPR_MATCH || e->kind==EXPR_IF || e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE)?e->resolved_type:NULL;
     return t && *t=='&' && !starts(t,"&mut ") && !eq(t,"&str") && t[1]!='[';
 }
+/* The borrow checker took the names of this pattern for places that the value refers to. */
+static void claimed(CG *g,Expr *e,Value x) {
+    if (x.type && *x.type!='&' && x.seen<2 && !starts(x.code,"(*") && !empty(x.type)) error(g,e->span,"this is a copy and not a reference, so nothing can be lent out of it; give it a name with its type first");
+}
 static Value block(CG *g,Expr *e,Text expected) {
     if (!e) return unit();
     if (e->here) return here_block(g,e,expected);
@@ -3669,6 +3682,7 @@ static Value block(CG *g,Expr *e,Text expected) {
             if (st->let_type) rhs.given=false;  /* the program calls it an option itself */
             if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD) {
                 bool through=g->window,was=g->lent,copies=g->copies; g->copies=st->let_init && st->let_init->copies;
+                if (st->let_init && st->let_init->claimed) claimed(g,st->let_init,rhs);
                 g->window=st->let_init && st->let_init->window; g->lent=!g->window && st->let_init && lent_mut(st->let_init,rhs);
                 if (g->lent) rhs=pointed(g,rhs);  /* `let (a, b) = &mut t;`: the names are references into t */
                 pattern(g,st->let_pat,rhs,true); g->window=through; g->lent=was; g->copies=copies;
@@ -3952,6 +3966,7 @@ static Value branch(CG *g,Expr *e,Text want) {
             bool ours=*x.type!='&' && in_reach(x);
             x=deref(g,x);
             if (!x.movable && ours && one_only(g,x.type) && takes_part(e)) { Value v=tmp(g,x.type,x.code); zero(g,x); x=v; }
+            if (e->window && cond->claimed) claimed(g,cond,x);
             if (e->window && !x.fixed && !x.movable) { unsigned char seen=x.seen; x=val(x.type,fmt(g,"(*%s)",local_at(g,x))); x.seen=seen; }
             else if (!x.movable) {
                 if (guards || !managed(g,x.type) || x.fixed) x=copy(g,x);
