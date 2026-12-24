@@ -4480,7 +4480,8 @@ static bool gives_own_text(const Expr *e) {
 }
 static Value branch(CG *g,Expr *e,Text want) {
     bool match=e->kind==EXPR_MATCH; MatchArm *arms=e->arms;
-    if ((!want || eq(want,"&_") || eq(want,"&String")) && (gives_view(e) || (want!=g->ret && gives_own_text(e)))) want="String";  /* each arm gives the text itself: a pointer to a part would be to what ends with its arm */
+    Text asked=want;
+    if ((!want || eq(want,"&_") || eq(want,"&String")) && (e->own_arms || gives_view(e) || (want!=g->ret && gives_own_text(e)))) want="String";  /* each arm gives the text itself: a pointer to a part would be to what ends with its arm */
     else if (match && eq(want,"&_") && gives_part(e)) want=NULL;
     if (!match && !e->else_branch) want="()";
     Value out=unit(),matched=unit();
@@ -4552,6 +4553,7 @@ static Value branch(CG *g,Expr *e,Text want) {
         Expr *sub=match?arm->body:i?e->else_branch:e->then_branch;
         if (stored) { sub->stmts++; sub->stmt_count--; }
         Value a=block(g,sub,want);
+        if (i && eq(out.type,"&String") && eq(a.type,"String") && !e->own_arms && (!asked || eq(asked,"&_"))) { e->own_arms=true; g->learnt=true; }  /* `{ let b = v[0]; b }`: the name ends with the arm, so all of them give a text of their own, and the function is written again */
         if (a.code && a.code==g->made_ref) { error(g,last_of(sub)->span,fmt(g,"type mismatch: another arm gives a reference, `%s`, and this one a value",a.type)); g->made_ref=NULL; }
         if (stored) { sub->stmts--; sub->stmt_count++; }
         if (!empty(a.type) && !empty(want)) {
