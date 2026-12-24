@@ -729,6 +729,7 @@ struct Item {
     bool is_c_static;       /* a variable of C, `static NAME: T;` in an extern block: a function that reads it, and its name a call of that */
     bool is_called;         /* a C function of the library: only what is called is declared */
     bool check_only;        /* a generic function with stand-ins for its parameters: it is checked, and not compiled */
+    bool boxed_dyn;         /* the enum that a `Box<dyn Trait>` is: each variant has a `Box` */
     bool self_in_box;       /* a method with `self: Box<Self>` */
     struct Item *of_impl;   /* of a method: where it is written */
     TypeExpr *gives_out;    /* generic.c, of a copy: a `&` that K stands for in `I: Iterator<Item = K>` */

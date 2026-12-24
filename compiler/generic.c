@@ -3601,7 +3601,7 @@ static Item *dyn_item(G *g, Dyn *d, int way) {
     static const char *const how[] = {"box_", "ref_", "refmut_", "one_"};
     static const char *const as[] = {"Box<%s>", "&%s", "&mut %s", "%s"};
     Item *it = d->item[way] = NEW(Item);
-    it->kind = ITEM_ENUM; it->is_pub = it->found_out = true; it->span = d->type->span; it->is_copy = way & 1;
+    it->kind = ITEM_ENUM; it->is_pub = it->found_out = true; it->span = d->type->span; it->is_copy = way & 1; it->boxed_dyn = !way;
     it->name = unique(g, "type", fmt(g, "%s%s", how[way], flat(g, d->type)));
     it->source_name = fmt(g, as[way], shown(g, d->type)); show_as(g, it->name, it->source_name);
     *slot(g, &g->types, it->name, true) = it;

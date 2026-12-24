@@ -16,7 +16,7 @@ typedef const char *Text;
 /* `seen`: it belongs to somebody else and is looked at where it is. 2: a name that points into what is behind a `&`; what is made
  * of it is a copy, never another name for the same. */
 typedef struct OwnName { Text name; bool changes; } OwnName;
-typedef struct { Text type, code; bool movable, given, fixed; unsigned char seen; bool param, views, passing, looked, boxed; } Value;  /* `looked`: a `&`, never a `&mut`; `views`: every text in it is a part of another (views.h); `passing`: the address of a list made for one call, which nothing may keep; `boxed`: a part of what is in a Box that is held here */
+typedef struct { Text type, code; bool movable, given, fixed; unsigned char seen; bool param, views, passing, looked, boxed; unsigned char one; } Value;  /* `looked`: a `&`, never a `&mut`; `views`: every text in it is a part of another (views.h); `passing`: the address of a list made for one call, which nothing may keep; `boxed`: a part of what is in a Box that is held here; `one`: the list of one of a Box or an Arc, 2 where it is a `dyn` in there (shared.h) */
 typedef struct Drop {
     Value value;
     struct Drop *next;
@@ -559,6 +559,7 @@ static Def *declare(CG *g,Text t) {
     sb_printf(&g->forwards,"typedef struct %s %s;\n",name,name);
     return d;
 }
+#include "shared.h"
 /* Emit dependencies first. Pointer edges require only the forward declaration. */
 static Text aggregate(CG *g,Text t,Item *it) {
     Def *d=declare(g,t);
@@ -584,8 +585,9 @@ static Text aggregate(CG *g,Text t,Item *it) {
             sb_printf(&b,"        } %s;\n",ident(g,v->name));
         }
         sb_push_str(&b,"    } u;\n");
-    } else if (it) fields(g,&b,it->fields,it->field_count,"    ");
-    if (it && it->on_drop) sb_push_str(&b,"    bool cl_live;\n");  /* it was made, and not moved: `drop` has to run */
+    } else if (one_kind(g,it)) one_fields(g,&b,it);
+    else if (it) fields(g,&b,it->fields,it->field_count,"    ");
+    if (it && it->on_drop && !one_kind(g,it)) sb_push_str(&b,"    bool cl_live;\n");  /* it was made, and not moved: `drop` has to run */
     sb_push_str(&b,"};\n\n");
     sb_push_str(&g->types,b.data); sb_free(&b);
     d->complete=true; d->busy=false; d->at=g->types.len;
@@ -803,6 +805,7 @@ static void glue_fields(CG *g,int does,StructField *fields,int count,Text prefix
     for (int i=0;i<count;i++) if (!fields[i].is_ghost)
         glue_place(g,does,fields[i].type,fmt(g,"%s%s",prefix,ident(g,fields[i].name)));
 }
+static void one_glue(CG *g,Item *it,int does);
 static Text glue(CG *g,Text t,int does) {
     bool clone=does==CLONE || does==LOOK;
     Glue *there=seen(&g->glue_of,t,does); if (there) return there->name;
@@ -818,6 +821,8 @@ static Text glue(CG *g,Text t,int does) {
     g->out=&body; g->indent=0;
     line(g,"%s {",sig); g->indent++;
     Item *it=user_type(g,t);
+    int one=one_kind(g,it);
+    if (one) { one_glue(g,it,does); if (clone) line(g,"return out;"); goto done; }
     bool theirs=does==CLONE && it && it->on_clone;
     if (theirs) line(g,"%s out = %s(&src);",ct,symbol(g,it->on_clone,it->name));
     else if (clone) line(g,"%s out = src;",ct);
@@ -878,6 +883,7 @@ static Text glue(CG *g,Text t,int does) {
         g->indent--; line(g,"}");
     } else if (it) glue_fields(g,does,it->fields,it->field_count,"");
     if (clone) line(g,"return out;");
+done:
     g->indent--; line(g,"}\n");
     sb_push_str(&g->helpers,body.data); sb_free(&body);
     g->out=prev; g->indent=indent; g->parts=parts;
@@ -1939,7 +1945,7 @@ static const struct { Text of,take; } library_takes[]={
         "to_lowercase:0 to_uppercase:0 lines:0 nfc:0 find:1 rfind:1 contains:1 starts_with:1 ends_with:1 eq:1 split:1 concat:1 push:1 "
         "push_str:1 write_fmt:1 replace:2 slice:1-2 chars:0 clear:0 to_owned:0"},
     {"Vec","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 pop:0 first:0 last:0 get:1 push:1 join:1 insert:2 set:2 "
-        "capacity:0 sort:0 sort_unstable:0 reverse:0 contains:1 truncate:1 reserve:1 remove:1 swap_remove:1 extend:1 append:1 swap:2 resize:2 concat:0 slice:1-2 alias__:0 forget__:0 shell__:1 last__:1"},
+        "capacity:0 sort:0 sort_unstable:0 reverse:0 contains:1 truncate:1 reserve:1 remove:1 swap_remove:1 extend:1 append:1 swap:2 resize:2 concat:0 slice:1-2 alias__:0 forget__:0"},
     {"Map","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 keys:0 get:1 contains:1 contains_key:1 has:1 remove:1 insert:2 "
         "set:2"},
     {"Option","is_some:0 is_none:0 is_ok:0 is_err:0 unwrap:0 unwrap_err:0 clone:0 to_string:0 expect:1 unwrap_or:1"},
@@ -2394,7 +2400,7 @@ static Value record(CG *g,Expr *e,Item *it,EnumVariant *v,int tag) {
             line(g,"%s.%s = %s;",dest,ident(g,f->name),transfer(g,part).code);
         }
     }
-    if (it->on_drop) line(g,"%s.cl_live = true;",x.code);
+    if (it->on_drop && !one_kind(g,it)) line(g,"%s.cl_live = true;",x.code);
     return x;
 }
 static bool gaps(Text t);
@@ -2869,8 +2875,6 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
     if (eq(n,"reserve")) { line(g,"clack_vec_reserve(&%s, %s);",s,a.code); return unit(); }
     /* Only for the library itself (Arc, MutexGuard): a second name for the same elements, and one name less for them. */
     if (!map && eq(n,"alias__")) return tmp(g,fmt(g,"Vec<%s>",et),s);
-    if (!map && eq(n,"shell__")) { Value of=local(g,"i64",a.code); line(g,"void clack_std_count_shell(int64_t, const char *, ClackVec *); clack_std_count_shell(%s, \"%s\", &%s);",of.code,ct,s); return unit(); }
-    if (!map && eq(n,"last__")) { Value of=local(g,"i64",a.code); line(g,"bool clack_std_count_last(int64_t, ClackVec *);"); return tmp(g,"bool",fmt(g,"clack_std_count_last(%s, &%s)",of.code,s)); }
     if (!map && eq(n,"forget__")) { line(g,"%s = clack_vec_new(sizeof(%s));",s,ct); return unit(); }
     if (eq(n,"truncate") || eq(n,"resize")) {
         Text to=local(g,"usize",a.code).code;
@@ -3489,6 +3493,7 @@ static Value field_expr(CG *g,Expr *e) {
     } else if (eq(n,"len")) ft="usize";
     Value out=owned_by(x,val(prefer(ft,"i64"),fmt(g,"%s.%s",x.code,cn)));
     if (strchr(x.code,'[') && one_only(g,out.type)) out.boxed=in_a_box(g,e);
+    if (f && one_kind(g,it)) out.one=!one_dyn(g,it)?1:one_dyn(g,it)->variants[0].tuple_count?2:3;
     return out;
 }
 /* `i`, `i + 2`, `i - 1`, `i as usize`: a variable and what is added to it. */
@@ -3556,9 +3561,9 @@ static Value index_expr(CG *g,Expr *e,Expr *store_rhs,TokenKind store_op) {
         Value i=sure?unit():reading(g,e->rhs,"usize",still(g,store_rhs));
         Value b=eval(g,store_rhs,et);
         /* Always check bounds AFTER RHS against current container length so RHS resizing cannot OOB! */
-        if (!sure) i=local(g,"usize",fmt(g,"clack_bounds_check(%s, %s.len, %s)",i.code,s,loc(g,e)));
+        if (!sure) i=local(g,"usize",fmt(g,"clack_bounds_check(%s, %s, %s)",i.code,x.one?one_there(g,x):fmt(g,"%s.len",s),loc(g,e)));
         if (string(t)) line(g,"clack_str_own(&%s);",s);
-        Value slot=val(et,sure?sure:fmt(g,"((%s *)%s.data)[%s]",storage(g,et),s,i.code));
+        Value slot=val(et,sure?sure:x.one?one_place(g,x,et,i.code):fmt(g,"((%s *)%s.data)[%s]",storage(g,et),s,i.code));
         if (store_op!=TOK_EQ) b=binary(g,e,store_op,slot,b,false);
         b=transfer(g,b);
         drop(g,slot);
@@ -3567,6 +3572,10 @@ static Value index_expr(CG *g,Expr *e,Expr *store_rhs,TokenKind store_op) {
     }
     if (sure) return owned_by(x,val(et,sure));
     Value i=reading(g,e->rhs,"usize",true);
+    if (x.one) {  /* a Box or an Arc: the one that it has, and none where it was moved */
+        i=local(g,"usize",safe(g,e,MIR_INDEX)?i.code:fmt(g,"clack_bounds_check(%s, %s, %s)",i.code,one_there(g,x),loc(g,e)));
+        return owned_by(x,val(et,one_place(g,x,et,i.code)));
+    }
     i=local(g,"usize",safe(g,e,MIR_INDEX)?i.code:fmt(g,"clack_bounds_check(%s, %s.len, %s)",i.code,s,loc(g,e)));
     return owned_by(x,val(et,fmt(g,"((%s *)%s.data)[%s]",storage(g,et),s,i.code)));
 }
@@ -5691,6 +5700,7 @@ static void own_params(CG *g,Item *fn) {
         p->val.code=n; p->val.param=false; track(g,p->val);
     }
 }
+#include "shared_does.h"
 static void emit_once(CG *g,Item *fn,Text owner) {
     if (g->header && (!fn->is_pub || !fn->is_extern_c || !fn->is_no_mangle)) return;
     g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->stop_mark=NULL; g->stop_label=NULL; g->keeps=0; if (g->tops.data) g->tops.data[g->tops.len=0]=0; g->lends=g->lends_from=NULL; g->births=0; g->written=false; g->return_vars=NULL; g->return_born=0; g->in_here=false; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
@@ -5713,6 +5723,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     g->params=g->vars;
     directive(g,fn->span);
     line(g,"%s%s {",seen,sig); g->indent++;
+    if (one_body(g,fn,owner)) { g->indent--; line(g,"}\n"); return; }
     size_t top=g->out->len;
     if (!fn->is_extern_c) for (int n=fn->param_count;n-->0;) {  /* the last one is dropped first */
         Binding *p=g->params; for (int i=0;p && i<n;i++) p=p->next;

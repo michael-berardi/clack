@@ -551,7 +551,7 @@ static const char *const clack_generic_library[] = {
     "    fn clone(&self) -> Vec<T>; fn clear(&mut self); fn pop(&mut self) -> Option<T>; fn first(&self) -> Option<T>; fn last(&self) -> Option<T>; fn get(&self, i: usize) -> Option<T>;\n",
     "    fn push(&mut self, x: T); fn join(&self, by: &str) -> String; fn insert(&mut self, i: usize, x: T); fn set(&mut self, i: usize, x: T); fn sort(&mut self); fn sort_unstable(&mut self);\n",
     "    fn reverse(&mut self); fn contains(&self, x: &T) -> bool; fn truncate(&mut self, n: usize); fn reserve(&mut self, n: usize); fn remove(&mut self, i: usize) -> T; fn swap_remove(&mut self, i: usize) -> T;\n",
-    "    fn extend(&mut self, more: Vec<T>); fn append(&mut self, more: &mut Vec<T>); fn swap(&mut self, i: usize, k: usize); fn resize(&mut self, n: usize, x: T); fn alias__(&self) -> Vec<T>; fn forget__(&mut self); fn shell__(&mut self, n: i64); fn last__(&mut self, n: i64) -> bool; fn slice(&self, from: usize, to: usize) -> Vec<T>;\n",
+    "    fn extend(&mut self, more: Vec<T>); fn append(&mut self, more: &mut Vec<T>); fn swap(&mut self, i: usize, k: usize); fn resize(&mut self, n: usize, x: T); fn alias__(&self) -> Vec<T>; fn forget__(&mut self); fn slice(&self, from: usize, to: usize) -> Vec<T>;\n",
     "}\n",
     "impl<K, V> Map<K, V> {\n",
     "    fn new() -> Map<K, V>; fn with_capacity(n: usize) -> Map<K, V>;\n",
