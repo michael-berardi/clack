@@ -1207,6 +1207,7 @@ static Text record_eq(CG *g,Expr *e,Text x,Text y,Item *it) {
 }
 /* The first part that differs decides, as in Rust: r becomes -1, 0 or 1, and 2 where a NaN has no place. */
 static void order(CG *g,Expr *e,Text t,Text x,Text y,Text r) {
+    while (*t=='&' && !string(t)) { t++; x=fmt(g,"(*(%s))",x); y=fmt(g,"(*(%s))",y); }
     if (empty(t)) return;
     if (string(t)) { line(g,"{ int c = clack_str_cmp(%s, %s); %s = c < 0 ? -1 : c > 0; }",x,y,r); return; }
     if (integer(t) || floating(t) || eq(t,"bool")) { line(g,"%s = %s < %s ? -1 : %s > %s ? 1 : %s == %s ? 0 : 2;",r,x,y,x,y,x,y); return; }
@@ -1231,6 +1232,7 @@ static void order(CG *g,Expr *e,Text t,Text x,Text y,Text r) {
     error(g,e->span,fmt(g,"%s has no order; does it lack #[derive(PartialOrd)]?",t));
 }
 static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
+    if (op>=TOK_EQEQ && op<=TOK_GE) { if (!string(a.type)) a=deref(g,a); if (!string(b.type)) b=deref(g,b); }  /* what two references refer to, never where it is */
     Text t=a.type, x=a.code, y=b.code, sign=opstr(op);
     Text same=op==TOK_EQEQ || op==TOK_NEQ?json_equal(g,a,b):NULL;
     if (same) return val("bool",fmt(g,"%s%s",op==TOK_NEQ?"!":"",same));
@@ -1283,6 +1285,16 @@ static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
     if (cmp && (option(t) || result(t))) {
         bool opt=option(t);
         Text tag=opt?"is_some":"is_ok",f=opt?"val":"ok",v=arg(g,t,0);
+        if (strchr(t,'&')) {  /* a reference that is not there cannot be looked through */
+            Text same=fresh(g); line(g,"bool %s = %s.%s == %s.%s;",same,x,tag,y,tag);
+            for (int i=0;i<(opt?1:2);i++) {
+                Text it=arg(g,t,i); if (empty(it)) continue;
+                line(g,"if (%s && %s%s.%s) {",same,i?"!":"",x,tag); g->indent++;
+                line(g,"%s = %s;",same,binary(g,e,TOK_EQEQ,val(it,fmt(g,"%s.%s",x,i?"err":f)),val(it,fmt(g,"%s.%s",y,i?"err":f)),false).code);
+                g->indent--; line(g,"}");
+            }
+            return val("bool",fmt(g,"%s%s",op==TOK_NEQ?"!":"",same));
+        }
         Text ok=empty(v)?"true":binary(g,e,TOK_EQEQ,val(v,fmt(g,"%s.%s",x,f)),val(v,fmt(g,"%s.%s",y,f)),false).code;
         Text err="true";
         if (!opt) {
