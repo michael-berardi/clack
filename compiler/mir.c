@@ -36,6 +36,7 @@ typedef struct {
     DiagList *d;
     TypeExpr *want;  /* the declared type of the place the next expression goes to; NULL where nothing is declared */
     struct Late *late;
+    Expr *arm[32]; int arm_count,arms;  /* of the join! or select! that is made */
     struct Stop *stop; bool stoppable;  /* the operation of task::timeout around this; the whole function may be stopped at an `.await` */
     Expr *done; int done_x;  /* an expression that has been lowered already, and where its value is */
 } Lower;
@@ -583,6 +584,11 @@ static void transfer(Lower *l,int dst,int src,Expr *e) {
     if (dst>=0 && v->is_linear) {
         l->f->locals[dst].is_linear=true;
         l->f->locals[dst].is_copy=false;
+    }
+    if (v->in_place && !v->is_copy) {  /* the variable of who waits for this arm, which has not given it away */
+        TypeExpr *is=v->full; bool counted=is && is->kind==TY_NAMED && is->name && (eq(is->name,"JoinHandle") || clack_is_sync_type(is->name));  /* what `.await` is written after */
+        if (v->in_place>2 && !counted && !l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL4004",e?e->span:v->span,"an arm of join! or select! cannot take this out of the function around it","Write `async move { .. }`, or give it a clone.");
+        emit(l,MIR_ASSIGN,dst,src,-1,e); return;
     }
     emit(l,v->is_copy?MIR_ASSIGN:MIR_MOVE,dst,src,-1,e);
 }
@@ -3101,6 +3107,7 @@ static int lower_function(Lower *l,Item *it) {
                 }
             }
             int id=local(l,p->name,t,p->span,p->is_mut,true);
+            l->f->locals[id].in_place=p->lent;
             set_refs(l,id,p->type);
             if (!p->is_self && p->type && complete(p->type)) typed(l,id,p->type);
         }
@@ -3175,6 +3182,31 @@ static bool changes_through(Lower *l,Expr *e,const char *n,bool value) {
     for (int i=0;i<e->stmt_count;i++) if (e->stmts[i] && (changes_through(l,e->stmts[i]->let_init,n,true) || changes_through(l,e->stmts[i]->expr,n,true))) return true;
     return false;
 }
+/* How an arm of join! or select! uses x: 0 looks at it where it is, 1 changes it there, 2 takes it, 3 has a copy (of a number, say). -1: it is no
+ * arm, or the name came into it with a closure that was written out there; then it has a copy, too. */
+static int arm_use(Lower *l,Expr *e,const char *n,int x) {
+    if (!e->arm_group || e->task_moves || x<0) return -1;
+    int how=-1; bool copied=true;
+    for (ArmUse *u=e->arm_uses;u;u=u->next) if (eq(u->name,n)) { if (u->how>how) how=u->how; copied&=u->copied; }
+    TypeExpr *t=full_type(l,x); bool ref=t && t->kind==TY_REF;
+    if (how<0) return -1;
+    if (e->moves && !ref) return 2;
+    return how==0 && copied?3:how==2 && ref?1:how;
+}
+static bool parts_meet(const char *a,const char *b) {
+    size_t n=strlen(a),m=strlen(b); if (n>m) return parts_meet(b,a);
+    return !strncmp(a,b,n) && (!n || n==m || b[n]=='.');
+}
+/* Arms run at the same time, so what one of them changes no other may use. */
+static void arms_agree(Lower *l,Expr *e) {
+    if (l->arms!=e->arm_group) { l->arms=e->arm_group; l->arm_count=0; }
+    for (int i=0;i<l->arm_count;i++) for (ArmUse *a=l->arm[i]->arm_uses;a;a=a->next) for (ArmUse *b=e->arm_uses;b;b=b->next)
+        if ((a->how==1 || b->how==1) && !a->copied && !b->copied && eq(a->name,b->name) && parts_meet(a->path,b->path) && lookup(l,(char *)a->name)>=0) {
+            if (!l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL4004",e->span,"two arms of one join! or select! use the same variable, and one of them changes it",a->name);
+            return;
+        }
+    if (l->arm_count<32) l->arm[l->arm_count++]=e;
+}
 static int lower_task(Lower *l,Expr *e) {
     Item *it=e->task; bool first=!it->params;
     int made=temp(l,e); emit(l,MIR_NOP,made,-1,-1,e)->str_val="closure";
@@ -3187,20 +3219,30 @@ static int lower_task(Lower *l,Expr *e) {
         e->args=arena_alloc(l->a,(size_t)(u.used_count+1)*sizeof(*e->args));
         for (int i=0;i<u.used_count;i++) e->args[i]=u.used[i];
     }
+    if (e->arm_group) arms_agree(l,e);
     for (int i=0;i<e->arg_count && open_block(l);i++) {
         Expr *c=e->args[i];
-        int x=lookup(l,c->str_val);
+        int x=lookup(l,c->str_val),how=arm_use(l,e,c->str_val,x);
         TypeExpr *whole=full_type(l,x),*t=behind_refs(whole);
         if (first) it->params[i]=(Param){.name=c->str_val,.span=c->span,.is_mut=l->f->locals[x].is_mut,.type=t?t:new_type(l,TY_INFER,NULL,NULL)};
-        if (!l->d->error_count && ((whole && whole->kind==TY_REF && whole->is_mut) || !strncmp((l->f->locals[x].type_name?l->f->locals[x].type_name:""),"&mut ",5)))
+        if (first) it->params[i].lent=how==0 || how==1?how+(whole && whole->kind==TY_REF?1:3):0;
+        if (how<0 && !l->d->error_count && ((whole && whole->kind==TY_REF && whole->is_mut) || !strncmp((l->f->locals[x].type_name?l->f->locals[x].type_name:""),"&mut ",5)))
             if (changes_through(l,it->body,c->str_val,true))
             diag_add(l->d,DIAG_ERROR,"CL4004",c->span,"a task cannot change what is around it through a `&mut`","It works with a copy. Let it return the new value.");
         if (!l->d->error_count && linear(l->s,t) && (!e->task_moves || whole->kind==TY_REF))
             diag_add(l->d,DIAG_ERROR,"CL4002",c->span,"a linear value cannot be copied","The arms of join! and select! get copies, and so does a task of what is behind a `&`. Give it to a task: `task::spawn(async move { .. })`.");
-        int from=e->task_moves?lower_value(l,c,NULL):lower(l,c);
+        if (how==0 || how==1) {  /* the arms are over before anything after them runs: they work with what is there */
+            Expr *ref=arena_alloc(l->a,sizeof(*ref)),*place=c; memset(ref,0,sizeof(*ref));
+            if (whole && whole->kind==TY_REF) { place=arena_alloc(l->a,sizeof(*place)); memset(place,0,sizeof(*place)); place->kind=EXPR_UNARY; place->op=TOK_STAR; place->rhs=c; place->span=c->span; }
+            ref->kind=EXPR_UNARY; ref->op=TOK_AMP; ref->is_mut_ref=how==1; ref->rhs=place; ref->span=c->span; ref->resolved_type=how?"&mut _":"&_";
+            lower(l,ref);
+            continue;
+        }
+        bool moves=e->task_moves || how==2;
+        int from=moves?lower_value(l,c,NULL):lower(l,c);
         if (from<0 || !open_block(l)) continue;
         int slot=temp(l,c);
-        if (e->task_moves) { transfer(l,slot,from,c); used_up(l,slot,c); }  /* the task owes it from here on */
+        if (moves) { transfer(l,slot,from,c); used_up(l,slot,c); }  /* the task owes it from here on */
         else emit(l,MIR_NOP,slot,from,-1,c);
     }
     if (!first) return made;

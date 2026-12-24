@@ -15,7 +15,7 @@
 #include <math.h>
 #include <time.h>
 
-enum { EOF_EARLY = -100001, WROTE_NONE = -100002, HAS_NUL = -100004, HAS_NUL_PATH = -100007, LONG_PATH = -100008, LATE = -100005, CUT_WITHOUT_WRITE = -100006, NO_HOST = -110000 };
+enum { EOF_EARLY = -100001, WROTE_NONE = -100002, HAS_NUL = -100004, HAS_NUL_PATH = -100007, LONG_PATH = -100008, LATE = -100005, CUT_WITHOUT_WRITE = -100006, NO_HOST = -110000, EOF_IN_TASK = -100009 };
 
 static ClackString text(const char *s, size_t n) { return clack_str_from_len(s, n); }
 static ClackString none(void) { return clack_str_new(); }
@@ -494,7 +494,7 @@ int64_t clack_std_fd_read(int64_t h, ClackVec *b) { return get(fd_of(h), b->data
 int64_t clack_std_fd_read_exact(int64_t h, ClackVec *b) {
     for (size_t at = 0; at < b->len;) {
         int64_t r = get(fd_of(h), (char *)b->data + at, b->len - at);
-        if (r <= 0) return r ? r : EOF_EARLY;
+        if (r <= 0) return r ? r : atomic_load_explicit(&fd_of(h)->waits, memory_order_relaxed) ? EOF_IN_TASK : EOF_EARLY;
         at += (size_t)r;
     }
     return 0;

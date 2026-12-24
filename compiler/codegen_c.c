@@ -4653,6 +4653,18 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
     Value *given=arena_alloc(&g->mem,sizeof(*given)*(size_t)(task->param_count+1));
     for (int i=0;i<task->param_count && i<closure->arg_count;i++) {
         Value x=expr(g,closure->args[i],NULL);
+        bool lent=task->params[i].lent;
+        if (lent) {
+            while (x.type && *x.type=='&') x=deref(g,x);
+            if (known(x.type) && !empty(x.type) && !x.fixed) {
+                given[i]=val(x.type,fmt(g,"&(%s)",x.code));
+                TypeExpr *type=arena_alloc(&g->mem,sizeof(*type)); memset(type,0,sizeof(*type));
+                type->kind=TY_NAMED; type->name=(char *)x.type;
+                task->params[i].type=type;
+                continue;
+            }
+            task->params[i].lent=0;  /* a text of the program itself, or nothing at all */
+        }
         if (!closure->task_moves && clack_is_sync_type(deref(g,x).type)) {  /* the arms are over before the caller goes on: they take from its own end */
             x=deref(g,x); x=val(fmt(g,"&%s",x.type),fmt(g,"&(%s)",x.code)); given[i]=x;
             TypeExpr *type=arena_alloc(&g->mem,sizeof(*type)),*to=arena_alloc(&g->mem,sizeof(*to)); memset(type,0,sizeof(*type)); memset(to,0,sizeof(*to));
@@ -4700,7 +4712,7 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
     while (*at && (*at)->task!=task) at=&(*at)->next;
     if (!*at) { *at=arena_alloc(&g->mem,sizeof(**at)); **at=(Queued){NULL,task,g->owner}; }
     Text *types=arena_alloc(&g->mem,sizeof(*types)*(size_t)(task->param_count+1));
-    for (int i=0;i<task->param_count;i++) types[i]=ctype(g,given[i].type);
+    for (int i=0;i<task->param_count;i++) types[i]=task->params[i].lent?fmt(g,"%s *",ctype(g,given[i].type)):ctype(g,given[i].type);
     Text ops=ops_of(g,ret);
     StrBuf body={0},*prev=g->out; int indent=g->indent; g->out=&body; g->indent=0;
     if (task->param_count) {
@@ -4718,7 +4730,7 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
         line(g,"cl_env_%s *%s = clack_alloc(sizeof *%s);",sym,env,env);
         for (int i=0;i<task->param_count;i++) {
             line(g,"%s->a%d = %s;",env,i,given[i].code);
-            own(g,val(given[i].type,fmt(g,"%s->a%d",env,i)),"false");  /* they go to the task */
+            if (!task->params[i].lent) own(g,val(given[i].type,fmt(g,"%s->a%d",env,i)),"false");  /* they go to the task */
         }
     }
     return tmp(g,fmt(g,"JoinHandle<%s>",nothing?"()":ret),fmt(g,"clack_task_spawn(cl_run_%s, %s, %s)",sym,ops,env));
@@ -4733,15 +4745,15 @@ static void task_start(CG *g,Item *task,Text owner) {
     if (task->param_count) line(g,"cl_env_%s *e = env;",sym);
     for (int i=0;i<task->param_count;i++) args=join_arg(g,args,fmt(g,"e->a%d",i));
     line(g,"if (!result) {"); g->indent++;  /* it was stopped before it began */
-    for (int i=0;i<task->param_count;i++) drop(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)));
+    for (int i=0;i<task->param_count;i++) if (!task->params[i].lent) drop(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)));
     line(g,"return;"); g->indent--; line(g,"}");
-    for (int i=0;i<task->param_count;i++) own(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)),"true");
+    for (int i=0;i<task->param_count;i++) if (!task->params[i].lent) own(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)),"true");
     if (nothing) line(g,"%s(%s);",sym,args);
     else {
         line(g,"*(%s *)result = %s(%s);",ctype(g,ret),sym,args);
         own(g,val(ret,fmt(g,"(*(%s *)result)",ctype(g,ret))),"false");
     }
-    for (int i=0;i<task->param_count;i++) if (only_reads(g,task,i)) drop(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)));
+    for (int i=0;i<task->param_count;i++) if (!task->params[i].lent && only_reads(g,task,i)) drop(g,val(param_type(g,&task->params[i],owner),fmt(g,"e->a%d",i)));
     g->indent--; line(g,"}\n");
 }
 static Value task_library(CG *g,Expr *e,const Builtin *b,Text expected) {
@@ -4826,8 +4838,9 @@ static Text signature(CG *g,Item *fn,Text owner) {
         if (!t) { error(g,p->type?p->type->span:fn->span,fmt(g,"the type of `%s` has no form in C: a closure cannot be handed on here; pass the name of a function",name)); t="i64"; }
         Text n=g->header?ident(g,name):fmt(g,"p_%s_%d",ident(g,name),i);
         Text as=c_param(g,fn,i);
-        args=join_arg(g,args,fmt(g,"%s %s",as?as:storage(g,t),n));
+        args=join_arg(g,args,fmt(g,"%s %s%s",as?as:storage(g,t),p->lent?"*":"",n));
         if (!g->header) {
+            if (p->lent) { Value at=val(t,fmt(g,"(*%s)",n)); at.seen=p->lent&1; bind(g,name,at); continue; }  /* it stays where it is */
             Value v=val(t,n); v.param=true;
             v.seen=*t=='&'?(p->is_self?!p->self_mut:p->type && p->type->kind==TY_REF && !p->type->is_mut):!fn->is_extern_c && only_reads(g,fn,i);
             bind(g,name,v);
@@ -4862,7 +4875,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     directive(g,fn->span);
     line(g,"%s%s {",seen,sig); g->indent++;
     size_t top=g->out->len;
-    for (Binding *p=g->params;p;p=p->next) if (!fn->is_extern_c && !p->val.seen) track(g,p->val);
+    for (Binding *p=g->params;p;p=p->next) if (!fn->is_extern_c && !p->val.seen && !starts(p->val.code,"(*")) track(g,p->val);
     if (fn->is_extern_c) own_params(g,fn);
     if (!empty(g->ret)) line(g,"%s cl_result = {0};",ctype(g,g->ret));
     for (int i=0;i<fn->requires_count;i++) assertion(g,fn->requires_clauses[i],MIR_REQUIRE,"requires");

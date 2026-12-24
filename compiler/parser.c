@@ -43,6 +43,7 @@ typedef struct Parser {
     Inner *inner;
     int inner_count;
     int exits, lifted;  /* `?` and `return` seen; task bodies and temporaries made */
+    int arms;           /* the join! or select! whose arms are made */
     Item ***items;    /* where the items of the module being read go, also those that stand in a function */
     int *item_count;
     jmp_buf recovery;
@@ -1441,6 +1442,7 @@ static Expr *lift(Parser *p, Expr *body, bool moves) {
     e->rhs = e->then_branch = e->tail_expr = body;
     e->task = it;
     e->task_moves = e->moves = moves;
+    if (!moves) { e->moves = body->moves; e->arm_group = p->arms; }
     return e;
 }
 static Expr *spawn_of(Parser *p, Expr *body, bool moves, Span at) {
@@ -1536,6 +1538,7 @@ static Expr *timed(Parser *p, Expr *call, bool exits) {
 static Expr *joined(Parser *p, Expr *macro) {
     Span at = macro->span;
     Expr *all = node(p, EXPR_BLOCK, at), *results = node(p, EXPR_TUPLE, at);
+    p->arms = ++p->lifted;
     for (int i = 0; i < macro->arg_count; ++i) {
         char *n = add_value(p, all, "join", spawn_of(p, waited_for(p, macro->args[i]), false, macro->args[i]->span));
         APPEND(p, results->args, results->arg_count, task_call(p, i + 1 < macro->arg_count ? "__part" : "__output", named(p, n, at), at));
@@ -1570,6 +1573,7 @@ static Expr *selected(Parser *p, Span at) {
     expect(p, TOK_RBRACE);
     if (!n) fail(p, "select! needs an arm");
     do_first(p, all, task_call(p, "__select_begin", in_order, at));
+    p->arms = ++p->lifted;
     char *handles[32];
     for (int i = 0; i < n; ++i) {
         Expr *arm = spawn_of(p, waited_for(p, futures[i]), false, futures[i]->span);
@@ -1942,6 +1946,7 @@ static Expr *async_expr(Parser *p, bool allow_struct) {
     int before = p->exits;
     Expr *e = block(p);
     e->async_block = true;
+    e->moves = moves;
     e->here = p->exits != before;
     p->exits = before;
     return e;

@@ -386,9 +386,12 @@ typedef struct Param {
     bool self_mut;
     Pattern *pat;         /* closures: what it is */
     bool once;            /* closures: written `&&T`, and `&T` here */
+    unsigned char lent;   /* of an arm of join! or select!: the place of the caller, 1 to look at, 2 to change; 3 and 4 the same of one that is no reference there */
     Span span;
 } Param;
 
+/* What an arm of join! or select! uses of the function around it, and how: 0 looks at it, 1 changes it, 2 takes it. `path`: the part of it. */
+typedef struct ArmUse { const char *name, *path; int how; bool copied; struct ArmUse *next; } ArmUse;
 struct Expr {
     ExprKind kind;
     Span span;
@@ -493,7 +496,9 @@ struct Expr {
     bool async_block;  /* `async { .. }` that stays in its function */
     const char *here_type;  /* what a `here` block gives, once code generation has found out */
     bool spawns;       /* gives a JoinHandle */
-    bool task_moves;   /* a task body takes what it uses; join! and select! copy it */
+    bool task_moves;   /* a task body takes what it uses; an arm of join! or select! only as far as its body does, and works with the rest in its place */
+    int arm_group;     /* an arm: a number for all arms of one join! or select! */
+    ArmUse *arm_uses;
     bool apart;        /* generic.c: a block around what has the `.await`, until the types are known */
     Item *task;        /* EXPR_CLOSURE: the body of a task, a function of its own */
 };
@@ -808,6 +813,7 @@ typedef struct MirLocal {
     bool peek;              /* a copy read out of a place: nothing is owed for it until it is taken from there */
     int once;               /* `let x;`: the local that is used up when x gets its value, plus one */
     bool gate;              /* .. and that is one of those */
+    unsigned char in_place; /* of an arm: a variable of the function around it, 1 to look at, 2 to change; and 3 or 4 where that is no reference */
     TypeExpr *full;         /* the whole type, with what a container holds, where it is known; type_name leaves that out */
     Span span;
 } MirLocal;

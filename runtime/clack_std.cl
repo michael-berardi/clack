@@ -491,6 +491,7 @@ fn std__failed(r: i64) -> Error {
     if r == -100006 { return std__fixed_error(ErrorKind::InvalidInput, "creating or truncating a file requires write or append access"); }
     if r == -100007 { return std__fixed_error(ErrorKind::InvalidInput, "paths must not contain interior null bytes"); }
     if r == -100008 { return std__fixed_error(ErrorKind::InvalidInput, "path must be shorter than SUN_LEN"); }
+    if r == -100009 { return std__fixed_error(ErrorKind::UnexpectedEof, "early eof"); }  // as tokio says it
     if r < -105000 { return Error { how: 2, code: 0, sort: ErrorKind::Uncategorized, text: format!("failed to lookup address information: {}", clack_std_pure_net_why(r)) }; }
     Error::from_raw_os_error((-r) as i32)
 }
@@ -2136,7 +2137,7 @@ impl<T: Debug> Debug for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Resu
 //@name std::io::AsyncSeekExt Seek
 fn std__number<R: Read>(from: &mut R, n: usize, big: bool) -> Result<u64, Error> {
     let mut b: Vec<u8> = vec![0; n];
-    from.read_exact(&mut b)?;
+    match from.read_exact(&mut b) { Ok(_) => {} Err(e) => return Err(if e.kind() == ErrorKind::UnexpectedEof { Error::from(ErrorKind::UnexpectedEof) } else { e }) }
     let mut x: u64 = 0;
     for i in 0..n { x = (x << 8) | (b[if big { i } else { n - 1 - i }] as u64); }
     Ok(x)
