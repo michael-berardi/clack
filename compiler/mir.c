@@ -2822,19 +2822,28 @@ static bool may_end(Borrow *bc,int loans) {
     for (;loans;loans=bc->nodes[loans].next) { LoanNode v=bc->nodes[loans]; if (!v.through || v.origin>=bc->outside) return true; }
     return false;
 }
+/* The loans of what gets there where `want` is asked for: a `&&T` that is given for a `&T` is read. */
+static int as_asked(Borrow *bc,int place,int loans,const TypeExpr *want) {
+    const char *t=bc->l->f->locals[place].type_name; int have=bc->l->f->locals[place].window,asked=0;  /* a name for a place behind a `&` */
+    for (;t && *t=='&';have++) t+=!strncmp(t,"&mut ",5)?5:1;
+    if (!want || want->kind!=TY_REF) return loans;
+    for (;want && want->kind==TY_REF;want=want->inner) asked++;
+    for (;have>asked;have--) loans=read_out(bc,loans);
+    return loans;
+}
 static void not_static(Borrow *bc,const MirInst *call,int index) {
     const Expr *e=call->expr_ref; int i=index-(e && e->kind==EXPR_METHOD_CALL);
     diag_add(bc->d,DIAG_ERROR,"CL4005",e && i>=0 && i<e->arg_count?e->args[i]->span:call->span,"this refers to something that may be gone while it is still used","It is asked for `'static`: what a thread uses, or a `&'static T`. Give it a value of its own: a clone, or an `Arc`, and write `move ||`.");
 }
 /* Whether this field is said to hold only references to what lasts: whoever reads it gets one, and whoever sets it has to give one. */
-static bool field_static(Borrow *bc,TypeExpr *of,const char *part) {
-    if (!part) return false;
+static TypeExpr *field_static(Borrow *bc,TypeExpr *of,const char *part) {
+    if (!part) return NULL;
     for (const char *at=part;of && at;at=strchr(at,'.')?strchr(at,'.')+1:NULL) {
         size_t n=strcspn(at,"."); char *one=arena_alloc(bc->l->a,n+1); memcpy(one,at,n); one[n]=0;
-        of=behind_refs(of); if (!of || of->kind!=TY_NAMED || eq(of->name,"Option") || eq(of->name,"Result")) return false;  /* a tuple says nothing: its type was found out */
+        of=behind_refs(of); if (!of || of->kind!=TY_NAMED || eq(of->name,"Option") || eq(of->name,"Result")) return NULL;  /* a tuple says nothing: its type was found out */
         of=field_type(bc->l,of,one);
     }
-    return of && type_static(bc->l->s,of);
+    return of && type_static(bc->l->s,of)?of:NULL;
 }
 /* `v.push(r)` and `store(&mut holder,r)`: whatever can be written to and has room for a reference may now hold r. */
 static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,int owner,int owner_loans) {
@@ -2989,7 +2998,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                 given=expand(bc->l->a,given,given_count,&given_cap,sizeof(*given));
                 given[given_count++]=(Given){x,held,pointer?read_out(bc,held):held,(int)in->int_val,receiver,receiver && in->bin_op==TOK_MUT,0};
             }
-            if (eq(in->str_val,"field") && in->part && in->expr_ref->kind==EXPR_STRUCT_LIT && may_end(bc,p[x].loans) && field_static(bc,in->expr_ref->full,in->part)) { not_static(bc,in,-1); return; }
+            if (eq(in->str_val,"field") && in->part && in->expr_ref->kind==EXPR_STRUCT_LIT && may_end(bc,p[x].loans) && field_static(bc,in->expr_ref->full,in->part) && may_end(bc,as_asked(bc,x,p[x].loans,field_static(bc,in->expr_ref->full,in->part)))) { not_static(bc,in,-1); return; }
             if (receiver && owner>=0) lends=union_loans(bc,lends,owner_loans);
             else if (receiver && !pointer && in->bin_op!=TOK_MUT && (f->locals[x].window || (text_seen(bc->l,x) && eq(call_of(in),"as_str"))) && p[x].loans) lends=union_loans(bc,lends,p[x].loans);  /* it lends the place its name stands for */
             else if (receiver) {
@@ -3005,11 +3014,11 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             bool may_hold_ref = result->parts || result_refs(bc->l,in,result->type_name);
             keep_given(bc,p,in,given,given_count,owner,owner_loans);
             Item *known=called(bc,in);
-            for (int k=0;known && k<given_count;k++) if (param_static(bc->l->s,known,given[k].index) && may_end(bc,given[k].receiver?given[k].lends:given[k].loans)) { not_static(bc,in,given[k].index); return; }
+            for (int k=0;known && k<given_count;k++) if (param_static(bc->l->s,known,given[k].index) && may_end(bc,given[k].receiver?given[k].lends:as_asked(bc,given[k].place,given[k].loans,known->params[given[k].index].type))) { not_static(bc,in,given[k].index); return; }
             const unsigned char *gives=known?known_of(bc->all,bc->l->s,known,true):NULL;
             for (int k=0;!known && k<given_count && z>=0 && in->expr_ref->kind==EXPR_CALL;k++) {  /* `S(r)` */
                 char at[16]; snprintf(at,sizeof(at),"%d",given[k].index);
-                if (may_end(bc,given[k].loans) && constructor(bc->l,in->expr_ref,in->str_val) && field_static(bc,full_type(bc->l,z),at)) { not_static(bc,in,given[k].index); return; }
+                if (may_end(bc,given[k].loans) && constructor(bc->l,in->expr_ref,in->str_val) && field_static(bc,full_type(bc->l,z),at) && may_end(bc,as_asked(bc,given[k].place,given[k].loans,field_static(bc,full_type(bc->l,z),at)))) { not_static(bc,in,given[k].index); return; }
             }
             if (gives && may_hold_ref) {  /* what it found in an argument is not lent by the argument */
                 payload=0; bool told=false; for (int j=0;j<known->attr_count;j++) told|=eq(known->attrs[j].name,"fresh");  /* a text of its own, whatever its type says */
@@ -3067,7 +3076,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         if (store && (f->locals[y].is_linear || (!f->ast_item->generic_count && linear(bc->l->s,full_type(bc->l,y)))) && !(p[x].out&(part?out_bit(part):1))) borrow_error(bc,x,in->span,0);
         if (store && in->only_named && x>=0 && part && head(bc,part)==part) p[x].out&=part<64?~out_bit(part):~(uint64_t)0;  /* it is full again */
         if (!(in->only_named && !store && x>=0 && p[x].status==INIT && !(p[x].out&1))) use(bc,p,x,one?part:0,in->op==MIR_MOVE,in->op==MIR_BORROW_MUT || in->bin_op==TOK_MUT,in->span);
-        if (store && in->part && may_end(bc,p[y].loans) && field_static(bc,full_type(bc->l,x),in->part)) { not_static(bc,in,-1); return; }
+        if (store && in->part && may_end(bc,p[y].loans) && field_static(bc,full_type(bc->l,x),in->part) && may_end(bc,as_asked(bc,y,p[y].loans,field_static(bc,full_type(bc->l,x),in->part)))) { not_static(bc,in,-1); return; }
         if (store && p[y].loans) {  /* through a reference, what it was borrowed from holds the new value too */
             if (in->int_val || maybe_ref(bc->l,x)) deposit(bc,p,x,p[y].loans,0);
             else { p[x].loans=union_loans(bc,p[x].loans,placed(bc,p[y].loans,part)); on(bc->held,x); }
