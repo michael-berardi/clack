@@ -843,7 +843,8 @@ static int take(Lower *l,int x,Expr *e,Taker to) {
     bool once=linear(l->s,t);
     /* A name for a `&mut T` seen through a `&` is a `&T` here, and `*` of it is still that `&mut`. */
     if (seen>=0 && l->f->locals[seen].lent && is_ref(l,seen) && !l->f->locals[x].is_copy) held_fast(l->late,e,true);
-    if (one<=0 && to==TO_A_NAME && e->kind==EXPR_FIELD) { Seen seen_={.n=0}; if (way_out(l,e,&root)==PART_OF && root>=0 && !is_ref(l,root) && has_drop(l->s,t,&seen_)) one=1; }
+    bool drops=false;
+    if (one<=0 && to==TO_A_NAME && e->kind==EXPR_FIELD) { Seen seen_={.n=0}; if (way_out(l,e,&root)==PART_OF && root>=0 && !is_ref(l,root) && has_drop(l->s,t,&seen_)) one=drops=true; }
     if (!one || never(l,x)) return x;
     Way way=way_out(l,e,&root);
     if (way==WHOLE && root>=0) {
@@ -870,7 +871,7 @@ static int take(Lower *l,int x,Expr *e,Taker to) {
     }
     if (root>=0 || way==HELD_FAST) {
         MirInst *out=emit(l,MIR_NOP,-1,root,value,e);
-        out->str_val="take"; out->int_val=way; out->part=way==PART_OF?first_field(e):NULL;
+        out->str_val="take"; out->int_val=way; out->part=way!=PART_OF?NULL:drops?field_path(l,e):first_field(e);
     }
     if (once && way!=WHOLE) { l->f->locals[value].peek=false; owes(l,value); }  /* it is on its own now */
     if (once && way==HELD_FAST) kept_linear(l->late,e);
@@ -2476,7 +2477,8 @@ static int lower_any(Lower *l,Expr *e) {
         x=lower(l,e->lhs);
         if (compound(e->op)==TOK_EQ && open_block(l) && e->lhs && e->lhs->kind==EXPR_FIELD) {  /* named to be written: it may be empty */
             MirBlock *at=&l->f->blocks[l->b];
-            if (at->inst_count && at->insts[at->inst_count-1].expr_ref==e->lhs) at->insts[at->inst_count-1].only_named=true;
+            int i=at->inst_count,in_=-1; bool parts=way_out(l,e->lhs,&in_)==PART_OF && in_>=0;
+            for (Expr *of=e->lhs;i>0 && of && of->kind==EXPR_FIELD && at->insts[i-1].expr_ref==of;of=parts?of->lhs?of->lhs:of->callee:NULL) at->insts[--i].only_named=true;  /* and so are the parts it is in */
         }
         y=compound(e->op)==TOK_EQ?lower_value(l,e->rhs,place_type(l,e->lhs)):lower(l,e->rhs);
         if (!open_block(l)) return -1;
@@ -2498,7 +2500,7 @@ static int lower_any(Lower *l,Expr *e) {
             /* A projected write also changes the owner. The field slot
              * holds the newly stored value, including any nested loans. */
             MirInst *store=emit(l,MIR_NOP,-1,root,x,e);
-            store->only_named=e->lhs->kind==EXPR_FIELD && local_named(l,e->lhs->lhs?e->lhs->lhs:e->lhs->callee)>=0;
+            int in_=-1; store->only_named=e->lhs->kind==EXPR_FIELD && way_out(l,e->lhs,&in_)==PART_OF && in_>=0;
             store->bin_op=TOK_MUT; store->str_val="store"; store->part=part; store->int_val=through || behind_field(l,e->lhs);
             if (x>=0 && l->f->locals[x].is_linear) {
                 l->f->locals[root].is_linear=true;
@@ -3016,6 +3018,20 @@ static bool still_held(Borrow *bc,Place *p,int id) {
             if (bc->nodes[i].kind==BORROWED_MUT && bc->nodes[j].kind==BORROWED_MUT && !bc->nodes[i].read_only && bc->nodes[i].origin==bc->nodes[j].origin) return true;
     return false;
 }
+/* Whether this part of what is in a place was taken out, or a part of the part. */
+static bool part_gone(Borrow *bc,uint64_t out,int part) {
+    if (!out) return false;
+    if (!part || out&(1|out_bit(head(bc,part)))) return true;
+    for (int i=1;i<=bc->part_count && i<64;i++) if (out&out_bit(i) && overlap(bc,i,part)) return true;
+    return false;
+}
+/* What was taken out of this part, or was the part, is there again. */
+static uint64_t part_back(Borrow *bc,uint64_t out,int part) {
+    if (part>=64) return out;  /* they all share one bit, that of the whole */
+    size_t n=strlen(bc->parts[part-1]);
+    for (int i=1;i<=bc->part_count && i<64;i++) if (out&out_bit(i) && !strncmp(bc->parts[i-1],bc->parts[part-1],n) && (!bc->parts[i-1][n] || bc->parts[i-1][n]=='.')) out&=~out_bit(i);
+    return out;
+}
 static void use(Borrow *bc,Place *p,int id,int part,bool consume,bool write,Span sp) {
     if (id<0) return;
     MirLocal *v=&bc->l->f->locals[id];
@@ -3023,7 +3039,7 @@ static void use(Borrow *bc,Place *p,int id,int part,bool consume,bool write,Span
     if (p[id].status!=INIT) {
         borrow_error(bc,id,sp,v->is_linear && moving && (p[id].status==MOVED || p[id].status==MIXED)?1:2); return;
     }
-    if (p[id].out && (!part || p[id].out&(1|out_bit(head(bc,part))))) { borrow_error(bc,id,sp,p[id].out&1 || still_held(bc,p,id)?3:2); return; }
+    if (part_gone(bc,p[id].out,part)) { borrow_error(bc,id,sp,p[id].out&1 || still_held(bc,p,id)?3:2); return; }
     Loan active=loan(bc,p,id,part);
     if (active==BORROWED_MUT || (active && (moving || write))) borrow_error(bc,id,sp,3);
     if (moving) p[id]=(Place){.status=MOVED};
@@ -3505,7 +3521,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         bool one=store || (z<0 && eq(in->str_val,"owner")) || in->op==MIR_UNOP || in->op==MIR_BORROW_MUT || in->op==MIR_BORROW_SHARED;
         /* Writing over a linear value, in a field, an element or behind a reference, would lose it. */
         if (store && (f->locals[y].is_linear || (!f->ast_item->generic_count && linear(bc->l->s,full_type(bc->l,y)))) && !(p[x].out&(part?out_bit(part):1))) borrow_error(bc,x,in->span,0);
-        if (store && in->only_named && x>=0 && part && head(bc,part)==part) p[x].out&=part<64?~out_bit(part):~(uint64_t)0;  /* it is full again */
+        if (store && in->only_named && x>=0 && part) p[x].out=part_back(bc,p[x].out,part);  /* it is full again */
         if (!(in->only_named && !store && x>=0 && p[x].status==INIT && !(p[x].out&1))) use(bc,p,x,one?part:0,in->op==MIR_MOVE,in->op==MIR_BORROW_MUT || in->bin_op==TOK_MUT,in->span);
         if (store && in->part && may_end(bc,p[y].loans) && field_static(bc,full_type(bc->l,x),in->part) && may_end(bc,as_asked(bc,y,p[y].loans,field_static(bc,full_type(bc->l,x),in->part),in->expr_ref?in->expr_ref->rhs:NULL))) { not_static(bc,in,-1); return; }
         if (store && p[y].loans) {  /* through a reference, what it was borrowed from holds the new value too */
