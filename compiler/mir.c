@@ -3723,7 +3723,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                 for (int k=0;k<given_count;k++) {
                     int how=given[k].index<known->param_count?gives[given[k].index]:ITSELF;
                     if (given[k].receiver && guard) how=ITSELF;
-                    if (how || !told) payload=union_loans(bc,payload,lent_again(bc,p,known,given[k].index,(how&(ITSELF|INSIDE))==INSIDE || known->gives_inner?given[k].held:given[k].lends));  /* told of another: not of this one */
+                    if (how || !told) payload=union_loans(bc,payload,lent_again(bc,p,known,given[k].index,(how&(ITSELF|INSIDE))==INSIDE || (known->gives_inner && !(given[k].index<64 && known->given_whole>>given[k].index&1))?given[k].held:given[k].lends));  /* told of another: not of this one */
                     if (how&ITSELF_BEHIND) payload=union_loans(bc,payload,behind(bc,given[k].lends));
                     if (how&INSIDE_BEHIND && is_ref(bc->l,given[k].place)) payload=union_loans(bc,payload,behind(bc,given[k].held));
                 }

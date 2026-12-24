@@ -60,7 +60,7 @@ static bool given_up_on(Views *v,Held *h) { return h->inside!=v->inside || (*h->
 static Root named_root(Views *v,Held *h) {
     if (!h || given_up_on(v,h)) return COPIED;
     if (h->param) return lent_text(h->type)?LASTS:named_text(h->type)?OWN_PLACE:of_views(v,h->type)==1 && only_views(h->texts)?LASTS:COPIED;  /* a `&&str` may point to a copy */
-    return only_views(h->texts) || *h->texts==A_POINTER?LASTS:*h->texts==ITS_OWN?OWN_PLACE:COPIED;
+    return only_views(h->texts) || *h->texts==A_POINTER?LASTS:*h->texts==ITS_OWN && !lent_text(h->type)?OWN_PLACE:COPIED;  /* a `&str` that is a copy here is not in the program's sight: the borrow checker looks at what it was cut from */
 }
 static TypeExpr *of_field(Views *v,Expr *e);
 static bool is_text(Views *v,Expr *e);

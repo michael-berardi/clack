@@ -3634,6 +3634,12 @@ static void work(G *g, Item *fn, T *self) {
     if (g->last) g->last->next = w; else g->first = w;
     g->last = w;
 }
+/* The parameters of a function that are no `&` where it is written, whatever their type becomes. */
+static uint64_t written_whole(const Item *f) {
+    uint64_t of = 0;
+    for (int i = 0; i < f->param_count && i < 64; ++i) if (f->params[i].is_self ? !f->params[i].self_ref : f->params[i].type && f->params[i].type->kind != TY_REF) of |= (uint64_t)1 << i;
+    return of;
+}
 /* `Option<T>` of a `T` of the function: Rust has no lifetime of an argument in there, so `q.pop_front()` of a queue of `&N` does not lend the queue. */
 static bool only_params(const T *t) {
     if (!t) return false;
@@ -3687,7 +3693,7 @@ static Item *fn_copy(G *g, Item *like, Sub *s, T *self, bool no_body, const char
             p->self_ref = p->self_mut = false;
         }
     }
-    n->ret_type = inst(g, like->ret_type, top); n->gives_inner = only_params(like->ret_type); n->gives_out = NULL;
+    n->ret_type = inst(g, like->ret_type, top); n->gives_inner = only_params(like->ret_type); n->given_whole = written_whole(like); n->gives_out = NULL;
     for (int i = 0; i < like->bound_count; ++i) for (int k = 0; k < like->bounds[i].trait->arg_count; ++k) {
         T *bind = like->bounds[i].trait->args[k], *is = bind->kind == TY_BIND ? resolve(bind->inner) : NULL;
         if (is && is->kind == TY_PARAM && (is = resolve(inst(g, is, top))) && is->kind == TY_REF) n->gives_out = is;
@@ -3716,7 +3722,7 @@ static Item *dyn_fn(G *g, T *of, int way, Item *like, T *trait) {
     n->params = like->param_count ? arena_alloc(g->a, sizeof(Param) * (size_t)like->param_count) : NULL;
     for (int i = 0; i < like->param_count; ++i) { n->params[i] = like->params[i]; n->params[i].type = inst(g, like->params[i].type, s); if (i) n->params[i].name = fmt(g, "a%d__", i); }
     if (in_box(like)) { n->params[0].type = NULL; if (way) error(g, like->span, "CL3003", "a method that takes `self` in a `Box` cannot be called on a `&dyn`", n->source_name); }
-    n->ret_type = inst(g, like->ret_type, s); n->body = NULL; n->gives_inner = only_params(like->ret_type);
+    n->ret_type = inst(g, like->ret_type, s); n->body = NULL; n->gives_inner = only_params(like->ret_type); n->given_whole = written_whole(like);
     Item *im = owner_impl(g, it->name); ADD(im->methods, im->method_count, n);
     ADD(g->fns, g->fn_count, n);
     DynFn *f = NEW(DynFn), **at = &g->dyn_fns; *f = (DynFn){.of = d, .way = way, .fn = n, .like = like, .trait = trait}; while (*at) at = &(*at)->next; *at = f;
