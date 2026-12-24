@@ -1479,6 +1479,7 @@ static bool own_texts(G *g, Expr *e, T *base, T *want, T **made_) {
     if (!find_method(g, base, "collect", NULL, &f)) return false;
     use_found(g, e, &f, 1, own, DO_METHOD); *made_ = to; return true;
 }
+static bool walks(G *g, Expr *e);
 /* A step of an iterator, not a list that has a name or that a function gave. */
 static bool goes_through(Expr *e) {
     static const char *const steps[] = {"iter","iter_mut","into_iter","map","filter","filter_map","flat_map","flatten","enumerate","rev","take","skip","take_while","skip_while","map_while","step_by","chain","zip","cloned","copied","inspect","peekable","fuse",NULL};
@@ -1584,7 +1585,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         }
         if (IS("count")) return size;
         if (IS("next_back") && goes_through(callee(e)) && !is(base, "Range")) { Expr *back = method_expr(g, callee(e), "rev", NULL, e->span); e->callee = back; if (e->lhs) e->lhs = back; e->method_name = e->str_val = "next"; infer(g, back, NULL); return maybe(g, item); }
-        if (IS("last") && (is(base, "Range") || goes_through(callee(e)))) return maybe(g, item);
+        if (IS("last") && (is(base, "Range") || walks(g, callee(e)))) return maybe(g, item);
         if (IS("min") || IS("max") || IS("next")) return is(base, "Range") || element(base) ? maybe(g, item) : NULL;
         if ((IS("sum") || IS("product")) && gathered(g, e, IS("sum") ? "summed__" : "multiplied__", item, want, &t)) return t;
         if (IS("sum") || IS("product")) {
@@ -1700,6 +1701,13 @@ static bool gives_parts(Expr *e) {
     static const char *const names[] = {"split", "rsplit", "splitn", "rsplitn", "split_terminator", "split_inclusive", "split_whitespace", "split_ascii_whitespace", "lines", "matches", "chars", NULL};
     if (!e || e->kind != EXPR_METHOD_CALL || !callee(e) || !text(plain(callee(e)->known))) return false;
     for (int i = 0; names[i]; ++i) if (eq(name_of(e), names[i])) return true;
+    return false;
+}
+/* An iterator, also one with a name: `take`, `chain` and `by_ref` of one over bytes are not those of `Read`. */
+static bool walks(G *g, Expr *e) {
+    if (goes_through(e) || gives_parts(e)) return true;
+    if (e && e->kind == EXPR_METHOD_CALL) return eq(name_of(e), "bytes") || eq(name_of(e), "drain") || ((eq(name_of(e), "by_ref") || eq(name_of(e), "clone")) && walks(g, callee(e)));
+    if (e && e->kind == EXPR_IDENT) for (int i = g->untold_count - 1; i >= 0; --i) if (eq(g->untold[i].let->let_pat->name, e->str_val)) return g->untold[i].let->let_init != e && walks(g, g->untold[i].let->let_init);
     return false;
 }
 /* `boxed.take(4)`: a method that takes `self`, of the impl for a `Box`, gets the Box and not what is in it. */
@@ -1841,7 +1849,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         if (!eq(n, lending[i].method) || e->arg_count != lending[i].args || !(*lending[i].of == '[' ? element(base) != NULL : is(base, lending[i].of))) continue;
         bool taken = !strcmp(lending[i].fn, "map_remove__") || !strcmp(lending[i].fn, "map_insert__");  /* a `serde_json::Map` gives what was there; Clack's own says whether there was one, or nothing */
         if (taken && (base->arg_count < 2 || !json_value(g, base->args[1]))) break;
-        if (eq(n, "last") && goes_through(callee(e)) && !eq(name_of(callee(e)), "iter")) break;  /* the last that comes */
+        if (eq(n, "last") && walks(g, callee(e)) && !(callee(e)->kind == EXPR_METHOD_CALL && eq(name_of(callee(e)), "iter"))) break;  /* the last that comes */
         if ((!taken && told && !is_open(told) && told->kind != TY_REF && strncmp(lending[i].fn, "option_", 7)) || (e->arg_count && e->args[0]->kind == EXPR_RANGE)) break;  /* a copy is asked for */
         if (e->arg_count && !strncmp(lending[i].fn, "option_", 7)) { e->method_name = e->str_val = (char *)lending[i].fn; return method_on(g, e, on, want, done); }
         Expr *of = callee(e), *f_ = name_expr(g, lending[i].fn, e->span); f_->names_item = true; struct Site *s = e->site; Span at = e->span; Expr *arg = e->arg_count ? e->args[0] : NULL, *second = e->arg_count > 1 ? e->args[1] : NULL;
@@ -1888,10 +1896,11 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         T *part = is(base, "Vec") ? type(g, TY_SLICE, NULL, element(base)) : simple(g, "str");
         if (find_method(g, part, n, NULL, &f) && f.im && f.im->trait && !in_library(g, f.im->it) && written_for(f.im, part, NULL)) return use_found(g, e, &f, 1, want, DO_METHOD);
     }
-    if (!find_method(g, base, n, NULL, &f) || (element(base) && (eq(n, "chain") || eq(n, "take") || eq(n, "by_ref")) && (resolve(on)->kind != TY_REF || resolve(on)->is_mut)) || (f.im && f.im->library && e->arg_count == 1 && takes_closure(g, e->args[0])) || (text(base) && in_library(g, f.fn) && takes_last(g, e)) || (!e->arg_count && (eq(n, "max") || eq(n, "min")))) {
+    if (!find_method(g, base, n, NULL, &f) || (element(base) && (eq(n, "chain") || eq(n, "take") || eq(n, "by_ref")) && (walks(g, callee(e)) || (resolve(on)->kind != TY_REF && !callee(e)->of_range && callee(e)->kind != EXPR_INDEX))) || (f.im && f.im->library && e->arg_count == 1 && takes_closure(g, e->args[0])) || (text(base) && in_library(g, f.fn) && takes_last(g, e)) || (!e->arg_count && (eq(n, "max") || eq(n, "min")))) {
         T *t = chain(g, e, opened ? base : on, want);
         if (t && !is(base, "Option") && !is(base, "Result") && is(resolve(t), "Option") && e->kind == EXPR_METHOD_CALL && !e->want && !e->targ_count) { e->want = t; ADD(g->late, g->late_count, &e->want); }  /* `iter().next()`: for closures.c, which spells it out */
         if (t) return t;
+        if (eq(n, "by_ref") && walks(g, callee(e))) return on;
     }
     if (find_method(g, base, n, NULL, &f) && in_box(f.fn)) {
         Expr *now = callee(e); T *self = resolve(f.fn->params[0].type), *is_ = resolve(whole_->known);
@@ -3912,7 +3921,7 @@ static void function(G *g, Item *fn, T *self) {
     for (int i = 0; i < g->late_count; ++i) *g->late[i] = conc(g, *g->late[i]);
     /* What holds references says so: later stages would take a list of what they refer to. So does what is empty at first: they would guess from what goes in. */
     /* An iterator with a name is none of these: closures.c makes the list of what is still to come. */
-    for (int i = 0; i < g->untold_count; ++i) { Expr *init = g->untold[i].let->let_init; if (init && (init->each || (init->kind == EXPR_METHOD_CALL && (goes_through(init) || gives_parts(init))))) continue; T *of = settled(g, g->untold[i].type); if (of && of->kind == TY_NAMED && of->arg_count && !type_item(g, of) && (holds_ref(of) || starts_empty(g->untold[i].let->let_init)) && !holds_mut(of) && !open_part(of)) { g->untold[i].let->let_type = conc(g, of); g->untold[i].let->type_found = true; } }
+    for (int i = 0; i < g->untold_count; ++i) { Expr *init = g->untold[i].let->let_init; if (init && (init->each || (init->kind == EXPR_METHOD_CALL && walks(g, init)))) continue; T *of = settled(g, g->untold[i].type); if (of && of->kind == TY_NAMED && of->arg_count && !type_item(g, of) && (holds_ref(of) || starts_empty(g->untold[i].let->let_init)) && !holds_mut(of) && !open_part(of)) { g->untold[i].let->let_type = conc(g, of); g->untold[i].let->type_found = true; } }
     for (int i = 0; i < g->pattern_count; ++i) { T *of = settled(g, g->patterns[i].of); if (open_part(of)) continue; Pattern *p = g->patterns[i].p; Item *it = type_item(g, of); char *was = p->name; p->name = conc(g, of)->name; if (it && it->kind == ITEM_STRUCT && (!p->variant || !was || eq(p->variant, was))) p->variant = p->name; }
 }
 /* ---- `dyn` ---- */

@@ -756,6 +756,7 @@ static bool iterates(X *x,Expr *e) {
     if (e->kind==EXPR_IDENT) return plain_ident(e) && x->v->is_chain(x->v->sema,name_of(e))!=0;
     if (e->kind!=EXPR_METHOD_CALL) return false;
     if (one_of(e->method_name,sources)) return from_library(x,e);
+    if (eq(e->method_name,"clone") && !e->arg_count && receiver(e) && plain_ident(receiver(e))) return iterates(x,receiver(e));  /* another one from there on */
     return adapter(e)!=NO_STAGE && iterates(x,receiver(e));
 }
 static Stage *stage(X *x,Kind k,Expr *f) { Stage *s=arena_alloc(x->a,sizeof(*s)); *s=(Stage){.kind=k,.f=f,.home=x->home}; return s; }
@@ -801,6 +802,7 @@ static bool endless(Chain *c) {
     for (Stage *s=c->first;s;s=s->next) if (s->kind==TAKE || s->kind==TAKE_WHILE || s->kind==MAP_WHILE || s->kind==SCAN || (s->kind==ZIP && !(s->f->kind==EXPR_RANGE && !s->f->rhs))) return false;
     return true;
 }
+static bool turned_ident(X *x,Expr *e);
 static Chain *chain(X *x,Expr *e) {
     static const char *const values[]={"values","into_values",NULL};
     Kind k=adapter(e);
@@ -833,7 +835,7 @@ static Chain *chain(X *x,Expr *e) {
                 } else { char *n=fresh(x,"value"); before(x,n,false,NULL,a); append(c,stage(x,MAP,lambda(x,"_",method(x,id(x,n),"clone",NULL,NULL)))); }
             }
         }
-        if (plain_ident(e) && x->v->is_chain(x->v->sema,name_of(e))==2) c->reversed=true;  /* its next one is its last */
+        if (turned_ident(x,e->kind==EXPR_METHOD_CALL && eq(e->method_name,"clone") && !e->arg_count?receiver(e):e)) c->reversed=true;  /* its next one is its last */
         return c;
     }
     Chain *c=chain(x,receiver(e)); Expr *f=e->arg_count?e->args[e->arg_count-1]:NULL;
@@ -1231,6 +1233,10 @@ static const char *const steps[]={"next","peek","next_if","next_back","by_ref","
 static bool steps_on(X *x,Expr *e,void *name) {
     if (e->kind==EXPR_CLOSURE && e->task) return within(x,e->rhs,steps_on,name);
     return e->kind==EXPR_METHOD_CALL && one_of(e->method_name,steps) && is_var(receiver(e),name);
+}
+/* 2: a copy of a list that is turned round, as clack_hold_chain makes one. */
+int clack_iterates(const ClosureEnv *v,Expr *e) {
+    X *x=start(v,e); return !iterates(x,e)?0:e->kind==EXPR_METHOD_CALL && eq(e->method_name,"clone") && turned_ident(x,receiver(e))?2:1;
 }
 bool clack_hold_chain(const ClosureEnv *v,Expr *e,const char *name,Expr *in,int from) {
     X *x=start(v,e); bool any=false;
