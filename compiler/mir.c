@@ -3397,6 +3397,8 @@ static bool hands_on(Lower *l,const MirInst *in,int from);
 static int lent_again(Borrow *bc,const Place *p,const Item *fn,int index,int set);
 static Expr *given_expr(const MirInst *in);
 static bool copied_out(Borrow *bc,const Expr *e,int id);
+static int in_view(Borrow *bc,const Given *of);
+static bool lent_text(const TypeExpr *t);
 static void check_block(Borrow *bc,MirBlock *b,Place *p) {
     MirFunc *f=bc->l->f;
     int payload=0,owner=-1,owner_loans=0,given_count=0,given_cap=0;
@@ -3506,9 +3508,9 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                 }
             }
             if (copied_text(in->expr_ref) && only_str(full_type(bc->l,z))) value.loans=0;  /* a copy was made of what it gave */
-            else if (given_count && in->expr_ref->text==TEXT_SAME) value.loans=given[0].held;  /* `t.clone()` of a view is that view */
+            else if (given_count && in->expr_ref->text==TEXT_SAME) value.loans=in_view(bc,&given[0]);  /* `t.clone()` of a view is that view */
             else if (result->parts && given_count && given[0].receiver && hands_on(bc->l,in,given[0].place)) {  /* the option is taken apart, or the view is cut: what was in it goes on */
-                value.loans=0; for (int k=0;k<given_count;k++) value.loans=union_loans(bc,value.loans,given[k].held);
+                value.loans=0; for (int k=0;k<given_count;k++) value.loans=union_loans(bc,value.loans,in_view(bc,&given[k]));
             } else if (may_hold_ref && given_count==1 && given[0].receiver && eq(in->str_val,"clone") && library_method(bc->l,in->expr_ref,"clone") && (given[0].held || given[0].loans)) {
                 /* What a copy refers to is what the first one refers to, and not the first one. */
                 size_t of=strspn(f->locals[given[0].place].type_name,"&"),is=strspn(result->type_name,"&");
@@ -3535,6 +3537,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
             /* A pattern or a loop may bind references into x itself, or copies of what is in there. */
             int was=p[x].loans; if (in->variant) p[x].loans=of_variant(bc,was,in->variant);
             value.loans=is_ref(bc->l,x)?inexact(bc,in->bin_op==TOK_AMP?read_out(bc,p[x].loans):p[x].loans):in_field(bc,p[x].loans,part,false);
+            if (!in->part && eq(in->str_val,"project") && lent_text(f->locals[x].full)) value.loans=p[x].loans;  /* a name for all of a `&str` is that view again */
             if (f->locals[z].for_good) value.loans=0;
             else if (f->locals[z].window || in->bin_op==TOK_DOTDOT) value.loans=for_reading(bc,inexact(bc,is_ref(bc->l,x) || f->locals[x].window || f->locals[x].claims?p[x].loans:behind(bc,p[x].loans)));  /* it points into what x refers to */
             if (text_seen(bc->l,z)) value.loans=union_loans(bc,value.loans,for_reading(bc,inexact(bc,p[x].loans)));  /* it is a `&` in Rust, and `n.as_str()` of it lasts as long as that */
