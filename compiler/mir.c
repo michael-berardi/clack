@@ -791,8 +791,8 @@ static void too_late(DiagList *d,Late *late) {
     else if (late->clone) diag_add(d,DIAG_ERROR,"CL3008",late->at->span,"what holds a `&mut` cannot be cloned","There may be only one `&mut` to a thing. Lend the value (`&x` or `&mut x`) or give it away.");
     else diag_add(d,DIAG_ERROR,"CL3008",late->at->span,"what is or holds a `&mut` cannot be taken out of here","It is behind a reference or in an element, and there may be only one of it. Match on it (`match &mut x { .. }`), lend it (`&mut *x`), or take the whole it is in.");
 }
-static void held_fast(Late *late,Expr *e,bool known) { if (!late->at) *late=(Late){.at=e,.known=known}; }
-static void kept_linear(Late *late,Expr *e) { if (!late->at) *late=(Late){.at=e,.known=true,.linear=true}; }
+static void held_fast(Late *late,Expr *e,bool known) { if (!late->at) late->at=e,late->known=known,late->clone=late->linear=false; }  /* the rest of it, the tasks, stays */
+static void kept_linear(Late *late,Expr *e) { if (!late->at) late->at=e,late->known=late->linear=true,late->clone=false; }
 /* x is the value of e and goes somewhere: to a name or the like, to the names in a pattern, or to a loop that hands out its elements.
  * What is returned is that value on its own. */
 typedef enum { TO_A_NAME, TO_A_PATTERN, TO_A_LOOP } Taker;
@@ -3102,6 +3102,19 @@ static bool own_cell(Borrow *bc,const Item *fn) {
     for (int k=0;cells[k];k++) if (eq(of,cells[k])) return true;
     return false;
 }
+/* Of what a value holds, that which one of its own parts may put into `to`. In `g.entry(k)` the entry has the `&mut` to the guard g and
+ * the key: the map in the lock gets the key, and cannot get the way to itself where its type has no room for a `&mut`. */
+static int put_there(Borrow *bc,const Place *p,int own,int to) {
+    Seen seen={.n=0,.mut=true}; TypeExpr *t=full_type(bc->l,to);
+    if (!t || !complete(t) || type_refs(bc->l->s,t,&seen)) return own;
+    int all=0;
+    for (int k=own;k;k=bc->nodes[k].next) {
+        LoanNode n=bc->nodes[k]; bool way=false;
+        if (n.kind==BORROWED_MUT && guard_in(bc->l->s,full_type(bc->l,n.origin))) for (int j=(way=n.origin==to)?0:p[n.origin].loans;j && !way;j=bc->nodes[j].next) way=bc->nodes[j].origin==to;
+        if (!way) all=include(bc,all,n);
+    }
+    return all;
+}
 /* `v.push(r)` and `store(&mut holder,r)`: whatever can be written to and has room for a reference may now hold r. */
 static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,int owner,int owner_loans) {
     static const char *const stores[]={"push","push_str","write_fmt","insert","set","append","extend","resize",NULL};
@@ -3126,7 +3139,7 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
         if (!stored && !writable && !cell) continue;
         Seen seen={.n=0};
         if (param?!type_refs(bc->l->s,param->kind==TY_REF?param->inner:param,&seen):!has_room(bc,given[i].place)) continue;
-        int others=0;
+        int others=0,own=0;
         bool keyed=library && given[i].receiver && (eq(call->str_val,"insert") || eq(call->str_val,"set"));
         for (int j=0;j<count;j++) if (given[j].loans) {
             if (j==i && (library || is_plain_ref(bc->l,given[i].place,param))) continue;  /* one reference: there is no other part */
@@ -3135,14 +3148,16 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
             int kept=keeps && !(cell && own_cell(bc,known) && !known->params[given[j].index<known->param_count?given[j].index:0].is_self) && to<known->param_count && given[j].index<known->param_count?keeps[to*known->param_count+given[j].index]:ITSELF;
             if (!kept || (!is_ref(bc->l,given[j].place) && !has_room(bc,given[j].place) && !(bc->l->f->locals[given[j].place].keeps && holds_refs(bc,whole)))) continue;  /* `keeps`: a text that a pattern found behind a `&`, or a window */
             bool lent=given[j].receiver && !is_ref(bc->l,given[j].place);  /* the loans of such a one are of what is inside already */
-            others=union_loans(bc,others,(kept&ITSELF && !(library && eq(call->str_val,"append"))) || lent?given[j].loans:read_out(bc,given[j].loans));
+            int *all=j==i?&own:&others;
+            *all=union_loans(bc,*all,(kept&ITSELF && !(library && eq(call->str_val,"append"))) || lent?given[j].loans:read_out(bc,given[j].loans));
         }
+        int rest=others; others=union_loans(bc,others,own);
         if (!others) continue;
         if (given[i].written || cell) { deposit(bc,p,given[i].place,others,0); deposit(bc,p,owner,others,0);
             if (given[i].receiver && owner>=0) for (int j=owner_loans;j;j=bc->nodes[j].next)
                 if (written_through(bc,bc->nodes[j]) && bc->nodes[j].origin!=owner && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,others,0); }
         for (int j=given[i].loans;j;j=bc->nodes[j].next)
-            if (written_through(bc,bc->nodes[j]) && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,others,0);
+            if (written_through(bc,bc->nodes[j]) && room_behind(bc,bc->nodes[j])) deposit(bc,p,bc->nodes[j].origin,own?union_loans(bc,rest,put_there(bc,p,own,bc->nodes[j].origin)):others,0);
     }
 }
 /* Whether a value with these loans is or holds a `&mut`. */

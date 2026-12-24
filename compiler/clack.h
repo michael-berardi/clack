@@ -480,6 +480,9 @@ struct Expr {
     Param *closure_params;
     int closure_param_count;
     TypeExpr *closure_ret;
+    const char *changes;   /* of a closure in a `let` without `mut`: a variable around it that it changes, so nobody calls it by that name */
+    bool lent_here;        /* a `&` that closures.c puts around what a closure is only shown, unless that is one already */
+    bool passed_on;        /* the name of a closure that was given to the function whose body this is */
     TypeExpr *result;       /* a closure: what generic.c found that it gives, where nothing says it and there is no `&` in it; a method: the list or option that it gives, if there is one in it */
     TypeExpr *gives_refs;   /* the same where there is one */
     bool moves;            /* `move |..|` */
@@ -531,6 +534,7 @@ struct Expr {
     bool spawns;       /* gives a JoinHandle */
     bool task_moves;   /* a task body takes what it uses; an arm of join! or select! only as far as its body does, and works with the rest in its place */
     int arm_group;     /* an arm: a number for all arms of one join! or select! */
+    bool to_call;         /* an argument of a call that cannot keep it: what is made for it lasts until the call is over */
     ArmUse *arm_uses;
     bool arm_block;       /* the arm was written `async { .. }`: it looks at what it names while it runs, a call has it before */
     bool named_later;  /* the call that the name of an `async` block stands for */
@@ -693,6 +697,7 @@ struct Item {
     bool per_thread;        /* in `thread_local!`: each thread has a value of its own; also of the function that lends it */
     bool is_cell;           /* that function: its body is `{ &make() }` */
     bool in_unsafe;         /* a closure that is a function now, from an `unsafe` block */
+    bool is_c_static;       /* a variable of C, `static NAME: T;` in an extern block: a function that reads it, and its name a call of that */
     bool is_called;         /* a C function of the library: only what is called is declared */
     bool check_only;        /* a generic function with stand-ins for its parameters: it is checked, and not compiled */
     bool self_in_box;       /* a method with `self: Box<Self>` */

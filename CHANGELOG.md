@@ -44,6 +44,8 @@
 - `<`, `<=`, `>` and `>=` on options, results, tuples and lists. `find`, `split`, `contains`, `starts_with` and `ends_with` take a list of characters.
 
 ### Changed
+- `&s[a..b]` that cuts a text in the middle of a character stops the program, as in Rust. It gave a broken text.
+- A call that changes a list or a map in one of its arguments while it still looks at what came out of it is refused (`CL4004`), as in Rust: `v.last().unwrap().replace("a", wipe(&mut v))`. Work out the argument before.
 - `s.as_bytes()` is a `&[u8]` into the text, as in Rust, and no copy. Where a `Vec<u8>` is wanted, write `s.as_bytes().to_vec()`.
 - HTTP connections use TLS 1.2 or newer, and an address with a control character or a space in it is refused.
 - **A `match` that can miss a value is refused** (`CL3004`). Tuples, numbers, text and lists were not checked, and the program stopped when no arm fitted. **Add `_` or the missing cases.**
@@ -57,6 +59,8 @@
 - `to_uppercase` and `to_lowercase` change every letter that has another case. They changed only a to z. `to_upper` and `to_lower` still do.
 
 ### Fixed
+- `clack cache gc` during a build could take away the runtime that the build was about to link (`no such file or directory: ..libclack_rt.a`). It waits for the builds that use the cache now, and leaves the programs that `clack run` has started.
+- An arm of `join!` that reads a number which another arm changes is refused, as in Rust. It read the number as it had been before.
 - `v.iter().take(2).chain(w)` left out all of `w`; so did `take_while`, `map_while`, `scan` and `zip` before a `chain`.
 - A trait implemented for `&T`, `&mut T` or `Box<T>` as well as for `T`: a method call takes the one that Rust takes, also in generic functions and through `dyn`.
 - A `&mut dyn Trait` can be returned, kept in a struct and given to a generic function.

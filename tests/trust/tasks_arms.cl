@@ -42,9 +42,10 @@ async fn main() {
     ta.send(6).await.unwrap(); println!("{:?}", t.next().await);
     drop(ta); drop(tb); println!("{:?} {:?}", t.next().await, t.seen);
     // a handle that is waited for in turns
-    let mut h = tokio::spawn(async { sleep(Duration::from_millis(60)).await; 42 });
+    let (go, wait) = oneshot::channel::<()>(); let mut go = Some(go);
+    let mut h = tokio::spawn(async move { wait.await.unwrap(); 42 });
     let mut ticks = 0;
-    let got = loop { tokio::select! { r = &mut h => break r.unwrap(), _ = sleep(Duration::from_millis(10)) => { ticks += 1; } } };
+    let got = loop { tokio::select! { r = &mut h => break r.unwrap(), _ = sleep(Duration::from_millis(10)) => { ticks += 1; if ticks == 2 { go.take().unwrap().send(()).unwrap(); } } } };
     println!("{} {}", got, ticks > 1);
     let (wt, mut wr) = watch::channel(0);
     { let name = String::from("held"); let mut k = Holds { text: &name, rx: &mut wr };

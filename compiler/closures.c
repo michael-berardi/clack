@@ -419,7 +419,10 @@ static void copy_names(X *x,Expr *r,const Subst *s) {
 /* `f(p)` of a `p` that is a `&` to what goes by lends that, and does not hand it over. */
 static Expr *as_given(X *x,Expr *was,Expr *now,const Subst *s) {
     if (!plain_ident(was) || !plain_ident(now)) return now;
-    for (const Subst *k=s;k;k=k->next) if (eq(k->from,name_of(was))) return k->lent?un(x,TOK_AMP,now,false):now;
+    for (const Subst *k=s;k;k=k->next) if (eq(k->from,name_of(was))) {
+        if (!k->lent) return now;
+        Expr *r=un(x,TOK_AMP,now,false); r->lent_here=true; r->known=was->known; return r;
+    }
     return now;
 }
 /* The body of a task is a function; a copy of it is another one. */
@@ -434,7 +437,7 @@ static Expr *copy(X *x,Expr *e,const Subst *s) {
         const char *n=name_of(e);
         for (const Subst *k=s;k;k=k->next) if (eq(k->from,n)) {
             const char *self=x->self; bool other=x->other,ready=x->ready; x->self=NULL; x->other=x->ready=false;
-            Expr *r=copy(x,k->to,NULL); x->self=self; x->other=other; x->ready=ready; if (r->kind!=EXPR_CLOSURE) r->span=e->span; r->for_var=e->for_var; return r;
+            Expr *r=copy(x,k->to,NULL); x->self=self; x->other=other; x->ready=ready; if (r->kind!=EXPR_CLOSURE) r->span=e->span; r->for_var=e->for_var; if (!r->known) r->known=e->known; return r;
         }
         note_free(x,n);
     }
@@ -1782,6 +1785,7 @@ static bool expand_call(const ClosureEnv *v,Expr *e) {
     X *x=start(v,e); Elem args[16]; if (e->arg_count>16) { fail(x,e->span,"CL3006","wrong number of arguments",NULL); return true; }
     for (int i=0;i<e->arg_count;i++) args[i]=kept(x,(Elem){e->args[i],NULL,NULL},"value");
     Expr *c=closure_of(x,f);
+    if (c->changes && plain_ident(f) && !f->passed_on) { fail(x,e->span,"CL3008","this closure changes what it names, so it needs `let mut`",c->changes); return true; }
     if (c->closure_param_count!=e->arg_count) { fail(x,e->span,"CL3006","wrong number of arguments",plain_ident(f)?name_of(f):NULL); return true; }
     x->first.ahead->tail_expr=apply(x,f->kind==EXPR_CLOSURE?own_captures(x,f):f,args,e->arg_count,false);
     if (!x->failed) become(e,x->first.ahead);
@@ -1806,7 +1810,9 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
         Param *p=&f->params[i]; Expr *a=i<off?receiver(e):e->args[i-off]; Subst *one=arena_alloc(x->a,sizeof(*one)); Expr *to;
         if (fn_type(p->type)) {
             TypeExpr *t=p->type; while (t->kind==TY_REF) t=t->inner;
-            while (a->kind==EXPR_UNARY && a->op==TOK_AMP) a=a->rhs?a->rhs:a->lhs;
+            bool changed=false;
+            while (a->kind==EXPR_UNARY && a->op==TOK_AMP) { changed|=a->is_mut_ref; a=a->rhs?a->rhs:a->lhs; }
+            if (changed && plain_ident(a) && !a->passed_on && v->held(v->sema,name_of(a)) && v->held(v->sema,name_of(a))->changes) { fail(x,a->span,"CL3008","this closure changes what it names, so it needs `let mut`",v->held(v->sema,name_of(a))->changes); return true; }
             if (a->kind==EXPR_PATH && a->path_len>1 && t->arg_count<3) {  /* `char::is_numeric` is a method */
                 Expr *f=mk(x,EXPR_CLOSURE); Elem given[2]; f->span=a->span;
                 for (int k=0;k<t->arg_count;k++) { char *n=fresh(x,"value"); given[k]=(Elem){id(x,n),NULL,NULL}; ADD(x->a,f->closure_params,f->closure_param_count,((Param){.name=n,.pat=pat(x,PAT_IDENT,n,false),.span=a->span})); }
@@ -1822,6 +1828,7 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
                 if (!a->closure_ret && t->inner && whole_type(t->inner) && !(t->inner->kind==TY_REF)) a->closure_ret=t->inner;  /* what it gives is said by the function */
                 for (int k=0;k<t->arg_count;k++) if (!a->closure_params[k].type && whole_type(t->args[k]) && t->args[k]->kind!=TY_REF && a->closure_params[k].pat->kind==PAT_IDENT) a->closure_params[k].type=t->args[k];
             }
+            if (plain_ident(a) && !a->passed_on) { Expr *it=arena_alloc(x->a,sizeof(*it)); *it=*a; it->passed_on=true; a=it; }
             to=a;
         } else {
             char *n=fresh(x,p->name); TypeExpr *t=p->type; x->self=self; t=copy_type(x,t); x->self=NULL;
@@ -1849,18 +1856,30 @@ static bool calls_it(X *x,Expr *e,void *name) {
     Expr *f=e->kind==EXPR_CALL?e->callee?e->callee:e->lhs:NULL; return f && is_var(f,name);
 }
 bool clack_calls_name(const ClosureEnv *v,Expr *in,const char *name) { return within(start(v,in),in,calls_it,(void *)name); }
+/* Whether a value of a type that generic.c found is a copy where it is used: 1, 0, or -1 where that cannot be told. */
+static int found_copied(X *x,const TypeExpr *t) {
+    while (t && t->kind==TY_INFER) t=t->inner;
+    if (!t) return -1;
+    if (t->kind==TY_REF) return !t->is_mut;
+    bool both=t->kind==TY_TUPLE || (t->kind==TY_NAMED && (eq(t->name,"Option") || eq(t->name,"Result")));
+    if (!both) return t->kind==TY_NAMED && t->name?x->v->copied(x->v->sema,t->name):-1;
+    int all=t->arg_count?1:-1; for (int i=0;i<t->arg_count && all;i++) { int one=found_copied(x,t->args[i]); if (one<=0) all=one; }
+    for (int i=0;i<t->arg_count && all;i++) if (!found_copied(x,t->args[i])) all=0;
+    return all;
+}
+typedef struct Used { const char *name; const TypeExpr *of; } Used;
+static bool used_as(X *x,Expr *e,void *at) { Used *u=at; (void)x; if (is_var(e,u->name) && known(e)) u->of=known(e); return u->of!=NULL; }
 /* `let f = |x| ..;`: from here on `f` is known as the closure returned. What it names of the variables around it is lent to it or taken by it
  * right here, by a `let` of its own for each, and stays so until its last call, as in Rust. */
 Expr *clack_hold(const ClosureEnv *v,Expr *f,bool mut,Stmt ***lets,int *count) {
-    X *x=start(v,f); const Subst *s=NULL; f=by_parts(x,f); Expr *plain=f;
-    for (Free *k=captured(x,f);k && !mut;k=k->next) {  /* it gives something away, so it can be called only once, and that needs no `mut` */
-        bool can=false; const char *t=type_named(x,k->name,&can); mut=(uses(x,f->rhs,k->name,true)&GIVEN) && *t!='&' && !can && !v->copied(v->sema,t);
-    }
+    X *x=start(v,f); const Subst *s=NULL; bool once=false; f=by_parts(x,f); Expr *plain=f;
     for (Free *k=captured(x,f);k;k=k->next) {
         bool can=false; const char *t=type_named(x,k->name,&can); int u=uses(x,f->rhs,k->name,true),copy_it=v->copied(v->sema,t);
+        if (copy_it<0 && *t!='&') { Used at={k->name,NULL}; within(x,f->rhs,used_as,&at); copy_it=found_copied(x,at.of); }
         Part *part=part_of(x,k->name); const char *of=part?v->local(v->sema,part->of,NULL):NULL; bool lent=of && *of=='&';  /* a part of what is lent to the function */
         bool reads=*t=='&' && strncmp(t,"&mut ",5),writes=!strncmp(t,"&mut ",5); char *n=fresh(x,k->name); Expr *to=id(x,n),*from=var(x,k->name); from->span=f->span;
-        if ((u&WRITTEN) && !mut && !(f->moves && copy_it<0)) { fail(x,f->span,"CL3008","this closure changes what it names, so it needs `let mut`",k->name); break; }
+        if ((u&WRITTEN) && !mut && !(f->moves && copy_it<0) && !f->changes) f->changes=k->name;
+        once|=(u&GIVEN) && !copy_it && !reads && !writes && !lent;  /* it hands this on, so it is called once, and nothing of it is left that would have to be `mut` */
         if (f->moves || reads) let(x,n,true,NULL,from);
         else if (writes) { Expr *r=un(x,TOK_AMP,un(x,TOK_STAR,from,false),(u&WRITTEN)!=0 || (u&GIVEN)!=0); let(x,n,false,NULL,r); }
         else if (u&WRITTEN) { let(x,n,false,NULL,un(x,TOK_AMP,from,true)); to=un(x,TOK_STAR,to,false); }
@@ -1871,6 +1890,6 @@ Expr *clack_hold(const ClosureEnv *v,Expr *f,bool mut,Stmt ***lets,int *count) {
         } else { let(x,n,false,NULL,un(x,TOK_AMP,from,false)); to=un(x,TOK_STAR,to,false); }
         Subst *one=arena_alloc(x->a,sizeof(*one)); *one=(Subst){k->name,to,s,false}; s=one;
     }
-    f=copy(x,plain,s); f->moves=false; if (!f->home) f->home=v->here(v->sema);
+    const char *changes=once?NULL:f->changes; f=copy(x,plain,s); f->changes=changes; f->moves=false; if (!f->home) f->home=v->here(v->sema);
     *lets=x->first.ahead->stmts; *count=x->first.ahead->stmt_count; return f;
 }
