@@ -13,9 +13,11 @@
 #include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <sys/mount.h>
 #include <sys/sysctl.h>
 #else
 #include <dirent.h>
+#include <mntent.h>
 #endif
 #include "clack_rt.h"
 
@@ -26,24 +28,33 @@ static void put(ClackVec *v, const char *p, size_t n) {
     v->len += n;
 }
 
+/* Larger numbers would be cut to 32 bits and name another process. */
+static bool real_pid(int64_t pid) { return pid > 0 && pid <= INT32_MAX; }
+
 #ifdef __APPLE__
 bool clk_si_pids(ClackVec *out) {
     int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
-    size_t size = 0;
-    if (sysctl(mib, 3, NULL, &size, NULL, 0)) return false;
-    size += size / 4 + 4096;
-    struct kinfo_proc *all = malloc(size);
-    if (!all) return false;
-    bool ok = !sysctl(mib, 3, all, &size, NULL, 0);
-    for (size_t i = 0; ok && i < size / sizeof *all; ++i) if (all[i].kp_proc.p_pid > 0) push(out, all[i].kp_proc.p_pid);
-    free(all);
-    return ok;
+    /* Processes that start between the two calls can make the list too long for the room. */
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        size_t size = 0;
+        if (sysctl(mib, 3, NULL, &size, NULL, 0)) return false;
+        size += size / 4 + 4096;
+        struct kinfo_proc *all = malloc(size);
+        if (!all) return false;
+        bool ok = !sysctl(mib, 3, all, &size, NULL, 0);
+        int e = errno;
+        for (size_t i = 0; ok && i < size / sizeof *all; ++i) if (all[i].kp_proc.p_pid > 0) push(out, all[i].kp_proc.p_pid);
+        free(all);
+        if (ok) return true;
+        if (e != ENOMEM) return false;
+    }
+    return false;
 }
 
 static bool info(int64_t pid, struct kinfo_proc *k) {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid};
     size_t size = sizeof *k;
-    return pid > 0 && pid <= 2147483647 && !sysctl(mib, 4, k, &size, NULL, 0) && size == sizeof *k;
+    return real_pid(pid) && !sysctl(mib, 4, k, &size, NULL, 0) && size == sizeof *k;
 }
 
 /* parent, user, group, start in seconds, memory in bytes, processor time in ns, 1 if memory and time are known */
@@ -66,7 +77,7 @@ bool clk_si_stat(int64_t pid, ClackVec *out) {
 
 bool clk_si_name(int64_t pid, ClackVec *out) {
     char path[PROC_PIDPATHINFO_MAXSIZE];
-    if (proc_pidpath((int)pid, path, sizeof path) > 0) {
+    if (real_pid(pid) && proc_pidpath((int)pid, path, sizeof path) > 0) {
         const char *slash = strrchr(path, '/');
         const char *name = slash ? slash + 1 : path;
         put(out, name, strlen(name));
@@ -80,7 +91,7 @@ bool clk_si_name(int64_t pid, ClackVec *out) {
 
 bool clk_si_exe(int64_t pid, ClackVec *out) {
     char path[PROC_PIDPATHINFO_MAXSIZE];
-    int n = proc_pidpath((int)pid, path, sizeof path);
+    int n = real_pid(pid) ? proc_pidpath((int)pid, path, sizeof path) : 0;
     if (n <= 0) return false;
     put(out, path, (size_t)n);
     return true;
@@ -88,7 +99,7 @@ bool clk_si_exe(int64_t pid, ClackVec *out) {
 
 bool clk_si_cwd(int64_t pid, ClackVec *out) {
     struct proc_vnodepathinfo v;
-    if (proc_pidinfo((int)pid, PROC_PIDVNODEPATHINFO, 0, &v, sizeof v) != (int)sizeof v) return false;
+    if (!real_pid(pid) || proc_pidinfo((int)pid, PROC_PIDVNODEPATHINFO, 0, &v, sizeof v) != (int)sizeof v) return false;
     put(out, v.pvi_cdir.vip_path, strnlen(v.pvi_cdir.vip_path, sizeof v.pvi_cdir.vip_path));
     return true;
 }
@@ -100,7 +111,7 @@ bool clk_si_args(int64_t pid, bool environment, ClackVec *out) {
     int max_mib[2] = {CTL_KERN, KERN_ARGMAX};
     int max = 0;
     size_t len = sizeof max;
-    if (pid <= 0 || sysctl(max_mib, 2, &max, &len, NULL, 0) || max <= 0) return false;
+    if (!real_pid(pid) || sysctl(max_mib, 2, &max, &len, NULL, 0) || max <= 0) return false;
     char *buf = malloc((size_t)max);
     if (!buf) return false;
     size = (size_t)max;
@@ -138,7 +149,8 @@ bool clk_si_memory(ClackVec *out) {
               host_page_size(host, &page) == KERN_SUCCESS;
     mach_port_deallocate(mach_task_self(), host);
     if (!ok) return false;
-    uint64_t free_pages = (uint64_t)vm.free_count + vm.inactive_count + vm.purgeable_count;
+    /* What Apple's memorystatus_notify.md calls available: free (speculative pages included), active and inactive. */
+    uint64_t free_pages = (uint64_t)vm.free_count + vm.active_count + vm.inactive_count;
     push(out, (int64_t)total);
     push(out, (int64_t)(free_pages * page));
     return true;
@@ -146,16 +158,57 @@ bool clk_si_memory(ClackVec *out) {
 
 /* busy and total processor ticks since start, over all processors */
 bool clk_si_cpu(ClackVec *out) {
-    host_cpu_load_info_data_t c;
-    mach_msg_type_number_t n = HOST_CPU_LOAD_INFO_COUNT;
+    /* Per processor: the sum that the system offers has 32 bits, and 16 idle processors fill them in a month. */
+    natural_t cpus = 0;
+    processor_info_array_t info = NULL;
+    mach_msg_type_number_t n = 0;
     mach_port_t host = mach_host_self();
-    bool ok = host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&c, &n) == KERN_SUCCESS;
+    bool ok = host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &cpus, &info, &n) == KERN_SUCCESS;
     mach_port_deallocate(mach_task_self(), host);
     if (!ok) return false;
-    int64_t busy = (int64_t)c.cpu_ticks[CPU_STATE_USER] + c.cpu_ticks[CPU_STATE_SYSTEM] + c.cpu_ticks[CPU_STATE_NICE];
+    int64_t busy = 0, idle = 0;
+    const processor_cpu_load_info_data_t *c = (const processor_cpu_load_info_data_t *)(const void *)info;
+    for (natural_t i = 0; i < cpus; ++i) {
+        busy += (int64_t)c[i].cpu_ticks[CPU_STATE_USER] + c[i].cpu_ticks[CPU_STATE_SYSTEM] + c[i].cpu_ticks[CPU_STATE_NICE];
+        idle += c[i].cpu_ticks[CPU_STATE_IDLE];
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)info, n * sizeof *info);
     push(out, busy);
-    push(out, busy + c.cpu_ticks[CPU_STATE_IDLE]);
+    push(out, busy + idle);
     return true;
+}
+
+/* Bytes of the volume that holds the path. Not statvfs: its block counts have 32 bits here, 16 TB. */
+bool clk_si_disk(const ClackString *path, ClackVec *out) {
+    struct statfs v;
+    if (!path->len || memchr(path->data, 0, path->len) || statfs(path->data, &v)) return false;
+    push(out, (int64_t)(v.f_blocks * v.f_bsize));
+    push(out, (int64_t)(v.f_bavail * v.f_bsize));
+    return true;
+}
+
+/* For each volume the path, the device and the kind, each ended by a zero byte, and its size and room. The numbers are what
+ * the system has at hand: asking a file server that is gone could take for ever. */
+bool clk_si_disks(ClackVec *names, ClackVec *sizes) {
+    int have = getfsstat(NULL, 0, MNT_NOWAIT);
+    if (have < 0) return false;
+    size_t room = ((size_t)have + 16) * sizeof(struct statfs);
+    struct statfs *all = malloc(room);
+    if (!all) return false;
+    have = getfsstat(all, (int)room, MNT_NOWAIT);
+    for (int i = 0; i < have; ++i) {
+        if (all[i].f_flags & MNT_DONTBROWSE) continue;
+        put(names, all[i].f_mntonname, strnlen(all[i].f_mntonname, sizeof all[i].f_mntonname));
+        put(names, "", 1);
+        put(names, all[i].f_mntfromname, strnlen(all[i].f_mntfromname, sizeof all[i].f_mntfromname));
+        put(names, "", 1);
+        put(names, all[i].f_fstypename, strnlen(all[i].f_fstypename, sizeof all[i].f_fstypename));
+        put(names, "", 1);
+        push(sizes, (int64_t)(all[i].f_blocks * all[i].f_bsize));
+        push(sizes, (int64_t)(all[i].f_bavail * all[i].f_bsize));
+    }
+    free(all);
+    return have >= 0;
 }
 #else
 static size_t slurp(const char *path, char **out) {
@@ -273,9 +326,7 @@ bool clk_si_cpu(ClackVec *out) {
     push(out, total);
     return true;
 }
-#endif
 
-/* Bytes of the volume that holds the path: size, and what this user can still write. */
 bool clk_si_disk(const ClackString *path, ClackVec *out) {
     struct statvfs v;
     if (!path->len || memchr(path->data, 0, path->len) || statvfs(path->data, &v)) return false;
@@ -284,7 +335,39 @@ bool clk_si_disk(const ClackString *path, ClackVec *out) {
     return true;
 }
 
-bool clk_si_signal(int64_t pid, int64_t sig) { return pid > 1 && pid <= 2147483647 && !kill((pid_t)pid, (int)sig); }
+/* For each volume the path, the device and the kind, each ended by a zero byte, and its size and room. */
+bool clk_si_disks(ClackVec *names, ClackVec *sizes) {
+    FILE *f = setmntent("/proc/self/mounts", "r");
+    if (!f) return false;
+    struct mntent m;
+    char line[8192];
+    while (getmntent_r(f, &m, line, sizeof line)) {
+        struct statvfs v;
+        /* A disk, a pool such as tank/home, or whatever is at the root. Not a file server: asking one that is gone could take
+         * for ever. */
+        const char *from = m.mnt_fsname;
+        if (!strncmp(from, "//", 2) || strchr(from, ':') || (!strchr(from, '/') && strcmp(m.mnt_dir, "/"))) continue;
+        if (statvfs(m.mnt_dir, &v) || !v.f_blocks) continue;
+        put(names, m.mnt_dir, strlen(m.mnt_dir) + 1);
+        put(names, m.mnt_fsname, strlen(m.mnt_fsname) + 1);
+        put(names, m.mnt_type, strlen(m.mnt_type) + 1);
+        push(sizes, (int64_t)((uint64_t)v.f_blocks * v.f_frsize));
+        push(sizes, (int64_t)((uint64_t)v.f_bavail * v.f_frsize));
+    }
+    endmntent(f);
+    return true;
+}
+#endif
+
+/* Asks again who the process is directly before the signal: the caller may have looked long ago. */
+bool clk_si_signal(int64_t pid, int64_t start, int64_t sig) {
+    if (pid <= 1 || !real_pid(pid)) return false;
+    ClackVec now = clack_vec_with_cap(sizeof(int64_t), 8);
+    bool same = clk_si_stat(pid, &now) && ((int64_t *)(void *)now.data)[3] == start;
+    clack_vec_drop(&now);
+    return same && !kill((pid_t)pid, (int)sig);
+}
+
 int64_t clk_si_self(void) { return (int64_t)getpid(); }
 
 /* Text for a name or path; bytes that are not UTF-8 become '?'. */

@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 #define _DARWIN_C_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -20,6 +22,65 @@ extern char **environ;
 static ClackString fail(const char *what) {
     return clack_str_fmt("%s: %s", what, strerror(errno));
 }
+
+static int64_t now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* When the time is up; negative is never. */
+static int64_t deadline_of(int64_t timeout_ms) {
+    return timeout_ms < 0 ? -1 : now_ms() + (timeout_ms > INT64_MAX / 4 ? INT64_MAX / 4 : timeout_ms);
+}
+
+/* 1 ready, 0 time is up, -1 error. */
+static int wait_for(int fd, short events, int64_t deadline) {
+    for (;;) {
+        int64_t left = deadline < 0 ? -1 : deadline - now_ms();
+        if (deadline >= 0 && left < 0) left = 0;
+        struct pollfd p = {fd, events, 0};
+        int n = poll(&p, 1, left > INT_MAX ? INT_MAX : (int)left);
+        if (n > 0) {
+            if (!(p.revents & POLLNVAL)) return 1;
+            errno = EBADF;
+            return -1;
+        }
+        if (n < 0 && errno != EINTR) return -1;
+        if (!n && left <= INT_MAX) return 0;
+    }
+}
+
+/* The descriptor itself or a copy above 2: when this program was started without standard streams, a new descriptor
+ * would take their place, and dup2 in the child would overwrite it or leave it close-on-exec. */
+static int above(int fd) {
+    if (fd < 0 || fd > 2) return fd;
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, 3), e = errno;
+    close(fd);
+    errno = e;
+    return copy;
+}
+
+/* One more than the highest open descriptor, and some for those that other threads open meanwhile. */
+static int past_open(void) {
+    struct rlimit limit;
+    int top = 65536;
+    if (!getrlimit(RLIMIT_NOFILE, &limit) && limit.rlim_cur < (rlim_t)top) top = (int)limit.rlim_cur;
+    DIR *d = opendir("/dev/fd");
+    if (!d) return top;
+    int high = 0;
+    for (struct dirent *e; (e = readdir(d));) if (atoi(e->d_name) > high) high = atoi(e->d_name);
+    closedir(d);
+    return high ? high + 256 : top;
+}
+
+static bool has_zero(const ClackVec *v) {
+    const ClackString *s = (const ClackString *)v->data;
+    for (size_t i = 0; i < v->len; ++i) if (s[i].len && memchr(s[i].data, 0, s[i].len)) return true;
+    return false;
+}
+
+static bool good_size(int64_t rows, int64_t cols) { return rows >= 0 && rows <= 65535 && cols >= 0 && cols <= 65535; }
 
 static bool same_key(const char *entry, const char *key, size_t n) {
     return !strncmp(entry, key, n) && entry[n] == '=';
@@ -92,6 +153,9 @@ ClackString clk_pty_spawn(const ClackString *program, const ClackVec *args, cons
     const ClackString *a = (const ClackString *)args->data;
     const char *dir = cwd->len ? cwd->data : "";
     if (!program->len || memchr(program->data, 0, program->len)) return clack_str_from_cstr("no program");
+    if (has_zero(args) || has_zero(set) || has_zero(remove) || (cwd->len && memchr(cwd->data, 0, cwd->len)))
+        return clack_str_from_cstr("an argument, a variable or the folder has a zero byte");
+    if (!good_size(rows, cols)) return clack_str_from_cstr("the size must be 0 to 65535 rows and columns");
     char **argv = calloc(args->len + 2, sizeof *argv);
     char **env = make_env(set, remove, clear);
     if (!argv || !env) { free(argv); free(env); return clack_str_from_cstr("out of memory"); }
@@ -102,26 +166,36 @@ ClackString clk_pty_spawn(const ClackString *program, const ClackVec *args, cons
     int master = -1, slave = -1, report[2] = {-1, -1};
     char name[128];
     if (!path) { error = clack_str_fmt("cannot find program '%s'", program->data); goto done; }
-    master = posix_openpt(O_RDWR | O_NOCTTY);
-    if (master < 0 || fcntl(master, F_SETFD, FD_CLOEXEC) || grantpt(master) || unlockpt(master) ||
+    /* Non-blocking, so that no read or write can outlast its time limit when two threads use the terminal. */
+    master = above(posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK));
+    if (master < 0 || grantpt(master) || unlockpt(master) ||
         ptsname_r(master, name, sizeof name)) { error = fail("cannot open a terminal"); goto done; }
-    slave = open(name, O_RDWR | O_NOCTTY);
-    if (slave < 0 || fcntl(slave, F_SETFD, FD_CLOEXEC)) { error = fail("cannot open the terminal"); goto done; }
+    slave = above(open(name, O_RDWR | O_NOCTTY | O_CLOEXEC));
+    if (slave < 0) { error = fail("cannot open the terminal"); goto done; }
     struct winsize size = {(unsigned short)rows, (unsigned short)cols, 0, 0};
     if (ioctl(slave, TIOCSWINSZ, &size)) { error = fail("cannot set the size"); goto done; }
-    if (pipe(report) || fcntl(report[0], F_SETFD, FD_CLOEXEC) || fcntl(report[1], F_SETFD, FD_CLOEXEC)) {
+    if (pipe(report)) { error = fail("cannot make a pipe"); goto done; }
+    for (int i = 0; i < 2; ++i) report[i] = above(report[i]);
+    if (report[0] < 0 || report[1] < 0 || fcntl(report[0], F_SETFD, FD_CLOEXEC) || fcntl(report[1], F_SETFD, FD_CLOEXEC)) {
         error = fail("cannot make a pipe"); goto done;
     }
-    struct rlimit limit;
-    int top = 65536;
-    if (!getrlimit(RLIMIT_NOFILE, &limit) && limit.rlim_cur < (rlim_t)top) top = (int)limit.rlim_cur;
+    int top = past_open();
+    /* No signal may run a handler of this program in the child: they are blocked until the child has none. */
+    sigset_t all, before;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &before);
     pid_t pid = fork();
+    if (pid) {
+        int e = errno;
+        pthread_sigmask(SIG_SETMASK, &before, NULL);
+        errno = e;
+    }
     if (pid < 0) { error = fail("cannot fork"); goto done; }
     if (!pid) {
+        for (int s = 1; s < NSIG; ++s) signal(s, SIG_DFL);
         sigset_t none;
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
-        for (int s = 1; s < NSIG; ++s) signal(s, SIG_DFL);
         if (setsid() >= 0 && !ioctl(slave, TIOCSCTTY, 0) &&
             dup2(slave, 0) >= 0 && dup2(slave, 1) >= 0 && dup2(slave, 2) >= 0 &&
             (!*dir || !chdir(dir))) {
@@ -157,37 +231,45 @@ done:
     return error;
 }
 
-/* Bytes read, 0 when the other side is gone, -1 on timeout, -2 on error. */
+/* Bytes read, 0 when the other side is gone, -1 on timeout, -2 - errno on error. */
 int64_t clk_pty_read(int64_t fd, int64_t max, int64_t timeout_ms, ClackVec *out) {
     if (max < 1) max = 1;
     if (max > 1 << 20) max = 1 << 20;
-    struct pollfd p = {(int)fd, POLLIN, 0};
-    int ready;
-    do { ready = poll(&p, 1, timeout_ms < 0 ? -1 : (int)timeout_ms); } while (ready < 0 && errno == EINTR);
-    if (!ready) return -1;
-    if (ready < 0 || (p.revents & POLLNVAL)) return -2;
-    clack_vec_reserve(out, (size_t)max);
-    ssize_t n;
-    do { n = read((int)fd, out->data + out->len, (size_t)max); } while (n < 0 && errno == EINTR);
-    if (n < 0) return errno == EIO ? 0 : -2;
-    out->len += (size_t)n;
-    return n;
+    int64_t deadline = deadline_of(timeout_ms);
+    if (fd < 0) return -2 - EBADF;
+    for (;;) {
+        int ready = wait_for((int)fd, POLLIN, deadline);
+        if (ready <= 0) return ready ? -2 - errno : -1;
+        clack_vec_reserve(out, (size_t)max);
+        ssize_t n = read((int)fd, out->data + out->len, (size_t)max);
+        if (n >= 0) { out->len += (size_t)n; return n; }
+        if (errno == EIO) return 0;
+        if (errno != EINTR && errno != EAGAIN) return -2 - errno;
+    }
 }
 
-ClackString clk_pty_write(int64_t fd, const ClackVec *data) {
+/* Bytes the terminal took, all of them unless the time was up; -2 - errno on error. */
+int64_t clk_pty_write(int64_t fd, const ClackVec *data, int64_t timeout_ms) {
+    int64_t deadline = deadline_of(timeout_ms);
     size_t done = 0;
+    if (fd < 0) return -2 - EBADF;
     while (done < data->len) {
+        int ready = wait_for((int)fd, POLLOUT, deadline);
+        if (ready < 0) return -2 - errno;
+        if (!ready) break;
         ssize_t n = write((int)fd, data->data + done, data->len - done);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return fail("cannot write to the terminal");
-        done += (size_t)n;
+        if (n > 0) done += (size_t)n;
+        else if (!n) return -2 - EIO;
+        else if (errno != EINTR && errno != EAGAIN) return -2 - errno;
     }
-    return clack_str_new();
+    return (int64_t)done;
 }
+
+ClackString clk_pty_reason(int64_t n) { return clack_str_from_cstr(strerror((int)(-2 - n))); }
 
 bool clk_pty_resize(int64_t fd, int64_t rows, int64_t cols) {
     struct winsize size = {(unsigned short)rows, (unsigned short)cols, 0, 0};
-    return !ioctl((int)fd, TIOCSWINSZ, &size);
+    return good_size(rows, cols) && !ioctl((int)fd, TIOCSWINSZ, &size);
 }
 
 /* rows * 65536 + cols, or -1. */
@@ -204,6 +286,13 @@ int64_t clk_pty_wait(int64_t pid, bool block) {
     if (!got) return -1;
     if (got < 0) return -2;
     return WIFSIGNALED(status) ? 256 + WTERMSIG(status) : WEXITSTATUS(status);
+}
+
+/* True when the program has ended. It is not reaped, so its number still belongs to it and to its group. */
+bool clk_pty_ended(int64_t pid) {
+    siginfo_t info;
+    memset(&info, 0, sizeof info);
+    return pid > 1 && !waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT) && info.si_pid == (pid_t)pid;
 }
 
 bool clk_pty_signal(int64_t pid, int64_t sig) { return pid > 1 && !kill((pid_t)-pid, (int)sig); }

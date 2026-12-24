@@ -8,13 +8,15 @@ extern "C" {
     fn clk_dt_zone(secs: i64) -> String;
 }
 
-/// An instant and the offset from UTC it is shown in. Compare instants with `compare`.
+/// An instant and the offset from UTC it is shown in. Compare instants with `compare`. `is_local` is true when the offset
+/// came from the local zone; `add_ms` then finds it again for the new instant.
 #[derive(Clone, Copy)]
 pub struct Time {
     pub secs: i64,
     pub nanos: i64,
     pub offset: i64,
     pub is_utc: bool,
+    pub is_local: bool,
 }
 
 /// A date and a time of day as a calendar shows them, with no zone.
@@ -150,13 +152,13 @@ pub fn weekday(t: &Time) -> i64 {
 
 pub fn from_unix(secs: i64) -> Time {
     Time {
-        secs: secs, nanos: 0, offset: 0, is_utc: true
+        secs: secs, nanos: 0, offset: 0, is_utc: true, is_local: false
     }
 }
 
 pub fn from_unix_ms(ms: i64) -> Time {
     Time {
-        secs: floor_div(ms, 1000), nanos: floor_mod(ms, 1000) * 1000000, offset: 0, is_utc: true
+        secs: floor_div(ms, 1000), nanos: floor_mod(ms, 1000) * 1000000, offset: 0, is_utc: true, is_local: false
     }
 }
 
@@ -169,13 +171,13 @@ pub fn now_utc() -> Time {
         clk_dt_now_ns()
     };
     Time {
-        secs: floor_div(ns, 1000000000), nanos: floor_mod(ns, 1000000000), offset: 0, is_utc: true
+        secs: floor_div(ns, 1000000000), nanos: floor_mod(ns, 1000000000), offset: 0, is_utc: true, is_local: false
     }
 }
 
 pub fn to_utc(t: &Time) -> Time {
     Time {
-        secs: t.secs, nanos: t.nanos, offset: 0, is_utc: true
+        secs: t.secs, nanos: t.nanos, offset: 0, is_utc: true, is_local: false
     }
 }
 
@@ -184,14 +186,14 @@ pub fn to_local(t: &Time) -> Time {
     Time {
         secs: t.secs, nanos: t.nanos, offset: unsafe {
             clk_dt_offset(t.secs)
-        }, is_utc: false
+        }, is_utc: false, is_local: true
     }
 }
 
 /// The same instant shown with a fixed offset in seconds east of UTC.
 pub fn to_offset(t: &Time, offset: i64) -> Time {
     Time {
-        secs: t.secs, nanos: t.nanos, offset: offset, is_utc: false
+        secs: t.secs, nanos: t.nanos, offset: offset, is_utc: false, is_local: false
     }
 }
 
@@ -209,13 +211,13 @@ pub fn zone_name(t: &Time) -> String {
 
 pub fn at_offset(c: &Civil, offset: i64) -> Time {
     Time {
-        secs: civil_seconds(c) - offset, nanos: c.nanos, offset: offset, is_utc: false
+        secs: civil_seconds(c) - offset, nanos: c.nanos, offset: offset, is_utc: false, is_local: false
     }
 }
 
 pub fn at_utc(c: &Civil) -> Time {
     Time {
-        secs: civil_seconds(c), nanos: c.nanos, offset: 0, is_utc: true
+        secs: civil_seconds(c), nanos: c.nanos, offset: 0, is_utc: true, is_local: false
     }
 }
 
@@ -235,10 +237,10 @@ pub fn resolve_local(c: &Civil) -> Local {
         clk_dt_offset(wall - after)
     } == after;
     let first = Time {
-        secs: wall - before, nanos: c.nanos, offset: before, is_utc: false
+        secs: wall - before, nanos: c.nanos, offset: before, is_utc: false, is_local: true
     };
     let second = Time {
-        secs: wall - after, nanos: c.nanos, offset: after, is_utc: false
+        secs: wall - after, nanos: c.nanos, offset: after, is_utc: false, is_local: true
     };
     if first_ok && second_ok {
         if first.secs < second.secs {
@@ -289,16 +291,14 @@ pub fn days(n: i64) -> i64 {
     n * 86400000
 }
 
-/// Moves an instant. A local time gets the offset that holds at the new instant.
+/// Moves an instant. A local time gets the offset that holds at the new instant; a fixed offset stays.
 pub fn add_ms(t: &Time, ms: i64) -> Time {
     let nanos = t.nanos + floor_mod(ms, 1000) * 1000000;
     let secs = t.secs + floor_div(ms, 1000) + nanos / 1000000000;
     let mut out = Time {
-        secs: secs, nanos: nanos % 1000000000, offset: t.offset, is_utc: t.is_utc
+        secs: secs, nanos: nanos % 1000000000, offset: t.offset, is_utc: t.is_utc, is_local: t.is_local
     };
-    if !t.is_utc && t.offset == unsafe {
-        clk_dt_offset(t.secs)
-    } {
+    if t.is_local {
         out.offset = unsafe {
             clk_dt_offset(secs)
         };
@@ -622,11 +622,39 @@ fn read_name(s: &str, at: usize, months: bool) -> (i64, usize) {
 /// Reads text by a pattern. Knows %Y %m %d %e %H %M %S %a %A %b %B %F %T %z %:z %.3f %%.
 /// A space in the pattern takes any amount of white space. Missing fields are 0 except the date, which must be there.
 pub fn parse(text: &str, pattern: &str) -> Result<Parsed, String> {
-    if pattern.find("%F").is_some() || pattern.find("%T").is_some() {
-        let a = pattern.replace("%F", "%Y-%m-%d");
-        let b = a.replace("%T", "%H:%M:%S");
-        return parse(text, &b);
+    let whole = spelled_out(pattern);
+    read_by(text, whole.as_str())
+}
+
+// %F and %T in their parts; %% stays, so the F of %%F is a letter.
+fn spelled_out(pattern: &str) -> String {
+    let mut out = String::new();
+    let mut plain: usize = 0;
+    let mut i: usize = 0;
+    while i < pattern.len() {
+        if code(pattern, i) != 37 {
+            i += 1;
+            continue;
+        }
+        let k = code(pattern, i + 1);
+        if k == 70 || k == 84 {
+            out.push_str(&pattern[plain..i]);
+            out.push_str(if k == 70 {
+                "%Y-%m-%d"
+            } else {
+                "%H:%M:%S"
+            });
+            plain = i + 2;
+        }
+        i += 2;
     }
+    if plain < pattern.len() {
+        out.push_str(&pattern[plain..pattern.len()]);
+    }
+    out
+}
+
+fn read_by(text: &str, pattern: &str) -> Result<Parsed, String> {
     let mut year: i64 = -100000;
     let mut month: i64 = 0;
     let mut day: i64 = 0;
@@ -890,4 +918,64 @@ fn daylight_saving() {
     assert_eq!(fields(&add_ms(&before, hours(1))).hour, 3);
     let now = now_local();
     assert!(since_ms(&now, &now_utc()) <= 0);
+}
+
+#[test]
+fn percent_signs_in_patterns() {
+    assert_eq!(parse("%F 2026-01-05", "%%F %F").unwrap().civil.day, 5);
+    assert_eq!(parse("%2026-01-05 07:08:09", "%%%F %T").unwrap().civil.second, 9);
+    assert!(parse("2026-01-05", "%F%").is_err());
+    let u = from_unix(0);
+    assert_eq!(text_of(format_time(&u, "%%F %F")), "%F 1970-01-01");
+    assert!(format_time(&u, "%").is_err());
+}
+
+#[test]
+fn text_that_is_not_ascii() {
+    assert!(parse("\u{e9}\u{e9}\u{e9}", "%a").is_err());
+    assert!(parse("\u{6f22}\u{5b57}", "%B").is_err());
+    assert!(parse_rfc3339("\u{6f22}\u{5b57}\u{6f22}\u{5b57}\u{6f22}\u{5b57}\u{6f22}\u{5b57}").is_err());
+    assert_eq!(parse("\u{130} 5 jan 2026", "\u{130} %d %b %Y").unwrap().civil.month, 1);
+    assert_eq!(text_of(format_time(&from_unix(0), "\u{e9}%Y\u{e9}")), "\u{e9}1970\u{e9}");
+}
+
+#[test]
+fn a_fixed_offset_stays_fixed() {
+    std::env::set_var("TZ", "Europe/Berlin");
+    // In winter Berlin has the same offset, which does not make this a time in Berlin.
+    let t = parse_rfc3339("2026-03-28T12:00:00+01:00").unwrap();
+    assert_eq!(to_rfc3339(&add_ms(&t, days(2))), "2026-03-30T12:00:00+01:00");
+    assert_eq!(to_rfc3339(&add_ms(&to_offset(&t, 3600), days(2))), "2026-03-30T12:00:00+01:00");
+    assert_eq!(to_rfc3339(&add_ms(&to_local(&t), days(2))), "2026-03-30T13:00:00+02:00");
+    assert_eq!(to_rfc3339(&add_ms(&add_ms(&to_local(&t), days(2)), days(-2))), "2026-03-28T12:00:00+01:00");
+}
+
+fn offsets_of(zone: &str, c: Option<Civil>) -> String {
+    std::env::set_var("TZ", zone);
+    match resolve_local(&c.unwrap()) {
+        Local::Single(t) => format!("{}", t.offset),
+        Local::Ambiguous(a, b) => format!("{} {}", a.offset, b.offset),
+        Local::Missing => "none".to_string(),
+    }
+}
+
+// Expected values from Python's zoneinfo.
+#[test]
+fn edges_of_other_zones() {
+    assert_eq!(offsets_of("Europe/Berlin", civil(2026, 3, 29, 1, 59, 59)), "3600");
+    assert_eq!(offsets_of("Europe/Berlin", civil(2026, 3, 29, 2, 0, 0)), "none");
+    assert_eq!(offsets_of("Europe/Berlin", civil(2026, 3, 29, 3, 0, 0)), "7200");
+    assert_eq!(offsets_of("Europe/Berlin", civil(2026, 10, 25, 1, 59, 59)), "7200");
+    assert_eq!(offsets_of("Europe/Berlin", civil(2026, 10, 25, 2, 0, 0)), "7200 3600");
+    assert_eq!(offsets_of("Europe/Berlin", civil(2026, 10, 25, 3, 0, 0)), "3600");
+    assert_eq!(offsets_of("America/New_York", civil(2026, 11, 1, 1, 30, 0)), "-14400 -18000");
+    assert_eq!(offsets_of("America/New_York", civil(2026, 3, 8, 2, 30, 0)), "none");
+    // Half an hour, in the southern hemisphere.
+    assert_eq!(offsets_of("Australia/Lord_Howe", civil(2026, 4, 5, 1, 45, 0)), "39600 37800");
+    assert_eq!(offsets_of("Australia/Lord_Howe", civil(2026, 10, 4, 2, 15, 0)), "none");
+    // Midnight is skipped, and a whole day.
+    assert_eq!(offsets_of("America/Santiago", civil(2026, 9, 6, 0, 0, 0)), "none");
+    assert_eq!(offsets_of("Pacific/Apia", civil(2011, 12, 30, 12, 0, 0)), "none");
+    assert_eq!(offsets_of("Pacific/Apia", civil(2011, 12, 31, 0, 0, 0)), "50400");
+    assert_eq!(offsets_of("Pacific/Apia", civil(2011, 12, 29, 23, 59, 59)), "-36000");
 }

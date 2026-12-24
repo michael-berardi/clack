@@ -9,6 +9,8 @@ extern "C" {
     fn clk_crypto_hkdf_sha256_expand(prk: &Vec<u8>, info: &Vec<u8>, length: usize, out: &mut Vec<u8>) -> i32;
     #[axiom]
     fn clk_crypto_equal(a: &Vec<u8>, b: &Vec<u8>) -> bool;
+    #[axiom]
+    fn clk_crypto_wipe(secret: &mut Vec<u8>);
 }
 
 /// Bytes from the system's random source, for keys and nonces. At most 16 MiB.
@@ -66,6 +68,13 @@ pub fn equal(a: &Vec<u8>, b: &Vec<u8>) -> bool {
     }
 }
 
+/// Overwrites a secret with zeros, all of its reserved memory. Call it before the value goes out of use.
+pub fn wipe(secret: &mut Vec<u8>) {
+    unsafe {
+        clk_crypto_wipe(secret)
+    };
+}
+
 fn symbol(n: u32) -> char {
     if n < 26 {
         (65 + n) as u8 as char
@@ -121,12 +130,14 @@ pub fn base64url_decode(text: &str) -> Result<Vec<u8>, String> {
     if b.len() % 4 == 1 {
         return Err("base64url_decode: impossible length".to_string());
     }
-    let mut out: Vec<u8> = Vec::new();
+    // Room for all of it: a vector that grows leaves copies of a key behind that `wipe` cannot reach.
+    let mut out: Vec<u8> = Vec::with_capacity(b.len() / 4 * 3 + 2);
     let mut bits: u32 = 0;
     let mut have: u32 = 0;
     let mut i: usize = 0;
     while i < b.len() {
         let Some(v) = value(b[i]) else {
+            wipe(&mut out);
             return Err("base64url_decode: a character outside A-Z, a-z, 0-9, '-' and '_'".to_string());
         };
         bits = ((bits & 255) << 6) | v;
@@ -138,6 +149,7 @@ pub fn base64url_decode(text: &str) -> Result<Vec<u8>, String> {
         i += 1;
     }
     if (bits & ((1u32 << have) - 1)) != 0 {
+        wipe(&mut out);
         return Err("base64url_decode: unused bits are set".to_string());
     }
     Ok(out)
@@ -254,4 +266,15 @@ fn equal_and_random() {
     assert!(!equal(&counting(0, 0), &a));
     assert!(random_bytes(0).unwrap().is_empty());
     assert!(random_bytes(16777217).is_err());
+}
+
+#[test]
+fn wipe_clears_the_secret() {
+    let mut secret = base64url_decode("yMnKy8zNzs_Q0dLT1NXW19jZ2tvc3d7f4OHi4-Tl5uc").unwrap();
+    assert_eq!(secret.len(), 32);
+    wipe(&mut secret);
+    assert_eq!(hex(&secret), hex(&repeat(0, 32)));
+    let mut empty: Vec<u8> = Vec::new();
+    wipe(&mut empty);
+    assert!(empty.is_empty());
 }

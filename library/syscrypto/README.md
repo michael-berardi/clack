@@ -22,6 +22,7 @@ println!("{}", syscrypto::base64url_encode(&key));
 - `hmac_sha256(&key, &message) -> Vec<u8>`
 - `hkdf_sha256_extract(&salt, &secret) -> Vec<u8>` and `hkdf_sha256_expand(&prk, &info, length) -> Result<Vec<u8>, String>`: RFC 5869.
 - `equal(&a, &b) -> bool`: compares secrets in constant time.
+- `wipe(&mut secret)`: overwrites it with zeros.
 - `base64url_encode(&data) -> String` and `base64url_decode(text) -> Result<Vec<u8>, String>`: URL-safe alphabet, no padding, one accepted form.
 
 ## Where the work is done
@@ -37,4 +38,4 @@ println!("{}", syscrypto::base64url_encode(&key));
 
 - No Ed25519, X25519 or ChaCha20-Poly1305. macOS has no public C functions for them, and this package does not write its own.
 - No password hashing.
-- A key in a `Vec<u8>` is not wiped from memory when it is dropped.
+- A key in a `Vec<u8>` is not wiped from memory when it is dropped: call `wipe`. The text that `base64url_encode` makes of a key cannot be wiped.
