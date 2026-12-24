@@ -2569,6 +2569,12 @@ void clack_jw_u64(ClackJsonOut *o, uint64_t v) {
     clack_jw_raw(o, p, (size_t)(end - p));
 }
 void clack_jw_wide(ClackJsonOut *o, clack_u128 v, bool with_sign) {
+    bool fits = with_sign ? (clack_i128)v >= INT64_MIN && (clack_i128)v <= (clack_i128)UINT64_MAX : v <= UINT64_MAX;
+    if (o->wide && !fits) {  /* a Value has only what 64 bits hold */
+        if (!o->error.data) o->error = clack_str_from_cstr("number out of range");
+        clack_jw_raw(o, "0", 1);
+        return;
+    }
     ClackString s = with_sign ? clack_str_from_i128((clack_i128)v) : clack_str_from_u128(v);
     clack_jw_raw(o, s.data, s.len);
     clack_str_drop(&s);

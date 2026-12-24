@@ -669,7 +669,7 @@ static Value to_json_or(CG *g,Value x,Text failed) {
         return out;
     }
     if (eq(got.type,"bool")) return tmp(g,v,fmt(g,"{ .tag = 1, .u.%s.f0 = %s }",ident(g,"Bool"),got.code));
-    if (integer(got.type) && !eq(got.type,"char")) {
+    if (integer(got.type) && !eq(got.type,"char") && !wide(got.type)) {
         Text n=ident(g,"Number"),plus=ident(g,"PosInt"),minus=ident(g,"NegInt");
         if (uns(got.type)) return tmp(g,v,fmt(g,"{ .tag = 2, .u.%s.f0 = { .tag = 0, .u.%s.f0 = %s } }",n,plus,got.code));
         out=tmp(g,v,fmt(g,"{ .tag = 2 }"));
