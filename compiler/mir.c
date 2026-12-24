@@ -1795,8 +1795,13 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     bool given_up=false,unsure=false;  /* the receiver, for good; whether that is behind a reference and perhaps holds a `&mut` */
     Expr *seen=method?NULL:lent_later(l,e); int looked=-1;
     if (seen) { looked=lower(l,seen); if (!open_block(l)) return -1; }
+    int *order=NULL;
+    if (foreign && !seen && !method) {  /* C is handed an address: that borrows nothing until the call, so `f(v.as_mut_ptr(), v.len())` is right */
+        int put=0; order=arena_alloc(l->a,sizeof(*order)*(size_t)(count+1));
+        for (int last=0;last<2;last++) for (int i=0;i<count;i++) if (e->args[i]->handed==last) order[put++]=i;
+    }
     for (int k=0;k<count;k++) {
-        int i=seen?(k+1)%count:k;
+        int i=seen?(k+1)%count:order?order[k]:k;
         if (seen && !i && looked>=0) emit(l,MIR_NOP,-1,looked,-1,e)->str_val="held";
         Expr *arg=method && !i?target:e->args[i-(int)method];
         if (method && !i) {

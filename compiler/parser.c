@@ -54,6 +54,7 @@ typedef struct Parser {
     bool gone;              /* `#![cfg(..)]` leaves the file out */
     Expr **parts;           /* every `&mut x[a..b]`; one with of_range is not an argument yet */
     int part_count;
+    int in_unsafe;  /* how many `unsafe` blocks are open */
     struct Closure_ { const char *name; struct Closure_ *up; } *closures;  /* the names that closures have here */
     struct Future_ { const char *name; bool waits; struct Future_ *up; } *futures;  /* names of `async` blocks that have not run yet; not `waits`: something else by that name */
     TokenKind local_end;    /* in thread_local!: what closes it; TOK_EOF elsewhere */
@@ -401,7 +402,7 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         ty->name = "usize";
         ty->raw = true;
         ty->points = to;
-        p->module->abstract = true;  /* what is behind it is found by its type */
+        p->module->abstract = p->module->raw = true;  /* what is behind it is found by its type */
     } else if (kind(p) == TOK_EXTERN || kind(p) == TOK_UNSAFE) {  /* `unsafe extern "C" fn(..)` */
         take(p);
         eat(p, TOK_EXTERN);
@@ -1936,7 +1937,7 @@ static Expr *matches_macro(Parser *p, Span at) {
     return finish(p, e);
 }
 static Expr *closure(Parser *p, bool allow_struct) {
-    Expr *e = node(p, EXPR_CLOSURE, here(p));
+    Expr *e = node(p, EXPR_CLOSURE, here(p)); e->in_unsafe = p->in_unsafe > 0;
     if (kind(p) == TOK_IDENT) { take(p); e->moves = true; }
     if (!eat(p, TOK_OROR)) {
         expect(p, TOK_PIPE);
@@ -2301,7 +2302,9 @@ static Expr *prefix(Parser *p, bool allow_struct) {
     case TOK_UNSAFE:
         take(p);
         e = node(p, EXPR_UNSAFE, t->span);
+        ++p->in_unsafe;
         e->then_branch = block(p);
+        --p->in_unsafe;
         e->rhs = e->then_branch;
         break;
     case TOK_MINUS: case TOK_PLUS: case TOK_BANG: case TOK_TILDE: case TOK_STAR:

@@ -140,6 +140,7 @@ static void std_names(Sema *s) {
             if (own) rewrite_library(s,x,own);
             any|=x->path_len && std_root(x->str_val);
         }
+        any|=m->raw;
     }
     if (!any) return;
     std_index(s);
@@ -150,7 +151,7 @@ static void std_names(Sema *s) {
     }
     for (int i=0;i<p->module_count;i++) {
         ModuleAst *m=p->modules[i];
-        if (m->per_thread) std_speaks(s,m->file_id);
+        if (m->per_thread || (m->raw && m->file_id!=s->library_file)) std_speaks(s,m->file_id);
         for (int j=0;j<m->inner_attr_count;j++) if (eq(m->inner_attrs[j].name,"rust_std")) std_speaks(s,m->file_id);
         for (int j=0;j<m->type_count;j++) {
             TypeExpr *t=m->types[j]; char *full=std_whole(s,m->file_id,t->name);

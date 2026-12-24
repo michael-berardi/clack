@@ -114,7 +114,8 @@ extern "C" {
     #[axiom] fn clack_std_proc_id(what: i64) -> i64;
     #[axiom] fn clack_std_proc_exit(code: i32);
     #[axiom] fn clack_std_proc_abort();
-    #[axiom] fn clack_std_proc_spawn(program: &str, args: &[String], envs: &[String], how: &[i64], cwd: &str, out: &mut Vec<i64>) -> i64;
+    #[axiom] fn clack_std_proc_spawn(program: &str, args: &[String], envs: &[String], how: &[i64], cwd: &str, hold: bool, out: &mut Vec<i64>) -> i64;
+    #[axiom] fn clack_std_proc_go(e: i64);
     #[axiom] fn clack_std_proc_exec(program: &str, args: &[String], envs: &[String], how: &[i64], cwd: &str) -> i64;
     #[axiom] fn clack_std_proc_keep(h: i64) -> i64;
     #[axiom] fn clack_std_proc_drop(h: i64);
@@ -1232,6 +1233,7 @@ pub fn unix_fs__chown<P: AsRef<Path>>(p: P, uid: Option<u32>, gid: Option<u32>) 
 }
 
 //@mod std::os::unix::process
+pub trait CommandExt {}
 pub fn unix_process__parent_id() -> u32 { clack_std_proc_id(1) as u32 }
 
 //@mod std::env
@@ -1523,11 +1525,11 @@ impl Stdio {
 }
 impl Drop for Stdio { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
-pub struct Command { program: String, name: String, words: Vec<String>, envs: Vec<String>, bare: bool, dir: String, group: i64, ends: bool, io: Vec<Stdio>, set: Vec<i64> }
+pub struct Command { program: String, name: String, words: Vec<String>, envs: Vec<String>, bare: bool, dir: String, group: i64, uid: i64, gid: i64, ends: bool, io: Vec<Stdio>, set: Vec<i64>, before: Vec<Box<dyn FnMut() -> Result<(), Error>>> }
 
 impl Command {
     pub fn new<P: AsRef<OsStr>>(program: P) -> Command {
-        Command { program: program.text__().to_string(), name: program.text__().to_string(), words: Vec::new(), envs: Vec::new(), bare: false, dir: String::new(), group: -1, ends: false,
+        Command { program: program.text__().to_string(), name: program.text__().to_string(), words: Vec::new(), envs: Vec::new(), bare: false, dir: String::new(), group: -1, uid: -1, gid: -1, ends: false, before: Vec::new(),
             io: vec![Stdio::inherit(), Stdio::inherit(), Stdio::inherit()], set: vec![0, 0, 0] }
     }
     pub fn arg<P: AsRef<OsStr>>(&mut self, a: P) -> &mut Command { self.words.push(a.text__().to_string()); self }
@@ -1543,6 +1545,11 @@ impl Command {
     pub fn into_std(self) -> Command { self }
     pub fn kill_on_drop(&mut self, yes: bool) -> &mut Command { self.ends = yes; self }
     pub fn process_group(&mut self, group: i32) -> &mut Command { self.group = group as i64; self }
+    pub fn uid(&mut self, id: u32) -> &mut Command { self.uid = id as i64; self }
+    pub fn gid(&mut self, id: u32) -> &mut Command { self.gid = id as i64; self }
+    // In the new process, before the program starts: only what a signal handler may do is right there, as in Rust.
+    pub fn pre_exec<F: FnMut() -> Result<(), Error> + Send + Sync + 'static>(&mut self, f: F) -> &mut Command { self.before.push(Box::new(f)); self }
+    fn hooks(&mut self) -> Result<(), Error> { for i in 0..self.before.len() { (self.before[i])()?; } Ok(()) }
     pub fn stdin(&mut self, s: Stdio) -> &mut Command { self.io[0] = s; self.set[0] = 1; self }
     pub fn stdout(&mut self, s: Stdio) -> &mut Command { self.io[1] = s; self.set[1] = 1; self }
     pub fn stderr(&mut self, s: Stdio) -> &mut Command { self.io[2] = s; self.set[2] = 1; self }
@@ -1573,12 +1580,15 @@ impl Command {
         }
         how.push(self.group);
         how.push(if self.bare { 1 } else { 0 });
+        how.push(self.uid);
+        how.push(self.gid);
         how
     }
     fn all_words(&self) -> Vec<String> { let mut w: Vec<String> = Vec::new(); w.push(self.name.clone()); for a in self.words.iter() { w.push(a.clone()); } w }
-    fn start(&self, other: i64) -> Result<Child, Error> {
+    fn start(&mut self, other: i64) -> Result<Child, Error> {
         let mut out: Vec<i64> = Vec::new();
-        let h = clack_std_proc_spawn(&self.program, &self.all_words(), &self.envs, &self.plan(other), &self.dir, &mut out);
+        let h = clack_std_proc_spawn(&self.program, &self.all_words(), &self.envs, &self.plan(other), &self.dir, self.before.len() > 0, &mut out);
+        if h == 0 { match self.hooks() { Ok(_) => clack_std_proc_go(0), Err(e) => clack_std_proc_go(e.raw_os_error().unwrap_or(22) as i64) } }
         if h < 0 { return Err(std__failed(h)); }
         if self.ends { clack_std_proc_ends(h); }
         Ok(Child {
@@ -1591,7 +1601,7 @@ impl Command {
     pub fn spawn(&mut self) -> Result<Child, Error> { self.start(1) }
     pub fn status(&mut self) -> Result<ExitStatus, Error> { let mut c = self.start(1)?; c.wait() }
     pub fn output(&mut self) -> Result<Output, Error> { let c = self.start(3)?; c.wait_with_output() }
-    pub fn exec(&mut self) -> Error { std__failed(clack_std_proc_exec(&self.program, &self.all_words(), &self.envs, &self.plan(1), &self.dir)) }
+    pub fn exec(&mut self) -> Error { if let Err(e) = self.hooks() { return e; } std__failed(clack_std_proc_exec(&self.program, &self.all_words(), &self.envs, &self.plan(1), &self.dir)) }
     pub fn debug__(&self) -> String {
         let mut s = String::new();
         if !self.dir.is_empty() { s.push_str(&format!("cd {:?} && ", self.dir)); }

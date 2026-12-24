@@ -969,7 +969,7 @@ int64_t clack_std_proc_wait(int64_t h, bool block, int64_t *raw) {
 int64_t clack_std_proc_kill(int64_t h) { Proc *p = proc_of(h); return p->done || !kill(p->pid, SIGKILL) ? 0 : FAIL; }
 
 /* What the new process needs is made before the fork: after it, only calls that are safe there. */
-typedef struct { char *program, *dir, **argv, **envp; int io[3]; int64_t group; } Plan;
+typedef struct { char *program, *dir, **argv, **envp; int io[3]; int64_t group, uid, gid; } Plan;
 static char *copied(ClackString s) { char *c = clack_alloc(s.len + 1); if (s.len) memcpy(c, s.data, s.len); c[s.len] = 0; return c; }
 static ClackString at_text(ClackVec *v, size_t i) { return ((ClackString *)v->data)[i]; }
 static bool plan(Plan *p, ClackString program, ClackVec *args, ClackVec *envs, ClackVec *how, ClackString dir) {
@@ -978,7 +978,7 @@ static bool plan(Plan *p, ClackString program, ClackVec *args, ClackVec *envs, C
     for (size_t i = 0; i < args->len; ++i) bad |= has_nul(at_text(args, i));
     for (size_t i = 0; i < envs->len; ++i) bad |= has_nul(at_text(envs, i));
     if (bad) return false;
-    p->program = copied(program); p->dir = dir.len ? copied(dir) : NULL; p->group = h[6];
+    p->program = copied(program); p->dir = dir.len ? copied(dir) : NULL; p->group = h[6]; p->uid = h[8]; p->gid = h[9];
     p->argv = clack_calloc(args->len + 1, sizeof(char *));
     for (size_t i = 0; i < args->len; ++i) p->argv[i] = copied(at_text(args, i));
     p->envp = NULL;
@@ -1003,20 +1003,29 @@ static void plan_free(Plan *p) {
     for (char **a = p->envp; a && *a; ++a) clack_free(*a);
     clack_free(p->argv); clack_free(p->envp); clack_free(p->program); clack_free(p->dir);
 }
-/* Never comes back when it goes well. */
-static void become(Plan *p) {
-    for (int i = 0; i < 3; ++i) if (p->io[i] >= 0 && p->io[i] < 3 && p->io[i] != i) { p->io[i] = fcntl(p->io[i], F_DUPFD_CLOEXEC, 3); if (p->io[i] < 0) return; }
+/* All but the program itself; false with what is wrong in errno. */
+static bool prepared(Plan *p) {
+    for (int i = 0; i < 3; ++i) if (p->io[i] >= 0 && p->io[i] < 3 && p->io[i] != i) { p->io[i] = fcntl(p->io[i], F_DUPFD_CLOEXEC, 3); if (p->io[i] < 0) return false; }
     for (int i = 0; i < 3; ++i) {
-        if (p->io[i] == i) { if (fcntl(i, F_SETFD, 0) < 0) return; }
-        else if (p->io[i] >= 0) { int r; AGAIN(r, dup2(p->io[i], i)); if (r < 0) return; }
+        if (p->io[i] == i) { if (fcntl(i, F_SETFD, 0) < 0) return false; }
+        else if (p->io[i] >= 0) { int r; AGAIN(r, dup2(p->io[i], i)); if (r < 0) return false; }
     }
-    if (p->group >= 0 && setpgid(0, (pid_t)p->group) < 0) return;
-    if (p->dir && chdir(p->dir) < 0) return;
+    if (p->gid >= 0 && setgid((gid_t)p->gid) < 0) return false;
+    if (p->uid >= 0) {
+        if (!getuid() && p->gid < 0 && setgroups(0, NULL) < 0) return false;
+        if (setuid((uid_t)p->uid) < 0) return false;
+    }
+    if (p->group >= 0 && setpgid(0, (pid_t)p->group) < 0) return false;
+    if (p->dir && chdir(p->dir) < 0) return false;
     sigset_t open; sigemptyset(&open); pthread_sigmask(SIG_SETMASK, &open, NULL);
     signal(SIGPIPE, SIG_DFL);
-    if (p->envp) environ = p->envp;
-    execvp(p->program, p->argv);
+    return true;
 }
+/* Never comes back when it goes well. */
+static void run_it(Plan *p) { if (p->envp) environ = p->envp; execvp(p->program, p->argv); }
+static void become(Plan *p) { if (prepared(p)) run_it(p); }
+/* In the new process, between fork and exec, where `pre_exec` runs what it was given. */
+static Plan forked; static int forked_said;
 static int make_pipe(int v[2]) {
 #ifdef __linux__
     return pipe2(v, O_CLOEXEC);
@@ -1039,7 +1048,7 @@ static int64_t ways(Plan *p, int64_t *how, int ours[3], int theirs[3]) {
     }
     return 0;
 }
-int64_t clack_std_proc_spawn(ClackString program, ClackVec *args, ClackVec *envs, ClackVec *how, ClackString dir, ClackVec *out) {
+int64_t clack_std_proc_spawn(ClackString program, ClackVec *args, ClackVec *envs, ClackVec *how, ClackString dir, bool hold, ClackVec *out) {
     Plan p; int ours[3] = {-1, -1, -1}, theirs[3] = {-1, -1, -1}, said[2] = {-1, -1};
     if (!plan(&p, program, args, envs, how, dir)) return HAS_NUL;
     clack_io_flush();
@@ -1050,7 +1059,8 @@ int64_t clack_std_proc_spawn(ClackString program, ClackVec *args, ClackVec *envs
         pthread_rwlock_rdlock(&env_lock);
         pid = fork();
         if (!pid) {
-            become(&p);
+            if (hold && prepared(&p)) { forked = p; forked_said = said[1]; return 0; }
+            if (!hold) become(&p);
             int e = errno;
             (void)!write(said[1], &e, sizeof e);
             _exit(127);
@@ -1076,6 +1086,12 @@ int64_t clack_std_proc_spawn(ClackString program, ClackVec *args, ClackVec *envs
     Proc *made = clack_calloc(1, sizeof *made);
     atomic_init(&made->users, 1); made->pid = pid;
     return (int64_t)(intptr_t)made;
+}
+/* The end of what `pre_exec` was given: with 0 the program starts, and else that is why it does not. */
+void clack_std_proc_go(int64_t e) {
+    int why = (int)e; if (!why) { run_it(&forked); why = errno; }
+    (void)!write(forked_said, &why, sizeof why);
+    _exit(127);
 }
 int64_t clack_std_proc_exec(ClackString program, ClackVec *args, ClackVec *envs, ClackVec *how, ClackString dir) {
     Plan p; int ours[3], theirs[3];

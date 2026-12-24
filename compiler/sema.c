@@ -1542,7 +1542,7 @@ static void raw_argument(Sema *s,Expr **arg,TypeExpr *to) {
         bool mut=eq(in->method_name,"as_mut_ptr"); in=made(s,EXPR_UNARY,TOK_AMP,of,in->span); in->is_mut_ref=mut;
     } else if (!(in->kind==EXPR_UNARY && in->op==TOK_AMP)) { if (cast) cast->handed=true; return; }
     if (to->raw) { cast=made(s,EXPR_CAST,TOK_EOF,in,in->span); cast->cast_type=to; cast->handed=true; in=cast; }
-    *arg=in;
+    in->handed=true; *arg=in;
 }
 /* `ptr::null()` and `p.is_null()`. */
 static bool raw_call(Sema *s,Expr *e,Expr *target,const char *name,const char *recv) {
@@ -2287,7 +2287,7 @@ static bool left_open(TypeExpr *t) {
 }
 static void check_function(Sema *s,Item *f) {
     if (f->takes_closure) return;  /* checked where it is called */
-    s->fn=f; s->env=NULL; s->self=NULL;
+    s->fn=f; s->env=NULL; s->self=NULL; s->unsafe_depth=f->in_unsafe;
     for (int i=0;i<s->p->impl_count;i++) {
         Item *it=s->p->all_impls[i];
         for (int j=0;j<it->method_count;j++) if (it->methods[j]==f) s->self=it->target_type;
