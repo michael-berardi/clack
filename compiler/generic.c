@@ -1753,7 +1753,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     T *asks = plain(want); T *told = is(asks, "Option") && asks->arg_count ? resolve(asks->args[0]) : NULL;
     if (g->fn && g->fn->span.file_id != g->library_file) for (size_t i = 0; i < sizeof(lending) / sizeof(*lending); ++i) {
         if (!eq(n, lending[i].method) || e->arg_count != lending[i].args || !(*lending[i].of == '[' ? element(base) != NULL : is(base, lending[i].of))) continue;
-        bool taken = eq(n, "remove") || eq(n, "insert");  /* a `serde_json::Map` gives what was there; Clack's own says whether there was one, or nothing */
+        bool taken = !strcmp(lending[i].fn, "map_remove__") || !strcmp(lending[i].fn, "map_insert__");  /* a `serde_json::Map` gives what was there; Clack's own says whether there was one, or nothing */
         if (taken && (base->arg_count < 2 || !json_value(g, base->args[1]))) break;
         if (eq(n, "last") && goes_through(callee(e)) && !eq(name_of(callee(e)), "iter")) break;  /* the last that comes */
         if ((!taken && told && !is_open(told) && told->kind != TY_REF && strncmp(lending[i].fn, "option_", 7)) || (e->arg_count && e->args[0]->kind == EXPR_RANGE)) break;  /* a copy is asked for */
