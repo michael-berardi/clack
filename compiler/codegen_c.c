@@ -843,8 +843,12 @@ static Text glue(CG *g,Text t,int does) {
     } else if (option(t) || result(t)) {
         /* Both payload slots are zero-initialized (not a C union). Even a
          * failed out-parameter call can leave an allocated success buffer. */
-        glue_member(g,does,arg(g,t,0),option(t)?"val":"ok");
-        if (result(t)) glue_member(g,does,arg(g,t,1),"err");
+        for (int i=0;i<(option(t)?1:2);i++) {
+            Text in=arg(g,t,i),at=option(t)?"val":i?"err":"ok"; bool one=clone && managed(g,in);  /* a `clone` of the program or of Rc must not see what is not there */
+            if (one) { line(g,"if (%ssrc.%s) {",i?"!":"",option(t)?"is_some":"is_ok"); g->indent++; }
+            glue_member(g,does,in,at);
+            if (one) { g->indent--; line(g,"} else out.%s = (%s){0};",at,storage(g,in)); }
+        }
     } else if (generic(t,"Tuple")) {
         for (int i=0;arg(g,t,i);i++) glue_member(g,does,arg(g,t,i),fmt(g,"f%d",i));
     } else if (it && it->kind==ITEM_ENUM) {
@@ -3841,7 +3845,7 @@ static bool stays_whole(CG *g,Text name,Expr *block,int i) {
     }
     return true;
 }
-static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *e);
+static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *e,bool guards_end);
 /* Whether every value of e is written `&place`, or e does not come back: a name for it is a pointer to that place. */
 static bool lends_places(const Expr *e) {
     if (!e) return false;
@@ -3963,11 +3967,11 @@ static Value block(CG *g,Expr *e,Text expected) {
                 Drop *before=g->drops; bool lent=g->lent_tmp; g->lent_tmp=false;
                 discard(g,expr(g,st->expr,"()")); lent_to(g,NULL);
                 if (!g->lent_tmp) leave(g,before);  /* its temporaries are done with */
-                else { g->vars=known_before; end_temporaries(g,before,known_before,known_before,st->expr); }
+                else { g->vars=known_before; end_temporaries(g,before,known_before,known_before,st->expr,false); }
                 g->lent_tmp|=lent;
             }
         }
-        if (st->kind==STMT_LET && !st->whole) end_temporaries(g,first,known_before,made?made:known_before,st->let_init);
+        if (st->kind==STMT_LET && !st->whole) end_temporaries(g,first,known_before,made?made:known_before,st->let_init,st->guards_end);
     }
     Expr *end=e->tail_expr?e->tail_expr:e->kind==EXPR_UNSAFE?operand(e):NULL;
     if (end) {
@@ -4081,20 +4085,21 @@ static bool may_keep_in(CG *g,Expr *all,Expr *e) {
 static bool may_keep(CG *g,Expr *e) { return may_keep_in(g,e,e); }
 /* The `drop` of a temporary runs when its statement is over. `own`: what comes after it in the list of names is what the statement itself
  * names; from there to `vars` are those of closures that were written out in it, which nobody can use later. */
-static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *e) {
+static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *e,bool guards_end) {
     if (g->dead) return;
     bool asked=false;
     for (Drop *d=g->drops;d && d!=before;d=d->next) {
         if (!d->tmp || !(one_only(g,d->value.type) || holds_ends(g,d->value.type))) continue;  /* others see when the end of a channel goes */
-        bool named=false;
+        bool named=false,refs=false;
         for (Binding *b=g->vars;b && b!=own;b=b->next) {
-            named|=strstr(b->val.code,d->value.code) || has_refs(g,b->val.type,0);
+            named|=strstr(b->val.code,d->value.code)!=NULL; refs|=has_refs(g,b->val.type,0);
             for (Binding *in=own;in && in!=vars && !named;in=in->next) named|=in->val.code && *in->val.code && strstr(b->val.code,in->val.code);
         }
         /* What a lock guards stays where it is when the guard goes: only the lock is given back. */
         Text of=d->value.type; while (result(of) || option(of)) of=arg(g,of,0);
         Item *it=user_type(g,of); bool guard=it && (starts(it->name,"MutexGuard_") || starts(it->name,"TaskGuard_") || starts(it->name,"Ref_") || starts(it->name,"RefMut_")) && it->span.file_id>=0 && starts(file(g,it->span),"clack/");
-        if (named || (!asked && !guard && may_keep(g,e))) { if (named) return; continue; }
+        named|=refs && !(guard && guards_end);
+        if (named || (!asked && !guard && may_keep(g,e))) { if (named && !guards_end) return; continue; }
         asked|=!guard; if (d->kept) line(g,"%s.at = NULL;",d->kept); drop(g,d->value); zero(g,d->value);
     }
 }
@@ -4203,7 +4208,7 @@ static Text parsed(Expr *e,Expr *cond) {
 static Value condition_over(CG *g,Drop *before,Binding *names,Expr *cond,Value x) {
     if (!g->own_glue || g->dead) return x;
     bool some=false; for (Drop *d=g->drops;d && d!=before;d=d->next) some|=d->tmp && one_only(g,d->value.type);
-    if (some) { x=local(g,"bool",x.code); g->vars=names; end_temporaries(g,before,names,names,cond); }
+    if (some) { x=local(g,"bool",x.code); g->vars=names; end_temporaries(g,before,names,names,cond,false); }
     return x;
 }
 /* A `&str` that is no reference to a String: a part of one, or a text that is written out. */
