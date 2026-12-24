@@ -1021,6 +1021,7 @@ static bool refers_to(CG *g,Text want,Text got) {
     for (int i=0;;i++) {
         Text w=arg(g,want,i),h=arg(g,got,i);
         if (!w || !h) return !w && !h;
+        if (string(w) && *h=='&' && string(h+1)) continue;  /* the key of a map where it is, as a part of a tuple: a text of its own there */
         if (!refers_to(g,w,h)) return false;
     }
 }
@@ -1118,7 +1119,10 @@ static Value number_kept(CG *g,Value x) {
 }
 /* A `&[T]` for a `&Vec<T>` and the other way round, also inside an option, a result, a tuple or a list. */
 static bool same_form(CG *g,Text a,Text b) {
-    if (!a || !b || eq(a,b) || !(strchr(a,'&') && strchr(b,'&')) || !(strstr(a,"&[") || strstr(b,"&["))) return true;
+    if (!a || !b || eq(a,b)) return true;
+    if (*a=='&' && string(a+1) && string(b)) return false;  /* the key of a map, where it is */
+    bool key=strstr(a,"&String") && !strstr(b,"&String");
+    if (!key && (!(strchr(a,'&') && strchr(b,'&')) || !(strstr(a,"&[") || strstr(b,"&[")))) return true;
     if (*a=='&' && *b=='&') return a_slice(a)==a_slice(b) && same_form(g,behind_type(g,a),behind_type(g,b));
     for (int i=0;arg(g,a,i) && arg(g,b,i);i++) if (!same_form(g,arg(g,a,i),arg(g,b,i))) return false;
     return true;
@@ -1127,6 +1131,7 @@ static Value adapt(CG *g,Value x,Text t,Expr *e);
 static Value reform(CG *g,Value x,Text t,Expr *e);
 /* Whether a list has to be made anew for that. */
 static bool list_formed(CG *g,Text a,Text b) {
+    if (*a=='&' && string(a+1) && string(b)) return true;
     if (same_form(g,a,b) || *a=='&' || *b=='&') return false;
     if (generic(b,"Vec")) return true;
     for (int i=0;arg(g,a,i) && arg(g,b,i);i++) if (list_formed(g,arg(g,a,i),arg(g,b,i))) return true;
@@ -1136,6 +1141,7 @@ static bool list_formed(CG *g,Text a,Text b) {
 static Text owned_form(CG *g,Value x,Text t,Expr *e) {
     if (same_form(g,x.type,t)) return managed(g,t)?duplicate(g,t,x.code):x.code;
     if (*x.type=='&' && *t=='&') return reform(g,x,t,e).code;
+    if (*x.type=='&' && string(t)) return duplicate(g,t,behind(g,x).code);
     Text out=local(g,t,NULL).code;
     if (option(t) || result(t)) {
         Text tag=option(t)?"is_some":"is_ok"; line(g,"%s.%s = %s.%s;",out,tag,x.code,tag);
