@@ -187,6 +187,10 @@ The same on Linux, in Debian 13 on that Mac:
 
 [Raw results](../bench/results/programs-apple-silicon-arm64.json) · [Programs](../bench/suite) · `python3 bench/suite/run_suite.py`
 
+## async, tasks and HTTP
+
+`async fn`, `.await`, `task::spawn`, `task::timeout`, `join!` and `select!` build without an event loop: a task is a thread. `std::http` covers what most clients of web services need. See [async, tasks and HTTP](async.md), including where it differs from tokio and reqwest.
+
 ## Scope and limits
 
 **Included:** a [package manager](packages.md), a formatter, a test runner, a shared build cache, and a standard library with files, processes, HTTP, sockets, threads, JSON, SHA-256, regular expressions and math. Clack can call C, and can build libraries that C and Python load.
@@ -196,7 +200,7 @@ The same on Linux, in Debian 13 on that Mac:
 **Not there yet:**
 
 - Your own functions and types cannot have type parameters. `Vec`, `Map`, `Option` and `Result` do.
-- There are no closures and no trait objects (`dyn`).
+- There are no closures and no trait objects (`dyn`). The body of a task is the one exception.
 - A pattern can take apart an enum or a tuple, but not a struct. Use its fields: `p.a`.
 - Two fields of one struct can be borrowed at the same time, but not two fields of a struct inside it (`&mut p.a.x` with `&mut p.a.y`).
 - In `v[i] = x`, Clack works out `i` before `x`. Rust does it the other way round, which matters if `x` changes `i`.
