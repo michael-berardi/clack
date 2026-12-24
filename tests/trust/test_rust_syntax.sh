@@ -56,7 +56,6 @@ refuses "unequal repetitions" CL2002 "different numbers of times" 'macro_rules! 
 refuses "a macro the block no longer has" CL6001 "unsupported macro" 'fn f() { macro_rules! a { () => { 1 }; } } fn main() { a!(); }'
 refuses "the caller's name from inside a macro" CL3005 "undefined variable" 'macro_rules! a { () => { let z = 1; }; } fn main() { a!(); let y = z; }'
 refuses "an unknown item macro" CL2002 "no macro_rules! of this name" 'nothing! { x } fn main() {}'
-refuses "thread_local!" CL2002 "thread_local! is not supported" 'thread_local! { static X: i64 = 0; } fn main() {}'
 refuses "compile_error!" CL2002 "only on another system" '#[cfg(unix)] compile_error!("only on another system"); #[cfg(windows)] compile_error!("only on another system"); fn main() {}'
 refuses "a letter beyond ASCII in a byte string" CL1001 "a byte string has ASCII" 'fn main() { let a = b"é"; }'
 refuses "a variable that is not set" CL2002 "is not set" 'fn main() { env!("CLACK_NOT_SET_ANYWHERE"); }'

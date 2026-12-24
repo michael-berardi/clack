@@ -23,11 +23,10 @@ for f in "$root"/tests/trust/patterns_refused/*.cl; do
   count=$((count + 1))
 done
 echo "ok   $count programs that can miss a value or alias are refused"
-# A copy that the checks before took for a reference: its address may not outlive it.
+# `s` is a part of `p` that has a name in a block: what it refers to is there after the block, too.
 cat > "$tmp/copy.cl" <<'P'
 struct P { a: i64, s: String }
 fn main() { let p = P { a: 1, s: String::from("x") }; let q = P { a: 2, s: String::from("y") }; let g = if p.a > 5 { Some(&q.s) } else { let n = match &p { P { s, .. } => s }; Some(n) }; println!("{:?}", g); }
 P
-if "$clack" build -o "$tmp/p" "$tmp/copy.cl" > "$tmp/log" 2>&1; then echo "FAIL accepted: a reference to a copy that ends"; exit 1; fi
-grep -q 'error\[CL6001\]: `n` is a copy that ends here' "$tmp/log" || { cat "$tmp/log"; echo "FAIL a reference to a copy that ends"; exit 1; }
-echo "ok   a reference to a copy that ends is refused"
+got=$("$clack" run "$tmp/copy.cl" 2>&1); [ "$got" = 'Some("x")' ] || { echo "$got"; echo "FAIL a reference that is given out of a block"; exit 1; }
+echo "ok   a reference that is given out of a block"

@@ -287,6 +287,7 @@ struct TypeExpr {
     struct Item *item;
     bool lasts;             /* `&'static T` */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
+    unsigned char texts;    /* of a field: which texts have come there (views.h) */
     bool raw;         /* `*const T` or `*mut T`: an address, which is a `usize` here; what it points to is not looked at */
 };
 
@@ -323,6 +324,7 @@ struct Pattern {
     int sub_count;
     bool has_rest;       /* `..` after the named fields */
     int by_ref;          /* `ref` 1, `ref mut` 2: in this name or in one below */
+    unsigned char texts, text;  /* views.h: what has come to this name, and whether it is a view (TEXT_VIEW) or has to be a copy of one */
 };
 
 typedef enum ExprKind {
@@ -384,6 +386,7 @@ typedef struct Param {
     bool self_ref;
     bool self_mut;
     Pattern *pat;         /* closures: what it is */
+    unsigned char texts;  /* views.h */
     Span span;
 } Param;
 
@@ -474,6 +477,11 @@ struct Expr {
     bool makes;            /* a place that is written to: `value["key"]` puts the key there */
     TypeExpr *made;        /* what `serde_json::from_str(..)` and the like have to make, where the program says it */
     TypeExpr *made_type;   /* the same as it stands there: `from_str::<T>(..)` */
+    /* Text that is a part of other text (views.h): it is that part itself; a copy, though it is a part; what C can read, with a zero
+     * behind it; for `x.clone()`, x itself. */
+    enum { TEXT_AS_IT_IS, TEXT_VIEW, TEXT_COPY, TEXT_ZERO, TEXT_SAME } text;
+    bool text_seen_as;
+    unsigned char texts;   /* of a match, or what a `let` takes apart: which texts come there */
     /* Generics (generic.c) */
     TypeExpr *on_type;     /* the type before the last `::`, where it is more than a name: `T::f`, `Stack::<i64>::new`, `<T as Trait>::f` */
     TypeExpr **targs;      /* `f::<A, B>` */
@@ -572,6 +580,8 @@ struct Item {
     Param *params;
     int param_count;
     TypeExpr *ret_type;
+    unsigned char texts;    /* which texts it returns (views.h) */
+    bool stores_texts;      /* something it is given may still be held, as a view, when it returns */
     Expr **requires_clauses;
     int requires_count;
     Expr **ensures_clauses;
@@ -699,6 +709,7 @@ typedef struct SemaProgram {
      * `externs` as in all_extern_fns. `variants` only says whether there is one. */
     NameIndex fns, types, methods, externs, variants;
     struct Method { Item *impl, *fn; } *method;
+    int library_file, traits_file;  /* the library's own sources, or below 0 */
 } SemaProgram;
 
 /* ---- Type parameters and traits (generic.c) ----
@@ -799,6 +810,7 @@ typedef struct MirLocal {
     bool pointer;           /* `let r = &place;`: surely a pointer to that, and never changed */
     bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
+    bool parts;             /* it is or holds a view of a text (views.h), whatever its type says */
     bool peek;              /* a copy read out of a place: nothing is owed for it until it is taken from there */
     int once;               /* `let x;`: the local that is used up when x gets its value, plus one */
     bool gate;              /* .. and that is one of those */
@@ -809,6 +821,7 @@ typedef struct MirLocal {
 /* How a value gives access to what it is about: it is the thing itself, or a reference with only `&mut` on the way, or one with a
  * `&` on the way. Every rule that depends on this asks here, never the spelling `resolved_type`, which may leave it open. */
 typedef enum { REACH_UNKNOWN, REACH_OWNED, REACH_MUT, REACH_SHARED } Reach;
+bool clack_only_views(unsigned char texts);  /* views.h */
 Reach clack_reach_type(const TypeExpr *t);
 Reach clack_reach(const Expr *e);
 bool clack_gives_ref(const Expr *e);  /* whether a variable made from e is a pointer in the generated code, because its type says so */
