@@ -485,6 +485,8 @@ struct Expr {
     const char *changes;   /* of a closure in a `let` without `mut`: a variable around it that it changes, so nobody calls it by that name */
     bool lent_here;        /* a `&` that closures.c puts around what a closure is only shown, unless that is one already */
     bool passed_on;        /* the name of a closure that was given to the function whose body this is */
+    bool takes_own;         /* and it is given something to keep that is no plain value */
+    bool gives_alone;       /* a closure: it gives a number, a text or nothing, so no part of that refers to something */
     TypeExpr *result;       /* a closure: what generic.c found that it gives, where nothing says it and there is no `&` in it; a method: the list or option that it gives, if there is one in it */
     TypeExpr *gives_refs;   /* the same where there is one */
     bool moves;            /* `move |..|` */
@@ -805,6 +807,7 @@ typedef struct ClosureEnv {
     char *(*type_of)(void *,Expr *);                 /* checks an expression ahead of time */
     Expr *(*held)(void *,const char *);              /* the closure in the variable of this name, or NULL */
     char *(*local)(void *,const char *,bool *mut);   /* the type of the variable of this name, or NULL */
+    TypeExpr *(*found)(void *,const char *);         /* the same with all that it holds, where that is known */
     int (*copied)(void *,const char *type);          /* 1 yes, 0 no, -1 not known */
     bool (*any_own)(void *,const char *method);      /* whether a type of the program has such a method */
     bool (*own)(void *,const char *method,Expr *on); /* whether this value may have it */
@@ -906,7 +909,8 @@ typedef enum { REACH_UNKNOWN, REACH_OWNED, REACH_MUT, REACH_SHARED } Reach;
 bool clack_only_views(unsigned char texts);  /* views.h */
 Reach clack_reach_type(const TypeExpr *t);
 Reach clack_reach(const Expr *e);
-bool clack_gives_ref(const Expr *e);  /* whether a variable made from e is a pointer in the generated code, because its type says so */
+bool clack_gives_ref(const Expr *e);
+bool clack_names_list(const Stmt *st);  /* `let it = v.iter();` */  /* whether a variable made from e is a pointer in the generated code, because its type says so */
 /* Reports it when `e`, of the type `got`, cannot go where a `want` is; a literal becomes one. */
 void clack_check_type(Arena *a,DiagList *d,Expr *e,char *want,char *got);
 

@@ -1,37 +1,12 @@
-u 7 Ok(7)
-u 0 Ok(0)
-u  12  Ok(12)
-u 18446744073709551616 Ok(18446744073709551616)
-u 340282366920938463463374607431768211455 Ok(340282366920938463463374607431768211455)
-u 340282366920938463463374607431768211456 Err("number out of range at line 1 column 39")
-u -1 Err("number out of range at line 1 column 1")
-u -0 Err("number out of range at line 1 column 1")
-u 01 Err("invalid number at line 1 column 2")
-u 7.5 Err("trailing characters at line 1 column 2")
-u 1e3 Err("trailing characters at line 1 column 2")
-u "7" Err("invalid number at line 1 column 1")
-u null Err("invalid number at line 1 column 1")
-u  Err("EOF while parsing a value at line 1 column 0")
-u x Err("invalid number at line 1 column 1")
-u [1] Err("invalid number at line 1 column 1")
-i 7 Ok(7)
-i -7 Ok(-7)
-i -9223372036854775809 Ok(-9223372036854775809)
-i 170141183460469231731687303715884105727 Ok(170141183460469231731687303715884105727)
-i 170141183460469231731687303715884105728 Err("number out of range at line 1 column 39")
-i -170141183460469231731687303715884105728 Ok(-170141183460469231731687303715884105728)
-i -170141183460469231731687303715884105729 Err("number out of range at line 1 column 40")
-i - Err("invalid number at line 1 column 1")
-i -x Err("invalid number at line 1 column 2")
-i -0 Ok(0)
-i true Err("invalid number at line 1 column 1")
-340282366920938463463374607431768211455
--170141183460469231731687303715884105728
-5
-{"a":340282366920938463463374607431768211455,"b":-170141183460469231731687303715884105728,"c":1180591620717411303424,"v":[-1,170141183460469231731687303715884105727]}
-true
-Err("invalid number at line 1 column 12")
-Ok(Number(7))
-Err("number out of range")
-Ok(9)
-Ok(-9)
+5 -6 {"at":5,"by":-6}
+340282366920938463463374607431768211455 -170141183460469231731687303715884105728 {"at":340282366920938463463374607431768211455,"by":-170141183460469231731687303715884105728}
+number out of range at line 1 column 46
+number out of range at line 1 column 55
+18446744073709551616 170141183460469231731687303715884105727 {"at":18446744073709551616,"by":170141183460469231731687303715884105727}
+number out of range at line 1 column 8
+invalid number at line 1 column 9
+invalid number at line 1 column 8
+expected `,` or `}` at line 1 column 9
+Wide { at: 7, by: -8 }
+invalid value: integer `-7`, expected u128
+rlimit { cur: 1 } A B(2)

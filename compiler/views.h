@@ -122,7 +122,7 @@ static unsigned char *texts_in(Views *v,Expr *e) {
 static unsigned char *field_texts(Views *v,Expr *e) {
     Expr *base=e->lhs?e->lhs:e->callee; TypeExpr *all=behind_refs(type_of(v,base));
     if (all && all->kind==TY_TUPLE) return of_views(v,all)==1?texts_in(v,base):NULL;
-    TypeExpr *t=of_field(v,e); return t && !hole(t,LIBRARY)?&t->texts:NULL;  /* what is not known is made anew each time: nothing can be noted there */
+    TypeExpr *t=of_field(v,e); return !t?NULL:hole(t,LIBRARY)?v->none:&t->texts;  /* a type nobody knows is made anew each time it is asked for */
 }
 static bool in_views(Views *v,Expr *list) { const unsigned char *texts=texts_in(v,list); return texts && *texts && only_views(texts); }
 static bool cuts(Views *v,Expr *e) {
@@ -177,7 +177,7 @@ static Root cut_from(Views *v,Expr *e) {
         Expr *of=e->lhs?e->lhs:e->callee;
         TypeExpr *t=element_type(v->l,type_of(v,of));
         if (lent_text(t)) return in_views(v,of)?LASTS:COPIED;
-        return named_text(t) && of->kind==EXPR_FIELD && e->rhs && e->rhs->kind!=EXPR_RANGE?place_of(v,e):COPIED;
+        return named_text(t) && (of->kind==EXPR_FIELD || of->kind==EXPR_IDENT) && e->rhs && e->rhs->kind!=EXPR_RANGE?place_of(v,e):COPIED;
     }
     case EXPR_METHOD_CALL: {
         Expr *on=e->callee?e->callee:e->lhs;
@@ -195,6 +195,7 @@ static Root cut_from(Views *v,Expr *e) {
 /* `&s` of a text of its own, or a parameter: code generation has always known that those belong to somebody else. */
 static bool as_before(Views *v,Expr *e,Root from) {
     while (e->kind==EXPR_UNARY && (e->op==TOK_AMP || e->op==TOK_STAR)) e=operand(e);
+    if (e->kind==EXPR_METHOD_CALL || e->kind==EXPR_CALL) return false;  /* what a function gives is a part since this step only */
     Held *h=held_as(v,e); return from==OWN_PLACE || (h && h->param && lent_text(h->type));
 }
 static void part_goes(Views *v,Expr *e,Goes to,Root from,bool cut) {
@@ -285,6 +286,14 @@ static bool list_goes(Views *v,Expr *e,Expr *on,Goes to) {
     if (one_of_these(n,gives)) { for (int i=0;i<e->arg_count;i++) looks_at(v,e->args[i]); if (only_views(h->texts)) { if (*h->texts) part_goes(v,e,to,LASTS,false); } else comes(v,to,NOT_KNOWN); return true; }
     return false;
 }
+/* `v.get(i)`, `v.first()` and `m.get(k)` of a list or a map of whole texts. */
+static bool lends_text(Views *v,Expr *e,TypeExpr *of) {
+    static const char *const element[]={"get","first","last",NULL};
+    if (!of || of->kind==TY_REF || !one_of_these(name(e),element)) return false;
+    if (e->arg_count && e->args[0]->kind==EXPR_RANGE) return false;
+    TypeExpr *one=of->kind==TY_NAMED && eq(of->name,"Map")?eq(name(e),"get") && of->arg_count>1?of->args[1]:NULL:(of->kind==TY_NAMED && eq(of->name,"Vec")) || of->kind==TY_SLICE || of->kind==TY_ARRAY?element_type(v->l,of):NULL;
+    return named_text(one);
+}
 static void method_goes(Views *v,Expr *e,Goes to) {
     static const char *const reads[]={"len","is_empty","contains","starts_with","ends_with","find","rfind","eq","ne","cmp","to_string","to_uppercase","to_lowercase","replace","parse_i64","parse_f64","as_bytes","bytes","as_ptr",NULL};  /* `as_bytes`: what it gives lies in the text, so it cannot be of a copy */
     static const char *const takes_out[]={"unwrap","expect","unwrap_or","unwrap_or_default","or","cloned","copied",NULL};
@@ -330,6 +339,11 @@ static void method_goes(Views *v,Expr *e,Goes to) {
     if (whole && whole->kind==TY_NAMED && eq(whole->name,"Vec") && of_views(v,whole)==1 && list_goes(v,e,on,to)) return;
     /* `let mut v = Vec::new(); v.push(text)`: what it holds is seen only here */
     if ((!whole || !complete(whole) || (eq(whole->name,"Vec") && !whole->arg_count)) && eq(t,"Vec") && eq(n,"push") && e->arg_count==1 && is_text(v,e->args[0]) && list_goes(v,e,on,to)) return;
+    if (lends_text(v,e,whole) && to.how==PLACED) {  /* a text that lies in the list */
+        looks_at(v,on); for (int i=0;i<e->arg_count;i++) looks_at(v,e->args[i]);
+        Expr *of=on; while (of->kind==EXPR_UNARY && of->op==TOK_AMP) of=operand(of);
+        part_goes(v,e,to,place_of(v,of),false); return;
+    }
     text_goes(v,on,on->kind==EXPR_IDENT || on->kind==EXPR_FIELD?looked:kept);
     { unsigned char *in=texts_in(v,on); if (in && ((*in&A_VIEW) || clack_mutates_receiver(n))) comes(v,to_place(in),NOT_KNOWN); }  /* what this does with the texts in it is not known */
     static const char *const known[]={"Vec","Map","Option","Result",NULL},*const finds[]={"get","get_mut","contains_key","contains","remove",NULL};
@@ -472,7 +486,8 @@ static void goes(Views *v,Expr *e,Goes to) {
         if (!is_text(v,of)) { text_goes(v,of,looked); comes(v,to,NOT_KNOWN); return; }
         if (of->kind!=EXPR_IDENT && of->kind!=EXPR_FIELD && of->kind!=EXPR_INDEX && !dereference(of)) { text_goes(v,of,to); return; }
         Root from=cut_from(v,of); looks_at(v,of);
-        if (from==FOR_NOW || from==COPIED) comes(v,to,NOT_KNOWN); else part_goes(v,e,to,from,false);
+        if (from==FOR_NOW || from==COPIED) comes(v,to,NOT_KNOWN);
+        else if (!(of->kind==EXPR_INDEX && to.how==TO_C && from==OWN_PLACE)) part_goes(v,e,to,from,false);  /* a whole text in a list has its zero: who gets it may be after the place */
         return;
     }
     case EXPR_BINARY: {
@@ -580,6 +595,8 @@ static bool hands_on(Lower *l,const MirInst *in,int from) {
     if (from>=0 && in->expr_ref->text==TEXT_VIEW && l->f->locals[from].parts && one_of_these(in->str_val,taken)) return true;  /* out of a list of parts */
     return one_of_these(in->str_val,through) || (from>=0 && one_of_these(in->str_val,part) && lent_text(l->f->locals[from].full));
 }
+/* What a part of this, or the same view again, refers to. A `&str` holds nothing, but what it is cut from stays lent through every part of it. */
+static int in_view(Borrow *bc,const Given *of) { return lent_text(bc->l->f->locals[of->place].full)?of->loans:of->held; }
 /* `&t` is given where a `&str` is asked for, and t is one: what t refers to is lent, and not t. */
 static int lent_again(Borrow *bc,const Place *p,const Item *fn,int index,int set) {
     const Param *to=index<fn->param_count?&fn->params[index]:NULL; int all=0;
@@ -590,6 +607,31 @@ static int lent_again(Borrow *bc,const Place *p,const Item *fn,int index,int set
     }
     return all;
 }
+static bool untold_type(const TypeExpr *t) {
+    while (t && t->kind==TY_INFER) t=t->inner;
+    if (t && t->kind==TY_TUPLE) for (int i=0;i<t->arg_count;i++) if (untold_type(t->args[i])) return true;
+    return !t;
+}
+/* `(s.trim(), 4)`: the type checker may not have known the first one yet when it saw the tuple. */
+static void tell_tuple(Lower *l,MirBlock *b,int j) {
+    MirLocal *to=b->insts[j].dst>=0?&l->f->locals[b->insts[j].dst]:NULL; TypeExpr *all=to?to->full:NULL;
+    if (!all || all->kind!=TY_TUPLE) return;
+    for (int k=j-1;k>=0 && eq(b->insts[k].str_val,"field");k--) {
+        const MirInst *in=&b->insts[k]; if (!in->part || !isdigit((unsigned char)*in->part) || in->src1<0) continue;
+        int i=atoi(in->part); TypeExpr *is=l->f->locals[in->src1].full;
+        if (i>=all->arg_count || !untold_type(all->args[i]) || !l->f->locals[in->src1].parts || !(lent_text(is) || (is && is->kind==TY_TUPLE && !untold_type(is)))) continue;
+        if (all==to->full) { all=arena_alloc(l->a,sizeof(*all)); *all=*to->full; all->args=arena_alloc(l->a,sizeof(*all->args)*(size_t)all->arg_count); memcpy(all->args,to->full->args,sizeof(*all->args)*(size_t)all->arg_count); }
+        all->args[i]=is;
+    }
+    to->full=all;
+}
+static void same_tuple(MirLocal *to,TypeExpr *is) { if (is && is->kind==TY_TUPLE && to->full!=is && untold_type(to->full) && !untold_type(is)) to->full=is; }
+/* Whether the part of a tuple that is taken out there is a `&str`. */
+static bool text_of_tuple(Lower *l,const MirInst *in) {
+    const TypeExpr *all=in->part && isdigit((unsigned char)*in->part) && !strchr(in->part,'.')?behind_refs(l->f->locals[in->src1].full):NULL; int i=all?atoi(in->part):0;
+    if (!all || all->kind!=TY_TUPLE || i>=all->arg_count) return false;
+    same_tuple(&l->f->locals[in->dst],all->args[i]); return lent_text(all->args[i]);
+}
 static void parts_of(Lower *l) {
     bool more;
     do {
@@ -599,18 +641,18 @@ static void parts_of(Lower *l) {
             for (int j=0;j<b->inst_count;j++) {
                 MirInst *in=&b->insts[j]; Expr *e=in->expr_ref;
                 bool part=in->src1>=0 && l->f->locals[in->src1].parts;
-                if (in->op==MIR_ASSIGN || in->op==MIR_MOVE) { if (part && in->dst>=0 && !copied_text(e)) has_parts(l,in->dst,eq(l->f->locals[in->src1].type_name,"&str"),&more); if (part && eq(in->str_val,"field")) any=true; }
+                if (in->op==MIR_ASSIGN || in->op==MIR_MOVE) { if (part && in->dst>=0 && !copied_text(e)) same_tuple(&l->f->locals[in->dst],l->f->locals[in->src1].full); if (part && in->dst>=0 && !copied_text(e)) has_parts(l,in->dst,eq(l->f->locals[in->src1].type_name,"&str"),&more); if (part && eq(in->str_val,"field")) any=true; }
                 if (eq(in->str_val,"arg")) { any|=part && !copied_text(given_expr(in)); if (!in->int_val) into=in->bin_op==TOK_MUT?in->src1:-1; }
                 else if (part && in->dst>=0 && ((in->op==MIR_NOP && (eq(in->str_val,"project") || eq(in->str_val,"next"))) || in->op==MIR_UNOP || in->op==MIR_INDEX)) {
                     TypeExpr *all=eq(in->str_val,"next") || in->op==MIR_INDEX?full_type(l,in->src1):NULL;
-                    has_parts(l,in->dst,all && named_text(behind_refs(element_type(l,behind_refs(all)))),&more);
+                    has_parts(l,in->dst,(all && named_text(behind_refs(element_type(l,behind_refs(all))))) || (eq(in->str_val,"project") && (text_of_tuple(l,in) || (!in->part && eq(l->f->locals[in->src1].type_name,"&str")))),&more);
                 }
                 else if (in->op==MIR_CALL) {
                     if (in->dst>=0 && e && e->text==TEXT_VIEW && !l->f->locals[in->dst].parts && gives_list(e) && library_method(l,e,in->str_val)) l->f->locals[in->dst].full=list_of_views(l);
                     if (any && into>=0 && (eq(in->str_val,"push") || eq(in->str_val,"insert")) && library_method(l,e,in->str_val)) has_parts(l,into,false,&more);  /* `v.push(part)` */
                     if (e && (e->text==TEXT_VIEW || (e->text==TEXT_SAME && !copied_text(e->callee?e->callee:e->lhs)) || (any && !copied_text(e) && (constructor(l,e,in->str_val) || hands_on(l,in,-1))))) has_parts(l,in->dst,e->text==TEXT_VIEW && !e->means && (eq(in->str_val,"slice") || clack_trims(in->str_val) || eq(in->str_val,"as_str")),&more);
                     any=false;
-                } else if (in->op==MIR_NOP && eq(in->str_val,"aggregate")) { if (any && e && e->kind==EXPR_TUPLE) has_parts(l,in->dst,false,&more); any=false; }
+                } else if (in->op==MIR_NOP && eq(in->str_val,"aggregate")) { if (any && e && e->kind==EXPR_TUPLE) { tell_tuple(l,b,j); has_parts(l,in->dst,false,&more); } any=false; }
             }
         }
     } while (more);

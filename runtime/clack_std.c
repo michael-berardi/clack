@@ -12,6 +12,7 @@
 #include "clack_rt.h"
 #include <errno.h>
 #include <stdatomic.h>
+#include <pthread.h>
 #include <math.h>
 #include <time.h>
 
@@ -287,11 +288,17 @@ uint8_t clack_std_pure_byte(ClackString s, size_t i) { return i < s.len ? (uint8
 
 /* ---- what several holders share ---- */
 /* All that hold it strongly have one of the weak ones together. */
-typedef struct { atomic_long strong, weak; } Count;
+typedef struct Shell { struct Shell *next; const char *type; uint8_t *data; } Shell;
+typedef struct { atomic_long strong, weak; _Atomic(Shell *) shells; } Count;
 static Count *count_of(int64_t n) { return (Count *)(intptr_t)n; }
+static pthread_mutex_t shells_lock = PTHREAD_MUTEX_INITIALIZER;
+static void count_free(Count *c) {
+    for (Shell *s = atomic_load(&c->shells), *next; s; s = next) { next = s->next; if (s->data) clack_free(s->data); clack_free(s); }
+    clack_free(c);
+}
 int64_t clack_std_count_new(void) {
     Count *c = clack_alloc(sizeof *c);
-    atomic_init(&c->strong, 1); atomic_init(&c->weak, 1);
+    atomic_init(&c->strong, 1); atomic_init(&c->weak, 1); atomic_init(&c->shells, NULL);
     return (int64_t)(intptr_t)c;
 }
 int64_t clack_std_count_is(int64_t n, int64_t weak) {
@@ -308,8 +315,30 @@ bool clack_std_count_up(int64_t n) {
 bool clack_std_count_drop(int64_t n, int64_t weak) {
     Count *c = count_of(n);
     if (!weak && atomic_fetch_sub_explicit(&c->strong, 1, memory_order_acq_rel) != 1) return false;
-    if (atomic_fetch_sub_explicit(&c->weak, 1, memory_order_acq_rel) == 1) clack_free(c);
+    if (atomic_fetch_sub_explicit(&c->weak, 1, memory_order_acq_rel) == 1) count_free(c);
     return !weak;
+}
+/* An `Arc<Sq>` that becomes an `Arc<dyn Shape>` keeps its count and its value: v is a list of one `dyn` that has the same value in it.
+ * All that become one of the same type share that list. It goes with the count, or with the last strong holder where that one has it. */
+void clack_std_count_shell(int64_t n, const char *type, ClackVec *v) {
+    Count *c = count_of(n); Shell *s;
+    pthread_mutex_lock(&shells_lock);
+    for (s = atomic_load(&c->shells); s && (!s->data || strcmp(s->type, type)); s = s->next) {}
+    if (s) { clack_free(v->data); v->data = s->data; }
+    else { s = clack_alloc(sizeof *s); *s = (Shell){atomic_load(&c->shells), type, v->data}; atomic_store(&c->shells, s); }
+    pthread_mutex_unlock(&shells_lock);
+}
+/* A strong holder of the list v goes. True when it was the last: it releases v with the value in it, so that list is not the count's any more. */
+bool clack_std_count_last(int64_t n, ClackVec *v) {
+    Count *c = count_of(n);
+    if (atomic_fetch_sub_explicit(&c->strong, 1, memory_order_acq_rel) != 1) return false;
+    if (atomic_load(&c->shells)) {
+        pthread_mutex_lock(&shells_lock);
+        for (Shell *s = atomic_load(&c->shells); s; s = s->next) if (s->data == v->data) s->data = NULL;
+        pthread_mutex_unlock(&shells_lock);
+    }
+    if (atomic_fetch_sub_explicit(&c->weak, 1, memory_order_acq_rel) == 1) count_free(c);
+    return true;
 }
 
 /* ---- atomic numbers: 64 bits, cut to the size of their type after each step ---- */

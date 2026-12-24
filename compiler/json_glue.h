@@ -308,7 +308,8 @@ static void writes(CG *g,Text t,Text code) {
     if (string(t)) line(g,"clack_jw_str(o, %s);",code);
     else if (eq(t,"bool")) line(g,"clack_jw_raw(o, %s ? \"true\" : \"false\", %s ? 4 : 5);",code,code);
     else if (eq(t,"char")) line(g,"clack_jw_char(o, %s);",code);
-    else if (integer(t)) line(g,"clack_jw_%s(o, %s);",wide(t)?t:uns(t)?"u64":"i64",code);
+    else if (eq(t,"u128") || eq(t,"i128")) line(g,"clack_jw_wide(o, (clack_u128)%s, %s);",code,uns(t)?"false":"true");
+    else if (integer(t)) line(g,"clack_jw_%s(o, %s);",uns(t)?"u64":"i64",code);
     else if (floating(t)) line(g,"clack_jw_%s(o, %s);",t,code);
     else if (empty(t)) line(g,"clack_jw_raw(o, \"null\", 4);");
     else if (eq(t,"Json")) line(g,"{ ClackString s = clack_json_stringify(%s); clack_jw_raw(o, s.data, s.len); clack_str_drop(&s); }",code);
@@ -549,8 +550,9 @@ static Text reader(CG *g,Text t) {
     if (integer(t)) {
         bool u=uns(t); Text bits=eq(t,"usize") || eq(t,"isize")?"64":t+1;
         if (eq(t,"char")) line(g,"return clack_jr_char(in, out);");
-        else if (wide(t)) line(g,"return clack_jr_%s(in, out);",t);
-        else {
+        else if (eq(bits,"128")) {
+            line(g,"clack_u128 v;"); line(g,"if (!clack_jr_wide(in, &v, %s, \"%s\")) return false;",u?"false":"true",t); line(g,"*out = (%s)v; return true;",ctype(g,t));
+        } else {
             line(g,"%s v;",u?"uint64_t":"int64_t");
             if (u) line(g,"if (!clack_jr_u64(in, &v, UINT%s_MAX, \"%s\")) return false;",bits,t);
             else line(g,"if (!clack_jr_i64(in, &v, INT%s_MIN, INT%s_MAX, \"%s\")) return false;",bits,bits,t);

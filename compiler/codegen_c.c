@@ -1062,12 +1062,20 @@ static void lent_to(CG *g,Text holder) {
 static void lend(CG *g,Text root,int born) { struct Lend *l=arena_alloc(&g->mem,sizeof(*l)); *l=(struct Lend){NULL,root,born,g->lends}; g->lends=l; }
 /* What is read from `holder` rests on what that does. */
 static void lent_by(CG *g,Text holder) { for (struct Lend *l=g->lends;l;l=l->next) if (l->root && l->holder && eq(l->holder,holder)) lend(g,l->root,l->born); }
+/* A lock or a cell is never copied behind anybody's back: the one that has the name is the one of the program, and the borrow checker knows
+ * how long what is taken out of it lasts. */
+static bool shares_one(CG *g,Text t) {
+    static const char *const those[]={"Cell__std","RefCell__std","OnceCell__std","Mutex__std","RwLock__std","OnceLock__std","MutexGuard__std","RwLockReadGuard__std","RwLockWriteGuard__std","Ref__std","RefMut__std","Arc__std","Rc__std"};
+    Item *it=user_type(g,t); const char *n=!it?NULL:it->target_ref && it->target_ref->name?it->target_ref->name:it->name;
+    for (size_t i=0;n && i<sizeof(those)/sizeof(*those);i++) if (eq(n,those[i])) return true;
+    return false;
+}
 /* The address of a part of the variable e starts at is taken. */
 static void lends(CG *g,Expr *e,bool written) {
     while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX)) e=e->lhs?e->lhs:e->callee;
     if (!e || e->kind!=EXPR_IDENT || e->path_len>1) return;
     Value v=lookup(g->vars,path(g,e));
-    if (!v.code || !v.type || *v.type=='&' || !starts(v.code,"v_")) return;
+    if (!v.code || !v.type || *v.type=='&' || !starts(v.code,"v_") || shares_one(g,v.type)) return;
     if (!written || e->window || (e->resolved_type && *e->resolved_type=='&' && !eq(e->resolved_type,"&str"))) lend(g,v.code,0);
 }
 static void lends_done(CG *g,Text holder) { for (struct Lend *l=g->lends;l;l=l->next) if (l->holder && eq(l->holder,holder)) l->root=NULL; }
@@ -1204,6 +1212,7 @@ static Value reform(CG *g,Value x,Text t,Expr *e) {
 static bool mut_slice(const TypeExpr *t) { while (t && t->kind==TY_INFER && t->inner) t=t->inner; return t && t->kind==TY_REF && t->is_mut && t->inner && t->inner->kind==TY_SLICE; }
 static Text as_kept(CG *g,Expr *e,Text t) { return e && list_pointer(t) && (clack_reach(e)==REACH_SHARED || mut_slice(e->full) || mut_slice(e->known))?slice_of(g,t):t; }
 /* Whether an expression is a `&` by its type, also where it is the thing itself here. */
+static bool said_text(const Expr *e); static bool as_itself(Text want);
 static bool said_ref(const Expr *e) { const TypeExpr *t=e?e->known:NULL; while (t && t->kind==TY_INFER) t=t->inner; return t && t->kind==TY_REF; }
 /* The same for as long as the function runs: `a = &n;` in a block of an `n` from outside of it. */
 static Text lasting_ref(CG *g,Text type,Text code) { Text n=fresh(g); sb_printf(&g->tops,"    %s %s = {0};\n",ctype(g,type),n); line(g,"%s = %s;",n,code); return n; }
@@ -1887,7 +1896,7 @@ static const struct { Text of,take; } library_takes[]={
         "to_lowercase:0 to_uppercase:0 lines:0 nfc:0 find:1 rfind:1 contains:1 starts_with:1 ends_with:1 eq:1 split:1 concat:1 push:1 "
         "push_str:1 write_fmt:1 replace:2 slice:1-2 chars:0 clear:0 to_owned:0"},
     {"Vec","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 pop:0 first:0 last:0 get:1 push:1 join:1 insert:2 set:2 "
-        "capacity:0 sort:0 sort_unstable:0 reverse:0 contains:1 truncate:1 reserve:1 remove:1 swap_remove:1 extend:1 append:1 swap:2 resize:2 concat:0 slice:1-2 alias__:0 forget__:0"},
+        "capacity:0 sort:0 sort_unstable:0 reverse:0 contains:1 truncate:1 reserve:1 remove:1 swap_remove:1 extend:1 append:1 swap:2 resize:2 concat:0 slice:1-2 alias__:0 forget__:0 shell__:1 last__:1"},
     {"Map","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 keys:0 get:1 contains:1 contains_key:1 has:1 remove:1 insert:2 "
         "set:2"},
     {"Option","is_some:0 is_none:0 is_ok:0 is_err:0 unwrap:0 unwrap_err:0 clone:0 to_string:0 expect:1 unwrap_or:1"},
@@ -2803,6 +2812,8 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
     if (eq(n,"reserve")) { line(g,"clack_vec_reserve(&%s, %s);",s,a.code); return unit(); }
     /* Only for the library itself (Arc, MutexGuard): a second name for the same elements, and one name less for them. */
     if (!map && eq(n,"alias__")) return tmp(g,fmt(g,"Vec<%s>",et),s);
+    if (!map && eq(n,"shell__")) { Value of=local(g,"i64",a.code); line(g,"void clack_std_count_shell(int64_t, const char *, ClackVec *); clack_std_count_shell(%s, \"%s\", &%s);",of.code,ct,s); return unit(); }
+    if (!map && eq(n,"last__")) { Value of=local(g,"i64",a.code); line(g,"bool clack_std_count_last(int64_t, ClackVec *);"); return tmp(g,"bool",fmt(g,"clack_std_count_last(%s, &%s)",of.code,s)); }
     if (!map && eq(n,"forget__")) { line(g,"%s = clack_vec_new(sizeof(%s));",s,ct); return unit(); }
     if (eq(n,"truncate") || eq(n,"resize")) {
         Text to=local(g,"usize",a.code).code;
@@ -4079,6 +4090,7 @@ static Value block(CG *g,Expr *e,Text expected) {
             bool parts=list_of_parts(g,st->let_init) && st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_pat->is_mut && !st->let_mut && !st->let_type && stays_whole(g,st->let_pat->name,e,i);
             if (parts) st->let_init->packed=true;
             if (!t && !g->fn->generic_count && clack_gives_ref(st->let_init)) t="&_";
+            if (st->let_pat && st->let_pat->kind==PAT_IDENT && (st->let_pat->text==TEXT_VIEW || ((st->let_mut || st->let_pat->is_mut) && !g->fn->generic_count)) && as_itself(t) && said_text(st->let_init)) t="String";  /* a name that is given others later: what those are in may end before it */
             Value rhs=st->let_init?eval(g,st->let_init,t):tmp(g,prefer(t,"i64"),NULL);
             alone=st->let_init && lasts_on(g,st->let_init,rhs,first) && !has_refs(g,behind_type(g,rhs.type),0);
             if (st->let_type && st->let_init && known(t) && !empty(t) && empty(rhs.type)) rhs=tmp(g,t,NULL);  /* `let x: T = panic!(..)` does not get here */
@@ -4089,6 +4101,7 @@ static Value block(CG *g,Expr *e,Text expected) {
                 g->vars->val.seen=true;  /* what is taken out of it is copied */
                 continue;
             }
+            if (clack_names_list(st) && generic(rhs.type,"Vec") && !rhs.movable && !g->fn->generic_count) { rhs=val(fmt(g,"&%s",rhs.type),fmt(g,"&(%s)",rhs.code)); rhs.looked=true; }  /* it refers to the list, as in Rust, and nothing is copied */
             if (st->let_type) rhs.given=false;  /* the program calls it an option itself */
             if (st->let_pat && st->let_pat->kind!=PAT_IDENT && st->let_pat->kind!=PAT_WILDCARD) {
                 bool through=g->window,was=g->lent,copies=g->copies; g->copies=st->let_init && st->let_init->copies;
@@ -4381,9 +4394,19 @@ static bool gives_view(Expr *e) {
     for (int i=0;of==e && views[i];i++) if (eq(e->method_name,views[i])) return true;
     return false;
 }
+/* `match w { v => &v[1..] }` where it is not told yet what w is: a part of a text or of a list, and no pointer to it, is what the arm gives. */
+static bool gives_part(Expr *e) {
+    for (int i=0;i<e->arm_count;i++) {
+        Expr *of=e->arms[i].body; while (of && of->kind==EXPR_BLOCK && of->tail_expr) of=of->tail_expr;
+        if (of && of->kind==EXPR_UNARY && of->op==TOK_AMP && !of->is_mut_ref) of=operand(of); else continue;
+        if (of && of->kind==EXPR_METHOD_CALL && of->of_range && eq(of->method_name,"slice")) return true;
+    }
+    return false;
+}
 static Value branch(CG *g,Expr *e,Text want) {
     bool match=e->kind==EXPR_MATCH; MatchArm *arms=e->arms;
     if ((!want || eq(want,"&_") || eq(want,"&String")) && gives_view(e)) want="String";  /* each arm gives the text itself: a pointer to a part would be to what ends with its arm */
+    else if (match && eq(want,"&_") && gives_part(e)) want=NULL;
     if (!match && !e->else_branch) want="()";
     Value out=unit(),matched=unit();
     Expr *cond=e->cond?e->cond:operand(e);
@@ -4403,7 +4426,7 @@ static Value branch(CG *g,Expr *e,Text want) {
             bool ours=*x.type!='&' && in_reach(x);
             x=deref(g,x);
             if (!x.movable && ours && one_only(g,x.type) && takes_part(e)) { Value v=tmp(g,x.type,x.code); zero(g,x); x=v; }
-            if (e->window && cond->claimed && !eq(x.type,"String")) claimed(g,cond,x);  /* a text is itself what a `&str` is here (views.h) */
+            if (e->window && cond->claimed && !eq(x.type,"String") && !views_another(g,x)) claimed(g,cond,x);  /* a text is itself what a `&str` is here (views.h) */
             if (e->window && !x.fixed && !x.movable) { unsigned char seen=x.seen; x=val(x.type,fmt(g,"(*%s)",local_at(g,x))); x.seen=seen; }
             else if (!x.movable) {
                 if (guards || !managed(g,x.type) || x.fixed) x=copy(g,x);
@@ -5458,6 +5481,9 @@ static Value made_part(CG *g,Expr *e,Value v,int as,Text want) {
     if (as==TEXT_ZERO) v=tmp(g,v.type,fmt(g,"clack_str_zero(%s)",v.code));
     else if (as==TEXT_COPY) v=tmp(g,v.type,duplicate(g,v.type,v.code));
     else { Text t=v.type; if (string(t)) { v=local(g,t,v.code); v=tmp(g,t,fmt(g,"clack_str_part(%s, 0, %s.len)",v.code,v.code)); } else v=tmp(g,t,v.code); }
+    /* What `get(i)` found is the text in the list, whole: from here on it is a part of that. */
+    if (as==TEXT_VIEW && e->kind==EXPR_METHOD_CALL && !e->means && option(v.type) && eq(arg(g,v.type,0),"String") && (eq(e->method_name,"get") || eq(e->method_name,"first") || eq(e->method_name,"last")))
+        line(g,"if (%s.is_some) %s.val = clack_str_part(%s.val, 0, %s.val.len);",v.code,v.code,v.code,v.code);
     v.given=given; return v;
 }
 static Value as_part(CG *g,Expr *e,Value v,int as,Text want) { v=made_part(g,e,v,as,want); v.views=as==TEXT_VIEW; return v; }
@@ -5477,9 +5503,30 @@ static Value expr(CG *g,Expr *e,Text want) {
     v.type=settled(g,v.type);  /* what an open type was found to be in the meantime counts from here on */
     return v;
 }
+/* Whether this is a `&String` or a `&str` by its type. */
+static bool said_text(const Expr *e) {
+    const TypeExpr *t=e?e->known:NULL; while (t && t->kind==TY_INFER) t=t->inner;
+    if (t) { if (t->kind!=TY_REF || t->is_mut) return false; t=t->inner; while (t && t->kind==TY_INFER) t=t->inner; return t && t->kind==TY_NAMED && (eq(t->name,"String") || eq(t->name,"str")); }
+    return e && e->resolved_type && (eq(e->resolved_type,"&String") || eq(e->resolved_type,"&str"));
+}
+/* Whether each branch gives a reference to a place that has a name, or a part of one, and none to a value that ends with the branch. */
+static bool all_places(const Expr *e) {
+    if (!e || eq(e->resolved_type,"!")) return true;
+    switch (e->kind) {
+    case EXPR_IDENT: case EXPR_PATH: case EXPR_FIELD: case EXPR_INDEX: case EXPR_STR: case EXPR_RETURN: case EXPR_BREAK: case EXPR_CONTINUE: return true;
+    case EXPR_UNARY: { const Expr *of=e->rhs?e->rhs:e->lhs; return of && (e->op==TOK_AMP || e->op==TOK_STAR) && all_places(of); }
+    case EXPR_BLOCK: case EXPR_UNSAFE: { const Expr *last=e->tail_expr; if (!last && e->stmt_count) { const Stmt *st=e->stmts[e->stmt_count-1]; last=st && st->kind==STMT_EXPR && !st->has_semi?st->expr:NULL; } return all_places(last); }
+    case EXPR_IF: return all_places(e->then_branch) && all_places(e->else_branch);
+    case EXPR_MATCH: for (int i=0;i<e->arm_count;i++) if (!all_places(e->arms[i].body)) return false; return true;
+    default: return false;
+    }
+}
+/* A part of a text goes from a branch or a loop to a name as what it is, and not as a pointer to it: that would be to what ends with the arm. */
+static bool as_itself(Text want) { return !want || eq(want,"&_") || eq(want,"&String"); }
 static Value expr_as(CG *g,Expr *e,Text want) {
     if (e && e->text==TEXT_SAME) return expr(g,e->callee?e->callee:e->lhs,want);
     if (e && cut_here(e)) { Value v=expr_here(g,e,want); v.views=true; return v; }
+    if (e && (e->text==TEXT_VIEW || (e->text==TEXT_AS_IT_IS && !g->fn->generic_count && !all_places(e))) && (e->kind==EXPR_IF || e->kind==EXPR_MATCH || e->kind==EXPR_LOOP || e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && want!=g->ret /* the result of a function outlives it: a pointer it is */ && as_itself(want) && said_text(e)) want="String";
     if (e && e->text) { int as=e->text; e->text=TEXT_AS_IT_IS; Value v=expr_as(g,e,want); e->text=as; return as_part(g,e,v,as,want); }
     if (!e || (!e->awaited && !e->stop_scope)) return expr_here(g,e,want);
     if (e->stop_scope) return scoped(g,e,want);

@@ -1,0 +1,15 @@
+Some("b=\"q\" z=[2] ")
+1
+1
+tx gone 2 false
+Ok(Binding { home: "/x", session: "s" })
+tx gone 2 true
+Err("used")
+/a apply --json /a/f
+gone true
+/a apply --json /a/f
+gone true
+Ok(()) Ok(())
+{"a":3} [1,2]
+{"b":[1]} 9
+{"k":null}

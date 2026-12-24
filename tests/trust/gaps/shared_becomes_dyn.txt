@@ -1,0 +1,18 @@
+9 first 2 2
+5 7
+true
+9 2
+one left
+drop first
+gone
+Some(4.0)
+Some("weak") 3
+drop weak
+true true true
+drop unused
+36 0
+36
+[7, 7] 3 1
+2.25
+drop opt
+drop grown
