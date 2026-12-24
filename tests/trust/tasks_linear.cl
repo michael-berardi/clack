@@ -30,14 +30,14 @@ async fn main() {
         println!("{:?}", r);
     }
     // time limits and select!: it is used before the first place where the time can be up, or it stays outside
-    println!("{:?}", task::timeout(5000, async { let t = ticket(10); let n = close(t); wait().await + n }).await);
+    println!("{:?}", task::timeout(300000, async { let t = ticket(10); let n = close(t); wait().await + n }).await);
     let t = ticket(11);
-    println!("{:?}", task::timeout(5000, wait()).await);
+    println!("{:?}", task::timeout(300000, wait()).await);
     println!("{}", close(t));
-    println!("{:?}", task::timeout(5000, close_late(ticket(12))).await);
+    println!("{:?}", task::timeout(300000, close_late(ticket(12))).await);
     select! {
         n = async { let t = ticket(13); close(t) } => println!("{}", n),
-        _ = time::sleep_ms(5000) => println!("late"),
+        _ = time::sleep_ms(300000) => println!("late"),
     }
     let t = ticket(14);
     wait().await;

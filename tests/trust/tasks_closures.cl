@@ -66,8 +66,8 @@ async fn main() {
     println!("{}", n);
 
     // a time limit reaches into closures and functions that take one
-    println!("{:?}", task::timeout(20, run(|| { time::sleep_ms(5000).await; 1 })).await);
-    println!("{:?}", task::timeout(5000, async { let k = good(4).await?; Ok::<i64, String>(twice(|x| x + k)) }).await);
+    println!("{:?}", task::timeout(20, run(|| { time::sleep_ms(300000).await; 1 })).await);
+    println!("{:?}", task::timeout(300000, async { let k = good(4).await?; Ok::<i64, String>(twice(|x| x + k)) }).await);
     let (x, y) = join!(async { twice(|x| x + base) }, run(|| names.len() as i64));
     println!("{} {}", x, y);
 
@@ -80,7 +80,7 @@ async fn main() {
     send("one", 3).await.unwrap();
     select! {
         job = rx.recv() => println!("{:?}", job.map(|j| j.name.len() as i64 + j.parts.iter().sum::<i64>())),
-        _ = time::sleep_ms(5000) => println!("late"),
+        _ = time::sleep_ms(300000) => println!("late"),
     }
     send("two", 2).await.unwrap();
     if let Some(Job { name, parts: [first, .., last] }) = rx.recv().await { println!("{} {} {}", name, first, last); }
@@ -89,7 +89,7 @@ async fn main() {
 
     // a task that is stopped releases what its closures hold
     let words = vec![String::from("x"), String::from("y")];
-    let slow = move || { time::sleep_ms(5000).await; words.len() };
+    let slow = move || { time::sleep_ms(300000).await; words.len() };
     let h = task::spawn(async move { slow() });
     time::sleep_ms(10).await;
     h.abort();

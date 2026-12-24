@@ -46,6 +46,9 @@
 - As in Rust, a block ends a `match` arm: `{ .. }` followed by `(a, b) =>` is no longer read as a call.
 
 ### Fixed
+- An abort that came just before a `select!` began to wait was lost, and the task went on until one of its arms was over.
+- A program started with `process::pipe_spawn` held the pipes of those started before it, so that they never saw the end of their input.
+- A handle such as `sync::mutex_new()` can be used more than once in a task.
 - `?` in a closure or an `async` block converts the error with `From` where only the end of the block says its type. It gave the unconverted error.
 - `return Ok(true)` in a function that returns a `Result<i64, _>` is refused. It gave `Ok(1)`.
 - `let Pair { a, b } = p;` of a generic struct.
