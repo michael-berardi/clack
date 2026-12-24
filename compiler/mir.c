@@ -1778,7 +1778,7 @@ bool clack_only_vec(const char *n) {
 }
 bool clack_mutates_receiver(const char *n) {
     static const char *const methods[]={"push","push_str","write_fmt","pop","insert","set","remove","clear","append",
-        "extend","sort","sort_unstable","swap_remove","reverse","truncate","resize","reserve","swap","get_mut","iter_mut","as_mut_slice","forget__","shell__","last__","get_or_insert_with","get_or_insert",NULL};
+        "extend","sort","sort_unstable","swap_remove","reverse","truncate","resize","reserve","swap","get_mut","iter_mut","as_mut_slice","forget__","get_or_insert_with","get_or_insert",NULL};
     for (int i=0;methods[i];i++) if (eq(n,methods[i])) return true;
     return false;
 }
@@ -2685,12 +2685,14 @@ static int lower_any(Lower *l,Expr *e) {
         TypeExpr *of=full_type(l,x),*result=NULL;
         if (cut) of=behind_refs(of);
         if (e->in_place && cut && element_type(l,of)) of=new_type(l,TY_SLICE,NULL,element_type(l,of));  /* it cannot grow */
-        if (op!=MIR_UNOP) { result=new_type(l,TY_REF,NULL,or_unsaid(l,of)); result->is_mut=e->is_mut_ref; }
+        if (op!=MIR_UNOP && !cut && x>=0 && l->f->locals[x].lent_text) result=of;
+        else if (op!=MIR_UNOP) { result=new_type(l,TY_REF,NULL,or_unsaid(l,of)); result->is_mut=e->is_mut_ref; }
         else if (dereference(e)) { result=of && of->kind==TY_REF && !text_taken(e,of)?of->inner:of; if (result==of && of && of->raw && !l->d->error_count) clack_no_star(l->d,e); }
         else if (e->kind==EXPR_FIELD) result=field_type(l,of,name(e));
         else if (e->kind==EXPR_TRY && (of=behind_refs(of)) && of->kind==TY_NAMED && of->arg_count && (eq(of->name,"Option") || eq(of->name,"Result"))) result=of->args[0];
         else if (e->kind==EXPR_CAST) result=e->cast_type && e->cast_type->kind==TY_REF && complete(e->cast_type)?e->cast_type:NULL;
         if (e->kind==EXPR_TRY && hole(of,LIBRARY)) result=of;
+        if (dst>=0 && dereference(e) && text_taken(e,of)) l->f->locals[dst].lent_text=true;
         if (dst>=0 && dereference(e) && text_taken(e,of) && l->f->locals[dst].type_name && *l->f->locals[dst].type_name!='&') l->f->locals[dst].type_name="&String";
         if (result && (result->kind!=TY_INFER || hole(result,LIBRARY) || hole(result,NOTHING))) typed(l,dst,result);
         TokenKind kind=e->op;
@@ -3380,6 +3382,9 @@ static bool gives_element(Borrow *bc,const Item *fn) {
 static Item *callee(Borrow *bc,MirInst *call) {
     Expr *e=call->expr_ref,*target=e?e->callee?e->callee:e->lhs:NULL;
     Item *f=!e?NULL:e->kind==EXPR_CALL?user_fn(bc->l,target,call->str_val):e->kind==EXPR_METHOD_CALL?method_of(bc->l,said(bc->l,target),call->str_val):NULL;
+    if (!f && e && e->kind==EXPR_CALL && target && target->path_len>1) {  /* `H::sole(a)` */
+        const char *type; Item *m=type_fn(bc->l,target,call->str_val,&type); if (m && m->body && m->param_count && !m->params[0].is_self) f=m;
+    }
     return f;
 }
 static Item *called(Borrow *bc,MirInst *call) { Item *f=callee(bc,call); return f && f->generic_count?NULL:f; }

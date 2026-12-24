@@ -67,11 +67,6 @@ extern "C" {
     #[axiom] fn clack_std_buf_skip(b: i64, n: usize);
     #[axiom] fn clack_std_pure_append_text(out: &mut Vec<u8>, s: &str);
     #[axiom] fn clack_std_pure_byte(s: &str, i: usize) -> u8;
-    #[axiom] fn clack_std_count_new() -> i64;
-    #[axiom] fn clack_std_count_is(n: i64, weak: i64) -> i64;
-    #[axiom] fn clack_std_count_add(n: i64, weak: i64);
-    #[axiom] fn clack_std_count_up(n: i64) -> bool;
-    #[axiom] fn clack_std_count_drop(n: i64, weak: i64) -> bool;
     #[axiom] fn clack_std_lock_new(shared: bool) -> i64;
     #[axiom] fn clack_std_lock_take(m: i64, alone: i64, wait: bool) -> bool;
     #[axiom] fn clack_std_lock_give(m: i64);
@@ -2292,51 +2287,53 @@ impl Iterator for UnixIncoming {
 impl Drop for UnixIncoming { fn drop(&mut self) { clack_std_fd_drop(self.h); } }
 
 //@mod std::sync
-// `v` is a list of one that all holders share; `n` counts them. Only the last one releases what is in it.
+// `v` is a list of one that all holders share. Only the last one releases what is in it.
 #[pointer]
-pub struct Arc<T> { v: Vec<T>, n: i64 }
+pub struct Arc<T> { v: Vec<T> }
 //@name std::rc::Rc Arc
 
+// What is done with `v` as a whole is written in compiler/shared_does.h: it is one pointer there, and the counts are before the value.
 impl<T> Arc<T> {
-    pub fn new(x: T) -> Arc<T> { Arc { v: vec![x], n: clack_std_count_new() } }
+    pub fn new(x: T) -> Arc<T> { Arc { v: vec![x] } }
     pub fn from(x: T) -> Arc<T> { Arc::new(x) }
-    pub fn strong_count(a: &Arc<T>) -> usize { clack_std_count_is(a.n, 0) as usize }
-    pub fn weak_count(a: &Arc<T>) -> usize { clack_std_count_is(a.n, 1) as usize }
-    pub fn ptr_eq(a: &Arc<T>, b: &Arc<T>) -> bool { a.n == b.n }
-    pub fn downgrade(a: &Arc<T>) -> Weak<T> { clack_std_count_add(a.n, 1); Weak { v: a.v.alias__(), n: a.n } }
-    pub fn get_mut(a: &mut Arc<T>) -> Option<&mut T> { if clack_std_count_is(a.n, 0) == 1 && clack_std_count_is(a.n, 1) == 0 { Some(&mut a.v[0]) } else { None } }
-    pub fn try_unwrap(a: Arc<T>) -> Result<T, Arc<T>> { if clack_std_count_is(a.n, 0) != 1 { return Err(a); } let mut b = a; Ok(b.v.remove(0)) }
-    pub fn into_inner(a: Arc<T>) -> Option<T> { if clack_std_count_is(a.n, 0) != 1 { return None; } let mut b = a; Some(b.v.remove(0)) }
+    pub fn strong_count(a: &Arc<T>) -> usize { a.v.len() }
+    pub fn weak_count(a: &Arc<T>) -> usize { a.v.len() }
+    fn sole__(a: &Arc<T>) -> bool { a.v.is_empty() }
+    pub fn ptr_eq(a: &Arc<T>, b: &Arc<T>) -> bool { a.v.len() == b.v.len() }
+    pub fn downgrade(a: &Arc<T>) -> Weak<T> { Weak { v: a.v.alias__() } }
+    pub fn get_mut(a: &mut Arc<T>) -> Option<&mut T> { let one = Arc::sole__(a); if one { Some(&mut a.v[0]) } else { None } }
+    pub fn try_unwrap(a: Arc<T>) -> Result<T, Arc<T>> { if a.v.is_empty() { return Err(a); } let mut b = a; Ok(b.v.remove(0)) }
+    pub fn into_inner(a: Arc<T>) -> Option<T> { if a.v.is_empty() { return None; } let mut b = a; Some(b.v.remove(0)) }
 }
 fn std__arc_deref<T>(o: &Option<Arc<T>>) -> Option<&T> { match o { Some(x) => Some(&x.v[0]), None => None } }
 impl<T: Clone> Arc<T> {
     pub fn make_mut(a: &mut Arc<T>) -> &mut T {
-        if clack_std_count_is(a.n, 0) != 1 || clack_std_count_is(a.n, 1) != 0 { let own = Arc::new(a.v[0].clone()); *a = own; }
+        if !Arc::sole__(a) { let own = Arc::new(a.v[0].clone()); *a = own; }
         &mut a.v[0]
     }
 }
-impl<T> Clone for Arc<T> { fn clone(&self) -> Arc<T> { clack_std_count_add(self.n, 0); Arc { v: self.v.alias__(), n: self.n } } }
-impl<T> Drop for Arc<T> { fn drop(&mut self) { if !self.v.last__(self.n) { self.v.forget__(); } } }
+impl<T> Clone for Arc<T> { fn clone(&self) -> Arc<T> { Arc { v: self.v.alias__() } } }
+impl<T> Drop for Arc<T> { fn drop(&mut self) { self.v.forget__(); } }
 // An `Arc<T>` that is there already as an `Arc<dyn Trait>`: `b` is the `T` in it as that `dyn`, the count stays the same one.
 fn arc__inside__<T>(a: &Arc<T>) -> Box<T> { Box { v: a.v.alias__() } }
-fn arc__as_dyn__<T, U>(a: Arc<T>, b: U) -> Arc<U> { clack_std_count_add(a.n, 0); let mut v = vec![b]; v.shell__(a.n); Arc { v: v, n: a.n } }
+fn arc__as_dyn__<T, U>(a: Arc<T>, b: U) -> Arc<U> { Arc { v: vec![b] } }
 impl<T: PartialEq> PartialEq for Arc<T> { fn eq(&self, other: &Arc<T>) -> bool { self.v[0] == other.v[0] } }
 impl<T: Display> Display for Arc<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
 impl<T: Debug> Debug for Arc<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
 impl<T: Default> Default for Arc<T> { fn default() -> Arc<T> { Arc::new(Default::default()) } }
 
-pub struct Weak<T> { v: Vec<T>, n: i64 }
+pub struct Weak<T> { v: Vec<T> }
 //@name std::rc::Weak Weak
 
 impl<T> Weak<T> {
-    pub fn new() -> Weak<T> { Weak { v: Vec::new(), n: 0 } }
-    pub fn upgrade(&self) -> Option<Arc<T>> { if self.n != 0 && clack_std_count_up(self.n) { Some(Arc { v: self.v.alias__(), n: self.n }) } else { None } }
-    pub fn strong_count(&self) -> usize { if self.n == 0 { 0 } else { clack_std_count_is(self.n, 0) as usize } }
+    pub fn new() -> Weak<T> { Weak { v: Vec::new() } }
+    pub fn upgrade(&self) -> Option<Arc<T>> { if self.v.is_empty() { None } else { Some(Arc { v: self.v.alias__() }) } }
+    pub fn strong_count(&self) -> usize { self.v.len() }
 }
 fn weak__inside__<T>(a: &Weak<T>) -> Box<T> { Box { v: a.v.alias__() } }
-fn weak__as_dyn__<T, U>(a: Weak<T>, b: U) -> Weak<U> { if a.n == 0 { return Weak::new(); } clack_std_count_add(a.n, 1); let mut v = vec![b]; v.shell__(a.n); Weak { v: v, n: a.n } }
-impl<T> Clone for Weak<T> { fn clone(&self) -> Weak<T> { if self.n != 0 { clack_std_count_add(self.n, 1); } Weak { v: self.v.alias__(), n: self.n } } }
-impl<T> Drop for Weak<T> { fn drop(&mut self) { if self.n != 0 { clack_std_count_drop(self.n, 1); } self.v.forget__(); } }
+fn weak__as_dyn__<T, U>(a: Weak<T>, b: U) -> Weak<U> { Weak { v: vec![b] } }
+impl<T> Clone for Weak<T> { fn clone(&self) -> Weak<T> { Weak { v: self.v.alias__() } } }
+impl<T> Drop for Weak<T> { fn drop(&mut self) { self.v.forget__(); } }
 
 // A task that panics while it may change what is in a lock leaves it poisoned, as in Rust: `lock()` gives an Err with the guard in it.
 #[derive(Clone)]

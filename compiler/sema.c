@@ -2354,6 +2354,7 @@ static char *infer(Sema *s,Expr *e) {
             error(s,"CL3008",e->span,"cannot be changed through a shared reference","A &mut needs a mutable reference all the way.");
         else if (e->op==TOK_AMP && e->is_mut_ref && !s->too_deep && never_mut(s,operand(e)))
             error(s,"CL3008",e->span,"`&mut` of what is not `mut`","Use let mut or a mutable reference.");
+        if (e->op==TOK_AMP && !e->is_mut_ref && eq(a,"String") && operand(e)->kind==EXPR_METHOD_CALL && operand(e)->of_range) return "&str";  /* `&text[a..b]` */
         if (e->op==TOK_AMP) return wrap(s,e->is_mut_ref?"&mut ":"&",a,"");
         if (e->op==TOK_STAR && a==ADDRESS) { clack_no_star(s->d,e); return "_"; }
         if (e->op==TOK_STAR) return eq(a,"String") && !refers(operand(e))?"str":deref(a);

@@ -656,7 +656,7 @@ static Expr *own_part(X *x,Expr *e,const Split *w,char **path,char **type) {
     Expr *in=e->lhs?e->lhs:e->callee; char *up,*t; Expr *p=in?own_part(x,in,w,&up,&t):NULL;
     if (!p || p!=in) { if (p) { *path=up; *type=t; } return p; }
     const char *s=t; if (!w->moves) { if (!strncmp(s,"&mut ",5)) s+=5; else if (*s=='&') s++; }
-    *path=up; *type=t;
+    *path=up; *type=t; if (e->in_pointer) return p;
     bool tuple=in_tuple(in); if (!tuple && (!x->v->own_type(x->v->sema,s) || x->v->takes(x->v->sema,"deref",s))) return p;
     char *of=tuple?NULL:x->v->type_of(x->v->sema,copy(x,e,NULL)); const TypeExpr *is=known(e);
     if (!of || *of=='_') of=is && is->kind==TY_NAMED && is->name && !is->arg_count?is->name:is && (tuple || is->kind==TY_TUPLE)?"_":NULL;

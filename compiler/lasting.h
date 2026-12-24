@@ -169,7 +169,7 @@ static Text form(CG *g,StrBuf *b,Expr *e,Text t) {
     Expr *f=e->kind==EXPR_CALL?e->callee?e->callee:e->lhs:e; Text n=f?last(f->str_val):NULL;
     if (option(t)) {
         if (e->kind!=EXPR_CALL) return eq(n,"None") && (e->kind==EXPR_IDENT || e->kind==EXPR_PATH)?"{0}":NULL;
-        Text in=eq(n,"Some") && e->arg_count==1?form(g,b,e->args[0],arg(g,t,0)):NULL; return in?fmt(g,"{.is_some = true, .val = %s}",in):NULL;
+        Text in=eq(n,"Some") && e->arg_count==1?form(g,b,e->args[0],arg(g,t,0)):NULL; return in?some_form(g,t,in):NULL;
     }
     if (generic(t,"Tuple") && e->kind==EXPR_TUPLE) {
         Text all="";

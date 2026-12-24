@@ -484,6 +484,7 @@ struct Expr {
     bool lends_name : 1;   /* mir.c: `&n` of an `n: &T` where a `&&T` is wanted: it refers to n itself, also where n stands for the place */
     bool lends_dyn : 1;    /* generic.c: a `&mut dyn T` lent once more, as `&mut *x`: what it refers to, and not the variable */
     bool apart : 1;        /* generic.c: a block around what has the `.await`, until the types are known */
+    bool in_pointer : 1;   /* generic.c: the `b.v` of the `b.v[0]` that a Box, an Arc or a guard stands for: no part to be lent or taken for itself */
     /* Literal / Ident / Path */
     int64_t int_val;
     double float_val;
@@ -731,6 +732,7 @@ struct Item {
     bool is_c_static;       /* a variable of C, `static NAME: T;` in an extern block: a function that reads it, and its name a call of that */
     bool is_called;         /* a C function of the library: only what is called is declared */
     bool check_only;        /* a generic function with stand-ins for its parameters: it is checked, and not compiled */
+    bool boxed_dyn;         /* the enum that a `Box<dyn Trait>` is: each variant has a `Box` */
     bool self_in_box;       /* a method with `self: Box<Self>` */
     struct Item *of_impl;   /* of a method: where it is written */
     TypeExpr *gives_out;    /* generic.c, of a copy: a `&` that K stands for in `I: Iterator<Item = K>` */
@@ -905,6 +907,7 @@ typedef struct MirLocal {
     bool is_param;
     bool view;              /* a copy of a part of what a shared reference refers to: every use of it makes another */
     signed char refs;       /* its value, or what it refers to, can hold references: 1 yes, -1 no, 0 not known */
+    bool lent_text;         /* `*k` of a `&String`: its type is that reference, and `&*k` is the same one */
     bool seen;              /* the name a pattern gives to what it found behind a `&`, or the part it was bound from */
     bool frozen;            /* a copy bound through a `&mut` to a shared reference: it cannot be changed */
     bool for_good;          /* a window into a constant or a `static`, which stays where it is */
