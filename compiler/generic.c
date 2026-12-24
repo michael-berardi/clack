@@ -1532,6 +1532,14 @@ static void copied_into(G *g, Expr *e, T *into) {
     if (!how) return;
     Expr *of = e->args[0]; e->args[0] = into->arg_count == 1 ? method_expr(g, of, how, NULL, of->span) : call_expr(g, name_expr(g, how, of->span), of, of->span);
 }
+/* What takes an iterator by `&mut`: one with a name can be asked again afterwards. */
+static bool goes_on(const char *n) {
+    static const char *const all[] = {"next","find","find_map","any","all","position","try_for_each",NULL};
+    for (int i = 0; all[i]; ++i) if (eq(n, all[i])) return true;
+    return false;
+}
+/* `std::iter::once(x)` and the like, which closures.c writes out as they are. */
+static bool of_iter(Expr *e) { Expr *f = callee(e); return f && f->path_len > 1 && eq(f->path_segs[f->path_len - 2], "iter"); }
 static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     const char *n = name_of(e); Found f;
     T *base = plain(on);
@@ -1611,9 +1619,9 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         struct Site *s = e->site; Expr *of = callee(e), *f_ = e->args[0], *to = name_expr(g, "array_map__", e->span); to->names_item = true;
         *e = *call_expr(g, to, of, e->span); ADD(e->args, e->arg_count, f_); e->site = s; return infer_any(g, e, want);
     }
-    if (element(base) && callee(e) && (callee(e)->kind == EXPR_CALL || callee(e)->kind == EXPR_IDENT || (callee(e)->kind == EXPR_METHOD_CALL && eq(name_of(callee(e)), "split_by__"))) && g->fn && !in_library(g, g->fn)) {  /* an iterator that was kept, or that a closure gave: it is a list here */
+    if (element(base) && callee(e) && ((callee(e)->kind == EXPR_CALL && !of_iter(callee(e))) || callee(e)->kind == EXPR_IDENT || (callee(e)->kind == EXPR_METHOD_CALL && eq(name_of(callee(e)), "split_by__"))) && g->fn && !in_library(g, g->fn)) {  /* an iterator that was kept, or that a closure gave: it is a list here */
         static const char *const going[] = {"any","all","count","filter","map","position","find","filter_map","find_map","fold","sum","product","enumerate","zip","chain","skip","take_while","skip_while","map_while","for_each","flat_map","collect","max_by_key","min_by_key","max_by","min_by","rev","cloned","copied","try_for_each","partition","peekable","next",NULL};
-        for (int i = 0; going[i]; ++i) if (eq(n, going[i]) && (callee(e)->kind != EXPR_IDENT || !eq(n, "next")) && !find_method(g, base, n, NULL, &f)) { Expr *of = method_expr(g, callee(e), "into_iter", NULL, e->span); if (e->lhs) e->lhs = of; e->callee = of; T *t = infer(g, of, NULL); return method_on(g, e, t, want, done); }
+        for (int i = 0; going[i]; ++i) if (eq(n, going[i]) && (callee(e)->kind != EXPR_IDENT || !goes_on(n)) && !find_method(g, base, n, NULL, &f)) { Expr *of = method_expr(g, callee(e), "into_iter", NULL, e->span); if (e->lhs) e->lhs = of; e->callee = of; T *t = infer(g, of, NULL); return method_on(g, e, t, want, done); }
     }
     if (eq(n, "split") && e->arg_count == 1 && element(base)) n = e->method_name = e->str_val = "split_by__";  /* `list.split(|x| ..)` */
     if (eq(n, "iter") && !e->arg_count && is(base, "Option") && base->arg_count && callee(e)) {
@@ -2353,6 +2361,10 @@ static T *level(G *g, Expr **at, T **of, int n, T *all) {
         T *t = resolve(of[i]);
         if (!at[i] || ends(at[i]) || !t || t->kind != TY_REF) continue;
         T *in = plain(t); Expr **e = &at[i];
+        if (text(in) && is(plain_, "String")) {  /* a text and a reference to one meet as a copy, as they do without generics */
+            while ((*e)->kind == EXPR_BLOCK && (*e)->tail_expr) { (*e)->known = plain_; e = &(*e)->tail_expr; }
+            **e = *method_expr(g, moved(g, *e), "to_string", NULL, (*e)->span); infer(g, *e, NULL); (*e)->known = plain_; continue;
+        }
         if (!lent_number(t)) { if (!text(in)) error(g, at[i]->span, "CL3003", fmt(g, "type mismatch: expected %s, found %s", shown(g, plain_), shown(g, t)), NULL); continue; }
         while ((*e)->kind == EXPR_BLOCK && (*e)->tail_expr) { (*e)->known = in; e = &(*e)->tail_expr; }
         for (T *r = t; r->kind == TY_REF; r = resolve(r->inner)) { Expr *of_ = moved(g, *e); of_->known = r; **e = *unary(g, TOK_STAR, false, of_); (*e)->known = r->inner; }
