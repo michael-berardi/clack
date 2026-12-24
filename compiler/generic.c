@@ -705,11 +705,27 @@ static bool has_dyn(T *t) {
     for (int i = 0; i < t->arg_count; ++i) if (has_dyn(t->args[i])) return true;
     return false;
 }
-static Dyn *dyn_of(G *g, T *t) {
+static bool open_part(T *t);
+static bool unsaid(T *t) {  /* a part of it may still turn out to be anything, or a number of any size */
     t = resolve(t);
+    if (!t) return false;
+    if (t->kind == TY_INFER || unsaid(t->inner)) return true;
+    for (int i = 0; i < t->arg_count; ++i) if (unsaid(t->args[i])) return true;
+    return false;
+}
+static T *settled(G *g, T *t);
+static Dyn *dyn_of(G *g, T *t) {
+    t = settled(g, t);
     for (Dyn *d = g->dyns; d; d = d->next) if (same(g, d->type, t)) return d;
     Dyn *d = NEW(Dyn); d->type = t; d->next = g->dyns; g->dyns = d;
     return d;
+}
+/* `of` is given as this `dyn`. What is not known yet waits for `to_dyn`. */
+static void given_to(G *g, T *to, T *of, bool now) {
+    if (!now && (unsaid(to) || unsaid(of))) return;
+    Dyn *d = dyn_of(g, to); of = settled(g, of);
+    for (int i = 0; i < d->count; ++i) if (same(g, d->of[i], of)) return;
+    ADD(d->of, d->count, of);
 }
 /* The same type, as far as is known; a reference goes where the value itself is wanted and the other way round, as the later stages have it.
  * What does not fit is theirs to report: they know every rule and say so at the same place. */
@@ -734,8 +750,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
         if (g->outside || !pointer(want)) { if (e->site && e->site->what == DO_VALUE) e->site->what = DO_NOTHING; return; }
         if (value_branches(e)) return;
         if (kept_of(g, got)) { Ask a = {kept_of(g, got), "fn", e->span, NULL}; ADD(g->asks, g->ask_count, a); }
-        Dyn *d = dyn_of(g, want); int i = 0; while (i < d->count && !same(g, d->of[i], got)) ++i;
-        if (i == d->count) ADD(d->of, d->count, got);
+        given_to(g, want, got, false);
         struct Site *s = site(g, e); s->from = got; s->to = want; return;
     }
     if (want->kind == TY_REF && !want->is_mut && got->kind == TY_REF && e->kind == EXPR_IDENT && e->path_len < 2) {
@@ -751,9 +766,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
         if (from->kind == TY_DYN && (boxed || (got->is_mut == want->is_mut && !want->is_mut))) return;
         if (from->kind != TY_DYN && !(box_of(from) && box_of(from)->kind == TY_DYN)) {
             for (int i = 0; i < to->arg_count; ++i) require(g, from, to->args[i], e->span, shown(g, to));
-            Dyn *d = dyn_of(g, to); int i = 0;
-            while (i < d->count && !same(g, d->of[i], from)) ++i;
-            if (i == d->count) ADD(d->of, d->count, from);
+            given_to(g, to, from, false);
         }
         struct Site *s = site(g, e); s->from = got; s->to = want;
         return;
@@ -2764,8 +2777,9 @@ static void wrap(G *g, Expr *e, const char *owner, const char *variant, Expr *in
     Expr *n = call_expr(g, path_expr(g, owner, variant, e->span), in, e->span); *e = *n;
 }
 static void to_dyn(G *g, Expr *e, T *from, T *to) {
-    from = resolve(from); to = resolve(to);
+    from = settled(g, from); to = settled(g, to);
     if (pointer(to)) {
+        given_to(g, to, from, true);
         Dyn *d = dyn_of(g, to); Item *it = dyn_item(g, d, 3); Expr *in = moved(g, e);
         for (int i = 0; i < d->count; ++i) if (same(g, d->of[i], from)) { wrap(g, e, it->name, fmt(g, "V%d", i), in); return; }
         return;
@@ -2785,6 +2799,7 @@ static void to_dyn(G *g, Expr *e, T *from, T *to) {
     }
     if (!boxed && box_of(of) && box_of(of)->kind == TY_DYN) { wrap(g, e, it->name, "OfBox", in); return; }
     if (way == 1 && from->kind == TY_REF && from->is_mut) in = unary(g, TOK_AMP, false, unary(g, TOK_STAR, false, in));
+    if (of->kind != TY_DYN) given_to(g, w, of, true);
     for (int i = 0; i < d->count; ++i) if (same(g, d->of[i], of)) { wrap(g, e, it->name, fmt(g, "V%d", i), in); return; }
 }
 /* What `fn` of a trait is on a `dyn` of it, or of a trait that asks for it: NULL where neither has it. */
