@@ -435,31 +435,37 @@ ClackString clack_str_slice(ClackString s, size_t start, size_t end) {
     return start == end ? clack_str_new() : clack_str_from_len(s.data + start, end - start);
 }
 
+static size_t utf8_read(const char *p, size_t len, uint32_t *out);
 static bool ascii_space(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
 static bool digit(char c) { return c >= '0' && c <= '9'; }
 
+/* How many bytes of white space begin at `at`, or end there: Unicode has more of it than ASCII. */
+static size_t space_at(ClackString s, size_t at, bool back) {
+    if (back ? !at : at >= s.len) return 0;
+    if (back) { size_t end = at--; while (at && end - at < 4 && ((unsigned char)s.data[at] & 0xc0) == 0x80) --at; s.len = end; }
+    if ((unsigned char)s.data[at] < 128) return ascii_space(s.data[at]);
+    uint32_t c = 0;
+    size_t n = utf8_read(s.data + at, s.len - at, &c);
+    if (!n || (back && at + n != s.len)) return 0;
+    return c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 ? n : 0;
+}
 ClackString clack_str_trimmed(ClackString s) {
-    size_t i = 0, j = s.len;
-    while (i < j && ascii_space(s.data[i])) ++i;
-    while (j > i && ascii_space(s.data[j - 1])) --j;
+    size_t i = 0, j = s.len, n;
+    while ((n = space_at(s, i, false))) i += n;
+    while (j > i && (n = space_at(s, j, true))) j -= n;
     return clack_str_part(s, i, j);
 }
 ClackString clack_str_zero(ClackString s) { return !s.len ? clack_str_new() : s.data[s.len] ? clack_str_clone(s) : CLACK_STR(s.data, s.len); }
-ClackString clack_str_trim(ClackString s) {
-    size_t i = 0, j = s.len;
-    while (i < j && ascii_space(s.data[i])) ++i;
-    while (j > i && ascii_space(s.data[j - 1])) --j;
-    return clack_str_slice(s, i, j);
-}
+ClackString clack_str_trim(ClackString s) { return clack_str_clone(clack_str_trimmed(s)); }
 ClackString clack_str_with_capacity(size_t n) { ClackString s = clack_str_new(); if (n) str_room(&s, n); return s; }
 ClackString clack_str_trim_start(ClackString s) {
-    size_t i = 0;
-    while (i < s.len && ascii_space(s.data[i])) ++i;
+    size_t i = 0, n;
+    while ((n = space_at(s, i, false))) i += n;
     return clack_str_slice(s, i, s.len);
 }
 ClackString clack_str_trim_end(ClackString s) {
-    size_t j = s.len;
-    while (j && ascii_space(s.data[j - 1])) --j;
+    size_t j = s.len, n;
+    while ((n = space_at(s, j, true))) j -= n;
     return clack_str_slice(s, 0, j);
 }
 
@@ -563,6 +569,12 @@ bool clack_str_parse_i64(ClackString s, int64_t *out) {
 /* Accept '.' even when linked into a host with a non-C numeric locale. */
 bool clack_str_parse_f64(ClackString s, double *out) {
     if (!s.len || ascii_space(s.data[0])) return false;
+    size_t sign = s.data[0] == '-' || s.data[0] == '+', left = s.len - sign;
+    if ((left == 3 && (!strncasecmp(s.data + sign, "inf", 3) || !strncasecmp(s.data + sign, "nan", 3))) || (left == 8 && !strncasecmp(s.data + sign, "infinity", 8))) {
+        double named = (s.data[sign] | 32) == 'i' ? INFINITY : NAN;
+        if (out) *out = *s.data == '-' ? -named : named;
+        return true;
+    }
     const char *point = localeconv()->decimal_point;
     ClackString tmp = str_buffer(s.len);
     for (size_t i = 0; i < s.len; ++i) {
@@ -573,7 +585,7 @@ bool clack_str_parse_f64(ClackString s, double *out) {
     }
     char *end;
     double value = strtod(tmp.data, &end);
-    bool ok = end == tmp.data + tmp.len && isfinite(value);
+    bool ok = end == tmp.data + tmp.len;
     clack_str_drop(&tmp);
     if (ok && out) *out = value;
     return ok;
@@ -715,6 +727,17 @@ ClackString clack_str_pushed_rune(ClackString s, uint32_t c) {
     return s;
 }
 /* As the text is written in a program. */
+/* Spaces of another kind, marks nobody sees and private characters: written by their number, as Rust does it. */
+static bool unseen(uint32_t c) {
+    static const uint32_t all[][2] = {
+        {0x80, 0xa0}, {0xad, 0xad}, {0x600, 0x605}, {0x61c, 0x61c}, {0x6dd, 0x6dd}, {0x70f, 0x70f}, {0x890, 0x891}, {0x8e2, 0x8e2},
+        {0x1680, 0x1680}, {0x180e, 0x180e}, {0x2000, 0x200f}, {0x2028, 0x202f}, {0x205f, 0x2064}, {0x2066, 0x206f}, {0x3000, 0x3000},
+        {0xe000, 0xf8ff}, {0xfeff, 0xfeff}, {0xfff9, 0xfffb}, {0x110bd, 0x110bd}, {0x110cd, 0x110cd}, {0x13430, 0x1343f}, {0x1bca0,
+        0x1bca3}, {0x1d173, 0x1d17a}, {0xe0001, 0xe0001}, {0xe0020, 0xe007f}, {0xf0000, 0xffffd}, {0x100000, 0x10fffd}
+    };
+    for (size_t i = 0; i < sizeof all / sizeof *all && c >= all[i][0]; ++i) if (c <= all[i][1]) return true;
+    return false;
+}
 ClackString clack_str_quoted(ClackString s) {
     ClackString out = str_buffer(size_add(s.len, 2));
     clack_str_push_char(&out, '"');
@@ -726,6 +749,14 @@ ClackString clack_str_quoted(ClackString s) {
         } else if (c < 32 || c == 127) {
             char hex[8];
             clack_str_push_len(&out, hex, (size_t)snprintf(hex, sizeof hex, "\\u{%x}", c));
+        } else if (c >= 0xc2) {
+            uint32_t cp = 0;
+            size_t n = utf8_read(s.data + i, s.len - i, &cp);
+            if (n && unseen(cp)) {
+                char hex[16];
+                clack_str_push_len(&out, hex, (size_t)snprintf(hex, sizeof hex, "\\u{%x}", (unsigned)cp));
+            } else clack_str_push_len(&out, s.data + i, n ? n : 1);
+            if (n) i += n - 1;
         } else clack_str_push_char(&out, (char)c);
     }
     clack_str_push_char(&out, '"');
@@ -803,6 +834,28 @@ ClackString clack_str_f64_as(double v, int64_t digits, bool plus, bool zeros, co
     ClackString text = digits < 0 || !isfinite(v) ? clack_str_from_f64(size) : clack_str_fmt("%.*f", (int)digits, size);
     ClackString out = number_out(signbit(v) && !isnan(v) ? "-" : plus && !isnan(v) ? "+" : "", text.data, text.len, zeros && isfinite(v), fill, how, width);
     clack_str_drop(&text);
+    return out;
+}
+
+/* `{:e}`: 1234.5 is 1.2345e3. Without a number of decimals it has as few as tell the number apart. */
+ClackString clack_str_exp_as(double v, bool single, char as, int64_t digits, bool plus, bool zeros, const char *fill, char how, size_t width) {
+    if (!isfinite(v)) return clack_str_f64_as(v, -1, plus, zeros, fill, how, width);
+    REQUIRE(digits < 1000, "this many decimals are not possible");
+    double size = fabs(v);
+    ClackString text = {0};
+    for (int n = digits < 0 ? 0 : (int)digits;; ++n) {
+        text = clack_str_fmt("%.*e", n, size);
+        if (digits >= 0 || n >= 17 || (single ? strtof(text.data, NULL) == (float)size : strtod(text.data, NULL) == size)) break;
+        clack_str_drop(&text);
+    }
+    char tail[16];
+    size_t at = strcspn(text.data, "e");
+    snprintf(tail, sizeof tail, "%c%d", as, atoi(text.data + at + 1));
+    ClackString all = clack_str_from_len(text.data, at);
+    clack_str_push_len(&all, tail, strlen(tail));
+    ClackString out = number_out(signbit(v) ? "-" : plus ? "+" : "", all.data, all.len, zeros, fill, how, width);
+    clack_str_drop(&text);
+    clack_str_drop(&all);
     return out;
 }
 
