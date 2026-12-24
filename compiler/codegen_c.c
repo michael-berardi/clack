@@ -2787,7 +2787,9 @@ static bool changes(CG *g,Expr *e,const Watch *w,bool value) {
     switch (e->kind) {
     case EXPR_INT:case EXPR_FLOAT:case EXPR_BOOL:case EXPR_CHAR:case EXPR_STR:case EXPR_PATH:case EXPR_CONTINUE:return false;
     case EXPR_BREAK:return changes(g,operand(e),w,true);
-    case EXPR_CLOSURE:return false;  /* its calls are written out; what is around it is lent to it by a `let` of its own */
+    case EXPR_CLOSURE:  /* a task takes or copies what it uses */
+        for (int i=0;e->task && i<e->arg_count;i++) if (changes(g,e->args[i],w,true)) return true;
+        return false;  /* its calls are written out; what is around it is lent to it by a `let` of its own */
     case EXPR_ASSIGN:if (starts_at(g,e->lhs,w->name)) return true; return changes(g,e->lhs,w,false) || changes(g,e->rhs,w,true);
     case EXPR_UNARY:if (e->op==TOK_AMP && e->is_mut_ref && starts_at(g,operand(e),w->name)) return true; return changes(g,operand(e),w,false);
     case EXPR_FIELD:
@@ -3354,8 +3356,9 @@ static bool shows(Text s,Text name) {
 static int mentions(Expr *e,Text name) {
     if (!e) return 0;
     if (e->kind==EXPR_IDENT) return e->path_len<2 && eq(e->path_len?e->path_segs[0]:e->str_val,name);
-    if (e->kind==EXPR_CLOSURE) return 0;
+    if (e->kind==EXPR_CLOSURE && !e->task) return 0;
     int n=0;
+    if (e->kind==EXPR_CLOSURE) { for (int i=0;i<e->arg_count;i++) n+=mentions(e->args[i],name); return n; }  /* what it uses of the names around it */
     if (e->kind==EXPR_MACRO_CALL) for (int i=0;i<e->arg_count;i++) if (e->args[i]->kind==EXPR_STR && shows(e->args[i]->str_val,name)) return 99;
     Expr *parts[]={e->lhs,e->rhs,e->callee==e->lhs?NULL:e->callee,e->cond,e->for_iter,e->then_branch,e->else_branch,e->tail_expr,e->invariant_expr};
     for (size_t i=0;i<sizeof(parts)/sizeof(parts[0]);i++) n+=mentions(parts[i],name);
@@ -3449,7 +3452,7 @@ static bool has_loop(Expr *e) {
 }
 /* The `v[i]` of a loop: how often each `v` is only looked into, and with which indices. */
 static void find_indices(CG *g,Expr *e,struct Sure **list,struct Sure **seen) {
-    if (!e) return;
+    if (!e || e->kind==EXPR_CLOSURE) return;  /* a task has its own */
     if (e->kind==EXPR_INDEX && e->lhs && e->lhs->kind==EXPR_IDENT && e->lhs->path_len<2 && !e->lhs->names_item) {
         int64_t plus; Expr *k=index_var(e->rhs,&plus); Text v=path(g,e->lhs);
         struct Sure *c=*seen; while (c && !eq(c->vec,v)) c=c->next;
@@ -4002,6 +4005,7 @@ static Text body_type(CG *g,Item *task) {
     for (Open *o=g->open;o;o=o->next) o->asked=!o->type;
     CG t=*g;
     t.forwards=t.types=t.protos=t.helpers=t.body=(StrBuf){0}; t.out=&t.body; t.diags=NULL; t.queued=NULL; t.indent=0; t.probing=true; t.probed=NULL;
+    t.jumps=NULL; t.fills=NULL; t.sure=NULL; t.tallies=NULL; t.loop_mark=NULL; t.loops=0; t.arm=t.guard=t.from=NULL; t.window=t.lent=false;  /* nothing of the loops and matches around it */
     emit_once(&t,task,g->owner);
     g->mem=t.mem; g->mir_of=t.mir_of; g->mir_cap=t.mir_cap;  /* what was made stays */
     sb_free(&t.forwards); sb_free(&t.types); sb_free(&t.protos); sb_free(&t.helpers); sb_free(&t.body);

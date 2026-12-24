@@ -2113,6 +2113,11 @@ static bool library_type(const char *n) {
     for (int i=0;names[i];i++) if (eq(n,names[i])) return true;
     return !strncmp(n,"Clack",5);
 }
+/* `thread::JoinHandle` and `std::task::JoinHandle`: one type. */
+static bool names_handle(const char *path) {
+    if (!strncmp(path,"std::",5)) path+=5;
+    return eq(path,"task::JoinHandle") || eq(path,"thread::JoinHandle");
+}
 /* `mpsc::Sender` after `use std::task::mpsc;`, and `std::task::mpsc::Sender`: the types of std::task have names of their own from here on. */
 static void sync_types(Sema *s) {
     for (int i=0;i<s->p->module_count;i++) for (int j=0;j<s->p->modules[i]->type_count;j++) {
@@ -2125,6 +2130,7 @@ static void sync_types(Sema *s) {
             if (!same_module(u->module,s->p->modules[i]->path) || strncmp(u->use_path,"std::",5) || strlen(u->name)!=first || strncmp(u->name,path,first)) continue;
             found=clack_sync_type(join_path(s,u->use_path,colon?colon+2:NULL));
         }
+        if (!found && names_handle(path)) found="JoinHandle";
         if (found) t->name=(char *)found;
     }
 }

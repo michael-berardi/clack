@@ -1,0 +1,25 @@
+Ok(15) 2
+Ok("owned 11")
+ann0
+bo1
+Ok(10) Ok(20)
+21
+Ok(11) Err("no -1")
+Ok(7)
+Ok(3)
+Err("no -3")
+Err("bad -2")
+10
+Err("deadline has elapsed")
+Ok(Ok(11))
+23 2
+Some(6)
+two 0 1
+Ok((Some(1), Some(2)))
+true
+Ok(23)
+30
+Ok(Err("big"))
+6
+Ok(3) 1
+42 3

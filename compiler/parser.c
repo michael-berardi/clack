@@ -1210,6 +1210,11 @@ static bool is_task_path(const Expr *e, const char *what) {
     if (!e || e->kind != EXPR_PATH || e->path_len < 2 || e->path_len > 3) return false;
     return !strcmp(e->path_segs[e->path_len - 2], "task") && !strcmp(e->path_segs[e->path_len - 1], what);
 }
+/* `std::thread::spawn(|| ..)`, or with a name for the closure, is a task. With two arguments it is the older `spawn(function, number)`. */
+static bool is_thread_spawn(const Expr *e, const Expr *arg) {
+    return e->kind == EXPR_PATH && (e->path_len == 2 || e->path_len == 3) && !strcmp(e->path_segs[e->path_len - 2], "thread") &&
+        !strcmp(e->path_segs[e->path_len - 1], "spawn") && (arg->kind == EXPR_CLOSURE || arg->kind == EXPR_IDENT);
+}
 static char *temporary(Parser *p, const char *what) {
     char *n = arena_alloc(p->arena, 40);
     snprintf(n, 40, "cl_%s%d_%d", what, p->module->file_id, ++p->lifted);
@@ -1359,7 +1364,11 @@ static Expr *selected(Parser *p, Span at) {
     if (!n) fail(p, "select! needs an arm");
     do_first(p, all, task_call(p, "__select_begin", in_order, at));
     char *handles[32];
-    for (int i = 0; i < n; ++i) handles[i] = add_value(p, all, "arm", spawn_of(p, waited_for(p, futures[i]), false, futures[i]->span));
+    for (int i = 0; i < n; ++i) {
+        Expr *arm = spawn_of(p, waited_for(p, futures[i]), false, futures[i]->span);
+        arm->args[0]->stop_scope = true;
+        handles[i] = add_value(p, all, "arm", arm);
+    }
     Expr *wait = task_call(p, "__select_wait", NULL, at);
     wait->awaited = true;
     char *winner = add_value(p, all, "winner", wait);
@@ -1967,6 +1976,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         arguments(p, e, TOK_RPAREN);
         if (e->arg_count == 1 && (is_task_path(left, "spawn") || is_task_path(left, "spawn_blocking")))
             return spawned(p, finish(p, e));
+        if (e->arg_count == 1 && is_thread_spawn(left, e->args[0])) return spawned(p, finish(p, e));
         if (e->arg_count == 2 && is_task_path(left, "timeout")) {
             no_exits(p, p->exits != before, finish(p, e));
             return timed(p, finish(p, e));

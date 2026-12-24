@@ -28,6 +28,7 @@ async fn main() {
 |---|---|
 | `tokio::spawn(work(x))`, `spawn(async move { .. })` | `task::spawn(..)`, gives a `JoinHandle<T>` |
 | `spawn_blocking(move \|\| ..)` | `task::spawn_blocking(..)` |
+| `std::thread::spawn(move \|\| ..)`, `handle.join()` | the same; it is a task like the others, so a panic is an `Err` for who waits |
 | `handle.await`, `handle.abort()`, `handle.is_finished()` | the same; `.await` gives `Result<T, String>`; also `task::join(handle)` |
 | `tokio::time::timeout(d, op)` | `task::timeout(milliseconds, op)`, gives `Result<T, String>` |
 | `tokio::time::sleep(d)`, `interval` | `std::time::sleep_ms(milliseconds)`, in a loop for an interval |
@@ -85,7 +86,9 @@ A task is stopped, by `abort` or because time is up, only where it waits: at `.a
 
 - A future is not a value that waits to be run. `let a = fetch();` runs `fetch` there and then, and `a.await` only gives what it returned. To run two at the same time, use `join!` or `task::spawn`. `task::timeout`, `spawn`, `join!` and `select!` do delay what is written inside them.
 - Every task is a thread. 2000 waiting tasks use about 40 MB and no CPU. There is no limit of worker threads, and no work is moved between them.
-- What a task uses of the function around it becomes its own, as with `async move`; `join!` and `select!` arms get copies, so a change there is not seen outside. A task cannot change a `&mut` of the caller.
+- What a task uses of the function around it becomes its own, as with `async move`; `join!` and `select!` arms get copies, so a change there is not seen outside. Changing something of the caller through a `&mut` in a task is refused (`CL4004`), also in a closure that the task calls. Reading through one gives the task a copy.
+- A task can call the closures around it. What such a closure took with `move` goes to the task, and what it only looks at is copied. A closure cannot be what a task returns.
+- A `#[linear]` value can go into a task and come out of one. `join!` and `select!` arms cannot take one, because they work with copies. Where a task can be stopped (in `task::timeout`, in an arm of `select!`, and in any task if the program uses `abort`), it cannot be held at an `.await`, because nothing after that point may run. Use it before, or keep it outside.
 - `?` and `return` cannot stand in an operation given to `task::timeout`, `spawn`, `join!` or `select!`, except in an `async` block there.
 - What a task returns has to be known. Where it is not, write `let h: JoinHandle<T> = ..`.
 - `task::timeout` cannot interrupt computing, a `mutex_lock`, `process::shell`, `io::read_line`, `fs` or the lookup of a host name. It reports `Err` only if a wait was cut short.

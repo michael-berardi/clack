@@ -448,7 +448,7 @@ struct Expr {
     char *resolved_type;
     /* async and std::task, set by the parser */
     bool awaited;      /* `.await` was written after it: a task that is stopped leaves here */
-    bool stop_scope;   /* the operation of task::timeout: stopping leaves only this */
+    bool stop_scope;   /* the operation of task::timeout, or the body of an arm of select!: stopping leaves only this */
     bool async_block;  /* `async { .. }` that stays in its function */
     const char *here_type;  /* what a `here` block gives, once code generation has found out */
     bool spawns;       /* gives a JoinHandle */

@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### Added
-- **`async fn`, `async` blocks and `.await`,** as ordinary code that waits where it stands, and **`std::task`**: `spawn`, `spawn_blocking`, `timeout`, `join`, `abort`, `is_finished`, with `join!` and `select!`. A task that is aborted, or whose time is up, leaves at its next waiting point and releases what it holds. Waits on sockets, processes, channels, sleeps and HTTP requests are cut short. [What differs from tokio](docs/async.md). `?` and `return` in an `async` block go to its end. A panic in a task is an `Err` for who waits for it, and the program goes on.
+- **`async fn`, `async` blocks and `.await`,** as ordinary code that waits where it stands, and **`std::task`**: `spawn`, `spawn_blocking`, `timeout`, `join`, `abort`, `is_finished`, with `join!` and `select!`. A task that is aborted, or whose time is up, leaves at its next waiting point and releases what it holds. Waits on sockets, processes, channels, sleeps and HTTP requests are cut short. [What differs from tokio](docs/async.md). `?` and `return` in an `async` block go to its end. A panic in a task is an `Err` for who waits for it, and the program goes on. Closures and chains work in tasks, and tasks in closures; `std::thread::spawn(move || ..)` is a task, too. A `#[linear]` value is checked through all of them.
 - **Channels of any type and semaphores for tasks**: `std::task::mpsc`, `oneshot`, `broadcast`, `watch` and `Semaphore`, with tokio's names. What a task still holds of them when it panics is released.
 - **`http::send`** with time limits, bearer and basic authorization, query and form fields, redirects, `https_only`, a size limit and downloads to a file. `HttpResponse` has a new field, `error_kind`, which tells time-outs, connection failures, TLS failures and error statuses apart.
 - `#[tokio::test]` marks a test.
@@ -37,6 +37,7 @@
 - **A `#[linear]` value is checked where its type is only inferred** (soundness). `let t = mk()?;` and then nothing was accepted; so were values held in an `Option`, `Result`, list, tuple, enum or struct field, bound by a `match`, or handed out by a `for` loop. All of these are refused now, and so are copying such a value, writing over it, and leaving a loop over such values early. A struct that holds one is used up once each of them has been taken out. Reading a field of one is no longer reported as a second value that is never used. The rules hold through patterns, guards, labels, `break value`, `let`-`else`, `if let` chains and closures. Methods of the library that would lose or copy one, such as `unwrap_or`, are refused.
 - `drop(x)` now builds, and releases what x holds at once; it passed the checks and then failed in the C backend.
 - **A loop without `break` never ends,** so it fits any type: `fn f() -> Result<i64, String> { loop { return Ok(1); } }` no longer fails with `CL3003`. A `loop` left with `break value` has that value, and builds; the value was thrown away before.
+- `?` on a `Result` with a linear value in it, inside a closure or an `async` block, was refused although the value was used.
 - A guard that said no still used up the matched value.
 - An arm after an arm that is a block can start with `(` or `[`.
 - `{:?}` could stop the build with `call to undeclared function 'cl_show_..'`.

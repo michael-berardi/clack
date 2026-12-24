@@ -36,10 +36,11 @@ typedef struct {
     DiagList *d;
     TypeExpr *want;  /* the declared type of the place the next expression goes to; NULL where nothing is declared */
     struct Late *late;
+    struct Stop *stop; bool stoppable;  /* the operation of task::timeout around this; the whole function may be stopped at an `.await` */
     Expr *done; int done_x;  /* an expression that has been lowered already, and where its value is */
 } Lower;
 /* The first value that cannot leave the place it is in. Said last: where the same value also conflicts with another use, that is the better answer. */
-typedef struct Late { Expr *at; bool known,clone,linear; struct Task *tasks,**last; int task_count; } Late;
+typedef struct Late { Expr *at; bool known,clone,linear; struct Task *tasks,**last; int task_count; bool *stops,aborts; } Late;
 static char *typename_of(Lower *l,TypeExpr *t) {
     if (!t) return "()";
     if (t->kind==TY_NAMED) return t->name?t->name:"_";
@@ -77,7 +78,7 @@ static bool named_linear(const SemaProgram *s,const char *n,Seen *seen) {
 static bool holds_linear(const SemaProgram *s,const TypeExpr *t,Seen *seen) {
     if (!t) return false;
     if (t->kind==TY_ARRAY || t->kind==TY_SLICE) return holds_linear(s,t->inner,seen);
-    if (t->kind==TY_TUPLE || (t->kind==TY_NAMED && (eq(t->name,"Option") || eq(t->name,"Result") || eq(t->name,"Vec") || eq(t->name,"Map")))) {
+    if (t->kind==TY_TUPLE || (t->kind==TY_NAMED && (eq(t->name,"Option") || eq(t->name,"Result") || eq(t->name,"Vec") || eq(t->name,"Map") || eq(t->name,"JoinHandle")))) {
         for (int i=0;i<t->arg_count;i++) { Seen branch=*seen; if (holds_linear(s,t->args[i],&branch)) return true; }
         return false;
     }
@@ -1570,6 +1571,7 @@ static bool keeps_linear(const char *n,const TypeExpr *on) {
         "is_some","is_none","is_ok","is_err","contains_key","keys","clone","slice",NULL};  /* the last two are answered elsewhere */
     if (on->kind==TY_NAMED && eq(on->name,"Map") && (eq(n,"insert") || eq(n,"remove"))) return false;  /* what was there before is lost */
     if (on->kind==TY_NAMED && eq(on->name,"Option") && eq(n,"insert")) return false;
+    if (on->kind==TY_NAMED && eq(on->name,"JoinHandle")) return eq(n,"is_finished");  /* `abort` would lose what it gives */
     for (int i=0;all[i];i++) if (eq(n,all[i])) return true;
     return false;
 }
@@ -1593,6 +1595,24 @@ static bool number_like(Lower *l,TypeExpr *t) {
     if ((eq(t->name,"Option") || eq(t->name,"Result")) && t->arg_count) { for (int i=0;i<t->arg_count;i++) if (!number_like(l,t->args[i])) return false; return true; }
     return copied(l,t)==1;
 }
+static bool is_handle(const TypeExpr *t) { while (t && t->kind==TY_REF) t=t->inner; return t && t->kind==TY_NAMED && eq(t->name,"JoinHandle"); }
+/* `h.join()` of a task or a thread is `std::task::join(h)`. */
+static bool joins(Lower *l,Expr *e,Expr *handle,TypeExpr *t) {
+    static char *segs[]={"std","task","join"};
+    if (!is_handle(t)) return false;
+    Expr *f=arena_alloc(l->a,sizeof(*f)); memset(f,0,sizeof(*f));
+    f->kind=EXPR_PATH; f->span=e->span; f->path_segs=segs; f->path_len=3; f->str_val="std::task::join"; f->resolved_type="fn";
+    e->kind=EXPR_CALL; e->method_name=NULL; e->str_val=NULL; e->callee=f; e->lhs=e->rhs=NULL; e->resolved_type="_";
+    e->args=arena_alloc(l->a,sizeof(*e->args)); e->args[0]=handle; e->arg_count=1;
+    return true;
+}
+/* What waits for a task takes the handle, and gives all that the task gave. */
+static bool takes_handle(Lower *l,Expr *f,int arg) {
+    static const char *const all[]={"task::join","task::__await","task::__output","task::__part",NULL};
+    const char *n=f && f->str_val && is_handle(full_type(l,arg))?clack_library_fn(f->str_val):NULL;
+    for (int i=0;n && all[i];i++) if (eq(n,all[i])) return true;
+    return false;
+}
 static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     bool method=e->kind==EXPR_METHOD_CALL;
     Expr *target=e->callee?e->callee:e->lhs;
@@ -1606,6 +1626,10 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     if (method && target && untold(ty(target)) && !target->full) {  /* what it does depends on the type, which is found on the way */
         if (place_root(l,target,&through)>=0) target->full=place_type(l,target);
         else { first=lower(l,target); lowered=true; if (!open_block(l)) return -1; }
+    }
+    if (method && eq(n,"join") && !e->arg_count && joins(l,e,target,lowered?full_type(l,first):target->full?target->full:place_type(l,target))) {
+        if (lowered) { l->done=target; l->done_x=first; }
+        return lower_call(l,e,want);
     }
     Item *own=method?method_of(l,said(l,target),n):NULL;
     bool library=library_method(l,e,n);
@@ -1729,7 +1753,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         if (linear(l->s,on) && !keeps_linear(n,on)) thrown_away(l,e);
     }
     if (!l->f->ast_item->generic_count && !borrow && (method?library && !eq(n,"push") && !eq(n,"insert") && !eq(n,"append") && !eq(n,"extend"):e->kind==EXPR_CALL && path && !known && !constructor(l,e,n) && !type_fn(l,target,n,&(const char *){NULL})))
-        for (int i=method;i<count;i++) if (args[i]>=0 && linear(l->s,full_type(l,args[i]))) thrown_away(l,e);  /* the library knows nothing of it */
+        for (int i=method;i<count;i++) if (args[i]>=0 && linear(l->s,full_type(l,args[i])) && !takes_handle(l,target,args[i])) thrown_away(l,e);  /* the library knows nothing of it */
     if (method && write_receiver) {
         TypeExpr *whole=behind_refs(target?target->full:NULL);
         if (!(library && ((whole && eq(whole->name,"Json")) || !strcmp(said(l,target)+strspn(said(l,target),"&"),"Json")))) changes(l,target,true);
@@ -1892,9 +1916,60 @@ static void assigned(Lower *l,TypeExpr *want,Expr *e) {
     if (untold(got) && e->full && e->full->kind==TY_NAMED && e->full->name) got=e->full->name;
     clack_check_type(l->a,l->d,e,want->name,got);
 }
+/* ---- where a task can be stopped ----
+ * An `.await` is left for good when the task is aborted or its time is up, and nothing after it runs. So nothing linear may be
+ * held there: it would never be used. That is an edge from each such place to the end of the operation of task::timeout, or
+ * out of the function. Only programs that have linear types need these edges. */
+typedef struct Stop { int end,dst,from; Loop *loop; } Stop;
+typedef struct { const SemaProgram *s; Late *late; bool more; } Stopping;
+static void reaches(Stopping *r,Expr *e,bool inside) {
+    if (!e) return;
+    inside|=e->stop_scope;
+    if (e->kind==EXPR_CLOSURE) { reaches(r,e->rhs,inside || (e->task && e->task_moves && r->late->aborts)); return; }
+    bool names=e->kind==EXPR_IDENT || e->kind==EXPR_PATH || e->kind==EXPR_METHOD_CALL;
+    if (names && eq(name(e),"abort") && !r->late->aborts && (e->kind==EXPR_METHOD_CALL || (e->path_len>1 && eq(e->path_segs[e->path_len-2],"task")))) r->late->aborts=r->more=true;
+    if (inside && names && name(e)) NAMED(i,r->s->fns,name(e)) if (!r->late->stops[i]) r->late->stops[i]=r->more=true;
+    Expr *parts[]={e->lhs,e->rhs==e->then_branch?NULL:e->rhs,e->callee==e->lhs?NULL:e->callee,e->cond,e->for_iter,e->then_branch,e->else_branch,e->tail_expr==e->then_branch || e->tail_expr==e->rhs?NULL:e->tail_expr};
+    for (size_t i=0;i<sizeof(parts)/sizeof(*parts);i++) reaches(r,parts[i],inside);
+    for (int i=0;i<e->arg_count;i++) reaches(r,e->args[i],inside);
+    for (int i=0;i<e->field_count;i++) reaches(r,e->fields[i].value,inside);
+    for (int i=0;i<e->arm_count;i++) { reaches(r,e->arms[i].guard,inside); reaches(r,e->arms[i].body,inside); }
+    for (int i=0;i<e->stmt_count;i++) if (e->stmts[i]) { reaches(r,e->stmts[i]->let_init,inside); reaches(r,e->stmts[i]->expr,inside); }
+}
+static void find_stops(Arena *a,const SemaProgram *s,Late *late) {
+    bool any=false;
+    for (int i=0;i<s->struct_count;i++) any|=s->all_structs[i]->is_linear;
+    for (int i=0;i<s->enum_count;i++) any|=s->all_enums[i]->is_linear;
+    if (!any) return;
+    late->stops=arena_alloc(a,sizeof(bool)*(size_t)(s->fn_count+1)); memset(late->stops,0,sizeof(bool)*(size_t)(s->fn_count+1));
+    Stopping r={.s=s,.late=late};
+    do { r.more=false; for (int i=0;i<s->fn_count;i++) reaches(&r,s->all_fns[i]->body,late->stops[i]); } while (r.more);
+}
+static void may_stop(Lower *l,Expr *e) {
+    if (!l->late || !l->late->stops || !open_block(l) || !(l->stop || l->stoppable)) return;
+    Stop *s=l->stop; int on=block(l),out=block(l);
+    for (Loop *in=l->loop;in && !(s && in==s->loop);in=in->outer) if (in->owes) left_early(l,e);
+    branch(l,-1,NULL,on,out); l->b=out;
+    MirInst *here=emit(l,MIR_NOP,-1,-1,-1,e); here->str_val="stopped"; here->int_val=s?s->from:0;
+    if (s) { emit(l,MIR_NOP,s->dst,-1,-1,e); jump(l,s->end); }
+    else l->f->blocks[l->b].term=TERM_PANIC;
+    l->b=on;
+}
+/* The operation of task::timeout: where it is stopped, what comes after it goes on. */
+static int lower_timed(Lower *l,Expr *e) {
+    Stop *around=l->stop,here={.dst=temp(l,e),.end=block(l),.loop=l->loop};
+    here.from=l->f->local_count; l->stop=&here; e->stop_scope=false;
+    int x=lower(l,e);
+    e->stop_scope=true; l->stop=around;
+    if (open_block(l)) { if (x>=0) transfer(l,here.dst,x,e); else emit(l,MIR_NOP,here.dst,-1,-1,e); }
+    jump(l,here.end); l->b=here.end;
+    return here.dst;
+}
 static int lower(Lower *l,Expr *e) {
     if (e && e==l->done) { l->done=NULL; l->want=NULL; return l->done_x; }
+    if (e && e->stop_scope && l->late && l->late->stops && open_block(l)) return lower_timed(l,e);
     int x=lower_any(l,e);
+    if (e && e->awaited) may_stop(l,e);
     if (e && x>=0 && !l->f->ast_item->generic_count) e->full=full_type(l,x);
     return x;
 }
@@ -2003,7 +2078,9 @@ static int lower_any(Lower *l,Expr *e) {
             branch(l,-1,NULL,ok,err); l->b=err;
             /* What leaves the function is `None` or the error, never what the good value would have referred to. */
             TypeExpr *all=behind_refs(full_type(l,x)),*back=l->here?l->here->ret:l->f->ast_item->ret_type; Seen seen={.n=0},more={.n=0};
-            bool bare=x>=0 && !l->f->locals[x].is_linear && ((all && all->kind==TY_NAMED && (eq(all->name,"Option") ||
+            bool spent=x>=0 && l->f->locals[x].is_linear && all && all->kind==TY_NAMED && (eq(all->name,"Option") || (eq(all->name,"Result") && all->arg_count>1 && !linear(l->s,all->args[1])));
+            if (spent) used_up(l,x,e);  /* the linear part is in the good value, which is not there */
+            bool bare=x>=0 && (spent || !l->f->locals[x].is_linear) && ((all && all->kind==TY_NAMED && (eq(all->name,"Option") ||
                 (eq(all->name,"Result") && all->arg_count>1 && !type_refs(l->s,all->args[1],&seen)))) || (back && !type_refs(l->s,back,&more)));
             int out=x;
             if (bare) { out=local(l,NULL,"_",e->span,false,false); emit(l,MIR_NOP,out,-1,-1,e); }
@@ -2407,10 +2484,10 @@ static Loan loan(Borrow *bc,Place *p,int id,int part) {
     return result;
 }
 static void borrow_error(Borrow *bc,int id,Span sp,int err) {
-    static const char *code[]={"CL4001","CL4002","CL4003","CL4004","CL4005"};
-    static const char *msg[]={"linear value not consumed on this path","linear value consumed twice","use of moved or uninitialized value","conflicting access to borrowed value","reference escapes its local storage"};
+    static const char *code[]={"CL4001","CL4002","CL4003","CL4004","CL4005","CL4001"};
+    static const char *msg[]={"linear value not consumed on this path","linear value consumed twice","use of moved or uninitialized value","conflicting access to borrowed value","reference escapes its local storage","a linear value is held where this can be stopped"};
     const char *n=bc->l->f->locals[id].name;
-    diag_add(bc->d,DIAG_ERROR,code[err],sp,msg[err],n && *n=='%'?NULL:n);  /* a value without a name */
+    diag_add(bc->d,DIAG_ERROR,code[err],sp,msg[err],n && (*n=='%' || !strncmp(n,"cl_",3))?NULL:n);  /* a value without a name */
 }
 static uint64_t out_bit(int part) { return part<64?(uint64_t)1<<part:1; }
 /* Whether somebody still has a `&mut` that this place held, too. */
@@ -2608,6 +2685,11 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         }
         Place value={.status=INIT};
         int part=part_number(bc,in->part);
+        if (in->op==MIR_NOP && eq(in->str_val,"stopped")) {
+            for (int i=(int)in->int_val;i<bc->n;i++) if ((p[i].status==INIT || p[i].status==MIXED) && f->locals[i].is_linear && !emptied(bc,p,i)) { borrow_error(bc,i,in->span,5); break; }
+            if (b->term==TERM_PANIC) return;
+            continue;
+        }
         if (in->op==MIR_NOP && eq(in->str_val,"take")) {
             int one=y>=0?sole(bc->l->s,full_type(bc->l,y)):0;
             if (one<0) one=gives_away(bc,p[y].loans)?-1:0;  /* the type is not known, but what it holds is */
@@ -2873,7 +2955,7 @@ typedef struct { Lower *l; const char *bound[256]; int bound_count; Expr *used[3
 static void uses(Uses *u,Expr *e);
 static void binds(Uses *u,Pattern *p) {
     if (!p) return;
-    if (p->kind==PAT_IDENT && u->bound_count<256) u->bound[u->bound_count++]=p->name;
+    if ((p->kind==PAT_IDENT || p->kind==PAT_AT) && u->bound_count<256) u->bound[u->bound_count++]=p->name;
     for (int i=0;i<p->sub_count;i++) binds(u,p->subpats[i]);
 }
 static void uses(Uses *u,Expr *e) {
@@ -2910,34 +2992,63 @@ static void uses(Uses *u,Expr *e) {
     }
     u->bound_count=before;
 }
+/* Whether e may change what the `&mut` of this name refers to, or hand it on. `value`: e itself goes to somebody. */
+static bool changes_through(Lower *l,Expr *e,const char *n,bool value) {
+    if (!e) return false;
+    if (e->kind==EXPR_IDENT || e->kind==EXPR_PATH) return value && e->path_len<2 && eq(name(e),n);
+    Expr *on=e->kind==EXPR_ASSIGN?e->lhs:e->kind==EXPR_METHOD_CALL?e->callee?e->callee:e->lhs:e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref?operand(e):NULL,*root=on;
+    while (root && (root->kind==EXPR_FIELD || root->kind==EXPR_INDEX || root->kind==EXPR_UNARY)) root=root->kind==EXPR_UNARY?operand(root):root->lhs?root->lhs:root->callee;
+    if (root && root->kind==EXPR_IDENT && eq(name(root),n)) {
+        bool acts=e->kind!=EXPR_METHOD_CALL || clack_mutates_receiver(name(e));
+        if (!acts) NAMED(i,l->s->fns,name(e)) { Item *f=l->s->all_fns[i]; acts|=f->is_method && f->param_count && f->params[0].is_self && (f->params[0].self_mut || !f->params[0].self_ref); }
+        if (acts) return true;
+    }
+    if (e->kind==EXPR_CLOSURE) return changes_through(l,e->rhs,n,true);
+    bool looks=e->kind==EXPR_FIELD || e->kind==EXPR_UNARY || e->kind==EXPR_BINARY || e->kind==EXPR_CAST;
+    Expr *parts[]={e->lhs,e->rhs==e->then_branch?NULL:e->rhs,e->callee==e->lhs?NULL:e->callee,e->cond,e->for_iter,e->then_branch,e->else_branch,e->tail_expr==e->then_branch || e->tail_expr==e->rhs?NULL:e->tail_expr};
+    for (size_t i=0;i<sizeof(parts)/sizeof(*parts);i++) if (changes_through(l,parts[i],n,!looks && parts[i]!=on && !(e->kind==EXPR_INDEX && parts[i]==e->lhs))) return true;
+    for (int i=0;i<e->arg_count;i++) if (changes_through(l,e->args[i],n,e->kind!=EXPR_MACRO_CALL || eq(name(e),"vec"))) return true;
+    for (int i=0;i<e->field_count;i++) if (changes_through(l,e->fields[i].value,n,true)) return true;
+    for (int i=0;i<e->arm_count;i++) if (changes_through(l,e->arms[i].guard,n,true) || changes_through(l,e->arms[i].body,n,true)) return true;
+    for (int i=0;i<e->stmt_count;i++) if (e->stmts[i] && (changes_through(l,e->stmts[i]->let_init,n,true) || changes_through(l,e->stmts[i]->expr,n,true))) return true;
+    return false;
+}
 static int lower_task(Lower *l,Expr *e) {
-    Item *it=e->task;
+    Item *it=e->task; bool first=!it->params;
     int made=temp(l,e); emit(l,MIR_NOP,made,-1,-1,e)->str_val="closure";
-    if (it->params) return made;
-    Uses u={.l=l};
-    uses(&u,it->body);
-    it->params=arena_alloc(l->a,(size_t)(u.used_count+1)*sizeof(*it->params));
-    memset(it->params,0,(size_t)(u.used_count+1)*sizeof(*it->params));
-    it->param_count=u.used_count;
-    e->args=arena_alloc(l->a,(size_t)(u.used_count+1)*sizeof(*e->args));
-    e->arg_count=u.used_count;
-    for (int i=0;i<u.used_count && open_block(l);i++) {
-        Expr *c=e->args[i]=u.used[i];
+    if (first) {
+        Uses u={.l=l};
+        uses(&u,it->body);
+        it->params=arena_alloc(l->a,(size_t)(u.used_count+1)*sizeof(*it->params));
+        memset(it->params,0,(size_t)(u.used_count+1)*sizeof(*it->params));
+        it->param_count=e->arg_count=u.used_count;
+        e->args=arena_alloc(l->a,(size_t)(u.used_count+1)*sizeof(*e->args));
+        for (int i=0;i<u.used_count;i++) e->args[i]=u.used[i];
+    }
+    for (int i=0;i<e->arg_count && open_block(l);i++) {
+        Expr *c=e->args[i];
         int x=lookup(l,c->str_val);
-        TypeExpr *t=behind_refs(full_type(l,x));
-        it->params[i]=(Param){.name=c->str_val,.span=c->span,.is_mut=l->f->locals[x].is_mut,.type=t?t:new_type(l,TY_INFER,NULL,NULL)};
+        TypeExpr *whole=full_type(l,x),*t=behind_refs(whole);
+        if (first) it->params[i]=(Param){.name=c->str_val,.span=c->span,.is_mut=l->f->locals[x].is_mut,.type=t?t:new_type(l,TY_INFER,NULL,NULL)};
+        if (!l->d->error_count && ((whole && whole->kind==TY_REF && whole->is_mut) || !strncmp((l->f->locals[x].type_name?l->f->locals[x].type_name:""),"&mut ",5)))
+            if (changes_through(l,it->body,c->str_val,true))
+            diag_add(l->d,DIAG_ERROR,"CL4004",c->span,"a task cannot change what is around it through a `&mut`","It works with a copy. Let it return the new value.");
+        if (!l->d->error_count && linear(l->s,t) && (!e->task_moves || whole->kind==TY_REF))
+            diag_add(l->d,DIAG_ERROR,"CL4002",c->span,"a linear value cannot be copied","The arms of join! and select! get copies, and so does a task of what is behind a `&`. Give it to a task: `task::spawn(async move { .. })`.");
         int from=e->task_moves?lower_value(l,c,NULL):lower(l,c);
         if (from<0 || !open_block(l)) continue;
         int slot=temp(l,c);
-        if (e->task_moves) transfer(l,slot,from,c);
+        if (e->task_moves) { transfer(l,slot,from,c); used_up(l,slot,c); }  /* the task owes it from here on */
         else emit(l,MIR_NOP,slot,from,-1,c);
     }
+    if (!first) return made;
     struct Task *t=arena_alloc(l->a,sizeof(*t)); memset(t,0,sizeof(*t));
     t->f=(MirFunc){.name=it->name,.ast_item=it};
-    t->l=(Lower){.a=l->a,.s=l->s,.f=&t->f,.d=l->d,.late=l->late};
+    /* An arm of select! is stopped when another one wins, one of join! with the caller, and any other by `abort`. */
+    t->l=(Lower){.a=l->a,.s=l->s,.f=&t->f,.d=l->d,.late=l->late,.stoppable=e->stop_scope || (e->task_moves?l->late->aborts:l->stoppable || l->stop)};
     int result=lower_function(&t->l,it);
     TypeExpr *ret=!it->body->tail_expr?new_type(l,TY_TUPLE,NULL,NULL):result>=0?full_type(&t->l,result):NULL;
-    if (ret && complete(ret)) it->ret_type=ret;
+    if (ret && !it->ret_type && complete(ret)) it->ret_type=ret;
     *l->late->last=t; l->late->last=&t->next; l->late->task_count++;
     return made;
 }
@@ -2979,6 +3090,11 @@ static bool sync_call(Lower *l,Expr *e,int x) {
     typed(l,x,sync_said(l,&gives,carried?carried:new_type(l,TY_INFER,LIBRARY,NULL)));  /* no channel carries a reference */
     return true;
 }
+/* A better answer than that nothing is known of what the library gives. */
+static void told(Lower *l,int x,TypeExpr *t) {
+    if (t && hole(l->f->locals[x].full,LIBRARY)) l->f->locals[x].full=NULL;
+    typed(l,x,t);
+}
 /* What std::task gives back depends on the task. */
 static void task_type(Lower *l,Expr *e,int x) {
     Expr *f=e->callee;
@@ -2990,16 +3106,16 @@ static void task_type(Lower *l,Expr *e,int x) {
         if (a->kind!=EXPR_CLOSURE || !a->task || !a->task->ret_type) return;
         TypeExpr *h=new_type(l,TY_NAMED,"JoinHandle",NULL);
         h->args=arena_alloc(l->a,sizeof(*h->args)); h->args[0]=a->task->ret_type; h->arg_count=1;
-        typed(l,x,h);
+        told(l,x,h);
         return;
     }
     TypeExpr *t=a->full;
-    if (!t || !t->name || !eq(t->name,"JoinHandle") || t->arg_count!=1) { if (eq(n,"__await")) typed(l,x,t); return; }
-    if (eq(n,"__output") || eq(n,"__part")) typed(l,x,t->args[0]);
+    if (!t || !t->name || !eq(t->name,"JoinHandle") || t->arg_count!=1) { if (eq(n,"__await")) told(l,x,t); return; }
+    if (eq(n,"__output") || eq(n,"__part")) told(l,x,t->args[0]);
     else if (eq(n,"join") || eq(n,"__await")) {
         TypeExpr *r=new_type(l,TY_NAMED,"Result",NULL);
         r->args=arena_alloc(l->a,2*sizeof(*r->args)); r->args[0]=t->args[0]; r->args[1]=new_type(l,TY_NAMED,"String",NULL); r->arg_count=2;
-        typed(l,x,r);
+        told(l,x,r);
     }
 }
 bool clack_build_and_check_mir(Arena *arena,const SemaProgram *sema,MirProgram *out,DiagList *diags) {
@@ -3008,11 +3124,12 @@ bool clack_build_and_check_mir(Arena *arena,const SemaProgram *sema,MirProgram *
     Program all={.fns=arena_alloc(arena,(size_t)(sema->fn_count+1)*sizeof(Checked)),.d=diags};
     all.of=arena_alloc(arena,(size_t)(sema->fn_count+1)*sizeof(int)); memset(all.of,0,(size_t)(sema->fn_count+1)*sizeof(int));
     Late late={0}; late.last=&late.tasks;
+    find_stops(arena,sema,&late);
     for (int i=0;i<sema->fn_count;i++) {
         Item *it=sema->all_fns[i]; if (!it->body) continue;
         MirFunc *f=&out->funcs[out->func_count++];
         *f=(MirFunc){.name=it->name,.ast_item=it,.is_total=it->is_total,.is_pure=it->is_pure,.is_never_panics=it->is_never_panics};
-        Lower l={.a=arena,.s=sema,.f=f,.d=diags,.late=&late};
+        Lower l={.a=arena,.s=sema,.f=f,.d=diags,.late=&late,.stoppable=late.stops && late.stops[i]};
         lower_function(&l,it);
         size_t pairs=sizeof(bool)*((size_t)it->param_count*(size_t)it->param_count+1);
         unsigned char *keeps=arena_alloc(arena,pairs); memset(keeps,0,pairs);
