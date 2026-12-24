@@ -171,7 +171,7 @@ typedef enum TokenKind {
     /* Punctuation & Operators */
     TOK_LPAREN, TOK_RPAREN, TOK_LBRACE, TOK_RBRACE, TOK_LBRACKET, TOK_RBRACKET,
     TOK_COMMA, TOK_SEMI, TOK_COLON, TOK_COLONCOLON, TOK_DOT, TOK_DOTDOT, TOK_DOTDOTEQ,
-    TOK_ARROW, TOK_FATARROW, TOK_HASH, TOK_QUESTION, TOK_AT, TOK_BANG,
+    TOK_ARROW, TOK_FATARROW, TOK_HASH, TOK_QUESTION, TOK_AT, TOK_DOLLAR, TOK_BANG,
     TOK_PLUS, TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT,
     TOK_AMP, TOK_PIPE, TOK_CARET, TOK_TILDE,
     TOK_ANDAND, TOK_OROR,
@@ -201,6 +201,38 @@ bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect,
                TokenList *out, DiagList *diags);
 void clack_token_list_free(TokenList *tl);
 const char *token_kind_name(TokenKind k);
+
+/* ---- cfg and macros (macro.c) ---- */
+typedef struct ClackCfg {
+    const char *target;      /* NULL: this computer */
+    const char *features;    /* "a,b" */
+    const char *pkg_name, *pkg_version, *pkg_dir;  /* for env!("CARGO_PKG_..") */
+    const char *file;        /* the source being parsed, for include_str! inside concat! */
+    bool test, release;
+    bool in_package;         /* a package's code: it sees neither `test` nor the project's features */
+    bool read_outside;       /* env! or include_str!: the sources alone do not say what the program is */
+} ClackCfg;
+extern ClackCfg clack_cfg;
+
+typedef struct ClackMacro {
+    const char *name;
+    const Token *tokens;
+    int from, to;            /* the rules, inside their delimiters */
+    struct ClackMacro *up;
+} ClackMacro;
+typedef struct ClackRename {
+    const char *from, *to;
+    int serial;
+    struct ClackRename *next;
+} ClackRename;
+
+int clack_tree_end(const Token *tokens, int i);        /* past the token tree at i */
+bool clack_cfg_holds(const Token *tokens, int *i);     /* reads one cfg predicate */
+const char *clack_macro_expand(Arena *arena, const ClackMacro *macro, const Token *in, int from, int to,
+                               int serial, TokenList *out, ClackRename **renames);
+char *clack_stringify(Arena *arena, const Token *tokens, int from, int to);
+struct Expr;
+struct Expr *clack_builtin(Arena *arena, struct Expr *e, Span at, const char **error);
 
 /* ---- AST ---- */
 typedef struct TypeExpr TypeExpr;
@@ -841,6 +873,7 @@ typedef struct BuildRequest {
     bool strip_binary;
     bool verbose;
     bool locked, offline;        /* packages: keep clack.lock as it is; ask no network */
+    const char *features;        /* --features a,b */
     int run_argc;
     char **run_argv;
 } BuildRequest;

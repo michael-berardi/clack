@@ -214,6 +214,7 @@ The compiler writes each one out as a plain loop or `match` where it is used, so
 - **Step by step:** `let mut it = v.iter();` with `next`, `peek`, `next_if`, `next_back` and `by_ref`.
 - **`collect`** makes a `Vec`, a `String`, a `Map`, or a `Result` or `Option` of one.
 - **Lists, maps and text:** `sort_by`, `sort_by_key`, `retain`, `dedup_by_key`, `binary_search_by`, `partition_point`; `entry(..).or_insert_with(..)` and `and_modify`; `split`, `find`, `trim_matches`, `starts_with` and the like with a closure or `[',', ';']`.
+
 ## Patterns and loops
 
 As in Rust:
@@ -234,6 +235,14 @@ let line = loop { if let Some(l) = next() { break l; } };
 ```
 
 A `match` must cover every value, and a `let`, parameter or `for` pattern must always fit, or the program is refused. `&mut p.a.x` and `&mut p.a.y` can be held at the same time.
+
+## Rust syntax
+
+- `macro_rules!` works as in Rust, without the `lifetime` fragment. A macro is known in the file that defines it, below its definition.
+- `#[cfg(..)]`, `#[cfg_attr(..)]` and `cfg!` know `target_os`, `target_arch`, `target_family`, `target_env`, `target_vendor`, `unix`, `windows`, `test`, `debug_assertions` and `feature`. Turn a feature on with `--features name`, or list it under `default` in `[features]` of `clack.toml`. Packages see neither `test` nor your features.
+- `env!` also knows `CARGO_PKG_NAME`, `CARGO_PKG_VERSION` (`version` in `clack.toml`) and `CARGO_MANIFEST_DIR`.
+- `write!(to, ..)` is `to.write_fmt(format!(..))`. A `String` has `write_fmt`; give your own type a `write_fmt(&mut self, s: String)` to write to it.
+- `thread_local!` and `include!` are not supported and say so.
 
 ## Scope and limits
 

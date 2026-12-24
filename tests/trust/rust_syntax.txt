@@ -1,0 +1,25 @@
+1 2 3 3 beside
+4 5
+unix true
+plain
+9 3 4
+10 10 made
+15
+inside 1
+5
+2 error: low
+7
+5 67 3 one line	A!
+a "quote" \n 39 3
+1275 1.5 é
+5|5|17
+a1true1.5c-2a + b
+135 35 true
+true
+true true
+true true false
+1-2
+
+end 3
+4 0 3 2
+210 1 6 4 2 2 [1, 2] 2147483644

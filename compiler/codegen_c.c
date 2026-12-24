@@ -1382,7 +1382,7 @@ static const Builtin *builtin(Text n) {
 static const struct { Text of,take; } library_takes[]={
     {"String","len:0 is_empty:0 as_str:0 as_bytes:0 bytes:0 parse_i64:0 parse_f64:0 to_string:0 clone:0 trim:0 to_lower:0 to_upper:0 "
         "to_lowercase:0 to_uppercase:0 lines:0 nfc:0 find:1 rfind:1 contains:1 starts_with:1 ends_with:1 eq:1 split:1 concat:1 push:1 "
-        "push_str:1 replace:2 slice:1-2 chars:0 clear:0"},
+        "push_str:1 write_fmt:1 replace:2 slice:1-2 chars:0 clear:0"},
     {"Vec","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 pop:0 first:0 last:0 get:1 push:1 join:1 insert:2 set:2 "
         "capacity:0 sort:0 sort_unstable:0 reverse:0 contains:1 truncate:1 reserve:1 remove:1 swap_remove:1 extend:1 append:1 swap:2 resize:2 slice:1-2"},
     {"Map","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 keys:0 get:1 contains:1 contains_key:1 has:1 remove:1 insert:2 "
@@ -2192,6 +2192,11 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
     }
     if (eq(n,"push_str") && format_onto(g,e,x)) return unit();
     if (eq(n,"clear")) return tmp(g,"()",fmt(g,"clack_str_clear(&%s)",s));
+    if (eq(n,"write_fmt")) {  /* what write! is: a text cannot fail to grow */
+        Value a=reading(g,e->args[0],NULL,false);
+        line(g,"clack_str_push_str(&%s, %s);",s,a.code);
+        return tmp(g,"Result<(),String>","{ .is_ok = true }");
+    }
     bool parts=e->packed && (eq(n,"lines") || eq(n,"split"));  /* whoever has the list keeps it whole */
     Text args=s,part_codes[2]={"0","0"};
     for (int i=0;i<e->arg_count;i++) {
@@ -2491,7 +2496,7 @@ static Value macro_call(CG *g,Expr *e,Text expected) {
             return whole_file;
         }
         if (*p!='/' && *p!='\\' && !(p[0] && p[1]==':')) {
-            clack_dirname(file(g,e->span),dir,sizeof dir);
+            clack_dirname(from->path,dir,sizeof dir);  /* where it is now: a release build names it from the project's folder */
             clack_path_join_buf(dir,p,joined,sizeof joined); p=joined;
         }
         size_t size=0;
@@ -2502,14 +2507,10 @@ static Value macro_call(CG *g,Expr *e,Text expected) {
         Value whole_file=local(g,"String",fmt(g,"CLACK_STR(%s, %zu)",lit,size)); whole_file.fixed=true;
         return whole_file;
     }
-    if (eq(n,"cfg")) {
-        Expr *a=e->arg_count?e->args[0]:NULL;
-        Text key=path(g,a),v=key;
-        if (a && a->rhs) { key=path(g,a->lhs); v=path(g,a->rhs); }
-        if (eq(v,"debug_assertions")) return val("bool",g->opt->release_mode?"false":"true");
-        if (eq(v,"test")) return val("bool",g->opt->emit_test_runner?"true":"false");
-        if (eq(v,"unix")) return val("bool","(strcmp(CLACK_OS_NAME, \"windows\") != 0)");
-        return val("bool",fmt(g,"(strcmp(%s, %s) == 0)",eq(key,"target_arch") || eq(v,"x86_64") || eq(v,"aarch64")?"CLACK_ARCH_NAME":"CLACK_OS_NAME",quote(g,v)));
+    if (eq(n,"file")) {
+        Text shown=file(g,e->span);
+        Value name=local(g,"String",fmt(g,"CLACK_STR(%s, %zu)",quote(g,shown),strlen(shown))); name.fixed=true;
+        return name;
     }
     if (eq(n,"assert") || eq(n,"assert_eq") || eq(n,"assert_ne") || eq(n,"prove") || eq(n,"debug_assert")) {
         if (eq(n,"debug_assert") && g->opt->release_mode) return unit();
@@ -4041,13 +4042,32 @@ static void test_runner(CG *g) {
         if (!fn->package && (fn->is_test || attr(fn,"test"))) line(g,"%s,",quote(g,shown_name(g,fn)));
     }
     line(g,"NULL"); g->indent--; line(g,"};");
+    /* `#[ignore]` is not run; `#[should_panic]` passes when the test ends with a panic, with the `expected` text in it if one is given. */
+    line(g,"static const struct { bool ignored; const char *panics; } marks[] = {"); g->indent++;
+    for (int i=0;i<g->p->fn_count;i++) {
+        Item *fn=g->p->all_fns[i];
+        if (fn->package || (!fn->is_test && !attr(fn,"test"))) continue;
+        Text panics="NULL";
+        for (int k=0;k<fn->attr_count;k++) if (eq(fn->attrs[k].name,"should_panic")) {
+            Text said=fn->attrs[k].arg;
+            panics=quote(g,!said?"":starts(said,"expected=")?said+9:said);
+        }
+        line(g,"{ %s, %s },",attr(fn,"ignore")?"true":"false",panics);
+    }
+    line(g,"{ false, NULL }"); g->indent--; line(g,"};");
     sb_push_str(g->out,
         "    const char *mode = getenv(\"CLACK_TEST_JSON\");\n"
         "    bool json = mode && !strcmp(mode, \"1\");\n"
         "    for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], \"--json\")) json = true;\n"
-        "    int passed = 0, failed = 0;\n"
+        "    int passed = 0, failed = 0, ignored = 0;\n"
         "    if (json) printf(\"{\\\"schema_version\\\":\\\"" CLACK_SCHEMA_VERSION "\\\",\\\"tests\\\":[\");\n"
         "    for (int i = 0; names[i]; ++i) {\n"
+        "        if (marks[i].ignored) {\n"
+        "            ++ignored;\n"
+        "            if (json) printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"status\\\":\\\"IGNORED\\\",\\\"duration_ns\\\":0}\", i ? \",\" : \"\", names[i]);\n"
+        "            else printf(\"IGNORED %s\\n\", names[i]);\n"
+        "            continue;\n"
+        "        }\n"
         "        ClackVec args = clack_vec_new(sizeof(ClackString));\n"
         "        ClackString flag = clack_str_from_cstr(\"--clack-test-id\");\n"
         "        ClackString id = clack_str_from_i64(i);\n"
@@ -4058,6 +4078,11 @@ static void test_runner(CG *g) {
         "        ClackCmdOutput r = clack_proc_run(program, args, cwd);\n"
         "        long long ns = (long long)((uint64_t)clack_time_monotonic_ns() - (uint64_t)start);\n"
         "        bool ok = r.ok && r.exit_code == 0;\n"
+        "        if (marks[i].panics) {\n"
+        "            ClackString said = clack_str_from_cstr(marks[i].panics);\n"
+        "            ok = !ok && (!said.len || clack_str_contains(r.stderr_str, said));\n"
+        "            clack_str_drop(&said);\n"
+        "        }\n"
         "        if (ok) ++passed; else ++failed;\n"
         "        if (json) {\n"
         "            printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"status\\\":\\\"%s\\\",\\\"duration_ns\\\":%lld}\",\n"
@@ -4072,6 +4097,7 @@ static void test_runner(CG *g) {
         "        clack_str_drop(&r.stdout_str); clack_str_drop(&r.stderr_str);\n"
         "    }\n"
         "    if (json) printf(\"],\\\"passed\\\":%d,\\\"failed\\\":%d}\\n\", passed, failed);\n"
+        "    else if (ignored) printf(\"%d passed; %d failed; %d ignored\\n\", passed, failed, ignored);\n"
         "    else printf(\"%d passed; %d failed\\n\", passed, failed);\n"
         "    return failed != 0;\n");
 }

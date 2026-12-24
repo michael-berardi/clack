@@ -40,6 +40,11 @@ typedef struct Parser {
     Item ***items;    /* where the items of the module being read go, also those that stand in a function */
     int *item_count;
     jmp_buf recovery;
+    ClackMacro *macros;     /* the macro_rules! that can be called here */
+    ClackRename *renames;   /* what expansions have named apart */
+    Span call;              /* where the outermost macro being expanded was called */
+    int expanding, expansions;
+    bool gone;              /* `#![cfg(..)]` leaves the file out */
 } Parser;
 
 static const Token *look(Parser *p, int offset) {
@@ -155,12 +160,26 @@ static char *path_name(Parser *p) {
 }
 
 static Expr *expression(Parser *p);
+/* Past the token tree here. */
+static void skip_tree(Parser *p) {
+    if (kind(p) == TOK_EOF) return;
+    int end = clack_tree_end(p->tokens->items, p->pos);
+    do take(p); while (p->pos < end);
+}
+static void attribute_body(Parser *p, Attr *out, Item *it);
 /* `it` is what the attribute stands on, where that can be a function. */
 static Attr attribute(Parser *p, Item *it) {
     Attr a = {.span = here(p)};
     expect(p, TOK_HASH);
     a.is_inner = eat(p, TOK_BANG);
     expect(p, TOK_LBRACKET);
+    attribute_body(p, &a, it);
+    expect(p, TOK_RBRACKET);
+    a.span = through(p, a.span);
+    return a;
+}
+static void attribute_body(Parser *p, Attr *out, Item *it) {
+    Attr a = *out;
     if (kind(p) != TOK_IDENT && (kind(p) < TOK_FN || kind(p) > TOK_NEW_KW))
         fail(p, "expected attribute name");
     int from = p->pos;
@@ -192,11 +211,10 @@ static Attr attribute(Parser *p, Item *it) {
         take(p);
     } else if (eat(p, TOK_EQ)) {
         if (kind(p) == TOK_EOF || kind(p) == TOK_RBRACKET) fail(p, "expected attribute value");
-        a.arg = text(p, take(p));
+        a.arg = text(p, look(p, 0));
+        while (kind(p) != TOK_EOF && kind(p) != TOK_RBRACKET && kind(p) != TOK_COMMA && kind(p) != TOK_RPAREN) skip_tree(p);
     }
-    expect(p, TOK_RBRACKET);
-    a.span = through(p, a.span);
-    return a;
+    *out = a;
 }
 
 static bool attr_has(const Attr *a, const char *word) {
@@ -229,6 +247,32 @@ static void item_attr(Item *it, const Attr *a) {
     if (!strcmp(s, "linear")) it->is_linear = true;
     if (!strcmp(s, "repr") && attr_has(a, "C")) it->is_repr_c = true;
     if (!strcmp(s, "copy") || (!strcmp(s, "derive") && attr_has(a, "Copy"))) it->is_copy = true;
+}
+static void add_attr(Parser *p, Item *it, Attr a) {
+    item_attr(it, &a);
+    APPEND(p, it->attrs, it->attr_count, a);
+}
+/* One attribute of an item. `cfg_attr(c, a, b)` is `#[a] #[b]` where c holds and nothing where it does not. */
+static void item_attribute(Parser *p, Item *it) {
+    const Token *t = p->tokens->items + p->pos;
+    if (t[1].kind != TOK_LBRACKET || !text_is(&t[2], "cfg_attr") || t[3].kind != TOK_LPAREN) {
+        add_attr(p, it, attribute(p, it));
+        return;
+    }
+    for (int i = 0; i < 4; ++i) take(p);
+    int at = p->pos;
+    bool holds = clack_cfg_holds(p->tokens->items, &at);
+    while (p->pos < at) take(p);
+    while (eat(p, TOK_COMMA) && kind(p) != TOK_RPAREN) {
+        if (holds) {
+            Attr a = {.span = here(p)};
+            attribute_body(p, &a, it);
+            a.span = through(p, a.span);
+            add_attr(p, it, a);
+        } else while (kind(p) != TOK_COMMA && kind(p) != TOK_RPAREN && kind(p) != TOK_EOF) skip_tree(p);
+    }
+    expect(p, TOK_RPAREN);
+    expect(p, TOK_RBRACKET);
 }
 
 static TypeExpr *parse_type(Parser *p);
@@ -305,6 +349,21 @@ static TypeExpr *type_inner(Parser *p, bool cast) {
         eat(p, TOK_LABEL);
         ty->is_mut = eat(p, TOK_MUT);
         ty->inner = parse_type(p);
+    } else if (kind(p) == TOK_STAR && (look(p, 1)->kind == TOK_CONST || look(p, 1)->kind == TOK_MUT)) {
+        take(p);  /* a raw pointer is read, and then there is no type of this name */
+        bool mut = take(p)->kind == TOK_MUT;
+        TypeExpr *to = parse_type(p);
+        ty->kind = TY_NAMED;
+        char *full = arena_alloc(p->arena, (to->name ? strlen(to->name) : 1) + 8);
+        sprintf(full, "*%s %s", mut ? "mut" : "const", to->name ? to->name : "_");
+        ty->name = full;
+        APPEND(p, p->module->types, p->module->type_count, ty);
+    } else if (kind(p) == TOK_EXTERN || kind(p) == TOK_UNSAFE) {  /* `unsafe extern "C" fn(..)` */
+        take(p);
+        eat(p, TOK_EXTERN);
+        eat(p, TOK_STR_LIT);
+        if (kind(p) != TOK_FN && kind(p) != TOK_EXTERN) fail(p, "expected `fn` in this type");
+        ty = parse_type(p);
     } else if (eat(p, TOK_LBRACKET)) {
         ty->kind = TY_SLICE;
         ty->inner = parse_type(p);
@@ -406,6 +465,35 @@ static Param parameter(Parser *p, bool closure) {
     else if (!closure && !param.is_self) fail(p, "expected `:` and a parameter type");
     param.span = through(p, param.span);
     return param;
+}
+
+/* Whether what starts here is left out: one of its attributes is a `cfg` that does not hold. */
+static bool unbuilt(const Parser *p) {
+    if (p->has_split) return false;
+    const Token *t = p->tokens->items;
+    for (int i = p->pos; t[i].kind == TOK_HASH && t[i+1].kind == TOK_LBRACKET; i = clack_tree_end(t, i + 1)) {
+        int at = i + 4;
+        if (text_is(&t[i+2], "cfg") && t[i+3].kind == TOK_LPAREN && !clack_cfg_holds(t, &at)) return true;
+    }
+    return false;
+}
+/* A field, variant, parameter, argument or match arm that is left out, with its comma. */
+static void skip_unbuilt(Parser *p, bool types) {
+    while (unbuilt(p)) {
+        int angle = 0;
+        while (kind(p) == TOK_HASH) { take(p); skip_tree(p); }
+        while (kind(p) != TOK_EOF && kind(p) != TOK_RPAREN && kind(p) != TOK_RBRACE && kind(p) != TOK_RBRACKET && (angle > 0 || kind(p) != TOK_COMMA)) {
+            TokenKind k = kind(p);
+            if (types) angle += k == TOK_LT ? 1 : k == TOK_SHL ? 2 : k == TOK_GT ? -1 : k == TOK_SHR ? -2 : 0;
+            bool body = k == TOK_FATARROW;
+            skip_tree(p);
+            if (body && kind(p) == TOK_LBRACE) { skip_tree(p); break; }
+        }
+        eat(p, TOK_COMMA);
+    }
+}
+static void skip_attributes(Parser *p) {
+    while (kind(p) == TOK_HASH) attribute(p, NULL);
 }
 
 static int64_t pattern_integer(Parser *p) {
@@ -683,6 +771,7 @@ static Expr *match_one(Parser *p, Pattern *pat, Expr *of, Expr *then, Expr *othe
 /* An item in a block can be used in all of the block, also before it. */
 static void inner_items(Parser *p) {
     const Token *t = p->tokens->items;
+    const Inner *first = p->inner;
     int deep = 1;
     for (int i = p->pos; t[i].kind != TOK_EOF; ++i) {
         TokenKind k = t[i].kind;
@@ -692,6 +781,9 @@ static void inner_items(Parser *p) {
         if (i && t[i-1].kind == TOK_STAR) continue;  /* `*const T` */
         const Token *n = &t[i + 1 + (k == TOK_STATIC && t[i+1].kind == TOK_MUT)];
         if (n->kind != TOK_IDENT) continue;
+        Inner *had = p->inner;
+        while (had != first && !text_is(n, had->name)) had = had->up;
+        if (had != first) continue;  /* the other side of a `cfg` */
         Inner *in = NEW(p, Inner);
         size_t size = n->len + 32;
         *in = (Inner){.up = p->inner, .name = text(p, n), .known = arena_alloc(p->arena, size)};
@@ -699,86 +791,318 @@ static void inner_items(Parser *p) {
         p->inner = in;
     }
 }
+/* The names a `use` gives, and what each stands for: `a::{b, c as d}` gives b for a::b and d for a::c. */
+typedef struct Leaf { const char *name, *path; struct Leaf *next; } Leaf;
+static void leaves(Parser *p, const char *before, const char *tree, size_t len, Leaf **all) {
+    const char *open = memchr(tree, '{', len);
+    if (open) {
+        size_t lead = strlen(before) + (size_t)(open - tree) + 1;
+        char *prefix = arena_alloc(p->arena, lead);
+        snprintf(prefix, lead, "%s%.*s", before, (int)(open - tree), tree);
+        int depth = 0;
+        for (const char *c = open + 1, *from = c; c < tree + len; ++c) {
+            if (*c == '{') ++depth;
+            if (depth ? *c == '}' : *c == ',' || *c == '}') {
+                if (depth) { --depth; continue; }
+                if (c > from) leaves(p, prefix, from, (size_t)(c - from), all);
+                if (*c == '}') break;
+                from = c + 1;
+            }
+        }
+        return;
+    }
+    char *path = arena_alloc(p->arena, strlen(before) + len + 1);
+    sprintf(path, "%s%.*s", before, (int)len, tree);
+    char *alias = strstr(path, " as ");
+    if (alias) { *alias = 0; alias += 4; }
+    size_t n = strlen(path);
+    if (n > 6 && !strcmp(path + n - 6, "::self")) path[n - 6] = 0;
+    const char *colon = strrchr(path, ':');
+    Leaf *leaf = NEW(p, Leaf);
+    *leaf = (Leaf){alias ? alias : colon ? colon + 1 : path, path, *all};
+    *all = leaf;
+}
 /* It is an item of the module, with a name that only this block knows. */
 static void inner_item(Parser *p) {
     Span at = here(p);
     Item *it = item(p, false);
     if (it->kind == ITEM_MOD) { diag_add(p->diags, DIAG_ERROR, "CL2001", at, "a module cannot stand in a function; put it at the top level of the file", NULL); return; }
-    if (it->kind == ITEM_USE) for (int i = 0; i < *p->item_count; ++i) {
-        const Item *u = (*p->items)[i];
-        if (u->kind != ITEM_USE) continue;
-        if (!strcmp(u->use_path, it->use_path)) return;
-        const char *a = strrchr(u->use_path, ':'), *b = strrchr(it->use_path, ':');
-        if (a && b && !strcmp(a, b)) diag_add(p->diags, DIAG_ERROR, "CL2001", at, "another `use` in this file gives this name to something else; write one of them out where it is used", NULL);
+    if (it->kind == ITEM_USE) {  /* the `use` lines of all blocks are those of the module, so a name has one meaning */
+        Leaf *mine = NULL, *others = NULL;
+        leaves(p, "", it->use_path, strlen(it->use_path), &mine);
+        for (int i = 0; i < *p->item_count; ++i) {
+            const Item *u = (*p->items)[i];
+            if (u->kind != ITEM_USE) continue;
+            if (!strcmp(u->use_path, it->use_path)) return;
+            leaves(p, "", u->use_path, strlen(u->use_path), &others);
+        }
+        bool clash = false;
+        for (const Leaf *a = mine; a; a = a->next) for (const Leaf *b = others; b; b = b->next)
+            clash |= strcmp(a->name, "_") && strcmp(a->name, "*") && !strcmp(a->name, b->name) && strcmp(a->path, b->path);
+        if (clash) diag_add(p->diags, DIAG_ERROR, "CL2001", at, "another `use` in this file gives this name to something else; write one of them out where it is used", NULL);
     }
     if (it->kind != ITEM_USE && it->kind != ITEM_IMPL && it->kind != ITEM_EXTERN_BLOCK) it->name = known_as(p, it->name);
     if (it->kind == ITEM_TRAIT) it->trait_name = it->name;
     APPEND(p, *p->items, *p->item_count, it);
 }
+static void statements(Parser *p, Expr *e);
+static void drop_statements(Parser *p);
+static void items_until_end(Parser *p, Item ***list, int *count);
+typedef struct Mark { int types, arrays, paths, pats, diags, errors, warnings; ClackMacro *macros; Inner *inner; } Mark;
+static Mark mark_here(const Parser *p) {
+    const ModuleAst *m = p->module;
+    return (Mark){m->type_count, m->array_count, m->path_count, m->pat_count, p->diags->count, p->diags->error_count, p->diags->warning_count, p->macros, p->inner};
+}
+static void forget(Parser *p, Mark k) {
+    ModuleAst *m = p->module;
+    m->type_count = k.types; m->array_count = k.arrays; m->path_count = k.paths; m->pat_count = k.pats;
+    p->diags->count = k.diags; p->diags->error_count = k.errors; p->diags->warning_count = k.warnings;
+    p->macros = k.macros; p->inner = k.inner;
+}
+
+/* ---- macro_rules! and other macros that are not expressions ---- */
+typedef struct Stream { const TokenList *tokens; int pos; bool has_split; Token split; } Stream;
+static Stream read_from(Parser *p, const TokenList *tokens) {
+    Stream was = {p->tokens, p->pos, p->has_split, p->split};
+    p->tokens = tokens; p->pos = 0; p->has_split = false;
+    return was;
+}
+static void read_back(Parser *p, Stream was) {
+    p->tokens = was.tokens; p->pos = was.pos; p->has_split = was.has_split; p->split = was.split;
+}
+static ClackMacro *macro_named(const Parser *p, const char *n) {
+    ClackMacro *m = p->macros;
+    while (m && strcmp(m->name, n)) m = m->up;
+    return m;
+}
+/* `name!` followed by a delimiter, or a path and `!`: how many tokens stand before the delimiter. 0 if this is none. */
+static int macro_head(const Parser *p) {
+    if (p->has_split) return 0;
+    const Token *t = p->tokens->items;
+    int i = p->pos;
+    if (t[i].kind == TOK_COLONCOLON) ++i;
+    while (t[i].kind == TOK_IDENT && t[i+1].kind == TOK_COLONCOLON) i += 2;
+    if (t[i].kind != TOK_IDENT || t[i+1].kind != TOK_BANG) return 0;
+    TokenKind k = t[i+2].kind;
+    if (k != TOK_LPAREN && k != TOK_LBRACE && k != TOK_LBRACKET && !(text_is(&t[i], "macro_rules") && k == TOK_IDENT)) return 0;
+    return i + 2 - p->pos;
+}
+static bool defines_macro(const Parser *p) {
+    int n = macro_head(p);
+    return n == 2 && text_is(&p->tokens->items[p->pos], "macro_rules") && p->tokens->items[p->pos + 2].kind == TOK_IDENT;
+}
+static void define_macro(Parser *p) {
+    take(p); take(p);
+    ClackMacro *m = NEW(p, ClackMacro);
+    m->name = name(p);
+    if (kind(p) != TOK_LBRACE && kind(p) != TOK_LPAREN && kind(p) != TOK_LBRACKET) fail(p, "expected the rules of the macro");
+    m->tokens = p->tokens->items;
+    m->from = p->pos + 1;
+    skip_tree(p);
+    m->to = p->pos - 1;
+    m->up = p->macros;
+    p->macros = m;
+    eat(p, TOK_SEMI);
+}
+/* Reads the delimited arguments here and gives the tokens of what the macro stands for. */
+static const TokenList *expansion(Parser *p, const ClackMacro *m, Span at) {
+    if (p->expanding >= 64 || ++p->expansions > 10000) fail(p, "a macro calls itself without end");
+    if (kind(p) != TOK_LPAREN && kind(p) != TOK_LBRACE && kind(p) != TOK_LBRACKET) fail(p, "expected a delimited macro argument list");
+    if (!p->expanding) p->call = at;
+    int from = p->pos + 1;
+    const Token *in = p->tokens->items;
+    skip_tree(p);
+    TokenList *out = NEW(p, TokenList);
+    ClackRename *renames = NULL;
+    const char *error = clack_macro_expand(p->arena, m, in, from, p->pos - 1, p->expansions, out, &renames);
+    if (error) {
+        diag_add(p->diags, DIAG_ERROR, "CL2002", at, error, m->name);
+        longjmp(p->recovery, 1);
+    }
+    while (renames) {
+        ClackRename *next = renames->next;
+        renames->next = p->renames; p->renames = renames;
+        renames = next;
+    }
+    return out;
+}
+static void expansion_done(Parser *p, Stream was) {
+    if (kind(p) != TOK_EOF) fail(p, "a macro gave more than can stand where it was called");
+    read_back(p, was);
+    --p->expanding;
+}
+/* A macro where an item can stand. */
+static void item_macro(Parser *p, Item ***list, int *count) {
+    Span at = here(p);
+    if (defines_macro(p)) { define_macro(p); return; }
+    int n = macro_head(p);
+    char *called = text(p, &p->tokens->items[p->pos + n - 2]);
+    for (int i = 0; i < n; ++i) take(p);
+    const ClackMacro *m = n == 2 ? macro_named(p, called) : NULL;
+    if (m) {
+        Stream was = read_from(p, expansion(p, m, through(p, at)));
+        ++p->expanding;
+        items_until_end(p, list, count);
+        expansion_done(p, was);
+    } else {
+        const Token *first = look(p, 1);
+        const char *why = !strcmp(called, "thread_local") ? "thread_local! is not supported: a `static` would be one value for all threads"
+                        : !strcmp(called, "compile_error") && first->kind == TOK_STR_LIT ? text(p, first)
+                        : !strcmp(called, "include") ? "include! is not supported; make the file a module" : "no macro_rules! of this name is defined above";
+        diag_add(p->diags, DIAG_ERROR, "CL2002", at, why, called);
+        skip_tree(p);
+    }
+    eat(p, TOK_SEMI);
+}
+/* The next item of a list, unless it is left out or is a macro. */
+static void next_item(Parser *p, Item ***list, int *count, bool foreign) {
+    if (eat(p, TOK_SEMI)) return;
+    if (unbuilt(p)) {
+        Mark k = mark_here(p);
+        while (kind(p) == TOK_HASH) attribute(p, NULL);
+        if (macro_head(p)) { int n = macro_head(p); for (int i = 0; i < n + defines_macro(p); ++i) take(p); skip_tree(p); eat(p, TOK_SEMI); }
+        else item(p, foreign);
+        forget(p, k);
+        return;
+    }
+    int attrs = p->pos;
+    const Token *t = p->tokens->items;
+    while (t[attrs].kind == TOK_HASH && t[attrs+1].kind == TOK_LBRACKET) attrs = clack_tree_end(t, attrs + 1);
+    int was = p->pos;
+    p->pos = attrs;
+    bool macro = macro_head(p) != 0;
+    p->pos = was;
+    if (macro) { skip_attributes(p); item_macro(p, list, count); return; }
+    Item *it = item(p, foreign);
+    APPEND(p, *list, *count, it);
+}
+static void items_until_end(Parser *p, Item ***list, int *count) {
+    while (kind(p) != TOK_EOF) next_item(p, list, count, false);
+}
+
 static Expr *block(Parser *p) {
     enter(p);
     Expr *e = node(p, EXPR_BLOCK, here(p));
     expect(p, TOK_LBRACE);
     Inner *around = p->inner;
+    ClackMacro *macros = p->macros;
     inner_items(p);
-    while (kind(p) != TOK_RBRACE && kind(p) != TOK_EOF) {
-        if (eat(p, TOK_SEMI)) continue;
-        Stmt *s = NEW(p, Stmt);
-        s->span = here(p);
-        if (eat(p, TOK_LET)) {
-            s->kind = STMT_LET;
-            s->let_pat = pattern(p);
-            s->let_mut = s->let_pat->is_mut;
-            if (eat(p, TOK_COLON)) s->let_type = parse_type(p);
-            if (eat(p, TOK_EQ)) s->let_init = expression(p);
-            else if (!s->let_type) fail(p, "expected `=` and an initializer");
-            s->let_init = lent_for(p, s->let_pat, s->let_init);
-            if (s->let_init && eat(p, TOK_ELSE)) {  /* `let Some(x) = o else { return };` */
-                char **names = NULL; int count = 0;
-                names_of(p, s->let_pat, &names, &count);
-                Expr *all = count == 1 ? NULL : node(p, EXPR_TUPLE, s->span);
-                Pattern *to = count == 1 ? NULL : NEW(p, Pattern);
-                if (to) { to->kind = PAT_TUPLE; to->span = s->span; }
-                for (int i = 0; i < count; ++i) {
-                    Expr *one = named(p, names[i], s->span); Pattern *in = plain_pattern(p, names[i], false, s->span);
-                    if (count == 1) { all = one; to = in; }
-                    else { APPEND(p, all->args, all->arg_count, one); APPEND(p, to->subpats, to->sub_count, in); }
-                }
-                s->let_init = match_one(p, s->let_pat, s->let_init, all, block(p), s->span);
-                s->let_pat = to; s->let_mut = false;
-            }
-            s->has_semi = expect(p, TOK_SEMI) != NULL;
-        } else if (item_start(p)) {
-            inner_item(p);
-            continue;
-        } else if (kind(p) == TOK_IDENT && text_is(look(p, 0), "prove") &&
-                   look(p, 1)->kind == TOK_BANG && look(p, 2)->kind == TOK_LBRACE) {
-            take(p); take(p);
-            s->kind = STMT_PROVE;
-            s->expr = braced_expr(p);
-            s->has_semi = eat(p, TOK_SEMI);
-        } else {
-            s->kind = STMT_EXPR;
-            s->expr = parse_bp(p, 0, true, true);
-            s->has_semi = eat(p, TOK_SEMI);
-            if (!s->has_semi && kind(p) == TOK_RBRACE) {
-                e->tail_expr = s->expr;
-                break;
-            }
-            if (!s->has_semi && !block_like(s->expr) &&
-                !(s->expr->kind == EXPR_MACRO_CALL && s->expr->op == TOK_LBRACE)) expect(p, TOK_SEMI);
-        }
-        s->span = through(p, s->span);
-        APPEND(p, e->stmts, e->stmt_count, s);
-    }
+    statements(p, e);
     expect(p, TOK_RBRACE);
     p->inner = around;
+    p->macros = macros;
     --p->depth;
     return finish(p, e);
 }
 
+/* One statement of the block `e`, or its value. */
+static void statement(Parser *p, Expr *e) {
+    if (kind(p) == TOK_HASH) {  /* `#[allow(..)] let x`: the attributes of a statement that is no item */
+        const Token *t = p->tokens->items;
+        int i = p->pos;
+        while (t[i].kind == TOK_HASH && t[i+1].kind == TOK_LBRACKET) i = clack_tree_end(t, i + 1);
+        int was = p->pos;
+        p->pos = i;
+        if (!item_start(p)) { p->pos = was; skip_attributes(p); }
+        else p->pos = was;
+    }
+    if (defines_macro(p)) { define_macro(p); return; }
+    if (kind(p) == TOK_IDENT && look(p, 1)->kind == TOK_BANG && macro_head(p) == 2) {
+        const ClackMacro *m = macro_named(p, text(p, look(p, 0)));
+        if (m) {
+            const Token *t = p->tokens->items;
+            TokenKind after = t[clack_tree_end(t, p->pos + 2)].kind;
+            if (t[p->pos + 2].kind == TOK_LBRACE || after == TOK_SEMI || after == TOK_RBRACE || after == TOK_EOF) {
+                Span at = here(p);
+                take(p); take(p);
+                Stream was = read_from(p, expansion(p, m, at));
+                ++p->expanding;
+                inner_items(p);
+                statements(p, e);
+                expansion_done(p, was);
+                bool semi = eat(p, TOK_SEMI);
+                if (e->tail_expr && (semi || (kind(p) != TOK_RBRACE && kind(p) != TOK_EOF))) {
+                    Stmt *s = NEW(p, Stmt);
+                    *s = (Stmt){.kind = STMT_EXPR, .span = e->tail_expr->span, .expr = e->tail_expr, .has_semi = true};
+                    APPEND(p, e->stmts, e->stmt_count, s);
+                    e->tail_expr = NULL;
+                }
+                return;
+            }
+        }
+    }
+    Stmt *s = NEW(p, Stmt);
+    s->span = here(p);
+    if (eat(p, TOK_LET)) {
+        s->kind = STMT_LET;
+        s->let_pat = pattern(p);
+        s->let_mut = s->let_pat->is_mut;
+        if (eat(p, TOK_COLON)) s->let_type = parse_type(p);
+        if (eat(p, TOK_EQ)) s->let_init = expression(p);
+        else if (!s->let_type) fail(p, "expected `=` and an initializer");
+        s->let_init = lent_for(p, s->let_pat, s->let_init);
+        if (s->let_init && eat(p, TOK_ELSE)) {  /* `let Some(x) = o else { return };` */
+            char **names = NULL; int count = 0;
+            names_of(p, s->let_pat, &names, &count);
+            Expr *all = count == 1 ? NULL : node(p, EXPR_TUPLE, s->span);
+            Pattern *to = count == 1 ? NULL : NEW(p, Pattern);
+            if (to) { to->kind = PAT_TUPLE; to->span = s->span; }
+            for (int i = 0; i < count; ++i) {
+                Expr *one = named(p, names[i], s->span); Pattern *in = plain_pattern(p, names[i], false, s->span);
+                if (count == 1) { all = one; to = in; }
+                else { APPEND(p, all->args, all->arg_count, one); APPEND(p, to->subpats, to->sub_count, in); }
+            }
+            s->let_init = match_one(p, s->let_pat, s->let_init, all, block(p), s->span);
+            s->let_pat = to; s->let_mut = false;
+        }
+        s->has_semi = expect(p, TOK_SEMI) != NULL;
+    } else if (item_start(p)) {
+        inner_item(p);
+        return;
+    } else if (kind(p) == TOK_IDENT && text_is(look(p, 0), "prove") &&
+               look(p, 1)->kind == TOK_BANG && look(p, 2)->kind == TOK_LBRACE) {
+        take(p); take(p);
+        s->kind = STMT_PROVE;
+        s->expr = braced_expr(p);
+        s->has_semi = eat(p, TOK_SEMI);
+    } else {
+        s->kind = STMT_EXPR;
+        s->expr = parse_bp(p, 0, true, true);
+        s->has_semi = eat(p, TOK_SEMI);
+        if (!s->has_semi) drop_statements(p);
+        if (!s->has_semi && (kind(p) == TOK_RBRACE || kind(p) == TOK_EOF)) {
+            e->tail_expr = s->expr;
+            return;
+        }
+        if (!s->has_semi && !block_like(s->expr) &&
+            !(s->expr->kind == EXPR_MACRO_CALL && s->expr->op == TOK_LBRACE)) expect(p, TOK_SEMI);
+    }
+    s->span = through(p, s->span);
+    APPEND(p, e->stmts, e->stmt_count, s);
+}
+static void drop_statements(Parser *p) {
+    while (unbuilt(p)) {
+        Mark k = mark_here(p);
+        Expr *gone = node(p, EXPR_BLOCK, here(p));
+        skip_attributes(p);
+        statement(p, gone);
+        eat(p, TOK_SEMI);
+        forget(p, k);
+    }
+}
+static void statements(Parser *p, Expr *e) {
+    for (;;) {
+        drop_statements(p);
+        if (kind(p) == TOK_RBRACE || kind(p) == TOK_EOF) return;
+        if (!eat(p, TOK_SEMI)) statement(p, e);
+    }
+}
+
 static void arguments(Parser *p, Expr *e, TokenKind close) {
     while (kind(p) != close) {
+        skip_unbuilt(p, false);
+        if (kind(p) == close) break;
+        skip_attributes(p);
         Expr *arg = expression(p);
         APPEND(p, e->args, e->arg_count, arg);
         if (e->kind == EXPR_MACRO_CALL && close == TOK_RBRACKET && e->arg_count == 1 && eat(p, TOK_SEMI)) {
@@ -827,6 +1151,9 @@ static Expr *array(Parser *p) {
 static void struct_lit(Parser *p, Expr *e) {
     e->kind = EXPR_STRUCT_LIT;
     while (kind(p) != TOK_RBRACE) {
+        skip_unbuilt(p, false);
+        if (kind(p) == TOK_RBRACE) break;
+        skip_attributes(p);
         if (eat(p, TOK_DOTDOT)) {
             e->rhs = expression(p);
             eat(p, TOK_COMMA);
@@ -854,6 +1181,8 @@ static size_t word(const char *s) {
 /* Which argument a name in a text is; one that is not there yet is added. */
 static void shown_name(Parser *p, Expr *e, int at, int given, const char *s, size_t n, StrBuf *out) {
     char *key = arena_strndup(p->arena, s, n);
+    for (const ClackRename *r = p->renames; r; r = r->next)
+        if (r->serial == e->args[at]->int_val && !strcmp(r->from, key)) { key = arena_strdup(p->arena, r->to); break; }
     int k = at + 1;
     for (; k < e->arg_count; ++k) {
         const Expr *a = e->args[k];
@@ -871,10 +1200,10 @@ static void shown_name(Parser *p, Expr *e, int at, int given, const char *s, siz
 /* `println!("{n}")` is `println!("{0}", n)`: from here on a name in the text is an argument like any other. `n = 3` as an argument gives one. */
 static void names_in_text(Parser *p, Expr *e) {
     static const char *const told[] = {"println", "print", "eprintln", "eprint", "format", "panic", "unreachable", "todo", "unimplemented",
-        "assert", "debug_assert", "assert_eq", "assert_ne"};
+        "assert", "debug_assert", "write", "writeln", "assert_eq", "assert_ne"};
     int at = -1, given = e->arg_count, plain = 0;
     bool some = false;
-    for (int i = 0; i < 13; ++i) if (!strcmp(told[i], e->method_name)) at = i < 9 ? 0 : i < 11 ? 1 : 2;
+    for (int i = 0; i < 15; ++i) if (!strcmp(told[i], e->method_name)) at = i < 9 ? 0 : i < 13 ? 1 : 2;
     if (at < 0 || at >= given) return;
     Expr *text = e->args[at];
     if (text->kind != EXPR_STR || !text->str_val || (text->str_len && text->str_len != strlen(text->str_val))) return;
@@ -903,6 +1232,80 @@ static Expr *flag(Parser *p, bool value, Span at) {
     return e;
 }
 static Expr *matches_macro(Parser *p, Span at);
+static Expr *expanded_expr(Parser *p, const ClackMacro *m, Span at) {
+    Stream was = read_from(p, expansion(p, m, at));
+    ++p->expanding;
+    Expr *e = expression(p);
+    eat(p, TOK_SEMI);
+    expansion_done(p, was);
+    return e;
+}
+/* `stringify!` and `cfg!` take their argument as it is written. */
+static Expr *raw_macro(Parser *p, Span at, bool cfg) {
+    if (kind(p) != TOK_LPAREN && kind(p) != TOK_LBRACE && kind(p) != TOK_LBRACKET) fail(p, "expected a delimited macro argument list");
+    Expr *e = node(p, cfg ? EXPR_BOOL : EXPR_STR, at);
+    int from = p->pos + 1;
+    skip_tree(p);
+    if (cfg) e->bool_val = clack_cfg_holds(p->tokens->items, &from);
+    else {
+        e->str_val = clack_stringify(p->arena, p->tokens->items, from, p->pos - 1);
+        e->str_len = strlen(e->str_val);
+    }
+    return finish(p, e);
+}
+static Expr *built_in(Parser *p, Expr *e) {
+    if (!strcmp(e->method_name, "write") || !strcmp(e->method_name, "writeln")) {  /* `to.write_fmt(format!(..))`, as in Rust */
+        bool line = e->method_name[5] == 'l';
+        if (!e->arg_count || (!line && e->arg_count < 2)) fail(p, "write! takes where to write, then the text");
+        Expr *made = node(p, EXPR_MACRO_CALL, e->span), *call = node(p, EXPR_METHOD_CALL, e->span);
+        made->method_name = made->str_val = "format";
+        made->op = TOK_LPAREN;
+        for (int i = 1; i < e->arg_count; ++i) APPEND(p, made->args, made->arg_count, e->args[i]);
+        if (line) {
+            if (!made->arg_count) {
+                Expr *empty = node(p, EXPR_STR, e->span);
+                empty->str_val = "";
+                APPEND(p, made->args, made->arg_count, empty);
+            }
+            Expr *t = made->args[0];
+            if (t->kind != EXPR_STR) fail(p, "writeln! needs its text written out");
+            size_t len = t->str_len;
+            char *with = arena_alloc(p->arena, len + 2);
+            if (len) memcpy(with, t->str_val, len);
+            with[len] = '\n';
+            t->str_val = with; t->str_len = len + 1;
+        }
+        made->span = e->span;
+        call->callee = e->args[0];
+        call->method_name = call->str_val = "write_fmt";
+        APPEND(p, call->args, call->arg_count, made);
+        return call;
+    }
+    if (!strcmp(e->method_name, "dbg") && e->arg_count == 1) {  /* shows the value and gives it back */
+        Span at = p->expanding ? p->call : e->span;
+        char where[32];
+        snprintf(where, sizeof(where), "[line %u] ", at.line);
+        Expr *all = node(p, EXPR_BLOCK, e->span), *show = node(p, EXPR_MACRO_CALL, e->span), *form = node(p, EXPR_STR, e->span), *head = node(p, EXPR_STR, e->span);
+        show->method_name = show->str_val = "eprintln";
+        show->op = TOK_LPAREN;
+        form->str_val = "{}{:?}"; form->str_len = 6;
+        head->str_val = arena_strdup(p->arena, where); head->str_len = strlen(where);
+        char *value = "dbg__";
+        APPEND(p, show->args, show->arg_count, form);
+        APPEND(p, show->args, show->arg_count, head);
+        APPEND(p, show->args, show->arg_count, named(p, value, e->span));
+        Stmt *keep = let(p, plain_pattern(p, value, false, e->span), e->args[0], e->span), *print = NEW(p, Stmt);
+        *print = (Stmt){.kind = STMT_EXPR, .span = e->span, .expr = show, .has_semi = true};
+        APPEND(p, all->stmts, all->stmt_count, keep);
+        APPEND(p, all->stmts, all->stmt_count, print);
+        all->tail_expr = named(p, value, e->span);
+        return all;
+    }
+    const char *error = NULL;
+    Expr *r = clack_builtin(p->arena, e, p->expanding ? p->call : e->span, &error);
+    if (error) diag_add(p->diags, DIAG_ERROR, "CL2002", e->span, error, NULL);
+    return r;
+}
 static Expr *path_expr(Parser *p, bool allow_struct) {
     Expr *e = node(p, EXPR_IDENT, here(p));
     eat(p, TOK_COLONCOLON);
@@ -930,6 +1333,12 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
     }
     if (!strcmp(seg, "matches") && kind(p) == TOK_BANG && look(p, 1)->kind == TOK_LPAREN) return matches_macro(p, e->span);
     if (eat(p, TOK_BANG)) {
+        const ClackMacro *m = e->path_len ? NULL : macro_named(p, seg);
+        if (m) return expanded_expr(p, m, e->span);
+        if (!strcmp(seg, "stringify") || !strcmp(seg, "cfg")) return raw_macro(p, e->span, *seg == 'c');
+        if (!strcmp(seg, "debug_assert_eq")) seg = "assert_eq", e->str_val = seg;
+        if (!strcmp(seg, "debug_assert_ne")) seg = "assert_ne", e->str_val = seg;
+        if (!strcmp(seg, "format_args")) seg = "format", e->str_val = seg;
         e->kind = EXPR_MACRO_CALL;
         e->method_name = seg;
         e->op = kind(p);
@@ -938,6 +1347,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         else if (eat(p, TOK_LBRACKET)) arguments(p, e, TOK_RBRACKET);
         else fail(p, "expected a delimited macro argument list");
         names_in_text(p, e);
+        return built_in(p, finish(p, e));
     } else if (allow_struct && eat(p, TOK_LBRACE)) struct_lit(p, e);
     if (e->path_len || e->kind == EXPR_STRUCT_LIT) APPEND(p, p->module->paths, p->module->path_count, e);
     return finish(p, e);
@@ -986,6 +1396,9 @@ static Expr *match_expr(Parser *p) {
     e->cond = expr_bp(p, 0, false);
     expect(p, TOK_LBRACE);
     while (kind(p) != TOK_RBRACE) {
+        skip_unbuilt(p, false);
+        if (kind(p) == TOK_RBRACE) break;
+        skip_attributes(p);
         MatchArm arm = {.span = here(p)};
         arm.pat = pattern(p);
         if (eat(p, TOK_IF)) arm.guard = expression(p);
@@ -1205,6 +1618,18 @@ static Expr *prefix(Parser *p, bool allow_struct) {
             e->str_val = text(p, t);
             e->str_len = t->len;
         }
+        if (t->kind == TOK_STR_LIT && t->num_suffix) {  /* `b".."` is "..".as_bytes(), and `c".."` has a zero byte at its end */
+            if (*t->num_suffix == 'c') {
+                char *ended = arena_alloc(p->arena, t->len + 1);
+                if (t->len) memcpy(ended, t->text, t->len);
+                e->str_val = ended; e->str_len = t->len + 1;
+            }
+            Expr *bytes = node(p, EXPR_METHOD_CALL, t->span);
+            e->num_suffix = NULL;
+            bytes->callee = finish(p, e);
+            bytes->method_name = bytes->str_val = "as_bytes";
+            e = bytes;
+        }
         break;
     case TOK_IDENT: case TOK_OLD: case TOK_NEW_KW: case TOK_SELF_LOWER:
     case TOK_SELF_UPPER: case TOK_COLONCOLON:
@@ -1217,6 +1642,10 @@ static Expr *prefix(Parser *p, bool allow_struct) {
     case TOK_MATCH: return match_expr(p);
     case TOK_PIPE: case TOK_OROR: return closure(p, allow_struct);
     case TOK_DOTDOT: case TOK_DOTDOTEQ: return range_expr(p, NULL, take(p), allow_struct);
+    case TOK_CONST:
+        if (look(p, 1)->kind != TOK_LBRACE) fail(p, "expected an expression");
+        take(p);
+        return block(p);
     case TOK_UNSAFE:
         take(p);
         e = node(p, EXPR_UNSAFE, t->span);
@@ -1382,6 +1811,9 @@ static void function(Parser *p, Item *it) {
     expect(p, TOK_LPAREN);
     Stmt **apart = NULL; int apart_count = 0;
     while (kind(p) != TOK_RPAREN) {
+        skip_unbuilt(p, true);
+        if (kind(p) == TOK_RPAREN) break;
+        skip_attributes(p);
         Param param;
         TokenKind next = look(p, 1)->kind;
         if (kind(p) == TOK_LPAREN || kind(p) == TOK_LBRACKET || (kind(p) == TOK_AMP && next == TOK_LPAREN) || (kind(p) == TOK_IDENT && (next == TOK_LBRACE || next == TOK_LPAREN || next == TOK_COLONCOLON))) {
@@ -1415,6 +1847,8 @@ static void function(Parser *p, Item *it) {
 static void fields(Parser *p, StructField **list, int *count, bool tuple_form) {
     TokenKind close = tuple_form ? TOK_RPAREN : TOK_RBRACE;
     while (kind(p) != close) {
+        skip_unbuilt(p, true);
+        if (kind(p) == close) break;
         StructField f = {.span = here(p)};
         while (kind(p) == TOK_HASH) attribute(p, NULL);
         f.is_pub = visibility(p);
@@ -1453,6 +1887,8 @@ static void enumeration(Parser *p, Item *it) {
     where_clause(p, it);
     expect(p, TOK_LBRACE);
     while (kind(p) != TOK_RBRACE) {
+        skip_unbuilt(p, true);
+        if (kind(p) == TOK_RBRACE) break;
         EnumVariant v = {.span = here(p)};
         while (kind(p) == TOK_HASH) attribute(p, NULL);
         v.name = name(p);
@@ -1471,15 +1907,25 @@ static void enumeration(Parser *p, Item *it) {
     expect(p, TOK_RBRACE);
 }
 
+/* `#![cfg(..)]` that does not hold: the module it stands in is empty. */
+static bool inner_unbuilt(const Parser *p) {
+    const Token *t = p->tokens->items + p->pos;
+    int at = 5;
+    return t[2].kind == TOK_LBRACKET && text_is(&t[3], "cfg") && t[4].kind == TOK_LPAREN && !clack_cfg_holds(t, &at);
+}
+static void next_item(Parser *p, Item ***list, int *count, bool foreign);
 static void members(Parser *p, Item ***list, int *count, bool foreign) {
     expect(p, TOK_LBRACE);
+    ClackMacro *macros = p->macros;
+    int before = *count;
+    bool gone = false;
     while (kind(p) != TOK_RBRACE && kind(p) != TOK_EOF) {
-        if (eat(p, TOK_SEMI)) continue;
-        if (kind(p) == TOK_HASH && look(p, 1)->kind == TOK_BANG) { attribute(p, NULL); continue; }
-        Item *member = item(p, foreign);
-        APPEND(p, *list, *count, member);
+        if (kind(p) == TOK_HASH && look(p, 1)->kind == TOK_BANG) { gone |= inner_unbuilt(p); attribute(p, NULL); continue; }
+        next_item(p, list, count, foreign);
     }
     expect(p, TOK_RBRACE);
+    if (gone) *count = before;
+    p->macros = macros;
 }
 
 static char *impl_type(Parser *p) {
@@ -1535,11 +1981,7 @@ static Item *item(Parser *p, bool foreign) {
     enter(p);
     Item *it = NEW(p, Item);
     it->span = here(p);
-    while (kind(p) == TOK_HASH) {
-        Attr attr = attribute(p, it);
-        item_attr(it, &attr);
-        APPEND(p, it->attrs, it->attr_count, attr);
-    }
+    while (kind(p) == TOK_HASH) item_attribute(p, it);
     bool contract = it->requires_count || it->ensures_count;
     it->is_pub = visibility(p);
     eat(p, TOK_UNSAFE);
@@ -1616,7 +2058,10 @@ static Item *item(Parser *p, bool foreign) {
  * installed in the module, and the arena owns any abandoned subtrees. */
 static void top_level(Parser *p) {
     volatile int start = p->pos;
+    const TokenList *volatile source = p->tokens;
     if (setjmp(p->recovery)) {
+        p->tokens = source;
+        p->expanding = 0;
         p->depth = 0;
         p->has_split = false;
         p->inner = NULL; p->items = &p->module->items; p->item_count = &p->module->item_count;
@@ -1631,13 +2076,11 @@ static void top_level(Parser *p) {
     }
     ModuleAst *m = p->module;
     if (kind(p) == TOK_HASH && look(p, 1)->kind == TOK_BANG) {
+        p->gone |= inner_unbuilt(p);
         Attr attr = attribute(p, NULL);
         module_attr(m, &attr);
         APPEND(p, m->inner_attrs, m->inner_attr_count, attr);
-    } else {
-        Item *it = item(p, false);
-        APPEND(p, m->items, m->item_count, it);
-    }
+    } else next_item(p, &m->items, &m->item_count, false);
 }
 
 ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
@@ -1654,6 +2097,7 @@ ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
     while (kind(&p) != TOK_EOF) {
         if (!eat(&p, TOK_SEMI)) top_level(&p);
     }
+    if (p.gone) m->item_count = 0;
     for (int i = 0; i < m->array_count; ++i) for (int j = 0; j < m->item_count; ++j) {
         const Item *c = m->items[j];
         if (c->kind == ITEM_CONST && !strcmp(c->name, m->arrays[i]->name) && c->init_expr && c->init_expr->kind == EXPR_INT) m->arrays[i]->array_len = c->init_expr->int_val;
