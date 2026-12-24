@@ -541,15 +541,20 @@ int64_t clack_std_fd_sync(int64_t h, int64_t what) {
 #endif
     return r < 0 ? FAIL : 0;
 }
+static struct timespec at_ns(int64_t n) {
+    int64_t s = n / 1000000000, ns = n % 1000000000;
+    if (ns < 0) { ns += 1000000000; --s; }
+    return (struct timespec){(time_t)s, (long)ns};
+}
 int64_t clack_std_fd_set(int64_t h, int64_t what, int64_t a, int64_t b) {
     int r = 0, fd = fd_of(h)->fd;
-    (void)b;
     if (what == 0) AGAIN(r, fchmod(fd, (mode_t)a));
     if (what == 1) AGAIN(r, ftruncate(fd, (off_t)a));
-    if (what == 2) {
-        int64_t s = a / 1000000000, ns = a % 1000000000;
-        if (ns < 0) { ns += 1000000000; --s; }
-        struct timespec t[2] = {{0, UTIME_OMIT}, {(time_t)s, (long)ns}};
+    if (what == 2 || (what >= 4 && what < 8)) {  /* 4 and more: 1 for the time of the change, a, and 2 for that of the last use, b */
+        int sets = what == 2 ? 1 : (int)what - 4;
+        struct timespec t[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
+        if (sets & 1) t[1] = at_ns(a);
+        if (sets & 2) t[0] = at_ns(b);
         r = futimens(fd, t);
     }
     if (what == 3) AGAIN(r, flock(fd, a == 0 ? LOCK_EX : a == 1 ? LOCK_SH : LOCK_UN));

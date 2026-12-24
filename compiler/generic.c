@@ -945,7 +945,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
     }
     if (want->kind == TY_REF && got->kind == TY_REF && pointer_to(g, got->inner) && !is_open(resolve(want->inner)) && !pointer_to(g, want->inner)) {
         T *in = pointer_to(g, got->inner);
-        if (try_unify(g, in, want->inner)) { struct Site *s = site(g, e); s->from = got; s->to = want; return; }
+        if (try_unify(g, in, want->inner)) { struct Site *s = site(g, e); s->from = got; s->to = want; g->went = want; return; }
     }
     if (shares(got) && shares(want) && got->arg_count && want->arg_count && box_of(want->args[0]) && box_of(want->args[0])->kind == TY_DYN && !box_of(got->args[0]) && !is_open(resolve(got->args[0]))) {
         error(g, e->span, "CL3003", fmt(g, "an `Rc` or `Arc` of `%s` that is there already does not become one of `%s`", shown(g, got->args[0]), shown(g, box_of(want->args[0]))), "Make it as that from the start: `let x: Rc<dyn Trait> = Rc::new(..);`."); return;
@@ -1664,6 +1664,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if (IS("sum") || IS("product")) {
             T *sum = e->targ_count ? inst(g, e->targs[0], NULL) : want && !is_open(resolve(want)) ? want : plain(item), *of = plain(item);
             if (of && of->kind == TY_INFER && of->name && number(resolve(sum))) try_unify(g, of, sum);  /* `vec![1, 2]` is a list of what is asked for */
+            if (!e->targ_count) { ADD(e->targs, e->targ_count, sum); ADD(g->late, g->late_count, &e->targs[0]); }  /* for closures.c */
             return sum;
         }
         if (IS("collect")) {
@@ -1845,6 +1846,13 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
         }
     }
     if (eq(n, "extend") && e->arg_count == 1 && type_item(g, base) && in_library(g, type_item(g, base)) && base->arg_count && find_method(g, base, "extend", NULL, &f) && !(g->fn && in_library(g, g->fn))) copied_into(g, e, base);
+    if (eq(n, "extend") && e->arg_count == 1 && is(base, "Map") && !walks(g, e->args[0])) {  /* a whole map goes into another */
+        T *more = resolve(infer(g, e->args[0], NULL));
+        if (more && more->kind != TY_REF && is(more, "Map")) {
+            Expr *to = resolve(on)->kind == TY_REF ? callee(e) : unary(g, TOK_AMP, true, callee(e)), *in = e->args[0]; struct Site *s = e->site; Expr *f = name_expr(g, "map_extend__", e->span); f->names_item = true;
+            *e = *call_expr(g, f, to, e->span); ADD(e->args, e->arg_count, in); e->site = s; return infer(g, e, want);
+        }
+    }
     if (eq(n, "extend") && e->arg_count == 1 && cased(g, e->args[0])) { Expr *of = e->args[0]; e->args[0] = method_expr(g, of, "chars", NULL, of->span); }
     if (eq(n, "extend") && e->arg_count == 1 && (text(base) || element(base) || in_library(g, type_item(g, base))) && is(plain(infer(g, e->args[0], NULL)), "Option")) {  /* one or none */
         Expr *of = e->args[0]; e->args[0] = method_expr(g, of, "many__", NULL, of->span);
@@ -1857,6 +1865,22 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
             if (lent) of = method_expr(g, operand(of), "iter", NULL, of->span);
             Expr *all = method_expr(g, of, "collect", NULL, of->span); T *list = vec(g, element(base)); ADD(all->targs, all->targ_count, list); ADD(g->late, g->late_count, &all->targs[0]); e->args[0] = all;
         }
+    }
+    if (e->arg_count == 1 && walks(g, callee(e)) && element(base)) {  /* `a.iter().eq(b.iter())`: one after the other, as two lists are compared */
+        static const struct { const char *name; TokenKind op; } all[] = {{"eq",TOK_EQEQ},{"ne",TOK_NEQ},{"lt",TOK_LT},{"le",TOK_LE},{"gt",TOK_GT},{"ge",TOK_GE},{"cmp",TOK_EOF},{"partial_cmp",TOK_EOF}};
+        for (size_t i = 0; i < sizeof(all) / sizeof(*all); ++i) if (eq(n, all[i].name)) {
+            Expr *with[2] = {callee(e), e->args[0]}; T *of = resolve(infer(g, e->args[0], NULL)); struct Site *s = e->site; Span at = e->span;
+            if (!of || !element(plain(of))) break;
+            for (int k = 0; k < 2; ++k) { T *t = k ? of : resolve(on), *item = item_of(g, with[k], t); if (!item) item = element(plain(t));
+                Expr *list = method_expr(g, k && !walks(g, with[k]) ? method_expr(g, with[k], t->kind == TY_REF ? "iter" : "into_iter", NULL, at) : with[k], "collect", NULL, at); T *whole = vec(g, texts_lent(g, item)); ADD(list->targs, list->targ_count, whole); ADD(g->late, g->late_count, &list->targs[0]); with[k] = list; }
+            Expr *now = all[i].op != TOK_EOF ? node(g, EXPR_BINARY, at) : method_expr(g, with[0], n, unary(g, TOK_AMP, false, with[1]), at);
+            if (all[i].op != TOK_EOF) { now->op = all[i].op; now->lhs = with[0]; now->rhs = with[1]; }
+            *e = *now; e->site = s; return infer(g, e, want);
+        }
+    }
+    if (eq(n, "clone_from") && e->arg_count == 1 && !stand_in(g, base) && !find_method(g, base, n, NULL, &f)) {  /* `x = y.clone()` */
+        Expr *to = callee(e); struct Site *s = e->site; Span at = e->span; T *t = resolve(on); if (t->kind == TY_REF) { to = unary(g, TOK_STAR, false, to); t = resolve(t->inner); }
+        Expr *put = node(g, EXPR_ASSIGN, at); put->op = TOK_EQ; put->lhs = to; put->rhs = method_expr(g, e->args[0], "clone", NULL, at); *e = *put; e->site = s; return infer(g, e, want);
     }
     if (eq(n, "clone") && !e->arg_count && stands(g, on) && !resolve(on)->is_mut) { struct Site *s = e->site; Expr own = *callee(e); *e = own; if (s && !e->site) e->site = s; return on; }  /* of a `T` that is a `&` */
     if (eq(n, "clone") && !e->arg_count && twice(on)) { struct Site *s = e->site; *e = *unary(g, TOK_STAR, false, moved(g, callee(e))); e->site = s; return infer_any(g, e, want); }  /* of a `&&T`: the `&T` */
@@ -1938,10 +1962,14 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if (eq(n, "to_vec") && !e->arg_count && element(base)) return vec(g, element(base));
     if (eq(n, "extend_from_slice") && e->arg_count == 1 && element(base)) { T *of = infer(g, e->args[0], ref(g, base, false)); if (element(plain(of))) meet(g, element(plain(of)), element(base)); return unit(g); }
     if ((eq(n, "as_slice") || eq(n, "as_mut_slice")) && !e->arg_count && element(base)) {  /* the type checker writes it as `&v` */
-        T *whole = resolve(on); if (n[3] != 'm' && whole->kind == TY_REF && !whole->is_mut && callee(e)) { *e = *callee(e); return on; }  /* seen as one already */
+        T *whole = resolve(on), *part = type(g, TY_SLICE, NULL, element(base)); if (n[3] != 'm' && whole->kind == TY_REF && !whole->is_mut && callee(e)) { *e = *callee(e); return resolve(whole->inner)->kind == TY_SLICE ? on : ref(g, part, false); }  /* seen as one already */
         if (n[3] == 'm' && whole->kind == TY_REF && whole->is_mut && callee(e)) {  /* `&mut *v` */
             Expr *of = callee(e), *star = node(g, EXPR_UNARY, e->span); star->op = TOK_STAR; star->rhs = of; star->known = base;
             struct Site *was = e->site; Span at = e->span; memset(e, 0, sizeof(*e)); e->kind = EXPR_UNARY; e->op = TOK_AMP; e->is_mut_ref = true; e->rhs = star; e->span = at; e->site = was; return ref(g, base, true);
+        }
+        if (callee(e) && whole->kind != TY_REF) {  /* in a closure the type checker did not know the list yet: `&v` */
+            Expr *of = callee(e); struct Site *was = e->site; Span at = e->span; bool mut = n[3] == 'm';
+            memset(e, 0, sizeof(*e)); e->kind = EXPR_UNARY; e->op = TOK_AMP; e->is_mut_ref = mut; e->rhs = of; e->span = at; e->site = was; return ref(g, base, mut);
         }
         return ref(g, base, n[3] == 'm');
     }
@@ -2091,6 +2119,10 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     T *field = field_of(g, base, n), *args, *ret;
     (void)field; (void)args; (void)ret;
     if (stand_in(g, base) && eq(n, "text__") && g->fn && in_library(g, g->fn)) { site(g, e)->what = DO_NOTHING; return ref(g, named(g, "str", 0, NULL, NULL), false); }  /* only checked: what `AsRef<Path>` fits has it */
+    if (stand_in(g, base) && eq(n, "into_file__") && g->fn && in_library(g, g->fn)) {  /* only checked: what `AsRef<[u8]>` fits has it */
+        for (int i = 0; i < e->arg_count; ++i) infer(g, e->args[i], NULL);
+        site(g, e)->what = DO_NOTHING; return named(g, "i64", 0, NULL, NULL);
+    }
     if (stand_in(g, base) && eq(n, "hash_of__") && g->fn && in_library(g, g->fn)) {  /* only checked: a key of a map */
         if (implements(g, base, named(g, "Hash", 0, NULL, NULL), NULL, NULL) == NO) error(g, e->span, "CL3003", fmt(g, "`%s` does not implement `Hash`, which a key needs", shown(g, base)), NULL);
         site(g, e)->what = DO_NOTHING; return named(g, "u64", 0, NULL, NULL);
@@ -2185,14 +2217,14 @@ static T *binary(G *g, Expr *e, T *want) {
 /* `{}` and `{:?}` of a type with a `fmt` of its own. */
 static void show_arguments(G *g, Expr *e, int at) {
     if (at >= e->arg_count || e->args[at]->kind != EXPR_STR || !e->args[at]->str_val) return;
-    const char *s = e->args[at]->str_val; int next = 0, given = e->arg_count - at - 1; StrBuf out = {0}; bool changed = false, counted = false;
+    const char *s = e->args[at]->str_val, *over = s + (e->args[at]->str_len ? e->args[at]->str_len : strlen(s)); int next = 0, given = e->arg_count - at - 1; StrBuf out = {0}; bool changed = false, counted = false;
     int *uses = memset(arena_alloc(g->a, sizeof(int) * (size_t)(given + 1)), 0, sizeof(int) * (size_t)(given + 1));
-    for (const char *c = s; *c; ++c) if (*c == '{') { if (c[1] == '{') { ++c; continue; } int i = isdigit((unsigned char)c[1]) ? atoi(c + 1) : (counted = true, next++); if (i < given) ++uses[i]; }
-    if (counted && next != given && !strchr(s, '$')) { bool all = true; for (int i = 0; i < given; ++i) all &= uses[i] > 0; if (!all || next > given) return; }  /* reported by the checker */
+    for (const char *c = s; c < over; ++c) if (*c == '{') { if (c[1] == '{') { ++c; continue; } int i = isdigit((unsigned char)c[1]) ? atoi(c + 1) : (counted = true, next++); if (i < given) ++uses[i]; }
+    if (counted && next != given && !memchr(s, '$', (size_t)(over - s))) { bool all = true; for (int i = 0; i < given; ++i) all &= uses[i] > 0; if (!all || next > given) return; }  /* reported by the checker */
     next = 0;
-    while (*s) {
+    while (s < over) {
         if (*s != '{' || s[1] == '{') { sb_push_len(&out, s, *s == '{' ? 2 : 1); s += *s == '{' ? 2 : 1; continue; }
-        const char *end = strchr(s, '}');
+        const char *end = memchr(s, '}', (size_t)(over - s));
         if (!end) break;
         const char *colon = memchr(s, ':', (size_t)(end - s)), *spec = colon ? colon + 1 : end;
         int i = isdigit((unsigned char)s[1]) ? atoi(s + 1) : next++;
@@ -3667,10 +3699,10 @@ static void walk(G *g, Body *b, Expr *e, How how, bool bare);
 static void walk_text(G *g, Body *b, Expr *e) {  /* `{x}` names a variable, too */
     int at = 0; while (at < e->arg_count && at < 3 && (!e->args[at] || e->args[at]->kind != EXPR_STR)) ++at;
     if (at == e->arg_count || at == 3 || !e->args[at]->str_val) return;
-    const char *t = e->args[at]->str_val; StrBuf out = {0}; bool changed = false;
-    while (*t) {
+    const char *t = e->args[at]->str_val, *over = t + (e->args[at]->str_len ? e->args[at]->str_len : strlen(t)); StrBuf out = {0}; bool changed = false;
+    while (t < over) {
         if (*t != '{' || t[1] == '{') { int n = *t == '{' ? 2 : 1; sb_push_len(&out, t, (size_t)n); t += n; continue; }
-        const char *end = strchr(t, '}'); if (!end) { sb_push_str(&out, t); break; }
+        const char *end = memchr(t, '}', (size_t)(over - t)); if (!end) { sb_push_len(&out, t, (size_t)(over - t)); break; }
         for (sb_push_char(&out, *t++); t < end;) {
             size_t n = 0; while (t + n < end && (isalnum((unsigned char)t[n]) || t[n] == '_')) ++n;
             if (!n || isdigit((unsigned char)*t) || !(t[-1] == '{' || t[n] == '$')) { sb_push_len(&out, t, n ? n : 1); t += n ? n : 1; continue; }

@@ -1,0 +1,2 @@
+#[derive(Clone, Debug, Default)] struct U { model: Option<String>, n: Vec<i64> }
+fn main() { let mut u = U::default(); let m = Some("m".to_string()); u.model.clone_from(&m); let o = U { model: None, n: vec![1] }; let mut w = u.clone(); w.clone_from(&o); let mut s = String::from("abc"); s.clone_from(&"de".to_string()); u.n.clone_from(&o.n); let mut k: Option<String> = None; k.clone_from(&u.model); println!("{:?} {:?} {} {:?}", u, w, s, k); }

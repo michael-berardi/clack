@@ -1643,6 +1643,7 @@ static Item *named_fn(Sema *s,Expr *e,const char *name,bool report) {
     SemaProgram *p=s->p;
     for (int steps=0;e && e->path_len>1 && steps<64;steps++) {  /* `Alias::new(..)` of a type of this program is that type's */
         char **q=&e->path_segs[e->path_len-2]; Item *a=type_named(s,*q)?NULL:alias_named(s,*q);
+        if (a && a->value_type->kind==TY_NAMED && !type_named(s,last(a->value_type->name)) && (eq(last(a->value_type->name),"Vec") || eq(last(a->value_type->name),"Map") || eq(last(a->value_type->name),"String"))) { *q=(char *)last(a->value_type->name); return NULL; }  /* of a type of the language */
         if (!a || a->value_type->kind!=TY_NAMED || a->value_type->arg_count) break;
         Item *it=type_named(s,last(a->value_type->name));
         if (!it && !alias_named(s,last(a->value_type->name))) break;

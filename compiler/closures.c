@@ -395,12 +395,13 @@ static bool in_name(char c) { return c=='_' || c=='\'' || (c>='0' && c<='9') || 
 /* `{x}` and `{:w$}` name variables, too. What stands for more than a variable becomes one more argument. */
 static void copy_names(X *x,Expr *r,const Subst *s) {
     int at=0; while (at<r->arg_count && at<3 && (!r->args[at] || r->args[at]->kind!=EXPR_STR)) at++;
-    if (at==r->arg_count || at==3 || eq(r->method_name,"vec") || !r->args[at]->str_val || !strchr(r->args[at]->str_val,'{')) return;
-    const char *t=r->args[at]->str_val; StrBuf b={0}; bool changed=false;
-    while (*t) {
+    if (at==r->arg_count || at==3 || eq(r->method_name,"vec") || !r->args[at]->str_val || !r->args[at]->str_val) return;
+    const char *t=r->args[at]->str_val,*over=t+(r->args[at]->str_len?r->args[at]->str_len:strlen(t)); StrBuf b={0}; bool changed=false;
+    if (!memchr(t,'{',(size_t)(over-t))) return;
+    while (t<over) {
         if (*t!='{') { sb_push_char(&b,*t++); continue; }
         if (t[1]=='{') { sb_push_str(&b,"{{"); t+=2; continue; }
-        const char *end=strchr(t,'}'); if (!end) { sb_push_str(&b,t); break; }
+        const char *end=memchr(t,'}',(size_t)(over-t)); if (!end) { sb_push_len(&b,t,(size_t)(over-t)); break; }
         for (sb_push_char(&b,*t++);t<end;) {
             size_t n=0; while (t+n<end && in_name(t[n])) n++;
             bool named=n && !(*t>='0' && *t<='9') && (t[-1]=='{' || t[n]=='$');
@@ -777,7 +778,7 @@ static Elem kept(X *x,Elem v,const char *base) {
         Elem *both=arena_alloc(x->a,2*sizeof(*both)); both[0]=kept(x,(Elem){v.e->args[0],NULL,NULL},base); both[1]=kept(x,(Elem){v.e->args[1],NULL,NULL},base);
         return (Elem){NULL,both,v.as};
     }
-    char *n=fresh(x,base); let(x,n,false,NULL,v.e); return (Elem){id(x,n),NULL,NULL};
+    char *n=fresh(x,base); let(x,n,false,v.e->kind==EXPR_TUPLE?v.as:NULL,v.e); return (Elem){id(x,n),NULL,NULL};  /* what is a `&` in a tuple stays one */
 }
 /* `lent`: the closure gets a `&` to the value, which stands here for itself. */
 static void bind(X *x,const Param *p,Pattern *q,int refs,Elem v,bool lent,const Subst **s) {
@@ -1385,7 +1386,7 @@ static int gives(Expr *e) {
     return 0;
 }
 /* `let mut it = v.iter();` that `next()` and the like are called on later: a list of what is still to come, the next one last. */
-static const char *const steps[]={"next","peek","next_if","next_back","by_ref","as_str",NULL};
+static const char *const steps[]={"next","nth","peek","next_if","next_back","by_ref","as_str",NULL};
 static bool steps_on(X *x,Expr *e,void *name) {
     if (e->kind==EXPR_CLOSURE) return within(x,e->rhs,steps_on,name);
     return e->kind==EXPR_METHOD_CALL && one_of(e->method_name,steps) && is_var(receiver(e),name);
@@ -1418,6 +1419,10 @@ static bool expand_step(const ClosureEnv *v,Expr *e) {
     }
     if (eq(n,"next_back") && !e->arg_count) {
         become(e,when(x,method(x,on,"is_empty",NULL,NULL),with_tail(x,id(x,"None")),with_tail(x,fn(x,"Some",method(x,copy(x,on,NULL),"remove",num(x,0,"usize"),NULL))))); return true;
+    }
+    if (eq(n,"nth") && e->arg_count==1) {  /* what comes before it is gone, too */
+        char *skip=fresh(x,"skip"); let(x,skip,false,NULL,e->args[0]); Expr *f=for_over(x,fresh(x,"at"),two(x,EXPR_RANGE,TOK_DOTDOT,num(x,0,"usize"),id(x,skip))),*in=block(x),*cur=x->cur; f->by_ref=false; f->then_branch=in; x->cur=in; run(x,method(x,copy(x,on,NULL),"pop",NULL,NULL)); x->cur=cur; run(x,f);
+        x->first.ahead->tail_expr=method(x,copy(x,on,NULL),"pop",NULL,NULL); become(e,x->first.ahead); return true;
     }
     if (eq(n,"next_if") && e->arg_count==1 && callable(x,e->args[0])) {
         char *w=fresh(x,"item"),*yes=fresh(x,"yes"); Elem one={id(x,w),NULL,NULL}; Expr *in=block(x),*cur=x->cur; x->cur=in; in->tail_expr=apply(x,own_captures(x,e->args[0]),&one,1,false); x->cur=cur;
