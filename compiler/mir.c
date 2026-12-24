@@ -575,7 +575,7 @@ static void transfer(Lower *l,int dst,int src,Expr *e) {
     if (dst>=0 && v->view && v->is_copy) l->f->locals[dst].view=true;
     if (dst>=0 && v->frozen) l->f->locals[dst].frozen=true;
     if (dst>=0 && v->lent && v->view) l->f->locals[dst].lent=true;
-    if (dst>=0 && (v->window || v->keeps) && *l->f->locals[dst].name=='%') l->f->locals[dst].keeps=true;
+    if (dst>=0 && (v->window || v->keeps) && !v->taken_out && *l->f->locals[dst].name=='%') l->f->locals[dst].keeps=true;
     if (dst>=0 && !never(l,src) && !l->f->ast_item->generic_count) {
         TypeExpr *from=full_type(l,src); bool open=untold(l->f->locals[dst].type_name);
         if (l->f->locals[dst].full) must_fit(l,l->f->locals[dst].full,from,e);
@@ -1016,7 +1016,10 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut,
         if (p->kind==PAT_OR || (!p->sub_count && !names_linear(l,p,all))) { used_up(l,value,e); return; }  /* a case with nothing linear in it */
     }
     if (p->kind==PAT_OR || p->kind==PAT_REST) return;
-    if (p->kind==PAT_REF) bind_pattern(l,p->subpats[0],t,value,e,mut,keep);
+    if (p->kind==PAT_REF) {
+        bind_pattern(l,p->subpats[0],t,value,e,mut,keep);
+        int to=p->subpats[0]->kind==PAT_IDENT?lookup(l,p->subpats[0]->name):-1; if (to>=0) l->f->locals[to].taken_out=true;
+    }
     else if (p->kind==PAT_AT) {
         for (int i=0;owed && all && i<p->subpats[0]->sub_count;i++) if (names_linear(l,p->subpats[0],all) && p->subpats[0]->kind!=PAT_REST) {
             if (!l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL4002",p->span,"`@` would name a linear value twice",p->name);
@@ -2678,7 +2681,7 @@ static const char *referent(const char *t) { return !t || *t!='&'?t:!strncmp(t,"
 /* Whether there is room for a reference in what a place holds or, where that is a reference, in what it refers to. */
 static bool has_room(Borrow *bc,int id) {
     MirLocal *v=&bc->l->f->locals[id];
-    if (v->parts) return true;
+    if (v->parts || v->refers) return true;
     TypeExpr *t=full_type(bc->l,id); Seen seen={.n=0};
     if (t && t->kind!=TY_INFER) return type_refs(bc->l->s,t->kind==TY_REF?t->inner:t,&seen);
     return v->refs?v->refs>0:text_refs(bc->l->s,referent(v->type_name),true);
@@ -2923,6 +2926,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                 value.loans=given[0].held;
                 if (!strncmp(in->str_val,"unwrap_or",9)) for (int k=1;k<given_count;k++) value.loans=union_loans(bc,value.loans,given[k].loans);
             }
+            else if (result->refers) value.loans=payload;
             if (eq(in->str_val,"vec") && in->expr_ref->op==TOK_SEMI && (gives_away(bc,payload) || f->locals[z].is_linear)) borrow_error(bc,z,in->span,f->locals[z].is_linear?1:3);
             given_count=0; owner=-1; payload=0;
         } else if (in->op==MIR_NOP && eq(in->str_val,"aggregate")) {
@@ -2958,7 +2962,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         }
         use(bc,p,y,0,store,false,in->span);
         if (z>=0) {
-            if (value.loans && !f->locals[z].window && !f->locals[z].keeps && !text_seen(bc->l,z) && plain_value(bc->l,z)) value.loans=0;
+            if (value.loans && !f->locals[z].window && !f->locals[z].keeps && !f->locals[z].refers && !text_seen(bc->l,z) && plain_value(bc->l,z)) value.loans=0;
             /* What has no `&mut` in it by its type only reads, whatever else was in the thing it comes from. */
             TypeExpr *t=value.loans?full_type(bc->l,z):NULL; Seen seen={.n=0,.mut=true};
             if (t && !type_refs(bc->l->s,t,&seen)) value.loans=mapped(bc,value.loans,SHARED_ONLY);
@@ -3328,8 +3332,8 @@ bool clack_build_and_check_mir(Arena *arena,const SemaProgram *sema,MirProgram *
     {
         Lower *fns=arena_alloc(arena,(size_t)(all.count+1)*sizeof(*fns)); for (int i=0;i<all.count;i++) fns[i]=all.fns[i].l;
         if (!diags->error_count) find_views(fns,all.count);
-        for (int i=0;i<all.count && !diags->error_count;i++) if (!all.fns[i].l.f->ast_item->generic_count) parts_of(&all.fns[i].l);
-        for (struct Task *t=late.tasks;t && !diags->error_count;t=t->next) parts_of(&t->l);
+        for (int i=0;i<all.count && !diags->error_count;i++) if (!all.fns[i].l.f->ast_item->generic_count) { parts_of(&all.fns[i].l); refers_of(&all.fns[i].l); }
+        for (struct Task *t=late.tasks;t && !diags->error_count;t=t->next) { parts_of(&t->l); refers_of(&t->l); }
     }
     if (late.task_count) {  /* they are checked like any other function, after those they are written in */
         int fns=out->func_count,total=fns+late.task_count;

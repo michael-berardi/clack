@@ -590,6 +590,37 @@ static void parts_of(Lower *l) {
         }
     } while (more);
 }
+/* What is a reference in Rust and a copy here still locks what it was copied from: `Some(x)`, `(x, 1)` or a list of those, where `x` is
+ * the name of an element behind a `&`. So a list is not cleared while somebody who got an `Option<&T>` out of it goes on using that. */
+static bool refers_too(Lower *l,int id) {
+    const MirLocal *v=id>=0?&l->f->locals[id]:NULL;
+    return v && !v->taken_out && !v->parts && (v->window || v->keeps || v->refers || eq(v->type_name,"&String"));
+}
+static void refers_of(Lower *l) {
+    static const char *const through[]={"unwrap","expect","or","unwrap_or",NULL},*const into[]={"push","insert","push_back",NULL};
+    bool more;
+    do {
+        more=false;
+        for (int i=0;i<l->f->block_count;i++) {
+            MirBlock *b=&l->f->blocks[i]; bool any=false; int first=-1,on=-1;
+            for (int j=0;j<b->inst_count;j++) {
+                MirInst *in=&b->insts[j]; int to=-1; bool given=in->dst<0 && (eq(in->str_val,"arg") || eq(in->str_val,"field"));
+                if (given) { Expr *of=given_expr(in); any|=!(of && (of->text || eq(ty(of),"&str"))) && refers_too(l,in->src1);  /* of a `&str` the views say it */
+                    if (eq(in->str_val,"arg") && !in->int_val) { first=in->src1; on=in->bin_op==TOK_MUT?first:-1; } }
+                else if (in->op==MIR_ASSIGN || in->op==MIR_MOVE) { if (in->src1>=0 && l->f->locals[in->src1].refers) to=in->dst; }
+                else if (in->op==MIR_CALL) {
+                    if (any && constructor(l,in->expr_ref,in->str_val)) to=in->dst;
+                    else if (library_method(l,in->expr_ref,in->str_val)) {
+                        if (first>=0 && l->f->locals[first].refers && one_of_these(in->str_val,through)) to=in->dst;
+                        else if (any && one_of_these(in->str_val,into)) to=on;
+                    }
+                    any=false; first=on=-1;
+                } else if (in->op==MIR_NOP && eq(in->str_val,"aggregate")) { if (any && in->expr_ref && in->expr_ref->kind!=EXPR_STRUCT_LIT) to=in->dst; any=false; }
+                if (to>=0 && !l->f->locals[to].refers) l->f->locals[to].refers=more=true;
+            }
+        }
+    } while (more);
+}
 static void find_views(Lower *fns,int count) {
     if (!count) return;
     unsigned char none=NOT_KNOWN; Views v={.none=&none};

@@ -820,6 +820,8 @@ typedef struct MirLocal {
     bool pointer;           /* `let r = &place;`: surely a pointer to that, and never changed */
     bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
+    bool refers;            /* what is copied into it here is a reference in Rust: `Some(x)` of an `x` that is a `window` */
+    bool taken_out;         /* `&x` in a pattern: a copy in Rust, too */
     bool parts;             /* it is or holds a view of a text (views.h), whatever its type says */
     bool peek;              /* a copy read out of a place: nothing is owed for it until it is taken from there */
     int once;               /* `let x;`: the local that is used up when x gets its value, plus one */
