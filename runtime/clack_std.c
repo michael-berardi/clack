@@ -374,6 +374,7 @@ void clack_std_atom_fence(void) { atomic_thread_fence(memory_order_seq_cst); }
 #ifndef _WIN32
 #include <dirent.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>

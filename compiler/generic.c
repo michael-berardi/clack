@@ -4,6 +4,9 @@
  *
  * A generic function is also checked once with a stand-in for each parameter, a type of which only the bounds are known. That is where a
  * missing bound or a second use of a value that may not be copied is found, whatever the function is used with. */
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L  /* strdup */
+#endif
 #include "clack.h"
 #include <ctype.h>
 #include <stdarg.h>
