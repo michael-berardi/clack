@@ -208,6 +208,40 @@ let line = loop { if let Some(l) = next() { break l; } };
 
 A `match` must cover every value, and a `let`, parameter or `for` pattern must always fit, or the program is refused. `&mut p.a.x` and `&mut p.a.y` can be held at the same time.
 
+## JSON with types
+
+`serde` and `serde_json` are spelled as in Rust and are part of Clack. There is nothing to add to a project.
+
+```clack
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Account {
+    user_id: u32,
+    #[serde(default)] tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")] plan: Option<Plan>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Plan { Free, Paid { until: String } }
+
+fn load(text: &str) -> Result<Account, serde_json::Error> { serde_json::from_str(text) }
+
+let v = json!({ "userId": 7, "plan": { "kind": "free" } });
+v["plan"]["kind"].as_str();                  // Some("free"); `v["no"]["such"]` is null
+let account: Account = serde_json::from_value(v)?;
+serde_json::to_string_pretty(&account)?;
+```
+
+- **Attributes:** `rename`, `rename_all`, `rename_all_fields`, `alias`, `default`, `skip`, `skip_serializing`, `skip_deserializing`, `skip_serializing_if`, `flatten`, `tag`, `content`, `untagged`, `other`, `transparent`, `deny_unknown_fields`, `with`, `serialize_with`, `deserialize_with`. Any other is refused.
+- **Functions:** `from_str`, `from_slice`, `from_value`, `to_string`, `to_vec`, both also with `_pretty`, and `to_value`. `T: Serialize`, `T: DeserializeOwned` and an `impl Serialize` or `impl Deserialize` of your own work too.
+- **The same text, the same errors.** The tests compare with what cargo prints for the same file, including the line and column of an error.
+- **A type without the derive is refused** when the program is built, as is an attribute that names a function you do not have.
+- A `&str` in a struct can be written but not read: use `String`. `to_writer`, `from_reader` and `Error::custom` are not there yet, and an enum with a `tag` is not read from a list.
+- Decimal numbers are read exactly, as serde_json does with its `float_roundtrip` feature. Without that feature, serde_json can be off in the last digit.
+
 ## Scope and limits
 
 **Included:** a [package manager](packages.md), a formatter, a test runner, a shared build cache, and a standard library with files, processes, HTTP, sockets, threads, JSON, SHA-256, regular expressions and math. Clack can call C, and can build libraries that C and Python load.

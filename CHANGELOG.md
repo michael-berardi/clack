@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Added
+- **Typed JSON as in Rust:** `#[derive(Serialize, Deserialize)]` with the `#[serde(..)]` attributes, `serde_json::from_str`, `to_string`, `to_value` and the like, `serde_json::Value`, `Map` and `json!`. Output, error text, line and column are those of serde_json. Nothing has to be added to a project.
+- `T: Serialize` and `T: DeserializeOwned` as bounds, `impl Serialize` and `impl Deserialize` of your own, and `serialize_with`, `deserialize_with` and `with`.
+- `r#type` and other names that are words of the language.
 - **Patterns as in Rust:** structs (`P { a, b: x, .. }`, `P(a, b)`), patterns inside patterns, `|` at any depth, `name @ pattern`, `ref`, `ref mut`, `&x`, `[first, .., last]`, `..`, in parameters and in `for`; `matches!` with `|` and `if`.
 - `if let` and `while let` chains with `&&`; labelled `break` and `continue`, labelled blocks, `break value`; lifetimes are accepted.
 - A name bound by `match`, `let` or `for` through a `&` is a reference into what is there, so it can be returned or kept.
