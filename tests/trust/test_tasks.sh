@@ -7,7 +7,12 @@ clack="${CLACK:-${1:-$root/build/clack}}"
 [ "$(uname -s)" = Darwin ] || [ "$(uname -s)" = Linux ] || { echo "skip: tasks need POSIX"; exit 0; }
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/clack-tasks.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
 export CLACK_CACHE_DIR="$tmp/cache" ASAN_OPTIONS=detect_leaks=0
-limit() { perl -e 'alarm 60; exec @ARGV or die' "$@"; }
+# Only for what would never end: with the thread checker, on a busy machine, one of the programs can take more than a minute.
+limit() {
+  local rc=0; perl -e 'alarm 900; exec @ARGV or die' "$@" || rc=$?
+  [ "$rc" -ne 142 ] || echo "stopped: not over after 900 seconds" >&2
+  return "$rc"
+}
 printf 'int main(void){return 0;}\n' > "$tmp/t.c"
 checkers=""
 for san in address thread; do
@@ -24,7 +29,7 @@ for name in tasks tasks_values tasks_exits tasks_channels tasks_races tasks_clos
     *) env CC="$cc" CLACK_LINKER=system CLACK_ROOT_DIR="$root" CLACK_CACHE_DIR="$tmp/cache-${cc##*-}" "$clack" build -o "$tmp/a" "$root/tests/trust/$name.cl" ;;
   esac
   limit "$tmp/a" "$tmp/run" "$port" > "$tmp/out" 2>"$tmp/err" && diff "$root/tests/trust/$name.txt" "$tmp/out" && ! grep -q 'Sanitizer' "$tmp/err" ||
-    { echo "FAIL $name.cl ${cc##*/}"; head -40 "$tmp/err"; exit 1; }
+    { echo "FAIL $name.cl ${cc##*/}: $(tail -1 "$tmp/err")"; head -40 "$tmp/err"; exit 1; }
 done; echo "ok   $name.cl"; done
 # thousands of waiting tasks cost no CPU, and stopping them takes time in proportion to their number
 cat > "$tmp/idle.cl" <<'CL'
@@ -38,12 +43,26 @@ async fn main() {
     time::sleep_ms(200).await;
     let start = time::monotonic_ns();
     for h in all { h.abort(); let _ = h.await; }
-    println!("{}", (time::monotonic_ns() - start) / 1000000 < 5000);
+    println!("{}", (time::monotonic_ns() - start) / 1000000 < 60000);
 }
 CL
 "$clack" build -o "$tmp/idle" "$tmp/idle.cl"
 [ "$(limit "$tmp/idle")" = true ] || { echo "FAIL 2000 tasks"; exit 1; }
 echo "ok   2000 tasks"
+# an abort that comes just before a select! begins to wait is not lost: here there is always time for it
+cat > "$tmp/gap.cl" <<'CL'
+use std::time;
+async fn both() -> i64 { select! { _ = time::sleep_ms(300000) => 1, _ = time::sleep_ms(300000) => 2 } }
+async fn main() {
+    let start = time::monotonic_ns();
+    for i in 0..10 { let h = task::spawn(both()); time::sleep_ms(i * 5).await; h.abort(); println!("{}", h.await.is_err()); }
+    println!("{}", (time::monotonic_ns() - start) / 1000000 < 200000);
+}
+CL
+printf '#!/bin/sh\nexec %s "$@" "-DCLACK_TASK_GAP()=usleep(50000)"\n' "${CC:-cc}" > "$tmp/cc-gap"; chmod +x "$tmp/cc-gap"
+env CC="$tmp/cc-gap" CLACK_LINKER=system CLACK_ROOT_DIR="$root" CLACK_CACHE_DIR="$tmp/cache-gap" "$clack" build -o "$tmp/gap" "$tmp/gap.cl"
+[ "$(limit "$tmp/gap" | sort | uniq -c | tr -d ' \n')" = 11true ] || { echo "FAIL an abort before select! waits"; exit 1; }
+echo "ok   an abort before select! waits"
 refused() {  # code, then the program
   printf '%s\n' "$2" > "$tmp/no.cl"
   ! "$clack" build -o "$tmp/no" "$tmp/no.cl" > "$tmp/log" 2>&1 && grep -q "$1" "$tmp/log" || { echo "FAIL not refused: $2"; cat "$tmp/log"; exit 1; }

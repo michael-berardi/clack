@@ -18,7 +18,7 @@ async fn parse(s: String) -> Result<i64, AppErr> { let r: Result<i64, AppErr> = 
 async fn first<T: Clone + Display>(xs: &Vec<T>, ok: fn(&T) -> bool) -> Option<T> { let r = 'f: { for x in xs { if ok(x) { break 'f Some(x.clone()); } } None }; r }
 async fn retry<T, F: FnMut(i64) -> Option<T>>(mut f: F) -> T { let mut i = 0; loop { if let Some(x) = f(i) { break x; } i += 1; } }
 fn long(s: &String) -> bool { s.len() > 1 }
-async fn race<T: Clone + Send>(a: T, b: T) -> T { select! { _ = std::time::sleep_ms(1) => a, _ = std::time::sleep_ms(3000) => b } }
+async fn race<T: Clone + Send>(a: T, b: T) -> T { select! { _ = std::time::sleep_ms(1) => a, _ = std::time::sleep_ms(300000) => b } }
 async fn fan<T: Clone + Debug, R: Debug>(xs: Vec<T>, f: fn(T) -> R) -> Vec<R> { let mut hs = Vec::new(); for x in xs { hs.push(thread::spawn(move || f(x))); } hs.into_iter().map(|h| h.join().unwrap()).collect() }
 struct Own { v: Vec<i64> } impl Own { fn kept(self) -> Box<dyn Fn(usize) -> i64> { Box::new(move |i| { let (a, _) = join!(async { self.v[i] }, async { 1 }); a }) } }
 struct Holds { tx: mpsc::Sender<i64> }
@@ -53,6 +53,6 @@ async fn main() {
     // a task in a closure that is kept takes only what it uses, and an arm of join! lends it
     let base = vec![1, 2, 3]; { let lent: Box<dyn Fn(usize) -> i64> = Box::new(|i| { let (a, b) = join!(async { base[i] }, async { base.len() }); a + b as i64 }); println!("{} {}", lent(0), lent(1)); } println!("{:?}", base);
     let s = "a".to_string(); let once: Box<dyn FnOnce() -> task::JoinHandle<String>> = Box::new(move || task::spawn(async move { s })); println!("{:?}", once().await);
-    let (tx, mut rx) = mpsc::unbounded_channel::<i64>(); let f: Box<dyn Fn(i64)> = Box::new(move |i| { select! { _ = std::time::sleep_ms(3000) => {}, _ = async { let _ = tx.send(i * k); } => {} } }); f(1); f(2); drop(f); while let Some(x) = rx.recv().await { println!("{}", x); }
+    let (tx, mut rx) = mpsc::unbounded_channel::<i64>(); let f: Box<dyn Fn(i64)> = Box::new(move |i| { select! { _ = std::time::sleep_ms(300000) => {}, _ = async { let _ = tx.send(i * k); } => {} } }); f(1); f(2); drop(f); while let Some(x) = rx.recv().await { println!("{}", x); }
     println!("{}", Own { v: vec![4, 5] }.kept()(1));
 }

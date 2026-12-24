@@ -32,7 +32,7 @@ async fn main() {
     let (mut hub, mut rx) = Hub::new(); hub.send(Pair { a: 1.5, b: true }).await; println!("{:?} {}", rx.recv().await, hub.sent);
     println!("{:?}", Later::new(vec![1, 2]).get().await);
     let (a, b) = join!(late(1, 3), late("z".to_string(), 1)); println!("{} {}", a, b);
-    println!("{:?}", task::timeout(5, late(1, 2000)).await); println!("{:?}", task::timeout(2000, late(Pair { a: 1, b: 1 }, 1)).await);
+    println!("{:?}", task::timeout(5, late(1, 300000)).await); println!("{:?}", task::timeout(300000, late(Pair { a: 1, b: 1 }, 1)).await);
     select! { x = late(3, 1) => println!("sel {}", x), y = late("never".to_string(), 3000) => println!("{}", y) }
     let (w, mut r) = watch::channel(Pair { a: 0, b: 0 }); w.send(Pair { a: 3, b: 4 }).unwrap(); r.changed().await.unwrap(); println!("{:?}", r.borrow());
     let (b1, mut b2) = broadcast::channel::<Pair<i64, i64>>(4); b1.send(Pair { a: 5, b: 6 }).unwrap(); println!("{:?}", b2.recv().await);

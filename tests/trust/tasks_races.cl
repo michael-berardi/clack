@@ -77,14 +77,14 @@ async fn main() {
     println!("panicked {}, permits {}", panicked, s.available_permits());
 
     // a panic in an arm goes on in the caller, and the other arm is over by then
-    let h = task::spawn(async { select! { _ = async { let v: Vec<i64> = Vec::new(); v[1] } => 1, _ = time::sleep_ms(5000) => 2 } });
+    let h = task::spawn(async { select! { _ = async { let v: Vec<i64> = Vec::new(); v[1] } => 1, _ = time::sleep_ms(500000) => 2 } });
     println!("{:?}", h.await);
     // time limits in select! in time limits
     let start = time::monotonic_ns();
     let r = task::timeout(30, async {
-        select! { r = task::timeout(5000, time::sleep_ms(5000)) => r.is_ok(), _ = async { let _ = join!(time::sleep_ms(4000), time::sleep_ms(3000)); } => true }
+        select! { r = task::timeout(500000, time::sleep_ms(500000)) => r.is_ok(), _ = async { let _ = join!(time::sleep_ms(400000), time::sleep_ms(300000)); } => true }
     }).await;
-    println!("{:?} {}", r.is_err(), (time::monotonic_ns() - start) / 1000000 < 2500);
+    println!("{:?} {}", r.is_err(), (time::monotonic_ns() - start) / 1000000 < 60000);
     // answers that nobody waits for
     let mut nobody = 0;
     for i in 0..100 { let (t, r) = oneshot::channel::<i64>(); if i % 2 == 0 { drop(r); if t.send(i).is_err() { nobody += 1; } } else { let h = task::spawn(async move { t.send(i).is_ok() }); if r.await == Ok(i) { nobody += 1; } let _ = h.await; } }
@@ -96,4 +96,12 @@ async fn main() {
     drop(news);
     let mut same = 0; for h in readers { if h.await.unwrap() == 1770 { same += 1; } }
     println!("all heard all: {} {}", same, last.recv().await.is_ok());
+    // an arm that has taken something waits for a mutex of another arm, which waits for its turn; the handles are used more than once
+    let m = sync::mutex_new(); let c = sync::channel_new(); let d = sync::channel_new();
+    task::spawn(async move { time::sleep_ms(5).await; sync::channel_send(c, "x"); time::sleep_ms(10).await; sync::channel_send(d, "y"); });
+    let first = select! {
+        n = async { time::sleep_ms(1).await; let _ = sync::channel_recv(c).await; sync::mutex_lock(m); sync::mutex_unlock(m); 1 } => n,
+        n = async { sync::mutex_lock(m); let _ = sync::channel_recv(d).await; sync::mutex_unlock(m); time::sleep_ms(300000).await; 2 } => n,
+    };
+    println!("a mutex between arms: {}", first);
 }

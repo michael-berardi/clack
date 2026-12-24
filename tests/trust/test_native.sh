@@ -27,6 +27,20 @@ printf 'run 0 y\ntimed 0 y\nshell 0\npipe y\nwait 0\nsignal 130\nstatus 7\n' > "
 "$tmp/pipes" | diff "$tmp/want" - && echo "ok   commands with a pipe"
 (trap '' PIPE; "$tmp/pipes") | diff "$tmp/want" - && echo "ok   the same when the program was started with SIGPIPE ignored"
 
+# A program that is started does not hold open what another one reads from: that one sees the end of its input.
+cat > "$tmp/two.cl" <<'CL'
+use std::process;
+fn main() {
+    let a = process::pipe_spawn("/bin/cat", Vec::new(), ""); let b = process::pipe_spawn("/bin/cat", Vec::new(), "");
+    process::pipe_close_stdin(a);
+    println!("{}", process::pipe_wait(a));
+    process::pipe_kill(b);
+}
+CL
+"$clack" build -o "$tmp/two" "$tmp/two.cl" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
+[ "$(perl -e 'alarm 120; exec @ARGV' "$tmp/two" 2>/dev/null)" = 0 ] || { echo "FAIL the end of the input never came"; exit 1; }
+echo "ok   two commands with pipes"
+
 # A release binary names neither the cache, nor the folder of the project, nor the user.
 mkdir -p "$tmp/home/proj/src" "$tmp/home/proj/csrc" "$tmp/home/cache"
 cat > "$tmp/home/proj/clack.toml" <<'T'

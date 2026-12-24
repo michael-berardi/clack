@@ -645,6 +645,8 @@ static bool shared_way(const char *t) {
 /* Of two branches with references of one kind, the type that says more; of a `&` and a `&mut`, the `&`. One that never ends (`!`) says
  * nothing about the other. */
 static bool two_texts(char *a,char *b) { return a && b && ((!strcmp(a,"&String") && !strcmp(b,"&str")) || (!strcmp(a,"&str") && !strcmp(b,"&String"))); }  /* a `&String` and a `&str` */
+/* A name that a pattern gives through a `&` is seen here as what it refers to: next to a real `&` to the same it is one as well. */
+static bool also_ref(const Expr *e,char *t,char *other) { return t && other && *t!='&' && *other=='&' && strncmp(other,"&mut ",5) && eq(deref(other),t) && refers(e); }
 static char *joined(Sema *s,char *a,char *b) {
     if (eq(b,"!")) return a;
     if (two_texts(a,b)) return "&str";
@@ -1785,6 +1787,14 @@ static bool writable(Sema *s,Expr *e) {
     Item *c=named_const(s,e,ename(e));
     return c && c->kind==ITEM_STATIC;
 }
+/* A variable, or a part of one, that was not made with `mut`. What the compiler writes itself has names of its own. */
+static bool never_mut(Sema *s,Expr *e) {
+    Expr *root=e; while (root && (root->kind==EXPR_FIELD || root->kind==EXPR_INDEX)) root=root->lhs?root->lhs:root->callee;
+    if (!root || (root->kind!=EXPR_IDENT && root->kind!=EXPR_PATH) || root->path_len>1 || root->names_item) return false;
+    const char *n=ename(root); if (!n || strchr(n,'\'') || strchr(n,'%')) return false;
+    for (Binding *b=s->env;b;b=b->next) if (eq(b->name,n)) return !writable(s,e);
+    return false;
+}
 /* The other arms of such a match share what the closure gives; only what is put around that is new. */
 static void known_later(Expr *e) {
     if (!e || e->resolved_type) return;
@@ -1820,6 +1830,8 @@ static char *infer(Sema *s,Expr *e) {
         a=visit(s,operand(e));
         if (e->op==TOK_AMP && e->is_mut_ref && behind_shared(s,operand(e)))
             error(s,"CL3008",e->span,"cannot be changed through a shared reference","A &mut needs a mutable reference all the way.");
+        else if (e->op==TOK_AMP && e->is_mut_ref && !s->too_deep && never_mut(s,operand(e)))
+            error(s,"CL3008",e->span,"`&mut` of what is not `mut`","Use let mut or a mutable reference.");
         if (e->op==TOK_AMP) return wrap(s,e->is_mut_ref?"&mut ":"&",a,"");
         if (e->op==TOK_STAR && a==ADDRESS) { clack_no_star(s->d,e); return "_"; }
         if (e->op==TOK_STAR) return deref(a);
@@ -1944,6 +1956,7 @@ static char *infer(Sema *s,Expr *e) {
         if (!e->else_branch) return "()";
         if (integer(b) && gives_literal(e->then_branch) && !gives_literal(e->else_branch)) { check_type(s,e->then_branch,b,a); return b; }
         if (b && *b=='&' && !eq(a,b) && integer(deref(b)) && lent_literal(s,e->then_branch,b)) a=e->then_branch->resolved_type;
+        if (also_ref(e->then_branch,a,b)) a=b;
         if (!two_texts(a,b)) check_type(s,e->else_branch,a,b);
         return joined(s,a,b);
     case EXPR_MATCH: {
@@ -1964,6 +1977,8 @@ static char *infer(Sema *s,Expr *e) {
             }
             open&=!integer(body) || gives_literal(arm->body);
             if (*body=='&' && *b=='&' && !eq(b,body) && integer(deref(body))) { bool all=true; for (int k=0;k<i;k++) all&=lent_literal(s,e->arms[k].body,body); if (all) b=body; }
+            bool lent=*body=='&' && *b!='&' && *b!='!'; for (int k=0;k<i && lent;k++) lent=eq(e->arms[k].body->resolved_type,"!") || also_ref(e->arms[k].body,b,body);
+            if (lent) b=body;
             if (!two_texts(b,body)) check_type(s,arm->body,b,body);
             b=joined(s,b,body);
             s->env=save;

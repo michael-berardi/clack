@@ -54,6 +54,9 @@
 - `to_uppercase` and `to_lowercase` change every letter that has another case. They changed only a to z. `to_upper` and `to_lower` still do.
 
 ### Fixed
+- An abort that came just before a `select!` began to wait was lost, and the task went on until one of its arms was over.
+- A program started with `process::pipe_spawn` held the pipes of those started before it, so that they never saw the end of their input.
+- A handle such as `sync::mutex_new()` can be used more than once in a task.
 - A closure or a function that gave `v.iter()` of something behind a `&` could read memory that was no longer there.
 - `?` in a closure or an `async` block converts the error with `From` where only the end of the block says its type. It gave the unconverted error.
 - `return Ok(true)` in a function that returns a `Result<i64, _>` is refused. It gave `Ok(1)`.
