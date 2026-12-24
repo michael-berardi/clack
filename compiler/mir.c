@@ -23,12 +23,15 @@ static Item *struct_at(const SemaProgram *s,int i) { return i<s->struct_count?s-
 static Item *enum_at(const SemaProgram *s,int i) { return i<s->struct_count?NULL:s->all_enums[i-s->struct_count]; }
 typedef struct Scope { int id; struct Scope *prev; } Scope;
 typedef struct Loop { int head,exit; Scope *scope; struct Loop *outer; } Loop;
+/* The body of a closure that is written out where it is used: `return` and `?` in it go to its end, with its value. */
+typedef struct Here { int dst,end; Scope *scope; TypeExpr *ret; } Here;
 typedef struct {
     Arena *a;
     const SemaProgram *s;
     MirFunc *f;
     Scope *scope;
     Loop *loop;
+    Here *here;
     int b;
     DiagList *d;
     TypeExpr *want;  /* the declared type of the place the next expression goes to; NULL where nothing is declared */
@@ -216,6 +219,7 @@ static bool complete(TypeExpr *t) {
     return true;
 }
 /* Whether a value of this type is copied, not moved: 1 or 0, and -1 where that is not known. */
+static int number_width(const char *t);
 static int copied(Lower *l,TypeExpr *t) {
     if (!t || t->kind==TY_INFER || eq(t->name,"_")) return -1;
     if (t->kind==TY_REF) return !t->is_mut;
@@ -226,6 +230,7 @@ static int copied(Lower *l,TypeExpr *t) {
         return all;
     }
     if (t->kind!=TY_NAMED) return -1;
+    if (number_width(t->name) || eq(t->name,"bool") || eq(t->name,"char") || eq(t->name,"()")) return 1;
     if (eq(t->name,"String") || eq(t->name,"Vec") || eq(t->name,"Map")) return 0;
     NAMED(i,l->s->types,t->name) {
         Item *it=type_at(l->s,i);
@@ -466,8 +471,17 @@ static void changes(Lower *l,Expr *place,bool followed) {
     if (on==REACH_SHARED) refuse(l,place,true);
     else if (on==REACH_UNKNOWN) refuse(l,place,false);
 }
+/* An option, a result or a tuple of what is copied is copied itself. */
+static bool is_copied(Lower *l,int id) {
+    MirLocal *v=&l->f->locals[id];
+    if (v->is_copy || v->is_linear || l->f->ast_item->generic_count) return v->is_copy;
+    TypeExpr *t=v->full;
+    if (t && (t->kind==TY_TUPLE || eq(t->name,"Option") || eq(t->name,"Result")) && copied(l,t)==1) v->is_copy=true;
+    return v->is_copy;
+}
 static void transfer(Lower *l,int dst,int src,Expr *e) {
     if (!open_block(l) || src<0) return;
+    is_copied(l,src);
     MirLocal *v=&l->f->locals[src];
     if (dst>=0 && !l->f->locals[dst].refs) l->f->locals[dst].refs=v->refs;
     if (dst>=0 && v->view && v->is_copy) l->f->locals[dst].view=true;
@@ -495,6 +509,13 @@ static void finish(Lower *l,int value,Expr *e) {
     for (int i=0;i<f->ensures_count;i++) emit(l,MIR_ENSURE,-1,value,-1,f->ensures_clauses[i]);
     cleanup(l,NULL,value,e);
     MirBlock *b=&l->f->blocks[l->b]; b->term=TERM_RETURN; b->ret_local=value;
+}
+/* The value of a closure's body, given early. */
+static void finish_here(Lower *l,int value,Expr *e) {
+    if (!open_block(l)) return;
+    Here *h=l->here;
+    if (value>=0) transfer(l,h->dst,value,e); else emit(l,MIR_NOP,h->dst,-1,-1,e);
+    cleanup(l,h->scope,-1,e); jump(l,h->end);
 }
 static int lower(Lower *,Expr *);
 static int lower_value(Lower *,Expr *,TypeExpr *);
@@ -742,16 +763,22 @@ static void bind_pattern(Lower *l,Pattern *p,char *t,int value,Expr *e,bool mut)
             }
             bind_pattern(l,p->subpats[i],"_",field,e,mut);
         }
-        if (value>=0 && !l->f->locals[value].is_copy && !frozen_root(l,e)) {
+        if (value>=0 && !is_copied(l,value) && !frozen_root(l,e)) {
             if (p->sub_count) emit(l,MIR_MOVE,-1,value,-1,e);
             else emit(l,MIR_DROP,-1,value,-1,e);
         }
     }
 }
 static void discard(Lower *l,int v,Expr *e) {
-    if (v>=0 && open_block(l)) emit(l,l->f->locals[v].is_copy?MIR_NOP:MIR_DROP,-1,v,-1,e);
+    if (v>=0 && open_block(l)) emit(l,is_copied(l,v)?MIR_NOP:MIR_DROP,-1,v,-1,e);
 }
 static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
+    if (e->here) {
+        Here *up=l->here; Loop *loop=l->loop; if (e->closure_ret) want=e->closure_ret;
+        int dst=temp(l,e); Here h={dst,block(l),l->scope,want}; l->here=&h; l->loop=NULL;
+        e->here=false; int r=lower_block(l,e,want); e->here=true;
+        finish_here(l,r,e); l->here=up; l->loop=loop; l->b=h.end; return dst;
+    }
     Scope *outer=l->scope;
     for (int i=0;i<e->stmt_count && open_block(l);i++) {
         Stmt *st=e->stmts[i]; if (!st) continue;
@@ -771,7 +798,7 @@ static int lower_block(Lower *l,Expr *e,TypeExpr *want) {
     if (r>=0 && open_block(l)) {
         int dst=temp(l,e); transfer(l,dst,r,e->tail_expr); r=dst;
     }
-    cleanup(l,outer,-1,e); l->scope=outer;
+    if (!e->loose) { cleanup(l,outer,-1,e); l->scope=outer; }
     return r;
 }
 static int lower_if(Lower *l,Expr *e,bool logical,TypeExpr *want) {
@@ -787,7 +814,8 @@ static int lower_if(Lower *l,Expr *e,bool logical,TypeExpr *want) {
         if (logical && (e->op==TOK_ANDAND)==(k!=0)) emit(l,MIR_CONST_BOOL,dst,-1,-1,e)->int_val=k==0;
         else {
             if (logical) arm=e->rhs;
-            int v=lower_value(l,arm,logical?NULL:want);
+            Scope *outer=l->scope; int v=lower_value(l,arm,logical?NULL:want);
+            if (logical) { cleanup(l,outer,v,arm); l->scope=outer; }
             if (v<0 && open_block(l)) emit(l,MIR_NOP,dst,-1,-1,e);
             else transfer(l,dst,v,arm);
         }
@@ -799,6 +827,7 @@ static int lower_match(Lower *l,Expr *e,TypeExpr *want) {
     Expr *scrut=e->cond?e->cond:e->lhs;
     scrut=lend(l,scrut);
     int v=lower(l,scrut);
+    if (e->as_result && v>=0) { TypeExpr *t=behind_refs(full_type(l,v)); if (t && eq(t->name,"Result")) e->arms=e->as_result; }
     int dst=temp(l,e), end=block(l);
     if (want && want->kind==TY_REF && complete(want)) typed(l,dst,want);
     bool names=false;
@@ -863,7 +892,7 @@ static int lower_loop(Lower *l,Expr *e) {
         it=lower(l,iter);
         if (e->kind==EXPR_FOR && it>=0 && open_block(l) && !l->f->ast_item->generic_count) {
             Reach on=clack_reach(e->for_iter);
-            if (on==REACH_UNKNOWN) refuse(l,e->for_iter,false);
+            if (on==REACH_UNKNOWN && !e->by_ref) refuse(l,e->for_iter,false);
             else if (on==REACH_SHARED && !shared_first(e->for_iter)) refuse(l,e->for_iter,true);  /* the elements would be lent with `&mut` */
         }
         /* With a `&mut` in each element the loop hands those out, so it takes the list. Any other list stays lent while the loop runs
@@ -912,7 +941,7 @@ static int lower_loop(Lower *l,Expr *e) {
         int more=local(l,NULL,"bool",e->span,false,false);
         emit(l,MIR_NOP,more,it,-1,e)->str_val="has_next";
         branch(l,more,NULL,body,exit);
-    } else if (e->cond) { int c=lower(l,e->cond); branch(l,c,e->cond,body,exit); }
+    } else if (e->cond) { Scope *outer=l->scope; int c=lower(l,e->cond); cleanup(l,outer,c,e->cond); l->scope=outer; branch(l,c,e->cond,body,exit); }
     else jump(l,body);
     l->b=body;
     if (!range_for && e->for_var) {
@@ -923,8 +952,10 @@ static int lower_loop(Lower *l,Expr *e) {
             TypeExpr *both=new_type(l,TY_TUPLE,NULL,NULL);
             both->args=arena_alloc(l->a,2*sizeof(*both->args)); both->arg_count=2;
             both->args[0]=new_type(l,TY_NAMED,"String",NULL); both->args[1]=map->args[1];
+            if (e->by_ref && all->kind==TY_REF) for (int i=0;i<2;i++) both->args[i]=new_type(l,TY_REF,NULL,both->args[i]);  /* references to them */
             typed(l,fv,both);
         }
+        else if (e->by_ref && all && all->kind==TY_REF && !all->is_mut) typed(l,fv,new_type(l,TY_REF,NULL,or_unsaid(l,element_type(l,all))));
         else if (binds_copies(l,e->for_iter)) { next->bin_op=TOK_AMP; all=behind_refs(all); seen_through(l,fv,all?element_type(l,all):NULL,e->for_iter); }
         else if (all) typed(l,fv,part_of(l,all,element_type(l,all)));
     }
@@ -1404,6 +1435,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
             path=all;
         }
         const char *t=path?clack_library_type(path):NULL;
+        if (eq(n,"%partial_cmp")) typed(l,dst,container_of(l,"Option",new_type(l,TY_NAMED,"Ordering",NULL),NULL));
         TypeExpr *r=t?spelled(l,t):NULL,*other=new_type(l,TY_INFER,LIBRARY,NULL);
         /* Only a Json matters: it is changed through a `&` as well. Of the rest it is enough that there is no reference in it. */
         if (r && r->arg_count && eq(r->args[0]->name,"Json")) r=container_of(l,r->name,r->args[0],r->arg_count>1?other:NULL);
@@ -1548,7 +1580,9 @@ static int lower_any(Lower *l,Expr *e) {
     case EXPR_IF: return lower_if(l,e,false,want);
     case EXPR_MATCH: return lower_match(l,e,want);
     case EXPR_WHILE: case EXPR_LOOP: case EXPR_FOR: return lower_loop(l,e);
-    case EXPR_RETURN: x=lower_value(l,operand(e),l->f->ast_item->ret_type); finish(l,x,e); return -1;
+    case EXPR_RETURN:
+        if (l->here) { x=lower_value(l,operand(e),l->here->ret); finish_here(l,x,e); return -1; }
+        x=lower_value(l,operand(e),l->f->ast_item->ret_type); finish(l,x,e); return -1;
     case EXPR_CONTINUE: case EXPR_BREAK:
         if (l->loop) {
             cleanup(l,l->loop->scope,-1,e);
@@ -1619,12 +1653,13 @@ static int lower_any(Lower *l,Expr *e) {
             int ok=block(l),err=block(l);
             branch(l,-1,NULL,ok,err); l->b=err;
             /* What leaves the function is `None` or the error, never what the good value would have referred to. */
-            TypeExpr *all=behind_refs(full_type(l,x)),*back=l->f->ast_item->ret_type; Seen seen={.n=0},more={.n=0};
+            TypeExpr *all=behind_refs(full_type(l,x)),*back=l->here?l->here->ret:l->f->ast_item->ret_type; Seen seen={.n=0},more={.n=0};
             bool bare=x>=0 && !l->f->locals[x].is_linear && ((all && all->kind==TY_NAMED && (eq(all->name,"Option") ||
                 (eq(all->name,"Result") && all->arg_count>1 && !type_refs(l->s,all->args[1],&seen)))) || (back && !type_refs(l->s,back,&more)));
             int out=x;
             if (bare) { out=local(l,NULL,"_",e->span,false,false); emit(l,MIR_NOP,out,-1,-1,e); }
-            finish(l,out,e); l->b=ok;
+            if (l->here) finish_here(l,out,e); else finish(l,out,e);
+            l->b=ok;
         }
         if (e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref) changes(l,operand(e),false);
         MirOp op=e->op==TOK_AMP?(e->is_mut_ref?MIR_BORROW_MUT:MIR_BORROW_SHARED):MIR_UNOP;
@@ -1671,6 +1706,18 @@ static int lower_any(Lower *l,Expr *e) {
     case EXPR_UNSAFE: l->f->unsafe_count++; emit(l,MIR_UNSAFE_MARK,-1,-1,-1,e);
         if (e->stmt_count || e->tail_expr) return lower_block(l,e,want);
         return lower_value(l,e->then_branch?e->then_branch:operand(e),want);
+    case EXPR_SORT: {  /* two elements at a time are looked at, as often as it takes, while the list is lent */
+        x=lower(l,e->lhs); if (!open_block(l)) return -1;
+        Scope *save=l->scope; int head=block(l),body=block(l),exit=block(l); Here *here=l->here;
+        jump(l,head); l->b=head; emit(l,MIR_NOP,-1,x,-1,e)->str_val="loop_head";
+        int more=local(l,NULL,"bool",e->span,false,false); emit(l,MIR_NOP,more,x,-1,e)->str_val="has_next";
+        branch(l,more,NULL,body,exit); l->b=body;
+        for (int i=0;i<2;i++) {
+            int one=local(l,e->arms[i].pat->name,"_",e->span,false,false); emit(l,MIR_NOP,one,x,-1,e)->str_val="next";
+            typed(l,one,new_type(l,TY_REF,NULL,or_unsaid(l,element_type(l,full_type(l,x)))));
+        }
+        lower(l,e->rhs); jump(l,head); l->here=here; l->b=exit; l->scope=save; return -1;
+    }
     case EXPR_CLOSURE:
         dst=temp(l,e); emit(l,MIR_NOP,dst,-1,-1,e)->str_val="closure"; return dst;
     case EXPR_ARRAY_LIT: case EXPR_ARRAY_REPEAT: case EXPR_TUPLE: case EXPR_STRUCT_LIT: {

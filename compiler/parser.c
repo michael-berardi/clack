@@ -268,10 +268,36 @@ static bool cast_arguments(Parser *p) {
     }
 }
 
+/* `Fn(A) -> B`, also with `impl` or `dyn` before it and `+ Send` and the like after it: what a closure is. */
+static bool closure_type_ahead(Parser *p) {
+    int i = kind(p) == TOK_IMPL || text_is(look(p, 0), "dyn");
+    while (look(p, i)->kind == TOK_IDENT && look(p, i + 1)->kind == TOK_COLONCOLON) i += 2;
+    const Token *t = look(p, i);
+    return (text_is(t, "Fn") || text_is(t, "FnMut") || text_is(t, "FnOnce")) && look(p, i + 1)->kind == TOK_LPAREN;
+}
+static TypeExpr *closure_type(Parser *p, TypeExpr *ty) {
+    bool more = kind(p) == TOK_IMPL || text_is(look(p, 0), "dyn");
+    if (more) take(p);
+    while (look(p, 1)->kind == TOK_COLONCOLON) { take(p); take(p); }
+    ty->kind = TY_FN; ty->name = text(p, take(p));
+    expect(p, TOK_LPAREN);
+    while (kind(p) != TOK_RPAREN) {
+        TypeExpr *arg = parse_type(p);
+        APPEND(p, ty->args, ty->arg_count, arg);
+        if (!eat(p, TOK_COMMA)) break;
+    }
+    expect(p, TOK_RPAREN);
+    if (eat(p, TOK_ARROW)) ty->inner = parse_type(p);
+    while (more && eat(p, TOK_PLUS)) take(p);
+    return ty;
+}
 static TypeExpr *type_inner(Parser *p, bool cast) {
     enter(p);
     TypeExpr *ty = NEW(p, TypeExpr);
     Span start = here(p);
+    if (closure_type_ahead(p)) {
+        closure_type(p, ty); ty->span = through(p, start); --p->depth; return ty;
+    }
     if (kind(p) == TOK_AMP || kind(p) == TOK_ANDAND) {
         if (!eat(p, TOK_AMP)) split_token(p, TOK_AMP);
         ty->kind = TY_REF;
@@ -314,10 +340,12 @@ static TypeExpr *parse_type(Parser *p) { return type_inner(p, false); }
 
 /* Stage-0 retains parameter names; parse and validate bounds even though the
  * public AST has no separate nodes for them or for where predicates. */
-static void bounds(Parser *p) {
+static TypeExpr *bounds(Parser *p) {  /* gives the one that says which closure it is */
+    TypeExpr *closure = NULL;
     do {
         eat(p, TOK_QUESTION);
-        parse_type(p);
+        TypeExpr *one = parse_type(p);
+        if (one->kind == TY_FN && one->name) closure = one;
         if (eat(p, TOK_LPAREN)) {
             while (kind(p) != TOK_RPAREN) {
                 parse_type(p);
@@ -327,6 +355,12 @@ static void bounds(Parser *p) {
             if (eat(p, TOK_ARROW)) parse_type(p);
         }
     } while (eat(p, TOK_PLUS));
+    return closure;
+}
+static void named_closure(Parser *p, Item *it, const char *name, TypeExpr *closure) {
+    if (!closure) return;
+    TypeExpr *named = NEW(p, TypeExpr); *named = *closure; named->inner = closure; named->name = (char *)name;
+    APPEND(p, it->closures, it->closure_count, named);
 }
 static void generics(Parser *p, Item *it) {
     if (!eat(p, TOK_LT)) return;
@@ -334,18 +368,18 @@ static void generics(Parser *p, Item *it) {
         eat(p, TOK_CONST);
         char *param = name(p);
         APPEND(p, it->generics, it->generic_count, param);
-        if (eat(p, TOK_COLON)) bounds(p);
+        if (eat(p, TOK_COLON)) named_closure(p, it, param, bounds(p));
         if (eat(p, TOK_EQ)) parse_type(p);
         if (!eat(p, TOK_COMMA)) break;
     }
     close_angle(p);
 }
-static void where_clause(Parser *p) {
+static void where_clause(Parser *p, Item *it) {
     if (!eat(p, TOK_WHERE)) return;
     do {
-        parse_type(p);
+        TypeExpr *of = parse_type(p);
         expect(p, TOK_COLON);
-        bounds(p);
+        named_closure(p, it, of->name ? of->name : "", bounds(p));
     } while (eat(p, TOK_COMMA) && is_name(kind(p)));
 }
 
@@ -403,6 +437,8 @@ static Pattern *pattern(Parser *p) {
     enter(p);
     Pattern *pat = NEW(p, Pattern);
     pat->span = here(p);
+    for (; kind(p) == TOK_AMP || kind(p) == TOK_ANDAND; take(p)) pat->refs += kind(p) == TOK_AMP ? 1 : 2;
+    if (pat->refs && kind(p) == TOK_MUT) take(p);
     eat(p, TOK_REF);
     pat->is_mut = eat(p, TOK_MUT);
     switch (kind(p)) {
@@ -775,10 +811,16 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
 
 static Expr *closure(Parser *p, bool allow_struct) {
     Expr *e = node(p, EXPR_CLOSURE, here(p));
+    if (kind(p) == TOK_IDENT) { take(p); e->moves = true; }
     if (!eat(p, TOK_OROR)) {
         expect(p, TOK_PIPE);
         while (kind(p) != TOK_PIPE) {
-            Param param = parameter(p, true);
+            Param param = {.span = here(p)};
+            param.pat = pattern(p);
+            param.refs = param.pat->refs;
+            param.name = param.pat->name;
+            if (eat(p, TOK_COLON)) param.type = parse_type(p);
+            param.span = through(p, param.span);
             APPEND(p, e->closure_params, e->closure_param_count, param);
             if (!eat(p, TOK_COMMA)) break;
         }
@@ -786,8 +828,6 @@ static Expr *closure(Parser *p, bool allow_struct) {
     }
     if (eat(p, TOK_ARROW)) e->closure_ret = parse_type(p);
     e->rhs = expr_bp(p, 0, allow_struct);
-    e->then_branch = e->rhs;
-    e->tail_expr = e->rhs;
     return finish(p, e);
 }
 
@@ -949,7 +989,9 @@ static Expr *prefix(Parser *p, bool allow_struct) {
         }
         break;
     case TOK_IDENT: case TOK_OLD: case TOK_NEW_KW: case TOK_SELF_LOWER:
-    case TOK_SELF_UPPER: case TOK_COLONCOLON: return path_expr(p, allow_struct);
+    case TOK_SELF_UPPER: case TOK_COLONCOLON:
+        if (text_is(t, "move") && (look(p, 1)->kind == TOK_PIPE || look(p, 1)->kind == TOK_OROR)) return closure(p, allow_struct);
+        return path_expr(p, allow_struct);
     case TOK_LPAREN: return tuple(p);
     case TOK_LBRACKET: return array(p);
     case TOK_LBRACE: return block(p);
@@ -1013,6 +1055,7 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         if (eat(p, TOK_COLONCOLON)) {
             TypeExpr args = {0};
             type_args(p, &args);
+            if (args.arg_count) e->turbofish = args.args[0];
         }
         if (eat(p, TOK_LPAREN)) {
             e->kind = EXPR_METHOD_CALL;
@@ -1077,8 +1120,22 @@ static bool visibility(Parser *p) {
     }
     return true;
 }
+/* A function that takes a closure is written out where it is called. There every type is known, so its type parameters are left open. */
+static void with_closures(Parser *p, Item *it, int first_type) {
+    for (int i = 0; i < it->param_count; i++) {
+        TypeExpr *t = it->params[i].type;
+        while (t && t->kind == TY_REF) t = t->inner;
+        for (int k = 0; t && t->kind == TY_NAMED && k < it->closure_count; k++) if (!strcmp(t->name, it->closures[k]->name)) { *t = *it->closures[k]->inner; break; }
+        if (t && t->kind == TY_FN && t->name) it->takes_closure = true;
+    }
+    if (!it->takes_closure) return;
+    for (int i = first_type; i < p->module->type_count; i++) for (int k = 0; k < it->generic_count; k++)
+        if (p->module->types[i]->kind == TY_NAMED && !strcmp(p->module->types[i]->name, it->generics[k])) { p->module->types[i]->kind = TY_INFER; p->module->types[i]->name = arena_strdup(p->arena, "_"); }
+    it->generic_count = 0;
+}
 static void function(Parser *p, Item *it) {
     it->kind = ITEM_FN;
+    int first_type = p->module->type_count;
     it->name = name(p);
     it->is_total |= p->module->default_total;
     it->is_never_panics |= p->module->default_never_panics;
@@ -1091,7 +1148,7 @@ static void function(Parser *p, Item *it) {
     }
     expect(p, TOK_RPAREN);
     if (eat(p, TOK_ARROW)) it->ret_type = parse_type(p);
-    where_clause(p);
+    where_clause(p, it);
     while (kind(p) == TOK_REQUIRES || kind(p) == TOK_ENSURES) {
         bool pre = take(p)->kind == TOK_REQUIRES;
         Expr *clause = braced_expr(p);
@@ -1099,6 +1156,7 @@ static void function(Parser *p, Item *it) {
         else APPEND(p, it->ensures_clauses, it->ensures_count, clause);
     }
     if (!eat(p, TOK_SEMI)) it->body = block(p);
+    with_closures(p, it, first_type);
 }
 
 static void fields(Parser *p, StructField **list, int *count, bool tuple_form) {
@@ -1128,18 +1186,18 @@ static void structure(Parser *p, Item *it) {
     it->kind = ITEM_STRUCT;
     it->name = name(p);
     generics(p, it);
-    where_clause(p);
+    where_clause(p, it);
     if (eat(p, TOK_SEMI)) return;
     bool tuple_form = eat(p, TOK_LPAREN);
     if (!tuple_form) expect(p, TOK_LBRACE);
     fields(p, &it->fields, &it->field_count, tuple_form);
-    if (tuple_form) { where_clause(p); expect(p, TOK_SEMI); }
+    if (tuple_form) { where_clause(p, it); expect(p, TOK_SEMI); }
 }
 static void enumeration(Parser *p, Item *it) {
     it->kind = ITEM_ENUM;
     it->name = name(p);
     generics(p, it);
-    where_clause(p);
+    where_clause(p, it);
     expect(p, TOK_LBRACE);
     while (kind(p) != TOK_RBRACE) {
         EnumVariant v = {.span = here(p)};
@@ -1194,7 +1252,7 @@ static void implementation(Parser *p, Item *it, bool trait) {
         it->name = it->target_type;
         if (eat(p, TOK_AS)) it->impl_alias = name(p);
     }
-    where_clause(p);
+    where_clause(p, it);
     members(p, &it->methods, &it->method_count, false);
 }
 
@@ -1271,7 +1329,7 @@ static Item *item(Parser *p, bool foreign) {
         it->name = name(p);
         generics(p, it);
         if (eat(p, TOK_COLON)) bounds(p);
-        where_clause(p);
+        where_clause(p, it);
         if (eat(p, TOK_EQ)) it->value_type = parse_type(p);
         expect(p, TOK_SEMI);
         break;

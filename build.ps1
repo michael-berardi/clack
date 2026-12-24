@@ -7,6 +7,7 @@ $Srcs = @(
   "$Root\compiler\diag.c",
   "$Root\compiler\lexer.c",
   "$Root\compiler\parser.c",
+  "$Root\compiler\closures.c",
   "$Root\compiler\sema.c",
   "$Root\compiler\mir.c",
   "$Root\compiler\verify.c",
