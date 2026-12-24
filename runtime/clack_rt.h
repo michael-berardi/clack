@@ -68,6 +68,9 @@ double fma(double, double, double); float fmaf(float, float, float);
 #include <math.h>
 #include <limits.h>
 #endif
+/* x.powi(n) as Rust has it: by squares, and not C's pow, which may give another last bit. */
+static inline double clack_powi(double x, int64_t n) { double r = 1; for (bool less = n < 0;; x *= x) { if (n % 2) r *= x; if (!(n /= 2)) return less ? 1 / r : r; } }
+static inline float clack_powif(float x, int64_t n) { float r = 1; for (bool less = n < 0;; x *= x) { if (n % 2) r *= x; if (!(n /= 2)) return less ? 1 / r : r; } }
 
 #ifdef _WIN32
 #define CLACK_EXPORT __declspec(dllexport)

@@ -333,6 +333,7 @@ impl u8 {
 }
 
 impl<N: Float__> N {
+    fn kind__(self) -> i64 { let odd: f64 = 16777217.0; if (odd as N) as f64 == odd { 0 } else { 32 } }  /* that number has no place in an f32, which has functions of its own that may differ in the last bit */
     pub fn fract(self) -> N { self - self.trunc() }
     pub fn signum(self) -> N { if self.is_nan() { self } else if self.is_sign_negative() { 0.0 - 1.0 } else { 1.0 } }
     pub fn copysign(self, x: N) -> N { if self.is_sign_negative() == x.is_sign_negative() { self } else { -self } }
@@ -341,22 +342,22 @@ impl<N: Float__> N {
     pub fn is_infinite(self) -> bool { !self.is_nan() && !self.is_finite() }
     pub fn recip(self) -> N { 1.0 / self }
     pub fn to_radians(self) -> N { self * (3.14159265358979323846264338327950288 / 180.0) }
-    pub fn to_degrees(self) -> N { self * (180.0 / 3.14159265358979323846264338327950288) }
-    pub fn log10(self) -> N { clack_std_pure_math(self as f64, 0.0, 1) as N }
-    pub fn log2(self) -> N { clack_std_pure_math(self as f64, 0.0, 2) as N }
+    pub fn to_degrees(self) -> N { self * 57.2957795130823208767981548141051703 }
+    pub fn log10(self) -> N { clack_std_pure_math(self as f64, 0.0, 1 + self.kind__()) as N }
+    pub fn log2(self) -> N { clack_std_pure_math(self as f64, 0.0, 2 + self.kind__()) as N }
     pub fn log(self, base: N) -> N { self.ln() / base.ln() }
-    pub fn ln_1p(self) -> N { clack_std_pure_math(self as f64, 0.0, 3) as N }
-    pub fn exp_m1(self) -> N { clack_std_pure_math(self as f64, 0.0, 4) as N }
-    pub fn exp2(self) -> N { clack_std_pure_math(self as f64, 0.0, 5) as N }
-    pub fn cbrt(self) -> N { clack_std_pure_math(self as f64, 0.0, 6) as N }
-    pub fn asin(self) -> N { clack_std_pure_math(self as f64, 0.0, 7) as N }
-    pub fn acos(self) -> N { clack_std_pure_math(self as f64, 0.0, 8) as N }
-    pub fn atan(self) -> N { clack_std_pure_math(self as f64, 0.0, 9) as N }
-    pub fn sinh(self) -> N { clack_std_pure_math(self as f64, 0.0, 10) as N }
-    pub fn cosh(self) -> N { clack_std_pure_math(self as f64, 0.0, 11) as N }
-    pub fn tanh(self) -> N { clack_std_pure_math(self as f64, 0.0, 12) as N }
-    pub fn atan2(self, x: N) -> N { clack_std_pure_math(self as f64, x as f64, 13) as N }
-    pub fn hypot(self, x: N) -> N { clack_std_pure_math(self as f64, x as f64, 14) as N }
+    pub fn ln_1p(self) -> N { clack_std_pure_math(self as f64, 0.0, 3 + self.kind__()) as N }
+    pub fn exp_m1(self) -> N { clack_std_pure_math(self as f64, 0.0, 4 + self.kind__()) as N }
+    pub fn exp2(self) -> N { clack_std_pure_math(self as f64, 0.0, 5 + self.kind__()) as N }
+    pub fn cbrt(self) -> N { clack_std_pure_math(self as f64, 0.0, 6 + self.kind__()) as N }
+    pub fn asin(self) -> N { clack_std_pure_math(self as f64, 0.0, 7 + self.kind__()) as N }
+    pub fn acos(self) -> N { clack_std_pure_math(self as f64, 0.0, 8 + self.kind__()) as N }
+    pub fn atan(self) -> N { clack_std_pure_math(self as f64, 0.0, 9 + self.kind__()) as N }
+    pub fn sinh(self) -> N { clack_std_pure_math(self as f64, 0.0, 10 + self.kind__()) as N }
+    pub fn cosh(self) -> N { clack_std_pure_math(self as f64, 0.0, 11 + self.kind__()) as N }
+    pub fn tanh(self) -> N { clack_std_pure_math(self as f64, 0.0, 12 + self.kind__()) as N }
+    pub fn atan2(self, x: N) -> N { clack_std_pure_math(self as f64, x as f64, 13 + self.kind__()) as N }
+    pub fn hypot(self, x: N) -> N { clack_std_pure_math(self as f64, x as f64, 14 + self.kind__()) as N }
     pub fn sin_cos(self) -> (N, N) { (self.sin(), self.cos()) }
     pub fn rem_euclid(self, x: N) -> N { let r = self % x; if r < 0.0 { r + x.abs() } else { r } }
     pub fn total_cmp(&self, x: &N) -> Ordering {
@@ -437,6 +438,7 @@ impl<T> Vec<T> {
     pub fn is_sorted_by<F: FnMut(&T, &T) -> bool>(&self, f: F) -> bool { let mut f = f; for i in 1..self.len() { if !f(&self[i - 1], &self[i]) { return false; } } true }
     pub fn is_sorted_by_key<K: PartialOrd, F: FnMut(&T) -> K>(&self, f: F) -> bool { let mut f = f; for i in 1..self.len() { let a = f(&self[i - 1]); let b = f(&self[i]); if !(a <= b) { return false; } } true }
     pub fn split_at_checked(&self, at: usize) -> Option<(&[T], &[T])> { if at <= self.len() { Some((&self[..at], &self[at..])) } else { None } }
+    pub fn split_by__<F: FnMut(&T) -> bool>(&self, f: F) -> Vec<&[T]> { let mut f = f; let mut all: Vec<&[T]> = Vec::new(); let mut from = 0; for i in 0..self.len() { if f(&self[i]) { all.push(&self[from..i]); from = i + 1; } } all.push(&self[from..]); all }
     pub fn splitn_by__<F: FnMut(&T) -> bool>(&self, most: usize, f: F) -> Vec<&[T]> { let mut f = f; let mut all: Vec<&[T]> = Vec::new(); if most == 0 { return all; } let mut from = 0; for i in 0..self.len() { if all.len() + 1 < most && f(&self[i]) { all.push(&self[from..i]); from = i + 1; } } all.push(&self[from..]); all }
     pub fn rsplitn_by__<F: FnMut(&T) -> bool>(&self, most: usize, f: F) -> Vec<&[T]> { let mut f = f; let mut all: Vec<&[T]> = Vec::new(); if most == 0 { return all; } let mut to = self.len(); let mut i = to; while i > 0 { i -= 1; if all.len() + 1 < most && f(&self[i]) { all.push(&self[i + 1..to]); to = i; } } all.push(&self[..to]); all }
     pub fn rsplit_by__<F: FnMut(&T) -> bool>(&self, f: F) -> Vec<&[T]> { self.rsplitn_by__(self.len() + 1, f) }
@@ -459,7 +461,6 @@ impl<T: Clone> Vec<T> {
     pub fn copy_within__(&mut self, from: usize, end: usize, over: usize, at: usize) { let to = if over > 1 { self.len() } else { end + over }; let part = self[from..to].to_vec(); let mut i = at; for x in part { self[i] = x; i += 1; } }
     pub fn join_one__(&self, with: &<T as Of__>::One) -> Vec<<T as Of__>::One> where T: Of__ { let mut out: Vec<<T as Of__>::One> = Vec::new(); for i in 0..self.len() { if i > 0 { out.push(with.clone()); } self[i].put__(&mut out); } out }
     pub fn join_list__(&self, with: &[<T as Of__>::One]) -> Vec<<T as Of__>::One> where T: Of__ { let mut out: Vec<<T as Of__>::One> = Vec::new(); for i in 0..self.len() { if i > 0 { out.extend_from_slice(with); } self[i].put__(&mut out); } out }
-    pub fn split_by__<F: FnMut(&T) -> bool>(&self, f: F) -> Vec<&[T]> { let mut f = f; let mut all: Vec<&[T]> = Vec::new(); let mut from = 0; for i in 0..self.len() { if f(&self[i]) { all.push(&self[from..i]); from = i + 1; } } all.push(&self[from..]); all }
     pub fn to_vec(&self) -> Vec<T> { self[..] }
     pub fn to_owned(&self) -> Vec<T> { self[..] }
     pub fn into_owned(self) -> Vec<T> { self }

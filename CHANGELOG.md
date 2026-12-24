@@ -59,6 +59,14 @@
 - `to_uppercase` and `to_lowercase` change every letter that has another case. They changed only a to z. `to_upper` and `to_lower` still do.
 
 ### Fixed
+- `let it = v.iter();` refers to `v` and copies nothing; before, it could copy the whole list, and a list of values with a `drop` was refused.
+- The elements of a list with a name for its iterator (`let it = v.iter(); for x in it { r = &x[0]; }`) and of the parts that `chunks` and `windows` give are where the list has them, and can be kept as long as it is there.
+- `std::fs::write` takes whatever is given as `impl AsRef<[u8]>`. `Source::new(v.into_iter())` works where the `impl` asks for `I: Iterator`. A private function of a package can be given to `std::thread::spawn` in it.
+- `&n` of a name that is a reference itself, kept where a `&&T` belongs (`list.push(&n)`, `Some(&n)`, a field, a tuple, a method that keeps it), is refused when `n` ends before it, as in Rust. It was accepted and read a variable that was gone.
+- `(a..b).rev()` that is boxed (`Box<dyn Iterator>`) or given to a function that takes `impl Iterator` goes from the end; it went from the front. `for x in` a `Box<dyn Iterator>` and `list.extend(it)` of any iterator are taken.
+- Numbers are Rust's to the last bit: `powi` multiplies instead of calling C's `pow`, and `tanh`, `atan`, `exp_m1` and the like of an `f32` are its own functions and no longer those of `f64`, rounded.
+- A socket or a pipe that is set to nonblocking says `WouldBlock` in a thread, too; there it waited, for ever if nothing came.
+- What has a `drop`, and so also an `Rc`, an `Arc` and a struct with one in it, is moved out of a field where a method takes it by value (`self.engine.run()`), where it goes into a list or a tuple (`vec![w.e]`), and out of a `Box<dyn FnOnce()>`. It was copied with everything in it, and what was then written to the copy was lost, without a word. A loop over a list behind a guard (`for k in cell.borrow().iter()`) went through such a copy, too. To use a field after it was moved is refused (`CL4003`).
 - `clack cache gc` during a build could take away the runtime that the build was about to link (`no such file or directory: ..libclack_rt.a`). It waits for the builds that use the cache now, and leaves the programs that `clack run` has started.
 - An arm of `join!` that reads a number which another arm changes is refused, as in Rust. It read the number as it had been before.
 - `v.iter().take(2).chain(w)` left out all of `w`; so did `take_while`, `map_while`, `scan` and `zip` before a `chain`.

@@ -289,7 +289,7 @@ struct TypeExpr {
     Expr *length;           /* `[T; N + 1]`, until sema.c has worked it out */
     TypeExpr *of_trait;
     struct Item *item;
-    bool lasts;             /* `&'static T` */
+    bool lasts;             /* `&'static T`, `State<'static, T>` */
     bool any_size;          /* what `T: ?Sized` stands for, while that is found out */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
@@ -485,6 +485,8 @@ struct Expr {
     const char *changes;   /* of a closure in a `let` without `mut`: a variable around it that it changes, so nobody calls it by that name */
     bool lent_here;        /* a `&` that closures.c puts around what a closure is only shown, unless that is one already */
     bool passed_on;        /* the name of a closure that was given to the function whose body this is */
+    bool takes_own;         /* and it is given something to keep that is no plain value */
+    bool gives_alone;       /* a closure: it gives a number, a text or nothing, so no part of that refers to something */
     TypeExpr *result;       /* a closure: what generic.c found that it gives, where nothing says it and there is no `&` in it; a method: the list or option that it gives, if there is one in it */
     TypeExpr *gives_refs;   /* the same where there is one */
     bool moves;            /* `move |..|` */
@@ -523,6 +525,7 @@ struct Expr {
     TypeExpr **targs;      /* `f::<A, B>` */
     int targ_count;
     TypeExpr *known;       /* what generic.c found it to be */
+    TypeExpr *empty_of;    /* `Vec::new()`, `vec![]`, `None`: the whole type, which nothing in it says */
     TypeExpr *parted;      /* of a match: the whole type of what it looks at, as later stages have it */
     bool as_plain;         /* a number that is matched behind a `&`: `known` is the reference, and later stages have the number */
     bool reads_out;        /* a closure `|k| *k` or `|&k| k` */
@@ -537,11 +540,13 @@ struct Expr {
     bool spawns;       /* gives a JoinHandle */
     bool task_moves;   /* a task body takes what it uses; an arm of join! or select! only as far as its body does, and works with the rest in its place */
     int arm_group;     /* an arm: a number for all arms of one join! or select! */
+    bool one_less;       /* a name whose first `*` is taken off: it is a `&&T` in Rust and a `&T` here */
     bool to_call;         /* an argument of a call that cannot keep it: what is made for it lasts until the call is over */
     ArmUse *arm_uses;
     bool arm_block;       /* the arm was written `async { .. }`: it looks at what it names while it runs, a call has it before */
     bool named_later;  /* the call that the name of an `async` block stands for */
     bool starred;      /* generic.c: `*b` of a Box, as `b.v[0]`: where the value itself is wanted it is moved out */
+    bool lends_name;   /* mir.c: `&n` of an `n: &T` where a `&&T` is wanted: it refers to n itself, also where n stands for the place */
     bool lends_dyn;    /* generic.c: a `&mut dyn T` lent once more, as `&mut *x`: what it refers to, and not the variable */
     bool apart;        /* generic.c: a block around what has the `.await`, until the types are known */
     Item *task;        /* EXPR_CLOSURE: the body of a task, a function of its own */
@@ -634,6 +639,7 @@ struct Item {
     int param_count;
     TypeExpr *ret_type;
     unsigned char texts;    /* which texts it returns (views.h) */
+    bool gives_lasting;     /* `-> State<'static, T>`: what it returns is not lent by an argument, unless its body says so */
     bool stores_texts;      /* something it is given may still be held, as a view, when it returns */
     Expr **requires_clauses;
     int requires_count;
@@ -787,6 +793,7 @@ typedef struct GenericHost {
     Item *(*fn)(void *sema, const Item *from, Expr *e);      /* the function an expression names; the expression is rewritten to its unique name */
     Item *(*constant)(void *sema, const Item *from, Expr *e);
     Item *(*in_c)(void *sema, const Item *from, Expr *e);    /* the same for a function in C */
+    void (*to_use)(void *sema, const Item *from, Item *fn, Expr *e);   /* an error where the name of a function that is private to another package is written */
     Item *aliases;
 } GenericHost;
 void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHost *host, DiagList *diags);
@@ -800,6 +807,7 @@ typedef struct ClosureEnv {
     char *(*type_of)(void *,Expr *);                 /* checks an expression ahead of time */
     Expr *(*held)(void *,const char *);              /* the closure in the variable of this name, or NULL */
     char *(*local)(void *,const char *,bool *mut);   /* the type of the variable of this name, or NULL */
+    TypeExpr *(*found)(void *,const char *);         /* the same with all that it holds, where that is known */
     int (*copied)(void *,const char *type);          /* 1 yes, 0 no, -1 not known */
     bool (*any_own)(void *,const char *method);      /* whether a type of the program has such a method */
     bool (*own)(void *,const char *method,Expr *on); /* whether this value may have it */
@@ -825,7 +833,6 @@ bool clack_some_or_none(const Expr *e);
 bool clack_used_as_option(const Expr *block, int at);
 /* Writes e out as plain code if it is a chain or gives a closure to the library or calls one. False when it is something else. */
 bool clack_expand(const ClosureEnv *env,Expr *e);
-bool clack_calls_name(const ClosureEnv *env,Expr *in,const char *name);
 Expr *clack_hold(const ClosureEnv *env,Expr *closure,bool mut,Stmt ***lets,int *count);
 /* `let mut name = e;` in the block `in`, before its statement `from`: true if e is an iterator that is gone through step by step. */
 int clack_iterates(const ClosureEnv *v,Expr *e);
@@ -878,6 +885,7 @@ typedef struct MirLocal {
     bool for_good;          /* a window into a constant or a `static`, which stays where it is */
     bool window;            /* a name a pattern or a loop gives for a place behind a `&`: a borrow of it is one of that place */
     bool pointer;           /* `let r = &place;`: surely a pointer to that, and never changed */
+    bool own_list;          /* `let it = p.v.iter();`: code generation makes a list of its own of it, and what is taken out of that is a copy */
     bool behind_claim;      /* a part of what such a name refers to */
     bool claims;            /* a name that a pattern gives, of what is a reference by its type: code generation sees whether it is a pointer */
     bool keeps;             /* the value of a block, a branch or a loop that comes from a `window`: perhaps a reference, whatever its type */
@@ -901,7 +909,8 @@ typedef enum { REACH_UNKNOWN, REACH_OWNED, REACH_MUT, REACH_SHARED } Reach;
 bool clack_only_views(unsigned char texts);  /* views.h */
 Reach clack_reach_type(const TypeExpr *t);
 Reach clack_reach(const Expr *e);
-bool clack_gives_ref(const Expr *e);  /* whether a variable made from e is a pointer in the generated code, because its type says so */
+bool clack_gives_ref(const Expr *e);
+bool clack_names_list(const Stmt *st);  /* `let it = v.iter();` */  /* whether a variable made from e is a pointer in the generated code, because its type says so */
 /* Reports it when `e`, of the type `got`, cannot go where a `want` is; a literal becomes one. */
 void clack_check_type(Arena *a,DiagList *d,Expr *e,char *want,char *got);
 
@@ -915,6 +924,7 @@ typedef struct MirInst {
     double float_val;
     char *str_val;
     char *part;           /* the one field of src1 that is read, lent or written; for a value being put together or taken apart, the field it goes to or comes from; NULL: all of it, or not known */
+    const char *variant;  /* "Ok" or "Err": src1 is a Result, and is this one here */
     Expr *expr_ref;       /* original expression for contract prover */
     Span span;
     bool proved_safe;     /* set ONLY by verify.c when statically discharged */

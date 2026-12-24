@@ -12,6 +12,7 @@
 #include "clack_rt.h"
 #include <errno.h>
 #include <stdatomic.h>
+#include <pthread.h>
 #include <math.h>
 #include <time.h>
 
@@ -287,11 +288,17 @@ uint8_t clack_std_pure_byte(ClackString s, size_t i) { return i < s.len ? (uint8
 
 /* ---- what several holders share ---- */
 /* All that hold it strongly have one of the weak ones together. */
-typedef struct { atomic_long strong, weak; } Count;
+typedef struct Shell { struct Shell *next; const char *type; uint8_t *data; } Shell;
+typedef struct { atomic_long strong, weak; _Atomic(Shell *) shells; } Count;
 static Count *count_of(int64_t n) { return (Count *)(intptr_t)n; }
+static pthread_mutex_t shells_lock = PTHREAD_MUTEX_INITIALIZER;
+static void count_free(Count *c) {
+    for (Shell *s = atomic_load(&c->shells), *next; s; s = next) { next = s->next; if (s->data) clack_free(s->data); clack_free(s); }
+    clack_free(c);
+}
 int64_t clack_std_count_new(void) {
     Count *c = clack_alloc(sizeof *c);
-    atomic_init(&c->strong, 1); atomic_init(&c->weak, 1);
+    atomic_init(&c->strong, 1); atomic_init(&c->weak, 1); atomic_init(&c->shells, NULL);
     return (int64_t)(intptr_t)c;
 }
 int64_t clack_std_count_is(int64_t n, int64_t weak) {
@@ -308,8 +315,30 @@ bool clack_std_count_up(int64_t n) {
 bool clack_std_count_drop(int64_t n, int64_t weak) {
     Count *c = count_of(n);
     if (!weak && atomic_fetch_sub_explicit(&c->strong, 1, memory_order_acq_rel) != 1) return false;
-    if (atomic_fetch_sub_explicit(&c->weak, 1, memory_order_acq_rel) == 1) clack_free(c);
+    if (atomic_fetch_sub_explicit(&c->weak, 1, memory_order_acq_rel) == 1) count_free(c);
     return !weak;
+}
+/* An `Arc<Sq>` that becomes an `Arc<dyn Shape>` keeps its count and its value: v is a list of one `dyn` that has the same value in it.
+ * All that become one of the same type share that list. It goes with the count, or with the last strong holder where that one has it. */
+void clack_std_count_shell(int64_t n, const char *type, ClackVec *v) {
+    Count *c = count_of(n); Shell *s;
+    pthread_mutex_lock(&shells_lock);
+    for (s = atomic_load(&c->shells); s && (!s->data || strcmp(s->type, type)); s = s->next) {}
+    if (s) { clack_free(v->data); v->data = s->data; }
+    else { s = clack_alloc(sizeof *s); *s = (Shell){atomic_load(&c->shells), type, v->data}; atomic_store(&c->shells, s); }
+    pthread_mutex_unlock(&shells_lock);
+}
+/* A strong holder of the list v goes. True when it was the last: it releases v with the value in it, so that list is not the count's any more. */
+bool clack_std_count_last(int64_t n, ClackVec *v) {
+    Count *c = count_of(n);
+    if (atomic_fetch_sub_explicit(&c->strong, 1, memory_order_acq_rel) != 1) return false;
+    if (atomic_load(&c->shells)) {
+        pthread_mutex_lock(&shells_lock);
+        for (Shell *s = atomic_load(&c->shells); s; s = s->next) if (s->data == v->data) s->data = NULL;
+        pthread_mutex_unlock(&shells_lock);
+    }
+    if (atomic_fetch_sub_explicit(&c->weak, 1, memory_order_acq_rel) == 1) count_free(c);
+    return true;
 }
 
 /* ---- atomic numbers: 64 bits, cut to the size of their type after each step ---- */
@@ -449,7 +478,13 @@ int64_t clack_std_fd_dup(int64_t h) { return opened(fcntl(fd_of(h)->fd, F_DUPFD_
 #define AGAIN(r, call) do { r = (call); } while (r < 0 && errno == EINTR)
 /* In a task that is stopped, or where the time is up, a wait for a pipe or a socket ends: what comes then is not looked at. */
 static bool cut_short(void) { if (!clack_stoppable() || !clack_stop_ops->giving_up()) return false; errno = EINTR; return true; }
-static bool given_up(int fd) { if (!clack_stoppable() || clack_wait_fd(fd, false, -1)) return false; errno = EINTR; return true; }
+/* One that the program made nonblocking says at once that there is nothing; those of tokio::net wait after that, in wait_here(). */
+static bool given_up(int fd) {
+    if (!clack_stoppable()) return false;
+    int f = fcntl(fd, F_GETFL); if (f >= 0 && (f & O_NONBLOCK)) return cut_short();
+    if (clack_wait_fd(fd, false, -1)) return false;
+    errno = EINTR; return true;
+}
 static int64_t read_some(int fd, void *to, size_t n) {
     if (given_up(fd)) return FAIL;
     ssize_t r; AGAIN(r, read(fd, to, n > INT_MAX ? INT_MAX : n)); return r < 0 ? FAIL : r; }
@@ -535,15 +570,20 @@ int64_t clack_std_fd_sync(int64_t h, int64_t what) {
 #endif
     return r < 0 ? FAIL : 0;
 }
+static struct timespec at_ns(int64_t n) {
+    int64_t s = n / 1000000000, ns = n % 1000000000;
+    if (ns < 0) { ns += 1000000000; --s; }
+    return (struct timespec){(time_t)s, (long)ns};
+}
 int64_t clack_std_fd_set(int64_t h, int64_t what, int64_t a, int64_t b) {
     int r = 0, fd = fd_of(h)->fd;
-    (void)b;
     if (what == 0) AGAIN(r, fchmod(fd, (mode_t)a));
     if (what == 1) AGAIN(r, ftruncate(fd, (off_t)a));
-    if (what == 2) {
-        int64_t s = a / 1000000000, ns = a % 1000000000;
-        if (ns < 0) { ns += 1000000000; --s; }
-        struct timespec t[2] = {{0, UTIME_OMIT}, {(time_t)s, (long)ns}};
+    if (what == 2 || (what >= 4 && what < 8)) {  /* 4 and more: 1 for the time of the change, a, and 2 for that of the last use, b */
+        int sets = what == 2 ? 1 : (int)what - 4;
+        struct timespec t[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
+        if (sets & 1) t[1] = at_ns(a);
+        if (sets & 2) t[0] = at_ns(b);
         r = futimens(fd, t);
     }
     if (what == 3) AGAIN(r, flock(fd, a == 0 ? LOCK_EX : a == 1 ? LOCK_SH : LOCK_UN));
@@ -689,7 +729,6 @@ static int64_t whole_file(ClackString p, const char *from, size_t n) {
     return r;
 }
 int64_t clack_std_fs_write(ClackString p, ClackVec *b) { return whole_file(p, (const char *)b->data, b->len); }
-int64_t clack_std_fs_write_text(ClackString p, ClackString s) { return whole_file(p, s.data, s.len); }
 static int64_t make_all(char *at, mode_t mode) {
     struct stat st;
     if (!*at || !mkdir(at, mode)) return 0;
@@ -2024,7 +2063,16 @@ uint64_t clack_std_pure_bits(double x) { uint64_t n; memcpy(&n, &x, 8); return n
 uint32_t clack_std_pure_bits32(float x) { uint32_t n; memcpy(&n, &x, 4); return n; }
 double clack_std_pure_of_bits(uint64_t n) { double x; memcpy(&x, &n, 8); return x; }
 float clack_std_pure_of_bits32(uint32_t n) { float x; memcpy(&x, &n, 4); return x; }
+static float math32(float x, float y, int64_t what) {
+    switch (what) {
+    case 0: return sqrtf(x); case 1: return log10f(x); case 2: return log2f(x); case 3: return log1pf(x); case 4: return expm1f(x); case 5: return exp2f(x);
+    case 6: return cbrtf(x); case 7: return asinf(x); case 8: return acosf(x); case 9: return atanf(x); case 10: return sinhf(x); case 11: return coshf(x);
+    case 12: return tanhf(x); case 13: return atan2f(x, y); case 14: return hypotf(x, y); default: return x * y;
+    }
+}
+/* what: which one, and 32 more for that of an f32. */
 double clack_std_pure_math(double x, double y, int64_t what) {
+    if (what >= 32) return math32((float)x, (float)y, what - 32);
     switch (what) {
     case 0: return sqrt(x); case 1: return log10(x); case 2: return log2(x); case 3: return log1p(x); case 4: return expm1(x); case 5: return exp2(x);
     case 6: return cbrt(x); case 7: return asin(x); case 8: return acos(x); case 9: return atan(x); case 10: return sinh(x); case 11: return cosh(x);

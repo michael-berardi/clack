@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory() as tmp:
     package('low', '1.0.0', 'pub fn n() -> i64 { 100 }\n')
     package('low', '1.2.0', 'pub struct Error { pub code: i64 }\nimpl Error { pub fn twice(&self) -> i64 { self.code * 2 } fn own(&self) -> i64 { 0 } }\n'
             'pub enum Kind { Big, Small(i64) }\npub const LIMIT: i64 = 9;\nstruct Secret { x: i64 }\n'
-            'pub fn n() -> i64 { 120 }\npub fn error(c: i64) -> Error { Error { code: c } }\npub fn small(n: i64) -> Kind { Kind::Small(n) }\nfn hidden() -> i64 { 1 }\n'
+            'pub fn n() -> i64 { 120 }\npub fn error(c: i64) -> Error { Error { code: c } }\npub fn small(n: i64) -> Kind { Kind::Small(n) }\nfn hidden() -> i64 { 1 }\npub fn away() -> i64 { std::thread::spawn(hidden).join().unwrap() }\n'
             '#[test]\nfn never_run_from_outside() { assert!(false); }\n')
     package('low', '2.0.0', 'pub fn n() -> i64 { 200 }\n')
     package('low', '2.1.0-rc.1', 'pub fn n() -> i64 { 210 }\n')
@@ -57,6 +57,15 @@ with tempfile.TemporaryDirectory() as tmp:
     assert lock(app) == {'mid 0.3.1', 'low 1.2.0', 'low 2.0.0'}
     assert '`-- low 1.2.0' in run('tree', cwd=app)
     assert '1 122 120 200' in run('run', '--release', app)
+    # What the compiler itself calls in the library is not the package's to be refused, and a private method can be given to one that calls it.
+    package('own', '1.0.0', 'use std::ffi::{CStr, CString};\nuse std::path::PathBuf;\nuse std::sync::Arc;\npub struct S { a: usize }\nimpl S { fn info(&self) -> usize { self.a } fn twice(self) -> usize { self.a * 2 } }\n'
+            'fn plus(x: usize) -> usize { x + 1 }\npub fn given() -> usize { let v = vec![S { a: 4 }, S { a: 5 }]; let n: usize = v.iter().map(S::info).map(plus).sum(); n + v.into_iter().map(S::twice).max().unwrap() }\n'
+            'pub fn read() -> usize { let c = CString::new("abc").unwrap(); let n = unsafe { CStr::from_ptr(c.as_ptr()) }.to_str().map(str::to_owned); n.unwrap().len() + unsafe { CStr::from_ptr(c.as_ptr()) }.to_bytes().len() }\n'
+            'pub fn lent() -> usize { let r: Option<Arc<str>> = Some(Arc::from("abc")); let p: Option<PathBuf> = Some(PathBuf::from("/a")); r.as_deref().map(|t| t.len()).unwrap() + p.as_deref().map(|p| p.join("b").to_string_lossy().len()).unwrap() }\n')
+    said = run('run', project('uses_own', 'fn main() { println!("{} {} {}", own::given(), own::read(), own::lent()); }\n', 'own = "1"\n')); assert said.endswith('21 6 7\n'), said
+    said = run('check', project('asks_own', 'fn main() { let s: Vec<own::S> = Vec::new(); println!("{}", s.iter().map(own::S::info).count()); }\n', 'own = "1"\n'), ok=False); assert 'CL3011' in said, said
+    # A package can give a function of its own to a thread, though it is private; that is asked where its name is written.
+    assert run('run', project('away', 'fn main() { println!("{}", low::away()); }\n', 'low = "1.2"\n')).endswith('1\n')
 
     # Nothing of a package that is not `pub`, and no type of it without its name.
     def refused(body, code, needs='low = "1.2"\n'):
@@ -65,6 +74,7 @@ with tempfile.TemporaryDirectory() as tmp:
     refused('fn main() { println!("{}", low::hidden()); }\n', 'CL3011')
     refused('fn main() { println!("{}", low::error(1).own()); }\n', 'CL3011')
     refused('fn f(s: &low::Secret) -> i64 { 1 }\nfn main() { }\n', 'CL3011')
+    refused('fn main() { println!("{}", std::thread::spawn(low::hidden).join().unwrap()); }\n', 'CL3011')
     refused('fn main() { println!("{}", hidden()); }\n', 'CL3')
     refused('fn main() { println!("{}", mid::n()); }\n', 'CL3', 'low = "1.2"\n')
 

@@ -61,6 +61,7 @@ bool clack_keeps(const char *n) {
 /* Methods that the library has in Clack, whose closure is a value there: what such a closure uses is kept with it. */
 static bool kept_there(const char *n) {
     static const char *const all[]={"retain","retain_mut","dedup_by","extract_if","pop_if","fill_with","resize_with","is_sorted_by","is_sorted_by_key","chunk_by","replacen","split","splitn","rsplit","rsplitn","split_inclusive",
+        "split_by__","splitn_by__","rsplit_by__","rsplitn_by__","split_inclusive_by__",
         "fetch_update","update","get_or_init",NULL};
     return one_of(n,all);
 }
@@ -394,12 +395,13 @@ static bool in_name(char c) { return c=='_' || c=='\'' || (c>='0' && c<='9') || 
 /* `{x}` and `{:w$}` name variables, too. What stands for more than a variable becomes one more argument. */
 static void copy_names(X *x,Expr *r,const Subst *s) {
     int at=0; while (at<r->arg_count && at<3 && (!r->args[at] || r->args[at]->kind!=EXPR_STR)) at++;
-    if (at==r->arg_count || at==3 || eq(r->method_name,"vec") || !r->args[at]->str_val || !strchr(r->args[at]->str_val,'{')) return;
-    const char *t=r->args[at]->str_val; StrBuf b={0}; bool changed=false;
-    while (*t) {
+    if (at==r->arg_count || at==3 || eq(r->method_name,"vec") || !r->args[at]->str_val || !r->args[at]->str_val) return;
+    const char *t=r->args[at]->str_val,*over=t+(r->args[at]->str_len?r->args[at]->str_len:strlen(t)); StrBuf b={0}; bool changed=false;
+    if (!memchr(t,'{',(size_t)(over-t))) return;
+    while (t<over) {
         if (*t!='{') { sb_push_char(&b,*t++); continue; }
         if (t[1]=='{') { sb_push_str(&b,"{{"); t+=2; continue; }
-        const char *end=strchr(t,'}'); if (!end) { sb_push_str(&b,t); break; }
+        const char *end=memchr(t,'}',(size_t)(over-t)); if (!end) { sb_push_len(&b,t,(size_t)(over-t)); break; }
         for (sb_push_char(&b,*t++);t<end;) {
             size_t n=0; while (t+n<end && in_name(t[n])) n++;
             bool named=n && !(*t>='0' && *t<='9') && (t[-1]=='{' || t[n]=='$');
@@ -594,6 +596,12 @@ static int uses(X *x,Expr *e,const char *n,bool value) {
         for (int i=0;i<e->arg_count;i++) u|=uses(x,e->args[i],n,true);
         return u;
     }
+    case EXPR_CALL: {
+        const Expr *f=e->callee?e->callee:e->lhs; const char *made=f && f->path_len==2 && eq(f->path_segs[0],"serde_json")?f->path_segs[1]:NULL;
+        if (!made || strlen(made)<3 || !eq(made+strlen(made)-2,"__")) break;
+        for (int i=0;i<e->arg_count;i++) u|=uses(x,e->args[i],n,false);  /* what `json!` is made of takes references */
+        return u;
+    }
     case EXPR_MACRO_CALL: { bool look=one_of(e->method_name,shows); for (int i=0;i<e->arg_count;i++) u|=uses(x,e->args[i],n,!look); return u; }
     case EXPR_CLOSURE: {
         for (int i=0;i<e->closure_param_count;i++) if (renames(e->closure_params[i].pat,n)) return 0;
@@ -770,7 +778,7 @@ static Elem kept(X *x,Elem v,const char *base) {
         Elem *both=arena_alloc(x->a,2*sizeof(*both)); both[0]=kept(x,(Elem){v.e->args[0],NULL,NULL},base); both[1]=kept(x,(Elem){v.e->args[1],NULL,NULL},base);
         return (Elem){NULL,both,v.as};
     }
-    char *n=fresh(x,base); let(x,n,false,NULL,v.e); return (Elem){id(x,n),NULL,NULL};
+    char *n=fresh(x,base); let(x,n,false,v.e->kind==EXPR_TUPLE?v.as:NULL,v.e); return (Elem){id(x,n),NULL,NULL};  /* what is a `&` in a tuple stays one */
 }
 /* `lent`: the closure gets a `&` to the value, which stands here for itself. */
 static void bind(X *x,const Param *p,Pattern *q,int refs,Elem v,bool lent,const Subst **s) {
@@ -918,7 +926,7 @@ static void append(Chain *c,Stage *s) { if (c->last) c->last->next=s; else c->fi
 static Expr *collected(X *x,Chain *c);
 static bool simple(Expr *e) {
     if (!e) return true;
-    if (e->kind==EXPR_INT || e->kind==EXPR_FLOAT || e->kind==EXPR_BOOL || e->kind==EXPR_CHAR || e->kind==EXPR_STR || plain_ident(e) || e->kind==EXPR_PATH) return true;
+    if (e->kind==EXPR_INT || e->kind==EXPR_FLOAT || e->kind==EXPR_BOOL || e->kind==EXPR_CHAR || e->kind==EXPR_STR || e->kind==EXPR_IDENT || e->kind==EXPR_PATH) return true;
     if (e->kind==EXPR_FIELD) return simple(e->lhs?e->lhs:e->callee);
     if (e->kind==EXPR_BINARY) return simple(e->lhs) && simple(e->rhs);
     if (e->kind==EXPR_CAST || e->kind==EXPR_UNARY) return simple(e->rhs?e->rhs:e->lhs);
@@ -1001,7 +1009,9 @@ static Chain *chain(X *x,Expr *e) {
     if (k==TAKE || k==SKIP || k==STEP_BY) {
         TypeExpr *t=arena_alloc(x->a,sizeof(*t)); *t=(TypeExpr){.kind=TY_NAMED,.name="usize",.span=f->span};
         if (!simple(f) && !plain_ident(c->from) && c->from->kind!=EXPR_RANGE) {  /* what is gone through is worked out first */
-            char *n=fresh(x,"list"); before(x,n,true,NULL,c->from); c->from=id(x,n);
+            Expr *of=lent_list(x,c->from); char *n=of && is_place(of)?NULL:fresh(x,"list");
+            if (of && n) { before(x,n,false,NULL,seen_there(x,of)); x->home->ahead->stmts[x->home->ahead->stmt_count-1]->whole=true; c->from=method(x,id(x,n),"iter",NULL,NULL); }  /* only lent: it stays where it is */
+            else if (n) { before(x,n,true,NULL,c->from); c->from=id(x,n); }
         }
         s->state=fresh(x,"left"); before(x,s->state,true,t,k==STEP_BY?num(x,0,"usize"):f);
         if (k==STEP_BY) { s->f=id(x,fresh(x,"step")); before(x,s->f->str_val,false,t,f); }
@@ -1376,7 +1386,7 @@ static int gives(Expr *e) {
     return 0;
 }
 /* `let mut it = v.iter();` that `next()` and the like are called on later: a list of what is still to come, the next one last. */
-static const char *const steps[]={"next","peek","next_if","next_back","by_ref","as_str",NULL};
+static const char *const steps[]={"next","nth","peek","next_if","next_back","by_ref","as_str",NULL};
 static bool steps_on(X *x,Expr *e,void *name) {
     if (e->kind==EXPR_CLOSURE) return within(x,e->rhs,steps_on,name);
     return e->kind==EXPR_METHOD_CALL && one_of(e->method_name,steps) && is_var(receiver(e),name);
@@ -1409,6 +1419,10 @@ static bool expand_step(const ClosureEnv *v,Expr *e) {
     }
     if (eq(n,"next_back") && !e->arg_count) {
         become(e,when(x,method(x,on,"is_empty",NULL,NULL),with_tail(x,id(x,"None")),with_tail(x,fn(x,"Some",method(x,copy(x,on,NULL),"remove",num(x,0,"usize"),NULL))))); return true;
+    }
+    if (eq(n,"nth") && e->arg_count==1) {  /* what comes before it is gone, too */
+        char *skip=fresh(x,"skip"); let(x,skip,false,NULL,e->args[0]); Expr *f=for_over(x,fresh(x,"at"),two(x,EXPR_RANGE,TOK_DOTDOT,num(x,0,"usize"),id(x,skip))),*in=block(x),*cur=x->cur; f->by_ref=false; f->then_branch=in; x->cur=in; run(x,method(x,copy(x,on,NULL),"pop",NULL,NULL)); x->cur=cur; run(x,f);
+        x->first.ahead->tail_expr=method(x,copy(x,on,NULL),"pop",NULL,NULL); become(e,x->first.ahead); return true;
     }
     if (eq(n,"next_if") && e->arg_count==1 && callable(x,e->args[0])) {
         char *w=fresh(x,"item"),*yes=fresh(x,"yes"); Elem one={id(x,w),NULL,NULL}; Expr *in=block(x),*cur=x->cur; x->cur=in; in->tail_expr=apply(x,own_captures(x,e->args[0]),&one,1,false); x->cur=cur;
@@ -1532,7 +1546,7 @@ static bool expand_option(const ClosureEnv *v,Expr *e) {
     bool eager=eq(n,"ok_or") || eq(n,"map_or"); Expr *given=eq(n,"ok_or")?f:eager?g:NULL;
     bool moves=(takes && f->kind==EXPR_CLOSURE && f->moves) || (g && g->kind==EXPR_CLOSURE && g->moves) || (takes && f->kind==EXPR_BLOCK && in_block(f)) || (g && g->kind==EXPR_BLOCK && in_block(g));
     if (moves || (eager && !simple(given))) {  /* the value first, then what else there is */
-        char *was=fresh(x,"value"); let(x,was,false,NULL,on); on=id(x,was);
+        char *was=fresh(x,"value"); let(x,was,false,NULL,on); x->cur->stmts[x->cur->stmt_count-1]->whole=true; on=id(x,was);  /* what is made on the way to it stays until the statement is done: a guard */
         if (eager && !simple(given)) { char *k=fresh(x,"other"); let(x,k,false,NULL,given); given=id(x,k); }
         if (!eq(n,"ok_or") && f) f=own_captures(x,f);
         if (g && !eager) g=own_captures(x,g);
@@ -1790,8 +1804,10 @@ static bool expand_call(const ClosureEnv *v,Expr *e) {
     Expr *c=closure_of(x,f);
     if (c->changes && plain_ident(f) && !f->passed_on) { fail(x,e->span,"CL3008","this closure changes what it names, so it needs `let mut`",c->changes); return true; }
     if (c->closure_param_count!=e->arg_count) { fail(x,e->span,"CL3006","wrong number of arguments",plain_ident(f)?name_of(f):NULL); return true; }
+    bool ends=c->takes_own;  /* what it was given ends with it: an `Rc` is counted, a guard lets go */
+    if (c->gives_alone) for (int i=0;i<e->arg_count;i++) { TypeExpr *t=c->closure_params[i].type; ends|=t && t->kind==TY_NAMED && !eq(t->name,"String") && v->copied(v->sema,t->name)==0; }
     x->first.ahead->tail_expr=apply(x,f->kind==EXPR_CLOSURE?own_captures(x,f):f,args,e->arg_count,false);
-    if (!x->failed) become(e,x->first.ahead);
+    if (!x->failed) { become(e,x->first.ahead); if (ends) e->loose=false; }
     return true;
 }
 static bool fn_type(TypeExpr *t) { while (t && t->kind==TY_REF) t=t->inner; return t && t->kind==TY_FN && t->name; }
@@ -1853,19 +1869,14 @@ bool clack_expand(const ClosureEnv *v,Expr *e) {
     if (done && v->d->error_count>before) { Span at=e->span; memset(e,0,sizeof(*e)); e->kind=EXPR_TUPLE; e->span=at; }
     return done;
 }
-/* Whether `name` is called in there, or lent with `&mut`. One that is only given away may change things without being `mut`. */
-static bool calls_it(X *x,Expr *e,void *name) {
-    if (e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref && is_var(e->rhs?e->rhs:e->lhs,name)) return true;
-    if (e->kind==EXPR_CLOSURE) return within(x,e->rhs,calls_it,name);
-    Expr *f=e->kind==EXPR_CALL?e->callee?e->callee:e->lhs:NULL; return f && is_var(f,name);
-}
-bool clack_calls_name(const ClosureEnv *v,Expr *in,const char *name) { return within(start(v,in),in,calls_it,(void *)name); }
 /* Whether a value of a type that generic.c found is a copy where it is used: 1, 0, or -1 where that cannot be told. */
 static int found_copied(X *x,const TypeExpr *t) {
     while (t && t->kind==TY_INFER) t=t->inner;
     if (!t) return -1;
     if (t->kind==TY_REF) return !t->is_mut;
     bool both=t->kind==TY_TUPLE || (t->kind==TY_NAMED && (eq(t->name,"Option") || eq(t->name,"Result")));
+    static const char *const owners[]={"Vec","String","Map","Box","Rc","Arc",NULL};  /* whatever is in them */
+    if (t->kind==TY_NAMED && one_of(t->name,owners)) return 0;
     if (!both) return t->kind==TY_NAMED && t->name?x->v->copied(x->v->sema,t->name):-1;
     int all=t->arg_count?1:-1; for (int i=0;i<t->arg_count && all;i++) { int one=found_copied(x,t->args[i]); if (one<=0) all=one; }
     for (int i=0;i<t->arg_count && all;i++) if (!found_copied(x,t->args[i])) all=0;
@@ -1879,7 +1890,7 @@ Expr *clack_hold(const ClosureEnv *v,Expr *f,bool mut,Stmt ***lets,int *count) {
     X *x=start(v,f); const Subst *s=NULL; bool once=false; f=by_parts(x,f); Expr *plain=f;
     for (Free *k=captured(x,f);k;k=k->next) {
         bool can=false; const char *t=type_named(x,k->name,&can); int u=uses(x,f->rhs,k->name,true),copy_it=v->copied(v->sema,t);
-        if (copy_it<0 && *t!='&') { Used at={k->name,NULL}; within(x,f->rhs,used_as,&at); copy_it=found_copied(x,at.of); }
+        if (copy_it<0 && *t!='&') { Used at={k->name,NULL}; within(x,f->rhs,used_as,&at); copy_it=found_copied(x,at.of?at.of:v->found(v->sema,k->name)); }
         Part *part=part_of(x,k->name); const char *of=part?v->local(v->sema,part->of,NULL):NULL; bool lent=of && *of=='&';  /* a part of what is lent to the function */
         bool reads=*t=='&' && strncmp(t,"&mut ",5),writes=!strncmp(t,"&mut ",5); char *n=fresh(x,k->name); Expr *to=id(x,n),*from=var(x,k->name); from->span=f->span;
         if ((u&WRITTEN) && !mut && !(f->moves && copy_it<0) && !f->changes) f->changes=k->name;
