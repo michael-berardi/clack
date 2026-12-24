@@ -4890,5 +4890,16 @@ bool clack_once_first(int64_t *once) {
     }
     return false;
 }
+typedef struct AtEnd { void (*end)(void *); void *of; struct AtEnd *next; } AtEnd;
+static _Thread_local AtEnd *at_end, **at_end_last;
+void clack_at_thread_end(void (*end)(void *), void *of) {  /* the first one made goes first */
+    AtEnd *a = clack_alloc(sizeof *a);
+    *a = (AtEnd){end, of, NULL};
+    if (!at_end) at_end_last = &at_end;
+    *at_end_last = a; at_end_last = &a->next;
+}
+void clack_thread_ends(void) {  /* releasing one may make another */
+    for (AtEnd *a; (a = at_end); free(a)) { at_end = a->next; a->end(a->of); }
+}
 void clack_once_done(int64_t *once) { atomic_store_explicit((_Atomic int64_t *)once, 2, memory_order_release); }
 #endif

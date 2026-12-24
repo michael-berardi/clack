@@ -1,0 +1,11 @@
+Config { name: "x", sizes: [1, 2] }
+Config { name: "changed", sizes: [2, 9] } Ok(2)
+Fast(3) true
+8
+before
+made
+5 PLAIN
+a| b|  c|d
+4 0
+20
+Err("none")

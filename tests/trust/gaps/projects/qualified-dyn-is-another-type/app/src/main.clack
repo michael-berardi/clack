@@ -1,0 +1,3 @@
+// `dyn lib::T` and `dyn T` of the same trait are two types: CL6001 "expected box_dyn_T_Send_2, found box_dyn_T_Send".
+struct Holder { t: Box<dyn lib::T + Send> }
+fn main() { let h = Holder { t: lib::make() }; println!("{}", h.t.n()); }

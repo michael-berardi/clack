@@ -126,6 +126,7 @@ static void unnamed_params(Arena *a,Item *it,TypeExpr *t) {
         snprintf(n,24,"impl%d",count+1); *t=(TypeExpr){.kind=TY_PARAM,.name=n,.span=t->span};
         ADD(a,it->generics,it->generic_count,n); ADD(a,it->generic_defaults,count,NULL);
         for (int i=0;i<many;i++) ADD(a,it->bounds,it->bound_count,((struct Bound){t,traits[i]}));
+        for (int i=0;i<many;i++) if (!clack_callable(traits[i])) for (int k=0;k<traits[i]->arg_count;k++) unnamed_params(a,it,traits[i]->args[k]);  /* `impl Iterator<Item = impl Borrow<T>>` */
         return;
     }
     unnamed_params(a,it,t->inner);
@@ -137,8 +138,52 @@ static void all_unnamed(Arena *a,ModuleAst *m,Item **items,int count) {
         if (it->kind==ITEM_IMPL || it->kind==ITEM_TRAIT) all_unnamed(a,m,it->methods,it->method_count);
         if (it->kind!=ITEM_FN) continue;
         for (int k=0;k<it->param_count;k++) unnamed_params(a,it,it->params[k].type);
+        for (int k=0,all=it->bound_count;k<all;k++) if (!clack_callable(it->bounds[k].trait)) for (int j=0;j<it->bounds[k].trait->arg_count;j++) unnamed_params(a,it,it->bounds[k].trait->args[j]);
         m->abstract|=it->generic_count>0;
     }
+}
+bool clack_is_find(const Expr *e) {
+    return e && e->kind==EXPR_METHOD_CALL && e->arg_count==1 && e->method_name && (!strcmp(e->method_name,"find") || !strcmp(e->method_name,"rfind")) && e->args[0]->kind!=EXPR_CLOSURE;
+}
+static bool named_so(const Expr *e,const char *n) {
+    while (e && e->kind==EXPR_UNARY && (e->op==TOK_AMP || e->op==TOK_STAR)) e=e->rhs?e->rhs:e->lhs;
+    return e && e->kind==EXPR_IDENT && e->str_val && !strcmp(e->str_val,n);
+}
+bool clack_some_or_none(const Expr *e) {
+    if (e && e->kind==EXPR_CALL) e=e->callee?e->callee:e->lhs;
+    return e && e->str_val && (e->kind==EXPR_IDENT || e->kind==EXPR_PATH) && (!strcmp(e->str_val,"None") || !strcmp(e->str_val,"Some"));
+}
+static bool option_pattern(const Pattern *p) {
+    if (!p) return false;
+    if ((p->variant && (!strcmp(p->variant,"Some") || !strcmp(p->variant,"None"))) || (p->name && (!strcmp(p->name,"None") || !strcmp(p->name,"Some")))) return true;
+    for (int i=0;i<p->sub_count;i++) if (option_pattern(p->subpats[i])) return true;
+    return false;
+}
+static bool as_option(const Expr *e,const char *n) {
+    if (!e) return false;
+    if (e->kind==EXPR_METHOD_CALL && named_so(e->callee?e->callee:e->lhs,n)) {
+        static const char *const of[]={"is_some","is_none","unwrap","unwrap_or","unwrap_or_else","unwrap_or_default","expect","map","map_or","map_or_else","and_then","and","or","or_else","ok_or","ok_or_else","filter","is_some_and","is_none_or","iter","take","as_ref","xor","zip","copied","cloned",NULL};
+        for (int i=0;of[i];i++) if (e->method_name && !strcmp(e->method_name,of[i])) return true;
+    }
+    if (e->kind==EXPR_TRY && (named_so(e->lhs,n) || named_so(e->rhs,n) || named_so(e->callee,n))) return true;
+    if (e->kind==EXPR_BINARY && ((named_so(e->lhs,n) && clack_some_or_none(e->rhs)) || (named_so(e->rhs,n) && clack_some_or_none(e->lhs)))) return true;
+    if (e->arm_count) {
+        bool of=named_so(e->cond,n); for (int i=0;!of && e->cond && e->cond->kind==EXPR_TUPLE && i<e->cond->arg_count;i++) of=named_so(e->cond->args[i],n);
+        for (int i=0;of && i<e->arm_count;i++) if (option_pattern(e->arms[i].pat)) return true;
+        for (int i=0;i<e->arm_count;i++) if (as_option(e->arms[i].guard,n) || as_option(e->arms[i].body,n)) return true;
+    }
+    const Expr *in[]={e->lhs,e->rhs,e->callee,e->cond,e->then_branch,e->else_branch,e->for_iter,e->tail_expr};
+    for (size_t i=0;i<sizeof(in)/sizeof(*in);i++) if (as_option(in[i],n)) return true;
+    for (int i=0;i<e->arg_count;i++) if (as_option(e->args[i],n)) return true;
+    for (int i=0;i<e->field_count;i++) if (as_option(e->fields[i].value,n)) return true;
+    for (int i=0;i<e->stmt_count;i++) if (e->stmts[i] && (as_option(e->stmts[i]->let_init,n) || as_option(e->stmts[i]->expr,n))) return true;
+    return false;
+}
+bool clack_used_as_option(const Expr *block,int at) {
+    const Stmt *let=block->stmts[at]; const char *n=let->let_pat && let->let_pat->kind==PAT_IDENT?let->let_pat->name:NULL;
+    if (!n) return false;
+    for (int i=at+1;i<block->stmt_count;i++) if (block->stmts[i] && (as_option(block->stmts[i]->let_init,n) || as_option(block->stmts[i]->expr,n))) return true;
+    return as_option(block->tail_expr,n);
 }
 void clack_closure_params(Arena *a,ModuleAst **m,int count) {
     Ways w={.a=a};
@@ -1186,8 +1231,18 @@ static bool expand_step(const ClosureEnv *v,Expr *e) {
     }
     return false;
 }
+/* `it.into_iter()` of an iterator with a name is that iterator: generic.c writes one where it is asked for the rest. */
+static void itself(X *x,Expr *e) {
+    for (Expr *in=e;in && (in->kind==EXPR_METHOD_CALL || in->kind==EXPR_FOR);) {
+        Expr *on=in->kind==EXPR_FOR?in->for_iter:receiver(in);
+        if (on && on->kind==EXPR_METHOD_CALL && eq(on->method_name,"into_iter") && !on->arg_count && turned_ident(x,receiver(on))) {
+            on=receiver(on); if (in->kind==EXPR_FOR) in->for_iter=on; else { if (in->lhs) in->lhs=on; in->callee=on; }
+        }
+        in=on;
+    }
+}
 static bool expand_chain(const ClosureEnv *v,Expr *e) {
-    X *x=start(v,e); bool loop=e->kind==EXPR_FOR,stored=false; EndKind k=NO_END; Expr *on; bool popped=false;
+    X *x=start(v,e); itself(x,e); bool loop=e->kind==EXPR_FOR,stored=false; EndKind k=NO_END; Expr *on; bool popped=false;
     if (loop) { if (adapter(e->for_iter)==NO_STAGE && !(e->for_iter->kind==EXPR_METHOD_CALL && !e->for_iter->each && (eq(e->for_iter->method_name,"values") || eq(e->for_iter->method_name,"char_indices") || eq(e->for_iter->method_name,"values_mut") || eq(e->for_iter->method_name,"iter_mut"))) &&
         !maker(e->for_iter) && !turned_ident(x,e->for_iter)) return false;
         on=e->for_iter; k=BODY; if (on->kind==EXPR_METHOD_CALL && eq(on->method_name,"iter_mut") && !(from_library(x,on) && is_map(x,receiver(on)))) return false; }

@@ -1,0 +1,3 @@
+struct Len;
+impl lib::KeyType for Len { fn len(&self) -> usize { 1 } }
+fn main() { println!("{}", lib::size(Len)); }

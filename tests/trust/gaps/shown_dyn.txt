@@ -1,0 +1,4 @@
+<P { x: 1, name: "a\"b" }> <A> <B(P { x: 1, name: "a\"b" })> <5>
+W:P { x: 1, name: "a\"b" } W:"s"
+P { x: 1, name: "a\"b" }
+[P { x: 1, name: "a\"b" }, 3, A]

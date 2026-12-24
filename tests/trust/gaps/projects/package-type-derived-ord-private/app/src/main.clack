@@ -1,0 +1,1 @@
+fn main() { println!("{}", lib::D { n: 1 } < lib::D { n: 2 }); }

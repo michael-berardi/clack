@@ -1,0 +1,2 @@
+Ok(2)
+data provided contains a nul byte InvalidInput

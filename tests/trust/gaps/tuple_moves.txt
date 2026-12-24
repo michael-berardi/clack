@@ -1,0 +1,15 @@
+a 1
+made
+x
+o s
+drop o
+drop o
+true
+abc ["abc", "q"]
+r1r2
+end
+drop r1
+drop r2
+drop x
+drop y
+drop a

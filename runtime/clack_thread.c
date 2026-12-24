@@ -737,6 +737,7 @@ static void *task_main(void *arg) {
         s->running = false;
     }
     if (s->building) { Group *arms = s->building; s->building = NULL; end_group(arms, -2); }
+    clack_thread_ends();
     while (s->ends) clack_sync_drop(s->ends);
     let_go_from(s, 0);
     while (s->frames) { Frame *f = s->frames; s->frames = f->up; free(f); }

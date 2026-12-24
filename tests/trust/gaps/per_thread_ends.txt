@@ -1,0 +1,9 @@
+drop one
+1
+0
+drop one
+1
+1
+drop one
+1
+2

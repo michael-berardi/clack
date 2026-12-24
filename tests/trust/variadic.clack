@@ -1,0 +1,10 @@
+use std::ffi::CString;
+use std::os::raw::{c_char, c_int};
+fn main() {
+    #[axiom]
+    unsafe extern "C" { fn open(path: *const c_char, flags: c_int, ...) -> c_int; fn close(fd: c_int) -> c_int; }
+    let p = CString::new("/tmp/a3.txt").unwrap();
+    let fd = unsafe { open(p.as_ptr(), 0x0201, 0o600) };
+    println!("{}", fd > 2);
+    unsafe { close(fd); }
+}

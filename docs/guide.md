@@ -311,7 +311,8 @@ serde_json::to_string_pretty(&account)?;
 - `#[cfg(..)]`, `#[cfg_attr(..)]` and `cfg!` know `target_os`, `target_arch`, `target_family`, `target_env`, `target_vendor`, `unix`, `windows`, `test`, `debug_assertions` and `feature`. Turn a feature on with `--features name`, or list it under `default` in `[features]` of `clack.toml`. Packages see neither `test` nor your features.
 - `env!` also knows `CARGO_PKG_NAME`, `CARGO_PKG_VERSION` (`version` in `clack.toml`) and `CARGO_MANIFEST_DIR`.
 - `write!(to, ..)` is `to.write_fmt(format!(..))`. A `String` has `write_fmt`; give your own type a `write_fmt(&mut self, s: String)` to write to it.
-- `thread_local!` and `include!` are not supported and say so.
+- `include!` is not supported and says so.
+- `thread_local!` gives each thread a value of its own, made when it is first used and released when the thread ends (that of the main thread is not). Use it through `with`, or for a `Cell` or `RefCell` through `get`, `set`, `take`, `replace`, `with_borrow` and `with_borrow_mut`.
 
 ## Rust's standard library
 

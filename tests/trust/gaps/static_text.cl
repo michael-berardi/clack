@@ -1,0 +1,1 @@
+static T: String = String::new(); static L: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "abc".to_string()); fn w<R>(x: &String, f: impl FnOnce(&String) -> R) -> R { f(x) } fn main() { println!("{}", w(&T, |p| p.len())); println!("{}", w(&L, |p| p.len())); }

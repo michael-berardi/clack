@@ -132,7 +132,7 @@ static void std_names(Sema *s) {
     SemaProgram *p=s->p; bool any=false; const char *rest;
     for (int i=0;i<p->use_count && !any;i++) any=std_root(p->all_uses[i]->use_path);
     for (int i=0;i<p->module_count;i++) {
-        ModuleAst *m=p->modules[i];
+        ModuleAst *m=p->modules[i]; any|=m->per_thread;
         for (int j=0;j<m->type_count && !any;j++) any=m->types[j]->name && std_root(m->types[j]->name);
         for (int j=0;j<m->trait_ref_count && !any;j++) any=m->trait_refs[j]->name && std_root(m->trait_refs[j]->name);
         for (int j=0;j<m->path_count;j++) {
@@ -150,6 +150,7 @@ static void std_names(Sema *s) {
     }
     for (int i=0;i<p->module_count;i++) {
         ModuleAst *m=p->modules[i];
+        if (m->per_thread) std_speaks(s,m->file_id);
         for (int j=0;j<m->inner_attr_count;j++) if (eq(m->inner_attrs[j].name,"rust_std")) std_speaks(s,m->file_id);
         for (int j=0;j<m->type_count;j++) {
             TypeExpr *t=m->types[j]; char *full=std_whole(s,m->file_id,t->name);
@@ -183,7 +184,7 @@ static void std_names(Sema *s) {
         }
         for (int j=0;j<m->pat_count;j++) {
             const StdName *e=std_entry(s,std_whole(s,m->file_id,m->pats[j]->name),&rest);
-            if (std_type(e) && !*rest) { m->pats[j]->name=e->as; std_speaks(s,m->file_id); }
+            if (std_type(e) && !*rest) { if (m->pats[j]->variant==m->pats[j]->name) m->pats[j]->variant=e->as; m->pats[j]->name=e->as; std_speaks(s,m->file_id); }
         }
     }
     for (int i=0;i<p->impl_count;i++) {
