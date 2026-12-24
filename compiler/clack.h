@@ -523,6 +523,7 @@ struct Expr {
     TypeExpr *known;       /* what generic.c found it to be */
     TypeExpr *parted;      /* of a match: the whole type of what it looks at, as later stages have it */
     bool as_plain;         /* a number that is matched behind a `&`: `known` is the reference, and later stages have the number */
+    bool reads_out;        /* a closure `|k| *k` or `|&k| k` */
     bool owned_copy;       /* given where a value of its own is asked for: where it is a reference, a copy of what it refers to is made there */
     struct Site *site;     /* and what it stands for */
     struct Item *means;    /* the method that is called, where generic.c knows it */

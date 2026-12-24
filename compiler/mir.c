@@ -3159,6 +3159,21 @@ static bool own_cell(Borrow *bc,const Item *fn) {
     if (!n || !of || (!strstr(n,"set") && !strstr(n,"replace"))) return false;
     return in_std(bc,fn,cells);
 }
+/* `m.keys().copied().collect()`: what an iterator gave was read out of what it goes over, which is free again when the iterator is gone. */
+static bool items_copied(const Expr *e,const char *n) {
+    static const char *const ends[]={"collect","next","next_back","last","nth","min","max","find",NULL},
+        *const same[]={"filter","take","skip","rev","step_by","take_while","skip_while","fuse","inspect",NULL};
+    bool is=false; if (!e || e->kind!=EXPR_METHOD_CALL || !n) return false;
+    for (int i=0;ends[i] && !is;i++) is=!strncmp(n,ends[i],strlen(ends[i])) && (!n[strlen(ends[i])] || n[strlen(ends[i])]=='_');
+    for (e=e->callee?e->callee:e->lhs;is && e && e->kind==EXPR_METHOD_CALL;e=e->callee?e->callee:e->lhs) {
+        n=e->method_name; const Expr *f=e->arg_count==1?e->args[0]:NULL; bool on=false;
+        if (!e->arg_count && (eq(n,"copied") || eq(n,"cloned"))) return true;
+        if (eq(n,"map") && f && f->reads_out) return true;
+        for (int i=0;same[i];i++) on|=eq(n,same[i]);
+        if (!on) return false;
+    }
+    return false;
+}
 /* `v.push(r)` and `store(&mut holder,r)`: whatever can be written to and has room for a reference may now hold r. */
 static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,int owner,int owner_loans) {
     static const char *const stores[]={"push","push_str","write_fmt","insert","set","append","extend","resize",NULL};
@@ -3369,6 +3384,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                 if (!strncmp(in->str_val,"unwrap_or",9)) for (int k=1;k<given_count;k++) value.loans=union_loans(bc,value.loans,given[k].loans);
             }
             else if (result->refers) value.loans=payload;
+            if (items_copied(in->expr_ref,in->str_val)) value.loans=read_out(bc,value.loans);
             if (eq(in->str_val,"vec") && in->expr_ref->op==TOK_SEMI && (gives_away(bc,payload) || f->locals[z].is_linear)) borrow_error(bc,z,in->span,f->locals[z].is_linear?1:3);
             given_count=0; owner=-1; payload=0;
         } else if (in->op==MIR_NOP && eq(in->str_val,"aggregate")) {
