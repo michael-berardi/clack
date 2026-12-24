@@ -4431,9 +4431,18 @@ static bool gives_part(Expr *e) {
     }
     return false;
 }
+/* Whether an arm gives a text of its own, `format!(..)` or `p.name`: then all of them do, also one that found a text in a list. A name may be
+ * that of a reference, so it tells nothing. */
+static bool gives_own_text(const Expr *e) {
+    while (e && (e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && e->tail_expr) e=e->tail_expr;
+    if (!e) return false;
+    if (e->kind==EXPR_IF) return e->else_branch && (gives_own_text(e->then_branch) || gives_own_text(e->else_branch));
+    if (e->kind==EXPR_MATCH) { for (int i=0;i<e->arm_count;i++) if (gives_own_text(e->arms[i].body)) return true; return false; }
+    return (e->kind==EXPR_MACRO_CALL || e->kind==EXPR_METHOD_CALL || e->kind==EXPR_CALL || e->kind==EXPR_FIELD) && eq(e->resolved_type,"String") && !e->window;
+}
 static Value branch(CG *g,Expr *e,Text want) {
     bool match=e->kind==EXPR_MATCH; MatchArm *arms=e->arms;
-    if ((!want || eq(want,"&_") || eq(want,"&String")) && gives_view(e)) want="String";  /* each arm gives the text itself: a pointer to a part would be to what ends with its arm */
+    if ((!want || eq(want,"&_") || eq(want,"&String")) && (gives_view(e) || (want!=g->ret && gives_own_text(e)))) want="String";  /* each arm gives the text itself: a pointer to a part would be to what ends with its arm */
     else if (match && eq(want,"&_") && gives_part(e)) want=NULL;
     if (!match && !e->else_branch) want="()";
     Value out=unit(),matched=unit();
