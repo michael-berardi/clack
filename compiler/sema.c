@@ -2089,7 +2089,10 @@ static bool closure_any_own(void *at,const char *n) {
     return false;
 }
 static bool closure_own(void *at,const char *n,Expr *on) {
-    Sema *s=at; bool vague=false; char *t=closure_type(at,on);
+    Sema *s=at; bool vague=false; Expr *root=on;
+    while (root && (root->kind==EXPR_METHOD_CALL || root->kind==EXPR_FIELD || root->kind==EXPR_UNARY || root->kind==EXPR_INDEX)) root=root->callee?root->callee:root->lhs?root->lhs:root->rhs;
+    if (root && root->kind==EXPR_IDENT && root->str_val && strchr(root->str_val,'\'') && !bound(s,root->str_val)) return false;  /* a name of a loop that is still being written: generic.c has said so of a type of the program */
+    char *t=closure_type(at,on);
     char *of=t; while (of && *of=='&') of=deref(of);
     return !(unknown(of) && !type_named(s,of)) && named_method(s,n,t,&vague)!=NULL;
 }
