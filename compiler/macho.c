@@ -679,7 +679,7 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
     /* Sizes first: what each output section holds, and where. */
     uint64_t size[O_COUNT] = {0}, addr[O_COUNT] = {0}, seg_addr[4] = {0}, seg_size[4] = {0}, seg_file[4] = {0}, seg_off[4] = {0};
     uint32_t align[O_COUNT] = {0};
-    align[O_STUBS] = 2; align[O_GOT] = 3;
+    align[O_STUBS] = 2; align[O_GOT] = align[O_THREAD_VARS] = 3;
     size[O_STUBS] = 12u * (unsigned)l->stub_count; size[O_GOT] = 8u * (unsigned)l->got_count;
     int *members[O_COUNT] = {0}, member_count[O_COUNT] = {0}, member_cap[O_COUNT] = {0};
     for (int i = 0; i < l->atom_count; ++i) {
