@@ -1140,7 +1140,8 @@ static Value reform(CG *g,Value x,Text t,Expr *e) {
     out.given=given; return out;
 }
 /* The type of a variable that may be set again, or of what the arms of a branch give: a `&` to a list is kept by value there. */
-static Text as_kept(CG *g,Expr *e,Text t) { return e && list_pointer(t) && clack_reach(e)==REACH_SHARED?slice_of(g,t):t; }
+static bool mut_slice(const TypeExpr *t) { while (t && t->kind==TY_INFER && t->inner) t=t->inner; return t && t->kind==TY_REF && t->is_mut && t->inner && t->inner->kind==TY_SLICE; }
+static Text as_kept(CG *g,Expr *e,Text t) { return e && list_pointer(t) && (clack_reach(e)==REACH_SHARED || mut_slice(e->full) || mut_slice(e->known))?slice_of(g,t):t; }
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (empty(x.type) && t && *t=='&' && t[1]!='&' && empty(t+1)) return val(t,"((uint8_t *)(uintptr_t)\"\")");  /* there is nothing to read there */
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
@@ -5378,7 +5379,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     }
     if (fn->is_extern_c) own_params(g,fn);
     { int i=fn->param_count;
-      for (Binding *p=g->params;p;p=p->next) if (--i>=0 && fn->params[i].is_mut && fn->params[i].type && fn->params[i].type->kind==TY_REF && !fn->params[i].type->is_mut && list_pointer(p->val.type)) {
+      for (Binding *p=g->params;p;p=p->next) if (--i>=0 && fn->params[i].is_mut && fn->params[i].type && fn->params[i].type->kind==TY_REF && (!fn->params[i].type->is_mut || mut_slice(fn->params[i].type)) && list_pointer(p->val.type)) {
           Text n=fresh(g); line(g,"ClackVec %s = *%s;",n,p->val.code);
           p->val.type=slice_of(g,p->val.type); p->val.code=n; p->val.param=false;
       } }

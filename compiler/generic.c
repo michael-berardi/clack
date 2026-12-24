@@ -500,6 +500,7 @@ static Sub *match(G *g, Impl *im, T *of, T *trait) {
     Sub *s = fresh(g, im->it, NULL, NULL);
     T *t = inst(g, im->of, s);
     if (resolve(t)->kind == TY_REF && of->kind == TY_REF && resolve(t)->is_mut && !of->is_mut) return NULL;  /* what a `&mut R` does, a `&` cannot */
+    if (resolve(t)->kind == TY_REF && of->kind == TY_REF && !resolve(t)->is_mut && of->is_mut && resolve(t)->inner && resolve(resolve(t)->inner)->kind == TY_SLICE && im->trait && eq(im->trait->name, "Default")) return NULL;  /* an empty `&[T]` is no `&mut [T]` */
     if (resolve(t)->kind != TY_INFER && of->kind == TY_INFER && of->name && !(number(resolve(t)))) return NULL;
     if (resolve(t)->kind == TY_ARRAY && of->kind != TY_ARRAY && !is_open(of)) return NULL;  /* a list is no array, */
     if (of->kind == TY_ARRAY && is(resolve(t), "Vec") && im->ref && (!from_std(g, im->it) || eq(last(im->ref->name), "Default"))) return NULL;  /* and an array not made like a list, nor has it what a program gives lists */
@@ -1979,6 +1980,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if (!e->arg_count && (eq(n, "to_owned") || eq(n, "into_owned") || eq(n, "into_string") || eq(n, "to_vec"))) {  /* a value of its own; there is no Cow, so what one would give is one already */
         bool list = element(base) != NULL;
         if (text(base) && !eq(n, "to_vec")) { site(g, e)->what = DO_NOTHING; e->method_name = e->str_val = "to_string"; return named(g, "String", 0, NULL, NULL); }
+        if (eq(n, "into_owned") && !list && type_item(g, base) && whole && whole->kind != TY_REF) { Expr *x = callee(e); struct Site *s = e->site; *e = *x; if (s) e->site = s; return whole; }
         if (list || eq(n, "to_owned")) { site(g, e)->what = DO_NOTHING; e->method_name = e->str_val = "clone"; T *own = list ? named(g, "Vec", 1, element(base), NULL) : base; return find_method(g, base, "clone", NULL, &f) ? use_found(g, e, &f, 1, want, DO_METHOD) : own; }
     }
     if (type_item(g, base) && !field_of(g, base, n) && !eq(n, "clone")) {  /* a method of what it derefs to */
@@ -3628,7 +3630,7 @@ static void walk(G *g, Body *b, Expr *e, How how, bool bare) {
         for (int i = 0; i < e->arg_count; ++i) walk(g, b, e->args[i], waits ? READ : MOVE, false);
         b->in = save; return;
     case EXPR_METHOD_CALL:
-        walk(g, b, callee(e), receiver(g, e), true);
+        walk(g, b, callee(e), e->of_range && how == MUT ? MUT : receiver(g, e), true);  /* `&mut v[a..b]` changes v */
         for (int i = 0; i < e->arg_count; ++i) walk(g, b, e->args[i], MOVE, false);
         return;
     case EXPR_MACRO_CALL: {

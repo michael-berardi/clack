@@ -1935,6 +1935,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
     } else if (allow_struct && eat(p, TOK_LBRACE)) struct_lit(p, e);
     if (e->kind == EXPR_IDENT && !e->path_len) for (struct Future_ *f = p->futures; f; f = f->up) if (!strcmp(f->name, seg)) { if (f->waits) { Expr *run = call_of(p, finish(p, e), e->span); run->named_later = true; return finish(p, run); } break; }
     if (e->path_len > 1 && !strcmp(seg, "leak")) library_name(p, seg);
+    if (e->path_len == 2 && !strcmp(e->path_segs[0], "Default")) p->module->abstract = true;  /* what is wanted says of which type */
     if (e->path_len == 2 && of_language(e->path_segs[0])) { if (!strcmp(seg, "from") || !strcmp(seg, "try_from")) p->module->abstract = true; library_name(p, seg); }
     if (e->path_len || e->kind == EXPR_STRUCT_LIT || (e->kind == EXPR_IDENT && *seg >= 'A' && *seg <= 'Z')) APPEND(p, p->module->paths, p->module->path_count, e);
     return finish(p, e);
