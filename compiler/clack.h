@@ -540,6 +540,7 @@ struct Stmt {
     Span span;
     Pattern *let_pat;
     TypeExpr *let_type;
+    bool type_found;        /* generic.c found out let_type; the program does not say it */
     Expr *let_init;
     bool let_mut;
     bool whole;            /* a `let` for what a chain goes over: its temporaries last as long as the chain */
