@@ -63,13 +63,14 @@ static const char *const clack_serde_library[] = {
 static const char *const clack_serde_traits[] = {
     "trait Serialize { fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error>; }\n",
     "trait Deserialize { fn deserialize<D: Deserializer>(deserializer: D) -> Result<Self, D::Error>; }\n",
-    "trait Deserializer { type Error; fn read__<T: Deserialize>(self) -> Result<T, Self::Error>; }\n",
+    "trait Deserializer: Copy { type Error; fn read__<T: Deserialize>(self) -> Result<T, Self::Error>; fn key_from__<K: Deserialize>(self, k: &str) -> Result<K, Self::Error>; }\n",
     "trait Serializer: Copy {\n",
     "    type Ok; type Error;\n",
     "    fn put__<T: Serialize>(self, x: &T) -> Result<Self::Ok, Self::Error>;\n",
     "    fn part__<T: Serialize>(self, key: &str, x: &T) -> Result<(), Self::Error>;\n",
     "    fn begin__(self, list: bool) -> Result<(), Self::Error>;\n",
     "    fn end__(self, list: bool) -> Result<Self::Ok, Self::Error>;\n",
+    "    fn key_of__<K: Serialize>(self, k: &K) -> Result<String, Self::Error>;\n",
     "    fn serialize_struct(self, name: &str, n: usize) -> Result<Parts__<Self>, Self::Error> { match self.begin__(false) { Ok(_) => Ok(Parts__ { to: self, list: false }), Err(e) => Err(e) } }\n",
     "    fn serialize_map(self, n: Option<usize>) -> Result<Parts__<Self>, Self::Error> { match self.begin__(false) { Ok(_) => Ok(Parts__ { to: self, list: false }), Err(e) => Err(e) } }\n",
     "    fn serialize_seq(self, n: Option<usize>) -> Result<Parts__<Self>, Self::Error> { match self.begin__(true) { Ok(_) => Ok(Parts__ { to: self, list: true }), Err(e) => Err(e) } }\n",
@@ -100,8 +101,45 @@ static const char *const clack_serde_traits[] = {
     "    fn part__<T: Serialize>(self, key: &str, x: &T) -> Result<(), Error__serde_json> { serde_json::part__(self.at, key, x) }\n",
     "    fn begin__(self, list: bool) -> Result<(), Error__serde_json> { serde_json::begin__(self.at, list) }\n",
     "    fn end__(self, list: bool) -> Result<(), Error__serde_json> { serde_json::end__(self.at, list) }\n",
+    /* The key of a map: a text, or what is written like a number, which goes between quotes. */
+    "    fn key_of__<K: Serialize>(self, k: &K) -> Result<String, Error__serde_json> {\n",
+    "        let t = serde_json::to_string(k)?;\n",
+    "        if t.starts_with(\"\\\"\") { return serde_json::from_str::<String>(&t); }\n",
+    "        if t.starts_with(\"{\") || t.starts_with(\"[\") || t == \"null\" { return Err(Error__serde_json { message: \"key must be a string\".to_string(), at_line: 0, at_column: 0, kind: 115 }); }\n",
+    "        Ok(t)\n",
+    "    }\n",
     "}\n",
     "#[derive(Clone, Copy)] struct JsonReader__ { at: usize }\n",
-    "impl Deserializer for JsonReader__ { type Error = Error__serde_json; fn read__<T: Deserialize>(self) -> Result<T, Error__serde_json> { serde_json::read__::<T>(self.at) } }\n",
+    "impl Deserializer for JsonReader__ { type Error = Error__serde_json; fn read__<T: Deserialize>(self) -> Result<T, Error__serde_json> { serde_json::read__::<T>(self.at) }\n",
+    "    fn key_from__<K: Deserialize>(self, k: &str) -> Result<K, Error__serde_json> {\n",
+    "        let own = k.to_string(); let quoted = serde_json::to_string(&own)?;\n",
+    "        match serde_json::from_str::<K>(&quoted) { Ok(x) => Ok(x), Err(e) => match serde_json::from_str::<K>(k) { Ok(x) => Ok(x), Err(_) => Err(e) } }\n",
+    "    }\n",
+    "}\n",
+    "impl<T: Serialize> Serialize for Box<T> { fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> { to.put__(&self.v[0]) } }\n",
+    "impl<T: Deserialize> Deserialize for Box<T> { fn deserialize<D: Deserializer>(from: D) -> Result<Box<T>, D::Error> { let x: T = from.read__()?; Ok(Box::new(x)) } }\n",
+    0
+};
+/* The types of Rust's library in JSON, for a program that names both. */
+#define MAP_(T) \
+    "impl<K: Serialize, V: Serialize> Serialize for " T "<K, V> { fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> { to.begin__(false)?; for (k, v) in self.iter() { let key = to.key_of__(k)?; to.part__(&key, v)?; } to.end__(false) } }\n" \
+    "impl<K: Deserialize, V: Deserialize> Deserialize for " T "<K, V> { fn deserialize<D: Deserializer>(from: D) -> Result<" T "<K, V>, D::Error> { let all: Map<String, V> = from.read__()?; let mut m: " T "<K, V> = " T "::new(); for (k, v) in all { let key: K = from.key_from__(&k)?; m.insert(key, v); } Ok(m) } }\n"
+#define LIST_(T) \
+    "impl<T: Serialize> Serialize for " T "<T> { fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> { to.begin__(true)?; for x in self.iter() { to.part__(\"\", x)?; } to.end__(true) } }\n" \
+    "impl<T: Deserialize> Deserialize for " T "<T> { fn deserialize<D: Deserializer>(from: D) -> Result<" T "<T>, D::Error> { let all: Vec<T> = from.read__()?; Ok(" T "::from(all)) } }\n"
+#define HOLDS_(T,IN) \
+    "impl<T: Serialize> Serialize for " T "<T> { fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> { to.put__(" IN ") } }\n" \
+    "impl<T: Deserialize> Deserialize for " T "<T> { fn deserialize<D: Deserializer>(from: D) -> Result<" T "<T>, D::Error> { let x: T = from.read__()?; Ok(" T "::new(x)) } }\n"
+static const char *const clack_serde_std[] = {
+    MAP_("HashMap__std"), MAP_("BTreeMap__std"), LIST_("HashSet__std"), LIST_("BTreeSet__std"), LIST_("VecDeque__std"), LIST_("BinaryHeap__std"),
+    HOLDS_("RefCell__std", "&*self.borrow()"), HOLDS_("Mutex__std", "&*self.lock().unwrap()"), HOLDS_("RwLock__std", "&*self.read().unwrap()"), HOLDS_("Arc__std", "&self.v[0]"),
+    "impl Serialize for Path__std { fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> { to.serialize_str(self.text__()) } }\n",
+    "impl Deserialize for Path__std { fn deserialize<D: Deserializer>(from: D) -> Result<Path__std, D::Error> { let s: String = from.read__()?; Ok(std__path(s)) } }\n",
+    "#[derive(Serialize, Deserialize)] #[serde(rename = \"Duration\")] struct Lasting__ { secs: u64, nanos: u32 }\n",
+    "impl Serialize for Duration__std { fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> { to.put__(&Lasting__ { secs: self.secs, nanos: self.nanos }) } }\n",
+    "impl Deserialize for Duration__std { fn deserialize<D: Deserializer>(from: D) -> Result<Duration__std, D::Error> { let d: Lasting__ = from.read__()?; Ok(Duration__std::new(d.secs, d.nanos)) } }\n",
+    "#[derive(Serialize, Deserialize)] #[serde(rename = \"SystemTime\")] struct Moment__ { secs_since_epoch: u64, nanos_since_epoch: u32 }\n",
+    "impl Serialize for SystemTime__std { fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> { to.put__(&Moment__ { secs_since_epoch: (self.ns / 1000000000) as u64, nanos_since_epoch: (self.ns % 1000000000) as u32 }) } }\n",
+    "impl Deserialize for SystemTime__std { fn deserialize<D: Deserializer>(from: D) -> Result<SystemTime__std, D::Error> { let d: Moment__ = from.read__()?; Ok(SystemTime__std { ns: d.secs_since_epoch as i64 * 1000000000 + d.nanos_since_epoch as i64 }) } }\n",
     0
 };

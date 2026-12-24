@@ -228,7 +228,7 @@ void clack_closure_params(Arena *a,ModuleAst **m,int count) {
 }
 
 /* What a name stands for: another expression, or itself where `to` is NULL. */
-typedef struct Subst { const char *from; Expr *to; const struct Subst *next; } Subst;
+typedef struct Subst { const char *from; Expr *to; const struct Subst *next; bool lent; /* the name is a `&` to it in Rust */ } Subst;
 typedef struct Item_ { Expr *e; struct Item_ *two; } Elem;  /* one value that goes through a chain; `two`: a pair that is not put together yet */
 typedef struct Free { const char *name; struct Free *next; } Free;
 /* A chain, or one inside it (`flat_map`): where what it needs is put, before its first loop, and how it is left. */
@@ -332,7 +332,7 @@ static Pattern *copy_pattern(X *x,Pattern *p,const Subst **s) {
     if (x->self && p->kind==PAT_STRUCT && eq(p->name,"Self")) r->name=(char *)x->self;
     if ((p->kind==PAT_IDENT || p->kind==PAT_AT) && p->name && strcmp(p->name,"_")) {
         r->name=fresh(x,p->name);
-        Subst *n=arena_alloc(x->a,sizeof(*n)); *n=(Subst){p->name,id(x,r->name),*s}; *s=n;
+        Subst *n=arena_alloc(x->a,sizeof(*n)); *n=(Subst){p->name,id(x,r->name),*s,false}; *s=n;
     }
     if (p->sub_count) r->subpats=arena_alloc(x->a,sizeof(*r->subpats)*(size_t)p->sub_count);
     for (int i=0;i<p->sub_count;i++) r->subpats[i]=copy_pattern(x,p->subpats[i],s);
@@ -376,6 +376,12 @@ static void copy_names(X *x,Expr *r,const Subst *s) {
     if (changed) { Expr *text=arena_alloc(x->a,sizeof(*text)); *text=*r->args[at]; text->str_val=arena_strndup(x->a,b.data,b.len); text->str_len=b.len; r->args[at]=text; }
     sb_free(&b);
 }
+/* `f(p)` of a `p` that is a `&` to what goes by lends that, and does not hand it over. */
+static Expr *as_given(X *x,Expr *was,Expr *now,const Subst *s) {
+    if (!plain_ident(was) || !plain_ident(now)) return now;
+    for (const Subst *k=s;k;k=k->next) if (eq(k->from,name_of(was))) return k->lent?un(x,TOK_AMP,now,false):now;
+    return now;
+}
 /* The body of a task is a function; a copy of it is another one. */
 static void copy_task(X *x,Expr *r,const Item *from) {
     Item *it=arena_alloc(x->a,sizeof(*it)); size_t n=strlen(from->name)+16; *it=*from;
@@ -405,6 +411,7 @@ static Expr *copy(X *x,Expr *e,const Subst *s) {
         r->cast_type=copy_type(x,e->cast_type); if (e->targ_count) { r->targs=arena_alloc(x->a,sizeof(*r->targs)*(size_t)e->targ_count); for (int i=0;i<e->targ_count;i++) r->targs[i]=copy_type(x,e->targs[i]); } r->closure_ret=copy_type(x,e->closure_ret);
     }
     r->args=copies(x,e->args,e->arg_count,s);
+    if (e->kind==EXPR_CALL || e->kind==EXPR_METHOD_CALL) for (int i=0;i<e->arg_count;i++) r->args[i]=as_given(x,e->args[i],r->args[i],s);
     r->callee=copy(x,e->callee,s);
     if (e->kind==EXPR_MACRO_CALL) copy_names(x,r,s);
     if (e->field_count) {
@@ -426,7 +433,7 @@ static Expr *copy(X *x,Expr *e,const Subst *s) {
         r->lhs=copy(x,e->lhs,s); r->rhs=copy(x,e->rhs,in); return r;
     }
     if (e->kind==EXPR_FOR && e->for_var) {
-        Subst *n=arena_alloc(x->a,sizeof(*n)); r->for_var=fresh(x,e->for_var); *n=(Subst){e->for_var,id(x,r->for_var),s}; s=n;
+        Subst *n=arena_alloc(x->a,sizeof(*n)); r->for_var=fresh(x,e->for_var); *n=(Subst){e->for_var,id(x,r->for_var),s,false}; s=n;
     }
     for (int w=0;w<2;w++) {
         MatchArm *from=w?e->as_result:e->arms; int n=w?e->as_result?2:0:e->arm_count;
@@ -525,7 +532,8 @@ static int uses(X *x,Expr *e,const char *n,bool value) {
     case EXPR_CAST:return uses(x,e->rhs?e->rhs:e->lhs,n,false);
     case EXPR_METHOD_CALL: {
         Expr *on=e->callee?e->callee:e->lhs; int how=0;
-        if (is_var(root_of(on),n)) how=x->v->takes(x->v->sema,e->method_name,on==root_of(on)?x->v->local(x->v->sema,n,NULL):NULL);  /* the program's own method: 1 by value, 2 `&mut self`, 3 `&self` */
+        Item *f=e->means && eq(e->means->name,e->method_name) && e->means->param_count && e->means->params[0].is_self?e->means:NULL;
+        if (is_var(root_of(on),n)) how=f?!f->params[0].self_ref?1:f->params[0].self_mut?2:3:x->v->takes(x->v->sema,e->method_name,on==root_of(on)?x->v->local(x->v->sema,n,NULL):NULL);  /* the program's own method: 1 by value, 2 `&mut self`, 3 `&self` */
         if (is_var(root_of(on),n) && (how==2 || (!how && clack_mutates_receiver(e->method_name)))) u|=WRITTEN;
         u|=uses(x,on,n,how==1 || (!how && one_of(e->method_name,by_value)));
         for (int i=0;i<e->arg_count;i++) u|=uses(x,e->args[i],n,true);
@@ -570,7 +578,7 @@ static Expr *own_captures(X *x,Expr *f) {
     const Subst *s=NULL;
     for (Free *k=captured(x,f);k;k=k->next) {
         char *n=fresh(x,k->name); before(x,n,true,NULL,id(x,k->name));
-        Subst *one=arena_alloc(x->a,sizeof(*one)); *one=(Subst){k->name,id(x,n),s}; s=one;
+        Subst *one=arena_alloc(x->a,sizeof(*one)); *one=(Subst){k->name,id(x,n),s,false}; s=one;
     }
     f=copy(x,f,s); f->moves=false; return f;
 }
@@ -619,7 +627,7 @@ static void bind(X *x,const Param *p,Pattern *q,int refs,Elem v,bool lent,const 
     if (q->kind==PAT_WILDCARD) { if (!v.two && !plain_ident(v.e)) run(x,v.e); return; }
     if (q->kind==PAT_IDENT && !q->is_mut && !t && !refs && !v.two) {
         if (!plain_ident(v.e)) v=kept(x,v,q->name);
-        Subst *n=arena_alloc(x->a,sizeof(*n)); *n=(Subst){q->name,v.e,*s}; *s=n; return;
+        Subst *n=arena_alloc(x->a,sizeof(*n)); *n=(Subst){q->name,v.e,*s,lent}; *s=n; return;
     }
     Expr *e=value_of(x,v);
     while (refs-->0) e=un(x,TOK_STAR,e,false);
@@ -709,13 +717,14 @@ static const char *maker(Expr *e) {
     const char *n=f->path_segs[f->path_len-1]; return one_of(n,names) && e->arg_count==(eq(n,"empty")?0:eq(n,"repeat_n")?2:1)?n:NULL;
 }
 /* A chain has no methods of the program, and must not be looked at for its type: that would write it out as a list. */
-static bool from_library(X *x,Expr *e) { return !x->v->any_own(x->v->sema,e->method_name) || iterates(x,receiver(e)) || !x->v->own(x->v->sema,e->method_name,receiver(e)); }
+static bool from_library(X *x,Expr *e) { return !e->of_type && (e->of_lists || !x->v->any_own(x->v->sema,e->method_name) || iterates(x,receiver(e)) || !x->v->own(x->v->sema,e->method_name,receiver(e))); }
 /* Whether e gives one value after another. A list with a name is not one in Rust either, unless a chain was put into it. */
 static bool iterates(X *x,Expr *e) {
     static const char *const sources[]={"iter","iter_mut","into_iter","chars","bytes","lines","split","keys","values","into_values","into_keys","char_indices","values_mut","split_whitespace",
         "split_ascii_whitespace","splitn","rsplitn","rsplit","split_inclusive","split_terminator","matches","match_indices","windows","chunks","chunks_exact","drain",NULL};
     if (!e) return false;
-    if (e->kind==EXPR_CALL) return maker(e)!=NULL;
+    if (e->each) return true;
+    if (e->kind==EXPR_CALL) { Expr *f=receiver(e); return maker(e)!=NULL || (f && !e->arg_count && f->path_len>1 && eq(f->path_segs[f->path_len-1],"args") && eq(f->path_segs[f->path_len-2],"env")); }
     if (e->kind==EXPR_RANGE) return e->lhs!=NULL;
     if (e->kind==EXPR_IDENT) return plain_ident(e) && x->v->is_chain(x->v->sema,name_of(e))!=0;
     if (e->kind!=EXPR_METHOD_CALL) return false;
@@ -727,6 +736,11 @@ static Stage *stage(X *x,Kind k,Expr *f) { Stage *s=arena_alloc(x->a,sizeof(*s))
 static Expr *lent_list(X *x,Expr *e) {
     if (e->kind==EXPR_UNARY && e->op==TOK_AMP && !e->is_mut_ref) return e->rhs?e->rhs:e->lhs;
     return e->kind==EXPR_METHOD_CALL && eq(e->method_name,"iter") && !e->arg_count && from_library(x,e)?receiver(e):NULL;
+}
+/* `cell.borrow().iter()`: the list stays where it is, and is seen through what `borrow()` gave. */
+static Expr *seen_there(X *x,Expr *of) {
+    if (of->kind==EXPR_METHOD_CALL && !of->arg_count && eq(of->method_name,"deref")) of=un(x,TOK_STAR,of,false);
+    return of->kind==EXPR_INDEX || (of->kind==EXPR_UNARY && of->op==TOK_STAR)?un(x,TOK_AMP,of,false):of;
 }
 static bool is_place(Expr *e) {
     while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX || (e->kind==EXPR_UNARY && e->op==TOK_STAR))) e=e->kind==EXPR_UNARY?e->rhs?e->rhs:e->lhs:e->lhs?e->lhs:e->callee;
@@ -766,7 +780,7 @@ static Chain *chain(X *x,Expr *e) {
     if (k==NO_STAGE || !iterates(x,receiver(e))) {
         Chain *c=arena_alloc(x->a,sizeof(*c)); *c=(Chain){.from=e,.at=e->span};
         if (e->kind==EXPR_RANGE && e->reversed) c->reversed=true;
-        if (e->kind==EXPR_METHOD_CALL && !e->arg_count && from_library(x,e)) {
+        if (e->kind==EXPR_METHOD_CALL && !e->arg_count && !e->each && from_library(x,e)) {
             if (one_of(e->method_name,values)) { c->from=method(x,receiver(e),"iter",NULL,NULL); append(c,stage(x,NO_STAGE,NULL)); }
             if (eq(e->method_name,"into_keys")) e->method_name=e->str_val="keys";
             bool every=eq(e->method_name,"iter_mut") && !x->loops && is_map(x,receiver(e));
@@ -882,7 +896,7 @@ static void loops(X *x,Chain *c,Stage *s,End *end) {
     }
     Expr *from=c->from,*of=lent_list(x,from); Span was=x->at; x->at=c->at;
     if (of && !is_place(of)) {  /* `f().iter()`: what f gave stays until the whole expression is done */
-        char *n=fresh(x,"list"); let(x,n,false,NULL,of); from=method(x,id(x,n),"iter",NULL,NULL);
+        char *n=fresh(x,"list"); let(x,n,false,NULL,seen_there(x,of)); x->cur->stmts[x->cur->stmt_count-1]->whole=true; from=method(x,id(x,n),"iter",NULL,NULL);
     }
     char *v=fresh(x,"item"); Expr *b=block(x);
     if (c->popped) {
@@ -905,7 +919,7 @@ static void loops(X *x,Chain *c,Stage *s,End *end) {
     }
     if (c->reversed && lent_list(x,from)) {
         char *list=fresh(x,"list"),*i=fresh(x,"at"); Expr *cur=x->cur;
-        let(x,list,false,NULL,un(x,TOK_AMP,lent_list(x,from),false));
+        let(x,list,false,NULL,un(x,TOK_AMP,lent_list(x,from),false)); x->cur->stmts[x->cur->stmt_count-1]->whole=true;
         Expr *r=two(x,EXPR_RANGE,TOK_DOTDOT,num(x,0,"usize"),method(x,id(x,list),"len",NULL,NULL)); r->reversed=true;
         x->cur=b; let(x,v,false,NULL,un(x,TOK_AMP,two(x,EXPR_INDEX,TOK_EOF,id(x,list),id(x,i)),false)); x->cur=cur;
         Expr *f=for_over(x,i,r); f->by_ref=false; f->then_branch=body(x,s,(Elem){id(x,v),NULL},end,b); put_loop(x,f);
@@ -927,7 +941,7 @@ static void loops(X *x,Chain *c,Stage *s,End *end) {
         Expr *f=for_over(x,v,from); f->then_branch=body(x,s,(Elem){NULL,both},end,b); put_loop(x,f); x->at=was; return;
     }
     if (c->reversed) {
-        char *list=fresh(x,"list"); let(x,list,true,NULL,from);
+        char *list=fresh(x,"list"); let(x,list,true,NULL,from); x->cur->stmts[x->cur->stmt_count-1]->whole=true;
         run(x,method(x,id(x,list),"reverse",NULL,NULL)); from=with_tail(x,id(x,list));
     }
     Expr *f=for_over(x,v,from); f->then_branch=body(x,s,(Elem){id(x,v),NULL},end,b); put_loop(x,f); x->at=was;
@@ -1157,7 +1171,7 @@ static int gives(Expr *e) {
     return 0;
 }
 /* `let mut it = v.iter();` that `next()` and the like are called on later: a list of what is still to come, the next one last. */
-static const char *const steps[]={"next","peek","next_if","next_back","by_ref",NULL};
+static const char *const steps[]={"next","peek","next_if","next_back","by_ref","as_str",NULL};
 static bool steps_on(X *x,Expr *e,void *name) {
     if (e->kind==EXPR_CLOSURE && e->task) return within(x,e->rhs,steps_on,name);
     return e->kind==EXPR_METHOD_CALL && one_of(e->method_name,steps) && is_var(receiver(e),name);
@@ -1173,11 +1187,17 @@ bool clack_hold_chain(const ClosureEnv *v,Expr *e,const char *name,Expr *in,int 
     Expr *was=arena_alloc(x->a,sizeof(*was)); *was=*e; Chain *c=chain(x,was); Expr *list=collected(x,c),*cur=x->cur; x->cur=x->first.ahead; run(x,method(x,list,"reverse",NULL,NULL)); x->cur=cur;
     x->first.ahead->tail_expr=id(x,name_of(list)); become(e,x->first.ahead); return true;
 }
+static bool expand_chain(const ClosureEnv *v,Expr *e);
 static bool expand_step(const ClosureEnv *v,Expr *e) {
     if (e->kind!=EXPR_METHOD_CALL || !one_of(e->method_name,steps)) return false;
     X *x=start(v,e); Expr *on=receiver(e); const char *n=e->method_name;
     if (!turned_ident(x,on)) return false;
     if (eq(n,"peek") && !e->arg_count) { become(e,method(x,un(x,TOK_AMP,on,false),"last",NULL,NULL)); return true; }
+    if (eq(n,"as_str") && !e->arg_count) {  /* what is left of `s.chars()` */
+        TypeExpr *text=arena_alloc(x->a,sizeof(*text)); *text=(TypeExpr){.kind=TY_NAMED,.name="String",.span=e->span};
+        Expr *all=method(x,method(x,method(x,on,"iter",NULL,NULL),"rev",NULL,NULL),"collect",NULL,NULL); ADD(x->a,all->targs,all->targ_count,text);
+        become(e,all); return expand_chain(v,e);
+    }
     if (eq(n,"next_back") && !e->arg_count) {
         become(e,when(x,method(x,on,"is_empty",NULL,NULL),with_tail(x,id(x,"None")),with_tail(x,fn(x,"Some",method(x,copy(x,on,NULL),"remove",num(x,0,"usize"),NULL))))); return true;
     }
@@ -1192,7 +1212,7 @@ static bool expand_step(const ClosureEnv *v,Expr *e) {
 }
 static bool expand_chain(const ClosureEnv *v,Expr *e) {
     X *x=start(v,e); bool loop=e->kind==EXPR_FOR,stored=false; EndKind k=NO_END; Expr *on; bool popped=false;
-    if (loop) { if (adapter(e->for_iter)==NO_STAGE && !(e->for_iter->kind==EXPR_METHOD_CALL && (eq(e->for_iter->method_name,"values") || eq(e->for_iter->method_name,"char_indices") || eq(e->for_iter->method_name,"values_mut") || eq(e->for_iter->method_name,"iter_mut"))) &&
+    if (loop) { if (adapter(e->for_iter)==NO_STAGE && !(e->for_iter->kind==EXPR_METHOD_CALL && !e->for_iter->each && (eq(e->for_iter->method_name,"values") || eq(e->for_iter->method_name,"char_indices") || eq(e->for_iter->method_name,"values_mut") || eq(e->for_iter->method_name,"iter_mut"))) &&
         !maker(e->for_iter) && !turned_ident(x,e->for_iter)) return false;
         on=e->for_iter; k=BODY; if (on->kind==EXPR_METHOD_CALL && eq(on->method_name,"iter_mut") && !(from_library(x,on) && is_map(x,receiver(on)))) return false; }
     else if ((k=end_of(e))!=NO_END) { on=receiver(e); if (k==LAST && on->kind==EXPR_IDENT && !turned_ident(x,on)) return false; if (turned_ident(x,on)) { if (k==NEXT) { become(e,method(x,on,"pop",NULL,NULL)); return true; } popped=keeps(k); } }
@@ -1475,8 +1495,8 @@ static const char ready_text[]=
     " fn trim_matches(&self, f: impl FnMut(char) -> bool) -> String { let mut from = self.len(); let mut to = 0usize; for (at, c) in self.char_indices() { if !f(c) { if from > at { from = at; } to = at + " WIDE "; } } if from > to { return String::new(); } self.slice(from, to) }\n"
     "}\n"
     "impl Vec {\n"
-    " fn binary_search_by(&self, f: impl FnMut(_) -> Ordering) -> Result<usize, usize> { let mut size = self.len(); if size == 0 { return Err(0); } let mut base = 0usize; while size > 1 { let half = size / 2; let mid = base + half; if !f(&self[mid]).is_gt() { base = mid; } size -= half; } let last = f(&self[base]); if last.is_eq() { Ok(base) } else if last.is_lt() { Err(base + 1) } else { Err(base) } }\n"
-    " fn binary_search_by_key(&self, key: _, f: impl FnMut(_) -> _) -> Result<usize, usize> { let mut size = self.len(); if size == 0 { return Err(0); } let mut base = 0usize; while size > 1 { let half = size / 2; let mid = base + half; if !f(&self[mid]).cmp(&*key).is_gt() { base = mid; } size -= half; } let last = f(&self[base]).cmp(&*key); if last.is_eq() { Ok(base) } else if last.is_lt() { Err(base + 1) } else { Err(base) } }\n"
+    " fn binary_search_by(&self, f: impl FnMut(_) -> Ordering) -> Result<usize, usize> { let mut size = self.len(); if size == 0 { return Err(0); } let mut base = 0usize; while size > 1 { let half = size / 2; let mid = base + half; if !f(&self[mid]).is_gt() { base = mid; } size -= half; } let last: Ordering = f(&self[base]); if last.is_eq() { Ok(base) } else if last.is_lt() { Err(base + 1) } else { Err(base) } }\n"
+    " fn binary_search_by_key(&self, key: _, f: impl FnMut(_) -> _) -> Result<usize, usize> { let mut size = self.len(); if size == 0 { return Err(0); } let mut base = 0usize; while size > 1 { let half = size / 2; let mid = base + half; if !f(&self[mid]).cmp(&*key).is_gt() { base = mid; } size -= half; } let last: Ordering = f(&self[base]).cmp(&*key); if last.is_eq() { Ok(base) } else if last.is_lt() { Err(base + 1) } else { Err(base) } }\n"
     " fn partition_point(&self, f: impl FnMut(_) -> bool) -> usize { let mut size = self.len(); if size == 0 { return 0; } let mut base = 0usize; while size > 1 { let half = size / 2; let mid = base + half; if f(&self[mid]) { base = mid; } size -= half; } if f(&self[base]) { base + 1 } else { base } }\n"
     "}\n"
     "impl Option {\n"
@@ -1578,7 +1598,7 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
             if (i<off && p->self_ref) a=un(x,TOK_AMP,refers?un(x,TOK_STAR,a,false):a,p->self_mut);
             let(x,n,p->is_mut && !p->self_ref,t && t->kind!=TY_INFER && !(library && i<off)?t:NULL,a); to=id(x,n);
         }
-        *one=(Subst){p->name,to,s}; s=one;
+        *one=(Subst){p->name,to,s,false}; s=one;
     }
     x->self=self; x->other=true; x->ready=library; Expr *body=copy(x,f->body,s); x->ready=false; TypeExpr *ret=copy_type(x,f->ret_type); x->self=NULL; x->other=false;
     if (body->kind!=EXPR_BLOCK) body=with_tail(x,body);
@@ -1609,7 +1629,7 @@ Expr *clack_hold(const ClosureEnv *v,Expr *f,bool mut,Stmt ***lets,int *count) {
             if (can) { fail(x,f->span,"CL3003","it is not known here whether this closure takes the variable or only looks at it; write its type where it is made",k->name); break; }
             let(x,n,true,NULL,from);
         } else { let(x,n,false,NULL,un(x,TOK_AMP,from,false)); to=un(x,TOK_STAR,to,false); }
-        Subst *one=arena_alloc(x->a,sizeof(*one)); *one=(Subst){k->name,to,s}; s=one;
+        Subst *one=arena_alloc(x->a,sizeof(*one)); *one=(Subst){k->name,to,s,false}; s=one;
     }
     f=copy(x,plain,s); f->moves=false; if (!f->home) f->home=v->here(v->sema);
     *lets=x->first.ahead->stmts; *count=x->first.ahead->stmt_count; return f;

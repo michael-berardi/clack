@@ -90,10 +90,11 @@ given = {('String', 'push'): "'c'", ('String', 'replace'): '"b", "c"', ('String'
 before = {('String', 'parse_i64'): 'let x = "41";', ('String', 'parse_f64'): 'let x = "4.5";', ('Json', 'at'): 'let x = std::json::parse("[1, 2]").unwrap();', ('Json', 'array_get'): 'let x = std::json::parse("[1, 2]").unwrap();', ('Json', 'push'): 'let x = std::json::parse("[1, 2]").unwrap();',
           ('Json', 'as_i64'): 'let x = Json::int(3);', ('Json', 'as_f64'): 'let x = Json::float(3.5);', ('Json', 'as_bool'): 'let x = Json::bool(true);', ('Json', 'as_str'): 'let x = Json::str("s");', ('Json', 'as_string'): 'let x = Json::str("s");',
           ('Result', 'unwrap_err'): 'let x: Result<i64, String> = Err(String::from("e"));', ('Option', 'unwrap_err'): '', ('Json', 'unwrap_err'): ''}
-silent = {'push', 'push_str', 'clear', 'insert', 'set', 'sort', 'sort_unstable', 'reverse', 'truncate', 'reserve', 'extend', 'append', 'swap', 'resize', 'swap_remove'}
+silent = {'push', 'push_str', 'clear', 'insert', 'set', 'sort', 'sort_unstable', 'reverse', 'truncate', 'reserve', 'extend', 'append', 'swap', 'resize', 'swap_remove', 'forget__'}
 def use(of, n, late):
     k = takes[of][n][0]; a = given.get((of, n)) or ', '.join([{'number': '2', 'float': '1.5'}.get(of, '"b"')] * k); call = f'x.{n}({a})'; pre = before.get((of, n), setup[of])
     if not pre: return ''  # there is no error in one of these
+    if n == 'alias__': return ''  # for the library itself: two names for one list, of which one is given up with forget__
     if late: pre += ' let o = Some(x); match o { Some(x) => {'
     end = '}, None => {} } }' if late else '}'
     show = {'String': 'println!("{}", x);', 'Vec': 'println!("{}", x.join("|"));', 'Map': 'println!("{}", x.get("k").unwrap());' if n not in ('clear', 'remove') else 'println!("{}", x.len());', 'Json': 'println!("{}", x);'}.get(of, '')

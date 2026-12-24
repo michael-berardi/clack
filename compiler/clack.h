@@ -462,6 +462,9 @@ struct Expr {
     bool loose;            /* a block whose variables last as long as what is around it: no name in it can stand for another */
     bool by_ref;           /* a loop that gives a `&` to each element of what is lent, not a copy */
     bool open;             /* a number whose type nothing says yet, not even that it is whole */
+    bool each;             /* a method of the library that gives an iterator in Rust: its list can go on as a chain */
+    bool of_type;          /* a method that the type itself has, as generic.c found out: `iter()` of it is no list */
+    bool of_lists;         /* the other way round: a method of a list, a map or a text that nothing of the program gives */
     bool any_order;        /* a comparison of things of any type that has an order */
     bool checked;          /* the type checker has just been here: the next look takes what it found */
     MatchArm *as_result;   /* a match on an Option: its two arms if it turns out to be a Result */
@@ -478,6 +481,7 @@ struct Expr {
     TypeExpr *known;       /* what generic.c found it to be */
     bool as_plain;         /* a number that is matched behind a `&`: `known` is the reference, and later stages have the number */
     struct Site *site;     /* and what it stands for */
+    struct Item *means;    /* the method that is called, where generic.c knows it */
     /* async and std::task, set by the parser */
     bool awaited;      /* `.await` was written after it: a task that is stopped leaves here */
     bool stop_scope;   /* the operation of task::timeout, or the body of an arm of select!: stopping leaves only this */
@@ -503,6 +507,7 @@ struct Stmt {
     TypeExpr *let_type;
     Expr *let_init;
     bool let_mut;
+    bool whole;            /* a `let` for what a chain goes over: its temporaries last as long as the chain */
     Expr *expr;
     bool has_semi;
     Item *item;
@@ -616,10 +621,19 @@ struct Item {
     struct Bound { TypeExpr *of, *trait; } *bounds;  /* `T: Trait`, wherever it is written; for a trait `Self: Super` */
     int bound_count;
     TypeExpr *trait_ref, *target_ref;  /* impl: both as they are written */
+    bool wanted;            /* a type of the library that this program uses */
+    bool swaps;             /* a function of the library that exchanges what its two `&mut` point to */
+    bool is_text;           /* a type of the library that is a text to the later stages: Path, OsStr */
+    bool is_pointer;        /* one that stands for what is in it, as Box does: Arc, MutexGuard */
+    bool is_mut_static;     /* `static mut` */
+    struct Item *cell;      /* static: the function that lends the one value of it, which is made when it is first asked for */
+    bool gives_own;         /* what it returns holds no reference to `self`, whatever `T` and `Self::Item` are */
+    bool is_cell;           /* that function: its body is `{ &make() }` */
+    bool is_called;         /* a C function of the library: only what is called is declared */
     bool check_only;        /* a generic function with stand-ins for its parameters: it is checked, and not compiled */
     bool self_in_box;       /* a method with `self: Box<Self>` */
     struct Item *of_impl;   /* of a method: where it is written */
-    struct Item *on_drop, *on_debug, *on_eq, *on_clone, *on_write, *on_read;  /* struct or enum: what it has of its own for these, where nobody wrote the call */
+    struct Item *on_drop, *on_debug, *on_eq, *on_order, *on_clone, *on_write, *on_read;  /* struct or enum: what it has of its own for these, where nobody wrote the call */
 };
 
 typedef struct ModuleAst {
@@ -635,8 +649,11 @@ typedef struct ModuleAst {
     int type_count;
     Expr **paths;      /* every expression that may name a type: `T::f`, `T { .. }` */
     int path_count;
+    bool methods;  /* it calls something that clack_methods.cl may have */
     Pattern **pats;    /* every pattern that may name one */
     int pat_count;
+    TypeExpr **trait_refs;  /* every trait that is asked for or implemented */
+    int trait_ref_count;
     char *path;        /* where it is mounted; NULL for the root */
     bool rust_dialect;
     bool strict_linear;
@@ -689,6 +706,7 @@ typedef struct GenericHost {
     void *sema;
     Item *(*fn)(void *sema, const Item *from, Expr *e);      /* the function an expression names; the expression is rewritten to its unique name */
     Item *(*constant)(void *sema, const Item *from, Expr *e);
+    Item *(*in_c)(void *sema, const Item *from, Expr *e);    /* the same for a function in C */
     Item *aliases;
 } GenericHost;
 void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHost *host, DiagList *diags);
@@ -773,6 +791,7 @@ typedef struct MirLocal {
     bool is_param;
     bool view;              /* a copy of a part of what a shared reference refers to: every use of it makes another */
     signed char refs;       /* its value, or what it refers to, can hold references: 1 yes, -1 no, 0 not known */
+    bool seen;              /* the name a pattern gives to what it found behind a `&`, or the part it was bound from */
     bool frozen;            /* a copy bound through a `&mut` to a shared reference: it cannot be changed */
     bool window;            /* a name a pattern or a loop gives for a place behind a `&`: a borrow of it is one of that place */
     bool pointer;           /* `let r = &place;`: surely a pointer to that, and never changed */
@@ -909,6 +928,7 @@ typedef struct CodegenOpts {
 } CodegenOpts;
 
 /* Whether a path (`std::json::parse`) names a function of the standard library. */
+int clack_library_method(const char *name);
 const char *clack_sync_type(const char *path);        /* the name of a type of std::task after sema */
 bool clack_is_sync_type(const char *name);
 const char *clack_sync_returns(const char *of,const char *fn);  /* with T for what it carries; `of` ends in :: for a function */
@@ -942,8 +962,8 @@ bool clack_cas_ensure_runtime(const char *rt_dir, const char *cc,
 /* Optional runtime modules. The core archive (libclack_rt.a) stays free of
  * sockets, threads and libcurl; each module below is its own lazily built
  * CAS archive, linked only into programs whose generated C references it. */
-enum { CLACK_RT_MOD_HTTP = 1u, CLACK_RT_MOD_NET = 2u, CLACK_RT_MOD_THREAD = 4u, CLACK_RT_MOD_ML = 8u, CLACK_RT_MOD_COUNT = 4 };
-const char *clack_runtime_mod_name(int index);       /* "http", "net", "thread", "ml" */
+enum { CLACK_RT_MOD_HTTP = 1u, CLACK_RT_MOD_NET = 2u, CLACK_RT_MOD_THREAD = 4u, CLACK_RT_MOD_ML = 8u, CLACK_RT_MOD_STD = 16u, CLACK_RT_MOD_COUNT = 5 };
+const char *clack_runtime_mod_name(int index);       /* "http", "net", "thread", "ml", "std" */
 unsigned clack_runtime_mods_used(const char *c_text); /* CLACK_RT_MOD_* bit set */
 /* core_lib_path is the archive returned by clack_cas_ensure_runtime; the
  * module is compiled against the header published beside it. out_deps

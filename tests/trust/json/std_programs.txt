@@ -1,0 +1,36 @@
+-- 0
+{"name":"a","tags":["b","x"],"env":{"K":"V"},"root":"/r/s","deps":[{"crateName":"q","ver":[1,2],"kind":"dev"}]}
+true
+-- 1
+[("z", 7, Build)]
+{"items":[{"crateName":"z","ver":[3,4],"kind":"build"}],"next":null}
+-- 2
+3
+Some("x")
+-- 3
+6
+["k=\"v\"", "z=null"]
+Some(["k", "z"])
+-- 4
+[Dev, Build]
+{"dev":1,"build":1}
+-- 5
+Cfg { name: "a", tags: {"b", "x"}, env: {"K": "V"}, root: Some("/r/s"), deps: [Dep { crate_name: "q", ver: (1, 2), kind: Dev }] }
+Some("s")
+-- 6
+invalid type: integer `3`, expected a string at line 1 column 10
+missing field `crateName` at line 1 column 3
+unknown variant `nope`, expected `dev` or `build` at line 1 column 6
+-- 7
+[{"crateName":"c0","ver":[0,0],"kind":"dev"},{"crateName":"c1","ver":[1,0],"kind":"dev"},{"crateName":"c2","ver":[2,0],"kind":"dev"}]
+-- 8
+6
+false
+-- 9
+2
+[3, 2, 1] [1,2,3]
+{"crateName":"q","ver":[1,2],"kind":"dev"}
+{"name":"a","tags":["b","new","x"],"env":{"K":"V"},"root":"/r/s","deps":[{"crateName":"q","ver":[1,2],"kind":"dev"}]}
+-- 10
+[1,3,{"z":true}]
+[1,"s",{"z":true}] 3

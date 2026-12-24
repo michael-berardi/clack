@@ -24,13 +24,19 @@ $Srcs = @(
   "$Root\compiler\main.c"
 )
 
+# The part of the standard library that is written in Clack, as text in the compiler.
+foreach ($Part in "std", "methods") {
+  $Text = Get-Content "$Root\runtime\clack_$Part.cl" | ForEach-Object { '"' + $_.Replace('\', '\\').Replace('"', '\"') + '\n",' }
+  [IO.File]::WriteAllLines("$Root\build\$($Part)_library.h", $Text)
+}
+
 $RootEsc = $Root.Replace('\', '/')
 if (Get-Command cl.exe -ErrorAction SilentlyContinue) {
-  & cl.exe /nologo /O2 /std:c11 /W3 /D_CRT_SECURE_NO_WARNINGS "/DCLACK_ROOT_DIR=`"$RootEsc`"" "/I$Root\compiler" "/I$Root\runtime" @Srcs "/Fe:$Root\build\clack.exe"
+  & cl.exe /nologo /O2 /std:c11 /W3 /D_CRT_SECURE_NO_WARNINGS "/DCLACK_ROOT_DIR=`"$RootEsc`"" "/I$Root\compiler" "/I$Root\runtime" "/I$Root\build" @Srcs "/Fe:$Root\build\clack.exe"
 } elseif (Get-Command clang.exe -ErrorAction SilentlyContinue) {
-  & clang.exe -O2 -std=c11 -Wall -Wextra -Wno-unused-parameter "-DCLACK_ROOT_DIR=`"$RootEsc`"" "-I$Root\compiler" "-I$Root\runtime" @Srcs -o "$Root\build\clack.exe"
+  & clang.exe -O2 -std=c11 -Wall -Wextra -Wno-unused-parameter "-DCLACK_ROOT_DIR=`"$RootEsc`"" "-I$Root\compiler" "-I$Root\runtime" "-I$Root\build" @Srcs -o "$Root\build\clack.exe"
 } elseif (Get-Command gcc.exe -ErrorAction SilentlyContinue) {
-  & gcc.exe -O2 -std=c11 -Wall -Wextra -Wno-unused-parameter "-DCLACK_ROOT_DIR=`"$RootEsc`"" "-I$Root\compiler" "-I$Root\runtime" @Srcs -o "$Root\build\clack.exe" -lm
+  & gcc.exe -O2 -std=c11 -Wall -Wextra -Wno-unused-parameter "-DCLACK_ROOT_DIR=`"$RootEsc`"" "-I$Root\compiler" "-I$Root\runtime" "-I$Root\build" @Srcs -o "$Root\build\clack.exe" -lm
 } else {
   throw "No C11 compiler found (cl.exe, clang.exe, or gcc.exe required)."
 }

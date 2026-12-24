@@ -286,6 +286,17 @@ uint64_t clack_pow_u64(uint64_t a, uint64_t n, const char *file, int line) {
     }
     return r;
 }
+#if defined(__SIZEOF_INT128__)
+#define WIDE_POW(name, type, mul) \
+type name(type a, uint64_t n, const char *file, int line) { \
+    type r = n & 1 ? a : 1; \
+    while (n >>= 1) { a = mul(a, a, file, line); if (n & 1) r = mul(r, a, file, line); } \
+    return r; \
+}
+WIDE_POW(clack_pow_i128, clack_i128, clack_mul_i128)
+WIDE_POW(clack_pow_u128, clack_u128, clack_mul_u128)
+#undef WIDE_POW
+#endif
 static size_t growth(size_t cap, size_t need) {
     size_t next = cap < 8 ? 8 : size_add(cap, cap);
     return next > need ? next : need;
@@ -550,9 +561,8 @@ bool clack_str_parse_f64(ClackString s, double *out) {
     return ok;
 }
 
-/* Shortest round-trip decimal, using ECMAScript's fixed/exponential cutoffs.
- * Search increasing significant precision, then place the point ourselves. */
-/* The fewest digits that read back as v > 0; the first stands before the point, times ten to the power *power. */
+/* The fewest digits that read back as v > 0; the first stands before the point, times ten to the power *power.
+ * Search increasing significant precision. */
 static int decimal_digits(double v, char digits[24], int *power) {
     char buf[64];
     int n = 0, exp = 0;
@@ -586,13 +596,18 @@ static int decimal_digits(double v, char digits[24], int *power) {
     *power = exp;
     return n;
 }
-static size_t decimal_f64(char out[64], double v) {
-    if (v == 0) { out[0] = '0'; return 1; }
+/* Shortest round-trip decimal; the point is placed here.
+ * JSON has ECMAScript's cutoffs between fixed and exponential, `{:?}` has Rust's, and `{}` is never exponential. */
+typedef enum { FOR_JSON, FOR_DISPLAY, FOR_DEBUG } DecimalStyle;
+enum { DECIMAL_ROOM = 352 };
+static size_t decimal_f64(char *out, size_t room, double v, DecimalStyle style) {
     size_t len = 0;
+    if (style != FOR_JSON && signbit(v)) { out[len++] = '-'; v = -v; }
+    if (v == 0) { out[len++] = '0'; return len; }
     if (v < 0) { out[len++] = '-'; v = -v; }
     char digits[24];
     int exp, n = decimal_digits(v, digits, &exp);
-    bool scientific = exp < -6 || exp >= 21;
+    bool scientific = style == FOR_JSON ? exp < -6 || exp >= 21 : style == FOR_DEBUG && (exp < -4 || exp >= 16);
     int point = scientific ? 1 : exp + 1;
     if (point <= 0) out[len++] = '0';
     for (int i = point < 0 ? point : 0; i < n || i < point; ++i) {
@@ -600,19 +615,20 @@ static size_t decimal_f64(char out[64], double v) {
         out[len++] = i < 0 || i >= n ? '0' : digits[i];
     }
     if (scientific) {
-        int count = snprintf(out + len, 64 - len, "e%+d", exp);
-        REQUIRE(count > 0 && (size_t)count < 64 - len, "invalid exponent");
+        int count = snprintf(out + len, room - len, style == FOR_JSON ? "e%+d" : "e%d", exp);
+        REQUIRE(count > 0 && (size_t)count < room - len, "invalid exponent");
         len += (size_t)count;
     }
     return len;
 }
 
-ClackString clack_str_from_f64(double v) {
-    if (!isfinite(v)) return clack_str_from_cstr(isnan(v) ? "NaN" : v < 0 ? "-Infinity" : "Infinity");
-    char buf[64];
-    size_t len = decimal_f64(buf, v);
+static ClackString text_of_f64(double v, DecimalStyle style) {
+    if (!isfinite(v)) return clack_str_from_cstr(isnan(v) ? "NaN" : v < 0 ? "-inf" : "inf");
+    char buf[DECIMAL_ROOM];
+    size_t len = decimal_f64(buf, sizeof buf, v, style);
     return clack_str_from_len(buf, len);
 }
+ClackString clack_str_from_f64(double v) { return text_of_f64(v, FOR_DISPLAY); }
 
 /* The double that is written with as few digits as this float needs: 0.1f is 0.1, not 0.10000000149011612. */
 double clack_f32_wide(float v) {
@@ -625,8 +641,9 @@ double clack_f32_wide(float v) {
     return strtod(buf, NULL);
 }
 ClackString clack_str_from_f32(float v) { return clack_str_from_f64(clack_f32_wide(v)); }
-/* `{:?}` of 1.0 is 1.0. Takes s over. */
-ClackString clack_str_with_point(ClackString s) {
+/* `{:?}` of 1.0 is 1.0, and of 1e16 it is 1e16. */
+ClackString clack_str_debug_f64(double v) {
+    ClackString s = text_of_f64(v, FOR_DEBUG);
     for (size_t i = 0; i < s.len; ++i) if (!strchr("-0123456789", s.data[i])) return s;
     clack_str_push_len(&s, ".0", 2);
     return s;
@@ -737,6 +754,20 @@ static ClackString number_out(const char *head, const char *digits, size_t len, 
     clack_str_push_len(&out, digits, len);
     return out;
 }
+#if defined(__SIZEOF_INT128__)
+ClackString clack_str_int_as_wide(clack_u128 v, bool negative, char as, bool plus, bool prefix, bool zeros, const char *fill, char how, size_t width) {
+    char buf[128], head[4] = {0}, *at = buf + sizeof buf;
+    unsigned base = as == 'd' ? 10 : as == 'o' ? 8 : as == 'b' ? 2 : 16;
+    if (negative) v = 0 - v;
+    do *--at = (as == 'X' ? "0123456789ABCDEF" : "0123456789abcdef")[v % base]; while (v /= base);
+    size_t n = 0;
+    if (negative || plus) head[n++] = negative ? '-' : '+';
+    if (prefix && base != 10) { head[n++] = '0'; head[n] = as == 'X' ? 'x' : as; }
+    return number_out(head, at, (size_t)(buf + sizeof buf - at), zeros, fill, how, width);
+}
+ClackString clack_str_from_i128(clack_i128 v) { return clack_str_int_as_wide((clack_u128)v, v < 0, 'd', false, false, false, " ", 0, 0); }
+ClackString clack_str_from_u128(clack_u128 v) { return clack_str_int_as_wide(v, false, 'd', false, false, false, " ", 0, 0); }
+#endif
 ClackString clack_str_int_as(uint64_t v, bool negative, char as, bool plus, bool prefix, bool zeros, const char *fill, char how, size_t width) {
     char buf[64], head[4] = {0}, *at = buf + sizeof buf;
     unsigned base = as == 'd' ? 10 : as == 'o' ? 8 : as == 'b' ? 2 : 16;
@@ -1049,6 +1080,11 @@ SORT_WITH(sort_pair, SortPair, SORT_KEY_PAIR)
         (x)[i] = b ^ (kind == 1 ? top : (T)(neg | top)); \
     } \
 } while (0)
+#if defined(__SIZEOF_INT128__)
+static int cmp_u128(const void *a, const void *b) { clack_u128 x = *(const clack_u128 *)a, y = *(const clack_u128 *)b; return (x > y) - (x < y); }
+static int cmp_i128(const void *a, const void *b) { clack_i128 x = *(const clack_i128 *)a, y = *(const clack_i128 *)b; return (x > y) - (x < y); }
+void clack_vec_sort_wide(ClackVec *v, bool with_sign) { if (v->len > 1) qsort(v->data, v->len, sizeof(clack_u128), with_sign ? cmp_i128 : cmp_u128); }
+#endif
 void clack_vec_sort_num(ClackVec *v, int kind) {
     size_t n = v->len, w = v->elem_size;
     if (n < 2) return;
@@ -1352,6 +1388,8 @@ static uint64_t siphash13(const uint8_t *in, size_t len) {
 #define MAP_LOW UINT64_C(0xffffffff)
 
 static inline uint64_t map_hash(ClackString key) { return siphash13((const uint8_t *)key.data, key.len); }
+
+uint64_t clack_hash_bytes(const void *p, size_t n) { return siphash13(p, n); }
 
 static void map_index_add(ClackMap *m, uint64_t hash, size_t entry) {
     size_t mask = m->index_cap - 1, pos = (size_t)hash & mask;
@@ -2283,7 +2321,7 @@ static void json_write(JsonOutput *out, const ClackJson *v, JsonStyle style, uns
             return;
         }
         char buf[64];
-        size_t n = decimal_f64(buf, f);
+        size_t n = decimal_f64(buf, sizeof buf, f, FOR_JSON);
         json_bytes(out, buf, n);
         return;
     }
@@ -4815,3 +4853,22 @@ int64_t clack_proc_pipe_wait(int64_t h) { (void)h; return -1; }
 void clack_proc_pipe_kill(int64_t h) { (void)h; }
 #endif
 #endif /* CLACK_SHA_ONLY */
+#ifndef CLACK_SHA_ONLY
+#include <stdatomic.h>
+/* ---- a value of a `static`, made when it is first asked for: 0 not yet, 1 somebody is making it, 2 there ---- */
+bool clack_once_first(int64_t *once) {
+    _Atomic int64_t *o = (_Atomic int64_t *)once;
+    if (atomic_load_explicit(o, memory_order_acquire) == 2) return false;
+    int64_t none = 0;
+    if (atomic_compare_exchange_strong(o, &none, 1)) return true;
+    for (int tries = 0; atomic_load_explicit(o, memory_order_acquire) != 2; ++tries) {
+#ifdef _WIN32
+        Sleep(tries > 50);
+#else
+        if (tries < 50) sched_yield(); else nanosleep(&(struct timespec){0, 100000}, NULL);
+#endif
+    }
+    return false;
+}
+void clack_once_done(int64_t *once) { atomic_store_explicit((_Atomic int64_t *)once, 2, memory_order_release); }
+#endif

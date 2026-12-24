@@ -79,6 +79,7 @@ typedef struct {
     bool learnt;
     bool cast;  /* `as` cuts off, everything else keeps a number whole */
     struct Jump *jumps;  /* the loops around, the innermost first */
+    Text made_ref; /* the last reference to a value without a name that was made because a reference was wanted */
     bool window; /* the pattern at hand is matched against what is behind a `&` */
     bool copies; /* its names are copies, also of what is behind a reference in there */
     bool lent;  /* the pattern at hand is matched against something lent with `&mut`: its names are references into that */
@@ -124,6 +125,7 @@ static bool uns(Text t) { return t && (t[0]=='u' || eq(t,"char")); }
 static bool integer(Text t) {
     return t && (((*t=='u' || *t=='i') && (isdigit((unsigned char)t[1]) || eq(t+1,"size"))) || eq(t,"char"));
 }
+static bool wide(Text t) { return eq(t,"i128") || eq(t,"u128"); }
 static bool generic(Text t, Text base) { return starts(t,base) && t[strlen(base)]=='<'; }
 static bool option(Text t) { return generic(t,"Option"); }
 static bool result(Text t) { return generic(t,"Result"); }
@@ -549,6 +551,7 @@ static Text ctype(CG *g, Text t) {
         {"char","uint32_t"},{"bool","bool"},{"f32","float"},{"f64","double"},{"()","void"},{NULL,NULL}};
     t=canon(g,t);
     if (!known(t) || open_itself(t)) return "int64_t";
+    if (wide(t)) { g->needs_rt=true; return *t=='u'?"clack_u128":"clack_i128"; }
     for (int i=0;prim[i].t;i++) if (eq(t,prim[i].t)) return prim[i].c;
     if (*t=='&') {
         Text inner=t+1;
@@ -619,6 +622,14 @@ static Text ret_type(CG *g,Item *fn,Text owner) {
     Text t=type(g,fn->ret_type); g->owner=old;
     return t?t:"()";
 }
+static Expr *operand(Expr *e) { return e->lhs?e->lhs:(e->rhs?e->rhs:e->callee); }
+static bool own_method(CG *g,Text name,bool changing);
+/* `s.find(x)` of a text, which is an Option where it is used as one, and a position or -1 elsewhere. A type of the program may have a find too. */
+static bool is_found(CG *g,Expr *e) {
+    if (!e || e->kind!=EXPR_METHOD_CALL || e->arg_count!=1 || !(eq(e->method_name,"find") || eq(e->method_name,"rfind"))) return false;
+    Text on=operand(e)->resolved_type; while (on && *on=='&') on+=!strncmp(on,"&mut ",5)?5:1;
+    return on && strcmp(on,"_")?eq(on,"String") || eq(on,"str"):!own_method(g,e->method_name,false);
+}
 static Value expr(CG *g,Expr *e,Text expected);
 static void sb_insert(StrBuf *b,size_t at,Text s);
 static Value block(CG *g,Expr *e,Text expected);
@@ -629,8 +640,13 @@ static bool has_refs(CG *g,Text t,int deep);
 static bool a_place(Expr *e);
 static Value pointed(CG *g,Value v);
 static void do_return(CG *g,Value x);
-static Expr *operand(Expr *e) { return e->lhs?e->lhs:(e->rhs?e->rhs:e->callee); }
-static Text hint(CG *g,Expr *e) { return e && known(e->resolved_type) && !eq(e->resolved_type,"tuple")?whole(g,canon(g,e->resolved_type)):NULL; }
+/* The type checker calls every tuple the same; in a list of them what they hold is still to be found. */
+static Text no_tuple(CG *g,Text t) {
+    Text at=t?strstr(t,"tuple"):NULL;
+    if (!at || at==t || !strchr("<, [&",at[-1]) || !(at[5]=='>' || at[5]==',' || at[5]==']' || at[5]==';' || !at[5])) return t;
+    return no_tuple(g,fmt(g,"%.*s_%s",(int)(at-t),t,at+5));
+}
+static Text hint(CG *g,Expr *e) { return e && known(e->resolved_type) && !eq(e->resolved_type+strspn(e->resolved_type,"&"),"tuple")?whole(g,no_tuple(g,canon(g,e->resolved_type))):NULL; }
 static Text made(CG *g,Expr *e) { return opened(g,hint(g,e),e,true); }  /* what e makes: the type checker leaves inner parts open too */
 static Text prefer(Text t,Text fallback) { return known(t) && !empty(t)?t:fallback; }
 /* Generate type-specific glue only for types that own runtime storage.
@@ -939,17 +955,25 @@ static void names_end(CG *g,Binding *scope) {
     if (g->lends) for (Binding *h=g->vars;h && h!=scope;h=h->next) lends_done(g,h->val.code);
     g->vars=scope;
 }
+/* A name that went out of reach before, as those of a closure that is written out where it is called. */
+static bool name_gone(CG *g,Text holder) {
+    if (!holder || !starts(holder,"v_")) return false;
+    for (Binding *b=g->vars;b;b=b->next) if (b->val.code && eq(b->val.code,holder)) return false;
+    return true;
+}
 /* The names since `scope` end here: nothing that stays may rest on one of them. `all`: the value at hand, of type t, is all that stays. */
 static void lends_end(CG *g,Binding *scope,int born,Text t,Span at,bool all) {
     if (g->lends && (!t || empty(t) || !points(g,t))) lent_to(g,NULL);
     if (g->lends) for (Binding *b=g->vars;b && b!=scope;b=b->next) for (struct Lend *l=g->lends;l;l=l->next) {
         if (!l->root || !eq(l->root,b->val.code)) continue;
+        if (name_gone(g,l->holder)) { l->root=NULL; continue; }
         bool stays=!l->holder;
         if (!stays && !all) { stays=true; for (Binding *h=g->vars;h && h!=scope;h=h->next) if (eq(h->val.code,l->holder)) stays=false; }
         if (stays) error(g,at,fmt(g,"`%s` is a copy that ends here, and a reference to it would stay: write `&` and the place it comes from, or `.clone()`",b->name));
         if (!all) l->root=NULL;
     }
     for (struct Lend *l=g->lends;l;l=l->next) if (l->root && l->born>born) {
+        if (name_gone(g,l->holder)) { l->root=NULL; continue; }
         bool stays=!l->holder;
         if (!stays && !all) { stays=true; for (Binding *h=g->vars;h && h!=scope;h=h->next) if (eq(h->val.code,l->holder)) stays=false; }
         if (stays) error(g,at,"this is a copy that ends here, and a reference to it would stay: write `&` and the place it comes from, or `.clone()`");
@@ -980,6 +1004,7 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
     }
     settle(g,t,x.type);
     if (t[0]=='&') {
+        bool made=false;
         if (*x.type=='&') {  /* `&&T` is a pointer to a pointer: match the depth, never pass one for the other */
             size_t have=strspn(x.type,"&"),need=strspn(t,"&");
             if (have<need || !refers_to(g,canon(g,t+need),canon(g,x.type+have))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
@@ -989,10 +1014,12 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
         if (!refers_to(g,canon(g,t+strspn(t,"&")),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
         bool kept=stays(x);
         x=number_kept(g,x);
-        if (!kept && !x.movable && (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && e->kind!=EXPR_UNARY))) { x=copy(g,x); if (starts(x.code,"cl_t")) lend(g,x.code,++g->births); }
+        if (!kept && !x.movable && (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && e->kind!=EXPR_UNARY))) { x=copy(g,x); if (starts(x.code,"cl_t")) { made=true; lend(g,x.code,++g->births); } }
         if (x.fixed || strstr(x.code,"cl_t")) g->lent_tmp=true;
+        made|=x.movable;
         lends(g,e,g->written);
-        return val(eq(t,"&_")?fmt(g,"&%s",x.type):t,fmt(g,"&(%s)",x.code));
+        x=val(eq(t,"&_")?fmt(g,"&%s",x.type):t,fmt(g,"&(%s)",x.code)); if (made) g->made_ref=x.code;
+        return x;
     }
     x=deref(g,x);
     if ((result(x.type) || option(x.type)) && eq(arg(g,x.type,0),t)) {
@@ -1095,6 +1122,7 @@ static Value part(CG *g,Expr *e,Text t) {
     return x.movable?x:copy(g,x);
 }
 static Text literal(CG *g,int64_t n,Text t) {
+    if (wide(t)) return n<0 && g->minus?fmt(g,"((clack_i128)%s)",literal(g,n,"i64")):fmt(g,"((clack_%s)UINT64_C(%llu))",t,(unsigned long long)n);
     if (uns(t)) return fmt(g,"UINT64_C(%llu)",(unsigned long long)n);
     if (n==INT64_MIN) return "INT64_MIN";
     return fmt(g,"%sINT64_C(%lld)",n<0?"-":"",(long long)(n<0?-n:n));
@@ -1166,12 +1194,41 @@ static Text record_eq(CG *g,Expr *e,Text x,Text y,Item *it) {
     line(g,"default: break;"); g->indent--; line(g,"}");
     return same.code;
 }
+/* The first part that differs decides, as in Rust: r becomes -1, 0 or 1, and 2 where a NaN has no place. */
+static void order(CG *g,Expr *e,Text t,Text x,Text y,Text r) {
+    if (empty(t)) return;
+    if (string(t)) { line(g,"{ int c = clack_str_cmp(%s, %s); %s = c < 0 ? -1 : c > 0; }",x,y,r); return; }
+    if (integer(t) || floating(t) || eq(t,"bool")) { line(g,"%s = %s < %s ? -1 : %s > %s ? 1 : %s == %s ? 0 : 2;",r,x,y,x,y,x,y); return; }
+    if (option(t) || result(t)) {
+        Text tag=option(t)?"is_some":"is_ok",f=option(t)?"val":"ok",v=arg(g,t,0);
+        line(g,"%s = %s(int)%s.%s - (int)%s.%s%s;",r,option(t)?"":"-(",x,tag,y,tag,option(t)?"":")");
+        line(g,"if (!%s && %s.%s) {",r,x,tag); g->indent++; order(g,e,v,fmt(g,"%s.%s",x,f),fmt(g,"%s.%s",y,f),r); g->indent--;
+        if (result(t)) { line(g,"} else if (!%s) {",r); g->indent++; order(g,e,arg(g,t,1),fmt(g,"%s.err",x),fmt(g,"%s.err",y),r); g->indent--; }
+        line(g,"}"); return;
+    }
+    if (generic(t,"Tuple")) {
+        int n=0; line(g,"%s = 0;",r);
+        for (;arg(g,t,n);n++) { line(g,"if (!%s) {",r); g->indent++; order(g,e,arg(g,t,n),fmt(g,"%s.f%d",x,n),fmt(g,"%s.f%d",y,n),r); g->indent--; line(g,"}"); }
+        return;
+    }
+    if (generic(t,"Vec")) {
+        Text et=elem(g,t),ct=storage(g,et),i=fresh(g); line(g,"%s = 0;",r);
+        line(g,"for (size_t %s = 0; !%s && %s < %s.len && %s < %s.len; ++%s) {",i,r,i,x,i,y,i); g->indent++;
+        order(g,e,et,fmt(g,"((%s *)%s.data)[%s]",ct,x,i),fmt(g,"((%s *)%s.data)[%s]",ct,y,i),r); g->indent--; line(g,"}");
+        line(g,"if (!%s) %s = %s.len < %s.len ? -1 : %s.len > %s.len;",r,r,x,y,x,y); return;
+    }
+    error(g,e->span,fmt(g,"%s has no order; does it lack #[derive(PartialOrd)]?",t));
+}
 static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
     Text t=a.type, x=a.code, y=b.code, sign=opstr(op);
     Text same=op==TOK_EQEQ || op==TOK_NEQ?json_equal(g,a,b):NULL;
     if (same) return val("bool",fmt(g,"%s%s",op==TOK_NEQ?"!":"",same));
     bool cmp=(op>=TOK_EQEQ && op<=TOK_GE);
     if (!sign) { error(g,e->span,"unsupported binary operator"); return unit(); }
+    if (cmp && op!=TOK_EQEQ && op!=TOK_NEQ && (option(t) || result(t) || generic(t,"Vec") || generic(t,"Tuple") || user_type(g,t))) {
+        Text r=fresh(g); line(g,"int %s = 0;",r); order(g,e,t,x,y,r);
+        return val("bool",fmt(g,op==TOK_LT?"(%s == -1)":op==TOK_LE?"(%s <= 0)":op==TOK_GT?"(%s == 1)":"((unsigned)%s < 2)",r));
+    }
     if (string(t)) {
         if (op==TOK_PLUS && a.movable) {  /* nobody else has the left one: the right one goes on its end */
             line(g,"clack_str_push_str(&%s, %s);",x,y);
@@ -1233,22 +1290,23 @@ static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
     Text where=loc(g,e), ct=ctype(g,t);
     if (wrap && !shift) {
         if (eq(t,"i64")) return val(t,fmt(g,"clack_wrap_%s_i64(%s, %s)",name,x,y));
-        return val(t,fmt(g,"((%s)((uint64_t)%s %s (uint64_t)%s))",ct,x,sign,y));
+        return val(t,fmt(g,"((%s)((%s)%s %s (%s)%s))",ct,wide(t)?"clack_u128":"uint64_t",x,sign,wide(t)?"clack_u128":"uint64_t",y));
     }
     if (shift) {
         if (bits==64 && !u && !wrap) return tmp(g,t,fmt(g,"clack_%s_i64(%s, %s, %s)",name,x,y,where));
         if (wrap) y=fmt(g,"((uint64_t)%s %% %d)",y,bits);
         else line(g,"clack_assert_cond((uint64_t)%s < %d, \"shift out of range\", %s);",y,bits,where);
-        return val(t,fmt(g,"((%s)((%s)%s %s %s))",ct,u || op==TOK_SHL?"uint64_t":"int64_t",x,sign,y));
+        return val(t,fmt(g,"((%s)((%s)%s %s %s))",ct,u || op==TOK_SHL?wide(t)?"clack_u128":"uint64_t":wide(t)?"clack_i128":"int64_t",x,sign,y));
     }
     bool u32_div=false;
     if (proved(g,e,MIR_BINOP,op,t,&u32_div)) {
         /* Small nonnegative division and remainder can vectorize even on
          * targets without a packed 64-bit multiply-high instruction. Widen
          * the result back to the Clack type before any further arithmetic. */
-        Text wide=u32_div?"uint32_t":u?"uint64_t":"int64_t";
-        return val(t,fmt(g,"((%s)((%s)(%s) %s (%s)(%s)))",ct,wide,x,sign,wide,y));
+        Text as=wide(t)?ct:u32_div?"uint32_t":u?"uint64_t":"int64_t";
+        return val(t,fmt(g,"((%s)((%s)(%s) %s (%s)(%s)))",ct,as,x,sign,as,y));
     }
+    if (wide(t)) return tmp(g,t,fmt(g,"clack_%s_%s(%s, %s, %s)",name,t,x,y,where));
     Value r=tmp(g,u?"u64":"i64",fmt(g,"clack_%s_%s64(%s, %s, %s)",name,u?"u":"i",x,y,where));
     if (bits<64) {
         Text check=u?fmt(g,"%s <= UINT%d_MAX",r.code,bits):fmt(g,"%s >= INT%d_MIN && %s <= INT%d_MAX",r.code,bits,r.code,bits);
@@ -1275,7 +1333,7 @@ static Text three_way(CG *g,Expr *e,Value a,Value b) {
     if (string(t)) return fmt(g,"clack_str_cmp(%s, %s)",x,y);
     if (floating(t)) return fmt(g,"(%s < %s ? -1 : %s > %s ? 1 : %s == %s ? 0 : 2)",x,y,x,y,x,y);
     if (integer(t) || eq(t,"bool")) return fmt(g,"((%s > %s) - (%s < %s))",x,y,x,y);
-    Item *own=method(g,t,"cmp"),*it=user_type(g,t);
+    Item *it=user_type(g,t),*own=it && it->on_order?it->on_order:method(g,t,"cmp");
     if (own && own->body) { g->calls=true; bool ref=own->param_count>1 && own->params[1].type && own->params[1].type->kind==TY_REF; return fmt(g,"(%s(%s(%s), %s(%s)).tag - 1)",symbol(g,own,t),own->params[0].self_ref?"&":"",x,ref?"&":"",y); }
     if (++g->eq_depth>64) { error(g,e->span,"a type that holds itself needs a `cmp` of its own"); --g->eq_depth; return "0"; }
     Text c=local(g,"i32","0").code; line(g,"(void)%s;",c);
@@ -1547,7 +1605,7 @@ static const struct { Text of,take; } library_takes[]={
         "to_lowercase:0 to_uppercase:0 lines:0 nfc:0 find:1 rfind:1 contains:1 starts_with:1 ends_with:1 eq:1 split:1 concat:1 push:1 "
         "push_str:1 write_fmt:1 replace:2 slice:1-2 chars:0 clear:0"},
     {"Vec","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 pop:0 first:0 last:0 get:1 push:1 join:1 insert:2 set:2 "
-        "capacity:0 sort:0 sort_unstable:0 reverse:0 contains:1 truncate:1 reserve:1 remove:1 swap_remove:1 extend:1 append:1 swap:2 resize:2 slice:1-2"},
+        "capacity:0 sort:0 sort_unstable:0 reverse:0 contains:1 truncate:1 reserve:1 remove:1 swap_remove:1 extend:1 append:1 swap:2 resize:2 concat:0 slice:1-2 alias__:0 forget__:0"},
     {"Map","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 keys:0 get:1 contains:1 contains_key:1 has:1 remove:1 insert:2 "
         "set:2"},
     {"Option","is_some:0 is_none:0 is_ok:0 is_err:0 unwrap:0 unwrap_err:0 clone:0 to_string:0 expect:1 unwrap_or:1"},
@@ -1672,6 +1730,7 @@ static Value library_call(CG *g,Expr *e,const Builtin *b,Text expected) {
         if (integer(x.type) && (eq(name,"abs") || eq(name,"min") || eq(name,"max") || eq(name,"clamp"))) {
             if (eq(name,"abs")) {
                 if (uns(x.type)) return x;
+                if (wide(x.type)) return tmp(g,x.type,fmt(g,"%s < 0 ? clack_sub_i128(0, %s, %s) : %s",x.code,x.code,loc(g,e),x.code));
                 Text n=fmt(g,"%s < 0 ? clack_neg_i64(%s, %s) : %s",x.code,x.code,loc(g,e),x.code);
                 Value v=tmp(g,"i64",n);
                 int bits=(int)strtol(x.type+1,NULL,10);
@@ -1764,7 +1823,7 @@ static bool reads_param(Item *fn,const MirFunc *f,int i) {
 }
 static bool holds_ends(CG *g,Text t);
 static bool only_reads(CG *g,Item *fn,int i) {
-    if (!g->mir || !fn->body || (fn->is_no_mangle && !fn->is_extern_c) || fn->generic_count || fn->ensures_count || i>=fn->param_count || i>31) return false;
+    if (!g->mir || !fn->body || fn->swaps || (fn->is_no_mangle && !fn->is_extern_c) || fn->generic_count || fn->ensures_count || i>=fn->param_count || i>31) return false;
     if (g->own_glue && fn->params[i].type && fn->params[i].type->kind!=TY_REF && one_only(g,type(g,fn->params[i].type))) return false;  /* its `drop` runs in there */
     if (fn->params[i].type && fn->params[i].type->kind!=TY_REF && holds_ends(g,type(g,fn->params[i].type))) return false;  /* others see when the end of a channel goes */
     struct MirOf *m=mir_entry(g,fn); uint32_t bit=(uint32_t)1<<i;
@@ -1828,7 +1887,8 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
     for (int i=0;i<fn->param_count;i++) may_change|=lets_change(g,&fn->params[i]);
     if (skip) {
         Text t=param_type(g,&fn->params[0],owner);
-        Value x=adapt(g,recv,t,e->lhs?e->lhs:e->callee);
+        bool was=g->written; g->written=fn->gives_own;  /* `it.next()` gives what `it` refers to, and nothing of `it` */
+        Value x=adapt(g,recv,t,e->lhs?e->lhs:e->callee); g->written=was;
         if (x.movable && !starts(x.code,"cl_t") && !still_after(g,e,-1)) { Value v=tmp(g,x.type,x.code); zero(g,x); x=v; }
         values[0]=x.movable || (still_after(g,e,-1) && (*t=='&' || only_reads(g,fn,0)) && !(may_change && *t!='&'))?x:copy(g,x);
     }
@@ -1864,6 +1924,7 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
 static Value construct(CG *g,Expr *e,Text n,Text expected) {
     bool opt=eq(n,"Some") || eq(n,"None"),err=eq(n,"Err"),none=eq(n,"None");
     Text t=expected;
+    if (none && e->targ_count==1) t=fmt(g,"Option<%s>",type(g,e->targs[0]));  /* `None::<String>` */
     if (!(opt?option(t):result(t))) t=made(g,e);
     if (!(opt?option(t):result(t)) || !known(arg(g,t,0)) || (!opt && !known(arg(g,t,1)))) t=NULL;
     Text want=arg(g,t,err?1:0);
@@ -1942,6 +2003,12 @@ static Value named(CG *g,Expr *e,Text want) {
             x=expr(g,c->init_expr,c->value_type?type(g,c->value_type):want); g->vars=here; g->in_static=within;
             return x;
         }
+        if (integer(owner) && eq(n,"BITS")) return val("u32",fmt(g,"%d",strtol(owner+1,NULL,10)?(int)strtol(owner+1,NULL,10):64));
+        if (floating(owner)) {
+            static Text const whole[][3]={{"MAX","0x1.fffffffffffffp+1023","0x1.fffffep+127f"},{"MIN","(-0x1.fffffffffffffp+1023)","(-0x1.fffffep+127f)"},{"NAN","((double)NAN)","NAN"},{"INFINITY","((double)INFINITY)","INFINITY"},
+                {"NEG_INFINITY","(-(double)INFINITY)","(-INFINITY)"},{"EPSILON","0x1p-52","0x1p-23f"},{"MIN_POSITIVE","0x1p-1022","0x1p-126f"}};
+            for (size_t i=0;i<sizeof(whole)/sizeof(*whole);i++) if (eq(n,whole[i][0])) return val(owner,whole[i][eq(owner,"f32")?2:1]);
+        }
         if (integer(owner) && (eq(n,"MAX") || eq(n,"MIN"))) {
             int bits=(int)strtol(owner+1,NULL,10);
             return val(owner,uns(owner) && eq(n,"MIN")?"0":fmt(g,"%sINT%d_%s",uns(owner)?"U":"",bits?bits:64,n));
@@ -1970,6 +2037,7 @@ static Value named(CG *g,Expr *e,Text want) {
         }
         return tmp(g,t,map?empty_map(g,elem(g,t)):fmt(g,"clack_vec_new(sizeof(%s))",ct));
     }
+    if (call && eq(n,"size_of__") && e->targ_count) return val("usize",fmt(g,"sizeof(%s)",storage(g,type(g,e->targs[0]))));
     const Builtin *b=call?builtin(full):NULL;
     if (b) return library(g,e,b,want);
     Item *it=user_type(g,owner?owner:prefer(want,hint(g,e)));
@@ -2037,6 +2105,7 @@ static Value laid_out(CG *g,Value x,Text spec) {
         Text n=local(g,t,x.code).code;
         bool sign=!uns(t) && f.as=='d';
         int bits=(int)strtol(t+1,NULL,10);
+        if (wide(t)) return tmp(g,"String",fmt(g,"clack_str_int_as_wide((clack_u128)%s, %s, '%c', %d, %d, %d, %s, %s, %s)",n,sign?fmt(g,"%s < 0",n):"false",f.as,f.plus,f.prefix,f.zeros,fill,how,f.width));
         Text v=sign?fmt(g,"(uint64_t)(int64_t)%s",n):fmt(g,"(uint64_t)(uint%d_t)%s",bits?bits:64,n);
         return tmp(g,"String",fmt(g,"clack_str_int_as(%s, %s, '%c', %d, %d, %d, %s, %s, %s)",v,sign?fmt(g,"%s < 0",n):"false",f.as,f.plus,f.prefix,f.zeros,fill,how,f.width));
     }
@@ -2130,7 +2199,7 @@ static Value as_string(CG *g,Value x,Text spec) {
     if (spec && *spec && !eq(spec,"?") && !eq(spec,"#?")) {
         size_t n=strspn(spec,"0123456789");
         if (spec[n]=='.') { n++; n+=strspn(spec+n,"0123456789"); }
-        bool plain=integer(x.type) && !eq(x.type,"char") && n && n<=5 && !spec[n];  /* printf does it */
+        bool plain=integer(x.type) && !eq(x.type,"char") && !wide(x.type) && n && n<=5 && !spec[n];  /* printf does it */
         bool parts=(generic(x.type,"Vec") || option(x.type) || result(x.type)) && strchr(spec,'?');  /* it goes for each part */
         if (!plain && !parts) return laid_out(g,x,spec);
     }
@@ -2155,15 +2224,14 @@ static Value as_string(CG *g,Value x,Text spec) {
     if (eq(t,"char")) {
         return tmp(g,"String",fmt(g,"clack_str_%s_char(%s)",debug?"quoted":"from",s));
     }
-    if (spec && strchr("0123456789.",*spec)) {
+    if (spec && strchr("0123456789.",*spec) && !wide(t)) {
         Text width=arena_strndup(&g->mem,spec,strcspn(spec,"."));  /* a whole number has no decimals, whatever is asked for */
         return tmp(g,"String",fmt(g,"clack_str_fmt(\"%%%s%s\", (%s)%s)",width,uns(t)?"llu":"lld",uns(t)?"unsigned long long":"long long",s));
     }
     if (floating(t)) {
-        Text shown=fmt(g,"clack_str_from_%s(%s)",t,s);
-        return tmp(g,"String",debug?fmt(g,"clack_str_with_point(%s)",shown):shown);
+        return tmp(g,"String",debug?fmt(g,eq(t,"f32")?"clack_str_debug_f64(clack_f32_wide(%s))":"clack_str_debug_f64(%s)",s):fmt(g,"clack_str_from_%s(%s)",t,s));
     }
-    if (integer(t)) return tmp(g,"String",fmt(g,"clack_str_from_%s(%s)",uns(t)?"u64":"i64",s));
+    if (integer(t)) return tmp(g,"String",fmt(g,"clack_str_from_%s(%s)",wide(t)?t:uns(t)?"u64":"i64",s));
     if (option(t) || result(t)) {
         bool opt=option(t);
         Value out=tmp(g,"String",NULL);
@@ -2257,7 +2325,8 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
         if (eq(n,"capacity")) return val("usize",fmt(g,"%s.cap",s));
         if (eq(n,"sort") || eq(n,"sort_unstable")) {
             if (string(et)) line(g,"clack_vec_sort_str(&%s);",s);
-            else if ((integer(et) && !strstr(et,"128")) || floating(et) || eq(et,"char") || eq(et,"bool"))
+            else if (wide(et)) line(g,"clack_vec_sort_wide(&%s, %s);",s,uns(et)?"false":"true");
+            else if (integer(et) || floating(et) || eq(et,"bool"))
                 line(g,"clack_vec_sort_num(&%s, %d);",s,floating(et)?2:integer(et) && !uns(et)?1:0);
             else error(g,e->span,fmt(g,"sort() puts numbers and text in order, not %s",et));
             return unit();
@@ -2310,6 +2379,9 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
         return out;
     }
     if (eq(n,"reserve")) { line(g,"clack_vec_reserve(&%s, %s);",s,a.code); return unit(); }
+    /* Only for the library itself (Arc, MutexGuard): a second name for the same elements, and one name less for them. */
+    if (!map && eq(n,"alias__")) return tmp(g,fmt(g,"Vec<%s>",et),s);
+    if (!map && eq(n,"forget__")) { line(g,"%s = clack_vec_new(sizeof(%s));",s,ct); return unit(); }
     if (eq(n,"truncate") || eq(n,"resize")) {
         Text to=local(g,"usize",a.code).code;
         Value v=unit();
@@ -2348,6 +2420,20 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
         line(g,"--%s.len;",s);
         if (eq(n,"remove")) line(g,"memmove((%s *)%s.data + %s, (%s *)%s.data + %s + 1, (%s.len - %s) * sizeof(%s));",ct,s,i,ct,s,i,s,i,ct);
         else line(g,"((%s *)%s.data)[%s] = ((%s *)%s.data)[%s.len];",ct,s,i,ct,s,s);
+        return out;
+    }
+    if (!map && eq(n,"concat")) {
+        if (string(et)) return tmp(g,"String",fmt(g,"clack_str_join(%s, CLACK_STR(\"\", 0))",s));
+        if (!generic(et,"Vec")) { error(g,e->span,"concat requires a list of strings or of lists"); return unit(); }
+        Text of=elem(g,et),kt=storage(g,of),i=fresh(g),k=fresh(g),in=fmt(g,"((ClackVec *)%s.data)[%s]",s,i);
+        Value out=tmp(g,et,fmt(g,"clack_vec_new(sizeof(%s))",kt)); Text o=out.code;
+        line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",i,i,s,i); g->indent++;
+        line(g,"clack_vec_reserve(&%s, %s.len);",o,in);
+        line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",k,k,in,k); g->indent++;
+        Drop *mark=g->drops; Text part=fmt(g,"((%s *)%s.data)[%s]",kt,in,k);
+        if (managed(g,of)) part=duplicate(g,of,part);
+        line(g,"((%s *)%s.data)[%s.len] = %s; ++%s.len;",kt,o,o,part,o); leave(g,mark);
+        g->indent--; line(g,"}"); g->indent--; line(g,"}");
         return out;
     }
     if (eq(n,"join")) {
@@ -2475,6 +2561,20 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
             if (c->kind==EXPR_CHAR && c->int_val>0 && c->int_val<128) { char one[2]={(char)c->int_val,0}; a=fixed(g,arena_strdup(&g->mem,one),1); }
             else a=as_string(g,a,NULL);
         }
+        else {
+            Value l=deref(g,a); Text one=(generic(l.type,"Vec") || (l.type && *l.type=='['))?elem(g,l.type):NULL;
+            if (eq(one,"char") && !i) {  /* any of these characters */
+                bool split=eq(n,"split"),there=eq(n,"contains"),starts_=eq(n,"starts_with"),ends_=eq(n,"ends_with"),last_=eq(n,"rfind");
+                if (split) { line(g,"ClackVec clack_std_pure_split_set(ClackString, ClackVec);"); return tmp(g,"Vec<String>",fmt(g,"clack_std_pure_split_set(%s, %s)",s,l.code)); }
+                if (there || starts_ || ends_ || last_ || eq(n,"find")) {
+                    line(g,"int64_t clack_std_pure_find_set(ClackString, ClackVec, int);");
+                    Text at=local(g,"i64",fmt(g,"clack_std_pure_find_set(%s, %s, %d)",s,l.code,starts_?1:ends_?2:last_?3:0)).code;
+                    if (there || starts_ || ends_) return val("bool",fmt(g,"(%s >= 0)",at));
+                    Text t=option(expected)?expected:hint(g,e);
+                    return option(t)?tmp(g,t,fmt(g,"{ .is_some = %s >= 0, .val = (%s)%s }",at,storage(g,arg(g,t,0)),at)):val("i64",at);
+                }
+            }
+        }
         args=join_arg(g,args,a.code);
         if (i<2) part_codes[i]=a.code;
     }
@@ -2489,8 +2589,10 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
         if (option(t)) return tmp(g,t,fmt(g,"{ .is_some = %s >= 0, .val = (%s)%s }",i.code,storage(g,arg(g,t,0)),i.code));
         return i;
     }
-    if (eq(n,"to_lowercase")) n="to_lower";
-    if (eq(n,"to_uppercase")) n="to_upper";
+    if (eq(n,"to_lowercase") || eq(n,"to_uppercase")) {
+        line(g,"ClackString clack_std_pure_case(ClackString, bool);");
+        return tmp(g,"String",fmt(g,"clack_std_pure_case(%s, %s)",s,eq(n,"to_uppercase")?"true":"false"));
+    }
     if (eq(n,"to_string")) n="clone";
     if (eq(n,"push") || eq(n,"push_str")) return tmp(g,"()",fmt(g,"clack_str_%s(&%s)",eq(n,"push")?"push_char":"push_str",args));
     Text ret="String";
@@ -2568,6 +2670,10 @@ static Value json_method(CG *g,Expr *e,Value x,Text n,Text expected) {
 static bool number_method(CG *g,Expr *e,Value x,Text n,Value *out) {
     static const struct { Text name,c; } fns[]={{"ln","log"},{"powf","pow"},{"powi","pow"},{"abs","fabs"},{"min","fmin"},{"max","fmax"},{"mul_add","fma"}};
     int least,most; Text t=x.type;
+    if (eq(t,"char") && !e->arg_count && (eq(n,"to_uppercase") || eq(n,"to_lowercase"))) {
+        line(g,"ClackString clack_std_pure_char_case(uint32_t, bool);");
+        *out=tmp(g,"String",fmt(g,"clack_std_pure_char_case(%s, %s)",x.code,eq(n,"to_uppercase")?"true":"false")); return true;
+    }
     if (!clack_library_args(t,n,&least,&most) || most!=e->arg_count || eq(n,"clone") || eq(n,"to_string") || starts(n,"wrapping_")) return false;
     x=e->arg_count?copy(g,x):x;
     Value a=e->arg_count?reading(g,e->args[0],eq(n,"powi")?"i64":eq(n,"pow")?"u32":t,e->arg_count<2 || still_after(g,e,0)):unit();
@@ -2585,6 +2691,7 @@ static bool number_method(CG *g,Expr *e,Value x,Text n,Value *out) {
             *out=tmp(g,t,fmt(g,"%s < %s ? %s : (%s > %s ? %s : %s)",x.code,a.code,a.code,x.code,b.code,b.code,x.code));
         } else if (eq(n,"pow")) {
             bool u=uns(t); int bits=(int)strtol(t+1,NULL,10); if (!bits) bits=64;
+            if (wide(t)) { *out=tmp(g,t,fmt(g,"clack_pow_%s(%s, (uint64_t)%s, %s)",t,x.code,a.code,loc(g,e))); return true; }
             Value r=tmp(g,u?"u64":"i64",fmt(g,"clack_pow_%s64(%s, (uint64_t)%s, %s)",u?"u":"i",x.code,a.code,loc(g,e)));
             if (bits<64) {
                 Text fits=u?fmt(g,"%s <= UINT%d_MAX",r.code,bits):fmt(g,"%s >= INT%d_MIN && %s <= INT%d_MAX",r.code,bits,r.code,bits);
@@ -2622,7 +2729,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
         }
         if (recv->kind==EXPR_METHOD_CALL) {
             Text inner=recv->method_name;
-            if (eq(inner,"find") || eq(inner,"rfind")) context="Option<usize>";
+            if (is_found(g,recv)) context="Option<usize>";
             if (eq(inner,"get") || eq(inner,"at")) context="Option<Json>";
             if (eq(inner,"parse_i64") || eq(inner,"parse_f64") || starts(inner,"as_"))
                 context=eq(n,"is_ok") || eq(n,"is_err")?"Result<_,String>":"Option<_>";
@@ -2673,6 +2780,11 @@ static Value method_call(CG *g,Expr *e,Text want) {
     if (!x.movable && !x.fixed && e->arg_count && !clack_mutates_receiver(n) && args_change(g,e,recv,t)) { x=copy(g,x); s=x.code; }
     if (string(t)) return string_method(g,e,x,n,want);
     if (eq(t,"Json")) return json_method(g,e,x,n,want);
+    /* the list itself, not a copy that ends here */
+    if ((generic(t,"Vec") || generic(t,"Map")) && want && *want=='&' && (eq(n,"iter") || eq(n,"iter_mut") || eq(n,"as_slice"))) {
+        if (on.type && *on.type=='&') return on;
+        if (!x.movable && !x.fixed) return val(fmt(g,"&%s",t),fmt(g,"(&%s)",s));
+    }
     if (generic(t,"Vec") || generic(t,"Map")) return container_method(g,e,x,n);
     if (eq(n,"clone")) return copy_as(g,x,CLONE);
     Value done;
@@ -2734,7 +2846,7 @@ static Value format_args(CG *g,Expr *e,int start,Text onto) {
             else {
                 Value v=deref(g,a); Text t=v.type;
                 bool plain=!spec || !*spec;
-                if (plain && (integer(t) || eq(t,"f64")) && !eq(t,"char"))
+                if (plain && (integer(t) || eq(t,"f64")) && !eq(t,"char") && !wide(t))
                     line(g,"clack_str_push_%s(&%s, %s);",floating(t)?"f64":uns(t)?"u64":"i64",buf.code,v.code);
                 else line(g,"clack_str_push_str(&%s, %s);",buf.code,as_string(g,a,spec).code);
             }
@@ -2984,9 +3096,12 @@ static bool changes(CG *g,Expr *e,const Watch *w,bool value) {
 static bool has_refs(CG *g,Text t,int deep);
 static bool field_refs(CG *g,StructField *f,int n,int deep) { for (int i=0;i<n;i++) if (has_refs(g,type(g,f[i].type),deep+1)) return true; return false; }
 static bool has_refs(CG *g,Text t,int deep) {
-    if (!t || deep>8) return true;
+    static _Thread_local Text in[34];  /* what is being looked into: a type that holds itself adds nothing by that */
+    if (!t || deep>32) return true;
     if (strchr(t,'&')) return true;
     if (eq(t,"Json")) return !g->json_aside;
+    for (int i=0;i<deep;i++) if (in[i] && eq(in[i],t)) return false;
+    in[deep]=t;
     if (strchr(t,'<')) { for (int i=0;arg(g,t,i);i++) if (has_refs(g,arg(g,t,i),deep+1)) return true; return false; }
     Item *it=user_type(g,t); if (!it) return false;
     if (field_refs(g,it->fields,it->field_count,deep)) return true;
@@ -3239,6 +3354,80 @@ static bool list_of_parts(CG *g,Expr *e) {
     if (!e || e->kind!=EXPR_METHOD_CALL || !(eq(e->method_name,"lines")?!e->arg_count:eq(e->method_name,"split") && e->arg_count==1)) return false;
     return !own_method(g,e->method_name,false) && !g->whole && !g->fn->generic_count;
 }
+/* Whether `{:?}` shows argument k of a macro that prints. */
+static bool shown_debug(Expr *m,int k) {
+    int at=0; while (at<m->arg_count && (!m->args[at] || m->args[at]->kind!=EXPR_STR || !strchr(m->args[at]->str_val?m->args[at]->str_val:"",'{'))) at++;
+    if (at>=k || at>=m->arg_count) return false;
+    int next=at+1;
+    for (Text c=m->args[at]->str_val;*c;c++) if (*c=='{') {
+        if (c[1]=='{') { c++; continue; }
+        size_t n=strcspn(c,"}"); int of=isdigit((unsigned char)c[1])?at+1+atoi(c+1):next++;
+        if (of==k && n && c[n-1]=='?') return true;
+        c+=n; if (!*c) break;
+    }
+    return false;
+}
+static Expr *last_of(Expr *e) { while (e && ((e->kind==EXPR_BLOCK && e->tail_expr) || (e->kind==EXPR_UNARY && e->op==TOK_AMP))) e=e->kind==EXPR_BLOCK?e->tail_expr:operand(e); return e; }
+static bool some_or_none(Expr *e) {
+    e=last_of(e); Expr *f=e && e->kind==EXPR_CALL?operand(e):e;
+    return f && (f->kind==EXPR_IDENT || f->kind==EXPR_PATH) && (eq(f->str_val,"Some") || eq(f->str_val,"None"));
+}
+static void found_beside(CG *g,Expr *a,Expr *b) {
+    a=last_of(a); b=last_of(b);
+    if (is_found(g,a) && some_or_none(b)) a->resolved_type="Option<usize>";
+    if (is_found(g,b) && some_or_none(a)) b->resolved_type="Option<usize>";
+}
+static void mark_found(CG *g,Expr *e) {
+    if (!e) return;
+    if (e->kind==EXPR_BINARY) found_beside(g,e->lhs,e->rhs);
+    if (e->kind==EXPR_CALL && e->arg_count==2) found_beside(g,e->args[0],e->args[1]);  /* `a < b` where an impl compares */
+    if (e->kind==EXPR_IF) found_beside(g,e->then_branch,e->else_branch);
+    if (e->kind==EXPR_MATCH) for (int i=0;i<e->arm_count;i++) for (int k=0;k<e->arm_count;k++) if (i!=k) found_beside(g,e->arms[i].body,e->arms[k].body);
+    if (e->kind==EXPR_MACRO_CALL) {
+        if (e->arg_count>1) found_beside(g,e->args[0],e->args[1]);
+        for (int k=1;k<e->arg_count;k++) if (is_found(g,e->args[k]) && shown_debug(e,k)) e->args[k]->resolved_type="Option<usize>";
+    }
+    Expr *parts[]={e->lhs,e->rhs,e->callee==e->lhs?NULL:e->callee,e->cond,e->for_iter,e->then_branch,e->else_branch,e->tail_expr};
+    for (size_t i=0;i<sizeof(parts)/sizeof(parts[0]);i++) mark_found(g,parts[i]);
+    for (int i=0;i<e->arg_count;i++) mark_found(g,e->args[i]);
+    for (int i=0;i<e->field_count;i++) mark_found(g,e->fields[i].value);
+    for (int i=0;i<e->arm_count;i++) { mark_found(g,e->arms[i].guard); mark_found(g,e->arms[i].body); }
+    for (int i=0;i<e->stmt_count;i++) { mark_found(g,e->stmts[i]->let_init); mark_found(g,e->stmts[i]->expr); }
+}
+/* `let i = s.find(x)` is a number, -1 for nothing, and an option where the program goes on to use it as one. */
+static bool asked_as_option(Expr *e,Text name) {
+    if (!e) return false;
+    Expr *of=e->kind==EXPR_METHOD_CALL || e->kind==EXPR_TRY?operand(e):e->kind==EXPR_MATCH?e->cond?e->cond:e->lhs:NULL;
+    while (of && of->kind==EXPR_UNARY) of=operand(of);
+    if (of && of->kind==EXPR_IDENT && eq(of->str_val,name)) {
+        if (e->kind==EXPR_TRY) return true;
+        static Text const asks[]={"is_some","is_none","unwrap","unwrap_or","unwrap_or_default","unwrap_or_else","expect","map","map_or","and_then","or","or_else","ok_or","filter","is_some_and","is_none_or","as_ref","iter","zip","xor","and",NULL};
+        for (int i=0;e->kind==EXPR_METHOD_CALL && asks[i];i++) if (eq(e->method_name,asks[i])) return true;
+        for (int i=0;e->kind==EXPR_MATCH && i<e->arm_count;i++) if (e->arms[i].pat && (eq(e->arms[i].pat->name,"Some") || eq(e->arms[i].pat->name,"None"))) return true;
+    }
+    if (e->kind==EXPR_BINARY && ((some_or_none(e->lhs) && e->rhs->kind==EXPR_IDENT && eq(e->rhs->str_val,name)) || (some_or_none(e->rhs) && e->lhs->kind==EXPR_IDENT && eq(e->lhs->str_val,name)))) return true;
+    if (e->kind==EXPR_MACRO_CALL) for (int k=0;k<e->arg_count;k++) {
+        Expr *a=e->args[k]; while (a && a->kind==EXPR_UNARY) a=operand(a);
+        if (a && a->kind==EXPR_IDENT && eq(a->str_val,name) && (shown_debug(e,k) || (k<2 && e->arg_count>1 && some_or_none(e->args[1-k])))) return true;
+    }
+    Expr *parts[]={e->lhs,e->rhs,e->callee==e->lhs?NULL:e->callee,e->cond,e->for_iter,e->then_branch,e->else_branch,e->tail_expr};
+    for (size_t i=0;i<sizeof(parts)/sizeof(parts[0]);i++) if (asked_as_option(parts[i],name)) return true;
+    for (int i=0;i<e->arg_count;i++) if (asked_as_option(e->args[i],name)) return true;
+    for (int i=0;i<e->field_count;i++) if (asked_as_option(e->fields[i].value,name)) return true;
+    for (int i=0;i<e->arm_count;i++) if (asked_as_option(e->arms[i].guard,name) || asked_as_option(e->arms[i].body,name)) return true;
+    for (int i=0;i<e->stmt_count;i++) if (asked_as_option(e->stmts[i]->let_init,name) || asked_as_option(e->stmts[i]->expr,name)) return true;
+    return false;
+}
+static Text found_hint(CG *g,Expr *block,int i,Stmt *st) {
+    Expr *f=st->let_init;
+    if (!is_found(g,f) || !st->let_pat || st->let_pat->kind!=PAT_IDENT) return NULL;
+    for (int k=i+1;k<=block->stmt_count;k++) {
+        Stmt *next=k<block->stmt_count?block->stmts[k]:NULL;
+        if (next?asked_as_option(next->let_init,st->let_pat->name) || asked_as_option(next->expr,st->let_pat->name):asked_as_option(block->tail_expr,st->let_pat->name)) return "Option<usize>";
+        if (next && next->let_pat && next->let_pat->kind==PAT_IDENT && eq(next->let_pat->name,st->let_pat->name)) break;
+    }
+    return NULL;
+}
 static bool stays_whole(CG *g,Text name,Expr *block,int i) {
     Watch w={name,false,true};
     for (int k=i+1;k<=block->stmt_count;k++) {
@@ -3247,7 +3436,7 @@ static bool stays_whole(CG *g,Text name,Expr *block,int i) {
     }
     return true;
 }
-static void end_temporaries(CG *g,Drop *before,Binding *vars,Expr *e);
+static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *e);
 /* Whether every value of e is written `&place`, or e does not come back: a name for it is a pointer to that place. */
 static bool lends_places(const Expr *e) {
     if (!e) return false;
@@ -3323,15 +3512,17 @@ static Value block(CG *g,Expr *e,Text expected) {
         Stmt *st=e->stmts[i];
         directive(g,st->span);
         if (st->kind==STMT_LET && st->let_init && st->let_init->kind==EXPR_CLOSURE) continue;
-        Drop *first=g->drops; Binding *known_before=g->vars;
+        Drop *first=g->drops; Binding *known_before=g->vars,*made=NULL;
         if (st->kind==STMT_LET) {
             Text t=st->let_type?opened(g,type(g,st->let_type),st->let_type,false):NULL;
             if (!known(t)) t=container_hint(g,e,i,st);
+            if (!known(t) || !st->let_type) { Text f=found_hint(g,e,i,st); if (f && !option(t)) t=f; }
             if (!known(t) && st->let_pat && st->let_pat->kind==PAT_IDENT && lends_places(st->let_init)) t="&_";
             bool parts=list_of_parts(g,st->let_init) && st->let_pat && st->let_pat->kind==PAT_IDENT && !st->let_pat->is_mut && !st->let_mut && !st->let_type && stays_whole(g,st->let_pat->name,e,i);
             if (parts) st->let_init->packed=true;
             if (!t && !g->fn->generic_count && clack_gives_ref(st->let_init)) t="&_";
             Value rhs=st->let_init?eval(g,st->let_init,t):tmp(g,prefer(t,"i64"),NULL);
+            made=g->vars;
             if (parts) {
                 name_it(g,st->let_pat->name,rhs,false);
                 g->vars->val.seen=true;  /* what is taken out of it is copied */
@@ -3359,18 +3550,24 @@ static Value block(CG *g,Expr *e,Text expected) {
                 Drop *before=g->drops; bool lent=g->lent_tmp; g->lent_tmp=false;
                 discard(g,expr(g,st->expr,"()")); lent_to(g,NULL);
                 if (!g->lent_tmp) leave(g,before);  /* its temporaries are done with */
-                else end_temporaries(g,before,known_before,st->expr);
+                else { g->vars=known_before; end_temporaries(g,before,known_before,known_before,st->expr); }
                 g->lent_tmp|=lent;
             }
         }
-        if (st->kind==STMT_LET) end_temporaries(g,first,known_before,st->let_init);
+        if (st->kind==STMT_LET && !st->whole) end_temporaries(g,first,known_before,made?made:known_before,st->let_init);
     }
     Expr *end=e->tail_expr?e->tail_expr:e->kind==EXPR_UNSAFE?operand(e):NULL;
     if (end) {
         directive(g,end->span); tail=eval(g,end,expected);
         /* A name that stands for a part of something ends here, and with it the promise that the something does not change. */
         if (tail.seen && managed(g,tail.type) && g->vars!=scope && e!=g->fn->body && !(tail.seen>1 && expected && *expected=='&')) tail=copy(g,tail);
-        if (end->kind==EXPR_IDENT) for (Binding *b=g->vars;b && b!=scope;b=b->next) if (b->val.code==tail.code) { tail=given_up(g,tail); break; }
+        if (end->kind==EXPR_IDENT) for (Binding *b=g->vars;b && b!=scope;b=b->next) {
+            if (b->val.code==tail.code) { tail=given_up(g,tail); break; }
+            if (b->name && eq(b->name,end->str_val)) {
+                if (tail.type && *tail.type=='&' && b->val.type && *b->val.type!='&' && in_reach(b->val)) error(g,end->span,fmt(g,"type mismatch: expected a reference, `%s`, found a value that ends here",tail.type));
+                break;
+            }
+        }
     }
     if (e->loose) return tail;
     lends_end(g,scope,born,tail.type,end?end->span:e->span,false);
@@ -3393,30 +3590,99 @@ static Value block(CG *g,Expr *e,Text expected) {
     return tail;
 }
 
+/* The type of a place, also where the type checker did not find it out: of a variable, of a field, of an element. */
+static Text place_type(CG *g,Expr *e) {
+    if (!e) return NULL;
+    if (e->kind==EXPR_IDENT && !e->names_item) return lookup(g->vars,e->str_val).type;
+    Text t=hint(g,e); if (t && !unsaid(t)) return t;
+    if (e->kind==EXPR_METHOD_CALL) {  /* of a type of the program or the library: what its method gives */
+        t=place_type(g,operand(e)); while (t && *t=='&') t+=starts(t,"&mut ")?5:1;
+        if (t && (option(t) || result(t)) && (starts(e->method_name,"unwrap") || eq(e->method_name,"expect"))) return arg(g,t,0);
+        for (int i=0;t && i<g->p->impl_count;i++) for (int j=0;j<g->p->all_impls[i]->method_count;j++) {
+            Item *im=g->p->all_impls[i],*m=im->methods[j];
+            if (eq(m->name,e->method_name) && eq(im->target_type,t)) return m->ret_type?type(g,m->ret_type):"()";
+        }
+        return NULL;
+    }
+    if (e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && !(e->kind==EXPR_UNARY && e->op==TOK_STAR)) return NULL;
+    t=place_type(g,e->kind==EXPR_UNARY?operand(e):e->lhs?e->lhs:e->callee); while (t && *t=='&') t+=starts(t,"&mut ")?5:1;
+    if (!t || e->kind==EXPR_UNARY) return t;
+    if (e->kind==EXPR_INDEX) return generic(t,"Vec")?elem(g,t):NULL;
+    Item *it=user_type(g,t); Text n=e->method_name?e->method_name:e->str_val;
+    for (int i=0;it && i<it->field_count;i++) if (eq(it->fields[i].name,n)) return type(g,it->fields[i].type);
+    return NULL;
+}
+static bool room_for_refs(CG *g,Expr *on) {
+    Text t=place_type(g,on); while (t && *t=='&') t+=starts(t,"&mut ")?5:1;
+    return has_refs(g,t,0);
+}
+/* Whether the value of e, which is in the statement `all`, may refer to a temporary of that statement. */
+static Expr *let_in(Expr *e,Text n) {
+    if (!e) return NULL;
+    Expr *in[]={e->lhs,e->rhs,e->callee,e->cond,e->then_branch,e->else_branch,e->tail_expr,e->for_iter},*r;
+    for (int i=0;i<e->stmt_count;i++) {
+        if (e->stmts[i]->let_pat && eq(e->stmts[i]->let_pat->name,n)) return e->stmts[i]->let_init;
+        if ((r=let_in(e->stmts[i]->let_init,n)) || (r=let_in(e->stmts[i]->expr,n))) return r;
+    }
+    for (int i=0;i<8;i++) if ((r=let_in(in[i],n))) return r;
+    for (int i=0;i<e->arg_count;i++) if ((r=let_in(e->args[i],n))) return r;
+    return NULL;
+}
+static bool of_temporary(CG *g,Expr *all,Expr *e,int deep) {
+    if (!e || deep>20) return e!=NULL;
+    Expr *on=e->callee?e->callee:e->lhs; Text t=e->resolved_type;
+    switch (e->kind) {
+    case EXPR_INT:case EXPR_FLOAT:case EXPR_BOOL:case EXPR_CHAR:case EXPR_STR:case EXPR_BINARY:case EXPR_CAST:case EXPR_PATH:return false;
+    case EXPR_IDENT: { if (lookup(g->vars,path(g,e)).code) return false; Expr *of=let_in(all,e->str_val); return !of || of_temporary(g,all,of,deep+1); }
+    case EXPR_FIELD:case EXPR_INDEX:return of_temporary(g,all,on,deep+1);
+    case EXPR_UNARY:return of_temporary(g,all,operand(e),deep+1);
+    case EXPR_BLOCK:return of_temporary(g,all,e->tail_expr,deep+1);
+    case EXPR_TUPLE:case EXPR_CALL:case EXPR_MACRO_CALL:
+        if (e->kind==EXPR_MACRO_CALL && eq(e->method_name,"format")) return false;
+        for (int i=0;i<e->arg_count;i++) if (of_temporary(g,all,e->args[i],deep+1)) return true;
+        return false;
+    case EXPR_METHOD_CALL:return !(t && *t!='_' && !strstr(t,"_") && !has_refs(g,t,0));
+    default:return true;
+    }
+}
 /* Whether something that outlives the statement may point to a temporary of it now: this stores into what has room for a reference. */
-static bool may_keep(CG *g,Expr *e) {
+static bool may_store(CG *g,Expr *all,Expr *e) {
+    if (e->kind==EXPR_ASSIGN) return of_temporary(g,all,e->rhs,0);
+    if (e->kind!=EXPR_METHOD_CALL) return true;
+    for (int i=0;i<e->arg_count;i++) if (of_temporary(g,all,e->args[i],0)) return true;
+    return false;
+}
+static bool may_keep_in(CG *g,Expr *all,Expr *e) {
     if (!e) return false;
     Expr *on=e->kind==EXPR_ASSIGN?e->lhs:e->kind==EXPR_UNARY && e->op==TOK_AMP && e->is_mut_ref?operand(e):
         e->kind==EXPR_METHOD_CALL && (clack_mutates_receiver(e->method_name) || own_method(g,e->method_name,true))?(e->callee?e->callee:e->lhs):NULL;
-    if (on) { Text t=hint(g,on); while (t && *t=='&') t++; if (has_refs(g,t,0)) return true; }
+    if (on && room_for_refs(g,on) && may_store(g,all,e)) return true;
     Expr *in[]={e->lhs,e->rhs,e->callee,e->cond,e->then_branch,e->else_branch,e->tail_expr,e->for_iter};
-    for (int i=0;i<8;i++) if (may_keep(g,in[i])) return true;
-    for (int i=0;i<e->arg_count;i++) if (may_keep(g,e->args[i])) return true;
-    for (int i=0;i<e->field_count;i++) if (may_keep(g,e->fields[i].value)) return true;
-    for (int i=0;i<e->arm_count;i++) if (may_keep(g,e->arms[i].guard) || may_keep(g,e->arms[i].body)) return true;
-    for (int i=0;i<e->stmt_count;i++) if (may_keep(g,e->stmts[i]->let_init) || may_keep(g,e->stmts[i]->expr)) return true;
+    for (int i=0;i<8;i++) if (may_keep_in(g,all,in[i])) return true;
+    for (int i=0;i<e->arg_count;i++) if (may_keep_in(g,all,e->args[i])) return true;
+    for (int i=0;i<e->field_count;i++) if (may_keep_in(g,all,e->fields[i].value)) return true;
+    for (int i=0;i<e->arm_count;i++) if (may_keep_in(g,all,e->arms[i].guard) || may_keep_in(g,all,e->arms[i].body)) return true;
+    for (int i=0;i<e->stmt_count;i++) if (may_keep_in(g,all,e->stmts[i]->let_init) || may_keep_in(g,all,e->stmts[i]->expr)) return true;
     return false;
 }
-/* The `drop` of a temporary runs when its statement is over. */
-static void end_temporaries(CG *g,Drop *before,Binding *vars,Expr *e) {
+static bool may_keep(CG *g,Expr *e) { return may_keep_in(g,e,e); }
+/* The `drop` of a temporary runs when its statement is over. `own`: what comes after it in the list of names is what the statement itself
+ * names; from there to `vars` are those of closures that were written out in it, which nobody can use later. */
+static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *e) {
     if (!g->own_glue || g->dead) return;
     bool asked=false;
     for (Drop *d=g->drops;d && d!=before;d=d->next) {
         if (!d->tmp || !one_only(g,d->value.type)) continue;
         bool named=false;
-        for (Binding *b=g->vars;b && b!=vars;b=b->next) named|=strstr(b->val.code,d->value.code) || has_refs(g,b->val.type,0);
-        if (named || (!asked && may_keep(g,e))) return;
-        asked=true; drop(g,d->value); zero(g,d->value);
+        for (Binding *b=g->vars;b && b!=own;b=b->next) {
+            named|=strstr(b->val.code,d->value.code) || has_refs(g,b->val.type,0);
+            for (Binding *in=own;in && in!=vars && !named;in=in->next) named|=in->val.code && *in->val.code && strstr(b->val.code,in->val.code);
+        }
+        /* What a lock guards stays where it is when the guard goes: only the lock is given back. */
+        Text of=d->value.type; while (result(of) || option(of)) of=arg(g,of,0);
+        Item *it=user_type(g,of); bool guard=it && (starts(it->name,"MutexGuard_") || starts(it->name,"Ref_") || starts(it->name,"RefMut_")) && it->span.file_id>=0 && starts(file(g,it->span),"clack/");
+        if (named || (!asked && !guard && may_keep(g,e))) { if (named) return; continue; }
+        asked|=!guard; drop(g,d->value); zero(g,d->value);
     }
 }
 
@@ -3513,15 +3779,31 @@ static bool names_part(Pattern *p) {
     return false;
 }
 static bool takes_part(Expr *e) { for (int i=0;i<e->arm_count;i++) if (names_part(e->arms[i].pat)) return true; return false; }
+/* `match s.parse_i64() { Ok(n) => .., Err(_) => .. }`: the arms say which of its two answers is meant. */
+static Text parsed(Expr *e,Expr *cond) {
+    bool whole_=cond && cond->kind==EXPR_METHOD_CALL && eq(cond->method_name,"parse_i64");
+    if (!whole_ && !(cond && cond->kind==EXPR_METHOD_CALL && eq(cond->method_name,"parse_f64"))) return NULL;
+    for (int i=0;i<e->arm_count;i++) if (e->arms[i].pat && (eq(e->arms[i].pat->name,"Ok") || eq(e->arms[i].pat->name,"Err"))) return whole_?"Result<i64,String>":"Result<f64,String>";
+    return NULL;
+}
+/* What a condition, or a side of `&&` and `||`, needed is over once it is known: a lock is given back before anything else runs. */
+static Value condition_over(CG *g,Drop *before,Binding *names,Expr *cond,Value x) {
+    if (!g->own_glue || g->dead) return x;
+    bool some=false; for (Drop *d=g->drops;d && d!=before;d=d->next) some|=d->tmp && one_only(g,d->value.type);
+    if (some) { x=local(g,"bool",x.code); g->vars=names; end_temporaries(g,before,names,names,cond); }
+    return x;
+}
 static Value branch(CG *g,Expr *e,Text want) {
     bool match=e->kind==EXPR_MATCH; MatchArm *arms=e->arms;
     if (!match && !e->else_branch) want="()";
     Value out=unit(),matched=unit();
     Expr *cond=e->cond?e->cond:operand(e);
-    Value x=match?eval(g,cond,NULL):reading(g,cond,"bool",true);
+    Drop *before=g->drops; Binding *known_before=g->vars;
+    Value x=match?eval(g,cond,parsed(e,cond)):reading(g,cond,"bool",true);
+    if (!match) x=condition_over(g,before,known_before,cond,x);
     if (match && e->as_result && result(deref(g,x).type)) arms=e->as_result;
     bool lent=false,was=g->lent,stands=false,guards=false;
-    if (match && eq(x.type,"i64") && cond->kind==EXPR_METHOD_CALL && (eq(cond->method_name,"find") || eq(cond->method_name,"rfind")) && !own_method(g,cond->method_name,true)) {
+    if (match && eq(x.type,"i64") && is_found(g,cond)) {
         Text at=x.code; x=tmp(g,"Option<i64>",fmt(g,"{ .is_some = %s >= 0, .val = %s }",at,at));  /* where it is, or nowhere */
     }
     if (match) {
@@ -3541,7 +3823,7 @@ static Value branch(CG *g,Expr *e,Text want) {
     }
     Text over=NULL;
     if (match) {
-        lends(g,cond,false); over=fmt(g,"#%p",(void *)cond); lent_to(g,over);
+        lends(g,cond,!(e->window || lent)); over=fmt(g,"#%p",(void *)cond); lent_to(g,over);
     } else lent_to(g,NULL);
     bool stored=!match && store_once(g,e,&x);
     if (!match && count_once(g,e,&x,stored)) return unit();
@@ -3578,6 +3860,7 @@ static Value branch(CG *g,Expr *e,Text want) {
         Expr *sub=match?arm->body:i?e->else_branch:e->then_branch;
         if (stored) { sub->stmts++; sub->stmt_count--; }
         Value a=block(g,sub,want);
+        if (a.code && a.code==g->made_ref) { error(g,last_of(sub)->span,fmt(g,"type mismatch: another arm gives a reference, `%s`, and this one a value",a.type)); g->made_ref=NULL; }
         if (stored) { sub->stmts--; sub->stmt_count++; }
         if (!empty(a.type) && !empty(want)) {
             if (empty(out.type)) {
@@ -4009,7 +4292,7 @@ static Value try_expr(CG *g,Expr *e) {
         const Builtin *b=builtin(path(g,sub->callee?sub->callee:sub));
         if (b && (result(b->ret) || option(b->ret))) context=b->ret;
     }
-    if (sub && sub->kind==EXPR_METHOD_CALL && sub->arg_count==1 && (eq(sub->method_name,"find") || eq(sub->method_name,"rfind")) && !own_method(g,sub->method_name,true)) context="Option<usize>";  /* not the position, or -1 */
+    if (is_found(g,sub)) context="Option<usize>";  /* not the position, or -1 */
     Value x=expr(g,sub,context);
     if (!result(x.type) && !option(x.type)) return x;
     bool opt=option(x.type);
@@ -4045,7 +4328,8 @@ static Value unary(CG *g,Expr *e,Text want) {
         Value a=expr(g,sub,want); g->vars=save_vars;
         return a;
     }
-    Value a=expr(g,sub,e->op==TOK_AMP?clack_constant(sub) && number_type(sub->resolved_type)?sub->resolved_type:NULL:want);
+    bool plain=e->op==TOK_AMP && !e->is_mut_ref && clack_constant(sub);  /* `&5` where a `&u8` is wanted is a u8 */
+    Value a=expr(g,sub,plain && want && *want=='&' && want[1]!='&' && !open_itself(want+1) && known(want+1)?want+1:e->op==TOK_AMP?plain && number_type(sub->resolved_type)?sub->resolved_type:NULL:want);
     if (e->op==TOK_AMP) {
         if (e->is_mut_ref && bytes_of(sub) && !a.movable) a=copy(g,a);
         if (string(a.type) && !e->is_mut_ref && !(want && *want=='&') && !a_place(sub)) return a;
@@ -4073,6 +4357,7 @@ static Value unary(CG *g,Expr *e,Text want) {
         Value x=val(a.type+1,fmt(g,"(*(%s))",a.code)); x.given=a.given; x.seen=a.seen; x.param=a.param;
         return x;
     }
+    if (e->op==TOK_MINUS || e->op==TOK_BANG || e->op==TOK_TILDE) a=deref(g,a);
     if (e->op==TOK_MINUS) {
         if (floating(a.type)) return val(a.type,fmt(g,"(-%s)",a.code));
         if (eq(a.type,"i64")) {
@@ -4122,7 +4407,7 @@ static Value expr_here(CG *g,Expr *e,Text want) {
         if (open_itself(want) && e->int_val>127) want=NULL;  /* a small number fits every type it may turn out to be, this one is an i64 */
         Text t=e->kind==EXPR_CHAR?"char":(e->num_suffix && integer(e->num_suffix))?e->num_suffix:integer(want)?want:integer(h)?h:"i64";
         if (t==want && open_itself(t)) { Open *o=open_number(g,(int)strtol(t+4,NULL,10)); if (o) o->otherwise=e->kind==EXPR_CHAR?"char":"i64"; }  /* where nothing else tells, it is what a number is */
-        if (e->int_val<0 && !uns(t) && !g->minus) error(g,e->span,fmt(g,"this number does not fit into %s; write `: u64` or end it with `u64`",t));
+        if (e->int_val<0 && !uns(t) && !wide(t) && !g->minus) error(g,e->span,fmt(g,"this number does not fit into %s; write `: u64` or end it with `u64`",t));
         return val(t,literal(g,e->int_val,t));
     }
     case EXPR_FLOAT: {
@@ -4147,7 +4432,9 @@ static Value expr_here(CG *g,Expr *e,Text want) {
         if (e->op==TOK_ANDAND || e->op==TOK_OROR) {
             /* C's own operator, where the right side is one expression: nothing to do before it, nothing to release after it. */
             StrBuf ahead={0},*out=g->out; Drop *before; bool quiet=still(g,e->rhs);
+            Drop *first=g->drops; Binding *names=g->vars;
             Value v=quiet?reading(g,e->lhs,"bool",true):argument(g,e->lhs,"bool");
+            v=condition_over(g,first,names,e->lhs,v);
             before=g->drops;
             if (quiet) {
                 g->out=&ahead; g->indent++; Value b=eval(g,e->rhs,"bool"); g->indent--; g->out=out;
@@ -4166,7 +4453,7 @@ static Value expr_here(CG *g,Expr *e,Text want) {
         }
         bool cmp=(e->op>=TOK_EQEQ && e->op<=TOK_GE);
         Text left=cmp?NULL:integer(want) || floating(want)?want:integer(h) || floating(h)?h:NULL;
-        if (e->lhs && e->lhs->kind==EXPR_INT && e->rhs && e->rhs->kind!=EXPR_INT) {
+        if (e->lhs && e->lhs->kind==EXPR_INT && !e->lhs->num_suffix && e->rhs && e->rhs->kind!=EXPR_INT) {
             Text rhs=hint(g,e->rhs);
             if (integer(rhs)) left=rhs;
         }
@@ -4487,6 +4774,7 @@ static Text signature(CG *g,Item *fn,Text owner) {
     for (int i=0;i<fn->param_count;i++) {
         Param *p=&fn->params[i];
         Text t=param_type(g,p,owner),name=p->is_self?"self":p->name;
+        if (!t) { error(g,p->type?p->type->span:fn->span,fmt(g,"the type of `%s` has no form in C: a closure cannot be handed on here; pass the name of a function",name)); t="i64"; }
         Text n=g->header?ident(g,name):fmt(g,"p_%s_%d",ident(g,name),i);
         Text as=c_param(g,fn,i);
         args=join_arg(g,args,fmt(g,"%s %s",as?as:storage(g,t),n));
@@ -4538,6 +4826,19 @@ static void emit_once(CG *g,Item *fn,Text owner) {
             discard(g,x); bind(g,p->name,x);
         }
         g->old=g->vars; g->vars=g->params;
+    }
+    if (fn->swaps && fn->param_count==2) {
+        Text a=param_type(g,&fn->params[0],owner)+1; Value x=lookup(g->vars,fn->params[0].name),y=lookup(g->vars,fn->params[1].name);
+        if (!empty(a)) line(g,"%s cl_kept = *%s; *%s = *%s; *%s = cl_kept;",storage(g,a),x.code,x.code,y.code,y.code);
+    }
+    if (fn->is_cell) {
+        Text t=g->ret+(starts(g->ret,"&mut ")?5:1);
+        line(g,"static %s cl_cell; static int64_t cl_once;",storage(g,t));
+        line(g,"if (clack_once_first(&cl_once)) {"); g->indent++;
+        line(g,"cl_cell = %s;",transfer(g,eval(g,operand(fn->body->tail_expr),t)).code);
+        line(g,"clack_once_done(&cl_once);"); g->indent--; line(g,"}");
+        line(g,"return &cl_cell;"); g->indent--; line(g,"}\n");
+        return;
     }
     g->return_mark=g->drops;
     Value tail=block(g,fn->body,g->probing?NULL:g->ret);
@@ -4615,6 +4916,7 @@ static void into_callers(CG *g,Item *fn,size_t start) {
 }
 /* Until no type is open any more. Mostly that is once; each time more is known than before, so it ends. */
 static void emit_fn(CG *g,Item *fn,Text owner) {
+    mark_found(g,fn->body);
     StrBuf *parts[]={&g->forwards,&g->types,&g->protos,&g->helpers,&g->body};
     size_t was[5]; for (int i=0;i<5;i++) was[i]=parts[i]->len;
     DiagList *diags=g->diags; Def *defs=g->defs; Glue *glue=g->glue,*shows=g->shows,*writers=g->writers,*readers=g->readers,*ops=g->ops;
@@ -4878,7 +5180,7 @@ static void generate(CG *g,StrBuf *out,bool header) {
     if (header) sb_push_str(out,"#ifndef CLACK_GENERATED_H\n#define CLACK_GENERATED_H\n#include <stddef.h>\n#include <stdint.h>\n#include <stdbool.h>\n");
     if (!header) sb_push_str(out,"#ifdef __GNUC__\n#pragma GCC diagnostic ignored \"-Wunused-variable\"\n#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n"
         "#pragma GCC diagnostic ignored \"-Wunused-function\"\n#pragma GCC diagnostic ignored \"-Wunused-but-set-variable\"\n#pragma GCC diagnostic ignored \"-Wunused-label\"\n"
-        "#pragma GCC diagnostic ignored \"-Wunused-value\"\n#endif\n");
+        "#pragma GCC diagnostic ignored \"-Wunused-value\"\n#endif\n#ifdef __clang__\n#pragma clang diagnostic ignored \"-Wparentheses-equality\"\n#endif\n");
     if (g->needs_rt) sb_push_str(out,"#include \"clack_rt.h\"\n");
     if (header) sb_push_str(out,"#ifdef __cplusplus\nextern \"C\" {\n#endif\n");
     StrBuf *sections[]={&g->forwards,&g->types,&g->protos,&g->helpers,&g->body};

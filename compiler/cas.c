@@ -688,7 +688,7 @@ static void cas_unlock(Lock lock) {
 
 /* Optional runtime modules, in link order: a module may only depend on the
  * modules after it and on the core archive. */
-static const char *const rt_mods[CLACK_RT_MOD_COUNT] = {"http", "net", "thread", "ml"};
+static const char *const rt_mods[CLACK_RT_MOD_COUNT] = {"http", "net", "thread", "ml", "std"};
 
 const char *clack_runtime_mod_name(int index) {
     return index >= 0 && index < CLACK_RT_MOD_COUNT ? rt_mods[index] : NULL;
@@ -703,7 +703,8 @@ unsigned clack_runtime_mods_used(const char *c_text) {
         {"clack_chan_", CLACK_RT_MOD_THREAD}, {"clack_sync_", CLACK_RT_MOD_THREAD}, {"clack_atomic_", CLACK_RT_MOD_THREAD},
         {"clack_proc_run_batch", CLACK_RT_MOD_THREAD},
         {"clack_ml_", CLACK_RT_MOD_ML}, {"clack_float_", CLACK_RT_MOD_ML},
-        {"clack_fs_mmap_", CLACK_RT_MOD_ML}, {"clack_ipc_shm_", CLACK_RT_MOD_ML}
+        {"clack_fs_mmap_", CLACK_RT_MOD_ML}, {"clack_ipc_shm_", CLACK_RT_MOD_ML},
+        {"clack_std_", CLACK_RT_MOD_STD}
     };
     unsigned mods = 0;
     if (!c_text) return 0;

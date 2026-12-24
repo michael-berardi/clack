@@ -7,6 +7,8 @@
 
 #define NEW(p, T) ((T *)arena_alloc((p)->arena, sizeof(T)))
 /* Lists in the public AST have a length but no capacity. Grow at powers of 2. */
+/* `c.to_uppercase()`, whose letters are gone through one by one in Rust. */
+static bool cased(const Expr *e) { return e && e->kind == EXPR_METHOD_CALL && !e->arg_count && e->method_name && (!strcmp(e->method_name, "to_uppercase") || !strcmp(e->method_name, "to_lowercase")); }
 static void *grow(Arena *arena, void *old, int count, size_t width) {
     if (count && (count & (count - 1))) return old;
     if (count > INT_MAX/2 || (size_t)count > SIZE_MAX / 2 / width) abort();
@@ -474,6 +476,7 @@ static TypeExpr *trait_type(Parser *p) {
     t->kind = TY_NAMED; t->span = here(p);
     t->name = path_name(p);
     if (!strcmp(t->name, "DeserializeOwned") || !strcmp(t->name, "serde::de::DeserializeOwned") || !strcmp(t->name, "de::DeserializeOwned")) t->name = "Deserialize";  /* nothing that is read is borrowed */
+    APPEND(p, p->module->trait_refs, p->module->trait_ref_count, t);
     if (kind(p) == TOK_LT) type_args(p, t);
     else if (eat(p, TOK_LPAREN)) {
         TypeExpr *all = NEW(p, TypeExpr);
@@ -1734,6 +1737,17 @@ static Expr *built_in(Parser *p, Expr *e) {
     if (error) diag_add(p->diags, DIAG_ERROR, "CL2002", e->span, error, NULL);
     return r;
 }
+static bool of_language(const char *n) {
+    static const char *const all[] = {"i64","usize","i32","u8","u64","u32","f64","char","f32","i8","i16","i128","isize","u16","u128",NULL};
+    for (int i = 0; all[i]; ++i) if (!strcmp(n, all[i])) return true;
+    return false;
+}
+/* A method that is written in Clack takes the library, and with it the stage that knows types with parameters (generic.c). */
+static void library_name(Parser *p, const char *name) {
+    int k = name ? clack_library_method(name) : 0;
+    if (k) p->module->methods = true;
+    if (k > 1) p->module->abstract = true;
+}
 static Expr *path_expr(Parser *p, bool allow_struct) {
     Expr *e = node(p, EXPR_IDENT, here(p));
     char *seg;
@@ -1755,7 +1769,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
     }
     e->str_val = seg;
     while (eat(p, TOK_COLONCOLON)) {
-        if (kind(p) == TOK_IDENT && !strcmp(text(p, look(p, 0)), "try_from")) p->module->abstract = true;
+        if (kind(p) == TOK_IDENT && (!strcmp(text(p, look(p, 0)), "try_from") || !strcmp(text(p, look(p, 0)), "successors"))) p->module->abstract = true;
         if (kind(p) == TOK_LT) {
             TypeExpr args = {0};
             type_args(p, &args);
@@ -1818,7 +1832,8 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         }
         return built_in(p, finish(p, e));
     } else if (allow_struct && eat(p, TOK_LBRACE)) struct_lit(p, e);
-    if (e->path_len || e->kind == EXPR_STRUCT_LIT) APPEND(p, p->module->paths, p->module->path_count, e);
+    if (e->path_len == 2 && of_language(e->path_segs[0])) { if (!strcmp(seg, "from") || !strcmp(seg, "try_from")) p->module->abstract = true; library_name(p, seg); }
+    if (e->path_len || e->kind == EXPR_STRUCT_LIT || (e->kind == EXPR_IDENT && *seg >= 'A' && *seg <= 'Z')) APPEND(p, p->module->paths, p->module->path_count, e);
     return finish(p, e);
 }
 
@@ -2024,6 +2039,7 @@ static Expr *control(Parser *p) {
         else apart = pattern(p);
         expect(p, TOK_IN);
         e->for_iter = expr_bp(p, 0, false);
+        if (cased(e->for_iter)) p->module->abstract = true;
     } else if (k == EXPR_WHILE || k == EXPR_IF) {
         if (k == EXPR_WHILE && eat(p, TOK_INVARIANT)) e->invariant_expr = braced_expr(p);
         e->cond = expr_bp(p, 0, false);
@@ -2197,6 +2213,24 @@ static Expr *part_of_it(Parser *p, Expr *left, Expr *range) {
     if (to) APPEND(p, e->args, e->arg_count, to);
     return e;
 }
+/* `v.drain(a..b)` is `v.drain__(a, b, 0)`: 1 for `a..=b`, 2 for `a..`. */
+static void by_range(Parser *p, Expr *e) {
+    static const char *const those[][2] = {{"get","get__"},{"drain","drain__"},{"splice","splice__"},{"replace_range","replace_range__"},{"extend_from_within","extend_from_within__"},{"copy_within","copy_within__"},{NULL,NULL}};
+    Expr *r = e->arg_count ? e->args[0] : NULL, **rest = e->args; int more = e->arg_count - 1;
+    if (!r || r->kind != EXPR_RANGE) return;
+    for (int i = 0; those[i][0]; ++i) if (!strcmp(e->method_name, those[i][0])) {
+        Expr *zero = node(p, EXPR_INT, r->span), *over = node(p, EXPR_INT, r->span);
+        over->int_val = !r->rhs ? 2 : r->range_inclusive;
+        e->args = NULL; e->arg_count = 0;
+        APPEND(p, e->args, e->arg_count, r->lhs ? r->lhs : zero);
+        APPEND(p, e->args, e->arg_count, r->rhs ? r->rhs : zero);
+        APPEND(p, e->args, e->arg_count, over);
+        for (int k = 0; k < more; ++k) APPEND(p, e->args, e->arg_count, rest[k + 1]);
+        e->method_name = e->str_val = (char *)those[i][1];
+        library_name(p, e->method_name);
+        return;
+    }
+}
 static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
     Expr *e;
     if (op == TOK_LPAREN) {
@@ -2220,17 +2254,19 @@ static Expr *postfix(Parser *p, Expr *left, TokenKind op) {
         e->lhs = left;
         e->method_name = kind(p) == TOK_INT_LIT ? text(p, take(p)) : name(p);
         e->str_val = e->method_name;
-        if (!strcmp(e->method_name, "try_into")) p->module->abstract = true;
+        if (!strcmp(e->method_name, "try_into") || !strcmp(e->method_name, "sum") || !strcmp(e->method_name, "product") || !strcmp(e->method_name, "collect") || !strcmp(e->method_name, "flat_map") || !strcmp(e->method_name, "extend") || cased(left)) p->module->abstract = true;  /* what is asked for says what is in the list */
         if (eat(p, TOK_COLONCOLON)) {
             TypeExpr args = {0};
             type_args(p, &args);
             e->targs = args.args; e->targ_count = args.arg_count;
-            if (strcmp(e->method_name, "collect") && strcmp(e->method_name, "sum") && strcmp(e->method_name, "product")) p->module->abstract = true;
+            p->module->abstract = true;
         }
-        if (eat(p, TOK_LPAREN)) {
+        if ((*e->method_name < '0' || *e->method_name > '9') && eat(p, TOK_LPAREN)) {
             e->kind = EXPR_METHOD_CALL;
             e->callee = left;
+            library_name(p, e->method_name);
             arguments(p, e, TOK_RPAREN);
+            by_range(p, e);
             if (is_part(left) && clack_mutates_receiver(e->method_name)) diag_add(p->diags, DIAG_ERROR, "CL3008", finish(p, e)->span, part_is_new, NULL);
             if (left && left->kind == EXPR_RANGE && left->lhs && left->rhs && !e->arg_count && e->method_name && !strcmp(e->method_name, "rev")) {
                 left->reversed = !left->reversed;
@@ -2441,6 +2477,7 @@ static void implementation(Parser *p, Item *it, bool trait) {
             it->trait_ref = it->target_ref;
             if (it->trait_ref->kind != TY_NAMED) fail(p, "expected a trait");
             --p->module->type_count;  /* it is not a type */
+            APPEND(p, p->module->trait_refs, p->module->trait_ref_count, it->trait_ref);
             p->module->abstract = true;
             it->target_type = impl_type(p, &it->target_ref);
         } else it->target_type = first;
@@ -2514,7 +2551,7 @@ static Item *item(Parser *p, bool foreign) {
     case TOK_IMPL: case TOK_TRAIT: implementation(p, it, k == TOK_TRAIT); break;
     case TOK_CONST: case TOK_STATIC:
         it->kind = k == TOK_CONST ? ITEM_CONST : ITEM_STATIC;
-        if (k == TOK_STATIC) eat(p, TOK_MUT);
+        if (k == TOK_STATIC && eat(p, TOK_MUT)) it->is_mut_static = true;
         it->name = name(p);
         expect(p, TOK_COLON);
         it->value_type = parse_type(p);

@@ -1,0 +1,20 @@
+Ok("a b c")
+Err("sh [exit status: 3] bad")
+Err("/no/such/program: No such file or directory (os error 2)")
+> one
+> two
+> 3
+Some(0) None exit status: 0
+1--/
+Some(7) None exit status: 7
+true true
+None Some(9) signal: 9 (SIGKILL)
+"out\nerr\n"
+"A=x\n"
+Ok("yes") Err(NotPresent)
+true None
+true
+false false
+"ls"
+Some(1)
+0
