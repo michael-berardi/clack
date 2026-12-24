@@ -396,6 +396,8 @@ struct Expr {
     TypeExpr *closure_ret;
     /* Resolved type name filled by Sema */
     char *resolved_type;
+    char *made;            /* what `serde_json::from_str(..)` and the like have to make, where the program says it */
+    TypeExpr *made_type;   /* the same as it stands there: `from_str::<T>(..)` */
 };
 
 typedef enum StmtKind {
@@ -438,6 +440,9 @@ typedef struct StructField {
     bool is_ghost;
     Expr *ghost_inv;
     Span span;
+    Attr *attrs;
+    int attr_count;
+    struct Item *skip_if, *default_fn;  /* what `#[serde(skip_serializing_if = "f", default = "f")]` names, where that is of this program */
 } StructField;
 
 typedef struct EnumVariant {
@@ -447,6 +452,8 @@ typedef struct EnumVariant {
     StructField *struct_fields;
     int struct_field_count;
     Span span;
+    Attr *attrs;
+    int attr_count;
 } EnumVariant;
 
 struct Item {
@@ -482,6 +489,8 @@ struct Item {
     bool is_no_mangle;
     bool is_axiom;
     /* Struct */
+    bool is_unit;           /* `struct S;` */
+    struct Item *default_fn;
     StructField *fields;
     int field_count;
     bool is_linear;
@@ -531,6 +540,7 @@ typedef struct ModuleAst {
     bool default_total;
     bool default_never_panics;
     bool forbid_unsafe;
+    bool serde;             /* it names serde_json */
 } ModuleAst;
 
 ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,

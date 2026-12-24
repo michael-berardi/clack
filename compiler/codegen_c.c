@@ -83,7 +83,9 @@ typedef struct {
     Expr *arm, *guard, *from;  /* what the names of the pattern at hand are for */
     Text at_file;
     struct MirOf { const Item *item; const MirFunc *f; uint32_t asked, reads; /* per parameter; see only_reads() */ } *mir_of; size_t mir_cap;
-    Glue *shows;
+    Glue *shows, *writers, *readers;
+    Span serde_at;      /* the call that needs the reader or writer at hand */
+    bool json_make;     /* what is indexed is written to: `&mut value["key"]` makes the key */
     bool minus;         /* the number at hand has a minus before it */
     Value *shown;       /* what the text being formatted shows, for a width that is one of them */
     int shown_count;
@@ -987,6 +989,10 @@ static Text arithmetic(TokenKind op) {
     }
 }
 static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap);
+static Text json_equal(CG *g,Value a,Value b);
+static Value json_index(CG *g,Expr *e,Value x,Expr *store_rhs,TokenKind store_op);
+/* Whether this is a type of serde_json. */
+static bool serde_type(Item *it,Text name) { return it && eq(it->module,"serde_json") && eq(it->source_name,name); }
 /* Never compare padding or inactive union storage. */
 static Text field_eq(CG *g,Expr *e,Text x,Text y,Text member,Text t) {
     if (empty(t)) return "true";
@@ -1029,6 +1035,8 @@ static Text record_eq(CG *g,Expr *e,Text x,Text y,Item *it) {
 }
 static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
     Text t=a.type, x=a.code, y=b.code, sign=opstr(op);
+    Text same=op==TOK_EQEQ || op==TOK_NEQ?json_equal(g,a,b):NULL;
+    if (same) return val("bool",fmt(g,"%s%s",op==TOK_NEQ?"!":"",same));
     bool cmp=(op>=TOK_EQEQ && op<=TOK_GE);
     if (!sign) { error(g,e->span,"unsupported binary operator"); return unit(); }
     if (string(t)) {
@@ -1187,7 +1195,7 @@ static Value assign(CG *g,Expr *e) {
 
 /* The table records the Clack signature and the calling convention for APIs
  * whose C ABI uses out-parameters. Adapter code stays at the call site. */
-typedef enum { DIRECT, READ_OUT, WRITE_OUT, ENV_OUT, PARSE_OUT, FLAG_OUT, BYTES, RUN, RUN_TIMEOUT, SPAWN, MATH, MATH_BOOL, EXIT_PROC } Abi;
+typedef enum { DIRECT, READ_OUT, WRITE_OUT, ENV_OUT, PARSE_OUT, FLAG_OUT, BYTES, RUN, RUN_TIMEOUT, SPAWN, MATH, MATH_BOOL, EXIT_PROC, SERDE } Abi;
 typedef struct { Text name, symbol, ret; Abi abi; } Builtin;
 #define RT(mod,fn,t) {#mod "::" #fn,"clack_" #mod "_" #fn,t,DIRECT}
 #define MATH_FN(fn) {"math::" #fn,#fn,"f64",MATH}
@@ -1252,6 +1260,10 @@ static const Builtin builtins[]={
     RT(ml,bytes_to_f32,"Vec<f32>"),RT(ml,f32_to_bytes,"Vec<u8>"),
     {"json::parse","clack_json_parse","Result<Json,String>",PARSE_OUT},
     RT(json,stringify,"String"),RT(json,stringify_pretty,"String"),RT(json,stringify_canonical,"String"),
+    {"serde_json::from_str","","Result<_,_>",SERDE},{"serde_json::from_slice","","Result<_,_>",SERDE},{"serde_json::from_value","","Result<_,_>",SERDE},
+    {"serde_json::to_string","","Result<String,_>",SERDE},{"serde_json::to_string_pretty","","Result<String,_>",SERDE},
+    {"serde_json::to_vec","","Result<Vec<u8>,_>",SERDE},{"serde_json::to_vec_pretty","","Result<Vec<u8>,_>",SERDE},{"serde_json::to_value","","Result<_,_>",SERDE},
+    {"serde_json::object__","","_",SERDE},{"serde_json::array__","","_",SERDE},{"serde_json::value__","","_",SERDE},{"serde_json::null__","","_",SERDE},
     {"crypto::sha256::hex","clack_sha256_hex","String",BYTES},
     {"crypto::sha256::str","clack_sha256_str","String",DIRECT},
     {"crypto::sha256::file","clack_sha256_file","Result<String,String>",FLAG_OUT},
@@ -1326,6 +1338,8 @@ static const struct { Text of,take; } library_takes[]={
     {"ml::","f16_to_f32:1 f32_to_f16:1 bf16_to_f32:1 f32_to_bf16:1 fp8_e4m3_to_f32:1 f32_to_fp8_e4m3:1 fp8_e5m2_to_f32:1 f32_to_fp8_e5m2:1 "
         "dot_f32:2 dot_f64:2 dot_i8:2 dot_q8_f32:3 dequant_i8_f32:3 dequant_q4_f32:2 matmul_f32:5 softmax_f32:1 rmsnorm_f32:3 "
         "gelu_f32:1 silu_f32:1 bytes_to_f32:1 f32_to_bytes:1"},
+    {"serde_json::","from_str:1 from_slice:1 from_value:1 to_string:1 to_string_pretty:1 to_vec:1 to_vec_pretty:1 to_value:1 value__:1 null__:0 "
+        "object__:0-100000 array__:0-100000"},
     {"json::","parse:1 stringify:1 stringify_pretty:1 stringify_canonical:1"},
     {"crypto::sha256::","hex:1 str:1 file:1"},
     {"encoding::hex::","encode:1 decode:1"},
@@ -1364,10 +1378,12 @@ bool clack_is_library_method(Text name) {
 Text clack_library_fn(Text path) { const Builtin *b=builtin(path); return b?b->name:NULL; }
 bool clack_is_library_fn(const char *path) { return builtin(path)!=NULL; }
 const char *clack_library_type(const char *path) { const Builtin *b=builtin(path); return b?b->ret:NULL; }
+static Value serde_call(CG *g,Expr *e,Text n,Text expected);
 static Text join_arg(CG *g,Text args,Text next) { return *args?fmt(g,"%s, %s",args,next):next; }
 static Value library(CG *g,Expr *e,const Builtin *b,Text expected) {
     Text name=b->symbol,t=b->ret,args="";
     Value x=unit(),y=unit(),z=unit();
+    if (b->abi==SERDE) return serde_call(g,e,last(b->name),expected);
     if ((b->abi==RUN_TIMEOUT && e->arg_count!=4) || (b->abi==SPAWN && e->arg_count!=2)) {
         error(g,e->span,b->abi==SPAWN?"std::thread::spawn expects (fn, arg)":
               "std::process::run_timeout expects (program, args, cwd, timeout_ms)");
@@ -1775,8 +1791,11 @@ static Text shows_type(CG *g,Text t) {
     g->out=prev; g->indent=indent; g->drops=drops;
     return name;
 }
+#include "json_glue.h"
 static Value as_string(CG *g,Value x,Text spec) {
     x=deref(g,x);
+    Value json;
+    if (json_shown(g,x,spec,&json)) return json;
     if (spec && *spec && !eq(spec,"?") && !eq(spec,"#?")) {
         size_t n=strspn(spec,"0123456789");
         if (spec[n]=='.') { n++; n+=strspn(spec+n,"0123456789"); }
@@ -2495,6 +2514,7 @@ static Text sure_place(CG *g,Expr *e) {
 static Value index_expr(CG *g,Expr *e,Expr *store_rhs,TokenKind store_op) {
     Value x=deref(g,expr(g,e->lhs,NULL));
     if (result(x.type) || option(x.type)) x=given(g,x,e->lhs,NULL);
+    if (serde_type(user_type(g,x.type),"Value")) return json_index(g,e,x,store_rhs,store_op);
     Text s=x.code,t=x.type,et=string(t)?"u8":elem(g,t);
     if (eq(t,"Json")) {
         Value k=argument(g,e->rhs,NULL);

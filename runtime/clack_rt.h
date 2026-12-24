@@ -427,6 +427,7 @@ typedef struct ClackMap {
     uint64_t *index;   /* open addressing: high half the hash, low half the entry + 1; 0 = empty. Keyed SipHash, seeded by the system */
     size_t index_cap;  /* power of two; 0 for small maps */
     size_t used;       /* how far `entries` goes, with those removed */
+    bool sorted;       /* its keys stay in order: a JSON object */
 } ClackMap;
 
 ClackMap clack_map_new(size_t val_size);
@@ -499,6 +500,76 @@ ClackString clack_json_stringify(const ClackJson *v);
 ClackString clack_json_stringify_pretty(const ClackJson *v);
 /* Canonical deterministic JSON (sorted object keys, no whitespace, RFC 8785 compatible) */
 ClackString clack_json_stringify_canonical(const ClackJson *v);
+
+/* ---- Typed JSON (serde) ---- */
+typedef struct ClackJsonOut {
+    char *data;
+    size_t len, cap;
+    unsigned depth;
+    bool pretty;
+    bool wide;      /* a f32 is written as the f64 it is: what `to_value` keeps */
+    bool fresh;     /* nothing yet since the last `[` or `{` */
+} ClackJsonOut;
+void clack_jw_raw(ClackJsonOut *o, const char *s, size_t n);
+void clack_jw_open(ClackJsonOut *o, char c);
+void clack_jw_item(ClackJsonOut *o);
+void clack_jw_key(ClackJsonOut *o, ClackString key);
+void clack_jw_close(ClackJsonOut *o, char c);
+void clack_jw_str(ClackJsonOut *o, ClackString s);
+void clack_jw_char(ClackJsonOut *o, uint32_t c);
+void clack_jw_i64(ClackJsonOut *o, int64_t v);
+void clack_jw_u64(ClackJsonOut *o, uint64_t v);
+void clack_jw_f64(ClackJsonOut *o, double v);
+void clack_jw_f32(ClackJsonOut *o, float v);
+ClackMapEntry **clack_jw_sorted(const ClackMap *m);
+ClackString clack_jw_done(ClackJsonOut *o);
+void clack_map_sort(ClackMap *m);
+
+typedef struct ClackJsonIn {
+    const char *s;
+    size_t n, pos;
+    unsigned depth;
+    bool fresh;
+    bool parts;             /* it was put aside, or is no text of a user: errors have no place in it */
+    char kind;              /* of the error: 's' syntax, 'e' the end came too soon, 'd' data; 0 while there is none */
+    ClackString error;
+    size_t line, column, key_end;
+    char *scratch;
+    size_t scratch_len, scratch_cap;
+} ClackJsonIn;
+bool clack_jr_error(ClackJsonIn *in, ClackString msg);
+bool clack_jr_unexpected(ClackJsonIn *in, const char *expected);
+bool clack_jr_null(ClackJsonIn *in);
+bool clack_jr_unit(ClackJsonIn *in, const char *expected);
+char clack_jr_kind(ClackJsonIn *in);
+bool clack_jr_bool(ClackJsonIn *in, bool *out);
+bool clack_jr_i64(ClackJsonIn *in, int64_t *out, int64_t low, int64_t high, const char *type);
+bool clack_jr_u64(ClackJsonIn *in, uint64_t *out, uint64_t high, const char *type);
+bool clack_jr_f64(ClackJsonIn *in, double *out, const char *type);
+char clack_jr_any_number(ClackJsonIn *in, uint64_t *u, double *f);
+bool clack_jr_text(ClackJsonIn *in, ClackString *out, const char *expected);
+bool clack_jr_str(ClackJsonIn *in, ClackString *out);
+bool clack_jr_char(ClackJsonIn *in, uint32_t *out);
+bool clack_jr_open(ClackJsonIn *in, char c, const char *expected);
+bool clack_jr_next(ClackJsonIn *in);
+bool clack_jr_key(ClackJsonIn *in, ClackString *key);
+bool clack_jr_skip(ClackJsonIn *in);
+bool clack_jr_aside(ClackJsonIn *in, ClackString *out);
+bool clack_jr_end(ClackJsonIn *in);
+bool clack_jr_missing(ClackJsonIn *in, const char *field);
+bool clack_jr_twice(ClackJsonIn *in, const char *field);
+bool clack_jr_length(ClackJsonIn *in, size_t n, const char *expected);
+bool clack_jr_unknown(ClackJsonIn *in, const char *what, ClackString name, const char *known);
+ClackJsonIn clack_jr_part(ClackString s);
+bool clack_jr_joined(ClackJsonIn *in, ClackJsonIn *part, bool ok);
+void clack_jr_free(ClackJsonIn *in);
+bool clack_jr_long(ClackJsonIn *in);
+bool clack_jr_no_enum(ClackJsonIn *in);
+bool clack_jr_end_of_enum(ClackJsonIn *in);
+bool clack_jr_tagged(ClackJsonIn *in, ClackString object, const char *tag, const char *content, ClackString *name, ClackString *body, ClackJsonOut *rest);
+void clack_jr_without(ClackJsonOut *object, const ClackString *keys, int count);
+void clack_jw_spliced(ClackJsonOut *o, ClackJsonOut *from);
+ClackString clack_jr_said(ClackJsonIn *in);
 
 /* ---- FIPS 180-4 SHA-256 ---- */
 typedef struct ClackSha256Ctx {

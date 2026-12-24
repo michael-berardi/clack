@@ -856,6 +856,47 @@ static Expr *flag(Parser *p, bool value, Span at) {
     return e;
 }
 static Expr *matches_macro(Parser *p, Span at);
+/* `json!({ "key": value, .. })` calls what serde_json makes of it: an object of keys and values by turns, a list, null, or any value. */
+static Expr *json_call(Parser *p, char *what, Span at) {
+    Expr *e = node(p, EXPR_CALL, at), *f = node(p, EXPR_PATH, at);
+    APPEND(p, f->path_segs, f->path_len, "serde_json");
+    APPEND(p, f->path_segs, f->path_len, what);
+    size_t n = strlen(what) + sizeof("serde_json::");
+    f->str_val = arena_alloc(p->arena, n);
+    snprintf(f->str_val, n, "serde_json::%s", what);
+    e->callee = f;
+    return e;
+}
+static Expr *json_value(Parser *p) {
+    Span at = here(p);
+    bool object = kind(p) == TOK_LBRACE;
+    if (object || kind(p) == TOK_LBRACKET) {
+        TokenKind close = object ? TOK_RBRACE : TOK_RBRACKET;
+        Expr *e = json_call(p, object ? "object__" : "array__", at);
+        take(p);
+        while (kind(p) != close) {
+            if (object) { Expr *key = expression(p); expect(p, TOK_COLON); APPEND(p, e->args, e->arg_count, key); }
+            Expr *value = json_value(p);
+            APPEND(p, e->args, e->arg_count, value);
+            if (!eat(p, TOK_COMMA)) break;
+        }
+        expect(p, close);
+        return finish(p, e);
+    }
+    if (kind(p) == TOK_IDENT && !strcmp(text(p, look(p, 0)), "null")) { take(p); return finish(p, json_call(p, "null__", at)); }
+    Expr *e = json_call(p, "value__", at), *value = expression(p);
+    APPEND(p, e->args, e->arg_count, value);
+    return finish(p, e);
+}
+static Expr *json_macro(Parser *p) {
+    TokenKind open = kind(p), close = open == TOK_LPAREN ? TOK_RPAREN : open == TOK_LBRACE ? TOK_RBRACE : TOK_RBRACKET;
+    if (open != TOK_LPAREN && open != TOK_LBRACE && open != TOK_LBRACKET) fail(p, "expected a delimited macro argument list");
+    take(p);
+    Expr *e = json_value(p);
+    eat(p, TOK_COMMA);
+    expect(p, close);
+    return e;
+}
 static Expr *path_expr(Parser *p, bool allow_struct) {
     Expr *e = node(p, EXPR_IDENT, here(p));
     eat(p, TOK_COLONCOLON);
@@ -865,6 +906,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         if (kind(p) == TOK_LT) {
             TypeExpr args = {0};
             type_args(p, &args);
+            if (args.arg_count == 1) e->made_type = args.args[0];
             continue;
         }
         if (!e->path_len) APPEND(p, e->path_segs, e->path_len, e->str_val);
@@ -881,6 +923,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         e->str_val = arena_strdup(p->arena, path.data);
         sb_free(&path);
     }
+    if (!strcmp(seg, "json") && kind(p) == TOK_BANG) { take(p); return json_macro(p); }
     if (!strcmp(seg, "matches") && kind(p) == TOK_BANG && look(p, 1)->kind == TOK_LPAREN) return matches_macro(p, e->span);
     if (eat(p, TOK_BANG)) {
         e->kind = EXPR_MACRO_CALL;
@@ -1348,7 +1391,7 @@ static void fields(Parser *p, StructField **list, int *count, bool tuple_form) {
     TokenKind close = tuple_form ? TOK_RPAREN : TOK_RBRACE;
     while (kind(p) != close) {
         StructField f = {.span = here(p)};
-        while (kind(p) == TOK_HASH) attribute(p, NULL);
+        while (kind(p) == TOK_HASH) { Attr a = attribute(p, NULL); APPEND(p, f.attrs, f.attr_count, a); }
         f.is_pub = visibility(p);
         f.is_ghost = eat(p, TOK_GHOST);
         if (tuple_form) {
@@ -1372,7 +1415,7 @@ static void structure(Parser *p, Item *it) {
     it->name = name(p);
     generics(p, it);
     where_clause(p);
-    if (eat(p, TOK_SEMI)) return;
+    if (eat(p, TOK_SEMI)) { it->is_unit = true; return; }
     bool tuple_form = eat(p, TOK_LPAREN);
     if (!tuple_form) expect(p, TOK_LBRACE);
     fields(p, &it->fields, &it->field_count, tuple_form);
@@ -1386,7 +1429,7 @@ static void enumeration(Parser *p, Item *it) {
     expect(p, TOK_LBRACE);
     while (kind(p) != TOK_RBRACE) {
         EnumVariant v = {.span = here(p)};
-        while (kind(p) == TOK_HASH) attribute(p, NULL);
+        while (kind(p) == TOK_HASH) { Attr a = attribute(p, NULL); APPEND(p, v.attrs, v.attr_count, a); }
         v.name = name(p);
         if (eat(p, TOK_LPAREN)) {
             while (kind(p) != TOK_RPAREN) {
@@ -1582,6 +1625,7 @@ ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
     m->file_id = file_id;
     m->name = arena_strdup(arena, mod_name ? mod_name : "root");
     m->rust_dialect = tokens->items[tokens->count-1].int_val != 0;
+    for (int i = 0; i < tokens->count && !m->serde; ++i) m->serde = tokens->items[i].len == 10 && !memcmp(tokens->items[i].text, "serde_json", 10);
     Parser p = {.arena = arena, .diags = diags, .module = m, .tokens = tokens, .items = &m->items, .item_count = &m->item_count};
     while (kind(&p) != TOK_EOF) {
         if (!eat(&p, TOK_SEMI)) top_level(&p);

@@ -2,6 +2,7 @@
 #include <ctype.h>
 #include "clack.h"
 #include "package.h"
+#include "serde_library.h"
 
 static bool eq(const char *a, const char *b) { return a && b && !strcmp(a,b); }
 static const char *last(const char *s) {
@@ -52,9 +53,19 @@ typedef struct {
     char **mods; int mod_count,mod_cap; /* the path of every module */
     const PackageSet *packages; int package; /* the one being collected */
     bool *forbids; /* which packages do without `unsafe` */
+    bool serde; /* the program names serde_json */
     Item **types; int type_count; /* structs, enums and aliases, once packages give some the same name */
 } Sema;
+/* The types of serde_json by the name that a reader knows. */
+static const char *as_known(Sema *s,const char *text) {
+    static const char mark[]="__serde_json";
+    if (!text || !strstr(text,mark)) return text;
+    char *out=arena_strdup(s->a,text);
+    for (char *at;(at=strstr(out,mark));) memmove(at,at+sizeof(mark)-1,strlen(at+sizeof(mark)-1)+1);
+    return out;
+}
 static void error(Sema *s, const char *code, Span sp, const char *msg, const char *note) {
+    msg=as_known(s,msg); note=as_known(s,note);
     diag_add(s->d,DIAG_ERROR,code,sp,msg,note);
 }
 static bool enter(Sema *s,Span sp) {
@@ -380,7 +391,57 @@ static bool settle(Sema *s,Expr *e,char *want) {
     bool any=false;
     return integer(want) && still_open(s,e,NULL,&any) && any && still_open(s,e,want,&any);
 }
+/* serde_json::Value */
+static Item *serde_value(Sema *s) {
+    for (int i=0;s->serde && i<s->p->enum_count;i++) if (eq(s->p->all_enums[i]->module,"serde_json") && eq(s->p->all_enums[i]->source_name,"Value")) return s->p->all_enums[i];
+    return NULL;
+}
+static bool json_type(Sema *s,const char *t) { Item *v=serde_value(s); return v && eq(t,v->name); }
+/* The i-th type inside `Result<A,B>`. */
+static char *inner_type(Sema *s,const char *t,int i) {
+    const char *at=t?strchr(t,'<'):NULL; int deep=0;
+    if (!at) return "_";
+    for (const char *c=++at;*c;c++) {
+        if (!deep && (*c==',' || *c=='>')) {
+            if (!i--) { while (*at==' ') at++; return arena_strndup(s->a,at,(size_t)(c-at)); }
+            if (*c=='>') break;
+            at=c+1;
+        } else if (strchr("<([",*c)) deep++;
+        else if (strchr(">)]",*c)) deep--;
+    }
+    return "_";
+}
+/* Tells the `serde_json::from_str(..)` that `e` starts with what it has to make, from what `e` is to be. With `wrapped`, `e` is to give an
+ * option or a result with a `want` in it. */
+static void to_make(Sema *s,Expr *e,char *want,bool wrapped) {
+    if (!e || !s->serde || unknown(want)) return;
+    char *n=ename(e); Expr *from=e->callee?e->callee:e->lhs;
+    switch (e->kind) {
+    case EXPR_IF: to_make(s,e->then_branch,want,wrapped); to_make(s,e->else_branch,want,wrapped); break;
+    case EXPR_MATCH: for (int i=0;i<e->arm_count;i++) to_make(s,e->arms[i].body,want,wrapped); break;
+    case EXPR_BLOCK: case EXPR_UNSAFE: to_make(s,e->tail_expr,want,wrapped); break;
+    case EXPR_CLOSURE: to_make(s,e->rhs,want,wrapped); break;
+    case EXPR_TRY: if (!wrapped) to_make(s,operand(e),want,true); break;
+    case EXPR_METHOD_CALL:
+        if (!wrapped) {
+            if (!strncmp(n,"unwrap",6) || eq(n,"expect")) to_make(s,from,want,true);
+        } else if (eq(n,"map_err") || eq(n,"ok") || eq(n,"ok_or") || eq(n,"ok_or_else") || eq(n,"or_else") || eq(n,"context") || eq(n,"with_context") || eq(n,"filter")) to_make(s,from,want,true);
+        else if (eq(n,"and_then") && e->arg_count) to_make(s,e->args[0],want,true);
+        else if (eq(n,"map") && e->arg_count) to_make(s,e->args[0],want,false);
+        break;
+    case EXPR_CALL: {
+        char *f=from?ename(from):NULL;
+        if (!f) break;
+        if (!wrapped && e->arg_count==1 && (eq(f,"Some") || eq(f,"Ok"))) to_make(s,e->args[0],inner_type(s,want,0),false);
+        else if (wrapped && !e->made && from->path_len>1 && eq(from->path_segs[0],"serde_json")) e->made=want;
+        break;
+    }
+    default: break;
+    }
+    if (!wrapped && (!strncmp(want,"Result<",7) || !strncmp(want,"Option<",7)) && e->kind!=EXPR_IF && e->kind!=EXPR_MATCH && e->kind!=EXPR_BLOCK) to_make(s,e,inner_type(s,want,0),true);
+}
 static void check_type(Sema *s,Expr *e,char *want,char *got) {
+    if (!s->too_deep) to_make(s,e,want,false);
     if (!e || s->too_deep || unknown(want)) return;
     if (e->kind==EXPR_LOOP && e->exit_count && (integer(want) || eq(want,"f32"))) {
         for (int i=0;i<e->exit_count;i++) check_type(s,e->exits[i],want,e->exits[i]->resolved_type);
@@ -1230,6 +1291,7 @@ static void count_function(Sema *s,Expr *e,Expr *target) {
 static char *call(Sema *s,Expr *e) {
     bool method=e->kind==EXPR_METHOD_CALL;
     Expr *target=e->callee ? e->callee : e->lhs;
+    if (!method && target && target->made_type) e->made=type(s,target->made_type);
     char *name=method ? ename(e) : target ? ename(target) : ename(e);
     name=(char*)last(name);
     bool macro=e->kind==EXPR_MACRO_CALL;
@@ -1346,6 +1408,10 @@ static char *call(Sema *s,Expr *e) {
         if (!method && e->arg_count>1) error(s,"CL3006",e->span,"wrong number of arguments",name);  /* it takes one value */
         return e->args[0]->resolved_type;
     }
+    if (target && target->path_len>1 && eq(target->path_segs[0],"serde_json")) {
+        size_t n=strlen(name); Item *v=n>2 && eq(name+n-2,"__")?serde_value(s):NULL;
+        return v?v->name:"_";
+    }
     if (target && target->path_len>1) {
         char *owner=target->path_segs[target->path_len-2];
         if (FIND(enum,owner)||eq(name,"new")||eq(name,"from")||eq(owner,"Json")) return owner;
@@ -1434,7 +1500,7 @@ static char *infer(Sema *s,Expr *e) {
             if (e->lhs && ((e->lhs->kind==EXPR_INT && (!e->lhs->num_suffix || (e->rhs && e->rhs->kind!=EXPR_INT))) || (e->lhs->kind==EXPR_BINARY && int_literals(e->lhs,NULL) && !int_literals(e->rhs,NULL))) && integer(b)) { check_type(s,e->lhs,b,a); a=b; }
             else {
                 int was=s->d->error_count;
-                check_type(s,e->rhs,a,adds_text(e,a,b)?"String":b);
+                if (e->kind==EXPR_ASSIGN || (!json_type(s,deref(a)) && !json_type(s,deref(b)))) check_type(s,e->rhs,a,adds_text(e,a,b)?"String":b);  /* a JSON value equals text, a number or a bool */
                 if (s->d->error_count>was && integer(a)) settle(s,e->lhs,b);
             }
         }
@@ -1465,7 +1531,8 @@ static char *infer(Sema *s,Expr *e) {
     }
     case EXPR_INDEX:
         a=deref(visit(s,e->lhs)); b=visit(s,e->rhs);
-        if (!unknown(b) && !integer(b)) error(s,"CL3003",e->span,"index must be an integer",NULL);
+        if (json_type(s,a)) return a;
+        if (!unknown(b) && !integer(b) && !(unknown(a) && s->serde && (eq(b,"&str") || eq(b,"str") || eq(deref(b),"String")))) error(s,"CL3003",e->span,"index must be an integer",NULL);
         if (a && *a=='[') return arena_strndup(s->a,a+1,strcspn(a+1,";]"));
         return "_";
     case EXPR_STRUCT_LIT: {
@@ -1761,7 +1828,8 @@ static void types_of_packages(Sema *s) {
     for (Item *a=s->aliases;a;a=a->next_alias) s->types[s->type_count++]=a;
     for (int i=0;i<s->type_count;i++) for (int j=0;j<s->type_count;j++) {
         Item *it=s->types[i];
-        if (i==j || !it->package || it->package==s->types[j]->package || !eq(it->source_name,s->types[j]->source_name)) continue;
+        bool own=eq(s->packages->v[it->package].mount,"serde_json");  /* always, so that later stages know it by name */
+        if (!it->package || (!own && (i==j || it->package==s->types[j]->package || !eq(it->source_name,s->types[j]->source_name)))) continue;
         const char *mount=s->packages->v[it->package].mount;
         size_t size=strlen(mount)+strlen(it->source_name)+3;
         it->name=arena_alloc(s->a,size); snprintf(it->name,size,"%s__%s",it->source_name,mount);
@@ -1868,6 +1936,91 @@ static void index_names(Arena *a,SemaProgram *p) {
     NameIndex *to[5]={&p->fns,&p->types,&p->methods,&p->externs,&p->variants};
     for (int i=0;i<5;i++) *to[i]=by_name(a,v[i],n[i]);
 }
+/* serde_json is a package that is always there: its types are read when a module of the program names it. */
+static void serde_package(Sema *s) {
+    for (int i=0;i<s->p->module_count;i++) s->serde|=s->p->modules[i]->serde;
+    if (!s->serde) return;
+    int n=s->packages?s->packages->n:1;
+    PackageSet *all=arena_alloc(s->a,sizeof(*all)); all->n=n+1; all->v=arena_alloc(s->a,sizeof(Package)*(size_t)(n+1));
+    if (s->packages) memcpy(all->v,s->packages->v,sizeof(Package)*(size_t)n); else all->v[0]=(Package){.name="",.version=NULL};
+    all->v[n]=(Package){.name="serde_json",.mount="serde_json",.entry="clack/serde_json.cl",.dir=".",.bundle=""};
+    for (int i=0;i<=n;i++) {
+        Package *k=&all->v[i]; PackageName *uses=arena_alloc(s->a,sizeof(PackageName)*(size_t)(k->use_count+1));
+        if (k->use_count) memcpy(uses,k->uses,sizeof(PackageName)*(size_t)k->use_count);
+        uses[k->use_count]=(PackageName){"serde_json",n}; k->uses=uses; k->use_count++;
+    }
+    bool *forbids=arena_alloc(s->a,sizeof(bool)*(size_t)(n+1)); memcpy(forbids,s->forbids,sizeof(bool)*(size_t)n); forbids[n]=false;
+    s->forbids=forbids; s->packages=all; s->package=n;
+    StrBuf text={0};
+    for (int i=0;clack_serde_library[i];i++) sb_push_str(&text,clack_serde_library[i]);
+    int id=sourceset_add_memory(s->ss,"clack/serde_json.cl",text.data,text.len);
+    sb_free(&text);
+    if (s->mod_count==s->mod_cap) {
+        char **grown=arena_alloc(s->a,sizeof(char *)*(size_t)(s->mod_cap=s->mod_cap?2*s->mod_cap:16));
+        if (s->mod_count) memcpy(grown,s->mods,sizeof(char *)*(size_t)s->mod_count);
+        s->mods=grown;
+    }
+    s->mods[s->mod_count++]="serde_json";
+    collect_file(s,id,"serde_json",(Span){0},".",0,NULL);
+    s->package=0;
+}
+/* ---- what `#[serde(..)]` says ---- */
+static Item *serde_fn(Sema *s,Item *it,const char *arg,const char *key) {
+    size_t n=strlen(key); const char *at=arg?strstr(arg,key):NULL;
+    while (at && ((at!=arg && at[-1]!=',') || strncmp(at+n,"=\"",2))) at=strstr(at+1,key);
+    if (!at) return NULL;
+    at+=n+2; const char *end=strchr(at,'"');
+    if (!end) return NULL;
+    Expr *e=arena_alloc(s->a,sizeof(*e)); memset(e,0,sizeof(*e));
+    e->kind=EXPR_PATH; e->span=it->span; e->str_val=arena_strndup(s->a,at,(size_t)(end-at));
+    e->path_segs=arena_alloc(s->a,sizeof(char *)*16);
+    for (const char *c=e->str_val;c && e->path_len<16;) {
+        const char *to=strstr(c,"::");
+        e->path_segs[e->path_len++]=arena_strndup(s->a,c,to?(size_t)(to-c):strlen(c)); c=to?to+2:NULL;
+    }
+    if (e->path_len<2) { e->kind=EXPR_IDENT; e->path_len=0; }
+    s->fn=NULL; s->mod_name=it->module; s->self=it->name;
+    Item *f=named_fn(s,e,ename(e),false);
+    s->self=NULL; s->mod_name=NULL;
+    return f;
+}
+static void serde_words(Sema *s,const Attr *a) {
+    static const char *const words[]={"rename","rename_all","rename_all_fields","default","skip_serializing_if","skip","skip_serializing","skip_deserializing","flatten","tag",
+        "content","untagged","deny_unknown_fields","alias","transparent","other","bound","crate",NULL};
+    bool quoted=false; int deep=0; const char *at=a->arg;
+    for (const char *c=at;c && *c;) {
+        size_t n=strcspn(c,"=(,"); bool known=false;
+        for (int i=0;words[i];i++) known|=strlen(words[i])==n && !strncmp(c,words[i],n);
+        if (n && !known) error(s,"CL3003",a->span,"this serde attribute is not supported",arena_strndup(s->a,c,n));
+        for (;*c && (quoted || deep || *c!=',');c++) { if (*c=='"') quoted=!quoted; if (!quoted) deep+=(*c=='(')-(*c==')'); }
+        if (*c) c++;
+    }
+}
+static void serde_fields(Sema *s,Item *it,StructField *f,int n) {
+    for (int i=0;i<n;i++) for (int j=0;j<f[i].attr_count;j++) if (eq(f[i].attrs[j].name,"serde")) {
+        serde_words(s,&f[i].attrs[j]);
+        Item *test=serde_fn(s,it,f[i].attrs[j].arg,"skip_serializing_if"),*made=serde_fn(s,it,f[i].attrs[j].arg,"default");
+        if (test) f[i].skip_if=test;
+        if (made) f[i].default_fn=made;
+    }
+}
+static void serde_item(Sema *s,Item *it) {
+    for (int j=0;j<it->attr_count;j++) if (eq(it->attrs[j].name,"serde")) {
+        serde_words(s,&it->attrs[j]);
+        Item *made=serde_fn(s,it,it->attrs[j].arg,"default"); if (made) it->default_fn=made;
+    }
+    serde_fields(s,it,it->fields,it->field_count);
+    for (int i=0;i<it->variant_count;i++) {
+        EnumVariant *v=&it->variants[i];
+        for (int j=0;j<v->attr_count;j++) if (eq(v->attrs[j].name,"serde")) serde_words(s,&v->attrs[j]);
+        serde_fields(s,it,v->struct_fields,v->struct_field_count);
+    }
+}
+static void serde_names(Sema *s) {
+    if (!s->serde) return;
+    for (int i=0;i<s->p->struct_count;i++) serde_item(s,s->p->all_structs[i]);
+    for (int i=0;i<s->p->enum_count;i++) serde_item(s,s->p->all_enums[i]);
+}
 bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
                       const char *base_dir, const PackageSet *packages, SemaProgram *out_prog, DiagList *diags) {
     *out_prog=(SemaProgram){0};
@@ -1891,8 +2044,10 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
         collect_file(&s,id,k->mount,(Span){0},k->dir,0,NULL);
     }
     s.package=0;
+    serde_package(&s);
     unique_names(&s);
     one_name_each(&s);
+    serde_names(&s);
     int layouts=out_prog->struct_count+out_prog->enum_count;
     unsigned char *marks=arena_alloc(arena,layouts+1);
     memset(marks,0,layouts+1);

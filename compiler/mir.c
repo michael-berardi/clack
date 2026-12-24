@@ -296,10 +296,17 @@ static bool shared_first(Expr *over) { return outermost(over->full,ty(over))!=RE
  * a shared reference on the way. A reference into such a binding ends with the binding. */
 static bool frozen_root(Lower *,Expr *);
 static bool binds_copies(Lower *l,Expr *over) { return clack_reach(over)==REACH_SHARED || frozen_root(l,over); }
+/* serde_json::Value, which is indexed */
+static bool json_type(Lower *l,TypeExpr *t) {
+    if (!t || t->kind!=TY_NAMED || !t->name || strncmp(t->name,"Value",5)) return false;
+    for (int i=0;i<l->s->enum_count;i++) { const Item *it=l->s->all_enums[i]; if (eq(it->name,t->name)) return eq(it->module,"serde_json") && eq(it->source_name,"Value"); }
+    return false;
+}
 static TypeExpr *element_type(Lower *l,TypeExpr *t) {
     t=behind_refs(t);
     if (!t || hole(t,LIBRARY)) return t;
     if (t->kind==TY_ARRAY || t->kind==TY_SLICE) return t->inner;
+    if (json_type(l,t)) return t;  /* `value["key"]` is one, too */
     if (t->kind==TY_NAMED && (eq(t->name,"String") || eq(t->name,"str") || eq(t->name,"Json"))) return new_type(l,TY_INFER,LIBRARY,NULL);
     if (t->kind==TY_NAMED && (eq(t->name,"Option") || eq(t->name,"Result")) && t->arg_count) return element_type(l,t->args[0]);  /* unwrapped on the way */
     if (t->kind==TY_NAMED && eq(t->name,"Map") && t->arg_count==2) return t->args[1];
@@ -1312,7 +1319,8 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     if (eq(n,"prove") && e->kind==EXPR_MACRO_CALL && e->arg_count==1) { emit(l,MIR_PROVE,-1,-1,-1,e->args[0]); return -1; }
     int count=e->arg_count+(int)method;
     int *args=arena_alloc(l->a,(count+1)*sizeof(int));
-    bool borrow=e->kind==EXPR_MACRO_CALL && !eq(n,"vec");
+    bool json=!method && target && target->path_len==2 && eq(target->path_segs[0],"serde_json") && strlen(n)>2 && eq(n+strlen(n)-2,"__");  /* what `json!` is made of: it takes references */
+    bool borrow=(e->kind==EXPR_MACRO_CALL && !eq(n,"vec")) || json;
     bool borrow_receiver=method,write_receiver=method && clack_mutates_receiver(n);
     int first=-1; bool lowered=false,through;
     if (method && target && untold(ty(target)) && !target->full) {  /* what it does depends on the type, which is found on the way */
