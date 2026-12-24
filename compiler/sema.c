@@ -1823,8 +1823,7 @@ static char *call(Sema *s,Expr *e) {
         e->method_name=name=eq(name,"get")?"item__":"item_mut__";
     if (method && !e->arg_count && (eq(name,"as_slice") || eq(name,"as_mut_slice"))) {  /* `v.as_slice()` is `&v` */
         char *in=recv; bool mut=name[3]=='m'; while (in && *in=='&') in=deref(in);
-        const TypeExpr *found=unknown(in)?e->known:NULL; while (found && (found->kind==TY_INFER || found->kind==TY_REF)) found=found->inner;  /* what the generic pass made of it */
-        if (in && (*in=='[' || eq(in,"Vec") || (found && (found->kind==TY_SLICE || found->kind==TY_ARRAY || (found->kind==TY_NAMED && eq(found->name,"Vec")))))) {
+        if (in && (*in=='[' || eq(in,"Vec"))) {
             if (*recv=='&' && !mut) { Expr *was=target; bool awaited=e->awaited; *e=*was; e->awaited|=awaited; return visit(s,e); }  /* it is seen as one already */
             Expr *star=target;
             if (*recv=='&') { star=arena_alloc(s->a,sizeof(*star)); *star=(Expr){.kind=EXPR_UNARY,.op=TOK_STAR,.span=target->span,.rhs=target}; }

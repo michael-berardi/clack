@@ -1870,7 +1870,14 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     if ((eq(n, "trim") || eq(n, "as_str")) && text(base) && !e->arg_count) return ref(g, named(g, "str", 0, NULL, NULL), false);
     if (eq(n, "to_vec") && !e->arg_count && element(base)) return vec(g, element(base));
     if (eq(n, "extend_from_slice") && e->arg_count == 1 && element(base)) { T *of = infer(g, e->args[0], ref(g, base, false)); if (element(plain(of))) meet(g, element(plain(of)), element(base)); return unit(g); }
-    if ((eq(n, "as_slice") || eq(n, "as_mut_slice")) && !e->arg_count && element(base)) return ref(g, base, n[3] == 'm');  /* the type checker writes it as `&v` */
+    if ((eq(n, "as_slice") || eq(n, "as_mut_slice")) && !e->arg_count && element(base)) {  /* the type checker writes it as `&v` */
+        T *whole = resolve(on); if (n[3] != 'm' && whole->kind == TY_REF && !whole->is_mut && callee(e)) { *e = *callee(e); return on; }  /* seen as one already */
+        if (n[3] == 'm' && whole->kind == TY_REF && whole->is_mut && callee(e)) {  /* `&mut *v` */
+            Expr *of = callee(e), *star = node(g, EXPR_UNARY, e->span); star->op = TOK_STAR; star->rhs = of; star->known = base;
+            struct Site *was = e->site; Span at = e->span; memset(e, 0, sizeof(*e)); e->kind = EXPR_UNARY; e->op = TOK_AMP; e->is_mut_ref = true; e->rhs = star; e->span = at; e->site = was; return ref(g, base, true);
+        }
+        return ref(g, base, n[3] == 'm');
+    }
     if (eq(n, "map") && e->arg_count == 1 && callee(e) && resolve(on)->kind == TY_ARRAY && g->fn && !in_library(g, g->fn)) {  /* `[a, b].map(f)` is an array too */
         struct Site *s = e->site; Expr *of = callee(e), *f_ = e->args[0], *to = name_expr(g, "array_map__", e->span); to->names_item = true;
         *e = *call_expr(g, to, of, e->span); ADD(e->args, e->arg_count, f_); e->site = s; return infer_any(g, e, want);
