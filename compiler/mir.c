@@ -208,7 +208,7 @@ static bool type_refs(const SemaProgram *s,TypeExpr *t,Seen *seen) {
 /* Whether a reference can get into a value of this type through a `&`: it is or has a cell or a lock with room for one, wherever that is. */
 static bool celled(const SemaProgram *s,const TypeExpr *t,int steps);
 static bool named_celled(const SemaProgram *s,const char *name,int steps) {
-    static const char *const cells[]={"Cell__std","RefCell__std","OnceCell__std","Mutex__std","RwLock__std","OnceLock__std",NULL};
+    static const char *const cells[]={"Cell__std","RefCell__std","OnceCell__std","Mutex__std","RwLock__std","OnceLock__std","Scope__std",NULL};
     if (known_type(s,name)->cells>=0) return known_type(s,name)->cells;
     known_type(s,name)->cells=0;  /* also while it is being looked at: a type inside of itself */
     bool any=false;
@@ -2567,7 +2567,8 @@ typedef enum { FREE, BORROWED_SHARED, BORROWED_MUT } Loan;
  * way from the origin, whatever references lie before it. For a place outside this function it is what that field refers to.
  * `at`: the holder is a struct or a tuple, or refers to one, and has the loan in this field. `exact`: the loan is of the origin
  * itself and not perhaps of something further inside, so that a field of the one is that field of the other. */
-typedef struct { int origin,next; Loan kind; bool through,read_only,exact; int depth,part,at; } LoanNode;
+/* `item`: of one of the things that a loop hands out, each only once, so that two of these never meet. */
+typedef struct { int origin,next; Loan kind; bool through,read_only,exact,item; int depth,part,at; } LoanNode;
 typedef struct { Status status; int loans; uint64_t out; /* what was taken out of it: bit 0 all of it, bit n its n-th field */ } Place;
 enum { DEEPEST=8 };
 /* The ways a whole list changes. */
@@ -2716,10 +2717,10 @@ static void enqueue(Borrow *bc,int b,Place *p) {
 }
 static bool same_loan(LoanNode a,LoanNode b) {
     return a.origin==b.origin && a.next==b.next && a.kind==b.kind && a.through==b.through && a.read_only==b.read_only && a.depth==b.depth &&
-        a.exact==b.exact && a.part==b.part && a.at==b.at;
+        a.exact==b.exact && a.item==b.item && a.part==b.part && a.at==b.at;
 }
 static int slot_of(Borrow *bc,LoanNode n) {
-    uint32_t h=(uint32_t)n.origin*2654435761u^(uint32_t)n.next*40503u^((uint32_t)n.kind<<4|(uint32_t)n.depth<<8|(uint32_t)n.through<<1|(uint32_t)n.read_only)*2246822519u^((uint32_t)n.part<<9^(uint32_t)n.at<<1^(uint32_t)n.exact)*3266489917u;
+    uint32_t h=(uint32_t)n.origin*2654435761u^(uint32_t)n.next*40503u^((uint32_t)n.kind<<4|(uint32_t)n.depth<<8|(uint32_t)n.through<<1|(uint32_t)n.read_only)*2246822519u^((uint32_t)n.part<<9^(uint32_t)n.at<<1^(uint32_t)n.exact^(uint32_t)n.item<<30)*3266489917u;
     int at=(int)((h^h>>15)&(uint32_t)(bc->table_cap-1));
     while (bc->table[at] && !same_loan(bc->nodes[bc->table[at]],n)) at=(at+1)&(bc->table_cap-1);
     return at;
@@ -2729,7 +2730,7 @@ static int include(Borrow *bc,int set,LoanNode n) {
     for (int i=set;i;i=bc->nodes[i].next) {
         LoanNode o=bc->nodes[i];
         if (o.origin==n.origin && o.kind>=n.kind && o.through<=n.through && o.read_only<=n.read_only && o.depth==n.depth &&
-            (!o.part || o.part==n.part) && (!o.at || o.at==n.at) && o.exact<=n.exact) return set;
+            (!o.part || o.part==n.part) && (!o.at || o.at==n.at) && o.exact<=n.exact && o.item<=n.item) return set;
     }
     n.next=set;
     if (2*bc->node_count>=bc->table_cap) {
@@ -2780,6 +2781,12 @@ static int mapped(Borrow *bc,int set,Change how) {
         if (i<old_cap) done[i]=out+1;
     }
     return out;
+}
+/* The same loans for one of the things that a loop goes through. */
+static int as_items(Borrow *bc,int set) {
+    int all=0;
+    for (;set;set=bc->nodes[set].next) { LoanNode n=bc->nodes[set]; n.item=n.item || (n.kind==BORROWED_MUT && !n.read_only); all=include(bc,all,n); }
+    return all;
 }
 /* The loans of a shared reference to what these were borrowed for. */
 static int for_reading(Borrow *bc,int set) { return mapped(bc,set,FOR_READING); }
@@ -3066,6 +3073,7 @@ static bool holds_refs(Borrow *bc,TypeExpr *t) { Seen seen={.n=0}; t=behind_refs
 static bool own_cell(Borrow *bc,const Item *fn) {
     static const char *const cells[]={"Cell__std","RefCell__std","OnceCell__std","OnceLock__std",NULL};
     const char *n=fn?fn->source_name?fn->source_name:fn->name:NULL,*of=fn && fn->target_ref?fn->target_ref->name:NULL;
+    if (eq(n,"spawn") && eq(of,"Scope__std")) return true;  /* its threads go on */
     if (!n || !of || (!strstr(n,"set") && !strstr(n,"replace"))) return false;
     NAMED(i,bc->l->s->types,of) { Item *it=type_at(bc->l->s,i); if (it && it->target_ref && it->target_ref->name) { of=it->target_ref->name; break; } }
     for (int k=0;cells[k];k++) if (eq(of,cells[k])) return true;
@@ -3081,7 +3089,7 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
     /* Two arguments that both reach one place mutably, however each came by it. */
     for (int i=0;i<count;i++) for (int j=i+1;j<count;j++)
         for (int a=given[i].loans;a;a=bc->nodes[a].next) for (int b=given[j].loans;b;b=bc->nodes[b].next)
-            if (bc->nodes[a].kind==BORROWED_MUT && bc->nodes[b].kind==BORROWED_MUT && bc->nodes[a].origin==bc->nodes[b].origin && overlap(bc,bc->nodes[a].part,bc->nodes[b].part) &&
+            if (bc->nodes[a].kind==BORROWED_MUT && bc->nodes[b].kind==BORROWED_MUT && !(bc->nodes[a].item && bc->nodes[b].item) && bc->nodes[a].origin==bc->nodes[b].origin && overlap(bc,bc->nodes[a].part,bc->nodes[b].part) &&
                 !(bc->nodes[a].read_only && bc->nodes[b].read_only)) {
                 borrow_error(bc,bc->nodes[a].origin,call->span,3); return;
             }
@@ -3289,6 +3297,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         } else if (z>=0 && x>=0 && in->op==MIR_NOP && (eq(in->str_val,"project") || eq(in->str_val,"next"))) {
             /* A pattern or a loop may bind references into x itself, or copies of what is in there. */
             value.loans=is_ref(bc->l,x)?inexact(bc,in->bin_op==TOK_AMP?read_out(bc,p[x].loans):p[x].loans):in_field(bc,p[x].loans,part,false);
+            if (eq(in->str_val,"next")) value.loans=as_items(bc,value.loans);
             if (f->locals[z].for_good) value.loans=0;
             else if (f->locals[z].window || in->bin_op==TOK_DOTDOT) value.loans=for_reading(bc,inexact(bc,is_ref(bc->l,x) || f->locals[x].window || f->locals[x].claims?p[x].loans:behind(bc,p[x].loans)));  /* it points into what x refers to */
             if (text_seen(bc->l,z)) value.loans=union_loans(bc,value.loans,for_reading(bc,inexact(bc,p[x].loans)));  /* it is a `&` in Rust, and `n.as_str()` of it lasts as long as that */
@@ -3686,6 +3695,54 @@ static void told(Lower *l,int x,TypeExpr *t) {
     if (t && hole(l->f->locals[x].full,LIBRARY)) l->f->locals[x].full=NULL;
     typed(l,x,t);
 }
+/* What two threads would change at once if a value of this type went to another one: a `Cell` or `RefCell` behind an `Arc` or a `&`, and not
+ * behind a lock. NULL where there is none, or where the program says `unsafe impl Send` or `Sync`. */
+typedef struct { Seen own,shared; } Raced;
+static bool vouched(const SemaProgram *s,const char *name) {
+    for (int i=0;i<s->impl_count;i++) {
+        const Item *im=s->all_impls[i]; const char *n=im->trait_ref?im->trait_ref->name:NULL,*at=n?strrchr(n,':'):NULL; if (at) n=at+1;
+        if (n && (eq(n,"Send") || eq(n,"Sync")) && (eq(im->target_type,name) || (im->target_ref && eq(im->target_ref->name,name)))) return true;
+    }
+    return false;
+}
+static const char *raced(const SemaProgram *s,const TypeExpr *t,bool shared,Raced *r) {
+    const char *found=NULL;
+    if (!t || t->kind==TY_FN || t->kind==TY_DYN) return NULL;
+    if (t->kind==TY_REF) return raced(s,t->inner,shared || !t->is_mut,r);
+    if (t->inner && (found=raced(s,t->inner,shared,r))) return found;
+    for (int i=0;i<t->arg_count;i++) if ((found=raced(s,t->args[i],shared,r))) return found;
+    if (t->kind!=TY_NAMED || !t->name) return NULL;
+    Seen *seen=shared?&r->shared:&r->own;
+    for (int i=0;i<seen->n;i++) if (eq(seen->names[i],t->name)) return NULL;
+    if (seen->n==(int)(sizeof(seen->names)/sizeof(seen->names[0]))) return NULL;
+    seen->names[seen->n++]=t->name;
+    NAMED(i,s->types,t->name) {
+        Item *it=type_at(s,i); if (!it) continue;
+        const char *of=it->target_ref && it->target_ref->name?it->target_ref->name:it->name;
+        bool cell=eq(of,"Cell__std") || eq(of,"RefCell__std");
+        if (cell && shared) return *of=='C'?"Cell":"RefCell";
+        if (vouched(s,it->name) || vouched(s,of)) return NULL;
+        bool inner=eq(of,"Arc__std") || eq(of,"Weak__std") || eq(of,"RwLock__std") || eq(of,"OnceLock__std")?true:eq(of,"Mutex__std") || !strncmp(of,"TaskMutex",9)?false:shared;
+        for (int j=0;j<it->field_count;j++) if ((found=raced(s,it->fields[j].type,inner,r))) return found;
+        for (int j=0;j<it->variant_count;j++) {
+            EnumVariant *v=&it->variants[j];
+            for (int k=0;k<v->tuple_count;k++) if ((found=raced(s,v->tuple_types[k],inner,r))) return found;
+            for (int k=0;k<v->struct_field_count;k++) if ((found=raced(s,v->struct_fields[k].type,inner,r))) return found;
+        }
+    }
+    return NULL;
+}
+static void goes_to_thread(Lower *l,Expr *task) {
+    if (l->f->ast_item->generic_count) return;
+    for (int i=0;i<task->arg_count && !l->d->error_count;i++) {
+        Raced r={0}; int x=lookup(l,task->args[i]->str_val); if (x<0) continue;
+        TypeExpr *t=full_type(l,x); const char *what=raced(l->s,t,false,&r); if (!what) continue;
+        Span at=task->args[i]->span;
+        if (t->kind==TY_NAMED && t->name) NAMED(k,l->s->types,t->name) { Item *it=type_at(l->s,k); if (it && it->captures) at=it->span; }  /* the closure that thread::spawn was given */
+        char *say=arena_alloc(l->a,96); snprintf(say,96,"a `%s` cannot be used by several threads at once",what);
+        diag_add(l->d,DIAG_ERROR,"CL3003",at,say,"Use a `Mutex`, an `RwLock` or an atomic.");
+    }
+}
 /* What std::task gives back depends on the task. */
 static void task_type(Lower *l,Expr *e,int x) {
     Expr *f=e->callee;
@@ -3694,6 +3751,7 @@ static void task_type(Lower *l,Expr *e,int x) {
     const char *n=strstr(f->str_val,"task::")+6;
     Expr *a=e->args[0];
     if (eq(n,"spawn") || eq(n,"spawn_blocking")) {
+        if (a->kind==EXPR_CLOSURE && a->task) goes_to_thread(l,a);
         if (a->kind!=EXPR_CLOSURE || !a->task || !a->task->ret_type) return;
         TypeExpr *h=new_type(l,TY_NAMED,"JoinHandle",NULL);
         h->args=arena_alloc(l->a,sizeof(*h->args)); h->args[0]=a->task->ret_type; h->arg_count=1;

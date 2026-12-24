@@ -1,0 +1,1 @@
+fn main() { let mut a = vec![0; 6]; let mut out: Vec<Box<dyn FnMut() + '_>> = Vec::new(); for c in a.iter_mut() { out.push(Box::new(move || *c = 7)); } for f in out.iter_mut() { f(); } drop(out); println!("{:?}", a); }

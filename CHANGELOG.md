@@ -15,6 +15,8 @@
 - **Closures and iterator chains, as in Rust** ([guide](docs/guide.md#closures)): `v.iter().filter(|x| ..).map(|x| ..).collect()`, the closure methods of `Option`, `Result`, lists, maps and text, closures in variables, and functions that take one (`impl Fn(..)`, `&dyn Fn(..)`). The compiler writes them out as plain loops, and the borrow checker applies its rules to what they do.
 - **Closures that are kept** ([guide](docs/guide.md#closures-that-are-kept)): in a `Box<dyn Fn(..)>`, a struct or a list, returned as `impl Fn(..)`, as an `fn(A) -> B`, and in functions that call themselves. A closure that is only called is still written out and costs nothing.
 - **`std::thread::spawn(move || ..)`** with a `JoinHandle`: one kind of handle for threads and tasks. A closure that borrows something is refused there, and a panic is an `Err` for who joins it.
+- **`std::thread::scope`** and `Builder::spawn_scoped`: threads that borrow what is around them. The borrow checker sees what each of them uses until all have ended. A `Cell` or `RefCell` that several threads could reach is refused, also in `thread::spawn`.
+- References that `for x in v.iter_mut()` hands out can be kept in a list.
 - **Generic code with tasks:** `async` functions, tasks, channels and handles of type parameters, and closures that are values in tasks and channels.
 - An iterator of your own has the adapters `filter_map`, `flat_map`, `take_while`, `skip_while`, `map_while`, `step_by`, `inspect`, `peekable` and `by_ref`, and can be collected into a `Result`, an `Option`, a `String` or a `Map`.
 - `.and_then(Value::as_str)`, `.map(Into::into)`, `.map(i64::abs)` and `collect::<Result<Vec<_>, _>>()` find their types.

@@ -2416,9 +2416,6 @@ static T *call(G *g, Expr *e, T *want) {
     const char *n = f && (f->kind == EXPR_IDENT || f->kind == EXPR_PATH) ? last(name_of(f)) : NULL;
     T *v = n && f->path_len < 2 && !f->names_item ? local(g, n) : NULL;
     bool path_ = f && f->path_len > 1 && eq(f->path_segs[f->path_len - 2], "thread");
-    if (!v && path_ && eq(n, "scope") && e->arg_count == 1 && !f->on_type && !g->h->fn(g->h->sema, g->fn, f)) {
-        error(g, f->span, "CL3003", "scoped threads are not here yet", "Use `thread::spawn(move || ..)`, give each thread a clone of an `Arc`, and `join` them."); return open(g, NULL);
-    }
     if (!v && eq(n, "spawn") && e->arg_count == 1 && !f->on_type && (path_ || (f->path_len < 2 && !g->h->fn(g->h->sema, g->fn, f)))) {  /* a thread with a closure */
         *f = *name_expr(g, "thread_spawn__", f->span); f->names_item = true; T *t = call(g, e, want);
         Ask a = {NULL, "a thread", e->args[0]->span, e->args[0]->known}; ADD(g->asks, g->ask_count, a); return t;

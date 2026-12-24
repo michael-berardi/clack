@@ -1,0 +1,1 @@
+fn two(a: &mut i32, b: &mut i32) { *a += 1; *b += *a; } fn main() { let mut a = vec![0; 4]; let mut last: Option<&mut i32> = None; for c in a.iter_mut() { if let Some(l) = last.as_mut() { two(l, c); } last = Some(c); } println!("{:?}", a); }

@@ -363,7 +363,8 @@ let named: Vec<Box<dyn Named>> = vec![Box::new(square), Box::new(circle)];
 
 **Not there yet:**
 
-- `impl Trait` in a result stands for the whole result, not for a part of one: `(i64, impl Fn())` is refused. Scoped threads (`thread::scope`) are missing.
+- `impl Trait` in a result stands for the whole result, not for a part of one: `(i64, impl Fn())` is refused.
+- A piece that `for c in v.chunks_mut(n)` gives cannot be kept after its turn of the loop, nor given to a thread of `thread::scope`. Give each thread an item of `iter_mut()`, or let the threads share a `Mutex`.
 - An iterator chain that you give a name (`let it = v.iter().map(..);`) is worked out at that point, not when it is used. So it must have an end, and what its closures print or change happens there.
 - A part of a text (`&s[1..]`) is a new text. A function cannot return a `&str` to a part it cut out itself; return a `String`.
 - A promise in a trait does not hold for its impls. Write it on each of them.

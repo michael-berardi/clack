@@ -5136,7 +5136,8 @@ static Value spawn_task(CG *g,Expr *e,Expr *closure,Text expected) {
             continue;
         }
         x=x.type && *x.type=='&'?copy(g,deref(g,x)):x;
-        if (has_inside(g,x.type,REFERENCES) && !static_param(g,closure->args[i])) {
+        bool waited=g->fn->target_ref && eq(g->fn->target_ref->name,"Scope__std") && starts(file(g,g->fn->span),"clack/");  /* `thread::scope` waits for its threads, and mir.c saw what they borrow */
+        if (!waited && has_inside(g,x.type,REFERENCES) && !static_param(g,closure->args[i])) {
             error(g,closure->args[i]->span,fmt(g,"a task cannot use this: %s holds a reference, and what it refers to may be gone or change while the task runs",x.type));
             return unit();
         }
