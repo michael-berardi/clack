@@ -32,6 +32,19 @@ grep -q "not yet implemented: later 4" "$WORK/err"
 printf 'fn main() { let mut i = 0; loop { println!("{i}"); i += 1; } }\n' > "$WORK/l.cl"
 "$CLACK" build -o "$WORK/l" "$WORK/l.cl"
 [ "$( (timeout 20 "$WORK/l" || true) | head -2 | tr '\n' ' ')" = "0 1 " ] || { echo "FAIL a program goes on when nobody reads"; exit 1; }
+# .. unless the program has a handler of its own for the signal.
+cat > "$WORK/h.cl" <<'EOF'
+#[axiom] extern "C" { #[link_name("signal")] fn signal(which: i32, to: fn(i32)) -> usize; }
+fn nothing(_: i32) {}
+fn main() {
+    unsafe { signal(13, nothing); }
+    for i in 0..100000 { println!("{i}"); }
+    std::fs::write(std::env::args().nth(1).unwrap(), "went on").unwrap();
+}
+EOF
+"$CLACK" build -o "$WORK/h" "$WORK/h.cl"
+{ timeout 20 "$WORK/h" "$WORK/went" || true; } | head -1 > /dev/null
+[ "$(cat "$WORK/went" 2> /dev/null)" = "went on" ] || { echo "FAIL a handler of its own for SIGPIPE"; exit 1; }
 # A constant of 2^63 or more is not a number below zero to the prover.
 for promise in 'fn f(x: u64) -> u64 ensures { result < 10 } { M }' 'fn f(x: u64) -> u64 { prove! { M < 1 } x }' 'fn f(x: u64) -> u64 ensures { 18446744073709551615u64 < 5 } { x }'; do
   printf 'const M: u64 = 18446744073709551615;\n%s\nfn main() { println!("{}", f(1)); }\n' "$promise" > "$WORK/v.cl"

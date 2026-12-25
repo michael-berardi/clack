@@ -4452,7 +4452,8 @@ ClackString clack_io_read_stdin(void) {
 }
 
 /* As in Rust, SIGPIPE is ignored from the start, and a write to a pipe that nobody reads gives an error. What `println!` writes has nobody to
- * give it to: there the signal ends the program after all, so that `program | head -1` comes to an end, unless it was ignored before. */
+ * give it to: there the signal ends the program after all, so that `program | head -1` comes to an end, unless it was ignored before
+ * or the program has a handler for it. */
 #if defined(CLACK_OS_WINDOWS) || defined(__wasm__)
 static void nobody_reads(FILE *f) { (void)f; }
 static void ignore_sigpipe(void) {}
@@ -4460,7 +4461,9 @@ static void ignore_sigpipe(void) {}
 static bool sigpipe_ends;
 static void nobody_reads(FILE *f) {
     if (!ferror(f)) return;
-    if (errno == EPIPE && sigpipe_ends) { signal(SIGPIPE, SIG_DFL); raise(SIGPIPE); }
+    bool ends = errno == EPIPE && sigpipe_ends; struct sigaction now;
+    /* A program that has given SIGPIPE a handler of its own since then has said what happens, and it goes on. */
+    if (ends && !sigaction(SIGPIPE, NULL, &now) && now.sa_handler == SIG_IGN) { signal(SIGPIPE, SIG_DFL); raise(SIGPIPE); }
     clearerr(f);
 }
 /* What was printed last is written when the program ends: the same goes for that. Not if a thread is busy printing. */

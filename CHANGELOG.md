@@ -18,6 +18,10 @@
 - `v[(x >> 34) as usize]` is checked in one step less.
 
 ### Fixed
+- **`let part: String = s.trim_ascii();` could read freed memory once `s` had changed**, and so could any method of a `String` or a list, from the library or from a trait, that gives a `&str` where a `String` is kept: in a field, a list, an argument or what a function gives back. A copy is made there now, as for `s.trim()`, a function and a method of a struct. `.to_string()` was always right. 0.7.1 had this too.
+- The borrow checker refused to change `s` after such a call.
+- A program that handles SIGPIPE itself was ended by `println!` when nobody read its output. This was new in 0.8.0.
+- Linux with musl, such as Alpine: 0.8.0 did not build there.
 - **On Linux on x86-64, `String::from_utf8`, `CStr::to_str` and opening a TCP socket crashed.** arm64 was not affected.
 - On Linux on arm64, where the C compiler protects the stack, every program was linked by the system's linker, which made a first build three times as slow.
 - Simulated tests that use a `Condvar` failed on Linux on x86-64 with "cannot make a condition".
@@ -112,6 +116,8 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - A call that changes a list or a map in one of its arguments while it still looks at what came out of it is refused (`CL4004`), as in Rust: `v.last().unwrap().replace("a", wipe(&mut v))`. Work out the argument before.
 - `s.as_bytes()` is a `&[u8]` into the text, as in Rust, and no copy. Where a `Vec<u8>` is wanted, write `s.as_bytes().to_vec()`.
 - **Numbers print as in Rust.** `{}` never has an exponent: `1e21` was `1e+21`. `{:?}` has one from `1e16` and below `1e-4`. Infinity is `inf`; it was `Infinity`. JSON is as it was.
+- **`trim()`, `trim_start()`, `trim_end()` and `split_whitespace()` take away every space there is in Unicode**, as in Rust, also U+00A0 and U+3000. Before, only ASCII's. `trim_ascii()` still does that.
+- **`parse_f64()` and `parse::<f64>()` read `nan`, `inf` and numbers that are too large**, as in Rust. They were errors. Check with `is_finite()` where a number comes from outside.
 - `to_uppercase` and `to_lowercase` change every letter that has another case. They changed only a to z. `to_upper` and `to_lower` still do.
 - HTTP connections use TLS 1.2 or newer, and an address with a control character or a space in it is refused.
 - A part of a text or list (`&s[1..]`, `s.trim()`, `&v[a..b]`, `v.chunks(2)`, `v.split_at(1)`) is that part of the original, as in Rust: nothing is copied, and the original cannot be changed while the part is used.
