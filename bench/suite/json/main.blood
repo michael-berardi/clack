@@ -1,0 +1,22 @@
+namespace bench
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let doc: std.bytes.Bytes = std.bytes.Bytes.new()
+    doc.push_byte('[')
+    for i in 0u64..95_000 {
+        if i > 0 { doc.push_byte(',') }
+        doc.push_str("{\"id\":")
+        doc.push_u64(i)
+        doc.push_str(",\"name\":\"item")
+        doc.push_u64(i)
+        doc.push_str("\",\"tags\":[\"a\",\"b\",\"c\"],\"nested\":{\"x\":")
+        doc.push_u64(i % 100)
+        doc.push_str(",\"y\":[1,2,3],\"ok\":true,\"none\":null}}")
+    }
+    doc.push_byte(']')
+    let in_len = doc.len()
+    let v = std.json.Doc.parse_bytes(doc)?
+    let n = v.root().len()
+    let out = v.encode()
+    std.sys.Stdio.write_out("in=${in_len} items=${n} out=${out.len()}\n")?
+}

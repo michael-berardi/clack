@@ -1,0 +1,41 @@
+namespace bench
+
+fn gen(seed: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let x = seed
+    for _i in 0..n {
+        x = (x * 1103515245 + 12345) % 2147483648
+        out.push((97 + (x / 65536) % 4).to_u8())
+    }
+    out
+}
+
+/// One row of the table. Slices of the same length keep the bounds checks out of the loop.
+fn row(ca: u8, b: [u8], prev: [i64], mut cur: [i64], first: i64) {
+    let n = b.len()
+    cur[0] = first
+    let left = first
+    let diag = prev[0]
+    for j in 0..n {
+        let up = prev[j + 1]
+        let best = diag + (if ca == b[j] { 0i64 } else { 1i64 })
+        if up + 1 < best { best = up + 1 }
+        if left + 1 < best { best = left + 1 }
+        cur[j + 1] = best
+        left = best
+        diag = up
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n: u64 = 10000
+    let a = gen(1, n)
+    let b = gen(2, n)
+    let prev: Vec<i64> = [j.to_i64() for j in 0..n + 1]
+    let cur: Vec<i64> = Vec.filled(n + 1, 0i64)
+    for i in 0..n {
+        row(a[i], b, prev, mut cur.items.slice_mut(0, n + 1), (i + 1).to_i64())
+        std.mem.swap(mut prev, mut cur)
+    }
+    std.sys.Stdio.write_out("distance=${prev[n]}\n")?
+}

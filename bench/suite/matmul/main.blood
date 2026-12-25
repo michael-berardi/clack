@@ -1,0 +1,30 @@
+namespace bench
+
+fn add_scaled(mut c: [f64], b: [f64], k: f64) {
+    for j in 0..c.len() { c[j] += k * b[j] }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n: u64 = 800
+    let a: Vec<f64> = Vec.with_capacity(n * n)
+    let b: Vec<f64> = Vec.with_capacity(n * n)
+    let c: Vec<f64> = Vec.filled(n * n, 0.0)
+    for i in 0..n {
+        for j in 0..n {
+            a.push(((i + 2 * j) % 7).to_f64())
+            b.push(((3 * i + j) % 5).to_f64())
+        }
+    }
+    for i in 0..n {
+        for k in 0..n {
+            add_scaled(mut c.items.slice_mut(i * n, i * n + n), b[k * n..k * n + n], a[i * n + k])
+        }
+    }
+    let sum: f64 = 0.0
+    let tr: f64 = 0.0
+    for i in 0..n {
+        tr += c[i * n + i]
+        for j in 0..n { sum += c[i * n + j] }
+    }
+    std.sys.Stdio.write_out("sum=${std.text.fmt_f64_fixed(sum, 1)} trace=${std.text.fmt_f64_fixed(tr, 1)}\n")?
+}

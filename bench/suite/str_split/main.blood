@@ -1,0 +1,31 @@
+namespace bench
+
+/// Words and their bytes in one line.
+fn count(line: str) -> (u64, u64) {
+    let parts = line.split_views(" ")
+    let bytes: u64 = 0
+    for p in parts { bytes += p.len() }
+    (parts.len(), bytes)
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..340_000 {
+        if i > 0 { buf.push_byte('\n') }
+        for w in 0u64..10 {
+            if w > 0 { buf.push_byte(' ') }
+            buf.push_str("wd")
+            buf.push_u64((i * 10 + w) % 977)
+        }
+    }
+    let text = std.bytes.Bytes.into_str(move buf)?
+    let lines = text.lines_views()
+    let words: u64 = 0
+    let bytes: u64 = 0
+    for line in lines {
+        let (w, b) = count(line)
+        words += w
+        bytes += b
+    }
+    std.sys.Stdio.write_out("text=${text.len()} lines=${lines.len()} words=${words} bytes=${bytes}\n")?
+}

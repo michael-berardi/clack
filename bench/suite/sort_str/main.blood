@@ -1,0 +1,23 @@
+namespace bench
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n: u64 = 500_000
+    let keys: Vec<str> = Vec.with_capacity(n)
+    let x: u64 = 7
+    for _i in 0..n {
+        x = (x * 1103515245 + 12345) % 2147483648
+        let k = "k"
+        std.text.push_u64(mut k, x)
+        keys.push(move k)
+    }
+    keys.sort_unstable()
+    let sorted = true
+    for i in 1..n { if keys[i] < keys[i - 1] { sorted = false } }
+    let check: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        check += keys[i].len() * (i % 97)
+        i += 1000
+    }
+    std.sys.Stdio.write_out("sorted=${sorted} first=${keys[0]} last=${keys[n - 1]} check=${check}\n")?
+}

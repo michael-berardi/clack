@@ -1,0 +1,79 @@
+namespace bench
+
+fn insertion(keys: [str], mut a: [i64]) {
+    for i in 1..a.len() {
+        let x = a[i]
+        let j = i
+        while j > 0 && keys[x.to_u64()] < keys[a[j - 1].to_u64()] {
+            a[j] = a[j - 1]
+            j -= 1
+        }
+        a[j] = x
+    }
+}
+
+fn merge(keys: [str], mut a: [i64], t: [i64], mid: u64) {
+    let n = t.len()
+    let i: u64 = 0
+    let j = mid
+    let k: u64 = 0
+    while i < mid && j < n {
+        if keys[t[j].to_u64()] < keys[t[i].to_u64()] {
+            a[k] = t[j]
+            j += 1
+        } else {
+            a[k] = t[i]
+            i += 1
+        }
+        k += 1
+    }
+    while i < mid {
+        a[k] = t[i]
+        i += 1
+        k += 1
+    }
+    while j < n {
+        a[k] = t[j]
+        j += 1
+        k += 1
+    }
+}
+
+fn msort(keys: [str], mut a: [i64], mut t: [i64]) {
+    let n = a.len()
+    if n <= 16 {
+        insertion(keys, mut a)
+        return
+    }
+    let mid = n / 2
+    msort(keys, mut a[0..mid], mut t[0..mid])
+    msort(keys, mut a[mid..n], mut t[mid..n])
+    if !(keys[a[mid].to_u64()] < keys[a[mid - 1].to_u64()]) { return }
+    let _ = std.slice.copy_from(mut t, a)
+    merge(keys, mut a, t, mid)
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n: u64 = 500_000
+    let keys: Vec<str> = Vec.with_capacity(n)
+    let a: Vec<i64> = Vec.with_capacity(n)
+    let t: Vec<i64> = Vec.filled(n, 0i64)
+    let x: u64 = 7
+    for i in 0..n {
+        x = (x * 1103515245 + 12345) % 2147483648
+        let k = "k"
+        std.text.push_u64(mut k, x)
+        keys.push(move k)
+        a.push(i.to_i64())
+    }
+    msort(keys, mut a.items.slice_mut(0, n), mut t.items.slice_mut(0, n))
+    let sorted = true
+    for i in 1..n { if keys[a[i].to_u64()] < keys[a[i - 1].to_u64()] { sorted = false } }
+    let check: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        check += keys[a[i].to_u64()].len() * (i % 97)
+        i += 1000
+    }
+    std.sys.Stdio.write_out("sorted=${sorted} first=${keys[a[0].to_u64()]} last=${keys[a[n - 1].to_u64()]} check=${check}\n")?
+}

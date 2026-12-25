@@ -1,0 +1,11 @@
+namespace bench
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _i in 0u64..1_048_576 {
+        s.push_str("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/")
+    }
+    // One hash of the whole text, hardware SHA-2 underneath.
+    let digest = std.crypto.sha256(s)
+    std.sys.Stdio.write_out("len=${s.len()} sha256=${std.enc.hex_32(digest)}\n")?
+}

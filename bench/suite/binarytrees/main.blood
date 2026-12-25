@@ -1,0 +1,44 @@
+namespace bench
+
+@derive(Copy)
+struct Node { left: u64, right: u64 }
+
+fn build(mut arena: Vec<Node>, depth: i64) -> u64 {
+    let idx = arena.len()
+    arena.push(Node { left: std.u64.MAX, right: std.u64.MAX })
+    if depth > 0 {
+        let l = build(mut arena, depth - 1)
+        let r = build(mut arena, depth - 1)
+        arena[idx] = Node { left: l, right: r }
+    }
+    idx
+}
+
+fn tree_size(arena: [Node], idx: u64) -> i64 {
+    let node = arena[idx]
+    if node.left == std.u64.MAX { return 1 }
+    1 + tree_size(arena, node.left) + tree_size(arena, node.right)
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let max_depth: i64 = 18
+    let arena: Vec<Node> = []
+    let stretch = build(mut arena, max_depth + 1)
+    std.sys.Stdio.write_out("stretch tree of depth ${max_depth + 1}\t check: ${tree_size(arena, stretch)}\n")?
+    arena.clear()
+    let long_arena: Vec<Node> = []
+    let long_lived = build(mut long_arena, max_depth)
+    let d: i64 = 4
+    while d <= max_depth {
+        let iterations: i64 = 1i64 << (max_depth - d + 4)
+        let total: i64 = 0
+        for _i in 0..iterations {
+            arena.clear()
+            let t = build(mut arena, d)
+            total += tree_size(arena, t)
+        }
+        std.sys.Stdio.write_out("${iterations}\t trees of depth ${d}\t check: ${total}\n")?
+        d += 2
+    }
+    std.sys.Stdio.write_out("long lived tree of depth ${max_depth}\t check: ${tree_size(long_arena, long_lived)}\n")?
+}
