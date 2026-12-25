@@ -689,6 +689,7 @@ struct Item {
     bool takes_closure;     /* written out where it is called, with the closure in place; gone after the type checker */
     /* Struct */
     bool is_unit;           /* `struct S;` */
+    bool no_parts;          /* `struct S();`, made with `S()` */
     struct Item *default_fn;
     StructField *fields;
     int field_count;

@@ -282,7 +282,7 @@ static Text writer(CG *g,Text t) {
         if (SERDE(it,"transparent") || (it->field_count==1 && tuple_like(it->fields,1)))
             for (int i=0;i<it->field_count && one<0;i++) if (!left_out(g,&it->fields[i],true)) one=i;
         if (one>=0) writes(g,type(g,it->fields[one].type),fmt(g,"v->%s",ident(g,it->fields[one].name)));
-        else if (!it->field_count) line(g,it->is_unit?"clack_jw_raw(o, \"null\", 4);":"clack_jw_raw(o, \"{}\", 2);");
+        else if (!it->field_count) line(g,it->is_unit?"clack_jw_raw(o, \"null\", 4);":it->no_parts?"clack_jw_raw(o, \"[]\", 2);":"clack_jw_raw(o, \"{}\", 2);");
         else if (tuple_like(it->fields,it->field_count)) {
             line(g,"clack_jw_open(o, '[');");
             for (int i=0;i<it->field_count;i++) if (!left_out(g,&it->fields[i],true)) {
@@ -637,7 +637,7 @@ static Text reader(CG *g,Text t) {
             line(g,"return %s;",reads(g,sized(g,it->fields[one].type),fmt(g,"out->%s",ident(g,it->fields[one].name))));
         } else if (it->is_unit) line(g,"return clack_jr_unit(in, \"unit struct %s\");",written(it));
         else {
-            Text whole=SERDE(it,"default"); bool tuple=tuple_like(it->fields,it->field_count);
+            Text whole=SERDE(it,"default"); bool tuple=it->no_parts || tuple_like(it->fields,it->field_count);
             if (whole && *whole && it->default_fn) line(g,"*out = %s();",symbol(g,it->default_fn,owner_of(g,it->default_fn)));
             else if (whole) defaults(g,t,"(*out)",it->span);
             reads_fields(g,it->fields,it->field_count,"out->",field_rules(g,it,NULL),fmt(g,"%sstruct %s",tuple?"tuple ":"",written(it)),SERDE(it,"deny_unknown_fields")!=NULL,whole!=NULL);

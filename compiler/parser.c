@@ -2857,6 +2857,7 @@ static void structure(Parser *p, Item *it) {
     bool tuple_form = eat(p, TOK_LPAREN);
     if (!tuple_form) expect(p, TOK_LBRACE);
     fields(p, &it->fields, &it->field_count, tuple_form);
+    it->no_parts = tuple_form && !it->field_count;
     if (tuple_form) { where_clause(p, it); expect(p, TOK_SEMI); }
 }
 static void enumeration(Parser *p, Item *it) {
