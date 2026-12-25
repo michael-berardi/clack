@@ -10,8 +10,10 @@ fn main() {
     }
     let mut hits: i64 = 0;
     let mut sum: i64 = 0;
+    let mut k = String::new();
     for i in 0..n {
-        let k = key_of(i + 1000000);
+        k.clear();
+        k.push_str(&format!("{}", ((i + 1000000) * 1000003) % 4294967291));
         match m.get(&k) {
             Some(v) => { hits += 1; sum += v; }
             None => {}

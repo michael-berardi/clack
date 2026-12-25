@@ -52,10 +52,9 @@ int main(void) {
     for (int64_t i = 0; i < n; i++) { size_t kl; char *k = key_of(i, &kl); insert(&m, k, kl, i); }
     int64_t hits = 0, sum = 0;
     for (int64_t i = 0; i < n; i++) {
-        size_t kl; char *k = key_of(i + 1000000, &kl);
+        char k[24]; size_t kl = (size_t)snprintf(k, sizeof k, "%lld", (long long)(((i + 1000000) * 1000003) % 4294967291LL));
         Entry *e = find(&m, k, kl);
         if (e) { hits++; sum += e->val; }
-        free(k);
     }
     printf("len=%zu hits=%lld sum=%lld\n", m.len, (long long)hits, (long long)sum);
     for (size_t i = 0; i < m.cap; i++) free(m.e[i].key);
