@@ -1,0 +1,23 @@
+st_span=12614400000 12614400000
+st_big=true 10000000000s
+st_ord=true true 2ns
+dur_pad=|1.234s    |    1.234s|1.234s    |  1.234s  |*****1.23s| neg0=0ns
+c1=cd "/tmp" && env -u BAR FOO="3" "/bin/echo" "hello"
+c2=env -i FOO="1" "/bin/echo"
+path="foo.rs" true "foo.md"
+zip_short=[(1, 10), (2, 20)] b_calls=2
+zip_filt=[(1, 10), (2, 15)] f_calls=3
+zip_byref=[(1, 100), (2, 200)] rest=Some(300)
+zip_inf=[(1, 9), (2, 9), (3, 9)] rw=[(1, 11), (2, 12), (3, 13)](13) rev=[(1, 4), (2, 3)]
+cached_sort=[(0, 6), (1, 1), (1, 3), (2, 2), (2, 5), (3, 0), (3, 4)] calls=7
+cached_strs=["a", "cc", "dd", "bbb"] scalls=4
+sorted_key=true(0) true(1) true(5)
+rfold=4321
+pk=None Some(10) Some(20)
+pkc=None Some('a') Some('b')
+scan=["1", "3", "6", "10"]
+cb=[[1, 1], [2], [3, 3, 3], [1]]
+hm_entry=43 100 0
+bm_entry=(10, 105) 0
+bm_bounds=[(20, 200), (30, 300), (40, 400)] [(20, 200), (30, 300), (40, 400)] [(10, 100), (20, 200)] [(40, 400), (50, 500)] []
+bs_bounds=[20, 30, 40]

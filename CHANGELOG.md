@@ -90,6 +90,23 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - Numbers are Rust's to the last bit: `powi` multiplies instead of calling C's `pow`, and `tanh`, `atan`, `exp_m1` and the like of an `f32` are its own functions and no longer those of `f64`, rounded.
 - A socket or a pipe that is set to nonblocking says `WouldBlock` in a thread, too; there it waited, for ever if nothing came.
 - `i128` and `u128` in JSON are read and written whole; they were cut to 64 bits.
+- `s.split(delims)` with a variable array or slice of characters returns views into `s`, fixing a use-after-free when collected into `Vec<&str>`.
+- String methods with an empty pattern `""` (`split`, `rsplit`, `splitn`, `rsplitn`, `split_terminator`, `rsplit_terminator`, `split_inclusive`, `match_indices`, `matches`, `rmatch_indices`, `replace`, `replacen`) match Rust without hanging or cutting UTF-8 characters; `rsplit_terminator` scans from the end.
+- `Vec::windows(0)`, `chunks(0)`, `chunks_exact(0)` and `rchunks(0)` panic instead of looping or returning empty slices.
+- `str::parse` handles negative `i128` values and `i128`/`u128` numbers above `u64::MAX`.
+- `SystemTime` stores seconds and nanoseconds like Rust, avoiding overflow on spans over 292 years and supporting far-past and far-future `checked_add`/`checked_sub`.
+- `Iterator::zip` evaluates its second iterator lazily and accepts infinite second iterators such as `std::iter::repeat`.
+- `&self` methods on unary-negated floats such as `(-f64::NAN).total_cmp(..)` materialize a temporary instead of taking the address of an rvalue.
+- `Command` debug output formats deduplicated environment variables with `env -i` and `env -u` instead of stale or removed entries.
+- `Path::with_extension` and `PathBuf::set_extension` panic when the extension contains `/`.
+- `Duration::from_secs_f64` and `from_secs_f32` panic on non-finite and out-of-range values, and `Duration` debug formatting obeys width, alignment and fill specifiers.
+- `str::to_lowercase` applies Unicode `Cased` and `Case_Ignorable` rules for Greek final sigma.
+- `BTreeMap::range` and `BTreeSet::range` panic on inverted bounds even when no stored key lies between them, and accept `std::ops::Bound` tuples.
+- `{:?}` and `escape_debug` escape Unicode combining marks as in Rust, leaving non-leading combining marks unescaped in `str::escape_debug`.
+- `f32` display and debug print the shortest round-trip decimal for subnormals, `str::parse::<f32>()` parses directly without double rounding, and `{:.N}`/`{:e}` always use `.` regardless of `LC_NUMERIC`.
+- `Vec::sort_by_cached_key` computes each key once, and `Vec::is_sorted_by_key` evaluates each element key once.
+- Negative `isqrt()` and `from_str_radix` outside `[2, 36]` panic as in Rust.
+- `HashMap::entry` and `BTreeMap::entry` return `Entry::Occupied`/`Entry::Vacant` enums, `Iterator::rfold` and `Peekable::next_if_eq` work, `Iterator::scan` infers `&mut` state without annotation, and `vec![..].chunk_by(..).collect()` works on temporary vectors.
 - **`include!`**: the items, statements or expression of a file are read where it stands.
 - A type of yours may have the name of one in a C header, such as `rlimit`.
 - An `Rc<T>`, `Arc<T>` or `Weak<T>` that is there already becomes one of `dyn Trait`, with the same count.

@@ -1276,7 +1276,7 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
         if (!refers_to(g,canon(g,all_behind(g,t)),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
         bool kept=stays(x);
         x=number_kept(g,x);
-        if (!kept && !x.movable && (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && e->kind!=EXPR_UNARY))) { x=copy(g,x); if (starts(x.code,"cl_t")) { made=true; lend(g,x.code,++g->births); } }
+        if (!kept && !x.movable && (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && !(e->kind==EXPR_UNARY && (e->op==TOK_STAR || e->op==TOK_AMP))))) { x=copy(g,x); if (starts(x.code,"cl_t")) { made=true; lend(g,x.code,++g->births); } }
         if (x.fixed || strstr(x.code,"cl_t")) g->lent_tmp=true;
         made|=x.movable;
         lends(g,e,g->written);
@@ -1956,7 +1956,7 @@ static const Builtin *builtin(Text n) {
 /* How many arguments every method and every function of the library takes, by the type or the module it belongs to: `name:n`, or `name:least-most`.
  * The checks before code generation ask here, too, and tests/trust/test_library_args.sh goes through all of it. */
 static const struct { Text of,take; } library_takes[]={
-    {"String","len:0 is_empty:0 as_str:0 as_bytes:0 bytes:0 parse_i64:0 parse_f64:0 to_string:0 clone:0 trim:0 trim_start:0 trim_end:0 to_lower:0 to_upper:0 "
+    {"String","len:0 is_empty:0 as_str:0 as_bytes:0 bytes:0 parse_i64:0 parse_f64:0 parse_f32:0 to_string:0 clone:0 trim:0 trim_start:0 trim_end:0 to_lower:0 to_upper:0 "
         "to_lowercase:0 to_uppercase:0 lines:0 nfc:0 find:1 rfind:1 contains:1 starts_with:1 ends_with:1 eq:1 split:1 concat:1 push:1 "
         "push_str:1 write_fmt:1 replace:2 slice:1-2 chars:0 clear:0 to_owned:0"},
     {"Vec","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 pop:0 first:0 last:0 get:1 push:1 join:1 insert:2 set:2 "
@@ -3074,7 +3074,7 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
         if (strstr(s,"cl_t")) g->lent_tmp=true;
         return v;
     }
-    if (eq(n,"parse_i64") || eq(n,"parse_f64")) {
+    if (eq(n,"parse_i64") || eq(n,"parse_f64") || eq(n,"parse_f32")) {
         Text t=n+6;
         bool res=result(expected) || result(hint(g,e));
         Value r=tmp(g,res?fmt(g,"Result<%s,String>",t):fmt(g,"Option<%s>",t),NULL);
@@ -3105,7 +3105,7 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
             Value l=deref(g,a); Text one=(generic(l.type,"Vec") || (l.type && *l.type=='['))?elem(g,l.type):NULL;
             if (eq(one,"char") && !i) {  /* any of these characters */
                 bool split=eq(n,"split"),there=eq(n,"contains"),starts_=eq(n,"starts_with"),ends_=eq(n,"ends_with"),last_=eq(n,"rfind");
-                if (split) { line(g,"ClackVec clack_std_pure_split_set(ClackString, ClackVec);"); return tmp(g,"Vec<String>",fmt(g,"clack_std_pure_split_set(%s, %s)",s,l.code)); }
+                if (split) { line(g,"ClackVec clack_std_pure_split_set(ClackString, ClackVec, bool);"); return tmp(g,"Vec<String>",fmt(g,"clack_std_pure_split_set(%s, %s, %s)",s,l.code,e->text==TEXT_VIEW?"true":"false")); }
                 if (there || starts_ || ends_ || last_ || eq(n,"find")) {
                     line(g,"int64_t clack_std_pure_find_set(ClackString, ClackVec, int);");
                     Text at=local(g,"i64",fmt(g,"clack_std_pure_find_set(%s, %s, %d)",s,l.code,starts_?1:ends_?2:last_?3:0)).code;
@@ -3275,7 +3275,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
             Text inner=recv->method_name;
             if (is_found(g,recv)) context="Option<usize>";
             if (eq(inner,"get") || eq(inner,"at")) context="Option<Json>";
-            if (eq(inner,"parse_i64") || eq(inner,"parse_f64") || starts(inner,"as_"))
+            if (eq(inner,"parse_i64") || eq(inner,"parse_f64") || eq(inner,"parse_f32") || starts(inner,"as_"))
                 context=eq(n,"is_ok") || eq(n,"is_err")?"Result<_,String>":"Option<_>";
         }
     }
@@ -4515,7 +4515,7 @@ static bool takes_part(Expr *e) { for (int i=0;i<e->arm_count;i++) if (names_par
 /* `match s.parse_i64() { Ok(n) => .., Err(_) => .. }`: the arms say which of its two answers is meant. */
 static Text parsed(Expr *e,Expr *cond) {
     bool whole_=cond && cond->kind==EXPR_METHOD_CALL && eq(cond->method_name,"parse_i64");
-    if (!whole_ && !(cond && cond->kind==EXPR_METHOD_CALL && eq(cond->method_name,"parse_f64"))) return NULL;
+    if (!whole_ && !(cond && cond->kind==EXPR_METHOD_CALL && (eq(cond->method_name,"parse_f64") || eq(cond->method_name,"parse_f32")))) return NULL;
     for (int i=0;i<e->arm_count;i++) if (e->arms[i].pat && (eq(e->arms[i].pat->name,"Ok") || eq(e->arms[i].pat->name,"Err"))) return whole_?"Result<i64,String>":"Result<f64,String>";
     return NULL;
 }
