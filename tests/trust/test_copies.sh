@@ -11,7 +11,7 @@ asan=""
 if "${CC:-cc}" -fsanitize=address,undefined "$tmp/t.c" -o "$tmp/t" 2>/dev/null && "$tmp/t" 2>/dev/null; then
   asan="$tmp/cc"; printf '#!/bin/sh\nexec %s "$@" -fsanitize=address,undefined -fno-sanitize=pointer-overflow,nonnull-attribute -g\n' "${CC:-cc}" > "$asan"; chmod +x "$asan"
 fi
-for name in copies kept_parts json_parts map_entries lent_beside_json; do for how in "" --release; do for cc in "" "$asan"; do
+for name in copies kept_parts kept_parts_of json_parts map_entries lent_beside_json; do for how in "" --release; do for cc in "" "$asan"; do
   env ${cc:+CC="$cc"} "$clack" build --no-cache $how -o "$tmp/a" "$root/tests/trust/$name.cl"
   "$tmp/a" > "$tmp/out" 2>&1 && diff "$root/tests/trust/$name.txt" "$tmp/out" || { echo "FAIL $name.cl $how ${cc:+(checked for memory)}"; exit 1; }
 done; done; echo "ok   $name.cl"; done
