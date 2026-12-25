@@ -21,6 +21,9 @@
 - **On Linux on x86-64, `String::from_utf8`, `CStr::to_str` and opening a TCP socket crashed.** arm64 was not affected.
 - On Linux on arm64, where the C compiler protects the stack, every program was linked by the system's linker, which made a first build three times as slow.
 - Simulated tests that use a `Condvar` failed on Linux on x86-64 with "cannot make a condition".
+- A simulated test whose failure is not repeated by the same steps is told as what it is, with what may be the reason. It said "it did not panic".
+- WebAssembly also with clang 14, which Ubuntu 22.04 has.
+- `select!` waits for `&mut *rx`, a receiver that was lent to the function, as for `&mut rx`.
 - `struct K();` could not be made with `K()` or `Self()`.
 - `trim_ascii` and other methods of texts that are written in Clack were not found on the output of `std::process::run`, the body of an HTTP response, or `as_str()` of a `Json`.
 - A program whose output fits into one buffer and goes to a pipe that nobody reads ended with 0. It ends by SIGPIPE, as one that prints more does.

@@ -1707,6 +1707,10 @@ static Expr *spawned(Parser *p, Expr *call) {
 /* A handle, or what holds a future, given to timeout, join! or select! is waited for. */
 static Expr *awaited(Parser *p, Expr *left);
 static Expr *waited_for(Parser *p, Expr *op) {
+    if (op->kind == EXPR_UNARY && op->op == TOK_AMP && op->rhs->kind == EXPR_UNARY && op->rhs->op == TOK_STAR) {  /* `&mut *lent` */
+        Expr *of = op->rhs->rhs;
+        if (of->kind == EXPR_IDENT || of->kind == EXPR_FIELD) op = of;
+    }
     if (op->kind == EXPR_UNARY && op->op == TOK_AMP && (op->rhs->kind == EXPR_IDENT || op->rhs->kind == EXPR_FIELD)) op = op->rhs;
     return op->kind == EXPR_IDENT || op->kind == EXPR_FIELD || op->spawns ? awaited(p, op) : op;
 }

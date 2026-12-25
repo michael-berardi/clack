@@ -20,6 +20,10 @@ async fn look(l: &Loud) -> usize { sleep(Duration::from_millis(5)).await; l.0.le
 async fn eat(l: Loud) -> usize { sleep(Duration::from_millis(5)).await; l.0.len() }
 struct Holds<'a> { text: &'a str, rx: &'a mut watch::Receiver<i64> }
 impl<'a> Holds<'a> { async fn wait(&mut self) -> String { self.rx.changed().await.unwrap(); format!("{} {}", self.text, *self.rx.borrow()) } }
+// A receiver that was lent is waited for again and again, and still gives what is sent.
+async fn told(rx: &mut oneshot::Receiver<i64>, ms: u64) -> Option<i64> {
+    tokio::select! { v = &mut *rx => v.ok(), _ = tokio::time::sleep(Duration::from_millis(ms)) => None }
+}
 #[tokio::main]
 async fn main() {
     let mut v = vec![1]; let mut w = vec![1, 2];
@@ -56,5 +60,9 @@ async fn main() {
     let m = Arc::new(Mutex::new(vec![0])); let k = m.clone();
     tokio::join!(async { m.lock().unwrap().push(1); }, async { k.lock().unwrap().push(1); });
     println!("{:?} {}", m.lock().unwrap(), Arc::strong_count(&k));
+    let (tx, mut rx) = oneshot::channel::<i64>();
+    let (a, b) = (told(&mut rx, 5).await, told(&mut rx, 5).await);
+    tx.send(4).unwrap();
+    println!("{:?} {:?} {:?}", a, b, told(&mut rx, 5000).await);
     println!("end");
 }

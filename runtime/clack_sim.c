@@ -1655,10 +1655,13 @@ static pid_t run_start(Run *r, bool quiet) {
     run_begins(r);
     _longjmp(child, 1);
 }
+static int killed_by;     /* the signal that ended the last run without a word of ours */
 static bool run_over(Run *r, pid_t pid) {  /* whether it went as it should */
     int status = 0;
+    killed_by = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     ++runs;
+    if (!r->failure && WIFSIGNALED(status)) killed_by = WTERMSIG(status);
     if (!r->failure && (WIFSIGNALED(status) || WEXITSTATUS(status))) r->failure = WIFSIGNALED(status) ? PANICKED : ENDED;
     if (!wants_panic || r->failure == STUCK || r->failure == ENDLESS || r->failure == REFUSED) return !r->failure;
     if (r->failure != PANICKED) return false;
@@ -1773,7 +1776,7 @@ static void say_steps(Run *r) {
 static int report(Run *r, const char *name, int64_t of, uint64_t number) {
     static Dev dev[DEVS];
     char text[400];
-    int failure = r->failure; const char *at = r->failed_at;
+    int failure = r->failure, killed = killed_by; const char *at = r->failed_at;
     uint64_t seed = r->seed, dice_ = r->dice; How how = r->how;
     uint32_t n = r->made_devs, was = r->made_devs, depth = r->depth, length = r->length;
     bool whole = n <= DEVS;
@@ -1783,10 +1786,16 @@ static int report(Run *r, const char *name, int64_t of, uint64_t number) {
         run_reset(r, ORDINARY, seed);
         memcpy(r->dev, dev, n * sizeof *dev); r->dev_count = n;
     } else { run_reset(r, how, seed); r->dice = dice_; r->depth = depth; r->length = length; }
-    goes_well(r, false);
+    bool once = goes_well(r, false);
     fprintf(stderr, "\nsimulated test `%s` failed in interleaving %llu", name, (unsigned long long)number);
     if (of) fprintf(stderr, " of %lld", (long long)of);
-    fprintf(stderr, ": %s\n", failure_text(r, text, sizeof text));
+    if (once) {
+        r->failure = failure; r->failed_at = at;
+        if (killed) snprintf(text, sizeof text, "its process ended by signal %d", killed); else failure_text(r, text, sizeof text);
+        fprintf(stderr, ": %s, and the same interleaving went well when it was run again. %s. These are the steps that went well\n", text,
+                r->real_files ? "It uses real files, which one run leaves to the next; #[test(simulated, files)] has files in memory" :
+                "What ended it was not the order of the steps, but the system (an emulator, too little memory) or memory that is not set");
+    } else fprintf(stderr, ": %s\n", failure_text(r, text, sizeof text));
     if (whole && was) fprintf(stderr, "shrunk from %u to %u choice%s that differ%s from the ordinary run\n", was, n, n == 1 ? "" : "s", n == 1 ? "s" : "");
     if (r->failure != REFUSED) say_steps(r);
     fputs("run it again: clack test -- --replay ", stderr);

@@ -13,5 +13,6 @@ got sent
 drop sent
 0
 [0, 1, 1] 2
+None None Some(4)
 end
 drop one

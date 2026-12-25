@@ -51,6 +51,11 @@ for t in t_try t_timed t_late t_stop t_arc; do
     [ -z "$(comm -13 less.u full.u)" ] || { comm -13 less.u full.u; fail "$t: the reduced search misses this"; }
 done
 
+# What fails once and goes well when it is run again is not called a run that did not panic.
+printf 'fn main() {}\n#[test(simulated)]\nfn left() { if !std::path::Path::new("left.txt").exists() { std::fs::write("left.txt", "x").unwrap(); panic!("not there"); } }\n' > left.cl
+"$clack" test left.cl -- --schedules 9 > out 2>&1 && fail "a failure that is not repeated went by"
+grep -q 'interleaving 1 of 9: a panic at left.cl:3, and the same interleaving went well when it was run again. It uses real files' out || { cat out; fail "not why it is not repeated"; }
+
 # A program without such tests has nothing of it, and says so when asked.
 printf 'fn main() {}\n#[test]\nfn one() { assert_eq!(1, 1); }\n' > plain.cl
 "$clack" test plain.cl -- --schedules 5 > out 2>&1 && fail "--schedules without simulated tests"

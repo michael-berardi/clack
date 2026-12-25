@@ -68,7 +68,7 @@ const WasmTools *clack_wasm_tools(void) {
         else break;
         if (asked(cc, "--print-targets", "wasm32", &said) && asked(cc, "--version", "clang", &said)) t.cc = cc;
     }
-    if (t.cc) { major = major_of(said.data); snprintf(t.said, sizeof(t.said), "%.*s", (int)strcspn(said.data, "\r\n"), said.data); }
+    if (t.cc) { t.major = major = major_of(said.data); snprintf(t.said, sizeof(t.said), "%.*s", (int)strcspn(said.data, "\r\n"), said.data); }
     own = getenv("CLACK_WASM_LD");
     char beside[PATHS] = "";
     if (t.cc && strchr(t.cc, '/')) clack_dirname(t.cc, beside, sizeof(beside));
@@ -110,7 +110,7 @@ void clack_wasm_missing(StrBuf *out) {
 int clack_wasm_cc_args(const char **args, const char *cc, const char *target, int opt) {
     int n = 0;
     args[n++] = cc;
-    args[n++] = "--no-default-config";  /* Homebrew's names the SDK of macOS */
+    if (clack_wasm_tools()->major >= 15) args[n++] = "--no-default-config";  /* Homebrew's names the SDK of macOS; clang 14 reads none unasked */
     args[n++] = "--target=wasm32-unknown-unknown";
     args[n++] = "-std=gnu11";
     args[n++] = "-nostdlibinc";
