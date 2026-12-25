@@ -119,7 +119,7 @@ run it again: clack test -- --replay cs1-59ffbb85-2-1s2.2
 
 **What `--schedules all` says.** `complete: all that matter were tried` is a statement about this test with its inputs: no interleaving of its steps gives another result. Interleavings that differ only in the order of steps that have nothing to do with each other count as one. `complete up to 2 preemptions` and `not complete: ..` say less, and why.
 
-**What it does not see.** Tasks switch at operations that others can see: locks, atomics, channels, spawn, join, sleep, files. Atomics behave as with `SeqCst`; what a weaker order would allow beyond that is not tried. Sockets, other programs, HTTP and your own C functions are refused in a simulated test, with the line that called them: put them behind a trait and give the test another one. Without `files`, real files are used, and an exploration that used them is not called complete.
+**What it does not see.** Tasks switch at operations that others can see: locks, atomics, channels, spawn, join, sleep, files. Atomics behave as with `SeqCst`; what a weaker order would allow beyond that is not tried. The clock moves only when every task waits, so a sleep is always long enough for the others; and a `Condvar` wakes nobody who was not notified, which a real one may. Sockets, other programs, HTTP and your own C functions are refused in a simulated test, with the line that called them: put them behind a trait and give the test another one. Without `files`, real files are used, and an exploration that used them is not called complete.
 
 **Loops that look again and again** need `std::hint::spin_loop()` or `yield_now()` in them, so that the others get their turn. Without it the test still ends, but it is not called complete.
 

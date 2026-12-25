@@ -80,8 +80,9 @@ static const char *str(const Index *x,uint32_t t) { return x->text.v+t; }
 
 /* ---- a file as a list of items ----
  * Only their outlines are read here: where each begins, where its body is, and which names stand in it. */
-enum { MEMBER=0x80000000u, LEADS=0x40000000u, NAME=0x3fffffffu };  /* a name after a dot: a method or a field, never an item of a module; one before `::` */
-typedef struct { Index *x; const Token *t; int n,file; const int *skip; int skips; LIST(uint32_t) own; bool in_body; } Split;  /* `skip`: names that are only given here */
+enum { MEMBER=0x80000000u, LEADS=0x40000000u, HIDDEN=0x20000000u, NAME=0x1fffffffu };  /* a name after a dot: a method or a field, never an item of a module; one before `::`; one of a variable: only a type can still be meant */
+typedef struct { uint32_t name; int deep; enum { FROM_SEMI, FROM_BRACE, HERE } from; } Local;  /* a variable: where it begins to hide an item with its name */
+typedef struct { Index *x; const Token *t; int n,file; const int *skip; int skips; LIST(Local) local; int deep,params; bool hides,in_body; } Split;  /* `skip`: names that are only given here */
 static bool token_word(const Token *t) { return t->kind==TOK_IDENT || (t->kind>=TOK_REQUIRES && t->kind<=TOK_NEW_KW); }
 static const char *word_of(const Token *t,size_t *n) { if (t->kind==TOK_IDENT) { *n=t->len; return t->text; } const char *s=token_kind_name(t->kind); *n=strlen(s); return s; }
 static bool is_word(const Token *t,const char *s) { size_t n; if (!token_word(t)) return false; const char *w=word_of(t,&n); return strlen(s)==n && !memcmp(w,s,n); }
@@ -109,10 +110,44 @@ static void says_name(Split *s,uint32_t from,const char *w,size_t n,uint32_t as)
     PUSH(s->x->refs,id);
 }
 static bool start_of_name(unsigned char c) { return c=='_' || (c>='a' && c<='z') || (c>='A' && c<='Z') || c>127; }
+/* Whether the token at i is the name of a parameter or a variable, whose uses mean no item. When in doubt it is none: what is counted too much is only
+ * checked too much. `let total = total(3)`: hidden after the `;`, not in the call. It ends with the block it is in. */
+static bool local_at(Split *s,int i) {
+    const Token *t=&s->t[i]; size_t n; const char *w=word_of(t,&n); TokenKind had=i?s->t[i-1].kind:TOK_EOF,next=t[1].kind;
+    if (next==TOK_COLONCOLON || next==TOK_BANG || had==TOK_COLONCOLON || had==TOK_DOT) return false;
+    uint32_t id=name_id(s->x,w,n);
+    if (!s->in_body) { if (next==TOK_COLON && i<s->params && s->deep==1 && (had==TOK_LPAREN || had==TOK_COMMA || had==TOK_MUT)) PUSH(s->local,((Local){id,1,HERE})); return false; }
+    int let=had==TOK_LET?i-1:had==TOK_MUT && i>1 && s->t[i-2].kind==TOK_LET?i-2:-1;
+    if (let>0 && (next==TOK_EQ || next==TOK_COLON || next==TOK_SEMI)) {
+        TokenKind b=s->t[let-1].kind; if (b!=TOK_SEMI && b!=TOK_LBRACE && b!=TOK_RBRACE) return false;  /* `if let` */
+        PUSH(s->local,((Local){id,s->deep,FROM_SEMI})); return true;
+    }
+    if (had==TOK_FOR && next==TOK_IN) {
+        for (int k=i+2,deep=0;k<s->n;k++) {
+            TokenKind b=s->t[k].kind; if (b==TOK_LBRACE && !deep) break;
+            if (b==TOK_EOF || (!deep && (b==TOK_IF || b==TOK_MATCH || b==TOK_UNSAFE || b==TOK_LOOP || b==TOK_WHILE || b==TOK_PIPE || b==TOK_OROR))) return false;
+            if (b==TOK_LPAREN || b==TOK_LBRACKET || b==TOK_LBRACE) deep++; else if (b==TOK_RPAREN || b==TOK_RBRACKET || b==TOK_RBRACE) deep--;
+        }
+        if (s->t[i+2].kind==TOK_LBRACE) return false;
+        PUSH(s->local,((Local){id,s->deep,FROM_BRACE})); return true;
+    }
+    for (int k=s->local.n-1;k>=0;k--) if (s->local.v[k].name==id && s->local.v[k].from==HERE) return true;
+    return false;
+}
+static void scopes(Split *s,TokenKind k) {
+    if (k==TOK_LPAREN || k==TOK_LBRACKET || k==TOK_LBRACE) {
+        for (int i=s->local.n-1;k==TOK_LBRACE && i>=0 && s->local.v[i].deep==s->deep;i--) if (s->local.v[i].from==FROM_BRACE) { s->local.v[i].from=HERE; s->local.v[i].deep++; }
+        s->deep++;
+    } else if (k==TOK_RPAREN || k==TOK_RBRACKET || k==TOK_RBRACE) {
+        while (s->in_body && s->local.n && s->local.v[s->local.n-1].deep>=s->deep) s->local.n--;
+        s->deep--;
+    } else if (k==TOK_SEMI) for (int i=s->local.n-1;i>=0 && s->local.v[i].deep==s->deep;i--) if (s->local.v[i].from==FROM_SEMI) s->local.v[i].from=HERE;
+}
 static uint32_t names_in(Split *s,int from,int to,uint32_t *count) {
     uint32_t at=(uint32_t)s->x->refs.n;
     for (int i=from;i<to;i++) {
         const Token *t=&s->t[i];
+        if (s->hides) scopes(s,t->kind);
         if (token_word(t)) {
             if ((is_word(t,"std") || is_word(t,"core") || is_word(t,"alloc")) && s->t[i+1].kind==TOK_COLONCOLON && !(i && s->t[i-1].kind==TOK_COLONCOLON)) {  /* none of this program's */
                 bool all=from<to && s->t[to-1].kind==TOK_SEMI && s->t[i-1].kind==TOK_USE;
@@ -123,11 +158,7 @@ static uint32_t names_in(Split *s,int from,int to,uint32_t *count) {
             size_t n; const char *w=word_of(t,&n); TokenKind had=i?s->t[i-1].kind:TOK_EOF,next=s->t[i+1].kind; bool given=had==TOK_FN || had==TOK_STRUCT || had==TOK_ENUM || had==TOK_TRAIT || had==TOK_MOD || had==TOK_TYPE;
             if (next==TOK_COLON && (*w=='_' || (*w>='a' && *w<='z'))) given=true;  /* a parameter, a field, a variable */
             for (int k=0;k<s->skips && !given;k++) given=s->skip[k]==i;
-            /* Of a function: a name that it gives to a parameter or a variable. Were it an item after all, that item is missed, and all is checked. */
-            bool alone=next!=TOK_COLONCOLON && had!=TOK_COLONCOLON && had!=TOK_DOT; uint32_t id=alone && s->own.v?name_id(s->x,w,n):0;
-            for (int k=0;k<s->own.n && s->in_body && alone && !given;k++) given=s->own.v[k]==id;
-            if (alone && (s->in_body?had==TOK_LET || had==TOK_MUT || had==TOK_REF || (had==TOK_FOR && next==TOK_IN):given && next==TOK_COLON)) { PUSH(s->own,name_id(s->x,w,n)); given=true; }
-            if (!given) says_name(s,at,w,n,had==TOK_DOT?MEMBER:next==TOK_COLONCOLON?LEADS:0);
+            if (!given || s->hides) { bool local=s->hides && local_at(s,i); if (!given) says_name(s,at,w,n,had==TOK_DOT?MEMBER:next==TOK_COLONCOLON?LEADS:local?HIDDEN:0); }
         }
         else if (t->kind==TOK_STR_LIT && t->text && t->len<4096) for (size_t k=0,path=strstr(t->text,"::")!=NULL;k<t->len;) {  /* `"{MAX}"`, `with = "a::b"` */
             if (!start_of_name((unsigned char)t->text[k])) { k++; continue; }
@@ -211,11 +242,12 @@ static int one_item(Split *s,int i,int parent,uint32_t inherits) {
             if (t[q].kind==TOK_IMPL || is_word(&t[q],"Fn") || is_word(&t[q],"FnMut") || is_word(&t[q],"FnOnce")) flags|=WHOLE|GENERIC;
             q++;
         }
-        s->own.n=0; s->in_body=false;
+        s->hides=t[i+2].kind==TOK_LPAREN; s->params=s->hides?past(s,i+2):0; s->deep=0; s->local.n=0; s->in_body=false;
+        if (s->hides && t[q].kind==TOK_LBRACE) for (int z=q,to=past(s,q);z<to;z++) if (t[z].kind==TOK_FN || t[z].kind==TOK_CONST || t[z].kind==TOK_STATIC || is_word(&t[z],"macro_rules")) s->hides=false;  /* an item in there does not see them */
         uint32_t n,at=names_in(s,from,q,&n); Entry *it=&s->x->entries.v[e]; it->says=at; it->say_count=n; it->head=head_hash(s,from,q); it->flags=flags;
-        if (t[q].kind==TOK_SEMI) { ends(s,e,q+1); return q+1; }
+        if (t[q].kind==TOK_SEMI) { s->hides=false; ends(s,e,q+1); return q+1; }
         if (t[q].kind!=TOK_LBRACE) { broken_at(); broken=true; return q; }
-        s->in_body=true; int to=past(s,q); at=names_in(s,q,to,&n); s->in_body=false; s->own.n=0; it=&s->x->entries.v[e]; it->does=at; it->do_count=n; it->flags|=HAS_BODY; it->body=head_hash(s,q,to);
+        s->in_body=true; s->deep=0; int to=past(s,q); at=names_in(s,q,to,&n); s->hides=false; it=&s->x->entries.v[e]; it->does=at; it->do_count=n; it->flags|=HAS_BODY; it->body=head_hash(s,q,to);
         it->open=t[q].span.start; it->open_line=t[q].span.line; it->open_col=t[q].span.col; ends(s,e,to); return to;
     }
     if (k==TOK_STRUCT || k==TOK_ENUM || k==TOK_TYPE || is_word(&t[i],"union")) {
@@ -304,7 +336,7 @@ static int split(Index *x,const SourceFile *sf,const TokenList *tokens) {
     if (!sf->in_memory && !look_at(sf->path,&f)) broken_at(),broken=true;
     if (tokens->included) broken_at(),broken=true;  /* `include!` */
     PUSH(x->files,f); int id=x->files.n-1;
-    Split s={.x=x,.t=tokens->items,.n=tokens->count,.file=id}; items(&s,0,NONE,0,TOK_EOF); free(s.own.v);
+    Split s={.x=x,.t=tokens->items,.n=tokens->count,.file=id}; items(&s,0,NONE,0,TOK_EOF); free(s.local.v);
     x->files.v[id].count=(uint32_t)x->entries.n-f.first; if (!broken) keys(x,&x->files.v[id]);
     return id;
 }
@@ -342,8 +374,8 @@ void clack_slice_outside(const char *kind,const char *name,bool there) {
     PUSH(x->outside,o);
 }
 void clack_slice_program(bool *abstract,bool *methods) {
-    if (clack_slice==SLICE_LEARN) { now.h.whole=*abstract; now.h.methods=*methods; }
-    else if (clack_slice==SLICE_PART) { *abstract=was.h.whole; *methods=was.h.methods; }
+    if (clack_slice==SLICE_LEARN) { now.h.whole=*abstract?clack_cfg.whole?2:1:0; now.h.methods=*methods; }
+    else if (clack_slice==SLICE_PART) { *abstract|=was.h.whole!=0; *methods|=was.h.methods!=0; }
 }
 
 /* ---- reading and writing the index ---- */
@@ -367,7 +399,7 @@ static bool index_read(Index *x,const char *path) {
 #else
     data=clack_read_file_all(path,&len); if (!data || len<=sizeof(Head)) { free(data); return false; }
 #endif
-    *x=(Index){.map=data,.map_len=len}; memcpy(&x->h,data,sizeof(Head)); size_t at=aligned(sizeof(Head)); bool ok=!memcmp(x->h.magic,"CLSLICE3",8);
+    *x=(Index){.map=data,.map_len=len}; memcpy(&x->h,data,sizeof(Head)); size_t at=aligned(sizeof(Head)); bool ok=!memcmp(x->h.magic,"CLSLICE4",8);
 #define X(p) if (ok) { size_t n=(size_t)x->h.p*sizeof(*x->p.v); ok=n<=len && at<=len-n; if (ok) { x->p.v=(void *)(data+at); x->p.n=(int)x->h.p; at=aligned(at+n); } }
     PARTS(X)
 #undef X
@@ -376,7 +408,7 @@ static bool index_read(Index *x,const char *path) {
     return ok;
 }
 static void index_write(Index *x,const char *path) {
-    memcpy(x->h.magic,"CLSLICE3",8); x->h.names=(uint32_t)x->names; x->h.name_cap=(uint32_t)x->slot_cap; x->h.written=begun;
+    memcpy(x->h.magic,"CLSLICE4",8); x->h.names=(uint32_t)x->names; x->h.name_cap=(uint32_t)x->slot_cap; x->h.written=begun;
     size_t len=aligned(sizeof(Head));
 #define X(p) x->h.p=(uint32_t)x->p.n; len=aligned(len+(size_t)x->p.n*sizeof(*x->p.v));
     PARTS(X)
@@ -394,7 +426,7 @@ static void index_write(Index *x,const char *path) {
 static unsigned char *want;       /* by entry of `now`: 1 its head is part of the program, 2 all of it */
 static bool *checked;             /* .. it is checked for its own sake */
 static int32_t *before;           /* .. what it was in `was`, or NONE */
-enum { AS_ITEM=1, AS_MEMBER=2, AS_LEAD=4 };
+enum { AS_ITEM=1, AS_MEMBER=2, AS_LEAD=4, AS_TYPE=8 };
 typedef struct { uint32_t *from,*to; } Lists;  /* by place in `text`: from[name]..from[name+1] in `to` */
 static Lists defining,naming;     /* the entries that define a name; the impls whose head has it */
 static bool built(const Index *x,int e) { for (;e>=0;e=x->entries.v[e].parent) if (x->entries.v[e].flags&UNBUILT) return false; return true; }
@@ -421,14 +453,21 @@ static bool of_type(const Index *x,const Entry *use) {
     return false;
 }
 typedef struct { unsigned char *names; bool all; } Spread;
+static unsigned char as_what(const Index *x,int i) { EntryKind k=x->entries.v[i].kind; return (unsigned char)(AS_ITEM|(is_member(x,i)?AS_MEMBER:0)|(k==E_TYPE || k==E_TRAIT || k==E_USE || k==E_MACRO?AS_TYPE:0)); }
 static void moved(Spread *s,const Index *x,int i) {  /* this item is new, gone or another one */
     const Entry *e=&x->entries.v[i]; if (!built(x,i)) return;
     if (e->kind==E_CALL || e->kind==E_INNER || e->kind==E_MOD || e->kind==E_FILE_MOD || (e->flags&GLOB)) { s->all=true; return; }
-    if (e->kind==E_IMPL) { for (uint32_t k=e->says;k<e->says+e->say_count;k++) if (!(x->refs.v[k]&MEMBER)) EACH(defining,x->refs.v[k]&NAME,d) if (now.entries.v[d].kind==E_TYPE || now.entries.v[d].kind==E_TRAIT) s->names[x->refs.v[k]&NAME]|=AS_ITEM; return; }
-    for (uint32_t k=e->defines;k<e->defines+e->define_count;k++) s->names[x->refs.v[k]]|=is_member(x,i)?AS_ITEM|AS_MEMBER:AS_ITEM;
+    if (e->kind==E_IMPL) { for (uint32_t k=e->says;k<e->says+e->say_count;k++) if (!(x->refs.v[k]&MEMBER)) EACH(defining,x->refs.v[k]&NAME,d) if (now.entries.v[d].kind==E_TYPE || now.entries.v[d].kind==E_TRAIT) s->names[x->refs.v[k]&NAME]|=AS_ITEM|AS_TYPE; return; }
+    for (uint32_t k=e->defines;k<e->defines+e->define_count;k++) s->names[x->refs.v[k]]|=as_what(x,i);
+}
+/* Its head is another one, or it is new or gone. In a trait or an impl of one that changes these: who has the trait does what it asks for no more,
+ * and `a + b` never says `add`. */
+static void moved_whole(Spread *s,const Index *x,int i) {
+    moved(s,x,i); int p=x->entries.v[i].parent;
+    if (p>=0 && built(x,i) && (x->entries.v[p].kind==E_TRAIT || (x->entries.v[p].kind==E_IMPL && x->entries.v[p].flags&TRAIT_IMPL))) moved(s,x,p);
 }
 static bool says_one(const Index *x,const Spread *s,uint32_t from,uint32_t count) {
-    for (uint32_t k=from;k<from+count;k++) { uint32_t n=x->refs.v[k]; if (s->names[n&NAME]&(n&MEMBER?AS_MEMBER:AS_ITEM)) return true; }
+    for (uint32_t k=from;k<from+count;k++) { uint32_t n=x->refs.v[k]; if (s->names[n&NAME]&(n&MEMBER?AS_MEMBER:n&HIDDEN?AS_TYPE:AS_ITEM)) return true; }
     return false;
 }
 static void wished(void) {
@@ -444,17 +483,17 @@ static bool affected(bool *some) {
     for (int i=0;i<now.entries.n;i++) {
         const Entry *e=&now.entries.v[i],*o=before[i]>=0?&was.entries.v[before[i]]:NULL;
         if (o) kept[before[i]]=1;
-        if (!o || o->head!=e->head || ((o->flags^e->flags)&(WHOLE|UNBUILT|HAS_BODY|GENERIC))) { moved(&s,&now,i); if (o) moved(&s,&was,before[i]); any=true; checked[i]=built(&now,i); }
+        if (!o || o->head!=e->head || ((o->flags^e->flags)&(WHOLE|UNBUILT|HAS_BODY|GENERIC))) { moved_whole(&s,&now,i); if (o) moved_whole(&s,&was,before[i]); any=true; checked[i]=built(&now,i); }
         else if ((o->body!=e->body || checked[i]) && built(&now,i)) { checked[i]=any=true; if (e->flags&WHOLE) moved(&s,&now,i); }
     }
-    for (int i=0;i<was.entries.n;i++) if (!kept[i]) { moved(&s,&was,i); any=true; }
+    for (int i=0;i<was.entries.n;i++) if (!kept[i]) { moved_whole(&s,&was,i); any=true; }
     free(kept);
     bool spreads=false; for (int i=0;i<now.text.n && !spreads;i++) spreads=s.names[i]!=0;
     for (bool more=spreads && !s.all;more;) {  /* what has a part of such a type, or gives one, is another one as well */
         more=false;
         for (int i=0;i<now.entries.n;i++) {
             const Entry *e=&now.entries.v[i]; if (e->kind==E_IMPL || e->kind==E_INNER || e->kind==E_MOD || e->kind==E_FILE_MOD || !e->define_count || !built(&now,i)) continue;
-            unsigned char as=is_member(&now,i)?AS_ITEM|AS_MEMBER:AS_ITEM; if ((s.names[now.refs.v[e->defines]]&as)==as || !says_one(&now,&s,e->says,e->say_count)) continue;
+            unsigned char as=as_what(&now,i); if ((s.names[now.refs.v[e->defines]]&as)==as || !says_one(&now,&s,e->says,e->say_count)) continue;
             if (e->kind==E_USE && !(e->flags&RENAMES) && !of_type(&now,e)) continue;
             if (e->kind==E_CALL) { s.all=true; break; }
             for (uint32_t k=e->defines;k<e->defines+e->define_count;k++) s.names[now.refs.v[k]]|=as;
@@ -485,7 +524,7 @@ static unsigned char *seen;  /* by name: how it was mentioned */
  static LIST(uint32_t) mentioned; static LIST(int) taken;
 static void take(int e); static const char *why="";
 static void mention(uint32_t ref) {
-    uint32_t name=ref&NAME; unsigned char as=ref&MEMBER?AS_MEMBER:ref&LEADS?AS_LEAD:AS_ITEM|AS_MEMBER;
+    uint32_t name=ref&NAME; unsigned char as=ref&MEMBER?AS_MEMBER:ref&LEADS?AS_LEAD:ref&HIDDEN?AS_TYPE:AS_ITEM|AS_MEMBER;
     if ((seen[name]&as)!=as) { seen[name]|=as; PUSH(mentioned,name); }
 }
 static bool within(int e) { int p=now.entries.v[e].parent; return p<0 || want[p]; }
@@ -503,7 +542,7 @@ static void take(int i) {
 /* What a `use` that is there leads to, once a name it brings in is asked for: the modules on its way, which may hand on what they have from others. */
 static void brings(int i) {
     const Entry *e=&now.entries.v[i]; bool asked=e->flags&GLOB;
-    for (uint32_t k=e->defines;k<e->defines+e->define_count && !asked;k++) asked=seen[now.refs.v[k]]&(AS_ITEM|AS_LEAD);
+    for (uint32_t k=e->defines;k<e->defines+e->define_count && !asked;k++) asked=seen[now.refs.v[k]]&(AS_ITEM|AS_LEAD|AS_TYPE);
     for (uint32_t k=e->says;k<e->says+e->say_count && asked;k++) if (now.refs.v[k]&LEADS || e->flags&RENAMES) mention(now.refs.v[k]);
 }
 static void taken_in(int i) {  /* what comes with an item */
@@ -520,7 +559,7 @@ static void taken_in(int i) {  /* what comes with an item */
     }
     if (e->kind==E_IMPL || e->kind==E_TRAIT || e->kind==E_MOD) for (int c=i+1;c<now.entries.n && now.entries.v[c].file==e->file && now.entries.v[c].start<e->end;c++) if (now.entries.v[c].parent==i) {
         const Entry *in=&now.entries.v[c];
-        if (e->kind==E_TRAIT || (e->flags&TRAIT_IMPL) || in->kind!=E_FN?e->kind!=E_MOD || in->kind==E_USE:seen[in->name] && e->kind==E_IMPL) take(c);
+        if (e->kind==E_TRAIT || (e->flags&TRAIT_IMPL) || in->kind!=E_FN?e->kind!=E_MOD || in->kind==E_USE:(seen[in->name]&~AS_TYPE) && e->kind==E_IMPL) take(c);
     }
 }
 /* A name that Rust has without a `use`: a macro of the program that is given it does not make it. */
@@ -543,10 +582,10 @@ static void select_parts(void) {
         uint32_t name=mentioned.v[b++]; static char w[200]; snprintf(w,200,"name %s",str(&now,name)); why=w;
         EACH(defining,name,d) {
             const Entry *e=&now.entries.v[d]; bool member=is_member(&now,(int)d);
-            if (member) { if (now.entries.v[e->parent].kind==E_TRAIT || within((int)d)) take((int)d); }
+            if (member) { if (seen[name]==AS_TYPE) continue; if (now.entries.v[e->parent].kind==E_TRAIT || within((int)d)) take((int)d); }
             else if (e->kind==E_USE) { if (want[d]) brings((int)d); }
             else if (e->kind==E_CALL) { bool alone=!usual(name); EACH(defining,name,o) alone&=now.entries.v[o].kind==E_CALL; if (alone) take((int)d); }
-            else if (seen[name]&(e->kind==E_FILE_MOD || e->kind==E_MOD?AS_LEAD:e->kind==E_FN || e->kind==E_CONST?AS_ITEM:AS_ITEM|AS_LEAD)) { take((int)d); if (e->kind==E_FILE_MOD) for (int f=0;f<now.files.n;f++) if (now.files.v[f].mod==(int)d) open_file(f); }
+            else if (seen[name]&(e->kind==E_FILE_MOD || e->kind==E_MOD?AS_LEAD:e->kind==E_FN || e->kind==E_CONST?AS_ITEM:AS_ITEM|AS_LEAD|AS_TYPE)) { take((int)d); if (e->kind==E_FILE_MOD) for (int f=0;f<now.files.n;f++) if (now.files.v[f].mod==(int)d) open_file(f); }
         }
     }
     if (getenv("CLACK_SLICE_SHOW")) for (int i=0;i<taken.n;i++) { const Entry *e=&now.entries.v[taken.v[i]]; fprintf(stderr,"%d %s %s (%u %u)\n",want[taken.v[i]],(const char *[]){"fn","type","trait","impl","mod","file","use","const","macro","call","extern","inner"}[e->kind],e->kind==E_IMPL?str(&now,now.refs.v[e->says]&NAME):e->name?str(&now,e->name):"",e->say_count,e->do_count); }
@@ -870,6 +909,7 @@ bool clack_slice_vouches(const DiagList *d,const SourceSet *ss) {
     (void)ss; if (clack_slice!=SLICE_PART || broken || !d->count) return false;
     for (int i=0;i<d->count;i++) {
         const Diag *one=&d->items[i];
+        if ((was.h.whole!=1 || !was.h.methods) && clack_about_types(one->code)) return false;  /* the program is checked in two ways, and passes if one finds no fault */
         if (one->span.file_id<0 || !one->span.line || !in_checked(one->span.file_id,one->span.start)) return false;
         /* In what was not edited itself, only a fault that follows from a head is sure: it may be about what was left out. */
         static const char *const sure[]={"wrong number of arguments","undefined ","type mismatch: expected ","unknown field","unknown method"};

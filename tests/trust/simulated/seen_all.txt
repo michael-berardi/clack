@@ -1,0 +1,54 @@
+FAIL held_for_a_moment
+seen.cl:4: panic: assertion failed: ok
+
+simulated test `held_for_a_moment` failed in interleaving 9: a panic at seen.cl:4
+shrunk from 2 to 2 choices that differ from the ordinary run
+  step  task          does
+     1  main          starts task 1  (seen.cl:4)
+        ----          main could go on, but task 1 does
+     2  task 1        begins  (seen.cl:4)
+     3                takes lock 1 (made at seen.cl:4)  (seen.cl:4)
+        ----          task 1 could go on, but main does
+     4  main          tries to take lock 1 (made at seen.cl:4) -> 0  (seen.cl:4)
+     5                waits for the result of task 1  (seen.cl:4)
+     6                goes on: waits for the result of task 1  (seen.cl:4)
+run it again: clack test -- --replay cs1-S-0-0s2.1_1s2.0
+
+FAIL written_for_a_moment
+seen.cl:5: panic: assertion failed: ok
+
+simulated test `written_for_a_moment` failed in interleaving 12: a panic at seen.cl:5
+shrunk from 2 to 2 choices that differ from the ordinary run
+  step  task          does
+     1  main          starts task 1  (seen.cl:5)
+        ----          main could go on, but task 1 does
+     2  task 1        begins read-write lock 1 (made at seen.cl:5)  (seen.cl:5)
+     3                takes, to write, read-write lock 1 (made at seen.cl:5)  (seen.cl:5)
+        ----          task 1 could go on, but main does
+     4  main          tries to take read-write lock 1 (made at seen.cl:5) -> 0  (seen.cl:5)
+     5                waits for the result of task 1  (seen.cl:5)
+     6                goes on: waits for the result of task 1  (seen.cl:5)
+run it again: clack test -- --replay cs1-S-0-0s2.1_1s2.0
+
+FAIL read_twice
+deadlock: every task waits, and no time runs out
+  main at seen.cl:6: waits for read-write lock 1 (made at seen.cl:6), which it reads already, and somebody waits to write
+  task 1 (started at seen.cl:6) at seen.cl:6: waits for read-write lock 1 (made at seen.cl:6), which others read
+
+simulated test `read_twice` failed in interleaving 5: a deadlock at seen.cl:6
+shrunk from 1 to 1 choice that differs from the ordinary run
+  step  task          does
+     1  main          starts task 1  (seen.cl:6)
+     2                takes, to read, read-write lock 1 (made at seen.cl:6)  (seen.cl:6)
+     3                asks whether a panic has spoilt read-write lock 1 (made at seen.cl:6)  (seen.cl:6)
+        ----          main could go on, but task 1 does
+     4  task 1        begins read-write lock 1 (made at seen.cl:6)  (seen.cl:6)
+run it again: clack test -- --replay cs1-S-0-0s4.1
+
+PASS read_by_two
+read_by_two: 23 interleavings, none failed; complete: all that matter were tried
+PASS files_as_they_are
+files_as_they_are: 1 interleaving, none failed; complete: all that matter were tried
+PASS one_number
+one_number: 1 interleaving, none failed; complete: all that matter were tried
+3 passed; 3 failed

@@ -136,6 +136,7 @@ static void simulated_calls(CG *g,StrBuf *out) {
     for (int i=0;i<g->p->struct_count && !counts;i++) counts=g->p->all_structs[i]->on_drop && g->p->all_structs[i]->span.file_id!=g->p->library_file;
     for (int i=0;i<g->p->enum_count && !counts;i++) counts=g->p->all_enums[i]->on_drop && g->p->all_enums[i]->span.file_id!=g->p->library_file;
     if (counts) sb_push_str(out,sim_counts);
+    if (g->tries) sb_push_str(out,"extern bool clack_sim_tries; __attribute__((constructor)) static void cl_sim_tries(void) { clack_sim_tries = true; }\n");
     /* Requests leave the process in a library of their own, which the scheduler does not see. */
     for (Text at=g->body.data;at && (at=strstr(at,"clack_http_"));at+=11) {
         size_t n=strspn(at,"abcdefghijklmnopqrstuvwxyz_0123456789");

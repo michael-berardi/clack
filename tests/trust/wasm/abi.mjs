@@ -22,4 +22,8 @@ for (const [name, args, what] of [['picks', [[1, 2], 2], /index|bounds/], ['refu
 await assert.rejects(load(bytes, {}), /needs a function host_add|needs a function host_/); 
 { const raw = new WebAssembly.Instance(new WebAssembly.Module(bytes), {env: new Proxy({}, {get: () => () => 0})}).exports, p = raw.clack_alloc(2); new Uint8Array(raw.memory.buffer, p, 2).set([0xff, 0xfe]);
   assert.throws(() => raw.greet(p, 2), WebAssembly.RuntimeError); const at = raw.clack_message(), all = new Uint8Array(raw.memory.buffer); assert.match(Buffer.from(all.subarray(at, all.indexOf(0, at))).toString(), /not UTF-8/); }
+assert.equal(m.same('\ufeffa'), '\ufeffa'); assert.equal(m.named('abc', [1, 2.5], 3, 4), 13.5); assert.ok(Number.isNaN(m.doubled([NaN])[0]));
+assert.throws(() => m.sorted([NaN]), /NaN has no place in a Int32Array/); assert.throws(() => m.doubled(['3']), /has no place in a Float64Array/); assert.throws(() => m.doubled(new DataView(new ArrayBuffer(8))), /takes a Float64Array/);
+{ const n = await load(bytes, {...host, host_fill: (f) => { n.more_memory(50000000); f[1] = 7.5; }}); assert.equal(n.filled(), 7.5, 'memory grew while the host had the list'); }
+{ const n = await load(bytes, {...host, host_fill: () => { throw new Error('not today'); }}); assert.throws(() => n.filled(), {message: 'not today'}); assert.throws(() => n.fixed(), /has stopped: its host threw Error: not today/); }
 console.log('abi fine');

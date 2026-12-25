@@ -20,6 +20,7 @@ void clack_slice_learn(const char *index_path, const char *question);
 /* After a check of all: writes what was learned. After one of a part: false if more may be affected than was looked at. */
 bool clack_slice_end(const DiagList *d, const SourceSet *ss);
 /* Whether each fault is in what was checked for its own sake, so that a check of all says the same. */
+bool clack_about_types(const char *code);  /* a fault with this code is only sure when every type is worked out (driver.c) */
 bool clack_slice_vouches(const DiagList *d, const SourceSet *ss);
 bool clack_slice_more(const DiagList *d);
 void clack_slice_stop(void);

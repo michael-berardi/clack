@@ -35,3 +35,7 @@ printf 'fn main() { debug_assert!(1 > 2, "a"); debug_assert_eq!(1, 2); debug_ass
 printf 'fn main() { debug_assert_eq!(1, 2); }\n' > "$WORK/g.cl"
 if "$CLACK" run "$WORK/g.cl" 2> "$WORK/err"; then echo "FAIL debug_assert_eq! went on"; exit 1; fi
 grep -q '^ right: 2$' "$WORK/err"
+# What was printed before it stopped is there, also when nobody reads along on a terminal: glibc's abort() does not write it out.
+printf 'fn main() { println!("before"); let v: Vec<i64> = Vec::new(); println!("{}", v[2]); }\n' > "$WORK/g.cl"
+"$CLACK" build -o "$WORK/g" "$WORK/g.cl"; { "$WORK/g" 2> /dev/null || true; } | cat > "$WORK/out"
+[ "$(cat "$WORK/out")" = before ] || { echo "FAIL a panic loses what was printed before it"; exit 1; }

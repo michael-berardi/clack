@@ -84,7 +84,7 @@ static void *in_system(const char *name) { return dlsym(RTLD_NEXT, name); }
 /* ---- What a run leaves behind, for the process that started it ---- */
 enum { RING = 1 << 15, OBJS = 4096, TASKS = 1024, DEVS = 4096, ACCESSES = 8, HEAT = 2000 };
 enum { NO_FAILURE, PANICKED, STUCK, ENDLESS, REFUSED, ENDED };
-enum { READS = 1, ADDS, WRITES, FREES };  /* ADDS: in any order with others of its kind; FREES: only says what came before */
+enum { READS = 1, ADDS, WRITES, FREES, TRIES };  /* ADDS: in any order with others of its kind; FREES: only says what came before; TRIES: writes, and may come before a lock is given back */
 enum { SW_SWITCH, SW_WAKE, SW_FAULT };
 typedef struct { uint32_t task, what, count, to; } Dev;  /* where a run does not go the ordinary way */
 typedef struct {
@@ -147,7 +147,8 @@ typedef struct Task {
     char name[24];
     bool ready, over, taken, yields, resumed, late, reads, in_line;
     enum { RUNS, FOR_LOCK, FOR_COND, FOR_TASK, FOR_TIME, FOR_FILE } waits;
-    Object *on, *then;
+    Object *on, *then, *read[16];  /* read: the locks that it reads now */
+    int reading;
     struct Task *joins;
     int64_t until;
     uint64_t dice, priority;
@@ -239,7 +240,7 @@ static void touch(Object *o, uint8_t mode) {
     Step *s = step_now();
     if (!s) return;
     if (!s->object && mode != FREES && o->kind != O_INNER && !(me && me->state && o->addr == clack_task_part(me->state, false))) s->object = o->number;
-    for (int i = 0; i < s->accesses; ++i) if (s->access[i] == o->id && (s->mode[i] == mode || (s->mode[i] == WRITES && mode != FREES))) return;
+    for (int i = 0; i < s->accesses; ++i) if (s->access[i] == o->id && (s->mode[i] == mode || (s->mode[i] == WRITES && mode != FREES && mode != TRIES))) return;
     if (s->accesses == ACCESSES) { s->all = true; return; }
     s->access[s->accesses] = o->id; s->mode[s->accesses++] = mode;
 }
@@ -302,7 +303,7 @@ static bool time_moves(void) {
     time_is(next);
     return true;
 }
-static bool matters(uint8_t a, uint8_t b) { return a != FREES && b != FREES && (a == WRITES || b == WRITES || a != b); }
+static bool matters(uint8_t a, uint8_t b) { return a == TRIES || b == TRIES || (a != FREES && b != FREES && (a == WRITES || b == WRITES || a != b)); }
 /* Tasks whose next step was already tried from here on, and what they would do: until something that matters to it happens, trying it again
  * gives nothing new. True when that is so for all who could go on. */
 static bool all_known(Task *before, Task **usual, uint64_t *mask) {
@@ -391,20 +392,30 @@ static bool wait_here(int why, Object *on_, int64_t until) {
 }
 
 /* ---- Locks ---- */
-/* Whoever waits for a lock can go on exactly while it could have it. */
-static bool is_free(const Object *o, bool reads) { return !o->owner && (reads || !o->readers); }
+bool clack_sim_tries;  /* set by a program with a try_lock: only that can see a lock that is held for a moment, so only there giving it back is a step of its own */
+/* Whoever waits for a lock can go on exactly while it could have it. Who reads already and wants to read again cannot while somebody waits
+ * to write: the systems let the writer go first, and each then waits for the other. */
+static bool is_free(const Object *o, bool reads, const Task *who) {
+    if (o->owner || (!reads && o->readers)) return false;
+    bool again = false;
+    for (int i = 0; reads && who && i < who->reading; ++i) again |= who->read[i] == o;
+    for (const Task *t = again ? o->waits : NULL; t; t = t->next_wait) if (!t->reads && t != who) return false;
+    return true;
+}
 static void lock_changed(Object *o) {
     for (Task *t = o->waits; t; t = t->next_wait) {
-        bool may = is_free(o, t->reads);
+        bool may = is_free(o, t->reads, t);
         if (may && !t->ready) grant(t, run->steps); else if (!may && t->ready && t != me) set_ready(t, false);
     }
 }
 static void leave_waits(Object *o) { for (Task **p = &o->waits; *p; p = &(*p)->next_wait) if (*p == me) { *p = me->next_wait; return; } }
+static void reads_no_more(Task *t, const Object *o) { for (int i = t->reading; i-- > 0;) if (t->read[i] == o) { t->read[i] = t->read[--t->reading]; return; } }
 /* The point before a lock is taken: who waits for one that is taken is not somebody who could go on. */
 static void lock_point(Object *o, bool reads, const char *does) {
     me->does = does; me->at = clack_sim_at; me->resumed = false; me->reads = reads;
     me->waits = FOR_LOCK; me->on = o; me->next_wait = o->waits; o->waits = me;
-    bool may = is_free(o, reads);
+    if (o->kind == O_RWLOCK && !reads) { touch(o, WRITES); lock_changed(o); }  /* from here on it waits, which who reads twice can see */
+    bool may = is_free(o, reads, me);
     if (may && ++me->streak > HEAT && ready_count > 1) { me->yields = true; run->hot = true; me->streak = 0; }
     if (!may) set_ready(me, false);
     pass_to(choose(me, may));
@@ -417,10 +428,10 @@ static int take_lock(Object *o, bool reads, bool wait) {
         if (o->recursive) { ++o->depth; return 0; }
         if (o->checks) return wait ? EDEADLK : EBUSY;
     }
-    touch(o, WRITES);
-    if (!is_free(o, reads) && !wait) return EBUSY;
-    while (!is_free(o, reads)) { lock_point(o, reads, me->does); touch(o, WRITES); }
-    if (reads) ++o->readers; else o->owner = me;
+    touch(o, wait ? WRITES : TRIES);
+    if (!is_free(o, reads, NULL) && !wait) return EBUSY;
+    while (!is_free(o, reads, me)) { lock_point(o, reads, me->does); touch(o, WRITES); }
+    if (reads) { ++o->readers; if (me->reading < (int)(sizeof me->read / sizeof *me->read)) me->read[me->reading++] = o; } else o->owner = me;
     lock_changed(o);
     return 0;
 }
@@ -428,11 +439,15 @@ static int give_lock(Object *o) {
     if (o->owner == me) {
         if (o->recursive && o->depth) { --o->depth; return 0; }
         o->owner = NULL;
-    } else if (o->readers) --o->readers;
+    } else if (o->readers) { --o->readers; reads_no_more(me, o); }
     else return EPERM;
     touch(o, clack_panicking ? WRITES : FREES);  /* a panic leaves its mark on the lock */
     lock_changed(o);
     return 0;
+}
+static int give_back(Object *o) {
+    if (clack_sim_tries && !me->inside && (o->kind == O_LOCK || o->kind == O_RWLOCK)) point(NULL);
+    return give_lock(o);
 }
 static uint8_t made_as(uint8_t otherwise) { return making ? making : otherwise; }
 
@@ -458,7 +473,7 @@ static Object *point_at(const void *m, uint8_t kind, bool reads, bool wait) {
 }
 int pthread_mutex_lock(pthread_mutex_t *m) { return simulated() ? take_lock(point_at(m, O_INNER, false, true), false, true) : CALL(mutex_lock)(m); }
 int pthread_mutex_trylock(pthread_mutex_t *m) { return simulated() ? take_lock(point_at(m, O_INNER, false, false), false, false) : CALL(mutex_trylock)(m); }
-int pthread_mutex_unlock(pthread_mutex_t *m) { return simulated() ? give_lock(object(m, O_INNER, false)) : CALL(mutex_unlock)(m); }
+int pthread_mutex_unlock(pthread_mutex_t *m) { return simulated() ? give_back(object(m, O_INNER, false)) : CALL(mutex_unlock)(m); }
 
 REAL(int, rwlock_init, "pthread_rwlock_init", pthread_rwlock_t *, const pthread_rwlockattr_t *)
 REAL(int, rwlock_rdlock, "pthread_rwlock_rdlock", pthread_rwlock_t *)
@@ -475,7 +490,7 @@ int pthread_rwlock_rdlock(pthread_rwlock_t *l) { return simulated() ? take_lock(
 int pthread_rwlock_wrlock(pthread_rwlock_t *l) { return simulated() ? take_lock(point_at(l, O_RWLOCK, false, true), false, true) : CALL(rwlock_wrlock)(l); }
 int pthread_rwlock_tryrdlock(pthread_rwlock_t *l) { return simulated() ? take_lock(point_at(l, O_RWLOCK, true, false), true, false) : CALL(rwlock_tryrdlock)(l); }
 int pthread_rwlock_trywrlock(pthread_rwlock_t *l) { return simulated() ? take_lock(point_at(l, O_RWLOCK, false, false), false, false) : CALL(rwlock_trywrlock)(l); }
-int pthread_rwlock_unlock(pthread_rwlock_t *l) { return simulated() ? give_lock(object(l, O_RWLOCK, false)) : CALL(rwlock_unlock)(l); }
+int pthread_rwlock_unlock(pthread_rwlock_t *l) { return simulated() ? give_back(object(l, O_RWLOCK, false)) : CALL(rwlock_unlock)(l); }
 
 /* ---- Conditions ---- */
 /* A choice that is not between tasks: which of those that wait is woken, or what goes wrong with a file. */
@@ -833,7 +848,11 @@ static void say_stuck(void) {
         if (t->waits == FOR_LOCK && t->on) {
             fprintf(stderr, "waits for %s", object_text(what, sizeof what, t->on->number));
             if (t->on->owner) fprintf(stderr, t->on->owner == t ? ", which it has itself" : ", which %s has", task_text(holder, sizeof holder, (uint32_t)t->on->owner->id));
-            else if (t->on->readers) fputs(", which others read", stderr);
+            else if (t->on->readers) {
+                bool again = false;
+                for (int i = 0; i < t->reading; ++i) again |= t->read[i] == t->on;
+                fputs(again ? ", which it reads already, and somebody waits to write" : ", which others read", stderr);
+            }
         } else if (t->waits == FOR_COND) {
             Object *o = t->then->kind == O_LOCK || t->then->kind == O_INNER ? t->on : t->then;
             fprintf(stderr, "%s", t->does ? t->does : "waits for");
@@ -867,6 +886,8 @@ REFUSE(int, execvp, "start a program", P(const char *a, char *const b[]), P(a, b
 REFUSE(int, posix_spawn, "start a program", P(pid_t *a, const char *b, const posix_spawn_file_actions_t *c, const posix_spawnattr_t *d, char *const e[], char *const f[]), P(a, b, c, d, e, f))
 REFUSE(int, posix_spawnp, "start a program", P(pid_t *a, const char *b, const posix_spawn_file_actions_t *c, const posix_spawnattr_t *d, char *const e[], char *const f[]), P(a, b, c, d, e, f))
 REFUSE(int, kill, "send a signal", P(pid_t a, int b), P(a, b))
+REAL(pid_t, getpid, "getpid", void)
+pid_t getpid(void) { return simulated() ? 4711 : CALL(getpid)(); }  /* the same in each run, or a token would not repeat what depends on it */
 REAL(pid_t, fork, "fork", void)
 pid_t fork(void) { if (simulated()) refuse("start a program"); return CALL(fork)(); }
 REAL(int, poll, "poll", struct pollfd *, nfds_t, int)
@@ -913,7 +934,8 @@ typedef struct Node {
     char device;                /* r: chance, n: nothing */
 } Node;
 typedef struct Entry { char *name; Node *node; } Entry;
-typedef struct { Node *node; size_t at; int how, holds; bool used; char path[40]; } File;
+typedef struct { size_t at; int holds, files; } Open;  /* what a file and its copies (try_clone) share */
+typedef struct { Node *node; Open *open; int how; bool used; char path[40]; } File;
 typedef struct Folder { struct Folder *next; Node *node; size_t at; int fd; struct dirent entry; } Folder;
 static File file[FDS];
 static Folder *folders;
@@ -1029,7 +1051,7 @@ static bool fault(int a, int b) {
 }
 static int file_new(Node *n, int how) {
     for (int i = 0; i < FDS; ++i) if (!file[i].used) {
-        file[i] = (File){.node = n, .how = how, .used = true};
+        file[i] = (File){.node = n, .open = clack_calloc(1, sizeof(Open)), .how = how, .used = true}; file[i].open->files = 1;
         size_t len = opening ? strlen(opening) : 0;
         if (len) snprintf(file[i].path, sizeof file[i].path, "%s", len < sizeof file[i].path ? opening : opening + len - sizeof file[i].path + 1);
         ++n->open;
@@ -1088,8 +1110,8 @@ int openat(int dir, const char *path, int how, ...) {
     return opened_real(CALL(openat)(dir, path, how, mode));
 }
 static void unlock_file(File *f) {
-    if (!f->holds) return;
-    f->node->locked = f->holds < 0 ? 0 : f->node->locked - 1; f->holds = 0;
+    if (!f->open->holds) return;
+    f->node->locked = f->open->holds < 0 ? 0 : f->node->locked - 1; f->open->holds = 0;
     for (Task *t = tasks; t; t = t->next_all) if (t->waits == FOR_FILE && !t->over && !t->ready) { t->waits = RUNS; grant(t, run->steps); }
 }
 REAL(int, close, "close", int)
@@ -1097,7 +1119,7 @@ int close(int fd) {
     if (!ours(fd)) { if (fd >= 0 && fd < 1024) real_fd[fd] = false; return CALL(close)(fd); }
     File *f = file_at(fd);
     if (!f) { errno = EBADF; return -1; }
-    if (f->holds) unlock_file(f);
+    if (!--f->open->files) { if (f->open->holds) unlock_file(f); clack_free(f->open); }
     f->used = false; --f->node->open;
     if (!f->node->device) node_free(f->node);
     return 0;
@@ -1111,11 +1133,13 @@ static ssize_t read_at(File *f, void *to, size_t n, size_t at, bool moves) {
     size_t left = at < f->node->len ? f->node->len - at : 0;
     if (n > left) n = left;
     if (n) memcpy(to, f->node->data + at, n);
-    if (moves) f->at = at + n;
+    if (moves) f->open->at = at + n;
     f->node->looked = now;
     return (ssize_t)n;
 }
+#define LONGEST ((size_t)1 << 32)  /* of a file in memory: beyond it is what a disk calls too large */
 static bool grow(Node *n, size_t len) {
+    if (len > LONGEST) { errno = EFBIG; return false; }
     if (len > n->cap) {
         size_t cap = n->cap ? n->cap : 256;
         while (cap < len) cap *= 2;
@@ -1131,11 +1155,11 @@ static ssize_t write_at(File *f, const void *from, size_t n, size_t at, bool mov
     if (fault(ENOSPC, EIO)) return -1;
     if (f->how & O_APPEND) at = moves ? f->node->len : at;
     if (n) {
-        grow(f->node, at + n);
+        if (at > LONGEST || !grow(f->node, at + n)) { errno = EFBIG; return -1; }
         memcpy(f->node->data + at, from, n);
         if (at + n > f->node->len) f->node->len = at + n;
     }
-    if (moves) f->at = at + n;
+    if (moves) f->open->at = at + n;
     f->node->changed = now;
     return (ssize_t)n;
 }
@@ -1147,17 +1171,18 @@ REAL(ssize_t, pwrite, "pwrite", int, const void *, size_t, off_t)
 REAL(off_t, lseek, "lseek", int, off_t, int)
 REAL(int, ftruncate, "ftruncate", int, off_t)
 REAL(int, fsync, "fsync", int)
-ssize_t read(int fd, void *to, size_t n) { if (ours(fd)) { File *f = file_at(fd); return read_at(f, to, n, f ? f->at : 0, true); } real_step(fd, false); return CALL(read)(fd, to, n); }
-ssize_t write(int fd, const void *from, size_t n) { if (ours(fd)) { File *f = file_at(fd); return write_at(f, from, n, f ? f->at : 0, true); } real_step(fd, true); return CALL(write)(fd, from, n); }
-ssize_t pread(int fd, void *to, size_t n, off_t at) { if (ours(fd)) return read_at(file_at(fd), to, n, (size_t)at, false); real_step(fd, false); return CALL(pread)(fd, to, n, at); }
-ssize_t pwrite(int fd, const void *from, size_t n, off_t at) { if (ours(fd)) return write_at(file_at(fd), from, n, (size_t)at, false); real_step(fd, true); return CALL(pwrite)(fd, from, n, at); }
+ssize_t read(int fd, void *to, size_t n) { if (ours(fd)) { File *f = file_at(fd); return read_at(f, to, n, f ? f->open->at : 0, true); } real_step(fd, false); return CALL(read)(fd, to, n); }
+ssize_t write(int fd, const void *from, size_t n) { if (ours(fd)) { File *f = file_at(fd); return write_at(f, from, n, f ? f->open->at : 0, true); } real_step(fd, true); return CALL(write)(fd, from, n); }
+ssize_t pread(int fd, void *to, size_t n, off_t at) { if (ours(fd) && at < 0) { errno = EINVAL; return -1; } if (ours(fd)) return read_at(file_at(fd), to, n, (size_t)at, false); real_step(fd, false); return CALL(pread)(fd, to, n, at); }
+ssize_t pwrite(int fd, const void *from, size_t n, off_t at) { if (ours(fd) && at < 0) { errno = EINVAL; return -1; } if (ours(fd)) return write_at(file_at(fd), from, n, (size_t)at, false); real_step(fd, true); return CALL(pwrite)(fd, from, n, at); }
 off_t lseek(int fd, off_t by, int from) {
     if (!ours(fd)) return CALL(lseek)(fd, by, from);
     File *f = file_at(fd);
     if (!f) { errno = EBADF; return -1; }
-    off_t at = by + (from == SEEK_CUR ? (off_t)f->at : from == SEEK_END ? (off_t)f->node->len : 0);
+    off_t at;
+    if (__builtin_add_overflow(by, from == SEEK_CUR ? (off_t)f->open->at : from == SEEK_END ? (off_t)f->node->len : (off_t)0, &at)) { errno = EOVERFLOW; return -1; }
     if (at < 0) { errno = EINVAL; return -1; }
-    f->at = (size_t)at;
+    f->open->at = (size_t)at;
     return at;
 }
 int ftruncate(int fd, off_t to) {
@@ -1166,7 +1191,8 @@ int ftruncate(int fd, off_t to) {
     if (!f || to < 0 || (f->how & O_ACCMODE) == O_RDONLY) { errno = EINVAL; return -1; }
     files_step("changes the length of", true, f->path);
     if (fault(EIO, 0)) return -1;
-    grow(f->node, (size_t)to); f->node->len = (size_t)to; f->node->changed = now;
+    if (!grow(f->node, (size_t)to)) return -1;
+    f->node->len = (size_t)to; f->node->changed = now;
     return 0;
 }
 int fsync(int fd) {
@@ -1254,8 +1280,16 @@ BY_PATH(int, linkat, "linkat", "gives another name to", P(int a, const char *pat
     if (put(to, n)) return -1;
     ++n->links; return 0;
 })
+static bool ends_in_dots(const char *p) {  /* `a/.`, `..`: no name that could be changed */
+    size_t n = strlen(p);
+    while (n > 1 && p[n - 1] == '/') --n;
+    size_t from = n;
+    while (from && p[from - 1] != '/') --from;
+    return n - from && n - from <= 2 && p[from] == '.' && p[n - 1] == '.';
+}
 BY_PATH(int, rename, "rename", "renames", P(const char *path, const char *to), P(path, to), {
     Node *a; Node *b; char x[NAME_MAX + 1]; char y[NAME_MAX + 1];
+    if (ends_in_dots(path) || ends_in_dots(to)) { errno = EINVAL; return -1; }
     Node *n = find(-1, path, false, &a, x);
     if (!n || fault(EIO, ENOSPC)) return -1;
     Node *was = find(-1, to, false, &b, y);
@@ -1358,8 +1392,8 @@ int flock(int fd, int how) {
         wait_here(FOR_FILE, NULL, 0);
         touch(all_files(), WRITES);
     }
-    f->holds = how & LOCK_EX ? -1 : 1;
-    f->node->locked += f->holds;
+    f->open->holds = how & LOCK_EX ? -1 : 1;
+    f->node->locked += f->open->holds;
     return 0;
 }
 REAL(int, fcntl, "fcntl", int, int, ...)
@@ -1373,7 +1407,7 @@ int fcntl(int fd, int what, ...) {
     if (what == F_FULLFSYNC) return fsync(fd);
 #endif
     if (what == F_GETFD || what == F_SETFD || what == F_SETFL) return 0;
-    if (what == F_DUPFD || what == F_DUPFD_CLOEXEC) { int to = file_new(f->node, f->how); if (to >= 0) file[to - FD0].at = f->at; return to; }
+    if (what == F_DUPFD || what == F_DUPFD_CLOEXEC) { int to = file_new(f->node, f->how); if (to >= 0) { File *copy = &file[to - FD0]; clack_free(copy->open); copy->open = f->open; ++f->open->files; } return to; }
     errno = EINVAL;
     return -1;
 }
@@ -1989,5 +2023,6 @@ int clack_sim_test(const char *name, int how, int schedules, const char *panics)
     return 1;
 }
 #else
+bool clack_sim_tries;
 int clack_sim_test(const char *name, int how, int schedules, const char *panics) { (void)name; (void)how; (void)schedules; (void)panics; fputs("error: simulated tests need macOS or Linux\n", stderr); return 1; }
 #endif

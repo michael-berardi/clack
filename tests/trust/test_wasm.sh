@@ -31,6 +31,11 @@ for how in "" "--release --strip"; do
     cp "$here/abi.mjs" abi/
     [ "$(node abi/abi.mjs "$tmp/abi")" = "abi fine" ] || fail "abi $how"
 done
+# The name of the file may be any, and what cannot be told apart in the loader is refused.
+"$clack" build --target wasm32-unknown-unknown --crate-type cdylib --emit-loader any.mjs two.cl -o $'a #1%\n b.wasm'
+printf 'import { load } from "./any.mjs"; if ((await load()).two() !== 2) throw 1;\n' > use.mjs; node use.mjs || fail "a file with an odd name"
+printf '#[no_mangle] pub extern "C" fn then() -> i32 { 2 }\n' > then.cl
+if "$clack" build --target wasm32-unknown-unknown --crate-type cdylib --emit-loader then.mjs then.cl -o then.wasm 2> why; then fail "a function then"; fi; grep -q promise why || fail "why not then"
 node -e 'const b=require("fs").readFileSync("two.wasm"),m=new WebAssembly.Module(b);if(WebAssembly.Module.imports(m).length)throw "imports";const e=new WebAssembly.Instance(m,{}).exports;if(e.two()!==2||!e.memory||!e.clack_alloc||!e.clack_free)throw "exports"' || fail "a small module"
 size=$("$clack" build --release --strip --target wasm32-unknown-unknown two.cl -o small.wasm && wc -c < small.wasm)
 [ "$size" -lt 6000 ] || fail "a function that gives 2 takes $size bytes"

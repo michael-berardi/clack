@@ -18,7 +18,7 @@ const m = await load();
 m.greet('world');  // "Hello, world!"
 ```
 
-Numbers, `bool`, `char`, texts (`&str`, `String`) and lists of numbers (`&[f64]`, `Vec<i32>`, `&mut [f32]`) cross the border. 64-bit numbers are BigInts in JavaScript, `usize` and `isize` are numbers. The loader checks every argument, copies texts and lists in and out, gives the memory back, and turns a panic into an `Error` with the message and the line. After a panic the module has stopped, and `load()` makes a new one.
+Numbers, `bool`, `char`, texts (`&str`, `String`) and lists of numbers (`&[f64]`, `Vec<i32>`, `&mut [f32]`) cross the border. 64-bit numbers are BigInts in JavaScript, `usize` and `isize` are numbers. The loader checks every argument, copies texts and lists in and out, gives the memory back, and turns a panic into an `Error` with the message and the line. After a panic the module has stopped, and `load()` makes a new one. The same goes for a function of the host that throws: its error comes out of the call, and what the module was in the middle of is lost.
 
 A function of the host is declared as one of C:
 

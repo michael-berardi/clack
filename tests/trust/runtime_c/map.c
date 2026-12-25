@@ -25,5 +25,8 @@ int main(void) {
         for (size_t i = 0; i < keys.len; ++i) clack_str_drop((ClackString *)keys.data + i);
         clack_vec_drop(&keys); clack_map_drop(&m);
     }
+    ClackMap wide = clack_map_new(16);  /* a value of 16 bytes, as an i128, stands where the processor may ask for it */
+    for (int i = 0; i < 40; ++i) { char k[24]; int n = snprintf(k, sizeof k, "%.*d", 1 + i % 20, i); _Alignas(16) char v[16] = {(char)i}; clack_map_set_raw(&wide, (ClackString){k, (size_t)n, 0}, v); char *p = clack_map_get_raw(&wide, (ClackString){k, (size_t)n, 0}); assert(!((uintptr_t)p % 16) && *p == i); }
+    clack_map_drop(&wide);
     puts("ok"); return 0;
 }

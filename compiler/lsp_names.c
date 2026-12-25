@@ -728,7 +728,7 @@ static bool whole_path(Names *s, Mod *from, Node *scope, Node *path, int count, 
     if (std) sb_push_str(out, "std");
     else {
         bool found = false;
-        for (Node *in = scope; in && !found; in = in->up) if (in->kind == N_BLOCK || in->kind == N_FILE || (in->kind == N_MOD && in->star)) for (Node *u = in->first; u && !found; u = u->next) if (u->kind == N_USE) for (Node *l = u->first; l && !found; l = l->next)
+        for (Node *in = scope; in && !found; in = in->up) if ((in->kind == N_BLOCK && in->items) || in->kind == N_FILE || (in->kind == N_MOD && in->star)) for (Node *u = in->first; u && !found; u = u->next) if (u->kind == N_USE) for (Node *l = u->first; l && !found; l = l->next)
             if (l->kind == N_USE && !l->star && l->on && l->on != path && same_name(l, first, len) && l->on->first && s->steps < STEPS && ++s->steps) { int n = 0; for (Node *q = l->on->first; q; q = q->next) n += name_len(q) > 0; found = whole_path(s, from, NULL, l->on, l->self ? n - 1 : n, out); if (!found) out->len = 0; }
         if (!found) { if (path->up && path->up->kind == N_USE) return false; char room[128]; int k = snprintf(room, sizeof(room), "std::%.*s", (int)(len < 100 ? len : 100), first); Meaning m = library_path(room, (size_t)k); if (nothing(m)) return false; sb_push_len(out, room, (size_t)k); }
     }
@@ -771,7 +771,7 @@ static Node *local_name(Names *s, Node *at, const char *name, size_t len, Space 
         if (f) return f;
         if (n->kind == N_FN || n->kind == N_IMPL || n->kind == N_STRUCT || n->kind == N_ENUM || n->kind == N_TRAIT || n->kind == N_ALIAS) for (Node *k = n->first; k; k = k->next) if (k->kind == N_GENERIC && same_name(k, name, len) && ((sp & IN_TYPE) || k->type)) return k;
         if ((n->kind == N_TRAIT || n->kind == N_IMPL) && (sp & IN_TYPE) && came->kind == N_FN && 0) return NULL;
-        if (n->kind == N_BLOCK) {
+        if (n->kind == N_BLOCK && n->items) {
             Node *d = item_in(n, name, len, sp); if (d) return d;
             Meaning m = by_uses(s, mod, n, name, len, sp, 0); if (!nothing(m)) { *other = m; return NULL; }
         }

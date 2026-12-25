@@ -25,6 +25,7 @@ same races_all races.cl --schedules all
 same whole whole.cl
 same whole_300 whole.cl --schedules 300
 same clock clock.cl
+same seen_all seen.cl --schedules all --nocapture
 same small_all small.cl --skip t_chan --schedules all
 
 # The token repeats the failure, on its own.

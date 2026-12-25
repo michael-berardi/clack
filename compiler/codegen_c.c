@@ -100,6 +100,7 @@ typedef struct {
     bool dead;  /* after a `return` or `break`: nothing from here to the end of this C block is reached */
     struct OwnName *owned; size_t owned_cap;  /* the names of all methods of the program's types */
     bool sim;       /* a test program with simulated tests: sim_glue.h */
+    bool tries;     /* .. that calls try_lock or the like */
     bool own_glue;  /* some type has a `drop` or a `clone` of its own */
     bool tasks;     /* a panic may end a task and not the program */
     int keeps;      /* how many ClackKept this function has */
@@ -1246,7 +1247,7 @@ static Value reform(CG *g,Value x,Text t,Expr *e) {
         Text i=fresh(g),to=storage(g,elem(g,t));
         line(g,"%s = clack_vec_with_cap(sizeof(%s), %s.len);",out.code,to,x.code);
         line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",i,i,x.code,i); g->indent++;
-        line(g,"((%s *)%s.data)[%s.len++] = %s;",to,out.code,out.code,reform(g,val(elem(g,x.type),fmt(g,"((%s *)%s.data)[%s]",storage(g,elem(g,x.type)),x.code,i)),elem(g,t),e).code);
+        line(g,"((%s *)%s.data)[%s.len] = %s; ++%s.len;",to,out.code,out.code,reform(g,val(elem(g,x.type),fmt(g,"((%s *)%s.data)[%s]",storage(g,elem(g,x.type)),x.code,i)),elem(g,t),e).code,out.code);
         g->indent--; line(g,"}");
         track(g,val("Vec<u8>",out.code)); g->drops->tmp=true;  /* what is in there belongs to the list it is made from */
     } else error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
@@ -2385,6 +2386,7 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
         args=join_arg(g,args,v.code);
     }
     g->calls=true;
+    if (g->sim && fn->name && starts(last(fn->name),"try_") && g->fn->span.file_id!=g->p->library_file) g->tries|=eq(last(fn->name),"try_lock") || eq(last(fn->name),"try_read") || eq(last(fn->name),"try_write");
     if (g->sim && fn->is_extern_c && !fn->body && !starts(last(fn->name),"clack_")) line(g,"clack_sim_c_call(%s);",quote(g,fn->link_name?fn->link_name:last(fn->name)));
     if (backs) {
         Value r=tmp(g,ret_type(g,fn,owner),empty(ret_type(g,fn,owner))?NULL:fmt(g,"%s(%s)",symbol(g,fn,owner),args));
@@ -2835,7 +2837,7 @@ static Value vector_literal(CG *g,Expr *e,Text want) {
         Text i=fresh(g);
         line(g,"for (size_t %s = 0; %s < %s; ++%s) {",i,i,n.code,i); g->indent++;
         Value item=local(g,et,duplicate(g,et,a.code));
-        line(g,"((%s *)%s.data)[%s.len++] = %s;",storage(g,et),v.code,v.code,item.code);
+        line(g,"((%s *)%s.data)[%s.len] = %s; ++%s.len;",storage(g,et),v.code,v.code,item.code,v.code);
         g->indent--; line(g,"}");
     } else {
         v=tmp(g,t,e->arg_count?fmt(g,"clack_vec_with_cap(sizeof(%s), %d)",storage(g,et),e->arg_count):
@@ -2843,7 +2845,7 @@ static Value vector_literal(CG *g,Expr *e,Text want) {
         for (int i=0;i<e->arg_count;i++) {
         if (i) a=reading(g,e->args[i],et,true);
         if (!eq(a.type,et)) { error(g,e->span,"vector element type mismatch"); break; }
-        line(g,"((%s *)%s.data)[%s.len++] = %s;",storage(g,et),v.code,v.code,transfer(g,a).code);
+        line(g,"((%s *)%s.data)[%s.len] = %s; ++%s.len;",storage(g,et),v.code,v.code,transfer(g,a).code,v.code);
         }
     }
     return v;
@@ -3036,14 +3038,14 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
             struct Fill *f=g->fills; while (f && f->push!=e) f=f->next;
             if (f) { line(g,"%s[%s++] = %s;",f->out,f->at,v.code); return unit(); }
             line(g,"if (CLACK_UNLIKELY(%s.len >= %s.cap)) clack_vec_grow(&%s, sizeof(%s));",s,s,s,ct);
-            line(g,"((%s *)%s.data)[%s.len++] = %s;",ct,s,s,v.code);
+            line(g,"((%s *)%s.data)[%s.len] = %s; ++%s.len;",ct,s,s,v.code,s);  /* the value may read the length: C does not say which comes first in one statement */
         }
         else if (eq(n,"insert")) {
             Text at=local(g,"usize",a.code).code;
             if (!managed(g,v.type)) v=local(g,v.type,v.code);  /* it may be an element that moves */
             line(g,"clack_assert_cond(%s <= %s.len, \"insert index out of bounds\", %s);",at,s,loc(g,e));
             line(g,"if (%s.len >= %s.cap) clack_vec_grow(&%s, sizeof(%s));",s,s,s,ct);
-            line(g,"memmove((%s *)%s.data + %s + 1, (%s *)%s.data + %s, (%s.len++ - %s) * sizeof(%s));",ct,s,at,ct,s,at,s,at,ct);
+            line(g,"memmove((%s *)%s.data + %s + 1, (%s *)%s.data + %s, (%s.len - %s) * sizeof(%s)); ++%s.len;",ct,s,at,ct,s,at,s,at,ct,s);
             line(g,"((%s *)%s.data)[%s] = %s;",ct,s,at,v.code);
         }
         else line(g,"((%s *)%s.data)[clack_bounds_check(%s, %s.len, %s)] = %s;",ct,s,a.code,s,loc(g,e),v.code);
@@ -4925,7 +4927,8 @@ static bool narrow_begin(CG *g,struct Tally *until,Text type,Text i,Text from,Te
     if (g->tallies==until) return false;
     Text stop=fresh(g);
     line(g,"for (%s %s = %s; %s < %s;) {",type,i,from,i,end); g->indent++;
-    line(g,"%s %s = %s - %s > %d ? %s + %d : %s;",type,stop,end,i,ROUNDS_OF_BYTES,i,ROUNDS_OF_BYTES,end);
+    Text wide=strstr(type,"128")?"unsigned __int128":"uint64_t";  /* from the lowest number to the highest is more than the type itself holds */
+    line(g,"%s %s = (%s)%s - (%s)%s > %d ? %s + %d : %s;",type,stop,wide,end,wide,i,ROUNDS_OF_BYTES,i,ROUNDS_OF_BYTES,end);
     for (struct Tally *t=g->tallies;t!=until;t=t->next) { t->all=t->count; t->count=fresh(g); line(g,"uint8_t %s = 0;",t->count); }
     line(g,"for (; %s < %s; ++%s) {",i,stop,i);
     return true;
@@ -5021,7 +5024,7 @@ static Value entries(CG *g,Expr *it,Value m) {
     line(g,"ClackMapEntry *%s = %s ? %s[%s] : clack_map_entry(&%s, %s); if (!%s->key.data) continue;",ep,ord,ord,i,s,i,ep);
     Drop *mark=g->drops;
     Text key=duplicate(g,"String",fmt(g,"%s->key",ep)),held=duplicate(g,et,fmt(g,"(*CLACK_MAP_VAL(%s, %s))",ep,storage(g,et)));
-    line(g,"((%s *)%s.data)[%s.len++] = (%s){ %s, %s };",storage(g,one),out.code,out.code,storage(g,one),key,held);
+    line(g,"((%s *)%s.data)[%s.len] = (%s){ %s, %s }; ++%s.len;",storage(g,one),out.code,out.code,storage(g,one),key,held,out.code);
     leave(g,mark); g->indent--; line(g,"}");
     line(g,"clack_free(%s);",ord);
     return out;
@@ -5048,6 +5051,13 @@ static bool binds_mut(const Pattern *p) {
     for (int i=0;i<p->sub_count;i++) if (binds_mut(p->subpats[i])) return true;
     return false;
 }
+/* Whether something in e may change what a name of the pattern stands for. */
+static bool changes_bound(CG *g,const Pattern *p,Expr *e) {
+    if (!p) return false;
+    if (p->name && changes(g,e,&(Watch){p->name,false,false},false)) return true;
+    for (int i=0;i<p->sub_count;i++) if (changes_bound(g,p->subpats[i],e)) return true;
+    return false;
+}
 /* Whether the entries of the map can be seen where they are: the loop changes neither the map nor what it is given of it, nor takes that. */
 static bool entries_stand(CG *g,Expr *e,Expr *it,Value v) {
     if (!e->for_var || g->whole || g->fn->generic_count || v.movable || lent_mut(it,v)) return false;
@@ -5059,7 +5069,7 @@ static bool entries_stand(CG *g,Expr *e,Expr *it,Value v) {
     int from=0;
     Stmt *first=body->stmt_count?body->stmts[0]:NULL;
     if (first && first->let_pat && first->let_init && first->let_init->kind==EXPR_IDENT && eq(last(path(g,first->let_init)),e->for_var)) {  /* `for (k, v) in &m` */
-        if (binds_mut(first->let_pat)) return false;
+        if (binds_mut(first->let_pat) || changes_bound(g,first->let_pat,body)) return false;
         from=1;
     }
     for (int i=from;i<body->stmt_count;i++) if (changes(g,body->stmts[i]->let_init,&one,true) || changes(g,body->stmts[i]->expr,&one,true)) return false;

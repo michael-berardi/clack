@@ -58,12 +58,13 @@ struct LspFile;
 typedef struct Node {
     NodeKind kind;
     uint32_t start, end, name, name_end;     /* byte offsets; name == name_end: it has none */
+    uint32_t tall;                           /* how many are below it, one in the other */
     struct Node *first, *last, *next, *up;   /* everything in it, in the order of the text */
     struct Node *type, *value, *body, *on;   /* some of those by what they are for: `let` pattern: on; receiver, callee, scrutinee: on */
     struct LspFile *file;                    /* of N_FILE and items */
     TokenKind op;                            /* unary, binary, literal; of a ref `mut` */
     uint32_t doc, doc_end;                   /* of an item, field or variant: the comment before it */
-    bool pub, self, is_mut, unread, is_async, is_unsafe, is_test, by_ref, star, inner_star;
+    bool pub, self, is_mut, unread, is_async, is_unsafe, is_test, by_ref, star, inner_star, items;  /* items: a block with some of its own */
     bool gate;                               /* of a `use` with a `*`: what it names is being looked for. When that is known, `value` or `body` has it, and `doc` for which module tree */
 } Node;
 

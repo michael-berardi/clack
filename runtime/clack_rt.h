@@ -869,6 +869,17 @@ ClackString clack_path_stem(ClackString p);
 /* ---- Environment & Process ---- */
 void clack_rt_init(int argc, char **argv);
 extern bool clack_heap_system;
+/* The program may be built with a sanitizer though this library is not: it has to see every block. */
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define CLACK_WATCHED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#define CLACK_WATCHED 1
+#endif
+#endif
+#ifdef CLACK_WATCHED
+__attribute__((constructor)) static void clack_heap_is_watched(void) { clack_heap_system = true; }
+#endif
 void clack_rt_early(int argc, char **argv);  /* what clack_rt_init does, before main */
 ClackVec clack_env_args(void);
 bool clack_env_var(ClackString key, ClackString *out);

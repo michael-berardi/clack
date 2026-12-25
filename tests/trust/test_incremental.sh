@@ -93,6 +93,76 @@ edit words.cl "let mut best = 0;" "let best = 0;"; says 1 "words.cl:4" "a fault 
 edit words.cl "let best = 0;" "let mut best = 0;"; says 0 "" "and it is gone"
 edit words.cl "fn pick(all" "fn pick(zq: i64, all"; says 1 "words.cl:5" "another parameter there"
 edit words.cl "fn pick(zq: i64, all" "fn pick(all"; says 0 "" "and it is gone, too"
+# A variable has the name of what it is made with.
+one() { printf '%s\n' "$2" > "$P/src/main.cl"; says 0 "" "$1: before"; printf '%s\n' "$3" > "$P/src/main.cl"; says "$4" "" "$1"; }
+one "let total = total(3)" 'fn total(a: i64) -> i64 { a + 1 }
+fn main() { let total = total(3); println!("{}", total); }' 'fn total(a: String) -> i64 { a.len() as i64 }
+fn main() { let total = total(3); println!("{}", total); }' 1
+one "let P(a, b) = P(1, 2)" 'struct P(i64, i64);
+fn main() { let P(a, b) = P(1, 2); println!("{} {}", a, b); }' 'struct P(i64, String);
+fn main() { let P(a, b) = P(1, 2); println!("{} {}", a, b); }' 1
+one "after the block of the variable" 'const total: i64 = 1;
+fn main() { { let total = 2; println!("{}", total); } let n: i64 = total; println!("{}", n); }' 'const total: bool = true;
+fn main() { { let total = 2; println!("{}", total); } let n: i64 = total; println!("{}", n); }' 1
+one "for total in 0..total()" 'fn total() -> i64 { 3 }
+fn main() { for total in 0..total() { println!("{}", total); } }' 'fn total() -> bool { true }
+fn main() { for total in 0..total() { println!("{}", total); } }' 1
+one "a function in the function" 'fn total() -> i64 { 3 }
+fn main() { let total = 1; fn inner() -> i64 { total() } println!("{} {}", total, inner()); }' 'fn total() -> bool { true }
+fn main() { let total = 1; fn inner() -> i64 { total() } println!("{} {}", total, inner()); }' 1
+one "what + gives" 'use std::ops::Add;
+struct V { a: i64 }
+fn mk() -> V { V { a: 1 } }
+impl Add for V { type Output = i64; fn add(self, o: V) -> i64 { self.a + o.a } }
+fn main() { let x: i64 = mk() + mk(); println!("{}", x); }' 'use std::ops::Add;
+struct V { a: i64 }
+fn mk() -> V { V { a: 1 } }
+impl Add for V { type Output = String; fn add(self, o: V) -> String { format!("{}", self.a + o.a) } }
+fn main() { let x: i64 = mk() + mk(); println!("{}", x); }' 1
+one "what deref_mut gives" 'use std::ops::{Deref, DerefMut};
+struct G { v: Vec<i64> }
+impl Deref for G { type Target = Vec<i64>; fn deref(&self) -> &Vec<i64> { &self.v } }
+impl DerefMut for G { fn deref_mut(&mut self) -> &mut Vec<i64> { &mut self.v } }
+fn main() { let mut g = G { v: vec![1] }; g.push(4); println!("{}", g.len()); }' 'use std::ops::{Deref, DerefMut};
+struct G { v: Vec<i64> }
+impl Deref for G { type Target = Vec<i64>; fn deref(&self) -> &Vec<i64> { &self.v } }
+impl DerefMut for G { fn deref_mut(&mut self) -> &Vec<i64> { &mut self.v } }
+fn main() { let mut g = G { v: vec![1] }; g.push(4); println!("{}", g.len()); }' 1
+one "a trait asks for another result" 'trait O { fn notify(&self, e: i64) -> i64; }
+struct L { p: i64 }
+impl O for L { fn notify(&self, e: i64) -> i64 { self.p + e } }
+fn main() { let l = L { p: 1 }; println!("{}", l.p); }' 'trait O { fn notify(&self, e: i64) -> String; }
+struct L { p: i64 }
+impl O for L { fn notify(&self, e: i64) -> i64 { self.p + e } }
+fn main() { let l = L { p: 1 }; println!("{}", l.p); }' 1
+one "a trait asks for one more" 'trait O { fn notify(&self, e: i64) -> i64; }
+struct L { p: i64 }
+impl O for L { fn notify(&self, e: i64) -> i64 { self.p + e } }
+fn main() { let l = L { p: 1 }; println!("{}", l.p); }' 'trait O { fn notify(&self, e: i64) -> i64; fn more(&self) -> i64; }
+struct L { p: i64 }
+impl O for L { fn notify(&self, e: i64) -> i64 { self.p + e } }
+fn main() { let l = L { p: 1 }; println!("{}", l.p); }' 1
+one "an impl has one less" 'trait O { fn notify(&self, e: i64) -> i64; fn b(&self) -> i64; }
+struct L { p: i64 }
+impl O for L { fn notify(&self, e: i64) -> i64 { self.p + e }
+ fn b(&self) -> i64 { 1 } }
+fn main() { let l = L { p: 1 }; println!("{}", l.p); }' 'trait O { fn notify(&self, e: i64) -> i64; fn b(&self) -> i64; }
+struct L { p: i64 }
+impl O for L { fn notify(&self, e: i64) -> i64 { self.p + e }
+ }
+fn main() { let l = L { p: 1 }; println!("{}", l.p); }' 1
+one "no Copy any more" '#[derive(Clone, Copy)]
+struct V { a: i64 }
+fn mk() -> V { V { a: 1 } }
+fn main() { let a = mk(); let b = a; println!("{} {}", a.a, b.a); }' 'struct V { a: i64 }
+fn mk() -> V { V { a: 1 } }
+fn main() { let a = mk(); let b = a; println!("{} {}", a.a, b.a); }' 1
+one "what passes when every type is worked out" 'struct Meters(f64);
+fn far(m: &Meters) -> bool { m.0 > 10.0 }
+fn main() { println!("{}", far(&Meters(12.5))); }' 'struct Meters(f64);
+fn far(m: Meters) -> bool { m.0 > 10.0 }
+fn main() { println!("{}", far(&Meters(12.5))); }' 0
+fresh
 # Random edits, against a check of everything.
 for p in datetime sqlite pty; do
   python3 "$HERE/edits.py" "$CLACK" "$PWD/library/$p" 5 60 "$WORK/e" > "$WORK/out" 2>&1 || { cut -c1-900 "$WORK/out"; echo "FAIL edits of $p"; exit 1; }

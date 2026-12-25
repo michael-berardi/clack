@@ -337,7 +337,7 @@ def check(job, skip=()):
         out = path[:-3]
         made = subprocess.run([clack, 'build', '--no-cache', *flags, '-o', out, path], capture_output=True, text=True, env=e)
         if made.returncode:
-            if not flags and 'CC' not in e and 'error[CL' in made.stderr: return seed, 'refused', made.stderr.split('\n')[0]
+            if not flags and e is env and 'error[CL' in made.stderr: return seed, 'refused', made.stderr.split('\n')[0]
             return seed, 'BAD', f'does not build {flags}: {made.stderr[:600]}'
         ran = subprocess.run([out], capture_output=True, text=True, env=e, errors='replace')
         if ran.stdout != want or ran.returncode or ran.stderr:

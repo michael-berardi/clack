@@ -93,7 +93,7 @@ void lsp_scan(const char *s, uint32_t from, uint32_t to, bool comments, Toks *ou
 /* ---- the reader ---- */
 typedef struct Word { uint32_t start, end, doc, doc_end; TokenKind kind; } Word;
 typedef struct P { LspFile *f; const char *s; Word *v; int n, i, deep; bool split; } P;
-enum { DEEPEST = 160 };
+enum { DEEPEST = 160, TALLEST = 2000 };
 
 static TokenKind ahead(const P *p, int k) { return p->i + k < p->n ? p->v[p->i + k].kind : TOK_EOF; }
 static TokenKind now(const P *p) { return ahead(p, 0); }
@@ -110,6 +110,7 @@ static Node *hold(Node *in, Node *n) {
     if (!n) return NULL;
     n->up = in; n->next = NULL;
     if (in->last) in->last->next = n; else in->first = n;
+    if (in->tall <= n->tall) in->tall = n->tall + 1;
     in->last = n; return n;
 }
 static Node *done(P *p, Node *n) { uint32_t e = before(p); n->end = e > n->start ? e : n->start; return n; }
@@ -534,6 +535,8 @@ static Node *around(P *p, NodeKind k, Node *left) { Node *n = node(p, k, left->s
 static Node *expr_from(P *p, Node *left, int least, bool literal) {
     for (;;) {
         TokenKind k = now(p); Node *n;
+        /* `a.b().b()..`, `1 + 1 + ..`: each step is around the one before, and who looks at the tree goes down all of them */
+        if (left->tall > TALLEST) { uint32_t end = left->end; left = node(p, N_LIT, left->start); left->end = end; }
         if (k == TOK_DOT) {
             ++p->i;
             if (is_word(p, 0, "await") && ahead(p, 1) != TOK_LPAREN) { n = around(p, N_AWAIT, left); named(n, word(p)); ++p->i; left = done(p, n); continue; }
@@ -599,7 +602,8 @@ static void statements(P *p, Node *n) {
             if (eat(p, TOK_EQ)) l->value = hold(l, expr(p, 0, true));
             if (eat(p, TOK_ELSE) && now(p) == TOK_LBRACE) l->body = hold(l, block(p));
             eat(p, TOK_SEMI); hold(n, done(p, l));
-        } else if (!item(p, n, false)) {
+        } else if (item(p, n, false)) n->items = true;
+        else {
             if (now(p) == TOK_HASH && (ahead(p, 1) == TOK_LBRACKET || ahead(p, 1) == TOK_BANG)) { ++p->i; eat(p, TOK_BANG); skip(p); continue; }
             Node *e = prefix(p, true);
             if (!stands_alone(e) || now(p) == TOK_DOT || now(p) == TOK_QUESTION) e = expr_from(p, e, 0, true);

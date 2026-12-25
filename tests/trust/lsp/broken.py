@@ -38,6 +38,18 @@ for n, f in enumerate(files):
         print(f"FAIL {f}, round {round}, at {at}: {e!r}")
         sys.exit(1)
     s.close(u)
+# Long chains: what is around the one before, 20000 times.
+for i, (before, link) in enumerate([("a", ".b()"), ("1", " + 1"), ("f", "()"), ("a", "?"), ("a", "[0]"), ("1", " as i64"), ("if a {1}", " else if a {1}"), ("", "-"), ("", "("), ("", "|x| "), ("", "a::<")]):
+    text = "fn main() { let x = " + before + link * 20000 + "; }"
+    u = s.open(f"{folder}/broken/long{i}/main.cl", text)
+    try:
+        for m in wholes:
+            s.of(m, u, range={"start": position(text, 0), "end": position(text, len(text))}, positions=[position(text, 30)], context={"diagnostics": []})
+        s.at("hover", u, 30)
+    except (Gone, OSError, TimeoutError) as e:
+        print(f"FAIL a chain of {link!r}: {e!r}")
+        sys.exit(1)
+    s.close(u)
 for x in stopped:
     print(f"FAIL the compiler stopped on a broken version of {x}; the server went on")
 print(("FAIL " if bad else "ok   ") + f"{texts} broken versions of {len(files)} files, {asked} requests: the server answered them all")

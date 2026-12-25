@@ -58,3 +58,8 @@ extern "C" {
     drop(tx);
     t.join().unwrap()
 }
+/* `room` and `put` are names that the loader has itself, and `d0` is one it once gave its own copies. */
+#[no_mangle] pub extern "C" fn named(room: &str, put: &[f64], d0: i32, own: i32) -> f64 { room.len() as f64 + put.iter().sum::<f64>() + d0 as f64 + own as f64 }
+/* The host may call back in there while it has the list, and the memory may grow. */
+#[no_mangle] pub extern "C" fn filled() -> f64 { let mut f = vec![1.0, 2.0]; unsafe { host_fill(&mut f); } f[1] }
+#[no_mangle] pub extern "C" fn more_memory(n: i32) -> i32 { let v = vec![1u8; n as usize]; v.len() as i32 }

@@ -489,15 +489,13 @@ static bool analyze_as_written(Build *b) {
 /* Most small programs do without the stage that works out every type (generic.c), and are built faster for it. One where a type is not known
  * without it, or a method that is written in Clack is called on something nobody took for a text, goes through it after all. If that finds
  * fault, too, what was said first stands. */
+bool clack_about_types(const char *code) { return eq(code, "CL3003") || eq(code, "CL3009") || eq(code, "CL6001"); }
 static bool once_more(Build *b, DiagList *was) {
-    static const char *const about_types[] = {"CL3003", "CL3009", "CL6001"};
     if (b->whole || b->sema.whole) return false;
     const char *first = NULL;
     for (int i = 0; i < b->diags.count && !first; ++i) if (b->diags.items[i].level == DIAG_ERROR) first = b->diags.items[i].code;
     if (!first) return false;  /* it did not get as far as the types: there is no such file */
-    bool types = false;
-    for (size_t i = 0; i < COUNT(about_types); ++i) types |= eq(first, about_types[i]);
-    if (!types) return false;
+    if (!clack_about_types(first)) return false;
     *was = b->diags; diag_init(&b->diags);
     b->sema = (SemaProgram){0}; b->mir = (MirProgram){0}; b->proofs = (VerifyReport){0}; b->whole = true;
     return true;
@@ -525,6 +523,10 @@ static bool wasm_ready(Build *b) {
         complain("the module would have no function for its host; write `#[no_mangle] pub extern \"C\" fn ..`, or build a program with `main` for wasm32-wasi", b->project.entry); return false;
     }
     if (!loader) return true;
+    static const char *const taken[] = {"instance", "then"};
+    for (int i = 0; i < 2; ++i) if (strstr(told, concat(a, "module\t", concat(a, taken[i], "\t")))) {
+        complain(i ? "a function `then` makes a promise of what the loader gives; give it another name with #[export_name = \"..\"]" : "the loader gives the module itself as `instance`; give the function another name with #[export_name = \"..\"]", loader); return false;
+    }
     if (!eq(b->project.crate, "cdylib")) { complain("--emit-loader is for a module of functions (wasm32-unknown-unknown); a program is started by its host", loader); return false; }
     const char *ext = extension(loader), *wasm = basename_of(b->output);
     if (!eq(ext, ".mjs") && !eq(ext, ".js")) { complain("the loader is JavaScript, so its name ends in .mjs or .js", loader); return false; }

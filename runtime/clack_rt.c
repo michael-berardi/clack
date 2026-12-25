@@ -220,6 +220,13 @@ void clack_panic(const char *msg, const char *file, int line) {
 }
 #endif
 
+/* What was printed before is seen: abort() writes it out on a Mac, but not with glibc or musl. Not if a thread is busy printing: this one may be it. */
+static CLACK_NORETURN void stop_here(void) {
+#if !defined(_WIN32) && !defined(__wasm__)
+    if (!ftrylockfile(stdout)) { fflush(stdout); funlockfile(stdout); }
+#endif
+    abort();
+}
 /* Says it, and ends the task or the program. The message is its own, from malloc. */
 static CLACK_NORETURN void stop_with(char *message, const char *file, int line) {
     fprintf(stderr, "%s:%d: panic: %s\n", file ? file : "<unknown>", line, message);
@@ -237,7 +244,7 @@ static CLACK_NORETURN void stop_with(char *message, const char *file, int line) 
 #endif
     fflush(stderr);
     if (clack_stop_ops) clack_stop_ops->panicked(message);
-    abort();
+    stop_here();
 }
 
 void clack_panic_len(const char *msg, size_t n, const char *file, int line) {
@@ -305,7 +312,7 @@ void clack_panic_fmt(const char *file, int line, const char *fmt, ...) {
 void clack_fatal(const char *msg) {
     fprintf(stderr, "fatal: %s\n", msg);
     fflush(stderr);
-    abort();
+    stop_here();
 }
 
 void clack_panic_index(size_t idx, size_t len, const char *file, int line) {
@@ -372,16 +379,17 @@ typedef struct HeapPage {
     HeapBlock *sent __attribute__((aligned(64)));  /* atomic: what other threads gave back */
 } HeapPage;
 typedef struct Heap { HeapPage *page[HEAP_SIZES], *full[HEAP_SIZES], *full_end[HEAP_SIZES]; } Heap;
-static struct { char *base; size_t made; HeapPage *empty, *left; uint32_t kept; bool locked; } heap_all;
+static struct { char *base; size_t made; HeapPage *empty, *left[HEAP_SIZES]; uint32_t kept; bool locked; } heap_all;
 static HeapPage heap_none;                /* stands where there is no page: it has nothing ready */
 static Heap heap_gone;                    /* of a thread that has ended */
+static Heap heap_left;                    /* owns the pages that ended threads left: no thread has it, not even one that has no heap yet */
 #define HEAP_NONE ((uintptr_t)1 << 63)    /* no address is in the range from here */
 static uintptr_t heap_base = HEAP_NONE;   /* atomic */
 static pthread_once_t heap_once = PTHREAD_ONCE_INIT;
 static pthread_key_t heap_key;
 #if defined(__APPLE__) && defined(__aarch64__)
 /* What pthread_getspecific does. heap_begin looks whether it does. */
-static inline Heap *heap_mine(void) { uintptr_t at; __asm__("mrs %0, tpidrro_el0" : "=r"(at)); return ((Heap **)at)[heap_key]; }
+static inline Heap *heap_mine(void) { uintptr_t at; __asm__("mrs %0, tpidrro_el0" : "=r"(at)); return ((Heap **)(at & ~(uintptr_t)7))[heap_key]; }  /* the low bits said which processor it is, once */
 #define heap_mine_is(h) ((void)0)
 #else
 static _Thread_local Heap *heap_here;
@@ -428,25 +436,17 @@ static void heap_end(void *of) {
         heap_collect(p);
         if (!p->used) { heap_empty(p); continue; }
         heap_lock();
-        __atomic_store_n(&p->owner, NULL, __ATOMIC_RELEASE);
-        p->next = heap_all.left; heap_all.left = p;
+        __atomic_store_n(&p->owner, &heap_left, __ATOMIC_RELEASE);
+        p->next = heap_all.left[c]; heap_all.left[c] = p;
         heap_unlock();
     }
     free(h);
 }
-/* The program may be built with a sanitizer though this library is not: it has to see every block. */
-#if defined(__APPLE__)
-#include <dlfcn.h>
-static bool heap_watched(void) { return dlsym(RTLD_DEFAULT, "__asan_init") || dlsym(RTLD_DEFAULT, "__tsan_init") || dlsym(RTLD_DEFAULT, "__msan_init"); }
-#else
-extern void __asan_init(void) __attribute__((weak)); extern void __tsan_init(void) __attribute__((weak)); extern void __msan_init(void) __attribute__((weak));
-static bool heap_watched(void) { return __asan_init || __tsan_init || __msan_init; }
-#endif
 static void heap_begin(void) {
     static const char *const watched[] = {"CLACK_SYSTEM_MALLOC", "MallocStackLogging", "MallocStackLoggingNoCompact", "MallocScribble", "MallocGuardEdges", "MALLOC_CHECK_", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"};
     if (pthread_key_create(&heap_key, heap_end)) return;
     for (size_t i = 0; i < sizeof watched / sizeof *watched; ++i) if (getenv(watched[i])) return;
-    if (clack_heap_system || heap_watched()) return;
+    if (clack_heap_system) return;
 #if defined(__APPLE__) && defined(__aarch64__)
     if (pthread_setspecific(heap_key, &heap_gone) || heap_mine() != &heap_gone || pthread_setspecific(heap_key, NULL) || heap_mine()) return;
 #endif
@@ -470,14 +470,8 @@ static void heap_ready(HeapPage *p) {  /* some that were never taken: not all at
 /* A page of this size for this thread: one that a thread left, an empty one, or a new one. */
 static HeapPage *heap_get(Heap *h, uint32_t size) {
     heap_lock();
-    HeapPage *p = NULL;
-    int seen = 0;
-    for (HeapPage **at = &heap_all.left; *at && seen < 16; ++seen) {
-        HeapPage *l = *at;
-        if (l->size == size) { *at = l->next; p = l; __atomic_store_n(&p->owner, h, __ATOMIC_RELAXED); break; }
-        at = &l->next;
-    }
-    if (p) { heap_unlock(); p->next = p->prev = NULL; heap_collect(p); return p; }
+    HeapPage *p = heap_all.left[size / 16];
+    if (p) { heap_all.left[size / 16] = p->next; __atomic_store_n(&p->owner, h, __ATOMIC_RELAXED); heap_unlock(); p->next = p->prev = NULL; heap_collect(p); return p; }
     if ((p = heap_all.empty)) { heap_all.empty = p->next; heap_all.kept -= p->size; }
     else if (heap_all.made < HEAP_RANGE / HEAP_PAGE) p = (HeapPage *)(void *)(heap_all.base + HEAP_PAGE * heap_all.made++);
     heap_unlock();
@@ -2245,7 +2239,7 @@ static inline void slot_take(ClackMap *m, size_t slot, uint64_t hash, size_t ent
 
 /* Where the key begins in the block, and whether the block is in the entry. */
 static inline size_t map_head(const ClackMap *m) { return (m->val_size + 7) & ~(size_t)7; }
-static inline bool map_here(const ClackMap *m, size_t key_len) { return key_len < 24 && map_head(m) + key_len < 24; }
+static inline bool map_here(const ClackMap *m, size_t key_len) { return m->val_size < 16 /* an i128 needs an address that `here` does not have */ && key_len < 24 && map_head(m) + key_len < 24; }
 static inline void *map_val(const ClackMap *m, const ClackMapEntry *e) { return e->key.data - map_head(m); }
 /* The entry comes to `to`, where none is, or none that counts. */
 static inline void map_move(const ClackMap *m, ClackMapEntry *to, const ClackMapEntry *e) {
@@ -2817,6 +2811,7 @@ typedef struct {
     size_t top, room;
     uint64_t word[64];  /* of `seen`: their first 8 bytes */
     JsonKey seen[64];   /* keys that were read lately: the same ones come again and again, and one text serves for all */
+    size_t evicted;     /* names that gave their place to another: one of them may come again and is not noticed */
     uint8_t after[64], last;  /* and mostly in the same order: which one came after each, and the last one */
 } JsonParser;
 
@@ -2978,7 +2973,7 @@ static inline const char *json_name(JsonParser *p, const char *at, JsonKey *out,
     else memcpy(&word, out->text, out->len);
     size_t slot = (size_t)((word ^ out->len) * UINT64_C(0x9E3779B97F4A7C15) >> 58);
     for (int tries = 0; p->seen[slot].text && (p->word[slot] != word || p->seen[slot].len != out->len || (out->len > 8 && !same_short(p->seen[slot].text, out->text, out->len))); ++tries) {
-        if (tries == 4) { p->seen[slot].text = NULL; break; }  /* there are many: this one takes the place of another */
+        if (tries == 4) { p->seen[slot].text = NULL; ++p->evicted; break; }  /* there are many: this one takes the place of another */
         slot = (slot + 1) % 64;
     }
     JsonKey *seen = &p->seen[slot];
@@ -3107,7 +3102,7 @@ static __attribute__((noinline)) const char *json_holder(JsonParser *p, const ch
     const char *end = p->s + p->n;
     bool object = *at == '{';
     char close = object ? '}' : ']';
-    size_t from = p->top;
+    size_t from = p->top, evicted = p->evicted;
     uint64_t names = 0;
     bool twice = false;
     *v = (ClackJson){.kind = object ? CLACK_JSON_OBJECT : CLACK_JSON_ARRAY, .flat = 1};
@@ -3135,7 +3130,7 @@ static __attribute__((noinline)) const char *json_holder(JsonParser *p, const ch
         at = json_skip(at + 1, end);
         if (at < end && *at == close) return json_bad(p, at, "trailing comma");
     }
-    json_close(p, v, from, twice);
+    json_close(p, v, from, twice || evicted != p->evicted);
     return at;
 }
 
