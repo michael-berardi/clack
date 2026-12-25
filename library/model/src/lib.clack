@@ -1,0 +1,1184 @@
+//! Checks a design before and beside the code: write the states and the actions as a `Model`, and see every state that can be reached.
+use std::fmt::{self, Debug, Display, Formatter};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
+
+/// What an action is owed. `Weak(g)`: if some action of group `g` can always happen from some point on, one of them does.
+/// `Strong(g)`: if one can happen again and again, one of them does. Groups are numbers below 64, one for each process for
+/// example, and a group is owed the same by all of its actions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fair { No, Weak(u32), Strong(u32) }
+
+/// A design as states and actions. `step` must give the same result every time.
+pub trait Model {
+    type State: Clone + Eq + Hash + Debug;
+    type Action: Clone + Debug;
+    /// The states it can begin in.
+    fn init(&self) -> Vec<Self::State>;
+    /// Adds what can happen in `s` to `out`.
+    fn actions(&self, s: &Self::State, out: &mut Vec<Self::Action>);
+    /// The state after `a`, or None if it cannot happen in `s` after all.
+    fn step(&self, s: &Self::State, a: &Self::Action) -> Option<Self::State>;
+    /// What is true in every state. The text says what is wrong.
+    fn check(&self, s: &Self::State) -> Result<(), String> { Ok(()) }
+    /// Whether nothing more has to happen in `s`. Elsewhere a state without actions is a deadlock.
+    fn is_end(&self, s: &Self::State) -> bool { false }
+    /// One of all states that are the same as `s` but for names, always the same one. Used with `Search::symmetry`.
+    fn canonical(&self, s: &Self::State) -> Self::State { s.clone() }
+    /// What a scheduler owes this action. Matters to `lives` alone.
+    fn fair(&self, a: &Self::Action) -> Fair { Fair::No }
+}
+
+/// How far `explore` goes. `Search::all()` has no limit.
+#[derive(Clone, Debug)]
+pub struct Search {
+    pub max_states: usize,
+    pub max_depth: usize,
+    /// Whether a state without actions that is not an end is a failure.
+    pub deadlock: bool,
+    /// Keeps one state of those that `canonical` says are the same.
+    pub symmetry: bool,
+    /// On how many states, one by one, it is checked that `canonical` changes nothing that matters.
+    pub symmetry_states: usize,
+}
+
+impl Search {
+    pub fn all() -> Search { Search { max_states: 4294967294, max_depth: 4294967294, deadlock: true, symmetry: false, symmetry_states: 1000000 } }
+    pub fn states(n: usize) -> Search { let mut s = Search::all(); s.max_states = n.min(4294967294); s }
+    pub fn depth(n: usize) -> Search { let mut s = Search::all(); s.max_depth = n; s }
+    pub fn folded() -> Search { let mut s = Search::all(); s.symmetry = true; s }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Stats { pub states: usize, pub edges: u64, pub depth: usize }
+
+/// Why a check stopped before it had seen everything.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Limit { States, Depth, Symmetry }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind { Check, Deadlock, Symmetry, Liveness, Implementation }
+
+/// A run that shows what is wrong: a state, and what happens from there. With `again`, all from that step on repeats for ever.
+#[derive(Clone, Debug)]
+pub struct Trace<S, A> { pub kind: Kind, pub why: String, pub start: S, pub steps: Vec<(A, S)>, pub again: Option<usize> }
+
+/// Only `Proved` says that every state was seen.
+#[derive(Clone, Debug)]
+pub enum Verdict<S, A> {
+    Proved(Stats),
+    Bounded(Stats, Limit),
+    /// Runs by chance: evidence, never a proof.
+    Sampled { runs: usize, steps: usize },
+    Broken(Trace<S, A>),
+    Unknown(String),
+}
+
+impl<S: Debug, A: Debug> Display for Trace<S, A> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        writeln!(f, "{}", self.why)?;
+        writeln!(f, "     0  {:?}", self.start)?;
+        let mut i = 0;
+        while i < self.steps.len() {
+            if self.again == Some(i) { writeln!(f, "        ---- from here on again and again")?; }
+            let (a, s) = &self.steps[i];
+            writeln!(f, "  {:>4}  {:?}  ->  {:?}", i + 1, a, s)?;
+            i += 1;
+        }
+        if self.again == Some(i) { writeln!(f, "        ---- and nothing more happens")?; }
+        Ok(())
+    }
+}
+
+impl<S: Debug, A: Debug> Display for Verdict<S, A> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        match self {
+            Verdict::Proved(n) => write!(f, "proved: {} states, {} steps between them, {} deep", n.states, n.edges, n.depth),
+            Verdict::Bounded(n, why) => write!(f, "not proved, nothing wrong in {} states, {} deep: {}", n.states, n.depth, match why {
+                Limit::States => "stopped at max_states",
+                Limit::Depth => "stopped at max_depth",
+                Limit::Symmetry => "`canonical` was checked on the first symmetry_states states only",
+            }),
+            Verdict::Sampled { runs, steps } => write!(f, "nothing wrong in {} runs of {} steps in all, which proves nothing", runs, steps),
+            Verdict::Broken(t) => write!(f, "{}", t),
+            Verdict::Unknown(why) => write!(f, "unknown: {}", why),
+        }
+    }
+}
+
+impl<S: Debug, A: Debug> Verdict<S, A> {
+    pub fn is_proved(&self) -> bool { match self { Verdict::Proved(_) => true, _ => false } }
+    pub fn is_broken(&self) -> bool { match self { Verdict::Broken(_) => true, _ => false } }
+    /// For tests: panics with the counterexample unless it is proved.
+    pub fn must_hold(&self) { if !self.is_proved() { panic!("{}", self); } }
+    /// For tests of a model that is broken on purpose: panics unless it fails with `part` in what is wrong.
+    pub fn must_break(&self, part: &str) {
+        match self {
+            Verdict::Broken(t) => if !t.why.contains(part) { panic!("broken, but not for `{}`: {}", part, t); },
+            _ => panic!("this should be broken: {}", self),
+        }
+    }
+}
+
+/// Checks that each broken model is caught, or names those that are not. A check that never fails says nothing.
+pub fn all_break<S: Debug, A: Debug>(mutants: &[(&str, Verdict<S, A>)]) -> Result<usize, String> {
+    let mut kept: Vec<String> = Vec::new();
+    for (name, v) in mutants { if !v.is_broken() { kept.push(format!("{} ({})", name, v)); } }
+    if kept.is_empty() { Ok(mutants.len()) } else { Err(format!("not caught: {}", kept.join(", "))) }
+}
+
+/* ---- States by number ---- */
+struct Fast { h: u64 }
+impl Fast { fn add(&mut self, x: u64) { self.h = (self.h.rotate_left(26) ^ x).wrapping_mul(0x9e3779b97f4a7c15); } }
+impl Hasher for Fast {
+    fn finish(&self) -> u64 { let h = (self.h ^ (self.h >> 32)).wrapping_mul(0xd6e8feb86659fd93); h ^ (h >> 32) }
+    fn write(&mut self, b: &[u8]) { for x in b { self.add(*x as u64); } }
+    fn write_u8(&mut self, x: u8) { self.add(x as u64); }
+    fn write_u32(&mut self, x: u32) { self.add(x as u64); }
+    fn write_u64(&mut self, x: u64) { self.add(x); }
+}
+fn hash_of<S: Hash>(s: &S) -> u32 { let mut h = Fast { h: 0x243f6a8885a308d3 }; s.hash(&mut h); h.finish() as u32 }
+
+/// Where each state is, by its hash: 32 bits of that and 1 + its number. Two states are the same only when `==` says so.
+struct Table { slot: Vec<u64>, used: usize }
+impl Table {
+    fn new() -> Table { Table { slot: vec![0u64; 1024], used: 0 } }
+    fn look<S: Eq>(&self, all: &Vec<S>, s: &S, hash: u32) -> Option<u32> {
+        let mask = self.slot.len() - 1;
+        let mut at = hash as usize & mask;
+        loop {
+            let v = self.slot[at];
+            if v == 0 { return None; }
+            if (v >> 32) as u32 == hash { let i = (v & 0xffffffff) as usize - 1; if all[i] == *s { return Some(i as u32); } }
+            at = (at + 1) & mask;
+        }
+    }
+    /// The number of `s` in `all`, or None after a place was kept for it as the next one.
+    fn find<S: Eq>(&mut self, all: &Vec<S>, s: &S, hash: u32) -> Option<u32> {
+        if self.used * 3 >= self.slot.len() * 2 { self.grow(); }
+        let mask = self.slot.len() - 1;
+        let mut at = hash as usize & mask;
+        loop {
+            let v = self.slot[at];
+            if v == 0 { break; }
+            if (v >> 32) as u32 == hash { let i = (v & 0xffffffff) as usize - 1; if all[i] == *s { return Some(i as u32); } }
+            at = (at + 1) & mask;
+        }
+        self.slot[at] = (hash as u64) << 32 | (all.len() as u64 + 1);
+        self.used += 1;
+        None
+    }
+    fn grow(&mut self) {
+        let old = std::mem::replace(&mut self.slot, Vec::new());
+        let room = old.len() * 2;
+        let mut slot = vec![0u64; room];
+        for v in old {
+            if v == 0 { continue; }
+            let mut at = (v >> 32) as usize & (room - 1);
+            while slot[at] != 0 { at = (at + 1) & (room - 1); }
+            slot[at] = v;
+        }
+        self.slot = slot;
+    }
+}
+
+/// What `explore` saw. `verdict` says what it means.
+pub struct Space<M: Model> {
+    pub verdict: Verdict<M::State, M::Action>,
+    states: Vec<M::State>,
+    /// The state that each was first reached from. One it begins in has itself.
+    from: Vec<u32>,
+    /// How many of them, from the first, have all that follows them here.
+    expanded: usize,
+    folded: bool,
+    table: Table,
+}
+
+const NONE: u32 = 4294967295;
+
+impl<M: Model> Space<M> {
+    pub fn len(&self) -> usize { self.states.len() }
+    pub fn state(&self, i: usize) -> &M::State { &self.states[i] }
+    pub fn contains(&self, holds: fn(&M::State) -> bool) -> bool { self.states.iter().any(|s| holds(s)) }
+    /// The shortest run to state `i`.
+    pub fn run_to(&self, m: &M, i: usize) -> Trace<M::State, M::Action> { trace(m, self, i as u32, Kind::Check, String::new()) }
+}
+
+fn trace<M: Model>(m: &M, sp: &Space<M>, to: u32, kind: Kind, why: String) -> Trace<M::State, M::Action> {
+    let mut way = vec![to];
+    loop { let last = way[way.len() - 1]; let f = sp.from[last as usize]; if f == last { break; } way.push(f); }
+    way.reverse();
+    let first = &sp.states[way[0] as usize];
+    let mut t = Trace { kind: kind, why: why, start: first.clone(), steps: Vec::new(), again: None };
+    if sp.folded { for s in m.init() { if m.canonical(&s) == *first { t.start = s; break; } } }
+    let mut now = t.start.clone();
+    let mut acts: Vec<M::Action> = Vec::new();
+    for w in way.iter().skip(1) {
+        let want = &sp.states[*w as usize];
+        acts.clear();
+        m.actions(&now, &mut acts);
+        let mut next: Option<(M::Action, M::State)> = None;
+        for a in &acts {
+            if let Some(s) = m.step(&now, a) {
+                let same = if sp.folded { m.canonical(&s) == *want } else { s == *want };
+                if same { next = Some((a.clone(), s)); break; }
+            }
+        }
+        match next {
+            Some((a, s)) => { now = s.clone(); t.steps.push((a, s)); }
+            None => { t.kind = Kind::Symmetry; t.why = format!("`canonical` gives {:?} for states that do not go on alike", want); break; }
+        }
+    }
+    t
+}
+
+/// Sees every state of `m`, those nearest to the beginning first, so what it finds wrong is shown by the shortest run there is.
+pub fn explore<M: Model>(m: &M, how: Search) -> Space<M> {
+    let mut sp = Space::<M> { verdict: Verdict::Unknown(String::new()), states: Vec::new(), from: Vec::new(), expanded: 0, folded: how.symmetry, table: Table::new() };
+    let mut edges = 0u64;
+    let mut wrong: Option<(u32, String)> = None;
+    let mut limit: Option<Limit> = None;
+    for s in m.init() {
+        let s = if how.symmetry { m.canonical(&s) } else { s };
+        if sp.table.find(&sp.states, &s, hash_of(&s)).is_some() { continue; }
+        let id = sp.states.len() as u32;
+        if wrong.is_none() { if let Err(why) = m.check(&s) { wrong = Some((id, why)); } }
+        sp.states.push(s);
+        sp.from.push(id);
+    }
+    let mut acts: Vec<M::Action> = Vec::new();
+    let mut depth = 0;
+    let mut level_end = sp.states.len();
+    let mut i = 0;
+    let mut kind = Kind::Check;
+    while i < sp.states.len() && wrong.is_none() && limit.is_none() {
+        if i == level_end { depth += 1; level_end = sp.states.len(); }
+        if depth >= how.max_depth { limit = Some(Limit::Depth); break; }
+        acts.clear();
+        m.actions(&sp.states[i], &mut acts);
+        let mut goes_on = false;
+        for a in &acts {
+            let next = match m.step(&sp.states[i], a) { Some(s) => s, None => continue };
+            goes_on = true;
+            edges += 1;
+            let next = if how.symmetry { m.canonical(&next) } else { next };
+            if sp.table.find(&sp.states, &next, hash_of(&next)).is_some() { continue; }
+            if sp.states.len() >= how.max_states { limit = Some(Limit::States); break; }
+            let good = m.check(&next);
+            sp.states.push(next);
+            sp.from.push(i as u32);
+            if let Err(why) = good { wrong = Some((sp.states.len() as u32 - 1, why)); break; }
+        }
+        if !goes_on && how.deadlock && !m.is_end(&sp.states[i]) {
+            wrong = Some((i as u32, "deadlock: nothing can happen any more".to_string()));
+            kind = Kind::Deadlock;
+        }
+        if wrong.is_none() && limit.is_none() { i += 1; }
+    }
+    sp.expanded = i;
+    let stats = Stats { states: sp.states.len(), edges: edges, depth: depth };
+    let mut verdict = match (wrong, limit) {
+        (Some((at, why)), _) => Verdict::Broken(trace(m, &sp, at, kind, why)),
+        (None, Some(l)) => Verdict::Bounded(stats, l),
+        (None, None) => if sp.states.is_empty() { Verdict::Unknown("the model has no state to begin in".to_string()) } else { Verdict::Proved(stats) },
+    };
+    if how.symmetry && !verdict.is_broken() {
+        match alike(m, how.symmetry_states) {
+            Alike::Not(t) => { verdict = Verdict::Broken(t); }
+            Alike::SoFar => if verdict.is_proved() { verdict = Verdict::Bounded(stats, Limit::Symmetry); },
+            Alike::Yes => {}
+        }
+    }
+    sp.verdict = verdict;
+    sp
+}
+
+enum Alike<S, A> { Yes, SoFar, Not(Trace<S, A>) }
+
+/// Whether each state goes on as its canonical one does, for the first `most` states without leaving any out.
+fn alike<M: Model>(m: &M, most: usize) -> Alike<M::State, M::Action> {
+    let mut sp = Space::<M> { verdict: Verdict::Unknown(String::new()), states: Vec::new(), from: Vec::new(), expanded: 0, folded: false, table: Table::new() };
+    for s in m.init() { if sp.table.find(&sp.states, &s, hash_of(&s)).is_none() { sp.from.push(sp.states.len() as u32); sp.states.push(s); } }
+    let mut i = 0;
+    while i < sp.states.len() {
+        if i >= most { return Alike::SoFar; }
+        let one = m.canonical(&sp.states[i]);
+        let mut wrong = String::new();
+        if m.canonical(&one) != one { wrong = "`canonical` of what it gives is another state".to_string(); }
+        else if m.check(&one).is_ok() != m.check(&sp.states[i]).is_ok() || m.is_end(&one) != m.is_end(&sp.states[i]) { wrong = "`check` or `is_end` tells this state from its canonical one".to_string(); }
+        let (after, other) = (next_ones(m, &sp.states[i]), next_ones(m, &one));
+        let mine: Vec<M::State> = after.iter().map(|s| m.canonical(s)).collect();
+        let theirs: Vec<M::State> = other.iter().map(|s| m.canonical(s)).collect();
+        if wrong.is_empty() && !(mine.iter().all(|s| theirs.contains(s)) && theirs.iter().all(|s| mine.contains(s))) {
+            wrong = format!("this state does not go on as its canonical one does, {:?}", one);
+        }
+        if !wrong.is_empty() { return Alike::Not(trace(m, &sp, i as u32, Kind::Symmetry, wrong)); }
+        for s in after { if sp.table.find(&sp.states, &s, hash_of(&s)).is_none() { sp.states.push(s); sp.from.push(i as u32); } }
+        i += 1;
+    }
+    Alike::Yes
+}
+fn next_ones<M: Model>(m: &M, s: &M::State) -> Vec<M::State> {
+    let mut acts: Vec<M::Action> = Vec::new();
+    m.actions(s, &mut acts);
+    let mut all: Vec<M::State> = Vec::new();
+    for a in &acts { if let Some(t) = m.step(s, a) { all.push(t); } }
+    all
+}
+
+/* ---- What has to happen some day ---- */
+/// What every run that ends or goes on for ever has to keep. A run goes on as long as something can happen.
+pub enum Goal<M: Model> {
+    /// It is so at some time.
+    Eventually(fn(&M, &M::State) -> bool),
+    /// It is so again and again.
+    AlwaysAgain(fn(&M, &M::State) -> bool),
+    /// From some time on it is always so.
+    Settles(fn(&M, &M::State) -> bool),
+    /// Each time the first is so, the second is so then or later.
+    LeadsTo(fn(&M, &M::State) -> bool, fn(&M, &M::State) -> bool),
+}
+
+/// The steps between the states: those of state v are off[v]..off[v + 1]. group: whom it is owed to, 255 for nobody; can: the groups that could go on in v.
+struct Graph { off: Vec<usize>, to: Vec<u32>, group: Vec<u8>, can: Vec<u64>, weak: u64, strong: u64 }
+impl Graph {
+    fn first(&self, v: u32) -> usize { let v = v as usize; if v + 1 < self.off.len() { self.off[v] } else { 0 } }
+    fn past(&self, v: u32) -> usize { let v = v as usize; if v + 1 < self.off.len() { self.off[v + 1] } else { 0 } }
+    /// The first step from v to w.
+    fn step_to(&self, v: u32, w: u32) -> Option<usize> { for e in self.first(v)..self.past(v) { if self.to[e] == w { return Some(e); } } None }
+    /// Nothing can happen in v. Where the search stopped is not such a place.
+    fn ends(&self, v: u32) -> bool { let v = v as usize; v + 1 < self.off.len() && self.off[v] == self.off[v + 1] }
+    fn bit(&self, step: usize) -> u64 { let n = self.group[step]; if n > 63 { 0 } else { 1u64 << n } }
+}
+
+fn graph<M: Model>(m: &M, sp: &Space<M>) -> Result<Graph, String> {
+    let mut g = Graph { off: vec![0usize], to: Vec::new(), group: Vec::new(), can: Vec::new(), weak: 0, strong: 0 };
+    let mut acts: Vec<M::Action> = Vec::new();
+    for i in 0..sp.expanded {
+        acts.clear();
+        m.actions(&sp.states[i], &mut acts);
+        let mut can = 0u64;
+        for a in &acts {
+            let s = match m.step(&sp.states[i], a) { Some(s) => s, None => continue };
+            let mut group = 255u8;
+            match m.fair(a) {
+                Fair::No => {}
+                Fair::Weak(n) => { if n > 63 { return Err(format!("`fair` gives group {}, and they go up to 63", n)); } group = n as u8; g.weak |= 1u64 << n; can |= 1u64 << n; }
+                Fair::Strong(n) => { if n > 63 { return Err(format!("`fair` gives group {}, and they go up to 63", n)); } group = n as u8; g.strong |= 1u64 << n; can |= 1u64 << n; }
+            }
+            match sp.table.look(&sp.states, &s, hash_of(&s)) {
+                Some(to) => { g.to.push(to); g.group.push(group); }
+                None => { return Err("the model does not give the same steps each time".to_string()); }
+            }
+        }
+        g.can.push(can);
+        g.off.push(g.to.len());
+    }
+    g.weak &= !g.strong;
+    Ok(g)
+}
+
+/// Sets of states that can all reach each other inside of `set`, one after the other in `found`, each up to its place in `ends`. Those that no
+/// run can stay in are left out. mark: `tag` for each state of the set. Tarjan's algorithm, without recursion.
+fn circles(g: &Graph, set: &Vec<u32>, mark: &Vec<u32>, tag: u32, order: &mut Vec<u32>, low: &mut Vec<u32>, found: &mut Vec<u32>, ends: &mut Vec<usize>) {
+    let mut open: Vec<u32> = Vec::new();
+    let mut way: Vec<(u32, usize)> = Vec::new();
+    let mut count = 0u32;
+    for v in set { order[*v as usize] = 0; }
+    for first in set {
+        if order[*first as usize] != 0 { continue; }
+        count += 1;
+        order[*first as usize] = count; low[*first as usize] = count;
+        open.push(*first);
+        way.push((*first, g.first(*first)));
+        while !way.is_empty() {
+            let top = way.len() - 1;
+            let (v, at) = way[top];
+            if at < g.past(v) {
+                way[top].1 = at + 1;
+                let w = g.to[at];
+                if mark[w as usize] != tag { continue; }
+                let met = order[w as usize];
+                if met == 0 {
+                    count += 1;
+                    order[w as usize] = count; low[w as usize] = count;
+                    open.push(w);
+                    way.push((w, g.first(w)));
+                } else if met != NONE && met < low[v as usize] { low[v as usize] = met; }
+                continue;
+            }
+            way.pop();
+            if top > 0 { let up = way[top - 1].0 as usize; if low[v as usize] < low[up] { low[up] = low[v as usize]; } }
+            if low[v as usize] != order[v as usize] { continue; }
+            let from = found.len();
+            loop {
+                let w = open.pop().unwrap();
+                order[w as usize] = NONE;  /* no longer open */
+                found.push(w);
+                if w == v { break; }
+            }
+            let stays = found.len() - from > 1 || g.ends(v) || g.step_to(v, v).is_some();
+            if stays { ends.push(found.len()); } else { found.truncate(from); }
+        }
+    }
+}
+
+/// The shortest way of at least one step from `from`, inside of what has `tag`, whose last step is what `hit` wants.
+fn way_in<F: Fn(usize) -> bool>(g: &Graph, mark: &Vec<u32>, tag: u32, from: u32, hit: F) -> Vec<(u32, usize)> {
+    let mut came: Vec<(u32, usize)> = vec![(NONE, 0usize); mark.len()];
+    let mut line = vec![from];
+    let mut i = 0;
+    while i < line.len() {
+        let v = line[i];
+        i += 1;
+        for e in g.first(v)..g.past(v) {
+            let w = g.to[e];
+            if mark[w as usize] != tag { continue; }
+            if hit(e) {
+                let mut way = vec![(v, e)];
+                let mut at = v;
+                while at != from { let c = came[at as usize]; way.push(c); at = c.0; }
+                way.reverse();
+                return way;
+            }
+            if w != from && came[w as usize].0 == NONE { came[w as usize] = (v, e); line.push(w); }
+        }
+    }
+    Vec::new()
+}
+
+/// Whether every fair run keeps `goal`. The counterexample is a run that comes back to where it was, or ends.
+pub fn lives<M: Model>(m: &M, sp: &Space<M>, name: &str, goal: &Goal<M>) -> Verdict<M::State, M::Action> {
+    if sp.folded { return Verdict::Unknown("a search with symmetry does not know who does what for ever: explore without it for this".to_string()); }
+    let g = match graph(m, sp) { Ok(g) => g, Err(why) => { return Verdict::Unknown(why); } };
+    let n = sp.states.len();
+    /* A run that breaks the goal gets to a state of `start`, and from there stays in `stay` for ever; it is again and again in `must`. */
+    let mut start: Vec<bool> = Vec::new();
+    let mut stay: Vec<bool> = Vec::new();
+    let mut must: Vec<bool> = Vec::new();
+    for i in 0..n {
+        let s = &sp.states[i];
+        let (a, b, c) = match goal {
+            Goal::Eventually(p) => { let not = !p(m, s); (not && sp.from[i] as usize == i, not, true) }
+            Goal::AlwaysAgain(p) => { let not = !p(m, s); (not, not, true) }
+            Goal::Settles(p) => (true, true, !p(m, s)),
+            Goal::LeadsTo(p, q) => { let not = !q(m, s); (not && p(m, s), not, true) }
+        };
+        start.push(a); stay.push(b); must.push(c);
+    }
+    let mut came: Vec<u32> = vec![NONE; n];
+    let mut line: Vec<u32> = Vec::new();
+    for i in 0..n { if start[i] { came[i] = i as u32; line.push(i as u32); } }
+    let mut place: Vec<u32> = vec![0u32; n];
+    let mut i = 0;
+    while i < line.len() {
+        let v = line[i];
+        place[v as usize] = i as u32;
+        i += 1;
+        for e in g.first(v)..g.past(v) { let w = g.to[e] as usize; if stay[w] && came[w] == NONE { came[w] = v; line.push(w as u32); } }
+    }
+    let mut mark: Vec<u32> = vec![0u32; n];
+    let mut order: Vec<u32> = vec![0u32; n];
+    let mut low: Vec<u32> = vec![0u32; n];
+    let mut tag = 0u32;
+    let mut sets: Vec<Vec<u32>> = vec![line];
+    let mut best: Option<(u32, Vec<u32>)> = None;
+    while let Some(set) = sets.pop() {
+        tag += 1;
+        for v in &set { mark[*v as usize] = tag; }
+        let mut found: Vec<u32> = Vec::new();
+        let mut ends: Vec<usize> = Vec::new();
+        circles(&g, &set, &mark, tag, &mut order, &mut low, &mut found, &mut ends);
+        let mut from = 0;
+        for end in &ends {
+            let circle = &found[from..*end];
+            from = *end;
+            if !circle.iter().any(|v| must[*v as usize]) { continue; }
+            if circle.len() == 1 && g.ends(circle[0]) { closer(&mut best, circle, &place); continue; }
+            tag += 1;
+            for v in circle { mark[*v as usize] = tag; }
+            let (mut taken, mut always, mut ever) = (0u64, 18446744073709551615u64, 0u64);
+            for v in circle {
+                let can = g.can[*v as usize];
+                always &= can; ever |= can;
+                for e in g.first(*v)..g.past(*v) { if mark[g.to[e] as usize] == tag { taken |= g.bit(e); } }
+            }
+            if g.weak & always & !taken != 0 { continue; }
+            let owed = g.strong & ever & !taken;
+            if owed == 0 { closer(&mut best, circle, &place); continue; }
+            let rest: Vec<u32> = circle.iter().filter(|v| g.can[**v as usize] & owed == 0).map(|v| *v).collect();
+            if !rest.is_empty() { sets.push(rest); }
+        }
+    }
+    let circle = match best {
+        Some((_, c)) => c,
+        None => { return match &sp.verdict {
+            Verdict::Proved(stats) => Verdict::Proved(*stats),
+            Verdict::Bounded(stats, l) => Verdict::Bounded(*stats, *l),
+            _ => Verdict::Unknown("the search stopped at a state where something is wrong".to_string()),
+        }; }
+    };
+    let mut entry = circle[0];
+    for v in &circle { if place[*v as usize] < place[entry as usize] { entry = *v; } }
+    let mut stem = vec![entry];
+    loop { let last = stem[stem.len() - 1]; let c = came[last as usize]; if c == last { break; } stem.push(c); }
+    loop { let last = stem[stem.len() - 1]; let c = sp.from[last as usize]; if c == last { break; } stem.push(c); }
+    stem.reverse();
+    let mut way: Vec<(u32, usize)> = Vec::new();
+    for i in 1..stem.len() { let e = g.step_to(stem[i - 1], stem[i]).unwrap(); way.push((stem[i - 1], e)); }
+    let again = way.len();
+    if !(circle.len() == 1 && g.ends(entry)) {
+        tag += 1;
+        for v in &circle { mark[*v as usize] = tag; }
+        round(&g, &mark, tag, entry, &circle, &must, &mut way);
+    }
+    let mut t = Trace { kind: Kind::Liveness, why: format!("`{}` is not so in this run, though everyone gets what `fair` owes them", name), start: sp.states[stem[0] as usize].clone(), steps: Vec::new(), again: Some(again) };
+    let mut acts: Vec<M::Action> = Vec::new();
+    for (v, e) in way {
+        acts.clear();
+        m.actions(&sp.states[v as usize], &mut acts);
+        let mut left = e - g.first(v);
+        for a in &acts { if let Some(s) = m.step(&sp.states[v as usize], a) { if left == 0 { t.steps.push((a.clone(), s)); break; } left -= 1; } }
+    }
+    Verdict::Broken(t)
+}
+fn closer(best: &mut Option<(u32, Vec<u32>)>, circle: &[u32], place: &Vec<u32>) {
+    let near = circle.iter().map(|v| place[*v as usize]).min().unwrap();
+    let take = match best { Some((b, c)) => near < *b || (near == *b && circle.len() < c.len()), None => true };
+    if take { *best = Some((near, circle.to_vec())); }
+}
+/// Adds a way round to `way` that keeps the goal broken and gives each group its due.
+fn round(g: &Graph, mark: &Vec<u32>, tag: u32, entry: u32, circle: &Vec<u32>, must: &Vec<bool>, way: &mut Vec<(u32, usize)>) {
+    let from = way.len();
+    let mut at = entry;
+    if !must[entry as usize] {
+        way.extend(way_in(g, mark, tag, at, |e| must[g.to[e] as usize]));
+        at = g.to[way[way.len() - 1].1];
+    }
+    let inside = |e: &usize| mark[g.to[*e] as usize] == tag;
+    let mut taken = 0u64;
+    for v in circle { for e in g.first(*v)..g.past(*v) { if inside(&e) { taken |= g.bit(e); } } }
+    for n in 0..64u32 {
+        let bit = 1u64 << n;
+        let by_step = taken & bit != 0;
+        if (g.weak | g.strong) & bit == 0 || (!by_step && g.strong & bit != 0) { continue; }
+        let had = way[from..].iter().any(|(v, e)| g.bit(*e) == bit || (g.weak & bit != 0 && g.can[*v as usize] & bit == 0)) || (g.weak & bit != 0 && g.can[at as usize] & bit == 0);
+        if had { continue; }
+        way.extend(way_in(g, mark, tag, at, |e| g.bit(e) == bit || (!by_step && g.can[g.to[e] as usize] & bit == 0)));
+        at = g.to[way[way.len() - 1].1];
+    }
+    if at != entry || way.len() == from { way.extend(way_in(g, mark, tag, at, |e| g.to[e] == entry)); }
+}
+
+/* ---- The code beside the model ---- */
+/// The real thing, driven by the actions of a model.
+pub trait Real<M: Model> {
+    /// Begins again, in this state of the model.
+    fn reset(&mut self, s: &M::State);
+    /// Does it. The text says why it could not.
+    fn apply(&mut self, a: &M::Action) -> Result<(), String>;
+    /// Whether it is now as the model says. The text says what is not.
+    fn agrees(&self, s: &M::State) -> Result<(), String>;
+}
+
+/// Numbers by chance that are the same for the same seed.
+pub struct Chance { state: u64 }
+impl Chance {
+    pub fn new(seed: u64) -> Chance { Chance { state: seed } }
+    pub fn next(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e3779b97f4a7c15);
+        let mut x = self.state;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+        x ^ (x >> 31)
+    }
+    pub fn below(&mut self, n: usize) -> usize { if n == 0 { 0 } else { (self.next() % n as u64) as usize } }
+}
+
+/// Goes through the model by chance, `runs` times and at most `steps` far, and does each step for real as well. What differs is made as short
+/// as it gets. The same seed goes the same ways.
+pub fn follows<M: Model, R: Real<M>>(m: &M, real: &mut R, seed: u64, runs: usize, steps: usize) -> Verdict<M::State, M::Action> {
+    let first = m.init();
+    if first.is_empty() { return Verdict::Unknown("the model has no state to begin in".to_string()); }
+    let mut chance = Chance::new(seed);
+    let mut acts: Vec<M::Action> = Vec::new();
+    let mut done = 0;
+    for _ in 0..runs {
+        let start = first[chance.below(first.len())].clone();
+        let mut s = start.clone();
+        real.reset(&s);
+        let mut way: Vec<M::Action> = Vec::new();
+        let mut wrong = real.agrees(&s).is_err();
+        while !wrong && way.len() < steps {
+            acts.clear();
+            m.actions(&s, &mut acts);
+            /* An action that cannot happen after all is not one of them. */
+            let mut next: Option<(M::Action, M::State)> = None;
+            while !acts.is_empty() && next.is_none() {
+                let a = acts.swap_remove(chance.below(acts.len()));
+                if let Some(t) = m.step(&s, &a) { next = Some((a, t)); }
+            }
+            let (a, t) = match next { Some(n) => n, None => { break; } };
+            s = t;
+            wrong = real.apply(&a).is_err() || real.agrees(&s).is_err();
+            way.push(a);
+            done += 1;
+        }
+        if wrong { return Verdict::Broken(shorter(m, real, &start, way)); }
+    }
+    if done == 0 { return Verdict::Unknown("no step was made".to_string()); }
+    Verdict::Sampled { runs: runs, steps: done }
+}
+
+/// Does every step that `explore` found once for real, each after the shortest run to where it begins.
+pub fn follows_all<M: Model, R: Real<M>>(m: &M, sp: &Space<M>, real: &mut R) -> Verdict<M::State, M::Action> {
+    if sp.folded { return Verdict::Unknown("a search with symmetry has not kept every step: explore without it for this".to_string()); }
+    let mut acts: Vec<M::Action> = Vec::new();
+    let (mut runs, mut done) = (0, 0);
+    for i in 0..sp.expanded {
+        let to = sp.run_to(m, i);
+        acts.clear();
+        m.actions(&sp.states[i], &mut acts);
+        for a in &acts {
+            if m.step(&sp.states[i], a).is_none() { continue; }
+            let mut way: Vec<M::Action> = to.steps.iter().map(|x| x.0.clone()).collect();
+            way.push(a.clone());
+            runs += 1;
+            done += way.len();
+            if differs(m, real, &to.start, &way).is_some() { return Verdict::Broken(shorter(m, real, &to.start, way)); }
+        }
+    }
+    if runs == 0 { return Verdict::Unknown("no step was made".to_string()); }
+    Verdict::Sampled { runs: runs, steps: done }
+}
+
+/// Where the two part on this way, after how many of its steps, and how. What the model does not allow is left out.
+fn differs<M: Model, R: Real<M>>(m: &M, real: &mut R, start: &M::State, way: &Vec<M::Action>) -> Option<(usize, String)> {
+    let mut s = start.clone();
+    real.reset(&s);
+    if let Err(why) = real.agrees(&s) { return Some((0, why)); }
+    let mut n = 0;
+    for a in way {
+        n += 1;
+        let next = match m.step(&s, a) { Some(t) => t, None => continue };
+        s = next;
+        if let Err(why) = real.apply(a) { return Some((n, format!("the model allows this step and the implementation does not: {}", why))); }
+        if let Err(why) = real.agrees(&s) { return Some((n, why)); }
+    }
+    None
+}
+fn shorter<M: Model, R: Real<M>>(m: &M, real: &mut R, start: &M::State, way: Vec<M::Action>) -> Trace<M::State, M::Action> {
+    let mut way = way;
+    let mut why = "it went well the second time: the implementation keeps something that `reset` does not undo".to_string();
+    if let Some((n, w)) = differs(m, real, start, &way) {
+        way.truncate(n);
+        why = w;
+        let mut size = (way.len() / 2).max(1);
+        while !way.is_empty() {
+            let mut at = 0;
+            let mut fewer = false;
+            while at < way.len() {
+                let mut less: Vec<M::Action> = way[..at].to_vec();
+                less.extend_from_slice(&way[(at + size).min(way.len())..]);
+                match differs(m, real, start, &less) {
+                    Some((n, w)) => { less.truncate(n); way = less; why = w; fewer = true; }
+                    None => { at += size; }
+                }
+            }
+            if size == 1 && !fewer { break; }
+            size = (size / 2).max(1);
+        }
+    }
+    let mut t = Trace { kind: Kind::Implementation, why: why, start: start.clone(), steps: Vec::new(), again: None };
+    let mut s = start.clone();
+    for a in &way { if let Some(n) = m.step(&s, a) { s = n.clone(); t.steps.push((a.clone(), n)); } }
+    t
+}
+
+/* ---- Histories of concurrent calls ---- */
+/// A thing as it is when one call comes after the other.
+pub trait Object {
+    type State: Clone + Eq + Hash + Debug;
+    type Op: Clone + Debug;
+    type Ret: Clone + PartialEq + Debug;
+    fn init(&self) -> Self::State;
+    /// What `op` answers in `s`, and the state after it.
+    fn apply(&self, s: &Self::State, op: &Self::Op) -> (Self::State, Self::Ret);
+    /// Calls with different keys have nothing to do with each other, so each key is looked at alone.
+    fn key(&self, op: &Self::Op) -> u64 { 0 }
+}
+
+/// A call that began at `start` and came back at `end` with `ret`. Without `ret` it never came back: it may have happened or not.
+#[derive(Clone, Debug)]
+pub struct Call<Op, Ret> { pub client: u32, pub start: u64, pub end: u64, pub op: Op, pub ret: Option<Ret> }
+
+#[derive(Clone, Debug)]
+pub enum History {
+    /// The calls, by their places, in an order that explains all answers.
+    Linearizable(Vec<usize>),
+    /// Why there is no such order.
+    Not(String),
+    /// Gave up after this many states.
+    Unknown(usize),
+}
+impl Display for History {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        match self {
+            History::Linearizable(order) => write!(f, "linearizable: {} calls in order", order.len()),
+            History::Not(why) => write!(f, "{}", why),
+            History::Unknown(n) => write!(f, "unknown: gave up after {} states", n),
+        }
+    }
+}
+impl History { pub fn must_hold(&self) { match self { History::Linearizable(_) => {} _ => panic!("{}", self) } } }
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Done<S> { from: usize, bits: Vec<u64>, state: S }
+struct Try<S> { state: S, next: usize, call: usize }
+struct Order { found: bool, gave_up: bool, tried: usize, best: Vec<usize> }
+
+/// Looks for an order. calls: by their start; ends: when each has to be over, the largest number for one that never came back.
+fn order_of<O: Object>(o: &O, calls: &Vec<&Call<O::Op, O::Ret>>, ends: &Vec<u64>, most: usize) -> Order {
+    let n = calls.len();
+    let mut out = Order { found: false, gave_up: false, tried: 0, best: Vec::new() };
+    let never = 18446744073709551615u64;
+    let mut left = ends.iter().filter(|e| **e != never).count();
+    let mut done = vec![false; n];
+    let mut from = 0;
+    let mut now: Vec<usize> = Vec::new();
+    let mut seen: Vec<Done<O::State>> = Vec::new();
+    let mut table = Table::new();
+    let mut way: Vec<Try<O::State>> = vec![Try { state: o.init(), next: 0, call: n }];
+    loop {
+        if left == 0 { out.found = true; out.best = now; return out; }
+        let top = way.len() - 1;
+        /* What can be next: a call that began before any other that is still to come was over. */
+        let mut first_end = never;
+        let mut i = from;
+        let mut take: Option<(usize, O::State)> = None;
+        while i < n && calls[i].start <= first_end {
+            if !done[i] {
+                if ends[i] < first_end { first_end = ends[i]; }
+                if i >= way[top].next && take.is_none() && first_of(calls, &done, from, i) {
+                    let (state, ret) = o.apply(&way[top].state, &calls[i].op);
+                    let fits = match &calls[i].ret { Some(r) => ends[i] == never || *r == ret, None => true };
+                    if fits { take = Some((i, state)); }
+                }
+            }
+            i += 1;
+        }
+        /* Those after the first end were looked at only up to there: what is too late now is so for all later ones. */
+        let good = match &take { Some((i, _)) => calls[*i].start <= first_end, None => false };
+        if let (true, Some((i, state))) = (good, take) {
+            way[top].next = i + 1;
+            done[i] = true;
+            let was = from;
+            while from < n && done[from] { from += 1; }
+            let mut bits: Vec<u64> = Vec::new();
+            for k in from..n { if done[k] { let at = (k - from) / 64; while bits.len() <= at { bits.push(0); } bits[at] |= 1u64 << ((k - from) % 64) as u32; } }
+            let key = Done { from: from, bits: bits, state: state.clone() };
+            if table.find(&seen, &key, hash_of(&key)).is_some() { done[i] = false; from = was; continue; }
+            seen.push(key);
+            out.tried += 1;
+            if out.tried >= most { out.gave_up = true; return out; }
+            if ends[i] != never { left -= 1; }
+            now.push(i);
+            if now.len() > out.best.len() { out.best = now.clone(); }
+            way.push(Try { state: state, next: 0, call: i });
+            continue;
+        }
+        let last = way.pop().unwrap();
+        if last.call == n { return out; }
+        done[last.call] = false;
+        if last.call < from { from = last.call; }
+        if ends[last.call] != never { left += 1; }
+        now.pop();
+    }
+}
+/// Whether no earlier call of the same client is still to come.
+fn first_of<Op, Ret>(calls: &Vec<&Call<Op, Ret>>, done: &Vec<bool>, from: usize, i: usize) -> bool {
+    for k in from..i { if !done[k] && calls[k].client == calls[i].client { return false; } }
+    true
+}
+
+/// Whether the calls could have happened one at a time, each between its start and its end. Gives up after `most` states.
+pub fn linearizable<O: Object>(o: &O, history: &[Call<O::Op, O::Ret>], most: usize) -> History {
+    let mut keys: Vec<u64> = history.iter().map(|c| o.key(&c.op)).collect();
+    let of: Vec<u64> = keys.clone();
+    keys.sort();
+    keys.dedup();
+    let never = 18446744073709551615u64;
+    let mut whole: Vec<usize> = Vec::new();
+    let mut tried = 0;
+    for key in keys {
+        let mut places: Vec<usize> = (0..history.len()).filter(|i| of[*i] == key).collect();
+        places.sort_by_key(|i| (history[*i].start, history[*i].end));
+        let calls: Vec<&Call<O::Op, O::Ret>> = places.iter().map(|i| &history[*i]).collect();
+        for i in 0..calls.len() {
+            if calls[i].ret.is_some() && calls[i].end < calls[i].start { return History::Not(format!("not a history: {:?} is over before it begins", calls[i].op)); }
+            for k in i + 1..calls.len() {
+                if calls[k].start >= calls[i].end { break; }
+                if calls[k].client == calls[i].client && calls[i].ret.is_some() { return History::Not(format!("not a history: client {} calls {:?} before {:?} is over", calls[i].client, calls[k].op, calls[i].op)); }
+            }
+        }
+        let ends: Vec<u64> = calls.iter().map(|c| if c.ret.is_some() { c.end } else { never }).collect();
+        let r = order_of(o, &calls, &ends, most - tried);
+        tried += r.tried;
+        if r.gave_up { return History::Unknown(tried); }
+        if r.found { for i in r.best { whole.push(places[i]); } continue; }
+        /* The first moment at which it could not be explained any more. A shorter history is never worse than a longer one. */
+        let mut at: Vec<u64> = ends.iter().filter(|e| **e != never).map(|e| *e).collect();
+        at.sort();
+        let (mut good, mut bad) = (0, at.len() - 1);
+        let mut best: Vec<usize> = Vec::new();
+        while good < bad {
+            let mid = (good + bad) / 2;
+            let (some, cut) = until(&calls, &ends, at[mid]);
+            let r = order_of(o, &some, &cut, most);
+            if r.gave_up { return History::Unknown(tried + r.tried); }
+            if r.found { good = mid + 1; best = r.best; } else { bad = mid; }
+        }
+        let i = (0..calls.len()).find(|i| ends[*i] == at[bad]).unwrap();
+        let mut text = format!("not linearizable: nothing explains the answer of {} at {}", show(&calls[i]), at[bad]);
+        let (some, cut) = until(&calls, &ends, at[bad]);
+        text.push_str("\n  an order for all before it:");
+        let mut s = o.init();
+        for k in &best { let (t, r) = o.apply(&s, &calls[*k].op); text.push_str(&format!("\n    {}  ->  {:?}", show(&calls[*k]), t)); s = t; }
+        if best.is_empty() { text.push_str(" none is needed"); }
+        text.push_str(&format!("\n  still running then: {}", (0..some.len()).filter(|k| cut[*k] == never).count()));
+        return History::Not(text);
+    }
+    History::Linearizable(whole)
+}
+/// The history as it was at `time`.
+fn until<'a, Op, Ret>(calls: &Vec<&'a Call<Op, Ret>>, ends: &Vec<u64>, time: u64) -> (Vec<&'a Call<Op, Ret>>, Vec<u64>) {
+    let mut some: Vec<&'a Call<Op, Ret>> = Vec::new();
+    let mut cut: Vec<u64> = Vec::new();
+    for i in 0..calls.len() { if calls[i].start <= time { some.push(calls[i]); cut.push(if ends[i] <= time { ends[i] } else { 18446744073709551615u64 }); } }
+    (some, cut)
+}
+fn show<Op: Debug, Ret: Debug>(c: &Call<Op, Ret>) -> String {
+    match &c.ret { Some(r) => format!("client {}: {:?} = {:?}", c.client, c.op, r), None => format!("client {}: {:?}, which never came back", c.client, c.op) }
+}
+
+/// Writes down what threads do, for `linearizable`. Its clones write into the same history.
+pub struct Recorder<Op, Ret> { log: Arc<Mutex<(u64, Vec<Call<Op, Ret>>)>> }
+impl<Op: Clone, Ret: Clone> Recorder<Op, Ret> {
+    pub fn new() -> Recorder<Op, Ret> { Recorder { log: Arc::new(Mutex::new((0u64, Vec::new()))) } }
+    pub fn clone(&self) -> Recorder<Op, Ret> { Recorder { log: Arc::clone(&self.log) } }
+    /// Before the call. Gives what `end` wants to know.
+    pub fn start(&self, client: u32, op: Op) -> usize {
+        let mut g = self.log.lock().unwrap();
+        g.0 += 1;
+        let now = g.0;
+        g.1.push(Call { client: client, start: now, end: 18446744073709551615, op: op, ret: None });
+        g.1.len() - 1
+    }
+    /// After it, with the answer.
+    pub fn end(&self, call: usize, ret: Ret) {
+        let mut g = self.log.lock().unwrap();
+        g.0 += 1;
+        let now = g.0;
+        g.1[call].end = now;
+        g.1[call].ret = Some(ret);
+    }
+    pub fn history(&self) -> Vec<Call<Op, Ret>> { self.log.lock().unwrap().1.clone() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    struct Two { at: [u8; 2], turn: u8 }
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Move { Ask(u8), Enter(u8), Leave(u8) }
+    /// Peterson's lock for two. slip: gives the turn to itself.
+    struct Peterson { slip: bool, fair: bool }
+    impl Model for Peterson {
+        type State = Two;
+        type Action = Move;
+        fn init(&self) -> Vec<Two> { vec![Two { at: [0; 2], turn: 0 }] }
+        fn actions(&self, s: &Two, out: &mut Vec<Move>) { for i in 0..2u8 { out.push(match s.at[i as usize] { 0 => Move::Ask(i), 1 => Move::Enter(i), _ => Move::Leave(i) }); } }
+        fn step(&self, s: &Two, a: &Move) -> Option<Two> {
+            let mut n = *s;
+            match *a {
+                Move::Ask(i) => { n.at[i as usize] = 1; n.turn = if self.slip { i } else { 1 - i }; }
+                Move::Enter(i) => { if s.at[1 - i as usize] != 0 && s.turn != i { return None; } n.at[i as usize] = 2; }
+                Move::Leave(i) => { n.at[i as usize] = 0; }
+            }
+            Some(n)
+        }
+        fn check(&self, s: &Two) -> Result<(), String> { if s.at[0] == 2 && s.at[1] == 2 { Err("both are in".to_string()) } else { Ok(()) } }
+        fn fair(&self, a: &Move) -> Fair { match *a { Move::Enter(i) if self.fair => Fair::Weak(i as u32), Move::Leave(i) if self.fair => Fair::Weak(i as u32), _ => Fair::No } }
+    }
+    fn asks(m: &Peterson, s: &Two) -> bool { s.at[0] == 1 }
+    fn is_in(m: &Peterson, s: &Two) -> bool { s.at[0] == 2 }
+
+    #[test]
+    fn a_lock_is_proved_and_a_broken_one_is_caught() {
+        let m = Peterson { slip: false, fair: true };
+        let sp = explore(&m, Search::all());
+        sp.verdict.must_hold();
+        lives(&m, &sp, "who asks gets in", &Goal::LeadsTo(asks, is_in)).must_hold();
+        lives(&m, &sp, "it gets in", &Goal::Eventually(is_in)).must_break("it gets in");
+        let bad = explore(&Peterson { slip: true, fair: true }, Search::all()).verdict;
+        bad.must_break("both are in");
+        match &bad { Verdict::Broken(t) => assert_eq!(t.steps.len(), 4), _ => {} }
+        assert_eq!(all_break(&[("slip", bad)]), Ok(1));
+        assert!(all_break(&[("none", sp.verdict.clone())]).unwrap_err().contains("none"));
+    }
+
+    #[test]
+    fn a_limit_is_never_a_proof() {
+        let m = Peterson { slip: false, fair: true };
+        let n = explore(&m, Search::all()).len();
+        for k in 1..n { let sp = explore(&m, Search::states(k)); assert!(!sp.verdict.is_proved()); assert!(sp.len() <= k); assert!(!lives(&m, &sp, "in", &Goal::LeadsTo(asks, is_in)).is_proved()); }
+        explore(&m, Search::states(n)).verdict.must_hold();
+        assert!(!explore(&m, Search::depth(2)).verdict.is_proved());
+    }
+
+    /// Any graph: the steps of a state are in `to`, each with whom it is owed to.
+    struct Any { to: Vec<Vec<(u8, Fair)>>, is: Vec<bool>, also: Vec<bool> }
+    impl Model for Any {
+        type State = u8;
+        type Action = usize;
+        fn init(&self) -> Vec<u8> { vec![0u8] }
+        fn actions(&self, s: &u8, out: &mut Vec<usize>) { for i in 0..self.to[*s as usize].len() { out.push(*s as usize * 100 + i); } }
+        fn step(&self, s: &u8, a: &usize) -> Option<u8> { Some(self.to[*s as usize][*a % 100].0) }
+        fn is_end(&self, s: &u8) -> bool { true }
+        fn fair(&self, a: &usize) -> Fair { self.to[*a / 100][*a % 100].1 }
+    }
+    fn is_so(m: &Any, s: &u8) -> bool { m.is[*s as usize] }
+    fn also_so(m: &Any, s: &u8) -> bool { m.also[*s as usize] }
+
+    /// By trying each set of states that a run could stay in for ever.
+    fn breaks(m: &Any, goal: usize) -> bool {
+        let n = m.to.len();
+        let start = |s: usize| match goal { 0 => s == 0 && !m.is[s], 1 => !m.is[s], 2 => true, _ => m.is[s] && !m.also[s] };
+        let stay = |s: usize| match goal { 0 => !m.is[s], 1 => !m.is[s], 2 => true, _ => !m.also[s] };
+        let every = |s: usize| true;
+        let mut seen = vec![false; n];
+        seen[0] = true;
+        for _ in 0..n { for s in 0..n { if seen[s] { for (t, _) in &m.to[s] { seen[*t as usize] = true; } } } }
+        let mut near: Vec<bool> = (0..n).map(|s| seen[s] && start(s)).collect();
+        for _ in 0..n { for s in 0..n { if near[s] { for (t, _) in &m.to[s] { if stay(*t as usize) { near[*t as usize] = true; } } } } }
+        for set in 1..(1usize << n) {
+            let has = |s: usize| set >> s & 1 == 1;
+            if (0..n).any(|s| has(s) && !(near[s] && stay(s))) { continue; }
+            if goal == 2 && !(0..n).any(|s| has(s) && !m.is[s]) { continue; }
+            let one = (0..n).find(|s| has(*s)).unwrap();
+            if set == 1usize << one && m.to[one].is_empty() { return true; }
+            let mut whole = true;
+            for from in 0..n {
+                if !has(from) { continue; }
+                let mut got = vec![false; n];
+                for _ in 0..n + 1 { for s in 0..n { if has(s) && (s == from || got[s]) { for (t, _) in &m.to[s] { if has(*t as usize) { got[*t as usize] = true; } } } } }
+                whole &= (0..n).all(|s| !has(s) || got[s]);
+            }
+            if !whole { continue; }
+            let mut fair = true;
+            for g in 0..3u32 {
+                let of = |f: Fair| f == Fair::Weak(g) || f == Fair::Strong(g);
+                let strong = m.to.iter().any(|l| l.iter().any(|x| x.1 == Fair::Strong(g)));
+                let can = |s: usize| m.to[s].iter().any(|x| of(x.1));
+                if (0..n).any(|s| has(s) && m.to[s].iter().any(|x| of(x.1) && has(x.0 as usize))) { continue; }
+                if strong { fair &= !(0..n).any(|s| has(s) && can(s)); } else { fair &= (0..n).any(|s| has(s) && !can(s)); }
+            }
+            if fair { return true; }
+        }
+        false
+    }
+    /// Whether the run is one of the model, comes back to where it says, is fair and breaks the goal.
+    fn is_true(m: &Any, t: &Trace<u8, usize>, goal: usize) {
+        let mut at = t.start;
+        assert_eq!(at, 0);
+        let mut all = vec![at];
+        for (a, s) in &t.steps { assert!(m.step(&at, a) == Some(*s) && *a / 100 == at as usize); at = *s; all.push(at); }
+        let again = t.again.unwrap();
+        assert_eq!(all[again], at);
+        let round: Vec<u8> = all[again..].to_vec();
+        let is = |s: u8| m.is[s as usize];
+        if again == t.steps.len() { assert!(m.to[at as usize].is_empty()); }
+        match goal {
+            0 => assert!(!all.iter().any(|s| is(*s))),
+            1 => assert!(!round.iter().any(|s| is(*s))),
+            2 => assert!(round.iter().any(|s| !is(*s))),
+            _ => { let last = (0..all.len()).filter(|i| m.also[all[*i] as usize]).max(); let from = match last { Some(l) => l + 1, None => 0 }; assert!(from <= again && all[from..].iter().any(|s| is(*s))); }
+        }
+        let mut strong = 0u32;
+        for l in &m.to { for (_, f) in l { if let Fair::Strong(g) = *f { strong |= 1u32 << g; } } }
+        for g in 0..3u32 {
+            let of = |f: Fair| f == Fair::Weak(g) || f == Fair::Strong(g);
+            if t.steps[again..].iter().any(|(a, _)| of(m.fair(a))) { continue; }
+            let can = round.iter().filter(|s| m.to[**s as usize].iter().any(|x| of(x.1))).count();
+            assert!(if strong >> g & 1 == 1 { can == 0 } else { can < round.len() });
+        }
+    }
+    #[test]
+    fn what_lives_is_what_trying_everything_says() {
+        let mut chance = Chance::new(5);
+        let mut broken = [0usize; 4];
+        for _ in 0..1500 {
+            let n = 2 + chance.below(4);
+            let mut m = Any { to: Vec::new(), is: Vec::new(), also: Vec::new() };
+            let strong = chance.below(8);
+            for _ in 0..n {
+                let mut l: Vec<(u8, Fair)> = Vec::new();
+                for _ in 0..chance.below(4) { let to = chance.below(n) as u8; let g = chance.below(3) as u32; l.push((to, if chance.below(4) == 0 { Fair::No } else if strong >> g & 1 == 1 { Fair::Strong(g) } else { Fair::Weak(g) })); }
+                m.to.push(l);
+                m.is.push(chance.below(3) == 0);
+                m.also.push(chance.below(3) == 0);
+            }
+            let sp = explore(&m, Search::all());
+            for goal in 0..4usize {
+                let v = lives(&m, &sp, "goal", &match goal { 0 => Goal::Eventually(is_so), 1 => Goal::AlwaysAgain(is_so), 2 => Goal::Settles(is_so), _ => Goal::LeadsTo(is_so, also_so) });
+                let want = breaks(&m, goal);
+                if want != v.is_broken() || want == v.is_proved() { panic!("goal {} of {:?} {:?} {:?}: {} but {}", goal, m.to, m.is, m.also, want, v); }
+                if let Verdict::Broken(t) = &v { is_true(&m, t, goal); broken[goal] += 1; }
+            }
+        }
+        assert!(broken.iter().all(|n| *n > 100 && *n < 1400), "{:?}", broken);
+    }
+
+    /// n that each go round 0, 1, 2, and only one at a time may be in 2. forgets: `canonical` leaves out what the last one does.
+    struct Ring { n: usize, forgets: bool }
+    impl Model for Ring {
+        type State = Vec<u8>;
+        type Action = usize;
+        fn init(&self) -> Vec<Vec<u8>> { vec![vec![0u8; self.n]] }
+        fn actions(&self, s: &Vec<u8>, out: &mut Vec<usize>) { for i in 0..self.n { if s[i] != 1 || !s.contains(&2) { out.push(i); } } }
+        fn step(&self, s: &Vec<u8>, a: &usize) -> Option<Vec<u8>> { let mut n = s.clone(); n[*a] = (s[*a] + 1) % 3; Some(n) }
+        fn canonical(&self, s: &Vec<u8>) -> Vec<u8> { let mut n = s.clone(); if self.forgets { n[0] = 0; } n.sort(); n }
+    }
+    #[test]
+    fn symmetry_folds_and_a_wrong_one_is_seen() {
+        let m = Ring { n: 6, forgets: false };
+        let whole = explore(&m, Search::all());
+        let less = explore(&m, Search::folded());
+        whole.verdict.must_hold();
+        less.verdict.must_hold();
+        let mut classes: Vec<Vec<u8>> = (0..whole.len()).map(|i| m.canonical(whole.state(i))).collect();
+        classes.sort(); classes.dedup();
+        assert_eq!(classes.len(), less.len());
+        let mut few = Search::folded();
+        few.symmetry_states = 10;
+        assert!(!explore(&m, few).verdict.is_proved());
+        explore(&Ring { n: 6, forgets: true }, Search::folded()).verdict.must_break("canonical");
+        match lives(&m, &less, "x", &Goal::Eventually(|m: &Ring, s: &Vec<u8>| s[0] == 2)) { Verdict::Unknown(_) => {} v => panic!("{}", v) }
+    }
+
+    /// A list with an end. The code for it is a ring of three places.
+    struct Line;
+    impl Model for Line {
+        type State = Vec<u8>;
+        type Action = Option<u8>;
+        fn init(&self) -> Vec<Vec<u8>> { vec![Vec::new()] }
+        fn actions(&self, s: &Vec<u8>, out: &mut Vec<Option<u8>>) { out.push(Some(1)); out.push(Some(2)); out.push(None); }
+        fn step(&self, s: &Vec<u8>, a: &Option<u8>) -> Option<Vec<u8>> {
+            let mut n = s.clone();
+            match a { Some(x) => { if s.len() == 3 { return None; } n.push(*x); } None => { if s.is_empty() { return None; } n.remove(0); } }
+            Some(n)
+        }
+    }
+    struct Places { slot: [u8; 3], head: usize, len: usize, slip: bool }
+    impl Real<Line> for Places {
+        fn reset(&mut self, s: &Vec<u8>) { self.head = 0; self.len = 0; }
+        fn apply(&mut self, a: &Option<u8>) -> Result<(), String> {
+            match a {
+                Some(x) => { let at = self.head + self.len; self.slot[if self.slip { at.min(2) } else { at % 3 }] = *x; self.len += 1; }
+                None => { if self.len == 0 { return Err("empty".to_string()); } self.head = (self.head + 1) % 3; self.len -= 1; }
+            }
+            Ok(())
+        }
+        fn agrees(&self, s: &Vec<u8>) -> Result<(), String> {
+            let mine: Vec<u8> = (0..self.len).map(|i| self.slot[(self.head + i) % 3]).collect();
+            if mine == *s { Ok(()) } else { Err(format!("it holds {:?}, not {:?}", mine, s)) }
+        }
+    }
+    #[test]
+    fn code_that_differs_is_shown_by_a_short_run() {
+        let sp = explore(&Line, Search::all());
+        let mut good = Places { slot: [0; 3], head: 0, len: 0, slip: false };
+        let mut bad = Places { slot: [0; 3], head: 0, len: 0, slip: true };
+        for v in [follows(&Line, &mut good, 1, 100, 30), follows_all(&Line, &sp, &mut good)] { match v { Verdict::Sampled { runs, steps } => assert!(runs > 0 && steps > 0), v => panic!("{}", v) } }
+        let v = follows(&Line, &mut bad, 1, 100, 30);
+        v.must_break("it holds");
+        match &v { Verdict::Broken(t) => assert!(t.steps.len() <= 5, "{}", t), _ => {} }
+    }
+
+    struct Cell;
+    impl Object for Cell {
+        type State = u8;
+        type Op = Option<u8>;
+        type Ret = u8;
+        fn init(&self) -> u8 { 0 }
+        fn apply(&self, s: &u8, op: &Option<u8>) -> (u8, u8) { match op { Some(x) => (*x, 9), None => (*s, *s) } }
+    }
+    /// Every order there is, one after the other.
+    fn any_order(h: &Vec<Call<Option<u8>, u8>>, done: &mut Vec<bool>, s: u8) -> bool {
+        if (0..h.len()).all(|i| done[i] || h[i].ret.is_none()) { return true; }
+        for i in 0..h.len() {
+            if done[i] || (0..h.len()).any(|k| !done[k] && k != i && h[k].ret.is_some() && h[k].end < h[i].start) { continue; }
+            let (t, r) = Cell.apply(&s, &h[i].op);
+            if let Some(want) = h[i].ret { if want != r { continue; } }
+            done[i] = true;
+            let good = any_order(h, done, t);
+            done[i] = false;
+            if good { return true; }
+        }
+        false
+    }
+    #[test]
+    fn histories_are_judged_as_every_order_says() {
+        let mut chance = Chance::new(11);
+        let mut good = 0;
+        for _ in 0..3000 {
+            let mut h: Vec<Call<Option<u8>, u8>> = Vec::new();
+            for client in 0..3u32 {
+                let mut now = 0u64;
+                for _ in 0..1 + chance.below(3) {
+                    let start = now + 1 + chance.below(5) as u64;
+                    now = start + 1 + chance.below(8) as u64;
+                    let write = chance.below(2) == 0;
+                    let op = if write { Some(1 + chance.below(2) as u8) } else { None };
+                    let lost = chance.below(8) == 0;
+                    h.push(Call { client: client, start: start, end: if lost { 0 } else { now }, op: op, ret: if lost { None } else if write { Some(9u8) } else { Some(chance.below(3) as u8) } });
+                    if lost { break; }
+                }
+            }
+            let want = any_order(&h, &mut vec![false; h.len()], 0);
+            match linearizable(&Cell, &h, 1000000) {
+                History::Linearizable(order) => {
+                    assert!(want, "{:?}", h);
+                    good += 1;
+                    let mut s = 0u8;
+                    for i in order { let (t, r) = Cell.apply(&s, &h[i].op); if let Some(x) = h[i].ret { assert_eq!(x, r); } s = t; }
+                }
+                v => assert!(!want, "{} {:?}", v, h),
+            }
+        }
+        assert!(good > 300 && good < 2700, "{}", good);
+    }
+
+    #[test]
+    fn what_threads_did_is_written_down() {
+        let log: Recorder<Option<u8>, u8> = Recorder::new();
+        let cell = Arc::new(Mutex::new(0u8));
+        let mut threads = Vec::new();
+        for client in 0..3u32 {
+            let (log, cell) = (log.clone(), Arc::clone(&cell));
+            threads.push(std::thread::spawn(move || {
+                for i in 0..10u8 {
+                    let c = log.start(client, Some(i)); *cell.lock().unwrap() = i; log.end(c, 9);
+                    let c = log.start(client, None); let v = *cell.lock().unwrap(); log.end(c, v);
+                }
+            }));
+        }
+        for t in threads { t.join().unwrap(); }
+        let h = log.history();
+        assert_eq!(h.len(), 60);
+        linearizable(&Cell, &h, 1000000).must_hold();
+        match linearizable(&Cell, &h, 10) { History::Unknown(n) => assert!(n <= 10), v => panic!("{}", v) }
+    }
+}
