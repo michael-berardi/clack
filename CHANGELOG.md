@@ -23,6 +23,7 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - A part of a text or list (`&s[1..]`, `s.trim()`, `&v[a..b]`, `v.chunks(2)`, `v.split_at(1)`) is that part of the original, as in Rust: nothing is copied, and the original cannot be changed while the part is used.
 - `v.iter_mut().max()`, `min`, `max_by`, `min_by`, `reduce` and `last` give the element itself, to be changed where it is. What was changed was a copy.
 - A value with a `drop` that goes into a list, a tuple or a case is moved there. In some programs a copy went in, and what was sent through it was lost.
+- The tables of letters are a third of their size: a program that uses text by its characters is up to 25 KB smaller.
 
 ### Tests
 - **A test program takes Rust's arguments:** `clack test -- name`, `--exact`, `--skip`, `--ignored`, `--include-ignored`, `--list` and `--nocapture`. They were ignored, and every test ran.
