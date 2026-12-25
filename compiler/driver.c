@@ -628,10 +628,11 @@ static int link_inputs(Build *b, const char **argv, int n, bool mods, bool darwi
         argv[n++] = "-framework";
         argv[n++] = p->frameworks.v[k];
     }
-    bool http = *b->mod_libs[0] != 0, net = *b->mod_libs[1] != 0, thread = *b->mod_libs[2] != 0, ml = *b->mod_libs[3] != 0;
+    bool sim = b->mods & CLACK_RT_MOD_SIM, http = b->mods & CLACK_RT_MOD_HTTP, net = b->mods & CLACK_RT_MOD_NET, thread = b->mods & CLACK_RT_MOD_THREAD, ml = b->mods & CLACK_RT_MOD_ML;
     if (http) argv[n++] = msvc_abi ? "libcurl.lib" : "-lcurl";
     if ((http || net) && windows) argv[n++] = msvc_abi ? "ws2_32.lib" : "-lws2_32";
     if ((http || thread || ml) && !msvc_abi && !windows) argv[n++] = "-pthread";
+    if (sim && !darwin && !windows) argv[n++] = "-ldl";  /* a part of the C library only since glibc 2.34 */
     if (b->req->strip_binary && !msvc_abi && !shared) {
         argv[n++] = darwin ? "-Wl,-x" : "-Wl,-s";
     }

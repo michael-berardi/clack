@@ -74,7 +74,7 @@ A program that is not a test has nothing of this in it, and neither does a test 
 
 ## Notes for the parent
 
-- `runtime/clack_sim.c` and `compiler/sim_glue.h` are new. Hooks: `codegen_c.c` (`g->sim`, the test runner), `cas.c`, `embed.c`, `build.sh` (one more runtime part, linked only where it is used), `clack_rt.c` (the message for `--schedules` without such tests), `clack_thread.c` (`clack_no_real_time`), `clack_std.cl` (`task__advance`).
+- `runtime/clack_sim.c` and `compiler/sim_glue.h` are new. Hooks: `codegen_c.c` (`g->sim`, the test runner), `cas.c`, `embed.c`, `driver.c`, `build.sh` (one more runtime part, linked only where it is used; which libraries a part needs is asked by name now, not by place), `clack_rt.c` (the message for `--schedules` without such tests), `clack_thread.c` (`clack_no_real_time`), `clack_std.cl` (`task__advance`).
 - It replaces the functions of the C library by name (`pthread_mutex_lock`, `clock_gettime`, `open`, ..) in the test program only. Windows: a simulated test says that it needs macOS or Linux.
 - The reduced search was checked against one that leaves nothing out (`CLACK_SIM_NAIVE=1`): the same set of results for all nine small programs in `tests/trust/simulated/small.cl` at 0, 1 and 2 preemptions, and without a bound wherever the full search ended.
 - Gaps of the compiler that were met and not fixed: `std::ops::Range<usize>` as a written type (`fn r(&self) -> std::ops::Range<usize>`: expected std::ops::Range, found Range), and a field of the type `()` behind a reference (`struct Call<T> { op: T }`, `&call.op` of a `Call<()>`: expected &(), found &i64). `count_ones`, `leading_zeros` and their like in `clack_methods.cl` loop over the bits where the compiler does not see through it.
