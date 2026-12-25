@@ -410,6 +410,7 @@ typedef struct Build {
     const char *store_path, *store_symbols, *symbols;
     char key[65];
     char question[65];  /* what was asked for, without what the sources say; "" where the answer cannot be remembered */
+    bool sliced;        /* a test program with only what the tests that are left reach; when it does not build, the whole one is made */
 } Build;
 
 static char *temp_path(Build *b, const char *leaf) {
@@ -777,7 +778,7 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
         argv[n++] = result;
         argv[n++] = sources[0];
         n = link_inputs(b, argv, n, mods, darwin, windows, false, false);
-        return !tool(b, argv, n, false);
+        return !tool(b, argv, n, b->sliced);
     }
     for (int k = 0; k < count; ++k) {
         int i = k < parts ? 0 : k - parts + 1;  /* 0: the program, or a part of it */
@@ -799,7 +800,7 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
         else { argv[n++] = "-o"; argv[n++] = objects[k]; }
         argv[n] = NULL;
     }
-    if (!tools(b, jobs, count, false)) return false;
+    if (!tools(b, jobs, count, b->sliced)) return false;
     if (wasm) {
         const char **libs = arena_alloc(a, ((size_t)p->libs.n + 1) * sizeof(*libs));
         for (int k = 0; k < p->libs.n; ++k) libs[k] = strchr(p->libs.v[k], '/') || eq(extension(p->libs.v[k]), ".a") ? join(a, p->root, p->libs.v[k]) : *p->libs.v[k] == '-' ? p->libs.v[k] : concat(a, "-l", p->libs.v[k]);
@@ -837,7 +838,7 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
     }
     for (int i = 0; i < count; ++i) argv[n++] = objects[i];
     if (!archive) n = link_inputs(b, argv, n, mods, darwin, windows, msvc, shared);
-    return tool(b, argv, n, false) == 0;
+    return tool(b, argv, n, b->sliced) == 0;
 }
 
 static void key_part(StrBuf *buf, const char *s) {
@@ -1305,7 +1306,7 @@ static bool compile_artifact(Build *b) {
     if (p->packages.n && (!pkg_flags(b, "--cflags", &p->pkg_cflags) ||
         !pkg_flags(b, "--libs", &p->pkg_libs) || !pkg_flags(b, "--modversion", &p->pkg_versions))) return false;
     clack_sweep_private(parent_dir(a, b->output));
-    if (!make_parent(a, b->output) || !clack_private_dir(parent_dir(a, b->output), b->scratch, sizeof(b->scratch))) {
+    if (!make_parent(a, b->output) || (!*b->scratch && !clack_private_dir(parent_dir(a, b->output), b->scratch, sizeof(b->scratch)))) {
         b->scratch[0] = 0;
         complain("cannot create build directory for", b->output); return false;
     }
@@ -1390,6 +1391,7 @@ static bool compile_artifact(Build *b) {
         }
         if ((!alone && !native_compile(b, result, parent_dir(a, b->runtime), sources, opt)) ||
             !clack_install_artifact(result, b->output, executable)) {
+            if (b->sliced && !r->verbose) return false;
             complain("failed to build", b->output); return false;
         }
         if (!clack_sha256_file_hex(b->output, b->binary_sha)) return false;
@@ -1592,7 +1594,7 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
     ask(&b, ephemeral);
     bool known = req->tests && tests_known(&b, req->tests);
     if (known && tests_over(req, req->tests)) { ok = true; goto done; }
-    if ((known || !req->tests) && answered(&b)) {
+    if (known ? answered_for_the_rest(&b, req->tests) : !req->tests && answered(&b)) {
         if (out) strcpy(out, b.output);
         ok = true; goto done;
     }
@@ -1600,7 +1602,7 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
     if ((!verify || req->header_out_path) && !generate(&b)) goto done;  /* a check does it, too: some faults show only there */
     if (req->tests) { tests_found(&b, req->tests); if (tests_over(req, req->tests)) { ok = true; goto done; } }
     if (!req->check_only && starts_first(&b)) { b.cc = b.quick; strcpy(b.version, b.quick_version); }
-    if (!req->check_only && !compile_artifact(&b)) goto done;
+    if (!req->check_only && !(req->tests ? compile_the_rest(&b, req->tests) : compile_artifact(&b))) goto done;
     if (!export_reports(&b)) goto done;
     if (b.store_path) {
         char cached[PATH_CAP], root[PATH_CAP];

@@ -315,6 +315,8 @@ void clack_draw_say(const char *name, ClackString shown) {
     printf("    %s = %.*s%s\n", name, (int)n, shown.data ? shown.data : "", n < shown.len ? " .." : "");
     fflush(stdout);
 }
+/* `clack test` leaves the function of a test out that is not to be run (clack_test_slice). */
+static void not_in_here(const ClackCase *c) { fprintf(stderr, "error: this program was built without the test %s\n", c->name); exit(2); }
 static int one(Shared *s, const ClackCase *c, bool follow, bool dry) {
     ClackDraw d = {.s = s, .of = c, .follow = follow, .dry = dry, .shows = s->mode == FINAL};
     uint64_t span = s->cases < 32 ? 32 : s->until ? 1024 : s->cases;
@@ -324,6 +326,7 @@ static int one(Shared *s, const ClackCase *c, bool follow, bool dry) {
     s->now.n = s->now.spans = 0; s->phase = MAKE; s->ended = false; ++s->tick;
     for (int i = 0; i < c->knob_count; ++i) { d.lo[i] = c->knobs[i].lo; d.hi[i] = c->knobs[i].hi; d.flo[i] = -INFINITY; d.fhi[i] = INFINITY; }
     if (c->limit_count) narrow(&d);
+    if (!c->run) not_in_here(c);
     int r = c->run(&d);
     s->phase = MAKE;
     return r;
@@ -856,7 +859,7 @@ static void take_note(Result *r) {
     }
 }
 
-bool clack_check_sim_asked; bool (*clack_check_sim_takes)(const char *name);
+bool clack_check_sim_asked = false; bool (*clack_check_sim_takes)(const char *name) = NULL;  /* with a value each: without one a C compiler may make a common symbol, which Clack's own linker does not take */
 int clack_check_main(int argc, char **argv, const ClackCase *cases, int count) {
 #ifdef CLACK_FORKS
     if (argc == 6 && !strcmp(argv[1], "--clack-worker")) {
@@ -876,6 +879,7 @@ int clack_check_main(int argc, char **argv, const ClackCase *cases, int count) {
 #ifdef CLACK_FORKS
         if (!cases[id].given && argc >= 5 && !strcmp(argv[3], "--clack-locks")) { clack_test_locks = atoi(argv[4]); fcntl(clack_test_locks, F_SETFD, FD_CLOEXEC); }
 #endif
+        if (!cases[id].run) not_in_here(&cases[id]);
         if (!cases[id].given) return cases[id].run(NULL);
 #ifdef CLACK_FORKS
         char **rest = argv + 2; char *self = argv[0]; rest[0] = self;  /* the options that are for it follow */
