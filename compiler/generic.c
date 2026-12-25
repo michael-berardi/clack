@@ -5077,7 +5077,12 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
     }
     /* What runs without a call: `drop`, and what a type has of its own for `{:?}`, `==` and `clone` where it is part of another. */
     static const struct { const char *trait, *method; } unasked[] = {{"Drop", "drop"}, {"Debug", "debug__text"}, {"PartialEq", "eq"}, {"Clone", "clone"}, {"Ord", "cmp"}, {"Serialize", "serialize"}, {"Deserialize", "deserialize"}};
-    int given = p->struct_count + p->enum_count;
+    int given = p->struct_count + p->enum_count; bool given_tests = clack_cfg.given; for (int i = 0; clack_cfg.test && i < p->fn_count; ++i) given_tests |= p->all_fns[i]->is_test && p->all_fns[i]->param_count;
+    for (int i = 0; given_tests && i < p->fn_count; ++i) {  /* a parameter that the test does not use is made all the same */
+        Item *fn = p->all_fns[i];
+        if (fn->is_test && fn->generic_count && !fn->package) error(g, fn->span, "CL3003", "a test cannot be generic: nothing says for which type to run it. Write the type", fn->source_name);
+        if (!fn->generic_count && !in_library(g, fn) && (fn->is_test || (clack_cfg.given && (fn->requires_count || fn->ensures_count)))) for (int k = 0; k < fn->param_count; ++k) if (fn->params[k].type && !fn->params[k].is_self) conc(g, inst(g, fn->params[k].type, NULL));
+    }
     for (int structs = 0, enums = 0, i = 0; !d->error_count;) {
         Item *it;
         if (i < given) { it = i < p->struct_count ? p->all_structs[i] : p->all_enums[i - p->struct_count]; ++i; if (in_library(g, it)) continue; }
@@ -5110,6 +5115,12 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
             if (q == 0) it->on_drop = fn; else if (q == 1) it->on_debug = fn; else if (q == 2) it->on_eq = fn; else if (q == 3) it->on_clone = fn; else if (q == 4) it->on_order = fn; else if (q == 5) it->on_write = fn; else it->on_read = fn;
             if (q == 0 && it->is_copy) error(g, it->span, "CL3003", "a type that has a `Drop` cannot be `Copy`", it->source_name);
             if (q == 0 && it->is_repr_c) error(g, it->span, "CL3003", "a type that has a `Drop` cannot be laid out for C", it->source_name);
+        }
+        static const char *const holds[][2] = {{"HashMap", "insert"}, {"HashSet", "insert"}, {"BTreeMap", "insert"}, {"BTreeSet", "insert"}, {"BinaryHeap", "push"}, {"VecDeque", "push_back"}};
+        for (size_t q = 0; given_tests && it->target_ref && q < sizeof(holds) / sizeof(*holds); ++q) {  /* made for a test with parameters (proptest.h) */
+            Found f; size_t n = strlen(holds[q][0]);
+            if (strncmp(it->target_ref->name, holds[q][0], n) || strcmp(it->target_ref->name + n, "__std") || !find_method(g, of, holds[q][1], NULL, &f)) continue;
+            it->on_put = meant(g, f.fn, f.im, fresh(g, f.fn, of, f.sub), of, NULL, it->span, &natural);
         }
     }
     if (d->error_count) return;

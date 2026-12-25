@@ -5885,6 +5885,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
         Text a=param_type(g,&fn->params[0],owner)+1; Value x=lookup(g->vars,fn->params[0].name),y=lookup(g->vars,fn->params[1].name);
         if (!empty(a)) line(g,"%s cl_kept = *%s; *%s = *%s; *%s = cl_kept;",storage(g,a),x.code,x.code,y.code,y.code);
     }
+    if (starts(fn->source_name,"hint__black_box") && fn->param_count==1 && !empty(g->ret)) line(g,"CLACK_BLACK_BOX(&%s);",lookup(g->vars,fn->params[0].name).code);
     if (fn->is_cell && fn->per_thread) {
         Text t=starts(g->ret,"&")?g->ret+1:g->ret,end=fmt(g,"%s__end",symbol(g,fn,owner)); bool drops=managed(g,t);
         if (drops) sb_printf(&g->protos,"static void %s(void *);\n",end);
@@ -6123,114 +6124,7 @@ static void exit_status(CG *g,Item *fn,bool test) {
         line(g,"return 0;");
     } else line(g,"return (int)%s();",name);
 }
-static void test_runner(CG *g) {
-    /* The runtime's panic is noreturn. Run tests in isolated children so even
-     * bounds/overflow traps count as failures and cannot corrupt JSON output. */
-    int count=0;
-    line(g,"if (argc == 3 && strcmp(argv[1], \"--clack-test-id\") == 0) {"); g->indent++;
-    line(g,"switch (atoi(argv[2])) {"); g->indent++;
-    for (int i=0;i<g->p->fn_count;i++) {
-        Item *fn=g->p->all_fns[i];
-        if (fn->package || (!fn->is_test && !attr(fn,"test"))) continue;
-        line(g,"case %d: {",count++); g->indent++;
-        exit_status(g,fn,true);
-        g->indent--; line(g,"}");
-    }
-    line(g,"default: return 2;");
-    g->indent--; line(g,"}"); g->indent--; line(g,"}");
-    line(g,"static const char *const names[] = {"); g->indent++;
-    for (int i=0;i<g->p->fn_count;i++) {
-        Item *fn=g->p->all_fns[i];
-        if (!fn->package && (fn->is_test || attr(fn,"test"))) line(g,"%s,",quote(g,fn->module?fmt(g,"%s::%s",fn->module,fn->source_name?fn->source_name:fn->name):fn->source_name?fn->source_name:fn->name));
-    }
-    line(g,"NULL"); g->indent--; line(g,"};");
-    /* `#[ignore]` is not run; `#[should_panic]` passes when the test ends with a panic, with the `expected` text in it if one is given. */
-    line(g,"static const struct { bool ignored; const char *panics; } marks[] = {"); g->indent++;
-    for (int i=0;i<g->p->fn_count;i++) {
-        Item *fn=g->p->all_fns[i];
-        if (fn->package || (!fn->is_test && !attr(fn,"test"))) continue;
-        Text panics="NULL";
-        for (int k=0;k<fn->attr_count;k++) if (eq(fn->attrs[k].name,"should_panic")) {
-            Text said=fn->attrs[k].arg;
-            panics=quote(g,!said?"":starts(said,"expected=")?said+9:said);
-        }
-        line(g,"{ %s, %s },",attr(fn,"ignore")?"true":"false",panics);
-    }
-    line(g,"{ false, NULL }"); g->indent--; line(g,"};");
-    sb_push_str(g->out,
-        "    const char *mode = getenv(\"CLACK_TEST_JSON\");\n"
-        "    bool json = mode && !strcmp(mode, \"1\");\n"
-        "    ClackTestArgs asked = clack_test_args(argc, argv);\n"
-        "    if (asked.bad) return 2;\n"
-        "    json |= asked.json;\n"
-        "    int passed = 0, failed = 0, ignored = 0, shown = 0, code = 0;\n"
-        "    if (json) printf(\"{\\\"schema_version\\\":\\\"" CLACK_SCHEMA_VERSION "\\\",\\\"tests\\\":[\");\n"
-        "    for (int i = 0; names[i]; ++i) {\n"
-        "        int take = clack_test_takes(&asked, names[i], marks[i].ignored);\n"
-        "        if (!take) continue;\n"
-        "        if (asked.list) { if (!json) printf(\"%s: test\\n\", names[i]); continue; }\n"
-        "        if (take == 2) {\n"
-        "            ++ignored;\n"
-        "            if (json) printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"status\\\":\\\"IGNORED\\\",\\\"duration_ns\\\":0}\", shown++ ? \",\" : \"\", names[i]);\n"
-        "            else printf(\"IGNORED %s\\n\", names[i]);\n"
-        "            continue;\n"
-        "        }\n"
-        "        ClackVec args = clack_vec_new(sizeof(ClackString));\n"
-        "        ClackString flag = clack_str_from_cstr(\"--clack-test-id\");\n"
-        "        ClackString id = clack_str_from_i64(i);\n"
-        "        clack_vec_push_raw(&args, &flag);\n"
-        "        clack_vec_push_raw(&args, &id);\n"
-        "        int64_t start = clack_time_monotonic_ns();\n"
-        "        ClackString program = clack_str_from_cstr(argv[0]), cwd = clack_str_new();\n"
-        "        ClackCmdOutput r = clack_proc_run(program, args, cwd);\n"
-        "        long long ns = (long long)((uint64_t)clack_time_monotonic_ns() - (uint64_t)start);\n"
-        "        bool ok = r.ok && r.exit_code == 0;\n"
-        "        if (marks[i].panics) {\n"
-        "            ClackString said = clack_str_from_cstr(marks[i].panics);\n"
-        "            ok = !ok && (!said.len || clack_str_contains(r.stderr_str, said));\n"
-        "            clack_str_drop(&said);\n"
-        "        }\n"
-        "        if (ok) ++passed; else { ++failed; code = !marks[i].panics && r.exit_code > 0 && r.exit_code < 126 ? (int)r.exit_code : 1; }\n"
-        "        if (json) {\n"
-        "            printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"status\\\":\\\"%s\\\",\\\"duration_ns\\\":%lld}\",\n"
-        "                   shown++ ? \",\" : \"\", names[i], ok ? \"PASS\" : \"FAIL\", ns);\n"
-        "        } else {\n"
-        "            printf(\"%s %s (%lld ns)\\n\", ok ? \"PASS\" : \"FAIL\", names[i], ns);\n"
-        "            if ((!ok || asked.loud) && r.stdout_str.len) clack_io_print(r.stdout_str);\n"
-        "            clack_io_flush();  /* in order, and what is slow or hangs is seen at once */\n"
-        "            if ((!ok || asked.loud) && r.stderr_str.len) clack_io_eprintln(r.stderr_str);\n"
-        "        }\n"
-        "        clack_str_drop(&program); clack_str_drop(&cwd);\n"
-        "        clack_str_drop(&flag); clack_str_drop(&id); clack_vec_drop(&args);\n"
-        "        clack_str_drop(&r.stdout_str); clack_str_drop(&r.stderr_str);\n"
-        "    }\n"
-        "    if (asked.list && !json) return 0;\n"
-        "    if (json) printf(\"],\\\"passed\\\":%d,\\\"failed\\\":%d}\\n\", passed, failed);\n"
-        "    else if (ignored) printf(\"%d passed; %d failed; %d ignored\\n\", passed, failed, ignored);\n"
-        "    else printf(\"%d passed; %d failed\\n\", passed, failed);\n"
-        "    return passed + failed == 1 ? code : failed != 0;  /* the only test that ran may have ended the program with a code of its own */\n");
-}
-static void bench_runner(CG *g) {
-    for (int i=0;i<g->p->fn_count;i++) {
-        Item *fn=g->p->all_fns[i];
-        if (fn->package || (!fn->is_bench && !attr(fn,"bench"))) continue;
-        line(g,"{"); g->indent++;
-        line(g,"uint64_t samples[30];");
-        line(g,"for (int i = 0; i < 30; ++i) {"); g->indent++;
-        line(g,"uint64_t start = (uint64_t)clack_time_monotonic_ns();");
-        Text t=ret_type(g,fn,NULL);
-        if (managed(g,t)) drop(g,local(g,t,fmt(g,"%s()",symbol(g,fn,NULL))));
-        else line(g,"(void)%s();",symbol(g,fn,NULL));
-        line(g,"uint64_t ns = (uint64_t)clack_time_monotonic_ns() - start;");
-        line(g,"int j = i;");
-        line(g,"while (j && samples[j - 1] > ns) { samples[j] = samples[j - 1]; --j; }");
-        line(g,"samples[j] = ns;"); g->indent--; line(g,"}");
-        line(g,"uint64_t median = samples[14] + (samples[15] - samples[14]) / 2;");
-        line(g,"printf(\"%%s: median %%llu ns, p95 %%llu ns\\n\", %s, (unsigned long long)median, (unsigned long long)samples[28]);",quote(g,shown_name(g,fn)));
-        g->indent--; line(g,"}");
-    }
-    line(g,"return 0;");
-}
+#include "proptest.h"
 static void entry(CG *g) {
     int starts_=0;
     for (int i=0;i<g->p->fn_count;i++) if (g->p->all_fns[i]->is_start)
@@ -6241,10 +6135,12 @@ static void entry(CG *g) {
         if (!g->opt->emit_c_header) error(g,(Span){0},"binary requires a main function");
         return;
     }
+    StrBuf table={0}; bool tests=g->opt->emit_test_runner,benches=!tests && g->opt->emit_bench_runner;
+    if (tests) test_runner(g,&table); else if (benches) bench_runner(g,&table);
+    if (tests || benches) { g->needs_rt=true; line(g,"static const %s cl_table[] = {\n%s    { 0 }\n};",tests?"ClackCase":"ClackBench",table.data?table.data:""); sb_free(&table); }
     line(g,"int main(int argc, char **argv) {"); g->indent++;
     line(g,"clack_rt_init(argc, argv);");
-    if (g->opt->emit_test_runner) test_runner(g);
-    else if (g->opt->emit_bench_runner) bench_runner(g);
+    if (tests || benches) line(g,"return clack_%s_main(argc, argv, cl_table, (int)(sizeof(cl_table) / sizeof(cl_table[0])) - 1);",tests?"check":"bench");
     else exit_status(g,main_fn,false);
     g->indent--; line(g,"}");
 }

@@ -32,7 +32,7 @@ mod inner { pub mod deep { #[test] fn beta() {} #[test] fn gamma() {} } }
 CL
 is() {  # is <what is expected> <arguments>
   local want=$1 got; shift
-  got=$("$clack" test "$tmp/src/main.cl" -- "$@" 2>&1 | sed -E 's/ \([0-9]+ ns\)//; s/"duration_ns":[0-9]+/"duration_ns":0/' | tr '\n' '|') || true
+  got=$("$clack" test --no-cache "$tmp/src/main.cl" -- "$@" 2>&1 | sed -E 's/ \([0-9]+ ns\)//; s/"duration_ns":[0-9]+/"duration_ns":0/' | tr '\n' '|') || true
   [ "$got" = "$want" ] && echo "ok   $*" || { echo "FAIL $*: expected '$want', got '$got'"; exit 1; }
 }
 is 'PASS one::tests::alpha|PASS one::tests::beta|PASS top|PASS inner::deep::beta|PASS inner::deep::gamma|IGNORED slow|PASS ends|PASS starts|7 passed; 0 failed; 1 ignored|'

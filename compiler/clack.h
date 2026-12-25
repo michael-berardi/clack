@@ -220,6 +220,7 @@ typedef struct ClackCfg {
     const char *pkg_name, *pkg_version, *pkg_dir;  /* for env!("CARGO_PKG_..") */
     const char *file;        /* the source being parsed, for include_str! inside concat! */
     bool test, release;
+    bool given;              /* `clack test --contracts`: what makes a set or a map of the library is needed, as for a test with parameters */
     int package;             /* the package whose code is read; 0 for the project */
     bool in_package;         /* a package's code: it sees neither `test` nor the project's features */
     bool whole;              /* the stage that knows all types is asked, whatever the program looks like */
@@ -743,7 +744,7 @@ struct Item {
     bool self_in_box;       /* a method with `self: Box<Self>` */
     struct Item *of_impl;   /* of a method: where it is written */
     TypeExpr *gives_out;    /* generic.c, of a copy: a `&` that K stands for in `I: Iterator<Item = K>` */
-    struct Item *on_drop, *on_debug, *on_eq, *on_order, *on_clone, *on_write, *on_read;  /* struct or enum: what it has of its own for these, where nobody wrote the call */
+    struct Item *on_drop, *on_debug, *on_eq, *on_order, *on_clone, *on_write, *on_read, *on_put;  /* on_put: insert() or push() of a set, a map or a list of the library. The others: */  /* struct or enum: what it has of its own for these, where nobody wrote the call */
 };
 
 typedef struct ModuleAst {
@@ -1054,6 +1055,23 @@ bool clack_write_evidence_json(const char *path, const SourceSet *ss,
 bool clack_export_antt(const char *out_dir, const SemaProgram *sema,
                        const MirProgram *mir, const VerifyReport *rep);
 
+/* ---- Tests (proptest.h, testcache.c) ---- */
+typedef struct ClackTest {
+    const char *name, *entry;    /* the C function that runs it */
+    const Item *fn;
+    bool ignored, given, alone, panics_with;  /* panics_with: #[should_panic(expected = "..")] */
+    const char *skip;            /* why it cannot be run, or NULL */
+    char key[65];                /* what its result depends on; "" when it has to be run every time, and then `reaches` says why */
+    const char *reaches;
+    bool changes;                /* it reaches something that changes things outside of the program */
+    bool proved;
+    int64_t *words; int word_count;       /* the numbers and the texts in the code it reaches */
+    const char **texts; int text_count;
+} ClackTest;
+typedef struct ClackTests { ClackTest *v; int n, cap; Arena *arena; } ClackTests;
+/* Works out `key`, `reaches`, `words` and `texts` of each from the generated C. `salt`: what else a result depends on. */
+void clack_test_keys(Arena *a, const char *c, size_t len, ClackTests *tests, const SourceSet *ss, const char *salt);
+
 /* ---- Verified-Semantics Portable C11 Backend ---- */
 typedef struct CodegenOpts {
     bool emit_line_directives;
@@ -1064,6 +1082,8 @@ typedef struct CodegenOpts {
     bool staticlib_mode;
     const char *header_out_path;
     const char *source_root;  /* a release build names sources from here on, not by where they are on this machine */
+    bool contracts;          /* the tests are the functions with `requires` or `ensures` */
+    struct ClackTests *tests;  /* filled in: what there is to run (testcache.c) */
     struct CUnits { StrBuf *v; int n; } *units;  /* a long program also in parts that are compiled side by side; none for a short one */
 } CodegenOpts;
 
@@ -1108,8 +1128,8 @@ bool clack_cas_ensure_runtime(const char *rt_dir, const char *cc,
 /* Optional runtime modules. The core archive (libclack_rt.a) stays free of
  * sockets, threads and libcurl; each module below is its own lazily built
  * CAS archive, linked only into programs whose generated C references it. */
-enum { CLACK_RT_MOD_HTTP = 1u, CLACK_RT_MOD_NET = 2u, CLACK_RT_MOD_THREAD = 4u, CLACK_RT_MOD_ML = 8u, CLACK_RT_MOD_STD = 16u, CLACK_RT_MOD_COUNT = 5 };
-const char *clack_runtime_mod_name(int index);       /* "http", "net", "thread", "ml", "std" */
+enum { CLACK_RT_MOD_HTTP = 1u, CLACK_RT_MOD_NET = 2u, CLACK_RT_MOD_THREAD = 4u, CLACK_RT_MOD_ML = 8u, CLACK_RT_MOD_STD = 16u, CLACK_RT_MOD_CHECK = 32u, CLACK_RT_MOD_COUNT = 6 };
+const char *clack_runtime_mod_name(int index);       /* "http", "net", "thread", "ml", "std", "check" */
 unsigned clack_runtime_mods_used(const char *c_text); /* CLACK_RT_MOD_* bit set */
 /* core_lib_path is the archive returned by clack_cas_ensure_runtime; the
  * module is compiled against the header published beside it. out_deps
@@ -1146,6 +1166,10 @@ typedef struct BuildRequest {
     bool verbose;
     bool locked, offline;        /* packages: keep clack.lock as it is; ask no network */
     const char *features;        /* --features a,b */
+    bool contracts;              /* test: --contracts */
+    const char *save, *compare, *against;  /* bench */
+    bool fail_on_regression;
+    struct TestRun *tests;       /* testrun.h: which tests there are, and which have to be run */
     int run_argc;
     char **run_argv;
 } BuildRequest;
@@ -1155,6 +1179,7 @@ int clack_cmd_build(const BuildRequest *req, char *out_bin_path, size_t out_cap)
 int clack_cmd_run(const BuildRequest *req);
 int clack_cmd_eval(const BuildRequest *req, const char *code);
 int clack_cmd_test(const BuildRequest *req);
+int clack_bench_run(const BuildRequest *req, const char *program);  /* benchrun.c */
 int clack_cmd_bench(const BuildRequest *req);
 int clack_cmd_check(const BuildRequest *req);
 int clack_cmd_verify(const BuildRequest *req);
