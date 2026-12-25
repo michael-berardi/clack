@@ -20,8 +20,8 @@ with tempfile.TemporaryDirectory() as tmp:
     listed = [l.split()[0] for l in (own / 'names').read_text().splitlines()[1:-1]]
     assert listed == ours, f'packages/names lists {listed}, library/ has {ours}: clack publish --to packages'
     if sys.platform != 'darwin':  # what is of the Mac says so
-        said = {n: (root / 'library' / n / 'clack.toml').read_text() for n in ours}
-        for name in [n for n in ours if 'macos_c_sources' in said[n] and '\nc_sources' not in said[n] and 'linux_c_sources' not in said[n]]:
+        settings = {n: (root / 'library' / n / 'clack.toml').read_text() for n in ours}
+        for name in [n for n in ours if 'macos_c_sources' in settings[n] and '\nc_sources' not in settings[n] and 'linux_c_sources' not in settings[n]]:
             ours.remove(name)
             run('new', name + '_app', registry=own)
             run('add', name, '--project', work / (name + '_app'), registry=own)
