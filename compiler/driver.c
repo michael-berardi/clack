@@ -486,6 +486,7 @@ static bool analyze_as_written(Build *b) {
     clack_token_list_free(&tokens);
     if (!mod || b->diags.error_count) return false;
     mod->rust_dialect |= rust;
+    clack_says_why(a, mod, &b->diags);
     if (!clack_sema_check(a, &b->ss, mod, parent_dir(a, path), &b->project.uses, &b->sema, &b->diags) ||
         b->diags.error_count) return false;
     if (!clack_build_and_check_mir(a, &b->sema, &b->mir, &b->diags) || b->diags.error_count) return false;

@@ -926,6 +926,15 @@ static void as_pointed(G *g, Expr *e, T *want) {
     T *w = resolve(want), *in = type(g, TY_TUPLE, NULL, NULL), *as = named(g, "Fn", 1, in, NULL);
     in->args = w->args; in->arg_count = w->arg_count; as->inner = w->inner; library_fn(g, e, as);
 }
+/* A `&str` in an option, a list or the like, where `want` has a `String`. */
+static bool lent_inside(T *got, T *want) {
+    got = resolve(got); want = resolve(want);
+    if (!got || !want || want->kind == TY_REF) return false;
+    if (got->kind == TY_REF) return !got->is_mut && text(want) && text(plain(got));
+    if (element(got) && element(want)) return lent_inside(element(got), element(want));
+    for (int i = 0; got->kind == want->kind && i < got->arg_count && i < want->arg_count; ++i) if (lent_inside(got->args[i], want->args[i])) return true;
+    return false;
+}
 /* The value of `e` goes where a `want` is. */
 static bool copies(G *g, T *t);
 /* `b.v[0]` that is `*b`, or what a method takes by value: b is gone then, and nothing is left in it that would be dropped once more. */
@@ -1024,6 +1033,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
         e->kind = EXPR_BLOCK; e->tail_expr = now; ADD(e->stmts, e->stmt_count, let); ADD(e->stmts, e->stmt_count, inside); e->known = want; return;
     }
     e->owned_copy = want->kind == TY_NAMED && !want->raw && (got->kind == TY_REF ? !got->is_mut : text(want));
+    e->owned_copy |= got->kind != TY_REF && lent_inside(got, want);
     meet(g, got, want);
 }
 static T *give(G *g, Expr *e, T *want) {

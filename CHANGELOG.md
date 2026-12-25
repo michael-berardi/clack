@@ -23,7 +23,7 @@ Clack makes programs for Windows, runs on Linux on x86-64 and with musl, and has
 - `clack check` of 100,000 lines from nothing takes 1.0 s instead of 1.6 s.
 
 ### Fixed
-- **`let part: String = s.trim_ascii();` could read freed memory once `s` had changed**, and so could any method of a `String` or a list, from the library or from a trait, that gives a `&str` where a `String` is kept: in a field, a list, an argument or what a function gives back. A copy is made there now, as for `s.trim()`, a function and a method of a struct. `.to_string()` was always right. 0.7.1 had this too.
+- **`let part: String = s.trim_ascii();` could read freed memory once `s` had changed**, and so could any method of a `String` or a list, from the library or from a trait, that gives a `&str` where a `String` is kept: in a field, a list, an argument or what a function gives back. A copy is made there now, as for `s.trim()`, a function and a method of a struct. So it is for a `&str` in an option, a tuple, a list or a result: `let part: Option<String> = s.strip_prefix("a");`. `.to_string()` was always right. 0.7.1 had this too.
 - The borrow checker refused to change `s` after such a call.
 - A program that handles SIGPIPE itself was ended by `println!` when nobody read its output. This was new in 0.8.0.
 - Linux with musl, such as Alpine: 0.8.0 did not build there.

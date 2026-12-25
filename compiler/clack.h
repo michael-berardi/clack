@@ -683,6 +683,7 @@ struct Item {
     bool is_pure;
     bool is_test;
     bool is_unsafe;         /* `unsafe fn`: called in an unsafe block only */
+    bool is_entry;          /* the program begins here: it calls `main` and says why that failed */
     bool is_start;          /* runs before `main`: from a static in the section of the initializers */
     bool is_bench;
     bool is_no_mangle;
@@ -789,6 +790,7 @@ typedef struct ModuleAst {
 
 ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
                        const char *mod_name, DiagList *diags);
+void clack_says_why(Arena *arena, ModuleAst *root, DiagList *diags);
 
 /* ---- Sema / Program Symbol Table ---- */
 /* The places in a list that have a name, in the order of the list: for (int i=clack_named(&x,name);i>=0;i=x.next[i]) */

@@ -21,5 +21,14 @@ ends 1 'Error: E { n: 4 }' '#[derive(Debug)] struct E { n: i32 } fn main() -> Re
 ends 3 '' '#[derive(Debug)] enum E { A } fn main() -> Result<i32, E> { if std::env::args().count() > 5 { return Err(E::A); } Ok(3) }'
 ends 0 'fine' 'fn main() -> std::io::Result<()> { println!("fine"); Ok(()) }'
 ends 1 'a text as it is' 'fn main() -> Result<(), String> { Err("a text as it is".to_string()) }'
+ends 1 'why' "fn main() -> Result<(), &'static str> { Err(\"why\") }"
+ends 1 'why' 'type S = String; fn main() -> Result<(), S> { Err("why".to_string()) }'
+ends 1 "$none" 'type Res = Result<(), std::io::Error>; fn main() -> Res { std::fs::read("/none/x")?; Ok(()) }'
+ends 5 '' 'type Code = i32; fn main() -> Code { 5 }'
+ends 1 'Error: Error' 'fn main__body() -> i32 { 3 } fn main() -> Result<(), std::fmt::Error> { assert_eq!(main__body(), 3); Err(std::fmt::Error) }'
+# Who calls a `main` gets what it gives, and nothing is said.
+ends 0 'true' 'use std::cell::Cell; thread_local! { static N: Cell<i32> = Cell::new(0); } fn main() -> Result<(), std::fmt::Error> { N.with(|n| n.set(n.get() + 1)); if N.with(|n| n.get()) > 1 { return Err(std::fmt::Error); } println!("{}", main().is_err()); Ok(()) }'
+printf '%s\n' 'pub struct Quiet { pub n: i32 }' '#[derive(Debug)] pub struct Loud { pub n: i32 }' 'pub fn main() -> Result<(), Quiet> { Err(Quiet { n: 1 }) }' 'pub mod more { pub fn main() -> Result<(), super::Loud> { Err(super::Loud { n: 1 }) } }' > "$tmp/cli.cl"
+ends 0 'true true' 'mod cli; fn main() { println!("{} {}", cli::main().is_err(), cli::more::main().is_err()); }'
 [ $bad = 0 ] && echo "ok   main says why it failed"
 exit $bad

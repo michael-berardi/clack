@@ -1,0 +1,27 @@
+Some("cdefghabcdefghabcdefghabcdefghabcdefgh")
+Some("cdefghabcdefghabcdefghabcdefghabcdefgh")
+("abcdefghabcdefghabcdefghabcdef", 7)
+["abcdefghabcdefghabcdefghabcdef", "bcdefghabcdefghabcdefghabcdefg"]
+Ok("abcdefghabcdefghabcdefghabcdef")
+Some(("abc", "efghabcdefghabcdefghabcdefghabcdefgh"))
+Some("bcdefghabcdefghabcdefghabcdef")
+("abcdefghabcdefghabcd", "efghabcdefghabcdefgh")
+Some("cdefghabcdefghabcdefghabcdefghabcdefgh") ["abcdefghabcdefghabcdefghabcdef", "bcdefghabcdefghabcdefghabcdefg"]
+[Some("cdefghabcdefghabcdefghabcdefghabcdefgh"), Some("cdefghabcdefghabcdefghabcdef")]
+["abcdefghabcdefghabcdefghabcdef", "bcdefghabcdefghabcdefghabcdefg"]
+Some("cdefghabcdefghabcdefghabcdefghabcdefgh")
+Some([("abcdefghabcdefghabcdefghabcdef", 1)])
+Some("abcdefghabcdefghabcdefghabcdef")
+abcdefghabcdefghabcdefghabcdef
+Some("cdefghabcdefghabcdefghabcdefghabcdefgh") Some("cdefghabcdefghabcdefghabcdefghabcdefgh")
+Some("cdefghabcdefghabcdefghabcdefghabcdefgh")
+Some("cdefghabcdefghabcdefghabcdef")
+Some("abcdefghabcdefghabcdefghabcdef")
+Some("cdefghabcdefghabcdefghabcdefghabcdefgh")
+Some("cdefghabcdefghabcdefghabcdefghabcdefgh")
+[Some("cdefghabcdefghabcdefghabcdefghabcdefgh"), None]
+("xyzxyzxyzxyzxyzxyzxy", 16)
+Some("abcdefghabcdefghabcdefghabcdefghabcdefgh") Some("efgh")
+[("abc", "fghabcdefghabcdefghabcdefghabcdefgh")]
+Some("literal")
+159800 50

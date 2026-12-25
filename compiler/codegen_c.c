@@ -6718,7 +6718,11 @@ static void entry(CG *g) {
     line(g,"clack_rt_init(argc, argv);");
     if (tests && g->sim) line(g,"clack_check_sim_asked = clack_sim_args(&argc, argv); clack_check_sim_takes = clack_sim_takes;");
     if (tests || benches) line(g,"return clack_%s_main(argc, argv, cl_table, (int)(sizeof(cl_table) / sizeof(cl_table[0])) - 1);",tests?"check":"bench");
-    else exit_status(g,main_fn,false);
+    else {
+        Text t=ret_type(g,main_fn,NULL);
+        for (int i=0;i<g->p->fn_count && !(result(t) && string(arg(g,t,1)));i++) if (g->p->all_fns[i]->is_entry) main_fn=g->p->all_fns[i];
+        exit_status(g,main_fn,false);
+    }
     g->indent--; line(g,"}");
 }
 static void generate(CG *g,StrBuf *out,bool header) {
