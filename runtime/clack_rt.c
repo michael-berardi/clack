@@ -2305,13 +2305,16 @@ static int hex_digit(char c) {
 /* A value is 16 bytes. What parse makes lies in one arena: the values of a list or an object stand side by side in one block (`flat`), the
  * texts apart from them. A value never moves, for a program may hold one while it changes what is around it: the first change makes a
  * list or an object `spread`, with pointers to the values where they are. A value made one by one is a block of its own (`alone`), and so
- * are its text (`loose`) and its pointers. Before the values or pointers stands a JsonBlock; what has none is empty and in no arena. */
+ * are its text (`loose`) and its pointers. Before the values or pointers stands a JsonBlock; what has none is empty and in no arena.
+ * What is `plain` lies in an arena and can be written as it is. */
 #define JSON_SLAB_SIZE 4096u
 #define JSON_MOST_SLAB_SIZE ((size_t)1 << 20)
 typedef struct JsonSlab { struct JsonSlab *next; } JsonSlab;
 typedef struct { ClackJsonArena *arena; size_t cap; } JsonBlock;
 struct ClackJsonArena {
-    unsigned char *cursor;   /* values come from here on, texts from the end */
+    unsigned char *cursor;
+    char *text;              /* where the next text goes; behind `room` more bytes are JSON_LOOSE_END that nothing uses */
+    size_t room;
     size_t left, next;       /* `next`: the size of the slab after this one */
     size_t size;             /* of all slabs */
     JsonSlab *extra;
@@ -2325,7 +2328,7 @@ typedef struct { JsonKey key; ClackJson *val; } JsonPair;
 static ClackJsonArena *json_arena_new(size_t size) {
     unsigned char *data = clack_alloc(size);
     ClackJsonArena *a = (ClackJsonArena *)(void *)data;
-    *a = (ClackJsonArena){data + sizeof *a, size - sizeof *a, size * 4, size, NULL, false, {a, 0}};
+    *a = (ClackJsonArena){data + sizeof *a, NULL, 0, size - sizeof *a, size * 4, size, NULL, false, {a, 0}};
     return a;
 }
 static __attribute__((noinline)) void json_arena_extend(ClackJsonArena *a, size_t need) {
@@ -2346,16 +2349,35 @@ static inline void *json_alloc(ClackJsonArena *a, size_t n) {
     a->cursor += n; a->left -= n;
     return p;
 }
-/* Room for a text and the 0 after it. The end of what is left is not aligned: json_alloc is only ever asked for multiples of 8, from the front. */
+/* Texts lie one after the other in blocks of their own. A copy may write JSON_LOOSE_END bytes more than it needs, and reading a text may go as
+ * far past it: a short one is then moved in one step, whatever its length. */
+enum { JSON_LOOSE_END = 16 };
+static __attribute__((noinline)) void json_text_extend(ClackJsonArena *a, size_t need) {
+    size_t n = a->size / 16;
+    n = n < 256 ? 256 : n > 65536 ? 65536 : n & ~(size_t)7;
+    if (n < need) n = size_add(need, 7) & ~(size_t)7;
+    a->text = json_alloc(a, n + JSON_LOOSE_END);
+    a->room = n;
+}
+/* Room for a text and the 0 after it. */
 static inline char *json_room_for_text(ClackJsonArena *a, size_t len) {
     size_t n = size_add(len, 1);
-    if (CLACK_UNLIKELY(n > a->left)) json_arena_extend(a, n);
-    a->left -= n;
-    return (char *)a->cursor + a->left;
+    if (CLACK_UNLIKELY(n > a->room)) json_text_extend(a, n);
+    char *at = a->text;
+    a->text += n; a->room -= n;
+    return at;
 }
 static inline const char *json_copy(ClackJsonArena *a, const char *s, size_t len) {
     char *data = json_room_for_text(a, len);
     copy_short(data, s, len);
+    data[len] = 0;
+    return data;
+}
+/* The same, where 16 bytes can be read at s. */
+static inline const char *json_copy_open(ClackJsonArena *a, const char *s, size_t len) {
+    char *data = json_room_for_text(a, len);
+    memcpy(data, s, 16);
+    if (CLACK_UNLIKELY(len > 16)) memcpy(data + 16, s + 16, len - 16);
     data[len] = 0;
     return data;
 }
@@ -2584,7 +2606,7 @@ static void json_clone_to(ClackJsonArena *a, const ClackJson *v, ClackJson *out,
 }
 ClackJson *clack_json_clone(const ClackJson *v) {
     if (!v) return NULL;
-    if (v->kind == CLACK_JSON_STR) { ClackJson *s = clack_json_str(json_text(v)); s->plain = v->plain; return s; }
+    if (v->kind == CLACK_JSON_STR) return clack_json_str(json_text(v));  /* not `plain`: what is, ends in room to spare */
     if (!json_holds(v) || !v->len) return json_new((ClackJson){.kind = v->kind, .u = json_holds(v) ? (ClackJsonData){0} : v->u});
     ClackJson out;
     json_clone_to(json_arena_new(v->len < 8 ? 512 : JSON_SLAB_SIZE), v, &out, 0);
@@ -2907,7 +2929,7 @@ static inline const char *json_value(JsonParser *p, const char *at, unsigned dep
         bool copied;
         at = json_scan(p, at, &t, &copied);
         if (!at) return NULL;
-        if (!copied) t.text = json_copy(p->arena, t.text, t.len);
+        if (!copied) t.text = end - t.text >= 16 ? json_copy_open(p->arena, t.text, t.len) : json_copy(p->arena, t.text, t.len);
         *v = (ClackJson){.kind = CLACK_JSON_STR, .plain = t.plain, .len = t.len, .u.text = t.text};
         return at;
     }
@@ -3076,7 +3098,9 @@ static char *json_quote_checked(JsonOutput *out, char *to, ClackString s, JsonSt
 static inline char *json_quote(JsonOutput *out, char *to, ClackString s, bool plain, JsonStyle style) {
     if (!plain) return json_quote_checked(out, to, s, style);
     to = json_room(out, to, s.len);
-    *to = '"'; copy_short(to + 1, s.data, s.len); to[s.len + 1] = '"';
+    *to = '"'; memcpy(to + 1, s.data, 16);
+    if (CLACK_UNLIKELY(s.len > 16)) memcpy(to + 17, s.data + 16, s.len - 16);
+    to[s.len + 1] = '"';
     return to + s.len + 2;
 }
 
@@ -3086,8 +3110,10 @@ static char *json_indent(JsonOutput *out, char *to, unsigned depth) {
     return to + 1 + 2 * depth;
 }
 
-static char *json_write(JsonOutput *out, char *to, const ClackJson *v, JsonStyle style, unsigned depth) {
-    REQUIRE(depth <= JSON_MAX_DEPTH, "JSON nesting too deep");
+static char *json_write_compact(JsonOutput *out, char *to, const ClackJson *v, unsigned depth);
+static char *json_write_pretty(JsonOutput *out, char *to, const ClackJson *v, unsigned depth);
+static char *json_write_canonical(JsonOutput *out, char *to, const ClackJson *v, unsigned depth);
+static inline __attribute__((always_inline)) char *json_write(JsonOutput *out, char *to, const ClackJson *v, JsonStyle style, unsigned depth) {
     switch (v ? (ClackJsonKind)v->kind : CLACK_JSON_NULL) {
     case CLACK_JSON_NULL: memcpy(to, "null", 4); return to + 4;
     case CLACK_JSON_BOOL: memcpy(to, v->u.b ? "true" : "false", 5); return to + (v->u.b ? 4 : 5);
@@ -3108,8 +3134,12 @@ static char *json_write(JsonOutput *out, char *to, const ClackJson *v, JsonStyle
         memcpy(to, buf, n);
         return to + n;
     }
-    default: break;
+    default: return style == JSON_COMPACT ? json_write_compact(out, to, v, depth) : style == JSON_PRETTY ? json_write_pretty(out, to, v, depth) : json_write_canonical(out, to, v, depth);
     }
+}
+/* A list or an object, in one style: each has code of its own. */
+static inline __attribute__((always_inline)) char *json_write_all(JsonOutput *out, char *to, const ClackJson *v, JsonStyle style, unsigned depth) {
+    REQUIRE(depth <= JSON_MAX_DEPTH, "JSON nesting too deep");
     bool object = v->kind == CLACK_JSON_OBJECT;
     size_t len = v->len;
     JsonShown local[16], *order = NULL;
@@ -3141,6 +3171,9 @@ static char *json_write(JsonOutput *out, char *to, const ClackJson *v, JsonStyle
     if (order && order != local) free(order);
     return to;
 }
+static char *json_write_compact(JsonOutput *out, char *to, const ClackJson *v, unsigned depth) { return json_write_all(out, to, v, JSON_COMPACT, depth); }
+static char *json_write_pretty(JsonOutput *out, char *to, const ClackJson *v, unsigned depth) { return json_write_all(out, to, v, JSON_PRETTY, depth); }
+static char *json_write_canonical(JsonOutput *out, char *to, const ClackJson *v, unsigned depth) { return json_write_all(out, to, v, JSON_CANONICAL, depth); }
 
 /* About how long the text of a value is that was read in one piece: a third of what it takes up. What is asked for and not written to costs
  * nothing, and what is written once does not have to move. */
