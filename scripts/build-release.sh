@@ -36,6 +36,10 @@ rm -rf "$WORK/source"
 printf 'fn main() {\n    println!("packed");\n}\n' > "$WORK/packed.clack"
 CLACK_CACHE_DIR="$WORK/cache" "$BIN" build --release -o "$WORK/packed" "$WORK/packed.clack" >/dev/null
 [ "$("$WORK/packed")" = packed ] || fail "the packed compiler does not build a working program"
+# 0.7.0 was packed without the C files of the standard library: a program that takes something of every one of them.
+cp tests/trust/installed.cl "$WORK/installed.cl"
+(cd "$WORK" && env -i HOME="$HOME" PATH="$PATH" CLACK_CACHE_DIR="$WORK/cache2" "$BIN" run installed.cl > "$WORK/installed.out") || fail "the packed compiler does not build a program that uses the standard library"
+[ "$(cat "$WORK/installed.out")" = "all of it" ] || fail "the packed compiler builds a wrong program"
 
 cp README.md CHANGELOG.md LICENSE NOTICE PRIVACY.md "$WORK/$NAME/"
 COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname root -C "$WORK" -czf "$OUT/$NAME-macos-arm64.tar.gz" "$NAME"
