@@ -438,7 +438,7 @@ static void configure(Build *b) {
     char cwd[PATH_CAP];
     if (*root != '/' && !(*root && root[1] == ':') && clack_cwd(cwd, sizeof(cwd))) root = eq(root, ".") ? arena_strdup(&b->arena, cwd) : join(&b->arena, cwd, root);
     clack_cfg = (ClackCfg){.target = b->target, .features = on, .pkg_name = p->name, .pkg_version = p->release_version ? p->release_version : "0.0.0",
-                           .pkg_dir = root, .test = r->test_mode, .release = r->release, .whole = b->whole};
+                           .pkg_dir = root, .test = r->test_mode, .given = r->contracts, .release = r->release, .whole = b->whole};
 }
 
 static bool analyze_as_written(Build *b) {
@@ -494,12 +494,15 @@ static bool analyze(Build *b) {
     return ok;
 }
 
+static struct ClackTests *tests_fresh(struct TestRun *t);
 static bool generate_as_known(Build *b) {
     const BuildRequest *r = b->req;
     CodegenOpts opts = {
         .emit_line_directives = true,
         .emit_test_runner = r->test_mode,
         .emit_bench_runner = r->bench_mode,
+        .contracts = r->contracts,
+        .tests = r->tests ? tests_fresh(r->tests) : NULL,
         .emit_c_header = r->header_out_path != NULL,
         .release_mode = r->release,
         .staticlib_mode = !eq(b->project.crate, "bin"),
@@ -1126,7 +1129,7 @@ static void ask(Build *b, bool ephemeral) {
     for (size_t i = 0; i < COUNT(parts); ++i) key_part(&q, parts[i]);
     clack_cc_env_key(&q);
     clack_runtime_key(&q);
-    sb_printf(&q, "%d%d%d%d%d%d:", r->release, r->test_mode, r->bench_mode, r->verify_strict, r->strip_binary, b->symbols != NULL);
+    sb_printf(&q, "%d%d%d%d%d%d%d:", r->contracts, r->release, r->test_mode, r->bench_mode, r->verify_strict, r->strip_binary, b->symbols != NULL);
     for (int i = 1; i < p->uses.n; ++i) {
         const Package *k = &p->uses.v[i];
         char sha[65] = "";
@@ -1371,6 +1374,8 @@ static bool export_reports(Build *b) {
     return true;
 }
 
+#include "testrun.h"
+
 static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verify, bool ephemeral) {
     Build b = {0};
     b.req = req;
@@ -1409,12 +1414,15 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
         }
     }
     ask(&b, ephemeral);
-    if (answered(&b)) {
+    bool known = req->tests && tests_known(&b, req->tests);
+    if (known && tests_over(req, req->tests)) { ok = true; goto done; }
+    if ((known || !req->tests) && answered(&b)) {
         if (out) strcpy(out, b.output);
         ok = true; goto done;
     }
     if (!before && (!analyze(&b) || !distinct_outputs(&b))) goto done;
     if ((!verify || req->header_out_path) && !generate(&b)) goto done;  /* a check does it, too: some faults show only there */
+    if (req->tests) { tests_found(&b, req->tests); if (tests_over(req, req->tests)) { ok = true; goto done; } }
     if (!req->check_only && starts_first(&b)) { b.cc = b.quick; strcpy(b.version, b.quick_version); }
     if (!req->check_only && !compile_artifact(&b)) goto done;
     if (!export_reports(&b)) goto done;
@@ -1443,7 +1451,7 @@ done:
                    CLACK_SCHEMA_VERSION,
                    b.proofs.assurance_level ? b.proofs.assurance_level : "checked",
                    b.proofs.proved_count, b.proofs.runtime_checked_count, b.proofs.unproved_count);
-        } else if (!req->test_mode || !ok) diag_print_json(&b.diags, &b.ss, stdout);
+        } else if (!(req->test_mode || req->bench_mode || req->against) || !ok) diag_print_json(&b.diags, &b.ss, stdout);
         else if (b.diags.count) diag_print_json(&b.diags, &b.ss, stderr);
     } else if (b.diags.count) diag_print_human(&b.diags, &b.ss, stderr);
     cleanup_build(&b);
@@ -1462,6 +1470,9 @@ static int run_impl(const BuildRequest *req, bool test, bool bench) {
     r.check_only = false;
     r.crate_type = "bin";
     if (bench) r.release = true;
+    TestRun tests = {0};
+    if (test) { r.tests = &tests; tests.program_wanted = req->output_path != NULL; }
+    if (bench && r.against) r.bench_mode = false;  /* the program itself */
     char run_out[PATH_CAP];
     if (!r.output_path) {
         char cas_root[512];
@@ -1475,19 +1486,25 @@ static int run_impl(const BuildRequest *req, bool test, bool bench) {
     char output[PATH_CAP];
     bool ephemeral = !req->output_path;
     int rc = build_impl(&r, output, sizeof(output), false, ephemeral);
-    if (!rc) {
+    if (!rc && tests.over) rc = tests.code;
+    else if (!rc && bench) rc = clack_bench_run(&r, output);
+    else if (!rc) {
         Arena a;
         arena_init(&a);
-        const char **argv = arena_alloc(&a, (r.run_argc + 3) * sizeof(*argv));
+        const char **argv = arena_alloc(&a, (size_t)(r.run_argc + 5) * sizeof(*argv));
         int n = 0;
         argv[n++] = basename_of(output) == output ? concat(&a, "./", output) : output;
         if (test && r.json_diag) argv[n++] = "--json";
+        const char *plan = test ? tests_plan(&r, &tests, output) : NULL;
+        if (plan) { argv[n++] = "--clack-plan"; argv[n++] = plan; }
         for (int i = 0; i < r.run_argc; ++i) argv[n++] = r.run_argv[i];
         argv[n] = NULL;
         rc = clack_spawn(argv, NULL, false, r.verbose);
+        if (plan) tests_done(&r, &tests, plan);
         arena_free(&a);
     }
-    if (ephemeral && remove(run_out) && errno != ENOENT)
+    if (test) arena_free(&tests.arena);
+    if (ephemeral && !tests.over && remove(run_out) && errno != ENOENT)
         fprintf(stderr, "clack: cannot remove temporary executable %s: %s\n", run_out, strerror(errno));
     return rc;
 }

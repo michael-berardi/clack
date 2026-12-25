@@ -830,10 +830,39 @@ typedef struct ClackCmdOutput {
 } ClackCmdOutput;
 
 /* The arguments of a test program are those of Rust's: names to look for, --exact, --skip, --ignored, --include-ignored, --list, --nocapture. */
-typedef struct { int argc; char **argv; bool json, exact, loud, list, only_ignored, also_ignored, bad; } ClackTestArgs;
+typedef struct { int argc; char **argv; bool json, exact, loud, list, only_ignored, also_ignored, bad, seeded; uint64_t cases, seed, fuzz, threads; const char *replay, *plan; } ClackTestArgs;
 ClackTestArgs clack_test_args(int argc, char **argv);
 /* 0: not asked for; 1: to be run; 2: only named, as it is marked #[ignore]. */
 int clack_test_takes(const ClackTestArgs *asked, const char *path, bool ignored);
+/* Tests and benchmarks (clack_check.c). A test with parameters gets them from a ClackDraw. A knob is a number whose range `requires` limits: one
+ * of the parameters, or the length of one; a limit says that the sum of some of them, each times `by`, is at most `most`. */
+typedef struct ClackDraw ClackDraw;
+typedef struct { clack_i128 lo, hi; } ClackKnob;
+typedef struct { int n, knob[4]; int by[4]; clack_i128 most; bool real; double fmost; } ClackLimit;
+typedef struct { const char *name; int (*run)(ClackDraw *); const char *panics; bool ignored, given, alone; uint32_t shape; const ClackKnob *knobs; int knob_count; const ClackLimit *limits; int limit_count; } ClackCase;
+typedef struct { int64_t lo, hi, count, plan; uint32_t from; int knob; } ClackList;
+typedef struct { const char *name; void (*run)(uint64_t); } ClackBench;
+int clack_check_main(int argc, char **argv, const ClackCase *cases, int count);
+int clack_bench_main(int argc, char **argv, const ClackBench *benches, int count);
+uint64_t clack_draw(ClackDraw *d, uint64_t most, uint64_t easy);  /* 0 to most; up to `easy` where the value is already deep */
+void clack_draw_in(ClackDraw *d);
+void clack_draw_out(ClackDraw *d);
+clack_i128 clack_draw_int(ClackDraw *d, clack_i128 lo, clack_i128 hi, int knob);
+clack_u128 clack_draw_u128(ClackDraw *d);
+double clack_draw_float(ClackDraw *d, bool single, int knob);
+uint32_t clack_draw_char(ClackDraw *d);
+ClackString clack_draw_text(ClackDraw *d, int knob);
+struct ClackJson *clack_draw_json(ClackDraw *d);
+ClackList clack_draw_list(ClackDraw *d, int knob, int64_t fixed);
+bool clack_draw_more(ClackDraw *d, ClackList *l);
+bool clack_draw_admit(ClackDraw *d, bool (*admits)(void **), void **args);
+bool clack_draw_shows(ClackDraw *d);
+void clack_draw_say(const char *name, ClackString shown);
+#if defined(__GNUC__) || defined(__clang__)
+  #define CLACK_BLACK_BOX(p) __asm__ volatile("" : : "r"(p) : "memory")  /* the C compiler cannot know what happens to it here */
+#else
+  #define CLACK_BLACK_BOX(p) do { static void *volatile cl_seen; cl_seen = (void *)(p); } while (0)
+#endif
 ClackCmdOutput clack_proc_run(ClackString program, ClackVec args, ClackString cwd);
 ClackCmdOutput clack_proc_run_timeout(ClackString program, ClackVec args, ClackString cwd, int64_t timeout_ms);
 ClackString clack_proc_run_batch(ClackString cmds_json, int64_t max_parallel);

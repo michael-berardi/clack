@@ -15,6 +15,8 @@ $Srcs = @(
   "$Root\compiler\verify.c",
   "$Root\compiler\codegen_c.c",
   "$Root\compiler\cas.c",
+  "$Root\compiler\testcache.c",
+  "$Root\compiler\benchrun.c",
   "$Root\compiler\driver.c",
   "$Root\compiler\macho.c",
   "$Root\compiler\elf.c",

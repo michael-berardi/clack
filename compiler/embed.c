@@ -27,10 +27,10 @@
 #endif
 #define UNIT(s) FILE_IN(clack_in_##s##_c, CLACK_EMBED "/clack_" #s ".c") FILE_IN(clack_in_##s##_made, CLACK_EMBED "/" MADE(s))
 FILE_IN(clack_in_header, CLACK_EMBED "/clack_rt.h")
-UNIT(rt) UNIT(http) UNIT(net) UNIT(thread) UNIT(ml) UNIT(std)
+UNIT(rt) UNIT(http) UNIT(net) UNIT(thread) UNIT(ml) UNIT(std) UNIT(check)
 #define ROWS(s) {"clack_" #s ".c", clack_in_##s##_c, clack_in_##s##_c_end}, {MADE(s), clack_in_##s##_made, clack_in_##s##_made_end}
 static const struct { const char *name; const uint8_t *from, *to; } files[] = {
-    {"clack_rt.h", clack_in_header, clack_in_header_end}, ROWS(rt), ROWS(http), ROWS(net), ROWS(thread), ROWS(ml), ROWS(std)
+    {"clack_rt.h", clack_in_header, clack_in_header_end}, ROWS(rt), ROWS(http), ROWS(net), ROWS(thread), ROWS(ml), ROWS(std), ROWS(check)
 };
 
 const uint8_t *clack_embedded(const char *name, size_t *len) {

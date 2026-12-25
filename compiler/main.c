@@ -33,6 +33,10 @@ static void help(FILE *out) {
           "  --no-cache               Bypass shared cache reads and writes\n"
           "  --strip                  Strip local/debug symbols from output binary\n"
           "  --json                   Machine-readable diagnostics or status\n"
+          "  --contracts              test: try every function that has requires or ensures\n"
+          "  --save | --compare NAME  bench: keep this program; measure in turns with a kept one\n"
+          "  --against COMMAND        bench: time the whole program in turns with another\n"
+          "  --fail-on-regression     bench: exit with 1 when it is slower\n"
           "  -v, --verbose            Show compiler commands and cache hits\n"
           "  -V, --version            Print version\n"
           "  -h, --help               Print this help\n", out);
@@ -117,13 +121,15 @@ int main(int argc, char **argv) {
         else if (eq(a, "--strict")) req.verify_strict = true;
         else if (eq(a, "--no-cache")) req.no_cache = true;
         else if (eq(a, "--strip")) req.strip_binary = true;
+        else if (eq(a, "--contracts")) req.contracts = true;
+        else if (eq(a, "--fail-on-regression")) req.fail_on_regression = true;
         else if (eq(a, "--verbose") || eq(a, "-v")) req.verbose = true;
         else {
             struct { const char *flag; const char **dest; } options[] = {
                 {"-o", &req.output_path}, {"--target", &req.target},
                 {"--crate-type", &req.crate_type}, {"--emit-evidence", &req.evidence_path},
                 {"--emit-antt", &req.antt_out_dir}, {"--emit-header", &req.header_out_path},
-                {"--features", &req.features}
+                {"--features", &req.features}, {"--save", &req.save}, {"--compare", &req.compare}, {"--against", &req.against}
             };
             size_t j;
             for (j = 0; j < sizeof(options) / sizeof(*options); ++j) {
@@ -142,6 +148,10 @@ int main(int argc, char **argv) {
     bool runs = eq(cmd, "run") || eq(cmd, "test") || eq(cmd, "bench") || eq(cmd, "eval");
     bool builds = runs || eq(cmd, "build") || eq(cmd, "check") || eq(cmd, "verify");
     if (req.run_argc && !runs) return usage_error("program arguments not accepted by", cmd);
+    if (req.contracts && !eq(cmd, "test")) return usage_error("--contracts is only valid for test", cmd);
+    if ((req.save || req.compare || req.against || req.fail_on_regression) && !eq(cmd, "bench")) return usage_error("--save, --compare, --against and --fail-on-regression are only valid for bench", cmd);
+    if (req.fail_on_regression && !req.compare && !req.against) return usage_error("--fail-on-regression needs something to compare with", "--compare NAME or --against COMMAND");
+    if (req.against && (req.save || req.compare)) return usage_error("--against compares whole programs, --save and --compare benchmarks", cmd);
     if (fmt_check && !eq(cmd, "fmt")) return usage_error("--check is only valid for fmt", cmd);
     if (build_opts && !builds) return usage_error("build option not accepted by", cmd);
     if (req.json_diag && !builds && !eq(cmd, "doctor") && !eq(cmd, "cache"))

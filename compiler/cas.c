@@ -748,7 +748,7 @@ void clack_cas_leave(void) { if (users && !--users) cas_unlock(using); }
 
 /* Optional runtime modules, in link order: a module may only depend on the
  * modules after it and on the core archive. */
-static const char *const rt_mods[CLACK_RT_MOD_COUNT] = {"http", "net", "thread", "ml", "std"};
+static const char *const rt_mods[CLACK_RT_MOD_COUNT] = {"http", "net", "thread", "ml", "std", "check"};
 
 const char *clack_runtime_mod_name(int index) {
     return index >= 0 && index < CLACK_RT_MOD_COUNT ? rt_mods[index] : NULL;
@@ -764,7 +764,7 @@ unsigned clack_runtime_mods_used(const char *c_text) {
         {"clack_proc_run_batch", CLACK_RT_MOD_THREAD}, {"clack_std_task_", CLACK_RT_MOD_THREAD}, {"clack_std_bell_", CLACK_RT_MOD_THREAD},
         {"clack_ml_", CLACK_RT_MOD_ML}, {"clack_float_", CLACK_RT_MOD_ML},
         {"clack_fs_mmap_", CLACK_RT_MOD_ML}, {"clack_ipc_shm_", CLACK_RT_MOD_ML},
-        {"clack_std_", CLACK_RT_MOD_STD}
+        {"clack_std_", CLACK_RT_MOD_STD}, {"clack_check_main", CLACK_RT_MOD_CHECK}, {"clack_bench_main", CLACK_RT_MOD_CHECK}
     };
     unsigned mods = 0;
     if (!c_text) return 0;
@@ -1021,7 +1021,8 @@ static bool run_artifact(const char *name) {
         id += n + 1;
         n = strspn(id, "0123456789");
     }
-    return n && (!id[n] || !strcmp(id + n, ".exe"));
+    id += n; id += !strncmp(id, ".exe", 4) ? 4 : 0;
+    return n && (!*id || !strcmp(id, ".plan") || !strcmp(id, ".plan.done"));
 }
 
 /* `clack_run_<process>_<time>`: a program that `clack run` has built and is about to start, or has started. */
@@ -1071,7 +1072,7 @@ static void visit_entry(CasStats *stats, char *path, const char *name, Folder in
         }
         if (gc && rmdir(path)) return;
     } else {
-        bool keyed = (!strncmp(name, "bin-", 4) || !strncmp(name, "sym-", 4) || !strncmp(name, "src-", 4) || !strncmp(name, "sum-", 4)) && is_hex64(name + 4);
+        bool keyed = (!strncmp(name, "bin-", 4) || !strncmp(name, "sym-", 4) || !strncmp(name, "src-", 4) || !strncmp(name, "sum-", 4) || !strncmp(name, "tst-", 4) || !strncmp(name, "tsl-", 4)) && is_hex64(name + 4);
         keyed |= in == ALL_OURS || (in == PACKAGES && is_hex64(name));
         if ((!keyed && !(in == RUNS && run_artifact(name))) || !plain_file(path, false)) return;
         size = clack_file_size_bytes(path);
