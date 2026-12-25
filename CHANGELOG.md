@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+**Loops over lists are faster, with every check that can fail still made.** A radix sort of a million pixels takes 15% fewer cycles than with 0.8.0.
+
 ### New
 - **Programs for Windows on x86-64.** `clack build --target x86_64-pc-windows-gnu` makes a `.exe` that needs no other files, on a Mac or Linux with mingw-w64. Files, paths, processes, threads, tasks, sockets, the console and `std::http` answer as Rust's do on Windows. 774 of the test programs run in Wine. They have not been run on a PC with Windows yet. [How to](docs/guide.md#programs-for-windows-and-linux)
 - **`clack.exe`** builds, runs and tests programs on Windows with a GCC that uses UCRT, and downloads packages. The language server does not run there.
@@ -9,9 +11,19 @@
 - `CLACK_RUNNER` starts programs that are built for another system, for `clack run` and `clack test`.
 - `datetime` 1.0.1 and `codec` 1.0.1 work on Windows.
 
+### Faster
+- An element that was read is not read again as long as nothing has written to its list: `rows[pos[k]] = x; pos[k] += 1;` looks at `pos[k]` once. The borrow checker knows that `rows` and `pos` are two lists; a C compiler has to assume that they may overlap.
+- `while i < end { ..; i += 1; }` asks once, before the loop, whether everything it looks at is inside the list, as `for` did already. So does a loop that counts down, and one with a second counter that goes along.
+- Where a list is and how long it is are read once for a loop that only looks into it.
+- `v[(x >> 34) as usize]` is checked in one step less.
+
 ### Fixed
 - **On Linux on x86-64, `String::from_utf8`, `CStr::to_str` and opening a TCP socket crashed.** arm64 was not affected.
 - Simulated tests that use a `Condvar` failed on Linux on x86-64 with "cannot make a condition".
+
+### For work on Clack
+- `bench/suite/compare_release.py` runs the 23 programs of the suite built by the last release and by this one, in turns. A release cannot be built when one of them has become slower.
+- New in the suite: a radix sort, in all six languages.
 
 ## v0.8.0 (2026-12-25)
 
