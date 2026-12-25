@@ -11,6 +11,7 @@
 
 ### Fixed
 - **On Linux on x86-64, `String::from_utf8`, `CStr::to_str` and opening a TCP socket crashed.** arm64 was not affected.
+- Simulated tests that use a `Condvar` failed on Linux on x86-64 with "cannot make a condition".
 
 ## v0.8.0 (2026-12-25)
 

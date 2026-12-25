@@ -64,7 +64,14 @@ static void *in_system(const char *name) {
     return system_ ? dlsym(system_, name) : NULL;
 }
 #else
-static void *in_system(const char *name) { return dlsym(RTLD_NEXT, name); }
+static void *in_system(const char *name) {
+#if defined(__GLIBC__) && defined(__x86_64__)
+    /* There glibc has the conditions of before 2.3.2 as well, and gives those to who names no version. */
+    void *f = strncmp(name, "pthread_cond_", 13) ? NULL : dlvsym(RTLD_NEXT, name, "GLIBC_2.3.2");
+    if (f) return f;
+#endif
+    return dlsym(RTLD_NEXT, name);
+}
 #endif
 #define REAL(ret, name, sym, ...) \
     static ret (*real_##name)(__VA_ARGS__); \
