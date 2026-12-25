@@ -131,6 +131,10 @@ int clack_spawn(const char *const *args, StrBuf *capture, int err, bool verbose)
     fflush(NULL);
     char buf[8192];
 #ifdef _WIN32
+    /* A program that starts gets every handle that may be passed on: one at a time, or it would hold the pipe of another open. */
+    static SRWLOCK starting = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&starting);
+    bool started = false;
     StrBuf cmd;
     sb_init(&cmd);
     for (int i = 0; args[i]; ++i) win_arg(&cmd, args[i]);
@@ -147,10 +151,13 @@ int clack_spawn(const char *const *args, StrBuf *capture, int err, bool verbose)
         si.hStdOutput = wr;
         si.hStdError = err == 1 ? wr : err ? NULL : GetStdHandle(STD_ERROR_HANDLE);
     }
-    if (CreateProcessA(NULL, cmd.data, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+    started = CreateProcessA(NULL, cmd.data, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    if (wr) CloseHandle(wr);
+    wr = NULL;
+    ReleaseSRWLockExclusive(&starting);
+    if (started) {
         if (capture) {
             DWORD n;
-            CloseHandle(wr); wr = NULL;
             while (ReadFile(rd, buf, sizeof(buf), &n, NULL) && n) sb_push_len(capture, buf, n);
         }
         WaitForSingleObject(pi.hProcess, INFINITE);
@@ -158,9 +165,8 @@ int clack_spawn(const char *const *args, StrBuf *capture, int err, bool verbose)
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
-done:
+    if (0) { done: if (wr) CloseHandle(wr); ReleaseSRWLockExclusive(&starting); }
     if (rd) CloseHandle(rd);
-    if (wr) CloseHandle(wr);
     sb_free(&cmd);
     return (int)status;
 #else
@@ -203,10 +209,24 @@ bool clack_cwd(char *out, size_t cap) {
 #endif
 }
 
+#ifdef _WIN32
+typedef struct { const char *const *const *args; int n; StrBuf *said; int *status; bool verbose; volatile LONG next; } Batch;
+static DWORD WINAPI batch_worker(void *x) {
+    Batch *b = x;
+    for (int i; (i = (int)InterlockedIncrement(&b->next) - 1) < b->n;) b->status[i] = clack_spawn(b->args[i], &b->said[i], 1, b->verbose);
+    return 0;
+}
+#endif
 /* Several programs side by side, as many as there are processors, with what each prints and how it ends. */
 void clack_spawn_all(const char *const *const *args, int n, StrBuf *said, int *status, bool verbose) {
 #ifdef _WIN32
-    for (int i = 0; i < n; ++i) status[i] = clack_spawn(args[i], &said[i], 1, verbose);
+    SYSTEM_INFO cpu; GetSystemInfo(&cpu);
+    Batch b = {args, n, said, status, verbose, 0};
+    HANDLE others[63]; DWORD k = 0, most = cpu.dwNumberOfProcessors > 64 ? 64 : cpu.dwNumberOfProcessors;
+    while (k + 1 < most && (int)k + 1 < n && (others[k] = CreateThread(NULL, 0, batch_worker, &b, 0, NULL))) ++k;
+    batch_worker(&b);
+    if (k) WaitForMultipleObjects(k, others, TRUE, INFINITE);
+    while (k) CloseHandle(others[--k]);
 #else
     if (n == 1) { status[0] = clack_spawn(args[0], &said[0], 1, verbose); return; }
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
@@ -356,6 +376,26 @@ bool clack_cc_identity(const char *cc, char *out, size_t cap, char *direct, char
 }
 #endif
 
+/* The archiver that goes with a C compiler: `x86_64-w64-mingw32-ar` beside `x86_64-w64-mingw32-gcc`. */
+const char *clack_archiver(const char *cc) {
+    static char own[PATH_CAP];
+    static const char *const names[] = {"gcc", "clang", "cc"};
+    const char *ar = getenv("AR");
+    if (ar && *ar) return ar;
+    if (clack_is_msvc(cc)) return "lib";
+    const char *base = strrchr(cc, '/');
+    base = base ? base + 1 : cc;
+    if (!strstr(base, "-linux-") && !strstr(base, "-mingw32-")) return "ar";  /* `old-cc` is somebody's wrapper */
+    for (size_t i = 0, len = strlen(cc); i < sizeof(names) / sizeof(*names); ++i) {
+        size_t n = strlen(names[i]);
+        if (len <= n || strcmp(cc + len - n, names[i])) continue;
+        if (cc[len - n - 1] != '-' || len >= sizeof(own)) break;
+        memcpy(own, cc, len - n); strcpy(own + len - n, "ar");
+        return own;
+    }
+    return "ar";
+}
+
 /* Shared by the runtime build and the driver, so both use the same ABI. */
 int clack_cc_args(const char **args, const char *cc, const char *version,
                   const char *target, int opt, bool linking) {
@@ -381,12 +421,14 @@ int clack_cc_args(const char **args, const char *cc, const char *version,
             args[n++] = "-ffunction-sections";
             args[n++] = "-fdata-sections";
             if (linking && strstr(target, "darwin")) args[n++] = "-Wl,-dead_strip";
+            if (linking && strstr(target, "windows-gnu")) args[n++] = "-Wl,--gc-sections";
             if (linking && strstr(target, "linux")) {
                 args[n++] = "-Wl,--gc-sections";
                 args[n++] = "-Wl,-z,relro";
                 args[n++] = "-Wl,-z,now";
             }
         }
+        if (linking && strstr(target, "windows-gnu")) args[n++] = "-static";  /* the program needs no DLL of the compiler's */
         if (!opt) args[n++] = "-g";
         if (!strstr(target, "windows")) args[n++] = "-fPIC";
         if (strcmp(target, clack_default_target())) {
@@ -653,7 +695,9 @@ static const char *runtime_text(const char *leaf, size_t *len) {
 }
 const char *clack_runtime_file(const char *leaf, size_t *len) { return runtime_text(leaf, len); }
 /* The runtime beside the compiler is not part of the compiler's own hash. */
-void clack_runtime_key(StrBuf *out) {
+static void windows_key(StrBuf *b);
+void clack_runtime_key(StrBuf *out, const char *target) {
+    if (strstr(target, "windows")) windows_key(out);
     for (int i = -2; i < CLACK_RT_MOD_COUNT; ++i) {
         char leaf[64], sha[65] = "";
         size_t len = 0;
@@ -669,10 +713,11 @@ static bool is_embedded(const char *leaf, const char *text, size_t len) {
     return in && n == len && !memcmp(in, text, n);
 }
 /* The object inside the compiler for a source, when it was made from these very bytes and works on this machine. */
+static bool windows_embedded(void);
 static const uint8_t *prebuilt(const char *stem, const char *src, size_t slen, const char *hdr, size_t hlen, const char *target, size_t *len) {
     char c[64], o[64];
     snprintf(c, sizeof(c), "clack_%s.c", stem); snprintf(o, sizeof(o), "clack_%s.o", stem);
-    return !strcmp(target, clack_default_target()) && clack_embedded_fits() && is_embedded(c, src, slen) && is_embedded("clack_rt.h", hdr, hlen) ? clack_embedded(o, len) : NULL;
+    return !strcmp(target, clack_default_target()) && clack_embedded_fits() && is_embedded(c, src, slen) && is_embedded("clack_rt.h", hdr, hlen) && (!strstr(target, "windows") || windows_embedded()) ? clack_embedded(o, len) : NULL;
 }
 
 /* The core and the modules that a program needs, from inside the compiler. 0 when the runtime beside the compiler is not the
@@ -796,6 +841,14 @@ static const char *runtime_dir_stem(const char *name) {
     return is_hex64(name) ? stem : NULL;
 }
 
+/* What the sources include besides, for Windows alone. */
+static const char *const win_headers[] = {"clack_win.h", "clack_win_rt.h", "clack_win_std.h", "clack_win_http.h"};
+enum { WIN_HEADERS = sizeof(win_headers) / sizeof(*win_headers) };
+static bool windows_embedded(void) {
+    for (int i = 0; i < WIN_HEADERS; ++i) { size_t len = 0; const char *text = runtime_text(win_headers[i], &len); if (!text || !is_embedded(win_headers[i], text, len)) return false; }
+    return true;
+}
+
 /* Compile exactly the bytes hashed, including the header. Publish both as one
  * directory. Generated code includes that same header, never a fresh read.
  * A module also keeps its object, so a staticlib can absorb it as a member. */
@@ -818,6 +871,10 @@ static bool compile_runtime(const char *root, const char *dest, const char *cc,
         return false;
     }
     if (!clack_write_file_atomic(c, src, slen) || !clack_write_file_atomic(h, hdr, hlen)) goto cleanup;
+    for (int i = 0; i < WIN_HEADERS && strstr(target, "windows"); ++i) {
+        char at[PATH_CAP]; size_t len = 0; const char *text = runtime_text(win_headers[i], &len);
+        if (!text || !join(at, sizeof(at), tmp, win_headers[i]) || !clack_write_file_atomic(at, text, len)) { fprintf(stderr, "clack: missing runtime/%s; check CLACK_ROOT_DIR\n", win_headers[i]); goto cleanup; }
+    }
     bool msvc = clack_is_msvc(cc);
     size_t olen = 0;
     const uint8_t *made = prebuilt(stem, src, slen, hdr, hlen, target, &olen);
@@ -843,9 +900,8 @@ static bool compile_runtime(const char *root, const char *dest, const char *cc,
         goto cleanup;
     }
     if (made ? !clack_write_file_atomic(obj, (const char *)made, olen) : clack_spawn(args, NULL, false, false) != 0) goto cleanup;
-    const char *ar = getenv("AR");
     n = 0;
-    args[n++] = ar && *ar ? ar : (msvc ? "lib" : "ar");
+    args[n++] = clack_archiver(cc);
     if (msvc) {
         snprintf(libarg, sizeof(libarg), "/OUT:%s", lib);
         args[n++] = "/nologo";
@@ -859,6 +915,7 @@ static bool compile_runtime(const char *root, const char *dest, const char *cc,
     ok = !clack_spawn(args, NULL, false, false) && clack_file_size_bytes(lib) > 0;
 cleanup:
     remove(c);
+    for (int i = 0; i < WIN_HEADERS && strstr(target, "windows"); ++i) { char at[PATH_CAP]; if (join(at, sizeof(at), tmp, win_headers[i])) remove(at); }
     if (core || !ok) remove(obj);
     if (ok && clack_publish(tmp, dest)) return true;
     remove(obj);
@@ -919,6 +976,13 @@ void clack_cc_env_key(StrBuf *b) {
     }
 }
 
+static void windows_key(StrBuf *b) {
+    for (int i = 0; i < WIN_HEADERS; ++i) {
+        char sha[65] = ""; size_t len = 0; const char *text = runtime_text(win_headers[i], &len);
+        if (text) clack_sha256_hex_buf((const uint8_t *)text, len, sha);
+        key_field(b, sha);
+    }
+}
 static void runtime_key(StrBuf *b, const char *tag, int opt, const char *src, size_t slen,
                         const char *hdr, size_t hlen, const char *target, const char *cc,
                         const char *version, char hdr_sha[65], char key[65]) {
@@ -929,6 +993,7 @@ static void runtime_key(StrBuf *b, const char *tag, int opt, const char *src, si
     key_field(b, sha);
     clack_sha256_hex_buf((const uint8_t *)hdr, hlen, hdr_sha);
     key_field(b, hdr_sha);
+    if (strstr(target, "windows")) windows_key(b);
     key_field(b, target);
     key_field(b, cc);
     key_field(b, version);

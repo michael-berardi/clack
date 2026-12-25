@@ -1,0 +1,74 @@
+namespace bench
+
+fn restore(input: [u64], mut rows: [u64], mut out: [u64], mut pos: [u64]) {
+    let side = pos.len()
+    let n = input.len()
+    for i in 0..side { pos[i] = 0 }
+    for i in 0..n {
+        let k = input[i] >> 34
+        pos[k] += 1
+    }
+    let at: u64 = 0
+    for i in 0..side {
+        let size = pos[i]
+        pos[i] = at
+        at += size
+    }
+    for i in 0..n {
+        let px = input[i]
+        let k = px >> 34
+        rows[pos[k]] = px
+        pos[k] += 1
+    }
+    let start: u64 = 0
+    while start < n {
+        for i in 0..side { pos[i] = 0 }
+        for i in start..(start + side) {
+            let k = (rows[i] >> 24) & 1023
+            pos[k] += 1
+        }
+        at = start
+        for i in 0..side {
+            let size = pos[i]
+            pos[i] = at
+            at += size
+        }
+        for i in start..(start + side) {
+            let px = rows[i]
+            let k = (px >> 24) & 1023
+            out[pos[k]] = px
+            pos[k] += 1
+        }
+        start += side
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let side: u64 = 1000
+    let n = side * side
+    let input: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        input.push((i / side) * 17179869184 + (i % side) * 16777216 + (i * 7919) % 16777216)
+    }
+    let x: u64 = 42
+    let i = n - 1
+    while i > 0 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        let j = x % (i + 1)
+        let t = input[i]
+        input[i] = input[j]
+        input[j] = t
+        i -= 1
+    }
+    let rows: Vec<u64> = Vec.filled(n, 0u64)
+    let out: Vec<u64> = Vec.filled(n, 0u64)
+    let pos: Vec<u64> = Vec.filled(side, 0u64)
+    let check: u64 = 0
+    for round: u64 in 0..60 {
+        restore(input.items.slice(0, n), mut rows.items.slice_mut(0, n), mut out.items.slice_mut(0, n), mut pos.items.slice_mut(0, side))
+        check += out[round * 1000 + 7] % 16777216
+    }
+    let sorted = true
+    for i in 1..n { if out[i - 1] >= out[i] { sorted = false } }
+    std.sys.Stdio.write_out("sorted=${sorted} check=${check}\n")?
+}

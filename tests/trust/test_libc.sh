@@ -179,8 +179,12 @@ for arch in ('x86_64', 'aarch64'):
         ask('linux', arch, ['clang', '--target=%s-unknown-linux-gnu' % arch] + (['--sysroot=' + root] if root else []))
 PY
 printf '[package]\nname = "p"\nversion = "0.1.0"\n\n[dependencies]\nlibc = { path = "../libc" }\n' > "$tmp/p/clack.toml"
+# On Windows the package is there and empty: a program that names it builds, one that uses it is told.
+printf '#[cfg(unix)]\nuse libc::getpid;\nfn main() { println!("here"); }\n' > "$tmp/p/src/main.clack"
+sed -i.old '/^c_sources/d' "$tmp/p/clack.toml"
+"$clack" check --target x86_64-pc-windows-gnu "$tmp/p" > "$tmp/log" 2>&1 || { echo "FAIL a program for Windows may not name libc"; cat "$tmp/log"; exit 1; }
 echo 'fn main() { println!("{}", libc::EPERM); }' > "$tmp/p/src/main.clack"
-if "$clack" build --target x86_64-pc-windows-gnu -o "$tmp/w" "$tmp/p" > "$tmp/log" 2>&1 || ! grep -q "the libc package is for macOS and Linux" "$tmp/log"; then echo "FAIL Windows is not refused"; cat "$tmp/log"; exit 1; fi
+if "$clack" build --target x86_64-pc-windows-gnu -o "$tmp/w" "$tmp/p" > "$tmp/log" 2>&1 || ! grep -q "libc::EPERM" "$tmp/log"; then echo "FAIL a call of libc on Windows is not refused"; cat "$tmp/log"; exit 1; fi
 echo "ok   refused for Windows"
 refuse() {  # what, a program, the code
   echo "$2" > "$tmp/p/src/main.clack"
@@ -208,14 +212,18 @@ echo "ok   $(wc -l < "$tmp/out" | tr -d ' ') checks of the calls"
 
 # ---- what C gives and is given by address: the same programs as with rustc
 printf 'int main(void){return 0;}\n' > "$tmp/t.c"; checked=""
+export HOME=$(python3 -I -c 'import os,pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')  # a program below compares them
 if "${CC:-cc}" -fsanitize=address "$tmp/t.c" -o "$tmp/t" 2>/dev/null && "$tmp/t" 2>/dev/null; then
   printf '#!/bin/sh\nexec %s "$@" -fsanitize=address -g\n' "${CC:-cc}" > "$tmp/cc-address"; chmod +x "$tmp/cc-address"; checked="$tmp/cc-address"
 fi
-for name in pointers structs hooks; do for cc in "" $checked; do
+for name in pointers structs hooks; do
+  # root may become another user
+  if [ "$(id -u)" = 0 ]; then sed 's/^Err(PermissionDenied)$/Ok(ExitStatus(unix_wait_status(0)))/' "$root/tests/trust/libc_$name.txt"; else cat "$root/tests/trust/libc_$name.txt"; fi > "$tmp/want"
+  for cc in "" $checked; do
   if [ "$(uname -s)" = Darwin ]; then cp "$root/tests/trust/libc_$name.cl" "$tmp/p/src/main.clack"; else sed 's/__error/__errno_location/' "$root/tests/trust/libc_$name.cl" > "$tmp/p/src/main.clack"; fi
   if [ -n "$cc" ]; then env CC="$cc" CLACK_LINKER=system CLACK_ROOT_DIR="$root" CLACK_CACHE_DIR="$tmp/cache-address" "$clack" build -o "$tmp/a" "$tmp/p" > "$tmp/log" 2>&1
   else "$clack" build -o "$tmp/a" "$tmp/p" > "$tmp/log" 2>&1; fi || { echo "FAIL build of $name"; cat "$tmp/log"; exit 1; }
-  ASAN_OPTIONS=detect_leaks=0 "$tmp/a" > "$tmp/out" 2> "$tmp/err" && diff "$root/tests/trust/libc_$name.txt" "$tmp/out" && ! grep -q Sanitizer "$tmp/err" || { echo "FAIL $name ${cc##*/}"; head -30 "$tmp/err"; exit 1; }
+  ASAN_OPTIONS=detect_leaks=0 "$tmp/a" > "$tmp/out" 2> "$tmp/err" && diff "$tmp/want" "$tmp/out" && ! grep -q Sanitizer "$tmp/err" || { echo "FAIL $name ${cc##*/}"; head -30 "$tmp/err"; exit 1; }
 done; echo "ok   libc_$name.cl"; done
 refused() {
   printf 'fn main() { %s }\n' "$1" > "$tmp/p/src/main.clack"

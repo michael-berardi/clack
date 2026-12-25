@@ -198,6 +198,6 @@ fn main() {}
 #[test] fn table() { let t: &[&str] = &["a", "b"]; assert!(t.len() < 100); }
 E
 "$clack" test l.cl > /dev/null || fail 'l.cl'
-sed 's/"abc"/"abcd"/' l.cl > l2 && mv l2 l.cl; "$clack" test l.cl | grep -q 'once' || fail 'what a OnceLock is made of was changed'
+sed 's/"abc"/"abcd"/' l.cl > l2 && mv l2 l.cl; "$clack" test l.cl | grep 'once' > /dev/null || fail 'what a OnceLock is made of was changed'
 echo 'ok   what runs before main'
 echo 'test cache ok'

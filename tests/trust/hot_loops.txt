@@ -1,0 +1,44 @@
+true
+too few kinds: stopped
+[0, 1, 1, 1, 5]
+272 [29, 85, 51, 107]
+2323 27
+64
+17 [5, 3, 13, 6]
+[0, 1, 2, 3, 4] 2 [0, -1, 2, 3, -1]
+one too far: stopped
+[0, 1, 2, 3, 4]
+14
+before the first: stopped
+after the last: stopped
+0
+2 3 0
+302 12
+no end in there: stopped
+8 10
+36
+grid: stopped
+14
+7
+[9, 1, 1, 3, 4, 5] 181 21 102
+0 0
+back from too far: stopped
+back to below 0: stopped
+back by two: stopped
+6 [0, 0, 2, 3, 4, 5]
+6 9
+3 [0, 7, 8, 3, 4, 5]
+2 2 [9, 9, 8, 3, 4, 5]
+4 3 [3, 2, 1, -2, 4, 5]
+[0, 1, 2]
+no room: stopped
+starts below 0: stopped
+twice as many: stopped
+[1, 2, 3, 4, 6, 7, 9]
+merge: stopped
+12 12
+hidden: stopped
+hidden while: stopped
+looked at after: stopped
+a byte is full: stopped
+endless sum: stopped

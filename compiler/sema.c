@@ -2635,7 +2635,7 @@ static void as_literal(Sema *s,Expr *e) {
     if (!n || (of->path_len>1 && FIND(enum,of->path_segs[of->path_len-2]))) return;
     if (of->path_len<2) for (Binding *b=s->env;b;b=b->next) if (eq(b->name,n)) return;
     Item *it=FIND(struct,n);
-    if (!it || (call?!it->field_count || *it->fields[0].name>'9':it->field_count>0)) return;
+    if (!it || (call?!it->no_parts && (!it->field_count || *it->fields[0].name>'9'):it->field_count>0 || it->no_parts)) return;
     if (call && e->arg_count!=it->field_count) { error(s,"CL3006",e->span,"wrong number of arguments",n); return; }
     FieldInit *fields=arena_alloc(s->a,sizeof(*fields)*(size_t)(e->arg_count+1));
     for (int i=0;i<e->arg_count;i++) fields[i]=(FieldInit){.name=it->fields[i].name,.value=e->args[i],.span=e->args[i]->span};
@@ -3070,7 +3070,7 @@ static void types_of_packages(Sema *s) {
                 char *whole=NULL,*of=NULL;
                 for (int q=0;q<e->path_len;q++) { of=whole; whole=join_path(s,whole,e->path_segs[q]); }
                 Item *it=of && has_cases(s,stands_in(m,e->span),of,e->span)?NULL:type_from(s,stands_in(m,e->span),whole,e->span);
-                if (it && it->kind==ITEM_STRUCT && (it->is_unit || (it->field_count && isdigit((unsigned char)*it->fields[0].name)))) { e->path_segs+=e->path_len-1; e->path_segs[0]=it->name; e->path_len=1; changed=true; }
+                if (it && it->kind==ITEM_STRUCT && (it->is_unit || it->no_parts || (it->field_count && isdigit((unsigned char)*it->fields[0].name)))) { e->path_segs+=e->path_len-1; e->path_segs[0]=it->name; e->path_len=1; changed=true; }
             }
             if (!changed) continue;
             char *whole=NULL;

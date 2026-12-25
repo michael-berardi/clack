@@ -23,7 +23,7 @@ out="$("$clack" bench b.cl -- work)"; has 'work_some'; case "$out" in *text*) fa
 import json, sys
 d = json.load(sys.stdin); b = d["benchmarks"]; assert len(b) == 1, d
 b = b[0]; assert b["name"] == "work_some" and 0 < b["low_ns"] <= b["median_ns"] <= b["high_ns"] and b["samples"] > 50 and b["allocations"] == 0, b'
-"$clack" bench b.cl --save base -- text | grep -q 'kept as base' || fail 'save'
+"$clack" bench b.cl --save base -- text | grep 'kept as base' > /dev/null || fail 'save'
 out="$("$clack" bench b.cl --compare base --fail-on-regression)" || fail "the same program: $out"; has 'byte for byte'
 write 2000; if out="$("$clack" bench b.cl --compare base --fail-on-regression -- work_some 2>&1)"; then fail "twice the work is no regression: $out"; fi; has 'slower than base'
 write 400; out="$("$clack" bench b.cl --compare base --fail-on-regression -- work_some 2>&1)" || fail "less work: $out"; has 'faster'

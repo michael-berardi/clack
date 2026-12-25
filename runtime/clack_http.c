@@ -7,12 +7,18 @@
 
 #define LIT(s) ((ClackString){(s), sizeof(s) - 1, 0})
 
-#ifndef CLACK_OS_WINDOWS
-#include <curl/curl.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#ifdef CLACK_OS_WINDOWS
+#include "clack_win.h"
+#include "clack_win_http.h"
+#else
+#include <curl/curl.h>
 #include <fcntl.h>
 #include <unistd.h>
+#define part_keep rename
+#define part_remove unlink
+#endif
 
 static pthread_once_t curl_once = PTHREAD_ONCE_INIT;
 static CURLcode curl_init_result;
@@ -199,9 +205,13 @@ static bool open_part(Transfer *t) {
     size_t n = strlen(t->save_to) + sizeof ".part.XXXXXX";
     t->part = clack_alloc(n);
     snprintf(t->part, n, "%s.part.XXXXXX", t->save_to);
+#ifdef CLACK_OS_WINDOWS
+    t->file = part_open(t->part);
+#else
     int fd = mkstemp(t->part);
     if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
     if (fd >= 0 && !(t->file = fdopen(fd, "wb"))) { close(fd); unlink(t->part); }
+#endif
     if (!t->file) t->write_failed = true;
     return t->file != NULL;
 }
@@ -340,7 +350,11 @@ static const char *error_kind(CURLcode res) {
 
 /* In a task, or under task::timeout, the transfer is watched so that it can be given up at once. */
 static CURLcode transfer(CURL *easy, bool *stopped) {
-#if LIBCURL_VERSION_NUM >= 0x074200
+#ifdef CLACK_OS_WINDOWS
+    CURLcode done = curl_easy_perform(easy);
+    *stopped = easy->stopped;
+    return done;
+#elif LIBCURL_VERSION_NUM >= 0x074200
     if (clack_stoppable()) {
         CURLM *multi = curl_multi_init();
         if (!multi || curl_multi_add_handle(multi, easy) != CURLM_OK) {
@@ -366,14 +380,18 @@ static CURLcode transfer(CURL *easy, bool *stopped) {
         curl_multi_cleanup(multi);
         return *stopped ? CURLE_ABORTED_BY_CALLBACK : result;
     }
-#endif
     return curl_easy_perform(easy);
+#else
+    return curl_easy_perform(easy);
+#endif
 }
 
 /* A program that is started meanwhile does not get the connection. */
 static int own_socket(void *of, curl_socket_t s, curlsocktype what) {
-    (void)of; (void)what;
+    (void)of; (void)s; (void)what;
+#ifndef CLACK_OS_WINDOWS
     fcntl((int)s, F_SETFD, FD_CLOEXEC);
+#endif
     return CURL_SOCKOPT_OK;
 }
 /* libcurl's certificate chain and host name verification stay on. TLS is 1.2 or newer. Redirects are followed only
@@ -513,9 +531,9 @@ static ClackHttpResponse perform(ClackString method, ClackString url, ClackStrin
 done:
     if (t.file) {
         if (fclose(t.file)) t.write_failed = true;
-        if (res != CURLE_OK || t.write_failed || rename(t.part, t.save_to)) {
+        if (res != CURLE_OK || t.write_failed || part_keep(t.part, t.save_to)) {
             if (res == CURLE_OK) t.write_failed = true;
-            unlink(t.part);
+            part_remove(t.part);
         }
     }
     free(t.part);
@@ -733,26 +751,3 @@ void clack_http_sse_close(int64_t handle) {
     pthread_mutex_destroy(&s->lock);
     free(s);
 }
-#else
-static ClackHttpResponse unsupported(void) {
-    return (ClackHttpResponse){0, clack_str_new(), clack_str_from_cstr("{}"),
-                               clack_str_from_cstr("HTTP unavailable on Windows"), false, clack_str_from_cstr("other")};
-}
-ClackHttpResponse clack_http_send(ClackString method, ClackString url, ClackString headers_json,
-                                  ClackString body, ClackString options_json) { return unsupported(); }
-ClackHttpResponse clack_http_request(ClackString method, ClackString url, ClackString headers_json,
-                                     ClackString body, int64_t timeout_ms) { return unsupported(); }
-ClackHttpResponse clack_http_get(ClackString url) { return unsupported(); }
-ClackHttpResponse clack_http_post_json(ClackString url, ClackString headers_json, ClackString body) {
-    return unsupported();
-}
-int64_t clack_http_sse_open(ClackString method, ClackString url, ClackString headers_json,
-                            ClackString body, int64_t timeout_ms) { return -1; }
-bool clack_http_sse_next(int64_t handle, ClackString *out) {
-    if (out) *out = (ClackString){0};
-    return false;
-}
-int64_t clack_http_sse_status(int64_t handle) { return -1; }
-ClackString clack_http_sse_error(int64_t handle) { return clack_str_from_cstr("HTTP unavailable on Windows"); }
-void clack_http_sse_close(int64_t handle) {}
-#endif

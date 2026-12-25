@@ -22,7 +22,7 @@ println!("{}", datetime::format_time(&now, "%Y-%m-%d %H:%M").unwrap());
 
 ## Does not do
 
-- No named zones other than the local one (the `TZ` variable or the system's).
+- No named zones other than the local one (the `TZ` variable or the system's; on Windows always the system's).
 - No leap seconds and no week-number formats. `%Z` prints UTC or an offset, not a name.
 
 ## Licence

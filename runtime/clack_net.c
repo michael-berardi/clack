@@ -10,9 +10,12 @@
 #include "clack_rt.h"
 #define free(p) clack_free(p)  /* what comes from clack_alloc is not always malloc's */
 
-#ifndef CLACK_OS_WINDOWS
-#include <arpa/inet.h>
 #include <errno.h>
+#ifdef CLACK_OS_WINDOWS
+#define CLACK_WIN_POSIX
+#include "clack_win.h"
+#else
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
@@ -20,6 +23,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#endif
 
 static bool valid_fd(int64_t fd) { return fd >= 0 && fd <= INT_MAX; }
 
@@ -97,7 +101,12 @@ static int tcp_socket(ClackString host, int64_t port, bool server, int64_t timeo
         if (fd < 0) continue;
         if (server) {
             int on = 1;
-            if (!setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) &&
+#ifdef CLACK_OS_WINDOWS
+            enum { AGAIN = SO_EXCLUSIVEADDRUSE };  /* SO_REUSEADDR would let another program take the port over */
+#else
+            enum { AGAIN = SO_REUSEADDR };
+#endif
+            if (!setsockopt(fd, SOL_SOCKET, AGAIN, &on, sizeof on) &&
                 !bind(fd, a->ai_addr, a->ai_addrlen) && !listen(fd, 64)) break;
         } else if (connect_timed(fd, a, start, timeout_ms)) break;
         close(fd);
@@ -123,6 +132,25 @@ int64_t clack_net_tcp_accept(int64_t listener_fd) {
     return prepare_socket(fd);
 }
 
+#ifdef CLACK_OS_WINDOWS
+/* Whether a socket that nobody listens on any more is there; then it is taken away. False: there is something else. */
+static bool take_stale(const struct sockaddr_un *addr) {
+    ClackString path = {(char *)addr->sun_path, strlen(addr->sun_path), 0};
+    wchar_t *at = win_path(path);
+    WIN32_FIND_DATAW is; HANDLE find = FindFirstFileW(at, &is);
+    bool gone = find == INVALID_HANDLE_VALUE;
+    if (!gone) FindClose(find);
+    if (!gone && is.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT && is.dwReserved0 == 0x80000023) {  /* IO_REPARSE_TAG_AF_UNIX */
+        int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (probe >= 0) {
+            gone = connect(probe, (const struct sockaddr *)addr, sizeof *addr) < 0 && errno == ECONNREFUSED && DeleteFileW(at);
+            close(probe);
+        }
+    }
+    clack_free(at);
+    return gone;
+}
+#endif
 static int unix_socket(ClackString path, bool server) {
     struct sockaddr_un addr = {0};
     if (!path.len || !path.data || path.len >= sizeof addr.sun_path ||
@@ -140,6 +168,12 @@ static int unix_socket(ClackString path, bool server) {
         do { r = connect(fd, sa, sizeof addr); } while (r < 0 && errno == EINTR);
         if (!r) return fd;
     } else {
+#ifdef CLACK_OS_WINDOWS  /* who may use it follows from the folder that it is in */
+        if (take_stale(&addr) && !bind(fd, sa, sizeof addr)) {
+            if (!listen(fd, 64)) return fd;
+            wchar_t *at = win_path(path); DeleteFileW(at); clack_free(at);
+        }
+#else
         struct stat st;
         if (!lstat(addr.sun_path, &st) && S_ISSOCK(st.st_mode)) {
             /* Never replace an active listener. Only ECONNREFUSED on the
@@ -160,6 +194,7 @@ static int unix_socket(ClackString path, bool server) {
             if (!chmod(addr.sun_path, 0600) && !listen(fd, 64)) return fd;
             unlink(addr.sun_path);
         }
+#endif
     }
     close(fd);
     return -1;
@@ -202,13 +237,3 @@ int64_t clack_net_write(int64_t fd, ClackString data) {
 }
 
 void clack_net_close(int64_t fd) { if (valid_fd(fd)) close((int)fd); }
-#else
-int64_t clack_net_tcp_connect(ClackString host, int64_t port, int64_t timeout_ms) { return -1; }
-int64_t clack_net_tcp_listen(ClackString host, int64_t port) { return -1; }
-int64_t clack_net_tcp_accept(int64_t fd) { return -1; }
-int64_t clack_net_unix_connect(ClackString path) { return -1; }
-int64_t clack_net_unix_listen(ClackString path) { return -1; }
-ClackString clack_net_read(int64_t fd, int64_t max_bytes) { return clack_str_new(); }
-int64_t clack_net_write(int64_t fd, ClackString data) { return -1; }
-void clack_net_close(int64_t fd) {}
-#endif

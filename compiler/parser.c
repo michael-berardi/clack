@@ -279,18 +279,20 @@ static void item_attr(Parser *p, Item *it, const Attr *a) {
 /* One attribute of an item, a field or a variant, added to its list. `cfg_attr(c, a, b)` is `#[a] #[b]` where c holds and nothing where it does not. */
 static void one_attribute(Parser *p, Item *it, Attr **list, int *count) {
     const Token *t = p->tokens->items + p->pos;
+    bool inner = t[1].kind == TOK_BANG;
+    t += inner;
     if (t[1].kind != TOK_LBRACKET || !text_is(&t[2], "cfg_attr") || t[3].kind != TOK_LPAREN) {
         Attr a = attribute(p, it);
         APPEND(p, *list, *count, a);
         return;
     }
-    for (int i = 0; i < 4; ++i) take(p);
+    for (int i = 0; i < 4 + inner; ++i) take(p);
     int at = p->pos;
     bool holds = clack_cfg_holds(p->tokens->items, &at);
     while (p->pos < at) take(p);
     while (eat(p, TOK_COMMA) && kind(p) != TOK_RPAREN) {
         if (holds) {
-            Attr a = {.span = here(p)};
+            Attr a = {.span = here(p), .is_inner = inner};
             attribute_body(p, &a, it);
             a.span = through(p, a.span);
             APPEND(p, *list, *count, a);
@@ -2855,6 +2857,7 @@ static void structure(Parser *p, Item *it) {
     bool tuple_form = eat(p, TOK_LPAREN);
     if (!tuple_form) expect(p, TOK_LBRACE);
     fields(p, &it->fields, &it->field_count, tuple_form);
+    it->no_parts = tuple_form && !it->field_count;
     if (tuple_form) { where_clause(p, it); expect(p, TOK_SEMI); }
 }
 static void enumeration(Parser *p, Item *it) {
@@ -2897,13 +2900,16 @@ static void members(Parser *p, Item ***list, int *count, bool foreign) {
     expect(p, TOK_LBRACE);
     ClackMacro *macros = p->macros;
     int before = *count;
-    bool gone = false;
     while (kind(p) != TOK_RBRACE && kind(p) != TOK_EOF) {
-        if (kind(p) == TOK_HASH && look(p, 1)->kind == TOK_BANG) { gone |= inner_unbuilt(p); attribute(p, NULL); continue; }
+        if (kind(p) == TOK_HASH && look(p, 1)->kind == TOK_BANG) {
+            if (!inner_unbuilt(p)) { attribute(p, NULL); continue; }
+            *count = before;
+            for (int deep = 0; kind(p) != TOK_EOF && (deep || kind(p) != TOK_RBRACE);) { TokenKind k = take(p)->kind; deep += k == TOK_LBRACE ? 1 : k == TOK_RBRACE ? -1 : 0; }
+            break;
+        }
         next_item(p, list, count, foreign);
     }
     expect(p, TOK_RBRACE);
-    if (gone) *count = before;
     p->macros = macros;
 }
 
@@ -3085,9 +3091,9 @@ static void top_level(Parser *p) {
     ModuleAst *m = p->module;
     if (kind(p) == TOK_HASH && look(p, 1)->kind == TOK_BANG) {
         p->gone |= inner_unbuilt(p);
-        Attr attr = attribute(p, NULL);
-        module_attr(m, &attr);
-        APPEND(p, m->inner_attrs, m->inner_attr_count, attr);
+        int before = m->inner_attr_count;
+        one_attribute(p, NULL, &m->inner_attrs, &m->inner_attr_count);
+        for (int i = before; i < m->inner_attr_count; ++i) module_attr(m, &m->inner_attrs[i]);
     } else next_item(p, &m->items, &m->item_count, false);
 }
 
@@ -3197,7 +3203,7 @@ ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
         if (t->len == 12 && (!memcmp(t->text, "JsonWriter__", 12) || !memcmp(t->text, "JsonReader__", 12))) diag_add(diags, DIAG_ERROR, "CL3003", t->span, "this name is kept for the language", NULL);
     }
     Parser p = {.arena = arena, .diags = diags, .module = m, .tokens = tokens, .file = tokens, .local_end = TOK_EOF, .items = &m->items, .item_count = &m->item_count};
-    while (kind(&p) != TOK_EOF) {
+    while (kind(&p) != TOK_EOF && !p.gone) {
         if (!eat(&p, TOK_SEMI)) top_level(&p);
     }
     if (p.gone) m->item_count = 0;

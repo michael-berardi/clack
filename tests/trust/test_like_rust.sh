@@ -34,7 +34,7 @@ printf 'fn main() { let mut i = 0; loop { println!("{i}"); i += 1; } }\n' > "$WO
 [ "$( (timeout 20 "$WORK/l" || true) | head -2 | tr '\n' ' ')" = "0 1 " ] || { echo "FAIL a program goes on when nobody reads"; exit 1; }
 # .. unless the program has a handler of its own for the signal.
 cat > "$WORK/h.cl" <<'EOF'
-#[axiom] extern "C" { fn signal(which: i32, to: fn(i32)) -> usize; }
+#[axiom] extern "C" { #[link_name("signal")] fn signal(which: i32, to: fn(i32)) -> usize; }
 fn nothing(_: i32) {}
 fn main() {
     unsafe { signal(13, nothing); }

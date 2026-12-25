@@ -55,12 +55,13 @@ static size_t valid_to(const uint8_t *s, size_t n) {
     }
     return n;
 }
-size_t clack_std_pure_utf8_to(ClackVec b) { return valid_to((const uint8_t *)b.data, b.len); }
+/* A list is lent as a pointer. By value it is the same only where the machine passes it as one (arm64, Windows), not on Linux on x86-64. */
+size_t clack_std_pure_utf8_to(ClackVec *b) { return valid_to((const uint8_t *)b->data, b->len); }
 /* How many bytes at `at` are not text; 0 where the list ends within a character. */
-int64_t clack_std_pure_utf8_more(ClackVec b, size_t at) {
-    const uint8_t *s = (const uint8_t *)b.data; size_t bad = 0;
-    if (at >= b.len || one_char(s + at, b.len - at, &bad)) return 0;
-    return s[at] >= 0xC2 && s[at] <= 0xF4 && at + bad == b.len ? 0 : (int64_t)bad;
+int64_t clack_std_pure_utf8_more(ClackVec *b, size_t at) {
+    const uint8_t *s = (const uint8_t *)b->data; size_t bad = 0;
+    if (at >= b->len || one_char(s + at, b->len - at, &bad)) return 0;
+    return s[at] >= 0xC2 && s[at] <= 0xF4 && at + bad == b->len ? 0 : (int64_t)bad;
 }
 bool clack_std_pure_utf8(ClackString s) { return valid_to((const uint8_t *)s.data, s.len) == s.len; }
 ClackString clack_std_pure_utf8_lossy(ClackString s) {
@@ -98,18 +99,50 @@ ClackVec clack_std_pure_bytes(ClackString s) {
 }
 static void push_text(ClackVec *v, ClackString s) { clack_vec_push_raw(v, &s); }
 
-/* ---- paths, as Rust takes them apart: `/`, no `.` inside, no empty part ---- */
-typedef struct { const char *at; size_t len; } Part;
-/* The part that begins at or after *i, or none. The first may be "/" or ".". */
+/* ---- paths, as Rust takes them apart: `/`, no `.` inside, no empty part; on Windows `\` too, and what a path begins with there ---- */
+enum { LEAD, ROOT, HERE, UP, NAME };  /* in the order in which they sort */
+typedef struct { const char *at; size_t len; int kind; size_t from, end; } Part;  /* from, end: where it is in the path */
+#ifdef _WIN32
+#define SEP "\\"
+static bool is_sep(char c) { return c == '/' || c == '\\'; }
+static size_t name_to(ClackString p, size_t i, bool verbatim) { while (i < p.len && (verbatim ? p.data[i] != '\\' : !is_sep(p.data[i]))) ++i; return i; }
+static bool is_letter(char c) { return (c | 32) >= 'a' && (c | 32) <= 'z'; }
+/* How long the prefix is: `C:`, `\\server\share`, `\\.\COM1`, `\\?\C:`, `\\?\UNC\server\share`, `\\?\name`. drive: it is one of the first kind. */
+static size_t lead_of(ClackString p, bool *verbatim, bool *drive) {
+    const char *s = p.data; size_t n = p.len, i, k;
+    *verbatim = n >= 4 && !memcmp(s, "\\\\?\\", 4); *drive = false;
+    if (*verbatim) {
+        if (n >= 8 && !memcmp(s + 4, "UNC\\", 4)) { i = name_to(p, 8, true); k = i < n ? name_to(p, i + 1, true) : i; return k > i + 1 ? k : i; }
+        if (n >= 6 && s[5] == ':' && is_letter(s[4]) && (n == 6 || s[6] == '\\')) return 6;
+        return name_to(p, 4, true);
+    }
+    if (n >= 2 && is_sep(s[0]) && is_sep(s[1])) {
+        if (n >= 4 && s[2] == '.' && is_sep(s[3])) return name_to(p, 4, false);
+        i = name_to(p, 2, false); k = i < n ? name_to(p, i + 1, false) : i;
+        return i > 2 && k > i + 1 ? k : 0;
+    }
+    *drive = n >= 2 && s[1] == ':' && is_letter(s[0]);
+    return *drive ? 2 : 0;
+}
+#else
+#define SEP "/"
+static inline bool is_sep(char c) { return c == '/'; }
+static inline size_t lead_of(ClackString p, bool *verbatim, bool *drive) { (void)p; *verbatim = *drive = false; return 0; }
+#endif
+/* The part that begins at or after *i, or none. */
 static bool next_part(ClackString p, size_t *i, Part *out) {
-    if (!*i && p.len && p.data[0] == '/') { *out = (Part){"/", 1}; *i = 1; return true; }
+    bool verbatim, drive; size_t lead = lead_of(p, &verbatim, &drive);
+    if (lead && !*i) { *out = (Part){p.data, lead, LEAD, 0, lead}; *i = lead; return true; }
+    if (*i == lead && lead < p.len && is_sep(p.data[lead])) { *out = (Part){SEP, 1, ROOT, lead, lead + 1}; *i = lead + 1; return true; }
+    if (lead && *i == p.len && lead == p.len && !drive && !verbatim) { *out = (Part){SEP, 1, ROOT, lead, lead}; ++*i; return true; }  /* `\\server\share` is a root by itself */
     while (*i < p.len) {
         size_t from = *i;
-        while (*i < p.len && p.data[*i] != '/') ++*i;
-        size_t n = *i - from;
+        while (*i < p.len && !(verbatim ? p.data[*i] == '\\' : is_sep(p.data[*i]))) ++*i;
+        size_t n = *i - from, end = *i;
         if (*i < p.len) ++*i;
-        if (!n || (n == 1 && p.data[from] == '.' && from)) continue;
-        *out = (Part){p.data + from, n};
+        bool dot = n && p.data[from] == '.';
+        if (!n || (n == 1 && dot && from != lead && !verbatim)) continue;
+        *out = (Part){p.data + from, n, n == 1 && dot ? HERE : n == 2 && dot && p.data[from + 1] == '.' ? UP : NAME, from, end};
         return true;
     }
     return false;
@@ -124,19 +157,70 @@ static size_t parts_of(ClackString p, Part **out) {
     *out = v;
     return n;
 }
-static bool same_part(Part a, Part b) { return a.len == b.len && !memcmp(a.at, b.at, a.len); }
-static bool is_name(Part a) { return !(a.len == 1 && (*a.at == '/' || *a.at == '.')) && !(a.len == 2 && a.at[0] == '.' && a.at[1] == '.'); }
-/* Where the text of the first n parts ends: what comes after it are only slashes and dots. */
-static size_t end_of(ClackString p, Part *v, size_t n) {
-    if (!n) return 0;
-    if (n == 1 && *v[0].at == '/') return 1;
-    return (size_t)(v[n - 1].at - p.data) + v[n - 1].len;
+static int part_cmp(Part a, Part b) {
+    if (a.kind != b.kind) return a.kind < b.kind ? -1 : 1;
+#ifdef _WIN32
+    if (a.kind == LEAD) {  /* the letter of a drive may be written either way, and so may the separators */
+        for (size_t i = 0; i < a.len && i < b.len; ++i) {
+            char x = is_sep(a.at[i]) ? '\\' : a.at[i], y = is_sep(b.at[i]) ? '\\' : b.at[i];
+            if (i + 1 < a.len && i + 1 < b.len && a.at[i + 1] == ':' && b.at[i + 1] == ':') { x &= ~32; y &= ~32; }
+            if (x != y) return (uint8_t)x < (uint8_t)y ? -1 : 1;
+        }
+        return a.len == b.len ? 0 : a.len < b.len ? -1 : 1;
+    }
+#endif
+    int c = a.kind == NAME ? memcmp(a.at, b.at, a.len < b.len ? a.len : b.len) : 0;
+    return c ? (c < 0 ? -1 : 1) : a.len == b.len ? 0 : a.len < b.len ? -1 : 1;
 }
+static bool same_part(Part a, Part b) { return a.len == b.len && !part_cmp(a, b); }
+static bool is_name(Part a) { return a.kind == NAME; }
+/* Where the text of the first n parts ends: what comes after it are only slashes and dots. */
+static size_t end_of(Part *v, size_t n) { return n ? v[n - 1].end : 0; }
+/* 0 nothing, 1 a root, 2 a prefix, 3 a prefix and a root */
+int64_t clack_std_pure_path_root(ClackString p) {
+    size_t i = 0; Part x; int64_t is = 0;
+    while (next_part(p, &i, &x) && x.kind <= ROOT) is |= x.kind == LEAD ? 2 : 1;
+#ifdef _WIN32
+    bool verbatim, drive; if (lead_of(p, &verbatim, &drive) && !drive) is |= 1;
+#endif
+    return is;
+}
+#ifdef _WIN32
+/* After `\\?\` the system takes a path as it is: `.` and `..` are worked out here. */
+static ClackString join_verbatim(ClackString a, ClackString b) {
+    Part *v, x; size_t n = parts_of(a, &v), i = 0, room = b.len + 1;
+    v = clack_realloc(v, (n + room) * sizeof *v);
+    while (next_part(b, &i, &x)) {
+        if (x.kind == ROOT) { n = 1; v[n++] = x; }
+        else if (x.kind == UP) { if (n && v[n - 1].kind == NAME) --n; }
+        else if (x.kind != HERE) v[n++] = x;
+    }
+    ClackString out = clack_str_new(); bool sep = false;
+    for (size_t k = 0; k < n; ++k) {
+        if (sep && v[k].kind != ROOT) clack_str_push_char(&out, '\\');
+        clack_str_push_len(&out, v[k].at, v[k].len);
+        sep = v[k].kind != ROOT;
+    }
+    clack_free(v);
+    return out;
+}
+#endif
 ClackString clack_std_pure_path_join(ClackString a, ClackString b) {
+    bool verbatim, drive;
+#ifdef _WIN32
+    if (lead_of(b, &verbatim, &drive)) return text(b.data, b.len);
+    size_t lead = lead_of(a, &verbatim, &drive);
+    if (verbatim && b.len) return join_verbatim(a, b);
+    if (b.len && is_sep(b.data[0])) a.len = lead;  /* `\\windows` stays on the same drive */
+    bool sep = a.len && !is_sep(a.data[a.len - 1]) && !(drive && lead == a.len) && !(b.len && is_sep(b.data[0]));
+#else
+    (void)verbatim; (void)drive;
     if (b.len && b.data[0] == '/') return text(b.data, b.len);
+    bool sep = a.len && a.data[a.len - 1] != '/';
+#endif
     ClackString out = clack_str_with_cap(a.len + b.len + 1);
     clack_str_push_len(&out, a.data, a.len);
-    if (a.len && a.data[a.len - 1] != '/') clack_str_push_char(&out, '/');
+    if (sep) clack_str_push_char(&out, *SEP);
     clack_str_push_len(&out, b.data, b.len);
     return out;
 }
@@ -150,7 +234,7 @@ ClackString clack_std_pure_path_part(ClackString p, int64_t which, bool *ok) {
     ClackString out = none();
     *ok = false;
     if (!which) {
-        if (n && *v[n - 1].at != '/') { *ok = true; out = text(p.data, end_of(p, v, n - 1)); }
+        if (n && v[n - 1].kind > ROOT) { *ok = true; out = text(p.data, end_of(v, n - 1)); }
     } else if (n && is_name(v[n - 1])) {
         Part name = v[n - 1]; size_t dot = last_dot(name);
         *ok = which < 3 || dot < name.len;
@@ -164,25 +248,23 @@ ClackString clack_std_pure_path_part(ClackString p, int64_t which, bool *ok) {
 int64_t clack_std_pure_path_cmp(ClackString a, ClackString b) {
     size_t i = 0, j = 0; Part x, y;
     /* Paths that are sorted mostly begin alike: what comes before the last `/` they share is passed over, as in Rust. */
-    size_t less = a.len < b.len ? a.len : b.len, same = 0;
+    bool verbatim, drive; size_t less = a.len < b.len ? a.len : b.len, same = 0;
+    if (lead_of(a, &verbatim, &drive) || lead_of(b, &verbatim, &drive)) less = 0;
     for (uint64_t u, v; same + 8 <= less; same += 8) { memcpy(&u, a.data + same, 8); memcpy(&v, b.data + same, 8); if (u != v) break; }
     while (same < less && a.data[same] == b.data[same]) same++;
     if (same == a.len && same == b.len) return 0;
-    while (same && a.data[same - 1] != '/') same--;
+    while (same && !is_sep(a.data[same - 1])) same--;
     i = j = same;
     for (;;) {
         bool p = next_part(a, &i, &x), q = next_part(b, &j, &y);
         if (!p || !q) return p ? 1 : q ? -1 : 0;
-        /* a root comes before `.`, that before `..`, that before a name */
-        int kx = is_name(x) ? 3 : *x.at == '/' ? 0 : x.len == 1 ? 1 : 2, ky = is_name(y) ? 3 : *y.at == '/' ? 0 : y.len == 1 ? 1 : 2;
-        if (kx != ky) return kx < ky ? -1 : 1;
-        int c = memcmp(x.at, y.at, x.len < y.len ? x.len : y.len);
-        if (c || x.len != y.len) return c ? (c < 0 ? -1 : 1) : x.len < y.len ? -1 : 1;
+        int c = part_cmp(x, y);
+        if (c) return c;
     }
 }
 uint64_t clack_std_pure_path_hash(ClackString a) {
     uint64_t h = 0; size_t i = 0; Part x;
-    while (next_part(a, &i, &x)) h = (h ^ clack_hash_bytes(x.at, x.len)) * UINT64_C(0x9e3779b97f4a7c15) + 1;
+    while (next_part(a, &i, &x)) if (x.kind != LEAD) h = (h ^ clack_hash_bytes(x.at, x.len)) * UINT64_C(0x9e3779b97f4a7c15) + 1;
     return h;
 }
 uint64_t clack_std_pure_hash(ClackString s) { return clack_hash_bytes(s.data, s.len); }
@@ -201,8 +283,8 @@ ClackString clack_std_pure_path_strip(ClackString p, ClackString with, bool *ok)
     if (!*ok) return none();
     if (!at) return text(p.data, p.len);
     if (!next_part(p, &i, &x)) return none();
-    size_t from = (size_t)(x.at - p.data);
-    Part *v; size_t n = parts_of(p, &v), end = end_of(p, v, n);
+    size_t from = x.from;
+    Part *v; size_t n = parts_of(p, &v), end = end_of(v, n);
     clack_free(v);
     return text(p.data + from, end - from);
 }
@@ -215,16 +297,16 @@ bool clack_std_pure_path_ends(ClackString p, ClackString with) {
 }
 /* what: 0 another last name, 1 another ending */
 ClackString clack_std_pure_path_with(ClackString p, ClackString name, int64_t what) {
-    if (what && name.len && memchr(name.data, '/', name.len)) clack_panic("extension cannot contain path separators", "std::path", 0);
+    for (size_t i = 0; what && i < name.len; ++i) if (is_sep(name.data[i])) clack_panic("extension cannot contain path separators", "std::path", 0);
     Part *v; size_t n = parts_of(p, &v);
     bool named = n && is_name(v[n - 1]);
     ClackString out;
     if (!what) {
-        ClackString up = {p.data, named ? end_of(p, v, n - 1) : p.len, 0};
+        ClackString up = {p.data, named ? end_of(v, n - 1) : p.len, 0};
         out = clack_std_pure_path_join(up, name);
     } else if (!named) out = text(p.data, p.len);
     else {
-        size_t end = (size_t)(v[n - 1].at - p.data) + last_dot(v[n - 1]);
+        size_t end = v[n - 1].from + last_dot(v[n - 1]);
         out = clack_str_with_cap(end + name.len + 1);
         clack_str_push_len(&out, p.data, end);
         if (name.len) { clack_str_push_char(&out, '.'); clack_str_push_len(&out, name.data, name.len); }
@@ -242,7 +324,7 @@ ClackVec clack_std_pure_path_ancestors(ClackString p) {
     ClackVec out = clack_vec_new(sizeof(ClackString));
     Part *v; size_t n = parts_of(p, &v);
     push_text(&out, text(p.data, p.len));
-    while (n && *v[n - 1].at != '/') push_text(&out, text(p.data, end_of(p, v, --n)));
+    while (n && v[n - 1].kind > ROOT) push_text(&out, text(p.data, end_of(v, --n)));
     clack_free(v);
     return out;
 }
@@ -367,7 +449,10 @@ int64_t clack_std_atom_do(int64_t a, int64_t what, int64_t x, int64_t bits) {
 int64_t clack_std_atom_swap_if(int64_t a, int64_t x, int64_t y, bool *ok) { *ok = atomic_compare_exchange_strong(atom_of(a), &x, y); return x; }
 void clack_std_atom_fence(void) { atomic_thread_fence(memory_order_seq_cst); }
 
-#ifndef _WIN32
+#ifdef _WIN32
+#define CLACK_WIN_POSIX
+#include "clack_win.h"
+#else
 #include <dirent.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -393,9 +478,11 @@ void clack_std_atom_fence(void) { atomic_thread_fence(memory_order_seq_cst); }
 #include <mach-o/dyld.h>
 #endif
 extern char **environ;
+#endif
 
 #define FAIL (-(int64_t)errno)
 static bool has_nul(ClackString s) { return s.len && memchr(s.data, 0, s.len); }
+#ifndef _WIN32
 #define PATH(name, s) ClackCStr name##_cs; if (!clack_cstr_open(&name##_cs, s)) return HAS_NUL; const char *name = name##_cs.p
 #define DONE(name) clack_cstr_close(&name##_cs)
 
@@ -445,6 +532,8 @@ ClackString clack_std_pure_status(int32_t raw) {
 }
 ClackString clack_std_pure_os(int64_t which) { return clack_str_from_cstr(which == 1 ? CLACK_ARCH_NAME : which ? "unix" : CLACK_OS_NAME); }
 
+#endif
+
 /* ---- an open file, for as many values as there are ---- */
 /* `waits`: it never blocks in the system, and is waited for here, as every socket of tokio::net is. */
 typedef struct { atomic_long users; int fd; atomic_bool waits; } Fd;
@@ -463,8 +552,6 @@ void clack_std_fd_drop(int64_t h) {
 }
 int64_t clack_std_fd_raw(int64_t h) { return h ? fd_of(h)->fd : -1; }
 int64_t clack_std_fd_take(int64_t h) { int fd = fd_of(h)->fd; fd_of(h)->fd = -1; return fd; }
-static int64_t opened(int fd) { return fd < 0 ? FAIL : clack_std_fd_wrap(fd); }
-int64_t clack_std_fd_dup(int64_t h) { return opened(fcntl(fd_of(h)->fd, F_DUPFD_CLOEXEC, 3)); }
 #define AGAIN(r, call) do { r = (call); } while (r < 0 && errno == EINTR)
 /* In a task that is stopped, or where the time is up, a wait for a pipe or a socket ends: what comes then is not looked at. */
 static bool cut_short(void) { if (!clack_stoppable() || !clack_stop_ops->giving_up()) return false; errno = EINTR; return true; }
@@ -501,11 +588,17 @@ static int64_t write_all(Fd *f, const char *from, size_t n) {
 static int64_t read_all(Fd *f, ClackVec *out, int64_t most) {
     int fd = f->fd;
     size_t had = out->len, room = 8192;
+#ifdef _WIN32
+    LARGE_INTEGER size, zero = {0}, now;
+    if (!win_is_socket(fd) && GetFileType(win_handle(fd)) == FILE_TYPE_DISK && GetFileSizeEx(win_handle(fd), &size) &&
+        SetFilePointerEx(win_handle(fd), zero, &now, FILE_CURRENT) && now.QuadPart < size.QuadPart) room = (size_t)(size.QuadPart - now.QuadPart) + 1;
+#else
     struct stat st;
     if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0) {
         off_t at = lseek(fd, 0, SEEK_CUR);
         if (at >= 0 && at < st.st_size) room = (size_t)(st.st_size - at) + 1;
     }
+#endif
     out->elem_size = 1;
     for (;;) {
         size_t want = room;
@@ -533,53 +626,25 @@ int64_t clack_std_fd_read_all(int64_t h, ClackVec *out, int64_t most) { return r
 int64_t clack_std_fd_write(int64_t h, ClackVec *b) { return put(fd_of(h), b->data, b->len); }
 int64_t clack_std_fd_write_text(int64_t h, ClackString s) { return write_all(fd_of(h), s.data, s.len); }
 int64_t clack_std_fd_write_all(int64_t h, ClackVec *b) { return write_all(fd_of(h), (const char *)b->data, b->len); }
+#ifdef _WIN32
+#define PWRITE(fd, b, n, at) win_at(fd, b, n, (int64_t)(at), true)
+#define PREAD(fd, b, n, at) win_at(fd, b, n, (int64_t)(at), false)
+#else
+#define PWRITE(fd, b, n, at) pwrite(fd, b, n, (off_t)(at))
+#define PREAD(fd, b, n, at) pread(fd, b, n, (off_t)(at))
+#endif
 /* what: 0 read some, 1 read exactly, 2 write all */
 int64_t clack_std_fd_at(int64_t h, ClackVec *b, uint64_t at, int64_t what) {
     for (size_t done = 0;;) {
         if (done == b->len && what) return 0;
         ssize_t r;
-        AGAIN(r, what == 2 ? pwrite(fd_of(h)->fd, (char *)b->data + done, b->len - done, (off_t)(at + done)) : pread(fd_of(h)->fd, (char *)b->data + done, b->len - done, (off_t)(at + done)));
+        AGAIN(r, what == 2 ? PWRITE(fd_of(h)->fd, (char *)b->data + done, b->len - done, at + done) : PREAD(fd_of(h)->fd, (char *)b->data + done, b->len - done, at + done));
         if (r < 0) return FAIL;
         if (!what) return r;
         if (!r) return what == 2 ? WROTE_NONE : EOF_EARLY;
         done += (size_t)r;
     }
 }
-int64_t clack_std_fd_seek(int64_t h, int64_t by, int64_t from) {
-    off_t r = lseek(fd_of(h)->fd, (off_t)by, from == 0 ? SEEK_SET : from == 1 ? SEEK_CUR : SEEK_END);
-    return r < 0 ? FAIL : r;
-}
-int64_t clack_std_fd_sync(int64_t h, int64_t what) {
-    int r, fd = fd_of(h)->fd;
-    (void)what;
-#ifdef __APPLE__
-    AGAIN(r, fcntl(fd, F_FULLFSYNC));
-    if (r < 0 && (errno == ENOTSUP || errno == ENOTTY || errno == EINVAL)) AGAIN(r, fsync(fd));  /* a file system without it */
-#else
-    AGAIN(r, what ? fdatasync(fd) : fsync(fd));
-#endif
-    return r < 0 ? FAIL : 0;
-}
-static struct timespec at_ns(int64_t n) {
-    int64_t s = n / 1000000000, ns = n % 1000000000;
-    if (ns < 0) { ns += 1000000000; --s; }
-    return (struct timespec){(time_t)s, (long)ns};
-}
-int64_t clack_std_fd_set(int64_t h, int64_t what, int64_t a, int64_t b) {
-    int r = 0, fd = fd_of(h)->fd;
-    if (what == 0) AGAIN(r, fchmod(fd, (mode_t)a));
-    if (what == 1) AGAIN(r, ftruncate(fd, (off_t)a));
-    if (what == 2 || (what >= 4 && what < 8)) {  /* 4 and more: 1 for the time of the change, a, and 2 for that of the last use, b */
-        int sets = what == 2 ? 1 : (int)what - 4;
-        struct timespec t[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
-        if (sets & 1) t[1] = at_ns(a);
-        if (sets & 2) t[0] = at_ns(b);
-        r = futimens(fd, t);
-    }
-    if (what == 3) AGAIN(r, flock(fd, a == 0 ? LOCK_EX : a == 1 ? LOCK_SH : LOCK_UN));
-    return r < 0 ? FAIL : 0;
-}
-
 /* ---- a buffer before a file ---- */
 typedef struct { atomic_long users; int64_t h; size_t room, from, to; uint8_t *data; bool shared; } Buf;
 int64_t clack_std_buf_keep(int64_t b);
@@ -687,6 +752,46 @@ int64_t clack_std_buf_read_all(int64_t h, ClackVec *out) {
     int64_t r = read_all(fd_of(b->h), out, -1);
     return r < 0 ? r : r + (int64_t)n;
 }
+#ifdef _WIN32
+#include "clack_win_std.h"
+#else
+static int64_t opened(int fd) { return fd < 0 ? FAIL : clack_std_fd_wrap(fd); }
+int64_t clack_std_fd_dup(int64_t h) { return opened(fcntl(fd_of(h)->fd, F_DUPFD_CLOEXEC, 3)); }
+int64_t clack_std_fd_seek(int64_t h, int64_t by, int64_t from) {
+    off_t r = lseek(fd_of(h)->fd, (off_t)by, from == 0 ? SEEK_SET : from == 1 ? SEEK_CUR : SEEK_END);
+    return r < 0 ? FAIL : r;
+}
+int64_t clack_std_fd_sync(int64_t h, int64_t what) {
+    int r, fd = fd_of(h)->fd;
+    (void)what;
+#ifdef __APPLE__
+    AGAIN(r, fcntl(fd, F_FULLFSYNC));
+    if (r < 0 && (errno == ENOTSUP || errno == ENOTTY || errno == EINVAL)) AGAIN(r, fsync(fd));  /* a file system without it */
+#else
+    AGAIN(r, what ? fdatasync(fd) : fsync(fd));
+#endif
+    return r < 0 ? FAIL : 0;
+}
+static struct timespec at_ns(int64_t n) {
+    int64_t s = n / 1000000000, ns = n % 1000000000;
+    if (ns < 0) { ns += 1000000000; --s; }
+    return (struct timespec){(time_t)s, (long)ns};
+}
+int64_t clack_std_fd_set(int64_t h, int64_t what, int64_t a, int64_t b) {
+    int r = 0, fd = fd_of(h)->fd;
+    if (what == 0) AGAIN(r, fchmod(fd, (mode_t)a));
+    if (what == 1) AGAIN(r, ftruncate(fd, (off_t)a));
+    if (what == 2 || (what >= 4 && what < 8)) {  /* 4 and more: 1 for the time of the change, a, and 2 for that of the last use, b */
+        int sets = what == 2 ? 1 : (int)what - 4;
+        struct timespec t[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
+        if (sets & 1) t[1] = at_ns(a);
+        if (sets & 2) t[0] = at_ns(b);
+        r = futimens(fd, t);
+    }
+    if (what == 3) AGAIN(r, flock(fd, (a == 0 ? LOCK_EX : a == 1 ? LOCK_SH : LOCK_UN) | (b ? LOCK_NB : 0)));
+    return r < 0 ? FAIL : 0;
+}
+
 /* ---- files by their path ---- */
 /* flags: 1 read, 2 write, 4 append, 8 empty it, 16 make it, 32 make it and it must be new; from bit 8 on, flags of the system */
 int64_t clack_std_fs_open(ClackString p, int64_t how, int64_t mode) {
@@ -1235,6 +1340,8 @@ int64_t clack_std_proc_both(int64_t a, ClackVec *x, int64_t b, ClackVec *y) {
     return 0;
 }
 
+#endif
+
 /* ---- sockets ---- */
 static int new_socket(int family) {
     int s = socket(family, SOCK_STREAM, 0);
@@ -1248,6 +1355,9 @@ static int new_socket(int family) {
 /* In a task a write takes what there is room for, so that it can be stopped where nobody reads. macOS does not know MSG_DONTWAIT
  * for a write; there, as with a pipe, there is room for this much once the system says that there is some. */
 static int64_t write_stopping(int fd, const void *from, size_t n) {
+#ifdef _WIN32
+    if (win_is_socket(fd) && win_waits(fd) && !clack_wait_fd(fd, true, -1)) { errno = EINTR; return FAIL; }
+#else
     struct stat st; bool full = !fstat(fd, &st) && (S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode)); int flags = full ? fcntl(fd, F_GETFL) : 0;
     if (full && flags >= 0 && !(flags & O_NONBLOCK)) {
         if (!clack_wait_fd(fd, true, -1)) { errno = EINTR; return FAIL; }
@@ -1257,6 +1367,7 @@ static int64_t write_stopping(int fd, const void *from, size_t n) {
 #endif
         if (n > room) n = room;
     }
+#endif
     ssize_t r; AGAIN(r, write(fd, from, n > INT_MAX ? INT_MAX : n)); return r < 0 ? FAIL : r;
 }
 static int connect_within(int s, const struct sockaddr *to, socklen_t n, int64_t ms) {
@@ -1400,7 +1511,11 @@ static void look_done(Look *l) {
     clack_free(l->host); clack_free(l);
 }
 static void *look_there(void *x) { Look *l = x; look_now(l); (void)!write(l->said[1], "", 1); look_done(l); return NULL; }
+#ifdef _WIN32
+#define make_pipe(v) win_pair(v)
+#else
 static int make_pipe(int v[2]);
+#endif
 int64_t clack_std_sock_find(ClackString host, int64_t port, ClackVec *out) {
     if (has_nul(host)) return HAS_NUL;
     Look *l = clack_calloc(1, sizeof *l); pthread_t t; pthread_attr_t alone; bool there = false;
@@ -1417,7 +1532,11 @@ int64_t clack_std_sock_find(ClackString host, int64_t port, ClackVec *out) {
         else { char c; ssize_t n; AGAIN(n, read(l->said[0], &c, 1)); }
     }
     if (!there) look_now(l);
+#ifdef _WIN32
+    int64_t r = -(int64_t)l->r;  /* a number of the system like any other */
+#else
     int64_t r = l->r == EAI_SYSTEM ? -(int64_t)l->e : l->r ? NO_HOST + (int64_t)l->r : 0;
+#endif
     for (struct addrinfo *a = r ? NULL : l->all; a; a = a->ai_next) {
         struct sockaddr_storage to = {0}; int64_t v[6];
         if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
@@ -1426,13 +1545,19 @@ int64_t clack_std_sock_find(ClackString host, int64_t port, ClackVec *out) {
     look_done(l);
     return r;
 }
+#ifdef _WIN32
+ClackString clack_std_pure_net_why(int64_t code) { return win_why((DWORD)-code); }
+#else
 ClackString clack_std_pure_net_why(int64_t code) { return clack_str_from_cstr(gai_strerror((int)(code - NO_HOST))); }
+#endif
 /* what: 0 connect, 1 listen */
-int64_t clack_std_sock_open(ClackVec to, int64_t what, int64_t ms) {
-    struct sockaddr_storage a; socklen_t n = address_of((const int64_t *)(const void *)to.data, &a);
+int64_t clack_std_sock_open(ClackVec *to, int64_t what, int64_t ms) {
+    struct sockaddr_storage a; socklen_t n = address_of((const int64_t *)(const void *)to->data, &a);
     int s = new_socket(a.ss_family), on = 1;
     if (s < 0) return FAIL;
+#ifndef _WIN32  /* there it would let another program take the port over */
     if (what) setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+#endif
     if (what ? bind(s, (struct sockaddr *)&a, n) < 0 || listen(s, 128) < 0 : connect_within(s, (struct sockaddr *)&a, n, ms) < 0) {
         int64_t e = FAIL; close(s); return ms && e == -(int64_t)ETIMEDOUT ? LATE : e;
     }
@@ -1459,12 +1584,15 @@ int64_t clack_std_sock_accept(int64_t h, ClackVec *from) {
 #ifdef __APPLE__
     fcntl(s, F_SETFL, fcntl(s, F_GETFL) & ~O_NONBLOCK);  /* here it takes that over from the listener; Rust sees the same, and says so */
 #endif
-    if (n <= sizeof(sa_family_t)) a.ss_family = AF_UNIX;
+    if ((size_t)n <= sizeof a.ss_family) a.ss_family = AF_UNIX;
     numbers_of(&a, v); put_numbers(from, v);
     return clack_std_fd_wrap(s);
 }
 int64_t clack_std_sock_pair(int64_t *other) {
     int v[2];
+#ifdef _WIN32
+    if (win_pair(v)) return FAIL;
+#else
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, v) < 0) return FAIL;
     for (int i = 0; i < 2; ++i) {
         fcntl(v[i], F_SETFD, FD_CLOEXEC);
@@ -1472,6 +1600,7 @@ int64_t clack_std_sock_pair(int64_t *other) {
         int on = 1; setsockopt(v[i], SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
 #endif
     }
+#endif
     *other = clack_std_fd_wrap(v[1]);
     return clack_std_fd_wrap(v[0]);
 }
@@ -1484,7 +1613,7 @@ int64_t clack_std_sock_name(int64_t h, bool peer, ClackVec *out) {
 ClackString clack_std_sock_path_of(int64_t h, bool peer, int64_t *e) {
     struct sockaddr_un a; socklen_t n = sizeof a; memset(&a, 0, sizeof a);
     *e = name_of(h, peer, (struct sockaddr *)&a, &n) < 0 ? FAIL : 0;
-    size_t most = n > offsetof(struct sockaddr_un, sun_path) ? n - offsetof(struct sockaddr_un, sun_path) : 0;
+    size_t most = (size_t)n > offsetof(struct sockaddr_un, sun_path) ? (size_t)n - offsetof(struct sockaddr_un, sun_path) : 0;
     return *e || !most ? none() : text(a.sun_path, strnlen(a.sun_path, most));
 }
 /* on: it is one of tokio::net from here on; otherwise what is left is a socket that says when it would block. */
@@ -1509,6 +1638,8 @@ int64_t clack_std_sock_who(int64_t h, ClackVec *out) {
     struct ucred c; socklen_t n = sizeof c;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &c, &n) < 0) return FAIL;
     v[0] = c.uid; v[1] = c.gid; v[2] = c.pid;
+#elif defined(_WIN32)
+    (void)fd; return -(int64_t)WSAEOPNOTSUPP;
 #else
     uid_t u; gid_t g; if (getpeereid(fd, &u, &g) < 0) return FAIL;
     v[0] = u; v[1] = g;
@@ -1522,7 +1653,11 @@ int64_t clack_std_sock_who(int64_t h, ClackVec *out) {
 /* what: 0 how long a read waits, 1 a write, 2 not at all, 3 no delay, 4 the end of one way or both */
 int64_t clack_std_sock_set(int64_t h, int64_t what, int64_t v) {
     int s = fd_of(h)->fd, r, on = v != 0;
+#ifdef _WIN32
+    DWORD t = v > UINT32_MAX - 1 ? INFINITE : (DWORD)v;
+#else
     struct timeval t = {(time_t)(v / 1000), (suseconds_t)(v % 1000 * 1000)};
+#endif
     if (what < 2) r = setsockopt(s, SOL_SOCKET, what ? SO_SNDTIMEO : SO_RCVTIMEO, &t, sizeof t);
     else if (what == 2) { int f = fcntl(s, F_GETFL); r = f < 0 ? -1 : fcntl(s, F_SETFL, on ? f | O_NONBLOCK : f & ~O_NONBLOCK); }
     else if (what == 3) r = setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
@@ -1635,7 +1770,7 @@ void clack_std_gate_outside(int64_t h, int64_t id) { gate_of(h)->out.id = id; }
 static pthread_mutex_t outsides = PTHREAD_MUTEX_INITIALIZER;
 enum { LET_GO, TO_READ, TO_CHANGE };
 static bool outside_set(const Outside *o, int kind) {
-#ifndef __wasm__
+#if !defined(__wasm__) && !defined(_WIN32)  /* there a test has no such file */
     struct flock f = {.l_type = kind == LET_GO ? F_UNLCK : kind == TO_READ ? F_RDLCK : F_WRLCK, .l_whence = SEEK_SET, .l_start = (off_t)o->id, .l_len = 1}; int r;
     AGAIN(r, fcntl(clack_test_locks, F_SETLK, &f));
     return r >= 0 || (errno != EACCES && errno != EAGAIN);  /* the test has closed the file: then it is alone with its lock */
@@ -1684,11 +1819,14 @@ bool clack_std_cond_wait(int64_t c, int64_t m, int64_t ns) {
     }
     if (lk->out.id) outside_take(&lk->out, true);
     lk->alone = true; lk->late = late;
+#ifdef _WIN32
+    if (r == LATE_THREADS) return false;
+#else
     if (r == ETIMEDOUT) return false;
+#endif
     must(r, "cannot wait for a condition");
     return true;
 }
-#endif /* !_WIN32 */
 
 /* ---- characters: what clack_methods.cl needs ---- */
 /* What `char` says of characters above ASCII, as in Rust 1.97 (Unicode (17, 0, 0)). Made by tests/trust/std_rust/gen_unicode.rs. */
@@ -1996,6 +2134,7 @@ static const uint8_t uni_case_ignorable[] = {
     208,3,7,109,8,175,21,5,129,152,48,1,30,96,128,1,240,1,143,252,71,
 };
 
+#undef IN
 #define IN(t, c) CLACK_IN_RUNS(t, c)
 /* 1 a letter, 2 a number, 3 and 4 upper and lower case, 10 white space, 11 white space of ASCII */
 bool clack_std_pure_char_is(uint32_t c, int64_t what) {

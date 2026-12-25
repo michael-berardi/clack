@@ -1,0 +1,2 @@
+/* With this every path, argument and variable that clack.exe sees is UTF-8. */
+1 24 "clack.manifest"

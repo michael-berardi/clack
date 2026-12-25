@@ -1,8 +1,8 @@
 // The part of the C library that programs use, with the names, types and values of Rust's `libc` crate, for macOS and Linux on
 // arm64 and x86_64. Every call needs `unsafe`. The calls go through src/shim.c, which includes the system's headers, so that C converts the
 // arguments and passes variadic ones correctly. A `*mut T` is an address.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-compile_error!("the libc package is for macOS and Linux");
+// On other systems the package is empty, so that a program for every system may name it.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("the libc package is for arm64 and x86_64");
 

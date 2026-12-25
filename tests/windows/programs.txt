@@ -1,0 +1,19 @@
+arguments true
+batch Some(5) "first one\r\nsecond \"two & three\"\r\n"
+batch Err((InvalidInput, "batch file arguments are invalid"))
+ok("2") ok("2") some("windows")
+Some(0) true exit code: 0
+Some(1) false exit code: 1
+Some(259) false exit code: 259
+Some(-1) false exit code: 0xffffffff
+aborted true
+Err((NotFound, "program not found")) Err(Some(267))
+piped true true
+both 200000 200000
+runs true
+killed Some(1) true
+again true
+"[into a file]\n"
+"[through]\n"
+[{"exit_code":0,"stdout":"a \r\n\"b c\"\r\n","stderr":"","ok":true},{"exit_code":3,"stdout":"","stderr":"","ok":false},{"exit_code":0,"stdout":"C:\\windows\r\n","stderr":"","ok":true}]
+4

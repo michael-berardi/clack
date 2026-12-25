@@ -1,6 +1,13 @@
 #define _DEFAULT_SOURCE
 #include <stdlib.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <bcrypt.h>
+#define getentropy(to, n) BCryptGenRandom(NULL, to, (ULONG)(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+#else
 #include <unistd.h>
+#endif
 #ifdef __APPLE__
 #include <sys/random.h>
 #endif

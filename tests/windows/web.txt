@@ -1,0 +1,13 @@
+{"event":"a","data":"1"}
+{"event":"message","data":"2\n3"}
+{"event":"message","data":"ü"}
+status 200
+closed at once: true
+short: 200 false other [Transferred a partial file]
+saved: true 100000
+in its place: true 0
+/echo?x=%C3%BC
+Basic bWU6cEB3
+false [A header has a character that Windows does not send: only ASCII]
+connect Could not resolve hostname
+sent: 1000002
