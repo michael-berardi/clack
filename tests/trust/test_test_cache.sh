@@ -133,6 +133,33 @@ done
 for t in panics map counted; do case " $again" in *" $t "*) fail "$t was run again without need";; esac; done
 echo 'ok   what looks outside runs every time'
 
+# Each function of the runtime is known here: it depends on nothing, only looks, or is one of these that reach outside. One that is missing
+# makes tests run again and again, and nobody would see it.
+python3 - "$root" <<'PY' || fail 'say in compiler/testcache.c what these are, or here that they reach outside'
+import re, sys
+source = open(sys.argv[1] + '/compiler/testcache.c').read(); known = []
+for name in 'depends_on_nothing', 'only_looks':
+    at = source.index('static bool ' + name); known += re.findall(r'"([^"]+)"', source[at:source.index('NULL}', at)])
+known += ['clack_fs_*', 'clack_http_*', 'clack_io_*', 'clack_ipc_*', 'clack_net_*', 'clack_proc_*', 'clack_term_*', 'clack_test_*', 'clack_env_set_var',
+          'clack_sha256_file', 'clack_rt_init', 'clack_bench_main', 'clack_check_main', 'clack_wait_fd']
+runtime = set(re.findall(r'\b((?:clack|CLACK)_\w+)\b\s*\(', open(sys.argv[1] + '/runtime/clack_rt.h').read()))
+new = sorted(x for x in runtime if not any(x.startswith(k[:-1]) if k[-1] == '*' else x == k for k in known))
+if new: print(*new); sys.exit(1)
+PY
+cat > w.cl <<'E'
+use std::Json;
+use std::collections::HashMap;
+#[test] fn numbers() { let n: i64 = 7; let b: u8 = 9; assert_eq!(format!("{} {} {:>4} {}", n, b, n, 1.5), "7 9    7 1.5"); }
+#[test] fn parts() { let s = "a b,c"; assert_eq!(s.split(',').count(), 2); assert_eq!(s.split_whitespace().last(), Some("b,c")); assert_eq!("x\ny".lines().count(), 2); }
+#[test] fn many() { let mut m: HashMap<i64, i64> = HashMap::new(); for i in 0..50 { *m.entry(i % 7).or_insert(0) += 1; } assert_eq!(m.len(), 7); }
+#[test] fn bits() { let x: u64 = 40; assert_eq!(x.count_ones() + x.leading_zeros() + x.trailing_zeros(), 63); }
+#[test] fn json() { let j = std::json::parse("{\"a\": [1, 2.5]}").unwrap(); j.set("b", Json::int(3)); assert_eq!(std::json::stringify(j), "{\"a\":[1,2.5],\"b\":3}"); }
+fn main() {}
+E
+"$clack" test w.cl > w.out 2>&1 || { cat w.out; fail 'everyday things'; }
+"$clack" test w.cl > w.out 2>&1; grep -q '(5 unchanged' w.out || { "$clack" test -v w.cl 2>&1 | grep 'every time'; fail 'everyday things were run again without need'; }
+echo 'ok   every function of the runtime is known, and everyday things run once'
+
 # A runtime that was changed.
 mkdir r; cp -R "$root/runtime" r/
 printf '#[test] fn t() { assert!(1 < 2); }\nfn main() {}\n' > t.cl
