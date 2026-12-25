@@ -1,10 +1,11 @@
 [package]
 name = "codec"
-version = "1.0.0"
+version = "1.0.1"
 description = "URL-safe base64 and random (version 4) UUIDs."
 license = "Apache-2.0"
 
 [build]
+windows_link_libs = ["bcrypt"]
 c_sources = ["c/encoding.c"]
 
 [dependencies]

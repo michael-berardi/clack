@@ -189,7 +189,7 @@ pub fn to_utc(t: &Time) -> Time {
     }
 }
 
-/// The same instant in the local zone (the TZ variable or the system's).
+/// The same instant in the local zone (the TZ variable or the system's; on Windows always the system's).
 pub fn to_local(t: &Time) -> Time {
     Time {
         secs: t.secs, nanos: t.nanos, offset: unsafe {
@@ -917,6 +917,7 @@ fn formats_used_by_the_apps() {
     assert!(parse("2026-01-05x", "%Y-%m-%d").is_err());
 }
 
+#[cfg(not(windows))]
 #[test]
 fn daylight_saving() {
     std::env::set_var("TZ", "Europe/Berlin");
@@ -963,6 +964,7 @@ fn text_that_is_not_ascii() {
     assert_eq!(text_of(format_time(&from_unix(0), "\u{e9}%Y\u{e9}")), "\u{e9}1970\u{e9}");
 }
 
+#[cfg(not(windows))]
 #[test]
 fn a_fixed_offset_stays_fixed() {
     std::env::set_var("TZ", "Europe/Berlin");
@@ -974,6 +976,7 @@ fn a_fixed_offset_stays_fixed() {
     assert_eq!(to_rfc3339(&add_ms(&add_ms(&to_local(&t), days(2)), days(-2))), "2026-03-28T12:00:00+01:00");
 }
 
+#[cfg(not(windows))]
 fn offsets_of(zone: &str, c: Option<Civil>) -> String {
     std::env::set_var("TZ", zone);
     match resolve_local(&c.unwrap()) {
@@ -984,6 +987,7 @@ fn offsets_of(zone: &str, c: Option<Civil>) -> String {
 }
 
 // Expected values from Python's zoneinfo.
+#[cfg(not(windows))]
 #[test]
 fn edges_of_other_zones() {
     assert_eq!(offsets_of("Europe/Berlin", civil(2026, 3, 29, 1, 59, 59)), "3600");

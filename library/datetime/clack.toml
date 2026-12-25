@@ -1,6 +1,6 @@
 [package]
 name = "datetime"
-version = "1.0.0"
+version = "1.0.1"
 description = "Calendar time: local and UTC, RFC 3339, format and parse, durations, daylight saving."
 license = "Apache-2.0"
 
