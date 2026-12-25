@@ -14,3 +14,22 @@ for t in json map blocks; do
   fi
   echo "ok   $t"
 done
+
+# Decimals: the runtime is part of the program, for its insides are looked at
+$cc $flags -O2 "$root/tests/trust/runtime_c/numbers.c" -lm -lpthread -o "$tmp/numbers"
+"$tmp/numbers" || { echo "FAIL numbers"; exit 1; }
+"$tmp/numbers" powers > "$tmp/powers"
+python3 -I - "$tmp/powers" <<'PY' || { echo "FAIL powers of ten"; exit 1; }
+import sys
+n = 0
+for line in open(sys.argv[1]):
+    k, bits = line.split(); k = int(k); n += 1
+    a, b = (10 ** k, 1) if k >= 0 else (1, 10 ** -k)   # a / b, of which the first 128 bits are to be found
+    shift = 128 - a.bit_length() + b.bit_length()
+    x = (a << shift) // b if shift >= 0 else a // (b << -shift)
+    while x >> 128: shift -= 1; x = (a << shift) // b if shift >= 0 else a // (b << -shift)
+    while not x >> 127: shift += 1; x = (a << shift) // b if shift >= 0 else a // (b << -shift)
+    assert x == int(bits, 16), k
+assert n == 667
+PY
+echo "ok   numbers"

@@ -921,90 +921,206 @@ bool clack_str_parse_i64(ClackString s, int64_t *out) {
     return true;
 }
 
-/* Accept '.' even when linked into a host with a non-C numeric locale. */
-bool clack_str_parse_f64(ClackString s, double *out) {
-    if (!s.len || ascii_space(s.data[0])) return false;
-    size_t sign = s.data[0] == '-' || s.data[0] == '+', left = s.len - sign;
-    if ((left == 3 && (!strncasecmp(s.data + sign, "inf", 3) || !strncasecmp(s.data + sign, "nan", 3))) || (left == 8 && !strncasecmp(s.data + sign, "infinity", 8))) {
-        double named = (s.data[sign] | 32) == 'i' ? INFINITY : NAN;
-        if (out) *out = *s.data == '-' ? -named : named;
+/* Decimals. A power of ten is worked out from one of 26 and a power of five; ten_fix has two bits for each: by how much it comes out too small
+ * that way (all of them were compared with the exact numbers). */
+enum { TEN_LEAST = -342, TEN_MOST = 324 };
+static const uint64_t ten_base[][2] = {  /* the first 128 bits of 10^(27 i - 351) */
+    {0x8049a4ac0c5811ae, 0x205b896d777d6278}, {0xcf42894a5dce35ea, 0x52064cac828675b9}, {0xa76c582338ed2621, 0xaf2af2b80af6f24e}, {0x873e4f75e2224e68,
+    0x5a7744a6e804a291}, {0xda7f5bf590966848, 0xaf39a475506a899e}, {0xb080392cc4349dec, 0xbd8d794d96aacfb3}, {0x8e938662882af53e, 0x547eb47b7282ee9c},
+    {0xe65829b3046b0afa, 0x0cb4a5a3112a5112}, {0xba121a4650e4ddeb, 0x92f34d62616ce413}, {0x964e858c91ba2655, 0x3a6a07f8d510f86f}, {0xf2d56790ab41c2a2,
+    0xfae27299423fb9c3}, {0xc428d05aa4751e4c, 0xaa97e14c3c26b886}, {0x9e74d1b791e07e48, 0x775ea264cf55347d}, {0x8000000000000000, 0x0000000000000000},
+    {0xcecb8f27f4200f3a, 0x0000000000000000}, {0xa70c3c40a64e6c51, 0x999090b65f67d924}, {0x86f0ac99b4e8dafd, 0x69a028bb3ded71a3}, {0xda01ee641a708de9,
+    0xe80e6f4820cc9495}, {0xb01ae745b101e9e4, 0x5ec05dcff72e7f8f}, {0x8e41ade9fbebc27d, 0x14588f13be847307}, {0xe5d3ef282a242e81, 0x8f1668c8a86da5fa},
+    {0xb9a74a0637ce2ee1, 0x6d953e2bd7173692}, {0x95f83d0a1fb69cd9, 0x4abdaf101564f98e}, {0xf24a01a73cf2dccf, 0xbc633b39673c8cec}, {0xc3b8358109e84f07,
+    0x0a862f80ec4700c8}, {0x9e19db92b4e31ba9, 0x6c07a2c26a8346d1}
+};
+static const uint64_t ten_fix[] = {
+    0x1501000455555551, 0x0001400041450500, 0x9565555944541005, 0x4105540544544116, 0x1041551596525555, 0x4010404441054005, 0x0000000010040015,
+    0x9551556955400000, 0x0010000050401165, 0x4515544115051554, 0x0000045451055195, 0x0000000000000000, 0x0000000000000000, 0x969965a555590000,
+    0x5050155555455505, 0x0010555514545511, 0x5515541000110100, 0x4415050445545455, 0x0010000000015414, 0x0000000400400000, 0x0000000000000000
+};
+/* The first 128 bits of 10^k: 10^k is ten * 2^(ten_log2(k) - 127), and a little more unless k is in 0..=55. */
+static inline int ten_log2(int k) { return (int)((k * INT64_C(1741647)) >> 19); }
+static inline clack_u128 ten_bits(int k) {
+    static const uint64_t five[] = {1, 5, 25, 125, 625, 3125, 15625, 78125, 390625, 1953125, 9765625, 48828125, 244140625, 1220703125, 6103515625, 30517578125,
+        152587890625, 762939453125, 3814697265625, 19073486328125, 95367431640625, 476837158203125, 2384185791015625, 11920928955078125,
+        59604644775390625, 298023223876953125, 1490116119384765625};
+    unsigned i = (unsigned)(k + 351) / 27, o = (unsigned)(k + 351) % 27, nth = (unsigned)(k - TEN_LEAST);
+    clack_u128 r = (clack_u128)ten_base[i][0] << 64 | ten_base[i][1];
+    if (o) {
+        clack_u128 low = (clack_u128)ten_base[i][1] * five[o], high = (clack_u128)ten_base[i][0] * five[o] + (uint64_t)(low >> 64);
+        int empty = __builtin_clzll((uint64_t)(high >> 64));
+        r = high << empty | (uint64_t)low >> (64 - empty);  /* five[o] < 2^61, so some are empty */
+    }
+    return r + (ten_fix[nth / 32] >> 2 * (nth % 32) & 3);
+}
+/* The floating point number nearest to m * 10^power, without its sign: Lemire, "Number parsing at a gigabyte per second", and Mushtaq and Lemire,
+ * "Fast number parsing without fallback". `bits` are those of the fraction, `least` is the exponent below all. */
+static uint64_t decimal_to_float(uint64_t m, int64_t power, int bits, int least) {
+    uint64_t none = (uint64_t)(-2 * least + 1) << bits;  /* infinity */
+    if (!m || power < TEN_LEAST) return 0;
+    if (power > 308) return none;
+    int k = (int)power, zeros = __builtin_clzll(m);
+    clack_u128 ten = ten_bits(k);
+    if (k < 0 && k >= -27) ++ten;
+    m <<= zeros;
+    clack_u128 r = (clack_u128)m * (uint64_t)(ten >> 64);
+    uint64_t rest = UINT64_MAX >> (bits + 3);
+    if (((uint64_t)(r >> 64) & rest) == rest) r += (uint64_t)((clack_u128)m * (uint64_t)ten >> 64);
+    uint64_t high = (uint64_t)(r >> 64);
+    int upper = (int)(high >> 63), shift = upper + 64 - bits - 3;
+    uint64_t f = high >> shift;
+    int e = ten_log2(k) + upper + 63 - zeros - least;
+    if (e <= 0) {  /* subnormal, or none */
+        if (e <= -63) return 0;
+        f >>= 1 - e;
+        return (f + (f & 1)) >> 1;  /* the bit above the fraction makes it the least normal one */
+    }
+    /* Half way between two, exactly: to the even one. */
+    if ((uint64_t)r <= 1 && (bits == 52 ? k >= -4 && k <= 23 : k >= -17 && k <= 10) && (f & 3) == 1 && f << shift == high) f &= ~(uint64_t)1;
+    f = (f + (f & 1)) >> 1;
+    if (f >> (bits + 1)) { f >>= 1; ++e; }
+    if (e >= -2 * least + 1) return none;
+    return ((uint64_t)e << bits) | (f & ((UINT64_C(1) << bits) - 1));
+}
+static double decimal_f64_near(uint64_t m, int64_t power) {
+    static const double tens[] = {1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+    if (FLT_EVAL_METHOD == 0 && m <= (uint64_t)1 << 53 && power >= -22 && power <= 22) return power < 0 ? (double)m / tens[-power] : (double)m * tens[power];  /* both are exact, so one step rounds right */
+    uint64_t f = decimal_to_float(m, power, 52, -1023);
+    double v;
+    memcpy(&v, &f, sizeof v);
+    return v;
+}
+static float decimal_f32_near(uint64_t m, int64_t power) {
+    uint32_t f = (uint32_t)decimal_to_float(m, power, 23, -127);
+    float v;
+    memcpy(&v, &f, sizeof v);
+    return v;
+}
+/* The number between s and end, without a sign: digits with at most one point, then an exponent or none, all known to be right. `wide`: into *d, or else *f. */
+static void decimal_slow(const char *s, const char *end, double *d, float *f) {
+    /* The first 19 digits, and how far the point is off. If one more in the last place makes no difference, nor do the digits after it. */
+    uint64_t m = 0;
+    int64_t power = 0, e = 0;
+    int kept = 0;
+    bool point = false, more = false;
+    const char *at = s;
+    for (; at < end && (digit(*at) || *at == '.'); ++at) {
+        if (*at == '.') { point = true; continue; }
+        if (kept == 19) { more |= *at != '0'; power += !point; continue; }
+        m = m * 10 + (unsigned)(*at - '0');
+        kept += m != 0; power -= point;
+    }
+    const char *digits_end = at;
+    if (at < end) {
+        bool less = *++at == '-';
+        for (at += less || *at == '+'; at < end; ++at) if (e < 1000000000000) e = e * 10 + (*at - '0');
+        if (less) e = -e;
+    }
+    power += e;
+    if (d) { *d = decimal_f64_near(m, power); if (!more || decimal_f64_near(m + 1, power) == *d) return; }
+    else { *f = decimal_f32_near(m, power); if (!more || decimal_f32_near(m + 1, power) == *f) return; }
+    /* The C library knows, given its own point. It needs no more of the exponent than says "none" or "infinite". */
+    const char *mark = localeconv()->decimal_point;
+    size_t width = strlen(mark), n = size_add((size_t)(digits_end - s), width + 24);
+    char local[128], *buf = n <= sizeof local ? local : clack_alloc(n), *to = buf;
+    for (at = s; at < digits_end; ++at) if (*at == '.') { memcpy(to, mark, width); to += width; } else *to++ = *at;
+    snprintf(to, 24, "e%" PRId64, e);
+    if (d) *d = strtod(buf, NULL); else *f = strtof(buf, NULL);
+    if (buf != local) free(buf);
+}
+/* All of s as Rust reads a number: `1`, `-1.5e3`, `.5`, `5.`, `inf`, `NaN`. */
+static bool decimal_read(ClackString s, double *d, float *f) {
+    const char *at = s.data, *end = s.data + s.len;
+    if (at == end) return false;
+    bool minus = *at == '-';
+    at += minus || *at == '+';
+    const char *start = at;
+    uint64_t m = 0;
+    size_t n = 0;
+    int64_t power = 0;
+    for (; at < end && digit(*at); ++at, ++n) m = m * 10 + (unsigned)(*at - '0');
+    if (at < end && *at == '.') {
+        const char *from = ++at;
+        for (; at < end && digit(*at); ++at) m = m * 10 + (unsigned)(*at - '0');
+        power = from - at; n += (size_t)(at - from);
+    }
+    if (!n) {
+        size_t left = (size_t)(end - start);
+        double named;
+        if ((left == 3 && !strncasecmp(start, "inf", 3)) || (left == 8 && !strncasecmp(start, "infinity", 8))) named = INFINITY;
+        else if (left == 3 && !strncasecmp(start, "nan", 3)) named = NAN;
+        else return false;
+        if (minus) named = -named;
+        if (d) *d = named; else *f = (float)named;
         return true;
     }
-    const char *point = localeconv()->decimal_point;
-    ClackString tmp = str_buffer(s.len);
-    for (size_t i = 0; i < s.len; ++i) {
-        char c = s.data[i];
-        if (c == '.') clack_str_push_cstr(&tmp, point);
-        else if (digit(c) || c == '-' || c == '+' || c == 'e' || c == 'E') clack_str_push_char(&tmp, c);
-        else { clack_str_drop(&tmp); return false; }
+    if (at < end) {
+        if (*at != 'e' && *at != 'E') return false;
+        bool less = ++at < end && *at == '-';
+        if (at < end && (*at == '-' || *at == '+')) ++at;
+        if (at == end) return false;
+        int64_t e = 0;
+        for (; at < end; ++at) { if (!digit(*at)) return false; if (e < 100000) e = e * 10 + (*at - '0'); }
+        power += less ? -e : e;
     }
-    char *end;
-    double value = strtod(tmp.data, &end);
-    bool ok = end == tmp.data + tmp.len;
-    clack_str_drop(&tmp);
-    if (ok && out) *out = value;
-    return ok;
+    if (n > 19) decimal_slow(start, end, d, f);
+    else if (d) *d = decimal_f64_near(m, power);
+    else *f = decimal_f32_near(m, power);
+    if (minus) { if (d) *d = -*d; else *f = -*f; }
+    return true;
 }
+bool clack_str_parse_f64(ClackString s, double *out) { double v; if (!decimal_read(s, &v, NULL)) return false; if (out) *out = v; return true; }
+bool clack_str_parse_f32(ClackString s, float *out) { float v; if (!decimal_read(s, NULL, &v)) return false; if (out) *out = v; return true; }
 
-bool clack_str_parse_f32(ClackString s, float *out) {
-    if (!s.len || ascii_space(s.data[0])) return false;
-    size_t sign = s.data[0] == '-' || s.data[0] == '+', left = s.len - sign;
-    if ((left == 3 && (!strncasecmp(s.data + sign, "inf", 3) || !strncasecmp(s.data + sign, "nan", 3))) || (left == 8 && !strncasecmp(s.data + sign, "infinity", 8))) {
-        float named = (s.data[sign] | 32) == 'i' ? (float)INFINITY : (float)NAN;
-        if (out) *out = *s.data == '-' ? -named : named;
-        return true;
+/* The fewest digits that read back as f * 2^e, a float above 0, and of those the nearest; the number is what is returned times 10^*power.
+ * Giulietti, "The Schubfach way to render doubles". `close`: the next float below is only half as far as the one above. */
+static uint64_t decimal_shortest(uint64_t f, int e, bool close, int *power) {
+    if (e <= 0 && e > -53 && !(f & ((UINT64_C(1) << -e) - 1))) { *power = 0; return f >> -e; }  /* a whole number that has all its digits */
+    bool odd = f & 1;
+    int k = (int)((e * INT64_C(1262611) - (close ? 524031 : 0)) >> 22), h = e + ten_log2(-k) + 1;
+    clack_u128 ten = ten_bits(-k) + (-k < 0 || -k > 55);
+    uint64_t v[3] = {4 * f - 2 + close, 4 * f, 4 * f + 2};
+    for (int i = 0; i < 3; ++i) {  /* times the power of ten; a last bit that is 1 where more follows */
+        uint64_t c = v[i] << h;
+        clack_u128 x = (clack_u128)(uint64_t)ten * c, y = (clack_u128)(uint64_t)(ten >> 64) * c + (uint64_t)(x >> 64);
+        v[i] = (uint64_t)(y >> 64) | ((uint64_t)y > 1);
     }
-    const char *point = localeconv()->decimal_point;
-    ClackString tmp = str_buffer(s.len);
-    for (size_t i = 0; i < s.len; ++i) {
-        char c = s.data[i];
-        if (c == '.') clack_str_push_cstr(&tmp, point);
-        else if (digit(c) || c == '-' || c == '+' || c == 'e' || c == 'E') clack_str_push_char(&tmp, c);
-        else { clack_str_drop(&tmp); return false; }
+    uint64_t low = v[0] + odd, high = v[2] - odd, s = v[1] / 4;
+    if (s >= 10) {
+        uint64_t t = s / 10;
+        bool down = low <= 40 * t, up = 40 * t + 40 <= high;
+        if (down != up) { *power = k + 1; return t + up; }
     }
-    char *end;
-    float value = strtof(tmp.data, &end);
-    bool ok = end == tmp.data + tmp.len;
-    clack_str_drop(&tmp);
-    if (ok && out) *out = value;
-    return ok;
+    bool down = low <= 4 * s, up = 4 * s + 4 <= high;
+    *power = k;
+    if (down != up) return s + up;
+    uint64_t mid = 4 * s + 2;
+    return s + (v[1] > mid || (v[1] == mid && (s & 1)));
 }
-
-/* The fewest digits that read back as v > 0; the first stands before the point, times ten to the power *power.
- * Search increasing significant precision. */
-static int decimal_digits(double v, char digits[24], int *power) {
-    char buf[64];
-    int n = 0, exp = 0;
-    for (int precision = 0; precision <= 16; ++precision) {
-        int written = snprintf(buf, sizeof buf, "%.*e", precision, v);
-        REQUIRE(written > 0 && (size_t)written < sizeof buf, "float formatting failed");
-        const char *e = strchr(buf, 'e');
-        REQUIRE(e != NULL, "missing exponent");
-        exp = (int)strtol(e + 1, NULL, 10);
-        n = 0;
-        for (const char *p = buf; p < e; ++p) if (digit(*p)) {
-            REQUIRE(n < 24, "invalid decimal point");
-            digits[n++] = *p;
-        }
-        if (strtod(buf, NULL) == v) break;
-        /* At a power of two the upper rounding interval can be wider. */
-        int binary_exp;
-        if (frexp(v, &binary_exp) == 0.5 && n > 1) {
-            uint64_t mantissa = 0;
-            for (int i = 0; i < n; ++i) mantissa = mantissa * 10 + (unsigned)(digits[i] - '0');
-            snprintf(buf, sizeof buf, "%" PRIu64 "e%d", mantissa + 1, exp - n + 1);
-            if (strtod(buf, NULL) == v) {
-                int count = snprintf(digits, 24, "%" PRIu64, mantissa + 1);
-                exp += count - n;
-                n = count;
-                break;
-            }
-        }
-    }
+/* The digits of a float above 0, at least 32 bytes of room; the first stands before the point, times ten to the power *power. */
+static int decimal_spell(uint64_t m, char *digits, int *power) {
+    size_t n = decimal_u64(digits, m);
+    *power += (int)n - 1;
     while (n > 1 && digits[n - 1] == '0') --n;
-    *power = exp;
-    return n;
+    return (int)n;
 }
+static int decimal_digits(double v, char digits[32], int *power) {
+    uint64_t b;
+    memcpy(&b, &v, sizeof b);
+    uint64_t f = b & ((UINT64_C(1) << 52) - 1);
+    int e = (int)(b >> 52 & 2047);
+    uint64_t m = decimal_shortest(e ? f | UINT64_C(1) << 52 : f, (e ? e : 1) - 1075, !f && e > 1, power);
+    return decimal_spell(m, digits, power);
+}
+static uint64_t decimal_shortest_f32(float v, int *power) {
+    uint32_t b;
+    memcpy(&b, &v, sizeof b);
+    uint32_t f = b & ((UINT32_C(1) << 23) - 1);
+    int e = (int)(b >> 23 & 255);
+    return decimal_shortest(e ? f | UINT32_C(1) << 23 : f, (e ? e : 1) - 150, !f && e > 1, power);
+}
+static int decimal_digits_f32(float v, char digits[32], int *power) { uint64_t m = decimal_shortest_f32(v, power); return decimal_spell(m, digits, power); }
 /* Shortest round-trip decimal; the point is placed here.
  * JSON has ECMAScript's cutoffs between fixed and exponential, `{:?}` has Rust's, and `{}` is never exponential. */
 typedef enum { FOR_JSON, FOR_DISPLAY, FOR_DEBUG } DecimalStyle;
@@ -1014,10 +1130,15 @@ static size_t decimal_f64(char *out, size_t room, double v, DecimalStyle style) 
     if (style != FOR_JSON && signbit(v)) { out[len++] = '-'; v = -v; }
     if (v == 0) { out[len++] = '0'; return len; }
     if (v < 0) { out[len++] = '-'; v = -v; }
-    char digits[24];
+    char digits[48];
     int exp, n = decimal_digits(v, digits, &exp);
     bool scientific = style == FOR_JSON ? exp < -6 || exp >= 21 : style == FOR_DEBUG && (exp < -4 || exp >= 16);
     int point = scientific ? 1 : exp + 1;
+    if (!scientific && point > 0 && point < n) {
+        memcpy(out + len, digits, 24); out += len + (size_t)point;
+        *out = '.'; memcpy(out + 1, digits + point, 24);
+        return len + (size_t)n + 1;
+    }
     if (point <= 0) out[len++] = '0';
     for (int i = point < 0 ? point : 0; i < n || i < point; ++i) {
         if (i == point) out[len++] = '.';
@@ -1041,13 +1162,11 @@ ClackString clack_str_from_f64(double v) { return text_of_f64(v, FOR_DISPLAY); }
 
 /* The double that is written with as few digits as this float needs: 0.1f is 0.1, not 0.10000000149011612. */
 double clack_f32_wide(float v) {
-    if (!isfinite(v)) return v;
-    char buf[40];
-    for (int digits = 1; digits <= 9; ++digits) {
-        snprintf(buf, sizeof buf, "%.*g", digits, (double)v);
-        if (strtof(buf, NULL) == v) break;
-    }
-    return strtod(buf, NULL);
+    if (!isfinite(v) || v == 0) return v;
+    int power;
+    uint64_t m = decimal_shortest_f32(fabsf(v), &power);
+    double wide = decimal_f64_near(m, power);
+    return v < 0 ? -wide : wide;
 }
 ClackString clack_str_from_f32(float v) { return clack_str_from_f64(clack_f32_wide(v)); }
 /* `{:?}` of 1.0 is 1.0, and of 1e16 it is 1e16. */
@@ -1341,12 +1460,50 @@ static void normalize_decimal_point(ClackString *s) {
         }
     }
 }
+/* v with this many decimals, rounded from its exact value, half way to the even digit as in C and Rust; 0 where that takes more than 128 bits.
+ * Needs room for 48 bytes. */
+static size_t decimal_fixed(char *out, double v, int64_t decimals) {
+    uint64_t b;
+    memcpy(&b, &v, sizeof b);
+    int e = (int)(b >> 52 & 2047);
+    uint64_t f = b & ((UINT64_C(1) << 52) - 1);
+    if (e) f |= UINT64_C(1) << 52; else e = 1;
+    e -= 1075;
+    if (decimals > 19 || e > 0) return 0;
+    static const uint64_t tens[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, UINT64_C(10000000000), UINT64_C(100000000000),
+        UINT64_C(1000000000000), UINT64_C(10000000000000), UINT64_C(100000000000000), UINT64_C(1000000000000000), UINT64_C(10000000000000000),
+        UINT64_C(100000000000000000), UINT64_C(1000000000000000000), UINT64_C(10000000000000000000)};
+    clack_u128 x = (clack_u128)f * tens[decimals], r = 0;  /* v times that power, times 2^-e */
+    if (e > -128) {
+        r = x >> -e;
+        clack_u128 rest = e ? x << (128 + e) : 0, half = (clack_u128)1 << 127;
+        r += rest > half || (rest == half && ((uint64_t)r & 1));
+        if (r >> 64) return 0;
+    }  /* or else it is below a half, for x has at most 117 bits */
+    uint64_t whole = (uint64_t)r / tens[decimals], part = (uint64_t)r % tens[decimals];
+    *out = '-';
+    size_t len = b >> 63;
+    len += decimal_u64(out + len, whole);
+    if (!decimals) return len;
+    out[len++] = '.';
+    size_t n = decimal_len(part), empty = (size_t)decimals - n;
+    memset(out + len, '0', 20);
+    decimal_u64(out + len + empty, part);
+    return len + (size_t)decimals;
+}
+static ClackString text_of_fixed(double v, int64_t decimals) {
+    char buf[64];
+    size_t len = decimal_fixed(buf, v, decimals);
+    if (len) return clack_str_from_len(buf, len);
+    ClackString s = clack_str_fmt("%.*f", (int)decimals, v);
+    normalize_decimal_point(&s);
+    return s;
+}
 ClackString clack_str_f64_as(double v, int64_t digits, bool plus, bool zeros, const char *fill, char how, size_t width) {
     double size = fabs(v);
     REQUIRE(digits < 1000, "this many decimals are not possible");
-    if (!width && !plus && digits >= 0 && isfinite(v)) { ClackString r = clack_str_fmt("%.*f", (int)digits, v); normalize_decimal_point(&r); return r; }
-    ClackString text = digits < 0 || !isfinite(v) ? clack_str_from_f64(size) : clack_str_fmt("%.*f", (int)digits, size);
-    if (digits >= 0 && isfinite(v)) normalize_decimal_point(&text);
+    if (!width && !plus && digits >= 0 && isfinite(v)) return text_of_fixed(v, digits);
+    ClackString text = digits < 0 || !isfinite(v) ? clack_str_from_f64(size) : text_of_fixed(size, digits);
     ClackString out = number_out(signbit(v) && !isnan(v) ? "-" : plus && !isnan(v) ? "+" : "", text.data, text.len, zeros && isfinite(v), fill, how, width);
     clack_str_drop(&text);
     return out;
@@ -1357,12 +1514,12 @@ ClackString clack_str_exp_as(double v, bool single, char as, int64_t digits, boo
     if (!isfinite(v)) return clack_str_f64_as(v, -1, plus, zeros, fill, how, width);
     REQUIRE(digits < 1000, "this many decimals are not possible");
     double size = fabs(v);
-    ClackString text = {0};
-    for (int n = digits < 0 ? 0 : (int)digits;; ++n) {
-        text = clack_str_fmt("%.*e", n, size);
-        if (digits >= 0 || n >= 17 || (single ? strtof(text.data, NULL) == (float)size : strtod(text.data, NULL) == size)) break;
-        clack_str_drop(&text);
+    if (digits < 0 && size > 0) {
+        char least[32];
+        int power;
+        digits = (single ? decimal_digits_f32((float)size, least, &power) : decimal_digits(size, least, &power)) - 1;
     }
+    ClackString text = clack_str_fmt("%.*e", digits < 0 ? 0 : (int)digits, size);
     normalize_decimal_point(&text);
     char tail[16];
     size_t at = strcspn(text.data, "e");
@@ -2763,31 +2920,8 @@ static inline const char *json_name(JsonParser *p, const char *at, JsonKey *out,
     return at;
 }
 
-/* The JSON grammar is already validated. Supply a terminated token with
- * the host decimal point for strtod, without a temporary owned string. */
-static bool json_double(JsonParser *p, size_t start, double *out) {
-    const char *point = localeconv()->decimal_point;
-    size_t n = p->pos - start, width = strlen(point);
-    size_t bytes = size_add(n, width ? width : 1);
-    char local[96], *buf = bytes <= sizeof local ? local : json_room_for_text(p->arena, bytes);
-    const char *src = p->s + start;
-    const char *dot = width == 1 && *point == '.' ? NULL : memchr(src, '.', n);
-    if (!dot) memcpy(buf, src, n);
-    else {
-        size_t prefix = (size_t)(dot - src);
-        memcpy(buf, src, prefix);
-        memcpy(buf + prefix, point, width);
-        memcpy(buf + prefix + width, dot + 1, n - prefix - 1);
-        n = n - 1 + width;
-    }
-    buf[n] = 0;
-    char *end;
-    *out = strtod(buf, &end);
-    return end == buf + n && isfinite(*out);
-}
-
 static const char *json_number(JsonParser *p, const char *at, ClackJson *v) {
-    const char *start = at, *end = p->s + p->n;
+    const char *end = p->s + p->n;
     bool minus = *at == '-';
     at += minus;
     const char *first = at;
@@ -2821,14 +2955,9 @@ static const char *json_number(JsonParser *p, const char *at, ClackJson *v) {
         power += less ? -e : e;
     }
     double f;
-    static const double tens[] = {1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
-    if (FLT_EVAL_METHOD == 0 && n <= 19 && m <= (uint64_t)1 << 53 && power >= -22 && power <= 22) {  /* both are exact, so one step rounds right */
-        f = power < 0 ? (double)m / tens[-power] : (double)m * tens[power];
-        if (minus) f = -f;
-    } else {
-        p->pos = (size_t)(at - p->s);
-        if (!json_double(p, (size_t)(start - p->s), &f)) return json_bad(p, at, "number outside representable range");
-    }
+    if (CLACK_UNLIKELY(n > 19)) decimal_slow(first, at, &f, NULL); else f = decimal_f64_near(m, power);
+    if (!isfinite(f)) return json_bad(p, at, "number outside representable range");
+    if (minus) f = -f;
     *v = (ClackJson){.kind = CLACK_JSON_FLOAT, .u.f = f};
     return at;
 }
@@ -3249,7 +3378,7 @@ static void jw_digits(ClackJsonOut *o, bool minus, const char *digits, int n, in
     clack_jw_raw(o, buf, len);
 }
 void clack_jw_f64(ClackJsonOut *o, double v) {
-    char digits[24];
+    char digits[32];
     int exp = 0, n = 1;
     if (!isfinite(v)) { clack_jw_raw(o, "null", 4); return; }
     if (v == 0) digits[0] = '0'; else n = decimal_digits(fabs(v), digits, &exp);
@@ -3257,16 +3386,9 @@ void clack_jw_f64(ClackJsonOut *o, double v) {
 }
 void clack_jw_f32(ClackJsonOut *o, float v) {
     if (!isfinite(v) || v == 0 || o->wide) { clack_jw_f64(o, v); return; }
-    char buf[32], digits[24];
-    int n = 0;
-    for (int precision = 0; precision <= 8; ++precision) {
-        snprintf(buf, sizeof buf, "%.*e", precision, (double)fabsf(v));
-        if (strtof(buf, NULL) == fabsf(v)) break;
-    }
-    const char *e = strchr(buf, 'e');
-    for (const char *p = buf; p < e; ++p) if (digit(*p)) digits[n++] = *p;
-    while (n > 1 && digits[n - 1] == '0') --n;
-    jw_digits(o, v < 0, digits, n, (int)strtol(e + 1, NULL, 10), -6, 13);
+    char digits[32];
+    int exp, n = decimal_digits_f32(fabsf(v), digits, &exp);
+    jw_digits(o, v < 0, digits, n, exp, -6, 13);
 }
 ClackString clack_jw_done(ClackJsonOut *o) {
     if (!o->data) return clack_str_new();
@@ -3472,19 +3594,8 @@ static char jr_number(ClackJsonIn *in, uint64_t *u, double *f) {
     }
     if (whole && !large && !minus) { *u = v; return 'u'; }
     if (whole && !large && v && v <= (uint64_t)1 << 63) { *u = (uint64_t)0 - v; return 'i'; }
-    JsonParser p = {0};
-    p.s = in->s; p.n = in->n; p.pos = in->pos;
-    if (in->pos - start >= 90) {  /* json_double keeps longer ones in an arena, and there is none here */
-        const char *point = localeconv()->decimal_point;
-        size_t n = in->pos - start;
-        char *copy = clack_alloc(n + 1);
-        memcpy(copy, in->s + start, n);
-        copy[n] = 0;
-        char *dot = strchr(copy, '.');
-        if (dot && strlen(point) == 1) *dot = *point;
-        *f = strtod(copy, NULL);
-        free(copy);
-    } else json_double(&p, start, f);
+    decimal_slow(in->s + start + minus, in->s + in->pos, f, NULL);
+    if (minus) *f = -*f;
     if (!isfinite(*f)) {
         /* serde_json stops at the digit with which the exponent no longer fits in 32 bits */
         size_t at = start;
