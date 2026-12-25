@@ -479,6 +479,15 @@ void clack_str_push_cstr(CLACK_LENT ClackString *s, const char *cstr);
 void clack_str_push_i64(CLACK_LENT ClackString *s, int64_t v);
 void clack_str_push_u64(CLACK_LENT ClackString *s, uint64_t v);
 void clack_str_push_f64(CLACK_LENT ClackString *s, double v);
+/* Room for n more bytes, and where they go: what is written there counts once clack_str_ends says where it ends. */
+ClackString clack_str_roomy(ClackString s, size_t n);
+static inline char *clack_str_more(ClackString *s, size_t n) {
+    if (CLACK_UNLIKELY(!s->cap || s->cap - s->len < n)) *s = clack_str_roomy(*s, n);
+    return s->data + s->len;
+}
+static inline void clack_str_ends(ClackString *s, char *at) { *at = 0; s->len = (size_t)(at - s->data); }
+char *clack_put_i64(char *to, int64_t v);  /* where it ends; there is room for 21 bytes, more than it may be */
+char *clack_put_u64(char *to, uint64_t v);
 ClackString clack_str_concat(ClackString a, ClackString b);
 static inline bool clack_str_eq(ClackString a, ClackString b) {
     return a.len == b.len && (!a.len || !memcmp(a.data, b.data, a.len));

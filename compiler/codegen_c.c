@@ -3394,6 +3394,26 @@ static Value method_call(CG *g,Expr *e,Text want) {
     return open_itself(t)?val(open_type(g,e,90,"i64"),"0"):unit();  /* what it gives is known once its value is, in another turn */
 }
 
+/* Texts and whole numbers that go one after the other onto a String: room for all of them is made once. */
+typedef struct { StrBuf text, code; size_t room; int numbers; } Pieces;
+static void piece_text_done(CG *g,Pieces *p) {
+    if (!p->text.len) return;
+    sb_printf(&p->code," memcpy(cl_to, %s, %zu); cl_to += %zu;",quote_n(g,p->text.data,p->text.len),p->text.len,p->text.len);
+    p->room+=p->text.len; p->text.len=0;
+}
+static void piece_number(CG *g,Pieces *p,Value v) {
+    piece_text_done(g,p);
+    sb_printf(&p->code," cl_to = clack_put_%s(cl_to, %s);",uns(v.type)?"u64":"i64",v.code);
+    p->room+=21; ++p->numbers;
+}
+static void pieces_done(CG *g,Pieces *p,Text onto) {
+    if (!p->numbers) { if (p->text.len) line(g,"clack_str_push_len(&%s, %s, %zu);",onto,quote_n(g,p->text.data,p->text.len),p->text.len); }
+    else {
+        piece_text_done(g,p);
+        line(g,"{ char *cl_to = clack_str_more(&%s, %zu);%s clack_str_ends(&%s, cl_to); }",onto,p->room,p->code.data,onto);
+    }
+    p->text.len=p->code.len=p->room=0; p->numbers=0;
+}
 /* Format strings are not C format strings. Emit literal chunks as data, and
  * build a bounded printf conversion only from a validated numeric specifier. */
 static Value format_args(CG *g,Expr *e,int start,Text onto) {
@@ -3425,11 +3445,11 @@ static Value format_args(CG *g,Expr *e,int start,Text onto) {
         Value a=*key && !isdigit((unsigned char)*key)?lookup(g->vars,key):index>=0 && index<count && !range[index]?args[index]:val(NULL,NULL);
         if (a.code) { Value v=deref(g,a); if (integer(v.type) && !eq(v.type,"char") && !wide(v.type)) return as_string(g,v,NULL); }
     }
-    Value buf=onto?val("String",onto):tmp(g,"String",fmt(g,"clack_str_with_cap(%zu)",(size_t)(over-f)+16*(size_t)count));
-    int next=0;
+    Value buf=onto?val("String",onto):tmp(g,"String",fmt(g,"clack_str_with_cap(%zu)",(size_t)(over-f)+19*(size_t)count));
+    int next=0; Pieces row={0};
     while (f<over) {
         if ((*f=='{' || *f=='}') && f[1]==*f) {
-            line(g,"clack_str_push_char(&%s, '%c');",buf.code,*f); f+=2;
+            sb_push_char(&row.text,*f); f+=2;
         } else if (*f=='{' && memchr(f,'}',(size_t)(over-f))) {
             Text end=memchr(f,'}',(size_t)(over-f));
             Text colon=memchr(f,':',(size_t)(end-f));
@@ -3442,21 +3462,26 @@ static Value format_args(CG *g,Expr *e,int start,Text onto) {
                 if (index>=0 && index<count) { a=args[index]; whole=range[index]; }
             }
             if (!a.code) error(g,e->span,"missing format argument");
-            else if (whole) line(g,"clack_str_push_str(&%s, %s);",buf.code,a.code);
+            else if (whole) { pieces_done(g,&row,buf.code); line(g,"clack_str_push_str(&%s, %s);",buf.code,a.code); }
             else {
                 Value v=deref(g,a); Text t=v.type;
                 bool plain=!spec || !*spec;
-                if (plain && (integer(t) || eq(t,"f64")) && !eq(t,"char") && !wide(t))
-                    line(g,"clack_str_push_%s(&%s, %s);",floating(t)?"f64":uns(t)?"u64":"i64",buf.code,v.code);
-                else line(g,"clack_str_push_str(&%s, %s);",buf.code,as_string(g,a,spec).code);
+                if (plain && integer(t) && !eq(t,"char") && !wide(t)) piece_number(g,&row,v);
+                else {
+                    pieces_done(g,&row,buf.code);
+                    if (plain && eq(t,"f64")) line(g,"clack_str_push_f64(&%s, %s);",buf.code,v.code);
+                    else line(g,"clack_str_push_str(&%s, %s);",buf.code,as_string(g,a,spec).code);
+                }
             }
             f=end+1;
         } else {
             Text begin=f++;
             while (f<over && *f!='{' && *f!='}') f++;
-            line(g,"clack_str_push_len(&%s, %s, %zu);",buf.code,quote_n(g,begin,(size_t)(f-begin)),(size_t)(f-begin));
+            sb_push_len(&row.text,begin,(size_t)(f-begin));
         }
     }
+    pieces_done(g,&row,buf.code);
+    sb_free(&row.text); sb_free(&row.code);
     return buf;
 }
 static Value macro_call(CG *g,Expr *e,Text expected) {

@@ -713,6 +713,7 @@ ClackString clack_str_pushed(ClackString s, const char *p, size_t len) {
     s.len = n;
     return s;
 }
+ClackString clack_str_roomy(ClackString s, size_t n) { str_room(&s, growth(s.cap, size_add(s.len, n))); return s; }
 void clack_str_push_cstr(ClackString *s, const char *p) { if (p) clack_str_push_len(s, p, strlen(p)); }
 
 ClackString clack_str_concat(ClackString a, ClackString b) {
@@ -931,6 +932,9 @@ void clack_str_push_u64(ClackString *s, uint64_t v) {
     if (CLACK_UNLIKELY(s->len + 21 > s->cap)) { push_digits(s, v, false); return; }
     s->len += decimal_u64(s->data + s->len, v); s->data[s->len] = 0;
 }
+
+char *clack_put_i64(char *to, int64_t v) { return to + decimal_i64(to, v); }
+char *clack_put_u64(char *to, uint64_t v) { return to + decimal_u64(to, v); }
 
 ClackString clack_str_with_cap(size_t cap) { return str_buffer(cap); }
 
