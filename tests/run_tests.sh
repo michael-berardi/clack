@@ -449,9 +449,10 @@ fn main() {
 }
 CL
 NET_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); p=s.getsockname()[1]; s.close(); print(p)')
-if "$CLACK" run "$TMP/v03_net.cl" -- "$NET_PORT" "$TMP/test.sock" | grep -q "v03_net=ok"; then
+if "$CLACK" run "$TMP/v03_net.cl" -- "$NET_PORT" "$TMP/test.sock" > "$TMP/v03_net.log" 2>&1 && grep -q "v03_net=ok" "$TMP/v03_net.log"; then
   pass "v03/net-tcp-and-unix-sockets"
 else
+  cat "$TMP/v03_net.log"
   fail "v03/net-tcp-and-unix-sockets"
 fi
 
