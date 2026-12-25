@@ -7,6 +7,7 @@ extern "C" {
     #[axiom] fn clack_std_pure_same_ascii(a: &str, b: &str) -> bool;
     #[axiom] fn clack_std_pure_room(s: &str) -> usize;
     #[axiom] fn clack_std_pure_kept(s: &str) -> &'static str;
+    #[axiom] fn clack_str_escape_debug(s: &str) -> String;
     #[axiom] fn clack_std_pure_find(s: &str, what: &str, set: bool, from: usize, len: &mut usize) -> i64;
     #[axiom] fn clack_std_pure_rfind(s: &str, what: &str, set: bool, to: usize, len: &mut usize) -> i64;
     #[axiom] fn clack_std_pure_char_at(s: &str, at: usize, len: &mut usize) -> char;
@@ -155,7 +156,7 @@ impl String {
     }
     pub fn floor_char_boundary(&self, at: usize) -> usize { if at >= self.len() { return self.len(); } let mut i = at; while !self.is_char_boundary(i) { i -= 1; } i }
     pub fn ceil_char_boundary(&self, at: usize) -> usize { if at >= self.len() { return self.len(); } let mut i = at; while !self.is_char_boundary(i) { i += 1; } i }
-    pub fn escape_debug(&self) -> String { let mut s = String::new(); for (at, c) in self.char_indices() { s.push_str(&c.escape_debug()); } s }
+    pub fn escape_debug(&self) -> String { clack_str_escape_debug(self) }
     pub fn escape_default(&self) -> String { let mut s = String::new(); for (at, c) in self.char_indices() { s.push_str(&c.escape_default()); } s }
     pub fn escape_unicode(&self) -> String { let mut s = String::new(); for (at, c) in self.char_indices() { s.push_str(&c.escape_unicode()); } s }
     // `s.replace(p, with)` of something else than a text or a character

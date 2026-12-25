@@ -481,6 +481,7 @@ double clack_f32_wide(float v);
 ClackString clack_str_from_bool(bool v);
 ClackString clack_str_quoted(ClackString s);
 ClackString clack_str_quoted_char(uint32_t c);
+ClackString clack_str_escape_debug(ClackString s);
 /* What stands after the colon in `{:*>+#08.2x}`. `how` is one of < ^ > or 0, `as` one of d x X o b. */
 ClackString clack_str_laid_out(ClackString s, const char *fill, char how, size_t width, int64_t most);
 ClackString clack_str_int_as(uint64_t v, bool negative, char as, bool plus, bool prefix, bool zeros, const char *fill, char how, size_t width);
@@ -489,6 +490,7 @@ ClackString clack_str_f64_as(double v, int64_t digits, bool plus, bool zeros, co
 struct ClackVec clack_str_chars(ClackString s);
 bool clack_str_parse_i64(ClackString s, int64_t *out);
 bool clack_str_parse_f64(ClackString s, double *out);
+bool clack_str_parse_f32(ClackString s, float *out);
 ClackString clack_str_fmt(const char *fmt, ...);
 ClackString clack_str_nfc(ClackString s);
 

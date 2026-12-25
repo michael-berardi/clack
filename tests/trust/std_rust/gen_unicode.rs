@@ -24,4 +24,6 @@ fn main() {
     ranges("uni_alphabetic", |c| c.is_alphabetic()); ranges("uni_numeric", |c| c.is_numeric());
     ranges("uni_upper", |c| c.is_uppercase()); ranges("uni_lower", |c| c.is_lowercase()); ranges("uni_space", |c| c.is_whitespace());
     cases("uni_to_lower", |c| c.to_lowercase().collect()); cases("uni_to_upper", |c| c.to_uppercase().collect());
+    ranges("uni_cased", |c| format!("{}Σ", c).to_lowercase().ends_with('ς'));
+    ranges("uni_case_ignorable", |c| !format!("{}Σ", c).to_lowercase().ends_with('ς') && format!("a{}Σ", c).to_lowercase().ends_with('ς'));
 }
