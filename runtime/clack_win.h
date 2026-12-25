@@ -171,6 +171,7 @@ static inline int win_pipe(int v[2]) {
 }
 
 /* ---- programs: clack_win_rt.h ---- */
+#define CLACK_WIN_SHELL "cmd.exe /d /s /c"  /* as the program: its one argument is a line for the system's shell */
 enum { CLACK_WIN_NO_PROGRAM = -100010, CLACK_WIN_BAT_ARGUMENT = -100011 };
 int64_t clack_win_start(ClackString program, ClackVec *args, ClackVec *envs, bool bare, ClackString dir, DWORD flags, HANDLE theirs[3], HANDLE ends, PROCESS_INFORMATION *made);
 HANDLE clack_win_for_child(HANDLE h);

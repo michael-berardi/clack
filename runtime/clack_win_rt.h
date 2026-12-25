@@ -170,10 +170,18 @@ HANDLE clack_win_for_child(HANDLE h) {
 }
 /* theirs: its three streams, copies made with for_child, which are closed here. ends: a job in which it and all that it starts end together. */
 int64_t clack_win_start(ClackString program, ClackVec *args, ClackVec *envs, bool bare, ClackString dir, DWORD flags, HANDLE theirs[3], HANDLE ends, PROCESS_INFORMATION *made) {
-    wchar_t *path = NULL, *block = envs || bare ? variables(envs, bare, &path) : NULL, *exe = which(program, path), *cwd = dir.len ? win_wider(dir.data, dir.len) : NULL;
-    Wide line = {0}; int64_t r = exe ? 0 : CLACK_WIN_NO_PROGRAM;
+    wchar_t *path = NULL, *block = envs || bare ? variables(envs, bare, &path) : NULL, *exe = NULL, *cwd = dir.len ? win_wider(dir.data, dir.len) : NULL;
+    bool shell = program.len == sizeof CLACK_WIN_SHELL - 1 && !memcmp(program.data, CLACK_WIN_SHELL, program.len);
+    if (!shell) exe = which(program, path);
+    Wide line = {0}; int64_t r = exe || shell ? 0 : CLACK_WIN_NO_PROGRAM;
     clack_free(path);
-    if (exe && (ends_in(exe, L".bat") || ends_in(exe, L".cmd"))) {
+    if (shell) {
+        ClackString said = args->len > 1 ? at_text(args, 1) : CLACK_STR("", 0); wchar_t *w = win_wider(said.data, said.len), *system = place_of(1);
+        wide_text(&line, L"" CLACK_WIN_SHELL " \""); wide_text(&line, w); wide_text(&line, L"\"");
+        Wide cmd = {0};
+        wide_text(&cmd, system); wide_text(&cmd, L"\\cmd.exe");
+        clack_free(w); clack_free(system); exe = cmd.at;
+    } else if (exe && (ends_in(exe, L".bat") || ends_in(exe, L".cmd"))) {
         wide_text(&line, L"cmd.exe /e:ON /v:OFF /d /c \"\""); wide_text(&line, !wcsncmp(exe, L"\\\\?\\", 4) ? exe + 4 : exe); wide_text(&line, L"\"");
         for (size_t i = 1; i < args->len; ++i) {
             ClackString a = at_text(args, i);

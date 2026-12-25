@@ -15,3 +15,5 @@ killed Some(1) true
 again true
 "[into a file]\n"
 "[through]\n"
+[{"exit_code":0,"stdout":"a \r\n\"b c\"\r\n","stderr":"","ok":true},{"exit_code":3,"stdout":"","stderr":"","ok":false},{"exit_code":0,"stdout":"C:\\windows\r\n","stderr":"","ok":true}]
+4
