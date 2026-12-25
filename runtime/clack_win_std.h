@@ -42,14 +42,15 @@ static void split_ticks(int64_t t, int64_t *secs, int64_t *ns) { *secs = t / TIC
 static int64_t now_ticks(void) { FILETIME t; GetSystemTimePreciseAsFileTime(&t); return ticks_of(t); }
 int64_t clack_std_time_now(int64_t what) { return what ? clack_time_monotonic_ns() : now_ticks() * 100; }
 int64_t clack_std_time_wall(uint32_t *nanos) { int64_t s, ns; split_ticks(now_ticks(), &s, &ns); *nanos = (uint32_t)ns; return s; }
-/* Sleep() wakes with the clock of the system, up to 16 ms late; this timer does not, where there is one (Windows 10 1803). */
+/* Sleep() wakes with the clock of the system, up to 16 ms late; this timer does not, where there is one (Windows 10 1803). Either may be early. */
 void clack_std_time_sleep(uint64_t secs, uint32_t nanos) {
-    HANDLE timer = secs || nanos ? CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS) : NULL;
-    while (secs || nanos) {
-        uint64_t part = secs > 1000000 ? 1000000 : secs;
-        LARGE_INTEGER t = {.QuadPart = -(int64_t)(part * TICKS + (nanos + 99) / 100)};
-        if (!timer || !SetWaitableTimer(timer, &t, 0, NULL, NULL, FALSE) || WaitForSingleObject(timer, INFINITE) != WAIT_OBJECT_0) Sleep((DWORD)(part * 1000 + (nanos + 999999) / 1000000));
-        secs -= part; nanos = 0;
+    if (!secs && !nanos) return;
+    int64_t now = clack_time_monotonic_ns(), until = secs > (uint64_t)(INT64_MAX - now) / 1000000000 - 1 ? INT64_MAX : now + (int64_t)secs * 1000000000 + nanos;
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    for (int64_t left; (left = until - clack_time_monotonic_ns()) > 0;) {
+        if (left > INT64_C(1000000000000000)) left = INT64_C(1000000000000000);
+        LARGE_INTEGER t = {.QuadPart = -(left + 99) / 100};
+        if (!timer || !SetWaitableTimer(timer, &t, 0, NULL, NULL, FALSE) || WaitForSingleObject(timer, INFINITE) != WAIT_OBJECT_0) Sleep((DWORD)((left + 999999) / 1000000));
     }
     if (timer) CloseHandle(timer);
 }
