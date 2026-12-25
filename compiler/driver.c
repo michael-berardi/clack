@@ -38,6 +38,7 @@ bool clack_cc_version(const char *, char *, size_t);
 void clack_cc_env_key(StrBuf *);
 bool clack_is_msvc(const char *);
 int clack_cc_args(const char **, const char *, const char *, const char *, int, bool);
+const char *clack_archiver(const char *);
 bool clack_private_dir(const char *, char *, size_t);
 void clack_sweep_private(const char *);
 bool clack_install_artifact(const char *, const char *, bool);
@@ -139,9 +140,7 @@ typedef struct Project {
 /* The manifest subset consists of plain strings and arrays of strings. Keep
  * flags as individual arguments; comments and commas within quotes are data. */
 static bool parse_manifest(Arena *a, Project *p, const char *text, const char *target) {
-    bool mac = strstr(target, "darwin") != NULL;
-    bool linux_target = strstr(target, "linux") != NULL;
-    bool win = strstr(target, "windows") != NULL;
+    static const char *const systems[][2] = {{"macos_", "darwin"}, {"linux_", "linux"}, {"windows_", "windows"}};
     Strings ignored = {0};
     bool active = true, features = false;
     const char *s = text;
@@ -165,19 +164,23 @@ static bool parse_manifest(Arena *a, Project *p, const char *text, const char *t
         if (features && !eq(key, "default")) { s += strcspn(s, "\n"); continue; }  /* what a feature brings with it is not followed */
         const char **field = eq(key, "name") ? &p->name : eq(key, "entry") ? &p->entry :
                              eq(key, "version") ? &p->release_version : eq(key, "crate_type") ? &p->crate : NULL;
-        /* Consume inactive arrays too: a foreign target's multiline list
-         * must not turn into top-level keys, or enter the artifact key. */
+        /* `linux_c_sources` is `c_sources` for Linux alone, and so for each system and each list of the C side. */
+        const char *list = key;
+        bool here = true;
+        for (size_t i = 0; i < COUNT(systems); ++i) {
+            size_t n = strlen(systems[i][0]);
+            if (!strncmp(key, systems[i][0], n)) { list = key + n; here = strstr(target, systems[i][1]) != NULL; }
+        }
         Strings *values = NULL;
         if (features) values = &p->features;
-        else if (eq(key, "c_flags")) values = &p->flags;
-        else if (eq(key, "link_libs")) values = &p->libs;
-        else if (eq(key, "c_sources")) values = &p->sources;
-        else if (eq(key, "frameworks") || eq(key, "macos_frameworks")) values = mac ? &p->frameworks : &ignored;
-        else if (eq(key, "macos_c_sources")) values = mac ? &p->sources : &ignored;
-        else if (eq(key, "linux_c_sources")) values = linux_target ? &p->sources : &ignored;
-        else if (eq(key, "linux_pkg_config")) values = linux_target ? &p->packages : &ignored;
-        else if (eq(key, "windows_c_sources")) values = win ? &p->sources : &ignored;
-        else if (eq(key, "windows_libs")) values = win ? &p->libs : &ignored;
+        else if (eq(list, "c_flags")) values = &p->flags;
+        else if (eq(list, "link_libs") || eq(key, "windows_libs")) values = &p->libs;
+        else if (eq(list, "c_sources")) values = &p->sources;
+        else if (eq(list, "pkg_config")) values = &p->packages;
+        else if (eq(list, "frameworks")) { values = &p->frameworks; here = here && strstr(target, "darwin"); }
+        /* Consume inactive arrays too: a foreign target's multiline list
+         * must not turn into top-level keys, or enter the artifact key. */
+        if (values && !here) values = &ignored;
         if (field) {
             *field = clack_toml_string(a, &s);
             if (!*field || !**field) return false;
@@ -337,14 +340,17 @@ static const char *find_cc(const char *target, char *version) {
         return t->ld ? t->cc : NULL;
     }
     if (cc && *cc) return clack_cc_identity(cc, version, VERSION_CAP, NULL, NULL) || clack_cc_version(cc, version, VERSION_CAP) ? cc : NULL;
+    /* For another system first the gcc that is made for it: it has the system's headers and libraries, which clang has not. */
     const char *options[] = {
+        eq(target, clack_default_target()) ? NULL : eq(target, "x86_64-pc-windows-gnu") ? "x86_64-w64-mingw32-gcc" : eq(target, "aarch64-pc-windows-gnu") ? "aarch64-w64-mingw32-gcc" :
+            eq(target, "x86_64-unknown-linux-gnu") ? "x86_64-linux-gnu-gcc" : eq(target, "aarch64-unknown-linux-gnu") ? "aarch64-linux-gnu-gcc" : NULL,
 #ifdef _WIN32
         "cl",
 #endif
         "clang", "cc", "gcc"
     };
     for (size_t i = 0; i < COUNT(options); ++i) {
-        if ((clack_cc_identity(options[i], version, VERSION_CAP, NULL, NULL) || clack_cc_version(options[i], version, VERSION_CAP)) &&
+        if (options[i] && (clack_cc_identity(options[i], version, VERSION_CAP, NULL, NULL) || clack_cc_version(options[i], version, VERSION_CAP)) &&
             clack_cc_args(args, options[i], version, target, 0, false) >= 0) return options[i];
     }
     return NULL;
@@ -360,8 +366,9 @@ static const char *artifact_path(Arena *a, const BuildRequest *r, const Project 
     else if (eq(p->crate, "bin")) {
         if (win) name = concat(a, name, ".exe");
     } else {
-        if (!win) name = concat(a, "lib", name);
-        name = concat(a, name, eq(p->crate, "staticlib") ? (win ? ".lib" : ".a") :
+        bool msvc = win && strstr(target, "msvc");
+        if (!win || (!msvc && eq(p->crate, "staticlib"))) name = concat(a, "lib", name);
+        name = concat(a, name, eq(p->crate, "staticlib") ? (msvc ? ".lib" : ".a") :
                       win ? ".dll" : strstr(target, "darwin") ? ".dylib" : ".so");
     }
     if (r->test_mode || r->bench_mode) {
@@ -670,6 +677,14 @@ static bool pkg_flags(Build *b, const char *mode, Strings *flags) {
     return ok;
 }
 
+/* `#![windows_subsystem = "windows"]`, as in Rust: Windows opens no console for the program. */
+static bool no_console(Build *b) {
+    const ModuleAst *m = b->sema.module_count ? b->sema.modules[0] : NULL;
+    for (int i = 0; m && i < m->inner_attr_count; ++i)
+        if (eq(m->inner_attrs[i].name, "windows_subsystem") && m->inner_attrs[i].arg && strstr(m->inner_attrs[i].arg, "windows")) return true;
+    return false;
+}
+
 /* Append everything a link needs after the program's own objects. Runtime
  * modules precede the core archive they depend on; a group makes the order
  * among the archives irrelevant to single-pass linkers. */
@@ -696,7 +711,11 @@ static int link_inputs(Build *b, const char **argv, int n, bool mods, bool darwi
     }
     bool sim = b->mods & CLACK_RT_MOD_SIM, http = b->mods & CLACK_RT_MOD_HTTP, net = b->mods & CLACK_RT_MOD_NET, thread = b->mods & CLACK_RT_MOD_THREAD, ml = b->mods & CLACK_RT_MOD_ML;
     if (http) argv[n++] = msvc_abi ? "libcurl.lib" : "-lcurl";
-    if ((http || net) && windows) argv[n++] = msvc_abi ? "ws2_32.lib" : "-lws2_32";
+    if (windows && !msvc_abi) {
+        /* What the runtime calls of the system; the linker takes only what is used. */
+        argv[n++] = "-lws2_32"; argv[n++] = "-lbcrypt"; argv[n++] = "-lwinpthread";
+        if (no_console(b)) argv[n++] = "-Wl,--subsystem,windows";
+    } else if ((http || net) && windows) argv[n++] = "ws2_32.lib";
     if ((http || thread || ml) && !msvc_abi && !windows) argv[n++] = "-pthread";
     if (sim && !darwin && !windows) argv[n++] = "-ldl";  /* a part of the C library only since glibc 2.34 */
     if (b->req->strip_binary && !msvc_abi && !shared) {
@@ -790,8 +809,7 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
     int n = 0;
     if (archive) {
         /* Seed with the runtime archive to include its object, not a nested archive. */
-        const char *ar = getenv("AR");
-        argv[n++] = ar && *ar ? ar : (msvc ? "lib" : "ar");
+        argv[n++] = clack_archiver(b->cc);
         if (msvc) {
             argv[n++] = "/nologo";
             argv[n++] = concat(a, "/OUT:", result);
@@ -1621,6 +1639,20 @@ int clack_cmd_build(const BuildRequest *req, char *out_bin_path, size_t out_cap)
     return build_impl(req, out_bin_path, out_cap, false, false);
 }
 
+/* CLACK_RUNNER is what starts the programs of `clack run`, `test` and `bench`, with its arguments between spaces: `wine`, say. */
+static Strings runner_words(Arena *a) {
+    Strings words = {0};
+    for (const char *s = getenv("CLACK_RUNNER"); s && *(s += strspn(s, " ")); s += strcspn(s, " ")) add(a, &words, arena_strndup(a, s, strcspn(s, " ")));
+    return words;
+}
+static bool starts_here(const char *target) {
+    static const char *const systems[] = {"darwin", "linux", "windows"};
+    const char *with = getenv("CLACK_RUNNER"), *here = clack_default_target();
+    if (with && with[strspn(with, " ")]) return true;
+    for (size_t i = 0; i < COUNT(systems); ++i) if (strstr(target, systems[i]) && strstr(here, systems[i])) return true;
+    return false;
+}
+
 static int run_impl(const BuildRequest *req, bool test, bool bench) {
     BuildRequest r = *req;
     r.test_mode = test;
@@ -1630,6 +1662,7 @@ static int run_impl(const BuildRequest *req, bool test, bool bench) {
     const char *target = resolve_target(r.target);
     if (target && !test && !bench && eq(target, "wasm32-unknown-unknown")) return complain("a module of functions is started by its host; `clack run` can start a program for --target wasm32-wasi, not for", target);
     if (bench && clack_is_wasm(target)) return complain("`clack bench` measures programs for this machine, not for", target);
+    if (target && !clack_is_wasm(target) && !starts_here(target)) return complain("this system cannot start its programs; name what can in CLACK_RUNNER (`wine`, say), or use `clack build`. The target is", target);
     if (bench) r.release = true;
     TestRun tests = {0};
     if (test && !clack_is_wasm(target)) { r.tests = &tests; tests.program_wanted = req->output_path != NULL; }
@@ -1641,7 +1674,7 @@ static int run_impl(const BuildRequest *req, bool test, bool bench) {
         if (!*cas_root) return complain("missing cache root", "set CLACK_CACHE_DIR");
         snprintf(run_out, sizeof(run_out), "%s/runs/clack_run_%ld_%lld%s", cas_root,
                  (long)getpid(), (long long)clack_now_ns(),
-                 clack_is_wasm(target) ? "" : strstr(clack_default_target(), "windows") ? ".exe" : "");
+                 target && strstr(target, "windows") ? ".exe" : "");
         r.output_path = run_out;
     }
     char output[PATH_CAP];
@@ -1652,9 +1685,11 @@ static int run_impl(const BuildRequest *req, bool test, bool bench) {
     else if (!rc) {
         Arena a;
         arena_init(&a);
-        const char **argv = arena_alloc(&a, (size_t)(r.run_argc + 20) * sizeof(*argv));
+        Strings runner = runner_words(&a);
+        const char **argv = arena_alloc(&a, (size_t)(r.run_argc + runner.n + 20) * sizeof(*argv));
         int n = 0;
         if (clack_is_wasm(target)) { if (!(n = clack_wasm_runner(&a, output, argv))) rc = 1; }
+        else if (runner.n) { memcpy(argv, runner.v, sizeof(*argv) * (size_t)runner.n); n = runner.n; argv[n++] = output; }
         else argv[n++] = basename_of(output) == output ? concat(&a, "./", output) : output;
         int own = n;
         if (test && r.json_diag) argv[n++] = "--json";

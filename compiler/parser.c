@@ -279,18 +279,20 @@ static void item_attr(Parser *p, Item *it, const Attr *a) {
 /* One attribute of an item, a field or a variant, added to its list. `cfg_attr(c, a, b)` is `#[a] #[b]` where c holds and nothing where it does not. */
 static void one_attribute(Parser *p, Item *it, Attr **list, int *count) {
     const Token *t = p->tokens->items + p->pos;
+    bool inner = t[1].kind == TOK_BANG;
+    t += inner;
     if (t[1].kind != TOK_LBRACKET || !text_is(&t[2], "cfg_attr") || t[3].kind != TOK_LPAREN) {
         Attr a = attribute(p, it);
         APPEND(p, *list, *count, a);
         return;
     }
-    for (int i = 0; i < 4; ++i) take(p);
+    for (int i = 0; i < 4 + inner; ++i) take(p);
     int at = p->pos;
     bool holds = clack_cfg_holds(p->tokens->items, &at);
     while (p->pos < at) take(p);
     while (eat(p, TOK_COMMA) && kind(p) != TOK_RPAREN) {
         if (holds) {
-            Attr a = {.span = here(p)};
+            Attr a = {.span = here(p), .is_inner = inner};
             attribute_body(p, &a, it);
             a.span = through(p, a.span);
             APPEND(p, *list, *count, a);
@@ -3085,9 +3087,9 @@ static void top_level(Parser *p) {
     ModuleAst *m = p->module;
     if (kind(p) == TOK_HASH && look(p, 1)->kind == TOK_BANG) {
         p->gone |= inner_unbuilt(p);
-        Attr attr = attribute(p, NULL);
-        module_attr(m, &attr);
-        APPEND(p, m->inner_attrs, m->inner_attr_count, attr);
+        int before = m->inner_attr_count;
+        one_attribute(p, NULL, &m->inner_attrs, &m->inner_attr_count);
+        for (int i = before; i < m->inner_attr_count; ++i) module_attr(m, &m->inner_attrs[i]);
     } else next_item(p, &m->items, &m->item_count, false);
 }
 

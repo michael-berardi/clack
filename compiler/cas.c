@@ -356,6 +356,23 @@ bool clack_cc_identity(const char *cc, char *out, size_t cap, char *direct, char
 }
 #endif
 
+/* The archiver that goes with a C compiler: `x86_64-w64-mingw32-ar` beside `x86_64-w64-mingw32-gcc`. */
+const char *clack_archiver(const char *cc) {
+    static char own[PATH_CAP];
+    static const char *const names[] = {"gcc", "clang", "cc"};
+    const char *ar = getenv("AR");
+    if (ar && *ar) return ar;
+    if (clack_is_msvc(cc)) return "lib";
+    for (size_t i = 0, len = strlen(cc); i < sizeof(names) / sizeof(*names); ++i) {
+        size_t n = strlen(names[i]);
+        if (len <= n || strcmp(cc + len - n, names[i])) continue;
+        if (cc[len - n - 1] != '-' || len >= sizeof(own)) break;
+        memcpy(own, cc, len - n); strcpy(own + len - n, "ar");
+        return own;
+    }
+    return "ar";
+}
+
 /* Shared by the runtime build and the driver, so both use the same ABI. */
 int clack_cc_args(const char **args, const char *cc, const char *version,
                   const char *target, int opt, bool linking) {
@@ -381,12 +398,14 @@ int clack_cc_args(const char **args, const char *cc, const char *version,
             args[n++] = "-ffunction-sections";
             args[n++] = "-fdata-sections";
             if (linking && strstr(target, "darwin")) args[n++] = "-Wl,-dead_strip";
+            if (linking && strstr(target, "windows-gnu")) args[n++] = "-Wl,--gc-sections";
             if (linking && strstr(target, "linux")) {
                 args[n++] = "-Wl,--gc-sections";
                 args[n++] = "-Wl,-z,relro";
                 args[n++] = "-Wl,-z,now";
             }
         }
+        if (linking && strstr(target, "windows-gnu")) args[n++] = "-static";  /* the program needs no DLL of the compiler's */
         if (!opt) args[n++] = "-g";
         if (!strstr(target, "windows")) args[n++] = "-fPIC";
         if (strcmp(target, clack_default_target())) {
@@ -843,9 +862,8 @@ static bool compile_runtime(const char *root, const char *dest, const char *cc,
         goto cleanup;
     }
     if (made ? !clack_write_file_atomic(obj, (const char *)made, olen) : clack_spawn(args, NULL, false, false) != 0) goto cleanup;
-    const char *ar = getenv("AR");
     n = 0;
-    args[n++] = ar && *ar ? ar : (msvc ? "lib" : "ar");
+    args[n++] = clack_archiver(cc);
     if (msvc) {
         snprintf(libarg, sizeof(libarg), "/OUT:%s", lib);
         args[n++] = "/nologo";
