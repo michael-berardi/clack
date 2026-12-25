@@ -19,7 +19,7 @@ fn main() {
 
 This prints "7 left". Clack also proves that the result is never negative. Tests only cover the cases you thought of; a proof covers all of them. If you ask for 30 when only 10 are left, the check refuses the program and points at the line.
 
-The syntax is close to Rust's. Memory is managed for you without a garbage collector, and programs come out fast and small: [the one we measured](#speed) is 52 KB, against 352 KB in Rust. Clack is not yet 1.0, so a new release can change the language.
+The syntax is close to Rust's. Memory is managed for you without a garbage collector, and programs come out fast and small: [the one we measured](#speed) is 103 KB, against 352 KB in Rust. Clack is not yet 1.0, so a new release can change the language.
 
 ## Install
 
@@ -72,15 +72,15 @@ One small program reads a bit of data, writes it back in a fixed order and compu
 
 | | Time | Memory | Program size |
 |---|---:|---:|---:|
-| Clack | 16 ms | 2.0 MB | 52 KB |
-| Rust | 32 ms | 2.2 MB | 352 KB |
-| Go | 98 ms | 12.9 MB | 2.7 MB |
-| Node.js | 116 ms | 49.8 MB | |
-| Python | 137 ms | 18.0 MB | |
+| Clack | 14 ms | 2.0 MB | 103 KB |
+| Rust | 33 ms | 2.2 MB | 352 KB |
+| Go | 112 ms | 13.0 MB | 2.7 MB |
+| Node.js | 157 ms | 49.8 MB | |
+| Python | 148 ms | 18.0 MB | |
 
-A one-line program builds from nothing in 21 ms, against 40 ms in C and 70 ms in Rust. On Linux it is 10, 16 and 60 ms.
+A one-line program builds from nothing in 27 ms, against 50 ms in C and 85 ms in Rust.
 
-Measured with Clack 0.6.0 and 0.6.2 on one Apple silicon Mac. The program in the table uses Clack's built-in functions. In 22 others, Clack is the fastest in 18. C is ahead in four: by 1 to 3% in two, and by 10% and 33% in two with mostly decimal arithmetic. [Method and all results](docs/guide.md#measured) <!-- audit: older Clack -->
+Measured with Clack 0.8.0 on one Apple silicon Mac. The program in the table uses Clack's built-in functions. In 22 others, against C, Rust, Go, Swift and Blood, Clack is the fastest in 11 and within 3% of the fastest in 7 more. Blood is 5 to 6% faster at sorting texts, and C is 14 and 36% ahead in two programs with mostly decimal arithmetic. [Method and all results](docs/guide.md#measured)
 
 ## Packages
 
