@@ -60,6 +60,16 @@ The [guide](docs/guide.md#your-first-program) continues with tests and a finishe
 
 A proof covers the promises you wrote, not everything you meant. [What "verified" means](docs/guide.md#what-verified-means)
 
+## Tests that look for you
+
+Give a test a parameter, and Clack makes the input: hundreds of values, with the awkward ones first. When one fails, you see the smallest that does. It can also run every function against its own promises, without a test at all.
+
+Mistakes between threads are the hardest to repeat. A simulated test runs the threads in hundreds of different orders, shows the shortest one that fails step by step, and repeats it as often as you like. A test that passed runs again only when something it uses has changed. [Tests and benchmarks](docs/testing.md)
+
+## In your editor, and in the browser
+
+`clack lsp` shows errors, types and what is proved while you type, in VS Code, Neovim, Helix and Zed. [Set up your editor](editors/README.md) The same code also builds as [WebAssembly](docs/wasm.md) for browsers and Node.js.
+
 ## Speed
 
 One small program reads a bit of data, writes it back in a fixed order and computes a checksum, 50,000 times:

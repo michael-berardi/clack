@@ -1,4 +1,0 @@
-## Changelog
-- `clack check` after an edit looks only at what the edit can have changed. It keeps an index of the last check without a fault in the cache folder; an unchanged project is answered from that, and an edit inside one function checks that function. `clack check -v` says how many functions were checked. `--no-cache` checks everything, as before.
-## Guide
-`clack check` remembers the last check that found no fault. After an edit it checks the functions the edit can have changed: the ones that were edited, and the ones that name something whose signature, fields or type changed. If the edit reaches further than that, or the project uses something the index does not follow, it checks everything. The answer (a fault or none) is the same either way. When several faults follow from one edit, a full check may list another of them first. `clack build`, `test` and `verify` always look at the whole program.

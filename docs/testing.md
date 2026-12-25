@@ -1,7 +1,5 @@
 # Tests and benchmarks
 
-Text for the guide, then lines for the changelog.
-
 ## Tests that get their input made
 
 A test with parameters runs on many inputs, which Clack makes from the types:
@@ -68,6 +66,67 @@ A test that can reach something outside of the program runs every time: a file, 
 
 Each test is a process of its own, and as many run at once as there are processors. What they print still comes in order. `-- --test-threads 1` runs one after another. A test marked `#[serial]` never runs beside another one.
 
+## Tests of threads and tasks
+
+```rust
+#[test(simulated)]
+fn counts() {
+    let n = Arc::new(AtomicI64::new(0));
+    let mut threads = Vec::new();
+    for _ in 0..2 {
+        let n = Arc::clone(&n);
+        threads.push(thread::spawn(move || {
+            let v = n.load(Ordering::SeqCst);
+            n.store(v + 1, Ordering::SeqCst);
+        }));
+    }
+    for t in threads { t.join().unwrap(); }
+    assert_eq!(n.load(Ordering::SeqCst), 2);
+}
+```
+
+This test goes well nearly every time, and the code is wrong. `clack test -- --schedules 300` finds it:
+
+```
+simulated test `counts` failed in interleaving 3 of 300: a panic at races.cl:22
+shrunk from 3 to 1 choice that differs from the ordinary run
+  step  task          does
+     1  main          starts task 1  (races.cl:15)
+     2                starts task 2  (races.cl:15)
+     3                waits for the result of task 1  (races.cl:21)
+     4  task 1        begins  (races.cl:15)
+     5                loads atomic 1 (made at races.cl:9) -> 0  (races.cl:16)
+        ----          task 1 could go on, but task 2 does
+     6  task 2        begins  (races.cl:15)
+     7                loads atomic 1 (made at races.cl:9) -> 0  (races.cl:16)
+     ...
+run it again: clack test -- --replay cs1-59ffbb85-2-1s2.2
+```
+
+| What you write | What it does |
+|---|---|
+| `#[test(simulated)]` | One interleaving, always the same, with a clock that jumps |
+| `#[tokio::test(start_paused = true)]` | The same, as tokio's name for it |
+| `#[test(simulated, schedules = 200)]` | 200 interleavings each time the test runs |
+| `#[test(simulated, files)]` | `std::fs` goes to files in memory, empty at the start |
+| `#[test(simulated, faults)]` | And with `--schedules`, some of its calls fail: no room, a read error, too many open files |
+| `clack test -- --schedules N` | N interleavings by chance: some at every step, some with few switches at chosen places |
+| `clack test -- --schedules all` | Every interleaving that can make a difference |
+| `--preemptions N` | With `all`: only those with up to N switches away from a task that could go on |
+| `--limit N` | With `all`: stops after N, 100,000 if not said |
+| `--seed N` | Another set, and other random numbers |
+| `--replay TOKEN` | One interleaving again |
+
+**What `--schedules all` says.** `complete: all that matter were tried` is a statement about this test with its inputs: no interleaving of its steps gives another result. Interleavings that differ only in the order of steps that have nothing to do with each other count as one. `complete up to 2 preemptions` and `not complete: ..` say less, and why.
+
+**What it does not see.** Tasks switch at operations that others can see: locks, atomics, channels, spawn, join, sleep, files. Atomics behave as with `SeqCst`; what a weaker order would allow beyond that is not tried. Sockets, other programs, HTTP and your own C functions are refused in a simulated test, with the line that called them: put them behind a trait and give the test another one. Without `files`, real files are used, and an exploration that used them is not called complete.
+
+**Loops that look again and again** need `std::hint::spin_loop()` or `yield_now()` in them, so that the others get their turn. Without it the test still ends, but it is not called complete.
+
+A program that is not a test has nothing of this in it, and neither does a test program without such tests.
+
+For a design that you want to check before it is written, `clack add model` has a model checker: it finds the shortest way to a state that must not be, checks that something good always happens in the end, and compares running code with the model.
+
 ## Benchmarks
 
 ```rust
@@ -95,12 +154,3 @@ Clack warms up and finds out how often to run it. What a benchmark returns count
 A comparison is made for each benchmark on its own, with 99% confidence. With a hundred of them, expect one now and then that is wrong.
 
 Allocations are counted on macOS, and on Linux with glibc.
-
-## Changelog
-
-- `clack test` runs a test with parameters on made input, makes a failure smaller, and prints the command that repeats it.
-- `clack test --contracts` tries every function with `requires` or `ensures`, without a test written for it.
-- `clack test` does not run a test again when nothing it can reach has changed. When none has, it compiles nothing.
-- Tests run side by side. `#[serial]` keeps one alone.
-- `clack bench` warms up, shows a median with its confidence, and counts allocations. New: `--save`, `--compare`, `--fail-on-regression`, `--against`, and `--json` with all numbers.
-- `clack test --json` has `cases`, `every_input`, `unchanged`, `replay`, `output` and `errors` where they apply.

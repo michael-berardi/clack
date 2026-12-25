@@ -17,6 +17,11 @@ clack check --json .             # sub-50ms type + borrow + contract check with 
 clack build [--release] .        # compile native binary via global content-addressed cache (~/.cache/clack/cas)
 clack run . -- arg1 arg2         # build + execute
 clack test [--json] .            # run all #[test] functions
+clack test --contracts .        # also try every function that has requires or ensures on made input
+clack test -- --schedules 300  # tests marked #[test(simulated)]: 300 interleavings of their threads
+clack bench --save before      # then: clack bench --compare before
+clack lsp                      # language server for editors, over standard input and output
+clack build --target wasm32-unknown-unknown --emit-loader app.mjs   # WebAssembly and its JavaScript
 clack verify --strict --emit-evidence out.clack-evidence.json .
 clack verify --emit-antt antt_out/ .   # export MIR contracts to AnTT proof skeletons
 clack fmt [--check] src/main.cl  # canonical deterministic formatter

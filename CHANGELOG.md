@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.8.0 (2026-12-25)
+
+Clack gets a language server, tests that make their own input, tests that try the interleavings of threads, benchmarks and WebAssembly. Programs that use maps, JSON and text are faster.
+
+### New
+- **`clack lsp`**, a language server for editors, with settings for VS Code, Neovim, Helix and Zed. It checks the whole project as you type with the compiler itself, shows types, contracts and what is proved, and has completion, rename, references and quick fixes. [Set up your editor](editors/README.md)
+- **A test with parameters gets its input made.** `#[test] fn t(v: Vec<i32>)` runs on 256 lists. A failure is made smaller and comes with the command that repeats it. `clack test --contracts` does the same for every function with `requires` or `ensures`, without a test written for it.
+- **Simulated tests.** `#[test(simulated)]` runs threads and tasks under a scheduler of Clack's own, with a clock that jumps: an hour of sleeps ends at once. `-- --schedules 300` tries that many interleavings, and `--schedules all` every one that matters. It shows the shortest failure step by step, and a token repeats it. With `files`, files are in memory, and `faults` lets calls for them fail on purpose.
+- **`clack bench`** warms up and shows a median with its confidence and the allocations. `--save` and `--compare` run an older program and the new one in turns, `--against` any other command, and `--fail-on-regression` is for scripts.
+- **WebAssembly.** `--target wasm32-unknown-unknown` makes a module of functions, `--emit-loader` the JavaScript and types that load it, and `--target wasm32-wasi` a program. [How it works](docs/wasm.md)
+- **New package `model`:** model checking with shortest counterexamples, liveness, symmetry, code beside a model, and linearizability.
+- `tokio::time::advance`, and `#[tokio::test(start_paused = true)]`.
+
+[Tests and benchmarks](docs/testing.md) has the details.
+
+### Changes you may notice
+- **`clack test` does not run a test again** when it passed and nothing it can reach has changed. When none has, it compiles nothing. A test that can reach a file, the clock, the network or another process always runs. `--no-cache` runs all.
+- Tests run side by side, each in a process of its own. `#[serial]` keeps one alone.
+- `clack check` after an edit looks only at what the edit can have changed. The answer is the same. `--no-cache` checks everything.
+- A failed `assert_eq!` shows both values, also in simulated tests.
+
+### Faster
+@@FASTER@@
+- Small blocks of memory come from Clack's own allocator, each thread with pages of its own. C code of your own that is built with the program, sanitizers and tools that watch `malloc` still get the system's. `CLACK_SYSTEM_MALLOC=1` turns it off.
+- `for (k, v) in &map` copies neither keys nor values. The lines and parts of a text that was read from a file are views of it.
+- `rotate_left`, `count_ones`, `leading_zeros`, `swap_bytes` and their like are a few steps instead of loops, and work for `i8`.
+
+### Fixed
+- A text that is split by an empty text ended in an endless loop.
+- A generic function that calls itself with a new closure each time made the compiler run without end. It is the error CL3099 now.
+- `for x in ..n` crashed the compiler in some programs, and `for x in ..` was taken without a word. Both are errors that say what to write.
+- A method that its trait has with `self`, written without one, crashed the compiler after it had reported the error.
+- Whether a type has references in it could be answered from an earlier question about another type.
+- The clone of an array is an array of the same length, also where its type is not written.
+- `trait Real<M: Model>`: the bound is asked of `M`, not of the type that implements `Real`.
+- 128-bit multiplication links with clang on Linux, and packages for the Mac only say so there.
+
 ## v0.7.1 (2026-12-25)
 
 **An installed Clack 0.7.0 could not build programs that use the standard library** (`std::path`, `std::time` and others): `make install` and the download left out three of its files. It worked from the source folder only. The download is now tested with a program that uses every part. Everything else is as in 0.7.0, below.

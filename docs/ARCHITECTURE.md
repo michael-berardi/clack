@@ -80,3 +80,24 @@ JSON report recording:
 
 The report describes the build as Clack saw it. It does not prove that an executable
 matches its source.
+
+## The language server
+
+- `jsonrpc.c`: messages and JSON. `lsp.c`: open texts, projects, when to check; one thread, one `poll` loop. `lsp_tree.c`: a parser that never gives up, for text that is broken at the moment. `lsp_names.c`: what a name means and which type an expression has. `lsp_look.c`: a check in a child process. `lsp_ask.c`: the answers.
+- Requests are answered from the server's own trees and from what the last check said about types and proofs, so they do not wait for a check.
+- A check runs in a forked child. The compiler keeps state in static tables and leaves its memory to the end of the process; a fork gives each check a fresh copy, so a repeated check says what a first one says, and memory does not grow. A crash, an endless loop (120 seconds) or too much memory ends the child, and the editor is told; the server goes on.
+- The diagnostics go to the editor first. Then the child goes on to the types. A program that did not need the stage that knows all types goes through it for that, and stops there, without proving anything again.
+- The first edit after a pause is checked at once. Edits that follow closely wait until they pause.
+- Hooks in the compiler: `clack_watch` (types and calls, as `generic.c` finds them), `clack_unsaved` (the text an editor has), `BuildRequest.seen`. All are NULL in every other command.
+
+## WebAssembly
+
+`compiler/wasm.c` finds the tools, builds the runtime once for each target and kind of build, links, writes the loader and refuses what a module cannot do. `compiler/wasm_glue.h` writes what crosses the border. `runtime/clack_wasm.c` and `clack_wasm.h` are the small C library under the runtime: heap, formats, mathematics, files over WASI, and threads one after another. Nothing of it goes into programs for other targets.
+
+Tests: `tests/trust/test_wasm.sh` and `tests/trust/bits.cl`. Measurements: `bench/wasm`.
+
+## Simulated tests
+
+- `runtime/clack_sim.c` and `compiler/sim_glue.h`. The part is linked only into a test program that has such tests.
+- It replaces functions of the C library by name (`pthread_mutex_lock`, `clock_gettime`, `open` and others) in that program.
+- The reduced search of `--schedules all` was checked against one that leaves nothing out (`CLACK_SIM_NAIVE=1`): the same set of results for all small programs in `tests/trust/simulated/small.cl` at 0, 1 and 2 preemptions, and without a bound wherever the full search ended.

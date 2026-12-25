@@ -51,6 +51,8 @@ clack verify --strict
 
 `clack test -- take` runs only the tests with `take` in their path. After `--` the arguments are those of Rust's test programs: `--exact`, `--skip`, `--ignored`, `--list`, `--nocapture`.
 
+A test that passed is not run again until something it can reach has changed. A test with parameters gets its input made: `fn t(v: Vec<i32>)` runs on 256 lists, and a failure is made smaller before it is shown. [Tests and benchmarks](testing.md)
+
 `clack verify` prints `contract-verified: 4 proved, 0 runtime checked, 0 unproved`.
 
 **4. Break it.** Change `take(10, 3)` in `main` to `take(10, 30)`. Now `clack verify --strict` refuses the program with `CL5010` and points at the call. `clack run` still builds it, and stops with `requires failed` before the subtraction.
@@ -61,6 +63,14 @@ clack verify --strict
 clack build --release
 ./.clack-out/shop
 ```
+
+## In your editor
+
+`clack lsp` is a language server. It shows errors, borrow checks and unproved promises as you type, for the whole project and before you save. Hover shows the type, the contract, and whether each promise is proved. [Set up VS Code, Neovim, Helix or Zed](../editors/README.md)
+
+The server never writes to your files and does not use the network. A package that is not there yet is an error in `clack.toml` until `clack install` has fetched it.
+
+`clack check` remembers the last check that found no fault. After an edit it checks the functions that the edit can have changed: those that were edited, and those that name something whose signature, fields or type changed. If the edit reaches further, it checks everything. The answer is the same either way. When several faults follow from one edit, a full check may list another of them first. `clack check --no-cache` always checks everything, and so do `clack build`, `test` and `verify`.
 
 ## What it catches
 
