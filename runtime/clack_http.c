@@ -448,8 +448,13 @@ static ClackHttpResponse perform(ClackString method, ClackString url, ClackStrin
         SETOPT(POSTFIELDS, body.len ? body.data : "");
     }
     /* Only where curl would not use this method by itself: it would keep it across every redirect. */
-    if (!clack_str_eq(method, LIT("GET")) && !clack_str_eq(method, LIT("HEAD")) && !clack_str_eq(method, LIT("POST")))
-        SETOPT(CUSTOMREQUEST, method.data);
+    if (!clack_str_eq(method, LIT("GET")) && !clack_str_eq(method, LIT("HEAD")) && !clack_str_eq(method, LIT("POST"))) {
+        ClackCStr method_c;
+        if (!clack_cstr_open(&method_c, method)) { error = "invalid HTTP method"; goto done; }
+        CURLcode mc = curl_easy_setopt(t.easy, CURLOPT_CUSTOMREQUEST, method_c.p);
+        clack_cstr_close(&method_c);
+        if (mc != CURLE_OK) { error = "could not configure HTTP request"; goto done; }
+    }
     else if (clack_str_eq(method, LIT("GET")) && body.len) SETOPT(CUSTOMREQUEST, "GET");
     if (stream) {
         SETOPT(XFERINFOFUNCTION, check_cancel);
