@@ -30,3 +30,22 @@ The server never writes to your files, and asks no network. A package that is no
 - The diagnostics go to the editor first. Then the child goes on to the types. A program that did not need the stage that knows all types goes through it for that, and stops there, without proving anything again.
 - The first edit after a pause is checked at once. Edits that follow closely wait until they pause.
 - Hooks in the compiler: `clack_watch` (types and calls, as `generic.c` finds them), `clack_unsaved` (the text an editor has), `BuildRequest.seen`. All are NULL in every other command.
+
+## Against `blood lsp` 0.0.22
+
+The same program in both languages (functions, structs, loops, calls between modules), 6 modules with 1,038 lines and 100 modules with 17,300. Both servers got the same requests in turns on a busy Apple Silicon Mac; medians in milliseconds; CPU time is that of the server and of everything it started.
+
+| | Clack, 1,038 lines | Blood | Clack, 17,300 lines | Blood |
+| --- | --- | --- | --- | --- |
+| an edit that makes an error: until it is shown | 2.5 (10.1 CPU) | 20.5 (18.6 CPU) | 27 (58 CPU) | 204 (372 CPU) |
+| the edit that mends it: until the error is gone | 7.6 (14.7 CPU) | 14.1 (13.0 CPU) | 127 (155 CPU) | 197 (354 CPU) |
+| hover | 0.03 | 0.05 | 0.04 | 0.07 |
+| definition | 0.02 | 0.05 | 0.03 | 0.10 |
+| symbols of a file | 0.06 | 0.07 | 0.07 | 0.10 |
+| folding | 0.08 | 0.04 | 0.09 | 0.07 |
+| symbols of the project | 0.03 | 0.03 | 0.13 | 0.15 |
+| memory of the server | 4 MB | 40 MB | 22 MB | 191 MB |
+
+Where Blood is ahead: folding, by 0.02 to 0.04 ms, and 13% less CPU time for a mended error in the small program.
+
+`blood lsp` answers diagnostics, hover, definition, symbols of a file and of the project, and folding. `clack lsp` answers those, and completion, signature help, declaration, type definition, implementations, references, highlights, rename, semantic tokens, inlay hints, formatting, selection ranges and quick fixes. Blood's editor files have colors for VS Code, Sublime, Zed and Neovim, and a tree-sitter grammar of its own; its VS Code extension starts no server. Clack has no tree-sitter grammar of its own: Neovim, Helix and Zed use the Rust one, and the server's semantic tokens.
