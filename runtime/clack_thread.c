@@ -756,8 +756,7 @@ void clack_std_seat_drop(int64_t h) { seat_release((Seat *)(intptr_t)h); }
 int64_t clack_std_seat_mine(void) { return clack_std_seat_keep((int64_t)(intptr_t)seat_mine()); }
 int64_t clack_std_seat_of(int64_t task) { return clack_std_seat_keep((int64_t)(intptr_t)seat_at(&task_at(task)->seat, false)); }
 uint64_t clack_std_seat_id(int64_t h) { return ((Seat *)(intptr_t)h)->id; }
-void clack_std_seat_named(ClackString name) {
-    Seat *t = seat_mine();
+static void seat_set_name(Seat *t, ClackString name) {
     char *own = clack_calloc(1, name.len + 1);
     if (name.len) memcpy(own, name.data, name.len);
     pthread_mutex_lock(&t->lock);
@@ -765,6 +764,8 @@ void clack_std_seat_named(ClackString name) {
     pthread_mutex_unlock(&t->lock);
     free(was);
 }
+void clack_std_seat_named(ClackString name) { seat_set_name(seat_mine(), name); }
+void clack_std_seat_name_of(int64_t task, ClackString name) { seat_set_name(seat_at(&task_at(task)->seat, false), name); }
 bool clack_std_seat_name(int64_t h, ClackString *out) {
     Seat *t = (Seat *)(intptr_t)h;
     pthread_mutex_lock(&t->lock);

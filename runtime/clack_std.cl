@@ -109,6 +109,7 @@ extern "C" {
     #[axiom] fn clack_std_thread_yield();
     #[axiom] fn clack_std_thread_name(name: &str);
     #[axiom] fn clack_std_seat_named(name: &str);
+    #[axiom] fn clack_std_seat_name_of(task: i64, name: &str);
     #[axiom] fn clack_std_seat_mine() -> i64;
     #[axiom] fn clack_std_seat_of(task: i64) -> i64;
     #[axiom] fn clack_std_seat_keep(seat: i64) -> i64;
@@ -1657,12 +1658,16 @@ impl Builder {
     pub fn name(self, name: String) -> Builder { Builder { name: Some(name) } }
     pub fn stack_size(self, bytes: usize) -> Builder { self }
     pub fn spawn<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(self, f: F) -> Result<JoinHandle<T>, Error> {
-        let name = self.name;
-        Ok(std::thread::spawn(move || { match &name { Some(n) => { clack_std_thread_name(n); clack_std_seat_named(n); } None => {} } f() }))
+        let name = self.name; let child_name = name.clone();
+        let h = std::thread::spawn(move || { match &child_name { Some(n) => { clack_std_thread_name(n); clack_std_seat_named(n); } None => {} } f() });
+        match &name { Some(n) => { clack_std_seat_name_of(h.raw__(), n); } None => {} }
+        Ok(h)
     }
     pub fn spawn_scoped<T, F: FnOnce() -> T>(self, s: &Scope, f: F) -> Result<ScopedJoinHandle<T>, Error> {
-        let name = self.name;
-        Ok(s.spawn(move || { match &name { Some(n) => { clack_std_thread_name(n); clack_std_seat_named(n); } None => {} } f() }))
+        let name = self.name; let child_name = name.clone();
+        let h = s.spawn(move || { match &child_name { Some(n) => { clack_std_thread_name(n); clack_std_seat_named(n); } None => {} } f() });
+        match &name { Some(n) => { clack_std_seat_name_of(h.h.raw__(), n); } None => {} }
+        Ok(h)
     }
 }
 // Threads that may use what is around them, because `scope` waits for all of them, also when something panics. `s`: how many still run, and
@@ -1683,6 +1688,7 @@ impl<T> ScopedJoinHandle<T> {
         }
     }
     pub fn is_finished(&self) -> bool { self.h.is_finished() }
+    pub fn thread(&self) -> Thread { self.h.thread() }
 }
 impl Scope {
     pub fn spawn<T, F: FnOnce() -> T>(&self, f: F) -> ScopedJoinHandle<T> {
@@ -2136,7 +2142,19 @@ fn std__net_open<A: ToSocketAddrs>(to: A, what: i64) -> Result<i64, Error> {
 }
 fn std__net_name(h: i64, peer: bool) -> Result<SocketAddr, Error> { let mut p: Vec<i64> = Vec::new(); let r = clack_std_sock_name(h, peer, &mut p); if r < 0 { Err(std__failed(r)) } else { Ok(std__net_at(&p, 0)) } }
 fn std__wait_ms(d: Option<Duration>) -> i64 {
-    match d { Some(d) => { let ms = d.secs as i64 * 1000 + ((d.nanos + 999999) / 1000000) as i64; if ms == 0 { 1 } else { ms } } None => 0 }
+    match d {
+        Some(d) => {
+            if d.secs >= 2147483647 { 2147483647000 }
+            else { let ms = d.secs as i64 * 1000 + ((d.nanos + 999999) / 1000000) as i64; if ms == 0 { 1 } else { ms } }
+        }
+        None => 0
+    }
+}
+fn std__sock_timeout(h: i64, what: i64, d: Option<Duration>) -> Result<(), Error> {
+    match d {
+        Some(t) if t.is_zero() => Err(std__fixed_error(ErrorKind::InvalidInput, "cannot set a 0 duration timeout")),
+        _ => std__done(clack_std_sock_set(h, what, std__wait_ms(d))),
+    }
 }
 fn std__end_of(how: Shutdown) -> i64 { match how { Shutdown::Read => 0, Shutdown::Write => 1, Shutdown::Both => 2 } }
 
@@ -2167,8 +2185,8 @@ impl TcpStream {
     pub fn local_addr(&self) -> Result<SocketAddr, Error> { std__net_name(self.h, false) }
     pub fn set_nodelay(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 3, if on { 1 } else { 0 })) }
     pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
-    pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 0, std__wait_ms(d))) }
-    pub fn set_write_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 1, std__wait_ms(d))) }
+    pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__sock_timeout(self.h, 0, d) }
+    pub fn set_write_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__sock_timeout(self.h, 1, d) }
     pub fn shutdown(&self, how: Shutdown) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 4, std__end_of(how))) }
     pub fn try_clone(&self) -> Result<TcpStream, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(std__failed(h)) } else { Ok(TcpStream { h: h }) } }
     pub fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.h) as i32 }
@@ -2244,8 +2262,8 @@ impl UnixStream {
     pub fn local_addr(&self) -> Result<UnixAddr, Error> { std__unix_name(self.h, false) }
     pub fn peer_addr(&self) -> Result<UnixAddr, Error> { std__unix_name(self.h, true) }
     pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
-    pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 0, std__wait_ms(d))) }
-    pub fn set_write_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 1, std__wait_ms(d))) }
+    pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__sock_timeout(self.h, 0, d) }
+    pub fn set_write_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__sock_timeout(self.h, 1, d) }
     pub fn shutdown(&self, how: Shutdown) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 4, std__end_of(how))) }
     pub fn try_clone(&self) -> Result<UnixStream, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(std__failed(h)) } else { Ok(UnixStream { h: h }) } }
     pub fn from_raw_fd(fd: i32) -> UnixStream { UnixStream { h: clack_std_fd_wrap(fd as i64) } }
@@ -2425,7 +2443,7 @@ impl Drop for Condvar { fn drop(&mut self) { clack_std_cond_drop(self.c); } }
 impl Default for Condvar { fn default() -> Condvar { Condvar::new() } }
 
 // A channel is a queue in a Mutex with a Condvar for each side.
-struct Queue<T> { items: Vec<Option<T>>, head: usize, senders: usize, open: bool, room: i64, taken: usize }
+struct Queue<T> { items: Vec<Option<T>>, head: usize, senders: usize, open: bool, room: i64, taken: usize, waiting: usize, handoff: bool }
 //@mod std::future
 // A future that never ends: only a task that is stopped, or whose time is up, leaves it.
 pub struct Pending<T> { none: Option<T> }
@@ -2791,7 +2809,7 @@ impl<T> Display for TrySendError<T> { fn fmt(&self, f: &mut Formatter) -> Result
 impl<T> Debug for TrySendError<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(match self { TrySendError::Full(_) => "Full(..)", TrySendError::Disconnected(_) => "Disconnected(..)" }) } }
 
 fn std__channel<T>(room: i64) -> (Sender<T>, Receiver<T>) {
-    let c: Arc<Channel<T>> = Arc::new(Channel { q: Mutex::new(Queue { items: Vec::new(), head: 0, senders: 1, open: true, room: room, taken: 0 }), filled: Condvar::new(), emptied: Condvar::new() });
+    let c: Arc<Channel<T>> = Arc::new(Channel { q: Mutex::new(Queue { items: Vec::new(), head: 0, senders: 1, open: true, room: room, taken: 0, waiting: 0, handoff: false }), filled: Condvar::new(), emptied: Condvar::new() });
     (Sender { c: c.clone() }, Receiver { c: c, active: true })
 }
 pub fn mpsc__channel<T>() -> (Sender<T>, Receiver<T>) { std__channel(-1) }
@@ -2816,67 +2834,82 @@ impl<T> Queue<T> {
 }
 impl<T> Sender<T> {
     pub fn send(&self, x: T) -> Result<(), SendError<T>> {
-        let mut q = self.c.q.lock().unwrap();
-        while q.open && q.full() { q = self.c.emptied.wait(q).unwrap(); }
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
+        while q.open && q.full() { q = self.c.emptied.wait(q).unwrap_or_else(|e| e.into_inner()); }
         if !q.open { return Err(SendError { value: x }); }
         let mine = q.taken + q.len();
         q.items.push(Some(x));
         self.c.filled.notify_one();
-        if q.room == 0 { while q.open && q.taken <= mine { q = self.c.emptied.wait(q).unwrap(); } }  // it is handed over
+        if q.room == 0 {
+            q.handoff = true;
+            while q.open && q.taken <= mine { q = self.c.emptied.wait(q).unwrap_or_else(|e| e.into_inner()); }  // it is handed over
+            q.handoff = false;
+            if q.taken <= mine {
+                let back = mem__replace(&mut q.items[q.head], None);
+                q.items.clear(); q.head = 0;
+                return Err(SendError { value: back.unwrap() });
+            }
+        }
         Ok(())
     }
     pub fn try_send(&self, x: T) -> Result<(), TrySendError<T>> {
-        let mut q = self.c.q.lock().unwrap();
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
         if !q.open { return Err(TrySendError::Disconnected(x)); }
-        if q.full() { return Err(TrySendError::Full(x)); }
+        if q.full() || (q.room == 0 && q.waiting == 0) { return Err(TrySendError::Full(x)); }
         q.items.push(Some(x));
         self.c.filled.notify_one();
         Ok(())
     }
 }
-impl<T> Clone for Sender<T> { fn clone(&self) -> Sender<T> { let mut q = self.c.q.lock().unwrap(); q.senders += 1; Sender { c: self.c.clone() } } }
-impl<T> Drop for Sender<T> { fn drop(&mut self) { let mut q = self.c.q.lock().unwrap(); q.senders -= 1; if q.senders == 0 { self.c.filled.notify_all(); } } }
+impl<T> Clone for Sender<T> { fn clone(&self) -> Sender<T> { let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner()); q.senders += 1; Sender { c: self.c.clone() } } }
+impl<T> Drop for Sender<T> { fn drop(&mut self) { let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner()); q.senders -= 1; if q.senders == 0 { self.c.filled.notify_all(); } } }
 impl<T> Receiver<T> {
     pub fn recv(&self) -> Result<T, RecvError> {
-        let mut q = self.c.q.lock().unwrap();
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if q.len() > 0 { let x = q.take(); self.c.emptied.notify_all(); return Ok(x); }
             if q.senders == 0 { return Err(RecvError); }
-            q = self.c.filled.wait(q).unwrap();
+            q.waiting += 1;
+            q = self.c.filled.wait(q).unwrap_or_else(|e| e.into_inner());
+            q.waiting -= 1;
         }
     }
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
-        let mut q = self.c.q.lock().unwrap();
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() > 0 { let x = q.take(); self.c.emptied.notify_all(); return Ok(x); }
         if q.senders == 0 { Err(TryRecvError::Disconnected) } else { Err(TryRecvError::Empty) }
     }
     pub fn recv_timeout(&self, d: Duration) -> Result<T, RecvTimeoutError> {
         let end = std__moved(clack_std_time_now(1), d, false);
-        let mut q = self.c.q.lock().unwrap();
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if q.len() > 0 { let x = q.take(); self.c.emptied.notify_all(); return Ok(x); }
             if q.senders == 0 { return Err(RecvTimeoutError::Disconnected); }
             let left = match end { Some(at) => std__between(at, clack_std_time_now(1)), None => Duration::from_secs(86400) };
             if left.is_zero() { return Err(RecvTimeoutError::Timeout); }
-            let (g, _) = self.c.filled.wait_timeout(q, left).unwrap();
+            q.waiting += 1;
+            let (g, _) = self.c.filled.wait_timeout(q, left).unwrap_or_else(|e| e.into_inner());
             q = g;
+            q.waiting -= 1;
         }
     }
     pub fn iter(&self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: true, owned: false } }
     pub fn try_iter(&self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: false, owned: false } }
     pub fn into_iter(self) -> Incomes<T> { let mut me = self; me.active = false; Incomes { c: me.c.clone(), wait: true, owned: true } }
 }
-impl<T> Drop for Receiver<T> { fn drop(&mut self) { if self.active { let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner()); q.open = false; q.items.clear(); q.head = 0; self.c.emptied.notify_all(); } } }
+impl<T> Drop for Receiver<T> { fn drop(&mut self) { if self.active { let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner()); q.open = false; if !q.handoff { q.items.clear(); q.head = 0; } self.c.emptied.notify_all(); } } }
 pub struct Incomes<T> { c: Arc<Channel<T>>, wait: bool, owned: bool }
-impl<T> Drop for Incomes<T> { fn drop(&mut self) { if self.owned { let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner()); q.open = false; q.items.clear(); q.head = 0; self.c.emptied.notify_all(); } } }
+impl<T> Drop for Incomes<T> { fn drop(&mut self) { if self.owned { let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner()); q.open = false; if !q.handoff { q.items.clear(); q.head = 0; } self.c.emptied.notify_all(); } } }
 impl<T> Iterator for Incomes<T> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
-        let mut q = self.c.q.lock().unwrap();
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if q.len() > 0 { let x = q.take(); self.c.emptied.notify_all(); return Some(x); }
             if q.senders == 0 || !self.wait { return None; }
-            q = self.c.filled.wait(q).unwrap();
+            q.waiting += 1;
+            q = self.c.filled.wait(q).unwrap_or_else(|e| e.into_inner());
+            q.waiting -= 1;
         }
     }
 }
@@ -2890,7 +2923,7 @@ impl<T> OnceLock<T> {
     pub fn new() -> OnceLock<T> { OnceLock { v: Mutex::new(Vec::new()), set: AtomicBool::new(false) } }
     pub fn get(&self) -> Option<&T> { if self.set.load(AtomicOrdering::Acquire) { Some(&self.v.v[0][0]) } else { None } }
     pub fn set(&self, x: T) -> Result<(), T> {
-        let mut g = self.v.lock().unwrap();
+        let mut g = self.v.lock().unwrap_or_else(|e| e.into_inner());
         if g.len() > 0 { return Err(x); }
         g.push(x);
         self.set.store(true, AtomicOrdering::Release);
@@ -2898,7 +2931,7 @@ impl<T> OnceLock<T> {
     }
     pub fn get_or_init<F: FnMut() -> T>(&self, f: F) -> &T {
         if !self.set.load(AtomicOrdering::Acquire) {
-            let mut g = self.v.lock().unwrap();
+            let mut g = self.v.lock().unwrap_or_else(|e| e.into_inner());
             if g.len() == 0 { g.push(f()); self.set.store(true, AtomicOrdering::Release); }
         }
         &self.v.v[0][0]
