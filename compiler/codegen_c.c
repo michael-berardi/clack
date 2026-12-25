@@ -91,6 +91,7 @@ typedef struct {
     struct Jump *jumps;  /* the loops around, the innermost first */
     int zeroed;     /* how often something was moved out of its place */
     bool twice;     /* what is dropped here is written a second time, for another way out */
+    bool inside;     /* reform: what is made goes out of the C block at hand, so it cannot point to anything in there */
     bool form_lent;  /* reform: only lent, so the elements stay with whoever has them */
     Text made_ref; /* the last reference to a value without a name that was made because a reference was wanted */
     bool window; /* the pattern at hand is matched against what is behind a `&` */
@@ -1200,9 +1201,10 @@ static Text owned_form(CG *g,Value x,Text t,Expr *e) {
         Text tag=option(t)?"is_some":"is_ok"; line(g,"%s.%s = %s.%s;",out,tag,x.code,tag);
         for (int i=0;i<(option(t)?1:2);i++) {
             Text part=option(t)?"val":i?"err":"ok"; if (empty(arg(g,t,i)) || empty(arg(g,x.type,i))) continue;
+            bool inside=g->inside; g->inside=true;
             line(g,"if (%s%s.%s) {",i?"!":"",x.code,tag); g->indent++; Drop *mark=g->drops;
             line(g,"%s.%s = %s;",out,part,owned_form(g,val(arg(g,x.type,i),fmt(g,"%s.%s",x.code,part)),arg(g,t,i),e)); leave(g,mark);
-            g->indent--; line(g,"}");
+            g->indent--; line(g,"}"); g->inside=inside;
         }
     } else if (generic(t,"Tuple")) {
         for (int i=0;arg(g,t,i);i++) if (!empty(arg(g,t,i))) line(g,"%s.f%d = %s;",out,i,owned_form(g,val(arg(g,x.type,i),fmt(g,"%s.f%d",x.code,i)),arg(g,t,i),e));
@@ -1211,7 +1213,8 @@ static Text owned_form(CG *g,Value x,Text t,Expr *e) {
         line(g,"%s = clack_vec_with_cap(sizeof(%s), %s.len);",out,to,x.code);
         line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",i,i,x.code,i); g->indent++; Drop *mark=g->drops;
         line(g,"%s *%s = &((%s *)%s.data)[%s];",from,at,from,x.code,i);
-        line(g,"((%s *)%s.data)[%s] = %s; %s.len++;",to,out,i,owned_form(g,val(elem(g,x.type),fmt(g,"(*%s)",at)),elem(g,t),e),out); leave(g,mark);
+        bool inside=g->inside; g->inside=true;
+        line(g,"((%s *)%s.data)[%s] = %s; %s.len++;",to,out,i,owned_form(g,val(elem(g,x.type),fmt(g,"(*%s)",at)),elem(g,t),e),out); leave(g,mark); g->inside=inside;
         g->indent--; line(g,"}");
     } else error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
     return out;
@@ -1223,7 +1226,10 @@ static Value reform(CG *g,Value x,Text t,Expr *e) {
     bool given=x.given; Value out=x;
     if (*x.type=='&' && *t=='&') {
         if (a_slice(t)) out=val(t,behind(g,x).code);
-        else { bool part=a_slice(x.type); bool was=g->form_lent; g->form_lent=true; Value v=reform(g,behind(g,x),t+1,e); g->form_lent=was; v=local(g,v.type,v.code); out=val(t,fmt(g,"&(%s)",v.code)); out.passing=part; }
+        else { bool part=a_slice(x.type); bool was=g->form_lent; g->form_lent=true; Value v=reform(g,behind(g,x),t+1,e); g->form_lent=was;
+            if (g->inside) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: a `%s` is kept here, and this is a part of a list, `%s`",t,x.type));
+            v=local(g,v.type,v.code);
+            out=val(t,fmt(g,"&(%s)",v.code)); out.passing=part; }
         out.seen=x.seen; out.given=given; out.param=x.param; return out;
     }
     x=local(g,x.type,x.code);
@@ -1237,9 +1243,10 @@ static Value reform(CG *g,Value x,Text t,Expr *e) {
         line(g,"%s.%s = %s.%s;",out.code,tag,x.code,tag);
         for (int i=0;i<(option(t)?1:2);i++) {
             Text part=option(t)?"val":i?"err":"ok"; if (empty(arg(g,t,i)) || empty(arg(g,x.type,i))) continue;
+            bool inside=g->inside; g->inside=true;
             line(g,"if (%s%s.%s) {",i?"!":"",x.code,tag); g->indent++;
             line(g,"%s.%s = %s;",out.code,part,reform(g,val(arg(g,x.type,i),fmt(g,"%s.%s",x.code,part)),arg(g,t,i),e).code);
-            g->indent--; line(g,"}");
+            g->indent--; line(g,"}"); g->inside=inside;
         }
     } else if (generic(t,"Tuple")) {
         for (int i=0;arg(g,t,i);i++) if (!empty(arg(g,t,i))) line(g,"%s.f%d = %s;",out.code,i,reform(g,val(arg(g,x.type,i),fmt(g,"%s.f%d",x.code,i)),arg(g,t,i),e).code);
@@ -1247,7 +1254,8 @@ static Value reform(CG *g,Value x,Text t,Expr *e) {
         Text i=fresh(g),to=storage(g,elem(g,t));
         line(g,"%s = clack_vec_with_cap(sizeof(%s), %s.len);",out.code,to,x.code);
         line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",i,i,x.code,i); g->indent++;
-        line(g,"((%s *)%s.data)[%s.len] = %s; ++%s.len;",to,out.code,out.code,reform(g,val(elem(g,x.type),fmt(g,"((%s *)%s.data)[%s]",storage(g,elem(g,x.type)),x.code,i)),elem(g,t),e).code,out.code);
+        bool inside=g->inside; g->inside=true;
+        line(g,"((%s *)%s.data)[%s.len] = %s; ++%s.len;",to,out.code,out.code,reform(g,val(elem(g,x.type),fmt(g,"((%s *)%s.data)[%s]",storage(g,elem(g,x.type)),x.code,i)),elem(g,t),e).code,out.code); g->inside=inside;
         g->indent--; line(g,"}");
         track(g,val("Vec<u8>",out.code)); g->drops->tmp=true;  /* what is in there belongs to the list it is made from */
     } else error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
@@ -4775,6 +4783,7 @@ static Value branch(CG *g,Expr *e,Text want) {
                 g->indent=depth; g->out=&body;
             }
             if (!a.given) stands=false;  /* one arm with an option of the program, and the whole is one */
+            to_keep(g,a,last_of(sub));
             line(g,"%s = %s;",out.code,transfer(g,a).code);
         } else { discard(g,a); lent_to(g,NULL); }
         lends_end(g,scope,born,a.type,sub->span,false); lent_to(g,kept);

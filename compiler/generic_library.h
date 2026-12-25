@@ -480,6 +480,7 @@ static const char *const clack_generic_library[] = {
     "fn map_get_mut__<V>(m: &mut Map<String, V>, k: &str) -> Option<&mut V> { if m.contains_key(k) { Some(&mut m[k]) } else { None } }\n",
     "fn vec_new__<T>() -> Vec<T> { Vec::new() } fn map_new__<K, V>() -> Map<K, V> { Map::new() } fn string_new__() -> String { String::new() }\n",
     "fn as_ref__<T>(o: &Option<T>) -> Option<&T> { match o { Some(x) => Some(x), None => None } }\n",
+    "fn as_deref_list__<T>(o: &Option<Vec<T>>) -> Option<&[T]> { match o { Some(x) => Some(&x[..]), None => None } }\n",
     "fn as_deref__<T>(o: &Option<Box<T>>) -> Option<&T> { match o { Some(x) => Some(&**x), None => None } }\n",
     "fn as_deref_mut__<T>(o: &mut Option<Box<T>>) -> Option<&mut T> { match o { Some(x) => Some(&mut **x), None => None } }\n",
     "fn result_as_ref__<T, E>(r: &Result<T, E>) -> Result<&T, &E> { match r { Ok(x) => Ok(x), Err(e) => Err(e) } }\n",
