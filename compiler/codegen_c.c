@@ -5038,6 +5038,11 @@ static bool reaches(Text t) {
     while (t && *t=='&') { t++; if (!strncmp(t,"mut ",4)) t+=4; }
     return t && !integer(t) && !floating(t) && !string(t) && !eq(t,"bool") && !eq(t,"char") && !eq(t,"()");
 }
+/* Whether e is a `&mut`: also one to a number, which may be what a list is looked into with. */
+static bool by_mut_ref(CG *g,Expr *e) {
+    if (e->resolved_type) return !strncmp(e->resolved_type,"&mut ",5);
+    Text is=e->kind==EXPR_IDENT?lookup(g->vars,path(g,e)).type:NULL; return is && *is=='&';  /* not known: it may be one */
+}
 /* Whether test says so (1) of a part of e; -1: not of this one nor what is in it. */
 static bool part_is(CG *g,Expr *e,int (*test)(CG *,Expr *,Text),Text name) {
     if (!e) return false;
@@ -5050,20 +5055,23 @@ static bool part_is(CG *g,Expr *e,int (*test)(CG *,Expr *,Text),Text name) {
     for (int i=0;i<e->stmt_count;i++) if (part_is(g,e->stmts[i]->let_init,test,name) || part_is(g,e->stmts[i]->expr,test,name)) return true;
     return false;
 }
-/* A way out before the end of a round, or a name that gets to stand for something else: after it, nothing needs a borrow any more that the round used. */
+/* A way out before the end of a round, also one that ends the program, or a name that gets to stand for something else: after it, nothing needs a borrow any more that the round used. */
 static int lets_go(CG *g,Expr *e,Text name) {
     (void)name;
-    if (e->kind==EXPR_BREAK || e->kind==EXPR_RETURN || e->kind==EXPR_TRY || (e->kind==EXPR_CONTINUE && e->label)) return 1;
+    if (eq(e->resolved_type,"!") || e->kind==EXPR_BREAK || e->kind==EXPR_RETURN || e->kind==EXPR_TRY || (e->kind==EXPR_CONTINUE && e->label)) return 1;
     if (e->kind!=EXPR_ASSIGN) return 0;
     Expr *to=e->lhs; while (to && (to->kind==EXPR_FIELD || to->kind==EXPR_INDEX)) to=to->lhs?to->lhs:to->callee;
     if (!to || (to->kind!=EXPR_IDENT && !(to->kind==EXPR_UNARY && to->op==TOK_STAR))) return 1;
     if (to->kind!=EXPR_IDENT || e->lhs->kind==EXPR_INDEX) return 0;
-    return to->names_item || reaches(lookup(g->vars,path(g,to)).type);
+    return to->names_item || by_mut_ref(g,to) || reaches(lookup(g->vars,path(g,to)).type);
 }
 /* Something is done with a value that a list can be reached by, other than to look into one or to ask how long it is. */
 static int uses_reach(CG *g,Expr *e,Text name) {
     if (e->kind==EXPR_CLOSURE || e->kind==EXPR_SORT || e->kind==EXPR_UNSAFE) return 1;
-    if (e->kind==EXPR_INDEX && e->lhs && e->lhs->kind==EXPR_IDENT && generic(deref(g,lookup(g->vars,path(g,e->lhs))).type,"Vec")) return part_is(g,e->rhs,uses_reach,name)?1:-1;
+    if (e->kind==EXPR_INDEX && e->lhs && e->lhs->kind==EXPR_IDENT && generic(deref(g,lookup(g->vars,path(g,e->lhs))).type,"Vec")) {
+        Text of=elem(g,deref(g,lookup(g->vars,path(g,e->lhs))).type);
+        return !known(of) || has_refs(g,of,0) || part_is(g,e->rhs,uses_reach,name)?1:-1;
+    }
     if (e->kind==EXPR_METHOD_CALL && !e->arg_count && (eq(e->method_name,"len") || eq(e->method_name,"is_empty"))) {
         Expr *on=operand(e); if (on && on->kind==EXPR_IDENT && generic(deref(g,lookup(g->vars,path(g,on))).type,"Vec")) return -1;
     }
@@ -5072,6 +5080,7 @@ static int uses_reach(CG *g,Expr *e,Text name) {
         if (on && on->kind==EXPR_IDENT) return -1;
     }
     if (e->kind!=EXPR_IDENT) return 0;
+    if (by_mut_ref(g,e)) return 1;
     if (e->path_len<2 && eq(path(g,e),name)) return !e->resolved_type || reaches(e->resolved_type);
     Value v=lookup(g->vars,path(g,e));
     return v.code && reaches(v.type);

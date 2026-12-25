@@ -67,6 +67,33 @@ fn part6() {
 fn part7() {
     for k in [3usize, 5] { let mut o = vec![]; let r = catch_unwind(AssertUnwindSafe(|| tally_h(&mut o, &[1, 2, 3], k, u64::MAX - 1))); println!("{} {:?}", r.is_ok(), o); }
 }
+/* A round that ends the program does not come back to the name either; names in a list; a name of what a list is looked into with. */
+fn stop(s: i64) -> ! { panic!("{}", s) }
+fn ends(k: usize, how: i64) -> i64 {
+    let mut v: Vec<i64> = vec![1, 2, 3, 4, 5]; let r = &mut v; let mut s = 0;
+    for i in 0..5usize { if i == k { grow(r); s += v[i] + v[i * 400] + v.len() as i64; println!("{}", s); if how == 0 { panic!("{}", s); } stop(s); } s += i as i64; }
+    s
+}
+fn listed(k: usize) -> i64 {
+    let mut v: Vec<i64> = vec![1, 2, 3, 4, 5]; let mut rs = vec![&mut v]; let mut s = 0;
+    for i in 0..5usize { if i == k { rs[0].extend(vec![5; 5000]); v[i] = 77; s += v[i] + v[i * 900]; break; } s += i as i64; }
+    s * 100 + v[k]
+}
+fn found_by(n: usize) -> i64 {
+    let v: Vec<i64> = vec![1, 2, 3, 4, 5]; let mut j = 0usize; let p = &mut j; let mut s = 0;
+    for i in 0..5usize { if i == 2 { *p = n; s += v[j]; break; } s += i as i64; }
+    s
+}
+fn stands_for_another(n: usize) -> i64 {
+    let mut v: Vec<i64> = vec![1, 2, 3, 4, 5]; let mut m = 0usize; let mut j = 1usize; let mut p = &mut j;
+    for i in 0..5usize { *p = n; v[j] += 6; p = &mut m; v[i] += 1; }
+    v.iter().sum()
+}
+fn part8() {
+    for how in 0..2 { println!("{}", catch_unwind(AssertUnwindSafe(|| ends(2, how))).is_ok()); }
+    println!("{} {} {}", listed(2), found_by(4), stands_for_another(3));
+    println!("{} {}", catch_unwind(|| found_by(100000)).is_ok(), catch_unwind(|| stands_for_another(5)).is_ok());
+}
 fn main() {
     part0();
     part1();
@@ -76,4 +103,5 @@ fn main() {
     part5();
     part6();
     part7();
+    part8();
 }
