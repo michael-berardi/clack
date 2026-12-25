@@ -298,7 +298,9 @@ static DWORD CALLBACK copied_so_far(LARGE_INTEGER all, LARGE_INTEGER done, LARGE
 int64_t clack_std_fs_copy(ClackString a, ClackString b) {
     if (has_nul(b)) return HAS_NUL;
     PATH(x, a); wchar_t *y = win_path(b);
-    int64_t size = 0, r = CopyFileExW(x, y, copied_so_far, &size, NULL, 0) ? size : LAST;
+    int64_t size = 0, r = CopyFileExW(x, y, copied_so_far, &size, NULL, 0) ? 0 : LAST;
+    WIN32_FILE_ATTRIBUTE_DATA is;  /* not every system calls back for a small one */
+    if (!r) r = size || !GetFileAttributesExW(y, GetFileExInfoStandard, &is) ? size : (int64_t)((uint64_t)is.nFileSizeHigh << 32 | is.nFileSizeLow);
     DONE(x); clack_free(y);
     return r;
 }

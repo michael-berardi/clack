@@ -1,0 +1,10 @@
+Some((AddrInUse, Some(10048)))
+400
+true
+TimedOut Some(10060) true
+true
+[97, 98, 99, 100]
+3000000
+ConnectionRefused Some(10061) No connection could be made because the target machine actively refused it. (os error 10061)
+true
+Some(true) true

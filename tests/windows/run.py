@@ -20,7 +20,7 @@ if os.environ.get('THROWN_AWAY'):
 def one(exe):
     name = exe.stem.replace('+', '/')
     base = root / 'tests/trust' / name
-    if not base.with_suffix('.cl').exists(): base = root / 'tests/windows' / name.split('/')[-1]
+    if name.startswith('windows/'): base = root / 'tests' / name
     own = pathlib.Path(str(base) + '.windows.txt')
     want = (own if own.exists() else pathlib.Path(str(base) + '.txt')).read_text()
     with tempfile.TemporaryDirectory(dir=disk) as folder:

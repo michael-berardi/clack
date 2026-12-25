@@ -1,1 +1,32 @@
-# What tests/windows/run.sh leaves out, and why. Names as from tests/.
+# What tests/windows/run.sh leaves out, and why. Names as from tests/. What these test on Windows is in tests/windows/*.cl instead.
+# -- programs made of a Unix system: its shell, modes of files, signals, descriptors, fork and exec
+trust/address_named getentropy
+trust/libc_structs opendir and stat
+trust/libc_pointers directories of libc
+trust/libc_hooks pre_exec and umask
+trust/raw_pointers HOME
+trust/gaps/c_text gai_strerror
+trust/gaps/commands_started sh, signals (windows/programs)
+trust/like_rust/callbacks_by_address signal 30
+trust/like_rust/descriptors_and_sets exec, arg0, process groups
+trust/like_rust/files_for_a_command sh (windows/programs)
+trust/like_rust/parts_of_made_texts sh
+trust/like_rust/what_runs_before_main has no section for Windows (windows/before_main)
+trust/std_closures/more_programs sh
+trust/std_closures/shared_traits sh
+trust/std_closures/files_and_callbacks sh, links
+trust/std_rust/fs modes and links (windows/files)
+trust/std_rust/process sh, signals (windows/programs)
+# -- Unix sockets by a path: Windows has them (AF_UNIX), wine 10 has not
+trust/like_rust/addresses
+trust/std_rust/net_sockets (windows/sockets)
+trust/std_rust/together
+trust/tasks_net
+# -- the simulator takes the place of functions of the C library, which only macOS and Linux let it do
+trust/simulated/clock
+trust/simulated/races
+trust/simulated/whole
+# -- three billion rounds: too slow in an emulated processor
+trust/like_rust/numbers_at_the_edge_of_a_loop
+# -- needs libcurl's server test (see test_http_send.sh)
+trust/http_send

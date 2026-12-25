@@ -1,0 +1,24 @@
+again AlreadyExists Some(183) ok
+none NotFound Some(2) NotFound Some(3)
+The system cannot find the file specified. (os error 2)
+folder PermissionDenied Some(5) PermissionDenied Some(5)
+"one\r\ntwo\n" Grüße 世界 🎉.txt
+same false
+9 true false false
+true
+readonly true
+again ok
+deep true "far" 1
+moved false true
+"from b" "from a"
+"y56" 7
+one place 0
+true
+"012xy56+-" AlreadyExists Some(80)
+copy 9 012xy56+-
+link both
+whole true
+NotFound Some(2)
+not a folder NotADirectory Some(267) DirectoryNotEmpty Some(145)
+0x.. Grüße 世界 🎉.txt a b c d
+gone false true

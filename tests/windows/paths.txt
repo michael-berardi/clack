@@ -1,0 +1,34 @@
+C:\a\..\b abs true root true [Prefix(PrefixComponent { raw: "C:", parsed: Disk(67) }), RootDir, Normal("a"), ParentDir, Normal("b")] Some("C:\\a\\..") Some("b") None
+c:x abs false root false [Prefix(PrefixComponent { raw: "c:", parsed: Disk(67) }), Normal("x")] Some("c:") Some("x") None
+C: abs false root false [Prefix(PrefixComponent { raw: "C:", parsed: Disk(67) })] None None None
+\\srv\share\d abs true root true [Prefix(PrefixComponent { raw: "\\\\srv\\share", parsed: UNC("srv", "share") }), RootDir, Normal("d")] Some("\\\\srv\\share\\") Some("d") None
+\\srv\share abs true root true [Prefix(PrefixComponent { raw: "\\\\srv\\share", parsed: UNC("srv", "share") }), RootDir] None None None
+\\?\C:\x/y abs true root true [Prefix(PrefixComponent { raw: "\\\\?\\C:", parsed: VerbatimDisk(67) }), RootDir, Normal("x/y")] Some("\\\\?\\C:\\") Some("x/y") None
+\\?\UNC\s\h\q abs true root true [Prefix(PrefixComponent { raw: "\\\\?\\UNC\\s\\h", parsed: VerbatimUNC("s", "h") }), RootDir, Normal("q")] Some("\\\\?\\UNC\\s\\h\\") Some("q") None
+\\.\COM1 abs true root true [Prefix(PrefixComponent { raw: "\\\\.\\COM1", parsed: DeviceNS("COM1") }), RootDir] None None None
+\x/y abs false root true [RootDir, Normal("x"), Normal("y")] Some("\\x") Some("y") None
+a\b\ abs false root false [Normal("a"), Normal("b")] Some("a") Some("b") None
+a/./b abs false root false [Normal("a"), Normal("b")] Some("a") Some("b") None
+.\a abs false root false [CurDir, Normal("a")] Some(".") Some("a") None
+ abs false root false [] None None None
+C:\a + b = C:\a\b
+C:\a + \b = C:\b
+C:\a + D:\b = D:\b
+C:\a + D:b = D:b
+C: + b = C:b
+C:\ + b = C:\b
+a/ + b = a/b
+a +  = a\
+\\s\h\a + \b = \\s\h\b
+\\?\C:\a + ..\b/c = \\?\C:\b\c
+ + b = b
+true false false
+Ok("b\\c") true
+true false true
+C:\x\y.tar.zip
+C:\x\z true C:\x
+true false
+["C:\\a\\b", "C:\\a", "C:\\"]
+["C:", "\\", "a", "b"]
+["C:\\", "\\a", "a", "a\\z", "a-b", "b"]
+\ \
