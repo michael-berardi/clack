@@ -53,10 +53,20 @@ typedef semaphore_t Turn;
 typedef sem_t Turn;
 #endif
 
-/* The function of the C library behind one of ours. */
+/* The function of the C library behind one of ours. RTLD_NEXT gives a program without a table of exports, as our linker makes them, its
+ * own function back on macOS. */
+#ifdef __APPLE__
+static void *in_system(const char *name) {
+    static void *system_;
+    if (!system_) system_ = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY | RTLD_NOLOAD);
+    return system_ ? dlsym(system_, name) : NULL;
+}
+#else
+static void *in_system(const char *name) { return dlsym(RTLD_NEXT, name); }
+#endif
 #define REAL(ret, name, sym, ...) \
     static ret (*real_##name)(__VA_ARGS__); \
-    static void *find_##name(void) { void *f = dlsym(RTLD_NEXT, sym); if (!f) { fputs("clack: the C library has no " sym "\n", stderr); _exit(2); } *(void **)&real_##name = f; return f; }
+    static void *find_##name(void) { void *f = in_system(sym); if (!f) { fputs("clack: the C library has no " sym "\n", stderr); _exit(2); } *(void **)&real_##name = f; return f; }
 #define CALL(name) (real_##name ? real_##name : (find_##name(), real_##name))
 #ifdef __APPLE__
 #define EXT "$DARWIN_EXTSN"
@@ -82,6 +92,7 @@ typedef struct {
     uint32_t count, by, object, started;     /* by: 1 + the step that let it go on */
     uint16_t task, before, options; /* options: a choice that is not between tasks */
     uint8_t accesses, mode[ACCESSES];
+    char path[40];
     bool shows, fault, phantom, before_ready, yields, all, resumed, picked, over;
 } Step;
 typedef struct { const char *at; uint8_t kind; uint32_t number, task; } ObjSeen;
@@ -157,7 +168,7 @@ static uint64_t lowest;
 static uint32_t *dev_table;
 static int faults_left;
 static _Thread_local Task *me;
-const char *clack_sim_at;            /* the line of the program that runs */
+const char *clack_sim_at = NULL;     /* the line of the program that runs */
 extern bool clack_no_real_time;      /* clack_thread.c: a wait need not look at the clock now and then */
 void *clack_task_part(ClackTaskState *t, bool done);
 
@@ -225,7 +236,7 @@ static Step *step_now(void) { return run->steps ? &run->ring[(run->steps - 1) % 
 static void touch(Object *o, uint8_t mode) {
     Step *s = step_now();
     if (!s) return;
-    if (!s->object && mode != FREES && o->kind != O_INNER) s->object = o->number;
+    if (!s->object && mode != FREES && o->kind != O_INNER && !(me && me->state && o->addr == clack_task_part(me->state, false))) s->object = o->number;
     for (int i = 0; i < s->accesses; ++i) if (s->access[i] == o->id && (s->mode[i] == mode || (s->mode[i] == WRITES && mode != FREES))) return;
     if (s->accesses == ACCESSES) { s->all = true; return; }
     s->access[s->accesses] = o->id; s->mode[s->accesses++] = mode;
@@ -661,9 +672,13 @@ void clack_sim_begin(const char *does) { if (simulated()) { point(does); ++me->i
 void clack_sim_end(void) { if (simulated() && me->inside) --me->inside; }
 void clack_sim_make(int kind) { making = simulated() ? (uint8_t)kind : 0; }
 void clack_sim_made(void) { making = 0; }
+static const char *place(const char *at) {  /* the whole path of a file elsewhere says no more than its name */
+    const char *slash = at && *at == '/' ? strrchr(at, '/') : NULL;
+    return !at ? "?" : slash ? slash + 1 : at;
+}
 static _Noreturn void refuse(const char *what) {
     fprintf(stderr, "error: a simulated test cannot %s", what);
-    if (clack_sim_at) fprintf(stderr, " (%s)", clack_sim_at);
+    if (clack_sim_at) fprintf(stderr, " (%s)", place(clack_sim_at));
     fputs(": it would leave the simulation. Put it behind a trait or a function that the test replaces, or use #[test] alone.\n", stderr);
     over(REFUSED);
 }
@@ -789,10 +804,6 @@ __attribute__((noreturn)) void _longjmp(jmp_buf to, int value) {
     _exit(134);
 }
 #endif
-static const char *place(const char *at) {  /* the whole path of a file elsewhere says no more than its name */
-    const char *slash = at && *at == '/' ? strrchr(at, '/') : NULL;
-    return !at ? "?" : slash ? slash + 1 : at;
-}
 static const char *task_text(char *b, size_t n, uint32_t id) {
     if (!id) snprintf(b, n, "main");
     else if (id < TASKS && *run->task[id].name) snprintf(b, n, "%s", run->task[id].name);
@@ -900,13 +911,14 @@ typedef struct Node {
     char device;                /* r: chance, n: nothing */
 } Node;
 typedef struct Entry { char *name; Node *node; } Entry;
-typedef struct { Node *node; size_t at; int how, holds; bool used; } File;
+typedef struct { Node *node; size_t at; int how, holds; bool used; char path[40]; } File;
 typedef struct Folder { struct Folder *next; Node *node; size_t at; int fd; struct dirent entry; } Folder;
 static File file[FDS];
 static Folder *folders;
 static Node *root, *here;
 static uint64_t nodes;
 static bool real_fd[1024];  /* opened by the test, outside of the simulation */
+static const char *opening;  /* the path of the file that is opened */
 static Object *all_files(void) { static char files; return object(&files, O_FILES, false); }
 
 static Node *node_new(mode_t mode) {
@@ -993,11 +1005,13 @@ static void files_begin(void) {
 }
 
 /* Before each call that has to do with files. In memory: true, or false with an error that was put there on purpose. */
-static bool files_step(const char *does, bool writes) {
+static void files_step(const char *does, bool writes, const char *path) {
     if (!files_in_memory) run->real_files = true;
-    if (!me->inside) point(does); else me->does = does;
+    if (!me->inside) point(does);
     touch(all_files(), writes ? WRITES : READS);
-    return true;
+    Step *s = step_now();
+    size_t n = path ? strlen(path) : 0;
+    if (s && n) snprintf(s->path, sizeof s->path, "%s", n < sizeof s->path ? path : path + n - sizeof s->path + 1);
 }
 static bool fault(int a, int b) {
     if (!with_faults) return false;
@@ -1012,7 +1026,13 @@ static bool fault(int a, int b) {
     return true;
 }
 static int file_new(Node *n, int how) {
-    for (int i = 0; i < FDS; ++i) if (!file[i].used) { file[i] = (File){.node = n, .how = how, .used = true}; ++n->open; return FD0 + i; }
+    for (int i = 0; i < FDS; ++i) if (!file[i].used) {
+        file[i] = (File){.node = n, .how = how, .used = true};
+        size_t len = opening ? strlen(opening) : 0;
+        if (len) snprintf(file[i].path, sizeof file[i].path, "%s", len < sizeof file[i].path ? opening : opening + len - sizeof file[i].path + 1);
+        ++n->open;
+        return FD0 + i;
+    }
     errno = EMFILE;
     return -1;
 }
@@ -1029,7 +1049,8 @@ static int open_at(int dirfd, const char *path, int how, mode_t mode) {
     }
     bool writes = (how & O_ACCMODE) != O_RDONLY;
     Node *dir; char last[NAME_MAX + 1];
-    files_step(how & O_CREAT ? "makes or opens a file in" : writes ? "opens a file to write in" : "opens a file in", how & (O_CREAT | O_TRUNC));
+    opening = path;
+    files_step(how & O_CREAT ? "makes or opens" : writes ? "opens, to write," : "opens", how & (O_CREAT | O_TRUNC), path);
     if (fault(writes ? ENOSPC : EIO, EMFILE)) return -1;
     Node *n = find(dirfd, path, !(how & O_NOFOLLOW) && !(how & O_CREAT && how & O_EXCL), &dir, last);
     if (!n) {
@@ -1055,13 +1076,13 @@ static int opened_real(int fd) { if (fd >= 0 && fd < 1024) real_fd[fd] = simulat
 int open(const char *path, int how, ...) {
     va_list ap; va_start(ap, how); mode_t mode = how & O_CREAT ? (mode_t)va_arg(ap, int) : 0; va_end(ap);
     if (in_memory() || (simulated() && chance_or_nothing(path))) return open_at(-1, path, how, mode);
-    if (simulated()) files_step("opens a real file:", how & O_CREAT);
+    if (simulated()) files_step("opens the real file", how & O_CREAT, path);
     return opened_real(CALL(open)(path, how, mode));
 }
 int openat(int dir, const char *path, int how, ...) {
     va_list ap; va_start(ap, how); mode_t mode = how & O_CREAT ? (mode_t)va_arg(ap, int) : 0; va_end(ap);
     if (in_memory()) return open_at(dir, path, how, mode);
-    if (simulated()) files_step("opens a real file:", how & O_CREAT);
+    if (simulated()) files_step("opens the real file", how & O_CREAT, path);
     return opened_real(CALL(openat)(dir, path, how, mode));
 }
 static void unlock_file(File *f) {
@@ -1083,7 +1104,7 @@ static ssize_t read_at(File *f, void *to, size_t n, size_t at, bool moves) {
     if (!f || (f->how & O_ACCMODE) == O_WRONLY) { errno = EBADF; return -1; }
     if (f->node->device) { if (f->node->device == 'n') return 0; chance(to, n); return (ssize_t)n; }
     if (S_ISDIR(f->node->mode)) { errno = EISDIR; return -1; }
-    files_step("reads a file of", false);
+    files_step("reads", false, f->path);
     if (fault(EIO, 0)) return -1;
     size_t left = at < f->node->len ? f->node->len - at : 0;
     if (n > left) n = left;
@@ -1104,7 +1125,7 @@ static bool grow(Node *n, size_t len) {
 static ssize_t write_at(File *f, const void *from, size_t n, size_t at, bool moves) {
     if (!f || (f->how & O_ACCMODE) == O_RDONLY) { errno = EBADF; return -1; }
     if (f->node->device) return (ssize_t)n;
-    files_step("writes to a file of", true);
+    files_step("writes to", true, f->path);
     if (fault(ENOSPC, EIO)) return -1;
     if (f->how & O_APPEND) at = moves ? f->node->len : at;
     if (n) {
@@ -1116,7 +1137,7 @@ static ssize_t write_at(File *f, const void *from, size_t n, size_t at, bool mov
     f->node->changed = now;
     return (ssize_t)n;
 }
-static void real_step(int fd, bool writes) { if (simulated() && fd >= 0 && fd < 1024 && real_fd[fd]) files_step(writes ? "writes to a real file:" : "reads a real file:", writes); }
+static void real_step(int fd, bool writes) { if (simulated() && fd >= 0 && fd < 1024 && real_fd[fd]) files_step(writes ? "writes to a real file" : "reads a real file", writes, NULL); }
 REAL(ssize_t, read, "read", int, void *, size_t)
 REAL(ssize_t, write, "write", int, const void *, size_t)
 REAL(ssize_t, pread, "pread", int, void *, size_t, off_t)
@@ -1141,14 +1162,14 @@ int ftruncate(int fd, off_t to) {
     if (!ours(fd)) { real_step(fd, true); return CALL(ftruncate)(fd, to); }
     File *f = file_at(fd);
     if (!f || to < 0 || (f->how & O_ACCMODE) == O_RDONLY) { errno = EINVAL; return -1; }
-    files_step("cuts a file of", true);
+    files_step("changes the length of", true, f->path);
     if (fault(EIO, 0)) return -1;
     grow(f->node, (size_t)to); f->node->len = (size_t)to; f->node->changed = now;
     return 0;
 }
 int fsync(int fd) {
     if (!ours(fd)) return CALL(fsync)(fd);
-    files_step("saves a file of", true);
+    files_step("syncs", true, file_at(fd) ? file_at(fd)->path : NULL);
     return fault(EIO, 0) ? -1 : 0;
 }
 static int about(const Node *n, struct stat *st) {
@@ -1166,7 +1187,7 @@ static int about(const Node *n, struct stat *st) {
     return 0;
 }
 static int stat_at(int dir, const char *path, struct stat *st, bool follow) {
-    files_step("looks for a file in", false);
+    files_step("looks for", false, path);
     Node *n = find(dir, path, follow, NULL, NULL);
     return n ? about(n, st) : -1;
 }
@@ -1174,8 +1195,8 @@ REAL(int, stat, "stat" INO, const char *, struct stat *)
 REAL(int, lstat, "lstat" INO, const char *, struct stat *)
 REAL(int, fstat, "fstat" INO, int, struct stat *)
 REAL(int, fstatat, "fstatat" INO, int, const char *, struct stat *, int)
-int stat(const char *path, struct stat *st) { if (in_memory()) return stat_at(-1, path, st, true); if (simulated()) files_step("looks for a real file:", false); return CALL(stat)(path, st); }
-int lstat(const char *path, struct stat *st) { if (in_memory()) return stat_at(-1, path, st, false); if (simulated()) files_step("looks for a real file:", false); return CALL(lstat)(path, st); }
+int stat(const char *path, struct stat *st) { if (in_memory()) return stat_at(-1, path, st, true); if (simulated()) files_step("looks for the real file", false, path); return CALL(stat)(path, st); }
+int lstat(const char *path, struct stat *st) { if (in_memory()) return stat_at(-1, path, st, false); if (simulated()) files_step("looks for the real file", false, path); return CALL(lstat)(path, st); }
 int fstat(int fd, struct stat *st) {
     if (!ours(fd)) return CALL(fstat)(fd, st);
     File *f = file_at(fd);
@@ -1187,7 +1208,7 @@ int fstatat(int dir, const char *path, struct stat *st, int how) { return in_mem
 /* Each of these takes a path: in memory by `mine`, else by the system, and the run says that it did. */
 #define BY_PATH(ret, name, sym, does, params, args, mine) \
     REAL(ret, name, sym, params) \
-    ret name(params) { if (in_memory()) { files_step(does, true); mine } if (simulated()) files_step(does, true); return CALL(name)(args); }
+    ret name(params) { if (in_memory()) { files_step(does, true, path); mine } if (simulated()) files_step(does, true, path); return CALL(name)(args); }
 static int remove_at(int dirfd, const char *path, bool folder) {
     Node *dir; char last[NAME_MAX + 1];
     Node *n = find(dirfd, path, false, &dir, last);
@@ -1209,31 +1230,31 @@ static int put(const char *path, Node *n) {  /* a new name for n */
     entry_add(dir, last, n);
     return 0;
 }
-BY_PATH(int, mkdir, "mkdir", "makes a folder in", P(const char *path, mode_t mode), P(path, mode), {
+BY_PATH(int, mkdir, "mkdir", "makes the folder", P(const char *path, mode_t mode), P(path, mode), {
     if (fault(ENOSPC, 0)) return -1;
     Node *n = node_new(S_IFDIR | (mode & 0777 & ~(mode_t)022));
     if (!put(path, n)) return 0;
     int e = errno; n->links = 0; node_free(n); errno = e; return -1;
 })
-BY_PATH(int, unlink, "unlink", "removes a file of", P(const char *path), P(path), { return remove_at(-1, path, false); })
-BY_PATH(int, rmdir, "rmdir", "removes a folder of", P(const char *path), P(path), { return remove_at(-1, path, true); })
-BY_PATH(int, unlinkat, "unlinkat", "removes something of", P(int dir, const char *path, int how), P(dir, path, how), { return remove_at(dir, path, how & AT_REMOVEDIR); })
-BY_PATH(int, symlink, "symlink", "makes a link in", P(const char *to, const char *path), P(to, path), {
+BY_PATH(int, unlink, "unlink", "removes", P(const char *path), P(path), { return remove_at(-1, path, false); })
+BY_PATH(int, rmdir, "rmdir", "removes the folder", P(const char *path), P(path), { return remove_at(-1, path, true); })
+BY_PATH(int, unlinkat, "unlinkat", "removes", P(int dir, const char *path, int how), P(dir, path, how), { return remove_at(dir, path, how & AT_REMOVEDIR); })
+BY_PATH(int, symlink, "symlink", "makes the link", P(const char *to, const char *path), P(to, path), {
     Node *n = node_new(S_IFLNK | 0777); size_t len = strlen(to);
     grow(n, len + 1); memcpy(n->data, to, len + 1); n->len = len;
     if (!put(path, n)) return 0;
     int e = errno; n->links = 0; node_free(n); errno = e; return -1;
 })
-BY_PATH(int, linkat, "linkat", "gives another name to a file of", P(int a, const char *from, int b, const char *to, int how), P(a, from, b, to, how), {
-    Node *n = find(a, from, false, NULL, NULL);
+BY_PATH(int, linkat, "linkat", "gives another name to", P(int a, const char *path, int b, const char *to, int how), P(a, path, b, to, how), {
+    Node *n = find(a, path, false, NULL, NULL);
     if (!n) return -1;
     if (S_ISDIR(n->mode)) { errno = EPERM; return -1; }
     if (put(to, n)) return -1;
     ++n->links; return 0;
 })
-BY_PATH(int, rename, "rename", "renames a file of", P(const char *from, const char *to), P(from, to), {
+BY_PATH(int, rename, "rename", "renames", P(const char *path, const char *to), P(path, to), {
     Node *a; Node *b; char x[NAME_MAX + 1]; char y[NAME_MAX + 1];
-    Node *n = find(-1, from, false, &a, x);
+    Node *n = find(-1, path, false, &a, x);
     if (!n || fault(EIO, ENOSPC)) return -1;
     Node *was = find(-1, to, false, &b, y);
     if (!was && (errno != ENOENT || !b)) return -1;
@@ -1249,26 +1270,26 @@ BY_PATH(int, rename, "rename", "renames a file of", P(const char *from, const ch
     entry_remove(a, entry_of(a, x, strlen(x))); entry_add(b, y, n);
     return 0;
 })
-BY_PATH(int, chmod, "chmod", "changes the rights of a file of", P(const char *path, mode_t mode), P(path, mode), {
+BY_PATH(int, chmod, "chmod", "changes the rights of", P(const char *path, mode_t mode), P(path, mode), {
     Node *n = find(-1, path, true, NULL, NULL);
     if (!n) return -1;
     n->mode = (n->mode & S_IFMT) | (mode & 07777); return 0;
 })
-BY_PATH(int, chown, "chown", "changes the owner of a file of", P(const char *path, uid_t u, gid_t g), P(path, u, g), { return find(-1, path, true, NULL, NULL) ? 0 : -1; })
-BY_PATH(int, lchown, "lchown", "changes the owner of a file of", P(const char *path, uid_t u, gid_t g), P(path, u, g), { return find(-1, path, false, NULL, NULL) ? 0 : -1; })
-BY_PATH(int, access, "access", "looks for a file in", P(const char *path, int how), P(path, how), {
+BY_PATH(int, chown, "chown", "changes the owner of", P(const char *path, uid_t u, gid_t g), P(path, u, g), { return find(-1, path, true, NULL, NULL) ? 0 : -1; })
+BY_PATH(int, lchown, "lchown", "changes the owner of", P(const char *path, uid_t u, gid_t g), P(path, u, g), { return find(-1, path, false, NULL, NULL) ? 0 : -1; })
+BY_PATH(int, access, "access", "looks for", P(const char *path, int how), P(path, how), {
     Node *n = find(-1, path, true, NULL, NULL);
     if (!n) return -1;
     if (((how & R_OK) && !(n->mode & S_IRUSR)) || ((how & W_OK) && !(n->mode & S_IWUSR)) || ((how & X_OK) && !(n->mode & S_IXUSR))) { errno = EACCES; return -1; }
     return 0;
 })
-BY_PATH(int, chdir, "chdir", "changes the working folder of", P(const char *path), P(path), {
+BY_PATH(int, chdir, "chdir", "goes to the folder", P(const char *path), P(path), {
     Node *n = find(-1, path, true, NULL, NULL);
     if (!n) return -1;
     if (!S_ISDIR(n->mode)) { errno = ENOTDIR; return -1; }
     here = n; return 0;
 })
-BY_PATH(ssize_t, readlink, "readlink", "follows a link of", P(const char *path, char *to, size_t room), P(path, to, room), {
+BY_PATH(ssize_t, readlink, "readlink", "follows the link", P(const char *path, char *to, size_t room), P(path, to, room), {
     Node *n = find(-1, path, false, NULL, NULL);
     if (!n) return -1;
     if (!S_ISLNK(n->mode)) { errno = EINVAL; return -1; }
@@ -1298,7 +1319,7 @@ char *getcwd(char *to, size_t room) { return in_memory() ? way_to(here, NULL, to
 REAL(char *, realpath, "realpath" EXT, const char *, char *)
 char *realpath(const char *path, char *to) {
     if (!in_memory()) return CALL(realpath)(path, to);
-    files_step("looks for a file in", false);
+    files_step("looks for", false, path);
     Node *dir; char last[NAME_MAX + 1];
     Node *n = find(-1, path, true, &dir, last);
     if (!n) return NULL;
@@ -1327,7 +1348,7 @@ int flock(int fd, int how) {
     if (!ours(fd)) return CALL(flock)(fd, how);
     File *f = file_at(fd);
     if (!f) { errno = EBADF; return -1; }
-    files_step(how & LOCK_UN ? "gives back the lock of a file of" : "takes the lock of a file of", true);
+    files_step(how & LOCK_UN ? "gives back the lock of" : "takes the lock of", true, f->path);
     unlock_file(f);
     if (how & LOCK_UN) return 0;
     while (how & LOCK_EX ? f->node->locked != 0 : f->node->locked < 0) {
@@ -1367,8 +1388,8 @@ static int temporary(char *path, int how) {
 }
 REAL(int, mkostemp, "mkostemp", char *, int)
 REAL(int, mkstemp, "mkstemp", char *)
-int mkostemp(char *path, int how) { if (in_memory()) return temporary(path, how); if (simulated()) files_step("makes a real file:", true); return opened_real(CALL(mkostemp)(path, how)); }
-int mkstemp(char *path) { if (in_memory()) return temporary(path, 0); if (simulated()) files_step("makes a real file:", true); return opened_real(CALL(mkstemp)(path)); }
+int mkostemp(char *path, int how) { if (in_memory()) return temporary(path, how); if (simulated()) files_step("makes a real file like", true, path); return opened_real(CALL(mkostemp)(path, how)); }
+int mkstemp(char *path) { if (in_memory()) return temporary(path, 0); if (simulated()) files_step("makes a real file like", true, path); return opened_real(CALL(mkstemp)(path)); }
 
 /* Folders that are read. */
 static DIR *folder_new(int fd) {
@@ -1385,7 +1406,7 @@ REAL(struct dirent *, readdir, "readdir" INO, DIR *)
 REAL(void, rewinddir, "rewinddir" INO, DIR *)
 REAL(int, closedir, "closedir", DIR *)
 DIR *opendir(const char *path) {
-    if (!in_memory()) { if (simulated()) files_step("reads a real folder:", false); return CALL(opendir)(path); }
+    if (!in_memory()) { if (simulated()) files_step("reads the real folder", false, path); return CALL(opendir)(path); }
     int fd = open_at(-1, path, O_RDONLY | O_DIRECTORY, 0);
     return fd < 0 ? NULL : folder_new(fd);
 }
@@ -1447,7 +1468,7 @@ int fileno(FILE *f) {
 REAL(FILE *, fopen, "fopen" EXT, const char *, const char *)
 REAL(FILE *, fdopen, "fdopen" EXT, int, const char *)
 FILE *fopen(const char *path, const char *mode) {
-    if (!in_memory()) { if (simulated()) files_step("opens a real file:", *mode != 'r'); return CALL(fopen)(path, mode); }
+    if (!in_memory()) { if (simulated()) files_step("opens the real file", *mode != 'r', path); return CALL(fopen)(path, mode); }
     bool both = strchr(mode, '+') != NULL;
     int fd = open_at(-1, path, (both ? O_RDWR : *mode == 'r' ? O_RDONLY : O_WRONLY) | (*mode == 'r' ? 0 : O_CREAT) | (*mode == 'w' ? O_TRUNC : *mode == 'a' ? O_APPEND : 0), 0666);
     return fd < 0 ? NULL : stream(fd, mode);
@@ -1571,8 +1592,8 @@ static pid_t run_start(Run *r, bool quiet) {
         const char *out = getenv("CLACK_SIM_OUT");  /* for the tests of this file: what each run prints */
         int nothing = CALL(open)("/dev/null", O_WRONLY), to = out ? CALL(open)(out, O_WRONLY | O_APPEND | O_CREAT, 0600) : nothing;
         dup2(to, 1); dup2(said_ ? fileno(said_) : nothing, 2);
-        setenv("CLACK_BACKTRACE", "0", 1);
     }
+    setenv("CLACK_BACKTRACE", "0", 1);  /* the steps say more */
     run_begins(r);
     _longjmp(child, 1);
 }
@@ -1675,7 +1696,6 @@ static void say_steps(Run *r) {
         bool hidden = lines > most && shown >= head && shown < lines - (most - head);
         if (s->tick && !hidden) { say_time(t1, sizeof t1, s->tick); say_time(t2, sizeof t2, at); fprintf(stderr, "        ----          the clock moves on by %s, to %s\n", t1, t2); }
         if (s->picked && s->before_ready && !hidden) fprintf(stderr, "        ----          %s could go on, but ", task_text(who, sizeof who, s->before)), fprintf(stderr, "%s does\n", task_text(who, sizeof who, s->task));
-        if (getenv("CLACK_SIM_RAW")) { fprintf(stderr, "# %u t%u ready=%llx by=%u %s%s", i, s->task, (unsigned long long)s->ready, s->by, s->does ? s->does : "-", s->all ? " ALL" : ""); for (int k = 0; k < s->accesses; ++k) fprintf(stderr, " %d:%llx", s->mode[k], (unsigned long long)s->access[k] & 0xffffff); fputc('\n', stderr); }
         if (SKIP(s)) continue;
         ++shown;
         if (hidden) { if (shown == head + 1) fprintf(stderr, "        ....          %u more steps\n", lines - most); continue; }
@@ -1685,6 +1705,7 @@ static void say_steps(Run *r) {
         else {
             fprintf(stderr, "%s%s", s->resumed ? "goes on: " : "", s->does);
             if (!strcmp(s->does, "starts") && s->started) fprintf(stderr, " %s", task_text(who, sizeof who, s->started));
+            else if (*s->path) fprintf(stderr, " %s", s->path);
             else if (s->object) fprintf(stderr, " %s", object_text(what, sizeof what, s->object));
             if (s->shows) fprintf(stderr, " -> %lld", (long long)s->value);
         }
@@ -1708,8 +1729,8 @@ static int report(Run *r, const char *name, int64_t of, uint64_t number) {
     fprintf(stderr, "\nsimulated test `%s` failed in interleaving %llu", name, (unsigned long long)number);
     if (of) fprintf(stderr, " of %lld", (long long)of);
     fprintf(stderr, ": %s\n", failure_text(r, text, sizeof text));
-    if (whole && was) fprintf(stderr, "shrunk from %u to %u switch%s that would not happen by %s\n", was, n, n == 1 ? "" : "es", n == 1 ? "itself" : "themselves");
-    say_steps(r);
+    if (whole && was) fprintf(stderr, "shrunk from %u to %u choice%s that differ%s from the ordinary run\n", was, n, n == 1 ? "" : "s", n == 1 ? "s" : "");
+    if (r->failure != REFUSED) say_steps(r);
     fputs("run it again: clack test -- --replay ", stderr);
     say_token(r, name, dev, n, whole);
     fputc('\n', stderr);
@@ -1878,7 +1899,7 @@ static int every(Run *r, const char *name) {
     const char *why = left.strayed ? "the test does not do the same in every run, so its interleavings cannot be told apart" : left.many ? "it has more than 64 tasks" :
         left.longer ? "a run has more than 32768 steps" : left.stopped ? "stopped at the limit; --limit N allows more" : left.hot ? "a loop looks again and again without waiting; let it call std::hint::spin_loop or yield_now" :
         left.real_files ? "it uses real files, which one run leaves to the next; #[test(simulated, files)] has files in memory" : NULL;
-    printf("%s: %lld interleavings, none failed; ", name, (long long)runs);
+    printf("%s: %lld interleaving%s, none failed; ", name, (long long)runs, runs == 1 ? "" : "s");
     if (why) printf("not complete: %s\n", why);
     else if (left.cut) printf("complete up to %u preemption%s, and there are interleavings with more\n", bound, bound == 1 ? "" : "s");
     else printf("complete: all that matter were tried\n");

@@ -321,6 +321,7 @@ static void leave_line(Line *l, Waiter *w) {
     *at = w->next;
     if (l->last == w) l->last = before;
 }
+bool clack_no_real_time = false;  /* a simulated test: clack_sim.c */
 static void cond_until(pthread_cond_t *cond, pthread_mutex_t *mutex, int64_t until);
 enum { WOKEN, STOPPED, LATE };
 /* `again`: it was woken before and found nothing, so it keeps its place. until: monotonic, 0 for no end. */
@@ -689,7 +690,6 @@ static void op_watch(void *mutex, void *cond) {
     pthread_mutex_unlock(&s->task->lock);
 }
 static void op_unwatch(void) { op_watch(NULL, NULL); }
-bool clack_no_real_time;  /* a simulated test: clack_sim.c */
 /* The wall clock may be set while it waits: it looks at the right one at least once a second. */
 static void cond_until(pthread_cond_t *cond, pthread_mutex_t *mutex, int64_t until) {
     if (!until) { pthread_cond_wait(cond, mutex); return; }
@@ -805,6 +805,7 @@ void clack_std_seat_wait(int64_t ns) {
 }
 bool clack_std_task_over(int64_t t) { return atomic_load(&task_at(t)->done); }
 bool clack_std_task_stopped(void) { return clack_stopped(); }
+void clack_std_task_paused(void) { if (!clack_no_real_time) clack_panic("time is not frozen: `advance` is for a test with start_paused = true, or a simulated one", __FILE__, __LINE__); }
 int64_t clack_std_bell_new(void) {
     Bell *b = clack_calloc(1, sizeof *b);
     if (pthread_mutex_init(&b->lock, NULL)) clack_fatal("cannot make a set of tasks");

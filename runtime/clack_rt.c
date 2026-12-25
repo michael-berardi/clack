@@ -250,7 +250,8 @@ ClackTestArgs clack_test_args(int argc, char **argv) {
             size_t len = strcspn(a, "=");
             for (size_t i = 0; i < sizeof no_matter / sizeof *no_matter; ++i) known |= strlen(no_matter[i]) == len && !strncmp(a, no_matter[i], len);
             if (known) continue;
-            fprintf(stderr, "error: a test program has no option %s\n", a);
+            bool sim = !strncmp(a, "--schedules", 11) || !strncmp(a, "--replay", 8) || !strncmp(a, "--preemptions", 13) || !strncmp(a, "--seed", 6);
+            fprintf(stderr, sim ? "error: %s is for tests marked #[test(simulated)], and this program has none\n" : "error: a test program has no option %s\n", a);
             t.bad = true;
         }
     }

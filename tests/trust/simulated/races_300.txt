@@ -1,0 +1,41 @@
+FAIL counts
+races.cl:22: panic: assert_eq! failed
+
+simulated test `counts` failed in interleaving 3 of 300: a panic at races.cl:22
+shrunk from 3 to 1 choice that differs from the ordinary run
+  step  task          does
+     1  main          starts task 1  (races.cl:15)
+     2                starts task 2  (races.cl:15)
+     3                waits for the result of task 1  (races.cl:21)
+     4  task 1        begins  (races.cl:15)
+     5                loads atomic 1 (made at races.cl:9) -> 0  (races.cl:16)
+        ----          task 1 could go on, but task 2 does
+     6  task 2        begins  (races.cl:15)
+     7                loads atomic 1 (made at races.cl:9) -> 0  (races.cl:16)
+     8                stores to atomic 1 (made at races.cl:9) -> 1  (races.cl:17)
+     9                takes lock 1 (made at races.cl:10)  (races.cl:18)
+    10  task 1        stores to atomic 1 (made at races.cl:9) -> 1  (races.cl:17)
+    11                takes lock 1 (made at races.cl:10)  (races.cl:18)
+    12  main          goes on: waits for the result of task 1  (races.cl:21)
+    13                waits for the result of task 2  (races.cl:21)
+    14                loads atomic 1 (made at races.cl:9) -> 1  (races.cl:22)
+run it again: clack test -- --replay cs1-S-2-1s2.2
+
+PASS hour
+hour: 300 interleavings by chance, none failed
+FAIL locks
+deadlock: every task waits, and no time runs out
+  main at races.cl:44: waits for lock 1 (made at races.cl:34), which task 1 has
+  task 1 (started at races.cl:37) at races.cl:39: waits for lock 2 (made at races.cl:35), which main has
+
+simulated test `locks` failed in interleaving 6 of 300: a deadlock at races.cl:39
+shrunk from 1 to 1 choice that differs from the ordinary run
+  step  task          does
+     1  main          starts task 1  (races.cl:37)
+     2                takes lock 2 (made at races.cl:35)  (races.cl:43)
+        ----          main could go on, but task 1 does
+     3  task 1        begins  (races.cl:37)
+     4                takes lock 1 (made at races.cl:34)  (races.cl:38)
+run it again: clack test -- --replay cs1-S-5-0s3.1
+
+1 passed; 2 failed

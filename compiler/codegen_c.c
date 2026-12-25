@@ -6158,8 +6158,17 @@ static void test_runner(CG *g) {
         "        }\n"
         "        if (ok) ++passed; else { ++failed; code = !marks[i].panics && r.exit_code > 0 && r.exit_code < 126 ? (int)r.exit_code : 1; }\n"
         "        if (json) {\n"
-        "            printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"status\\\":\\\"%s\\\",\\\"duration_ns\\\":%lld}\",\n"
-        "                   shown++ ? \",\" : \"\", names[i], ok ? \"PASS\" : \"FAIL\", ns);\n"
+        "            printf(\"%s{\\\"name\\\":\\\"%s\\\",\\\"status\\\":\\\"%s\\\",\\\"duration_ns\\\":%lld\",\n"
+        "                   shown++ ? \",\" : \"\", names[i], ok ? \"PASS\" : \"FAIL\", ns);\n");
+    if (g->sim) sb_push_str(g->out,
+        "            if (marks[i].simulated && (searched || !ok)) {\n"
+        "                ClackJson *all = clack_json_str(ok ? r.stdout_str : r.stderr_str);\n"
+        "                ClackString text = clack_json_stringify(all);\n"
+        "                printf(\",\\\"simulation\\\":%.*s\", (int)text.len, text.data);\n"
+        "                clack_str_drop(&text); clack_json_free(all);\n"
+        "            }\n");
+    sb_push_str(g->out,
+        "            printf(\"}\");\n"
         "        } else {\n"
         "            printf(\"%s %s (%lld ns)\\n\", ok ? \"PASS\" : \"FAIL\", names[i], ns);\n"
         "            if ((!ok || asked.loud) && r.stdout_str.len) clack_io_print(r.stdout_str);\n");
