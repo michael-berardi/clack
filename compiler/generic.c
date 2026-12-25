@@ -5079,6 +5079,7 @@ void clack_generics(Arena *arena, SourceSet *ss, SemaProgram *p, const GenericHo
     int given = p->struct_count + p->enum_count; bool given_tests = clack_cfg.given; for (int i = 0; clack_cfg.test && i < p->fn_count; ++i) given_tests |= p->all_fns[i]->is_test && p->all_fns[i]->param_count;
     for (int i = 0; given_tests && i < p->fn_count; ++i) {  /* a parameter that the test does not use is made all the same */
         Item *fn = p->all_fns[i];
+        if (fn->is_test && fn->generic_count && !fn->package) error(g, fn->span, "CL3003", "a test cannot be generic: nothing says for which type to run it. Write the type", fn->source_name);
         if (!fn->generic_count && !in_library(g, fn) && (fn->is_test || (clack_cfg.given && (fn->requires_count || fn->ensures_count)))) for (int k = 0; k < fn->param_count; ++k) if (fn->params[k].type && !fn->params[k].is_self) conc(g, inst(g, fn->params[k].type, NULL));
     }
     for (int structs = 0, enums = 0, i = 0; !d->error_count;) {

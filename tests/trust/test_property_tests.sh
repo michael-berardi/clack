@@ -102,6 +102,8 @@ echo 'ok   --fuzz'
 # What cannot be made is said where it is written.
 printf 'fn main() {}\n#[test] fn t(f: std::fs::File) {}\n' > no.cl
 out="$("$clack" test no.cl 2>&1 || true)"; has 'no value of type `File` can be made for `f`'; has 'no.cl:2'
+printf 'fn main() {}\n#[test] fn t<T>(x: T) {}\n' > no.cl
+out="$("$clack" test no.cl 2>&1 || true)"; has 'a test cannot be generic'
 
 cat > con.cl <<'E'
 struct Till { cash: i64, notes: u32 }
