@@ -513,7 +513,13 @@ ClackString clack_str_trimmed_end(ClackString s) {
     return clack_str_part(s, 0, j);
 }
 ClackString clack_str_trimmed(ClackString s) { return clack_str_trimmed_end(clack_str_trimmed_start(s)); }
-ClackString clack_str_zero(ClackString s) { return !s.len ? clack_str_new() : s.data[s.len] ? clack_str_clone(s) : CLACK_STR(s.data, s.len); }
+void clack_cstr_free(char *p) { int e = errno; free(p); errno = e; }
+void clack_cstr_close_ptr(void *p) { clack_cstr_close((ClackCStr *)p); }
+ClackString clack_str_zero(ClackString s) {
+    if (!s.len) return clack_str_new();
+    if (s.cap >= s.len && !s.data[s.len]) return CLACK_STR(s.data, s.len);
+    return clack_str_clone(s);
+}
 ClackString clack_str_trim(ClackString s) { return clack_str_clone(clack_str_trimmed(s)); }
 ClackString clack_str_with_capacity(size_t n) { ClackString s = clack_str_new(); if (n) str_room(&s, n); return s; }
 ClackString clack_str_trim_start(ClackString s) { return clack_str_clone(clack_str_trimmed_start(s)); }
@@ -1465,14 +1471,18 @@ ClackVec clack_str_to_bytes(ClackString s) {
 /* ---- OS-entropy-seeded SipHash-1-3 (HashDoS-proof O(1) map indexing), as in Rust's and Python's maps ---- */
 static uint64_t g_sip_k0 = 0, g_sip_k1 = 0;
 #ifdef CLACK_OS_WINDOWS
-static volatile int g_sip_ready = 0;
+static volatile LONG g_sip_ready = 0;
 #else
 static atomic_int g_sip_ready = 0;  /* 1: a thread is making the seed */
 #endif
 
 static void sip_init_seed(void) {
 #ifdef CLACK_OS_WINDOWS
-    if (g_sip_ready) return;
+    if (InterlockedCompareExchange(&g_sip_ready, 0, 0) == 2) return;
+    if (InterlockedCompareExchange(&g_sip_ready, 1, 0) != 0) {
+        while (InterlockedCompareExchange(&g_sip_ready, 0, 0) != 2) Sleep(0);
+        return;
+    }
 #else
     if (CLACK_LIKELY(atomic_load_explicit(&g_sip_ready, memory_order_acquire) == 2)) return;
     int none = 0;
@@ -1499,7 +1509,7 @@ static void sip_init_seed(void) {
     g_sip_k0 = keys[0];
     g_sip_k1 = keys[1];
 #ifdef CLACK_OS_WINDOWS
-    g_sip_ready = 1;
+    InterlockedExchange(&g_sip_ready, 2);
 #else
     atomic_store_explicit(&g_sip_ready, 2, memory_order_release);
 #endif
@@ -1515,7 +1525,11 @@ static inline uint64_t sip_rotl(uint64_t x, int b) { return (x << b) | (x >> (64
 } while (0)
 
 static uint64_t siphash13(const uint8_t *in, size_t len) {
-    if (CLACK_UNLIKELY(!g_sip_ready)) sip_init_seed();
+#ifdef CLACK_OS_WINDOWS
+    if (CLACK_UNLIKELY(InterlockedCompareExchange(&g_sip_ready, 0, 0) != 2)) sip_init_seed();
+#else
+    if (CLACK_UNLIKELY(atomic_load_explicit(&g_sip_ready, memory_order_acquire) != 2)) sip_init_seed();
+#endif
     uint64_t v0 = UINT64_C(0x736f6d6570736575) ^ g_sip_k0;
     uint64_t v1 = UINT64_C(0x646f72616e646f6d) ^ g_sip_k1;
     uint64_t v2 = UINT64_C(0x6c7967656e657261) ^ g_sip_k0;
@@ -1579,7 +1593,7 @@ static void map_rebuild(ClackMap *m, size_t room) {
 }
 
 ClackMap clack_map_new(size_t val_size) {
-    ClackMap m = {NULL, 0, 0, val_size, NULL, 0, 0, false};
+    ClackMap m = {NULL, 0, 0, val_size, NULL, 0, 0, false, false};
     return m;
 }
 
@@ -1604,19 +1618,6 @@ static size_t map_index(const ClackMap *m, ClackString key) {
 
 static int map_entry_order(const void *a, const void *b) {
     return clack_str_cmp(((const ClackMapEntry *)a)->key, ((const ClackMapEntry *)b)->key);
-}
-/* The last entry of a map that keeps its keys in order goes to its place. */
-static void map_put_in_order(ClackMap *m, size_t last) {
-    size_t used = 0, at = 0;
-    ClackMapEntry added = m->entries[last];
-    for (size_t i = 0; i < last; ++i) if (m->entries[i].key.data) {
-        if (clack_str_cmp(m->entries[i].key, added.key) < 0) at = used + 1;
-        m->entries[used++] = m->entries[i];
-    }
-    memmove(m->entries + at + 1, m->entries + at, (used - at) * sizeof *m->entries);
-    m->entries[at] = added;
-    m->used = used + 1;
-    if (m->index) map_rebuild(m, m->index_cap / 2);
 }
 void clack_map_set_raw(ClackMap *m, ClackString key, const void *val) {
     uint64_t hash = 0;
@@ -1645,7 +1646,7 @@ void clack_map_set_raw(ClackMap *m, ClackString key, const void *val) {
     size_t entry = m->used++;
     m->entries[entry] = (ClackMapEntry){{block + head, key.len, 0}, block};
     ++m->len;
-    if (m->sorted && entry) { map_put_in_order(m, entry); return; }
+    if (CLACK_UNLIKELY(m->sorted) && !m->dirty && entry && clack_str_cmp(m->entries[entry - 1].key, key) > 0) m->dirty = true;
     if (!m->index) return;
     if (slot == MAP_NONE) map_index_add(m, hash, entry);
     else m->index[slot] = (hash & ~MAP_LOW) | (uint64_t)(entry + 1);
@@ -1682,6 +1683,7 @@ bool clack_map_remove(ClackMap *m, ClackString key) {
 ClackVec clack_map_keys(ClackMap *m) {
     ClackVec v = clack_vec_with_cap(sizeof(ClackString), m->len);
     for (size_t i = 0; i < m->used; ++i) if (m->entries[i].key.data) push_string(&v, clack_str_clone(m->entries[i].key));
+    if (m->sorted && m->dirty && v.len > 1) clack_vec_sort_str(&v);
     return v;
 }
 
@@ -1693,6 +1695,7 @@ void clack_map_drop(ClackMap *m) {
     m->entries = NULL;
     m->index = NULL;
     m->len = m->cap = m->index_cap = m->used = 0;
+    m->dirty = false;
 }
 
 /* JSON nodes own their children. Keys and string arguments are borrowed and
@@ -1777,7 +1780,7 @@ static inline ClackString json_copy(ClackJsonArena *a, const char *s, size_t len
     char *data = json_alloc(a, size_add(len, 1));
     if (len) memcpy(data, s, len);
     data[len] = 0;
-    return (ClackString){data, len, len};
+    return (ClackString){data, len, 0};
 }
 
 /* Called only on full containers. Old arena buffers remain in their slab;
@@ -2104,7 +2107,7 @@ static bool json_escaped(JsonParser *p, size_t start, ClackString *out) {
         if (p->s[end++] == '\\' && end < p->n) ++end;
     }
     size_t cap = end - start;
-    ClackString s = {json_alloc(p->arena, size_add(cap, 1)), p->pos - start, cap};
+    ClackString s = {json_alloc(p->arena, size_add(cap, 1)), p->pos - start, 0};
     if (s.len) memcpy(s.data, p->s + start, s.len);
     const char *error = "unterminated string";
     while (p->pos < end) {
@@ -2169,7 +2172,7 @@ static bool json_string(JsonParser *p, ClackString *out) {
         if (c == '"') {
             size_t len = i - start;
             dst[len] = 0;
-            *out = (ClackString){json_alloc(p->arena, len + 1), len, len};
+            *out = (ClackString){json_alloc(p->arena, len + 1), len, 0};
             p->pos = i + 1;
             return true;
         }
@@ -2690,6 +2693,11 @@ ClackMapEntry **clack_jw_sorted(const ClackMap *m) {
     if (!sorted) qsort(list, n, sizeof *list, jw_entry_order);
     return list;
 }
+ClackVec clack_map_order(const ClackMap *m) {
+    if (!m->sorted || !m->dirty || !m->len) return (ClackVec){0};
+    ClackMapEntry **list = clack_jw_sorted(m);
+    return (ClackVec){(uint8_t *)list, m->len, m->len, sizeof *list};
+}
 /* A map whose keys stay in order, as those of a serde_json object do: new ones go to their place. */
 void clack_map_sort(ClackMap *m) {
     m->sorted = true;
@@ -2699,6 +2707,7 @@ void clack_map_sort(ClackMap *m) {
         if (n && sorted) sorted = clack_str_cmp(m->entries[n - 1].key, m->entries[i].key) < 0;
         m->entries[n++] = m->entries[i];
     }
+    m->dirty = false;
     if (n == m->used && sorted) return;
     if (!sorted) qsort(m->entries, n, sizeof *m->entries, map_entry_order);
     m->used = n;
@@ -2709,7 +2718,7 @@ void clack_map_sort(ClackMap *m) {
 ClackString clack_json_step(ClackString *path, size_t *at) {
     size_t end = 1, len = 0;
     while (end < path->len && path->data[end] != '/') ++end;
-    ClackString key = {clack_alloc(end), 0, end - 1};
+    ClackString key = end == 1 ? clack_str_new() : (ClackString){clack_alloc(end), 0, end - 1};
     *at = 0;
     for (size_t i = 1; i < end; ++i) {
         char c = path->data[i];
@@ -2719,7 +2728,7 @@ ClackString clack_json_step(ClackString *path, size_t *at) {
     }
     for (size_t i = 0; i < len; ++i) if (!digit(key.data[i])) *at = SIZE_MAX;
     if (!len || len > 15 || (len > 1 && key.data[0] == '0')) *at = SIZE_MAX;
-    key.data[len] = 0;
+    if (end > 1) key.data[len] = 0;
     key.len = len;
     path->data += end;
     path->len -= end;
@@ -3400,7 +3409,6 @@ ClackVec clack_base64_decode(ClackString s, bool *ok_out) {
 /* OS interfaces reject embedded NULs. A zero-initialized empty string is
  * accepted as an empty optional argument. */
 static bool os_string(ClackString s) { return !s.len || (s.data && !memchr(s.data, 0, s.len)); }
-static const char *c_str(ClackString s) { return s.len && s.data ? s.data : ""; }
 static bool path_ok(ClackString p) {
     if (p.len && os_string(p)) return true;
     errno = EINVAL;
@@ -3409,7 +3417,10 @@ static bool path_ok(ClackString p) {
 
 static bool fs_error(ClackString *err_out, const char *what, ClackString path) {
     int code = errno;
-    if (err_out) *err_out = clack_str_fmt("%s '%s': %s", what, c_str(path), strerror(code));
+    if (err_out) {
+        int shown = path.len > 4096 ? 4096 : (int)path.len;
+        *err_out = clack_str_fmt("%s '%.*s': %s", what, shown, shown && path.data ? path.data : "", strerror(code));
+    }
     errno = code;
     return false;
 }
@@ -3419,15 +3430,18 @@ static bool fs_error(ClackString *err_out, const char *what, ClackString path) {
 static bool is_sep(char c) { return c == '/' || c == '\\'; }
 
 static wchar_t *win_wide(ClackString s) {
-    if (!os_string(s)) { errno = EINVAL; return NULL; }
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, c_str(s), -1, NULL, 0);
-    if (!n) { errno = EILSEQ; return NULL; }
+    ClackCStr cs;
+    if (!clack_cstr_open(&cs, s)) { errno = EINVAL; return NULL; }
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cs.p, -1, NULL, 0);
+    if (!n) { clack_cstr_close(&cs); errno = EILSEQ; return NULL; }
     wchar_t *p = clack_calloc((size_t)n, sizeof *p);
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, c_str(s), -1, p, n)) {
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cs.p, -1, p, n)) {
+        clack_cstr_close(&cs);
         free(p);
         errno = EILSEQ;
         return NULL;
     }
+    clack_cstr_close(&cs);
     return p;
 }
 
@@ -3520,7 +3534,11 @@ static FILE *open_file(ClackString path, bool write_mode) {
     free(name);
     return f;
 #else
-    return fopen(path.data, write_mode ? "wb" : "rb");
+    ClackCStr cs;
+    if (!clack_cstr_open(&cs, path)) { errno = EINVAL; return NULL; }
+    FILE *f = fopen(cs.p, write_mode ? "wb" : "rb");
+    clack_cstr_close(&cs);
+    return f;
 #endif
 }
 
@@ -3654,7 +3672,10 @@ bool clack_fs_append_str(ClackString path, ClackString content, ClackString *err
     if (!f) return fs_error(err_out, "append", path);
     return write_and_close(f, content) || fs_error(err_out, "append", path);
 #else
-    int fd = open(path.data, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+    ClackCStr cs;
+    if (!clack_cstr_open(&cs, path)) { errno = EINVAL; return fs_error(err_out, "append", path); }
+    int fd = open(cs.p, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+    clack_cstr_close(&cs);
     if (fd < 0) return fs_error(err_out, "append", path);
     size_t sent = 0;
     bool ok = true;
@@ -3684,7 +3705,14 @@ bool clack_fs_rename(ClackString src, ClackString dst, ClackString *err_out) {
         free(from);
         free(to);
 #else
-        ok = rename(src.data, dst.data) == 0;
+        ClackCStr from_c, to_c;
+        if (clack_cstr_open(&from_c, src)) {
+            if (clack_cstr_open(&to_c, dst)) {
+                ok = rename(from_c.p, to_c.p) == 0;
+                clack_cstr_close(&to_c);
+            } else errno = EINVAL;
+            clack_cstr_close(&from_c);
+        } else errno = EINVAL;
 #endif
     }
     return ok || fs_error(err_out, "rename to", dst);
@@ -3701,7 +3729,11 @@ bool clack_fs_remove_file(ClackString path, ClackString *err_out) {
             free(name);
         }
 #else
-        ok = unlink(path.data) == 0;
+        ClackCStr cs;
+        if (clack_cstr_open(&cs, path)) {
+            ok = unlink(cs.p) == 0;
+            clack_cstr_close(&cs);
+        } else errno = EINVAL;
 #endif
     }
     return ok || fs_error(err_out, "remove file", path);
@@ -3743,12 +3775,16 @@ bool clack_fs_write_atomic(ClackString path, ClackString content, ClackString *e
     }
 #else
     temp = clack_str_fmt("%s.clack-XXXXXX", dir.data);
-    int fd = mkstemp(temp.data);
+    int fd = mkostemp(temp.data, O_CLOEXEC);
     if (fd >= 0) {
         created = true;
         FILE *f = fdopen(fd, "wb");
-        if (f) ok = write_and_close(f, content);
-        else close(fd);
+        if (f) {
+            ok = !content.len || fwrite(content.data, 1, content.len, f) == content.len;
+            if (ok && fflush(f) != 0) ok = false;
+            if (ok && fsync(fileno(f)) != 0 && errno != EINVAL && errno != EROFS) ok = false;
+            if (fclose(f) != 0) ok = false;
+        } else close(fd);
     }
 #endif
     if (ok) ok = clack_fs_rename(temp, path, err_out);
@@ -3779,8 +3815,12 @@ static FsKind fs_kind(ClackString path, bool follow, int64_t *size) {
     if (size && bytes <= INT64_MAX) *size = (int64_t)bytes;
     return dir ? FS_DIR : FS_FILE;
 #else
+    ClackCStr cs;
+    if (!clack_cstr_open(&cs, path)) { errno = EINVAL; return FS_MISSING; }
     struct stat st;
-    if ((follow ? stat(path.data, &st) : lstat(path.data, &st)) != 0) return FS_MISSING;
+    int st_rc = follow ? stat(cs.p, &st) : lstat(cs.p, &st);
+    clack_cstr_close(&cs);
+    if (st_rc != 0) return FS_MISSING;
     if (size) *size = st.st_size;
     if (S_ISDIR(st.st_mode)) return FS_DIR;
     if (S_ISREG(st.st_mode)) return FS_FILE;
@@ -3805,7 +3845,10 @@ static bool mkdir_one(ClackString p) {
     int rc = _wmkdir(name);
     free(name);
 #else
-    int rc = mkdir(p.data, 0777);
+    ClackCStr cs;
+    if (!clack_cstr_open(&cs, p)) { errno = EINVAL; return false; }
+    int rc = mkdir(cs.p, 0777);
+    clack_cstr_close(&cs);
 #endif
     return !rc || (errno == EEXIST && clack_fs_is_dir(p));
 }
@@ -3860,7 +3903,10 @@ ClackVec clack_fs_read_dir(ClackString path, bool *ok_out) {
     } else if (code == ERROR_FILE_NOT_FOUND) ok = clack_fs_is_dir(path);
     if (!ok) win_errno(code);
 #else
-    DIR *dir = opendir(path.data);
+    ClackCStr cs;
+    if (!clack_cstr_open(&cs, path)) { errno = EINVAL; return names; }
+    DIR *dir = opendir(cs.p);
+    clack_cstr_close(&cs);
     if (!dir) return names;
     for (;;) {
         errno = 0;
@@ -3895,11 +3941,18 @@ static bool remove_at(int parent, const char *name, unsigned depth) {
     DIR *dir = fdopendir(fd);
     if (!dir) { close(fd); return false; }
     bool ok = true;
-    while (ok) {
-        errno = 0;
-        struct dirent *e = readdir(dir);
-        if (!e) { ok = !errno; break; }
-        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) ok = remove_at(fd, e->d_name, depth + 1);
+    for (bool found = true; found && ok;) {
+        found = false;
+        rewinddir(dir);
+        while (ok) {
+            errno = 0;
+            struct dirent *e = readdir(dir);
+            if (!e) { ok = !errno; break; }
+            if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) {
+                found = true;
+                ok = remove_at(fd, e->d_name, depth + 1);
+            }
+        }
     }
     int saved = errno;
     closedir(dir);
@@ -3967,7 +4020,14 @@ bool clack_fs_copy_file(ClackString src, ClackString dst, ClackString *err_out) 
     if (!in) return fs_error(err_out, "open", src);
     struct stat a, b;
     bool ok = fstat(fileno(in), &a) == 0;
-    int fd = ok ? open(dst.data, O_WRONLY | O_CREAT | O_CLOEXEC, a.st_mode & 0777) : -1;
+    ClackCStr dst_c;
+    int fd = -1;
+    if (ok) {
+        if (clack_cstr_open(&dst_c, dst)) {
+            fd = open(dst_c.p, O_WRONLY | O_CREAT | O_CLOEXEC, a.st_mode & 0777);
+            clack_cstr_close(&dst_c);
+        } else errno = EINVAL;
+    }
     ok = fd >= 0 && fstat(fd, &b) == 0;
     if (ok && (a.st_dev == b.st_dev && a.st_ino == b.st_ino)) { errno = EINVAL; ok = false; }
     if (ok) ok = ftruncate(fd, 0) == 0;
@@ -3998,7 +4058,10 @@ ClackString clack_fs_canonicalize(ClackString path) {
     free(name);
     ClackString result = win_utf8(full);
 #else
-    char *full = realpath(path.data, NULL);
+    ClackCStr cs;
+    if (!clack_cstr_open(&cs, path)) { errno = EINVAL; return clack_str_new(); }
+    char *full = realpath(cs.p, NULL);
+    clack_cstr_close(&cs);
     ClackString result = clack_str_from_cstr(full);
 #endif
     free(full);
@@ -4043,7 +4106,10 @@ bool clack_env_var(ClackString key, ClackString *out) {
     if (out && value) *out = win_utf8(value);
     free(name);
 #else
-    const char *value = getenv(key.data);
+    ClackCStr cs;
+    if (!clack_cstr_open(&cs, key)) return false;
+    const char *value = getenv(cs.p);
+    clack_cstr_close(&cs);
     if (out && value) *out = clack_str_from_cstr(value);
 #endif
     return value != NULL;
@@ -4057,7 +4123,14 @@ void clack_env_set_var(ClackString key, ClackString val) {
     free(name);
     free(value);
 #else
-    setenv(key.data, c_str(val), 1);
+    ClackCStr k_c, v_c;
+    if (clack_cstr_open(&k_c, key)) {
+        if (clack_cstr_open(&v_c, val)) {
+            setenv(k_c.p, v_c.p, 1);
+            clack_cstr_close(&v_c);
+        }
+        clack_cstr_close(&k_c);
+    }
 #endif
 }
 
@@ -4187,9 +4260,17 @@ static int run_shell(const char *cmd) {
 
 static void run_child(ClackString program, ClackVec args, ClackString cwd,
                       int64_t timeout_ms, ClackCmdOutput *r) {
+    ClackCStr prog_c, cwd_c;
+    clack_cstr_open(&prog_c, program);
+    clack_cstr_open(&cwd_c, cwd);
+    ClackCStr arg_stack[16];
+    ClackCStr *arg_cs = args.len <= 16 ? arg_stack : clack_alloc(size_mul(args.len, sizeof *arg_cs));
     char **argv = clack_calloc(size_add(args.len, 2), sizeof *argv);
-    argv[0] = program.data;
-    for (size_t i = 0; i < args.len; ++i) argv[i + 1] = (char *)c_str(((ClackString *)args.data)[i]);
+    argv[0] = (char *)prog_c.p;
+    for (size_t i = 0; i < args.len; ++i) {
+        clack_cstr_open(&arg_cs[i], ((ClackString *)args.data)[i]);
+        argv[i + 1] = (char *)arg_cs[i].p;
+    }
     int pipes[3][2];
     int made = 0;
     bool stoppable = clack_stoppable();
@@ -4205,7 +4286,7 @@ static void run_child(ClackString program, ClackVec args, ClackString cwd,
         if (timed) (void)setpgid(0, 0);
         child_signals();
         if (dup2(pipes[0][1], STDOUT_FILENO) >= 0 && dup2(pipes[1][1], STDERR_FILENO) >= 0 &&
-            (!cwd.len || chdir(cwd.data) == 0)) {
+            (!cwd.len || chdir(cwd_c.p) == 0)) {
             /* No PATH search is needed for batch workers. Preserve execvp's
              * script fallback for executable files without a shebang. */
             if (argv[0][0] == '/') execv(argv[0], argv);
@@ -4218,6 +4299,10 @@ static void run_child(ClackString program, ClackVec args, ClackString cwd,
     int saved = errno;
     atomic_flag_clear(&launch_lock);
     free(argv);
+    for (size_t i = 0; i < args.len; ++i) clack_cstr_close(&arg_cs[i]);
+    if (arg_cs != arg_stack) free(arg_cs);
+    clack_cstr_close(&cwd_c);
+    clack_cstr_close(&prog_c);
     for (int i = 0; i < made; ++i) close(pipes[i][1]);
     if (child < 0) {
         for (int i = 0; i < made; ++i) close(pipes[i][0]);
@@ -4422,7 +4507,11 @@ int64_t clack_proc_shell(ClackString cmd) {
     free(line);
     return rc;
 #else
-    return exit_status(run_shell(c_str(cmd)));
+    ClackCStr cs;
+    if (!clack_cstr_open(&cs, cmd)) return -1;
+    int64_t rc = exit_status(run_shell(cs.p));
+    clack_cstr_close(&cs);
+    return rc;
 #endif
 }
 
@@ -4921,6 +5010,7 @@ typedef struct ClackPipeProc {
 } ClackPipeProc;
 
 static ClackPipeProc g_pipe_procs[CLACK_MAX_PIPE_PROCS];
+static atomic_flag pipe_slots = ATOMIC_FLAG_INIT;
 
 static ClackPipeProc *pipe_proc_get(int64_t handle) {
     if (handle < 1 || handle > CLACK_MAX_PIPE_PROCS) return NULL;
@@ -4928,23 +5018,66 @@ static ClackPipeProc *pipe_proc_get(int64_t handle) {
     return p->used ? p : NULL;
 }
 
+static void pipe_slot_release(ClackPipeProc *p) {
+    free(p->buf);
+    while (atomic_flag_test_and_set(&pipe_slots)) sched_yield();
+    memset(p, 0, sizeof(*p));
+    p->stdin_fd = p->stdout_fd = -1;
+    atomic_flag_clear(&pipe_slots);
+}
+
 int64_t clack_proc_pipe_spawn(ClackString program, ClackVec args, ClackString cwd) {
-    if (!program.data || !program.len) return -1;
-    int slot = -1;
-    static atomic_flag slots = ATOMIC_FLAG_INIT;
-    while (atomic_flag_test_and_set(&slots)) sched_yield();
-    for (int i = 0; i < CLACK_MAX_PIPE_PROCS; ++i) {
-        if (!g_pipe_procs[i].used) { slot = i; g_pipe_procs[i].used = true; g_pipe_procs[i].stdin_fd = g_pipe_procs[i].stdout_fd = -1; break; }
-    }
-    atomic_flag_clear(&slots);
-    if (slot < 0) return -1;
-    int in_p[2], out_p[2];
+    if (!program.data || !program.len || (args.len && args.elem_size != sizeof(ClackString))) return -1;
+    ClackCStr prog_c, cwd_c;
+    if (!clack_cstr_open(&prog_c, program)) return -1;
+    if (!clack_cstr_open(&cwd_c, cwd)) { clack_cstr_close(&prog_c); return -1; }
     size_t argc = args.len;
-    char **argv = (char **)calloc(argc + 2, sizeof(char *));
-    if (!argv) { g_pipe_procs[slot].used = false; return -1; }
-    argv[0] = program.data;
+    ClackCStr arg_stack[16];
+    ClackCStr *arg_cs = argc <= 16 ? arg_stack : clack_alloc(size_mul(argc, sizeof *arg_cs));
     ClackString *as = (ClackString *)args.data;
-    for (size_t i = 0; i < argc; ++i) argv[i + 1] = as[i].data ? as[i].data : "";
+    size_t opened = 0;
+    bool args_ok = true;
+    for (; opened < argc; ++opened) {
+        if (!clack_cstr_open(&arg_cs[opened], as[opened])) { args_ok = false; break; }
+    }
+    if (!args_ok) {
+        for (size_t i = 0; i < opened; ++i) clack_cstr_close(&arg_cs[i]);
+        if (arg_cs != arg_stack) free(arg_cs);
+        clack_cstr_close(&cwd_c);
+        clack_cstr_close(&prog_c);
+        return -1;
+    }
+    int slot = -1;
+    while (atomic_flag_test_and_set(&pipe_slots)) sched_yield();
+    for (int i = 0; i < CLACK_MAX_PIPE_PROCS; ++i) {
+        if (!g_pipe_procs[i].used) {
+            memset(&g_pipe_procs[i], 0, sizeof g_pipe_procs[i]);
+            g_pipe_procs[i].used = true;
+            g_pipe_procs[i].stdin_fd = g_pipe_procs[i].stdout_fd = -1;
+            slot = i;
+            break;
+        }
+    }
+    atomic_flag_clear(&pipe_slots);
+    if (slot < 0) {
+        for (size_t i = 0; i < argc; ++i) clack_cstr_close(&arg_cs[i]);
+        if (arg_cs != arg_stack) free(arg_cs);
+        clack_cstr_close(&cwd_c);
+        clack_cstr_close(&prog_c);
+        return -1;
+    }
+    int in_p[2], out_p[2];
+    char **argv = (char **)calloc(argc + 2, sizeof(char *));
+    if (!argv) {
+        for (size_t i = 0; i < argc; ++i) clack_cstr_close(&arg_cs[i]);
+        if (arg_cs != arg_stack) free(arg_cs);
+        clack_cstr_close(&cwd_c);
+        clack_cstr_close(&prog_c);
+        pipe_slot_release(&g_pipe_procs[slot]);
+        return -1;
+    }
+    argv[0] = (char *)prog_c.p;
+    for (size_t i = 0; i < argc; ++i) argv[i + 1] = (char *)arg_cs[i].p;
     argv[argc + 1] = NULL;
     fflush(NULL);
     /* As in run_child: a program that is started meanwhile must not inherit these, or the end of the input never comes. */
@@ -4954,7 +5087,11 @@ int64_t clack_proc_pipe_spawn(ClackString program, ClackVec args, ClackString cw
         atomic_flag_clear(&launch_lock);
         if (in_made) { close(in_p[0]); close(in_p[1]); }
         free(argv);
-        g_pipe_procs[slot].used = false;
+        for (size_t i = 0; i < argc; ++i) clack_cstr_close(&arg_cs[i]);
+        if (arg_cs != arg_stack) free(arg_cs);
+        clack_cstr_close(&cwd_c);
+        clack_cstr_close(&prog_c);
+        pipe_slot_release(&g_pipe_procs[slot]);
         return -1;
     }
     pid_t pid = fork();
@@ -4965,20 +5102,22 @@ int64_t clack_proc_pipe_spawn(ClackString program, ClackVec args, ClackString cw
         dup2(in_p[0], STDIN_FILENO);
         dup2(out_p[1], STDOUT_FILENO);
         close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
-        if (cwd.data && cwd.len > 0) {
-            if (chdir(cwd.data) != 0) _exit(126);
+        if (cwd.len > 0) {
+            if (chdir(cwd_c.p) != 0) _exit(126);
         }
-        execvp(program.data, argv);
+        execvp(prog_c.p, argv);
         _exit(errno == ENOENT ? 127 : 126);
     }
     free(argv);
+    for (size_t i = 0; i < argc; ++i) clack_cstr_close(&arg_cs[i]);
+    if (arg_cs != arg_stack) free(arg_cs);
+    clack_cstr_close(&cwd_c);
+    clack_cstr_close(&prog_c);
     close(in_p[0]);
     close(out_p[1]);
-    if (pid < 0) { close(in_p[1]); close(out_p[0]); g_pipe_procs[slot].used = false; return -1; }
+    if (pid < 0) { close(in_p[1]); close(out_p[0]); pipe_slot_release(&g_pipe_procs[slot]); return -1; }
     fcntl(out_p[0], F_SETFL, fcntl(out_p[0], F_GETFL, 0) | O_NONBLOCK);
     ClackPipeProc *p = &g_pipe_procs[slot];
-    memset(p, 0, sizeof(*p));
-    p->used = true;
     p->pid = pid;
     p->stdin_fd = in_p[1];
     p->stdout_fd = out_p[0];
@@ -5004,7 +5143,7 @@ bool clack_proc_pipe_read_line(int64_t handle, int64_t timeout_ms, ClackString *
     *out = clack_str_new();
     ClackPipeProc *p = pipe_proc_get(handle);
     if (!p || p->stdout_fd < 0) return false;
-    int64_t deadline = timeout_ms > 0 ? clack_time_monotonic_ns() + timeout_ms * 1000000LL : 0;
+    int64_t start = timeout_ms > 0 ? clack_time_monotonic_ns() : 0;
     for (;;) {
         if (p->buf_len > 0) {
             char *nl = (char *)memchr(p->buf, '\n', p->buf_len);
@@ -5032,10 +5171,9 @@ bool clack_proc_pipe_read_line(int64_t handle, int64_t timeout_ms, ClackString *
         int wait_ms = -1;
         if (timeout_ms == 0) wait_ms = 0;
         else if (timeout_ms > 0) {
-            int64_t rem_ns = deadline - clack_time_monotonic_ns();
-            if (rem_ns <= 0) return false;
-            wait_ms = (int)(rem_ns / 1000000LL);
-            if (wait_ms < 1) wait_ms = 1;
+            int64_t left = timeout_ms - (clack_time_monotonic_ns() - start) / 1000000LL;
+            if (left <= 0) return false;
+            wait_ms = left > INT_MAX ? INT_MAX : (int)left;
         }
         struct pollfd pfd;
         pfd.fd = p->stdout_fd;
@@ -5078,15 +5216,24 @@ int64_t clack_proc_pipe_wait(int64_t handle) {
     if (p->stdin_fd >= 0) { close(p->stdin_fd); p->stdin_fd = -1; }
     if (p->stdout_fd >= 0) { close(p->stdout_fd); p->stdout_fd = -1; }
     int status = 0;
+    bool stopped = false;
     if (clack_stoppable()) {
         pid_t done;
         while (!(done = waitpid(p->pid, &status, WNOHANG)) || (done < 0 && errno == EINTR)) {
-            if (clack_stopped()) return -1;
+            if (clack_stopped()) {
+                stopped = true;
+                if (p->pid > 0) {
+                    if (getpgid(p->pid) == p->pid) kill(-p->pid, SIGKILL);
+                    kill(p->pid, SIGKILL);
+                    while (waitpid(p->pid, &status, 0) < 0 && errno == EINTR) {}
+                }
+                break;
+            }
             clack_stop_ops->nap(5);
         }
     } else while (waitpid(p->pid, &status, 0) < 0 && errno == EINTR) {}
-    free(p->buf);
-    memset(p, 0, sizeof(*p));
+    pipe_slot_release(p);
+    if (stopped) return -1;
     return WIFEXITED(status) ? (int64_t)WEXITSTATUS(status) : (WIFSIGNALED(status) ? (int64_t)(128 + WTERMSIG(status)) : -1);
 }
 

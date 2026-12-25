@@ -61,15 +61,18 @@ static bool connect_timed(int fd, const struct addrinfo *addr, int64_t start, in
 }
 
 static int tcp_socket(ClackString host, int64_t port, bool server, int64_t timeout_ms) {
-    if (port < 0 || port > 65535 || (!server && !host.len) ||
-        (host.len && (!host.data || memchr(host.data, 0, host.len)))) return -1;
+    if (port < 0 || port > 65535 || (!server && !host.len)) return -1;
+    ClackCStr host_c;
+    if (!clack_cstr_open(&host_c, host)) return -1;
     char service[6];
     snprintf(service, sizeof service, "%u", (unsigned)port);
     struct addrinfo hints = {0}, *list;
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_NUMERICSERV | (server ? AI_PASSIVE : 0);
-    if (getaddrinfo(host.len ? host.data : NULL, service, &hints, &list)) return -1;
+    int gai = getaddrinfo(host.len ? host_c.p : NULL, service, &hints, &list);
+    clack_cstr_close(&host_c);
+    if (gai) return -1;
     int fd = -1;
     int64_t start = clack_time_monotonic_ns();
     for (struct addrinfo *a = list; a; a = a->ai_next) {

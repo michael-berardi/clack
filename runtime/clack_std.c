@@ -223,8 +223,9 @@ ClackVec clack_std_pure_path_ancestors(ClackString p) {
 }
 
 /* ---- how things are shown ---- */
-static size_t digits(char *out, uint64_t whole, uint64_t part, unsigned width, int64_t most) {  /* whole.part, `width` digits after the point */
+static void digits(ClackString *out, uint64_t whole, uint64_t part, unsigned width, int64_t most) {  /* whole.part, `width` digits after the point */
     char tail[24];
+    bool carry = false;
     if (most >= 0 && (uint64_t)most < width) {  /* the last one kept is rounded */
         uint64_t cut = 1;
         for (unsigned i = (unsigned)most; i < width; ++i) cut *= 10;
@@ -233,37 +234,51 @@ static size_t digits(char *out, uint64_t whole, uint64_t part, unsigned width, i
         if (rest * 2 > cut || (rest * 2 == cut && (most ? part & 1 : whole & 1))) ++part;
         uint64_t limit = 1;
         for (int64_t i = 0; i < most; ++i) limit *= 10;
-        if (part >= limit) { part -= limit; ++whole; }
+        if (part >= limit) {
+            part -= limit;
+            if (whole == UINT64_MAX) carry = true;
+            else ++whole;
+        }
         width = (unsigned)most;
     }
-    int n = snprintf(out, 48, "%llu", (unsigned long long)whole);
+    if (carry) clack_str_push_len(out, "18446744073709551616", 20);
+    else clack_str_push_u64(out, whole);
     if (!width || (most < 0 && !part)) {
-        if (most > 0) { out[n++] = '.'; for (int64_t i = 0; i < most && n < 60; ++i) out[n++] = '0'; }
-        return (size_t)n;
+        if (most > 0) {
+            clack_str_push_char(out, '.');
+            for (int64_t i = 0; i < most; ++i) clack_str_push_char(out, '0');
+        }
+        return;
     }
     snprintf(tail, sizeof tail, "%0*llu", (int)width, (unsigned long long)part);
     size_t t = strlen(tail);
     if (most < 0) while (t && tail[t - 1] == '0') --t;
-    out[n++] = '.';
-    memcpy(out + n, tail, t); n += (int)t;
-    for (int64_t i = (int64_t)t; i < most && n < 60; ++i) out[n++] = '0';
-    return (size_t)n;
+    clack_str_push_char(out, '.');
+    clack_str_push_len(out, tail, t);
+    for (int64_t i = (int64_t)t; i < most; ++i) clack_str_push_char(out, '0');
 }
 static ClackString duration(uint64_t secs, uint32_t nanos, int64_t most) {
-    char b[80]; size_t n; const char *unit;
-    if (secs) { n = digits(b, secs, nanos, 9, most); unit = "s"; }
-    else if (nanos >= 1000000) { n = digits(b, nanos / 1000000, nanos % 1000000, 6, most); unit = "ms"; }
-    else if (nanos >= 1000) { n = digits(b, nanos / 1000, nanos % 1000, 3, most); unit = "\xC2\xB5s"; }
-    else { n = digits(b, nanos, 0, 0, most); unit = "ns"; }
-    memcpy(b + n, unit, strlen(unit) + 1);
-    return clack_str_from_cstr(b);
+    ClackString out = clack_str_new();
+    const char *unit;
+    if (secs) { digits(&out, secs, nanos, 9, most); unit = "s"; }
+    else if (nanos >= 1000000) { digits(&out, nanos / 1000000, nanos % 1000000, 6, most); unit = "ms"; }
+    else if (nanos >= 1000) { digits(&out, nanos / 1000, nanos % 1000, 3, most); unit = "\xC2\xB5s"; }
+    else { digits(&out, nanos, 0, 0, most); unit = "ns"; }
+    clack_str_push_cstr(&out, unit);
+    return out;
 }
 ClackString clack_std_pure_duration(uint64_t secs, uint32_t nanos) { return duration(secs, nanos, -1); }
 /* `{:.2?}` */
 ClackString clack_std_pure_duration_as(uint64_t secs, uint32_t nanos, ClackString spec) {
     int64_t most = -1;
-    for (size_t i = 0; i < spec.len; ++i) if (spec.data[i] == '.') { most = 0; while (++i < spec.len && spec.data[i] >= '0' && spec.data[i] <= '9') most = most * 10 + spec.data[i] - '0'; }
-    return duration(secs, nanos, most > 20 ? 20 : most);
+    for (size_t i = 0; i < spec.len; ++i) if (spec.data[i] == '.') {
+        most = 0;
+        while (++i < spec.len && spec.data[i] >= '0' && spec.data[i] <= '9') {
+            if (most < 65536) most = most * 10 + (spec.data[i] - '0');
+        }
+        if (most > 65536) most = 65536;
+    }
+    return duration(secs, nanos, most);
 }
 
 size_t clack_std_pure_until(ClackVec *from, size_t at, size_t to, uint8_t end, ClackVec *out) {
@@ -345,15 +360,8 @@ extern char **environ;
 
 #define FAIL (-(int64_t)errno)
 static bool has_nul(ClackString s) { return s.len && memchr(s.data, 0, s.len); }
-/* The bytes with a NUL after them. Those of a part of another text have none of their own. */
-static char *path(ClackString s, char *room, size_t size) {
-    char *to = s.len < size ? room : clack_alloc(s.len + 1);
-    if (s.len) memcpy(to, s.data, s.len);
-    to[s.len] = 0;
-    return to;
-}
-#define PATH(name, s) char name##_room[1024]; if (has_nul(s)) return HAS_NUL; char *name = path(s, name##_room, sizeof name##_room)
-#define DONE(name) do { int e_ = errno; if (name != name##_room) clack_free(name); errno = e_; } while (0)
+#define PATH(name, s) ClackCStr name##_cs; if (!clack_cstr_open(&name##_cs, s)) return HAS_NUL; const char *name = name##_cs.p
+#define DONE(name) clack_cstr_close(&name##_cs)
 
 ClackString clack_std_pure_errno_text(int64_t code) {
     char b[256];
@@ -537,22 +545,35 @@ int64_t clack_std_fd_set(int64_t h, int64_t what, int64_t a, int64_t b) {
 }
 
 /* ---- a buffer before a file ---- */
-typedef struct { atomic_long users; int64_t h; size_t room, from, to; uint8_t *data; } Buf;
+typedef struct { atomic_long users; int64_t h; size_t room, from, to; uint8_t *data; bool shared; } Buf;
 int64_t clack_std_buf_keep(int64_t b);
 void clack_std_buf_drop(int64_t h);
 static Buf *buf_of(int64_t b) { return (Buf *)(intptr_t)b; }
 /* Whoever reads the standard input shares one buffer: what one of them has read ahead is there for the next. */
 static _Atomic(Buf *) input;
+static pthread_once_t input_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t input_lock;
+static void input_lock_init(void) {
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&input_lock, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
 static int64_t buf_make(int64_t h, int64_t room);
 int64_t clack_std_buf_new(int64_t h, int64_t room, bool writes) {
     (void)writes;
     if (fd_of(h)->fd) return buf_make(h, room);
-    Buf *b = atomic_load(&input);
+    pthread_once(&input_once, input_lock_init);
+    pthread_mutex_lock(&input_lock);
+    Buf *b = atomic_load_explicit(&input, memory_order_relaxed);
     if (!b) {
-        Buf *mine = buf_of(buf_make(h, room));
-        if (atomic_compare_exchange_strong(&input, &b, mine)) b = mine; else clack_std_buf_drop((int64_t)(intptr_t)mine);
+        b = buf_of(buf_make(h, room));
+        b->shared = true;
+        atomic_store_explicit(&input, b, memory_order_relaxed);
     }
-    return clack_std_buf_keep((int64_t)(intptr_t)b);
+    atomic_fetch_add_explicit(&b->users, 1, memory_order_relaxed);
+    return (int64_t)(intptr_t)b;
 }
 static int64_t buf_make(int64_t h, int64_t room) {
     Buf *b = clack_calloc(1, sizeof *b);
@@ -560,15 +581,25 @@ static int64_t buf_make(int64_t h, int64_t room) {
     b->h = clack_std_fd_keep(h); b->room = room > 0 ? (size_t)room : 8192; b->data = clack_alloc(b->room);
     return (int64_t)(intptr_t)b;
 }
-int64_t clack_std_buf_keep(int64_t b) { if (b) atomic_fetch_add_explicit(&buf_of(b)->users, 1, memory_order_relaxed); return b; }
+int64_t clack_std_buf_keep(int64_t b) {
+    if (!b) return 0;
+    if (buf_of(b)->shared) pthread_mutex_lock(&input_lock);
+    atomic_fetch_add_explicit(&buf_of(b)->users, 1, memory_order_relaxed);
+    return b;
+}
 void clack_std_buf_drop(int64_t h) {
-    if (!h || atomic_fetch_sub_explicit(&buf_of(h)->users, 1, memory_order_acq_rel) != 1) return;
-    clack_std_fd_drop(buf_of(h)->h);
-    clack_free(buf_of(h)->data); clack_free(buf_of(h));
+    if (!h) return;
+    Buf *b = buf_of(h);
+    bool shared = b->shared;
+    long prev = atomic_fetch_sub_explicit(&b->users, 1, memory_order_acq_rel);
+    if (shared) pthread_mutex_unlock(&input_lock);
+    if (prev != 1) return;
+    clack_std_fd_drop(b->h);
+    clack_free(b->data); clack_free(b);
 }
 static int64_t more(Buf *b) {  /* 0 at the end */
     if (b->from < b->to) return 1;
-    int64_t r = read_some(fd_of(b->h)->fd, b->data, b->room);
+    int64_t r = get(fd_of(b->h), b->data, b->room);
     b->from = 0; b->to = r > 0 ? (size_t)r : 0;
     return r;
 }
@@ -691,11 +722,21 @@ static int64_t make_all(char *at, mode_t mode) {
     return -(int64_t)e;
 }
 int64_t clack_std_fs_mkdir(ClackString p, int64_t mode, bool all) {
-    PATH(at, p);
-    size_t n = strlen(at);
-    while (all && n > 1 && at[n - 1] == '/') at[--n] = 0;
-    int64_t r = all ? make_all(at, (mode_t)mode) : mkdir(at, (mode_t)mode) < 0 ? FAIL : 0;
-    DONE(at);
+    if (!all) {
+        PATH(at, p);
+        int64_t r = mkdir(at, (mode_t)mode) < 0 ? FAIL : 0;
+        DONE(at);
+        return r;
+    }
+    if (has_nul(p)) return HAS_NUL;
+    while (p.len > 1 && p.data[p.len - 1] == '/') --p.len;
+    p.cap = 0;
+    ClackCStr at_cs;
+    if (!clack_cstr_open(&at_cs, p)) return HAS_NUL;
+    char *at = at_cs.heap ? at_cs.heap : at_cs.room;
+    if (!p.len) at[0] = 0;
+    int64_t r = make_all(at, (mode_t)mode);
+    clack_cstr_close(&at_cs);
     return r;
 }
 /* Goes by the open directory, never by the path again: nobody can put a link in the way. */
@@ -817,26 +858,26 @@ ClackVec clack_std_fs_list(ClackString p, int64_t *e) { ClackVec out = clack_vec
 /* ---- the environment ---- */
 static pthread_rwlock_t env_lock = PTHREAD_RWLOCK_INITIALIZER;
 ClackString clack_std_env_get(ClackString k, bool *ok) {
-    char room[256], *name;
+    ClackCStr name;
     ClackString out = none();
     *ok = false;
-    if (has_nul(k)) return out;
-    name = path(k, room, sizeof room);
+    if (!clack_cstr_open(&name, k)) return out;
     pthread_rwlock_rdlock(&env_lock);
-    const char *v = getenv(name);
+    const char *v = getenv(name.p);
     if (v) { *ok = true; out = clack_str_from_cstr(v); }
     pthread_rwlock_unlock(&env_lock);
-    if (name != room) clack_free(name);
+    clack_cstr_close(&name);
     return out;
 }
 void clack_std_env_put(ClackString k, ClackString v, bool there) {
-    if (!k.len || has_nul(k) || has_nul(v) || memchr(k.data, '=', k.len)) clack_panic("failed to set or remove an environment variable: Invalid argument", "std/env", 0);
-    char a[256], b[1024], *name = path(k, a, sizeof a), *value = path(v, b, sizeof b);
+    ClackCStr name, value;
+    if (!k.len || memchr(k.data, '=', k.len) || !clack_cstr_open(&name, k)) clack_panic("failed to set or remove an environment variable: Invalid argument", "std/env", 0);
+    if (!clack_cstr_open(&value, v)) { clack_cstr_close(&name); clack_panic("failed to set or remove an environment variable: Invalid argument", "std/env", 0); }
     pthread_rwlock_wrlock(&env_lock);
-    if (there) setenv(name, value, 1); else unsetenv(name);
+    if (there) setenv(name.p, value.p, 1); else unsetenv(name.p);
     pthread_rwlock_unlock(&env_lock);
-    if (name != a) clack_free(name);
-    if (value != b) clack_free(value);
+    clack_cstr_close(&value);
+    clack_cstr_close(&name);
 }
 ClackVec clack_std_env_all(void) {
     ClackVec out = clack_vec_new(sizeof(ClackString));
@@ -1110,11 +1151,23 @@ void clack_std_proc_go(int64_t e) {
     _exit(127);
 }
 int64_t clack_std_proc_exec(ClackString program, ClackVec *args, ClackVec *envs, ClackVec *how, ClackString dir) {
-    Plan p; int ours[3], theirs[3];
+    Plan p; int ours[3] = {-1, -1, -1}, theirs[3] = {-1, -1, -1};
     if (!plan(&p, program, args, envs, how, dir)) return HAS_NUL;
     clack_io_flush();
     int64_t r = ways(&p, (int64_t *)(void *)how->data, ours, theirs);
-    if (!r) { become(&p); r = FAIL; }
+    if (!r) {
+        if (p.envp) pthread_rwlock_wrlock(&env_lock);
+        char **saved_env = environ;
+        become(&p);
+        r = FAIL;
+        environ = saved_env;
+        if (p.envp) pthread_rwlock_unlock(&env_lock);
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (theirs[i] >= 0) close(theirs[i]);
+        if (ours[i] >= 0) close(ours[i]);
+    }
+    plan_free(&p);
     return r;
 }
 /* Reads both to their ends at the same time, so that neither fills up while the other is waited for. */
@@ -2005,7 +2058,8 @@ int64_t clack_std_pure_find(ClackString s, ClackString what, bool set, size_t fr
     if (set) { for (size_t at = from, n; at < s.len; at += n) { char_in(s, at, &n); if (in_set(s, at, n, what)) { *len = n; return (int64_t)at; } } return -1; }
     *len = what.len;
     if (!what.len) { size_t n = 0; if (from < s.len) char_in(s, from, &n); return from <= s.len ? (int64_t)from : -1; }
-    for (const char *p = s.data + from, *end = s.data + s.len; from <= s.len && (size_t)(end - p) >= what.len; p++) {
+    if (from > s.len) return -1;
+    for (const char *p = s.data + from, *end = s.data + s.len; (size_t)(end - p) >= what.len; p++) {
         p = memchr(p, what.data[0], (size_t)(end - p) - what.len + 1);
         if (!p) break;
         if (!memcmp(p, what.data, what.len)) return p - s.data;

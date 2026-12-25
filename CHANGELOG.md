@@ -136,6 +136,17 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - A build was answered from the cache after a file read by `include_str!` had changed.
 - Two functions with a `use std::{..}` each were refused when the two lists ended alike.
 - `clack cache gc` during a build could take away the runtime that the build was about to link (`no such file or directory: ..libclack_rt.a`). It waits for the builds that use the cache now, and leaves the programs that `clack run` has started.
+- Concurrent map hashing on program startup waits until the SipHash seed is ready, so threads never race on the seed or hash with different keys.
+- Concurrent `process::pipe_spawn` calls no longer share a slot, and a stopped task waiting on a pipe child now reaps the child and releases its slot and buffer.
+- `std::io::stdin().lock()` now synchronizes the shared stdin buffer across threads.
+- Passing a trimmed or sliced `&str` to C, filesystem, environment, network or process calls now ends it with a NUL safely without reading past the slice; embedded NUL bytes are still refused.
+- `process::pipe_read_line` with a very large timeout no longer overflows or times out immediately.
+- `i64::MIN % -1` and `i128::MIN % -1` now panic on overflow, as in Rust.
+- JSON Pointer lookup on empty segments (`"/"`, `"/a//b"`) no longer leaks memory.
+- A failed `CommandExt::exec` now restores the process environment, closes temporary pipe descriptors and frees its allocations.
+- `Duration` `{:?}` formatting rounds `Duration::new(u64::MAX, 999_999_999)` to `18446744073709551616s` instead of wrapping to `0s`, handles precisions beyond 20 digits, and avoids overflow on long precision specifiers.
+- `fs::write_atomic` now flushes and syncs the temporary file before renaming it and opens it with `O_CLOEXEC`, and `fs::remove_dir_all` rewinds directories while unlinking.
+- Inserting many keys into a sorted map (such as `serde_json::Map`) is now O(1) amortized instead of rebuilding the hash index on every insert.
 
 ## v0.6.2 (2026-12-23)
 

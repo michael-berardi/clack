@@ -790,6 +790,7 @@ static bool ends_program(CG *g) {
     return g->opt->release_mode && !g->opt->emit_test_runner && g->fn==function(g,"main");
 }
 static void drop(CG *g,Value v) {
+    if (eq(v.type,"ClackCStr")) { if (!g->ending) line(g,"clack_cstr_close(&%s);",v.code); return; }
     if (!managed(g,v.type) || g->ending) return;
     /* What was released is not looked at again: either its scope ends, or a new value takes its place. */
     if (string(v.type)) line(g,"clack_str_drop(&%s);",v.code);
@@ -2345,7 +2346,12 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
         if (fn->body && !fn->is_extern_c && !only_reads(g,fn,i)) v=transfer(g,v);
         Text as=i<fn->param_count?c_param(g,fn,i):NULL;
         if (i>=fn->param_count && (managed(g,v.type) || *v.type=='&')) error(g,e->span,"C takes numbers and addresses after the parameters it names; use `as_ptr()`");
-        if (eq(as,"const char *")) v.code=fmt(g,"clack_c_str(%s, %s)",deref(g,v).code,loc(g,e));
+        if (eq(as,"const char *")) {
+            Text cs=fresh(g); line(g,"ClackCStr %s; const char *%s_p = clack_c_str(&%s, %s, %s);",cs,cs,cs,deref(g,v).code,loc(g,e));
+            Drop *d=arena_alloc(&g->mem,sizeof *d); *d=(Drop){.value=val("ClackCStr",cs),.next=g->drops,.depth=g->indent,.tmp=true}; g->drops=d;
+            if (g->tasks) { d->kept=fmt(g,"cl_panic%d",++g->serial); d->in=g->out; d->from=g->out->len; line(g,"ClackKept %s; clack_keep(cl_panic_at, &%s, &%s, clack_cstr_close_ptr);",d->kept,d->kept,cs); d->to=g->out->len; g->keeps++; }
+            v.code=fmt(g,"%s_p",cs);
+        }
         else if (as && fn->params[i].type->kind==TY_REF) v.code=fmt(g,"(%s)%s.data",as,deref(g,v).code);
         else if (fn->is_extern_c && !fn->body && i<fn->param_count && *v.type=='&' && fn->params[i].type && fn->params[i].type->kind==TY_REF && with_array(g,user_type(g,deref(g,v).type),0)) {
             TypeExpr *of=fn->params[i].type->inner; size_t size,align; bool arrays=false; Value in=deref(g,v);
@@ -2669,13 +2675,16 @@ static Text shows_type(CG *g,Text t,Text way) {
     else if (generic(t,"Map")) {
         Text et=elem(g,t); bool lines=on_lines(g,way);
         show_text(g,"{");
-        line(g,"for (size_t i = 0, n = 0; i < src.used; ++i) {"); g->indent++;
-        line(g,"if (!src.entries[i].key.data) continue;");
+        line(g,"ClackMapEntry **cl_ord = src.sorted && src.dirty ? clack_jw_sorted(&src) : NULL;");
+        line(g,"for (size_t i = 0, n = 0, cl_end = cl_ord ? src.len : src.used; i < cl_end; ++i) {"); g->indent++;
+        line(g,"ClackMapEntry *cl_e = cl_ord ? cl_ord[i] : &src.entries[i];");
+        line(g,"if (!cl_e->key.data) continue;");
         if (lines) line(g,"clack_str_push_str(out, n++ ? CLACK_STR(\"    \", 4) : CLACK_STR(\"\\n    \", 5));");
         else line(g,"if (n++) clack_str_push_str(out, CLACK_STR(\", \", 2));");
-        line(g,"{ ClackString key = clack_str_quoted(src.entries[i].key); clack_str_push_str(out, key); clack_str_drop(&key); }"); show_text(g,": ");
-        show_part(g,et,fmt(g,"(*(%s *)src.entries[i].val)",storage(g,et)),way);
+        line(g,"{ ClackString key = clack_str_quoted(cl_e->key); clack_str_push_str(out, key); clack_str_drop(&key); }"); show_text(g,": ");
+        show_part(g,et,fmt(g,"(*(%s *)cl_e->val)",storage(g,et)),way);
         g->indent--; line(g,"}");
+        line(g,"free(cl_ord);");
         show_text(g,"}");
     } else if (generic(t,"Tuple")) {
         show_text(g,"(");
@@ -4918,11 +4927,15 @@ static Value entries(CG *g,Expr *it,Value m) {
     if (changed || starts(et,"&mut ")) { error(g,it->span,"a loop over a map gives copies of its values; to change them go over m.keys() and use m.insert(..) or m[&key] = .."); return tmp(g,"Vec<i64>","clack_vec_new(8)"); }
     Text one=canon(g,fmt(g,"Tuple<String,%s>",et));
     Value out=tmp(g,fmt(g,"Vec<%s>",one),fmt(g,"clack_vec_with_cap(sizeof(%s), %s.len)",storage(g,one),s));
-    line(g,"for (size_t %s = 0; %s < %s.used; ++%s) if (%s.entries[%s].key.data) {",i,i,s,i,s,i); g->indent++;
+    Text ord=fresh(g),end=fresh(g),ep=fresh(g);
+    line(g,"ClackMapEntry **%s = %s.sorted && %s.dirty ? clack_jw_sorted(&%s) : NULL;",ord,s,s,s);
+    line(g,"for (size_t %s = 0, %s = %s ? %s.len : %s.used; %s < %s; ++%s) {",i,end,ord,s,s,i,end,i); g->indent++;
+    line(g,"ClackMapEntry *%s = %s ? %s[%s] : &%s.entries[%s]; if (!%s->key.data) continue;",ep,ord,ord,i,s,i,ep);
     Drop *mark=g->drops;
-    Text key=duplicate(g,"String",fmt(g,"%s.entries[%s].key",s,i)),held=duplicate(g,et,fmt(g,"(*(%s *)%s.entries[%s].val)",storage(g,et),s,i));
+    Text key=duplicate(g,"String",fmt(g,"%s->key",ep)),held=duplicate(g,et,fmt(g,"(*(%s *)%s->val)",storage(g,et),ep));
     line(g,"((%s *)%s.data)[%s.len++] = (%s){ %s, %s };",storage(g,one),out.code,out.code,storage(g,one),key,held);
     leave(g,mark); g->indent--; line(g,"}");
+    line(g,"free(%s);",ord);
     return out;
 }
 static Value loop_of(CG *g,Expr *e) {
@@ -4940,9 +4953,12 @@ static Value loop_of(CG *g,Expr *e) {
             if (lends && generic(deref(g,v).type,"Map")) {  /* `&` to each key and its value, where they are */
                 if (*v.type=='&') v=pointed(g,v); else if (v.movable || !strpbrk(v.code,"(")) v=deref(g,v); else v=val(v.type,fmt(g,"(*%s)",local_at(g,v)));
                 Text et=elem(g,v.type),i=fresh(g),one=canon(g,fmt(g,"Tuple<&String,&%s>",et));
-                line(g,"for (size_t %s = 0; %s < %s.used; ++%s) if (%s.entries[%s].key.data) {",i,i,v.code,i,v.code,i); g->indent++;
+                Value ord=tmp(g,"Vec<usize>",fmt(g,"clack_map_order(&%s)",v.code));
+                Text end=fresh(g),ep=fresh(g);
+                line(g,"for (size_t %s = 0, %s = %s.data ? %s.len : %s.used; %s < %s; ++%s) {",i,end,ord.code,ord.code,v.code,i,end,i); g->indent++;
+                line(g,"ClackMapEntry *%s = %s.data ? ((ClackMapEntry **)%s.data)[%s] : &%s.entries[%s]; if (!%s->key.data) continue;",ep,ord.code,ord.code,i,v.code,i,ep);
                 g->loop_mark=g->drops;
-                let_var(g,e->for_var,val(one,fmt(g,"((%s){ &%s.entries[%s].key, (%s *)%s.entries[%s].val })",storage(g,one),v.code,i,storage(g,et),v.code,i)));
+                let_var(g,e->for_var,val(one,fmt(g,"((%s){ &%s->key, (%s *)%s->val })",storage(g,one),ep,storage(g,et),ep)));
                 rounds(g,e,scope,dead); g->loop_mark=outer; leave(g,mark); return unit();
             }
             if ((lends || (e->each_lent && !v.movable && *elem(g,deref(g,v).type)=='&')) && generic(deref(g,v).type,"Vec")) {  /* `&` to each element */
@@ -5298,7 +5314,12 @@ static Value expr_here(CG *g,Expr *e,Text want) {
         if (e->cast_type && e->cast_type->raw && (*x.type=='&' || string(x.type))) {  /* where C finds the value, the elements of a list or a text */
             if (!e->handed) error(g,e->span,"the address of a value can only be handed to a C function, right where it is called");
             Value of=deref(g,x);
-            if (string(of.type)) return val("usize",fmt(g,"((size_t)clack_c_str(%s, %s))",of.code,loc(g,e)));
+            if (string(of.type)) {
+                Text cs=fresh(g); line(g,"ClackCStr %s; const char *%s_p = clack_c_str(&%s, %s, %s);",cs,cs,cs,of.code,loc(g,e));
+                Drop *d=arena_alloc(&g->mem,sizeof *d); *d=(Drop){.value=val("ClackCStr",cs),.next=g->drops,.depth=g->indent,.tmp=true}; g->drops=d;
+                if (g->tasks) { d->kept=fmt(g,"cl_panic%d",++g->serial); d->in=g->out; d->from=g->out->len; line(g,"ClackKept %s; clack_keep(cl_panic_at, &%s, &%s, clack_cstr_close_ptr);",d->kept,d->kept,cs); d->to=g->out->len; g->keeps++; }
+                return val("usize",fmt(g,"((size_t)%s_p)",cs));
+            }
             if (with_array(g,user_type(g,of.type),0)) error(g,e->span,fmt(g,"%s has an array in it, which C has in another place: declare the C function with `&mut %s`",of.type,of.type));
             return val("usize",eq(of.type,"Vec") || generic(of.type,"Vec") || *of.type=='['?fmt(g,"((size_t)%s.data)",of.code):fmt(g,"((size_t)%s)",x.code));
         }
