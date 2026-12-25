@@ -762,19 +762,22 @@ static bool renewed(const bool *other,Arena *a) {
         const char *path=str(&was,o->path); SourceFile sf={.path=(char *)path}; TokenList tokens={0};
         sf.data=clack_read_file_all(path,&sf.len); if (!sf.data) { ok=false; break; }
         size_t dot=strlen(path); sf.is_rust_dialect=dot>3 && eq(path+dot-3,".rs");
-        ok=clack_lex(a,&sf,sf.is_rust_dialect,&tokens,&d); int id=ok?split(&now,&sf,&tokens):NONE; ok=ok && !broken; clack_token_list_free(&tokens); free(sf.data);
-        if (!ok) break;
+        ok=clack_lex(a,&sf,sf.is_rust_dialect,&tokens,&d); int id=ok?split(&now,&sf,&tokens):NONE; ok=ok && !broken;
+        if (!ok) { clack_token_list_free(&tokens); free(sf.data); break; }
         now.files.v[id].mod=o->mod;
         int cap=64; while (cap<(int)o->count*2) cap*=2; int32_t *by_key=malloc(sizeof(int32_t)*(size_t)cap); if (!by_key) exit(1); for (int i=0;i<cap;i++) by_key[i]=NONE;
         for (uint32_t i=o->first;i<o->first+o->count;i++) { int at=(int)(was.entries.v[i].key&(uint64_t)(cap-1)); while (by_key[at]>=0) at=(at+1)&(cap-1); by_key[at]=(int32_t)i; }
-        const Filed *n=&now.files.v[id];
+        const Filed *n=&now.files.v[id]; bool unseen=false;  /* an edit in what is not built: only the parser looks at it */
         for (uint32_t i=n->first;i<n->first+n->count;i++) {
             Entry *e=&now.entries.v[i]; int at=(int)(e->key&(uint64_t)(cap-1)); while (by_key[at]>=0 && was.entries.v[by_key[at]].key!=e->key) at=(at+1)&(cap-1);
-            if (by_key[at]<0) continue;
+            if (by_key[at]<0) { unseen|=!built(&now,(int)i); continue; }
             const Entry *old=&was.entries.v[by_key[at]]; after[by_key[at]]=(int32_t)i;
+            unseen|=(old->head!=e->head || old->body!=e->body) && !built(&now,(int)i);
             e->facts=old->facts; e->params=old->params; e->effects=old->effects; e->flags|=old->flags&(FACTS|STORES|STOPS); e->gives_to=old->gives_to; e->gives_count=old->gives_count; e->stays=old->stays;
         }
         free(by_key);
+        if (unseen) { DiagList says; diag_init(&says); clack_parse(a,&tokens,0,"part",&says); if (says.count) { broken_at(); ok=false; } diag_free(&says); }
+        clack_token_list_free(&tokens); free(sf.data);
     }
     diag_free(&d);
     if (ok) {

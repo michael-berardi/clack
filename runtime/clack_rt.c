@@ -2313,6 +2313,7 @@ typedef struct { ClackJsonArena *arena; size_t cap; } JsonBlock;
 struct ClackJsonArena {
     unsigned char *cursor;   /* values come from here on, texts from the end */
     size_t left, next;       /* `next`: the size of the slab after this one */
+    size_t size;             /* of all slabs */
     JsonSlab *extra;
     bool mixed;              /* something in it is alone, and is to be freed on its own */
     JsonBlock none;          /* of the lists and objects in it that are empty */
@@ -2324,7 +2325,7 @@ typedef struct { JsonKey key; ClackJson *val; } JsonPair;
 static ClackJsonArena *json_arena_new(size_t size) {
     unsigned char *data = clack_alloc(size);
     ClackJsonArena *a = (ClackJsonArena *)(void *)data;
-    *a = (ClackJsonArena){data + sizeof *a, size - sizeof *a, size * 4, NULL, false, {a, 0}};
+    *a = (ClackJsonArena){data + sizeof *a, size - sizeof *a, size * 4, size, NULL, false, {a, 0}};
     return a;
 }
 static __attribute__((noinline)) void json_arena_extend(ClackJsonArena *a, size_t need) {
@@ -2335,6 +2336,7 @@ static __attribute__((noinline)) void json_arena_extend(ClackJsonArena *a, size_
     unsigned char *data = clack_alloc(bytes);
     JsonSlab *slab = (JsonSlab *)(void *)data;
     slab->next = a->extra; a->extra = slab;
+    a->size += bytes;
     a->cursor = data + sizeof *slab;
     a->left = bytes - sizeof *slab;
 }
@@ -3140,12 +3142,20 @@ static char *json_write(JsonOutput *out, char *to, const ClackJson *v, JsonStyle
     return to;
 }
 
+/* About how long the text of a value is that was read in one piece: a third of what it takes up. What is asked for and not written to costs
+ * nothing, and what is written once does not have to move. */
+static size_t json_guess(const ClackJson *v) {
+    ClackJsonArena *a = v && v->root ? json_arena(v) : NULL;
+    return a && a->size > 65536 ? a->size / 3 : 0;
+}
 static ClackString json_output(const ClackJson *v, JsonStyle style) {
     JsonOutput out;
+    size_t guess = json_guess(v);
     out.data = out.local;
     out.end = out.local + sizeof out.local - JSON_SPARE;
-    char *to = json_room(&out, json_write(&out, out.local, v, style, 0), 0);
+    char *to = json_room(&out, json_write(&out, guess ? json_more(&out, out.local, guess) : out.local, v, style, 0), 0);
     size_t len = (size_t)(to - out.data);
+    if (guess && len < guess / 2) { out.data = clack_realloc(out.data, len + JSON_SPARE); out.end = out.data + len; to = out.data + len; }
     if (out.data == out.local) return clack_str_from_len(out.data, len);
     *to = 0;
     return (ClackString){out.data, len, (size_t)(out.end - out.data) + JSON_SPARE - 1};
