@@ -29,6 +29,10 @@ fn main() {
     let out = Command::new(&bat).args(["one", "two & three"]).output().unwrap();
     println!("batch {:?} {:?}", out.status.code(), String::from_utf8_lossy(&out.stdout));
     println!("batch {:?}", Command::new(&bat).arg("a\nb").output().map(|_| ()).map_err(|e| (e.kind(), e.to_string())));
+    // The system drops a dot at the end of a name, so this is the same batch file, whose arguments are written for cmd.exe. No name has a quote.
+    let out = Command::new(format!("{}.", bat.display())).args(["\"&echo bad", "x"]).output().unwrap();
+    println!("batch. {:?} {:?}", out.status.code(), String::from_utf8_lossy(&out.stdout));
+    println!("batch\" {:?}", Command::new("C:\\none\" & echo bad & rem \".bat").output().map(|_| ()).map_err(|e| (e.kind(), e.to_string())));
     std::fs::remove_file(&bat).unwrap();
 
     let out = Command::new(&me).arg("env").env("Mixed_Case", "1").env("MIXED_case", "2").current_dir("C:\\windows").output().unwrap();

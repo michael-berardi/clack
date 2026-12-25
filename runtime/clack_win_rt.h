@@ -112,6 +112,15 @@ static wchar_t *place_of(int what) {
         clack_free(w);
     }
 }
+/* A batch file, as the system sees it: it drops dots and spaces at the end of a name, so `x.bat. ` is one. NULL: it is none. clack_free() */
+static wchar_t *batch_file(const wchar_t *exe) {
+    DWORD room = wcsncmp(exe, L"\\\\?\\", 4) ? GetFullPathNameW(exe, 0, NULL, NULL) : 0; size_t n = wcslen(exe) + 1;
+    wchar_t *full = clack_alloc((room > n ? room : n) * sizeof *full);
+    if (!room || !GetFullPathNameW(exe, room, full, NULL)) memcpy(full, exe, n * sizeof *full);
+    if (ends_in(full, L".bat") || ends_in(full, L".cmd")) return full;
+    clack_free(full);
+    return NULL;
+}
 /* Which file a name stands for, as Rust looks for it: the PATH that the new program gets, if it gets one of its own; the folder of this program;
  * the folders of the system; our PATH. `.exe` need not be written. NULL: there is none. */
 static wchar_t *which(ClackString program, const wchar_t *path) {
@@ -170,7 +179,7 @@ HANDLE clack_win_for_child(HANDLE h) {
 }
 /* theirs: its three streams, copies made with for_child, which are closed here. ends: a job in which it and all that it starts end together. */
 int64_t clack_win_start(ClackString program, ClackVec *args, ClackVec *envs, bool bare, ClackString dir, DWORD flags, HANDLE theirs[3], HANDLE ends, PROCESS_INFORMATION *made) {
-    wchar_t *path = NULL, *block = envs || bare ? variables(envs, bare, &path) : NULL, *exe = NULL, *cwd = dir.len ? win_wider(dir.data, dir.len) : NULL;
+    wchar_t *path = NULL, *block = envs || bare ? variables(envs, bare, &path) : NULL, *exe = NULL, *batch = NULL, *cwd = dir.len ? win_wider(dir.data, dir.len) : NULL;
     bool shell = program.len == sizeof CLACK_WIN_SHELL - 1 && !memcmp(program.data, CLACK_WIN_SHELL, program.len);
     if (!shell) exe = which(program, path);
     Wide line = {0}; int64_t r = exe || shell ? 0 : CLACK_WIN_NO_PROGRAM;
@@ -181,8 +190,9 @@ int64_t clack_win_start(ClackString program, ClackVec *args, ClackVec *envs, boo
         Wide cmd = {0};
         wide_text(&cmd, system); wide_text(&cmd, L"\\cmd.exe");
         clack_free(w); clack_free(system); exe = cmd.at;
-    } else if (exe && (ends_in(exe, L".bat") || ends_in(exe, L".cmd"))) {
-        wide_text(&line, L"cmd.exe /e:ON /v:OFF /d /c \"\""); wide_text(&line, !wcsncmp(exe, L"\\\\?\\", 4) ? exe + 4 : exe); wide_text(&line, L"\"");
+    } else if (exe && (batch = batch_file(exe))) {
+        if (wcschr(batch, '"')) r = CLACK_WIN_BAT_NAME;  /* no file has one, and what follows it would be a command of its own */
+        wide_text(&line, L"cmd.exe /e:ON /v:OFF /d /c \"\""); wide_text(&line, !wcsncmp(batch, L"\\\\?\\", 4) ? batch + 4 : batch); wide_text(&line, L"\"");
         for (size_t i = 1; i < args->len; ++i) {
             ClackString a = at_text(args, i);
             if (a.len && (memchr(a.data, '\r', a.len) || memchr(a.data, '\n', a.len))) r = CLACK_WIN_BAT_ARGUMENT;  /* cmd.exe has no way to write one */
@@ -191,7 +201,7 @@ int64_t clack_win_start(ClackString program, ClackVec *args, ClackVec *envs, boo
         wide_text(&line, L"\"");
         Wide cmd = {0}; wchar_t *system = place_of(1);
         wide_text(&cmd, system); wide_text(&cmd, L"\\cmd.exe");
-        clack_free(system); clack_free(exe); exe = cmd.at;
+        clack_free(system); clack_free(exe); clack_free(batch); exe = cmd.at;
     } else if (exe) {
         ClackString name = args->len ? at_text(args, 0) : program; wchar_t *w = win_wider(name.data, name.len);
         wide_text(&line, L"\""); wide_text(&line, w); wide_text(&line, L"\""); clack_free(w);
@@ -263,7 +273,8 @@ static void run_child(ClackString program, ClackVec args, ClackString cwd, int64
     int64_t until = timeout_ms > 0 ? clack_time_monotonic_ns() + (timeout_ms > INT64_MAX / 2000000 ? INT64_MAX / 2 : timeout_ms * 1000000) : 0;
     int64_t bad = run_with(program, args, cwd, (int *[]){NULL, &fd[0], &fd[1]}, &job, &process);
     if (bad) {
-        ClackString why = bad == CLACK_WIN_NO_PROGRAM ? clack_str_from_cstr("program not found") : bad == CLACK_WIN_BAT_ARGUMENT ? clack_str_from_cstr("batch file arguments are invalid") : win_why((DWORD)-bad);
+        ClackString why = bad == CLACK_WIN_NO_PROGRAM ? clack_str_from_cstr("program not found") : bad == CLACK_WIN_BAT_ARGUMENT ? clack_str_from_cstr("batch file arguments are invalid") :
+            bad == CLACK_WIN_BAT_NAME ? clack_str_from_cstr("Windows file names may not contain `\"` or end with `\\`") : win_why((DWORD)-bad);
         clack_str_push_str(&r->stderr_str, why); clack_str_drop(&why);
         return;
     }

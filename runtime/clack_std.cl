@@ -566,6 +566,7 @@ fn std__failed(r: i64) -> Error {
     if r == -100009 { return std__fixed_error(ErrorKind::UnexpectedEof, "early eof"); }  // as tokio says it
     if r == -100010 { return std__fixed_error(ErrorKind::NotFound, "program not found"); }
     if r == -100011 { return std__fixed_error(ErrorKind::InvalidInput, "batch file arguments are invalid"); }
+    if r == -100012 { return std__fixed_error(ErrorKind::InvalidInput, "Windows file names may not contain `\"` or end with `\\`"); }
     if r < -105000 { return Error { how: 2, code: 0, sort: ErrorKind::Uncategorized, text: format!("failed to lookup address information: {}", clack_std_pure_net_why(r)) }; }
     Error::from_raw_os_error((-r) as i32)
 }

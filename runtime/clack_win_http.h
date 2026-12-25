@@ -389,6 +389,7 @@ static CURLcode one_request(CURL *c, const Address *a, bool first_place, bool fo
     /* Redirects are followed below. Nobody's name and password go out unasked. */
     if (!set_number(h, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | (proxy.has_user ? 0 : WINHTTP_DISABLE_AUTHENTICATION)) ||
         !set_number(h, WINHTTP_OPTION_AUTOLOGON_POLICY, WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH)) goto done;
+    if (a->tls) WinHttpSetOption(h, WINHTTP_OPTION_CLIENT_CERT_CONTEXT, WINHTTP_NO_CLIENT_CERT_CONTEXT, 0);  /* a server that would like a certificate of ours hears that there is none */
     if (proxy.has_user) {
         wchar_t *user = win_wider(proxy.user.data, proxy.user.len), *password = win_wider(proxy.password.data, proxy.password.len);
         bool ok = WinHttpSetCredentials(h, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_BASIC, user, password, NULL);

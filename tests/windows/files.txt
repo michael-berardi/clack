@@ -21,4 +21,10 @@ whole true
 NotFound Some(2)
 not a folder NotADirectory Some(267) DirectoryNotEmpty Some(145)
 0x.. Grüße 世界 🎉.txt a b c d
+away true ok false
+kept
+away true ok false
+kept
+new true
+from here far
 gone false true

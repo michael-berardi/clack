@@ -1,6 +1,8 @@
 arguments true
 batch Some(5) "first one\r\nsecond \"two & three\"\r\n"
 batch Err((InvalidInput, "batch file arguments are invalid"))
+batch. Some(5) "first \"\"\"&echo bad\"\r\nsecond x\r\n"
+batch" Err((InvalidInput, "Windows file names may not contain `\"` or end with `\\`"))
 ok("2") ok("2") some("windows")
 Some(0) true exit code: 0
 Some(1) false exit code: 1

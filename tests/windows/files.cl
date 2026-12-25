@@ -62,6 +62,27 @@ fn main() -> io::Result<()> {
 
     let mut names: Vec<String> = fs::read_dir(&dir)?.map(|e| e.map(|e| format!("{}{}", e.file_name().to_string_lossy(), if e.file_type().unwrap().is_dir() { "/" } else { "" }))).collect::<Result<_, _>>()?;
     names.sort(); println!("{}", names.iter().map(|n| if n.len() > 20 && n.starts_with('0') { "0x..".to_string() } else { n.clone() }).collect::<Vec<_>>().join(" "));
+
+    // A folder with a separator at its end; a junction in it is taken away and what it points to stays.
+    for end in ["\\", "/"] {
+        let away = dir.join("away"); fs::create_dir_all(away.join("in").join("it"))?; fs::write(away.join("in").join("f"), "x")?;
+        fs::create_dir_all(dir.join("kept"))?; fs::write(dir.join("kept").join("f"), "kept")?;
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(away.join("in").join("to")).arg(dir.join("kept")).output()?;
+        let there = away.join("in").join("to").join("f").exists();
+        println!("away {} {} {}", made.status.success() == there, kind(fs::remove_dir_all(format!("{}{}", away.display(), end))), away.exists());
+        println!("{}", fs::read_to_string(dir.join("kept").join("f"))?);
+    }
+    // A new file is not made where a link to nothing points. (Who may make links depends on the computer.)
+    let to = dir.join("nothing"); let link = dir.join("link");
+    let _ = std::os::windows::fs::symlink_file(&to, &link); let _ = File::create_new(&link);  // wine says that it made one
+    println!("new {}", !to.exists());
+    // A short name in a folder with a long one.
+    let long = dir.join("y".repeat(230 - dir.as_os_str().len().min(200)));
+    let back = std::env::current_dir()?;
+    fs::create_dir_all(&long)?; std::env::set_current_dir(&long)?;
+    fs::write("z".repeat(60), "far")?; println!("from here {}", fs::read_to_string("z".repeat(60))?);
+    std::env::set_current_dir(&back)?;
+
     fs::remove_dir_all(&dir)?;
     println!("gone {} {}", dir.exists(), kind(fs::metadata(&dir)).starts_with(&format!("{:?}", ErrorKind::NotFound)));
     Ok(())

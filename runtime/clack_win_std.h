@@ -1,5 +1,6 @@
 /* The part of clack_std.c that is another one on Windows: errors, files by their path, the environment, time and processes.
  * What each function gives is what Rust's std gives there. Apache-2.0 */
+#include <winternl.h>
 #define LAST (-(int64_t)GetLastError())
 #define PATH(name, s) if (has_nul(s)) return HAS_NUL; wchar_t *name = win_path(s)
 #define DONE(name) clack_free(name)
@@ -150,7 +151,7 @@ static int open_as(const wchar_t *at, int64_t how) {
     DWORD access = (how & 1 ? GENERIC_READ : 0) | (how & 4 ? FILE_GENERIC_WRITE & ~(DWORD)FILE_WRITE_DATA : how & 2 ? GENERIC_WRITE : 0);
     DWORD what = how & 32 ? CREATE_NEW : how & 16 ? OPEN_ALWAYS : how & 8 ? TRUNCATE_EXISTING : OPEN_EXISTING;
     if (what == TRUNCATE_EXISTING && !(access & GENERIC_WRITE)) access |= GENERIC_WRITE;
-    HANDLE h = CreateFileW(at, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, what, 0, NULL);
+    HANDLE h = CreateFileW(at, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, what, how & 32 ? FILE_FLAG_OPEN_REPARSE_POINT : 0, NULL);  /* new: not where a link points to */
     if (h == INVALID_HANDLE_VALUE) return win_last();
     if (what == OPEN_ALWAYS && how & 8 && GetLastError() == ERROR_ALREADY_EXISTS) {  /* CREATE_ALWAYS would refuse one that is hidden */
         FILE_END_OF_FILE_INFO none = {{{0}}};
@@ -213,55 +214,80 @@ int64_t clack_std_fs_mkdir(ClackString p, int64_t mode, bool all) {
     return r;
 }
 /* It is gone at once, also while somebody has it open, and also when it may only be read; where the disk does not know that, as ever. */
+static int64_t let_go(HANDLE h) {
+    struct { DWORD flags; } how = {0x1 | 0x2 | 0x10};  /* FILE_DISPOSITION_INFO_EX: delete, as POSIX does, also what may only be read */
+    if (SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)21, &how, sizeof how)) return 0;
+    if (GetLastError() == ERROR_DIR_NOT_EMPTY) return LAST;
+    FILE_DISPOSITION_INFO gone = {TRUE};
+    return SetFileInformationByHandle(h, FileDispositionInfo, &gone, sizeof gone) ? 0 : LAST;
+}
 static int64_t take_away(const wchar_t *at, bool folder) {
     HANDLE h = look_at(at, DELETE, false);
     if (h != INVALID_HANDLE_VALUE) {
-        struct { DWORD flags; } how = {0x1 | 0x2 | 0x10};  /* FILE_DISPOSITION_INFO_EX: delete, as POSIX does, also what may only be read */
-        BOOL ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)21, &how, sizeof how);
-        DWORD e = GetLastError();
+        int64_t r = let_go(h);
         CloseHandle(h);
-        if (ok) return 0;
-        if (e == ERROR_DIR_NOT_EMPTY) return -(int64_t)e;
+        if (!r || r == -ERROR_DIR_NOT_EMPTY) return r;
     }
     if (folder ? RemoveDirectoryW(at) : DeleteFileW(at)) return 0;
     return LAST;
 }
-/* The folder is held open while it is emptied, so that nobody can put a link to another in its place. */
-static int64_t remove_in(const wchar_t *at) {
-    HANDLE held = CreateFileW(at, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    FILE_ATTRIBUTE_TAG_INFO is;
-    if (held == INVALID_HANDLE_VALUE) return LAST;
-    int64_t r = GetFileInformationByHandleEx(held, FileAttributeTagInfo, &is, sizeof is) ? 0 : LAST;
-    if (!r && !is_link(is.FileAttributes, is.ReparseTag)) {
-        size_t n = wcslen(at); wchar_t *inside = clack_alloc((n + 262) * sizeof *inside);
-        memcpy(inside, at, n * sizeof *at); inside[n++] = '\\'; inside[n] = '*'; inside[n + 1] = 0;
-        WIN32_FIND_DATAW f; HANDLE d = FindFirstFileW(inside, &f);
-        if (d == INVALID_HANDLE_VALUE) r = LAST;
-        else {
-            do {
-                if (!wcscmp(f.cFileName, L".") || !wcscmp(f.cFileName, L"..")) continue;
-                wcscpy(inside + n, f.cFileName);
-                bool folder = f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
-                r = folder && !is_link(f.dwFileAttributes, f.dwReserved0) ? remove_in(inside) : take_away(inside, folder);
-                if (r == -ERROR_FILE_NOT_FOUND) r = 0;
-            } while (!r && FindNextFileW(d, &f));
-            FindClose(d);
-        }
-        clack_free(inside);
+/* What is called that in an open folder: itself, never what a link points to, also when somebody makes the folder a link meanwhile. */
+static int64_t look_in(HANDLE folder, wchar_t *name, DWORD bytes, DWORD access, HANDLE *out) {
+    typedef NTSTATUS (NTAPI *Open)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, ULONG, ULONG);
+    typedef ULONG (NTAPI *Code)(NTSTATUS);
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    Open open = (Open)(void (*)(void))GetProcAddress(nt, "NtOpenFile"); Code code = (Code)(void (*)(void))GetProcAddress(nt, "RtlNtStatusToDosError");
+    UNICODE_STRING called = {(USHORT)bytes, (USHORT)bytes, name}; IO_STATUS_BLOCK said;
+    OBJECT_ATTRIBUTES what = {.Length = sizeof what, .RootDirectory = folder, .ObjectName = &called, .Attributes = 0x1000 /* OBJ_DONT_REPARSE */};
+    for (;;) {
+        NTSTATUS s = open(out, access | SYNCHRONIZE, &what, &said, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0x200000 | 0x20 /* the link itself, one call at a time */);
+        if (s >= 0) return 0;
+        if ((ULONG)s == 0xC000000D && what.Attributes) { what.Attributes = 0; continue; }  /* Windows 10 before 1607 does not know that */
+        return (ULONG)s == 0xC0000056 ? -ERROR_FILE_NOT_FOUND : -(int64_t)code(s);          /* it is being deleted already */
     }
-    CloseHandle(held);
-    return r ? r : take_away(at, true);
+}
+/* All goes by what is open, not by its path: somebody who puts a link in the place of a folder does not lead this to other files. */
+static int64_t remove_all(HANDLE h) {
+    enum { ROOM = 16384 };
+    FILE_ATTRIBUTE_TAG_INFO is; int64_t r = 0;
+    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &is, sizeof is)) return LAST;
+    if (is_link(is.FileAttributes, is.ReparseTag)) return let_go(h);
+    uint8_t *page = clack_alloc(ROOM);
+    for (int again = 0;; ++again) {
+        for (FILE_INFO_BY_HANDLE_CLASS next = FileIdBothDirectoryRestartInfo; !r; next = FileIdBothDirectoryInfo) {
+            if (!GetFileInformationByHandleEx(h, next, page, ROOM)) {
+                if (GetLastError() != ERROR_NO_MORE_FILES && GetLastError() != ERROR_FILE_NOT_FOUND) r = LAST;
+                break;
+            }
+            for (FILE_ID_BOTH_DIR_INFO *f = (void *)page;; f = (void *)((uint8_t *)f + f->NextEntryOffset)) {
+                DWORD n = f->FileNameLength / 2; HANDLE one;
+                bool folder = f->FileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+                if (!(f->FileName[0] == '.' && (n == 1 || (n == 2 && f->FileName[1] == '.'))) &&
+                    !(r = look_in(h, f->FileName, f->FileNameLength, DELETE | (folder ? FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES : 0), &one))) {
+                    r = folder ? remove_all(one) : let_go(one);
+                    CloseHandle(one);
+                }
+                if (r == -ERROR_FILE_NOT_FOUND) r = 0;
+                if (r || !f->NextEntryOffset) break;
+            }
+        }
+        if (r || (r = let_go(h)) != -ERROR_DIR_NOT_EMPTY || again == 4) break;  /* somebody has put something in meanwhile */
+        r = 0;
+        Sleep((DWORD)again);
+    }
+    clack_free(page);
+    return r;
 }
 /* what: 0 a file, 1 an empty directory, 2 a directory with all in it */
 int64_t clack_std_fs_remove(ClackString p, int64_t what) {
     PATH(at, p);
-    if (what == 2 && wcsncmp(at, L"\\\\?\\", 4)) {  /* what is inside may have longer names than the system takes without that */
-        wchar_t *whole = win_long_path(at);
-        clack_free(at); at = whole;
-    }
     DWORD a = GetFileAttributesW(at);
     int64_t r = a == INVALID_FILE_ATTRIBUTES ? LAST : !what && a & FILE_ATTRIBUTE_DIRECTORY && !(a & FILE_ATTRIBUTE_REPARSE_POINT) ? -(int64_t)ERROR_ACCESS_DENIED :
-        what && !(a & FILE_ATTRIBUTE_DIRECTORY) ? -(int64_t)ERROR_DIRECTORY : what < 2 ? take_away(at, what == 1) : remove_in(at);
+        what && !(a & FILE_ATTRIBUTE_DIRECTORY) ? -(int64_t)ERROR_DIRECTORY : what < 2 ? take_away(at, what == 1) : 0;
+    if (!r && what == 2) {
+        HANDLE h = look_at(at, DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE, false);
+        if (h == INVALID_HANDLE_VALUE) r = LAST; else { r = remove_all(h); CloseHandle(h); }
+    }
     DONE(at);
     return r;
 }
