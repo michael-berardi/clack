@@ -2548,6 +2548,7 @@ static inline const char *json_copy_name(ClackJsonArena *a, const char *s, size_
 }
 static inline uint32_t json_key_new(ClackJsonArena *a, JsonKey is) {
     if (a->named == a->names_room) { a->names_room = a->names_room ? a->names_room * 2 : 32; a->names = clack_realloc(a->names, a->names_room * sizeof is); }
+    REQUIRE(a->named < JSON_NAMES, "too many names in JSON");  /* those that call it have looked */
     a->names[a->named] = is; return a->named++;
 }
 /* The same, where 16 bytes can be read at s. */
@@ -2774,30 +2775,30 @@ void clack_json_free(ClackJson *v) {
 }
 
 typedef struct { ClackJsonArena *arena; const JsonKey *from[64]; uint32_t to[64]; } JsonClone;  /* names it had lately, and what they are in the copy */
-static void json_clone_to(JsonClone *c, const ClackJson *v, ClackJson *out, unsigned depth) {
+static void json_clone_to(JsonClone *c, const ClackJson *v, ClackJson *out, uint32_t name, unsigned depth) {
     ClackJsonArena *a = c->arena;
     REQUIRE(depth <= JSON_MAX_DEPTH, "JSON nesting too deep");
-    *out = *v;
+    *out = *v; out->name = name;
     out->alone = out->loose = out->root = out->flat = 0;
     if (v->kind == CLACK_JSON_STR) out->u.text = json_copy(a, v->u.text, v->len);
     if (!json_holds(v)) return;
     if (!v->len) { out->u.block = &a->none + 1; return; }
-    bool wide = v->kind == CLACK_JSON_OBJECT && (v->len > JSON_NAMES || a->named > JSON_NAMES - v->len);
-    ClackJson *values = wide ? json_alloc(a, size_mul(v->len, sizeof *v)) : NULL;
-    json_block_new(a, out, v->len, !wide);
-    for (size_t i = 0; i < v->len; ++i) {
-        ClackJson *to = wide ? values + i : json_child(out, i);
-        json_clone_to(c, json_child(v, i), to, depth + 1);
-        to->name = 0;
-        if (v->kind == CLACK_JSON_OBJECT) {
-            const JsonKey *k = json_key(v, i);
-            if (wide) { ((JsonPair *)out->u.block)[i] = (JsonPair){{json_copy_name(a, k->text, k->len), k->plain, k->len}, to}; continue; }
-            size_t slot = ((uintptr_t)k >> 3) % 64;
-            if (c->from[slot] != k) { c->from[slot] = k; c->to[slot] = json_key_new(a, (JsonKey){json_copy_name(a, k->text, k->len), k->plain, k->len}); }
-            to->name = c->to[slot];
-        }
+    size_t n = v->len;
+    bool object = v->kind == CLACK_JSON_OBJECT, wide = object && (n > JSON_NAMES || a->named > JSON_NAMES - n);
+    ClackJson *to = wide ? json_alloc(a, size_mul(n, sizeof *v)) : NULL;
+    json_block_new(a, out, n, !wide);
+    if (!wide) to = out->u.block;
+    for (size_t i = 0; i < n; ++i) {  /* all names first: what is in the values has names, too */
+        to[i] = (ClackJson){0};
+        if (!object) continue;
+        const JsonKey *k = json_key(v, i);
+        size_t slot = ((uintptr_t)k >> 3) % 64;
+        if (wide) { ((JsonPair *)out->u.block)[i] = (JsonPair){{json_copy_name(a, k->text, k->len), k->plain, k->len}, to + i}; continue; }
+        if (c->from[slot] != k) { c->from[slot] = k; c->to[slot] = json_key_new(a, (JsonKey){json_copy_name(a, k->text, k->len), k->plain, k->len}); }
+        to[i].name = c->to[slot];
     }
-    if (v->kind == CLACK_JSON_OBJECT) json_reindex(out);
+    for (size_t i = 0; i < n; ++i) json_clone_to(c, json_child(v, i), to + i, to[i].name, depth + 1);
+    if (object) json_reindex(out);
 }
 ClackJson *clack_json_clone(const ClackJson *v) {
     if (!v) return NULL;
@@ -2805,7 +2806,7 @@ ClackJson *clack_json_clone(const ClackJson *v) {
     if (!json_holds(v) || !v->len) return json_new((ClackJson){.kind = v->kind, .u = json_holds(v) ? (ClackJsonData){0} : v->u});
     ClackJson out;
     JsonClone c = {.arena = json_arena_new(v->len < 8 ? 512 : JSON_SLAB_SIZE)};
-    json_clone_to(&c, v, &out, 0);
+    json_clone_to(&c, v, &out, 0, 0);
     out.root = 1;
     return json_new(out);
 }

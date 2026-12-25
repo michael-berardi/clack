@@ -14,7 +14,7 @@ for t in json map blocks; do
   fi
   echo "ok   $t"
 done
-for few in 0 1 7 40; do  # objects whose names have no number, as in a text with more than 16 million different ones
+for few in 0 1 7 40 300; do  # objects whose names have no number, as in a text with more than 16 million different ones
   $cc $flags -DJSON_NAMES=$few ${san:+-fsanitize=address,undefined -fno-sanitize-recover=undefined} -O1 "$root/tests/trust/runtime_c/json.c" "$root/runtime/clack_rt.c" -lm -lpthread -o "$tmp/few"
   [ "$("$tmp/few")" = ok ] || { echo "FAIL json with $few numbered names"; exit 1; }
 done
