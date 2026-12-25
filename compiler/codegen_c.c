@@ -113,9 +113,11 @@ typedef struct {
     bool ending;    /* `main` is over: nothing is released any more */
     Text cut;       /* set where the parts of a text that a loop goes over come one by one: what gives them */
     struct Slot { const char *of; Text at; struct Slot *up; } *slots;  /* where the key of an `entry` is: see Expr.slot */
-    struct Fill { const Expr *push; Text out, at; bool seen; struct Fill *next; } *fills;  /* `push` in a loop that knows how many there will be; `seen`: after a panic the list is still looked at, or its elements dropped */
+    struct Fill { const Expr *push; Text out, at, type; Value to; const Expr *of; bool seen; struct Fill *next; } *fills;  /* `push` in a loop that knows how many there will be; `seen`: after a panic the list is still looked at, or its elements dropped */
     struct Sure { Text vec, index, data; int64_t below, above; bool counts; struct Sure *next; } *sure;  /* `vec[index]` was found to be inside before the loop; `data`: where the elements are; `counts`: the index goes up by one a round, and is below the length whenever it does */
     struct Stay { Text vec, data, len; struct Stay *next; } *stays;  /* lists that a loop only looks into: where their elements are and how many, read once before it */
+    Expr *stay_in;  /* the loop at hand, whose lists are looked up when what it goes over has been worked out */
+    bool aliased;   /* the loop at hand may change a list by another name than its own */
     struct Read { Text vec, index, value; int64_t plus; struct Read *next; } *reads;  /* `vec[index + plus]` was read into `value`, and nothing has written to either since */
     bool simple;    /* the statement at hand does nothing but count, read and write elements: what `reads` says can be followed through it */
     struct Tally { const Expr *add; Text to, count, all; Value of; struct Tally *next; } *tallies;  /* `n += 1` in a loop that does nothing else with n */
@@ -777,6 +779,13 @@ static bool part_ends(CG *g,Text t,int deep) {
         for (int j=0;j<v->tuple_count;j++) if (part_ends(g,type(g,v->tuple_types[j]),deep+1)) return true;
         for (int j=0;j<v->struct_field_count;j++) if (part_ends(g,type(g,v->struct_fields[j].type),deep+1)) return true; }
     return false;
+}
+/* Nothing happens when a value of this type ends, and it has no memory of its own: numbers, and structs of them. */
+static bool ends_unseen(CG *g,Text t,int deep) {
+    if (!managed(g,t)) return true;
+    Item *it=strchr(t,'<') || deep>4?NULL:user_type(g,t); if (!it || it->on_drop || it->variant_count) return false;
+    for (int i=0;i<it->field_count;i++) if (!ends_unseen(g,type(g,it->fields[i].type),deep+1)) return false;
+    return true;
 }
 static bool end_seen(CG *g,Text t) { return one_only(g,t) || part_ends(g,t,0); }
 static Text duplicate_as(CG *g,Text t,Text code,int how) {
@@ -1800,10 +1809,10 @@ static Value index_expr(CG *g,Expr *e,Expr *store_rhs,TokenKind store_op);
 /* The type of an expression that is generated later: worked out here, and the code thrown away. */
 static Text type_of(CG *g,Expr *e) {
     StrBuf unused={0},*out=g->out; Drop *drops=g->drops; DiagList *diags=g->diags; bool failed=g->failed;
-    struct Lend *lent=g->lends,*from=g->lends_from; g->lends_from=lent;
+    struct Lend *lent=g->lends,*from=g->lends_from; g->lends_from=lent; struct Read *reads=g->reads;
     g->out=&unused; g->diags=NULL;
     Text t=expr(g,e,NULL).type;
-    g->out=out; g->drops=drops; g->diags=diags; g->failed=failed;
+    g->reads=reads; g->out=out; g->drops=drops; g->diags=diags; g->failed=failed;
     sb_free(&unused);
     g->lends=lent; g->lends_from=from;
     return t;
@@ -3077,7 +3086,10 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
         }
         else if (eq(n,"push")) {
             struct Fill *f=g->fills; while (f && f->push!=e) f=f->next;
-            if (f) { line(g,"%s[%s++] = %s;",f->out,f->at,v.code); if (f->seen) line(g,"%s.len = %s;",s,f->at); return unit(); }
+            if (f) {
+                line(g,"%s[%s++] = %s;",f->out,f->at,v.code); if (f->seen) line(g,"%s.len = %s;",s,f->at);
+                return unit();
+            }
             line(g,"if (CLACK_UNLIKELY(%s.len >= %s.cap)) clack_vec_grow(&%s, sizeof(%s));",s,s,s,ct);
             line(g,"((%s *)%s.data)[%s.len] = %s; ++%s.len;",ct,s,s,v.code,s);  /* the value may read the length: C does not say which comes first in one statement */
         }
@@ -4967,8 +4979,10 @@ static bool runs_through(CG *g,Expr *e) {
     return true;
 }
 /* `for _ in a..b { v.push(..); }`: how long v gets is known before the loop. The room is made at once and the elements are written one after
- * another, without looking at the size each time, which the C compiler can do several at a time. */
-static void fill_begin(CG *g,Expr *body,Text type,Text lo,Text hi) {
+ * another, without looking at the size each time, which the C compiler can do several at a time. The loop may be meant to end in a panic, however
+ * far it would go: room is made for at most ENOUGH elements ahead. */
+enum { ENOUGH=1<<26 };
+static void fill_begin(CG *g,Expr *of,Expr *body,Text type) {
     if (!g->opt->release_mode || strstr(type,"128") || !body || body->kind!=EXPR_BLOCK || g->whole || g->fn->generic_count || !runs_through(g,body)) return;
     for (int i=0;i<body->stmt_count;i++) {
         Expr *p=body->stmts[i]->kind==STMT_EXPR?body->stmts[i]->expr:NULL,*on=p && p->kind==EXPR_METHOD_CALL?operand(p):NULL;
@@ -4978,10 +4992,8 @@ static void fill_begin(CG *g,Expr *body,Text type,Text lo,Text hi) {
         bool given=v.given,seen=*v.type=='&'; v=deref(g,v);
         if (given || !generic(v.type,"Vec") || mentions(body,name)!=1 || rebound(body,name,false)) continue;
         struct Fill *f=arena_alloc(&g->mem,sizeof(*f));
-        Text ct=storage(g,elem(g,v.type)); f->push=p; f->out=fresh(g); f->at=fresh(g); f->seen=seen || managed(g,elem(g,v.type)); f->next=g->fills;
-        /* A loop that long would have ended in some other way before its end: it is left to run out of memory where it does. */
-        line(g,"if (%s < %s) clack_vec_reserve(&%s, (size_t)%s - (size_t)%s);",lo,hi,v.code,hi,lo);
-        line(g,"%s *%s = (%s *)%s.data; size_t %s = %s.len;",ct,f->out,ct,v.code,f->at,v.code);
+        Text ct=storage(g,elem(g,v.type)); f->push=p; f->out=fresh(g); f->at=fresh(g); f->type=ct; f->to=v; f->of=of; f->seen=seen || !ends_unseen(g,elem(g,v.type),0); f->next=g->fills;
+        line(g,"%s *%s = NULL; size_t %s = %s.len;",ct,f->out,f->at,v.code);
         g->fills=f;
     }
 }
@@ -5021,6 +5033,52 @@ static bool has_loop(Expr *e) {
     for (int i=0;i<e->stmt_count;i++) if (has_loop(e->stmts[i]->let_init) || has_loop(e->stmts[i]->expr)) return true;
     return false;
 }
+/* Whether a list, or a `&mut` to one, can be in a value of this type. */
+static bool reaches(Text t) {
+    while (t && *t=='&') { t++; if (!strncmp(t,"mut ",4)) t+=4; }
+    return t && !integer(t) && !floating(t) && !string(t) && !eq(t,"bool") && !eq(t,"char") && !eq(t,"()");
+}
+/* Whether test says so (1) of a part of e; -1: not of this one nor what is in it. */
+static bool part_is(CG *g,Expr *e,int (*test)(CG *,Expr *,Text),Text name) {
+    if (!e) return false;
+    int is=test(g,e,name); if (is) return is>0;
+    Expr *parts[]={e->lhs,e->rhs,e->callee==e->lhs?NULL:e->callee,e->cond,e->for_iter,e->then_branch,e->else_branch,e->tail_expr,e->invariant_expr};
+    for (size_t i=0;i<sizeof(parts)/sizeof(parts[0]);i++) if (part_is(g,parts[i],test,name)) return true;
+    for (int i=0;i<e->arg_count;i++) if (part_is(g,e->args[i],test,name)) return true;
+    for (int i=0;i<e->field_count;i++) if (part_is(g,e->fields[i].value,test,name)) return true;
+    for (int i=0;i<e->arm_count;i++) if (part_is(g,e->arms[i].guard,test,name) || part_is(g,e->arms[i].body,test,name)) return true;
+    for (int i=0;i<e->stmt_count;i++) if (part_is(g,e->stmts[i]->let_init,test,name) || part_is(g,e->stmts[i]->expr,test,name)) return true;
+    return false;
+}
+/* A way out before the end of a round, or a name that gets to stand for something else: after it, nothing needs a borrow any more that the round used. */
+static int lets_go(CG *g,Expr *e,Text name) {
+    (void)name;
+    if (e->kind==EXPR_BREAK || e->kind==EXPR_RETURN || e->kind==EXPR_TRY || (e->kind==EXPR_CONTINUE && e->label)) return 1;
+    if (e->kind!=EXPR_ASSIGN) return 0;
+    Expr *to=e->lhs; while (to && (to->kind==EXPR_FIELD || to->kind==EXPR_INDEX)) to=to->lhs?to->lhs:to->callee;
+    if (!to || (to->kind!=EXPR_IDENT && !(to->kind==EXPR_UNARY && to->op==TOK_STAR))) return 1;
+    if (to->kind!=EXPR_IDENT || e->lhs->kind==EXPR_INDEX) return 0;
+    return to->names_item || reaches(lookup(g->vars,path(g,to)).type);
+}
+/* Something is done with a value that a list can be reached by, other than to look into one or to ask how long it is. */
+static int uses_reach(CG *g,Expr *e,Text name) {
+    if (e->kind==EXPR_CLOSURE || e->kind==EXPR_SORT || e->kind==EXPR_UNSAFE) return 1;
+    if (e->kind==EXPR_INDEX && e->lhs && e->lhs->kind==EXPR_IDENT && generic(deref(g,lookup(g->vars,path(g,e->lhs))).type,"Vec")) return part_is(g,e->rhs,uses_reach,name)?1:-1;
+    if (e->kind==EXPR_METHOD_CALL && !e->arg_count && (eq(e->method_name,"len") || eq(e->method_name,"is_empty"))) {
+        Expr *on=operand(e); if (on && on->kind==EXPR_IDENT && generic(deref(g,lookup(g->vars,path(g,on))).type,"Vec")) return -1;
+    }
+    if (e->kind==EXPR_FIELD && e->resolved_type && *e->resolved_type!='&' && !reaches(e->resolved_type)) {
+        const Expr *on=e; while (on && on->kind==EXPR_FIELD) on=on->lhs?on->lhs:on->callee;
+        if (on && on->kind==EXPR_IDENT) return -1;
+    }
+    if (e->kind!=EXPR_IDENT) return 0;
+    if (e->path_len<2 && eq(path(g,e),name)) return !e->resolved_type || reaches(e->resolved_type);
+    Value v=lookup(g->vars,path(g,e));
+    return v.code && reaches(v.type);
+}
+/* Whether a loop can change a list by another name than its own, and the borrow checker lets it use the list after that: `r.push(1); s += v[3]; break;`
+ * with an r that was `&mut v` before the loop. In a loop that comes back to r with every round, v is not to be used. */
+static bool by_other_names(CG *g,Expr *in,Text name) { return part_is(g,in,lets_go,NULL) && part_is(g,in,uses_reach,name); }
 /* The `v[i]` of a loop: how often each `v` is only looked into, and with which indices. */
 static void find_indices(CG *g,Expr *e,struct Sure **list,struct Sure **seen) {
     if (!e || e->kind==EXPR_CLOSURE) return;  /* a task has its own */
@@ -5156,6 +5214,36 @@ static Text always_inside(CG *g,const Counted *c,Expr *body,Value lo,Value hi,st
     *sure=kept;
     return all;
 }
+/* Whether nothing that e does is seen by others: when the program panics after it, nobody can tell whether it was done. */
+static bool quiet(CG *g,Expr *e) {
+    static Text const changing[]={"eq","partial_cmp","add","sub","mul","div","rem","bitand","bitor","bitxor","shl","shr","index","deref"};
+    if (!e) return true;
+    switch (e->kind) {
+    case EXPR_INT:case EXPR_FLOAT:case EXPR_BOOL:case EXPR_CHAR:case EXPR_STR:case EXPR_IDENT:case EXPR_PATH:return true;
+    case EXPR_BINARY:case EXPR_INDEX:
+        for (size_t i=0;i<sizeof(changing)/sizeof(changing[0]);i++) if (own_method(g,changing[i],false)) return false;
+        break;
+    case EXPR_FIELD:case EXPR_CAST:case EXPR_IF:case EXPR_BLOCK:break;
+    case EXPR_UNARY:if (e->op==TOK_AMP && e->is_mut_ref) return false; break;
+    case EXPR_ASSIGN: {
+        if (e->lhs->kind!=EXPR_IDENT || e->lhs->path_len>1 || e->lhs->names_item) return false;
+        Value v=lookup(g->vars,path(g,e->lhs));
+        return !v.given && (!v.type || integer(v.type) || floating(v.type) || eq(v.type,"bool") || eq(v.type,"char")) && quiet(g,e->rhs);
+    }
+    case EXPR_METHOD_CALL: {
+        static Text const known[]={"len","is_empty","abs","min","max","count_ones","leading_zeros","trailing_zeros",NULL};
+        bool is=starts(e->method_name,"wrapping_") || starts(e->method_name,"is_ascii"); for (int i=0;known[i];i++) is|=eq(e->method_name,known[i]);
+        if (!is || own_method(g,e->method_name,false)) return false;
+        break;
+    }
+    default:return false;
+    }
+    Expr *parts[]={e->lhs,e->rhs,e->callee==e->lhs?NULL:e->callee,e->cond,e->then_branch,e->else_branch,e->tail_expr};
+    for (size_t i=0;i<sizeof(parts)/sizeof(parts[0]);i++) if (!quiet(g,parts[i])) return false;
+    for (int i=0;i<e->arg_count;i++) if (!quiet(g,e->args[i])) return false;
+    for (int i=0;i<e->stmt_count;i++) if (e->stmts[i]->kind==STMT_ITEM || !quiet(g,e->stmts[i]->let_init) || !quiet(g,e->stmts[i]->expr)) return false;
+    return true;
+}
 /* `n += 1` in the rounds of a loop that does nothing else with n: they are counted apart and added at the end. */
 static void find_tallies(CG *g,Expr *body,Expr *e) {
     if (!e) return;
@@ -5219,19 +5307,37 @@ static bool may_panic(Text c) {
     }
     return false;
 }
+/* The line of `text` that has `part`, taken out. */
+static bool line_out(char *text,Text part) {
+    char *at=strstr(text,part); if (!at) return false;
+    char *start=at,*rest=strchr(at,'\n'); while (start>text && start[-1]!='\n') start--;
+    rest=rest?rest+1:at+strlen(at); memmove(start,rest,strlen(rest)+1);
+    return true;
+}
 /* Where nothing can panic, how long the lists are is written once, after the loop. */
-static void fills_settled(CG *g,size_t from) {
-    if (!g->fills || !g->out->data || may_panic(g->out->data+from)) return;
-    for (struct Fill *f=g->fills;f;f=f->next) {
-        if (!f->seen) continue;
-        Text end=fmt(g,".len = %s;\n",f->at); char *text=g->out->data+from,*at=strstr(text,end);
-        if (!at) continue;
-        char *start=at; while (start>text && start[-1]!='\n') start--;
-        char *rest=at+strlen(end); memmove(start,rest,strlen(rest)+1); g->out->len-=(size_t)(rest-start);
+static void fills_settled(CG *g,const Expr *of,size_t from) {
+    if (!g->fills || g->fills->of!=of || g->out->len==from) return;
+    char *text=arena_strdup(&g->mem,g->out->data+from); bool less=false;
+    for (struct Fill *f=g->fills;f && f->of==of;f=f->next) if (f->seen) less|=line_out(text,fmt(g,".len = %s;",f->at));
+    if (!less || may_panic(text)) return;
+    g->out->data[g->out->len=from]=0; sb_push_str(g->out,text);
+}
+/* The rounds from i to `end`, no more than ENOUGH at a time, with room for what they push. */
+static bool fill_rounds(CG *g,const Expr *of,Text type,Text i,Text from,Text end,bool down,size_t *start) {
+    if (!g->fills || g->fills->of!=of) return false;
+    Text stop=fresh(g),rest=down?fmt(g,"(size_t)%s - (size_t)%s",i,end):fmt(g,"(size_t)%s - (size_t)%s",end,i),on=down?">":"<";
+    line(g,"for (%s %s = %s; %s %s %s;) {",type,i,from,i,on,end); g->indent++;
+    line(g,"%s %s = %s > %d ? %s %c %d : %s;",type,stop,rest,ENOUGH,i,down?'-':'+',ENOUGH,end);
+    for (struct Fill *f=g->fills;f && f->of==of;f=f->next) {
+        Text v=f->to.code;
+        line(g,"%s.len = %s; clack_vec_reserve(&%s, %s > %d ? %d : %s); %s = (%s *)%s.data;",v,f->at,v,rest,ENOUGH,ENOUGH,rest,f->out,f->type,v);
     }
+    *start=g->out->len;
+    if (down) line(g,"for (; %s > %s && (--%s, true);) {",i,stop,i); else line(g,"for (; %s < %s; ++%s) {",i,stop,i);
+    return true;
 }
 static void range_rounds(CG *g,Expr *e,Value lo,Value hi,struct Tally *narrow) {
-    size_t from=g->out->len;
+    size_t from=g->out->len; bool filled=false;
     Expr *it=e->for_iter?e->for_iter:e->lhs; Binding *scope=g->vars; bool dead=g->dead;
     Text i=fresh(g);
     if (it->range_inclusive || it->op==TOK_DOTDOTEQ) {
@@ -5240,24 +5346,25 @@ static void range_rounds(CG *g,Expr *e,Value lo,Value hi,struct Tally *narrow) {
         if (it->reversed) line(g,"for (%s %s = %s; %s; %s = (%s != %s), %s -= %s) {",ctype(g,lo.type),i,hi.code,more,more,i,lo.code,i,more);
         else line(g,"for (%s %s = %s; %s; %s = (%s != %s), %s += %s) {",ctype(g,lo.type),i,lo.code,more,more,i,hi.code,i,more);
         narrow=g->tallies;
-    } else if (it->reversed) { line(g,"for (%s %s = %s; %s > %s && (--%s, true);) {",ctype(g,lo.type),i,hi.code,i,lo.code,i); narrow=g->tallies; }
+    } else if (fill_rounds(g,e,ctype(g,lo.type),i,it->reversed?hi.code:lo.code,it->reversed?lo.code:hi.code,it->reversed,&from)) { filled=true; narrow=g->tallies; }
+    else if (it->reversed) { line(g,"for (%s %s = %s; %s > %s && (--%s, true);) {",ctype(g,lo.type),i,hi.code,i,lo.code,i); narrow=g->tallies; }
     else if (!narrow_begin(g,narrow,ctype(g,lo.type),i,lo.code,hi.code)) line(g,"for (%s %s = %s; %s < %s; ++%s) {",ctype(g,lo.type),i,lo.code,i,hi.code,i);
     g->loop_mark=g->drops;
     g->indent++; let_var(g,e->for_var,val(lo.type,i));
     rounds(g,e,scope,dead);
     if (g->tallies!=narrow) narrow_end(g,narrow);
-    fills_settled(g,from);
+    if (filled) { fills_settled(g,e,from); g->indent--; line(g,"}"); }
 }
 /* The lists that `in` does nothing with but look at their elements, write to them, and ask how many there are: they stay where they are, and as long.
  * Where that is and how long goes into names of its own, which a write to an element cannot change as far as the C compiler can tell. */
 static bool gaps(Text t);
-static struct Stay *stays_begin(CG *g,Expr *in,Expr *over,Text name) {  /* `over`: what a `for` goes over, made after this; `name`: its own name */
-    struct Stay *was=g->stays; struct Sure *list=NULL,*seen=NULL,*other=NULL;
-    find_indices(g,in,&list,&seen); find_indices(g,over,&list,&other);
+static void stays_begin(CG *g,Expr *in,Text name) {  /* `name`: a `for`'s own */
+    if (!in || g->aliased) return;
+    struct Sure *list=NULL,*seen=NULL;
+    find_indices(g,in,&list,&seen);
     for (struct Sure *c=seen;c;c=c->next) {
         Value v=lookup(g->vars,c->vec);
-        struct Sure *o=other; while (o && !eq(o->vec,c->vec)) o=o->next;
-        if (eq(c->vec,name) || (over && mentions(over,c->vec)!=(o?o->above:0)) || rebound(over,c->vec,false)) continue;
+        if (eq(c->vec,name)) continue;
         if (!v.code || v.given || mentions(in,c->vec)!=c->above || rebound(in,c->vec,false)) continue;
         v=deref(g,v);
         if (!generic(v.type,"Vec") || v.one || !known(elem(g,v.type)) || gaps(v.type)) continue;
@@ -5265,7 +5372,6 @@ static struct Stay *stays_begin(CG *g,Expr *in,Expr *over,Text name) {  /* `over
         *s=(struct Stay){.vec=c->vec,.data=fresh(g),.len=fresh(g),.next=g->stays}; g->stays=s;
         line(g,"%s *%s = (%s *)%s.data; size_t %s = %s.len; (void)%s; (void)%s;",ct,s->data,ct,v.code,s->len,v.code,s->data,s->len);
     }
-    return was;
 }
 static void while_rounds(CG *g,Expr *e,const Counted *c,Value end) {
     Binding *scope=g->vars; bool dead=g->dead;
@@ -5304,7 +5410,7 @@ static void both_ways(CG *g,Expr *e,Text inside,struct Sure *sure,const Counted 
 }
 static bool while_loop(CG *g,Expr *e) {
     Counted c; struct Sure *sure=NULL;
-    if (!counted(g,e,&c)) return false;
+    if (g->aliased || !counted(g,e,&c)) return false;
     Expr all={.kind=EXPR_BINARY,.lhs=c.more,.rhs=loop_body(e)};
     if (has_loop(&all)) return false;
     Value end=argument(g,c.end,c.of.type);
@@ -5318,13 +5424,15 @@ static bool while_loop(CG *g,Expr *e) {
 static void range_loop(CG *g,Expr *e,Expr *it) {
     struct Fill *fills=g->fills; struct Tally *tallies=g->tallies; struct Sure *sure=NULL;
     bool inclusive=it->range_inclusive || it->op==TOK_DOTDOTEQ;
+    Expr *in=g->stay_in; g->stay_in=NULL;
     Value lo=it->lhs?argument(g,it->lhs,NULL):val("i64","0");
     Value hi=argument(g,it->rhs,lo.type);
     Expr *body=loop_body(e);
-    bool fit=fits(g,e);
+    bool fit=fits(g,e) && !g->aliased;
+    stays_begin(g,in,e->for_var);
     Counted over={.name=e->for_var,.inclusive=inclusive,.beside=!it->reversed && plain_loop(g,e)?body:NULL};
-    if (fit && !inclusive) fill_begin(g,body,lo.type,lo.code,hi.code);
-    if (plain_loop(g,e)) find_tallies(g,body,body);
+    if (fit && !inclusive) fill_begin(g,e,body,lo.type);
+    if (plain_loop(g,e) && quiet(g,body)) find_tallies(g,body,body);
     Text inside=fit && !has_loop(body)?always_inside(g,&over,body,lo,hi,&sure):NULL;
     if (!inside) range_rounds(g,e,lo,hi,g->tallies);
     else both_ways(g,e,inside,sure,NULL,lo,hi,tallies);
@@ -5424,7 +5532,9 @@ static Value any_loop(CG *g,Expr *e) {
             bool parts=list_of_parts(g,it) && e->for_var && !changes(g,loop_body(e),&kept,false) && !changes(g,loop_body(e),&set,false);
             if (parts) it->packed=true;
             it->streamed=streams(g,it,loop_body(e)); g->cut=NULL;
+            Expr *in=g->stay_in; g->stay_in=NULL;
             Value v=eval(g,it,NULL); Text cut=g->cut; g->cut=NULL;
+            if (still(g,it) || !strstr(v.code?v.code:"(","clack_user")) stays_begin(g,in,e->for_var);  /* now that it has been worked out: it may have changed them */
             if (cut) {
                 Text at=fresh(g); Watch changed={e->for_var,false,false};
                 line(g,"for (ClackString %s; clack_cut_next(&%s, &%s);) {",at,cut,at); g->indent++;
@@ -5488,7 +5598,7 @@ static Value any_loop(CG *g,Expr *e) {
                     else v=copy(g,v);
                 }
                 Text et=string(v.type)?"u8":elem(g,v.type),i=fresh(g);
-                if (byte_wide(et) && plain_loop(g,e)) find_tallies(g,loop_body(e),loop_body(e));
+                if (byte_wide(et) && plain_loop(g,e) && quiet(g,loop_body(e))) find_tallies(g,loop_body(e),loop_body(e));
                 narrow=narrow_begin(g,tallies,"size_t",i,"0",fmt(g,"%s.len",v.code));
                 if (!narrow) line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",i,i,v.code,i);
                 g->indent++;
@@ -5521,12 +5631,14 @@ static Value any_loop(CG *g,Expr *e) {
     return unit();
 }
 static Value loop_of(CG *g,Expr *e) {
-    struct Stay *was=g->stays; struct Read *reads=g->reads; bool simple=g->simple;
+    struct Stay *was=g->stays; struct Read *reads=g->reads; bool simple=g->simple,aliased=g->aliased; Expr *around=g->stay_in;
     Expr in={.kind=EXPR_BINARY,.lhs=e->kind==EXPR_WHILE?(e->cond?e->cond:e->lhs):NULL,.rhs=loop_body(e)};
     g->reads=NULL; g->simple=false;
-    if (fits(g,e) && !has_loop(&in)) stays_begin(g,&in,e->kind==EXPR_FOR?(e->for_iter?e->for_iter:e->lhs):NULL,e->kind==EXPR_FOR?e->for_var:NULL);
+    g->aliased=fits(g,e) && by_other_names(g,&in,e->kind==EXPR_FOR?e->for_var:NULL);
+    g->stay_in=fits(g,e) && !has_loop(&in)?&in:NULL;
+    if (e->kind!=EXPR_FOR) { stays_begin(g,g->stay_in,NULL); g->stay_in=NULL; }
     Value x=any_loop(g,e);
-    g->stays=was; g->reads=reads; g->simple=simple;
+    g->stays=was; g->reads=reads; g->simple=simple; g->aliased=aliased; g->stay_in=around;
     return x;
 }
 /* Whether a part of the type is not known. */

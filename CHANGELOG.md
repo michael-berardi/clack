@@ -22,6 +22,9 @@
 - Simulated tests that use a `Condvar` failed on Linux on x86-64 with "cannot make a condition".
 - With `--release`, `for i in 0u128..n { v.push(..); }` with more than 2^64 rounds made too little room and wrote past the end of `v`.
 - With `--release`, a panic inside a loop of `v.push(..)` that `catch_unwind` caught lost what the loop had pushed, and did not drop it.
+- With `--release`, a loop could use a list as it was before when a `&mut` to it from before the loop had changed it in the same round, and the round then left the loop or let that name stand for another list: wrong values, or memory that was free already.
+- With `--release`, `n += 1` that overflowed in a loop over a range panicked after the loop, not in its round: what later rounds had written was there after `catch_unwind`.
+- `for i in 0..n { v.push(a[i]); }` with an n far beyond the end of `a` panics at `a[i]`, as in Rust. It ran out of memory before.
 
 ### For work on Clack
 - `bench/suite/compare_release.py` runs the 23 programs of the suite built by the last release and by this one, in turns. A release cannot be built when one of them has become slower.
