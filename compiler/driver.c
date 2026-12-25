@@ -46,7 +46,7 @@ bool clack_runtime_at_root(const char *, const char *, const char *, const char 
                            char *, size_t, char *, size_t);
 bool clack_cc_identity(const char *, char *, size_t, char *, char *);
 int clack_runtime_prebuilt(const char *, const char *, LinkInput *);
-void clack_runtime_key(StrBuf *);
+void clack_runtime_key(StrBuf *, const char *target);
 bool clack_runtime_mod_at_root(const char *, const char *, int, const char *, const char *,
                                const char *, int, char *, size_t, unsigned *);
 
@@ -1226,7 +1226,7 @@ static void ask(Build *b, bool ephemeral) {
     const char *parts[] = {b->compiler_sha, b->target, b->cc, b->version, b->quick_version, cwd, p->entry, p->name, r->features ? r->features : "", ephemeral ? "" : b->output, with ? with : "", runtime ? runtime : "", p->manifest ? p->manifest : ""};
     for (size_t i = 0; i < COUNT(parts); ++i) key_part(&q, parts[i]);
     clack_cc_env_key(&q);
-    clack_runtime_key(&q);
+    clack_runtime_key(&q, b->target);
     sb_printf(&q, "%d%d%d%d%d%d%d:", r->contracts, r->release, r->test_mode, r->bench_mode, r->verify_strict, r->strip_binary, b->symbols != NULL);
     for (int i = 1; i < p->uses.n; ++i) {
         const Package *k = &p->uses.v[i];

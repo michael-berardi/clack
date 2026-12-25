@@ -174,7 +174,7 @@ static inline void clack_sha_blocks(uint32_t *state, const uint8_t *block, size_
 #define CLACK_NEON 1
 #endif
 #ifdef CLACK_OS_WINDOWS
-#include <windows.h>
+#include "clack_win.h"
 #include <direct.h>
 #include <fcntl.h>
 #include <io.h>
@@ -222,7 +222,9 @@ void clack_panic(const char *msg, const char *file, int line) {
 
 /* What was printed before is seen: abort() writes it out on a Mac, but not with glibc or musl. Not if a thread is busy printing: this one may be it. */
 static CLACK_NORETURN void stop_here(void) {
-#if !defined(_WIN32) && !defined(__wasm__)
+#ifdef _WIN32
+    fflush(stdout);  /* there is no asking; a thread that prints is done soon */
+#elif !defined(__wasm__)
     if (!ftrylockfile(stdout)) { fflush(stdout); funlockfile(stdout); }
 #endif
     abort();
@@ -2145,8 +2147,7 @@ static void hash_make_key(void) {
         keys[1] = (uint64_t)time(NULL) * UINT64_C(0x9e3779b97f4a7c15);
     }
 #elif defined(CLACK_OS_WINDOWS)
-    keys[0] = (uint64_t)GetTickCount64() ^ ((uint64_t)GetCurrentProcessId() << 32);
-    keys[1] = (uint64_t)(uintptr_t)&keys * UINT64_C(0x9e3779b97f4a7c15);
+    if (BCryptGenRandom(NULL, (PUCHAR)keys, sizeof keys, BCRYPT_USE_SYSTEM_PREFERRED_RNG)) clack_fatal("the system gives no random numbers");
 #else
     keys[0] = (uint64_t)(uintptr_t)&keys ^ (uint64_t)time(NULL);
     keys[1] = keys[0] * UINT64_C(0x9e3779b97f4a7c15) ^ UINT64_C(0xbf58476d1ce4e5b9);
@@ -4319,31 +4320,8 @@ static bool fs_error(ClackString *err_out, const char *what, ClackString path) {
 #define PATH_SEP '\\'
 static bool is_sep(char c) { return c == '/' || c == '\\'; }
 
-static wchar_t *win_wide(ClackString s) {
-    ClackCStr cs;
-    if (!clack_cstr_open(&cs, s)) { errno = EINVAL; return NULL; }
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cs.p, -1, NULL, 0);
-    if (!n) { clack_cstr_close(&cs); errno = EILSEQ; return NULL; }
-    wchar_t *p = clack_calloc((size_t)n, sizeof *p);
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cs.p, -1, p, n)) {
-        clack_cstr_close(&cs);
-        free(p);
-        errno = EILSEQ;
-        return NULL;
-    }
-    clack_cstr_close(&cs);
-    return p;
-}
-
-static ClackString win_utf8(const wchar_t *s) {
-    if (!s) return clack_str_new();
-    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s, -1, NULL, 0, NULL, NULL);
-    if (!n) return clack_str_new();
-    ClackString out = str_buffer((size_t)n - 1);
-    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s, -1, out.data, n, NULL, NULL)) out.len = out.cap;
-    return out;
-}
-
+static wchar_t *win_wide(ClackString s) { return win_wider(s.data, s.len); }  /* clack_free() */
+static ClackString win_utf8(const wchar_t *s) { return s ? win_text(s, -1) : clack_str_new(); }
 static void win_errno(DWORD code) {
     switch (code) {
     case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: errno = ENOENT; break;
@@ -4418,7 +4396,7 @@ ClackString clack_path_stem(ClackString p) { return clack_str_slice(p, file_star
 static FILE *open_file(ClackString path, bool write_mode) {
     if (!path_ok(path)) return NULL;
 #ifdef CLACK_OS_WINDOWS
-    wchar_t *name = win_wide(path);
+    wchar_t *name = win_path(path);
     if (!name) return NULL;
     FILE *f = _wfopen(name, write_mode ? L"wb" : L"rb");
     free(name);
@@ -4497,11 +4475,23 @@ void clack_io_eprint(ClackString s) { if (s.len) { fwrite(s.data, 1, s.len, stde
 void clack_io_eprintln(ClackString s) { clack_io_eprint(s); fputc('\n', stderr); nobody_reads(stderr); }
 void clack_io_flush(void) { fflush(stdout); fflush(stderr); }
 
+#ifdef CLACK_OS_WINDOWS
+/* C's own stdin reads what is typed in the console's old character set. */
+static int next_typed(void) {
+    static char typed[4096]; static int64_t at, n; DWORD mode;
+    if (at < n) return (uint8_t)typed[at++];
+    if (!GetConsoleMode(win_handle(0), &mode)) return fgetc(stdin);
+    at = 0; n = win_read_console(win_handle(0), typed, sizeof typed);
+    return n > 0 ? (uint8_t)typed[at++] : EOF;
+}
+#else
+#define next_typed() fgetc(stdin)
+#endif
 bool clack_io_read_line(ClackString *out) {
     if (!out) return false;
     *out = (ClackString){0};
     int c;
-    while ((c = fgetc(stdin)) != EOF && c != '\n') clack_str_push_char(out, (char)c);
+    while ((c = next_typed()) != EOF && c != '\n') clack_str_push_char(out, (char)c);
     if (c == EOF) return out->len != 0;
     if (!out->len) *out = clack_str_new();
     else if (out->data[out->len - 1] == '\r') out->data[--out->len] = 0;
@@ -4555,7 +4545,7 @@ bool clack_fs_write_str(ClackString path, ClackString content, ClackString *err_
 bool clack_fs_append_str(ClackString path, ClackString content, ClackString *err_out) {
     if (!path_ok(path)) return fs_error(err_out, "append", path);
 #ifdef CLACK_OS_WINDOWS
-    wchar_t *name = win_wide(path);
+    wchar_t *name = win_path(path);
     if (!name) return fs_error(err_out, "append", path);
     FILE *f = _wfopen(name, L"ab");
     free(name);
@@ -4587,7 +4577,7 @@ bool clack_fs_rename(ClackString src, ClackString dst, ClackString *err_out) {
     bool ok = false;
     if (path_ok(src) && path_ok(dst)) {
 #ifdef CLACK_OS_WINDOWS
-        wchar_t *from = win_wide(src), *to = win_wide(dst);
+        wchar_t *from = win_path(src), *to = win_path(dst);
         if (from && to) {
             ok = MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
             if (!ok) win_errno(GetLastError());
@@ -4612,7 +4602,7 @@ bool clack_fs_remove_file(ClackString path, ClackString *err_out) {
     bool ok = false;
     if (path_ok(path)) {
 #ifdef CLACK_OS_WINDOWS
-        wchar_t *name = win_wide(path);
+        wchar_t *name = win_path(path);
         if (name) {
             ok = DeleteFileW(name) != 0;
             if (!ok) win_errno(GetLastError());
@@ -4644,7 +4634,7 @@ bool clack_fs_write_atomic(ClackString path, ClackString content, ClackString *e
         clack_str_drop(&temp);
         temp = clack_str_fmt("%s.clack-%lu-%lu-%u.tmp", dir.data,
                              (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount(), attempt);
-        wchar_t *name = win_wide(temp);
+        wchar_t *name = win_path(temp);
         if (!name) break;
         HANDLE h = CreateFileW(name, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
         DWORD code = GetLastError();
@@ -4695,7 +4685,7 @@ typedef enum { FS_MISSING, FS_OTHER, FS_DIR, FS_FILE, FS_LINK, FS_DIR_LINK } FsK
 static FsKind fs_kind(ClackString path, bool follow, int64_t *size) {
     if (!path_ok(path)) return FS_MISSING;
 #ifdef CLACK_OS_WINDOWS
-    wchar_t *name = win_wide(path);
+    wchar_t *name = win_path(path);
     if (!name) return FS_MISSING;
     WIN32_FILE_ATTRIBUTE_DATA info;
     BOOL ok = GetFileAttributesExW(name, GetFileExInfoStandard, &info);
@@ -4733,7 +4723,7 @@ int64_t clack_fs_file_size(ClackString path) {
 
 static bool mkdir_one(ClackString p) {
 #ifdef CLACK_OS_WINDOWS
-    wchar_t *name = win_wide(p);
+    wchar_t *name = win_path(p);
     if (!name) return false;
     int rc = _wmkdir(name);
     free(name);
@@ -4778,7 +4768,7 @@ ClackVec clack_fs_read_dir(ClackString path, bool *ok_out) {
     ClackString pattern = clack_str_clone(path);
     if (!is_sep(pattern.data[pattern.len - 1])) clack_str_push_char(&pattern, PATH_SEP);
     clack_str_push_char(&pattern, '*');
-    wchar_t *wide = win_wide(pattern);
+    wchar_t *wide = win_path(pattern);
     clack_str_drop(&pattern);
     if (!wide) return names;
     WIN32_FIND_DATAW entry;
@@ -4873,7 +4863,7 @@ static bool remove_tree(ClackString path, unsigned depth) {
         if (!depth && kind != FS_LINK) { errno = ENOTDIR; return false; }
         return clack_fs_remove_file(path, NULL);
     }
-    wchar_t *name = win_wide(path);
+    wchar_t *name = win_path(path);
     if (!name) return false;
     bool ok = _wrmdir(name) == 0;
     free(name);
@@ -4900,7 +4890,7 @@ bool clack_fs_remove_dir_all(ClackString path, ClackString *err_out) {
 bool clack_fs_copy_file(ClackString src, ClackString dst, ClackString *err_out) {
     if (!path_ok(src) || !path_ok(dst)) return fs_error(err_out, "copy to", dst);
 #ifdef CLACK_OS_WINDOWS
-    wchar_t *from = win_wide(src), *to = win_wide(dst);
+    wchar_t *from = win_path(src), *to = win_path(dst);
     bool ok = false;
     if (from && to) {
         ok = CopyFileW(from, to, FALSE) != 0;
@@ -4945,11 +4935,17 @@ bool clack_fs_copy_file(ClackString src, ClackString dst, ClackString *err_out) 
 ClackString clack_fs_canonicalize(ClackString path) {
     if (!path_ok(path)) return clack_str_new();
 #ifdef CLACK_OS_WINDOWS
-    wchar_t *name = win_wide(path);
+    wchar_t *name = win_path(path);
     if (!name) return clack_str_new();
-    wchar_t *full = _wfullpath(NULL, name, 0);
+    HANDLE h = CreateFileW(name, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    DWORD code = GetLastError(), room = h == INVALID_HANDLE_VALUE ? 0 : GetFinalPathNameByHandleW(h, NULL, 0, 0);
     free(name);
-    ClackString result = win_utf8(full);
+    wchar_t *full = clack_calloc((size_t)room + 1, sizeof *full);
+    if (h == INVALID_HANDLE_VALUE) win_errno(code);
+    else { if (GetFinalPathNameByHandleW(h, full, room, 0) >= room) *full = 0; CloseHandle(h); }
+    /* It begins with `\\?\`, which few programs understand and few paths need. */
+    bool plain = !wcsncmp(full, L"\\\\?\\", 4) && full[5] == ':' && wcslen(full) < 260;
+    ClackString result = win_utf8(full + (plain ? 4 : 0));
 #else
     ClackCStr cs;
     if (!clack_cstr_open(&cs, path)) { errno = EINVAL; return clack_str_new(); }
@@ -4961,6 +4957,10 @@ ClackString clack_fs_canonicalize(ClackString path) {
     return result;
 }
 
+#ifdef CLACK_OS_WINDOWS
+#include "clack_win_rt.h"
+#endif
+
 /* Environment. argv is borrowed for the lifetime of the program. */
 static int rt_argc;
 static char **rt_argv;
@@ -4970,6 +4970,9 @@ void clack_rt_init(int argc, char **argv) {
     rt_argv = argv;
     ignore_sigpipe();
 #ifdef CLACK_OS_WINDOWS
+    clack_win_main = GetCurrentThreadId();
+    rt_argv = win_arguments(&rt_argc);
+    console_begin();
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
@@ -5275,107 +5278,6 @@ static void run_child(ClackString program, ClackVec args, ClackString cwd,
         r->ok = captured && r->exit_code == 0;
     }
 }
-#else
-/* Inverse of the Microsoft C runtime argv decoder. Double all backslashes
- * before a quote, including the closing delimiter, and escape literal quotes. */
-static void win_quote(ClackString *cmd, ClackString arg) {
-    clack_str_push_char(cmd, '"');
-    size_t slashes = 0;
-    for (size_t i = 0; i < arg.len; ++i) {
-        if (arg.data[i] == '\\') { ++slashes; continue; }
-        if (arg.data[i] == '"') slashes = size_add(size_mul(slashes, 2), 1);
-        while (slashes) { --slashes; clack_str_push_char(cmd, '\\'); }
-        clack_str_push_char(cmd, arg.data[i]);
-    }
-    while (slashes) { --slashes; clack_str_push_cstr(cmd, "\\\\"); }
-    clack_str_push_char(cmd, '"');
-}
-
-static bool win_capture(HANDLE pipes[2], HANDLE process, int64_t timeout_ms,
-                        bool *expired, ClackCmdOutput *r) {
-    int64_t start = clack_time_monotonic_ns();
-    bool ok = true, done = false;
-    char buf[8192];
-    for (;;) {
-        bool progress = false;
-        for (int i = 0; i < 2; ++i) {
-            DWORD ready, n;
-            if (!PeekNamedPipe(pipes[i], NULL, 0, NULL, &ready, NULL)) {
-                if (GetLastError() != ERROR_BROKEN_PIPE) ok = false;
-                continue;
-            }
-            if (!ready) continue;
-            if (ready > sizeof buf) ready = (DWORD)sizeof buf;
-            if (!ReadFile(pipes[i], buf, ready, &n, NULL)) { ok = false; continue; }
-            clack_str_push_len(i ? &r->stderr_str : &r->stdout_str, buf, n);
-            if (n) progress = true;
-        }
-        if (done && !progress) return ok;
-        if (timeout_ms > 0 && (clack_time_monotonic_ns() - start) / 1000000 >= timeout_ms) {
-            *expired = true;
-            TerminateProcess(process, 1);
-            WaitForSingleObject(process, INFINITE);
-            clack_str_push_cstr(&r->stderr_str, "\nprocess timeout exceeded");
-            return false;
-        }
-        DWORD status = WaitForSingleObject(process, progress ? 0 : 5);
-        if (status == WAIT_FAILED) return false;
-        done = status == WAIT_OBJECT_0;
-    }
-}
-
-static void run_child(ClackString program, ClackVec args, ClackString cwd,
-                      int64_t timeout_ms, ClackCmdOutput *r) {
-    bool expired = false;
-    if (memchr(program.data, '"', program.len)) return;
-    ClackString cmd = clack_str_new();
-    win_quote(&cmd, program);
-    for (size_t i = 0; i < args.len; ++i) {
-        clack_str_push_char(&cmd, ' ');
-        win_quote(&cmd, ((ClackString *)args.data)[i]);
-    }
-    wchar_t *line = win_wide(cmd), *dir = cwd.len ? win_wide(cwd) : NULL;
-    clack_str_drop(&cmd);
-    HANDLE reads[2] = {NULL, NULL}, writes[2] = {NULL, NULL};
-    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
-    STARTUPINFOW si = {0};
-    PROCESS_INFORMATION pi = {0};
-    DWORD code = ERROR_INVALID_PARAMETER;
-    if (!line || (cwd.len && !dir)) goto cleanup;
-    for (int i = 0; i < 2; ++i) {
-        if (!CreatePipe(&reads[i], &writes[i], &sa, 0) || !SetHandleInformation(reads[i], HANDLE_FLAG_INHERIT, 0)) {
-            code = GetLastError();
-            goto cleanup;
-        }
-    }
-    si.cb = sizeof si;
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = writes[0];
-    si.hStdError = writes[1];
-    if (!CreateProcessW(NULL, line, NULL, NULL, TRUE, 0, NULL, dir, &si, &pi)) {
-        code = GetLastError();
-        goto cleanup;
-    }
-    for (int i = 0; i < 2; ++i) { CloseHandle(writes[i]); writes[i] = NULL; }
-    if (win_capture(reads, pi.hProcess, timeout_ms, &expired, r) && GetExitCodeProcess(pi.hProcess, &code)) {
-        r->exit_code = code;
-        r->ok = !code;
-    }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-cleanup:
-    if (r->exit_code == -1 && !expired) {
-        win_errno(code);
-        clack_str_push_cstr(&r->stderr_str, strerror(errno));
-    }
-    for (int i = 0; i < 2; ++i) {
-        if (reads[i]) CloseHandle(reads[i]);
-        if (writes[i]) CloseHandle(writes[i]);
-    }
-    free(line);
-    free(dir);
-}
 #endif
 
 #ifdef CLACK_WASI
@@ -5478,6 +5380,10 @@ int64_t clack_time_monotonic_ns(void) {
 #endif
 }
 
+#ifdef CLACK_OS_WINDOWS
+#define CLACK_WIN_POSIX  /* from here on the names are those of POSIX, and errno has the system's numbers */
+#include "clack_win.h"
+#endif
 const ClackStopOps *clack_stop_ops = NULL;
 int clack_test_locks = -1; volatile uint64_t *clack_test_waits = NULL;
 _Thread_local ClackKept *clack_kept;
@@ -5485,9 +5391,6 @@ _Thread_local int clack_half_done;
 _Thread_local int clack_panicking;
 
 bool clack_wait_fd(int fd, bool for_write, int64_t timeout_ms) {
-#ifdef CLACK_OS_WINDOWS
-    return fd >= 0;
-#else
     bool stoppable = clack_stoppable();
     if (!stoppable && timeout_ms < 0) return true;
     int64_t start = clack_time_monotonic_ns();
@@ -5509,7 +5412,6 @@ bool clack_wait_fd(int fd, bool for_write, int64_t timeout_ms) {
         int64_t deadline = clack_stop_ops->left_ms();
         if (deadline >= 0 && (left < 0 || deadline < left)) left = deadline;
     }
-#endif
 }
 
 void clack_time_sleep_ms(int64_t ms) {
@@ -6051,6 +5953,41 @@ int64_t clack_proc_pipe_spawn(ClackString program, ClackVec args, ClackString cw
     return (int64_t)(slot + 1);
 }
 
+int64_t clack_proc_pipe_wait(int64_t handle) {
+    ClackPipeProc *p = pipe_proc_get(handle);
+    if (!p) return -1;
+    if (p->stdin_fd >= 0) { close(p->stdin_fd); p->stdin_fd = -1; }
+    if (p->stdout_fd >= 0) { close(p->stdout_fd); p->stdout_fd = -1; }
+    int status = 0;
+    bool stopped = false;
+    if (clack_stoppable()) {
+        pid_t done;
+        while (!(done = waitpid(p->pid, &status, WNOHANG)) || (done < 0 && errno == EINTR)) {
+            if (clack_stopped()) {
+                stopped = true;
+                if (p->pid > 0) {
+                    if (getpgid(p->pid) == p->pid) kill(-p->pid, SIGKILL);
+                    kill(p->pid, SIGKILL);
+                    while (waitpid(p->pid, &status, 0) < 0 && errno == EINTR) {}
+                }
+                break;
+            }
+            clack_stop_ops->nap(5);
+        }
+    } else while (waitpid(p->pid, &status, 0) < 0 && errno == EINTR) {}
+    pipe_slot_release(p);
+    if (stopped) return -1;
+    return WIFEXITED(status) ? (int64_t)WEXITSTATUS(status) : (WIFSIGNALED(status) ? (int64_t)(128 + WTERMSIG(status)) : -1);
+}
+
+void clack_proc_pipe_kill(int64_t handle) {
+    ClackPipeProc *p = pipe_proc_get(handle);
+    if (!p) return;
+    if (p->pid > 0) { kill(-p->pid, SIGKILL); kill(p->pid, SIGKILL); }
+    (void)clack_proc_pipe_wait(handle);
+}
+#endif
+
 bool clack_proc_pipe_write(int64_t handle, ClackString data) {
     ClackPipeProc *p = pipe_proc_get(handle);
     if (!p || p->stdin_fd < 0) return false;
@@ -6136,53 +6073,6 @@ void clack_proc_pipe_close_stdin(int64_t handle) {
     ClackPipeProc *p = pipe_proc_get(handle);
     if (p && p->stdin_fd >= 0) { close(p->stdin_fd); p->stdin_fd = -1; }
 }
-
-int64_t clack_proc_pipe_wait(int64_t handle) {
-    ClackPipeProc *p = pipe_proc_get(handle);
-    if (!p) return -1;
-    if (p->stdin_fd >= 0) { close(p->stdin_fd); p->stdin_fd = -1; }
-    if (p->stdout_fd >= 0) { close(p->stdout_fd); p->stdout_fd = -1; }
-    int status = 0;
-    bool stopped = false;
-    if (clack_stoppable()) {
-        pid_t done;
-        while (!(done = waitpid(p->pid, &status, WNOHANG)) || (done < 0 && errno == EINTR)) {
-            if (clack_stopped()) {
-                stopped = true;
-                if (p->pid > 0) {
-                    if (getpgid(p->pid) == p->pid) kill(-p->pid, SIGKILL);
-                    kill(p->pid, SIGKILL);
-                    while (waitpid(p->pid, &status, 0) < 0 && errno == EINTR) {}
-                }
-                break;
-            }
-            clack_stop_ops->nap(5);
-        }
-    } else while (waitpid(p->pid, &status, 0) < 0 && errno == EINTR) {}
-    pipe_slot_release(p);
-    if (stopped) return -1;
-    return WIFEXITED(status) ? (int64_t)WEXITSTATUS(status) : (WIFSIGNALED(status) ? (int64_t)(128 + WTERMSIG(status)) : -1);
-}
-
-void clack_proc_pipe_kill(int64_t handle) {
-    ClackPipeProc *p = pipe_proc_get(handle);
-    if (!p) return;
-    if (p->pid > 0) { kill(-p->pid, SIGKILL); kill(p->pid, SIGKILL); }
-    (void)clack_proc_pipe_wait(handle);
-}
-#else
-bool clack_term_raw_enter(void) { return false; }
-void clack_term_raw_exit(void) {}
-int64_t clack_term_cols(void) { return 80; }
-int64_t clack_term_rows(void) { return 24; }
-ClackString clack_term_read_key(int64_t timeout_ms) { (void)timeout_ms; return clack_str_new(); }
-int64_t clack_proc_pipe_spawn(ClackString p, ClackVec a, ClackString c) { (void)p;(void)a;(void)c; return -1; }
-bool clack_proc_pipe_write(int64_t h, ClackString d) { (void)h;(void)d; return false; }
-bool clack_proc_pipe_read_line(int64_t h, int64_t t, ClackString *o) { (void)h;(void)t; *o=clack_str_new(); return false; }
-void clack_proc_pipe_close_stdin(int64_t h) { (void)h; }
-int64_t clack_proc_pipe_wait(int64_t h) { (void)h; return -1; }
-void clack_proc_pipe_kill(int64_t h) { (void)h; }
-#endif
 #endif /* CLACK_SHA_ONLY */
 #ifndef CLACK_SHA_ONLY
 #include <stdatomic.h>
