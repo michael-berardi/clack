@@ -181,7 +181,7 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - `TcpStream` and `UnixStream` `set_read_timeout` and `set_write_timeout` reject `Some(Duration::ZERO)` with `InvalidInput` and saturate large durations, as in Rust.
 - `std::thread::Builder::spawn` sets the thread name before returning, so `handle.thread().name()` sees it at once.
 - `std::http`: `save_to` marks its temporary file `FD_CLOEXEC`, `query` inserts before `#fragment`, duplicate response headers are preserved, raw `POST` no longer injects `application/x-www-form-urlencoded`, empty `PUT` sends `Content-Length: 0`, and `303 See Other` rewrites `PUT`, `PATCH` and `DELETE` to `GET`.
-- `broadcast::Receiver::recv` and `watch::Receiver::borrow` now call a user-defined `impl Clone`; low-level `sync::mutex_lock` panics on re-entrant deadlock instead of returning unlocked.
+- `broadcast::Receiver::recv` and `watch::Receiver::borrow` now call a user-defined `impl Clone`; low-level `sync::mutex_lock` stops the program for a mutex that was dropped or that this thread already holds, instead of returning unlocked. The number 0 still means no mutex.
 - `tokio::time::Interval::tick()` no longer advances its schedule when cancelled in `timeout` or `select!`.
 - `tokio::runtime::Runtime` tracks tasks spawned on it and cancels them on `drop`, `shutdown_background` and `shutdown_timeout`.
 - `library/pty` can open a master/slave pair that keeps the slave descriptor open, passes custom `argv[0]`, preserves pixel dimensions and reports OS errno codes.

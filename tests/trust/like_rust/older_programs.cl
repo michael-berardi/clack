@@ -12,5 +12,6 @@ fn main() {
     let c: Call = Box::new(|s: &str| s.len());
     println!("{} {} {}", c("ab"), after("Every  5M "), inner(" abcd "));
     println!("{} {} {} {}", first_of("ab"), first_of("aSt"), first_of("atS"), first_of("abS"));
+    std::sync::mutex_lock(0); std::sync::mutex_unlock(0);
     println!("{} {}", other_way(""), other_way("xS"));
 }
