@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-**Loops over lists are faster, with every check that can fail still made.** A radix sort of a million pixels takes 15% fewer cycles than with 0.8.0.
+**Loops over lists are faster, with every check that can fail still made.** The [benchmark of the Rattle project](docs/RATTLE_COMPARISON.md) that sorts a million pixels takes 19% fewer cycles than with 0.8.0, the radix sort of Clack's own suite 3%.
 
 ### New
 - **Programs for Windows on x86-64.** `clack build --target x86_64-pc-windows-gnu` makes a `.exe` that needs no other files, on a Mac or Linux with mingw-w64. Files, paths, processes, threads, tasks, sockets, the console and `std::http` answer as Rust's do on Windows. 774 of the test programs run in Wine. They have not been run on a PC with Windows yet. [How to](docs/guide.md#programs-for-windows-and-linux)
