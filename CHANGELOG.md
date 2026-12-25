@@ -32,9 +32,12 @@ Clack gets a language server, tests that make their own input, tests that try th
 - Tests run side by side, each in a process of its own. `#[serial]` keeps one alone, and tests that take turns with a `static` `Mutex<()>` still do.
 - `clack check` after an edit looks only at what the edit can have changed. The answer is the same. `--no-cache` checks everything.
 - A failed `assert_eq!` shows both values, also in simulated tests.
+- One text in a `Json` can have up to 4 GB, and one list four billion values.
 
 ### Faster
-@@FASTER@@
+- Against 0.7.1, on the same 22 programs: counting words in a map takes 29% of the time, a map with two million texts 47%, splitting text 46%, reading a file line by line 52%, reading and writing JSON 52% with half the memory, building a long text 54%, and sorting texts 84%. The rest are as before.
+- `format!` with texts and whole numbers makes room once and writes straight into it, also in `s.push_str(&format!(..))`.
+- JSON objects that have the same names share them.
 - Small blocks of memory come from Clack's own allocator, each thread with pages of its own. C code of your own that is built with the program, sanitizers and tools that watch `malloc` still get the system's. `CLACK_SYSTEM_MALLOC=1` turns it off.
 - `for (k, v) in &map` copies neither keys nor values. The lines and parts of a text that was read from a file are views of it.
 - `rotate_left`, `count_ones`, `leading_zeros`, `swap_bytes` and their like are a few steps instead of loops, and work for `i8`.
