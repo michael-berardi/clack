@@ -279,7 +279,18 @@ static inline type name(type a, type b, const char *file, int line) { \
 }
 CLACK_WIDE(clack_add_i128, clack_i128, __builtin_add_overflow, "integer overflow in i128 addition")
 CLACK_WIDE(clack_sub_i128, clack_i128, __builtin_sub_overflow, "integer overflow in i128 subtraction")
-CLACK_WIDE(clack_mul_i128, clack_i128, __builtin_mul_overflow, "integer overflow in i128 multiplication")
+/* clang calls a function for this that gcc's library, which Linux links, does not have: by the sizes, then the sign. */
+static inline bool clack_mul_over_i128(clack_i128 a, clack_i128 b, clack_i128 *r) {
+#if defined(__clang__) && !defined(__APPLE__)
+    clack_u128 x = a < 0 ? -(clack_u128)a : (clack_u128)a, y = b < 0 ? -(clack_u128)b : (clack_u128)b, m;
+    bool below = (a < 0) != (b < 0), over = __builtin_mul_overflow(x, y, &m);
+    *r = (clack_i128)(below ? -m : m);
+    return over || m > (clack_u128)INT128_MAX + below;
+#else
+    return __builtin_mul_overflow(a, b, r);
+#endif
+}
+CLACK_WIDE(clack_mul_i128, clack_i128, clack_mul_over_i128, "integer overflow in i128 multiplication")
 CLACK_WIDE(clack_add_u128, clack_u128, __builtin_add_overflow, "integer overflow in u128 addition")
 CLACK_WIDE(clack_sub_u128, clack_u128, __builtin_sub_overflow, "integer underflow in u128 subtraction")
 CLACK_WIDE(clack_mul_u128, clack_u128, __builtin_mul_overflow, "integer overflow in u128 multiplication")

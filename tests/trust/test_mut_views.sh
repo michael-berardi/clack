@@ -5,6 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 CLACK=${CLACK:-${1:-$PWD/build/clack}}; DIR=$PWD/tests/trust/mut_views; WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
+export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}"  # Box::leak and a panic leave memory; Linux would count it
 export CLACK_CACHE_DIR=$WORK/cache
 printf '#!/bin/sh\nexec cc -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer "$@"\n' > "$WORK/checked"; chmod +x "$WORK/checked"
 echo 'int main(void) { return 0; }' > "$WORK/t.c"; checked=; if "$WORK/checked" "$WORK/t.c" -o "$WORK/t" 2>/dev/null && "$WORK/t"; then checked=1; fi

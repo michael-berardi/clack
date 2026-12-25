@@ -12,7 +12,7 @@ Error { kind: InvalidInput, message: "cannot set a 0 duration timeout" }
 Error { kind: InvalidInput, message: "invalid socket address" } invalid socket address
 Error { kind: InvalidInput, message: "could not resolve to any addresses" } could not resolve to any addresses
 invalid port value
-failed to lookup address information: nodename nor servname provided, or not known Custom { kind: Uncategorized, error: "failed to lookup address information: nodename nor servname provided, or not known" }
+true true
 Some(AddrInUse)
 Some(true)
 true

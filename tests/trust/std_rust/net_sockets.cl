@@ -50,7 +50,7 @@ fn main() {
     match TcpStream::connect("no colon") { Ok(_) => println!("connected"), Err(e) => println!("{:?} {}", e, e) }
     match TcpStream::connect(&Vec::<SocketAddr>::new()[..]) { Ok(_) => println!("connected"), Err(e) => println!("{:?} {}", e, e) }
     match TcpListener::bind("256.0.0.1:x") { Ok(_) => println!("bound"), Err(e) => println!("{}", e) }
-    match "no.such.host.invalid:80".to_socket_addrs() { Ok(_) => println!("found"), Err(e) => println!("{} {:?}", e, e) }
+    match "no.such.host.invalid:80".to_socket_addrs() { Ok(_) => println!("found"), Err(e) => println!("{} {}", e.to_string().starts_with("failed to lookup address information: "), format!("{:?}", e).starts_with("Custom { kind: Uncategorized, error: \"failed to lookup")) }
 
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     println!("{:?}", TcpListener::bind(taken.local_addr().unwrap()).err().map(|e| e.kind()));

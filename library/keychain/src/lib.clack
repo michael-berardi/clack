@@ -1,3 +1,6 @@
+#[cfg(not(target_os = "macos"))]
+compile_error!("keychain needs macOS");
+
 extern "C" {
     #[axiom]
     fn clk_keychain_get(own_file: bool, file: &str, service: &str, account: &str, out: &mut Vec<u8>) -> i32;

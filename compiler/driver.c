@@ -1439,8 +1439,9 @@ static bool export_reports(Build *b) {
         char version[VERSION_CAP];
         if (!clack_cc_version(b->cc, version, sizeof(version))) { complain("the C compiler does not say its version", b->cc); return false; }
         if (clack_is_dir(path)) path = join(&b->arena, path, ".clack-evidence.json");
-        if (!make_parent(&b->arena, path) || !clack_write_evidence_json(path, &b->ss, &b->sema,
-            &b->mir, &b->proofs, b->target, version, b->compiler_sha, b->binary_sha)) {
+        char exe[PATH_CAP], own_sha[65];  /* evidence names the compiler's file itself */
+        if (!make_parent(&b->arena, path) || !clack_executable_path(exe, sizeof(exe)) || !clack_sha256_file_hex(exe, own_sha) || !clack_write_evidence_json(path, &b->ss, &b->sema,
+            &b->mir, &b->proofs, b->target, version, own_sha, b->binary_sha)) {
             complain("failed to write evidence", path); return false;
         }
     }
@@ -1559,8 +1560,7 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
             goto done;
         }
         find_quick(&b);
-        char exe[PATH_CAP];
-        if (!(req->evidence_path ? clack_executable_path(exe, sizeof(exe)) && clack_sha256_file_hex(exe, b.compiler_sha) : clack_compiler_id(b.compiler_sha))) {  /* evidence names the file itself */
+        if (!clack_compiler_id(b.compiler_sha)) {
             complain("cannot hash compiler executable", "clack"); goto done;
         }
     }

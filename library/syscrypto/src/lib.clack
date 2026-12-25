@@ -1,3 +1,6 @@
+#[cfg(not(target_os = "macos"))]
+compile_error!("syscrypto needs macOS");
+
 extern "C" {
     #[axiom]
     fn clk_crypto_random(n: usize, out: &mut Vec<u8>) -> i32;
