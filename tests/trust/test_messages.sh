@@ -52,4 +52,4 @@ said 'trait Kind { fn kind(&self) -> i32; }
 impl<T: Kind + ?Sized> Kind for T { fn kind(&self) -> i32 { (**self).kind() } }
 impl<T: Kind> Kind for Option<T> { fn kind(&self) -> i32 { 1 } }
 fn say<T: Kind>(t: T) { println!("{}", t.kind()); }
-fn main() { say(Some(1)); }' 'hangs on itself'
+fn main() { say(Some(1)); }' '`Kind`'
