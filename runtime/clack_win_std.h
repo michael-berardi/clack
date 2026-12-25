@@ -94,7 +94,7 @@ int64_t clack_std_fd_set(int64_t handle, int64_t what, int64_t a, int64_t b) {
     if (what == 3) {
         OVERLAPPED all = {0};
         if (a == 2) return UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &all) ? 0 : LAST;
-        return LockFileEx(h, (a ? 0 : LOCKFILE_EXCLUSIVE_LOCK) | (b ? LOCKFILE_FAIL_IMMEDIATELY : 0), 0, MAXDWORD, MAXDWORD, &all) ? 0 : LAST;
+        return LockFileEx(h, (a ? 0 : LOCKFILE_EXCLUSIVE_LOCK) | (b ? LOCKFILE_FAIL_IMMEDIATELY : 0), 0, MAXDWORD, MAXDWORD, &all) ? 0 : b && GetLastError() == ERROR_LOCK_VIOLATION ? -(int64_t)WSAEWOULDBLOCK : LAST;
     }
     int sets = what == 2 ? 1 : (int)what - 4; FILETIME m = of_ns(a), u = of_ns(b);
     return SetFileTime(h, NULL, sets & 2 ? &u : NULL, sets & 1 ? &m : NULL) ? 0 : LAST;
