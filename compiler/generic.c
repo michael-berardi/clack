@@ -4461,7 +4461,7 @@ static void finish(G *g, Expr *e) {
         path->path_segs = arena_alloc(g->a, sizeof(segs)); memcpy(path->path_segs, segs, sizeof(segs)); path->path_len = 3; path->str_val = "std::task::__await";
         *e = *call_expr(g, path, in, e->span); e->known = t; e->site = s; e->awaited = true;
     }
-    if (e->apart) { Expr *in = e->tail_expr; T *t = e->known; bool awaited = e->awaited, scope = e->stop_scope; *e = *in; e->known = t; e->site = s; e->awaited |= awaited; e->stop_scope |= scope; }
+    if (e->apart) { Expr *in = e->tail_expr; T *t = e->known; bool awaited = e->awaited, scope = e->stop_scope, owned = e->owned_copy; *e = *in; e->known = t; e->site = s; e->awaited |= awaited; e->stop_scope |= scope; e->owned_copy |= owned; }
     if (e->kind == EXPR_UNARY && e->op == TOK_AMP && operand(e)->kind == EXPR_UNARY && operand(e)->op == TOK_STAR && resolve(operand(e)->known) && resolve(operand(e)->known)->kind == TY_DYN) {
         /* `&*b` of a boxed `dyn`, or of a reference to one */
         Expr *of = operand(operand(e)); T *t = resolve(of->known), *in = plain(operand(e)->known); bool mut = e->is_mut_ref; Item *it = dyn_item(g, dyn_of(g, in), mut ? 2 : 1); struct Site *was = e->site;
@@ -4492,7 +4492,8 @@ static void finish(G *g, Expr *e) {
     struct Site now = *s; *s = (struct Site){0};
     bool each = (now.what == DO_CALL || now.what == DO_METHOD) && now.fn && gives_each(g, now.fn);
     T *known = e->known, *self = now.what == DO_METHOD && now.self ? plain(now.self) : NULL; bool own = !each && self && type_item(g, self) && !textual(g, self);
-    finish_site(g, e, &now); e->each = each; e->of_type = own && e->kind == EXPR_METHOD_CALL;
+    bool owned = e->owned_copy; finish_site(g, e, &now); e->owned_copy |= owned;  /* a method of a text or a list has become a call: a copy is asked for all the same */
+    e->each = each; e->of_type = own && e->kind == EXPR_METHOD_CALL;
     if (now.to) to_dyn(g, e, now.from, now.to);
     e->known = known; e->site = NULL;
 }
