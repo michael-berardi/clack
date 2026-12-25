@@ -14,7 +14,7 @@ import re, sys, platform
 tmp = sys.argv[1]
 mine = 'macos' if platform.system() == 'Darwin' else 'linux'
 arch = 'aarch64' if platform.machine() in ('arm64', 'aarch64') else platform.machine()
-lines = open(tmp + '/libc/src/unix.clack').read().split('\n')
+lines = open(tmp + '/libc/src/lib.clack').read().split('\n')
 consts, types, structs, links = [], [], {}, []
 cfg, struct = None, None
 for line in lines:
@@ -117,7 +117,7 @@ PY
 python3 -I - "$tmp" <<'PY'
 import re, shutil, subprocess, sys
 tmp = sys.argv[1]
-text = open(tmp + '/libc/src/unix.clack').read()
+text = open(tmp + '/libc/src/lib.clack').read()
 size = {'i8': 1, 'u8': 1, 'i16': 2, 'u16': 2, 'i32': 4, 'u32': 4, 'i64': 8, 'u64': 8, 'usize': 8, 'isize': 8, 'f64': 8}
 c_name = {'c_void': 'unsigned char', 'c_char': 'char', 'c_short': 'short', 'c_int': 'int', 'c_uint': 'unsigned', 'c_long': 'long',
           'sighandler_t': 'size_t', 'DIR': 'unsigned char', 'pthread_t': 'uintptr_t', 'fsblksize_t': '__typeof__(((struct statfs *)0)->f_bsize)'}

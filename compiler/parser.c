@@ -2899,13 +2899,16 @@ static void members(Parser *p, Item ***list, int *count, bool foreign) {
     expect(p, TOK_LBRACE);
     ClackMacro *macros = p->macros;
     int before = *count;
-    bool gone = false;
     while (kind(p) != TOK_RBRACE && kind(p) != TOK_EOF) {
-        if (kind(p) == TOK_HASH && look(p, 1)->kind == TOK_BANG) { gone |= inner_unbuilt(p); attribute(p, NULL); continue; }
+        if (kind(p) == TOK_HASH && look(p, 1)->kind == TOK_BANG) {
+            if (!inner_unbuilt(p)) { attribute(p, NULL); continue; }
+            *count = before;
+            for (int deep = 0; kind(p) != TOK_EOF && (deep || kind(p) != TOK_RBRACE);) { TokenKind k = take(p)->kind; deep += k == TOK_LBRACE ? 1 : k == TOK_RBRACE ? -1 : 0; }
+            break;
+        }
         next_item(p, list, count, foreign);
     }
     expect(p, TOK_RBRACE);
-    if (gone) *count = before;
     p->macros = macros;
 }
 
@@ -3199,7 +3202,7 @@ ModuleAst *clack_parse(Arena *arena, const TokenList *tokens, int file_id,
         if (t->len == 12 && (!memcmp(t->text, "JsonWriter__", 12) || !memcmp(t->text, "JsonReader__", 12))) diag_add(diags, DIAG_ERROR, "CL3003", t->span, "this name is kept for the language", NULL);
     }
     Parser p = {.arena = arena, .diags = diags, .module = m, .tokens = tokens, .file = tokens, .local_end = TOK_EOF, .items = &m->items, .item_count = &m->item_count};
-    while (kind(&p) != TOK_EOF) {
+    while (kind(&p) != TOK_EOF && !p.gone) {
         if (!eat(&p, TOK_SEMI)) top_level(&p);
     }
     if (p.gone) m->item_count = 0;
