@@ -1,9 +1,9 @@
 import Foundation
 
 let n = 800
-var a: [Double] = []
-var b: [Double] = []
-var c: [Double] = []
+var a: [Double] = []; a.reserveCapacity(n * n)
+var b: [Double] = []; b.reserveCapacity(n * n)
+var c: [Double] = []; c.reserveCapacity(n * n)
 for i in 0..<n {
     for j in 0..<n {
         a.append(Double((i + 2 * j) % 7))

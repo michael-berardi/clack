@@ -1,7 +1,7 @@
 fn main() {
     let n: usize = 5000000;
-    let mut a: Vec<i64> = Vec::new();
-    let mut t: Vec<i64> = Vec::new();
+    let mut a: Vec<i64> = Vec::with_capacity(n);
+    let mut t: Vec<i64> = Vec::with_capacity(n);
     let mut x: i64 = 42;
     for _ in 0..n {
         x = (x * 1103515245 + 12345) % 2147483648;

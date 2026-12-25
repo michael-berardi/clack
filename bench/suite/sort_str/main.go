@@ -8,7 +8,7 @@ import (
 
 func main() {
 	n := 500000
-	var keys []string
+	keys := make([]string, 0, n)
 	var x int64 = 7
 	for i := 0; i < n; i++ {
 		x = (x*1103515245 + 12345) % 2147483648

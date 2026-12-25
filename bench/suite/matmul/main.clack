@@ -1,8 +1,8 @@
 fn main() {
     let n: usize = 800;
-    let mut a: Vec<f64> = Vec::new();
-    let mut b: Vec<f64> = Vec::new();
-    let mut c: Vec<f64> = Vec::new();
+    let mut a: Vec<f64> = Vec::with_capacity(n * n);
+    let mut b: Vec<f64> = Vec::with_capacity(n * n);
+    let mut c: Vec<f64> = Vec::with_capacity(n * n);
     for i in 0..n {
         for j in 0..n {
             a.push(((i + 2 * j) % 7) as f64);

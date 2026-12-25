@@ -57,9 +57,9 @@ fn msort(keys: &Vec<String>, a: &mut Vec<i64>, t: &mut Vec<i64>, lo: usize, hi: 
 
 fn main() {
     let n: usize = 500000;
-    let mut keys: Vec<String> = Vec::new();
-    let mut a: Vec<i64> = Vec::new();
-    let mut t: Vec<i64> = Vec::new();
+    let mut keys: Vec<String> = Vec::with_capacity(n);
+    let mut a: Vec<i64> = Vec::with_capacity(n);
+    let mut t: Vec<i64> = Vec::with_capacity(n);
     let mut x: i64 = 7;
     for i in 0..n {
         x = (x * 1103515245 + 12345) % 2147483648;

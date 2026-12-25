@@ -1,5 +1,5 @@
 let n = 500000
-var keys: [String] = []
+var keys: [String] = []; keys.reserveCapacity(n)
 var x: Int64 = 7
 for _ in 0..<n {
     x = (x * 1103515245 + 12345) % 2147483648

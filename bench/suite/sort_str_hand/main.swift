@@ -56,9 +56,9 @@ func msort(_ keys: [String], _ a: inout [Int64], _ t: inout [Int64], _ lo: Int, 
 }
 
 let n = 500000
-var keys: [String] = []
-var a: [Int64] = []
-var t: [Int64] = []
+var keys: [String] = []; keys.reserveCapacity(n)
+var a: [Int64] = []; a.reserveCapacity(n)
+var t: [Int64] = []; t.reserveCapacity(n)
 var x: Int64 = 7
 for i in 0..<n {
     x = (x * 1103515245 + 12345) % 2147483648

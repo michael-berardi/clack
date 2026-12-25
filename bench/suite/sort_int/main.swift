@@ -1,6 +1,6 @@
 let n = 5000000
-var a: [Int64] = []
-var t: [Int64] = []
+var a: [Int64] = []; a.reserveCapacity(n)
+var t: [Int64] = []; t.reserveCapacity(n)
 var x: Int64 = 42
 for _ in 0..<n {
     x = (x * 1103515245 + 12345) % 2147483648

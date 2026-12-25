@@ -60,8 +60,9 @@ func msort(keys []string, a, t []int64, lo, hi int) {
 
 func main() {
 	n := 500000
-	var keys []string
-	var a, t []int64
+	keys := make([]string, 0, n)
+	a := make([]int64, 0, n)
+	t := make([]int64, 0, n)
 	var x int64 = 7
 	for i := 0; i < n; i++ {
 		x = (x*1103515245 + 12345) % 2147483648

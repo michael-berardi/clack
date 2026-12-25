@@ -4,7 +4,9 @@ import "fmt"
 
 func main() {
 	n := 800
-	var a, b, c []float64
+	a := make([]float64, 0, n * n)
+	b := make([]float64, 0, n * n)
+	c := make([]float64, 0, n * n)
 	for i := 0; i < n; i++ {
 		for j := 0; j < n; j++ {
 			a = append(a, float64((i+2*j)%7))

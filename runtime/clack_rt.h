@@ -488,6 +488,8 @@ static inline char *clack_str_more(ClackString *s, size_t n) {
 static inline void clack_str_ends(ClackString *s, char *at) { *at = 0; s->len = (size_t)(at - s->data); }
 char *clack_put_i64(char *to, int64_t v);  /* where it ends; there is room for 21 bytes, more than it may be */
 char *clack_put_u64(char *to, uint64_t v);
+static inline size_t clack_need_u64(uint64_t v) { return v < UINT64_C(100000000000000) ? 14 : 20; }  /* enough for one of these */
+static inline size_t clack_need_i64(int64_t v) { return (uint64_t)v < UINT64_C(100000000000000) ? 14 : 21; }
 ClackString clack_str_concat(ClackString a, ClackString b);
 static inline bool clack_str_eq(ClackString a, ClackString b) {
     return a.len == b.len && (!a.len || !memcmp(a.data, b.data, a.len));
@@ -698,7 +700,7 @@ typedef struct ClackJsonArena ClackJsonArena;
 
 typedef union ClackJsonData { bool b; int64_t i; double f; const char *text; void *block; } ClackJsonData;
 struct ClackJson {  /* what the rest of it means: see clack_rt.c. Others read `kind`, `len` and, of a bool or a number, `u` */
-    uint64_t kind : 3, alone : 1, loose : 1, root : 1, flat : 1, plain : 1, len : 56;
+    uint64_t kind : 3, alone : 1, loose : 1, root : 1, flat : 1, plain : 1, name : 24, len : 32;
     ClackJsonData u;
 };
 ClackString clack_json_text(const ClackJson *v);          /* of a text; it lasts as long as v */

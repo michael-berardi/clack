@@ -7,7 +7,8 @@ import (
 
 func main() {
 	n := 5000000
-	var a, t []int64
+	a := make([]int64, 0, n)
+	t := make([]int64, 0, n)
 	var x int64 = 42
 	for i := 0; i < n; i++ {
 		x = (x*1103515245 + 12345) % 2147483648

@@ -1,5 +1,5 @@
 let n = 60000000
-var isPrime: [Bool] = []
+var isPrime: [Bool] = []; isPrime.reserveCapacity(n + 1)
 for _ in 0..<(n + 1) {
     isPrime.append(true)
 }

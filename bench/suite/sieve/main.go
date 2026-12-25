@@ -4,7 +4,7 @@ import "fmt"
 
 func main() {
 	n := 60000000
-	var isPrime []bool
+	isPrime := make([]bool, 0, n + 1)
 	for i := 0; i < n+1; i++ {
 		isPrime = append(isPrime, true)
 	}
