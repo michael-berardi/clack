@@ -513,6 +513,17 @@ ClackString clack_str_trimmed_end(ClackString s) {
     return clack_str_part(s, 0, j);
 }
 ClackString clack_str_trimmed(ClackString s) { return clack_str_trimmed_end(clack_str_trimmed_start(s)); }
+bool clack_cstr_open(ClackCStr *c, ClackString s) {
+    c->heap = NULL;
+    if (!s.len) { c->p = ""; return true; }
+    if (!s.data || memchr(s.data, 0, s.len)) { c->p = NULL; return false; }
+    if (s.cap >= s.len && !s.data[s.len]) { c->p = s.data; return true; }
+    char *to = s.len < sizeof c->room ? c->room : (c->heap = (char *)clack_alloc(s.len + 1));
+    memcpy(to, s.data, s.len);
+    to[s.len] = 0;
+    c->p = to;
+    return true;
+}
 void clack_cstr_free(char *p) { int e = errno; free(p); errno = e; }
 void clack_cstr_close_ptr(void *p) { clack_cstr_close((ClackCStr *)p); }
 ClackString clack_str_zero(ClackString s) {

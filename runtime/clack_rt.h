@@ -373,11 +373,6 @@ void clack_once_poison(void *once);
 void clack_once_reset(int64_t *once);
 ClackString clack_str_from_len(const char *s, size_t len);
 ClackString clack_str_clone(ClackString s);
-#if defined(__GNUC__) || defined(__clang__)
-#define CLACK_MEMCHR __builtin_memchr
-#else
-#define CLACK_MEMCHR memchr
-#endif
 /* A NUL-ended text for C. Short slices stay on the stack; an owned text already ends with a NUL that may be read. */
 typedef struct ClackCStr {
     const char *p;
@@ -386,17 +381,7 @@ typedef struct ClackCStr {
 } ClackCStr;
 void clack_cstr_free(char *p);
 void clack_cstr_close_ptr(void *p);
-static inline bool clack_cstr_open(ClackCStr *c, ClackString s) {
-    c->heap = NULL;
-    if (!s.len) { c->p = ""; return true; }
-    if (!s.data || CLACK_MEMCHR(s.data, 0, s.len)) { c->p = NULL; return false; }
-    if (s.cap >= s.len && !s.data[s.len]) { c->p = s.data; return true; }
-    char *to = s.len < sizeof c->room ? c->room : (c->heap = (char *)clack_alloc(s.len + 1));
-    memcpy(to, s.data, s.len);
-    to[s.len] = 0;
-    c->p = to;
-    return true;
-}
+bool clack_cstr_open(ClackCStr *c, ClackString s);
 static inline void clack_cstr_close(ClackCStr *c) {
     if (c->heap) { clack_cstr_free(c->heap); c->heap = NULL; }
 }
