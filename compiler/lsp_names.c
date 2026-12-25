@@ -27,7 +27,7 @@ static bool item_kind(NodeKind k) { return k >= N_FN && k <= N_MACRO; }
 Node *node_fn(Node *n) { while (n && n->kind != N_FN) n = n->up; return n; }
 
 /* ---- the library ---- */
-static LspFile *library; static Node **library_impls; static int library_impl_count;
+static LspFile *library; static Node **library_impls, **library_heads; static int library_impl_count;   /* a head: the type it is for, NULL if that takes a closer look */
 typedef struct LibName { const char *path; size_t len; Node *def; } LibName;     /* `std::path::Path` */
 static LibName *library_names; static int library_name_count;
 typedef struct Slot { const char *name; size_t len; Node *def; } Slot;
@@ -172,7 +172,7 @@ void world_modules(World *w, LspFile *(*load)(void *, World *, const char *), vo
         Mod *m = new_mod(w, w->packages[i].alias, p, p ? p->root : NULL, NULL); m->package = true; *end = m; end = &m->next;
         if (p) sub_mods(w, &l, m, p->root, dup_in(&w->mem, dir, strlen(dir)), dup_in(&w->mem, dir, strlen(dir)));
     }
-    w->stale = false;
+    static uint32_t stamps; w->stale = false; w->stamp = ++stamps;
 }
 static Mod *mod_with(Mod *m, const Node *root) {
     if (m->node == root) return m;
@@ -206,12 +206,23 @@ static Meaning in_mod(Names *s, Mod *m, const char *name, size_t len, Space sp, 
 static Meaning by_path(Names *s, Mod *from, Node *path, int count, Space sp, int hops);
 static bool tired(Names *s) { return ++s->steps > STEPS || s->deep > DEEP; }
 
+/* The full names, and the modules in them: `std`, `std::path`, `std::path::Path`. */
+typedef struct FullName { const char *path; size_t len; Node *def; } FullName;
+static FullName *full_names; static uint32_t full_mask;
+static FullName *full_slot(const char *path, size_t len) { uint32_t at = hash_name(path, len) & full_mask; while (full_names[at].path && !(full_names[at].len == len && !memcmp(full_names[at].path, path, len))) at = (at + 1) & full_mask; return &full_names[at]; }
+static void index_full_names(void) {
+    full_mask = 1024; while (full_mask < (uint32_t)library_name_count * 4) full_mask *= 2;
+    full_names = calloc(full_mask--, sizeof(FullName)); if (!full_names) abort();
+    for (int i = 0; i < library_name_count; ++i) {
+        const char *p = library_names[i].path; if (!library_names[i].def) continue;
+        for (const char *c = strstr(p, "::"); ; c = strstr(c + 2, "::")) { size_t n = c ? (size_t)(c - p) : library_names[i].len; FullName *x = full_slot(p, n); if (!x->path) *x = (FullName){p, n, NULL}; if (!c) { if (!x->def) x->def = library_names[i].def; break; } }
+    }
+}
 static Meaning library_path(const char *path, size_t len) {
-    library_files();
-    if (len > 6 && !memcmp(path, "core::", 6)) { char room[256]; int n = snprintf(room, sizeof(room), "std::%.*s", (int)(len - 6), path + 6); return n < (int)sizeof(room) ? library_path(room, (size_t)n) : (Meaning){0}; }
-    for (int i = 0; i < library_name_count; ++i) if (library_names[i].len == len && !memcmp(library_names[i].path, path, len) && library_names[i].def) return means(library_names[i].def);
-    for (int i = 0; i < library_name_count; ++i) if (library_names[i].len > len + 2 && !memcmp(library_names[i].path, path, len) && !memcmp(library_names[i].path + len, "::", 2)) return (Meaning){.builtin = library_names[i].path};
-    return (Meaning){0};
+    library_files(); if (!full_names) index_full_names();
+    char room[256]; if (len > 6 && !memcmp(path, "core::", 6)) { int n = snprintf(room, sizeof(room), "std::%.*s", (int)(len - 6), path + 6); if (n >= (int)sizeof(room)) return (Meaning){0}; path = room; len = (size_t)n; }
+    const FullName *x = full_slot(path, len); if (x->def) return means(x->def);
+    return x->path ? (Meaning){.builtin = x->path} : (Meaning){0};
 }
 static bool builtin_type(const char *s, size_t n) {
     static const char *const all[] = {"i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "char", "str", NULL};
@@ -257,10 +268,13 @@ static Meaning by_uses(Names *s, Mod *m, Node *in, const char *name, size_t len,
                 Meaning f = by_path(s, m, l->on, segs, sp, hops + 1);
                 if (!nothing(f)) return f;
             } else {
-                Meaning at = by_path(s, m, l->on, segs, IN_TYPE, hops + 1);
+                Meaning at = {0};  /* what it names is the same for every name that is looked for */
+                if (l->gate) continue;
+                if (l->doc == s->w->stamp && s->w->stamp) { at.def = l->value; at.mod = (Mod *)(void *)l->body; at.builtin = at.def || at.mod ? NULL : l->by_ref ? "std" : NULL; }
+                else { l->gate = true; at = by_path(s, m, l->on, segs, IN_TYPE, hops + 1); l->gate = false; if (s->steps <= STEPS && s->deep <= DEEP && !hops) { l->value = at.def; l->body = (Node *)(void *)at.mod; l->by_ref = at.builtin != NULL; l->doc = l->doc_end = s->w->stamp; } }
                 if (at.mod && at.mod != m) { Meaning f = in_mod(s, at.mod, name, len, sp, hops + 1, false); if (!nothing(f)) return f; }
                 else if (at.def && at.def->kind == N_ENUM) { Node *v = variant_named(at.def, name, len); if (v) return means(v); }
-                else if (at.builtin) { char room[256]; int k = snprintf(room, sizeof(room), "%s", at.builtin); size_t n = 0; Node *g = l->on->first; StrBuf p = {0}; for (; g; g = g->next) if (name_len(g)) { if (p.len) sb_push_str(&p, "::"); sb_push_len(&p, text_of(g) + g->name, name_len(g)); } (void)k; (void)n; sb_push_str(&p, "::"); sb_push_len(&p, name, len); Meaning f = library_path(p.data, p.len); sb_free(&p); if (f.def) return f; }
+                else if (at.builtin) { StrBuf p = {0}; for (Node *g = l->on->first; g; g = g->next) if (name_len(g)) { if (p.len) sb_push_str(&p, "::"); sb_push_len(&p, text_of(g) + g->name, name_len(g)); } sb_push_str(&p, "::"); sb_push_len(&p, name, len); Meaning f = library_path(p.data, p.len); sb_free(&p); if (f.def) return f; }
             }
         }
     }
@@ -562,7 +576,7 @@ static Type *called(Names *s, Node *call, Node *f, Type *self, Node *impl) {
         if (!arg) break;
         if (arg->kind == N_CLOSURE) {  /* what it gives tells what the function gives */
             Node *want = k->type, *ret = NULL;
-            if (want && want->kind == N_PATH && want->last) for (Node *q = f->first; q; q = q->next) if (q->kind == N_GENERIC && same_name(q, text_of(want) + want->last->name, name_len(want->last))) want = q->first;
+            if (want && want->kind == N_PATH && want->last) for (Node *q = f->first; q; q = q->next) if (q->kind == N_GENERIC && same_name(q, text_of(want) + want->last->name, name_len(want->last))) { want = q->first; break; }
             if (want && want->kind == N_DYN) want = want->first;
             if (want && want->kind == N_PATH && want->last) ret = want->last->type;
             if (ret && arg->body) unify(s, ret, names_type(s, arg->body), &b, f);
@@ -647,8 +661,13 @@ static bool each_impl(Names *s, Type *t, EachImpl f, void *at) {
     }
     for (int i = 0; i < s->w->file_count; ++i) if (s->w->files[i]->root && impls_in(s, s->w->files[i]->root, t, f, at)) return true;
     library_files();
+    if (!library_heads) {
+        library_heads = calloc((size_t)library_impl_count + 1, sizeof(Node *)); if (!library_heads) abort();
+        for (int i = 0; i < library_impl_count; ++i) { Node *p = library_impls[i]->type; if (!p || p->kind != N_PATH || !p->last || p->first != p->last || is_(p->last, "String") || is_(p->last, "Vec")) continue; Node *d = library_item(text_of(p) + p->last->name, name_len(p->last)); bool own = false; for (Node *g = library_impls[i]->first; g; g = g->next) own |= g->kind == N_GENERIC && same_name(g, text_of(p) + p->last->name, name_len(p->last)); if (d && !own && (d->kind == N_STRUCT || d->kind == N_ENUM)) library_heads[i] = d; }
+    }
     for (int i = 0; i < library_impl_count; ++i) {
-        Node *im = library_impls[i]; Sub b = {0}; if (!impl_fits(s, im, t, &b)) continue;
+        Node *im = library_impls[i]; Sub b = {0}; if (library_heads[i] && (t->kind == TK_NUMBER || (t->def && t->def != library_heads[i]))) continue;
+        if (!impl_fits(s, im, t, &b)) continue;
         Node *trait = im->on && im->on->kind == N_PATH && im->on->last ? library_item(text_of(im) + im->on->last->name, name_len(im->on->last)) : NULL; if (trait && trait->kind != N_TRAIT) trait = NULL;
         if (f(at, im, trait, t)) return true;
     }

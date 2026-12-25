@@ -624,17 +624,19 @@ static void put_param(StrBuf *label, StrBuf *params, int *count, const char *s, 
     sb_push_len(label, x.data ? x.data : "", x.len); sb_push_str(params, "{\"label\":"); js_put(params, x.data ? x.data : "", x.len); sb_push_char(params, '}'); sb_free(&x);
 }
 static bool signature(Ask *q) {
-    Node *n = lsp_at(q->f, q->at);
+    uint32_t back = q->at, open = 0; int active = 0; while (back && isspace((unsigned char)q->f->text[back - 1])) --back;  /* the call ends there if its `)` is still to come */
+    Node *n = lsp_at(q->f, back);
     for (; n; n = n->up) {
-        if (n->kind != N_CALL && n->kind != N_METHOD) { if (n->kind == N_BLOCK || is_item(n)) return nothing_there(q); continue; }
-        uint32_t open = n->kind == N_CALL ? n->on->end : n->name_end; while (open < n->end && q->f->text[open] != '(') ++open;
-        if (q->at > open && open < n->end && !(q->at == n->end && q->f->text[n->end - 1] == ')')) break;
+        if (n->kind != N_CALL && n->kind != N_METHOD) { if (is_item(n)) return nothing_there(q); continue; }
+        open = n->kind == N_CALL ? n->on->end : n->name_end; while (open < n->end && q->f->text[open] != '(') ++open;
+        if (open >= n->end || q->at <= open) continue;
+        int deep = 0; active = 0; Toks t = {0}; lsp_scan(q->f->text, open + 1, q->at, false, &t);
+        for (int i = 0; i < t.n && deep >= 0; ++i) { TokenKind k = t.v[i].kind; if (k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE) ++deep; else if (k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_RBRACE) --deep; else if (k == TOK_COMMA && !deep) ++active; else if (k == TOK_SEMI && !deep) deep = -1; }
+        free(t.v); if (deep >= 0) break;
     }
     if (!n) return nothing_there(q);
-    Type *self = NULL; Node *d = names_signature(fresh(q), n, &self); uint32_t open = n->kind == N_CALL ? n->on->end : n->name_end; while (open < n->end && q->f->text[open] != '(') ++open;
-    int active = 0, deep = 0; Toks t = {0}; lsp_scan(q->f->text, open + 1, q->at, false, &t);
-    for (int i = 0; i < t.n; ++i) { TokenKind k = t.v[i].kind; if (k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE) ++deep; else if (k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_RBRACE) --deep; else if (k == TOK_COMMA && !deep) ++active; }
-    free(t.v); StrBuf label = {0}, params = {0}, doc = {0}; int count = 0;
+    Type *self = NULL; Node *d = names_signature(fresh(q), n, &self);
+    StrBuf label = {0}, params = {0}, doc = {0}; int count = 0;
     if (d && (d->kind == N_FN || d->kind == N_VARIANT || d->kind == N_STRUCT)) {
         size_t len; const char *name = own_name(d, &len); if (d->kind == N_FN) sb_push_str(&label, "fn "); sb_push_len(&label, name, len); sb_push_char(&label, '(');
         for (Node *k = d->first; k; k = k->next) { if ((k->kind != N_PARAM || (k->self && n->kind == N_METHOD)) && k->kind != N_FIELD) continue; put_param(&label, &params, &count, txt(k) + k->start, k->end - k->start); }

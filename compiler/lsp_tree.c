@@ -858,7 +858,8 @@ Node *lsp_at(LspFile *f, uint32_t at) {
     for (;;) {
         if (n->unread) lsp_read_body(f, n);
         Node *in = NULL;
-        for (Node *k = n->first; k; k = k->next) { if (k->start <= at && at < k->end) in = k; else if (k->end == at && !in && k->end >= k->start) in = k; }
+        /* A name in a text stands before the text. */
+        for (Node *k = n->first; k; k = k->next) { if (k->start <= at && at < k->end) { if (!(k->kind == N_LIT && in && at < in->end)) in = k; } else if (k->end == at && !in && k->end >= k->start) in = k; }
         if (!in) return n;
         n = in;
     }

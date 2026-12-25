@@ -58,7 +58,7 @@ typedef struct Node {
     TokenKind op;                            /* unary, binary, literal; of a ref `mut` */
     uint32_t doc, doc_end;                   /* of an item, field or variant: the comment before it */
     bool pub, self, is_mut, unread, is_async, is_unsafe, is_test, by_ref, star, inner_star;
-    bool gate;                               /* left out by a #[cfg] as far as this reader can tell: never set, all of it is read */
+    bool gate;                               /* of a `use` with a `*`: what it names is being looked for. When that is known, `value` or `body` has it, and `doc` for which module tree */
 } Node;
 
 typedef struct LspFile {
@@ -102,6 +102,7 @@ typedef struct World {        /* one project, or one file that belongs to none *
     Arena mem;                /* of the module tree */
     struct { char *alias; char *entry; } *packages; int package_count;
     bool stale;               /* the module tree has to be made again */
+    uint32_t stamp;           /* no two module trees have the same */
     struct World *next;
 } World;
 typedef struct Mod { const char *name; LspFile *file; Node *node; struct Mod *up, *first, *next; bool package; } Mod;
