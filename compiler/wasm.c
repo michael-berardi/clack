@@ -84,7 +84,8 @@ const WasmTools *clack_wasm_tools(void) {
         else if (i == 6) strcpy(ld, "/usr/local/opt/lld/bin/wasm-ld");
         else if (i == 7) strcpy(ld, "/opt/homebrew/bin/wasm-ld");
         else strcpy(ld, "/usr/local/bin/wasm-ld");
-        if (asked(ld, "--version", "LLD", &said)) t.ld = ld;
+        if (asked(ld, "--help", "--start-lib", &said) && asked(ld, "--version", "LLD", &said)) t.ld = ld;
+        else if (!t.old_ld && asked(ld, "--version", "LLD", &said)) { static char old[PATHS]; snprintf(old, sizeof(old), "%s", ld); t.old_ld = old; }
     }
     if (t.ld) {
         size_t n = strlen(t.said);
@@ -99,7 +100,8 @@ void clack_wasm_missing(StrBuf *out) {
     const char *own_cc = getenv("CLACK_WASM_CC"), *own_ld = getenv("CLACK_WASM_LD");
     if (!t->cc && own_cc && *own_cc) sb_printf(out, "CLACK_WASM_CC names `%s`, which is no clang that can compile for WebAssembly. ", own_cc);
     else if (!t->cc) sb_push_str(out, "there is no C compiler that can compile for WebAssembly: that is a clang with the wasm32 backend, which gcc and many of Apple's clangs do not have. ");
-    if (!t->ld && own_ld && *own_ld) sb_printf(out, "CLACK_WASM_LD names `%s`, which is no wasm-ld. ", own_ld);
+    if (!t->ld && t->old_ld) sb_printf(out, "The linker `%s` is too old: Clack needs one that knows --start-lib, which LLVM's has had since version 18. ", t->old_ld);
+    else if (!t->ld && own_ld && *own_ld) sb_printf(out, "CLACK_WASM_LD names `%s`, which is no wasm-ld. ", own_ld);
     else if (!t->ld) sb_push_str(out, "The linker wasm-ld is missing, which is part of LLD. ");
     sb_push_str(out, eq(clack_host_os(), "macos") ? "Install both with `brew install llvm lld`" :
         eq(clack_host_os(), "windows") ? "Install both with `winget install LLVM.LLVM`" :

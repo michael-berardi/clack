@@ -5,6 +5,7 @@
 
 typedef struct WasmTools {
     const char *cc, *ld;  /* NULL where there is none */
+    const char *old_ld;   /* one that is there, but cannot do what is asked of it */
     char said[512];       /* what they are, for keys and for `clack doctor` */
     int major;           /* of the compiler */
     bool together;        /* the linker is of the same version, so that it can read what the compiler keeps for it */

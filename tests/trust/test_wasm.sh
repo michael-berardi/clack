@@ -18,7 +18,7 @@ printf '#[no_mangle] pub extern "C" fn two() -> i32 { 2 }\n' > two.cl
 if CLACK_WASM_CC=/nowhere/clang "$clack" build --target wasm32-unknown-unknown two.cl -o two.wasm 2> why; then fail "built without a compiler"; fi
 grep -q 'CLACK_WASM_CC names `/nowhere/clang`' why || { cat why >&2; fail "no reason"; }
 if ! "$clack" build --target wasm32-unknown-unknown two.cl -o two.wasm 2> why; then
-    grep -Eq 'no C compiler that can compile for WebAssembly|wasm-ld is missing|names .* which is no' why || { cat why >&2; fail "cannot build"; }
+    grep -Eq 'no C compiler that can compile for WebAssembly|wasm-ld is missing|is too old|names .* which is no' why || { cat why >&2; fail "cannot build"; }
     echo "wasm: skipped, no clang with wasm32 and wasm-ld here"; exit 0
 fi
 command -v node > /dev/null || { echo "wasm: built, not run: there is no Node.js here"; exit 0; }
