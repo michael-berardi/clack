@@ -5823,8 +5823,18 @@ static void emit_once(CG *g,Item *fn,Text owner) {
         Text t=g->ret+(starts(g->ret,"&mut ")?5:starts(g->ret,"&")?1:0);  /* a `&String` is the text itself */
         line(g,"static %s cl_cell; static int64_t cl_once;",storage(g,t));
         line(g,"if (clack_once_first(&cl_once)) {"); g->indent++;
+        line(g,"ClackKept cl_ok; clack_keep(NULL, &cl_ok, &cl_once, clack_once_poison);");
+        size_t at=g->out->len; Text sl=g->stop_label; g->stop_label="cl_once_stop";
         line(g,"cl_cell = %s;",transfer(g,eval(g,operand(fn->body->tail_expr),t)).code);
-        line(g,"clack_once_done(&cl_once);"); g->indent--; line(g,"}");
+        g->stop_label=sl;
+        line(g,"clack_let_go(NULL, &cl_ok);");
+        line(g,"clack_once_done(&cl_once);");
+        if (g->out->data && strstr(g->out->data+at,"cl_once_stop")) {
+            line(g,"goto cl_once_end;");
+            line(g,"cl_once_stop: clack_let_go(NULL, &cl_ok); clack_once_reset(&cl_once); return %s;",t==g->ret?"clack_str_new()":"&cl_cell");
+            line(g,"cl_once_end: ;");
+        }
+        g->indent--; line(g,"}");
         line(g,t==g->ret?"return clack_str_clone(cl_cell);":"return &cl_cell;"); g->indent--; line(g,"}\n");
         return;
     }

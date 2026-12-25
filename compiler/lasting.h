@@ -188,11 +188,13 @@ static Text lasting(CG *g,Expr *e,Text t,const Item *of) {
         b.len=0; n=fmt(g,"cl_kept%d",++g->kept); make=fmt(g,"%s_make",n);
         StrBuf body={0},*out=g->out; Drop *drops=g->drops,*loop=g->loop_mark; int indent=g->indent,loops=g->loops; bool dead=g->dead,tmp=g->lent_tmp;
         struct Lend *lent=g->lends,*from=g->lends_from; g->lends=g->lends_from=NULL;
+        Text sl=g->stop_label; g->stop_label="cl_once_stop";
         g->out=&body; g->indent=2; g->drops=NULL; g->loop_mark=NULL; g->loops=0; g->dead=false;
         line(g,"%s = %s;",n,transfer(g,eval(g,e,t)).code);
         leave(g,NULL);
-        g->out=out; g->indent=indent; g->drops=drops; g->loop_mark=loop; g->loops=loops; g->dead=dead; g->lent_tmp=tmp; g->lends=lent; g->lends_from=from;
-        sb_printf(&b,"static %s %s; static int64_t %s_once;\nstatic void %s(void) {\n    if (!clack_once_first(&%s_once)) return;\n%s    clack_once_done(&%s_once);\n}\n",storage(g,t),n,n,make,n,body.data?body.data:"",n);
+        g->out=out; g->indent=indent; g->drops=drops; g->loop_mark=loop; g->loops=loops; g->dead=dead; g->lent_tmp=tmp; g->lends=lent; g->lends_from=from; g->stop_label=sl;
+        bool has_stop=body.data && strstr(body.data,"cl_once_stop");
+        sb_printf(&b,"static %s %s; static int64_t %s_once;\nstatic void %s(void) {\n    if (!clack_once_first(&%s_once)) return;\n    ClackKept cl_ok; clack_keep(NULL, &cl_ok, &%s_once, clack_once_poison);\n%s    clack_let_go(NULL, &cl_ok);\n    clack_once_done(&%s_once);\n%s}\n",storage(g,t),n,n,make,n,n,body.data?body.data:"",n,has_stop?fmt(g,"    return;\n    cl_once_stop: clack_let_go(NULL, &cl_ok); clack_once_reset(&%s_once);\n",n):"");
         sb_free(&body);
     }
     sb_push_str(&g->helpers,b.data); sb_free(&b); g->needs_rt=true;

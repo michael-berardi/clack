@@ -5112,20 +5112,27 @@ void clack_proc_pipe_kill(int64_t h) { (void)h; }
 #endif /* CLACK_SHA_ONLY */
 #ifndef CLACK_SHA_ONLY
 #include <stdatomic.h>
-/* ---- a value of a `static`, made when it is first asked for: 0 not yet, 1 somebody is making it, 2 there ---- */
+/* ---- a value of a `static`, made when it is first asked for: 0 not yet, 1 somebody is making it, 2 there, 3 poisoned ---- */
 bool clack_once_first(int64_t *once) {
     _Atomic int64_t *o = (_Atomic int64_t *)once;
-    if (atomic_load_explicit(o, memory_order_acquire) == 2) return false;
-    int64_t none = 0;
-    if (atomic_compare_exchange_strong(o, &none, 1)) return true;
-    for (int tries = 0; atomic_load_explicit(o, memory_order_acquire) != 2; ++tries) {
+    int64_t s = atomic_load_explicit(o, memory_order_acquire);
+    if (s == 2) return false;
+    if (s == 3) clack_panic("LazyLock instance has previously been poisoned", __FILE__, __LINE__);
+    for (;;) {
+        int64_t none = 0;
+        if (atomic_compare_exchange_strong(o, &none, 1)) return true;
+        for (int tries = 0; ; ++tries) {
+            s = atomic_load_explicit(o, memory_order_acquire);
+            if (s == 2) return false;
+            if (s == 3) clack_panic("LazyLock instance has previously been poisoned", __FILE__, __LINE__);
+            if (s == 0) break;
 #ifdef _WIN32
-        Sleep(tries > 50);
+            Sleep(tries > 50);
 #else
-        if (tries < 50) sched_yield(); else nanosleep(&(struct timespec){0, 100000}, NULL);
+            if (tries < 50) sched_yield(); else nanosleep(&(struct timespec){0, 100000}, NULL);
 #endif
+        }
     }
-    return false;
 }
 typedef struct AtEnd { void (*end)(void *); void *of; struct AtEnd *next; } AtEnd;
 static _Thread_local AtEnd *at_end, **at_end_last;
@@ -5139,4 +5146,6 @@ void clack_thread_ends(void) {  /* releasing one may make another */
     for (AtEnd *a; (a = at_end); free(a)) { at_end = a->next; a->end(a->of); }
 }
 void clack_once_done(int64_t *once) { atomic_store_explicit((_Atomic int64_t *)once, 2, memory_order_release); }
+void clack_once_poison(void *once) { atomic_store_explicit((_Atomic int64_t *)once, 3, memory_order_release); }
+void clack_once_reset(int64_t *once) { atomic_store_explicit((_Atomic int64_t *)once, 0, memory_order_release); }
 #endif
