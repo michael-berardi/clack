@@ -28,7 +28,7 @@ static void one_glue(CG *g,Item *it,int does) {
     if (does==CLONE && it->on_clone) { line(g,"%s out = %s(&src);",ct,symbol(g,it->on_clone,it->name)); return; }
     if (clone) { box_copied(g,it,"src",does); return; }
     line(g,"void *at = %s;",one_pointer(g,it,"(*src)")); line(g,"if (!at) return;");
-    if (does==OWN) { if (kind!=ONE_WEAK) own(g,val(t,one_dyn(g,it)?"src->v":one_value(g,t,"at")),"mine"); return; }
+    if (does==OWN) { if (kind==ONE_BOX) own(g,val(t,one_dyn(g,it)?"src->v":one_value(g,t,"at")),"mine"); return; }
     line(g,"%s = NULL;",one_pointer(g,it,"(*src)"));
     if (kind==ONE_ARC) line(g,"if (!clack_share_less(at)) return;");
     if (kind!=ONE_WEAK) one_ends(g,it,"(*src)","at");
@@ -48,6 +48,7 @@ static void one_out(CG *g,Item *it,Text from,Text to) {
         one_sizes(g,dyn); line(g,"void *cl_box = clack_alloc(cl_sizes[%s.v.tag]);",from); line(g,"memcpy(cl_box, at, cl_sizes[%s.v.tag]);",from);
         line(g,"%s = %s.v;",to,from); line(g,"%s = cl_box;",fmt(g,"(*(void **)&%s.u)",to));
     }
+    if (!empty(t)) own(g,val(t,to),"true");
     line(g,"clack_share_unseen(at);");
 }
 /* The body of `fn`, where it is one of these. */
@@ -75,8 +76,10 @@ static bool one_body(CG *g,Item *fn,Text owner) {
         if (dyn) {
             one_sizes(g,dyn); line(g,"out.v = %s;",a); line(g,"void *from = %s, *at = clack_share_new(cl_sizes[%s.tag]);",one_pointer(g,it,"out"),a);
             line(g,"memcpy(at, from, cl_sizes[%s.tag]); clack_free(from);",a); line(g,"%s = at;",one_pointer(g,it,"out"));
+            if (kind==ONE_ARC) own(g,val(t,"out.v"),"false");
         } else {
             line(g,"%s *at = %s(sizeof(%s));",ct,kind==ONE_BOX?"clack_alloc":"clack_share_new",ct); line(g,"*at = %s;",empty(t)?"0":a); line(g,"out.v = at;");
+            if (kind==ONE_ARC && !empty(t)) own(g,val(t,one_value(g,t,"at")),"false");
         }
         line(g,"return out;"); return true;
     }
