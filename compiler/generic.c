@@ -1800,7 +1800,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
     }
     if (count == 2 && IS("scan")) { t = infer(g, a[0], NULL); T *one = open(g, NULL); with(g, a[1], ref(g, t, true), item, maybe(g, one)); return vec(g, one); }
     if (count == 2 && IS("binary_search_by_key") && element(base)) { T *key = open(g, NULL); infer(g, a[0], ref(g, key, false)); try_unify(g, resolve(a[0]->known), ref(g, key, false)); with(g, a[1], lent(g, own), NULL, key); return named(g, "Result", 2, size, size); }
-    if (count == 2 && IS("fold")) { t = infer(g, a[0], want); return with(g, a[1], t, item, t); }
+    if (count == 2 && (IS("fold") || IS("rfold"))) { t = infer(g, a[0], want); return with(g, a[1], t, item, t); }
     if (count == 2 && IS("try_fold")) { t = infer(g, a[0], NULL); t = with(g, a[1], t, item, want); if (!e->want && !e->targ_count && t) { e->want = t; ADD(g->late, g->late_count, &e->want); } return t; }
 #undef IS
     return NULL;

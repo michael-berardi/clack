@@ -463,7 +463,7 @@ impl<T> Vec<T> {
     pub fn fill_with<F: FnMut() -> T>(&mut self, f: F) { let mut f = f; for i in 0..self.len() { self[i] = f(); } }
     pub fn resize_with<F: FnMut() -> T>(&mut self, n: usize, f: F) { let mut f = f; while self.len() > n { self.pop(); } while self.len() < n { self.push(f()); } }
     pub fn is_sorted_by<F: FnMut(&T, &T) -> bool>(&self, f: F) -> bool { let mut f = f; for i in 1..self.len() { if !f(&self[i - 1], &self[i]) { return false; } } true }
-    pub fn is_sorted_by_key<K: PartialOrd, F: FnMut(&T) -> K>(&self, f: F) -> bool { let mut f = f; for i in 1..self.len() { let a = f(&self[i - 1]); let b = f(&self[i]); if !(a <= b) { return false; } } true }
+    pub fn is_sorted_by_key<K: PartialOrd, F: FnMut(&T) -> K>(&self, f: F) -> bool { if self.is_empty() { return true; } let mut f = f; let mut prev = f(&self[0]); for i in 1..self.len() { let cur = f(&self[i]); if !(prev <= cur) { return false; } prev = cur; } true }
     pub fn split_at_checked(&self, at: usize) -> Option<(&[T], &[T])> { if at <= self.len() { Some((&self[..at], &self[at..])) } else { None } }
     pub fn split_by__<F: FnMut(&T) -> bool>(&self, f: F) -> Vec<&[T]> { let mut f = f; let mut all: Vec<&[T]> = Vec::new(); let mut from = 0; for i in 0..self.len() { if f(&self[i]) { all.push(&self[from..i]); from = i + 1; } } all.push(&self[from..]); all }
     pub fn splitn_by__<F: FnMut(&T) -> bool>(&self, most: usize, f: F) -> Vec<&[T]> { let mut f = f; let mut all: Vec<&[T]> = Vec::new(); if most == 0 { return all; } let mut from = 0; for i in 0..self.len() { if all.len() + 1 < most && f(&self[i]) { all.push(&self[from..i]); from = i + 1; } } all.push(&self[from..]); all }
