@@ -27,6 +27,7 @@
 /* SHA-256's inner step (FIPS 180-4, sections 4.1.2, 4.2.2 and 6.2). The compiler uses it too, by including only this part of
  * the file (CLACK_SHA_ONLY). On 64-bit ARM it uses the processor's own SHA-256 instructions when they are there: always on a
  * Mac; on Linux the kernel says so while the program runs. Everywhere else it is plain C. */
+#include <float.h>
 #include <stddef.h>
 #include <stdint.h>
 #if defined(__SSE2__) && !defined(CLACK_SHA_ONLY)
@@ -405,11 +406,19 @@ static void heap_end(void *of) {
     }
     free(h);
 }
+/* The program may be built with a sanitizer though this library is not: it has to see every block. */
+#if defined(__APPLE__)
+#include <dlfcn.h>
+static bool heap_watched(void) { return dlsym(RTLD_DEFAULT, "__asan_init") || dlsym(RTLD_DEFAULT, "__tsan_init") || dlsym(RTLD_DEFAULT, "__msan_init"); }
+#else
+extern void __asan_init(void) __attribute__((weak)); extern void __tsan_init(void) __attribute__((weak)); extern void __msan_init(void) __attribute__((weak));
+static bool heap_watched(void) { return __asan_init || __tsan_init || __msan_init; }
+#endif
 static void heap_begin(void) {
     static const char *const watched[] = {"CLACK_SYSTEM_MALLOC", "MallocStackLogging", "MallocStackLoggingNoCompact", "MallocScribble", "MallocGuardEdges", "MALLOC_CHECK_", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"};
     if (pthread_key_create(&heap_key, heap_end)) return;
     for (size_t i = 0; i < sizeof watched / sizeof *watched; ++i) if (getenv(watched[i])) return;
-    if (clack_heap_system) return;
+    if (clack_heap_system || heap_watched()) return;
 #if defined(__APPLE__) && defined(__aarch64__)
     if (pthread_setspecific(heap_key, &heap_gone) || heap_mine() != &heap_gone || pthread_setspecific(heap_key, NULL) || heap_mine()) return;
 #endif
@@ -2620,6 +2629,7 @@ typedef struct {
     ClackJsonArena *arena;
     char *stack;
     size_t top, room;
+    uint64_t word[64];  /* of `seen`: their first 8 bytes */
     JsonKey seen[64];   /* keys that were read lately: the same ones come again and again, and one text serves for all */
 } JsonParser;
 
@@ -2632,13 +2642,6 @@ static inline bool json_take(JsonParser *p, char c) {
     return true;
 }
 
-static inline void json_ws(JsonParser *p) {
-    while (p->pos < p->n) {
-        char c = p->s[p->pos];
-        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') break;
-        ++p->pos;
-    }
-}
 
 static int json_hex4(JsonParser *p) {
     int value = 0;
@@ -2710,6 +2713,13 @@ fail:
     return false;
 }
 
+static inline uint64_t json_first(uint64_t word, size_t n) {  /* the first n of its 8 bytes, n < 8 */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    return word & ((UINT64_C(1) << 8 * n) - 1);
+#else
+    char b[8] = {0}; memcpy(b, &word, n); memcpy(&word, b, 8); return word;
+#endif
+}
 /* The first of the 8 bytes that ends a text, or needs a closer look: a quote, a backslash, below a space, or not ASCII. 8: none does. */
 static inline size_t json_clear(const char *s) {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -2724,50 +2734,64 @@ static inline size_t json_clear(const char *s) {
     return i;
 #endif
 }
+/* These go through the input with `at` and give back where they stopped, or NULL: p->pos and p->error then say what is wrong. */
+static const char *json_bad(JsonParser *p, const char *at, const char *msg) { p->pos = (size_t)(at - p->s); p->error = msg; return NULL; }
+static __attribute__((noinline)) const char *json_skip_some(const char *at, const char *end) {
+    while (at < end && (*at == ' ' || *at == '\n' || *at == '\r' || *at == '\t')) ++at;
+    return at;
+}
+static inline const char *json_skip(const char *at, const char *end) { return at < end && (unsigned char)*at <= ' ' ? json_skip_some(at, end) : at; }
 /* A text, still where it is in what is read if it can stay as it is: *copied is false then. */
-static inline bool json_scan(JsonParser *p, JsonKey *out, bool *copied) {
+static inline const char *json_scan(JsonParser *p, const char *at, JsonKey *out, bool *copied) {
+    const char *end = p->s + p->n;
     *copied = false;
-    if (!json_take(p, '"')) return json_error(p, "expected quoted string");
-    size_t start = p->pos, i = start;
+    if (at == end || *at != '"') return json_bad(p, at, "expected quoted string");
+    const char *start = ++at;
     for (;;) {
-        while (p->n - i >= 8) { size_t k = json_clear(p->s + i); i += k; if (k < 8) break; }
-        if (i == p->n) break;
-        unsigned char c = (unsigned char)p->s[i];
+        while (end - at >= 8) { size_t k = json_clear(at); at += k; if (k < 8) break; }
+        if (at == end) return json_bad(p, at, "unterminated string");
+        unsigned char c = (unsigned char)*at;
         if (c == '"') {
-            *out = (JsonKey){p->s + start, 1, i - start};
-            p->pos = i + 1;
-            return true;
+            *out = (JsonKey){start, 1, (size_t)(at - start)};
+            return at + 1;
         }
-        if (c == '\\') { p->pos = i; *copied = true; return json_escaped(p, start, out); }
-        if (c < 32) { p->pos = i; return json_error(p, "unescaped control character"); }
-        if (c < 128) ++i;
+        if (c == '\\') {
+            p->pos = (size_t)(at - p->s); *copied = true;
+            return json_escaped(p, (size_t)(start - p->s), out) ? p->s + p->pos : NULL;
+        }
+        if (c < 32) return json_bad(p, at, "unescaped control character");
+        if (c < 128) ++at;
         else {
             uint32_t cp;
-            size_t n = utf8_read(p->s + i, p->n - i, &cp);
-            if (!n) { p->pos = i; return json_error(p, "invalid UTF-8 in string"); }
-            i += n;
+            size_t n = utf8_read(at, (size_t)(end - at), &cp);
+            if (!n) return json_bad(p, at, "invalid UTF-8 in string");
+            at += n;
         }
     }
-    p->pos = i;
-    return json_error(p, "unterminated string");
 }
-static inline bool json_string(JsonParser *p, JsonKey *out) {
+/* Sets the bit of the name in *names; *twice where it was set: then two may be the same. */
+static inline const char *json_name(JsonParser *p, const char *at, JsonKey *out, uint64_t *names, bool *twice) {
     bool copied;
-    if (!json_scan(p, out, &copied)) return false;
-    if (!copied) out->text = json_copy(p->arena, out->text, out->len);
-    return true;
-}
-static inline bool json_name(JsonParser *p, JsonKey *out) {
-    bool copied;
-    if (!json_scan(p, out, &copied)) return false;
-    if (copied) return true;
-    JsonKey *seen = &p->seen[(out->len * 7 + (out->len ? (unsigned char)out->text[0] * 3u + (unsigned char)out->text[out->len - 1] : 0)) % 64];
-    if (!seen->text || seen->len != out->len || !same_short(seen->text, out->text, out->len)) {
+    at = json_scan(p, at, out, &copied);
+    if (!at) return NULL;
+    if (copied) { *twice = true; return at; }
+    uint64_t word = 0;  /* the first 8 bytes */
+    if (p->n - (size_t)(out->text - p->s) >= 8) { memcpy(&word, out->text, 8); if (out->len < 8) word = json_first(word, out->len); }
+    else memcpy(&word, out->text, out->len);
+    size_t slot = (size_t)((word ^ out->len) * UINT64_C(0x9E3779B97F4A7C15) >> 58);
+    for (int tries = 0; p->seen[slot].text && (p->word[slot] != word || p->seen[slot].len != out->len || (out->len > 8 && !same_short(p->seen[slot].text, out->text, out->len))); ++tries) {
+        if (tries == 4) { p->seen[slot].text = NULL; break; }  /* there are many: this one takes the place of another */
+        slot = (slot + 1) % 64;
+    }
+    JsonKey *seen = &p->seen[slot];
+    if (!seen->text) {
         out->text = json_copy(p->arena, out->text, out->len);
-        *seen = *out;
+        *seen = *out; p->word[slot] = word;
     }
     out->text = seen->text;
-    return true;
+    *twice |= *names >> slot & 1;
+    *names |= UINT64_C(1) << slot;
+    return at;
 }
 
 /* The JSON grammar is already validated. Supply a terminated token with
@@ -2793,48 +2817,61 @@ static bool json_double(JsonParser *p, size_t start, double *out) {
     return end == buf + n && isfinite(*out);
 }
 
-static bool json_number(JsonParser *p, ClackJson *v) {
-    size_t start = p->pos;
-    bool integer = true, negative = json_take(p, '-');
-    uint64_t magnitude = 0;
-    size_t first = p->pos;
-    if (json_take(p, '0')) {
-        if (digit(json_peek(p))) return json_error(p, "leading zero in number");
+static const char *json_number(JsonParser *p, const char *at, ClackJson *v) {
+    const char *start = at, *end = p->s + p->n;
+    bool minus = *at == '-';
+    at += minus;
+    const char *first = at;
+    uint64_t m = 0;  /* all digits without the point; wrong where there are more than 19 */
+    if (at < end && *at == '0') {
+        if (++at < end && digit(*at)) return json_bad(p, at, "leading zero in number");
     } else {
-        if (!digit(json_peek(p))) return json_error(p, "expected digit");
-        do {
-            magnitude = magnitude * 10 + (unsigned)(p->s[p->pos++] - '0');
-        } while (digit(json_peek(p)));
-        /* 19 decimal digits always fit in uint64_t; ignore wraps beyond 19. */
-        integer = p->pos - first <= 19 && magnitude <= (uint64_t)INT64_MAX + negative;
+        if (at == end || !digit(*at)) return json_bad(p, at, "expected digit");
+        do m = m * 10 + (unsigned)(*at - '0'); while (++at < end && digit(*at));
     }
-    if (json_take(p, '.')) {
-        integer = false;
-        if (!digit(json_peek(p))) return json_error(p, "expected fractional digits");
-        while (digit(json_peek(p))) ++p->pos;
+    size_t n = (size_t)(at - first);
+    int64_t power = 0;
+    if (at == end || (*at != '.' && *at != 'e' && *at != 'E')) {
+        if (n <= 19 && m <= (uint64_t)INT64_MAX + minus) {
+            *v = (ClackJson){.kind = CLACK_JSON_INT, .u.i = m > INT64_MAX ? INT64_MIN : minus ? -(int64_t)m : (int64_t)m};
+            return at;
+        }
     }
-    if (json_take(p, 'e') || json_take(p, 'E')) {
-        integer = false;
-        if (!json_take(p, '-')) json_take(p, '+');
-        if (!digit(json_peek(p))) return json_error(p, "expected exponent digits");
-        while (digit(json_peek(p))) ++p->pos;
+    if (at < end && *at == '.') {
+        const char *from = ++at;
+        if (at == end || !digit(*at)) return json_bad(p, at, "expected fractional digits");
+        do m = m * 10 + (unsigned)(*at - '0'); while (++at < end && digit(*at));
+        n += (size_t)(at - from); power = from - at;
     }
-    if (integer) {
-        *v = (ClackJson){.kind = CLACK_JSON_INT, .u.i = magnitude > INT64_MAX ? INT64_MIN : negative ? -(int64_t)magnitude : (int64_t)magnitude};
+    if (at < end && (*at == 'e' || *at == 'E')) {
+        bool less = ++at < end && *at == '-';
+        if (at < end && (*at == '-' || *at == '+')) ++at;
+        if (at == end || !digit(*at)) return json_bad(p, at, "expected exponent digits");
+        int64_t e = 0;
+        do if (e < 100000) e = e * 10 + (*at - '0'); while (++at < end && digit(*at));
+        power += less ? -e : e;
+    }
+    double f;
+    static const double tens[] = {1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+    if (FLT_EVAL_METHOD == 0 && n <= 19 && m <= (uint64_t)1 << 53 && power >= -22 && power <= 22) {  /* both are exact, so one step rounds right */
+        f = power < 0 ? (double)m / tens[-power] : (double)m * tens[power];
+        if (minus) f = -f;
     } else {
-        *v = (ClackJson){.kind = CLACK_JSON_FLOAT};
-        if (!json_double(p, start, &v->u.f)) return json_error(p, "number outside representable range");
+        p->pos = (size_t)(at - p->s);
+        if (!json_double(p, (size_t)(start - p->s), &f)) return json_bad(p, at, "number outside representable range");
     }
-    return true;
+    *v = (ClackJson){.kind = CLACK_JSON_FLOAT, .u.f = f};
+    return at;
 }
 
-static inline void json_keep(JsonParser *p, const void *one, size_t width) {
+static inline void *json_place_on_stack(JsonParser *p, size_t width) {
     if (CLACK_UNLIKELY(p->room - p->top < width)) p->stack = clack_realloc(p->stack, p->room = p->room ? size_mul(p->room, 2) : 1024);
-    memcpy(p->stack + p->top, one, width);
+    void *at = p->stack + p->top;
     p->top += width;
+    return at;
 }
-/* A list or an object is over: its values go from the stack, from `from` on, to where they stay. */
-static void json_close(JsonParser *p, ClackJson *v, size_t from) {
+/* A list or an object is over: its values go from the stack, from `from` on, to where they stay. `twice`: two names in it may be the same. */
+static void json_close(JsonParser *p, ClackJson *v, size_t from, bool twice) {
     ClackJsonArena *a = p->arena;
     size_t width = json_width(v), n = (p->top - from) / width;
     v->u.block = &a->none + 1;
@@ -2845,7 +2882,7 @@ static void json_close(JsonParser *p, ClackJson *v, size_t from) {
     v->u.block = b + 1;
     const char *at = p->stack + from;
     p->top = from;
-    if (v->kind == CLACK_JSON_ARRAY) { memcpy(b + 1, at, n * width); v->len = n; return; }
+    if (v->kind == CLACK_JSON_ARRAY || (cap < JSON_INDEXED && !twice)) { memcpy(b + 1, at, n * width); v->len = n; return; }
     if (json_index(v)) memset(json_index(v), 0, cap * 2 * sizeof(uint32_t));
     for (size_t i = 0; i < n; ++i, at += width) {
         const JsonFlat *one = (const JsonFlat *)(const void *)at;
@@ -2858,62 +2895,80 @@ static void json_close(JsonParser *p, ClackJson *v, size_t from) {
     }
 }
 
-/* Callers have already skipped whitespace between tokens. */
-static bool json_value(JsonParser *p, unsigned depth, ClackJson *v) {
-    char c = json_peek(p);
+static const char *json_holder(JsonParser *p, const char *at, unsigned depth, ClackJson *v);
+/* White space before it is over. */
+static inline const char *json_value(JsonParser *p, const char *at, unsigned depth, ClackJson *v) {
+    const char *end = p->s + p->n;
+    char c = at < end ? *at : 0;
     if (c == '"') {
         JsonKey t;
-        if (!json_string(p, &t)) return false;
+        bool copied;
+        at = json_scan(p, at, &t, &copied);
+        if (!at) return NULL;
+        if (!copied) t.text = json_copy(p->arena, t.text, t.len);
         *v = (ClackJson){.kind = CLACK_JSON_STR, .plain = t.plain, .len = t.len, .u.text = t.text};
-        return true;
+        return at;
     }
-    if (c == '-' || digit(c)) return json_number(p, v);
-    if (c == 'n' || c == 't' || c == 'f') {
-        const char *word = c == 'n' ? "null" : c == 't' ? "true" : "false";
-        size_t n = c == 'f' ? 5 : 4;
-        if (p->n - p->pos < n || memcmp(p->s + p->pos, word, n)) return json_error(p, "invalid literal");
-        p->pos += n;
-        *v = c == 'n' ? (ClackJson){.kind = CLACK_JSON_NULL} : (ClackJson){.kind = CLACK_JSON_BOOL, .u.b = c == 't'};
-        return true;
+    if (digit(c)) {  /* most numbers are short and whole */
+        int64_t n = c - '0';
+        const char *to = at + 1;
+        while (end - to > 1 && to - at < 18 && digit(*to)) n = n * 10 + (*to++ - '0');
+        if (to < end && (*to == ',' || *to == '}' || *to == ']') && (c != '0' || to - at == 1)) { *v = (ClackJson){.kind = CLACK_JSON_INT, .u.i = n}; return to; }
+        return json_number(p, at, v);
     }
-    if (c != '[' && c != '{') return json_error(p, "expected JSON value");
-    if (depth >= JSON_MAX_DEPTH) return json_error(p, "nesting limit exceeded");
-    ++p->pos;
-    bool object = c == '{';
+    if (c == '{' || c == '[') return json_holder(p, at, depth, v);
+    if (c == '-') return json_number(p, at, v);
+    if (c != 'n' && c != 't' && c != 'f') return json_bad(p, at, "expected JSON value");
+    uint32_t word = 0;
+    size_t n = c == 'f' ? 5 : 4;
+    if ((size_t)(end - at) >= n) memcpy(&word, at + n - 4, 4);
+    if (memcmp(&word, c == 'n' ? "null" : c == 't' ? "true" : "alse", 4)) return json_bad(p, at, "invalid literal");
+    *v = c == 'n' ? (ClackJson){.kind = CLACK_JSON_NULL} : (ClackJson){.kind = CLACK_JSON_BOOL, .u.b = c == 't'};
+    return at + n;
+}
+/* A list or an object. */
+static const char *json_holder(JsonParser *p, const char *at, unsigned depth, ClackJson *v) {
+    if (depth >= JSON_MAX_DEPTH) return json_bad(p, at, "nesting limit exceeded");
+    const char *end = p->s + p->n;
+    bool object = *at == '{';
     char close = object ? '}' : ']';
     size_t from = p->top;
+    uint64_t names = 0;
+    bool twice = false;
     *v = (ClackJson){.kind = object ? CLACK_JSON_OBJECT : CLACK_JSON_ARRAY, .flat = 1};
-    json_ws(p);
-    if (!json_take(p, close)) for (;;) {
+    at = json_skip(at + 1, end);
+    if (at < end && *at == close) ++at;
+    else for (;;) {
         JsonFlat one;
         if (object) {
-            if (!json_name(p, &one.key)) return false;
-            json_ws(p);
-            if (!json_take(p, ':')) return json_error(p, "expected ':' after object key");
-            json_ws(p);
+            at = json_name(p, at, &one.key, &names, &twice);
+            if (!at) return NULL;
+            at = json_skip(at, end);
+            if (at == end || *at != ':') return json_bad(p, at, "expected ':' after object key");
+            at = json_skip(at + 1, end);
         }
-        if (!json_value(p, depth + 1, &one.val)) return false;
-        if (object) json_keep(p, &one, sizeof one); else json_keep(p, &one.val, sizeof one.val);
-        json_ws(p);
-        if (json_take(p, close)) break;
-        if (!json_take(p, ',')) return json_error(p, "expected comma or closing delimiter");
-        json_ws(p);
-        if (json_peek(p) == close) return json_error(p, "trailing comma");
+        at = json_value(p, at, depth + 1, &one.val);
+        if (!at) return NULL;
+        if (object) *(JsonFlat *)json_place_on_stack(p, sizeof one) = one; else *(ClackJson *)json_place_on_stack(p, sizeof one.val) = one.val;
+        at = json_skip(at, end);
+        if (at == end || *at != ',') {
+            if (at < end && *at == close) { ++at; break; }
+            return json_bad(p, at, "expected comma or closing delimiter");
+        }
+        at = json_skip(at + 1, end);
+        if (at < end && *at == close) return json_bad(p, at, "trailing comma");
     }
-    json_close(p, v, from);
-    return true;
+    json_close(p, v, from, twice);
+    return at;
 }
 
 ClackJson *clack_json_parse(ClackString input, ClackString *err_out) {
     JsonParser p = {0};
     p.s = input.data; p.n = input.len; p.arena = json_arena_new(JSON_SLAB_SIZE);
     ClackJson v, *r = NULL;
-    json_ws(&p);
-    bool ok = json_value(&p, 0, &v);
-    if (ok) {
-        json_ws(&p);
-        if (p.pos != p.n) ok = json_error(&p, "trailing data");
-    }
+    const char *end = p.s + p.n, *at = json_value(&p, json_skip(p.s, end), 0, &v);
+    if (at && (at = json_skip(at, end)) != end) at = json_bad(&p, at, "trailing data");
+    bool ok = at != NULL;
     free(p.stack);
     if (ok && json_holds(&v) && v.len) { v.root = 1; return json_new(v); }
     if (ok) r = clack_json_clone(&v);  /* it is all there is: no arena for it */
@@ -2962,127 +3017,96 @@ static int json_key_compare(const void *pa, const void *pb) {
 }
 
 typedef enum { JSON_COMPACT, JSON_PRETTY, JSON_CANONICAL } JsonStyle;
+/* These write at `to` and give back where they stopped. There is always room for JSON_SPARE more bytes, so only texts have to ask, and every
+ * value once it is written. */
+enum { JSON_SPARE = 64 };
 typedef struct {
-    char *data;
-    size_t len, cap;
+    char *data, *end;   /* `end`: JSON_SPARE before the real one */
     char local[512];
 } JsonOutput;
 
-static void json_spill(JsonOutput *out, size_t extra) {
-    size_t cap = growth(out->cap, size_add(out->len, extra));
-    size_t bytes = size_add(cap, 1);
+static __attribute__((noinline)) char *json_more(JsonOutput *out, char *to, size_t n) {
+    size_t len = (size_t)(to - out->data), had = (size_t)(out->end - out->data) + JSON_SPARE;
+    size_t bytes = growth(had, size_add(size_add(len, n), JSON_SPARE));
     if (out->data == out->local) {
         out->data = clack_alloc(bytes);
-        memcpy(out->data, out->local, out->len);
+        memcpy(out->data, out->local, len);
     } else out->data = clack_realloc(out->data, bytes);
-    out->cap = cap;
+    out->end = out->data + bytes - JSON_SPARE;
+    return out->data + len;
 }
+static inline char *json_room(JsonOutput *out, char *to, size_t n) { return CLACK_UNLIKELY(out->end - to < (ptrdiff_t)n) ? json_more(out, to, n) : to; }
 
-static inline void json_put(JsonOutput *out, char c) {
-    if (CLACK_UNLIKELY(out->len == out->cap)) json_spill(out, 1);
-    out->data[out->len++] = c;
-}
-
-static inline void json_bytes(JsonOutput *out, const char *s, size_t n) {
-    if (CLACK_UNLIKELY(n > out->cap - out->len)) json_spill(out, n);
-    memcpy(out->data + out->len, s, n);
-    out->len += n;
-}
-
-static void json_quote(JsonOutput *out, ClackString s, bool plain, JsonStyle style) {
-    if (plain) {
-        if (CLACK_UNLIKELY(out->cap - out->len < s.len + 2)) json_spill(out, s.len + 2);
-        char *to = out->data + out->len;
-        to[0] = '"'; copy_short(to + 1, s.data, s.len); to[s.len + 1] = '"';
-        out->len += s.len + 2;
-        return;
-    }
-    /* Copy short, simple strings during the scan. On an escape or a
-     * non-ASCII byte, restart without committing the speculative prefix. */
-    if (s.len <= 32 && out->cap - out->len >= s.len + 2) {
-        char *dst = out->data + out->len;
-        dst[0] = '"';
-        size_t i = 0;
-        while (i < s.len) {
-            unsigned char c = (unsigned char)s.data[i];
-            if (c < 32 || c >= 128 || c == '"' || c == '\\') break;
-            dst[i + 1] = (char)c;
-            ++i;
-        }
-        if (i == s.len) {
-            dst[i + 1] = '"';
-            out->len += i + 2;
-            return;
-        }
-    }
-    json_put(out, '"');
-    size_t start = 0;
-    for (size_t i = 0; i < s.len; ++i) {
-        unsigned c = (unsigned char)s.data[i];
-        if (c >= 32 && c != '"' && c != '\\') {
-            if (c >= 128 && style == JSON_CANONICAL) {
+static char *json_quote_checked(JsonOutput *out, char *to, ClackString s, JsonStyle style) {
+    enum { PART = 4096 };
+    *to++ = '"';
+    for (size_t i = 0; i < s.len;) {
+        size_t stop = s.len - i > PART ? i + PART : s.len;
+        to = json_room(out, to, (stop - i) * 6 + 64);  /* the most it can become; what is not used is used by what comes after */
+        while (i < stop) {
+            if (s.len - i >= 8) { size_t k = json_clear(s.data + i); memcpy(to, s.data + i, 8); to += k; i += k; if (k == 8) continue; }
+            unsigned c = (unsigned char)s.data[i];
+            if (c >= 128) {
                 uint32_t cp;
                 size_t n = utf8_read(s.data + i, s.len - i, &cp);
-                REQUIRE(n, "invalid UTF-8 in canonical JSON");
-                i += n - 1;
+                REQUIRE(n || style != JSON_CANONICAL, "invalid UTF-8 in canonical JSON");
+                for (n = n ? n : 1; n; --n) *to++ = s.data[i++];
+                continue;
             }
-            continue;
-        }
-        if (i > start) json_bytes(out, s.data + start, i - start);
-        start = i + 1;
-        json_put(out, '\\');
-        switch (c) {
-        case '"': case '\\': json_put(out, (char)c); break;
-        case '\b': json_put(out, 'b'); break;
-        case '\f': json_put(out, 'f'); break;
-        case '\n': json_put(out, 'n'); break;
-        case '\r': json_put(out, 'r'); break;
-        case '\t': json_put(out, 't'); break;
-        default:
-            json_bytes(out, "u00", 3);
-            json_bytes(out, HEX2 + 2 * c, 2);
+            ++i;
+            if (c >= 32 && c != '"' && c != '\\') { *to++ = (char)c; continue; }
+            *to++ = '\\';
+            switch (c) {
+            case '"': case '\\': *to++ = (char)c; break;
+            case '\b': *to++ = 'b'; break;
+            case '\f': *to++ = 'f'; break;
+            case '\n': *to++ = 'n'; break;
+            case '\r': *to++ = 'r'; break;
+            case '\t': *to++ = 't'; break;
+            default: memcpy(to, "u00", 3); memcpy(to + 3, HEX2 + 2 * c, 2); to += 5;
+            }
         }
     }
-    if (s.len > start) json_bytes(out, s.data + start, s.len - start);
-    json_put(out, '"');
+    to = json_room(out, to, 0);
+    *to++ = '"';
+    return to;
+}
+static inline char *json_quote(JsonOutput *out, char *to, ClackString s, bool plain, JsonStyle style) {
+    if (!plain) return json_quote_checked(out, to, s, style);
+    to = json_room(out, to, s.len);
+    *to = '"'; copy_short(to + 1, s.data, s.len); to[s.len + 1] = '"';
+    return to + s.len + 2;
 }
 
-static void json_indent(JsonOutput *out, unsigned depth) {
-    json_put(out, '\n');
-    for (unsigned i = 0; i < depth; ++i) json_bytes(out, "  ", 2);
+static char *json_indent(JsonOutput *out, char *to, unsigned depth) {
+    to = json_room(out, to, 2 * depth);
+    *to = '\n'; memset(to + 1, ' ', 2 * depth);
+    return to + 1 + 2 * depth;
 }
 
-static void json_write(JsonOutput *out, const ClackJson *v, JsonStyle style, unsigned depth) {
+static char *json_write(JsonOutput *out, char *to, const ClackJson *v, JsonStyle style, unsigned depth) {
     REQUIRE(depth <= JSON_MAX_DEPTH, "JSON nesting too deep");
-    if (!v || v->kind == CLACK_JSON_NULL) { json_bytes(out, "null", 4); return; }
-    if (v->kind == CLACK_JSON_BOOL) {
-        if (v->u.b) json_bytes(out, "true", 4);
-        else json_bytes(out, "false", 5);
-        return;
-    }
-    if (v->kind == CLACK_JSON_STR) { json_quote(out, json_text(v), v->plain, style); return; }
-    if (v->kind == CLACK_JSON_INT || v->kind == CLACK_JSON_FLOAT) {
-        if (v->kind == CLACK_JSON_INT && (uint64_t)v->u.i < 10) {
-            json_put(out, (char)('0' + v->u.i));
-            return;
-        }
+    switch (v ? (ClackJsonKind)v->kind : CLACK_JSON_NULL) {
+    case CLACK_JSON_NULL: memcpy(to, "null", 4); return to + 4;
+    case CLACK_JSON_BOOL: memcpy(to, v->u.b ? "true" : "false", 5); return to + (v->u.b ? 4 : 5);
+    case CLACK_JSON_STR: return json_quote(out, to, json_text(v), v->plain, style);
+    case CLACK_JSON_INT:
+        if ((uint64_t)v->u.i < 10) { *to = (char)('0' + v->u.i); return to + 1; }
         /* JCS serializes as binary64. Compact/pretty preserve full int64. */
-        if (v->kind == CLACK_JSON_INT && (style != JSON_CANONICAL ||
-            (v->u.i >= -9007199254740991LL && v->u.i <= 9007199254740991LL))) {
-            if (CLACK_UNLIKELY(out->cap - out->len < DIGITS_ROOM)) json_spill(out, DIGITS_ROOM);
-            out->len += decimal_i64(out->data + out->len, v->u.i);
-            return;
-        }
+        if (style != JSON_CANONICAL || (v->u.i >= -9007199254740991LL && v->u.i <= 9007199254740991LL)) return to + decimal_i64(to, v->u.i);
+        /* fall through */
+    case CLACK_JSON_FLOAT: {
         double f = v->kind == CLACK_JSON_INT ? (double)v->u.i : v->u.f;
         if (!isfinite(f)) {
             REQUIRE(style != JSON_CANONICAL, "non-finite number in canonical JSON");
-            json_bytes(out, "null", 4);
-            return;
+            memcpy(to, "null", 4); return to + 4;
         }
         char buf[64];
         size_t n = decimal_f64(buf, sizeof buf, f, FOR_JSON);
-        json_bytes(out, buf, n);
-        return;
+        memcpy(to, buf, n);
+        return to + n;
+    }
+    default: break;
     }
     bool object = v->kind == CLACK_JSON_OBJECT;
     size_t len = v->len;
@@ -3097,32 +3121,34 @@ static void json_write(JsonOutput *out, const ClackJson *v, JsonStyle style, uns
         }
         if (len > 16) qsort(order, len, sizeof *order, json_key_compare);
     }
-    json_put(out, object ? '{' : '[');
+    to = json_room(out, to, 0);
+    *to++ = object ? '{' : '[';
     for (size_t i = 0; i < len; ++i) {
-        if (i) json_put(out, ',');
-        if (style == JSON_PRETTY) json_indent(out, depth + 1);
+        if (i) *to++ = ',';
+        if (style == JSON_PRETTY) to = json_indent(out, to, depth + 1);
         if (object) {
             const JsonKey *key = order ? order[i].key : json_key(v, i);
-            json_quote(out, json_key_text(key), key->plain, style);
-            json_put(out, ':');
-            if (style == JSON_PRETTY) json_put(out, ' ');
+            to = json_quote(out, to, json_key_text(key), key->plain, style);
+            *to++ = ':';
+            if (style == JSON_PRETTY) *to++ = ' ';
         }
-        json_write(out, order ? order[i].val : json_child(v, i), style, depth + 1);
+        to = json_room(out, json_write(out, to, order ? order[i].val : json_child(v, i), style, depth + 1), 0);
     }
-    if (len && style == JSON_PRETTY) json_indent(out, depth);
-    json_put(out, object ? '}' : ']');
+    if (len && style == JSON_PRETTY) to = json_indent(out, to, depth);
+    *to++ = object ? '}' : ']';
     if (order && order != local) free(order);
+    return to;
 }
 
 static ClackString json_output(const ClackJson *v, JsonStyle style) {
     JsonOutput out;
     out.data = out.local;
-    out.len = 0;
-    out.cap = sizeof out.local;
-    json_write(&out, v, style, 0);
-    if (out.data == out.local) return clack_str_from_len(out.data, out.len);
-    out.data[out.len] = 0;
-    return (ClackString){out.data, out.len, out.cap};
+    out.end = out.local + sizeof out.local - JSON_SPARE;
+    char *to = json_room(&out, json_write(&out, out.local, v, style, 0), 0);
+    size_t len = (size_t)(to - out.data);
+    if (out.data == out.local) return clack_str_from_len(out.data, len);
+    *to = 0;
+    return (ClackString){out.data, len, (size_t)(out.end - out.data) + JSON_SPARE - 1};
 }
 
 ClackString clack_json_stringify(const ClackJson *v) { return json_output(v, JSON_COMPACT); }

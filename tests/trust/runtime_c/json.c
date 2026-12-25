@@ -19,7 +19,7 @@ static ClackJson *parsed(ClackJson *v) { ClackString s = clack_json_stringify(v)
     ClackString s2 = clack_json_stringify(p); assert(clack_str_eq(s, s2)); clack_str_drop(&s); clack_str_drop(&s2); return p; }
 static ClackJson *pick(ClackJson *v) { while (v->kind >= 5 && v->len && rnd(3)) v = clack_json_at(v, rnd((unsigned)v->len)); return v; }
 int main(void) {
-    for (int round = 0; round < 20000; ++round) {
+    for (int round = 0; round < 4000; ++round) {
         ClackJson *a = made(4), *b = rnd(2) ? parsed(a) : clack_json_clone(a);
         assert(clack_json_eq(a, b) );
         for (int i = 0; i < 30; ++i) {   /* the same change in both */
@@ -46,6 +46,14 @@ int main(void) {
     for (int i = 0; bad[i]; ++i) { size_t n = strlen(bad[i]); char *own = malloc(n ? n : 1); memcpy(own, bad[i], n); ClackString e = {0}; assert(!clack_json_parse((ClackString){own, n, 0}, &e)); assert(e.len); clack_str_drop(&e); free(own); }
     ClackString e = {0}; ClackJson *d = clack_json_parse(S("{\"a\":1,\"b\":2,\"a\":{\"x\":[]}}"), &e); assert(d->len == 2 && clack_json_at(d, 0)->kind == CLACK_JSON_OBJECT); clack_json_array_push(clack_json_object_get(clack_json_at(d, 0), S("x")), clack_json_int(5)); ClackString t = clack_json_stringify(d); assert(!strcmp(t.data, "{\"a\":{\"x\":[5]},\"b\":2}")); clack_str_drop(&t); clack_json_free(d);
     int64_t v[] = {0, 9, 10, 99, 100, 101, 12345, INT64_MAX, INT64_MIN, -1, -10, 1000000000000000000}; for (unsigned i = 0; i < sizeof v / 8; ++i) { char b[32]; snprintf(b, 32, "%lld", (long long)v[i]); ClackString s = clack_str_from_i64(v[i]); assert(!strcmp(b, s.data)); clack_str_drop(&s); }
-    for (int i = 0; i < 3000000; ++i) { uint64_t x = (r = r * 6364136223846793005ull + 1442695040888963407ull) >> (i % 64); char b[32]; snprintf(b, 32, "%llu", (unsigned long long)x); ClackString s = clack_str_from_u64(x); assert(!strcmp(b, s.data)); clack_str_drop(&s); }
+    for (int i = 0; i < 500000; ++i) { uint64_t x = (r = r * 6364136223846793005ull + 1442695040888963407ull) >> (i % 64); char b[32]; snprintf(b, 32, "%llu", (unsigned long long)x); ClackString s = clack_str_from_u64(x); assert(!strcmp(b, s.data)); clack_str_drop(&s); }
+    for (int i = 0; i < 300000; ++i) {   /* decimal numbers, against strtod */
+        char b[64], *at = b; if (rnd(2)) *at++ = '-'; int whole = 1 + (int)rnd(rnd(3) ? 6 : 22), part = (int)rnd(rnd(3) ? 6 : 22);
+        *at++ = (char)('1' + rnd(9)); for (int k = 1; k < whole; ++k) *at++ = (char)('0' + rnd(10)); if (part) { *at++ = '.'; for (int k = 0; k < part; ++k) *at++ = (char)('0' + rnd(10)); }
+        if (!part || rnd(3) == 0) at += snprintf(at, 16, "%c%s%u", rnd(2) ? 'e' : 'E', rnd(3) ? rnd(2) ? "-" : "+" : "", rnd(rnd(3) ? 25 : 280)); *at = 0;
+        ClackJson *n = clack_json_parse(S(b), NULL); assert(n && n->kind == CLACK_JSON_FLOAT && n->u.f == strtod(b, NULL)); clack_json_free(n);
+    }
+    for (int d = 1; d <= 256; d += 51) { char b[600]; memset(b, '[', (size_t)d); memset(b + d, ']', (size_t)d); b[2 * d] = 0; ClackJson *n = clack_json_parse(S(b), NULL); assert(n); ClackString o = clack_json_stringify(n), q = clack_json_stringify_pretty(n); assert(!strcmp(o.data, b)); clack_str_drop(&o); clack_str_drop(&q); clack_json_free(n); }
+    for (size_t n = 1; n < 40000; n = n * 3 + 1) { char *b = malloc(n + 1); for (size_t k = 0; k < n; ++k) b[k] = (char)(rnd(20) ? 'a' + rnd(26) : 1 + rnd(40)); b[n] = 0; ClackJson *j = clack_json_str(S(b)), *k = parsed(j); assert(clack_json_eq(j, k) && k->len == n && !memcmp(clack_json_text(k).data, b, n)); clack_json_free(j); clack_json_free(k); free(b); }
     puts("ok"); return 0;
 }

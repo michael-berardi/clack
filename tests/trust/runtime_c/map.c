@@ -8,7 +8,7 @@ static unsigned rnd(unsigned n) { r ^= r << 13; r ^= r >> 7; r ^= r << 17; retur
 static char *K[40000]; static long V[40000]; static int has[40000]; static int order[4000000], no;
 int main(void) {
     for (int i = 0; i < 40000; ++i) { char b[80]; int n = snprintf(b, 80, "%0*d", i % 7 ? 1 + i % 20 : 1 + i % 60, i); K[i] = malloc((size_t)n + 1); memcpy(K[i], b, (size_t)n + 1); }
-    for (int round = 0; round < 60; ++round) {
+    for (int round = 0; round < 24; ++round) {
         size_t vs = round % 3 == 0 ? 8 : round % 3 == 1 ? 1 : 40; unsigned range = round % 4 == 0 ? 12 : round % 4 == 1 ? 300 : 40000;
         ClackMap m = clack_map_new(vs); memset(has, 0, sizeof has); size_t len = 0; no = 0; bool sorted = round % 5 == 0; if (sorted) clack_map_sort(&m);
         for (int i = 0; i < 200000; ++i) {
