@@ -4463,11 +4463,18 @@ static void nobody_reads(FILE *f) {
     if (errno == EPIPE && sigpipe_ends) { signal(SIGPIPE, SIG_DFL); raise(SIGPIPE); }
     clearerr(f);
 }
+/* What was printed last is written when the program ends: the same goes for that. Not if a thread is busy printing. */
+static void last_words(void) {
+    if (ftrylockfile(stdout)) return;
+    if (fflush(stdout)) nobody_reads(stdout);
+    funlockfile(stdout);
+}
 static void ignore_sigpipe(void) {
     struct sigaction was;
     if (sigaction(SIGPIPE, NULL, &was) || was.sa_handler != SIG_DFL) return;
     sigpipe_ends = true;
     signal(SIGPIPE, SIG_IGN);
+    atexit(last_words);
 }
 #endif
 void clack_io_print(ClackString s) { if (s.len) { fwrite(s.data, 1, s.len, stdout); nobody_reads(stdout); } }

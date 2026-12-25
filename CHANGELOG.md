@@ -22,6 +22,8 @@
 - On Linux on arm64, where the C compiler protects the stack, every program was linked by the system's linker, which made a first build three times as slow.
 - Simulated tests that use a `Condvar` failed on Linux on x86-64 with "cannot make a condition".
 - `struct K();` could not be made with `K()` or `Self()`.
+- `trim_ascii` and other methods of texts that are written in Clack were not found on the output of `std::process::run`, the body of an HTTP response, or `as_str()` of a `Json`.
+- A program whose output fits into one buffer and goes to a pipe that nobody reads ended with 0. It ends by SIGPIPE, as one that prints more does.
 - `#![cfg(..)]` at the top of a file or module left its `extern "C"` functions in.
 - With `--release`, `for i in 0u128..n { v.push(..); }` with more than 2^64 rounds made too little room and wrote past the end of `v`.
 - With `--release`, a panic inside a loop of `v.push(..)` that `catch_unwind` caught lost what the loop had pushed, and did not drop it.

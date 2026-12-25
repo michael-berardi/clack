@@ -1443,6 +1443,17 @@ static void loop_by_next(G *g, Expr *e) {
     e->stmts[e->stmt_count - 1]->whole = true;  /* what is made on the way stays until the loop is over: the guard of `for x in m.lock().unwrap().iter_mut()` */
     e->tail_expr = again;
 }
+/* What the output of a command and an HTTP response have as a text: the runtime's structs, which no program declares. */
+static bool text_in_std(T *t, const char *n) {
+    if (is(t, "ClackCmdOutput")) return eq(n, "stdout") || eq(n, "stderr");
+    return is(t, "ClackHttpResponse") && (eq(n, "body") || eq(n, "headers") || eq(n, "error") || eq(n, "error_kind"));
+}
+/* A `Json`, or what is in one: `j.get("a")`, `j["a"]`. */
+static bool in_json(Expr *e) {
+    if (!e || is(plain(e->known), "Json")) return e != NULL;
+    if (e->kind == EXPR_INDEX) return in_json(e->lhs);
+    return e->kind == EXPR_METHOD_CALL && (eq(name_of(e), "get") || eq(name_of(e), "at")) && in_json(callee(e));
+}
 static T *field_of(G *g, T *t, const char *n) {
     t = plain(t);
     Item *it = type_item(g, t);
@@ -3281,6 +3292,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
             if (of && clack_library_args(of, asked, &least, &most) && (e->arg_count < least || e->arg_count > most) && !would_find(g, on, asked, NULL, &f)) error(g, e->span, "CL3006", "wrong number of arguments", asked);
         }
         if (done) return want && number(resolve(want)) && found_text(e) ? want : t;
+        if (!e->arg_count && in_json(callee(e)) && (eq(asked, "as_str") || eq(asked, "as_string"))) return named(g, "String", 0, NULL, NULL);
         t = open(g, NULL);
         for (int i = 0; i < e->arg_count; ++i) if (!holds_closure(e->args[i])) infer(g, e->args[i], NULL);
         later(g, (Wait){.what = WAIT_METHOD, .of = a, .trait = want, .result = t, .e = e, .at = e->span, .env = g->env, .ret = g->ret, .frame = g->frame});
@@ -3294,6 +3306,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
         if (b) return b;
         if ((b = base_dereferenced(g, e, a, false))) { if ((b = field_of(g, base_through_boxes(g, e, b), name_of(e)))) return b; }
         if (stand_in(g, plain(a))) error(g, e->span, "CL3007", fmt(g, "nothing is known of the fields of `%s`", shown(g, plain(a))), NULL);
+        if (text_in_std(plain(a), name_of(e))) return named(g, "String", 0, NULL, NULL);
         b = open(g, NULL);
         if (is_open(plain(a))) later(g, (Wait){.what = WAIT_FIELD, .of = a, .name = name_of(e), .result = b, .e = e, .at = e->span});
         return b;
