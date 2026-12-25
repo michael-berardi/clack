@@ -433,6 +433,8 @@ struct Expr {
     bool lent_cut : 1;        /* one of a list, after a `&`: the borrow checker keeps the list as it is meanwhile, and nothing is copied */
     bool each_lent : 1;         /* a `for` over references: its name is handed on as the `&&T` that it is in Rust */
     bool own_arms : 1;          /* an `if` or `match`: one arm gives a text of its own, so all do */
+    bool part_arms : 1;         /* .. one arm gives a part of a list, `&[T]`, so all do, also the one that gives a `&Vec<T>` */
+    bool arm_of_free : 1;       /* .. it is the arm of another one, whose type its arms decide */
     bool in_loop : 1;           /* `m.iter_mut()` that a `for` goes over */
     bool of_range : 1;        /* `x[a..b]`, which is written as x.slice(a, b): a new value, not the place */
     bool names_item : 1;        /* the type checker found the function or constant this names: never a local of that name */

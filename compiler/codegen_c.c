@@ -1265,7 +1265,7 @@ static Value reform(CG *g,Value x,Text t,Expr *e) {
 static bool mut_slice(const TypeExpr *t) { while (t && t->kind==TY_INFER && t->inner) t=t->inner; return t && t->kind==TY_REF && t->is_mut && t->inner && t->inner->kind==TY_SLICE; }
 /* `&v[0]` of a list of lists or of arrays: the program said `&Vec`, which is a pointer to that place wherever the name goes. Only a `&[T]` is kept by value. */
 static bool to_a_list(const TypeExpr *t) { while (t && t->kind==TY_INFER && t->inner) t=t->inner; if (!t || t->kind!=TY_REF) return false; t=t->inner; while (t && t->kind==TY_INFER && t->inner) t=t->inner; return t && (t->kind==TY_ARRAY || (t->kind==TY_NAMED && eq(t->name,"Vec"))); }
-static Text as_kept(CG *g,Expr *e,Text t) { return e && list_pointer(t) && !to_a_list(e->known) && (clack_reach(e)==REACH_SHARED || mut_slice(e->full) || mut_slice(e->known))?slice_of(g,t):t; }
+static Text as_kept(CG *g,Expr *e,Text t) { return e && e->part_arms && list_pointer(t)?slice_of(g,t):e && list_pointer(t) && !to_a_list(e->known) && (clack_reach(e)==REACH_SHARED || mut_slice(e->full) || mut_slice(e->known))?slice_of(g,t):t; }
 /* Whether an expression is a `&` by its type, also where it is the thing itself here. */
 static bool said_text(const Expr *e); static bool as_itself(Text want);
 static bool said_ref(const Expr *e) { const TypeExpr *t=e?e->known:NULL; while (t && t->kind==TY_INFER) t=t->inner; return t && t->kind==TY_REF; }
@@ -4706,7 +4706,7 @@ static Value branch(CG *g,Expr *e,Text want) {
     Value x=match?eval(g,cond,parsed(e,cond)):reading(g,cond,"bool",true);
     if (!match) x=condition_over(g,before,known_before,cond,x);
     if (match && e->as_result && result(deref(g,x).type)) arms=e->as_result;
-    bool lent=false,was=g->lent,stands=false,guards=false;
+    bool lent=false,was=g->lent,stands=false,guards=false,part=false;
     if (match && eq(x.type,"i64") && is_found(g,cond)) {
         Text at=x.code; x=tmp(g,"Option<i64>",fmt(g,"{ .is_some = %s >= 0, .val = %s }",at,at));  /* where it is, or nowhere */
     }
@@ -4769,6 +4769,8 @@ static Value branch(CG *g,Expr *e,Text want) {
         Drop *body_mark=g->drops;
         Expr *sub=match?arm->body:i?e->else_branch:e->then_branch;
         if (stored) { sub->stmts++; sub->stmt_count--; }
+        bool open=!known(asked) || eq(asked,"&_") || e->arm_of_free; Expr *tail=last_of(sub);
+        if (tail && (tail->kind==EXPR_IF || tail->kind==EXPR_MATCH)) tail->arm_of_free=open;
         Value a=block(g,sub,want);
         if (i && eq(out.type,"&String") && eq(a.type,"String") && !e->own_arms && (!asked || eq(asked,"&_"))) { e->own_arms=true; g->learnt=true; }  /* `{ let b = v[0]; b }`: the name ends with the arm, so all of them give a text of their own, and the function is written again */
         if (a.code && a.code==g->made_ref) { error(g,last_of(sub)->span,fmt(g,"type mismatch: another arm gives a reference, `%s`, and this one a value",a.type)); g->made_ref=NULL; }
@@ -4783,7 +4785,8 @@ static Value branch(CG *g,Expr *e,Text want) {
                 g->indent=depth; g->out=&body;
             }
             if (!a.given) stands=false;  /* one arm with an option of the program, and the whole is one */
-            to_keep(g,a,last_of(sub));
+            if (a.passing && open) { if (e->arm_of_free) part=true; else if (!e->part_arms) { e->part_arms=g->learnt=true; } }  /* the function is written again, with all arms as parts */
+            else to_keep(g,a,last_of(sub));
             line(g,"%s = %s;",out.code,transfer(g,a).code);
         } else { discard(g,a); lent_to(g,NULL); }
         lends_end(g,scope,born,a.type,sub->span,false); lent_to(g,kept);
@@ -4809,7 +4812,7 @@ static Value branch(CG *g,Expr *e,Text want) {
     else if (match && !sure) line(g,count?"else clack_panic(\"non-exhaustive match\", %s);":"clack_panic(\"non-exhaustive match\", %s);",loc(g,e));
     lent_by(g,kept); lends_done(g,kept); if (over) lends_done(g,over);
     out.movable=managed(g,out.type);
-    out=track(g,out); out.given=stands;
+    out=track(g,out); out.given=stands; out.passing=part;
     if (out.movable) g->drops->tmp=true;
     return out;
 }
