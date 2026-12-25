@@ -27,7 +27,7 @@ Results go to `bench/suite/build/results.json` and `bench/suite/build/tooling/re
 
 Apple M5 Max, Clack 0.6.2 at 454fdf9, Blood 0.0.22, 24 December 2026, machine busy (load 35 to 68). CPU time, median of 11 in turns. To be measured again on a quiet machine before any of it is published.
 
-Clack is first in 7 of 22, level (within 3%) in 4, behind in 11. Against Blood alone: ahead in 8, level in 6, behind in 8.
+Clack is first in 7 of 22, level (within 3%) in 4, behind in 11. Against the faster of the two Blood lanes alone: ahead in 8, level in 4, behind in 10.
 
 | Behind in | Clack | Best other | Ratio |
 |---|---|---|---|
@@ -49,7 +49,7 @@ By cycles, levenshtein (1.01) and sort_int_hand (1.02) are level.
 
 Shares are of samples (`sample`, larger inputs, a program with symbols). "Tried" was measured with a changed copy of the runtime or program outside this repository.
 
-- **map_str:** SipHash 47%, `free` and `malloc` 26%, searching 12%. Every key is a `malloc`, every entry another one, and get then insert hashes twice. Blood keeps text of up to 23 bytes inside the 24-byte value, hashes with a cheap multiply, and compares 16 tags at once. Tried: a seeded multiply hash, 18 to 22% less CPU. Next: take over the buffer of a moved key in `clack_map_set_raw` (now copied, then freed), and put short text inline.
+- **map_str:** SipHash 47%, `free` and `malloc` 28%, searching 12%. Every key is a `malloc`, every entry another one, and get then insert hashes twice. Blood keeps text of up to 23 bytes inside the 24-byte value, hashes with a cheap multiply, and compares 16 tags at once. Tried: a seeded multiply hash, 18 to 22% less CPU. Next: take over the buffer of a moved key in `clack_map_set_raw` (now copied, then freed), and put short text inline.
 - **map_int:** `clack_map_set_raw` and `map_index` 40% (cache misses: index, entry, then the key elsewhere), allocation about 28%, `clack_str_push_i64` 13%, SipHash 7%. The hash alone gave 4 to 7%. Next: inline short keys, or keys in blocks owned by the map. A `format!` text that never leaves a loop body can reuse one buffer.
 - **json:** `json_value` 28%, `json_write` 21%, `json_quote` 20%, `json_string` 15%. A node for every value and pointers between them (118 MiB against 44). Blood parses into one flat array and guesses the shape of an object from the one before. Next: a flat array of nodes, and remembering while parsing that a text needs no escapes, so writing copies it.
 - **file_lines:** writing the file is 42% and the same in both. `memchr` 23%, `clack_str_lines_packed` 12%, `memmove` 9%: the text is searched twice and copied whole (170 MiB against 51), though the text outlives the list. Next: use `clack_str_lines_parts` there (str_split already gets it), and make `for l in text.lines()` build no list; written that way it is not faster today.
@@ -80,4 +80,4 @@ First release build of hello: Clack 27 ms, 33,776 bytes; Blood 722 ms, 135,856 b
 In the suite, a build after a one-line change takes 51 ms of CPU in Clack (median over the programs), 92 in C, 277 in Blood.
 
 - **`clack check` is not linear.** 100 modules take 2.8 billion instructions, 1,000 take 71 billion. In the profile of 1,000 modules, 45% is `unique_among` in `sema.c`: it compares every name with every other. `one_name_each`, `type_seen` and `like_library` also search lists by `strcmp`. A hash of names, as `clack_named` already is, makes them linear. This matters before any caching: it is what a first check costs.
-- **`clack test` at 100,000 lines:** clang takes 9 of 15 s, in 25 files of C, all of them again after any edit. Compiling only the files whose C changed and running only the tests that reach the change is what brings Blood to 0.5 s.
+- **`clack test` at 100,000 lines:** clang takes 9 of 15 s, in about 25 files of C, all of them again after any edit. Compiling only the files whose C changed and running only the tests that reach the change is what brings Blood to 0.5 s.
