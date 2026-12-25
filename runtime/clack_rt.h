@@ -23,6 +23,7 @@ typedef __SIZE_TYPE__ size_t; typedef __INTPTR_TYPE__ intptr_t; typedef __UINTPT
 #define UINT16_MAX __UINT16_MAX__
 #define UINT32_MAX __UINT32_MAX__
 #define UINT64_MAX __UINT64_MAX__
+#define SIZE_MAX __SIZE_MAX__
 #if __INT64_MAX__ == __LONG_MAX__ && !defined(__APPLE__)
 #define INT64_C(n) n##L
 #define UINT64_C(n) n##UL
@@ -107,6 +108,13 @@ extern "C" {
 #endif
 
 /* ---- Panic & Traps (Zero Undefined Behavior) ---- */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L && !defined(__cplusplus)
+  #define CLACK_RESTRICT restrict
+#elif defined(_MSC_VER)
+  #define CLACK_RESTRICT __restrict
+#else
+  #define CLACK_RESTRICT
+#endif
 #if defined(__GNUC__) || defined(__clang__)
   #define CLACK_NORETURN __attribute__((noreturn, cold))
   #define CLACK_LIKELY(x) __builtin_expect(!!(x), 1)

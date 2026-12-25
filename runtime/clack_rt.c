@@ -2312,7 +2312,7 @@ ClackMap clack_map_new(size_t val_size) {
 static inline __attribute__((always_inline)) size_t map_find(const ClackMap *m, const char *key, size_t len, uint64_t hash, size_t *none, bool brief) {
     size_t mask = m->index_cap / 8 - 1, g = (size_t)hash & mask;
     uint64_t tag = slot_tag(hash);
-    if (!none) __builtin_prefetch(slot_entry(m, g * 8));  /* what is only looked for is mostly there; for a new key it would be in the way */
+    if (!none) __builtin_prefetch(slot_entry(m, g * 8));
     for (;; g = (g + 1) & mask) {
         uint64_t word = *slot_tags(m, g);
         for (uint64_t may = slots_like(word, tag); may; may &= may - 1) {
@@ -2328,10 +2328,36 @@ static __attribute__((noinline)) size_t map_find_long(const ClackMap *m, const c
 static inline size_t map_slot(const ClackMap *m, ClackString key, uint64_t hash, size_t *none) {
     return CLACK_LIKELY(key.len <= 16) ? map_find(m, key.data, key.len, hash, none, true) : map_find_long(m, key.data, key.len, hash, none);
 }
+static inline __attribute__((always_inline)) ClackMapEntry *map_find_entry(const ClackMap *m, const char *key, size_t len, uint64_t hash, bool brief) {
+    size_t mask = m->index_cap / 8 - 1, g = (size_t)hash & mask;
+    uint64_t tag = slot_tag(hash);
+    __builtin_prefetch(slot_entry(m, g * 8));
+    for (;; g = (g + 1) & mask) {
+        uint64_t word = *slot_tags(m, g);
+        for (uint64_t may = slots_like(word, tag); may; may &= may - 1) {
+            size_t slot = g * 8 + slot_first(may);
+            ClackMapEntry *e = clack_map_entry(m, *slot_entry(m, slot));
+            if (len == e->key.len && (brief ? same_short(key, e->key.data, len) : !memcmp(key, e->key.data, len))) return e;
+        }
+        if (slots_like(word, 0)) return NULL;
+    }
+}
+static __attribute__((noinline)) ClackMapEntry *map_find_entry_long(const ClackMap *m, const char *key, size_t len, uint64_t hash) { return map_find_entry(m, key, len, hash, false); }
 /* A value is mostly 8 bytes. */
 static inline void map_val_put(const ClackMap *m, void *to, const void *val) {
     if (CLACK_LIKELY(m->val_size == 8)) { uint64_t v; memcpy(&v, val, 8); memcpy(to, &v, 8); }
     else if (m->val_size) memmove(to, val, m->val_size);
+}
+static inline ClackMapEntry *map_lookup(const ClackMap *m, ClackString key) {
+    if (!m->index) {
+        for (size_t i = 0; i < m->used; ++i) {
+            ClackMapEntry *e = clack_map_entry(m, i);
+            if (e->key.len == key.len && e->key.data && clack_str_eq(key, e->key)) return e;
+        }
+        return NULL;
+    }
+    uint64_t h = map_hash(key);
+    return CLACK_LIKELY(key.len <= 16) ? map_find_entry(m, key.data, key.len, h, true) : map_find_entry_long(m, key.data, key.len, h);
 }
 static inline size_t map_index(const ClackMap *m, ClackString key) {
     if (!m->index) {
@@ -2398,11 +2424,11 @@ void clack_map_set_raw(ClackMap *m, ClackString key, const void *val) {
 void *clack_map_add_raw(ClackMap *m, ClackString key, const void *val) { return map_add(m, key, val, m->index ? map_hash(key) : 0, MAP_NONE); }
 
 void *clack_map_get_raw(ClackMap *m, ClackString key) {
-    size_t i = map_index(m, key);
-    return i == MAP_NONE ? NULL : map_val(m, clack_map_entry(m, i));
+    ClackMapEntry *hit = map_lookup(m, key);
+    return hit ? map_val(m, hit) : NULL;
 }
 
-bool clack_map_contains(ClackMap *m, ClackString key) { return map_index(m, key) != MAP_NONE; }
+bool clack_map_contains(ClackMap *m, ClackString key) { return map_lookup(m, key) != NULL; }
 
 bool clack_map_remove(ClackMap *m, ClackString key) {
     size_t i;

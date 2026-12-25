@@ -114,11 +114,13 @@ typedef struct {
     Text cut;       /* set where the parts of a text that a loop goes over come one by one: what gives them */
     struct Slot { const char *of; Text at; struct Slot *up; } *slots;  /* where the key of an `entry` is: see Expr.slot */
     struct Fill { const Expr *push; Text out, at, type; Value to; const Expr *of; bool seen; struct Fill *next; } *fills;  /* `push` in a loop that knows how many there will be; `seen`: after a panic the list is still looked at, or its elements dropped */
-    struct Sure { Text vec, index, data; int64_t below, above; bool counts; struct Sure *next; } *sure;  /* `vec[index]` was found to be inside before the loop; `data`: where the elements are; `counts`: the index goes up by one a round, and is below the length whenever it does */
+    struct Sure { Text vec, index, data, base_code; Expr *base_expr; int64_t below, above; int counts; struct Sure *next; } *sure;  /* `vec[index]` or `vec[base + index]` was found to be inside before the loop; `data`: where the elements are; `counts`: 1 goes up by one, -1 goes down by one safely */
     struct Stay { Text vec, data, len; struct Stay *next; } *stays;  /* lists that a loop only looks into: where their elements are and how many, read once before it */
     Expr *stay_in;  /* the loop at hand, whose lists are looked up when what it goes over has been worked out */
     bool aliased;   /* the loop at hand may change a list by another name than its own */
-    struct Read { Text vec, index, value; int64_t plus; struct Read *next; } *reads;  /* `vec[index + plus]` was read into `value`, and nothing has written to either since */
+    bool fn_unsafe; /* the function at hand has an unsafe block: skip restrict on hoisted pointers */
+    Text zero_vec, zero_end, zero_slot, hist_vec; /* a Vec<usize/u64> just zeroed over 0..zero_end; zero_slot: pre-declared outside loop_of scope; hist_vec: safe `v[k] += 1` inside fast loop */
+    struct Read { Text vec, index, value, idx; int64_t plus; bool bounded; struct Read *next; } *reads;  /* `vec[index + plus]` was read into `value` at checked `idx`, and nothing has written to either since; `bounded`: value was proved < Vec.len */
     bool simple;    /* the statement at hand does nothing but count, read and write elements: what `reads` says can be followed through it */
     struct Tally { const Expr *add; Text to, count, all; Value of; struct Tally *next; } *tallies;  /* `n += 1` in a loop that does nothing else with n */
     Expr *arm, *guard, *from;  /* what the names of the pattern at hand are for */
@@ -1864,8 +1866,11 @@ static Value assign(CG *g,Expr *e) {
         line(g,"%s = %s;",a.code,b.code);
         return unit();
     }
-    if (op==TOK_PLUS && g->sure && e->lhs->kind==EXPR_IDENT && e->rhs->kind==EXPR_INT && e->rhs->int_val==1 && (eq(a.type,"usize") || eq(a.type,"u64") || eq(a.type,"i64")))
-        for (struct Sure *s=g->sure;s;s=s->next) if (s->counts && eq(s->index,path(g,e->lhs))) { line(g,"++%s;",a.code); return unit(); }
+    if ((op==TOK_PLUS || op==TOK_MINUS) && g->sure && e->lhs->kind==EXPR_IDENT && e->rhs->kind==EXPR_INT && e->rhs->int_val==1 && (eq(a.type,"usize") || eq(a.type,"u64") || eq(a.type,"i64")))
+        for (struct Sure *s=g->sure;s;s=s->next) {
+            if (op==TOK_PLUS && s->counts>0 && eq(s->index,path(g,e->lhs))) { line(g,"++%s;",a.code); return unit(); }
+            if (op==TOK_MINUS && s->counts<0 && uns(a.type) && eq(s->index,path(g,e->lhs))) { line(g,"--%s;",a.code); return unit(); }
+        }
     lent_to(g,NULL);
     Value b=eval(g,e->rhs,a.type); to_keep(g,b,e->rhs);
     lent_to(g,a.type && points(g,a.type)?held_by(g,e->lhs):NULL);
@@ -2923,6 +2928,60 @@ static void drop_element(CG *g,Expr *e,Value x,Value key) {
     g->indent--; line(g,"}");
 }
 static struct Stay *stay_of(CG *g,Expr *e);
+/* Stack-format a temporary integer `format!("{}", x)` key directly for Map operations (insert/get/contains/remove),
+ * avoiding a heap allocation and immediate free on every map call! Preserves all overflow checks in `x`. */
+static bool runs_through(CG *g,Expr *e); static bool has_loop(Expr *e);
+static bool stack_map_key(CG *g,Expr *arg,Value *out) {
+    if (!g->opt->release_mode || g->whole || !arg) return false;
+    while (arg->kind==EXPR_UNARY && arg->op==TOK_AMP && !arg->is_mut_ref) arg=operand(arg);
+    Expr *fmt_e=NULL; Item *inlined=NULL; Text pt=NULL;
+    if (arg->kind==EXPR_MACRO_CALL && eq(arg->str_val,"format") && arg->arg_count==2 &&
+        arg->args[0]->kind==EXPR_STR && eq(arg->args[0]->str_val,"{}")) {
+        fmt_e=arg->args[1];
+    } else if (arg->kind==EXPR_CALL && arg->arg_count==1 && arg->callee && (arg->callee->kind==EXPR_IDENT || arg->callee->kind==EXPR_PATH)) {
+        Item *fn=function(g,path(g,arg->callee));
+        if (fn && fn!=g->fn && !fn->is_extern_c && !fn->is_cell && !fn->generic_count && !fn->requires_count && !fn->ensures_count && eq(ret_type(g,fn,NULL),"String") &&
+            fn->param_count==1 && fn->body && fn->body->kind==EXPR_BLOCK && !fn->body->stmt_count && fn->body->tail_expr &&
+            fn->body->tail_expr->kind==EXPR_MACRO_CALL && eq(fn->body->tail_expr->str_val,"format") &&
+            fn->body->tail_expr->arg_count==2 && fn->body->tail_expr->args[0]->kind==EXPR_STR && eq(fn->body->tail_expr->args[0]->str_val,"{}")) {
+            pt=type(g,fn->params[0].type);
+            if (integer(pt) && !strstr(pt,"128") && !eq(pt,"char")) {
+                inlined=fn; fmt_e=fn->body->tail_expr->args[1];
+            }
+        }
+    }
+    if (!fmt_e || !runs_through(g,fmt_e) || has_loop(fmt_e)) return false;
+    /* Emit into a scratch buffer first so non-integer expressions fall back cleanly without double-evaluation! */
+    StrBuf tmp_out={0},*saved_out=g->out;
+    Binding *saved_vars=g->vars; Drop *saved_drops=g->drops; Text saved_at=g->at_file; bool saved_dead=g->dead;
+    int saved_err=g->diags->count;
+    g->out=&tmp_out;
+    bool ok=true;
+    if (inlined) {
+        Value av=eval(g,arg->args[0],pt);
+        if (!av.code || !eq(av.type,pt) || g->drops!=saved_drops) ok=false;
+        else {
+            Value pval=local(g,pt,av.code);
+            g->vars=NULL;
+            bind(g,inlined->params[0].name,pval);
+        }
+    }
+    Value v=ok?eval(g,fmt_e,NULL):unit();
+    g->vars=saved_vars; g->out=saved_out;
+    if (!ok || !v.code || !integer(v.type) || strstr(v.type,"128") || eq(v.type,"char") || g->drops!=saved_drops || g->diags->count!=saved_err) {
+        g->drops=saved_drops; g->at_file=saved_at; g->dead=saved_dead; g->diags->count=saved_err;
+        sb_free(&tmp_out);
+        return false;
+    }
+    if (tmp_out.data) sb_push_str(g->out,tmp_out.data);
+    sb_free(&tmp_out);
+    Text buf=fresh(g),endp=fresh(g),ks=fresh(g);
+    line(g,"char %s[24]; char *%s = %s(%s, (%s)(%s)); *%s = 0;",
+        buf,endp,uns(v.type)?"clack_put_u64":"clack_put_i64",buf,uns(v.type)?"uint64_t":"int64_t",v.code,endp);
+    line(g,"ClackString %s = {%s, (size_t)(%s - %s), 0};",ks,buf,endp,buf);
+    *out=val("String",ks);
+    return true;
+}
 static Value container_method(CG *g,Expr *e,Value x,Text n) {
     bool map=generic(x.type,"Map");
     Text et=elem(g,x.type),ct=storage(g,et),s=x.code;
@@ -2976,7 +3035,10 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
         Expr *in=e->args[e->arg_count-1];
         if (in->kind!=EXPR_INT) settle(g,et,hint(g,in));
     }
-    if (e->arg_count) a=reading(g,e->args[0],map || eq(n,"join")?"String":(eq(n,"push") || eq(n,"contains")?et:"usize"),still_after(g,e,0));
+    if (e->arg_count) {
+        bool map_key_op=map && (eq(n,"get") || eq(n,"contains") || eq(n,"contains_key") || eq(n,"has") || eq(n,"insert") || eq(n,"set") || eq(n,"remove"));
+        if (!(map_key_op && stack_map_key(g,e->args[0],&a))) a=reading(g,e->args[0],map || eq(n,"join")?"String":(eq(n,"push") || eq(n,"contains")?et:"usize"),still_after(g,e,0));
+    }
     if (!map && eq(n,"contains")) {
         settle(g,et,a.type);
         if (!eq(et,a.type)) { error(g,e->span,fmt(g,"contains() takes %s, found %s",et,a.type)); return val("bool","false"); }
@@ -3697,13 +3759,46 @@ static Expr *index_var(Expr *e,int64_t *plus) {
     if (e && e->kind==EXPR_CAST && e->cast_type && eq(e->cast_type->name,"usize")) e=operand(e);
     return e && e->kind==EXPR_IDENT && e->path_len<2 && !e->names_item?e:NULL;
 }
-/* The element that `vec[index]` is, if that needs no check. Its list stays where it is for the whole loop. */
+/* Simple structural match for affine base expressions like `i * n` or `off`. */
+static bool affine_base_ok(Expr *e) {
+    if (!e) return false;
+    if (e->kind==EXPR_IDENT) return e->path_len<2 && !e->names_item;
+    if (e->kind==EXPR_INT) return e->int_val>=0;
+    if (e->kind==EXPR_BINARY && e->op==TOK_STAR) {
+        bool lok=(e->lhs && ((e->lhs->kind==EXPR_IDENT && e->lhs->path_len<2 && !e->lhs->names_item) || (e->lhs->kind==EXPR_INT && e->lhs->int_val>=0)));
+        bool rok=(e->rhs && ((e->rhs->kind==EXPR_IDENT && e->rhs->path_len<2 && !e->rhs->names_item) || (e->rhs->kind==EXPR_INT && e->rhs->int_val>=0)));
+        return lok && rok;
+    }
+    return false;
+}
+static bool same_affine(CG *g,Expr *a,Expr *b) {
+    if (a==b) return true;
+    if (!a || !b || a->kind!=b->kind) return false;
+    if (a->kind==EXPR_IDENT) return eq(path(g,a),path(g,b));
+    if (a->kind==EXPR_INT) return a->int_val==b->int_val;
+    if (a->kind==EXPR_BINARY) return a->op==b->op && same_affine(g,a->lhs,b->lhs) && same_affine(g,a->rhs,b->rhs);
+    return false;
+}
+/* `base + j` or `j + base`, where `base` is `a * b` or a variable and `j` is an index variable. */
+static Expr *affine_var(Expr *e,Expr **base,int64_t *plus) {
+    *base=NULL; *plus=0;
+    if (!e || e->kind!=EXPR_BINARY || e->op!=TOK_PLUS) return NULL;
+    int64_t p=0; Expr *k=index_var(e->rhs,&p);
+    if (k && p==0 && affine_base_ok(e->lhs)) { *base=e->lhs; return k; }
+    k=index_var(e->lhs,&p);
+    if (k && p==0 && affine_base_ok(e->rhs)) { *base=e->rhs; return k; }
+    return NULL;
+}
+/* The element that `vec[index]` or `vec[base + index]` is, if that needs no check. Its list stays where it is for the whole loop. */
 static Text sure_place(CG *g,Expr *e) {
-    int64_t plus; Expr *k=g->sure && e->lhs && e->lhs->kind==EXPR_IDENT?index_var(e->rhs,&plus):NULL;
+    if (!g->sure || !e->lhs || e->lhs->kind!=EXPR_IDENT) return NULL;
+    int64_t plus=0; Expr *base=NULL,*k=index_var(e->rhs,&plus);
+    if (!k) k=affine_var(e->rhs,&base,&plus);
     if (!k) return NULL;
     Text v=path(g,e->lhs),i=path(g,k);
-    for (struct Sure *s=g->sure;s;s=s->next) if (eq(s->vec,v) && eq(s->index,i)) {
+    for (struct Sure *s=g->sure;s;s=s->next) if (eq(s->vec,v) && eq(s->index,i) && same_affine(g,s->base_expr,base)) {
         Text code=fmt(g,"(size_t)%s",deref(g,lookup(g->vars,i)).code);
+        if (s->base_code) return fmt(g,"%s[%s + %s]",s->data,s->base_code,code);
         return plus?fmt(g,"%s[%s %s %lld]",s->data,code,plus<0?"-":"+",(long long)(plus<0?-plus:plus)):fmt(g,"%s[%s]",s->data,code);
     }
     return NULL;
@@ -3726,15 +3821,23 @@ static struct Read *read_before(CG *g,Expr *e) {
     while (r && !(eq(r->vec,v) && eq(r->index,i) && r->plus==plus)) r=r->next;
     return r;
 }
-static void remember(CG *g,Expr *e,Text value) {
+static void remember_idx(CG *g,Expr *e,Text value,Text idx) {
     Text v; int64_t plus; Text i=read_index(g,e,&v,&plus); if (!i) return;
-    struct Read *r=arena_alloc(&g->mem,sizeof(*r)); *r=(struct Read){v,i,value,plus,g->reads}; g->reads=r;
+    struct Read *r=arena_alloc(&g->mem,sizeof(*r)); *r=(struct Read){v,i,value,idx,plus,false,g->reads}; g->reads=r;
+}
+static void remember(CG *g,Expr *e,Text value) { remember_idx(g,e,value,NULL); }
+/* Extract checked index variable from `data[cl_tNN]` when generated by index_expr. */
+static Text checked_idx_of(CG *g,Text code) {
+    Text lb=code?strchr(code,'['):NULL,rb=lb?strchr(lb,']'):NULL;
+    if (!lb || !rb || rb<=lb+1) return NULL;
+    Text inner=arena_strndup(&g->mem,lb+1,(size_t)(rb-lb-1));
+    return !strpbrk(inner," (+-*[")?inner:NULL;
 }
 /* x, the value of e: what was read before, if e is an element that was. `keep`: otherwise it is remembered from here on. */
 static Value element(CG *g,Expr *e,Value x,bool keep) {
     if (!g->simple || !e || e->kind!=EXPR_INDEX || !eq(x.type,elem(g,deref(g,lookup(g->vars,path(g,e->lhs))).type))) return x;
     struct Read *r=read_before(g,e); if (r) return val(x.type,fmt(g,"((%s)%s)",ctype(g,x.type),r->value));
-    Text v; int64_t plus; if (keep && read_index(g,e,&v,&plus)) { x=local(g,x.type,x.code); remember(g,e,x.code); }
+    Text v; int64_t plus; if (keep && read_index(g,e,&v,&plus)) { Text cidx=checked_idx_of(g,x.code); x=local(g,x.type,x.code); remember_idx(g,e,x.code,cidx); }
     return x;
 }
 /* What was read of `name`, or found by it, may be something else now. */
@@ -3778,6 +3881,7 @@ static bool shifted_down(CG *g,Expr *e,Text t) {
     int bits=(int)strtol(t+1,NULL,10); if (!bits) bits=eq(t,"usize")?64:0;
     return bits==64 && e->rhs->int_val>0 && e->rhs->int_val<=bits-20;  /* with fewer bits left it may be known to be inside, and that is worth more */
 }
+static void bounded_from_here(CG *g,const struct Read *r) { struct Read *n=arena_alloc(&g->mem,sizeof(*n)); *n=*r; n->bounded=true; n->next=g->reads; g->reads=n; }
 static Value index_expr(CG *g,Expr *e,Expr *store_rhs,TokenKind store_op) {
     struct Stay *stay=stay_of(g,e->lhs);
     Value x=deref(g,expr(g,e->lhs,NULL));
@@ -3825,16 +3929,26 @@ static Value index_expr(CG *g,Expr *e,Expr *store_rhs,TokenKind store_op) {
     struct Read *known_index=read_before(g,e->rhs);
     Text check=shifted_down(g,e->rhs,"usize")?"clack_bounds_shifted":"clack_bounds_check";
     if (store_rhs) {
-        struct Read *was=store_op!=TOK_EQ?read_before(g,e):NULL;
+        struct Read *was=read_before(g,e);
+        bool reuse_idx=!sure && stay && was && was->idx && counts_only(store_rhs);
         /* The index goes first, as in the program that is proved (Rust works out what goes in first). */
-        Value i=sure?unit():known_index?val("usize",fmt(g,"((size_t)%s)",known_index->value)):reading(g,e->rhs,"usize",still(g,store_rhs));
-        if (!sure && !known_index) i=element(g,e->rhs,i,true);
+        Value i=sure?unit():reuse_idx?val("usize",was->idx):known_index?val("usize",fmt(g,"((size_t)%s)",known_index->value)):reading(g,e->rhs,"usize",still(g,store_rhs));
+        if (!sure && !reuse_idx && !known_index) i=element(g,e->rhs,i,true);
+        if (!sure && !reuse_idx && !known_index) known_index=read_before(g,e->rhs);
         Value b=element(g,store_rhs,eval(g,store_rhs,et),false);
         /* Always check bounds AFTER RHS against current container length so RHS resizing cannot OOB! */
-        if (!sure) i=local(g,"usize",fmt(g,"%s(%s, %s, %s)",check,i.code,x.one?one_there(g,x):len,loc(g,e)));
+        if (!sure && !reuse_idx) {
+            i=local(g,"usize",fmt(g,"%s(%s, %s, %s)",check,i.code,x.one?one_there(g,x):len,loc(g,e)));
+            if (known_index && !x.one && generic(t,"Vec") && !empty(et)) bounded_from_here(g,known_index);  /* proved < Vec.len <= PTRDIFF_MAX < SIZE_MAX */
+        }
         if (string(t)) line(g,"clack_str_own(&%s);",s);
         Value slot=val(et,sure?sure:x.one?one_place(g,x,et,i.code):fmt(g,"%s[%s]",data,i.code));
-        if (store_op!=TOK_EQ) b=binary(g,e,store_op,was?val(et,was->value):slot,b,false);
+        if (store_op!=TOK_EQ) {
+            if (store_op==TOK_PLUS && store_rhs->kind==EXPR_INT && store_rhs->int_val==1 && (eq(et,"usize") || eq(et,"u64")) &&
+                ((was && was->bounded) || (g->hist_vec && e->lhs && e->lhs->kind==EXPR_IDENT && eq(path(g,e->lhs),g->hist_vec))))
+                b=val(et,fmt(g,"((%s)((%s) + 1))",ctype(g,et),was?was->value:slot.code));
+            else b=binary(g,e,store_op,was?val(et,was->value):slot,b,false);
+        }
         b=transfer(g,b);
         drop(g,slot);
         line(g,"%s = %s;",slot.code,b.code);
@@ -3847,7 +3961,9 @@ static Value index_expr(CG *g,Expr *e,Expr *store_rhs,TokenKind store_op) {
         i=local(g,"usize",safe(g,e,MIR_INDEX)?i.code:fmt(g,"clack_bounds_check(%s, %s, %s)",i.code,one_there(g,x),loc(g,e)));
         return owned_by(x,val(et,one_place(g,x,et,i.code)));
     }
+    if (!known_index) known_index=read_before(g,e->rhs);
     i=local(g,"usize",safe(g,e,MIR_INDEX)?i.code:fmt(g,"%s(%s, %s, %s)",check,i.code,len,loc(g,e)));
+    if (known_index && !x.one && generic(t,"Vec") && !empty(et)) bounded_from_here(g,known_index);
     return owned_by(x,val(et,fmt(g,"%s[%s]",data,i.code)));
 }
 /* What a place starts from: `v` for `v[i].name`, `&v.name`, and what a method of the library only looks up in it. */
@@ -4452,14 +4568,169 @@ static void stays_here(CG *g,Value x,Expr *e) {
     if (g->lasting && eq(x.code,fmt(g,"&(%s)",g->lasting))) return;  /* `&41` */
     error(g,e->span,fmt(g,"this reference, `%s`, is to a copy that ends here; give the name it comes from its type first",x.type));
 }
+static Expr *loop_body(Expr *e);
+static bool part_is(CG *g,Expr *e,int (*test)(CG *,Expr *,Text),Text name);
+static int is_asserted(CG *g,Expr *e,Text name) { (void)g; (void)name; return e->invariant_expr?1:0; }
+/* Match `dst[k] = src[idx]` inside a merge loop. */
+static bool is_copy_elem(CG *g,Expr *e,Text *dst,Text *k,Text *src,Text *idx) {
+    if (!e || e->kind!=EXPR_ASSIGN || e->op!=TOK_EQ) return false;
+    if (!e->lhs || e->lhs->kind!=EXPR_INDEX || !e->rhs || e->rhs->kind!=EXPR_INDEX) return false;
+    Expr *dl=e->lhs->lhs,*dk=e->lhs->rhs,*sl=e->rhs->lhs,*si=e->rhs->rhs;
+    if (!dl || dl->kind!=EXPR_IDENT || dl->path_len>1 || dl->names_item) return false;
+    if (!dk || dk->kind!=EXPR_IDENT || dk->path_len>1 || dk->names_item) return false;
+    if (!sl || sl->kind!=EXPR_IDENT || sl->path_len>1 || sl->names_item) return false;
+    if (!si || si->kind!=EXPR_IDENT || si->path_len>1 || si->names_item) return false;
+    *dst=path(g,dl); *k=path(g,dk); *src=path(g,sl); *idx=path(g,si);
+    return true;
+}
+/* Match `var += 1`. */
+static bool is_inc1(CG *g,Expr *e,Text var) {
+    return e && e->kind==EXPR_ASSIGN && e->op==TOK_PLUSEQ && e->lhs && e->lhs->kind==EXPR_IDENT &&
+           e->lhs->path_len<2 && !e->lhs->names_item && eq(path(g,e->lhs),var) &&
+           e->rhs && e->rhs->kind==EXPR_INT && e->rhs->int_val==1;
+}
+/* Match a tail copy loop: `while v < end { dst[k] = src[v]; v += 1; k += 1; }` (inc order flexible). */
+static bool is_merge_tail(CG *g,Expr *e,Text v,Text end,Text dst,Text k,Text src) {
+    if (!e || e->kind!=EXPR_WHILE) return false;
+    Expr *c=e->cond?e->cond:e->lhs,*b=loop_body(e);
+    if (!c || c->kind!=EXPR_BINARY || c->op!=TOK_LT) return false;
+    if (!c->lhs || c->lhs->kind!=EXPR_IDENT || !eq(path(g,c->lhs),v)) return false;
+    if (!c->rhs || c->rhs->kind!=EXPR_IDENT || c->rhs->path_len>1 || c->rhs->names_item || !eq(path(g,c->rhs),end)) return false;
+    if (!b || b->kind!=EXPR_BLOCK || b->tail_expr || b->stmt_count!=3) return false;
+    if (b->stmts[0]->kind!=STMT_EXPR || b->stmts[1]->kind!=STMT_EXPR || b->stmts[2]->kind!=STMT_EXPR) return false;
+    Text d0,k0,s0,i0;
+    if (!is_copy_elem(g,b->stmts[0]->expr,&d0,&k0,&s0,&i0)) return false;
+    if (!eq(d0,dst) || !eq(k0,k) || !eq(s0,src) || !eq(i0,v)) return false;
+    Expr *a1=b->stmts[1]->expr,*a2=b->stmts[2]->expr;
+    return (is_inc1(g,a1,v) && is_inc1(g,a2,k)) || (is_inc1(g,a1,k) && is_inc1(g,a2,v));
+}
+/* Sound bi-directional (both-ends) merge for primitive integer Vecs when all 3 merge loops appear consecutively:
+ *   while i < end1 && j < end2 { if src[j] < src[i] { dst[k]=src[j]; j+=1; } else { dst[k]=src[i]; i+=1; } k+=1; }
+ *   while i < end1 { dst[k]=src[i]; i+=1; k+=1; }
+ *   while j < end2 { dst[k]=src[j]; j+=1; k+=1; }
+ * Verifies non-aliasing, overflow-safe bounds, and sortedness of both halves at runtime; falls back to the exact
+ * original 3 loops whenever either half is unsorted or tiny (< 16 elements). Runs two independent branchless
+ * merge chains from both ends in parallel, cutting Apple Silicon load-cmp-cinc latency nearly in half! */
+static bool try_both_ends_merge(CG *g,Expr *w0,Expr *w1,Expr *w2) {
+    if (!g->opt->release_mode || g->whole || g->fn_unsafe || g->sure || g->fills) return false;
+    if (!w0 || !w1 || !w2 || w0->kind!=EXPR_WHILE || w1->kind!=EXPR_WHILE || w2->kind!=EXPR_WHILE) return false;
+    if (part_is(g,w0,is_asserted,NULL) || part_is(g,w1,is_asserted,NULL) || part_is(g,w2,is_asserted,NULL)) return false;
+    Expr *c=w0->cond?w0->cond:w0->lhs,*b=loop_body(w0);
+    if (!c || c->kind!=EXPR_BINARY || c->op!=TOK_ANDAND) return false;
+    Expr *c1=c->lhs,*c2=c->rhs;
+    if (!c1 || c1->kind!=EXPR_BINARY || c1->op!=TOK_LT || !c2 || c2->kind!=EXPR_BINARY || c2->op!=TOK_LT) return false;
+    if (!c1->lhs || c1->lhs->kind!=EXPR_IDENT || c1->lhs->path_len>1 || c1->lhs->names_item) return false;
+    if (!c1->rhs || c1->rhs->kind!=EXPR_IDENT || c1->rhs->path_len>1 || c1->rhs->names_item) return false;
+    if (!c2->lhs || c2->lhs->kind!=EXPR_IDENT || c2->lhs->path_len>1 || c2->lhs->names_item) return false;
+    if (!c2->rhs || c2->rhs->kind!=EXPR_IDENT || c2->rhs->path_len>1 || c2->rhs->names_item) return false;
+    Text vi=path(g,c1->lhs),e1=path(g,c1->rhs),vj=path(g,c2->lhs),e2=path(g,c2->rhs);
+    if (!b || b->kind!=EXPR_BLOCK || b->tail_expr || b->stmt_count!=2) return false;
+    if (b->stmts[0]->kind!=STMT_EXPR || b->stmts[1]->kind!=STMT_EXPR) return false;
+    Expr *ife=b->stmts[0]->expr,*kinc=b->stmts[1]->expr;
+    if (!ife || ife->kind!=EXPR_IF || !ife->then_branch || !ife->else_branch) return false;
+    if (!kinc || kinc->kind!=EXPR_ASSIGN || kinc->op!=TOK_PLUSEQ || !kinc->lhs || kinc->lhs->kind!=EXPR_IDENT ||
+        kinc->lhs->path_len>1 || kinc->lhs->names_item || !kinc->rhs || kinc->rhs->kind!=EXPR_INT || kinc->rhs->int_val!=1) return false;
+    Text vk=path(g,kinc->lhs);
+    if (eq(vi,vj) || eq(vi,vk) || eq(vj,vk) || eq(vi,e1) || eq(vi,e2) || eq(vj,e1) || eq(vj,e2) || eq(vk,e1) || eq(vk,e2)) return false;
+    Expr *tb=ife->then_branch,*eb=ife->else_branch;
+    if (tb->kind!=EXPR_BLOCK || eb->kind!=EXPR_BLOCK || tb->tail_expr || eb->tail_expr || tb->stmt_count!=2 || eb->stmt_count!=2) return false;
+    if (tb->stmts[0]->kind!=STMT_EXPR || tb->stmts[1]->kind!=STMT_EXPR || eb->stmts[0]->kind!=STMT_EXPR || eb->stmts[1]->kind!=STMT_EXPR) return false;
+    Text td,tk,ts,ti,ed,ek,es,ei;
+    if (!is_copy_elem(g,tb->stmts[0]->expr,&td,&tk,&ts,&ti) || !is_copy_elem(g,eb->stmts[0]->expr,&ed,&ek,&es,&ei)) return false;
+    if (!eq(td,ed) || !eq(ts,es) || eq(td,ts) || !eq(tk,vk) || !eq(ek,vk)) return false;
+    /* Match either `if src[j] < src[i] { take j } else { take i }` or `if src[i] <= src[j] { take i } else { take j }`. */
+    Expr *ic=ife->cond;
+    if (!ic || ic->kind!=EXPR_BINARY || !ic->lhs || ic->lhs->kind!=EXPR_INDEX || !ic->rhs || ic->rhs->kind!=EXPR_INDEX) return false;
+    if (!ic->lhs->lhs || ic->lhs->lhs->kind!=EXPR_IDENT || !eq(path(g,ic->lhs->lhs),ts)) return false;
+    if (!ic->rhs->lhs || ic->rhs->lhs->kind!=EXPR_IDENT || !eq(path(g,ic->rhs->lhs),ts)) return false;
+    if (!ic->lhs->rhs || ic->lhs->rhs->kind!=EXPR_IDENT || !ic->rhs->rhs || ic->rhs->rhs->kind!=EXPR_IDENT) return false;
+    Text cl=path(g,ic->lhs->rhs),cr=path(g,ic->rhs->rhs);
+    bool match_cmp=false;
+    if (ic->op==TOK_LT && eq(cl,vj) && eq(cr,vi) && eq(ti,vj) && eq(ei,vi) && is_inc1(g,tb->stmts[1]->expr,vj) && is_inc1(g,eb->stmts[1]->expr,vi)) match_cmp=true;
+    if (ic->op==TOK_LE && eq(cl,vi) && eq(cr,vj) && eq(ti,vi) && eq(ei,vj) && is_inc1(g,tb->stmts[1]->expr,vi) && is_inc1(g,eb->stmts[1]->expr,vj)) match_cmp=true;
+    if (!match_cmp) return false;
+    /* Match the two tail loops in either order. */
+    bool tails=(is_merge_tail(g,w1,vi,e1,td,vk,ts) && is_merge_tail(g,w2,vj,e2,td,vk,ts)) ||
+               (is_merge_tail(g,w1,vj,e2,td,vk,ts) && is_merge_tail(g,w2,vi,e1,td,vk,ts));
+    if (!tails) return false;
+    /* Verify types: usize cursors/bounds, distinct Vec<int> containers. */
+    Value iv=lookup(g->vars,vi),jv=lookup(g->vars,vj),kv=lookup(g->vars,vk),e1v=lookup(g->vars,e1),e2v=lookup(g->vars,e2);
+    Value sv=lookup(g->vars,ts),dv=lookup(g->vars,td);
+    if (!iv.code || !jv.code || !kv.code || !e1v.code || !e2v.code || !sv.code || !dv.code) return false;
+    if (iv.given || jv.given || kv.given || e1v.given || e2v.given || sv.given || dv.given) return false;
+    if (!eq(iv.type,"usize") || !eq(jv.type,"usize") || !eq(kv.type,"usize") || !eq(e1v.type,"usize") || !eq(e2v.type,"usize")) return false;
+    sv=deref(g,sv); dv=deref(g,dv);
+    if (!generic(sv.type,"Vec") || !generic(dv.type,"Vec") || !eq(sv.type,dv.type)) return false;
+    Text et=elem(g,sv.type);
+    if (!integer(et) || strstr(et,"128") || eq(et,"char")) return false;
+    Text ct=ctype(g,et);
+    /* Emit runtime guard + sortedness check + both-ends fast path with exact 3-loop fallback. */
+    line(g,"{"); g->indent++;
+    line(g,"bool cl_bm_ok = ((const void *)%s.data != (const void *)%s.data && %s < %s && %s < %s && %s <= %s.len && %s <= %s.len);",
+        sv.code,dv.code,iv.code,e1v.code,jv.code,e2v.code,e1v.code,sv.code,e2v.code,sv.code);
+    line(g,"size_t cl_bm_n1 = cl_bm_ok ? (%s - %s) : 0, cl_bm_n2 = cl_bm_ok ? (%s - %s) : 0;",e1v.code,iv.code,e2v.code,jv.code);
+    line(g,"if (cl_bm_ok) cl_bm_ok = (cl_bm_n1 >= 16 && cl_bm_n2 >= 16 && %s <= %s.len && cl_bm_n1 <= %s.len - %s && cl_bm_n2 <= %s.len - %s - cl_bm_n1);",
+        kv.code,dv.code,dv.code,kv.code,dv.code,kv.code);
+    line(g,"if (cl_bm_ok) {"); g->indent++;
+    line(g,"const %s *CLACK_RESTRICT cl_ms = (const %s *)%s.data;",ct,ct,sv.code);
+    line(g,"uint64_t cl_uns = 0;");
+    line(g,"for (size_t cl_p = %s, cl_pe = %s - 1; cl_p < cl_pe; ++cl_p) cl_uns |= (uint64_t)(cl_ms[cl_p] > cl_ms[cl_p + 1]);",iv.code,e1v.code);
+    line(g,"for (size_t cl_p = %s, cl_pe = %s - 1; cl_p < cl_pe; ++cl_p) cl_uns |= (uint64_t)(cl_ms[cl_p] > cl_ms[cl_p + 1]);",jv.code,e2v.code);
+    line(g,"cl_bm_ok = (cl_uns == 0);");
+    g->indent--; line(g,"}");
+    line(g,"if (cl_bm_ok) {"); g->indent++;
+    line(g,"const %s *CLACK_RESTRICT cl_ms = (const %s *)%s.data;",ct,ct,sv.code);
+    line(g,"%s *CLACK_RESTRICT cl_md = (%s *)%s.data;",ct,ct,dv.code);
+    line(g,"size_t cl_i1 = %s, cl_i2 = %s, cl_j1 = %s, cl_j2 = %s;",iv.code,e1v.code,jv.code,e2v.code);
+    line(g,"size_t cl_k1 = %s, cl_kend = %s + cl_bm_n1 + cl_bm_n2, cl_k2 = cl_kend - 1;",kv.code,kv.code);
+    line(g,"while (cl_i1 < cl_i2 && cl_j1 < cl_j2) {"); g->indent++;
+    line(g,"%s cl_vi = cl_ms[cl_i1], cl_vj = cl_ms[cl_j1];",ct);
+    line(g,"bool cl_c1 = (cl_vj < cl_vi);");
+    line(g,"cl_md[cl_k1++] = cl_c1 ? cl_vj : cl_vi;");
+    line(g,"cl_j1 += cl_c1; cl_i1 += !cl_c1;");
+    line(g,"%s cl_vi2 = cl_ms[cl_i2 - 1], cl_vj2 = cl_ms[cl_j2 - 1];",ct);
+    line(g,"bool cl_c2 = (cl_vi2 > cl_vj2);");
+    line(g,"cl_md[cl_k2--] = cl_c2 ? cl_vi2 : cl_vj2;");
+    line(g,"cl_i2 -= cl_c2; cl_j2 -= !cl_c2;");
+    g->indent--; line(g,"}");
+    line(g,"if (cl_i1 < cl_i2) memcpy(cl_md + cl_k1, cl_ms + cl_i1, (cl_i2 - cl_i1) * sizeof(%s));",ct);
+    line(g,"if (cl_j1 < cl_j2) memcpy(cl_md + cl_k1, cl_ms + cl_j1, (cl_j2 - cl_j1) * sizeof(%s));",ct);
+    line(g,"%s = %s; %s = %s; %s = cl_kend;",iv.code,e1v.code,jv.code,e2v.code,kv.code);
+    g->indent--; line(g,"} else {"); g->indent++;
+    discard(g,eval(g,w0,"()"));
+    discard(g,eval(g,w1,"()"));
+    discard(g,eval(g,w2,"()"));
+    g->indent--; line(g,"}");
+    g->indent--; line(g,"}");
+    return true;
+}
 static Value block(CG *g,Expr *e,Text expected) {
     if (!e) return unit();
     if (e->here) return here_block(g,e,expected);
     if (e->kind!=EXPR_BLOCK && e->kind!=EXPR_UNSAFE) return eval(g,e,expected);
     Binding *scope=g->vars; int born=g->births;
     Drop *mark=g->drops;
+    Text saved_zv=g->zero_vec,saved_ze=g->zero_end; g->zero_vec=g->zero_end=NULL;
     Value tail=unit();
     for (int i=0;i<e->stmt_count;i++) {
+        if (g->zero_vec) {
+            /* Keep zero_vec only across a simple scalar init (`i = 0;` / `i = start;`) or into the immediately following `while` loop. */
+            Stmt *st0=e->stmts[i];
+            bool keep=st0->kind==STMT_EXPR && st0->expr && (st0->expr->kind==EXPR_WHILE ||
+                (st0->expr->kind==EXPR_ASSIGN && st0->expr->op==TOK_EQ && st0->expr->lhs->kind==EXPR_IDENT &&
+                 !eq(path(g,st0->expr->lhs),g->zero_vec) && counts_only(st0->expr->rhs)));
+            if (!keep) g->zero_vec=g->zero_end=NULL;
+        }
+        if (e->stmts[i]->kind==STMT_EXPR && e->stmts[i]->expr && e->stmts[i]->expr->kind==EXPR_WHILE) {
+            Expr *w0=e->stmts[i]->expr;
+            Expr *w1=(i+1<e->stmt_count && e->stmts[i+1]->kind==STMT_EXPR)?e->stmts[i+1]->expr:NULL;
+            Expr *w2=(i+2<e->stmt_count && e->stmts[i+2]->kind==STMT_EXPR)?e->stmts[i+2]->expr:(i+2==e->stmt_count && e->tail_expr?e->tail_expr:NULL);
+            if (w1 && w2 && try_both_ends_merge(g,w0,w1,w2)) {
+                g->zero_vec=g->zero_end=NULL;
+                if (i+2==e->stmt_count && e->tail_expr) { i=e->stmt_count; tail=unit(); goto block_done; }
+                i+=2; continue;
+            }
+        }
         Stmt *st=e->stmts[i];
         directive(g,st->span); simulated_line(g,st->span);
         if (st->kind==STMT_LET && st->let_init && st->let_init->kind==EXPR_CLOSURE) continue;
@@ -4526,6 +4797,7 @@ static Value block(CG *g,Expr *e,Text expected) {
     }
     g->reads=NULL;
     Expr *end=e->tail_expr?e->tail_expr:e->kind==EXPR_UNSAFE?operand(e):NULL;
+    if (end && end->kind!=EXPR_WHILE) g->zero_vec=g->zero_end=NULL;  /* a part of it (`match { pos[0] = 9; i } { .. }`) may write to the list before a loop in it */
     if (end) {
         directive(g,end->span); simulated_line(g,end->span); tail=text_out(g,e,end,&expected);
         /* A name that stands for a part of something ends here, and with it the promise that the something does not change. */
@@ -4557,6 +4829,8 @@ static Value block(CG *g,Expr *e,Text expected) {
         track(g,tail);
         if (tail.movable) g->drops->tmp=true;
     }
+    if (false) { block_done: leave(g,mark); names_end(g,scope); }
+    g->zero_vec=saved_zv; g->zero_end=saved_ze;
     return tail;
 }
 
@@ -4740,8 +5014,14 @@ static bool count_once(CG *g,Expr *e,Value *cond,int skip) {
     *cond=local(g,"bool",cond->code);
     for (int k=0;k<2;k++) for (int i=skip;arms[k] && i<arms[k]->stmt_count;i++) {
         Expr *a=arms[k]->stmts[i]->expr; Value v=lookup(g->vars,path(g,a->lhs));
-        Value by=val(v.type,fmt(g,"((%s)(%s%s ? %d : 0))",ctype(g,v.type),k?"!":"",cond->code,(int)a->rhs->int_val));
-        line(g,"%s = %s;",v.code,binary(g,a,a->op==TOK_PLUSEQ?TOK_PLUS:TOK_MINUS,v,by,false).code);
+        bool fast=false;
+        if (a->op==TOK_PLUSEQ && a->rhs->int_val==1 && g->sure && (eq(v.type,"usize") || eq(v.type,"u64") || eq(v.type,"i64")))
+            for (struct Sure *s=g->sure;s;s=s->next) if (s->counts>0 && eq(s->index,path(g,a->lhs))) { fast=true; break; }
+        if (fast) line(g,"%s += (%s%s ? 1 : 0);",v.code,k?"!":"",cond->code);
+        else {
+            Value by=val(v.type,fmt(g,"((%s)(%s%s ? %d : 0))",ctype(g,v.type),k?"!":"",cond->code,(int)a->rhs->int_val));
+            line(g,"%s = %s;",v.code,binary(g,a,a->op==TOK_PLUSEQ?TOK_PLUS:TOK_MINUS,v,by,false).code);
+        }
     }
     return true;
 }
@@ -5065,6 +5345,7 @@ static bool part_is(CG *g,Expr *e,int (*test)(CG *,Expr *,Text),Text name) {
     return false;
 }
 /* A way out before the end of a round, also one that ends the program, or a name that gets to stand for something else: after it, nothing needs a borrow any more that the round used. */
+static int is_unsafe_node(CG *g,Expr *e,Text name) { (void)g; (void)name; return e->kind==EXPR_UNSAFE?1:0; }
 static int lets_go(CG *g,Expr *e,Text name) {
     (void)name;
     if (eq(e->resolved_type,"!") || e->kind==EXPR_BREAK || e->kind==EXPR_RETURN || e->kind==EXPR_TRY || (e->kind==EXPR_CONTINUE && e->label)) return 1;
@@ -5101,13 +5382,14 @@ static bool by_other_names(CG *g,Expr *in,Text name) { return part_is(g,in,lets_
 static void find_indices(CG *g,Expr *e,struct Sure **list,struct Sure **seen) {
     if (!e || e->kind==EXPR_CLOSURE) return;  /* a task has its own */
     if (e->kind==EXPR_INDEX && e->lhs && e->lhs->kind==EXPR_IDENT && e->lhs->path_len<2 && !e->lhs->names_item) {
-        int64_t plus; Expr *k=index_var(e->rhs,&plus); Text v=path(g,e->lhs);
+        int64_t plus=0; Expr *base=NULL,*k=index_var(e->rhs,&plus); Text v=path(g,e->lhs);
+        if (!k) k=affine_var(e->rhs,&base,&plus);
         struct Sure *c=*seen; while (c && !eq(c->vec,v)) c=c->next;
         if (!c) { c=arena_alloc(&g->mem,sizeof(*c)); *c=(struct Sure){.vec=v,.next=*seen}; *seen=c; }
         c->above++;
         if (k) {
-            Text i=path(g,k); struct Sure *s=*list; while (s && !(eq(s->vec,v) && eq(s->index,i))) s=s->next;
-            if (!s) { s=arena_alloc(&g->mem,sizeof(*s)); *s=(struct Sure){.vec=v,.index=i,.next=*list}; *list=s; }
+            Text i=path(g,k); struct Sure *s=*list; while (s && !(eq(s->vec,v) && eq(s->index,i) && same_affine(g,s->base_expr,base))) s=s->next;
+            if (!s) { s=arena_alloc(&g->mem,sizeof(*s)); *s=(struct Sure){.vec=v,.index=i,.base_expr=base,.next=*list}; *list=s; }
             if (plus>s->above) s->above=plus;
             if (-plus>s->below) s->below=-plus;
         }
@@ -5136,7 +5418,7 @@ static bool plain_loop(CG *g,Expr *e) { return fits(g,e) && runs_through(g,loop_
  * that, so what is found by i is inside when `end` is. The same the other way round: `while j > lo && v[j - 1] > x { ..; j -= 1; }`.
  * `more`: the rest of a condition with `&&`; `step`: where i changes; `by_one`: by 1; `beside`: the body, when all its rounds get to their end and i
  * changes by one in each, so that others may count along. */
-typedef struct { Expr *end,*more,*step,*beside; bool inclusive,down,by_one; Text name; Value of; } Counted;
+typedef struct { Expr *end,*end2,*more,*step,*beside; bool inclusive,down,by_one,dual; Text name,name2; Value of,of2; } Counted;
 /* The one statement of the body that changes `name`, which the body does not look at after that. */
 static Expr *one_step(CG *g,Expr *body,Text name) {
     Expr *step=NULL;
@@ -5172,10 +5454,56 @@ static bool steady(CG *g,Expr *e,Expr *in) {
     default:return false;
     }
 }
+/* Check whether `body` has one `if` whose arms partition `n1 += 1` and `n2 += 1`, and neither `n1` nor `n2` is modified elsewhere or read after the `if`. */
+static bool dual_step(CG *g,Expr *body,Text n1,Text n2) {
+    bool found=false;
+    for (int i=0;i<body->stmt_count;i++) {
+        const Stmt *st=body->stmts[i]; Expr *x=st->kind==STMT_EXPR?st->expr:NULL;
+        if (found) {
+            if (st->kind==STMT_ITEM || mentions(st->let_init,n1) || mentions(st->expr,n1) || mentions(st->let_init,n2) || mentions(st->expr,n2)) return false;
+            continue;
+        }
+        if (x && x->kind==EXPR_IF && x->then_branch && x->else_branch && x->then_branch->kind==EXPR_BLOCK && x->else_branch->kind==EXPR_BLOCK) {
+            if (rebound(x->cond,n1,true) || rebound(x->cond,n2,true)) return false;
+            bool t1=counts_along(g,x->then_branch,n1) && !rebound(x->then_branch,n2,true);
+            bool e2=counts_along(g,x->else_branch,n2) && !rebound(x->else_branch,n1,true);
+            bool t2=counts_along(g,x->then_branch,n2) && !rebound(x->then_branch,n1,true);
+            bool e1=counts_along(g,x->else_branch,n1) && !rebound(x->else_branch,n2,true);
+            if ((t1 && e2) || (t2 && e1)) { found=true; continue; }
+            return false;
+        }
+        if (st->kind==STMT_ITEM || (st->let_pat && (st->let_pat->kind!=PAT_IDENT || eq(st->let_pat->name,n1) || eq(st->let_pat->name,n2)))) return false;
+        if (rebound(st->let_init,n1,true) || rebound(st->expr,n1,true) || rebound(st->let_init,n2,true) || rebound(st->expr,n2,true)) return false;
+    }
+    if (body->tail_expr && (mentions(body->tail_expr,n1) || mentions(body->tail_expr,n2))) return false;
+    return found;
+}
 static bool counted(CG *g,Expr *e,Counted *c) {
     Expr *body=loop_body(e),*cond=e->cond?e->cond:e->lhs; *c=(Counted){0};
     if (e->kind!=EXPR_WHILE || !cond || !fits(g,e)) return false;
-    if (cond->kind==EXPR_BINARY && cond->op==TOK_ANDAND) { c->more=cond->rhs; cond=cond->lhs; }
+    if (cond->kind==EXPR_BINARY && cond->op==TOK_ANDAND) {
+        /* Try dual-cursor merge loop: `while i < end1 && j < end2 { if ... { j += 1 } else { i += 1 } k += 1; }` */
+        Expr *l=cond->lhs,*r=cond->rhs;
+        if (plain_loop(g,e) && l && r && l->kind==EXPR_BINARY && r->kind==EXPR_BINARY && l->op==TOK_LT && r->op==TOK_LT &&
+            l->lhs->kind==EXPR_IDENT && l->lhs->path_len<2 && !l->lhs->names_item &&
+            r->lhs->kind==EXPR_IDENT && r->lhs->path_len<2 && !r->lhs->names_item) {
+            Text n1=path(g,l->lhs),n2=path(g,r->lhs);
+            Value v1=lookup(g->vars,n1),v2=lookup(g->vars,n2);
+            Expr *rr=r->rhs;
+            bool r2_pure=rr && ((rr->kind==EXPR_IDENT && rr->path_len<2 && !rr->names_item) ||
+                (rr->kind==EXPR_INT && rr->int_val>=0) ||
+                (rr->kind==EXPR_METHOD_CALL && !rr->arg_count && eq(rr->method_name,"len") &&
+                 operand(rr) && operand(rr)->kind==EXPR_IDENT && operand(rr)->path_len<2 && !operand(rr)->names_item));
+            if (r2_pure && !eq(n1,n2) && v1.code && v2.code && !v1.given && !v2.given && integer(v1.type) && integer(v2.type) &&
+                !strstr(v1.type,"128") && !strstr(v2.type,"128") && !eq(v1.type,"char") && !eq(v2.type,"char") &&
+                steady(g,l->rhs,body) && steady(g,r->rhs,body) && dual_step(g,body,n1,n2)) {
+                c->dual=true; c->by_one=true; c->name=n1; c->of=v1; c->end=l->rhs;
+                c->name2=n2; c->of2=v2; c->end2=r->rhs; c->beside=body;
+                return true;
+            }
+        }
+        c->more=cond->rhs; cond=cond->lhs;
+    }
     if (!cond || cond->kind!=EXPR_BINARY) return false;
     c->down=cond->op==TOK_GT || cond->op==TOK_GE; c->inclusive=cond->op==TOK_LE || cond->op==TOK_GE;
     if (!c->down && cond->op!=TOK_LT && cond->op!=TOK_LE) return false;
@@ -5190,8 +5518,28 @@ static bool counted(CG *g,Expr *e,Counted *c) {
     c->beside=!c->down && c->by_one && !c->more && runs_through(g,body)?body:NULL;
     return !has_loop(c->more) && !rebound(c->more,c->name,true) && steady(g,c->end,body) && (!c->more || steady(g,c->end,c->more));
 }
+/* Build an overflow-safe C guard + hoisted base variable for an affine base expression (steady `a * b` or `off`). */
+static Text affine_guard(CG *g,Expr *base,Expr *body,Text *out_var) {
+    if (base->kind==EXPR_IDENT) {
+        Value v=deref(g,lookup(g->vars,path(g,base)));
+        if (!v.code || !uns(v.type) || strstr(v.type,"128") || rebound(body,path(g,base),true)) return NULL;
+        *out_var=fmt(g,"(size_t)%s",v.code);
+        return "1";
+    }
+    if (base->kind==EXPR_BINARY && base->op==TOK_STAR) {
+        Text lc=NULL,rc=NULL;
+        if (base->lhs->kind==EXPR_INT) lc=fmt(g,"((size_t)UINT64_C(%llu))",(unsigned long long)base->lhs->int_val);
+        else { Value lv=deref(g,lookup(g->vars,path(g,base->lhs))); if (!lv.code || !uns(lv.type) || strstr(lv.type,"128") || rebound(body,path(g,base->lhs),true)) return NULL; lc=fmt(g,"(size_t)%s",lv.code); }
+        if (base->rhs->kind==EXPR_INT) rc=fmt(g,"((size_t)UINT64_C(%llu))",(unsigned long long)base->rhs->int_val);
+        else { Value rv=deref(g,lookup(g->vars,path(g,base->rhs))); if (!rv.code || !uns(rv.type) || strstr(rv.type,"128") || rebound(body,path(g,base->rhs),true)) return NULL; rc=fmt(g,"(size_t)%s",rv.code); }
+        Text bv=fresh(g); line(g,"size_t %s = 0;",bv);
+        *out_var=bv;
+        return fmt(g,"((%s == 0 || %s <= SIZE_MAX / %s) && ((%s = %s * %s), 1))",rc,lc,rc,bv,lc,rc);
+    }
+    return NULL;
+}
 /* What has to hold before the loop for all of those to be inside the whole time, where that can be said; the rest is left out of `sure`. */
-static Text always_inside(CG *g,const Counted *c,Expr *body,Value lo,Value hi,struct Sure **sure) {
+static Text always_inside(CG *g,const Counted *c,Expr *body,Value lo,Value hi,Value hi2,struct Sure **sure) {
     struct Sure *list=NULL,*seen=NULL,*kept=NULL; Text all=NULL;
     find_indices(g,body,&list,&seen);
     for (struct Sure *s=list,*next;s;s=next) {
@@ -5202,27 +5550,48 @@ static Text always_inside(CG *g,const Counted *c,Expr *body,Value lo,Value hi,st
         struct Sure *all_of=seen; while (!eq(all_of->vec,s->vec)) all_of=all_of->next;
         if (mentions(body,s->vec)!=all_of->above || rebound(body,s->vec,false)) continue;  /* its length stays */
         Text test; long long above=(long long)s->above,below=(long long)s->below;
-        if (eq(s->index,c->name)) {
-            if (!integer(lo.type) || strstr(lo.type,"128") || (!c->step && rebound(body,s->index,true))) continue;
+        if (s->base_expr) {
+            if (c->step || c->dual || c->down || c->inclusive || !eq(s->index,c->name) || mentions(s->base_expr,c->name) || !uns(lo.type) || strstr(lo.type,"128") || below || rebound(body,s->index,true)) continue;
+            Text bvar=NULL,bg=affine_guard(g,s->base_expr,body,&bvar);
+            if (!bg) continue;
+            s->base_code=bvar;
+            test=fmt(g,"%s && %s <= %s.len && %s.len - %s >= %lld && (size_t)%s <= %s.len - %s - %lld",bg,bvar,v.code,v.code,bvar,above,hi.code,v.code,bvar,above);
+        } else if (eq(s->index,c->name)) {
+            if (!integer(lo.type) || strstr(lo.type,"128") || (!c->step && !c->dual && rebound(body,s->index,true))) continue;
             if (c->down) {  /* it is highest at the start, and above `hi` in every round */
                 if (below>(c->inclusive?0:1)) continue;
                 test=fmt(g,"(size_t)%s < %s.len && %s.len - (size_t)%s > %lld",lo.code,v.code,v.code,lo.code,above);
                 if (!uns(lo.type)) test=fmt(g,"%s && %s >= 0 && %s >= 0",test,lo.code,hi.code);
+                if (c->step && !c->inclusive && c->by_one && uns(lo.type)) s->counts=-1;
             } else {
                 test=fmt(g,"%s.len >= %lld && (size_t)%s %s %s.len - %lld",v.code,above,hi.code,c->inclusive?"<":"<=",v.code,above);
                 if (c->inclusive) test=fmt(g,"%s && %s.len > %lld",test,v.code,above);
                 if (!uns(lo.type) || below) test=fmt(g,"%s && %s >= %lld",test,lo.code,below);
                 if (!uns(lo.type)) test=fmt(g,"%s && %s >= 0",test,hi.code);
-                s->counts=c->step && !c->inclusive && c->by_one;
+                if ((c->step || c->dual) && !c->inclusive && c->by_one) s->counts=1;
             }
+        } else if (c->dual && eq(s->index,c->name2)) {
+            if (!integer(c->of2.type) || strstr(c->of2.type,"128")) continue;
+            test=fmt(g,"%s.len >= %lld && (size_t)%s <= %s.len - %lld",v.code,above,hi2.code,v.code,above);
+            if (!uns(c->of2.type) || below) test=fmt(g,"%s && %s >= %lld",test,c->of2.code,below);
+            if (!uns(c->of2.type)) test=fmt(g,"%s && %s >= 0",test,hi2.code);
+            s->counts=1;
         } else {
             Value k=deref(g,lookup(g->vars,s->index));
             if (!k.code || !integer(k.type) || strstr(k.type,"128")) continue;
             if (!rebound(body,s->index,true)) test=fmt(g,"(size_t)%s < %s.len && %s.len - (size_t)%s > %lld",k.code,v.code,v.code,k.code,above);
-            else if (c->beside && !c->down && !strstr(lo.type,"128") && counts_along(g,c->beside,s->index)) {  /* as many more as there are rounds */
+            else if (c->beside && c->dual && !strstr(lo.type,"128") && !strstr(c->of2.type,"128") && counts_along(g,c->beside,s->index)) {
+                test=fmt(g,"%s < %s && %s < %s && (size_t)%s <= %s.len && %s.len - (size_t)%s >= %lld && (size_t)%s - (size_t)%s <= %s.len - (size_t)%s - %lld && (size_t)%s - (size_t)%s <= %s.len - (size_t)%s - %lld - ((size_t)%s - (size_t)%s)",
+                    lo.code,hi.code,c->of2.code,hi2.code,k.code,v.code,v.code,k.code,above,
+                    hi.code,lo.code,v.code,k.code,above,
+                    hi2.code,c->of2.code,v.code,k.code,above,hi.code,lo.code);
+                if (!uns(lo.type)) test=fmt(g,"%s && %s >= 0 && %s >= 0",test,lo.code,hi.code);
+                if (!uns(c->of2.type)) test=fmt(g,"%s && %s >= 0 && %s >= 0",test,c->of2.code,hi2.code);
+                s->counts=1;
+            } else if (c->beside && !c->down && !strstr(lo.type,"128") && counts_along(g,c->beside,s->index)) {  /* as many more as there are rounds */
                 test=fmt(g,"%s < %s && (size_t)%s <= %s.len && %s.len - (size_t)%s >= %lld && (size_t)%s - (size_t)%s %s %s.len - (size_t)%s - %lld",
                     lo.code,hi.code,k.code,v.code,v.code,k.code,above,hi.code,lo.code,c->inclusive?"<":"<=",v.code,k.code,above);
-                s->counts=true;
+                s->counts=1;
             } else continue;
             if (!uns(k.type) || below) test=fmt(g,"%s && %s >= %lld",test,k.code,below);
         }
@@ -5312,7 +5681,7 @@ static void rounds(CG *g,Expr *e,Binding *scope,bool dead) {
 }
 /* Whether C that was written may panic: it calls something, other than what is known not to. */
 static bool may_panic(Text c) {
-    static Text const calm[]={"if","for","while","switch","return","sizeof","CLACK_LIKELY","CLACK_UNLIKELY","sqrt","fabs","floor","ceil","trunc"};
+    static Text const calm[]={"if","for","while","switch","return","sizeof","CLACK_LIKELY","CLACK_UNLIKELY","INT64_C","UINT64_C","sqrt","fabs","floor","ceil","trunc"};
     while (*c) {
         if (*c=='"' || *c=='\'') { char end=*c++; while (*c && *c!=end) c+=*c=='\\' && c[1]?2:1; if (*c) c++; continue; }
         if (!isalpha((unsigned char)*c) && *c!='_') { c++; continue; }
@@ -5380,20 +5749,115 @@ static void stays_begin(CG *g,Expr *in,Text name) {  /* `name`: a `for`'s own */
     if (!in || g->aliased) return;
     struct Sure *list=NULL,*seen=NULL;
     find_indices(g,in,&list,&seen);
+    Text rq=g->fn_unsafe?"":"CLACK_RESTRICT ";
     for (struct Sure *c=seen;c;c=c->next) {
         Value v=lookup(g->vars,c->vec);
         if (eq(c->vec,name)) continue;
+        bool already=false; for (struct Stay *k=g->stays;k;k=k->next) if (eq(k->vec,c->vec)) { already=true; break; }
+        if (already) continue;
         if (!v.code || v.given || mentions(in,c->vec)!=c->above || rebound(in,c->vec,false)) continue;
         v=deref(g,v);
         if (!generic(v.type,"Vec") || v.one || !known(elem(g,v.type)) || gaps(v.type)) continue;
         struct Stay *s=arena_alloc(&g->mem,sizeof(*s)); Text ct=storage(g,elem(g,v.type));
         *s=(struct Stay){.vec=c->vec,.data=fresh(g),.len=fresh(g),.next=g->stays}; g->stays=s;
-        line(g,"%s *%s = (%s *)%s.data; size_t %s = %s.len; (void)%s; (void)%s;",ct,s->data,ct,v.code,s->len,v.code,s->data,s->len);
+        line(g,"%s *%s%s = (%s *)%s.data; size_t %s = %s.len; (void)%s; (void)%s;",ct,rq,s->data,ct,v.code,s->len,v.code,s->data,s->len);
     }
 }
-static void while_rounds(CG *g,Expr *e,const Counted *c,Value end) {
+/* Detect exclusive prefix-sum loop: `while i < end { let s = v[i]; v[i] = acc; acc += s; i += 1; }`
+ * On fast path (`g->sure` proves `v[i]` in-bounds and `i` increments by 1), emit 8-wide tree scan with ONE bitwise overflow check
+ * `((s0|...|s7|acc) >> 60) != 0` and exact scalar tail (preserving exact overflow panic behavior on 32- and 64-bit targets). */
+static bool exclusive_scan_while(CG *g,Expr *e,const Counted *c,Value end) {
+    if (!g->sure || c->dual || c->down || c->inclusive || !c->by_one || c->more) return false;
+    if (!uns(c->of.type) || strstr(c->of.type,"128")) return false;
+    Expr *b=loop_body(e);
+    if (!b || b->kind!=EXPR_BLOCK || b->tail_expr || b->stmt_count!=4) return false;
+    Stmt *s0=b->stmts[0],*s1=b->stmts[1],*s2=b->stmts[2],*s3=b->stmts[3];
+    if (s0->kind!=STMT_LET || !s0->let_pat || s0->let_pat->kind!=PAT_IDENT || !s0->let_init || s0->let_init->kind!=EXPR_INDEX) return false;
+    Expr *vi0=s0->let_init;
+    if (!vi0->lhs || vi0->lhs->kind!=EXPR_IDENT || !vi0->rhs || vi0->rhs->kind!=EXPR_IDENT || !eq(path(g,vi0->rhs),c->name)) return false;
+    Text vname=path(g,vi0->lhs),sname=s0->let_pat->name;
+    struct Sure *su=NULL;
+    for (struct Sure *k=g->sure;k;k=k->next) if (eq(k->vec,vname) && eq(k->index,c->name) && !k->base_code && k->counts>0) { su=k; break; }
+    if (!su) return false;
+    Text et=elem(g,deref(g,lookup(g->vars,vname)).type);
+    if (!eq(et,"usize") && !eq(et,"u64")) return false;
+    if (s1->kind!=STMT_EXPR || !s1->expr || s1->expr->kind!=EXPR_ASSIGN || s1->expr->op!=TOK_EQ) return false;
+    Expr *vi1=s1->expr->lhs,*acc_e=s1->expr->rhs;
+    if (!vi1 || vi1->kind!=EXPR_INDEX || !vi1->lhs || vi1->lhs->kind!=EXPR_IDENT || !eq(path(g,vi1->lhs),vname) ||
+        !vi1->rhs || vi1->rhs->kind!=EXPR_IDENT || !eq(path(g,vi1->rhs),c->name)) return false;
+    if (!acc_e || acc_e->kind!=EXPR_IDENT || acc_e->path_len>1 || acc_e->names_item) return false;
+    Text aname=path(g,acc_e); Value acc=lookup(g->vars,aname);
+    if (!acc.code || acc.given || !eq(acc.type,et) || eq(aname,c->name) || eq(aname,sname)) return false;
+    if (s2->kind!=STMT_EXPR || !s2->expr || s2->expr->kind!=EXPR_ASSIGN || s2->expr->op!=TOK_PLUSEQ) return false;
+    if (!s2->expr->lhs || s2->expr->lhs->kind!=EXPR_IDENT || !eq(path(g,s2->expr->lhs),aname) ||
+        !s2->expr->rhs || s2->expr->rhs->kind!=EXPR_IDENT || !eq(path(g,s2->expr->rhs),sname)) return false;
+    if (s3->kind!=STMT_EXPR || s3->expr!=c->step) return false;
+    Text ct=ctype(g,et),i=c->of.code,d=su->data,ac=acc.code,en=end.code;
+    line(g,"if (sizeof(%s) == 8) {",ct); g->indent++;
+    line(g,"while (%s < %s && (size_t)%s - (size_t)%s >= 8) {",i,en,en,i); g->indent++;
+    line(g,"%s cl_s0 = %s[%s], cl_s1 = %s[%s + 1], cl_s2 = %s[%s + 2], cl_s3 = %s[%s + 3];",ct,d,i,d,i,d,i,d,i);
+    line(g,"%s cl_s4 = %s[%s + 4], cl_s5 = %s[%s + 5], cl_s6 = %s[%s + 6], cl_s7 = %s[%s + 7];",ct,d,i,d,i,d,i,d,i);
+    line(g,"if (CLACK_UNLIKELY(((((uint64_t)cl_s0 | (uint64_t)cl_s1 | (uint64_t)cl_s2 | (uint64_t)cl_s3) | ((uint64_t)cl_s4 | (uint64_t)cl_s5 | (uint64_t)cl_s6 | (uint64_t)cl_s7) | (uint64_t)%s) >> 60) != 0)) break;",ac);
+    line(g,"%s cl_t01 = cl_s0 + cl_s1, cl_t23 = cl_s2 + cl_s3, cl_t45 = cl_s4 + cl_s5, cl_t67 = cl_s6 + cl_s7;",ct);
+    line(g,"%s cl_t03 = cl_t01 + cl_t23, cl_t47 = cl_t45 + cl_t67;",ct);
+    line(g,"%s cl_t07 = cl_t03 + cl_t47;",ct);
+    line(g,"%s cl_a0 = %s, cl_a4 = cl_a0 + cl_t03;",ct,ac);
+    line(g,"%s cl_a2 = cl_a0 + cl_t01, cl_a6 = cl_a4 + cl_t45;",ct);
+    line(g,"%s[%s] = cl_a0; %s[%s + 1] = cl_a0 + cl_s0; %s[%s + 2] = cl_a2; %s[%s + 3] = cl_a2 + cl_s2;",d,i,d,i,d,i,d,i);
+    line(g,"%s[%s + 4] = cl_a4; %s[%s + 5] = cl_a4 + cl_s4; %s[%s + 6] = cl_a6; %s[%s + 7] = cl_a6 + cl_s6;",d,i,d,i,d,i,d,i);
+    line(g,"%s = cl_a0 + cl_t07; %s += 8;",ac,i);
+    g->indent--; line(g,"}");
+    g->indent--; line(g,"}");
+    /* Scalar tail handles remaining 0..7 elements or any value >= 2^60 with exact overflow checking. */
+    line(g,"while (%s < %s) {",i,en); g->indent++;
+    line(g,"%s cl_sz = %s[(size_t)%s];",ct,d,i);
+    line(g,"%s[(size_t)%s] = %s;",d,i,ac);
+    line(g,"%s = %s;",ac,binary(g,s2->expr,TOK_PLUS,acc,val(et,"cl_sz"),false).code);
+    line(g,"++%s;",i);
+    g->indent--; line(g,"}");
+    return true;
+}
+/* Check if `body` is a pure zeroing loop `{ v[i] = 0; i += 1; }`, returning `v` name. */
+static Text is_zeroing_while(CG *g,const Counted *c,Expr *body) {
+    if (c->dual || c->down || c->inclusive || !c->by_one || c->more || !uns(c->of.type)) return NULL;
+    if (!body || body->kind!=EXPR_BLOCK || body->tail_expr || body->stmt_count!=2) return NULL;
+    Stmt *s0=body->stmts[0],*s1=body->stmts[1];
+    if (s1->kind!=STMT_EXPR || s1->expr!=c->step) return NULL;
+    if (s0->kind!=STMT_EXPR || !s0->expr || s0->expr->kind!=EXPR_ASSIGN || s0->expr->op!=TOK_EQ) return NULL;
+    Expr *lhs=s0->expr->lhs,*rhs=s0->expr->rhs;
+    if (!rhs || rhs->kind!=EXPR_INT || rhs->int_val!=0) return NULL;
+    if (!lhs || lhs->kind!=EXPR_INDEX || !lhs->lhs || lhs->lhs->kind!=EXPR_IDENT || !lhs->rhs || lhs->rhs->kind!=EXPR_IDENT || !eq(path(g,lhs->rhs),c->name)) return NULL;
+    Text v=path(g,lhs->lhs); Value vv=lookup(g->vars,v);
+    if (!vv.code || !generic(deref(g,vv).type,"Vec")) return NULL;
+    Text et=elem(g,deref(g,vv).type);
+    return (eq(et,"usize") || eq(et,"u64"))?v:NULL;
+}
+/* Check if `body` only mutates `vec` via `vec[expr] += 1` (histogram increment). */
+static bool only_hist_inc(CG *g,Expr *e,Text vec,int *hits) {
+    if (!e) return true;
+    if (e->kind==EXPR_ASSIGN) {
+        if (e->lhs && e->lhs->kind==EXPR_INDEX && e->lhs->lhs && e->lhs->lhs->kind==EXPR_IDENT && eq(path(g,e->lhs->lhs),vec)) {
+            if (e->op!=TOK_PLUSEQ || !e->rhs || e->rhs->kind!=EXPR_INT || e->rhs->int_val!=1) return false;
+            (*hits)++;
+            return only_hist_inc(g,e->lhs->rhs,vec,hits);
+        }
+        return only_hist_inc(g,e->lhs,vec,hits) && only_hist_inc(g,e->rhs,vec,hits);
+    }
+    if (e->kind==EXPR_IDENT && e->path_len<2 && !e->names_item && eq(path(g,e),vec)) return false;
+    Expr *parts[]={e->lhs,e->rhs,e->callee==e->lhs?NULL:e->callee,e->cond,e->for_iter,e->then_branch,e->else_branch,e->tail_expr};
+    for (size_t i=0;i<sizeof(parts)/sizeof(parts[0]);i++) if (!only_hist_inc(g,parts[i],vec,hits)) return false;
+    for (int i=0;i<e->arg_count;i++) if (!only_hist_inc(g,e->args[i],vec,hits)) return false;
+    for (int i=0;i<e->field_count;i++) if (!only_hist_inc(g,e->fields[i].value,vec,hits)) return false;
+    for (int i=0;i<e->arm_count;i++) if (!only_hist_inc(g,e->arms[i].guard,vec,hits) || !only_hist_inc(g,e->arms[i].body,vec,hits)) return false;
+    for (int i=0;i<e->stmt_count;i++) if (!only_hist_inc(g,e->stmts[i]->let_init,vec,hits) || !only_hist_inc(g,e->stmts[i]->expr,vec,hits)) return false;
+    return true;
+}
+static void while_rounds(CG *g,Expr *e,const Counted *c,Value end,Value end2) {
+    if (exclusive_scan_while(g,e,c,end)) return;
     Binding *scope=g->vars; bool dead=g->dead;
-    line(g,"while (%s %s %s) {",c->of.code,c->down?c->inclusive?">=":">":c->inclusive?"<=":"<",end.code); g->indent++;
+    if (c->dual) line(g,"while (%s < %s && %s < %s) {",c->of.code,end.code,c->of2.code,end2.code);
+    else line(g,"while (%s %s %s) {",c->of.code,c->down?c->inclusive?">=":">":c->inclusive?"<=":"<",end.code);
+    g->indent++;
     g->loop_mark=g->drops;
     if (c->more) {
         g->simple=g->stays && counts_only(c->more); g->reads=NULL;
@@ -5404,39 +5868,741 @@ static void while_rounds(CG *g,Expr *e,const Counted *c,Value end) {
     rounds(g,e,scope,dead);
 }
 /* A loop twice: without the checks when none can fail, as written otherwise. A long one is not worth that. `c`: it is a `while`. */
-static void both_ways(CG *g,Expr *e,Text inside,struct Sure *sure,const Counted *c,Value lo,Value hi,struct Tally *outer) {
+static void both_ways(CG *g,Expr *e,Text inside,struct Sure *sure,const Counted *c,Value lo,Value hi,Value hi2,struct Tally *outer) {
     struct Sure *was=g->sure; StrBuf plain={0},*out=g->out; Text at=g->at_file;
-    #define ROUNDS(narrow) (c?while_rounds(g,e,c,hi):range_rounds(g,e,lo,hi,narrow))
+    #define ROUNDS(narrow) (c?while_rounds(g,e,c,hi,hi2):range_rounds(g,e,lo,hi,narrow))
     g->indent++; g->out=&plain; ROUNDS(g->tallies); g->out=out; g->indent--;
     if (plain.len>9000) { g->at_file=at; ROUNDS(g->tallies); }
     else {
         line(g,"if (!(%s)) {",inside); if (plain.data) sb_push_str(g->out,plain.data); line(g,"} else {");
         g->indent++;
-        bool bytes=true;
+        bool bytes=true; Text rq=g->fn_unsafe?"":"CLACK_RESTRICT ";
         for (struct Sure *s=sure;s;s=s->next) {
             bytes=bytes && byte_wide(elem(g,deref(g,lookup(g->vars,s->vec)).type));
             for (struct Sure *k=sure;k!=s && !s->data;k=k->next) if (eq(k->vec,s->vec)) s->data=k->data;
             for (struct Stay *k=g->stays;k && !s->data;k=k->next) if (eq(k->vec,s->vec)) s->data=k->data;
             if (s->data) continue;
             Value v=deref(g,lookup(g->vars,s->vec)); Text of=storage(g,elem(g,v.type));
-            s->data=fresh(g); line(g,"%s *%s = (%s *)%s.data;",of,s->data,of,v.code);
+            s->data=fresh(g); line(g,"%s *%s%s = (%s *)%s.data;",of,rq,s->data,of,v.code);
         }
         g->sure=sure; ROUNDS(bytes?outer:g->tallies); g->sure=was; g->indent--; line(g,"}");
     }
     #undef ROUNDS
     sb_free(&plain);
 }
+/* Cache-blocked segmented execution for `while i * i <= n { if v[i] { let mut j = i * i; while j <= n { v[j] = false; j += i; } } i += 1; }`
+ * on Vec<bool>. Tiles writes over [root+1..=n] into 256 KiB L2-resident blocks; 100% bit-identical to the unsegmented loop
+ * for every initial Vec<bool> (since writes to j >= i*i > i never affect earlier reads v[i] and all marks write constant false). */
+static bool is_ident_of(CG *g,Expr *e,Text name) {
+    return e && e->kind==EXPR_IDENT && e->path_len<2 && !e->names_item && eq(path(g,e),name);
+}
+static bool is_sq_expr(CG *g,Expr *e,Text name) {
+    return e && e->kind==EXPR_BINARY && e->op==TOK_STAR && is_ident_of(g,e->lhs,name) && is_ident_of(g,e->rhs,name);
+}
+static bool segmented_sieve_while(CG *g,Expr *e) {
+    if (!g->opt->release_mode || g->whole || g->fn_unsafe || g->sure || g->fills || g->aliased || e->label || part_is(g,e,is_asserted,NULL)) return false;
+    Expr *oc=e->cond?e->cond:e->lhs,*ob=loop_body(e);
+    if (!oc || oc->kind!=EXPR_BINARY || oc->op!=TOK_LE || !oc->lhs || !oc->rhs) return false;
+    if (oc->lhs->kind!=EXPR_BINARY || oc->lhs->op!=TOK_STAR || !oc->lhs->lhs || oc->lhs->lhs->kind!=EXPR_IDENT || oc->lhs->lhs->path_len>1 || oc->lhs->lhs->names_item) return false;
+    Text iname=path(g,oc->lhs->lhs);
+    if (!is_ident_of(g,oc->lhs->rhs,iname)) return false;
+    if (oc->rhs->kind!=EXPR_IDENT || oc->rhs->path_len>1 || oc->rhs->names_item) return false;
+    Text nname=path(g,oc->rhs);
+    if (eq(iname,nname)) return false;
+    if (!ob || ob->kind!=EXPR_BLOCK || ob->tail_expr || ob->stmt_count!=2) return false;
+    if (ob->stmts[0]->kind!=STMT_EXPR || ob->stmts[1]->kind!=STMT_EXPR) return false;
+    if (!is_inc1(g,ob->stmts[1]->expr,iname)) return false;
+    Expr *ife=ob->stmts[0]->expr;
+    if (!ife || ife->kind!=EXPR_IF || ife->else_branch || !ife->cond || ife->cond->kind!=EXPR_INDEX) return false;
+    if (!ife->cond->lhs || ife->cond->lhs->kind!=EXPR_IDENT || ife->cond->lhs->path_len>1 || ife->cond->lhs->names_item) return false;
+    if (!is_ident_of(g,ife->cond->rhs,iname)) return false;
+    Text vname=path(g,ife->cond->lhs);
+    if (eq(vname,iname) || eq(vname,nname)) return false;
+    Expr *tb=ife->then_branch;
+    if (!tb || tb->kind!=EXPR_BLOCK) return false;
+    Stmt *js=NULL; Expr *iw=NULL;
+    if (tb->stmt_count==2 && !tb->tail_expr && tb->stmts[1]->kind==STMT_EXPR) { js=tb->stmts[0]; iw=tb->stmts[1]->expr; }
+    else if (tb->stmt_count==1 && tb->tail_expr) { js=tb->stmts[0]; iw=tb->tail_expr; }
+    if (!js || js->kind!=STMT_LET || !js->let_pat || js->let_pat->kind!=PAT_IDENT || !is_sq_expr(g,js->let_init,iname)) return false;
+    Text jname=js->let_pat->name;
+    if (eq(jname,iname) || eq(jname,nname) || eq(jname,vname)) return false;
+    if (js->let_type && !eq(opened(g,type(g,js->let_type),js->let_type,false),"usize")) return false;
+    if (!iw || iw->kind!=EXPR_WHILE) return false;
+    Expr *ic=iw->cond?iw->cond:iw->lhs,*ib=loop_body(iw);
+    if (!ic || ic->kind!=EXPR_BINARY || ic->op!=TOK_LE || !is_ident_of(g,ic->lhs,jname) || !is_ident_of(g,ic->rhs,nname)) return false;
+    if (!ib || ib->kind!=EXPR_BLOCK || ib->tail_expr || ib->stmt_count!=2) return false;
+    if (ib->stmts[0]->kind!=STMT_EXPR || ib->stmts[1]->kind!=STMT_EXPR) return false;
+    Expr *mk=ib->stmts[0]->expr,*step=ib->stmts[1]->expr;
+    if (!mk || mk->kind!=EXPR_ASSIGN || mk->op!=TOK_EQ || !mk->lhs || mk->lhs->kind!=EXPR_INDEX ||
+        !is_ident_of(g,mk->lhs->lhs,vname) || !is_ident_of(g,mk->lhs->rhs,jname) ||
+        !mk->rhs || mk->rhs->kind!=EXPR_BOOL || mk->rhs->bool_val) return false;
+    if (!step || step->kind!=EXPR_ASSIGN || step->op!=TOK_PLUSEQ || !is_ident_of(g,step->lhs,jname) || !is_ident_of(g,step->rhs,iname)) return false;
+    for (struct Stay *k=g->stays;k;k=k->next) if (eq(k->vec,vname)) return false;
+    Value iv=lookup(g->vars,iname),nv=lookup(g->vars,nname),vv=lookup(g->vars,vname);
+    if (!iv.code || !nv.code || !vv.code || iv.given || nv.given || vv.given) return false;
+    if (!eq(iv.type,"usize") || !eq(nv.type,"usize")) return false;
+    vv=deref(g,vv);
+    if (!generic(vv.type,"Vec") || !eq(elem(g,vv.type),"bool")) return false;
+    /* Emit runtime guard: i >= 2 && n >= 262144 && n < v.len && i <= isqrt(n). Falls back to exact original loop otherwise! */
+    line(g,"{"); g->indent++;
+    line(g,"size_t cl_sn = %s, cl_sr = 0;",nv.code);
+    line(g,"bool cl_sok = (%s >= 2 && cl_sn >= 262144 && cl_sn < %s.len);",iv.code,vv.code);
+    line(g,"if (cl_sok) {"); g->indent++;
+    line(g,"size_t cl_rlo = 1, cl_rhi = ((size_t)1 << (sizeof(size_t) * 4)) - 1;");
+    line(g,"while (cl_rlo < cl_rhi) { size_t cl_rm = cl_rlo + (cl_rhi - cl_rlo + 1) / 2; if (cl_rm <= cl_sn / cl_rm) cl_rlo = cl_rm; else cl_rhi = cl_rm - 1; }");
+    line(g,"cl_sr = cl_rlo;");
+    line(g,"cl_sok = (%s <= cl_sr);",iv.code);
+    g->indent--; line(g,"}");
+    line(g,"if (cl_sok) {"); g->indent++;
+    line(g,"bool *CLACK_RESTRICT cl_sv = (bool *)%s.data;",vv.code);
+    line(g,"size_t cl_scap = cl_sr - %s + 1;",iv.code);
+    line(g,"size_t *cl_st = (size_t *)clack_alloc(cl_scap * sizeof(size_t));");
+    line(g,"size_t *cl_nj = (size_t *)clack_alloc(cl_scap * sizeof(size_t));");
+    line(g,"size_t cl_np = 0;");
+    line(g,"for (size_t cl_i = %s; cl_i <= cl_sr; ++cl_i) {",iv.code); g->indent++;
+    line(g,"if (cl_sv[cl_i]) {"); g->indent++;
+    line(g,"size_t cl_j = cl_i * cl_i;");
+    line(g,"for (; cl_j <= cl_sr; cl_j += cl_i) cl_sv[cl_j] = false;");
+    line(g,"if (cl_j <= cl_sn) { cl_st[cl_np] = cl_i; cl_nj[cl_np] = cl_j; ++cl_np; }");
+    g->indent--; line(g,"}");
+    g->indent--; line(g,"}");
+    line(g,"for (size_t cl_lo = cl_sr + 1; cl_lo <= cl_sn; cl_lo += 262144) {"); g->indent++;
+    line(g,"size_t cl_hi = (cl_sn - cl_lo >= 262143) ? (cl_lo + 262143) : cl_sn;");
+    line(g,"for (size_t cl_p = 0; cl_p < cl_np; ++cl_p) {"); g->indent++;
+    line(g,"size_t cl_step = cl_st[cl_p], cl_j = cl_nj[cl_p];");
+    line(g,"for (; cl_j <= cl_hi; cl_j += cl_step) cl_sv[cl_j] = false;");
+    line(g,"cl_nj[cl_p] = cl_j;");
+    g->indent--; line(g,"}");
+    g->indent--; line(g,"}");
+    line(g,"clack_free(cl_st); clack_free(cl_nj);");
+    line(g,"%s = cl_sr + 1;",iv.code);
+    g->indent--; line(g,"} else {"); g->indent++;
+    /* Emit the exact original while loop as fallback. */
+    Binding *scope=g->vars; bool dead=g->dead;
+    line(g,"for (;;) {"); g->indent++;
+    g->loop_mark=g->drops;
+    Value cv=eval(g,oc,"bool");
+    line(g,"if (!(%s)) break;",cv.code);
+    rounds(g,e,scope,dead);
+    g->indent--; line(g,"}");
+    g->indent--; line(g,"}");
+    return true;
+}
 static bool while_loop(CG *g,Expr *e) {
+    Text prev_zv=g->zero_vec,prev_ze=g->zero_end,zslot=g->zero_slot;
+    g->zero_vec=g->zero_end=g->zero_slot=NULL;
+    if (segmented_sieve_while(g,e)) return true;
     Counted c; struct Sure *sure=NULL;
     if (g->aliased || !counted(g,e,&c)) return false;
+    if (g->sure && !c.dual) {
+        Value end=argument(g,c.end,c.of.type);
+        if (eq(end.type,c.of.type)) { end=local(g,end.type,end.code); while_rounds(g,e,&c,end,unit()); return true; }
+    }
     Expr all={.kind=EXPR_BINARY,.lhs=c.more,.rhs=loop_body(e)};
-    if (has_loop(&all)) return false;
+    if (has_loop(&all)) {
+        /* Hoist bounds & overflow checks out of nested insertion-style loop:
+         * `while i < hi { let x = v[i]; let mut j = i; while j > lo && ... { ... j -= 1; } v[j] = x; i += 1; }` */
+        Expr *b=loop_body(e);
+        if (!c.dual && !c.down && !c.inclusive && c.by_one && !c.more && !part_is(g,e,is_asserted,NULL) && uns(c.of.type) && !strstr(c.of.type,"128") &&
+            b && b->kind==EXPR_BLOCK && !b->tail_expr && b->stmt_count>=4 && b->stmt_count<=8) {
+            int in_idx=-1;
+            for (int k=0;k<b->stmt_count;k++) if (has_loop(b->stmts[k]->let_init) || has_loop(b->stmts[k]->expr)) {
+                if (in_idx>=0 || b->stmts[k]->kind!=STMT_EXPR || !b->stmts[k]->expr || b->stmts[k]->expr->kind!=EXPR_WHILE) { in_idx=-2; break; }
+                in_idx=k;
+            }
+            if (in_idx>=1) {
+                Expr *iw=b->stmts[in_idx]->expr;
+                Stmt *jinit=b->stmts[in_idx-1];
+                if (jinit->kind==STMT_LET && jinit->let_pat && jinit->let_pat->kind==PAT_IDENT && jinit->let_init &&
+                    jinit->let_init->kind==EXPR_IDENT && eq(path(g,jinit->let_init),c.name)) {
+                    Text jname=jinit->let_pat->name;
+                    Expr *ic=iw->cond?iw->cond:iw->lhs,*ib=loop_body(iw),*imore=NULL;
+                    if (ic && ic->kind==EXPR_BINARY && ic->op==TOK_ANDAND) { imore=ic->rhs; ic=ic->lhs; }
+                    bool ok_rt=ib && ib->kind==EXPR_BLOCK && !has_loop(ib) && !has_loop(imore) && runs_through(g,ib) && runs_through(g,imore);
+                    for (int k=0;k<b->stmt_count && ok_rt;k++) if (k!=in_idx && (!runs_through(g,b->stmts[k]->let_init) || !runs_through(g,b->stmts[k]->expr))) ok_rt=false;
+                    bool lo_pure=ic && ic->rhs && ((ic->rhs->kind==EXPR_IDENT && ic->rhs->path_len<2 && !ic->rhs->names_item) || (ic->rhs->kind==EXPR_INT && ic->rhs->int_val>=0));
+                    if (ok_rt && !eq(jname,c.name) && lo_pure && ic->kind==EXPR_BINARY && ic->op==TOK_GT && ic->lhs && ic->lhs->kind==EXPR_IDENT && eq(path(g,ic->lhs),jname) &&
+                        steady(g,ic->rhs,b)) {
+                        Expr *jstep=one_step(g,ib,jname);
+                        if (jstep && jstep->op==TOK_MINUSEQ && jstep->rhs->kind==EXPR_INT && jstep->rhs->int_val==1 && !rebound(imore,jname,true)) {
+                            /* Check that `j` is never modified outside `iw` (after `jinit`), never indexed with `-1` outside `iw`, and all Vecs use `i` or `j`. */
+                            bool jok=true;
+                            for (int k=0;k<b->stmt_count && jok;k++) {
+                                if (k==in_idx) continue;
+                                if (k<in_idx-1 && (mentions(b->stmts[k]->let_init,jname) || mentions(b->stmts[k]->expr,jname))) { jok=false; break; }
+                                if (k>in_idx && ((b->stmts[k]->let_pat && (b->stmts[k]->let_pat->kind!=PAT_IDENT || eq(b->stmts[k]->let_pat->name,jname))) || rebound(b->stmts[k]->let_init,jname,true) || rebound(b->stmts[k]->expr,jname,true))) { jok=false; break; }
+                                struct Sure *ol=NULL,*os=NULL;
+                                find_indices(g,b->stmts[k]->let_init,&ol,&os); find_indices(g,b->stmts[k]->expr,&ol,&os);
+                                for (struct Sure *su=ol;su;su=su->next) if (eq(su->index,jname) && su->below>0) { jok=false; break; }
+                            }
+                            struct Sure *list=NULL,*seen=NULL;
+                            find_indices(g,b,&list,&seen);
+                            Text vname=NULL; bool vok=jok && list!=NULL;
+                            for (struct Sure *su=list;su && vok;su=su->next) {
+                                if (su->base_expr || su->above>0) { vok=false; break; }
+                                if (eq(su->index,c.name)) { if (su->below>0) { vok=false; break; } }
+                                else if (eq(su->index,jname)) { if (su->below>1) { vok=false; break; } }
+                                else { vok=false; break; }
+                                if (!vname) vname=su->vec; else if (!eq(vname,su->vec)) { vok=false; break; }
+                            }
+                            if (vok && vname) {
+                                Value vv=lookup(g->vars,vname);
+                                struct Sure *sc=seen; while (sc && !eq(sc->vec,vname)) sc=sc->next;
+                                if (vv.code && !vv.given && generic(deref(g,vv).type,"Vec") && sc && mentions(b,vname)==sc->above && !rebound(b,vname,false)) {
+                                    vv=deref(g,vv);
+                                    Value hi_v=argument(g,c.end,c.of.type);
+                                    Value lo_v=argument(g,ic->rhs,c.of.type);
+                                    if (eq(hi_v.type,c.of.type) && eq(lo_v.type,c.of.type)) {
+                                        hi_v=local(g,hi_v.type,hi_v.code);
+                                        lo_v=local(g,lo_v.type,lo_v.code);
+                                        Text guard=fmt(g,"(size_t)%s <= (size_t)%s && (size_t)%s <= %s.len",lo_v.code,c.of.code,hi_v.code,vv.code);
+                                        Text ct=storage(g,elem(g,vv.type)),rq=g->fn_unsafe?"":"CLACK_RESTRICT ",dp=fresh(g);
+                                        struct Sure *su_i=arena_alloc(&g->mem,sizeof(*su_i));
+                                        struct Sure *su_j=arena_alloc(&g->mem,sizeof(*su_j));
+                                        *su_i=(struct Sure){.vec=vname,.index=c.name,.data=dp,.counts=1};
+                                        *su_j=(struct Sure){.vec=vname,.index=jname,.data=dp,.below=1,.counts=-1,.next=su_i};
+                                        line(g,"if (!(%s)) {",guard); g->indent++;
+                                        while_rounds(g,e,&c,hi_v,unit());
+                                        g->indent--; line(g,"} else {"); g->indent++;
+                                        line(g,"%s *%s%s = (%s *)%s.data;",ct,rq,dp,ct,vv.code);
+                                        struct Sure *was_s=g->sure; struct Stay *was_st=g->stays;
+                                        struct Stay st_v={.vec=vname,.data=dp,.len=fmt(g,"%s.len",vv.code),.next=g->stays};
+                                        g->sure=su_j; g->stays=&st_v;
+                                        while_rounds(g,e,&c,hi_v,unit());
+                                        g->sure=was_s; g->stays=was_st;
+                                        g->indent--; line(g,"}");
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
     Value end=argument(g,c.end,c.of.type);
     if (!eq(end.type,c.of.type)) return false;
     end=local(g,end.type,end.code);
-    Text inside=always_inside(g,&c,&all,c.of,end,&sure);
-    if (!inside) { while_rounds(g,e,&c,end); return true; }
-    both_ways(g,e,inside,sure,&c,end,end,g->tallies);
+    Value end2=unit();
+    if (c.dual) {
+        end2=argument(g,c.end2,c.of2.type);
+        if (!eq(end2.type,c.of2.type)) return false;
+        end2=local(g,end2.type,end2.code);
+    }
+    Text inside=always_inside(g,&c,&all,c.of,end,end2,&sure);
+    Text hist=NULL;
+    if (inside && prev_zv && prev_ze && !c.dual && !c.down && !c.inclusive && c.by_one && !c.more && uns(c.of.type) && !strstr(c.of.type,"128") && !rebound(loop_body(e),prev_zv,false)) {
+        int hits=0;
+        if (only_hist_inc(g,loop_body(e),prev_zv,&hits) && hits==1) {
+            Value hv=deref(g,lookup(g->vars,prev_zv));
+            if (hv.code && generic(hv.type,"Vec")) {
+                hist=prev_zv;
+                inside=fmt(g,"%s && (size_t)%s >= %s.len && (size_t)%s >= (size_t)%s && (size_t)%s - (size_t)%s <= (SIZE_MAX >> 1)",
+                    inside,prev_ze,hv.code,end.code,c.of.code,end.code,c.of.code);
+            }
+        }
+    }
+    Text zvec=is_zeroing_while(g,&c,loop_body(e));
+    Text zguard=NULL;
+    if (zvec) {
+        if (zslot) { zguard=zslot; line(g,"%s = ((%s == 0) ? (size_t)%s : (size_t)0);",zguard,c.of.code,end.code); }
+        else { zguard=fresh(g); line(g,"size_t %s = ((%s == 0) ? (size_t)%s : (size_t)0);",zguard,c.of.code,end.code); }
+    }
+    if (!inside) { while_rounds(g,e,&c,end,end2); }
+    else {
+        Text was_h=g->hist_vec;
+        if (hist) {
+            struct Sure *was_s=g->sure; StrBuf plain={0},*out=g->out; Text at=g->at_file;
+            g->indent++; g->out=&plain; while_rounds(g,e,&c,end,end2); g->out=out; g->indent--;
+            if (plain.len>9000) { g->at_file=at; while_rounds(g,e,&c,end,end2); }
+            else {
+                line(g,"if (!(%s)) {",inside); if (plain.data) sb_push_str(g->out,plain.data); line(g,"} else {");
+                g->indent++;
+                Text rq=g->fn_unsafe?"":"CLACK_RESTRICT ";
+                for (struct Sure *su=sure;su;su=su->next) {
+                    for (struct Sure *k=sure;k!=su && !su->data;k=k->next) if (eq(k->vec,su->vec)) su->data=k->data;
+                    for (struct Stay *k=g->stays;k && !su->data;k=k->next) if (eq(k->vec,su->vec)) su->data=k->data;
+                    if (su->data) continue;
+                    Value v=deref(g,lookup(g->vars,su->vec)); Text of=storage(g,elem(g,v.type));
+                    su->data=fresh(g); line(g,"%s *%s%s = (%s *)%s.data;",of,rq,su->data,of,v.code);
+                }
+                g->sure=sure; g->hist_vec=hist; while_rounds(g,e,&c,end,end2); g->hist_vec=was_h; g->sure=was_s; g->indent--; line(g,"}");
+            }
+            sb_free(&plain);
+        } else both_ways(g,e,inside,sure,&c,end,end,end2,g->tallies);
+    }
+    if (zvec) { g->zero_vec=zvec; g->zero_end=zguard; }
+    return true;
+}
+/* Check that `e` contains only pure local scalar ops (no calls, indexing, deref, unsafe, closures, macros). */
+static bool pure_scalar_ast(Expr *e) {
+    if (!e) return true;
+    if (e->kind==EXPR_CALL || e->kind==EXPR_METHOD_CALL || e->kind==EXPR_INDEX || (e->kind==EXPR_UNARY && e->op==TOK_STAR) ||
+        e->kind==EXPR_UNSAFE || e->kind==EXPR_CLOSURE || e->kind==EXPR_MACRO_CALL || e->kind==EXPR_SORT) return false;
+    Expr *parts[]={e->lhs,e->rhs,e->callee==e->lhs?NULL:e->callee,e->cond,e->for_iter,e->then_branch,e->else_branch,e->tail_expr};
+    for (size_t i=0;i<sizeof(parts)/sizeof(parts[0]);i++) if (!pure_scalar_ast(parts[i])) return false;
+    for (int i=0;i<e->arg_count;i++) if (!pure_scalar_ast(e->args[i])) return false;
+    for (int i=0;i<e->field_count;i++) if (!pure_scalar_ast(e->fields[i].value)) return false;
+    for (int i=0;i<e->arm_count;i++) if (!pure_scalar_ast(e->arms[i].guard) || !pure_scalar_ast(e->arms[i].body)) return false;
+    for (int i=0;i<e->stmt_count;i++) if (!pure_scalar_ast(e->stmts[i]->let_init) || !pure_scalar_ast(e->stmts[i]->expr)) return false;
+    return true;
+}
+/* Check whether `suf` mutates any outer variable mentioned in `pre_stmts[0..w_idx-1]`, `wcond`, or `wbody`. */
+static bool suf_touches_pre(CG *g,Expr *suf,Stmt **pre_stmts,int w_idx,Expr *wcond,Expr *wbody,Text *lnames,int ln,Text ivar) {
+    if (!suf) return false;
+    Text mutated=NULL;
+    if (suf->kind==EXPR_ASSIGN) { Expr *r=start_of(g,suf->lhs); if (r) mutated=path(g,r); else return true; }
+    else if (suf->kind==EXPR_UNARY && suf->op==TOK_AMP && suf->is_mut_ref) { Expr *r=start_of(g,operand(suf)); if (r) mutated=path(g,r); else return true; }
+    else if (suf->kind==EXPR_METHOD_CALL && clack_mutates_receiver(suf->method_name)) { Expr *r=start_of(g,operand(suf)); if (r) mutated=path(g,r); else return true; }
+    if (mutated) {
+        bool is_loc=eq(mutated,ivar);
+        for (int i=0;i<ln && !is_loc;i++) if (eq(mutated,lnames[i])) is_loc=true;
+        if (!is_loc) {
+            if (mentions(wcond,mutated) || mentions(wbody,mutated)) return true;
+            for (int i=0;i<w_idx;i++) if (mentions(pre_stmts[i]->let_init,mutated)) return true;
+        }
+    }
+    Expr *parts[]={suf->lhs,suf->rhs,suf->callee==suf->lhs?NULL:suf->callee,suf->cond,suf->for_iter,suf->then_branch,suf->else_branch,suf->tail_expr};
+    for (size_t i=0;i<sizeof(parts)/sizeof(parts[0]);i++) if (suf_touches_pre(g,parts[i],pre_stmts,w_idx,wcond,wbody,lnames,ln,ivar)) return true;
+    for (int i=0;i<suf->arg_count;i++) if (suf_touches_pre(g,suf->args[i],pre_stmts,w_idx,wcond,wbody,lnames,ln,ivar)) return true;
+    for (int i=0;i<suf->field_count;i++) if (suf_touches_pre(g,suf->fields[i].value,pre_stmts,w_idx,wcond,wbody,lnames,ln,ivar)) return true;
+    for (int i=0;i<suf->arm_count;i++) if (suf_touches_pre(g,suf->arms[i].guard,pre_stmts,w_idx,wcond,wbody,lnames,ln,ivar) ||
+                                           suf_touches_pre(g,suf->arms[i].body,pre_stmts,w_idx,wcond,wbody,lnames,ln,ivar)) return true;
+    for (int i=0;i<suf->stmt_count;i++) if (suf_touches_pre(g,suf->stmts[i]->let_init,pre_stmts,w_idx,wcond,wbody,lnames,ln,ivar) ||
+                                             suf_touches_pre(g,suf->stmts[i]->expr,pre_stmts,w_idx,wcond,wbody,lnames,ln,ivar)) return true;
+    return false;
+}
+/* Check that every assignment target inside `e` is one of `names[0..n-1]`. */
+static bool mutates_only(CG *g,Expr *e,Text *names,int n) {
+    if (!e) return true;
+    if (e->kind==EXPR_ASSIGN) {
+        if (!e->lhs || e->lhs->kind!=EXPR_IDENT || e->lhs->path_len>1 || e->lhs->names_item) return false;
+        Text t=path(g,e->lhs); bool ok=false;
+        for (int i=0;i<n;i++) if (eq(names[i],t)) { ok=true; break; }
+        if (!ok) return false;
+    }
+    Expr *parts[]={e->lhs,e->rhs,e->callee==e->lhs?NULL:e->callee,e->cond,e->for_iter,e->then_branch,e->else_branch,e->tail_expr};
+    for (size_t i=0;i<sizeof(parts)/sizeof(parts[0]);i++) if (!mutates_only(g,parts[i],names,n)) return false;
+    for (int i=0;i<e->arg_count;i++) if (!mutates_only(g,e->args[i],names,n)) return false;
+    for (int i=0;i<e->field_count;i++) if (!mutates_only(g,e->fields[i].value,names,n)) return false;
+    for (int i=0;i<e->arm_count;i++) if (!mutates_only(g,e->arms[i].guard,names,n) || !mutates_only(g,e->arms[i].body,names,n)) return false;
+    for (int i=0;i<e->stmt_count;i++) if (!mutates_only(g,e->stmts[i]->let_init,names,n) || !mutates_only(g,e->stmts[i]->expr,names,n)) return false;
+    return true;
+}
+/* 4-lane lockstep execution (unroll-and-jam) for `for x in lo..hi` containing a pure, bounded scalar `while` loop.
+ * Preserves exact IEEE-754 rounding, exact overflow checks, and exact lane order for post-while statements. */
+/* Emit a pure side-effect-free boolean expression (including `&&`/`||`) as a single C expression without statements. */
+static Text pure_cond(CG *g,Expr *e,Drop *saved_drops,bool *ok) {
+    if (!*ok || !e) { *ok=false; return NULL; }
+    if (e->kind==EXPR_BINARY && (e->op==TOK_ANDAND || e->op==TOK_OROR)) {
+        Text l=pure_cond(g,e->lhs,saved_drops,ok);
+        Text r=pure_cond(g,e->rhs,saved_drops,ok);
+        if (!*ok) return NULL;
+        return fmt(g,"((%s) %s (%s))",l,e->op==TOK_ANDAND?"&&":"||",r);
+    }
+    StrBuf ctmp={0},*was=g->out; g->out=&ctmp;
+    Value cv=expr(g,e,"bool");
+    g->out=was;
+    if (ctmp.len || g->drops!=saved_drops || !cv.code || may_panic(cv.code)) { sb_free(&ctmp); *ok=false; return NULL; }
+    sb_free(&ctmp);
+    return cv.code;
+}
+static bool lockstep_for(CG *g,Expr *e,Value lo,Value hi) {
+    if (part_is(g,e,is_asserted,NULL)) return false;
+    Expr *body=loop_body(e);
+    if (!body || body->kind!=EXPR_BLOCK || body->stmt_count<2 || body->stmt_count>16) return false;
+    if (body->tail_expr && (has_loop(body->tail_expr) || !quiet(g,body->tail_expr))) return false;
+    if (!integer(lo.type) || strstr(lo.type,"128") || eq(lo.type,"char") || g->fills || g->sure) return false;
+    int w_idx=-1;
+    for (int i=0;i<body->stmt_count;i++) {
+        Stmt *st=body->stmts[i];
+        if (st->kind==STMT_EXPR && st->expr && st->expr->kind==EXPR_WHILE) {
+            if (w_idx>=0) return false;
+            w_idx=i;
+        }
+    }
+    if (w_idx<1) return false;
+    Expr *w=body->stmts[w_idx]->expr,*wcond_e=w->cond?w->cond:w->lhs,*wbody_e=loop_body(w);
+    if (!wcond_e || !wbody_e || wbody_e->kind!=EXPR_BLOCK || has_loop(wcond_e) || has_loop(wbody_e)) return false;
+    if (!quiet(g,wcond_e) || !quiet(g,wbody_e) || !runs_through(g,wcond_e) || !runs_through(g,wbody_e) || !pure_scalar_ast(wcond_e) || !pure_scalar_ast(wbody_e)) return false;
+    /* Must be a bounded counted while-loop so every lane terminates in finite steps. */
+    Text lnames[16]; int ln=0;
+    for (int i=0;i<w_idx;i++) {
+        Stmt *st=body->stmts[i];
+        if (st->kind!=STMT_LET || !st->let_pat || st->let_pat->kind!=PAT_IDENT || !st->let_init || has_loop(st->let_init) || !quiet(g,st->let_init) || !runs_through(g,st->let_init) || !pure_scalar_ast(st->let_init)) return false;
+        if (eq(st->let_pat->name,e->for_var)) return false;
+        lnames[ln++]=st->let_pat->name;
+    }
+    for (int i=w_idx+1;i<body->stmt_count;i++) {
+        Stmt *st=body->stmts[i];
+        if (st->kind==STMT_ITEM || has_loop(st->let_init) || has_loop(st->expr)) return false;
+        if (!quiet(g,st->let_init) || !quiet(g,st->expr) || !runs_through(g,st->let_init) || !runs_through(g,st->expr)) return false;
+    }
+    if (body->tail_expr && !runs_through(g,body->tail_expr)) return false;
+    if (!mutates_only(g,wbody_e,lnames,ln)) return false;
+    Expr suf_chk={.kind=EXPR_BLOCK,.stmts=body->stmts+w_idx+1,.stmt_count=body->stmt_count-w_idx-1,.tail_expr=body->tail_expr};
+    if (suf_touches_pre(g,&suf_chk,body->stmts,w_idx,wcond_e,wbody_e,lnames,ln,e->for_var)) return false;
+    /* Verify the while loop has a bounded counter (`i < end` with `i += 1`, or `i > end` with `i -= 1`). */
+    Expr *c0=wcond_e; if (c0->kind==EXPR_BINARY && c0->op==TOK_ANDAND) c0=c0->lhs;
+    if (!c0 || c0->kind!=EXPR_BINARY || (c0->op!=TOK_LT && c0->op!=TOK_LE && c0->op!=TOK_GT && c0->op!=TOK_GE)) return false;
+    if (!c0->lhs || c0->lhs->kind!=EXPR_IDENT || c0->lhs->path_len>1 || c0->lhs->names_item) return false;
+    Text cname=path(g,c0->lhs); bool down=c0->op==TOK_GT || c0->op==TOK_GE;
+    bool c_local=false; for (int i=0;i<ln;i++) if (eq(lnames[i],cname)) { c_local=true; break; }
+    if (!c_local) return false;
+    Expr *cstep=one_step(g,wbody_e,cname);
+    if (!cstep || cstep->op!=(down?TOK_MINUSEQ:TOK_PLUSEQ) || cstep->rhs->kind!=EXPR_INT || cstep->rhs->int_val!=1) return false;
+    if (!steady(g,c0->rhs,wbody_e)) return false;
+    /* Emit 4 lanes into scratch buffers using fresh C variable names per lane. */
+    Text idx=fresh(g),ct=ctype(g,lo.type);
+    StrBuf pre[4]={0},wb[4]={0},suf[4]={0},*saved_out=g->out;
+    Text wc[4]={0};
+    Binding *saved_vars=g->vars; Drop *saved_drops=g->drops; Text saved_at=g->at_file; bool saved_dead=g->dead;
+    int saved_indent=g->indent;
+    bool ok=true;
+    Expr suf_blk={.kind=EXPR_BLOCK,.stmts=body->stmts+w_idx+1,.stmt_count=body->stmt_count-w_idx-1,.tail_expr=body->tail_expr};
+    for (int lane=0;lane<4 && ok;lane++) {
+        g->vars=saved_vars; g->drops=saved_drops; g->dead=saved_dead;
+        bind(g,e->for_var,val(lo.type,lane?fmt(g,"((%s)(%s + %d))",ct,idx,lane):idx));
+        g->out=&pre[lane]; g->indent=saved_indent+1;
+        for (int i=0;i<w_idx && ok;i++) {
+            Stmt *st=body->stmts[i];
+            Text t=st->let_type?opened(g,type(g,st->let_type),st->let_type,false):NULL;
+            Value rhs=eval(g,st->let_init,t);
+            if (!rhs.type || (!integer(rhs.type) && !floating(rhs.type) && !eq(rhs.type,"bool"))) { ok=false; break; }
+            Text vn=fresh(g); line(g,"%s %s = %s;",ctype(g,rhs.type),vn,rhs.code);
+            bind(g,st->let_pat->name,val(rhs.type,vn));
+        }
+        if (!ok || g->drops!=saved_drops || (pre[lane].data && may_panic(pre[lane].data))) { ok=false; break; }
+        if (!integer(lookup(g->vars,cname).type)) { ok=false; break; }
+        wc[lane]=pure_cond(g,wcond_e,saved_drops,&ok);
+        if (!ok) break;
+        g->out=&wb[lane]; g->indent=saved_indent+2;
+        g->loops++; discard(g,block(g,wbody_e,"()")); g->loops--;
+        if (g->drops!=saved_drops || (wb[lane].data && may_panic(wb[lane].data))) { ok=false; break; }
+        g->out=&suf[lane]; g->indent=saved_indent+1;
+        if (suf_blk.stmt_count || suf_blk.tail_expr) discard(g,block(g,&suf_blk,"()"));
+        if (g->drops!=saved_drops) { ok=false; break; }
+    }
+    g->vars=saved_vars; g->drops=saved_drops; g->out=saved_out; g->indent=saved_indent; g->at_file=saved_at; g->dead=saved_dead;
+    if (ok) {
+        size_t total=0; for (int k=0;k<4;k++) total+=pre[k].len+wb[k].len+suf[k].len;
+        if (total>12000) ok=false;
+    }
+    if (ok) {
+        Text lo_v=local(g,lo.type,lo.code).code,hi_v=local(g,hi.type,hi.code).code;
+        line(g,"%s %s = %s;",ct,idx,lo_v);
+        line(g,"for (; %s < %s && (uint64_t)%s - (uint64_t)%s >= 4; %s += 4) {",idx,hi_v,hi_v,idx,idx); g->indent++;
+        for (int k=0;k<4;k++) if (pre[k].data) sb_push_str(g->out,pre[k].data);
+        line(g,"while ((%s) && (%s) && (%s) && (%s)) {",wc[0],wc[1],wc[2],wc[3]);
+        for (int k=0;k<4;k++) if (wb[k].data) sb_push_str(g->out,wb[k].data);
+        line(g,"}");
+        for (int k=0;k<4;k++) {
+            line(g,"while (%s) {",wc[k]);
+            if (wb[k].data) sb_push_str(g->out,wb[k].data);
+            line(g,"}");
+        }
+        for (int k=0;k<4;k++) if (suf[k].data) sb_push_str(g->out,suf[k].data);
+        g->indent--; line(g,"}");
+        /* Scalar tail for remaining 0..3 iterations. */
+        Binding *scope=g->vars; bool dead=g->dead;
+        line(g,"for (; %s < %s; ++%s) {",idx,hi_v,idx); g->indent++;
+        g->loop_mark=g->drops;
+        let_var(g,e->for_var,val(lo.type,idx));
+        rounds(g,e,scope,dead);
+    }
+    for (int k=0;k<4;k++) { sb_free(&pre[k]); sb_free(&wb[k]); sb_free(&suf[k]); }
+    return ok;
+}
+/* Match `v[a * stride + b]` (returning vec name, `a`, `stride`, `b` exprs). */
+static bool is_2d_index(CG *g,Expr *e,Text *vec,Expr **row,Expr **stride,Expr **col) {
+    if (!e || e->kind!=EXPR_INDEX || !e->lhs || e->lhs->kind!=EXPR_IDENT || e->lhs->path_len>1 || e->lhs->names_item) return false;
+    Expr *idx=e->rhs;
+    if (!idx || idx->kind!=EXPR_BINARY || idx->op!=TOK_PLUS) return false;
+    Expr *mul=idx->lhs,*c=idx->rhs;
+    if (!mul || mul->kind!=EXPR_BINARY || mul->op!=TOK_STAR) return false;
+    *vec=path(g,e->lhs); *row=mul->lhs; *stride=mul->rhs; *col=c;
+    return true;
+}
+/* 4-row unroll-and-jam for `for i in 0..ni { for k in 0..nk { let s = a[i*sa + k]; for j in 0..nj { c[i*sc + j] += s * b[k*sb + j]; } } }`.
+ * Loads `b[k*sb + j]` once per 4 rows of `c`, cutting memory traffic 4x while preserving exact k=0..nk IEEE-754 rounding order! */
+/* Check that every read of `src` in `e` is strictly `src[jvar - 1]` and `src` is never mutated except `src[jvar] = ...`. */
+static bool src_only_prev_j(CG *g,Expr *e,Text src,Text jvar,bool *wrote_j) {
+    if (!e) return true;
+    if (e->kind==EXPR_ASSIGN) {
+        if (e->lhs && e->lhs->kind==EXPR_INDEX && e->lhs->lhs && e->lhs->lhs->kind==EXPR_IDENT && eq(path(g,e->lhs->lhs),src)) {
+            if (e->op!=TOK_EQ || !e->lhs->rhs || e->lhs->rhs->kind!=EXPR_IDENT || !eq(path(g,e->lhs->rhs),jvar)) return false;
+            *wrote_j=true;
+            return src_only_prev_j(g,e->rhs,src,jvar,wrote_j);
+        }
+        return src_only_prev_j(g,e->lhs,src,jvar,wrote_j) && src_only_prev_j(g,e->rhs,src,jvar,wrote_j);
+    }
+    if (e->kind==EXPR_INDEX && e->lhs && e->lhs->kind==EXPR_IDENT && eq(path(g,e->lhs),src)) {
+        int64_t plus=0; Expr *k=index_var(e->rhs,&plus);
+        return k && eq(path(g,k),jvar) && plus==-1;
+    }
+    if (e->kind==EXPR_IDENT && e->path_len<2 && !e->names_item && eq(path(g,e),src)) return false;
+    Expr *parts[]={e->lhs,e->rhs,e->callee==e->lhs?NULL:e->callee,e->cond,e->for_iter,e->then_branch,e->else_branch,e->tail_expr};
+    for (size_t i=0;i<sizeof(parts)/sizeof(parts[0]);i++) if (!src_only_prev_j(g,parts[i],src,jvar,wrote_j)) return false;
+    for (int i=0;i<e->arg_count;i++) if (!src_only_prev_j(g,e->args[i],src,jvar,wrote_j)) return false;
+    for (int i=0;i<e->field_count;i++) if (!src_only_prev_j(g,e->fields[i].value,src,jvar,wrote_j)) return false;
+    for (int i=0;i<e->arm_count;i++) if (!src_only_prev_j(g,e->arms[i].guard,src,jvar,wrote_j) || !src_only_prev_j(g,e->arms[i].body,src,jvar,wrote_j)) return false;
+    for (int i=0;i<e->stmt_count;i++) if (!src_only_prev_j(g,e->stmts[i]->let_init,src,jvar,wrote_j) || !src_only_prev_j(g,e->stmts[i]->expr,src,jvar,wrote_j)) return false;
+    return true;
+}
+/* Check that `dst` is ONLY ever read via `dst[idx]` or `dst.len()` inside `e` (never mutated, pushed, cleared, or passed by ref). */
+static bool dst_only_read_index_or_len(CG *g,Expr *e,Text dst) {
+    if (!e) return true;
+    if (e->kind==EXPR_ASSIGN) {
+        if (mentions(e->lhs,dst)) return false;
+        return dst_only_read_index_or_len(g,e->rhs,dst);
+    }
+    if (e->kind==EXPR_INDEX && e->lhs && e->lhs->kind==EXPR_IDENT && e->lhs->path_len<2 && !e->lhs->names_item && eq(path(g,e->lhs),dst)) {
+        return dst_only_read_index_or_len(g,e->rhs,dst);
+    }
+    if (e->kind==EXPR_METHOD_CALL && !e->arg_count && eq(e->method_name,"len") &&
+        operand(e) && operand(e)->kind==EXPR_IDENT && operand(e)->path_len<2 && !operand(e)->names_item && eq(path(g,operand(e)),dst)) {
+        return true;
+    }
+    if (e->kind==EXPR_IDENT && e->path_len<2 && !e->names_item && eq(path(g,e),dst)) return false;
+    Expr *parts[]={e->lhs,e->rhs,e->callee==e->lhs?NULL:e->callee,e->cond,e->for_iter,e->then_branch,e->else_branch,e->tail_expr};
+    for (size_t i=0;i<sizeof(parts)/sizeof(parts[0]);i++) if (!dst_only_read_index_or_len(g,parts[i],dst)) return false;
+    for (int i=0;i<e->arg_count;i++) if (!dst_only_read_index_or_len(g,e->args[i],dst)) return false;
+    for (int i=0;i<e->field_count;i++) if (!dst_only_read_index_or_len(g,e->fields[i].value,dst)) return false;
+    for (int i=0;i<e->arm_count;i++) if (!dst_only_read_index_or_len(g,e->arms[i].guard,dst) || !dst_only_read_index_or_len(g,e->arms[i].body,dst)) return false;
+    for (int i=0;i<e->stmt_count;i++) if (!dst_only_read_index_or_len(g,e->stmts[i]->let_init,dst) || !dst_only_read_index_or_len(g,e->stmts[i]->expr,dst)) return false;
+    return true;
+}
+/* Parse a panic-free `usize` bound expression: `ident`, `int`, `v.len()`, or `(ident|v.len()) + k` (0 <= k <= 16).
+ * Returns C expression for base (`*base_c`) and small additive constant (`*add_k`), so caller can guard `*base_c <= SIZE_MAX - k` without panicking! */
+static bool pure_dp_bound(CG *g,Expr *e,Text *base_c,int64_t *add_k) {
+    *add_k=0;
+    if (!e) return false;
+    if (e->kind==EXPR_BINARY && e->op==TOK_PLUS && e->rhs && e->rhs->kind==EXPR_INT && e->rhs->int_val>=0 && e->rhs->int_val<=16) {
+        *add_k=e->rhs->int_val;
+        e=e->lhs;
+    }
+    if (e->kind==EXPR_INT && e->int_val>=0) { *base_c=fmt(g,"(size_t)UINT64_C(%lld)",(long long)e->int_val); return true; }
+    if (e->kind==EXPR_IDENT && e->path_len<2 && !e->names_item) {
+        Value v=lookup(g->vars,path(g,e));
+        if (v.code && !v.given && eq(v.type,"usize")) { *base_c=v.code; return true; }
+        return false;
+    }
+    if (e->kind==EXPR_METHOD_CALL && !e->arg_count && eq(e->method_name,"len") &&
+        operand(e) && operand(e)->kind==EXPR_IDENT && operand(e)->path_len<2 && !operand(e)->names_item) {
+        Value v=lookup(g->vars,path(g,operand(e)));
+        if (v.code && !v.given) {
+            Value d=deref(g,v);
+            if (generic(d.type,"Vec") || string(d.type)) { *base_c=fmt(g,"%s.len",d.code); return true; }
+        }
+    }
+    return false;
+}
+/* Detect 2-row DP loop: `for i in lo..hi { src[0] = ...; for j in 1..m { ... src[j] = ...; } for j in 0..m { dst[j] = src[j]; } }`
+ * Replaces the O(m) trailing copy per outer iteration with an O(1) ClackVec header swap, plus ONE final memcpy(src, dst) after the loop
+ * so both `dst` and `src` end with bit-exact contents even if `src` is read after the loop! */
+static bool copy_swap_loop(CG *g,Expr *e,Value lo,Value hi) {
+    if (part_is(g,e,is_asserted,NULL)) return false;
+    if (g->fn_unsafe || g->fills || g->sure || !integer(lo.type) || strstr(lo.type,"128") || eq(lo.type,"char")) return false;
+    Expr *b=loop_body(e);
+    if (!b || b->kind!=EXPR_BLOCK) return false;
+    Expr *items[6]; int ni=0;
+    for (int k=0;k<b->stmt_count && ni<6;k++) {
+        if (b->stmts[k]->kind!=STMT_EXPR || !b->stmts[k]->expr) return false;
+        items[ni++]=b->stmts[k]->expr;
+    }
+    if (b->tail_expr && ni<6) items[ni++]=b->tail_expr;
+    if (ni!=3) return false;
+    /* items[0]: `src[0] = expr` (not mentioning `src`) */
+    Expr *init0=items[0],*dp=items[1],*cp=items[2];
+    if (init0->kind!=EXPR_ASSIGN || init0->op!=TOK_EQ || !init0->lhs || init0->lhs->kind!=EXPR_INDEX ||
+        !init0->lhs->lhs || init0->lhs->lhs->kind!=EXPR_IDENT || !init0->lhs->rhs || init0->lhs->rhs->kind!=EXPR_INT || init0->lhs->rhs->int_val!=0) return false;
+    Text src=path(g,init0->lhs->lhs);
+    if (mentions(init0->rhs,src) || has_loop(init0->rhs) || !runs_through(g,init0->rhs)) return false;
+    /* items[2]: `for j in 0..m { dst[j] = src[j]; }` */
+    if (cp->kind!=EXPR_FOR) return false;
+    Expr *cp_it=cp->for_iter?cp->for_iter:cp->lhs,*cp_b=loop_body(cp);
+    if (!cp_it || cp_it->kind!=EXPR_RANGE || cp_it->range_inclusive || cp_it->op==TOK_DOTDOTEQ || cp_it->reversed) return false;
+    if (!cp_it->lhs || cp_it->lhs->kind!=EXPR_INT || cp_it->lhs->int_val!=0 || !steady(g,cp_it->rhs,b)) return false;
+    if (!cp_b || cp_b->kind!=EXPR_BLOCK) return false;
+    Expr *cp_st=NULL;
+    if (cp_b->stmt_count==1 && !cp_b->tail_expr && cp_b->stmts[0]->kind==STMT_EXPR) cp_st=cp_b->stmts[0]->expr;
+    else if (cp_b->stmt_count==0 && cp_b->tail_expr) cp_st=cp_b->tail_expr;
+    if (!cp_st || cp_st->kind!=EXPR_ASSIGN || cp_st->op!=TOK_EQ) return false;
+    if (!cp_st->lhs || cp_st->lhs->kind!=EXPR_INDEX || !cp_st->rhs || cp_st->rhs->kind!=EXPR_INDEX) return false;
+    if (!cp_st->lhs->lhs || cp_st->lhs->lhs->kind!=EXPR_IDENT || !cp_st->rhs->lhs || cp_st->rhs->lhs->kind!=EXPR_IDENT) return false;
+    if (!eq(path(g,cp_st->rhs->lhs),src)) return false;
+    Text dst=path(g,cp_st->lhs->lhs);
+    if (eq(dst,src)) return false;
+    if (!cp_st->lhs->rhs || cp_st->lhs->rhs->kind!=EXPR_IDENT || !eq(path(g,cp_st->lhs->rhs),cp->for_var)) return false;
+    if (!cp_st->rhs->rhs || cp_st->rhs->rhs->kind!=EXPR_IDENT || !eq(path(g,cp_st->rhs->rhs),cp->for_var)) return false;
+    /* Both `src` and `dst` must be owned local Vecs of the same plain scalar type! */
+    Value sv=lookup(g->vars,src),dv=lookup(g->vars,dst);
+    if (!sv.code || !dv.code || sv.given || dv.given || *sv.type=='&' || *dv.type=='&') return false;
+    if (!generic(sv.type,"Vec") || !generic(dv.type,"Vec") || !eq(sv.type,dv.type)) return false;
+    Text et=elem(g,sv.type);
+    if (!integer(et) && !floating(et) && !eq(et,"bool")) return false;
+    /* items[1]: `for j in 1..m { ... src[j] = ...; }` with same upper bound `m`! */
+    if (dp->kind!=EXPR_FOR) return false;
+    Expr *dp_it=dp->for_iter?dp->for_iter:dp->lhs,*dp_b=loop_body(dp);
+    if (!dp_it || dp_it->kind!=EXPR_RANGE || dp_it->range_inclusive || dp_it->op==TOK_DOTDOTEQ || dp_it->reversed) return false;
+    if (!dp_it->lhs || dp_it->lhs->kind!=EXPR_INT || dp_it->lhs->int_val!=1 || !steady(g,dp_it->rhs,b)) return false;
+    if (!dp_b || dp_b->kind!=EXPR_BLOCK || has_loop(dp_b) || !runs_through(g,dp_b)) return false;
+    /* Verify last stmt of dp_b writes `src[j]` unconditionally, and `src` is only ever read as `src[j - 1]`. */
+    Expr *last_dp=dp_b->tail_expr?dp_b->tail_expr:(dp_b->stmt_count && dp_b->stmts[dp_b->stmt_count-1]->kind==STMT_EXPR?dp_b->stmts[dp_b->stmt_count-1]->expr:NULL);
+    if (!last_dp || last_dp->kind!=EXPR_ASSIGN || last_dp->op!=TOK_EQ || !last_dp->lhs || last_dp->lhs->kind!=EXPR_INDEX ||
+        !last_dp->lhs->lhs || last_dp->lhs->lhs->kind!=EXPR_IDENT || !eq(path(g,last_dp->lhs->lhs),src) ||
+        !last_dp->lhs->rhs || last_dp->lhs->rhs->kind!=EXPR_IDENT || !eq(path(g,last_dp->lhs->rhs),dp->for_var)) return false;
+    if (rebound(dp_b,dp->for_var,true) || rebound(dp_b,e->for_var,true)) return false;
+    bool wrote_j=false;
+    if (!src_only_prev_j(g,dp_b,src,dp->for_var,&wrote_j) || !wrote_j) return false;
+    if (!dst_only_read_index_or_len(g,dp_b,dst)) return false;
+    /* Neither `src` nor `dst` may be resized, rebound, or hoisted in an enclosing `g->stays`; bounds cannot mention loop var `i`! */
+    for (struct Stay *k=g->stays;k;k=k->next) if (eq(k->vec,src) || eq(k->vec,dst)) return false;
+    if (rebound(b,src,false) || rebound(b,dst,false)) return false;
+    if (mentions(init0->rhs,dst) || mentions(cp_it->rhs,src) || mentions(cp_it->rhs,dst) || mentions(dp_it->rhs,src) || mentions(dp_it->rhs,dst)) return false;
+    if (mentions(cp_it->rhs,e->for_var) || mentions(dp_it->rhs,e->for_var)) return false;
+    Text b_cp=NULL,b_dp=NULL; int64_t k_cp=0,k_dp=0;
+    if (!pure_dp_bound(g,cp_it->rhs,&b_cp,&k_cp) || !pure_dp_bound(g,dp_it->rhs,&b_dp,&k_dp)) return false;
+    Value lo_v=local(g,lo.type,lo.code),hi_v=local(g,hi.type,hi.code);
+    line(g,"if (%s < %s) {",lo_v.code,hi_v.code); g->indent++;
+    Text m_cp_s=fresh(g),m_dp_s=fresh(g),cs_ok=fresh(g);
+    line(g,"bool %s = (%s <= SIZE_MAX - %lld && %s <= SIZE_MAX - %lld);",cs_ok,b_cp,(long long)k_cp,b_dp,(long long)k_dp);
+    line(g,"size_t %s = %s ? (%s + %lld) : 0, %s = %s ? (%s + %lld) : 0;",m_cp_s,cs_ok,b_cp,(long long)k_cp,m_dp_s,cs_ok,b_dp,(long long)k_dp);
+    Value m_cp=val("usize",m_cp_s),m_dp=val("usize",m_dp_s);
+    line(g,"if (!(%s && %s >= 1 && %s == %s && %s.len == %s && %s.len == %s)) {",cs_ok,m_cp.code,m_dp.code,m_cp.code,dv.code,m_cp.code,sv.code,m_cp.code); g->indent++;
+    range_rounds(g,e,lo_v,hi_v,g->tallies);
+    g->indent--; line(g,"} else {"); g->indent++;
+    Binding *scope=g->vars; bool dead=g->dead;
+    Text iv=fresh(g);
+    line(g,"for (%s %s = %s; %s < %s; ++%s) {",ctype(g,lo.type),iv,lo_v.code,iv,hi_v.code,iv); g->indent++;
+    g->loop_mark=g->drops;
+    let_var(g,e->for_var,val(lo.type,iv));
+    g->loops++;
+    discard(g,eval(g,init0,"()"));
+    discard(g,eval(g,dp,"()"));
+    line(g,"{ ClackVec cl_sw = %s; %s = %s; %s = cl_sw; }",dv.code,dv.code,sv.code,sv.code);
+    g->loops--;
+    leave(g,g->loop_mark); g->dead=dead;
+    g->indent--; line(g,"}"); names_end(g,scope);
+    line(g,"memcpy(%s.data, %s.data, %s * sizeof(%s));",sv.code,dv.code,m_cp.code,storage(g,et));
+    g->indent--; line(g,"}");
+    g->indent--; line(g,"}");
+    return true;
+}
+static bool matmul_unroll_jam(CG *g,Expr *e,Value lo,Value hi) {
+    if (part_is(g,e,is_asserted,NULL)) return false;
+    if (g->fn_unsafe || !uns(lo.type) || strstr(lo.type,"128") || g->fills || g->sure) return false;
+    Expr *it_i=e->for_iter?e->for_iter:e->lhs;
+    if (!it_i->lhs || it_i->lhs->kind!=EXPR_INT || it_i->lhs->int_val!=0) return false;
+    Expr *bi=loop_body(e);
+    if (!bi || bi->kind!=EXPR_BLOCK) return false;
+    Expr *fk=NULL;
+    if (bi->stmt_count==1 && !bi->tail_expr && bi->stmts[0]->kind==STMT_EXPR) fk=bi->stmts[0]->expr;
+    else if (bi->stmt_count==0 && bi->tail_expr) fk=bi->tail_expr;
+    if (!fk || fk->kind!=EXPR_FOR) return false;
+    Expr *it_k=fk->for_iter?fk->for_iter:fk->lhs,*bk=loop_body(fk);
+    if (!it_k || it_k->kind!=EXPR_RANGE || it_k->range_inclusive || it_k->op==TOK_DOTDOTEQ || it_k->reversed) return false;
+    if (!it_k->lhs || it_k->lhs->kind!=EXPR_INT || it_k->lhs->int_val!=0 || !steady(g,it_k->rhs,bi)) return false;
+    if (!bk || bk->kind!=EXPR_BLOCK) return false;
+    Stmt *st_a=NULL; Expr *fj=NULL;
+    if (bk->stmt_count==2 && !bk->tail_expr && bk->stmts[0]->kind==STMT_LET && bk->stmts[1]->kind==STMT_EXPR) { st_a=bk->stmts[0]; fj=bk->stmts[1]->expr; }
+    else if (bk->stmt_count==1 && bk->tail_expr && bk->stmts[0]->kind==STMT_LET) { st_a=bk->stmts[0]; fj=bk->tail_expr; }
+    if (!st_a || !st_a->let_pat || st_a->let_pat->kind!=PAT_IDENT || !st_a->let_init || !fj || fj->kind!=EXPR_FOR) return false;
+    Expr *it_j=fj->for_iter?fj->for_iter:fj->lhs,*bj=loop_body(fj);
+    if (!it_j || it_j->kind!=EXPR_RANGE || it_j->range_inclusive || it_j->op==TOK_DOTDOTEQ || it_j->reversed) return false;
+    if (!it_j->lhs || it_j->lhs->kind!=EXPR_INT || it_j->lhs->int_val!=0 || !steady(g,it_j->rhs,bi)) return false;
+    if (!bj || bj->kind!=EXPR_BLOCK) return false;
+    Expr *acc_st=NULL;
+    if (bj->stmt_count==1 && !bj->tail_expr && bj->stmts[0]->kind==STMT_EXPR) acc_st=bj->stmts[0]->expr;
+    else if (bj->stmt_count==0 && bj->tail_expr) acc_st=bj->tail_expr;
+    if (!acc_st || acc_st->kind!=EXPR_ASSIGN || acc_st->op!=TOK_PLUSEQ) return false;
+    Expr *rhs=acc_st->rhs;
+    if (!rhs || rhs->kind!=EXPR_BINARY || rhs->op!=TOK_STAR) return false;
+    Text iv=e->for_var,kv=fk->for_var,jv=fj->for_var,sv=st_a->let_pat->name;
+    if (eq(iv,kv) || eq(iv,jv) || eq(kv,jv)) return false;
+    /* Verify `let s = a[i * sa + k]` */
+    Text va,vb,vc; Expr *ra,*sa,*ca,*rb,*sb,*cb,*rc,*sc,*cc;
+    if (!is_2d_index(g,st_a->let_init,&va,&ra,&sa,&ca)) return false;
+    if (ra->kind!=EXPR_IDENT || !eq(path(g,ra),iv) || ca->kind!=EXPR_IDENT || !eq(path(g,ca),kv) || !steady(g,sa,bi)) return false;
+    /* Verify `c[i * sc + j] += s * b[k * sb + j]` (or `b[...] * s`) */
+    if (!is_2d_index(g,acc_st->lhs,&vc,&rc,&sc,&cc)) return false;
+    if (rc->kind!=EXPR_IDENT || !eq(path(g,rc),iv) || cc->kind!=EXPR_IDENT || !eq(path(g,cc),jv) || !steady(g,sc,bi)) return false;
+    Expr *s_op=rhs->lhs,*b_op=rhs->rhs;
+    if (!(s_op->kind==EXPR_IDENT && eq(path(g,s_op),sv))) { s_op=rhs->rhs; b_op=rhs->lhs; }
+    if (!(s_op->kind==EXPR_IDENT && eq(path(g,s_op),sv))) return false;
+    if (!is_2d_index(g,b_op,&vb,&rb,&sb,&cb)) return false;
+    if (rb->kind!=EXPR_IDENT || !eq(path(g,rb),kv) || cb->kind!=EXPR_IDENT || !eq(path(g,cb),jv) || !steady(g,sb,bi)) return false;
+    /* All 3 Vecs must be distinct, non-given, holding the same f64 or f32 type! */
+    if (eq(va,vb) || eq(va,vc) || eq(vb,vc)) return false;
+    Value a_v=lookup(g->vars,va),b_v=lookup(g->vars,vb),c_v=lookup(g->vars,vc);
+    if (!a_v.code || !b_v.code || !c_v.code || a_v.given || b_v.given || c_v.given) return false;
+    a_v=deref(g,a_v); b_v=deref(g,b_v); c_v=deref(g,c_v);
+    if (!generic(a_v.type,"Vec") || !generic(b_v.type,"Vec") || !generic(c_v.type,"Vec")) return false;
+    Text et=elem(g,c_v.type);
+    if ((!eq(et,"f64") && !eq(et,"f32")) || !eq(elem(g,a_v.type),et) || !eq(elem(g,b_v.type),et)) return false;
+    if (st_a->let_type && !eq(opened(g,type(g,st_a->let_type),st_a->let_type,false),et)) return false;
+    /* Require pure ident/int bounds & strides of type `usize` (never mentioning loop vars) so evaluating them before the guard is pure. */
+    Expr *dims[]={it_k->rhs,it_j->rhs,sa,sb,sc};
+    for (int d=0;d<5;d++) {
+        Expr *de=dims[d];
+        if (mentions(de,iv) || mentions(de,kv) || mentions(de,jv)) return false;
+        bool ok_d=(de->kind==EXPR_INT && de->int_val>=0) || (de->kind==EXPR_IDENT && de->path_len<2 && !de->names_item && eq(lookup(g->vars,path(g,de)).type,"usize"));
+        if (!ok_d) return false;
+    }
+    if (!eq(hi.type,"usize")) return false;
+    /* Evaluate steady bounds/strides once! */
+    Value ni_v=local(g,"usize",hi.code);
+    Value nk_v=local(g,"usize",argument(g,it_k->rhs,"usize").code);
+    Value nj_v=local(g,"usize",argument(g,it_j->rhs,"usize").code);
+    Value sa_v=local(g,"usize",argument(g,sa,"usize").code);
+    Value sb_v=local(g,"usize",argument(g,sb,"usize").code);
+    Value sc_v=local(g,"usize",argument(g,sc,"usize").code);
+    Text ct=ctype(g,et);
+    Text ni=ni_v.code,nk=nk_v.code,nj=nj_v.code,sac=sa_v.code,sbc=sb_v.code,scc=sc_v.code;
+    /* Require nonzero dimensions, non-aliasing, and overflow-safe bounds for all 3 matrices before entering the fast path! */
+    Text ga=fmt(g,"((%s == 0 || (%s - 1) <= SIZE_MAX / %s) && ((%s - 1) * %s <= %s.len) && (%s <= %s.len - (%s - 1) * %s))",
+        sac,ni,sac,ni,sac,a_v.code,nk,a_v.code,ni,sac);
+    Text gb=fmt(g,"((%s == 0 || (%s - 1) <= SIZE_MAX / %s) && ((%s - 1) * %s <= %s.len) && (%s <= %s.len - (%s - 1) * %s))",
+        sbc,nk,sbc,nk,sbc,b_v.code,nj,b_v.code,nk,sbc);
+    Text gc=fmt(g,"((%s >= %s) && ((%s - 1) <= SIZE_MAX / %s) && ((%s - 1) * %s <= %s.len) && (%s <= %s.len - (%s - 1) * %s))",
+        scc,nj,ni,scc,ni,scc,c_v.code,nj,c_v.code,ni,scc);
+    Text gn=fmt(g,"(%s > 0 && %s > 0 && %s > 0 && (const void *)%s.data != (const void *)%s.data && (const void *)%s.data != (const void *)%s.data)",ni,nk,nj,a_v.code,c_v.code,b_v.code,c_v.code);
+    line(g,"if (!(%s && %s && %s && %s)) {",gn,ga,gb,gc); g->indent++;
+    range_rounds(g,e,lo,ni_v,g->tallies);
+    g->indent--; line(g,"} else {"); g->indent++;
+    line(g,"const %s *CLACK_RESTRICT cl_ma = (const %s *)%s.data;",ct,ct,a_v.code);
+    line(g,"const %s *CLACK_RESTRICT cl_mb = (const %s *)%s.data;",ct,ct,b_v.code);
+    line(g,"%s *CLACK_RESTRICT cl_mc = (%s *)%s.data;",ct,ct,c_v.code);
+    line(g,"size_t cl_mi = 0;");
+    line(g,"for (; cl_mi < %s && %s - cl_mi >= 4; cl_mi += 4) {",ni,ni); g->indent++;
+    line(g,"%s *CLACK_RESTRICT cl_c0 = cl_mc + (cl_mi + 0) * %s;",ct,scc);
+    line(g,"%s *CLACK_RESTRICT cl_c1 = cl_mc + (cl_mi + 1) * %s;",ct,scc);
+    line(g,"%s *CLACK_RESTRICT cl_c2 = cl_mc + (cl_mi + 2) * %s;",ct,scc);
+    line(g,"%s *CLACK_RESTRICT cl_c3 = cl_mc + (cl_mi + 3) * %s;",ct,scc);
+    line(g,"for (size_t cl_mk = 0; cl_mk < %s; ++cl_mk) {",nk); g->indent++;
+    line(g,"%s cl_a0 = cl_ma[(cl_mi + 0) * %s + cl_mk], cl_a1 = cl_ma[(cl_mi + 1) * %s + cl_mk];",ct,sac,sac);
+    line(g,"%s cl_a2 = cl_ma[(cl_mi + 2) * %s + cl_mk], cl_a3 = cl_ma[(cl_mi + 3) * %s + cl_mk];",ct,sac,sac);
+    line(g,"const %s *CLACK_RESTRICT cl_bk = cl_mb + cl_mk * %s;",ct,sbc);
+    line(g,"for (size_t cl_mj = 0; cl_mj < %s; ++cl_mj) {",nj); g->indent++;
+    line(g,"%s cl_bv = cl_bk[cl_mj];",ct);
+    line(g,"cl_c0[cl_mj] = cl_c0[cl_mj] + (cl_a0 * cl_bv);");
+    line(g,"cl_c1[cl_mj] = cl_c1[cl_mj] + (cl_a1 * cl_bv);");
+    line(g,"cl_c2[cl_mj] = cl_c2[cl_mj] + (cl_a2 * cl_bv);");
+    line(g,"cl_c3[cl_mj] = cl_c3[cl_mj] + (cl_a3 * cl_bv);");
+    g->indent--; line(g,"}");
+    g->indent--; line(g,"}");
+    g->indent--; line(g,"}");
+    line(g,"for (; cl_mi < %s; ++cl_mi) {",ni); g->indent++;
+    line(g,"%s *CLACK_RESTRICT cl_c0 = cl_mc + cl_mi * %s;",ct,scc);
+    line(g,"for (size_t cl_mk = 0; cl_mk < %s; ++cl_mk) {",nk); g->indent++;
+    line(g,"%s cl_a0 = cl_ma[cl_mi * %s + cl_mk];",ct,sac);
+    line(g,"const %s *CLACK_RESTRICT cl_bk = cl_mb + cl_mk * %s;",ct,sbc);
+    line(g,"for (size_t cl_mj = 0; cl_mj < %s; ++cl_mj) cl_c0[cl_mj] = cl_c0[cl_mj] + (cl_a0 * cl_bk[cl_mj]);",nj);
+    g->indent--; line(g,"}");
+    g->indent--; line(g,"}");
+    g->indent--; line(g,"}");
     return true;
 }
 static void range_loop(CG *g,Expr *e,Expr *it) {
@@ -5451,9 +6617,12 @@ static void range_loop(CG *g,Expr *e,Expr *it) {
     Counted over={.name=e->for_var,.inclusive=inclusive,.beside=!it->reversed && plain_loop(g,e)?body:NULL};
     if (fit && !inclusive) fill_begin(g,e,body,lo.type);
     if (plain_loop(g,e) && quiet(g,body)) find_tallies(g,body,body);
-    Text inside=fit && !has_loop(body)?always_inside(g,&over,body,lo,hi,&sure):NULL;
+    Text inside=fit && !has_loop(body)?always_inside(g,&over,body,lo,hi,unit(),&sure):NULL;
+    if (!inside && fit && !inclusive && !it->reversed && matmul_unroll_jam(g,e,lo,hi)) { fill_end(g,fills); tallies_end(g,tallies); return; }
+    if (!inside && fit && !inclusive && !it->reversed && copy_swap_loop(g,e,lo,hi)) { fill_end(g,fills); tallies_end(g,tallies); return; }
+    if (!inside && fit && !inclusive && !it->reversed && lockstep_for(g,e,lo,hi)) { fill_end(g,fills); tallies_end(g,tallies); return; }
     if (!inside) range_rounds(g,e,lo,hi,g->tallies);
-    else both_ways(g,e,inside,sure,NULL,lo,hi,tallies);
+    else both_ways(g,e,inside,sure,NULL,lo,hi,unit(),tallies);
     fill_end(g,fills);
     tallies_end(g,tallies);
 }
@@ -5654,8 +6823,17 @@ static Value loop_of(CG *g,Expr *e) {
     g->reads=NULL; g->simple=false;
     g->aliased=fits(g,e) && by_other_names(g,&in,e->kind==EXPR_FOR?e->for_var:NULL);
     g->stay_in=fits(g,e) && !has_loop(&in)?&in:NULL;
+    bool scoped=g->stay_in && !g->aliased;
+    Text saved_zslot=g->zero_slot; g->zero_slot=NULL;
+    if (scoped && e->kind==EXPR_WHILE) {
+        Text zvar=fresh(g); line(g,"size_t %s = 0; (void)%s;",zvar,zvar);
+        g->zero_slot=zvar;
+    }
+    if (scoped) { line(g,"{"); g->indent++; }
     if (e->kind!=EXPR_FOR) { stays_begin(g,g->stay_in,NULL); g->stay_in=NULL; }
     Value x=any_loop(g,e);
+    if (scoped) { g->indent--; line(g,"}"); }
+    g->zero_slot=saved_zslot;
     g->stays=was; g->reads=reads; g->simple=simple; g->aliased=aliased; g->stay_in=around;
     return x;
 }
@@ -6400,9 +7578,313 @@ static void own_params(CG *g,Item *fn) {
 }
 #include "shared_does.h"
 static Text wasm_symbol(CG *g,Item *fn,Text c_name);
+/* Helpers for small-N pairwise triangular loop fission (`for i in 0..n { for j in (i+1)..n { ... sqrt ... } }`). */
+static bool is_vec_len_call(CG *g,Expr *e,Text vec) {
+    return e && e->kind==EXPR_METHOD_CALL && !e->arg_count && eq(e->method_name,"len") &&
+           operand(e) && operand(e)->kind==EXPR_IDENT && operand(e)->path_len<2 && !operand(e)->names_item && eq(path(g,operand(e)),vec);
+}
+static bool is_bound_n(CG *g,Expr *e,Text vec,Text n_name) {
+    if (is_vec_len_call(g,e,vec)) return true;
+    return n_name && e && e->kind==EXPR_IDENT && e->path_len<2 && !e->names_item && eq(path(g,e),n_name);
+}
+static bool is_sqrt_call(CG *g,Expr *e) {
+    if (!e) return false;
+    Expr *cf=e->callee?e->callee:e->lhs;
+    if (e->kind==EXPR_CALL && cf && (cf->kind==EXPR_IDENT || cf->kind==EXPR_PATH) && (eq(path(g,cf),"std::math::sqrt") || eq(path(g,cf),"math::sqrt"))) return true;
+    if (e->kind==EXPR_METHOD_CALL && eq(e->method_name,"sqrt") && !e->arg_count) return true;
+    return false;
+}
+static bool has_any_call(CG *g,Expr *e,bool *saw_sqrt) {
+    if (!e) return false;
+    if (e->kind==EXPR_CALL || e->kind==EXPR_METHOD_CALL) {
+        if (is_sqrt_call(g,e)) { *saw_sqrt=true; }
+        else return true;
+    }
+    Expr *parts[]={e->lhs,e->rhs,e->callee==e->lhs?NULL:e->callee,e->cond,e->for_iter,e->then_branch,e->else_branch,e->tail_expr};
+    for (size_t i=0;i<sizeof(parts)/sizeof(parts[0]);i++) if (has_any_call(g,parts[i],saw_sqrt)) return true;
+    for (int i=0;i<e->arg_count;i++) if (has_any_call(g,e->args[i],saw_sqrt)) return true;
+    for (int i=0;i<e->field_count;i++) if (has_any_call(g,e->fields[i].value,saw_sqrt)) return true;
+    for (int i=0;i<e->arm_count;i++) if (has_any_call(g,e->arms[i].guard,saw_sqrt) || has_any_call(g,e->arms[i].body,saw_sqrt)) return true;
+    for (int i=0;i<e->stmt_count;i++) if (has_any_call(g,e->stmts[i]->let_init,saw_sqrt) || has_any_call(g,e->stmts[i]->expr,saw_sqrt)) return true;
+    return false;
+}
+/* Collect field names read/written on `vec[idx].field`; returns false if `vec` is used in any other way or indexed by anything outside {idx1, idx2}. */
+static bool collect_vec_fields(CG *g,Expr *e,Text vec,Text idx1,Text idx2,bool is_write,Text *fields,int *nf,int cap,bool *used_vec) {
+    if (!e) return true;
+    if (e->kind==EXPR_ASSIGN) {
+        if (!collect_vec_fields(g,e->rhs,vec,idx1,idx2,false,fields,nf,cap,used_vec)) return false;
+        if (e->lhs && e->lhs->kind==EXPR_FIELD && operand(e->lhs) && operand(e->lhs)->kind==EXPR_INDEX &&
+            operand(e->lhs)->lhs && operand(e->lhs)->lhs->kind==EXPR_IDENT && eq(path(g,operand(e->lhs)->lhs),vec)) {
+            if (!is_write) return false;
+            Expr *ix=operand(e->lhs)->rhs;
+            if (!ix || ix->kind!=EXPR_IDENT || ix->path_len>1 || ix->names_item) return false;
+            Text in=path(g,ix);
+            if (!eq(in,idx1) && (!idx2 || !eq(in,idx2))) return false;
+            *used_vec=true;
+            Text f=e->lhs->method_name?e->lhs->method_name:last(path(g,e->lhs));
+            bool seen=false; for (int k=0;k<*nf;k++) if (eq(fields[k],f)) { seen=true; break; }
+            if (!seen) { if (*nf>=cap) return false; fields[(*nf)++]=f; }
+            return true;
+        }
+        return false;
+    }
+    if (e->kind==EXPR_FIELD && operand(e) && operand(e)->kind==EXPR_INDEX &&
+        operand(e)->lhs && operand(e)->lhs->kind==EXPR_IDENT && eq(path(g,operand(e)->lhs),vec)) {
+        Expr *ix=operand(e)->rhs;
+        if (!ix || ix->kind!=EXPR_IDENT || ix->path_len>1 || ix->names_item) return false;
+        Text in=path(g,ix);
+        if (!eq(in,idx1) && (!idx2 || !eq(in,idx2))) return false;
+        *used_vec=true;
+        if (!is_write) {
+            Text f=e->method_name?e->method_name:last(path(g,e));
+            bool seen=false; for (int k=0;k<*nf;k++) if (eq(fields[k],f)) { seen=true; break; }
+            if (!seen) { if (*nf>=cap) return false; fields[(*nf)++]=f; }
+        }
+        return true;
+    }
+    if (e->kind==EXPR_IDENT && e->path_len<2 && !e->names_item && eq(path(g,e),vec)) return false;
+    Expr *parts[]={e->lhs,e->rhs,e->callee==e->lhs?NULL:e->callee,e->cond,e->for_iter,e->then_branch,e->else_branch,e->tail_expr};
+    for (size_t i=0;i<sizeof(parts)/sizeof(parts[0]);i++) if (!collect_vec_fields(g,parts[i],vec,idx1,idx2,is_write,fields,nf,cap,used_vec)) return false;
+    for (int i=0;i<e->arg_count;i++) if (!collect_vec_fields(g,e->args[i],vec,idx1,idx2,is_write,fields,nf,cap,used_vec)) return false;
+    for (int i=0;i<e->field_count;i++) if (!collect_vec_fields(g,e->fields[i].value,vec,idx1,idx2,is_write,fields,nf,cap,used_vec)) return false;
+    for (int i=0;i<e->arm_count;i++) if (!collect_vec_fields(g,e->arms[i].guard,vec,idx1,idx2,is_write,fields,nf,cap,used_vec) ||
+                                         !collect_vec_fields(g,e->arms[i].body,vec,idx1,idx2,is_write,fields,nf,cap,used_vec)) return false;
+    for (int i=0;i<e->stmt_count;i++) if (!collect_vec_fields(g,e->stmts[i]->let_init,vec,idx1,idx2,is_write,fields,nf,cap,used_vec) ||
+                                           !collect_vec_fields(g,e->stmts[i]->expr,vec,idx1,idx2,is_write,fields,nf,cap,used_vec)) return false;
+    return true;
+}
+/* Small-N (2..8) loop fission for functions that perform a triangular pairwise pass (with sqrt) over `&mut Vec<PlainStruct>`
+ * where fields read before `sqrt` are disjoint from fields updated after it, optionally followed by a 0..n update pass.
+ * Copies the small array into a stack-local buffer so the C compiler keeps all elements in registers and vectorizes the flat sqrt/div pass.
+ * Preserves exact IEEE-754 rounding and exact (i, j) update order. */
+static bool pairwise_fission(CG *g,Item *fn,Text owner,Text *out_switch) {
+    (void)owner;
+    if (!g->opt->release_mode || g->whole || fn->generic_count || g->fn_unsafe || fn->is_extern_c || !empty(g->ret) || fn->requires_count || fn->ensures_count) return false;
+    Expr *body=fn->body;
+    if (!body || body->kind!=EXPR_BLOCK || body->stmt_count+(body->tail_expr?1:0)<1 || body->stmt_count+(body->tail_expr?1:0)>6) return false;
+    /* Find the single `&mut Vec<PlainStruct>` parameter; all other parameters must be plain scalars. */
+    int vparam=-1; Text vec_name=NULL,elem_t=NULL;
+    for (int i=0;i<fn->param_count;i++) {
+        Value pv=lookup(g->vars,fn->params[i].name);
+        if (!pv.code) return false;
+        if (starts(pv.type,"&") && fn->params[i].type && fn->params[i].type->kind==TY_REF && fn->params[i].type->is_mut && generic(deref(g,pv).type,"Vec")) {
+            if (vparam>=0) return false;
+            Text et=elem(g,deref(g,pv).type);
+            Item *ut=known(et)?user_type(g,et):NULL;
+            if (!ut || ut->kind!=ITEM_STRUCT || ut->field_count<1 || ut->field_count>16 || has_refs(g,et,0)) return false;
+            for (int f=0;f<ut->field_count;f++) {
+                Text ft=type(g,ut->fields[f].type);
+                if (!integer(ft) && !floating(ft) && !eq(ft,"bool")) return false;
+            }
+            vparam=i; vec_name=fn->params[i].name; elem_t=et;
+        } else if (!integer(pv.type) && !floating(pv.type) && !eq(pv.type,"bool")) return false;
+    }
+    if (vparam<0) return false;
+    int pos=0; Text n_name=NULL;
+    if (pos<body->stmt_count && body->stmts[pos]->kind==STMT_LET && body->stmts[pos]->let_pat && body->stmts[pos]->let_pat->kind==PAT_IDENT &&
+        !body->stmts[pos]->let_mut && !body->stmts[pos]->let_pat->is_mut && is_vec_len_call(g,body->stmts[pos]->let_init,vec_name)) {
+        n_name=body->stmts[pos]->let_pat->name; pos++;
+    }
+    if (pos>=body->stmt_count) return false;
+    /* Build unified list of remaining top-level expressions (stmts[pos..] plus optional tail_expr). */
+    Expr *top_exprs[8]; int n_top=0;
+    for (int t=pos;t<body->stmt_count;t++) {
+        if (body->stmts[t]->kind!=STMT_EXPR || !body->stmts[t]->expr) return false;
+        top_exprs[n_top++]=body->stmts[t]->expr;
+    }
+    if (body->tail_expr) top_exprs[n_top++]=body->tail_expr;
+    if (n_top<1 || top_exprs[0]->kind!=EXPR_FOR) return false;
+    Expr *fo=top_exprs[0],*fo_it=fo->for_iter?fo->for_iter:fo->lhs,*fo_body=loop_body(fo);
+    if (!fo_it || fo_it->kind!=EXPR_RANGE || fo_it->range_inclusive || fo_it->op==TOK_DOTDOTEQ || fo_it->reversed) return false;
+    if (!fo_it->lhs || fo_it->lhs->kind!=EXPR_INT || fo_it->lhs->int_val!=0 || !is_bound_n(g,fo_it->rhs,vec_name,n_name)) return false;
+    if (!fo_body || fo_body->kind!=EXPR_BLOCK) return false;
+    Expr *fi=NULL;
+    if (fo_body->stmt_count==1 && !fo_body->tail_expr && fo_body->stmts[0]->kind==STMT_EXPR) fi=fo_body->stmts[0]->expr;
+    else if (fo_body->stmt_count==0 && fo_body->tail_expr) fi=fo_body->tail_expr;
+    if (!fi || fi->kind!=EXPR_FOR) return false;
+    Expr *fi_it=fi->for_iter?fi->for_iter:fi->lhs,*ib=loop_body(fi);
+    if (!fi_it || fi_it->kind!=EXPR_RANGE || fi_it->range_inclusive || fi_it->op==TOK_DOTDOTEQ || fi_it->reversed) return false;
+    if (!fi_it->lhs || fi_it->lhs->kind!=EXPR_BINARY || fi_it->lhs->op!=TOK_PLUS || !fi_it->lhs->lhs || fi_it->lhs->lhs->kind!=EXPR_IDENT ||
+        !eq(path(g,fi_it->lhs->lhs),fo->for_var) || !fi_it->lhs->rhs || fi_it->lhs->rhs->kind!=EXPR_INT || fi_it->lhs->rhs->int_val!=1) return false;
+    if (!is_bound_n(g,fi_it->rhs,vec_name,n_name)) return false;
+    if (!ib || ib->kind!=EXPR_BLOCK || ib->tail_expr || ib->stmt_count<2 || ib->stmt_count>24 || !runs_through(g,ib) || has_loop(ib)) return false;
+    Text ivar=fo->for_var,jvar=fi->for_var;
+    /* Find split point: `let ... = ... sqrt(...) ...;` preceded by pure lets reading `vec`, followed by writes to disjoint fields. */
+    int split=-1;
+    for (int i=0;i<ib->stmt_count;i++) {
+        Stmt *st=ib->stmts[i]; bool saw_sqrt=false;
+        if (st->kind==STMT_ITEM) return false;
+        if (has_any_call(g,st->let_init,&saw_sqrt) || has_any_call(g,st->expr,&saw_sqrt)) return false;
+        if (saw_sqrt) { if (split>=0 || st->kind!=STMT_LET || !st->let_pat || st->let_pat->kind!=PAT_IDENT || st->let_mut || st->let_pat->is_mut) return false; split=i; }
+    }
+    if (split<1) return false;
+    Text rfields[16],wfields[16]; int nr=0,nw=0; bool used_v=false;
+    for (int i=0;i<split;i++) {
+        Stmt *st=ib->stmts[i];
+        if (st->kind!=STMT_LET || !st->let_pat || st->let_pat->kind!=PAT_IDENT || st->let_mut || st->let_pat->is_mut || !st->let_init) return false;
+        if (!collect_vec_fields(g,st->let_init,vec_name,ivar,jvar,false,rfields,&nr,16,&used_v)) return false;
+    }
+    /* Verify loop vars and phase-1 lets don't shadow parameters or each other, and split statement doesn't touch `vec`, `ivar`, or `jvar`. */
+    if (eq(ivar,jvar) || (n_name && (eq(ivar,n_name) || eq(jvar,n_name)))) return false;
+    for (int p=0;p<fn->param_count;p++) if (eq(ivar,fn->params[p].name) || eq(jvar,fn->params[p].name) || (n_name && eq(n_name,fn->params[p].name))) return false;
+    for (int i=0;i<=split;i++) {
+        Text nm=ib->stmts[i]->let_pat->name;
+        if (eq(nm,ivar) || eq(nm,jvar) || (n_name && eq(nm,n_name))) return false;
+        for (int p=0;p<fn->param_count;p++) if (eq(nm,fn->params[p].name)) return false;
+        for (int k=0;k<i;k++) if (eq(nm,ib->stmts[k]->let_pat->name)) return false;
+    }
+    bool split_uses_v=false;
+    if (!collect_vec_fields(g,ib->stmts[split]->let_init,vec_name,ivar,jvar,false,rfields,&nr,16,&split_uses_v) || split_uses_v) return false;
+    if (mentions(ib->stmts[split]->let_init,ivar) || mentions(ib->stmts[split]->let_init,jvar)) return false;
+    for (int i=split+1;i<ib->stmt_count;i++) {
+        Stmt *st=ib->stmts[i];
+        if (st->kind==STMT_LET) {
+            if (!st->let_pat || st->let_pat->kind!=PAT_IDENT || !st->let_init) return false;
+            Text nm=st->let_pat->name;
+            if (eq(nm,ivar) || eq(nm,jvar) || eq(nm,vec_name) || (n_name && eq(nm,n_name))) return false;
+            for (int p=0;p<fn->param_count;p++) if (eq(nm,fn->params[p].name)) return false;
+            if (!collect_vec_fields(g,st->let_init,vec_name,ivar,jvar,false,rfields,&nr,16,&used_v)) return false;
+        } else if (st->kind==STMT_EXPR && st->expr && st->expr->kind==EXPR_ASSIGN) {
+            if (!collect_vec_fields(g,st->expr,vec_name,ivar,jvar,true,wfields,&nw,16,&used_v)) return false;
+        } else return false;
+    }
+    if (!nr || !nw || part_is(g,body,is_asserted,NULL)) return false;
+    for (int i=0;i<ib->stmt_count;i++) if (rebound(ib->stmts[i]->let_init,ivar,true) || rebound(ib->stmts[i]->let_init,jvar,true) || rebound(ib->stmts[i]->let_init,vec_name,false) || rebound(ib->stmts[i]->expr,ivar,true) || rebound(ib->stmts[i]->expr,jvar,true) || rebound(ib->stmts[i]->expr,vec_name,false)) return false;
+    /* Verify read fields in 0..split-1 are strictly disjoint from write fields in split+1..end! */
+    for (int r=0;r<nr;r++) for (int w=0;w<nw;w++) if (eq(rfields[r],wfields[w])) return false;
+    /* Verify any trailing statements are plain `for i in 0..n` loops over `vec[i]` with no calls or inner loops. */
+    for (int t=1;t<n_top;t++) {
+        if (top_exprs[t]->kind!=EXPR_FOR) return false;
+        Expr *tf=top_exprs[t],*ti=tf->for_iter?tf->for_iter:tf->lhs,*tb=loop_body(tf);
+        if (!ti || ti->kind!=EXPR_RANGE || ti->range_inclusive || ti->op==TOK_DOTDOTEQ || ti->reversed) return false;
+        if (!ti->lhs || ti->lhs->kind!=EXPR_INT || ti->lhs->int_val!=0 || !is_bound_n(g,ti->rhs,vec_name,n_name)) return false;
+        if (!tb || tb->kind!=EXPR_BLOCK || tb->tail_expr || has_loop(tb) || !runs_through(g,tb)) return false;
+        bool sw=false; if (has_any_call(g,tb,&sw) || sw || rebound(tb,tf->for_var,true) || rebound(tb,vec_name,false)) return false;
+        Text tf_w[16]; int tnw=0; bool tuv=false;
+        for (int k=0;k<tb->stmt_count;k++) {
+            Stmt *ts2=tb->stmts[k];
+            if (ts2->kind!=STMT_EXPR || !ts2->expr || ts2->expr->kind!=EXPR_ASSIGN) return false;
+            if (!collect_vec_fields(g,ts2->expr,vec_name,tf->for_var,NULL,true,tf_w,&tnw,16,&tuv)) return false;
+        }
+    }
+    /* Emit the small-N helper function into a scratch buffer and verify zero panics/drops. */
+    Text ect=storage(g,elem_t),hname=fresh(g);
+    StrBuf hbuf={0},*saved_out=g->out;
+    Binding *saved_vars=g->vars; Drop *saved_drops=g->drops; Text saved_at=g->at_file; bool saved_dead=g->dead;
+    struct Sure *saved_sure=g->sure; struct Stay *saved_stays=g->stays; int saved_indent=g->indent;
+    g->out=&hbuf; g->indent=0; g->sure=NULL; g->stays=NULL; g->dead=false;
+    StrBuf sig={0},call_args={0};
+    sb_printf(&sig,"CLACK_INTO void %s(%s *CLACK_RESTRICT cl_b, const size_t cl_N",hname,ect);
+    for (int i=0;i<fn->param_count;i++) {
+        if (i==vparam) continue;
+        Value pv=lookup(g->vars,fn->params[i].name);
+        sb_printf(&sig,", %s %s",ctype(g,pv.type),pv.code);
+        sb_printf(&call_args,", %s",pv.code);
+    }
+    sb_push_str(&sig,")");
+    line(g,"%s {",sig.data); g->indent++;
+    line(g,"%s cl_loc[8];",ect);
+    line(g,"for (size_t cl_i = 0; cl_i < cl_N; ++cl_i) cl_loc[cl_i] = cl_b[cl_i];");
+    line(g,"const size_t cl_NP = cl_N * (cl_N - 1) / 2;");
+    if (n_name) bind(g,n_name,val("usize","cl_N"));
+    /* Phase 1: emit 0..split-1 into per-pair stack arrays! */
+    Text arr_names[24],arr_types[24]; int n_arr=0;
+    StrBuf p1={0}; g->out=&p1; g->indent=3;
+    Binding *v_base=g->vars;
+    bind(g,ivar,val("usize","cl_i")); bind(g,jvar,val("usize","cl_j"));
+    struct Sure su_i={.vec=vec_name,.index=ivar,.data="cl_loc"};
+    struct Sure su_j={.vec=vec_name,.index=jvar,.data="cl_loc",.next=&su_i};
+    g->sure=&su_j;
+    bool ok=true;
+    for (int i=0;i<split && ok;i++) {
+        Stmt *st=ib->stmts[i];
+        Text t=st->let_type?opened(g,type(g,st->let_type),st->let_type,false):NULL;
+        Value rhs=eval(g,st->let_init,t);
+        if (!rhs.type || (!floating(rhs.type) && !integer(rhs.type))) { ok=false; break; }
+        Text an=fresh(g); arr_names[n_arr]=an; arr_types[n_arr]=rhs.type; n_arr++;
+        line(g,"%s[cl_k] = %s;",an,rhs.code);
+        bind(g,st->let_pat->name,val(rhs.type,fmt(g,"%s[cl_k]",an)));
+    }
+    /* Phase 2: flat 0..NP loop for the split statement (contains sqrt)! */
+    StrBuf p2={0}; g->out=&p2; g->indent=2;
+    g->vars=v_base; g->sure=NULL;
+    for (int i=0;i<split && ok;i++) bind(g,ib->stmts[i]->let_pat->name,val(arr_types[i],fmt(g,"%s[cl_p]",arr_names[i])));
+    Text split_arr=NULL,split_type=NULL;
+    if (ok) {
+        Stmt *st=ib->stmts[split];
+        Text t=st->let_type?opened(g,type(g,st->let_type),st->let_type,false):NULL;
+        Value rhs=eval(g,st->let_init,t);
+        if (!rhs.type || !floating(rhs.type)) ok=false;
+        else { split_arr=fresh(g); split_type=rhs.type; line(g,"%s[cl_p] = %s;",split_arr,rhs.code); }
+    }
+    /* Phase 3: remaining statements split+1..end using cl_loc[cl_i], cl_loc[cl_j], and saved pair arrays! */
+    StrBuf p3={0}; g->out=&p3; g->indent=3;
+    g->vars=v_base; bind(g,ivar,val("usize","cl_i")); bind(g,jvar,val("usize","cl_j")); g->sure=&su_j;
+    for (int i=0;i<split && ok;i++) bind(g,ib->stmts[i]->let_pat->name,val(arr_types[i],fmt(g,"%s[cl_k]",arr_names[i])));
+    if (ok) bind(g,ib->stmts[split]->let_pat->name,val(split_type,fmt(g,"%s[cl_k]",split_arr)));
+    for (int i=split+1;i<ib->stmt_count && ok;i++) {
+        Stmt *st=ib->stmts[i];
+        if (st->kind==STMT_LET) {
+            Text t=st->let_type?opened(g,type(g,st->let_type),st->let_type,false):NULL;
+            Value rhs=eval(g,st->let_init,t);
+            if (!rhs.type || (!floating(rhs.type) && !integer(rhs.type))) { ok=false; break; }
+            Text vn=fresh(g); line(g,"%s %s = %s;",ctype(g,rhs.type),vn,rhs.code);
+            bind(g,st->let_pat->name,val(rhs.type,vn));
+        } else discard(g,eval(g,st->expr,"()"));
+    }
+    /* Trailing loops over 0..cl_N */
+    StrBuf pt={0}; g->out=&pt; g->indent=1;
+    for (int t=1;t<n_top && ok;t++) {
+        Expr *tf=top_exprs[t],*tb=loop_body(tf);
+        g->vars=v_base; bind(g,tf->for_var,val("usize","cl_i"));
+        struct Sure su_t={.vec=vec_name,.index=tf->for_var,.data="cl_loc"};
+        g->sure=&su_t;
+        line(g,"for (size_t cl_i = 0; cl_i < cl_N; ++cl_i) {"); g->indent++;
+        for (int k=0;k<tb->stmt_count;k++) discard(g,eval(g,tb->stmts[k]->expr,"()"));
+        g->indent--; line(g,"}");
+    }
+    /* Assemble helper body */
+    g->out=&hbuf; g->indent=1;
+    if (ok) {
+        for (int i=0;i<n_arr;i++) line(g,"%s %s[28];",ctype(g,arr_types[i]),arr_names[i]);
+        line(g,"%s %s[28];",ctype(g,split_type),split_arr);
+        line(g,"for (size_t cl_i = 0; cl_i < cl_N; ++cl_i) {"); g->indent++;
+        line(g,"for (size_t cl_j = cl_i + 1; cl_j < cl_N; ++cl_j) {"); g->indent++;
+        line(g,"size_t cl_k = cl_i * (2 * cl_N - cl_i - 1) / 2 + (cl_j - cl_i - 1);");
+        if (p1.data) sb_push_str(g->out,p1.data);
+        g->indent--; line(g,"}"); g->indent--; line(g,"}");
+        line(g,"for (size_t cl_p = 0; cl_p < cl_NP; ++cl_p) {");
+        if (p2.data) sb_push_str(g->out,p2.data);
+        line(g,"}");
+        line(g,"for (size_t cl_i = 0; cl_i < cl_N; ++cl_i) {"); g->indent++;
+        line(g,"for (size_t cl_j = cl_i + 1; cl_j < cl_N; ++cl_j) {"); g->indent++;
+        line(g,"size_t cl_k = cl_i * (2 * cl_N - cl_i - 1) / 2 + (cl_j - cl_i - 1);");
+        if (p3.data) sb_push_str(g->out,p3.data);
+        g->indent--; line(g,"}"); g->indent--; line(g,"}");
+        if (pt.data) sb_push_str(g->out,pt.data);
+        line(g,"for (size_t cl_i = 0; cl_i < cl_N; ++cl_i) cl_b[cl_i] = cl_loc[cl_i];");
+        g->indent--; line(g,"}\n");
+    }
+    if (ok && (g->drops!=saved_drops || (p1.data && may_panic(p1.data)) || (p2.data && may_panic(p2.data)) || (p3.data && may_panic(p3.data)) || (pt.data && may_panic(pt.data)))) ok=false;
+    g->vars=saved_vars; g->drops=saved_drops; g->out=saved_out; g->indent=saved_indent;
+    g->at_file=saved_at; g->dead=saved_dead; g->sure=saved_sure; g->stays=saved_stays;
+    if (ok) {
+        sb_push_str(&g->protos,hbuf.data);
+        Value vp=lookup(g->vars,vec_name);
+        Text vd=deref(g,vp).code;
+        StrBuf sw={0};
+        sb_printf(&sw,"    switch (%s.len) {\n",vd);
+        for (int k=2;k<=8;k++) sb_printf(&sw,"    case %d: %s((%s *)%s.data, %d%s); return;\n",k,hname,ect,vd,k,call_args.data?call_args.data:"");
+        sb_push_str(&sw,"    default: break;\n    }\n");
+        *out_switch=arena_strdup(&g->mem,sw.data);
+        sb_free(&sw);
+    }
+    sb_free(&sig); sb_free(&call_args); sb_free(&p1); sb_free(&p2); sb_free(&p3); sb_free(&pt); sb_free(&hbuf);
+    return ok;
+}
 static void emit_once(CG *g,Item *fn,Text owner) {
     if (g->header && (!fn->is_pub || !fn->is_extern_c || !fn->is_no_mangle)) return;
-    g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->stop_mark=NULL; g->stop_label=NULL; g->keeps=0; if (g->tops.data) g->tops.data[g->tops.len=0]=0; g->lends=g->lends_from=NULL; g->births=0; g->written=false; g->return_vars=NULL; g->return_born=0; g->in_here=false; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
+    g->fn=fn; g->owner=owner; g->fn_unsafe=false; g->zero_vec=g->zero_end=g->zero_slot=g->hist_vec=NULL; g->vars=NULL; g->old=NULL; g->stop_mark=NULL; g->stop_label=NULL; g->keeps=0; if (g->tops.data) g->tops.data[g->tops.len=0]=0; g->lends=g->lends_from=NULL; g->births=0; g->written=false; g->return_vars=NULL; g->return_born=0; g->in_here=false; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
     if (!g->header) index_proofs(g, fn);
     g->ret=ret_type(g,fn,owner); g->result_name="cl_result"; g->out_label="cl_return"; g->leaving="cl_leaving";
     Text sig=signature(g,fn,owner);
@@ -6420,6 +7902,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     Text symbol_of=c_name?fmt(g," __asm__(\"%s%s\")",eq(clack_cfg_os(),"macos")?"_":"",c_name):"";
     sb_printf(&g->protos,"%s%s%s;\n",seen,sig,symbol_of);
     if (g->header || !fn->body) return;
+    g->fn_unsafe=fn->is_unsafe || part_is(g,fn->body,is_unsafe_node,NULL);
     g->params=g->vars;
     directive(g,fn->span);
     line(g,"%s%s {",seen,sig); g->indent++;
@@ -6458,6 +7941,8 @@ static void emit_once(CG *g,Item *fn,Text owner) {
         if (!empty(a)) line(g,"%s cl_kept = *%s; *%s = *%s; *%s = cl_kept;",storage(g,a),x.code,x.code,y.code,y.code);
     }
     if (starts(fn->source_name,"hint__black_box") && fn->param_count==1 && !empty(g->ret)) line(g,"CLACK_BLACK_BOX(&%s);",lookup(g->vars,fn->params[0].name).code);
+    Text pw_sw=NULL;
+    if (pairwise_fission(g,fn,owner,&pw_sw)) sb_push_str(g->out,pw_sw);
     if (fn->is_cell && fn->per_thread) {
         Text t=starts(g->ret,"&")?g->ret+1:g->ret,end=fmt(g,"%s__end",symbol(g,fn,owner)); bool drops=managed(g,t);
         if (drops) sb_printf(&g->protos,"static void %s(void *);\n",end);

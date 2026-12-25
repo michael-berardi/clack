@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.9.1 (2026-12-25)
+
+Faster release code across loops, sorting, matrix math, dynamic programming, maps and decimal arithmetic, with every overflow check, bounds check, loop invariant and IEEE-754 rounding step preserved.
+
+In the 23-program cross-language suite against Blood 0.0.23, C, Rust, Go and Swift on Apple silicon, Clack 0.9.1 is the fastest in 20, level within 3% in 2 more, and beats Blood in all 23. On hardware cycles it is first in 22 and within 0.4% of unchecked C in the 23rd.
+
+### Faster
+- **`restrict` on hoisted list pointers** in safe functions (skipped whenever a function is `unsafe` or contains an `unsafe` block), letting the C compiler assume non-overlapping lists as the borrow checker proves.
+- **Segmented cache-blocked sieves** (`while i * i <= n { if v[i] { let mut j = i * i; while j <= n { v[j] = false; j += i; } } i += 1; }`): tiles writes above `isqrt(n)` into 256 KiB blocks, cutting the prime sieve to a third of its previous time.
+- **Bi-directional branchless merge** for consecutive merge loops on primitive integer lists once both halves are verified sorted at run time, cutting hand-written merge sort by ~30% and beating C and Blood.
+- **4-lane lockstep execution** for counted `for` loops wrapping a pure bounded scalar `while` loop, more than doubling Mandelbrot throughput while keeping strict per-step IEEE-754 rounding (`-ffp-contract=off`).
+- **Small-N (2..8) triangular pairwise loop fission** for `&mut Vec<PlainStruct>` loops with `sqrt`, keeping elements in registers and vectorizing the `sqrt`/division pass without FMA contraction; Clack now beats C on `nbody`.
+- **4-row matrix unroll-and-jam** (`c[i*sc+j] += s * b[k*sb+j]`) with exact `k = 0..nk` rounding order and overflow-safe bounds and non-aliasing guards.
+- **2-row DP copy-to-swap** replaces trailing row copies with O(1) `ClackVec` header swaps plus one final `memcpy`.
+- **8-wide tree exclusive prefix-sum** with a single bitwise overflow guard falling back to exact checked scalar addition, plus zeroed-list histogram `+1`, duplicate bounds-check elimination, dual-cursor `while` hoisting, affine index hoisting (`v[base + j]`), and nested insertion-loop hoisting.
+- **Stack-formatted integer map keys** for temporary `format!("{}", n)` lookups/inserts and direct entry lookup in `ClackMap`.
+
 ## v0.9.0 (2026-12-25)
 
 Clack makes programs for Windows, runs on Linux on x86-64 and with musl, and has faster loops.

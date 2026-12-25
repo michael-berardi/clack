@@ -80,7 +80,7 @@ One small program reads a bit of data, writes it back in a fixed order and compu
 
 A one-line program builds from nothing in 22 ms, against 42 ms in C and 71 ms in Rust.
 
-Measured with Clack 0.9.0 on one Apple silicon Mac. The program in the table uses Clack's built-in functions. In 23 others, against C, Rust, Go, Swift and Blood, Clack is the fastest in 13 and level with the fastest, within 3%, in 6 more. Blood and C are 3 to 5% ahead at sorting numbers, and C 16 and 43% in two programs with decimal arithmetic. [Method and all results](docs/guide.md#measured)
+Measured on Apple silicon (Clack 0.9.0 above; 0.9.1 and Blood 0.0.23 below). In 23 programs against C, Rust, Go, Swift and Blood, Clack is fastest in 20, level within 3% in 2 more, and ahead of Blood in all 23; unchecked C leads radix sort by 6% in time (0.4% in cycles). [Method and all results](docs/guide.md#measured)
 
 ## Packages
 
