@@ -193,9 +193,23 @@ static inline void clack_sha_blocks(uint32_t *state, const uint8_t *block, size_
 #endif
 
 /* Allocation and diagnostics */
+#ifdef __wasm__  /* as below, without what fills in a format: a small module has nothing else that needs it */
+void clack_panic(const char *msg, const char *file, int line) {
+    char digits[12], *at = digits + sizeof digits - 1;
+    unsigned n = line < 0 ? 0 : (unsigned)line;
+    *at = 0;
+    do *--at = (char)('0' + n % 10); while (n /= 10);
+    const char *const parts[] = {file ? file : "<unknown>", ":", at, ": panic: ", msg ? msg : "panic", "\n"};
+    for (size_t i = 0; i < sizeof parts / sizeof *parts; ++i) fputs(parts[i], stderr);
+    fflush(stderr);
+    if (clack_stop_ops) clack_stop_ops->panicked(parts[4]);
+    abort();
+}
+#else
 void clack_panic(const char *msg, const char *file, int line) {
     clack_panic_fmt(file, line, "%s", msg ? msg : "panic");
 }
+#endif
 
 static void say_panic(const char *file, int line, const char *fmt, va_list ap) {
     fprintf(stderr, "%s:%d: panic: ", file ? file : "<unknown>", line);
