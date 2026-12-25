@@ -602,7 +602,7 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     if (*want=='[' && got && !strncmp(got,"Vec",3) && (e->kind==EXPR_METHOD_CALL || e->kind==EXPR_CALL)) {  /* `5u64.to_be_bytes()` */
         const Expr *f=e->callee?e->callee:e->lhs,*on=e->kind==EXPR_METHOD_CALL?f:e->arg_count?e->args[0]:NULL; const char *n=e->kind==EXPR_METHOD_CALL?ename(e):f?ename((Expr *)f):NULL,*t=on?on->resolved_type:NULL;
         if (n && (strstr(n,"to_be_bytes") || strstr(n,"to_le_bytes") || strstr(n,"to_ne_bytes"))) {
-            char end[8]; while (t && *t=='&') t++;
+            char end[16]; while (t && *t=='&') t++;
             snprintf(end,sizeof(end),";%d]",eq(t,"f64")?8:eq(t,"f32")?4:int_width(t)/8);
             if (!strncmp(want,"[u8;",4) && eq(want+3,end)) return;
         }
