@@ -147,6 +147,7 @@ extern "C" {
     #[axiom] fn clack_std_task_drop(task: i64);
     #[axiom] fn clack_std_task_abort(task: i64);
     #[axiom] fn clack_std_task_over(task: i64) -> bool;
+    #[axiom] fn clack_std_task_stopped() -> bool;
     #[axiom] fn clack_std_sock_wait(h: i64, write: bool) -> i64;
     #[axiom] fn clack_std_sock_try(h: i64, b: &mut [u8], write: bool) -> i64;
     #[axiom] fn clack_std_sock_who(h: i64, out: &mut Vec<i64>) -> i64;
@@ -2519,7 +2520,9 @@ pub fn task__interval(every: Duration) -> Interval { task__interval_at(Instant::
 pub fn task__interval_at(start: Instant, every: Duration) -> Interval { if every.is_zero() { panic!("`period` must be non-zero."); } Interval { every: every, next: start, late: MissedTickBehavior::Burst } }
 impl Interval {
     pub fn tick(&mut self) -> Instant {
-        let at = self.next; task__sleep_until(at); let now = Instant::now(); let behind = now.saturating_duration_since(at);
+        let at = self.next; task__sleep_until(at); let now = Instant::now();
+        if now < at || clack_std_task_stopped() { return at; }
+        let behind = now.saturating_duration_since(at);
         self.next = if behind <= Duration::from_millis(5) { at + self.every } else { match self.late {
             MissedTickBehavior::Burst => at + self.every,
             MissedTickBehavior::Delay => now + self.every,
@@ -2643,26 +2646,60 @@ impl RuntimeBuilder {
     pub fn max_blocking_threads(&mut self, n: usize) -> &mut RuntimeBuilder { if n == 0 { panic!("Max blocking threads cannot be set to 0"); } self }
     pub fn thread_name<N: Into<String>>(&mut self, name: N) -> &mut RuntimeBuilder { self }
     pub fn thread_stack_size(&mut self, n: usize) -> &mut RuntimeBuilder { self }
-    pub fn build(&mut self) -> Result<Runtime, Error> { Ok(Runtime { tasks: 0 }) }
+    pub fn build(&mut self) -> Result<Runtime, Error> { Runtime::new() }
 }
-pub struct Runtime { tasks: i64 }
+pub struct Runtime { tasks: Arc<Mutex<Vec<AbortHandle>>> }
 impl Runtime {
-    pub fn new() -> Result<Runtime, Error> { Ok(Runtime { tasks: 0 }) }
+    pub fn new() -> Result<Runtime, Error> { Ok(Runtime { tasks: Arc::new(Mutex::new(Vec::new())) }) }
     pub fn block_on<T>(&self, done: T) -> T { done }
-    pub fn spawn<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { task }
-    pub fn spawn_blocking<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { task }
-    pub fn handle(&self) -> RuntimeHandle { RuntimeHandle { tasks: 0 } }
-    pub fn shutdown_background(self) {}
-    pub fn shutdown_timeout(self, d: Duration) {}
+    fn track__(&self, t: i64) {
+        if let Ok(mut list) = self.tasks.lock() {
+            let mut i: usize = 0;
+            while i < list.len() { if list[i].is_finished() { list.remove(i); } else { i += 1; } }
+            list.push(AbortHandle { t: clack_std_task_keep(t) });
+        }
+    }
+    fn abort_all__(&self) {
+        if let Ok(list) = self.tasks.lock() {
+            for i in 0..list.len() { list[i].abort(); }
+        }
+    }
+    pub fn spawn<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { self.track__(task.raw__()); task }
+    pub fn spawn_blocking<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { self.track__(task.raw__()); task }
+    pub fn handle(&self) -> RuntimeHandle { RuntimeHandle { tasks: self.tasks.clone() } }
+    pub fn shutdown_background(self) { self.abort_all__(); }
+    pub fn shutdown_timeout(self, d: Duration) {
+        self.abort_all__();
+        let end = Instant::now() + d;
+        loop {
+            let mut alive = false;
+            if let Ok(mut list) = self.tasks.lock() {
+                let mut i: usize = 0;
+                while i < list.len() { if list[i].is_finished() { list.remove(i); } else { i += 1; } }
+                alive = list.len() > 0;
+            }
+            if !alive || Instant::now() >= end { break; }
+            std::time::sleep_ms(1);
+        }
+    }
 }
-#[derive(Clone)]
-pub struct RuntimeHandle { tasks: i64 }
+impl Drop for Runtime { fn drop(&mut self) { self.abort_all__(); } }
+pub struct RuntimeHandle { tasks: Arc<Mutex<Vec<AbortHandle>>> }
 //@name std::task::runtime::Handle RuntimeHandle
+impl Clone for RuntimeHandle { fn clone(&self) -> RuntimeHandle { RuntimeHandle { tasks: self.tasks.clone() } } }
 impl RuntimeHandle {
-    pub fn current() -> RuntimeHandle { RuntimeHandle { tasks: 0 } }
+    pub fn current() -> RuntimeHandle { RuntimeHandle { tasks: Arc::new(Mutex::new(Vec::new())) } }
     pub fn block_on<T>(&self, done: T) -> T { done }
-    pub fn spawn<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { task }
-    pub fn spawn_blocking<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { task }
+    pub fn spawn<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> {
+        let t = task.raw__();
+        if let Ok(mut list) = self.tasks.lock() {
+            let mut i: usize = 0;
+            while i < list.len() { if list[i].is_finished() { list.remove(i); } else { i += 1; } }
+            list.push(AbortHandle { t: clack_std_task_keep(t) });
+        }
+        task
+    }
+    pub fn spawn_blocking<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { self.spawn(task) }
 }
 
 //@mod std::task

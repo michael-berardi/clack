@@ -178,6 +178,11 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - `std::thread::Builder::spawn` sets the thread name before returning, so `handle.thread().name()` sees it at once.
 - `std::http`: `save_to` marks its temporary file `FD_CLOEXEC`, `query` inserts before `#fragment`, duplicate response headers are preserved, raw `POST` no longer injects `application/x-www-form-urlencoded`, empty `PUT` sends `Content-Length: 0`, and `303 See Other` rewrites `PUT`, `PATCH` and `DELETE` to `GET`.
 - `broadcast::Receiver::recv` and `watch::Receiver::borrow` now call a user-defined `impl Clone`; low-level `sync::mutex_lock` panics on re-entrant deadlock instead of returning unlocked.
+- `tokio::time::Interval::tick()` no longer advances its schedule when cancelled in `timeout` or `select!`.
+- `tokio::runtime::Runtime` tracks tasks spawned on it and cancels them on `drop`, `shutdown_background` and `shutdown_timeout`.
+- `library/pty` can open a master/slave pair that keeps the slave descriptor open, passes custom `argv[0]`, preserves pixel dimensions and reports OS errno codes.
+- `library/unixsocket` `connect` waits for `POLLOUT` and checks `SO_ERROR` on `EINPROGRESS` instead of closing and recreating the socket.
+- `library/sysinfo` queries the per-process `KERN_PROCARGS2` buffer size on macOS instead of allocating `KERN_ARGMAX` (1 MiB) per call, and can read command line and environment together.
 
 ## v0.6.2 (2026-12-23)
 

@@ -800,6 +800,7 @@ void clack_std_seat_wait(int64_t ns) {
     if (stoppable) op_unwatch();
 }
 bool clack_std_task_over(int64_t t) { return atomic_load(&task_at(t)->done); }
+bool clack_std_task_stopped(void) { return clack_stopped(); }
 int64_t clack_std_bell_new(void) {
     Bell *b = clack_calloc(1, sizeof *b);
     if (pthread_mutex_init(&b->lock, NULL)) clack_fatal("cannot make a set of tasks");
@@ -1594,6 +1595,7 @@ void clack_task_abort(ClackTask t) { (void)t; }
 void clack_task_stop(ClackTask t) { (void)t; }
 bool clack_task_is_finished(ClackTask t) { return true; }
 bool clack_task_stopped(void) { return false; }
+bool clack_std_task_stopped(void) { return false; }
 int64_t clack_task_deadline_push(int64_t ms) { no_tasks(); }
 bool clack_task_deadline_pop(int64_t before) { no_tasks(); }
 void clack_task_select_begin(void) { no_tasks(); }

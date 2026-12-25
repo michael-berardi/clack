@@ -303,3 +303,147 @@ void clk_pty_pause(int64_t ms) {
     struct timespec t = {ms / 1000, (ms % 1000) * 1000000};
     nanosleep(&t, NULL);
 }
+
+/* Opens a master/slave pair with initial pixel dimensions; out receives [master, slave]. Returns 0 or -2 - errno. */
+int64_t clk_pty_open(int64_t rows, int64_t cols, int64_t xpixel, int64_t ypixel, ClackVec *out) {
+    if (!good_size(rows, cols) || !good_size(xpixel, ypixel)) return -2 - EINVAL;
+    int master = -1, slave = -1;
+    char name[128];
+    master = above(posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK));
+    if (master < 0 || grantpt(master) || unlockpt(master) || ptsname_r(master, name, sizeof name)) {
+        int e = errno;
+        if (master >= 0) close(master);
+        return -2 - (e ? e : EIO);
+    }
+    slave = above(open(name, O_RDWR | O_NOCTTY | O_CLOEXEC));
+    if (slave < 0) {
+        int e = errno;
+        close(master);
+        return -2 - (e ? e : EIO);
+    }
+    struct winsize size = {(unsigned short)rows, (unsigned short)cols, (unsigned short)xpixel, (unsigned short)ypixel};
+    if (ioctl(slave, TIOCSWINSZ, &size)) {
+        int e = errno;
+        close(slave);
+        close(master);
+        return -2 - (e ? e : EIO);
+    }
+    int64_t m = master, s = slave;
+    clack_vec_push_raw(out, &m);
+    clack_vec_push_raw(out, &s);
+    return 0;
+}
+
+/* Spawns a program on an existing slave descriptor without closing slave_fd in the parent.
+ * out receives [pid] on success, or [-2 - errno] on error when an OS errno is known. */
+ClackString clk_pty_spawn_on(int64_t slave_fd, const ClackString *program, const ClackString *arg0,
+                             const ClackVec *args, const ClackVec *set, const ClackVec *remove,
+                             bool clear, const ClackString *cwd, ClackVec *out) {
+    const ClackString *a = (const ClackString *)args->data;
+    const char *dir = cwd->len ? cwd->data : "";
+    if (slave_fd < 0) { int64_t code = -2 - EBADF; clack_vec_push_raw(out, &code); return clack_str_from_cstr("terminal is closed"); }
+    if (!program->len || memchr(program->data, 0, program->len)) {
+        int64_t code = -2 - EINVAL; clack_vec_push_raw(out, &code);
+        return clack_str_from_cstr("no program");
+    }
+    if ((arg0->len && memchr(arg0->data, 0, arg0->len)) || has_zero(args) || has_zero(set) ||
+        has_zero(remove) || (cwd->len && memchr(cwd->data, 0, cwd->len))) {
+        int64_t code = -2 - EINVAL; clack_vec_push_raw(out, &code);
+        return clack_str_from_cstr("an argument, a variable or the folder has a zero byte");
+    }
+    char **argv = calloc(args->len + 2, sizeof *argv);
+    char **env = make_env(set, remove, clear);
+    if (!argv || !env) {
+        free(argv); free(env);
+        int64_t code = -2 - ENOMEM; clack_vec_push_raw(out, &code);
+        return clack_str_from_cstr("out of memory");
+    }
+    argv[0] = arg0->len ? arg0->data : program->data;
+    for (size_t i = 0; i < args->len; ++i) argv[i + 1] = a[i].len ? a[i].data : "";
+    char *path = find_program(program->data, env, dir);
+    ClackString error = clack_str_new();
+    int report[2] = {-1, -1};
+    int err_code = 0;
+    if (!path) { err_code = errno ? errno : ENOENT; error = clack_str_fmt("cannot find program '%s'", program->data); goto done; }
+    if (pipe(report)) { err_code = errno; error = fail("cannot make a pipe"); goto done; }
+    for (int i = 0; i < 2; ++i) report[i] = above(report[i]);
+    if (report[0] < 0 || report[1] < 0 || fcntl(report[0], F_SETFD, FD_CLOEXEC) || fcntl(report[1], F_SETFD, FD_CLOEXEC)) {
+        err_code = errno; error = fail("cannot make a pipe"); goto done;
+    }
+    int top = past_open();
+    sigset_t all, before;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &before);
+    pid_t pid = fork();
+    if (pid) {
+        int e = errno;
+        pthread_sigmask(SIG_SETMASK, &before, NULL);
+        errno = e;
+    }
+    if (pid < 0) { err_code = errno; error = fail("cannot fork"); goto done; }
+    if (!pid) {
+        for (int s = 1; s < NSIG; ++s) signal(s, SIG_DFL);
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        if (setsid() >= 0 && !ioctl((int)slave_fd, TIOCSCTTY, 0) &&
+            dup2((int)slave_fd, 0) >= 0 && dup2((int)slave_fd, 1) >= 0 && dup2((int)slave_fd, 2) >= 0 &&
+            (!*dir || !chdir(dir))) {
+            for (int fd = 3; fd < top; ++fd) if (fd != report[1]) close(fd);
+            execve(path, argv, env);
+        }
+        int e = errno;
+        while (write(report[1], &e, sizeof e) < 0 && errno == EINTR) {}
+        _exit(127);
+    }
+    close(report[1]);
+    report[1] = -1;
+    int code = 0;
+    ssize_t n;
+    do { n = read(report[0], &code, sizeof code); } while (n < 0 && errno == EINTR);
+    if (n > 0) {
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        err_code = code;
+        error = clack_str_fmt("cannot run '%s' in '%s': %s", program->data, *dir ? dir : ".", strerror(code));
+    } else {
+        int64_t child = pid;
+        clack_vec_push_raw(out, &child);
+    }
+done:
+    if (error.len && err_code) {
+        int64_t neg = -2 - (int64_t)err_code;
+        clack_vec_push_raw(out, &neg);
+    }
+    if (report[0] >= 0) close(report[0]);
+    if (report[1] >= 0) close(report[1]);
+    free(path);
+    free(argv);
+    free(env);
+    return error;
+}
+
+int64_t clk_pty_resize_px(int64_t fd, int64_t rows, int64_t cols, int64_t xpixel, int64_t ypixel) {
+    if (!good_size(rows, cols) || !good_size(xpixel, ypixel)) return -2 - EINVAL;
+    if (fd < 0) return -2 - EBADF;
+    struct winsize size = {(unsigned short)rows, (unsigned short)cols, (unsigned short)xpixel, (unsigned short)ypixel};
+    return ioctl((int)fd, TIOCSWINSZ, &size) ? -2 - (int64_t)errno : 0;
+}
+
+int64_t clk_pty_size_px(int64_t fd, ClackVec *out) {
+    if (fd < 0) return -2 - EBADF;
+    struct winsize size;
+    if (ioctl((int)fd, TIOCGWINSZ, &size)) return -2 - (int64_t)errno;
+    int64_t vals[4] = {size.ws_row, size.ws_col, size.ws_xpixel, size.ws_ypixel};
+    for (int i = 0; i < 4; ++i) clack_vec_push_raw(out, &vals[i]);
+    return 0;
+}
+
+/* -1 still running, 0..255 exit code, 256 + signal, -2 - errno on error. */
+int64_t clk_pty_wait_raw(int64_t pid, bool block) {
+    int status;
+    pid_t got;
+    do { got = waitpid((pid_t)pid, &status, block ? 0 : WNOHANG); } while (got < 0 && errno == EINTR);
+    if (!got) return -1;
+    if (got < 0) return -2 - (int64_t)errno;
+    return WIFSIGNALED(status) ? 256 + WTERMSIG(status) : WEXITSTATUS(status);
+}

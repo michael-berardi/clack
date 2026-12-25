@@ -104,18 +104,24 @@ bool clk_si_cwd(int64_t pid, ClackVec *out) {
     return true;
 }
 
-/* Arguments (or environment), each ended by a zero byte. */
-bool clk_si_args(int64_t pid, bool environment, ClackVec *out) {
+static bool read_procargs(int64_t pid, ClackVec *cmd_out, ClackVec *env_out) {
     int mib[3] = {CTL_KERN, KERN_PROCARGS2, (int)pid};
+    if (!real_pid(pid)) return false;
     size_t size = 0;
-    int max_mib[2] = {CTL_KERN, KERN_ARGMAX};
-    int max = 0;
-    size_t len = sizeof max;
-    if (!real_pid(pid) || sysctl(max_mib, 2, &max, &len, NULL, 0) || max <= 0) return false;
-    char *buf = malloc((size_t)max);
-    if (!buf) return false;
-    size = (size_t)max;
-    if (sysctl(mib, 3, buf, &size, NULL, 0) || size < sizeof(int)) { free(buf); return false; }
+    char *buf = NULL;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (sysctl(mib, 3, NULL, &size, NULL, 0) || size < sizeof(int)) return false;
+        size_t cap = size + 64;
+        buf = malloc(cap);
+        if (!buf) return false;
+        size = cap;
+        if (!sysctl(mib, 3, buf, &size, NULL, 0)) break;
+        int e = errno;
+        free(buf);
+        buf = NULL;
+        if (e != ENOMEM) return false;
+    }
+    if (!buf || size < sizeof(int)) { free(buf); return false; }
     int argc;
     memcpy(&argc, buf, sizeof argc);
     char *p = buf + sizeof argc, *end = buf + size;
@@ -123,17 +129,26 @@ bool clk_si_args(int64_t pid, bool environment, ClackVec *out) {
     while (p < end && !*p) ++p;
     for (int i = 0; i < argc && p < end; ++i) {
         size_t n = strnlen(p, (size_t)(end - p));
-        if (!environment) { put(out, p, n); put(out, "", 1); }
+        if (cmd_out) { put(cmd_out, p, n); put(cmd_out, "", 1); }
         p += n + 1;
     }
-    while (environment && p < end && *p) {
+    while (env_out && p < end && *p) {
         size_t n = strnlen(p, (size_t)(end - p));
-        put(out, p, n);
-        put(out, "", 1);
+        put(env_out, p, n);
+        put(env_out, "", 1);
         p += n + 1;
     }
     free(buf);
     return true;
+}
+
+/* Arguments (or environment), each ended by a zero byte. */
+bool clk_si_args(int64_t pid, bool environment, ClackVec *out) {
+    return read_procargs(pid, environment ? NULL : out, environment ? out : NULL);
+}
+
+bool clk_si_args_both(int64_t pid, ClackVec *cmd_out, ClackVec *env_out) {
+    return read_procargs(pid, cmd_out, env_out);
 }
 
 /* total and available bytes */
@@ -303,6 +318,11 @@ bool clk_si_name(int64_t pid, ClackVec *out) {
 bool clk_si_exe(int64_t pid, ClackVec *out) { return link_of(pid, "exe", out); }
 bool clk_si_cwd(int64_t pid, ClackVec *out) { return link_of(pid, "cwd", out); }
 bool clk_si_args(int64_t pid, bool environment, ClackVec *out) { return file_of(pid, environment ? "environ" : "cmdline", out); }
+bool clk_si_args_both(int64_t pid, ClackVec *cmd_out, ClackVec *env_out) {
+    bool a = file_of(pid, "cmdline", cmd_out);
+    bool b = file_of(pid, "environ", env_out);
+    return a || b;
+}
 
 bool clk_si_memory(ClackVec *out) {
     char *text;
