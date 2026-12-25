@@ -1,8 +1,8 @@
 clack-package 1
 1010 README.md
-14912 c/sysinfo.c
+15569 c/sysinfo.c
 200 clack.toml
-10188 src/lib.clack
+11136 src/lib.clack
 
 # sysinfo
 
@@ -139,18 +139,24 @@ bool clk_si_cwd(int64_t pid, ClackVec *out) {
     return true;
 }
 
-/* Arguments (or environment), each ended by a zero byte. */
-bool clk_si_args(int64_t pid, bool environment, ClackVec *out) {
+static bool read_procargs(int64_t pid, ClackVec *cmd_out, ClackVec *env_out) {
     int mib[3] = {CTL_KERN, KERN_PROCARGS2, (int)pid};
+    if (!real_pid(pid)) return false;
     size_t size = 0;
-    int max_mib[2] = {CTL_KERN, KERN_ARGMAX};
-    int max = 0;
-    size_t len = sizeof max;
-    if (!real_pid(pid) || sysctl(max_mib, 2, &max, &len, NULL, 0) || max <= 0) return false;
-    char *buf = malloc((size_t)max);
-    if (!buf) return false;
-    size = (size_t)max;
-    if (sysctl(mib, 3, buf, &size, NULL, 0) || size < sizeof(int)) { free(buf); return false; }
+    char *buf = NULL;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (sysctl(mib, 3, NULL, &size, NULL, 0) || size < sizeof(int)) return false;
+        size_t cap = size + 64;
+        buf = malloc(cap);
+        if (!buf) return false;
+        size = cap;
+        if (!sysctl(mib, 3, buf, &size, NULL, 0)) break;
+        int e = errno;
+        free(buf);
+        buf = NULL;
+        if (e != ENOMEM) return false;
+    }
+    if (!buf || size < sizeof(int)) { free(buf); return false; }
     int argc;
     memcpy(&argc, buf, sizeof argc);
     char *p = buf + sizeof argc, *end = buf + size;
@@ -158,17 +164,26 @@ bool clk_si_args(int64_t pid, bool environment, ClackVec *out) {
     while (p < end && !*p) ++p;
     for (int i = 0; i < argc && p < end; ++i) {
         size_t n = strnlen(p, (size_t)(end - p));
-        if (!environment) { put(out, p, n); put(out, "", 1); }
+        if (cmd_out) { put(cmd_out, p, n); put(cmd_out, "", 1); }
         p += n + 1;
     }
-    while (environment && p < end && *p) {
+    while (env_out && p < end && *p) {
         size_t n = strnlen(p, (size_t)(end - p));
-        put(out, p, n);
-        put(out, "", 1);
+        put(env_out, p, n);
+        put(env_out, "", 1);
         p += n + 1;
     }
     free(buf);
     return true;
+}
+
+/* Arguments (or environment), each ended by a zero byte. */
+bool clk_si_args(int64_t pid, bool environment, ClackVec *out) {
+    return read_procargs(pid, environment ? NULL : out, environment ? out : NULL);
+}
+
+bool clk_si_args_both(int64_t pid, ClackVec *cmd_out, ClackVec *env_out) {
+    return read_procargs(pid, cmd_out, env_out);
 }
 
 /* total and available bytes */
@@ -338,6 +353,11 @@ bool clk_si_name(int64_t pid, ClackVec *out) {
 bool clk_si_exe(int64_t pid, ClackVec *out) { return link_of(pid, "exe", out); }
 bool clk_si_cwd(int64_t pid, ClackVec *out) { return link_of(pid, "cwd", out); }
 bool clk_si_args(int64_t pid, bool environment, ClackVec *out) { return file_of(pid, environment ? "environ" : "cmdline", out); }
+bool clk_si_args_both(int64_t pid, ClackVec *cmd_out, ClackVec *env_out) {
+    bool a = file_of(pid, "cmdline", cmd_out);
+    bool b = file_of(pid, "environ", env_out);
+    return a || b;
+}
 
 bool clk_si_memory(ClackVec *out) {
     char *text;
@@ -447,6 +467,8 @@ extern "C" {
     fn clk_si_cwd(pid: i64, out: &mut Vec<u8>) -> bool;
     #[axiom]
     fn clk_si_args(pid: i64, environment: bool, out: &mut Vec<u8>) -> bool;
+    #[axiom]
+    fn clk_si_args_both(pid: i64, cmd_out: &mut Vec<u8>, env_out: &mut Vec<u8>) -> bool;
     #[axiom]
     fn clk_si_memory(out: &mut Vec<i64>) -> bool;
     #[axiom]
@@ -604,6 +626,18 @@ pub fn command_line(pid: i64) -> Option<Vec<String>> {
 /// NAME=value entries as the process was started with them. macOS leaves them out for protected system programs.
 pub fn environment(pid: i64) -> Option<Vec<String>> {
     entries(pid, true)
+}
+
+/// Both the command line and environment from a single system query.
+pub fn command_line_and_environment(pid: i64) -> Option<(Vec<String>, Vec<String>)> {
+    let mut cmd_bytes: Vec<u8> = Vec::new();
+    let mut env_bytes: Vec<u8> = Vec::new();
+    if !unsafe {
+        clk_si_args_both(pid, &mut cmd_bytes, &mut env_bytes)
+    } {
+        return None;
+    }
+    Some((parts(&cmd_bytes), parts(&env_bytes)))
 }
 
 /// Sends a signal only if `pid` is still the process that started at `start_time`.
@@ -805,4 +839,18 @@ fn text_without_a_last_zero_byte() {
     let p = parts(&bytes);
     assert_eq!(p.len(), 3);
     assert_eq!(p[2], "bc");
+}
+
+#[test]
+fn command_line_and_environment_single_query() {
+    let me = current_pid();
+    let both = command_line_and_environment(me).unwrap();
+    let cmd = command_line(me).unwrap();
+    let env = environment(me).unwrap();
+    assert_eq!(both.0.len(), cmd.len());
+    assert_eq!(both.1.len(), env.len());
+    if cmd.len() > 0 {
+        assert_eq!(both.0[0], cmd[0]);
+    }
+    assert!(command_line_and_environment(-1).is_none());
 }
