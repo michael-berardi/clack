@@ -1,5 +1,8 @@
 """A small client of a language server: it talks JSON-RPC over the pipes of a child. Only the standard library."""
-import json, os, pathlib, queue, subprocess, threading, time
+import json, os, pathlib, queue, subprocess, sys, threading, time
+
+sys.setrecursionlimit(1 << 20)  # an answer about 20,000 nested calls is as deep, and Python before 3.12 counts that
+threading.stack_size(256 << 20)
 
 
 class Gone(Exception):
