@@ -2223,19 +2223,43 @@ static bool only_reads(CG *g,Item *fn,int i) {
     if (!(m->asked&bit)) { m->asked|=bit; if (reads_param(fn,m->f,i)) m->reads|=bit; }
     return m->reads&bit;
 }
-static bool holds_mut(CG *g,TypeExpr *t,int deep) {
-    if (!t) return false;
-    if (deep>8 || (t->kind==TY_REF && t->is_mut) || holds_mut(g,t->inner,deep+1)) return true;
-    for (int i=0;i<t->arg_count;i++) if (holds_mut(g,t->args[i],deep+1)) return true;
-    Item *it=t->kind==TY_NAMED?user_type(g,canon(g,t->name)):NULL;
-    if (t->kind==TY_NAMED && eq(canon(g,t->name),"Json")) return true;  /* `&Json` can change what it refers to */
-    if (!it) return false;
-    for (int i=0;i<it->field_count;i++) if (holds_mut(g,it->fields[i].type,deep+1)) return true;
-    for (int i=0;i<it->variant_count;i++) for (int j=0;j<it->variants[i].tuple_count;j++) if (holds_mut(g,it->variants[i].tuple_types[j],deep+1)) return true;
-    return false;
+/* How something of this type lets a function change what the caller has: through a `&mut` in it, or as a Json, where a `&` is enough. */
+enum { BY_MUT=1, BY_JSON=2 };
+typedef struct { const Item *of[64]; int n, by; } Changes;
+static void changes_by(CG *g,Changes *c,TypeExpr *t) {
+    if (!t || c->by==(BY_MUT|BY_JSON)) return;
+    if (t->kind==TY_REF && t->is_mut) c->by|=BY_MUT;
+    changes_by(g,c,t->inner);
+    for (int i=0;i<t->arg_count;i++) changes_by(g,c,t->args[i]);
+    if (t->kind!=TY_NAMED) return;
+    Text n=canon(g,t->name); if (eq(n,"Json")) { c->by|=BY_JSON; return; }
+    Item *it=user_type(g,n); if (!it) return;
+    for (int i=0;i<c->n;i++) if (c->of[i]==it) return;
+    if (c->n==64) { c->by=BY_MUT|BY_JSON; return; }
+    c->of[c->n++]=it;
+    for (int i=0;i<it->field_count;i++) changes_by(g,c,it->fields[i].type);
+    for (int i=0;i<it->variant_count;i++) {
+        for (int j=0;j<it->variants[i].tuple_count;j++) changes_by(g,c,it->variants[i].tuple_types[j]);
+        for (int j=0;j<it->variants[i].struct_field_count;j++) changes_by(g,c,it->variants[i].struct_fields[j].type);
+    }
 }
-/* What a function gets here lets it change something of the caller's. */
-static bool lets_change(CG *g,Param *p) { return (p->is_self && p->self_ref && p->self_mut) || holds_mut(g,p->type,0); }
+/* What a function gets lets it change something of the caller's. */
+static int lets_change(CG *g,Item *fn) {
+    Changes c={0};
+    for (int i=0;i<fn->param_count;i++) {
+        Param *p=&fn->params[i];
+        if (p->is_self && p->self_ref && p->self_mut) c.by|=BY_MUT;
+        changes_by(g,&c,p->is_self && !p->type?fn->target_ref:p->type);
+    }
+    return c.by;
+}
+/* A text that has a name here, or is a field of what has one (`items`: or an item of it): it is no part of a Json, whose texts
+ * are copied into a name, and the borrow checker refuses a call that is given it together with a `&mut` to it. */
+static bool named_here(Expr *e,bool items) {
+    while (e && ((e->kind==EXPR_UNARY && ((e->op==TOK_AMP && !e->is_mut_ref) || e->op==TOK_STAR)) || e->kind==EXPR_FIELD || (items && e->kind==EXPR_INDEX)))
+        e=e->kind==EXPR_UNARY?operand(e):e->lhs?e->lhs:e->callee;
+    return e && e->kind==EXPR_IDENT;
+}
 static Text symbol(CG *g,Item *fn,Text owner);
 static Item *function(CG *g,Text n);
 /* How a function with a `#[link_name]` takes a text, bytes or a callback: as C does. NULL where it takes what every function does. */
@@ -2333,8 +2357,7 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
     int skip=recv.code && fn->param_count?1:0;
     int count=skip+e->arg_count;
     Value *values=count?arena_alloc(&g->mem,sizeof(Value)*(size_t)count):NULL;
-    bool may_change=false;  /* this call can change something it is not given to keep, while it reads what it was given only to look at */
-    for (int i=0;i<fn->param_count;i++) may_change|=lets_change(g,&fn->params[i]);
+    int may_change=lets_change(g,fn);  /* this call can change something it is not given to keep, while it reads what it was given only to look at */
     if (skip) {
         Text t=param_type(g,&fn->params[0],owner);
         bool was=g->written; g->written=fn->gives_own;  /* `it.next()` gives what `it` refers to, and nothing of `it` */
@@ -2358,7 +2381,11 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
             continue;
         }
         bool looked=i+skip<fn->param_count && only_reads(g,fn,i+skip);
-        a->to_call=t && !strncmp(t,"&&",2) && a->kind==EXPR_UNARY && !may_keep_two(g,fn,owner,i+skip); values[i+skip]=reading(g,a,t,still_after(g,e,i) && !(looked && may_change));
+        a->to_call=t && !strncmp(t,"&&",2) && a->kind==EXPR_UNARY && !may_keep_two(g,fn,owner,i+skip); 
+        /* A text is copied for a call that may change it on the way, and for no other: a copy each time makes a loop over a long one slow. */
+        bool lent=looked && given_text(&fn->params[i+skip]),safe=looked && may_change && eq(t,"String") && (lent || !(may_change&BY_MUT)) && named_here(a,!(may_change&BY_JSON));
+        values[i+skip]=reading(g,a,t,still_after(g,e,i) && (!(looked && may_change) || safe));
+        if (safe && may_change&BY_JSON && values[i+skip].seen && !values[i+skip].param && !values[i+skip].movable) values[i+skip]=copy(g,values[i+skip]);
     }
     Text *back=arena_alloc(&g->mem,sizeof(*back)*(size_t)(count+1)),*into=arena_alloc(&g->mem,sizeof(*into)*(size_t)(count+1)); TypeExpr **whose=arena_alloc(&g->mem,sizeof(*whose)*(size_t)(count+1)); int backs=0;  /* what C wrote, see in_c_form */
     /* Delay transfer until all arguments have succeeded (a later ? may exit). */
@@ -4682,6 +4709,7 @@ static Value branch(CG *g,Expr *e,Text want) {
         else {
             bool ours=*x.type!='&' && in_reach(x);
             x=deref(g,x);
+            if (starts(x.code,"clack_json_text(")) x=copy(g,x);  /* the text of a Json has no place of its own to be looked at, and an arm may change the Json */
             if (!x.movable && ours && one_only(g,x.type) && takes_part(e)) x.movable=true;  /* a part that gets a name is taken out where it is; the rest stays there, and ends when the variable does */
             if (e->window && cond->claimed && !eq(x.type,"String") && !views_another(g,x)) claimed(g,cond,x);  /* a text is itself what a `&str` is here (views.h) */
             if (e->window && !x.fixed && !x.movable) { unsigned char seen=x.seen; x=val(x.type,fmt(g,"(*%s)",local_at(g,x))); x.seen=seen; }
