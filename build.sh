@@ -9,7 +9,7 @@ CFLAGS="${CFLAGS:--O2 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-unused-f
 LDFLAGS="${LDFLAGS:--lm -pthread}"
 
 SRCS=(common diag lexer macro parser closures sema generic mir verify codegen_c cas driver macho elf embed package fetch main)
-RUNTIME=(rt http net thread ml std)
+RUNTIME=(rt sim http net thread ml std)
 
 echo "[clack] building stage-0 compiler with $CC..."
 t0=$(python3 -c 'import time; print(int(time.time()*1000))' 2>/dev/null || echo 0)
@@ -33,7 +33,7 @@ cp "$ROOT"/runtime/clack_* "$OBJ/runtime/"
 # compiler, and compiled when a program uses it: only such a program needs them, not Clack.
 READY=("${RUNTIME[@]}")
 if ! echo '#include <curl/curl.h>' | "$CC" -E -x c - >/dev/null 2>&1; then
-  READY=(rt net thread ml std); : > "$OBJ/runtime/clack_http.o"; : > "$OBJ/runtime/libclack_http.a"
+  READY=(rt sim net thread ml std); : > "$OBJ/runtime/clack_http.o"; : > "$OBJ/runtime/libclack_http.a"
 fi
 for r in "${READY[@]}"; do
   "$CC" "${RTFLAGS[@]}" ${RTCORE[@]+"${RTCORE[@]}"} -pthread -c "$ROOT/runtime/clack_$r.c" -o "$OBJ/runtime/clack_$r.o" & pids+=($!)

@@ -96,6 +96,7 @@ typedef struct {
     bool whole; /* the postconditions still read the parameters: nothing is moved out of a variable */
     bool dead;  /* after a `return` or `break`: nothing from here to the end of this C block is reached */
     struct OwnName *owned; size_t owned_cap;  /* the names of all methods of the program's types */
+    bool sim;       /* a test program with simulated tests: sim_glue.h */
     bool own_glue;  /* some type has a `drop` or a `clone` of its own */
     bool tasks;     /* a panic may end a task and not the program */
     int keeps;      /* how many ClackKept this function has */
@@ -2365,6 +2366,7 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
         args=join_arg(g,args,v.code);
     }
     g->calls=true;
+    if (g->sim && fn->is_extern_c && !fn->body && !starts(last(fn->name),"clack_")) line(g,"clack_sim_c_call(%s);",quote(g,fn->link_name?fn->link_name:last(fn->name)));
     if (backs) {
         Value r=tmp(g,ret_type(g,fn,owner),empty(ret_type(g,fn,owner))?NULL:fmt(g,"%s(%s)",symbol(g,fn,owner),args));
         if (empty(r.type)) line(g,"%s(%s);",symbol(g,fn,owner),args);
@@ -4212,6 +4214,7 @@ static bool lasts_on(CG *g,Expr *init,Value rhs,Drop *before) {
 }
 /* What a function gives is never the address of a variable of its own. The borrow checker refuses the programs that ask for it; this
  * is for a copy that was made here of what the program only refers to. */
+static void simulated_line(CG *g,Span s);
 static void stays_here(CG *g,Value x,Expr *e) {
     if (!x.code || !x.type || *x.type!='&' || strncmp(x.code,"&(",2)) return;
     size_t n=strlen(x.code); if (strncmp(x.code+2,"cl_t",4) && strncmp(x.code+2,"v_",2)) return;
@@ -4228,7 +4231,7 @@ static Value block(CG *g,Expr *e,Text expected) {
     Value tail=unit();
     for (int i=0;i<e->stmt_count;i++) {
         Stmt *st=e->stmts[i];
-        directive(g,st->span);
+        directive(g,st->span); simulated_line(g,st->span);
         if (st->kind==STMT_LET && st->let_init && st->let_init->kind==EXPR_CLOSURE) continue;
         Drop *first=g->drops; Binding *known_before=g->vars,*made=NULL; bool alone=false;
         if (st->kind==STMT_LET) {
@@ -4285,7 +4288,7 @@ static Value block(CG *g,Expr *e,Text expected) {
     }
     Expr *end=e->tail_expr?e->tail_expr:e->kind==EXPR_UNSAFE?operand(e):NULL;
     if (end) {
-        directive(g,end->span); tail=text_out(g,e,end,&expected);
+        directive(g,end->span); simulated_line(g,end->span); tail=text_out(g,e,end,&expected);
         /* A name that stands for a part of something ends here, and with it the promise that the something does not change. */
         if (tail.seen && managed(g,tail.type) && g->vars!=scope && e!=g->fn->body && !(tail.seen>1 && expected && *expected=='&')) tail=copy(g,tail);
         if (end->kind==EXPR_IDENT) for (Binding *b=g->vars;b && b!=scope;b=b->next) {
@@ -6046,6 +6049,7 @@ static bool attr(Item *it,Text n) {
     for (int i=0;i<it->attr_count;i++) if (eq(it->attrs[i].name,n)) return true;
     return false;
 }
+#include "sim_glue.h"
 static void exit_status(CG *g,Item *fn,bool test) {
     Text t=ret_type(g,fn,NULL),name=symbol(g,fn,NULL);
     if (empty(t)) { line(g,"%s();",name); line(g,"return 0;"); }
@@ -6062,6 +6066,25 @@ static void exit_status(CG *g,Item *fn,bool test) {
         line(g,"return 0;");
     } else line(g,"return (int)%s();",name);
 }
+static Text test_name(CG *g,Item *fn) { return fn->module?fmt(g,"%s::%s",fn->module,fn->source_name?fn->source_name:fn->name):fn->source_name?fn->source_name:fn->name; }
+static Text panics_with(CG *g,Item *fn) {
+    Text panics="NULL";
+    for (int k=0;k<fn->attr_count;k++) if (eq(fn->attrs[k].name,"should_panic")) {
+        Text said=fn->attrs[k].arg;
+        panics=quote(g,!said?"":starts(said,"expected=")?said+9:said);
+    }
+    return panics;
+}
+/* Each simulated test in a function of its own: what comes after it is not the end of the process yet. */
+static void simulated_tests(CG *g) {
+    int count=0;
+    for (int i=0;i<g->p->fn_count;i++) {
+        Item *fn=g->p->all_fns[i];
+        if (fn->package || (!fn->is_test && !attr(fn,"test"))) continue;
+        if (simulation(g,fn,NULL)) { line(g,"static int cl_sim_test%d(void) {",count); g->indent++; exit_status(g,fn,true); g->indent--; line(g,"}"); }
+        count++;
+    }
+}
 static void test_runner(CG *g) {
     /* The runtime's panic is noreturn. Run tests in isolated children so even
      * bounds/overflow traps count as failures and cannot corrupt JSON output. */
@@ -6072,7 +6095,12 @@ static void test_runner(CG *g) {
         Item *fn=g->p->all_fns[i];
         if (fn->package || (!fn->is_test && !attr(fn,"test"))) continue;
         line(g,"case %d: {",count++); g->indent++;
-        exit_status(g,fn,true);
+        int schedules,how=g->sim?simulation(g,fn,&schedules):0;
+        if (how) {
+            Text panics=panics_with(g,fn);
+            line(g,"int over = clack_sim_test(%s, %d, %d, %s);",quote(g,test_name(g,fn)),how,schedules,panics);
+            line(g,"return over >= 0 ? over : clack_sim_over(cl_sim_test%d());",count-1);
+        } else exit_status(g,fn,true);
         g->indent--; line(g,"}");
     }
     line(g,"default: return 2;");
@@ -6080,25 +6108,22 @@ static void test_runner(CG *g) {
     line(g,"static const char *const names[] = {"); g->indent++;
     for (int i=0;i<g->p->fn_count;i++) {
         Item *fn=g->p->all_fns[i];
-        if (!fn->package && (fn->is_test || attr(fn,"test"))) line(g,"%s,",quote(g,fn->module?fmt(g,"%s::%s",fn->module,fn->source_name?fn->source_name:fn->name):fn->source_name?fn->source_name:fn->name));
+        if (!fn->package && (fn->is_test || attr(fn,"test"))) line(g,"%s,",quote(g,test_name(g,fn)));
     }
     line(g,"NULL"); g->indent--; line(g,"};");
     /* `#[ignore]` is not run; `#[should_panic]` passes when the test ends with a panic, with the `expected` text in it if one is given. */
-    line(g,"static const struct { bool ignored; const char *panics; } marks[] = {"); g->indent++;
+    line(g,g->sim?"static const struct { bool ignored; const char *panics; bool simulated; } marks[] = {":"static const struct { bool ignored; const char *panics; } marks[] = {"); g->indent++;
     for (int i=0;i<g->p->fn_count;i++) {
         Item *fn=g->p->all_fns[i];
         if (fn->package || (!fn->is_test && !attr(fn,"test"))) continue;
-        Text panics="NULL";
-        for (int k=0;k<fn->attr_count;k++) if (eq(fn->attrs[k].name,"should_panic")) {
-            Text said=fn->attrs[k].arg;
-            panics=quote(g,!said?"":starts(said,"expected=")?said+9:said);
-        }
-        line(g,"{ %s, %s },",attr(fn,"ignore")?"true":"false",panics);
+        line(g,g->sim && simulation(NULL,fn,NULL)?"{ %s, %s, true },":"{ %s, %s },",attr(fn,"ignore")?"true":"false",panics_with(g,fn));
     }
     line(g,"{ false, NULL }"); g->indent--; line(g,"};");
     sb_push_str(g->out,
         "    const char *mode = getenv(\"CLACK_TEST_JSON\");\n"
-        "    bool json = mode && !strcmp(mode, \"1\");\n"
+        "    bool json = mode && !strcmp(mode, \"1\");\n");
+    if (g->sim) sb_push_str(g->out,"    bool searched = clack_sim_args(&argc, argv);\n");
+    sb_push_str(g->out,
         "    ClackTestArgs asked = clack_test_args(argc, argv);\n"
         "    if (asked.bad) return 2;\n"
         "    json |= asked.json;\n"
@@ -6106,7 +6131,9 @@ static void test_runner(CG *g) {
         "    if (json) printf(\"{\\\"schema_version\\\":\\\"" CLACK_SCHEMA_VERSION "\\\",\\\"tests\\\":[\");\n"
         "    for (int i = 0; names[i]; ++i) {\n"
         "        int take = clack_test_takes(&asked, names[i], marks[i].ignored);\n"
-        "        if (!take) continue;\n"
+        "        if (!take) continue;\n");
+    if (g->sim) sb_push_str(g->out,"        if (!clack_sim_takes(names[i])) continue;\n");
+    sb_push_str(g->out,
         "        if (asked.list) { if (!json) printf(\"%s: test\\n\", names[i]); continue; }\n"
         "        if (take == 2) {\n"
         "            ++ignored;\n"
@@ -6135,7 +6162,9 @@ static void test_runner(CG *g) {
         "                   shown++ ? \",\" : \"\", names[i], ok ? \"PASS\" : \"FAIL\", ns);\n"
         "        } else {\n"
         "            printf(\"%s %s (%lld ns)\\n\", ok ? \"PASS\" : \"FAIL\", names[i], ns);\n"
-        "            if ((!ok || asked.loud) && r.stdout_str.len) clack_io_print(r.stdout_str);\n"
+        "            if ((!ok || asked.loud) && r.stdout_str.len) clack_io_print(r.stdout_str);\n");
+    if (g->sim) sb_push_str(g->out,"            else if (searched && marks[i].simulated) clack_io_print(r.stdout_str);\n");
+    sb_push_str(g->out,
         "            clack_io_flush();  /* in order, and what is slow or hangs is seen at once */\n"
         "            if ((!ok || asked.loud) && r.stderr_str.len) clack_io_eprintln(r.stderr_str);\n"
         "        }\n"
@@ -6180,6 +6209,7 @@ static void entry(CG *g) {
         if (!g->opt->emit_c_header) error(g,(Span){0},"binary requires a main function");
         return;
     }
+    if (g->sim) simulated_tests(g);
     line(g,"int main(int argc, char **argv) {"); g->indent++;
     line(g,"clack_rt_init(argc, argv);");
     if (g->opt->emit_test_runner) test_runner(g);
@@ -6233,6 +6263,7 @@ static void generate(CG *g,StrBuf *out,bool header) {
     StrBuf *sections[]={&g->forwards,&g->types,&g->protos,&g->helpers,&g->body};
     for (int i=0;i<5;i++) {
         StrBuf *s=sections[i];
+        if (i==3 && g->sim && !header) simulated_calls(g,out);
         if (i==4 && !header && g->opt->units && !loose && !g->failed && s->len) divide(g,v,names,n,out->data,s->data+last_lines,s->len-last_lines);
         if (s->len) { sb_push_char(out,'\n'); sb_push_len(out,s->data,s->len); }
         sb_free(s); *s=(StrBuf){0};
@@ -6248,6 +6279,8 @@ bool clack_codegen_c(const SemaProgram *sema,const MirProgram *mir,
     for (int i=0;i<sema->struct_count;i++) g.own_glue|=sema->all_structs[i]->on_drop || sema->all_structs[i]->on_clone;
     for (int i=0;i<sema->enum_count;i++) g.own_glue|=sema->all_enums[i]->on_drop || sema->all_enums[i]->on_clone;
     for (int i=0;mir && i<mir->func_count && !g.tasks;i++) g.tasks=starts(mir->funcs[i].name,"cl_task");
+    for (int i=0;g.opt->emit_test_runner && i<sema->fn_count && !g.sim;i++) if (!sema->all_fns[i]->package && sema->all_fns[i]->is_test) for (int k=0;k<sema->all_fns[i]->attr_count;k++)
+        g.sim|=sema->all_fns[i]->attrs[k].arg && ((eq(sema->all_fns[i]->attrs[k].name,"test") && *sema->all_fns[i]->attrs[k].arg) || strstr(sema->all_fns[i]->attrs[k].arg,"start_paused"));
     arena_init(&g.mem);
     if (out_c) generate(&g,out_c,false);
     if (out_h && g.opt->emit_c_header) generate(&g,out_h,true);

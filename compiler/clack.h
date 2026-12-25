@@ -1102,8 +1102,8 @@ bool clack_cas_ensure_runtime(const char *rt_dir, const char *cc,
 /* Optional runtime modules. The core archive (libclack_rt.a) stays free of
  * sockets, threads and libcurl; each module below is its own lazily built
  * CAS archive, linked only into programs whose generated C references it. */
-enum { CLACK_RT_MOD_HTTP = 1u, CLACK_RT_MOD_NET = 2u, CLACK_RT_MOD_THREAD = 4u, CLACK_RT_MOD_ML = 8u, CLACK_RT_MOD_STD = 16u, CLACK_RT_MOD_COUNT = 5 };
-const char *clack_runtime_mod_name(int index);       /* "http", "net", "thread", "ml", "std" */
+enum { CLACK_RT_MOD_SIM = 1u, CLACK_RT_MOD_HTTP = 2u, CLACK_RT_MOD_NET = 4u, CLACK_RT_MOD_THREAD = 8u, CLACK_RT_MOD_ML = 16u, CLACK_RT_MOD_STD = 32u, CLACK_RT_MOD_COUNT = 6 };
+const char *clack_runtime_mod_name(int index);       /* "sim", "http", "net", "thread", "ml", "std" */
 unsigned clack_runtime_mods_used(const char *c_text); /* CLACK_RT_MOD_* bit set */
 /* core_lib_path is the archive returned by clack_cas_ensure_runtime; the
  * module is compiled against the header published beside it. out_deps
