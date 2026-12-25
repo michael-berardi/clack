@@ -9,8 +9,11 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/clack-wasm.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
 export CLACK_CACHE_DIR="$tmp/cache"
 fail() { echo "wasm: $*" >&2; exit 1; }
 
-# Without the tools the message says what to install.
 cd "$tmp"
+# The functions over the bits of a number, natively; below also in WebAssembly.
+"$clack" run "$root/tests/trust/bits.cl" | cmp -s - "$root/tests/trust/bits.txt" || fail "bits of numbers, natively"
+
+# Without the tools the message says what to install.
 printf '#[no_mangle] pub extern "C" fn two() -> i32 { 2 }\n' > two.cl
 if CLACK_WASM_CC=/nowhere/clang "$clack" build --target wasm32-unknown-unknown two.cl -o two.wasm 2> why; then fail "built without a compiler"; fi
 grep -q 'CLACK_WASM_CC names `/nowhere/clang`' why || { cat why >&2; fail "no reason"; }
