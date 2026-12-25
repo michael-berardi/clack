@@ -135,6 +135,18 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - A build was answered from the cache after a file read by `include_str!` had changed.
 - Two functions with a `use std::{..}` each were refused when the two lists ended alike.
 - `clack cache gc` during a build could take away the runtime that the build was about to link (`no such file or directory: ..libclack_rt.a`). It waits for the builds that use the cache now, and leaves the programs that `clack run` has started.
+- An `Arc` wrapping a channel end or a `Semaphore` no longer races across tasks or frees the end early when one task panics.
+- Awaiting `tx.closed()` on a bounded `std::task::mpsc` channel no longer blocks `tx.send()` or steals wake-ups from waiting senders.
+- A cancelled or timed-out `std::task::Mutex` or `RwLock` lock never hands out an unlocked guard; `blocking_lock` waits until it holds the lock.
+- `std::sync::mpsc::Receiver::into_iter()` and `for x in rx` keep buffered messages while the iterator lives and close the channel when the iterator drops.
+- A panic while initializing a `LazyLock` or lazy `static` now poisons it instead of hanging later threads forever; `OnceLock` retries after a panic, as in Rust.
+- `Condvar::wait` and `wait_timeout` keep `Mutex` poisoning active if the thread panics after waking.
+- `std::sync::mpsc::sync_channel(0)` now follows rendezvous rules: `try_send` returns `Full` with no waiting receiver, and `send` returns `Err` if the receiver drops.
+- `RwLock::read()` and `std::task::RwLock::read()` return read-only guard types that refuse writes through them.
+- `TcpStream` and `UnixStream` `set_read_timeout` and `set_write_timeout` reject `Some(Duration::ZERO)` with `InvalidInput` and saturate large durations, as in Rust.
+- `std::thread::Builder::spawn` sets the thread name before returning, so `handle.thread().name()` sees it at once.
+- `std::http`: `save_to` marks its temporary file `FD_CLOEXEC` (and macOS `posix_spawn` closes inherited descriptors by default), `query` inserts before `#fragment`, duplicate response headers are preserved, raw `POST` no longer injects `application/x-www-form-urlencoded`, empty `PUT` sends `Content-Length: 0`, and `303 See Other` rewrites `PUT`, `PATCH` and `DELETE` to `GET`.
+- `broadcast::Receiver::recv` and `watch::Receiver::borrow` now call a user-defined `impl Clone`; low-level `sync::mutex_lock` panics on re-entrant deadlock instead of returning unlocked.
 
 ## v0.6.2 (2026-12-23)
 

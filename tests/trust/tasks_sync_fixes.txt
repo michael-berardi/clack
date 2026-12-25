@@ -1,0 +1,7 @@
+1_arc_sem: avail=4 sum=13 errs=1
+1_arc_tx: [0, 2, 3, 4]
+2_mpsc_closed: 10 20 sent20 closed
+3_mutex: true false true false false false 10 42
+3_rwlock: true false true false 5
+17_reentrant: true
+18_clone: 101 hi 102 lo 15 17

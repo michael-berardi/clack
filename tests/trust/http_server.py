@@ -24,8 +24,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = json.dumps({"method": self.command, "path": self.path, "body": sent,
                                "auth": seen.get("authorization", ""), "agent": seen.get("user-agent", ""),
                                "type": seen.get("content-type", ""), "extra": seen.get("x-extra", ""),
-                               "cookie": seen.get("cookie", "")}).encode()
-            self.reply(200, body, [("Content-Type", "application/json"), ("X-Reply", "yes")])
+                               "cookie": seen.get("cookie", ""), "length": seen.get("content-length", "")}).encode()
+            self.reply(200, body, [("Content-Type", "application/json"), ("X-Reply", "yes"), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")])
         elif path == "/missing":
             self.reply(404, b"nothing here")
         elif path == "/slow":
@@ -33,6 +33,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(200, b"late")
         elif path == "/hop":
             self.reply(302, headers=[("Location", "/echo")])
+        elif path == "/see":
+            self.reply(303, headers=[("Location", "/echo")])
         elif path == "/away":  # the same server under another host name
             self.reply(302, headers=[("Location", "http://localhost:%d/echo" % self.server.server_port)])
         elif path == "/file":

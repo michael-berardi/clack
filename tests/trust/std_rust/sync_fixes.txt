@@ -1,0 +1,14 @@
+4_block: alive=true got=[10, 20, 30]
+4_break: first=10 send_ok=false
+4_borrow_iter: true true 3
+5_lazy: true true true true ok=42
+6_wait: poisoned=true lock_err=true
+6_wait_timeout: poisoned=true lock_err=true
+7_try_send: no_waiter_full=true with_waiter_ok=true got=7
+7_send_drop: err=true
+8_oncelock: panicked=true val=42 set_err=true
+13_timeouts: true true true true true true true
+14_builder_name: 20/20
+15_read: len=2 first=1
+15_after_write: [1, 2, 3]
+15_inner_mut: 15
