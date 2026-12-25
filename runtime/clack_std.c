@@ -576,7 +576,7 @@ int64_t clack_std_fd_set(int64_t h, int64_t what, int64_t a, int64_t b) {
         if (sets & 2) t[0] = at_ns(b);
         r = futimens(fd, t);
     }
-    if (what == 3) AGAIN(r, flock(fd, a == 0 ? LOCK_EX : a == 1 ? LOCK_SH : LOCK_UN));
+    if (what == 3) AGAIN(r, flock(fd, (a == 0 ? LOCK_EX : a == 1 ? LOCK_SH : LOCK_UN) | (b ? LOCK_NB : 0)));
     return r < 0 ? FAIL : 0;
 }
 

@@ -1230,6 +1230,9 @@ impl File {
     pub fn lock(&self) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 3, 0, 0)) }
     pub fn lock_shared(&self) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 3, 1, 0)) }
     pub fn unlock(&self) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 3, 2, 0)) }
+    /* The error of one that is held elsewhere has the kind WouldBlock; Rust has an enum of its own for it. */
+    pub fn try_lock(&self) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 3, 0, 1)) }
+    pub fn try_lock_shared(&self) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 3, 1, 1)) }
     pub fn sync_all(&self) -> Result<(), Error> { std__done(clack_std_fd_sync(self.h, 0)) }
     pub fn sync_data(&self) -> Result<(), Error> { std__done(clack_std_fd_sync(self.h, 1)) }
     pub fn try_clone(&self) -> Result<File, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(std__failed(h)) } else { Ok(File { h: h }) } }
