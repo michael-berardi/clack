@@ -11,6 +11,7 @@
 
 ### Fixed
 - **On Linux on x86-64, `String::from_utf8`, `CStr::to_str` and opening a TCP socket crashed.** arm64 was not affected.
+- On Linux on arm64, where the C compiler protects the stack, every program was linked by the system's linker, which made a first build three times as slow.
 - Simulated tests that use a `Condvar` failed on Linux on x86-64 with "cannot make a condition".
 - `struct K();` could not be made with `K()` or `Self()`.
 - `#![cfg(..)]` at the top of a file or module left its `extern "C"` functions in.

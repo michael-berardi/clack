@@ -212,14 +212,18 @@ echo "ok   $(wc -l < "$tmp/out" | tr -d ' ') checks of the calls"
 
 # ---- what C gives and is given by address: the same programs as with rustc
 printf 'int main(void){return 0;}\n' > "$tmp/t.c"; checked=""
+export HOME=$(python3 -I -c 'import os,pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')  # a program below compares them
 if "${CC:-cc}" -fsanitize=address "$tmp/t.c" -o "$tmp/t" 2>/dev/null && "$tmp/t" 2>/dev/null; then
   printf '#!/bin/sh\nexec %s "$@" -fsanitize=address -g\n' "${CC:-cc}" > "$tmp/cc-address"; chmod +x "$tmp/cc-address"; checked="$tmp/cc-address"
 fi
-for name in pointers structs hooks; do for cc in "" $checked; do
+for name in pointers structs hooks; do
+  # root may become another user
+  if [ "$(id -u)" = 0 ]; then sed 's/^Err(PermissionDenied)$/Ok(ExitStatus(unix_wait_status(0)))/' "$root/tests/trust/libc_$name.txt"; else cat "$root/tests/trust/libc_$name.txt"; fi > "$tmp/want"
+  for cc in "" $checked; do
   if [ "$(uname -s)" = Darwin ]; then cp "$root/tests/trust/libc_$name.cl" "$tmp/p/src/main.clack"; else sed 's/__error/__errno_location/' "$root/tests/trust/libc_$name.cl" > "$tmp/p/src/main.clack"; fi
   if [ -n "$cc" ]; then env CC="$cc" CLACK_LINKER=system CLACK_ROOT_DIR="$root" CLACK_CACHE_DIR="$tmp/cache-address" "$clack" build -o "$tmp/a" "$tmp/p" > "$tmp/log" 2>&1
   else "$clack" build -o "$tmp/a" "$tmp/p" > "$tmp/log" 2>&1; fi || { echo "FAIL build of $name"; cat "$tmp/log"; exit 1; }
-  ASAN_OPTIONS=detect_leaks=0 "$tmp/a" > "$tmp/out" 2> "$tmp/err" && diff "$root/tests/trust/libc_$name.txt" "$tmp/out" && ! grep -q Sanitizer "$tmp/err" || { echo "FAIL $name ${cc##*/}"; head -30 "$tmp/err"; exit 1; }
+  ASAN_OPTIONS=detect_leaks=0 "$tmp/a" > "$tmp/out" 2> "$tmp/err" && diff "$tmp/want" "$tmp/out" && ! grep -q Sanitizer "$tmp/err" || { echo "FAIL $name ${cc##*/}"; head -30 "$tmp/err"; exit 1; }
 done; echo "ok   libc_$name.cl"; done
 refused() {
   printf 'fn main() { %s }\n' "$1" > "$tmp/p/src/main.clack"
