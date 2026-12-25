@@ -45,6 +45,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(200, b"x" * 100000)
         elif path == "/empty":
             self.reply(200)
+        elif path == "/events":  # two at once, one later, and then nothing for long
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            self.wfile.write(b"event: a\ndata: 1\n\ndata: 2\r\ndata: 3\r\n\r\n"); self.wfile.flush()
+            time.sleep(0.5)
+            self.wfile.write("data: \u00fc\n\n".encode()); self.wfile.flush()
+            time.sleep(600)
+        elif path == "/short":  # less than it said
+            self.send_response(200); self.send_header("Content-Length", "10"); self.end_headers()
+            self.wfile.write(b"12345"); self.close_connection = True
         else:
             self.reply(400)
 

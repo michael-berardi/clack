@@ -17,6 +17,13 @@ if os.environ.get('THROWN_AWAY'):
     for tool in 'echo cat sleep env pwd true false'.split(): shutil.copy(exes.parent / 'tools.exe', f'/usr/bin/{tool}.exe')
 (disk / 'etc').mkdir(exist_ok=True); (disk / 'etc/hosts').write_text('127.0.0.1 localhost\n')
 
+def serve(folder):  # the server of test_http_send.sh; its two ports
+    cert, key = folder / 'cert', folder / 'key'
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:secp384r1', '-nodes', '-days', '1', '-subj', '/CN=127.0.0.1',
+                    '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', str(key), '-out', str(cert)], check=True, stderr=subprocess.DEVNULL)
+    server = subprocess.Popen([sys.executable, str(root / 'tests/trust/http_server.py'), str(cert), str(key)], stdout=subprocess.PIPE, text=True)
+    return server, server.stdout.readline().split()
+
 def one(exe):
     name = exe.stem.replace('+', '/')
     base = root / 'tests/trust' / name
@@ -25,8 +32,13 @@ def one(exe):
     want = (own if own.exists() else pathlib.Path(str(base) + '.txt')).read_text()
     with tempfile.TemporaryDirectory(dir=disk) as folder:
         args = ['.', '47123'] if name.startswith(('tasks', 'runtime_clack')) else []
+        server = None
+        if name in ('http_send', 'windows/web'):
+            server, args = serve(pathlib.Path(folder)); (pathlib.Path(folder) / 'run').mkdir(); args.append('run')
         try: r = subprocess.run(['wine', str(exe), *args], cwd=folder, input=STDIN.get(name, b''), capture_output=True, timeout=240)
         except subprocess.TimeoutExpired: return name, '    took more than 240 s'
+        finally:
+            if server: server.kill(); server.wait()
     out, err = r.stdout.decode('utf-8', 'replace'), r.stderr.decode('utf-8', 'replace')
     for short, long in WORDS.items(): out = out.replace(short, long)
     if out == want or out + err == want: return name, None

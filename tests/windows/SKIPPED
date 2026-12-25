@@ -28,5 +28,3 @@ trust/simulated/races
 trust/simulated/whole
 # -- three billion rounds: too slow in an emulated processor
 trust/like_rust/numbers_at_the_edge_of_a_loop
-# -- needs libcurl's server test (see test_http_send.sh)
-trust/http_send

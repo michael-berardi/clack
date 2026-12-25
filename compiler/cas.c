@@ -818,7 +818,7 @@ static const char *runtime_dir_stem(const char *name) {
 }
 
 /* What the sources include besides, for Windows alone. */
-static const char *const win_headers[] = {"clack_win.h", "clack_win_rt.h", "clack_win_std.h"};
+static const char *const win_headers[] = {"clack_win.h", "clack_win_rt.h", "clack_win_std.h", "clack_win_http.h"};
 enum { WIN_HEADERS = sizeof(win_headers) / sizeof(*win_headers) };
 
 /* Compile exactly the bytes hashed, including the header. Publish both as one
