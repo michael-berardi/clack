@@ -2,7 +2,7 @@ clack-package 1
 1735 README.md
 2784 c/crypto.c
 230 clack.toml
-10450 src/lib.clack
+10525 src/lib.clack
 
 # syscrypto
 
@@ -136,6 +136,9 @@ license = "Apache-2.0"
 
 [build]
 macos_c_sources = ["c/crypto.c"]
+#[cfg(not(target_os = "macos"))]
+compile_error!("syscrypto needs macOS");
+
 extern "C" {
     #[axiom]
     fn clk_crypto_random(n: usize, out: &mut Vec<u8>) -> i32;

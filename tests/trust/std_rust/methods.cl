@@ -163,7 +163,7 @@ fn part_11() {
     println!("{:?}", 1.0f64.partial_cmp(&2.0));
     println!("{:?}", f64::NAN.max(1.0));
     println!("{:?}", 2.0f64.recip());
-    println!("{:?}", 27.0f64.cbrt());
+    println!("{:.3}", 27.0f64.cbrt());
     println!("{:?}", 1.0f64.is_infinite());
     println!("{:?}", (-0.0f64).is_sign_negative());
     println!("{:?}", vec![1, 2, 3].to_vec());

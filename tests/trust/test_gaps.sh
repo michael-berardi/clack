@@ -6,6 +6,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 clack="${CLACK:-${1:-$root/build/clack}}"; dir=$root/tests/trust/gaps
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/clack-gaps.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}"  # Box::leak and a panic leave memory; Linux would count it
 export CLACK_CACHE_DIR="$tmp/cache"
 printf '#!/bin/sh\nexec cc -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer "$@"\n' > "$tmp/checked"; chmod +x "$tmp/checked"
 echo 'int main(void) { return 0; }' > "$tmp/a.c"; checks=0

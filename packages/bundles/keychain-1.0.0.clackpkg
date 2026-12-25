@@ -2,7 +2,7 @@ clack-package 1
 1962 README.md
 7297 c/keychain.c
 329 clack.toml
-9108 src/lib.clack
+9182 src/lib.clack
 
 # keychain
 
@@ -228,6 +228,9 @@ license = "Apache-2.0"
 macos_c_sources = ["c/keychain.c"]
 macos_frameworks = ["Security", "CoreFoundation"]
 c_flags = ["-Wno-deprecated-declarations"]
+#[cfg(not(target_os = "macos"))]
+compile_error!("keychain needs macOS");
+
 extern "C" {
     #[axiom]
     fn clk_keychain_get(own_file: bool, file: &str, service: &str, account: &str, out: &mut Vec<u8>) -> i32;
