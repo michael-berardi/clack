@@ -50,8 +50,7 @@ static void one_out(CG *g,Item *it,Text from,Text to) {
     }
     line(g,"clack_share_unseen(at);");
 }
-/* The body of `fn`, where it is one of these. */
-static bool one_body(CG *g,Item *fn,Text owner) {
+static bool one_written(CG *g,Item *fn,Text owner) {
     if (!g->p || (fn->span.file_id!=g->p->library_file && fn->span.file_id!=g->p->traits_file)) return false;
     Text n=last(fn->source_name?fn->source_name:fn->name); Item *it=owner?user_type(g,owner):NULL; int kind=one_kind(g,it);
     static Text const free_ones[]={"arc__inside__","arc__as_dyn__","weak__inside__","weak__as_dyn__",NULL}; bool conv=false;
@@ -102,5 +101,11 @@ static bool one_body(CG *g,Item *fn,Text owner) {
         line(g,whole?"out.is_ok = true;":"out.is_some = true;"); if (!empty(t)) one_out(g,it,a,whole?"out.ok":"out.val"); else line(g,"clack_share_unseen(at);");
         g->indent--; line(g,whole?"} else out.err = %s;":"}",a); line(g,"return out;"); return true;
     }
+    return false;
+}
+/* The body of `fn`, where it is one of these; otherwise nothing is written. */
+static bool one_body(CG *g,Item *fn,Text owner) {
+    size_t from=g->out->len; if (one_written(g,fn,owner)) return true;
+    if (g->out->data) g->out->data[g->out->len=from]=0;
     return false;
 }
