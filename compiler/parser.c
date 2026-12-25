@@ -2105,6 +2105,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         for (int i = 0; !built && built_ins[i]; ++i) built = !strcmp(built_ins[i], seg);
         if (!built && (m = clack_macro_used(p->arena, p->file, p->module->file_id, seg))) return expanded_expr(p, m, e->span);
         if (!strcmp(seg, "stringify") || !strcmp(seg, "cfg")) return raw_macro(p, e->span, *seg == 'c');
+        if (!strncmp(seg, "debug_assert_", 13)) e->debug_only = true;
         if (!strcmp(seg, "debug_assert_eq")) seg = "assert_eq", e->str_val = seg;
         if (!strcmp(seg, "debug_assert_ne")) seg = "assert_ne", e->str_val = seg;
         if (!strcmp(seg, "format_args")) seg = "format", e->str_val = seg;

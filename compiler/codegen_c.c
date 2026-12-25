@@ -3460,7 +3460,7 @@ static Value macro_call(CG *g,Expr *e,Text expected) {
         return name;
     }
     if (eq(n,"assert") || eq(n,"assert_eq") || eq(n,"assert_ne") || eq(n,"prove") || eq(n,"debug_assert")) {
-        if (eq(n,"debug_assert") && g->opt->release_mode) return unit();
+        if ((eq(n,"debug_assert") || e->debug_only) && g->opt->release_mode) return unit();
         int arity=eq(n,"assert_eq") || eq(n,"assert_ne")?2:1;
         if (e->arg_count<arity) { error(g,e->span,"not enough assertion arguments"); return unit(); }
         struct Sides both={0},*around=g->sides; g->sides=e->compares?&both:NULL; if (e->compares) mark_sides(e->args[0]);
