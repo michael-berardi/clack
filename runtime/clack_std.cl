@@ -2772,7 +2772,7 @@ struct Channel<T> { q: Mutex<Queue<T>>, filled: Condvar, emptied: Condvar }
 //@mod std::sync::mpsc
 pub struct Sender<T> { c: Arc<Channel<T>> }
 //@name std::sync::mpsc::SyncSender Sender
-pub struct Receiver<T> { c: Arc<Channel<T>> }
+pub struct Receiver<T> { c: Arc<Channel<T>>, active: bool }
 
 pub struct SendError<T> { value: T }
 impl<T> Display for SendError<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("sending on a closed channel") } }
@@ -2792,7 +2792,7 @@ impl<T> Debug for TrySendError<T> { fn fmt(&self, f: &mut Formatter) -> Result<(
 
 fn std__channel<T>(room: i64) -> (Sender<T>, Receiver<T>) {
     let c: Arc<Channel<T>> = Arc::new(Channel { q: Mutex::new(Queue { items: Vec::new(), head: 0, senders: 1, open: true, room: room, taken: 0 }), filled: Condvar::new(), emptied: Condvar::new() });
-    (Sender { c: c.clone() }, Receiver { c: c })
+    (Sender { c: c.clone() }, Receiver { c: c, active: true })
 }
 pub fn mpsc__channel<T>() -> (Sender<T>, Receiver<T>) { std__channel(-1) }
 pub fn mpsc__sync_channel<T>(room: usize) -> (Sender<T>, Receiver<T>) { std__channel(room as i64) }
@@ -2862,12 +2862,13 @@ impl<T> Receiver<T> {
             q = g;
         }
     }
-    pub fn iter(&self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: true } }
-    pub fn try_iter(&self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: false } }
-    pub fn into_iter(self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: true } }
+    pub fn iter(&self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: true, owned: false } }
+    pub fn try_iter(&self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: false, owned: false } }
+    pub fn into_iter(self) -> Incomes<T> { let mut me = self; me.active = false; Incomes { c: me.c.clone(), wait: true, owned: true } }
 }
-impl<T> Drop for Receiver<T> { fn drop(&mut self) { let mut q = self.c.q.lock().unwrap(); q.open = false; q.items.clear(); q.head = 0; self.c.emptied.notify_all(); } }
-pub struct Incomes<T> { c: Arc<Channel<T>>, wait: bool }
+impl<T> Drop for Receiver<T> { fn drop(&mut self) { if self.active { let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner()); q.open = false; q.items.clear(); q.head = 0; self.c.emptied.notify_all(); } } }
+pub struct Incomes<T> { c: Arc<Channel<T>>, wait: bool, owned: bool }
+impl<T> Drop for Incomes<T> { fn drop(&mut self) { if self.owned { let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner()); q.open = false; q.items.clear(); q.head = 0; self.c.emptied.notify_all(); } } }
 impl<T> Iterator for Incomes<T> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
