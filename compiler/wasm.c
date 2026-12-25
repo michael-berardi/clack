@@ -98,7 +98,7 @@ void clack_wasm_missing(StrBuf *out) {
     const WasmTools *t = clack_wasm_tools();
     const char *own_cc = getenv("CLACK_WASM_CC"), *own_ld = getenv("CLACK_WASM_LD");
     if (!t->cc && own_cc && *own_cc) sb_printf(out, "CLACK_WASM_CC names `%s`, which is no clang that can compile for WebAssembly. ", own_cc);
-    else if (!t->cc) sb_push_str(out, "there is no C compiler that can compile for WebAssembly: that is a clang with the wasm32 backend, which Apple's clang and gcc do not have. ");
+    else if (!t->cc) sb_push_str(out, "there is no C compiler that can compile for WebAssembly: that is a clang with the wasm32 backend, which gcc and many of Apple's clangs do not have. ");
     if (!t->ld && own_ld && *own_ld) sb_printf(out, "CLACK_WASM_LD names `%s`, which is no wasm-ld. ", own_ld);
     else if (!t->ld) sb_push_str(out, "The linker wasm-ld is missing, which is part of LLD. ");
     sb_push_str(out, eq(clack_host_os(), "macos") ? "Install both with `brew install llvm lld`" :
@@ -194,6 +194,10 @@ bool clack_wasm_runtime(Arena *a, const char *root, const char *cc, const char *
     }
     for (size_t i = 0; i < COUNT(units); ++i) remove(text(a, "%s/clack_%s.c", tmp, units[i]));
     if (ok && !rename(tmp, dir)) return true;
+    if (ok && !runtime_there(a, dir)) {  /* a folder that something was taken out of: these are the same files */
+        size_t at = strlen(tmp);
+        for (int i = 0; i < n; ++i) rename(made[i], text(a, "%s%s", dir, made[i] + at));
+    }
     ok = ok && runtime_there(a, dir);  /* another build was first */
     while (n) remove(made[--n]);
     for (size_t i = 0; i < COUNT(folders); ++i) rmdir(text(a, "%s/%s", tmp, folders[i]));
@@ -281,7 +285,7 @@ static void follow(Look *l, Chunk *c, int file, unsigned line) {
             size_t n = (size_t)(s - from);
             const char *what = needs(l, from, n, &instead);
             if (what) { refuse(l, what, instead, file, line); continue; }
-            Chunk *to = n > 3 && !isdigit((unsigned char)*from) ? chunk_named(l, from, n) : NULL;
+            Chunk *to = !isdigit((unsigned char)*from) ? chunk_named(l, from, n) : NULL;
             if (to && !to->seen) follow(l, to, file, line);
         } else ++s;
     }
@@ -627,4 +631,50 @@ int clack_wasm_runner(Arena *a, const char *program, const char **argv) {
     } else fputs("clack: nothing on this computer runs a program for WASI: install wasmtime or Node.js, or name a program that does in CLACK_WASM_RUNNER\n", stderr);
     sb_free(&said);
     return n;
+}
+
+/* ---- running tests ----
+ * Natively the program with the tests starts itself once for each, so that one that panics is one that failed. A program for WASI can start
+ * nothing. So it is asked first which tests it would run, then each is run from here, and at last it is run as always and finds how they
+ * ended in files (clack_rt.c, clack_w_test_result). */
+static void set_env(const char *name, const char *value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) setenv(name, value, 1); else unsetenv(name);
+#endif
+}
+int clack_wasm_test(Arena *a, const char **argv, int n, bool verbose) {
+    char root[PATHS], dir[PATHS];
+    clack_cas_root(root, sizeof(root));
+    if (!*root || !clack_mkdir_p(root) || !clack_private_dir(root, dir, sizeof(dir))) { fputs("clack: no folder for what the tests say; check CLACK_CACHE_DIR\n", stderr); return 1; }
+    const char *asks = text(a, "%s/ask", dir, "");
+    StrBuf said = {0};
+    set_env("CLACK_TEST_RUNS", dir);
+    set_env("CLACK_TEST_ASK", "1");
+    clack_spawn(argv, &said, 2, verbose);
+    set_env("CLACK_TEST_ASK", NULL);
+    size_t len = 0;
+    char *list = clack_is_file(asks) ? clack_read_file_all(asks, &len) : NULL;
+    const char **one = arena_alloc(a, (size_t)(n + 3) * sizeof(*one));
+    memcpy(one, argv, (size_t)n * sizeof(*one));
+    one[n] = "--clack-test-id"; one[n + 2] = NULL;
+    StrBuf gone = {0};  /* the files to remove, each with a zero after it */
+    for (char *id = list ? strtok(list, "\n") : NULL; id; id = strtok(NULL, "\n")) {
+        one[n + 1] = id;
+        said.len = 0;
+        int64_t start = clack_now_ns();
+        int rc = clack_spawn(one, &said, 1, verbose);
+        int64_t took = clack_now_ns() - start;
+        char how[64]; snprintf(how, sizeof(how), "%d %lld", rc, (long long)took);
+        const char *out = text(a, "%s/%s.out", dir, id), *end = text(a, "%s/%s.rc", dir, id), *err = text(a, "%s/%s.err", dir, id);
+        clack_write_file_atomic(out, said.data ? said.data : "", said.len); clack_write_file_atomic(end, how, strlen(how));
+        sb_push_len(&gone, out, strlen(out) + 1); sb_push_len(&gone, end, strlen(end) + 1); sb_push_len(&gone, err, strlen(err) + 1);
+    }
+    int rc = clack_spawn(argv, NULL, 0, verbose);
+    set_env("CLACK_TEST_RUNS", NULL);
+    for (size_t at = 0; at < gone.len; at += strlen(gone.data + at) + 1) remove(gone.data + at);
+    remove(asks); rmdir(dir);
+    free(list); sb_free(&gone); sb_free(&said);
+    return rc;
 }

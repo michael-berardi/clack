@@ -6069,6 +6069,7 @@ static void test_runner(CG *g) {
      * bounds/overflow traps count as failures and cannot corrupt JSON output. */
     int count=0;
     line(g,"if (argc == 3 && strcmp(argv[1], \"--clack-test-id\") == 0) {"); g->indent++;
+    if (g->opt->wasm) line(g,"clack_w_test_begins(argv[2]);");
     line(g,"switch (atoi(argv[2])) {"); g->indent++;
     for (int i=0;i<g->p->fn_count;i++) {
         Item *fn=g->p->all_fns[i];

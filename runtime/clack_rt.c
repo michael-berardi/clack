@@ -4738,7 +4738,40 @@ cleanup:
 }
 #endif
 
+#ifdef CLACK_WASI
+/* How a test ended that `clack test` ran (compiler/wasm.c), or, when it asks, a note that it is to be run. */
+static bool clack_w_test_result(ClackVec args, ClackCmdOutput *r) {
+    const char *dir = getenv("CLACK_TEST_RUNS");
+    if (!dir || args.len != 2 || strcmp(((ClackString *)args.data)[0].data, "--clack-test-id")) return false;
+    ClackString id = ((ClackString *)args.data)[1], none = {0};
+    *r = (ClackCmdOutput){0, clack_str_new(), clack_str_new(), true};
+    if (getenv("CLACK_TEST_ASK")) {
+        ClackString path = clack_str_fmt("%s/ask", dir), line = clack_str_fmt("%.*s\n", (int)id.len, id.data);
+        r->ok = clack_fs_append_str(path, line, &none);
+        clack_str_drop(&path); clack_str_drop(&line);
+        return true;
+    }
+    static const char *const parts[] = {"rc", "out", "err"};
+    ClackString said[3] = {{0}};
+    for (int i = 0; i < 3; ++i) {
+        ClackString path = clack_str_fmt("%s/%.*s.%s", dir, (int)id.len, id.data, parts[i]);
+        if (!clack_fs_read_to_string(path, &said[i], &none)) { said[i] = clack_str_new(); r->ok &= i != 0; clack_str_drop(&none); none = (ClackString){0}; }
+        clack_str_drop(&path);
+    }
+    int64_t each[2] = {-1, 0};  /* how it ended, and the time it took, which is time that went by */
+    const char *at = said[0].data;
+    for (int i = 0; r->ok && i < 2; ++i, at += *at == ' ') for (each[i] = 0; digit(*at); ++at) each[i] = each[i] * 10 + (*at - '0');
+    r->exit_code = each[0]; clack_w_ahead += each[1];
+    clack_str_drop(&said[0]);
+    r->stdout_str = said[1]; r->stderr_str = said[2];
+    return true;
+}
+#endif
 ClackCmdOutput clack_proc_run(ClackString program, ClackVec args, ClackString cwd) {
+#ifdef CLACK_WASI
+    ClackCmdOutput r;
+    if (clack_w_test_result(args, &r)) return r;
+#endif
     return clack_proc_run_timeout(program, args, cwd, 0);
 }
 

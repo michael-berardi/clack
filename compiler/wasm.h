@@ -11,6 +11,8 @@ typedef struct WasmTools {
 bool clack_is_wasm(const char *target);
 /* A clang that can compile for WebAssembly, and wasm-ld. It looks once. */
 const WasmTools *clack_wasm_tools(void);
+/* Runs a program of tests, whose command has `n` words: each test in an instance of its own. */
+int clack_wasm_test(Arena *a, const char **argv, int n, bool verbose);
 /* What is missing and how to get it, as plain sentences. */
 void clack_wasm_missing(StrBuf *out);
 int clack_wasm_cc_args(const char **args, const char *cc, const char *target, int opt);

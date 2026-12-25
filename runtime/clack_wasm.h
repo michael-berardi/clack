@@ -231,6 +231,8 @@ struct stat { dev_t st_dev, st_rdev; ino_t st_ino; nlink_t st_nlink; mode_t st_m
 enum { CLOCK_REALTIME, CLOCK_MONOTONIC };
 #define UTIME_OMIT 1073741822L
 int clock_gettime(clockid_t which, struct timespec *t);
+extern int64_t clack_w_ahead;  /* what the clock that never goes back is ahead of that of the host */
+void clack_w_test_begins(const char *id);
 int nanosleep(const struct timespec *t, struct timespec *left);
 time_t time(time_t *t);
 enum { O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2, O_ACCMODE = 3, O_CREAT = 0100, O_EXCL = 0200, O_TRUNC = 01000, O_APPEND = 02000, O_NONBLOCK = 04000, O_SYNC = 010000, O_DIRECTORY = 0200000, O_NOFOLLOW = 0400000, O_CLOEXEC = 02000000 };

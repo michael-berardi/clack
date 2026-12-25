@@ -419,7 +419,7 @@ static char *mod_object(Build *b, int i) {
 static void cleanup_build(Build *b) {
     for (int i = 0; i < b->temps.n; ++i) remove(b->temps.v[i]);
     if (*b->scratch) {
-        if (b->req->no_cache) {
+        if (b->req->no_cache && !clack_is_wasm(b->target)) {  /* that runtime is not of this build alone */
             for (int i = 0; i < CLACK_RT_MOD_COUNT; ++i) {
                 if (!*b->mod_libs[i]) continue;
                 char *dir = parent_dir(&b->arena, b->mod_libs[i]);
@@ -1547,10 +1547,12 @@ static int run_impl(const BuildRequest *req, bool test, bool bench) {
         int n = 0;
         if (clack_is_wasm(target)) { if (!(n = clack_wasm_runner(&a, output, argv))) rc = 1; }
         else argv[n++] = basename_of(output) == output ? concat(&a, "./", output) : output;
+        int own = n;
         if (test && r.json_diag) argv[n++] = "--json";
         for (int i = 0; i < r.run_argc; ++i) argv[n++] = r.run_argv[i];
         argv[n] = NULL;
-        if (n) rc = clack_spawn(argv, NULL, false, r.verbose);
+        if (n && test && clack_is_wasm(target)) rc = clack_wasm_test(&a, argv, own, r.verbose);
+        else if (n) rc = clack_spawn(argv, NULL, false, r.verbose);
         arena_free(&a);
     }
     if (ephemeral && remove(run_out) && errno != ENOENT)

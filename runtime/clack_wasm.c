@@ -832,9 +832,11 @@ static int done(int e) { if (!e) return 0; errno = e; return -1; }
 void _exit(int code) { wasi_proc_exit(code); }
 void exit(int code) { while (at_exits) at_exit[--at_exits](); fflush(NULL); wasi_proc_exit(code); }
 
+int64_t clack_w_ahead;
 int clock_gettime(clockid_t which, struct timespec *t) {
     uint64_t ns; int e = wasi_clock_time_get(which, 1, &ns);
     if (e) return done(e);
+    if (which == CLOCK_MONOTONIC) ns += (uint64_t)clack_w_ahead;
     t->tv_sec = (time_t)(ns / 1000000000); t->tv_nsec = (long)(ns % 1000000000);
     return 0;
 }
@@ -848,10 +850,10 @@ static int sleep_ns(uint64_t ns) {
 }
 static int64_t mono_ns(void) { struct timespec now = {0, 0}; clock_gettime(CLOCK_MONOTONIC, &now); return now.tv_sec * 1000000000 + now.tv_nsec; }
 int nanosleep(const struct timespec *t, struct timespec *left) {
-    if (left) *left = (struct timespec){0, 0};
-    if (!threads) return sleep_ns((uint64_t)t->tv_sec * 1000000000 + (uint64_t)t->tv_nsec);
-    int64_t until = mono_ns(), ns = t->tv_sec > INT64_MAX / 2000000000 ? INT64_MAX / 2 : t->tv_sec * 1000000000 + t->tv_nsec;
-    until += ns;
+    int64_t ns = t->tv_sec > INT64_MAX / 2000000000 ? INT64_MAX / 2 : t->tv_sec * 1000000000 + t->tv_nsec;
+    if (left) *left = (struct timespec){0, 0};  /* often the same place as `t` */
+    if (!threads) return sleep_ns((uint64_t)ns);
+    int64_t until = mono_ns() + ns;
     ClackLimit mine = {until + 5000000, clack_w_limits};
     clack_w_limits = &mine;
     while (clack_w_others()) { }
@@ -895,7 +897,14 @@ int sched_yield(void) { return clack_w_others() ? 0 : done(wasi_sched_yield()); 
 ssize_t getrandom(void *to, size_t n, unsigned how) { (void)how; return done(wasi_random_get(to, (word)n)) ? -1 : (ssize_t)n; }
 
 ssize_t read(int fd, void *to, size_t n) { Piece p = {to, (word)(n > INT_MAX ? INT_MAX : n)}; word got; return done(wasi_fd_read(fd, &p, 1, &got)) ? -1 : (ssize_t)got; }
-ssize_t write(int fd, const void *from, size_t n) { Piece p = {from, (word)(n > INT_MAX ? INT_MAX : n)}; word got; return done(wasi_fd_write(fd, &p, 1, &got)) ? -1 : (ssize_t)got; }
+/* The process of one test: what it says on its error stream goes into a file, to be told from what it prints. */
+void clack_w_test_begins(const char *id) {
+    const char *dir = getenv("CLACK_TEST_RUNS"); char path[PATH_MAX];
+    if (!dir || snprintf(path, sizeof path, "%s/%s.err", dir, id) >= (int)sizeof path) return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) clack_w_err.fd = fd;
+}
+ssize_t write(int fd, const void *from, size_t n) { if (fd == 2) fd = clack_w_err.fd; Piece p = {from, (word)(n > INT_MAX ? INT_MAX : n)}; word got; return done(wasi_fd_write(fd, &p, 1, &got)) ? -1 : (ssize_t)got; }
 ssize_t pread(int fd, void *to, size_t n, off_t at) { Piece p = {to, (word)(n > INT_MAX ? INT_MAX : n)}; word got; return done(wasi_fd_pread(fd, &p, 1, (uint64_t)at, &got)) ? -1 : (ssize_t)got; }
 ssize_t pwrite(int fd, const void *from, size_t n, off_t at) { Piece p = {from, (word)(n > INT_MAX ? INT_MAX : n)}; word got; return done(wasi_fd_pwrite(fd, &p, 1, (uint64_t)at, &got)) ? -1 : (ssize_t)got; }
 off_t lseek(int fd, off_t by, int from) { uint64_t at; return done(wasi_fd_seek(fd, by, from, &at)) ? -1 : (off_t)at; }
