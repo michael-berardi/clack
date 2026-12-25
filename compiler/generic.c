@@ -3760,7 +3760,7 @@ static Item *fn_copy(G *g, Item *like, Sub *s, T *self, bool no_body, const char
     if (n) return n;
     /* Each closure is a type of its own, so `fn f(w: impl Fn()) { f(|| w()) }` never comes to its end, and no type in it gets large. */
     int same_ = 0; for (Work *w = g->doing; w; w = w->from) same_ += w->like == like;
-    if (same_ > 64 || (same_ > 16 && ++g->nested > 4000)) { error(g, at, "CL3099", "a function that calls itself with a new type each time", fmt(g, "There is no end to the copies of `%s`. Take a `&dyn Fn()`, or another type that stays the same.", source(like))); return NULL; }
+    if (same_ > 64 || (same_ > 8 && ++g->nested > 2000)) { error(g, at, "CL3099", "a function that calls itself with a new type each time", fmt(g, "There is no end to the copies of `%s`. Take a `&dyn Fn()`, or another type that stays the same.", source(like))); return NULL; }
     if (!top) { top = NEW(Sub); top->self = self; }
     n = NEW(Item); *n = *like; *slot(g, &g->made, key, true) = n;
     bool method = self && nominal(g, self) && !in_box(like);
