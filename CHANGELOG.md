@@ -147,6 +147,8 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - `Duration` `{:?}` formatting rounds `Duration::new(u64::MAX, 999_999_999)` to `18446744073709551616s` instead of wrapping to `0s`, handles precisions beyond 20 digits, and avoids overflow on long precision specifiers.
 - `fs::write_atomic` now flushes and syncs the temporary file before renaming it and opens it with `O_CLOEXEC`, and `fs::remove_dir_all` rewinds directories while unlinking.
 - Inserting many keys into a sorted map (such as `serde_json::Map`) is now O(1) amortized instead of rebuilding the hash index on every insert.
+- `datetime::parse` no longer panics when a non-ASCII month or weekday name splits a UTF-8 character; it returns `Err`.
+- `datetime::from_unix_ms` no longer overflows on `i64::MIN`; `datetime::parse` supports `%R`, signed `%Y` years and records parsed time-component flags while rejecting `Z` for `%z`/`%:z`; `datetime` pads negative years to 4 digits and rounds sub-minute offsets to the nearest minute in RFC 3339 and `%z`/`%:z`.
 
 ## v0.6.2 (2026-12-23)
 
