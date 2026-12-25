@@ -1,0 +1,7 @@
+a invalid digit found in string
+b e3
+e3
+c e4
+e4
+d s s
+e e5 E1(5)

@@ -4168,6 +4168,7 @@ static Value text_out(CG *g,Expr *e,Expr *end,Text *expected) {
 /* `let n = match &p { k => k };`: the type checker calls that a reference, so it has to be one, and not a copy of what it refers to. */
 bool clack_gives_ref(const Expr *e) {
     Text t=e && (e->kind==EXPR_MATCH || e->kind==EXPR_IF || e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE)?e->resolved_type:NULL;
+    if ((eq(t,"_") || eq(t,"&_")) && said_text(e)) return false;  /* a text: each arm gives a view of it or a pointer to it, and tells which */
     if (t && *t!='&' && said_ref(e)) {  /* it lost that; what is copied like a number is as good as a copy */
         const TypeExpr *of=e->known; while (of->kind==TY_INFER) of=of->inner;
         if (of->is_mut) return false;
@@ -5763,7 +5764,9 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     g->params=g->vars;
     directive(g,fn->span);
     line(g,"%s%s {",seen,sig); g->indent++;
+    size_t start=g->out->len;
     if (one_body(g,fn,owner)) { g->indent--; line(g,"}\n"); return; }
+    if (g->out->len>start) g->out->data[g->out->len=start]=0;  /* the copies it made ready are nobody's */
     size_t top=g->out->len;
     if (!fn->is_extern_c) for (int n=fn->param_count;n-->0;) {  /* the last one is dropped first */
         Binding *p=g->params; for (int i=0;p && i<n;i++) p=p->next;
