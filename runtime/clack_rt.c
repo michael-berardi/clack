@@ -3415,7 +3415,8 @@ static size_t json_guess(const ClackJson *v) {
     ClackJsonArena *a = v && v->root ? json_arena(v) : NULL;
     return a && a->size > 65536 ? a->size / 3 : 0;
 }
-static ClackString json_output(const ClackJson *v, JsonStyle style) {
+/* In each of the three of its own, so that a program has only the writer it uses. */
+static inline __attribute__((always_inline)) ClackString json_output(const ClackJson *v, JsonStyle style) {
     JsonOutput out;
     size_t guess = json_guess(v);
     out.data = out.local;

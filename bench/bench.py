@@ -6,9 +6,9 @@ Java (OpenJDK 21), Node.js (22), Python (3.15), PHP (8.5), and Ruby.
 - Isolated CLACK_CACHE_DIR per run
 - Functional edits for incremental rebuild benchmarks
 - Identical SHA-256 verification across every JSON+SHA-256 implementation
-- Wall time + peak RSS (bytes) + stripped binary size + per-repo build disk
+- Processor time of the programs, wall time of the builds + peak RSS (bytes) + stripped binary size + per-repo build disk
 """
-import json, os, platform, shutil, statistics, subprocess, sys, time
+import json, os, platform, shutil, statistics, subprocess, sys, tempfile, time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CLACK = os.path.join(ROOT, "build", "clack")
@@ -32,30 +32,17 @@ def run(cmd, cwd=None, env=None, check=True):
     return dt_ms, p.stdout, p.stderr
 
 def run_with_rss(cmd, cwd=None):
-    if sys.platform == "darwin":
-        t0 = time.perf_counter_ns()
-        p = subprocess.run(["/usr/bin/time", "-l"] + cmd, cwd=cwd, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        dt_ms = (time.perf_counter_ns() - t0) / 1e6
+    """Processor time (user + system) in ms, peak memory in bytes and the output: what else the computer does counts less than on the clock."""
+    with tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(cmd, cwd=cwd, env=ENV, stdout=subprocess.PIPE, stderr=err)
+        out = p.stdout.read().decode()
+        p.stdout.close()
+        _, status, used = os.wait4(p.pid, 0)
+        p.returncode = os.waitstatus_to_exitcode(status)
         if p.returncode != 0:
-            raise RuntimeError(f"cmd failed: {cmd}\n{p.stderr}")
-        rss = 0
-        for line in p.stderr.splitlines():
-            if "maximum resident set size" in line:
-                rss = int(line.strip().split()[0])
-                break
-        return dt_ms, rss, p.stdout
-    else:
-        t0 = time.perf_counter_ns()
-        p = subprocess.run(["/usr/bin/time", "-v"] + cmd, cwd=cwd, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        dt_ms = (time.perf_counter_ns() - t0) / 1e6
-        if p.returncode != 0:
-            raise RuntimeError(f"cmd failed: {cmd}\n{p.stderr}")
-        rss = 0
-        for line in p.stderr.splitlines():
-            if "Maximum resident set size" in line:
-                rss = int(line.split(":")[-1].strip()) * 1024
-                break
-        return dt_ms, rss, p.stdout
+            err.seek(0)
+            raise RuntimeError(f"cmd failed: {cmd}\n{err.read().decode()}")
+    return (used.ru_utime + used.ru_stime) * 1000, used.ru_maxrss * (1 if sys.platform == "darwin" else 1024), out
 
 def stats(samples):
     s = sorted(samples)
@@ -475,7 +462,7 @@ loop_outs = set()
 for lang, cmd, reps in loop_cmds:
     samples = []
     for _ in range(reps):
-        dt, out, _ = run(cmd)
+        dt, _, out = run_with_rss(cmd)
         samples.append(dt)
         loop_outs.add(out.strip())
     loop_results[lang] = stats(samples)

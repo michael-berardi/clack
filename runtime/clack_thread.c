@@ -1555,9 +1555,13 @@ static ClackCmdOutput run_command(ClackJson *object) {
         (timeout && timeout->kind != CLACK_JSON_INT)) {
         return (ClackCmdOutput){-1, clack_str_new(), clack_str_from_cstr("invalid batch command"), false};
     }
-    ClackString argv[] = {LIT("-c"), clack_json_text(cmd)};
-    ClackVec args = {(uint8_t *)argv, 2, 2, sizeof *argv};
-    return clack_proc_run_timeout(LIT("/bin/sh"), args, cwd ? clack_json_text(cwd) : LIT(""),
+#ifdef CLACK_OS_WINDOWS
+    ClackString shell = LIT(CLACK_WIN_SHELL), argv[] = {clack_json_text(cmd)};
+#else
+    ClackString shell = LIT("/bin/sh"), argv[] = {LIT("-c"), clack_json_text(cmd)};
+#endif
+    ClackVec args = {(uint8_t *)argv, sizeof argv / sizeof *argv, sizeof argv / sizeof *argv, sizeof *argv};
+    return clack_proc_run_timeout(shell, args, cwd ? clack_json_text(cwd) : LIT(""),
                                   timeout ? timeout->u.i : 0);
 }
 
