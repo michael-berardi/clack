@@ -175,6 +175,7 @@ int clack_w_fprintf(FILE *f, const char *how, ...) __attribute__((format(printf,
 #define CLACK_W_DOUBLES(...) CLACK_W_PICK(__VA_ARGS__, CLACK_W_D6, CLACK_W_D5, CLACK_W_D4, CLACK_W_D3, CLACK_W_D2, CLACK_W_D1, 0)(__VA_ARGS__)
 #define snprintf(to, room, how, ...) (CLACK_W_DOUBLES(__VA_ARGS__) ? clack_w_snprintf_double(to, room, how, __VA_ARGS__) : clack_w_snprintf(to, room, how, __VA_ARGS__))
 #define vsnprintf clack_w_vsnprintf
+void clack_w_doubles(void);  /* from now on vsnprintf can write them */
 #define vfprintf clack_w_vfprintf
 #define fprintf clack_w_fprintf
 #define printf(...) clack_w_fprintf(stdout, __VA_ARGS__)
@@ -301,7 +302,12 @@ enum { PTHREAD_MUTEX_NORMAL, PTHREAD_MUTEX_RECURSIVE, PTHREAD_MUTEX_ERRORCHECK, 
 extern _Thread_local void *clack_w_values[8];
 extern int clack_w_self;
 bool clack_w_others(void);            /* lets the next one in the line run; false when there is none */
+bool clack_w_queued(void);            /* there is one that has not started */
 void clack_w_wait(void);              /* the same, and it ends the program when there is none */
+typedef struct ClackLimit { int64_t until; struct ClackLimit *up; } ClackLimit;
+extern ClackLimit *clack_w_limits;    /* when those want to go on that wait now, which are the threads under this one */
+_Noreturn void clack_w_side_by_side(void);
+void clack_w_in_time(int64_t until);  /* ends the program when one of them would have to go on before that */
 _Noreturn void clack_w_panicked(const char *message);
 static inline int pthread_mutexattr_init(pthread_mutexattr_t *a) { *a = 0; return 0; }
 static inline int pthread_mutexattr_settype(pthread_mutexattr_t *a, int type) { *a = type; return 0; }
@@ -327,6 +333,7 @@ static inline int pthread_cond_signal(pthread_cond_t *c) { (void)c; return 0; }
 static inline int pthread_cond_broadcast(pthread_cond_t *c) { (void)c; return 0; }
 static inline int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) { (void)c; pthread_mutex_unlock(m); clack_w_wait(); return pthread_mutex_lock(m); }
 int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *until);
+int clack_w_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *until);
 static inline int pthread_once(pthread_once_t *o, void (*f)(void)) { if (!*o) { *o = 1; f(); } return 0; }
 int pthread_key_create(pthread_key_t *k, void (*end)(void *));
 #define pthread_getspecific(k) (clack_w_values[k])

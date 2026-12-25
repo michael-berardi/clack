@@ -526,6 +526,9 @@ bool clack_str_parse_i64(ClackString s, int64_t *out);
 bool clack_str_parse_f64(ClackString s, double *out);
 bool clack_str_parse_f32(ClackString s, float *out);
 ClackString clack_str_fmt(const char *fmt, ...);
+#ifdef CLACK_W_DOUBLES  /* clack_wasm.h: what writes a number with a point is only in a module that needs it */
+#define clack_str_fmt(...) (CLACK_W_DOUBLES(__VA_ARGS__) ? clack_w_doubles() : (void)0, clack_str_fmt(__VA_ARGS__))
+#endif
 ClackString clack_str_nfc(ClackString s);
 
 /* ---- Generic Dynamic Vector ---- */

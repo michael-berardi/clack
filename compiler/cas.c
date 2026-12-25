@@ -637,7 +637,7 @@ static char *runtime_source(const char *rt_dir, const char *leaf, size_t *len) {
 }
 /* The same, read once: a build asks for it three times. It is not freed. */
 static const char *runtime_text(const char *leaf, size_t *len) {
-    static struct { char leaf[32]; char *text; size_t len; } kept[2 * (CLACK_RT_MOD_COUNT + 4)];
+    static struct { char leaf[32]; char *text; size_t len; } kept[2 * (CLACK_RT_MOD_COUNT + 5)];
     size_t i = 0;
     for (; i < sizeof(kept) / sizeof(*kept) && *kept[i].leaf; ++i) if (!strcmp(kept[i].leaf, leaf)) { *len = kept[i].len; return kept[i].text; }
     char *text = runtime_source(NULL, leaf, len);

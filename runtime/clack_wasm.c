@@ -539,7 +539,7 @@ static int SMALL_CODE format(Out *o, const char *s, va_list args, WriteDouble wr
             lay(o, &h, head, least > len ? least - len : 0, at, len);
             continue;
         }
-        if (!write_double || !strchr("eEfFgG", c)) { clack_w_fputs("clack: a format that the runtime does not have\n", stderr); abort(); }
+        if (!write_double || !strchr("eEfFgG", c)) { clack_w_fputs("clack: a format that the runtime does not have: ", stderr); clack_w_fputc(c, stderr); clack_w_fputc('\n', stderr); abort(); }
         write_double(o, &h, va_arg(a, double));
     }
     va_end(a);
@@ -607,10 +607,12 @@ static int into(char *to, size_t room, const char *how, va_list args, WriteDoubl
     if (room) to[o.len < room - 1 ? o.len : room - 1] = 0;
     return n;
 }
-int clack_w_vsnprintf(char *to, size_t room, const char *how, va_list args) { return into(to, room, how, args, NULL); }
+static WriteDouble doubles;
+void clack_w_doubles(void) { doubles = with_point; }
+int clack_w_vsnprintf(char *to, size_t room, const char *how, va_list args) { return into(to, room, how, args, doubles); }
 int clack_w_snprintf(char *to, size_t room, const char *how, ...) { va_list a; va_start(a, how); int n = into(to, room, how, a, NULL); va_end(a); return n; }
 int clack_w_snprintf_double(char *to, size_t room, const char *how, ...) { va_list a; va_start(a, how); int n = into(to, room, how, a, with_point); va_end(a); return n; }
-int clack_w_vfprintf(FILE *f, const char *how, va_list args) { Out o = {.f = f}; return format(&o, how, args, NULL); }
+int clack_w_vfprintf(FILE *f, const char *how, va_list args) { Out o = {.f = f}; return format(&o, how, args, doubles); }
 int clack_w_fprintf(FILE *f, const char *how, ...) { va_list a; va_start(a, how); int n = clack_w_vfprintf(f, how, a); va_end(a); return n; }
 
 /* ---- files as the C library has them ---- */
@@ -759,6 +761,14 @@ static void run_thread(Thread *t) {
     if (t->detached) forget(t);
 }
 bool clack_w_others(void) { for (Thread *t = threads; t; t = t->next) if (!t->runs) { run_thread(t); return true; } return false; }
+ClackLimit *clack_w_limits;
+void clack_w_side_by_side(void) {
+    clack_w_fputs("fatal: two threads of this program sleep or wait side by side, and here one has to go on before the other is over. A WebAssembly module has "
+                  "one thread, and runs the others one after another; run this natively\n", stderr);
+    abort();
+}
+void clack_w_in_time(int64_t until) { for (ClackLimit *l = clack_w_limits; l; l = l->up) if (l->until < until) clack_w_side_by_side(); }
+bool clack_w_queued(void) { for (Thread *t = threads; t; t = t->next) if (!t->runs) return true; return false; }
 void clack_w_wait(void) {
     if (clack_w_others()) return;
     clack_w_fputs("fatal: this waits for another thread that cannot go on: a WebAssembly module has one thread, and runs the others one after another\n", stderr);
@@ -836,12 +846,21 @@ static int sleep_ns(uint64_t ns) {
     Wish w = {.tag = 0, .of.clock = {CLOCK_MONOTONIC, ns, 1, 0}}; Event ev; word got;
     return done(wasi_poll_oneoff(&w, &ev, 1, &got));
 }
+static int64_t mono_ns(void) { struct timespec now = {0, 0}; clock_gettime(CLOCK_MONOTONIC, &now); return now.tv_sec * 1000000000 + now.tv_nsec; }
 int nanosleep(const struct timespec *t, struct timespec *left) {
     if (left) *left = (struct timespec){0, 0};
+    if (!threads) return sleep_ns((uint64_t)t->tv_sec * 1000000000 + (uint64_t)t->tv_nsec);
+    int64_t until = mono_ns(), ns = t->tv_sec > INT64_MAX / 2000000000 ? INT64_MAX / 2 : t->tv_sec * 1000000000 + t->tv_nsec;
+    until += ns;
+    ClackLimit mine = {until + 5000000, clack_w_limits};
+    clack_w_limits = &mine;
     while (clack_w_others()) { }
-    return sleep_ns((uint64_t)t->tv_sec * 1000000000 + (uint64_t)t->tv_nsec);
+    clack_w_limits = mine.up;
+    clack_w_in_time(until);
+    ns = until - mono_ns();
+    return ns > 0 ? sleep_ns((uint64_t)ns) : 0;
 }
-int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *until) {
+int clack_w_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *until) {
     struct timespec now; (void)c;
     pthread_mutex_unlock(m);
     if (clack_w_others()) return pthread_mutex_lock(m);
@@ -850,6 +869,17 @@ int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct t
     if (ns > 0) sleep_ns((uint64_t)ns);
     pthread_mutex_lock(m);
     return ETIMEDOUT;
+}
+int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *until) {
+    struct timespec now;
+    if (!threads) return clack_w_timedwait(c, m, until);
+    clock_gettime(CLOCK_REALTIME, &now);
+    ClackLimit mine = {mono_ns() + (until->tv_sec - now.tv_sec) * 1000000000 + (until->tv_nsec - now.tv_nsec), clack_w_limits};
+    if (!clack_w_queued()) clack_w_in_time(mine.until);
+    clack_w_limits = &mine;
+    int r = clack_w_timedwait(c, m, until);
+    clack_w_limits = mine.up;
+    return r;
 }
 int poll(struct pollfd *p, size_t n, int ms) {
     Wish w[9]; Event ev[9]; word many = 0, got = 0; int found = 0;
@@ -1132,6 +1162,7 @@ void exit(int code) { _exit(code); }
 int clock_gettime(clockid_t which, struct timespec *t) { (void)which; *t = (struct timespec){0, 0}; errno = ENOSYS; return -1; }
 time_t time(time_t *t) { if (t) *t = 0; return 0; }
 int nanosleep(const struct timespec *t, struct timespec *left) { (void)t; (void)left; errno = ENOSYS; return -1; }
+int clack_w_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *until) { return pthread_cond_timedwait(c, m, until); }
 int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *until) { (void)c; (void)until; pthread_mutex_unlock(m); bool some = clack_w_others(); pthread_mutex_lock(m); return some ? 0 : ETIMEDOUT; }
 int sched_yield(void) { clack_w_others(); return 0; }
 char **environ;
@@ -1583,6 +1614,20 @@ SINGLE(log) SINGLE(log2) SINGLE(log10) SINGLE(log1p) SINGLE(erf) SINGLE(erfc) SI
 float atan2f(float y, float x) { return (float)atan2(y, x); }
 float powf(float x, float y) { return (float)pow(x, y); }
 float hypotf(float x, float y) { return (float)sqrt((double)x * x + (double)y * y); }
+
+/* ---- the functions of C that a program may declare itself, by what it calls them (compiler/wasm_glue.h) ---- */
+#define C_FN(ret, name, args, does) ret clack_c_##name args { does; }
+C_FN(uint64_t, strlen, (const char *s), return strlen(s))
+C_FN(void *, memchr, (const void *s, int c, uint64_t n), return clack_w_find(s, c, (word)n))
+C_FN(int, memcmp, (const void *a, const void *b, uint64_t n), return clack_w_compare(a, b, (word)n))
+C_FN(void *, memcpy, (void *a, const void *b, uint64_t n), return clack_w_copy(a, b, (word)n))
+C_FN(void *, memmove, (void *a, const void *b, uint64_t n), return clack_w_move(a, b, (word)n))
+C_FN(void *, memset, (void *a, int c, uint64_t n), return clack_w_fill(a, c, (word)n))
+C_FN(void *, malloc, (uint64_t n), return clack_w_malloc(n))
+C_FN(void *, calloc, (uint64_t n, uint64_t size), return clack_w_calloc(n, size))
+C_FN(void *, realloc, (void *p, uint64_t n), return clack_w_realloc(p, n))
+C_FN(void, free, (void *p), clack_w_free(p))
+C_FN(int, abs, (int n), return n < 0 ? -n : n)
 
 /* ---- what the program shows its host ----
  * compiler/wasm_glue.h makes a function for each that is exported, and one for each of the host's; these are what they have in common.

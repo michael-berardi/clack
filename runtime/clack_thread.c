@@ -451,6 +451,9 @@ typedef struct Group {
     uint32_t parked;       /* arms that have waited once */
     ClackTaskState *owner; /* the task that waits for the arms; it stays until all of them are over */
     ClackTaskState *tasks[32];
+#ifdef __wasm__
+    int64_t assumed;            /* clack_wasm_tasks.h */
+#endif
 } Group;
 /* An arm of select! that takes something has the turn until it waits again or is over, and the others take nothing as long. So an arm is
  * stopped between two waits only as a future is dropped between two polls: what it took and finished with is not lost. */
@@ -480,6 +483,9 @@ struct ClackTaskState {
     char *panic;
     Group *group;
     struct Bell *bell;          /* of the JoinSet it is in; with done_lock */
+#ifdef __wasm__
+    int64_t wakes;              /* clack_wasm_tasks.h */
+#endif
 };
 
 typedef struct Frame { struct Frame *up; int64_t deadline; size_t held; } Frame;
@@ -690,7 +696,19 @@ static void op_watch(void *mutex, void *cond) {
 }
 static void op_unwatch(void) { op_watch(NULL, NULL); }
 /* The wall clock may be set while it waits: it looks at the right one at least once a second. */
+#ifdef __wasm__
+#include "clack_wasm_tasks.h"
+#else
+#define BEFORE_WAIT(until) ((void)0)
+#define AFTER_WAIT() ((void)0)
+#endif
+static void cond_until_(pthread_cond_t *cond, pthread_mutex_t *mutex, int64_t until);
 static void cond_until(pthread_cond_t *cond, pthread_mutex_t *mutex, int64_t until) {
+    BEFORE_WAIT(until);
+    cond_until_(cond, mutex, until);
+    AFTER_WAIT();
+}
+static void cond_until_(pthread_cond_t *cond, pthread_mutex_t *mutex, int64_t until) {
     if (!until) { pthread_cond_wait(cond, mutex); return; }
     int64_t left = until - clack_time_monotonic_ns();
     if (left <= 0) return;
@@ -715,6 +733,9 @@ static void op_nap(int64_t ms) {
     int64_t now = clack_time_monotonic_ns(), until = ms > (INT64_MAX - now) / 1000000 ? INT64_MAX : now + ms * 1000000;
     op_watch(&mutex, &cond);
     pthread_mutex_lock(&mutex);
+#ifdef __wasm__
+    napping = until;
+#endif
     while (clack_time_monotonic_ns() < until && op_cond_wait(&cond, &mutex, until)) {}
     pthread_mutex_unlock(&mutex);
     op_unwatch();

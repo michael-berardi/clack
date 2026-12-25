@@ -38,13 +38,19 @@ static void wasm_told(CG *g,Item *fn,Text name,bool in) {
     sb_push_char(s,'\n');
 }
 static bool wasm_raw(const Item *fn) { bool raw=fn->ret_type && fn->ret_type->raw; for (int i=0;i<fn->param_count;i++) raw|=fn->params[i].type && fn->params[i].type->raw; return raw; }
-/* The C symbol of a function with a name of its own there: one with an address goes through a function that makes 32 bits of it. */
-static Text wasm_symbol(CG *g,Item *fn,Text c_name) { return g->opt->wasm && !fn->body && wasm_raw(fn)?fmt(g,"clack_in_%s",c_name):c_name; }
+/* The C symbol of a function with a name of its own there: one with an address goes through a function that makes 32 bits of it. The library in
+ * runtime/clack_wasm.c has the most common ones of C, with 64 bits for a size as everything here. */
+static bool wasm_of_c(Text name) {
+    static Text const has[]={"strlen","memchr","memcmp","memcpy","memmove","memset","malloc","calloc","realloc","free","abs"};
+    for (size_t i=0;i<sizeof has/sizeof *has;i++) if (eq(has[i],name)) return true;
+    return false;
+}
+static Text wasm_symbol(CG *g,Item *fn,Text c_name) { if (g->opt->wasm && !fn->body && !wasm_raw(fn) && wasm_of_c(c_name)) return fmt(g,"clack_c_%s",c_name); return g->opt->wasm && !fn->body && wasm_raw(fn)?fmt(g,"clack_in_%s",c_name):c_name; }
 static void wasm_in(CG *g,Item *fn) {
     if (fn->body || !fn->is_extern_c || fn->is_c_static || starts(last(fn->name),"clack_")) return;
     Text c_name=fn->link_name?fn->link_name:last(fn->source_name?fn->source_name:fn->name),of,args="",give="";
     if (clack_named(&g->p->externs,fn->name)<0 && !fn->link_name) return;
-    wasm_told(g,fn,c_name,true);
+    if (wasm_of_c(c_name)) c_name=fmt(g,"clack_c_%s",c_name); else wasm_told(g,fn,c_name,true);
     bool raw=wasm_raw(fn),views=false,other=false;
     WasmShape r=wasm_shape(g,fn->ret_type,&of);
     for (int i=0;i<fn->param_count;i++) { WasmShape s=wasm_shape(g,fn->params[i].type,&of); views|=s==WASM_TEXT || s==WASM_LIST || s==WASM_MUT_LIST; other|=s==WASM_OTHER; }
@@ -70,7 +76,7 @@ static void wasm_in(CG *g,Item *fn) {
     Text call=fmt(g,"%s(%s)",there,give);
     if (r==WASM_ADDRESS) call=fmt(g,"(size_t)%s",call);
     else if (r==WASM_TEXT && !fn->link_name) call=fmt(g,"clack_w_text_in(%s, \"%s\")",call,c_name);
-    else if (r==WASM_LIST && !fn->link_name) call=fmt(g,"clack_w_list_in(%s, sizeof(%s), \"%s\")",call,ctype(g,of),c_name);
+    else if (r==WASM_LIST && !fn->link_name && wasm_shape(g,fn->ret_type,&of)) call=fmt(g,"clack_w_list_in(%s, sizeof(%s), \"%s\")",call,ctype(g,of),c_name);
     /* A C source of the project that has this function goes first, and gets what it does everywhere. */
     line(g,"%s%s { %s%s; }",raw?"":"__attribute__((weak)) ",sig,r==WASM_NONE?"":"return ",call);
 }

@@ -565,7 +565,7 @@ ClackString clack_str_replace(ClackString s, ClackString from, ClackString to) {
     return r;
 }
 
-ClackString clack_str_fmt(const char *fmt, ...) {
+ClackString (clack_str_fmt)(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(NULL, 0, fmt, ap);

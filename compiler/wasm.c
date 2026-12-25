@@ -144,17 +144,18 @@ static bool runtime_there(Arena *a, const char *dir) {
     return clack_is_file(text(a, "%s/clack_rt.h", dir, "")) && clack_is_file(text(a, "%s/sys/wait.h", dir, ""));
 }
 bool clack_wasm_runtime(Arena *a, const char *root, const char *cc, const char *target, int opt, bool verbose, char *dir, size_t cap) {
-    const char *source[COUNT(units)], *rt_h, *wasm_h;
-    size_t len[COUNT(units)], rt_len, wasm_len;
+    const char *source[COUNT(units)], *rt_h, *wasm_h, *tasks_h;
+    size_t len[COUNT(units)], rt_len, wasm_len, tasks_len;
     StrBuf key = {0};
     char sha[65], tmp[PATHS];
-    if (!(rt_h = clack_runtime_file("clack_rt.h", &rt_len)) || !(wasm_h = clack_runtime_file("clack_wasm.h", &wasm_len))) {
-        fputs("clack: missing runtime/clack_rt.h or runtime/clack_wasm.h; check CLACK_ROOT_DIR\n", stderr); return false;
+    if (!(rt_h = clack_runtime_file("clack_rt.h", &rt_len)) || !(wasm_h = clack_runtime_file("clack_wasm.h", &wasm_len)) || !(tasks_h = clack_runtime_file("clack_wasm_tasks.h", &tasks_len))) {
+        fputs("clack: missing runtime/clack_rt.h, runtime/clack_wasm.h or runtime/clack_wasm_tasks.h; check CLACK_ROOT_DIR\n", stderr); return false;
     }
     sb_printf(&key, "wasm-1:%s:%d:%d:%s:%s:", CLACK_VERSION, wasi(target), opt, cc, clack_wasm_tools()->said);
     clack_cc_env_key(&key);
     clack_sha256_hex_buf((const uint8_t *)rt_h, rt_len, sha); sb_push_str(&key, sha);
     clack_sha256_hex_buf((const uint8_t *)wasm_h, wasm_len, sha); sb_push_str(&key, sha);
+    clack_sha256_hex_buf((const uint8_t *)tasks_h, tasks_len, sha); sb_push_str(&key, sha);
     for (size_t i = 0; i < COUNT(units); ++i) {
         const char *leaf = text(a, "clack_%s.c", units[i], "");
         if (!(source[i] = clack_runtime_file(leaf, &len[i]))) { fprintf(stderr, "clack: missing runtime/%s; check CLACK_ROOT_DIR\n", leaf); sb_free(&key); return false; }
@@ -165,12 +166,13 @@ bool clack_wasm_runtime(Arena *a, const char *root, const char *cc, const char *
     if ((size_t)snprintf(dir, cap, "%s/wasm-%s", root, sha) >= cap) return false;
     if (runtime_there(a, dir)) return true;
     if (!clack_mkdir_p(root) || !clack_private_dir(root, tmp, sizeof(tmp))) return false;
-    const char *made[COUNT(units) * 2 + COUNT(headers) + 2]; int n = 0;
+    const char *made[COUNT(units) * 2 + COUNT(headers) + 3]; int n = 0;
     bool ok = true;
     for (size_t i = 0; i < COUNT(folders); ++i) ok = ok && clack_mkdir_p(text(a, "%s/%s", tmp, folders[i]));
 #define MADE(path, data, size) do { made[n] = path; ok = ok && clack_write_file_atomic(made[n], data, size); ++n; } while (0)
     MADE(text(a, "%s/clack_rt.h", tmp, ""), rt_h, rt_len);
     MADE(text(a, "%s/clack_wasm.h", tmp, ""), wasm_h, wasm_len);
+    MADE(text(a, "%s/clack_wasm_tasks.h", tmp, ""), tasks_h, tasks_len);
     for (size_t i = 0; i < COUNT(headers); ++i) MADE(text(a, "%s/%s.h", tmp, headers[i]), "#include \"clack_wasm.h\"\n", 24);
     const char **jobs[COUNT(units)];
     for (size_t i = 0; i < COUNT(units); ++i) {
@@ -336,6 +338,7 @@ bool clack_wasm_link(Arena *a, const char *target, const char *dir, const char *
     int n = 0;
     argv[n++] = clack_wasm_tools()->ld;
     argv[n++] = "--no-entry";
+    argv[n++] = "--fatal-warnings";  /* a function that is declared one way and defined another would trap when it is called */
     argv[n++] = "--gc-sections";
     argv[n++] = "--stack-first";  /* one that grows too far traps, and does not write over the data */
     argv[n++] = "-z"; argv[n++] = wasi(target) ? "stack-size=8388608" : "stack-size=1048576";
@@ -489,9 +492,9 @@ static bool next_told(Arena *a, const char **s, Told *t) {
     return true;
 }
 /* A value that goes into the module, as JavaScript. */
-static const char *js_in(Arena *a, const char *name, const char *t, const char *x) {
+static const char *js_in(Arena *a, const char *name, const char *what, const char *t, const char *x) {
     int i = number_of(t);
-    const char *q = text(a, "'%s: %s'", name, x);
+    const char *q = text(a, "'%s: %s'", name, what);
     if (eq(t, "bool")) return text(a, "%s ? 1 : 0", x, "");
     if (eq(t, "char")) return text(a, "sign(%s, %s)", q, x);
     if (i < 0) return text(a, "whole(%s, %s, 0, 4294967295)", q, x);
@@ -565,7 +568,7 @@ void clack_wasm_loader(Arena *a, const char *told, const char *wasm, bool types,
             const char *call = text(a, text(a, "host.%s(%%s)", t.name, ""), gives.data ? gives.data : "", "");
             const char *back = eq(t.ret, "void") ? text(a, "{ %s; }", call, "") : eq(t.ret, "text") ? text(a, "pair(said('%s', %s))", t.name, call) :
                 begins(t.ret, "list ") ? text(a, text(a, "pair(list('%s', %s, %%s))", t.name, numbers[number_of(t.ret + 5)].array), call, "") :
-                eq(t.ret, "bool") ? text(a, "(%s ? 1 : 0)", call, "") : js_in(a, t.name, t.ret, call);
+                eq(t.ret, "bool") ? text(a, "(%s ? 1 : 0)", call, "") : js_in(a, t.name, "what the host returned", t.ret, call);
             sb_printf(out, "    %s: (%s) => %s,\n", t.name, takes.data ? takes.data : "", back);
             sb_free(&takes); sb_free(&gives);
         }
@@ -580,7 +583,7 @@ void clack_wasm_loader(Arena *a, const char *told, const char *wasm, bool types,
             bool mut = begins(k, "mut "), list = mut || begins(k, "list "), is_text = eq(k, "text");
             sb_printf(&takes, i ? ", %s" : "%s", x);
             if (i) sb_push_str(&gives, ", ");
-            if (!list && !is_text) { sb_push_str(&gives, js_in(a, t.name, k, x)); continue; }
+            if (!list && !is_text) { sb_push_str(&gives, js_in(a, t.name, x, k, x)); continue; }
             if (is_text) sb_printf(&ready, "      const d%d = said('%s', %s);\n", i, q, x);
             else sb_printf(&ready, "      const d%d = %s('%s', %s, %s);\n", i, mut ? "changed" : "list", q, numbers[number_of(k + (mut ? 4 : 5))].array, x);
             sb_printf(&put, "        const p%d = put(d%d);\n", i, i);
