@@ -1149,7 +1149,7 @@ typedef struct Sync {
     int64_t room;             /* of values; -1 for no limit */
     atomic_long senders, receivers, ends;
     bool closed;
-    Line readers, writers;
+    Line readers, writers, closed_waiters;
     uint8_t *data;            /* a ring; for a watch the one value */
     size_t cap, head, len;
     uint64_t count;           /* values sent so far */
@@ -1231,6 +1231,7 @@ void clack_sync_drop(ClackEnd *e) {
         if (atomic_fetch_sub(&c->senders, 1) == 1) wake_all(&c->readers);
     } else if (atomic_fetch_sub(&c->receivers, 1) == 1) {
         wake_all(&c->writers);
+        wake_all(&c->closed_waiters);
         if (c->kind == CLACK_QUEUE || c->kind == CLACK_ONCE) {  /* what is in them may be waited for by others */
             data = c->data; cap = c->cap; head = c->head; len = c->len;
             c->data = NULL;
@@ -1251,6 +1252,7 @@ void clack_sync_close(ClackEnd *e) {
     c->closed = true;
     wake_all(&c->readers);
     wake_all(&c->writers);
+    wake_all(&c->closed_waiters);
     pthread_mutex_unlock(&c->lock);
 }
 static bool is_closed(Sync *c, int role) {
@@ -1396,7 +1398,7 @@ int clack_sync_changed(ClackEnd *e) {
     for (;;) {
         bool there = e->role == RECEIVER && c->kind == CLACK_WATCH && e->at != c->count;
         if (!there && !is_closed(c, e->role)) {
-            if ((r = waits(c, &x, e->role == SENDER ? &c->writers : &c->readers))) break;
+            if ((r = waits(c, &x, e->role == SENDER ? &c->closed_waiters : &c->readers))) break;
             x.again = false;
             continue;
         }
