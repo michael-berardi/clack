@@ -3999,6 +3999,7 @@ impl<T> VecDeque<T> {
         let n = self.len(); let end = if kind == 2 { n } else if kind == 1 { to + 1 } else { to };
         if from > end { panic!("slice index starts at {} but ends at {}", from, end); }
         if end > n { panic!("range end index {} out of range for slice of length {}", end, n); }
+        if from == 0 { let mut first: Vec<T> = Vec::with_capacity(end); for _i in 0..end { match self.pop_front() { Some(x) => { first.push(x); } None => {} } } return first; }
         self.flat__(); let mut some: Vec<T> = Vec::new(); let mut rest = self.v.split_off(end); let cut = self.v.split_off(from);
         for x in cut { match x { Some(y) => { some.push(y); } None => {} } }
         self.v.append(&mut rest); some

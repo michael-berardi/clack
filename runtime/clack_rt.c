@@ -405,7 +405,9 @@ static size_t growth(size_t cap, size_t need) {
 
 static void *grow_array(void *data, size_t *cap, size_t need, size_t width) {
     if (*cap >= need) return data;
-    *cap = growth(*cap, need);
+    /* The first room is Rust's: for 8 bytes, 4 elements, or 1 of more than a KB. A program keeps many lists of a few long records. */
+    size_t next = *cap ? size_add(*cap, *cap) : width == 1 ? 8 : width <= 1024 ? 4 : 1;
+    *cap = next > need ? next : need;
     return clack_realloc(data, size_mul(*cap, width));
 }
 

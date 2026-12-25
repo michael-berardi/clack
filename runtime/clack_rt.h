@@ -122,6 +122,9 @@ extern "C" {
   #define CLACK_LIKELY(x) (x)
   #define CLACK_UNLIKELY(x) (x)
 #endif
+#if defined(__clang__)
+  #pragma clang diagnostic ignored "-Wduplicate-decl-specifier" /* CLACK_COPY CLACK_SMALL: both say inline */
+#endif
 /* A function of the program: seen in this file only or, where a long program is compiled in parts, by the other parts too. */
 #ifndef CLACK_OWN
   #define CLACK_OWN static
