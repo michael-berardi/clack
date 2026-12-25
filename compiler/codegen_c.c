@@ -1,5 +1,6 @@
 /* Clack stage 0: portable C11 backend. Apache-2.0 */
 #include "clack.h"
+#include "slice.h"
 #include <ctype.h>
 #include <stdarg.h>
 #include <math.h>
@@ -3442,6 +3443,7 @@ static Value macro_call(CG *g,Expr *e,Text expected) {
             clack_dirname(from->path,dir,sizeof dir);  /* where it is now: a release build names it from the project's folder */
             clack_path_join_buf(dir,p,joined,sizeof joined); p=joined;
         }
+        clack_slice_outside("file",p,clack_file_exists(p));
         size_t size=0;
         char *data=clack_read_file_all(p,&size);
         if (!data) { error(g,e->span,fmt(g,"cannot include %s",p)); return unit(); }

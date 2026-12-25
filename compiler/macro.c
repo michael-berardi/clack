@@ -1,6 +1,7 @@
 /* What is decided on the tokens of a Rust program: `cfg`, `macro_rules!`, and the macros that give a constant.
  * Nothing here runs for a program that has no `#[cfg]` and no macro. */
 #include "package.h"
+#include "slice.h"
 
 ClackCfg clack_cfg;
 
@@ -632,7 +633,7 @@ Expr *clack_builtin(Arena *a, Expr *e, Span at, const char **error) {
         if (!e->arg_count || e->args[0]->kind != EXPR_STR) { *error = "env! takes the name of a variable as a string"; return e; }
         const char *value = getenv(e->args[0]->str_val);
         if (!value) value = from_project(e->args[0]->str_val);
-        clack_cfg.read_outside = true;
+        clack_cfg.read_outside = true; clack_slice_outside("env", e->args[0]->str_val, true);
         if (*n == 'e') {
             if (!value) { *error = e->arg_count > 1 && e->args[1]->kind == EXPR_STR ? e->args[1]->str_val : "env!: this environment variable is not set when the program is built"; return e; }
             return text_expr(a, value, strlen(value), e->span);

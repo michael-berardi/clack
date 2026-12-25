@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700 /* realpath in glibc */
 #endif
+#include "slice.h"
 #include "clack.h"
 #include "linker.h"
 #include "package.h"
@@ -1371,6 +1372,74 @@ static bool export_reports(Build *b) {
     return true;
 }
 
+/* `clack check` keeps what it found out about a program without a fault, and looks only at what an edit can have changed: see slice.c. */
+static bool sliced(Build *b, bool again, SliceAnswer *answer) {
+    const BuildRequest *r = b->req;
+    const Project *p = &b->project;
+    char cwd[PATH_CAP], root[PATH_CAP], path[PATH_CAP], id[65], where[65], question[65];
+    clack_cas_root(root, sizeof(root));
+    if (!r->check_only || r->no_cache || r->verify_strict || r->evidence_path || r->antt_out_dir || r->header_out_path || !*root ||
+        !clack_cwd(cwd, sizeof(cwd)) || !clack_compiler_id(id)) return false;
+    StrBuf q = {0};
+    const char *parts[] = {cwd, p->root, p->entry, b->target, r->features ? r->features : "", id, p->name, p->crate, p->manifest ? p->manifest : ""};
+    for (size_t i = 0; i < COUNT(parts); ++i) {
+        key_part(&q, parts[i]);
+        if (i == 4) clack_sha256_hex_buf((const uint8_t *)q.data, q.len, where);
+    }
+    for (int i = 1; i < p->uses.n; ++i) {
+        const Package *k = &p->uses.v[i];
+        char sha[65] = "";
+        if (k->bundle) clack_sha256_hex_buf((const uint8_t *)k->bundle, k->bundle_len, sha);
+        key_part(&q, k->mount); key_part(&q, k->entry); key_part(&q, k->manifest); key_part(&q, sha);
+        for (int j = 0; j < k->use_count; ++j) { key_part(&q, k->uses[j].alias); sb_printf(&q, "%d:", k->uses[j].to); }
+    }
+    clack_sha256_hex_buf((const uint8_t *)q.data, q.len, question);
+    sb_free(&q);
+    snprintf(path, sizeof(path), "%s/check", root);
+    if (!clack_mkdir_p(path) || snprintf(path, sizeof(path), "%s/check/%s", root, where) >= (int)sizeof(path)) return false;
+    if (again) { clack_slice_learn(path, question); *answer = SLICE_ALL; }
+    else *answer = clack_slice_begin(path, question);
+    return true;
+}
+static int check_impl(const BuildRequest *req, bool again) {
+    Build b = {0};
+    SliceAnswer answer = SLICE_ALL;
+    b.req = req;
+    arena_init(&b.arena); sourceset_init(&b.ss); diag_init(&b.diags); sb_init(&b.c); sb_init(&b.h);
+    b.target = resolve_target(req->target);
+    bool using = clack_cas_use(), ok = false, whole = false, more = false;
+    if (!b.target) { complain("unsupported target (see clack doctor)", req->target); goto done; }
+    if (!load_project(&b.arena, &b.project, req, b.target) || !load_packages(&b.arena, &b.project, req, b.target, &b.ss)) goto done;
+    b.output = artifact_path(&b.arena, req, &b.project, b.target);
+    bool keeps = sliced(&b, again, &answer);
+    if (keeps && answer == SLICE_SAME) ok = true;
+    else {
+        ok = analyze(&b) && distinct_outputs(&b) && generate(&b);
+        if (keeps) {
+            bool known = clack_slice_end(&b.diags, &b.ss);
+            more = answer == SLICE_SOME && !ok && clack_slice_more(&b.diags);
+            whole = !more && answer == SLICE_SOME && !(ok ? known : clack_slice_vouches(&b.diags, &b.ss));  /* the edit reaches further than what was looked at */
+        }
+    }
+    if (keeps && req->verbose && !whole && !more) {
+        int all, n = clack_slice_checked(&all);
+        if (answer == SLICE_ALL) fprintf(stderr, "clack: checked all %d functions\n", all);
+        else fprintf(stderr, "clack: checked %d of %d functions, the others are as they were\n", n, all);
+    }
+done:
+    if (!whole && !more) {
+        if (req->json_diag) {
+            if (!ok && !b.diags.error_count) diag_add(&b.diags, DIAG_ERROR, "E0001", (Span){0}, "build failed", "see driver messages on stderr");
+            diag_print_json(&b.diags, &b.ss, stdout);
+        } else if (b.diags.count) diag_print_human(&b.diags, &b.ss, stderr);
+    }
+    clack_slice_again = more;
+    clack_slice_stop();
+    cleanup_build(&b);
+    if (using) clack_cas_leave();
+    return whole || more ? check_impl(req, whole) : ok ? 0 : 1;
+}
+
 static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verify, bool ephemeral) {
     Build b = {0};
     b.req = req;
@@ -1529,7 +1598,7 @@ int clack_cmd_bench(const BuildRequest *r) { return run_impl(r, false, true); }
 int clack_cmd_check(const BuildRequest *req) {
     BuildRequest r = *req;
     r.check_only = true;
-    return build_impl(&r, NULL, 0, false, false);
+    return r.verify_strict || r.evidence_path || r.antt_out_dir || r.header_out_path ? build_impl(&r, NULL, 0, false, false) : check_impl(&r, false);
 }
 int clack_cmd_verify(const BuildRequest *req) {
     BuildRequest r = *req;

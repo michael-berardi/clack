@@ -8,7 +8,7 @@ CC="${CC:-cc}"
 CFLAGS="${CFLAGS:--O2 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -pthread}"
 LDFLAGS="${LDFLAGS:--lm -pthread}"
 
-SRCS=(common diag lexer macro parser closures sema generic mir verify codegen_c cas driver macho elf embed package fetch main)
+SRCS=(common diag lexer slice macro parser closures sema generic mir verify codegen_c cas driver macho elf embed package fetch main)
 RUNTIME=(rt http net thread ml std)
 
 echo "[clack] building stage-0 compiler with $CC..."

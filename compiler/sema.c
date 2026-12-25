@@ -1,6 +1,7 @@
 /* Stage-0 name resolution, type and trust boundary checks. */
 #include <ctype.h>
 #include "clack.h"
+#include "slice.h"
 #include "package.h"
 #include "serde_library.h"
 #include "generic_library.h"
@@ -179,6 +180,7 @@ static bool collect_file(Sema *s,int id,const char *name,Span at,const char *dir
     clack_token_list_free(&ts);
     if (!m) return false;
     m->rust_dialect |= sf->is_rust_dialect;
+    if (into) clack_slice_module(s->ss,at,id);
     if (into) { into->mod_items=m->items; into->mod_item_count=m->item_count; }
     char *outer=s->mod_name; s->mod_name=join_path(s,outer,name);
     collect(s,m,m->items,m->item_count,dir,depth+1);
@@ -3187,7 +3189,7 @@ static void uses_exist(Sema *s) {
         Item *u=p->all_uses[i]; const Package *from=&s->packages->v[package_of(s,u->module)];
         const char *path=u->use_path,*n=last(path); int to=-1;
         for (int k=0;k<from->use_count;k++) { size_t len=strlen(from->uses[k].alias); if (!strncmp(path,from->uses[k].alias,len) && !strcmp(path+len,n-2)) to=from->uses[k].to; }
-        if (to<0 || n<path+3 || eq(n,"*")) continue;
+        if (to<0 || n<path+3 || eq(n,"*") || !clack_slice_new_use(s->ss,u->span)) continue;
         clack_cfg.package=package_of(s,u->module); const ClackMacro *macro=clack_exported(s->a,arena_strndup(s->a,path,(size_t)(n-2-path)),n); clack_cfg.package=0;
         if (macro) continue;
         bool there=eq(s->packages->v[to].mount,"serde_json") && (eq(n,"json") || eq(n,"Map") || clack_library_fn(join_path(s,"serde_json",n)));
@@ -3587,6 +3589,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     for (int i=0;i<out_prog->impl_count && !abstract;i++) for (int j=0;j<out_prog->all_impls[i]->method_count;j++) {
         const char *n=out_prog->all_impls[i]->methods[j]->name; abstract|=eq(n,"iter") || eq(n,"iter_mut") || eq(n,"into_iter") || eq(n,"find") || eq(n,"rfind");
     }
+    clack_slice_program(&abstract,&methods);
     out_prog->whole=abstract && methods;
     if (abstract) traits_of_language(&s,methods);
     ordering(&s);
@@ -3609,6 +3612,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     int n=out_prog->fn_count;
     s.effects=arena_alloc(arena,(n+1)*sizeof(unsigned));
     memset(s.effects,0,(n+1)*sizeof(unsigned));
+    clack_slice_effects(ss,out_prog,s.effects,false);
     for (int i=0;i<out_prog->const_count;i++) {
         Item *c=out_prog->all_consts[i];
         s.mod_name=c->module; if (c->is_extern_c && !c->init_expr) continue;
@@ -3627,6 +3631,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
             changed |= old!=s.effects[c->from];
         }
     } while (changed);
+    clack_slice_effects(ss,out_prog,s.effects,true);
     for (Call *c=s.calls;c;c=c->next) {
         s.current=c->from; s.fn=out_prog->all_fns[c->from]; effects(&s,c->span,s.effects[c->to]);
     }

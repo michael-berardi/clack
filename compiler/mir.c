@@ -1,6 +1,7 @@
 /* Typed CFG construction. Locals are stable places (including temporaries);
  * -1 means no place. Argument markers immediately precede their call. */
 #include "clack.h"
+#include "slice.h"
 #include <ctype.h>
 
 static bool eq(const char *a,const char *b) { return a && b && !strcmp(a,b); }
@@ -2512,6 +2513,7 @@ static void find_stops(Arena *a,const SemaProgram *s,Late *late) {
     if (!any) return;
     late->stops=arena_alloc(a,sizeof(bool)*(size_t)(s->fn_count+1)); memset(late->stops,0,sizeof(bool)*(size_t)(s->fn_count+1));
     Stopping r={.s=s,.late=late};
+    clack_slice_stops(s,late->stops,&late->aborts,false);
     bool *been=arena_alloc(a,sizeof(bool)*(size_t)(s->fn_count+1)),all=true; memset(been,0,sizeof(bool)*(size_t)(s->fn_count+1));
     do {  /* once more only where the first look did not know that it can be stopped */
         bool aborts=late->aborts; r.more=false;
@@ -4356,7 +4358,7 @@ bool clack_build_and_check_mir(Arena *arena,const SemaProgram *sema,MirProgram *
     Program all={.fns=arena_alloc(arena,(size_t)(sema->fn_count+1)*sizeof(Checked)),.d=diags};
     all.of=arena_alloc(arena,(size_t)(sema->fn_count+1)*sizeof(int)); memset(all.of,0,(size_t)(sema->fn_count+1)*sizeof(int));
     index_methods(sema); Late late={0}; late.last=&late.tasks; int aside=0;
-    find_stops(arena,sema,&late);
+    find_stops(arena,sema,&late); clack_slice_stops(sema,late.stops,&late.aborts,true);
     for (int i=0;i<sema->fn_count;i++) {
         Item *it=sema->all_fns[i]; if (!it->body) continue;
         MirFunc *f=&out->funcs[out->func_count++];
@@ -4366,6 +4368,7 @@ bool clack_build_and_check_mir(Arena *arena,const SemaProgram *sema,MirProgram *
         size_t pairs=sizeof(bool)*((size_t)it->param_count*(size_t)it->param_count+1);
         unsigned char *keeps=arena_alloc(arena,pairs); memset(keeps,0,pairs);
         unsigned char *gives=arena_alloc(arena,(size_t)it->param_count+1); memset(gives,0,(size_t)it->param_count+1);
+        clack_slice_facts(it,keeps,gives,false);
         all.fns[all.count++]=(Checked){.l=l,.keeps=keeps,.gives=gives}; all.of[i]=all.count;
     }
     {
@@ -4396,6 +4399,7 @@ bool clack_build_and_check_mir(Arena *arena,const SemaProgram *sema,MirProgram *
         for (int i=0;i<all.count;i++) { all.fns[i].state=UNCHECKED; all.fns[i].asked=false; }
         for (int i=0;i<all.count && !diags->error_count;i++) if (all.fns[i].state==UNCHECKED) { ownership(&all,&all.fns[i]); go_on(diags,&aside); }
     } while (all.again && !diags->error_count);
+    for (int i=0;i<all.count && !diags->error_count;i++) if (all.fns[i].gives) clack_slice_facts(all.fns[i].l.f->ast_item,all.fns[i].keeps,all.fns[i].gives,true);
     too_late(diags,&late); diags->error_count+=aside;
     return !diags->error_count;
 }

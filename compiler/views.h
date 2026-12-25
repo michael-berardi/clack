@@ -33,6 +33,7 @@ static int of_views(Views *v,TypeExpr *t) {
 }
 static bool is_number(Expr *e) { const char *t=ty(e); return number_width(t) || eq(t,"bool") || eq(t,"char") || eq(t,"()"); }
 static void comes(Views *v,Goes to,int what) {
+    if (v->marking && to.how==PLACED && what) clack_slice_comes(v->fn,to.texts,what);
     if (to.how!=PLACED || (*to.texts|what)==*to.texts) return;
     *to.texts|=(unsigned char)what; v->changed=true;
 }
@@ -717,7 +718,7 @@ static void refers_of(Lower *l) {
 }
 static void find_views(Lower *fns,int count) {
     if (!count) return;
-    unsigned char none=NOT_KNOWN; Views v={.none=&none};
+    unsigned char none=NOT_KNOWN; Views v={.none=&none}; clack_slice_places(fns[0].s);
     do {
         v.changed=false;
         for (int pass=0;pass<1+(int)v.marking;pass++) for (int i=0;i<count;i++) {
@@ -741,4 +742,5 @@ static void find_views(Lower *fns,int count) {
         }
         if (!v.changed && !v.marking) { v.marking=true; v.changed=true; } else if (v.marking) break;
     } while (v.changed);
+    clack_slice_viewed(fns[0].s);
 }

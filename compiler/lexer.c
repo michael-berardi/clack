@@ -1,4 +1,4 @@
-#include "clack.h"
+#include "slice.h"
 #include <limits.h>
 #include <errno.h>
 #include <math.h>
@@ -402,6 +402,14 @@ static void punctuation(Lexer *l) {
     emit(l, kind);
 }
 
+static void lex_all(Lexer *l);
+/* A part of a file, after what is in `out`: slice.c knows where each item begins. */
+bool clack_lex_part(Arena *arena, const SourceFile *sf, bool rust, size_t from, size_t to, uint32_t line, uint32_t col, TokenList *out, DiagList *diags) {
+    SourceFile part = *sf; part.len = to; int errors = diags->error_count;
+    Lexer l = {.arena = arena, .sf = &part, .out = out, .diags = diags, .rust = rust || sf->is_rust_dialect, .line = line, .col = col, .pos = from};
+    lex_all(&l); --out->count;  /* without the end of the file */
+    return errors == diags->error_count;
+}
 bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect, TokenList *out, DiagList *diags) {
     *out = (TokenList){0};
     int errors = diags->error_count;
@@ -421,6 +429,11 @@ bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect, TokenList 
         (l->pos + 2 >= sf->len || sf->data[l->pos + 2] != '[')) {
         while (l->pos < sf->len && peek(l, 0) != '\n') next(l);
     }
+    lex_all(l);
+    return errors == diags->error_count;
+}
+static void lex_all(Lexer *l) {
+    const SourceFile *sf = l->sf;
     for (;;) {
         while (space(peek(l, 0))) next(l);
         l->tok = (Token){.span = {sf->id, (uint32_t)l->pos, 0, l->line, l->col}};
@@ -450,7 +463,6 @@ bool clack_lex(Arena *arena, const SourceFile *sf, bool rust_dialect, TokenList 
         else if (ident_start(c)) identifier(l);
         else punctuation(l);
     }
-    return errors == diags->error_count;
 }
 
 /* `include!("file")`: the path is from the folder of the file that says it. A file that is not there is told of where the macro is read,
@@ -478,6 +490,9 @@ static bool include_files(Arena *arena, SourceSet *ss, int in, bool rust, const 
     return true;
 }
 bool clack_lex_file(Arena *arena, SourceSet *ss, int file_id, bool rust_dialect, TokenList *out, DiagList *diags) {
+    if (clack_slice == SLICE_PART && clack_slice_lex(arena, ss, file_id, rust_dialect, out, diags)) return true;
     SourceFile text = ss->files[file_id];
-    return clack_lex(arena, &text, rust_dialect, out, diags) && include_files(arena, ss, file_id, rust_dialect, out, 0, out, diags);
+    if (!clack_lex(arena, &text, rust_dialect, out, diags) || !include_files(arena, ss, file_id, rust_dialect, out, 0, out, diags)) return false;
+    clack_slice_file(ss, file_id, out);
+    return true;
 }
