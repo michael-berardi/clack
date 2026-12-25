@@ -39,10 +39,12 @@ fn advance(mut b: [Body; 5], dt: f64) {
             b[j].vy = q.vy + dy * p.mass * mag
             b[j].vz = q.vz + dz * p.mass * mag
         }
-        p.x += dt * p.vx
-        p.y += dt * p.vy
-        p.z += dt * p.vz
         b[i] = p
+    }
+    for i in 0u64..5 {
+        b[i].x += dt * b[i].vx
+        b[i].y += dt * b[i].vy
+        b[i].z += dt * b[i].vz
     }
 }
 

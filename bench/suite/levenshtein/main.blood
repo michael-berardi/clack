@@ -35,7 +35,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let cur: Vec<i64> = Vec.filled(n + 1, 0i64)
     for i in 0..n {
         row(a[i], b, prev, mut cur.items.slice_mut(0, n + 1), (i + 1).to_i64())
-        std.mem.swap(mut prev, mut cur)
+        let _ = std.slice.copy_from(mut prev.items.slice_mut(0, n + 1), cur)
     }
     std.sys.Stdio.write_out("distance=${prev[n]}\n")?
 }
