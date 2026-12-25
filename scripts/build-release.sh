@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds the files of a release from the committed tree into <folder>; publishes nothing.
 #   CLACK_SIGN_IDENTITY="Developer ID Application: ..." scripts/build-release.sh <folder>
+# CLACK_LAST_RELEASE is the compiler of the last release, if that is not the installed `clack`; nothing may be slower than with it.
 # 0.5.3 was built by hand without the target below, and started on macOS 27 only.
 set -eu
 MIN_MACOS=14.0
@@ -26,6 +27,8 @@ make -s -C "$WORK/source" -o all install PREFIX="$WORK/$NAME"
 BIN="$WORK/$NAME/bin/clack"
 codesign --force --options runtime --timestamp --identifier clack --sign "$CLACK_SIGN_IDENTITY" "$BIN"
 codesign --verify --strict "$BIN"
+# No release is slower than the one before: the programs of bench/suite, built by both and run in turns.
+python3 bench/suite/compare_release.py --old "${CLACK_LAST_RELEASE:-clack}" --new "$BIN" || fail "slower than the last release (${CLACK_LAST_RELEASE:-the installed clack})"
 min=$(vtool -show-build "$BIN" | awk '$1 == "minos" { print $2; exit }')
 [ "$min" = "$MIN_MACOS" ] || fail "the compiler needs macOS ${min:-unknown}, a release must start on $MIN_MACOS"
 # /home/linuxbrew is where Homebrew lives on every Linux computer: the compiler looks for clang there.
