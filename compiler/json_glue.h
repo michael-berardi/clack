@@ -425,7 +425,7 @@ static void reads_fields(CG *g,StructField *f,int n,Text to,Text rules,Text expe
             }
             g->indent--; line(g,"}");
         }
-        line(g,"free(rest.data);");
+        line(g,"clack_free(rest.data);");
     } else line(g,"goto read; read:;");
     for (int i=0;i<n;i++) {
         if (f[i].is_ghost || (!left_out(g,&f[i],false) && SERDE(&f[i],"flatten"))) continue;
@@ -531,7 +531,7 @@ static void reads_enum(CG *g,Text t,Item *it) {
         else line(g,"case %d: ok = %s(&part, out); break;",i,reads_payload(g,t,it,i));
     }
     g->indent--; line(g,"}");
-    if (tag) { line(g,"free(rest.data);"); line(g,"return clack_jr_joined(in, &part, ok, %s);",content?"false":"true"); return; }
+    if (tag) { line(g,"clack_free(rest.data);"); line(g,"return clack_jr_joined(in, &part, ok, %s);",content?"false":"true"); return; }
     line(g,"return clack_jr_end_of_enum(in);"); g->indent--; line(g,"}");
     line(g,"switch (which) {"); g->indent++;
     for (int i=0;i<it->variant_count;i++) {
