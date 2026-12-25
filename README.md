@@ -72,15 +72,15 @@ One small program reads a bit of data, writes it back in a fixed order and compu
 
 | | Time | Memory | Program size |
 |---|---:|---:|---:|
-| Clack | 14 ms | 2.0 MB | 103 KB |
-| Rust | 33 ms | 2.2 MB | 352 KB |
-| Go | 112 ms | 13.0 MB | 2.7 MB |
-| Node.js | 157 ms | 49.8 MB | |
-| Python | 148 ms | 18.0 MB | |
+| Clack | 13 ms | 2.0 MB | 103 KB |
+| Rust | 27 ms | 2.2 MB | 352 KB |
+| Go | 99 ms | 12.6 MB | 2.7 MB |
+| Node.js | 129 ms | 49.5 MB | |
+| Python | 129 ms | 18.0 MB | |
 
-A one-line program builds from nothing in 27 ms, against 50 ms in C and 85 ms in Rust.
+A one-line program builds from nothing in 22 ms, against 42 ms in C and 71 ms in Rust.
 
-Measured with Clack 0.8.0 on one Apple silicon Mac. The program in the table uses Clack's built-in functions. In 22 others, against C, Rust, Go, Swift and Blood, Clack is the fastest in 11 and within 3% of the fastest in 7 more. Blood is 5 to 6% faster at sorting texts, and C is 14 and 36% ahead in two programs with mostly decimal arithmetic. [Method and all results](docs/guide.md#measured)
+Measured with Clack 0.9.0 on one Apple silicon Mac. The program in the table uses Clack's built-in functions. In 23 others, against C, Rust, Go, Swift and Blood, Clack is the fastest in 13 and level with the fastest, within 3%, in 6 more. Blood and C are 3 to 5% ahead at sorting numbers, and C 16 and 43% in two programs with decimal arithmetic. [Method and all results](docs/guide.md#measured)
 
 ## Packages
 

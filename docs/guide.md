@@ -133,29 +133,29 @@ Each program parses a small JSON text, writes it back with sorted keys and hashe
 
 | | Time | Memory | Binary |
 |---|---:|---:|---:|
-| Clack | 13.62 ms | 1.95 MiB | 100.4 KiB |
-| Rust | 32.55 ms | 2.11 MiB | 343.9 KiB |
-| Go | 112.32 ms | 12.36 MiB | 2,602.7 KiB |
-| Node.js | 157.01 ms | 47.46 MiB | |
-| Python | 148.22 ms | 17.17 MiB | |
+| Clack | 13.31 ms | 1.94 MiB | 100.4 KiB |
+| Rust | 27.31 ms | 2.11 MiB | 343.9 KiB |
+| Go | 99.16 ms | 12.00 MiB | 2,602.7 KiB |
+| Node.js | 129.17 ms | 47.23 MiB | |
+| Python | 128.56 ms | 17.16 MiB | |
 
 Release build of the same program:
 
 | | After an edit | From nothing |
 |---|---:|---:|
-| Clack | 34.4 ms | 34.9 ms |
-| Go | 152.4 ms | 2,044.0 ms |
-| Rust | 274.5 ms | 2,276.1 ms |
+| Clack | 29.9 ms | 29.6 ms |
+| Go | 124.1 ms | 1,529.6 ms |
+| Rust | 218.9 ms | 1,861.6 ms |
 
 A one-line program, from nothing:
 
 | | Time |
 |---|---:|
-| Clack | 26.7 ms |
-| C | 49.6 ms |
-| Rust | 85.4 ms |
-| Swift | 183.0 ms |
-| Go | 1,557.8 ms |
+| Clack | 22.4 ms |
+| C | 42.0 ms |
+| Rust | 70.8 ms |
+| Swift | 157.0 ms |
+| Go | 1,335.1 ms |
 
 The same on Linux, in Debian 13 on that Mac:
 
@@ -166,43 +166,44 @@ The same on Linux, in Debian 13 on that Mac:
 | C, clang 19 | 32.1 ms |
 | Rust | 66.6 ms |
 
-- One Apple silicon Mac with macOS 27, Clack 0.8.0. The first table is processor time, the others are time on the clock. Each figure is the lowest median of 4 complete runs, for every language alike. The Linux table is from Clack 0.9.0 and Rust 1.101, with the lowest median of 3 runs of 40 builds. Clack 0.6.2 took 5 ms less on the same Mac. <!-- audit: older Clack -->
+- One Apple silicon Mac with macOS 27, Clack 0.9.0. The first table is processor time, the others are time on the clock. Each figure is the lowest median of 4 complete runs, for every language alike. The Linux table is from Clack 0.9.0 and Rust 1.101, with the lowest median of 3 runs of 40 builds. Clack 0.6.2 took 5 ms less on the same Mac. <!-- audit: older Clack -->
 - The first table uses Rust with link-time optimization, stripping and abort on panic. The second uses Cargo's default release profile.
-- "From nothing" is an empty cache for each language. The library that comes with a language is ready in Clack, C, Rust and Swift; Go builds its own first, and takes 49.8 ms for the one-line program once that is done.
+- "From nothing" is an empty cache for each language. The library that comes with a language is ready in Clack, C, Rust and Swift; Go builds its own first, and takes 43.6 ms for the one-line program once that is done.
 - Clack has JSON and SHA-256 built in. Rust builds `serde_json` and `sha2` from source, which is most of its time from nothing.
 
 [Raw results](../bench/results/apple-silicon-arm64.json) · [Method](../bench/bench.py) · `make bench` runs it again and needs every language installed
 
-22 more programs, each written the same way in every language with only the library that comes with it:
+23 more programs, each written the same way in every language with only the library that comes with it:
 
 | Milliseconds | Clack | Blood | C | Rust | Go | Swift |
 |---|---:|---:|---:|---:|---:|---:|
-| Append to a list | 17 | 87 | 86 | 100 | 318 | 111 |
-| List of structs | 75 | 142 | 141 | 160 | 359 | 176 |
-| Recursive function calls | 89 | 190 | 157 | 167 | 220 | 221 |
-| Build and walk binary trees | 99 | 185 | 171 | 149 | 225 | 212 |
-| Sort numbers, library | 43 | 53 | 404 | 109 | 349 | 474 |
-| Build a long text | 37 | 46 | 72 | 99 | 207 | 576 |
-| Split texts | 40 | 47 | 165 | 205 | 154 | 790 |
-| Read a file line by line | 27 | 29 | 84 | 62 | 98 | 728 |
-| Read and write JSON | 20 | 21 |  |  | 357 | 202 |
-| Reorder small lists | 108 | 112 | 120 | 121 | 130 | 359 |
-| SHA-256 | 32 | 33 | 209 | 209 | 74 | 65 |
-| Multiply matrices | 78 | 79 | 79 | 79 | 253 | 973 |
-| Map with text keys | 27 | 27 | 98 | 102 | 132 | 91 |
-| Prime sieve | 218 | 218 | 218 | 272 | 269 | 344 |
-| Distance between two texts | 103 | 102 | 104 | 109 | 175 | 310 |
-| Sort numbers, by hand | 252 | 249 | 252 | 434 | 389 | 480 |
-| Map with number keys | 271 | 266 | 910 | 908 | 1044 | 708 |
-| Spectral norm | 206 | 263 | 282 | 201 | 274 | 401 |
-| Sort texts, by hand | 113 | 107 | 468 | 174 | 156 | 122 |
-| Sort texts, library | 34 | 32 | 152 | 125 | 102 | 109 |
-| Mandelbrot set | 159 | 159 | 140 | 159 | 164 | 159 |
-| Orbits of planets | 150 | 146 | 110 | 158 | 188 | 182 |
+| Append to a list | 11 | 60 | 60 | 73 | 251 | 63 |
+| Recursive function calls | 91 | 161 | 149 | 150 | 232 | 247 |
+| Build and walk binary trees | 81 | 159 | 144 | 132 | 201 | 178 |
+| List of structs | 49 | 79 | 78 | 102 | 241 | 116 |
+| Split texts | 25 | 32 | 120 | 143 | 110 | 531 |
+| Sort texts, library | 21 | 27 | 103 | 58 | 75 | 89 |
+| Sort numbers, library | 32 | 40 | 373 | 88 | 324 | 428 |
+| Read a file line by line | 18 | 21 | 66 | 49 | 72 | 546 |
+| Map with text keys | 11 | 12 | 46 | 44 | 79 | 42 |
+| Build a long text | 27 | 30 | 49 | 74 | 214 | 421 |
+| Read and write JSON | 13 | 15 |  |  | 290 | 166 |
+| Sort texts, by hand | 66 | 71 | 199 | 101 | 99 | 82 |
+| Reorder small lists | 102 | 107 | 114 | 111 | 119 | 301 |
+| SHA-256 | 25 | 26 | 157 | 165 | 53 | 42 |
+| Prime sieve | 154 | 155 | 157 | 202 | 191 | 278 |
+| Spectral norm | 208 | 213 | 262 | 208 | 286 | 219 |
+| Distance between two texts | 86 | 86 | 86 | 87 | 138 | 231 |
+| Multiply matrices | 62 | 62 | 62 | 62 | 170 | 662 |
+| Map with number keys | 99 | 98 | 640 | 367 | 786 | 481 |
+| Sort numbers, digit by digit | 112 | 113 | 108 | 114 | 124 | 124 |
+| Sort numbers, by hand | 226 | 215 | 216 | 372 | 342 | 414 |
+| Mandelbrot set | 139 | 138 | 120 | 140 | 139 | 139 |
+| Orbits of planets | 138 | 137 | 97 | 151 | 146 | 177 |
 
-- Processor time, the median of 15 runs on the same Mac with Clack 0.8.0 and Blood 0.0.22. The Mac was busy with other work, so the languages took turns run by run: compare within a row. A quiet Mac gives lower numbers for all.
+- Processor time, the median of 15 runs on the same Mac with Clack 0.9.0 and Blood 0.0.22. The languages took turns run by run, while the Mac did a little other work: compare within a row.
 - Each language has its own release settings. For [Blood](https://github.com/anomalyco/blood) it is the better of `blood build` and `blood build --opt 3 --lto thin`, row by row. Every program has to print the same in all languages.
-- Clack is the fastest in 11 of the 22 and within 3% of the fastest in 7 more. Blood sorts texts 5 to 6% faster. C is ahead by 14 and 36% in the last two rows: it does a multiplication and an addition as one step, which rounds once. Clack rounds after each, as Rust does, so that a program gives the same result everywhere. `a.mul_add(b, c)` is the one-step form.
+- Clack is the fastest in 13 of the 23 and level with the fastest, within 3%, in 6 more. Blood is 5% faster at sorting numbers by hand, and C 3% at sorting them digit by digit. C is ahead by 16 and 43% in the last two rows: it does a multiplication and an addition as one step, which rounds once. Clack rounds after each, as Rust does, so that a program gives the same result everywhere. `a.mul_add(b, c)` is the one-step form.
 - Clack, Blood and Swift check for overflow and for the bounds of lists in these programs. Rust and Go check bounds only, and C neither.
 - C and Rust have no JSON in their own library, so they are left out there. Their SHA-256, and the maps in C, are written out in the program.
 - Speed is not memory: sorting texts with Clack's library uses up to 3.6 times the memory of the leanest language here. The raw results have both.

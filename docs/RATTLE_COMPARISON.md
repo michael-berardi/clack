@@ -38,10 +38,10 @@ calls itself a [research preview] and lists [known holes].
   It needs no AI model or proof assistant. When it fails, you cannot supply a
   proof of your own. Rattle also [discharges routine proofs itself][Rattle proofs]
   and lets you prove the rest with a tactic or by hand.
-- In one [benchmark][Clack benchmark] on an Apple silicon Mac, Clack 0.8.0 built
-  a small JSON program in 35 ms from scratch and 34 ms after an edit (medians,
-  release builds). A one-line program took 27 ms from scratch, against 50 ms in C
-  and 85 ms in Rust. The benchmark did not measure Rattle.
+- In one [benchmark][Clack benchmark] on an Apple silicon Mac, Clack 0.9.0 built
+  a small JSON program in 30 ms from scratch and 30 ms after an edit (medians,
+  release builds). A one-line program took 22 ms from scratch, against 42 ms in C
+  and 71 ms in Rust. The benchmark did not measure Rattle.
 
 ## What a Clack build tells you
 
