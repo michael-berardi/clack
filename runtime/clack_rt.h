@@ -164,6 +164,15 @@ static inline size_t clack_bounds_check(size_t idx, size_t len, const char *file
     return idx;
 }
 
+/* The same for `x >> 34` and the like. clang would turn that being below 1000 into x >> 37 being below 125, one step more in every round, since x >> 34 is
+ * needed anyway. It is not told where the number comes from. */
+static inline size_t clack_bounds_shifted(size_t idx, size_t len, const char *file, int line) {
+#if defined(__clang__) && defined(__OPTIMIZE__) && (defined(__aarch64__) || defined(__x86_64__))
+    __asm__("" : "+r"(idx));
+#endif
+    return clack_bounds_check(idx, len, file, line);
+}
+
 /* ---- Bits of a number: how many are set, and how many are not above the highest and below the lowest that is (64 when none is) ---- */
 #if defined(__GNUC__) || defined(__clang__)
 static inline uint32_t clack_bits_ones(uint64_t x) { return (uint32_t)__builtin_popcountll(x); }
