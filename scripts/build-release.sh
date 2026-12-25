@@ -28,7 +28,8 @@ codesign --force --options runtime --timestamp --identifier clack --sign "$CLACK
 codesign --verify --strict "$BIN"
 min=$(vtool -show-build "$BIN" | awk '$1 == "minos" { print $2; exit }')
 [ "$min" = "$MIN_MACOS" ] || fail "the compiler needs macOS ${min:-unknown}, a release must start on $MIN_MACOS"
-if LC_ALL=C grep -aqE '/(Users|home)/[A-Za-z0-9._-]+/' "$BIN"; then fail "the compiler holds a path of the home folder it was built in"; fi
+# /home/linuxbrew is where Homebrew lives on every Linux computer: the compiler looks for clang there.
+if LC_ALL=C grep -aoE '/(Users|home)/[A-Za-z0-9._-]+/' "$BIN" | grep -qvx '/home/linuxbrew/'; then fail "the compiler holds a path of the home folder it was built in"; fi
 [ "$("$BIN" --version)" = "clack $VERSION" ] || fail "the compiler is not $VERSION"
 
 # What was packed has to build and run a program by itself.
