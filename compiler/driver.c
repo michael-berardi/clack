@@ -1490,11 +1490,11 @@ static int check_impl(const BuildRequest *req, bool again) {
     b.req = req;
     arena_init(&b.arena); sourceset_init(&b.ss); diag_init(&b.diags); sb_init(&b.c); sb_init(&b.h);
     b.target = resolve_target(req->target);
-    bool using = clack_cas_use(), ok = false, whole = false, more = false;
+    bool using = clack_cas_use(), ok = false, whole = false, more = false, keeps = false;
     if (!b.target) { complain("unsupported target (see clack doctor)", req->target); goto done; }
     if (!load_project(&b.arena, &b.project, req, b.target) || !load_packages(&b.arena, &b.project, req, b.target, &b.ss)) goto done;
     b.output = artifact_path(&b.arena, req, &b.project, b.target);
-    bool keeps = (!req->seen || req->seen_parts) && sliced(&b, again, &answer);
+    keeps = (!req->seen || req->seen_parts) && sliced(&b, again, &answer);
     if (keeps && answer == SLICE_SAME) ok = true;
     else {
         ok = analyze(&b) && distinct_outputs(&b) && generate(&b);

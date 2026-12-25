@@ -1495,7 +1495,12 @@ static FILE *stream(int fd, const char *mode) {
 #else
 static ssize_t stream_read(void *f, char *to, size_t n) { return read((int)(intptr_t)f, to, n); }
 static ssize_t stream_write(void *f, const char *from, size_t n) { ssize_t r = write((int)(intptr_t)f, from, n); return r < 0 ? 0 : r; }
-static int stream_seek(void *f, off64_t *at, int from) { off_t r = lseek((int)(intptr_t)f, (off_t)*at, from); if (r < 0) return -1; *at = r; return 0; }
+#ifdef __GLIBC__
+typedef off64_t StreamPlace;
+#else
+typedef off_t StreamPlace;  /* musl: 64 bits everywhere, and no other name for it */
+#endif
+static int stream_seek(void *f, StreamPlace *at, int from) { off_t r = lseek((int)(intptr_t)f, (off_t)*at, from); if (r < 0) return -1; *at = r; return 0; }
 static int stream_close(void *f) { return close((int)(intptr_t)f); }
 static struct { FILE *f; int fd; } streams[64];
 static FILE *stream(int fd, const char *mode) {
