@@ -21,6 +21,12 @@ $Srcs = @(
   "$Root\compiler\embed.c",
   "$Root\compiler\package.c",
   "$Root\compiler\fetch.c",
+  "$Root\compiler\jsonrpc.c",
+  "$Root\compiler\lsp_tree.c",
+  "$Root\compiler\lsp_names.c",
+  "$Root\compiler\lsp_look.c",
+  "$Root\compiler\lsp_ask.c",
+  "$Root\compiler\lsp.c",
   "$Root\compiler\main.c"
 )
 

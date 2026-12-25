@@ -438,7 +438,7 @@ static void configure(Build *b) {
     char cwd[PATH_CAP];
     if (*root != '/' && !(*root && root[1] == ':') && clack_cwd(cwd, sizeof(cwd))) root = eq(root, ".") ? arena_strdup(&b->arena, cwd) : join(&b->arena, cwd, root);
     clack_cfg = (ClackCfg){.target = b->target, .features = on, .pkg_name = p->name, .pkg_version = p->release_version ? p->release_version : "0.0.0",
-                           .pkg_dir = root, .test = r->test_mode, .release = r->release, .whole = b->whole};
+                           .pkg_dir = root, .test = r->test_mode, .release = r->release, .whole = b->whole || r->whole};
 }
 
 static bool analyze_as_written(Build *b) {
@@ -1435,7 +1435,10 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
     }
     if (req->verbose && !req->check_only) fprintf(stderr, "clack: built %s (%s)\n", b.output, b.binary_sha);
 done:
-    if (req->json_diag) {
+    if (req->seen) {
+        ClackSeen all = {&b.ss, &b.sema, &b.mir, &b.proofs, &b.diags, &b.project.uses, ok};
+        req->seen(req->seen_at, &all);
+    } else if (req->json_diag) {
         if (!ok && !b.diags.error_count)
             diag_add(&b.diags, DIAG_ERROR, "E0001", (Span){0}, "build failed", "see driver messages on stderr");
         if (verify && ok && !b.diags.count) {
@@ -1830,6 +1833,22 @@ static int format_file(const char *path, bool check_only) {
     sourceset_free(&ss);
     arena_free(&a);
     return rc;
+}
+
+const char *clack_entry_of(Arena *a, const char *root) {
+    Project p = {0}; BuildRequest r = {.input_path = root};
+    return load_project(a, &p, &r, clack_default_target()) ? p.entry : NULL;
+}
+/* The same for a text that an editor has. */
+bool clack_format_text(const char *path, const char *text, size_t len, StrBuf *out) {
+    SourceSet ss;
+    DiagList dl;
+    Arena a;
+    arena_init(&a); sourceset_init(&ss); diag_init(&dl);
+    int id = sourceset_add_memory(&ss, path, text, len);
+    bool ok = id >= 0 && format_source(&a, &ss.files[id], out, &dl);
+    diag_free(&dl); sourceset_free(&ss); arena_free(&a);
+    return ok;
 }
 
 typedef int (*VisitSource)(const char *, bool);

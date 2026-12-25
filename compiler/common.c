@@ -228,7 +228,10 @@ const char *clack_host_os(void) { return HOST_OS; }
 const char *clack_host_arch(void) { return HOST_ARCH; }
 const char *clack_default_target(void) { return HOST_ARCH TRIPLE; }
 
+const ClackWatch *clack_watch;
+const char *(*clack_unsaved)(const char *path, size_t *len);
 bool clack_file_exists(const char *path) {
+    if (clack_unsaved && path) { size_t n; if (clack_unsaved(path, &n)) return true; }
     struct STAT st;
     return STAT(path, &st) == 0;
 }
@@ -326,6 +329,14 @@ static bool read_stream(FILE *fp, StrBuf *buf) {
 }
 
 char *clack_read_file_all(const char *path, size_t *len_out) {
+    size_t held = 0;
+    const char *text = clack_unsaved ? clack_unsaved(path, &held) : NULL;
+    if (text) {
+        char *copy = resize(NULL, held + 1);
+        memcpy(copy, text, held); copy[held] = 0;
+        if (len_out) *len_out = held;
+        return copy;
+    }
     FILE *fp = fopen(path, "rb");
     if (!fp) return NULL;
     StrBuf buf = {0};

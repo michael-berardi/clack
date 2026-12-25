@@ -1287,6 +1287,7 @@ static T *apply(G *g, Expr *e, Item *fn, Impl *im, Sub *up, T *self, int skip, T
 }
 static T *use_found(G *g, Expr *e, Found *f, int skip, T *want, Do what) {
     Sub *own; const char *who = source(f->fn);
+    if (clack_watch) clack_watch->calls(e->span, f->fn);
     if (f->trait && !f->im && resolve(f->self)->kind != TY_DYN) {
         T *t = named(g, f->trait->name, 0, NULL, NULL); t->args = f->sub->types; t->arg_count = f->sub->count;
         T *ret = apply(g, e, f->fn, NULL, f->sub, f->self, skip, want, who, &own);
@@ -1348,6 +1349,7 @@ static void pattern_in(G *g, Pattern *p, T *t, bool by_ref) {
     T *whole = resolve(t), *in = plain(t);
     bool seen = whole && whole->kind == TY_REF, mut = seen && whole->is_mut;
     constant_in(g, p, in);
+    if (clack_watch && (p->kind == PAT_IDENT || p->kind == PAT_AT)) clack_watch->type(p->span, t, p->name);
     if (p->kind == PAT_IDENT) { let_name(g, p->name, t); if (g->env && by_ref && eq(g->env->name, p->name)) g->env->plain = true; return; }
     if (p->kind == PAT_OR) { for (int i = 0; i < p->sub_count; ++i) pattern_in(g, p->subpats[i], t, by_ref); return; }
     if (p->kind == PAT_REF) { if (p->sub_count) pattern_in(g, p->subpats[0], seen ? whole->inner : t, false); return; }
@@ -3410,8 +3412,11 @@ static T *infer(G *g, Expr *e, T *want) {
     if (e->known) return e->known;
     apart(g, e); later_(g, e, want);
     if (want && (e->kind == EXPR_METHOD_CALL || e->kind == EXPR_IDENT) && kept_iterator(g, want) && g->fn && !in_library(g, g->fn)) { by_steps(g, e); if (e->known) return e->known; }
+    Span at = e->span;
     T *t = infer_any(g, e, want);
-    return e->known = t ? t : open(g, NULL);
+    if (!t) t = open(g, NULL);
+    if (clack_watch) clack_watch->type(at, t, NULL);
+    return e->known = t;
 }
 static bool wait_over(G *g, Wait *w) {
     T *of = resolve(w->of);
