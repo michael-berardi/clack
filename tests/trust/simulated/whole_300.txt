@@ -1,0 +1,59 @@
+PASS paused_hour
+paused_hour: 300 interleavings by chance, none failed
+PASS paused_timeout
+paused_timeout: 300 interleavings by chance, none failed
+PASS permits
+permits: 300 interleavings by chance, none failed
+FAIL stuck_channel
+deadlock: every task waits, and no time runs out
+  main at whole.cl:44: waits for the result of task 1
+  task 1 (started at whole.cl:42) at whole.cl:42: receives from channel 1 (made at whole.cl:41)
+
+simulated test `stuck_channel` failed in interleaving 1 of 300: a deadlock at whole.cl:42
+  step  task          does
+     1  main          starts task 1  (whole.cl:42)
+     2                waits for the result of task 1  (whole.cl:44)
+     3  task 1        begins  (whole.cl:42)
+     4                receives from channel 1 (made at whole.cl:41)  (whole.cl:42)
+run it again: clack test -- --replay cs1-S-0-0
+
+PASS files
+files: 300 interleavings by chance, none failed
+PASS saves
+saves: 300 interleavings by chance, none failed
+FAIL saves_badly
+whole.cl:83: panic: lost: ""
+
+simulated test `saves_badly` failed in interleaving 31 of 300: a panic at whole.cl:83
+shrunk from 1 to 1 choice that differs from the ordinary run
+  step  task          does
+     1  main          makes or opens s  (whole.cl:83)
+     2                writes to s  (whole.cl:83)
+     3                makes or opens s  (whole.cl:83)
+     4                writes to s  (whole.cl:83)
+     5                gets an error that the test put there: Input/output error  (whole.cl:83)
+     6                opens s  (whole.cl:83)
+     7                reads s  (whole.cl:83)
+run it again: clack test -- --replay cs1-S-1e-0f4.2
+
+FAIL network
+error: a simulated test cannot open a socket (whole.cl:86): it would leave the simulation. Put it behind a trait or a function that the test replaces, or use #[test] alone.
+
+simulated test `network` failed in interleaving 1 of 300: something that cannot be simulated at whole.cl:86
+run it again: clack test -- --replay cs1-S-0-0
+
+FAIL program
+error: a simulated test cannot start a program (whole.cl:88): it would leave the simulation. Put it behind a trait or a function that the test replaces, or use #[test] alone.
+
+simulated test `program` failed in interleaving 1 of 300: something that cannot be simulated at whole.cl:88
+run it again: clack test -- --replay cs1-S-0-0
+
+FAIL c_call
+error: a simulated test cannot call the C function `abs` (whole.cl:91): it would leave the simulation. Put it behind a trait or a function that the test replaces, or use #[test] alone.
+
+simulated test `c_call` failed in interleaving 1 of 300: something that cannot be simulated at whole.cl:91
+run it again: clack test -- --replay cs1-S-0-0
+
+PASS panics
+panics: 300 interleavings by chance, none failed
+6 passed; 5 failed

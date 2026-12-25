@@ -1,0 +1,6 @@
+[package]
+name = "model"
+version = "1.0.0"
+description = "Model checking: every state of a small model of your design, shortest counterexamples, liveness, linearizability."
+
+[dependencies]

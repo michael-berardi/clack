@@ -323,6 +323,7 @@ static void leave_line(Line *l, Waiter *w) {
     *at = w->next;
     if (l->last == w) l->last = before;
 }
+bool clack_no_real_time = false;  /* a simulated test: clack_sim.c */
 static void cond_until(pthread_cond_t *cond, pthread_mutex_t *mutex, int64_t until);
 enum { WOKEN, STOPPED, LATE };
 /* `again`: it was woken before and found nothing, so it keeps its place. until: monotonic, 0 for no end. */
@@ -714,7 +715,7 @@ static void cond_until_(pthread_cond_t *cond, pthread_mutex_t *mutex, int64_t un
     if (!until) { pthread_cond_wait(cond, mutex); return; }
     int64_t left = until - clack_time_monotonic_ns();
     if (left <= 0) return;
-    if (left > 1000000000) left = 1000000000;
+    if (left > 1000000000 && !clack_no_real_time) left = 1000000000;
     struct timespec at;
     clock_gettime(CLOCK_REALTIME, &at);
     int64_t ns = at.tv_nsec + left;
@@ -765,6 +766,9 @@ static void op_panicked(char *message) {
 }
 static const ClackStopOps stop_ops = {op_stoppable, op_stopped, op_giving_up, op_wake_fd, op_left_ms, op_claim, op_turn, op_nap,
                                       op_watch, op_unwatch, op_cond_wait, op_panicked, op_holds};
+
+/* For clack_sim.c: what a task waits on, and what says that it is over. */
+void *clack_task_part(ClackTaskState *t, bool done) { return done ? &t->done_lock : &t->lock; }
 
 /* What a JoinSet waits for: the tasks of it that are over, in the order in which they ended. Each is kept until it is taken from here. */
 typedef struct Bell { pthread_mutex_t lock; Line line; atomic_int refs; ClackTaskState **over; size_t head, len, cap; } Bell;
@@ -822,6 +826,7 @@ void clack_std_seat_wait(int64_t ns) {
 }
 bool clack_std_task_over(int64_t t) { return atomic_load(&task_at(t)->done); }
 bool clack_std_task_stopped(void) { return clack_stopped(); }
+void clack_std_task_paused(void) { if (!clack_no_real_time) clack_panic("time is not frozen: `advance` is for a test with start_paused = true, or a simulated one", __FILE__, __LINE__); }
 int64_t clack_std_bell_new(void) {
     Bell *b = clack_calloc(1, sizeof *b);
     if (pthread_mutex_init(&b->lock, NULL)) clack_fatal("cannot make a set of tasks");

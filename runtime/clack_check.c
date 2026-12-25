@@ -505,7 +505,8 @@ ClackTestArgs clack_test_args(int argc, char **argv) {
             size_t len = strcspn(a, "=");
             for (size_t i = 0; i < sizeof no_matter / sizeof *no_matter; ++i) known |= strlen(no_matter[i]) == len && !strncmp(a, no_matter[i], len);
             if (known) continue;
-            fprintf(stderr, "error: a test program has no option %s\n", a);
+            bool sim = !strncmp(a, "--schedules", 11) || !strncmp(a, "--preemptions", 13) || !strncmp(a, "--limit", 7);
+            fprintf(stderr, sim ? "error: %s is for tests marked #[test(simulated)], and this program has none\n" : "error: a test program has no option %s\n", a);
             t.bad = true;
         }
         if (into && (!number(v, into) || (!*into && into != &t.seed))) { fprintf(stderr, "error: %.*s needs a number%s\n", (int)strcspn(a, "="), a, into == &t.seed ? "" : " from 1 on"); t.bad = true; }
@@ -847,6 +848,7 @@ static void take_note(Result *r) {
     }
 }
 
+bool clack_check_sim_asked; bool (*clack_check_sim_takes)(const char *name);
 int clack_check_main(int argc, char **argv, const ClackCase *cases, int count) {
 #ifdef CLACK_FORKS
     if (argc == 5 && !strcmp(argv[1], "--clack-worker")) {
@@ -889,6 +891,7 @@ int clack_check_main(int argc, char **argv, const ClackCase *cases, int count) {
     int *takes = clack_calloc((size_t)count + 1, sizeof *takes);
     for (int i = 0; i < count; ++i) {
         takes[i] = clack_test_takes(&asked, cases[i].name, cases[i].ignored);
+        if (takes[i] && clack_check_sim_takes && !clack_check_sim_takes(cases[i].name)) takes[i] = 0;  /* a token is for one test */
         if (takes[i] == 1 && asked.fuzz && !cases[i].given) takes[i] = 0;  /* there is nothing to look for in it */
         if (takes[i] == 1) { ++chosen; given += cases[i].given; if (plan.same[i] < 0 && !plan.skip[i] && !plan.proved[i]) order[n++] = i; }
     }
@@ -959,12 +962,14 @@ int clack_check_main(int argc, char **argv, const ClackCase *cases, int count) {
             if (c->given) printf(",\"cases\":%llu", tried);
             if (all) printf(",\"every_input\":true");
             if (!r.ok) { if (r.token) printf(",\"replay\":\"%s\"", r.token); printf(",\"output\":"); json_text(r.out); printf(",\"errors\":"); json_text(r.err); }
+            if (c->simulated && r.ok && clack_check_sim_asked) { printf(",\"simulation\":"); json_text(r.out); }
+            else if (c->simulated && !r.ok) { printf(",\"simulation\":"); json_text(r.err); }
             putchar('}');
         } else {
             printf("%s %s (%lld ns", r.ok ? "PASS" : "FAIL", c->name, (long long)r.ns);
             if (r.ok && c->given) printf(all ? ", all %llu inputs" : ", %llu cases", tried);
             printf(")\n");
-            if ((!r.ok || asked.loud) && r.out.len) clack_io_print(r.out);
+            if ((!r.ok || asked.loud || (c->simulated && clack_check_sim_asked)) && r.out.len) clack_io_print(r.out);
             clack_io_flush(); fflush(stdout);  /* in order, and what is slow or hangs is seen at once */
             if ((!r.ok || asked.loud) && r.err.len) clack_io_eprintln(r.err);
         }

@@ -1,0 +1,17 @@
+PASS t_atoms
+t_atoms: 456 interleavings, none failed; complete: all that matter were tried
+PASS t_locks
+t_locks: 943 interleavings, none failed; complete: all that matter were tried
+PASS t_try
+t_try: 11 interleavings, none failed; complete: all that matter were tried
+PASS t_cond
+t_cond: 152 interleavings, none failed; complete: all that matter were tried
+PASS t_timed
+t_timed: 14 interleavings, none failed; complete: all that matter were tried
+PASS t_arc
+t_arc: 34 interleavings, none failed; complete: all that matter were tried
+PASS t_late
+t_late: 11 interleavings, none failed; complete: all that matter were tried
+PASS t_stop
+t_stop: 17 interleavings, none failed; complete: all that matter were tried
+8 passed; 0 failed

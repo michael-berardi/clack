@@ -758,7 +758,7 @@ void clack_cas_leave(void) { if (users && !--users) cas_unlock(using); }
 
 /* Optional runtime modules, in link order: a module may only depend on the
  * modules after it and on the core archive. */
-static const char *const rt_mods[CLACK_RT_MOD_COUNT] = {"http", "net", "thread", "ml", "std", "check"};
+static const char *const rt_mods[CLACK_RT_MOD_COUNT] = {"sim", "http", "net", "thread", "ml", "std", "check"};
 
 const char *clack_runtime_mod_name(int index) {
     return index >= 0 && index < CLACK_RT_MOD_COUNT ? rt_mods[index] : NULL;
@@ -768,7 +768,7 @@ const char *clack_runtime_mod_name(int index) {
  * scan of the C that is about to be compiled can only over-approximate. */
 unsigned clack_runtime_mods_used(const char *c_text) {
     static const struct { const char *needle; unsigned mod; } uses[] = {
-        {"clack_http_", CLACK_RT_MOD_HTTP}, {"clack_net_", CLACK_RT_MOD_NET},
+        {"clack_sim_", CLACK_RT_MOD_SIM}, {"clack_http_", CLACK_RT_MOD_HTTP}, {"clack_net_", CLACK_RT_MOD_NET},
         {"clack_thread_", CLACK_RT_MOD_THREAD}, {"clack_task_", CLACK_RT_MOD_THREAD}, {"clack_mutex_", CLACK_RT_MOD_THREAD},
         {"clack_chan_", CLACK_RT_MOD_THREAD}, {"clack_sync_", CLACK_RT_MOD_THREAD}, {"clack_atomic_", CLACK_RT_MOD_THREAD},
         {"clack_proc_run_batch", CLACK_RT_MOD_THREAD}, {"clack_std_task_", CLACK_RT_MOD_THREAD}, {"clack_std_bell_", CLACK_RT_MOD_THREAD},

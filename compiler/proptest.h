@@ -365,7 +365,14 @@ static void add_test(CG *g,Item *fn,Text owner,StrBuf *table) {
     }
     for (Text c=name;*c;c++) shape=(shape^(unsigned char)*c)*16777619u;
     Text entry=fmt(g,"cl_case_%s",sym);
-    if (!why && !fn->param_count) {
+    int schedules=1,how=g->sim && test?simulation(g,fn,&schedules):0;
+    if (how && g->opt->wasm) error(g,fn->span,"a simulated test needs threads, which WebAssembly has none of: run it on this machine");
+    if (how && fn->param_count) error(g,fn->span,"a simulated test has no parameters: its interleavings are what is tried");
+    if (how && !fn->param_count) {  /* in a function of its own: what comes after it is not the end of the process yet */
+        new_function(g,fn,owner); line(g,"static int cl_sim_%s(void) {",sym); g->indent++; exit_status(g,fn,true); g->indent--; line(g,"}");
+        line(g,"static int %s(ClackDraw *d) {",entry); g->indent++; line(g,"(void)d;"); line(g,"int over = clack_sim_test(%s, %d, %d, %s);",quote(g,name),how,schedules,panics);
+        line(g,"return over >= 0 ? over : clack_sim_over(cl_sim_%s());",sym); g->indent--; line(g,"}\n");
+    } else if (!why && !fn->param_count) {
         new_function(g,fn,owner); line(g,"static int %s(ClackDraw *d) {",entry); g->indent++;
         if (g->opt->contracts) { line(g,"void *none[1] = {0}; if (!clack_draw_admit(d, NULL, none)) return 2;"); line(g,"int status = 0;"); call_given(g,fn,owner,"",false); line(g,"return status;"); } else { line(g,"(void)d;"); exit_status(g,fn,true); }
         g->indent--; line(g,"}\n");
@@ -400,7 +407,7 @@ static void add_test(CG *g,Item *fn,Text owner,StrBuf *table) {
         line(g,"return status;"); g->indent--; line(g,"}\n");
     }
     bool given=fn->param_count || g->opt->contracts;
-    sb_printf(table,"    { %s, %s, %s, %s, %s, %s, %uu, %s },\n",quote(g,name),why?"NULL":entry,panics,ignored?"true":"false",given?"true":"false",alone?"true":"false",(unsigned)shape,aims);
+    sb_printf(table,"    { %s, %s, %s, %s, %s, %s, %s, %uu, %s },\n",quote(g,name),why?"NULL":entry,panics,ignored?"true":"false",given?"true":"false",alone?"true":"false",how?"true":"false",(unsigned)shape,aims);
     ClackTests *to=g->opt->tests; if (!to) return;
     if (to->n==to->cap) { ClackTest *v=arena_alloc(to->arena,sizeof *v*(size_t)(to->cap=to->cap?2*to->cap:64)); if (to->n) memcpy(v,to->v,sizeof *v*(size_t)to->n); to->v=v; }
     to->v[to->n++]=(ClackTest){.name=arena_strdup(to->arena,name),.entry=why?NULL:arena_strdup(to->arena,entry),.fn=fn,.ignored=ignored,.given=given,.alone=alone,.panics_with=strlen(panics)>4,.skip=why?arena_strdup(to->arena,why):NULL};

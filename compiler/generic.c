@@ -2004,6 +2004,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
     }
     if (eq(n, "clone") && !e->arg_count && stands(g, on) && !resolve(on)->is_mut) { struct Site *s = e->site; Expr own = *callee(e); *e = own; if (s && !e->site) e->site = s; return on; }  /* of a `T` that is a `&` */
     if (eq(n, "clone") && !e->arg_count && twice(on)) { struct Site *s = e->site; *e = *unary(g, TOK_STAR, false, moved(g, callee(e))); e->site = s; return infer_any(g, e, want); }  /* of a `&&T`: the `&T` */
+    if (eq(n, "clone") && !e->arg_count && base && base->kind == TY_ARRAY && element(base)) return base;  /* an array, not a list */
     if (eq(n, "clone") && !e->arg_count && resolve(on)->kind == TY_REF && !resolve(on)->is_mut && callee(e)->kind == EXPR_UNARY && callee(e)->op == TOK_STAR && (stands_for_ref(g, on) || implements(g, base, named(g, "Clone", 0, NULL, NULL), NULL, NULL) == NO)) { struct Site *s = e->site; *e = *callee(e); if (s) e->site = s; return on; }
     if (eq(n, "as_ref") && !e->arg_count && type_item(g, base) && !pointer_to(g, base) && !shares(base) && !stand_in(g, base) && !is(base, "Option") && !is(base, "Result") && !would_find(g, base, n, NULL, &f) && !dereferenced(g, &(Expr *){callee(e)}, base, false)) {
         struct Site *s = e->site; Expr *of = callee(e); Span at = e->span;  /* a `Cow` is what it would own: what it refers to is the thing itself */
@@ -4877,7 +4878,10 @@ static void ask_all(G *g) {  /* every generic item once with stand-ins, and ever
         if (im->trait) check_impl(g, im);
         if (g->d->error_count) continue;
         Sub *up = stand_ins(g, it, NULL, NULL, NULL); T *self = inst(g, im->of, up); up->self = self; up->trait = im->ref ? inst(g, im->ref, up) : NULL;
-        for (int k = 0; im->trait && k < im->trait->bound_count; ++k) { g->fn = NULL; g->self = self; require(g, self, inst(g, im->trait->bounds[k].trait, trait_sub(g, im->trait, self, whole_trait(g, im->trait, up->trait, self))), it->span, im->trait->name); }
+        for (int k = 0; im->trait && k < im->trait->bound_count; ++k) {  /* of itself, and of `M` in `trait Real<M: Model>` */
+            g->fn = NULL; g->self = self; Sub *is = trait_sub(g, im->trait, self, whole_trait(g, im->trait, up->trait, self)); struct Bound *asks = &im->trait->bounds[k];
+            require(g, inst(g, asks->of, is), inst(g, asks->trait, is), it->span, im->trait->name);
+        }
         for (int k = 0; k < it->method_count; ++k) {
             Item *m = it->methods[k];
             if (m->kind != ITEM_FN) continue;

@@ -45,6 +45,7 @@ Keep both files with your source. `clack build`, `run`, `test`, `check` and `ver
 - [glob](../library/glob): Shell and .gitignore style path patterns: * ? [a-z] ** {a,b}, filter and folder walk.
 - [keychain](../library/keychain): Passwords and secrets in the macOS Keychain: read, save and delete by service and account.
 - [libc](../library/libc): The C library's calls, constants and structs, named as in Rust's libc, for macOS and Linux on arm64 and x86_64.
+- [model](../library/model): Model checking: every state of a small model of your design, shortest counterexamples, liveness, linearizability.
 - [pty](../library/pty): Run a program on a pseudo-terminal: spawn, read, write, resize, exit status, signal the process group.
 - [semver](../library/semver): Semantic Versioning 2.0.0: parse, print, compare, bump, compatibility, newest.
 - [sodium](../library/sodium): Ed25519, X25519 and ChaCha20-Poly1305 from libsodium 1.0.23, built from its unchanged source.

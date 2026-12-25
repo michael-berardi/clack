@@ -1,0 +1,4 @@
+PASS counts
+PASS hour
+PASS locks
+3 passed; 0 failed

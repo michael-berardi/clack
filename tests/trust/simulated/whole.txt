@@ -1,0 +1,22 @@
+PASS paused_hour
+PASS paused_timeout
+PASS permits
+FAIL stuck_channel
+deadlock: every task waits, and no time runs out
+  main at whole.cl:44: waits for the result of task 1
+  task 1 (started at whole.cl:42) at whole.cl:42: receives from channel 1 (made at whole.cl:41)
+
+PASS files
+PASS saves
+PASS saves_badly
+FAIL network
+error: a simulated test cannot open a socket (whole.cl:86): it would leave the simulation. Put it behind a trait or a function that the test replaces, or use #[test] alone.
+
+FAIL program
+error: a simulated test cannot start a program (whole.cl:88): it would leave the simulation. Put it behind a trait or a function that the test replaces, or use #[test] alone.
+
+FAIL c_call
+error: a simulated test cannot call the C function `abs` (whole.cl:91): it would leave the simulation. Put it behind a trait or a function that the test replaces, or use #[test] alone.
+
+PASS panics
+7 passed; 4 failed

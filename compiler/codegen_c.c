@@ -99,6 +99,7 @@ typedef struct {
     bool whole; /* the postconditions still read the parameters: nothing is moved out of a variable */
     bool dead;  /* after a `return` or `break`: nothing from here to the end of this C block is reached */
     struct OwnName *owned; size_t owned_cap;  /* the names of all methods of the program's types */
+    bool sim;       /* a test program with simulated tests: sim_glue.h */
     bool own_glue;  /* some type has a `drop` or a `clone` of its own */
     bool tasks;     /* a panic may end a task and not the program */
     int keeps;      /* how many ClackKept this function has */
@@ -2383,6 +2384,7 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
         args=join_arg(g,args,v.code);
     }
     g->calls=true;
+    if (g->sim && fn->is_extern_c && !fn->body && !starts(last(fn->name),"clack_")) line(g,"clack_sim_c_call(%s);",quote(g,fn->link_name?fn->link_name:last(fn->name)));
     if (backs) {
         Value r=tmp(g,ret_type(g,fn,owner),empty(ret_type(g,fn,owner))?NULL:fmt(g,"%s(%s)",symbol(g,fn,owner),args));
         if (empty(r.type)) line(g,"%s(%s);",symbol(g,fn,owner),args);
@@ -4257,6 +4259,7 @@ static bool lasts_on(CG *g,Expr *init,Value rhs,Drop *before) {
 }
 /* What a function gives is never the address of a variable of its own. The borrow checker refuses the programs that ask for it; this
  * is for a copy that was made here of what the program only refers to. */
+static void simulated_line(CG *g,Span s);
 static void stays_here(CG *g,Value x,Expr *e) {
     if (!x.code || !x.type || *x.type!='&' || strncmp(x.code,"&(",2)) return;
     size_t n=strlen(x.code); if (strncmp(x.code+2,"cl_t",4) && strncmp(x.code+2,"v_",2)) return;
@@ -4273,7 +4276,7 @@ static Value block(CG *g,Expr *e,Text expected) {
     Value tail=unit();
     for (int i=0;i<e->stmt_count;i++) {
         Stmt *st=e->stmts[i];
-        directive(g,st->span);
+        directive(g,st->span); simulated_line(g,st->span);
         if (st->kind==STMT_LET && st->let_init && st->let_init->kind==EXPR_CLOSURE) continue;
         Drop *first=g->drops; Binding *known_before=g->vars,*made=NULL; bool alone=false;
         if (st->kind==STMT_LET) {
@@ -4330,7 +4333,7 @@ static Value block(CG *g,Expr *e,Text expected) {
     }
     Expr *end=e->tail_expr?e->tail_expr:e->kind==EXPR_UNSAFE?operand(e):NULL;
     if (end) {
-        directive(g,end->span); tail=text_out(g,e,end,&expected);
+        directive(g,end->span); simulated_line(g,end->span); tail=text_out(g,e,end,&expected);
         /* A name that stands for a part of something ends here, and with it the promise that the something does not change. */
         if (tail.seen && managed(g,tail.type) && g->vars!=scope && e!=g->fn->body && !(tail.seen>1 && expected && *expected=='&')) tail=copy(g,tail);
         if (end->kind==EXPR_IDENT) for (Binding *b=g->vars;b && b!=scope;b=b->next) {
@@ -6147,6 +6150,7 @@ static bool attr(Item *it,Text n) {
     for (int i=0;i<it->attr_count;i++) if (eq(it->attrs[i].name,n)) return true;
     return false;
 }
+#include "sim_glue.h"
 static void exit_status(CG *g,Item *fn,bool test) {
     Text t=ret_type(g,fn,NULL),name=symbol(g,fn,NULL);
     if (empty(t)) { line(g,"%s();",name); line(g,"return 0;"); }
@@ -6182,6 +6186,7 @@ static void entry(CG *g) {
     if (tests || benches) { g->needs_rt=true; line(g,"static const %s cl_table[] = {\n%s    { 0 }\n};",tests?"ClackCase":"ClackBench",table.data?table.data:""); sb_free(&table); }
     line(g,"int main(int argc, char **argv) {"); g->indent++;
     line(g,"clack_rt_init(argc, argv);");
+    if (tests && g->sim) line(g,"clack_check_sim_asked = clack_sim_args(&argc, argv); clack_check_sim_takes = clack_sim_takes;");
     if (tests || benches) line(g,"return clack_%s_main(argc, argv, cl_table, (int)(sizeof(cl_table) / sizeof(cl_table[0])) - 1);",tests?"check":"bench");
     else exit_status(g,main_fn,false);
     g->indent--; line(g,"}");
@@ -6232,6 +6237,7 @@ static void generate(CG *g,StrBuf *out,bool header) {
     StrBuf *sections[]={&g->forwards,&g->types,&g->protos,&g->helpers,&g->body};
     for (int i=0;i<5;i++) {
         StrBuf *s=sections[i];
+        if (i==3 && g->sim && !header) simulated_calls(g,out);
         if (i==4 && !header && g->opt->units && !loose && !g->failed && s->len) divide(g,v,names,n,out->data,s->data+last_lines,s->len-last_lines);
         if (s->len) { sb_push_char(out,'\n'); sb_push_len(out,s->data,s->len); }
         sb_free(s); *s=(StrBuf){0};
@@ -6247,6 +6253,8 @@ bool clack_codegen_c(const SemaProgram *sema,const MirProgram *mir,
     for (int i=0;i<sema->struct_count;i++) g.own_glue|=sema->all_structs[i]->on_drop || sema->all_structs[i]->on_clone;
     for (int i=0;i<sema->enum_count;i++) g.own_glue|=sema->all_enums[i]->on_drop || sema->all_enums[i]->on_clone;
     for (int i=0;mir && i<mir->func_count && !g.tasks;i++) g.tasks=starts(mir->funcs[i].name,"cl_task");
+    for (int i=0;g.opt->emit_test_runner && i<sema->fn_count && !g.sim;i++) if (!sema->all_fns[i]->package && sema->all_fns[i]->is_test) for (int k=0;k<sema->all_fns[i]->attr_count;k++)
+        g.sim|=sema->all_fns[i]->attrs[k].arg && ((eq(sema->all_fns[i]->attrs[k].name,"test") && *sema->all_fns[i]->attrs[k].arg) || strstr(sema->all_fns[i]->attrs[k].arg,"start_paused"));
     arena_init(&g.mem);
     if (out_c) generate(&g,out_c,false);
     if (out_h && g.opt->emit_c_header) generate(&g,out_h,true);

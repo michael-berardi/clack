@@ -895,9 +895,11 @@ int clack_test_takes(const ClackTestArgs *asked, const char *path, bool ignored)
 typedef struct ClackDraw ClackDraw;
 typedef struct { clack_i128 lo, hi; } ClackKnob;
 typedef struct { int n, knob[4]; int by[4]; clack_i128 most; bool real; double fmost; } ClackLimit;
-typedef struct { const char *name; int (*run)(ClackDraw *); const char *panics; bool ignored, given, alone; uint32_t shape; const ClackKnob *knobs; int knob_count; const ClackLimit *limits; int limit_count; } ClackCase;
+typedef struct { const char *name; int (*run)(ClackDraw *); const char *panics; bool ignored, given, alone, simulated; uint32_t shape; const ClackKnob *knobs; int knob_count; const ClackLimit *limits; int limit_count; } ClackCase;
 typedef struct { int64_t lo, hi, count, plan; uint32_t from; int knob; } ClackList;
 typedef struct { const char *name; void (*run)(uint64_t); } ClackBench;
+/* For a test program with simulated tests (clack_sim.c): whether it was asked for more than one ordinary run, and which test a token is for. */
+extern bool clack_check_sim_asked; extern bool (*clack_check_sim_takes)(const char *name);
 int clack_check_main(int argc, char **argv, const ClackCase *cases, int count);
 int clack_bench_main(int argc, char **argv, const ClackBench *benches, int count);
 uint64_t clack_draw(ClackDraw *d, uint64_t most, uint64_t easy);  /* 0 to most; up to `easy` where the value is already deep */

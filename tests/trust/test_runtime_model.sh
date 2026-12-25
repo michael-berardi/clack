@@ -35,4 +35,8 @@ PY
 echo "ok   numbers"
 # What Clack allocated is not malloc's: the C that the compiler writes gives it back to clack_free.
 if grep -nE 'line\(g,"([^"]*[^_a-z"])?free\(' "$root"/compiler/*.[ch]; then echo "FAIL the compiler writes free()"; exit 1; fi
+for f in "$root"/runtime/clack_*.c; do  # and so does the runtime, where the name is given another meaning
+  case "$f" in */clack_wasm.c) continue;; esac
+  ! grep -qE '(^|[^_a-z])free\(' "$f" || grep -q '^#define free(p) clack_free(p)' "$f" || { echo "FAIL $f calls free()"; exit 1; }
+done
 echo "ok   no free() in what is written"

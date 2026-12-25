@@ -149,6 +149,7 @@ extern "C" {
     #[axiom] fn clack_std_task_abort(task: i64);
     #[axiom] fn clack_std_task_over(task: i64) -> bool;
     #[axiom] fn clack_std_task_stopped() -> bool;
+    #[axiom] fn clack_std_task_paused();
     #[axiom] fn clack_std_sock_wait(h: i64, write: bool) -> i64;
     #[axiom] fn clack_std_sock_try(h: i64, b: &mut [u8], write: bool) -> i64;
     #[axiom] fn clack_std_sock_who(h: i64, out: &mut Vec<i64>) -> i64;
@@ -2509,6 +2510,7 @@ impl<T> Future for Ready<T> { type Output = T; fn wait__(self) -> T { let Ready 
 //@name std::task::Instant Instant
 pub fn task__ms__(d: Duration) -> i64 { let ms = d.as_nanos().div_ceil(1000000); if ms > 9223372036854 { 9223372036854 } else { ms as i64 } }
 pub fn task__sleep(d: Duration) { std::time::sleep_ms(task__ms__(d)); }
+pub fn task__advance(d: Duration) { clack_std_task_paused(); task__sleep(d); }
 pub fn task__sleep_until(at: Instant) { task__sleep(at.saturating_duration_since(Instant::now())); }
 pub fn task__until__(at: Instant) -> Duration { at.saturating_duration_since(Instant::now()) }
 pub fn task__yield_now() { clack_std_thread_yield(); }

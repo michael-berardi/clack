@@ -347,6 +347,7 @@ static size_t size_mul(size_t a, size_t b) {
  * addresses, so a pointer from malloc is known by not being in it: clack_free takes both, and what is larger is malloc's as before.
  * An empty page serves for another size, or another thread. It is left out (all is malloc's) on Windows, under a sanitizer or a tool
  * that watches malloc, and in a program with C that knows Clack's types and calls free() itself, as well as in a library (clack_heap_system). */
+bool clack_heap_system = false;  /* set before main by a program with C of its own that may give a block to free() */
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define HEAP_OFF 1
 #elif defined(__has_feature)
@@ -358,7 +359,6 @@ static size_t size_mul(size_t a, size_t b) {
 #define HEAP_ON 1
 #include <pthread.h>
 #include <sys/mman.h>
-bool clack_heap_system = false;  /* set before main by a program with C of its own that may give a block to free() */
 enum { HEAP_MOST = 1024, HEAP_SIZES = HEAP_MOST / 16 + 1, HEAP_PAGE = 65536, HEAP_HEAD = 128, HEAP_KEPT = 64 };
 #define HEAP_RANGE ((size_t)1 << 36)
 typedef struct HeapBlock { struct HeapBlock *next; } HeapBlock;
@@ -4498,6 +4498,9 @@ bool clack_fs_remove_file(ClackString path, ClackString *err_out) {
     return ok || fs_error(err_out, "remove file", path);
 }
 
+#ifdef __linux__
+int mkostemp(char *name, int how);  /* its headers have it only where _GNU_SOURCE is asked for */
+#endif
 bool clack_fs_write_atomic(ClackString path, ClackString content, ClackString *err_out) {
     if (!path_ok(path)) return fs_error(err_out, "atomic write", path);
     ClackString dir = clack_path_parent(path);

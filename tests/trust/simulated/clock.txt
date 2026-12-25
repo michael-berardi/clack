@@ -1,0 +1,9 @@
+PASS moves
+FAIL not_paused
+runtime/clack_thread.c: panic: time is not frozen: `advance` is for a test with start_paused = true, or a simulated one
+
+PASS same
+PASS spins
+PASS spins_hot
+PASS by_clock
+5 passed; 1 failed
