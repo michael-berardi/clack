@@ -36,7 +36,7 @@ typedef struct Told { StrBuf body,*prev; int indent; Drop *drops; } Told;
 static Text told_name(CG *g,Text key,Text name,bool *is_new) {
     for (Glue *p=g->shows;p;p=p->next) if (eq(p->type,key)) { *is_new=false; return p->name; }
     Glue *p=arena_alloc(&g->mem,sizeof *p);
-    *p=(Glue){key,fmt(g,"%s_%d",name,++g->serial),0,g->shows}; g->shows=p; *is_new=true;
+    *p=(Glue){key,fmt(g,"%s_%s",name,key_number(g,key)),0,g->shows}; g->shows=p; *is_new=true;
     return p->name;
 }
 static void told_begin(CG *g,Told *a,Text sig) {
@@ -106,6 +106,16 @@ static void refused(CG *g,Value x,Expr *e,bool err,Value *msg,Expr *late) {
     else line(g,"clack_panic_len(%s, %s);",what,where);
     g->drops=mark; g->indent--;
     if (late) line(g,"}");
+}
+/* What generic.c made of `a == b`: `a.eq(&b)`, `same_list__(&a, &b)`, or that with a `!`. */
+static void mark_sides(Expr *e) {
+    while (e && ((e->kind==EXPR_UNARY && e->op==TOK_BANG) || (e->kind==EXPR_BLOCK && !e->stmt_count))) e=e->kind==EXPR_BLOCK?e->tail_expr:operand(e);
+    if (!e) return;
+    Expr *of[2]={0}; bool call=e->kind==EXPR_CALL && e->arg_count==2;
+    if (e->kind==EXPR_BINARY) { of[0]=e->lhs; of[1]=e->rhs; }
+    else if (call) { of[0]=e->args[0]; of[1]=e->args[1]; }
+    else if (e->kind==EXPR_METHOD_CALL && e->arg_count==1) { of[0]=e->callee?e->callee:e->lhs; of[1]=e->args[0]; }
+    for (int i=0;i<2;i++) if (of[i]) of[i]->side=(unsigned char)(i+1);
 }
 /* `assert_eq!` or `assert_ne!` (`differ`) whose comparison gave `holds`. A message starts at argument `from`. */
 static void sides_differ(CG *g,Expr *e,Value holds,bool differ,Value l,Value r,int from) {

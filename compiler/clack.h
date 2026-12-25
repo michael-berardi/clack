@@ -485,7 +485,7 @@ struct Expr {
     bool lends_name : 1;   /* mir.c: `&n` of an `n: &T` where a `&&T` is wanted: it refers to n itself, also where n stands for the place */
     bool lends_dyn : 1;    /* generic.c: a `&mut dyn T` lent once more, as `&mut *x`: what it refers to, and not the variable */
     bool in_pointer : 1;   /* generic.c: the `b.v` of the `b.v[0]` that a Box, an Arc or a guard stands for: no part to be lent or taken for itself */
-    unsigned char side : 2;      /* the left (1) or right (2) side of an `assert_eq!` that became an `assert!` of a call */
+    unsigned char side : 2;      /* codegen_c.c: the left (1) or right (2) side of an `assert_eq!` that became an `assert!` of a call */
     unsigned char compares : 2;  /* that `assert!`: it was `assert_eq!` (1) or `assert_ne!` (2) */
     bool apart : 1;        /* generic.c: a block around what has the `.await`, until the types are known */
     /* Literal / Ident / Path */

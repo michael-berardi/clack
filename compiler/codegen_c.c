@@ -1016,6 +1016,7 @@ static Value deref(CG *g,Value x) {
 /* A part of something that stays as it is stays as it is, too. */
 static Value owned_by(Value whole,Value part) { part.seen=part.type && *part.type=='&'?0:whole.seen; return part; }
 static bool can_wait(CG *g,Expr *e);
+static void mark_sides(Expr *e);
 static Value argument(CG *g,Expr *e,Text t);
 static Value format_args(CG *g,Expr *e,int start,Text onto);
 static void refused(CG *g,Value x,Expr *e,bool err,Value *msg,Expr *late);
@@ -2661,11 +2662,13 @@ static void show_fields(CG *g,StructField *f,int count,Text from,Text way) {
     }
     show_text(g,plain?")":lines?"}":" }");
 }
+/* A number that stands for a key: the same in every function, whichever of them needs it first. */
+static Text key_number(CG *g,Text key) { uint64_t h=1469598103934665603ull; for (Text c=key;*c;c++) h=(h^(unsigned char)*c)*1099511628211ull; return fmt(g,"%llx",(unsigned long long)h); }
 /* Writes a struct, an enum, a tuple or a map as `{:?}` has it. One function for each type, as a type can hold itself in a list. */
 static Text shows_type(CG *g,Text t,Text way) {
     Text key=fmt(g,"%s:%s",t,way);
     for (Glue *p=g->shows;p;p=p->next) if (eq(p->type,key)) return p->name;
-    Text name=fmt(g,"cl_show_%s_%d",mangled(g,t),++g->serial);
+    Text name=fmt(g,"cl_show_%s_%s",mangled(g,t),key_number(g,key));
     Glue *p=arena_alloc(&g->mem,sizeof *p);
     *p=(Glue){key,name,0,g->shows}; g->shows=p;
     Text sig=fmt(g,"static void %s(ClackString *out, %s src)",name,ctype(g,t));
@@ -3460,7 +3463,7 @@ static Value macro_call(CG *g,Expr *e,Text expected) {
         if (eq(n,"debug_assert") && g->opt->release_mode) return unit();
         int arity=eq(n,"assert_eq") || eq(n,"assert_ne")?2:1;
         if (e->arg_count<arity) { error(g,e->span,"not enough assertion arguments"); return unit(); }
-        struct Sides both={0},*around=g->sides; g->sides=e->compares?&both:NULL;
+        struct Sides both={0},*around=g->sides; g->sides=e->compares?&both:NULL; if (e->compares) mark_sides(e->args[0]);
         Value a=argument(g,e->args[0],arity==1?"bool":NULL); g->sides=around;
         if (arity==2) {
             Value b=argument(g,e->args[1],serde_type(user_type(g,a.type),"Value")?NULL:beside(g,a.type,e->args[1]));
