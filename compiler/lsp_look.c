@@ -335,7 +335,7 @@ bool look_aside(void (*work)(void *at, StrBuf *out), void *at, int ms, StrBuf *r
 }
 
 /* How much memory a child has, in bytes; -1 where nobody says. */
-int64_t look_memory(pid_t pid) {
+int64_t look_memory(LookPid pid) {
 #ifdef __APPLE__
     struct proc_taskinfo info;
     return proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, sizeof(info)) == (int)sizeof(info) ? (int64_t)info.pti_resident_size : -1;

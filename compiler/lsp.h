@@ -12,6 +12,12 @@
 #ifndef CLACK_LSP_H
 #define CLACK_LSP_H
 #include "clack.h"
+#ifdef _WIN32
+typedef int LookPid;
+#else
+#include <sys/types.h>
+typedef pid_t LookPid;
+#endif
 
 /* ---- jsonrpc.c ---- */
 typedef enum { JS_NULL, JS_BOOL, JS_NUMBER, JS_STRING, JS_ARRAY, JS_OBJECT } JsKind;
@@ -143,7 +149,7 @@ Node *names_signature(Names *s, Node *call, Type **self);
 
 /* ---- lsp_look.c ---- */
 typedef struct Look {
-    pid_t pid; int out, err;
+    LookPid pid; int out, err;
     StrBuf in, said;
     int64_t started;
     bool told;                 /* the diagnostics are there */
@@ -157,7 +163,7 @@ bool look_start(Look *l, const LookAsk *ask);
 void look_stop(Look *l);
 /* Something that runs in a process of its own and gives back a text; false if it did not come to its end in `ms`. */
 bool look_aside(void (*work)(void *at, StrBuf *out), void *at, int ms, StrBuf *out);
-int64_t look_memory(pid_t pid);
+int64_t look_memory(LookPid pid);
 /* What a child writes: fields, each behind its length. */
 void put_num(StrBuf *b, uint32_t n);
 void put_text(StrBuf *b, const char *s);

@@ -777,13 +777,13 @@ static int distance(const char *a, const char *b) {  /* how many letters differ 
     return row[n];
 }
 static bool no_such(Solver *s, const char *name) {
-    const char *near = NULL;
+    const char *close = NULL;
     int best = 3;
     for (int i = 0; i < s->known_count; ++i) if (s->known[i].listed) {
         int d = distance(name, s->known[i].name);
-        if (d < best) { best = d; near = s->known[i].name; }
+        if (d < best) { best = d; close = s->known[i].name; }
     }
-    return fail(s, "the registry has no package named", near ? text(s->a, "%s; did you mean %s?", name, near) : name);
+    return fail(s, "the registry has no package named", close ? text(s->a, "%s; did you mean %s?", name, close) : name);
 }
 
 /* Asks for the index of a package, or reads the one that is held if it is still the current one. The names are known. */
