@@ -1,0 +1,7 @@
+["key number 0", "key number 7", "key number 14", "key number 21", "key number 28", "key number 35", "key number 3", "key number 0 then key number 1", "key number 1 then key number 2", "key number 2 then key number 3"]
+[Pt { a: "a value with a text of its own 0", b: 0 }, Pt { a: "a value with a text of its own 7", b: 7 }, Pt { a: "a value with a text of its own 14", b: 14 }, Pt { a: "a value with a text of its own 21", b: 21 }, Pt { a: "a value with a text of its own 28", b: 28 }, Pt { a: "a value with a text of its own 35", b: 35 }]
+39 773
+1776
+39 key number 39=a value with a text of its own 39 Some("key number 0")
+key number 38 a value with a text of its own 38
+key number 39 a value with a text of its own 39

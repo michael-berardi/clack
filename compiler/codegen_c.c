@@ -3416,6 +3416,12 @@ static Value format_args(CG *g,Expr *e,int start,Text onto) {
         if (one->rhs) line(g,"clack_str_push_str(&%s, %s);",args[i].code,as_string(g,eval(g,one->rhs,NULL),"?").code);
     }
     g->shown=args; g->shown_count=count; g->shown_at=e->span;
+    if (!onto && *f=='{' && memchr(f,'}',(size_t)(over-f))==over-1 && !memchr(f,':',(size_t)(over-f)) && f[1]!='{') {  /* only one number: its own text */
+        Text key=arena_strndup(&g->mem,f+1,(size_t)(over-f)-2);
+        long index=*key && isdigit((unsigned char)*key)?strtol(key,NULL,10):0;
+        Value a=*key && !isdigit((unsigned char)*key)?lookup(g->vars,key):index>=0 && index<count && !range[index]?args[index]:val(NULL,NULL);
+        if (a.code) { Value v=deref(g,a); if (integer(v.type) && !eq(v.type,"char") && !wide(v.type)) return as_string(g,v,NULL); }
+    }
     Value buf=onto?val("String",onto):tmp(g,"String",fmt(g,"clack_str_with_cap(%zu)",(size_t)(over-f)+16*(size_t)count));
     int next=0;
     while (f<over) {
@@ -5026,6 +5032,37 @@ static bool streams(CG *g,Expr *it,Expr *body) {
     Watch w={name,r.type && *r.type=='&',true};
     return r.code && string(deref(g,r).type) && !changes(g,body,&w,false);
 }
+/* A loop over the entries of a map, where they are. */
+static Text map_round(CG *g,Value v,Text i) {
+    Value ord=tmp(g,"Vec<usize>",fmt(g,"clack_map_order(&%s)",v.code));
+    Text end=fresh(g),ep=fresh(g);
+    line(g,"for (size_t %s = 0, %s = %s.data ? %s.len : %s.used; %s < %s; ++%s) {",i,end,ord.code,ord.code,v.code,i,end,i); g->indent++;
+    line(g,"ClackMapEntry *%s = %s.data ? ((ClackMapEntry **)%s.data)[%s] : clack_map_entry(&%s, %s); if (!%s->key.data) continue;",ep,ord.code,ord.code,i,v.code,i,ep);
+    return ep;
+}
+static bool binds_mut(const Pattern *p) {
+    if (!p) return false;
+    if (p->is_mut) return true;
+    for (int i=0;i<p->sub_count;i++) if (binds_mut(p->subpats[i])) return true;
+    return false;
+}
+/* Whether the entries of the map can be seen where they are: the loop changes neither the map nor what it is given of it, nor takes that. */
+static bool entries_stand(CG *g,Expr *e,Expr *it,Value v) {
+    if (!e->for_var || g->whole || g->fn->generic_count || v.movable || lent_mut(it,v)) return false;
+    if (it->kind==EXPR_METHOD_CALL && eq(it->method_name,"into_iter")) return false;
+    Expr *body=loop_body(e),*root=start_of(g,it); Value r=root?lookup(g->vars,last(path(g,root))):val(NULL,NULL);
+    Watch map={root?last(path(g,root)):NULL,r.type && *r.type=='&',true},one={e->for_var,true,true};
+    Text et=elem(g,deref(g,v).type);
+    if (!r.code || !body || has_refs(g,et,0) || one_only(g,et) || changes(g,body,&map,false)) return false;
+    int from=0;
+    Stmt *first=body->stmt_count?body->stmts[0]:NULL;
+    if (first && first->let_pat && first->let_init && first->let_init->kind==EXPR_IDENT && eq(last(path(g,first->let_init)),e->for_var)) {  /* `for (k, v) in &m` */
+        if (binds_mut(first->let_pat)) return false;
+        from=1;
+    }
+    for (int i=from;i<body->stmt_count;i++) if (changes(g,body->stmts[i]->let_init,&one,true) || changes(g,body->stmts[i]->expr,&one,true)) return false;
+    return !changes(g,body->tail_expr,&one,true);
+}
 static Value loop_of(CG *g,Expr *e) {
     Binding *scope=g->vars; bool dead=g->dead;
     Drop *outer=g->loop_mark,*mark=g->drops; Value rest=unit();
@@ -5052,11 +5089,7 @@ static Value loop_of(CG *g,Expr *e) {
             bool lends=e->by_ref && it->full && it->full->kind==TY_REF && !it->full->is_mut && !v.given;
             if (lends && generic(deref(g,v).type,"Map")) {  /* `&` to each key and its value, where they are */
                 if (*v.type=='&') v=pointed(g,v); else if (v.movable || !strpbrk(v.code,"(")) v=deref(g,v); else v=val(v.type,fmt(g,"(*%s)",local_at(g,v)));
-                Text et=elem(g,v.type),i=fresh(g),one=canon(g,fmt(g,"Tuple<&String,&%s>",et));
-                Value ord=tmp(g,"Vec<usize>",fmt(g,"clack_map_order(&%s)",v.code));
-                Text end=fresh(g),ep=fresh(g);
-                line(g,"for (size_t %s = 0, %s = %s.data ? %s.len : %s.used; %s < %s; ++%s) {",i,end,ord.code,ord.code,v.code,i,end,i); g->indent++;
-                line(g,"ClackMapEntry *%s = %s.data ? ((ClackMapEntry **)%s.data)[%s] : clack_map_entry(&%s, %s); if (!%s->key.data) continue;",ep,ord.code,ord.code,i,v.code,i,ep);
+                Text et=elem(g,v.type),i=fresh(g),one=canon(g,fmt(g,"Tuple<&String,&%s>",et)),ep=map_round(g,v,i);
                 g->loop_mark=g->drops;
                 let_var(g,e->for_var,val(one,fmt(g,"((%s){ &%s->key, CLACK_MAP_VAL(%s, %s) })",storage(g,one),ep,ep,storage(g,et))));
                 rounds(g,e,scope,dead); g->loop_mark=outer; leave(g,mark); return unit();
@@ -5068,6 +5101,14 @@ static Value loop_of(CG *g,Expr *e) {
                 g->loop_mark=g->drops;
                 Value one=val(fmt(g,"&%s",et),fmt(g,"&((%s *)%s.data)[%s]",storage(g,et),v.code,i)); one.looked=true;
                 let_var(g,e->for_var,one);
+                rounds(g,e,scope,dead); g->loop_mark=outer; leave(g,mark); return unit();
+            }
+            if (generic(deref(g,v).type,"Map") && entries_stand(g,e,it,v)) {  /* the same, and nothing in the loop needs a copy of its own */
+                v=val(deref(g,v).type,fmt(g,"(*%s)",local_at(g,deref(g,v))));
+                Text et=elem(g,v.type),i=fresh(g),one=canon(g,fmt(g,"Tuple<String,%s>",et));
+                Text ep=map_round(g,v,i);
+                g->loop_mark=g->drops;
+                name_it(g,e->for_var,val(one,fmt(g,"((%s){ %s->key, *CLACK_MAP_VAL(%s, %s) })",storage(g,one),ep,ep,storage(g,et))),true);
                 rounds(g,e,scope,dead); g->loop_mark=outer; leave(g,mark); return unit();
             }
             if (generic(deref(g,v).type,"Map")) v=entries(g,it,v);

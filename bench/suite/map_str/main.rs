@@ -5,11 +5,7 @@ fn main() {
     let mut m: HashMap<String, i64> = HashMap::new();
     for i in 0..n {
         let w = format!("word{}", (i * 7919) % 250007);
-        let c = match m.get(&w) {
-            Some(v) => *v,
-            None => 0,
-        };
-        m.insert(w, c + 1);
+        *m.entry(w).or_insert(0) += 1;
     }
     let mut weighted: i64 = 0;
     let mut maxc: i64 = 0;

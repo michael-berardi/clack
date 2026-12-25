@@ -653,6 +653,7 @@ typedef struct ClackMap {
     size_t used;       /* how far the entries go, with those removed */
     bool sorted;       /* its keys stay in order: a JSON object */
     bool dirty;        /* sorted map has entries added out of order */
+    bool apart;        /* an entry has, or had, a block of its own */
     size_t gone;       /* slots that are neither empty nor in use */
 } ClackMap;
 
