@@ -534,7 +534,20 @@ ClackString clack_str_to_upper(ClackString s) {
 }
 
 ClackString clack_str_replace(ClackString s, ClackString from, ClackString to) {
-    if (!from.len) return clack_str_clone(s);
+    if (!from.len) {
+        ClackString r = clack_str_new();
+        clack_str_push_str(&r, to);
+        size_t i = 0;
+        while (i < s.len) {
+            uint32_t cp;
+            size_t n = utf8_read(s.data + i, s.len - i, &cp);
+            if (!n) n = 1;
+            clack_str_push_len(&r, s.data + i, n);
+            clack_str_push_str(&r, to);
+            i += n;
+        }
+        return r;
+    }
     ClackString r = clack_str_new();
     size_t i = 0, j;
     while ((j = find_from(s, from, i)) != SIZE_MAX) {
@@ -1339,6 +1352,7 @@ ClackVec clack_str_split(ClackString s, ClackString delim) {
     ClackVec v = clack_vec_new(sizeof(ClackString));
     size_t i = 0;
     if (!delim.len) {
+        push_string(&v, clack_str_new());
         while (i < s.len) {
             uint32_t cp;
             size_t n = utf8_read(s.data + i, s.len - i, &cp);
@@ -1346,6 +1360,7 @@ ClackVec clack_str_split(ClackString s, ClackString delim) {
             push_string(&v, clack_str_slice(s, i, i + n));
             i += n;
         }
+        push_string(&v, clack_str_new());
         return v;
     }
     size_t j;
@@ -1407,6 +1422,7 @@ ClackVec clack_str_split_parts(ClackString s, ClackString delim) {
     ClackVec v = clack_vec_new(sizeof(ClackString));
     size_t i = 0;
     if (!delim.len) {
+        part_of(&v, s, 0, 0);
         while (i < s.len) {
             uint32_t cp;
             size_t n = utf8_read(s.data + i, s.len - i, &cp);
@@ -1414,6 +1430,7 @@ ClackVec clack_str_split_parts(ClackString s, ClackString delim) {
             part_of(&v, s, i, i + n);
             i += n;
         }
+        part_of(&v, s, s.len, s.len);
         return v;
     }
     for (size_t j; (j = find_from(s, delim, i)) != SIZE_MAX; i = j + delim.len) part_of(&v, s, i, j);

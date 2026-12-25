@@ -3091,7 +3091,7 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
             Value l=deref(g,a); Text one=(generic(l.type,"Vec") || (l.type && *l.type=='['))?elem(g,l.type):NULL;
             if (eq(one,"char") && !i) {  /* any of these characters */
                 bool split=eq(n,"split"),there=eq(n,"contains"),starts_=eq(n,"starts_with"),ends_=eq(n,"ends_with"),last_=eq(n,"rfind");
-                if (split) { line(g,"ClackVec clack_std_pure_split_set(ClackString, ClackVec);"); return tmp(g,"Vec<String>",fmt(g,"clack_std_pure_split_set(%s, %s)",s,l.code)); }
+                if (split) { line(g,"ClackVec clack_std_pure_split_set(ClackString, ClackVec, bool);"); return tmp(g,"Vec<String>",fmt(g,"clack_std_pure_split_set(%s, %s, %s)",s,l.code,e->text==TEXT_VIEW?"true":"false")); }
                 if (there || starts_ || ends_ || last_ || eq(n,"find")) {
                     line(g,"int64_t clack_std_pure_find_set(ClackString, ClackVec, int);");
                     Text at=local(g,"i64",fmt(g,"clack_std_pure_find_set(%s, %s, %d)",s,l.code,starts_?1:ends_?2:last_?3:0)).code;

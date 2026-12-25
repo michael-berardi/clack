@@ -2001,8 +2001,9 @@ static bool in_set(ClackString s, size_t at, size_t n, ClackString set) {
 int64_t clack_std_pure_find(ClackString s, ClackString what, bool set, size_t from, size_t *len) {
     if (set) { for (size_t at = from, n; at < s.len; at += n) { char_in(s, at, &n); if (in_set(s, at, n, what)) { *len = n; return (int64_t)at; } } return -1; }
     *len = what.len;
-    if (!what.len) { size_t n = 0; if (from < s.len) char_in(s, from, &n); return from <= s.len ? (int64_t)from : -1; }
-    for (const char *p = s.data + from, *end = s.data + s.len; from <= s.len && (size_t)(end - p) >= what.len; p++) {
+    if (!what.len) return from <= s.len ? (int64_t)from : -1;
+    if (from > s.len || s.len - from < what.len) return -1;
+    for (const char *p = s.data + from, *end = s.data + s.len; (size_t)(end - p) >= what.len; p++) {
         p = memchr(p, what.data[0], (size_t)(end - p) - what.len + 1);
         if (!p) break;
         if (!memcmp(p, what.data, what.len)) return p - s.data;
@@ -2023,12 +2024,12 @@ int64_t clack_std_pure_find_set(ClackString s, ClackVec set, int how) {
     for (size_t to = s.len; to;) { size_t at = start_of(s, to); if (one_of(char_in(s, at, &n), set)) return (int64_t)at; if (how == 2) break; to = at; }
     return -1;
 }
-ClackVec clack_std_pure_split_set(ClackString s, ClackVec set) {
+ClackVec clack_std_pure_split_set(ClackString s, ClackVec set, bool view) {
     ClackVec out = clack_vec_new(sizeof(ClackString)); size_t from = 0, n;
     for (size_t at = 0; at <= s.len; at += n) {
         n = 1;
         if (at < s.len && !one_of(char_in(s, at, &n), set)) continue;
-        ClackString part = clack_str_slice(s, from, at); clack_vec_push_raw(&out, &part); from = at + n;
+        ClackString part = view ? clack_str_part(s, from, at) : clack_str_slice(s, from, at); clack_vec_push_raw(&out, &part); from = at + n;
     }
     return out;
 }

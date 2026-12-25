@@ -452,7 +452,7 @@ ClackString clack_str_trim(ClackString s);
 ClackString clack_str_trim_start(ClackString s);
 ClackString clack_str_trim_end(ClackString s);
 /* A part of a text: the bytes stay where they are, and nobody frees them here. There is no zero behind it unless there was one. */
-static inline ClackString clack_str_part(ClackString s, size_t from, size_t to) { return CLACK_STR(s.data + from, to - from); }
+static inline ClackString clack_str_part(ClackString s, size_t from, size_t to) { return CLACK_STR(s.data ? s.data + from : "", to - from); }
 ClackString clack_str_trimmed(ClackString s);
 ClackString clack_str_trimmed_start(ClackString s);
 ClackString clack_str_trimmed_end(ClackString s);

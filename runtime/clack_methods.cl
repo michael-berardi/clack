@@ -54,12 +54,22 @@ impl String {
     pub fn splitn<P: Pat__>(&self, most: usize, p: P) -> Vec<&str> {
         let what = p.pat__(); let set = p.set__(); let mut out: Vec<&str> = Vec::new(); let mut from = 0; let mut n = 0;
         if most == 0 { return out; }
+        if what.len() == 0 && !set {
+            let mut at = 0;
+            while out.len() + 1 < most { out.push(&self[from..at]); from = at; if at == self.len() { break; } clack_std_pure_char_at(self, at, &mut n); at += n; }
+            out.push(&self[from..]); return out;
+        }
         while out.len() + 1 < most { let at = clack_std_pure_find(self, &what, set, from, &mut n); if at < 0 { break; } out.push(&self[from..at as usize]); from = at as usize + n; }
         out.push(&self[from..]); out
     }
     pub fn rsplitn<P: Pat__>(&self, most: usize, p: P) -> Vec<&str> {
         let what = p.pat__(); let set = p.set__(); let mut out: Vec<&str> = Vec::new(); let mut to = self.len(); let mut n = 0;
         if most == 0 { return out; }
+        if what.len() == 0 && !set {
+            let mut at = self.len();
+            while out.len() + 1 < most { out.push(&self[at..to]); to = at; if at == 0 { break; } clack_std_pure_char_before(self, at, &mut n); at -= n; }
+            out.push(&self[..to]); return out;
+        }
         while out.len() + 1 < most { let at = clack_std_pure_rfind(self, &what, set, to, &mut n); if at < 0 { break; } out.push(&self[at as usize + n..to]); to = at as usize; }
         out.push(&self[..to]); out
     }
@@ -67,6 +77,12 @@ impl String {
     pub fn split_terminator<P: Pat__>(&self, p: P) -> Vec<&str> { let mut all = self.splitn(self.len() + 2, p); if all[all.len() - 1].len() == 0 { all.pop(); } all }
     pub fn split_inclusive<P: Pat__>(&self, p: P) -> Vec<&str> {
         let what = p.pat__(); let set = p.set__(); let mut out: Vec<&str> = Vec::new(); let mut from = 0; let mut n = 0;
+        if what.len() == 0 && !set {
+            out.push(&self[0..0]);
+            let mut at = 0;
+            while at < self.len() { clack_std_pure_char_at(self, at, &mut n); out.push(&self[at..at + n]); at += n; }
+            return out;
+        }
         loop { let at = clack_std_pure_find(self, &what, set, from, &mut n); if at < 0 { break; } out.push(&self[from..at as usize + n]); from = at as usize + n; }
         if from < self.len() { out.push(&self[from..]); } out
     }
@@ -94,6 +110,11 @@ impl String {
     pub fn matches<P: Pat__>(&self, p: P) -> Vec<&str> { let mut out: Vec<&str> = Vec::new(); for (at, s) in self.match_indices(p) { out.push(s); } out }
     pub fn match_indices<P: Pat__>(&self, p: P) -> Vec<(usize, &str)> {
         let what = p.pat__(); let set = p.set__(); let mut out: Vec<(usize, &str)> = Vec::new(); let mut from = 0; let mut n = 0;
+        if what.len() == 0 && !set {
+            let mut at = 0;
+            loop { out.push((at, &self[at..at])); if at == self.len() { break; } clack_std_pure_char_at(self, at, &mut n); at += n; }
+            return out;
+        }
         loop { let at = clack_std_pure_find(self, &what, set, from, &mut n); if at < 0 { break; } out.push((at as usize, &self[at as usize..at as usize + n])); from = at as usize + n; }
         out
     }
@@ -103,7 +124,7 @@ impl String {
     pub fn leak(self) -> &'static str { clack_std_pure_kept(&self) }
     pub fn replace_range__(&mut self, from: usize, end: usize, over: usize, with: &str) { let to = if over > 1 { self.len() } else { end + over }; let s = format!("{}{}{}", &self[..from], with, &self[to..]); *self = s; }
     pub fn repeat(&self, n: usize) -> String { let mut s = String::new(); for _ in 0..n { s.push_str(self); } s }
-    pub fn replacen<P: Pat__>(&self, p: P, with: &str, most: usize) -> String { let parts = self.splitn(most + 1, p); parts.join(with) }
+    pub fn replacen<P: Pat__>(&self, p: P, with: &str, most: usize) -> String { let cap = if most > self.len() + 1 { self.len() + 1 } else { most }; let parts = self.splitn(cap + 1, p); parts.join(with) }
     pub fn truncate(&mut self, n: usize) { if n < self.len() { let s = self[..n].to_string(); *self = s; } }
     pub fn pop(&mut self) -> Option<char> { if self.len() == 0 { return None; } let mut n = 0; let c = clack_std_pure_char_before(self, self.len(), &mut n); let to = self.len() - n; self.truncate(to); Some(c) }
     pub fn remove(&mut self, at: usize) -> char { let mut n = 0; let c = clack_std_pure_char_at(self, at, &mut n); let s = format!("{}{}", &self[..at], &self[at + n..]); *self = s; c }
@@ -117,7 +138,7 @@ impl String {
     pub fn shrink_to_fit(&mut self) { }
     pub fn shrink_to(&mut self, n: usize) { }
     pub fn encode_utf16(&self) -> Vec<u16> { let mut out: Vec<u16> = Vec::new(); for (at, c) in self.char_indices() { let n = c as u32; if n < 65536 { out.push(n as u16); } else { out.push((55296 + ((n - 65536) >> 10)) as u16); out.push((56320 + ((n - 65536) & 1023)) as u16); } } out }
-    pub fn rsplit_terminator<P: Pat__>(&self, p: P) -> Vec<&str> { let mut all = self.split_terminator(p); all.reverse(); all }
+    pub fn rsplit_terminator<P: Pat__>(&self, p: P) -> Vec<&str> { let mut all = self.rsplit(p); if all[0].len() == 0 { all.remove(0); } all }
     pub fn split_at_checked(&self, at: usize) -> Option<(&str, &str)> { if self.is_char_boundary(at) { Some((&self[..at], &self[at..])) } else { None } }
     pub fn trim_ascii_start(&self) -> &str { let mut at = 0; for b in self.as_bytes() { if !b.is_ascii_whitespace() { break; } at += 1; } &self[at..] }
     pub fn trim_ascii_end(&self) -> &str { let mut to = self.len(); while to > 0 && self.as_bytes()[to - 1].is_ascii_whitespace() { to -= 1; } &self[..to] }
@@ -125,7 +146,11 @@ impl String {
     pub fn rmatches<P: Pat__>(&self, p: P) -> Vec<&str> { let mut out: Vec<&str> = Vec::new(); for (at, s) in self.rmatch_indices(p) { out.push(s); } out }
     pub fn rmatch_indices<P: Pat__>(&self, p: P) -> Vec<(usize, &str)> {
         let what = p.pat__(); let set = p.set__(); let mut out: Vec<(usize, &str)> = Vec::new(); let mut to = self.len(); let mut n = 0;
-        loop { let at = clack_std_pure_rfind(self, &what, set, to, &mut n); if at < 0 { break; } out.push((at as usize, &self[at as usize..at as usize + n])); if n == 0 && at == 0 { break; } to = if n == 0 { at as usize - 1 } else { at as usize }; }
+        if what.len() == 0 && !set {
+            loop { out.push((to, &self[to..to])); if to == 0 { break; } clack_std_pure_char_before(self, to, &mut n); to -= n; }
+            return out;
+        }
+        loop { let at = clack_std_pure_rfind(self, &what, set, to, &mut n); if at < 0 { break; } out.push((at as usize, &self[at as usize..at as usize + n])); to = at as usize; }
         out
     }
     pub fn floor_char_boundary(&self, at: usize) -> usize { if at >= self.len() { return self.len(); } let mut i = at; while !self.is_char_boundary(i) { i -= 1; } i }
@@ -418,10 +443,10 @@ impl<T> Vec<T> {
     pub fn chunks_exact_mut(&mut self, n: usize) -> Vec<&mut [T]> { if n == 0 { panic!("chunk size must be non-zero"); } let all: &[T] = self; let mut out: Vec<&mut [T]> = Vec::new(); let mut i = 0; while all.len() - i >= n { out.push(to_change__(&all[i..i + n])); i += n; } out }
     pub fn rchunks_mut(&mut self, n: usize) -> Vec<&mut [T]> { if n == 0 { panic!("chunk size must be non-zero"); } let all: &[T] = self; let mut out: Vec<&mut [T]> = Vec::new(); let mut to = all.len(); while to > 0 { let from = if to > n { to - n } else { 0 }; out.push(to_change__(&all[from..to])); to = from; } out }
     pub fn split_mut<F: FnMut(&T) -> bool>(&mut self, f: F) -> Vec<&mut [T]> { let mut f = f; let all: &[T] = self; let mut out: Vec<&mut [T]> = Vec::new(); let mut from = 0; for i in 0..all.len() { if f(&all[i]) { out.push(to_change__(&all[from..i])); from = i + 1; } } out.push(to_change__(&all[from..])); out }
-    pub fn windows(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while i + n <= self.len() { out.push(&self[i..i + n]); i += 1; } out }
-    pub fn chunks(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while i < self.len() { let to = if i + n < self.len() { i + n } else { self.len() }; out.push(&self[i..to]); i = to; } out }
-    pub fn chunks_exact(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while i + n <= self.len() { out.push(&self[i..i + n]); i += n; } out }
-    pub fn rchunks(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut to = self.len(); while to > 0 { let from = if to > n { to - n } else { 0 }; out.push(&self[from..to]); to = from; } out }
+    pub fn windows(&self, n: usize) -> Vec<&[T]> { if n == 0 { panic!("window size must be non-zero"); } let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while self.len() >= n && i <= self.len() - n { out.push(&self[i..i + n]); i += 1; } out }
+    pub fn chunks(&self, n: usize) -> Vec<&[T]> { if n == 0 { panic!("chunk size must be non-zero"); } let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while i < self.len() { let to = if self.len() - i > n { i + n } else { self.len() }; out.push(&self[i..to]); i = to; } out }
+    pub fn chunks_exact(&self, n: usize) -> Vec<&[T]> { if n == 0 { panic!("chunk size must be non-zero"); } let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while self.len() - i >= n { out.push(&self[i..i + n]); i += n; } out }
+    pub fn rchunks(&self, n: usize) -> Vec<&[T]> { if n == 0 { panic!("chunk size must be non-zero"); } let mut out: Vec<&[T]> = Vec::new(); let mut to = self.len(); while to > 0 { let from = if to > n { to - n } else { 0 }; out.push(&self[from..to]); to = from; } out }
     pub fn chunk_by<F: FnMut(&T, &T) -> bool>(&self, f: F) -> Vec<&[T]> { let mut f = f; let mut out: Vec<&[T]> = Vec::new(); let mut from = 0; for i in 1..self.len() + 1 { if i == self.len() || !f(&self[i - 1], &self[i]) { out.push(&self[from..i]); from = i; } } if self.is_empty() { out.clear(); } out }
     pub fn swap_with_slice(&mut self, other: &mut [T]) { if self.len() != other.len() { panic!("destination and source slices have different lengths"); } for i in 0..self.len() { swap__(&mut self[i], &mut other[i]); } }
     fn turn__(&mut self, from: usize, to: usize) { let mut a = from; let mut b = to; while a + 1 < b { b -= 1; self.swap(a, b); a += 1; } }
