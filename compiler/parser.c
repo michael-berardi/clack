@@ -2360,6 +2360,7 @@ static Expr *control(Parser *p) {
         else apart = pattern(p);
         expect(p, TOK_IN);
         e->for_iter = expr_bp(p, 0, false);
+        if (e->for_iter && e->for_iter->kind == EXPR_RANGE && !e->for_iter->lhs) diag_add(p->diags, DIAG_ERROR, "CL2001", e->for_iter->span, "a loop over a range has to know where the range starts", "Write `0..n`.");
         if (cased(e->for_iter)) p->module->abstract = true;
     } else if (k == EXPR_WHILE || k == EXPR_IF) {
         if (k == EXPR_WHILE && eat(p, TOK_INVARIANT)) e->invariant_expr = braced_expr(p);

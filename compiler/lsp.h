@@ -172,7 +172,7 @@ typedef struct Said {          /* a diagnostic */
 } Said;
 typedef struct Project {
     World w;
-    Look look; bool looking, waits; int64_t due, last_ms;   /* `waits`: a check at `due` */
+    Look look; bool looking, waits; int64_t due, last_ms, edited;   /* `waits`: a check at `due` */
     Said *said; int said_count; Arena said_mem;
     bool known, ok;            /* what the last check that came to its end said; `known` is over with the next edit */
     bool got_diags, got_types; char **names; int name_count;  /* of the check that runs */

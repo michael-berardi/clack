@@ -1,0 +1,16 @@
+# Helix: add this to ~/.config/helix/languages.toml, and copy queries/clack to ~/.config/helix/runtime/queries/clack
+[language-server.clack]
+command = "clack"
+args = ["lsp"]
+
+[[language]]
+name = "clack"
+scope = "source.clack"
+file-types = ["clack", "cl", "rt"]
+roots = ["clack.toml"]
+comment-tokens = ["//", "///", "//!"]
+block-comment-tokens = { start = "/*", end = "*/" }
+indent = { tab-width = 4, unit = "    " }
+grammar = "rust"
+language-servers = ["clack"]
+auto-format = true

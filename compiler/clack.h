@@ -1167,7 +1167,7 @@ int clack_cmd_migrate(const char *path);
 
 /* ---- Language server (lsp*.c) ---- */
 /* Told of the type of every expression and name, and of the function every call means, as generic.c finds them. NULL in every other command. */
-typedef struct ClackWatch { void (*type)(Span at, const TypeExpr *type, const char *name); void (*calls)(Span at, const Item *fn); } ClackWatch;
+typedef struct ClackWatch { void (*type)(Span at, const TypeExpr *type, const char *name); void (*calls)(Span at, const Item *fn); void (*all)(const SourceSet *ss, const SemaProgram *sema); } ClackWatch;  /* `all`: that was the last of them, and none was an error */
 extern const ClackWatch *clack_watch;
 /* The text of a file as an editor has it, not saved yet; NULL for any other file. */
 extern const char *(*clack_unsaved)(const char *path, size_t *len);

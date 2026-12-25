@@ -70,7 +70,7 @@ void lsp_scan(const char *s, uint32_t from, uint32_t to, bool comments, Toks *ou
         if (id_start(c)) {
             while (i < to && id_part((unsigned char)s[i])) ++i;
             int kind = TOK_IDENT;
-            for (size_t w = 0; w < sizeof(words) / sizeof(*words); ++w) if (*words[w].s == (char)c && strlen(words[w].s) == i - at && !memcmp(words[w].s, s + at, i - at)) kind = words[w].k;
+            if (c >= 'S' && i - at < 10) for (size_t w = 0; w < sizeof(words) / sizeof(*words); ++w) if (*words[w].s == (char)c && strlen(words[w].s) == i - at && !memcmp(words[w].s, s + at, i - at)) kind = words[w].k;
             put(out, at, i, kind); continue;
         }
         if (isdigit(c)) {
@@ -84,7 +84,7 @@ void lsp_scan(const char *s, uint32_t from, uint32_t to, bool comments, Toks *ou
             put(out, at, i, decimal ? TOK_FLOAT_LIT : TOK_INT_LIT); continue;
         }
         size_t m = 0, count = sizeof(marks) / sizeof(*marks);
-        while (m < count && !(strlen(marks[m].s) <= left && !memcmp(marks[m].s, s + i, strlen(marks[m].s)))) ++m;
+        while (m < count && !(*marks[m].s == (char)c && strlen(marks[m].s) <= left && !memcmp(marks[m].s, s + i, strlen(marks[m].s)))) ++m;
         if (m == count) { ++i; continue; }
         i += (uint32_t)strlen(marks[m].s); put(out, at, i, marks[m].k);
     }

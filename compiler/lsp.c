@@ -450,7 +450,8 @@ static void edit(LspFile *f, uint32_t a, uint32_t b, const char *text, size_t n)
 #undef MOVE
     take_text(f, now, len);
 }
-static int64_t soon(const Project *p) { int64_t ms = p->last_ms / 4; return ms < SOONEST ? SOONEST : ms > LATEST ? LATEST : ms; }
+/* The first edit after a pause is checked at once, the ones that follow it closely when they pause. */
+static int64_t soon(Project *p) { int64_t now = clack_now_ns(), was = p->edited; p->edited = now; if (now - was > 300000000 && p->last_ms < 1000) return 0; int64_t ms = p->last_ms / 4; return ms < SOONEST ? SOONEST : ms > LATEST ? LATEST : ms; }
 static void check_users(LspFile *f, int64_t ms) {  /* `ms` < 0: as long as fits the project */
     Project *home = f->open ? project_of(f) : NULL;
     for (Project *p = lsp.projects; p; p = p->next) if (p == home || in_project(p, f)) { p->known = false; plan(p, ms < 0 ? soon(p) : ms); }

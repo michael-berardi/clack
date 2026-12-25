@@ -705,13 +705,13 @@ static bool workspace_symbols(Ask *q) {
         if (!before) find_symbols(f->root, want, &v, &n, &cap);
     }
     if (n) qsort(v, (size_t)n, sizeof(Found), by_score);
-    sb_push_char(q->b, '[');
+    sb_push_char(q->b, '['); StrBuf o = {0}; const Node *owner = NULL;  /* the name of what the one before is in, which often is the same */
     for (int i = 0; i < n && i < 256; ++i) {
         Node *k = v[i].n; if (i) sb_push_char(q->b, ','); sb_push_str(q->b, "{\"name\":"); js_put(q->b, txt(k) + k->name, nlen(k)); sb_printf(q->b, ",\"kind\":%d,\"location\":", symbol_kind(k)); put_location(q->b, k);
-        StrBuf o = {0}; Node *up = k->up; if (up && up->kind == N_IMPL && up->type) squeezed(&o, txt(up) + up->type->start, up->type->end - up->type->start); else if (up && nlen(up)) sb_push_len(&o, txt(up) + up->name, nlen(up)); else for (Project *p = lsp.projects; p && !o.len; p = p->next) if (in_project(p, k->file)) { Mod *m = world_mod_of(&p->w, k); if (m) mod_path(&o, m); }
-        if (o.len) { sb_push_str(q->b, ",\"containerName\":"); js_put(q->b, o.data, o.len); } sb_free(&o); sb_push_char(q->b, '}');
+        Node *up = k->up; if (up == owner) {} else if (owner = up, o.len = 0, up && up->kind == N_IMPL && up->type) squeezed(&o, txt(up) + up->type->start, up->type->end - up->type->start); else if (up && nlen(up)) sb_push_len(&o, txt(up) + up->name, nlen(up)); else for (Project *p = lsp.projects; p && !o.len; p = p->next) if (in_project(p, k->file)) { Mod *m = world_mod_of(&p->w, k); if (m) mod_path(&o, m); }
+        if (o.len) { sb_push_str(q->b, ",\"containerName\":"); js_put(q->b, o.data, o.len); } sb_push_char(q->b, '}');
     }
-    sb_push_char(q->b, ']'); free(v); return true;
+    sb_push_char(q->b, ']'); free(v); sb_free(&o); return true;
 }
 
 /* ---- colors ---- */
@@ -862,10 +862,10 @@ static bool formatting(Ask *q) {
 static int line_of(LspFile *f, uint32_t at) { int lo = 0, hi = f->line_count; while (hi - lo > 1) { int m = (lo + hi) / 2; if (f->lines[m] <= at) lo = m; else hi = m; } return lo; }
 static void fold(StrBuf *b, int *n, int from, int to, const char *kind) { sb_printf(b, "%s{\"startLine\":%d,\"endLine\":%d", (*n)++ ? "," : "", from, to); if (*kind) sb_printf(b, ",\"kind\":\"%s\"", kind); sb_push_char(b, '}'); }
 static bool folding(Ask *q) {
-    LspFile *f = q->f; Toks t = {0}; lsp_scan(f->text, 0, f->len, true, &t); offset_at(f, 0, 0); int n = 0, deep = 0, most = 64, taken_line = -1; int *open = malloc(sizeof(int) * (size_t)most); if (!open) abort();
+    LspFile *f = q->f; Toks t = {0}; lsp_scan(f->text, 0, f->len, true, &t); offset_at(f, 0, 0); int n = 0, deep = 0, most = 64, taken_line = -1, line = 0; int *open = malloc(sizeof(int) * (size_t)most); if (!open) abort();
     sb_push_char(q->b, '[');
     for (int i = 0; i < t.n; ++i) {
-        TokenKind k = t.v[i].kind; int line = line_of(f, t.v[i].start);
+        TokenKind k = t.v[i].kind; while (line + 1 < f->line_count && f->lines[line + 1] <= t.v[i].start) ++line;
         if ((int)k >= TOK_COMMENT) {
             int last = line_of(f, t.v[i].end), j = i;
             if (f->text[t.v[i].start + 1] == '/') while (j + 1 < t.n && (int)t.v[j + 1].kind >= TOK_COMMENT && f->text[t.v[j + 1].start + 1] == '/' && line_of(f, t.v[j + 1].start) == last + 1) { ++j; ++last; }

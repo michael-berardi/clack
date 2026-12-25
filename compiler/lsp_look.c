@@ -157,7 +157,8 @@ static void part(char kind, StrBuf *b) {
     send_all(&head); send_all(b); sb_free(&head);
 }
 static const char *file_of(const SourceSet *ss, Span at) { return at.file_id >= 0 && at.file_id < ss->count ? ss->files[at.file_id].path : ""; }
-typedef struct Child { const LookAsk *ask; bool second; } Child;
+typedef struct Child { const LookAsk *ask; bool second, ok; } Child;
+static Child child;
 static void send_diags(const ClackSeen *s) {
     StrBuf b = {0};
     put_num(&b, s->ok);
@@ -249,10 +250,16 @@ static void send_types(const ClackSeen *s, const LookAsk *ask) {
     }
     if (b.len) part('C', &b);
 }
+static void finish_types(const SourceSet *ss, const SemaProgram *sema) {
+    ClackSeen s = {.ss = ss, .sema = sema}; send_types(&s, child.ask);
+    StrBuf b = {0}; put_num(&b, child.ok); part('E', &b); _exit(0);
+}
+/* The second time through is for the types alone: the proofs are known by then. */
+static void on_all(const SourceSet *ss, const SemaProgram *sema) { if (child.second && told.type_count) finish_types(ss, sema); }
 static void seen(void *at, const ClackSeen *s) {
     Child *c = at;
-    if (!c->second) send_diags(s);
-    if (c->ask->types && (c->second || told.type_count)) { c->second = true; send_types(s, c->ask); StrBuf b = {0}; put_num(&b, s->ok); part('E', &b); _exit(0); }
+    if (!c->second) { send_diags(s); c->ok = s->ok; }
+    if (c->ask->types && (c->second || told.type_count)) finish_types(s->ss, s->sema);
 }
 
 /* A crash is no report to the system and no file left behind: the parent sees that the answer does not come. */
@@ -282,13 +289,13 @@ bool look_start(Look *l, const LookAsk *ask) {
     if (!pid) {
         as_child(); quiet_input(); dup2(err[1], 2);
         close(out[0]); close(err[0]); to_parent = out[1];
-        Child c = {ask, false};
-        BuildRequest r = {.input_path = ask->path, .check_only = true, .offline = true, .locked = true, .seen = seen, .seen_at = &c};
-        static const ClackWatch watch = {on_type, on_call};
+        child = (Child){.ask = ask};
+        BuildRequest r = {.input_path = ask->path, .check_only = true, .offline = true, .locked = true, .seen = seen, .seen_at = &child};
+        static const ClackWatch watch = {on_type, on_call, on_all};
         clack_watch = &watch;
         clack_cmd_check(&r);
         /* A program that did without the stage that knows all types goes through it now, for its types only. */
-        if (ask->types) { c.second = true; told.type_count = told.call_count = 0; r.whole = true; clack_cmd_check(&r); }
+        if (ask->types) { child.second = true; told.type_count = told.call_count = 0; r.whole = true; clack_cmd_check(&r); }
         StrBuf b = {0}; put_num(&b, 0); part('E', &b);
         _exit(0);
     }
