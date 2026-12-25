@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Loops over lists: built both ways hot_loops.cl does what Rust does (the .txt is what rustc's program prints).
+# Loops over lists: built both ways hot_loops.cl does what Rust does (the .txt is what rustc's program prints), and so does loops_that_stop.cl:
+# loops that end in a panic which is caught, with more rounds than a usize can count, or that change what they go over in their first line.
 # Then programs of random loops: with --release they do what they do without it, and what Rust does where rustc is there. HOT_LOOPS=n for n of them.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 clack="${CLACK:-${1:-$root/build/clack}}"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/clack-hot-loops.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
 export CLACK_CACHE_DIR="$tmp/cache"
-for name in hot_loops; do for how in "" "--release"; do
+for name in hot_loops loops_that_stop; do for how in "" "--release"; do
   "$clack" build $how -o "$tmp/a" "$root/tests/trust/$name.cl" > "$tmp/log" 2>&1 || { echo "FAIL $name.cl $how"; cat "$tmp/log"; exit 1; }
   "$tmp/a" > "$tmp/out" 2> /dev/null && diff "$root/tests/trust/$name.txt" "$tmp/out" && echo "ok   $name.cl $how"
 done; done

@@ -20,6 +20,8 @@
 ### Fixed
 - **On Linux on x86-64, `String::from_utf8`, `CStr::to_str` and opening a TCP socket crashed.** arm64 was not affected.
 - Simulated tests that use a `Condvar` failed on Linux on x86-64 with "cannot make a condition".
+- With `--release`, `for i in 0u128..n { v.push(..); }` with more than 2^64 rounds made too little room and wrote past the end of `v`.
+- With `--release`, a panic inside a loop of `v.push(..)` that `catch_unwind` caught lost what the loop had pushed, and did not drop it.
 
 ### For work on Clack
 - `bench/suite/compare_release.py` runs the 23 programs of the suite built by the last release and by this one, in turns. A release cannot be built when one of them has become slower.
