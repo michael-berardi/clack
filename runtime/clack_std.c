@@ -1464,14 +1464,17 @@ int64_t clack_std_gate_new(void) {
     return (int64_t)(intptr_t)g;
 }
 void clack_std_gate_give(int64_t h);
-bool clack_std_gate_take(int64_t h, bool alone, bool wait) {
-    Gate *g = gate_of(h); bool stop = wait && clack_stoppable(), got = true;
+bool clack_std_gate_take(int64_t h, bool alone, bool wait, bool stoppable) {
+    Gate *g = gate_of(h); bool stop = wait && stoppable && clack_stoppable(), got = true, waited = false;
     if (stop) clack_stop_ops->watch(&g->lock, &g->ready);
     pthread_mutex_lock(&g->lock);
-    while (alone ? g->n != 0 : g->n < 0) {
+    if (stop && clack_stop_ops->stopped()) got = false;
+    while (got && (alone ? g->n != 0 : g->n < 0)) {
+        waited = true;
         if (!wait || (stop && !clack_stop_ops->cond_wait(&g->ready, &g->lock, 0))) { got = false; break; }
         if (!stop) pthread_cond_wait(&g->ready, &g->lock);
     }
+    if (got && stop && (waited ? clack_stop_ops->giving_up() : clack_stop_ops->stopped())) got = false;
     if (got) g->n = alone ? -1 : g->n + 1;
     pthread_mutex_unlock(&g->lock);
     if (stop) clack_stop_ops->unwatch();

@@ -74,7 +74,7 @@ extern "C" {
     #[axiom] fn clack_std_lock_bad(m: i64, forget: bool) -> bool;
     #[axiom] fn clack_std_panicking() -> bool;
     #[axiom] fn clack_std_gate_new() -> i64;
-    #[axiom] fn clack_std_gate_take(h: i64, alone: bool, wait: bool) -> bool;
+    #[axiom] fn clack_std_gate_take(h: i64, alone: bool, wait: bool, stoppable: bool) -> bool;
     #[axiom] fn clack_std_gate_give(h: i64);
     #[axiom] fn clack_std_gate_drop(h: i64);
     #[axiom] fn clack_std_cond_new() -> i64;
@@ -2475,9 +2475,9 @@ pub struct TaskMutex<T> { v: Vec<T>, m: i64 }
 impl<T> TaskMutex<T> {
     pub fn new(x: T) -> TaskMutex<T> { TaskMutex { v: vec![x], m: clack_std_gate_new() } }
     pub fn const_new(x: T) -> TaskMutex<T> { TaskMutex::new(x) }
-    pub fn lock(&self) -> TaskGuard<T> { let got = clack_std_gate_take(self.m, true, true); TaskGuard { v: self.v.alias__(), m: if got { self.m } else { 0 } } }
-    pub fn blocking_lock(&self) -> TaskGuard<T> { self.lock() }
-    pub fn try_lock(&self) -> Result<TaskGuard<T>, TryLockError<TaskGuard<T>>> { if clack_std_gate_take(self.m, true, false) { Ok(TaskGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn lock(&self) -> TaskGuard<T> { if clack_std_gate_take(self.m, true, true, true) { TaskGuard { v: self.v.alias__(), m: self.m } } else { TaskGuard { v: Vec::new(), m: 0 } } }
+    pub fn blocking_lock(&self) -> TaskGuard<T> { clack_std_gate_take(self.m, true, true, false); TaskGuard { v: self.v.alias__(), m: self.m } }
+    pub fn try_lock(&self) -> Result<TaskGuard<T>, TryLockError<TaskGuard<T>>> { if clack_std_gate_take(self.m, true, false, false) { Ok(TaskGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
     pub fn get_mut(&mut self) -> &mut T { &mut self.v[0] }
     pub fn into_inner(self) -> T { let mut me = self; me.v.remove(0) }
 }
@@ -2488,8 +2488,12 @@ pub struct TaskRwLock<T> { v: Vec<T>, m: i64 }
 impl<T> TaskRwLock<T> {
     pub fn new(x: T) -> TaskRwLock<T> { TaskRwLock { v: vec![x], m: clack_std_gate_new() } }
     pub fn const_new(x: T) -> TaskRwLock<T> { TaskRwLock::new(x) }
-    pub fn read(&self) -> TaskGuard<T> { let got = clack_std_gate_take(self.m, false, true); TaskGuard { v: self.v.alias__(), m: if got { self.m } else { 0 } } }
-    pub fn write(&self) -> TaskGuard<T> { let got = clack_std_gate_take(self.m, true, true); TaskGuard { v: self.v.alias__(), m: if got { self.m } else { 0 } } }
+    pub fn read(&self) -> TaskGuard<T> { if clack_std_gate_take(self.m, false, true, true) { TaskGuard { v: self.v.alias__(), m: self.m } } else { TaskGuard { v: Vec::new(), m: 0 } } }
+    pub fn write(&self) -> TaskGuard<T> { if clack_std_gate_take(self.m, true, true, true) { TaskGuard { v: self.v.alias__(), m: self.m } } else { TaskGuard { v: Vec::new(), m: 0 } } }
+    pub fn blocking_read(&self) -> TaskGuard<T> { clack_std_gate_take(self.m, false, true, false); TaskGuard { v: self.v.alias__(), m: self.m } }
+    pub fn blocking_write(&self) -> TaskGuard<T> { clack_std_gate_take(self.m, true, true, false); TaskGuard { v: self.v.alias__(), m: self.m } }
+    pub fn try_read(&self) -> Result<TaskGuard<T>, TryLockError<TaskGuard<T>>> { if clack_std_gate_take(self.m, false, false, false) { Ok(TaskGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn try_write(&self) -> Result<TaskGuard<T>, TryLockError<TaskGuard<T>>> { if clack_std_gate_take(self.m, true, false, false) { Ok(TaskGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
     pub fn into_inner(self) -> T { let mut me = self; me.v.remove(0) }
 }
 impl<T> Drop for TaskRwLock<T> { fn drop(&mut self) { clack_std_gate_drop(self.m); } }

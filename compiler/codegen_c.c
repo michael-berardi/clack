@@ -2365,7 +2365,12 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
         for (int i=0;i<backs;i++) { size_t size,align; bool arrays; in_c_form(g,whose[i],back[i],into[i],true,0,&size,&align,&arrays); }
         return r;
     }
-    return tmp(g,ret_type(g,fn,owner),fmt(g,"%s(%s)",symbol(g,fn,owner),args));
+    Value r=tmp(g,ret_type(g,fn,owner),fmt(g,"%s(%s)",symbol(g,fn,owner),args));
+    if (!e->awaited && g->p && fn->span.file_id==g->p->library_file && owner) {
+        Text n=last(fn->source_name?fn->source_name:fn->name);
+        if ((starts(owner,"TaskMutex") && eq(n,"lock")) || (starts(owner,"TaskRwLock") && (eq(n,"read") || eq(n,"write")))) stop_point(g);
+    }
+    return r;
 }
 static Value construct(CG *g,Expr *e,Text n,Text expected) {
     bool opt=eq(n,"Some") || eq(n,"None"),err=eq(n,"Err"),none=eq(n,"None");
