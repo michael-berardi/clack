@@ -91,13 +91,17 @@ extern "C" {
   #define CLACK_OS_NAME "macos"
 #else
   #define CLACK_OS_LINUX 1
+  #ifndef CLACK_OS_NAME
   #define CLACK_OS_NAME "linux"
+  #endif
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
   #define CLACK_ARCH_NAME "aarch64"
 #elif defined(__x86_64__) || defined(_M_X64)
   #define CLACK_ARCH_NAME "x86_64"
+#elif defined(__wasm__)
+  #define CLACK_ARCH_NAME "wasm32"
 #else
   #define CLACK_ARCH_NAME "unknown"
 #endif
@@ -159,6 +163,17 @@ static inline size_t clack_bounds_check(size_t idx, size_t len, const char *file
     }
     return idx;
 }
+
+/* ---- Bits of a number: how many are set, and how many are not above the highest and below the lowest that is (64 when none is) ---- */
+#if defined(__GNUC__) || defined(__clang__)
+static inline uint32_t clack_bits_ones(uint64_t x) { return (uint32_t)__builtin_popcountll(x); }
+static inline uint32_t clack_bits_above(uint64_t x) { return x ? (uint32_t)__builtin_clzll(x) : 64; }
+static inline uint32_t clack_bits_below(uint64_t x) { return x ? (uint32_t)__builtin_ctzll(x) : 64; }
+#else
+static inline uint32_t clack_bits_ones(uint64_t x) { uint32_t n = 0; for (; x; x &= x - 1) ++n; return n; }
+static inline uint32_t clack_bits_above(uint64_t x) { uint32_t n = 64; for (; x; x >>= 1) --n; return n; }
+static inline uint32_t clack_bits_below(uint64_t x) { return x ? clack_bits_ones((x & (~x + 1)) - 1) : 64; }
+#endif
 
 /* ---- Checked Zero-UB Arithmetic ---- */
 #if defined(__GNUC__) || defined(__clang__)
@@ -545,6 +560,9 @@ bool clack_str_parse_i64(ClackString s, int64_t *out);
 bool clack_str_parse_f64(ClackString s, double *out);
 bool clack_str_parse_f32(ClackString s, float *out);
 ClackString clack_str_fmt(const char *fmt, ...);
+#ifdef CLACK_W_DOUBLES  /* clack_wasm.h: what writes a number with a point is only in a module that needs it */
+#define clack_str_fmt(...) (CLACK_W_DOUBLES(__VA_ARGS__) ? clack_w_doubles() : (void)0, clack_str_fmt(__VA_ARGS__))
+#endif
 ClackString clack_str_nfc(ClackString s);
 
 /* ---- Generic Dynamic Vector ---- */

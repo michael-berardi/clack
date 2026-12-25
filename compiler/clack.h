@@ -1084,6 +1084,7 @@ typedef struct CodegenOpts {
     const char *source_root;  /* a release build names sources from here on, not by where they are on this machine */
     bool contracts;          /* the tests are the functions with `requires` or `ensures` */
     struct ClackTests *tests;  /* filled in: what there is to run (testcache.c) */
+    StrBuf *wasm;            /* for WebAssembly: what the module gives and takes comes here, for its loader */
     struct CUnits { StrBuf *v; int n; } *units;  /* a long program also in parts that are compiled side by side; none for a short one */
 } CodegenOpts;
 
@@ -1164,6 +1165,7 @@ typedef struct BuildRequest {
     bool no_cache;
     bool strip_binary;
     bool verbose;
+    const char *loader_out_path; /* --emit-loader path: JavaScript that loads a WebAssembly module */
     bool locked, offline;        /* packages: keep clack.lock as it is; ask no network */
     const char *features;        /* --features a,b */
     bool contracts;              /* test: --contracts */

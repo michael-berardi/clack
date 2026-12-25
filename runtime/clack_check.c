@@ -16,7 +16,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#ifndef CLACK_OS_WINDOWS
+/* Where a process can be started from itself; elsewhere each test is a program of its own (Windows) or an instance (WebAssembly, compiler/wasm.c). */
+#if !defined(CLACK_OS_WINDOWS) && !defined(__wasm__)
+#define CLACK_FORKS 1
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -279,7 +281,7 @@ struct ClackJson *clack_draw_json(ClackDraw *d) {
 }
 
 /* ---- One case ---- */
-#ifndef CLACK_OS_WINDOWS
+#ifdef CLACK_FORKS
 static sigjmp_buf refused, fallen;
 static Shared *watched;
 static pthread_t own_thread;
@@ -298,7 +300,7 @@ bool clack_draw_admit(ClackDraw *d, bool (*admits)(void **), void **args) {
     if (d->dry) return false;
     bool ok = true;
     s->phase = ADMIT;
-#ifndef CLACK_OS_WINDOWS
+#ifdef CLACK_FORKS
     if (admits) ok = !sigsetjmp(refused, 0) && admits(args);  /* a `requires` that cannot be worked out is not met */
 #else
     if (admits) ok = admits(args);
@@ -532,6 +534,7 @@ static Plan read_plan(const char *path, int n) {
     Plan p = {.again = NULL, .n = n};
     p.skip = clack_calloc((size_t)n + 1, sizeof *p.skip); p.same = clack_calloc((size_t)n + 1, sizeof *p.same); p.proved = clack_calloc((size_t)n + 1, sizeof *p.proved);
     for (int i = 0; i < n; ++i) p.same[i] = -1;
+#ifdef CLACK_FORKS
     FILE *f = path ? fopen(path, "rb") : NULL;
     if (!f) return p;
     fseek(f, 0, SEEK_END); long size = ftell(f); rewind(f);
@@ -545,8 +548,12 @@ static Plan read_plan(const char *path, int n) {
         if (!end) break;
         l = end + 1;
     }
+#else
+    (void)path;
+#endif
     return p;
 }
+#ifdef CLACK_FORKS
 static void read_words(Shared *s, const char *path, int id) {
     FILE *f = path ? fopen(path, "rb") : NULL;
     char line[512];
@@ -561,7 +568,6 @@ static void read_words(Shared *s, const char *path, int id) {
     if (f) fclose(f);
 }
 
-#ifndef CLACK_OS_WINDOWS
 /* ---- The two processes of a test with parameters ---- */
 #define NOTE "\001clack "  /* begins the last line of what a test prints: it is for the runner */
 static int err_file = -1;                           /* what the cases write to stderr */
@@ -842,7 +848,7 @@ static void take_note(Result *r) {
 }
 
 int clack_check_main(int argc, char **argv, const ClackCase *cases, int count) {
-#ifndef CLACK_OS_WINDOWS
+#ifdef CLACK_FORKS
     if (argc == 5 && !strcmp(argv[1], "--clack-worker")) {
         int id = atoi(argv[2]); tape_file = atoi(argv[3]); err_file = atoi(argv[4]);
         Shared *s = shared();
@@ -854,14 +860,17 @@ int clack_check_main(int argc, char **argv, const ClackCase *cases, int count) {
     if (argc >= 3 && !strcmp(argv[1], "--clack-test-id")) {
         int id = atoi(argv[2]);
         if (id < 0 || id >= count) return 2;
+#ifdef __wasm__
+        clack_w_test_begins(argv[2]);
+#endif
         if (!cases[id].given) return cases[id].run(NULL);
-#ifndef CLACK_OS_WINDOWS
+#ifdef CLACK_FORKS
         char **rest = argv + 2; char *self = argv[0]; rest[0] = self;  /* the options that are for it follow */
         ClackTestArgs own = clack_test_args(argc - 2, rest);
         Plan plan = read_plan(own.plan, count);
         return run_given(&own, &cases[id], id, plan.again);
 #else
-        fputs("a test with parameters needs a Unix system\n", stderr); return 1;
+        fputs("a test with parameters runs on a Unix system only\n", stderr); return 1;
 #endif
     }
     const char *mode = getenv("CLACK_TEST_JSON");
@@ -885,7 +894,7 @@ int clack_check_main(int argc, char **argv, const ClackCase *cases, int count) {
     }
     if (asked.replay && (chosen != 1 || given != 1)) { fprintf(stderr, "error: --replay is for one test that has parameters; name it, with --exact\n"); return 2; }
     if (asked.json) printf("{\"schema_version\":\"1.0.0\",\"tests\":[");
-#ifndef CLACK_OS_WINDOWS
+#ifdef CLACK_FORKS
     Job *jobs = clack_calloc((size_t)count + 1, sizeof *jobs);
     long cores = asked.threads ? (long)asked.threads : sysconf(_SC_NPROCESSORS_ONLN);
     int most = cores < 1 ? 1 : cores > 64 ? 64 : (int)cores, next = 0;
@@ -912,7 +921,7 @@ int clack_check_main(int argc, char **argv, const ClackCase *cases, int count) {
             continue;
         }
         Result r = {0};
-#ifndef CLACK_OS_WINDOWS
+#ifdef CLACK_FORKS
         Job *j = &jobs[i];
         while (!j->over) {
             for (; next < n; ++next) {
@@ -933,7 +942,7 @@ int clack_check_main(int argc, char **argv, const ClackCase *cases, int count) {
         for (int q = 1; q < option_count; ++q) { ClackString s = clack_str_from_cstr(options[q]); clack_vec_push_raw(&args, &s); }
         int64_t start = clack_time_monotonic_ns();
         ClackCmdOutput done = clack_proc_run(clack_str_from_cstr(argv[0]), args, clack_str_new());
-        r = (Result){.out = done.stdout_str, .err = done.stderr_str, .ns = clack_time_monotonic_ns() - start, .code = done.ok ? 0 : done.exit_code ? (int)done.exit_code : 1};
+        r = (Result){.out = done.stdout_str, .err = done.stderr_str, .ns = clack_time_monotonic_ns() - start, .code = done.exit_code ? (int)done.exit_code : !done.ok};
 #endif
         take_note(&r);
         r.ok = !r.code;

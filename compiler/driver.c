@@ -7,6 +7,7 @@
 #include "clack.h"
 #include "linker.h"
 #include "package.h"
+#include "wasm.h"
 #include <ctype.h>
 #include <errno.h>
 #include <sys/stat.h>
@@ -244,7 +245,15 @@ static bool load_project(Arena *a, Project *p, const BuildRequest *r, const char
         }
     }
     if (r->crate_type) p->crate = r->crate_type;
+    bool module = eq(target, "wasm32-unknown-unknown");  /* functions for a host: there is nothing that would call `main` */
+    if (module && (r->test_mode || r->bench_mode)) return complain("tests and benchmarks need a system: use --target wasm32-wasi, not", target), false;
+    if (module && p->crate && !eq(p->crate, "cdylib") && r->crate_type) return complain("a module for wasm32-unknown-unknown is a cdylib (a program with `main` needs --target wasm32-wasi), not a", p->crate), false;
+    if (module) p->crate = "cdylib";
     if (!p->crate || r->test_mode || r->bench_mode) p->crate = "bin";
+    if (clack_is_wasm(target) && eq(p->crate, "staticlib")) {
+        if (r->crate_type) return complain("WebAssembly has no static libraries here: use --crate-type cdylib, not", p->crate), false;
+        p->crate = "cdylib";
+    }
     if (!eq(p->crate, "bin") && !eq(p->crate, "staticlib") && !eq(p->crate, "cdylib")) {
         complain("expected crate type bin, staticlib or cdylib", p->crate); return false;
     }
@@ -305,7 +314,8 @@ static const char *const targets[] = {
     "aarch64-apple-darwin", "x86_64-apple-darwin",
     "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
     "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
-    "x86_64-pc-windows-gnu", "aarch64-pc-windows-gnu"
+    "x86_64-pc-windows-gnu", "aarch64-pc-windows-gnu",
+    "wasm32-unknown-unknown", "wasm32-wasi"
 };
 
 static const char *resolve_target(const char *input) {
@@ -314,11 +324,18 @@ static const char *resolve_target(const char *input) {
     if (eq(input, "arm64-apple-darwin")) return targets[0];
     if (eq(input, "x86_64-linux-gnu")) return targets[2];
     if (eq(input, "aarch64-linux-gnu")) return targets[3];
+    if (eq(input, "wasm32") || eq(input, "wasm32-unknown")) return targets[8];
+    if (eq(input, "wasi") || eq(input, "wasm32-wasip1")) return targets[9];
     return NULL;
 }
 
 static const char *find_cc(const char *target, char *version) {
     const char *cc = getenv("CC"), *args[24];
+    if (clack_is_wasm(target)) {
+        const WasmTools *t = clack_wasm_tools();
+        snprintf(version, VERSION_CAP, "%s", t->said);
+        return t->ld ? t->cc : NULL;
+    }
     if (cc && *cc) return clack_cc_identity(cc, version, VERSION_CAP, NULL, NULL) || clack_cc_version(cc, version, VERSION_CAP) ? cc : NULL;
     const char *options[] = {
 #ifdef _WIN32
@@ -339,7 +356,8 @@ static const char *artifact_path(Arena *a, const BuildRequest *r, const Project 
     const char *name = p->name;
     if (r->test_mode) name = concat(a, name, "-tests");
     if (r->bench_mode) name = concat(a, name, "-bench");
-    if (eq(p->crate, "bin")) {
+    if (clack_is_wasm(target)) name = concat(a, name, ".wasm");
+    else if (eq(p->crate, "bin")) {
         if (win) name = concat(a, name, ".exe");
     } else {
         if (!win) name = concat(a, "lib", name);
@@ -369,6 +387,7 @@ typedef struct Build {
     VerifyReport proofs;
     bool whole;  /* see once_more */
     StrBuf c, h;
+    StrBuf wasm;  /* what a WebAssembly module gives and takes, see wasm_glue.h */
     struct CUnits units;  /* the parts of a long program; none when it is compiled as one */
     const BuildRequest *req;
     const char *target, *cc, *output;
@@ -401,7 +420,7 @@ static char *mod_object(Build *b, int i) {
 static void cleanup_build(Build *b) {
     for (int i = 0; i < b->temps.n; ++i) remove(b->temps.v[i]);
     if (*b->scratch) {
-        if (b->req->no_cache) {
+        if (b->req->no_cache && !clack_is_wasm(b->target)) {  /* that runtime is not of this build alone */
             for (int i = 0; i < CLACK_RT_MOD_COUNT; ++i) {
                 if (!*b->mod_libs[i]) continue;
                 char *dir = parent_dir(&b->arena, b->mod_libs[i]);
@@ -424,6 +443,7 @@ static void cleanup_build(Build *b) {
     for (int i = 0; i < b->units.n; ++i) sb_free(&b->units.v[i]);
     free(b->units.v);
     sb_free(&b->h);
+    sb_free(&b->wasm);
     diag_free(&b->diags);
     sourceset_free(&b->ss);
     arena_free(&b->arena);
@@ -496,6 +516,28 @@ static bool analyze(Build *b) {
 }
 
 static struct ClackTests *tests_fresh(struct TestRun *t);
+/* For WebAssembly: what the module cannot do is refused here, and its loader is written. */
+static bool wasm_ready(Build *b) {
+    const char *told = b->wasm.data && b->wasm.len ? b->wasm.data : "", *loader = b->req->loader_out_path;
+    Arena *a = &b->arena;
+    if (!clack_wasm_allowed(a, &b->ss, b->target, b->c.data, &b->diags)) return false;
+    if (eq(b->project.crate, "cdylib") && !strstr(told, "module\t")) {
+        complain("the module would have no function for its host; write `#[no_mangle] pub extern \"C\" fn ..`, or build a program with `main` for wasm32-wasi", b->project.entry); return false;
+    }
+    if (!loader) return true;
+    if (!eq(b->project.crate, "cdylib")) { complain("--emit-loader is for a module of functions (wasm32-unknown-unknown); a program is started by its host", loader); return false; }
+    const char *ext = extension(loader), *wasm = basename_of(b->output);
+    if (!eq(ext, ".mjs") && !eq(ext, ".js")) { complain("the loader is JavaScript, so its name ends in .mjs or .js", loader); return false; }
+    const char *types = concat(a, arena_strndup(a, loader, strlen(loader) - strlen(ext)), eq(ext, ".mjs") ? ".d.mts" : ".d.ts");
+    bool ok = make_parent(a, loader);
+    for (int i = 0; ok && i < 2; ++i) {
+        StrBuf s = {0};
+        clack_wasm_loader(a, told, wasm, i, &s);
+        ok = clack_write_file_atomic(i ? types : loader, s.data, s.len);
+        sb_free(&s);
+    }
+    return ok || (complain("cannot write loader", loader), false);
+}
 static bool generate_as_known(Build *b) {
     const BuildRequest *r = b->req;
     CodegenOpts opts = {
@@ -509,10 +551,13 @@ static bool generate_as_known(Build *b) {
         .staticlib_mode = !eq(b->project.crate, "bin"),
         .header_out_path = r->header_out_path,
         .source_root = r->release ? b->project.root : NULL,
-        .units = r->check_only || b->symbols || clack_is_msvc(b->cc) ? NULL : &b->units
+        .wasm = clack_is_wasm(b->target) ? &b->wasm : NULL,
+        .units = r->check_only || b->symbols || clack_is_wasm(b->target) || clack_is_msvc(b->cc) ? NULL : &b->units
     };
+    b->wasm.len = 0;
     if (!clack_codegen_c(&b->sema, &b->mir, &b->ss, &opts, &b->c, &b->h, &b->diags) ||
         b->diags.error_count) return false;
+    if (opts.wasm && !wasm_ready(b)) return false;
     if (r->header_out_path && (!make_parent(&b->arena, r->header_out_path) ||
         !clack_write_file_atomic(r->header_out_path, b->h.data, b->h.len))) {
         complain("cannot write header", r->header_out_path); return false;
@@ -672,14 +717,14 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
     size_t capacity = 64u + count + p->flags.n + p->libs.n + 2u * p->frameworks.n +
                       p->pkg_cflags.n + p->pkg_libs.n;
     const char **argv = arena_alloc(a, capacity * sizeof(*argv));
-    bool darwin = strstr(b->target, "darwin") != NULL, windows = strstr(b->target, "windows") != NULL;
+    bool darwin = strstr(b->target, "darwin") != NULL, windows = strstr(b->target, "windows") != NULL, wasm = clack_is_wasm(b->target);
     bool mods = false;
     for (int i = 0; i < CLACK_RT_MOD_COUNT; ++i) mods |= *b->mod_libs[i] != 0;
     /* A pure Clack executable is one translation unit: let the C driver
      * compile and link it in a single process. On Darwin the debug map would
      * name the driver's deleted temporary object (and make clang run
      * dsymutil), so builds that install symbols keep the two-step path. */
-    bool one_shot = parts == 1 && !p->sources.n && !archive && !shared && !msvc && !b->symbols;
+    bool one_shot = parts == 1 && !p->sources.n && !archive && !shared && !msvc && !wasm && !b->symbols;
     if (one_shot) {
         int n = clack_cc_args(argv, b->cc, b->version, b->target, opt, true), m = 0;
         if (n < 0) return false;
@@ -717,6 +762,11 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
         argv[n] = NULL;
     }
     if (!tools(b, jobs, count, false)) return false;
+    if (wasm) {
+        const char **libs = arena_alloc(a, ((size_t)p->libs.n + 1) * sizeof(*libs));
+        for (int k = 0; k < p->libs.n; ++k) libs[k] = strchr(p->libs.v[k], '/') || eq(extension(p->libs.v[k]), ".a") ? join(a, p->root, p->libs.v[k]) : *p->libs.v[k] == '-' ? p->libs.v[k] : concat(a, "-l", p->libs.v[k]);
+        return clack_wasm_link(a, b->target, rt_dir, objects, count, libs, p->libs.n, b->wasm.len ? b->wasm.data : "", temp_path(b, "host.txt"), b->req->release || b->req->strip_binary, opt, b->req->verbose, result);
+    }
     argv = arena_alloc(a, capacity * sizeof(*argv));
     int n = 0;
     if (archive) {
@@ -792,7 +842,7 @@ static int unit_options(Build *b, const char **argv, int unit, const char *rt_di
     int n = clack_cc_args(argv, b->cc, b->version, b->target, opt, false);
     if (n < 0) return -1;
     argv[n++] = concat(a, msvc ? "/I" : "-I", rt_dir);
-    if (!unit && !msvc && lean(b)) argv[n++] = "-DCLACK_LEAN";
+    if (!unit && !msvc && !clack_is_wasm(b->target) && lean(b)) argv[n++] = "-DCLACK_LEAN";
     if (!unit && !msvc) n = unnamed(b, argv, n);
     if (unit) {
         const char *original = join(a, p->root, p->sources.v[unit - 1]);
@@ -1071,6 +1121,13 @@ static bool build_alone(Build *b, const char *result, const char *dwarf, int opt
 
 static bool prepare_runtime(Build *b, int opt) {
     const BuildRequest *r = b->req;
+    if (clack_is_wasm(b->target)) {  /* `runtime` is then a file in the folder that has all of it */
+        char dir[PATH_CAP - 16], root[PATH_CAP];
+        clack_cas_root(root, sizeof(root));
+        if (!clack_wasm_runtime(&b->arena, root, b->cc, b->target, opt, r->verbose, dir, sizeof(dir))) { complain("cannot prepare runtime for", b->target); return false; }
+        snprintf(b->runtime, sizeof(b->runtime), "%s/clack_rt.o", dir);
+        return true;
+    }
     bool rt = r->no_cache ?
         clack_runtime_at_root(b->scratch, NULL, b->cc, b->target, opt, b->runtime,
                               sizeof(b->runtime), b->version, sizeof(b->version)) :
@@ -1124,7 +1181,7 @@ static void ask(Build *b, bool ephemeral) {
     char cwd[PATH_CAP];
     const char *with = getenv("CLACK_LINKER"), *runtime = getenv("CLACK_ROOT_DIR");
     if (r->no_cache || r->check_only || r->verbose || r->json_diag || r->evidence_path || r->antt_out_dir || r->header_out_path || !eq(p->crate, "bin") ||
-        p->sources.n || p->flags.n || p->libs.n || p->frameworks.n || p->packages.n || !lean(b) || !clack_cwd(cwd, sizeof(cwd))) return;
+        p->sources.n || p->flags.n || p->libs.n || p->frameworks.n || p->packages.n || clack_is_wasm(b->target) || !lean(b) || !clack_cwd(cwd, sizeof(cwd))) return;
     StrBuf q = {0};
     const char *parts[] = {b->compiler_sha, b->target, b->cc, b->version, b->quick_version, cwd, p->entry, p->name, r->features ? r->features : "", ephemeral ? "" : b->output, with ? with : "", runtime ? runtime : "", p->manifest ? p->manifest : ""};
     for (size_t i = 0; i < COUNT(parts); ++i) key_part(&q, parts[i]);
@@ -1473,6 +1530,12 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
         b.cc = find_cc(b.target, b.version);
         if (!b.cc) {
             if (!before && !analyze(&b)) goto done;  /* what is wrong with the program goes first */
+            if (clack_is_wasm(b.target)) {
+                StrBuf why = {0};
+                clack_wasm_missing(&why);
+                complain(arena_strdup(&b.arena, b.target), why.data); sb_free(&why);
+                goto done;
+            }
             complain("no C compiler; install clang/cc/gcc/cl or set CC for target", b.target);
             goto done;
         }
@@ -1538,9 +1601,12 @@ static int run_impl(const BuildRequest *req, bool test, bool bench) {
     r.bench_mode = bench;
     r.check_only = false;
     r.crate_type = "bin";
+    const char *target = resolve_target(r.target);
+    if (target && !test && !bench && eq(target, "wasm32-unknown-unknown")) return complain("a module of functions is started by its host; `clack run` can start a program for --target wasm32-wasi, not for", target);
+    if (bench && clack_is_wasm(target)) return complain("`clack bench` measures programs for this machine, not for", target);
     if (bench) r.release = true;
     TestRun tests = {0};
-    if (test) { r.tests = &tests; tests.program_wanted = req->output_path != NULL; }
+    if (test && !clack_is_wasm(target)) { r.tests = &tests; tests.program_wanted = req->output_path != NULL; }
     if (bench && r.against) r.bench_mode = false;  /* the program itself */
     char run_out[PATH_CAP];
     if (!r.output_path) {
@@ -1549,7 +1615,7 @@ static int run_impl(const BuildRequest *req, bool test, bool bench) {
         if (!*cas_root) return complain("missing cache root", "set CLACK_CACHE_DIR");
         snprintf(run_out, sizeof(run_out), "%s/runs/clack_run_%ld_%lld%s", cas_root,
                  (long)getpid(), (long long)clack_now_ns(),
-                 strstr(clack_default_target(), "windows") ? ".exe" : "");
+                 clack_is_wasm(target) ? "" : strstr(clack_default_target(), "windows") ? ".exe" : "");
         r.output_path = run_out;
     }
     char output[PATH_CAP];
@@ -1560,19 +1626,22 @@ static int run_impl(const BuildRequest *req, bool test, bool bench) {
     else if (!rc) {
         Arena a;
         arena_init(&a);
-        const char **argv = arena_alloc(&a, (size_t)(r.run_argc + 5) * sizeof(*argv));
+        const char **argv = arena_alloc(&a, (size_t)(r.run_argc + 20) * sizeof(*argv));
         int n = 0;
-        argv[n++] = basename_of(output) == output ? concat(&a, "./", output) : output;
+        if (clack_is_wasm(target)) { if (!(n = clack_wasm_runner(&a, output, argv))) rc = 1; }
+        else argv[n++] = basename_of(output) == output ? concat(&a, "./", output) : output;
+        int own = n;
         if (test && r.json_diag) argv[n++] = "--json";
-        const char *plan = test ? tests_plan(&r, &tests, output) : NULL;
+        const char *plan = r.tests ? tests_plan(&r, &tests, output) : NULL;
         if (plan) { argv[n++] = "--clack-plan"; argv[n++] = plan; }
         for (int i = 0; i < r.run_argc; ++i) argv[n++] = r.run_argv[i];
         argv[n] = NULL;
-        rc = clack_spawn(argv, NULL, false, r.verbose);
+        if (n && test && clack_is_wasm(target)) rc = clack_wasm_test(&a, argv, own, r.verbose);
+        else if (n) rc = clack_spawn(argv, NULL, false, r.verbose);
         if (plan) tests_done(&r, &tests, plan);
         arena_free(&a);
     }
-    if (test) arena_free(&tests.arena);
+    if (r.tests) arena_free(&tests.arena);
     if (ephemeral && !tests.over && remove(run_out) && errno != ENOENT)
         fprintf(stderr, "clack: cannot remove temporary executable %s: %s\n", run_out, strerror(errno));
     return rc;
@@ -1716,6 +1785,9 @@ int clack_cmd_doctor(bool json_out) {
                             );
     bool antt = probe_tool("antt", "--version");
     CasStats stats = clack_cas_stats();
+    const WasmTools *wasm = clack_wasm_tools();
+    StrBuf missing = {0};
+    if (!wasm->cc || !wasm->ld) clack_wasm_missing(&missing);
     if (json_out) {
         StrBuf s;
         sb_init(&s);
@@ -1728,6 +1800,9 @@ int clack_cmd_doctor(bool json_out) {
         sb_printf(&s, ",\"linker\":\"%s\",\"linker_available\":%s,\"antt\":%s,\"cache\":", linker,
                   ld_ok ? "true" : "false", antt ? "true" : "false");
         cache_json(&s, stats);
+        sb_push_str(&s, ",\"wasm_cc\":"); sb_push_json_str(&s, wasm->cc ? wasm->cc : "");
+        sb_push_str(&s, ",\"wasm_ld\":"); sb_push_json_str(&s, wasm->ld ? wasm->ld : "");
+        sb_push_str(&s, ",\"wasm_missing\":"); sb_push_json_str(&s, missing.data ? missing.data : "");
         sb_push_str(&s, ",\"supported_targets\":[");
         for (size_t i = 0; i < COUNT(targets); ++i) {
             if (i) sb_push_char(&s, ',');
@@ -1741,10 +1816,13 @@ int clack_cmd_doctor(bool json_out) {
                CLACK_VERSION, clack_host_os(), clack_host_arch(), target, cc ? cc : "missing",
                (int)strcspn(version, "\r\n"), version, linker, ld_ok ? "available" : "missing",
                antt ? "available" : "not installed (optional)");
+        if (missing.len) printf("WebAssembly: not available (optional): %s.\n", missing.data);
+        else printf("WebAssembly: %s with %s (%s)\n", wasm->cc, wasm->ld, wasm->said);
         printf("Cache: %s (%d entries, %lld bytes)\nSupported targets (require corresponding SDK/toolchain):\n",
                stats.root_dir, stats.entry_count, (long long)stats.total_bytes);
         for (size_t i = 0; i < COUNT(targets); ++i) printf("  %s\n", targets[i]);
     }
+    sb_free(&missing);
     return !cc || !ld_ok;
 }
 

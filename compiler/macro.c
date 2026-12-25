@@ -31,6 +31,7 @@ static bool listed(const char *list, const Token *name) {
 }
 const char *clack_cfg_os(void) {
     const char *target = clack_cfg.target ? clack_cfg.target : clack_default_target();
+    if (!strncmp(target, "wasm32", 6)) return strstr(target, "wasi") ? "wasi" : "unknown";
     return strstr(target, "darwin") ? "macos" : strstr(target, "windows") ? "windows" : "linux";
 }
 static const Package *in_which_package(void);
@@ -42,7 +43,7 @@ static bool setting(const Token *key, const Token *value) {
         return k ? k->features && listed(k->features, value) : !clack_cfg.in_package && listed(clack_cfg.features, value);
     }
     if (is_text(key, "target_os")) return is_text(value, clack_cfg_os());
-    if (is_text(key, "target_family")) return is_text(value, win ? "windows" : "unix");
+    if (is_text(key, "target_family")) return is_text(value, !strncmp(target, "wasm32", 6) ? "wasm" : win ? "windows" : "unix");
     if (is_text(key, "target_arch")) return value->len == strcspn(target, "-") && !memcmp(value->text, target, value->len);
     if (is_text(key, "target_vendor")) return is_text(value, mac ? "apple" : win ? "pc" : "unknown");
     if (is_text(key, "target_env")) return is_text(value, strstr(target, "msvc") ? "msvc" : strstr(target, "gnu") ? "gnu" : "");
@@ -73,7 +74,7 @@ bool clack_cfg_holds(const Token *t, int *i) {
     if (is_text(name, "test")) return clack_cfg.test && !clack_cfg.in_package;
     if (is_text(name, "debug_assertions")) return !clack_cfg.release;
     bool win = strstr(clack_cfg.target ? clack_cfg.target : clack_default_target(), "windows") != NULL;
-    if (is_text(name, "unix")) return !win;
+    if (is_text(name, "unix")) return !win && strncmp(clack_cfg.target ? clack_cfg.target : "", "wasm32", 6);
     return win && is_text(name, "windows");
 }
 

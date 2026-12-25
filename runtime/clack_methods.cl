@@ -3,6 +3,9 @@
 // what the program calls goes any further. Every item starts in the first column, and what ends in `__` is not for programs.
 
 extern "C" {
+    #[axiom] fn clack_bits_ones(x: u64) -> u32;
+    #[axiom] fn clack_bits_above(x: u64) -> u32;
+    #[axiom] fn clack_bits_below(x: u64) -> u32;
     #[axiom] fn clack_std_pure_ascii(s: &str, upper: bool) -> String;
     #[axiom] fn clack_std_pure_same_ascii(a: &str, b: &str) -> bool;
     #[axiom] fn clack_std_pure_room(s: &str) -> usize;
@@ -276,11 +279,11 @@ impl<N: Int__> N {
     pub fn div_euclid(self, x: N) -> N { let q = self / x; if self % x < 0 { if x > 0 { q - 1 } else { q + 1 } } else { q } }
     pub fn div_ceil(self, x: N) -> N { let q = self / x; let r = self % x; if (r > 0 && x > 0) || (r < 0 && x < 0) { q + 1 } else { q } }
     pub fn next_multiple_of(self, x: N) -> N { let r = self % x; if r == 0 { self } else if (r > 0) == (x > 0) { self + (x - r) } else { self - r } }
-    pub fn bits__(self) -> u32 { let mut n = 8; let mut top = N::MAX; while top > 127 && top != 255 { top = top / 256; n += 8; } n }
-    pub fn count_ones(self) -> u32 { let mut n = 0; let mut i = 0; while i < self.bits__() { if (self >> i) & 1 == 1 { n += 1; } i += 1; } n }
+    pub fn bits__(self) -> u32 { (size_of__::<N>() * 8) as u32 }
+    pub fn count_ones(self) -> u32 { let all = self.bits__(); if all > 64 { clack_bits_ones(self as u64) + clack_bits_ones((self >> (all - 64)) as u64) } else { clack_bits_ones((self as u64) << (64 - all)) } }
     pub fn count_zeros(self) -> u32 { self.bits__() - self.count_ones() }
-    pub fn leading_zeros(self) -> u32 { let all = self.bits__(); let mut n = 0; while n < all && (self >> (all - 1 - n)) & 1 == 0 { n += 1; } n }
-    pub fn trailing_zeros(self) -> u32 { let all = self.bits__(); let mut n = 0; while n < all && (self >> n) & 1 == 0 { n += 1; } n }
+    pub fn leading_zeros(self) -> u32 { let all = self.bits__(); if all > 64 { let n = clack_bits_above((self >> (all - 64)) as u64); if n < 64 { n } else { 64 + clack_bits_above(self as u64) } } else { let n = clack_bits_above((self as u64) << (64 - all)); if n < all { n } else { all } } }
+    pub fn trailing_zeros(self) -> u32 { let all = self.bits__(); let n = clack_bits_below(self as u64); if n < 64 { if n < all { n } else { all } } else if all > 64 { 64 + clack_bits_below((self >> (all - 64)) as u64) } else { all } }
     pub fn leading_ones(self) -> u32 { (!self).leading_zeros() }
     pub fn trailing_ones(self) -> u32 { (!self).trailing_zeros() }
     pub fn reverse_bits(self) -> N { let all = self.bits__(); let mut r: N = 0; let mut i = 0; while i < all { if (self >> i) & 1 == 1 { let one: N = 1; r = r | (one << (all - 1 - i)); } i += 1; } r }
@@ -294,12 +297,12 @@ impl<N: Int__> N {
     pub fn is_positive(self) -> bool { self > 0 }
     pub fn wrapping_shl(self, n: u32) -> N { self << (n % self.bits__()) }
     pub fn wrapping_shr(self, n: u32) -> N { self >> (n % self.bits__()) }
-    pub fn rotate_left(self, n: u32) -> N { let b = self.to_le_bytes(); let all = self.bits__(); let by = n % all; let mut out: Vec<u8> = Vec::new(); for _ in 0..b.len() { out.push(0); } let mut i = 0; while i < all { if (b[(i / 8) as usize] >> (i % 8)) & 1 == 1 { let to = (i + by) % all; out[(to / 8) as usize] = out[(to / 8) as usize] | (1u8 << (to % 8)); } i += 1; } N::from_le_bytes(out) }
-    pub fn rotate_right(self, n: u32) -> N { let all = self.bits__(); self.rotate_left(all - n % all) }
-    pub fn swap_bytes(self) -> N { N::from_le_bytes(self.to_be_bytes()) }
+    pub fn rotate_left(self, n: u32) -> N { let all = self.bits__(); let by = n % all; let none: N = 0; if by == 0 { self } else if N::MIN == none { (self << by) | (self >> (all - by)) } else { (self << by) | ((self >> (all - by)) & !(!none << by)) } }
+    pub fn rotate_right(self, n: u32) -> N { let all = self.bits__(); let by = n % all; let none: N = 0; if by == 0 { self } else if N::MIN == none { (self >> by) | (self << (all - by)) } else { ((self >> by) & !(!none << (all - by))) | (self << (all - by)) } }
+    pub fn swap_bytes(self) -> N { let all = self.bits__(); if all == 8 { return self; } let mut r: N = 0; let mut i = 0; while i < all { r = (r << 8) | (((self >> i) as u8) as N); i += 8; } r }
     pub fn to_be(self) -> N { self.swap_bytes() }
     pub fn to_le(self) -> N { self }
-    pub fn to_le_bytes(self) -> Vec<u8> { let mut out: Vec<u8> = Vec::new(); let mut i = 0; while i < self.bits__() { out.push(((self >> i) & 255) as u8); i += 8; } out }
+    pub fn to_le_bytes(self) -> Vec<u8> { let mut out: Vec<u8> = Vec::new(); let mut i = 0; while i < self.bits__() { out.push((self >> i) as u8); i += 8; } out }
     pub fn to_ne_bytes(self) -> Vec<u8> { self.to_le_bytes() }
     pub fn to_be_bytes(self) -> Vec<u8> { let mut out = self.to_le_bytes(); out.reverse(); out }
     pub fn from_le_bytes(b: Vec<u8>) -> N { let mut r: N = 0; let mut i = 0; while i < b.len() { r = r | ((b[i] as N) << (8 * i as u32)); i += 1; } r }
