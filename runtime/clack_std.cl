@@ -29,6 +29,7 @@ extern "C" {
     #[axiom] fn clack_std_pure_duration_as(secs: u64, nanos: u32, spec: &str) -> String;
     #[axiom] fn clack_std_pure_status(raw: i32) -> String;
     #[axiom] fn clack_std_pure_text(b: &[u8]) -> String;
+    #[axiom] fn clack_std_pure_text_of(b: &mut Vec<u8>) -> String;
     #[axiom] fn clack_std_c_text(p: usize) -> String;
     #[axiom] fn clack_std_pure_bytes(s: &str) -> Vec<u8>;
     #[axiom] fn clack_std_ptr_text(p: *const i8) -> String;
@@ -1291,9 +1292,9 @@ pub fn fs__read<P: AsRef<Path>>(p: P) -> Result<Vec<u8>, Error> {
 }
 pub fn fs__read_to_string<P: AsRef<Path>>(p: P) -> Result<String, Error> {
     let mut b: Vec<u8> = Vec::new();
-    let mut s = String::new();
     std__done(clack_std_fs_read(p.text__(), &mut b))?;
-    std__text_from(b, &mut s)?;
+    let s = clack_std_pure_text_of(&mut b);
+    if !clack_std_pure_utf8(&s) { return Err(std__failed(-100003)); }
     Ok(s)
 }
 // The bytes of a file as they may be given: a text is written from where it is.
@@ -3356,7 +3357,7 @@ impl FromUtf8Error {
 impl Display for FromUtf8Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.utf8_error().show__()) } }
 impl Debug for FromUtf8Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&format!("FromUtf8Error {{ bytes: {:?}, error: {} }}", self.bytes, self.utf8_error().debug__())) } }
 impl Error for FromUtf8Error {}
-pub fn string__from_utf8(b: Vec<u8>) -> Result<String, FromUtf8Error> { let at = clack_std_pure_utf8_to(&b); if at == b.len() { Ok(clack_std_pure_text(&b)) } else { Err(FromUtf8Error { bytes: b, at: at }) } }
+pub fn string__from_utf8(mut b: Vec<u8>) -> Result<String, FromUtf8Error> { let at = clack_std_pure_utf8_to(&b); if at == b.len() { Ok(clack_std_pure_text_of(&mut b)) } else { Err(FromUtf8Error { bytes: b, at: at }) } }
 pub struct FromUtf16Error { odd: bool }
 impl Display for FromUtf16Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("invalid utf-16: lone surrogate found") } }
 impl Debug for FromUtf16Error { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("FromUtf16Error(())") } }

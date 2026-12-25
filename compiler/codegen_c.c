@@ -112,7 +112,7 @@ typedef struct {
     struct Slot { const char *of; Text at; struct Slot *up; } *slots;  /* where the key of an `entry` is: see Expr.slot */
     struct Fill { const Expr *push; Text out, at; struct Fill *next; } *fills;  /* `push` in a loop that knows how many there will be */
     struct Sure { Text vec, index, data; int64_t below, above; struct Sure *next; } *sure;  /* `vec[index]` was found to be inside before the loop; `data`: where the elements are */
-    struct Tally { const Expr *add; Text to, count; Value of; struct Tally *next; } *tallies;  /* `n += 1` in a loop that does nothing else with n */
+    struct Tally { const Expr *add; Text to, count, all; Value of; struct Tally *next; } *tallies;  /* `n += 1` in a loop that does nothing else with n */
     Expr *arm, *guard, *from;  /* what the names of the pattern at hand are for */
     Text put_back;  /* what a list has to get back when the guard says no */
     Text at_file;
@@ -858,13 +858,13 @@ static Text glue(CG *g,Text t,int does) {
         if (clone && !map) line(g,"if (src.elem_size) out = clack_vec_clone_raw(src);");
         if (managed(g,et) || (clone && map)) {
             line(g,"for (size_t i = 0; i < %s%s; ++i) {",access,map?"used":"len"); g->indent++;
-            if (map) line(g,"if (!%sentries[i].key.data) continue;",access);
-            Text item=map?fmt(g,"(*(%s *)%sentries[i].val)",ec,access):fmt(g,"((%s *)%sdata)[i]",ec,access);
+            if (map) line(g,"ClackMapEntry *at = clack_map_entry(%s, i); if (!at->key.data) continue;",clone?"&src":"src");
+            Text item=map?fmt(g,"(*CLACK_MAP_VAL(at, %s))",ec):fmt(g,"((%s *)%sdata)[i]",ec,access);
             if (does==OWN) own(g,val(et,item),"mine");
             else if (!clone) drop(g,val(et,item));
             else if (map) {
                 line(g,"%s value = %s;",ec,duplicate_as(g,et,item,does));
-                line(g,"clack_map_set_raw(&out, src.entries[i].key, &value);");
+                line(g,"clack_map_set_raw(&out, at->key, &value);");
             } else line(g,"((%s *)out.data)[i] = %s;",ec,duplicate_as(g,et,item,does));
             g->indent--; line(g,"}");
         }
@@ -1574,10 +1574,10 @@ static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
         Text et=elem(g,t),ct=storage(g,et),i=fresh(g),l=fresh(g),r=fresh(g),v=fresh(g);
         line(g,"ClackMap *%s = &(ClackMap[]){%s}[0], *%s = &(ClackMap[]){%s}[0];",l,x,r,y);
         Value same=tmp(g,"bool",fmt(g,"%s->len == %s->len",l,r));
-        line(g,"for (size_t %s = 0; %s && %s < %s->used; ++%s) if (%s->entries[%s].key.data) {",i,same.code,i,l,i,l,i); g->indent++;
-        line(g,"%s *%s = clack_map_get_raw(%s, %s->entries[%s].key); %s = %s != NULL;",ct,v,r,l,i,same.code,v);
+        line(g,"for (size_t %s = 0; %s && %s < %s->used; ++%s) if (clack_map_entry(%s, %s)->key.data) {",i,same.code,i,l,i,l,i); g->indent++;
+        line(g,"%s *%s = clack_map_get_raw(%s, clack_map_entry(%s, %s)->key); %s = %s != NULL;",ct,v,r,l,i,same.code,v);
         line(g,"if (%s) {",same.code); g->indent++;
-        Value one=binary(g,e,TOK_EQEQ,val(et,fmt(g,"(*(%s *)%s->entries[%s].val)",ct,l,i)),val(et,fmt(g,"(*%s)",v)),false);
+        Value one=binary(g,e,TOK_EQEQ,val(et,fmt(g,"(*CLACK_MAP_VAL(clack_map_entry(%s, %s), %s))",l,i,ct)),val(et,fmt(g,"(*%s)",v)),false);
         line(g,"%s = %s;",same.code,one.code);
         g->indent--; line(g,"}"); g->indent--; line(g,"}");
         return val("bool",fmt(g,"%s%s",op==TOK_NEQ?"!":"",same.code));
@@ -2702,12 +2702,12 @@ static Text shows_type(CG *g,Text t,Text way) {
         show_text(g,"{");
         line(g,"ClackMapEntry **cl_ord = src.sorted && src.dirty ? clack_jw_sorted(&src) : NULL;");
         line(g,"for (size_t i = 0, n = 0, cl_end = cl_ord ? src.len : src.used; i < cl_end; ++i) {"); g->indent++;
-        line(g,"ClackMapEntry *cl_e = cl_ord ? cl_ord[i] : &src.entries[i];");
+        line(g,"ClackMapEntry *cl_e = cl_ord ? cl_ord[i] : clack_map_entry(&src, i);");
         line(g,"if (!cl_e->key.data) continue;");
         if (lines) line(g,"clack_str_push_str(out, n++ ? CLACK_STR(\"    \", 4) : CLACK_STR(\"\\n    \", 5));");
         else line(g,"if (n++) clack_str_push_str(out, CLACK_STR(\", \", 2));");
         line(g,"{ ClackString key = clack_str_quoted(cl_e->key); clack_str_push_str(out, key); clack_str_drop(&key); }"); show_text(g,": ");
-        show_part(g,et,fmt(g,"(*(%s *)cl_e->val)",storage(g,et)),way);
+        show_part(g,et,fmt(g,"(*CLACK_MAP_VAL(cl_e, %s))",storage(g,et)),way);
         g->indent--; line(g,"}");
         line(g,"clack_free(cl_ord);");
         show_text(g,"}");
@@ -3612,7 +3612,7 @@ static Value index_expr(CG *g,Expr *e,Expr *store_rhs,TokenKind store_op) {
             if (string(k.type)) line(g,"clack_json_object_set(%s, %s, %s);",s,k.code,item.code);
             else {
                 line(g,"clack_assert_cond(%s && %s->kind == CLACK_JSON_ARRAY, \"expected Json array\", %s);",s,s,loc(g,e));
-                Value idx=local(g,"usize",fmt(g,"clack_bounds_check(%s, %s->u.arr.len, %s)",k.code,s,loc(g,e)));
+                Value idx=local(g,"usize",fmt(g,"clack_bounds_check(%s, clack_json_len(%s), %s)",k.code,s,loc(g,e)));
                 line(g,"clack_json_array_set(%s, %s, %s);",s,idx.code,item.code);
             }
             return unit();
@@ -4903,6 +4903,29 @@ static void find_tallies(CG *g,Expr *body,Expr *e) {
     find_tallies(g,body,e->then_branch); find_tallies(g,body,e->else_branch); find_tallies(g,body,e->tail_expr);
     for (int i=0;i<e->stmt_count;i++) if (e->stmts[i]->kind==STMT_EXPR) find_tallies(g,body,e->stmts[i]->expr);
 }
+/* Counts in a loop over bytes: a byte for each, as wide as what they are found by, so that the processor counts as many at once as it
+ * compares. They are added up every ROUNDS_OF_BYTES rounds, before one is full. */
+enum { ROUNDS_OF_BYTES=192 };
+static bool narrow_begin(CG *g,struct Tally *until,Text type,Text i,Text from,Text end) {
+    if (g->tallies==until) return false;
+    Text stop=fresh(g);
+    line(g,"for (%s %s = %s; %s < %s;) {",type,i,from,i,end); g->indent++;
+    line(g,"%s %s = %s - %s > %d ? %s + %d : %s;",type,stop,end,i,ROUNDS_OF_BYTES,i,ROUNDS_OF_BYTES,end);
+    for (struct Tally *t=g->tallies;t!=until;t=t->next) { t->all=t->count; t->count=fresh(g); line(g,"uint8_t %s = 0;",t->count); }
+    line(g,"for (; %s < %s; ++%s) {",i,stop,i);
+    return true;
+}
+static void narrow_end(CG *g,struct Tally *until) {
+    for (struct Tally *t=g->tallies;t!=until;t=t->next) { line(g,"%s += %s;",t->all,t->count); t->count=t->all; }
+    g->indent--; line(g,"}");
+}
+static void tallies_end(CG *g,struct Tally *until) {
+    for (;g->tallies!=until;g->tallies=g->tallies->next) {
+        struct Tally *t=g->tallies;
+        line(g,"%s = %s;",t->of.code,binary(g,(Expr *)(uintptr_t)t->add,TOK_PLUS,t->of,val(t->of.type,fmt(g,"((%s)%s)",ctype(g,t->of.type),t->count)),false).code);
+    }
+}
+static bool byte_wide(Text t) { return eq(t,"u8") || eq(t,"i8"); }
 static Expr *loop_body(Expr *e) {
     Expr *body=e->then_branch?e->then_branch:e->rhs?e->rhs:e->tail_expr;
     if (!body && (e->kind==EXPR_LOOP || e->for_iter || e->cond)) body=e->lhs;
@@ -4917,7 +4940,7 @@ static void rounds(CG *g,Expr *e,Binding *scope,bool dead) {
     if (in && in->on) line(g,"%s: ;",in->on);
     g->indent--; line(g,"}"); names_end(g,scope);
 }
-static void range_rounds(CG *g,Expr *e,Value lo,Value hi) {
+static void range_rounds(CG *g,Expr *e,Value lo,Value hi,struct Tally *narrow) {
     Expr *it=e->for_iter?e->for_iter:e->lhs; Binding *scope=g->vars; bool dead=g->dead;
     Text i=fresh(g);
     if (it->range_inclusive || it->op==TOK_DOTDOTEQ) {
@@ -4925,45 +4948,49 @@ static void range_rounds(CG *g,Expr *e,Value lo,Value hi) {
         line(g,"bool %s = (%s <= %s);",more,lo.code,hi.code);
         if (it->reversed) line(g,"for (%s %s = %s; %s; %s = (%s != %s), %s -= %s) {",ctype(g,lo.type),i,hi.code,more,more,i,lo.code,i,more);
         else line(g,"for (%s %s = %s; %s; %s = (%s != %s), %s += %s) {",ctype(g,lo.type),i,lo.code,more,more,i,hi.code,i,more);
-    } else if (it->reversed) line(g,"for (%s %s = %s; %s > %s && (--%s, true);) {",ctype(g,lo.type),i,hi.code,i,lo.code,i);
-    else line(g,"for (%s %s = %s; %s < %s; ++%s) {",ctype(g,lo.type),i,lo.code,i,hi.code,i);
+        narrow=g->tallies;
+    } else if (it->reversed) { line(g,"for (%s %s = %s; %s > %s && (--%s, true);) {",ctype(g,lo.type),i,hi.code,i,lo.code,i); narrow=g->tallies; }
+    else if (!narrow_begin(g,narrow,ctype(g,lo.type),i,lo.code,hi.code)) line(g,"for (%s %s = %s; %s < %s; ++%s) {",ctype(g,lo.type),i,lo.code,i,hi.code,i);
     g->loop_mark=g->drops;
     g->indent++; let_var(g,e->for_var,val(lo.type,i));
     rounds(g,e,scope,dead);
+    if (g->tallies!=narrow) narrow_end(g,narrow);
 }
+/* Whether a loop may be written in another way than it is, and whether all its rounds get to their end, too. */
+static bool fits(CG *g,Expr *e) { Expr *body=loop_body(e); return g->opt->release_mode && !g->whole && !g->fn->generic_count && !e->invariant_expr && body && body->kind==EXPR_BLOCK; }
+static bool plain_loop(CG *g,Expr *e) { return fits(g,e) && runs_through(g,loop_body(e)); }
 static void range_loop(CG *g,Expr *e,Expr *it) {
     struct Fill *fills=g->fills; struct Tally *tallies=g->tallies; struct Sure *sure=NULL;
     bool inclusive=it->range_inclusive || it->op==TOK_DOTDOTEQ;
     Value lo=it->lhs?argument(g,it->lhs,NULL):val("i64","0");
     Value hi=argument(g,it->rhs,lo.type);
     Expr *body=loop_body(e);
-    bool fit=g->opt->release_mode && !g->whole && !g->fn->generic_count && !e->invariant_expr && body && body->kind==EXPR_BLOCK;
+    bool fit=fits(g,e);
     if (fit && !inclusive) fill_begin(g,body,lo.code,hi.code);
-    if (fit && runs_through(g,body)) find_tallies(g,body,body);
+    if (plain_loop(g,e)) find_tallies(g,body,body);
     Text inside=fit && !has_loop(body)?always_inside(g,e,body,lo,hi,inclusive,&sure):NULL;
-    if (!inside) range_rounds(g,e,lo,hi);
+    if (!inside) range_rounds(g,e,lo,hi,g->tallies);
     else {  /* twice: without the checks when none can fail, as written otherwise. A long one is not worth that */
         struct Sure *was=g->sure; StrBuf plain={0},*out=g->out;
-        g->indent++; g->out=&plain; Text at=g->at_file; range_rounds(g,e,lo,hi); g->out=out; g->indent--;
-        if (plain.len>9000) { g->at_file=at; range_rounds(g,e,lo,hi); }
+        g->indent++; g->out=&plain; Text at=g->at_file; range_rounds(g,e,lo,hi,g->tallies); g->out=out; g->indent--;
+        if (plain.len>9000) { g->at_file=at; range_rounds(g,e,lo,hi,g->tallies); }
         else {
             line(g,"if (!(%s)) {",inside); if (plain.data) sb_push_str(g->out,plain.data); line(g,"} else {");
             g->indent++;
+            bool bytes=true;
             for (struct Sure *s=sure;s;s=s->next) {
+                bytes=bytes && byte_wide(elem(g,deref(g,lookup(g->vars,s->vec)).type));
                 for (struct Sure *c=sure;c!=s && !s->data;c=c->next) if (eq(c->vec,s->vec)) s->data=c->data;
                 if (s->data) continue;
                 Value v=deref(g,lookup(g->vars,s->vec)); Text of=storage(g,elem(g,v.type));
                 s->data=fresh(g); line(g,"%s *%s = (%s *)%s.data;",of,s->data,of,v.code);
             }
-            g->sure=sure; range_rounds(g,e,lo,hi); g->sure=was; g->indent--; line(g,"}");
+            g->sure=sure; range_rounds(g,e,lo,hi,bytes?tallies:g->tallies); g->sure=was; g->indent--; line(g,"}");
         }
         sb_free(&plain);
     }
     fill_end(g,fills);
-    for (;g->tallies!=tallies;g->tallies=g->tallies->next) {
-        struct Tally *t=g->tallies;
-        line(g,"%s = %s;",t->of.code,binary(g,(Expr *)(uintptr_t)t->add,TOK_PLUS,t->of,val(t->of.type,fmt(g,"((%s)%s)",ctype(g,t->of.type),t->count)),false).code);
-    }
+    tallies_end(g,tallies);
 }
 /* What a loop over a map goes over: a list with a copy of each key and value, in the order in which they were put in. */
 static Value entries(CG *g,Expr *it,Value m) {
@@ -4976,9 +5003,9 @@ static Value entries(CG *g,Expr *it,Value m) {
     Text ord=fresh(g),end=fresh(g),ep=fresh(g);
     line(g,"ClackMapEntry **%s = %s.sorted && %s.dirty ? clack_jw_sorted(&%s) : NULL;",ord,s,s,s);
     line(g,"for (size_t %s = 0, %s = %s ? %s.len : %s.used; %s < %s; ++%s) {",i,end,ord,s,s,i,end,i); g->indent++;
-    line(g,"ClackMapEntry *%s = %s ? %s[%s] : &%s.entries[%s]; if (!%s->key.data) continue;",ep,ord,ord,i,s,i,ep);
+    line(g,"ClackMapEntry *%s = %s ? %s[%s] : clack_map_entry(&%s, %s); if (!%s->key.data) continue;",ep,ord,ord,i,s,i,ep);
     Drop *mark=g->drops;
-    Text key=duplicate(g,"String",fmt(g,"%s->key",ep)),held=duplicate(g,et,fmt(g,"(*(%s *)%s->val)",storage(g,et),ep));
+    Text key=duplicate(g,"String",fmt(g,"%s->key",ep)),held=duplicate(g,et,fmt(g,"(*CLACK_MAP_VAL(%s, %s))",ep,storage(g,et)));
     line(g,"((%s *)%s.data)[%s.len++] = (%s){ %s, %s };",storage(g,one),out.code,out.code,storage(g,one),key,held);
     leave(g,mark); g->indent--; line(g,"}");
     line(g,"clack_free(%s);",ord);
@@ -4996,6 +5023,7 @@ static Value loop_of(CG *g,Expr *e) {
     Binding *scope=g->vars; bool dead=g->dead;
     Drop *outer=g->loop_mark,*mark=g->drops; Value rest=unit();
     Expr *it=e->for_iter?e->for_iter:e->kind==EXPR_FOR?e->lhs:NULL;
+    struct Tally *tallies=g->tallies; bool narrow=false;
     if (e->kind==EXPR_FOR && it && it->kind==EXPR_RANGE) range_loop(g,e,it);
     else {
         if (e->kind==EXPR_FOR && it) {
@@ -5021,9 +5049,9 @@ static Value loop_of(CG *g,Expr *e) {
                 Value ord=tmp(g,"Vec<usize>",fmt(g,"clack_map_order(&%s)",v.code));
                 Text end=fresh(g),ep=fresh(g);
                 line(g,"for (size_t %s = 0, %s = %s.data ? %s.len : %s.used; %s < %s; ++%s) {",i,end,ord.code,ord.code,v.code,i,end,i); g->indent++;
-                line(g,"ClackMapEntry *%s = %s.data ? ((ClackMapEntry **)%s.data)[%s] : &%s.entries[%s]; if (!%s->key.data) continue;",ep,ord.code,ord.code,i,v.code,i,ep);
+                line(g,"ClackMapEntry *%s = %s.data ? ((ClackMapEntry **)%s.data)[%s] : clack_map_entry(&%s, %s); if (!%s->key.data) continue;",ep,ord.code,ord.code,i,v.code,i,ep);
                 g->loop_mark=g->drops;
-                let_var(g,e->for_var,val(one,fmt(g,"((%s){ &%s->key, (%s *)%s->val })",storage(g,one),ep,storage(g,et),ep)));
+                let_var(g,e->for_var,val(one,fmt(g,"((%s){ &%s->key, CLACK_MAP_VAL(%s, %s) })",storage(g,one),ep,ep,storage(g,et))));
                 rounds(g,e,scope,dead); g->loop_mark=outer; leave(g,mark); return unit();
             }
             if ((lends || (e->each_lent && !v.movable && *elem(g,deref(g,v).type)=='&')) && generic(deref(g,v).type,"Vec")) {  /* `&` to each element */
@@ -5063,7 +5091,10 @@ static Value loop_of(CG *g,Expr *e) {
                     else v=copy(g,v);
                 }
                 Text et=string(v.type)?"u8":elem(g,v.type),i=fresh(g);
-                line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",i,i,v.code,i); g->indent++;
+                if (byte_wide(et) && plain_loop(g,e)) find_tallies(g,loop_body(e),loop_body(e));
+                narrow=narrow_begin(g,tallies,"size_t",i,"0",fmt(g,"%s.len",v.code));
+                if (!narrow) line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",i,i,v.code,i);
+                g->indent++;
                 g->loop_mark=g->drops;
                 Value one=val(et,fmt(g,"((%s *)%s.data)[%s]",storage(g,et),v.code,i));
                 Watch changed={e->for_var,false,false},taken={e->for_var,false,true};
@@ -5083,6 +5114,8 @@ static Value loop_of(CG *g,Expr *e) {
             }
         }
         rounds(g,e,scope,dead);
+        if (narrow) narrow_end(g,tallies);
+        tallies_end(g,tallies);
     }
     g->loop_mark=outer;
     leave(g,mark);

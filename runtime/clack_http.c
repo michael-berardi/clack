@@ -83,20 +83,20 @@ static bool request_headers(ClackString input, struct curl_slist **list, bool js
     ClackJson *obj = clack_json_parse(input.len ? input : LIT("{}"), NULL);
     bool ok = obj && obj->kind == CLACK_JSON_OBJECT;
     if (has_ct) *has_ct = false;
-    for (size_t i = 0; ok && i < obj->u.obj.len; ++i) {
-        ClackJsonPair *pair = &obj->u.obj.pairs[i];
-        if (pair->val->kind != CLACK_JSON_STR || !header_valid(pair->key, pair->val->u.s)) {
+    for (size_t i = 0; ok && i < obj->len; ++i) {
+        ClackString key = clack_json_key(obj, i), value = clack_json_text(clack_json_at(obj, i));
+        if (clack_json_at(obj, i)->kind != CLACK_JSON_STR || !header_valid(key, value)) {
             ok = false;
             break;
         }
-        ClackString name = clack_str_to_lower(pair->key);
+        ClackString name = clack_str_to_lower(key);
         if (clack_str_eq(name, LIT("content-type"))) { json = false; if (has_ct) *has_ct = true; }
         if (clack_str_eq(name, LIT("accept"))) sse = false;
         clack_str_drop(&name);
         /* curl's semicolon syntax sends an explicitly empty field. */
-        ClackString line = clack_str_clone(pair->key);
-        clack_str_push_cstr(&line, pair->val->u.s.len ? ": " : ";");
-        clack_str_push_str(&line, pair->val->u.s);
+        ClackString line = clack_str_clone(key);
+        clack_str_push_cstr(&line, value.len ? ": " : ";");
+        clack_str_push_str(&line, value);
         ok = add_header(list, line.data);
         clack_str_drop(&line);
     }
@@ -140,7 +140,7 @@ static size_t receive_header(char *ptr, size_t size, size_t count, void *arg) {
     ClackString val = (ClackString){start, (size_t)(end - start), 0};
     ClackJson *prev = clack_json_object_get(t->headers, key);
     if (prev && prev->kind == CLACK_JSON_STR) {
-        ClackString joined = clack_str_clone(prev->u.s);
+        ClackString joined = clack_str_clone(clack_json_text(prev));
         clack_str_push_cstr(&joined, ", ");
         clack_str_push_len(&joined, val.data, val.len);
         clack_json_object_set(t->headers, key, clack_json_str(joined));
@@ -257,16 +257,17 @@ typedef struct {
 } Options;
 
 static const char *option_text(ClackJson *v) {
-    return v->kind == CLACK_JSON_STR && v->u.s.len && !memchr(v->u.s.data, 0, v->u.s.len) ? v->u.s.data : NULL;
+    ClackString s = clack_json_text(v);
+    return s.len && !memchr(s.data, 0, s.len) ? s.data : NULL;
 }
 
 /* Unknown names and values of the wrong kind are errors: an option that is silently ignored may be a safety one. */
 static bool parse_options(ClackString input, Options *o) {
     o->json = clack_json_parse(input.len ? input : LIT("{}"), NULL);
     if (!o->json || o->json->kind != CLACK_JSON_OBJECT) return false;
-    for (size_t i = 0; i < o->json->u.obj.len; ++i) {
-        ClackString k = o->json->u.obj.pairs[i].key;
-        ClackJson *v = o->json->u.obj.pairs[i].val;
+    for (size_t i = 0; i < o->json->len; ++i) {
+        ClackString k = clack_json_key(o->json, i);
+        ClackJson *v = clack_json_at(o->json, i);
         int64_t *number = NULL;
         bool *flag = NULL;
         const char **text = NULL;
@@ -299,14 +300,15 @@ static bool parse_options(ClackString input, Options *o) {
 
 /* `a=1&b=x%20y` from an object of texts, numbers and booleans. */
 static bool encode_fields(CURL *easy, ClackJson *object, ClackString *out, const char *first) {
-    for (size_t i = 0; i < object->u.obj.len; ++i) {
-        ClackJsonPair *p = &object->u.obj.pairs[i];
+    for (size_t i = 0; i < object->len; ++i) {
+        ClackString key = clack_json_key(object, i);
+        ClackJson *of = clack_json_at(object, i);
         ClackString value;
-        if (p->val->kind == CLACK_JSON_STR) value = clack_str_clone(p->val->u.s);
-        else if (p->val->kind == CLACK_JSON_INT || p->val->kind == CLACK_JSON_BOOL) value = clack_json_stringify(p->val);
+        if (of->kind == CLACK_JSON_STR) value = clack_str_clone(clack_json_text(of));
+        else if (of->kind == CLACK_JSON_INT || of->kind == CLACK_JSON_BOOL) value = clack_json_stringify(of);
         else return false;
-        if (p->key.len > INT_MAX || value.len > INT_MAX) { clack_str_drop(&value); return false; }
-        char *k = curl_easy_escape(easy, p->key.data, (int)p->key.len);
+        if (key.len > INT_MAX || value.len > INT_MAX) { clack_str_drop(&value); return false; }
+        char *k = curl_easy_escape(easy, key.data, (int)key.len);
         char *v = curl_easy_escape(easy, value.len ? value.data : "", (int)value.len);
         clack_str_drop(&value);
         if (k && v) {
@@ -475,8 +477,8 @@ static ClackHttpResponse perform(ClackString method, ClackString url, ClackStrin
     }
     if (o->no_proxy) SETOPT(PROXY, "");
     if (o->resolve) {
-        for (size_t i = 0; i < o->resolve->u.arr.len; ++i) {
-            const char *entry = option_text(o->resolve->u.arr.items[i]);
+        for (size_t i = 0; i < o->resolve->len; ++i) {
+            const char *entry = option_text(clack_json_at(o->resolve, i));
             if (!entry || !add_header(&resolve, entry)) { error = "invalid HTTP options: resolve"; goto done; }
         }
         SETOPT(RESOLVE, resolve);

@@ -43,7 +43,12 @@ static size_t one_char(const uint8_t *s, size_t n, size_t *bad) {
 static size_t valid_to(const uint8_t *s, size_t n) {
     size_t i = 0, bad;
     while (i < n) {
-        if (s[i] < 0x80) { ++i; continue; }
+        if (s[i] < 0x80) {  /* mostly many in a row */
+            ++i;
+            while (n - i >= 64) { uint8_t any = 0; for (int k = 0; k < 64; ++k) any |= s[i + (size_t)k]; if (any >= 0x80) break; i += 64; }
+            while (i < n && s[i] < 0x80 && (i % 16)) ++i;
+            continue;
+        }
         size_t k = one_char(s + i, n - i, &bad);
         if (!k) return i;
         i += k;
@@ -73,6 +78,17 @@ size_t clack_std_ptr_at(size_t p) { if (!p) clack_panic("null pointer dereferenc
 ClackString clack_std_ptr_text(size_t p) { const char *s = (const char *)(uintptr_t)clack_std_ptr_at(p); size_t n = strlen(s); return n ? text(s, n) : none(); }
 void clack_std_ptr_copy(size_t from, size_t to, size_t n) { if (n) memcpy((void *)(uintptr_t)clack_std_ptr_at(to), (const void *)(uintptr_t)clack_std_ptr_at(from), n); }
 ClackString clack_std_pure_text(ClackVec *b) { return b->len ? text((const char *)b->data, b->len) : none(); }
+/* The bytes become the text, and the list is empty after it. A copy is only made of a few in much room. */
+ClackString clack_std_pure_text_of(ClackVec *b) {
+    if (!b->len) return none();
+    if (!b->cap || b->cap > b->len * 2 + 64) return text((const char *)b->data, b->len);
+    size_t cap = b->cap > b->len ? b->cap : b->len + 1;
+    char *data = cap == b->cap ? (char *)b->data : clack_realloc(b->data, cap);
+    ClackString s = {data, b->len, cap - 1};
+    data[s.len] = 0;
+    b->data = NULL; b->len = b->cap = 0;
+    return s;
+}
 ClackString clack_std_c_text(size_t p) { const char *s = (const char *)p; return s && *s ? text(s, strlen(s)) : none(); }
 ClackVec clack_std_pure_bytes(ClackString s) {
     ClackVec v = clack_vec_with_cap(1, s.len);

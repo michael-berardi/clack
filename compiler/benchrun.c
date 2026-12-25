@@ -107,7 +107,13 @@ static double take(const char *program, int id, const char *name, int64_t warm, 
     snprintf(text[0], 32, "%d", id); snprintf(text[1], 32, "%lld", (long long)warm); snprintf(text[2], 32, "%lld", (long long)sample); snprintf(text[3], 32, "%d", count);
     const char *args[] = {program, "--clack-bench", text[0], text[1], text[2], text[3], NULL};
     StrBuf out = {0}; double mine[SAMPLES]; int n = 0;
+#ifndef _WIN32
+    if (!count) setenv("CLACK_SYSTEM_MALLOC", "1", 1);  /* memory is counted where the system hands it out, so all of it comes from there */
+#endif
     int rc = clack_spawn(args, &out, 0, false);
+#ifndef _WIN32
+    if (!count) unsetenv("CLACK_SYSTEM_MALLOC");
+#endif
     for (char *s = out.data, *end; s && *s && (end = strchr(s, '\n')); s = end + 1) {  /* what the benchmark itself prints is passed over */
         unsigned long long runs, x; long long ns; int used = 0;
         *end = 0;

@@ -184,9 +184,9 @@ static void writes_map(CG *g,Text t,Text code) {
     line(g,"ClackMapEntry **%s = clack_jw_sorted(&%s);",list,code);
     line(g,"for (size_t %s = 0; %s < %s.len; ++%s) {",i,i,code,i); g->indent++;
     line(g,"clack_jw_key(o, %s[%s]->key);",list,i);
-    writes(g,et,fmt(g,"(*(%s *)%s[%s]->val)",storage(g,et),list,i));
+    writes(g,et,fmt(g,"(*CLACK_MAP_VAL(%s[%s], %s))",list,i,storage(g,et)));
     g->indent--; line(g,"}");
-    line(g,"free(%s);",list);
+    line(g,"clack_free(%s);",list);
 }
 static void writes_entries(CG *g,Text t,Text code,Span at) {
     while (*t=='&') { code=behind_code(g,t,code); t=behind_type(g,t); }
@@ -688,7 +688,7 @@ static Value to_json_or(CG *g,Value x,Text failed) {
     line(g,"clack_assert_cond(%s, \"a value that JSON cannot hold\", %s);",reads(g,v,out.code),loc(g,NULL));
     line(g,"clack_jr_free(in);");
     if (failed) { g->indent--; line(g,"}"); }
-    line(g,"free(text.data);");
+    line(g,"clack_free(text.data);");
     g->indent--; line(g,"}");
     return out;
 }
@@ -780,7 +780,7 @@ static Value serde_call(CG *g,Expr *e,Text n,Text expected) {
         line(g,"{"); g->indent++;
         line(g,"ClackJsonOut text = {.pretty = %s}, *o = &text;",strstr(n,"pretty")?"true":"false");
         writes(g,x.type,x.code);
-        line(g,"if (o->error.data) { %s.err = (%s){ .%s = o->error, .%s = 'd' }; free(text.data); }",r.code,storage(g,fail),ident(g,"message"),ident(g,"kind"));
+        line(g,"if (o->error.data) { %s.err = (%s){ .%s = o->error, .%s = 'd' }; clack_free(text.data); }",r.code,storage(g,fail),ident(g,"message"),ident(g,"kind"));
         line(g,"else {"); g->indent++;
         line(g,"%s.is_ok = true;",r.code);
         if (bytes) line(g,"%s.ok = (ClackVec){(uint8_t *)text.data, text.len, text.cap, 1};",r.code);
@@ -814,7 +814,7 @@ static Value serde_call(CG *g,Expr *e,Text n,Text expected) {
         line(g,"%s.ok = (%s){0};",r.code,storage(g,t));
         line(g,"%s.err = (%s){ .%s = clack_jr_said(in), .%s = in->line, .%s = in->column, .%s = in->kind };",r.code,storage(g,fail),ident(g,"message"),ident(g,"at_line"),ident(g,"at_column"),ident(g,"kind"));
         g->indent--; line(g,"}");
-        line(g,"clack_jr_free(in);%s",from_value?" free(text.data);":"");
+        line(g,"clack_jr_free(in);%s",from_value?" clack_free(text.data);":"");
         g->indent--; line(g,"}");
     }
     g->serde_at=was;
@@ -894,9 +894,9 @@ static Text json_helper(CG *g,Text what) {
         sb_printf(&b,"    case 4:\n        if (a->%s.len != b->%s.len) return false;\n        for (size_t i = 0; i < a->%s.len; ++i)\n"
             "            if (!%s((const %s *)a->%s.data + i, (const %s *)b->%s.data + i)) return false;\n        return true;\n",list,list,list,name,ct,list,ct,list);
         sb_printf(&b,"    case 5:\n        if (a->%s.len != b->%s.len) return false;\n        for (size_t i = 0; i < a->%s.used; ++i) {\n"
-            "            const ClackMapEntry *x = a->%s.entries + i;\n            if (!x->key.data) continue;\n"
-            "            const %s *y = clack_map_get_raw((ClackMap *)(uintptr_t)&b->%s, x->key);\n            if (!y || !%s(x->val, y)) return false;\n        }\n"
-            "        return true;\n    default: return true;\n    }\n}\n\n",map,map,map,map,ct,map,name);
+            "            const ClackMapEntry *x = clack_map_entry(&a->%s, i);\n            if (!x->key.data) continue;\n"
+            "            const %s *y = clack_map_get_raw((ClackMap *)(uintptr_t)&b->%s, x->key);\n            if (!y || !%s(CLACK_MAP_VAL(x, %s), y)) return false;\n        }\n"
+            "        return true;\n    default: return true;\n    }\n}\n\n",map,map,map,map,ct,map,name,ct);
     } else if (eq(what,"pointer")) {
         Text head=fmt(g,"static %s *%s(%s *v, ClackString path)",ct,name,ct);
         sb_printf(&g->protos,"%s;\n",head);
@@ -907,7 +907,7 @@ static Text json_helper(CG *g,Text what) {
         Text head=fmt(g,"static void %s(ClackString *out, const %s *v)",name,ct),as_json=writer(g,v);
         sb_printf(&g->protos,"%s;\n",head);
         sb_printf(&b,"%s {\n    ClackString s = {0};\n    switch (v->tag) {\n    case 1: s = clack_str_from_cstr(v->%s ? \"Bool(true)\" : \"Bool(false)\"); break;\n",head,yes);
-        sb_printf(&b,"    case 2: { ClackJsonOut text = {0}; %s(&text, v); s = clack_str_fmt(\"Number(%%.*s)\", (int)text.len, text.data); free(text.data); break; }\n",as_json);
+        sb_printf(&b,"    case 2: { ClackJsonOut text = {0}; %s(&text, v); s = clack_str_fmt(\"Number(%%.*s)\", (int)text.len, text.data); clack_free(text.data); break; }\n",as_json);
         sb_printf(&b,"    case 3: { ClackString q = clack_str_quoted(v->%s); s = clack_str_fmt(\"String(%%s)\", q.data); clack_str_drop(&q); break; }\n",str);
         sb_printf(&b,"    case 4:\n        clack_str_push_str(out, CLACK_STR(\"Array [\", 7));\n        for (size_t i = 0; i < v->%s.len; ++i) {\n"
             "            if (i) clack_str_push_str(out, CLACK_STR(\", \", 2));\n            %s(out, (const %s *)v->%s.data + i);\n        }\n"
@@ -915,8 +915,8 @@ static Text json_helper(CG *g,Text what) {
         sb_printf(&b,"    case 5: {\n        clack_str_push_str(out, CLACK_STR(\"Object {\", 8));\n        ClackMapEntry **all = clack_jw_sorted(&v->%s);\n"
             "        for (size_t i = 0; i < v->%s.len; ++i) {\n            if (i) clack_str_push_str(out, CLACK_STR(\", \", 2));\n"
             "            ClackString q = clack_str_quoted(all[i]->key);\n            clack_str_push_str(out, q); clack_str_drop(&q);\n            clack_str_push_str(out, CLACK_STR(\": \", 2));\n"
-            "            %s(out, all[i]->val);\n        }\n        free(all);\n        clack_str_push_str(out, CLACK_STR(\"}\", 1)); return;\n    }\n"
-            "    default: s = clack_str_from_cstr(\"Null\");\n    }\n    clack_str_push_str(out, s); clack_str_drop(&s);\n}\n\n",map,map,name);
+            "            %s(out, CLACK_MAP_VAL(all[i], %s));\n        }\n        clack_free(all);\n        clack_str_push_str(out, CLACK_STR(\"}\", 1)); return;\n    }\n"
+            "    default: s = clack_str_from_cstr(\"Null\");\n    }\n    clack_str_push_str(out, s); clack_str_drop(&s);\n}\n\n",map,map,name,ct);
     }
     sb_push_str(&g->helpers,b.data); sb_free(&b);
     return name;

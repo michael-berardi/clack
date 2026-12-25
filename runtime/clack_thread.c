@@ -1512,9 +1512,9 @@ static ClackCmdOutput run_command(ClackJson *object) {
         (timeout && timeout->kind != CLACK_JSON_INT)) {
         return (ClackCmdOutput){-1, clack_str_new(), clack_str_from_cstr("invalid batch command"), false};
     }
-    ClackString argv[] = {LIT("-c"), cmd->u.s};
+    ClackString argv[] = {LIT("-c"), clack_json_text(cmd)};
     ClackVec args = {(uint8_t *)argv, 2, 2, sizeof *argv};
-    return clack_proc_run_timeout(LIT("/bin/sh"), args, cwd ? cwd->u.s : LIT(""),
+    return clack_proc_run_timeout(LIT("/bin/sh"), args, cwd ? clack_json_text(cwd) : LIT(""),
                                   timeout ? timeout->u.i : 0);
 }
 
@@ -1522,18 +1522,18 @@ static void *run_batch(void *arg) {
     Batch *b = arg;
     for (;;) {
         size_t i = atomic_fetch_add(&b->next, 1);
-        if (i >= b->commands->u.arr.len) return NULL;
-        b->results[i] = run_command(b->commands->u.arr.items[i]);
+        if (i >= b->commands->len) return NULL;
+        b->results[i] = run_command(clack_json_at(b->commands, i));
     }
 }
 
 ClackString clack_proc_run_batch(ClackString cmds_json, int64_t max_parallel) {
     ClackJson *cmds = clack_json_parse(cmds_json, NULL);
-    if (!cmds || cmds->kind != CLACK_JSON_ARRAY || !cmds->u.arr.len) {
+    if (!cmds || cmds->kind != CLACK_JSON_ARRAY || !cmds->len) {
         clack_json_free(cmds);
         return clack_str_from_cstr("[]");
     }
-    size_t n = cmds->u.arr.len;
+    size_t n = cmds->len;
     Batch batch = {cmds, clack_calloc(n, sizeof(ClackCmdOutput)), 0};
     pthread_t workers[31];
     size_t count = 0;

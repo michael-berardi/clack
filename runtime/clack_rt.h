@@ -602,24 +602,32 @@ ClackVec clack_str_to_bytes(ClackString s);
 
 /* ---- Ordered Deterministic String-Keyed Map ---- */
 typedef struct ClackMapEntry {
-    ClackString key;   /* data is NULL where an entry was removed */
-    void *val;         /* in the same block of memory as the key */
-    uint64_t here[4];  /* that block, where both are small: such an entry is one line of the processor's cache */
+    ClackString key;   /* data is NULL where an entry was removed; `cap` is what was worked out from the key, to find it by, or 0 */
+    uint64_t here[3];  /* the value, and the key after it, where both are small; else they are in a block of their own, in the same way */
 } ClackMapEntry;
+/* The value of an entry, which stands before the key. */
+#define CLACK_MAP_VAL(entry, type) ((type *)(void *)((entry)->key.data - ((sizeof(type) + 7) & ~(size_t)7)))
 
 typedef struct ClackMap {
-    ClackMapEntry *entries;  /* in the order in which they were added */
+    ClackMapEntry *few;      /* the first CLACK_MAP_FEW entries, in the order in which they were added */
+    ClackMapEntry **more;    /* and all others: each part has room for twice as many as the one before, and none ever moves */
     size_t len;              /* how many there are */
     size_t cap;
     size_t val_size;
-    uint64_t *index;   /* eight slots to a word: a byte of each one's hash, 0 for an empty one. After them, 4 bytes for each: its entry */
+    uint64_t *index;   /* five words for eight slots: a byte of each one's hash, 0 for an empty one; then 4 bytes for each, its entry */
     size_t index_cap;  /* how many slots, a power of two; 0 for small maps */
-    size_t used;       /* how far `entries` goes, with those removed */
+    size_t used;       /* how far the entries go, with those removed */
     bool sorted;       /* its keys stay in order: a JSON object */
     bool dirty;        /* sorted map has entries added out of order */
     size_t gone;       /* slots that are neither empty nor in use */
 } ClackMap;
 
+#define CLACK_MAP_FEW 8
+static inline ClackMapEntry *clack_map_entry(const ClackMap *m, size_t i) {
+    if (i < CLACK_MAP_FEW) return m->few + i;
+    unsigned part = 60 - (unsigned)__builtin_clzll(i);  /* 8..15 are in part 0, 16..31 in part 1 */
+    return m->more[part] + (i - ((size_t)CLACK_MAP_FEW << part));
+}
 uint64_t clack_hash_num(uint64_t n);
 ClackMap clack_map_new(size_t val_size);
 void clack_map_set_raw(ClackMap *m, ClackString key, const void *val);
@@ -644,23 +652,14 @@ typedef enum ClackJsonKind {
 typedef struct ClackJson ClackJson;
 typedef struct ClackJsonArena ClackJsonArena;
 
-typedef struct ClackJsonPair {
-    ClackString key;
-    ClackJson *val;
-} ClackJsonPair;
-
-struct ClackJson {
-    ClackJsonKind kind;
-    union {
-        bool b;
-        int64_t i;
-        double f;
-        ClackString s;
-        struct { ClackJson **items; size_t len; size_t cap; } arr;
-        struct { ClackJsonPair *pairs; size_t len; size_t cap; } obj;
-    } u;
-    ClackJsonArena *arena; /* private; NULL for individually allocated nodes */
+typedef union ClackJsonData { bool b; int64_t i; double f; const char *text; void *block; } ClackJsonData;
+struct ClackJson {  /* what the rest of it means: see clack_rt.c. Others read `kind`, `len` and, of a bool or a number, `u` */
+    uint64_t kind : 3, alone : 1, loose : 1, root : 1, flat : 1, plain : 1, len : 56;
+    ClackJsonData u;
 };
+ClackString clack_json_text(const ClackJson *v);          /* of a text; it lasts as long as v */
+ClackString clack_json_key(const ClackJson *v, size_t i); /* the name of the i-th value in an object */
+ClackJson *clack_json_at(const ClackJson *v, size_t i);   /* the i-th value in a list or an object that has that many */
 
 /* Set/push take ownership of an independent root. Getters return borrowed
  * children; clone them before transferring ownership to another container. */

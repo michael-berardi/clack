@@ -451,6 +451,15 @@ static bool affected(bool *some) {
             more=true;
         }
     }
+    /* What is checked only where it is used (it takes a closure or any type, or is worked out while compiling) needs those who use it, and
+     * these theirs if they are of that kind, too. */
+    for (bool more=spreads && !s.all;more;) {
+        more=false;
+        for (int i=0;i<now.entries.n && !s.all;i++) {
+            const Entry *e=&now.entries.v[i]; if (e->kind!=E_FN || !(e->flags&WHOLE) || checked[i] || !built(&now,i)) continue;
+            if (says_one(&now,&s,e->says,e->say_count) || says_one(&now,&s,e->does,e->do_count)) { checked[i]=more=true; moved(&s,&now,i); }
+        }
+    }
     for (int i=0;i<now.entries.n && !s.all;i++) {
         const Entry *e=&now.entries.v[i]; if (!built(&now,i)) continue;
         functions+=e->kind==E_FN;

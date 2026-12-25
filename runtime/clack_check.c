@@ -768,7 +768,7 @@ static int run_given(const ClackTestArgs *asked, const ClackCase *c, int id, con
         }
         break;
     }
-    free(kept);
+    clack_free(kept);
     ClackString token = token_of(&s->best, c->shape);
     printf("  %s %llu", listing ? "input" : "case", found);
     if (!asked->fuzz && !listing) printf(" of %llu", (unsigned long long)s->cases);
@@ -1028,11 +1028,11 @@ int clack_bench_main(int argc, char **argv, const ClackBench *benches, int count
         for (int k = had; k < samples; ++k) ns[k] = time_of(b, n);
         if (one_of) {
             for (int k = 0; k < samples; ++k) printf("%llu %lld\n", (unsigned long long)n, (long long)ns[k]);
-            free(ns); return 0;
+            clack_free(ns); return 0;
         }
         for (int k = 1; k < samples; ++k) for (int q = k; q && ns[q] < ns[q - 1]; --q) { int64_t x = ns[q]; ns[q] = ns[q - 1]; ns[q - 1] = x; }
         printf("%s: median %.2f ns\n", b->name, (double)ns[samples / 2] / (double)n);
-        free(ns);
+        clack_free(ns);
     }
     return 0;
 }

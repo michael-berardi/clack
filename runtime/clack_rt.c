@@ -292,6 +292,20 @@ static size_t size_add(size_t a, size_t b) {
     return a + b;
 }
 
+/* memcpy for what is mostly a word or two, without a call. */
+static inline void copy_short(char *to, const char *from, size_t n) {
+    if (n > 16) memcpy(to, from, n);
+    else if (n >= 8) { uint64_t a, b; memcpy(&a, from, 8); memcpy(&b, from + n - 8, 8); memcpy(to, &a, 8); memcpy(to + n - 8, &b, 8); }
+    else if (n >= 4) { uint32_t a, b; memcpy(&a, from, 4); memcpy(&b, from + n - 4, 4); memcpy(to, &a, 4); memcpy(to + n - 4, &b, 4); }
+    else if (n) { char a = from[n / 2], b = from[n - 1]; to[0] = from[0]; to[n / 2] = a; to[n - 1] = b; }
+}
+static inline bool same_short(const char *a, const char *b, size_t n) {
+    if (n > 16) return !memcmp(a, b, n);
+    if (n >= 8) { uint64_t x, y, z, w; memcpy(&x, a, 8); memcpy(&y, b, 8); memcpy(&z, a + n - 8, 8); memcpy(&w, b + n - 8, 8); return !((x ^ y) | (z ^ w)); }
+    if (n >= 4) { uint32_t x, y, z, w; memcpy(&x, a, 4); memcpy(&y, b, 4); memcpy(&z, a + n - 4, 4); memcpy(&w, b + n - 4, 4); return !((x ^ y) | (z ^ w)); }
+    return !n || (a[0] == b[0] && a[n / 2] == b[n / 2] && a[n - 1] == b[n - 1]);
+}
+
 static size_t size_mul(size_t a, size_t b) {
     REQUIRE(!b || a <= SIZE_MAX / b, "size overflow");
     return a * b;
@@ -820,39 +834,60 @@ ClackString clack_str_fmt(const char *fmt, ...) {
     return r;
 }
 
-/* Write backwards into at most 20 bytes. Unsigned negation covers INT64_MIN. */
-static inline char *decimal_u64(char *end, uint64_t v) {
-    do {
-        *--end = (char)('0' + v % 10);
-        v /= 10;
-    } while (v);
-    return end;
+static inline size_t decimal_len(uint64_t v) {
+    static const uint64_t least[20] = {0, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, UINT64_C(10000000000), UINT64_C(100000000000),
+        UINT64_C(1000000000000), UINT64_C(10000000000000), UINT64_C(100000000000000), UINT64_C(1000000000000000), UINT64_C(10000000000000000),
+        UINT64_C(100000000000000000), UINT64_C(1000000000000000000), UINT64_C(10000000000000000000)};
+    size_t n = (size_t)(64 - __builtin_clzll(v | 1)) * 1233 >> 12;
+    return n + (v >= least[n]);
 }
-
-static inline char *decimal_i64(char *end, int64_t v) {
-    char *p = decimal_u64(end, v < 0 ? 0 - (uint64_t)v : (uint64_t)v);
-    if (v < 0) *--p = '-';
-    return p;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+/* The last n of the 8 digits of v, worked out all at once. */
+static inline void decimal_8(char *to, uint32_t v, size_t n) {
+    uint64_t x = v / 10000 | (uint64_t)(v % 10000) << 32;
+    uint64_t t = (x * 10486 >> 20) & UINT64_C(0x7f0000007f);
+    x = t | (x - t * 100) << 16;
+    t = (x * 103 >> 10) & UINT64_C(0x000f000f000f000f);
+    x = (t | (x - t * 10) << 8) + UINT64_C(0x3030303030303030);
+    x >>= 8 * (8 - n);
+    memcpy(to, &x, 8);
 }
-
-ClackString clack_str_from_i64(int64_t v) {
-    char buf[20], *end = buf + sizeof buf, *p = decimal_i64(end, v);
-    return clack_str_from_len(p, (size_t)(end - p));
+#else
+static inline void decimal_8(char *to, uint32_t v, size_t n) { while (n) { to[--n] = (char)('0' + v % 10); v /= 10; } }
+#endif
+/* Up to 20 digits; how many it was. Writes over 8 bytes at least, and 21 at most with a sign before them. */
+#define DIGITS_ROOM 32
+static inline size_t decimal_u64(char *to, uint64_t v) {
+    const uint32_t part = 100000000;
+    size_t n = decimal_len(v), first = n;
+    if (n > 8) {
+        uint64_t high = v / part;
+        if (n > 16) { first = n - 16; decimal_8(to, (uint32_t)(high / part), first); decimal_8(to + first, (uint32_t)(high % part), 8); }
+        else { first = n - 8; decimal_8(to, (uint32_t)high, first); }
+        decimal_8(to + n - 8, (uint32_t)(v % part), 8);
+    } else decimal_8(to, (uint32_t)v, n);
+    return n;
 }
-
-ClackString clack_str_from_u64(uint64_t v) {
-    char buf[20], *end = buf + sizeof buf, *p = decimal_u64(end, v);
-    return clack_str_from_len(p, (size_t)(end - p));
+static inline size_t decimal_i64(char *to, int64_t v) {  /* unsigned negation covers INT64_MIN */
+    *to = '-';
+    return (size_t)(v < 0) + decimal_u64(to + (v < 0), v < 0 ? 0 - (uint64_t)v : (uint64_t)v);
 }
-
+static ClackString decimal_text(const char *buf, size_t n) {  /* at most 20 of DIGITS_ROOM */
+    char *own = clack_alloc(n < 16 ? 16 : 32);
+    memcpy(own, buf, 16);
+    if (n >= 16) memcpy(own + 16, buf + 16, 16);
+    own[n] = 0;
+    return (ClackString){own, n, n < 16 ? 15 : 31};
+}
+ClackString clack_str_from_i64(int64_t v) { char buf[DIGITS_ROOM]; return decimal_text(buf, decimal_i64(buf, v)); }
+ClackString clack_str_from_u64(uint64_t v) { char buf[DIGITS_ROOM]; return decimal_text(buf, decimal_u64(buf, v)); }
 void clack_str_push_i64(ClackString *s, int64_t v) {
-    char buf[20], *end = buf + sizeof buf, *p = decimal_i64(end, v);
-    clack_str_push_len(s, p, (size_t)(end - p));
+    if (s->len + 21 > s->cap) { char buf[DIGITS_ROOM]; clack_str_push_len(s, buf, decimal_i64(buf, v)); return; }
+    s->len += decimal_i64(s->data + s->len, v); s->data[s->len] = 0;
 }
-
 void clack_str_push_u64(ClackString *s, uint64_t v) {
-    char buf[20], *end = buf + sizeof buf, *p = decimal_u64(end, v);
-    clack_str_push_len(s, p, (size_t)(end - p));
+    if (s->len + 21 > s->cap) { char buf[DIGITS_ROOM]; clack_str_push_len(s, buf, decimal_u64(buf, v)); return; }
+    s->len += decimal_u64(s->data + s->len, v); s->data[s->len] = 0;
 }
 
 ClackString clack_str_with_cap(size_t cap) { return str_buffer(cap); }
@@ -2025,9 +2060,9 @@ static inline uint64_t map_hash(ClackString key) { return clack_hash_bytes(key.d
 /* An entry's key and value share one block, in the entry itself if there is room: adding one is one allocation or none. */
 #define MAP_HASH_THRESHOLD 8u
 /* ---- the index of a map ----
- * One look at a word tells for eight slots at once which may have the key and whether one is empty, where the search ends. These words
- * are small next to the entries, so for most maps they stay in the processor's cache, and a key that is not there
- * is known without a look at anything else. The hash is keyed and good in every bit: a byte of it, and others for the place. */
+ * One look at a word tells for eight slots at once which may have the key and whether one is empty, where the search ends. After each
+ * such word come the entries of its slots, 4 bytes for each, so that a key costs one look into the index and one into its entry, and a key
+ * that is not there mostly only the first. The hash is keyed and good in every bit: a byte of it, and others for the place. */
 #define SLOT_LOW UINT64_C(0x0101010101010101)
 #define SLOT_HIGH UINT64_C(0x8080808080808080)
 enum { SLOT_GONE = 1 };  /* its entry was removed, and a search goes on past it */
@@ -2040,36 +2075,46 @@ static inline size_t slot_first(uint64_t found) {
     size_t n = 0; while (!(found & 0x80)) { found >>= 8; ++n; } return n;
 #endif
 }
-static inline uint32_t *slot_entries(const ClackMap *m) { return (uint32_t *)(void *)(m->index + m->index_cap / 8); }
+static inline uint64_t *slot_tags(const ClackMap *m, size_t g) { return m->index + g * 5; }
+static inline uint32_t *slot_entry(const ClackMap *m, size_t slot) { return (uint32_t *)(void *)(m->index + slot / 8 * 5 + 1) + slot % 8; }
 static inline void slot_mark(ClackMap *m, size_t slot, uint64_t tag) {
-    uint64_t *word = m->index + slot / 8; unsigned at = (unsigned)(slot % 8) * 8;
+    uint64_t *word = slot_tags(m, slot / 8); unsigned at = (unsigned)(slot % 8) * 8;
     *word = (*word & ~(UINT64_C(0xff) << at)) | tag << at;
 }
 /* An empty slot for a key that is not in the map. */
 static inline size_t slot_free(const ClackMap *m, uint64_t hash) {
     size_t mask = m->index_cap / 8 - 1, g = (size_t)hash & mask;
-    for (uint64_t none;; g = (g + 1) & mask) if ((none = slots_like(m->index[g], 0))) return g * 8 + slot_first(none);
+    for (uint64_t none;; g = (g + 1) & mask) if ((none = slots_like(*slot_tags(m, g), 0))) return g * 8 + slot_first(none);
 }
 static inline void map_index_add(ClackMap *m, uint64_t hash, size_t entry) {
     size_t slot = slot_free(m, hash);
-    slot_mark(m, slot, slot_tag(hash)); slot_entries(m)[slot] = (uint32_t)entry;
+    slot_mark(m, slot, slot_tag(hash)); *slot_entry(m, slot) = (uint32_t)entry;
 }
 
 /* Where the key begins in the block, and whether the block is in the entry. */
 static inline size_t map_head(const ClackMap *m) { return (m->val_size + 7) & ~(size_t)7; }
-static inline bool map_here(const ClackMap *m, size_t key_len) { return key_len < 32 && map_head(m) + key_len < 32; }
-/* The entry was moved: what was in it is now elsewhere. */
-static inline void map_moved(const ClackMap *m, ClackMapEntry *e) {
-    if (e->key.data && map_here(m, e->key.len)) { e->val = e->here; e->key.data = (char *)e->here + map_head(m); }
+static inline bool map_here(const ClackMap *m, size_t key_len) { return key_len < 24 && map_head(m) + key_len < 24; }
+static inline void *map_val(const ClackMap *m, const ClackMapEntry *e) { return e->key.data - map_head(m); }
+/* The entry comes to `to`, where none is, or none that counts. */
+static inline void map_move(const ClackMap *m, ClackMapEntry *to, const ClackMapEntry *e) {
+    *to = *e;
+    if (e->key.data && map_here(m, e->key.len)) to->key.data = (char *)to->here + map_head(m);
 }
-static inline void map_entry_free(const ClackMap *m, ClackMapEntry *e) { if (e->key.data && !map_here(m, e->key.len)) free(e->val); }
+static inline void map_entry_free(const ClackMap *m, ClackMapEntry *e) { if (e->key.data && !map_here(m, e->key.len)) free(map_val(m, e)); }
+static inline uint64_t entry_hash(ClackMapEntry *e) { if (!e->key.cap) e->key.cap = (size_t)map_hash(e->key); return e->key.cap; }
 
 /* Close the gaps that removed entries left, and make an index for `room` entries. */
 static void map_rebuild(ClackMap *m, size_t room) {
-    size_t kept = 0;
-    if (m->used != m->len) for (size_t i = 0; i < m->used; ++i) if (m->entries[i].key.data) { m->entries[kept] = m->entries[i]; map_moved(m, &m->entries[kept++]); }
-    if (m->used == m->len) kept = m->used;
-    m->used = kept;
+    if (m->used != m->len) {
+        size_t kept = 0;
+        for (size_t i = 0; i < m->used; ++i) {
+            ClackMapEntry *e = clack_map_entry(m, i);
+            if (!e->key.data) continue;
+            if (i != kept) map_move(m, clack_map_entry(m, kept), e);
+            ++kept;
+        }
+        m->used = kept;
+    }
     free(m->index);
     m->index = NULL;
     m->index_cap = 0;
@@ -2077,10 +2122,28 @@ static void map_rebuild(ClackMap *m, size_t room) {
     REQUIRE(room < UINT32_MAX / 2, "map too large");
     size_t cap = 32;
     while (cap / 8 * 7 <= room) cap *= 2;
-    m->index = clack_alloc(cap * 5);
-    memset(m->index, 0, cap);
+    m->index = clack_calloc(cap, 5);
     m->index_cap = cap; m->gone = 0;
-    for (size_t i = 0; i < kept; ++i) map_index_add(m, map_hash(m->entries[i].key), i);
+    /* The places are all over the index: asked for some keys ahead, they are there when their turn comes. */
+    enum { AHEAD = 16 };
+    uint64_t next[AHEAD]; size_t mask = cap / 8 - 1;
+    for (size_t i = 0; i < m->used + AHEAD; ++i) {
+        if (i >= AHEAD && i - AHEAD < m->used) map_index_add(m, next[i % AHEAD], i - AHEAD);
+        if (i < m->used) { uint64_t hash = next[i % AHEAD] = entry_hash(clack_map_entry(m, i)); __builtin_prefetch(slot_tags(m, (size_t)hash & mask), 1); }
+    }
+}
+/* The place after the last entry. */
+static ClackMapEntry *map_next(ClackMap *m) {
+    if (m->used == m->cap) {
+        if (!m->cap) m->few = clack_alloc(CLACK_MAP_FEW * sizeof(ClackMapEntry));
+        else {
+            if (m->cap == CLACK_MAP_FEW) m->more = clack_calloc(32, sizeof *m->more);
+            unsigned part = 60 - (unsigned)__builtin_clzll(m->cap);
+            m->more[part] = clack_alloc(size_mul(m->cap, sizeof(ClackMapEntry)));
+        }
+        m->cap = m->cap ? m->cap * 2 : CLACK_MAP_FEW;
+    }
+    return clack_map_entry(m, m->used++);
 }
 
 ClackMap clack_map_new(size_t val_size) {
@@ -2102,10 +2165,10 @@ static inline size_t map_slot(const ClackMap *m, ClackString key, uint64_t hash)
     size_t mask = m->index_cap / 8 - 1, g = (size_t)hash & mask;
     uint64_t tag = slot_tag(hash);
     for (;; g = (g + 1) & mask) {
-        uint64_t word = m->index[g];
+        uint64_t word = *slot_tags(m, g);
         for (uint64_t may = slots_like(word, tag); may; may &= may - 1) {
             size_t slot = g * 8 + slot_first(may);
-            const ClackString *own = &m->entries[slot_entries(m)[slot]].key;
+            const ClackString *own = &clack_map_entry(m, *slot_entry(m, slot))->key;
             if (key.len == own->len && same_bytes(key.data, own->data, key.len)) return slot;
         }
         if (slots_like(word, 0)) return MAP_NONE;
@@ -2114,36 +2177,36 @@ static inline size_t map_slot(const ClackMap *m, ClackString key, uint64_t hash)
 static size_t map_index(const ClackMap *m, ClackString key) {
     if (!m->index) {
         for (size_t i = 0; i < m->used; ++i)
-            if (m->entries[i].key.len == key.len && m->entries[i].key.data && clack_str_eq(key, m->entries[i].key)) return i;
+            if (clack_map_entry(m, i)->key.len == key.len && clack_map_entry(m, i)->key.data && clack_str_eq(key, clack_map_entry(m, i)->key)) return i;
         return MAP_NONE;
     }
     size_t slot = map_slot(m, key, map_hash(key));
-    return slot == MAP_NONE ? MAP_NONE : slot_entries(m)[slot];
+    return slot == MAP_NONE ? MAP_NONE : *slot_entry(m, slot);
 }
 
 static void *map_add(ClackMap *m, ClackString key, const void *val, uint64_t hash) {
-    /* The block is made before anything moves: key and value may be in this map. */
-    ClackMapEntry made = {.key = {NULL, key.len, 0}};
+    /* Made before anything moves: key and value may be in this map. */
     size_t head = map_head(m);
-    char *block = map_here(m, key.len) ? (char *)made.here : clack_alloc(size_add(size_add(head, key.len), 1));
+    bool here = map_here(m, key.len);
+    uint64_t made[3];
+    char *block = here ? (char *)made : clack_alloc(size_add(size_add(head, key.len), 1));
     if (m->val_size) memcpy(block, val, m->val_size);
-    if (key.len) memcpy(block + head, key.data, key.len);
+    copy_short(block + head, key.data, key.len);
     block[head + key.len] = 0;
-    made.val = block; made.key.data = key.data = block + head;
+    key.data = block + head;
     /* Seven of eight slots not empty: make the index again, larger if they are really in use. */
     if (m->index ? m->len + m->gone >= m->index_cap / 8 * 7 : m->used >= MAP_HASH_THRESHOLD) {
         map_rebuild(m, size_mul(m->len + 1, 2));
         if (m->index && !hash) hash = map_hash(key);
     }
-    const ClackMapEntry *had = m->entries;
-    m->entries = grow_array(m->entries, &m->cap, size_add(m->used, 1), sizeof *m->entries);
-    if (m->entries != had) for (size_t k = 0; k < m->used; ++k) map_moved(m, &m->entries[k]);
-    size_t entry = m->used++;
-    m->entries[entry] = made; map_moved(m, &m->entries[entry]);
+    size_t entry = m->used;
+    ClackMapEntry *e = map_next(m);
+    if (here) { memcpy(e->here, made, sizeof made); block = (char *)e->here; }
+    key = e->key = (ClackString){block + head, key.len, (size_t)hash};
     ++m->len;
-    if (CLACK_UNLIKELY(m->sorted) && !m->dirty && entry && clack_str_cmp(m->entries[entry - 1].key, key) > 0) m->dirty = true;
+    if (CLACK_UNLIKELY(m->sorted) && !m->dirty && entry && clack_str_cmp(clack_map_entry(m, entry - 1)->key, key) > 0) m->dirty = true;
     if (m->index) map_index_add(m, hash, entry);
-    return m->entries[entry].val;
+    return block;
 }
 void clack_map_set_raw(ClackMap *m, ClackString key, const void *val) {
     uint64_t hash = 0;
@@ -2151,10 +2214,10 @@ void clack_map_set_raw(ClackMap *m, ClackString key, const void *val) {
     if (m->index) {
         hash = map_hash(key);
         size_t slot = map_slot(m, key, hash);
-        if (slot != MAP_NONE) i = slot_entries(m)[slot];
+        if (slot != MAP_NONE) i = *slot_entry(m, slot);
     } else i = map_index(m, key);
     if (i != MAP_NONE) {
-        if (m->val_size) memmove(m->entries[i].val, val, m->val_size);
+        if (m->val_size) memmove(map_val(m, clack_map_entry(m, i)), val, m->val_size);
         return;
     }
     map_add(m, key, val, hash);
@@ -2163,7 +2226,7 @@ void *clack_map_add_raw(ClackMap *m, ClackString key, const void *val) { return 
 
 void *clack_map_get_raw(ClackMap *m, ClackString key) {
     size_t i = map_index(m, key);
-    return i == MAP_NONE ? NULL : m->entries[i].val;
+    return i == MAP_NONE ? NULL : map_val(m, clack_map_entry(m, i));
 }
 
 bool clack_map_contains(ClackMap *m, ClackString key) { return map_index(m, key) != MAP_NONE; }
@@ -2173,32 +2236,37 @@ bool clack_map_remove(ClackMap *m, ClackString key) {
     if (m->index) {
         size_t slot = map_slot(m, key, map_hash(key));
         if (slot == MAP_NONE) return false;
-        i = slot_entries(m)[slot];
-        bool ends = slots_like(m->index[slot / 8], 0) != 0;  /* every search that came here ended here */
+        i = *slot_entry(m, slot);
+        bool ends = slots_like(*slot_tags(m, slot / 8), 0) != 0;  /* every search that came here ended here */
         slot_mark(m, slot, ends ? 0 : SLOT_GONE);
         m->gone += !ends;
     } else if ((i = map_index(m, key)) == MAP_NONE) return false;
-    map_entry_free(m, &m->entries[i]);
-    m->entries[i] = (ClackMapEntry){{NULL, 0, 0}, NULL, {0}};
+    map_entry_free(m, clack_map_entry(m, i));
+    clack_map_entry(m, i)->key = (ClackString){NULL, 0, 0};
     --m->len;
-    while (m->used && !m->entries[m->used - 1].key.data) --m->used;
+    while (m->used && !clack_map_entry(m, m->used - 1)->key.data) --m->used;
     if (m->used > 32 && m->used > m->len * 2) map_rebuild(m, m->len * 2);
     return true;
 }
 
 ClackVec clack_map_keys(ClackMap *m) {
     ClackVec v = clack_vec_with_cap(sizeof(ClackString), m->len);
-    for (size_t i = 0; i < m->used; ++i) if (m->entries[i].key.data) push_string(&v, clack_str_clone(m->entries[i].key));
+    for (size_t i = 0; i < m->used; ++i) if (clack_map_entry(m, i)->key.data) push_string(&v, clack_str_clone(clack_map_entry(m, i)->key));
     if (m->sorted && m->dirty && v.len > 1) clack_vec_sort_str(&v);
     return v;
 }
 
+static void map_parts_free(ClackMap *m) {
+    free(m->few);
+    for (int i = 0; m->more && i < 32; ++i) free(m->more[i]);
+    free(m->more);
+    m->few = NULL; m->more = NULL; m->cap = 0;
+}
 void clack_map_drop(ClackMap *m) {
     if (!m) return;
-    for (size_t i = 0; i < m->used; ++i) map_entry_free(m, &m->entries[i]);
-    free(m->entries);
+    for (size_t i = 0; i < m->used; ++i) map_entry_free(m, clack_map_entry(m, i));
+    map_parts_free(m);
     free(m->index);
-    m->entries = NULL;
     m->index = NULL;
     m->len = m->cap = m->index_cap = m->used = 0;
     m->dirty = false;
@@ -2225,311 +2293,293 @@ static int hex_digit(char c) {
     return -1;
 }
 
-/* The arena header lives at the start of the first slab. All nodes point
- * back here, so nested mutations can grow storage without reallocating a
- * slab pointer. Only imported (independently owned) children need traversal. */
+/* A value is 16 bytes. What parse makes lies in one arena: the values of a list or an object stand side by side in one block (`flat`), the
+ * texts apart from them. A value never moves, for a program may hold one while it changes what is around it: the first change makes a
+ * list or an object `spread`, with pointers to the values where they are. A value made one by one is a block of its own (`alone`), and so
+ * are its text (`loose`) and its pointers. Before the values or pointers stands a JsonBlock; what has none is empty and in no arena. */
 #define JSON_SLAB_SIZE 4096u
-#define JSON_EXTRA_SLAB_SIZE 65536u
+#define JSON_MOST_SLAB_SIZE ((size_t)1 << 20)
 typedef struct JsonSlab { struct JsonSlab *next; } JsonSlab;
+typedef struct { ClackJsonArena *arena; size_t cap; } JsonBlock;
 struct ClackJsonArena {
-    unsigned char *cursor;
-    size_t left;
+    unsigned char *cursor;   /* values come from here on, texts from the end */
+    size_t left, next;       /* `next`: the size of the slab after this one */
     JsonSlab *extra;
-    ClackJson *root;
-    bool mixed;
+    bool mixed;              /* something in it is alone, and is to be freed on its own */
+    JsonBlock none;          /* of the lists and objects in it that are empty */
 };
+typedef struct { const char *text; uint64_t plain : 1, len : 63; } JsonKey;   /* plain: can be written as it is */
+typedef struct { JsonKey key; ClackJson val; } JsonFlat;
+typedef struct { JsonKey key; ClackJson *val; } JsonPair;
 
-static inline size_t json_aligned(size_t n) {
-    const size_t mask = _Alignof(ClackJson) - 1;
-    return size_add(n, mask) & ~mask;
-}
-
-static ClackJsonArena *json_arena_new(void) {
-    unsigned char *data = clack_alloc(JSON_SLAB_SIZE);
-    ClackJsonArena *a = (ClackJsonArena *)data;
-    size_t offset = json_aligned(sizeof *a);
-    *a = (ClackJsonArena){data + offset, JSON_SLAB_SIZE - offset, NULL, NULL, false};
+static ClackJsonArena *json_arena_new(size_t size) {
+    unsigned char *data = clack_alloc(size);
+    ClackJsonArena *a = (ClackJsonArena *)(void *)data;
+    *a = (ClackJsonArena){data + sizeof *a, size - sizeof *a, size * 4, NULL, false, {a, 0}};
     return a;
 }
-
-static void json_arena_extend(ClackJsonArena *a, size_t need) {
-    size_t offset = json_aligned(sizeof(JsonSlab)), bytes = size_add(offset, need);
-    if (bytes < JSON_EXTRA_SLAB_SIZE) bytes = JSON_EXTRA_SLAB_SIZE;
+static __attribute__((noinline)) void json_arena_extend(ClackJsonArena *a, size_t need) {
+    size_t bytes = size_add(sizeof(JsonSlab) + 8, need);
+    if (bytes < a->next) bytes = a->next;
+    if (a->next < JSON_MOST_SLAB_SIZE) a->next *= 2;
+    bytes &= ~(size_t)7;
     unsigned char *data = clack_alloc(bytes);
-    JsonSlab *slab = (JsonSlab *)data;
-    slab->next = a->extra;
-    a->extra = slab;
-    a->cursor = data + offset;
-    a->left = bytes - offset;
+    JsonSlab *slab = (JsonSlab *)(void *)data;
+    slab->next = a->extra; a->extra = slab;
+    a->cursor = data + sizeof *slab;
+    a->left = bytes - sizeof *slab;
 }
-
-static inline void *json_alloc(ClackJsonArena *a, size_t bytes) {
-    size_t n = json_aligned(bytes);
+static inline void *json_alloc(ClackJsonArena *a, size_t n) {
     if (CLACK_UNLIKELY(n > a->left)) json_arena_extend(a, n);
     void *p = a->cursor;
-    a->cursor += n;
-    a->left -= n;
+    a->cursor += n; a->left -= n;
     return p;
 }
-
+/* Room for a text and the 0 after it. The end of what is left is not aligned: json_alloc is only ever asked for multiples of 8, from the front. */
+static inline char *json_room_for_text(ClackJsonArena *a, size_t len) {
+    size_t n = size_add(len, 1);
+    if (CLACK_UNLIKELY(n > a->left)) json_arena_extend(a, n);
+    a->left -= n;
+    return (char *)a->cursor + a->left;
+}
+static inline const char *json_copy(ClackJsonArena *a, const char *s, size_t len) {
+    char *data = json_room_for_text(a, len);
+    copy_short(data, s, len);
+    data[len] = 0;
+    return data;
+}
 static void json_arena_free(ClackJsonArena *a) {
-    JsonSlab *slab = a->extra;
-    while (slab) {
-        JsonSlab *next = slab->next;
-        free(slab);
-        slab = next;
-    }
+    for (JsonSlab *slab = a->extra, *next; slab; slab = next) { next = slab->next; free(slab); }
     free(a);
 }
 
-static inline ClackString json_copy(ClackJsonArena *a, const char *s, size_t len) {
-    char *data = json_alloc(a, size_add(len, 1));
-    if (len) memcpy(data, s, len);
-    data[len] = 0;
-    return (ClackString){data, len, 0};
+static inline bool json_holds(const ClackJson *v) { return v->kind == CLACK_JSON_ARRAY || v->kind == CLACK_JSON_OBJECT; }
+static inline JsonBlock *json_block(const ClackJson *v) { return (JsonBlock *)v->u.block - 1; }
+static inline ClackJsonArena *json_arena(const ClackJson *v) { return v->u.block ? json_block(v)->arena : NULL; }
+static inline size_t json_cap(const ClackJson *v) { return v->u.block ? json_block(v)->cap : 0; }
+static inline ClackString json_text(const ClackJson *v) { return (ClackString){(char *)(uintptr_t)v->u.text, v->len, 0}; }
+static inline size_t json_width(const ClackJson *v) { return v->kind == CLACK_JSON_ARRAY ? v->flat ? sizeof(ClackJson) : sizeof(ClackJson *) : v->flat ? sizeof(JsonFlat) : sizeof(JsonPair); }
+static inline JsonKey *json_key(const ClackJson *v, size_t i) { return (JsonKey *)(void *)((char *)v->u.block + i * (v->flat ? sizeof(JsonFlat) : sizeof(JsonPair))); }
+static inline ClackString json_key_text(const JsonKey *k) { return (ClackString){(char *)(uintptr_t)k->text, k->len, 0}; }
+static inline ClackJson *json_child(const ClackJson *v, size_t i) {
+    if (v->kind == CLACK_JSON_ARRAY) return v->flat ? (ClackJson *)v->u.block + i : ((ClackJson **)v->u.block)[i];
+    return v->flat ? &((JsonFlat *)v->u.block)[i].val : ((JsonPair *)v->u.block)[i].val;
 }
+ClackString clack_json_text(const ClackJson *v) { return v && v->kind == CLACK_JSON_STR ? json_text(v) : (ClackString){NULL, 0, 0}; }
+ClackString clack_json_key(const ClackJson *v, size_t i) { return json_key_text(json_key(v, i)); }
+ClackJson *clack_json_at(const ClackJson *v, size_t i) { return json_child(v, i); }
 
-/* Called only on full containers. Old arena buffers remain in their slab;
- * doubling bounds total capacity of the discarded buffers by the live one. */
-static void *json_grow(ClackJsonArena *a, void *old, size_t *cap, size_t width, size_t extra) {
-    size_t next = *cap ? size_mul(*cap, 2) : 4;
-    size_t bytes = size_mul(next, width + extra);
-    void *p;
-    if (a) {
-        p = json_alloc(a, bytes);
-        if (*cap) memcpy(p, old, *cap * width);
-    } else p = clack_realloc(old, bytes);
-    *cap = next;
-    return p;
-}
-
-static ClackJson *json_new(ClackJsonKind kind) {
-    ClackJson *v = clack_calloc(1, sizeof *v);
-    v->kind = kind;
+static ClackJson *json_new(ClackJson of) {
+    ClackJson *v = clack_alloc(sizeof *v);
+    *v = of; v->alone = 1;
     return v;
 }
-
-ClackJson *clack_json_null(void) { return json_new(CLACK_JSON_NULL); }
-ClackJson *clack_json_array(void) { return json_new(CLACK_JSON_ARRAY); }
-ClackJson *clack_json_object(void) { return json_new(CLACK_JSON_OBJECT); }
-
-ClackJson *clack_json_bool(bool b) {
-    ClackJson *v = json_new(CLACK_JSON_BOOL);
-    v->u.b = b;
-    return v;
+ClackJson *clack_json_null(void) { return json_new((ClackJson){.kind = CLACK_JSON_NULL}); }
+ClackJson *clack_json_array(void) { return json_new((ClackJson){.kind = CLACK_JSON_ARRAY}); }
+ClackJson *clack_json_object(void) { return json_new((ClackJson){.kind = CLACK_JSON_OBJECT}); }
+ClackJson *clack_json_bool(bool b) { return json_new((ClackJson){.kind = CLACK_JSON_BOOL, .u.b = b}); }
+ClackJson *clack_json_int(int64_t i) { return json_new((ClackJson){.kind = CLACK_JSON_INT, .u.i = i}); }
+ClackJson *clack_json_float(double f) { return json_new((ClackJson){.kind = CLACK_JSON_FLOAT, .u.f = f}); }
+static char *json_own(const char *s, size_t n) {
+    char *own = clack_alloc(size_add(n, 1));
+    if (n) memcpy(own, s, n);
+    own[n] = 0;
+    return own;
 }
-
-ClackJson *clack_json_int(int64_t i) {
-    ClackJson *v = json_new(CLACK_JSON_INT);
-    v->u.i = i;
-    return v;
-}
-
-ClackJson *clack_json_float(double f) {
-    ClackJson *v = json_new(CLACK_JSON_FLOAT);
-    v->u.f = f;
-    return v;
-}
-
+#define JSON_LONGEST (((uint64_t)1 << 56) - 1)
 ClackJson *clack_json_str(ClackString s) {
-    ClackJson *v = json_new(CLACK_JSON_STR);
-    v->u.s = clack_str_clone(s);
-    return v;
+    REQUIRE(s.len <= JSON_LONGEST, "text too long for JSON");
+    return json_new((ClackJson){.kind = CLACK_JSON_STR, .loose = 1, .len = s.len, .u.text = json_own(s.data, s.len)});
 }
 
-static inline void json_append(ClackJson *arr, ClackJson *item) {
-    if (arr->u.arr.len == arr->u.arr.cap)
-        arr->u.arr.items = json_grow(arr->arena, arr->u.arr.items, &arr->u.arr.cap, sizeof item, 0);
-    arr->u.arr.items[arr->u.arr.len++] = item;
-}
-
-void clack_json_array_push(ClackJson *arr, ClackJson *item) {
-    REQUIRE(arr && arr->kind == CLACK_JSON_ARRAY && arr != item, "invalid JSON array insertion");
-    if (arr->arena) arr->arena->mixed = true;
-    json_append(arr, item ? item : clack_json_null());
-}
-
-void clack_json_array_set(ClackJson *arr, size_t idx, ClackJson *item) {
-    REQUIRE(arr && arr->kind == CLACK_JSON_ARRAY && arr != item, "invalid JSON array assignment");
-    REQUIRE(idx < arr->u.arr.len, "JSON array index out of bounds");
-    ClackJson *old = arr->u.arr.items[idx];
-    if (old == item) return;
-    if (!item) item = clack_json_null();
-    if (arr->arena && item->arena != arr->arena) arr->arena->mixed = true;
-    arr->u.arr.items[idx] = item;
-    clack_json_free(old);
-}
-
-/* Behind the pairs of an object with room for 16 or more is an index: twice as many places, each with the number of a pair,
+/* Behind the keys of an object with room for 16 or more is an index: twice as many places, each with the number of a pair,
  * counted from 1, or 0. */
 #define JSON_INDEXED 16
-static inline uint32_t *json_index(const ClackJson *obj) { return obj->u.obj.cap < JSON_INDEXED ? NULL : (uint32_t *)(void *)(obj->u.obj.pairs + obj->u.obj.cap); }
+static inline uint32_t *json_index(const ClackJson *v) { size_t cap = json_cap(v); return cap < JSON_INDEXED ? NULL : (uint32_t *)(void *)((char *)v->u.block + cap * json_width(v)); }
 /* The place of the pair with this key, or the free one where it would go. */
-static uint32_t *json_place(const ClackJson *obj, ClackString key) {
-    uint32_t *index = json_index(obj);
-    size_t mask = obj->u.obj.cap * 2 - 1, at = (size_t)map_hash(key) & mask;
-    while (index[at] && !clack_str_eq(key, obj->u.obj.pairs[index[at] - 1].key)) at = (at + 1) & mask;
+static uint32_t *json_place(const ClackJson *v, ClackString key) {
+    uint32_t *index = json_index(v);
+    size_t mask = json_cap(v) * 2 - 1, at = (size_t)map_hash(key) & mask;
+    while (index[at] && !clack_str_eq(key, json_key_text(json_key(v, index[at] - 1)))) at = (at + 1) & mask;
     return index + at;
 }
-static void json_reindex(ClackJson *obj) {
-    uint32_t *index = json_index(obj);
+static void json_reindex(const ClackJson *v) {
+    uint32_t *index = json_index(v);
     if (!index) return;
-    memset(index, 0, obj->u.obj.cap * 2 * sizeof *index);
-    for (size_t i = 0; i < obj->u.obj.len; ++i) *json_place(obj, obj->u.obj.pairs[i].key) = (uint32_t)(i + 1);
+    memset(index, 0, json_cap(v) * 2 * sizeof *index);
+    for (size_t i = 0; i < v->len; ++i) *json_place(v, json_key_text(json_key(v, i))) = (uint32_t)(i + 1);
+}
+/* The number of the pair with this key, counted from 1, or 0. */
+static size_t json_find(const ClackJson *v, ClackString key) {
+    if (!v || v->kind != CLACK_JSON_OBJECT || !v->len) return 0;
+    if (json_index(v)) return *json_place(v, key);
+    for (size_t i = 0; i < v->len; ++i) if (clack_str_eq(key, json_key_text(json_key(v, i)))) return i + 1;
+    return 0;
 }
 
-static ClackJsonPair *json_pair(const ClackJson *obj, ClackString key) {
-    if (!obj || obj->kind != CLACK_JSON_OBJECT) return NULL;
-    if (json_index(obj)) {
-        uint32_t at = *json_place(obj, key);
-        return at ? obj->u.obj.pairs + (at - 1) : NULL;
-    }
-    for (size_t i = 0; i < obj->u.obj.len; ++i) {
-        ClackJsonPair *p = obj->u.obj.pairs + i;
-        if (clack_str_eq(key, p->key)) return p;
-    }
-    return NULL;
+/* What a block has room for that is to hold n: an index needs a power of two. */
+static size_t json_fit(const ClackJson *v, size_t n) {
+    if (v->kind == CLACK_JSON_ARRAY || n < JSON_INDEXED) return n;
+    REQUIRE(n < UINT32_MAX / 8, "JSON object too large");
+    size_t cap = JSON_INDEXED;
+    while (cap < n) cap *= 2;
+    return cap;
 }
-
-static inline ClackJsonPair *json_add_pair(ClackJson *obj, ClackString key) {
-    if (obj->u.obj.len == obj->u.obj.cap) {
-        size_t extra = obj->u.obj.cap * 2 < JSON_INDEXED ? 0 : 2 * sizeof(uint32_t);
-        REQUIRE(obj->u.obj.cap < UINT32_MAX / 4, "JSON object too large");
-        obj->u.obj.pairs = json_grow(obj->arena, obj->u.obj.pairs, &obj->u.obj.cap, sizeof(ClackJsonPair), extra);
-        json_reindex(obj);
-    }
-    ClackJsonPair *p = obj->u.obj.pairs + obj->u.obj.len;
-    if (json_index(obj)) *json_place(obj, key) = (uint32_t)(obj->u.obj.len + 1);
-    ++obj->u.obj.len;
-    p->key = key;
-    return p;
+/* A block for `cap` values, or pointers to them. */
+static size_t json_block_size(const ClackJson *v, size_t cap) {
+    size_t extra = v->kind == CLACK_JSON_OBJECT && cap >= JSON_INDEXED ? 2 * sizeof(uint32_t) : 0;
+    return size_add(sizeof(JsonBlock), size_mul(cap, json_width(v) + extra));
 }
-
+/* Ready for a change, with room for one more if there is `one` to come. The buffers before this one stay in the slab: all of them together
+ * are no larger than this one. */
+static void json_spread(ClackJson *v, bool one) {
+    size_t cap = json_cap(v);
+    if (!v->flat && !(one && v->len == cap)) return;
+    ClackJson was = *v;
+    ClackJsonArena *a = json_arena(v);
+    if (one && v->len == cap) cap = json_fit(v, cap ? size_mul(cap, 2) : 4);
+    v->flat = 0;
+    size_t bytes = json_block_size(v, cap);
+    JsonBlock *b = a ? json_alloc(a, bytes) : clack_realloc(v->u.block ? json_block(v) : NULL, bytes);
+    *b = (JsonBlock){a, cap};
+    v->u.block = b + 1;
+    if (a && !was.flat) { if (v->len) memcpy(b + 1, was.u.block, v->len * json_width(v)); }
+    else if (a) for (size_t i = 0; i < v->len; ++i) {
+        if (v->kind == CLACK_JSON_ARRAY) ((ClackJson **)v->u.block)[i] = json_child(&was, i);
+        else ((JsonPair *)v->u.block)[i] = (JsonPair){*json_key(&was, i), json_child(&was, i)};
+    }
+    if (v->kind == CLACK_JSON_OBJECT) json_reindex(v);
+}
+/* What goes into v from now on is freed with it. */
+static ClackJson *json_taken(ClackJson *v, ClackJson *item) {
+    if (!item) item = clack_json_null();
+    if (json_arena(v)) json_arena(v)->mixed = true;
+    return item;
+}
+void clack_json_array_push(ClackJson *arr, ClackJson *item) {
+    REQUIRE(arr && arr->kind == CLACK_JSON_ARRAY && arr != item, "invalid JSON array insertion");
+    json_spread(arr, true);
+    ((ClackJson **)arr->u.block)[arr->len] = json_taken(arr, item);
+    ++arr->len;
+}
+void clack_json_array_set(ClackJson *arr, size_t idx, ClackJson *item) {
+    REQUIRE(arr && arr->kind == CLACK_JSON_ARRAY && arr != item, "invalid JSON array assignment");
+    REQUIRE(idx < arr->len, "JSON array index out of bounds");
+    ClackJson *old = json_child(arr, idx);
+    if (old == item) return;
+    json_spread(arr, false);
+    ((ClackJson **)arr->u.block)[idx] = json_taken(arr, item);
+    clack_json_free(old);
+}
 void clack_json_object_set(ClackJson *obj, ClackString key, ClackJson *val) {
     REQUIRE(obj && obj->kind == CLACK_JSON_OBJECT && obj != val, "invalid JSON object insertion");
-    ClackJsonPair *p = json_pair(obj, key);
-    if (p) {
-        if (p->val == val) return;
-        clack_json_free(p->val);
-    } else {
-        ClackString copy = obj->arena ? json_copy(obj->arena, key.data, key.len) : clack_str_clone(key);
-        p = json_add_pair(obj, copy);
+    size_t at = json_find(obj, key);
+    if (at) {
+        ClackJson *old = json_child(obj, at - 1);
+        if (old == val) return;
+        json_spread(obj, false);
+        ((JsonPair *)obj->u.block)[at - 1].val = json_taken(obj, val);
+        clack_json_free(old);
+        return;
     }
-    if (obj->arena) obj->arena->mixed = true;
-    p->val = val ? val : clack_json_null();
+    json_spread(obj, true);
+    ClackJsonArena *a = json_arena(obj);
+    JsonKey own = {a ? json_copy(a, key.data, key.len) : json_own(key.data, key.len), 0, key.len};
+    if (json_index(obj)) *json_place(obj, key) = (uint32_t)(obj->len + 1);
+    ((JsonPair *)obj->u.block)[obj->len] = (JsonPair){own, json_taken(obj, val)};
+    ++obj->len;
 }
-
 ClackJson *clack_json_object_get(ClackJson *obj, ClackString key) {
-    ClackJsonPair *p = json_pair(obj, key);
-    return p ? p->val : NULL;
+    size_t at = json_find(obj, key);
+    return at ? json_child(obj, at - 1) : NULL;
 }
-
-bool clack_json_object_has(ClackJson *obj, ClackString key) { return json_pair(obj, key) != NULL; }
-
+bool clack_json_object_has(ClackJson *obj, ClackString key) { return json_find(obj, key) != 0; }
 bool clack_json_object_remove(ClackJson *obj, ClackString key) {
-    ClackJsonPair *p = json_pair(obj, key);
-    if (!p) return false;
-    if (!obj->arena) clack_str_drop(&p->key);
-    clack_json_free(p->val);
-    size_t remaining = --obj->u.obj.len - (size_t)(p - obj->u.obj.pairs);
-    memmove(p, p + 1, remaining * sizeof *p);
+    size_t at = json_find(obj, key);
+    if (!at) return false;
+    json_spread(obj, false);
+    JsonPair *p = (JsonPair *)obj->u.block + (at - 1), was = *p;
+    --obj->len;
+    memmove(p, p + 1, (obj->len - (at - 1)) * sizeof *p);
     json_reindex(obj);
+    if (!json_arena(obj)) free((void *)(uintptr_t)was.key.text);
+    clack_json_free(was.val);
     return true;
 }
-
 ClackVec clack_json_keys(const ClackJson *v) {
     ClackVec keys = clack_vec_new(sizeof(ClackString));
-    for (size_t i = 0; v && v->kind == CLACK_JSON_OBJECT && i < v->u.obj.len; ++i) {
-        ClackString key = clack_str_from_len(v->u.obj.pairs[i].key.data, v->u.obj.pairs[i].key.len);
+    for (size_t i = 0; v && v->kind == CLACK_JSON_OBJECT && i < v->len; ++i) {
+        ClackString key = json_key_text(json_key(v, i)); key = clack_str_from_len(key.data, key.len);
         clack_vec_push_raw(&keys, &key);
     }
     return keys;
 }
-
-size_t clack_json_len(ClackJson *v) {
-    if (!v) return 0;
-    switch (v->kind) {
-    case CLACK_JSON_ARRAY: return v->u.arr.len;
-    case CLACK_JSON_OBJECT: return v->u.obj.len;
-    case CLACK_JSON_STR: return v->u.s.len;
-    default: return 0;
-    }
-}
-
+size_t clack_json_len(ClackJson *v) { return v && v->kind >= CLACK_JSON_STR ? v->len : 0; }
 ClackJson *clack_json_array_get(ClackJson *arr, size_t idx) {
-    if (!arr || arr->kind != CLACK_JSON_ARRAY || idx >= arr->u.arr.len) return NULL;
-    return arr->u.arr.items[idx];
+    return arr && arr->kind == CLACK_JSON_ARRAY && idx < arr->len ? json_child(arr, idx) : NULL;
 }
 
-/* Recurse only within one parsed (depth-bounded) arena. Independent roots
- * are queued, never recursed into, even for deeply nested mixed trees. */
-static void json_collect_imports(ClackJson *v, ClackVec *stack) {
-    bool object = v->kind == CLACK_JSON_OBJECT;
-    if (!object && v->kind != CLACK_JSON_ARRAY) return;
-    size_t len = object ? v->u.obj.len : v->u.arr.len;
-    for (size_t i = 0; i < len; ++i) {
-        ClackJson *child = object ? v->u.obj.pairs[i].val : v->u.arr.items[i];
-        if (child->arena == v->arena) json_collect_imports(child, stack);
-        else clack_vec_push_raw(stack, &child);
+/* What is alone below v, which lies in an arena. Recurses only within one parsed (depth-bounded) arena: what is alone is queued, so that
+ * it takes no stack however deep such trees are in each other. */
+static void json_collect(const ClackJson *v, ClackVec *stack) {
+    if (!json_holds(v)) return;
+    for (size_t i = 0; i < v->len; ++i) {
+        ClackJson *child = json_child(v, i);
+        if (child->alone) clack_vec_push_raw(stack, &child);
+        else json_collect(child, stack);
     }
 }
-
 void clack_json_free(ClackJson *v) {
     ClackVec stack = clack_vec_new(sizeof v);
     while (v) {
-        ClackJsonArena *a = v->arena;
-        if (a) {
-            if (a->mixed) json_collect_imports(v, &stack);
-            /* Removing an arena child releases its imports, not its slab. */
-            if (a->root == v) json_arena_free(a);
-        } else {
-            if (v->kind == CLACK_JSON_STR) clack_str_drop(&v->u.s);
-            else if (v->kind == CLACK_JSON_ARRAY) {
-                for (size_t i = 0; i < v->u.arr.len; ++i)
-                    clack_vec_push_raw(&stack, &v->u.arr.items[i]);
-                free(v->u.arr.items);
-            } else if (v->kind == CLACK_JSON_OBJECT) {
-                for (size_t i = 0; i < v->u.obj.len; ++i) {
-                    ClackJsonPair *p = &v->u.obj.pairs[i];
-                    clack_str_drop(&p->key);
-                    clack_vec_push_raw(&stack, &p->val);
+        if (v->kind == CLACK_JSON_STR) { if (v->loose) free((void *)(uintptr_t)v->u.text); }
+        else if (json_holds(v) && v->u.block) {
+            ClackJsonArena *a = json_arena(v);
+            if (a) {
+                if (a->mixed) json_collect(v, &stack);
+                if (v->root) json_arena_free(a);  /* a value taken out of an arena leaves its place there */
+            } else {
+                for (size_t i = 0; i < v->len; ++i) {
+                    ClackJson *child = json_child(v, i);
+                    if (v->kind == CLACK_JSON_OBJECT) free((void *)(uintptr_t)json_key(v, i)->text);
+                    clack_vec_push_raw(&stack, &child);
                 }
-                free(v->u.obj.pairs);
+                free(json_block(v));
             }
-            free(v);
         }
+        if (v->alone) free(v);
         if (!clack_vec_pop_raw(&stack, &v)) break;
     }
     if (stack.data) clack_vec_drop(&stack);
 }
 
-static ClackJson *json_clone_node(const ClackJson *v, unsigned depth) {
-    if (!v) return NULL;
+static void json_clone_to(ClackJsonArena *a, const ClackJson *v, ClackJson *out, unsigned depth) {
     REQUIRE(depth <= JSON_MAX_DEPTH, "JSON nesting too deep");
-    ClackJson *r;
-    switch (v->kind) {
-    case CLACK_JSON_NULL: return clack_json_null();
-    case CLACK_JSON_BOOL: return clack_json_bool(v->u.b);
-    case CLACK_JSON_INT: return clack_json_int(v->u.i);
-    case CLACK_JSON_FLOAT: return clack_json_float(v->u.f);
-    case CLACK_JSON_STR: return clack_json_str(v->u.s);
-    case CLACK_JSON_ARRAY:
-        r = clack_json_array();
-        for (size_t i = 0; i < v->u.arr.len; ++i)
-            clack_json_array_push(r, json_clone_node(v->u.arr.items[i], depth + 1));
-        return r;
-    case CLACK_JSON_OBJECT:
-        r = clack_json_object();
-        for (size_t i = 0; i < v->u.obj.len; ++i) {
-            const ClackJsonPair *p = v->u.obj.pairs + i;
-            clack_json_object_set(r, p->key, json_clone_node(p->val, depth + 1));
-        }
-        return r;
+    *out = *v;
+    out->alone = out->loose = out->root = out->flat = 0;
+    if (v->kind == CLACK_JSON_STR) out->u.text = json_copy(a, v->u.text, v->len);
+    if (!json_holds(v)) return;
+    if (!v->len) { out->u.block = &a->none + 1; return; }
+    out->flat = 1;
+    size_t cap = json_fit(v, v->len);
+    JsonBlock *b = json_alloc(a, json_block_size(out, cap));
+    *b = (JsonBlock){a, cap};
+    out->u.block = b + 1;
+    for (size_t i = 0; i < v->len; ++i) {
+        if (v->kind == CLACK_JSON_OBJECT) { JsonKey *k = json_key(v, i); *json_key(out, i) = (JsonKey){json_copy(a, k->text, k->len), k->plain, k->len}; }
+        json_clone_to(a, json_child(v, i), json_child(out, i), depth + 1);
     }
-    return NULL;
+    if (v->kind == CLACK_JSON_OBJECT) json_reindex(out);
 }
-
-ClackJson *clack_json_clone(const ClackJson *v) { return json_clone_node(v, 0); }
+ClackJson *clack_json_clone(const ClackJson *v) {
+    if (!v) return NULL;
+    if (v->kind == CLACK_JSON_STR) { ClackJson *s = clack_json_str(json_text(v)); s->plain = v->plain; return s; }
+    if (!json_holds(v) || !v->len) return json_new((ClackJson){.kind = v->kind, .u = json_holds(v) ? (ClackJsonData){0} : v->u});
+    ClackJson out;
+    json_clone_to(json_arena_new(v->len < 8 ? 512 : JSON_SLAB_SIZE), v, &out, 0);
+    out.root = 1;
+    return json_new(out);
+}
 
 static bool json_nodes_equal(const ClackJson *a, const ClackJson *b, unsigned depth) {
     if (a == b) return true;
@@ -2542,22 +2592,18 @@ static bool json_nodes_equal(const ClackJson *a, const ClackJson *b, unsigned de
         const double limit = 9223372036854775808.0;
         return f >= -limit && f < limit && (int64_t)f == a->u.i && f == (double)a->u.i;
     }
-    switch (a->kind) {
+    switch ((ClackJsonKind)a->kind) {
     case CLACK_JSON_NULL: return true;
     case CLACK_JSON_BOOL: return a->u.b == b->u.b;
     case CLACK_JSON_INT: return a->u.i == b->u.i;
     case CLACK_JSON_FLOAT: return a->u.f == b->u.f;
-    case CLACK_JSON_STR: return clack_str_eq(a->u.s, b->u.s);
+    case CLACK_JSON_STR: return clack_str_eq(json_text(a), json_text(b));
     case CLACK_JSON_ARRAY:
-        if (a->u.arr.len != b->u.arr.len) return false;
-        for (size_t i = 0; i < a->u.arr.len; ++i)
-            if (!json_nodes_equal(a->u.arr.items[i], b->u.arr.items[i], depth + 1)) return false;
-        return true;
     case CLACK_JSON_OBJECT:
-        if (a->u.obj.len != b->u.obj.len) return false;
-        for (size_t i = 0; i < a->u.obj.len; ++i) {
-            ClackJsonPair *p = a->u.obj.pairs + i, *q = json_pair(b, p->key);
-            if (!q || !json_nodes_equal(p->val, q->val, depth + 1)) return false;
+        if (a->len != b->len) return false;
+        for (size_t i = 0; i < a->len; ++i) {
+            size_t at = a->kind == CLACK_JSON_ARRAY ? i + 1 : json_find(b, json_key_text(json_key(a, i)));
+            if (!at || !json_nodes_equal(json_child(a, i), json_child(b, at - 1), depth + 1)) return false;
         }
         return true;
     }
@@ -2566,27 +2612,27 @@ static bool json_nodes_equal(const ClackJson *a, const ClackJson *b, unsigned de
 
 bool clack_json_eq(const ClackJson *a, const ClackJson *b) { return json_nodes_equal(a, b, 0); }
 
-/* RFC 8259 recursive descent, bounded to keep the C stack small. */
+/* RFC 8259 recursive descent, bounded to keep the C stack small. The values of a list or an object that is not over yet are on `stack`. */
 typedef struct {
     const char *s;
     size_t n, pos;
     const char *error;
     ClackJsonArena *arena;
+    char *stack;
+    size_t top, room;
+    JsonKey seen[64];   /* keys that were read lately: the same ones come again and again, and one text serves for all */
 } JsonParser;
 
-static ClackJson *json_error(JsonParser *p, const char *msg) {
-    p->error = msg;
-    return NULL;
-}
+static bool json_error(JsonParser *p, const char *msg) { p->error = msg; return false; }
 
-static char json_peek(const JsonParser *p) { return p->pos < p->n ? p->s[p->pos] : 0; }
-static bool json_take(JsonParser *p, char c) {
+static inline char json_peek(const JsonParser *p) { return p->pos < p->n ? p->s[p->pos] : 0; }
+static inline bool json_take(JsonParser *p, char c) {
     if (json_peek(p) != c) return false;
     ++p->pos;
     return true;
 }
 
-static void json_ws(JsonParser *p) {
+static inline void json_ws(JsonParser *p) {
     while (p->pos < p->n) {
         char c = p->s[p->pos];
         if (c != ' ' && c != '\t' && c != '\n' && c != '\r') break;
@@ -2607,13 +2653,13 @@ static int json_hex4(JsonParser *p) {
 
 /* Escapes only contract. Find the closing quote to bound the decoded
  * storage, then decode directly into that allocation without growing it. */
-static bool json_escaped(JsonParser *p, size_t start, ClackString *out) {
+static bool json_escaped(JsonParser *p, size_t start, JsonKey *out) {
     size_t end = p->pos;
     while (end < p->n && p->s[end] != '"') {
         if (p->s[end++] == '\\' && end < p->n) ++end;
     }
     size_t cap = end - start;
-    ClackString s = {json_alloc(p->arena, size_add(cap, 1)), p->pos - start, 0};
+    ClackString s = {json_room_for_text(p->arena, cap), p->pos - start, 0};
     if (s.len) memcpy(s.data, p->s + start, s.len);
     const char *error = "unterminated string";
     while (p->pos < end) {
@@ -2656,7 +2702,7 @@ static bool json_escaped(JsonParser *p, size_t start, ClackString *out) {
     }
     if (json_take(p, '"')) {
         s.data[s.len] = 0;
-        *out = s;
+        *out = (JsonKey){s.data, 0, s.len};
         return true;
     }
 fail:
@@ -2664,48 +2710,64 @@ fail:
     return false;
 }
 
-static bool json_string(JsonParser *p, ClackString *out) {
-    if (!json_take(p, '"')) { json_error(p, "expected quoted string"); return false; }
+/* The first of the 8 bytes that ends a text, or needs a closer look: a quote, a backslash, below a space, or not ASCII. 8: none does. */
+static inline size_t json_clear(const char *s) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    const uint64_t one = UINT64_C(0x0101010101010101);
+    uint64_t w;
+    memcpy(&w, s, 8);
+    uint64_t found = ((w - one * 32) | ((w ^ one * '"') - one) | ((w ^ one * '\\') - one) | w) & one * 128;  /* one that is found wrongly is after a right one */
+    return found ? (size_t)__builtin_ctzll(found) / 8 : 8;
+#else
+    size_t i = 0;
+    while (i < 8 && (unsigned char)s[i] >= 32 && (unsigned char)s[i] < 128 && s[i] != '"' && s[i] != '\\') ++i;
+    return i;
+#endif
+}
+/* A text, still where it is in what is read if it can stay as it is: *copied is false then. */
+static inline bool json_scan(JsonParser *p, JsonKey *out, bool *copied) {
+    *copied = false;
+    if (!json_take(p, '"')) return json_error(p, "expected quoted string");
     size_t start = p->pos, i = start;
-    /* Decode ordinary short strings directly into unused slab space.
-     * Commit the bump only after finding a closing quote. */
-    size_t available = p->arena->left;
-    if (available > 64) available = 64;
-    if (available > p->n - start) available = p->n - start;
-    char *dst = (char *)p->arena->cursor;
-    while (i - start < available) {
+    for (;;) {
+        while (p->n - i >= 8) { size_t k = json_clear(p->s + i); i += k; if (k < 8) break; }
+        if (i == p->n) break;
         unsigned char c = (unsigned char)p->s[i];
         if (c == '"') {
-            size_t len = i - start;
-            dst[len] = 0;
-            *out = (ClackString){json_alloc(p->arena, len + 1), len, 0};
+            *out = (JsonKey){p->s + start, 1, i - start};
             p->pos = i + 1;
             return true;
         }
-        if (c < 32 || c >= 128 || c == '\\') break;
-        dst[i - start] = (char)c;
-        ++i;
-    }
-    while (i < p->n) {
-        unsigned char c = (unsigned char)p->s[i];
-        if (c == '"') {
-            *out = json_copy(p->arena, p->s + start, i - start);
-            p->pos = i + 1;
-            return true;
-        }
-        if (c == '\\') { p->pos = i; return json_escaped(p, start, out); }
-        if (c < 32) { p->pos = i; json_error(p, "unescaped control character"); return false; }
+        if (c == '\\') { p->pos = i; *copied = true; return json_escaped(p, start, out); }
+        if (c < 32) { p->pos = i; return json_error(p, "unescaped control character"); }
         if (c < 128) ++i;
         else {
             uint32_t cp;
             size_t n = utf8_read(p->s + i, p->n - i, &cp);
-            if (!n) { p->pos = i; json_error(p, "invalid UTF-8 in string"); return false; }
+            if (!n) { p->pos = i; return json_error(p, "invalid UTF-8 in string"); }
             i += n;
         }
     }
     p->pos = i;
-    json_error(p, "unterminated string");
-    return false;
+    return json_error(p, "unterminated string");
+}
+static inline bool json_string(JsonParser *p, JsonKey *out) {
+    bool copied;
+    if (!json_scan(p, out, &copied)) return false;
+    if (!copied) out->text = json_copy(p->arena, out->text, out->len);
+    return true;
+}
+static inline bool json_name(JsonParser *p, JsonKey *out) {
+    bool copied;
+    if (!json_scan(p, out, &copied)) return false;
+    if (copied) return true;
+    JsonKey *seen = &p->seen[(out->len * 7 + (out->len ? (unsigned char)out->text[0] * 3u + (unsigned char)out->text[out->len - 1] : 0)) % 64];
+    if (!seen->text || seen->len != out->len || !same_short(seen->text, out->text, out->len)) {
+        out->text = json_copy(p->arena, out->text, out->len);
+        *seen = *out;
+    }
+    out->text = seen->text;
+    return true;
 }
 
 /* The JSON grammar is already validated. Supply a terminated token with
@@ -2714,7 +2776,7 @@ static bool json_double(JsonParser *p, size_t start, double *out) {
     const char *point = localeconv()->decimal_point;
     size_t n = p->pos - start, width = strlen(point);
     size_t bytes = size_add(n, width ? width : 1);
-    char local[96], *buf = bytes <= sizeof local ? local : json_alloc(p->arena, bytes);
+    char local[96], *buf = bytes <= sizeof local ? local : json_room_for_text(p->arena, bytes);
     const char *src = p->s + start;
     const char *dot = width == 1 && *point == '.' ? NULL : memchr(src, '.', n);
     if (!dot) memcpy(buf, src, n);
@@ -2731,7 +2793,7 @@ static bool json_double(JsonParser *p, size_t start, double *out) {
     return end == buf + n && isfinite(*out);
 }
 
-static ClackJson *json_number(JsonParser *p, ClackJson *v) {
+static bool json_number(JsonParser *p, ClackJson *v) {
     size_t start = p->pos;
     bool integer = true, negative = json_take(p, '-');
     uint64_t magnitude = 0;
@@ -2758,32 +2820,52 @@ static ClackJson *json_number(JsonParser *p, ClackJson *v) {
         while (digit(json_peek(p))) ++p->pos;
     }
     if (integer) {
-        v->kind = CLACK_JSON_INT;
-        v->u.i = magnitude > INT64_MAX ? INT64_MIN : negative ? -(int64_t)magnitude : (int64_t)magnitude;
+        *v = (ClackJson){.kind = CLACK_JSON_INT, .u.i = magnitude > INT64_MAX ? INT64_MIN : negative ? -(int64_t)magnitude : (int64_t)magnitude};
     } else {
-        v->kind = CLACK_JSON_FLOAT;
+        *v = (ClackJson){.kind = CLACK_JSON_FLOAT};
         if (!json_double(p, start, &v->u.f)) return json_error(p, "number outside representable range");
     }
-    return v;
+    return true;
+}
+
+static inline void json_keep(JsonParser *p, const void *one, size_t width) {
+    if (CLACK_UNLIKELY(p->room - p->top < width)) p->stack = clack_realloc(p->stack, p->room = p->room ? size_mul(p->room, 2) : 1024);
+    memcpy(p->stack + p->top, one, width);
+    p->top += width;
+}
+/* A list or an object is over: its values go from the stack, from `from` on, to where they stay. */
+static void json_close(JsonParser *p, ClackJson *v, size_t from) {
+    ClackJsonArena *a = p->arena;
+    size_t width = json_width(v), n = (p->top - from) / width;
+    v->u.block = &a->none + 1;
+    if (!n) return;
+    size_t cap = json_fit(v, n);
+    JsonBlock *b = json_alloc(a, json_block_size(v, cap));
+    *b = (JsonBlock){a, cap};
+    v->u.block = b + 1;
+    const char *at = p->stack + from;
+    p->top = from;
+    if (v->kind == CLACK_JSON_ARRAY) { memcpy(b + 1, at, n * width); v->len = n; return; }
+    if (json_index(v)) memset(json_index(v), 0, cap * 2 * sizeof(uint32_t));
+    for (size_t i = 0; i < n; ++i, at += width) {
+        const JsonFlat *one = (const JsonFlat *)(const void *)at;
+        ClackString key = json_key_text(&one->key);
+        size_t was = json_find(v, key);
+        if (was) { ((JsonFlat *)v->u.block)[was - 1].val = one->val; continue; }  /* the last of two with one name counts */
+        if (cap >= JSON_INDEXED) *json_place(v, key) = (uint32_t)(v->len + 1);
+        ((JsonFlat *)v->u.block)[v->len] = *one;
+        ++v->len;
+    }
 }
 
 /* Callers have already skipped whitespace between tokens. */
-static ClackJson *json_value(JsonParser *p, unsigned depth) {
+static bool json_value(JsonParser *p, unsigned depth, ClackJson *v) {
     char c = json_peek(p);
-    ClackJson *v = json_alloc(p->arena, sizeof *v);
-    v->arena = p->arena;
     if (c == '"') {
-        v->kind = CLACK_JSON_STR;
-        return json_string(p, &v->u.s) ? v : NULL;
-    }
-    if (digit(c) && p->pos + 1 < p->n) {
-        char next = p->s[p->pos + 1];
-        if (next == ',' || next == ']' || next == '}') {
-            v->kind = CLACK_JSON_INT;
-            v->u.i = c - '0';
-            ++p->pos;
-            return v;
-        }
+        JsonKey t;
+        if (!json_string(p, &t)) return false;
+        *v = (ClackJson){.kind = CLACK_JSON_STR, .plain = t.plain, .len = t.len, .u.text = t.text};
+        return true;
     }
     if (c == '-' || digit(c)) return json_number(p, v);
     if (c == 'n' || c == 't' || c == 'f') {
@@ -2791,57 +2873,53 @@ static ClackJson *json_value(JsonParser *p, unsigned depth) {
         size_t n = c == 'f' ? 5 : 4;
         if (p->n - p->pos < n || memcmp(p->s + p->pos, word, n)) return json_error(p, "invalid literal");
         p->pos += n;
-        v->kind = c == 'n' ? CLACK_JSON_NULL : CLACK_JSON_BOOL;
-        v->u.b = c == 't';
-        return v;
+        *v = c == 'n' ? (ClackJson){.kind = CLACK_JSON_NULL} : (ClackJson){.kind = CLACK_JSON_BOOL, .u.b = c == 't'};
+        return true;
     }
     if (c != '[' && c != '{') return json_error(p, "expected JSON value");
     if (depth >= JSON_MAX_DEPTH) return json_error(p, "nesting limit exceeded");
     ++p->pos;
     bool object = c == '{';
     char close = object ? '}' : ']';
-    v->kind = object ? CLACK_JSON_OBJECT : CLACK_JSON_ARRAY;
-    memset(&v->u, 0, sizeof v->u);
+    size_t from = p->top;
+    *v = (ClackJson){.kind = object ? CLACK_JSON_OBJECT : CLACK_JSON_ARRAY, .flat = 1};
     json_ws(p);
-    if (json_take(p, close)) return v;
-    for (;;) {
-        ClackString key = {0};
+    if (!json_take(p, close)) for (;;) {
+        JsonFlat one;
         if (object) {
-            if (!json_string(p, &key)) return NULL;
+            if (!json_name(p, &one.key)) return false;
             json_ws(p);
             if (!json_take(p, ':')) return json_error(p, "expected ':' after object key");
             json_ws(p);
         }
-        ClackJson *item = json_value(p, depth + 1);
-        if (!item) return NULL;
-        if (object) {
-            /* Last duplicate wins. Discarded nodes belong to this same arena. */
-            ClackJsonPair *pair = json_pair(v, key);
-            if (!pair) pair = json_add_pair(v, key);
-            pair->val = item;
-        } else json_append(v, item);
+        if (!json_value(p, depth + 1, &one.val)) return false;
+        if (object) json_keep(p, &one, sizeof one); else json_keep(p, &one.val, sizeof one.val);
         json_ws(p);
-        if (json_take(p, close)) return v;
+        if (json_take(p, close)) break;
         if (!json_take(p, ',')) return json_error(p, "expected comma or closing delimiter");
         json_ws(p);
         if (json_peek(p) == close) return json_error(p, "trailing comma");
     }
+    json_close(p, v, from);
+    return true;
 }
 
 ClackJson *clack_json_parse(ClackString input, ClackString *err_out) {
-    JsonParser p = {input.data, input.len, 0, NULL, json_arena_new()};
+    JsonParser p = {0};
+    p.s = input.data; p.n = input.len; p.arena = json_arena_new(JSON_SLAB_SIZE);
+    ClackJson v, *r = NULL;
     json_ws(&p);
-    ClackJson *v = json_value(&p, 0);
-    if (v) {
+    bool ok = json_value(&p, 0, &v);
+    if (ok) {
         json_ws(&p);
-        if (p.pos != p.n) v = json_error(&p, "trailing data");
+        if (p.pos != p.n) ok = json_error(&p, "trailing data");
     }
-    if (v) p.arena->root = v;
-    else {
-        json_arena_free(p.arena);
-        if (err_out) *err_out = clack_str_fmt("JSON error at byte %zu: %s", p.pos, p.error);
-    }
-    return v;
+    free(p.stack);
+    if (ok && json_holds(&v) && v.len) { v.root = 1; return json_new(v); }
+    if (ok) r = clack_json_clone(&v);  /* it is all there is: no arena for it */
+    json_arena_free(p.arena);
+    if (!ok && err_out) *err_out = clack_str_fmt("JSON error at byte %zu: %s", p.pos, p.error);
+    return r;
 }
 
 /* RFC 8785 orders unescaped keys by UTF-16 code units. In scalar order
@@ -2855,8 +2933,9 @@ static uint32_t key_rank(ClackString key, size_t *i) {
     return cp >= 0xe000 ? cp + 0x100000 : cp;
 }
 
-static inline int json_key_order(const ClackJsonPair *left, const ClackJsonPair *right) {
-    ClackString a = left->key, b = right->key;
+typedef struct { const JsonKey *key; const ClackJson *val; } JsonShown;
+static inline int json_key_order(const JsonShown *left, const JsonShown *right) {
+    ClackString a = json_key_text(left->key), b = json_key_text(right->key);
     size_t n = a.len < b.len ? a.len : b.len;
     if (!n) return (a.len > b.len) - (a.len < b.len);
     unsigned char first = (unsigned char)a.data[0], other = (unsigned char)b.data[0];
@@ -2879,7 +2958,7 @@ static inline int json_key_order(const ClackJsonPair *left, const ClackJsonPair 
 }
 
 static int json_key_compare(const void *pa, const void *pb) {
-    return json_key_order(*(const ClackJsonPair *const *)pa, *(const ClackJsonPair *const *)pb);
+    return json_key_order(pa, pb);
 }
 
 typedef enum { JSON_COMPACT, JSON_PRETTY, JSON_CANONICAL } JsonStyle;
@@ -2910,7 +2989,14 @@ static inline void json_bytes(JsonOutput *out, const char *s, size_t n) {
     out->len += n;
 }
 
-static void json_quote(JsonOutput *out, ClackString s, JsonStyle style) {
+static void json_quote(JsonOutput *out, ClackString s, bool plain, JsonStyle style) {
+    if (plain) {
+        if (CLACK_UNLIKELY(out->cap - out->len < s.len + 2)) json_spill(out, s.len + 2);
+        char *to = out->data + out->len;
+        to[0] = '"'; copy_short(to + 1, s.data, s.len); to[s.len + 1] = '"';
+        out->len += s.len + 2;
+        return;
+    }
     /* Copy short, simple strings during the scan. On an escape or a
      * non-ASCII byte, restart without committing the speculative prefix. */
     if (s.len <= 32 && out->cap - out->len >= s.len + 2) {
@@ -2974,7 +3060,7 @@ static void json_write(JsonOutput *out, const ClackJson *v, JsonStyle style, uns
         else json_bytes(out, "false", 5);
         return;
     }
-    if (v->kind == CLACK_JSON_STR) { json_quote(out, v->u.s, style); return; }
+    if (v->kind == CLACK_JSON_STR) { json_quote(out, json_text(v), v->plain, style); return; }
     if (v->kind == CLACK_JSON_INT || v->kind == CLACK_JSON_FLOAT) {
         if (v->kind == CLACK_JSON_INT && (uint64_t)v->u.i < 10) {
             json_put(out, (char)('0' + v->u.i));
@@ -2983,8 +3069,8 @@ static void json_write(JsonOutput *out, const ClackJson *v, JsonStyle style, uns
         /* JCS serializes as binary64. Compact/pretty preserve full int64. */
         if (v->kind == CLACK_JSON_INT && (style != JSON_CANONICAL ||
             (v->u.i >= -9007199254740991LL && v->u.i <= 9007199254740991LL))) {
-            char buf[20], *end = buf + sizeof buf, *p = decimal_i64(end, v->u.i);
-            json_bytes(out, p, (size_t)(end - p));
+            if (CLACK_UNLIKELY(out->cap - out->len < DIGITS_ROOM)) json_spill(out, DIGITS_ROOM);
+            out->len += decimal_i64(out->data + out->len, v->u.i);
             return;
         }
         double f = v->kind == CLACK_JSON_INT ? (double)v->u.i : v->u.f;
@@ -2999,39 +3085,29 @@ static void json_write(JsonOutput *out, const ClackJson *v, JsonStyle style, uns
         return;
     }
     bool object = v->kind == CLACK_JSON_OBJECT;
-    size_t len = object ? v->u.obj.len : v->u.arr.len;
-    const ClackJsonPair *local[16], **order = NULL;
+    size_t len = v->len;
+    JsonShown local[16], *order = NULL;
     if (object && style == JSON_CANONICAL && len > 1) {
-        if (len <= 16) {
-            order = local;
-            for (size_t i = 0; i < len; ++i) {
-                const ClackJsonPair *p = v->u.obj.pairs + i;
-                size_t j = i;
-                while (j && json_key_order(order[j - 1], p) > 0) {
-                    order[j] = order[j - 1];
-                    --j;
-                }
-                order[j] = p;
-            }
-        } else {
-            order = clack_alloc(size_mul(len, sizeof *order));
-            for (size_t i = 0; i < len; ++i) order[i] = v->u.obj.pairs + i;
-            qsort(order, len, sizeof *order, json_key_compare);
+        order = len <= 16 ? local : clack_alloc(size_mul(len, sizeof *order));
+        for (size_t i = 0; i < len; ++i) {
+            JsonShown one = {json_key(v, i), json_child(v, i)};
+            size_t j = i;
+            for (; len <= 16 && j && json_key_order(order + j - 1, &one) > 0; --j) order[j] = order[j - 1];
+            order[j] = one;
         }
+        if (len > 16) qsort(order, len, sizeof *order, json_key_compare);
     }
     json_put(out, object ? '{' : '[');
     for (size_t i = 0; i < len; ++i) {
         if (i) json_put(out, ',');
         if (style == JSON_PRETTY) json_indent(out, depth + 1);
-        const ClackJson *child;
         if (object) {
-            const ClackJsonPair *p = order ? order[i] : v->u.obj.pairs + i;
-            json_quote(out, p->key, style);
+            const JsonKey *key = order ? order[i].key : json_key(v, i);
+            json_quote(out, json_key_text(key), key->plain, style);
             json_put(out, ':');
             if (style == JSON_PRETTY) json_put(out, ' ');
-            child = p->val;
-        } else child = v->u.arr.items[i];
-        json_write(out, child, style, depth + 1);
+        }
+        json_write(out, order ? order[i].val : json_child(v, i), style, depth + 1);
     }
     if (len && style == JSON_PRETTY) json_indent(out, depth);
     json_put(out, object ? '}' : ']');
@@ -3122,12 +3198,12 @@ void clack_jw_char(ClackJsonOut *o, uint32_t c) {
     clack_jw_str(o, (ClackString){buf, utf8_write(buf, c), 0});
 }
 void clack_jw_i64(ClackJsonOut *o, int64_t v) {
-    char buf[24], *end = buf + sizeof buf, *p = decimal_i64(end, v);
-    clack_jw_raw(o, p, (size_t)(end - p));
+    char buf[DIGITS_ROOM];
+    clack_jw_raw(o, buf, decimal_i64(buf, v));
 }
 void clack_jw_u64(ClackJsonOut *o, uint64_t v) {
-    char buf[24], *end = buf + sizeof buf, *p = decimal_u64(end, v);
-    clack_jw_raw(o, p, (size_t)(end - p));
+    char buf[DIGITS_ROOM];
+    clack_jw_raw(o, buf, decimal_u64(buf, v));
 }
 void clack_jw_wide(ClackJsonOut *o, clack_u128 v, bool with_sign) {
     bool fits = with_sign ? (clack_i128)v >= INT64_MIN && (clack_i128)v <= (clack_i128)UINT64_MAX : v <= UINT64_MAX;
@@ -3192,9 +3268,9 @@ ClackMapEntry **clack_jw_sorted(const ClackMap *m) {
     ClackMapEntry **list = clack_alloc(size_mul(m->len, sizeof *list));
     size_t n = 0;
     bool sorted = true;
-    for (size_t i = 0; i < m->used; ++i) if (m->entries[i].key.data) {
-        if (n && sorted) sorted = clack_str_cmp(list[n - 1]->key, m->entries[i].key) < 0;
-        list[n++] = m->entries + i;
+    for (size_t i = 0; i < m->used; ++i) if (clack_map_entry(m, i)->key.data) {
+        if (n && sorted) sorted = clack_str_cmp(list[n - 1]->key, clack_map_entry(m, i)->key) < 0;
+        list[n++] = clack_map_entry(m, i);
     }
     if (!sorted) qsort(list, n, sizeof *list, jw_entry_order);
     return list;
@@ -3210,16 +3286,18 @@ void clack_map_sort(ClackMap *m) {
     m->sorted = true;
     bool sorted = true;
     size_t n = 0;
-    for (size_t i = 0; i < m->used; ++i) if (m->entries[i].key.data) {
-        if (last && sorted) sorted = clack_str_cmp(last->key, m->entries[i].key) < 0;
-        last = &m->entries[i]; ++n;
+    for (size_t i = 0; i < m->used; ++i) if (clack_map_entry(m, i)->key.data) {
+        if (last && sorted) sorted = clack_str_cmp(last->key, clack_map_entry(m, i)->key) < 0;
+        last = clack_map_entry(m, i); ++n;
     }
     if (n == m->used && sorted) { m->dirty = false; return; }
     m->dirty = true;
-    ClackMapEntry **order = clack_jw_sorted(m), *all = order ? clack_alloc(size_mul(m->cap, sizeof *all)) : NULL;
+    ClackMapEntry **order = clack_jw_sorted(m);
     if (order) {  /* what is in an entry cannot be compared while the entries move */
-        for (size_t i = 0; i < n; ++i) { all[i] = *order[i]; map_moved(m, &all[i]); }
-        free(order); free(m->entries); m->entries = all;
+        ClackMap all = {.val_size = m->val_size};
+        for (size_t i = 0; i < n; ++i) map_move(m, map_next(&all), order[i]);
+        free(order); map_parts_free(m);
+        m->few = all.few; m->more = all.more; m->cap = all.cap;
     }
     m->dirty = false;
     m->used = n;
@@ -3380,7 +3458,8 @@ static char jr_number(ClackJsonIn *in, uint64_t *u, double *f) {
     }
     if (whole && !large && !minus) { *u = v; return 'u'; }
     if (whole && !large && v && v <= (uint64_t)1 << 63) { *u = (uint64_t)0 - v; return 'i'; }
-    JsonParser p = {in->s, in->n, in->pos, NULL, NULL};
+    JsonParser p = {0};
+    p.s = in->s; p.n = in->n; p.pos = in->pos;
     if (in->pos - start >= 90) {  /* json_double keeps longer ones in an arena, and there is none here */
         const char *point = localeconv()->decimal_point;
         size_t n = in->pos - start;

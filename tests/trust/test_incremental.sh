@@ -76,6 +76,19 @@ edit main.cl "sise()" "size()"
 # What is read with env! and include_str! is a part of the question.
 edit main.cl "fn main() {" 'const NOTE: &str = include_str!("note.txt"); fn main() { println!("{}{}", NOTE, WIDE);'
 says 1 "" "the file to include is not there"; echo hello > "$P/src/note.txt"; says 0 "" "now it is"; rm "$P/src/note.txt"; says 1 "" "and gone again"
+# what takes a closure is checked where it is called, and so is what calls that, if it takes one, too
+fresh
+cat >> "$P/src/words.cl" <<'T'
+fn pick(all: &[i64], fits: &dyn Fn(&i64) -> bool) -> i64 { let mut best = 0; for n in all { if fits(n) { best = *n; } } best }
+fn each(all: &[i64], twist: &dyn Fn(&i64) -> bool) -> i64 { pick(all, &|n| twist(n)) + 1 }
+pub fn odd(all: &[i64]) -> i64 { each(all, &|n| *n % 2 == 1) }
+T
+edit main.cl 'words::count("a b"));' 'words::count("a b")); println!("{}", words::odd(&[1, 2]));'
+says 0 "checked all" "functions that take a closure"
+edit words.cl "let mut best = 0;" "let best = 0;"; says 1 "words.cl:4" "a fault in a function that is only checked two calls further"
+edit words.cl "let best = 0;" "let mut best = 0;"; says 0 "" "and it is gone"
+edit words.cl "fn pick(all" "fn pick(zq: i64, all"; says 1 "words.cl:5" "another parameter there"
+edit words.cl "fn pick(zq: i64, all" "fn pick(all"; says 0 "" "and it is gone, too"
 # Random edits, against a check of everything.
 for p in datetime sqlite pty; do
   python3 "$HERE/edits.py" "$CLACK" "$PWD/library/$p" 5 60 "$WORK/e" > "$WORK/out" 2>&1 || { cut -c1-900 "$WORK/out"; echo "FAIL edits of $p"; exit 1; }

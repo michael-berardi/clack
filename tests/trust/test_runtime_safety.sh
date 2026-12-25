@@ -151,8 +151,8 @@ int main(int argc, char **argv) {
     /* Finding 15: parsed JSON arena strings have cap == 0 */
     const char *js = "{\"a\":\"s\",\"b\":\"e\\n\",\"c\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}";
     ClackJson *j = clack_json_parse(CLACK_STR(js, strlen(js)), NULL);
-    assert(j && j->u.obj.len == 3);
-    for (size_t i = 0; i < j->u.obj.len; ++i) assert(j->u.obj.pairs[i].key.cap == 0 && j->u.obj.pairs[i].val->u.s.cap == 0);
+    assert(j && j->len == 3);
+    for (size_t i = 0; i < j->len; ++i) assert(clack_json_key(j, i).cap == 0 && clack_json_text(clack_json_at(j, i)).cap == 0);
     clack_json_free(j);
     /* Finding 19: pure_find OOB, edge > len, push_len(NULL, 0) */
     size_t ml = 0;
