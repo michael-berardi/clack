@@ -170,7 +170,7 @@ impl Table {
     }
     fn grow(&mut self) {
         let old = std::mem::replace(&mut self.slot, Vec::new());
-        let room = old.len() * 2;
+        let room = old.len() * if old.len() < 1048576 { 4 } else { 2 };
         let mut slot = vec![0u64; room];
         for v in old {
             if v == 0 { continue; }
@@ -247,35 +247,37 @@ pub fn explore<M: Model>(m: &M, how: Search) -> Space<M> {
         sp.from.push(id);
     }
     let mut acts: Vec<M::Action> = Vec::new();
+    let mut next = Vec::<Step<M::State>>::with_capacity(ROOM);
     let mut depth = 0;
     let mut level_end = sp.states.len();
     let mut i = 0;
     let mut kind = Kind::Check;
-    while i < sp.states.len() && wrong.is_none() && limit.is_none() {
-        if i == level_end { depth += 1; level_end = sp.states.len(); }
+    while wrong.is_none() && limit.is_none() {
+        if i == level_end || next.len() >= 256 {
+            settle(m, &mut sp, &mut next, how.max_states, &mut wrong, &mut limit);
+            if wrong.is_some() || limit.is_some() || i == sp.states.len() { break; }
+            if i == level_end { depth += 1; level_end = sp.states.len(); }
+        }
         if depth >= how.max_depth { limit = Some(Limit::Depth); break; }
         acts.clear();
         m.actions(&sp.states[i], &mut acts);
-        let mut goes_on = false;
+        let had = next.len();
         for a in &acts {
-            let next = match m.step(&sp.states[i], a) { Some(s) => s, None => continue };
-            goes_on = true;
-            edges += 1;
-            let next = if how.symmetry { m.canonical(&next) } else { next };
-            if sp.table.find(&sp.states, &next, hash_of(&next)).is_some() { continue; }
-            if sp.states.len() >= how.max_states { limit = Some(Limit::States); break; }
-            let good = m.check(&next);
-            sp.states.push(next);
-            sp.from.push(i as u32);
-            if let Err(why) = good { wrong = Some((sp.states.len() as u32 - 1, why)); break; }
+            if let Some(s) = m.step(&sp.states[i], a) {
+                let s = if how.symmetry { m.canonical(&s) } else { s };
+                next.push(Step { hash: hash_of(&s), from: i as u32, slot: 0, state: s });
+            }
         }
-        if !goes_on && how.deadlock && !m.is_end(&sp.states[i]) {
-            wrong = Some((i as u32, "deadlock: nothing can happen any more".to_string()));
-            kind = Kind::Deadlock;
+        edges += (next.len() - had) as u64;
+        if next.len() == had && how.deadlock && !m.is_end(&sp.states[i]) {
+            settle(m, &mut sp, &mut next, how.max_states, &mut wrong, &mut limit);
+            if wrong.is_none() { wrong = Some((i as u32, "deadlock: nothing can happen any more".to_string())); kind = Kind::Deadlock; limit = None; }
+            break;
         }
-        if wrong.is_none() && limit.is_none() { i += 1; }
+        i += 1;
     }
-    sp.expanded = i;
+    /* Where it stopped on the way, the first state with a step that was not looked at. */
+    sp.expanded = match next.first() { Some(x) => x.from as usize, None => i };
     let stats = Stats { states: sp.states.len(), edges: edges, depth: depth };
     let mut verdict = match (wrong, limit) {
         (Some((at, why)), _) => Verdict::Broken(trace(m, &sp, at, kind, why)),
@@ -291,6 +293,32 @@ pub fn explore<M: Model>(m: &M, how: Search) -> Space<M> {
     }
     sp.verdict = verdict;
     sp
+}
+
+/// A step that was made. slot: what the table has where its state would be.
+struct Step<S> { state: S, slot: u64, hash: u32, from: u32 }
+const ROOM: usize = 320;
+
+/// Looks up what was made, and adds what is new, in order, up to the first one that is wrong or too much. From there on it stays in `next`.
+/// Memory is what takes time here, and this way it is asked for many of them at once.
+fn settle<M: Model>(m: &M, sp: &mut Space<M>, next: &mut Vec<Step<M::State>>, most: usize, wrong: &mut Option<(u32, String)>, limit: &mut Option<Limit>) {
+    let mask = sp.table.slot.len() - 1;
+    for x in next.iter_mut() { x.slot = sp.table.slot[x.hash as usize & mask]; }
+    for x in next.iter_mut() {
+        /* 0 for one that is there already */
+        if x.slot == 0 || (x.slot >> 32) as u32 != x.hash || sp.states[(x.slot & 0xffffffff) as usize - 1] != x.state { x.slot = 1; } else { x.slot = 0; }
+    }
+    for x in std::mem::replace(next, Vec::with_capacity(ROOM)) {
+        if wrong.is_some() || limit.is_some() { next.push(x); continue; }
+        if x.slot == 0 { continue; }
+        let full = sp.states.len() >= most;
+        let old = if full { sp.table.look(&sp.states, &x.state, x.hash) } else { sp.table.find(&sp.states, &x.state, x.hash) };
+        if old.is_some() { continue; }
+        if full { *limit = Some(Limit::States); next.push(x); continue; }
+        if let Err(why) = m.check(&x.state) { *wrong = Some((sp.states.len() as u32, why)); }
+        sp.from.push(x.from);
+        sp.states.push(x.state);
+    }
 }
 
 enum Alike<S, A> { Yes, SoFar, Not(Trace<S, A>) }

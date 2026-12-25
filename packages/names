@@ -7,6 +7,7 @@ datetime 1.0.0 6c8d292961fac1a12f8be94cf912c26b64e745b0fe64ab1794000116cecff95d 
 glob 1.0.0 f9145a0fcfbd4723e0aaf13540a8bd7db8da30b4c296e6169662d21fa882c911 17038 476ee0f826eadedccbe08fd70279c267 : Shell and .gitignore style path patterns: * ? [a-z] ** {a,b}, filter and folder walk.
 keychain 1.0.0 15a0ef8cee362fe054afacf9f006f9c3ca782748f9f6242dff2ffe6cccb7ec92 18780 116318f80051dd5dc28df9856ab27ee9 : Passwords and secrets in the macOS Keychain: read, save and delete by service and account.
 libc 1.0.0 ad0be68a0adc0a8f78b5cdb9b94b90c6d9d76c2e75ca0b85c5a0b779e7261ad8 28265 8bff73d1e1c4a1f47769282e98bda1b0 : The C library's calls, constants and structs, named as in Rust's libc, for macOS and Linux on arm64 and x86_64.
+model 1.0.0 c02979e1ab47ee15a72e8074f7c77769ada3860b73e02790674d5b88d13e34b6 66247 5bd15b6b9b65d7886a80d01651e0bdaf : Model checking: every state of a small model of your design, shortest counterexamples, liveness, linearizability.
 pty 1.0.0 ad1c5d49405fc9def4269220a88bcdeb885c043713ace281ce5894d9bbddac31 41214 eb519ee9b95303ced4317f1a52a8014c : Run a program on a pseudo-terminal: spawn, read, write, resize, exit status, signal the process group.
 semver 1.0.0 ba78c5185d3b11112d17ee86e120702c14f2e216471297a4dca32e10991ab401 11397 812d8ba9931a97b3c0594149872b879e : Semantic Versioning 2.0.0: parse, print, compare, bump, compatibility, newest.
 sodium 1.0.0 b5a2f54ea2096822d861b3150e79c208b01d42c291f2482e22f70c3aefd342af 491482 8855608c0a815166e329eccbee568ceb : Ed25519, X25519 and ChaCha20-Poly1305 from libsodium 1.0.23, built from its unchanged source.
@@ -15,4 +16,4 @@ syscrypto 1.0.0 ebde893ff6a3955a6472bc99a2f84950b95796a223f29f3ed8f48c0148446bb0
 sysinfo 1.0.0 0011bbfdb8a98396bdaa71ed83893cbd7fcd437df6b3cd2679bbd3e5250718f4 28000 8ac590d699edcdd4456104227c4a848c : Processes, parents, command lines, memory, CPU and disk space.
 toml 1.0.0 3d3f7b84a84fef3b6df5119b07c2825a762c9b82afbb0a638be9b320abe233db 34602 a3c9ede042cfaea2b50b791e982ca5b9 : Reads TOML 1.0 text into a Json value and writes a Json object as TOML
 unixsocket 1.0.0 268f0a45dc1913de1783563dcfd38e3a325e21c82ba01ddd7a4782d4b111b069 20198 4b849ea01f730ce8376836fc0dc35d78 : Unix sockets with timeouts, exact reads and the identity of the peer.
-. 16
+. 17
