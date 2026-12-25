@@ -5768,6 +5768,7 @@ static void own_params(CG *g,Item *fn) {
     }
 }
 #include "shared_does.h"
+static Text wasm_symbol(CG *g,Item *fn,Text c_name);
 static void emit_once(CG *g,Item *fn,Text owner) {
     if (g->header && (!fn->is_pub || !fn->is_extern_c || !fn->is_no_mangle)) return;
     g->fn=fn; g->owner=owner; g->vars=NULL; g->old=NULL; g->stop_mark=NULL; g->stop_label=NULL; g->keeps=0; if (g->tops.data) g->tops.data[g->tops.len=0]=0; g->lends=g->lends_from=NULL; g->births=0; g->written=false; g->return_vars=NULL; g->return_born=0; g->in_here=false; g->has_return=g->unwinds=g->dead=g->whole=g->calls=g->ending=false; g->at_file=NULL;
@@ -5784,6 +5785,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
         return;
     }
     Text c_name=fn->link_name?fn->link_name:of_address(fn)?last(fn->name):NULL;
+    if (c_name) c_name=wasm_symbol(g,fn,c_name);
     Text symbol_of=c_name?fmt(g," __asm__(\"%s%s\")",eq(clack_cfg_os(),"macos")?"_":"",c_name):"";
     sb_printf(&g->protos,"%s%s%s;\n",seen,sig,symbol_of);
     if (g->header || !fn->body) return;
@@ -6170,7 +6172,9 @@ static void bench_runner(CG *g) {
     }
     line(g,"return 0;");
 }
+#include "wasm_glue.h"
 static void entry(CG *g) {
+    if (g->opt->wasm) wasm_glue(g);
     int starts_=0;
     for (int i=0;i<g->p->fn_count;i++) if (g->p->all_fns[i]->is_start)
         line(g,"__attribute__((constructor)) static void clack_start%d(int argc, char **argv) { clack_rt_early(argc, argv); %s(); }",starts_++,symbol(g,g->p->all_fns[i],NULL));

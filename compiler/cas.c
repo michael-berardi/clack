@@ -8,6 +8,7 @@
 #endif
 #include "clack.h"
 #include "linker.h"
+#include "wasm.h"
 #include <ctype.h>
 #include <errno.h>
 #include <signal.h>
@@ -352,6 +353,7 @@ bool clack_cc_identity(const char *cc, char *out, size_t cap, char *direct, char
 int clack_cc_args(const char **args, const char *cc, const char *version,
                   const char *target, int opt, bool linking) {
     int n = 0;
+    if (clack_is_wasm(target)) return clack_wasm_cc_args(args, cc, target, opt);
     args[n++] = cc;
     if (clack_is_msvc(cc)) {
         args[n++] = "/nologo";
@@ -635,13 +637,14 @@ static char *runtime_source(const char *rt_dir, const char *leaf, size_t *len) {
 }
 /* The same, read once: a build asks for it three times. It is not freed. */
 static const char *runtime_text(const char *leaf, size_t *len) {
-    static struct { char leaf[32]; char *text; size_t len; } kept[2 * (CLACK_RT_MOD_COUNT + 2)];
+    static struct { char leaf[32]; char *text; size_t len; } kept[2 * (CLACK_RT_MOD_COUNT + 4)];
     size_t i = 0;
     for (; i < sizeof(kept) / sizeof(*kept) && *kept[i].leaf; ++i) if (!strcmp(kept[i].leaf, leaf)) { *len = kept[i].len; return kept[i].text; }
     char *text = runtime_source(NULL, leaf, len);
     if (i < sizeof(kept) / sizeof(*kept)) { snprintf(kept[i].leaf, sizeof(kept[i].leaf), "%s", leaf); kept[i].text = text; kept[i].len = *len; }
     return text;
 }
+const char *clack_runtime_file(const char *leaf, size_t *len) { return runtime_text(leaf, len); }
 /* The runtime beside the compiler is not part of the compiler's own hash. */
 void clack_runtime_key(StrBuf *out) {
     for (int i = -2; i < CLACK_RT_MOD_COUNT; ++i) {
@@ -1047,7 +1050,7 @@ static void visit_entry(CasStats *stats, char *path, const char *name, Folder in
         const char *stem = runtime_dir_stem(name);
         bool runtime = stem != NULL;
         bool run_dir = !strcmp(name, "runs");
-        Folder is = in == ALL_OURS || (in == PACKAGES && ours(name)) ? ALL_OURS : run_dir || in == RUNS ? RUNS : in == ENTRIES && !strcmp(name, "packages") ? PACKAGES : ENTRIES;
+        Folder is = in == ALL_OURS || (in == PACKAGES && ours(name)) || (in == ENTRIES && !strncmp(name, "wasm-", 5) && is_hex64(name + 5)) ? ALL_OURS : run_dir || in == RUNS ? RUNS : in == ENTRIES && !strcmp(name, "packages") ? PACKAGES : ENTRIES;
         walk_dir(stats, path, is, gc);
         if (!runtime) {
             if (gc && (is == ALL_OURS || is == PACKAGES || run_dir)) rmdir(path);

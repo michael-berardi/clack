@@ -29,6 +29,7 @@ static void help(FILE *out) {
           "  --emit-evidence [PATH]   Write evidence (default .clack-evidence.json)\n"
           "  --emit-antt DIR          Export proof obligations\n"
           "  --emit-header PATH       Emit a C header\n"
+          "  --emit-loader PATH       Emit JavaScript (and types) that load a WebAssembly module\n"
           "  --locked | --offline     Keep clack.lock as it is; use no network\n"
           "  --no-cache               Bypass shared cache reads and writes\n"
           "  --strip                  Strip local/debug symbols from output binary\n"
@@ -123,7 +124,7 @@ int main(int argc, char **argv) {
                 {"-o", &req.output_path}, {"--target", &req.target},
                 {"--crate-type", &req.crate_type}, {"--emit-evidence", &req.evidence_path},
                 {"--emit-antt", &req.antt_out_dir}, {"--emit-header", &req.header_out_path},
-                {"--features", &req.features}
+                {"--features", &req.features}, {"--emit-loader", &req.loader_out_path}
             };
             size_t j;
             for (j = 0; j < sizeof(options) / sizeof(*options); ++j) {

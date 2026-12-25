@@ -91,13 +91,17 @@ extern "C" {
   #define CLACK_OS_NAME "macos"
 #else
   #define CLACK_OS_LINUX 1
+  #ifndef CLACK_OS_NAME
   #define CLACK_OS_NAME "linux"
+  #endif
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
   #define CLACK_ARCH_NAME "aarch64"
 #elif defined(__x86_64__) || defined(_M_X64)
   #define CLACK_ARCH_NAME "x86_64"
+#elif defined(__wasm__)
+  #define CLACK_ARCH_NAME "wasm32"
 #else
   #define CLACK_ARCH_NAME "unknown"
 #endif

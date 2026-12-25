@@ -21,6 +21,7 @@ $Srcs = @(
   "$Root\compiler\embed.c",
   "$Root\compiler\package.c",
   "$Root\compiler\fetch.c",
+  "$Root\compiler\wasm.c",
   "$Root\compiler\main.c"
 )
 
