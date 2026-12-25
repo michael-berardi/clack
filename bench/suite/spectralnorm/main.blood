@@ -1,0 +1,47 @@
+namespace bench
+
+@inline
+fn eval_a(i: u64, j: u64) -> f64 {
+    let ij = i + j
+    1.0 / (((ij * (ij + 1)) >> 1) + i + 1).to_f64()
+}
+
+fn mul_av(v: [f64], mut out: [f64]) requires v.len() <= 1000000 && out.len() <= 1000000 {
+    for i in 0..out.len() {
+        let sum: f64 = 0.0
+        for j in 0..v.len() { sum += eval_a(i, j) * v[j] }
+        out[i] = sum
+    }
+}
+
+fn mul_atv(v: [f64], mut out: [f64]) requires v.len() <= 1000000 && out.len() <= 1000000 {
+    for i in 0..out.len() {
+        let sum: f64 = 0.0
+        for j in 0..v.len() { sum += eval_a(j, i) * v[j] }
+        out[i] = sum
+    }
+}
+
+fn mul_atav(v: Vec<f64>, mut out: Vec<f64>, mut tmp: Vec<f64>) {
+    let n = v.len()
+    mul_av(v, mut tmp.items.slice_mut(0, n))
+    mul_atv(tmp, mut out.items.slice_mut(0, n))
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n: u64 = 3000
+    let u: Vec<f64> = Vec.filled(n, 1.0)
+    let v: Vec<f64> = Vec.filled(n, 0.0)
+    let tmp: Vec<f64> = Vec.filled(n, 0.0)
+    for _k in 0u64..10 {
+        mul_atav(u, mut v, mut tmp)
+        mul_atav(v, mut u, mut tmp)
+    }
+    let vbv: f64 = 0.0
+    let vv: f64 = 0.0
+    for i in 0..n {
+        vbv += u[i] * v[i]
+        vv += v[i] * v[i]
+    }
+    std.sys.Stdio.write_out("${std.text.fmt_f64_fixed((vbv / vv).sqrt(), 9)}\n")?
+}

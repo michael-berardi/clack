@@ -1,0 +1,20 @@
+namespace bench
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n: u64 = 500_000
+    let m: Map<str, i64> = Map.new()
+    for i in 0..n {
+        let w = "word"
+        std.text.push_u64(mut w, (i * 7919) % 250007)
+        m.update_or_insert(move w, { => 1i64 }, { mut c => c += 1 })
+    }
+    let weighted: i64 = 0
+    let maxc: i64 = 0
+    let keys = m.keys_view()
+    let counts = m.values_view()
+    for k in 0..keys.len() {
+        weighted += counts[k] * keys[k].len().to_i64()
+        if counts[k] > maxc { maxc = counts[k] }
+    }
+    std.sys.Stdio.write_out("distinct=${m.len()} weighted=${weighted} max=${maxc}\n")?
+}

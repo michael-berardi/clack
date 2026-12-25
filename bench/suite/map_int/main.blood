@@ -1,0 +1,28 @@
+namespace bench
+
+@inline
+fn key_of(i: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, (i * 1000003) % 4294967291)
+    s
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n: u64 = 2_000_000
+    let m: Map<str, i64> = Map.new()
+    for i in 0..n {
+        m.insert(key_of(i), i.to_i64())
+    }
+    let hits: i64 = 0
+    let sum: i64 = 0
+    let k = ""
+    for i in 0..n {
+        k.clear()
+        std.text.push_u64(mut k, ((i + 1_000_000) * 1000003) % 4294967291)
+        if m.get_view_str(k) is .Some(v) {
+            hits += 1
+            sum += v
+        }
+    }
+    std.sys.Stdio.write_out("len=${m.len()} hits=${hits} sum=${sum}\n")?
+}

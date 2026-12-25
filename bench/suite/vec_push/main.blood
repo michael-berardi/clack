@@ -1,0 +1,11 @@
+namespace bench
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let total: i64 = 0
+    for _r in 0u64..10 {
+        let v: Vec<i64> = []
+        for i in 0i64..10_000_000 { v.push(i) }
+        total += v[v.len() - 1] + v.len().to_i64()
+    }
+    std.sys.Stdio.write_out("total=${total}\n")?
+}

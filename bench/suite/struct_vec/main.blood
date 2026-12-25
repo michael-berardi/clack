@@ -1,0 +1,21 @@
+namespace bench
+
+@derive(Copy)
+struct P { a: i64, b: i64, c: i64 }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n: u64 = 10_000_000
+    let total: i64 = 0
+    for _r in 0u64..3 {
+        let v: Vec<P> = []
+        for i in 0..n {
+            v.push(P { a: i.to_i64(), b: i.to_i64() * 2, c: (i % 7).to_i64() })
+        }
+        for i in 0..n {
+            v[i].b = v[i].a + v[i].c
+            v[i].c += 1
+        }
+        for p in v { total += p.a + p.b + p.c }
+    }
+    std.sys.Stdio.write_out("total=${total}\n")?
+}

@@ -1,0 +1,14 @@
+namespace bench
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let total_len: u64 = 0
+    let count: u64 = 0
+    for _r in 0u64..5 {
+        let s: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _i in 0u64..5_000_000 { s.push_str("0123456789") }
+        let b: [u8] = s
+        count += std.bytes.count_byte(b, '7')
+        total_len += b.len()
+    }
+    std.sys.Stdio.write_out("len=${total_len} sevens=${count}\n")?
+}

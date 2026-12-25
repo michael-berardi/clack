@@ -1,0 +1,51 @@
+namespace bench
+
+const N: u64 = 10
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let perm1: [u64; 10] = [0u64; 10]
+    let perm: [u64; 10] = [0u64; 10]
+    let count: [u64; 10] = [0u64; 10]
+    for i in 0..N { perm1[i] = i }
+    let max_flips: i64 = 0
+    let checksum: i64 = 0
+    let perm_count: u64 = 0
+    let r: u64 = N
+    while true {
+        while r != 1 {
+            count[r - 1] = r
+            r -= 1
+        }
+        perm = perm1
+        let flips: i64 = 0
+        let k = perm[0]
+        while k != 0 {
+            let lo: u64 = 0
+            let hi = k
+            while lo < hi {
+                let t = perm[lo]
+                perm[lo] = perm[hi]
+                perm[hi] = t
+                lo += 1
+                hi -= 1
+            }
+            flips += 1
+            k = perm[0]
+        }
+        if flips > max_flips { max_flips = flips }
+        if perm_count % 2 == 0 { checksum += flips } else { checksum -= flips }
+        while true {
+            if r == N {
+                std.sys.Stdio.write_out("${checksum}\nPfannkuchen(${N}) = ${max_flips}\n")?
+                return
+            }
+            let p0 = perm1[0]
+            for i in 0..r { perm1[i] = perm1[i + 1] }
+            perm1[r] = p0
+            count[r] -= 1
+            if count[r] > 0 { break }
+            r += 1
+        }
+        perm_count += 1
+    }
+}
