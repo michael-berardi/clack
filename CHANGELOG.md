@@ -20,6 +20,8 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - `to_uppercase` and `to_lowercase` change every letter that has another case. They changed only a to z. `to_upper` and `to_lower` still do.
 - HTTP connections use TLS 1.2 or newer, and an address with a control character or a space in it is refused.
 - A part of a text or list (`&s[1..]`, `s.trim()`, `&v[a..b]`, `v.chunks(2)`, `v.split_at(1)`) is that part of the original, as in Rust: nothing is copied, and the original cannot be changed while the part is used.
+- `v.iter_mut().max()`, `min`, `max_by`, `min_by`, `reduce` and `last` give the element itself, to be changed where it is. What was changed was a copy.
+- A value with a `drop` that goes into a list, a tuple or a case is moved there. In some programs a copy went in, and what was sent through it was lost.
 
 ### Tests
 - **A test program takes Rust's arguments:** `clack test -- name`, `--exact`, `--skip`, `--ignored`, `--include-ignored`, `--list` and `--nocapture`. They were ignored, and every test ran.
@@ -59,6 +61,8 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - As in Rust, a block ends a `match` arm: `{ .. }` followed by `(a, b) =>` is no longer read as a call.
 - A `match` that only copies, such as `Some(n)` of an `Option<i64>`, no longer uses up what it matches.
 - `verify --strict` refuses a promise of a generic function that nothing uses, because it is proved for each type.
+- `DefaultHasher` gives the numbers it gives in Rust, the same in every run. `impl Hash` and `impl Hasher` by hand work, also for the key of a map.
+- `tokio::time::interval_at`, and `set_missed_tick_behavior`, `reset` and `period` of an interval.
 
 ### Async, tasks and threads
 - **`async fn`, `async` blocks and `.await`,** as ordinary code that waits where it stands, and **`std::task`**: `spawn`, `spawn_blocking`, `timeout`, `join`, `abort`, `is_finished`, with `join!` and `select!`. A task that is aborted, or whose time is up, leaves at its next waiting point and releases what it holds. Waits on sockets, processes, channels, sleeps and HTTP requests are cut short. [What differs from tokio](docs/async.md). `?` and `return` in an `async` block go to its end. A panic in a task is an `Err` for who waits for it, and the program goes on. Closures and chains work in tasks, and tasks in closures; A `#[linear]` value is checked through all of them.
