@@ -4856,7 +4856,10 @@ static void ask_all(G *g) {  /* every generic item once with stand-ins, and ever
         if (im->trait) check_impl(g, im);
         if (g->d->error_count) continue;
         Sub *up = stand_ins(g, it, NULL, NULL, NULL); T *self = inst(g, im->of, up); up->self = self; up->trait = im->ref ? inst(g, im->ref, up) : NULL;
-        for (int k = 0; im->trait && k < im->trait->bound_count; ++k) { g->fn = NULL; g->self = self; require(g, self, inst(g, im->trait->bounds[k].trait, trait_sub(g, im->trait, self, whole_trait(g, im->trait, up->trait, self))), it->span, im->trait->name); }
+        for (int k = 0; im->trait && k < im->trait->bound_count; ++k) {  /* of itself, and of `M` in `trait Real<M: Model>` */
+            g->fn = NULL; g->self = self; Sub *is = trait_sub(g, im->trait, self, whole_trait(g, im->trait, up->trait, self)); struct Bound *asks = &im->trait->bounds[k];
+            require(g, inst(g, asks->of, is), inst(g, asks->trait, is), it->span, im->trait->name);
+        }
         for (int k = 0; k < it->method_count; ++k) {
             Item *m = it->methods[k];
             if (m->kind != ITEM_FN) continue;
