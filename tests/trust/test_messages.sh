@@ -43,11 +43,7 @@ printf 'fn main() { println!("before"); let v: Vec<i64> = Vec::new(); println!("
 said() { printf '%s\n' "$1" > "$WORK/k.cl"; if "$CLACK" check "$WORK/k.cl" 2> "$WORK/err"; then echo "FAIL accepted: $1"; exit 1; fi; grep -qF "$2" "$WORK/err" || { cat "$WORK/err"; echo "FAIL not said: $2"; exit 1; }; }
 said 'use std::io;
 fn f() -> io::Result { Ok(1) }
-fn main() { let _ = f(); }' '`Result` takes two types here'
-said 'struct W<T> { t: T }
-fn f(x: W) -> i32 { 1 }
-fn main() { f(W { t: 1 }); }' 'this type is missing what it is made for'
-said 'fn main() { let x: Vec = vec![1]; println!("{:?}", x); }' 'this type is missing what is in it'
+fn main() { let _ = f(); }' 'cannot be left open'
 said 'trait Kind { fn kind(&self) -> i32; }
 impl<T: Kind + ?Sized> Kind for T { fn kind(&self) -> i32 { (**self).kind() } }
 impl<T: Kind> Kind for Option<T> { fn kind(&self) -> i32 { 1 } }

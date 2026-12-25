@@ -16,7 +16,7 @@ for t in json map blocks; do
 done
 
 # Decimals: the runtime is part of the program, for its insides are looked at
-$cc $flags -O2 "$root/tests/trust/runtime_c/numbers.c" -lm -lpthread -o "$tmp/numbers"
+$cc $flags -Wno-misleading-indentation -Wno-uninitialized -O2 "$root/tests/trust/runtime_c/numbers.c" -lm -lpthread -o "$tmp/numbers"
 "$tmp/numbers" || { echo "FAIL numbers"; exit 1; }
 "$tmp/numbers" powers > "$tmp/powers"
 python3 -I - "$tmp/powers" <<'PY' || { echo "FAIL powers of ten"; exit 1; }

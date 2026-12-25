@@ -720,6 +720,7 @@ static bool lean(Build *b) {
 static int unit_options(Build *, const char **, int, const char *, int);
 /* The folder a build works in has another name every time, and is gone afterwards: debugging information does not name it. */
 static int unnamed(Build *b, const char **argv, int n) {
+    if (b->units.n && !strstr(b->version, "clang")) argv[n++] = "-w";  /* gcc has no name for its word on a `static` function in one that is there to be copied in */
     argv[n++] = concat(&b->arena, concat(&b->arena, "-ffile-prefix-map=", b->scratch), "=clack");
     if (!strncmp(b->scratch, "./", 2)) argv[n++] = concat(&b->arena, concat(&b->arena, "-ffile-prefix-map=", b->scratch + 2), "=clack");  /* as clang writes it */
     return n;

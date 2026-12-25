@@ -913,6 +913,7 @@ bool clack_slice_vouches(const DiagList *d,const SourceSet *ss) {
     (void)ss; if (clack_slice!=SLICE_PART || broken || !d->count) return false;
     for (int i=0;i<d->count;i++) {
         const Diag *one=&d->items[i];
+        if (all_asked && was.h.functions<1000) return false;  /* to check everything takes a moment: then nothing is in doubt */
         if ((was.h.whole!=1 || !was.h.methods) && clack_about_types(one->code)) return false;  /* the program is checked in two ways, and passes if one finds no fault */
         if (one->span.file_id<0 || !one->span.line || !in_checked(one->span.file_id,one->span.start)) return false;
         /* In what was not edited itself, only a fault that follows from a head is sure: it may be about what was left out. */
