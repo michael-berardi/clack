@@ -11,7 +11,7 @@ cd "$tmp"
 bad=0
 fail() { echo "FAIL: $1"; bad=1; }
 # How long a test took, the seed in a token and where the runtime was built are not the same everywhere.
-plain() { sed -E -e 's/ \([0-9]+ ns\)//' -e 's/cs1-[0-9a-f]+-/cs1-S-/' -e "s#[^ ]*/clack-sim\.[A-Za-z0-9]*/##g" -e '/^stack backtrace/d' -e '/^[0-9]+ .*0x[0-9a-f]+/d' -e '/^  [0-9 ]*: 0x/d'; }
+plain() { sed -E -e 's/ \([0-9]+ ns\)//' -e 's/cs1-[0-9a-f]+-/cs1-S-/' -e "s#[^ ]*/clack-sim\.[A-Za-z0-9]*/##g" -e '/^stack backtrace/d' -e '/^[0-9]+ .*0x[0-9a-f]+/d' -e '/^.*\[0x[0-9a-f]+\]$/d'; }
 same() {  # name, file, arguments
     local name=$1 file=$2; shift 2
     "$clack" test "$file" -- "$@" > out 2>&1 || true
