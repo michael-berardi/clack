@@ -43,4 +43,5 @@ fn main(){
  t(||{ assert_eq!((),()); }); t(||{ let a:Result<i32,String>=Ok(1); assert_eq!(a,Err("x".to_string())); });
  t(||{ let x:u64=u64::MAX; assert_eq!(x,0,"{x} {}",2); });
  t(||{ let s=Some("a".to_string()); assert_eq!(s.as_deref(),Some("b")); }); t(||{ let s=String::from("a"); assert_eq!(s,"b"); });
+ t(||{ assert_eq!(1.cmp(&2),std::cmp::Ordering::Greater); });
 }

@@ -87,3 +87,6 @@ ok
 <assertion `left == right` failed
   left: "a"
  right: "b">
+<assertion `left == right` failed
+  left: Less
+ right: Greater>
