@@ -23,9 +23,41 @@
 #include <sched.h>
 #define CLACK_WIN_POSIX
 #include "clack_win.h"
-/* Without a frame a jump unwinds nothing, which is what is wanted: the functions stay as they are. */
+/* The functions that a panic leaves stay as they are. Windows's own jump goes through each of them, and where it is told not to, Windows on Arm
+ * ends the program. So here are its two halves: what a function has to give back, where it was called, and nothing else. */
+#ifdef __x86_64__
+_Static_assert(sizeof(jmp_buf) >= 256, "room for the registers");
+__attribute__((naked, noinline, noclone, returns_twice)) static int mark_here(void *at) {
+    __asm__(
+            "movq %rbx, 0(%rcx); movq %rbp, 8(%rcx); movq %rdi, 16(%rcx)\n"
+            "movq %rsi, 24(%rcx); movq %r12, 32(%rcx); movq %r13, 40(%rcx)\n"
+            "movq %r14, 48(%rcx); movq %r15, 56(%rcx); leaq 8(%rsp), %rdx\n"
+            "movq %rdx, 64(%rcx); movq (%rsp), %rdx; movq %rdx, 72(%rcx)\n"
+            "stmxcsr 80(%rcx); fnstcw 84(%rcx); movups %xmm6, 96(%rcx)\n"
+            "movups %xmm7, 112(%rcx); movups %xmm8, 128(%rcx); movups %xmm9, 144(%rcx)\n"
+            "movups %xmm10, 160(%rcx); movups %xmm11, 176(%rcx); movups %xmm12, 192(%rcx)\n"
+            "movups %xmm13, 208(%rcx); movups %xmm14, 224(%rcx); movups %xmm15, 240(%rcx)\n"
+            "xorl %eax, %eax; ret\n"
+    );
+}
+__attribute__((naked, noinline, noclone, noreturn)) static void go_back(void *at, int value) {
+    __asm__(
+            "movl %edx, %eax; movups 96(%rcx), %xmm6; movups 112(%rcx), %xmm7\n"
+            "movups 128(%rcx), %xmm8; movups 144(%rcx), %xmm9; movups 160(%rcx), %xmm10\n"
+            "movups 176(%rcx), %xmm11; movups 192(%rcx), %xmm12; movups 208(%rcx), %xmm13\n"
+            "movups 224(%rcx), %xmm14; movups 240(%rcx), %xmm15; ldmxcsr 80(%rcx)\n"
+            "fldcw 84(%rcx); movq 0(%rcx), %rbx; movq 8(%rcx), %rbp\n"
+            "movq 16(%rcx), %rdi; movq 24(%rcx), %rsi; movq 32(%rcx), %r12\n"
+            "movq 40(%rcx), %r13; movq 48(%rcx), %r14; movq 56(%rcx), %r15\n"
+            "movq 64(%rcx), %rsp; jmpq *72(%rcx)\n"
+    );
+}
+#define _setjmp(at) mark_here(at)
+#define _longjmp(at, value) go_back(at, value)
+#else
 #define _setjmp(at) (_setjmp)(at, NULL)
 #define _longjmp longjmp
+#endif
 #else
 #include <unistd.h>
 #endif

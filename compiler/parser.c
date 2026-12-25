@@ -1333,6 +1333,28 @@ static void starts_program(Parser *p, const Item *it, Item ***list, int *count) 
     APPEND(p, *list, *count, fn);
 }
 /* The next item of a list, unless it is left out or is a macro. */
+static Expr *awaited(Parser *p, Expr *left);
+static Expr *call_of(Parser *p, Expr *callee, Span at);
+static Expr *path_to(Parser *p, const char *first, const char *second, const char *third, Span at);
+/* `fn main() -> Result<T, E>`: what it was becomes `main__body`, and `main` says why that failed: `Error: ` and the error. A text stands for
+ * itself; codegen_c.c prints it as it is. */
+static void tells_why(Parser *p, Item *it, Item ***list, int *count) {
+    const TypeExpr *t = it->ret_type;
+    if (it->kind != ITEM_FN || strcmp(it->name, "main") || !it->body || it->param_count || it->generic_count || list != &p->module->items || p->inner) return;
+    if (!t || t->kind != TY_NAMED) return;
+    const char *last = strrchr(t->name, ':');
+    if (strcmp(last ? last + 1 : t->name, "Result") || (t->arg_count == 2 && t->args[1]->kind == TY_NAMED && !strcmp(t->args[1]->name, "String"))) return;
+    Item *body = NEW(p, Item);
+    *body = *it;
+    body->name = "main__body"; body->is_pub = false;
+    APPEND(p, *list, *count, body);
+    Expr *run = call_of(p, named(p, body->name, it->body->span), it->body->span), *all = node(p, EXPR_BLOCK, it->body->span);
+    if (it->is_async) run = awaited(p, run);
+    Expr *say = call_of(p, path_to(p, "std", "process", "main_ended", it->body->span), it->body->span);
+    APPEND(p, say->args, say->arg_count, run);
+    all->tail_expr = say;
+    it->body = all; it->requires_count = it->ensures_count = 0;
+}
 static void next_item(Parser *p, Item ***list, int *count, bool foreign) {
     if (eat(p, TOK_SEMI)) return;
     if (unbuilt(p)) {
@@ -1352,6 +1374,7 @@ static void next_item(Parser *p, Item ***list, int *count, bool foreign) {
     p->pos = was;
     if (macro) { skip_attributes(p); item_macro(p, list, count); return; }
     Item *it = item(p, foreign);
+    tells_why(p, it, list, count);
     APPEND(p, *list, *count, it);
     starts_program(p, it, list, count);
 }
@@ -1705,7 +1728,6 @@ static Expr *spawned(Parser *p, Expr *call) {
     return before;
 }
 /* A handle, or what holds a future, given to timeout, join! or select! is waited for. */
-static Expr *awaited(Parser *p, Expr *left);
 static Expr *waited_for(Parser *p, Expr *op) {
     if (op->kind == EXPR_UNARY && op->op == TOK_AMP && op->rhs->kind == EXPR_UNARY && op->rhs->op == TOK_STAR) {  /* `&mut *lent` */
         Expr *of = op->rhs->rhs;

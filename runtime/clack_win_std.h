@@ -255,6 +255,10 @@ static int64_t remove_in(const wchar_t *at) {
 /* what: 0 a file, 1 an empty directory, 2 a directory with all in it */
 int64_t clack_std_fs_remove(ClackString p, int64_t what) {
     PATH(at, p);
+    if (what == 2 && wcsncmp(at, L"\\\\?\\", 4)) {  /* what is inside may have longer names than the system takes without that */
+        wchar_t *whole = win_long_path(at);
+        clack_free(at); at = whole;
+    }
     DWORD a = GetFileAttributesW(at);
     int64_t r = a == INVALID_FILE_ATTRIBUTES ? LAST : !what && a & FILE_ATTRIBUTE_DIRECTORY && !(a & FILE_ATTRIBUTE_REPARSE_POINT) ? -(int64_t)ERROR_ACCESS_DENIED :
         what && !(a & FILE_ATTRIBUTE_DIRECTORY) ? -(int64_t)ERROR_DIRECTORY : what < 2 ? take_away(at, what == 1) : remove_in(at);

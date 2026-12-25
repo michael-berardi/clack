@@ -5,7 +5,7 @@
 **Loops over lists are faster, with every check that can fail still made.** The [benchmark of the Rattle project](docs/RATTLE_COMPARISON.md) that sorts a million pixels takes 15 to 19% fewer cycles than with 0.8.0, the radix sort of Clack's own suite 4%.
 
 ### New
-- **Programs for Windows on x86-64.** `clack build --target x86_64-pc-windows-gnu` makes a `.exe` that needs no other files, on a Mac or Linux with mingw-w64. Files, paths, processes, threads, tasks, sockets, the console and `std::http` answer as Rust's do on Windows. 774 of the test programs run in Wine. They have not been run on a PC with Windows yet. [How to](docs/guide.md#programs-for-windows-and-linux)
+- **Programs for Windows on x86-64.** `clack build --target x86_64-pc-windows-gnu` makes a `.exe` that needs no other files, on a Mac or Linux with mingw-w64. Files, paths, processes, threads, tasks, sockets, the console and `std::http` answer as Rust's do on Windows. 774 of the test programs run in Wine. [How to](docs/guide.md#programs-for-windows-and-linux)
 - **`clack.exe`** builds, runs and tests programs on Windows with a GCC that uses UCRT, and downloads packages. The language server does not run there.
 - **Keys for one system in `clack.toml`:** `macos_`, `linux_` or `windows_` before `c_sources`, `c_flags`, `link_libs`, `pkg_config` and `frameworks`.
 - `CLACK_RUNNER` starts programs that are built for another system, for `clack run` and `clack test`.
@@ -24,6 +24,7 @@
 - A simulated test whose failure is not repeated by the same steps is told as what it is, with what may be the reason. It said "it did not panic".
 - A `wasm-ld` that is too old for WebAssembly, as that of Ubuntu 22.04, is named as the reason.
 - `select!` waits for `&mut *rx`, a receiver that was lent to the function, as for `&mut rx`.
+- **A program whose `main` gives back an error says which:** `Error: Os { code: 2, kind: NotFound, .. }`, as Rust's do. It ended with 1 and no word, unless the error was a text. The error has to implement `Debug`.
 - `struct K();` could not be made with `K()` or `Self()`.
 - `trim_ascii` and other methods of texts that are written in Clack were not found on the output of `std::process::run`, the body of an HTTP response, or `as_str()` of a `Json`.
 - A program whose output fits into one buffer and goes to a pipe that nobody reads ended with 0. It ends by SIGPIPE, as one that prints more does.

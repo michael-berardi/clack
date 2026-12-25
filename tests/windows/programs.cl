@@ -57,6 +57,6 @@ fn main() {
     let out = Command::new(&me).arg("copy").stdin(first.stdout.take().unwrap()).output().unwrap(); first.wait().unwrap();
     println!("{:?}", String::from_utf8_lossy(&out.stdout));
     // lines for the system's shell, side by side
-    println!("{}", std::process::run_batch("[{\"cmd\":\"echo a & echo \\\"b c\\\"\"},{\"cmd\":\"exit 3\",\"timeout_ms\":30000},{\"cmd\":\"cd\",\"cwd\":\"C:\\\\windows\"}]", 3));
+    println!("{}", std::process::run_batch("[{\"cmd\":\"echo a & echo \\\"b c\\\"\"},{\"cmd\":\"exit 3\",\"timeout_ms\":30000},{\"cmd\":\"cd\",\"cwd\":\"C:\\\\windows\"}]", 3).to_lowercase());  // the disk says `Windows`, wine `windows`
     println!("{}", std::process::shell("exit 4"));
 }

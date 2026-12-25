@@ -1971,6 +1971,8 @@ impl Child {
 }
 impl Drop for Child { fn drop(&mut self) { clack_std_proc_drop(self.p); } }
 
+/// What `main` gave, after saying why it failed.
+pub fn process__main_ended<T, E: std::fmt::Debug>(r: Result<T, E>) -> Result<T, E> { if let Err(e) = &r { eprintln!("Error: {:?}", e); } r }
 pub fn process__id() -> u32 { clack_std_proc_id(0) as u32 }
 pub fn process__abort() -> ! { clack_std_proc_abort(); panic!("abort") }
 

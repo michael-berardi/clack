@@ -48,24 +48,27 @@ static inline wchar_t *win_wider(const char *s, size_t n) {  /* clack_free() */
     out[m] = 0;
     return out;
 }
-/* A path for the system. From 248 on it is made a whole one that begins with \\?\, which has no limit. */
-static inline wchar_t *win_path(ClackString p) {
-    wchar_t *w = win_wider(p.data, p.len);
-    size_t n = wcslen(w);
-    if (n < 248 || !wcsncmp(w, L"\\\\?\\", 4)) return w;
+/* The whole path, which begins with \\?\ and has no limit. */
+static inline wchar_t *win_long_path(const wchar_t *w) {  /* clack_free() */
     DWORD room = GetFullPathNameW(w, 0, NULL, NULL);
-    if (!room) return w;
-    wchar_t *full = clack_alloc((room + 8) * sizeof *full), *at = full + 8;
-    DWORD got = GetFullPathNameW(w, room, at, NULL);
-    if (!got || got >= room) { clack_free(full); return w; }
-    clack_free(w);
+    wchar_t *full = clack_alloc((room + 9) * sizeof *full), *at = full + 8;
+    DWORD got = room ? GetFullPathNameW(w, room, at, NULL) : 0;
     const wchar_t *head = L"\\\\?\\";
+    if (!got || got >= room) { clack_free(full); size_t n = (wcslen(w) + 1) * sizeof *w; full = clack_alloc(n); memcpy(full, w, n); return full; }
     if (!wcsncmp(at, L"\\\\.\\", 4) || !wcsncmp(at, L"\\\\?\\", 4)) head = L"";
     else if (at[0] == '\\' && at[1] == '\\') { head = L"\\\\?\\UNC\\"; at += 2; }
     size_t h = wcslen(head), rest = wcslen(at);
     wchar_t *out = clack_alloc((h + rest + 1) * sizeof *out);
     memcpy(out, head, h * sizeof *out); memcpy(out + h, at, (rest + 1) * sizeof *out);
     clack_free(full);
+    return out;
+}
+/* A path for the system. From 248 on it is made such a one. */
+static inline wchar_t *win_path(ClackString p) {
+    wchar_t *w = win_wider(p.data, p.len);
+    if (wcslen(w) < 248 || !wcsncmp(w, L"\\\\?\\", 4)) return w;
+    wchar_t *out = win_long_path(w);
+    clack_free(w);
     return out;
 }
 /* What the system says of a number of its own, on one line. */
