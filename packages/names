@@ -1,9 +1,9 @@
 clack-registry 1
 args 1.0.0 895fd461d78ae00780bc653f7ad0a72bea0eb8d224122db0872a05215c076105 19546 696ad96d4f164bfff32a7b8129e9c60b : Command-line flags, options and positional arguments, with help text and typo hints.
-codec 1.0.0 66e2a54539b6d224451c3f3c195028669e6be0978cdb5fe6b99f1772fb71b65b 9299 3bdbc43b4f63eb401a5d8d59b8b0ca39 : URL-safe base64 and random (version 4) UUIDs.
+codec 1.0.1 9961fd2c3a1cb96e5eca38e29a5aa290740cf375a8a3cf82f4e25bb750a4d6df 9523 b6fb2ea16fc264073edd6cc176967c5c : URL-safe base64 and random (version 4) UUIDs.
 color 1.0.0 23a706e2009247227550a6003abb10615ca54b72d9fba2cdedd1daf6e332ca57 5670 8fa121f5c19928ca4b3a6c5a6933edfd : Terminal text styles that turn off for NO_COLOR and pipes, plus visible width and strip.
 csv 1.0.0 1291d2e4190b497bda0b25d7cb92671feed6e2f3da6c98a846ba7003deb1cc6b 11895 fb4acf590c78ef0a519ac3866d8768ab : Reads and writes CSV (RFC 4180) as rows of fields or as maps by the header line
-datetime 1.0.0 6c8d292961fac1a12f8be94cf912c26b64e745b0fe64ab1794000116cecff95d 35757 48e8438d571b601db35e93786b79970a : Calendar time: local and UTC, RFC 3339, format and parse, durations, daylight saving.
+datetime 1.0.1 2d664f092608d39783c422a40e3977d220e87a84bc5ede522774da8c39299f27 37204 a2dbffea21963070adcaa2130fb0a6fc : Calendar time: local and UTC, RFC 3339, format and parse, durations, daylight saving.
 glob 1.0.0 f9145a0fcfbd4723e0aaf13540a8bd7db8da30b4c296e6169662d21fa882c911 17038 476ee0f826eadedccbe08fd70279c267 : Shell and .gitignore style path patterns: * ? [a-z] ** {a,b}, filter and folder walk.
 keychain 1.0.0 99df47f377d397a2eb55eca5f6f92d6a5c01e1dfa072e37ae5803fa6345419dd 18854 bee72a38cdfdb5e3c67450cc218e4428 : Passwords and secrets in the macOS Keychain: read, save and delete by service and account.
 libc 1.0.0 ad0be68a0adc0a8f78b5cdb9b94b90c6d9d76c2e75ca0b85c5a0b779e7261ad8 28265 8bff73d1e1c4a1f47769282e98bda1b0 : The C library's calls, constants and structs, named as in Rust's libc, for macOS and Linux on arm64 and x86_64.

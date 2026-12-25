@@ -55,9 +55,10 @@ static size_t valid_to(const uint8_t *s, size_t n) {
     }
     return n;
 }
-size_t clack_std_pure_utf8_to(const ClackVec *b) { return valid_to((const uint8_t *)b->data, b->len); }
+/* A list is lent as a pointer. By value it is the same only where the machine passes it as one (arm64, Windows), not on Linux on x86-64. */
+size_t clack_std_pure_utf8_to(ClackVec *b) { return valid_to((const uint8_t *)b->data, b->len); }
 /* How many bytes at `at` are not text; 0 where the list ends within a character. */
-int64_t clack_std_pure_utf8_more(const ClackVec *b, size_t at) {
+int64_t clack_std_pure_utf8_more(ClackVec *b, size_t at) {
     const uint8_t *s = (const uint8_t *)b->data; size_t bad = 0;
     if (at >= b->len || one_char(s + at, b->len - at, &bad)) return 0;
     return s[at] >= 0xC2 && s[at] <= 0xF4 && at + bad == b->len ? 0 : (int64_t)bad;
@@ -1550,7 +1551,7 @@ ClackString clack_std_pure_net_why(int64_t code) { return win_why((DWORD)-code);
 ClackString clack_std_pure_net_why(int64_t code) { return clack_str_from_cstr(gai_strerror((int)(code - NO_HOST))); }
 #endif
 /* what: 0 connect, 1 listen */
-int64_t clack_std_sock_open(const ClackVec *to, int64_t what, int64_t ms) {
+int64_t clack_std_sock_open(ClackVec *to, int64_t what, int64_t ms) {
     struct sockaddr_storage a; socklen_t n = address_of((const int64_t *)(const void *)to->data, &a);
     int s = new_socket(a.ss_family), on = 1;
     if (s < 0) return FAIL;

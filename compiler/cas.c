@@ -383,6 +383,9 @@ const char *clack_archiver(const char *cc) {
     const char *ar = getenv("AR");
     if (ar && *ar) return ar;
     if (clack_is_msvc(cc)) return "lib";
+    const char *base = strrchr(cc, '/');
+    base = base ? base + 1 : cc;
+    if (!strstr(base, "-linux-") && !strstr(base, "-mingw32-")) return "ar";  /* `old-cc` is somebody's wrapper */
     for (size_t i = 0, len = strlen(cc); i < sizeof(names) / sizeof(*names); ++i) {
         size_t n = strlen(names[i]);
         if (len <= n || strcmp(cc + len - n, names[i])) continue;

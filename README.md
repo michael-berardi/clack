@@ -17,7 +17,7 @@ fn main() {
 }
 ```
 
-This prints "7 left". Clack also proves that the result is never negative. Tests only cover the cases you thought of; a proof covers all of them. If you ask for 30 when only 10 are left, the check refuses the program and points at the line. Run it anyway, and it stops before the subtraction.
+This prints "7 left". Clack also proves that the result is never negative. Tests only cover the cases you thought of; a proof covers all of them. If you ask for 30 when only 10 are left, the check refuses the program and points at the line.
 
 The syntax is close to Rust's. Memory is managed for you without a garbage collector, and programs come out fast and small: [the one we measured](#speed) is 52 KB, against 352 KB in Rust. Clack is not yet 1.0, so a new release can change the language.
 
@@ -33,7 +33,7 @@ export PATH="$HOME/.local/bin:$PATH"
 clack doctor
 ```
 
-The last command checks the installation. macOS and Linux on arm64 are tested. Programs for Windows on x86-64 are tested in Wine, not yet on a PC with Windows. [More about installing](docs/guide.md#install)
+macOS and Linux on arm64 are tested, and programs for Windows in Wine. [More about installing](docs/guide.md#install)
 
 ## Your first program
 
@@ -43,26 +43,26 @@ cd shop
 clack run
 ```
 
-This prints "Hello, Clack!". Put the example above in `src/main.clack` and check it:
+This prints "Hello, Clack!". Put the example above in `src/main.clack`:
 
 ```sh
 clack run
 clack verify --strict
 ```
 
-The [guide](docs/guide.md#your-first-program) continues with tests and a finished build.
+The [guide](docs/guide.md#your-first-program) continues from here.
 
 ## What it catches
 
-**Before the program runs:** using a value you gave away, changing something that other code is still reading, forgetting to finish with something you marked as needing it, leaving out a case, and treating a missing value as if it were there.
+**Before the program runs:** using a value you gave away, changing something that other code is still reading, leaving out a case, and treating a missing value as if it were there.
 
-**While it runs:** number overflow, reading past the end of a list, dividing by zero and broken promises. Clack leaves out a check only when it can prove the problem cannot happen. The other checks stay on in finished builds.
+**While it runs:** number overflow, reading past the end of a list, dividing by zero and broken promises. These checks stay on in finished builds, except where Clack proves that the problem cannot happen.
 
 A proof covers the promises you wrote, not everything you meant. [What "verified" means](docs/guide.md#what-verified-means)
 
 ## Tests that look for you
 
-Give a test a parameter, and Clack makes the input, the awkward values first. When one fails, you see the smallest that does. Threads can be tested in hundreds of different orders, and the one that fails is repeated as often as you like. [Tests and benchmarks](docs/testing.md)
+Give a test a parameter, and Clack makes the input. When one fails, you see the smallest that does. Threads can be tested in hundreds of different orders, and the one that fails can be repeated. [Tests and benchmarks](docs/testing.md)
 
 `clack lsp` shows errors, types and what is proved in [your editor](editors/README.md) as you type. The same code also builds as [WebAssembly](docs/wasm.md).
 
@@ -88,16 +88,13 @@ Measured with Clack 0.6.0 and 0.6.2 on one Apple silicon Mac. The program in the
 clack add args
 ```
 
-Nothing in a package runs when you add it, and altered content is refused. There are [16 so far](docs/packages.md#whats-there), from command-line flags and TOML to SQLite, the macOS Keychain and pseudo-terminals.
+Nothing in a package runs when you add it, and altered content is refused. There are [17 so far](docs/packages.md#whats-there), from command-line flags to SQLite.
 
 A first install of 200 packages from a registry on the same computer takes 52 ms. Bun, the next fastest of the six others we measured, takes 211 ms. [How packages work and all results](docs/packages.md)
 
-## What is missing
-
-Some features you may know from Rust are missing. [The full list](docs/guide.md#scope-and-limits)
-
 ## Learn more
 
+- [What is missing](docs/guide.md#scope-and-limits) compared with Rust
 - [Language summary](skills/clack/SKILL.md), also written for coding agents
 - [How the compiler works](docs/ARCHITECTURE.md)
 - [Clack and Rattle](docs/RATTLE_COMPARISON.md), the language it is based on
@@ -106,8 +103,7 @@ Some features you may know from Rust are missing. [The full list](docs/guide.md#
 ## Privacy
 
 - Clack has no telemetry, and your source code never leaves your computer.
-- It only uses the network to get packages that your project uses. `--offline` forbids that too.
-- Building, testing and proving happen on your computer, without an AI model.
+- It only uses the network to get packages that your project uses.
 - Build results and packages are kept in one cache folder you can empty at any time.
 - [PRIVACY.md](PRIVACY.md) has the details.
 
