@@ -4453,7 +4453,7 @@ ClackString clack_io_read_stdin(void) {
 
 /* As in Rust, SIGPIPE is ignored from the start, and a write to a pipe that nobody reads gives an error. What `println!` writes has nobody to
  * give it to: there the signal ends the program after all, so that `program | head -1` comes to an end, unless it was ignored before. */
-#ifdef CLACK_OS_WINDOWS
+#if defined(CLACK_OS_WINDOWS) || defined(__wasm__)
 static void nobody_reads(FILE *f) { (void)f; }
 static void ignore_sigpipe(void) {}
 #else
