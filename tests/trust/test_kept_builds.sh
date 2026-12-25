@@ -61,4 +61,9 @@ if [ "$(uname)" = Darwin ]; then
     dwarfdump --lookup "$at" x.dSYM | grep -q "x.cl" || fail "no line for an address"
     dwarfdump --debug-aranges x.dSYM | grep -q "Address Range Header" || fail "no table of addresses: lldb needs it"
 fi
+# A C compiler that does not take an option meant for speed only: the program is built without it, and nothing is said.
+printf '#!/bin/sh\nfor a in "$@"; do case "$a" in -misched-cluster=0) echo "unknown option" >&2; exit 1;; esac; done\nexec %s "$@"\n' "$(command -v "${CC:-cc}")" > "$W/old-cc"; chmod +x "$W/old-cc"
+printf 'fn main() { println!("{}", 6 * 7); }\n' > "$W/plain.cl"
+CC="$W/old-cc" CLACK_CACHE_DIR="$W/old-cache" "$CLACK" build --release -o "$W/plain" "$W/plain.cl" 2> "$W/err" || { cat "$W/err"; echo "FAIL an older clang"; exit 1; }
+[ "$("$W/plain")" = 42 ] && [ ! -s "$W/err" ] || { cat "$W/err"; echo "FAIL an older clang is heard of"; exit 1; }
 echo "kept builds OK"
