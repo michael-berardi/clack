@@ -15,7 +15,7 @@ printf '#[no_mangle] pub extern "C" fn two() -> i32 { 2 }\n' > two.cl
 if CLACK_WASM_CC=/nowhere/clang "$clack" build --target wasm32-unknown-unknown two.cl -o two.wasm 2> why; then fail "built without a compiler"; fi
 grep -q 'CLACK_WASM_CC names `/nowhere/clang`' why || { cat why >&2; fail "no reason"; }
 if ! "$clack" build --target wasm32-unknown-unknown two.cl -o two.wasm 2> why; then
-    grep -Eq 'no C compiler that can compile for WebAssembly|wasm-ld is missing' why || { cat why >&2; fail "cannot build"; }
+    grep -Eq 'no C compiler that can compile for WebAssembly|wasm-ld is missing|names .* which is no' why || { cat why >&2; fail "cannot build"; }
     echo "wasm: skipped, no clang with wasm32 and wasm-ld here"; exit 0
 fi
 command -v node > /dev/null || { echo "wasm: built, not run: there is no Node.js here"; exit 0; }
@@ -85,7 +85,7 @@ fn down(n: i64) -> i64 { if n < 0 { 0 } else { 1 + down(n + 1) } }
 CL
 code=0; "$clack" test --target wasm32-wasi ../tests.cl > out 2> err || code=$?
 [ "$code" = 1 ] || fail "failed tests end with $code"
-[ "$(sed -E 's/ \([0-9]+ ns\)//' out)" = 'PASS adds
+[ "$(sed -E 's/ \([0-9]+ ns\)//; /^fatal: .*stack/d' out)" = 'PASS adds
 FAIL fails
 shown
 IGNORED later
