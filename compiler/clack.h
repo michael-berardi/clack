@@ -485,7 +485,6 @@ struct Expr {
     bool lends_dyn : 1;    /* generic.c: a `&mut dyn T` lent once more, as `&mut *x`: what it refers to, and not the variable */
     bool in_pointer : 1;   /* generic.c: the `b.v` of the `b.v[0]` that a Box, an Arc or a guard stands for: no part to be lent or taken for itself */
     bool apart : 1;        /* generic.c: a block around what has the `.await`, until the types are known */
-    bool in_pointer : 1;   /* generic.c: the `b.v` of the `b.v[0]` that a Box, an Arc or a guard stands for: no part to be lent or taken for itself */
     /* Literal / Ident / Path */
     int64_t int_val;
     double float_val;
