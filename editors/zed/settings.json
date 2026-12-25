@@ -1,0 +1,10 @@
+{
+  "file_types": { "Rust": ["clack", "cl", "rt"] },
+  "lsp": {
+    "rust-analyzer": {
+      "binary": { "path": "clack", "arguments": ["lsp"] }
+    }
+  },
+  "inlay_hints": { "enabled": true },
+  "semantic_tokens": "combined"
+}

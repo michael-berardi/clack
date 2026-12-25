@@ -39,7 +39,7 @@ typedef struct Wait {
     Env *env; T *ret; struct Kept *frame;    /* of a method with a closure, which is looked at once it is known what takes it */
     struct Wait *next;
 } Wait;
-typedef struct Work { Item *fn; T *self; struct Work *next; const Item *like; const Sub *by; } Work;
+typedef struct Work { Item *fn; T *self; struct Work *next, *from; const Item *like; const Sub *by; } Work;  /* `from`: what is being gone through where this is asked for */
 /* `dyn Trait` is an enum of all types that are given as one: the first in a Box, the second by `&`, the third by `&mut`. An `fn(A) -> B` is
  * the fourth: an enum of the functions, and closures without anything around them, that are given as one. */
 /* A closure that is a value: a struct of what it uses from around it, with one method, `call__`. A closure in a `let` that is only called
@@ -62,7 +62,7 @@ typedef struct {
     bool contract;                            /* `requires` or `ensures` is looked at */
     Impl **impls; int impl_count;
     Table by_method, by_trait;                /* lists of impls */
-    Work *first, *last;
+    Work *first, *last, *doing; int nested;
     Item *fn; T *self, *of_trait, *ret; Env *env; Wait *waits;
     T **trail; int trail_count; bool trailing; bool falling;  /* nothing more is said of a number: it is what one is without a type */
     T ***late; int late_count;                /* types that others still read as they are written: made plain at the very end */
@@ -1287,6 +1287,7 @@ static T *apply(G *g, Expr *e, Item *fn, Impl *im, Sub *up, T *self, int skip, T
 }
 static T *use_found(G *g, Expr *e, Found *f, int skip, T *want, Do what) {
     Sub *own; const char *who = source(f->fn);
+    if (clack_watch) clack_watch->calls(e->span, f->fn);
     if (f->trait && !f->im && resolve(f->self)->kind != TY_DYN) {
         T *t = named(g, f->trait->name, 0, NULL, NULL); t->args = f->sub->types; t->arg_count = f->sub->count;
         T *ret = apply(g, e, f->fn, NULL, f->sub, f->self, skip, want, who, &own);
@@ -1348,6 +1349,7 @@ static void pattern_in(G *g, Pattern *p, T *t, bool by_ref) {
     T *whole = resolve(t), *in = plain(t);
     bool seen = whole && whole->kind == TY_REF, mut = seen && whole->is_mut;
     constant_in(g, p, in);
+    if (clack_watch && (p->kind == PAT_IDENT || p->kind == PAT_AT)) clack_watch->type(p->span, t, p->name);
     if (p->kind == PAT_IDENT) { let_name(g, p->name, t); if (g->env && by_ref && eq(g->env->name, p->name)) g->env->plain = true; return; }
     if (p->kind == PAT_OR) { for (int i = 0; i < p->sub_count; ++i) pattern_in(g, p->subpats[i], t, by_ref); return; }
     if (p->kind == PAT_REF) { if (p->sub_count) pattern_in(g, p->subpats[0], seen ? whole->inner : t, false); return; }
@@ -3422,8 +3424,11 @@ static T *infer(G *g, Expr *e, T *want) {
     if (e->known) return e->known;
     apart(g, e); later_(g, e, want);
     if (want && (e->kind == EXPR_METHOD_CALL || e->kind == EXPR_IDENT) && kept_iterator(g, want) && g->fn && !in_library(g, g->fn)) { by_steps(g, e); if (e->known) return e->known; }
+    Span at = e->span;
     T *t = infer_any(g, e, want);
-    return e->known = t ? t : open(g, NULL);
+    if (!t) t = open(g, NULL);
+    if (clack_watch) clack_watch->type(at, t, NULL);
+    return e->known = t;
 }
 static bool wait_over(G *g, Wait *w) {
     T *of = resolve(w->of);
@@ -3721,7 +3726,7 @@ static Item *owner_impl(G *g, const char *type_name) {
     return *at;
 }
 static void work(G *g, Item *fn, T *self) {
-    Work *w = NEW(Work); *w = (Work){.fn = fn, .self = self};
+    Work *w = NEW(Work); *w = (Work){.fn = fn, .self = self, .from = g->doing};
     if (g->last) g->last->next = w; else g->first = w;
     g->last = w;
 }
@@ -3765,6 +3770,9 @@ static Item *fn_copy(G *g, Item *like, Sub *s, T *self, bool no_body, const char
     char *key = arena_strndup(g->a, b.data, b.len); sb_free(&b);
     Item *n = get(g, &g->made, key);
     if (n) return n;
+    /* Each closure is a type of its own, so `fn f(w: impl Fn()) { f(|| w()) }` never comes to its end, and no type in it gets large. */
+    int same_ = 0; for (Work *w = g->doing; w; w = w->from) same_ += w->like == like;
+    if (same_ > 64 || (same_ > 8 && ++g->nested > 2000)) { error(g, at, "CL3099", "a function that calls itself with a new type each time", fmt(g, "There is no end to the copies of `%s`. Take a `&dyn Fn()`, or another type that stays the same.", source(like))); return NULL; }
     if (!top) { top = NEW(Sub); top->self = self; }
     n = NEW(Item); *n = *like; *slot(g, &g->made, key, true) = n;
     bool method = self && nominal(g, self) && !in_box(like);
@@ -4247,6 +4255,7 @@ static void lends_dyn(Expr *e) { e->lends_dyn = e->args[0]->lends_dyn = true; }
 static Item *dyn_item(G *g, Dyn *d, int way);
 /* The receiver as an argument: `&x` or `*x`, as `self` asks for. */
 static Expr *as_self(G *g, Expr *e, T *is, Item *fn) {
+    if (!fn->param_count) return e;  /* it has no `self`, though its trait does: that is an error already */
     int have = refs(is), want = refs(fn->params[0].type); T *to = resolve(fn->params[0].type);
     for (; have < want; ++have) { bool mut = to->kind == TY_REF && to->is_mut; T *in = e->known; e = unary(g, TOK_AMP, mut, e); if (in && have + 1 == want) e->known = ref(g, in, mut); }
     for (; have > want; --have) e = unary(g, TOK_STAR, false, e);
@@ -4599,8 +4608,8 @@ static void dispatch(G *g) {
 }
 static void drain(G *g) {
     for (;;) {
-        while (g->first && g->d->error_count < 200) { Work *w = g->first; g->first = w->next; if (!g->first) g->last = NULL; if (w->fn->body) { g->like = w->like; g->by = w->by; function(g, w->fn, w->self); g->like = NULL; } }
-        g->first = g->last = NULL;
+        while (g->first && g->d->error_count < 200) { Work *w = g->first; g->first = w->next; g->doing = w; if (!g->first) g->last = NULL; if (w->fn->body) { g->like = w->like; g->by = w->by; function(g, w->fn, w->self); g->like = NULL; } }
+        g->first = g->last = g->doing = NULL;
         if (g->d->error_count || (!needed(g) && !g->first)) return;
     }
 }

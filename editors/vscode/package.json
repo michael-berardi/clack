@@ -1,0 +1,31 @@
+{
+  "name": "clack",
+  "displayName": "Clack",
+  "description": "Clack: errors and proofs as you type, completion, hover, rename, formatting",
+  "version": "0.1.0",
+  "publisher": "clack",
+  "license": "Apache-2.0",
+  "private": true,
+  "engines": { "vscode": "^1.82.0" },
+  "categories": ["Programming Languages", "Formatters"],
+  "main": "./extension.js",
+  "activationEvents": ["workspaceContains:clack.toml"],
+  "contributes": {
+    "languages": [
+      { "id": "clack", "aliases": ["Clack"], "extensions": [".clack", ".cl", ".rt"], "configuration": "./language-configuration.json" }
+    ],
+    "grammars": [
+      { "language": "clack", "scopeName": "source.clack", "path": "./syntaxes/clack.tmLanguage.json" }
+    ],
+    "commands": [
+      { "command": "clack.restart", "title": "Clack: Restart Language Server" }
+    ],
+    "configuration": {
+      "title": "Clack",
+      "properties": {
+        "clack.path": { "type": "string", "default": "clack", "scope": "machine-overridable", "description": "The clack program to start." }
+      }
+    }
+  },
+  "dependencies": { "vscode-languageclient": "9.0.1" }
+}

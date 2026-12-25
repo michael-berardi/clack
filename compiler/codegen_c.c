@@ -3732,13 +3732,17 @@ static bool written_refs(CG *g,TypeExpr *t,int deep) {
     return has_refs(g,type(g,t),deep);
 }
 static bool field_refs(CG *g,StructField *f,int n,int deep) { for (int i=0;i<n;i++) if (written_refs(g,f[i].type,deep+1)) return true; return false; }
+static bool parts_have_refs(CG *g,Text t,int deep);
 static bool has_refs(CG *g,Text t,int deep) {
     static _Thread_local Text in[34];  /* what is being looked into: a type that holds itself adds nothing by that */
     if (!t || deep>32) return true;
     if (strchr(t,'&')) return true;
     if (eq(t,"Json")) return !g->json_aside;
     for (int i=0;i<deep;i++) if (in[i] && eq(in[i],t)) return false;
-    in[deep]=t;
+    in[deep]=t; bool r=parts_have_refs(g,t,deep); in[deep]=NULL;  /* a level may be left out: what an earlier question put there must not answer this one */
+    return r;
+}
+static bool parts_have_refs(CG *g,Text t,int deep) {
     if (strchr(t,'<')) { for (int i=0;arg(g,t,i);i++) if (has_refs(g,arg(g,t,i),deep+1)) return true; return false; }
     Item *it=user_type(g,t); if (!it) return false;
     if (field_refs(g,it->fields,it->field_count,deep)) return true;

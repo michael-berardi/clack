@@ -3600,6 +3600,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     if (abstract && !diags->error_count) {
         const GenericHost host={&s,generic_fn,generic_const,generic_c,generic_use,s.aliases};
         s.settled=s.named=true; clack_generics(arena,ss,out_prog,&host,diags);
+        if (clack_watch && !diags->error_count) clack_watch->all(ss,out_prog);
         s.settled=s.named=false; memset(s.lookups,0,sizeof(s.lookups)); s.indexes=NULL; s.methods=NULL; s.known=NULL; s.known_hash=NULL; s.known_cap=s.known_count=0;  /* the program is another one now */
         s.fn=NULL; s.self=NULL; s.env=NULL;
     }

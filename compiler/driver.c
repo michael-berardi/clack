@@ -459,7 +459,7 @@ static void configure(Build *b) {
     char cwd[PATH_CAP];
     if (*root != '/' && !(*root && root[1] == ':') && clack_cwd(cwd, sizeof(cwd))) root = eq(root, ".") ? arena_strdup(&b->arena, cwd) : join(&b->arena, cwd, root);
     clack_cfg = (ClackCfg){.target = b->target, .features = on, .pkg_name = p->name, .pkg_version = p->release_version ? p->release_version : "0.0.0",
-                           .pkg_dir = root, .test = r->test_mode, .given = r->contracts, .release = r->release, .whole = b->whole};
+                           .pkg_dir = root, .test = r->test_mode, .given = r->contracts, .release = r->release, .whole = b->whole || r->whole};
 }
 
 static bool analyze_as_written(Build *b) {
@@ -1471,7 +1471,7 @@ static int check_impl(const BuildRequest *req, bool again) {
     if (!b.target) { complain("unsupported target (see clack doctor)", req->target); goto done; }
     if (!load_project(&b.arena, &b.project, req, b.target) || !load_packages(&b.arena, &b.project, req, b.target, &b.ss)) goto done;
     b.output = artifact_path(&b.arena, req, &b.project, b.target);
-    bool keeps = sliced(&b, again, &answer);
+    bool keeps = !req->seen && sliced(&b, again, &answer);  /* the language server wants to know about all of it */
     if (keeps && answer == SLICE_SAME) ok = true;
     else {
         ok = analyze(&b) && distinct_outputs(&b) && generate(&b);
@@ -1487,7 +1487,10 @@ static int check_impl(const BuildRequest *req, bool again) {
         else fprintf(stderr, "clack: checked %d of %d functions, the others are as they were\n", n, all);
     }
 done:
-    if (!whole && !more) {
+    if (req->seen) {
+        ClackSeen all = {&b.ss, &b.sema, &b.mir, &b.proofs, &b.diags, &b.project.uses, ok};
+        req->seen(req->seen_at, &all);
+    } else if (!whole && !more) {
         if (req->json_diag) {
             if (!ok && !b.diags.error_count) diag_add(&b.diags, DIAG_ERROR, "E0001", (Span){0}, "build failed", "see driver messages on stderr");
             diag_print_json(&b.diags, &b.ss, stdout);
@@ -1994,6 +1997,22 @@ static int format_file(const char *path, bool check_only) {
     sourceset_free(&ss);
     arena_free(&a);
     return rc;
+}
+
+const char *clack_entry_of(Arena *a, const char *root) {
+    Project p = {0}; BuildRequest r = {.input_path = root};
+    return load_project(a, &p, &r, clack_default_target()) ? p.entry : NULL;
+}
+/* The same for a text that an editor has. */
+bool clack_format_text(const char *path, const char *text, size_t len, StrBuf *out) {
+    SourceSet ss;
+    DiagList dl;
+    Arena a;
+    arena_init(&a); sourceset_init(&ss); diag_init(&dl);
+    int id = sourceset_add_memory(&ss, path, text, len);
+    bool ok = id >= 0 && format_source(&a, &ss.files[id], out, &dl);
+    diag_free(&dl); sourceset_free(&ss); arena_free(&a);
+    return ok;
 }
 
 typedef int (*VisitSource)(const char *, bool);

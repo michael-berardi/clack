@@ -11,6 +11,7 @@ static void help(FILE *out) {
           "  test | bench      Build and run the test or benchmark harness\n"
           "  check | verify    Analyze without linking; verify reports proof status\n"
           "  fmt [--check]     Format sources or check their formatting\n"
+          "  lsp               Language server for editors, over standard input and output\n"
           "  doctor            Inspect the native toolchain and cache\n"
           "  cache [stats|gc]  Inspect or clear cached artifacts\n"
           "  migrate           Import a Rust or Rattle file or Cargo project\n\n"
@@ -84,6 +85,7 @@ int main(int argc, char **argv) {
             return clack_cmd_run(&req);
         }
     }
+    if (eq(argv[1], "lsp")) return clack_cmd_lsp(argc - 2, argv + 2);
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i];
         if (eq(a, "--help") || eq(a, "-h")) { help(stdout); return 0; }

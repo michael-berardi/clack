@@ -1148,6 +1148,11 @@ bool clack_cas_use(void);  /* until clack_cas_leave() nothing is removed from th
 void clack_cas_leave(void);
 
 /* ---- Driver & CLI ---- */
+/* What a check has found out, while all of it is still there. `diags` has what `clack check` would print. */
+typedef struct ClackSeen {
+    const SourceSet *ss; const SemaProgram *sema; const MirProgram *mir; const VerifyReport *proofs; const DiagList *diags;
+    const struct PackageSet *packages; bool ok;
+} ClackSeen;
 typedef struct BuildRequest {
     const char *input_path;      /* .cl/.rt/.rs file or project directory */
     const char *output_path;     /* explicit -o path or NULL */
@@ -1174,6 +1179,9 @@ typedef struct BuildRequest {
     struct TestRun *tests;       /* testrun.h: which tests there are, and which have to be run */
     int run_argc;
     char **run_argv;
+    void (*seen)(void *at, const ClackSeen *);  /* a check for the language server: told instead of printed */
+    void *seen_at;
+    bool whole;                  /* go through the stage that knows all types, whatever the program looks like */
 } BuildRequest;
 
 int clack_cmd_new(const char *name);
@@ -1189,5 +1197,16 @@ int clack_cmd_fmt(const char *path, bool check_only);
 int clack_cmd_doctor(bool json_out);
 int clack_cmd_cache(const char *subcmd, bool json_out);
 int clack_cmd_migrate(const char *path);
+
+/* ---- Language server (lsp*.c) ---- */
+/* Told of the type of every expression and name, and of the function every call means, as generic.c finds them. NULL in every other command. */
+typedef struct ClackWatch { void (*type)(Span at, const TypeExpr *type, const char *name); void (*calls)(Span at, const Item *fn); void (*all)(const SourceSet *ss, const SemaProgram *sema); } ClackWatch;  /* `all`: that was the last of them, and none was an error */
+extern const ClackWatch *clack_watch;
+/* The text of a file as an editor has it, not saved yet; NULL for any other file. */
+extern const char *(*clack_unsaved)(const char *path, size_t *len);
+/* Where the program of a folder begins; NULL if its clack.toml does not say it in a way that can be read. */
+const char *clack_entry_of(Arena *a, const char *root);
+bool clack_format_text(const char *path, const char *text, size_t len, StrBuf *out);
+int clack_cmd_lsp(int argc, char **argv);
 
 #endif /* CLACK_H */
