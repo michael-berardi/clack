@@ -1,0 +1,47 @@
+"/" parent=None name=None stem=None ext=None abs=false
+"" parent=None name=None stem=None ext=None abs=false
+"." parent=Some("") name=None stem=None ext=None abs=false
+".." parent=Some("") name=None stem=None ext=None abs=false
+"a" parent=Some("") name=Some("a") stem=Some("a") ext=None abs=false
+"a/" parent=Some("") name=Some("a") stem=Some("a") ext=None abs=false
+"a//b" parent=Some("a") name=Some("b") stem=Some("b") ext=None abs=false
+"/usr/lib/x.tar.gz" parent=Some("/usr/lib") name=Some("x.tar.gz") stem=Some("x.tar") ext=Some("gz") abs=false
+"a/.." parent=Some("a") name=None stem=None ext=None abs=false
+".hidden" parent=Some("") name=Some(".hidden") stem=Some(".hidden") ext=None abs=false
+"x." parent=Some("") name=Some("x.") stem=Some("x") ext=Some("") abs=false
+"/a/./b" parent=Some("/a") name=Some("b") stem=Some("b") ext=None abs=false
+/srv/data\logs\today.log
+/srv/data\logs\today.txt
+/srv/data\logs\other
+true
+/srv/data\logs
+/etc
+Ok("logs\\a.log")
+true
+true false
+true false
+/srv/data\logs\a.gz
+/srv/data\logs\b
+root
+part a
+up
+part b
+part c
+true
+true
+/opt/app\bin/x None
+"/x" Some("n")
+Some("/srv/data\\logs") 3
+5 2
+name a.log
+log
+a log
+["a", "a/z", "a-b", "b"]
+/srv/data\logs\a.log
+20
+"/srv/data\\logs\\a.log" 20
+/a/b/c
+/a/b
+/a
+/
+a\b\c

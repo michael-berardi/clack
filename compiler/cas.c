@@ -131,6 +131,10 @@ int clack_spawn(const char *const *args, StrBuf *capture, int err, bool verbose)
     fflush(NULL);
     char buf[8192];
 #ifdef _WIN32
+    /* A program that starts gets every handle that may be passed on: one at a time, or it would hold the pipe of another open. */
+    static SRWLOCK starting = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&starting);
+    bool started = false;
     StrBuf cmd;
     sb_init(&cmd);
     for (int i = 0; args[i]; ++i) win_arg(&cmd, args[i]);
@@ -147,10 +151,13 @@ int clack_spawn(const char *const *args, StrBuf *capture, int err, bool verbose)
         si.hStdOutput = wr;
         si.hStdError = err == 1 ? wr : err ? NULL : GetStdHandle(STD_ERROR_HANDLE);
     }
-    if (CreateProcessA(NULL, cmd.data, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+    started = CreateProcessA(NULL, cmd.data, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    if (wr) CloseHandle(wr);
+    wr = NULL;
+    ReleaseSRWLockExclusive(&starting);
+    if (started) {
         if (capture) {
             DWORD n;
-            CloseHandle(wr); wr = NULL;
             while (ReadFile(rd, buf, sizeof(buf), &n, NULL) && n) sb_push_len(capture, buf, n);
         }
         WaitForSingleObject(pi.hProcess, INFINITE);
@@ -158,9 +165,8 @@ int clack_spawn(const char *const *args, StrBuf *capture, int err, bool verbose)
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
-done:
+    if (0) { done: if (wr) CloseHandle(wr); ReleaseSRWLockExclusive(&starting); }
     if (rd) CloseHandle(rd);
-    if (wr) CloseHandle(wr);
     sb_free(&cmd);
     return (int)status;
 #else
@@ -203,10 +209,24 @@ bool clack_cwd(char *out, size_t cap) {
 #endif
 }
 
+#ifdef _WIN32
+typedef struct { const char *const *const *args; int n; StrBuf *said; int *status; bool verbose; volatile LONG next; } Batch;
+static DWORD WINAPI batch_worker(void *x) {
+    Batch *b = x;
+    for (int i; (i = (int)InterlockedIncrement(&b->next) - 1) < b->n;) b->status[i] = clack_spawn(b->args[i], &b->said[i], 1, b->verbose);
+    return 0;
+}
+#endif
 /* Several programs side by side, as many as there are processors, with what each prints and how it ends. */
 void clack_spawn_all(const char *const *const *args, int n, StrBuf *said, int *status, bool verbose) {
 #ifdef _WIN32
-    for (int i = 0; i < n; ++i) status[i] = clack_spawn(args[i], &said[i], 1, verbose);
+    SYSTEM_INFO cpu; GetSystemInfo(&cpu);
+    Batch b = {args, n, said, status, verbose, 0};
+    HANDLE others[63]; DWORD k = 0, most = cpu.dwNumberOfProcessors > 64 ? 64 : cpu.dwNumberOfProcessors;
+    while (k + 1 < most && (int)k + 1 < n && (others[k] = CreateThread(NULL, 0, batch_worker, &b, 0, NULL))) ++k;
+    batch_worker(&b);
+    if (k) WaitForMultipleObjects(k, others, TRUE, INFINITE);
+    while (k) CloseHandle(others[--k]);
 #else
     if (n == 1) { status[0] = clack_spawn(args[0], &said[0], 1, verbose); return; }
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
@@ -690,10 +710,11 @@ static bool is_embedded(const char *leaf, const char *text, size_t len) {
     return in && n == len && !memcmp(in, text, n);
 }
 /* The object inside the compiler for a source, when it was made from these very bytes and works on this machine. */
+static bool windows_embedded(void);
 static const uint8_t *prebuilt(const char *stem, const char *src, size_t slen, const char *hdr, size_t hlen, const char *target, size_t *len) {
     char c[64], o[64];
     snprintf(c, sizeof(c), "clack_%s.c", stem); snprintf(o, sizeof(o), "clack_%s.o", stem);
-    return !strcmp(target, clack_default_target()) && clack_embedded_fits() && is_embedded(c, src, slen) && is_embedded("clack_rt.h", hdr, hlen) ? clack_embedded(o, len) : NULL;
+    return !strcmp(target, clack_default_target()) && clack_embedded_fits() && is_embedded(c, src, slen) && is_embedded("clack_rt.h", hdr, hlen) && (!strstr(target, "windows") || windows_embedded()) ? clack_embedded(o, len) : NULL;
 }
 
 /* The core and the modules that a program needs, from inside the compiler. 0 when the runtime beside the compiler is not the
@@ -818,8 +839,12 @@ static const char *runtime_dir_stem(const char *name) {
 }
 
 /* What the sources include besides, for Windows alone. */
-static const char *const win_headers[] = {"clack_win.h", "clack_win_rt.h", "clack_win_std.h"};
+static const char *const win_headers[] = {"clack_win.h", "clack_win_rt.h", "clack_win_std.h", "clack_win_http.h"};
 enum { WIN_HEADERS = sizeof(win_headers) / sizeof(*win_headers) };
+static bool windows_embedded(void) {
+    for (int i = 0; i < WIN_HEADERS; ++i) { size_t len = 0; const char *text = runtime_text(win_headers[i], &len); if (!text || !is_embedded(win_headers[i], text, len)) return false; }
+    return true;
+}
 
 /* Compile exactly the bytes hashed, including the header. Publish both as one
  * directory. Generated code includes that same header, never a fresh read.

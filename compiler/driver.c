@@ -710,7 +710,7 @@ static int link_inputs(Build *b, const char **argv, int n, bool mods, bool darwi
         argv[n++] = p->frameworks.v[k];
     }
     bool sim = b->mods & CLACK_RT_MOD_SIM, http = b->mods & CLACK_RT_MOD_HTTP, net = b->mods & CLACK_RT_MOD_NET, thread = b->mods & CLACK_RT_MOD_THREAD, ml = b->mods & CLACK_RT_MOD_ML;
-    if (http) argv[n++] = msvc_abi ? "libcurl.lib" : "-lcurl";
+    if (http) argv[n++] = !windows ? "-lcurl" : msvc_abi ? "winhttp.lib" : "-lwinhttp";
     if (windows && !msvc_abi) {
         /* What the runtime calls of the system; the linker takes only what is used. */
         argv[n++] = "-lws2_32"; argv[n++] = "-lbcrypt"; argv[n++] = "-lwinpthread";

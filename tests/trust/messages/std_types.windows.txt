@@ -1,0 +1,46 @@
+<called `Result::unwrap()` on an `Err` value: "a\"b">
+<no config: Worse { code: 3 }>
+<called `Result::unwrap()` on an `Err` value: Bad("q")>
+<called `Result::unwrap_err()` on an `Ok` value: 4>
+<should fail: 4>
+<called `Option::unwrap()` on a `None` value>
+<a thing>
+<dyn 3>
+<assertion `left == right` failed
+  left: 2
+ right: 3>
+<assertion `left == right` failed: sum of 7
+  left: 2
+ right: 3>
+<assertion `left != right` failed
+  left: "a"
+ right: "a">
+<assertion `left != right` failed: same
+  left: "a"
+ right: "a">
+<assertion `left == right` failed
+  left: P { x: 1, y: 2.0 }
+ right: P { x: 1, y: 3.5 }>
+<assertion `left == right` failed
+  left: [Some(1)]
+ right: [None]>
+<assertion failed: a == b>
+<assertion failed: v.iter().any(|x| *x > 3) && !v.is_empty()>
+<len 2>
+<plain>
+<assertion failed: matches!(a, Some("x") | Some("y"))>
+<assertion `left == right` failed
+  left: "x"
+ right: "y">
+<called `Result::unwrap()` on an `Err` value: ParseIntError { kind: InvalidDigit }>
+<called `Result::unwrap()` on an `Err` value: "boxed">
+<called `Result::unwrap()` on an `Err` value: Os { code: 3, kind: NotFound, message: "The system cannot find the path specified." }>
+<internal error: entered unreachable code>
+<internal error: entered unreachable code: x 1>
+<not yet implemented>
+<not implemented: later>
+<explicit panic>
+<assertion `left == right` failed
+  left: [97, 98]
+ right: [97, 99]>
+<called `Result::unwrap()` on an `Err` value: ()>

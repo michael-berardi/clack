@@ -5,13 +5,16 @@
 #include "clack.h"
 #include "linker.h"
 
-#if defined(CLACK_EMBED) && defined(__GNUC__) && !defined(_WIN32)
+#if defined(CLACK_EMBED) && defined(__GNUC__)
 #ifdef __GLIBC__
 #include <gnu/libc-version.h>
 #endif
 #ifdef __APPLE__
 #define SECTION ".section __TEXT,__const\n"
 #define NAME(s) "_" #s
+#elif defined(_WIN32)
+#define SECTION ".section .rdata,\"dr\"\n"
+#define NAME(s) #s
 #else
 #define SECTION ".section .rodata\n"
 #define NAME(s) #s
@@ -28,12 +31,12 @@
 #define UNIT(s) FILE_IN(clack_in_##s##_c, CLACK_EMBED "/clack_" #s ".c") FILE_IN(clack_in_##s##_made, CLACK_EMBED "/" MADE(s))
 FILE_IN(clack_in_header, CLACK_EMBED "/clack_rt.h")
 FILE_IN(clack_in_wasm_h, CLACK_EMBED "/clack_wasm.h") FILE_IN(clack_in_wasm_c, CLACK_EMBED "/clack_wasm.c") FILE_IN(clack_in_wasm_tasks, CLACK_EMBED "/clack_wasm_tasks.h")
-FILE_IN(clack_in_win_h, CLACK_EMBED "/clack_win.h") FILE_IN(clack_in_win_rt, CLACK_EMBED "/clack_win_rt.h") FILE_IN(clack_in_win_std, CLACK_EMBED "/clack_win_std.h")
+FILE_IN(clack_in_win_h, CLACK_EMBED "/clack_win.h") FILE_IN(clack_in_win_rt, CLACK_EMBED "/clack_win_rt.h") FILE_IN(clack_in_win_std, CLACK_EMBED "/clack_win_std.h") FILE_IN(clack_in_win_http, CLACK_EMBED "/clack_win_http.h")
 UNIT(rt) UNIT(sim) UNIT(http) UNIT(net) UNIT(thread) UNIT(ml) UNIT(std) UNIT(check)
 #define ROWS(s) {"clack_" #s ".c", clack_in_##s##_c, clack_in_##s##_c_end}, {MADE(s), clack_in_##s##_made, clack_in_##s##_made_end}
 static const struct { const char *name; const uint8_t *from, *to; } files[] = {
     {"clack_rt.h", clack_in_header, clack_in_header_end}, {"clack_wasm.h", clack_in_wasm_h, clack_in_wasm_h_end}, {"clack_wasm.c", clack_in_wasm_c, clack_in_wasm_c_end}, {"clack_wasm_tasks.h", clack_in_wasm_tasks, clack_in_wasm_tasks_end},
-    {"clack_win.h", clack_in_win_h, clack_in_win_h_end}, {"clack_win_rt.h", clack_in_win_rt, clack_in_win_rt_end}, {"clack_win_std.h", clack_in_win_std, clack_in_win_std_end}, ROWS(rt), ROWS(sim), ROWS(http), ROWS(net), ROWS(thread), ROWS(ml), ROWS(std), ROWS(check)
+    {"clack_win.h", clack_in_win_h, clack_in_win_h_end}, {"clack_win_rt.h", clack_in_win_rt, clack_in_win_rt_end}, {"clack_win_std.h", clack_in_win_std, clack_in_win_std_end}, {"clack_win_http.h", clack_in_win_http, clack_in_win_http_end}, ROWS(rt), ROWS(sim), ROWS(http), ROWS(net), ROWS(thread), ROWS(ml), ROWS(std), ROWS(check)
 };
 
 const uint8_t *clack_embedded(const char *name, size_t *len) {
@@ -59,7 +62,7 @@ const uint8_t *clack_embedded(const char *name, size_t *len) {
 }
 
 bool clack_embedded_fits(void) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     return true;
 #elif defined(__GLIBC__)
     /* An object may need a function that an older C library does not have. */

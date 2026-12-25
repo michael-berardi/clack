@@ -2549,7 +2549,7 @@ static inline const char *json_copy_name(ClackJsonArena *a, const char *s, size_
 }
 static inline uint32_t json_key_new(ClackJsonArena *a, JsonKey is) {
     if (a->named == a->names_room) { a->names_room = a->names_room ? a->names_room * 2 : 32; a->names = clack_realloc(a->names, a->names_room * sizeof is); }
-    REQUIRE(a->named < JSON_NAMES, "too many names in JSON");  /* those that call it have looked */
+    REQUIRE(a->named != JSON_NAMES, "too many names in JSON");  /* those that call it have looked */
     a->names[a->named] = is; return a->named++;
 }
 /* The same, where 16 bytes can be read at s. */
@@ -4964,14 +4964,19 @@ ClackString clack_fs_canonicalize(ClackString path) {
 /* Environment. argv is borrowed for the lifetime of the program. */
 static int rt_argc;
 static char **rt_argv;
+#ifdef CLACK_OS_WINDOWS
+static int win_argc;
+static char **win_argv;
+#endif
 
 void clack_rt_init(int argc, char **argv) {
     rt_argc = argv ? argc : 0;
     rt_argv = argv;
     ignore_sigpipe();
 #ifdef CLACK_OS_WINDOWS
+    if (clack_win_main) { rt_argc = win_argc; rt_argv = win_argv; return; }  /* something ran before `main` */
     clack_win_main = GetCurrentThreadId();
-    rt_argv = win_arguments(&rt_argc);
+    rt_argv = win_argv = win_arguments(&rt_argc); win_argc = rt_argc;
     console_begin();
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
@@ -4980,10 +4985,10 @@ void clack_rt_init(int argc, char **argv) {
 }
 
 void clack_rt_early(int argc, char **argv) {
-#if defined(__APPLE__) || defined(__GLIBC__)
+#if defined(__APPLE__) || defined(__GLIBC__) || defined(CLACK_OS_WINDOWS)
     clack_rt_init(argc, argv);
 #else
-    (void)argc; (void)argv;  /* only these two give them to what runs before main */
+    (void)argc; (void)argv;  /* only these give them to what runs before main */
 #endif
 }
 
