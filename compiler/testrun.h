@@ -141,7 +141,7 @@ static void tests_found(Build *b, TestRun *t) {
     const char *parts[] = {b->compiler_sha, b->target, b->cc, b->version, b->quick ? b->quick : "", b->quick_version, p->name, r->features ? r->features : ""};
     for (size_t i = 0; i < COUNT(parts); ++i) key_part(&salt, parts[i]);
     clack_cc_env_key(&salt);
-    clack_runtime_key(&salt);
+    clack_runtime_key(&salt, b->target);
     sb_printf(&salt, "%d%d%d:", r->contracts, r->release, r->verify_strict);
     const char *root = getenv("CLACK_ROOT_DIR");
     if (root && *root) for (int i = -2; i < CLACK_RT_MOD_COUNT; ++i) {  /* a runtime that is not the one in the compiler */

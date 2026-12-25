@@ -26,16 +26,15 @@
 #define CLACK_ML_X86 1
 #endif
 
+#include <pthread.h>
 #ifndef CLACK_OS_WINDOWS
 #include <errno.h>
 #include <fcntl.h>
-#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #else
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "clack_win.h"
 #endif
 
 /* =========================================================================
@@ -593,16 +592,16 @@ typedef struct {
 } ClackMmapSlot;
 
 static ClackMmapSlot g_mmaps[CLACK_MAX_MMAPS];
-#ifndef CLACK_OS_WINDOWS
 static pthread_mutex_t g_mmap_mu = PTHREAD_MUTEX_INITIALIZER;
-#endif
 
 int64_t clack_fs_mmap_open(ClackString path) {
     ClackCStr path_c;
     if (!path.len || !clack_cstr_open(&path_c, path)) return -1;
 #ifdef CLACK_OS_WINDOWS
-    HANDLE fh = CreateFileA(path_c.p, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     clack_cstr_close(&path_c);
+    wchar_t *name = win_path(path);
+    HANDLE fh = CreateFileW(name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    clack_free(name);
     if (fh == INVALID_HANDLE_VALUE) return -1;
     LARGE_INTEGER sz;
     if (!GetFileSizeEx(fh, &sz) || sz.QuadPart <= 0) { CloseHandle(fh); return -1; }
@@ -610,12 +609,15 @@ int64_t clack_fs_mmap_open(ClackString path) {
     if (!mh) { CloseHandle(fh); return -1; }
     void *view = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
     if (!view) { CloseHandle(mh); CloseHandle(fh); return -1; }
+    pthread_mutex_lock(&g_mmap_mu);
     for (int i = 0; i < CLACK_MAX_MMAPS; ++i) {
         if (!g_mmaps[i].active) {
             g_mmaps[i] = (ClackMmapSlot){true, false, 0, (const uint8_t *)view, (size_t)sz.QuadPart, fh, mh};
+            pthread_mutex_unlock(&g_mmap_mu);
             return (int64_t)(i + 1);
         }
     }
+    pthread_mutex_unlock(&g_mmap_mu);
     UnmapViewOfFile(view); CloseHandle(mh); CloseHandle(fh);
     return -1;
 #else
@@ -656,32 +658,24 @@ static void mmap_destroy_unlocked(ClackMmapSlot s) {
 
 static bool mmap_acquire(int64_t handle, const uint8_t **base_out, size_t *len_out) {
     if (handle < 1 || handle > CLACK_MAX_MMAPS) return false;
-#ifndef CLACK_OS_WINDOWS
     pthread_mutex_lock(&g_mmap_mu);
-#endif
     ClackMmapSlot *s = &g_mmaps[handle - 1];
     bool ok = s->active && !s->closing;
     if (ok) { ++s->refs; *base_out = s->base; *len_out = s->len; }
-#ifndef CLACK_OS_WINDOWS
     pthread_mutex_unlock(&g_mmap_mu);
-#endif
     return ok;
 }
 
 static void mmap_release(int64_t handle) {
     if (handle < 1 || handle > CLACK_MAX_MMAPS) return;
     ClackMmapSlot dead = {0};
-#ifndef CLACK_OS_WINDOWS
     pthread_mutex_lock(&g_mmap_mu);
-#endif
     ClackMmapSlot *s = &g_mmaps[handle - 1];
     if (s->active && s->refs > 0 && --s->refs == 0 && s->closing) {
         dead = *s;
         *s = (ClackMmapSlot){0};
     }
-#ifndef CLACK_OS_WINDOWS
     pthread_mutex_unlock(&g_mmap_mu);
-#endif
     mmap_destroy_unlocked(dead);
 }
 
@@ -798,9 +792,7 @@ bool clack_fs_mmap_lock(int64_t handle) {
 void clack_fs_mmap_close(int64_t handle) {
     if (handle < 1 || handle > CLACK_MAX_MMAPS) return;
     ClackMmapSlot dead = {0};
-#ifndef CLACK_OS_WINDOWS
     pthread_mutex_lock(&g_mmap_mu);
-#endif
     ClackMmapSlot *s = &g_mmaps[handle - 1];
     if (s->active) {
         s->closing = true;
@@ -809,9 +801,7 @@ void clack_fs_mmap_close(int64_t handle) {
             *s = (ClackMmapSlot){0};
         }
     }
-#ifndef CLACK_OS_WINDOWS
     pthread_mutex_unlock(&g_mmap_mu);
-#endif
     mmap_destroy_unlocked(dead);
 }
 
@@ -833,9 +823,7 @@ typedef struct {
 } ClackShmSlot;
 
 static ClackShmSlot g_shms[CLACK_MAX_SHM];
-#ifndef CLACK_OS_WINDOWS
 static pthread_mutex_t g_shm_mu = PTHREAD_MUTEX_INITIALIZER;
-#endif
 
 static int64_t shm_open_impl(ClackString name, int64_t size_bytes, bool create) {
     if (!name.data || !name.len || memchr(name.data, 0, name.len)) return -1;
@@ -853,12 +841,15 @@ static int64_t shm_open_impl(ClackString name, int64_t size_bytes, bool create) 
     if (!view) { CloseHandle(mh); return -1; }
     MEMORY_BASIC_INFORMATION mbi;
     size_t len = create ? (size_t)size_bytes : (VirtualQuery(view, &mbi, sizeof mbi) ? mbi.RegionSize : 0);
+    pthread_mutex_lock(&g_shm_mu);
     for (int i = 0; i < CLACK_MAX_SHM; ++i) {
         if (!g_shms[i].active) {
             g_shms[i] = (ClackShmSlot){true, (uint8_t *)view, len, mh};
+            pthread_mutex_unlock(&g_shm_mu);
             return (int64_t)(i + 1);
         }
     }
+    pthread_mutex_unlock(&g_shm_mu);
     UnmapViewOfFile(view); CloseHandle(mh);
     return -1;
 #else
@@ -913,23 +904,17 @@ int64_t clack_ipc_shm_open(ClackString name) {
 
 bool clack_ipc_shm_write(int64_t handle, int64_t offset, ClackVec data) {
     if (handle < 1 || handle > CLACK_MAX_SHM || offset < 0) return false;
-#ifndef CLACK_OS_WINDOWS
     pthread_mutex_lock(&g_shm_mu);
-#endif
     ClackShmSlot *s = &g_shms[handle - 1];
     bool ok = s->active && (size_t)offset <= s->len && data.len <= s->len - (size_t)offset;
     if (ok && data.len) memcpy(s->base + offset, data.data, data.len);
-#ifndef CLACK_OS_WINDOWS
     pthread_mutex_unlock(&g_shm_mu);
-#endif
     return ok;
 }
 
 ClackVec clack_ipc_shm_read(int64_t handle, int64_t offset, int64_t len) {
     if (handle < 1 || handle > CLACK_MAX_SHM || offset < 0 || len <= 0) return clack_vec_new(1);
-#ifndef CLACK_OS_WINDOWS
     pthread_mutex_lock(&g_shm_mu);
-#endif
     ClackShmSlot *s = &g_shms[handle - 1];
     bool ok = s->active && (size_t)offset <= s->len && (size_t)len <= s->len - (size_t)offset;
     ClackVec out = ok ? clack_vec_with_cap(1, (size_t)len) : clack_vec_new(1);
@@ -937,20 +922,20 @@ ClackVec clack_ipc_shm_read(int64_t handle, int64_t offset, int64_t len) {
         out.len = (size_t)len;
         memcpy(out.data, s->base + offset, (size_t)len);
     }
-#ifndef CLACK_OS_WINDOWS
     pthread_mutex_unlock(&g_shm_mu);
-#endif
     return out;
 }
 
 void clack_ipc_shm_close(int64_t handle) {
     if (handle < 1 || handle > CLACK_MAX_SHM) return;
 #ifdef CLACK_OS_WINDOWS
-    ClackShmSlot *s = &g_shms[handle - 1];
-    if (!s->active) return;
-    UnmapViewOfFile(s->base);
-    CloseHandle(s->map_h);
-    *s = (ClackShmSlot){0};
+    pthread_mutex_lock(&g_shm_mu);
+    ClackShmSlot s = g_shms[handle - 1];
+    g_shms[handle - 1] = (ClackShmSlot){0};
+    pthread_mutex_unlock(&g_shm_mu);
+    if (!s.active) return;
+    UnmapViewOfFile(s.base);
+    CloseHandle(s.map_h);
 #else
     pthread_mutex_lock(&g_shm_mu);
     ClackShmSlot s = g_shms[handle - 1];

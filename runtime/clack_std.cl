@@ -41,6 +41,7 @@ extern "C" {
     #[axiom] fn clack_std_fs_fstat(h: i64, out: &mut Vec<i64>) -> i64;
     #[axiom] fn clack_std_fs_read(p: &str, out: &mut Vec<u8>) -> i64;
     #[axiom] fn clack_std_fs_write(p: &str, b: &[u8]) -> i64;
+    #[axiom] fn clack_std_pure_path_root(p: &str) -> i64;
     #[axiom] fn clack_std_fs_mkdir(p: &str, mode: i64, all: bool) -> i64;
     #[axiom] fn clack_std_fs_remove(p: &str, what: i64) -> i64;
     #[axiom] fn clack_std_fs_two(a: &str, b: &str, what: i64) -> i64;
@@ -230,15 +231,15 @@ impl Path {
     pub fn with_extension<P: AsRef<OsStr>>(&self, name: P) -> Path { std__path(clack_std_pure_path_with(self.text__(), name.text__(), 1)) }
     pub fn set_extension<P: AsRef<OsStr>>(&mut self, name: P) -> bool {
         let ext = name.text__();
-        if ext.contains("/") { panic!("extension cannot contain path separators"); }
+        if ext.contains("/") || (cfg!(windows) && ext.contains("\\")) { panic!("extension cannot contain path separators"); }
         let mut ok = false;
         clack_std_pure_path_part(self.text__(), 1, &mut ok);
         if ok { *self = std__path(clack_std_pure_path_with(self.text__(), ext, 1)); }
         ok
     }
-    pub fn is_absolute(&self) -> bool { self.text__().starts_with("/") }
-    pub fn is_relative(&self) -> bool { !self.text__().starts_with("/") }
-    pub fn has_root(&self) -> bool { self.text__().starts_with("/") }
+    pub fn is_absolute(&self) -> bool { if cfg!(windows) { clack_std_pure_path_root(self.text__()) == 3 } else { self.text__().starts_with("/") } }
+    pub fn is_relative(&self) -> bool { !self.is_absolute() }
+    pub fn has_root(&self) -> bool { if cfg!(windows) { clack_std_pure_path_root(self.text__()) & 1 == 1 } else { self.text__().starts_with("/") } }
     pub fn starts_with<P: AsRef<Path>>(&self, other: P) -> bool { clack_std_pure_path_starts(self.text__(), other.text__()) }
     pub fn ends_with<P: AsRef<Path>>(&self, other: P) -> bool { clack_std_pure_path_ends(self.text__(), other.text__()) }
     #[fresh] pub fn strip_prefix<P: AsRef<Path>>(&self, other: P) -> Result<&Path, StripPrefixError> {
@@ -249,7 +250,8 @@ impl Path {
     pub fn components(&self) -> Vec<Component> {
         let mut out: Vec<Component> = Vec::new();
         for c in clack_std_pure_path_components(self.text__()) {
-            if c == "/" { out.push(Component::RootDir); }
+            if cfg!(windows) && out.is_empty() && clack_std_pure_path_root(self.text__()) >= 2 { out.push(Component::Prefix(std__prefix(c))); }
+            else if c == path__MAIN_SEPARATOR_STR { out.push(Component::RootDir); }
             else if c == "." { out.push(Component::CurDir); }
             else if c == ".." { out.push(Component::ParentDir); }
             else { out.push(Component::Normal(std__os(c.clone()))); }
@@ -303,7 +305,7 @@ impl Error for StripPrefixError {}
 impl Display for StripPrefixError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.show__()) } }
 impl Debug for StripPrefixError { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
 
-// What a path of Windows begins with; no path has it here.
+// What a path of Windows begins with; elsewhere no path has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Prefix { Verbatim(&OsStr), VerbatimUNC(&OsStr, &OsStr), VerbatimDisk(u8), DeviceNS(&OsStr), UNC(&OsStr, &OsStr), Disk(u8) }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -313,6 +315,19 @@ impl PrefixComponent {
     #[fresh] pub fn as_os_str(&self) -> &OsStr { std__os(self.raw.text__().to_string()) }
 }
 
+fn std__prefix(raw: &str) -> PrefixComponent {
+    let s = raw.replace("/", "\\");
+    let upper = |c: &str| c.as_bytes()[0].to_ascii_uppercase();
+    let two = |t: &str| match t.split_once("\\") { Some((a, b)) => (a.to_string(), b.to_string()), None => (t.to_string(), String::new()) };
+    let parsed = if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") { let (a, b) = two(rest); Prefix::VerbatimUNC(std__os(a), std__os(b)) }
+        else if let Some(rest) = s.strip_prefix("\\\\?\\") { if rest.len() == 2 && rest.ends_with(":") { Prefix::VerbatimDisk(upper(rest)) } else { Prefix::Verbatim(std__os(rest.to_string())) } }
+        else if let Some(rest) = s.strip_prefix("\\\\.\\") { Prefix::DeviceNS(std__os(rest.to_string())) }
+        else if let Some(rest) = s.strip_prefix("\\\\") { let (a, b) = two(rest); Prefix::UNC(std__os(a), std__os(b)) }
+        else { Prefix::Disk(upper(&s)) };
+    PrefixComponent { raw: std__os(raw.to_string()), parsed: parsed }
+}
+impl Prefix { pub fn is_verbatim(&self) -> bool { match self { Prefix::Verbatim(_) | Prefix::VerbatimUNC(_, _) | Prefix::VerbatimDisk(_) => true, _ => false } } }
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Component { Prefix(PrefixComponent), RootDir, CurDir, ParentDir, Normal(&OsStr) }
 
@@ -320,7 +335,7 @@ impl Component {
     #[fresh] pub fn as_os_str(&self) -> &OsStr {
         match self {
             Component::Prefix(p) => p.as_os_str(),
-            Component::RootDir => std__os("/".to_string()),
+            Component::RootDir => std__os(path__MAIN_SEPARATOR_STR.to_string()),
             Component::CurDir => std__os(".".to_string()),
             Component::ParentDir => std__os("..".to_string()),
             Component::Normal(name) => std__os(name.text__().to_string()),
@@ -328,8 +343,8 @@ impl Component {
     }
 }
 
-pub const path__MAIN_SEPARATOR: char = '/';
-pub const path__MAIN_SEPARATOR_STR: &str = "/";
+pub const path__MAIN_SEPARATOR: char = if cfg!(windows) { '\\' } else { '/' };
+pub const path__MAIN_SEPARATOR_STR: &str = if cfg!(windows) { "\\" } else { "/" };
 
 //@mod std::ffi
 #[derive(Clone, Hash)]
@@ -549,6 +564,8 @@ fn std__failed(r: i64) -> Error {
     if r == -100007 { return std__fixed_error(ErrorKind::InvalidInput, "paths must not contain interior null bytes"); }
     if r == -100008 { return std__fixed_error(ErrorKind::InvalidInput, "path must be shorter than SUN_LEN"); }
     if r == -100009 { return std__fixed_error(ErrorKind::UnexpectedEof, "early eof"); }  // as tokio says it
+    if r == -100010 { return std__fixed_error(ErrorKind::NotFound, "program not found"); }
+    if r == -100011 { return std__fixed_error(ErrorKind::InvalidInput, "batch file arguments are invalid"); }
     if r < -105000 { return Error { how: 2, code: 0, sort: ErrorKind::Uncategorized, text: format!("failed to lookup address information: {}", clack_std_pure_net_why(r)) }; }
     Error::from_raw_os_error((-r) as i32)
 }
@@ -1404,6 +1421,16 @@ pub trait CommandExt {}
 pub trait ExitStatusExt {}
 pub fn unix_process__parent_id() -> u32 { clack_std_proc_id(1) as u32 }
 
+//@mod std::os::windows::fs
+//@name std::os::windows::fs::MetadataExt MetadataExt
+//@name std::os::windows::fs::OpenOptionsExt OpenOptionsExt
+//@name std::os::windows::fs::FileExt FileExt
+pub fn windows_fs__symlink_file<P: AsRef<Path>, Q: AsRef<Path>>(a: P, b: Q) -> Result<(), Error> { std__done(clack_std_fs_two(a.text__(), b.text__(), 2)) }
+pub fn windows_fs__symlink_dir<P: AsRef<Path>, Q: AsRef<Path>>(a: P, b: Q) -> Result<(), Error> { std__done(clack_std_fs_two(a.text__(), b.text__(), 3)) }
+//@mod std::os::windows::process
+//@name std::os::windows::process::CommandExt CommandExt
+//@name std::os::windows::process::ExitStatusExt ExitStatusExt
+
 //@mod std::env
 #[derive(Clone, Debug, PartialEq)]
 pub enum VarError { NotPresent, NotUnicode(OsStr) }
@@ -1762,11 +1789,11 @@ impl ExitStatus {
     pub fn from_raw(raw: i32) -> ExitStatus { ExitStatus { raw: raw } }
     pub fn into_raw(self) -> i32 { self.raw }
     pub fn success(&self) -> bool { self.raw == 0 }
-    pub fn code(&self) -> Option<i32> { if self.raw & 127 == 0 { Some((self.raw >> 8) & 255) } else { None } }
-    pub fn signal(&self) -> Option<i32> { let s = self.raw & 127; if s != 0 && s != 127 { Some(s) } else { None } }
-    pub fn core_dumped(&self) -> bool { self.raw & 127 != 0 && self.raw & 128 != 0 }
+    pub fn code(&self) -> Option<i32> { if cfg!(windows) { Some(self.raw) } else if self.raw & 127 == 0 { Some((self.raw >> 8) & 255) } else { None } }
+    pub fn signal(&self) -> Option<i32> { let s = self.raw & 127; if !cfg!(windows) && s != 0 && s != 127 { Some(s) } else { None } }
+    pub fn core_dumped(&self) -> bool { !cfg!(windows) && self.raw & 127 != 0 && self.raw & 128 != 0 }
     pub fn show__(&self) -> String { clack_std_pure_status(self.raw) }
-    pub fn debug__(&self) -> String { format!("ExitStatus(unix_wait_status({}))", self.raw) }
+    pub fn debug__(&self) -> String { if cfg!(windows) { format!("ExitStatus(ExitStatus({}))", self.raw as u32) } else { format!("ExitStatus(unix_wait_status({}))", self.raw) } }
 }
 impl Display for ExitStatus { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.show__()) } }
 impl Debug for ExitStatus { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&self.debug__()) } }
@@ -1813,6 +1840,7 @@ impl Command {
     pub fn process_group(&mut self, group: i32) -> &mut Command { self.group = group as i64; self }
     pub fn uid(&mut self, id: u32) -> &mut Command { self.uid = id as i64; self }
     pub fn gid(&mut self, id: u32) -> &mut Command { self.gid = id as i64; self }
+    pub fn creation_flags(&mut self, flags: u32) -> &mut Command { self.uid = flags as i64; self }  // of CreateProcess; only Windows has them, and no uid
     // In the new process, before the program starts: only what a signal handler may do is right there, as in Rust.
     pub fn pre_exec<F: FnMut() -> Result<(), Error> + Send + Sync + 'static>(&mut self, f: F) -> &mut Command { self.before.push(Box::new(f)); self }
     fn hooks(&mut self) -> Result<(), Error> { for i in 0..self.before.len() { (self.before[i])()?; } Ok(()) }

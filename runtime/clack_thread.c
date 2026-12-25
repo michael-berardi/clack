@@ -13,14 +13,22 @@
 #include "clack_rt.h"
 #define free(p) clack_free(p)  /* what comes from clack_alloc is not always malloc's */
 
-#ifndef CLACK_OS_WINDOWS
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdatomic.h>
 #include <time.h>
+#ifdef _WIN32
+#include <sched.h>
+#define CLACK_WIN_POSIX
+#include "clack_win.h"
+/* Without a frame a jump unwinds nothing, which is what is wanted: the functions stay as they are. */
+#define _setjmp(at) (_setjmp)(at, NULL)
+#define _longjmp longjmp
+#else
 #include <unistd.h>
+#endif
 #ifdef __APPLE__
 #include <mach/thread_act.h>
 #include <mach/thread_policy.h>
@@ -148,7 +156,11 @@ int64_t clack_thread_join(int64_t handle) {
 }
 
 int64_t clack_thread_available_parallelism(void) {
+#ifdef _WIN32
+    long n = (long)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#else
     long n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     return n > 0 ? (int64_t)n : 1;
 }
 
@@ -166,6 +178,8 @@ bool clack_thread_set_affinity(int64_t core_id) {
                              THREAD_AFFINITY_POLICY,
                              (thread_policy_t)&policy,
                              THREAD_AFFINITY_POLICY_COUNT) == KERN_SUCCESS;
+#elif defined(_WIN32)
+    return core_id < 64 && SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1 << core_id) != 0;
 #else
     (void)core_id;
     return false;
@@ -533,6 +547,8 @@ static bool main_thread(void) {
     return pthread_main_np() != 0;
 #elif defined(__linux__)
     return getpid() == (pid_t)syscall(SYS_gettid);
+#elif defined(_WIN32)
+    return GetCurrentThreadId() == clack_win_main;
 #else
     return false;
 #endif
@@ -1588,40 +1604,3 @@ ClackString clack_proc_run_batch(ClackString cmds_json, int64_t max_parallel) {
     clack_json_free(results);
     return json;
 }
-#else
-int64_t clack_thread_spawn(ClackThreadFn fn, int64_t arg) { return -1; }
-int64_t clack_thread_join(int64_t handle) { return -1; }
-int64_t clack_mutex_new(void) { return -1; }
-void clack_mutex_lock(int64_t id) {}
-void clack_mutex_unlock(int64_t id) {}
-void clack_mutex_drop(int64_t id) {}
-int64_t clack_chan_new(void) { return -1; }
-bool clack_chan_send(int64_t id, ClackString msg) { return false; }
-bool clack_chan_recv(int64_t id, ClackString *out) { if (out) *out = (ClackString){0}; return false; }
-bool clack_chan_try_recv(int64_t id, ClackString *out) { return clack_chan_recv(id, out); }
-void clack_chan_close(int64_t id) {}
-void clack_chan_drop(int64_t id) {}
-ClackString clack_proc_run_batch(ClackString cmds_json, int64_t max_parallel) { return clack_str_from_cstr("[]"); }
-int64_t clack_thread_available_parallelism(void) { return 1; }
-bool clack_thread_set_affinity(int64_t core_id) { (void)core_id; return false; }
-int64_t clack_atomic_new(int64_t init) { (void)init; return -1; }
-int64_t clack_atomic_load(int64_t id, int64_t order) { (void)id; (void)order; return 0; }
-void clack_atomic_store(int64_t id, int64_t val, int64_t order) { (void)id; (void)val; (void)order; }
-int64_t clack_atomic_fetch_add(int64_t id, int64_t delta, int64_t order) { (void)id; (void)delta; (void)order; return 0; }
-bool clack_atomic_cas(int64_t id, int64_t expected, int64_t desired, int64_t order) { (void)id; (void)expected; (void)desired; (void)order; return false; }
-void clack_atomic_drop(int64_t id) { (void)id; }
-static _Noreturn void no_tasks(void) { clack_panic("std::task is not available on Windows", __FILE__, __LINE__); }
-ClackTask clack_task_spawn(ClackTaskRun run, ClackTaskDrop drop, void *env, size_t result_size, bool blocking) { no_tasks(); }
-ClackTask clack_task_clone(ClackTask t) { return t; }
-void clack_task_drop(ClackTask t) { (void)t; }
-int clack_task_join(ClackTask t, void *out, size_t size) { no_tasks(); }
-void clack_task_abort(ClackTask t) { (void)t; }
-void clack_task_stop(ClackTask t) { (void)t; }
-bool clack_task_is_finished(ClackTask t) { return true; }
-bool clack_task_stopped(void) { return false; }
-bool clack_std_task_stopped(void) { return false; }
-int64_t clack_task_deadline_push(int64_t ms) { no_tasks(); }
-bool clack_task_deadline_pop(int64_t before) { no_tasks(); }
-void clack_task_select_begin(void) { no_tasks(); }
-int64_t clack_task_select_wait(void) { no_tasks(); }
-#endif
