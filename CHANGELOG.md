@@ -7,11 +7,13 @@
 - **`clack.exe`** builds, runs and tests programs on Windows with a GCC that uses UCRT, and downloads packages. The language server does not run there.
 - **Keys for one system in `clack.toml`:** `macos_`, `linux_` or `windows_` before `c_sources`, `c_flags`, `link_libs`, `pkg_config` and `frameworks`.
 - `CLACK_RUNNER` starts programs that are built for another system, for `clack run` and `clack test`.
-- `datetime` 1.0.1 and `codec` 1.0.1 work on Windows.
+- `datetime` 1.0.1 and `codec` 1.0.1 work on Windows. `libc` 1.0.1 is empty there, so a program for every system may name it.
 
 ### Fixed
 - **On Linux on x86-64, `String::from_utf8`, `CStr::to_str` and opening a TCP socket crashed.** arm64 was not affected.
 - Simulated tests that use a `Condvar` failed on Linux on x86-64 with "cannot make a condition".
+- `struct K();` could not be made with `K()` or `Self()`.
+- `#![cfg(..)]` at the top of a file or module left its `extern "C"` functions in.
 
 ## v0.8.0 (2026-12-25)
 
