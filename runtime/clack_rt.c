@@ -100,34 +100,45 @@ CLACK_SHA_TARGET static void clack_sha_arm(uint32_t *state, const uint8_t *block
 #if !defined(CLACK_SHA_ARM) || CLACK_SHA_ARM == 2
 static inline uint32_t clack_sha_ror(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
 
+/* One round: instead of the eight values their names move on. Of the words only the last sixteen are kept. */
+#define CLACK_SHA_ROUND(a, b, c, d, e, f, g, h, i) do { \
+    uint32_t t_ = h + (clack_sha_ror(e, 6) ^ clack_sha_ror(e, 11) ^ clack_sha_ror(e, 25)) + (g ^ (e & (f ^ g))) + k[i] + w[i]; \
+    d += t_; \
+    h = t_ + (clack_sha_ror(a, 2) ^ clack_sha_ror(a, 13) ^ clack_sha_ror(a, 22)) + ((a & b) | (c & (a | b))); \
+} while (0)
+#define CLACK_SHA_EIGHT(i) do { \
+    CLACK_SHA_ROUND(a, b, c, d, e, f, g, h, i);     CLACK_SHA_ROUND(h, a, b, c, d, e, f, g, i + 1); \
+    CLACK_SHA_ROUND(g, h, a, b, c, d, e, f, i + 2); CLACK_SHA_ROUND(f, g, h, a, b, c, d, e, i + 3); \
+    CLACK_SHA_ROUND(e, f, g, h, a, b, c, d, i + 4); CLACK_SHA_ROUND(d, e, f, g, h, a, b, c, i + 5); \
+    CLACK_SHA_ROUND(c, d, e, f, g, h, a, b, i + 6); CLACK_SHA_ROUND(b, c, d, e, f, g, h, a, i + 7); \
+} while (0)
+#define CLACK_SHA_WORD(i) do { \
+    uint32_t x_ = w[(i + 1) & 15], y_ = w[(i + 14) & 15]; \
+    w[i] += (clack_sha_ror(x_, 7) ^ clack_sha_ror(x_, 18) ^ (x_ >> 3)) + w[(i + 9) & 15] + (clack_sha_ror(y_, 17) ^ clack_sha_ror(y_, 19) ^ (y_ >> 10)); \
+} while (0)
+#define CLACK_SHA_FOUR(i) CLACK_SHA_WORD(i); CLACK_SHA_WORD(i + 1); CLACK_SHA_WORD(i + 2); CLACK_SHA_WORD(i + 3)
 static void clack_sha_plain(uint32_t *state, const uint8_t *block, size_t count) {
-    while (count--) {
-        uint32_t w[64];
+    for (; count--; block += 64) {
+        uint32_t w[16];
         for (unsigned i = 0; i < 16; ++i) {
             const uint8_t *p = block + i * 4;
             w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
         }
-        for (unsigned i = 16; i < 64; ++i) {
-            uint32_t x = w[i - 15], y = w[i - 2];
-            uint32_t s0 = clack_sha_ror(x, 7) ^ clack_sha_ror(x, 18) ^ (x >> 3);
-            uint32_t s1 = clack_sha_ror(y, 17) ^ clack_sha_ror(y, 19) ^ (y >> 10);
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-        }
         uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
         uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
-        for (unsigned i = 0; i < 64; ++i) {
-            uint32_t s1 = clack_sha_ror(e, 6) ^ clack_sha_ror(e, 11) ^ clack_sha_ror(e, 25);
-            uint32_t t1 = h + s1 + ((e & f) ^ (~e & g)) + clack_sha_k[i] + w[i];
-            uint32_t s0 = clack_sha_ror(a, 2) ^ clack_sha_ror(a, 13) ^ clack_sha_ror(a, 22);
-            uint32_t t2 = s0 + ((a & b) ^ (a & c) ^ (b & c));
-            h = g; g = f; f = e; e = d + t1;
-            d = c; c = b; b = a; a = t1 + t2;
+        for (const uint32_t *k = clack_sha_k;;) {
+            CLACK_SHA_EIGHT(0); CLACK_SHA_EIGHT(8);
+            if ((k += 16) == clack_sha_k + 64) break;
+            CLACK_SHA_FOUR(0); CLACK_SHA_FOUR(4); CLACK_SHA_FOUR(8); CLACK_SHA_FOUR(12);
         }
         state[0] += a; state[1] += b; state[2] += c; state[3] += d;
         state[4] += e; state[5] += f; state[6] += g; state[7] += h;
-        block += 64;
     }
 }
+#undef CLACK_SHA_ROUND
+#undef CLACK_SHA_EIGHT
+#undef CLACK_SHA_WORD
+#undef CLACK_SHA_FOUR
 #endif
 
 static inline void clack_sha_blocks(uint32_t *state, const uint8_t *block, size_t count) {
@@ -2991,12 +3002,28 @@ static bool jr_syntax(ClackJsonIn *in, size_t at, const char *msg) {
 bool clack_jr_error(ClackJsonIn *in, ClackString msg) { return jr_fail(in, in->pos, 'd', msg); }
 static bool jr_eof(ClackJsonIn *in, const char *msg) { return jr_syntax(in, in->n, msg); }
 
+/* Past the bytes of a string that stand for themselves: up to a quote, a backslash, a control character, what is not ASCII, or the end. */
+static inline size_t jr_plain(const char *s, size_t at, size_t n) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    const uint64_t each = UINT64_C(0x0101010101010101), top = each << 7;
+    for (; n - at >= 8; at += 8) {
+        uint64_t x;
+        memcpy(&x, s + at, 8);
+        uint64_t quote = x ^ each * '"', slash = x ^ each * '\\';
+        uint64_t stop = (((x - each * 32) | (quote - each) | (slash - each)) | x) & top;  /* a borrow can only mark a byte behind the first one that counts */
+        if (stop) return at + (size_t)__builtin_ctzll(stop) / 8;
+    }
+#endif
+    while (at < n && (unsigned char)s[at] >= 32 && (unsigned char)s[at] < 128 && s[at] != '"' && s[at] != '\\') ++at;
+    return at;
+}
 /* A string: what stands in the text itself where nothing is escaped, or else in `in->scratch`, until the next one is read. */
 static bool jr_text(ClackJsonIn *in, ClackString *out) {
     size_t start = ++in->pos;
     bool escaped = false;
     in->scratch_len = 0;
     for (;;) {
+        in->pos = jr_plain(in->s, in->pos, in->n);
         if (in->pos >= in->n) return jr_eof(in, "EOF while parsing a string");
         unsigned char c = (unsigned char)in->s[in->pos];
         if (c == '"') break;
@@ -3008,7 +3035,6 @@ static bool jr_text(ClackJsonIn *in, ClackString *out) {
             in->pos += n;
             continue;
         }
-        if (c != '\\') { ++in->pos; continue; }
         size_t plain = in->pos - start;
         if (in->scratch_cap - in->scratch_len < plain + 8) {
             in->scratch_cap = size_add(size_mul(size_add(in->scratch_cap, plain), 2), 64);
@@ -3075,7 +3101,7 @@ static char jr_number(ClackJsonIn *in, uint64_t *u, double *f) {
         if (!digit(jr_at(in))) { jr_syntax(in, in->pos + 1, "invalid number"); return 0; }
         for (; digit(jr_at(in)); ++in->pos) {
             unsigned d = (unsigned)(jr_at(in) - '0');
-            if (v > (UINT64_MAX - d) / 10) large = true;
+            if (v >= UINT64_MAX / 10 && (v > UINT64_MAX / 10 || d > UINT64_MAX % 10)) large = true;
             v = v * 10 + d;
         }
     }
