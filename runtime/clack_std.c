@@ -1042,11 +1042,14 @@ static int spawn_it(Plan *p, pid_t *pid) {
     bool path = strchr(p->program, '/') != NULL;
     if (p->uid >= 0 || p->gid >= 0 || (!path && p->envp) || (p->dir && path && *p->program != '/')) return -1;
     for (int i = 0; i < 3; ++i) if (p->io[i] >= 0 && p->io[i] < 3 && p->io[i] != i) return -1;
-    posix_spawn_file_actions_t files; posix_spawnattr_t how; sigset_t none, usual; short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+    posix_spawn_file_actions_t files; posix_spawnattr_t how; sigset_t none, usual; short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_CLOEXEC_DEFAULT;
     int e = posix_spawn_file_actions_init(&files);
     if (e) return e;
     if ((e = posix_spawnattr_init(&how))) { posix_spawn_file_actions_destroy(&files); return e; }
-    for (int i = 0; i < 3 && !e; ++i) if (p->io[i] >= 0) e = p->io[i] == i ? posix_spawn_file_actions_addinherit_np(&files, i) : posix_spawn_file_actions_adddup2(&files, p->io[i], i);
+    for (int i = 0; i < 3 && !e; ++i) {
+        if (p->io[i] >= 0 && p->io[i] != i) e = posix_spawn_file_actions_adddup2(&files, p->io[i], i);
+        else if (p->io[i] == i || fcntl(i, F_GETFD) >= 0) e = posix_spawn_file_actions_addinherit_np(&files, i);
+    }
     if (!e && p->dir) e = posix_spawn_file_actions_addchdir_np(&files, p->dir);
     if (!e && p->group >= 0) { flags |= POSIX_SPAWN_SETPGROUP; e = posix_spawnattr_setpgroup(&how, (pid_t)p->group); }
     sigemptyset(&none); sigemptyset(&usual); sigaddset(&usual, SIGPIPE);
