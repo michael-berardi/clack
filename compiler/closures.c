@@ -1688,6 +1688,9 @@ static bool expand_option(const ClosureEnv *v,Expr *e) {
     if (e->arg_count!=takes || iterates(x,receiver(e)) || !from_library(x,e)) return false;
     if (takes && !eq(n,"ok_or") && !callable(x,f)) return false;
     if (eq(n,"map_or_else") && !callable(x,g)) return false;
+    if (eq(n,"unwrap_or_default") && receiver(e)->kind==EXPR_METHOD_CALL && eq(receiver(e)->method_name,"as_str") && !receiver(e)->arg_count) {  /* what is in a Json */
+        Expr *none=mk(x,EXPR_STR); none->str_val=""; e->args=arena_alloc(x->a,sizeof *e->args); e->args[0]=none; e->arg_count=1; e->method_name="unwrap_or"; return true;
+    }
     Expr *on=lent(x,as?e:receiver(e)); const char *t=v->type_of(v->sema,on);
     while (t && *t=='&') t+=!strncmp(t,"&mut ",5)?5:1;
     int kind=eq(t,"Option")?1:eq(t,"Result")?2:0;

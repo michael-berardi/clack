@@ -1676,6 +1676,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
     }
     if (is(base, "bool") && count == 1 && IS("then")) { T *w = plain(want); return maybe(g, with(g, a[0], NULL, NULL, is(w, "Option") && w->arg_count ? w->args[0] : NULL)); }
     if (is(base, "bool") && count == 1 && IS("then_some")) { T *w = plain(want); t = is(w, "Option") && w->arg_count ? w->args[0] : NULL; if (t) { give(g, a[0], t); return maybe(g, t); } return maybe(g, infer(g, a[0], NULL)); }
+    if (is(base, "Json") && IS("as_str") && !count) return maybe(g, ref(g, simple(g, "str"), false));  /* a part of what is there: it may be used twice */
     if (is(base, "String") || is(base, "str")) {
         static const struct { const char *names; int of; } gives[] = {{" split_whitespace splitn rsplitn rsplit split_terminator split_inclusive split_ascii_whitespace split lines ", 1}, {" split_once rsplit_once split_at ", 2},
             {" trim trim_start trim_end trim_matches trim_start_matches trim_end_matches ", 7}, {" repeat replacen to_ascii_lowercase to_ascii_uppercase to_owned as_str ", 3}, {" strip_prefix strip_suffix ", 4}, {" char_indices ", 5}, {" eq_ignore_ascii_case is_char_boundary is_ascii ", 6}};
