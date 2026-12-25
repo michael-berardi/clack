@@ -226,7 +226,8 @@ def build(c, where, how, go, use):
     if body is None: return None
     ret = {'O': ('Option<i64>', 'Some(0)'), 'R': ('Result<i64, i64>', 'Ok(0)'), None: ('', '')}[tried or None]
     arrow = f' -> {ret[0]}' if tried else ''
-    par = w.param if not isinstance(w.param, tuple) else f'{w.param[1]}: {zty((w.param[0], c))}'
+    # What is behind the `&` holds the `&mut`: `*q` of a `&Vec<i64>` is a Vec, which Clack copies.
+    par = w.param if not isinstance(w.param, tuple) else f'{w.param[1]}: {"&" + ty(c) if w.param[0] == "ref" else zty((w.param[0], c))}'
     if inner_fn:
         fns.append(f'fn go@({par}){arrow} {{ let yes = true; {body} {ret[1]} }}'); body = f'{"let _r = " if tried else ""}go@({w.arg});'
     elif go in ('returned', 'tail'):

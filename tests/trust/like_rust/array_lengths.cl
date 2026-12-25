@@ -1,0 +1,1 @@
+const N: usize = 4; const M: usize = N * 2; const K: usize = M; static T: [u8; N] = [1; N]; struct S { a: [u8; M], b: [[i32; 2]; N] } fn f(x: &[u8; N]) -> usize { x.len() } fn main() { let s = S { a: [0; M], b: [[1, 2]; N] }; println!("{} {} {} {:?}", s.a.len(), s.b.len(), f(&T), [0u16; K]); }

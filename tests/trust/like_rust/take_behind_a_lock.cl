@@ -1,0 +1,1 @@
+use std::sync::*; fn main() { let m = Mutex::new(Some(3)); let x = m.lock().unwrap_or_else(|p| p.into_inner()).take(); println!("{:?} {:?}", x, m.lock().unwrap().take()); *m.lock().unwrap() = Some(4); let y = m.lock().unwrap().take(); println!("{:?}", y); }

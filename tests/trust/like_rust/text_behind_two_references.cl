@@ -1,0 +1,1 @@
+fn main() { let mut o = vec![format!("ab{}", 1), format!("c{}", 2)]; { let r = { let t = o.iter().next().unwrap(); let u = &t; *u }; println!("{}", r); } o.truncate(1); let q = { let t = o.iter().max_by_key(|x| x.len()).unwrap(); let u = &t; *u }; println!("{} {}", q, o.len()); }

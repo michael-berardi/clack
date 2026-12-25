@@ -1,0 +1,5 @@
+pub const FIRST: &str = "a";
+pub const SECOND: &str = "b";
+pub const N1: i64 = 4;
+pub const N2: i64 = -7;
+pub const DOT: char = '.';

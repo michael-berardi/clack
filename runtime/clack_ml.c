@@ -597,9 +597,11 @@ static pthread_mutex_t g_mmap_mu = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
 int64_t clack_fs_mmap_open(ClackString path) {
-    if (!path.data || !path.len || memchr(path.data, 0, path.len)) return -1;
+    ClackCStr path_c;
+    if (!path.len || !clack_cstr_open(&path_c, path)) return -1;
 #ifdef CLACK_OS_WINDOWS
-    HANDLE fh = CreateFileA(path.data, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE fh = CreateFileA(path_c.p, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    clack_cstr_close(&path_c);
     if (fh == INVALID_HANDLE_VALUE) return -1;
     LARGE_INTEGER sz;
     if (!GetFileSizeEx(fh, &sz) || sz.QuadPart <= 0) { CloseHandle(fh); return -1; }
@@ -616,7 +618,8 @@ int64_t clack_fs_mmap_open(ClackString path) {
     UnmapViewOfFile(view); CloseHandle(mh); CloseHandle(fh);
     return -1;
 #else
-    int fd = open(path.data, O_RDONLY);
+    int fd = open(path_c.p, O_RDONLY);
+    clack_cstr_close(&path_c);
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return -1; }
@@ -837,10 +840,13 @@ static int64_t shm_open_impl(ClackString name, int64_t size_bytes, bool create) 
     if (!name.data || !name.len || memchr(name.data, 0, name.len)) return -1;
     if (create && size_bytes <= 0) return -1;
 #ifdef CLACK_OS_WINDOWS
+    ClackCStr name_c;
+    if (!clack_cstr_open(&name_c, name)) return -1;
     HANDLE mh = create
         ? CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
-                             (DWORD)((uint64_t)size_bytes >> 32), (DWORD)(size_bytes & 0xffffffffu), name.data)
-        : OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name.data);
+                             (DWORD)((uint64_t)size_bytes >> 32), (DWORD)(size_bytes & 0xffffffffu), name_c.p)
+        : OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name_c.p);
+    clack_cstr_close(&name_c);
     if (!mh) return -1;
     void *view = MapViewOfFile(mh, FILE_MAP_ALL_ACCESS, 0, 0, create ? (SIZE_T)size_bytes : 0);
     if (!view) { CloseHandle(mh); return -1; }
@@ -859,11 +865,13 @@ static int64_t shm_open_impl(ClackString name, int64_t size_bytes, bool create) 
     char nbuf[256];
     if (name.data[0] == '/') {
         if (name.len >= sizeof(nbuf)) return -1;
-        memcpy(nbuf, name.data, name.len + 1);
+        memcpy(nbuf, name.data, name.len);
+        nbuf[name.len] = 0;
     } else {
         if (name.len + 2 >= sizeof(nbuf)) return -1;
         nbuf[0] = '/';
-        memcpy(nbuf + 1, name.data, name.len + 1);
+        memcpy(nbuf + 1, name.data, name.len);
+        nbuf[name.len + 1] = 0;
     }
     int flags = create ? (O_CREAT | O_RDWR) : O_RDWR;
     int fd = shm_open(nbuf, flags, 0600);
@@ -961,11 +969,13 @@ bool clack_ipc_shm_unlink(ClackString name) {
     char nbuf[256];
     if (name.data[0] == '/') {
         if (name.len >= sizeof(nbuf)) return false;
-        memcpy(nbuf, name.data, name.len + 1);
+        memcpy(nbuf, name.data, name.len);
+        nbuf[name.len] = 0;
     } else {
         if (name.len + 2 >= sizeof(nbuf)) return false;
         nbuf[0] = '/';
-        memcpy(nbuf + 1, name.data, name.len + 1);
+        memcpy(nbuf + 1, name.data, name.len);
+        nbuf[name.len + 1] = 0;
     }
     return shm_unlink(nbuf) == 0;
 #endif

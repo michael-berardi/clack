@@ -1,0 +1,10 @@
+0 1 2
+keys/quit
+Ok(("a", 4)) Err("no = in \"b\"") Err("c: invalid digit found in string")
+Ok(2)
+Err("no = in \"zz\"")
+[("a", ["apple", "ant"]), ("b", ["bee"])]
+Some(("dot", 1)) Some(("len", 4)) None
+x default
+12
+[3, 3, 0]

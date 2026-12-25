@@ -1,0 +1,2 @@
+fn pick(c: bool, s: &String) -> String { let t = if c { s } else { "b" }; t.to_string() }
+fn main() { let s = "a".to_string(); let t = if s.len() > 1 { &s } else { "bb" }; println!("{} {}", t, t.len()); let k = match s.len() { 0 => "none", 1 => &s, _ => s.as_str() }; println!("{} {} {}", k, pick(true, &s), pick(false, &s)); let o: Option<&String> = Some(&s); let q = match o { Some(x) => x, None => "" }; println!("{}", q); }

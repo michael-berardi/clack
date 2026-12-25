@@ -1,0 +1,1 @@
+fn main() { let v = vec![1, 2, 3]; let r = std::thread::scope(|s| -> Result<i32, String> { let h = s.spawn(|| v.iter().sum::<i32>()); let x = h.join().map_err(|_| "no".to_string())?; if x > 5 { return Err(format!("big {x}")); } Ok(x) }); println!("{:?}", r); }

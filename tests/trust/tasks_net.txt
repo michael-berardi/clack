@@ -1,0 +1,34 @@
+[127.0.0.1:80]
+true
+true
+invalid socket address
+200 -3 65000 258
+4000000000 -7 66051 18446744073709551615
+-9 10
+Err((UnexpectedEof, "unexpected end of file"))
+4 [98, 97, 99, 107]
+true
+true
+"1: one\n2: two\n3: three\n" true
+0
+true
+true
+true
+true
+true
+1
+true
+0
+true
+true
+"got a"
+"got bc"
+true
+7
+Some(ConnectionRefused)
+nothing came
+read 3
+Some(WouldBlock)
+3
+3
+"version" true

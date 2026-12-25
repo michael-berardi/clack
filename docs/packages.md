@@ -35,6 +35,27 @@ Keep both files with your source. `clack build`, `run`, `test`, `check` and `ver
 
 `--locked` fails if `clack.lock` would have to change; use it where builds have to be repeatable. `--offline` uses no network.
 
+## What's there
+
+- [args](../library/args): Command-line flags, options and positional arguments, with help text and typo hints.
+- [codec](../library/codec): URL-safe base64 and random (version 4) UUIDs.
+- [color](../library/color): Terminal text styles that turn off for NO_COLOR and pipes, plus visible width and strip.
+- [csv](../library/csv): Reads and writes CSV (RFC 4180) as rows of fields or as maps by the header line.
+- [datetime](../library/datetime): Calendar time: local and UTC, RFC 3339, format and parse, durations, daylight saving.
+- [glob](../library/glob): Shell and .gitignore style path patterns: * ? [a-z] ** {a,b}, filter and folder walk.
+- [keychain](../library/keychain): Passwords and secrets in the macOS Keychain: read, save and delete by service and account.
+- [libc](../library/libc): The C library's calls, constants and structs, named as in Rust's libc, for macOS and Linux on arm64 and x86_64.
+- [pty](../library/pty): Run a program on a pseudo-terminal: spawn, read, write, resize, exit status, signal the process group.
+- [semver](../library/semver): Semantic Versioning 2.0.0: parse, print, compare, bump, compatibility, newest.
+- [sodium](../library/sodium): Ed25519, X25519 and ChaCha20-Poly1305 from libsodium 1.0.23, built from its unchanged source.
+- [sqlite](../library/sqlite): SQLite on the system library: open, bound parameters, rows, cached statements, transactions, errors with SQLite codes.
+- [syscrypto](../library/syscrypto): Secure random bytes, SHA-256, HMAC, HKDF and base64url on the macOS system libraries.
+- [sysinfo](../library/sysinfo): Processes, parents, command lines, memory, CPU and disk space.
+- [toml](../library/toml): Reads TOML 1.0 text into a Json value and writes a Json object as TOML.
+- [unixsocket](../library/unixsocket): Unix sockets with timeouts, exact reads and the identity of the peer.
+
+Each folder has a README with its functions and what it does not do.
+
 ## How versions are chosen
 
 - You write the oldest version that will do. `"1.4"` means 1.4.0 or anything newer before 2.0.0. `"0.3"` means 0.3.0 or anything newer before 0.4.0.

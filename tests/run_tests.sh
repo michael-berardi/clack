@@ -90,11 +90,11 @@ expect_diag "trust/unknown-never-proved (CL5010)" CL5010 "$CLACK" verify --stric
 
 # 4. Rattle-hole trust regressions
 cat << 'CL' > "$TMP/shadow.cl"
-const LIMIT: i64 = 100;
-fn f(x: i64) -> bool { match x { LIMIT => true, _ => false } }
+const LIMIT: i64 = 99 + 1;
+fn f(x: i64) -> bool { match x { LIMIT @ 1 => true, _ => false } }
 fn main() { let _ = f(1); }
 CL
-expect_diag "trust/rattle-hole-pattern-shadow-const (CL5001 + fix)" CL5001 "$CLACK" check --json "$TMP/shadow.cl"
+expect_diag "trust/rattle-hole-pattern-shadow-const (CL5001)" CL5001 "$CLACK" check --json "$TMP/shadow.cl"
 
 cat << 'CL' > "$TMP/new_req.cl"
 fn bad(x: &mut i64) -> i64 requires { x.new > 0 } { 0 }
@@ -1076,7 +1076,7 @@ fn f(a: f64, b: f64, c: f64) -> f64 { a * b + c }
 fn main() {
     let mut last = 0.0;
     for _ in 0..3 { last = f(0.1, 10.0, -1.0); }
-    println!("{} {} {}", f(0.1, 10.0, -1.0), last, (0.1).mul_add(10.0, -1.0));
+    println!("{} {} {:?}", f(0.1, 10.0, -1.0), last, (0.1).mul_add(10.0, -1.0));
 }
 CL
 rounding=""

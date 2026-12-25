@@ -1,0 +1,4 @@
+Ok(()) Err("some")
+true false true true
+true false true
+Greater Some(Less)

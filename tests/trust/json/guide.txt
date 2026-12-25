@@ -1,0 +1,10 @@
+Some("free") null
+{
+  "userId": 7,
+  "tags": [],
+  "plan": {
+    "kind": "free"
+  }
+}
+true
+null

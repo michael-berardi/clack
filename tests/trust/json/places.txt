@@ -1,0 +1,17 @@
+{"b":1,"new":{"a":null,"w":{"deep":{"er":-3}},"y":true,"z":1}}
+{"b":2,"made":{"set":5},"new":{"a":null,"w":{"deep":{"er":-3}},"y":true,"z":1},"set":6}
+{"deep":{"er":-3}}
+[{"k":1},["x",4]] null
+2 2
+1
+true
+{"from":{"nothing":[]}}
+equal
+c 2
+q 3
+2 Some(Number(2)) false
+[18446744073709551615,1,-5,2.0,"c",[1,"t"],[1,2],[1,null]]
+1111
+4
+deep
+{"0":3,"a":2}

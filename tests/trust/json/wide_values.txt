@@ -1,0 +1,12 @@
+Err("number out of range")
+Err("number out of range")
+Ok(Number(9223372036854775808))
+Ok(Number(-5))
+Err("number out of range")
+Err("number out of range")
+Ok(Object {"a": Number(1), "b": Array [Number(-9223372036854775808), Number(3)]})
+{"3":-170141183460469231731687303715884105728,"340282366920938463463374607431768211455":-1}
+true
+{"k":9}
+5
+7 Some(5)

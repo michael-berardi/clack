@@ -21,11 +21,13 @@
 #define rmdir _rmdir
 #else
 #include <unistd.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include <sys/wait.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #endif
 #endif
 
@@ -63,6 +65,43 @@ bool clack_executable_path(char *out, size_t cap) {
     out[n] = '\0';
     return true;
 #endif
+}
+
+/* What tells this compiler from any other, for the keys of the cache. On a Mac its signature does: that has a hash of every page of
+ * the file, and the system holds the file to it. It is a hundredth of the file, which every build would read whole otherwise. */
+#ifdef __APPLE__
+static bool signature_hash(const char *exe, char out[65]) {
+    union { struct mach_header_64 h; uint8_t bytes[16384]; } head;
+    int fd = open(exe, O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd < 0 ? -1 : pread(fd, &head, sizeof(head), 0);
+    bool ok = false;
+    if (n > (ssize_t)sizeof(head.h) && head.h.magic == MH_MAGIC_64) {
+        size_t at = sizeof(head.h);
+        for (uint32_t i = 0; i < head.h.ncmds && at + sizeof(struct linkedit_data_command) <= (size_t)n; ++i) {
+            struct linkedit_data_command c;
+            memcpy(&c, head.bytes + at, sizeof(c));
+            if (c.cmdsize < sizeof(struct load_command)) break;
+            if (c.cmd == LC_CODE_SIGNATURE && c.datasize > 8 && c.datasize < 1u << 24) {
+                uint8_t *s = malloc(c.datasize);
+                ok = s && pread(fd, s, c.datasize, c.dataoff) == (ssize_t)c.datasize && !memcmp(s, "\xfa\xde\x0c\xc0", 4);
+                if (ok) clack_sha256_hex_buf(s, c.datasize, out);
+                free(s);
+                break;
+            }
+            at += c.cmdsize;
+        }
+    }
+    if (fd >= 0) close(fd);
+    return ok;
+}
+#endif
+bool clack_compiler_id(char out[65]) {
+    char exe[PATH_CAP];
+    if (!clack_executable_path(exe, sizeof(exe))) return false;
+#ifdef __APPLE__
+    if (signature_hash(exe, out)) return true;
+#endif
+    return clack_sha256_file_hex(exe, out);
 }
 
 /* Never pass project paths, manifest options or program arguments through a
@@ -193,14 +232,20 @@ void clack_spawn_all(const char *const *const *args, int n, StrBuf *said, int *s
         }
         status[done] = 127;
         if (pids[done] < 0) { if (from[done]) close(from[done]); continue; }
+        /* What all of them print is taken as it comes: one that fills its pipe would wait until it is its turn. */
         char buf[8192];
-        for (;;) {
-            ssize_t got = read(from[done], buf, sizeof(buf));
-            if (got < 0 && errno == EINTR) continue;
-            if (got <= 0) break;
-            sb_push_len(&said[done], buf, (size_t)got);
+        while (from[done] > 0) {
+            struct pollfd wait[64];
+            int which[64], k = 0;
+            for (int i = done; i < begun; ++i) if (pids[i] > 0 && from[i] > 0) { wait[k] = (struct pollfd){ .fd = from[i], .events = POLLIN }; which[k++] = i; }
+            if (poll(wait, (nfds_t)k, -1) < 0) { if (errno == EINTR) continue; break; }
+            for (int j = 0; j < k; ++j) if (wait[j].revents) {
+                ssize_t got = read(wait[j].fd, buf, sizeof(buf));
+                if (got < 0 && errno == EINTR) continue;
+                if (got > 0) sb_push_len(&said[which[j]], buf, (size_t)got);
+                else { close(wait[j].fd); from[which[j]] = 0; }
+            }
         }
-        close(from[done]);
         int how;
         while (waitpid(pids[done], &how, 0) < 0) if (errno != EINTR) { how = 127 << 8; break; }
         status[done] = WIFEXITED(how) ? WEXITSTATUS(how) : 128 + WTERMSIG(how);
@@ -595,15 +640,23 @@ static char *runtime_source(const char *rt_dir, const char *leaf, size_t *len) {
     if (copy) { memcpy(copy, in, *len); copy[*len] = 0; }
     return copy;
 }
+/* The same, read once: a build asks for it three times. It is not freed. */
+static const char *runtime_text(const char *leaf, size_t *len) {
+    static struct { char leaf[32]; char *text; size_t len; } kept[2 * (CLACK_RT_MOD_COUNT + 2)];
+    size_t i = 0;
+    for (; i < sizeof(kept) / sizeof(*kept) && *kept[i].leaf; ++i) if (!strcmp(kept[i].leaf, leaf)) { *len = kept[i].len; return kept[i].text; }
+    char *text = runtime_source(NULL, leaf, len);
+    if (i < sizeof(kept) / sizeof(*kept)) { snprintf(kept[i].leaf, sizeof(kept[i].leaf), "%s", leaf); kept[i].text = text; kept[i].len = *len; }
+    return text;
+}
 /* The runtime beside the compiler is not part of the compiler's own hash. */
 void clack_runtime_key(StrBuf *out) {
     for (int i = -2; i < CLACK_RT_MOD_COUNT; ++i) {
         char leaf[64], sha[65] = "";
         size_t len = 0;
         snprintf(leaf, sizeof(leaf), "clack_%s.%c", i < 0 ? "rt" : clack_runtime_mod_name(i), i == -2 ? 'h' : 'c');
-        char *text = runtime_source(NULL, leaf, &len);
+        const char *text = runtime_text(leaf, &len);
         if (text) clack_sha256_hex_buf((const uint8_t *)text, len, sha);
-        free(text);
         sb_printf(out, "%s:", sha);
     }
 }
@@ -624,7 +677,7 @@ static const uint8_t *prebuilt(const char *stem, const char *src, size_t slen, c
 int clack_runtime_prebuilt(const char *c_text, const char *target, LinkInput out[CLACK_RT_MOD_COUNT + 1]) {
     unsigned need = clack_runtime_mods_used(c_text), have = 0;
     size_t hlen = 0;
-    char *hdr = runtime_source(NULL, "clack_rt.h", &hlen);
+    const char *hdr = runtime_text("clack_rt.h", &hlen);
     int n = 0;
     bool ok = hdr != NULL;
     for (int i = -1; ok && i < CLACK_RT_MOD_COUNT; ++i) {
@@ -633,14 +686,12 @@ int clack_runtime_prebuilt(const char *c_text, const char *target, LinkInput out
         char leaf[64];
         size_t slen = 0;
         snprintf(leaf, sizeof(leaf), "clack_%s.c", stem);
-        char *src = runtime_source(NULL, leaf, &slen);
+        const char *src = runtime_text(leaf, &slen);
         out[n] = (LinkInput){.name = stem, .runtime = true};
         out[n].data = src ? prebuilt(stem, src, slen, hdr, hlen, target, &out[n].len) : NULL;
         ok = out[n++].data != NULL;
         if (ok && i >= 0) { have |= 1u << i; need |= clack_runtime_mods_used(src); if (need & ~have) i = -1; }
-        free(src);
     }
-    free(hdr);
     return ok ? n : 0;
 }
 
@@ -651,29 +702,31 @@ typedef HANDLE Lock;
 #else
 typedef int Lock;
 #endif
-static bool cas_lock(const char *root, Lock *lock) {
+typedef enum { LOCK_ALONE, LOCK_SHARED, LOCK_TRY_ALONE } LockHow;
+static bool lock_file(const char *root, const char *name, LockHow how, Lock *lock) {
     char path[PATH_CAP];
-    if (!join(path, sizeof(path), root, ".clack.lock")) return false;
+    if (!join(path, sizeof(path), root, name)) return false;
 #ifdef _WIN32
     OVERLAPPED pos = {0};
     *lock = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (*lock == INVALID_HANDLE_VALUE) return false;
-    if (LockFileEx(*lock, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &pos)) return true;
+    if (LockFileEx(*lock, (how == LOCK_SHARED ? 0 : LOCKFILE_EXCLUSIVE_LOCK) | (how == LOCK_TRY_ALONE ? LOCKFILE_FAIL_IMMEDIATELY : 0), 0, 1, 0, &pos)) return true;
     CloseHandle(*lock);
 #else
     struct flock fl = {0};
-    fl.l_type = F_WRLCK;
+    fl.l_type = how == LOCK_SHARED ? F_RDLCK : F_WRLCK;
     fl.l_whence = SEEK_SET;
     *lock = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (*lock < 0) return false;
     do {
-        if (!fcntl(*lock, F_SETLKW, &fl)) return true;
+        if (!fcntl(*lock, how == LOCK_TRY_ALONE ? F_SETLK : F_SETLKW, &fl)) return true;
     } while (errno == EINTR);
     close(*lock);
 #endif
     return false;
 }
+static bool cas_lock(const char *root, Lock *lock) { return lock_file(root, ".clack.lock", LOCK_ALONE, lock); }
 
 static void cas_unlock(Lock lock) {
 #ifdef _WIN32
@@ -683,12 +736,26 @@ static void cas_unlock(Lock lock) {
 #endif
 }
 
+/* A build links what it found in the cache, or what it put there, long after it looked: `clack cache gc` waits until no build
+ * is under way, and a build that begins meanwhile waits for it. */
+#define USE_LOCK ".clack.use"
+static Lock using;
+static int users;
+bool clack_cas_use(void) {
+    char root[PATH_CAP];
+    if (users) { ++users; return true; }
+    clack_cas_root(root, sizeof(root));
+    if (!*root || !clack_is_dir(root) || !lock_file(root, USE_LOCK, LOCK_SHARED, &using)) return false;  /* a cache that cannot be written is not emptied either */
+    users = 1; return true;
+}
+void clack_cas_leave(void) { if (users && !--users) cas_unlock(using); }
+
 #define RT_HEADER "clack_rt.h"
 #define RT_PCH RT_HEADER ".pch"  /* before 0.6 a cache could hold one */
 
 /* Optional runtime modules, in link order: a module may only depend on the
  * modules after it and on the core archive. */
-static const char *const rt_mods[CLACK_RT_MOD_COUNT] = {"http", "net", "thread", "ml"};
+static const char *const rt_mods[CLACK_RT_MOD_COUNT] = {"http", "net", "thread", "ml", "std"};
 
 const char *clack_runtime_mod_name(int index) {
     return index >= 0 && index < CLACK_RT_MOD_COUNT ? rt_mods[index] : NULL;
@@ -699,11 +766,12 @@ const char *clack_runtime_mod_name(int index) {
 unsigned clack_runtime_mods_used(const char *c_text) {
     static const struct { const char *needle; unsigned mod; } uses[] = {
         {"clack_http_", CLACK_RT_MOD_HTTP}, {"clack_net_", CLACK_RT_MOD_NET},
-        {"clack_thread_", CLACK_RT_MOD_THREAD}, {"clack_mutex_", CLACK_RT_MOD_THREAD},
-        {"clack_chan_", CLACK_RT_MOD_THREAD}, {"clack_atomic_", CLACK_RT_MOD_THREAD},
-        {"clack_proc_run_batch", CLACK_RT_MOD_THREAD},
+        {"clack_thread_", CLACK_RT_MOD_THREAD}, {"clack_task_", CLACK_RT_MOD_THREAD}, {"clack_mutex_", CLACK_RT_MOD_THREAD},
+        {"clack_chan_", CLACK_RT_MOD_THREAD}, {"clack_sync_", CLACK_RT_MOD_THREAD}, {"clack_atomic_", CLACK_RT_MOD_THREAD},
+        {"clack_proc_run_batch", CLACK_RT_MOD_THREAD}, {"clack_std_task_", CLACK_RT_MOD_THREAD}, {"clack_std_bell_", CLACK_RT_MOD_THREAD},
         {"clack_ml_", CLACK_RT_MOD_ML}, {"clack_float_", CLACK_RT_MOD_ML},
-        {"clack_fs_mmap_", CLACK_RT_MOD_ML}, {"clack_ipc_shm_", CLACK_RT_MOD_ML}
+        {"clack_fs_mmap_", CLACK_RT_MOD_ML}, {"clack_ipc_shm_", CLACK_RT_MOD_ML},
+        {"clack_std_", CLACK_RT_MOD_STD}
     };
     unsigned mods = 0;
     if (!c_text) return 0;
@@ -963,6 +1031,22 @@ static bool run_artifact(const char *name) {
     return n && (!id[n] || !strcmp(id + n, ".exe"));
 }
 
+/* `clack_run_<process>_<time>`: a program that `clack run` has built and is about to start, or has started. */
+static bool run_in_use(const char *name) {
+    char *end;
+    long pid = strtol(name + 10, &end, 10);
+    if (*end != '_' || pid <= 0) return false;
+#ifdef _WIN32
+    HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
+    if (!p) return false;
+    bool runs = WaitForSingleObject(p, 0) == WAIT_TIMEOUT;
+    CloseHandle(p);
+    return runs;
+#else
+    return !kill((pid_t)pid, 0) || errno != ESRCH;
+#endif
+}
+
 static void visit_entry(CasStats *stats, char *path, const char *name, Folder in, bool gc) {
     int64_t size;
     if (gc && left_behind(name) && plain_file(path, true)) { remove_all(path); return; }
@@ -998,7 +1082,7 @@ static void visit_entry(CasStats *stats, char *path, const char *name, Folder in
         keyed |= in == ALL_OURS || (in == PACKAGES && is_hex64(name));
         if ((!keyed && !(in == RUNS && run_artifact(name))) || !plain_file(path, false)) return;
         size = clack_file_size_bytes(path);
-        if (gc && remove(path)) return;
+        if (gc && ((!keyed && run_in_use(name)) || remove(path))) return;
     }
     ++stats->entry_count;
     if (size > 0) stats->total_bytes += size;
@@ -1039,10 +1123,14 @@ static CasStats walk_cache(bool gc) {
     CasStats stats = {0};
     clack_cas_root(stats.root_dir, sizeof(stats.root_dir));
     if (!*stats.root_dir || !clack_is_dir(stats.root_dir)) return stats;
-    Lock lock;
-    if (gc && !cas_lock(stats.root_dir, &lock)) { stats.entry_count = -1; return stats; }
+    Lock lock, all;
+    if (gc && !lock_file(stats.root_dir, USE_LOCK, LOCK_TRY_ALONE, &all)) {
+        fprintf(stderr, "clack: waiting for the builds that use this cache\n");
+        if (!lock_file(stats.root_dir, USE_LOCK, LOCK_ALONE, &all)) { stats.entry_count = -1; return stats; }
+    }
+    if (gc && !cas_lock(stats.root_dir, &lock)) { cas_unlock(all); stats.entry_count = -1; return stats; }
     walk_dir(&stats, stats.root_dir, ENTRIES, gc);
-    if (gc) cas_unlock(lock);
+    if (gc) { cas_unlock(lock); cas_unlock(all); }
     return stats;
 }
 

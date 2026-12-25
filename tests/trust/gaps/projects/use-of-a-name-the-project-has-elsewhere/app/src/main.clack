@@ -1,0 +1,13 @@
+mod q;
+mod w;
+use rusq::{Signal, St};
+fn send(s: Signal) -> i64 { rusq::kill(s) }
+fn row(r: &rusq::Row<'_>) -> i64 { r.get() }
+#[derive(Debug)] enum Holder { Gone, Dead(i32), Live(i32), Unknown(&'static str) }
+fn holder(n: i32) -> Holder {
+    use Holder::{Dead, Gone, Live, Unknown};
+    match n { 0 => return Gone, 1 => return Unknown("one"), _ => {} }
+    let h = if n > 5 { Live(n) } else { Dead(n) };
+    match h { Live(k) if k > 8 => Unknown("big"), Dead(4) => Gone, o => o }
+}
+fn main() { println!("{}", w::go()); println!("{}", send(Signal::Term)); let mut s = St::new(); println!("{:?}", s.rows(|r| r.get() + 1)); println!("{:?}", s.rows(row)); for i in [0, 1, 3, 4, 6, 9] { println!("{:?}", holder(i)); } println!("{:?} {:?}", q::quota(1), q::quota(3)); println!("{:?} {:?} {:?}", q::PaneState::Unknown("x".into()), q::PaneState::Live(2), q::PaneState::Gone); }

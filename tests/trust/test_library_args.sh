@@ -23,20 +23,20 @@ for of, names in re.findall(r'\{"([\w:]+)",((?:\s*"[^"]*")+)\}', part):
     for entry in ''.join(re.findall(r'"([^"]*)"', names)).split():
         name, count = entry.split(':'); least, _, most = count.partition('-'); takes[of][name] = (int(least), int(most or least))
 part = src[src.index('builtins[]={'):src.index('#undef RT\n')]; have = {}
-for m in re.finditer(r'RT\((\w+),(\w+),"[^"]*"\)|MATH_(?:FN|PRED)\((\w+)\)|FS_WRITE\((\w+),(\w+)\)|\{"([^"]+)","([^"]+)","[^"]+",(\w+)\}', part):
+for m in re.finditer(r'RT\((\w+),(\w+),"[^"]*"\)|MATH_(?:FN|PRED)\((\w+)\)|FS_WRITE\((\w+),(\w+)\)|\{"([^"]+)","([^"]*)","[^"]+",(\w+)\}', part):
     a, b, math, fs, rt, name, symbol, abi = m.groups()
     if a: have[f'{a}::{b}'] = (f'clack_{a}_{b}', 'DIRECT')
     elif math: have[f'math::{math}'] = (math, 'MATH')
     elif fs: have[f'fs::{fs}'] = (f'clack_fs_{rt}', 'WRITE_OUT')
-    else: have[name] = (symbol, abi)
+    elif not name.endswith('__'): have[name] = (symbol, abi)  # those are written by the compiler alone
 functions = {of + n: c for of, t in takes.items() if '::' in of for n, c in t.items()}
-extra = {'Vec::new', 'Vec::with_capacity', 'Map::new', 'Map::with_capacity'}  # made in place, without a function of their own
+extra = {'String::with_capacity', 'Vec::new', 'Vec::with_capacity', 'Map::new', 'Map::with_capacity'}  # made in place, without a function of their own
 say(len(have) > 150 and set(have) | extra == set(functions), f'the table has all {len(functions)} functions of the library and no others', str(set(have) ^ set(functions) ^ extra))
 text = re.sub(r'/\*.*?\*/', '', '\n'.join(open(f, encoding='utf-8').read() for f in glob.glob(f'{root}/runtime/**/*.[ch]', recursive=True)), flags=re.S)
 wrong = []; seen = 0
 for name, (symbol, abi) in have.items():
     m = re.search(r'\b%s\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s*[;{]' % re.escape(symbol), text)
-    if abi in ('MATH', 'RUN', 'SPAWN', 'RUN_TIMEOUT', 'EXIT_PROC') or not m: continue
+    if not symbol or abi in ('MATH', 'RUN', 'SPAWN', 'RUN_TIMEOUT', 'EXIT_PROC', 'TASK') or not m: continue
     inside = re.sub(r'\([^()]*\)', '', m.group(1)).strip()
     count = 0 if inside in ('', 'void') else len(inside.split(','))
     count -= {'READ_OUT': 2, 'WRITE_OUT': 1, 'ENV_OUT': 1, 'PARSE_OUT': 1, 'FLAG_OUT': 1, 'BYTES': 1}.get(abi, 0); seen += 1
@@ -64,7 +64,9 @@ for of, t in methods.items():
                 for k, off in counts(c): lines.append(f'fn f{len(lines)}(x: {amp}{ty}) {{ x.{n}({args(k)}); }}'); expect[len(lines)] = (off, f'{amp}{ty}.{n} with {k}')
 for path, c in functions.items():
     for std in (('std::',) if path[0].islower() else ('',)):
-        for k, off in counts(c): lines.append(f'fn f{len(lines)}() {{ {std}{path}({args(k)}); }}'); expect[len(lines)] = (off, f'{path} with {k}')
+        for k, off in counts(c):
+            if (path, k) == ('thread::spawn', 1): continue  # with a closure
+            lines.append(f'fn f{len(lines)}() {{ {std}{path}{'::<i64>' if path.startswith('serde_json::from_') else ''}({args(k)}); }}'); expect[len(lines)] = (off, f'{path} with {k}')
 wrong, size = [], 40
 def chunk(i):
     got = errors('\n'.join(lines[i:i + size]) + '\nfn main() {}\n')
@@ -88,10 +90,11 @@ given = {('String', 'push'): "'c'", ('String', 'replace'): '"b", "c"', ('String'
 before = {('String', 'parse_i64'): 'let x = "41";', ('String', 'parse_f64'): 'let x = "4.5";', ('Json', 'at'): 'let x = std::json::parse("[1, 2]").unwrap();', ('Json', 'array_get'): 'let x = std::json::parse("[1, 2]").unwrap();', ('Json', 'push'): 'let x = std::json::parse("[1, 2]").unwrap();',
           ('Json', 'as_i64'): 'let x = Json::int(3);', ('Json', 'as_f64'): 'let x = Json::float(3.5);', ('Json', 'as_bool'): 'let x = Json::bool(true);', ('Json', 'as_str'): 'let x = Json::str("s");', ('Json', 'as_string'): 'let x = Json::str("s");',
           ('Result', 'unwrap_err'): 'let x: Result<i64, String> = Err(String::from("e"));', ('Option', 'unwrap_err'): '', ('Json', 'unwrap_err'): ''}
-silent = {'push', 'push_str', 'clear', 'insert', 'set', 'sort', 'sort_unstable', 'reverse', 'truncate', 'reserve', 'extend', 'append', 'swap', 'resize', 'swap_remove'}
+silent = {'push', 'push_str', 'clear', 'insert', 'set', 'sort', 'sort_unstable', 'reverse', 'truncate', 'reserve', 'extend', 'append', 'swap', 'resize', 'swap_remove', 'forget__'}
 def use(of, n, late):
     k = takes[of][n][0]; a = given.get((of, n)) or ', '.join([{'number': '2', 'float': '1.5'}.get(of, '"b"')] * k); call = f'x.{n}({a})'; pre = before.get((of, n), setup[of])
     if not pre: return ''  # there is no error in one of these
+    if n in ('alias__', 'shell__', 'last__'): return ''  # for the library itself: two names for one list, of which one is given up with forget__; shell__ and last__ count who holds it
     if late: pre += ' let o = Some(x); match o { Some(x) => {'
     end = '}, None => {} } }' if late else '}'
     show = {'String': 'println!("{}", x);', 'Vec': 'println!("{}", x.join("|"));', 'Map': 'println!("{}", x.get("k").unwrap());' if n not in ('clear', 'remove') else 'println!("{}", x.len());', 'Json': 'println!("{}", x);'}.get(of, '')

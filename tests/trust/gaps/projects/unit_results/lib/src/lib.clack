@@ -1,0 +1,6 @@
+#[derive(Debug)] pub enum E { Bad(i64) }
+fn check(n: i64) -> Result<(), E> { if n > 0 { Ok(()) } else { Err(E::Bad(n)) } }
+pub fn a(n: i64) -> Result<(), String> { check(n).map_err(|e| format!("{:?}", e)) }
+pub fn b(n: i64) -> Option<()> { check(n).ok() }
+pub fn c(n: i64) -> Result<(), String> { check(n).map_err(|e| format!("{:?}", e))?; Ok(()) }
+pub fn d(n: i64) -> bool { check(n).ok(); let _ = check(n).ok(); check(n).ok().is_some() }

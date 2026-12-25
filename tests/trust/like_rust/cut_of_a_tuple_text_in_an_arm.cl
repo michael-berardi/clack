@@ -1,0 +1,1 @@
+fn main() { let s = "ab:down".to_string(); let (t, a) = s.rsplit_once(':').unwrap_or(("", "u")); let pair = (s.trim(), 4); let (w, _) = pair; let r = match w { "z" => "zed", v => &v[1..] }; println!("{r} {t} {a}"); }

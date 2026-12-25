@@ -1,0 +1,16 @@
+c_short: 7 7 7
+c_long: 700 700
+rt_fs_file: true
+rt_env: Some("ok_v")
+rt_run: true pipe_ok
+rt_pipe: Some("pipe_ok") 0
+ptr_empty: Some(Number(11)) Some(Number(22))
+raw_json_len: 3
+atomic: atomic_data
+removed_all: true
+map_keys: ["alpha", "bravo", "charlie", "delta"]
+map_ref: ["alpha", "bravo", "charlie", "delta"]
+map_val: ["alpha", "bravo", "charlie", "delta"]
+map_dbg: {"alpha": Number(1), "bravo": Number(2), "charlie": Number(3), "delta": Number(4)}
+map_json: {"alpha":1,"bravo":2,"charlie":3,"delta":4}
+map_2000: 2000 k_00000 true

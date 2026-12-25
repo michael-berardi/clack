@@ -1,0 +1,14 @@
+ok "héllo"
+"héllo"
+invalid utf-8 sequence of 1 bytes from index 1 | Utf8Error { valid_up_to: 1, error_len: Some(1) } | 1 Some(1)
+"A�B"
+incomplete utf-8 byte sequence from index 1 | Utf8Error { valid_up_to: 1, error_len: None } | 1 None
+"A�"
+invalid utf-8 sequence of 2 bytes from index 0 | Utf8Error { valid_up_to: 0, error_len: Some(2) } | 0 Some(2)
+"�A"
+ok ""
+""
+Ok("€")
+invalid utf-8 sequence of 1 bytes from index 1
+[1, 192]
+3 0

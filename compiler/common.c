@@ -52,12 +52,15 @@ void *arena_alloc(Arena *a, size_t size) {
     size_t n = (size + align - 1) / align * align;
     ArenaBlock *b = a->head;
     if (!b || n > b->cap - b->used) {
-        size_t cap = (n < 16384 ? 16384 : n) + align;
-        b = resize(NULL, sizeof(*b) + cap);
-        b->cap = cap;
-        b->used = (align - (uintptr_t)b->data % align) % align;
-        b->next = a->head;
-        a->head = b;
+        /* Blocks grow with the arena. What is large gets one of its own, behind the one that still has room. */
+        size_t usual = !b ? 16384 : b->cap < 1u << 19 ? 2 * b->cap : 1u << 20;
+        bool own = b && n > usual / 8;
+        size_t cap = (own || n > usual ? n : usual) + align;
+        ArenaBlock *made = resize(NULL, sizeof(*b) + cap);
+        made->cap = cap;
+        made->used = (align - (uintptr_t)made->data % align) % align;
+        if (own) { made->next = b->next; b->next = made; } else { made->next = b; a->head = made; }
+        b = made;
     }
     void *ptr = b->data + b->used;
     b->used += n;
@@ -74,6 +77,8 @@ char *arena_strndup(Arena *a, const char *s, size_t n) {
 char *arena_strdup(Arena *a, const char *s) {
     return s ? arena_strndup(a, s, strlen(s)) : NULL;
 }
+
+size_t arena_used(const Arena *a) { size_t all=0; for (ArenaBlock *b=a->head;b;b=b->next) all+=b->cap; return all; }
 
 void arena_free(Arena *a) {
     while (a->head) {
@@ -518,7 +523,7 @@ static int snapshot(SourceSet *ss, const char *path, char *data, size_t len) {
     sf->path = duplicate(path);
     sf->data = data;
     sf->len = len;
-    sf->in_memory = false;
+    sf->in_memory = sf->included = false;
     const char *ext = strrchr(path, '.');
     sf->is_rust_dialect = ext && !strcmp(ext, ".rs");
     clack_sha256_hex_buf((const uint8_t *)data, len, sf->sha256);
@@ -544,6 +549,14 @@ int sourceset_add_memory(SourceSet *ss, const char *path, const char *data, size
     id = snapshot(ss, path, copy, len);
     ss->files[id].in_memory = true;
     return id;
+}
+
+int sourceset_again(SourceSet *ss, int id) {
+    size_t len = ss->files[id].len; bool in_memory = ss->files[id].in_memory;
+    char *copy = resize(NULL, len + 1); memcpy(copy, ss->files[id].data, len + 1);
+    int again = snapshot(ss, ss->files[id].path, copy, len);
+    ss->files[again].in_memory = in_memory; ss->files[again].is_rust_dialect = ss->files[id].is_rust_dialect;
+    return again;
 }
 
 void sourceset_missing(SourceSet *ss, const char *path) {

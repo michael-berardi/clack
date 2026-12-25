@@ -1,0 +1,5 @@
+Err("bad at 2") Ok(())
+Ok(2) Err("bad at 1")
+false true
+t
+false

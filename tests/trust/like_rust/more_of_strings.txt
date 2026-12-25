@@ -1,0 +1,10 @@
+heo
+h
+é llo
+true 0
+2 "x"
+[195, 169, 0, 0]
+"hi" true
+h� a b c
+4
+3

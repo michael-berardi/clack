@@ -35,37 +35,60 @@ static int prepare_socket(int fd) {
 }
 
 static bool connect_timed(int fd, const struct addrinfo *addr, int64_t start, int64_t timeout_ms) {
-    if (timeout_ms <= 0) return connect(fd, addr->ai_addr, addr->ai_addrlen) == 0;
+    if (timeout_ms <= 0 && !clack_stoppable()) {
+        if (!connect(fd, addr->ai_addr, addr->ai_addrlen)) return true;
+        if (errno != EINTR) return false;
+        struct pollfd pfd = {fd, POLLOUT, 0};
+        int n;
+        do { n = poll(&pfd, 1, -1); } while (n < 0 && errno == EINTR);
+        if (n <= 0) return false;
+        int error = 0; socklen_t len = sizeof error;
+        return !getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) && !error;
+    }
     int flags = fcntl(fd, F_GETFL);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return false;
     if (connect(fd, addr->ai_addr, addr->ai_addrlen) < 0) {
         if (errno != EINPROGRESS && errno != EINTR) return false;
-        struct pollfd pfd = {fd, POLLOUT, 0};
-        for (;;) {
-            int64_t left = timeout_ms - (clack_time_monotonic_ns() - start) / 1000000;
+        int64_t left = -1;
+        if (timeout_ms > 0) {
+            left = timeout_ms - (clack_time_monotonic_ns() - start) / 1000000;
             if (left <= 0) return false;
-            int n = poll(&pfd, 1, left > INT_MAX ? INT_MAX : (int)left);
-            if (!n || (n < 0 && errno == EINTR)) continue;
-            if (n < 0) return false;
-            int error = 0;
-            socklen_t len = sizeof error;
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error) return false;
-            break;
         }
+        if (clack_stoppable()) {
+            if (!clack_wait_fd(fd, true, left)) return false;
+        } else {
+            struct pollfd pfd = {fd, POLLOUT, 0};
+            int n;
+            for (;;) {
+                if (timeout_ms > 0) {
+                    left = timeout_ms - (clack_time_monotonic_ns() - start) / 1000000;
+                    if (left <= 0) return false;
+                }
+                n = poll(&pfd, 1, left < 0 ? -1 : left > INT_MAX ? INT_MAX : (int)left);
+                if (n >= 0 || errno != EINTR) break;
+            }
+            if (n <= 0) return false;
+        }
+        int error = 0;
+        socklen_t len = sizeof error;
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error) return false;
     }
     return fcntl(fd, F_SETFL, flags) == 0;
 }
 
 static int tcp_socket(ClackString host, int64_t port, bool server, int64_t timeout_ms) {
-    if (port < 0 || port > 65535 || (!server && !host.len) ||
-        (host.len && (!host.data || memchr(host.data, 0, host.len)))) return -1;
+    if (port < 0 || port > 65535 || (!server && !host.len)) return -1;
+    ClackCStr host_c;
+    if (!clack_cstr_open(&host_c, host)) return -1;
     char service[6];
     snprintf(service, sizeof service, "%u", (unsigned)port);
     struct addrinfo hints = {0}, *list;
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_NUMERICSERV | (server ? AI_PASSIVE : 0);
-    if (getaddrinfo(host.len ? host.data : NULL, service, &hints, &list)) return -1;
+    int gai = getaddrinfo(host.len ? host_c.p : NULL, service, &hints, &list);
+    clack_cstr_close(&host_c);
+    if (gai) return -1;
     int fd = -1;
     int64_t start = clack_time_monotonic_ns();
     for (struct addrinfo *a = list; a; a = a->ai_next) {
@@ -94,6 +117,7 @@ int64_t clack_net_tcp_listen(ClackString host, int64_t port) {
 int64_t clack_net_tcp_accept(int64_t listener_fd) {
     if (!valid_fd(listener_fd)) return -1;
     int fd;
+    if (!clack_wait_fd((int)listener_fd, false, -1) || !clack_claim()) return -1;
     do { fd = accept((int)listener_fd, NULL, NULL); } while (fd < 0 && errno == EINTR);
     return prepare_socket(fd);
 }
@@ -111,7 +135,9 @@ static int unix_socket(ClackString path, bool server) {
     if (fd < 0) return -1;
     const struct sockaddr *sa = (const struct sockaddr *)&addr;
     if (!server) {
-        if (!connect(fd, sa, sizeof addr)) return fd;
+        int r;
+        do { r = connect(fd, sa, sizeof addr); } while (r < 0 && errno == EINTR);
+        if (!r) return fd;
     } else {
         struct stat st;
         if (!lstat(addr.sun_path, &st) && S_ISSOCK(st.st_mode)) {
@@ -148,6 +174,7 @@ ClackString clack_net_read(int64_t fd, int64_t max_bytes) {
     size_t cap = (size_t)max_bytes;
     ClackString result = {clack_alloc(cap + 1), 0, cap};
     ssize_t n;
+    if (!clack_wait_fd((int)fd, false, -1) || !clack_claim()) { result.data[0] = 0; return result; }
     do { n = recv((int)fd, result.data, cap, 0); } while (n < 0 && errno == EINTR);
     if (n > 0) result.len = (size_t)n;
     result.data[result.len] = 0;
@@ -161,9 +188,12 @@ int64_t clack_net_write(int64_t fd, ClackString data) {
     flags |= MSG_NOSIGNAL;
 #endif
     size_t sent = 0;
+    bool stoppable = clack_stoppable();
+    if (stoppable) flags |= MSG_DONTWAIT;
     while (sent < data.len) {
+        if (stoppable && !clack_wait_fd((int)fd, true, -1)) return sent ? (int64_t)sent : -1;
         ssize_t n = send((int)fd, data.data + sent, data.len - sent, flags);
-        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EINTR || (stoppable && (errno == EAGAIN || errno == EWOULDBLOCK)))) continue;
         if (n <= 0) return sent ? (int64_t)sent : -1;
         sent += (size_t)n;
     }

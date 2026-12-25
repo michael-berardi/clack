@@ -27,6 +27,7 @@
 
 /* Internal tool and artifact helpers implemented alongside the CAS. */
 bool clack_executable_path(char *, size_t);
+bool clack_compiler_id(char [65]);
 enum { SPAWN_ERRORS, SPAWN_MERGE_ERRORS, SPAWN_DROP_ERRORS };
 int clack_spawn(const char *const *, StrBuf *, int, bool);
 bool clack_cwd(char *, size_t);
@@ -124,7 +125,8 @@ static void add(Arena *a, Strings *list, const char *s) {
 
 typedef struct Project {
     const char *root, *name, *entry, *crate;
-    Strings flags, libs, sources, frameworks, packages, pkg_cflags, pkg_libs, pkg_versions;
+    Strings flags, libs, sources, frameworks, packages, pkg_cflags, pkg_libs, pkg_versions, features;
+    const char *release_version;  /* `version` in clack.toml */
     const char *manifest;
     PackageSet uses;             /* the packages it is built with; the first is the project itself */
     int own_sources;             /* the C sources after these are of packages, with the options of theirs, and the folder they may not leave: */
@@ -139,14 +141,15 @@ static bool parse_manifest(Arena *a, Project *p, const char *text, const char *t
     bool linux_target = strstr(target, "linux") != NULL;
     bool win = strstr(target, "windows") != NULL;
     Strings ignored = {0};
-    bool active = true;
+    bool active = true, features = false;
     const char *s = text;
     while (*(s = clack_toml_space(s, true))) {
         if (*s == '[') {
             const char *end = s + strcspn(s, "\n]");
             if (*end != ']') return false;
             char *section = arena_strndup(a, s + 1, (size_t)(end - s - 1));
-            active = eq(section, "package") || eq(section, "build") || eq(section, "ffi") || eq(section, "lib");
+            features = eq(section, "features");
+            active = features || eq(section, "package") || eq(section, "build") || eq(section, "ffi") || eq(section, "lib");
             s = end + strcspn(end, "\n");
             continue;
         }
@@ -157,12 +160,14 @@ static bool parse_manifest(Arena *a, Project *p, const char *text, const char *t
         s = clack_toml_space(s, false);
         if (*s != '=') return false;
         s = clack_toml_space(s + 1, false);
+        if (features && !eq(key, "default")) { s += strcspn(s, "\n"); continue; }  /* what a feature brings with it is not followed */
         const char **field = eq(key, "name") ? &p->name : eq(key, "entry") ? &p->entry :
-                             eq(key, "crate_type") ? &p->crate : NULL;
+                             eq(key, "version") ? &p->release_version : eq(key, "crate_type") ? &p->crate : NULL;
         /* Consume inactive arrays too: a foreign target's multiline list
          * must not turn into top-level keys, or enter the artifact key. */
         Strings *values = NULL;
-        if (eq(key, "c_flags")) values = &p->flags;
+        if (features) values = &p->features;
+        else if (eq(key, "c_flags")) values = &p->flags;
         else if (eq(key, "link_libs")) values = &p->libs;
         else if (eq(key, "c_sources")) values = &p->sources;
         else if (eq(key, "frameworks") || eq(key, "macos_frameworks")) values = mac ? &p->frameworks : &ignored;
@@ -361,6 +366,7 @@ typedef struct Build {
     SemaProgram sema;
     MirProgram mir;
     VerifyReport proofs;
+    bool whole;  /* see once_more */
     StrBuf c, h;
     struct CUnits units;  /* the parts of a long program; none when it is compiled as one */
     const BuildRequest *req;
@@ -422,7 +428,21 @@ static void cleanup_build(Build *b) {
     arena_free(&b->arena);
 }
 
-static bool analyze(Build *b) {
+/* What `#[cfg]`, `cfg!` and `env!("CARGO_..")` answer with. */
+static void configure(Build *b) {
+    const BuildRequest *r = b->req;
+    Project *p = &b->project;
+    const char *on = r->features ? r->features : "";
+    for (int i = 0; i < p->features.n; ++i) on = concat(&b->arena, concat(&b->arena, on, ","), p->features.v[i]);
+    const char *root = *p->root ? p->root : ".";
+    char cwd[PATH_CAP];
+    if (*root != '/' && !(*root && root[1] == ':') && clack_cwd(cwd, sizeof(cwd))) root = eq(root, ".") ? arena_strdup(&b->arena, cwd) : join(&b->arena, cwd, root);
+    clack_cfg = (ClackCfg){.target = b->target, .features = on, .pkg_name = p->name, .pkg_version = p->release_version ? p->release_version : "0.0.0",
+                           .pkg_dir = root, .test = r->test_mode, .release = r->release, .whole = b->whole};
+}
+
+static bool analyze_as_written(Build *b) {
+    configure(b);
     Arena *a = &b->arena;
     const char *path = b->project.entry;
     int id = sourceset_load(&b->ss, path);
@@ -430,7 +450,9 @@ static bool analyze(Build *b) {
     SourceFile *root = &b->ss.files[id];
     bool rust = root->is_rust_dialect || eq(extension(path), ".rs");
     TokenList tokens = {0};
-    if (!clack_lex(a, root, rust, &tokens, &b->diags)) { clack_token_list_free(&tokens); return false; }
+    if (!clack_lex_file(a, &b->ss, id, rust, &tokens, &b->diags)) { clack_token_list_free(&tokens); return false; }
+    clack_cfg.file = b->ss.files[id].path;
+    clack_exports_of(a, &b->ss, &b->project.uses, path);
     ModuleAst *mod = clack_parse(a, &tokens, id, b->project.name, &b->diags);
     clack_token_list_free(&tokens);
     if (!mod || b->diags.error_count) return false;
@@ -438,11 +460,41 @@ static bool analyze(Build *b) {
     if (!clack_sema_check(a, &b->ss, mod, parent_dir(a, path), &b->project.uses, &b->sema, &b->diags) ||
         b->diags.error_count) return false;
     if (!clack_build_and_check_mir(a, &b->sema, &b->mir, &b->diags) || b->diags.error_count) return false;
+    clack_generics_checked(a, &b->sema, &b->mir, b->req->verify_strict, &b->diags);
     return clack_verify_mir(a, &b->sema, &b->mir, b->req->verify_strict, &b->proofs, &b->diags)
            && !b->diags.error_count;
 }
 
-static bool generate(Build *b) {
+/* Most small programs do without the stage that works out every type (generic.c), and are built faster for it. One where a type is not known
+ * without it, or a method that is written in Clack is called on something nobody took for a text, goes through it after all. If that finds
+ * fault, too, what was said first stands. */
+static bool once_more(Build *b, DiagList *was) {
+    static const char *const about_types[] = {"CL3003", "CL3009", "CL6001"};
+    if (b->whole || b->sema.whole) return false;
+    const char *first = NULL;
+    for (int i = 0; i < b->diags.count && !first; ++i) if (b->diags.items[i].level == DIAG_ERROR) first = b->diags.items[i].code;
+    if (!first) return false;  /* it did not get as far as the types: there is no such file */
+    bool types = false;
+    for (size_t i = 0; i < COUNT(about_types); ++i) types |= eq(first, about_types[i]);
+    if (!types) return false;
+    *was = b->diags; diag_init(&b->diags);
+    b->sema = (SemaProgram){0}; b->mir = (MirProgram){0}; b->proofs = (VerifyReport){0}; b->whole = true;
+    return true;
+}
+static bool settled(Build *b, DiagList *was, bool ok) {
+    if (ok) diag_free(was); else { diag_free(&b->diags); b->diags = *was; }
+    return ok;
+}
+
+static bool analyze(Build *b) {
+    DiagList was;
+    bool ok = analyze_as_written(b);
+    if (!ok && once_more(b, &was)) ok = settled(b, &was, analyze_as_written(b));
+    clack_generic_names(&b->arena, &b->diags);
+    return ok;
+}
+
+static bool generate_as_known(Build *b) {
     const BuildRequest *r = b->req;
     CodegenOpts opts = {
         .emit_line_directives = true,
@@ -462,6 +514,18 @@ static bool generate(Build *b) {
         complain("cannot write header", r->header_out_path); return false;
     }
     return true;
+}
+
+static bool generate(Build *b) {
+    DiagList was;
+    if (generate_as_known(b)) return true;
+    if (!once_more(b, &was)) { clack_generic_names(&b->arena, &b->diags); return false; }
+    sb_free(&b->c); sb_init(&b->c); sb_free(&b->h); sb_init(&b->h);
+    for (int i = 0; i < b->units.n; ++i) sb_free(&b->units.v[i]);
+    b->units.n = 0;
+    bool ok = settled(b, &was, analyze_as_written(b) && generate_as_known(b));
+    clack_generic_names(&b->arena, &b->diags);
+    return ok;
 }
 
 static int tool(Build *b, const char **argv, int n, bool quiet) {
@@ -1058,7 +1122,7 @@ static void ask(Build *b, bool ephemeral) {
     if (r->no_cache || r->check_only || r->verbose || r->json_diag || r->evidence_path || r->antt_out_dir || r->header_out_path || !eq(p->crate, "bin") ||
         p->sources.n || p->flags.n || p->libs.n || p->frameworks.n || p->packages.n || !lean(b) || !clack_cwd(cwd, sizeof(cwd))) return;
     StrBuf q = {0};
-    const char *parts[] = {b->compiler_sha, b->target, b->cc, b->version, b->quick_version, cwd, p->entry, p->name, ephemeral ? "" : b->output, with ? with : "", runtime ? runtime : "", p->manifest ? p->manifest : ""};
+    const char *parts[] = {b->compiler_sha, b->target, b->cc, b->version, b->quick_version, cwd, p->entry, p->name, r->features ? r->features : "", ephemeral ? "" : b->output, with ? with : "", runtime ? runtime : "", p->manifest ? p->manifest : ""};
     for (size_t i = 0; i < COUNT(parts); ++i) key_part(&q, parts[i]);
     clack_cc_env_key(&q);
     clack_runtime_key(&q);
@@ -1089,7 +1153,7 @@ static bool answered(Build *b) {
     return ok;
 }
 static void remember(Build *b) {
-    if (!*b->question || b->diags.count) return;
+    if (!*b->question || b->diags.count || clack_cfg.read_outside) return;  /* the sources do not say all */
     StrBuf s = {0};
     sb_printf(&s, "%s\n", b->key);
     for (int i = 0; i < b->ss.count; ++i) if (!b->ss.files[i].in_memory) sb_printf(&s, "+%s %s\n", b->ss.files[i].sha256, b->ss.files[i].path);
@@ -1299,8 +1363,9 @@ static bool export_reports(Build *b) {
         char version[VERSION_CAP];
         if (!clack_cc_version(b->cc, version, sizeof(version))) { complain("the C compiler does not say its version", b->cc); return false; }
         if (clack_is_dir(path)) path = join(&b->arena, path, ".clack-evidence.json");
-        if (!make_parent(&b->arena, path) || !clack_write_evidence_json(path, &b->ss, &b->sema,
-            &b->mir, &b->proofs, b->target, version, b->compiler_sha, b->binary_sha)) {
+        char exe[PATH_CAP], own_sha[65];  /* evidence names the compiler's file itself */
+        if (!make_parent(&b->arena, path) || !clack_executable_path(exe, sizeof(exe)) || !clack_sha256_file_hex(exe, own_sha) || !clack_write_evidence_json(path, &b->ss, &b->sema,
+            &b->mir, &b->proofs, b->target, version, own_sha, b->binary_sha)) {
             complain("failed to write evidence", path); return false;
         }
     }
@@ -1318,6 +1383,8 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
     bool ok = false;
     if (out && cap) *out = 0;
     b.target = resolve_target(req->target);
+    if (!req->check_only && !req->no_cache) { char root[PATH_CAP]; clack_cas_root(root, sizeof(root)); if (*root) clack_mkdir_p(root); }
+    bool using = clack_cas_use();
     if (!b.target) { complain("unsupported target (see clack doctor)", req->target); goto done; }
     if (!load_project(&b.arena, &b.project, req, b.target) || !load_packages(&b.arena, &b.project, req, b.target, &b.ss)) goto done;
     b.output = artifact_path(&b.arena, req, &b.project, b.target);
@@ -1337,8 +1404,7 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
             goto done;
         }
         find_quick(&b);
-        char exe[PATH_CAP];
-        if (!clack_executable_path(exe, sizeof(exe)) || !clack_sha256_file_hex(exe, b.compiler_sha)) {
+        if (!clack_compiler_id(b.compiler_sha)) {
             complain("cannot hash compiler executable", "clack"); goto done;
         }
     }
@@ -1348,7 +1414,7 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
         ok = true; goto done;
     }
     if (!before && (!analyze(&b) || !distinct_outputs(&b))) goto done;
-    if ((!req->check_only || req->header_out_path) && !generate(&b)) goto done;
+    if ((!verify || req->header_out_path) && !generate(&b)) goto done;  /* a check does it, too: some faults show only there */
     if (!req->check_only && starts_first(&b)) { b.cc = b.quick; strcpy(b.version, b.quick_version); }
     if (!req->check_only && !compile_artifact(&b)) goto done;
     if (!export_reports(&b)) goto done;
@@ -1381,6 +1447,7 @@ done:
         else if (b.diags.count) diag_print_json(&b.diags, &b.ss, stderr);
     } else if (b.diags.count) diag_print_human(&b.diags, &b.ss, stderr);
     cleanup_build(&b);
+    if (using) clack_cas_leave();
     return ok ? 0 : 1;
 }
 
@@ -1696,7 +1763,7 @@ static bool format_source(Arena *a, const SourceFile *file, StrBuf *out, DiagLis
         fmt_start(&f, space, clause ? 1 : 0);
         sb_push_len(out, file->data + start, end - start);
         f.tight = k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_DOT || k == TOK_COLONCOLON ||
-            k == TOK_DOTDOT || k == TOK_DOTDOTEQ || k == TOK_HASH || k == TOK_BANG || k == TOK_TILDE ||
+            k == TOK_DOTDOT || k == TOK_DOTDOTEQ || k == TOK_HASH || k == TOK_DOLLAR || k == TOK_BANG || k == TOK_TILDE ||
             ((k == TOK_MINUS || k == TOK_STAR || k == TOK_AMP) && !value_token(prev)) ||
             (k == TOK_LBRACE && next == TOK_RBRACE);
         if (k == TOK_LPAREN) ++f.parens;
@@ -1839,7 +1906,7 @@ static int migrate_file(const char *path, bool walking) {
     const char *patterns[][2] = {
         {"unsafe", "review unsafe blocks and isolate FFI"},
         {"use std::", "check standard library imports against Clack's built-ins"},
-        {"async ", "port async code to an explicit state machine"},
+        {"async ", "async and .await block their thread; replace tokio:: calls with std::task, std::time and std::sync"},
         {".unwrap()", "prefer match or ? for fallible values"},
         {"assert!", "consider requires/ensures or prove! for invariants"},
         {"#[derive", "check supported derives"},

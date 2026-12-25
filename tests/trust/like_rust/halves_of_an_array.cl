@@ -1,0 +1,1 @@
+fn main() { let mut m = [[0u8; 3]; 2]; for (i, r) in m.iter_mut().enumerate() { for (j, c) in r.iter_mut().enumerate() { *c = (i * 3 + j) as u8; } } let (a, b) = m.split_at_mut(1); a[0].copy_from_slice(&b[0]); b[0][1..].fill(7); println!("{:?}", m); }

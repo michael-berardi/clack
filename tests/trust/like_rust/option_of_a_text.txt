@@ -1,0 +1,21 @@
+24
+Some("") None true false 2
+Greater Some(Less)
+Some("") true
+Some("")
+Some("")
+Some("x") None
+Some("q") Some("")
+"" Some("")
+Some("cd") None 0 99
+"" Some("st")
+R { a: Some("a"), b: Some(None), c: [None, Some(""), Some("z")] } true true
+Some(None) Some(Some("")) None
+Some(["a", ""])
+sn
+Some("") None
+Some("") None
+None Some("a")
+""
+Some("") 1
+[a][][b]

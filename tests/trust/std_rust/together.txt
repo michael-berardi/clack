@@ -1,0 +1,19 @@
+a_b ab
+1-02!
+[1, 7] true 1
+2 n
+m
+n
+Some(1)
+[1, 2] 1
+2
+false true
+[0, 1]
+Some(0)
+{"a": [2], "z": [1]}
+true false
+Some([9])
+[3, 4]
+NotFound No such file or directory (os error 2)
+"PING\n"
+[1, 2, 3]

@@ -1,0 +1,856 @@
+clack-package 1
+1010 README.md
+15569 c/sysinfo.c
+200 clack.toml
+11136 src/lib.clack
+
+# sysinfo
+
+Processes, memory, processor and disk space. macOS; Linux reads `/proc`.
+
+```
+for pid in sysinfo::tree(sysinfo::current_pid()) {
+    if let Some(p) = sysinfo::process(pid) {
+        println!("{} {} {}", p.pid, p.memory, p.name);
+    }
+}
+```
+
+## Functions
+
+- `pids`, `processes`, `process(pid)`: parent, user, group, start time, resident memory, processor time, name.
+- `tree(root)`, `exe`, `cwd`, `command_line`, `environment`, `current_pid`.
+- `signal(pid, start_time, sig)`: only if it is still the same process.
+- `memory()`, `cpu_ticks()` with `cpu_usage(&before, &after)`, `disk(path)`, `disks()` with path, device, kind and sizes of each mounted volume.
+
+## Does not do
+
+- No processor use per process as a percentage: take `cpu_ns` twice and divide.
+- No network or temperatures.
+- `available` space is what `df` shows; macOS can free more by deleting purgeable files.
+- macOS hides memory, time and often the command line of other users' processes.
+
+## Licence
+
+Apache-2.0, as Clack itself.
+#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/types.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <sys/mount.h>
+#include <sys/sysctl.h>
+#else
+#include <dirent.h>
+#include <mntent.h>
+#endif
+#include "clack_rt.h"
+
+static void push(ClackVec *v, int64_t x) { clack_vec_push_raw(v, &x); }
+static void put(ClackVec *v, const char *p, size_t n) {
+    clack_vec_reserve(v, n);
+    memcpy(v->data + v->len, p, n);
+    v->len += n;
+}
+
+/* Larger numbers would be cut to 32 bits and name another process. */
+static bool real_pid(int64_t pid) { return pid > 0 && pid <= INT32_MAX; }
+
+#ifdef __APPLE__
+bool clk_si_pids(ClackVec *out) {
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    /* Processes that start between the two calls can make the list too long for the room. */
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        size_t size = 0;
+        if (sysctl(mib, 3, NULL, &size, NULL, 0)) return false;
+        size += size / 4 + 4096;
+        struct kinfo_proc *all = malloc(size);
+        if (!all) return false;
+        bool ok = !sysctl(mib, 3, all, &size, NULL, 0);
+        int e = errno;
+        for (size_t i = 0; ok && i < size / sizeof *all; ++i) if (all[i].kp_proc.p_pid > 0) push(out, all[i].kp_proc.p_pid);
+        free(all);
+        if (ok) return true;
+        if (e != ENOMEM) return false;
+    }
+    return false;
+}
+
+static bool info(int64_t pid, struct kinfo_proc *k) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid};
+    size_t size = sizeof *k;
+    return real_pid(pid) && !sysctl(mib, 4, k, &size, NULL, 0) && size == sizeof *k;
+}
+
+/* parent, user, group, start in seconds, memory in bytes, processor time in ns, 1 if memory and time are known */
+bool clk_si_stat(int64_t pid, ClackVec *out) {
+    struct kinfo_proc k;
+    if (!info(pid, &k)) return false;
+    struct proc_taskinfo t;
+    bool task = proc_pidinfo((int)pid, PROC_PIDTASKINFO, 0, &t, sizeof t) == (int)sizeof t;
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    push(out, k.kp_eproc.e_ppid);
+    push(out, k.kp_eproc.e_ucred.cr_uid);
+    push(out, k.kp_eproc.e_pgid);
+    push(out, k.kp_proc.p_starttime.tv_sec);
+    push(out, task ? (int64_t)t.pti_resident_size : 0);
+    push(out, task ? (int64_t)((t.pti_total_user + t.pti_total_system) * base.numer / base.denom) : 0);
+    push(out, task);
+    return true;
+}
+
+bool clk_si_name(int64_t pid, ClackVec *out) {
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    if (real_pid(pid) && proc_pidpath((int)pid, path, sizeof path) > 0) {
+        const char *slash = strrchr(path, '/');
+        const char *name = slash ? slash + 1 : path;
+        put(out, name, strlen(name));
+        return true;
+    }
+    struct kinfo_proc k;
+    if (!info(pid, &k)) return false;
+    put(out, k.kp_proc.p_comm, strnlen(k.kp_proc.p_comm, sizeof k.kp_proc.p_comm));
+    return true;
+}
+
+bool clk_si_exe(int64_t pid, ClackVec *out) {
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    int n = real_pid(pid) ? proc_pidpath((int)pid, path, sizeof path) : 0;
+    if (n <= 0) return false;
+    put(out, path, (size_t)n);
+    return true;
+}
+
+bool clk_si_cwd(int64_t pid, ClackVec *out) {
+    struct proc_vnodepathinfo v;
+    if (!real_pid(pid) || proc_pidinfo((int)pid, PROC_PIDVNODEPATHINFO, 0, &v, sizeof v) != (int)sizeof v) return false;
+    put(out, v.pvi_cdir.vip_path, strnlen(v.pvi_cdir.vip_path, sizeof v.pvi_cdir.vip_path));
+    return true;
+}
+
+static bool read_procargs(int64_t pid, ClackVec *cmd_out, ClackVec *env_out) {
+    int mib[3] = {CTL_KERN, KERN_PROCARGS2, (int)pid};
+    if (!real_pid(pid)) return false;
+    size_t size = 0;
+    char *buf = NULL;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (sysctl(mib, 3, NULL, &size, NULL, 0) || size < sizeof(int)) return false;
+        size_t cap = size + 64;
+        buf = malloc(cap);
+        if (!buf) return false;
+        size = cap;
+        if (!sysctl(mib, 3, buf, &size, NULL, 0)) break;
+        int e = errno;
+        free(buf);
+        buf = NULL;
+        if (e != ENOMEM) return false;
+    }
+    if (!buf || size < sizeof(int)) { free(buf); return false; }
+    int argc;
+    memcpy(&argc, buf, sizeof argc);
+    char *p = buf + sizeof argc, *end = buf + size;
+    p += strnlen(p, (size_t)(end - p));
+    while (p < end && !*p) ++p;
+    for (int i = 0; i < argc && p < end; ++i) {
+        size_t n = strnlen(p, (size_t)(end - p));
+        if (cmd_out) { put(cmd_out, p, n); put(cmd_out, "", 1); }
+        p += n + 1;
+    }
+    while (env_out && p < end && *p) {
+        size_t n = strnlen(p, (size_t)(end - p));
+        put(env_out, p, n);
+        put(env_out, "", 1);
+        p += n + 1;
+    }
+    free(buf);
+    return true;
+}
+
+/* Arguments (or environment), each ended by a zero byte. */
+bool clk_si_args(int64_t pid, bool environment, ClackVec *out) {
+    return read_procargs(pid, environment ? NULL : out, environment ? out : NULL);
+}
+
+bool clk_si_args_both(int64_t pid, ClackVec *cmd_out, ClackVec *env_out) {
+    return read_procargs(pid, cmd_out, env_out);
+}
+
+/* total and available bytes */
+bool clk_si_memory(ClackVec *out) {
+    uint64_t total = 0;
+    size_t len = sizeof total;
+    if (sysctlbyname("hw.memsize", &total, &len, NULL, 0)) return false;
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    mach_port_t host = mach_host_self();
+    vm_size_t page = 0;
+    bool ok = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &n) == KERN_SUCCESS &&
+              host_page_size(host, &page) == KERN_SUCCESS;
+    mach_port_deallocate(mach_task_self(), host);
+    if (!ok) return false;
+    /* What Apple's memorystatus_notify.md calls available: free (speculative pages included), active and inactive. */
+    uint64_t free_pages = (uint64_t)vm.free_count + vm.active_count + vm.inactive_count;
+    push(out, (int64_t)total);
+    push(out, (int64_t)(free_pages * page));
+    return true;
+}
+
+/* busy and total processor ticks since start, over all processors */
+bool clk_si_cpu(ClackVec *out) {
+    /* Per processor: the sum that the system offers has 32 bits, and 16 idle processors fill them in a month. */
+    natural_t cpus = 0;
+    processor_info_array_t info = NULL;
+    mach_msg_type_number_t n = 0;
+    mach_port_t host = mach_host_self();
+    bool ok = host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &cpus, &info, &n) == KERN_SUCCESS;
+    mach_port_deallocate(mach_task_self(), host);
+    if (!ok) return false;
+    int64_t busy = 0, idle = 0;
+    const processor_cpu_load_info_data_t *c = (const processor_cpu_load_info_data_t *)(const void *)info;
+    for (natural_t i = 0; i < cpus; ++i) {
+        busy += (int64_t)c[i].cpu_ticks[CPU_STATE_USER] + c[i].cpu_ticks[CPU_STATE_SYSTEM] + c[i].cpu_ticks[CPU_STATE_NICE];
+        idle += c[i].cpu_ticks[CPU_STATE_IDLE];
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)info, n * sizeof *info);
+    push(out, busy);
+    push(out, busy + idle);
+    return true;
+}
+
+/* Bytes of the volume that holds the path. Not statvfs: its block counts have 32 bits here, 16 TB. */
+bool clk_si_disk(const ClackString *path, ClackVec *out) {
+    struct statfs v;
+    if (!path->len || memchr(path->data, 0, path->len) || statfs(path->data, &v)) return false;
+    push(out, (int64_t)(v.f_blocks * v.f_bsize));
+    push(out, (int64_t)(v.f_bavail * v.f_bsize));
+    return true;
+}
+
+/* For each volume the path, the device and the kind, each ended by a zero byte, and its size and room. The numbers are what
+ * the system has at hand: asking a file server that is gone could take for ever. */
+bool clk_si_disks(ClackVec *names, ClackVec *sizes) {
+    int have = getfsstat(NULL, 0, MNT_NOWAIT);
+    if (have < 0) return false;
+    size_t room = ((size_t)have + 16) * sizeof(struct statfs);
+    struct statfs *all = malloc(room);
+    if (!all) return false;
+    have = getfsstat(all, (int)room, MNT_NOWAIT);
+    for (int i = 0; i < have; ++i) {
+        if (all[i].f_flags & MNT_DONTBROWSE) continue;
+        put(names, all[i].f_mntonname, strnlen(all[i].f_mntonname, sizeof all[i].f_mntonname));
+        put(names, "", 1);
+        put(names, all[i].f_mntfromname, strnlen(all[i].f_mntfromname, sizeof all[i].f_mntfromname));
+        put(names, "", 1);
+        put(names, all[i].f_fstypename, strnlen(all[i].f_fstypename, sizeof all[i].f_fstypename));
+        put(names, "", 1);
+        push(sizes, (int64_t)(all[i].f_blocks * all[i].f_bsize));
+        push(sizes, (int64_t)(all[i].f_bavail * all[i].f_bsize));
+    }
+    free(all);
+    return have >= 0;
+}
+#else
+static size_t slurp(const char *path, char **out) {
+    FILE *f = fopen(path, "rb");
+    *out = NULL;
+    if (!f) return 0;
+    size_t len = 0, cap = 4096;
+    char *buf = malloc(cap + 1);
+    while (buf) {
+        len += fread(buf + len, 1, cap - len, f);
+        if (len < cap) break;
+        cap *= 2;
+        char *more = realloc(buf, cap + 1);
+        if (!more) free(buf);
+        buf = more;
+    }
+    fclose(f);
+    if (!buf) return 0;
+    buf[len] = 0;
+    *out = buf;
+    return len;
+}
+
+bool clk_si_pids(ClackVec *out) {
+    DIR *d = opendir("/proc");
+    if (!d) return false;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        char *end;
+        long pid = strtol(e->d_name, &end, 10);
+        if (pid > 0 && !*end) push(out, pid);
+    }
+    closedir(d);
+    return true;
+}
+
+bool clk_si_stat(int64_t pid, ClackVec *out) {
+    char path[64], *text;
+    snprintf(path, sizeof path, "/proc/%lld/stat", (long long)pid);
+    if (!slurp(path, &text)) { free(text); return false; }
+    char *p = strrchr(text, ')');
+    long long ppid, pgrp, utime, stime, start, rss;
+    char state;
+    bool ok = p && sscanf(p + 1, " %c %lld %lld %*d %*d %*d %*u %*u %*u %*u %*u %lld %lld %*d %*d %*d %*d %*d %*d %lld %*u %lld",
+                          &state, &ppid, &pgrp, &utime, &stime, &start, &rss) == 7;
+    free(text);
+    if (!ok) return false;
+    struct stat st;
+    snprintf(path, sizeof path, "/proc/%lld", (long long)pid);
+    if (stat(path, &st)) return false;
+    long hz = sysconf(_SC_CLK_TCK);
+    long long boot = 0;
+    if (slurp("/proc/stat", &text)) {
+        char *b = strstr(text, "\nbtime ");
+        if (b) boot = atoll(b + 7);
+    }
+    free(text);
+    push(out, ppid);
+    push(out, st.st_uid);
+    push(out, pgrp);
+    push(out, boot + start / hz);
+    push(out, rss * sysconf(_SC_PAGESIZE));
+    push(out, (utime + stime) * (1000000000 / hz));
+    push(out, 1);
+    return true;
+}
+
+static bool file_of(int64_t pid, const char *leaf, ClackVec *out) {
+    char path[64], *text;
+    snprintf(path, sizeof path, "/proc/%lld/%s", (long long)pid, leaf);
+    size_t n = slurp(path, &text);
+    if (!text) return false;
+    put(out, text, n);
+    free(text);
+    return true;
+}
+
+static bool link_of(int64_t pid, const char *leaf, ClackVec *out) {
+    char path[64], to[4096];
+    snprintf(path, sizeof path, "/proc/%lld/%s", (long long)pid, leaf);
+    ssize_t n = readlink(path, to, sizeof to);
+    if (n <= 0) return false;
+    put(out, to, (size_t)n);
+    return true;
+}
+
+bool clk_si_name(int64_t pid, ClackVec *out) {
+    if (!file_of(pid, "comm", out)) return false;
+    if (out->len && out->data[out->len - 1] == '\n') --out->len;
+    return true;
+}
+bool clk_si_exe(int64_t pid, ClackVec *out) { return link_of(pid, "exe", out); }
+bool clk_si_cwd(int64_t pid, ClackVec *out) { return link_of(pid, "cwd", out); }
+bool clk_si_args(int64_t pid, bool environment, ClackVec *out) { return file_of(pid, environment ? "environ" : "cmdline", out); }
+bool clk_si_args_both(int64_t pid, ClackVec *cmd_out, ClackVec *env_out) {
+    bool a = file_of(pid, "cmdline", cmd_out);
+    bool b = file_of(pid, "environ", env_out);
+    return a || b;
+}
+
+bool clk_si_memory(ClackVec *out) {
+    char *text;
+    if (!slurp("/proc/meminfo", &text)) { free(text); return false; }
+    char *t = strstr(text, "MemTotal:"), *a = strstr(text, "MemAvailable:");
+    if (t && a) { push(out, atoll(t + 9) * 1024); push(out, atoll(a + 13) * 1024); }
+    free(text);
+    return t && a;
+}
+
+bool clk_si_cpu(ClackVec *out) {
+    char *text;
+    if (!slurp("/proc/stat", &text)) { free(text); return false; }
+    long long v[8] = {0};
+    bool ok = sscanf(text, "cpu %lld %lld %lld %lld %lld %lld %lld %lld", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) >= 4;
+    free(text);
+    if (!ok) return false;
+    int64_t total = 0;
+    for (int i = 0; i < 8; ++i) total += v[i];
+    push(out, total - v[3] - v[4]);
+    push(out, total);
+    return true;
+}
+
+bool clk_si_disk(const ClackString *path, ClackVec *out) {
+    struct statvfs v;
+    if (!path->len || memchr(path->data, 0, path->len) || statvfs(path->data, &v)) return false;
+    push(out, (int64_t)((uint64_t)v.f_blocks * v.f_frsize));
+    push(out, (int64_t)((uint64_t)v.f_bavail * v.f_frsize));
+    return true;
+}
+
+/* For each volume the path, the device and the kind, each ended by a zero byte, and its size and room. */
+bool clk_si_disks(ClackVec *names, ClackVec *sizes) {
+    FILE *f = setmntent("/proc/self/mounts", "r");
+    if (!f) return false;
+    struct mntent m;
+    char line[8192];
+    while (getmntent_r(f, &m, line, sizeof line)) {
+        struct statvfs v;
+        /* A disk, a pool such as tank/home, or whatever is at the root. Not a file server: asking one that is gone could take
+         * for ever. */
+        const char *from = m.mnt_fsname;
+        if (!strncmp(from, "//", 2) || strchr(from, ':') || (!strchr(from, '/') && strcmp(m.mnt_dir, "/"))) continue;
+        if (statvfs(m.mnt_dir, &v) || !v.f_blocks) continue;
+        put(names, m.mnt_dir, strlen(m.mnt_dir) + 1);
+        put(names, m.mnt_fsname, strlen(m.mnt_fsname) + 1);
+        put(names, m.mnt_type, strlen(m.mnt_type) + 1);
+        push(sizes, (int64_t)((uint64_t)v.f_blocks * v.f_frsize));
+        push(sizes, (int64_t)((uint64_t)v.f_bavail * v.f_frsize));
+    }
+    endmntent(f);
+    return true;
+}
+#endif
+
+/* Asks again who the process is directly before the signal: the caller may have looked long ago. */
+bool clk_si_signal(int64_t pid, int64_t start, int64_t sig) {
+    if (pid <= 1 || !real_pid(pid)) return false;
+    ClackVec now = clack_vec_with_cap(sizeof(int64_t), 8);
+    bool same = clk_si_stat(pid, &now) && ((int64_t *)(void *)now.data)[3] == start;
+    clack_vec_drop(&now);
+    return same && !kill((pid_t)pid, (int)sig);
+}
+
+int64_t clk_si_self(void) { return (int64_t)getpid(); }
+
+/* Text for a name or path; bytes that are not UTF-8 become '?'. */
+ClackString clk_si_text(const ClackVec *v, int64_t from, int64_t to) {
+    ClackString s = clack_str_new();
+    if (from < 0 || to > (int64_t)v->len || from >= to) return s;
+    const unsigned char *p = v->data + from;
+    size_t n = (size_t)(to - from);
+    for (size_t i = 0; i < n;) {
+        unsigned char c = p[i];
+        size_t len = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+        bool ok = len && i + len <= n;
+        for (size_t k = 1; ok && k < len; ++k) ok = (p[i + k] & 0xC0) == 0x80;
+        if (ok && len > 2) ok = !(c == 0xE0 && p[i + 1] < 0xA0) && !(c == 0xED && p[i + 1] > 0x9F) &&
+                               !(c == 0xF0 && p[i + 1] < 0x90) && !(c == 0xF4 && p[i + 1] > 0x8F);
+        if (ok) clack_str_push_len(&s, (const char *)p + i, len);
+        else clack_str_push_len(&s, "?", 1);
+        i += ok ? len : 1;
+    }
+    return s;
+}
+[package]
+name = "sysinfo"
+version = "1.0.0"
+description = "Processes, parents, command lines, memory, CPU and disk space."
+license = "Apache-2.0"
+
+[build]
+c_sources = ["c/sysinfo.c"]
+
+[dependencies]
+extern "C" {
+    #[axiom]
+    fn clk_si_pids(out: &mut Vec<i64>) -> bool;
+    #[axiom]
+    fn clk_si_stat(pid: i64, out: &mut Vec<i64>) -> bool;
+    #[axiom]
+    fn clk_si_name(pid: i64, out: &mut Vec<u8>) -> bool;
+    #[axiom]
+    fn clk_si_exe(pid: i64, out: &mut Vec<u8>) -> bool;
+    #[axiom]
+    fn clk_si_cwd(pid: i64, out: &mut Vec<u8>) -> bool;
+    #[axiom]
+    fn clk_si_args(pid: i64, environment: bool, out: &mut Vec<u8>) -> bool;
+    #[axiom]
+    fn clk_si_args_both(pid: i64, cmd_out: &mut Vec<u8>, env_out: &mut Vec<u8>) -> bool;
+    #[axiom]
+    fn clk_si_memory(out: &mut Vec<i64>) -> bool;
+    #[axiom]
+    fn clk_si_cpu(out: &mut Vec<i64>) -> bool;
+    #[axiom]
+    fn clk_si_disk(path: &String, out: &mut Vec<i64>) -> bool;
+    #[axiom]
+    fn clk_si_disks(names: &mut Vec<u8>, sizes: &mut Vec<i64>) -> bool;
+    #[axiom]
+    fn clk_si_signal(pid: i64, start: i64, sig: i64) -> bool;
+    #[axiom]
+    fn clk_si_self() -> i64;
+    #[axiom]
+    fn clk_si_text(v: &Vec<u8>, from: i64, to: i64) -> String;
+}
+
+/// `start_time` is in seconds since 1970 and, with `pid`, tells a process from a later one with the same number.
+/// `memory` (resident bytes) and `cpu_ns` are known only when `measured`: macOS hides them for other users' processes.
+pub struct Process {
+    pub pid: i64,
+    pub parent: i64,
+    pub user: i64,
+    pub group: i64,
+    pub start_time: i64,
+    pub memory: i64,
+    pub cpu_ns: i64,
+    pub measured: bool,
+    pub name: String,
+}
+
+fn text_of(bytes: &Vec<u8>) -> String {
+    unsafe {
+        clk_si_text(bytes, 0, bytes.len() as i64)
+    }
+}
+
+pub fn current_pid() -> i64 {
+    unsafe {
+        clk_si_self()
+    }
+}
+
+pub fn pids() -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    let _ = unsafe {
+        clk_si_pids(&mut out)
+    };
+    out
+}
+
+pub fn process(pid: i64) -> Option<Process> {
+    let mut s: Vec<i64> = Vec::new();
+    if !unsafe {
+        clk_si_stat(pid, &mut s)
+    } {
+        return None;
+    }
+    let mut name: Vec<u8> = Vec::new();
+    let _ = unsafe {
+        clk_si_name(pid, &mut name)
+    };
+    Some(Process {
+        pid: pid, parent: s[0], user: s[1], group: s[2], start_time: s[3], memory: s[4], cpu_ns: s[5], measured: s[6] == 1, name: text_of(&name)
+    })
+}
+
+/// Every process that is still there when it is looked at.
+pub fn processes() -> Vec<Process> {
+    let mut out: Vec<Process> = Vec::new();
+    for pid in pids() {
+        if let Some(p) = process(pid) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The process and everything it started, directly or not, parents before children.
+pub fn tree(root: i64) -> Vec<i64> {
+    let all = processes();
+    let mut out: Vec<i64> = Vec::new();
+    if process(root).is_none() {
+        return out;
+    }
+    out.push(root);
+    let mut i: usize = 0;
+    while i < out.len() {
+        for p in &all {
+            if p.parent == out[i] && p.pid != p.parent && !out.contains(&p.pid) {
+                out.push(p.pid);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+pub fn exe(pid: i64) -> Option<String> {
+    let mut out: Vec<u8> = Vec::new();
+    if !unsafe {
+        clk_si_exe(pid, &mut out)
+    } {
+        return None;
+    }
+    Some(text_of(&out))
+}
+
+pub fn cwd(pid: i64) -> Option<String> {
+    let mut out: Vec<u8> = Vec::new();
+    if !unsafe {
+        clk_si_cwd(pid, &mut out)
+    } {
+        return None;
+    }
+    Some(text_of(&out))
+}
+
+fn entries(pid: i64, environment: bool) -> Option<Vec<String>> {
+    let mut bytes: Vec<u8> = Vec::new();
+    if !unsafe {
+        clk_si_args(pid, environment, &mut bytes)
+    } {
+        return None;
+    }
+    Some(parts(&bytes))
+}
+
+// The texts in `bytes`, each ended by a zero byte; the last one may lack it (on Linux, when a program renamed itself).
+fn parts(bytes: &Vec<u8>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut from: usize = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            out.push(unsafe {
+                clk_si_text(bytes, from as i64, i as i64)
+            });
+            from = i + 1;
+        }
+        i += 1;
+    }
+    if from < bytes.len() {
+        out.push(unsafe {
+            clk_si_text(bytes, from as i64, bytes.len() as i64)
+        });
+    }
+    out
+}
+
+/// The command line. None when the system does not let this user see it.
+pub fn command_line(pid: i64) -> Option<Vec<String>> {
+    entries(pid, false)
+}
+
+/// NAME=value entries as the process was started with them. macOS leaves them out for protected system programs.
+pub fn environment(pid: i64) -> Option<Vec<String>> {
+    entries(pid, true)
+}
+
+/// Both the command line and environment from a single system query.
+pub fn command_line_and_environment(pid: i64) -> Option<(Vec<String>, Vec<String>)> {
+    let mut cmd_bytes: Vec<u8> = Vec::new();
+    let mut env_bytes: Vec<u8> = Vec::new();
+    if !unsafe {
+        clk_si_args_both(pid, &mut cmd_bytes, &mut env_bytes)
+    } {
+        return None;
+    }
+    Some((parts(&cmd_bytes), parts(&env_bytes)))
+}
+
+/// Sends a signal only if `pid` is still the process that started at `start_time`.
+pub fn signal(pid: i64, start_time: i64, sig: i64) -> bool {
+    unsafe {
+        clk_si_signal(pid, start_time, sig)
+    }
+}
+
+/// `available` is what programs can get without swapping: free, active and inactive pages on macOS, `MemAvailable` on Linux.
+pub struct Memory {
+    pub total: i64,
+    pub available: i64,
+}
+
+pub fn memory() -> Option<Memory> {
+    let mut out: Vec<i64> = Vec::new();
+    if !unsafe {
+        clk_si_memory(&mut out)
+    } {
+        return None;
+    }
+    Some(Memory {
+        total: out[0], available: out[1]
+    })
+}
+
+/// Processor ticks since the system started.
+pub struct CpuTicks {
+    pub busy: i64,
+    pub total: i64,
+}
+
+pub fn cpu_ticks() -> Option<CpuTicks> {
+    let mut out: Vec<i64> = Vec::new();
+    if !unsafe {
+        clk_si_cpu(&mut out)
+    } {
+        return None;
+    }
+    Some(CpuTicks {
+        busy: out[0], total: out[1]
+    })
+}
+
+/// Percent of all processors in use between two readings, 0 to 100. Wait at least 200 ms between them.
+pub fn cpu_usage(before: &CpuTicks, after: &CpuTicks) -> f64 {
+    let total = after.total - before.total;
+    if total <= 0 {
+        return 0.0;
+    }
+    let p = (after.busy - before.busy) as f64 * 100.0 / total as f64;
+    if p < 0.0 {
+        0.0
+    } else if p > 100.0 {
+        100.0
+    } else {
+        p
+    }
+}
+
+pub struct Disk {
+    pub total: i64,
+    pub available: i64,
+}
+
+/// The volume that holds `path`.
+pub fn disk(path: &str) -> Option<Disk> {
+    let p = path.to_string();
+    let mut out: Vec<i64> = Vec::new();
+    if !unsafe {
+        clk_si_disk(&p, &mut out)
+    } {
+        return None;
+    }
+    Some(Disk {
+        total: out[0], available: out[1]
+    })
+}
+
+/// A mounted volume. `kind` is the file system, such as apfs.
+pub struct Volume {
+    pub path: String,
+    pub device: String,
+    pub kind: String,
+    pub total: i64,
+    pub available: i64,
+}
+
+/// The mounted volumes, without those that macOS hides from its file manager. On Linux without network volumes and those
+/// that have no device.
+pub fn disks() -> Vec<Volume> {
+    let mut names: Vec<u8> = Vec::new();
+    let mut sizes: Vec<i64> = Vec::new();
+    let mut out: Vec<Volume> = Vec::new();
+    if !unsafe {
+        clk_si_disks(&mut names, &mut sizes)
+    } {
+        return out;
+    }
+    let texts = parts(&names);
+    let mut i: usize = 0;
+    while i * 2 + 1 < sizes.len() {
+        out.push(Volume {
+            path: texts[i * 3].clone(), device: texts[i * 3 + 1].clone(), kind: texts[i * 3 + 2].clone(), total: sizes[i * 2], available: sizes[i * 2 + 1]
+        });
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn this_process() {
+    let me = process(current_pid()).unwrap();
+    assert!(me.parent > 0 && me.measured && me.memory > 0 && me.start_time > 1700000000);
+    assert!(me.name.len() > 0);
+    assert!(exe(me.pid).unwrap().starts_with("/"));
+    assert!(cwd(me.pid).unwrap().starts_with("/"));
+    assert!(command_line(me.pid).unwrap().len() > 0);
+    assert!(environment(me.pid).unwrap().len() > 0);
+    assert!(pids().contains(&me.pid));
+    assert!(process(-1).is_none());
+    assert!(process(99999999).is_none());
+    // 2^32 more is not the same process.
+    let far = me.pid + 4294967296;
+    assert!(process(far).is_none() && exe(far).is_none() && cwd(far).is_none() && command_line(far).is_none());
+    assert!(!signal(far, me.start_time, 0));
+    assert!(signal(me.pid, me.start_time, 0));
+}
+
+#[test]
+fn child_tree_and_signal() {
+    let h = std::process::pipe_spawn("/bin/sh", vec!["-c", "export X=1; read line"], ".");
+    assert!(h >= 0);
+    let found = tree(current_pid());
+    assert!(found.len() >= 2);
+    let mut child: i64 = 0;
+    let mut started: i64 = 0;
+    for pid in &found {
+        let line = command_line(pid).unwrap_or(Vec::new());
+        if line.len() == 3 && line[2] == "export X=1; read line" {
+            child = pid;
+            started = process(pid).unwrap().start_time;
+        }
+    }
+    assert!(child > 0);
+    assert!(!signal(child, started - 100, 9));
+    assert!(signal(child, started, 9));
+    let _ = std::process::pipe_wait(h);
+}
+
+#[test]
+fn memory_processor_and_disk() {
+    let m = memory().unwrap();
+    assert!(m.total > 0 && m.available > 0 && m.available <= m.total);
+    let a = cpu_ticks().unwrap();
+    std::time::sleep_ms(200);
+    let b = cpu_ticks().unwrap();
+    let use_now = cpu_usage(&a, &b);
+    assert!(b.total > a.total && use_now >= 0.0 && use_now <= 100.0);
+    let d = disk("/").unwrap();
+    assert!(d.total >= d.available && d.total > 0);
+    assert!(disk("/no/such/path").is_none());
+}
+
+#[test]
+fn volumes() {
+    let all = disks();
+    let root = disk("/").unwrap();
+    let mut found = false;
+    for v in &all {
+        assert!(v.path.starts_with("/") && v.device.len() > 0 && v.kind.len() > 0);
+        assert!(v.total >= v.available);
+        if v.path == "/" {
+            found = true;
+            assert_eq!(v.total, root.total);
+        }
+    }
+    assert!(found);
+}
+
+// The system's own `df` as the judge of the sizes, in blocks of 1024 bytes.
+#[test]
+fn sizes_are_those_of_df() {
+    let r = std::process::run("/bin/df", vec!["-k", "/"]);
+    let line = r.stdout.lines()[1].clone();
+    let mut fields: Vec<String> = Vec::new();
+    for word in line.split(" ") {
+        if word.len() > 0 {
+            fields.push(word.to_string());
+        }
+    }
+    assert_eq!(fields[1], format!("{}", disk("/").unwrap().total / 1024));
+}
+
+#[test]
+fn text_without_a_last_zero_byte() {
+    let bytes: Vec<u8> = vec![97, 0, 0, 98, 99];
+    let p = parts(&bytes);
+    assert_eq!(p.len(), 3);
+    assert_eq!(p[2], "bc");
+}
+
+#[test]
+fn command_line_and_environment_single_query() {
+    let me = current_pid();
+    let both = command_line_and_environment(me).unwrap();
+    let cmd = command_line(me).unwrap();
+    let env = environment(me).unwrap();
+    assert_eq!(both.0.len(), cmd.len());
+    assert_eq!(both.1.len(), env.len());
+    if cmd.len() > 0 {
+        assert_eq!(both.0[0], cmd[0]);
+    }
+    assert!(command_line_and_environment(-1).is_none());
+}

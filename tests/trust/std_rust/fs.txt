@@ -1,0 +1,34 @@
+first
+second
+
+third
+3
+19 true false 600
+true
+644
+[115, 101, 99, 111, 110, 100] 12
+"\n\nthird and 4\n"
+0
+failed to fill whole buffer UnexpectedEof
+26
+26
+23890
+true true
+["big", "deep", "link"]
+26
+2
+none
+File exists (os error 17) Os { code: 17, kind: AlreadyExists, message: "File exists" } Some(17)
+DirectoryNotEmpty
+AlreadyExists
+IsADirectory
+"stream did not contain valid UTF-8"
+more text
+false true
+true
+true
+false
+bad header | Custom { kind: InvalidData, error: "bad header" }
+n 3 Other
+timed out Kind(TimedOut)
+Permission denied (os error 13)

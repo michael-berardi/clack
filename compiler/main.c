@@ -22,6 +22,7 @@ static void help(FILE *out) {
           "Paths default to the current project. Build options:\n"
           "  -o PATH                  Output artifact\n"
           "  --release                Enable optimization\n"
+          "  --features A,B           Turn on features, for #[cfg(feature = \"A\")]\n"
           "  --target TRIPLE          Select target (see doctor)\n"
           "  --crate-type TYPE        bin, staticlib or cdylib\n"
           "  --strict                 Require static verification\n"
@@ -121,7 +122,8 @@ int main(int argc, char **argv) {
             struct { const char *flag; const char **dest; } options[] = {
                 {"-o", &req.output_path}, {"--target", &req.target},
                 {"--crate-type", &req.crate_type}, {"--emit-evidence", &req.evidence_path},
-                {"--emit-antt", &req.antt_out_dir}, {"--emit-header", &req.header_out_path}
+                {"--emit-antt", &req.antt_out_dir}, {"--emit-header", &req.header_out_path},
+                {"--features", &req.features}
             };
             size_t j;
             for (j = 0; j < sizeof(options) / sizeof(*options); ++j) {

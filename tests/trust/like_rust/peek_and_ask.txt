@@ -1,0 +1,9 @@
+'a' true false
+' ' false true
+'b' true false
+'\t' false true
+'c' true false
+1 true
+2 false
+3 true
+3

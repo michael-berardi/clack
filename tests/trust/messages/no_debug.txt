@@ -1,0 +1,6 @@
+<called `Result::unwrap()` on an `Err` value>
+<a number>
+<called `Result::unwrap_err()` on an `Ok` value>
+<assertion `left == right` failed>
+<assertion `left != right` failed: both 1>
+<called `Result::unwrap()` on an `Err` value>

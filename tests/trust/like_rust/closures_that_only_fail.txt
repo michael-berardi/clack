@@ -1,0 +1,6 @@
+Ok(Pane(Host { pid: 4243 }))
+Err("terminal 5: exited")
+Err("two")
+Err("no")
+Ok(Published(Host { pid: 6 }))
+%7

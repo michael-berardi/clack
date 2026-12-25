@@ -1,0 +1,674 @@
+extern "C" {
+    #[axiom]
+    fn clk_pty_spawn(program: &String, args: &Vec<String>, set: &Vec<String>, remove: &Vec<String>, clear: bool, cwd: &String, rows: i64, cols: i64, out: &mut Vec<i64>) -> String;
+    #[axiom]
+    fn clk_pty_read(fd: i64, max: i64, timeout_ms: i64, out: &mut Vec<u8>) -> i64;
+    #[axiom]
+    fn clk_pty_write(fd: i64, data: &Vec<u8>, timeout_ms: i64) -> i64;
+    #[axiom]
+    fn clk_pty_reason(n: i64) -> String;
+    #[axiom]
+    fn clk_pty_ended(pid: i64) -> bool;
+    #[axiom]
+    fn clk_pty_resize(fd: i64, rows: i64, cols: i64) -> bool;
+    #[axiom]
+    fn clk_pty_size(fd: i64) -> i64;
+    #[axiom]
+    fn clk_pty_wait(pid: i64, block: bool) -> i64;
+    #[axiom]
+    fn clk_pty_signal(pid: i64, sig: i64) -> bool;
+    #[axiom]
+    fn clk_pty_signal_one(pid: i64, sig: i64) -> bool;
+    #[axiom]
+    fn clk_pty_foreground(fd: i64) -> i64;
+    #[axiom]
+    fn clk_pty_close(fd: i64);
+    #[axiom]
+    fn clk_pty_pause(ms: i64);
+    #[axiom]
+    fn clk_pty_open(rows: i64, cols: i64, xpixel: i64, ypixel: i64, out: &mut Vec<i64>) -> i64;
+    #[axiom]
+    fn clk_pty_spawn_on(slave_fd: i64, program: &String, arg0: &String, args: &Vec<String>, set: &Vec<String>, remove: &Vec<String>, clear: bool, cwd: &String, out: &mut Vec<i64>) -> String;
+    #[axiom]
+    fn clk_pty_resize_px(fd: i64, rows: i64, cols: i64, xpixel: i64, ypixel: i64) -> i64;
+    #[axiom]
+    fn clk_pty_size_px(fd: i64, out: &mut Vec<i64>) -> i64;
+    #[axiom]
+    fn clk_pty_wait_raw(pid: i64, block: bool) -> i64;
+}
+
+/// What to run. An empty `cwd` keeps the folder of this program.
+pub struct Command {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<String>,
+    pub removed: Vec<String>,
+    pub clear_env: bool,
+    pub cwd: String,
+}
+
+pub fn command(program: &str) -> Command {
+    Command {
+        program: program.to_string(), args: Vec::new(), env: Vec::new(), removed: Vec::new(), clear_env: false, cwd: String::new()
+    }
+}
+
+pub fn arg(c: &mut Command, value: &str) {
+    c.args.push(value.to_string());
+}
+
+pub fn env(c: &mut Command, name: &str, value: &str) {
+    c.env.push(format!("{}={}", name, value));
+}
+
+/// Takes the variable out, set before with `env` or inherited.
+pub fn env_remove(c: &mut Command, name: &str) {
+    let start = format!("{}=", name);
+    let mut kept: Vec<String> = Vec::new();
+    for entry in &c.env {
+        if !entry.starts_with(&start) {
+            kept.push(entry.clone());
+        }
+    }
+    c.env = kept;
+    c.removed.push(name.to_string());
+}
+
+/// A running program on a terminal. `status` is -1 until it has been waited for.
+pub struct Pty {
+    pub fd: i64,
+    pub pid: i64,
+    pub status: i64,
+}
+
+pub struct Exit {
+    pub code: i64,
+    pub signal: i64,
+}
+
+pub enum Read {
+    Data(Vec<u8>),
+    Timeout,
+    Closed,
+}
+
+pub fn spawn(c: &Command, rows: i64, cols: i64) -> Result<Pty, String> {
+    let mut out: Vec<i64> = Vec::new();
+    let error = unsafe {
+        clk_pty_spawn(&c.program, &c.args, &c.env, &c.removed, c.clear_env, &c.cwd, rows, cols, &mut out)
+    };
+    if error.len() > 0 {
+        return Err(error);
+    }
+    Ok(Pty {
+        fd: out[0], pid: out[1], status: -1
+    })
+}
+
+/// Up to `max` bytes. A negative timeout waits for as long as it takes.
+pub fn read(p: &Pty, max: i64, timeout_ms: i64) -> Result<Read, String> {
+    let mut out: Vec<u8> = Vec::new();
+    let n = unsafe {
+        clk_pty_read(p.fd, max, timeout_ms, &mut out)
+    };
+    if n > 0 {
+        Ok(Read::Data(out))
+    } else if n == 0 {
+        Ok(Read::Closed)
+    } else if n == -1 {
+        Ok(Read::Timeout)
+    } else {
+        Err(problem("read from", n))
+    }
+}
+
+fn problem(what: &str, n: i64) -> String {
+    let reason = unsafe {
+        clk_pty_reason(n)
+    };
+    format!("cannot {} the terminal: {}", what, reason)
+}
+
+/// Writes all of it; waits while the program does not read.
+pub fn write(p: &Pty, data: &Vec<u8>) -> Result<(), String> {
+    write_timeout(p, data, -1)?;
+    Ok(())
+}
+
+/// How many bytes the terminal took: fewer than all when the program did not read them in time.
+pub fn write_timeout(p: &Pty, data: &Vec<u8>, timeout_ms: i64) -> Result<i64, String> {
+    let n = unsafe {
+        clk_pty_write(p.fd, data, timeout_ms)
+    };
+    if n < 0 {
+        return Err(problem("write to", n));
+    }
+    Ok(n)
+}
+
+pub fn write_str(p: &Pty, text: &str) -> Result<(), String> {
+    let mut data: Vec<u8> = Vec::new();
+    for b in text.as_bytes() {
+        data.push(*b);
+    }
+    write(p, &data)
+}
+
+pub fn resize(p: &Pty, rows: i64, cols: i64) -> bool {
+    unsafe {
+        clk_pty_resize(p.fd, rows, cols)
+    }
+}
+
+/// (rows, columns)
+pub fn size(p: &Pty) -> Option<(i64, i64)> {
+    let n = unsafe {
+        clk_pty_size(p.fd)
+    };
+    if n < 0 {
+        None
+    } else {
+        Some((n / 65536, n % 65536))
+    }
+}
+
+fn exit_of(status: i64) -> Exit {
+    if status >= 256 {
+        Exit {
+            code: status - 128, signal: status - 256
+        }
+    } else {
+        Exit {
+            code: status, signal: 0
+        }
+    }
+}
+
+fn reap(p: &mut Pty, block: bool) -> Result<Option<Exit>, String> {
+    if p.status < 0 {
+        let s = unsafe {
+            clk_pty_wait(p.pid, block)
+        };
+        if s == -2 {
+            return Err("cannot wait for the program".to_string());
+        }
+        if s < 0 {
+            return Ok(None);
+        }
+        p.status = s;
+    }
+    Ok(Some(exit_of(p.status)))
+}
+
+pub fn try_wait(p: &mut Pty) -> Result<Option<Exit>, String> {
+    reap(p, false)
+}
+
+/// Read until `Closed` first: on macOS a program with unread output does not finish exiting.
+pub fn wait(p: &mut Pty) -> Result<Exit, String> {
+    let r = reap(p, true)?;
+    match r {
+        Some(e) => Ok(e),
+        None => Err("cannot wait for the program".to_string()),
+    }
+}
+
+/// Sends a signal to the whole process group of the program. False once the program has been waited for: its number may
+/// then belong to another one. `terminate` ends what the program left running.
+pub fn signal(p: &Pty, sig: i64) -> bool {
+    p.status < 0 && unsafe {
+        clk_pty_signal(p.pid, sig)
+    }
+}
+
+pub fn signal_program(p: &Pty, sig: i64) -> bool {
+    p.status < 0 && unsafe {
+        clk_pty_signal_one(p.pid, sig)
+    }
+}
+
+pub fn kill(p: &Pty) -> bool {
+    signal(p, 9)
+}
+
+/// The process group in the foreground of the terminal, or -1.
+pub fn foreground(p: &Pty) -> i64 {
+    unsafe {
+        clk_pty_foreground(p.fd)
+    }
+}
+
+// Waits for the end without reaping, and throws away output meanwhile: on macOS a program with unread output does not end.
+fn ends_within(p: &Pty, ms: i64) -> bool {
+    let start = std::time::monotonic_ns();
+    while !unsafe {
+        clk_pty_ended(p.pid)
+    } {
+        if (std::time::monotonic_ns() - start) / 1000000 >= ms {
+            return false;
+        }
+        let mut sink: Vec<u8> = Vec::new();
+        let n = unsafe {
+            clk_pty_read(p.fd, 65536, 0, &mut sink)
+        };
+        if n <= 0 {
+            unsafe {
+                clk_pty_pause(2)
+            };
+        }
+    }
+    true
+}
+
+/// SIGTERM to the group, up to `grace_ms` to leave, then SIGKILL to whatever is left of it. Discards output and reaps the
+/// program. An error if the program is still there 5 seconds after SIGKILL; `try_wait` can reap it later.
+pub fn terminate(p: &mut Pty, grace_ms: i64) -> Result<Exit, String> {
+    if p.status < 0 {
+        let _ = signal(p, 15);
+        let _ = ends_within(p, grace_ms);
+        // The program is not reaped yet, so the group is still its own.
+        let _ = kill(p);
+        if !ends_within(p, 5000) && try_wait(p)?.is_none() {
+            return Err("the program did not end after SIGKILL".to_string());
+        }
+    }
+    wait(p)
+}
+
+/// Closes the terminal. The program gets SIGHUP; wait for it or use `terminate` first.
+pub fn close(p: &mut Pty) {
+    unsafe {
+        clk_pty_close(p.fd)
+    };
+    p.fd = -1;
+}
+
+/// A newly opened master/slave pair.
+pub struct Pair {
+    pub master: i64,
+    pub slave: i64,
+}
+
+/// Opens a PTY pair with the given dimensions (including pixels). Returns Err(errno) on failure.
+pub fn open_pair(rows: i64, cols: i64, xpixel: i64, ypixel: i64) -> Result<Pair, i64> {
+    let mut out: Vec<i64> = Vec::new();
+    let rc = unsafe { clk_pty_open(rows, cols, xpixel, ypixel, &mut out) };
+    if rc < 0 {
+        return Err(-2 - rc);
+    }
+    Ok(Pair { master: out[0], slave: out[1] })
+}
+
+/// Spawns `c` on an existing `slave_fd`, using `arg0` (when non-empty) as `argv[0]`. Does not close `slave_fd`.
+/// Returns `Ok(pid)` or `Err((errno, message))`.
+pub fn spawn_on(slave_fd: i64, c: &Command, arg0: &str) -> Result<i64, (i64, String)> {
+    let mut out: Vec<i64> = Vec::new();
+    let name = arg0.to_string();
+    let error = unsafe {
+        clk_pty_spawn_on(slave_fd, &c.program, &name, &c.args, &c.env, &c.removed, c.clear_env, &c.cwd, &mut out)
+    };
+    if error.len() > 0 {
+        let code = if out.len() > 0 && out[0] <= -2 { -2 - out[0] } else { 0 };
+        return Err((code, error));
+    }
+    Ok(out[0])
+}
+
+/// Resizes `fd` including pixel dimensions. Returns Err(errno) on failure.
+pub fn resize_pixels(fd: i64, rows: i64, cols: i64, xpixel: i64, ypixel: i64) -> Result<(), i64> {
+    let rc = unsafe { clk_pty_resize_px(fd, rows, cols, xpixel, ypixel) };
+    if rc < 0 { Err(-2 - rc) } else { Ok(()) }
+}
+
+/// Reads `(rows, cols, pixel_width, pixel_height)` from `fd`. Returns Err(errno) on failure.
+pub fn size_pixels(fd: i64) -> Result<(i64, i64, i64, i64), i64> {
+    let mut out: Vec<i64> = Vec::new();
+    let rc = unsafe { clk_pty_size_px(fd, &mut out) };
+    if rc < 0 {
+        return Err(-2 - rc);
+    }
+    Ok((out[0], out[1], out[2], out[3]))
+}
+
+/// Raw read returning bytes read, 0 on EOF, -1 on timeout, or -2 - errno.
+pub fn read_raw(fd: i64, max: i64, timeout_ms: i64, out: &mut Vec<u8>) -> i64 {
+    unsafe { clk_pty_read(fd, max, timeout_ms, out) }
+}
+
+/// Raw write returning bytes written or -2 - errno.
+pub fn write_raw(fd: i64, data: &Vec<u8>, timeout_ms: i64) -> i64 {
+    unsafe { clk_pty_write(fd, data, timeout_ms) }
+}
+
+/// Raw wait returning -1 if running, >= 0 exit/signal status, or -2 - errno.
+pub fn wait_raw(pid: i64, block: bool) -> i64 {
+    unsafe { clk_pty_wait_raw(pid, block) }
+}
+
+/// Closes a raw PTY descriptor.
+pub fn close_fd(fd: i64) {
+    unsafe { clk_pty_close(fd) };
+}
+
+fn drain(p: &Pty) -> String {
+    let mut all: Vec<u8> = Vec::new();
+    loop {
+        match read(p, 4096, 5000) {
+            Ok(Read::Data(d)) => {
+                for b in &d {
+                    all.push(b);
+                }
+            }
+            _ => {
+                break;
+            }
+        }
+    }
+    let mut s = String::new();
+    for b in &all {
+        s.push(b as char);
+    }
+    s
+}
+
+#[test]
+fn environment_folder_and_exit_code() {
+    let mut c = command("sh");
+    arg(&mut c, "-c");
+    arg(&mut c, "pwd; echo $GREETING-${HOME:-gone}; stty size; exit 7");
+    env(&mut c, "GREETING", "hi");
+    env_remove(&mut c, "HOME");
+    c.cwd = "/usr".to_string();
+    let mut p = spawn(&c, 30, 100).unwrap();
+    let out = drain(&p);
+    assert!(out.contains("/usr"));
+    assert!(out.contains("hi-gone"));
+    assert!(out.contains("30 100"));
+    assert_eq!(wait(&mut p).unwrap().code, 7);
+    close(&mut p);
+}
+
+#[test]
+fn write_resize_and_read() {
+    let mut c = command("/bin/sh");
+    arg(&mut c, "-c");
+    arg(&mut c, "read x; echo got-$x; stty size");
+    let mut p = spawn(&c, 24, 80).unwrap();
+    assert!(resize(&p, 40, 120));
+    assert_eq!(size(&p).unwrap().0, 40);
+    write_str(&p, "abc\n").unwrap();
+    let out = drain(&p);
+    assert!(out.contains("got-abc"));
+    assert!(out.contains("40 120"));
+    assert_eq!(wait(&mut p).unwrap().code, 0);
+    close(&mut p);
+}
+
+#[test]
+fn timeout_and_group_kill() {
+    let mut c = command("/bin/sh");
+    arg(&mut c, "-c");
+    arg(&mut c, "trap '' TERM HUP; sleep 30 & wait");
+    let mut p = spawn(&c, 24, 80).unwrap();
+    match read(&p, 100, 100) {
+        Ok(Read::Timeout) => {}
+        _ => {
+            assert!(false);
+        }
+    }
+    assert!(try_wait(&mut p).unwrap().is_none());
+    let e = terminate(&mut p, 100).unwrap();
+    assert_eq!(e.signal, 9);
+    close(&mut p);
+}
+
+#[test]
+fn missing_program_and_folder_are_errors() {
+    assert!(spawn(&command("no-such-program-here"), 24, 80).is_err());
+    let mut c = command("/bin/sh");
+    c.cwd = "/no/such/folder".to_string();
+    assert!(spawn(&c, 24, 80).is_err());
+}
+
+#[test]
+fn a_removed_variable_is_gone() {
+    let mut c = command("/bin/sh");
+    arg(&mut c, "-c");
+    arg(&mut c, "echo ${A:-gone}-${B:-gone}-$AB");
+    env(&mut c, "A", "1");
+    env(&mut c, "AB", "3");
+    env_remove(&mut c, "A");
+    env_remove(&mut c, "B");
+    env(&mut c, "B", "2");
+    let mut p = spawn(&c, 24, 80).unwrap();
+    assert!(drain(&p).contains("gone-2-3"));
+    let _ = wait(&mut p).unwrap();
+    close(&mut p);
+}
+
+#[test]
+fn zero_bytes_and_impossible_sizes_are_refused() {
+    let mut a = command("/bin/echo");
+    arg(&mut a, "one\0two");
+    assert!(spawn(&a, 24, 80).is_err());
+    let mut b = command("/bin/echo");
+    env(&mut b, "A", "one\0two");
+    assert!(spawn(&b, 24, 80).is_err());
+    let mut d = command("/bin/echo");
+    d.cwd = "/usr\0/bin".to_string();
+    assert!(spawn(&d, 24, 80).is_err());
+    let c = command("/bin/cat");
+    assert!(spawn(&c, 70000, 80).is_err());
+    assert!(spawn(&c, 24, -1).is_err());
+    let mut p = spawn(&c, 24, 80).unwrap();
+    assert!(!resize(&p, 65536, 80));
+    assert_eq!(size(&p).unwrap().0, 24);
+    let _ = terminate(&mut p, 1000).unwrap();
+    close(&mut p);
+}
+
+#[test]
+fn a_long_time_limit_is_not_cut_short() {
+    let mut c = command("/bin/sh");
+    arg(&mut c, "-c");
+    arg(&mut c, "sleep 0.3; echo late");
+    let mut p = spawn(&c, 24, 80).unwrap();
+    match read(&p, 100, 4294967297) {
+        Ok(Read::Data(d)) => assert!(d.len() > 0),
+        _ => assert!(false),
+    }
+    let _ = terminate(&mut p, 1000).unwrap();
+    close(&mut p);
+    assert!(read(&p, 100, -1).is_err());
+    assert!(write_str(&p, "x").is_err());
+}
+
+#[test]
+fn a_write_has_a_time_limit() {
+    let mut c = command("/bin/sh");
+    arg(&mut c, "-c");
+    arg(&mut c, "stty raw -echo; echo ready; sleep 30");
+    let mut p = spawn(&c, 24, 80).unwrap();
+    match read(&p, 100, 5000) {
+        Ok(Read::Data(_)) => {}
+        _ => assert!(false),
+    }
+    let mut big: Vec<u8> = Vec::new();
+    while big.len() < 200000 {
+        big.push(97);
+    }
+    let start = std::time::monotonic_ns();
+    let n = write_timeout(&p, &big, 100).unwrap();
+    assert!(n > 0 && n < 200000);
+    assert!((std::time::monotonic_ns() - start) / 1000000 < 3000);
+    let _ = terminate(&mut p, 1000).unwrap();
+    close(&mut p);
+}
+
+fn read_some(fd: i64) -> i64 {
+    let mut out: Vec<u8> = Vec::new();
+    unsafe {
+        clk_pty_read(fd, 100, 300, &mut out)
+    }
+}
+
+#[test]
+fn two_readers_keep_their_time_limit() {
+    let mut c = command("/bin/sh");
+    arg(&mut c, "-c");
+    arg(&mut c, "stty raw -echo; printf r; exec cat");
+    let mut p = spawn(&c, 24, 80).unwrap();
+    match read(&p, 1, 5000) {
+        Ok(Read::Data(_)) => {}
+        _ => assert!(false),
+    }
+    let mut round: i64 = 0;
+    while round < 10 {
+        // One byte wakes both; the one that comes second finds nothing.
+        let a = std::thread::spawn(read_some, p.fd);
+        let b = std::thread::spawn(read_some, p.fd);
+        std::time::sleep_ms(20);
+        write_str(&p, "x").unwrap();
+        assert_eq!(std::thread::join(a) + std::thread::join(b), 0);
+        round += 1;
+    }
+    let _ = terminate(&mut p, 1000).unwrap();
+    close(&mut p);
+}
+
+#[test]
+fn no_signal_after_the_program_was_waited_for() {
+    let mut c = command("/bin/sh");
+    arg(&mut c, "-c");
+    arg(&mut c, "trap '' HUP; sleep 30 & exit 4");
+    let mut p = spawn(&c, 24, 80).unwrap();
+    let e = wait(&mut p).unwrap();
+    assert_eq!(e.code, 4);
+    // The sleep is still in the group, so only the check on `status` stops this.
+    let stopped = signal(&p, 0);
+    let _ = unsafe {
+        clk_pty_signal(p.pid, 9)
+    };
+    assert!(!stopped);
+    assert_eq!(terminate(&mut p, 100).unwrap().code, 4);
+    close(&mut p);
+}
+
+#[test]
+fn terminate_ends_what_the_program_left_running() {
+    let mut c = command("/bin/sh");
+    arg(&mut c, "-c");
+    arg(&mut c, "trap '' HUP TERM; sleep 30 & echo up; exit 4");
+    let mut p = spawn(&c, 24, 80).unwrap();
+    std::time::sleep_ms(200);
+    assert_eq!(terminate(&mut p, 1000).unwrap().code, 4);
+    std::time::sleep_ms(50);
+    assert!(!unsafe {
+        clk_pty_signal(p.pid, 0)
+    });
+    close(&mut p);
+}
+
+#[test]
+fn works_without_standard_streams() {
+    let mut c = command("/bin/sh");
+    arg(&mut c, "-c");
+    arg(&mut c, "echo to-error >&2; read x; echo got-$x");
+    // Both numbers are free again, so the terminal would get them.
+    unsafe {
+        clk_pty_close(0)
+    };
+    unsafe {
+        clk_pty_close(2)
+    };
+    let mut p = spawn(&c, 24, 80).unwrap();
+    write_str(&p, "in\n").unwrap();
+    let out = drain(&p);
+    assert!(out.contains("to-error"));
+    assert!(out.contains("got-in"));
+    let _ = wait(&mut p).unwrap();
+    close(&mut p);
+}
+
+#[test]
+fn the_program_gets_only_its_terminal() {
+    let h = std::process::pipe_spawn("/bin/cat", vec![], ".");
+    let mut c = command("/bin/sh");
+    arg(&mut c, "-c");
+    arg(&mut c, "for n in 3 4 5 6 7 8 9; do if (: >&$n) 2>/dev/null; then echo open-$n; fi; done; echo end");
+    let mut p = spawn(&c, 24, 80).unwrap();
+    let out = drain(&p);
+    assert!(out.contains("end"));
+    assert!(!out.contains("open-"));
+    let _ = wait(&mut p).unwrap();
+    close(&mut p);
+    std::process::pipe_close_stdin(h);
+    let _ = std::process::pipe_wait(h);
+}
+
+#[test]
+fn open_pair_keeps_slave_and_pixel_dimensions() {
+    let pair = open_pair(30, 100, 800, 600).unwrap();
+    let sz0 = size_pixels(pair.master).unwrap();
+    assert_eq!(sz0.0, 30);
+    assert_eq!(sz0.1, 100);
+    assert_eq!(sz0.2, 800);
+    assert_eq!(sz0.3, 600);
+    resize_pixels(pair.master, 40, 120, 1200, 900).unwrap();
+    let sz1 = size_pixels(pair.master).unwrap();
+    assert_eq!(sz1.0, 40);
+    assert_eq!(sz1.1, 120);
+    assert_eq!(sz1.2, 1200);
+    assert_eq!(sz1.3, 900);
+
+    // Spawn a fast-exiting child that prints output and exits immediately; slave stays open.
+    let mut c = command("/bin/sh");
+    arg(&mut c, "-c");
+    arg(&mut c, "printf 'UNREAD_KEPT\n'; echo arg0=$0");
+    let pid = spawn_on(pair.slave, &c, "custom-arg0").unwrap();
+    // Let child finish writing and exit while slave is still open.
+    std::time::sleep_ms(100);
+    // Master resize/size still works while slave is held open.
+    assert!(resize_pixels(pair.master, 42, 122, 1220, 920).is_ok());
+    assert_eq!(size_pixels(pair.master).unwrap().0, 42);
+    // Read buffered output while slave is open.
+    let mut buf: Vec<u8> = Vec::new();
+    let n = read_raw(pair.master, 4096, 2000, &mut buf);
+    assert!(n > 0);
+    let mut text = String::new();
+    for b in &buf { text.push(*b as char); }
+    assert!(text.contains("UNREAD_KEPT"));
+    assert!(text.contains("arg0=custom-arg0"));
+    let status = wait_raw(pid, true);
+    assert_eq!(status, 0);
+    // Master resize/size still works after child is reaped while slave is held open.
+    assert!(resize_pixels(pair.master, 44, 124, 1240, 940).is_ok());
+    let sz2 = size_pixels(pair.master).unwrap();
+    assert_eq!(sz2.0, 44);
+    assert_eq!(sz2.2, 1240);
+    assert_eq!(sz2.3, 940);
+    close_fd(pair.slave);
+    let mut eof: Vec<u8> = Vec::new();
+    assert_eq!(read_raw(pair.master, 64, 1000, &mut eof), 0);
+    close_fd(pair.master);
+}
+
+#[test]
+fn spawn_on_reports_exec_failure_and_errno() {
+    let pair = open_pair(24, 80, 0, 0).unwrap();
+    let script = format!("/tmp/clk-pty-badshebang-{}.sh", std::process::id());
+    std::fs::write(&script, "#!/no/such/interpreter\necho hi\n").unwrap();
+    let _ = std::process::run("/bin/chmod", vec!["+x", script.as_str()]);
+    let c = command(&script);
+    let r = spawn_on(pair.slave, &c, "badshebang");
+    let _ = std::fs::remove_file(&script);
+    match r {
+        Err((code, _)) => assert!(code > 0),
+        Ok(_) => assert!(false),
+    }
+    // Bad fd returns real EBADF (> 0)
+    assert!(size_pixels(-1).unwrap_err() > 0);
+    assert!(resize_pixels(-1, 24, 80, 0, 0).unwrap_err() > 0);
+    close_fd(pair.slave);
+    close_fd(pair.master);
+}

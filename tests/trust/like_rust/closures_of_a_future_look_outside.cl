@@ -1,0 +1,2 @@
+use std::cell::{Cell, RefCell}; use std::future::Future; fn block_on<F: Future>(work: F) -> F::Output { tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(work) }
+async fn go<F: Future<Output = u8>>(n: u8, f: impl FnOnce(u8) -> F) -> u8 { f(n).await + 1 } fn main() { let seen = RefCell::new(vec![]); let r = block_on(go(4, |x| { seen.borrow_mut().push(x); async move { x * 2 } })); println!("{r} {:?}", seen); }

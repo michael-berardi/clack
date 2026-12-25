@@ -1,0 +1,1 @@
+fn main() { let t = String::from("abc"); let f = |n: usize| { while n < 9 { if n == 2 { return t.clone(); } } unreachable!() }; for (k, v) in [("a", "b")] { println!("{}", f(2).contains(&format!("{k}{v}"))); } let b = f(2); for (k, v) in [("a", "b")] { println!("{}", b.contains(&format!("{k}{v}"))); } }

@@ -14,6 +14,11 @@ refused() {  # code, what; the program on stdin
   if "$clack" check "$tmp/p.cl" > "$tmp/log" 2>&1; then echo "FAIL $2: accepted"; bad=1
   elif grep -q "$1" "$tmp/log"; then echo "ok   $2"; else echo "FAIL $2: $(head -1 "$tmp/log")"; bad=1; fi
 }
+not_built() {  # code, what; the program on stdin
+  cat > "$tmp/p.cl"
+  if "$clack" build -o "$tmp/p" "$tmp/p.cl" > "$tmp/log" 2>&1; then echo "FAIL $2: built"; bad=1
+  elif grep -q "$1" "$tmp/log"; then echo "ok   $2"; else echo "FAIL $2: $(head -1 "$tmp/log")"; bad=1; fi
+}
 prints() {  # output, what; the program on stdin
   cat > "$tmp/p.cl"
   local got; got=$("$clack" run "$tmp/p.cl" 2>&1 | tr '\n' ' ')
@@ -51,17 +56,17 @@ refused CL4005 "first of a nameless list with a &mut in it" <<'E'
 fn make(v: &mut Vec<i64>) -> Vec<(&mut Vec<i64>, i64)> { vec![(v, 1)] }
 fn main() { let mut v: Vec<i64> = vec![1]; let mut w: Vec<i64> = vec![2]; let mut keep: Vec<(&mut Vec<i64>, i64)> = vec![(&mut w, 2)]; let mut r = keep.first(); { r = make(&mut v).first(); } println!("{}", r.unwrap().1); }
 E
-refused CL4005 "as_bytes where a & is wanted" <<'E'
+not_built CL6001 "as_bytes where a & is wanted" <<'E'
 fn fill(s: &String, l: &mut Vec<&Vec<u8>>) { l.push(s.as_bytes()); }
 fn main() { let s = String::from("hello"); let mut l: Vec<&Vec<u8>> = vec![]; fill(&s, &mut l); println!("{}", l[0].len()); }
 E
-refused CL4005 "trim" <<'E'
+prints "hello, hello, hello 23" "trim: a list of texts keeps its own" <<'E'
 fn fill(s: &String, l: &mut Vec<&String>) { l.push(s.trim()); }
-fn main() { let s = String::from(" hello "); let mut l: Vec<&String> = vec![]; fill(&s, &mut l); println!("{}", l[0].len()); }
+fn main() { let s = String::from(" hello, hello, hello "); let mut l: Vec<&String> = vec![]; fill(&s, &mut l); let z = String::from("another text of its own"); println!("{} {}", l[0], z.len()); }
 E
-refused CL4005 "to_uppercase" <<'E'
+prints "HELLO, HELLO, HELLO 23" "to_uppercase: a list of texts keeps its own" <<'E'
 fn fill(s: &String, l: &mut Vec<&String>) { l.push(s.to_uppercase()); }
-fn main() { let s = String::from("hello"); let mut l: Vec<&String> = vec![]; fill(&s, &mut l); println!("{}", l[0].len()); }
+fn main() { let s = String::from("hello, hello, hello"); let mut l: Vec<&String> = vec![]; fill(&s, &mut l); let z = String::from("another text of its own"); println!("{} {}", l[0], z.len()); }
 E
 refused CL4005 "split" <<'E'
 fn fill(s: &String, l: &mut Vec<&Vec<String>>) { l.push(s.split(",")); }
@@ -302,6 +307,22 @@ struct T { v: i64 }
 impl T { fn panic(&self) -> i64 { 1 } fn todo(k: i64) -> i64 { k } }
 fn unimplemented(k: i64) -> i64 { k }
 fn main() { let t = T { v: 1 }; println!("{} {} {}", t.panic(), T::todo(2), unimplemented(3)); }
+E
+# One arm with a reference and another with a value: the value ends with its arm.
+for arm in 'ps(4)' '{ let q = ps(7); q }'; do
+  cat > "$tmp/p.cl" <<< "struct P { n: i64 }
+fn ps(n: i64) -> P { P { n } }
+fn main() { let l = vec![ps(1)]; let z = match l.len() { 0 => &l[0], _ => $arm }; println!(\"{}\", z.n); }"
+  if "$clack" build -o "$tmp/p" "$tmp/p.cl" > "$tmp/log" 2>&1 || ! grep -q "type mismatch" "$tmp/log"; then echo "FAIL a reference in one arm, and in another: $arm"; bad=1
+  else echo "ok   a reference in one arm, and in another: $arm"; fi
+done
+prints "5 -7 2" "a reference to a literal is of the type that is wanted, and outlives its arm" <<'E'
+fn a(x: &u8) -> u8 { *x }
+fn b(c: bool) -> &i64 { if c { &1 } else { &2 } }
+fn main() { let y: &i32 = &-7; println!("{} {} {}", a(&5), y, b(false)); }
+E
+refused CL3003 "a literal too large for the reference" <<'E'
+fn main() { let y: &u8 = &300; println!("{}", y); }
 E
 # A method that keeps a reference in a field of what it is called on.
 for field in 'd: Vec<&Vec<i64>>|self.d.push(p);|T { d: vec![] }|t.d[0][0]' 'd: Map<String, &Vec<i64>>|self.d.insert("a", p);|T { d: Map::new() }|t.d.get("a").unwrap()[0]' \

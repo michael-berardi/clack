@@ -1,0 +1,2 @@
+C { usage: U { timed: [R { n: 1, s: "a" }, R { n: 3, s: "bx" }] } }
+C { usage: U { timed: [R { n: 1, s: "a" }, R { n: 2, s: "b" }] } }

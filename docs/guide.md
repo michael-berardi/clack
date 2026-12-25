@@ -49,7 +49,9 @@ clack test
 clack verify --strict
 ```
 
-The last command prints `contract-verified: 4 proved, 0 runtime checked, 0 unproved`.
+`clack test -- take` runs only the tests with `take` in their path. After `--` the arguments are those of Rust's test programs: `--exact`, `--skip`, `--ignored`, `--list`, `--nocapture`.
+
+`clack verify` prints `contract-verified: 4 proved, 0 runtime checked, 0 unproved`.
 
 **4. Break it.** Change `take(10, 3)` in `main` to `take(10, 30)`. Now `clack verify --strict` refuses the program with `CL5010` and points at the call. `clack run` still builds it, and stops with `requires failed` before the subtraction.
 
@@ -93,7 +95,16 @@ If the compiler cannot prove that one of these is impossible, it adds a check. T
 - Index out of bounds
 - Division by zero
 - A broken `requires` or `ensures`
-- `unwrap()` on an empty `Option`
+- `unwrap()` on an empty `Option` or an `Err`
+- A failed `assert!`, `assert_eq!` or `assert_ne!`
+
+The message is the one Rust gives, with the values where their types have `Debug`:
+
+```text
+shop.cl:12: panic: assertion `left == right` failed
+  left: 7
+ right: 8
+```
 
 ## What "verified" means
 
@@ -182,10 +193,181 @@ The same on Linux, in Debian 13 on that Mac:
 - Medians of 11 runs on the same Mac, with the release settings of each language. Every program has to print the same in all languages.
 - Clack is the fastest in 18 of the 22. C is ahead in four: by 1 and 3% in two, and by 10 and 33% in the last two rows. There C does a multiplication and an addition as one step, which rounds once. Clack rounds after each, as Rust does, so that a program gives the same result everywhere. `a.mul_add(b, c)` is the one-step form.
 - Matrices, Mandelbrot and orbits were measured with Clack 0.6.2 on a busier Mac, in all five languages, so compare them within their row. Clack 0.6.2 makes the other 19 programs byte for byte as 0.6.1 did, and their times are from 0.6.0.
+- Clack 0.7.0 was compared with 0.6.2 on these 22 programs by the instructions they execute, on a busy Mac. All print the same. 20 are within 1.3%, reading a file line by line takes 3% more, and splitting texts takes 21% more instructions with 38% less memory. A one-line program builds from nothing in the same time as with 0.6.2.
 - C and Rust have no JSON in their own library, so they are left out there. Their SHA-256, and the maps in C, are written out in the program.
 - Speed is not memory: `sort` in Clack's library uses up to 2.6 times the memory of the leanest language here. The raw results have both.
 
 [Raw results](../bench/results/programs-apple-silicon-arm64.json) · [Programs](../bench/suite) · `python3 bench/suite/run_suite.py`
+
+## async, tasks and HTTP
+
+`async fn`, `.await`, `task::spawn`, `task::timeout`, `join!` and `select!` build without an event loop: a task is a thread. `std::http` covers what most clients of web services need. See [async, tasks and HTTP](async.md), including where it differs from tokio and reqwest.
+
+Two things of Rust are not there, and `clack check` says so:
+
+- **Nothing is polled by hand.** `Future::poll`, `poll_fn`, `Poll` and `Context` need an event loop. Use `.await`, `join!`, `select!` or a timeout.
+- **One allocator.** `#[global_allocator]` and `GlobalAlloc` cannot put another in its place.
+
+## Closures
+
+Closures and iterator chains are written as in Rust and mean the same:
+
+```rust
+fn retry(times: i64, mut f: impl FnMut(i64) -> Option<i64>) -> Option<i64> {
+    for i in 0..times { if let Some(x) = f(i) { return Some(x); } }
+    None
+}
+fn main() {
+    let names = vec!["ada".to_string(), "bob".to_string()];
+    let long: Vec<String> = names.iter().filter(|n| n.len() > 2).map(|n| n.to_uppercase()).collect();
+    let mut tries = 0;
+    let got = retry(5, |i| { tries += 1; if i == 2 { Some(i * 10) } else { None } });
+    println!("{:?} {:?} {}", long, got, tries);
+}
+```
+
+A closure that is only called is written out as a plain loop or `match` where it is used. It is never called through a pointer or allocated, and the borrow checker sees that code and applies its rules to it. One that is [kept](#closures-that-are-kept) is a value.
+
+- **Closures:** `|x| ..`, `|a, b| { .. }`, `|&x|`, `|(a, b)|`, `|_|`, types for parameters and result, `move`, `return` and `?` inside, and a name for one (`let f = |x| x + 1;`). The name of a function or method works too: `.map(double)`, `.map(str::trim)`.
+- **Your own functions** take one as `impl Fn(i64) -> i64`, `&dyn Fn(..)` or `F: FnOnce(..)`.
+- **Option and Result:** `map`, `and_then`, `map_err`, `unwrap_or_else`, `ok_or_else`, `or_else`, `filter`, `is_some_and`, `is_none_or`, `is_ok_and`, `is_err_and`, `map_or`, `map_or_else`, `inspect`, `get_or_insert_with`; `then` of a `bool`.
+- **Iterators:** `map`, `filter`, `filter_map`, `flat_map`, `flatten`, `enumerate`, `rev`, `take`, `skip`, `take_while`, `skip_while`, `map_while`, `step_by`, `zip`, `chain`, `scan`, `inspect`, `cloned`, `copied`; ended by `collect`, `sum`, `product`, `count`, `fold`, `reduce`, `try_fold`, `for_each`, `try_for_each`, `any`, `all`, `find`, `find_map`, `position`, `rposition`, `min`, `max` (also `_by` and `_by_key`), `last`, `nth`, `partition`, `unzip` or a `for` loop. `std::iter` has `once`, `empty`, `repeat`, `repeat_n`, `repeat_with` and `from_fn`.
+- **Step by step:** `let mut it = v.iter();` with `next`, `peek`, `next_if`, `next_back` and `by_ref`.
+- **`collect`** makes a `Vec`, a `String`, a `Map`, any collection of Rust's library (`HashMap`, `BTreeSet`, `VecDeque`, ..), a `PathBuf`, a type with a `FromIterator` of its own, or a `Result` or `Option` of one. What is done with the value later can say which: `let all = v.iter().map(..).collect(); Pool { all }`.
+- **Lists, maps and text:** `sort_by`, `sort_by_key`, `retain`, `dedup_by_key`, `binary_search_by`, `partition_point`; `entry(..).or_insert_with(..)` and `and_modify`; `split`, `find`, `trim_matches`, `starts_with` and the like with a closure or `[',', ';']`.
+
+### Closures that are kept
+
+A closure can be stored, returned, given to a thread, or given to a function that calls itself:
+
+```clack
+struct Button { label: String, click: Box<dyn Fn(&str) -> usize> }
+
+fn adder(n: i64) -> impl Fn(i64) -> i64 { move |x| x + n }
+
+fn walk(n: i64, each: &dyn Fn(i64)) { if n > 0 { each(n); walk(n - 1, each); } }
+
+fn main() {
+    let extra = 10;
+    let b = Button { label: "ok".to_string(), click: Box::new(move |s| s.len() + extra) };
+    println!("{} {}", b.label, (b.click)("abc"));
+    walk(3, &|n| println!("{}", adder(1)(n)));
+    let words = vec!["a".to_string(), "b".to_string()];
+    let all = std::thread::spawn(move || words.join(",")).join().unwrap();
+    println!("{}", all);
+}
+```
+
+There is one rule: **a closure that is only called is written out, and one that is kept is a value.** The compiler decides it for each parameter by what the function does with it, so there is nothing to write.
+
+- **A value** is a struct with what the closure uses from around it. It is released once, and what it borrows is checked as in any struct. `move` makes that its own.
+- **`Box<dyn Fn(..)>`, `&dyn Fn(..)` and `fn(..) -> ..`** are one of the closures and functions that the program gives as one. A call picks the right one with a `match`, not through a pointer.
+- **`Fn`, `FnMut`, `FnOnce`** mean what they mean in Rust. A closure that changes what it holds is refused where an `Fn` is asked for, and one that gives it away can be called once.
+- **`std::thread::spawn(move || ..)`** gives a `JoinHandle<T>` with `join`, `is_finished` and `abort`, the same as [`task::spawn`](async.md). What the closure holds must be its own: anything borrowed is refused, except text that is written in the program. A panic in there is an `Err` for who joins it, and the program goes on.
+
+An iterator of your own (`impl Iterator for T`) has `map`, `filter`, `filter_map`, `flat_map`, `take_while`, `skip_while`, `map_while`, `step_by`, `inspect`, `enumerate`, `zip`, `chain`, `take`, `skip`, `peekable` and `by_ref`, and ends in `collect`, `sum`, `fold`, `reduce`, `find`, `find_map`, `position`, `any`, `all`, `count`, `last`, `nth`, `min`, `max` (also `_by` and `_by_key`), `partition` or a `for` loop. These run step by step.
+
+## Patterns and loops
+
+As in Rust:
+
+```clack
+let Point { x, y: up, .. } = point;            // structs, also `P(a, b)`, in `let`, parameters and `for`
+match shape {
+    Shape::Box(w, h @ 1..=9) if w > h => ..,   // guards, `@`, ranges
+    Shape::Dot(Some(1 | 2)) | Shape::None => .., // `|` at any depth, patterns inside patterns
+    Shape::Line(ref mut from, ..) => ..,        // `ref`, `ref mut`, `&x`, `..`
+    _ => ..,
+}
+match items.as_slice() { [] => .., [first, .., last] => .., [one] => .. }
+if let Some(a) = left && a > 0 && let Some(b) = right { .. }   // also `while let`
+matches!(state, State::Open | State::Half)
+let total = 'search: { for v in &list { if *v > 9 { break 'search *v; } } 0 };
+let line = loop { if let Some(l) = next() { break l; } };
+```
+
+A `match` must cover every value, and a `let`, parameter or `for` pattern must always fit, or the program is refused. `&mut p.a.x` and `&mut p.a.y` can be held at the same time.
+
+## JSON with types
+
+`serde` and `serde_json` are spelled as in Rust and are part of Clack. There is nothing to add to a project.
+
+```clack
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Account {
+    user_id: u32,
+    #[serde(default)] tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")] plan: Option<Plan>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Plan { Free, Paid { until: String } }
+
+fn load(text: &str) -> Result<Account, serde_json::Error> { serde_json::from_str(text) }
+
+let v = json!({ "userId": 7, "plan": { "kind": "free" } });
+v["plan"]["kind"].as_str();                  // Some("free"); `v["no"]["such"]` is null
+let account: Account = serde_json::from_value(v)?;
+serde_json::to_string_pretty(&account)?;
+```
+
+- **Attributes:** `rename`, `rename_all`, `rename_all_fields`, `alias`, `default`, `skip`, `skip_serializing`, `skip_deserializing`, `skip_serializing_if`, `flatten`, `tag`, `content`, `untagged`, `other`, `transparent`, `deny_unknown_fields`, `with`, `serialize_with`, `deserialize_with`. Any other is refused.
+- **Functions:** `from_str`, `from_slice`, `from_value`, `to_string`, `to_vec`, both also with `_pretty`, and `to_value`. `T: Serialize`, `T: DeserializeOwned` and an `impl Serialize` or `impl Deserialize` of your own work too, and refuse a value with `serde::de::Error::custom(..)` or `serde::ser::Error::custom(..)`.
+- **The same text, the same errors.** The tests compare with what cargo prints for the same file, including the line and column of an error.
+- **A type without the derive is refused** when the program is built, as is an attribute that names a function you do not have.
+- A `&str` in a struct can be written but not read: use `String`. An enum with a `tag` is not read from a list.
+- Decimal numbers are read exactly, as serde_json does with its `float_roundtrip` feature. Without that feature, serde_json can be off in the last digit.
+
+## Rust syntax
+
+- `macro_rules!` works as in Rust, without the `lifetime` fragment. A macro is known in the file that defines it, below its definition.
+- `#[cfg(..)]`, `#[cfg_attr(..)]` and `cfg!` know `target_os`, `target_arch`, `target_family`, `target_env`, `target_vendor`, `unix`, `windows`, `test`, `debug_assertions` and `feature`. Turn a feature on with `--features name`, or list it under `default` in `[features]` of `clack.toml`. A package sees its own `default` features, and neither `test` nor yours.
+- `env!` also knows `CARGO_PKG_NAME`, `CARGO_PKG_VERSION` (`version` in `clack.toml`) and `CARGO_MANIFEST_DIR`: in a package, those of the package.
+- `write!(to, ..)` is `to.write_fmt(format!(..))`. A `String` has `write_fmt`; give your own type a `write_fmt(&mut self, s: String)` to write to it.
+- `include!` is not supported and says so.
+- `thread_local!` gives each thread a value of its own, made when it is first used and released when the thread ends (that of the main thread is not). Use it through `with`, or for a `Cell` or `RefCell` through `get`, `set`, `take`, `replace`, `with_borrow` and `with_borrow_mut`.
+
+## Rust's standard library
+
+`use std::..` finds these under the names and with the meaning they have in Rust:
+
+- **Files and paths:** `Path`, `PathBuf`, `OsString`, `fs` with `File`, `OpenOptions`, `Metadata`, permissions, symlinks and `read_dir`.
+- **Input and output:** `io::{Read, Write, BufRead, Seek, BufReader, BufWriter, Cursor}`, `io::Error` and `ErrorKind`, `fmt::Write`.
+- **Processes and time:** `process::Command` with `Stdio`, `Child`, `Output` and process groups; `env`; `Duration`, `Instant`, `SystemTime`.
+- **Collections:** `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque` and `BinaryHeap`, with `entry`, and `&a | &b` and the like for sets.
+- **Sharing:** `Arc`, `Rc`, `Weak`, `Cell`, `RefCell`, `Mutex`, `RwLock`, `Condvar`, `Barrier`, `OnceLock`, `LazyLock`, atomics, `mpsc`.
+- **Sockets:** `TcpStream`, `TcpListener`, `UnixStream`, `UnixListener`.
+- **Values:** the methods of `String`, `char`, `Vec`, `Option`, `Result`, whole numbers and floats; `mem::{take, replace, swap}`, `cmp::{min, max, Reverse}`, `f64::consts`, `TryFrom`, `Cow`.
+
+[Closures and iterator chains](#closures) work on all of it (`map.values().map(..)`, `fs::read_dir(p)?.filter_map(..)`, `m.entry(k).or_insert_with(Vec::new)`, `.and_then(Path::parent)`), and [typed JSON](#json-with-types) reads and writes the collections, `Path`, `Duration`, `Rc`, `RefCell`, `Mutex` and `Box`. A lock taken inside a statement is given back when the statement ends, as in Rust.
+
+A program that uses none of it is no larger and builds as fast. What differs from Rust:
+
+- `v.get(i)` and `v.first()` lend the element, as in Rust, once the program names something of `std::` in this list. Without that they give a copy, and a function cannot return a reference to it.
+- `s.find(x)` is an `Option` where you use it as one. Compared with a number it is a position, `-1` for nothing.
+- `HashMap` gives its entries in the order they were added, until one is removed.
+
+## Type parameters and traits
+
+As in Rust:
+
+```clack
+struct Stack<T> { items: Vec<T> }
+impl<T: Clone> Stack<T> { fn top(&self) -> Option<&T> { self.items.last() } }
+trait Shape { const SIDES: i64; type Unit; fn area(&self) -> f64; fn name(&self) -> String { format!("{} sides", Self::SIDES) } }
+fn largest<T: PartialOrd>(v: &[T]) -> &T { .. }
+fn show(x: &impl Shape) -> impl Display { .. }
+let named: Vec<Box<dyn Named>> = vec![Box::new(square), Box::new(circle)];
+```
+
+- **Included:** type, lifetime and `const N: usize` parameters, bounds and `where`, associated types and constants, default methods, traits with parameters, `impl Trait`, `&dyn Trait` and `Box<dyn Trait>`, and `#[derive(..)]`.
+- **Traits of the language:** `Drop`, `Clone`, `Copy`, `Default`, `Debug`, `Display`, `PartialEq`, `PartialOrd`, `Ord`, `From`, `Into`, `TryFrom`, `FromStr`, `Iterator`, `Deref`, `Index`, `IndexMut`, and those of the operators, such as `Add` and `AddAssign`.
+- **Speed:** the compiler makes one plain copy of a function for each set of types it is used with. A `dyn` is a choice between the types your program puts in it.
+- **Checks:** a generic function is also checked by itself, so a missing bound is an error even if nothing calls it. What it promises with `ensures` is proved for each type it is used with. `clack verify --strict` refuses a promise of a generic function that nothing uses.
 
 ## Scope and limits
 
@@ -195,11 +377,14 @@ The same on Linux, in Debian 13 on that Mac:
 
 **Not there yet:**
 
-- Your own functions and types cannot have type parameters. `Vec`, `Map`, `Option` and `Result` do.
-- There are no closures and no trait objects (`dyn`).
-- A pattern can take apart an enum or a tuple, but not a struct. Use its fields: `p.a`.
-- Two fields of one struct can be borrowed at the same time, but not two fields of a struct inside it (`&mut p.a.x` with `&mut p.a.y`).
+- `impl Trait` in a result stands for the whole result, not for a part of one: `(i64, impl Fn())` is refused.
+- An iterator chain that you give a name (`let it = v.iter().map(..);`) is worked out at that point, not when it is used. So it must have an end, and what its closures print or change happens there.
+- A part of a text (`&s[1..]`) refers to that text, as in Rust, and a function can return it. Where Clack cannot follow it to every place it goes, it is copied.
+- A promise in a trait does not hold for its impls. Write it on each of them.
+- `let x;` without a value is refused.
+- A match on whole numbers or characters needs `_`, also when its ranges cover every value.
+- `&v[a..b]` and `&mut v[a..b]` are that part of `v` itself, in every place where Rust takes one: nothing is copied, `v` stays locked while the part is used, and a part cannot get longer or shorter. `x[a..b]` without a `&` is a copy where a value is wanted, which Rust refuses.
 - In `v[i] = x`, Clack works out `i` before `x`. Rust does it the other way round, which matters if `x` changes `i`.
-- A `match` or a loop over a `&` gives copies, so you cannot keep a reference to what it binds. Use the index: `&v[i]`.
+- A name bound through a `&` is a reference into what is there when the `&` is written out (`match &x`, `for p in &v`, `v.iter()`), or is a parameter or another such name. Otherwise it is a copy and you cannot keep a reference to it, as with `let r = &x; match r { .. }`, with `map.get(..)`, and with anything that holds a `Json`. Write the type of a list that keeps them: `let mut keep: Vec<&String> = Vec::new();`.
 - The prover handles ranges, linear arithmetic and simple counting loops. It reports other facts, such as `result == x * x`, as unproved.
-- The build cache does not shrink by itself. `clack cache gc` empties it.
+- The build cache does not shrink by itself. `clack cache gc` empties it, and waits for the builds that are using it.

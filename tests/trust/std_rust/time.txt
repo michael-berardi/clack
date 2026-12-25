@@ -1,0 +1,16 @@
+90.25s 90 90250 90.25
+1.5s 15µs 1ns 0ns
+1.2s 500.00ms
+180.5s 22.5625s
+None 0ns
+true true
+1.5s
+250 250000000
+6s false
+true
+true 1s
+0ns
+Some(1s) None
+true
+Ok(5s)
+second time provided was later than self 5s

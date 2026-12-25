@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory() as tmp:
     package('low', '1.0.0', 'pub fn n() -> i64 { 100 }\n')
     package('low', '1.2.0', 'pub struct Error { pub code: i64 }\nimpl Error { pub fn twice(&self) -> i64 { self.code * 2 } fn own(&self) -> i64 { 0 } }\n'
             'pub enum Kind { Big, Small(i64) }\npub const LIMIT: i64 = 9;\nstruct Secret { x: i64 }\n'
-            'pub fn n() -> i64 { 120 }\npub fn error(c: i64) -> Error { Error { code: c } }\npub fn small(n: i64) -> Kind { Kind::Small(n) }\nfn hidden() -> i64 { 1 }\n'
+            'pub fn n() -> i64 { 120 }\npub fn error(c: i64) -> Error { Error { code: c } }\npub fn small(n: i64) -> Kind { Kind::Small(n) }\nfn hidden() -> i64 { 1 }\npub fn away() -> i64 { std::thread::spawn(hidden).join().unwrap() }\n'
             '#[test]\nfn never_run_from_outside() { assert!(false); }\n')
     package('low', '2.0.0', 'pub fn n() -> i64 { 200 }\n')
     package('low', '2.1.0-rc.1', 'pub fn n() -> i64 { 210 }\n')
@@ -57,6 +57,15 @@ with tempfile.TemporaryDirectory() as tmp:
     assert lock(app) == {'mid 0.3.1', 'low 1.2.0', 'low 2.0.0'}
     assert '`-- low 1.2.0' in run('tree', cwd=app)
     assert '1 122 120 200' in run('run', '--release', app)
+    # What the compiler itself calls in the library is not the package's to be refused, and a private method can be given to one that calls it.
+    package('own', '1.0.0', 'use std::ffi::{CStr, CString};\nuse std::path::PathBuf;\nuse std::sync::Arc;\npub struct S { a: usize }\nimpl S { fn info(&self) -> usize { self.a } fn twice(self) -> usize { self.a * 2 } }\n'
+            'fn plus(x: usize) -> usize { x + 1 }\npub fn given() -> usize { let v = vec![S { a: 4 }, S { a: 5 }]; let n: usize = v.iter().map(S::info).map(plus).sum(); n + v.into_iter().map(S::twice).max().unwrap() }\n'
+            'pub fn read() -> usize { let c = CString::new("abc").unwrap(); let n = unsafe { CStr::from_ptr(c.as_ptr()) }.to_str().map(str::to_owned); n.unwrap().len() + unsafe { CStr::from_ptr(c.as_ptr()) }.to_bytes().len() }\n'
+            'pub fn lent() -> usize { let r: Option<Arc<str>> = Some(Arc::from("abc")); let p: Option<PathBuf> = Some(PathBuf::from("/a")); r.as_deref().map(|t| t.len()).unwrap() + p.as_deref().map(|p| p.join("b").to_string_lossy().len()).unwrap() }\n')
+    said = run('run', project('uses_own', 'fn main() { println!("{} {} {}", own::given(), own::read(), own::lent()); }\n', 'own = "1"\n')); assert said.endswith('21 6 7\n'), said
+    said = run('check', project('asks_own', 'fn main() { let s: Vec<own::S> = Vec::new(); println!("{}", s.iter().map(own::S::info).count()); }\n', 'own = "1"\n'), ok=False); assert 'CL3011' in said, said
+    # A package can give a function of its own to a thread, though it is private; that is asked where its name is written.
+    assert run('run', project('away', 'fn main() { println!("{}", low::away()); }\n', 'low = "1.2"\n')).endswith('1\n')
 
     # Nothing of a package that is not `pub`, and no type of it without its name.
     def refused(body, code, needs='low = "1.2"\n'):
@@ -65,6 +74,7 @@ with tempfile.TemporaryDirectory() as tmp:
     refused('fn main() { println!("{}", low::hidden()); }\n', 'CL3011')
     refused('fn main() { println!("{}", low::error(1).own()); }\n', 'CL3011')
     refused('fn f(s: &low::Secret) -> i64 { 1 }\nfn main() { }\n', 'CL3011')
+    refused('fn main() { println!("{}", std::thread::spawn(low::hidden).join().unwrap()); }\n', 'CL3011')
     refused('fn main() { println!("{}", hidden()); }\n', 'CL3')
     refused('fn main() { println!("{}", mid::n()); }\n', 'CL3', 'low = "1.2"\n')
 
@@ -193,6 +203,28 @@ with tempfile.TemporaryDirectory() as tmp:
     assert run('run', local).endswith('1120\n')
     write(nearer, {'src/lib.clack': 'pub fn n() -> i64 { 2000 }\n'})
     assert run('run', local).endswith('2120\n')
+
+    # What a package keeps for itself it can use wherever its code ends up: in a constant, in the copy of a generic function, in a task.
+    package('inside', '0.1.0', """use std::collections::BTreeMap;
+use std::ffi::OsString;
+const fn made(n: i64) -> M { M { n: n } }
+fn secret() -> i64 { 5 }
+pub struct M { pub n: i64 }
+impl M { pub const SEVEN: M = made(7); const OWN: &'static str = "own"; pub fn own(&self) -> String { format!("{}{}", Self::OWN, self.n) } }
+pub trait Counts { const START: i64; fn start(&self) -> i64 { Self::START + secret() } }
+impl Counts for M { const START: i64 = 1; }
+pub fn ask<T: std::fmt::Display>(t: T) -> String { format!("{} {} {}", t, M::SEVEN.n, secret()) }
+pub fn run<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(work: F) -> T { std::thread::spawn(move || { let _ = secret(); work() }).join().unwrap() }
+pub fn vars() -> bool { let e: BTreeMap<OsString, OsString> = std::env::vars_os().collect(); e.len() > 0 }
+pub mod digest { pub struct A { pub n: usize } pub static SHA: A = A { n: 32 }; pub static LONG: &str = "long"; static HID: A = A { n: 1 }; pub fn size(a: &'static A) -> usize { a.n + HID.n } }
+""", publish=False)
+    needs = 'inside = { path = "../src/inside-0.1.0" }\n'
+    use = project('uses_inside', """use inside::Counts;
+fn main() { println!("{} {} {} {} {} {} {} {} {}", inside::M::SEVEN.own(), inside::ask("x"), inside::run(move || 3), inside::vars(), inside::digest::SHA.n, inside::digest::size(&inside::digest::SHA), inside::digest::LONG, inside::M { n: 1 }.start(), <inside::M as Counts>::START); }
+""", needs)
+    said = run('run', use); assert said.endswith('own7 x 7 5 3 true 32 33 long 6 1\n'), said
+    refused('fn main() { println!("{}", inside::M::OWN); }\n', 'CL3011', needs)
+    refused('fn main() { println!("{}", inside::digest::HID.n); }\n', 'CL3011', needs)
 
     # A git repository, by revision; the lock keeps the commit.
     repo = package('far', '1.0.0', 'pub fn n() -> i64 { 1 }\n', publish=False)
@@ -389,7 +421,9 @@ with tempfile.TemporaryDirectory() as tmp:
         write(kept, {'notes/mine.txt': 'x', 'packages/mine.txt': 'x'})
         run('cache', 'gc', CLACK_CACHE_DIR=str(kept))
         left = sorted(str(p.relative_to(kept)) for p in kept.rglob('*') if p.is_file())
-        assert left == ['.clack.lock', 'notes/mine.txt', 'packages/mine.txt'], left
+        # The two locks stay: another build may have them open, and one made anew would not be the same lock.
+        assert left == ['.clack.lock', '.clack.use', 'notes/mine.txt', 'packages/mine.txt'], left
+        assert not (kept / '.clack.use').read_bytes()
         # A copy in the project needs neither the store nor a network.
         run('vendor', cwd=net, **web)
     finally:

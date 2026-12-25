@@ -1,0 +1,2 @@
+use lib::*;
+pub fn sum() -> i64 { let a = square!(3); larger!(a) }

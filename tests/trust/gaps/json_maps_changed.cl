@@ -1,0 +1,32 @@
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+fn n1() { let mut s = json!({"a": 1, "b": {"c": [1]}}); for (k, v) in s.as_object_mut().unwrap() { if k == "a" { *v = json!(5); } } println!("{}", s); }
+fn n2() { let mut s = json!({"a": 1, "b": {"c": [1]}}); for (_, v) in s.as_object_mut().unwrap().iter_mut() { if v.is_object() { v["c"] = json!(2); } } println!("{}", s); }
+fn n3() { let mut s = json!({"a": 1, "b": {"c": [1]}}); for v in s.as_object_mut().unwrap().values_mut() { *v = Value::Null; } println!("{}", s); }
+fn n4() { let mut s = json!({"a": 1, "b": {"c": [1]}}); s.as_object_mut().unwrap().values_mut().for_each(|v| *v = json!(true)); println!("{}", s); }
+fn n5() { let mut s = json!({"a": 1, "b": {"c": [1]}}); s.as_object_mut().unwrap().iter_mut().for_each(|(_, v)| *v = json!(3)); println!("{}", s); }
+fn n6() { let mut s = json!({"a": 1, "b": {"c": [1]}}); if let Some(m) = s.as_object_mut() { for (k, v) in m.iter_mut() { *v = json!(k.len()); } } println!("{}", s); }
+fn n7() { let mut s = json!({"a": 1, "b": {"c": [1]}}); if let Some(m) = s.as_object_mut() { for (k, v) in m { *v = json!(k.len()); } } println!("{}", s); }
+fn n8() { let mut s = json!({"a": 1, "b": {"c": [1]}}); let m: &mut Map<String, Value> = s.as_object_mut().unwrap(); for (_, v) in &mut *m { *v = json!(1); } println!("{}", s); }
+fn n9() { let mut s = json!({"a": 1, "b": {"c": [1]}}); if let Value::Object(m) = &mut s { for (_, v) in m.iter_mut().filter(|(k, _)| *k == "a") { *v = json!(1); } } println!("{}", s); }
+fn n10() { let mut s = json!({"a": 1, "b": {"c": [1]}}); let mut m: Map<String, Value> = s.as_object().unwrap().clone(); for (_, v) in &mut m { *v = json!(1); } println!("{:?}", m); println!("{}", s); }
+fn n11() { let mut s = json!({"a": 1, "b": {"c": [1]}}); let mut a = json!([1, 2]); if let Some(x) = a.as_array_mut().unwrap().iter_mut().find(|x| **x == 2) { *x = json!(7); } println!("{}", a); println!("{}", s); }
+fn n12() { let mut s = json!({"a": 1, "b": {"c": [1]}}); let mut a = json!([1, 2]); for x in a.as_array_mut().unwrap() { *x = json!(7); } println!("{}", a); println!("{}", s); }
+fn n13() { let mut s = json!({"a": 1, "b": {"c": [1]}}); fn walk(v: &mut Value) { match v { Value::Object(m) => { for (_, x) in m.iter_mut() { walk(x); } } Value::Array(a) => { for x in a.iter_mut() { walk(x); } } Value::Number(_) => *v = json!("n"), _ => {} } } walk(&mut s); println!("{}", s); }
+fn n14() { let mut s = json!({"a": 1, "b": {"c": [1]}}); if let Some(x) = s.as_object_mut().unwrap().iter_mut().find(|(k, _)| *k == "a") { *x.1 = json!(9); } println!("{}", s); }
+fn n21() { let mut m: Map<String, Value> = Map::new(); m.insert("a".to_string(), json!(1)); m.insert("b".to_string(), json!([2])); if let Some((k, v)) = m.iter_mut().next() { println!("{k}"); *v = json!(4); } println!("{:?}", m); }
+fn n22() { let mut m: Map<String, Value> = Map::new(); m.insert("a".to_string(), json!(1)); m.insert("b".to_string(), json!([2])); let n = m.iter_mut().filter(|(k, _)| k.as_str() != "a").map(|(_, v)| { *v = json!(0); 1 }).sum::<i32>(); println!("{n}"); println!("{:?}", m); }
+fn n23() { let mut m: Map<String, Value> = Map::new(); m.insert("a".to_string(), json!(1)); m.insert("b".to_string(), json!([2])); let v: Vec<(&String, &mut Value)> = m.iter_mut().collect(); for (k, x) in v { *x = json!(k); } println!("{:?}", m); }
+fn n24() { let mut m: Map<String, Value> = Map::new(); m.insert("a".to_string(), json!(1)); m.insert("b".to_string(), json!([2])); for (i, (k, v)) in m.iter_mut().enumerate() { *v = json!(format!("{k}{i}")); } println!("{:?}", m); }
+fn n25() { let mut m: Map<String, Value> = Map::new(); m.insert("a".to_string(), json!(1)); m.insert("b".to_string(), json!([2])); m.iter_mut().for_each(|(k, v)| { if k == "b" { v.as_array_mut().unwrap().push(json!(3)); } }); println!("{:?}", m); }
+fn n26() { let mut m: Map<String, Value> = Map::new(); m.insert("a".to_string(), json!(1)); m.insert("b".to_string(), json!([2])); for (k, v) in m.iter_mut().skip(1) { *v = json!(k.clone()); } println!("{:?}", m); }
+fn n27() { let mut m: Map<String, Value> = Map::new(); m.insert("a".to_string(), json!(1)); m.insert("b".to_string(), json!([2])); let v = m.values_mut().next().unwrap(); *v = json!("first"); println!("{:?}", m); }
+fn n28() { let mut m: Map<String, Value> = Map::new(); m.insert("a".to_string(), json!(1)); m.insert("b".to_string(), json!([2])); for (_, v) in &mut m { if let Value::Array(a) = v { a.clear(); } } println!("{:?}", m); }
+fn n29() { let mut m: Map<String, Value> = Map::new(); m.insert("a".to_string(), json!(1)); m.insert("b".to_string(), json!([2])); if let Some(v) = m.values_mut().find(|v| v.is_array()) { *v = Value::Null; } println!("{:?}", m); }
+fn n30() { let mut m: Map<String, Value> = Map::new(); m.insert("a".to_string(), json!(1)); m.insert("b".to_string(), json!([2])); fn all(m: &mut Map<String, Value>) { for (k, v) in m { if k == "a" { *v = json!({"x": null}); } } } all(&mut m); all(&mut m); println!("{:?}", m); }
+fn n31() { let mut m: Map<String, Value> = Map::new(); m.insert("a".to_string(), json!(1)); m.insert("b".to_string(), json!([2])); fn all(m: &mut Map<String, Value>) { for (_, v) in m.iter_mut() { std::mem::swap(v, &mut json!(7)); } m.remove("a"); } all(&mut m); println!("{:?}", m); }
+fn n32() { let mut m: Map<String, Value> = Map::new(); m.insert("a".to_string(), json!(1)); m.insert("b".to_string(), json!([2])); let taken: Vec<Value> = m.iter_mut().map(|(_, v)| v.take()).collect(); println!("{:?}", taken); println!("{:?}", m); }
+fn n33() { let mut m: Map<String, Value> = Map::new(); m.insert("a".to_string(), json!(1)); m.insert("b".to_string(), json!([2])); for (k, v) in m.iter_mut() { if k == "a" { continue; } *v = json!(1); break; } println!("{:?}", m); }
+fn n34() { let mut m: Map<String, Value> = Map::new(); m.insert("a".to_string(), json!(1)); m.insert("b".to_string(), json!([2])); let mut h: HashMap<String, i32> = HashMap::from([("q".to_string(), 1)]); for (_, v) in &mut h { *v += 1; } for (_, v) in h.iter_mut() { *v *= 5; } println!("{:?}", h); println!("{:?}", m); }
+fn n35() { let mut m: Map<String, Value> = Map::new(); m.insert("a".to_string(), json!(1)); m.insert("b".to_string(), json!([2])); let r = m.iter_mut().any(|(_, v)| { *v = json!(1); false }); println!("{r}"); println!("{:?}", m); }
+fn main() { n1(); n2(); n3(); n4(); n5(); n6(); n7(); n8(); n9(); n10(); n11(); n12(); n13(); n14(); n21(); n22(); n23(); n24(); n25(); n26(); n27(); n28(); n29(); n30(); n31(); n32(); n33(); n34(); n35(); }

@@ -1,0 +1,3 @@
+// Implementing a package trait: the package cannot call the method unless the impl says `pub fn` (not legal Rust): CL3011.
+pub trait KeyType { fn len(&self) -> usize; }
+pub fn size<L: KeyType>(k: L) -> usize { k.len() }

@@ -67,7 +67,7 @@ fn parts_of_text() {
     let s = "a,b";
     match s.find(",") { Some(i) => print!("{}|{} ", &s[..i], &s[i + 1..]), None => print!("none ") }
     let own = String::from("héllo");
-    print!("{} {} {} [{}] ", text_len(&own), &own[0..1], &own[3..], &own[2..2]);
+    print!("{} {} {} [{}] ", text_len(&own), &own[0..1], &own[3..], &own[1..1]);
     let list = vec![1, 2, 3, 4];
     println!("{:?} {:?} {}", list[1..3], list[..0], list[2..].len());
 }

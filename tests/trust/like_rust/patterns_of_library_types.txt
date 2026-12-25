@@ -1,0 +1,4 @@
+Some(5) RefCell { value: [5, 6] }
+x 6
+1
+Some("s") Some(1.5)

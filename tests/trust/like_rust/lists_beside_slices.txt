@@ -1,0 +1,6 @@
+["--model", "m", "--continue", "--verbose"] ["--continue"]
+["--model", "m", "--resume", "x", "--verbose"] ["--resume", "x"]
+["--model", "m", "-r", "x", "--verbose"] ["-r", "x"]
+["--model", "m", "--continue", "--verbose"]
+["--model", "m", "--resume", "x", "--verbose"]
+[1, 2, 3]

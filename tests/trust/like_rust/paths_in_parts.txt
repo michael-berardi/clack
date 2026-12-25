@@ -1,0 +1,4 @@
+Some(("/a/bc", 6)) None
+true true
+"x" "x" ["/", "x", "y.z"]
+["/x/y", "/x", "/"] 3

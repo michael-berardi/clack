@@ -1,0 +1,10 @@
+[package]
+name = "unixsocket"
+version = "1.0.0"
+description = "Unix sockets with timeouts, exact reads and the identity of the peer."
+license = "Apache-2.0"
+
+[build]
+c_sources = ["c/unixsocket.c"]
+
+[dependencies]

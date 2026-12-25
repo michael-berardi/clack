@@ -1,0 +1,12 @@
+Some("zwei") None
+[(2, "zwei"), (5, "five"), (8, "eight")]
+true
+ok 4
+err io: empty
+err parse: invalid digit found in string
+err code -3
+err seven
+err parse: number too large to fit in target type
+Err(Parse(ParseIntError { kind: InvalidDigit }))
+None Some([1]) Some([2]) None 1
+6 9 add,mul

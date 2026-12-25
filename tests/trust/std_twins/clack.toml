@@ -1,0 +1,6 @@
+[package]
+name = "sd"
+version = "0.1.0"
+entry = "src/main.clack"
+[dependencies]
+p = { path = "p" }

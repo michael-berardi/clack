@@ -68,6 +68,9 @@ double fma(double, double, double); float fmaf(float, float, float);
 #include <math.h>
 #include <limits.h>
 #endif
+/* x.powi(n) as Rust has it: by squares, and not C's pow, which may give another last bit. */
+static inline double clack_powi(double x, int64_t n) { double r = 1; for (bool less = n < 0;; x *= x) { if (n % 2) r *= x; if (!(n /= 2)) return less ? 1 / r : r; } }
+static inline float clack_powif(float x, int64_t n) { float r = 1; for (bool less = n < 0;; x *= x) { if (n % 2) r *= x; if (!(n /= 2)) return less ? 1 / r : r; } }
 
 #ifdef _WIN32
 #define CLACK_EXPORT __declspec(dllexport)
@@ -119,6 +122,9 @@ extern "C" {
   #define CLACK_LIKELY(x) (x)
   #define CLACK_UNLIKELY(x) (x)
 #endif
+#if defined(__clang__)
+  #pragma clang diagnostic ignored "-Wduplicate-decl-specifier" /* CLACK_COPY CLACK_SMALL: both say inline */
+#endif
 /* A function of the program: seen in this file only or, where a long program is compiled in parts, by the other parts too. */
 #ifndef CLACK_OWN
   #define CLACK_OWN static
@@ -130,9 +136,21 @@ extern "C" {
 
 CLACK_NORETURN void clack_panic(const char *msg, const char *file, int line);
 CLACK_NORETURN void clack_panic_fmt(const char *file, int line, const char *fmt, ...);
+CLACK_NORETURN void clack_panic_len(const char *msg, size_t n, const char *file, int line);
+CLACK_NORETURN void clack_panic_none(const char *file, int line);
+CLACK_NORETURN void clack_panic_unit(const char *what, size_t n, const char *file, int line);  /* `what: ()` */
+/* What `unwrap` and `unwrap_err` say, and how long that is. */
+#define CLACK_ON_ERR "called `Result::unwrap()` on an `Err` value", 43
+#define CLACK_ON_OK "called `Result::unwrap_err()` on an `Ok` value", 46
+#if defined(__GNUC__) || defined(__clang__)
+  #define CLACK_APART static __attribute__((cold, noinline))  /* only for a panic: never in the way of its callers */
+#else
+  #define CLACK_APART static
+#endif
 static inline void clack_assert_cond(bool cond, const char *msg, const char *file, int line) {
     if (CLACK_UNLIKELY(!cond)) clack_panic(msg, file, line);
 }
+CLACK_NORETURN void clack_fatal(const char *msg); /* not a panic: the program ends, whichever task this is in */
 CLACK_NORETURN void clack_panic_index(size_t idx, size_t len, const char *file, int line);
 
 static inline size_t clack_bounds_check(size_t idx, size_t len, const char *file, int line) {
@@ -207,7 +225,7 @@ static inline int64_t clack_div_i64(int64_t a, int64_t b, const char *file, int 
 }
 static inline int64_t clack_mod_i64(int64_t a, int64_t b, const char *file, int line) {
     if (CLACK_UNLIKELY(b == 0)) clack_panic("remainder by zero", file, line);
-    if (CLACK_UNLIKELY(a == INT64_MIN && b == -1)) return 0;
+    if (CLACK_UNLIKELY(a == INT64_MIN && b == -1)) clack_panic("integer overflow in i64 remainder", file, line);
     return a % b;
 }
 static inline int64_t clack_neg_i64(int64_t a, const char *file, int line) {
@@ -230,6 +248,59 @@ static inline uint64_t clack_mod_u64(uint64_t a, uint64_t b, const char *file, i
     if (CLACK_UNLIKELY(b == 0)) clack_panic("remainder by zero", file, line);
     return a % b;
 }
+
+/* i128 and u128, where the C compiler has them */
+#if defined(__SIZEOF_INT128__)
+__extension__ typedef __int128 clack_i128;
+__extension__ typedef unsigned __int128 clack_u128;
+#define UINT128_MAX (~(clack_u128)0)
+#define INT128_MAX ((clack_i128)(UINT128_MAX >> 1))
+#define INT128_MIN (-INT128_MAX - 1)
+#define CLACK_WIDE(name, type, op, what) \
+static inline type name(type a, type b, const char *file, int line) { \
+    type r; \
+    if (CLACK_UNLIKELY(op(a, b, &r))) clack_panic(what, file, line); \
+    return r; \
+}
+CLACK_WIDE(clack_add_i128, clack_i128, __builtin_add_overflow, "integer overflow in i128 addition")
+CLACK_WIDE(clack_sub_i128, clack_i128, __builtin_sub_overflow, "integer overflow in i128 subtraction")
+/* clang calls a function for this that gcc's library, which Linux links, does not have: by the sizes, then the sign. */
+static inline bool clack_mul_over_i128(clack_i128 a, clack_i128 b, clack_i128 *r) {
+#if defined(__clang__) && !defined(__APPLE__)
+    clack_u128 x = a < 0 ? -(clack_u128)a : (clack_u128)a, y = b < 0 ? -(clack_u128)b : (clack_u128)b, m;
+    bool below = (a < 0) != (b < 0), over = __builtin_mul_overflow(x, y, &m);
+    *r = (clack_i128)(below ? -m : m);
+    return over || m > (clack_u128)INT128_MAX + below;
+#else
+    return __builtin_mul_overflow(a, b, r);
+#endif
+}
+CLACK_WIDE(clack_mul_i128, clack_i128, clack_mul_over_i128, "integer overflow in i128 multiplication")
+CLACK_WIDE(clack_add_u128, clack_u128, __builtin_add_overflow, "integer overflow in u128 addition")
+CLACK_WIDE(clack_sub_u128, clack_u128, __builtin_sub_overflow, "integer underflow in u128 subtraction")
+CLACK_WIDE(clack_mul_u128, clack_u128, __builtin_mul_overflow, "integer overflow in u128 multiplication")
+#undef CLACK_WIDE
+static inline clack_i128 clack_div_i128(clack_i128 a, clack_i128 b, const char *file, int line) {
+    if (CLACK_UNLIKELY(b == 0)) clack_panic("division by zero", file, line);
+    if (CLACK_UNLIKELY(a == INT128_MIN && b == -1)) clack_panic("integer overflow in i128 division", file, line);
+    return a / b;
+}
+static inline clack_i128 clack_mod_i128(clack_i128 a, clack_i128 b, const char *file, int line) {
+    if (CLACK_UNLIKELY(b == 0)) clack_panic("remainder by zero", file, line);
+    if (CLACK_UNLIKELY(a == INT128_MIN && b == -1)) clack_panic("integer overflow in i128 remainder", file, line);
+    return a % b;
+}
+static inline clack_u128 clack_div_u128(clack_u128 a, clack_u128 b, const char *file, int line) {
+    if (CLACK_UNLIKELY(b == 0)) clack_panic("division by zero", file, line);
+    return a / b;
+}
+static inline clack_u128 clack_mod_u128(clack_u128 a, clack_u128 b, const char *file, int line) {
+    if (CLACK_UNLIKELY(b == 0)) clack_panic("remainder by zero", file, line);
+    return a % b;
+}
+clack_i128 clack_pow_i128(clack_i128 a, uint64_t n, const char *file, int line);
+clack_u128 clack_pow_u128(clack_u128 a, uint64_t n, const char *file, int line);
+#endif
 
 int64_t clack_pow_i64(int64_t a, uint64_t n, const char *file, int line);
 uint64_t clack_pow_u64(uint64_t a, uint64_t n, const char *file, int line);
@@ -255,6 +326,52 @@ void *clack_calloc(size_t count, size_t size);
 void *clack_realloc(void *ptr, size_t n);
 void clack_free(void *ptr);
 
+/* ---- What several holders share ----
+ * An `Arc` is a pointer to the value; the counts are before it, in the same block. All that hold it strongly have one of the weak ones together. */
+#ifndef __cplusplus
+typedef struct ClackShare { int64_t strong, weak; } ClackShare;
+#define CLACK_SHARE(at) ((ClackShare *)(void *)((char *)(at) - sizeof(ClackShare)))
+#define CLACK_SHARE_ALONE INT64_MAX  /* `weak`, while somebody looks whether he is the only one */
+static inline void *clack_share_new(size_t n) {
+    ClackShare *c = clack_alloc(sizeof *c + n);
+    c->strong = c->weak = 1;
+    return c + 1;
+}
+static inline void clack_share_more(void *at) { __atomic_fetch_add(&CLACK_SHARE(at)->strong, 1, __ATOMIC_RELAXED); }
+/* One more that does not keep the value. */
+static inline void clack_share_seen(void *at) {
+    int64_t was = __atomic_load_n(&CLACK_SHARE(at)->weak, __ATOMIC_RELAXED);
+    for (;;) {
+        if (was == CLACK_SHARE_ALONE) was = __atomic_load_n(&CLACK_SHARE(at)->weak, __ATOMIC_RELAXED);
+        else if (__atomic_compare_exchange_n(&CLACK_SHARE(at)->weak, &was, was + 1, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    }
+}
+static inline void clack_share_unseen(void *at) { if (__atomic_fetch_sub(&CLACK_SHARE(at)->weak, 1, __ATOMIC_ACQ_REL) == 1) clack_free(CLACK_SHARE(at)); }
+/* True when it was the last that keeps the value: that is to be released, and then clack_share_unseen. */
+static inline bool clack_share_less(void *at) { return __atomic_fetch_sub(&CLACK_SHARE(at)->strong, 1, __ATOMIC_ACQ_REL) == 1; }
+/* The value is taken out, if nobody else keeps it. */
+static inline bool clack_share_take(void *at) { int64_t one = 1; return __atomic_compare_exchange_n(&CLACK_SHARE(at)->strong, &one, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); }
+/* A strong one more, where there still is one. */
+static inline bool clack_share_up(void *at) {
+    int64_t was = __atomic_load_n(&CLACK_SHARE(at)->strong, __ATOMIC_RELAXED);
+    while (was) if (__atomic_compare_exchange_n(&CLACK_SHARE(at)->strong, &was, was + 1, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return true;
+    return false;
+}
+static inline size_t clack_share_strong(void *at) { return (size_t)__atomic_load_n(&CLACK_SHARE(at)->strong, __ATOMIC_RELAXED); }
+static inline size_t clack_share_weak(void *at) {
+    int64_t weak = __atomic_load_n(&CLACK_SHARE(at)->weak, __ATOMIC_RELAXED);
+    return weak == CLACK_SHARE_ALONE ? 0 : (size_t)(weak - (clack_share_strong(at) > 0));
+}
+/* Whether this holder is the only one, strong or weak. Nobody becomes a weak one while it is looked at. */
+static inline bool clack_share_sole(void *at) {
+    int64_t one = 1;
+    if (!__atomic_compare_exchange_n(&CLACK_SHARE(at)->weak, &one, CLACK_SHARE_ALONE, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return false;
+    bool sole = __atomic_load_n(&CLACK_SHARE(at)->strong, __ATOMIC_ACQUIRE) == 1;
+    __atomic_store_n(&CLACK_SHARE(at)->weak, 1, __ATOMIC_RELEASE);
+    return sole;
+}
+#endif
+
 /* ---- Strings (UTF-8, always NUL-terminated) ----
  * `cap` says who has the bytes: 0 for text that is part of the program (or, for a moment, of something else), which is never freed
  * or written to; anything else is a buffer of its own from malloc, with room for `cap` bytes and the NUL. */
@@ -272,18 +389,52 @@ typedef struct ClackStr {
 #define CLACK_STR(text, n) ((ClackString){(char *)(text), (n), 0})
 static inline ClackString clack_str_new(void) { return CLACK_STR("", 0); }
 ClackString clack_str_with_cap(size_t cap);
+/* For the messages of a panic: `what: `, and the first lines of a comparison that failed. The last takes the text and stops. */
+ClackString clack_fail_with(const char *what, size_t n);
+ClackString clack_fail_sides(const char *op, const char *msg, size_t n);
+CLACK_NORETURN void clack_panic_sides(const char *op, const char *msg, size_t n, const char *file, int line);  /* without the values */
+CLACK_NORETURN void clack_panic_text(ClackString text, const char *file, int line);
 ClackString clack_str_from_cstr(const char *s);
+void clack_at_thread_end(void (*end)(void *), void *of);  /* the value of a thread_local! is released with its thread */
+void clack_thread_ends(void);
+bool clack_once_first(int64_t *once);  /* true for the one that is to make the value; every other one waits for it */
+void clack_once_done(int64_t *once);
+void clack_once_poison(void *once);
+void clack_once_reset(int64_t *once);
 ClackString clack_str_from_len(const char *s, size_t len);
 ClackString clack_str_clone(ClackString s);
+/* A NUL-ended text for C. Short slices stay on the stack; an owned text already ends with a NUL that may be read. */
+typedef struct ClackCStr {
+    const char *p;
+    char *heap;
+    char room[512];
+} ClackCStr;
+void clack_cstr_free(char *p);
+void clack_cstr_close_ptr(void *p);
+bool clack_cstr_open(ClackCStr *c, ClackString s);
+static inline void clack_cstr_close(ClackCStr *c) {
+    if (c->heap) { clack_cstr_free(c->heap); c->heap = NULL; }
+}
+/* What C takes for a text: its bytes and the NUL. A NUL inside would cut it short there, so it is refused. */
+CLACK_NORETURN void clack_panic(const char *msg, const char *file, int line);
+static inline const char *clack_c_str(ClackCStr *c, ClackString s, const char *file, int line) {
+    if (!clack_cstr_open(c, s)) clack_panic("a text with a NUL byte cannot be passed to C", file, line);
+    return c->p;
+}
 static inline void clack_str_drop(ClackString *s) {
     if (s->cap) free(s->data);
     s->data = NULL;
     s->len = s->cap = 0;
 }
+/* Each text has an address, also an empty one: an `Option<String>` is None where there is none (compiler/shared.h). */
+static inline ClackString clack_str_some(ClackString s) { return CLACK_UNLIKELY(!s.data) ? CLACK_STR("", 0) : s; }
+/* An `Option<String>` whose text was put there first: whether it counts. */
+static inline void clack_str_there(ClackString *s, bool is) { if (!is) clack_str_drop(s); else *s = clack_str_some(*s); }
 /* The common case is done in place. A string that has to move is given to the runtime and comes back as a value: its address is not
  * known outside of the function that has it. */
 ClackString clack_str_pushed(ClackString s, const char *p, size_t len);
 static inline void clack_str_push_len(ClackString *s, const char *p, size_t len) {
+    if (!len) return;
     size_t n = s->len + len;
     /* n - 1: an empty text that nothing was put into yet has no room, not even for its end. */
     if (CLACK_UNLIKELY(n - 1 >= s->cap || n < len)) { *s = clack_str_pushed(*s, p, len); return; }
@@ -303,6 +454,7 @@ static inline void clack_str_push_rune(ClackString *s, uint32_t c) {
 }
 ClackString clack_str_from_char(uint32_t c);
 static inline void clack_str_push_str(ClackString *s, ClackString other) { clack_str_push_len(s, other.data, other.len); }
+void clack_str_push_further_in(ClackString *s, ClackString text);
 void clack_str_own(CLACK_LENT ClackString *s);
 /* The room stays. Text of the program (no room of its own) is not written to. */
 static inline void clack_str_clear(ClackString *s) {
@@ -315,6 +467,13 @@ void clack_str_push_f64(CLACK_LENT ClackString *s, double v);
 ClackString clack_str_concat(ClackString a, ClackString b);
 static inline bool clack_str_eq(ClackString a, ClackString b) {
     return a.len == b.len && (!a.len || !memcmp(a.data, b.data, a.len));
+}
+/* The order of `total_cmp`: -NaN, -infinity, .. -0.0, 0.0, .. infinity, NaN. */
+static inline int clack_total_cmp(double a, double b) {
+    int64_t x, y;
+    memcpy(&x, &a, sizeof x); memcpy(&y, &b, sizeof y);
+    x ^= (int64_t)((uint64_t)(x >> 63) >> 1); y ^= (int64_t)((uint64_t)(y >> 63) >> 1);
+    return (x > y) - (x < y);
 }
 int clack_str_cmp_rest(ClackString a, ClackString b);
 static inline int clack_str_cmp(ClackString a, ClackString b) {
@@ -333,29 +492,52 @@ static inline int clack_str_cmp(ClackString a, ClackString b) {
 bool clack_str_contains(ClackString s, ClackString needle);
 bool clack_str_starts_with(ClackString s, ClackString prefix);
 bool clack_str_ends_with(ClackString s, ClackString suffix);
+ClackString clack_str_with_capacity(size_t n);
 ClackString clack_str_trim(ClackString s);
+ClackString clack_str_trim_start(ClackString s);
+ClackString clack_str_trim_end(ClackString s);
+/* A part of a text: the bytes stay where they are, and nobody frees them here. There is no zero behind it unless there was one. */
+static inline ClackString clack_str_part(ClackString s, size_t from, size_t to) { return CLACK_STR(s.data ? s.data + from : "", to - from); }
+ClackString clack_str_trimmed(ClackString s);
+ClackString clack_str_trimmed_start(ClackString s);
+ClackString clack_str_trimmed_end(ClackString s);
+struct ClackVec clack_str_split_parts(ClackString s, ClackString delim);
+struct ClackVec clack_str_lines_parts(ClackString s);
+ClackString clack_str_zero(ClackString s);  /* as it is when there is a zero behind it, else a copy */
 ClackString clack_str_to_lower(ClackString s);
 ClackString clack_str_to_upper(ClackString s);
 ClackString clack_str_replace(ClackString s, ClackString from, ClackString to);
 ClackString clack_str_slice(ClackString s, size_t start, size_t end);
+/* Whether a character begins or ends there. */
+static inline bool clack_str_edge(ClackString s, size_t i) { return i <= s.len && (!i || i == s.len || ((unsigned char)s.data[i] & 0xC0) != 0x80); }
 int64_t clack_str_find(ClackString s, ClackString needle);
 int64_t clack_str_rfind(ClackString s, ClackString needle);
 ClackString clack_str_from_i64(int64_t v);
 ClackString clack_str_from_u64(uint64_t v);
+#if defined(__SIZEOF_INT128__)
+ClackString clack_str_from_i128(clack_i128 v);
+ClackString clack_str_from_u128(clack_u128 v);
+ClackString clack_str_int_as_wide(clack_u128 v, bool negative, char as, bool plus, bool prefix, bool zeros, const char *fill, char how, size_t width);
+#endif
 ClackString clack_str_from_f64(double v);
 ClackString clack_str_from_f32(float v);
-ClackString clack_str_with_point(ClackString s);
+ClackString clack_str_debug_f64(double v);
 double clack_f32_wide(float v);
 ClackString clack_str_from_bool(bool v);
 ClackString clack_str_quoted(ClackString s);
 ClackString clack_str_quoted_char(uint32_t c);
+bool clack_in_runs(const uint32_t *at, size_t n, const uint8_t *runs, uint32_t c);
+#define CLACK_IN_RUNS(t, c) clack_in_runs(t##_at, sizeof t##_at / sizeof *t##_at, t, c)
+ClackString clack_str_escape_debug(ClackString s);
 /* What stands after the colon in `{:*>+#08.2x}`. `how` is one of < ^ > or 0, `as` one of d x X o b. */
 ClackString clack_str_laid_out(ClackString s, const char *fill, char how, size_t width, int64_t most);
 ClackString clack_str_int_as(uint64_t v, bool negative, char as, bool plus, bool prefix, bool zeros, const char *fill, char how, size_t width);
+ClackString clack_str_exp_as(double v, bool single, char as, int64_t digits, bool plus, bool zeros, const char *fill, char how, size_t width);
 ClackString clack_str_f64_as(double v, int64_t digits, bool plus, bool zeros, const char *fill, char how, size_t width);
 struct ClackVec clack_str_chars(ClackString s);
 bool clack_str_parse_i64(ClackString s, int64_t *out);
 bool clack_str_parse_f64(ClackString s, double *out);
+bool clack_str_parse_f32(ClackString s, float *out);
 ClackString clack_str_fmt(const char *fmt, ...);
 ClackString clack_str_nfc(ClackString s);
 
@@ -393,7 +575,11 @@ bool clack_vec_pop_raw(CLACK_LENT ClackVec *v, void *out);
 void *clack_vec_get_raw(ClackVec *v, size_t idx, const char *file, int line);
 void clack_vec_set_raw(CLACK_LENT ClackVec *v, size_t idx, const void *elem, const char *file, int line);
 static inline void clack_vec_clear(ClackVec *v) { v->len = 0; }
+#if defined(__SIZEOF_INT128__)
+void clack_vec_sort_wide(CLACK_LENT ClackVec *v, bool with_sign);
+#endif
 void clack_vec_sort_num(CLACK_LENT ClackVec *v, int kind);  /* 0 unsigned, 1 signed, 2 floating */
+uint64_t clack_hash_bytes(const void *p, size_t n);  /* the same within one run of the program only */
 void clack_vec_sort_str(CLACK_LENT ClackVec *v);
 void clack_vec_reverse(CLACK_LENT ClackVec *v);
 void clack_vec_append(CLACK_LENT ClackVec *v, CLACK_LENT ClackVec *from);
@@ -427,6 +613,8 @@ typedef struct ClackMap {
     uint64_t *index;   /* open addressing: high half the hash, low half the entry + 1; 0 = empty. Keyed SipHash, seeded by the system */
     size_t index_cap;  /* power of two; 0 for small maps */
     size_t used;       /* how far `entries` goes, with those removed */
+    bool sorted;       /* its keys stay in order: a JSON object */
+    bool dirty;        /* sorted map has entries added out of order */
 } ClackMap;
 
 ClackMap clack_map_new(size_t val_size);
@@ -500,6 +688,88 @@ ClackString clack_json_stringify_pretty(const ClackJson *v);
 /* Canonical deterministic JSON (sorted object keys, no whitespace, RFC 8785 compatible) */
 ClackString clack_json_stringify_canonical(const ClackJson *v);
 
+/* ---- Typed JSON (serde) ---- */
+typedef struct ClackJsonOut {
+    char *data;
+    size_t len, cap;
+    unsigned depth;
+    bool pretty;
+    bool wide;      /* a f32 is written as the f64 it is: what `to_value` keeps; and what no Value holds is refused */
+    bool fresh;     /* nothing yet since the last `[` or `{` */
+    ClackString error;  /* what went wrong, mostly as an `impl Serialize` of the program says */
+} ClackJsonOut;
+void clack_jw_raw(ClackJsonOut *o, const char *s, size_t n);
+void clack_jw_open(ClackJsonOut *o, char c);
+void clack_jw_item(ClackJsonOut *o);
+void clack_jw_key(ClackJsonOut *o, ClackString key);
+void clack_jw_close(ClackJsonOut *o, char c);
+void clack_jw_str(ClackJsonOut *o, ClackString s);
+void clack_jw_char(ClackJsonOut *o, uint32_t c);
+void clack_jw_i64(ClackJsonOut *o, int64_t v);
+void clack_jw_u64(ClackJsonOut *o, uint64_t v);
+void clack_jw_wide(ClackJsonOut *o, clack_u128 v, bool with_sign);
+void clack_jw_f64(ClackJsonOut *o, double v);
+void clack_jw_f32(ClackJsonOut *o, float v);
+ClackMapEntry **clack_jw_sorted(const ClackMap *m);
+ClackVec clack_map_order(const ClackMap *m);
+ClackString clack_jw_done(ClackJsonOut *o);
+void clack_map_sort(ClackMap *m);
+ClackString clack_json_step(ClackString *path, size_t *at);
+
+typedef struct ClackJsonIn {
+    const char *s;
+    size_t n, pos;
+    unsigned depth;
+    bool fresh, list;       /* nothing yet since the last bracket; what is around is a list */
+    bool parts;             /* it was put aside, or is no text of a user: errors have no place in it */
+    char kind;              /* of the error: 's' syntax, 'e' the end came too soon, 'd' data; 0 while there is none */
+    ClackString error;
+    size_t line, column, key_end;
+    char *scratch;
+    size_t scratch_len, scratch_cap;
+} ClackJsonIn;
+bool clack_jr_error(ClackJsonIn *in, ClackString msg);
+bool clack_jr_unexpected(ClackJsonIn *in, const char *expected);
+bool clack_jr_null(ClackJsonIn *in);
+bool clack_jr_unit(ClackJsonIn *in, const char *expected);
+char clack_jr_kind(ClackJsonIn *in);
+bool clack_jr_bool(ClackJsonIn *in, bool *out);
+bool clack_jr_i64(ClackJsonIn *in, int64_t *out, int64_t low, int64_t high, const char *type);
+bool clack_jr_i128(ClackJsonIn *in, clack_i128 *out);
+bool clack_jr_u128(ClackJsonIn *in, clack_u128 *out);
+bool clack_jr_u64(ClackJsonIn *in, uint64_t *out, uint64_t high, const char *type);
+bool clack_jr_wide(ClackJsonIn *in, clack_u128 *out, bool with_sign, const char *type);
+bool clack_jr_f64(ClackJsonIn *in, double *out, const char *type);
+char clack_jr_any_number(ClackJsonIn *in, uint64_t *u, double *f);
+bool clack_jr_text(ClackJsonIn *in, ClackString *out, const char *expected);
+bool clack_jr_str(ClackJsonIn *in, ClackString *out);
+bool clack_jr_char(ClackJsonIn *in, uint32_t *out);
+bool clack_jr_open(ClackJsonIn *in, char c, const char *expected);
+bool clack_jr_next(ClackJsonIn *in);
+bool clack_jr_key(ClackJsonIn *in, ClackString *key);
+bool clack_jr_skip(ClackJsonIn *in);
+bool clack_jr_aside(ClackJsonIn *in, ClackString *out);
+bool clack_jr_end(ClackJsonIn *in);
+bool clack_jr_missing(ClackJsonIn *in, const char *field);
+bool clack_jr_twice(ClackJsonIn *in, const char *field);
+bool clack_jr_length(ClackJsonIn *in, size_t n, const char *expected);
+bool clack_jr_unknown(ClackJsonIn *in, const char *what, ClackString name, const char *known);
+ClackJsonIn clack_jr_part(ClackString s);
+bool clack_jr_outside(ClackJsonIn *in, ClackString msg);
+ClackJsonIn clack_jr_here(const ClackJsonIn *in, ClackString body);
+bool clack_jr_joined(ClackJsonIn *in, ClackJsonIn *part, bool ok, bool outside);
+void clack_jr_free(ClackJsonIn *in);
+bool clack_jr_long(ClackJsonIn *in);
+bool clack_jr_no_enum(ClackJsonIn *in);
+bool clack_jr_variant(ClackJsonIn *in, ClackString *name);
+bool clack_jr_colon(ClackJsonIn *in);
+bool clack_jr_end_of_enum(ClackJsonIn *in);
+bool clack_jr_tagged(ClackJsonIn *in, ClackString object, const char *tag, const char *content, ClackString *name, ClackString *body, ClackJsonOut *rest);
+void clack_jr_without(ClackJsonOut *object, const ClackString *keys, int count);
+void clack_jw_spliced(ClackJsonOut *o, ClackJsonOut *from);
+ClackString clack_jr_said(ClackJsonIn *in);
+void clack_jr_custom(ClackJsonIn *in, ClackString msg, size_t line, size_t column);
+
 /* ---- FIPS 180-4 SHA-256 ---- */
 typedef struct ClackSha256Ctx {
     uint32_t state[8];
@@ -559,6 +829,7 @@ ClackString clack_path_stem(ClackString p);
 
 /* ---- Environment & Process ---- */
 void clack_rt_init(int argc, char **argv);
+void clack_rt_early(int argc, char **argv);  /* what clack_rt_init does, before main */
 ClackVec clack_env_args(void);
 bool clack_env_var(ClackString key, ClackString *out);
 void clack_env_set_var(ClackString key, ClackString val);
@@ -575,6 +846,11 @@ typedef struct ClackCmdOutput {
     bool ok;
 } ClackCmdOutput;
 
+/* The arguments of a test program are those of Rust's: names to look for, --exact, --skip, --ignored, --include-ignored, --list, --nocapture. */
+typedef struct { int argc; char **argv; bool json, exact, loud, list, only_ignored, also_ignored, bad; } ClackTestArgs;
+ClackTestArgs clack_test_args(int argc, char **argv);
+/* 0: not asked for; 1: to be run; 2: only named, as it is marked #[ignore]. */
+int clack_test_takes(const ClackTestArgs *asked, const char *path, bool ignored);
 ClackCmdOutput clack_proc_run(ClackString program, ClackVec args, ClackString cwd);
 ClackCmdOutput clack_proc_run_timeout(ClackString program, ClackVec args, ClackString cwd, int64_t timeout_ms);
 ClackString clack_proc_run_batch(ClackString cmds_json, int64_t max_parallel);
@@ -587,7 +863,12 @@ typedef struct ClackHttpResponse {
     ClackString headers_json;
     ClackString error;
     bool ok; /* Transport success, including HTTP 4xx and 5xx. */
+    /* "", "status", "timeout", "connect", "tls", "redirect", "protocol", "too_large", "cancelled", "invalid" or "other". */
+    ClackString error_kind;
 } ClackHttpResponse;
+
+ClackHttpResponse clack_http_send(ClackString method, ClackString url, ClackString headers_json,
+                                  ClackString body, ClackString options_json);
 
 ClackHttpResponse clack_http_request(ClackString method, ClackString url,
                                      ClackString headers_json, ClackString body,
@@ -617,6 +898,111 @@ typedef int64_t (*ClackThreadFn)(int64_t arg);
 int64_t clack_thread_spawn(ClackThreadFn fn, int64_t arg);
 int64_t clack_thread_join(int64_t handle);
 int64_t clack_thread_available_parallelism(void);
+
+/* ---- Tasks and waiting points (std::task) ----
+ * A task is a thread of its own with a small stack. It is stopped only where it waits: the runtime's waiting calls ask
+ * clack_stop_ops whether to give up, and compiled code asks after each `.await`. */
+typedef struct ClackStopOps {
+    bool (*stoppable)(void);   /* whether this thread is a task or has a deadline */
+    bool (*stopped)(void);     /* whether it was aborted, or a wait was cut short by the deadline */
+    bool (*giving_up)(void);   /* asked before it would block: stopped, or the deadline has passed */
+    int (*wake_fd)(void);      /* readable once the task was aborted; -1 where only a deadline can stop */
+    int64_t (*left_ms)(void);  /* until the deadline; -1 without one */
+    int (*claim)(void);        /* asked before something is taken that is there: 1 yes, 0 no, 2 ask again after `turn` */
+    void (*turn)(void);        /* another arm of the same select! is in the middle of something; without a lock held */
+    void (*nap)(int64_t ms);
+    void (*watch)(void *mutex, void *cond);     /* before locking the mutex */
+    void (*unwatch)(void);                      /* after unlocking it */
+    bool (*cond_wait)(void *cond, void *mutex, int64_t until_ns); /* false when stopped; until: monotonic, 0 for no end */
+    void (*panicked)(char *message);            /* ends the task that panics, and has the message from now on; comes back where there is none */
+    void (*holds)(int64_t lock, void (*give)(int64_t), bool taken);  /* a lock that is given back when the task that has it panics */
+} ClackStopOps;
+extern const ClackStopOps *clack_stop_ops;
+#ifndef __cplusplus
+/* What a function has at hand that has a `drop`, in a program with tasks: where a task panics, it runs for each, the newest first. */
+typedef struct ClackKept { struct ClackKept *up; void *at; void (*end)(void *); } ClackKept;
+extern _Thread_local ClackKept *clack_kept;
+extern _Thread_local int clack_panicking;  /* this task has panicked, and drops what it holds */
+extern _Thread_local int clack_half_done;  /* a `drop` of the program runs, or a list is being sorted: what it works on is not touched after a panic */
+/* `list`: where this thread has it, which a function looks up once; NULL where it did not. What is made last goes first, so letting go of
+ * one lets go of all that came after it. */
+static inline void clack_keep(ClackKept **list, ClackKept *k, void *at, void (*end)(void *)) {
+    if (!list) list = &clack_kept;
+    *k = (ClackKept){*list, at, end};
+    *list = k;
+}
+static inline void clack_let_go(ClackKept **list, ClackKept *k) { *(list ? list : &clack_kept) = k->up; }
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define CLACK_STOP_OPS __atomic_load_n(&clack_stop_ops, __ATOMIC_ACQUIRE)
+#else
+#define CLACK_STOP_OPS clack_stop_ops
+#endif
+static inline bool clack_stoppable(void) { const ClackStopOps *o = CLACK_STOP_OPS; return o && o->stoppable(); }
+static inline bool clack_stopped(void) { const ClackStopOps *o = CLACK_STOP_OPS; return CLACK_UNLIKELY(o != NULL) && o->stopped(); }
+/* For callers without a lock. */
+static inline bool clack_claim(void) {
+    const ClackStopOps *o = CLACK_STOP_OPS;
+    int may = 1;
+    while (o && (may = o->claim()) == 2) o->turn();
+    return may != 0;
+}
+/* Waits until fd can be used. False when stopped, or after timeout_ms (-1: no limit). fd -1 only waits. */
+bool clack_wait_fd(int fd, bool for_write, int64_t timeout_ms);
+
+typedef struct ClackTaskState ClackTaskState;
+typedef struct ClackTask { ClackTaskState *p; } ClackTask;
+/* What the runtime has to know of a type that it keeps values of. */
+typedef struct ClackOps {
+    size_t size;
+    void (*drop)(void *value);
+    void (*own)(void *value, bool mine);  /* the ends of channels in it go to this thread, or to none; NULL where there can be none */
+    void (*clone)(void *to, const void *from);
+} ClackOps;
+typedef void (*ClackTaskRun)(void *env, void *result);  /* result NULL: it never starts, only release env */
+ClackTask clack_task_spawn(ClackTaskRun run, const ClackOps *result, void *env);
+ClackTask clack_task_clone(ClackTask t);
+void clack_task_drop(ClackTask t);
+/* 0: the result was moved to out. 1: it was aborted. 2: the result was taken before. 3: the caller was stopped. 4: it panicked. */
+int clack_task_join(ClackTask t, void *out, size_t size);
+ClackString clack_task_error(ClackTask t, int why);
+/* For join! and select!: an arm that panicked panics here, once all arms are over (`last`). */
+void clack_task_output(ClackTask t, void *out, size_t size, bool last);
+void clack_task_abort(ClackTask t);
+void clack_task_stop(ClackTask t); /* abort, and wait until it has ended */
+bool clack_task_is_finished(ClackTask t);
+void clack_task_deadline_push(int64_t ms);
+bool clack_task_deadline_pop(void);
+void clack_task_yield(void);
+void clack_task_select_begin(bool in_order);
+int64_t clack_task_select_wait(void);
+
+/* ---- Channels of values and semaphores ----
+ * An end is one hold on a channel: a sender, a receiver, a semaphore or a permit of one. It is held by one thread at a time; what a
+ * task still holds when it panics is released, so that nobody waits for it. A value that is sent or received changes its owner. */
+typedef struct ClackEnd ClackEnd;
+typedef enum { CLACK_QUEUE, CLACK_ONCE, CLACK_BROADCAST, CLACK_WATCH, CLACK_PERMITS } ClackSyncKind;
+typedef enum { CLACK_DONE, CLACK_CLOSED, CLACK_NOT_NOW, CLACK_CUT, CLACK_LAGGED } ClackSyncResult;
+/* room: -1 for no limit. first: what a watch holds at the start. */
+ClackEnd *clack_sync_open(ClackSyncKind kind, int64_t room, const ClackOps *ops, void *first, ClackEnd **receiver);
+ClackEnd *clack_sync_clone(ClackEnd *e);
+ClackEnd *clack_sync_subscribe(ClackEnd *e);
+void clack_sync_drop(ClackEnd *e);
+void clack_sync_own(ClackEnd *e, bool mine);
+uint64_t clack_str_number_after(ClackString s, size_t at);  /* 3 of `channel lagged by 3` */
+void clack_sync_close(ClackEnd *e);
+bool clack_sync_is_closed(ClackEnd *e);
+int64_t clack_sync_count(ClackEnd *e, int what);  /* 0: values or permits there, 1: senders, 2: receivers, 3: room */
+/* ms: -1 waits, 0 does not. The value stays the caller's unless this is CLACK_DONE. */
+int clack_sync_send(ClackEnd *e, void *value, int64_t ms);
+int clack_sync_recv(ClackEnd *e, void *out, int64_t ms, uint64_t *lagged);
+int clack_sync_changed(ClackEnd *e);              /* watch: until there is a value not seen; a sender: until no one listens */
+bool clack_sync_unseen(ClackEnd *e);
+void clack_sync_look(ClackEnd *e, void *out, bool seen);
+int clack_sync_acquire(ClackEnd *e, int64_t permits, int64_t ms, ClackEnd **permit);
+void clack_sync_permits(ClackEnd *e, int64_t more);  /* of a permit: 0 forgets it */
+ClackEnd *clack_sync_static(const char *name, int64_t permits);
+ClackString clack_sync_error(ClackEnd *e, int why, uint64_t lagged);
 bool clack_thread_set_affinity(int64_t core_id);
 int64_t clack_atomic_new(int64_t init);
 int64_t clack_atomic_load(int64_t id, int64_t order);

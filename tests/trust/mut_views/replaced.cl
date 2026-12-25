@@ -1,0 +1,1 @@
+fn main() { let mut a: &[u8] = &[1, 2, 3]; let b = std::mem::take(&mut a); println!("{:?} {:?}", a, b); let mut x = [1, 2]; let mut y = [3, 4]; let mut p: &mut [i32] = &mut x; let q = std::mem::replace(&mut p, &mut y); q[0] = 9; p[1] = 8; println!("{:?} {:?}", x, y); }

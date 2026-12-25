@@ -1,0 +1,14 @@
+3 is odd
+true
+Ok(On) Err("bad x")
+Ok(255) Err(TryFromIntError(PosOverflow)) Err(TryFromIntError(NegOverflow))
+Err(TryFromIntError(PosOverflow)) Ok(7)
+Ok(80) Err(TryFromIntError(PosOverflow))
+out of range integral type conversion attempted
+9
+3
+[1, 2, 3, 4]
+true
+5
+Ok(-128)
+true

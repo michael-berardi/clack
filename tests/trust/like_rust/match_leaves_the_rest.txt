@@ -1,0 +1,60 @@
+- 0
+n 3
+after true
+p
+drop p
+- 1
+n 3
+after
+p
+drop p
+- 2
+n p
+drop p
+after
+drop q
+- 3
+n 3
+after p
+drop p
+- 4
+big p
+drop p
+after
+three
+after
+drop p
+p
+drop p
+after
+none
+after
+- 5
+drop q
+n p
+drop p
+after true
+- 6
+p
+drop p
+1
+drop 1
+2
+drop 2
+after
+- 7
+A { s: "p" }
+drop p
+drop q
+A { s: "r" }
+drop r
+A { s: "none" }
+drop none
+- 8
+t 3
+after
+drop p
+- 9
+p k
+drop p
+drop q

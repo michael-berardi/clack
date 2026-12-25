@@ -1,0 +1,1 @@
+const BASE: i32 = 40; enum E { A = -5, B, C = BASE as isize, D } fn main() { println!("{} {} {} {}", E::A as i32, E::B as i64, E::C as i32, E::D as u8); println!("{} {}", E::A as u8, E::A as i8 as f32); let v: Vec<i32> = vec![E::A, E::D].into_iter().map(|e| e as i32).collect(); println!("{:?}", v); }

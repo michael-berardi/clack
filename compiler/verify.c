@@ -329,6 +329,7 @@ static const char *operator_name(TokenKind op) {
     switch (op) {
     case TOK_PLUSEQ:return "+="; case TOK_MINUSEQ:return "-="; case TOK_STAREQ:return "*=";
     case TOK_SLASHEQ:return "/="; case TOK_PERCENTEQ:return "%=";
+    case TOK_AMPEQ:return "&="; case TOK_PIPEEQ:return "|="; case TOK_CARETEQ:return "^="; case TOK_SHLEQ:return "<<="; case TOK_SHREQ:return ">>=";
     case TOK_PLUS:return "+"; case TOK_MINUS:return "-"; case TOK_STAR:return "*";
     case TOK_SLASH:return "/"; case TOK_PERCENT:return "%"; case TOK_BANG:return "!";
     case TOK_EQEQ:return "=="; case TOK_NEQ:return "!="; case TOK_LT:return "<";
@@ -512,6 +513,7 @@ static Env *copy_env(Context *c,Env *env) {
 static bool widen(Context *c,Env *entry,Env *in) {
     bool changed=false;
     for (int i=0;i<c->f->local_count;i++) {
+        if (!memcmp(&entry->v[i],&in->v[i],sizeof(Value))) continue;
         Value old=entry->v[i],v=in->v[i];
         if (v.dropped && !old.dropped) { changed=true; entry->v[i].dropped=true; }
         if (!old.known && !v.known) continue;

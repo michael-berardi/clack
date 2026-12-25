@@ -1,0 +1,12 @@
+1 2 3
+40 40
+50
+first,second,third
+2
+thread 2 2 1
+drop in thread
+joined 2
+["first", "second", "third"] 7
+one more
+one more 3
+x

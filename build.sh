@@ -8,8 +8,8 @@ CC="${CC:-cc}"
 CFLAGS="${CFLAGS:--O2 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -pthread}"
 LDFLAGS="${LDFLAGS:--lm -pthread}"
 
-SRCS=(common diag lexer parser sema mir verify codegen_c cas driver macho elf embed package fetch main)
-RUNTIME=(rt http net thread ml)
+SRCS=(common diag lexer macro parser closures sema generic mir verify codegen_c cas driver macho elf embed package fetch main)
+RUNTIME=(rt http net thread ml std)
 
 echo "[clack] building stage-0 compiler with $CC..."
 t0=$(python3 -c 'import time; print(int(time.time()*1000))' 2>/dev/null || echo 0)
@@ -33,14 +33,16 @@ cp "$ROOT"/runtime/clack_* "$OBJ/runtime/"
 # compiler, and compiled when a program uses it: only such a program needs them, not Clack.
 READY=("${RUNTIME[@]}")
 if ! echo '#include <curl/curl.h>' | "$CC" -E -x c - >/dev/null 2>&1; then
-  READY=(rt net thread ml); : > "$OBJ/runtime/clack_http.o"; : > "$OBJ/runtime/libclack_http.a"
+  READY=(rt net thread ml std); : > "$OBJ/runtime/clack_http.o"; : > "$OBJ/runtime/libclack_http.a"
 fi
 for r in "${READY[@]}"; do
   "$CC" "${RTFLAGS[@]}" ${RTCORE[@]+"${RTCORE[@]}"} -pthread -c "$ROOT/runtime/clack_$r.c" -o "$OBJ/runtime/clack_$r.o" & pids+=($!)
 done
+# The part of the standard library that is written in Clack, as text in the compiler.
+for t in std methods; do sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$/\\n",/' "$ROOT/runtime/clack_$t.cl" > "$OBJ/${t}_library.h"; done
 for s in "${SRCS[@]}"; do
   [ "$s" = embed ] && continue
-  "$CC" $CFLAGS -DCLACK_ROOT_DIR="\"$ROOT\"" -I"$ROOT/compiler" -I"$ROOT/runtime" -c "$ROOT/compiler/$s.c" -o "$OBJ/$s.o" & pids+=($!)
+  "$CC" $CFLAGS -DCLACK_ROOT_DIR="\"$ROOT\"" -I"$ROOT/compiler" -I"$ROOT/runtime" -I"$OBJ" -c "$ROOT/compiler/$s.c" -o "$OBJ/$s.o" & pids+=($!)
 done
 finish
 [ "$(uname -s)" = Darwin ] || for r in "${READY[@]}"; do "${AR:-ar}" rcs "$OBJ/runtime/libclack_$r.a" "$OBJ/runtime/clack_$r.o"; done

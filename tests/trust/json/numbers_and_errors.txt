@@ -1,0 +1,48 @@
+[0.0,-0.0,1.0,0.1,123456789.125,100000000000000.0,1000000000000000.0,1500000000000000.0,1e+16,1.5e+16,1.2345678901234568e+16,1e+17,1e+20,1e+21,0.001,0.0001,0.00001,0.0000123,1e-6,1e-7,1.7976931348623157e+308,5e-324,0.3,2.0,100.0,9007199254740992.0]
+[0.0,0.1,1.0,16777216.0,10000000000.0,1e+13,1.5e+13,1e+15,1e+16,1e+17,3.4028235e+38,0.00001,0.000001,1e-45,0.3]
+[0.0,0.10000000149011612,1.0,16777216.0,10000000000.0,9999999827968.0,15000000266240.0,999999986991104.0,1.0000000272564224e+16,9.999999843067494e+16,3.4028234663852886e+38,9.999999747378752e-6,9.999999974752427e-7,1.401298464324817e-45,0.30000001192092896]
+"quote \" slash \\ / tab \t nl \n cr \r bell \u0007 bs \b ff \f del  é 漢 🎉  "
+[-9223372036854775808,9223372036854775807,0]
+[18446744073709551615]
+1 => 1
+-0 => -0.0
+0 => 0
+01 => invalid number at line 1 column 2 [1 2] true false false
+1. => EOF while parsing a value at line 1 column 2 [1 2] false true false
+1.0 => 1.0
+1e5 => 100000.0
+1E+2 => 100.0
+- => EOF while parsing a value at line 1 column 1 [1 1] false true false
+1e => EOF while parsing a value at line 1 column 2 [1 2] false true false
+18446744073709551615 => 18446744073709551615
+18446744073709551616 => 1.8446744073709552e+19
+-9223372036854775808 => -9223372036854775808
+-9223372036854775809 => -9.223372036854776e+18
+1e400 => number out of range at line 1 column 5 [1 5] true false false
+tru => EOF while parsing a value at line 1 column 3 [1 3] false true false
+true => true
+"a => EOF while parsing a string at line 1 column 2 [1 2] false true false
+"\x" => invalid escape at line 1 column 3 [1 3] true false false
+"\ud800" => unexpected end of hex escape at line 1 column 8 [1 8] true false false
+"\ud83c\udf89" => "🎉"
+[1,2 => EOF while parsing a list at line 1 column 4 [1 4] false true false
+[1,] => trailing comma at line 1 column 4 [1 4] true false false
+[1 2] => expected `,` or `]` at line 1 column 4 [1 4] true false false
+{"a" 1} => expected `:` at line 1 column 6 [1 6] true false false
+{"a":1 "b":2} => expected `,` or `}` at line 1 column 8 [1 8] true false false
+{1:2} => key must be a string at line 1 column 2 [1 2] true false false
+{ => EOF while parsing an object at line 1 column 1 [1 1] false true false
+[ => EOF while parsing a list at line 1 column 1 [1 1] false true false
+[} => expected value at line 1 column 2 [1 2] true false false
+1 2 => trailing characters at line 1 column 3 [1 3] true false false
+ 
+ [ 1 ,
+ x ] => expected value at line 3 column 2 [3 2] true false false
+"" => control character (\u0000-\u001F) found while parsing a string at line 1 column 2 [1 2] true false false
+nulL => expected ident at line 1 column 4 [1 4] true false false
+{"a":1,"a":2} => {"a":2}
+"\u12" => EOF while parsing a string at line 1 column 6 [1 6] false true false
+"\uZZZZ" => invalid escape at line 1 column 7 [1 7] true false false
+{"a":} => expected value at line 1 column 6 [1 6] true false false
+{"a" => EOF while parsing an object at line 1 column 4 [1 4] false true false
+{"a":1, => EOF while parsing a value at line 1 column 7 [1 7] false true false

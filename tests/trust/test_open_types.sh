@@ -18,7 +18,7 @@ prints() {  # output, what; the program on stdin
   local got; got=$("$clack" run "$tmp/p.cl" 2>&1 | tr '\n' ' ')
   if [ "$got" = "$1 " ]; then echo "ok   $2"; else echo "FAIL $2: expected [$1], got [${got:0:300}]"; bad=1; fi
 }
-refused "type mismatch: expected &&Vec<u8>, found &Vec<u8>" "a reference where one to a reference is held" <<'E'
+refused "type mismatch: expected &&Vec, found &Vec" "a reference where one to a reference is held" <<'E'
 fn bad(v: &Vec<u8>) -> &&Vec<u8> {
     let r0: &Vec<u8> = v;
     let mut a: &_;
@@ -129,6 +129,11 @@ refused "conflicting access to borrowed value" "a library value replaced while a
 fn id(p: &Vec<u8>) -> &u8 { &p[0] }
 fn main() { let mut s = std::encoding::hex::decode("4142"); let e = id(s); s = std::encoding::hex::decode("43"); println!("{}", *e); }
 E
+prints "2 2 65" "a list the library gives, by its name" <<'E'
+fn id(p: &Vec<u8>) -> usize { p.len() }
+struct P { data: &Vec<u8> }
+fn main() { let s = std::encoding::hex::decode("4142"); let p = P { data: s }; println!("{} {} {}", id(s), id(&s), p.data[0]); }
+E
 refused "reference escapes its local storage" "a library value of a function lent to a field that outlives it" <<'E'
 struct P { data: &Vec<u8> }
 fn load() -> P { let v = std::encoding::hex::decode("4142"); P { data: v } }
@@ -136,6 +141,16 @@ fn main() { let p = load(); println!("{}", p.data[0]); }
 E
 refused "reference escapes its local storage" "a library value of a block lent to a variable outside" <<'E'
 fn main() { let r: &String = { let s = std::env::var("HOME"); s }; println!("{}", r); }
+E
+prints "2 2 65 65 2 2" "a list that the library decoded, lent as what is in it" <<'E'
+struct P { data: &Vec<u8> }
+fn f(v: &Vec<u8>) -> usize { v.len() }
+fn id(p: &Vec<u8>) -> &u8 { &p[0] }
+fn main() {
+    let mut s = std::encoding::hex::decode("4142"); println!("{} {}", f(s), f(&s)); { let e = id(s); println!("{}", *e); }
+    { let p = P { data: s }; let q = P { data: &s }; println!("{} {}", p.data[0], q.data.len()); }
+    s = std::encoding::base64::decode("QUI="); let r: &Vec<u8> = &s; println!("{}", r.len());
+}
 E
 refused "reference escapes its local storage" "a library value without a name lent to a field that outlives it" <<'E'
 struct P { data: &Vec<u8> }
@@ -256,7 +271,7 @@ fn a(v: &Vec<u8>) -> usize { v.len() }
 fn b(v: &Vec<String>) -> usize { v.len() }
 fn main() { let v = Vec::new(); println!("{} {}", a(&v), b(&v)); }
 E
-refused "type mismatch" "a number too large for the type found later" <<'E'
+refused "integer literal outside target type range" "a number too large for the type found later" <<'E'
 fn f(v: &Vec<u8>) -> u8 { v[1] }
 fn main() { let mut v = Vec::new(); for i in 0..2 { v.push(300); } println!("{}", f(&v)); }
 E
@@ -309,11 +324,15 @@ $own
 fn wrap() -> Result<i64, u8> { let x = err()?; Ok(x) }
 fn main() { println!("{}", wrap().is_ok()); }
 E
-for use in 'o[0]' 'o.len()' '{ let mut n = 0; for x in o { n = x; } n }'; do
+for use in 'o[0]' 'o.len()'; do
   refused "this is an Option<Vec<u8>>, not the value in it" "$use" <<E
 fn main() { let mut o = None; o = Some(vec![7u8]); println!("{}", $use); }
 E
 done
+# A loop over an Option gives what is in it, as in Rust.
+refused 'expected i64, found Vec<u8>' 'for x in o' <<'E'
+fn main() { let mut o = None; o = Some(vec![7u8]); println!("{}", { let mut n = 0; for x in o { n = x; } n }); }
+E
 prints "42 7 3 true" "what the library gives, taken out" <<'E'
 fn main() { let s = "42".parse_i64().unwrap(); let t: i64 = "7".parse_i64().unwrap(); let o: Option<i64> = Some(3); println!("{} {} {} {}", s, t, o.to_string(), std::env::var("PATH").is_some()); }
 E

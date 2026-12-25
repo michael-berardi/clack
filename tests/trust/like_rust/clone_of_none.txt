@@ -1,0 +1,7 @@
+clone 5
+clone 1
+S { a: None, b: Err(N(6)), v: [None, Some(N(2))], t: (None, None) }
+clone 9
+Ok(N(10))
+Err("x")
+Some(None)

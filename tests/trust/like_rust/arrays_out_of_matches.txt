@@ -1,0 +1,4 @@
+Ok(6.5) Ok(0.5) Err("bad")
+(W { a: 4.5 }, "fit", Some(1.0)) (W { a: 0.0 }, "prior", None)
+none
+0 1 2

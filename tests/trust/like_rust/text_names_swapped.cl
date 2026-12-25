@@ -1,0 +1,1 @@
+fn main() { let d = "x".to_string(); let o = format!("abcdefg{}", 1); let r = { let mut a = &d; let mut b = &o; std::mem::swap(&mut a, &mut b); a }; println!("{}", r); let mut p = &d; let mut q = &o; { let z = &mut p; *z = &o; } println!("{}", p); fn set<'a>(a: &mut &'a String, b: &'a String) { *a = b; } set(&mut q, &d); println!("{}", q); }

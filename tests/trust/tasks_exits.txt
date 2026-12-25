@@ -1,0 +1,15 @@
+looked at 3
+Ok(42)
+looked at 2
+Err("not a number: x")
+Ok(Job_Done { name: "a", parts: ["a", "b"] })
+Err("nothing to do")
+Err("deadline has elapsed")
+Err("outer of inner") Ok("i27")
+9 16
+round 0
+round 2
+Err("task panicked: index out of bounds: index 7 >= length 2")
+the lock is free
+Err("task panicked: index out of bounds: index 7 >= length 1")
+40 panicked

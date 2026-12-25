@@ -1,0 +1,3 @@
+use std::collections::HashMap;
+fn show(x: &String) { println!("{:?}", x); }
+fn main() { let c = std::env::args().count() > 0; let d = format!("d{}", 1); let mut m: HashMap<String, String> = HashMap::new(); m.insert("k".into(), format!("abcdefghijklmnopqrstuvwxyz{}", 1)); let v = vec![d.clone()]; let mut q = &d; for x in v.iter().rev() { q = x; } show(q); for x in v.iter().filter(|x| x.len() > 1) { q = x; } show(q); while q.len() < 3 { q = &m["k"]; } show(q); let w = match m.get("k") { Some(x) if c => x, _ => &d }; show(w); let u = m.get("z").unwrap_or(&d); show(u); let t = m.iter().map(|(_, v)| v).max().unwrap_or(&d); show(t); }

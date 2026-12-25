@@ -1,0 +1,5 @@
+mod a { pub const LOW: &str = "low"; const HID: i64 = 7; pub fn each(v: &[i64], f: impl Fn(i64) -> bool) -> usize { v.iter().filter(|n| f(**n) && !matches!(**n, HID)).count() } pub fn with(n: i64, f: impl Fn(&str) -> i32) -> i32 { let k = match n { HID => "seven", _ => LOW }; f(k) } }
+mod b { use super::a::LOW; const HID: i64 = 1; pub fn go() { println!("{}", super::a::each(&[1, 7, 8], |n| match n { HID => true, 7 => true, _ => false })); println!("{} {}", super::a::with(7, |s| match s { LOW => 1, _ => 2 }), super::a::with(1, |s| if let LOW = s { 1 } else { 2 })); } }
+const LIST: [&str; 2] = ["x", "y"]; const PAIR: (i32, bool) = (3, true); const F: f64 = 1.5;
+fn main() { b::go(); let v = vec![Some("x"), None, Some("z")]; const X: &str = "x"; println!("{:?}", v.iter().map(|o| match o { Some(X) => 1, Some(other) => other.len() * 10, None => 0 }).collect::<Vec<_>>());
+  println!("{:?}", [(3, true), (3, false)].iter().map(|p| matches!(*p, PAIR)).collect::<Vec<_>>()); println!("{}", LIST.iter().filter(|s| matches!(**s, X | "y")).count()); println!("{:?}", [1.5, 2.0].iter().map(|n| matches!(*n, F)).collect::<Vec<_>>()); }
