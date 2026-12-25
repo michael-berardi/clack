@@ -294,7 +294,7 @@ impl<N: Int__> N {
     pub fn is_positive(self) -> bool { self > 0 }
     pub fn wrapping_shl(self, n: u32) -> N { self << (n % self.bits__()) }
     pub fn wrapping_shr(self, n: u32) -> N { self >> (n % self.bits__()) }
-    pub fn rotate_left(self, n: u32) -> N { let b = self.to_le_bytes(); let all = self.bits__(); let by = n % all; let mut out: Vec<u8> = Vec::new(); for _ in 0..b.len() { out.push(0); } let mut i = 0; while i < all { if (b[(i / 8) as usize] >> (i % 8)) & 1 == 1 { let to = (i + by) % all; out[(to / 8) as usize] = out[(to / 8) as usize] | (1u8 << (to % 8)); } i += 1; } N::from_le_bytes(out) }
+    pub fn rotate_left(self, n: u32) -> N { let all = self.bits__(); let by = n % all; if by == 0 { return self; } let none: N = 0; (self << by) | ((self >> (all - by)) & !(!none << by)) }
     pub fn rotate_right(self, n: u32) -> N { let all = self.bits__(); self.rotate_left(all - n % all) }
     pub fn swap_bytes(self) -> N { N::from_le_bytes(self.to_be_bytes()) }
     pub fn to_be(self) -> N { self.swap_bytes() }
