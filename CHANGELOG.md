@@ -35,6 +35,7 @@ Clack gets a language server, tests that make their own input, tests that try th
 ### Fixed
 - A method with `&self`, on a value that holds a `Json`, could read a text of that `Json` after it was gone.
 - `match j.get("name").as_str() { t => .. }` did not build.
+- `list.as_deref().or(other)`, on a list that may be there, pointed to something already gone in a release build.
 - A text that is split by an empty text ended in an endless loop.
 - A generic function that calls itself with a new closure each time made the compiler run without end. It is the error CL3099 now.
 - `for x in ..n` crashed the compiler in some programs, and `for x in ..` was taken without a word. Both are errors that say what to write.
