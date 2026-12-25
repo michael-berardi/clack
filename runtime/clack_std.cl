@@ -73,6 +73,8 @@ extern "C" {
     #[axiom] fn clack_std_lock_give(m: i64);
     #[axiom] fn clack_std_lock_drop(m: i64);
     #[axiom] fn clack_std_lock_bad(m: i64, forget: bool) -> bool;
+    #[axiom] fn clack_std_lock_outside(m: i64, id: i64);
+    #[axiom] fn clack_std_gate_outside(h: i64, id: i64);
     #[axiom] fn clack_std_panicking() -> bool;
     #[axiom] fn clack_std_gate_new() -> i64;
     #[axiom] fn clack_std_gate_take(h: i64, alone: bool, wait: bool, stoppable: bool) -> bool;
@@ -2420,6 +2422,7 @@ impl<G> Debug for TryLockError<G> { fn fmt(&self, f: &mut Formatter) -> Result<(
 pub struct Mutex<T> { v: Vec<T>, m: i64 }
 
 impl<T> Mutex<T> {
+    fn between_tests__(self, id: i64) -> Mutex<T> { clack_std_lock_outside(self.m, id); self }
     pub fn new(x: T) -> Mutex<T> { Mutex { v: vec![x], m: clack_std_lock_new(false) } }
     pub fn lock(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_lock_take(self.m, 1, true); sync__lent__(MutexGuard { v: self.v.alias__(), m: self.m }) }
     pub fn try_lock(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_take(self.m, 1, false) { sync__tried__(MutexGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
@@ -2454,6 +2457,7 @@ impl<T: Debug> Debug for RwLockReadGuard<T> { fn fmt(&self, f: &mut Formatter) -
 pub struct RwLock<T> { v: Vec<T>, m: i64 }
 
 impl<T> RwLock<T> {
+    fn between_tests__(self, id: i64) -> RwLock<T> { clack_std_lock_outside(self.m, id); self }
     pub fn new(x: T) -> RwLock<T> { RwLock { v: vec![x], m: clack_std_lock_new(true) } }
     pub fn read(&self) -> Result<RwLockReadGuard<T>, PoisonError<RwLockReadGuard<T>>> { clack_std_lock_take(self.m, 0, true); sync__read_lent__(RwLockReadGuard { v: self.v.alias__(), m: self.m }) }
     pub fn write(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_lock_take(self.m, 1, true); sync__lent__(MutexGuard { v: self.v.alias__(), m: self.m }) }
@@ -2545,6 +2549,7 @@ impl Interval {
 pub struct TaskMutex<T> { v: Vec<T>, m: i64 }
 //@name std::task::Mutex TaskMutex
 impl<T> TaskMutex<T> {
+    fn between_tests__(self, id: i64) -> TaskMutex<T> { clack_std_gate_outside(self.m, id); self }
     pub fn new(x: T) -> TaskMutex<T> { TaskMutex { v: vec![x], m: clack_std_gate_new() } }
     pub fn const_new(x: T) -> TaskMutex<T> { TaskMutex::new(x) }
     pub fn lock(&self) -> TaskGuard<T> { if clack_std_gate_take(self.m, true, true, true) { TaskGuard { v: self.v.alias__(), m: self.m } } else { TaskGuard { v: Vec::new(), m: 0 } } }
@@ -2558,6 +2563,7 @@ impl<T: Default> Default for TaskMutex<T> { fn default() -> TaskMutex<T> { TaskM
 pub struct TaskRwLock<T> { v: Vec<T>, m: i64 }
 //@name std::task::RwLock TaskRwLock
 impl<T> TaskRwLock<T> {
+    fn between_tests__(self, id: i64) -> TaskRwLock<T> { clack_std_gate_outside(self.m, id); self }
     pub fn new(x: T) -> TaskRwLock<T> { TaskRwLock { v: vec![x], m: clack_std_gate_new() } }
     pub fn const_new(x: T) -> TaskRwLock<T> { TaskRwLock::new(x) }
     pub fn read(&self) -> TaskRwLockReadGuard<T> { if clack_std_gate_take(self.m, false, true, true) { TaskRwLockReadGuard { v: self.v.alias__(), m: self.m } } else { TaskRwLockReadGuard { v: Vec::new(), m: 0 } } }

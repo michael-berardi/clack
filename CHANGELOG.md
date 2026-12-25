@@ -17,7 +17,7 @@ Clack gets a language server, tests that make their own input, tests that try th
 
 ### Changes you may notice
 - **`clack test` does not run a test again** when it passed and nothing it can reach has changed. When none has, it compiles nothing. A test that can reach a file, the clock, the network or another process always runs. `--no-cache` runs all.
-- Tests run side by side, each in a process of its own. `#[serial]` keeps one alone.
+- Tests run side by side, each in a process of its own. `#[serial]` keeps one alone, and tests that take turns with a `static` `Mutex<()>` still do.
 - `clack check` after an edit looks only at what the edit can have changed. The answer is the same. `--no-cache` checks everything.
 - A failed `assert_eq!` shows both values, also in simulated tests.
 

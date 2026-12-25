@@ -497,6 +497,7 @@ struct Expr {
     double float_val;
     char *str_val;
     size_t str_len;
+    bool numbered;  /* `Mutex::new(())`: it has its number already (between_tests in generic.c) */
     char *num_suffix;
     char **path_segs;
     int path_len;

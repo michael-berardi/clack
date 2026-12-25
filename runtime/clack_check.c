@@ -400,6 +400,12 @@ static bool candidate(Shared *s) {
             if (s->cut.pass == 6) { s->want[i] = y; s->want[next] = x; }
             else { uint64_t room = b->most[next] - y, moved = x < room ? x : room; if (!moved) continue; s->want[i] = x - moved; s->want[next] = y + moved; }
             return true; }
+        case 7: {  /* a float that is 1e300, or any bits (clack_draw_float): a whole number instead, the lowest power of two that fails */
+            if (i + 2 >= b->n) break;
+            if (b->most[i] != 3 || b->most[i + 1] != 1 || b->v[i] < 2 || s->cut.size > 53) { s->cut.at++; s->cut.size = 0; continue; }
+            memcpy(s->want, b->v, sizeof(uint64_t) * b->n); s->want_n = b->n;
+            s->want[i] = 0; s->want[i + 2] = UINT64_C(1) << s->cut.size++;
+            return true; }
         default:
             if (!s->cut.better) return false;
             s->cut.better = false; s->cut.pass = -1;
@@ -460,7 +466,7 @@ static const char *read_token(Shared *s, const char *text, uint32_t shape) {
 /* ---- Arguments ---- */
 /* The next argument from *at on: 'n' a name to look for, 's' a name to leave out, 'o' an option, 0 at the end. */
 static char next_arg(const ClackTestArgs *t, int *at, const char **value) {
-    static const char *const with_value[] = {"--test-threads", "--color", "--format", "--logfile", "--shuffle-seed", "-Z", "--cases", "--seed", "--fuzz", "--replay", "--clack-plan"};
+    static const char *const with_value[] = {"--test-threads", "--color", "--format", "--logfile", "--shuffle-seed", "-Z", "--cases", "--seed", "--fuzz", "--replay", "--clack-plan", "--clack-locks"};
     if (*at >= t->argc) return 0;
     const char *a = *value = t->argv[(*at)++];
     if (!strncmp(a, "--skip=", 7)) { *value = a + 7; return 's'; }
@@ -496,6 +502,7 @@ ClackTestArgs clack_test_args(int argc, char **argv) {
         else if (!strcmp(a, "--include-ignored")) t.also_ignored = true;
         else if ((v = value_of(&t, at, a, "--replay"))) t.replay = v;
         else if ((v = value_of(&t, at, a, "--clack-plan"))) t.plan = v;
+        else if ((v = value_of(&t, at, a, "--clack-locks"))) clack_test_locks = atoi(v);
         else if ((v = value_of(&t, at, a, "--cases"))) into = &t.cases;
         else if ((v = value_of(&t, at, a, "--fuzz"))) into = &t.fuzz;
         else if ((v = value_of(&t, at, a, "--test-threads"))) into = &t.threads;
@@ -612,6 +619,7 @@ static bool is_wrong(const Shared *s, const ClackCase *c, End e) {
 static void work(Shared *s, const ClackCase *c) {
     pid_t parent = getppid();
     int last_signals[] = {SIGABRT, SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP};
+    clack_test_waits = &s->tick; if (clack_test_locks >= 0) fcntl(clack_test_locks, F_SETFD, FD_CLOEXEC);
     watched = s; own_thread = pthread_self();
     for (size_t i = 0; i < sizeof last_signals / sizeof *last_signals; ++i) { struct sigaction a = {0}; a.sa_handler = on_signal; a.sa_flags = SA_NODEFER; sigaction(last_signals[i], &a, NULL); }
     if (s->mode != FINAL) {
@@ -672,9 +680,9 @@ static End watch(Shared *s, const ClackCase *c, char *self, int64_t limit) {
     if (!pid) {
         close(gone[0]);
         if (must_start()) {
-            char id[16], tape[16], err[16];
-            snprintf(id, sizeof id, "%d", s->id); snprintf(tape, sizeof tape, "%d", tape_file); snprintf(err, sizeof err, "%d", err_file);
-            char *args[] = {self, "--clack-worker", id, tape, err, NULL};
+            char id[16], tape[16], err[16], locks[16];
+            snprintf(id, sizeof id, "%d", s->id); snprintf(tape, sizeof tape, "%d", tape_file); snprintf(err, sizeof err, "%d", err_file); snprintf(locks, sizeof locks, "%d", clack_test_locks);
+            char *args[] = {self, "--clack-worker", id, tape, err, locks, NULL};
             fcntl(gone[1], F_SETFD, FD_CLOEXEC);    /* it says no more than that it began; what follows is seen by asking */
             execvp(self, args); _exit(127);
         }
@@ -851,8 +859,8 @@ static void take_note(Result *r) {
 bool clack_check_sim_asked; bool (*clack_check_sim_takes)(const char *name);
 int clack_check_main(int argc, char **argv, const ClackCase *cases, int count) {
 #ifdef CLACK_FORKS
-    if (argc == 5 && !strcmp(argv[1], "--clack-worker")) {
-        int id = atoi(argv[2]); tape_file = atoi(argv[3]); err_file = atoi(argv[4]);
+    if (argc == 6 && !strcmp(argv[1], "--clack-worker")) {
+        int id = atoi(argv[2]); tape_file = atoi(argv[3]); err_file = atoi(argv[4]); clack_test_locks = atoi(argv[5]);
         Shared *s = shared();
         if (!s || id < 0 || id >= count) return 2;
         fcntl(tape_file, F_SETFD, FD_CLOEXEC); fcntl(err_file, F_SETFD, FD_CLOEXEC);
@@ -864,6 +872,9 @@ int clack_check_main(int argc, char **argv, const ClackCase *cases, int count) {
         if (id < 0 || id >= count) return 2;
 #ifdef __wasm__
         clack_w_test_begins(argv[2]);
+#endif
+#ifdef CLACK_FORKS
+        if (!cases[id].given && argc >= 5 && !strcmp(argv[3], "--clack-locks")) { clack_test_locks = atoi(argv[4]); fcntl(clack_test_locks, F_SETFD, FD_CLOEXEC); }
 #endif
         if (!cases[id].given) return cases[id].run(NULL);
 #ifdef CLACK_FORKS
@@ -902,8 +913,12 @@ int clack_check_main(int argc, char **argv, const ClackCase *cases, int count) {
     long cores = asked.threads ? (long)asked.threads : sysconf(_SC_NPROCESSORS_ONLN);
     int most = cores < 1 ? 1 : cores > 64 ? 64 : (int)cores, next = 0;
 #endif
-    char numbers[4][24]; char *options[24]; int option_count = 0;
+    char numbers[5][24]; char *options[24]; int option_count = 0;
     options[option_count++] = argv[0]; options[option_count++] = "--clack-test-id"; int id_at = option_count++;
+#ifdef CLACK_FORKS
+    int locks = n > 1 ? scratch_file() : -1;
+    if (locks >= 0) { snprintf(numbers[4], 24, "%d", locks); options[option_count++] = "--clack-locks"; options[option_count++] = numbers[4]; }
+#endif
     if (asked.cases) { snprintf(numbers[0], 24, "%llu", (unsigned long long)asked.cases); options[option_count++] = "--cases"; options[option_count++] = numbers[0]; }
     if (asked.seeded) { snprintf(numbers[1], 24, "%llu", (unsigned long long)asked.seed); options[option_count++] = "--seed"; options[option_count++] = numbers[1]; }
     if (asked.fuzz) { snprintf(numbers[2], 24, "%llu", (unsigned long long)asked.fuzz); options[option_count++] = "--fuzz"; options[option_count++] = numbers[2]; }

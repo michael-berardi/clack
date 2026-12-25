@@ -1092,6 +1092,8 @@ void clack_atomic_store(int64_t id, int64_t val, int64_t order);
 int64_t clack_atomic_fetch_add(int64_t id, int64_t delta, int64_t order);
 bool clack_atomic_cas(int64_t id, int64_t expected, int64_t desired, int64_t order);
 void clack_atomic_drop(int64_t id);
+extern int clack_test_locks;                      /* the file whose bytes are the locks that tests in other processes see, or -1 */
+extern volatile uint64_t *clack_test_waits;       /* counts on while a test waits for one, so that nobody takes it for one that hangs */
 int64_t clack_mutex_new(void);
 void clack_mutex_lock(int64_t id);
 void clack_mutex_unlock(int64_t id);

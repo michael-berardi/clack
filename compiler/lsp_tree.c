@@ -108,7 +108,7 @@ static bool eat(P *p, TokenKind k) { if (now(p) != k) return false; ++p->i; retu
 static Node *node(P *p, NodeKind k, uint32_t start) { Node *n = arena_alloc(&p->f->mem, sizeof(*n)); n->kind = k; n->start = start; n->end = start; n->file = p->f; return n; }
 static Node *hold(Node *in, Node *n) {
     if (!n) return NULL;
-    n->up = in; n->next = NULL;
+    n->up = in; n->next = NULL; n->held = true; n->let = !in->last ? NULL : in->last->kind == N_LET ? in->last : in->last->let;
     if (in->last) in->last->next = n; else in->first = n;
     if (in->tall <= n->tall) in->tall = n->tall + 1;
     in->last = n; return n;

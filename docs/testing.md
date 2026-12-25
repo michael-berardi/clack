@@ -66,6 +66,8 @@ A test that can reach something outside of the program runs every time: a file, 
 
 Each test is a process of its own, and as many run at once as there are processors. What they print still comes in order. `-- --test-threads 1` runs one after another. A test marked `#[serial]` never runs beside another one.
 
+The usual Rust way to keep a few tests apart works too: a `static` lock with nothing in it, `static TURN: Mutex<()> = Mutex::new(());`, lets one test at a time past it, although each is a process of its own. `RwLock<()>`, those of `tokio::sync`, and one made in a `LazyLock` or by `get_or_init` do the same. A lock that has a value in it keeps only that value apart, and each test has its own.
+
 ## Tests of threads and tasks
 
 ```rust

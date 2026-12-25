@@ -135,4 +135,8 @@ echo 'ok   contracts'
 "$clack" test many.cl -- --list > /dev/null; at="$(python3 -c 'import time; print(time.time())')"
 out="$("$clack" test many.cl -- --test-threads 8 --nocapture)"; took="$(python3 -c "import time; print(int((time.time() - $at) * 1000))")"
 [ "$(echo "$out" | grep -E '^[0-9]$' | tr -d '\n')" = 12345678 ] || fail "order: $out"; [ "$took" -lt 3400 ] || fail "not side by side: $took ms"
+# A float becomes the lowest whole number that fails, not a text of 300 digits.
+printf '#[test] fn big(x: f64) { assert!(!(x > 1.5e10)); }\nfn main() {}\n' > "$W/float.cl"
+"$clack" test "$W/float.cl" > "$W/float.out" 2>&1 && { echo "FAIL a float above"; exit 1; }
+grep -q '^    x = 15000000001.0$' "$W/float.out" || { cat "$W/float.out"; echo "FAIL the simplest float"; exit 1; }
 echo 'property tests ok'

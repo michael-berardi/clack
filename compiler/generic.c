@@ -75,10 +75,11 @@ typedef struct {
     Item **fns, **structs, **enums, **consts, **own; int fn_count, struct_count, enum_count, const_count, own_count;
     bool checking;                            /* the function at hand is one with stand-ins */
     Span *over;                               /* where copies are said to be, for what no file has */
-    int serial, deep;
+    int serial, deep, asking;
     Table kept, again;                        /* closures by the name of their struct; those of a function whose result is found out first */
     Expr *asked;  /* whose method is looked for */
     Kept *all_kept, *frame; Ask *asks; int ask_count; bool held, quiet, first_look, outside;  /* `outside`: for a function in C */
+    const char *once;                         /* the static whose get_or_init() is at hand */
     T *hint;                                  /* the `dyn Fn` that a closure goes into a box for */
     ModuleAst *library;
     T **ends; int end_count;                  /* what a body gives that never comes to its end: `()`, where nothing says more */
@@ -642,7 +643,8 @@ static T *assoc(G *g, T *base, const char *name, T *trait, Span at) {
         if (a != YES || !im) continue;
         if (im->assumed) { T *b = trait_bind(im->ref, name); if (b) return b; continue; }
         Item *is = member(im->it, name, ITEM_TYPE_ALIAS);
-        if (is) return inst(g, is->value_type, s);
+        if (is && g->asking > 64) { error(g, at, "CL3003", "what this type is hangs on itself", name); return open(g, NULL); }
+        if (is) { ++g->asking; T *t = inst(g, is->value_type, s); --g->asking; return t; }
     }
     error(g, at, "CL3003", fmt(g, "`%s` has no associated type `%s`", shown(g, base), name), trait ? shown(g, trait) : NULL);
     return open(g, NULL);
@@ -697,7 +699,10 @@ static bool oblige(G *g, T *of, T *trait, Span at, const char *who) {
     bool some = im && s && !im->assumed && open_part(trait);
     if (im && s && !im->assumed && (some || open_part(of))) for (int i = 0; i < im->it->bound_count; ++i) {
         T *b = resolve(inst(g, im->it->bounds[i].of, s)), *want = inst(g, im->it->bounds[i].trait, s);
+        if (g->asking > 32) { error(g, at, "CL3003", fmt(g, "whether `%s` implements `%s` hangs on itself", shown(g, of), shown(g, trait)), "the impl for every type asks for what it gives; write it for `&T`, or for the types that are meant"); return true; }
+        ++g->asking;
         if ((some && !is_open(b) && open_part(want)) || open_number(b) || (!is_open(b) && open_part(b))) require(g, b, want, at, who);  /* also `(Vec<_>, Vec<_>)` of an `unzip` */
+        --g->asking;
     }
     return true;
 }
@@ -3179,6 +3184,27 @@ static bool turned(G *g, Expr *e) {
     struct Site *s = at->site; *at = *method_expr(g, callee(at), mut || t->is_mut ? "from_end__" : "iter", NULL, at->span); at->site = s;
     Expr *in = callee(e); s = e->site; *e = *in; if (s && !e->site) e->site = s; return true;
 }
+/* In a test program, `Mutex::new(())` in a `static`, or in what `STATIC.get_or_init(..)` is given: with nothing in it, it keeps something outside
+ * of the program apart, and tests run in processes of their own. So it gets a number, by which it is one lock for all of them. */
+static bool says_static(Expr *e) {
+    const char *n = e && (e->kind == EXPR_IDENT || e->kind == EXPR_PATH) ? last(name_of(e)) : NULL;
+    if (!n || !*n) return false;
+    for (; *n; ++n) if (!isupper((unsigned char)*n) && !isdigit((unsigned char)*n) && *n != '_') return false;
+    return true;
+}
+static bool between_tests(G *g, Expr *e) {
+    if (!clack_cfg.test || !g->fn || !(g->once || g->fn->for_static || !strncmp(last(g->fn->name), "lazy__", 6))) return false;
+    Expr *f = callee(e), *in = e->arg_count == 1 ? e->args[0] : NULL; T *trait; Item *of;
+    if (e->numbered || !in || in->kind != EXPR_TUPLE || in->arg_count || !f || f->kind != EXPR_PATH || (!eq(name_of(f), "new") && !eq(name_of(f), "const_new"))) return false;
+    of = type_item(g, plain(path_type(g, f, &trait)));
+    if (!of || !from_std(g, of) || !(eq(of->name, "Mutex__std") || eq(of->name, "RwLock__std") || eq(of->name, "TaskMutex__std") || eq(of->name, "TaskRwLock__std"))) return false;
+    uint64_t id = 14695981039346656037u; const char *of_what[] = {g->fn->module, g->fn->name, g->once};
+    for (int i = 0; i < 3; ++i) for (const char *c = of_what[i] ? of_what[i] : ""; ; ++c) { id = (id ^ (unsigned char)*c) * 1099511628211u; if (!*c) break; }
+    id = (id ^ (uint64_t)(e->span.line - g->fn->span.line) << 16 ^ (uint64_t)e->span.col) * 1099511628211u;
+    Expr *lock = moved(g, e), *number = node(g, EXPR_INT, e->span); lock->numbered = true; number->int_val = (int64_t)(id >> 2 | 1);
+    *e = *method_expr(g, lock, "between_tests__", number, e->span);
+    return true;
+}
 static T *infer_any(G *g, Expr *e, T *want) {
     if (turned(g, e)) return infer_any(g, e, want);
     if (e->kind == EXPR_UNARY || e->kind == EXPR_FIELD || e->kind == EXPR_ASSIGN || e->kind == EXPR_METHOD_CALL) { T *there = through_pointer(g, e, want); if (there) return there; }
@@ -3234,8 +3260,9 @@ static T *infer_any(G *g, Expr *e, T *want) {
         if (from && from->kind == TY_FNITEM && of && of->what == DO_VALUE) of->what = from->arg_count ? DO_NAME : DO_NOTHING;  /* where the function is */
         return here(g, &e->cast_type);
     }
-    case EXPR_CALL: return call(g, e, want);
+    case EXPR_CALL: if (between_tests(g, e)) return infer(g, e, want); return call(g, e, want);
     case EXPR_METHOD_CALL: {
+        if (clack_cfg.test && !g->once && eq(name_of(e), "get_or_init") && says_static(callee(e))) { g->once = name_of(callee(e)); T *t = infer(g, e, want); g->once = NULL; return t; }
         if (e->num_suffix && eq(e->num_suffix, "b")) { infer(g, callee(e), NULL); T *t = type(g, TY_ARRAY, NULL, named(g, "u8", 0, NULL, NULL)); t->array_len = (int64_t)e->callee->str_len; return t; }
         of_thread(g, e);
         if (e->kind != EXPR_METHOD_CALL) { T *t = infer(g, e, want); Ask a_ = {NULL, "thread_local", e->span, t}; ADD(g->asks, g->ask_count, a_); return t; }

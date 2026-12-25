@@ -162,6 +162,15 @@ fn far(m: &Meters) -> bool { m.0 > 10.0 }
 fn main() { println!("{}", far(&Meters(12.5))); }' 'struct Meters(f64);
 fn far(m: Meters) -> bool { m.0 > 10.0 }
 fn main() { println!("{}", far(&Meters(12.5))); }' 0
+one "a case that is named without its enum" 'struct D { n: i32 }
+enum K { A(D), B }
+fn mk(n: i32) -> Box<D> { Box::new(D { n }) }
+fn f() { let b = mk(1); drop(b.n); }
+fn main() { }' 'struct D { n: i32 }
+enum K { A(D), B }
+fn mk(n: i32) -> Box<D> { Box::new(D { n }) }
+fn f() { let b = mk(1); A(*b); }
+fn main() { }' 0
 fresh
 # Random edits, against a check of everything.
 for p in datetime sqlite pty; do

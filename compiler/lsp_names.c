@@ -244,8 +244,27 @@ static Meaning prelude(const char *s, size_t n, Space sp) {
 
 static Node *impl_owner(Names *s, Node *impl, Meaning *m);
 static Node *variant_named(Node *en, const char *s, size_t n) { for (Node *v = en->first; v; v = v->next) if (v->kind == N_VARIANT && same_name(v, s, n)) return v; return NULL; }
+/* What was found for a name in a file or a module, while a question is answered. `what`: a Space, or one of these. */
+enum { USES = 4, MACROS = 8 };
+typedef struct { uint32_t when; int what; const Node *in; const char *name; size_t len; Meaning is; } Known;
+static struct { bool on; uint32_t now; Known at[8192]; } kept;
+void names_keep(bool on) { kept.on = on; if (on && !++kept.now) { memset(kept.at, 0, sizeof(kept.at)); kept.now = 1; } }
+static Known *known(const Node *in, const char *s, size_t n, int what, bool *found) {
+    *found = false; if (!kept.on || !in || (in->kind != N_FILE && in->kind != N_MOD)) return NULL;
+    uint64_t h = (uint64_t)(uintptr_t)in * 31 + (uint64_t)what; for (size_t i = 0; i < n; ++i) h = (h ^ (unsigned char)s[i]) * 1099511628211u;
+    Known *k = &kept.at[(h ^ h >> 29) % 8192];
+    if (k->when == kept.now && k->what == what && k->in == in && k->len == n && !memcmp(k->name, s, n)) *found = true;
+    else *k = (Known){0, what, in, s, n, {0}};
+    return k;
+}
+static void keep(Known *k, const Node *in, const char *s, size_t n, int what, Meaning is) { if (k) *k = (Known){kept.now, what, in, s, n, is}; }
 /* An item of a module or a block by its name. */
+static Node *item_among(Node *in, const char *s, size_t n, Space sp);
 static Node *item_in(Node *in, const char *s, size_t n, Space sp) {
+    bool found; Known *k = known(in, s, n, sp, &found); if (found) return k->is.def;
+    Node *is = item_among(in, s, n, sp); keep(k, in, s, n, sp, (Meaning){.def = is}); return is;
+}
+static Node *item_among(Node *in, const char *s, size_t n, Space sp) {
     Node *second = NULL;
     for (Node *k = in ? in->first : NULL; k; k = k->next) {
         if (k->kind == N_EXTERN) { Node *f = item_in(k, s, n, sp); if (f) return f; }
@@ -255,7 +274,13 @@ static Node *item_in(Node *in, const char *s, size_t n, Space sp) {
     }
     return second;
 }
+static Meaning among_uses(Names *s, Mod *m, Node *in, const char *name, size_t len, Space sp, int hops);
 static Meaning by_uses(Names *s, Mod *m, Node *in, const char *name, size_t len, Space sp, int hops) {
+    bool found = false; Known *k = hops ? NULL : known(in, name, len, sp | USES, &found); if (found) return k->is;
+    Meaning is = among_uses(s, m, in, name, len, sp, hops); if (s->steps <= STEPS && s->deep <= DEEP) keep(k, in, name, len, sp | USES, is);
+    return is;
+}
+static Meaning among_uses(Names *s, Mod *m, Node *in, const char *name, size_t len, Space sp, int hops) {
     if (hops > 12 || tired(s)) return (Meaning){0};
     for (int star = 0; star < 2; ++star) for (Node *u = in ? in->first : NULL; u; u = u->next) {
         if (u->kind != N_USE) continue;
@@ -757,7 +782,8 @@ static Node *local_name(Names *s, Node *at, const char *name, size_t len, Space 
         Node *f = NULL;
         if (sp & IN_VALUE) switch (n->kind) {
         case N_BLOCK:
-            for (Node *k = n->first; k && k->start < pos; k = k->next) if (k->kind == N_LET && k->end <= pos && k != came) { Node *g = pattern_name(k->on, name, len); if (g) f = g; }
+            if (came->held && came->up == n) for (Node *k = came->let; k && !f; k = k->let) f = pattern_name(k->on, name, len);
+            else for (Node *k = n->first; k && k->start < pos; k = k->next) if (k->kind == N_LET && k->end <= pos && k != came) { Node *g = pattern_name(k->on, name, len); if (g) f = g; }
             break;
         case N_ARM: if (came != n->on && (came != n->value || (n->up && n->up->kind == N_MATCH))) f = pattern_name(n->on, name, len); if (!f && came == n->body && n->value) f = condition_name(n->value, name, len, pos); break;
         case N_FOR: if (came == n->body || came->kind == N_CLAUSE) f = pattern_name(n->on, name, len); break;
@@ -839,8 +865,11 @@ Meaning names_of(Names *s, Node *n, int segment) {
     if (n->kind != N_PATH) return (Meaning){0};
     if (n->up && n->up->kind == N_INVOKE && n->up->on == n) {  /* a macro */
         Node *g = n->last; if (!g) return (Meaning){0};
-        for (int i = 0; i < s->w->file_count; ++i) for (Node *k = s->w->files[i]->root->first; k; k = k->next) if (k->kind == N_MACRO && same_name(k, text_of(g) + g->name, name_len(g))) return means(k);
-        for (Node *in = n; in; in = in->up) if (in->kind == N_BLOCK) for (Node *k = in->first; k; k = k->next) if (k->kind == N_MACRO && same_name(k, text_of(g) + g->name, name_len(g))) return means(k);
+        const char *name = text_of(g) + g->name; bool found; Node *all = s->w->file_count ? s->w->files[0]->root : NULL; Known *was = known(all, name, name_len(g), MACROS, &found);
+        if (found && was->is.def) return was->is;
+        for (int i = 0; i < s->w->file_count && !found; ++i) for (Node *k = s->w->files[i]->root->first; k; k = k->next) if (k->kind == N_MACRO && same_name(k, name, name_len(g))) { keep(was, all, name, name_len(g), MACROS, means(k)); return means(k); }
+        if (!found) keep(was, all, name, name_len(g), MACROS, (Meaning){0});
+        for (Node *in = n; in; in = in->up) if (in->kind == N_BLOCK && in->items) for (Node *k = in->first; k; k = k->next) if (k->kind == N_MACRO && same_name(k, text_of(g) + g->name, name_len(g))) return means(k);
         return (Meaning){.builtin = "macro"};
     }
     Space sp = space_of(n);

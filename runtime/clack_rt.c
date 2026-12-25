@@ -5411,6 +5411,7 @@ int64_t clack_time_monotonic_ns(void) {
 }
 
 const ClackStopOps *clack_stop_ops = NULL;
+int clack_test_locks = -1; volatile uint64_t *clack_test_waits = NULL;
 _Thread_local ClackKept *clack_kept;
 _Thread_local int clack_half_done;
 _Thread_local int clack_panicking;

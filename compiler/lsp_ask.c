@@ -850,7 +850,7 @@ static bool hints(Ask *q) {
 /* ---- format, fold, select ---- */
 static void format_work(void *at, StrBuf *out) { LspFile *f = at; StrBuf b = {0}; if (!clack_format_text(f->path, f->text, f->len, &b)) _Exit(1); sb_push_len(out, b.data ? b.data : "", b.len); }
 static bool formatting(Ask *q) {
-    LspFile *f = q->f; StrBuf b = {0}; if (!look_aside(format_work, f, 10000, &b)) { sb_free(&b); lsp_note(2, "clack: not formatted: the text cannot be read as a program yet"); return nothing_there(q); }
+    LspFile *f = q->f; StrBuf b = {0}; if (!look_aside(format_work, f, 3000, &b)) { sb_free(&b); lsp_note(2, "clack: not formatted: the text cannot be read as a program yet"); return nothing_there(q); }
     uint32_t a = 0, x = f->len, y = (uint32_t)b.len; 
     while (a < x && a < y && f->text[a] == b.data[a]) ++a;
     while (a && f->text[a - 1] != '\n') --a;  /* whole lines */
@@ -1078,7 +1078,7 @@ bool lsp_ask(const char *method, const Js *params, Arena *a, StrBuf *out, int *c
         if (all[i].needs) { q.f = lsp_document(params); if (!q.f) { *code = -32602; *why = "there is no such document"; return false; } q.p = project_of(q.f); q.s.w = &q.p->w; if (!q.f->root) return nothing_there(&q); }
         else for (Project *p = lsp.projects; p; p = p->next) if (p->w.stale) world_refresh(p);
         if (all[i].needs == 2) at_place(&q);
-        return all[i].f(&q);
+        names_keep(true); bool ok = all[i].f(&q); names_keep(false); return ok;
     }
     *why = NULL; return false;
 }

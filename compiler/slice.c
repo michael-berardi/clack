@@ -569,9 +569,11 @@ static bool usual(uint32_t name) {
     return false;
 }
 static LIST(char *) asked_for;    /* names that were not found when a part was checked, though the program has them */
+static bool all_asked;           /* the heads of all: what is valid can hang on something that no name leads to */
 static void select_parts(void) {
     seen=zeroed((size_t)now.text.n); mentioned.n=taken.n=0;
     for (int i=0;i<asked_for.n;i++) { uint32_t n=name_find(&now,asked_for.v[i],strlen(asked_for.v[i])); if (n) { mention(n); mention(n|LEADS); EACH(defining,n,d) take((int)d); } }
+    for (int i=0;i<now.entries.n && all_asked;i++) take(i);
     for (int i=0;i<now.entries.n;i++) {
         const Entry *e=&now.entries.v[i];
         if (checked[i] && before[i]<0) for (uint32_t k=e->defines;k<e->defines+e->define_count;k++) mention(now.refs.v[k]);  /* another one of that name is a fault */
@@ -887,7 +889,8 @@ static bool in_edited(int file_id,uint32_t at) {
     for (;e>=0;e=now.entries.v[e].parent) { const Entry *x=&now.entries.v[e],*o=before[e]>=0?&was.entries.v[before[e]]:NULL; if (!o || o->head!=x->head || o->body!=x->body) return true; }
     return false;
 }
-/* A fault that is about a name the program has somewhere, but which was left out: true if it is to be looked at once more, with those. */
+/* A fault that is about a name the program has somewhere, but which was left out: true if it is to be looked at once more, with those. One
+ * about types is said only after the whole program was in view. */
 bool clack_slice_more(const DiagList *d) {
     if (clack_slice!=SLICE_PART || broken) return false;
     bool more=false;
@@ -903,6 +906,7 @@ bool clack_slice_more(const DiagList *d) {
             if (out) { char *own=zeroed(e); memcpy(own,w,e); PUSH(asked_for,own); more=true; }
         }
     }
+    for (int i=0;i<d->count && !more && !all_asked;i++) if (d->items[i].level==DIAG_ERROR && clack_about_types(d->items[i].code)) { all_asked=true; return true; }
     return more;
 }
 bool clack_slice_vouches(const DiagList *d,const SourceSet *ss) {
@@ -932,7 +936,7 @@ int clack_slice_checked(int *all) {
 }
 void clack_slice_stop(void) {
     index_free(&was); index_free(&now); clack_slice=SLICE_OFF; broken=false;
-    if (!clack_slice_again) { for (int i=0;i<asked_for.n;i++) free(asked_for.v[i]); asked_for.n=0; }
+    if (!clack_slice_again) { for (int i=0;i<asked_for.n;i++) free(asked_for.v[i]); asked_for.n=0; all_asked=false; }
     free(want); free(checked); free(before); free(first_place); free(spot_slots); free(filed); free(defining.from); free(defining.to); free(naming.from); free(naming.to);
     want=NULL; checked=NULL; before=NULL; first_place=NULL; spot_slots=NULL; filed=NULL; filed_cap=0; spot_cap=0; defining=naming=(Lists){0};
     lost.n=given_marks.n=spots.n=mentioned.n=taken.n=0;

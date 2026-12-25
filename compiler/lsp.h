@@ -61,10 +61,11 @@ typedef struct Node {
     uint32_t tall;                           /* how many are below it, one in the other */
     struct Node *first, *last, *next, *up;   /* everything in it, in the order of the text */
     struct Node *type, *value, *body, *on;   /* some of those by what they are for: `let` pattern: on; receiver, callee, scrutinee: on */
+    struct Node *let;                        /* the last `let` before it in the same block */
     struct LspFile *file;                    /* of N_FILE and items */
     TokenKind op;                            /* unary, binary, literal; of a ref `mut` */
     uint32_t doc, doc_end;                   /* of an item, field or variant: the comment before it */
-    bool pub, self, is_mut, unread, is_async, is_unsafe, is_test, by_ref, star, inner_star, items;  /* items: a block with some of its own */
+    bool pub, self, is_mut, unread, is_async, is_unsafe, is_test, by_ref, star, inner_star, items, held;  /* items: a block with some of its own; held: `let` is known */
     bool gate;                               /* of a `use` with a `*`: what it names is being looked for. When that is known, `value` or `body` has it, and `doc` for which module tree */
 } Node;
 
@@ -128,6 +129,7 @@ void world_modules(World *w, LspFile *(*load)(void *at, World *w, const char *pa
 Mod *world_mod_of(World *w, const Node *n);
 LspFile *library_files(void);
 bool library_doc(const Node *n, StrBuf *out);
+void names_keep(bool on);  /* until it is turned off no text changes: what a name means in a module is worked out once */
 Meaning names_of(Names *s, Node *path_or_name, int segment);  /* `segment` of an N_PATH; else 0 */
 Meaning names_at(Names *s, LspFile *f, uint32_t at, Node **where, uint32_t *from, uint32_t *to);
 Type *names_type(Names *s, Node *expr);

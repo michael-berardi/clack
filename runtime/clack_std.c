@@ -1534,7 +1534,14 @@ int64_t clack_std_sock_set(int64_t h, int64_t what, int64_t v) {
 static void must(int r, const char *what) { if (r) { fprintf(stderr, "clack: %s: %s\n", what, strerror(r)); abort(); } }
 /* A Mutex locks `one`, a RwLock `many`: only the first can be waited with. */
 /* `alone`: who has it may change what is in it; `late`: it was taken after the panic; `bad`: a task panicked while it had it. */
-typedef struct { bool shared, alone, late; atomic_bool bad; union { pthread_mutex_t one; pthread_rwlock_t many; }; } Lock;
+/* `static TURN: Mutex<()>` has nothing in it: it keeps apart what is outside of the program, such as a file. Tests run side by side, each in a
+ * process of its own, so while one has such a lock (`id` is not 0) no other gets it: it has the byte of that number in the file
+ * `clack_test_locks`, which the system frees when the process ends. n: how many here read. */
+typedef struct { int64_t id; int n; } Outside;
+static void outside_take(Outside *o, bool alone);
+static void outside_give(Outside *o);
+static bool outside_try(Outside *o, bool alone);
+typedef struct { bool shared, alone, late; atomic_bool bad; Outside out; union { pthread_mutex_t one; pthread_rwlock_t many; }; } Lock;
 static Lock *lock_of(int64_t m) { return (Lock *)(intptr_t)m; }
 int64_t clack_std_lock_new(bool shared) {
     Lock *l = clack_calloc(1, sizeof *l);
@@ -1551,6 +1558,10 @@ bool clack_std_lock_take(int64_t m, int64_t alone, bool wait) {
           : (wait ? pthread_rwlock_rdlock(&l->many) : pthread_rwlock_tryrdlock(&l->many));
     if (!wait && (r == EBUSY || r == EDEADLK)) return false;
     must(r, "cannot take a lock");
+    if (l->out.id) {
+        if (wait) outside_take(&l->out, !l->shared || alone);
+        else if (!outside_try(&l->out, !l->shared || alone)) { must(l->shared ? pthread_rwlock_unlock(&l->many) : pthread_mutex_unlock(&l->one), "cannot give a lock back"); return false; }
+    }
     if (!l->shared || alone) { l->alone = true; l->late = clack_panicking != 0; }
     held(m, clack_std_lock_give, true);
     return true;
@@ -1558,6 +1569,7 @@ bool clack_std_lock_take(int64_t m, int64_t alone, bool wait) {
 void clack_std_lock_give(int64_t m) {
     Lock *l = lock_of(m); held(m, NULL, false);
     if (l->alone) { if (clack_panicking && !l->late) atomic_store(&l->bad, true); l->alone = false; }
+    if (l->out.id) outside_give(&l->out);
     must(l->shared ? pthread_rwlock_unlock(&l->many) : pthread_mutex_unlock(&l->one), "cannot give a lock back");
 }
 /* Whether a task panicked while it had this lock; `forget`: that is over. */
@@ -1569,7 +1581,7 @@ void clack_std_lock_drop(int64_t m) {
     clack_free(l);
 }
 /* The locks of std::task: who waits for one can be stopped. n: how many read, or -1 for one who writes. */
-typedef struct { pthread_mutex_t lock; pthread_cond_t ready; int64_t n; } Gate;
+typedef struct { pthread_mutex_t lock; pthread_cond_t ready; int64_t n; Outside out; } Gate;
 static Gate *gate_of(int64_t h) { return (Gate *)(intptr_t)h; }
 int64_t clack_std_gate_new(void) {
     Gate *g = clack_calloc(1, sizeof *g);
@@ -1591,6 +1603,10 @@ bool clack_std_gate_take(int64_t h, bool alone, bool wait, bool stoppable) {
     if (got) g->n = alone ? -1 : g->n + 1;
     pthread_mutex_unlock(&g->lock);
     if (stop) clack_stop_ops->unwatch();
+    if (got && g->out.id) {
+        if (wait) outside_take(&g->out, alone);
+        else if (!outside_try(&g->out, alone)) { pthread_mutex_lock(&g->lock); g->n = g->n < 0 ? 0 : g->n - 1; pthread_cond_broadcast(&g->ready); pthread_mutex_unlock(&g->lock); got = false; }
+    }
     if (got) held(h, clack_std_gate_give, true);
     return got;
 }
@@ -1598,6 +1614,7 @@ void clack_std_gate_give(int64_t h) {
     if (!h) return;
     Gate *g = gate_of(h);
     held(h, NULL, false);
+    if (g->out.id) outside_give(&g->out);
     pthread_mutex_lock(&g->lock); g->n = g->n < 0 ? 0 : g->n - 1; pthread_cond_broadcast(&g->ready); pthread_mutex_unlock(&g->lock);
 }
 void clack_std_gate_drop(int64_t h) { Gate *g = gate_of(h); pthread_cond_destroy(&g->ready); pthread_mutex_destroy(&g->lock); clack_free(g); }
@@ -1613,9 +1630,44 @@ int64_t clack_std_cond_new(void) {
 }
 void clack_std_cond_wake(int64_t c, bool all) { if (all) pthread_cond_broadcast(cond_of(c)); else pthread_cond_signal(cond_of(c)); }
 void clack_std_cond_drop(int64_t c) { pthread_cond_destroy(cond_of(c)); clack_free(cond_of(c)); }
+void clack_std_lock_outside(int64_t m, int64_t id) { lock_of(m)->out.id = id; }
+void clack_std_gate_outside(int64_t h, int64_t id) { gate_of(h)->out.id = id; }
+static pthread_mutex_t outsides = PTHREAD_MUTEX_INITIALIZER;
+enum { LET_GO, TO_READ, TO_CHANGE };
+static bool outside_set(const Outside *o, int kind) {
+#ifndef __wasm__
+    struct flock f = {.l_type = kind == LET_GO ? F_UNLCK : kind == TO_READ ? F_RDLCK : F_WRLCK, .l_whence = SEEK_SET, .l_start = (off_t)o->id, .l_len = 1}; int r;
+    AGAIN(r, fcntl(clack_test_locks, F_SETLK, &f));
+    return r >= 0 || (errno != EACCES && errno != EAGAIN);  /* the test has closed the file: then it is alone with its lock */
+#else
+    (void)o; (void)kind; return true;
+#endif
+}
+static bool outside_try(Outside *o, bool alone) {
+    if (clack_test_locks < 0) return true;
+    pthread_mutex_lock(&outsides);
+    bool got = o->n > 0 || outside_set(o, alone ? TO_CHANGE : TO_READ);
+    if (got) ++o->n;
+    pthread_mutex_unlock(&outsides);
+    return got;
+}
+/* The system could wait by itself, but it takes two threads of a process for one, and then sees a deadlock where there is none. */
+static void outside_take(Outside *o, bool alone) {
+    for (long ns = 100000; !outside_try(o, alone); ns = ns < 4000000 ? ns * 2 : ns) {
+        if (clack_test_waits) ++*clack_test_waits;
+        nanosleep(&(struct timespec){0, ns}, NULL);
+    }
+}
+static void outside_give(Outside *o) {
+    if (clack_test_locks < 0) return;
+    pthread_mutex_lock(&outsides);
+    if (o->n > 0 && !--o->n) outside_set(o, LET_GO);
+    pthread_mutex_unlock(&outsides);
+}
 /* False when the time was over; below zero there is no end to it. */
 bool clack_std_cond_wait(int64_t c, int64_t m, int64_t ns) {
     Lock *lk = lock_of(m); pthread_mutex_t *l = &lk->one; bool late = lk->late; lk->alone = false; int r;
+    if (lk->out.id) outside_give(&lk->out);
     if (ns < 0) r = pthread_cond_wait(cond_of(c), l);
     else {
         struct timespec t = {(time_t)(ns / 1000000000), (long)(ns % 1000000000)};
@@ -1630,6 +1682,7 @@ bool clack_std_cond_wait(int64_t c, int64_t m, int64_t ns) {
         r = pthread_cond_timedwait(cond_of(c), l, &t);
 #endif
     }
+    if (lk->out.id) outside_take(&lk->out, true);
     lk->alone = true; lk->late = late;
     if (r == ETIMEDOUT) return false;
     must(r, "cannot wait for a condition");

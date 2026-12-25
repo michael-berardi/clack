@@ -3236,6 +3236,10 @@ static void one_name_each(Sema *s) {
             static const char *const whole[]={"std::result::Result","std::option::Option","std::string::String","std::vec::Vec",NULL};
             for (int k=0;whole[k];k++) if (eq(t->name,whole[k])) t->name=(char *)last(whole[k]);
             if (!strncmp(t->name,"std::",5)) break;
+            {   /* `Result`, where `Result<T, E>` is meant */
+                int least=eq(t->name,"Result")?2:eq(t->name,"Option") || eq(t->name,"Vec") || eq(t->name,"Box")?1:0;
+                if (t->arg_count<least && !type_named(s,t->name) && !alias_named(s,t->name)) { error(s,"CL3003",t->span,least>1?"`Result` takes two types here: what it gives, and the error":"this type is missing what is in it",least>1?"write Result<T, E>":eq(t->name,"Vec")?"write Vec<T>":eq(t->name,"Box")?"write Box<T>":"write Option<T>"); break; }
+            }
             if (library_type(t->name)) break;  /* what the program calls so where this stands has a name of its own by now */
             const char *n=last(t->name);
             Item *it=type_named(s,n),*a=it?NULL:alias_named(s,n);
@@ -3247,7 +3251,10 @@ static void one_name_each(Sema *s) {
                 for (int k=0;k<s->p->use_count && !from;k++) { Item *u=s->p->all_uses[k]; if (eq(u->name,n) && same_module(u->module,in.module) && (!strncmp(u->use_path,"std::str::",10) || !strncmp(u->use_path,"std::slice::",12) || !strncmp(u->use_path,"std::vec::",10) || !strncmp(u->use_path,"std::iter::",11))) from=u; }
                 if (from) { t->name=(char *)from->use_path; break; }
             }
-            if (it) t->name=it->name;
+            if (it) {
+                t->name=it->name; int least=0; while (least<it->generic_count && !(it->generic_defaults && it->generic_defaults[least])) least++;
+                if (it->kind!=ITEM_TRAIT && t->arg_count<least && !t->of_trait) { error(s,"CL3003",t->span,"this type is missing what it is made for: its parameters are written behind the name",least==1?it->generics[0]:NULL); break; }
+            }
             else if (!a && !library_type(n) && (n==t->name || in_program(s,t->name))) error(s,"CL3003",t->span,"there is no type of this name",n);
             if (!a) break;
             Span at=t->span;
