@@ -25,12 +25,16 @@ Clack gets a language server, tests that make their own input, tests that try th
 ### Faster
 - Against 0.7.1, on the same 22 programs: counting words in a map takes 29% of the time, a map with two million texts 47%, splitting text 46%, reading a file line by line 52%, reading and writing JSON 52% with half the memory, building a long text 54%, and sorting texts 84%. The rest are as before.
 - `format!` with texts and whole numbers makes room once and writes straight into it, also in `s.push_str(&format!(..))`.
+- **A long text is no longer copied for each call that also takes a `&mut` or a `Json`.** 0.7.0 and 0.7.1 did that, and a loop over 64 KB of text could take 2.4 s instead of 0.03 s.
 - JSON objects that have the same names share them.
+- A program that uses JSON is larger than with 0.7.1: 86 KB instead of 53 KB for one that reads, writes and hashes it. Others stay as small as they were.
 - Small blocks of memory come from Clack's own allocator, each thread with pages of its own. C code of your own that is built with the program, sanitizers and tools that watch `malloc` still get the system's. `CLACK_SYSTEM_MALLOC=1` turns it off.
 - `for (k, v) in &map` copies neither keys nor values. The lines and parts of a text that was read from a file are views of it.
 - `rotate_left`, `count_ones`, `leading_zeros`, `swap_bytes` and their like are a few steps instead of loops, and work for `i8`.
 
 ### Fixed
+- A method with `&self`, on a value that holds a `Json`, could read a text of that `Json` after it was gone.
+- `match j.get("name").as_str() { t => .. }` did not build.
 - A text that is split by an empty text ended in an endless loop.
 - A generic function that calls itself with a new closure each time made the compiler run without end. It is the error CL3099 now.
 - `for x in ..n` crashed the compiler in some programs, and `for x in ..` was taken without a word. Both are errors that say what to write.
