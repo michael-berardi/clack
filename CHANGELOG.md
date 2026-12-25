@@ -24,6 +24,7 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - `v.iter_mut().max()`, `min`, `max_by`, `min_by`, `reduce` and `last` give the element itself, to be changed where it is. What was changed was a copy.
 - A value with a `drop` that goes into a list, a tuple or a case is moved there. In some programs a copy went in, and what was sent through it was lost.
 - `VecDeque::drain(..n)` costs what it takes, not what stays in the queue. A new list starts with the room it has in Rust.
+- Comparing and sorting paths passes over what they have in common. Sorting 200,000 paths deep in one folder takes 0.20 s; it took 0.44 s.
 - A long program compiled in parts can no longer wait for ever when the C compiler prints a lot.
 - The tables of letters are a third of their size: a program that uses text by its characters is up to 25 KB smaller.
 

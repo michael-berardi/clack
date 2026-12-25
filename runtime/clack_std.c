@@ -146,6 +146,13 @@ ClackString clack_std_pure_path_part(ClackString p, int64_t which, bool *ok) {
 }
 int64_t clack_std_pure_path_cmp(ClackString a, ClackString b) {
     size_t i = 0, j = 0; Part x, y;
+    /* Paths that are sorted mostly begin alike: what comes before the last `/` they share is passed over, as in Rust. */
+    size_t less = a.len < b.len ? a.len : b.len, same = 0;
+    for (uint64_t u, v; same + 8 <= less; same += 8) { memcpy(&u, a.data + same, 8); memcpy(&v, b.data + same, 8); if (u != v) break; }
+    while (same < less && a.data[same] == b.data[same]) same++;
+    if (same == a.len && same == b.len) return 0;
+    while (same && a.data[same - 1] != '/') same--;
+    i = j = same;
     for (;;) {
         bool p = next_part(a, &i, &x), q = next_part(b, &j, &y);
         if (!p || !q) return p ? 1 : q ? -1 : 0;
