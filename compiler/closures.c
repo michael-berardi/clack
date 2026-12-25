@@ -1125,7 +1125,7 @@ static Expr *for_over(X *x,const char *var,Expr *over) { Expr *f=mk(x,EXPR_FOR);
 /* All loops of a chain that starts with `from` and goes through the stages `s`. */
 /* `f().trim().split(' ')`: the parts lie in the text that f gave, which stays until the whole expression is done, as in Rust. */
 static void keep_text(X *x,Expr *from) {
-    static const char *const cuts[]={"split","rsplit","splitn","rsplitn","split_terminator","split_inclusive","split_whitespace","split_ascii_whitespace","lines","matches","match_indices",NULL},
+    static const char *const cuts[]={"split","rsplit","splitn","rsplitn","split_terminator","split_inclusive","split_whitespace","split_ascii_whitespace","lines","matches","match_indices","windows","chunks","chunks_exact","rchunks","chunk_by","split_by","splitn_by","rsplit_by","rsplitn_by","split_inclusive_by",NULL},
         *const parts[]={"trim","trim_start","trim_end","trim_matches","trim_start_matches","trim_end_matches","as_str",NULL};
     if (!from || (from->kind!=EXPR_METHOD_CALL && from->kind!=EXPR_CALL) || !receiver(from)) return;
     bool call=from->kind==EXPR_CALL; const char *does=call?receiver(from)->str_val:from->method_name; if (!does || (call && !from->arg_count)) return;
@@ -1138,7 +1138,7 @@ static void keep_text(X *x,Expr *from) {
         else if (at->kind==EXPR_UNARY && at->op==TOK_AMP && !at->is_mut_ref) at=at->rhs?at->rhs:at->lhs;
         else break;
     }
-    if ((at->kind!=EXPR_CALL && at->kind!=EXPR_METHOD_CALL && at->kind!=EXPR_MACRO_CALL && at->kind!=EXPR_BINARY)) return;
+    if ((at->kind!=EXPR_CALL && at->kind!=EXPR_METHOD_CALL && at->kind!=EXPR_MACRO_CALL && at->kind!=EXPR_BINARY && at->kind!=EXPR_ARRAY_LIT)) return;
     char *n=fresh(x,"text"); Expr *was=arena_alloc(x->a,sizeof(*was)); *was=*at;
     let(x,n,false,NULL,was); x->cur->stmts[x->cur->stmt_count-1]->whole=true;
     Expr *name=id(x,n); name->known=was->known; *at=*name;

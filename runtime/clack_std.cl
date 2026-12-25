@@ -3454,6 +3454,10 @@ impl Hasher for DefaultHasher {
 }
 impl Default for DefaultHasher { fn default() -> DefaultHasher { DefaultHasher::new() } }
 
+//@mod std::ops
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Bound<T> { Included(T), Excluded(T), Unbounded }
+
 //@mod std::collections
 // What a key can be looked up by: itself, or what it refers to.
 trait Keyed__<K> { fn is__(&self, k: &K) -> bool; }
@@ -3545,7 +3549,7 @@ impl<K, V> HashMap<K, V> {
     pub fn remove<Q: Keyed__<K>>(&mut self, k: &Q) -> Option<V> { let i = self.place__(k); if i > 0 { let (_, v) = self.cut__(i - 1); Some(v) } else { None } }
     pub fn remove_entry<Q: Keyed__<K>>(&mut self, k: &Q) -> Option<(K, V)> { let i = self.place__(k); if i > 0 { Some(self.cut__(i - 1)) } else { None } }
     fn add_entered__(&mut self, k: K, v: V, sum: u64) -> usize { self.add__(k, v, sum) }  /* the key of an entry: entry() lent it to the map already */
-    pub fn entry(&mut self, k: K) -> Entry<K, V> { let i = self.place__(&k); Entry { m: self, k: k, i: i } }
+    pub fn entry(&mut self, k: K) -> Entry<K, V> { let i = self.place__(&k); if i > 0 { Entry::Occupied(OccupiedEntry { m: self, i: i - 1 }) } else { Entry::Vacant(VacantEntry { m: self, k: k }) } }
     pub fn iter(&self) -> Pairs<K, V> { Pairs { keys: &self.keys, vals: &self.vals, i: 0, end: self.keys.len() } }
     pub fn iter_mut(&mut self) -> PairsMut<K, V> { PairsMut { keys: &self.keys, vals: &mut self.vals, i: 0, end: self.keys.len() } }
     pub fn keys(&self) -> Each<K> { Each { v: &self.keys, i: 0, end: self.keys.len() } }
@@ -3581,14 +3585,35 @@ impl<K: Debug, V: Debug> Debug for HashMap<K, V> {
     }
 }
 
-pub struct Entry<K, V> { m: &mut HashMap<K, V>, k: K, i: usize }
-impl<K, V> Entry<K, V> {
+pub struct OccupiedEntry<K, V> { m: &mut HashMap<K, V>, i: usize }
+//@name std::collections::hash_map::OccupiedEntry OccupiedEntry
+impl<K, V> OccupiedEntry<K, V> {
+    pub fn key(&self) -> &K { &self.m.keys[self.i] }
+    pub fn get(&self) -> &V { &self.m.vals[self.i] }
+    pub fn get_mut(&mut self) -> &mut V { &mut self.m.vals[self.i] }
+    pub fn into_mut(self) -> &mut V { &mut self.m.vals[self.i] }
+    pub fn insert(&mut self, v: V) -> V { mem__replace(&mut self.m.vals[self.i], v) }
+    pub fn remove(self) -> V { let (_, v) = self.m.cut__(self.i); v }
+    pub fn remove_entry(self) -> (K, V) { self.m.cut__(self.i) }
+}
+pub struct VacantEntry<K, V> { m: &mut HashMap<K, V>, k: K }
+//@name std::collections::hash_map::VacantEntry VacantEntry
+impl<K, V> VacantEntry<K, V> {
     pub fn key(&self) -> &K { &self.k }
-    pub fn or_insert(self, v: V) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add__(k, v, sum) }; &mut m.vals[at] }
-    pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add_entered__(k, f(), sum) }; &mut m.vals[at] }
-    pub fn or_insert_with_key<F: FnMut(&K) -> V>(self, f: F) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); let v = f(&k); m.add_entered__(k, v, sum) }; &mut m.vals[at] }
-    pub fn or_default(self) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add__(k, Default::default(), sum) }; &mut m.vals[at] }
-    pub fn and_modify<F: FnMut(&mut V)>(self, f: F) -> Entry<K, V> { if self.i > 0 { f(&mut self.m.vals[self.i - 1]); } self }
+    pub fn into_key(self) -> K { self.k }
+    pub fn insert(self, v: V) -> &mut V { let VacantEntry { m, k } = self; let sum = k.hash_of__(); let at = m.add__(k, v, sum); &mut m.vals[at] }
+    pub fn insert_entry(self, v: V) -> OccupiedEntry<K, V> { let VacantEntry { m, k } = self; let sum = k.hash_of__(); let at = m.add__(k, v, sum); OccupiedEntry { m: m, i: at } }
+}
+pub enum Entry<K, V> { Occupied(OccupiedEntry<K, V>), Vacant(VacantEntry<K, V>) }
+//@name std::collections::hash_map::Entry Entry
+impl<K, V> Entry<K, V> {
+    pub fn key(&self) -> &K { match self { Entry::Occupied(e) => e.key(), Entry::Vacant(e) => e.key() } }
+    pub fn or_insert(self, v: V) -> &mut V { match self { Entry::Occupied(e) => e.into_mut(), Entry::Vacant(e) => e.insert(v) } }
+    pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { match self { Entry::Occupied(e) => e.into_mut(), Entry::Vacant(e) => { let VacantEntry { m, k } = e; let sum = k.hash_of__(); let at = m.add_entered__(k, f(), sum); &mut m.vals[at] } } }
+    pub fn or_insert_with_key<F: FnMut(&K) -> V>(self, f: F) -> &mut V { match self { Entry::Occupied(e) => e.into_mut(), Entry::Vacant(e) => { let VacantEntry { m, k } = e; let sum = k.hash_of__(); let v = f(&k); let at = m.add_entered__(k, v, sum); &mut m.vals[at] } } }
+    pub fn or_default(self) -> &mut V { match self { Entry::Occupied(e) => e.into_mut(), Entry::Vacant(e) => e.insert(Default::default()) } }
+    pub fn and_modify<F: FnMut(&mut V)>(self, f: F) -> Entry<K, V> { match self { Entry::Occupied(mut e) => { f(e.get_mut()); Entry::Occupied(e) } Entry::Vacant(e) => Entry::Vacant(e) } }
+    pub fn insert_entry(self, v: V) -> OccupiedEntry<K, V> { match self { Entry::Occupied(mut e) => { e.insert(v); e } Entry::Vacant(e) => e.insert_entry(v) } }
 }
 
 pub struct Pairs<K, V> { keys: &Vec<K>, vals: &Vec<V>, i: usize, end: usize }
@@ -3716,7 +3741,7 @@ impl<K, V> BTreeMap<K, V> {
     pub fn remove<Q: Sorted__<K>>(&mut self, k: &Q) -> Option<V> { let (there, i) = self.place__(k); if there { let k = self.keys.remove(i); Some(self.vals.remove(i)) } else { None } }
     pub fn remove_entry<Q: Sorted__<K>>(&mut self, k: &Q) -> Option<(K, V)> { let (there, i) = self.place__(k); if there { Some((self.keys.remove(i), self.vals.remove(i))) } else { None } }
     fn add_entered__(&mut self, k: K, v: V, i: usize) { self.keys.insert(i, k); self.vals.insert(i, v); }
-    pub fn entry(&mut self, k: K) -> TreeEntry<K, V> { let (there, i) = self.place__(&k); TreeEntry { m: self, k: k, there: there, i: i } }
+    pub fn entry(&mut self, k: K) -> TreeEntry<K, V> { let (there, i) = self.place__(&k); if there { TreeEntry::Occupied(TreeOccupiedEntry { m: self, i: i }) } else { TreeEntry::Vacant(TreeVacantEntry { m: self, k: k, i: i }) } }
     pub fn between__(&self, from: Option<K>, to: Option<K>, closed: bool) -> (usize, usize) {
         if let Some(lo) = &from { if let Some(hi) = &to { if lo.after__(hi) == Ordering::Greater { panic!("range start is greater than range end in BTreeMap"); } } }
         let a = match from { Some(k) => { let (_, i) = self.place__(&k); i } None => 0 };
@@ -3724,8 +3749,23 @@ impl<K, V> BTreeMap<K, V> {
         if a > b { panic!("range start is greater than range end in BTreeMap"); }
         (a, b)
     }
+    pub fn between_bounds__(&self, from: Bound<K>, to: Bound<K>) -> (usize, usize) {
+        match (&from, &to) {
+            (Bound::Included(lo), Bound::Included(hi)) => { if lo.after__(hi) == Ordering::Greater { panic!("range start is greater than range end in BTreeMap"); } }
+            (Bound::Included(lo), Bound::Excluded(hi)) => { if lo.after__(hi) == Ordering::Greater { panic!("range start is greater than range end in BTreeMap"); } }
+            (Bound::Excluded(lo), Bound::Included(hi)) => { if lo.after__(hi) == Ordering::Greater { panic!("range start is greater than range end in BTreeMap"); } }
+            (Bound::Excluded(lo), Bound::Excluded(hi)) => { if lo.after__(hi) != Ordering::Less { panic!("range start and end are equal and excluded in BTreeMap"); } }
+            _ => {}
+        }
+        let a = match from { Bound::Included(k) => { let (_, i) = self.place__(&k); i } Bound::Excluded(k) => { let (there, i) = self.place__(&k); if there { i + 1 } else { i } } Bound::Unbounded => 0 };
+        let b = match to { Bound::Included(k) => { let (there, i) = self.place__(&k); if there { i + 1 } else { i } } Bound::Excluded(k) => { let (_, i) = self.place__(&k); i } Bound::Unbounded => self.keys.len() };
+        if a > b { panic!("range start is greater than range end in BTreeMap"); }
+        (a, b)
+    }
     pub fn range__(&self, from: Option<K>, to: Option<K>, closed: bool) -> Pairs<K, V> { let (a, b) = self.between__(from, to, closed); Pairs { keys: &self.keys, vals: &self.vals, i: a, end: b } }
     pub fn range_mut__(&mut self, from: Option<K>, to: Option<K>, closed: bool) -> PairsMut<K, V> { let (a, b) = self.between__(from, to, closed); PairsMut { keys: &self.keys, vals: &mut self.vals, i: a, end: b } }
+    pub fn range(&self, bounds: (Bound<K>, Bound<K>)) -> Pairs<K, V> { let (from, to) = bounds; let (a, b) = self.between_bounds__(from, to); Pairs { keys: &self.keys, vals: &self.vals, i: a, end: b } }
+    pub fn range_mut(&mut self, bounds: (Bound<K>, Bound<K>)) -> PairsMut<K, V> { let (from, to) = bounds; let (a, b) = self.between_bounds__(from, to); PairsMut { keys: &self.keys, vals: &mut self.vals, i: a, end: b } }
     pub fn first_key_value(&self) -> Option<(&K, &V)> { if self.keys.len() == 0 { None } else { Some((&self.keys[0], &self.vals[0])) } }
     pub fn last_key_value(&self) -> Option<(&K, &V)> { let n = self.keys.len(); if n == 0 { None } else { Some((&self.keys[n - 1], &self.vals[n - 1])) } }
     pub fn pop_first(&mut self) -> Option<(K, V)> { if self.keys.len() == 0 { None } else { Some((self.keys.remove(0), self.vals.remove(0))) } }
@@ -3754,20 +3794,41 @@ impl<K: Debug, V: Debug> Debug for BTreeMap<K, V> {
 }
 impl<K, V> FromIterator<(K, V)> for BTreeMap<K, V> { fn from_iter<I: Iterator<Item = (K, V)>>(it: I) -> BTreeMap<K, V> { let mut m: BTreeMap<K, V> = BTreeMap::new(); let mut it = it; while let Some((k, v)) = it.next() { m.insert(k, v); } m } }
 
-pub struct TreeEntry<K, V> { m: &mut BTreeMap<K, V>, k: K, there: bool, i: usize }
+pub struct TreeOccupiedEntry<K, V> { m: &mut BTreeMap<K, V>, i: usize }
+//@name std::collections::btree_map::OccupiedEntry TreeOccupiedEntry
+impl<K, V> TreeOccupiedEntry<K, V> {
+    pub fn key(&self) -> &K { &self.m.keys[self.i] }
+    pub fn get(&self) -> &V { &self.m.vals[self.i] }
+    pub fn get_mut(&mut self) -> &mut V { &mut self.m.vals[self.i] }
+    pub fn into_mut(self) -> &mut V { &mut self.m.vals[self.i] }
+    pub fn insert(&mut self, v: V) -> V { mem__replace(&mut self.m.vals[self.i], v) }
+    pub fn remove(self) -> V { let _ = self.m.keys.remove(self.i); self.m.vals.remove(self.i) }
+    pub fn remove_entry(self) -> (K, V) { (self.m.keys.remove(self.i), self.m.vals.remove(self.i)) }
+}
+pub struct TreeVacantEntry<K, V> { m: &mut BTreeMap<K, V>, k: K, i: usize }
+//@name std::collections::btree_map::VacantEntry TreeVacantEntry
+impl<K, V> TreeVacantEntry<K, V> {
+    pub fn key(&self) -> &K { &self.k }
+    pub fn into_key(self) -> K { self.k }
+    pub fn insert(self, v: V) -> &mut V { let TreeVacantEntry { m, k, i } = self; m.keys.insert(i, k); m.vals.insert(i, v); &mut m.vals[i] }
+    pub fn insert_entry(self, v: V) -> TreeOccupiedEntry<K, V> { let TreeVacantEntry { m, k, i } = self; m.keys.insert(i, k); m.vals.insert(i, v); TreeOccupiedEntry { m: m, i: i } }
+}
+pub enum TreeEntry<K, V> { Occupied(TreeOccupiedEntry<K, V>), Vacant(TreeVacantEntry<K, V>) }
 //@name std::collections::btree_map::Entry TreeEntry
 impl<K, V> TreeEntry<K, V> {
-    pub fn key(&self) -> &K { &self.k }
-    pub fn or_insert(self, v: V) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.keys.insert(i, k); m.vals.insert(i, v); } &mut m.vals[i] }
-    pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.add_entered__(k, f(), i); } &mut m.vals[i] }
-    pub fn or_insert_with_key<F: FnMut(&K) -> V>(self, f: F) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { let v = f(&k); m.add_entered__(k, v, i); } &mut m.vals[i] }
-    pub fn or_default(self) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.keys.insert(i, k); m.vals.insert(i, Default::default()); } &mut m.vals[i] }
-    pub fn and_modify<F: FnMut(&mut V)>(self, f: F) -> TreeEntry<K, V> { if self.there { f(&mut self.m.vals[self.i]); } self }
+    pub fn key(&self) -> &K { match self { TreeEntry::Occupied(e) => e.key(), TreeEntry::Vacant(e) => e.key() } }
+    pub fn or_insert(self, v: V) -> &mut V { match self { TreeEntry::Occupied(e) => e.into_mut(), TreeEntry::Vacant(e) => e.insert(v) } }
+    pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { match self { TreeEntry::Occupied(e) => e.into_mut(), TreeEntry::Vacant(e) => { let TreeVacantEntry { m, k, i } = e; m.add_entered__(k, f(), i); &mut m.vals[i] } } }
+    pub fn or_insert_with_key<F: FnMut(&K) -> V>(self, f: F) -> &mut V { match self { TreeEntry::Occupied(e) => e.into_mut(), TreeEntry::Vacant(e) => { let TreeVacantEntry { m, k, i } = e; let v = f(&k); m.add_entered__(k, v, i); &mut m.vals[i] } } }
+    pub fn or_default(self) -> &mut V { match self { TreeEntry::Occupied(e) => e.into_mut(), TreeEntry::Vacant(e) => e.insert(Default::default()) } }
+    pub fn and_modify<F: FnMut(&mut V)>(self, f: F) -> TreeEntry<K, V> { match self { TreeEntry::Occupied(mut e) => { f(e.get_mut()); TreeEntry::Occupied(e) } TreeEntry::Vacant(e) => TreeEntry::Vacant(e) } }
+    pub fn insert_entry(self, v: V) -> TreeOccupiedEntry<K, V> { match self { TreeEntry::Occupied(mut e) => { e.insert(v); e } TreeEntry::Vacant(e) => e.insert_entry(v) } }
 }
 
 pub struct BTreeSet<T> { m: BTreeMap<T, bool> }
 impl<T> BTreeSet<T> {
     pub fn range__(&self, from: Option<T>, to: Option<T>, closed: bool) -> Each<T> { let (a, b) = self.m.between__(from, to, closed); Each { v: &self.m.keys, i: a, end: b } }
+    pub fn range(&self, bounds: (Bound<T>, Bound<T>)) -> Each<T> { let (from, to) = bounds; let (a, b) = self.m.between_bounds__(from, to); Each { v: &self.m.keys, i: a, end: b } }
     pub fn new() -> BTreeSet<T> { BTreeSet { m: BTreeMap::new() } }
     pub fn from(it: Vec<T>) -> BTreeSet<T> { let mut s: BTreeSet<T> = BTreeSet::new(); for x in it { s.insert(x); } s }
     pub fn len(&self) -> usize { self.m.len() }
