@@ -14,7 +14,8 @@ for f in "$DIR"/*.cl; do
   for mode in "" --release; do
     "$CLACK" build $mode -o "$WORK/p" "$f" > "$WORK/log" 2>&1 || { head -20 "$WORK/log"; echo "FAIL $name $mode does not build"; exit 1; }
     "$WORK/p" > "$WORK/out" 2> /dev/null || true
-    diff "$WORK/out" "$want" || { echo "FAIL $name $mode"; exit 1; }
+    sed 's/(os error 111)/(os error 61)/; s/{ code: 111,/{ code: 61,/' "$WORK/out" > "$WORK/said"  # what Linux calls a refused connection
+    diff "$WORK/said" "$want" || { echo "FAIL $name $mode"; exit 1; }
   done
 done
 # Cases that must panic as in Rust (one binary, chosen by argument).
