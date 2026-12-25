@@ -2548,7 +2548,7 @@ static inline const char *json_copy_name(ClackJsonArena *a, const char *s, size_
 }
 static inline uint32_t json_key_new(ClackJsonArena *a, JsonKey is) {
     if (a->named == a->names_room) { a->names_room = a->names_room ? a->names_room * 2 : 32; a->names = clack_realloc(a->names, a->names_room * sizeof is); }
-    REQUIRE(a->named < JSON_NAMES, "too many names in JSON");  /* those that call it have looked */
+    REQUIRE(a->named != JSON_NAMES, "too many names in JSON");  /* those that call it have looked */
     a->names[a->named] = is; return a->named++;
 }
 /* The same, where 16 bytes can be read at s. */
