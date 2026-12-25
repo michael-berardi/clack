@@ -326,6 +326,15 @@ bool clack_test_slice(ClackTests *tests, const bool *run, StrBuf *out) {
     }
     sb_free(&not_needed);
     for (int i = 0; i < loose.ref_count; ++i) KEEP(loose.refs[i]);
+    for (size_t i = 0, end; i < x->len; i = end + 1) {  /* a macro names what it stands for, and all macros stay */
+        for (end = i; end < x->len && x->c[end] != '\n'; ++end) {}
+        if (x->c[i] != '#' || !strncmp(x->c + i, "#line", 5)) continue;
+        for (size_t k = i, n; k < end; k += n ? n : 1) {
+            for (n = 0; k + n < end && word(x->c[k + n]); ++n) {}
+            int name = n ? find(x, x->c + k, n) : -1;
+            if (name >= 0) KEEP(name);
+        }
+    }
     while (depth) { const Node *n = ready(x, stack[--depth]); for (int i = 0; i < n->ref_count; ++i) KEEP(n->refs[i]); }
 #undef KEEP
     size_t left = 0, most = x->len / 2, line = 0, line_len = 0, at = 0;

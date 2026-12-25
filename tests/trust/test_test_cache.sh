@@ -200,4 +200,56 @@ E
 "$clack" test l.cl > /dev/null || fail 'l.cl'
 sed 's/"abc"/"abcd"/' l.cl > l2 && mv l2 l.cl; "$clack" test l.cl | grep 'once' > /dev/null || fail 'what a OnceLock is made of was changed'
 echo 'ok   what runs before main'
+# Only what the tests that are left reach is compiled, by whatever way it is reached. Nothing may be missing from it: then everything is.
+cat > few.cl <<'E'
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+trait Named { fn name(&self) -> String; fn twice(&self) -> String { format!("{}{}", self.name(), self.name()) } }
+struct A { n: i64 } struct B { s: String, inner: Vec<A> }
+impl Named for A { fn name(&self) -> String { format!("a{}", self.n) } }
+impl Named for B { fn name(&self) -> String { let mut t = self.s.clone(); for a in self.inner.iter() { t.push_str(&a.name()); } t } }
+impl Drop for B { fn drop(&mut self) { SEEN.lock().unwrap().push(self.s.clone()); } }
+static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static WORDS: OnceLock<HashMap<String, i64>> = OnceLock::new();
+const NAMES: [&str; 2] = ["x", "y"];
+enum Shape { Dot, Line(i64), Many(Vec<Shape>) }
+fn long(s: &Shape) -> i64 { match s { Shape::Dot => 0, Shape::Line(n) => *n, Shape::Many(v) => v.iter().map(|x| long(x)).sum() } }
+fn words() -> &'static HashMap<String, i64> { WORDS.get_or_init(|| { let mut m = HashMap::new(); for (i, n) in NAMES.iter().enumerate() { m.insert(n.to_string(), i as i64); } m }) }
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
+fn next(x: i64) -> i64 { x + 1 }
+fn main() {}
+#[test] fn plain() { assert!(1 + 1 == 2); }
+#[test] fn dynamic() { let v: Vec<Box<dyn Named>> = vec![Box::new(A { n: 1 }), Box::new(B { s: "b".to_string(), inner: vec![A { n: 2 }] })]; let t: Vec<String> = v.iter().map(|x| x.twice()).collect(); assert_eq!(t.join(","), "a1a1,ba2ba2"); }
+#[test] fn dropped() { { let _b = B { s: "gone".to_string(), inner: vec![] }; } assert_eq!(SEEN.lock().unwrap().join(""), "gone"); }
+#[test] fn once() { assert_eq!(words()["y"], 1); }
+#[test] fn shapes() { assert_eq!(long(&Shape::Many(vec![Shape::Line(3), Shape::Dot, Shape::Many(vec![Shape::Line(4)])])), 7); }
+#[test] fn pointer() { assert_eq!(apply(next, 4), 5); }
+#[test] fn threads() { let n = Arc::new(Mutex::new(0)); let t: Vec<_> = (0..3).map(|i| { let n = n.clone(); std::thread::spawn(move || { *n.lock().unwrap() += i; }) }).collect(); for x in t { x.join().unwrap(); } assert_eq!(*n.lock().unwrap(), 3); }
+#[test] fn given(a: u8, s: String) { assert!(a as usize + s.len() < 100000); }
+#[test] #[should_panic(expected = "index")] fn panics() { let v = vec![1]; let i = v.len(); assert!(v[i] == 1); }
+#[test(simulated)] fn simulated() { let n = Arc::new(Mutex::new(0)); let m = n.clone(); let t = std::thread::spawn(move || { *m.lock().unwrap() += 1; }); *n.lock().unwrap() += 1; t.join().unwrap(); assert_eq!(*n.lock().unwrap(), 2); }
+#[test] #[ignore] fn ignored() { assert!(false); }
+E
+"$clack" test few.cl > few.out 2>&1 || fail "few.cl: $(cat few.out)"
+grep -q '^10 passed; 0 failed; 1 ignored' few.out || fail "few.cl: $(tail -1 few.out)"
+for one in plain dynamic dropped once shapes pointer threads given panics simulated; do
+    CLACK_CACHE_DIR="$W/few-$one" "$clack" test few.cl --verbose -- --exact $one > one.out 2>&1 || fail "$one alone: $(cat one.out)"
+    grep -q "^PASS $one " one.out || fail "$one alone did not run: $(cat one.out)"
+    [ $one = simulated ] || grep -q '^clack: compiling only what these tests reach' one.out || fail "$one alone: everything was compiled"
+    if grep -q 'not all they need' one.out; then fail "$one alone: something it needs was left out: $(cat one.out)"; fi
+    if grep -q "using the system's linker: a common symbol" one.out; then fail "$one alone: a common symbol in the runtime"; fi
+done
+CLACK_CACHE_DIR="$W/few-ignored" "$clack" test few.cl -- --exact ignored --ignored > one.out 2>&1 && fail 'the ignored test passed'
+grep -q '^FAIL ignored' one.out || fail "ignored: $(cat one.out)"
+# The program with one test in it is not taken for the one with all, nor for that of another test.
+export CLACK_CACHE_DIR="$W/few"
+"$clack" test few.cl -- --exact plain > /dev/null || fail 'plain'
+"$clack" test few.cl -- --exact shapes > one.out 2>&1 && grep -q '^PASS shapes ' one.out || fail 'shapes after plain'
+"$clack" test few.cl > one.out 2>&1 || fail "all after some: $(cat one.out)"
+grep -q '^10 passed; 0 failed; 1 ignored' one.out && grep -q '^PASS dynamic ' one.out || fail "all after some: $(cat one.out)"
+sed 's/Shape::Line(n) => \*n,/Shape::Line(n) => *n + 1,/' few.cl > f2 && mv f2 few.cl
+for again in 1 2; do "$clack" test few.cl > one.out 2>&1 && fail 'a wrong edit passed'; grep -q '^FAIL shapes' one.out || fail "after a wrong edit: $(cat one.out)"; done
+sed 's/\*n + 1,/*n,/' few.cl > f2 && mv f2 few.cl; "$clack" test few.cl > one.out 2>&1 || fail "after the edit was taken back: $(cat one.out)"
+"$clack" test few.cl -o all > /dev/null && ./all --exact dynamic > one.out 2>&1 && grep -q '^PASS dynamic' one.out || fail 'with -o the program has every test'
+echo 'ok   only what is left is compiled'
 echo 'test cache ok'

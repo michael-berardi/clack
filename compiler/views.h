@@ -246,9 +246,10 @@ static void looks_at(Views *v,Expr *e) { text_goes(v,e,looked); }
 static void goes_into(Views *v,Expr *e,TypeExpr *t,unsigned char *texts) { text_goes(v,e,of_views(v,t)==1?(Goes){PLACED,texts,true}:kept); }
 static void constructed(Views *v,Expr *e,const char *n,const char *type) {
     const SemaProgram *s=v->l->s; bool found=false;
-    for (int i=0;i<s->enum_count;i++) for (int j=0;j<s->all_enums[i]->variant_count;j++) {
-        EnumVariant *w=&s->all_enums[i]->variants[j];
-        if (!eq(w->name,n) || (type && !eq(s->all_enums[i]->name,type)) || s->all_enums[i]->generic_count) continue;
+    for (int i=clack_named(type?&s->types:&s->variants,type?type:n);i>=0;i=type?s->types.next[i]:s->variants.next[i]) {
+        Item *of=type?i<s->struct_count?NULL:s->all_enums[i-s->struct_count]:s->variant[i].of; EnumVariant *w=of && !type?&of->variants[s->variant[i].at]:NULL;
+        for (int j=0;type && of && !w && j<of->variant_count;j++) if (eq(of->variants[j].name,n)) w=&of->variants[j];
+        if (!w || of->generic_count) continue;
         found=true;
         for (int k=0;k<e->arg_count && k<w->tuple_count;k++) goes_into(v,e->args[k],w->tuple_types[k],&w->tuple_types[k]->texts);
         for (int k=0;k<e->field_count;k++) for (int m=0;m<w->struct_field_count;m++)

@@ -1987,14 +1987,23 @@ static const Builtin builtins[]={
 #undef FS_WRITE
 #undef MATH_FN
 #undef MATH_PRED
+/* By its whole name, and by what comes after the first `::` where that has another one in it; the first of a name in the list counts. */
 static const Builtin *builtin(Text n) {
-    if (starts(n,"std::")) n+=5;
-    for (const Builtin *b=builtins;b->name;b++) {
-        if (eq(b->name,n)) return b;
-        Text sub=strstr(b->name,"::");
-        if (strstr(n,"::") && sub && eq(sub+2,n)) return b;
+    enum { SLOTS=4096 };
+    static struct { Text name; const Builtin *b; } slot[SLOTS]; static bool filled;
+#define AT(at,s) uint32_t h_=2166136261u; for (Text c_=(s);*c_;c_++) h_=(h_^(uint8_t)*c_)*16777619u; int at=(int)((h_^h_>>15)&(SLOTS-1)); while (slot[at].name && !eq(slot[at].name,(s))) at=(at+1)&(SLOTS-1)
+    if (!filled) {
+        _Static_assert(4*(sizeof(builtins)/sizeof(*builtins))<SLOTS,"more room for the names of the library");
+        filled=true;
+        for (const Builtin *b=builtins;b->name;b++) for (int k=0;k<2;k++) {
+            Text of=b->name; if (k) { of=strstr(of,"::"); if (!of || !strstr(of+=2,"::")) continue; }
+            AT(at,of); if (!slot[at].name) { slot[at].name=of; slot[at].b=b; }
+        }
     }
-    return NULL;
+    if (!n) return NULL;
+    if (starts(n,"std::")) n+=5;
+    AT(at,n); return slot[at].b;
+#undef AT
 }
 /* How many arguments every method and every function of the library takes, by the type or the module it belongs to: `name:n`, or `name:least-most`.
  * The checks before code generation ask here, too, and tests/trust/test_library_args.sh goes through all of it. */

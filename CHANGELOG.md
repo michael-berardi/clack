@@ -16,6 +16,9 @@
 - `while i < end { ..; i += 1; }` asks once, before the loop, whether everything it looks at is inside the list, as `for` did already. So does a loop that counts down, and one with a second counter that goes along.
 - Where a list is and how long it is are read once for a loop that only looks into it.
 - `v[(x >> 34) as usize]` is checked in one step less.
+- **`clack test` after an edit compiles only what the tests that are left can reach**, and so does `clack test -- name`. With one test left of 100, in 10,000 lines, that takes 0.11 s of processor time instead of 1.1 s; with one of 1,000, in 100,000 lines, 1.2 s instead of 15.6 s.
+- Test programs are linked by Clack itself again. In 0.8.0 the C compiler ran twice for each, and the system's linker made it. A first `clack test` takes 45% less processor time.
+- `clack check` of 100,000 lines from nothing takes 1.0 s instead of 1.6 s.
 
 ### Fixed
 - **`let part: String = s.trim_ascii();` could read freed memory once `s` had changed**, and so could any method of a `String` or a list, from the library or from a trait, that gives a `&str` where a `String` is kept: in a field, a list, an argument or what a function gives back. A copy is made there now, as for `s.trim()`, a function and a method of a struct. `.to_string()` was always right. 0.7.1 had this too.

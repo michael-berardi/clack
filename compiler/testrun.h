@@ -280,9 +280,13 @@ static bool compile_the_rest(Build *b, TestRun *t) {
     const bool *run = tests_left(b, t);
     StrBuf c = b->c, few = {0};
     int units = b->units.n;
-    if (run && (b->sliced = clack_test_slice(&t->list, run, &few))) { b->c = few; b->units.n = 0; }
+    if (run && (b->sliced = clack_test_slice(&t->list, run, &few))) {
+        b->c = few; b->units.n = 0;
+        if (b->req->verbose) fprintf(stderr, "clack: compiling only what these tests reach: %zu of %zu KB\n", few.len >> 10, c.len >> 10);
+    }
     bool ok = compile_artifact(b);
     if (!ok && b->sliced) {  /* nothing was said about it yet */
+        if (b->req->verbose) fputs("clack: that is not all they need; compiling everything\n", stderr);
         b->sliced = false; b->c = c; b->units.n = units; c = few;
         ok = compile_artifact(b);
     }
