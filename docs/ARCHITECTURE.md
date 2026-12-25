@@ -1,7 +1,8 @@
 # Clack Compiler Architecture & Assurance Model
 
 Clack checks a typed intermediate representation (MIR) and compiles through
-C. It is tested on macOS and Linux on arm64. Windows is not tested.
+C. It is tested on macOS and Linux on arm64. Windows on x86-64 is tested in Wine
+(`tests/windows/run.sh`), not on a PC with Windows.
 
 ## Compilation Pipeline
 

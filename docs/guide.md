@@ -18,7 +18,7 @@ clack doctor
 
 - **macOS on Apple silicon:** [Releases](https://github.com/michael-berardi/clack/releases) also has a built archive with checksums. It is not notarized by Apple.
 - **Linux:** programs that use `std::http` also need the libcurl development package.
-- **Windows:** `.\build.ps1` builds `build\clack.exe`. Windows is not tested yet.
+- **Windows on x86-64:** you need a GCC that uses UCRT and has winpthreads, for example [WinLibs](https://winlibs.com) or MSYS2's UCRT64, with its `bin` in `PATH`. `.\build.ps1` builds `build\clack.exe`. On a Mac or Linux with mingw-w64, `CC=x86_64-w64-mingw32-gcc ./build.sh` builds the same. All of this is tested in Wine with GCC 16, not yet on a PC with Windows. The language server does not run there.
 
 ## Your first program
 
@@ -378,6 +378,33 @@ let named: Vec<Box<dyn Named>> = vec![Box::new(square), Box::new(circle)];
 - **Traits of the language:** `Drop`, `Clone`, `Copy`, `Default`, `Debug`, `Display`, `PartialEq`, `PartialOrd`, `Ord`, `From`, `Into`, `TryFrom`, `FromStr`, `Iterator`, `Deref`, `Index`, `IndexMut`, and those of the operators, such as `Add` and `AddAssign`.
 - **Speed:** the compiler makes one plain copy of a function for each set of types it is used with. A `dyn` is a choice between the types your program puts in it.
 - **Checks:** a generic function is also checked by itself, so a missing bound is an error even if nothing calls it. What it promises with `ensures` is proved for each type it is used with. `clack verify --strict` refuses a promise of a generic function that nothing uses.
+
+## Programs for Windows and Linux
+
+```sh
+clack build --release --target x86_64-pc-windows-gnu
+```
+
+This makes a `.exe` on a Mac or on Linux with [mingw-w64](https://www.mingw-w64.org) (`brew install mingw-w64`, `apt install gcc-mingw-w64-x86-64`). The program needs no other files. `--target x86_64-unknown-linux-gnu` works the same with `x86_64-linux-gnu-gcc`. `CC` and `AR` name other tools.
+
+- `#[cfg(windows)]`, `#[cfg(unix)]` and `target_os` ask for the system the program is for, not the one it is built on.
+- `#![windows_subsystem = "windows"]` makes a program without a console.
+- `clack run` and `clack test` start a program for another system with `CLACK_RUNNER`, for example `CLACK_RUNNER=wine`.
+- `std` answers as Rust's does on Windows: paths with drives and `\\`, `std::os::windows`, `creation_flags`, exit codes and the system's error numbers. `std::http` uses Windows's own HTTP, certificates and proxies.
+- Not there on Windows: `std::os::unix`, signals, simulated tests and tests in a process of their own by `fork`. Header fields sent with `std::http` are ASCII only.
+
+C code, libraries and options for one system only go into `clack.toml` with `macos_`, `linux_` or `windows_` before the key. They are added to those of the plain key:
+
+```toml
+[build]
+c_sources = ["c/shared.c"]
+windows_c_sources = ["c/windows.c"]
+windows_link_libs = ["ole32", "third_party/libfoo.a"]
+linux_pkg_config = ["gtk+-3.0"]
+macos_frameworks = ["Security"]
+```
+
+`c_flags`, `link_libs` and `pkg_config` have such forms too. An entry of `link_libs` is a name (`-lole32`), a file of the project (with a `/` in it, or ending in `.a`), or an option of the linker (beginning with `-`).
 
 ## Scope and limits
 

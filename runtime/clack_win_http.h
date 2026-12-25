@@ -503,4 +503,9 @@ static FILE *part_open(char *path) {  /* ends in XXXXXX, which is filled in */
     return NULL;
 }
 static int part_remove(const char *path) { wchar_t *w = win_path((ClackString){(char *)path, strlen(path), 0}); bool ok = DeleteFileW(w); clack_free(w); return ok ? 0 : -1; }
-static int part_keep(const char *part, const char *to) { ClackString why = {0}; bool ok = clack_fs_rename((ClackString){(char *)part, strlen(part), 0}, (ClackString){(char *)to, strlen(to), 0}, &why); clack_str_drop(&why); return ok ? 0 : -1; }
+static int part_keep(const char *part, const char *to) {
+    ClackString why = {0}, from = {(char *)part, strlen(part), 0}, place = {(char *)to, strlen(to), 0};
+    bool ok = clack_fs_rename(from, place, &why);
+    clack_str_drop(&why);
+    return ok ? 0 : -1;
+}

@@ -33,7 +33,7 @@ export PATH="$HOME/.local/bin:$PATH"
 clack doctor
 ```
 
-The last command checks the installation. macOS and Linux on arm64 are tested, Windows is not yet. [More about installing](docs/guide.md#install)
+The last command checks the installation. macOS and Linux on arm64 are tested. Programs for Windows on x86-64 are tested in Wine, not yet on a PC with Windows. [More about installing](docs/guide.md#install)
 
 ## Your first program
 
