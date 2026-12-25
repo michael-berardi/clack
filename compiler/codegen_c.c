@@ -5764,7 +5764,9 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     g->params=g->vars;
     directive(g,fn->span);
     line(g,"%s%s {",seen,sig); g->indent++;
+    size_t start=g->out->len;
     if (one_body(g,fn,owner)) { g->indent--; line(g,"}\n"); return; }
+    if (g->out->len>start) g->out->data[g->out->len=start]=0;  /* the copies it made ready are nobody's */
     size_t top=g->out->len;
     if (!fn->is_extern_c) for (int n=fn->param_count;n-->0;) {  /* the last one is dropped first */
         Binding *p=g->params; for (int i=0;p && i<n;i++) p=p->next;

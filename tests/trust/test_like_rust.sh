@@ -16,6 +16,10 @@ one() { # a program, in a folder of its own: built both ways, it prints what the
 }
 export -f one; export CLACK WORK
 printf '%s\0' "$DIR"/*.cl | xargs -0 -n 1 -P "${JOBS:-4}" bash -c 'one "$1"' _
+if command -v leaks > /dev/null; then for n in boxes_are_shown boxes_in_closures shared_one_pointer option_of_a_text texts_out_of_written_calls; do
+  "$CLACK" build -o "$WORK/p" "$DIR/$n.cl"; leaks --atExit -- "$WORK/p" > "$WORK/out" 2>&1 || true
+  grep -q ' 0 leaks for 0 total leaked bytes' "$WORK/out" || { grep 'leaks\{0,1\} for' "$WORK/out"; echo "FAIL $n leaks"; exit 1; }
+done; fi
 for f in "$DIR"/refused/*.cl; do
   want=$(head -1 "$f" | cut -c4-)
   if "$CLACK" build -o "$WORK/p" "$f" > "$WORK/out" 2>&1; then echo "FAIL accepted: $f"; exit 1; fi
