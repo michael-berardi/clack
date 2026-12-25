@@ -2366,6 +2366,8 @@ impl<G> PoisonError<G> {
 }
 fn sync__lent__<T>(g: MutexGuard<T>) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { if clack_std_lock_bad(g.m, false) { Err(PoisonError::new(g)) } else { Ok(g) } }
 fn sync__tried__<T>(g: MutexGuard<T>) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_bad(g.m, false) { Err(TryLockError::Poisoned(PoisonError::new(g))) } else { Ok(g) } }
+fn sync__read_lent__<T>(g: RwLockReadGuard<T>) -> Result<RwLockReadGuard<T>, PoisonError<RwLockReadGuard<T>>> { if clack_std_lock_bad(g.m, false) { Err(PoisonError::new(g)) } else { Ok(g) } }
+fn sync__read_tried__<T>(g: RwLockReadGuard<T>) -> Result<RwLockReadGuard<T>, TryLockError<RwLockReadGuard<T>>> { if clack_std_lock_bad(g.m, false) { Err(TryLockError::Poisoned(PoisonError::new(g))) } else { Ok(g) } }
 impl<G> Display for PoisonError<G> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("poisoned lock: another task failed inside") } }
 impl<G> Debug for PoisonError<G> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("PoisonError { .. }") } }
 
@@ -2394,19 +2396,26 @@ impl<T: Debug> Debug for Mutex<T> { fn fmt(&self, f: &mut Formatter) -> Result<(
 #[pointer]
 #[lent]
 pub struct MutexGuard<T> { v: Vec<T>, m: i64 }
-//@name std::sync::RwLockReadGuard MutexGuard
 //@name std::sync::RwLockWriteGuard MutexGuard
 impl<T> Drop for MutexGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_lock_give(self.m); } }
 impl<T: Display> Display for MutexGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
 impl<T: Debug> Debug for MutexGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
 
+#[pointer]
+#[read_only]
+#[lent]
+pub struct RwLockReadGuard<T> { v: Vec<T>, m: i64 }
+impl<T> Drop for RwLockReadGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_lock_give(self.m); } }
+impl<T: Display> Display for RwLockReadGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
+impl<T: Debug> Debug for RwLockReadGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
+
 pub struct RwLock<T> { v: Vec<T>, m: i64 }
 
 impl<T> RwLock<T> {
     pub fn new(x: T) -> RwLock<T> { RwLock { v: vec![x], m: clack_std_lock_new(true) } }
-    pub fn read(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_lock_take(self.m, 0, true); sync__lent__(MutexGuard { v: self.v.alias__(), m: self.m }) }
+    pub fn read(&self) -> Result<RwLockReadGuard<T>, PoisonError<RwLockReadGuard<T>>> { clack_std_lock_take(self.m, 0, true); sync__read_lent__(RwLockReadGuard { v: self.v.alias__(), m: self.m }) }
     pub fn write(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_lock_take(self.m, 1, true); sync__lent__(MutexGuard { v: self.v.alias__(), m: self.m }) }
-    pub fn try_read(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_take(self.m, 0, false) { sync__tried__(MutexGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn try_read(&self) -> Result<RwLockReadGuard<T>, TryLockError<RwLockReadGuard<T>>> { if clack_std_lock_take(self.m, 0, false) { sync__read_tried__(RwLockReadGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
     pub fn try_write(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_take(self.m, 1, false) { sync__tried__(MutexGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
     pub fn into_inner(self) -> Result<T, PoisonError<T>> { let mut me = self; let x = me.v.remove(0); if clack_std_lock_bad(me.m, false) { Err(PoisonError::new(x)) } else { Ok(x) } }
     pub fn get_mut(&mut self) -> Result<&mut T, PoisonError<&mut T>> { if clack_std_lock_bad(self.m, false) { Err(PoisonError::new(&mut self.v[0])) } else { Ok(&mut self.v[0]) } }
@@ -2506,11 +2515,11 @@ pub struct TaskRwLock<T> { v: Vec<T>, m: i64 }
 impl<T> TaskRwLock<T> {
     pub fn new(x: T) -> TaskRwLock<T> { TaskRwLock { v: vec![x], m: clack_std_gate_new() } }
     pub fn const_new(x: T) -> TaskRwLock<T> { TaskRwLock::new(x) }
-    pub fn read(&self) -> TaskGuard<T> { if clack_std_gate_take(self.m, false, true, true) { TaskGuard { v: self.v.alias__(), m: self.m } } else { TaskGuard { v: Vec::new(), m: 0 } } }
+    pub fn read(&self) -> TaskRwLockReadGuard<T> { if clack_std_gate_take(self.m, false, true, true) { TaskRwLockReadGuard { v: self.v.alias__(), m: self.m } } else { TaskRwLockReadGuard { v: Vec::new(), m: 0 } } }
     pub fn write(&self) -> TaskGuard<T> { if clack_std_gate_take(self.m, true, true, true) { TaskGuard { v: self.v.alias__(), m: self.m } } else { TaskGuard { v: Vec::new(), m: 0 } } }
-    pub fn blocking_read(&self) -> TaskGuard<T> { clack_std_gate_take(self.m, false, true, false); TaskGuard { v: self.v.alias__(), m: self.m } }
+    pub fn blocking_read(&self) -> TaskRwLockReadGuard<T> { clack_std_gate_take(self.m, false, true, false); TaskRwLockReadGuard { v: self.v.alias__(), m: self.m } }
     pub fn blocking_write(&self) -> TaskGuard<T> { clack_std_gate_take(self.m, true, true, false); TaskGuard { v: self.v.alias__(), m: self.m } }
-    pub fn try_read(&self) -> Result<TaskGuard<T>, TryLockError<TaskGuard<T>>> { if clack_std_gate_take(self.m, false, false, false) { Ok(TaskGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn try_read(&self) -> Result<TaskRwLockReadGuard<T>, TryLockError<TaskRwLockReadGuard<T>>> { if clack_std_gate_take(self.m, false, false, false) { Ok(TaskRwLockReadGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
     pub fn try_write(&self) -> Result<TaskGuard<T>, TryLockError<TaskGuard<T>>> { if clack_std_gate_take(self.m, true, false, false) { Ok(TaskGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
     pub fn into_inner(self) -> T { let mut me = self; me.v.remove(0) }
 }
@@ -2519,11 +2528,18 @@ impl<T> Drop for TaskRwLock<T> { fn drop(&mut self) { clack_std_gate_drop(self.m
 #[lent]
 pub struct TaskGuard<T> { v: Vec<T>, m: i64 }
 //@name std::task::MutexGuard TaskGuard
-//@name std::task::RwLockReadGuard TaskGuard
 //@name std::task::RwLockWriteGuard TaskGuard
 impl<T> Drop for TaskGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_gate_give(self.m); } }
 impl<T: Display> Display for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
 impl<T: Debug> Debug for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
+#[pointer]
+#[read_only]
+#[lent]
+pub struct TaskRwLockReadGuard<T> { v: Vec<T>, m: i64 }
+//@name std::task::RwLockReadGuard TaskRwLockReadGuard
+impl<T> Drop for TaskRwLockReadGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_gate_give(self.m); } }
+impl<T: Display> Display for TaskRwLockReadGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
+impl<T: Debug> Debug for TaskRwLockReadGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
 
 // Stops a task, and does not keep it from being forgotten.
 pub struct AbortHandle { t: i64 }
