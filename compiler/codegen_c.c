@@ -1275,7 +1275,7 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
         if (!refers_to(g,canon(g,all_behind(g,t)),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
         bool kept=stays(x);
         x=number_kept(g,x);
-        if (!kept && !x.movable && (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && e->kind!=EXPR_UNARY))) { x=copy(g,x); if (starts(x.code,"cl_t")) { made=true; lend(g,x.code,++g->births); } }
+        if (!kept && !x.movable && (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && !(e->kind==EXPR_UNARY && e->op==TOK_STAR)))) { x=copy(g,x); if (starts(x.code,"cl_t")) { made=true; lend(g,x.code,++g->births); } }
         if (x.fixed || strstr(x.code,"cl_t")) g->lent_tmp=true;
         made|=x.movable;
         lends(g,e,g->written);

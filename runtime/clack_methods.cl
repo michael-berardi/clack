@@ -210,6 +210,7 @@ impl char {
 
 impl<N: Int__> N {
     pub fn from_str_radix(s: &str, base: u32) -> Result<N, ParseIntError> {
+        if base < 2 || base > 36 { panic!("from_str_radix: radix must lie in the range [2, 36]"); }
         let b = s.as_bytes(); let mut i = 0; let mut r: N = 0; let by = base as N;
         if b.len() == 0 { return Err(ParseIntError { kind: IntErrorKind::Empty }); }
         let minus = b[0] == 45 && N::MIN < 0; if (b[0] == 43 || minus) && b.len() > 1 { i = 1; }
@@ -272,8 +273,8 @@ impl<N: Int__> N {
     pub fn unsigned_abs(self) -> <N as Unsigned__>::Of { if self < 0 { let zero: N = 0; zero.wrapping_sub(self) as <N as Unsigned__>::Of } else { self as <N as Unsigned__>::Of } }
     pub fn rem_euclid(self, x: N) -> N { let r = self % x; if r < 0 { if x < 0 { r.wrapping_sub(x) } else { r + x } } else { r } }
     pub fn div_euclid(self, x: N) -> N { let q = self / x; if self % x < 0 { if x > 0 { q - 1 } else { q + 1 } } else { q } }
-    pub fn div_ceil(self, x: N) -> N { let q = self / x; if self % x > 0 { q + 1 } else { q } }
-    pub fn next_multiple_of(self, x: N) -> N { let r = self % x; if r == 0 { self } else { self + (x - r) } }
+    pub fn div_ceil(self, x: N) -> N { let q = self / x; let r = self % x; if (r > 0 && x > 0) || (r < 0 && x < 0) { q + 1 } else { q } }
+    pub fn next_multiple_of(self, x: N) -> N { let r = self % x; if r == 0 { self } else if (r > 0) == (x > 0) { self + (x - r) } else { self - r } }
     pub fn bits__(self) -> u32 { let mut n = 8; let mut top = N::MAX; while top > 127 && top != 255 { top = top / 256; n += 8; } n }
     pub fn count_ones(self) -> u32 { let mut n = 0; let mut i = 0; while i < self.bits__() { if (self >> i) & 1 == 1 { n += 1; } i += 1; } n }
     pub fn count_zeros(self) -> u32 { self.bits__() - self.count_ones() }
@@ -285,7 +286,7 @@ impl<N: Int__> N {
     pub fn is_power_of_two(self) -> bool { self > 0 && self & (self - 1) == 0 }
     pub fn next_power_of_two(self) -> N { let mut p: N = 1; while p < self { p = p * 2; } p }
     pub fn checked_next_power_of_two(self) -> Option<N> { let mut p: N = 1; while p < self { match p.checked_mul(2) { Some(x) => { p = x; } None => { return None; } } } Some(p) }
-    pub fn checked_next_multiple_of(self, x: N) -> Option<N> { match self.checked_rem(x) { Some(r) => if r == 0 { Some(self) } else { self.checked_add(x - r) }, None => None } }
+    pub fn checked_next_multiple_of(self, x: N) -> Option<N> { match self.checked_rem(x) { Some(r) => if r == 0 { Some(self) } else if (r > 0) == (x > 0) { self.checked_add(x - r) } else { self.checked_sub(r) }, None => None } }
     pub fn is_multiple_of(self, x: N) -> bool { if x == 0 { self == 0 } else { self % x == 0 } }
     pub fn signum(self) -> N { if self > 0 { 1 } else if self == 0 { 0 } else { let zero: N = 0; zero.wrapping_sub(1) } }
     pub fn is_negative(self) -> bool { self < 0 }
@@ -303,7 +304,7 @@ impl<N: Int__> N {
     pub fn from_le_bytes(b: Vec<u8>) -> N { let mut r: N = 0; let mut i = 0; while i < b.len() { r = r | ((b[i] as N) << (8 * i as u32)); i += 1; } r }
     pub fn from_ne_bytes(b: Vec<u8>) -> N { N::from_le_bytes(b) }
     pub fn from_be_bytes(b: Vec<u8>) -> N { let mut r: N = 0; let mut i = 0; while i < b.len() { r = r | ((b[b.len() - 1 - i] as N) << (8 * i as u32)); i += 1; } r }
-    pub fn isqrt(self) -> N { let mut x = clack_std_pure_math(self as f64, 0.0, 0) as N; while x > 0 && x > self / x { x = x - 1; } while x + 1 <= self / (x + 1) { x = x + 1; } x }
+    pub fn isqrt(self) -> N { if self < 0 { panic!("argument of integer square root cannot be negative"); } let mut x = clack_std_pure_math(self as f64, 0.0, 0) as N; while x > 0 && x > self / x { x = x - 1; } while x < N::MAX && x + 1 <= self / (x + 1) { x = x + 1; } x }
     pub fn checked_isqrt(self) -> Option<N> { if self < 0 { None } else { Some(self.isqrt()) } }
     pub fn checked_ilog2(self) -> Option<u32> { if self > 0 { Some(self.bits__() - 1 - self.leading_zeros()) } else { None } }
     pub fn checked_ilog(self, base: N) -> Option<u32> { if self <= 0 || base < 2 { return None; } let mut n = 0; let mut x = self; while x >= base { x = x / base; n += 1; } Some(n) }

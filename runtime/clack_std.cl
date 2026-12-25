@@ -104,6 +104,7 @@ extern "C" {
     #[axiom] fn clack_std_env_dir(what: i64, e: &mut i64) -> String;
     #[axiom] fn clack_std_env_chdir(p: &str) -> i64;
     #[axiom] fn clack_std_time_now(what: i64) -> i64;
+    #[axiom] fn clack_std_time_wall(nanos: &mut u32) -> i64;
     #[axiom] fn clack_std_time_sleep(secs: u64, nanos: u32);
     #[axiom] fn clack_std_thread_cpus() -> i64;
     #[axiom] fn clack_std_thread_yield();
@@ -222,9 +223,11 @@ impl Path {
     pub fn with_file_name<P: AsRef<OsStr>>(&self, name: P) -> Path { std__path(clack_std_pure_path_with(self.text__(), name.text__(), 0)) }
     pub fn with_extension<P: AsRef<OsStr>>(&self, name: P) -> Path { std__path(clack_std_pure_path_with(self.text__(), name.text__(), 1)) }
     pub fn set_extension<P: AsRef<OsStr>>(&mut self, name: P) -> bool {
+        let ext = name.text__();
+        if ext.contains("/") { panic!("extension cannot contain path separators"); }
         let mut ok = false;
         clack_std_pure_path_part(self.text__(), 1, &mut ok);
-        if ok { *self = std__path(clack_std_pure_path_with(self.text__(), name.text__(), 1)); }
+        if ok { *self = std__path(clack_std_pure_path_with(self.text__(), ext, 1)); }
         ok
     }
     pub fn is_absolute(&self) -> bool { self.text__().starts_with("/") }
@@ -1093,11 +1096,11 @@ impl Metadata {
     pub fn is_symlink(&self) -> bool { self.v[0] & 61440 == 40960 }
     pub fn file_type(&self) -> FileType { FileType { mode: self.v[0] as u32 } }
     pub fn permissions(&self) -> Permissions { Permissions { mode: self.v[0] as u32 } }
-    pub fn modified(&self) -> Result<SystemTime, Error> { Ok(SystemTime { ns: self.v[2] * 1000000000 + self.v[3] }) }
-    pub fn accessed(&self) -> Result<SystemTime, Error> { Ok(SystemTime { ns: self.v[4] * 1000000000 + self.v[5] }) }
+    pub fn modified(&self) -> Result<SystemTime, Error> { Ok(SystemTime { secs: self.v[2], nanos: self.v[3] as u32 }) }
+    pub fn accessed(&self) -> Result<SystemTime, Error> { Ok(SystemTime { secs: self.v[4], nanos: self.v[5] as u32 }) }
     pub fn created(&self) -> Result<SystemTime, Error> {
         if self.v[8] < 0 { return Err(std__fixed_error(ErrorKind::Unsupported, "creation time is not available on this platform currently")); }
-        Ok(SystemTime { ns: self.v[8] * 1000000000 + self.v[9] })
+        Ok(SystemTime { secs: self.v[8], nanos: self.v[9] as u32 })
     }
     pub fn mtime(&self) -> i64 { self.v[2] }
     pub fn mtime_nsec(&self) -> i64 { self.v[3] }
@@ -1211,11 +1214,11 @@ impl File {
     }
     pub fn set_permissions(&self, p: Permissions) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 0, p.mode as i64, 0)) }
     pub fn set_len(&self, n: u64) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 1, n as i64, 0)) }
-    pub fn set_modified(&self, t: SystemTime) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 2, t.ns, 0)) }
+    pub fn set_modified(&self, t: SystemTime) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 2, t.as_ns__(), 0)) }
     pub fn set_times(&self, t: FileTimes) -> Result<(), Error> {
         let mut how = 0; let mut m = 0; let mut a = 0;
-        if let Some(at) = t.modified { how |= 1; m = at.ns; }
-        if let Some(at) = t.accessed { how |= 2; a = at.ns; }
+        if let Some(at) = t.modified { how |= 1; m = at.as_ns__(); }
+        if let Some(at) = t.accessed { how |= 2; a = at.as_ns__(); }
         std__done(clack_std_fd_set(self.h, 4 + how, m, a))
     }
     pub fn lock(&self) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 3, 0, 0)) }
@@ -1491,11 +1494,15 @@ impl Duration {
     pub fn from_mins(n: u64) -> Duration { Duration { secs: n * 60, nanos: 0 } }
     pub fn from_hours(n: u64) -> Duration { Duration { secs: n * 3600, nanos: 0 } }
     pub fn from_secs_f64(n: f64) -> Duration {
-        if !(n >= 0.0) { panic!("cannot convert float seconds to Duration: value is negative"); }
+        if !n.is_finite() || n < 0.0 || n >= 18446744073709551616.0 { panic!("overflow when converting float to duration"); }
         let whole = n.floor();
         let mut secs = whole as u64;
         let mut nanos = ((n - whole) * 1000000000.0).round() as u64;
-        if nanos >= 1000000000 { nanos -= 1000000000; secs += 1; }
+        if nanos >= 1000000000 {
+            nanos -= 1000000000;
+            if secs == 18446744073709551615 { panic!("overflow when converting float to duration"); }
+            secs += 1;
+        }
         Duration { secs: secs, nanos: nanos as u32 }
     }
     pub fn from_secs_f32(n: f32) -> Duration { Duration::from_secs_f64(n as f64) }
@@ -1583,25 +1590,45 @@ impl Sub<Instant> for Instant { type Output = Duration; fn sub(self, o: Instant)
 
 #[hash_as]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SystemTime { ns: i64 }
-impl SystemTime { fn hash_as__<H: Hasher>(&self, to: &mut H) { to.write_i64(self.ns.div_euclid(1000000000)); to.write_u32(self.ns.rem_euclid(1000000000) as u32); } }
+pub struct SystemTime { secs: i64, nanos: u32 }
+impl SystemTime {
+    fn hash_as__<H: Hasher>(&self, to: &mut H) { to.write_i64(self.secs); to.write_u32(self.nanos); }
+    fn as_ns__(&self) -> i64 { self.secs.saturating_mul(1000000000).saturating_add(self.nanos as i64) }
+}
+fn std__time_diff(a: SystemTime, b: SystemTime) -> Duration {
+    if a.nanos >= b.nanos { Duration { secs: a.secs.abs_diff(b.secs), nanos: a.nanos - b.nanos } }
+    else { Duration { secs: a.secs.abs_diff(b.secs) - 1, nanos: a.nanos + 1000000000 - b.nanos } }
+}
 
 impl SystemTime {
-    pub const UNIX_EPOCH: SystemTime = SystemTime { ns: 0 };
-    pub fn now() -> SystemTime { SystemTime { ns: clack_std_time_now(0) } }
+    pub const UNIX_EPOCH: SystemTime = SystemTime { secs: 0, nanos: 0 };
+    pub fn now() -> SystemTime { let mut ns: u32 = 0; let s = clack_std_time_wall(&mut ns); SystemTime { secs: s, nanos: ns } }
     pub fn elapsed(&self) -> Result<Duration, SystemTimeError> { SystemTime::now().duration_since(*self) }
     pub fn duration_since(&self, o: SystemTime) -> Result<Duration, SystemTimeError> {
-        if self.ns >= o.ns { Ok(std__between(self.ns, o.ns)) } else { Err(SystemTimeError { by: std__between(o.ns, self.ns) }) }
+        if self.secs > o.secs || (self.secs == o.secs && self.nanos >= o.nanos) { Ok(std__time_diff(*self, o)) }
+        else { Err(SystemTimeError { by: std__time_diff(o, *self) }) }
     }
-    pub fn checked_add(&self, d: Duration) -> Option<SystemTime> { match std__moved(self.ns, d, false) { Some(n) => Some(SystemTime { ns: n }), None => None } }
-    pub fn checked_sub(&self, d: Duration) -> Option<SystemTime> { match std__moved(self.ns, d, true) { Some(n) => Some(SystemTime { ns: n }), None => None } }
+    pub fn checked_add(&self, d: Duration) -> Option<SystemTime> {
+        let mut nanos = self.nanos + d.nanos; let mut carry: u64 = 0;
+        if nanos >= 1000000000 { nanos -= 1000000000; carry = 1; }
+        let add_secs = match d.secs.checked_add(carry) { Some(v) => v, None => return None };
+        let secs = match self.secs.checked_add_unsigned(add_secs) { Some(v) => v, None => return None };
+        Some(SystemTime { secs: secs, nanos: nanos })
+    }
+    pub fn checked_sub(&self, d: Duration) -> Option<SystemTime> {
+        let mut borrow: u64 = 0;
+        let nanos = if self.nanos >= d.nanos { self.nanos - d.nanos } else { borrow = 1; self.nanos + 1000000000 - d.nanos };
+        let sub_secs = match d.secs.checked_add(borrow) { Some(v) => v, None => return None };
+        let secs = match self.secs.checked_sub_unsigned(sub_secs) { Some(v) => v, None => return None };
+        Some(SystemTime { secs: secs, nanos: nanos })
+    }
 }
 impl Add<Duration> for SystemTime { type Output = SystemTime; fn add(self, d: Duration) -> SystemTime { self.checked_add(d).expect("overflow when adding duration to instant") } }
 impl Sub<Duration> for SystemTime { type Output = SystemTime; fn sub(self, d: Duration) -> SystemTime { self.checked_sub(d).expect("overflow when subtracting duration from instant") } }
 impl AddAssign<Duration> for SystemTime { fn add_assign(&mut self, o: Duration) { *self = *self + o; } }
 impl SubAssign<Duration> for SystemTime { fn sub_assign(&mut self, o: Duration) { *self = *self - o; } }
 
-pub const time__UNIX_EPOCH: SystemTime = SystemTime { ns: 0 };
+pub const time__UNIX_EPOCH: SystemTime = SystemTime { secs: 0, nanos: 0 };
 
 #[derive(Clone)]
 pub struct SystemTimeError { by: Duration }
@@ -1830,8 +1857,20 @@ impl Command {
     pub fn debug__(&self) -> String {
         let mut s = String::new();
         if !self.dir.is_empty() { s.push_str(&format!("cd {:?} && ", self.dir)); }
-        let mut i = 0;
-        while i < self.envs.len() { if !self.envs[i + 1].is_empty() { s.push_str(&format!("{}={:?} ", self.envs[i], self.envs[i + 1].slice(1))); } i += 2; }
+        let mut removed: Vec<String> = Vec::new();
+        let mut added: Vec<(String, String)> = Vec::new();
+        for (k, v) in self.get_envs() {
+            match v {
+                None => { if !self.bare { removed.push(k.text__().to_string()); } }
+                Some(val) => { added.push((k.text__().to_string(), val.text__().to_string())); }
+            }
+        }
+        if self.bare { s.push_str("env -i "); }
+        else if !removed.is_empty() {
+            s.push_str("env ");
+            for k in removed.iter() { s.push_str(&format!("-u {} ", k)); }
+        }
+        for (k, v) in added.iter() { s.push_str(&format!("{}={:?} ", k, v)); }
         s.push_str(&format!("{:?}", self.program));
         for a in self.words.iter() { s.push_str(&format!(" {:?}", a)); }
         s
@@ -3679,6 +3718,7 @@ impl<K, V> BTreeMap<K, V> {
     fn add_entered__(&mut self, k: K, v: V, i: usize) { self.keys.insert(i, k); self.vals.insert(i, v); }
     pub fn entry(&mut self, k: K) -> TreeEntry<K, V> { let (there, i) = self.place__(&k); TreeEntry { m: self, k: k, there: there, i: i } }
     pub fn between__(&self, from: Option<K>, to: Option<K>, closed: bool) -> (usize, usize) {
+        if let Some(lo) = &from { if let Some(hi) = &to { if lo.after__(hi) == Ordering::Greater { panic!("range start is greater than range end in BTreeMap"); } } }
         let a = match from { Some(k) => { let (_, i) = self.place__(&k); i } None => 0 };
         let b = match to { Some(k) => { let (there, i) = self.place__(&k); if there && closed { i + 1 } else { i } } None => self.keys.len() };
         if a > b { panic!("range start is greater than range end in BTreeMap"); }

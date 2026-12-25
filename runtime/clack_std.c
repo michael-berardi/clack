@@ -191,6 +191,7 @@ bool clack_std_pure_path_ends(ClackString p, ClackString with) {
 }
 /* what: 0 another last name, 1 another ending */
 ClackString clack_std_pure_path_with(ClackString p, ClackString name, int64_t what) {
+    if (what && name.len && memchr(name.data, '/', name.len)) clack_panic("extension cannot contain path separators", "std::path", 0);
     Part *v; size_t n = parts_of(p, &v);
     bool named = n && is_name(v[n - 1]);
     ClackString out;
@@ -259,11 +260,28 @@ static ClackString duration(uint64_t secs, uint32_t nanos, int64_t most) {
     return clack_str_from_cstr(b);
 }
 ClackString clack_std_pure_duration(uint64_t secs, uint32_t nanos) { return duration(secs, nanos, -1); }
-/* `{:.2?}` */
+/* `{:.2?}`, `{:>10?}` */
 ClackString clack_std_pure_duration_as(uint64_t secs, uint32_t nanos, ClackString spec) {
-    int64_t most = -1;
-    for (size_t i = 0; i < spec.len; ++i) if (spec.data[i] == '.') { most = 0; while (++i < spec.len && spec.data[i] >= '0' && spec.data[i] <= '9') most = most * 10 + spec.data[i] - '0'; }
-    return duration(secs, nanos, most > 20 ? 20 : most);
+    char fill[8] = " "; char how = '<'; size_t width = 0, i = 0; int64_t most = -1;
+    if (spec.len) {
+        size_t c0 = 1; unsigned char b0 = (unsigned char)spec.data[0];
+        if (b0 >= 0xF0) c0 = 4; else if (b0 >= 0xE0) c0 = 3; else if (b0 >= 0xC0) c0 = 2;
+        if (c0 > spec.len) c0 = spec.len;
+        if (c0 < spec.len && (spec.data[c0] == '<' || spec.data[c0] == '>' || spec.data[c0] == '^')) {
+            if (c0 < sizeof fill) { memcpy(fill, spec.data, c0); fill[c0] = 0; }
+            how = spec.data[c0]; i = c0 + 1;
+        } else if (spec.data[0] == '<' || spec.data[0] == '>' || spec.data[0] == '^') {
+            how = spec.data[0]; i = 1;
+        }
+        while (i < spec.len && (spec.data[i] == '+' || spec.data[i] == '-' || spec.data[i] == '#' || spec.data[i] == '0')) ++i;
+        while (i < spec.len && spec.data[i] >= '0' && spec.data[i] <= '9') { width = width * 10 + (size_t)(spec.data[i] - '0'); ++i; }
+        for (; i < spec.len; ++i) if (spec.data[i] == '.') { most = 0; while (++i < spec.len && spec.data[i] >= '0' && spec.data[i] <= '9') most = most * 10 + spec.data[i] - '0'; }
+    }
+    ClackString d = duration(secs, nanos, most > 20 ? 20 : most);
+    if (!width) return d;
+    ClackString out = clack_str_laid_out(d, fill, how, width, -1);
+    clack_str_drop(&d);
+    return out;
 }
 
 size_t clack_std_pure_until(ClackVec *from, size_t at, size_t to, uint8_t end, ClackVec *out) {
@@ -896,6 +914,12 @@ int64_t clack_std_time_now(int64_t what) {
     clock_gettime(what ? CLOCK_MONOTONIC : CLOCK_REALTIME, &t);
 #endif
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+int64_t clack_std_time_wall(uint32_t *nanos) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    *nanos = (uint32_t)t.tv_nsec;
+    return (int64_t)t.tv_sec;
 }
 void clack_std_time_sleep(uint64_t secs, uint32_t nanos) {
     while (secs || nanos) {
