@@ -4469,12 +4469,20 @@ static void last_words(void) {
     if (fflush(stdout)) nobody_reads(stdout);
     funlockfile(stdout);
 }
+#ifdef __linux__
+extern int __cxa_atexit(void (*)(void *), void *, void *);
+static void last_words_of(void *none) { (void)none; last_words(); }
+#endif
 static void ignore_sigpipe(void) {
     struct sigaction was;
     if (sigaction(SIGPIPE, NULL, &was) || was.sa_handler != SIG_DFL) return;
     sigpipe_ends = true;
     signal(SIGPIPE, SIG_IGN);
+#ifdef __linux__
+    __cxa_atexit(last_words_of, NULL, NULL);  /* glibc has no `atexit` in the library itself, which is what Clack links with */
+#else
     atexit(last_words);
+#endif
 }
 #endif
 void clack_io_print(ClackString s) { if (s.len) { fwrite(s.data, 1, s.len, stdout); nobody_reads(stdout); } }

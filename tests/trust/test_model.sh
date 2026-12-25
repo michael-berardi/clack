@@ -7,7 +7,7 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/clack-model.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/library" "$tmp/examples"
 cp -R "$root/library/model" "$tmp/library/model"; cp -R "$root/examples/model" "$tmp/examples/model"
-cd "$tmp/library/model" && "$clack" test . | grep -q '7 passed; 0 failed' || { "$clack" test .; echo "FAIL library/model"; exit 1; }
+cd "$tmp/library/model" && "$clack" test . | grep '7 passed; 0 failed' > /dev/null || { "$clack" test .; echo "FAIL library/model"; exit 1; }
 cd "$tmp/examples/model" && "$clack" test . -- --schedules all > "$tmp/out" 2>&1 || { cat "$tmp/out"; echo "FAIL examples/model"; exit 1; }
 grep -q 'clerks_at_once: [0-9]* interleavings, none failed; complete' "$tmp/out" || { cat "$tmp/out"; echo "FAIL not complete"; exit 1; }
 # The code of the README, and what it says that this prints.
