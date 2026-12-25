@@ -36,6 +36,7 @@ Clack gets a language server, tests that make their own input, tests that try th
 - The clone of an array is an array of the same length, also where its type is not written.
 - `trait Real<M: Model>`: the bound is asked of `M`, not of the type that implements `Real`.
 - 128-bit multiplication links with clang on Linux, and packages for the Mac only say so there.
+- `static NAME:Mutex<T>=Mutex::new(..)`, with no space before the `=`, is one value for the whole program. It was made anew at every use.
 
 ## v0.7.1 (2026-12-25)
 

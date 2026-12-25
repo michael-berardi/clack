@@ -6,6 +6,8 @@
  * meanwhile makes both slower.
  *
  * The confidence is that of Wilcoxon's signed ranks, which asks nothing of how the times are spread, and does not mind a few wild ones. */
+#define _DARWIN_C_SOURCE
+#define _DEFAULT_SOURCE
 #include "clack.h"
 #include <ctype.h>
 #include <math.h>
