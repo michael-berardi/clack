@@ -108,6 +108,8 @@ typedef struct {
     StrBuf tops;    /* variables that last as long as the function: what a `&&` that somebody keeps refers to */
     bool calls;     /* the function calls another one of the program */
     bool ending;    /* `main` is over: nothing is released any more */
+    Text cut;       /* set where the parts of a text that a loop goes over come one by one: what gives them */
+    struct Slot { const char *of; Text at; struct Slot *up; } *slots;  /* where the key of an `entry` is: see Expr.slot */
     struct Fill { const Expr *push; Text out, at; struct Fill *next; } *fills;  /* `push` in a loop that knows how many there will be */
     struct Sure { Text vec, index, data; int64_t below, above; struct Sure *next; } *sure;  /* `vec[index]` was found to be inside before the loop; `data`: where the elements are */
     struct Tally { const Expr *add; Text to, count; Value of; struct Tally *next; } *tallies;  /* `n += 1` in a loop that does nothing else with n */
@@ -2707,7 +2709,7 @@ static Text shows_type(CG *g,Text t,Text way) {
         line(g,"{ ClackString key = clack_str_quoted(cl_e->key); clack_str_push_str(out, key); clack_str_drop(&key); }"); show_text(g,": ");
         show_part(g,et,fmt(g,"(*(%s *)cl_e->val)",storage(g,et)),way);
         g->indent--; line(g,"}");
-        line(g,"free(cl_ord);");
+        line(g,"clack_free(cl_ord);");
         show_text(g,"}");
     } else if (generic(t,"Tuple")) {
         show_text(g,"(");
@@ -2843,6 +2845,8 @@ static Value vector_literal(CG *g,Expr *e,Text want) {
     }
     return v;
 }
+/* Where in the map the key was found or put, for the parts of one `entry(k).or_insert(v)`. */
+static Text slot_at(CG *g,const Expr *e) { for (struct Slot *s=e->slot?g->slots:NULL;s;s=s->up) if (eq(s->of,e->slot)) return s->at; return NULL; }
 /* The raw setters only overwrite bytes. Dispose the old value after
  * evaluating both arguments, so they can safely read the same slot. */
 static void drop_element(CG *g,Expr *e,Value x,Value key) {
@@ -3004,19 +3008,26 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
         if (!string(et)) { error(g,e->span,"join requires a vector of strings"); return unit(); }
         return tmp(g,"String",fmt(g,"clack_str_join(%s, %s)",s,a.code));
     }
+    if (map && e->slot && eq(n,"contains_key")) {
+        struct Slot *one=arena_alloc(&g->mem,sizeof(*one)); *one=(struct Slot){e->slot,fresh(g),g->slots}; g->slots=one;
+        line(g,"%s *%s = clack_map_get_raw(&%s, %s);",ct,one->at,s,a.code);
+        return val("bool",fmt(g,"(%s != NULL)",one->at));
+    }
     if (map && eq(n,"remove")) drop_element(g,e,x,a);
     if (map && (eq(n,"contains") || eq(n,"contains_key") || eq(n,"has") || eq(n,"remove")))
         return tmp(g,"bool",fmt(g,"clack_map_%s(&%s, %s)",eq(n,"remove")?"remove":"contains",s,a.code));
     if (eq(n,"push") || eq(n,"insert") || eq(n,"set")) {
-        Value v=e->arg_count>1?reading(g,e->args[1],et,true):a; to_keep(g,v,e);
+        Text there=map?slot_at(g,e):NULL; struct Slot *slots=g->slots;
+        Value v=e->arg_count>1?reading(g,e->args[1],et,true):a; to_keep(g,v,e); g->slots=slots;  /* the value may have the same `entry` in it, by way of a closure */
         settle(g,et,v.type);
         if (!eq(et,v.type)) { error(g,e->span,fmt(g,"type mismatch: this holds %s, and %s goes into it",et,v.type)); return unit(); }
         v=transfer(g,v);
-        if (map || eq(n,"set")) drop_element(g,e,x,a);
+        if ((map && !there) || eq(n,"set")) drop_element(g,e,x,a);
         if (map) {
             if (!managed(g,v.type)) v=local(g,v.type,v.code);  /* a place to read it from */
             else if (v.fixed) v=local(g,v.type,v.code);
-            line(g,"clack_map_set_raw(&%s, %s, &%s);",s,a.code,v.code);
+            if (there) line(g,"%s = clack_map_add_raw(&%s, %s, &%s);",there,s,a.code,v.code);
+            else line(g,"clack_map_set_raw(&%s, %s, &%s);",s,a.code,v.code);
         }
         else if (eq(n,"push")) {
             struct Fill *f=g->fills; while (f && f->push!=e) f=f->next;
@@ -3106,8 +3117,7 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
     if (eq(n,"push_str") && format_onto(g,e,x)) return unit();
     if (eq(n,"clear")) return tmp(g,"()",fmt(g,"clack_str_clear(&%s)",s));
     if (eq(n,"write_fmt")) {  /* what write! is: a text cannot fail to grow */
-        Value a=reading(g,e->args[0],NULL,false);
-        line(g,"clack_str_push_str(&%s, %s);",s,a.code);
+        if (!format_onto(g,e,x)) line(g,"clack_str_push_str(&%s, %s);",s,reading(g,e->args[0],NULL,false).code);
         return tmp(g,"Result<(),String>","{ .is_ok = true }");
     }
     bool parts=e->packed && (eq(n,"lines") || eq(n,"split"));  /* whoever has the list keeps it whole */
@@ -3138,6 +3148,10 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
         if (i<2) part_codes[i]=a.code;
     }
     bool view=e->text==TEXT_VIEW;
+    if (e->streamed && (view || parts) && (eq(n,"lines") || eq(n,"split"))) {
+        g->cut=fresh(g); line(g,"ClackCut %s = clack_cut%s(%s);",g->cut,eq(n,"lines")?"_lines":"",args);
+        return fixed(g,"",0);
+    }
     if (view && clack_trims(n)) return tmp(g,"String",fmt(g,"clack_str_trimmed%s(%s)",n+4,args));
     if (eq(n,"slice")) {
         Text from=local(g,"usize",part_codes[0]).code,to=local(g,"usize",e->arg_count>1?part_codes[1]:fmt(g,"%s.len",s)).code;
@@ -3606,6 +3620,7 @@ static Value index_expr(CG *g,Expr *e,Expr *store_rhs,TokenKind store_op) {
         return local(g,"Json",fmt(g,"clack_json_%s_get(%s, %s)",string(k.type)?"object":"array",s,k.code));
     }
     if (generic(t,"Map")) {
+        Text there=slot_at(g,e); if (there && !store_rhs) return owned_by(x,val(et,fmt(g,"(*%s)",there)));
         Value k=argument(g,e->rhs,"String");
         if (store_rhs) {
             Value b=eval(g,store_rhs,et);
@@ -4966,8 +4981,16 @@ static Value entries(CG *g,Expr *it,Value m) {
     Text key=duplicate(g,"String",fmt(g,"%s->key",ep)),held=duplicate(g,et,fmt(g,"(*(%s *)%s->val)",storage(g,et),ep));
     line(g,"((%s *)%s.data)[%s.len++] = (%s){ %s, %s };",storage(g,one),out.code,out.code,storage(g,one),key,held);
     leave(g,mark); g->indent--; line(g,"}");
-    line(g,"free(%s);",ord);
+    line(g,"clack_free(%s);",ord);
     return out;
+}
+/* Whether the text stays as it is while a loop goes over its parts: they are views of it, or nothing in the loop changes it. */
+static bool streams(CG *g,Expr *it,Expr *body) {
+    if (it->kind!=EXPR_METHOD_CALL || own_method(g,it->method_name,false)) return false;
+    if (it->text==TEXT_VIEW) return true;
+    Expr *root=start_of(g,it->lhs?it->lhs:it->callee?it->callee:it->rhs); Text name=root?last(path(g,root)):NULL; Value r=name?lookup(g->vars,name):val(NULL,NULL);
+    Watch w={name,r.type && *r.type=='&',true};
+    return r.code && string(deref(g,r).type) && !changes(g,body,&w,false);
 }
 static Value loop_of(CG *g,Expr *e) {
     Binding *scope=g->vars; bool dead=g->dead;
@@ -4979,7 +5002,18 @@ static Value loop_of(CG *g,Expr *e) {
             Watch kept={e->for_var,false,true},set={e->for_var,false,false};
             bool parts=list_of_parts(g,it) && e->for_var && !changes(g,loop_body(e),&kept,false) && !changes(g,loop_body(e),&set,false);
             if (parts) it->packed=true;
-            Value v=eval(g,it,NULL);
+            it->streamed=streams(g,it,loop_body(e)); g->cut=NULL;
+            Value v=eval(g,it,NULL); Text cut=g->cut; g->cut=NULL;
+            if (cut) {
+                Text at=fresh(g); Watch changed={e->for_var,false,false};
+                line(g,"for (ClackString %s; clack_cut_next(&%s, &%s);) {",at,cut,at); g->indent++;
+                g->loop_mark=g->drops;
+                Value one=val("String",at);
+                bool stands=e->for_var && !g->whole && !g->fn->generic_count && !changes(g,loop_body(e),&changed,false);
+                if (e->window) { bool through=g->window; g->window=true; let_part(g,e->for_var,one); g->window=through; }
+                else name_it(g,e->for_var,one,stands);
+                rounds(g,e,scope,dead); g->loop_mark=outer; leave(g,mark); return unit();
+            }
             bool lends=e->by_ref && it->full && it->full->kind==TY_REF && !it->full->is_mut && !v.given;
             if (lends && generic(deref(g,v).type,"Map")) {  /* `&` to each key and its value, where they are */
                 if (*v.type=='&') v=pointed(g,v); else if (v.movable || !strpbrk(v.code,"(")) v=deref(g,v); else v=val(v.type,fmt(g,"(*%s)",local_at(g,v)));
@@ -5264,7 +5298,7 @@ static Value sorted(CG *g,Expr *e) {
     line(g,"if (%s && %s < %s) memcpy(%s + %s, %s + %s, (%s - %s) * sizeof(%s));",in,i,w,d,k,t,i,w,i,ct);
     g->indent--; line(g,"}");
     if (g->tasks) line(g,"--clack_half_done;");
-    line(g,"free(%s);",t);
+    line(g,"clack_free(%s);",t);
     return unit();
 }
 static Value expr_here(CG *g,Expr *e,Text want) {

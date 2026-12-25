@@ -5,6 +5,7 @@
  * Every name made here, and every name bound inside a closure, has a `'` and a number at its end. No program can write such a name, so
  * none can be mistaken for another; messages leave that part out (clack_plain_name). */
 #include "clack.h"
+#include "slice.h"
 
 static bool eq(const char *a,const char *b) { return a && b && !strcmp(a,b); }
 static bool one_of(const char *n,const char *const *list) { for (int i=0;n && list[i];i++) if (!strcmp(n,list[i])) return true; return false; }
@@ -244,12 +245,14 @@ void clack_closure_params(Arena *a,ModuleAst **m,int count) {
             (void)from;
         }
     }
+    for (int i=0;i<w.n;i++) clack_slice_stays(w.t[i].f,w.t[i].param,&w.t[i].stays,false);
     for (bool more=true;more;) {
         more=false;
         for (int i=0;i<w.flows;i++) if (w.t[w.flow[i].to].stays && !w.t[w.flow[i].from].stays) w.t[w.flow[i].from].stays=more=true;
         for (int i=0;i<w.n;i++) for (int k=0;w.t[i].of_trait && w.t[i].stays && k<w.n;k++)  /* an impl has it as the trait does */
             if (w.t[k].of_trait && !w.t[k].stays && w.t[k].param==w.t[i].param && eq(w.t[k].f->name,w.t[i].f->name)) w.t[k].stays=more=true;
     }
+    for (int i=0;i<w.n;i++) clack_slice_stays(w.t[i].f,w.t[i].param,&w.t[i].stays,true);
     for (int i=0;i<w.n;i++) {
         TypeExpr *t=w.t[i].at,*sig=w.t[i].sig; Item *it=w.t[i].f; if (w.t[i].stays) continue;
         if (t->kind==TY_PARAM) {
@@ -1877,14 +1880,16 @@ static bool expand_entry(const ClosureEnv *v,Expr *e) {
     x->cur=none;
     Elem looked={un(x,TOK_AMP,id(x,key),false),NULL,NULL};
     if (!value) value=!e->arg_count?fn(x,"%default",NULL):eq(e->method_name,"or_insert")?e->args[0]:apply(x,own_captures(x,e->args[0]),&looked,eq(e->method_name,"or_insert_with_key"),false);
-    run(x,method(x,id(x,map),"insert",un(x,TOK_AMP,id(x,key),false),value)); x->cur=cur;
+    Expr *put=method(x,id(x,map),"insert",un(x,TOK_AMP,id(x,key),false),value); run(x,put); x->cur=cur;
     Expr *some_there=NULL;
     if (change) {
         some_there=block(x); x->cur=some_there; let(x,slot,false,NULL,slot_of(x,map,key));
         Elem one={id(x,slot),NULL,NULL}; run(x,apply(x,change,&one,1,false)); x->cur=cur;
     }
-    run(x,when(x,un(x,TOK_BANG,method(x,id(x,map),"contains_key",un(x,TOK_AMP,id(x,key),false),NULL),false),none,some_there));
-    x->first.ahead->tail_expr=slot_of(x,map,key);
+    Expr *look=method(x,id(x,map),"contains_key",un(x,TOK_AMP,id(x,key),false),NULL),*place=slot_of(x,map,key);
+    if (!change) look->slot=put->slot=place->rhs->slot=slot;
+    run(x,when(x,un(x,TOK_BANG,look,false),none,some_there));
+    x->first.ahead->tail_expr=place;
     if (!x->failed) become(e,x->first.ahead);
     return true;
 }

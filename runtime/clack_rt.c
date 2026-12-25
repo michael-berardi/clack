@@ -29,6 +29,9 @@
  * Mac; on Linux the kernel says so while the program runs. Everywhere else it is plain C. */
 #include <stddef.h>
 #include <stdint.h>
+#if defined(__SSE2__) && !defined(CLACK_SHA_ONLY)
+#include <emmintrin.h>
+#endif
 
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
 #if defined(__APPLE__) || defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_SHA2)
@@ -345,16 +348,242 @@ static size_t size_mul(size_t a, size_t b) {
     return a * b;
 }
 
+/* ---- small blocks ----
+ * Most of what a program allocates is small and soon gone, and the system's malloc takes about as long for it as the work it is for.
+ * Blocks of up to HEAP_MOST bytes come from pages of 64 KB, each with blocks of one size. A page belongs to one thread, which takes from
+ * it and gives back to it without a lock; another thread leaves a block in the page's `sent` list. All pages lie in one range of
+ * addresses, so a pointer from malloc is known by not being in it: clack_free takes both, and what is larger is malloc's as before.
+ * An empty page serves for another size, or another thread. It is left out (all is malloc's) on Windows, under a sanitizer or a tool
+ * that watches malloc, and in a program with C of its own, which may give a block to free(). */
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define HEAP_OFF 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#define HEAP_OFF 1
+#endif
+#endif
+#if !defined(_WIN32) && !defined(HEAP_OFF) && defined(__GNUC__) && __SIZEOF_POINTER__ == 8
+#define HEAP_ON 1
+#include <pthread.h>
+#include <sys/mman.h>
+__attribute__((weak)) bool clack_heap_system = false;  /* a program with C of its own has another one */
+enum { HEAP_MOST = 1024, HEAP_SIZES = HEAP_MOST / 16 + 1, HEAP_PAGE = 65536, HEAP_HEAD = 128, HEAP_KEPT = 64 };
+#define HEAP_RANGE ((size_t)1 << 36)
+typedef struct HeapBlock { struct HeapBlock *next; } HeapBlock;
+typedef struct HeapPage {
+    HeapBlock *ready;                     /* only for the thread that has the page */
+    uint32_t used, size;                  /* blocks that are out, or in `sent`; bytes of each */
+    struct Heap *owner;                   /* atomic; NULL: its thread is gone */
+    char *fresh;                          /* from here on nothing was ever taken */
+    struct HeapPage *next, *prev;
+    bool full;                            /* is in the list `full` of its owner */
+    HeapBlock *sent __attribute__((aligned(64)));  /* atomic: what other threads gave back */
+} HeapPage;
+typedef struct Heap { HeapPage *page[HEAP_SIZES], *full[HEAP_SIZES], *full_end[HEAP_SIZES]; } Heap;
+static struct { char *base; size_t made; HeapPage *empty, *left; uint32_t kept; bool locked; } heap_all;
+static HeapPage heap_none;                /* stands where there is no page: it has nothing ready */
+static Heap heap_gone;                    /* of a thread that has ended */
+#define HEAP_NONE ((uintptr_t)1 << 63)    /* no address is in the range from here */
+static uintptr_t heap_base = HEAP_NONE;   /* atomic */
+static pthread_once_t heap_once = PTHREAD_ONCE_INIT;
+static pthread_key_t heap_key;
+#if defined(__APPLE__) && defined(__aarch64__)
+/* What pthread_getspecific does. heap_begin looks whether it does. */
+static inline Heap *heap_mine(void) { uintptr_t at; __asm__("mrs %0, tpidrro_el0" : "=r"(at)); return ((Heap **)at)[heap_key]; }
+#define heap_mine_is(h) ((void)0)
+#else
+static _Thread_local Heap *heap_here;
+#define heap_mine() heap_here
+#define heap_mine_is(h) (heap_here = (h))
+#endif
+static void heap_lock(void) { while (__atomic_test_and_set(&heap_all.locked, __ATOMIC_ACQUIRE)) sched_yield(); }
+static void heap_unlock(void) { __atomic_clear(&heap_all.locked, __ATOMIC_RELEASE); }
+static inline bool heap_has(const void *p) { return (uintptr_t)p - __atomic_load_n(&heap_base, __ATOMIC_RELAXED) < HEAP_RANGE; }
+static inline HeapPage *heap_page(const void *p) { return (HeapPage *)((uintptr_t)p & ~(uintptr_t)(HEAP_PAGE - 1)); }
+static void heap_out(HeapPage **first, HeapPage **last, HeapPage *p) {
+    if (p->prev) p->prev->next = p->next; else *first = p->next;
+    if (p->next) p->next->prev = p->prev; else if (last) *last = p->prev;
+    p->next = p->prev = NULL;
+}
+/* What other threads gave back is ready again. */
+static void heap_collect(HeapPage *p) {
+    HeapBlock *b = __atomic_load_n(&p->sent, __ATOMIC_RELAXED) ? __atomic_exchange_n(&p->sent, NULL, __ATOMIC_ACQUIRE) : NULL;
+    for (HeapBlock *next; b; b = next) { next = b->next; b->next = p->ready; p->ready = b; --p->used; }
+}
+static void heap_empty(HeapPage *p) {
+    heap_lock();
+    bool keep = heap_all.kept < HEAP_KEPT;
+    heap_all.kept += keep;
+    __atomic_store_n(&p->owner, NULL, __ATOMIC_RELAXED);
+    p->size = keep;
+    if (!keep) {  /* the memory goes back to the system: all but the head of the page */
+        size_t whole = (size_t)sysconf(_SC_PAGESIZE);
+#ifdef MADV_FREE
+        if (whole < HEAP_PAGE) madvise((char *)p + whole, HEAP_PAGE - whole, MADV_FREE);
+#else
+        if (whole < HEAP_PAGE) madvise((char *)p + whole, HEAP_PAGE - whole, MADV_DONTNEED);
+#endif
+    }
+    p->next = heap_all.empty; heap_all.empty = p;
+    heap_unlock();
+}
+static void heap_end(void *of) {
+    Heap *h = of;
+    if (h == &heap_gone) return;
+    pthread_setspecific(heap_key, &heap_gone); heap_mine_is(&heap_gone);
+    for (int c = 1; c < HEAP_SIZES; ++c) for (int k = 0; k < 2; ++k) for (HeapPage *p = k ? h->full[c] : h->page[c], *next; p && p != &heap_none; p = next) {
+        next = p->next; p->next = p->prev = NULL; p->full = false;
+        heap_collect(p);
+        if (!p->used) { heap_empty(p); continue; }
+        heap_lock();
+        __atomic_store_n(&p->owner, NULL, __ATOMIC_RELEASE);
+        p->next = heap_all.left; heap_all.left = p;
+        heap_unlock();
+    }
+    free(h);
+}
+static void heap_begin(void) {
+    static const char *const watched[] = {"CLACK_SYSTEM_MALLOC", "MallocStackLogging", "MallocStackLoggingNoCompact", "MallocScribble", "MallocGuardEdges", "MALLOC_CHECK_", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"};
+    if (pthread_key_create(&heap_key, heap_end)) return;
+    for (size_t i = 0; i < sizeof watched / sizeof *watched; ++i) if (getenv(watched[i])) return;
+    if (clack_heap_system) return;
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (pthread_setspecific(heap_key, &heap_gone) || heap_mine() != &heap_gone || pthread_setspecific(heap_key, NULL) || heap_mine()) return;
+#endif
+    int how = MAP_PRIVATE | MAP_ANON;
+#ifdef MAP_NORESERVE
+    how |= MAP_NORESERVE;
+#endif
+    char *at = mmap(NULL, HEAP_RANGE + HEAP_PAGE, PROT_READ | PROT_WRITE, how, -1, 0);
+    if (at == MAP_FAILED) return;
+    heap_all.base = (char *)(((uintptr_t)at + HEAP_PAGE - 1) & ~(uintptr_t)(HEAP_PAGE - 1));
+    pthread_atfork(heap_lock, heap_unlock, heap_unlock);
+    __atomic_store_n(&heap_base, (uintptr_t)heap_all.base, __ATOMIC_RELEASE);
+}
+static void heap_ready(HeapPage *p) {  /* some that were never taken: not all at once, so that memory is only used when it is needed */
+    size_t n = 4096 / p->size; char *end = (char *)p + HEAP_PAGE;
+    if (n < 4) n = 4;
+    HeapBlock *first = NULL, **last = &first;
+    for (; n && (size_t)(end - p->fresh) >= p->size; --n, p->fresh += p->size) { HeapBlock *b = (HeapBlock *)(void *)p->fresh; *last = b; last = &b->next; }
+    *last = p->ready; p->ready = first;
+}
+/* A page of this size for this thread: one that a thread left, an empty one, or a new one. */
+static HeapPage *heap_get(Heap *h, uint32_t size) {
+    heap_lock();
+    HeapPage *p = NULL;
+    int seen = 0;
+    for (HeapPage **at = &heap_all.left; *at && seen < 16; ++seen) {
+        HeapPage *l = *at;
+        if (l->size == size) { *at = l->next; p = l; __atomic_store_n(&p->owner, h, __ATOMIC_RELAXED); break; }
+        at = &l->next;
+    }
+    if (p) { heap_unlock(); p->next = p->prev = NULL; heap_collect(p); return p; }
+    if ((p = heap_all.empty)) { heap_all.empty = p->next; heap_all.kept -= p->size; }
+    else if (heap_all.made < HEAP_RANGE / HEAP_PAGE) p = (HeapPage *)(void *)(heap_all.base + HEAP_PAGE * heap_all.made++);
+    heap_unlock();
+    if (!p) return NULL;
+    *p = (HeapPage){.size = size, .owner = h, .fresh = (char *)p + HEAP_HEAD};
+    return p;
+}
+static __attribute__((noinline)) void *heap_more(size_t n) {
+    pthread_once(&heap_once, heap_begin);
+    Heap *h = __atomic_load_n(&heap_base, __ATOMIC_ACQUIRE) == HEAP_NONE ? &heap_gone : heap_mine();
+    if (h == &heap_gone) return malloc(n);
+    if (!h) {
+        h = malloc(sizeof *h);
+        if (!h) return NULL;
+        memset(h, 0, sizeof *h);
+        for (int c = 0; c < HEAP_SIZES; ++c) h->page[c] = &heap_none;
+        if (pthread_setspecific(heap_key, h)) { free(h); return malloc(n); }
+        heap_mine_is(h);
+    }
+    size_t c = (n + 15) / 16;
+    HeapPage *p = h->page[c];
+    for (;;) {
+        if (p == &heap_none) {
+            for (int i = 0; i < 8 && (p = h->full[c]); ++i) {  /* full ones that other threads gave something back to */
+                heap_out(&h->full[c], &h->full_end[c], p);
+                heap_collect(p);
+                if (p->ready) { p->full = false; break; }
+                p->prev = h->full_end[c]; if (p->prev) p->prev->next = p; else h->full[c] = p;
+                h->full_end[c] = p; p = NULL;
+            }
+            if (!p) p = heap_get(h, (uint32_t)c * 16);
+            if (!p) return malloc(n);
+            h->page[c] = p;
+        }
+        heap_collect(p);
+        if (!p->ready) heap_ready(p);
+        if (p->ready) break;
+        HeapPage *next = p->next;
+        heap_out(&h->page[c], NULL, p);
+        p->full = true;
+        p->prev = h->full_end[c]; if (p->prev) p->prev->next = p; else h->full[c] = p;
+        h->full_end[c] = p;
+        if (!next) h->page[c] = &heap_none;
+        p = h->page[c];
+    }
+    HeapBlock *b = p->ready;
+    p->ready = b->next; ++p->used;
+    return b;
+}
+static inline void *heap_alloc(size_t n) {
+    if (n > HEAP_MOST) return malloc(n);
+    Heap *h = __atomic_load_n(&heap_base, __ATOMIC_RELAXED) == HEAP_NONE ? NULL : heap_mine();
+    if (CLACK_UNLIKELY(!h || !n)) return heap_more(n ? n : 1);
+    HeapPage *p = h->page[(n + 15) / 16];
+    if (CLACK_UNLIKELY(!p) || CLACK_UNLIKELY(!p->ready)) return heap_more(n);
+    HeapBlock *b = p->ready;
+    p->ready = b->next; ++p->used;
+    return b;
+}
+static __attribute__((noinline)) void heap_rare(HeapPage *p) {  /* the last block of a page, or the first of a full one */
+    Heap *h = heap_mine(); size_t c = p->size / 16;
+    if (p->full) {
+        heap_out(&h->full[c], &h->full_end[c], p); p->full = false;
+        HeapPage *at = h->page[c];  /* second: the first one is in use */
+        if (at == &heap_none) h->page[c] = p;
+        else { p->prev = at; p->next = at->next; if (at->next) at->next->prev = p; at->next = p; }
+    }
+    if (!p->used && p->prev) { heap_out(&h->page[c], NULL, p); heap_empty(p); }
+}
+static inline void heap_free(void *ptr) {
+    if (!heap_has(ptr)) { free(ptr); return; }
+    HeapPage *p = heap_page(ptr); HeapBlock *b = ptr;
+    if (CLACK_UNLIKELY(__atomic_load_n(&p->owner, __ATOMIC_RELAXED) != heap_mine())) {
+        HeapBlock *was = __atomic_load_n(&p->sent, __ATOMIC_RELAXED);
+        do b->next = was; while (!__atomic_compare_exchange_n(&p->sent, &was, b, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        return;
+    }
+    b->next = p->ready; p->ready = b;
+    --p->used;
+    if (CLACK_UNLIKELY(p->full) || CLACK_UNLIKELY(!p->used && p->prev)) heap_rare(p);  /* the first page of a size stays, empty or not */
+}
+static void *heap_realloc(void *ptr, size_t n) {
+    if (!ptr) return heap_alloc(n);
+    if (!heap_has(ptr)) return realloc(ptr, n);
+    size_t had = heap_page(ptr)->size;
+    if (n <= had && n * 2 > had) return ptr;
+    void *to = heap_alloc(n);
+    if (to) { memcpy(to, ptr, n < had ? n : had); heap_free(ptr); }
+    return to;
+}
+#else
+#define heap_alloc malloc
+#define heap_realloc realloc
+#define heap_free free
+#endif
+
 void *clack_realloc(void *ptr, size_t n) {
     REQUIRE(n <= PTRDIFF_MAX, "allocation too large");
-    void *p = realloc(ptr, n ? n : 1);
+    void *p = heap_realloc(ptr, n ? n : 1);
     if (CLACK_UNLIKELY(!p)) clack_fatal("out of memory");
     return p;
 }
 
 void *clack_alloc(size_t n) {
     REQUIRE(n <= PTRDIFF_MAX, "allocation too large");
-    void *p = malloc(n ? n : 1);
+    void *p = heap_alloc(n ? n : 1);
     if (CLACK_UNLIKELY(!p)) clack_fatal("out of memory");
     return p;
 }
@@ -362,12 +591,14 @@ void *clack_alloc(size_t n) {
 void *clack_calloc(size_t count, size_t size) {
     size_t n = size_mul(count, size);
     REQUIRE(n <= PTRDIFF_MAX, "allocation too large");
-    void *p = calloc(1, n ? n : 1);
+    void *p = n > 1024 ? calloc(1, n) : heap_alloc(n ? n : 1);
     if (CLACK_UNLIKELY(!p)) clack_fatal("out of memory");
+    if (n <= 1024) memset(p, 0, n);
     return p;
 }
 
-void clack_free(void *ptr) { free(ptr); }
+void clack_free(void *ptr) { heap_free(ptr); }
+#define free(p) clack_free(p)  /* from here on: also for what malloc gave */
 
 int64_t clack_pow_i64(int64_t a, uint64_t n, const char *file, int line) {
     int64_t r = 1;
@@ -1624,117 +1855,106 @@ static void drop_strings(ClackVec *v) {
     clack_vec_drop(v);
 }
 
-ClackVec clack_str_split(ClackString s, ClackString delim) {
-    ClackVec v = clack_vec_new(sizeof(ClackString));
-    size_t i = 0;
-    if (!delim.len) {
-        push_string(&v, clack_str_new());
-        while (i < s.len) {
-            uint32_t cp;
-            size_t n = utf8_read(s.data + i, s.len - i, &cp);
-            if (!n) n = 1;
-            push_string(&v, clack_str_slice(s, i, i + n));
-            i += n;
+/* A bit for each of the n (at most 64) bytes from p that is `c`. */
+static uint64_t bytes_like(const char *p, size_t n, char c) {
+    char some[64];
+    if (n < 64) { memset(some, 0, sizeof some); memcpy(some, p, n); p = some; }
+    uint64_t is = 0;
+#if defined(__ARM_NEON) && defined(__aarch64__) && !defined(__AARCH64EB__)
+    const uint8x16_t like = vdupq_n_u8((uint8_t)c), bit = vreinterpretq_u8_u64(vdupq_n_u64(UINT64_C(0x8040201008040201)));
+    const uint8_t *b = (const uint8_t *)p;
+    uint8x16_t x = vandq_u8(vceqq_u8(vld1q_u8(b), like), bit), y = vandq_u8(vceqq_u8(vld1q_u8(b + 16), like), bit);
+    uint8x16_t z = vandq_u8(vceqq_u8(vld1q_u8(b + 32), like), bit), w = vandq_u8(vceqq_u8(vld1q_u8(b + 48), like), bit);
+    x = vpaddq_u8(vpaddq_u8(x, y), vpaddq_u8(z, w));
+    is = vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(x, x)), 0);
+#elif defined(__SSE2__)
+    const __m128i like = _mm_set1_epi8(c);
+    for (int i = 0; i < 4; ++i)
+        is |= (uint64_t)(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(const void *)(p + 16 * i)), like)) << (16 * i);
+#else
+    for (int i = 0; i < 64; ++i) is |= (uint64_t)(p[i] == c) << i;
+#endif
+    return n < 64 ? is & ((UINT64_C(1) << n) - 1) : is;
+}
+ClackCut clack_cut(ClackString s, ClackString by) {
+    ClackCut c = {.at = s.data ? s.data : "", .by = by};
+    c.end = c.at + s.len; c.block = c.at;
+    if (by.len == 1 && s.len) c.found = bytes_like(c.block, s.len < 64 ? s.len : 64, by.data[0]);
+    return c;
+}
+ClackCut clack_cut_lines(ClackString s) { ClackCut c = clack_cut(s, CLACK_STR("\n", 1)); c.lines = true; return c; }
+bool clack_cut_further(ClackCut *c, ClackString *part) {
+    if (c->over) return false;
+    if (c->by.len == 1) {
+        while (!c->found && c->end - c->block > 64) {
+            c->block += 64;
+            size_t left = (size_t)(c->end - c->block);
+            c->found = bytes_like(c->block, left < 64 ? left : 64, c->by.data[0]);
         }
-        push_string(&v, clack_str_new());
-        return v;
+        if (c->found) {
+#ifdef __GNUC__
+            return clack_cut_next(c, part);
+#else
+            int k = 0; while (!(c->found >> k & 1)) ++k;
+            const char *from = c->at, *to = c->block + k;
+            c->found &= c->found - 1; c->at = to + 1;
+            *part = CLACK_STR((char *)from, (size_t)(to - from) - (c->lines && to > from && to[-1] == '\r'));
+            return true;
+#endif
+        }
+    } else if (c->by.len) {
+        size_t to = find_from(CLACK_STR((char *)c->at, (size_t)(c->end - c->at)), c->by, 0);
+        if (to != SIZE_MAX) { *part = CLACK_STR((char *)c->at, to); c->at += to + c->by.len; return true; }
+    } else if (!c->found) { c->found = 1; *part = CLACK_STR((char *)c->at, 0); return true; }  /* cut by nothing: each character, and nothing before and after them */
+    else if (c->at < c->end) {
+        uint32_t cp; size_t n = utf8_read(c->at, (size_t)(c->end - c->at), &cp);
+        *part = CLACK_STR((char *)c->at, n ? n : 1); c->at += part->len; return true;
     }
-    size_t j;
-    while ((j = find_from(s, delim, i)) != SIZE_MAX) {
-        push_string(&v, clack_str_slice(s, i, j));
-        i = j + delim.len;
-    }
-    push_string(&v, clack_str_slice(s, i, s.len));
+    c->over = true;
+    if (c->lines && c->at == c->end) return false;
+    *part = CLACK_STR((char *)c->at, (size_t)(c->end - c->at));
+    return true;
+}
+/* A list of the parts: each with bytes of its own, all in one block with the list (it is not to be changed then), or no bytes copied,
+ * where what they are cut from outlives them. */
+static ClackVec all_own(ClackCut c) {
+    ClackVec v = clack_vec_new(sizeof(ClackString));
+    for (ClackString part; clack_cut_next(&c, &part);) push_string(&v, part.len ? clack_str_from_len(part.data, part.len) : clack_str_new());
     return v;
 }
-
-static ClackVec packed(ClackString s, size_t parts, char **text) {
+static ClackVec all_parts(ClackCut c) {
+    ClackVec v = clack_vec_new(sizeof(ClackString));
+    for (ClackString part; clack_cut_next(&c, &part);) {
+        if (v.len >= v.cap) clack_vec_grow(&v, sizeof part);
+        ((ClackString *)(void *)v.data)[v.len++] = part;
+    }
+    return v;
+}
+static ClackVec all_packed(ClackString s, ClackCut c) {
+    size_t parts = 0;
+    ClackCut count = c;
+    for (ClackString part; clack_cut_next(&count, &part);) ++parts;
     ClackVec v = clack_vec_new(sizeof(ClackString));
     if (!parts) return v;
     size_t head = size_mul(parts, sizeof(ClackString));
     v.data = clack_alloc(size_add(size_add(head, s.len), 1));
     v.cap = parts;
-    *text = (char *)v.data + head;
-    if (s.len) memcpy(*text, s.data, s.len);
-    (*text)[s.len] = 0;
-    return v;
-}
-static void packed_part(ClackVec *v, char *text, size_t from, size_t to) {
-    text[to] = 0;
-    ((ClackString *)(void *)v->data)[v->len++] = (ClackString){text + from, to - from, 0};
-}
-ClackVec clack_str_split_packed(ClackString s, ClackString delim) {
-    if (!delim.len) return clack_str_split(s, delim);
-    size_t parts = 1, i = 0, j;
-    while ((j = find_from(s, delim, i)) != SIZE_MAX) { ++parts; i = j + delim.len; }
-    char *text = NULL;
-    ClackVec v = packed(s, parts, &text);
-    for (i = 0; (j = find_from(s, delim, i)) != SIZE_MAX; i = j + delim.len) packed_part(&v, text, i, j);
-    packed_part(&v, text, i, s.len);
-    return v;
-}
-ClackVec clack_str_lines_packed(ClackString s) {
-    size_t parts = 0, start = 0;
-    for (const char *at = s.data, *end = s.data + s.len; at < end; ++parts) {
-        at = memchr(at, '\n', (size_t)(end - at));
-        at = at ? at + 1 : end;
-    }
-    char *text = NULL;
-    ClackVec v = packed(s, parts, &text);
-    while (start < s.len) {
-        const char *nl = memchr(s.data + start, '\n', s.len - start);
-        size_t i = nl ? (size_t)(nl - s.data) : s.len;
-        packed_part(&v, text, start, nl && i > start && s.data[i - 1] == '\r' ? i - 1 : i);
-        start = i + 1;
+    char *text = (char *)v.data + head;
+    if (s.len) memcpy(text, s.data, s.len);
+    text[s.len] = 0;
+    for (ClackString part; clack_cut_next(&c, &part);) {
+        char *own = text + (part.data - s.data);
+        own[part.len] = 0;  /* over the first byte of what cut it off */
+        ((ClackString *)(void *)v.data)[v.len++] = (ClackString){own, part.len, 0};
     }
     return v;
 }
-/* The same, where what the parts are cut from outlives them: no bytes are copied. */
-static void part_of(ClackVec *v, ClackString s, size_t from, size_t to) {
-    if (v->len >= v->cap) clack_vec_grow(v, sizeof(ClackString));
-    ((ClackString *)(void *)v->data)[v->len++] = clack_str_part(s, from, to);
-}
-ClackVec clack_str_split_parts(ClackString s, ClackString delim) {
-    ClackVec v = clack_vec_new(sizeof(ClackString));
-    size_t i = 0;
-    if (!delim.len) {
-        part_of(&v, s, 0, 0);
-        while (i < s.len) {
-            uint32_t cp;
-            size_t n = utf8_read(s.data + i, s.len - i, &cp);
-            if (!n) n = 1;
-            part_of(&v, s, i, i + n);
-            i += n;
-        }
-        part_of(&v, s, s.len, s.len);
-        return v;
-    }
-    for (size_t j; (j = find_from(s, delim, i)) != SIZE_MAX; i = j + delim.len) part_of(&v, s, i, j);
-    part_of(&v, s, i, s.len);
-    return v;
-}
-ClackVec clack_str_lines_parts(ClackString s) {
-    ClackVec v = clack_vec_new(sizeof(ClackString));
-    for (size_t start = 0; start < s.len;) {
-        const char *nl = memchr(s.data + start, '\n', s.len - start);
-        size_t i = nl ? (size_t)(nl - s.data) : s.len;
-        part_of(&v, s, start, nl && i > start && s.data[i - 1] == '\r' ? i - 1 : i);
-        start = i + 1;
-    }
-    return v;
-}
-ClackVec clack_str_lines(ClackString s) {
-    ClackVec v = clack_vec_new(sizeof(ClackString));
-    size_t start = 0;
-    for (size_t i = 0; i < s.len; ++i) {
-        if (s.data[i] != '\n') continue;
-        size_t end = i > start && s.data[i - 1] == '\r' ? i - 1 : i;
-        push_string(&v, clack_str_slice(s, start, end));
-        start = i + 1;
-    }
-    if (start < s.len) push_string(&v, clack_str_slice(s, start, s.len));
-    return v;
-}
+ClackVec clack_str_split(ClackString s, ClackString delim) { return all_own(clack_cut(s, delim)); }
+ClackVec clack_str_lines(ClackString s) { return all_own(clack_cut_lines(s)); }
+ClackVec clack_str_split_parts(ClackString s, ClackString delim) { return all_parts(clack_cut(s, delim)); }
+ClackVec clack_str_lines_parts(ClackString s) { return all_parts(clack_cut_lines(s)); }
+ClackVec clack_str_split_packed(ClackString s, ClackString delim) { return delim.len && s.len ? all_packed(s, clack_cut(s, delim)) : clack_str_split(s, delim); }
+ClackVec clack_str_lines_packed(ClackString s) { return all_packed(s, clack_cut_lines(s)); }
 
 ClackString clack_str_join(ClackVec parts, ClackString sep) {
     REQUIRE(!parts.len || parts.elem_size == sizeof(ClackString), "expected vector of strings");
@@ -1755,30 +1975,32 @@ ClackVec clack_str_to_bytes(ClackString s) {
     return v;
 }
 
-/* ---- OS-entropy-seeded SipHash-1-3 (HashDoS-proof O(1) map indexing), as in Rust's and Python's maps ---- */
-static uint64_t g_sip_k0 = 0, g_sip_k1 = 0;
+/* ---- The hash of maps ----
+ * Multiplies the words of the key with a secret that the system gives each run, as wyhash does and Go's maps do: who chooses the keys
+ * does not know which of them meet, and a short key takes a few nanoseconds. Nothing depends on the order it gives: maps keep theirs. */
+static uint64_t g_hash_key[4];
 #ifdef CLACK_OS_WINDOWS
-static volatile LONG g_sip_ready = 0;
+static volatile LONG g_hash_ready = 0;
 #else
-static atomic_int g_sip_ready = 0;  /* 1: a thread is making the seed */
+static atomic_int g_hash_ready = 0;  /* 1: a thread is making the seed */
 #endif
 
-static void sip_init_seed(void) {
+static void hash_make_key(void) {
 #ifdef CLACK_OS_WINDOWS
-    if (InterlockedCompareExchange(&g_sip_ready, 0, 0) == 2) return;
-    if (InterlockedCompareExchange(&g_sip_ready, 1, 0) != 0) {
-        while (InterlockedCompareExchange(&g_sip_ready, 0, 0) != 2) Sleep(0);
+    if (InterlockedCompareExchange(&g_hash_ready, 0, 0) == 2) return;
+    if (InterlockedCompareExchange(&g_hash_ready, 1, 0) != 0) {
+        while (InterlockedCompareExchange(&g_hash_ready, 0, 0) != 2) Sleep(0);
         return;
     }
 #else
-    if (CLACK_LIKELY(atomic_load_explicit(&g_sip_ready, memory_order_acquire) == 2)) return;
+    if (CLACK_LIKELY(atomic_load_explicit(&g_hash_ready, memory_order_acquire) == 2)) return;
     int none = 0;
-    if (!atomic_compare_exchange_strong(&g_sip_ready, &none, 1)) {
-        while (atomic_load_explicit(&g_sip_ready, memory_order_acquire) != 2) sched_yield();
+    if (!atomic_compare_exchange_strong(&g_hash_ready, &none, 1)) {
+        while (atomic_load_explicit(&g_hash_ready, memory_order_acquire) != 2) sched_yield();
         return;
     }
 #endif
-    uint64_t keys[2] = {0, 0};
+    uint64_t keys[4] = {0};
 #if defined(__APPLE__)
     arc4random_buf(keys, sizeof keys);
 #elif defined(__linux__)
@@ -1793,151 +2015,202 @@ static void sip_init_seed(void) {
     keys[0] = (uint64_t)(uintptr_t)&keys ^ (uint64_t)time(NULL);
     keys[1] = keys[0] * UINT64_C(0x9e3779b97f4a7c15) ^ UINT64_C(0xbf58476d1ce4e5b9);
 #endif
-    g_sip_k0 = keys[0];
-    g_sip_k1 = keys[1];
+    for (int i = 0; i < 4; ++i) {  /* odd, so none is 0; what the system did not give is made of the others */
+        if (!keys[i]) keys[i] = (keys[(i + 3) % 4] ^ (uint64_t)i) * UINT64_C(0xbf58476d1ce4e5b9) ^ keys[0] >> 29;
+        g_hash_key[i] = keys[i] | 1;
+    }
 #ifdef CLACK_OS_WINDOWS
-    InterlockedExchange(&g_sip_ready, 2);
+    InterlockedExchange(&g_hash_ready, 2);
 #else
-    atomic_store_explicit(&g_sip_ready, 2, memory_order_release);
+    atomic_store_explicit(&g_hash_ready, 2, memory_order_release);
 #endif
 }
 
-static inline uint64_t sip_rotl(uint64_t x, int b) { return (x << b) | (x >> (64 - b)); }
-
-#define SIPROUND do { \
-    v0 += v1; v1 = sip_rotl(v1, 13); v1 ^= v0; v0 = sip_rotl(v0, 32); \
-    v2 += v3; v3 = sip_rotl(v3, 16); v3 ^= v2; \
-    v0 += v3; v3 = sip_rotl(v3, 21); v3 ^= v0; \
-    v2 += v1; v1 = sip_rotl(v1, 17); v1 ^= v2; v2 = sip_rotl(v2, 32); \
-} while (0)
-
-static uint64_t siphash13(const uint8_t *in, size_t len) {
-#ifdef CLACK_OS_WINDOWS
-    if (CLACK_UNLIKELY(InterlockedCompareExchange(&g_sip_ready, 0, 0) != 2)) sip_init_seed();
+/* Both halves of a 128-bit product, together. */
+static inline uint64_t hash_mix(uint64_t a, uint64_t b) {
+#ifdef __SIZEOF_INT128__
+    unsigned __int128 r = (unsigned __int128)a * b;
+    return (uint64_t)r ^ (uint64_t)(r >> 64);
 #else
-    if (CLACK_UNLIKELY(atomic_load_explicit(&g_sip_ready, memory_order_acquire) != 2)) sip_init_seed();
+    uint64_t al = (uint32_t)a, ah = a >> 32, bl = (uint32_t)b, bh = b >> 32;
+    uint64_t ll = al * bl, lh = al * bh, hl = ah * bl, mid = (ll >> 32) + (uint32_t)lh + (uint32_t)hl;
+    return ((mid << 32) | (uint32_t)ll) ^ (ah * bh + (lh >> 32) + (hl >> 32) + (mid >> 32));
 #endif
-    uint64_t v0 = UINT64_C(0x736f6d6570736575) ^ g_sip_k0;
-    uint64_t v1 = UINT64_C(0x646f72616e646f6d) ^ g_sip_k1;
-    uint64_t v2 = UINT64_C(0x6c7967656e657261) ^ g_sip_k0;
-    uint64_t v3 = UINT64_C(0x7465646279746573) ^ g_sip_k1;
-    uint64_t b = ((uint64_t)len) << 56;
-    const uint8_t *end = in + (len & ~(size_t)7);
-    for (; in != end; in += 8) {
-        uint64_t m;
-        memcpy(&m, in, 8);
-        v3 ^= m;
-        SIPROUND;
-        v0 ^= m;
-    }
-    switch (len & 7) {
-    case 7: b |= ((uint64_t)in[6]) << 48; /* fallthrough */
-    case 6: b |= ((uint64_t)in[5]) << 40; /* fallthrough */
-    case 5: b |= ((uint64_t)in[4]) << 32; /* fallthrough */
-    case 4: b |= ((uint64_t)in[3]) << 24; /* fallthrough */
-    case 3: b |= ((uint64_t)in[2]) << 16; /* fallthrough */
-    case 2: b |= ((uint64_t)in[1]) << 8;  /* fallthrough */
-    case 1: b |= ((uint64_t)in[0]); break;
-    default: break;
-    }
-    v3 ^= b;
-    SIPROUND;
-    v0 ^= b;
-    v2 ^= 0xff;
-    SIPROUND; SIPROUND; SIPROUND;
-    return v0 ^ v1 ^ v2 ^ v3;
 }
+static inline uint64_t hash_8(const uint8_t *p) { uint64_t x; memcpy(&x, p, 8); return x; }
+static inline uint64_t hash_4(const uint8_t *p) { uint32_t x; memcpy(&x, p, 4); return x; }
+static inline void hash_begin(void) {
+#ifdef CLACK_OS_WINDOWS
+    if (CLACK_UNLIKELY(InterlockedCompareExchange(&g_hash_ready, 0, 0) != 2)) hash_make_key();
+#else
+    if (CLACK_UNLIKELY(atomic_load_explicit(&g_hash_ready, memory_order_acquire) != 2)) hash_make_key();
+#endif
+}
+uint64_t clack_hash_bytes(const void *at, size_t n) {
+    const uint8_t *p = at;
+    hash_begin();
+    uint64_t a = 0, b = 0, h = g_hash_key[0];
+    if (n <= 16) {
+        if (n >= 8) { a = hash_8(p); b = hash_8(p + n - 8); }
+        else if (n >= 4) { a = hash_4(p); b = hash_4(p + n - 4); }
+        else if (n) a = (uint64_t)p[0] << 16 | (uint64_t)p[n >> 1] << 8 | p[n - 1];
+    } else {
+        size_t left = n;
+        if (left > 48) {
+            uint64_t h1 = h, h2 = h;
+            for (; left > 48; left -= 48, p += 48) {
+                h = hash_mix(hash_8(p) ^ g_hash_key[1], hash_8(p + 8) ^ h);
+                h1 = hash_mix(hash_8(p + 16) ^ g_hash_key[2], hash_8(p + 24) ^ h1);
+                h2 = hash_mix(hash_8(p + 32) ^ g_hash_key[3], hash_8(p + 40) ^ h2);
+            }
+            h ^= h1 ^ h2;
+        }
+        for (; left > 16; left -= 16, p += 16) h = hash_mix(hash_8(p) ^ g_hash_key[1], hash_8(p + 8) ^ h);
+        a = hash_8(p + left - 16); b = hash_8(p + left - 8);
+    }
+    return hash_mix(g_hash_key[2] ^ n, hash_mix(a ^ g_hash_key[1], b ^ h) ^ g_hash_key[3]);
+}
+uint64_t clack_hash_num(uint64_t n) { hash_begin(); return hash_mix(hash_mix(n ^ g_hash_key[1], g_hash_key[0]) ^ g_hash_key[3], g_hash_key[2]); }
+static inline uint64_t map_hash(ClackString key) { return clack_hash_bytes(key.data, key.len); }
 
-/* An entry's key and value share one block, so adding one is one allocation. */
+/* An entry's key and value share one block, in the entry itself if there is room: adding one is one allocation or none. */
 #define MAP_HASH_THRESHOLD 8u
-#define MAP_LOW UINT64_C(0xffffffff)
-
-static inline uint64_t map_hash(ClackString key) { return siphash13((const uint8_t *)key.data, key.len); }
-
-uint64_t clack_hash_bytes(const void *p, size_t n) { return siphash13(p, n); }
-
-static void map_index_add(ClackMap *m, uint64_t hash, size_t entry) {
-    size_t mask = m->index_cap - 1, pos = (size_t)hash & mask;
-    while (m->index[pos]) pos = (pos + 1) & mask;
-    m->index[pos] = (hash & ~MAP_LOW) | (uint64_t)(entry + 1);
+/* ---- the index of a map ----
+ * One look at a word tells for eight slots at once which may have the key and whether one is empty, where the search ends. These words
+ * are small next to the entries, so for most maps they stay in the processor's cache, and a key that is not there
+ * is known without a look at anything else. The hash is keyed and good in every bit: a byte of it, and others for the place. */
+#define SLOT_LOW UINT64_C(0x0101010101010101)
+#define SLOT_HIGH UINT64_C(0x8080808080808080)
+enum { SLOT_GONE = 1 };  /* its entry was removed, and a search goes on past it */
+static inline uint64_t slot_tag(uint64_t hash) { uint64_t t = hash >> 56; return t < 2 ? t + 2 : t; }
+static inline uint64_t slots_like(uint64_t word, uint64_t tag) { word ^= tag * SLOT_LOW; return (word - SLOT_LOW) & ~word & SLOT_HIGH; }  /* the lowest is right, those above may not be */
+static inline size_t slot_first(uint64_t found) {
+#if defined(__GNUC__)
+    return (size_t)__builtin_ctzll(found) >> 3;
+#else
+    size_t n = 0; while (!(found & 0x80)) { found >>= 8; ++n; } return n;
+#endif
 }
+static inline uint32_t *slot_entries(const ClackMap *m) { return (uint32_t *)(void *)(m->index + m->index_cap / 8); }
+static inline void slot_mark(ClackMap *m, size_t slot, uint64_t tag) {
+    uint64_t *word = m->index + slot / 8; unsigned at = (unsigned)(slot % 8) * 8;
+    *word = (*word & ~(UINT64_C(0xff) << at)) | tag << at;
+}
+/* An empty slot for a key that is not in the map. */
+static inline size_t slot_free(const ClackMap *m, uint64_t hash) {
+    size_t mask = m->index_cap / 8 - 1, g = (size_t)hash & mask;
+    for (uint64_t none;; g = (g + 1) & mask) if ((none = slots_like(m->index[g], 0))) return g * 8 + slot_first(none);
+}
+static inline void map_index_add(ClackMap *m, uint64_t hash, size_t entry) {
+    size_t slot = slot_free(m, hash);
+    slot_mark(m, slot, slot_tag(hash)); slot_entries(m)[slot] = (uint32_t)entry;
+}
+
+/* Where the key begins in the block, and whether the block is in the entry. */
+static inline size_t map_head(const ClackMap *m) { return (m->val_size + 7) & ~(size_t)7; }
+static inline bool map_here(const ClackMap *m, size_t key_len) { return key_len < 32 && map_head(m) + key_len < 32; }
+/* The entry was moved: what was in it is now elsewhere. */
+static inline void map_moved(const ClackMap *m, ClackMapEntry *e) {
+    if (e->key.data && map_here(m, e->key.len)) { e->val = e->here; e->key.data = (char *)e->here + map_head(m); }
+}
+static inline void map_entry_free(const ClackMap *m, ClackMapEntry *e) { if (e->key.data && !map_here(m, e->key.len)) free(e->val); }
 
 /* Close the gaps that removed entries left, and make an index for `room` entries. */
 static void map_rebuild(ClackMap *m, size_t room) {
     size_t kept = 0;
-    for (size_t i = 0; i < m->used; ++i) if (m->entries[i].key.data) m->entries[kept++] = m->entries[i];
+    if (m->used != m->len) for (size_t i = 0; i < m->used; ++i) if (m->entries[i].key.data) { m->entries[kept] = m->entries[i]; map_moved(m, &m->entries[kept++]); }
+    if (m->used == m->len) kept = m->used;
     m->used = kept;
     free(m->index);
     m->index = NULL;
     m->index_cap = 0;
     if (room <= MAP_HASH_THRESHOLD) return;
-    REQUIRE(room < (size_t)(MAP_LOW / 4), "map too large");
+    REQUIRE(room < UINT32_MAX / 2, "map too large");
     size_t cap = 32;
-    while (cap < room * 2) cap *= 2;
-    m->index = clack_calloc(cap, sizeof *m->index);
-    m->index_cap = cap;
+    while (cap / 8 * 7 <= room) cap *= 2;
+    m->index = clack_alloc(cap * 5);
+    memset(m->index, 0, cap);
+    m->index_cap = cap; m->gone = 0;
     for (size_t i = 0; i < kept; ++i) map_index_add(m, map_hash(m->entries[i].key), i);
 }
 
 ClackMap clack_map_new(size_t val_size) {
-    ClackMap m = {NULL, 0, 0, val_size, NULL, 0, 0, false, false};
+    ClackMap m = {.val_size = val_size};
     return m;
 }
 
-/* The place in the index of the entry with this key, or of the empty slot where it would go. */
-static size_t map_slot(const ClackMap *m, ClackString key, uint64_t hash) {
-    size_t mask = m->index_cap - 1, pos = (size_t)hash & mask;
-    for (uint64_t at; (at = m->index[pos]); pos = (pos + 1) & mask)
-        if (!((at ^ hash) & ~MAP_LOW) && clack_str_eq(key, m->entries[(at & MAP_LOW) - 1].key)) break;
-    return pos;
-}
-
 #define MAP_NONE SIZE_MAX
+/* A key is mostly short: without a call then. */
+static inline bool same_bytes(const char *a, const char *b, size_t n) {
+    const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
+    if (n > 16) return !memcmp(a, b, n);
+    if (n >= 8) return !((hash_8(x) ^ hash_8(y)) | (hash_8(x + n - 8) ^ hash_8(y + n - 8)));
+    if (n >= 4) return !((hash_4(x) ^ hash_4(y)) | (hash_4(x + n - 4) ^ hash_4(y + n - 4)));
+    return !n || (x[0] == y[0] && x[n >> 1] == y[n >> 1] && x[n - 1] == y[n - 1]);
+}
+/* The slot of the entry with this key, or MAP_NONE. */
+static inline size_t map_slot(const ClackMap *m, ClackString key, uint64_t hash) {
+    size_t mask = m->index_cap / 8 - 1, g = (size_t)hash & mask;
+    uint64_t tag = slot_tag(hash);
+    for (;; g = (g + 1) & mask) {
+        uint64_t word = m->index[g];
+        for (uint64_t may = slots_like(word, tag); may; may &= may - 1) {
+            size_t slot = g * 8 + slot_first(may);
+            const ClackString *own = &m->entries[slot_entries(m)[slot]].key;
+            if (key.len == own->len && same_bytes(key.data, own->data, key.len)) return slot;
+        }
+        if (slots_like(word, 0)) return MAP_NONE;
+    }
+}
 static size_t map_index(const ClackMap *m, ClackString key) {
     if (!m->index) {
         for (size_t i = 0; i < m->used; ++i)
             if (m->entries[i].key.len == key.len && m->entries[i].key.data && clack_str_eq(key, m->entries[i].key)) return i;
         return MAP_NONE;
     }
-    uint64_t at = m->index[map_slot(m, key, map_hash(key))];
-    return at ? (size_t)(at & MAP_LOW) - 1 : MAP_NONE;
+    size_t slot = map_slot(m, key, map_hash(key));
+    return slot == MAP_NONE ? MAP_NONE : slot_entries(m)[slot];
 }
 
-static int map_entry_order(const void *a, const void *b) {
-    return clack_str_cmp(((const ClackMapEntry *)a)->key, ((const ClackMapEntry *)b)->key);
+static void *map_add(ClackMap *m, ClackString key, const void *val, uint64_t hash) {
+    /* The block is made before anything moves: key and value may be in this map. */
+    ClackMapEntry made = {.key = {NULL, key.len, 0}};
+    size_t head = map_head(m);
+    char *block = map_here(m, key.len) ? (char *)made.here : clack_alloc(size_add(size_add(head, key.len), 1));
+    if (m->val_size) memcpy(block, val, m->val_size);
+    if (key.len) memcpy(block + head, key.data, key.len);
+    block[head + key.len] = 0;
+    made.val = block; made.key.data = key.data = block + head;
+    /* Seven of eight slots not empty: make the index again, larger if they are really in use. */
+    if (m->index ? m->len + m->gone >= m->index_cap / 8 * 7 : m->used >= MAP_HASH_THRESHOLD) {
+        map_rebuild(m, size_mul(m->len + 1, 2));
+        if (m->index && !hash) hash = map_hash(key);
+    }
+    const ClackMapEntry *had = m->entries;
+    m->entries = grow_array(m->entries, &m->cap, size_add(m->used, 1), sizeof *m->entries);
+    if (m->entries != had) for (size_t k = 0; k < m->used; ++k) map_moved(m, &m->entries[k]);
+    size_t entry = m->used++;
+    m->entries[entry] = made; map_moved(m, &m->entries[entry]);
+    ++m->len;
+    if (CLACK_UNLIKELY(m->sorted) && !m->dirty && entry && clack_str_cmp(m->entries[entry - 1].key, key) > 0) m->dirty = true;
+    if (m->index) map_index_add(m, hash, entry);
+    return m->entries[entry].val;
 }
 void clack_map_set_raw(ClackMap *m, ClackString key, const void *val) {
     uint64_t hash = 0;
-    size_t slot = 0, i = MAP_NONE;
+    size_t i = MAP_NONE;
     if (m->index) {
         hash = map_hash(key);
-        slot = map_slot(m, key, hash);
-        if (m->index[slot]) i = (size_t)(m->index[slot] & MAP_LOW) - 1;
+        size_t slot = map_slot(m, key, hash);
+        if (slot != MAP_NONE) i = slot_entries(m)[slot];
     } else i = map_index(m, key);
     if (i != MAP_NONE) {
         if (m->val_size) memmove(m->entries[i].val, val, m->val_size);
         return;
     }
-    size_t head = (m->val_size + 15) & ~(size_t)15;
-    char *block = clack_alloc(size_add(size_add(head, key.len), 1));
-    if (m->val_size) memcpy(block, val, m->val_size);
-    if (key.len) memcpy(block + head, key.data, key.len);
-    block[head + key.len] = 0;
-    /* More than half the index in use, removed ones included: make it again, larger if they are really there. */
-    if (m->index ? m->used * 2 >= m->index_cap : m->used >= MAP_HASH_THRESHOLD) {
-        map_rebuild(m, size_mul(m->len + 1, 2));
-        if (m->index && !hash) hash = map_hash(key);
-        slot = MAP_NONE;
-    }
-    m->entries = grow_array(m->entries, &m->cap, size_add(m->used, 1), sizeof *m->entries);
-    size_t entry = m->used++;
-    m->entries[entry] = (ClackMapEntry){{block + head, key.len, 0}, block};
-    ++m->len;
-    if (CLACK_UNLIKELY(m->sorted) && !m->dirty && entry && clack_str_cmp(m->entries[entry - 1].key, key) > 0) m->dirty = true;
-    if (!m->index) return;
-    if (slot == MAP_NONE) map_index_add(m, hash, entry);
-    else m->index[slot] = (hash & ~MAP_LOW) | (uint64_t)(entry + 1);
+    map_add(m, key, val, hash);
 }
+void *clack_map_add_raw(ClackMap *m, ClackString key, const void *val) { return map_add(m, key, val, m->index ? map_hash(key) : 0); }
 
 void *clack_map_get_raw(ClackMap *m, ClackString key) {
     size_t i = map_index(m, key);
@@ -1949,18 +2222,15 @@ bool clack_map_contains(ClackMap *m, ClackString key) { return map_index(m, key)
 bool clack_map_remove(ClackMap *m, ClackString key) {
     size_t i;
     if (m->index) {
-        size_t mask = m->index_cap - 1, hole = map_slot(m, key, map_hash(key));
-        if (!m->index[hole]) return false;
-        i = (size_t)(m->index[hole] & MAP_LOW) - 1;
-        /* Move back what was pushed on past the slot that is now free, so no search stops short. */
-        for (size_t at = (hole + 1) & mask; m->index[at]; at = (at + 1) & mask) {
-            size_t home = (size_t)map_hash(m->entries[(m->index[at] & MAP_LOW) - 1].key) & mask;
-            if (((at - home) & mask) >= ((at - hole) & mask)) { m->index[hole] = m->index[at]; hole = at; }
-        }
-        m->index[hole] = 0;
+        size_t slot = map_slot(m, key, map_hash(key));
+        if (slot == MAP_NONE) return false;
+        i = slot_entries(m)[slot];
+        bool ends = slots_like(m->index[slot / 8], 0) != 0;  /* every search that came here ended here */
+        slot_mark(m, slot, ends ? 0 : SLOT_GONE);
+        m->gone += !ends;
     } else if ((i = map_index(m, key)) == MAP_NONE) return false;
-    free(m->entries[i].val);
-    m->entries[i] = (ClackMapEntry){{NULL, 0, 0}, NULL};
+    map_entry_free(m, &m->entries[i]);
+    m->entries[i] = (ClackMapEntry){{NULL, 0, 0}, NULL, {0}};
     --m->len;
     while (m->used && !m->entries[m->used - 1].key.data) --m->used;
     if (m->used > 32 && m->used > m->len * 2) map_rebuild(m, m->len * 2);
@@ -1976,7 +2246,7 @@ ClackVec clack_map_keys(ClackMap *m) {
 
 void clack_map_drop(ClackMap *m) {
     if (!m) return;
-    for (size_t i = 0; i < m->used; ++i) free(m->entries[i].val);
+    for (size_t i = 0; i < m->used; ++i) map_entry_free(m, &m->entries[i]);
     free(m->entries);
     free(m->index);
     m->entries = NULL;
@@ -2987,18 +3257,24 @@ ClackVec clack_map_order(const ClackMap *m) {
 }
 /* A map whose keys stay in order, as those of a serde_json object do: new ones go to their place. */
 void clack_map_sort(ClackMap *m) {
+    const ClackMapEntry *last = NULL;
     m->sorted = true;
     bool sorted = true;
     size_t n = 0;
     for (size_t i = 0; i < m->used; ++i) if (m->entries[i].key.data) {
-        if (n && sorted) sorted = clack_str_cmp(m->entries[n - 1].key, m->entries[i].key) < 0;
-        m->entries[n++] = m->entries[i];
+        if (last && sorted) sorted = clack_str_cmp(last->key, m->entries[i].key) < 0;
+        last = &m->entries[i]; ++n;
+    }
+    if (n == m->used && sorted) { m->dirty = false; return; }
+    m->dirty = true;
+    ClackMapEntry **order = clack_jw_sorted(m), *all = order ? clack_alloc(size_mul(m->cap, sizeof *all)) : NULL;
+    if (order) {  /* what is in an entry cannot be compared while the entries move */
+        for (size_t i = 0; i < n; ++i) { all[i] = *order[i]; map_moved(m, &all[i]); }
+        free(order); free(m->entries); m->entries = all;
     }
     m->dirty = false;
-    if (n == m->used && sorted) return;
-    if (!sorted) qsort(m->entries, n, sizeof *m->entries, map_entry_order);
     m->used = n;
-    if (m->index) map_rebuild(m, m->index_cap / 2);
+    if (m->index) map_rebuild(m, m->len);
 }
 
 /* The next name on a way like `/a/b~1c/0`, which starts with a slash; as a place in a list too, or a number no list has. */

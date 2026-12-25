@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "clack_rt.h"
+#define free(p) clack_free(p)  /* what comes from clack_alloc is not always malloc's */
 
 #define LIT(s) ((ClackString){(s), sizeof(s) - 1, 0})
 

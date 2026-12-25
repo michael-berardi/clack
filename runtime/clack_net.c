@@ -8,6 +8,7 @@
 #endif
 #endif
 #include "clack_rt.h"
+#define free(p) clack_free(p)  /* what comes from clack_alloc is not always malloc's */
 
 #ifndef CLACK_OS_WINDOWS
 #include <arpa/inet.h>

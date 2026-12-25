@@ -3558,8 +3558,9 @@ impl<T: Ord> Sorted__<&T> for T { fn after__(&self, k: &&T) -> Ordering { Ord::c
 impl<T: PartialEq> Keyed__<T> for T { fn is__(&self, k: &T) -> bool { *k == *self } }
 impl<T: PartialEq> Keyed__<&T> for T { fn is__(&self, k: &&T) -> bool { **k == *self } }
 impl<T: PartialEq> Keyed__<Arc<T>> for T { fn is__(&self, k: &Arc<T>) -> bool { k.v[0] == *self } }
-// Keys and values stand in the order they were put in; what is removed is replaced by the last one. `index` finds the place of a key.
-pub struct HashMap<K, V> { keys: Vec<K>, vals: Vec<V>, sums: Vec<u64>, index: Vec<usize> }
+// Keys and values stand in the order they were put in; what is removed is replaced by the last one. `index` finds the place of a key: its place + 1,
+// and above that the upper half of its hash, so that a look at the wrong key is rare and most looks need nothing else.
+pub struct HashMap<K, V> { keys: Vec<K>, vals: Vec<V>, sums: Vec<u64>, index: Vec<u64> }
 
 impl<K, V> HashMap<K, V> {
     pub fn new() -> HashMap<K, V> { HashMap { keys: Vec::new(), vals: Vec::new(), sums: Vec::new(), index: Vec::new() } }
@@ -3578,7 +3579,7 @@ impl<K, V> HashMap<K, V> {
         loop {
             let i = self.index[at];
             if i == 0 { return (0, at); }
-            if self.sums[i - 1] == sum && k.is__(&self.keys[i - 1]) { return (i, at); }
+            if (i ^ sum) >> 32 == 0 { let i = (i & 0xffffffff) as usize; if k.is__(&self.keys[i - 1]) { return (i, at); } }
             at = (at + 1) & mask;
         }
     }
@@ -3587,12 +3588,13 @@ impl<K, V> HashMap<K, V> {
         let mut n = if self.index.len() == 0 { 8 } else { self.index.len() };
         while (self.keys.len() + 1) * 4 > n * 3 { n *= 2; }
         if n == self.index.len() { return; }
-        let mut index: Vec<usize> = Vec::with_capacity(n);
+        if n > 0x100000000 { panic!("the map is too large"); }
+        let mut index: Vec<u64> = Vec::with_capacity(n);
         for _ in 0..n { index.push(0); }
         for i in 0..self.sums.len() {
             let mut at = self.sums[i] as usize & (n - 1);
             while index[at] != 0 { at = (at + 1) & (n - 1); }
-            index[at] = i + 1;
+            index[at] = (self.sums[i] >> 32 << 32) | (i as u64 + 1);
         }
         self.index = index;
     }
@@ -3602,7 +3604,7 @@ impl<K, V> HashMap<K, V> {
         let mut at = sum as usize & mask;
         while self.index[at] != 0 { at = (at + 1) & mask; }
         self.keys.push(k); self.vals.push(v); self.sums.push(sum);
-        self.index[at] = self.keys.len();
+        self.index[at] = (sum >> 32 << 32) | self.keys.len() as u64;
         self.keys.len() - 1
     }
     pub fn insert(&mut self, k: K, v: V) -> Option<V> {
@@ -3615,10 +3617,10 @@ impl<K, V> HashMap<K, V> {
     fn cut__(&mut self, i: usize) -> (K, V) {
         let mask = self.index.len() - 1;
         let mut hole = self.sums[i] as usize & mask;
-        while self.index[hole] != i + 1 { hole = (hole + 1) & mask; }
+        while self.index[hole] & 0xffffffff != i as u64 + 1 { hole = (hole + 1) & mask; }
         let mut at = (hole + 1) & mask;
         while self.index[at] != 0 {  // what follows moves up, so that no gap is left before it
-            let home = self.sums[self.index[at] - 1] as usize & mask;
+            let home = self.sums[(self.index[at] & 0xffffffff) as usize - 1] as usize & mask;
             if (at.wrapping_sub(home) & mask) >= (at.wrapping_sub(hole) & mask) { self.index[hole] = self.index[at]; hole = at; }
             at = (at + 1) & mask;
         }
@@ -3626,8 +3628,8 @@ impl<K, V> HashMap<K, V> {
         let last = self.keys.len() - 1;
         if i != last {
             let mut at = self.sums[last] as usize & mask;
-            while self.index[at] != last + 1 { at = (at + 1) & mask; }
-            self.index[at] = i + 1;
+            while self.index[at] & 0xffffffff != last as u64 + 1 { at = (at + 1) & mask; }
+            self.index[at] = (self.sums[last] >> 32 << 32) | (i as u64 + 1);
         }
         self.sums.swap_remove(i);
         (self.keys.swap_remove(i), self.vals.swap_remove(i))
@@ -3640,7 +3642,7 @@ impl<K, V> HashMap<K, V> {
     pub fn remove<Q: Keyed__<K>>(&mut self, k: &Q) -> Option<V> { let i = self.place__(k); if i > 0 { let (_, v) = self.cut__(i - 1); Some(v) } else { None } }
     pub fn remove_entry<Q: Keyed__<K>>(&mut self, k: &Q) -> Option<(K, V)> { let i = self.place__(k); if i > 0 { Some(self.cut__(i - 1)) } else { None } }
     fn add_entered__(&mut self, k: K, v: V, sum: u64) -> usize { self.add__(k, v, sum) }  /* the key of an entry: entry() lent it to the map already */
-    pub fn entry(&mut self, k: K) -> Entry<K, V> { let i = self.place__(&k); if i > 0 { Entry::Occupied(OccupiedEntry { m: self, i: i - 1 }) } else { Entry::Vacant(VacantEntry { m: self, k: k }) } }
+    pub fn entry(&mut self, k: K) -> Entry<K, V> { let sum = k.hash_of__(); let i = if self.index.len() == 0 { 0 } else { let (i, _) = self.find__(&k, sum); i }; if i > 0 { Entry::Occupied(OccupiedEntry { m: self, i: i - 1 }) } else { Entry::Vacant(VacantEntry { m: self, k: k, sum: sum }) } }
     pub fn iter(&self) -> Pairs<K, V> { Pairs { keys: &self.keys, vals: &self.vals, i: 0, end: self.keys.len() } }
     pub fn iter_mut(&mut self) -> PairsMut<K, V> { PairsMut { keys: &self.keys, vals: &mut self.vals, i: 0, end: self.keys.len() } }
     pub fn keys(&self) -> Each<K> { Each { v: &self.keys, i: 0, end: self.keys.len() } }
@@ -3687,21 +3689,21 @@ impl<K, V> OccupiedEntry<K, V> {
     pub fn remove(self) -> V { let (_, v) = self.m.cut__(self.i); v }
     pub fn remove_entry(self) -> (K, V) { self.m.cut__(self.i) }
 }
-pub struct VacantEntry<K, V> { m: &mut HashMap<K, V>, k: K }
+pub struct VacantEntry<K, V> { m: &mut HashMap<K, V>, k: K, sum: u64 }
 //@name std::collections::hash_map::VacantEntry VacantEntry
 impl<K, V> VacantEntry<K, V> {
     pub fn key(&self) -> &K { &self.k }
     pub fn into_key(self) -> K { self.k }
-    pub fn insert(self, v: V) -> &mut V { let VacantEntry { m, k } = self; let sum = k.hash_of__(); let at = m.add__(k, v, sum); &mut m.vals[at] }
-    pub fn insert_entry(self, v: V) -> OccupiedEntry<K, V> { let VacantEntry { m, k } = self; let sum = k.hash_of__(); let at = m.add__(k, v, sum); OccupiedEntry { m: m, i: at } }
+    pub fn insert(self, v: V) -> &mut V { let VacantEntry { m, k, sum } = self; let at = m.add__(k, v, sum); &mut m.vals[at] }
+    pub fn insert_entry(self, v: V) -> OccupiedEntry<K, V> { let VacantEntry { m, k, sum } = self; let at = m.add__(k, v, sum); OccupiedEntry { m: m, i: at } }
 }
 pub enum Entry<K, V> { Occupied(OccupiedEntry<K, V>), Vacant(VacantEntry<K, V>) }
 //@name std::collections::hash_map::Entry Entry
 impl<K, V> Entry<K, V> {
     pub fn key(&self) -> &K { match self { Entry::Occupied(e) => e.key(), Entry::Vacant(e) => e.key() } }
     pub fn or_insert(self, v: V) -> &mut V { match self { Entry::Occupied(e) => e.into_mut(), Entry::Vacant(e) => e.insert(v) } }
-    pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { match self { Entry::Occupied(e) => e.into_mut(), Entry::Vacant(e) => { let VacantEntry { m, k } = e; let sum = k.hash_of__(); let at = m.add_entered__(k, f(), sum); &mut m.vals[at] } } }
-    pub fn or_insert_with_key<F: FnMut(&K) -> V>(self, f: F) -> &mut V { match self { Entry::Occupied(e) => e.into_mut(), Entry::Vacant(e) => { let VacantEntry { m, k } = e; let sum = k.hash_of__(); let v = f(&k); let at = m.add_entered__(k, v, sum); &mut m.vals[at] } } }
+    pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { match self { Entry::Occupied(e) => e.into_mut(), Entry::Vacant(e) => { let VacantEntry { m, k, sum } = e; let at = m.add_entered__(k, f(), sum); &mut m.vals[at] } } }
+    pub fn or_insert_with_key<F: FnMut(&K) -> V>(self, f: F) -> &mut V { match self { Entry::Occupied(e) => e.into_mut(), Entry::Vacant(e) => { let VacantEntry { m, k, sum } = e; let v = f(&k); let at = m.add_entered__(k, v, sum); &mut m.vals[at] } } }
     pub fn or_default(self) -> &mut V { match self { Entry::Occupied(e) => e.into_mut(), Entry::Vacant(e) => e.insert(Default::default()) } }
     pub fn and_modify<F: FnMut(&mut V)>(self, f: F) -> Entry<K, V> { match self { Entry::Occupied(mut e) => { f(e.get_mut()); Entry::Occupied(e) } Entry::Vacant(e) => Entry::Vacant(e) } }
     pub fn insert_entry(self, v: V) -> OccupiedEntry<K, V> { match self { Entry::Occupied(mut e) => { e.insert(v); e } Entry::Vacant(e) => e.insert_entry(v) } }

@@ -424,6 +424,7 @@ typedef struct Param {
 /* What an arm of join! or select! uses of the function around it, and how: 0 looks at it, 1 changes it, 2 takes it. `path`: the part of it. */
 typedef struct ArmUse { const char *name, *path; int how; bool copied; struct ArmUse *next; } ArmUse;
 struct Expr {
+    const char *slot;   /* `map.entry(k).or_insert(v)`: its look for the key, its insert and its use of the place have the same one, and look once */
     ExprKind kind;
     Span span;
     /* Yes or no, one bit each: there are more than a million of these in a large program. What each is for is said at the name. */
@@ -439,6 +440,7 @@ struct Expr {
     bool was_method : 1;        /* `x.f(a)` written as `f(&mut x, a)`: a may still look at x */
     bool looked_at : 1;  /* a shared `&` is expected here, and the type checker does not know what it is given */
     bool range_inclusive : 1;
+    bool streamed : 1;  /* code generation: a loop goes over these parts of a text, and needs no list of them */
     bool packed : 1;    /* code generation: the strings of this list are kept in one block with it */
     bool reversed : 1;  /* `(a..b).rev()`: what a loop goes through from the end */
     bool unwritten : 1;        /* a call of `deref` or `index` that the program did not write: what it is called on lasts as long as in `&x` */

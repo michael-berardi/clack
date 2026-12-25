@@ -31,6 +31,7 @@ bool clack_slice_new_use(const SourceSet *ss, Span at);
 void clack_slice_effects(const SourceSet *ss, SemaProgram *p, unsigned *effects, bool done);
 void clack_slice_stops(const SemaProgram *p, bool *stops, bool *aborts, bool done);
 bool clack_slice_facts(const Item *fn, unsigned char *keeps, unsigned char *gives, bool done);  /* false: nothing is known of it */
+void clack_slice_stays(const Item *fn, int param, bool *stays, bool done);
 void clack_slice_places(const SemaProgram *p);          /* before views.h goes over the program */
 void clack_slice_comes(const Item *fn, const unsigned char *texts, int what);
 void clack_slice_viewed(const SemaProgram *p);

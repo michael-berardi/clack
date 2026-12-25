@@ -23,7 +23,7 @@ typedef enum { E_FN, E_TYPE, E_TRAIT, E_IMPL, E_MOD, E_FILE_MOD, E_USE, E_CONST,
 enum { WHOLE=1, GENERIC=2, UNBUILT=4, OF_TRAIT=8, TRAIT_IMPL=16, HAS_BODY=32, FACTS=64, STORES=128, STOPS=256, SPECIAL=512, GLOB=1024, RENAMES=4096, PROMISES=8192 };
 /* Plain numbers throughout: the index is this memory, written to a file. Names are places in `text`. */
 typedef struct { uint32_t kind,flags; int32_t file,parent; uint32_t name; uint32_t start,end,line,col; uint32_t open,open_line,open_col,close,close_line,close_col;
-    uint64_t key,head,body; uint32_t defines,define_count,says,say_count,does,do_count; uint32_t facts,params,effects; uint32_t gives_to,gives_count; } Entry;
+    uint64_t key,head,body; uint32_t defines,define_count,says,say_count,does,do_count; uint32_t facts,params,effects; uint32_t gives_to,gives_count; uint64_t stays; } Entry;
 typedef struct { uint32_t path; int32_t mod; int64_t mtime,size,inode; uint32_t first,count,memory; uint64_t hash; } Filed;
 typedef struct { uint32_t entry,place; uint32_t bits; } Mark;     /* a text that a function lets come to a place of an item */
 typedef struct { uint32_t kind,name,there; } Outside;
@@ -40,6 +40,7 @@ typedef struct {
 static Index was,now;      /* the index as it was read; the one that is being made */
 static char index_file[4096];
 static int64_t begun;             /* a file that was written after this may not be the one that was read */
+#define broken_at() (getenv("CLACK_SLICE_SHOW") && fprintf(stderr,"  not understood: slice.c:%d\n",__LINE__))
 static bool broken;               /* something is not understood: nothing is kept, and all is checked */
 static void *grown(void *v,int n,int *cap,size_t each) {
     if (n<*cap) return v;
@@ -152,7 +153,7 @@ static int container(Split *s,int e,int from,int open,uint32_t inherits) {
     it->open=s->t[open].span.end; it->head=head_hash(s,from,open+1); uint32_t n,at=names_in(s,from,open,&n);
     it=&s->x->entries.v[e]; it->says=at; it->say_count=n; it->open_line=s->t[open].span.line; it->open_col=s->t[open].span.col+1;
     int end=items(s,open+1,e,inherits,TOK_RBRACE); it=&s->x->entries.v[e];
-    if (s->t[end].kind!=TOK_RBRACE) { broken=true; return end; }
+    if (s->t[end].kind!=TOK_RBRACE) { broken_at(); broken=true; return end; }
     it->close=s->t[end].span.start; it->close_line=s->t[end].span.line; it->close_col=s->t[end].span.col; it->end=s->t[end].span.end;
     return end+1;
 }
@@ -163,10 +164,10 @@ static int one_item(Split *s,int i,int parent,uint32_t inherits) {
     int from=i; uint32_t flags=inherits; const Token *t=s->t;
     while (t[i].kind==TOK_HASH) {
         int k=i+1; bool inner=t[k].kind==TOK_BANG; if (inner) k++;
-        if (inner) { int e=entry_new(s,E_INNER,parent,i); i=past(s,k); leaf(s,e,from,i); if (is_word(&t[k+1],"cfg")) broken=true; return i; }
+        if (inner) { int e=entry_new(s,E_INNER,parent,i); i=past(s,k); leaf(s,e,from,i); if (is_word(&t[k+1],"cfg")) broken_at(),broken=true; return i; }
         if (is_word(&t[k+1],"cfg") && t[k+2].kind==TOK_LPAREN) { int at=k+3; if (!clack_cfg_holds(t,&at)) flags|=UNBUILT; }
         if (is_word(&t[k+1],"cfg_attr")) for (int q=k+3,to=past(s,k);q<to;q++) {
-            if (is_word(&t[q],"path") && t[q+1].kind==TOK_EQ) broken=true;
+            if (is_word(&t[q],"path") && t[q+1].kind==TOK_EQ) broken_at(),broken=true;
             if (is_word(&t[q],"total") || is_word(&t[q],"never_panics") || is_word(&t[q],"pure")) flags|=WHOLE|SPECIAL|PROMISES;
         }
         static const char *const whole[]={"total","never_panics","pure","unconfined","test","bench","no_mangle","swaps","export_name","macro_export","tokio","link_section","path",NULL};
@@ -198,7 +199,7 @@ static int one_item(Split *s,int i,int parent,uint32_t inherits) {
         leaf(s,e,from,to); return to;
     }
     if (k==TOK_FN) {
-        int e=entry_new(s,E_FN,parent,from); if (!token_word(&t[i+1])) { broken=true; return s->n-1; }
+        int e=entry_new(s,E_FN,parent,from); if (!token_word(&t[i+1])) { broken_at(); broken=true; return s->n-1; }
         defines(s,e,&t[i+1]); if (t[i+2].kind==TOK_LT) { flags|=WHOLE; for (int q=i+3,deep=1;q<s->n && deep>0;q++) { if (t[q].kind==TOK_LT) deep++; else if (t[q].kind==TOK_GT) deep--; else if (t[q].kind==TOK_SHR) deep-=2; else if (t[q].kind!=TOK_LABEL && t[q].kind!=TOK_COMMA && t[q].kind!=TOK_COLON && t[q].kind!=TOK_PLUS) flags|=GENERIC; else if (t[q].kind==TOK_EOF) break; } if (!(flags&GENERIC) && !(inherits&WHOLE)) flags&=~(uint32_t)WHOLE; }
         if (is_const || is_extern) flags|=WHOLE;
         int q=i+2;
@@ -211,7 +212,7 @@ static int one_item(Split *s,int i,int parent,uint32_t inherits) {
         s->own.n=0; s->in_body=false;
         uint32_t n,at=names_in(s,from,q,&n); Entry *it=&s->x->entries.v[e]; it->says=at; it->say_count=n; it->head=head_hash(s,from,q); it->flags=flags;
         if (t[q].kind==TOK_SEMI) { ends(s,e,q+1); return q+1; }
-        if (t[q].kind!=TOK_LBRACE) { broken=true; return q; }
+        if (t[q].kind!=TOK_LBRACE) { broken_at(); broken=true; return q; }
         s->in_body=true; int to=past(s,q); at=names_in(s,q,to,&n); s->in_body=false; s->own.n=0; it=&s->x->entries.v[e]; it->does=at; it->do_count=n; it->flags|=HAS_BODY; it->body=head_hash(s,q,to);
         it->open=t[q].span.start; it->open_line=t[q].span.line; it->open_col=t[q].span.col; ends(s,e,to); return to;
     }
@@ -233,7 +234,7 @@ static int one_item(Split *s,int i,int parent,uint32_t inherits) {
     }
     if (k==TOK_IMPL || k==TOK_TRAIT) {
         int open=i; bool of=false; while (t[open].kind!=TOK_LBRACE && t[open].kind!=TOK_EOF && t[open].kind!=TOK_SEMI) { if (t[open].kind==TOK_FOR && t[open+1].kind!=TOK_LT) of=true; open=t[open].kind==TOK_LPAREN || t[open].kind==TOK_LBRACKET?past(s,open):open+1; }
-        if (t[open].kind!=TOK_LBRACE) { broken=true; return s->n-1; }
+        if (t[open].kind!=TOK_LBRACE) { broken_at(); broken=true; return s->n-1; }
         int e=entry_new(s,k==TOK_IMPL?E_IMPL:E_TRAIT,parent,from); uint32_t down=flags&UNBUILT;
         if (k==TOK_TRAIT) { defines(s,e,&t[i+1]); down|=WHOLE|GENERIC|OF_TRAIT; }
         else {
@@ -260,7 +261,7 @@ static int one_item(Split *s,int i,int parent,uint32_t inherits) {
         while (t[q].kind!=TOK_SEMI && t[q].kind!=TOK_EOF) q=t[q].kind==TOK_LPAREN || t[q].kind==TOK_LBRACKET || t[q].kind==TOK_LBRACE?past(s,q):q+1;
         leaf(s,e,from,q+1); return q+1;
     }
-    broken=true; return s->n-1;
+    broken_at(),broken=true; return s->n-1;
 }
 static int items(Split *s,int i,int parent,uint32_t inherits,TokenKind close) {
     while (!broken && i<s->n && s->t[i].kind!=TOK_EOF && s->t[i].kind!=close) {
@@ -277,7 +278,7 @@ static void keys(Index *x,const Filed *f) {
         Entry *e=&x->entries.v[i]; uint64_t h=e->parent<0?file:x->entries.v[e->parent].key; h=mix(h,&e->kind,4);
         if (e->kind==E_IMPL || e->kind==E_USE || e->kind==E_CALL || e->kind==E_INNER || e->kind==E_EXTERN) h=mix(h,&e->head,8); else { const char *n=str(x,e->name); h=mix(h,n,strlen(n)); }
         uint32_t at=(uint32_t)h&(SLOTS-1),steps=0; while (mark[at]==round && taken[at]!=h && ++steps<SLOTS) at=(at+1)&(SLOTS-1);
-        if (steps>=SLOTS) { broken=true; return; }
+        if (steps>=SLOTS) { broken_at(); broken=true; return; }
         if (mark[at]!=round) { mark[at]=round; taken[at]=h; number[at]=0; }
         uint32_t nth=number[at]++; e->key=mix(h,&nth,4);
     }
@@ -296,8 +297,8 @@ static bool look_at(const char *path,Filed *f) {
 }
 static int split(Index *x,const SourceFile *sf,const TokenList *tokens) {
     Filed f={.path=text_add(x,sf->path,strlen(sf->path)),.mod=NONE,.first=(uint32_t)x->entries.n,.memory=sf->in_memory,.hash=mix(5,sf->data,sf->len)};
-    if (!sf->in_memory && !look_at(sf->path,&f)) broken=true;
-    if (tokens->included) broken=true;  /* `include!` */
+    if (!sf->in_memory && !look_at(sf->path,&f)) broken_at(),broken=true;
+    if (tokens->included) broken_at(),broken=true;  /* `include!` */
     PUSH(x->files,f); int id=x->files.n-1;
     Split s={.x=x,.t=tokens->items,.n=tokens->count,.file=id}; items(&s,0,NONE,0,TOK_EOF); free(s.own.v);
     x->files.v[id].count=(uint32_t)x->entries.n-f.first; if (!broken) keys(x,&x->files.v[id]);
@@ -326,7 +327,7 @@ static int entry_at(const Index *x,int file,uint32_t start) {
 void clack_slice_module(const SourceSet *ss,Span at,int file_id) {
     (void)ss; if (clack_slice!=SLICE_LEARN || broken) return;
     int in=filed_as(at.file_id),of=filed_as(file_id); if (in<0 || of<0) return;
-    int e=entry_at(&now,in,at.start); if (e<0) { broken=true; return; }
+    int e=entry_at(&now,in,at.start); if (e<0) { broken_at(); broken=true; return; }
     now.files.v[of].mod=e;
 }
 static uint32_t of_env(const char *name);
@@ -362,7 +363,7 @@ static bool index_read(Index *x,const char *path) {
 #else
     data=clack_read_file_all(path,&len); if (!data || len<=sizeof(Head)) { free(data); return false; }
 #endif
-    *x=(Index){.map=data,.map_len=len}; memcpy(&x->h,data,sizeof(Head)); size_t at=aligned(sizeof(Head)); bool ok=!memcmp(x->h.magic,"CLSLICE2",8);
+    *x=(Index){.map=data,.map_len=len}; memcpy(&x->h,data,sizeof(Head)); size_t at=aligned(sizeof(Head)); bool ok=!memcmp(x->h.magic,"CLSLICE3",8);
 #define X(p) if (ok) { size_t n=(size_t)x->h.p*sizeof(*x->p.v); ok=n<=len && at<=len-n; if (ok) { x->p.v=(void *)(data+at); x->p.n=(int)x->h.p; at=aligned(at+n); } }
     PARTS(X)
 #undef X
@@ -371,7 +372,7 @@ static bool index_read(Index *x,const char *path) {
     return ok;
 }
 static void index_write(Index *x,const char *path) {
-    memcpy(x->h.magic,"CLSLICE2",8); x->h.names=(uint32_t)x->names; x->h.name_cap=(uint32_t)x->slot_cap; x->h.written=begun;
+    memcpy(x->h.magic,"CLSLICE3",8); x->h.names=(uint32_t)x->names; x->h.name_cap=(uint32_t)x->slot_cap; x->h.written=begun;
     size_t len=aligned(sizeof(Head));
 #define X(p) x->h.p=(uint32_t)x->p.n; len=aligned(len+(size_t)x->p.n*sizeof(*x->p.v));
     PARTS(X)
@@ -539,7 +540,7 @@ static void put(TokenList *out,TokenKind k,Span at) {
 }
 bool clack_slice_lex(Arena *arena,SourceSet *ss,int file_id,bool rust,TokenList *out,DiagList *diags) {
     SourceFile sf=ss->files[file_id]; if (clack_slice!=SLICE_PART || !ours(&sf)) return false;
-    int id=file_of(&now,sf.path); if (id<0) { broken=true; return false; }
+    int id=file_of(&now,sf.path); if (id<0) { broken_at(); broken=true; return false; }
     file_is(file_id,id); *out=(TokenList){0}; Filed *f=&now.files.v[id]; int open=NONE;
 #define CLOSE(until) while (open>=0 && now.entries.v[open].end<=(until)) { Entry *c=&now.entries.v[open]; put(out,TOK_RBRACE,(Span){file_id,c->close,c->end,c->close_line,c->close_col}); open=c->parent; }
     for (uint32_t i=f->first;i<f->first+f->count;i++) {
@@ -583,18 +584,18 @@ void clack_slice_effects(const SourceSet *ss,SemaProgram *p,unsigned *effects,bo
         int e=entry_of(p->all_fns[i]); if (e<0) continue;
         Entry *x=&now.entries.v[e]; bool known=clack_slice==SLICE_PART && !checked[e];
         if (!done) { if (known) effects[i]|=x->effects; }
-        else if (!known) { if (clack_slice==SLICE_PART && before[e]>=0 && (effects[i]&~x->effects) && now.h.aborts&2) broken=true; x->effects=effects[i]; }
+        else if (!known) { if (clack_slice==SLICE_PART && before[e]>=0 && (effects[i]&~x->effects) && now.h.aborts&2) broken_at(),broken=true; x->effects=effects[i]; }
     }
 }
 void clack_slice_stops(const SemaProgram *p,bool *stops,bool *aborts,bool done) {
     if (clack_slice==SLICE_OFF || broken) return;
     if (!done && clack_slice==SLICE_PART) *aborts|=now.h.aborts&1;
-    if (done && *aborts) { if (clack_slice==SLICE_PART && !(now.h.aborts&1)) broken=true; now.h.aborts|=1; }
+    if (done && *aborts) { if (clack_slice==SLICE_PART && !(now.h.aborts&1)) broken_at(),broken=true; now.h.aborts|=1; }
     for (int i=0;stops && i<p->fn_count;i++) {
         int e=entry_of(p->all_fns[i]); if (e<0) continue;
         Entry *x=&now.entries.v[e];
         if (!done) { if (clack_slice==SLICE_PART && (x->flags&STOPS)) stops[i]=true; }
-        else if (stops[i]) { if (clack_slice==SLICE_PART && !(x->flags&STOPS) && before[e]>=0) broken=true; x->flags|=STOPS; }
+        else if (stops[i]) { if (clack_slice==SLICE_PART && !(x->flags&STOPS) && before[e]>=0) broken_at(),broken=true; x->flags|=STOPS; }
     }
 }
 bool clack_slice_facts(const Item *fn,unsigned char *keeps,unsigned char *gives,bool done) {
@@ -605,13 +606,24 @@ bool clack_slice_facts(const Item *fn,unsigned char *keeps,unsigned char *gives,
     if (clack_slice==SLICE_PART && !checked[e]) return true;
     if (at) {
         bool more=false; for (size_t i=0;i<n;i++) more|=(gives[i]&~at[i])!=0; for (size_t i=0;i<n*n;i++) more|=(keeps[i]&~at[n+i])!=0;
-        if (more && clack_slice==SLICE_PART) { broken=true; return true; }  /* its callers were checked with less */
+        if (more && clack_slice==SLICE_PART) { broken_at(); broken=true; return true; }  /* its callers were checked with less */
         memcpy(at,gives,n); if (n) memcpy(at+n,keeps,n*n); return true;
     }
     x->facts=(uint32_t)now.facts.n; x->params=(uint32_t)n; x->flags|=FACTS;
     for (size_t i=0;i<n;i++) PUSH(now.facts,gives[i]);
     for (size_t i=0;i<n*n;i++) PUSH(now.facts,keeps[i]);
     return true;
+}
+/* Whether a closure stays with the function that gets it, or is written out where that is called: what the other functions do decides it. */
+void clack_slice_stays(const Item *fn,int param,bool *stays,bool done) {
+    if (clack_slice==SLICE_OFF || broken) return;
+    int e=fn->span.file_id<0?NONE:entry_at(&now,filed_as(fn->span.file_id),fn->span.start); if (e<0 || now.entries.v[e].kind!=E_FN) return;
+    Entry *x=&now.entries.v[e]; uint64_t known=UINT64_C(1)<<(2*(param&31)),is=known<<1;
+    if (param>31) { broken_at(); broken=true; return; }
+    if (clack_slice==SLICE_PART && (x->stays&known)) {
+        if (!checked[e]) *stays=(x->stays&is)!=0;
+        else if (done && *stays!=((x->stays&is)!=0)) broken_at(),broken=true;  /* its callers were checked with the other way */
+    } else if (done) x->stays|=known|(*stays?is:0);
 }
 /* Places that texts come to: what a function returns and is given, and the parts of a type, by their number in the item. */
 enum { LOOSE=0x40000000 };  /* of a copy for certain types: which one is not said */
@@ -680,7 +692,7 @@ void clack_slice_viewed(const SemaProgram *p) {
     (void)p; bool part=clack_slice==SLICE_PART;
     for (int i=0;i<spots.n && part;i++) {
         const Place *s=&spots.v[i]; if ((s->place&LOOSE) || before[s->entry]<0) continue;
-        if (*s->at!=s->had) { broken=true; return; }
+        if (*s->at!=s->had) { broken_at(); broken=true; return; }
     }
     if (given_marks.n) qsort(given_marks.v,(size_t)given_marks.n,sizeof(Given),by_giver);
     for (int i=0;part && i<now.entries.n;i++) if (checked[i]) { const Entry *e=&now.entries.v[i]; for (uint32_t k=e->gives_to;k<e->gives_to+e->gives_count;k++) PUSH(lost,now.marks.v[k]); }
@@ -693,7 +705,7 @@ void clack_slice_viewed(const SemaProgram *p) {
         for (uint32_t k=at;part && k<(uint32_t)now.marks.n;k++) {  /* the copies of a type are not told apart: something new for one of them may be new for all */
             Mark m=now.marks.v[k]; if (!(m.place&LOOSE) || before[m.entry]<0) continue;
             for (uint32_t q=0;q<at && m.bits;q++) if (now.marks.v[q].entry==m.entry && now.marks.v[q].place==m.place) m.bits&=~now.marks.v[q].bits;
-            if (m.bits) { broken=true; return; }
+            if (m.bits) { broken_at(); broken=true; return; }
         }
         e->gives_to=at; e->gives_count=(uint32_t)now.marks.n-at;
     }
@@ -702,12 +714,12 @@ void clack_slice_viewed(const SemaProgram *p) {
         const Entry *e=&now.entries.v[i];
         for (uint32_t k=e->gives_to;k<e->gives_to+e->gives_count;k++) for (int q=0;q<lost.n;q++) if (lost.v[q].entry==now.marks.v[k].entry && lost.v[q].place==now.marks.v[k].place) lost.v[q].bits&=~now.marks.v[k].bits;
     }
-    for (int q=0;q<lost.n;q++) if (lost.v[q].bits) { broken=true; return; }
+    for (int q=0;q<lost.n;q++) if (lost.v[q].bits) { broken_at(); broken=true; return; }
     if (spots.n) qsort(spots.v,(size_t)spots.n,sizeof(Place),by_entry);
     for (int i=0;i<spots.n;i++) { const Place *s=&spots.v[i]; if (*s->at && !(s->place&LOOSE) && (!part || before[s->entry]<0)) PUSH(now.places,((PlaceBits){s->entry,s->place,*s->at})); }
     for (int i=0;i<(p?p->fn_count:0);i++) {
         const Item *f=p->all_fns[i]; int e=entry_of(f); if (e<0 || !f->stores_texts || (part && !checked[e])) continue;
-        if (part && before[e]>=0 && !(now.entries.v[e].flags&STORES)) broken=true;
+        if (part && before[e]>=0 && !(now.entries.v[e].flags&STORES)) broken_at(),broken=true;
         now.entries.v[e].flags|=STORES;
     }
 }
@@ -751,7 +763,7 @@ static bool renewed(const bool *other,Arena *a) {
             Entry *e=&now.entries.v[i]; int at=(int)(e->key&(uint64_t)(cap-1)); while (by_key[at]>=0 && was.entries.v[by_key[at]].key!=e->key) at=(at+1)&(cap-1);
             if (by_key[at]<0) continue;
             const Entry *old=&was.entries.v[by_key[at]]; after[by_key[at]]=(int32_t)i;
-            e->facts=old->facts; e->params=old->params; e->effects=old->effects; e->flags|=old->flags&(FACTS|STORES|STOPS); e->gives_to=old->gives_to; e->gives_count=old->gives_count;
+            e->facts=old->facts; e->params=old->params; e->effects=old->effects; e->flags|=old->flags&(FACTS|STORES|STOPS); e->gives_to=old->gives_to; e->gives_count=old->gives_count; e->stays=old->stays;
         }
         free(by_key);
     }
@@ -809,12 +821,17 @@ static bool in_checked(int file_id,uint32_t at) {
     for (;e>=0;e=now.entries.v[e].parent) if (checked[e]) return true;
     return false;
 }
+static bool in_edited(int file_id,uint32_t at) {
+    Item it={.span={.file_id=file_id,.start=at}}; int e=entry_around(&it);
+    for (;e>=0;e=now.entries.v[e].parent) { const Entry *x=&now.entries.v[e],*o=before[e]>=0?&was.entries.v[before[e]]:NULL; if (!o || o->head!=x->head || o->body!=x->body) return true; }
+    return false;
+}
 /* A fault that is about a name the program has somewhere, but which was left out: true if it is to be looked at once more, with those. */
 bool clack_slice_more(const DiagList *d) {
     if (clack_slice!=SLICE_PART || broken) return false;
     bool more=false;
     for (int i=0;i<d->count;i++) for (int k=0;k<2;k++) {
-        const char *w=k?d->items[i].message:d->items[i].note; if (!w || (k && !(w=strchr(w,'\'')))) continue;
+        const char *w=k?d->items[i].message:d->items[i].note; if (!w || (!k && strchr(w,' ')) || (k && !(w=strchr(w,'\'')))) continue;
         size_t len=strlen(w); if (k) { const char *e=strchr(++w,'\''); if (!e) continue; len=(size_t)(e-w); }
         for (size_t e;len;len=len>e?len-e:0,w+=e) {
             for (e=0;e<len && (start_of_name((unsigned char)w[e]) || (e && w[e]>='0' && w[e]<='9'));) e++;
@@ -829,14 +846,21 @@ bool clack_slice_more(const DiagList *d) {
 }
 bool clack_slice_vouches(const DiagList *d,const SourceSet *ss) {
     (void)ss; if (clack_slice!=SLICE_PART || broken || !d->count) return false;
-    for (int i=0;i<d->count;i++) if (d->items[i].span.file_id<0 || !d->items[i].span.line || !in_checked(d->items[i].span.file_id,d->items[i].span.start)) return false;
+    for (int i=0;i<d->count;i++) {
+        const Diag *one=&d->items[i];
+        if (one->span.file_id<0 || !one->span.line || !in_checked(one->span.file_id,one->span.start)) return false;
+        /* In what was not edited itself, only a fault that follows from a head is sure: it may be about what was left out. */
+        static const char *const sure[]={"wrong number of arguments","undefined ","type mismatch: expected ","unknown field","unknown method"};
+        bool is=in_edited(one->span.file_id,one->span.start); for (size_t k=0;k<sizeof(sure)/sizeof(*sure) && !is;k++) is=!strncmp(one->message,sure[k],strlen(sure[k]));
+        if (!is) { if (getenv("CLACK_SLICE_SHOW")) fprintf(stderr,"  not sure: %s\n",one->message); return false; }
+    }
     return true;
 }
 bool clack_slice_end(const DiagList *d,const SourceSet *ss) {
     bool learn=clack_slice==SLICE_LEARN; if (clack_slice==SLICE_OFF) return true;
     if (d->count) return false;
     for (int i=0;i<ss->missing_count && learn;i++) clack_slice_outside("file",ss->missing[i],false);
-    if (learn) for (int i=0;i<now.entries.n;i++) { now.h.functions+=now.entries.v[i].kind==E_FN; if (now.entries.v[i].flags&PROMISES) now.h.aborts|=2; }
+    if (learn) for (int i=0;i<now.entries.n;i++) { now.h.functions+=now.entries.v[i].kind==E_FN && built(&now,i); if (now.entries.v[i].flags&PROMISES) now.h.aborts|=2; }
     if (!broken) index_write(&now,index_file); else remove(index_file);
     return !broken;
 }

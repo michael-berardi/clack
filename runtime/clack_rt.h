@@ -310,7 +310,7 @@ void *clack_array(size_t count, size_t width);
 void *clack_alloc(size_t n);
 void *clack_calloc(size_t count, size_t size);
 void *clack_realloc(void *ptr, size_t n);
-void clack_free(void *ptr);
+void clack_free(void *ptr);  /* also what malloc gave */
 
 /* ---- What several holders share ----
  * An `Arc` is a pointer to the value; the counts are before it, in the same block. All that hold it strongly have one of the weak ones together. */
@@ -408,7 +408,7 @@ static inline const char *clack_c_str(ClackCStr *c, ClackString s, const char *f
     return c->p;
 }
 static inline void clack_str_drop(ClackString *s) {
-    if (s->cap) free(s->data);
+    if (s->cap) clack_free(s->data);
     s->data = NULL;
     s->len = s->cap = 0;
 }
@@ -487,6 +487,23 @@ static inline ClackString clack_str_part(ClackString s, size_t from, size_t to) 
 ClackString clack_str_trimmed(ClackString s);
 ClackString clack_str_trimmed_start(ClackString s);
 ClackString clack_str_trimmed_end(ClackString s);
+/* `for part in s.split(..)` and `for line in s.lines()`: one part after the other, without a list. The cuts are looked for 64 bytes at a
+ * time, and `found` has a bit for each that is left of them. */
+typedef struct ClackCut { const char *at, *block, *end; uint64_t found; ClackString by; bool lines, over; } ClackCut;
+ClackCut clack_cut(ClackString s, ClackString by);
+ClackCut clack_cut_lines(ClackString s);
+bool clack_cut_further(ClackCut *c, ClackString *part);
+static inline bool clack_cut_next(ClackCut *c, ClackString *part) {
+#ifdef __GNUC__
+    if (CLACK_LIKELY(c->found)) {
+        const char *to = c->block + __builtin_ctzll(c->found), *from = c->at;
+        c->found &= c->found - 1; c->at = to + 1;
+        *part = CLACK_STR((char *)from, (size_t)(to - from) - (c->lines && to > from && to[-1] == '\r'));
+        return true;
+    }
+#endif
+    return clack_cut_further(c, part);
+}
 struct ClackVec clack_str_split_parts(ClackString s, ClackString delim);
 struct ClackVec clack_str_lines_parts(ClackString s);
 ClackString clack_str_zero(ClackString s);  /* as it is when there is a zero behind it, else a copy */
@@ -568,7 +585,7 @@ void clack_vec_sort_str(CLACK_LENT ClackVec *v);
 void clack_vec_reverse(CLACK_LENT ClackVec *v);
 void clack_vec_append(CLACK_LENT ClackVec *v, CLACK_LENT ClackVec *from);
 static inline void clack_vec_drop(ClackVec *v) {
-    if (v->data) free(v->data);
+    if (v->data) clack_free(v->data);
     v->data = NULL;
     v->len = v->cap = 0;
 }
@@ -587,6 +604,7 @@ ClackVec clack_str_to_bytes(ClackString s);
 typedef struct ClackMapEntry {
     ClackString key;   /* data is NULL where an entry was removed */
     void *val;         /* in the same block of memory as the key */
+    uint64_t here[4];  /* that block, where both are small: such an entry is one line of the processor's cache */
 } ClackMapEntry;
 
 typedef struct ClackMap {
@@ -594,15 +612,18 @@ typedef struct ClackMap {
     size_t len;              /* how many there are */
     size_t cap;
     size_t val_size;
-    uint64_t *index;   /* open addressing: high half the hash, low half the entry + 1; 0 = empty. Keyed SipHash, seeded by the system */
-    size_t index_cap;  /* power of two; 0 for small maps */
+    uint64_t *index;   /* eight slots to a word: a byte of each one's hash, 0 for an empty one. After them, 4 bytes for each: its entry */
+    size_t index_cap;  /* how many slots, a power of two; 0 for small maps */
     size_t used;       /* how far `entries` goes, with those removed */
     bool sorted;       /* its keys stay in order: a JSON object */
     bool dirty;        /* sorted map has entries added out of order */
+    size_t gone;       /* slots that are neither empty nor in use */
 } ClackMap;
 
+uint64_t clack_hash_num(uint64_t n);
 ClackMap clack_map_new(size_t val_size);
 void clack_map_set_raw(ClackMap *m, ClackString key, const void *val);
+void *clack_map_add_raw(ClackMap *m, ClackString key, const void *val);  /* a key that is not in it; where the value is now */
 void *clack_map_get_raw(ClackMap *m, ClackString key);
 bool clack_map_contains(ClackMap *m, ClackString key);
 bool clack_map_remove(ClackMap *m, ClackString key);

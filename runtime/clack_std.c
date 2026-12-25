@@ -10,6 +10,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "clack_rt.h"
+#define free(p) clack_free(p)  /* what comes from clack_alloc is not always malloc's */
 #include <errno.h>
 #include <stdatomic.h>
 #include <pthread.h>
@@ -162,7 +163,7 @@ uint64_t clack_std_pure_path_hash(ClackString a) {
     return h;
 }
 uint64_t clack_std_pure_hash(ClackString s) { return clack_hash_bytes(s.data, s.len); }
-uint64_t clack_std_pure_hash_num(uint64_t n) { return clack_hash_bytes(&n, sizeof n); }
+uint64_t clack_std_pure_hash_num(uint64_t n) { return clack_hash_num(n); }
 static size_t starts(ClackString p, ClackString with, bool *yes) {  /* where the rest begins */
     size_t i = 0, j = 0; Part x, y;
     for (;;) {
