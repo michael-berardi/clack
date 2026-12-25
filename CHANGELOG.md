@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `static NAME:Mutex<T>=Mutex::new(..)`, with no space before the `=`, is one value for the whole program. It was made anew at every use.
+
 ## v0.7.1 (2026-12-25)
 
 **An installed Clack 0.7.0 could not build programs that use the standard library** (`std::path`, `std::time` and others): `make install` and the download left out three of its files. It worked from the source folder only. The download is now tested with a program that uses every part. Everything else is as in 0.7.0, below.

@@ -1049,7 +1049,7 @@ static char *use_written(Parser *p, int at) {
     while (p->tokens->items[end].kind != TOK_SEMI && p->tokens->items[end].kind != TOK_EOF) ++end;
     return join_tokens(p, at, end);
 }
-/* `static NAME: T;`, which has no value here: a variable of C. */
+/* `static NAME: T;`, which has no value here: a variable of C. `static NAME:Vec<T>=..` has one. */
 static bool variable_of_c(Parser *p, const char *n) {
     if (p->of_c_in != p->tokens) {
         const Token *t = p->tokens->items;
@@ -1058,7 +1058,7 @@ static bool variable_of_c(Parser *p, const char *n) {
             if (t[i].kind != TOK_STATIC) continue;
             int at = i + 1 + (t[i+1].kind == TOK_MUT), end = at + 1;
             if (t[at].kind != TOK_IDENT || t[end].kind != TOK_COLON) continue;
-            while (t[end].kind != TOK_SEMI && t[end].kind != TOK_EQ && t[end].kind != TOK_RBRACE && t[end].kind != TOK_EOF) end = clack_tree_end(t, end);
+            while (t[end].kind != TOK_SEMI && t[end].kind != TOK_EQ && t[end].kind != TOK_GE && t[end].kind != TOK_SHREQ && t[end].kind != TOK_RBRACE && t[end].kind != TOK_EOF) end = clack_tree_end(t, end);
             if (t[end].kind != TOK_SEMI) continue;
             Leaf *it = NEW(p, Leaf);
             *it = (Leaf){text(p, &t[at]), "", p->of_c};
