@@ -1,5 +1,7 @@
 FAIL counts
-races.cl:22: panic: assert_eq! failed
+races.cl:22: panic: assertion `left == right` failed
+  left: 1
+ right: 2
 
 simulated test `counts` failed in interleaving 10: a panic at races.cl:22
 shrunk from 1 to 1 choice that differs from the ordinary run
