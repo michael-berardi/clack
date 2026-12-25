@@ -2051,7 +2051,13 @@ static ClackVec all_own(ClackCut c) {
     return v;
 }
 static ClackVec all_parts(ClackCut c) {
+#ifdef __GNUC__
+    /* As many as the first 64 bytes make expect, and exactly as many where that is all of it. */
+    size_t cuts = (size_t)__builtin_popcountll(c.found), len = (size_t)(c.end - c.at);
+    ClackVec v = clack_vec_with_cap(sizeof(ClackString), len <= 64 ? cuts + 1 : len / 64 * cuts < 65536 ? len / 64 * cuts + 4 : 65536);
+#else
     ClackVec v = clack_vec_new(sizeof(ClackString));
+#endif
     for (ClackString part; clack_cut_next(&c, &part);) {
         if (v.len >= v.cap) clack_vec_grow(&v, sizeof part);
         ((ClackString *)(void *)v.data)[v.len++] = part;
@@ -2811,6 +2817,7 @@ typedef struct {
     size_t top, room;
     uint64_t word[64];  /* of `seen`: their first 8 bytes */
     JsonKey seen[64];   /* keys that were read lately: the same ones come again and again, and one text serves for all */
+    uint8_t after[64], last;  /* and mostly in the same order: which one came after each, and the last one */
 } JsonParser;
 
 static bool json_error(JsonParser *p, const char *msg) { p->error = msg; return false; }
@@ -2951,6 +2958,17 @@ static inline const char *json_scan(JsonParser *p, const char *at, JsonKey *out,
 }
 /* Sets the bit of the name in *names; *twice where it was set: then two may be the same. */
 static inline const char *json_name(JsonParser *p, const char *at, JsonKey *out, uint64_t *names, bool *twice) {
+    size_t next = p->after[p->last], left = p->n - (size_t)(at - p->s);
+    const JsonKey *same = &p->seen[next];
+    if (same->text && left > 10 && left - 2 > same->len && *at == '"' && at[same->len + 1] == '"') {
+        uint64_t is;
+        memcpy(&is, at + 1, 8); if (same->len < 8) is = json_first(is, same->len);
+        if (is == p->word[next] && (same->len <= 8 || same_short(same->text, at + 1, same->len))) {
+            *out = *same; p->last = (uint8_t)next;
+            *twice |= *names >> next & 1; *names |= UINT64_C(1) << next;
+            return at + same->len + 2;
+        }
+    }
     bool copied;
     at = json_scan(p, at, out, &copied);
     if (!at) return NULL;
@@ -2969,6 +2987,7 @@ static inline const char *json_name(JsonParser *p, const char *at, JsonKey *out,
         *seen = *out; p->word[slot] = word;
     }
     out->text = seen->text;
+    p->after[p->last] = (uint8_t)slot; p->last = (uint8_t)slot;
     *twice |= *names >> slot & 1;
     *names |= UINT64_C(1) << slot;
     return at;
@@ -3034,7 +3053,11 @@ static void json_close(JsonParser *p, ClackJson *v, size_t from, bool twice) {
     v->u.block = b + 1;
     const char *at = p->stack + from;
     p->top = from;
-    if (v->kind == CLACK_JSON_ARRAY || (cap < JSON_INDEXED && !twice)) { memcpy(b + 1, at, n * width); v->len = n; return; }
+    if (v->kind == CLACK_JSON_ARRAY || (cap < JSON_INDEXED && !twice)) {
+        char *to = (char *)(b + 1); size_t all = n * width;
+        if (all > 256) memcpy(to, at, all); else for (size_t i = 0; i < all; i += 16) memcpy(to + i, at + i, 16);  /* both are a multiple of 16 */
+        v->len = n; return;
+    }
     if (json_index(v)) memset(json_index(v), 0, cap * 2 * sizeof(uint32_t));
     for (size_t i = 0; i < n; ++i, at += width) {
         const JsonFlat *one = (const JsonFlat *)(const void *)at;
@@ -3048,8 +3071,8 @@ static void json_close(JsonParser *p, ClackJson *v, size_t from, bool twice) {
 }
 
 static const char *json_holder(JsonParser *p, const char *at, unsigned depth, ClackJson *v);
-/* White space before it is over. */
-static inline const char *json_value(JsonParser *p, const char *at, unsigned depth, ClackJson *v) {
+/* White space before it is over. It is a part of json_holder, which is called only for what holds others. */
+static inline __attribute__((always_inline)) const char *json_value(JsonParser *p, const char *at, unsigned depth, ClackJson *v) {
     const char *end = p->s + p->n;
     char c = at < end ? *at : 0;
     if (c == '"') {
@@ -3079,7 +3102,7 @@ static inline const char *json_value(JsonParser *p, const char *at, unsigned dep
     return at + n;
 }
 /* A list or an object. */
-static const char *json_holder(JsonParser *p, const char *at, unsigned depth, ClackJson *v) {
+static __attribute__((noinline)) const char *json_holder(JsonParser *p, const char *at, unsigned depth, ClackJson *v) {
     if (depth >= JSON_MAX_DEPTH) return json_bad(p, at, "nesting limit exceeded");
     const char *end = p->s + p->n;
     bool object = *at == '{';
@@ -3095,17 +3118,19 @@ static const char *json_holder(JsonParser *p, const char *at, unsigned depth, Cl
         if (object) {
             at = json_name(p, at, &one.key, &names, &twice);
             if (!at) return NULL;
-            at = json_skip(at, end);
-            if (at == end || *at != ':') return json_bad(p, at, "expected ':' after object key");
+            if (CLACK_UNLIKELY(at == end || *at != ':')) {
+                at = json_skip(at, end);
+                if (at == end || *at != ':') return json_bad(p, at, "expected ':' after object key");
+            }
             at = json_skip(at + 1, end);
         }
         at = json_value(p, at, depth + 1, &one.val);
         if (!at) return NULL;
         if (object) *(JsonFlat *)json_place_on_stack(p, sizeof one) = one; else *(ClackJson *)json_place_on_stack(p, sizeof one.val) = one.val;
-        at = json_skip(at, end);
         if (at == end || *at != ',') {
+            at = json_skip(at, end);
             if (at < end && *at == close) { ++at; break; }
-            return json_bad(p, at, "expected comma or closing delimiter");
+            if (at == end || *at != ',') return json_bad(p, at, "expected comma or closing delimiter");
         }
         at = json_skip(at + 1, end);
         if (at < end && *at == close) return json_bad(p, at, "trailing comma");
@@ -3283,7 +3308,20 @@ static inline __attribute__((always_inline)) char *json_write_all(JsonOutput *ou
     }
     to = json_room(out, to, 0);
     *to++ = object ? '{' : '[';
-    for (size_t i = 0; i < len; ++i) {
+    if (v->flat && style == JSON_COMPACT) {  /* as it was read: one after the other */
+        const ClackJson *one = v->u.block, *end = one + len;
+        const JsonFlat *pair = v->u.block, *last = pair + len;
+        if (object) for (; pair < last; ++pair) {
+            to = json_quote(out, to, json_key_text(&pair->key), pair->key.plain, style);
+            *to++ = ':';
+            to = json_room(out, json_write(out, to, &pair->val, style, depth + 1), 0);
+            *to++ = ',';
+        } else for (; one < end; ++one) {
+            to = json_room(out, json_write(out, to, one, style, depth + 1), 0);
+            *to++ = ',';
+        }
+        to -= len != 0;
+    } else for (size_t i = 0; i < len; ++i) {
         if (i) *to++ = ',';
         if (style == JSON_PRETTY) to = json_indent(out, to, depth + 1);
         if (object) {

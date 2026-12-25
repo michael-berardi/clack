@@ -800,6 +800,7 @@ static void drop(CG *g,Value v) {
     if (!managed(g,v.type) || g->ending) return;
     /* What was released is not looked at again: either its scope ends, or a new value takes its place. */
     if (string(v.type)) line(g,"clack_str_drop(&%s);",v.code);
+    else if (v.views && generic(v.type,"Vec") && string(elem(g,v.type))) line(g,"clack_vec_drop(&%s);",v.code);  /* the texts in it are parts of another */
     else if (eq(v.type,"Json")) line(g,"clack_json_free(%s);",v.code);
     else if (generic(v.type,"JoinHandle")) line(g,"clack_task_drop(%s);",v.code);
     else if (clack_is_sync_type(v.type)) line(g,"clack_sync_drop(%s);",v.code);
@@ -4304,6 +4305,7 @@ static Value block(CG *g,Expr *e,Text expected) {
             if (parts) {
                 name_it(g,st->let_pat->name,rhs,false);
                 g->vars->val.seen=true;  /* what is taken out of it is copied */
+                if (g->drops && g->drops->value.code && eq(g->drops->value.code,g->vars->val.code)) g->drops->value.views=true;
                 continue;
             }
             if (clack_names_list(st) && generic(rhs.type,"Vec") && !rhs.movable && !g->fn->generic_count) { rhs=val(fmt(g,"&%s",rhs.type),fmt(g,"&(%s)",rhs.code)); rhs.looked=true; }  /* it refers to the list, as in Rust, and nothing is copied */

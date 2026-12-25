@@ -5,13 +5,14 @@ fn main() {
         text.push_str(&format!("line {} payload-abcdefghijklmnopqrstuvwxyz", i));
     }
     let wrote = text.len();
-    std::fs::write_str("lines.tmp", text);
+    std::fs::write("lines.tmp", &text).unwrap();
     let back = std::fs::read_to_string("lines.tmp").unwrap();
-    let lines = back.lines();
+    let mut lines: i64 = 0;
     let mut total: i64 = 0;
-    for l in 0..lines.len() {
-        total += lines[l].len() as i64;
+    for l in back.lines() {
+        lines += 1;
+        total += l.len() as i64;
     }
-    std::fs::remove_file("lines.tmp");
-    println!("wrote={} lines={} sum={}", wrote, lines.len(), total);
+    std::fs::remove_file("lines.tmp").unwrap();
+    println!("wrote={} lines={} sum={}", wrote, lines, total);
 }

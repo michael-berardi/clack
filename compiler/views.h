@@ -538,7 +538,8 @@ static void goes(Views *v,Expr *e,Goes to) {
         bool pure=c && strstr(c->name,"_pure_");
         for (int i=0;i<e->arg_count;i++) { text_goes(v,e->args[i],makes || pure?looked:to_c); out_of_sight(v,e->args[i]->full,0); }
         out_of_sight(v,e->full,0);
-        comes(v,to,is_number(e)?0:makes || (c && named_text(c->ret_type))?ITS_OWN:NOT_KNOWN); return;
+        const char *in=f && f->path_len>1?f->path_segs[f->path_len-2]:""; bool reads=(eq(in,"fs") && eq(n,"read_to_string")) || (eq(in,"env") && eq(n,"var"));  /* a new text, or why there is none */
+        comes(v,to,is_number(e)?0:makes || reads || (c && named_text(c->ret_type))?ITS_OWN:NOT_KNOWN); return;
     }
     case EXPR_METHOD_CALL: method_goes(v,e,to); return;
     case EXPR_MACRO_CALL: {
