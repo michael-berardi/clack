@@ -1502,7 +1502,7 @@ void clack_std_cond_wake(int64_t c, bool all) { if (all) pthread_cond_broadcast(
 void clack_std_cond_drop(int64_t c) { pthread_cond_destroy(cond_of(c)); clack_free(cond_of(c)); }
 /* False when the time was over; below zero there is no end to it. */
 bool clack_std_cond_wait(int64_t c, int64_t m, int64_t ns) {
-    pthread_mutex_t *l = &lock_of(m)->one; int r;
+    Lock *lk = lock_of(m); pthread_mutex_t *l = &lk->one; bool late = lk->late; lk->alone = false; int r;
     if (ns < 0) r = pthread_cond_wait(cond_of(c), l);
     else {
         struct timespec t = {(time_t)(ns / 1000000000), (long)(ns % 1000000000)};
@@ -1517,6 +1517,7 @@ bool clack_std_cond_wait(int64_t c, int64_t m, int64_t ns) {
         r = pthread_cond_timedwait(cond_of(c), l, &t);
 #endif
     }
+    lk->alone = true; lk->late = late;
     if (r == ETIMEDOUT) return false;
     must(r, "cannot wait for a condition");
     return true;
