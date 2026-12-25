@@ -33,3 +33,6 @@ for line in open(sys.argv[1]):
 assert n == 667
 PY
 echo "ok   numbers"
+# What Clack allocated is not malloc's: the C that the compiler writes gives it back to clack_free.
+if grep -nE 'line\(g,"([^"]*[^_a-z"])?free\(' "$root"/compiler/*.[ch]; then echo "FAIL the compiler writes free()"; exit 1; fi
+echo "ok   no free() in what is written"

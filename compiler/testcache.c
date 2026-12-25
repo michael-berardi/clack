@@ -119,7 +119,7 @@ static bool depends_on_nothing(const char *s, size_t n) {
         "clack_pow_*", "clack_powi", "clack_powif", "clack_wrap_*", "clack_math_*", "clack_f32_wide", "clack_total_cmp", "clack_panic", "clack_panic_fmt", "clack_panic_index", "clack_panicking", "clack_assert_cond", "clack_bounds_check", "clack_array",
         "clack_alloc", "clack_calloc", "clack_realloc", "clack_free", "clack_room", "clack_fatal", "clack_io_print", "clack_io_println", "clack_io_eprint", "clack_io_eprintln", "clack_io_flush", "clack_std_pure_*", "clack_std_panicking",
         "clack_keep", "clack_let_go", "clack_rt_early", "clack_kept", "clack_half_done", "clack_once_*", "clack_draw*", "clack_i128", "clack_u128", "clack_cstr_*", "clack_hash_bytes", "clack_env_os", "clack_env_arch", "clack_library_*",
-        "CLACK_STR", "CLACK_OWN", "CLACK_SMALL", "CLACK_INTO", "CLACK_PART", "CLACK_COPY", "CLACK_LIKELY", "CLACK_UNLIKELY", "CLACK_JSON_*", "CLACK_BLACK_BOX", "CLACK_LENT", "CLACK_ONCE", NULL};
+        "CLACK_APART", "CLACK_ON_*", "CLACK_CHECKED", "CLACK_IN_RUNS", "CLACK_MAP_*", "CLACK_STR", "CLACK_OWN", "CLACK_SMALL", "CLACK_INTO", "CLACK_PART", "CLACK_COPY", "CLACK_LIKELY", "CLACK_UNLIKELY", "CLACK_JSON_*", "CLACK_BLACK_BOX", "CLACK_LENT", "CLACK_ONCE", NULL};
     return in_list(s, n, of);
 }
 /* It gives another answer each time, but leaves everything as it was. */

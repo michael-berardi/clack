@@ -856,6 +856,7 @@ ClackString clack_path_stem(ClackString p);
 
 /* ---- Environment & Process ---- */
 void clack_rt_init(int argc, char **argv);
+extern bool clack_heap_system;
 void clack_rt_early(int argc, char **argv);  /* what clack_rt_init does, before main */
 ClackVec clack_env_args(void);
 bool clack_env_var(ClackString key, ClackString *out);

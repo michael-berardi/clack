@@ -1082,6 +1082,7 @@ typedef struct CodegenOpts {
     bool staticlib_mode;
     const char *header_out_path;
     const char *source_root;  /* a release build names sources from here on, not by where they are on this machine */
+    bool system_heap;        /* C beside the program may give what Clack allocated to free() */
     bool contracts;          /* the tests are the functions with `requires` or `ensures` */
     struct ClackTests *tests;  /* filled in: what there is to run (testcache.c) */
     StrBuf *wasm;            /* for WebAssembly: what the module gives and takes comes here, for its loader */

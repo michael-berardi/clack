@@ -343,7 +343,7 @@ static size_t size_mul(size_t a, size_t b) {
  * it and gives back to it without a lock; another thread leaves a block in the page's `sent` list. All pages lie in one range of
  * addresses, so a pointer from malloc is known by not being in it: clack_free takes both, and what is larger is malloc's as before.
  * An empty page serves for another size, or another thread. It is left out (all is malloc's) on Windows, under a sanitizer or a tool
- * that watches malloc, and in a program with C of its own, which may give a block to free(). */
+ * that watches malloc, and in a program with C that knows Clack's types and calls free() itself, as well as in a library (clack_heap_system). */
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define HEAP_OFF 1
 #elif defined(__has_feature)
@@ -355,7 +355,7 @@ static size_t size_mul(size_t a, size_t b) {
 #define HEAP_ON 1
 #include <pthread.h>
 #include <sys/mman.h>
-__attribute__((weak)) bool clack_heap_system = false;  /* a program with C of its own has another one */
+bool clack_heap_system = false;  /* set before main by a program with C of its own that may give a block to free() */
 enum { HEAP_MOST = 1024, HEAP_SIZES = HEAP_MOST / 16 + 1, HEAP_PAGE = 65536, HEAP_HEAD = 128, HEAP_KEPT = 64 };
 #define HEAP_RANGE ((size_t)1 << 36)
 typedef struct HeapBlock { struct HeapBlock *next; } HeapBlock;
@@ -2025,7 +2025,7 @@ bool clack_cut_further(ClackCut *c, ClackString *part) {
     } else if (c->by.len) {
         size_t to = find_from(CLACK_STR((char *)c->at, (size_t)(c->end - c->at)), c->by, 0);
         if (to != SIZE_MAX) { *part = CLACK_STR((char *)c->at, to); c->at += to + c->by.len; return true; }
-    } else if (!c->found) { c->found = 1; *part = CLACK_STR((char *)c->at, 0); return true; }  /* cut by nothing: each character, and nothing before and after them */
+    } else if (c->block) { c->block = NULL; *part = CLACK_STR((char *)c->at, 0); return true; }  /* cut by nothing: each character, and nothing before and after them */
     else if (c->at < c->end) {
         uint32_t cp; size_t n = utf8_read(c->at, (size_t)(c->end - c->at), &cp);
         *part = CLACK_STR((char *)c->at, n ? n : 1); c->at += part->len; return true;

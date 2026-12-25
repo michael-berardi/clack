@@ -3190,7 +3190,7 @@ static Value json_method(CG *g,Expr *e,Value x,Text n,Text expected) {
         int i=eq(n,"as_bool")?1:eq(n,"as_i64")?2:eq(n,"as_f64")?3:4;
         Text t=i==4?"String":n+3;
         Text ok=fmt(g,"(%s && %s->kind == CLACK_JSON_%s)",s,s,tags[i]);
-        Text data=fmt(g,"%s->u.%c",s," bifs"[i]);
+        Text data=i==4?fmt(g,"clack_json_text(%s)",s):fmt(g,"%s->u.%c",s," bif"[i]);
         if (i==3) {
             ok=fmt(g,"(%s && (%s->kind == CLACK_JSON_INT || %s->kind == CLACK_JSON_FLOAT))",s,s,s);
             data=fmt(g,"(%s->kind == CLACK_JSON_INT ? (double)%s->u.i : %s->u.f)",s,s,s);
@@ -6167,6 +6167,7 @@ static void exit_status(CG *g,Item *fn,bool test) {
 #include "wasm_glue.h"
 static void entry(CG *g) {
     if (g->opt->wasm) wasm_glue(g);
+    if (g->opt->system_heap && !g->header) line(g,"__attribute__((constructor)) static void clack_all_from_malloc(void) { clack_heap_system = true; }");
     int starts_=0;
     for (int i=0;i<g->p->fn_count;i++) if (g->p->all_fns[i]->is_start)
         line(g,"__attribute__((constructor)) static void clack_start%d(int argc, char **argv) { clack_rt_early(argc, argv); %s(); }",starts_++,symbol(g,g->p->all_fns[i],NULL));

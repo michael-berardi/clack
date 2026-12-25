@@ -444,7 +444,7 @@ static void reads_fields(CG *g,StructField *f,int n,Text to,Text rules,Text expe
         g->indent--; line(g,"}");
     }
     line(g,"return true;");
-    if (flat) line(g,"bad: free(rest.data); return false;");
+    if (flat) line(g,"bad: clack_free(rest.data); return false;");
 }
 /* What a variant holds, read from where `in` is, in a function of its own. */
 static Text reads_payload(CG *g,Text t,Item *it,int i) {
@@ -514,7 +514,7 @@ static void reads_enum(CG *g,Text t,Item *it) {
         line(g,"if (which < 0) {"); g->indent++;
         if (tag) line(g,"in->pos = in->key_end;");
         line(g,"clack_jr_unknown(in, \"variant\", name, %s);",quote(g,one_of(g,names,n,"variants")));
-        if (tag) line(g,"clack_str_drop(&name); free(rest.data);");
+        if (tag) line(g,"clack_str_drop(&name); clack_free(rest.data);");
         line(g,"return false;"); g->indent--; line(g,"}");
     }
     if (tag) {

@@ -538,12 +538,27 @@ static bool wasm_ready(Build *b) {
     }
     return ok || (complain("cannot write loader", loader), false);
 }
+/* Whether C beside the program knows Clack's types and calls free() or realloc() itself, and not only clack_free(). */
+static bool frees_itself(Build *b) {
+    static const char *const calls[] = {"free", "realloc"};
+    bool does = false;
+    for (int i = 0; i < b->project.sources.n && !does; ++i) {
+        size_t len; char *text_ = clack_read_file_all(join(&b->arena, b->project.root, b->project.sources.v[i]), &len);
+        if (!text_) continue;
+        if (strstr(text_, "ClackString") || strstr(text_, "ClackVec") || strstr(text_, "clack_rt.h"))
+            for (size_t k = 0; k < COUNT(calls); ++k) for (const char *at = text_; !does && (at = strstr(at, calls[k])); ++at)
+                does = !(at > text_ && (isalnum((unsigned char)at[-1]) || at[-1] == '_')) && !(isalnum((unsigned char)at[strlen(calls[k])]) || at[strlen(calls[k])] == '_');
+        free(text_);
+    }
+    return does;
+}
 static bool generate_as_known(Build *b) {
     const BuildRequest *r = b->req;
     CodegenOpts opts = {
         .emit_line_directives = true,
         .emit_test_runner = r->test_mode,
         .emit_bench_runner = r->bench_mode,
+        .system_heap = !eq(b->project.crate, "bin") || frees_itself(b),
         .contracts = r->contracts,
         .tests = r->tests ? tests_fresh(r->tests) : NULL,
         .emit_c_header = r->header_out_path != NULL,
