@@ -148,7 +148,8 @@ typedef struct Task {
     bool ready, over, taken, yields, resumed, late, reads, in_line;
     enum { RUNS, FOR_LOCK, FOR_COND, FOR_TASK, FOR_TIME, FOR_FILE } waits;
     Object *on, *then, *read[16];  /* read: the locks that it reads now */
-    int reading;
+    int reading, rounds;
+    struct Task *follows;        /* who goes on when this one has ended */
     struct Task *joins;
     int64_t until;
     uint64_t dice, priority;
@@ -589,6 +590,14 @@ static Task *new_task(void) {
     if (t->id < TASKS) { run->task[t->id] = (TaskSeen){.from = t->from}; run->tasks = (uint32_t)task_count; }
     return t;
 }
+/* A thread that has ended still cleans up: what the runtime keeps for each thread goes back under locks that the simulation only plays. So the next
+ * one gets its turn after that, from a key whose destructor waits for the others to be done: they run in rounds, at least four of them. */
+static pthread_key_t leaving;
+static void leaves(void *p) {
+    Task *t = p;
+    if (++t->rounds < 3 && !pthread_setspecific(leaving, t)) return;
+    turn_give(&t->follows->turn);
+}
 static void *begins(void *p) {
     Task *t = p;
     turn_wait(&t->turn);
@@ -604,8 +613,9 @@ static void *begins(void *p) {
     void *result = t->result;
     Task *to = choose(t, false);
     set_running(to);
-    me = NULL;                 /* what the C library cleans up now is not seen by the others */
-    turn_give(&to->turn);
+    me = NULL;                 /* what is cleaned up now is no step of the test */
+    t->follows = to;
+    if (pthread_setspecific(leaving, t)) turn_give(&to->turn);
     return result;
 }
 REAL(int, create, "pthread_create", pthread_t *, const pthread_attr_t *, void *(*)(void *), void *)
@@ -1052,9 +1062,9 @@ static bool fault(int a, int b) {
 static int file_new(Node *n, int how) {
     for (int i = 0; i < FDS; ++i) if (!file[i].used) {
         file[i] = (File){.node = n, .open = clack_calloc(1, sizeof(Open)), .how = how, .used = true}; file[i].open->files = 1;
-        size_t len = opening ? strlen(opening) : 0;
+        size_t len = opening ? strlen(opening) : 0;  /* only until here: the text is the caller's */
         if (len) snprintf(file[i].path, sizeof file[i].path, "%s", len < sizeof file[i].path ? opening : opening + len - sizeof file[i].path + 1);
-        ++n->open;
+        opening = NULL; ++n->open;
         return FD0 + i;
     }
     errno = EMFILE;
@@ -1073,7 +1083,7 @@ static int open_at(int dirfd, const char *path, int how, mode_t mode) {
     }
     bool writes = (how & O_ACCMODE) != O_RDONLY;
     Node *dir; char last[NAME_MAX + 1];
-    opening = path;
+    opening = NULL;
     files_step(how & O_CREAT ? "makes or opens" : writes ? "opens, to write," : "opens", how & (O_CREAT | O_TRUNC), path);
     if (fault(writes ? ENOSPC : EIO, EMFILE)) return -1;
     Node *n = find(dirfd, path, !(how & O_NOFOLLOW) && !(how & O_CREAT && how & O_EXCL), &dir, last);
@@ -1083,7 +1093,7 @@ static int open_at(int dirfd, const char *path, int how, mode_t mode) {
         if (!(dir->mode & S_IWUSR)) { errno = EACCES; return -1; }
         n = node_new(S_IFREG | (mode & 07777 & ~(mode_t)022));
         entry_add(dir, last, n);
-        return file_new(n, how);
+        opening = path; return file_new(n, how);
     }
     if (how & O_CREAT && how & O_EXCL) { errno = EEXIST; return -1; }
     if (S_ISLNK(n->mode)) { errno = ELOOP; return -1; }
@@ -1091,7 +1101,7 @@ static int open_at(int dirfd, const char *path, int how, mode_t mode) {
     if (writes && S_ISDIR(n->mode)) { errno = EISDIR; return -1; }
     if ((writes && !(n->mode & S_IWUSR)) || ((how & O_ACCMODE) != O_WRONLY && !(n->mode & S_IRUSR))) { errno = EACCES; return -1; }
     if (how & O_TRUNC && writes) { n->len = 0; n->changed = now; }
-    return file_new(n, how);
+    opening = path; return file_new(n, how);
 }
 REAL(int, open, "open", const char *, int, ...)
 REAL(int, openat, "openat", int, const char *, int, ...)
@@ -1407,7 +1417,7 @@ int fcntl(int fd, int what, ...) {
     if (what == F_FULLFSYNC) return fsync(fd);
 #endif
     if (what == F_GETFD || what == F_SETFD || what == F_SETFL) return 0;
-    if (what == F_DUPFD || what == F_DUPFD_CLOEXEC) { int to = file_new(f->node, f->how); if (to >= 0) { File *copy = &file[to - FD0]; clack_free(copy->open); copy->open = f->open; ++f->open->files; } return to; }
+    if (what == F_DUPFD || what == F_DUPFD_CLOEXEC) { int to = file_new(f->node, f->how); if (to >= 0) { File *copy = &file[to - FD0]; clack_free(copy->open); copy->open = f->open; ++f->open->files; memcpy(copy->path, f->path, sizeof copy->path); } return to; }
     errno = EINVAL;
     return -1;
 }
@@ -1528,6 +1538,7 @@ static void run_begins(Run *r) {
         dev_table = calloc(2 * DEVS, sizeof *dev_table);
         for (uint32_t i = 0; i < r->dev_count; ++i) { uint64_t h = dev_key(&r->dev[i]) % (2 * DEVS); while (dev_table[h]) h = (h + 1) % (2 * DEVS); dev_table[h] = i + 1; }
     }
+    if (pthread_key_create(&leaving, leaves)) { fputs("clack: cannot start a simulated test\n", stderr); _exit(2); }
     clack_no_real_time = true;
     me = new_task(); me->thread = pthread_self(); set_ready(me, true); set_running(me);
     on = true;

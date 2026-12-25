@@ -85,6 +85,8 @@ static const char *const sim_glue=
     "#define clack_std_task_over(t) CL_SIM_T(\"asks whether it is over:\", (ClackTaskState *)(intptr_t)(t), false, clack_std_task_over(t))\n"
     "#define clack_std_task_abort(...) CL_SIM_(\"stops\", clack_std_task_abort(__VA_ARGS__))\n"
     "#define clack_task_spawn(...) clack_sim_task_spawn(__VA_ARGS__)\n"
+    "#define clack_std_proc_spawn(...) (clack_sim_refuse(\"start a program\"), clack_std_proc_spawn(__VA_ARGS__))\n"  /* before it is looked for among the files in memory */
+    "#define clack_std_proc_exec(...) (clack_sim_refuse(\"start a program\"), clack_std_proc_exec(__VA_ARGS__))\n"
     "#define clack_task_join(...) CL_SIM(\"waits for the result of\", clack_task_join(__VA_ARGS__))\n"
     "#define clack_task_output(...) CL_SIM_(\"waits for the result of\", clack_task_output(__VA_ARGS__))\n"
     "#define clack_task_abort(...) CL_SIM_(\"stops\", clack_task_abort(__VA_ARGS__))\n"

@@ -16,3 +16,4 @@ fn main() {}
     let mut s = String::new(); fs::File::open("/tmp/a").unwrap().read_to_string(&mut s).unwrap(); assert_eq!(s.len(), 11);
 }
 #[test(simulated)] fn one_number() { println!("{}", std::process::id()); }
+#[test(simulated, files)] fn starts_a_program() { let _ = std::process::Command::new("true").output(); }

@@ -5051,11 +5051,27 @@ static bool binds_mut(const Pattern *p) {
     for (int i=0;i<p->sub_count;i++) if (binds_mut(p->subpats[i])) return true;
     return false;
 }
-/* Whether something in e may change what a name of the pattern stands for. */
-static bool changes_bound(CG *g,const Pattern *p,Expr *e) {
+/* Whether something in the body may change what a name of the pattern stands for. */
+static bool changes_bound(CG *g,const Pattern *p,Expr *body) {
     if (!p) return false;
-    if (p->name && changes(g,e,&(Watch){p->name,false,false},false)) return true;
-    for (int i=0;i<p->sub_count;i++) if (changes_bound(g,p->subpats[i],e)) return true;
+    if (p->name && changes(g,body,&(Watch){p->name,false,false},false)) return true;
+    for (int i=0;i<p->sub_count;i++) if (changes_bound(g,p->subpats[i],body)) return true;
+    return false;
+}
+/* The same for every name in it that takes something apart or goes over it: `match v { P { a, .. } => a.push_str(..) }`. What it takes apart is not
+ * asked: at worst something is copied that need not be. */
+static bool changes_parts(CG *g,Expr *e,Expr *body) {
+    if (!e) return false;
+    if (e->kind==EXPR_FOR && e->for_var && changes(g,body,&(Watch){e->for_var,false,false},false)) return true;
+    Expr *parts[]={e->lhs,e->rhs,e->callee==e->lhs?NULL:e->callee,e->cond,e->for_iter,e->then_branch,e->else_branch,e->tail_expr};
+    for (size_t i=0;i<sizeof(parts)/sizeof(parts[0]);i++) if (changes_parts(g,parts[i],body)) return true;
+    for (int i=0;i<e->arg_count;i++) if (changes_parts(g,e->args[i],body)) return true;
+    for (int i=0;i<e->field_count;i++) if (changes_parts(g,e->fields[i].value,body)) return true;
+    for (int i=0;i<e->arm_count;i++) if (changes_bound(g,e->arms[i].pat,body) || changes_parts(g,e->arms[i].guard,body) || changes_parts(g,e->arms[i].body,body)) return true;
+    for (int i=0;i<e->stmt_count;i++) {
+        const Stmt *st=e->stmts[i];
+        if ((st->let_pat && st->let_pat->kind!=PAT_IDENT && changes_bound(g,st->let_pat,body)) || changes_parts(g,st->let_init,body) || changes_parts(g,st->expr,body)) return true;
+    }
     return false;
 }
 /* Whether the entries of the map can be seen where they are: the loop changes neither the map nor what it is given of it, nor takes that. */
@@ -5065,11 +5081,11 @@ static bool entries_stand(CG *g,Expr *e,Expr *it,Value v) {
     Expr *body=loop_body(e),*root=start_of(g,it); Value r=root?lookup(g->vars,last(path(g,root))):val(NULL,NULL);
     Watch map={root?last(path(g,root)):NULL,r.type && *r.type=='&',true},one={e->for_var,true,true};
     Text et=elem(g,deref(g,v).type);
-    if (!r.code || !body || has_refs(g,et,0) || one_only(g,et) || changes(g,body,&map,false)) return false;
+    if (!r.code || !body || has_refs(g,et,0) || one_only(g,et) || changes(g,body,&map,false) || changes_parts(g,body,body)) return false;
     int from=0;
     Stmt *first=body->stmt_count?body->stmts[0]:NULL;
     if (first && first->let_pat && first->let_init && first->let_init->kind==EXPR_IDENT && eq(last(path(g,first->let_init)),e->for_var)) {  /* `for (k, v) in &m` */
-        if (binds_mut(first->let_pat) || changes_bound(g,first->let_pat,body)) return false;
+        if (binds_mut(first->let_pat)) return false;
         from=1;
     }
     for (int i=from;i<body->stmt_count;i++) if (changes(g,body->stmts[i]->let_init,&one,true) || changes(g,body->stmts[i]->expr,&one,true)) return false;

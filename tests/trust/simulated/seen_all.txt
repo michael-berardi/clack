@@ -51,4 +51,10 @@ PASS files_as_they_are
 files_as_they_are: 1 interleaving, none failed; complete: all that matter were tried
 PASS one_number
 one_number: 1 interleaving, none failed; complete: all that matter were tried
-3 passed; 3 failed
+FAIL starts_a_program
+error: a simulated test cannot start a program (seen.cl:19): it would leave the simulation. Put it behind a trait or a function that the test replaces, or use #[test] alone.
+
+simulated test `starts_a_program` failed in interleaving 1: something that cannot be simulated at seen.cl:19
+run it again: clack test -- --replay cs1-S-0-0
+
+3 passed; 4 failed

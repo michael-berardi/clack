@@ -26,7 +26,7 @@ A function of the host is declared as one of C:
 extern "C" { #[axiom] fn host_log(text: &str); }
 ```
 
-and handed over with `load(null, { host_log: (text) => console.log(text) })`. The module imports what the program declares and uses, and nothing else.
+called in `unsafe { host_log("hello") }`, and handed over with `load(null, { host_log: (text) => console.log(text) })`. The module imports what the program declares and uses, and nothing else.
 
 Without the loader: the module exports `memory`, `clack_alloc(size)`, `clack_free(address, size)`, `clack_message()` (what a panic said, as a text that ends with a zero), `clack_seed()` (sixteen bytes to fill with random ones before `_initialize()`, for the order of a `HashMap`), and your functions. A text or a list is two numbers, its address and its length; as a result it is one 64-bit number with the length in the upper half.
 
@@ -51,4 +51,4 @@ Clack looks for a clang with wasm32 in `CLACK_WASM_CC`, `CC`, Homebrew's LLVM, t
 - A panic ends the program, in a task too: nothing catches it.
 - No network, no processes, and no C code or packages that need a system's headers.
 - Modules need a host with SIMD, bulk memory and sign extension: every browser since 2023, Node.js 17 and later.
-- `wasm32-wasi` is WASI preview 1. There are no components.
+- `wasm32-wasi` is WASI preview 1. There are no components. It has no rights of files (`set_permissions` gives an error), and the host decides whether `missing/../f` is `f`.

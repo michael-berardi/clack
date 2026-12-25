@@ -442,6 +442,10 @@ static void heap_end(void *of) {
     }
     free(h);
 }
+#ifdef __GLIBC__  /* pthread_atfork is in no shared library of glibc, only in the archive beside it, and this is all it does */
+extern int __register_atfork(void (*)(void), void (*)(void), void (*)(void), void *);
+#define pthread_atfork(before, parent, child) __register_atfork(before, parent, child, NULL)
+#endif
 static void heap_begin(void) {
     static const char *const watched[] = {"CLACK_SYSTEM_MALLOC", "MallocStackLogging", "MallocStackLoggingNoCompact", "MallocScribble", "MallocGuardEdges", "MALLOC_CHECK_", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"};
     if (pthread_key_create(&heap_key, heap_end)) return;
