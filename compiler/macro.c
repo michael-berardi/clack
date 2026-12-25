@@ -547,6 +547,64 @@ char *clack_stringify(Arena *arena, const Token *t, int from, int to) {
     return s;
 }
 
+/* The words of one token, as the program has them. */
+static void push_token(StrBuf *sb, Arena *arena, const Token *t) {
+    const SourceFile *of = exports.ss && t->span.file_id >= 0 && t->span.file_id < exports.ss->count ? &exports.ss->files[t->span.file_id] : NULL;
+    bool there = of && of->data && t->span.start < t->span.end && (size_t)t->span.end <= of->len;
+    bool quoted = t->kind == TOK_STR_LIT || t->kind == TOK_CHAR_LIT || (there && (size_t)t->span.start + 1 < of->len && !strncmp(of->data + t->span.start, "b'", 2));
+    if (quoted && there) sb_push_len(sb, of->data + t->span.start, (size_t)(t->span.end - t->span.start));
+    else if (t->kind == TOK_STR_LIT) sb_push_json_str(sb, arena_strndup(arena, t->text, t->len));
+    else if (t->kind == TOK_CHAR_LIT) { sb_push_char(sb, '\''); sb_push_len(sb, t->text, t->len); sb_push_char(sb, '\''); }
+    else sb_push_len(sb, t->text, t->len);
+}
+static bool ends_value(TokenKind k) {
+    return k == TOK_IDENT || (k >= TOK_INT_LIT && k <= TOK_STR_LIT) || k == TOK_CHAR_LIT || k == TOK_TRUE || k == TOK_FALSE || k == TOK_SELF_LOWER || k == TOK_SELF_UPPER ||
+        (k >= TOK_REQUIRES && k <= TOK_NEW_KW) || k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_RBRACE || k == TOK_QUESTION;
+}
+/* An expression as rustc writes it in `assertion failed: ..`: on one line, with its own spaces around what joins two values. */
+char *clack_as_written(Arena *arena, const Token *t, int from, int to) {
+    StrBuf sb = {0}; const Token *a = NULL;
+    int types = 0, raw = 0; bool params = false, binary = false, prefix = false, tight_ = false, ended = false;  /* open `<` of `::<`; between the `|` of a closure; what the last token was */
+    for (int i = from; i < to; ++i) {
+        const Token *b = &t[i];
+        if ((b->kind == TOK_LPAREN || b->kind == TOK_RPAREN) && b->int_val == MARKED) continue;
+        bool same = a && a->span.file_id == b->span.file_id, gap = a && (!same || b->span.start != a->span.end), broken = same && b->span.line != a->span.line, after = a && !binary && !prefix && ends_value(a->kind);
+        if (b->kind == TOK_COMMA && i + 1 < to && t[i + 1].span.line != b->span.line && (t[i + 1].kind == TOK_RPAREN || t[i + 1].kind == TOK_RBRACKET || t[i + 1].kind == TOK_RBRACE)) continue;  /* the last one of a list on lines of its own */
+        bool joins = false, unary = false, opens = false, closes = false, tight = false;
+        if (b->kind == TOK_LT && a && (a->kind == TOK_COLONCOLON || types)) { ++types; opens = true; }
+        else if (types && (b->kind == TOK_GT || b->kind == TOK_SHR)) { types -= b->kind == TOK_SHR && types > 1 ? 2 : 1; closes = true; }
+        else if (b->kind == TOK_PIPE) { if (params) { params = false; closes = true; } else if (after) joins = true; else { params = true; opens = true; } }
+        else if (types && (b->kind == TOK_AMP || b->kind == TOK_STAR)) unary = true;
+        else if (b->kind == TOK_AMP || b->kind == TOK_STAR || b->kind == TOK_MINUS || b->kind == TOK_ANDAND) { if (after) joins = true; else unary = true; }
+        else if (b->kind == TOK_BANG) { if (a && a->kind == TOK_IDENT && !gap) tight = true; else unary = true; }
+        else if (b->kind == TOK_OROR) joins = after;
+        else joins = b->kind == TOK_ARROW || b->kind == TOK_FATARROW || (b->kind >= TOK_PLUS && b->kind <= TOK_SHREQ && b->kind != TOK_TILDE);
+        bool space = gap;
+        /* What a macro is given is no expression yet: there the program's own spaces stay. */
+        if (raw || (tight_ && (b->kind == TOK_LPAREN || b->kind == TOK_LBRACKET || b->kind == TOK_LBRACE))) {
+            if (raw ? gap : b->kind == TOK_LBRACE) sb_push_char(&sb, ' ');
+            raw += b->kind == TOK_LPAREN || b->kind == TOK_LBRACKET || b->kind == TOK_LBRACE ? 1 : b->kind == TOK_RPAREN || b->kind == TOK_RBRACKET || b->kind == TOK_RBRACE ? -1 : 0;
+            push_token(&sb, arena, b); a = b; binary = prefix = tight_ = params = ended = false; types = 0;
+            continue;
+        }
+        if (!a) space = false;
+        else if (a->kind == TOK_COMMA || a->kind == TOK_SEMI || ended) space = true;
+        else if (b->kind == TOK_COMMA || b->kind == TOK_SEMI || b->kind == TOK_DOT || b->kind == TOK_QUESTION || b->kind == TOK_RPAREN || b->kind == TOK_RBRACKET || b->kind == TOK_COLON || b->kind == TOK_COLONCOLON) space = false;
+        else if (a->kind == TOK_LPAREN || a->kind == TOK_LBRACKET || a->kind == TOK_DOT || a->kind == TOK_COLONCOLON || prefix || tight) space = false;
+        else if (b->kind == TOK_RBRACE || a->kind == TOK_LBRACE) space = !(a->kind == TOK_LBRACE && b->kind == TOK_RBRACE);
+        else if (a->kind == TOK_DOTDOT || a->kind == TOK_DOTDOTEQ || b->kind == TOK_DOTDOT || b->kind == TOK_DOTDOTEQ) space = false;
+        else if (binary || joins || a->kind == TOK_COLON) space = true;
+        else if (closes || (opens && b->kind == TOK_LT)) space = false;
+        else if ((b->kind == TOK_LPAREN || b->kind == TOK_LBRACKET) && after && !broken) space = false;
+        if (space) sb_push_char(&sb, ' ');
+        push_token(&sb, arena, b);
+        a = b; binary = joins; prefix = unary || opens; tight_ = tight; ended = closes && b->kind == TOK_PIPE;
+    }
+    char *s = arena_strndup(arena, sb.data ? sb.data : "", sb.len);
+    sb_free(&sb);
+    return s;
+}
+
 static Expr *node(Arena *a, ExprKind kind, Span at) {
     Expr *e = arena_alloc(a, sizeof(*e));
     e->kind = kind;

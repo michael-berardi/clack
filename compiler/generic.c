@@ -2441,7 +2441,7 @@ static T *macro(G *g, Expr *e, T *want) {
             Found f;
             if ((!native(a) && type_item(g, a) && find_method(g, a, "eq", named(g, "PartialEq", 1, b, NULL), &f)) || (!type_item(g, a) && has_paths(g, a, 0))) {  /* `assert!(a == b)` */
                 Expr *same_ = node(g, EXPR_BINARY, e->span); same_->op = eq(n, "assert_eq") ? TOK_EQEQ : TOK_NEQ; same_->lhs = e->args[0]; same_->rhs = e->args[1];
-                infer(g, same_, NULL);
+                infer(g, same_, NULL); e->compares = eq(n, "assert_eq") ? 1 : 2;
                 Expr **rest = NULL; int count = 0; ADD(rest, count, same_);
                 for (int i = 2; i < e->arg_count; ++i) ADD(rest, count, e->args[i]);
                 e->args = rest; e->arg_count = count; e->method_name = e->str_val = "assert"; e->path_len = 0;

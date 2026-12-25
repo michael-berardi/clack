@@ -1505,6 +1505,7 @@ static void lasts_with_call(Expr *e) {
     }
 }
 static void arguments(Parser *p, Expr *e, TokenKind close) {
+    int from = p->pos;
     while (kind(p) != close) {
         skip_unbuilt(p, false);
         if (kind(p) == close) break;
@@ -1512,6 +1513,7 @@ static void arguments(Parser *p, Expr *e, TokenKind close) {
         Expr *arg = expression(p);
         if (e->kind != EXPR_MACRO_CALL) lasts_with_call(arg);
         APPEND(p, e->args, e->arg_count, arg);
+        if (e->arg_count == 1 && e->kind == EXPR_MACRO_CALL && (!strcmp(e->method_name, "assert") || !strcmp(e->method_name, "debug_assert"))) e->label = clack_as_written(p->arena, p->tokens->items, from, p->pos);
         if (e->kind == EXPR_MACRO_CALL && close == TOK_RBRACKET && e->arg_count == 1 && eat(p, TOK_SEMI)) {
             Expr *repeat = node(p, EXPR_ARRAY_REPEAT, arg->span);
             repeat->lhs = arg;
@@ -2103,6 +2105,7 @@ static Expr *path_expr(Parser *p, bool allow_struct) {
         for (int i = 0; !built && built_ins[i]; ++i) built = !strcmp(built_ins[i], seg);
         if (!built && (m = clack_macro_used(p->arena, p->file, p->module->file_id, seg))) return expanded_expr(p, m, e->span);
         if (!strcmp(seg, "stringify") || !strcmp(seg, "cfg")) return raw_macro(p, e->span, *seg == 'c');
+        if (!strncmp(seg, "debug_assert_", 13)) e->debug_only = true;
         if (!strcmp(seg, "debug_assert_eq")) seg = "assert_eq", e->str_val = seg;
         if (!strcmp(seg, "debug_assert_ne")) seg = "assert_ne", e->str_val = seg;
         if (!strcmp(seg, "format_args")) seg = "format", e->str_val = seg;

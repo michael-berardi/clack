@@ -726,13 +726,11 @@ static void op_nap(int64_t ms) {
 /* A task that panics leaves its functions where they are. What they had with a `drop` is released first, while they are still there; other
  * memory of theirs stays, and nothing of it is used again. Its locks and its ends of channels are released in task_main. Every panic is
  * raised without a lock of the runtime held. A panic in one of those drops ends them. */
-static void op_panicked(const char *message) {
+static void op_panicked(char *message) {
     Self *s = self_get();
     if (!s || !s->running) return;
-    size_t n = strlen(message) + 1;
     free(s->task->panic);
-    s->task->panic = clack_alloc(n);
-    memcpy(s->task->panic, message, n);
+    s->task->panic = message;
     clack_panicking = 1;  /* until the thread ends */
     if (!clack_half_done) {
         clack_half_done = 1;
@@ -1057,9 +1055,7 @@ void clack_task_output(ClackTask h, void *out, size_t size, bool last) {
         memcpy(s->pending, h.p->panic, n);
     }
     if (!last || !s->pending) return;
-    char message[512];
-    snprintf(message, sizeof message, "%s", s->pending);
-    free(s->pending);
+    char *message = s->pending;
     s->pending = NULL;
     op_panicked(message);  /* the arm has said it already */
     clack_panic_fmt(__FILE__, __LINE__, "%s", message);

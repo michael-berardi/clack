@@ -27,7 +27,7 @@ for f in "$DIR"/refused/*.cl; do
 done
 printf 'fn k(n: i64) -> i64 { if n > 3 { todo!("later {n}") } if n > 1 { unreachable!() } n }\nfn main() { println!("{}", k(4)); }\n' > "$WORK/t.cl"
 if "$CLACK" run "$WORK/t.cl" 2> "$WORK/err"; then echo "FAIL todo! went on"; exit 1; fi
-grep -q "not implemented: later 4" "$WORK/err"
+grep -q "not yet implemented: later 4" "$WORK/err"
 # `program | head -2`: SIGPIPE is ignored, as in Rust, but what `println!` has nobody to give to still ends the program.
 printf 'fn main() { let mut i = 0; loop { println!("{i}"); i += 1; } }\n' > "$WORK/l.cl"
 "$CLACK" build -o "$WORK/l" "$WORK/l.cl"

@@ -95,7 +95,16 @@ If the compiler cannot prove that one of these is impossible, it adds a check. T
 - Index out of bounds
 - Division by zero
 - A broken `requires` or `ensures`
-- `unwrap()` on an empty `Option`
+- `unwrap()` on an empty `Option` or an `Err`
+- A failed `assert!`, `assert_eq!` or `assert_ne!`
+
+The message is the one Rust gives, with the values where their types have `Debug`:
+
+```text
+shop.cl:12: panic: assertion `left == right` failed
+  left: 7
+ right: 8
+```
 
 ## What "verified" means
 
