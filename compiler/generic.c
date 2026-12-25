@@ -1863,14 +1863,17 @@ static bool goes_on(const char *n) {
 }
 /* `std::iter::once(x)` and the like, which closures.c writes out as they are. */
 static bool of_iter(Expr *e) { Expr *f = callee(e); return f && f->path_len > 1 && eq(f->path_segs[f->path_len - 2], "iter"); }
+/* A method that cuts a text, by its name. */
+static bool cuts(const char *n) {
+    static const char *const names[] = {"split", "rsplit", "splitn", "rsplitn", "split_terminator", "split_inclusive", "split_whitespace", "split_ascii_whitespace", "lines", "matches", "chars", NULL};
+    for (int i = 0; names[i]; ++i) if (eq(n, names[i])) return true;
+    return false;
+}
 /* `text.split(..)` and its like, written right here. */
 static bool gives_parts(Expr *e) {
-    static const char *const names[] = {"split", "rsplit", "splitn", "rsplitn", "split_terminator", "split_inclusive", "split_whitespace", "split_ascii_whitespace", "lines", "matches", "chars", NULL};
     if (!e || e->kind != EXPR_METHOD_CALL || !callee(e)) return false;
     if (is(plain(callee(e)->known), "Path__std") && (eq(name_of(e), "components") || eq(name_of(e), "iter"))) return true;
-    if (!text(plain(callee(e)->known))) return false;
-    for (int i = 0; names[i]; ++i) if (eq(name_of(e), names[i])) return true;
-    return false;
+    return text(plain(callee(e)->known)) && cuts(name_of(e));
 }
 /* Whether a type parameter stands for this `&`. */
 static bool stands(G *g, T *t) { t = resolve(t); return t && t->kind == TY_REF && (t->stands || (g->fn && g->fn->gives_out && same(g, t, g->fn->gives_out))); }

@@ -1047,7 +1047,10 @@ static int spawn_it(Plan *p, pid_t *pid) {
     if (e) return e;
     if ((e = posix_spawnattr_init(&how))) { posix_spawn_file_actions_destroy(&files); return e; }
     for (int i = 0; i < 3 && !e; ++i) if (p->io[i] >= 0) e = p->io[i] == i ? posix_spawn_file_actions_addinherit_np(&files, i) : posix_spawn_file_actions_adddup2(&files, p->io[i], i);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"  /* the name without _np is only there from macOS 26 on */
     if (!e && p->dir) e = posix_spawn_file_actions_addchdir_np(&files, p->dir);
+#pragma clang diagnostic pop
     if (!e && p->group >= 0) { flags |= POSIX_SPAWN_SETPGROUP; e = posix_spawnattr_setpgroup(&how, (pid_t)p->group); }
     sigemptyset(&none); sigemptyset(&usual); sigaddset(&usual, SIGPIPE);
     if (!e) e = posix_spawnattr_setsigmask(&how, &none);
