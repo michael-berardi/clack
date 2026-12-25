@@ -1,0 +1,13 @@
+value
+text 1
+1
+value
+text 2
+drop D2 7
+drop held
+<t2: Why { of: D2 { n: 7 } }>
+drop D2 1
+drop a
+<1 of [D2 { n: 1 }]>
+2
+250945

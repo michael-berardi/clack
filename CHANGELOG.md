@@ -28,6 +28,9 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - **A test program takes Rust's arguments:** `clack test -- name`, `--exact`, `--skip`, `--ignored`, `--include-ignored`, `--list` and `--nocapture`. They were ignored, and every test ran.
 - A test in a module is named with its module, as in Rust: `shop::tests::adds`.
 - What a failed test printed follows its `FAIL` line, and each line shows at once.
+- **A program that stops says why, as in Rust.** `unwrap` and `expect` show the error, `assert_eq!` and `assert_ne!` both sides, and `assert!` what it asserts. They said `unwrap failed` and `assert_eq! failed`. A type without `Debug` is left out. `#[should_panic(expected = "..")]` and `catch_unwind` see the new texts.
+- The text of `expect` is worked out before the value is looked at, as in Rust. It was ignored. `todo!`, `unimplemented!`, `unreachable!` and `panic!()` have Rust's texts, and a message in a task is no longer cut after 511 bytes.
+- `debug_assert_eq!` and `debug_assert_ne!` are not in a release build, as in Rust. `debug_assert!` was not either.
 
 ### Language
 - **Closures and iterator chains, as in Rust** ([guide](docs/guide.md#closures)): `v.iter().filter(|x| ..).map(|x| ..).collect()`, the closure methods of `Option`, `Result`, lists, maps and text, closures in variables, and functions that take one (`impl Fn(..)`, `&dyn Fn(..)`). The compiler writes them out as plain loops, and the borrow checker applies its rules to what they do.

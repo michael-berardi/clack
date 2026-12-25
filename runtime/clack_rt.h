@@ -133,6 +133,17 @@ extern "C" {
 
 CLACK_NORETURN void clack_panic(const char *msg, const char *file, int line);
 CLACK_NORETURN void clack_panic_fmt(const char *file, int line, const char *fmt, ...);
+CLACK_NORETURN void clack_panic_len(const char *msg, size_t n, const char *file, int line);
+CLACK_NORETURN void clack_panic_none(const char *file, int line);
+CLACK_NORETURN void clack_panic_unit(const char *what, size_t n, const char *file, int line);  /* `what: ()` */
+/* What `unwrap` and `unwrap_err` say, and how long that is. */
+#define CLACK_ON_ERR "called `Result::unwrap()` on an `Err` value", 43
+#define CLACK_ON_OK "called `Result::unwrap_err()` on an `Ok` value", 46
+#if defined(__GNUC__) || defined(__clang__)
+  #define CLACK_APART static __attribute__((cold, noinline))  /* only for a panic: never in the way of its callers */
+#else
+  #define CLACK_APART static
+#endif
 static inline void clack_assert_cond(bool cond, const char *msg, const char *file, int line) {
     if (CLACK_UNLIKELY(!cond)) clack_panic(msg, file, line);
 }
@@ -364,6 +375,11 @@ typedef struct ClackStr {
 #define CLACK_STR(text, n) ((ClackString){(char *)(text), (n), 0})
 static inline ClackString clack_str_new(void) { return CLACK_STR("", 0); }
 ClackString clack_str_with_cap(size_t cap);
+/* For the messages of a panic: `what: `, and the first lines of a comparison that failed. The last takes the text and stops. */
+ClackString clack_fail_with(const char *what, size_t n);
+ClackString clack_fail_sides(const char *op, const char *msg, size_t n);
+CLACK_NORETURN void clack_panic_sides(const char *op, const char *msg, size_t n, const char *file, int line);  /* without the values */
+CLACK_NORETURN void clack_panic_text(ClackString text, const char *file, int line);
 ClackString clack_str_from_cstr(const char *s);
 void clack_at_thread_end(void (*end)(void *), void *of);  /* the value of a thread_local! is released with its thread */
 void clack_thread_ends(void);
@@ -373,11 +389,6 @@ void clack_once_poison(void *once);
 void clack_once_reset(int64_t *once);
 ClackString clack_str_from_len(const char *s, size_t len);
 ClackString clack_str_clone(ClackString s);
-#if defined(__GNUC__) || defined(__clang__)
-#define CLACK_MEMCHR __builtin_memchr
-#else
-#define CLACK_MEMCHR memchr
-#endif
 /* A NUL-ended text for C. Short slices stay on the stack; an owned text already ends with a NUL that may be read. */
 typedef struct ClackCStr {
     const char *p;
@@ -386,17 +397,7 @@ typedef struct ClackCStr {
 } ClackCStr;
 void clack_cstr_free(char *p);
 void clack_cstr_close_ptr(void *p);
-static inline bool clack_cstr_open(ClackCStr *c, ClackString s) {
-    c->heap = NULL;
-    if (!s.len) { c->p = ""; return true; }
-    if (!s.data || CLACK_MEMCHR(s.data, 0, s.len)) { c->p = NULL; return false; }
-    if (s.cap >= s.len && !s.data[s.len]) { c->p = s.data; return true; }
-    char *to = s.len < sizeof c->room ? c->room : (c->heap = (char *)clack_alloc(s.len + 1));
-    memcpy(to, s.data, s.len);
-    to[s.len] = 0;
-    c->p = to;
-    return true;
-}
+bool clack_cstr_open(ClackCStr *c, ClackString s);
 static inline void clack_cstr_close(ClackCStr *c) {
     if (c->heap) { clack_cstr_free(c->heap); c->heap = NULL; }
 }
@@ -897,7 +898,7 @@ typedef struct ClackStopOps {
     void (*watch)(void *mutex, void *cond);     /* before locking the mutex */
     void (*unwatch)(void);                      /* after unlocking it */
     bool (*cond_wait)(void *cond, void *mutex, int64_t until_ns); /* false when stopped; until: monotonic, 0 for no end */
-    void (*panicked)(const char *message);      /* ends the task that panics; comes back where there is none */
+    void (*panicked)(char *message);            /* ends the task that panics, and has the message from now on; comes back where there is none */
     void (*holds)(int64_t lock, void (*give)(int64_t), bool taken);  /* a lock that is given back when the task that has it panics */
 } ClackStopOps;
 extern const ClackStopOps *clack_stop_ops;
