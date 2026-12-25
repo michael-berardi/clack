@@ -146,4 +146,31 @@ printf '\nint clack_not_used;\n' >> r/runtime/clack_rt.c; [ "$(one)" = 1 ] || fa
 [ "$("$clack" test t.cl --json)" = '{"schema_version":"1.0.0","tests":[{"name":"t","status":"PASS","duration_ns":0,"unchanged":true}],"passed":1,"failed":0,"unchanged":1}' ] || fail "json: $("$clack" test t.cl --json)"
 "$clack" cache gc > /dev/null; [ -z "$(find cache -name 'ts[tl]-*')" ] || fail 'clack cache gc leaves what tests keep'
 [ -z "$(find cache/runs -name '*.plan*' 2>/dev/null)" ] || fail 'a plan was left behind'
+
+# What runs before main runs before each test, and counts for each.
+cat > s.cl <<'E'
+fn early(x: i64) -> i64 { x + 1 }
+extern "C" fn begin() { assert!(early(1) < 1000); }
+#[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")] #[cfg_attr(target_os = "linux", link_section = ".init_array")] #[used]
+static BEGIN: extern "C" fn() = begin;
+fn main() {}
+#[test] fn one() { assert!(1 < 2); }
+E
+if "$clack" test s.cl > /dev/null 2>&1; then
+    [ "$("$clack" test s.cl)" = '1 passed; 0 failed (1 unchanged, not run again)' ] || fail "before main: $("$clack" test s.cl -v 2>&1)"
+    sed 's/x + 1/x + 2/' s.cl > s2 && mv s2 s.cl; [ "$("$clack" test s.cl | grep -c '^PASS')" = 1 ] || fail 'what runs before main was changed'
+    sed 's/assert!(early(1) < 1000);/let _ = std::fs::metadata("x");/' s.cl > s2 && mv s2 s.cl; "$clack" test s.cl > /dev/null; [ "$("$clack" test s.cl | grep -c '^PASS')" = 1 ] || fail 'what runs before main looks outside'
+else echo "note: no function before main here"; fi
+# A value that is made when it is first needed.
+cat > l.cl <<'E'
+use std::sync::OnceLock;
+static ONCE: OnceLock<String> = OnceLock::new();
+fn word() -> &'static String { ONCE.get_or_init(|| "abc".to_string()) }
+fn main() {}
+#[test] fn once() { assert!(word().len() < 100); }
+#[test] fn table() { let t: &[&str] = &["a", "b"]; assert!(t.len() < 100); }
+E
+"$clack" test l.cl > /dev/null || fail 'l.cl'
+sed 's/"abc"/"abcd"/' l.cl > l2 && mv l2 l.cl; "$clack" test l.cl | grep -q 'once' || fail 'what a OnceLock is made of was changed'
+echo 'ok   what runs before main'
 echo 'test cache ok'

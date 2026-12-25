@@ -100,7 +100,7 @@ static void take_apart(Index *x) {
             if (!deep && c[i] == ';') { body |= set; ++i; break; }
         }
         GROW(x->parts, x->part_count, x->part_cap);
-        Part *p = &x->parts[x->part_count]; *p = (Part){.from = from, .to = i, .name = -1, .next = -1, .body = body || !strncmp(c + from, "typedef ", 8)};
+        Part *p = &x->parts[x->part_count]; *p = (Part){.from = from, .to = i, .name = -1, .next = -1, .body = body || !strncmp(c + from, "typedef ", 8) || !strncmp(c + from, "static ", 7)};
         if (defines(c, from, i, &name, &n)) {
             p->name = named(x, c + name, n); int *end = &x->names[p->name].first;
             while (*end >= 0) end = &x->parts[*end].next;
@@ -118,7 +118,7 @@ static bool depends_on_nothing(const char *s, size_t n) {
         "clack_path_extension", "clack_path_file_name", "clack_path_join", "clack_path_parent", "clack_path_stem", "clack_add_*", "clack_sub_*", "clack_mul_*", "clack_div_*", "clack_mod_*", "clack_neg_*", "clack_shl_*", "clack_shr_*",
         "clack_pow_*", "clack_powi", "clack_powif", "clack_wrap_*", "clack_math_*", "clack_f32_wide", "clack_total_cmp", "clack_panic", "clack_panic_fmt", "clack_panic_index", "clack_panicking", "clack_assert_cond", "clack_bounds_check", "clack_array",
         "clack_alloc", "clack_calloc", "clack_realloc", "clack_free", "clack_room", "clack_fatal", "clack_io_print", "clack_io_println", "clack_io_eprint", "clack_io_eprintln", "clack_io_flush", "clack_std_pure_*", "clack_std_panicking",
-        "clack_keep", "clack_let_go", "clack_kept", "clack_half_done", "clack_once_*", "clack_draw*", "clack_i128", "clack_u128", "clack_cstr_*", "clack_hash_bytes", "clack_env_os", "clack_env_arch", "clack_library_*",
+        "clack_keep", "clack_let_go", "clack_rt_early", "clack_kept", "clack_half_done", "clack_once_*", "clack_draw*", "clack_i128", "clack_u128", "clack_cstr_*", "clack_hash_bytes", "clack_env_os", "clack_env_arch", "clack_library_*",
         "CLACK_STR", "CLACK_OWN", "CLACK_SMALL", "CLACK_INTO", "CLACK_PART", "CLACK_COPY", "CLACK_LIKELY", "CLACK_UNLIKELY", "CLACK_JSON_*", "CLACK_BLACK_BOX", "CLACK_LENT", "CLACK_ONCE", NULL};
     return in_list(s, n, of);
 }
@@ -130,7 +130,7 @@ static bool only_looks(const char *s, size_t n) {
     return in_list(s, n, of);
 }
 static bool plain_c(const char *s, size_t n) {
-    static const char *const of[] = {"if", "for", "while", "switch", "return", "sizeof", "do", "else", "case", "goto", "__asm__", "__attribute__", "__typeof__", "_Static_assert", "offsetof", "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strcmp", "strncmp",
+    static const char *const of[] = {"if", "for", "while", "switch", "return", "sizeof", "do", "else", "case", "goto", "__asm__", "__attribute__", "__typeof__", "_Static_assert", "offsetof", "free", "abort", "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strcmp", "strncmp",
         "isnan", "isinf", "isfinite", "signbit", "NAN", "INFINITY", "fabs*", "sqrt*", "floor*", "ceil*", "round*", "trunc*", "rint*", "nearbyint*", "fmod*", "fma", "fmaf", "fmin*", "fmax*", "copysign*", "exp", "expf", "exp2*", "expm1*", "log", "logf", "log2*", "log10*", "log1p*",
         "sin", "sinf", "sinh*", "cos", "cosf", "cosh*", "tan", "tanf", "tanh*", "asin*", "acos*", "atan*", "asinh*", "acosh*", "atanh*", "pow", "powf", "cbrt*", "hypot*", "erf*", "lgamma*", "tgamma*", "remainder*", "ldexp*", "__builtin_*", "INT8_C", "INT16_C", "INT32_C", "INT64_C", "UINT8_C", "UINT16_C", "UINT32_C", "UINT64_C",
         "defined", "void", "bool", "char", "int", "float", "double", "size_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", NULL};  /* types: `void (*)(void *)` */
@@ -138,7 +138,7 @@ static bool plain_c(const char *s, size_t n) {
 }
 /* Names that are not called and still are something outside of the program. */
 static bool outside(const char *s, size_t n) {
-    static const char *const of[] = {"errno", "environ", "stdin", "__TIME__", "__DATE__", "__TIMESTAMP__", "__COUNTER__", "argc", "argv", NULL};
+    static const char *const of[] = {"errno", "environ", "stdin", "__TIME__", "__DATE__", "__TIMESTAMP__", "__COUNTER__", NULL};
     return in_list(s, n, of);
 }
 
@@ -274,9 +274,9 @@ void clack_test_keys(Arena *a, const char *c, size_t len, ClackTests *tests, con
     take_apart(x);
     x->nodes = arena_alloc(a, sizeof(Node) * (size_t)(x->name_count + 1)); memset(x->nodes, 0, sizeof(Node) * (size_t)(x->name_count + 1));
     /* What has no name counts for every test, with all that it reaches. */
-    Node loose = {0}; bool starts = false;
+    Node loose = {0};
     for (int i = 0; i < x->part_count; ++i) if (x->parts[i].name < 0) read_part(x, &loose, &x->parts[i], &x->always);
-    for (int i = 0; i < x->name_count; ++i) starts |= begins(x->names[i].name, x->names[i].len, "clack_start");
+    for (int i = 0; i < x->name_count; ++i) if (begins(x->names[i].name, x->names[i].len, "clack_start")) refer(x, &loose, i);  /* runs before each test */
     Walk w = {.place = arena_alloc(a, sizeof(int) * (size_t)(x->name_count + 1)), .stack = arena_alloc(a, sizeof(int) * (size_t)(x->name_count + 1))};
     for (int i = 0; i < tests->n; ++i) {
         ClackTest *t = &tests->v[i];
@@ -287,7 +287,6 @@ void clack_test_keys(Arena *a, const char *c, size_t len, ClackTests *tests, con
         t->reaches = loose.reaches; t->changes = loose.changes;
         reach(x, &w, t, root);
         for (int k = 0; k < loose.ref_count; ++k) reach(x, &w, t, loose.refs[k]);
-        if (starts) { t->reaches = "what runs before main"; t->changes = true; }
         sb_printf(&w.seen, "%s %d%d", t->name, t->ignored, t->alone);
         if (!t->reaches) clack_sha256_hex_buf((const uint8_t *)w.seen.data, w.seen.len, t->key);
         if (t->panics_with) for (int k = 0; !t->reaches && k < 1; ++k) {  /* the text it waits for can have a line in it */
