@@ -62,13 +62,9 @@ A proof covers the promises you wrote, not everything you meant. [What "verified
 
 ## Tests that look for you
 
-Give a test a parameter, and Clack makes the input: hundreds of values, with the awkward ones first. When one fails, you see the smallest that does. It can also run every function against its own promises, without a test at all.
+Give a test a parameter, and Clack makes the input, the awkward values first. When one fails, you see the smallest that does. Threads can be tested in hundreds of different orders, and the one that fails is repeated as often as you like. [Tests and benchmarks](docs/testing.md)
 
-Mistakes between threads are the hardest to repeat. A simulated test runs the threads in hundreds of different orders, shows the shortest one that fails step by step, and repeats it as often as you like. A test that passed runs again only when something it uses has changed. [Tests and benchmarks](docs/testing.md)
-
-## In your editor, and in the browser
-
-`clack lsp` shows errors, types and what is proved while you type, in VS Code, Neovim, Helix and Zed. [Set up your editor](editors/README.md) The same code also builds as [WebAssembly](docs/wasm.md) for browsers and Node.js.
+`clack lsp` shows errors, types and what is proved in [your editor](editors/README.md) as you type. The same code also builds as [WebAssembly](docs/wasm.md).
 
 ## Speed
 

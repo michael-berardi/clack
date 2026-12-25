@@ -9,6 +9,8 @@
  * It errs to one side only: a name leads to every item that has it, wherever that is. Where the edit changes what others were
  * checked with (what a function keeps or gives back, which texts come to a parameter), or something is not understood, all is checked.
  * Only `clack check` works this way. What is built, tested or verified has been analyzed whole. */
+#define _DARWIN_C_SOURCE
+#define _DEFAULT_SOURCE
 #include "slice.h"
 #include <sys/stat.h>
 #ifndef _WIN32
