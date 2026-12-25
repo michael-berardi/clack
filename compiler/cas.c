@@ -761,7 +761,7 @@ unsigned clack_runtime_mods_used(const char *c_text) {
         {"clack_http_", CLACK_RT_MOD_HTTP}, {"clack_net_", CLACK_RT_MOD_NET},
         {"clack_thread_", CLACK_RT_MOD_THREAD}, {"clack_task_", CLACK_RT_MOD_THREAD}, {"clack_mutex_", CLACK_RT_MOD_THREAD},
         {"clack_chan_", CLACK_RT_MOD_THREAD}, {"clack_sync_", CLACK_RT_MOD_THREAD}, {"clack_atomic_", CLACK_RT_MOD_THREAD},
-        {"clack_proc_run_batch", CLACK_RT_MOD_THREAD},
+        {"clack_proc_run_batch", CLACK_RT_MOD_THREAD}, {"clack_std_task_", CLACK_RT_MOD_THREAD}, {"clack_std_bell_", CLACK_RT_MOD_THREAD},
         {"clack_ml_", CLACK_RT_MOD_ML}, {"clack_float_", CLACK_RT_MOD_ML},
         {"clack_fs_mmap_", CLACK_RT_MOD_ML}, {"clack_ipc_shm_", CLACK_RT_MOD_ML},
         {"clack_std_", CLACK_RT_MOD_STD}
