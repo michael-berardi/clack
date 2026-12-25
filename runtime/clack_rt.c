@@ -182,14 +182,15 @@ static inline void clack_sha_blocks(uint32_t *state, const uint8_t *block, size_
 #endif
 
 /* Allocation and diagnostics */
+#define CLACK_ON_NONE "called `Option::unwrap()` on a `None` value"
 void clack_panic(const char *msg, const char *file, int line) {
-    clack_panic_fmt(file, line, "%s", msg ? msg : "panic");
+    if (!msg) msg = "panic";
+    clack_panic_len(msg, strlen(msg), file, line);
 }
 
-static void say_panic(const char *file, int line, const char *fmt, va_list ap) {
-    fprintf(stderr, "%s:%d: panic: ", file ? file : "<unknown>", line);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
+/* Says it, and ends the task or the program. The message is its own, from malloc. */
+static CLACK_NORETURN void stop_with(char *message, const char *file, int line) {
+    fprintf(stderr, "%s:%d: panic: %s\n", file ? file : "<unknown>", line, message);
 #ifdef CLACK_HAS_BACKTRACE
     const char *bt = getenv("CLACK_BACKTRACE");
     if (!bt || strcmp(bt, "0") != 0) {
@@ -203,21 +204,69 @@ static void say_panic(const char *file, int line, const char *fmt, va_list ap) {
     }
 #endif
     fflush(stderr);
+    if (clack_stop_ops) clack_stop_ops->panicked(message);
+    abort();
 }
+
+void clack_panic_len(const char *msg, size_t n, const char *file, int line) {
+    char *own = clack_alloc(n + 1);
+    if (n) memcpy(own, msg, n);
+    own[n] = 0;
+    stop_with(own, file, line);
+}
+
+void clack_panic_none(const char *file, int line) { clack_panic(CLACK_ON_NONE, file, line); }
+
+void clack_panic_text(ClackString text, const char *file, int line) {
+    char *own = clack_alloc(text.len + 1);
+    if (text.len) memcpy(own, text.data, text.len);
+    own[text.len] = 0;
+    clack_str_drop(&text);
+    stop_with(own, file, line);
+}
+
+ClackString clack_fail_with(const char *what, size_t n) {
+    ClackString s = clack_str_with_cap(n + 64);
+    if (n) clack_str_push_len(&s, what, n);
+    clack_str_push_len(&s, ": ", 2);
+    return s;
+}
+
+void clack_panic_unit(const char *what, size_t n, const char *file, int line) {
+    ClackString s = clack_fail_with(what, n);
+    clack_str_push_len(&s, "()", 2);
+    clack_panic_text(s, file, line);
+}
+
+static ClackString comparison(const char *op, const char *msg, size_t n) {
+    ClackString s = clack_str_with_cap(n + 128);
+    clack_str_push_cstr(&s, "assertion `left ");
+    clack_str_push_cstr(&s, op);
+    clack_str_push_cstr(&s, " right` failed");
+    if (msg) {
+        clack_str_push_len(&s, ": ", 2);
+        clack_str_push_len(&s, msg, n);
+    }
+    return s;
+}
+ClackString clack_fail_sides(const char *op, const char *msg, size_t n) {
+    ClackString s = comparison(op, msg, n);
+    clack_str_push_cstr(&s, "\n  left: ");
+    return s;
+}
+void clack_panic_sides(const char *op, const char *msg, size_t n, const char *file, int line) { clack_panic_text(comparison(op, msg, n), file, line); }
 
 void clack_panic_fmt(const char *file, int line, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    say_panic(file, line, fmt, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
-    if (clack_stop_ops) {
-        char message[512];
-        va_start(ap, fmt);
-        vsnprintf(message, sizeof message, fmt, ap);
-        va_end(ap);
-        clack_stop_ops->panicked(message);
-    }
-    abort();
+    if (n < 0) clack_panic_len(fmt, strlen(fmt), file, line);
+    char *own = clack_alloc((size_t)n + 1);
+    va_start(ap, fmt);
+    vsnprintf(own, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    stop_with(own, file, line);
 }
 
 /* The next argument from *at on: 'n' a name to look for, 's' a name to leave out, 'o' an option, 0 at the end. */

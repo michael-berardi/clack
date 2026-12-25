@@ -253,6 +253,7 @@ bool clack_cfg_holds(const Token *tokens, int *i);     /* reads one cfg predicat
 const char *clack_macro_expand(Arena *arena, const ClackMacro *macro, const Token *in, int from, int to,
                                int serial, TokenList *out, ClackRename **renames);
 char *clack_stringify(Arena *arena, const Token *tokens, int from, int to);
+char *clack_as_written(Arena *arena, const Token *tokens, int from, int to);
 struct Expr;
 struct Expr *clack_builtin(Arena *arena, struct Expr *e, Span at, const char **error);
 
@@ -484,6 +485,8 @@ struct Expr {
     bool lends_name : 1;   /* mir.c: `&n` of an `n: &T` where a `&&T` is wanted: it refers to n itself, also where n stands for the place */
     bool lends_dyn : 1;    /* generic.c: a `&mut dyn T` lent once more, as `&mut *x`: what it refers to, and not the variable */
     bool in_pointer : 1;   /* generic.c: the `b.v` of the `b.v[0]` that a Box, an Arc or a guard stands for: no part to be lent or taken for itself */
+    unsigned char side : 2;      /* the left (1) or right (2) side of an `assert_eq!` that became an `assert!` of a call */
+    unsigned char compares : 2;  /* that `assert!`: it was `assert_eq!` (1) or `assert_ne!` (2) */
     bool apart : 1;        /* generic.c: a block around what has the `.await`, until the types are known */
     /* Literal / Ident / Path */
     int64_t int_val;
@@ -527,7 +530,7 @@ struct Expr {
      * element's own `&mut`, for reading only, or a reference to the place it is in. */
     enum { LENDS_NOTHING, LENDS_READING, LENDS_PLACE } lends;
     /* The label of a loop, or the one a `break` or `continue` names. A labelled block is a loop that runs once. */
-    char *label;
+    char *label;           /* also of `assert!`: what it asserts, as the program has it */
     Expr **exits;          /* the `break value` of a loop */
     const char *gives;     /* the C type of that, once code generation has seen it */
     int exit_count;

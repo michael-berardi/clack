@@ -84,6 +84,8 @@ typedef struct {
     bool header, needs_rt, failed, has_return;
     Open *open;
     bool learnt;
+    Expr *expects;  /* the message of the `expect` at hand */
+    struct Sides { Value l,r; } *sides;  /* what the two sides of the `assert_eq!` at hand were found to be, where an `==` of the program compares them */
     bool cast;  /* `as` cuts off, everything else keeps a number whole */
     struct Jump *jumps;  /* the loops around, the innermost first */
     int zeroed;     /* how often something was moved out of its place */
@@ -1013,13 +1015,25 @@ static Value deref(CG *g,Value x) {
 }
 /* A part of something that stays as it is stays as it is, too. */
 static Value owned_by(Value whole,Value part) { part.seen=part.type && *part.type=='&'?0:whole.seen; return part; }
+static bool can_wait(CG *g,Expr *e);
+static Value argument(CG *g,Expr *e,Text t);
+static Value format_args(CG *g,Expr *e,int start,Text onto);
+static void refused(CG *g,Value x,Expr *e,bool err,Value *msg,Expr *late);
+static Value unwrapped(CG *g,Value x,Expr *e,bool err);
+/* `x.unwrap()`, `x.unwrap_err()` and `x.expect(..)`, as the program has them. */
+static Value unwrap_call(CG *g,Value x,Expr *e,bool err) {
+    g->expects=eq(e->method_name,"expect") && e->arg_count?e->args[0]:NULL;
+    return unwrapped(g,x,e,err);
+}
 static Value unwrapped(CG *g,Value x,Expr *e,bool err) {
+    Expr *said=g->expects; g->expects=NULL;
     bool opt=option(x.type);
     if (!opt && !result(x.type)) {
         if (eq(x.type,"Json")) line(g,"clack_assert_cond(%s != NULL, \"missing Json value\", %s);",x.code,loc(g,e));
         return x;
     }
-    line(g,"clack_assert_cond(%s%s.%s, \"unwrap failed\", %s);",err?"!":"",x.code,opt?"is_some":"is_ok",loc(g,e));
+    bool waits=!said || can_wait(g,said); Value msg=waits?unit():argument(g,said,NULL);
+    refused(g,x,e,err,waits?NULL:&msg,waits?said:NULL);
     Text t=arg(g,x.type,err?1:0);
     Value payload=empty(t)?unit():owned_by(x,val(t,fmt(g,"%s.%s",x.code,opt?"val":(err?"err":"ok"))));
     payload.movable=x.movable && managed(g,t);
@@ -2771,6 +2785,7 @@ static Value as_string(CG *g,Value x,Text spec) {
     }
     return fixed(g,t,strlen(t));
 }
+#include "messages.h"
 static bool text_twice(const TypeExpr *t) {
     for (int i=0;i<2;i++) { while (t && t->kind==TY_INFER) t=t->inner; if (!t || t->kind!=TY_REF || t->is_mut) return false; t=t->inner; }
     while (t && t->kind==TY_INFER) t=t->inner;
@@ -3281,7 +3296,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
         static Text const ours[]={"is_lt","is_le","is_gt","is_ge","is_eq","is_ne","reverse","then",NULL};
         for (int i=0;ours[i];i++) if (eq(n,ours[i]) && e->arg_count==(i==7)) return order_method(g,x,fmt(g,"%%%s",n),e->arg_count?e->args[0]:NULL);
     }
-    if (eq(n,"unwrap") || eq(n,"expect") || eq(n,"unwrap_err")) return unwrapped(g,x,e,eq(n,"unwrap_err"));
+    if (eq(n,"unwrap") || eq(n,"expect") || eq(n,"unwrap_err")) return unwrap_call(g,x,e,eq(n,"unwrap_err"));
     if (eq(n,"is_some") || eq(n,"is_none") || eq(n,"is_ok") || eq(n,"is_err")) {
         if (!option(t) && !result(t) && !eq(t,"Json")) {
             error(g,e->span,"predicate requires an Option or Result value");
@@ -3445,11 +3460,14 @@ static Value macro_call(CG *g,Expr *e,Text expected) {
         if (eq(n,"debug_assert") && g->opt->release_mode) return unit();
         int arity=eq(n,"assert_eq") || eq(n,"assert_ne")?2:1;
         if (e->arg_count<arity) { error(g,e->span,"not enough assertion arguments"); return unit(); }
-        Value a=argument(g,e->args[0],arity==1?"bool":NULL);
+        struct Sides both={0},*around=g->sides; g->sides=e->compares?&both:NULL;
+        Value a=argument(g,e->args[0],arity==1?"bool":NULL); g->sides=around;
         if (arity==2) {
             Value b=argument(g,e->args[1],serde_type(user_type(g,a.type),"Value")?NULL:beside(g,a.type,e->args[1]));
+            both=(struct Sides){a,b};
             a=binary(g,e,eq(n,"assert_eq")?TOK_EQEQ:TOK_NEQ,a,b,false);
         }
+        if (arity==2 || e->compares) { sides_differ(g,e,a,eq(n,"assert_ne") || e->compares==2,both.l,both.r,arity); return unit(); }
         if (e->arg_count>arity) {
             line(g,"if (!(%s)) {",a.code); g->indent++;
             Drop *mark=g->drops;
@@ -3457,14 +3475,17 @@ static Value macro_call(CG *g,Expr *e,Text expected) {
             line(g,"clack_panic(%s.data, %s);",msg.code,loc(g,e));
             g->drops=mark;
             g->indent--; line(g,"}");
-        } else line(g,"clack_assert_cond(%s, \"%s! failed\", %s);",a.code,n,loc(g,e));
+        } else {
+            Text said=fmt(g,"assertion failed: %s",e->label?e->label:n);
+            line(g,"if (CLACK_UNLIKELY(!(%s))) clack_panic_len(%s, %zu, %s);",a.code,quote_n(g,said,strlen(said)),strlen(said),loc(g,e));
+        }
         return unit();
     }
     Value s=format_args(g,e,0,NULL);
     if (eq(n,"format")) return s;
-    bool todo=eq(n,"todo") || eq(n,"unimplemented");
-    if (todo || eq(n,"unreachable"))
-        line(g,"clack_panic(clack_str_concat(CLACK_STR(\"%s\", %d), %s).data, %s);",todo?"not implemented: ":"this cannot be reached: ",todo?17:24,s.code,loc(g,e));
+    Text stops=eq(n,"todo")?"not yet implemented":eq(n,"unimplemented")?"not implemented":eq(n,"unreachable")?"internal error: entered unreachable code":eq(n,"panic") && !e->arg_count?"explicit panic":NULL;
+    if (stops && !e->arg_count) line(g,"clack_panic(\"%s\", %s);",stops,loc(g,e));
+    else if (stops) line(g,"clack_panic(clack_str_concat(CLACK_STR(\"%s: \", %zu), %s).data, %s);",stops,strlen(stops)+2,s.code,loc(g,e));
     else if (eq(n,"panic")) line(g,"clack_panic(%s.data, %s);",s.code,loc(g,e));
     else if (eq(n,"eprint")) line(g,"clack_io_eprint(%s);",s.code);
     else if (eq(n,"print") || eq(n,"println") || eq(n,"eprintln")) line(g,"clack_io_%s(%s);",n,s.code);
@@ -5654,6 +5675,7 @@ static Value expr_as(CG *g,Expr *e,Text want);
 static Value expr(CG *g,Expr *e,Text want) {
     bool outer=g->parts; g->parts=e && e->text==TEXT_VIEW && put_together(e);
     Value v=expr_as(g,e,want); g->parts=outer;
+    if (e && e->side && g->sides) *(e->side==1?&g->sides->l:&g->sides->r)=v;
     v.type=settled(g,v.type);  /* what an open type was found to be in the meantime counts from here on */
     return v;
 }
