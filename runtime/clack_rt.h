@@ -150,6 +150,17 @@ static inline size_t clack_bounds_check(size_t idx, size_t len, const char *file
     return idx;
 }
 
+/* ---- Bits of a number: how many are set, and how many are not above the highest and below the lowest that is (64 when none is) ---- */
+#if defined(__GNUC__) || defined(__clang__)
+static inline uint32_t clack_bits_ones(uint64_t x) { return (uint32_t)__builtin_popcountll(x); }
+static inline uint32_t clack_bits_above(uint64_t x) { return x ? (uint32_t)__builtin_clzll(x) : 64; }
+static inline uint32_t clack_bits_below(uint64_t x) { return x ? (uint32_t)__builtin_ctzll(x) : 64; }
+#else
+static inline uint32_t clack_bits_ones(uint64_t x) { uint32_t n = 0; for (; x; x &= x - 1) ++n; return n; }
+static inline uint32_t clack_bits_above(uint64_t x) { uint32_t n = 64; for (; x; x >>= 1) --n; return n; }
+static inline uint32_t clack_bits_below(uint64_t x) { return x ? clack_bits_ones((x & (~x + 1)) - 1) : 64; }
+#endif
+
 /* ---- Checked Zero-UB Arithmetic ---- */
 #if defined(__GNUC__) || defined(__clang__)
 #define CLACK_CHECKED(name, T, op, what) \
