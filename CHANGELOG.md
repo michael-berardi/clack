@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### New
-- **Programs for Windows on x86-64.** `clack build --target x86_64-pc-windows-gnu` makes a `.exe` that needs no other files, on a Mac or Linux with mingw-w64. Files, paths, processes, threads, tasks, sockets, the console and `std::http` answer as Rust's do on Windows. 771 of the test programs run in Wine. They have not been run on a PC with Windows yet. [How to](docs/guide.md#programs-for-windows-and-linux)
+- **Programs for Windows on x86-64.** `clack build --target x86_64-pc-windows-gnu` makes a `.exe` that needs no other files, on a Mac or Linux with mingw-w64. Files, paths, processes, threads, tasks, sockets, the console and `std::http` answer as Rust's do on Windows. 774 of the test programs run in Wine. They have not been run on a PC with Windows yet. [How to](docs/guide.md#programs-for-windows-and-linux)
 - **`clack.exe`** builds, runs and tests programs on Windows with a GCC that uses UCRT, and downloads packages. The language server does not run there.
 - **Keys for one system in `clack.toml`:** `macos_`, `linux_` or `windows_` before `c_sources`, `c_flags`, `link_libs`, `pkg_config` and `frameworks`.
 - `CLACK_RUNNER` starts programs that are built for another system, for `clack run` and `clack test`.
