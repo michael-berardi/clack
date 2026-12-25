@@ -1702,6 +1702,17 @@ static Item *alias_named(Sema *s,const char *n) {
     for (Item *a=s->aliases;a;a=a->next_alias) if (eq(a->name,n)) return a;
     return NULL;
 }
+/* A `main` that gives something else than a Result, or an alias of one, has nothing to say: the entry only calls it. See clack_says_why. */
+static void says_nothing(Sema *s) {
+    for (int i=0;i<s->p->fn_count;i++) {
+        Item *first=s->p->all_fns[i]; if (!first->is_entry) continue;
+        const TypeExpr *t=first->ret_type;
+        for (int steps=0;t && t->kind==TY_NAMED && strncmp(t->name,"std::",5) && steps<64;steps++) { Item *a=type_named(s,t->name)?NULL:alias_named(s,t->name); if (!a) break; t=a->value_type; }
+        if (t && t->kind==TY_NAMED && eq(last(t->name),"Result") && !type_named(s,t->name)) continue;
+        Expr *said=first->body->tail_expr;
+        first->body->tail_expr=said->args[0];
+    }
+}
 static bool relative(Expr *e) { return e && e->path_len>1 && (eq(e->path_segs[0],"crate") || eq(e->path_segs[0],"self") || eq(e->path_segs[0],"super")); }
 /* The function an expression names, declared here or in C, or NULL. The expression is rewritten to that function's unique
  * name, or to the full path of the library function it stands for. */
@@ -3612,7 +3623,7 @@ bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
     ordering(&s);
     unique_names(&s);
     if (not_by_hand(&s)) return false;
-    one_name_each(&s); declared_alike(&s); uses_exist(&s);
+    one_name_each(&s); declared_alike(&s); uses_exist(&s); says_nothing(&s);
     serde_names(&s); numbers(&s); lengths(&s);
     if (abstract && !diags->error_count) {
         const GenericHost host={&s,generic_fn,generic_const,generic_c,generic_use,s.aliases};

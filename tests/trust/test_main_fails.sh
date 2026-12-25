@@ -25,6 +25,16 @@ ends 1 'why' "fn main() -> Result<(), &'static str> { Err(\"why\") }"
 ends 1 'why' 'type S = String; fn main() -> Result<(), S> { Err("why".to_string()) }'
 ends 1 "$none" 'type Res = Result<(), std::io::Error>; fn main() -> Res { std::fs::read("/none/x")?; Ok(()) }'
 ends 5 '' 'type Code = i32; fn main() -> Code { 5 }'
+# What is no Result has nothing to say, whatever its name.
+ends 3 'bye' 'fn main() -> ! { println!("bye"); std::process::exit(3) }'
+ends 7 '' 'type Code = u32; fn main() -> Code { 7 }'
+ends 7 '' 'type Code = u16; type Mine = Code; fn main() -> Mine { 7 }'
+ends 1 '' 'type Fine = bool; fn main() -> Fine { true }'
+ends 0 'x' 'struct Done { n: i32 } fn main() -> Done { println!("x"); Done { n: 4 } }'
+ends 0 'x' 'fn main() -> Vec<i32> { println!("x"); vec![1] }'
+ends 0 'x' 'fn main() -> String { println!("x"); "s".to_string() }'
+ends 1 "$none" 'mod own { pub type Res<T> = Result<T, std::io::Error>; pub type Unit = Res<()>; } use own::Unit as Mine; fn main() -> Mine { std::fs::read("/none/x")?; Ok(()) }'
+ends 1 "$none" 'type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>; fn main() -> Result<()> { std::fs::read("/none/x")?; Ok(()) }'
 ends 1 'Error: Error' 'fn main__body() -> i32 { 3 } fn main() -> Result<(), std::fmt::Error> { assert_eq!(main__body(), 3); Err(std::fmt::Error) }'
 # Who calls a `main` gets what it gives, and nothing is said.
 ends 0 'true' 'use std::cell::Cell; thread_local! { static N: Cell<i32> = Cell::new(0); } fn main() -> Result<(), std::fmt::Error> { N.with(|n| n.set(n.get() + 1)); if N.with(|n| n.get()) > 1 { return Err(std::fmt::Error); } println!("{}", main().is_err()); Ok(()) }'
