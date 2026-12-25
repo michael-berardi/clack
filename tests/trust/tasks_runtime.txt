@@ -1,0 +1,4 @@
+interval_timeout_ok=true
+interval_select_ok=true
+shutdown_timeout_cancelled=true
+drop_cancelled=true

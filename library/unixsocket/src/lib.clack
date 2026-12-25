@@ -416,3 +416,25 @@ fn both_directions_at_once() {
     close(p.0);
     close(p.1);
 }
+
+#[test]
+fn burst_connects_under_contention() {
+    let path = format!("/tmp/clk-us-burst-{}.sock", process_id());
+    let server = listen(&path).unwrap();
+    let mut clients: Vec<i64> = Vec::new();
+    let mut peers: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    while i < 8 {
+        let c = connect(&path, 2000).unwrap_or(-1);
+        assert!(c >= 0);
+        clients.push(c);
+        let p = accept(server, 2000).unwrap_or(-1);
+        assert!(p >= 0);
+        peers.push(p);
+        i += 1;
+    }
+    for fd in clients { close(fd); }
+    for fd in peers { close(fd); }
+    close(server);
+    let _ = std::fs::remove_file(path);
+}

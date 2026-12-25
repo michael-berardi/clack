@@ -12,6 +12,8 @@ extern "C" {
     #[axiom]
     fn clk_si_args(pid: i64, environment: bool, out: &mut Vec<u8>) -> bool;
     #[axiom]
+    fn clk_si_args_both(pid: i64, cmd_out: &mut Vec<u8>, env_out: &mut Vec<u8>) -> bool;
+    #[axiom]
     fn clk_si_memory(out: &mut Vec<i64>) -> bool;
     #[axiom]
     fn clk_si_cpu(out: &mut Vec<i64>) -> bool;
@@ -168,6 +170,18 @@ pub fn command_line(pid: i64) -> Option<Vec<String>> {
 /// NAME=value entries as the process was started with them. macOS leaves them out for protected system programs.
 pub fn environment(pid: i64) -> Option<Vec<String>> {
     entries(pid, true)
+}
+
+/// Both the command line and environment from a single system query.
+pub fn command_line_and_environment(pid: i64) -> Option<(Vec<String>, Vec<String>)> {
+    let mut cmd_bytes: Vec<u8> = Vec::new();
+    let mut env_bytes: Vec<u8> = Vec::new();
+    if !unsafe {
+        clk_si_args_both(pid, &mut cmd_bytes, &mut env_bytes)
+    } {
+        return None;
+    }
+    Some((parts(&cmd_bytes), parts(&env_bytes)))
 }
 
 /// Sends a signal only if `pid` is still the process that started at `start_time`.
@@ -369,4 +383,18 @@ fn text_without_a_last_zero_byte() {
     let p = parts(&bytes);
     assert_eq!(p.len(), 3);
     assert_eq!(p[2], "bc");
+}
+
+#[test]
+fn command_line_and_environment_single_query() {
+    let me = current_pid();
+    let both = command_line_and_environment(me).unwrap();
+    let cmd = command_line(me).unwrap();
+    let env = environment(me).unwrap();
+    assert_eq!(both.0.len(), cmd.len());
+    assert_eq!(both.1.len(), env.len());
+    if cmd.len() > 0 {
+        assert_eq!(both.0[0], cmd[0]);
+    }
+    assert!(command_line_and_environment(-1).is_none());
 }

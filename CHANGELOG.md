@@ -135,6 +135,11 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - A build was answered from the cache after a file read by `include_str!` had changed.
 - Two functions with a `use std::{..}` each were refused when the two lists ended alike.
 - `clack cache gc` during a build could take away the runtime that the build was about to link (`no such file or directory: ..libclack_rt.a`). It waits for the builds that use the cache now, and leaves the programs that `clack run` has started.
+- `tokio::time::Interval::tick()` no longer advances its schedule when cancelled in `timeout` or `select!`.
+- `tokio::runtime::Runtime` tracks tasks spawned on it and cancels them on `drop`, `shutdown_background` and `shutdown_timeout`.
+- `library/pty` can open a master/slave pair that keeps the slave descriptor open, passes custom `argv[0]`, preserves pixel dimensions and reports OS errno codes.
+- `library/unixsocket` `connect` waits for `POLLOUT` and checks `SO_ERROR` on `EINPROGRESS` instead of closing and recreating the socket.
+- `library/sysinfo` queries the per-process `KERN_PROCARGS2` buffer size on macOS instead of allocating `KERN_ARGMAX` (1 MiB) per call, and can read command line and environment together.
 
 ## v0.6.2 (2026-12-23)
 
