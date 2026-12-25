@@ -8,6 +8,7 @@
 #define _DEFAULT_SOURCE
 #endif
 #include "lsp.h"
+#include "slice.h"
 #include <ctype.h>
 #include <errno.h>
 #ifdef _WIN32
@@ -40,7 +41,7 @@ static LspFile *slot(const char *path) {
     f->next = files[at]; files[at] = f; return f;
 }
 bool in_project(const Project *p, const LspFile *f) { for (int i = 0; i < p->w.file_count; ++i) if (p->w.files[i] == f) return true; return false; }
-static void forget_told(LspFile *f) { arena_free(&f->told); arena_init(&f->told); f->facts = NULL; f->calls = NULL; f->proofs = NULL; f->fact_count = f->call_count = f->proof_count = 0; }
+static void forget_told(LspFile *f) { f->told_all = false; arena_free(&f->told); arena_init(&f->told); f->facts = NULL; f->calls = NULL; f->proofs = NULL; f->fact_count = f->call_count = f->proof_count = f->hole_count = 0; }
 static void has_changed(LspFile *f) {
     f->dirty = f->lines_stale = true;
     for (Project *p = lsp.projects; p; p = p->next) if (in_project(p, f)) p->w.stale = true;
@@ -265,9 +266,15 @@ static void tidy(void) {  /* files on their own that a project has by now, and p
 static bool is_open(void *at, const char *path) { (void)at; size_t n; return unsaved(path, &n) != NULL; }
 static void start(Project *p) {
     if (clack_now_ns() - epoch_at > 2000000000) new_epoch();
-    settle(p); p->waits = false; p->got_diags = p->got_types = false;
-    LookAsk ask = {p->w.root ? p->w.root : p->w.entry, true, is_open, NULL};
-    p->looking = look_start(&p->look, &ask);
+    settle(p); p->waits = false; p->got_diags = p->got_types = p->got_part = false;
+    bool complete = true; ClackWish *wishes = NULL; int n = 0;
+    for (int i = 0; i < SLOTS; ++i) for (LspFile *f = files[i]; f; f = f->next) if (f->open && f->home == p) {
+        complete &= f->told_all; if (!f->hole_count) continue;
+        wishes = realloc(wishes, sizeof(*wishes) * (size_t)(n + f->hole_count)); if (!wishes) abort();
+        for (int k = 0; k < f->hole_count; ++k) wishes[n++] = (ClackWish){f->path, f->holes[k].start, f->holes[k].end};
+    }
+    LookAsk ask = {p->w.root ? p->w.root : p->w.entry, true, is_open, NULL, p->large || !p->last_ms, wishes, n, complete};
+    p->looking = look_start(&p->look, &ask); free(wishes);
     if (!p->looking) { lsp_note(1, "clack: cannot start a check: no process or no pipe to be had"); p->waits = true; p->due = clack_now_ns() + 1000000000; }
 }
 static const char *plain_in(Arena *a, const char *path) { return path_plain(arena_strdup(a, path)); }
@@ -371,17 +378,18 @@ static void take_types(Project *p, bool ok) {
 static void take_parts(Project *p, size_t *seen, bool early) {
     while (p->look.in.len - *seen >= 5) {
         Reader r = {p->look.in.data + *seen + 1, p->look.in.data + p->look.in.len, false}; uint32_t n = get_num(&r); if ((size_t)(r.end - r.at) < n) return;
-        char kind = p->look.in.data[*seen]; if (early && kind != 'D' && kind != 'F' && kind != 'P') return;
+        char kind = p->look.in.data[*seen]; if (early && kind != 'D' && kind != 'F' && kind != 'P' && kind != 'Q') return;
         Reader b = {r.at, r.at + n, false}; *seen += 5 + (size_t)n;
         if (kind == 'D') { take_diags(p, &b); p->got_diags = true; }
         else if (kind == 'F') take_files(p, &b);
         else if (kind == 'P') { take_proofs(p, &b); p->known = true; publish(p); }
+        else if (kind == 'Q') { p->got_part = p->known = true; p->last_ms = (clack_now_ns() - p->look.started) / 1000000 + 1; publish(p); }
         else if (kind == 'N') {
             for (int i = 0; i < p->name_count; ++i) free(p->names[i]);
             p->name_count = (int)get_num(&b); if (p->name_count > 1000000) p->name_count = 0;
             free(p->names); p->names = calloc((size_t)p->name_count + 1, sizeof(char *)); if (!p->names) abort();
             for (int i = 0; i < p->name_count; ++i) { const char *s = get_text(&b); p->names[i] = strncmp(s, "clack/", 6) ? path_plain(copied(s, strlen(s))) : copied(s, strlen(s)); }
-        } else if (kind == 'E') { p->got_types = true; p->ok = p->ok && get_num(&b); }
+        } else if (kind == 'E') { uint32_t how = get_num(&b); p->got_types = true; p->ok = p->ok && how; p->got_all = how != 2; }
     }
 }
 static void read_look(int fd, StrBuf *to, size_t most, bool *ended) {
@@ -400,16 +408,21 @@ static void broke(Project *p, const char *what) {
         p->said_count = 0; arena_free(&p->said_mem); arena_init(&p->said_mem); say_at_root(p, 1, "E0001", m.data); lsp_note(1, m.data); sb_free(&m); p->known = false; publish(p);
     } else lsp_note(2, "clack: the types were not all found; the diagnostics are complete");
 }
+/* From how many ms on a check of all of a program is too long to wait for after each edit; a test can ask for another number. */
+static int64_t large_ms(void) { const char *s = getenv("CLACK_LSP_LARGE"); return s && *s ? strtoll(s, NULL, 10) : 150; }
 static void finish(Project *p) {
     int status = 0; bool none; read_look(p->look.err, &p->look.said, 1 << 20, &none);
     while (waitpid(p->look.pid, &status, 0) < 0 && errno == EINTR) {}
-    p->look.pid = -1; p->last_ms = (clack_now_ns() - p->look.started) / 1000000; p->looking = false;
+    p->look.pid = -1; p->looking = false;
+    if (!p->got_part) { p->last_ms = (clack_now_ns() - p->look.started) / 1000000 + 1; p->large |= p->last_ms > large_ms(); }
     size_t at = 0; take_parts(p, &at, false);
     if (!WIFEXITED(status) || WEXITSTATUS(status)) { char room[96]; int sig = WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status) > 64 ? WEXITSTATUS(status) - 64 : 0; if (sig) snprintf(room, sizeof(room), "the compiler stopped with signal %d (%s)", sig, strsignal(sig)); else snprintf(room, sizeof(room), "the compiler ended with code %d", WEXITSTATUS(status)); broke(p, room); }
     else if (p->got_types) {
         types_in.len = calls_in.len = 0; const char *s = p->look.in.data; size_t len = p->look.in.len;
         for (size_t i = 0; i + 5 <= len; ) { uint32_t n; memcpy(&n, s + i + 1, 4); if (len - i - 5 < n) break; if (s[i] == 'T') sb_push_len(&types_in, s + i + 5, n); else if (s[i] == 'C') sb_push_len(&calls_in, s + i + 5, n); i += 5 + (size_t)n; }
-        take_types(p, p->ok); sb_free(&types_in); sb_free(&calls_in); types_in = calls_in = (StrBuf){0};
+        if (p->got_all && p->ok) for (int i = 0; i < SLOTS; ++i) for (LspFile *f = files[i]; f; f = f->next) if (f->open && f->home == p) f->told_all = true;
+        if (p->ok && p->known) for (int i = 0; i < SLOTS; ++i) for (LspFile *f = files[i]; f; f = f->next) if (f->home == p) f->hole_count = 0;
+        take_types(p, p->got_all && p->ok); sb_free(&types_in); sb_free(&calls_in); types_in = calls_in = (StrBuf){0};
         if (hints_again) ask_again("inlayHint");
         if (colors_again) ask_again("semanticTokens");
     }
@@ -436,13 +449,23 @@ static void part_of_edit(uint32_t a, uint32_t b, uint32_t n, bool word_before, b
     if (*s > b || (*s == b && !word_behind)) { *s = *s - (b - a) + n; *e = *e - (b - a) + n; return; }
     *gone = true;
 }
+/* Something was lost between a and what is now b. */
+static void has_hole(LspFile *f, uint32_t a, uint32_t b) {
+    if (f->hole_count == 64) { for (int i = 1; i < 64; ++i) { if (f->holes[i].start < f->holes->start) f->holes->start = f->holes[i].start; if (f->holes[i].end > f->holes->end) f->holes->end = f->holes[i].end; } f->hole_count = 1; }
+    if (!f->holes && !(f->holes = malloc(64 * sizeof(Hole)))) abort();
+    f->holes[f->hole_count++] = (Hole){a, b};
+}
 static void edit(LspFile *f, uint32_t a, uint32_t b, const char *text, size_t n) {
+    while (n && a < b && f->text[a] == *text && (unsigned char)*text < 128) { ++a; ++text; --n; }  /* what stays as it is keeps what is known of it */
+    while (n && a < b && f->text[b - 1] == text[n - 1] && (unsigned char)text[n - 1] < 128) { --b; --n; }
     char *now = malloc(f->len - (b - a) + n + 1); if (!now) abort();
     bool before = (n && (isalnum((unsigned char)*text) || *text == '_')) || b > a, behind = (n && (isalnum((unsigned char)text[n - 1]) || text[n - 1] == '_')) || b > a;
     memcpy(now, f->text, a); memcpy(now + a, text, n); memcpy(now + a + n, f->text + b, f->len - b + 1); size_t len = f->len - (b - a) + n;
-    int k = 0;
+    int k = 0, had = f->fact_count + f->call_count;
+    for (int i = 0; i < f->hole_count; ++i) { Hole *h = &f->holes[i]; if (h->start > a) h->start = h->start < b ? a : h->start - (b - a) + (uint32_t)n; if (h->end >= a) h->end = h->end <= b ? a + (uint32_t)n : h->end - (b - a) + (uint32_t)n; }
 #define MOVE(v, count) k = 0; for (int i = 0; i < count; ++i) { bool gone = false; part_of_edit(a, b, (uint32_t)n, before, behind, &v[i].start, &v[i].end, &gone); if (!gone) v[k++] = v[i]; } count = k
     MOVE(f->facts, f->fact_count); MOVE(f->calls, f->call_count); MOVE(f->proofs, f->proof_count);
+    if (f->fact_count + f->call_count < had) has_hole(f, a, a + (uint32_t)n);
     for (Project *p = lsp.projects; p; p = p->next) {  /* a fix must not go where its text is no more */
         k = 0; for (int i = 0; i < p->said_count; ++i) { Said d = p->said[i]; bool gone = false; if (!strcmp(d.path, f->path)) part_of_edit(a, b, (uint32_t)n, before, behind, &d.start, &d.end, &gone); if (!gone && d.fix_path && !strcmp(d.fix_path, f->path)) part_of_edit(a, b, (uint32_t)n, before, behind, &d.fix_start, &d.fix_end, &gone); if (!gone) p->said[k++] = d; }
         p->said_count = k;
@@ -466,7 +489,7 @@ LspFile *lsp_document(const Js *params) { LspFile *f = document(params); return 
 static void did_open(const Js *params) {
     LspFile *f = document(params); const Js *text = js_get(params, "textDocument.text"); if (!f || !text || text->kind != JS_STRING) return;
     free(f->uri); f->uri = copied(js_text(params, "textDocument.uri"), strlen(js_text(params, "textDocument.uri"))); f->version = js_int(params, "textDocument.version", 0);
-    bool same = f->text && !f->missing && f->len == text->len && !memcmp(f->text, text->text, text->len); f->open = true; f->missing = false; f->bundled = false;
+    bool same = f->text && !f->missing && f->len == text->len && !memcmp(f->text, text->text, text->len); f->open = true; f->missing = f->bundled = f->told_all = false;
     if (!same) { forget_told(f); take_text(f, copied(text->text, text->len), text->len); }
     if (is_manifest(f->path)) { check_folder(f->path); return; }
     f->home = NULL; check_users(f, 0); tidy();

@@ -8,6 +8,7 @@
 #define _DEFAULT_SOURCE
 #endif
 #include "lsp.h"
+#include "slice.h"
 #include "package.h"
 #include <errno.h>
 #ifndef _WIN32
@@ -157,9 +158,9 @@ static void part(char kind, StrBuf *b) {
     send_all(&head); send_all(b); sb_free(&head);
 }
 static const char *file_of(const SourceSet *ss, Span at) { return at.file_id >= 0 && at.file_id < ss->count ? ss->files[at.file_id].path : ""; }
-typedef struct Child { const LookAsk *ask; bool second, ok; } Child;
+typedef struct Child { const LookAsk *ask; bool second, ok, part; } Child;
 static Child child;
-static void send_diags(const ClackSeen *s) {
+static void send_diags(const ClackSeen *s) {  /* `Q` in place of the files and the proofs: those are as they were, for this was a part of the program */
     StrBuf b = {0};
     put_num(&b, s->ok);
     put_num(&b, (uint32_t)s->diags->count);
@@ -171,6 +172,7 @@ static void send_diags(const ClackSeen *s) {
         if (d->fix.present) { put_text(&b, file_of(s->ss, d->fix.span)); put_num(&b, d->fix.span.start); put_num(&b, d->fix.span.end); put_text(&b, d->fix.replacement ? d->fix.replacement : ""); put_text(&b, d->fix.message ? d->fix.message : ""); }
     }
     part('D', &b);
+    if (s->of) { part('Q', &b); sb_free(&b); return; }
     /* The files it was made of: those of packages with their text, which no folder has. */
     int n = 0; for (int i = 0; i < s->ss->count; ++i) n += strncmp(s->ss->files[i].path, "clack/", 6) != 0;
     put_num(&b, (uint32_t)n);
@@ -252,12 +254,14 @@ static void send_types(const ClackSeen *s, const LookAsk *ask) {
 }
 static void finish_types(const SourceSet *ss, const SemaProgram *sema) {
     ClackSeen s = {.ss = ss, .sema = sema}; send_types(&s, child.ask);
-    StrBuf b = {0}; put_num(&b, child.ok); part('E', &b); _exit(0);
+    StrBuf b = {0}; put_num(&b, child.part ? 2 : child.ok); part('E', &b); _exit(0);
 }
 /* The second time through is for the types alone: the proofs are known by then. */
 static void on_all(const SourceSet *ss, const SemaProgram *sema) { if (child.second && told.type_count) finish_types(ss, sema); }
 static void seen(void *at, const ClackSeen *s) {
     Child *c = at;
+    if (!s) { told.type_count = told.call_count = 0; return; }
+    if (s->of) { send_diags(s); c->ok = s->ok; c->part = true; if (c->ask->complete && told.type_count) finish_types(s->ss, s->sema); return; }
     if (!c->second) { send_diags(s); c->ok = s->ok; }
     if (c->ask->types && (c->second || told.type_count)) finish_types(s->ss, s->sema);
 }
@@ -289,11 +293,16 @@ bool look_start(Look *l, const LookAsk *ask) {
     if (!pid) {
         as_child(); quiet_input(); dup2(err[1], 2);
         close(out[0]); close(err[0]); to_parent = out[1];
-        child = (Child){.ask = ask};
-        BuildRequest r = {.input_path = ask->path, .check_only = true, .offline = true, .locked = true, .seen = seen, .seen_at = &child};
+        child = (Child){.ask = ask}; clack_wishes = ask->wishes; clack_wish_count = ask->wish_count;
+        BuildRequest r = {.input_path = ask->path, .check_only = true, .offline = true, .locked = true, .seen = seen, .seen_at = &child, .seen_parts = ask->quick};
         static const ClackWatch watch = {on_type, on_call, on_all};
         clack_watch = &watch;
         clack_cmd_check(&r);
+        if (child.part) {
+            if (ask->complete || !child.ok) { StrBuf b = {0}; put_num(&b, 2); part('E', &b); _exit(0); }
+            child.part = r.seen_parts = false; told.type_count = told.call_count = 0;  /* a file was opened: now the types of all of it */
+            clack_cmd_check(&r);
+        }
         /* A program that did without the stage that knows all types goes through it now, for its types only. */
         if (ask->types) { child.second = true; told.type_count = told.call_count = 0; r.whole = true; clack_cmd_check(&r); }
         StrBuf b = {0}; put_num(&b, 0); part('E', &b);

@@ -67,6 +67,7 @@ typedef struct Node {
     bool gate;                               /* of a `use` with a `*`: what it names is being looked for. When that is known, `value` or `body` has it, and `doc` for which module tree */
 } Node;
 
+typedef struct Hole { uint32_t start, end; } Hole;
 typedef struct LspFile {
     char *path;                /* as the compiler names it */
     char *text; uint32_t len;
@@ -79,6 +80,8 @@ typedef struct LspFile {
     uint64_t serial;           /* counts up with every text it gets */
     bool has_unread;
     /* What the compiler said of it, moved along with the edits since. */
+    Hole *holes; int hole_count;   /* where something of it was lost with an edit */
+    bool told_all;             /* all there is to say, but for what edits changed */
     struct Fact *facts; int fact_count;
     struct Call_ *calls; int call_count;
     struct Proof *proofs; int proof_count;
@@ -158,6 +161,9 @@ typedef struct LookAsk {
     const char *path;          /* a folder or a file */
     bool types;                /* also the types of what is in the files that `wants` names */
     bool (*wants)(void *at, const char *path); void *at;
+    bool quick;                /* a large program: look only at what the edits can have changed */
+    const struct ClackWish *wishes; int wish_count;   /* check what is there, too */
+    bool complete;             /* the types are known but for that */
 } LookAsk;
 bool look_start(Look *l, const LookAsk *ask);
 void look_stop(Look *l);
@@ -181,7 +187,8 @@ typedef struct Project {
     Look look; bool looking, waits; int64_t due, last_ms, edited;   /* `waits`: a check at `due` */
     Said *said; int said_count; Arena said_mem;
     bool known, ok;            /* what the last check that came to its end said; `known` is over with the next edit */
-    bool got_diags, got_types; char **names; int name_count;  /* of the check that runs */
+    bool large;                /* a check of all of it takes a while */
+    bool got_diags, got_types, got_part, got_all; char **names; int name_count;  /* of the check that runs */
     char **shown; int shown_count;                            /* the files the editor has diagnostics of */
     struct Project *next;
 } Project;

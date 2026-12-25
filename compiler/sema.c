@@ -3182,9 +3182,10 @@ static bool in_program(Sema *s,const char *path) {
     for (int i=0;s->packages && i<s->packages->n;i++) for (int k=0;k<s->packages->v[i].use_count;k++) if (strlen(s->packages->v[i].uses[k].alias)==n && !strncmp(s->packages->v[i].uses[k].alias,path,n)) return true;
     return false;
 }
-/* `use package::name;` of something the package does not have. */
+/* `use package::name;` of something the package does not have. What could not be read may have had the name: that is all there is to say then. */
 static void uses_exist(Sema *s) {
     SemaProgram *p=s->p;
+    if (s->d->error_count) return;
     for (int i=0;s->packages && i<p->use_count;i++) {
         Item *u=p->all_uses[i]; const Package *from=&s->packages->v[package_of(s,u->module)];
         const char *path=u->use_path,*n=last(path); int to=-1;

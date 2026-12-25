@@ -7,6 +7,10 @@ typedef enum { SLICE_OFF, SLICE_LEARN, SLICE_PART } SliceMode;
 extern SliceMode clack_slice;
 extern bool clack_slice_again;  /* the same check comes once more: keep what it is to look at besides */
 
+/* Functions that are to be checked though they are as they were: those that lie in one of these places. */
+typedef struct ClackWish { const char *path; uint32_t start, end; } ClackWish;
+extern const ClackWish *clack_wishes; extern int clack_wish_count;
+
 /* What is known of the program from the last check that found no fault. SLICE_SAME: nothing has changed since; SLICE_SOME: a part is
  * ready to be checked; SLICE_ALL: all of it has to be, and is learned from. `question`: what else the answer depends on. */
 typedef enum { SLICE_SAME, SLICE_SOME, SLICE_ALL } SliceAnswer;

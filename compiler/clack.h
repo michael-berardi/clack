@@ -1152,6 +1152,7 @@ void clack_cas_leave(void);
 typedef struct ClackSeen {
     const SourceSet *ss; const SemaProgram *sema; const MirProgram *mir; const VerifyReport *proofs; const DiagList *diags;
     const struct PackageSet *packages; bool ok;
+    int of;                      /* 0: all of the program; 1: of what an edit can have changed; 2: nothing, for no edit matters */
 } ClackSeen;
 typedef struct BuildRequest {
     const char *input_path;      /* .cl/.rt/.rs file or project directory */
@@ -1181,6 +1182,7 @@ typedef struct BuildRequest {
     char **run_argv;
     void (*seen)(void *at, const ClackSeen *);  /* a check for the language server: told instead of printed */
     void *seen_at;
+    bool seen_parts;             /* it is enough to look at what the edits since the last such check can have changed */
     bool whole;                  /* go through the stage that knows all types, whatever the program looks like */
 } BuildRequest;
 

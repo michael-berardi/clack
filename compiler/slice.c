@@ -17,7 +17,7 @@
 #include <unistd.h>
 #endif
 
-SliceMode clack_slice; bool clack_slice_again;
+SliceMode clack_slice; bool clack_slice_again; const ClackWish *clack_wishes; int clack_wish_count;
 enum { NONE=-1 };
 typedef enum { E_FN, E_TYPE, E_TRAIT, E_IMPL, E_MOD, E_FILE_MOD, E_USE, E_CONST, E_MACRO, E_CALL, E_EXTERN, E_INNER } EntryKind;
 enum { WHOLE=1, GENERIC=2, UNBUILT=4, OF_TRAIT=8, TRAIT_IMPL=16, HAS_BODY=32, FACTS=64, STORES=128, STOPS=256, SPECIAL=512, GLOB=1024, RENAMES=4096, PROMISES=8192 };
@@ -285,6 +285,8 @@ static void keys(Index *x,const Filed *f) {
 }
 static int file_of(const Index *x,const char *path) { for (int i=0;i<x->files.n;i++) if (eq(str(x,x->files.v[i].path),path)) return i; return NONE; }
 static bool look_at(const char *path,Filed *f) {
+    size_t len; const char *text=clack_unsaved?clack_unsaved(path,&len):NULL;  /* an editor has it open: what counts is the text */
+    if (text) { f->mtime=(int64_t)(mix(3,text,len)>>1); f->size=(int64_t)len; f->inode=NONE; return true; }
     struct stat st; if (stat(path,&st)) return false;
 #ifdef __APPLE__
     f->mtime=(int64_t)st.st_ctimespec.tv_sec*1000000000+st.st_ctimespec.tv_nsec;  /* of any change: the other one can be set back */
@@ -427,15 +429,21 @@ static bool says_one(const Index *x,const Spread *s,uint32_t from,uint32_t count
     for (uint32_t k=from;k<from+count;k++) { uint32_t n=x->refs.v[k]; if (s->names[n&NAME]&(n&MEMBER?AS_MEMBER:AS_ITEM)) return true; }
     return false;
 }
+static void wished(void) {
+    for (int w=0;w<clack_wish_count;w++) {
+        int f=file_of(&now,clack_wishes[w].path); if (f<0) continue;
+        for (uint32_t i=now.files.v[f].first,to=i+now.files.v[f].count;i<to;i++) { const Entry *e=&now.entries.v[i]; if (e->kind==E_FN && e->start<=clack_wishes[w].end && e->end>=clack_wishes[w].start && built(&now,(int)i)) checked[i]=true; }
+    }
+}
 /* Which functions have to be checked. False: all of them, or it cannot be told. */
 static bool affected(bool *some) {
     Spread s={.names=zeroed((size_t)now.text.n)}; bool any=false; int count=0,functions=0;
-    unsigned char *kept=zeroed((size_t)was.entries.n);
+    unsigned char *kept=zeroed((size_t)was.entries.n); wished();
     for (int i=0;i<now.entries.n;i++) {
         const Entry *e=&now.entries.v[i],*o=before[i]>=0?&was.entries.v[before[i]]:NULL;
         if (o) kept[before[i]]=1;
         if (!o || o->head!=e->head || ((o->flags^e->flags)&(WHOLE|UNBUILT|HAS_BODY|GENERIC))) { moved(&s,&now,i); if (o) moved(&s,&was,before[i]); any=true; checked[i]=built(&now,i); }
-        else if (o->body!=e->body && built(&now,i)) { checked[i]=any=true; if (e->flags&WHOLE) moved(&s,&now,i); }
+        else if ((o->body!=e->body || checked[i]) && built(&now,i)) { checked[i]=any=true; if (e->flags&WHOLE) moved(&s,&now,i); }
     }
     for (int i=0;i<was.entries.n;i++) if (!kept[i]) { moved(&s,&was,i); any=true; }
     free(kept);
@@ -811,10 +819,10 @@ SliceAnswer clack_slice_begin(const char *index_path,const char *question) {
     for (int i=0;i<was.files.n;i++) {
         Filed f=was.files.v[i]; if (f.memory) continue;  /* in the question */
         if (!look_at(str(&was,f.path),&f)) goto done;
-        const Filed *o=&was.files.v[i]; bool same=f.size==o->size && f.mtime==o->mtime && f.inode==o->inode && f.mtime<was.h.written-20000000;
+        const Filed *o=&was.files.v[i]; bool same=f.size==o->size && f.mtime==o->mtime && f.inode==o->inode && (f.inode==NONE || f.mtime<was.h.written-20000000);
         if (!same) { other[i]=true; others++; }
     }
-    if (!others) { answer=SLICE_SAME; goto done; }
+    if (!others && !clack_wish_count) { answer=SLICE_SAME; goto done; }
     if (!renewed(other,&a)) goto done;
     checked=zeroed(sizeof(bool)*(size_t)now.entries.n); want=zeroed((size_t)now.entries.n);
     defining=lists(&now,false); bool any,some=affected(&any);
