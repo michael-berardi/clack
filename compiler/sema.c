@@ -1060,6 +1060,11 @@ static void pattern(Sema *s,Pattern *p,char *t,TypeExpr *full,bool matching,bool
             if (cases?!lookup_variant(cases,variant(p)):in_program(s,p->name)) error(s,"CL3005",p->span,cases?"this enum has no such case":"undefined name",variant(p));
         }
         if (v && !p->field_names && v->tuple_count) spread(s,p,v->tuple_count);
+        if (v && p->field_names) for (int i=0;i<p->sub_count;i++) {
+            bool there=v->tuple_count && p->field_names[i] && *p->field_names[i]>='0' && *p->field_names[i]<='9';
+            for (int j=0;j<v->struct_field_count;j++) there|=eq(v->struct_fields[j].name,p->field_names[i]);
+            if (!there && p->field_names[i]) error(s,"CL3007",p->subpats[i]->span,"this case has no such field",p->field_names[i]);
+        }
         if (v && p->field_names && !p->has_rest && p->sub_count<v->struct_field_count) error(s,"CL3007",p->span,"a field is missing from this pattern; write it, or `..`",variant(p));
         if (p->kind==PAT_IDENT || (p->kind==PAT_ENUM && !p->sub_count && !p->variant)) {
             if (matching && const_named(s,p->name)) {

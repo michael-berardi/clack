@@ -10,6 +10,7 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - **`#[cfg(..)]` is obeyed.** It was read and ignored, so `#[cfg(test)]` code was part of every build. It is now part of `clack test` only.
 - **`clack check` refuses names that nothing has:** `package::NAME`, `module::NAME`, `Enum::Case` and `use package::name`. Some of these failed only in `clack build` before, and an unused `use` not at all.
 - **An `unsafe fn` is called in an `unsafe` block only** (`CL3103`), as in Rust. An `extern "C" fn` of your own, with a body, needs none any more.
+- A field in the pattern of an enum's case that the case does not have is refused (`CL3007`). It was read and ignored.
 - Paths inside an `Option`, a list, a tuple, a `Result` or a derived type are compared as paths: `Some(a/b/)` equals `Some(a/b)`.
 - A write to a pipe that nobody reads gives a `BrokenPipe` error, as in Rust. It ended the program. `println!` still does, so `program | head` works as before.
 - `&x as usize` is refused. It gave the value of `x`.
