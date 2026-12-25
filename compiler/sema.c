@@ -113,6 +113,7 @@ static void *grow(Sema *s, void *old, int n, size_t sz) {
 }
 #define ADD(v,n,x) do { (v)=grow(s,(v),(n),sizeof(*(v))); (v)[(n)++]=(x); } while (0)
 static NameIndex by_name(Arena *a,const char **names,int n);
+static int name_slot(const NameIndex *x,const char *n);
 static Item *find(Item **items,int n,const char *name) {
     name=last(name); if (!name) return NULL;
     for (int i=0;i<n;i++) { const char *has=items[i]->name; if (has && *has==*name && !strcmp(has,name)) return items[i]; }
@@ -120,7 +121,7 @@ static Item *find(Item **items,int n,const char *name) {
 }
 /* The same for the types and the C functions of a program whose items all have their names: by hash. */
 enum { STRUCTS, ENUMS, EXTERNS, CASES, LOOKUPS };
-typedef struct Lookup { Item **items; int n; NameIndex by; const char **names; Item **of; } Lookup;
+typedef struct Lookup { Item **items; int n; NameIndex by,place; const char **names; Item **of; } Lookup;  /* place: with the module before the name */
 static Item *find_fast(Sema *s,int kind,Item **items,int n,const char *name);
 #define KIND_struct STRUCTS
 #define KIND_enum ENUMS
@@ -1370,13 +1371,18 @@ bool clack_std_module(const char *n) {
 /* Later stages find an item by its name alone, so those that share one get distinct names here: the module path joins the
  * name. A function in a module named like a standard one is always renamed, or the library's would win. */
 static void unique_among(Sema *s,Item **items,int n,Item **others,int other_n) {
+    const char **own=arena_alloc(s->a,sizeof(*own)*(size_t)(n+1)),**theirs=arena_alloc(s->a,sizeof(*theirs)*(size_t)(other_n+1));
+    for (int i=0;i<n;i++) own[i]=items[i]->is_method?NULL:items[i]->source_name;
+    for (int i=0;i<other_n;i++) theirs[i]=others[i]->source_name;
+    NameIndex mine=by_name(s->a,own,n),other=by_name(s->a,theirs,other_n);
     for (int i=0;i<n;i++) {
         Item *f=items[i];
         if (f->is_method || (f->is_extern_c && !f->body)) continue;
         const char *module=f->module?f->module:"root";
         bool shared=f->kind==ITEM_FN && f->module && clack_std_module(last(module));
-        for (int j=0;j<n && !shared && f->module;j++) shared=j!=i && !items[j]->is_method && eq(items[j]->source_name,f->source_name);
-        for (int j=0;j<other_n && !shared;j++) shared=eq(others[j]->source_name,f->source_name);
+        int first=f->module?clack_named(&mine,f->source_name):-1;
+        shared|=first>=0 && (first!=i || mine.next[i]>=0);
+        shared|=clack_named(&other,f->source_name)>=0;
         if (!shared) continue;
         size_t size=strlen(module)+strlen(f->source_name)+24;
         char *flat=arena_alloc(s->a,size),*unique=arena_alloc(s->a,size),*to=flat;
@@ -1475,7 +1481,12 @@ static Item *at_path(Sema *s,Item **items,int n,const char *base,const char *pat
     const char *name=last(path);
     size_t prefix=(size_t)(name-path);
     const char *module=join_path(s,base,prefix>=2?arena_strndup(s->a,path,prefix-2):NULL);
-    if (!(s->fn || s->settled) || !n) return in_module(items,n,module,name);
+    if (!(s->fn || s->settled) || !n) {
+        const Lookup *x=items==s->types?s->called:NULL; if (!x || x->items!=items || x->n!=n) return in_module(items,n,module,name);
+        const char *place=join_path(s,module,name);
+        for (int i=place?clack_named(&x->place,place):-1;i>=0;i=x->place.next[i]) if (!items[i]->is_method && eq(items[i]->source_name,name) && same_module(items[i]->module,module)) return items[i];
+        return NULL;
+    }
     Index *x=index_of(s,items,n); for (struct Same *one=x->same[said_at(x,name)];one;one=one->next) if (same_module(one->it->module,module)) return one->it;
     return NULL;
 }
@@ -2864,8 +2875,11 @@ static Item *type_seen(Sema *s,const char *here,const char *path,Span at,int ste
         Lookup *x=s->called=arena_alloc(s->a,sizeof(*x)); *x=(Lookup){.items=s->types,.n=s->type_count,.names=arena_alloc(s->a,sizeof(char *)*(size_t)s->type_count)};
         for (int i=0;i<s->type_count;i++) x->names[i]=s->types[i]->source_name?s->types[i]->source_name:"";
         x->by=by_name(s->a,x->names,s->type_count);
+        const char **places=arena_alloc(s->a,sizeof(char *)*(size_t)s->type_count);
+        for (int i=0;i<s->type_count;i++) places[i]=s->types[i]->source_name?join_path(s,s->types[i]->module,s->types[i]->source_name):NULL;
+        x->place=by_name(s->a,places,s->type_count);
     }
-    for (int i=s->type_count && n?clack_named(&s->called->by,n):-1;i>=0;i=s->called->by.next[i]) { fits++; hides|=hides_library(s->types[i]); like|=like_library(s,s->types[i]); if (s->types[i]->package==mine) { own=s->types[i]; owned++; } }
+    for (int i=s->type_count && n?clack_named(&s->called->by,n):-1;i>=0;i=s->called->by.next[i]) { fits++; hides|=s->types[i]->kind==ITEM_TYPE_ALIAS && hides_library(s->types[i]); like|=(s->types[i]->kind==ITEM_TRAIT || !strcmp(n,"Ordering")) && like_library(s,s->types[i]); if (s->types[i]->package==mine) { own=s->types[i]; owned++; } }
     bool plain=!strstr(path,"::");
     if (hides) own=NULL;  /* only where it is defined, or a `use` brings it in */
     if (like && means_library(s,here,path,at)) return NULL;
@@ -3324,7 +3338,8 @@ void clack_index_names(Arena *a,SemaProgram *p) {
         v[2][k]=p->all_impls[i]->methods[j]->name; p->method[k++]=(struct Method){p->all_impls[i],p->all_impls[i]->methods[j]};
     }
     for (int i=0;i<n[3];i++) v[3][i]=p->all_extern_fns[i]->name;
-    k=0; for (int i=0;i<p->enum_count;i++) for (int j=0;j<p->all_enums[i]->variant_count;j++) v[4][k++]=p->all_enums[i]->variants[j].name;
+    p->variant=arena_alloc(a,sizeof(*p->variant)*(size_t)(variants+1));
+    k=0; for (int i=0;i<p->enum_count;i++) for (int j=0;j<p->all_enums[i]->variant_count;j++) { p->variant[k]=(struct VariantOf){p->all_enums[i],j}; v[4][k++]=p->all_enums[i]->variants[j].name; }
     for (int i=0;i<n[5];i++) v[5][i]=p->all_impls[i]->target_type;
     NameIndex *to[6]={&p->fns,&p->types,&p->methods,&p->externs,&p->variants,&p->impls};
     for (int i=0;i<6;i++) *to[i]=by_name(a,v[i],n[i]);

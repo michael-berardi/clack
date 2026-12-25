@@ -56,7 +56,7 @@ SKIPPED read: no value of type `File` can be made for `f`
 14 passed; 0 failed (13 unchanged, not run again)
 ```
 
-A test that passed is not run again until something that it can reach has changed: a function, however deep, a constant, a type, a macro, a package, a file of `include_str!`, the compiler, or an option. When no test is left to run, nothing is compiled.
+A test that passed is not run again until something that it can reach has changed: a function, however deep, a constant, a type, a macro, a package, a file of `include_str!`, the compiler, or an option. When no test is left to run, nothing is compiled; when some are, only the code that they reach. So `clack test -- name` is quick in a large program, too.
 
 A test that can reach something outside of the program runs every time: a file, the clock, the environment, the network, another process, a thread, a lock, or a C function. `clack test -v` names what it is. A test that failed always runs again.
 

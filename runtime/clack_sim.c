@@ -400,7 +400,7 @@ static bool wait_here(int why, Object *on_, int64_t until) {
 }
 
 /* ---- Locks ---- */
-bool clack_sim_tries;  /* set by a program with a try_lock: only that can see a lock that is held for a moment, so only there giving it back is a step of its own */
+bool clack_sim_tries = false;  /* set by a program with a try_lock: only that can see a lock that is held for a moment, so only there giving it back is a step of its own */
 /* Whoever waits for a lock can go on exactly while it could have it. Who reads already and wants to read again cannot while somebody waits
  * to write: the systems let the writer go first, and each then waits for the other. */
 static bool is_free(const Object *o, bool reads, const Task *who) {
@@ -2055,6 +2055,6 @@ int clack_sim_test(const char *name, int how, int schedules, const char *panics)
     return 1;
 }
 #else
-bool clack_sim_tries;
+bool clack_sim_tries = false;
 int clack_sim_test(const char *name, int how, int schedules, const char *panics) { (void)name; (void)how; (void)schedules; (void)panics; fputs("error: simulated tests need macOS or Linux\n", stderr); return 1; }
 #endif

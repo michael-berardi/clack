@@ -248,6 +248,53 @@ static bool tests_over(const BuildRequest *r, TestRun *t) {
     return t->over = true;
 }
 
+/* Which tests are left to run; NULL when the options do not say, and then the program has to have all of them. `question` becomes that of
+ * the program with only these. */
+static bool *tests_left(Build *b, TestRun *t) {
+    Asked q = asked_of(b->req);
+    if (!q.reuse || t->program_wanted || b->req->contracts) return NULL;
+    bool *run = arena_alloc(&t->arena, (size_t)t->list.n + 1);
+    int left = 0;
+    StrBuf s = {0};
+    key_part(&s, b->question);
+    for (int i = 0; i < t->list.n; ++i) {
+        const ClackTest *x = &t->list.v[i];
+        run[i] = asked_for(&q, x) && !(x->ignored && !q.only_ignored && !q.also_ignored) && !x->proved && !x->skip && passed_before(&q, t, x) < 0;
+        left += run[i];
+        sb_push_char(&s, run[i] ? '1' : '0');
+    }
+    bool some = left && left < t->list.n;
+    if (some && *b->question) clack_sha256_hex_buf((const uint8_t *)s.data, s.len, b->question);
+    sb_free(&s);
+    return some ? run : NULL;
+}
+/* A program that has these tests and more will do as well: the plan says what is not to be run. */
+static bool answered_for_the_rest(Build *b, TestRun *t) {
+    char whole[65];
+    memcpy(whole, b->question, sizeof(whole));
+    if (tests_left(b, t) && answered(b)) return true;
+    memcpy(b->question, whole, sizeof(whole));
+    return answered(b);
+}
+static bool compile_the_rest(Build *b, TestRun *t) {
+    const bool *run = tests_left(b, t);
+    StrBuf c = b->c, few = {0};
+    int units = b->units.n;
+    if (run && (b->sliced = clack_test_slice(&t->list, run, b->project.sources.n || b->project.libs.n, &few))) {
+        b->c = few; b->units.n = 0;
+        if (b->req->verbose) fprintf(stderr, "clack: compiling only what these tests reach: %zu of %zu KB\n", few.len >> 10, c.len >> 10);
+    }
+    bool ok = compile_artifact(b);
+    if (!ok && b->sliced) {  /* nothing was said about it yet */
+        if (b->req->verbose) fputs("clack: that is not all they need; compiling everything\n", stderr);
+        b->sliced = false; b->c = c; b->units.n = units; c = few;
+        ok = compile_artifact(b);
+    }
+    if (c.data != b->c.data) sb_free(&c);
+    if (b->sliced) for (int i = 0; i < units; ++i) sb_free(&b->units.v[i]);
+    return ok;
+}
+
 static void as_word(StrBuf *s, const char *word) {
     if (*word && !word[strspn(word, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./,:=+@%")]) { sb_push_str(s, word); return; }
     sb_push_char(s, '\'');

@@ -13,7 +13,7 @@
 typedef struct { const char *name; size_t len; int first; } Name;           /* a name that the C defines */
 typedef struct { size_t from, to; int name, next, order; bool body; } Part;  /* a piece of it at the top level; `next`: another one of that name */
 typedef struct { uint8_t hash[32]; int *refs; int ref_count, ref_cap; const char *reaches; bool changes, ready, has_body; } Node;
-typedef struct {
+typedef struct TestIndex {
     Arena *a; const char *c; size_t len; const SourceSet *ss;
     Part *parts; int part_count, part_cap;
     Name *names; Node *nodes; int name_count, name_cap;
@@ -270,7 +270,8 @@ static void words_of(Index *x, const Walk *w, ClackTest *t) {
 }
 
 void clack_test_keys(Arena *a, const char *c, size_t len, ClackTests *tests, const SourceSet *ss, const char *salt) {
-    Index own = {.a = a, .c = c, .len = len, .ss = ss}, *x = &own;
+    Index *x = tests->index = arena_alloc(a, sizeof(*x));
+    *x = (Index){.a = a, .c = c, .len = len, .ss = ss};
     take_apart(x);
     x->nodes = arena_alloc(a, sizeof(Node) * (size_t)(x->name_count + 1)); memset(x->nodes, 0, sizeof(Node) * (size_t)(x->name_count + 1));
     /* What has no name counts for every test, with all that it reaches. */
@@ -295,4 +296,87 @@ void clack_test_keys(Arena *a, const char *c, size_t len, ClackTests *tests, con
         if (t->given) words_of(x, &w, t);
     }
     sb_free(&w.seen); sb_free(&x->always);
+}
+
+/* ---- Only what some of the tests need ---- */
+static bool runs_by_itself(const Index *x, const Part *p) {
+    const char *c = x->c + p->from, *with = "__attribute__((";
+    size_t n = p->to - p->from, k = strlen(with);
+    return n > k + 11 && !strncmp(c, with, k) && (!strncmp(c + k, "constructor", 11) || !strncmp(c + k, "destructor", 10));
+}
+/* A function that a C file of the project can call: nothing says that it is the program's own. */
+static bool called_from_c(const Index *x, const Part *p) {
+    static const char *const own[] = {"static ", "CLACK_OWN ", "CLACK_SMALL ", "CLACK_COPY ", "CLACK_PART ", "typedef ", "extern "};
+    if (!p->body || x->c[p->to - 1] != '}') return false;
+    for (size_t i = 0; i < sizeof(own) / sizeof(*own); ++i) if (begins(x->c + p->from, p->to - p->from, own[i])) return false;
+    return true;
+}
+bool clack_test_slice(ClackTests *tests, const bool *run, bool with_c, StrBuf *out) {
+    Index *x = tests->index;
+    int table = x ? find(x, "cl_table", 8) : -1, first = x ? find(x, "main", 4) : -1, depth = 0;
+    if (table < 0 || first < 0) return false;
+    bool *kept = arena_alloc(x->a, (size_t)x->name_count), *left_out = arena_alloc(x->a, (size_t)x->name_count);
+    int *stack = arena_alloc(x->a, sizeof(int) * (size_t)(x->name_count + 1));
+    memset(kept, 0, (size_t)x->name_count); memset(left_out, 0, (size_t)x->name_count);
+    for (int i = 0; i < tests->n; ++i) if (!run[i]) {
+        int entry = tests->v[i].entry ? find(x, tests->v[i].entry, strlen(tests->v[i].entry)) : -1;
+        if (entry < 0) return false;
+        left_out[entry] = true;
+    }
+    for (int i = 0; i < tests->n; ++i) if (run[i]) { int entry = tests->v[i].entry ? find(x, tests->v[i].entry, strlen(tests->v[i].entry)) : -1; if (entry < 0) return false; left_out[entry] = false; }
+#define KEEP(i) do { int k_ = (i); if (!kept[k_] && !left_out[k_]) { kept[k_] = true; stack[depth++] = k_; } } while (0)
+    KEEP(first);
+    Node loose = {0}; StrBuf not_needed = {0};
+    for (int i = 0; i < x->part_count; ++i) {
+        if (x->parts[i].name < 0) read_part(x, &loose, &x->parts[i], &not_needed);
+        else if (runs_by_itself(x, &x->parts[i]) || (with_c && called_from_c(x, &x->parts[i]))) KEEP(x->parts[i].name);
+    }
+    sb_free(&not_needed);
+    for (int i = 0; i < loose.ref_count; ++i) KEEP(loose.refs[i]);
+    for (size_t i = 0, end; i < x->len; i = end + 1) {  /* a macro names what it stands for, and all macros stay */
+        for (end = i; end < x->len && x->c[end] != '\n'; ++end) {}
+        if (x->c[i] != '#' || !strncmp(x->c + i, "#line", 5)) continue;
+        for (size_t k = i, n; k < end; k += n ? n : 1) {
+            for (n = 0; k + n < end && word(x->c[k + n]); ++n) {}
+            int name = n ? find(x, x->c + k, n) : -1;
+            if (name >= 0) KEEP(name);
+        }
+    }
+    while (depth) { const Node *n = ready(x, stack[--depth]); for (int i = 0; i < n->ref_count; ++i) KEEP(n->refs[i]); }
+#undef KEEP
+    size_t left = 0, most = x->len / 2, line = 0, line_len = 0, at = 0;
+    for (int i = 0; i < x->part_count; ++i) if (x->parts[i].name < 0 || kept[x->parts[i].name]) left += x->parts[i].to - x->parts[i].from;
+    if (left > most) return false;
+    const char *c = x->c;
+    for (int i = 0; i <= x->part_count; ++i) {
+        size_t to = i < x->part_count ? x->parts[i].from : x->len;
+        while (at < to) {  /* between two parts: lines for the preprocessor and comments. Of `#line` only the last before a part that stays */
+            size_t from = at;
+            if (c[at] == '#') {
+                while (at < to && c[at] != '\n') at += c[at] == '\\' && at + 1 < to ? 2 : 1;
+                if (!strncmp(c + from, "#line", 5)) { line = from; line_len = at - from; }
+                else { sb_push_char(out, '\n'); sb_push_len(out, c + from, at - from); sb_push_char(out, '\n'); }
+                continue;
+            }
+            size_t next = over(c, at, to);
+            at = next == at ? at + 1 : next;
+        }
+        if (i == x->part_count) break;
+        const Part *p = &x->parts[i];
+        at = p->to;
+        if (p->name >= 0 && !kept[p->name]) continue;
+        sb_push_char(out, '\n');
+        if (line_len) { sb_push_len(out, c + line, line_len); sb_push_char(out, '\n'); line_len = 0; }
+        if (p->name != table) { sb_push_len(out, c + p->from, p->to - p->from); continue; }
+        for (size_t k = p->from; k < p->to;) {
+            size_t next = over(c, k, p->to), n = 0;
+            if (next != k) { sb_push_len(out, c + k, next - k); k = next; continue; }
+            while (k + n < p->to && word(c[k + n])) ++n;
+            int name = n ? find(x, c + k, n) : -1;
+            if (name >= 0 && left_out[name]) sb_push_str(out, "0"); else sb_push_len(out, c + k, n ? n : 1);
+            k += n ? n : 1;
+        }
+    }
+    sb_push_char(out, '\n');
+    return true;
 }

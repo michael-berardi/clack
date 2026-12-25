@@ -817,9 +817,10 @@ typedef struct SemaProgram {
     int unsafe_block_count;
     bool has_rust_dialect;
     /* By name, once the checker is done. `fns` as in all_fns, `types` as in all_structs and then all_enums, `methods` as in `method` below,
-     * `externs` as in all_extern_fns. `variants` only says whether there is one. */
+     * `externs` as in all_extern_fns. `variants` as in `variant`. */
     NameIndex fns, types, methods, externs, variants, impls;  /* impls: by the type they are for */
     struct Method { Item *impl, *fn; } *method;
+    struct VariantOf { Item *of; int at; } *variant;
     int library_file, traits_file;  /* the library's own sources, or below 0 */
 } SemaProgram;
 
@@ -1072,9 +1073,12 @@ typedef struct ClackTest {
     int64_t *words; int word_count;       /* the numbers and the texts in the code it reaches */
     const char **texts; int text_count;
 } ClackTest;
-typedef struct ClackTests { ClackTest *v; int n, cap; Arena *arena; } ClackTests;
+typedef struct ClackTests { ClackTest *v; int n, cap; Arena *arena; struct TestIndex *index; } ClackTests;
 /* Works out `key`, `reaches`, `words` and `texts` of each from the generated C. `salt`: what else a result depends on. */
 void clack_test_keys(Arena *a, const char *c, size_t len, ClackTests *tests, const SourceSet *ss, const char *salt);
+/* The same C with only what the tests with `run[i]` reach; in the table the others have no function. After clack_test_keys, while its C is
+ * still there. False when it would not be less than half of it. with_c: C files of the project may call what is not `static`. */
+bool clack_test_slice(ClackTests *tests, const bool *run, bool with_c, StrBuf *out);
 
 /* ---- Verified-Semantics Portable C11 Backend ---- */
 typedef struct CodegenOpts {
