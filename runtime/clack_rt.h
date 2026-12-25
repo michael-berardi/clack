@@ -369,6 +369,8 @@ void clack_at_thread_end(void (*end)(void *), void *of);  /* the value of a thre
 void clack_thread_ends(void);
 bool clack_once_first(int64_t *once);  /* true for the one that is to make the value; every other one waits for it */
 void clack_once_done(int64_t *once);
+void clack_once_poison(void *once);
+void clack_once_reset(int64_t *once);
 ClackString clack_str_from_len(const char *s, size_t len);
 ClackString clack_str_clone(ClackString s);
 #if defined(__GNUC__) || defined(__clang__)

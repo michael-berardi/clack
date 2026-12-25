@@ -3552,7 +3552,7 @@ static void traits_of_language(Sema *s,bool methods) {
         Item *it=m->items[i]; const char *cut=strstr(it->name?it->name:"","__std");
         if (it->kind==ITEM_FN) it->swaps=attr(it,"swaps");
         if ((it->kind!=ITEM_STRUCT && it->kind!=ITEM_ENUM) || !cut || it->span.start<std) continue;
-        it->source_name=arena_strndup(s->a,it->name,(size_t)(cut-it->name)); it->is_text=attr(it,"text"); it->is_pointer=attr(it,"pointer");
+        it->source_name=arena_strndup(s->a,it->name,(size_t)(cut-it->name)); it->is_text=attr(it,"text"); it->is_pointer=attr(it,"pointer"); it->is_read_only=attr(it,"read_only");
     }
 }
 bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,

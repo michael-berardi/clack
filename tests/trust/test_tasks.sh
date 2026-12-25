@@ -21,7 +21,7 @@ for san in address thread; do
   fi
 done
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-for name in tasks tasks_values tasks_exits tasks_channels tasks_races tasks_closures tasks_linear tasks_generic tasks_closure_values tasks_std tasks_names tasks_net tasks_arms tasks_futures; do for cc in "" release $checkers; do
+for name in tasks tasks_values tasks_exits tasks_channels tasks_races tasks_closures tasks_linear tasks_generic tasks_closure_values tasks_std tasks_names tasks_net tasks_arms tasks_futures tasks_sync_fixes; do for cc in "" release $checkers; do
   rm -rf "$tmp/run"; mkdir "$tmp/run"
   case "$cc" in
     "") "$clack" build -o "$tmp/a" "$root/tests/trust/$name.cl" ;;
@@ -124,3 +124,8 @@ linear "$held" "$main let h = task::spawn(async { let s = one(); work().await; c
 linear CL4001 "$main let s = one(); let r = task::timeout(100, async { work().await; close(s); }).await; }"
 linear CL4001 "$main let r = task::timeout(100, async { for s in vec![one(), one()] { close(s); work().await; } }).await; }"
 echo "ok   refused linear values in tasks"
+refused CL3008 'use std::sync::RwLock; fn main() { let rw = RwLock::new(1i64); let mut r = rw.read().unwrap(); *r = 2; }'
+refused CL3008 'use std::sync::RwLock; fn main() { let rw = RwLock::new(vec![1i64]); let mut r = rw.read().unwrap(); r.push(2); }'
+refused CL3008 'use std::task::RwLock; fn main() { let rw = RwLock::new(1i64); let mut r = rw.read(); *r = 2; }'
+refused CL3008 'use std::task::RwLock; fn main() { let rw = RwLock::new(vec![1i64]); let mut r = rw.read(); r.push(2); }'
+echo "ok   refused writes through read guards"

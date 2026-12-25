@@ -74,7 +74,7 @@ extern "C" {
     #[axiom] fn clack_std_lock_bad(m: i64, forget: bool) -> bool;
     #[axiom] fn clack_std_panicking() -> bool;
     #[axiom] fn clack_std_gate_new() -> i64;
-    #[axiom] fn clack_std_gate_take(h: i64, alone: bool, wait: bool) -> bool;
+    #[axiom] fn clack_std_gate_take(h: i64, alone: bool, wait: bool, stoppable: bool) -> bool;
     #[axiom] fn clack_std_gate_give(h: i64);
     #[axiom] fn clack_std_gate_drop(h: i64);
     #[axiom] fn clack_std_cond_new() -> i64;
@@ -109,6 +109,7 @@ extern "C" {
     #[axiom] fn clack_std_thread_yield();
     #[axiom] fn clack_std_thread_name(name: &str);
     #[axiom] fn clack_std_seat_named(name: &str);
+    #[axiom] fn clack_std_seat_name_of(task: i64, name: &str);
     #[axiom] fn clack_std_seat_mine() -> i64;
     #[axiom] fn clack_std_seat_of(task: i64) -> i64;
     #[axiom] fn clack_std_seat_keep(seat: i64) -> i64;
@@ -1657,12 +1658,16 @@ impl Builder {
     pub fn name(self, name: String) -> Builder { Builder { name: Some(name) } }
     pub fn stack_size(self, bytes: usize) -> Builder { self }
     pub fn spawn<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(self, f: F) -> Result<JoinHandle<T>, Error> {
-        let name = self.name;
-        Ok(std::thread::spawn(move || { match &name { Some(n) => { clack_std_thread_name(n); clack_std_seat_named(n); } None => {} } f() }))
+        let name = self.name; let child_name = name.clone();
+        let h = std::thread::spawn(move || { match &child_name { Some(n) => { clack_std_thread_name(n); clack_std_seat_named(n); } None => {} } f() });
+        match &name { Some(n) => { clack_std_seat_name_of(h.raw__(), n); } None => {} }
+        Ok(h)
     }
     pub fn spawn_scoped<T, F: FnOnce() -> T>(self, s: &Scope, f: F) -> Result<ScopedJoinHandle<T>, Error> {
-        let name = self.name;
-        Ok(s.spawn(move || { match &name { Some(n) => { clack_std_thread_name(n); clack_std_seat_named(n); } None => {} } f() }))
+        let name = self.name; let child_name = name.clone();
+        let h = s.spawn(move || { match &child_name { Some(n) => { clack_std_thread_name(n); clack_std_seat_named(n); } None => {} } f() });
+        match &name { Some(n) => { clack_std_seat_name_of(h.h.raw__(), n); } None => {} }
+        Ok(h)
     }
 }
 // Threads that may use what is around them, because `scope` waits for all of them, also when something panics. `s`: how many still run, and
@@ -1683,6 +1688,7 @@ impl<T> ScopedJoinHandle<T> {
         }
     }
     pub fn is_finished(&self) -> bool { self.h.is_finished() }
+    pub fn thread(&self) -> Thread { self.h.thread() }
 }
 impl Scope {
     pub fn spawn<T, F: FnOnce() -> T>(&self, f: F) -> ScopedJoinHandle<T> {
@@ -2136,7 +2142,19 @@ fn std__net_open<A: ToSocketAddrs>(to: A, what: i64) -> Result<i64, Error> {
 }
 fn std__net_name(h: i64, peer: bool) -> Result<SocketAddr, Error> { let mut p: Vec<i64> = Vec::new(); let r = clack_std_sock_name(h, peer, &mut p); if r < 0 { Err(std__failed(r)) } else { Ok(std__net_at(&p, 0)) } }
 fn std__wait_ms(d: Option<Duration>) -> i64 {
-    match d { Some(d) => { let ms = d.secs as i64 * 1000 + ((d.nanos + 999999) / 1000000) as i64; if ms == 0 { 1 } else { ms } } None => 0 }
+    match d {
+        Some(d) => {
+            if d.secs >= 2147483647 { 2147483647000 }
+            else { let ms = d.secs as i64 * 1000 + ((d.nanos + 999999) / 1000000) as i64; if ms == 0 { 1 } else { ms } }
+        }
+        None => 0
+    }
+}
+fn std__sock_timeout(h: i64, what: i64, d: Option<Duration>) -> Result<(), Error> {
+    match d {
+        Some(t) if t.is_zero() => Err(std__fixed_error(ErrorKind::InvalidInput, "cannot set a 0 duration timeout")),
+        _ => std__done(clack_std_sock_set(h, what, std__wait_ms(d))),
+    }
 }
 fn std__end_of(how: Shutdown) -> i64 { match how { Shutdown::Read => 0, Shutdown::Write => 1, Shutdown::Both => 2 } }
 
@@ -2167,8 +2185,8 @@ impl TcpStream {
     pub fn local_addr(&self) -> Result<SocketAddr, Error> { std__net_name(self.h, false) }
     pub fn set_nodelay(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 3, if on { 1 } else { 0 })) }
     pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
-    pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 0, std__wait_ms(d))) }
-    pub fn set_write_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 1, std__wait_ms(d))) }
+    pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__sock_timeout(self.h, 0, d) }
+    pub fn set_write_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__sock_timeout(self.h, 1, d) }
     pub fn shutdown(&self, how: Shutdown) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 4, std__end_of(how))) }
     pub fn try_clone(&self) -> Result<TcpStream, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(std__failed(h)) } else { Ok(TcpStream { h: h }) } }
     pub fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.h) as i32 }
@@ -2244,8 +2262,8 @@ impl UnixStream {
     pub fn local_addr(&self) -> Result<UnixAddr, Error> { std__unix_name(self.h, false) }
     pub fn peer_addr(&self) -> Result<UnixAddr, Error> { std__unix_name(self.h, true) }
     pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
-    pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 0, std__wait_ms(d))) }
-    pub fn set_write_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 1, std__wait_ms(d))) }
+    pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__sock_timeout(self.h, 0, d) }
+    pub fn set_write_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__sock_timeout(self.h, 1, d) }
     pub fn shutdown(&self, how: Shutdown) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 4, std__end_of(how))) }
     pub fn try_clone(&self) -> Result<UnixStream, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(std__failed(h)) } else { Ok(UnixStream { h: h }) } }
     pub fn from_raw_fd(fd: i32) -> UnixStream { UnixStream { h: clack_std_fd_wrap(fd as i64) } }
@@ -2348,6 +2366,8 @@ impl<G> PoisonError<G> {
 }
 fn sync__lent__<T>(g: MutexGuard<T>) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { if clack_std_lock_bad(g.m, false) { Err(PoisonError::new(g)) } else { Ok(g) } }
 fn sync__tried__<T>(g: MutexGuard<T>) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_bad(g.m, false) { Err(TryLockError::Poisoned(PoisonError::new(g))) } else { Ok(g) } }
+fn sync__read_lent__<T>(g: RwLockReadGuard<T>) -> Result<RwLockReadGuard<T>, PoisonError<RwLockReadGuard<T>>> { if clack_std_lock_bad(g.m, false) { Err(PoisonError::new(g)) } else { Ok(g) } }
+fn sync__read_tried__<T>(g: RwLockReadGuard<T>) -> Result<RwLockReadGuard<T>, TryLockError<RwLockReadGuard<T>>> { if clack_std_lock_bad(g.m, false) { Err(TryLockError::Poisoned(PoisonError::new(g))) } else { Ok(g) } }
 impl<G> Display for PoisonError<G> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("poisoned lock: another task failed inside") } }
 impl<G> Debug for PoisonError<G> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("PoisonError { .. }") } }
 
@@ -2376,19 +2396,26 @@ impl<T: Debug> Debug for Mutex<T> { fn fmt(&self, f: &mut Formatter) -> Result<(
 #[pointer]
 #[lent]
 pub struct MutexGuard<T> { v: Vec<T>, m: i64 }
-//@name std::sync::RwLockReadGuard MutexGuard
 //@name std::sync::RwLockWriteGuard MutexGuard
 impl<T> Drop for MutexGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_lock_give(self.m); } }
 impl<T: Display> Display for MutexGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
 impl<T: Debug> Debug for MutexGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
 
+#[pointer]
+#[read_only]
+#[lent]
+pub struct RwLockReadGuard<T> { v: Vec<T>, m: i64 }
+impl<T> Drop for RwLockReadGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_lock_give(self.m); } }
+impl<T: Display> Display for RwLockReadGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
+impl<T: Debug> Debug for RwLockReadGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
+
 pub struct RwLock<T> { v: Vec<T>, m: i64 }
 
 impl<T> RwLock<T> {
     pub fn new(x: T) -> RwLock<T> { RwLock { v: vec![x], m: clack_std_lock_new(true) } }
-    pub fn read(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_lock_take(self.m, 0, true); sync__lent__(MutexGuard { v: self.v.alias__(), m: self.m }) }
+    pub fn read(&self) -> Result<RwLockReadGuard<T>, PoisonError<RwLockReadGuard<T>>> { clack_std_lock_take(self.m, 0, true); sync__read_lent__(RwLockReadGuard { v: self.v.alias__(), m: self.m }) }
     pub fn write(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_lock_take(self.m, 1, true); sync__lent__(MutexGuard { v: self.v.alias__(), m: self.m }) }
-    pub fn try_read(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_take(self.m, 0, false) { sync__tried__(MutexGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn try_read(&self) -> Result<RwLockReadGuard<T>, TryLockError<RwLockReadGuard<T>>> { if clack_std_lock_take(self.m, 0, false) { sync__read_tried__(RwLockReadGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
     pub fn try_write(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_take(self.m, 1, false) { sync__tried__(MutexGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
     pub fn into_inner(self) -> Result<T, PoisonError<T>> { let mut me = self; let x = me.v.remove(0); if clack_std_lock_bad(me.m, false) { Err(PoisonError::new(x)) } else { Ok(x) } }
     pub fn get_mut(&mut self) -> Result<&mut T, PoisonError<&mut T>> { if clack_std_lock_bad(self.m, false) { Err(PoisonError::new(&mut self.v[0])) } else { Ok(&mut self.v[0]) } }
@@ -2425,7 +2452,7 @@ impl Drop for Condvar { fn drop(&mut self) { clack_std_cond_drop(self.c); } }
 impl Default for Condvar { fn default() -> Condvar { Condvar::new() } }
 
 // A channel is a queue in a Mutex with a Condvar for each side.
-struct Queue<T> { items: Vec<Option<T>>, head: usize, senders: usize, open: bool, room: i64, taken: usize }
+struct Queue<T> { items: Vec<Option<T>>, head: usize, senders: usize, open: bool, room: i64, taken: usize, waiting: usize, handoff: bool }
 //@mod std::future
 // A future that never ends: only a task that is stopped, or whose time is up, leaves it.
 pub struct Pending<T> { none: Option<T> }
@@ -2475,9 +2502,9 @@ pub struct TaskMutex<T> { v: Vec<T>, m: i64 }
 impl<T> TaskMutex<T> {
     pub fn new(x: T) -> TaskMutex<T> { TaskMutex { v: vec![x], m: clack_std_gate_new() } }
     pub fn const_new(x: T) -> TaskMutex<T> { TaskMutex::new(x) }
-    pub fn lock(&self) -> TaskGuard<T> { let got = clack_std_gate_take(self.m, true, true); TaskGuard { v: self.v.alias__(), m: if got { self.m } else { 0 } } }
-    pub fn blocking_lock(&self) -> TaskGuard<T> { self.lock() }
-    pub fn try_lock(&self) -> Result<TaskGuard<T>, TryLockError<TaskGuard<T>>> { if clack_std_gate_take(self.m, true, false) { Ok(TaskGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn lock(&self) -> TaskGuard<T> { if clack_std_gate_take(self.m, true, true, true) { TaskGuard { v: self.v.alias__(), m: self.m } } else { TaskGuard { v: Vec::new(), m: 0 } } }
+    pub fn blocking_lock(&self) -> TaskGuard<T> { clack_std_gate_take(self.m, true, true, false); TaskGuard { v: self.v.alias__(), m: self.m } }
+    pub fn try_lock(&self) -> Result<TaskGuard<T>, TryLockError<TaskGuard<T>>> { if clack_std_gate_take(self.m, true, false, false) { Ok(TaskGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
     pub fn get_mut(&mut self) -> &mut T { &mut self.v[0] }
     pub fn into_inner(self) -> T { let mut me = self; me.v.remove(0) }
 }
@@ -2488,8 +2515,12 @@ pub struct TaskRwLock<T> { v: Vec<T>, m: i64 }
 impl<T> TaskRwLock<T> {
     pub fn new(x: T) -> TaskRwLock<T> { TaskRwLock { v: vec![x], m: clack_std_gate_new() } }
     pub fn const_new(x: T) -> TaskRwLock<T> { TaskRwLock::new(x) }
-    pub fn read(&self) -> TaskGuard<T> { let got = clack_std_gate_take(self.m, false, true); TaskGuard { v: self.v.alias__(), m: if got { self.m } else { 0 } } }
-    pub fn write(&self) -> TaskGuard<T> { let got = clack_std_gate_take(self.m, true, true); TaskGuard { v: self.v.alias__(), m: if got { self.m } else { 0 } } }
+    pub fn read(&self) -> TaskRwLockReadGuard<T> { if clack_std_gate_take(self.m, false, true, true) { TaskRwLockReadGuard { v: self.v.alias__(), m: self.m } } else { TaskRwLockReadGuard { v: Vec::new(), m: 0 } } }
+    pub fn write(&self) -> TaskGuard<T> { if clack_std_gate_take(self.m, true, true, true) { TaskGuard { v: self.v.alias__(), m: self.m } } else { TaskGuard { v: Vec::new(), m: 0 } } }
+    pub fn blocking_read(&self) -> TaskRwLockReadGuard<T> { clack_std_gate_take(self.m, false, true, false); TaskRwLockReadGuard { v: self.v.alias__(), m: self.m } }
+    pub fn blocking_write(&self) -> TaskGuard<T> { clack_std_gate_take(self.m, true, true, false); TaskGuard { v: self.v.alias__(), m: self.m } }
+    pub fn try_read(&self) -> Result<TaskRwLockReadGuard<T>, TryLockError<TaskRwLockReadGuard<T>>> { if clack_std_gate_take(self.m, false, false, false) { Ok(TaskRwLockReadGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn try_write(&self) -> Result<TaskGuard<T>, TryLockError<TaskGuard<T>>> { if clack_std_gate_take(self.m, true, false, false) { Ok(TaskGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
     pub fn into_inner(self) -> T { let mut me = self; me.v.remove(0) }
 }
 impl<T> Drop for TaskRwLock<T> { fn drop(&mut self) { clack_std_gate_drop(self.m); } }
@@ -2497,11 +2528,18 @@ impl<T> Drop for TaskRwLock<T> { fn drop(&mut self) { clack_std_gate_drop(self.m
 #[lent]
 pub struct TaskGuard<T> { v: Vec<T>, m: i64 }
 //@name std::task::MutexGuard TaskGuard
-//@name std::task::RwLockReadGuard TaskGuard
 //@name std::task::RwLockWriteGuard TaskGuard
 impl<T> Drop for TaskGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_gate_give(self.m); } }
 impl<T: Display> Display for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
 impl<T: Debug> Debug for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
+#[pointer]
+#[read_only]
+#[lent]
+pub struct TaskRwLockReadGuard<T> { v: Vec<T>, m: i64 }
+//@name std::task::RwLockReadGuard TaskRwLockReadGuard
+impl<T> Drop for TaskRwLockReadGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_gate_give(self.m); } }
+impl<T: Display> Display for TaskRwLockReadGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
+impl<T: Debug> Debug for TaskRwLockReadGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
 
 // Stops a task, and does not keep it from being forgotten.
 pub struct AbortHandle { t: i64 }
@@ -2768,7 +2806,7 @@ struct Channel<T> { q: Mutex<Queue<T>>, filled: Condvar, emptied: Condvar }
 //@mod std::sync::mpsc
 pub struct Sender<T> { c: Arc<Channel<T>> }
 //@name std::sync::mpsc::SyncSender Sender
-pub struct Receiver<T> { c: Arc<Channel<T>> }
+pub struct Receiver<T> { c: Arc<Channel<T>>, active: bool }
 
 pub struct SendError<T> { value: T }
 impl<T> Display for SendError<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("sending on a closed channel") } }
@@ -2787,8 +2825,8 @@ impl<T> Display for TrySendError<T> { fn fmt(&self, f: &mut Formatter) -> Result
 impl<T> Debug for TrySendError<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(match self { TrySendError::Full(_) => "Full(..)", TrySendError::Disconnected(_) => "Disconnected(..)" }) } }
 
 fn std__channel<T>(room: i64) -> (Sender<T>, Receiver<T>) {
-    let c: Arc<Channel<T>> = Arc::new(Channel { q: Mutex::new(Queue { items: Vec::new(), head: 0, senders: 1, open: true, room: room, taken: 0 }), filled: Condvar::new(), emptied: Condvar::new() });
-    (Sender { c: c.clone() }, Receiver { c: c })
+    let c: Arc<Channel<T>> = Arc::new(Channel { q: Mutex::new(Queue { items: Vec::new(), head: 0, senders: 1, open: true, room: room, taken: 0, waiting: 0, handoff: false }), filled: Condvar::new(), emptied: Condvar::new() });
+    (Sender { c: c.clone() }, Receiver { c: c, active: true })
 }
 pub fn mpsc__channel<T>() -> (Sender<T>, Receiver<T>) { std__channel(-1) }
 pub fn mpsc__sync_channel<T>(room: usize) -> (Sender<T>, Receiver<T>) { std__channel(room as i64) }
@@ -2812,66 +2850,82 @@ impl<T> Queue<T> {
 }
 impl<T> Sender<T> {
     pub fn send(&self, x: T) -> Result<(), SendError<T>> {
-        let mut q = self.c.q.lock().unwrap();
-        while q.open && q.full() { q = self.c.emptied.wait(q).unwrap(); }
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
+        while q.open && q.full() { q = self.c.emptied.wait(q).unwrap_or_else(|e| e.into_inner()); }
         if !q.open { return Err(SendError { value: x }); }
         let mine = q.taken + q.len();
         q.items.push(Some(x));
         self.c.filled.notify_one();
-        if q.room == 0 { while q.open && q.taken <= mine { q = self.c.emptied.wait(q).unwrap(); } }  // it is handed over
+        if q.room == 0 {
+            q.handoff = true;
+            while q.open && q.taken <= mine { q = self.c.emptied.wait(q).unwrap_or_else(|e| e.into_inner()); }  // it is handed over
+            q.handoff = false;
+            if q.taken <= mine {
+                let back = mem__replace(&mut q.items[q.head], None);
+                q.items.clear(); q.head = 0;
+                return Err(SendError { value: back.unwrap() });
+            }
+        }
         Ok(())
     }
     pub fn try_send(&self, x: T) -> Result<(), TrySendError<T>> {
-        let mut q = self.c.q.lock().unwrap();
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
         if !q.open { return Err(TrySendError::Disconnected(x)); }
-        if q.full() { return Err(TrySendError::Full(x)); }
+        if q.full() || (q.room == 0 && q.waiting == 0) { return Err(TrySendError::Full(x)); }
         q.items.push(Some(x));
         self.c.filled.notify_one();
         Ok(())
     }
 }
-impl<T> Clone for Sender<T> { fn clone(&self) -> Sender<T> { let mut q = self.c.q.lock().unwrap(); q.senders += 1; Sender { c: self.c.clone() } } }
-impl<T> Drop for Sender<T> { fn drop(&mut self) { let mut q = self.c.q.lock().unwrap(); q.senders -= 1; if q.senders == 0 { self.c.filled.notify_all(); } } }
+impl<T> Clone for Sender<T> { fn clone(&self) -> Sender<T> { let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner()); q.senders += 1; Sender { c: self.c.clone() } } }
+impl<T> Drop for Sender<T> { fn drop(&mut self) { let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner()); q.senders -= 1; if q.senders == 0 { self.c.filled.notify_all(); } } }
 impl<T> Receiver<T> {
     pub fn recv(&self) -> Result<T, RecvError> {
-        let mut q = self.c.q.lock().unwrap();
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if q.len() > 0 { let x = q.take(); self.c.emptied.notify_all(); return Ok(x); }
             if q.senders == 0 { return Err(RecvError); }
-            q = self.c.filled.wait(q).unwrap();
+            q.waiting += 1;
+            q = self.c.filled.wait(q).unwrap_or_else(|e| e.into_inner());
+            q.waiting -= 1;
         }
     }
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
-        let mut q = self.c.q.lock().unwrap();
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() > 0 { let x = q.take(); self.c.emptied.notify_all(); return Ok(x); }
         if q.senders == 0 { Err(TryRecvError::Disconnected) } else { Err(TryRecvError::Empty) }
     }
     pub fn recv_timeout(&self, d: Duration) -> Result<T, RecvTimeoutError> {
         let end = std__moved(clack_std_time_now(1), d, false);
-        let mut q = self.c.q.lock().unwrap();
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if q.len() > 0 { let x = q.take(); self.c.emptied.notify_all(); return Ok(x); }
             if q.senders == 0 { return Err(RecvTimeoutError::Disconnected); }
             let left = match end { Some(at) => std__between(at, clack_std_time_now(1)), None => Duration::from_secs(86400) };
             if left.is_zero() { return Err(RecvTimeoutError::Timeout); }
-            let (g, _) = self.c.filled.wait_timeout(q, left).unwrap();
+            q.waiting += 1;
+            let (g, _) = self.c.filled.wait_timeout(q, left).unwrap_or_else(|e| e.into_inner());
             q = g;
+            q.waiting -= 1;
         }
     }
-    pub fn iter(&self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: true } }
-    pub fn try_iter(&self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: false } }
-    pub fn into_iter(self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: true } }
+    pub fn iter(&self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: true, owned: false } }
+    pub fn try_iter(&self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: false, owned: false } }
+    pub fn into_iter(self) -> Incomes<T> { let mut me = self; me.active = false; Incomes { c: me.c.clone(), wait: true, owned: true } }
 }
-impl<T> Drop for Receiver<T> { fn drop(&mut self) { let mut q = self.c.q.lock().unwrap(); q.open = false; q.items.clear(); q.head = 0; self.c.emptied.notify_all(); } }
-pub struct Incomes<T> { c: Arc<Channel<T>>, wait: bool }
+impl<T> Drop for Receiver<T> { fn drop(&mut self) { if self.active { let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner()); q.open = false; if !q.handoff { q.items.clear(); q.head = 0; } self.c.emptied.notify_all(); } } }
+pub struct Incomes<T> { c: Arc<Channel<T>>, wait: bool, owned: bool }
+impl<T> Drop for Incomes<T> { fn drop(&mut self) { if self.owned { let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner()); q.open = false; if !q.handoff { q.items.clear(); q.head = 0; } self.c.emptied.notify_all(); } } }
 impl<T> Iterator for Incomes<T> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
-        let mut q = self.c.q.lock().unwrap();
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if q.len() > 0 { let x = q.take(); self.c.emptied.notify_all(); return Some(x); }
             if q.senders == 0 || !self.wait { return None; }
-            q = self.c.filled.wait(q).unwrap();
+            q.waiting += 1;
+            q = self.c.filled.wait(q).unwrap_or_else(|e| e.into_inner());
+            q.waiting -= 1;
         }
     }
 }
@@ -2885,7 +2939,7 @@ impl<T> OnceLock<T> {
     pub fn new() -> OnceLock<T> { OnceLock { v: Mutex::new(Vec::new()), set: AtomicBool::new(false) } }
     pub fn get(&self) -> Option<&T> { if self.set.load(AtomicOrdering::Acquire) { Some(&self.v.v[0][0]) } else { None } }
     pub fn set(&self, x: T) -> Result<(), T> {
-        let mut g = self.v.lock().unwrap();
+        let mut g = self.v.lock().unwrap_or_else(|e| e.into_inner());
         if g.len() > 0 { return Err(x); }
         g.push(x);
         self.set.store(true, AtomicOrdering::Release);
@@ -2893,7 +2947,7 @@ impl<T> OnceLock<T> {
     }
     pub fn get_or_init<F: FnMut() -> T>(&self, f: F) -> &T {
         if !self.set.load(AtomicOrdering::Acquire) {
-            let mut g = self.v.lock().unwrap();
+            let mut g = self.v.lock().unwrap_or_else(|e| e.into_inner());
             if g.len() == 0 { g.push(f()); self.set.store(true, AtomicOrdering::Release); }
         }
         &self.v.v[0][0]

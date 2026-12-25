@@ -40,3 +40,8 @@ aborted: true true
 select: timer
 request dropped: true
 join: status []
+fragment query: /echo?a=1 true
+raw post: [] 9 raw-plain
+empty put: PUT [] 0
+put 303: 200 GET
+delete 303: 200 GET

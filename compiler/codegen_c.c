@@ -1089,7 +1089,7 @@ static void lent_by(CG *g,Text holder) { for (struct Lend *l=g->lends;l;l=l->nex
 /* A lock or a cell is never copied behind anybody's back: the one that has the name is the one of the program, and the borrow checker knows
  * how long what is taken out of it lasts. */
 static bool shares_one(CG *g,Text t) {
-    static const char *const those[]={"Cell__std","RefCell__std","OnceCell__std","Mutex__std","RwLock__std","OnceLock__std","MutexGuard__std","RwLockReadGuard__std","RwLockWriteGuard__std","Ref__std","RefMut__std","Arc__std","Rc__std"};
+    static const char *const those[]={"Cell__std","RefCell__std","OnceCell__std","Mutex__std","RwLock__std","OnceLock__std","MutexGuard__std","RwLockReadGuard__std","RwLockWriteGuard__std","TaskMutex__std","TaskRwLock__std","TaskGuard__std","TaskRwLockReadGuard__std","Ref__std","RefMut__std","Arc__std","Rc__std"};
     Item *it=user_type(g,t); const char *n=!it?NULL:it->target_ref && it->target_ref->name?it->target_ref->name:it->name;
     for (size_t i=0;n && i<sizeof(those)/sizeof(*those);i++) if (eq(n,those[i])) return true;
     return false;
@@ -2371,7 +2371,12 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
         for (int i=0;i<backs;i++) { size_t size,align; bool arrays; in_c_form(g,whose[i],back[i],into[i],true,0,&size,&align,&arrays); }
         return r;
     }
-    return tmp(g,ret_type(g,fn,owner),fmt(g,"%s(%s)",symbol(g,fn,owner),args));
+    Value r=tmp(g,ret_type(g,fn,owner),fmt(g,"%s(%s)",symbol(g,fn,owner),args));
+    if (!e->awaited && g->p && fn->span.file_id==g->p->library_file && owner) {
+        Text n=last(fn->source_name?fn->source_name:fn->name);
+        if ((starts(owner,"TaskMutex") && eq(n,"lock")) || (starts(owner,"TaskRwLock") && (eq(n,"read") || eq(n,"write")))) stop_point(g);
+    }
+    return r;
 }
 static Value construct(CG *g,Expr *e,Text n,Text expected) {
     bool opt=eq(n,"Some") || eq(n,"None"),err=eq(n,"Err"),none=eq(n,"None");
@@ -4407,7 +4412,7 @@ static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *
         }
         /* What a lock guards stays where it is when the guard goes: only the lock is given back. */
         Text of=d->value.type; while (result(of) || option(of)) of=arg(g,of,0);
-        Item *it=user_type(g,of); bool guard=it && (starts(it->name,"MutexGuard_") || starts(it->name,"TaskGuard_") || starts(it->name,"Ref_") || starts(it->name,"RefMut_")) && it->span.file_id>=0 && starts(file(g,it->span),"clack/");
+        Item *it=user_type(g,of); bool guard=it && (starts(it->name,"MutexGuard_") || starts(it->name,"RwLockReadGuard_") || starts(it->name,"TaskGuard_") || starts(it->name,"TaskRwLockReadGuard_") || starts(it->name,"Ref_") || starts(it->name,"RefMut_")) && it->span.file_id>=0 && starts(file(g,it->span),"clack/");
         named|=refs && !(guard && guards_end);
         if (named || (!asked && !guard && may_keep(g,e))) { if (named && !guards_end) return; continue; }
         asked|=!guard; if (d->kept) line(g,"%s.at = NULL;",d->kept); drop(g,d->value); zero(g,d->value);
@@ -5408,7 +5413,7 @@ static Text ops_of(CG *g,Text t) {
         line(g,"static void %s_drop(void *value) {",p->name); g->indent++;
         drop(g,val(t,fmt(g,"(*(%s *)value)",ct)));
         g->indent--; line(g,"}");
-        line(g,"static void %s_clone(void *to, const void *from) { *(%s *)to = %s; }",p->name,ct,duplicate(g,t,fmt(g,"(*(const %s *)from)",ct)));
+        line(g,"static void %s_clone(void *to, const void *from) { *(%s *)to = %s; }",p->name,ct,duplicate_as(g,t,fmt(g,"(*(const %s *)from)",ct),CLONE));
         bool ends=has_inside(g,t,ENDS);
         if (ends) {
             line(g,"static void %s_own(void *value, bool mine) {",p->name); g->indent++;
@@ -5842,8 +5847,18 @@ static void emit_once(CG *g,Item *fn,Text owner) {
         Text t=g->ret+(starts(g->ret,"&mut ")?5:starts(g->ret,"&")?1:0);  /* a `&String` is the text itself */
         line(g,"static %s cl_cell; static int64_t cl_once;",storage(g,t));
         line(g,"if (clack_once_first(&cl_once)) {"); g->indent++;
+        line(g,"ClackKept cl_ok; clack_keep(NULL, &cl_ok, &cl_once, clack_once_poison);");
+        size_t at=g->out->len; Text sl=g->stop_label; g->stop_label="cl_once_stop";
         line(g,"cl_cell = %s;",transfer(g,eval(g,operand(fn->body->tail_expr),t)).code);
-        line(g,"clack_once_done(&cl_once);"); g->indent--; line(g,"}");
+        g->stop_label=sl;
+        line(g,"clack_let_go(NULL, &cl_ok);");
+        line(g,"clack_once_done(&cl_once);");
+        if (g->out->data && strstr(g->out->data+at,"cl_once_stop")) {
+            line(g,"goto cl_once_end;");
+            line(g,"cl_once_stop: clack_let_go(NULL, &cl_ok); clack_once_reset(&cl_once); return %s;",t==g->ret?"clack_str_new()":"&cl_cell");
+            line(g,"cl_once_end: ;");
+        }
+        g->indent--; line(g,"}");
         line(g,t==g->ret?"return clack_str_clone(cl_cell);":"return &cl_cell;"); g->indent--; line(g,"}\n");
         return;
     }

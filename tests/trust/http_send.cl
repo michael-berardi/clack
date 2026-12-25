@@ -118,4 +118,15 @@ async fn main() {
     println!("request dropped: {}", ms_since(start) < 2000);
     let (a, b) = join!(fetch(format!("{}/missing", base)), fetch(echo.clone()));
     println!("join: {} [{}]", a, b);
+
+    let r = get(&format!("{}#frag?ignored=1", echo), "{\"query\":{\"a\":\"1\"}}".to_string());
+    println!("fragment query: {} {}", member(&r.body, "path"), r.headers.contains("\"set-cookie\":\"a=1, b=2\""));
+    let r = http::request("POST", echo.clone(), "{}", "raw-plain", 5000);
+    println!("raw post: [{}] {} {}", member(&r.body, "type"), member(&r.body, "length"), member(&r.body, "body"));
+    let r = http::send("PUT", echo.clone(), "{}", "", "{}");
+    println!("empty put: {} [{}] {}", member(&r.body, "method"), member(&r.body, "type"), member(&r.body, "length"));
+    let r = http::send("PUT", format!("{}/see", base), "{}", "payload", "{\"redirects\":3}");
+    println!("put 303: {} {}", r.status, member(&r.body, "method"));
+    let r = http::send("DELETE", format!("{}/see", base), "{}", "", "{\"redirects\":3}");
+    println!("delete 303: {} {}", r.status, member(&r.body, "method"));
 }

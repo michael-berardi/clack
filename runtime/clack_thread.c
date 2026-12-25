@@ -264,12 +264,15 @@ static void let_go(int64_t id);
 static void leave_turn(void);
 void clack_mutex_lock(int64_t id) {
     Mutex *m = (Mutex *)acquire(id, MUTEX, false);
-    if (!m) return;
+    if (!m) clack_panic("mutex lock on an invalid or dropped mutex", __FILE__, __LINE__);
     int failed = pthread_mutex_trylock(&m->lock);
     /* Whoever has it may be another arm of the same select!, which waits for its turn. */
     if (failed == EBUSY) { leave_turn(); failed = pthread_mutex_lock(&m->lock); }
-    if (failed) mutex_release(m);
-    else hold(id);
+    if (failed) {
+        mutex_release(m);
+        clack_panic(failed == EDEADLK ? "mutex lock would deadlock (already locked by current thread)" : "mutex lock failed", __FILE__, __LINE__);
+    }
+    hold(id);
 }
 
 void clack_mutex_unlock(int64_t id) {
@@ -756,8 +759,7 @@ void clack_std_seat_drop(int64_t h) { seat_release((Seat *)(intptr_t)h); }
 int64_t clack_std_seat_mine(void) { return clack_std_seat_keep((int64_t)(intptr_t)seat_mine()); }
 int64_t clack_std_seat_of(int64_t task) { return clack_std_seat_keep((int64_t)(intptr_t)seat_at(&task_at(task)->seat, false)); }
 uint64_t clack_std_seat_id(int64_t h) { return ((Seat *)(intptr_t)h)->id; }
-void clack_std_seat_named(ClackString name) {
-    Seat *t = seat_mine();
+static void seat_set_name(Seat *t, ClackString name) {
     char *own = clack_calloc(1, name.len + 1);
     if (name.len) memcpy(own, name.data, name.len);
     pthread_mutex_lock(&t->lock);
@@ -765,6 +767,8 @@ void clack_std_seat_named(ClackString name) {
     pthread_mutex_unlock(&t->lock);
     free(was);
 }
+void clack_std_seat_named(ClackString name) { seat_set_name(seat_mine(), name); }
+void clack_std_seat_name_of(int64_t task, ClackString name) { seat_set_name(seat_at(&task_at(task)->seat, false), name); }
 bool clack_std_seat_name(int64_t h, ClackString *out) {
     Seat *t = (Seat *)(intptr_t)h;
     pthread_mutex_lock(&t->lock);
@@ -1149,7 +1153,7 @@ typedef struct Sync {
     int64_t room;             /* of values; -1 for no limit */
     atomic_long senders, receivers, ends;
     bool closed;
-    Line readers, writers;
+    Line readers, writers, closed_waiters;
     uint8_t *data;            /* a ring; for a watch the one value */
     size_t cap, head, len;
     uint64_t count;           /* values sent so far */
@@ -1231,6 +1235,7 @@ void clack_sync_drop(ClackEnd *e) {
         if (atomic_fetch_sub(&c->senders, 1) == 1) wake_all(&c->readers);
     } else if (atomic_fetch_sub(&c->receivers, 1) == 1) {
         wake_all(&c->writers);
+        wake_all(&c->closed_waiters);
         if (c->kind == CLACK_QUEUE || c->kind == CLACK_ONCE) {  /* what is in them may be waited for by others */
             data = c->data; cap = c->cap; head = c->head; len = c->len;
             c->data = NULL;
@@ -1251,6 +1256,7 @@ void clack_sync_close(ClackEnd *e) {
     c->closed = true;
     wake_all(&c->readers);
     wake_all(&c->writers);
+    wake_all(&c->closed_waiters);
     pthread_mutex_unlock(&c->lock);
 }
 static bool is_closed(Sync *c, int role) {
@@ -1396,7 +1402,7 @@ int clack_sync_changed(ClackEnd *e) {
     for (;;) {
         bool there = e->role == RECEIVER && c->kind == CLACK_WATCH && e->at != c->count;
         if (!there && !is_closed(c, e->role)) {
-            if ((r = waits(c, &x, e->role == SENDER ? &c->writers : &c->readers))) break;
+            if ((r = waits(c, &x, e->role == SENDER ? &c->closed_waiters : &c->readers))) break;
             x.again = false;
             continue;
         }

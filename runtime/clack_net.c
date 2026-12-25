@@ -35,7 +35,16 @@ static int prepare_socket(int fd) {
 }
 
 static bool connect_timed(int fd, const struct addrinfo *addr, int64_t start, int64_t timeout_ms) {
-    if (timeout_ms <= 0 && !clack_stoppable()) return connect(fd, addr->ai_addr, addr->ai_addrlen) == 0;
+    if (timeout_ms <= 0 && !clack_stoppable()) {
+        if (!connect(fd, addr->ai_addr, addr->ai_addrlen)) return true;
+        if (errno != EINTR) return false;
+        struct pollfd pfd = {fd, POLLOUT, 0};
+        int n;
+        do { n = poll(&pfd, 1, -1); } while (n < 0 && errno == EINTR);
+        if (n <= 0) return false;
+        int error = 0; socklen_t len = sizeof error;
+        return !getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) && !error;
+    }
     int flags = fcntl(fd, F_GETFL);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return false;
     if (connect(fd, addr->ai_addr, addr->ai_addrlen) < 0) {
@@ -50,7 +59,14 @@ static bool connect_timed(int fd, const struct addrinfo *addr, int64_t start, in
         } else {
             struct pollfd pfd = {fd, POLLOUT, 0};
             int n;
-            do { n = poll(&pfd, 1, left > INT_MAX ? INT_MAX : (int)left); } while (n < 0 && errno == EINTR);
+            for (;;) {
+                if (timeout_ms > 0) {
+                    left = timeout_ms - (clack_time_monotonic_ns() - start) / 1000000;
+                    if (left <= 0) return false;
+                }
+                n = poll(&pfd, 1, left < 0 ? -1 : left > INT_MAX ? INT_MAX : (int)left);
+                if (n >= 0 || errno != EINTR) break;
+            }
             if (n <= 0) return false;
         }
         int error = 0;
@@ -119,7 +135,9 @@ static int unix_socket(ClackString path, bool server) {
     if (fd < 0) return -1;
     const struct sockaddr *sa = (const struct sockaddr *)&addr;
     if (!server) {
-        if (!connect(fd, sa, sizeof addr)) return fd;
+        int r;
+        do { r = connect(fd, sa, sizeof addr); } while (r < 0 && errno == EINTR);
+        if (!r) return fd;
     } else {
         struct stat st;
         if (!lstat(addr.sun_path, &st) && S_ISSOCK(st.st_mode)) {
