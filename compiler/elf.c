@@ -47,6 +47,7 @@ typedef struct Obj {
     const char *strs;
     int *ref;            /* the global that each symbol is, or NONE */
 } Obj;
+enum { LIBS = 3 };
 typedef struct Library { const char *name; const Elf64_Sym *syms; const char *strs; const uint16_t *version; const uint8_t *versions; const uint32_t *hash; } Library;
 typedef struct Global { const char *name; int obj, sym, import, got, stub, lib, version; } Global;  /* obj NONE: a library has it */
 typedef struct Target { int obj, sect, piece, global; int64_t off; } Target;
@@ -73,7 +74,7 @@ typedef struct Link {
     uint64_t got_at, stubs_at;
     uint64_t threads_at;  /* what a new thread's variables hold begins here, */
     int64_t thread_from;  /* and they are this far from the thread's own pointer */
-    Library libs[2];
+    Library libs[LIBS];
     char *why;
     size_t why_cap;
 } Link;
@@ -117,7 +118,10 @@ static int global_named(Link *l, const char *name) {
 }
 
 /* ---- The C library: what it has, and under which version ---- */
-static bool open_library(Link *l, int i, const char *name) {
+static bool open_library(Link *l, int i) {
+    /* The loader has the guard that compilers on arm64 protect the stack with. */
+    static const char *const names[LIBS] = {"libc.so.6", "libm.so.6", ARM ? "ld-linux-aarch64.so.1" : "ld-linux-x86-64.so.2"};
+    const char *name = names[i];
     Library *lib = &l->libs[i];
     if (lib->name) return lib->syms != NULL;
     lib->name = name;
@@ -160,8 +164,7 @@ static const Elf64_Verdef *version_of(const Library *lib, int version) {
 static bool from_library(Link *l, int g) {
     Global *s = &l->globals[g];
     if (s->import != NONE) return true;
-    static const char *const names[] = {"libc.so.6", "libm.so.6"};
-    for (int i = 0; i < 2; ++i) if (open_library(l, i, names[i]) && (s->version = version_in(&l->libs[i], s->name)) && version_of(&l->libs[i], s->version)) {
+    for (int i = 0; i < LIBS; ++i) if (open_library(l, i) && (s->version = version_in(&l->libs[i], s->name)) && version_of(&l->libs[i], s->version)) {
         s->lib = i; s->import = l->import_count++;
         return true;
     }
@@ -596,9 +599,8 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
     if (!interp || l->globals[start].obj != NONE || !from_library(l, start)) return refuse(l, "no C library for this", NULL);
     l->globals[start].got = l->got_count++; l->globals[start].stub = l->stub_count++;
     /* The library's own calls would not find it: only the system's linker offers it to them. */
-    static const char *const names_of[] = {"libc.so.6", "libm.so.6"};
     for (int g = 0; g < l->global_count; ++g) if (l->globals[g].obj != NONE && g != main_ && !starts(l->globals[g].name, "clack_"))
-        for (int i = 0; i < 2; ++i) if (open_library(l, i, names_of[i]) && version_in(&l->libs[i], l->globals[g].name)) return refuse(l, "it has a function of the C library", l->globals[g].name);
+        for (int i = 0; i < LIBS; ++i) if (open_library(l, i) && version_in(&l->libs[i], l->globals[g].name)) return refuse(l, "it has a function of the C library", l->globals[g].name);
     Target entry = {l->globals[main_].obj, l->objs[l->globals[main_].obj].syms[l->globals[main_].sym].st_shndx, NONE, NONE, (int64_t)l->objs[l->globals[main_].obj].syms[l->globals[main_].sym].st_value};
     if (!reach(l, &entry)) return false;
     while (l->work_count) { int s = l->work[--l->work_count], o = l->work[--l->work_count]; if (!mark(l, o, s)) return false; }
@@ -635,9 +637,9 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
 
     /* The tables for the loader. */
     const Library *const libs = l->libs;
-    bool uses[2] = {false, false};
-    int *wanted[2], wanted_count[2] = {0, 0};
-    for (int i = 0; i < 2; ++i) wanted[i] = arena_alloc(&l->a, sizeof(int) * (size_t)(l->import_count + 1));
+    bool uses[LIBS] = {false};
+    int *wanted[LIBS], wanted_count[LIBS] = {0};
+    for (int i = 0; i < LIBS; ++i) wanted[i] = arena_alloc(&l->a, sizeof(int) * (size_t)(l->import_count + 1));
     Elf64_Sym *dynsym = zeroed(l, sizeof(Elf64_Sym) * (size_t)(l->import_count + 1));
     uint16_t *versym = zeroed(l, 2 * (size_t)(l->import_count + 1));
     sb_push_char(&dynstr, 0);
@@ -649,12 +651,13 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
         if (v == wanted_count[s->lib]) wanted[s->lib][wanted_count[s->lib]++] = s->version;
         dynsym[s->import + 1] = (Elf64_Sym){.st_name = named(&dynstr, s->name), .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_NOTYPE)};
     }
-    int needed = uses[0] + uses[1];
-    uint32_t need_name[2] = {uses[0] ? named(&dynstr, libs[0].name) : 0, uses[1] ? named(&dynstr, libs[1].name) : 0};
+    int needed = 0;
+    uint32_t need_name[LIBS] = {0};
+    for (int i = 0; i < LIBS; ++i) if (uses[i]) { need_name[i] = named(&dynstr, libs[i].name); ++needed; }
     StrBuf verneed = {0};
-    for (int i = 0, id = 2; i < 2; ++i) {
+    for (int i = 0, id = 2, left = needed; i < LIBS; ++i) {
         if (!uses[i]) continue;
-        Elf64_Verneed n = {1, (uint16_t)wanted_count[i], need_name[i], sizeof(n), i == 0 && uses[1] ? (uint32_t)(sizeof(n) + sizeof(Elf64_Vernaux) * (size_t)wanted_count[i]) : 0};
+        Elf64_Verneed n = {1, (uint16_t)wanted_count[i], need_name[i], sizeof(n), --left ? (uint32_t)(sizeof(n) + sizeof(Elf64_Vernaux) * (size_t)wanted_count[i]) : 0};
         sb_push_len(&verneed, (const char *)&n, sizeof(n));
         for (int v = 0; v < wanted_count[i]; ++v, ++id) {
             const Elf64_Verdef *def = version_of(&libs[i], wanted[i][v]);
@@ -810,7 +813,7 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
     Elf64_Dyn dyn[DYNAMIC] = {{0}};
     int dn = 0;
 #define DYN(tag, value) dyn[dn++] = (Elf64_Dyn){tag, {value}}
-    for (int i = 0; i < 2; ++i) if (uses[i]) DYN(DT_NEEDED, need_name[i]);
+    for (int i = 0; i < LIBS; ++i) if (uses[i]) DYN(DT_NEEDED, need_name[i]);
     DYN(DT_GNU_HASH, sec[S_HASH].addr); DYN(DT_STRTAB, sec[S_DYNSTR].addr); DYN(DT_SYMTAB, sec[S_DYNSYM].addr); DYN(DT_STRSZ, dynstr.len); DYN(DT_SYMENT, sizeof(Elf64_Sym)); DYN(DT_DEBUG, 0);
     DYN(DT_PLTGOT, sec[S_GOT].addr); DYN(DT_RELA, sec[S_RELA].addr); DYN(DT_RELASZ, sec[S_RELA].size); DYN(DT_RELAENT, sizeof(Elf64_Rela)); if (plain) DYN(DT_RELACOUNT, (uint64_t)plain);
     DYN(DT_VERNEED, sec[S_VERNEED].addr); DYN(DT_VERNEEDNUM, (uint64_t)needed); DYN(DT_VERSYM, sec[S_VERSYM].addr); DYN(DT_FLAGS, DF_BIND_NOW); DYN(DT_FLAGS_1, DF_1_NOW | DF_1_PIE);

@@ -9,7 +9,7 @@
 - **`clack.exe`** builds, runs and tests programs on Windows with a GCC that uses UCRT, and downloads packages. The language server does not run there.
 - **Keys for one system in `clack.toml`:** `macos_`, `linux_` or `windows_` before `c_sources`, `c_flags`, `link_libs`, `pkg_config` and `frameworks`.
 - `CLACK_RUNNER` starts programs that are built for another system, for `clack run` and `clack test`.
-- `datetime` 1.0.1 and `codec` 1.0.1 work on Windows.
+- `datetime` 1.0.1 and `codec` 1.0.1 work on Windows. `libc` 1.0.1 is empty there, so a program for every system may name it.
 
 ### Faster
 - An element that was read is not read again as long as nothing has written to its list: `rows[pos[k]] = x; pos[k] += 1;` looks at `pos[k]` once. The borrow checker knows that `rows` and `pos` are two lists; a C compiler has to assume that they may overlap.
@@ -19,7 +19,10 @@
 
 ### Fixed
 - **On Linux on x86-64, `String::from_utf8`, `CStr::to_str` and opening a TCP socket crashed.** arm64 was not affected.
+- On Linux on arm64, where the C compiler protects the stack, every program was linked by the system's linker, which made a first build three times as slow.
 - Simulated tests that use a `Condvar` failed on Linux on x86-64 with "cannot make a condition".
+- `struct K();` could not be made with `K()` or `Self()`.
+- `#![cfg(..)]` at the top of a file or module left its `extern "C"` functions in.
 - With `--release`, `for i in 0u128..n { v.push(..); }` with more than 2^64 rounds made too little room and wrote past the end of `v`.
 - With `--release`, a panic inside a loop of `v.push(..)` that `catch_unwind` caught lost what the loop had pushed, and did not drop it.
 - With `--release`, a loop could use a list as it was before when a `&mut` to it from before the loop had changed it in the same round, and the round then left the loop or let that name stand for another list: wrong values, or memory that was free already.

@@ -1,6 +1,6 @@
 [package]
 name = "libc"
-version = "1.0.0"
+version = "1.0.1"
 description = "The C library's calls, constants and structs, named as in Rust's libc, for macOS and Linux on arm64 and x86_64."
 macos_c_sources = ["src/shim.c"]
 linux_c_sources = ["src/shim.c"]
