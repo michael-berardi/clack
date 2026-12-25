@@ -27,7 +27,7 @@ Clack gets a language server, tests that make their own input, tests that try th
 - `format!` with texts and whole numbers makes room once and writes straight into it, also in `s.push_str(&format!(..))`.
 - **A long text is no longer copied for each call that also takes a `&mut` or a `Json`.** 0.7.0 and 0.7.1 did that, and a loop over 64 KB of text could take 2.4 s instead of 0.03 s.
 - JSON objects that have the same names share them.
-- A program that uses JSON is larger than with 0.7.1: 86 KB instead of 53 KB for one that reads, writes and hashes it. Others stay as small as they were.
+- **Most programs are 17 to 34 KB larger than with 0.7.1**, for the faster allocator, maps and JSON: 52 KB instead of 35 KB for one that hashes data, and 103 KB instead of 53 KB for the one in the README. A one-line program is still 34 KB.
 - Small blocks of memory come from Clack's own allocator, each thread with pages of its own. C code of your own that is built with the program, sanitizers and tools that watch `malloc` still get the system's. `CLACK_SYSTEM_MALLOC=1` turns it off.
 - `for (k, v) in &map` copies neither keys nor values. The lines and parts of a text that was read from a file are views of it.
 - `rotate_left`, `count_ones`, `leading_zeros`, `swap_bytes` and their like are a few steps instead of loops, and work for `i8`.
@@ -45,6 +45,11 @@ Clack gets a language server, tests that make their own input, tests that try th
 - `trait Real<M: Model>`: the bound is asked of `M`, not of the type that implements `Real`.
 - 128-bit multiplication links with clang on Linux, and packages for the Mac only say so there.
 - `static NAME:Mutex<T>=Mutex::new(..)`, with no space before the `=`, is one value for the whole program. It was made anew at every use.
+
+### Known problems
+Both are rare, are in older versions too, and are fixed next:
+- In a release build, `for i in 0u128..n { v.push(..) }` with an `n` above 2^64 makes too little room for the list and writes past it.
+- In a release build, a panic that is caught inside a loop of `push` loses what the loop had added so far.
 
 ## v0.7.1 (2026-12-25)
 

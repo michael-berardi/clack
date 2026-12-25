@@ -133,29 +133,29 @@ Each program parses a small JSON text, writes it back with sorted keys and hashe
 
 | | Time | Memory | Binary |
 |---|---:|---:|---:|
-| Clack | 15.65 ms | 1.92 MiB | 50.9 KiB |
-| Rust | 32.09 ms | 2.08 MiB | 343.9 KiB |
-| Go | 98.47 ms | 12.28 MiB | 2,602.7 KiB |
-| Node.js | 115.54 ms | 47.47 MiB | |
-| Python | 136.60 ms | 17.20 MiB | |
+| Clack | 13.62 ms | 1.95 MiB | 100.4 KiB |
+| Rust | 32.55 ms | 2.11 MiB | 343.9 KiB |
+| Go | 112.32 ms | 12.36 MiB | 2,602.7 KiB |
+| Node.js | 157.01 ms | 47.46 MiB | |
+| Python | 148.22 ms | 17.17 MiB | |
 
 Release build of the same program:
 
 | | After an edit | From nothing |
 |---|---:|---:|
-| Clack | 25.3 ms | 24.7 ms |
-| Go | 122.7 ms | 1,595.8 ms |
-| Rust | 232.7 ms | 1,907.1 ms |
+| Clack | 34.4 ms | 34.9 ms |
+| Go | 152.4 ms | 2,044.0 ms |
+| Rust | 274.5 ms | 2,276.1 ms |
 
 A one-line program, from nothing:
 
 | | Time |
 |---|---:|
-| Clack | 20.6 ms |
-| C | 39.8 ms |
-| Rust | 69.7 ms |
-| Swift | 149.0 ms |
-| Go | 1,298.1 ms |
+| Clack | 26.7 ms |
+| C | 49.6 ms |
+| Rust | 85.4 ms |
+| Swift | 183.0 ms |
+| Go | 1,557.8 ms |
 
 The same on Linux, in Debian 13 on that Mac:
 
@@ -166,9 +166,9 @@ The same on Linux, in Debian 13 on that Mac:
 | C, clang 19 | 27.3 ms |
 | Rust | 59.8 ms |
 
-- Medians on one Apple silicon Mac with macOS 27, measured with Clack 0.6.0. Each figure is the lowest median of 8 complete runs, for every language alike. The Linux table is from Clack 0.6.2, with medians of 40 builds. <!-- audit: older Clack -->
+- One Apple silicon Mac with macOS 27, Clack 0.8.0. The first table is processor time, the others are time on the clock. Each figure is the lowest median of 4 complete runs, for every language alike. The Linux table is from Clack 0.6.2, with medians of 40 builds. <!-- audit: older Clack -->
 - The first table uses Rust with link-time optimization, stripping and abort on panic. The second uses Cargo's default release profile.
-- "From nothing" is an empty cache for each language. The library that comes with a language is ready in Clack, C, Rust and Swift; Go builds its own first, and takes 42.8 ms for the one-line program once that is done.
+- "From nothing" is an empty cache for each language. The library that comes with a language is ready in Clack, C, Rust and Swift; Go builds its own first, and takes 49.8 ms for the one-line program once that is done.
 - Clack has JSON and SHA-256 built in. Rust builds `serde_json` and `sha2` from source, which is most of its time from nothing.
 
 [Raw results](../bench/results/apple-silicon-arm64.json) · [Method](../bench/bench.py) · `make bench` runs it again and needs every language installed
