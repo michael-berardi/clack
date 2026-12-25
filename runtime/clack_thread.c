@@ -264,12 +264,15 @@ static void let_go(int64_t id);
 static void leave_turn(void);
 void clack_mutex_lock(int64_t id) {
     Mutex *m = (Mutex *)acquire(id, MUTEX, false);
-    if (!m) return;
+    if (!m) clack_panic("mutex lock on an invalid or dropped mutex", __FILE__, __LINE__);
     int failed = pthread_mutex_trylock(&m->lock);
     /* Whoever has it may be another arm of the same select!, which waits for its turn. */
     if (failed == EBUSY) { leave_turn(); failed = pthread_mutex_lock(&m->lock); }
-    if (failed) mutex_release(m);
-    else hold(id);
+    if (failed) {
+        mutex_release(m);
+        clack_panic(failed == EDEADLK ? "mutex lock would deadlock (already locked by current thread)" : "mutex lock failed", __FILE__, __LINE__);
+    }
+    hold(id);
 }
 
 void clack_mutex_unlock(int64_t id) {

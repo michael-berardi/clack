@@ -5391,7 +5391,7 @@ static Text ops_of(CG *g,Text t) {
         line(g,"static void %s_drop(void *value) {",p->name); g->indent++;
         drop(g,val(t,fmt(g,"(*(%s *)value)",ct)));
         g->indent--; line(g,"}");
-        line(g,"static void %s_clone(void *to, const void *from) { *(%s *)to = %s; }",p->name,ct,duplicate(g,t,fmt(g,"(*(const %s *)from)",ct)));
+        line(g,"static void %s_clone(void *to, const void *from) { *(%s *)to = %s; }",p->name,ct,duplicate_as(g,t,fmt(g,"(*(const %s *)from)",ct),CLONE));
         bool ends=has_inside(g,t,ENDS);
         if (ends) {
             line(g,"static void %s_own(void *value, bool mine) {",p->name); g->indent++;

@@ -1166,16 +1166,31 @@ static int64_t write_stopping(int fd, const void *from, size_t n) {
 }
 static int connect_within(int s, const struct sockaddr *to, socklen_t n, int64_t ms) {
     bool stop = clack_stoppable(); int flags = fcntl(s, F_GETFL);
+    int64_t now = ms > 0 ? clack_time_monotonic_ns() : 0;
+    int64_t end = ms <= 0 ? 0 : ms > (INT64_MAX - now) / 1000000 ? INT64_MAX : now + ms * 1000000;
     if (!ms && !stop) {
         if (!connect(s, to, n)) return 0;
         if (errno != EINTR) return -1;
     } else {
         fcntl(s, F_SETFL, flags | O_NONBLOCK);
-        if (connect(s, to, n) < 0 && errno != EINPROGRESS) return -1;
+        if (connect(s, to, n) < 0 && errno != EINPROGRESS && errno != EINTR) return -1;
     }
     int r, e = 0; socklen_t size = sizeof e;
     if (stop) { errno = ETIMEDOUT; r = clack_wait_fd(s, true, ms ? ms : -1); if (!r) errno = clack_stop_ops->giving_up() ? EINTR : ETIMEDOUT; }
-    else { struct pollfd p = {s, POLLOUT, 0}; AGAIN(r, poll(&p, 1, !ms ? -1 : ms > INT_MAX ? INT_MAX : (int)ms)); if (!r) errno = ETIMEDOUT; }
+    else {
+        struct pollfd p = {s, POLLOUT, 0};
+        for (;;) {
+            int wait = -1;
+            if (ms > 0) {
+                int64_t left = (end - clack_time_monotonic_ns() + 999999) / 1000000;
+                if (left <= 0) { r = 0; break; }
+                wait = left > INT_MAX ? INT_MAX : (int)left;
+            }
+            r = poll(&p, 1, wait);
+            if (r >= 0 || errno != EINTR) break;
+        }
+        if (!r) errno = ETIMEDOUT;
+    }
     if (r <= 0) return -1;
     getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &size);
     fcntl(s, F_SETFL, flags);
