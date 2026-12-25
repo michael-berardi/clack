@@ -252,7 +252,7 @@ static bool tests_over(const BuildRequest *r, TestRun *t) {
  * the program with only these. */
 static bool *tests_left(Build *b, TestRun *t) {
     Asked q = asked_of(b->req);
-    if (!q.reuse || t->program_wanted || b->project.sources.n || b->req->contracts) return NULL;
+    if (!q.reuse || t->program_wanted || b->req->contracts) return NULL;
     bool *run = arena_alloc(&t->arena, (size_t)t->list.n + 1);
     int left = 0;
     StrBuf s = {0};
@@ -280,7 +280,7 @@ static bool compile_the_rest(Build *b, TestRun *t) {
     const bool *run = tests_left(b, t);
     StrBuf c = b->c, few = {0};
     int units = b->units.n;
-    if (run && (b->sliced = clack_test_slice(&t->list, run, &few))) {
+    if (run && (b->sliced = clack_test_slice(&t->list, run, b->project.sources.n || b->project.libs.n, &few))) {
         b->c = few; b->units.n = 0;
         if (b->req->verbose) fprintf(stderr, "clack: compiling only what these tests reach: %zu of %zu KB\n", few.len >> 10, c.len >> 10);
     }

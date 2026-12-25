@@ -304,7 +304,14 @@ static bool runs_by_itself(const Index *x, const Part *p) {
     size_t n = p->to - p->from, k = strlen(with);
     return n > k + 11 && !strncmp(c, with, k) && (!strncmp(c + k, "constructor", 11) || !strncmp(c + k, "destructor", 10));
 }
-bool clack_test_slice(ClackTests *tests, const bool *run, StrBuf *out) {
+/* A function that a C file of the project can call: nothing says that it is the program's own. */
+static bool called_from_c(const Index *x, const Part *p) {
+    static const char *const own[] = {"static ", "CLACK_OWN ", "CLACK_SMALL ", "CLACK_COPY ", "CLACK_PART ", "typedef ", "extern "};
+    if (!p->body || x->c[p->to - 1] != '}') return false;
+    for (size_t i = 0; i < sizeof(own) / sizeof(*own); ++i) if (begins(x->c + p->from, p->to - p->from, own[i])) return false;
+    return true;
+}
+bool clack_test_slice(ClackTests *tests, const bool *run, bool with_c, StrBuf *out) {
     Index *x = tests->index;
     int table = x ? find(x, "cl_table", 8) : -1, first = x ? find(x, "main", 4) : -1, depth = 0;
     if (table < 0 || first < 0) return false;
@@ -322,7 +329,7 @@ bool clack_test_slice(ClackTests *tests, const bool *run, StrBuf *out) {
     Node loose = {0}; StrBuf not_needed = {0};
     for (int i = 0; i < x->part_count; ++i) {
         if (x->parts[i].name < 0) read_part(x, &loose, &x->parts[i], &not_needed);
-        else if (runs_by_itself(x, &x->parts[i])) KEEP(x->parts[i].name);
+        else if (runs_by_itself(x, &x->parts[i]) || (with_c && called_from_c(x, &x->parts[i]))) KEEP(x->parts[i].name);
     }
     sb_free(&not_needed);
     for (int i = 0; i < loose.ref_count; ++i) KEEP(loose.refs[i]);

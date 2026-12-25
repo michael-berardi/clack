@@ -251,5 +251,35 @@ sed 's/Shape::Line(n) => \*n,/Shape::Line(n) => *n + 1,/' few.cl > f2 && mv f2 f
 for again in 1 2; do "$clack" test few.cl > one.out 2>&1 && fail 'a wrong edit passed'; grep -q '^FAIL shapes' one.out || fail "after a wrong edit: $(cat one.out)"; done
 sed 's/\*n + 1,/*n,/' few.cl > f2 && mv f2 few.cl; "$clack" test few.cl > one.out 2>&1 || fail "after the edit was taken back: $(cat one.out)"
 "$clack" test few.cl -o all > /dev/null && ./all --exact dynamic > one.out 2>&1 && grep -q '^PASS dynamic' one.out || fail 'with -o the program has every test'
+# A C file of the project calls back into the program: what it can call stays, though no test names it.
+mkdir -p withc/src
+cat > withc/clack.toml <<'E'
+[package]
+name = "withc"
+version = "0.1.0"
+[build]
+c_sources = ["src/x.c"]
+E
+cat > withc/src/x.c <<'E'
+#include <stdint.h>
+int64_t back(int64_t x);
+int64_t there(int64_t x) { return back(x) + 1; }
+E
+{
+    cat <<'E'
+#[no_mangle] pub extern "C" fn back(x: i64) -> i64 { helper(x) }
+fn helper(x: i64) -> i64 { x * 2 }
+extern "C" { #[axiom] #[link_name = "there"] fn there(x: i64) -> i64; }
+fn main() {}
+#[test] fn far() { assert_eq!(unsafe { there(4) }, 9); }
+#[test] fn near() { assert!(1 < 2); }
+E
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do echo "struct S$i { a: Vec<String>, b: i64 } fn f$i(s: &S$i) -> i64 { let mut n = s.b; for x in s.a.iter() { n += x.len() as i64 * $i; } n } #[test] fn t$i() { assert_eq!(f$i(&S$i { a: vec![\"ab\".to_string()], b: 1 }), 1 + 2 * $i); }"; done
+} > withc/src/main.clack
+for one in far near t7; do
+    CLACK_CACHE_DIR="$W/withc-$one" "$clack" test withc --verbose -- --exact $one > one.out 2>&1 || fail "$one beside C: $(cat one.out)"
+    grep -q "^PASS $one " one.out && grep -q '^clack: compiling only what these tests reach' one.out || fail "$one beside C: $(cat one.out)"
+    if grep -q 'not all they need' one.out; then fail "$one beside C: something was left out: $(cat one.out)"; fi
+done
 echo 'ok   only what is left is compiled'
 echo 'test cache ok'

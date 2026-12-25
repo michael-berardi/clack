@@ -1077,8 +1077,8 @@ typedef struct ClackTests { ClackTest *v; int n, cap; Arena *arena; struct TestI
 /* Works out `key`, `reaches`, `words` and `texts` of each from the generated C. `salt`: what else a result depends on. */
 void clack_test_keys(Arena *a, const char *c, size_t len, ClackTests *tests, const SourceSet *ss, const char *salt);
 /* The same C with only what the tests with `run[i]` reach; in the table the others have no function. After clack_test_keys, while its C is
- * still there. False when it would not be less than half of it. */
-bool clack_test_slice(ClackTests *tests, const bool *run, StrBuf *out);
+ * still there. False when it would not be less than half of it. with_c: C files of the project may call what is not `static`. */
+bool clack_test_slice(ClackTests *tests, const bool *run, bool with_c, StrBuf *out);
 
 /* ---- Verified-Semantics Portable C11 Backend ---- */
 typedef struct CodegenOpts {
