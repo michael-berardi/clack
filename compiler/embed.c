@@ -5,13 +5,16 @@
 #include "clack.h"
 #include "linker.h"
 
-#if defined(CLACK_EMBED) && defined(__GNUC__) && !defined(_WIN32)
+#if defined(CLACK_EMBED) && defined(__GNUC__)
 #ifdef __GLIBC__
 #include <gnu/libc-version.h>
 #endif
 #ifdef __APPLE__
 #define SECTION ".section __TEXT,__const\n"
 #define NAME(s) "_" #s
+#elif defined(_WIN32)
+#define SECTION ".section .rdata,\"dr\"\n"
+#define NAME(s) #s
 #else
 #define SECTION ".section .rodata\n"
 #define NAME(s) #s
@@ -59,7 +62,7 @@ const uint8_t *clack_embedded(const char *name, size_t *len) {
 }
 
 bool clack_embedded_fits(void) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     return true;
 #elif defined(__GLIBC__)
     /* An object may need a function that an older C library does not have. */
