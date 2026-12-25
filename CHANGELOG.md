@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.7.0 (2026-12-24)
 
 This release reads much more Rust: closures, type parameters and traits, `async`, typed JSON, macros and the standard library under its own names. It also refuses some programs that 0.6.2 accepted and ran wrongly.
 
