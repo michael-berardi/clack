@@ -875,11 +875,11 @@ typedef enum { MAP, FILTER, FILTER_MAP, FLAT_MAP, FLATTEN, ENUMERATE, REV, TAKE,
 static const struct { const char *name; int args; } adapters[]={{"map",1},{"filter",1},{"filter_map",1},{"flat_map",1},{"flatten",0},{"enumerate",0},{"rev",0},{"take",1},{"skip",1},
     {"take_while",1},{"skip_while",1},{"map_while",1},{"zip",1},{"chain",1},{"cloned",0},{"copied",0},{"step_by",1},{"inspect",1},{"scan",2},{"peekable",0},{"fuse",0},{"by_ref",0}};
 typedef struct Chain Chain;
-typedef struct Stage { Kind kind; Expr *f; Chain *other; char *state,*list,*end; bool changes; Home *home; struct Stage *next; } Stage;  /* `state`: the variable it keeps between two values */
+typedef struct Stage { Kind kind; Expr *f; Chain *other; char *state,*list,*end,*flag; bool changes; Home *home; struct Stage *next; } Stage;  /* `state`: the variable it keeps between two values */
 struct Chain { Expr *from; bool reversed,popped;  /* it stays, and gives up one after another */
     Stage *first,*last; Span at; };
-typedef enum { COLLECT, SUM, PRODUCT, COUNT, FOLD, FOR_EACH, ANY, ALL, FIND, FIND_MAP, POSITION, MIN, MAX, MIN_BY, MAX_BY, MIN_BY_KEY, MAX_BY_KEY, LAST, NEXT, NTH, PARTITION, UNZIP, RPOSITION, TRY_FOLD, TRY_FOR_EACH, REDUCE, BODY, NO_END } EndKind;
-static const struct { const char *name; int args; } ends[]={{"collect",0},{"sum",0},{"product",0},{"count",0},{"fold",2},{"for_each",1},{"any",1},{"all",1},{"find",1},{"find_map",1},
+typedef enum { COLLECT, SUM, PRODUCT, COUNT, FOLD, RFOLD, FOR_EACH, ANY, ALL, FIND, FIND_MAP, POSITION, MIN, MAX, MIN_BY, MAX_BY, MIN_BY_KEY, MAX_BY_KEY, LAST, NEXT, NTH, PARTITION, UNZIP, RPOSITION, TRY_FOLD, TRY_FOR_EACH, REDUCE, BODY, NO_END } EndKind;
+static const struct { const char *name; int args; } ends[]={{"collect",0},{"sum",0},{"product",0},{"count",0},{"fold",2},{"rfold",2},{"for_each",1},{"any",1},{"all",1},{"find",1},{"find_map",1},
     {"position",1},{"min",0},{"max",0},{"min_by",1},{"max_by",1},{"min_by_key",1},{"max_by_key",1},{"last",0},{"next",0},{"nth",1},{"partition",1},{"unzip",0},{"rposition",1},{"try_fold",2},{"try_for_each",1},{"reduce",1}};
 typedef enum { TO_VEC, TO_STRING, TO_MAP, TO_SET, TO_DEQUE, TO_NOTHING } Into;
 typedef struct { EndKind kind; Home *home; Expr *f; char *a,*b; Into into; int wrapped; /* 1: Result, 2: Option */ Expr *body; char *var; Stage *rest; } End;
@@ -962,7 +962,7 @@ static bool is_map(X *x,Expr *e) {
 /* Whether it goes on for ever, so that it cannot be put into a list. */
 static bool endless(Chain *c) {
     if (c->from->kind!=EXPR_RANGE || c->from->rhs) return false;
-    for (Stage *s=c->first;s;s=s->next) if (s->kind==TAKE || s->kind==TAKE_WHILE || s->kind==MAP_WHILE || s->kind==SCAN || (s->kind==ZIP && !(s->f->kind==EXPR_RANGE && !s->f->rhs))) return false;
+    for (Stage *s=c->first;s;s=s->next) if (s->kind==TAKE || s->kind==TAKE_WHILE || s->kind==MAP_WHILE || s->kind==SCAN || (s->kind==ZIP && !(s->other ? endless(s->other) : (s->f->kind==EXPR_RANGE && !s->f->rhs)))) return false;
     return true;
 }
 static bool turned_ident(X *x,Expr *e);
@@ -1042,15 +1042,52 @@ static Chain *chain(X *x,Expr *e) {
     if (k==ENUMERATE) { s->state=fresh(x,"at"); before(x,s->state,true,NULL,num(x,0,"usize")); }
     if (k==ZIP) {
         s->state=fresh(x,"at");
-        if (f->kind==EXPR_RANGE) { before(x,s->state,true,NULL,f->lhs); if (f->rhs) { s->end=fresh(x,"end"); before(x,s->end,false,NULL,f->rhs); } }
+        if (f->kind==EXPR_RANGE && !f->reversed) { before(x,s->state,true,NULL,f->lhs); if (f->rhs) { s->end=fresh(x,"end"); before(x,s->end,false,NULL,f->rhs); } }
         else {
             s->list=fresh(x,"list"); Expr *of=lent_list(x,f);
             if (!of && f->kind==EXPR_UNARY && f->op==TOK_AMP) of=f,s->changes=true;  /* `&mut v` and `v.iter_mut()`: each is changed where it is */
             if (!of && f->kind==EXPR_METHOD_CALL && eq(f->method_name,"iter_mut") && !f->arg_count && from_library(x,f) && !is_map(x,receiver(f))) { of=receiver(f); s->changes=true; if (of->kind!=EXPR_UNARY || of->op!=TOK_AMP) of=un(x,TOK_AMP,of,true); }
             if (of) { before(x,s->list,false,NULL,s->changes?of:un(x,TOK_AMP,of,false)); before(x,s->state,true,NULL,num(x,0,"usize")); }
-            else {  /* taken from the end, so it is turned round first */
-                if (iterates(x,f)) f=collected(x,chain(x,f));
-                else { char *t=x->v->type_of(x->v->sema,f); if (t && (*t=='[' || *t=='&')) { Chain *each=arena_alloc(x->a,sizeof(*each)); *each=(Chain){.from=f,.at=f->span}; f=collected(x,each); } }  /* an array cannot get shorter */
+            else if (iterates(x,f)) {
+                Chain *oc=chain(x,f); bool nested=false;
+                for (Stage *t=oc->first;t;t=t->next) nested|=t->kind==FLAT_MAP || t->kind==FLATTEN || t->kind==CHAIN;
+                if (nested) {
+                    f=collected(x,oc);
+                    before(x,s->list,true,NULL,f); s->state=NULL; Expr *cur=x->cur; x->cur=x->home->ahead; run(x,method(x,id(x,s->list),"reverse",NULL,NULL)); x->cur=cur;
+                } else {
+                    s->other=oc;
+                    if (oc->popped) { s->list=NULL; s->state=NULL; }
+                    else if (oc->from->kind==EXPR_RANGE) {
+                        s->list=NULL;
+                        if (oc->reversed) {
+                            before(x,s->state,true,NULL,oc->from->rhs);
+                            s->end=fresh(x,"start"); before(x,s->end,false,NULL,oc->from->lhs);
+                            if (oc->from->range_inclusive) { s->flag=fresh(x,"has"); before(x,s->flag,true,NULL,two(x,EXPR_BINARY,TOK_GE,id(x,s->state),id(x,s->end))); }
+                        } else {
+                            before(x,s->state,true,NULL,oc->from->lhs);
+                            if (oc->from->rhs) { s->end=fresh(x,"end"); before(x,s->end,false,NULL,oc->from->rhs); }
+                        }
+                    } else {
+                        Expr *lof=lent_list(x,oc->from);
+                        if (!lof && oc->from->kind==EXPR_UNARY && oc->from->op==TOK_AMP) lof=oc->from,s->changes=true;
+                        if (!lof && oc->from->kind==EXPR_METHOD_CALL && eq(oc->from->method_name,"iter_mut") && !oc->from->arg_count && from_library(x,oc->from) && !is_map(x,receiver(oc->from))) {
+                            lof=receiver(oc->from); s->changes=true; if (lof->kind!=EXPR_UNARY || lof->op!=TOK_AMP) lof=un(x,TOK_AMP,lof,true);
+                        }
+                        if (lof) {
+                            if (!s->changes && !is_place(lof)) { char *ln=fresh(x,"list"); before(x,ln,false,NULL,seen_there(x,lof)); x->home->ahead->stmts[x->home->ahead->stmt_count-1]->whole=true; lof=id(x,ln); }
+                            before(x,s->list,false,NULL,s->changes?lof:un(x,TOK_AMP,lof,false));
+                            before(x,s->state,true,NULL,oc->reversed?method(x,id(x,s->list),"len",NULL,NULL):num(x,0,"usize"));
+                        } else {
+                            Expr *src=oc->from;
+                            char *t=x->v->type_of(x->v->sema,src);
+                            if (t && (*t=='[' || *t=='&')) { Chain *each=arena_alloc(x->a,sizeof(*each)); *each=(Chain){.from=src,.at=src->span}; src=collected(x,each); }
+                            before(x,s->list,true,NULL,src); s->state=NULL;
+                            if (!oc->reversed) { Expr *cur=x->cur; x->cur=x->home->ahead; run(x,method(x,id(x,s->list),"reverse",NULL,NULL)); x->cur=cur; }
+                        }
+                    }
+                }
+            } else {  /* taken from the end, so it is turned round first */
+                char *t=x->v->type_of(x->v->sema,f); if (t && (*t=='[' || *t=='&')) { Chain *each=arena_alloc(x->a,sizeof(*each)); *each=(Chain){.from=f,.at=f->span}; f=collected(x,each); }  /* an array cannot get shorter */
                 before(x,s->list,true,NULL,f); s->state=NULL; Expr *cur=x->cur; x->cur=x->home->ahead; run(x,method(x,id(x,s->list),"reverse",NULL,NULL)); x->cur=cur;
             }
         }
@@ -1058,6 +1095,8 @@ static Chain *chain(X *x,Expr *e) {
     if (k==SKIP_WHILE) { s->state=fresh(x,"skips"); before(x,s->state,true,NULL,truth(x,true)); }
     return c;
 }
+static bool changes_items(X *x,const Chain *c);
+static TypeExpr *some_to_change(X *x);
 static void step(X *x,Stage *s,Elem v,End *end);
 static void leave_all(X *x,Home *h) {
     if (x->loops>h->loops+1 || h->many) {
@@ -1086,7 +1125,7 @@ static Expr *for_over(X *x,const char *var,Expr *over) { Expr *f=mk(x,EXPR_FOR);
 /* All loops of a chain that starts with `from` and goes through the stages `s`. */
 /* `f().trim().split(' ')`: the parts lie in the text that f gave, which stays until the whole expression is done, as in Rust. */
 static void keep_text(X *x,Expr *from) {
-    static const char *const cuts[]={"split","rsplit","splitn","rsplitn","split_terminator","split_inclusive","split_whitespace","split_ascii_whitespace","lines","matches","match_indices",NULL},
+    static const char *const cuts[]={"split","rsplit","splitn","rsplitn","split_terminator","split_inclusive","split_whitespace","split_ascii_whitespace","lines","matches","match_indices","windows","chunks","chunks_exact","rchunks","chunk_by","split_by","splitn_by","rsplit_by","rsplitn_by","split_inclusive_by",NULL},
         *const parts[]={"trim","trim_start","trim_end","trim_matches","trim_start_matches","trim_end_matches","as_str",NULL};
     if (!from || (from->kind!=EXPR_METHOD_CALL && from->kind!=EXPR_CALL) || !receiver(from)) return;
     bool call=from->kind==EXPR_CALL; const char *does=call?receiver(from)->str_val:from->method_name; if (!does || (call && !from->arg_count)) return;
@@ -1099,7 +1138,7 @@ static void keep_text(X *x,Expr *from) {
         else if (at->kind==EXPR_UNARY && at->op==TOK_AMP && !at->is_mut_ref) at=at->rhs?at->rhs:at->lhs;
         else break;
     }
-    if ((at->kind!=EXPR_CALL && at->kind!=EXPR_METHOD_CALL && at->kind!=EXPR_MACRO_CALL && at->kind!=EXPR_BINARY)) return;
+    if ((at->kind!=EXPR_CALL && at->kind!=EXPR_METHOD_CALL && at->kind!=EXPR_MACRO_CALL && at->kind!=EXPR_BINARY && at->kind!=EXPR_ARRAY_LIT)) return;
     char *n=fresh(x,"text"); Expr *was=arena_alloc(x->a,sizeof(*was)); *was=*at;
     let(x,n,false,NULL,was); x->cur->stmts[x->cur->stmt_count-1]->whole=true;
     Expr *name=id(x,n); name->known=was->known; *at=*name;
@@ -1237,6 +1276,55 @@ static void step(X *x,Stage *s,Elem v,End *end) {
     case COPIED: v=kept(x,v,"item"); step(x,s->next,kept(x,(Elem){un(x,TOK_STAR,value_of(x,v),false),NULL,NULL},"item"),end); return;
     case ZIP: {
         v=kept(x,v,"item"); char *w=fresh(x,"item"); Elem *both=arena_alloc(x->a,2*sizeof(*both)); both[0]=v; both[1]=(Elem){id(x,w),NULL,NULL};
+        if (s->other) {
+            Chain *oc=s->other; char *got=fresh(x,"got");
+            let(x,got,true,changes_items(x,oc)?some_to_change(x):NULL,id(x,"None"));
+            Expr *pl=mk(x,EXPR_LOOP),*pb=block(x),*cur=x->cur;
+            Home *ph=arena_alloc(x->a,sizeof(*ph)); *ph=(Home){.ahead=x->cur,.loops=x->loops+1,.up=x->home};
+            for (Stage *t=oc->first;t;t=t->next) t->home=ph;
+            End pe={.kind=NEXT,.a=got,.home=ph};
+            x->cur=pb; x->loops++;
+            for (Stage *t=oc->first;t;t=t->next) if (t->kind==TAKE)
+                run(x,when(x,two(x,EXPR_BINARY,TOK_EQEQ,id(x,t->state),num(x,0,"usize")),leaving(x,ph),NULL));
+            char *raw=fresh(x,"raw");
+            if (oc->popped || (!s->state && s->list)) {
+                Expr *src=oc->popped?copy(x,oc->from,NULL):id(x,s->list);
+                Expr *in=block(x); x->cur=in; step(x,oc->first,(Elem){id(x,raw),NULL,NULL},&pe); x->cur=pb;
+                run(x,match2(x,method(x,src,"pop",NULL,NULL),variant(x,"Some",raw),in,variant(x,"None",NULL),leaving(x,ph)));
+            } else if (s->list) {
+                if (oc->reversed) {
+                    run(x,when(x,two(x,EXPR_BINARY,TOK_EQEQ,id(x,s->state),num(x,0,"usize")),leaving(x,ph),NULL));
+                    set(x,s->state,TOK_MINUSEQ,num(x,1,"usize"));
+                    let(x,raw,false,NULL,un(x,TOK_AMP,two(x,EXPR_INDEX,TOK_EOF,id(x,s->list),id(x,s->state)),s->changes));
+                } else {
+                    run(x,when(x,two(x,EXPR_BINARY,TOK_GE,id(x,s->state),method(x,id(x,s->list),"len",NULL,NULL)),leaving(x,ph),NULL));
+                    let(x,raw,false,NULL,un(x,TOK_AMP,two(x,EXPR_INDEX,TOK_EOF,id(x,s->list),id(x,s->state)),s->changes));
+                    set(x,s->state,TOK_PLUSEQ,num(x,1,"usize"));
+                }
+                step(x,oc->first,(Elem){id(x,raw),NULL,NULL},&pe);
+            } else {
+                if (oc->reversed) {
+                    if (s->flag) {
+                        run(x,when(x,un(x,TOK_BANG,id(x,s->flag),false),leaving(x,ph),NULL));
+                        let(x,raw,false,NULL,id(x,s->state));
+                        Expr *done=block(x),*dec=block(x); x->cur=done; set(x,s->flag,TOK_EQ,truth(x,false)); x->cur=dec; set(x,s->state,TOK_MINUSEQ,num(x,1,NULL)); x->cur=pb;
+                        run(x,when(x,two(x,EXPR_BINARY,TOK_EQEQ,id(x,s->state),id(x,s->end)),done,dec));
+                    } else {
+                        run(x,when(x,two(x,EXPR_BINARY,TOK_LE,id(x,s->state),id(x,s->end)),leaving(x,ph),NULL));
+                        set(x,s->state,TOK_MINUSEQ,num(x,1,NULL));
+                        let(x,raw,false,NULL,id(x,s->state));
+                    }
+                } else {
+                    if (s->end) run(x,when(x,two(x,EXPR_BINARY,oc->from->range_inclusive?TOK_GT:TOK_GE,id(x,s->state),id(x,s->end)),leaving(x,ph),NULL));
+                    let(x,raw,false,NULL,id(x,s->state));
+                    set(x,s->state,TOK_PLUSEQ,num(x,1,NULL));
+                }
+                step(x,oc->first,(Elem){id(x,raw),NULL,NULL},&pe);
+            }
+            x->loops--; x->cur=cur; pl->then_branch=pb; run(x,pl);
+            run(x,match2(x,id(x,got),variant(x,"Some",w),inner(x,s->next,(Elem){NULL,both,NULL},end),variant(x,"None",NULL),leaving(x,s->home)));
+            return;
+        }
         if (!s->state) {
             run(x,match2(x,method(x,id(x,s->list),"pop",NULL,NULL),variant(x,"Some",w),inner(x,s->next,(Elem){NULL,both,NULL},end),variant(x,"None",NULL),leaving(x,s->home))); return;
         }
@@ -1280,7 +1368,7 @@ static void finish(X *x,Elem v,End *end) {
         return;
     case SUM: case PRODUCT: set(x,end->a,end->kind==SUM?TOK_PLUSEQ:TOK_STAREQ,value_of(x,v)); return;
     case COUNT: if (!v.two && !plain_ident(v.e)) run(x,v.e); set(x,end->a,TOK_PLUSEQ,num(x,1,"usize")); return;
-    case FOLD: { Elem both[2]={{id(x,end->a),NULL,NULL},v}; Expr *r=apply(x,end->f,both,2,false); set(x,end->a,TOK_EQ,r); return; }
+    case FOLD: case RFOLD: { Elem both[2]={{id(x,end->a),NULL,NULL},v}; Expr *r=apply(x,end->f,both,2,false); set(x,end->a,TOK_EQ,r); return; }
     case TRY_FOLD: case TRY_FOR_EACH: {
         bool fold=end->kind==TRY_FOLD,r=end->wrapped==1; Elem both[2]={{fold?id(x,end->a):NULL,NULL,NULL},v}; char *n=fresh(x,"value"),*why=fresh(x,"why");
         Expr *o=apply(x,end->f,fold?both:&v,fold?2:1,false);
@@ -1413,7 +1501,7 @@ static int gives(Expr *e) {
     return 0;
 }
 /* `let mut it = v.iter();` that `next()` and the like are called on later: a list of what is still to come, the next one last. */
-static const char *const steps[]={"next","nth","peek","next_if","next_back","by_ref","as_str",NULL};
+static const char *const steps[]={"next","nth","peek","next_if","next_if_eq","next_back","by_ref","as_str",NULL};
 static bool steps_name(const char *n) { return one_of(n,steps) && !eq(n,"peek") && !eq(n,"as_str"); }
 static bool steps_on(X *x,Expr *e,void *name) {
     if (e->kind==EXPR_CLOSURE) return within(x,e->rhs,steps_on,name);
@@ -1454,6 +1542,17 @@ static bool expand_step(const ClosureEnv *v,Expr *e) {
     }
     if (eq(n,"next_if") && e->arg_count==1 && callable(x,e->args[0])) {
         char *w=fresh(x,"item"),*yes=fresh(x,"yes"); Elem one={id(x,w),NULL,NULL}; Expr *in=block(x),*cur=x->cur; x->cur=in; in->tail_expr=apply(x,own_captures(x,e->args[0]),&one,1,false); x->cur=cur;
+        let(x,yes,false,NULL,match2(x,method(x,un(x,TOK_AMP,on,false),"last",NULL,NULL),variant(x,"Some",w),in,variant(x,"None",NULL),truth(x,false)));
+        x->first.ahead->tail_expr=when(x,id(x,yes),with_tail(x,method(x,copy(x,on,NULL),"pop",NULL,NULL)),with_tail(x,id(x,"None")));
+        if (!x->failed) become(e,x->first.ahead);
+        return true;
+    }
+    if (eq(n,"next_if_eq") && e->arg_count==1) {
+        char *w=fresh(x,"item"),*yes=fresh(x,"yes"),*want=fresh(x,"want");
+        let(x,want,false,NULL,e->args[0]);
+        Expr *in=block(x),*cur=x->cur; x->cur=in;
+        in->tail_expr=two(x,EXPR_BINARY,TOK_EQEQ,un(x,TOK_STAR,id(x,w),false),un(x,TOK_STAR,id(x,want),false));
+        x->cur=cur;
         let(x,yes,false,NULL,match2(x,method(x,un(x,TOK_AMP,on,false),"last",NULL,NULL),variant(x,"Some",w),in,variant(x,"None",NULL),truth(x,false)));
         x->first.ahead->tail_expr=when(x,id(x,yes),with_tail(x,method(x,copy(x,on,NULL),"pop",NULL,NULL)),with_tail(x,id(x,"None")));
         if (!x->failed) become(e,x->first.ahead);
@@ -1533,11 +1632,23 @@ static bool expand_chain(const ClosureEnv *v,Expr *e) {
         tail=end.into==TO_NOTHING?mk(x,EXPR_TUPLE):id(x,end.a);
         if (end.wrapped==1) { char *why=fresh(x,"why"); tail=match2(x,id(x,end.b),variant(x,"Some",why),fn(x,"Err",id(x,why)),variant(x,"None",NULL),fn(x,"Ok",tail)); }
         if (end.wrapped==2) tail=when(x,id(x,end.b),with_tail(x,id(x,"None")),with_tail(x,some(x,tail)));
-    } else if (k==SUM || k==PRODUCT || k==FOLD) {
-        Expr *init=k==FOLD?e->args[0]:num(x,k==PRODUCT,NULL); const char *n=type_name(want);
-        if (k==FOLD && init->kind==EXPR_INT && !init->num_suffix) init->open=true;
-        if (k!=FOLD && (eq(n,"f64") || eq(n,"f32"))) { init=mk(x,EXPR_FLOAT); init->float_val=k==PRODUCT; init->num_suffix=(char *)n; }
-        end.a=fresh(x,"sum"); before(x,end.a,true,want && whole_type(want) && (k==FOLD || number(n))?want:NULL,init); tail=id(x,end.a);
+    } else if (k==SUM || k==PRODUCT || k==FOLD || k==RFOLD) {
+        if (k==RFOLD) {
+            bool turns=true;
+            for (Stage *s=c->first;s;s=s->next) turns&=s->kind==MAP || s->kind==FILTER || s->kind==FILTER_MAP || s->kind==INSPECT || s->kind==CLONED || s->kind==COPIED || s->kind==NO_STAGE;
+            if (turns && !(c->from->kind==EXPR_RANGE && !c->from->rhs)) {
+                Expr *named=c->from->kind==EXPR_METHOD_CALL && eq(c->from->method_name,"into_iter") && !c->from->arg_count?receiver(c->from):c->from;
+                if (chain_of(x,named)==3) c->from=method(x,named,"iter",NULL,NULL);
+                c->reversed=!c->reversed;
+            } else {
+                Chain *all=arena_alloc(x->a,sizeof(*all)); *all=(Chain){.from=collected(x,c),.reversed=true,.at=e->span}; c=all;
+            }
+        }
+        bool folding=k==FOLD || k==RFOLD;
+        Expr *init=folding?e->args[0]:num(x,k==PRODUCT,NULL); const char *n=type_name(want);
+        if (folding && init->kind==EXPR_INT && !init->num_suffix) init->open=true;
+        if (!folding && (eq(n,"f64") || eq(n,"f32"))) { init=mk(x,EXPR_FLOAT); init->float_val=k==PRODUCT; init->num_suffix=(char *)n; }
+        end.a=fresh(x,"sum"); before(x,end.a,true,want && whole_type(want) && (folding || number(n))?want:NULL,init); tail=id(x,end.a);
     } else if (k==COUNT) { end.a=fresh(x,"count"); before(x,end.a,true,NULL,num(x,0,"usize")); tail=id(x,end.a); }
     else if (k==ANY || k==ALL) { end.a=fresh(x,"found"); before(x,end.a,true,NULL,truth(x,k==ALL)); tail=id(x,end.a); }
     else if (k==PARTITION || k==UNZIP) {
@@ -1668,6 +1779,48 @@ static bool expand_list(const ClosureEnv *v,Expr *e) {
     if (f && !callable(x,f)) { fail(x,f->span,"CL3003","a closure or the name of a function belongs here",n); return true; }
     char *list=fresh(x,"list"); Expr *lent_it=un(x,TOK_AMP,on,true); lent_it->span=on->span;
     if (f) f=own_captures(x,f);
+    if (eq(n,"sort_by_cached_key")) {
+        char *keys=fresh(x,"keys"),*i=fresh(x,"i"),*w=fresh(x,"item"),*dst=fresh(x,"dst"),*src=fresh(x,"src");
+        let(x,list,false,NULL,lent_it);
+        let(x,keys,true,NULL,path_fn(x,"Vec","new",NULL));
+        Expr *fill=for_over(x,i,two(x,EXPR_RANGE,TOK_DOTDOT,num(x,0,"usize"),method(x,id(x,list),"len",NULL,NULL))),*fb=block(x),*cur=x->cur;
+        fill->by_ref=false; x->cur=fb;
+        let(x,w,false,NULL,un(x,TOK_AMP,two(x,EXPR_INDEX,TOK_EOF,id(x,list),id(x,i)),false));
+        Elem one={id(x,w),NULL,NULL};
+        Expr *pair=mk(x,EXPR_TUPLE); ADD(x->a,pair->args,pair->arg_count,apply(x,f,&one,1,false)); ADD(x->a,pair->args,pair->arg_count,id(x,i));
+        run(x,method(x,id(x,keys),"push",pair,NULL));
+        x->cur=cur; fill->then_branch=fb; run(x,fill);
+        char *a=fresh(x,"a"),*b=fresh(x,"b"); Expr *s=mk(x,EXPR_SORT),*in=block(x);
+        x->cur=in;
+        Expr *fa=mk(x,EXPR_FIELD),*fb0=mk(x,EXPR_FIELD);
+        fa->lhs=id(x,a); fa->method_name=fa->str_val="0";
+        fb0->lhs=id(x,b); fb0->method_name=fb0->str_val="0";
+        in->tail_expr=two(x,EXPR_BINARY,TOK_GT,fa,fb0); in->tail_expr->any_order=true;
+        x->cur=cur; s->lhs=un(x,TOK_AMP,id(x,keys),true); s->rhs=in;
+        ADD(x->a,s->arms,s->arm_count,((MatchArm){.pat=pat(x,PAT_IDENT,a,false)})); ADD(x->a,s->arms,s->arm_count,((MatchArm){.pat=pat(x,PAT_IDENT,b,false)})); s->arm_count=0;
+        run(x,s);
+        char *j=fresh(x,"i");
+        Expr *perm=for_over(x,j,two(x,EXPR_RANGE,TOK_DOTDOT,num(x,0,"usize"),method(x,id(x,keys),"len",NULL,NULL))),*pb=block(x);
+        perm->by_ref=false; x->cur=pb;
+        let(x,dst,true,NULL,id(x,j));
+        Expr *wh=mk(x,EXPR_WHILE),*wb=block(x);
+        Expr *kdst1=mk(x,EXPR_FIELD); kdst1->lhs=two(x,EXPR_INDEX,TOK_EOF,id(x,keys),id(x,dst)); kdst1->method_name=kdst1->str_val="1";
+        wh->cond=two(x,EXPR_BINARY,TOK_NEQ,kdst1,id(x,dst));
+        x->cur=wb;
+        Expr *kdst2=mk(x,EXPR_FIELD); kdst2->lhs=two(x,EXPR_INDEX,TOK_EOF,id(x,keys),id(x,dst)); kdst2->method_name=kdst2->str_val="1";
+        let(x,src,false,NULL,kdst2);
+        Expr *kdst3=mk(x,EXPR_FIELD); kdst3->lhs=two(x,EXPR_INDEX,TOK_EOF,id(x,keys),id(x,dst)); kdst3->method_name=kdst3->str_val="1";
+        run(x,two(x,EXPR_ASSIGN,TOK_EQ,kdst3,id(x,dst)));
+        Expr *swb=block(x); x->cur=swb;
+        run(x,method(x,id(x,list),"swap",id(x,dst),id(x,src)));
+        set(x,dst,TOK_EQ,id(x,src));
+        x->cur=wb;
+        run(x,when(x,two(x,EXPR_BINARY,TOK_NEQ,id(x,src),id(x,j)),swb,NULL));
+        wh->then_branch=wb; x->cur=pb; run(x,wh);
+        x->cur=cur; perm->then_branch=pb; run(x,perm);
+        if (!x->failed) become(e,x->first.ahead);
+        return true;
+    }
     if (sort) {
         char *a=fresh(x,"a"),*b=fresh(x,"b"); Expr *s=mk(x,EXPR_SORT),*in=block(x),*cur=x->cur; Elem both[2]={{id(x,a),NULL,NULL},{id(x,b),NULL,NULL}};
         x->cur=in;

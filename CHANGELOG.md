@@ -90,6 +90,23 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - Numbers are Rust's to the last bit: `powi` multiplies instead of calling C's `pow`, and `tanh`, `atan`, `exp_m1` and the like of an `f32` are its own functions and no longer those of `f64`, rounded.
 - A socket or a pipe that is set to nonblocking says `WouldBlock` in a thread, too; there it waited, for ever if nothing came.
 - `i128` and `u128` in JSON are read and written whole; they were cut to 64 bits.
+- `s.split(delims)` with a variable array or slice of characters returns views into `s`, fixing a use-after-free when collected into `Vec<&str>`.
+- String methods with an empty pattern `""` (`split`, `rsplit`, `splitn`, `rsplitn`, `split_terminator`, `rsplit_terminator`, `split_inclusive`, `match_indices`, `matches`, `rmatch_indices`, `replace`, `replacen`) match Rust without hanging or cutting UTF-8 characters; `rsplit_terminator` scans from the end.
+- `Vec::windows(0)`, `chunks(0)`, `chunks_exact(0)` and `rchunks(0)` panic instead of looping or returning empty slices.
+- `str::parse` handles negative `i128` values and `i128`/`u128` numbers above `u64::MAX`.
+- `SystemTime` stores seconds and nanoseconds like Rust, avoiding overflow on spans over 292 years and supporting far-past and far-future `checked_add`/`checked_sub`.
+- `Iterator::zip` evaluates its second iterator lazily and accepts infinite second iterators such as `std::iter::repeat`.
+- `&self` methods on unary-negated floats such as `(-f64::NAN).total_cmp(..)` materialize a temporary instead of taking the address of an rvalue.
+- `Command` debug output formats deduplicated environment variables with `env -i` and `env -u` instead of stale or removed entries.
+- `Path::with_extension` and `PathBuf::set_extension` panic when the extension contains `/`.
+- `Duration::from_secs_f64` and `from_secs_f32` panic on non-finite and out-of-range values, and `Duration` debug formatting obeys width, alignment and fill specifiers.
+- `str::to_lowercase` applies Unicode `Cased` and `Case_Ignorable` rules for Greek final sigma.
+- `BTreeMap::range` and `BTreeSet::range` panic on inverted bounds even when no stored key lies between them, and accept `std::ops::Bound` tuples.
+- `{:?}` and `escape_debug` escape Unicode combining marks as in Rust, leaving non-leading combining marks unescaped in `str::escape_debug`.
+- `f32` display and debug print the shortest round-trip decimal for subnormals, `str::parse::<f32>()` parses directly without double rounding, and `{:.N}`/`{:e}` always use `.` regardless of `LC_NUMERIC`.
+- `Vec::sort_by_cached_key` computes each key once, and `Vec::is_sorted_by_key` evaluates each element key once.
+- Negative `isqrt()` and `from_str_radix` outside `[2, 36]` panic as in Rust.
+- `HashMap::entry` and `BTreeMap::entry` return `Entry::Occupied`/`Entry::Vacant` enums, `Iterator::rfold` and `Peekable::next_if_eq` work, `Iterator::scan` infers `&mut` state without annotation, and `vec![..].chunk_by(..).collect()` works on temporary vectors.
 - **`include!`**: the items, statements or expression of a file are read where it stands.
 - A type of yours may have the name of one in a C header, such as `rlimit`.
 - An `Rc<T>`, `Arc<T>` or `Weak<T>` that is there already becomes one of `dyn Trait`, with the same count.
@@ -136,6 +153,36 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - A build was answered from the cache after a file read by `include_str!` had changed.
 - Two functions with a `use std::{..}` each were refused when the two lists ended alike.
 - `clack cache gc` during a build could take away the runtime that the build was about to link (`no such file or directory: ..libclack_rt.a`). It waits for the builds that use the cache now, and leaves the programs that `clack run` has started.
+- Concurrent map hashing on program startup waits until the SipHash seed is ready, so threads never race on the seed or hash with different keys.
+- Concurrent `process::pipe_spawn` calls no longer share a slot, and a stopped task waiting on a pipe child now reaps the child and releases its slot and buffer.
+- `std::io::stdin().lock()` now synchronizes the shared stdin buffer across threads.
+- Passing a trimmed or sliced `&str` to C, filesystem, environment, network or process calls now ends it with a NUL safely without reading past the slice; embedded NUL bytes are still refused.
+- `process::pipe_read_line` with a very large timeout no longer overflows or times out immediately.
+- `i64::MIN % -1` and `i128::MIN % -1` now panic on overflow, as in Rust.
+- JSON Pointer lookup on empty segments (`"/"`, `"/a//b"`) no longer leaks memory.
+- A failed `CommandExt::exec` now restores the process environment, closes temporary pipe descriptors and frees its allocations.
+- `Duration` `{:?}` formatting rounds `Duration::new(u64::MAX, 999_999_999)` to `18446744073709551616s` instead of wrapping to `0s`, handles precisions beyond 20 digits, and avoids overflow on long precision specifiers.
+- `fs::write_atomic` now flushes and syncs the temporary file before renaming it and opens it with `O_CLOEXEC`, and `fs::remove_dir_all` rewinds directories while unlinking.
+- Inserting many keys into a sorted map (such as `serde_json::Map`) is now O(1) amortized instead of rebuilding the hash index on every insert.
+- `datetime::parse` no longer panics when a non-ASCII month or weekday name splits a UTF-8 character; it returns `Err`.
+- `datetime::from_unix_ms` no longer overflows on `i64::MIN`; `datetime::parse` supports `%R`, signed `%Y` years and records parsed time-component flags while rejecting `Z` for `%z`/`%:z`; `datetime` pads negative years to 4 digits and rounds sub-minute offsets to the nearest minute in RFC 3339 and `%z`/`%:z`.
+- An `Arc` wrapping a channel end or a `Semaphore` no longer races across tasks or frees the end early when one task panics.
+- Awaiting `tx.closed()` on a bounded `std::task::mpsc` channel no longer blocks `tx.send()` or steals wake-ups from waiting senders.
+- A cancelled or timed-out `std::task::Mutex` or `RwLock` lock never hands out an unlocked guard; `blocking_lock` waits until it holds the lock.
+- `std::sync::mpsc::Receiver::into_iter()` and `for x in rx` keep buffered messages while the iterator lives and close the channel when the iterator drops.
+- A panic while initializing a `LazyLock` or lazy `static` now poisons it instead of hanging later threads forever; `OnceLock` retries after a panic, as in Rust.
+- `Condvar::wait` and `wait_timeout` keep `Mutex` poisoning active if the thread panics after waking.
+- `std::sync::mpsc::sync_channel(0)` now follows rendezvous rules: `try_send` returns `Full` with no waiting receiver, and `send` returns `Err` if the receiver drops.
+- `RwLock::read()` and `std::task::RwLock::read()` return read-only guard types that refuse writes through them.
+- `TcpStream` and `UnixStream` `set_read_timeout` and `set_write_timeout` reject `Some(Duration::ZERO)` with `InvalidInput` and saturate large durations, as in Rust.
+- `std::thread::Builder::spawn` sets the thread name before returning, so `handle.thread().name()` sees it at once.
+- `std::http`: `save_to` marks its temporary file `FD_CLOEXEC`, `query` inserts before `#fragment`, duplicate response headers are preserved, raw `POST` no longer injects `application/x-www-form-urlencoded`, empty `PUT` sends `Content-Length: 0`, and `303 See Other` rewrites `PUT`, `PATCH` and `DELETE` to `GET`.
+- `broadcast::Receiver::recv` and `watch::Receiver::borrow` now call a user-defined `impl Clone`; low-level `sync::mutex_lock` panics on re-entrant deadlock instead of returning unlocked.
+- `tokio::time::Interval::tick()` no longer advances its schedule when cancelled in `timeout` or `select!`.
+- `tokio::runtime::Runtime` tracks tasks spawned on it and cancels them on `drop`, `shutdown_background` and `shutdown_timeout`.
+- `library/pty` can open a master/slave pair that keeps the slave descriptor open, passes custom `argv[0]`, preserves pixel dimensions and reports OS errno codes.
+- `library/unixsocket` `connect` waits for `POLLOUT` and checks `SO_ERROR` on `EINPROGRESS` instead of closing and recreating the socket.
+- `library/sysinfo` queries the per-process `KERN_PROCARGS2` buffer size on macOS instead of allocating `KERN_ARGMAX` (1 MiB) per call, and can read command line and environment together.
 
 ## v0.6.2 (2026-12-23)
 

@@ -1,8 +1,8 @@
 clack-package 1
 1548 README.md
-12566 c/pty.c
+18946 c/pty.c
 232 clack.toml
-14743 src/lib.clack
+20407 src/lib.clack
 
 # pty
 
@@ -341,6 +341,150 @@ void clk_pty_pause(int64_t ms) {
     struct timespec t = {ms / 1000, (ms % 1000) * 1000000};
     nanosleep(&t, NULL);
 }
+
+/* Opens a master/slave pair with initial pixel dimensions; out receives [master, slave]. Returns 0 or -2 - errno. */
+int64_t clk_pty_open(int64_t rows, int64_t cols, int64_t xpixel, int64_t ypixel, ClackVec *out) {
+    if (!good_size(rows, cols) || !good_size(xpixel, ypixel)) return -2 - EINVAL;
+    int master = -1, slave = -1;
+    char name[128];
+    master = above(posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK));
+    if (master < 0 || grantpt(master) || unlockpt(master) || ptsname_r(master, name, sizeof name)) {
+        int e = errno;
+        if (master >= 0) close(master);
+        return -2 - (e ? e : EIO);
+    }
+    slave = above(open(name, O_RDWR | O_NOCTTY | O_CLOEXEC));
+    if (slave < 0) {
+        int e = errno;
+        close(master);
+        return -2 - (e ? e : EIO);
+    }
+    struct winsize size = {(unsigned short)rows, (unsigned short)cols, (unsigned short)xpixel, (unsigned short)ypixel};
+    if (ioctl(slave, TIOCSWINSZ, &size)) {
+        int e = errno;
+        close(slave);
+        close(master);
+        return -2 - (e ? e : EIO);
+    }
+    int64_t m = master, s = slave;
+    clack_vec_push_raw(out, &m);
+    clack_vec_push_raw(out, &s);
+    return 0;
+}
+
+/* Spawns a program on an existing slave descriptor without closing slave_fd in the parent.
+ * out receives [pid] on success, or [-2 - errno] on error when an OS errno is known. */
+ClackString clk_pty_spawn_on(int64_t slave_fd, const ClackString *program, const ClackString *arg0,
+                             const ClackVec *args, const ClackVec *set, const ClackVec *remove,
+                             bool clear, const ClackString *cwd, ClackVec *out) {
+    const ClackString *a = (const ClackString *)args->data;
+    const char *dir = cwd->len ? cwd->data : "";
+    if (slave_fd < 0) { int64_t code = -2 - EBADF; clack_vec_push_raw(out, &code); return clack_str_from_cstr("terminal is closed"); }
+    if (!program->len || memchr(program->data, 0, program->len)) {
+        int64_t code = -2 - EINVAL; clack_vec_push_raw(out, &code);
+        return clack_str_from_cstr("no program");
+    }
+    if ((arg0->len && memchr(arg0->data, 0, arg0->len)) || has_zero(args) || has_zero(set) ||
+        has_zero(remove) || (cwd->len && memchr(cwd->data, 0, cwd->len))) {
+        int64_t code = -2 - EINVAL; clack_vec_push_raw(out, &code);
+        return clack_str_from_cstr("an argument, a variable or the folder has a zero byte");
+    }
+    char **argv = calloc(args->len + 2, sizeof *argv);
+    char **env = make_env(set, remove, clear);
+    if (!argv || !env) {
+        free(argv); free(env);
+        int64_t code = -2 - ENOMEM; clack_vec_push_raw(out, &code);
+        return clack_str_from_cstr("out of memory");
+    }
+    argv[0] = arg0->len ? arg0->data : program->data;
+    for (size_t i = 0; i < args->len; ++i) argv[i + 1] = a[i].len ? a[i].data : "";
+    char *path = find_program(program->data, env, dir);
+    ClackString error = clack_str_new();
+    int report[2] = {-1, -1};
+    int err_code = 0;
+    if (!path) { err_code = errno ? errno : ENOENT; error = clack_str_fmt("cannot find program '%s'", program->data); goto done; }
+    if (pipe(report)) { err_code = errno; error = fail("cannot make a pipe"); goto done; }
+    for (int i = 0; i < 2; ++i) report[i] = above(report[i]);
+    if (report[0] < 0 || report[1] < 0 || fcntl(report[0], F_SETFD, FD_CLOEXEC) || fcntl(report[1], F_SETFD, FD_CLOEXEC)) {
+        err_code = errno; error = fail("cannot make a pipe"); goto done;
+    }
+    int top = past_open();
+    sigset_t all, before;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &before);
+    pid_t pid = fork();
+    if (pid) {
+        int e = errno;
+        pthread_sigmask(SIG_SETMASK, &before, NULL);
+        errno = e;
+    }
+    if (pid < 0) { err_code = errno; error = fail("cannot fork"); goto done; }
+    if (!pid) {
+        for (int s = 1; s < NSIG; ++s) signal(s, SIG_DFL);
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        if (setsid() >= 0 && !ioctl((int)slave_fd, TIOCSCTTY, 0) &&
+            dup2((int)slave_fd, 0) >= 0 && dup2((int)slave_fd, 1) >= 0 && dup2((int)slave_fd, 2) >= 0 &&
+            (!*dir || !chdir(dir))) {
+            for (int fd = 3; fd < top; ++fd) if (fd != report[1]) close(fd);
+            execve(path, argv, env);
+        }
+        int e = errno;
+        while (write(report[1], &e, sizeof e) < 0 && errno == EINTR) {}
+        _exit(127);
+    }
+    close(report[1]);
+    report[1] = -1;
+    int code = 0;
+    ssize_t n;
+    do { n = read(report[0], &code, sizeof code); } while (n < 0 && errno == EINTR);
+    if (n > 0) {
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        err_code = code;
+        error = clack_str_fmt("cannot run '%s' in '%s': %s", program->data, *dir ? dir : ".", strerror(code));
+    } else {
+        int64_t child = pid;
+        clack_vec_push_raw(out, &child);
+    }
+done:
+    if (error.len && err_code) {
+        int64_t neg = -2 - (int64_t)err_code;
+        clack_vec_push_raw(out, &neg);
+    }
+    if (report[0] >= 0) close(report[0]);
+    if (report[1] >= 0) close(report[1]);
+    free(path);
+    free(argv);
+    free(env);
+    return error;
+}
+
+int64_t clk_pty_resize_px(int64_t fd, int64_t rows, int64_t cols, int64_t xpixel, int64_t ypixel) {
+    if (!good_size(rows, cols) || !good_size(xpixel, ypixel)) return -2 - EINVAL;
+    if (fd < 0) return -2 - EBADF;
+    struct winsize size = {(unsigned short)rows, (unsigned short)cols, (unsigned short)xpixel, (unsigned short)ypixel};
+    return ioctl((int)fd, TIOCSWINSZ, &size) ? -2 - (int64_t)errno : 0;
+}
+
+int64_t clk_pty_size_px(int64_t fd, ClackVec *out) {
+    if (fd < 0) return -2 - EBADF;
+    struct winsize size;
+    if (ioctl((int)fd, TIOCGWINSZ, &size)) return -2 - (int64_t)errno;
+    int64_t vals[4] = {size.ws_row, size.ws_col, size.ws_xpixel, size.ws_ypixel};
+    for (int i = 0; i < 4; ++i) clack_vec_push_raw(out, &vals[i]);
+    return 0;
+}
+
+/* -1 still running, 0..255 exit code, 256 + signal, -2 - errno on error. */
+int64_t clk_pty_wait_raw(int64_t pid, bool block) {
+    int status;
+    pid_t got;
+    do { got = waitpid((pid_t)pid, &status, block ? 0 : WNOHANG); } while (got < 0 && errno == EINTR);
+    if (!got) return -1;
+    if (got < 0) return -2 - (int64_t)errno;
+    return WIFSIGNALED(status) ? 256 + WTERMSIG(status) : WEXITSTATUS(status);
+}
 [package]
 name = "pty"
 version = "1.0.0"
@@ -378,6 +522,16 @@ extern "C" {
     fn clk_pty_close(fd: i64);
     #[axiom]
     fn clk_pty_pause(ms: i64);
+    #[axiom]
+    fn clk_pty_open(rows: i64, cols: i64, xpixel: i64, ypixel: i64, out: &mut Vec<i64>) -> i64;
+    #[axiom]
+    fn clk_pty_spawn_on(slave_fd: i64, program: &String, arg0: &String, args: &Vec<String>, set: &Vec<String>, remove: &Vec<String>, clear: bool, cwd: &String, out: &mut Vec<i64>) -> String;
+    #[axiom]
+    fn clk_pty_resize_px(fd: i64, rows: i64, cols: i64, xpixel: i64, ypixel: i64) -> i64;
+    #[axiom]
+    fn clk_pty_size_px(fd: i64, out: &mut Vec<i64>) -> i64;
+    #[axiom]
+    fn clk_pty_wait_raw(pid: i64, block: bool) -> i64;
 }
 
 /// What to run. An empty `cwd` keeps the folder of this program.
@@ -624,6 +778,73 @@ pub fn close(p: &mut Pty) {
         clk_pty_close(p.fd)
     };
     p.fd = -1;
+}
+
+/// A newly opened master/slave pair.
+pub struct Pair {
+    pub master: i64,
+    pub slave: i64,
+}
+
+/// Opens a PTY pair with the given dimensions (including pixels). Returns Err(errno) on failure.
+pub fn open_pair(rows: i64, cols: i64, xpixel: i64, ypixel: i64) -> Result<Pair, i64> {
+    let mut out: Vec<i64> = Vec::new();
+    let rc = unsafe { clk_pty_open(rows, cols, xpixel, ypixel, &mut out) };
+    if rc < 0 {
+        return Err(-2 - rc);
+    }
+    Ok(Pair { master: out[0], slave: out[1] })
+}
+
+/// Spawns `c` on an existing `slave_fd`, using `arg0` (when non-empty) as `argv[0]`. Does not close `slave_fd`.
+/// Returns `Ok(pid)` or `Err((errno, message))`.
+pub fn spawn_on(slave_fd: i64, c: &Command, arg0: &str) -> Result<i64, (i64, String)> {
+    let mut out: Vec<i64> = Vec::new();
+    let name = arg0.to_string();
+    let error = unsafe {
+        clk_pty_spawn_on(slave_fd, &c.program, &name, &c.args, &c.env, &c.removed, c.clear_env, &c.cwd, &mut out)
+    };
+    if error.len() > 0 {
+        let code = if out.len() > 0 && out[0] <= -2 { -2 - out[0] } else { 0 };
+        return Err((code, error));
+    }
+    Ok(out[0])
+}
+
+/// Resizes `fd` including pixel dimensions. Returns Err(errno) on failure.
+pub fn resize_pixels(fd: i64, rows: i64, cols: i64, xpixel: i64, ypixel: i64) -> Result<(), i64> {
+    let rc = unsafe { clk_pty_resize_px(fd, rows, cols, xpixel, ypixel) };
+    if rc < 0 { Err(-2 - rc) } else { Ok(()) }
+}
+
+/// Reads `(rows, cols, pixel_width, pixel_height)` from `fd`. Returns Err(errno) on failure.
+pub fn size_pixels(fd: i64) -> Result<(i64, i64, i64, i64), i64> {
+    let mut out: Vec<i64> = Vec::new();
+    let rc = unsafe { clk_pty_size_px(fd, &mut out) };
+    if rc < 0 {
+        return Err(-2 - rc);
+    }
+    Ok((out[0], out[1], out[2], out[3]))
+}
+
+/// Raw read returning bytes read, 0 on EOF, -1 on timeout, or -2 - errno.
+pub fn read_raw(fd: i64, max: i64, timeout_ms: i64, out: &mut Vec<u8>) -> i64 {
+    unsafe { clk_pty_read(fd, max, timeout_ms, out) }
+}
+
+/// Raw write returning bytes written or -2 - errno.
+pub fn write_raw(fd: i64, data: &Vec<u8>, timeout_ms: i64) -> i64 {
+    unsafe { clk_pty_write(fd, data, timeout_ms) }
+}
+
+/// Raw wait returning -1 if running, >= 0 exit/signal status, or -2 - errno.
+pub fn wait_raw(pid: i64, block: bool) -> i64 {
+    unsafe { clk_pty_wait_raw(pid, block) }
+}
+
+/// Closes a raw PTY descriptor.
+pub fn close_fd(fd: i64) {
+    unsafe { clk_pty_close(fd) };
 }
 
 fn drain(p: &Pty) -> String {
@@ -880,4 +1101,71 @@ fn the_program_gets_only_its_terminal() {
     close(&mut p);
     std::process::pipe_close_stdin(h);
     let _ = std::process::pipe_wait(h);
+}
+
+#[test]
+fn open_pair_keeps_slave_and_pixel_dimensions() {
+    let pair = open_pair(30, 100, 800, 600).unwrap();
+    let sz0 = size_pixels(pair.master).unwrap();
+    assert_eq!(sz0.0, 30);
+    assert_eq!(sz0.1, 100);
+    assert_eq!(sz0.2, 800);
+    assert_eq!(sz0.3, 600);
+    resize_pixels(pair.master, 40, 120, 1200, 900).unwrap();
+    let sz1 = size_pixels(pair.master).unwrap();
+    assert_eq!(sz1.0, 40);
+    assert_eq!(sz1.1, 120);
+    assert_eq!(sz1.2, 1200);
+    assert_eq!(sz1.3, 900);
+
+    // Spawn a fast-exiting child that prints output and exits immediately; slave stays open.
+    let mut c = command("/bin/sh");
+    arg(&mut c, "-c");
+    arg(&mut c, "printf 'UNREAD_KEPT\n'; echo arg0=$0");
+    let pid = spawn_on(pair.slave, &c, "custom-arg0").unwrap();
+    // Let child finish writing and exit while slave is still open.
+    std::time::sleep_ms(100);
+    // Master resize/size still works while slave is held open.
+    assert!(resize_pixels(pair.master, 42, 122, 1220, 920).is_ok());
+    assert_eq!(size_pixels(pair.master).unwrap().0, 42);
+    // Read buffered output while slave is open.
+    let mut buf: Vec<u8> = Vec::new();
+    let n = read_raw(pair.master, 4096, 2000, &mut buf);
+    assert!(n > 0);
+    let mut text = String::new();
+    for b in &buf { text.push(*b as char); }
+    assert!(text.contains("UNREAD_KEPT"));
+    assert!(text.contains("arg0=custom-arg0"));
+    let status = wait_raw(pid, true);
+    assert_eq!(status, 0);
+    // Master resize/size still works after child is reaped while slave is held open.
+    assert!(resize_pixels(pair.master, 44, 124, 1240, 940).is_ok());
+    let sz2 = size_pixels(pair.master).unwrap();
+    assert_eq!(sz2.0, 44);
+    assert_eq!(sz2.2, 1240);
+    assert_eq!(sz2.3, 940);
+    close_fd(pair.slave);
+    let mut eof: Vec<u8> = Vec::new();
+    assert_eq!(read_raw(pair.master, 64, 1000, &mut eof), 0);
+    close_fd(pair.master);
+}
+
+#[test]
+fn spawn_on_reports_exec_failure_and_errno() {
+    let pair = open_pair(24, 80, 0, 0).unwrap();
+    let script = format!("/tmp/clk-pty-badshebang-{}.sh", std::process::id());
+    std::fs::write(&script, "#!/no/such/interpreter\necho hi\n").unwrap();
+    let _ = std::process::run("/bin/chmod", vec!["+x", script.as_str()]);
+    let c = command(&script);
+    let r = spawn_on(pair.slave, &c, "badshebang");
+    let _ = std::fs::remove_file(&script);
+    match r {
+        Err((code, _)) => assert!(code > 0),
+        Ok(_) => assert!(false),
+    }
+    // Bad fd returns real EBADF (> 0)
+    assert!(size_pixels(-1).unwrap_err() > 0);
+    assert!(resize_pixels(-1, 24, 80, 0, 0).unwrap_err() > 0);
+    close_fd(pair.slave);
+    close_fd(pair.master);
 }

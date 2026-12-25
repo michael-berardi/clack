@@ -1,0 +1,5 @@
+{"secs_since_epoch":1700000000,"nanos_since_epoch":5}
+true
+Err("SystemTime must be later than UNIX_EPOCH")
+Ok(3.5s)
+true

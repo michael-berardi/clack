@@ -222,7 +222,7 @@ static inline int64_t clack_div_i64(int64_t a, int64_t b, const char *file, int 
 }
 static inline int64_t clack_mod_i64(int64_t a, int64_t b, const char *file, int line) {
     if (CLACK_UNLIKELY(b == 0)) clack_panic("remainder by zero", file, line);
-    if (CLACK_UNLIKELY(a == INT64_MIN && b == -1)) return 0;
+    if (CLACK_UNLIKELY(a == INT64_MIN && b == -1)) clack_panic("integer overflow in i64 remainder", file, line);
     return a % b;
 }
 static inline int64_t clack_neg_i64(int64_t a, const char *file, int line) {
@@ -273,7 +273,8 @@ static inline clack_i128 clack_div_i128(clack_i128 a, clack_i128 b, const char *
 }
 static inline clack_i128 clack_mod_i128(clack_i128 a, clack_i128 b, const char *file, int line) {
     if (CLACK_UNLIKELY(b == 0)) clack_panic("remainder by zero", file, line);
-    return b == -1 ? 0 : a % b;
+    if (CLACK_UNLIKELY(a == INT128_MIN && b == -1)) clack_panic("integer overflow in i128 remainder", file, line);
+    return a % b;
 }
 static inline clack_u128 clack_div_u128(clack_u128 a, clack_u128 b, const char *file, int line) {
     if (CLACK_UNLIKELY(b == 0)) clack_panic("division by zero", file, line);
@@ -384,14 +385,42 @@ void clack_at_thread_end(void (*end)(void *), void *of);  /* the value of a thre
 void clack_thread_ends(void);
 bool clack_once_first(int64_t *once);  /* true for the one that is to make the value; every other one waits for it */
 void clack_once_done(int64_t *once);
+void clack_once_poison(void *once);
+void clack_once_reset(int64_t *once);
 ClackString clack_str_from_len(const char *s, size_t len);
 ClackString clack_str_clone(ClackString s);
+#if defined(__GNUC__) || defined(__clang__)
+#define CLACK_MEMCHR __builtin_memchr
+#else
+#define CLACK_MEMCHR memchr
+#endif
+/* A NUL-ended text for C. Short slices stay on the stack; an owned text already ends with a NUL that may be read. */
+typedef struct ClackCStr {
+    const char *p;
+    char *heap;
+    char room[512];
+} ClackCStr;
+void clack_cstr_free(char *p);
+void clack_cstr_close_ptr(void *p);
+static inline bool clack_cstr_open(ClackCStr *c, ClackString s) {
+    c->heap = NULL;
+    if (!s.len) { c->p = ""; return true; }
+    if (!s.data || CLACK_MEMCHR(s.data, 0, s.len)) { c->p = NULL; return false; }
+    if (s.cap >= s.len && !s.data[s.len]) { c->p = s.data; return true; }
+    char *to = s.len < sizeof c->room ? c->room : (c->heap = (char *)clack_alloc(s.len + 1));
+    memcpy(to, s.data, s.len);
+    to[s.len] = 0;
+    c->p = to;
+    return true;
+}
+static inline void clack_cstr_close(ClackCStr *c) {
+    if (c->heap) { clack_cstr_free(c->heap); c->heap = NULL; }
+}
 /* What C takes for a text: its bytes and the NUL. A NUL inside would cut it short there, so it is refused. */
 CLACK_NORETURN void clack_panic(const char *msg, const char *file, int line);
-static inline const char *clack_c_str(ClackString s, const char *file, int line) {
-    if (!s.len) return "";
-    if (__builtin_memchr(s.data, 0, s.len) || s.data[s.len]) clack_panic("a text with a NUL byte cannot be passed to C", file, line);
-    return s.data;
+static inline const char *clack_c_str(ClackCStr *c, ClackString s, const char *file, int line) {
+    if (!clack_cstr_open(c, s)) clack_panic("a text with a NUL byte cannot be passed to C", file, line);
+    return c->p;
 }
 static inline void clack_str_drop(ClackString *s) {
     if (s->cap) free(s->data);
@@ -406,6 +435,7 @@ static inline void clack_str_there(ClackString *s, bool is) { if (!is) clack_str
  * known outside of the function that has it. */
 ClackString clack_str_pushed(ClackString s, const char *p, size_t len);
 static inline void clack_str_push_len(ClackString *s, const char *p, size_t len) {
+    if (!len) return;
     size_t n = s->len + len;
     /* n - 1: an empty text that nothing was put into yet has no room, not even for its end. */
     if (CLACK_UNLIKELY(n - 1 >= s->cap || n < len)) { *s = clack_str_pushed(*s, p, len); return; }
@@ -468,7 +498,7 @@ ClackString clack_str_trim(ClackString s);
 ClackString clack_str_trim_start(ClackString s);
 ClackString clack_str_trim_end(ClackString s);
 /* A part of a text: the bytes stay where they are, and nobody frees them here. There is no zero behind it unless there was one. */
-static inline ClackString clack_str_part(ClackString s, size_t from, size_t to) { return CLACK_STR(s.data + from, to - from); }
+static inline ClackString clack_str_part(ClackString s, size_t from, size_t to) { return CLACK_STR(s.data ? s.data + from : "", to - from); }
 ClackString clack_str_trimmed(ClackString s);
 ClackString clack_str_trimmed_start(ClackString s);
 ClackString clack_str_trimmed_end(ClackString s);
@@ -480,7 +510,7 @@ ClackString clack_str_to_upper(ClackString s);
 ClackString clack_str_replace(ClackString s, ClackString from, ClackString to);
 ClackString clack_str_slice(ClackString s, size_t start, size_t end);
 /* Whether a character begins or ends there. */
-static inline bool clack_str_edge(ClackString s, size_t i) { return !i || i >= s.len || ((unsigned char)s.data[i] & 0xC0) != 0x80; }
+static inline bool clack_str_edge(ClackString s, size_t i) { return i <= s.len && (!i || i == s.len || ((unsigned char)s.data[i] & 0xC0) != 0x80); }
 int64_t clack_str_find(ClackString s, ClackString needle);
 int64_t clack_str_rfind(ClackString s, ClackString needle);
 ClackString clack_str_from_i64(int64_t v);
@@ -497,6 +527,7 @@ double clack_f32_wide(float v);
 ClackString clack_str_from_bool(bool v);
 ClackString clack_str_quoted(ClackString s);
 ClackString clack_str_quoted_char(uint32_t c);
+ClackString clack_str_escape_debug(ClackString s);
 /* What stands after the colon in `{:*>+#08.2x}`. `how` is one of < ^ > or 0, `as` one of d x X o b. */
 ClackString clack_str_laid_out(ClackString s, const char *fill, char how, size_t width, int64_t most);
 ClackString clack_str_int_as(uint64_t v, bool negative, char as, bool plus, bool prefix, bool zeros, const char *fill, char how, size_t width);
@@ -505,6 +536,7 @@ ClackString clack_str_f64_as(double v, int64_t digits, bool plus, bool zeros, co
 struct ClackVec clack_str_chars(ClackString s);
 bool clack_str_parse_i64(ClackString s, int64_t *out);
 bool clack_str_parse_f64(ClackString s, double *out);
+bool clack_str_parse_f32(ClackString s, float *out);
 ClackString clack_str_fmt(const char *fmt, ...);
 ClackString clack_str_nfc(ClackString s);
 
@@ -581,6 +613,7 @@ typedef struct ClackMap {
     size_t index_cap;  /* power of two; 0 for small maps */
     size_t used;       /* how far `entries` goes, with those removed */
     bool sorted;       /* its keys stay in order: a JSON object */
+    bool dirty;        /* sorted map has entries added out of order */
 } ClackMap;
 
 ClackMap clack_map_new(size_t val_size);
@@ -677,6 +710,7 @@ void clack_jw_wide(ClackJsonOut *o, clack_u128 v, bool with_sign);
 void clack_jw_f64(ClackJsonOut *o, double v);
 void clack_jw_f32(ClackJsonOut *o, float v);
 ClackMapEntry **clack_jw_sorted(const ClackMap *m);
+ClackVec clack_map_order(const ClackMap *m);
 ClackString clack_jw_done(ClackJsonOut *o);
 void clack_map_sort(ClackMap *m);
 ClackString clack_json_step(ClackString *path, size_t *at);

@@ -7,6 +7,7 @@ extern "C" {
     #[axiom] fn clack_std_pure_same_ascii(a: &str, b: &str) -> bool;
     #[axiom] fn clack_std_pure_room(s: &str) -> usize;
     #[axiom] fn clack_std_pure_kept(s: &str) -> &'static str;
+    #[axiom] fn clack_str_escape_debug(s: &str) -> String;
     #[axiom] fn clack_std_pure_find(s: &str, what: &str, set: bool, from: usize, len: &mut usize) -> i64;
     #[axiom] fn clack_std_pure_rfind(s: &str, what: &str, set: bool, to: usize, len: &mut usize) -> i64;
     #[axiom] fn clack_std_pure_char_at(s: &str, at: usize, len: &mut usize) -> char;
@@ -54,12 +55,22 @@ impl String {
     pub fn splitn<P: Pat__>(&self, most: usize, p: P) -> Vec<&str> {
         let what = p.pat__(); let set = p.set__(); let mut out: Vec<&str> = Vec::new(); let mut from = 0; let mut n = 0;
         if most == 0 { return out; }
+        if what.len() == 0 && !set {
+            let mut at = 0;
+            while out.len() + 1 < most { out.push(&self[from..at]); from = at; if at == self.len() { break; } clack_std_pure_char_at(self, at, &mut n); at += n; }
+            out.push(&self[from..]); return out;
+        }
         while out.len() + 1 < most { let at = clack_std_pure_find(self, &what, set, from, &mut n); if at < 0 { break; } out.push(&self[from..at as usize]); from = at as usize + n; }
         out.push(&self[from..]); out
     }
     pub fn rsplitn<P: Pat__>(&self, most: usize, p: P) -> Vec<&str> {
         let what = p.pat__(); let set = p.set__(); let mut out: Vec<&str> = Vec::new(); let mut to = self.len(); let mut n = 0;
         if most == 0 { return out; }
+        if what.len() == 0 && !set {
+            let mut at = self.len();
+            while out.len() + 1 < most { out.push(&self[at..to]); to = at; if at == 0 { break; } clack_std_pure_char_before(self, at, &mut n); at -= n; }
+            out.push(&self[..to]); return out;
+        }
         while out.len() + 1 < most { let at = clack_std_pure_rfind(self, &what, set, to, &mut n); if at < 0 { break; } out.push(&self[at as usize + n..to]); to = at as usize; }
         out.push(&self[..to]); out
     }
@@ -67,6 +78,12 @@ impl String {
     pub fn split_terminator<P: Pat__>(&self, p: P) -> Vec<&str> { let mut all = self.splitn(self.len() + 2, p); if all[all.len() - 1].len() == 0 { all.pop(); } all }
     pub fn split_inclusive<P: Pat__>(&self, p: P) -> Vec<&str> {
         let what = p.pat__(); let set = p.set__(); let mut out: Vec<&str> = Vec::new(); let mut from = 0; let mut n = 0;
+        if what.len() == 0 && !set {
+            out.push(&self[0..0]);
+            let mut at = 0;
+            while at < self.len() { clack_std_pure_char_at(self, at, &mut n); out.push(&self[at..at + n]); at += n; }
+            return out;
+        }
         loop { let at = clack_std_pure_find(self, &what, set, from, &mut n); if at < 0 { break; } out.push(&self[from..at as usize + n]); from = at as usize + n; }
         if from < self.len() { out.push(&self[from..]); } out
     }
@@ -94,6 +111,11 @@ impl String {
     pub fn matches<P: Pat__>(&self, p: P) -> Vec<&str> { let mut out: Vec<&str> = Vec::new(); for (at, s) in self.match_indices(p) { out.push(s); } out }
     pub fn match_indices<P: Pat__>(&self, p: P) -> Vec<(usize, &str)> {
         let what = p.pat__(); let set = p.set__(); let mut out: Vec<(usize, &str)> = Vec::new(); let mut from = 0; let mut n = 0;
+        if what.len() == 0 && !set {
+            let mut at = 0;
+            loop { out.push((at, &self[at..at])); if at == self.len() { break; } clack_std_pure_char_at(self, at, &mut n); at += n; }
+            return out;
+        }
         loop { let at = clack_std_pure_find(self, &what, set, from, &mut n); if at < 0 { break; } out.push((at as usize, &self[at as usize..at as usize + n])); from = at as usize + n; }
         out
     }
@@ -103,7 +125,7 @@ impl String {
     pub fn leak(self) -> &'static str { clack_std_pure_kept(&self) }
     pub fn replace_range__(&mut self, from: usize, end: usize, over: usize, with: &str) { let to = if over > 1 { self.len() } else { end + over }; let s = format!("{}{}{}", &self[..from], with, &self[to..]); *self = s; }
     pub fn repeat(&self, n: usize) -> String { let mut s = String::new(); for _ in 0..n { s.push_str(self); } s }
-    pub fn replacen<P: Pat__>(&self, p: P, with: &str, most: usize) -> String { let parts = self.splitn(most + 1, p); parts.join(with) }
+    pub fn replacen<P: Pat__>(&self, p: P, with: &str, most: usize) -> String { let cap = if most > self.len() + 1 { self.len() + 1 } else { most }; let parts = self.splitn(cap + 1, p); parts.join(with) }
     pub fn truncate(&mut self, n: usize) { if n < self.len() { let s = self[..n].to_string(); *self = s; } }
     pub fn pop(&mut self) -> Option<char> { if self.len() == 0 { return None; } let mut n = 0; let c = clack_std_pure_char_before(self, self.len(), &mut n); let to = self.len() - n; self.truncate(to); Some(c) }
     pub fn remove(&mut self, at: usize) -> char { let mut n = 0; let c = clack_std_pure_char_at(self, at, &mut n); let s = format!("{}{}", &self[..at], &self[at + n..]); *self = s; c }
@@ -117,7 +139,7 @@ impl String {
     pub fn shrink_to_fit(&mut self) { }
     pub fn shrink_to(&mut self, n: usize) { }
     pub fn encode_utf16(&self) -> Vec<u16> { let mut out: Vec<u16> = Vec::new(); for (at, c) in self.char_indices() { let n = c as u32; if n < 65536 { out.push(n as u16); } else { out.push((55296 + ((n - 65536) >> 10)) as u16); out.push((56320 + ((n - 65536) & 1023)) as u16); } } out }
-    pub fn rsplit_terminator<P: Pat__>(&self, p: P) -> Vec<&str> { let mut all = self.split_terminator(p); all.reverse(); all }
+    pub fn rsplit_terminator<P: Pat__>(&self, p: P) -> Vec<&str> { let mut all = self.rsplit(p); if all[0].len() == 0 { all.remove(0); } all }
     pub fn split_at_checked(&self, at: usize) -> Option<(&str, &str)> { if self.is_char_boundary(at) { Some((&self[..at], &self[at..])) } else { None } }
     pub fn trim_ascii_start(&self) -> &str { let mut at = 0; for b in self.as_bytes() { if !b.is_ascii_whitespace() { break; } at += 1; } &self[at..] }
     pub fn trim_ascii_end(&self) -> &str { let mut to = self.len(); while to > 0 && self.as_bytes()[to - 1].is_ascii_whitespace() { to -= 1; } &self[..to] }
@@ -125,12 +147,16 @@ impl String {
     pub fn rmatches<P: Pat__>(&self, p: P) -> Vec<&str> { let mut out: Vec<&str> = Vec::new(); for (at, s) in self.rmatch_indices(p) { out.push(s); } out }
     pub fn rmatch_indices<P: Pat__>(&self, p: P) -> Vec<(usize, &str)> {
         let what = p.pat__(); let set = p.set__(); let mut out: Vec<(usize, &str)> = Vec::new(); let mut to = self.len(); let mut n = 0;
-        loop { let at = clack_std_pure_rfind(self, &what, set, to, &mut n); if at < 0 { break; } out.push((at as usize, &self[at as usize..at as usize + n])); if n == 0 && at == 0 { break; } to = if n == 0 { at as usize - 1 } else { at as usize }; }
+        if what.len() == 0 && !set {
+            loop { out.push((to, &self[to..to])); if to == 0 { break; } clack_std_pure_char_before(self, to, &mut n); to -= n; }
+            return out;
+        }
+        loop { let at = clack_std_pure_rfind(self, &what, set, to, &mut n); if at < 0 { break; } out.push((at as usize, &self[at as usize..at as usize + n])); to = at as usize; }
         out
     }
     pub fn floor_char_boundary(&self, at: usize) -> usize { if at >= self.len() { return self.len(); } let mut i = at; while !self.is_char_boundary(i) { i -= 1; } i }
     pub fn ceil_char_boundary(&self, at: usize) -> usize { if at >= self.len() { return self.len(); } let mut i = at; while !self.is_char_boundary(i) { i += 1; } i }
-    pub fn escape_debug(&self) -> String { let mut s = String::new(); for (at, c) in self.char_indices() { s.push_str(&c.escape_debug()); } s }
+    pub fn escape_debug(&self) -> String { clack_str_escape_debug(self) }
     pub fn escape_default(&self) -> String { let mut s = String::new(); for (at, c) in self.char_indices() { s.push_str(&c.escape_default()); } s }
     pub fn escape_unicode(&self) -> String { let mut s = String::new(); for (at, c) in self.char_indices() { s.push_str(&c.escape_unicode()); } s }
     // `s.replace(p, with)` of something else than a text or a character
@@ -185,6 +211,7 @@ impl char {
 
 impl<N: Int__> N {
     pub fn from_str_radix(s: &str, base: u32) -> Result<N, ParseIntError> {
+        if base < 2 || base > 36 { panic!("from_str_radix: radix must lie in the range [2, 36]"); }
         let b = s.as_bytes(); let mut i = 0; let mut r: N = 0; let by = base as N;
         if b.len() == 0 { return Err(ParseIntError { kind: IntErrorKind::Empty }); }
         let minus = b[0] == 45 && N::MIN < 0; if (b[0] == 43 || minus) && b.len() > 1 { i = 1; }
@@ -247,8 +274,8 @@ impl<N: Int__> N {
     pub fn unsigned_abs(self) -> <N as Unsigned__>::Of { if self < 0 { let zero: N = 0; zero.wrapping_sub(self) as <N as Unsigned__>::Of } else { self as <N as Unsigned__>::Of } }
     pub fn rem_euclid(self, x: N) -> N { let r = self % x; if r < 0 { if x < 0 { r.wrapping_sub(x) } else { r + x } } else { r } }
     pub fn div_euclid(self, x: N) -> N { let q = self / x; if self % x < 0 { if x > 0 { q - 1 } else { q + 1 } } else { q } }
-    pub fn div_ceil(self, x: N) -> N { let q = self / x; if self % x > 0 { q + 1 } else { q } }
-    pub fn next_multiple_of(self, x: N) -> N { let r = self % x; if r == 0 { self } else { self + (x - r) } }
+    pub fn div_ceil(self, x: N) -> N { let q = self / x; let r = self % x; if (r > 0 && x > 0) || (r < 0 && x < 0) { q + 1 } else { q } }
+    pub fn next_multiple_of(self, x: N) -> N { let r = self % x; if r == 0 { self } else if (r > 0) == (x > 0) { self + (x - r) } else { self - r } }
     pub fn bits__(self) -> u32 { let mut n = 8; let mut top = N::MAX; while top > 127 && top != 255 { top = top / 256; n += 8; } n }
     pub fn count_ones(self) -> u32 { let mut n = 0; let mut i = 0; while i < self.bits__() { if (self >> i) & 1 == 1 { n += 1; } i += 1; } n }
     pub fn count_zeros(self) -> u32 { self.bits__() - self.count_ones() }
@@ -260,7 +287,7 @@ impl<N: Int__> N {
     pub fn is_power_of_two(self) -> bool { self > 0 && self & (self - 1) == 0 }
     pub fn next_power_of_two(self) -> N { let mut p: N = 1; while p < self { p = p * 2; } p }
     pub fn checked_next_power_of_two(self) -> Option<N> { let mut p: N = 1; while p < self { match p.checked_mul(2) { Some(x) => { p = x; } None => { return None; } } } Some(p) }
-    pub fn checked_next_multiple_of(self, x: N) -> Option<N> { match self.checked_rem(x) { Some(r) => if r == 0 { Some(self) } else { self.checked_add(x - r) }, None => None } }
+    pub fn checked_next_multiple_of(self, x: N) -> Option<N> { match self.checked_rem(x) { Some(r) => if r == 0 { Some(self) } else if (r > 0) == (x > 0) { self.checked_add(x - r) } else { self.checked_sub(r) }, None => None } }
     pub fn is_multiple_of(self, x: N) -> bool { if x == 0 { self == 0 } else { self % x == 0 } }
     pub fn signum(self) -> N { if self > 0 { 1 } else if self == 0 { 0 } else { let zero: N = 0; zero.wrapping_sub(1) } }
     pub fn is_negative(self) -> bool { self < 0 }
@@ -278,7 +305,7 @@ impl<N: Int__> N {
     pub fn from_le_bytes(b: Vec<u8>) -> N { let mut r: N = 0; let mut i = 0; while i < b.len() { r = r | ((b[i] as N) << (8 * i as u32)); i += 1; } r }
     pub fn from_ne_bytes(b: Vec<u8>) -> N { N::from_le_bytes(b) }
     pub fn from_be_bytes(b: Vec<u8>) -> N { let mut r: N = 0; let mut i = 0; while i < b.len() { r = r | ((b[b.len() - 1 - i] as N) << (8 * i as u32)); i += 1; } r }
-    pub fn isqrt(self) -> N { let mut x = clack_std_pure_math(self as f64, 0.0, 0) as N; while x > 0 && x > self / x { x = x - 1; } while x + 1 <= self / (x + 1) { x = x + 1; } x }
+    pub fn isqrt(self) -> N { if self < 0 { panic!("argument of integer square root cannot be negative"); } let mut x = clack_std_pure_math(self as f64, 0.0, 0) as N; while x > 0 && x > self / x { x = x - 1; } while x < N::MAX && x + 1 <= self / (x + 1) { x = x + 1; } x }
     pub fn checked_isqrt(self) -> Option<N> { if self < 0 { None } else { Some(self.isqrt()) } }
     pub fn checked_ilog2(self) -> Option<u32> { if self > 0 { Some(self.bits__() - 1 - self.leading_zeros()) } else { None } }
     pub fn checked_ilog(self, base: N) -> Option<u32> { if self <= 0 || base < 2 { return None; } let mut n = 0; let mut x = self; while x >= base { x = x / base; n += 1; } Some(n) }
@@ -418,10 +445,10 @@ impl<T> Vec<T> {
     pub fn chunks_exact_mut(&mut self, n: usize) -> Vec<&mut [T]> { if n == 0 { panic!("chunk size must be non-zero"); } let all: &[T] = self; let mut out: Vec<&mut [T]> = Vec::new(); let mut i = 0; while all.len() - i >= n { out.push(to_change__(&all[i..i + n])); i += n; } out }
     pub fn rchunks_mut(&mut self, n: usize) -> Vec<&mut [T]> { if n == 0 { panic!("chunk size must be non-zero"); } let all: &[T] = self; let mut out: Vec<&mut [T]> = Vec::new(); let mut to = all.len(); while to > 0 { let from = if to > n { to - n } else { 0 }; out.push(to_change__(&all[from..to])); to = from; } out }
     pub fn split_mut<F: FnMut(&T) -> bool>(&mut self, f: F) -> Vec<&mut [T]> { let mut f = f; let all: &[T] = self; let mut out: Vec<&mut [T]> = Vec::new(); let mut from = 0; for i in 0..all.len() { if f(&all[i]) { out.push(to_change__(&all[from..i])); from = i + 1; } } out.push(to_change__(&all[from..])); out }
-    pub fn windows(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while i + n <= self.len() { out.push(&self[i..i + n]); i += 1; } out }
-    pub fn chunks(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while i < self.len() { let to = if i + n < self.len() { i + n } else { self.len() }; out.push(&self[i..to]); i = to; } out }
-    pub fn chunks_exact(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while i + n <= self.len() { out.push(&self[i..i + n]); i += n; } out }
-    pub fn rchunks(&self, n: usize) -> Vec<&[T]> { let mut out: Vec<&[T]> = Vec::new(); let mut to = self.len(); while to > 0 { let from = if to > n { to - n } else { 0 }; out.push(&self[from..to]); to = from; } out }
+    pub fn windows(&self, n: usize) -> Vec<&[T]> { if n == 0 { panic!("window size must be non-zero"); } let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while self.len() >= n && i <= self.len() - n { out.push(&self[i..i + n]); i += 1; } out }
+    pub fn chunks(&self, n: usize) -> Vec<&[T]> { if n == 0 { panic!("chunk size must be non-zero"); } let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while i < self.len() { let to = if self.len() - i > n { i + n } else { self.len() }; out.push(&self[i..to]); i = to; } out }
+    pub fn chunks_exact(&self, n: usize) -> Vec<&[T]> { if n == 0 { panic!("chunk size must be non-zero"); } let mut out: Vec<&[T]> = Vec::new(); let mut i = 0; while self.len() - i >= n { out.push(&self[i..i + n]); i += n; } out }
+    pub fn rchunks(&self, n: usize) -> Vec<&[T]> { if n == 0 { panic!("chunk size must be non-zero"); } let mut out: Vec<&[T]> = Vec::new(); let mut to = self.len(); while to > 0 { let from = if to > n { to - n } else { 0 }; out.push(&self[from..to]); to = from; } out }
     pub fn chunk_by<F: FnMut(&T, &T) -> bool>(&self, f: F) -> Vec<&[T]> { let mut f = f; let mut out: Vec<&[T]> = Vec::new(); let mut from = 0; for i in 1..self.len() + 1 { if i == self.len() || !f(&self[i - 1], &self[i]) { out.push(&self[from..i]); from = i; } } if self.is_empty() { out.clear(); } out }
     pub fn swap_with_slice(&mut self, other: &mut [T]) { if self.len() != other.len() { panic!("destination and source slices have different lengths"); } for i in 0..self.len() { swap__(&mut self[i], &mut other[i]); } }
     fn turn__(&mut self, from: usize, to: usize) { let mut a = from; let mut b = to; while a + 1 < b { b -= 1; self.swap(a, b); a += 1; } }
@@ -436,7 +463,7 @@ impl<T> Vec<T> {
     pub fn fill_with<F: FnMut() -> T>(&mut self, f: F) { let mut f = f; for i in 0..self.len() { self[i] = f(); } }
     pub fn resize_with<F: FnMut() -> T>(&mut self, n: usize, f: F) { let mut f = f; while self.len() > n { self.pop(); } while self.len() < n { self.push(f()); } }
     pub fn is_sorted_by<F: FnMut(&T, &T) -> bool>(&self, f: F) -> bool { let mut f = f; for i in 1..self.len() { if !f(&self[i - 1], &self[i]) { return false; } } true }
-    pub fn is_sorted_by_key<K: PartialOrd, F: FnMut(&T) -> K>(&self, f: F) -> bool { let mut f = f; for i in 1..self.len() { let a = f(&self[i - 1]); let b = f(&self[i]); if !(a <= b) { return false; } } true }
+    pub fn is_sorted_by_key<K: PartialOrd, F: FnMut(&T) -> K>(&self, f: F) -> bool { if self.is_empty() { return true; } let mut f = f; let mut prev = f(&self[0]); for i in 1..self.len() { let cur = f(&self[i]); if !(prev <= cur) { return false; } prev = cur; } true }
     pub fn split_at_checked(&self, at: usize) -> Option<(&[T], &[T])> { if at <= self.len() { Some((&self[..at], &self[at..])) } else { None } }
     pub fn split_by__<F: FnMut(&T) -> bool>(&self, f: F) -> Vec<&[T]> { let mut f = f; let mut all: Vec<&[T]> = Vec::new(); let mut from = 0; for i in 0..self.len() { if f(&self[i]) { all.push(&self[from..i]); from = i + 1; } } all.push(&self[from..]); all }
     pub fn splitn_by__<F: FnMut(&T) -> bool>(&self, most: usize, f: F) -> Vec<&[T]> { let mut f = f; let mut all: Vec<&[T]> = Vec::new(); if most == 0 { return all; } let mut from = 0; for i in 0..self.len() { if all.len() + 1 < most && f(&self[i]) { all.push(&self[from..i]); from = i + 1; } } all.push(&self[from..]); all }

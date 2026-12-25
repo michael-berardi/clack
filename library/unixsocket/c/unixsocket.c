@@ -71,8 +71,17 @@ int64_t clk_us_connect(const ClackString *path, int64_t timeout_ms) {
         ready_made(fd);
         if (!connect(fd, (struct sockaddr *)&addr, sizeof addr)) return fd;
         int e = errno;
+        if (e == EINPROGRESS) {
+            int ready = wait_for(fd, POLLOUT, deadline);
+            if (ready <= 0) { int we = errno; close(fd); return ready ? -2 - we : -1; }
+            int so_err = 0;
+            socklen_t len = sizeof so_err;
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len)) { int ge = errno; close(fd); return -2 - ge; }
+            if (!so_err) return fd;
+            e = so_err;
+        }
         close(fd);
-        if (e != EAGAIN && e != EINPROGRESS && e != EINTR) return -2 - e;
+        if (e != EAGAIN && e != EINTR) return -2 - e;
         if (deadline >= 0 && now_ms() >= deadline) return -1;
         struct timespec pause = {0, 2000000};
         nanosleep(&pause, NULL);

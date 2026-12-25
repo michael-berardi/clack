@@ -10,6 +10,7 @@
 #include <curl/curl.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 static pthread_once_t curl_once = PTHREAD_ONCE_INIT;
@@ -53,7 +54,7 @@ typedef struct {
     int64_t max_bytes, received;
     char *save_to, *part;
     FILE *file;
-    bool too_large, write_failed;
+    bool too_large, write_failed, follow_redirects, is_head;
 } Transfer;
 
 static bool header_valid(ClackString name, ClackString value) {
@@ -77,9 +78,10 @@ static bool add_header(struct curl_slist **list, const char *line) {
     return true;
 }
 
-static bool request_headers(ClackString input, struct curl_slist **list, bool json, bool sse) {
+static bool request_headers(ClackString input, struct curl_slist **list, bool json, bool sse, bool *has_ct) {
     ClackJson *obj = clack_json_parse(input.len ? input : LIT("{}"), NULL);
     bool ok = obj && obj->kind == CLACK_JSON_OBJECT;
+    if (has_ct) *has_ct = false;
     for (size_t i = 0; ok && i < obj->u.obj.len; ++i) {
         ClackJsonPair *pair = &obj->u.obj.pairs[i];
         if (pair->val->kind != CLACK_JSON_STR || !header_valid(pair->key, pair->val->u.s)) {
@@ -87,7 +89,7 @@ static bool request_headers(ClackString input, struct curl_slist **list, bool js
             break;
         }
         ClackString name = clack_str_to_lower(pair->key);
-        if (clack_str_eq(name, LIT("content-type"))) json = false;
+        if (clack_str_eq(name, LIT("content-type"))) { json = false; if (has_ct) *has_ct = true; }
         if (clack_str_eq(name, LIT("accept"))) sse = false;
         clack_str_drop(&name);
         /* curl's semicolon syntax sends an explicitly empty field. */
@@ -98,6 +100,7 @@ static bool request_headers(ClackString input, struct curl_slist **list, bool js
         clack_str_drop(&line);
     }
     clack_json_free(obj);
+    if (json && has_ct) *has_ct = true;
     return ok && (!json || add_header(list, "Content-Type: application/json")) &&
                  (!sse || add_header(list, "Accept: text/event-stream"));
 }
@@ -110,6 +113,10 @@ static size_t receive_header(char *ptr, size_t size, size_t count, void *arg) {
         long status = 0;
         curl_easy_getinfo(t->easy, CURLINFO_RESPONSE_CODE, &status);
         t->response.status = status;
+        if (status == 303 && t->follow_redirects && !t->is_head) {
+            curl_easy_setopt(t->easy, CURLOPT_CUSTOMREQUEST, NULL);
+            curl_easy_setopt(t->easy, CURLOPT_HTTPGET, 1L);
+        }
         t->response.body.len = 0;   /* of a redirect that is followed */
         t->received = 0;
         if (t->stream) {
@@ -129,7 +136,17 @@ static size_t receive_header(char *ptr, size_t size, size_t count, void *arg) {
     char *start = colon + 1, *end = ptr + n;
     while (start < end && (*start == ' ' || *start == '\t')) ++start;
     while (end > start && strchr(" \t\r\n", end[-1])) --end;
-    clack_json_object_set(t->headers, key, clack_json_str((ClackString){start, (size_t)(end - start), 0}));
+    ClackString val = (ClackString){start, (size_t)(end - start), 0};
+    ClackJson *prev = clack_json_object_get(t->headers, key);
+    if (prev && prev->kind == CLACK_JSON_STR) {
+        ClackString joined = clack_str_clone(prev->u.s);
+        clack_str_push_cstr(&joined, ", ");
+        clack_str_push_len(&joined, val.data, val.len);
+        clack_json_object_set(t->headers, key, clack_json_str(joined));
+        clack_str_drop(&joined);
+    } else {
+        clack_json_object_set(t->headers, key, clack_json_str(val));
+    }
     clack_str_drop(&key);
     return n;
 }
@@ -182,6 +199,7 @@ static bool open_part(Transfer *t) {
     t->part = clack_alloc(n);
     snprintf(t->part, n, "%s.part.XXXXXX", t->save_to);
     int fd = mkstemp(t->part);
+    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
     if (fd >= 0 && !(t->file = fdopen(fd, "wb"))) { close(fd); unlink(t->part); }
     if (!t->file) t->write_failed = true;
     return t->file != NULL;
@@ -349,11 +367,17 @@ static CURLcode transfer(CURL *easy, bool *stopped) {
     return curl_easy_perform(easy);
 }
 
+/* A program that is started meanwhile does not get the connection. */
+static int own_socket(void *of, curl_socket_t s, curlsocktype what) {
+    (void)of; (void)what;
+    fcntl((int)s, F_SETFD, FD_CLOEXEC);
+    return CURL_SOCKOPT_OK;
+}
 /* libcurl's certificate chain and host name verification stay on. TLS is 1.2 or newer. Redirects are followed only
  * when asked for, and only to HTTP and HTTPS; nothing else is allowed for caller-supplied URLs. */
 static ClackHttpResponse perform(ClackString method, ClackString url, ClackString headers,
                                  ClackString body, const Options *o, bool json, Stream *stream) {
-    Transfer t = {.stream = stream, .max_bytes = o->max_bytes};
+    Transfer t = {.stream = stream, .max_bytes = o->max_bytes, .follow_redirects = o->redirects > 0, .is_head = clack_str_eq(method, LIT("HEAD"))};
     t.response.body = clack_str_new();
     t.save_to = (char *)o->save_to;
     struct curl_slist *list = NULL, *resolve = NULL;
@@ -369,7 +393,8 @@ static ClackHttpResponse perform(ClackString method, ClackString url, ClackStrin
         error = "invalid HTTP method or URL";
         goto done;
     }
-    if (!request_headers(headers, &list, json, stream != NULL)) {
+    bool has_ct = false;
+    if (!request_headers(headers, &list, json, stream != NULL, &has_ct)) {
         error = "invalid HTTP headers: expected a JSON object of string fields";
         goto done;
     }
@@ -380,6 +405,7 @@ static ClackHttpResponse perform(ClackString method, ClackString url, ClackStrin
     if (res != CURLE_OK) goto done; \
 } while (0)
     SETOPT(NOSIGNAL, 1L);
+    SETOPT(SOCKOPTFUNCTION, own_socket);
 #if LIBCURL_VERSION_NUM >= 0x075500
     SETOPT(PROTOCOLS_STR, o->https_only ? "https" : "http,https");
     SETOPT(REDIR_PROTOCOLS_STR, o->https_only ? "https" : "http,https");
@@ -389,7 +415,18 @@ static ClackHttpResponse perform(ClackString method, ClackString url, ClackStrin
 #endif
     SETOPT(SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
     if (o->query) {
-        if (!encode_fields(t.easy, o->query, &full, memchr(full.data, '?', full.len) ? "&" : "?")) {
+        char *hash = memchr(full.data, '#', full.len);
+        ClackString frag = clack_str_new();
+        if (hash) {
+            frag = clack_str_from_len(hash, full.len - (size_t)(hash - full.data));
+            ClackString base = clack_str_from_len(full.data, (size_t)(hash - full.data));
+            clack_str_drop(&full);
+            full = base;
+        }
+        bool ok = encode_fields(t.easy, o->query, &full, memchr(full.data, '?', full.len) ? "&" : "?");
+        if (ok && frag.len) clack_str_push_str(&full, frag);
+        clack_str_drop(&frag);
+        if (!ok) {
             error = "invalid HTTP query: expected texts, numbers or booleans";
             goto done;
         }
@@ -400,6 +437,8 @@ static ClackHttpResponse perform(ClackString method, ClackString url, ClackStrin
             goto done;
         }
         body = fields;
+    } else if (!has_ct && (body.len || clack_str_eq(method, LIT("POST")) || clack_str_eq(method, LIT("PUT")) || clack_str_eq(method, LIT("PATCH")))) {
+        if (!add_header(&list, "Content-Type:")) { res = CURLE_OUT_OF_MEMORY; goto done; }
     }
     SETOPT(URL, full.data);
     SETOPT(HTTPHEADER, list);
@@ -443,13 +482,18 @@ static ClackHttpResponse perform(ClackString method, ClackString url, ClackStrin
     }
     if (clack_str_eq(method, LIT("HEAD"))) {
         SETOPT(NOBODY, 1L);
-    } else if (body.len || clack_str_eq(method, LIT("POST"))) {
+    } else if (body.len || clack_str_eq(method, LIT("POST")) || clack_str_eq(method, LIT("PUT")) || clack_str_eq(method, LIT("PATCH"))) {
         SETOPT(POSTFIELDSIZE_LARGE, (curl_off_t)body.len);
         SETOPT(POSTFIELDS, body.len ? body.data : "");
     }
     /* Only where curl would not use this method by itself: it would keep it across every redirect. */
-    if (!clack_str_eq(method, LIT("GET")) && !clack_str_eq(method, LIT("HEAD")) && !clack_str_eq(method, LIT("POST")))
-        SETOPT(CUSTOMREQUEST, method.data);
+    if (!clack_str_eq(method, LIT("GET")) && !clack_str_eq(method, LIT("HEAD")) && !clack_str_eq(method, LIT("POST"))) {
+        ClackCStr method_c;
+        if (!clack_cstr_open(&method_c, method)) { error = "invalid HTTP method"; goto done; }
+        CURLcode mc = curl_easy_setopt(t.easy, CURLOPT_CUSTOMREQUEST, method_c.p);
+        clack_cstr_close(&method_c);
+        if (mc != CURLE_OK) { error = "could not configure HTTP request"; goto done; }
+    }
     else if (clack_str_eq(method, LIT("GET")) && body.len) SETOPT(CUSTOMREQUEST, "GET");
     if (stream) {
         SETOPT(XFERINFOFUNCTION, check_cancel);

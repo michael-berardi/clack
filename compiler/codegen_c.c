@@ -792,6 +792,7 @@ static bool ends_program(CG *g) {
     return g->opt->release_mode && !g->opt->emit_test_runner && g->fn==function(g,"main");
 }
 static void drop(CG *g,Value v) {
+    if (eq(v.type,"ClackCStr")) { if (!g->ending) line(g,"clack_cstr_close(&%s);",v.code); return; }
     if (!managed(g,v.type) || g->ending) return;
     /* What was released is not looked at again: either its scope ends, or a new value takes its place. */
     if (string(v.type)) line(g,"clack_str_drop(&%s);",v.code);
@@ -1103,7 +1104,7 @@ static void lent_by(CG *g,Text holder) { for (struct Lend *l=g->lends;l;l=l->nex
 /* A lock or a cell is never copied behind anybody's back: the one that has the name is the one of the program, and the borrow checker knows
  * how long what is taken out of it lasts. */
 static bool shares_one(CG *g,Text t) {
-    static const char *const those[]={"Cell__std","RefCell__std","OnceCell__std","Mutex__std","RwLock__std","OnceLock__std","MutexGuard__std","RwLockReadGuard__std","RwLockWriteGuard__std","Ref__std","RefMut__std","Arc__std","Rc__std"};
+    static const char *const those[]={"Cell__std","RefCell__std","OnceCell__std","Mutex__std","RwLock__std","OnceLock__std","MutexGuard__std","RwLockReadGuard__std","RwLockWriteGuard__std","TaskMutex__std","TaskRwLock__std","TaskGuard__std","TaskRwLockReadGuard__std","Ref__std","RefMut__std","Arc__std","Rc__std"};
     Item *it=user_type(g,t); const char *n=!it?NULL:it->target_ref && it->target_ref->name?it->target_ref->name:it->name;
     for (size_t i=0;n && i<sizeof(those)/sizeof(*those);i++) if (eq(n,those[i])) return true;
     return false;
@@ -1290,7 +1291,7 @@ static Value adapt(CG *g,Value x,Text t,Expr *e) {
         if (!refers_to(g,canon(g,all_behind(g,t)),canon(g,x.type))) error(g,e?e->span:(Span){0},fmt(g,"type mismatch: expected %s, found %s",t,x.type));
         bool kept=stays(x);
         x=number_kept(g,x);
-        if (!kept && !x.movable && (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && e->kind!=EXPR_UNARY))) { x=copy(g,x); if (starts(x.code,"cl_t")) { made=true; lend(g,x.code,++g->births); } }
+        if (!kept && !x.movable && (!e || (e->kind!=EXPR_IDENT && e->kind!=EXPR_FIELD && e->kind!=EXPR_INDEX && !(e->kind==EXPR_UNARY && (e->op==TOK_STAR || e->op==TOK_AMP))))) { x=copy(g,x); if (starts(x.code,"cl_t")) { made=true; lend(g,x.code,++g->births); } }
         if (x.fixed || strstr(x.code,"cl_t")) g->lent_tmp=true;
         made|=x.movable;
         lends(g,e,g->written);
@@ -1970,7 +1971,7 @@ static const Builtin *builtin(Text n) {
 /* How many arguments every method and every function of the library takes, by the type or the module it belongs to: `name:n`, or `name:least-most`.
  * The checks before code generation ask here, too, and tests/trust/test_library_args.sh goes through all of it. */
 static const struct { Text of,take; } library_takes[]={
-    {"String","len:0 is_empty:0 as_str:0 as_bytes:0 bytes:0 parse_i64:0 parse_f64:0 to_string:0 clone:0 trim:0 trim_start:0 trim_end:0 to_lower:0 to_upper:0 "
+    {"String","len:0 is_empty:0 as_str:0 as_bytes:0 bytes:0 parse_i64:0 parse_f64:0 parse_f32:0 to_string:0 clone:0 trim:0 trim_start:0 trim_end:0 to_lower:0 to_upper:0 "
         "to_lowercase:0 to_uppercase:0 lines:0 nfc:0 find:1 rfind:1 contains:1 starts_with:1 ends_with:1 eq:1 split:1 concat:1 push:1 "
         "push_str:1 write_fmt:1 replace:2 slice:1-2 chars:0 clear:0 to_owned:0"},
     {"Vec","len:0 is_empty:0 iter:0 iter_mut:0 into_iter:0 clone:0 clear:0 pop:0 first:0 last:0 get:1 push:1 join:1 insert:2 set:2 "
@@ -2360,7 +2361,12 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
         if (fn->body && !fn->is_extern_c && !only_reads(g,fn,i)) v=transfer(g,v);
         Text as=i<fn->param_count?c_param(g,fn,i):NULL;
         if (i>=fn->param_count && (managed(g,v.type) || *v.type=='&')) error(g,e->span,"C takes numbers and addresses after the parameters it names; use `as_ptr()`");
-        if (eq(as,"const char *")) v.code=fmt(g,"clack_c_str(%s, %s)",deref(g,v).code,loc(g,e));
+        if (eq(as,"const char *")) {
+            Text cs=fresh(g); line(g,"ClackCStr %s; const char *%s_p = clack_c_str(&%s, %s, %s);",cs,cs,cs,deref(g,v).code,loc(g,e));
+            Drop *d=arena_alloc(&g->mem,sizeof *d); *d=(Drop){.value=val("ClackCStr",cs),.next=g->drops,.depth=g->indent,.tmp=true}; g->drops=d;
+            if (g->tasks) { d->kept=fmt(g,"cl_panic%d",++g->serial); d->in=g->out; d->from=g->out->len; line(g,"ClackKept %s; clack_keep(cl_panic_at, &%s, &%s, clack_cstr_close_ptr);",d->kept,d->kept,cs); d->to=g->out->len; g->keeps++; }
+            v.code=fmt(g,"%s_p",cs);
+        }
         else if (as && fn->params[i].type->kind==TY_REF) v.code=fmt(g,"(%s)%s.data",as,deref(g,v).code);
         else if (fn->is_extern_c && !fn->body && i<fn->param_count && *v.type=='&' && fn->params[i].type && fn->params[i].type->kind==TY_REF && with_array(g,user_type(g,deref(g,v).type),0)) {
             TypeExpr *of=fn->params[i].type->inner; size_t size,align; bool arrays=false; Value in=deref(g,v);
@@ -2380,7 +2386,12 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
         for (int i=0;i<backs;i++) { size_t size,align; bool arrays; in_c_form(g,whose[i],back[i],into[i],true,0,&size,&align,&arrays); }
         return r;
     }
-    return tmp(g,ret_type(g,fn,owner),fmt(g,"%s(%s)",symbol(g,fn,owner),args));
+    Value r=tmp(g,ret_type(g,fn,owner),fmt(g,"%s(%s)",symbol(g,fn,owner),args));
+    if (!e->awaited && g->p && fn->span.file_id==g->p->library_file && owner) {
+        Text n=last(fn->source_name?fn->source_name:fn->name);
+        if ((starts(owner,"TaskMutex") && eq(n,"lock")) || (starts(owner,"TaskRwLock") && (eq(n,"read") || eq(n,"write")))) stop_point(g);
+    }
+    return r;
 }
 static Value construct(CG *g,Expr *e,Text n,Text expected) {
     bool opt=eq(n,"Some") || eq(n,"None"),err=eq(n,"Err"),none=eq(n,"None");
@@ -2686,13 +2697,16 @@ static Text shows_type(CG *g,Text t,Text way) {
     else if (generic(t,"Map")) {
         Text et=elem(g,t); bool lines=on_lines(g,way);
         show_text(g,"{");
-        line(g,"for (size_t i = 0, n = 0; i < src.used; ++i) {"); g->indent++;
-        line(g,"if (!src.entries[i].key.data) continue;");
+        line(g,"ClackMapEntry **cl_ord = src.sorted && src.dirty ? clack_jw_sorted(&src) : NULL;");
+        line(g,"for (size_t i = 0, n = 0, cl_end = cl_ord ? src.len : src.used; i < cl_end; ++i) {"); g->indent++;
+        line(g,"ClackMapEntry *cl_e = cl_ord ? cl_ord[i] : &src.entries[i];");
+        line(g,"if (!cl_e->key.data) continue;");
         if (lines) line(g,"clack_str_push_str(out, n++ ? CLACK_STR(\"    \", 4) : CLACK_STR(\"\\n    \", 5));");
         else line(g,"if (n++) clack_str_push_str(out, CLACK_STR(\", \", 2));");
-        line(g,"{ ClackString key = clack_str_quoted(src.entries[i].key); clack_str_push_str(out, key); clack_str_drop(&key); }"); show_text(g,": ");
-        show_part(g,et,fmt(g,"(*(%s *)src.entries[i].val)",storage(g,et)),way);
+        line(g,"{ ClackString key = clack_str_quoted(cl_e->key); clack_str_push_str(out, key); clack_str_drop(&key); }"); show_text(g,": ");
+        show_part(g,et,fmt(g,"(*(%s *)cl_e->val)",storage(g,et)),way);
         g->indent--; line(g,"}");
+        line(g,"free(cl_ord);");
         show_text(g,"}");
     } else if (generic(t,"Tuple")) {
         show_text(g,"(");
@@ -3078,7 +3092,7 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
         if (strstr(s,"cl_t")) g->lent_tmp=true;
         return v;
     }
-    if (eq(n,"parse_i64") || eq(n,"parse_f64")) {
+    if (eq(n,"parse_i64") || eq(n,"parse_f64") || eq(n,"parse_f32")) {
         Text t=n+6;
         bool res=result(expected) || result(hint(g,e));
         Value r=tmp(g,res?fmt(g,"Result<%s,String>",t):fmt(g,"Option<%s>",t),NULL);
@@ -3109,7 +3123,7 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
             Value l=deref(g,a); Text one=(generic(l.type,"Vec") || (l.type && *l.type=='['))?elem(g,l.type):NULL;
             if (eq(one,"char") && !i) {  /* any of these characters */
                 bool split=eq(n,"split"),there=eq(n,"contains"),starts_=eq(n,"starts_with"),ends_=eq(n,"ends_with"),last_=eq(n,"rfind");
-                if (split) { line(g,"ClackVec clack_std_pure_split_set(ClackString, ClackVec);"); return tmp(g,"Vec<String>",fmt(g,"clack_std_pure_split_set(%s, %s)",s,l.code)); }
+                if (split) { line(g,"ClackVec clack_std_pure_split_set(ClackString, ClackVec, bool);"); return tmp(g,"Vec<String>",fmt(g,"clack_std_pure_split_set(%s, %s, %s)",s,l.code,e->text==TEXT_VIEW?"true":"false")); }
                 if (there || starts_ || ends_ || last_ || eq(n,"find")) {
                     line(g,"int64_t clack_std_pure_find_set(ClackString, ClackVec, int);");
                     Text at=local(g,"i64",fmt(g,"clack_std_pure_find_set(%s, %s, %d)",s,l.code,starts_?1:ends_?2:last_?3:0)).code;
@@ -3279,7 +3293,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
             Text inner=recv->method_name;
             if (is_found(g,recv)) context="Option<usize>";
             if (eq(inner,"get") || eq(inner,"at")) context="Option<Json>";
-            if (eq(inner,"parse_i64") || eq(inner,"parse_f64") || starts(inner,"as_"))
+            if (eq(inner,"parse_i64") || eq(inner,"parse_f64") || eq(inner,"parse_f32") || starts(inner,"as_"))
                 context=eq(n,"is_ok") || eq(n,"is_err")?"Result<_,String>":"Option<_>";
         }
     }
@@ -4422,7 +4436,7 @@ static void end_temporaries(CG *g,Drop *before,Binding *vars,Binding *own,Expr *
         }
         /* What a lock guards stays where it is when the guard goes: only the lock is given back. */
         Text of=d->value.type; while (result(of) || option(of)) of=arg(g,of,0);
-        Item *it=user_type(g,of); bool guard=it && (starts(it->name,"MutexGuard_") || starts(it->name,"TaskGuard_") || starts(it->name,"Ref_") || starts(it->name,"RefMut_")) && it->span.file_id>=0 && starts(file(g,it->span),"clack/");
+        Item *it=user_type(g,of); bool guard=it && (starts(it->name,"MutexGuard_") || starts(it->name,"RwLockReadGuard_") || starts(it->name,"TaskGuard_") || starts(it->name,"TaskRwLockReadGuard_") || starts(it->name,"Ref_") || starts(it->name,"RefMut_")) && it->span.file_id>=0 && starts(file(g,it->span),"clack/");
         named|=refs && !(guard && guards_end);
         if (named || (!asked && !guard && may_keep(g,e))) { if (named && !guards_end) return; continue; }
         asked|=!guard; if (d->kept) line(g,"%s.at = NULL;",d->kept); drop(g,d->value); zero(g,d->value);
@@ -4525,7 +4539,7 @@ static bool takes_part(Expr *e) { for (int i=0;i<e->arm_count;i++) if (names_par
 /* `match s.parse_i64() { Ok(n) => .., Err(_) => .. }`: the arms say which of its two answers is meant. */
 static Text parsed(Expr *e,Expr *cond) {
     bool whole_=cond && cond->kind==EXPR_METHOD_CALL && eq(cond->method_name,"parse_i64");
-    if (!whole_ && !(cond && cond->kind==EXPR_METHOD_CALL && eq(cond->method_name,"parse_f64"))) return NULL;
+    if (!whole_ && !(cond && cond->kind==EXPR_METHOD_CALL && (eq(cond->method_name,"parse_f64") || eq(cond->method_name,"parse_f32")))) return NULL;
     for (int i=0;i<e->arm_count;i++) if (e->arms[i].pat && (eq(e->arms[i].pat->name,"Ok") || eq(e->arms[i].pat->name,"Err"))) return whole_?"Result<i64,String>":"Result<f64,String>";
     return NULL;
 }
@@ -4942,11 +4956,15 @@ static Value entries(CG *g,Expr *it,Value m) {
     if (changed || starts(et,"&mut ")) { error(g,it->span,"a loop over a map gives copies of its values; to change them go over m.keys() and use m.insert(..) or m[&key] = .."); return tmp(g,"Vec<i64>","clack_vec_new(8)"); }
     Text one=canon(g,fmt(g,"Tuple<String,%s>",et));
     Value out=tmp(g,fmt(g,"Vec<%s>",one),fmt(g,"clack_vec_with_cap(sizeof(%s), %s.len)",storage(g,one),s));
-    line(g,"for (size_t %s = 0; %s < %s.used; ++%s) if (%s.entries[%s].key.data) {",i,i,s,i,s,i); g->indent++;
+    Text ord=fresh(g),end=fresh(g),ep=fresh(g);
+    line(g,"ClackMapEntry **%s = %s.sorted && %s.dirty ? clack_jw_sorted(&%s) : NULL;",ord,s,s,s);
+    line(g,"for (size_t %s = 0, %s = %s ? %s.len : %s.used; %s < %s; ++%s) {",i,end,ord,s,s,i,end,i); g->indent++;
+    line(g,"ClackMapEntry *%s = %s ? %s[%s] : &%s.entries[%s]; if (!%s->key.data) continue;",ep,ord,ord,i,s,i,ep);
     Drop *mark=g->drops;
-    Text key=duplicate(g,"String",fmt(g,"%s.entries[%s].key",s,i)),held=duplicate(g,et,fmt(g,"(*(%s *)%s.entries[%s].val)",storage(g,et),s,i));
+    Text key=duplicate(g,"String",fmt(g,"%s->key",ep)),held=duplicate(g,et,fmt(g,"(*(%s *)%s->val)",storage(g,et),ep));
     line(g,"((%s *)%s.data)[%s.len++] = (%s){ %s, %s };",storage(g,one),out.code,out.code,storage(g,one),key,held);
     leave(g,mark); g->indent--; line(g,"}");
+    line(g,"free(%s);",ord);
     return out;
 }
 static Value loop_of(CG *g,Expr *e) {
@@ -4964,9 +4982,12 @@ static Value loop_of(CG *g,Expr *e) {
             if (lends && generic(deref(g,v).type,"Map")) {  /* `&` to each key and its value, where they are */
                 if (*v.type=='&') v=pointed(g,v); else if (v.movable || !strpbrk(v.code,"(")) v=deref(g,v); else v=val(v.type,fmt(g,"(*%s)",local_at(g,v)));
                 Text et=elem(g,v.type),i=fresh(g),one=canon(g,fmt(g,"Tuple<&String,&%s>",et));
-                line(g,"for (size_t %s = 0; %s < %s.used; ++%s) if (%s.entries[%s].key.data) {",i,i,v.code,i,v.code,i); g->indent++;
+                Value ord=tmp(g,"Vec<usize>",fmt(g,"clack_map_order(&%s)",v.code));
+                Text end=fresh(g),ep=fresh(g);
+                line(g,"for (size_t %s = 0, %s = %s.data ? %s.len : %s.used; %s < %s; ++%s) {",i,end,ord.code,ord.code,v.code,i,end,i); g->indent++;
+                line(g,"ClackMapEntry *%s = %s.data ? ((ClackMapEntry **)%s.data)[%s] : &%s.entries[%s]; if (!%s->key.data) continue;",ep,ord.code,ord.code,i,v.code,i,ep);
                 g->loop_mark=g->drops;
-                let_var(g,e->for_var,val(one,fmt(g,"((%s){ &%s.entries[%s].key, (%s *)%s.entries[%s].val })",storage(g,one),v.code,i,storage(g,et),v.code,i)));
+                let_var(g,e->for_var,val(one,fmt(g,"((%s){ &%s->key, (%s *)%s->val })",storage(g,one),ep,storage(g,et),ep)));
                 rounds(g,e,scope,dead); g->loop_mark=outer; leave(g,mark); return unit();
             }
             if ((lends || (e->each_lent && !v.movable && *elem(g,deref(g,v).type)=='&')) && generic(deref(g,v).type,"Vec")) {  /* `&` to each element */
@@ -5322,7 +5343,12 @@ static Value expr_here(CG *g,Expr *e,Text want) {
         if (e->cast_type && e->cast_type->raw && (*x.type=='&' || string(x.type))) {  /* where C finds the value, the elements of a list or a text */
             if (!e->handed) error(g,e->span,"the address of a value can only be handed to a C function, right where it is called");
             Value of=deref(g,x);
-            if (string(of.type)) return val("usize",fmt(g,"((size_t)clack_c_str(%s, %s))",of.code,loc(g,e)));
+            if (string(of.type)) {
+                Text cs=fresh(g); line(g,"ClackCStr %s; const char *%s_p = clack_c_str(&%s, %s, %s);",cs,cs,cs,of.code,loc(g,e));
+                Drop *d=arena_alloc(&g->mem,sizeof *d); *d=(Drop){.value=val("ClackCStr",cs),.next=g->drops,.depth=g->indent,.tmp=true}; g->drops=d;
+                if (g->tasks) { d->kept=fmt(g,"cl_panic%d",++g->serial); d->in=g->out; d->from=g->out->len; line(g,"ClackKept %s; clack_keep(cl_panic_at, &%s, &%s, clack_cstr_close_ptr);",d->kept,d->kept,cs); d->to=g->out->len; g->keeps++; }
+                return val("usize",fmt(g,"((size_t)%s_p)",cs));
+            }
             if (with_array(g,user_type(g,of.type),0)) error(g,e->span,fmt(g,"%s has an array in it, which C has in another place: declare the C function with `&mut %s`",of.type,of.type));
             return val("usize",eq(of.type,"Vec") || generic(of.type,"Vec") || *of.type=='['?fmt(g,"((size_t)%s.data)",of.code):fmt(g,"((size_t)%s)",x.code));
         }
@@ -5411,7 +5437,7 @@ static Text ops_of(CG *g,Text t) {
         line(g,"static void %s_drop(void *value) {",p->name); g->indent++;
         drop(g,val(t,fmt(g,"(*(%s *)value)",ct)));
         g->indent--; line(g,"}");
-        line(g,"static void %s_clone(void *to, const void *from) { *(%s *)to = %s; }",p->name,ct,duplicate(g,t,fmt(g,"(*(const %s *)from)",ct)));
+        line(g,"static void %s_clone(void *to, const void *from) { *(%s *)to = %s; }",p->name,ct,duplicate_as(g,t,fmt(g,"(*(const %s *)from)",ct),CLONE));
         bool ends=has_inside(g,t,ENDS);
         if (ends) {
             line(g,"static void %s_own(void *value, bool mine) {",p->name); g->indent++;
@@ -5846,8 +5872,18 @@ static void emit_once(CG *g,Item *fn,Text owner) {
         Text t=g->ret+(starts(g->ret,"&mut ")?5:starts(g->ret,"&")?1:0);  /* a `&String` is the text itself */
         line(g,"static %s cl_cell; static int64_t cl_once;",storage(g,t));
         line(g,"if (clack_once_first(&cl_once)) {"); g->indent++;
+        line(g,"ClackKept cl_ok; clack_keep(NULL, &cl_ok, &cl_once, clack_once_poison);");
+        size_t at=g->out->len; Text sl=g->stop_label; g->stop_label="cl_once_stop";
         line(g,"cl_cell = %s;",transfer(g,eval(g,operand(fn->body->tail_expr),t)).code);
-        line(g,"clack_once_done(&cl_once);"); g->indent--; line(g,"}");
+        g->stop_label=sl;
+        line(g,"clack_let_go(NULL, &cl_ok);");
+        line(g,"clack_once_done(&cl_once);");
+        if (g->out->data && strstr(g->out->data+at,"cl_once_stop")) {
+            line(g,"goto cl_once_end;");
+            line(g,"cl_once_stop: clack_let_go(NULL, &cl_ok); clack_once_reset(&cl_once); return %s;",t==g->ret?"clack_str_new()":"&cl_cell");
+            line(g,"cl_once_end: ;");
+        }
+        g->indent--; line(g,"}");
         line(g,t==g->ret?"return clack_str_clone(cl_cell);":"return &cl_cell;"); g->indent--; line(g,"}\n");
         return;
     }

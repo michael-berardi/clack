@@ -692,7 +692,7 @@ static Reach on_the_way(Lower *l,Expr *place,bool followed) {
         bool star=dereference(e);
         e=star?operand(e):e->lhs?e->lhs:e->callee;
         on=clack_reach(e);
-        if (star && on==REACH_SHARED && !shared_first(e)) on=REACH_MUT;  /* `*r` goes through one only: `*r = &x` of a `&mut &T` changes the `&T` */
+        if (star && (on==REACH_SHARED || on==REACH_UNKNOWN) && outermost(e->full,e->resolved_type)==REACH_MUT) on=REACH_MUT;  /* `*r` goes through one only: `*r = &x` of a `&mut &T` or `&mut _` changes the target */
         open|=on==REACH_UNKNOWN;
     }
     int root=local_named(l,e);

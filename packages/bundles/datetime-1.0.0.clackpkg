@@ -2,7 +2,7 @@ clack-package 1
 1368 README.md
 684 c/datetime.c
 225 clack.toml
-30281 src/lib.clack
+33396 src/lib.clack
 
 # datetime
 
@@ -115,6 +115,9 @@ pub struct Parsed {
     pub civil: Civil,
     pub offset: i64,
     pub has_offset: bool,
+    pub has_hour: bool,
+    pub has_minute: bool,
+    pub has_second: bool,
 }
 
 fn floor_div(a: i64, b: i64) -> i64 {
@@ -127,7 +130,12 @@ fn floor_div(a: i64, b: i64) -> i64 {
 }
 
 fn floor_mod(a: i64, b: i64) -> i64 {
-    a - floor_div(a, b) * b
+    let r = a % b;
+    if r != 0 && (r < 0) != (b < 0) {
+        r + b
+    } else {
+        r
+    }
 }
 
 pub fn is_leap(year: i64) -> bool {
@@ -424,11 +432,11 @@ fn offset_text(offset: i64, colon: bool) -> String {
     } else {
         "+"
     };
-    let m = (if offset < 0 {
+    let m = ((if offset < 0 {
         -offset
     } else {
         offset
-    }) / 60;
+    }) + 30) / 60;
     let sep = if colon {
         ":"
     } else {
@@ -464,6 +472,8 @@ fn month_name(n: i64) -> String {
 fn year_text(y: i64) -> String {
     if y >= 0 && y <= 9999 {
         pad(y, 4, '0')
+    } else if y < 0 && y >= -9999 {
+        format!("-{}", pad(-y, 4, '0'))
     } else {
         format!("{}", y)
     }
@@ -634,10 +644,10 @@ fn is_space(c: i64) -> bool {
     c == 32 || c == 9 || c == 10 || c == 13
 }
 
-/// Z, +HH:MM or +HHMM at `at`; (ok, seconds, end).
-fn read_offset(s: &str, at: usize) -> (bool, i64, usize) {
+/// Z (when `allow_z`), +HH:MM or +HHMM at `at`; (ok, seconds, end).
+fn read_offset(s: &str, at: usize, allow_z: bool) -> (bool, i64, usize) {
     let c = code(s, at);
-    if c == 90 || c == 122 {
+    if allow_z && (c == 90 || c == 122) {
         return (true, 0, at + 1);
     }
     if c != 43 && c != 45 {
@@ -667,6 +677,7 @@ fn read_offset(s: &str, at: usize) -> (bool, i64, usize) {
 /// The English name at `at`, short or long, any case; (number or 0, end).
 fn read_name(s: &str, at: usize, months: bool) -> (i64, usize) {
     let lower = s.to_ascii_lowercase();
+    let lb = lower.as_bytes();
     let last: i64 = if months {
         12
     } else {
@@ -680,10 +691,11 @@ fn read_name(s: &str, at: usize, months: bool) -> (i64, usize) {
             weekday_name(n)
         };
         let full = name.to_lowercase();
-        if at + full.len() <= lower.len() && lower[at..at + full.len()] == full[..] {
-            return (n, at + full.len());
+        let fb = full.as_bytes();
+        if at + fb.len() <= lb.len() && lb[at..at + fb.len()] == fb[..] {
+            return (n, at + fb.len());
         }
-        if at + 3 <= lower.len() && lower[at..at + 3] == full[..3] {
+        if at + 3 <= lb.len() && lb[at..at + 3] == fb[..3] {
             return (n, at + 3);
         }
         n += 1;
@@ -691,7 +703,7 @@ fn read_name(s: &str, at: usize, months: bool) -> (i64, usize) {
     (0, at)
 }
 
-/// Reads text by a pattern. Knows %Y %m %d %e %H %M %S %a %A %b %B %F %T %z %:z %.3f %%.
+/// Reads text by a pattern. Knows %Y %m %d %e %H %M %S %a %A %b %B %F %T %R %z %:z %.3f %%.
 /// A space in the pattern takes any amount of white space. Missing fields are 0 except the date, which must be there.
 pub fn parse(text: &str, pattern: &str) -> Result<Parsed, String> {
     let whole = spelled_out(pattern);
@@ -709,12 +721,14 @@ fn spelled_out(pattern: &str) -> String {
             continue;
         }
         let k = code(pattern, i + 1);
-        if k == 70 || k == 84 {
+        if k == 70 || k == 84 || k == 82 {
             out.push_str(&pattern[plain..i]);
             out.push_str(if k == 70 {
                 "%Y-%m-%d"
-            } else {
+            } else if k == 84 {
                 "%H:%M:%S"
+            } else {
+                "%H:%M"
             });
             plain = i + 2;
         }
@@ -737,6 +751,9 @@ fn read_by(text: &str, pattern: &str) -> Result<Parsed, String> {
     let mut wd: i64 = 0;
     let mut offset: i64 = 0;
     let mut has_offset = false;
+    let mut has_hour = false;
+    let mut has_minute = false;
+    let mut has_second = false;
     let mut at: usize = 0;
     let mut i: usize = 0;
     let bad = format!("'{}' does not match '{}'", text, pattern);
@@ -763,6 +780,10 @@ fn read_by(text: &str, pattern: &str) -> Result<Parsed, String> {
             while is_space(code(text, at)) {
                 at += 1;
             }
+            let neg = k == 89 && code(text, at) == 45;
+            if k == 89 && (code(text, at) == 45 || code(text, at) == 43) {
+                at += 1;
+            }
             let v = number(text, at, if k == 89 {
                 4
             } else {
@@ -773,17 +794,20 @@ fn read_by(text: &str, pattern: &str) -> Result<Parsed, String> {
             }
             at = v.1;
             if k == 89 {
-                year = v.0;
+                year = if neg { -v.0 } else { v.0 };
             } else if k == 109 {
                 month = v.0;
             } else if k == 100 || k == 101 {
                 day = v.0;
             } else if k == 72 {
                 hour = v.0;
+                has_hour = true;
             } else if k == 77 {
                 minute = v.0;
+                has_minute = true;
             } else {
                 second = v.0;
+                has_second = true;
             }
         } else if k == 97 || k == 65 || k == 98 || k == 66 {
             let months = k == 98 || k == 66;
@@ -801,7 +825,7 @@ fn read_by(text: &str, pattern: &str) -> Result<Parsed, String> {
             if k == 58 {
                 i += 1;
             }
-            let v = read_offset(text, at);
+            let v = read_offset(text, at, false);
             if !v.0 {
                 return Err(bad);
             }
@@ -841,7 +865,7 @@ fn read_by(text: &str, pattern: &str) -> Result<Parsed, String> {
     }
     found.nanos = nanos;
     Ok(Parsed {
-        civil: found, offset: offset, has_offset: has_offset
+        civil: found, offset: offset, has_offset: has_offset, has_hour: has_hour, has_minute: has_minute, has_second: has_second
     })
 }
 
@@ -885,7 +909,7 @@ pub fn parse_rfc3339(text: &str) -> Result<Time, String> {
             return Err(bad);
         }
     }
-    let z = read_offset(text, at);
+    let z = read_offset(text, at, true);
     if !z.0 || z.2 != text.len() || (code(text, at) != 90 && code(text, at) != 122 && code(text, at + 3) != 58) {
         return Err(bad);
     }
@@ -1050,4 +1074,46 @@ fn edges_of_other_zones() {
     assert_eq!(offsets_of("Pacific/Apia", civil(2011, 12, 30, 12, 0, 0)), "none");
     assert_eq!(offsets_of("Pacific/Apia", civil(2011, 12, 31, 0, 0, 0)), "50400");
     assert_eq!(offsets_of("Pacific/Apia", civil(2011, 12, 29, 23, 59, 59)), "-36000");
+}
+
+#[test]
+fn edge_cases_and_bounds() {
+    // Finding 1: non-ASCII locale weekday/month names must return Err, not panic on UTF-8 boundary.
+    assert!(parse("Mi\u{e9} Oct  7 21:30:12 2026", "%a %b %e %H:%M:%S %Y").is_err());
+    assert!(parse("Mer Ao\u{fb}  7 21:30:12 2026", "%a %b %e %H:%M:%S %Y").is_err());
+
+    // Finding 4: extreme i64 millis must not overflow floor_mod.
+    let lo = from_unix_ms(-9223372036854775807 - 1);
+    assert_eq!(lo.secs, -9223372036854776);
+    assert_eq!(lo.nanos, 192000000);
+    let hi = from_unix_ms(9223372036854775807);
+    assert_eq!(hi.secs, 9223372036854775);
+    assert_eq!(hi.nanos, 807000000);
+
+    // Finding 6: %R, parsed component flags, %z/%:z rejecting Z, negative years.
+    let pr = parse("2026-01-05 12:34", "%Y-%m-%d %R").unwrap();
+    assert_eq!((pr.civil.hour, pr.civil.minute, pr.civil.second), (12, 34, 0));
+    assert!(pr.has_hour && pr.has_minute && !pr.has_second);
+    let ph = parse("2026-01-05 12", "%Y-%m-%d %H").unwrap();
+    assert!(ph.has_hour && !ph.has_minute);
+    let pe = parse("2026-01-05 %H", "%Y-%m-%d %%H").unwrap();
+    assert!(!pe.has_hour && !pe.has_minute);
+    assert!(parse_with_offset("2026-10-08T12:00:00Z", "%Y-%m-%dT%H:%M:%S%:z").is_err());
+    assert!(parse_with_offset("2026-10-08T12:00:00Z x", "%Y-%m-%dT%H:%M:%S%z x").is_err());
+    assert_eq!(parse_with_offset("2026-10-08T12:00:00+03:00 x", "%Y-%m-%dT%H:%M:%S%z x").unwrap().secs, 1791450000);
+    let ny = parse("-0005-01-05", "%Y-%m-%d").unwrap();
+    assert_eq!((ny.civil.year, ny.civil.month, ny.civil.day), (-5, 1, 5));
+    assert_eq!(text_of(format_time(&at_utc(&ny.civil), "%Y-%m-%d")), "-0005-01-05");
+    let py = parse("+2026-01-05", "%Y-%m-%d").unwrap();
+    assert_eq!(py.civil.year, 2026);
+
+    // Finding 9: sub-minute offset rounding to nearest minute in RFC 3339 and %:z / %z.
+    let c = civil(2026, 7, 1, 12, 0, 0).unwrap();
+    let p30 = at_offset(&c, 3630);
+    assert_eq!(to_rfc3339(&p30), "2026-07-01T12:00:00+01:01");
+    assert_eq!(text_of(format_time(&p30, "%:z %z")), "+01:01 +0101");
+    let m30 = at_offset(&c, -3630);
+    assert_eq!(to_rfc3339(&m30), "2026-07-01T12:00:00-01:01");
+    let p29 = at_offset(&c, 3629);
+    assert_eq!(to_rfc3339(&p29), "2026-07-01T12:00:00+01:00");
 }

@@ -74,7 +74,7 @@ extern "C" {
     #[axiom] fn clack_std_lock_bad(m: i64, forget: bool) -> bool;
     #[axiom] fn clack_std_panicking() -> bool;
     #[axiom] fn clack_std_gate_new() -> i64;
-    #[axiom] fn clack_std_gate_take(h: i64, alone: bool, wait: bool) -> bool;
+    #[axiom] fn clack_std_gate_take(h: i64, alone: bool, wait: bool, stoppable: bool) -> bool;
     #[axiom] fn clack_std_gate_give(h: i64);
     #[axiom] fn clack_std_gate_drop(h: i64);
     #[axiom] fn clack_std_cond_new() -> i64;
@@ -104,11 +104,13 @@ extern "C" {
     #[axiom] fn clack_std_env_dir(what: i64, e: &mut i64) -> String;
     #[axiom] fn clack_std_env_chdir(p: &str) -> i64;
     #[axiom] fn clack_std_time_now(what: i64) -> i64;
+    #[axiom] fn clack_std_time_wall(nanos: &mut u32) -> i64;
     #[axiom] fn clack_std_time_sleep(secs: u64, nanos: u32);
     #[axiom] fn clack_std_thread_cpus() -> i64;
     #[axiom] fn clack_std_thread_yield();
     #[axiom] fn clack_std_thread_name(name: &str);
     #[axiom] fn clack_std_seat_named(name: &str);
+    #[axiom] fn clack_std_seat_name_of(task: i64, name: &str);
     #[axiom] fn clack_std_seat_mine() -> i64;
     #[axiom] fn clack_std_seat_of(task: i64) -> i64;
     #[axiom] fn clack_std_seat_keep(seat: i64) -> i64;
@@ -145,6 +147,7 @@ extern "C" {
     #[axiom] fn clack_std_task_drop(task: i64);
     #[axiom] fn clack_std_task_abort(task: i64);
     #[axiom] fn clack_std_task_over(task: i64) -> bool;
+    #[axiom] fn clack_std_task_stopped() -> bool;
     #[axiom] fn clack_std_sock_wait(h: i64, write: bool) -> i64;
     #[axiom] fn clack_std_sock_try(h: i64, b: &mut [u8], write: bool) -> i64;
     #[axiom] fn clack_std_sock_who(h: i64, out: &mut Vec<i64>) -> i64;
@@ -222,9 +225,11 @@ impl Path {
     pub fn with_file_name<P: AsRef<OsStr>>(&self, name: P) -> Path { std__path(clack_std_pure_path_with(self.text__(), name.text__(), 0)) }
     pub fn with_extension<P: AsRef<OsStr>>(&self, name: P) -> Path { std__path(clack_std_pure_path_with(self.text__(), name.text__(), 1)) }
     pub fn set_extension<P: AsRef<OsStr>>(&mut self, name: P) -> bool {
+        let ext = name.text__();
+        if ext.contains("/") { panic!("extension cannot contain path separators"); }
         let mut ok = false;
         clack_std_pure_path_part(self.text__(), 1, &mut ok);
-        if ok { *self = std__path(clack_std_pure_path_with(self.text__(), name.text__(), 1)); }
+        if ok { *self = std__path(clack_std_pure_path_with(self.text__(), ext, 1)); }
         ok
     }
     pub fn is_absolute(&self) -> bool { self.text__().starts_with("/") }
@@ -1093,11 +1098,11 @@ impl Metadata {
     pub fn is_symlink(&self) -> bool { self.v[0] & 61440 == 40960 }
     pub fn file_type(&self) -> FileType { FileType { mode: self.v[0] as u32 } }
     pub fn permissions(&self) -> Permissions { Permissions { mode: self.v[0] as u32 } }
-    pub fn modified(&self) -> Result<SystemTime, Error> { Ok(SystemTime { ns: self.v[2] * 1000000000 + self.v[3] }) }
-    pub fn accessed(&self) -> Result<SystemTime, Error> { Ok(SystemTime { ns: self.v[4] * 1000000000 + self.v[5] }) }
+    pub fn modified(&self) -> Result<SystemTime, Error> { Ok(SystemTime { secs: self.v[2], nanos: self.v[3] as u32 }) }
+    pub fn accessed(&self) -> Result<SystemTime, Error> { Ok(SystemTime { secs: self.v[4], nanos: self.v[5] as u32 }) }
     pub fn created(&self) -> Result<SystemTime, Error> {
         if self.v[8] < 0 { return Err(std__fixed_error(ErrorKind::Unsupported, "creation time is not available on this platform currently")); }
-        Ok(SystemTime { ns: self.v[8] * 1000000000 + self.v[9] })
+        Ok(SystemTime { secs: self.v[8], nanos: self.v[9] as u32 })
     }
     pub fn mtime(&self) -> i64 { self.v[2] }
     pub fn mtime_nsec(&self) -> i64 { self.v[3] }
@@ -1211,11 +1216,11 @@ impl File {
     }
     pub fn set_permissions(&self, p: Permissions) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 0, p.mode as i64, 0)) }
     pub fn set_len(&self, n: u64) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 1, n as i64, 0)) }
-    pub fn set_modified(&self, t: SystemTime) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 2, t.ns, 0)) }
+    pub fn set_modified(&self, t: SystemTime) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 2, t.as_ns__(), 0)) }
     pub fn set_times(&self, t: FileTimes) -> Result<(), Error> {
         let mut how = 0; let mut m = 0; let mut a = 0;
-        if let Some(at) = t.modified { how |= 1; m = at.ns; }
-        if let Some(at) = t.accessed { how |= 2; a = at.ns; }
+        if let Some(at) = t.modified { how |= 1; m = at.as_ns__(); }
+        if let Some(at) = t.accessed { how |= 2; a = at.as_ns__(); }
         std__done(clack_std_fd_set(self.h, 4 + how, m, a))
     }
     pub fn lock(&self) -> Result<(), Error> { std__done(clack_std_fd_set(self.h, 3, 0, 0)) }
@@ -1491,11 +1496,15 @@ impl Duration {
     pub fn from_mins(n: u64) -> Duration { Duration { secs: n * 60, nanos: 0 } }
     pub fn from_hours(n: u64) -> Duration { Duration { secs: n * 3600, nanos: 0 } }
     pub fn from_secs_f64(n: f64) -> Duration {
-        if !(n >= 0.0) { panic!("cannot convert float seconds to Duration: value is negative"); }
+        if !n.is_finite() || n < 0.0 || n >= 18446744073709551616.0 { panic!("overflow when converting float to duration"); }
         let whole = n.floor();
         let mut secs = whole as u64;
         let mut nanos = ((n - whole) * 1000000000.0).round() as u64;
-        if nanos >= 1000000000 { nanos -= 1000000000; secs += 1; }
+        if nanos >= 1000000000 {
+            nanos -= 1000000000;
+            if secs == 18446744073709551615 { panic!("overflow when converting float to duration"); }
+            secs += 1;
+        }
         Duration { secs: secs, nanos: nanos as u32 }
     }
     pub fn from_secs_f32(n: f32) -> Duration { Duration::from_secs_f64(n as f64) }
@@ -1583,25 +1592,45 @@ impl Sub<Instant> for Instant { type Output = Duration; fn sub(self, o: Instant)
 
 #[hash_as]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SystemTime { ns: i64 }
-impl SystemTime { fn hash_as__<H: Hasher>(&self, to: &mut H) { to.write_i64(self.ns.div_euclid(1000000000)); to.write_u32(self.ns.rem_euclid(1000000000) as u32); } }
+pub struct SystemTime { secs: i64, nanos: u32 }
+impl SystemTime {
+    fn hash_as__<H: Hasher>(&self, to: &mut H) { to.write_i64(self.secs); to.write_u32(self.nanos); }
+    fn as_ns__(&self) -> i64 { self.secs.saturating_mul(1000000000).saturating_add(self.nanos as i64) }
+}
+fn std__time_diff(a: SystemTime, b: SystemTime) -> Duration {
+    if a.nanos >= b.nanos { Duration { secs: a.secs.abs_diff(b.secs), nanos: a.nanos - b.nanos } }
+    else { Duration { secs: a.secs.abs_diff(b.secs) - 1, nanos: a.nanos + 1000000000 - b.nanos } }
+}
 
 impl SystemTime {
-    pub const UNIX_EPOCH: SystemTime = SystemTime { ns: 0 };
-    pub fn now() -> SystemTime { SystemTime { ns: clack_std_time_now(0) } }
+    pub const UNIX_EPOCH: SystemTime = SystemTime { secs: 0, nanos: 0 };
+    pub fn now() -> SystemTime { let mut ns: u32 = 0; let s = clack_std_time_wall(&mut ns); SystemTime { secs: s, nanos: ns } }
     pub fn elapsed(&self) -> Result<Duration, SystemTimeError> { SystemTime::now().duration_since(*self) }
     pub fn duration_since(&self, o: SystemTime) -> Result<Duration, SystemTimeError> {
-        if self.ns >= o.ns { Ok(std__between(self.ns, o.ns)) } else { Err(SystemTimeError { by: std__between(o.ns, self.ns) }) }
+        if self.secs > o.secs || (self.secs == o.secs && self.nanos >= o.nanos) { Ok(std__time_diff(*self, o)) }
+        else { Err(SystemTimeError { by: std__time_diff(o, *self) }) }
     }
-    pub fn checked_add(&self, d: Duration) -> Option<SystemTime> { match std__moved(self.ns, d, false) { Some(n) => Some(SystemTime { ns: n }), None => None } }
-    pub fn checked_sub(&self, d: Duration) -> Option<SystemTime> { match std__moved(self.ns, d, true) { Some(n) => Some(SystemTime { ns: n }), None => None } }
+    pub fn checked_add(&self, d: Duration) -> Option<SystemTime> {
+        let mut nanos = self.nanos + d.nanos; let mut carry: u64 = 0;
+        if nanos >= 1000000000 { nanos -= 1000000000; carry = 1; }
+        let add_secs = match d.secs.checked_add(carry) { Some(v) => v, None => return None };
+        let secs = match self.secs.checked_add_unsigned(add_secs) { Some(v) => v, None => return None };
+        Some(SystemTime { secs: secs, nanos: nanos })
+    }
+    pub fn checked_sub(&self, d: Duration) -> Option<SystemTime> {
+        let mut borrow: u64 = 0;
+        let nanos = if self.nanos >= d.nanos { self.nanos - d.nanos } else { borrow = 1; self.nanos + 1000000000 - d.nanos };
+        let sub_secs = match d.secs.checked_add(borrow) { Some(v) => v, None => return None };
+        let secs = match self.secs.checked_sub_unsigned(sub_secs) { Some(v) => v, None => return None };
+        Some(SystemTime { secs: secs, nanos: nanos })
+    }
 }
 impl Add<Duration> for SystemTime { type Output = SystemTime; fn add(self, d: Duration) -> SystemTime { self.checked_add(d).expect("overflow when adding duration to instant") } }
 impl Sub<Duration> for SystemTime { type Output = SystemTime; fn sub(self, d: Duration) -> SystemTime { self.checked_sub(d).expect("overflow when subtracting duration from instant") } }
 impl AddAssign<Duration> for SystemTime { fn add_assign(&mut self, o: Duration) { *self = *self + o; } }
 impl SubAssign<Duration> for SystemTime { fn sub_assign(&mut self, o: Duration) { *self = *self - o; } }
 
-pub const time__UNIX_EPOCH: SystemTime = SystemTime { ns: 0 };
+pub const time__UNIX_EPOCH: SystemTime = SystemTime { secs: 0, nanos: 0 };
 
 #[derive(Clone)]
 pub struct SystemTimeError { by: Duration }
@@ -1657,12 +1686,16 @@ impl Builder {
     pub fn name(self, name: String) -> Builder { Builder { name: Some(name) } }
     pub fn stack_size(self, bytes: usize) -> Builder { self }
     pub fn spawn<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(self, f: F) -> Result<JoinHandle<T>, Error> {
-        let name = self.name;
-        Ok(std::thread::spawn(move || { match &name { Some(n) => { clack_std_thread_name(n); clack_std_seat_named(n); } None => {} } f() }))
+        let name = self.name; let child_name = name.clone();
+        let h = std::thread::spawn(move || { match &child_name { Some(n) => { clack_std_thread_name(n); clack_std_seat_named(n); } None => {} } f() });
+        match &name { Some(n) => { clack_std_seat_name_of(h.raw__(), n); } None => {} }
+        Ok(h)
     }
     pub fn spawn_scoped<T, F: FnOnce() -> T>(self, s: &Scope, f: F) -> Result<ScopedJoinHandle<T>, Error> {
-        let name = self.name;
-        Ok(s.spawn(move || { match &name { Some(n) => { clack_std_thread_name(n); clack_std_seat_named(n); } None => {} } f() }))
+        let name = self.name; let child_name = name.clone();
+        let h = s.spawn(move || { match &child_name { Some(n) => { clack_std_thread_name(n); clack_std_seat_named(n); } None => {} } f() });
+        match &name { Some(n) => { clack_std_seat_name_of(h.h.raw__(), n); } None => {} }
+        Ok(h)
     }
 }
 // Threads that may use what is around them, because `scope` waits for all of them, also when something panics. `s`: how many still run, and
@@ -1683,6 +1716,7 @@ impl<T> ScopedJoinHandle<T> {
         }
     }
     pub fn is_finished(&self) -> bool { self.h.is_finished() }
+    pub fn thread(&self) -> Thread { self.h.thread() }
 }
 impl Scope {
     pub fn spawn<T, F: FnOnce() -> T>(&self, f: F) -> ScopedJoinHandle<T> {
@@ -1830,8 +1864,20 @@ impl Command {
     pub fn debug__(&self) -> String {
         let mut s = String::new();
         if !self.dir.is_empty() { s.push_str(&format!("cd {:?} && ", self.dir)); }
-        let mut i = 0;
-        while i < self.envs.len() { if !self.envs[i + 1].is_empty() { s.push_str(&format!("{}={:?} ", self.envs[i], self.envs[i + 1].slice(1))); } i += 2; }
+        let mut removed: Vec<String> = Vec::new();
+        let mut added: Vec<(String, String)> = Vec::new();
+        for (k, v) in self.get_envs() {
+            match v {
+                None => { if !self.bare { removed.push(k.text__().to_string()); } }
+                Some(val) => { added.push((k.text__().to_string(), val.text__().to_string())); }
+            }
+        }
+        if self.bare { s.push_str("env -i "); }
+        else if !removed.is_empty() {
+            s.push_str("env ");
+            for k in removed.iter() { s.push_str(&format!("-u {} ", k)); }
+        }
+        for (k, v) in added.iter() { s.push_str(&format!("{}={:?} ", k, v)); }
         s.push_str(&format!("{:?}", self.program));
         for a in self.words.iter() { s.push_str(&format!(" {:?}", a)); }
         s
@@ -2136,7 +2182,19 @@ fn std__net_open<A: ToSocketAddrs>(to: A, what: i64) -> Result<i64, Error> {
 }
 fn std__net_name(h: i64, peer: bool) -> Result<SocketAddr, Error> { let mut p: Vec<i64> = Vec::new(); let r = clack_std_sock_name(h, peer, &mut p); if r < 0 { Err(std__failed(r)) } else { Ok(std__net_at(&p, 0)) } }
 fn std__wait_ms(d: Option<Duration>) -> i64 {
-    match d { Some(d) => { let ms = d.secs as i64 * 1000 + ((d.nanos + 999999) / 1000000) as i64; if ms == 0 { 1 } else { ms } } None => 0 }
+    match d {
+        Some(d) => {
+            if d.secs >= 2147483647 { 2147483647000 }
+            else { let ms = d.secs as i64 * 1000 + ((d.nanos + 999999) / 1000000) as i64; if ms == 0 { 1 } else { ms } }
+        }
+        None => 0
+    }
+}
+fn std__sock_timeout(h: i64, what: i64, d: Option<Duration>) -> Result<(), Error> {
+    match d {
+        Some(t) if t.is_zero() => Err(std__fixed_error(ErrorKind::InvalidInput, "cannot set a 0 duration timeout")),
+        _ => std__done(clack_std_sock_set(h, what, std__wait_ms(d))),
+    }
 }
 fn std__end_of(how: Shutdown) -> i64 { match how { Shutdown::Read => 0, Shutdown::Write => 1, Shutdown::Both => 2 } }
 
@@ -2167,8 +2225,8 @@ impl TcpStream {
     pub fn local_addr(&self) -> Result<SocketAddr, Error> { std__net_name(self.h, false) }
     pub fn set_nodelay(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 3, if on { 1 } else { 0 })) }
     pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
-    pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 0, std__wait_ms(d))) }
-    pub fn set_write_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 1, std__wait_ms(d))) }
+    pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__sock_timeout(self.h, 0, d) }
+    pub fn set_write_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__sock_timeout(self.h, 1, d) }
     pub fn shutdown(&self, how: Shutdown) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 4, std__end_of(how))) }
     pub fn try_clone(&self) -> Result<TcpStream, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(std__failed(h)) } else { Ok(TcpStream { h: h }) } }
     pub fn as_raw_fd(&self) -> i32 { clack_std_fd_raw(self.h) as i32 }
@@ -2244,8 +2302,8 @@ impl UnixStream {
     pub fn local_addr(&self) -> Result<UnixAddr, Error> { std__unix_name(self.h, false) }
     pub fn peer_addr(&self) -> Result<UnixAddr, Error> { std__unix_name(self.h, true) }
     pub fn set_nonblocking(&self, on: bool) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 2, if on { 1 } else { 0 })) }
-    pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 0, std__wait_ms(d))) }
-    pub fn set_write_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 1, std__wait_ms(d))) }
+    pub fn set_read_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__sock_timeout(self.h, 0, d) }
+    pub fn set_write_timeout(&self, d: Option<Duration>) -> Result<(), Error> { std__sock_timeout(self.h, 1, d) }
     pub fn shutdown(&self, how: Shutdown) -> Result<(), Error> { std__done(clack_std_sock_set(self.h, 4, std__end_of(how))) }
     pub fn try_clone(&self) -> Result<UnixStream, Error> { let h = clack_std_fd_dup(self.h); if h < 0 { Err(std__failed(h)) } else { Ok(UnixStream { h: h }) } }
     pub fn from_raw_fd(fd: i32) -> UnixStream { UnixStream { h: clack_std_fd_wrap(fd as i64) } }
@@ -2348,6 +2406,8 @@ impl<G> PoisonError<G> {
 }
 fn sync__lent__<T>(g: MutexGuard<T>) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { if clack_std_lock_bad(g.m, false) { Err(PoisonError::new(g)) } else { Ok(g) } }
 fn sync__tried__<T>(g: MutexGuard<T>) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_bad(g.m, false) { Err(TryLockError::Poisoned(PoisonError::new(g))) } else { Ok(g) } }
+fn sync__read_lent__<T>(g: RwLockReadGuard<T>) -> Result<RwLockReadGuard<T>, PoisonError<RwLockReadGuard<T>>> { if clack_std_lock_bad(g.m, false) { Err(PoisonError::new(g)) } else { Ok(g) } }
+fn sync__read_tried__<T>(g: RwLockReadGuard<T>) -> Result<RwLockReadGuard<T>, TryLockError<RwLockReadGuard<T>>> { if clack_std_lock_bad(g.m, false) { Err(TryLockError::Poisoned(PoisonError::new(g))) } else { Ok(g) } }
 impl<G> Display for PoisonError<G> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("poisoned lock: another task failed inside") } }
 impl<G> Debug for PoisonError<G> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("PoisonError { .. }") } }
 
@@ -2376,19 +2436,26 @@ impl<T: Debug> Debug for Mutex<T> { fn fmt(&self, f: &mut Formatter) -> Result<(
 #[pointer]
 #[lent]
 pub struct MutexGuard<T> { v: Vec<T>, m: i64 }
-//@name std::sync::RwLockReadGuard MutexGuard
 //@name std::sync::RwLockWriteGuard MutexGuard
 impl<T> Drop for MutexGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_lock_give(self.m); } }
 impl<T: Display> Display for MutexGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
 impl<T: Debug> Debug for MutexGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
 
+#[pointer]
+#[read_only]
+#[lent]
+pub struct RwLockReadGuard<T> { v: Vec<T>, m: i64 }
+impl<T> Drop for RwLockReadGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_lock_give(self.m); } }
+impl<T: Display> Display for RwLockReadGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
+impl<T: Debug> Debug for RwLockReadGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
+
 pub struct RwLock<T> { v: Vec<T>, m: i64 }
 
 impl<T> RwLock<T> {
     pub fn new(x: T) -> RwLock<T> { RwLock { v: vec![x], m: clack_std_lock_new(true) } }
-    pub fn read(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_lock_take(self.m, 0, true); sync__lent__(MutexGuard { v: self.v.alias__(), m: self.m }) }
+    pub fn read(&self) -> Result<RwLockReadGuard<T>, PoisonError<RwLockReadGuard<T>>> { clack_std_lock_take(self.m, 0, true); sync__read_lent__(RwLockReadGuard { v: self.v.alias__(), m: self.m }) }
     pub fn write(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> { clack_std_lock_take(self.m, 1, true); sync__lent__(MutexGuard { v: self.v.alias__(), m: self.m }) }
-    pub fn try_read(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_take(self.m, 0, false) { sync__tried__(MutexGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn try_read(&self) -> Result<RwLockReadGuard<T>, TryLockError<RwLockReadGuard<T>>> { if clack_std_lock_take(self.m, 0, false) { sync__read_tried__(RwLockReadGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
     pub fn try_write(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> { if clack_std_lock_take(self.m, 1, false) { sync__tried__(MutexGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
     pub fn into_inner(self) -> Result<T, PoisonError<T>> { let mut me = self; let x = me.v.remove(0); if clack_std_lock_bad(me.m, false) { Err(PoisonError::new(x)) } else { Ok(x) } }
     pub fn get_mut(&mut self) -> Result<&mut T, PoisonError<&mut T>> { if clack_std_lock_bad(self.m, false) { Err(PoisonError::new(&mut self.v[0])) } else { Ok(&mut self.v[0]) } }
@@ -2425,7 +2492,7 @@ impl Drop for Condvar { fn drop(&mut self) { clack_std_cond_drop(self.c); } }
 impl Default for Condvar { fn default() -> Condvar { Condvar::new() } }
 
 // A channel is a queue in a Mutex with a Condvar for each side.
-struct Queue<T> { items: Vec<Option<T>>, head: usize, senders: usize, open: bool, room: i64, taken: usize }
+struct Queue<T> { items: Vec<Option<T>>, head: usize, senders: usize, open: bool, room: i64, taken: usize, waiting: usize, handoff: bool }
 //@mod std::future
 // A future that never ends: only a task that is stopped, or whose time is up, leaves it.
 pub struct Pending<T> { none: Option<T> }
@@ -2453,7 +2520,9 @@ pub fn task__interval(every: Duration) -> Interval { task__interval_at(Instant::
 pub fn task__interval_at(start: Instant, every: Duration) -> Interval { if every.is_zero() { panic!("`period` must be non-zero."); } Interval { every: every, next: start, late: MissedTickBehavior::Burst } }
 impl Interval {
     pub fn tick(&mut self) -> Instant {
-        let at = self.next; task__sleep_until(at); let now = Instant::now(); let behind = now.saturating_duration_since(at);
+        let at = self.next; task__sleep_until(at); let now = Instant::now();
+        if now < at || clack_std_task_stopped() { return at; }
+        let behind = now.saturating_duration_since(at);
         self.next = if behind <= Duration::from_millis(5) { at + self.every } else { match self.late {
             MissedTickBehavior::Burst => at + self.every,
             MissedTickBehavior::Delay => now + self.every,
@@ -2475,9 +2544,9 @@ pub struct TaskMutex<T> { v: Vec<T>, m: i64 }
 impl<T> TaskMutex<T> {
     pub fn new(x: T) -> TaskMutex<T> { TaskMutex { v: vec![x], m: clack_std_gate_new() } }
     pub fn const_new(x: T) -> TaskMutex<T> { TaskMutex::new(x) }
-    pub fn lock(&self) -> TaskGuard<T> { let got = clack_std_gate_take(self.m, true, true); TaskGuard { v: self.v.alias__(), m: if got { self.m } else { 0 } } }
-    pub fn blocking_lock(&self) -> TaskGuard<T> { self.lock() }
-    pub fn try_lock(&self) -> Result<TaskGuard<T>, TryLockError<TaskGuard<T>>> { if clack_std_gate_take(self.m, true, false) { Ok(TaskGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn lock(&self) -> TaskGuard<T> { if clack_std_gate_take(self.m, true, true, true) { TaskGuard { v: self.v.alias__(), m: self.m } } else { TaskGuard { v: Vec::new(), m: 0 } } }
+    pub fn blocking_lock(&self) -> TaskGuard<T> { clack_std_gate_take(self.m, true, true, false); TaskGuard { v: self.v.alias__(), m: self.m } }
+    pub fn try_lock(&self) -> Result<TaskGuard<T>, TryLockError<TaskGuard<T>>> { if clack_std_gate_take(self.m, true, false, false) { Ok(TaskGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
     pub fn get_mut(&mut self) -> &mut T { &mut self.v[0] }
     pub fn into_inner(self) -> T { let mut me = self; me.v.remove(0) }
 }
@@ -2488,8 +2557,12 @@ pub struct TaskRwLock<T> { v: Vec<T>, m: i64 }
 impl<T> TaskRwLock<T> {
     pub fn new(x: T) -> TaskRwLock<T> { TaskRwLock { v: vec![x], m: clack_std_gate_new() } }
     pub fn const_new(x: T) -> TaskRwLock<T> { TaskRwLock::new(x) }
-    pub fn read(&self) -> TaskGuard<T> { let got = clack_std_gate_take(self.m, false, true); TaskGuard { v: self.v.alias__(), m: if got { self.m } else { 0 } } }
-    pub fn write(&self) -> TaskGuard<T> { let got = clack_std_gate_take(self.m, true, true); TaskGuard { v: self.v.alias__(), m: if got { self.m } else { 0 } } }
+    pub fn read(&self) -> TaskRwLockReadGuard<T> { if clack_std_gate_take(self.m, false, true, true) { TaskRwLockReadGuard { v: self.v.alias__(), m: self.m } } else { TaskRwLockReadGuard { v: Vec::new(), m: 0 } } }
+    pub fn write(&self) -> TaskGuard<T> { if clack_std_gate_take(self.m, true, true, true) { TaskGuard { v: self.v.alias__(), m: self.m } } else { TaskGuard { v: Vec::new(), m: 0 } } }
+    pub fn blocking_read(&self) -> TaskRwLockReadGuard<T> { clack_std_gate_take(self.m, false, true, false); TaskRwLockReadGuard { v: self.v.alias__(), m: self.m } }
+    pub fn blocking_write(&self) -> TaskGuard<T> { clack_std_gate_take(self.m, true, true, false); TaskGuard { v: self.v.alias__(), m: self.m } }
+    pub fn try_read(&self) -> Result<TaskRwLockReadGuard<T>, TryLockError<TaskRwLockReadGuard<T>>> { if clack_std_gate_take(self.m, false, false, false) { Ok(TaskRwLockReadGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
+    pub fn try_write(&self) -> Result<TaskGuard<T>, TryLockError<TaskGuard<T>>> { if clack_std_gate_take(self.m, true, false, false) { Ok(TaskGuard { v: self.v.alias__(), m: self.m }) } else { Err(TryLockError::WouldBlock) } }
     pub fn into_inner(self) -> T { let mut me = self; me.v.remove(0) }
 }
 impl<T> Drop for TaskRwLock<T> { fn drop(&mut self) { clack_std_gate_drop(self.m); } }
@@ -2497,11 +2570,18 @@ impl<T> Drop for TaskRwLock<T> { fn drop(&mut self) { clack_std_gate_drop(self.m
 #[lent]
 pub struct TaskGuard<T> { v: Vec<T>, m: i64 }
 //@name std::task::MutexGuard TaskGuard
-//@name std::task::RwLockReadGuard TaskGuard
 //@name std::task::RwLockWriteGuard TaskGuard
 impl<T> Drop for TaskGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_gate_give(self.m); } }
 impl<T: Display> Display for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
 impl<T: Debug> Debug for TaskGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
+#[pointer]
+#[read_only]
+#[lent]
+pub struct TaskRwLockReadGuard<T> { v: Vec<T>, m: i64 }
+//@name std::task::RwLockReadGuard TaskRwLockReadGuard
+impl<T> Drop for TaskRwLockReadGuard<T> { fn drop(&mut self) { self.v.forget__(); clack_std_gate_give(self.m); } }
+impl<T: Display> Display for TaskRwLockReadGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { Display::fmt(&self.v[0], f) } }
+impl<T: Debug> Debug for TaskRwLockReadGuard<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(&debug_like__(&self.v[0], &f.spec)) } }
 
 // Stops a task, and does not keep it from being forgotten.
 pub struct AbortHandle { t: i64 }
@@ -2566,26 +2646,60 @@ impl RuntimeBuilder {
     pub fn max_blocking_threads(&mut self, n: usize) -> &mut RuntimeBuilder { if n == 0 { panic!("Max blocking threads cannot be set to 0"); } self }
     pub fn thread_name<N: Into<String>>(&mut self, name: N) -> &mut RuntimeBuilder { self }
     pub fn thread_stack_size(&mut self, n: usize) -> &mut RuntimeBuilder { self }
-    pub fn build(&mut self) -> Result<Runtime, Error> { Ok(Runtime { tasks: 0 }) }
+    pub fn build(&mut self) -> Result<Runtime, Error> { Runtime::new() }
 }
-pub struct Runtime { tasks: i64 }
+pub struct Runtime { tasks: Arc<Mutex<Vec<AbortHandle>>> }
 impl Runtime {
-    pub fn new() -> Result<Runtime, Error> { Ok(Runtime { tasks: 0 }) }
+    pub fn new() -> Result<Runtime, Error> { Ok(Runtime { tasks: Arc::new(Mutex::new(Vec::new())) }) }
     pub fn block_on<T>(&self, done: T) -> T { done }
-    pub fn spawn<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { task }
-    pub fn spawn_blocking<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { task }
-    pub fn handle(&self) -> RuntimeHandle { RuntimeHandle { tasks: 0 } }
-    pub fn shutdown_background(self) {}
-    pub fn shutdown_timeout(self, d: Duration) {}
+    fn track__(&self, t: i64) {
+        if let Ok(mut list) = self.tasks.lock() {
+            let mut i: usize = 0;
+            while i < list.len() { if list[i].is_finished() { list.remove(i); } else { i += 1; } }
+            list.push(AbortHandle { t: clack_std_task_keep(t) });
+        }
+    }
+    fn abort_all__(&self) {
+        if let Ok(list) = self.tasks.lock() {
+            for i in 0..list.len() { list[i].abort(); }
+        }
+    }
+    pub fn spawn<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { self.track__(task.raw__()); task }
+    pub fn spawn_blocking<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { self.track__(task.raw__()); task }
+    pub fn handle(&self) -> RuntimeHandle { RuntimeHandle { tasks: self.tasks.clone() } }
+    pub fn shutdown_background(self) { self.abort_all__(); }
+    pub fn shutdown_timeout(self, d: Duration) {
+        self.abort_all__();
+        let end = Instant::now() + d;
+        loop {
+            let mut alive = false;
+            if let Ok(mut list) = self.tasks.lock() {
+                let mut i: usize = 0;
+                while i < list.len() { if list[i].is_finished() { list.remove(i); } else { i += 1; } }
+                alive = list.len() > 0;
+            }
+            if !alive || Instant::now() >= end { break; }
+            std::time::sleep_ms(1);
+        }
+    }
 }
-#[derive(Clone)]
-pub struct RuntimeHandle { tasks: i64 }
+impl Drop for Runtime { fn drop(&mut self) { self.abort_all__(); } }
+pub struct RuntimeHandle { tasks: Arc<Mutex<Vec<AbortHandle>>> }
 //@name std::task::runtime::Handle RuntimeHandle
+impl Clone for RuntimeHandle { fn clone(&self) -> RuntimeHandle { RuntimeHandle { tasks: self.tasks.clone() } } }
 impl RuntimeHandle {
-    pub fn current() -> RuntimeHandle { RuntimeHandle { tasks: 0 } }
+    pub fn current() -> RuntimeHandle { RuntimeHandle { tasks: Arc::new(Mutex::new(Vec::new())) } }
     pub fn block_on<T>(&self, done: T) -> T { done }
-    pub fn spawn<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { task }
-    pub fn spawn_blocking<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { task }
+    pub fn spawn<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> {
+        let t = task.raw__();
+        if let Ok(mut list) = self.tasks.lock() {
+            let mut i: usize = 0;
+            while i < list.len() { if list[i].is_finished() { list.remove(i); } else { i += 1; } }
+            list.push(AbortHandle { t: clack_std_task_keep(t) });
+        }
+        task
+    }
+    pub fn spawn_blocking<T>(&self, task: JoinHandle<T>) -> JoinHandle<T> { self.spawn(task) }
 }
 
 //@mod std::task
@@ -2768,7 +2882,7 @@ struct Channel<T> { q: Mutex<Queue<T>>, filled: Condvar, emptied: Condvar }
 //@mod std::sync::mpsc
 pub struct Sender<T> { c: Arc<Channel<T>> }
 //@name std::sync::mpsc::SyncSender Sender
-pub struct Receiver<T> { c: Arc<Channel<T>> }
+pub struct Receiver<T> { c: Arc<Channel<T>>, active: bool }
 
 pub struct SendError<T> { value: T }
 impl<T> Display for SendError<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str("sending on a closed channel") } }
@@ -2787,8 +2901,8 @@ impl<T> Display for TrySendError<T> { fn fmt(&self, f: &mut Formatter) -> Result
 impl<T> Debug for TrySendError<T> { fn fmt(&self, f: &mut Formatter) -> Result<(), FmtError> { f.write_str(match self { TrySendError::Full(_) => "Full(..)", TrySendError::Disconnected(_) => "Disconnected(..)" }) } }
 
 fn std__channel<T>(room: i64) -> (Sender<T>, Receiver<T>) {
-    let c: Arc<Channel<T>> = Arc::new(Channel { q: Mutex::new(Queue { items: Vec::new(), head: 0, senders: 1, open: true, room: room, taken: 0 }), filled: Condvar::new(), emptied: Condvar::new() });
-    (Sender { c: c.clone() }, Receiver { c: c })
+    let c: Arc<Channel<T>> = Arc::new(Channel { q: Mutex::new(Queue { items: Vec::new(), head: 0, senders: 1, open: true, room: room, taken: 0, waiting: 0, handoff: false }), filled: Condvar::new(), emptied: Condvar::new() });
+    (Sender { c: c.clone() }, Receiver { c: c, active: true })
 }
 pub fn mpsc__channel<T>() -> (Sender<T>, Receiver<T>) { std__channel(-1) }
 pub fn mpsc__sync_channel<T>(room: usize) -> (Sender<T>, Receiver<T>) { std__channel(room as i64) }
@@ -2812,66 +2926,82 @@ impl<T> Queue<T> {
 }
 impl<T> Sender<T> {
     pub fn send(&self, x: T) -> Result<(), SendError<T>> {
-        let mut q = self.c.q.lock().unwrap();
-        while q.open && q.full() { q = self.c.emptied.wait(q).unwrap(); }
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
+        while q.open && q.full() { q = self.c.emptied.wait(q).unwrap_or_else(|e| e.into_inner()); }
         if !q.open { return Err(SendError { value: x }); }
         let mine = q.taken + q.len();
         q.items.push(Some(x));
         self.c.filled.notify_one();
-        if q.room == 0 { while q.open && q.taken <= mine { q = self.c.emptied.wait(q).unwrap(); } }  // it is handed over
+        if q.room == 0 {
+            q.handoff = true;
+            while q.open && q.taken <= mine { q = self.c.emptied.wait(q).unwrap_or_else(|e| e.into_inner()); }  // it is handed over
+            q.handoff = false;
+            if q.taken <= mine {
+                let back = mem__replace(&mut q.items[q.head], None);
+                q.items.clear(); q.head = 0;
+                return Err(SendError { value: back.unwrap() });
+            }
+        }
         Ok(())
     }
     pub fn try_send(&self, x: T) -> Result<(), TrySendError<T>> {
-        let mut q = self.c.q.lock().unwrap();
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
         if !q.open { return Err(TrySendError::Disconnected(x)); }
-        if q.full() { return Err(TrySendError::Full(x)); }
+        if q.full() || (q.room == 0 && q.waiting == 0) { return Err(TrySendError::Full(x)); }
         q.items.push(Some(x));
         self.c.filled.notify_one();
         Ok(())
     }
 }
-impl<T> Clone for Sender<T> { fn clone(&self) -> Sender<T> { let mut q = self.c.q.lock().unwrap(); q.senders += 1; Sender { c: self.c.clone() } } }
-impl<T> Drop for Sender<T> { fn drop(&mut self) { let mut q = self.c.q.lock().unwrap(); q.senders -= 1; if q.senders == 0 { self.c.filled.notify_all(); } } }
+impl<T> Clone for Sender<T> { fn clone(&self) -> Sender<T> { let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner()); q.senders += 1; Sender { c: self.c.clone() } } }
+impl<T> Drop for Sender<T> { fn drop(&mut self) { let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner()); q.senders -= 1; if q.senders == 0 { self.c.filled.notify_all(); } } }
 impl<T> Receiver<T> {
     pub fn recv(&self) -> Result<T, RecvError> {
-        let mut q = self.c.q.lock().unwrap();
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if q.len() > 0 { let x = q.take(); self.c.emptied.notify_all(); return Ok(x); }
             if q.senders == 0 { return Err(RecvError); }
-            q = self.c.filled.wait(q).unwrap();
+            q.waiting += 1;
+            q = self.c.filled.wait(q).unwrap_or_else(|e| e.into_inner());
+            q.waiting -= 1;
         }
     }
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
-        let mut q = self.c.q.lock().unwrap();
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() > 0 { let x = q.take(); self.c.emptied.notify_all(); return Ok(x); }
         if q.senders == 0 { Err(TryRecvError::Disconnected) } else { Err(TryRecvError::Empty) }
     }
     pub fn recv_timeout(&self, d: Duration) -> Result<T, RecvTimeoutError> {
         let end = std__moved(clack_std_time_now(1), d, false);
-        let mut q = self.c.q.lock().unwrap();
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if q.len() > 0 { let x = q.take(); self.c.emptied.notify_all(); return Ok(x); }
             if q.senders == 0 { return Err(RecvTimeoutError::Disconnected); }
             let left = match end { Some(at) => std__between(at, clack_std_time_now(1)), None => Duration::from_secs(86400) };
             if left.is_zero() { return Err(RecvTimeoutError::Timeout); }
-            let (g, _) = self.c.filled.wait_timeout(q, left).unwrap();
+            q.waiting += 1;
+            let (g, _) = self.c.filled.wait_timeout(q, left).unwrap_or_else(|e| e.into_inner());
             q = g;
+            q.waiting -= 1;
         }
     }
-    pub fn iter(&self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: true } }
-    pub fn try_iter(&self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: false } }
-    pub fn into_iter(self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: true } }
+    pub fn iter(&self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: true, owned: false } }
+    pub fn try_iter(&self) -> Incomes<T> { Incomes { c: self.c.clone(), wait: false, owned: false } }
+    pub fn into_iter(self) -> Incomes<T> { let mut me = self; me.active = false; Incomes { c: me.c.clone(), wait: true, owned: true } }
 }
-impl<T> Drop for Receiver<T> { fn drop(&mut self) { let mut q = self.c.q.lock().unwrap(); q.open = false; q.items.clear(); q.head = 0; self.c.emptied.notify_all(); } }
-pub struct Incomes<T> { c: Arc<Channel<T>>, wait: bool }
+impl<T> Drop for Receiver<T> { fn drop(&mut self) { if self.active { let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner()); q.open = false; if !q.handoff { q.items.clear(); q.head = 0; } self.c.emptied.notify_all(); } } }
+pub struct Incomes<T> { c: Arc<Channel<T>>, wait: bool, owned: bool }
+impl<T> Drop for Incomes<T> { fn drop(&mut self) { if self.owned { let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner()); q.open = false; if !q.handoff { q.items.clear(); q.head = 0; } self.c.emptied.notify_all(); } } }
 impl<T> Iterator for Incomes<T> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
-        let mut q = self.c.q.lock().unwrap();
+        let mut q = self.c.q.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if q.len() > 0 { let x = q.take(); self.c.emptied.notify_all(); return Some(x); }
             if q.senders == 0 || !self.wait { return None; }
-            q = self.c.filled.wait(q).unwrap();
+            q.waiting += 1;
+            q = self.c.filled.wait(q).unwrap_or_else(|e| e.into_inner());
+            q.waiting -= 1;
         }
     }
 }
@@ -2885,7 +3015,7 @@ impl<T> OnceLock<T> {
     pub fn new() -> OnceLock<T> { OnceLock { v: Mutex::new(Vec::new()), set: AtomicBool::new(false) } }
     pub fn get(&self) -> Option<&T> { if self.set.load(AtomicOrdering::Acquire) { Some(&self.v.v[0][0]) } else { None } }
     pub fn set(&self, x: T) -> Result<(), T> {
-        let mut g = self.v.lock().unwrap();
+        let mut g = self.v.lock().unwrap_or_else(|e| e.into_inner());
         if g.len() > 0 { return Err(x); }
         g.push(x);
         self.set.store(true, AtomicOrdering::Release);
@@ -2893,7 +3023,7 @@ impl<T> OnceLock<T> {
     }
     pub fn get_or_init<F: FnMut() -> T>(&self, f: F) -> &T {
         if !self.set.load(AtomicOrdering::Acquire) {
-            let mut g = self.v.lock().unwrap();
+            let mut g = self.v.lock().unwrap_or_else(|e| e.into_inner());
             if g.len() == 0 { g.push(f()); self.set.store(true, AtomicOrdering::Release); }
         }
         &self.v.v[0][0]
@@ -3415,6 +3545,10 @@ impl Hasher for DefaultHasher {
 }
 impl Default for DefaultHasher { fn default() -> DefaultHasher { DefaultHasher::new() } }
 
+//@mod std::ops
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Bound<T> { Included(T), Excluded(T), Unbounded }
+
 //@mod std::collections
 // What a key can be looked up by: itself, or what it refers to.
 trait Keyed__<K> { fn is__(&self, k: &K) -> bool; }
@@ -3506,7 +3640,7 @@ impl<K, V> HashMap<K, V> {
     pub fn remove<Q: Keyed__<K>>(&mut self, k: &Q) -> Option<V> { let i = self.place__(k); if i > 0 { let (_, v) = self.cut__(i - 1); Some(v) } else { None } }
     pub fn remove_entry<Q: Keyed__<K>>(&mut self, k: &Q) -> Option<(K, V)> { let i = self.place__(k); if i > 0 { Some(self.cut__(i - 1)) } else { None } }
     fn add_entered__(&mut self, k: K, v: V, sum: u64) -> usize { self.add__(k, v, sum) }  /* the key of an entry: entry() lent it to the map already */
-    pub fn entry(&mut self, k: K) -> Entry<K, V> { let i = self.place__(&k); Entry { m: self, k: k, i: i } }
+    pub fn entry(&mut self, k: K) -> Entry<K, V> { let i = self.place__(&k); if i > 0 { Entry::Occupied(OccupiedEntry { m: self, i: i - 1 }) } else { Entry::Vacant(VacantEntry { m: self, k: k }) } }
     pub fn iter(&self) -> Pairs<K, V> { Pairs { keys: &self.keys, vals: &self.vals, i: 0, end: self.keys.len() } }
     pub fn iter_mut(&mut self) -> PairsMut<K, V> { PairsMut { keys: &self.keys, vals: &mut self.vals, i: 0, end: self.keys.len() } }
     pub fn keys(&self) -> Each<K> { Each { v: &self.keys, i: 0, end: self.keys.len() } }
@@ -3542,14 +3676,35 @@ impl<K: Debug, V: Debug> Debug for HashMap<K, V> {
     }
 }
 
-pub struct Entry<K, V> { m: &mut HashMap<K, V>, k: K, i: usize }
-impl<K, V> Entry<K, V> {
+pub struct OccupiedEntry<K, V> { m: &mut HashMap<K, V>, i: usize }
+//@name std::collections::hash_map::OccupiedEntry OccupiedEntry
+impl<K, V> OccupiedEntry<K, V> {
+    pub fn key(&self) -> &K { &self.m.keys[self.i] }
+    pub fn get(&self) -> &V { &self.m.vals[self.i] }
+    pub fn get_mut(&mut self) -> &mut V { &mut self.m.vals[self.i] }
+    pub fn into_mut(self) -> &mut V { &mut self.m.vals[self.i] }
+    pub fn insert(&mut self, v: V) -> V { mem__replace(&mut self.m.vals[self.i], v) }
+    pub fn remove(self) -> V { let (_, v) = self.m.cut__(self.i); v }
+    pub fn remove_entry(self) -> (K, V) { self.m.cut__(self.i) }
+}
+pub struct VacantEntry<K, V> { m: &mut HashMap<K, V>, k: K }
+//@name std::collections::hash_map::VacantEntry VacantEntry
+impl<K, V> VacantEntry<K, V> {
     pub fn key(&self) -> &K { &self.k }
-    pub fn or_insert(self, v: V) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add__(k, v, sum) }; &mut m.vals[at] }
-    pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add_entered__(k, f(), sum) }; &mut m.vals[at] }
-    pub fn or_insert_with_key<F: FnMut(&K) -> V>(self, f: F) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); let v = f(&k); m.add_entered__(k, v, sum) }; &mut m.vals[at] }
-    pub fn or_default(self) -> &mut V { let Entry { m, k, i } = self; let at = if i > 0 { i - 1 } else { let sum = k.hash_of__(); m.add__(k, Default::default(), sum) }; &mut m.vals[at] }
-    pub fn and_modify<F: FnMut(&mut V)>(self, f: F) -> Entry<K, V> { if self.i > 0 { f(&mut self.m.vals[self.i - 1]); } self }
+    pub fn into_key(self) -> K { self.k }
+    pub fn insert(self, v: V) -> &mut V { let VacantEntry { m, k } = self; let sum = k.hash_of__(); let at = m.add__(k, v, sum); &mut m.vals[at] }
+    pub fn insert_entry(self, v: V) -> OccupiedEntry<K, V> { let VacantEntry { m, k } = self; let sum = k.hash_of__(); let at = m.add__(k, v, sum); OccupiedEntry { m: m, i: at } }
+}
+pub enum Entry<K, V> { Occupied(OccupiedEntry<K, V>), Vacant(VacantEntry<K, V>) }
+//@name std::collections::hash_map::Entry Entry
+impl<K, V> Entry<K, V> {
+    pub fn key(&self) -> &K { match self { Entry::Occupied(e) => e.key(), Entry::Vacant(e) => e.key() } }
+    pub fn or_insert(self, v: V) -> &mut V { match self { Entry::Occupied(e) => e.into_mut(), Entry::Vacant(e) => e.insert(v) } }
+    pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { match self { Entry::Occupied(e) => e.into_mut(), Entry::Vacant(e) => { let VacantEntry { m, k } = e; let sum = k.hash_of__(); let at = m.add_entered__(k, f(), sum); &mut m.vals[at] } } }
+    pub fn or_insert_with_key<F: FnMut(&K) -> V>(self, f: F) -> &mut V { match self { Entry::Occupied(e) => e.into_mut(), Entry::Vacant(e) => { let VacantEntry { m, k } = e; let sum = k.hash_of__(); let v = f(&k); let at = m.add_entered__(k, v, sum); &mut m.vals[at] } } }
+    pub fn or_default(self) -> &mut V { match self { Entry::Occupied(e) => e.into_mut(), Entry::Vacant(e) => e.insert(Default::default()) } }
+    pub fn and_modify<F: FnMut(&mut V)>(self, f: F) -> Entry<K, V> { match self { Entry::Occupied(mut e) => { f(e.get_mut()); Entry::Occupied(e) } Entry::Vacant(e) => Entry::Vacant(e) } }
+    pub fn insert_entry(self, v: V) -> OccupiedEntry<K, V> { match self { Entry::Occupied(mut e) => { e.insert(v); e } Entry::Vacant(e) => e.insert_entry(v) } }
 }
 
 pub struct Pairs<K, V> { keys: &Vec<K>, vals: &Vec<V>, i: usize, end: usize }
@@ -3677,15 +3832,31 @@ impl<K, V> BTreeMap<K, V> {
     pub fn remove<Q: Sorted__<K>>(&mut self, k: &Q) -> Option<V> { let (there, i) = self.place__(k); if there { let k = self.keys.remove(i); Some(self.vals.remove(i)) } else { None } }
     pub fn remove_entry<Q: Sorted__<K>>(&mut self, k: &Q) -> Option<(K, V)> { let (there, i) = self.place__(k); if there { Some((self.keys.remove(i), self.vals.remove(i))) } else { None } }
     fn add_entered__(&mut self, k: K, v: V, i: usize) { self.keys.insert(i, k); self.vals.insert(i, v); }
-    pub fn entry(&mut self, k: K) -> TreeEntry<K, V> { let (there, i) = self.place__(&k); TreeEntry { m: self, k: k, there: there, i: i } }
+    pub fn entry(&mut self, k: K) -> TreeEntry<K, V> { let (there, i) = self.place__(&k); if there { TreeEntry::Occupied(TreeOccupiedEntry { m: self, i: i }) } else { TreeEntry::Vacant(TreeVacantEntry { m: self, k: k, i: i }) } }
     pub fn between__(&self, from: Option<K>, to: Option<K>, closed: bool) -> (usize, usize) {
+        if let Some(lo) = &from { if let Some(hi) = &to { if lo.after__(hi) == Ordering::Greater { panic!("range start is greater than range end in BTreeMap"); } } }
         let a = match from { Some(k) => { let (_, i) = self.place__(&k); i } None => 0 };
         let b = match to { Some(k) => { let (there, i) = self.place__(&k); if there && closed { i + 1 } else { i } } None => self.keys.len() };
         if a > b { panic!("range start is greater than range end in BTreeMap"); }
         (a, b)
     }
+    pub fn between_bounds__(&self, from: Bound<K>, to: Bound<K>) -> (usize, usize) {
+        match (&from, &to) {
+            (Bound::Included(lo), Bound::Included(hi)) => { if lo.after__(hi) == Ordering::Greater { panic!("range start is greater than range end in BTreeMap"); } }
+            (Bound::Included(lo), Bound::Excluded(hi)) => { if lo.after__(hi) == Ordering::Greater { panic!("range start is greater than range end in BTreeMap"); } }
+            (Bound::Excluded(lo), Bound::Included(hi)) => { if lo.after__(hi) == Ordering::Greater { panic!("range start is greater than range end in BTreeMap"); } }
+            (Bound::Excluded(lo), Bound::Excluded(hi)) => { if lo.after__(hi) != Ordering::Less { panic!("range start and end are equal and excluded in BTreeMap"); } }
+            _ => {}
+        }
+        let a = match from { Bound::Included(k) => { let (_, i) = self.place__(&k); i } Bound::Excluded(k) => { let (there, i) = self.place__(&k); if there { i + 1 } else { i } } Bound::Unbounded => 0 };
+        let b = match to { Bound::Included(k) => { let (there, i) = self.place__(&k); if there { i + 1 } else { i } } Bound::Excluded(k) => { let (_, i) = self.place__(&k); i } Bound::Unbounded => self.keys.len() };
+        if a > b { panic!("range start is greater than range end in BTreeMap"); }
+        (a, b)
+    }
     pub fn range__(&self, from: Option<K>, to: Option<K>, closed: bool) -> Pairs<K, V> { let (a, b) = self.between__(from, to, closed); Pairs { keys: &self.keys, vals: &self.vals, i: a, end: b } }
     pub fn range_mut__(&mut self, from: Option<K>, to: Option<K>, closed: bool) -> PairsMut<K, V> { let (a, b) = self.between__(from, to, closed); PairsMut { keys: &self.keys, vals: &mut self.vals, i: a, end: b } }
+    pub fn range(&self, bounds: (Bound<K>, Bound<K>)) -> Pairs<K, V> { let (from, to) = bounds; let (a, b) = self.between_bounds__(from, to); Pairs { keys: &self.keys, vals: &self.vals, i: a, end: b } }
+    pub fn range_mut(&mut self, bounds: (Bound<K>, Bound<K>)) -> PairsMut<K, V> { let (from, to) = bounds; let (a, b) = self.between_bounds__(from, to); PairsMut { keys: &self.keys, vals: &mut self.vals, i: a, end: b } }
     pub fn first_key_value(&self) -> Option<(&K, &V)> { if self.keys.len() == 0 { None } else { Some((&self.keys[0], &self.vals[0])) } }
     pub fn last_key_value(&self) -> Option<(&K, &V)> { let n = self.keys.len(); if n == 0 { None } else { Some((&self.keys[n - 1], &self.vals[n - 1])) } }
     pub fn pop_first(&mut self) -> Option<(K, V)> { if self.keys.len() == 0 { None } else { Some((self.keys.remove(0), self.vals.remove(0))) } }
@@ -3714,20 +3885,41 @@ impl<K: Debug, V: Debug> Debug for BTreeMap<K, V> {
 }
 impl<K, V> FromIterator<(K, V)> for BTreeMap<K, V> { fn from_iter<I: Iterator<Item = (K, V)>>(it: I) -> BTreeMap<K, V> { let mut m: BTreeMap<K, V> = BTreeMap::new(); let mut it = it; while let Some((k, v)) = it.next() { m.insert(k, v); } m } }
 
-pub struct TreeEntry<K, V> { m: &mut BTreeMap<K, V>, k: K, there: bool, i: usize }
+pub struct TreeOccupiedEntry<K, V> { m: &mut BTreeMap<K, V>, i: usize }
+//@name std::collections::btree_map::OccupiedEntry TreeOccupiedEntry
+impl<K, V> TreeOccupiedEntry<K, V> {
+    pub fn key(&self) -> &K { &self.m.keys[self.i] }
+    pub fn get(&self) -> &V { &self.m.vals[self.i] }
+    pub fn get_mut(&mut self) -> &mut V { &mut self.m.vals[self.i] }
+    pub fn into_mut(self) -> &mut V { &mut self.m.vals[self.i] }
+    pub fn insert(&mut self, v: V) -> V { mem__replace(&mut self.m.vals[self.i], v) }
+    pub fn remove(self) -> V { let _ = self.m.keys.remove(self.i); self.m.vals.remove(self.i) }
+    pub fn remove_entry(self) -> (K, V) { (self.m.keys.remove(self.i), self.m.vals.remove(self.i)) }
+}
+pub struct TreeVacantEntry<K, V> { m: &mut BTreeMap<K, V>, k: K, i: usize }
+//@name std::collections::btree_map::VacantEntry TreeVacantEntry
+impl<K, V> TreeVacantEntry<K, V> {
+    pub fn key(&self) -> &K { &self.k }
+    pub fn into_key(self) -> K { self.k }
+    pub fn insert(self, v: V) -> &mut V { let TreeVacantEntry { m, k, i } = self; m.keys.insert(i, k); m.vals.insert(i, v); &mut m.vals[i] }
+    pub fn insert_entry(self, v: V) -> TreeOccupiedEntry<K, V> { let TreeVacantEntry { m, k, i } = self; m.keys.insert(i, k); m.vals.insert(i, v); TreeOccupiedEntry { m: m, i: i } }
+}
+pub enum TreeEntry<K, V> { Occupied(TreeOccupiedEntry<K, V>), Vacant(TreeVacantEntry<K, V>) }
 //@name std::collections::btree_map::Entry TreeEntry
 impl<K, V> TreeEntry<K, V> {
-    pub fn key(&self) -> &K { &self.k }
-    pub fn or_insert(self, v: V) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.keys.insert(i, k); m.vals.insert(i, v); } &mut m.vals[i] }
-    pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.add_entered__(k, f(), i); } &mut m.vals[i] }
-    pub fn or_insert_with_key<F: FnMut(&K) -> V>(self, f: F) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { let v = f(&k); m.add_entered__(k, v, i); } &mut m.vals[i] }
-    pub fn or_default(self) -> &mut V { let TreeEntry { m, k, there, i } = self; if !there { m.keys.insert(i, k); m.vals.insert(i, Default::default()); } &mut m.vals[i] }
-    pub fn and_modify<F: FnMut(&mut V)>(self, f: F) -> TreeEntry<K, V> { if self.there { f(&mut self.m.vals[self.i]); } self }
+    pub fn key(&self) -> &K { match self { TreeEntry::Occupied(e) => e.key(), TreeEntry::Vacant(e) => e.key() } }
+    pub fn or_insert(self, v: V) -> &mut V { match self { TreeEntry::Occupied(e) => e.into_mut(), TreeEntry::Vacant(e) => e.insert(v) } }
+    pub fn or_insert_with<F: FnMut() -> V>(self, f: F) -> &mut V { match self { TreeEntry::Occupied(e) => e.into_mut(), TreeEntry::Vacant(e) => { let TreeVacantEntry { m, k, i } = e; m.add_entered__(k, f(), i); &mut m.vals[i] } } }
+    pub fn or_insert_with_key<F: FnMut(&K) -> V>(self, f: F) -> &mut V { match self { TreeEntry::Occupied(e) => e.into_mut(), TreeEntry::Vacant(e) => { let TreeVacantEntry { m, k, i } = e; let v = f(&k); m.add_entered__(k, v, i); &mut m.vals[i] } } }
+    pub fn or_default(self) -> &mut V { match self { TreeEntry::Occupied(e) => e.into_mut(), TreeEntry::Vacant(e) => e.insert(Default::default()) } }
+    pub fn and_modify<F: FnMut(&mut V)>(self, f: F) -> TreeEntry<K, V> { match self { TreeEntry::Occupied(mut e) => { f(e.get_mut()); TreeEntry::Occupied(e) } TreeEntry::Vacant(e) => TreeEntry::Vacant(e) } }
+    pub fn insert_entry(self, v: V) -> TreeOccupiedEntry<K, V> { match self { TreeEntry::Occupied(mut e) => { e.insert(v); e } TreeEntry::Vacant(e) => e.insert_entry(v) } }
 }
 
 pub struct BTreeSet<T> { m: BTreeMap<T, bool> }
 impl<T> BTreeSet<T> {
     pub fn range__(&self, from: Option<T>, to: Option<T>, closed: bool) -> Each<T> { let (a, b) = self.m.between__(from, to, closed); Each { v: &self.m.keys, i: a, end: b } }
+    pub fn range(&self, bounds: (Bound<T>, Bound<T>)) -> Each<T> { let (from, to) = bounds; let (a, b) = self.m.between_bounds__(from, to); Each { v: &self.m.keys, i: a, end: b } }
     pub fn new() -> BTreeSet<T> { BTreeSet { m: BTreeMap::new() } }
     pub fn from(it: Vec<T>) -> BTreeSet<T> { let mut s: BTreeSet<T> = BTreeSet::new(); for x in it { s.insert(x); } s }
     pub fn len(&self) -> usize { self.m.len() }

@@ -1,0 +1,17 @@
+sip_sum: 52
+stdin_bytes: 256
+fs_exists: true
+env_var: Some("slice_ok")
+cmd_out: hello_slice
+rem_ok: -1 0
+rem128_ok: -1 0
+exec_err: true
+env_after_exec: Some("slice_ok")
+dur_max_0: 18446744073709551616s
+dur_max_2: 18446744073709551616.00s
+dur_max_half: 18446744073709551616s
+dur_max_even: 18446744073709551614s
+dur_prec_25: 1.0000000000000000000000000s
+dur_prec_30: 1.123456789000000000000000000000s
+edge: true true false
+pushed: hi

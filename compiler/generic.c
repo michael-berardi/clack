@@ -854,6 +854,7 @@ static bool is_plain(G *g, Env *v) { T *in = v && v->plain ? plain(v->type) : NU
 static T *local(G *g, const char *n) { Env *v = variable(g, n); return v ? v->type : NULL; }
 /* What a value stands for that is a Box or one of the library's own that work as it does: `v[0]` in it. */
 static T *pointer_to(G *g, T *t) { t = resolve(t); if (box_of(t)) return box_of(t); Item *it = type_item(g, t); return it && it->is_pointer && t->arg_count ? resolve(t->args[0]) : NULL; }
+static bool read_only_pointer(G *g, T *t) { Item *it = type_item(g, resolve(t)); return it && it->is_read_only; }
 static bool has_dyn(T *t) {
     t = resolve(t);
     if (!t) return false;
@@ -1002,7 +1003,7 @@ static void coerce(G *g, Expr *e, T *got, T *want) {
             now->unwritten = of->kind == EXPR_UNARY && of->op == TOK_AMP; T *to = use_found(g, now, &f, 1, NULL, DO_METHOD); now->known = to; *e = *now; coerce(g, e, to, want); g->went = want; return;
         }
     }
-    if (want->kind == TY_REF && got->kind == TY_REF && pointer_to(g, got->inner) && !is_open(resolve(want->inner)) && !pointer_to(g, want->inner)) {
+    if (want->kind == TY_REF && got->kind == TY_REF && pointer_to(g, got->inner) && !(want->is_mut && read_only_pointer(g, got->inner)) && !is_open(resolve(want->inner)) && !pointer_to(g, want->inner)) {
         T *in = pointer_to(g, got->inner);
         if (try_unify(g, in, want->inner)) { struct Site *s = site(g, e); s->from = got; s->to = want; g->went = want; return; }
     }
@@ -1486,6 +1487,8 @@ static T *indexed(G *g, Expr *e, T *of) {
 /* A place that is written to, or lent as `&mut`: on the way there `index` becomes `index_mut`, and `deref` becomes `deref_mut`. */
 static void to_change(G *g, Expr *e) {
     while (e && (e->kind == EXPR_FIELD || e->kind == EXPR_INDEX || (e->kind == EXPR_UNARY && e->op == TOK_STAR))) {
+        if (e->kind == EXPR_FIELD && e->in_pointer && e->lhs && read_only_pointer(g, plain(e->lhs->known))) {
+            error(g, e->span, "CL3008", fmt(g, "`%s` does not implement `DerefMut`, so this cannot be changed through it", shown(g, plain(e->lhs->known))), NULL); return; }
         Expr *in = e->kind == EXPR_UNARY ? operand(e) : e->lhs ? e->lhs : e->callee;
         struct Site *s = in ? in->site : NULL; const char *n = in && in->kind == EXPR_METHOD_CALL && s && s->what == DO_METHOD ? name_of(in) : NULL;
         bool index = n && eq(n, "index"); const char *m = index ? "index_mut" : "deref_mut", *trait = index ? "IndexMut" : "DerefMut";
@@ -1800,7 +1803,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
     }
     if (count == 2 && IS("scan")) { t = infer(g, a[0], NULL); T *one = open(g, NULL); with(g, a[1], ref(g, t, true), item, maybe(g, one)); return vec(g, one); }
     if (count == 2 && IS("binary_search_by_key") && element(base)) { T *key = open(g, NULL); infer(g, a[0], ref(g, key, false)); try_unify(g, resolve(a[0]->known), ref(g, key, false)); with(g, a[1], lent(g, own), NULL, key); return named(g, "Result", 2, size, size); }
-    if (count == 2 && IS("fold")) { t = infer(g, a[0], want); return with(g, a[1], t, item, t); }
+    if (count == 2 && (IS("fold") || IS("rfold"))) { t = infer(g, a[0], want); return with(g, a[1], t, item, t); }
     if (count == 2 && IS("try_fold")) { t = infer(g, a[0], NULL); t = with(g, a[1], t, item, want); if (!e->want && !e->targ_count && t) { e->want = t; ADD(g->late, g->late_count, &e->want); } return t; }
 #undef IS
     return NULL;
@@ -2023,6 +2026,7 @@ static T *method_on(G *g, Expr *e, T *on, T *want, bool *done) {
             if (e->callee == was) e->callee = now;
             if (e->lhs == was) e->lhs = now;
         }
+        if (opened && !is_open(base) && (find_method(g, base, n, NULL, &f) ? changes_it(&f, n) : !type_item(g, base) && clack_mutates_receiver(n))) to_change(g, callee(e));
         if (box_of(base) && box_of(base)->kind == TY_DYN && (!would_find(g, base, n, NULL, &f) || (f.fn->span.file_id == g->library_file && !whole_box(&f) && would_find(g, box_of(base), n, NULL, &f)))) base = box_of(base);
     }
     if (base->kind == TY_DYN && resolve(on)->kind != TY_REF && box_of(on) && !eq(n, "wait__") && find_method(g, base, n, named(g, "Iterator", 0, NULL, NULL), &f) && f.trait && eq(f.trait->name, "Iterator") && f.fn->span.file_id == g->library_file && f.fn->param_count && (f.fn->generic_count || !f.fn->params[0].self_ref)) {
