@@ -286,11 +286,11 @@ static int file_of(const Index *x,const char *path) { for (int i=0;i<x->files.n;
 static bool look_at(const char *path,Filed *f) {
     struct stat st; if (stat(path,&st)) return false;
 #ifdef __APPLE__
-    f->mtime=(int64_t)st.st_mtimespec.tv_sec*1000000000+st.st_mtimespec.tv_nsec;
+    f->mtime=(int64_t)st.st_ctimespec.tv_sec*1000000000+st.st_ctimespec.tv_nsec;  /* of any change: the other one can be set back */
 #elif defined(_WIN32)
     f->mtime=(int64_t)st.st_mtime*1000000000;
 #else
-    f->mtime=(int64_t)st.st_mtim.tv_sec*1000000000+st.st_mtim.tv_nsec;
+    f->mtime=(int64_t)st.st_ctim.tv_sec*1000000000+st.st_ctim.tv_nsec;
 #endif
     f->size=(int64_t)st.st_size; f->inode=(int64_t)st.st_ino; return true;
 }
@@ -842,7 +842,7 @@ bool clack_slice_end(const DiagList *d,const SourceSet *ss) {
 }
 int clack_slice_checked(int *all) {
     int n=0; for (int i=0;checked && i<now.entries.n;i++) n+=checked[i] && now.entries.v[i].kind==E_FN;
-    *all=(int)now.h.functions; return n;
+    *all=(int)(checked?now.h.functions:was.h.functions?was.h.functions:now.h.functions); return n;
 }
 void clack_slice_stop(void) {
     index_free(&was); index_free(&now); clack_slice=SLICE_OFF; broken=false;
