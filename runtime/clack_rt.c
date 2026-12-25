@@ -3967,6 +3967,9 @@ bool clack_fs_remove_file(ClackString path, ClackString *err_out) {
     return ok || fs_error(err_out, "remove file", path);
 }
 
+#ifdef __linux__
+int mkostemp(char *name, int how);  /* its headers have it only where _GNU_SOURCE is asked for */
+#endif
 bool clack_fs_write_atomic(ClackString path, ClackString content, ClackString *err_out) {
     if (!path_ok(path)) return fs_error(err_out, "atomic write", path);
     ClackString dir = clack_path_parent(path);
