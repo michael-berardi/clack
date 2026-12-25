@@ -135,6 +135,8 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - A build was answered from the cache after a file read by `include_str!` had changed.
 - Two functions with a `use std::{..}` each were refused when the two lists ended alike.
 - `clack cache gc` during a build could take away the runtime that the build was about to link (`no such file or directory: ..libclack_rt.a`). It waits for the builds that use the cache now, and leaves the programs that `clack run` has started.
+- `datetime::parse` no longer panics when a non-ASCII month or weekday name splits a UTF-8 character; it returns `Err`.
+- `datetime::from_unix_ms` no longer overflows on `i64::MIN`; `datetime::parse` supports `%R`, signed `%Y` years and records parsed time-component flags while rejecting `Z` for `%z`/`%:z`; `datetime` pads negative years to 4 digits and rounds sub-minute offsets to the nearest minute in RFC 3339 and `%z`/`%:z`.
 
 ## v0.6.2 (2026-12-23)
 
