@@ -33,7 +33,7 @@ export PATH="$HOME/.local/bin:$PATH"
 clack doctor
 ```
 
-macOS and Linux on arm64 are tested, and programs for Windows in Wine. [More about installing](docs/guide.md#install)
+macOS on Apple silicon, Linux on arm64 and x86-64, and programs for Windows 11 are tested. [More about installing](docs/guide.md#install)
 
 ## Your first program
 

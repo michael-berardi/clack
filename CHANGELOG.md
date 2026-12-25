@@ -1,11 +1,13 @@
 # Changelog
 
-## Unreleased
+## v0.9.0 (2026-12-25)
+
+Clack makes programs for Windows, runs on Linux on x86-64 and with musl, and has faster loops.
 
 **Loops over lists are faster, with every check that can fail still made.** The [benchmark of the Rattle project](docs/RATTLE_COMPARISON.md) that sorts a million pixels takes 15 to 19% fewer cycles than with 0.8.0, the radix sort of Clack's own suite 4%.
 
 ### New
-- **Programs for Windows on x86-64.** `clack build --target x86_64-pc-windows-gnu` makes a `.exe` that needs no other files, on a Mac or Linux with mingw-w64. Files, paths, processes, threads, tasks, sockets, the console and `std::http` answer as Rust's do on Windows. 774 of the test programs run in Wine. [How to](docs/guide.md#programs-for-windows-and-linux)
+- **Programs for Windows on x86-64.** `clack build --target x86_64-pc-windows-gnu` makes a `.exe` that needs no other files, on a Mac or Linux with mingw-w64. Files, paths, processes, threads, tasks, sockets, the console and `std::http` answer as Rust's do on Windows. 781 test programs run on Windows 11 for Arm, which translates them, and in Wine. [How to](docs/guide.md#programs-for-windows-and-linux)
 - **`clack.exe`** builds, runs and tests programs on Windows with a GCC that uses UCRT, and downloads packages. The language server does not run there.
 - **Keys for one system in `clack.toml`:** `macos_`, `linux_` or `windows_` before `c_sources`, `c_flags`, `link_libs`, `pkg_config` and `frameworks`.
 - `CLACK_RUNNER` starts programs that are built for another system, for `clack run` and `clack test`.

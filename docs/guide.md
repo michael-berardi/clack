@@ -18,7 +18,7 @@ clack doctor
 
 - **macOS on Apple silicon:** [Releases](https://github.com/michael-berardi/clack/releases) also has a built archive with checksums. It is not notarized by Apple.
 - **Linux:** programs that use `std::http` also need the libcurl development package.
-- **Windows on x86-64:** you need a GCC that uses UCRT and has winpthreads, for example [WinLibs](https://winlibs.com) or MSYS2's UCRT64, with its `bin` in `PATH`. `.\build.ps1` builds `build\clack.exe`. On a Mac or Linux with mingw-w64, `CC=x86_64-w64-mingw32-gcc ./build.sh` builds the same. All of this is tested in Wine with GCC 16, not yet on a PC with Windows. The language server does not run there.
+- **Windows on x86-64:** you need a GCC that uses UCRT and has winpthreads, for example [WinLibs](https://winlibs.com) or MSYS2's UCRT64, with its `bin` in `PATH`. `.\build.ps1` builds `build\clack.exe`. On a Mac or Linux with mingw-w64, `CC=x86_64-w64-mingw32-gcc ./build.sh` builds the same. The compiler itself is tested in Wine with GCC 16, the programs it makes on Windows 11, too. The language server does not run there.
 
 ## Your first program
 
@@ -410,7 +410,7 @@ macos_frameworks = ["Security"]
 
 **Included:** a [package manager](packages.md), a formatter, a test runner, a shared build cache, and a standard library with files, processes, HTTP, sockets, threads, JSON, SHA-256, regular expressions and math. Clack can call C, and can build libraries that C and Python load.
 
-**Tested:** macOS and Linux on arm64. Other targets are in the compiler but are not tested for each release.
+**Tested:** macOS on Apple silicon, Linux on arm64 and x86-64, and programs for Windows on x86-64. The Windows 11 they run on is that for Arm, which translates them. Other targets are in the compiler but are not tested for each release.
 
 **Not there yet:**
 
