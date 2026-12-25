@@ -42,8 +42,8 @@ fn main() {
     println!("{} {} {}", std::mem::size_of::<libc::sockaddr_un>() == if cfg!(target_os = "macos") { 106 } else { 110 }, std::mem::size_of::<Pair>(), std::mem::size_of::<libc::dirent>() == if cfg!(target_os = "macos") { 1048 } else { 280 });
     let dir = std::env::temp_dir().join(format!("lcs-{}", std::process::id())); std::fs::create_dir_all(&dir).unwrap(); let at = dir.join("s");
     let l = std::os::unix::net::UnixListener::bind(&at).unwrap();
-    let t = std::thread::spawn(move || { let (mut s, _) = l.accept().unwrap(); s.write_all(b"hello").unwrap(); });
-    let (mut s, pid) = connect(&at).unwrap(); let mut got = String::new(); s.read_to_string(&mut got).unwrap(); t.join().unwrap();
+    let t = std::thread::spawn(move || { let (mut s, _) = l.accept().unwrap(); s.read_exact(&mut [0u8; 1]).unwrap(); /* not gone before it was asked who it is */ s.write_all(b"hello").unwrap(); });
+    let (mut s, pid) = connect(&at).unwrap(); s.write_all(b"?").unwrap(); let mut got = String::new(); s.read_to_string(&mut got).unwrap(); t.join().unwrap();
     println!("{} {}", got, pid == std::process::id() as i32 || cfg!(target_os = "linux"));
     println!("{}", connect(&dir.join("none")).is_none()); println!("{}", connect(&dir.join("x".repeat(200))).is_none());
     println!("{:?}", Entries::open(dir.to_str().unwrap()).collect::<Vec<_>>());

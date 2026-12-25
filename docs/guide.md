@@ -193,6 +193,7 @@ The same on Linux, in Debian 13 on that Mac:
 - Medians of 11 runs on the same Mac, with the release settings of each language. Every program has to print the same in all languages.
 - Clack is the fastest in 18 of the 22. C is ahead in four: by 1 and 3% in two, and by 10 and 33% in the last two rows. There C does a multiplication and an addition as one step, which rounds once. Clack rounds after each, as Rust does, so that a program gives the same result everywhere. `a.mul_add(b, c)` is the one-step form.
 - Matrices, Mandelbrot and orbits were measured with Clack 0.6.2 on a busier Mac, in all five languages, so compare them within their row. Clack 0.6.2 makes the other 19 programs byte for byte as 0.6.1 did, and their times are from 0.6.0.
+- Clack 0.7.0 was compared with 0.6.2 on these 22 programs by the instructions they execute, on a busy Mac. All print the same. 20 are within 1.3%, reading a file line by line takes 3% more, and splitting texts takes 21% more instructions with 38% less memory. A one-line program builds from nothing in the same time as with 0.6.2.
 - C and Rust have no JSON in their own library, so they are left out there. Their SHA-256, and the maps in C, are written out in the program.
 - Speed is not memory: `sort` in Clack's library uses up to 2.6 times the memory of the leanest language here. The raw results have both.
 

@@ -1676,7 +1676,6 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
     }
     if (is(base, "bool") && count == 1 && IS("then")) { T *w = plain(want); return maybe(g, with(g, a[0], NULL, NULL, is(w, "Option") && w->arg_count ? w->args[0] : NULL)); }
     if (is(base, "bool") && count == 1 && IS("then_some")) { T *w = plain(want); t = is(w, "Option") && w->arg_count ? w->args[0] : NULL; if (t) { give(g, a[0], t); return maybe(g, t); } return maybe(g, infer(g, a[0], NULL)); }
-    if (is(base, "Json") && IS("as_str") && !count) return maybe(g, ref(g, simple(g, "str"), false));  /* a part of what is there: it may be used twice */
     if (is(base, "String") || is(base, "str")) {
         static const struct { const char *names; int of; } gives[] = {{" split_whitespace splitn rsplitn rsplit split_terminator split_inclusive split_ascii_whitespace split lines ", 1}, {" split_once rsplit_once split_at ", 2},
             {" trim trim_start trim_end trim_matches trim_start_matches trim_end_matches ", 7}, {" repeat replacen to_ascii_lowercase to_ascii_uppercase to_owned as_str ", 3}, {" strip_prefix strip_suffix ", 4}, {" char_indices ", 5}, {" eq_ignore_ascii_case is_char_boundary is_ascii ", 6}};
@@ -2311,6 +2310,17 @@ static void first(G *g, Expr *e, T *t) {
 /* `text.find("=")`, and that as a number: the position, or -1. */
 static bool found_text(Expr *e) { return clack_is_find(e) && text(plain(callee(e)->known)); }
 static T *position(G *g, Expr *e) { return e->known = named(g, "i64", 0, NULL, NULL); }
+/* The same for the value of an `if` or a block. */
+static bool found_in(Expr *e) {
+    if (!e) return false;
+    if (e->kind == EXPR_BLOCK) return found_in(e->tail_expr);
+    if (e->kind == EXPR_IF) return e->else_branch && found_in(e->then_branch) && found_in(e->else_branch);
+    return found_text(e);
+}
+static T *position_in(G *g, Expr *e) {
+    if (e->kind == EXPR_BLOCK) position_in(g, e->tail_expr); else if (e->kind == EXPR_IF) { position_in(g, e->then_branch); position_in(g, e->else_branch); }
+    return position(g, e);
+}
 /* Whether a path, or another type that is a text to the later stages, is part of this one. */
 static bool has_paths(G *g, T *t, int depth) {
     t = resolve(t); if (!t || depth > 8) return false;
@@ -2345,7 +2355,7 @@ static T *binary(G *g, Expr *e, T *want) {
     }
     T *a = infer(g, e->lhs, compare || assign || !want || !number(resolve(want)) ? NULL : want);
     if (assign) to_change(g, e->lhs);
-    if (found_text(e->lhs)) { T *r = resolve(infer(g, e->rhs, NULL)); if (number(r) && !found_text(e->rhs)) a = position(g, e->lhs); }
+    if (found_text(e->lhs)) { T *r = resolve(infer(g, e->rhs, NULL)); if (found_text(e->rhs)) r = position(g, e->rhs); if (number(r)) a = position(g, e->lhs); }  /* of two positions either way: -1 comes first, as None does */
     T *l = plain(a), *b;
     if (e->op == TOK_EQ && assign) { give(g, e->rhs, a); first(g, e, a); return unit(g); }
     const char *trait = NULL, *m = operator_method(e->op, &trait); Found f;
@@ -3323,6 +3333,7 @@ static T *infer_any(G *g, Expr *e, T *want) {
         infer(g, e->cond, named(g, "bool", 0, NULL, NULL));
         if (!e->else_branch) { infer(g, e->then_branch, NULL); return unit(g); }
         a = give(g, e->then_branch, want); b = infer(g, e->else_branch, want ? want : ends(e->then_branch) || lent_number(a) || lent_text(a) ? NULL : a);
+        if (!want && found_in(e->then_branch) && number(resolve(b)) && !found_in(e->else_branch)) a = position_in(g, e->then_branch);
         if (want) coerce(g, e->else_branch, b, want);
         if (ends(e->then_branch)) return want ? want : b;
         if (!want && !ends(e->else_branch)) { if (lent_text(a) && lent_text(b)) return same(g, a, b) ? a : ref(g, named(g, "str", 0, NULL, NULL), false); meet(g, b, a); a = level(g, (Expr *[]){e->then_branch, e->else_branch}, (T *[]){a, b}, 2, a); }

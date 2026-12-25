@@ -13,7 +13,10 @@ fn main() {
     let v = std::json::parse("\"abc\"").unwrap();
     let app = first(v.clone());
     println!("{}|{}", app.name, app.version);
+    println!("{} {}", plain(v.clone(), true), plain(v.clone(), false));
     let a = v.as_str().unwrap(); let b = a; let d = a; println!("{a}{b}{d}");
     let a = v.as_str().expect("text"); let b = a; let d = a; println!("{a}{b}{d}");
     let a = v.as_str().unwrap_or_default(); let b = a; let d = a; println!("{a}{b}{d}");
 }
+// Programs from before `Option<&str>` use the text without taking it out.
+fn plain(v: Json, other: bool) -> String { let t = if other { v.as_str() } else { String::new() }; t + "!" }

@@ -264,6 +264,7 @@ static void hold(int64_t id);
 static void let_go(int64_t id);
 static void leave_turn(void);
 void clack_mutex_lock(int64_t id) {
+    if (!id) return;  /* no mutex: programs give 0 where nothing else runs */
     Mutex *m = (Mutex *)acquire(id, MUTEX, false);
     if (!m) clack_panic("mutex lock on an invalid or dropped mutex", __FILE__, __LINE__);
     int failed = pthread_mutex_trylock(&m->lock);

@@ -2153,6 +2153,14 @@ static Expr *lent_later(Lower *l,Expr *e) {
     ref->kind=EXPR_UNARY; ref->op=TOK_AMP; ref->rhs=place; ref->span=first->span; ref->resolved_type="&_";
     return ref;
 }
+/* `json.as_str().unwrap_or("")`: a part of what is there, which may be used twice, and not a text of its own. The type checker leaves the type
+ * open, because older programs use `json.as_str()` as the text itself. */
+static bool one_of_these(const char *n,const char *const *all);
+static bool looked_at(const Expr *e) {
+    static const char *const out[]={"unwrap","expect","unwrap_or",NULL};
+    while (e && e->kind==EXPR_METHOD_CALL && one_of_these(e->method_name,out)) e=e->callee?e->callee:e->lhs;
+    return e && e->kind==EXPR_METHOD_CALL && eq(e->method_name,"as_str") && !e->arg_count;
+}
 static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     bool method=e->kind==EXPR_METHOD_CALL;
     Expr *target=e->callee?e->callee:e->lhs;
@@ -2330,7 +2338,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     if (known && !known->generic_count) { if (known->ret_type && complete(known->ret_type)) typed(l,dst,known->ret_type); }
     else if (method && library) {
         TypeExpr *r=library_result(l,full_type(l,args[0]),n);
-        const TypeExpr *said=!r || (hole(r,LIBRARY) && !r->text)?found_out(e->known):NULL;
+        const TypeExpr *said=(!r || (hole(r,LIBRARY) && !r->text)) && !looked_at(e)?found_out(e->known):NULL;
         if (said && said->kind==TY_NAMED && eq(said->name,"String")) r=new_type(l,TY_NAMED,"String",NULL);  /* `s.to_uppercase()`: a text of its own, that parts are cut from */
         if (e->wants_place && e->lends==LENDS_PLACE && r && eq(r->name,"Option") && r->arg_count && r->args[0]->kind!=TY_REF) r=container_of(l,"Option",new_type(l,TY_REF,NULL,r->args[0]),NULL);
         typed(l,dst,r);
@@ -3657,6 +3665,7 @@ static bool emptied(Borrow *bc,Place *p,int id) {
 #include "mir_show.h"
 static bool lent_part(const TypeExpr *t);
 static bool copied_text(const Expr *e);
+static bool cut_of_new(Expr *e);
 static bool copies_ref(Lower *l,Expr *e);
 static bool only_str(const TypeExpr *t);
 static bool hands_on(Lower *l,const MirInst *in,int from);
@@ -3807,7 +3816,7 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
                 value.loans=of>is?given[0].loans:given[0].held;
             } else if (constructor(bc->l,in->expr_ref,in->str_val) || may_hold_ref)
                 value.loans=in->expr_ref->kind==EXPR_METHOD_CALL && in->expr_ref->lends && lends_element(in->str_val)?for_reading(bc,payload):payload;
-            else if (given_count && given[0].receiver && library_method(bc->l,in->expr_ref,in->str_val) && !makes_new(in->str_val) &&
+            else if (given_count && given[0].receiver && library_method(bc->l,in->expr_ref,in->str_val) && !makes_new(in->str_val) && !cut_of_new(in->expr_ref) &&
                      text_refs(bc->l->s,result->type_name,true)) {
                 /* What was inside the receiver is now in the result: `o.unwrap()`, `v.pop()`, `m.get(k)`. */
                 value.loans=given[0].held;

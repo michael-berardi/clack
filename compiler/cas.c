@@ -21,6 +21,7 @@
 #define rmdir _rmdir
 #else
 #include <unistd.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include <sys/wait.h>
@@ -231,14 +232,20 @@ void clack_spawn_all(const char *const *const *args, int n, StrBuf *said, int *s
         }
         status[done] = 127;
         if (pids[done] < 0) { if (from[done]) close(from[done]); continue; }
+        /* What all of them print is taken as it comes: one that fills its pipe would wait until it is its turn. */
         char buf[8192];
-        for (;;) {
-            ssize_t got = read(from[done], buf, sizeof(buf));
-            if (got < 0 && errno == EINTR) continue;
-            if (got <= 0) break;
-            sb_push_len(&said[done], buf, (size_t)got);
+        while (from[done] > 0) {
+            struct pollfd wait[64];
+            int which[64], k = 0;
+            for (int i = done; i < begun; ++i) if (pids[i] > 0 && from[i] > 0) { wait[k] = (struct pollfd){ .fd = from[i], .events = POLLIN }; which[k++] = i; }
+            if (poll(wait, (nfds_t)k, -1) < 0) { if (errno == EINTR) continue; break; }
+            for (int j = 0; j < k; ++j) if (wait[j].revents) {
+                ssize_t got = read(wait[j].fd, buf, sizeof(buf));
+                if (got < 0 && errno == EINTR) continue;
+                if (got > 0) sb_push_len(&said[which[j]], buf, (size_t)got);
+                else { close(wait[j].fd); from[which[j]] = 0; }
+            }
         }
-        close(from[done]);
         int how;
         while (waitpid(pids[done], &how, 0) < 0) if (errno != EINTR) { how = 127 << 8; break; }
         status[done] = WIFEXITED(how) ? WEXITSTATUS(how) : 128 + WTERMSIG(how);

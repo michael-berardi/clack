@@ -140,6 +140,12 @@ static bool cuts(Views *v,Expr *e) {
 }
 /* `s.slice(a, b)` by that name is not from Rust: it has always been a text of its own, while s goes on to be changed. */
 static bool new_text(Expr *e) { return e->kind==EXPR_METHOD_CALL && !e->of_range && eq(name(e),"slice"); }
+/* `s.slice(a, b).trim()` or `s.trim().slice(a, b)`, kept: a text of its own too. */
+static bool cut_of_new(Expr *e) {
+    if (e->text==TEXT_VIEW) return false;
+    for (;e && e->kind==EXPR_METHOD_CALL && (new_text(e) || (clack_trims(name(e)) && !e->arg_count));e=e->callee?e->callee:e->lhs) if (new_text(e)) return true;
+    return false;
+}
 static Item *called_fn(Views *v,Expr *e) {
     Expr *on=e->callee?e->callee:e->lhs; const char *of;
     if (e->kind==EXPR_METHOD_CALL) return method_of(v->l,said(v->l,on),name(e));
@@ -678,7 +684,7 @@ static void parts_of(Lower *l) {
                 else if (in->op==MIR_CALL) {
                     if (in->dst>=0 && e && e->text==TEXT_VIEW && !l->f->locals[in->dst].parts && gives_list(e) && library_method(l,e,in->str_val)) l->f->locals[in->dst].full=list_of_views(l);
                     if (any && into>=0 && (eq(in->str_val,"push") || eq(in->str_val,"insert")) && library_method(l,e,in->str_val)) has_parts(l,into,false,&more);  /* `v.push(part)` */
-                    if (e && (e->text==TEXT_VIEW || (e->text==TEXT_SAME && !copied_text(e->callee?e->callee:e->lhs)) || (any && !copied_text(e) && (constructor(l,e,in->str_val) || hands_on(l,in,-1))))) has_parts(l,in->dst,e->text==TEXT_VIEW && !e->means && (eq(in->str_val,"slice") || clack_trims(in->str_val) || eq(in->str_val,"as_str")),&more);
+                    if (e && (e->text==TEXT_VIEW || (e->text==TEXT_SAME && !copied_text(e->callee?e->callee:e->lhs)) || (any && !copied_text(e) && !cut_of_new(e) && (constructor(l,e,in->str_val) || hands_on(l,in,-1))))) has_parts(l,in->dst,e->text==TEXT_VIEW && !e->means && (eq(in->str_val,"slice") || clack_trims(in->str_val) || eq(in->str_val,"as_str")),&more);
                     any=false;
                 } else if (in->op==MIR_NOP && eq(in->str_val,"aggregate")) { if (any && e && e->kind==EXPR_TUPLE) { tell_tuple(l,b,j); has_parts(l,in->dst,false,&more); } any=false; }
             }

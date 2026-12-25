@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.7.0 (2026-12-24)
 
 This release reads much more Rust: closures, type parameters and traits, `async`, typed JSON, macros and the standard library under its own names. It also refuses some programs that 0.6.2 accepted and ran wrongly.
 
@@ -23,6 +23,10 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - A part of a text or list (`&s[1..]`, `s.trim()`, `&v[a..b]`, `v.chunks(2)`, `v.split_at(1)`) is that part of the original, as in Rust: nothing is copied, and the original cannot be changed while the part is used.
 - `v.iter_mut().max()`, `min`, `max_by`, `min_by`, `reduce` and `last` give the element itself, to be changed where it is. What was changed was a copy.
 - A value with a `drop` that goes into a list, a tuple or a case is moved there. In some programs a copy went in, and what was sent through it was lost.
+- `VecDeque::drain(..n)` costs what it takes, not what stays in the queue. A new list starts with the room it has in Rust.
+- Comparing and sorting paths passes over what they have in common. Sorting 200,000 paths deep in one folder takes 0.20 s; it took 0.44 s.
+- A long program compiled in parts can no longer wait for ever when the C compiler prints a lot.
+- The tables of letters are a third of their size: a program that uses text by its characters is up to 25 KB smaller.
 
 ### Tests
 - **A test program takes Rust's arguments:** `clack test -- name`, `--exact`, `--skip`, `--ignored`, `--include-ignored`, `--list` and `--nocapture`. They were ignored, and every test ran.
@@ -180,7 +184,7 @@ This release reads much more Rust: closures, type parameters and traits, `async`
 - `TcpStream` and `UnixStream` `set_read_timeout` and `set_write_timeout` reject `Some(Duration::ZERO)` with `InvalidInput` and saturate large durations, as in Rust.
 - `std::thread::Builder::spawn` sets the thread name before returning, so `handle.thread().name()` sees it at once.
 - `std::http`: `save_to` marks its temporary file `FD_CLOEXEC`, `query` inserts before `#fragment`, duplicate response headers are preserved, raw `POST` no longer injects `application/x-www-form-urlencoded`, empty `PUT` sends `Content-Length: 0`, and `303 See Other` rewrites `PUT`, `PATCH` and `DELETE` to `GET`.
-- `broadcast::Receiver::recv` and `watch::Receiver::borrow` now call a user-defined `impl Clone`; low-level `sync::mutex_lock` panics on re-entrant deadlock instead of returning unlocked.
+- `broadcast::Receiver::recv` and `watch::Receiver::borrow` now call a user-defined `impl Clone`; low-level `sync::mutex_lock` stops the program for a mutex that was dropped or that this thread already holds, instead of returning unlocked. The number 0 still means no mutex.
 - `tokio::time::Interval::tick()` no longer advances its schedule when cancelled in `timeout` or `select!`.
 - `tokio::runtime::Runtime` tracks tasks spawned on it and cancels them on `drop`, `shutdown_background` and `shutdown_timeout`.
 - `library/pty` can open a master/slave pair that keeps the slave descriptor open, passes custom `argv[0]`, preserves pixel dimensions and reports OS errno codes.
