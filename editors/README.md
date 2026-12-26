@@ -7,7 +7,7 @@ You get errors, borrow checks and unproved promises as you type, for the whole p
 **VS Code** (and editors built on it): the extension is in `vscode/`. It uses Microsoft's language client.
 
 ```sh
-cd editors/vscode && npm install && npx @vscode/vsce package --allow-missing-repository && code --install-extension clack-0.1.0.vsix
+cd editors/vscode && npm install && npx @vscode/vsce package --allow-missing-repository && code --install-extension clack-*.vsix
 ```
 
 If `clack` is not in the `PATH` of VS Code, set `clack.path`.
