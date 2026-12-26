@@ -1,21 +1,31 @@
-"""Inside the place that has wine: runs each program in a folder and compares what it prints. See run.sh."""
+"""Runs each compiled Windows program in a folder (via PicoSoft by default, or wine) and compares what it prints. See run.sh."""
 import concurrent.futures, os, pathlib, shutil, subprocess, sys, tempfile
 
 root, exes, jobs = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), int(sys.argv[3])
+RUNNER = os.environ.get('CLACK_WIN_RUNNER', 'picosoft' if shutil.which('picosoft') else 'wine')
 STDIN = {'runtime_rust': b'a' * 256}
 # Windows's own words for what wine says shorter.
 WORDS = {'File not found.': 'The system cannot find the file specified.', 'Path not found.': 'The system cannot find the path specified.',
          'Connection refused.': 'No connection could be made because the target machine actively refused it.'}
 
-subprocess.run(['wine', 'cmd', '/c', 'exit'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # what wine starts first would keep our pipes
-disk = pathlib.Path(os.environ.get('WINEPREFIX', os.path.expanduser('~/.wine'))) / 'drive_c'
-for folder in ('bin', 'usr/bin', 'windows'):
-    (disk / folder).mkdir(parents=True, exist_ok=True)
-    for tool in 'echo cat sleep env pwd true false'.split(): shutil.copy(exes.parent / 'tools.exe', disk / folder / (tool + '.exe'))
-# To wine `/bin/echo` is a path of Linux; this container is thrown away.
-if os.environ.get('THROWN_AWAY'):
-    for tool in 'echo cat sleep env pwd true false'.split(): shutil.copy(exes.parent / 'tools.exe', f'/usr/bin/{tool}.exe')
-(disk / 'etc').mkdir(exist_ok=True); (disk / 'etc/hosts').write_text('127.0.0.1 localhost\n')
+if RUNNER == 'picosoft':
+    disk = exes.parent / 'drive_c'
+    for folder in ('bin', 'usr/bin', 'windows'):
+        (disk / folder).mkdir(parents=True, exist_ok=True)
+        for tool in 'echo cat sleep env pwd true false'.split():
+            shutil.copy(exes.parent / 'tools.exe', disk / folder / (tool + '.exe'))
+    (disk / 'etc').mkdir(exist_ok=True)
+    (disk / 'etc/hosts').write_text('127.0.0.1 localhost\n')
+else:
+    subprocess.run(['wine', 'cmd', '/c', 'exit'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # what wine starts first would keep our pipes
+    disk = pathlib.Path(os.environ.get('WINEPREFIX', os.path.expanduser('~/.wine'))) / 'drive_c'
+    for folder in ('bin', 'usr/bin', 'windows'):
+        (disk / folder).mkdir(parents=True, exist_ok=True)
+        for tool in 'echo cat sleep env pwd true false'.split(): shutil.copy(exes.parent / 'tools.exe', disk / folder / (tool + '.exe'))
+    # To wine `/bin/echo` is a path of Linux; this container is thrown away.
+    if os.environ.get('THROWN_AWAY'):
+        for tool in 'echo cat sleep env pwd true false'.split(): shutil.copy(exes.parent / 'tools.exe', f'/usr/bin/{tool}.exe')
+    (disk / 'etc').mkdir(exist_ok=True); (disk / 'etc/hosts').write_text('127.0.0.1 localhost\n')
 
 def serve(folder):  # the server of test_http_send.sh; its two ports
     cert, key = folder / 'cert', folder / 'key'
@@ -35,7 +45,12 @@ def one(exe):
         server = None
         if name in ('http_send', 'windows/web'):
             server, args = serve(pathlib.Path(folder)); (pathlib.Path(folder) / 'run').mkdir(); args.append('run')
-        try: r = subprocess.run(['wine', str(exe), *args], cwd=folder, input=STDIN.get(name, b''), capture_output=True, timeout=240)
+        if RUNNER == 'picosoft':
+            win_bin = 'Z:' + str(disk / 'bin').replace('/', '\\')
+            cmd = ['picosoft', 'run', '--cwd', folder, '-e', f'PATH={win_bin};C:\\Windows\\System32;C:\\Windows', str(exe), *args]
+        else:
+            cmd = ['wine', str(exe), *args]
+        try: r = subprocess.run(cmd, cwd=folder, input=STDIN.get(name, b''), capture_output=True, timeout=240)
         except subprocess.TimeoutExpired: return name, '    took more than 240 s'
         finally:
             if server: server.kill(); server.wait()
@@ -52,5 +67,6 @@ programs, failed = sorted(exes.glob('*.exe')), 0
 with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
     for name, bad in pool.map(one, programs):
         if bad: failed += 1; print(f'FAIL {name}\n{bad}', flush=True)
-print(f'{len(programs) - failed} of {len(programs)} programs print what they should on Windows')
-sys.exit(failed > 0)
+print(f'{len(programs) - failed} of {len(programs)} programs print what they should on Windows ({RUNNER})')
+if not programs: print('no program was run', file=sys.stderr)
+sys.exit(failed > 0 or not programs)

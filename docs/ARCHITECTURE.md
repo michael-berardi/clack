@@ -2,7 +2,7 @@
 
 Clack checks a typed intermediate representation (MIR) and compiles through
 C. It is tested on macOS on Apple silicon, and on Linux on arm64 and x86-64. Programs
-for Windows on x86-64 are tested in Wine (`tests/windows/run.sh`) and on Windows 11.
+for Windows on x86-64 are tested with PicoSoft or Wine (`tests/windows/run.sh`; PicoSoft leaves out what `tests/windows/SKIPPED.picosoft` names) and on Windows 11.
 
 ## Compilation Pipeline
 
