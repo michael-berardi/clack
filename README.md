@@ -72,15 +72,15 @@ One small program reads a bit of data, writes it back in a fixed order and compu
 
 | | Time | Memory | Program size |
 |---|---:|---:|---:|
-| Clack | 13 ms | 2.0 MB | 103 KB |
-| Rust | 27 ms | 2.2 MB | 352 KB |
-| Go | 99 ms | 12.6 MB | 2.7 MB |
-| Node.js | 129 ms | 49.5 MB | |
-| Python | 129 ms | 18.0 MB | |
+| Clack | 11 ms | 2.0 MB | 70 KB |
+| Rust | 29 ms | 2.2 MB | 352 KB |
+| Go | 110 ms | 13.2 MB | 2.7 MB |
+| Node.js | 129 ms | 49.7 MB | |
+| Python | 132 ms | 18.0 MB | |
 
-A one-line program builds from nothing in 22 ms, against 42 ms in C and 71 ms in Rust.
+A one-line program builds from nothing in 21 ms, against 41 ms in C and 69 ms in Rust.
 
-Measured on Apple silicon (Clack 0.9.0 above; Clack 0.10.0 and Blood 0.0.23 below). In 23 programs against C, Rust, Go, Swift and Blood, Clack is #1 in all 23 of 23 on both CPU time and hardware cycles, with 35 KB release binaries on Apple silicon. [Method and all results](docs/guide.md#measured)
+Measured on Apple silicon (Clack 0.10.0 and Blood 0.0.23). In 23 programs against C, Rust, Go, Swift and Blood, Clack is #1 in all 23 of 23 on both CPU time and hardware cycles, with 35 KB release binaries on Apple silicon. [Method and all results](docs/guide.md#measured)
 
 ## Packages
 
