@@ -245,12 +245,21 @@ static CLACK_NORETURN void stop_with(char *message, const char *file, int line) 
     }
 #endif
     fflush(stderr);
-    if (clack_stop_ops) clack_stop_ops->panicked(message);
+    if (clack_stop_ops) clack_stop_ops->panicked(message);  /* a task takes ownership and does not return */
+    free(message);
     stop_here();
 }
 
+/* A program that only needs a message on failure need not carry the small-block heap. */
+static char *panic_buffer(size_t n) {
+    if (n >= PTRDIFF_MAX) clack_fatal("allocation too large");
+    char *own = malloc(n + 1);
+    if (!own) clack_fatal("out of memory");
+    return own;
+}
+
 void clack_panic_len(const char *msg, size_t n, const char *file, int line) {
-    char *own = clack_alloc(n + 1);
+    char *own = panic_buffer(n);
     if (n) memcpy(own, msg, n);
     own[n] = 0;
     stop_with(own, file, line);
@@ -259,7 +268,7 @@ void clack_panic_len(const char *msg, size_t n, const char *file, int line) {
 void clack_panic_none(const char *file, int line) { clack_panic(CLACK_ON_NONE, file, line); }
 
 void clack_panic_text(ClackString text, const char *file, int line) {
-    char *own = clack_alloc(text.len + 1);
+    char *own = panic_buffer(text.len);
     if (text.len) memcpy(own, text.data, text.len);
     own[text.len] = 0;
     clack_str_drop(&text);
@@ -303,7 +312,7 @@ void clack_panic_fmt(const char *file, int line, const char *fmt, ...) {
     int n = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
     if (n < 0) clack_panic_len(fmt, strlen(fmt), file, line);
-    char *own = clack_alloc((size_t)n + 1);
+    char *own = panic_buffer((size_t)n);
     va_start(ap, fmt);
     vsnprintf(own, (size_t)n + 1, fmt, ap);
     va_end(ap);
@@ -386,8 +395,8 @@ static HeapPage heap_none;                /* stands where there is no page: it h
 static Heap heap_gone;                    /* of a thread that has ended */
 static Heap heap_left;                    /* owns the pages that ended threads left: no thread has it, not even one that has no heap yet */
 #define HEAP_NONE ((uintptr_t)1 << 63)    /* no address is in the range from here */
-static uintptr_t heap_base = HEAP_NONE;   /* atomic */
-static pthread_once_t heap_once = PTHREAD_ONCE_INIT;
+static uintptr_t heap_base;               /* atomic: base ^ HEAP_NONE, so zero means no heap */
+static uint8_t heap_state;                /* 0: not started, 1: in heap_begin, 2: done (even on failure) */
 static pthread_key_t heap_key;
 #if defined(__APPLE__) && defined(__aarch64__)
 /* What pthread_getspecific does. heap_begin looks whether it does. */
@@ -400,7 +409,7 @@ static _Thread_local Heap *heap_here;
 #endif
 static void heap_lock(void) { while (__atomic_test_and_set(&heap_all.locked, __ATOMIC_ACQUIRE)) sched_yield(); }
 static void heap_unlock(void) { __atomic_clear(&heap_all.locked, __ATOMIC_RELEASE); }
-static inline bool heap_has(const void *p) { return (uintptr_t)p - __atomic_load_n(&heap_base, __ATOMIC_RELAXED) < HEAP_RANGE; }
+static inline bool heap_has(const void *p) { return (uintptr_t)p - (__atomic_load_n(&heap_base, __ATOMIC_RELAXED) ^ HEAP_NONE) < HEAP_RANGE; }
 static inline HeapPage *heap_page(const void *p) { return (HeapPage *)((uintptr_t)p & ~(uintptr_t)(HEAP_PAGE - 1)); }
 static void heap_out(HeapPage **first, HeapPage **last, HeapPage *p) {
     if (p->prev) p->prev->next = p->next; else *first = p->next;
@@ -464,7 +473,7 @@ static void heap_begin(void) {
     if (at == MAP_FAILED) return;
     heap_all.base = (char *)(((uintptr_t)at + HEAP_PAGE - 1) & ~(uintptr_t)(HEAP_PAGE - 1));
     pthread_atfork(heap_lock, heap_unlock, heap_unlock);
-    __atomic_store_n(&heap_base, (uintptr_t)heap_all.base, __ATOMIC_RELEASE);
+    __atomic_store_n(&heap_base, (uintptr_t)heap_all.base ^ HEAP_NONE, __ATOMIC_RELEASE);
 }
 static void heap_ready(HeapPage *p) {  /* some that were never taken: not all at once, so that memory is only used when it is needed */
     size_t n = 4096 / p->size; char *end = (char *)p + HEAP_PAGE;
@@ -486,8 +495,16 @@ static HeapPage *heap_get(Heap *h, uint32_t size) {
     return p;
 }
 static __attribute__((noinline)) void *heap_more(size_t n) {
-    pthread_once(&heap_once, heap_begin);
-    Heap *h = __atomic_load_n(&heap_base, __ATOMIC_ACQUIRE) == HEAP_NONE ? &heap_gone : heap_mine();
+    if (__atomic_load_n(&heap_state, __ATOMIC_ACQUIRE) != 2) {
+        uint8_t expected = 0;
+        if (__atomic_compare_exchange_n(&heap_state, &expected, 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            heap_begin();
+            __atomic_store_n(&heap_state, 2, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(&heap_state, __ATOMIC_ACQUIRE) != 2) sched_yield();
+        }
+    }
+    Heap *h = heap_all.base ? heap_mine() : &heap_gone;
     if (h == &heap_gone) return malloc(n);
     if (!h) {
         h = malloc(sizeof *h);
@@ -529,7 +546,7 @@ static __attribute__((noinline)) void *heap_more(size_t n) {
 }
 static inline void *heap_alloc(size_t n) {
     if (n > HEAP_MOST) return malloc(n);
-    Heap *h = __atomic_load_n(&heap_base, __ATOMIC_RELAXED) == HEAP_NONE ? NULL : heap_mine();
+    Heap *h = __atomic_load_n(&heap_base, __ATOMIC_ACQUIRE) ? heap_mine() : NULL;
     if (CLACK_UNLIKELY(!h || !n)) return heap_more(n ? n : 1);
     HeapPage *p = h->page[(n + 15) / 16];
     if (CLACK_UNLIKELY(!p) || CLACK_UNLIKELY(!p->ready)) return heap_more(n);
@@ -2827,10 +2844,13 @@ static void json_clone_to(JsonClone *c, const ClackJson *v, ClackJson *out, uint
     for (size_t i = 0; i < n; ++i) json_clone_to(c, json_child(v, i), to + i, to[i].name, depth + 1);
     if (object) json_reindex(out);
 }
+static ClackJson *json_clone_leaf(const ClackJson *v) {
+    if (v->kind == CLACK_JSON_STR) return clack_json_str(json_text(v));  /* not `plain`: what is, ends in room to spare */
+    return json_new((ClackJson){.kind = v->kind, .u = json_holds(v) ? (ClackJsonData){0} : v->u});
+}
 ClackJson *clack_json_clone(const ClackJson *v) {
     if (!v) return NULL;
-    if (v->kind == CLACK_JSON_STR) return clack_json_str(json_text(v));  /* not `plain`: what is, ends in room to spare */
-    if (!json_holds(v) || !v->len) return json_new((ClackJson){.kind = v->kind, .u = json_holds(v) ? (ClackJsonData){0} : v->u});
+    if (!json_holds(v) || !v->len) return json_clone_leaf(v);
     ClackJson out;
     JsonClone c = {.arena = json_arena_new(v->len < 8 ? 512 : JSON_SLAB_SIZE)};
     json_clone_to(&c, v, &out, 0, 0);
@@ -3234,7 +3254,7 @@ ClackJson *clack_json_parse(ClackString input, ClackString *err_out) {
     bool ok = at != NULL;
     free(p.stack); free(p.wide);
     if (ok && json_holds(&v) && v.len) { v.root = 1; return json_new(v); }
-    if (ok) r = clack_json_clone(&v);  /* it is all there is: no arena for it */
+    if (ok) r = json_clone_leaf(&v);  /* it is all there is: no arena for it */
     json_arena_free(p.arena);
     if (!ok && err_out) *err_out = clack_str_fmt("JSON error at byte %zu: %s", p.pos, p.error);
     return r;
@@ -5015,6 +5035,7 @@ static char **win_argv;
 #endif
 
 void clack_rt_init(int argc, char **argv) {
+    clack_test_locks = -1;  /* the test runner sets the descriptor after startup */
     rt_argc = argv ? argc : 0;
     rt_argv = argv;
     ignore_sigpipe();
@@ -5435,7 +5456,7 @@ int64_t clack_time_monotonic_ns(void) {
 #include "clack_win.h"
 #endif
 const ClackStopOps *clack_stop_ops = NULL;
-int clack_test_locks = -1; volatile uint64_t *clack_test_waits = NULL;
+int clack_test_locks = 0; volatile uint64_t *clack_test_waits = NULL;
 _Thread_local ClackKept *clack_kept;
 _Thread_local int clack_half_done;
 _Thread_local int clack_panicking;

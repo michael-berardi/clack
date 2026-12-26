@@ -76,7 +76,15 @@ void diag_add_with_fix(DiagList *dl, DiagLevel level, const char *code, Span spa
                        const char *message, const char *note,
                        Span fix_span, const char *replacement, const char *fix_msg) {
     diag_add(dl, level, code, span, message, note);
-    dl->items[dl->count-1].fix = (DiagFix){true, fix_span, copy_str(replacement ? replacement : ""),
+    dl->items[dl->count-1].fix = (DiagFix){true, true, fix_span, copy_str(replacement ? replacement : ""),
+                                         copy_str(fix_msg)};
+}
+
+void diag_add_with_suggestion(DiagList *dl, DiagLevel level, const char *code, Span span,
+                              const char *message, const char *note,
+                              Span fix_span, const char *replacement, const char *fix_msg) {
+    diag_add(dl, level, code, span, message, note);
+    dl->items[dl->count-1].fix = (DiagFix){true, false, fix_span, copy_str(replacement ? replacement : ""),
                                          copy_str(fix_msg)};
 }
 
@@ -156,6 +164,7 @@ void diag_print_json(const DiagList *dl, const SourceSet *ss, FILE *out) {
             sb_push_json_str(&sb, d->fix.replacement);
             sb_push_str(&sb, ",\"message\":");
             sb_push_json_str(&sb, d->fix.message);
+            sb_push_str(&sb, d->fix.applies ? ",\"applies\":true" : ",\"applies\":false");
             sb_push_char(&sb, '}');
         }
         sb_push_char(&sb, '}');

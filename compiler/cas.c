@@ -405,7 +405,7 @@ int clack_cc_args(const char **args, const char *cc, const char *version,
     if (clack_is_msvc(cc)) {
         args[n++] = "/nologo";
         args[n++] = "/std:c11";
-        args[n++] = opt ? "/O2" : "/Od";
+        args[n++] = opt == 4 ? "/O1" : opt ? "/O2" : "/Od";
         args[n++] = "/utf-8";
         if (!strstr(target, "windows") ||
             (strstr(version, "x64") && !strstr(target, "x86_64")) ||
@@ -413,7 +413,7 @@ int clack_cc_args(const char **args, const char *cc, const char *version,
     } else {
         args[n++] = "-std=c11";
         if (strstr(target, "linux")) args[n++] = "-pipe";  /* GCC then runs its assembler alongside: 1.5 ms less */
-        args[n++] = opt >= 2 ? "-O3" : opt ? "-O1" : "-O0";
+        args[n++] = opt == 4 ? (strstr(version, "clang") ? "-Oz" : "-Os") : opt >= 2 ? "-O3" : opt ? "-O1" : "-O0";
         /* `a * b + c` is rounded after each step, as in Rust. Clang makes one step of it where the machine can, and gcc does not:
          * the same program had other results on another machine or with another C compiler. */
         args[n++] = "-ffp-contract=off";
@@ -809,22 +809,55 @@ const char *clack_runtime_mod_name(int index) {
     return index >= 0 && index < CLACK_RT_MOD_COUNT ? rt_mods[index] : NULL;
 }
 
-/* Every symbol a module exports carries one of these prefixes, so a textual
- * scan of the C that is about to be compiled can only over-approximate. */
+/* Look at identifiers in generated C and in the runtime modules themselves. The more specific
+ * std_ prefixes belong to the thread module, even in a program that also uses other threads. */
+static unsigned runtime_module(const char *name, size_t len) {
+    if (len < 7 || memcmp(name, "clack_", 6)) return 0;
+    name += 6; len -= 6;
+#define PREFIX(s) (len >= sizeof(s) - 1 && !memcmp(name, s, sizeof(s) - 1))
+#define EXACT(s) (len == sizeof(s) - 1 && PREFIX(s))
+    if (PREFIX("sim_")) return CLACK_RT_MOD_SIM;
+    if (PREFIX("http_")) return CLACK_RT_MOD_HTTP;
+    if (PREFIX("net_")) return CLACK_RT_MOD_NET;
+    if (PREFIX("thread_") || PREFIX("task_") || PREFIX("mutex_") || PREFIX("chan_") || PREFIX("sync_") ||
+        PREFIX("atomic_") || EXACT("proc_run_batch") || PREFIX("std_task_") || PREFIX("std_bell_") || PREFIX("std_seat_"))
+        return CLACK_RT_MOD_THREAD;
+    if (PREFIX("ml_") || PREFIX("float_") || PREFIX("fs_mmap_") || PREFIX("ipc_shm_")) return CLACK_RT_MOD_ML;
+    if (PREFIX("std_")) return CLACK_RT_MOD_STD;
+    if (EXACT("check_main") || EXACT("bench_main")) return CLACK_RT_MOD_CHECK;
+#undef EXACT
+#undef PREFIX
+    return 0;
+}
+static bool identifier_byte(char c) { return c == '_' || isalnum((unsigned char)c); }
 unsigned clack_runtime_mods_used(const char *c_text) {
-    static const struct { const char *needle; unsigned mod; } uses[] = {
-        {"clack_sim_", CLACK_RT_MOD_SIM}, {"clack_http_", CLACK_RT_MOD_HTTP}, {"clack_net_", CLACK_RT_MOD_NET},
-        {"clack_thread_", CLACK_RT_MOD_THREAD}, {"clack_task_", CLACK_RT_MOD_THREAD}, {"clack_mutex_", CLACK_RT_MOD_THREAD},
-        {"clack_chan_", CLACK_RT_MOD_THREAD}, {"clack_sync_", CLACK_RT_MOD_THREAD}, {"clack_atomic_", CLACK_RT_MOD_THREAD},
-        {"clack_proc_run_batch", CLACK_RT_MOD_THREAD}, {"clack_std_task_", CLACK_RT_MOD_THREAD}, {"clack_std_bell_", CLACK_RT_MOD_THREAD},
-        {"clack_ml_", CLACK_RT_MOD_ML}, {"clack_float_", CLACK_RT_MOD_ML},
-        {"clack_fs_mmap_", CLACK_RT_MOD_ML}, {"clack_ipc_shm_", CLACK_RT_MOD_ML},
-        {"clack_std_", CLACK_RT_MOD_STD}, {"clack_check_main", CLACK_RT_MOD_CHECK}, {"clack_bench_main", CLACK_RT_MOD_CHECK}
-    };
-    unsigned mods = 0;
     if (!c_text) return 0;
-    for (size_t i = 0; i < sizeof(uses) / sizeof(uses[0]); ++i)
-        if (!(mods & uses[i].mod) && strstr(c_text, uses[i].needle)) mods |= uses[i].mod;
+    unsigned mods = 0;
+    for (const char *p = c_text; *p; ) {
+        if (*p == '"' || *p == '\'') {
+            char quote = *p++;
+            const char *name = p;
+            while (*p && *p != quote) { if (*p == '\\' && p[1]) ++p; ++p; }
+            /* #[link_name] gives the linker a name in __asm__("..."), with a leading _ on macOS. */
+            const size_t n = sizeof("__asm__(\"") - 1;
+            if ((size_t)(name - c_text) >= n && !memcmp(name - n, "__asm__(\"", n)) {
+                if (*name == '_') ++name;
+                mods |= runtime_module(name, (size_t)(p - name));
+            }
+            if (*p) ++p;
+        } else if (*p == '/' && p[1] == '/') {
+            p += strcspn(p, "\n");
+        } else if (*p == '/' && p[1] == '*') {
+            p = strstr(p + 2, "*/");
+            if (!p) break;
+            p += 2;
+        } else if (!identifier_byte(*p)) ++p;
+        else {
+            const char *name = p++;
+            while (identifier_byte(*p)) ++p;
+            mods |= runtime_module(name, (size_t)(p - name));
+        }
+    }
     return mods;
 }
 
@@ -877,7 +910,7 @@ static bool compile_runtime(const char *root, const char *dest, const char *cc,
     }
     bool msvc = clack_is_msvc(cc);
     size_t olen = 0;
-    const uint8_t *made = prebuilt(stem, src, slen, hdr, hlen, target, &olen);
+    const uint8_t *made = opt == 4 ? NULL : prebuilt(stem, src, slen, hdr, hlen, target, &olen);
     if (msvc) {
         snprintf(objarg, sizeof(objarg), "/Fo%s", obj);
         args[n++] = "/c";

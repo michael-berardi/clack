@@ -364,7 +364,149 @@ fn dual_short_circuit(n: usize, m: usize) -> usize {
     k
 }
 
+// Ordered reductions. The shell tests also use these functions with bad bounds.
+fn coefficient(a: usize, b: usize) -> f64 {
+    let t = a + b;
+    1.0 / ((t * (t + 1) / 2 + a + 1) as f64)
+}
+fn rows(v: &Vec<f64>, out: &mut Vec<f64>, lo: usize, hi: usize, from: usize, end: usize) {
+    for i in lo..hi {
+        let mut sum: f64 = 0.0;
+        for j in from..end { sum += coefficient(i, j) * v[j]; }
+        out[i] = sum;
+    }
+    for q in lo..hi { println!("{}", out[q].to_bits()); }
+    for i in lo..hi {
+        let mut sum: f64 = -0.0;
+        for j in from..end { sum += coefficient(j, i) * v[j]; }
+        out[i] = sum;
+    }
+}
+fn affine_rows(v: &Vec<f64>, out: &mut Vec<f64>, end: usize, offset: usize) {
+    for i in 0..end {
+        let mut s: f64 = -0.0;
+        for j in 0..end { s += v[j] * (((i + offset) as f64) + 1.0) / ((j as f64) + 1.0); }
+        out[i] = s;
+    }
+}
+fn tile(src: &Vec<u64>, dst: &mut Vec<u64>, pos: &mut Vec<usize>, start: usize, count: usize, base: usize) -> (usize, usize) {
+    let buckets = pos.len();
+    let mut i: usize = 0;
+    while i < buckets { pos[i] = 0; i += 1; }
+    i = start;
+    while i < start + count {
+        let k = ((src[i] >> 8) & 7) as usize;
+        pos[k] += 1;
+        i += 1;
+    }
+    let mut cursor: usize = base;
+    i = 0;
+    while i < buckets { let size = pos[i]; pos[i] = cursor; cursor += size; i += 1; }
+    i = start;
+    while i < start + count {
+        let x = src[i];
+        let key = ((x >> 8) & 7) as usize;
+        dst[pos[key]] = x;
+        pos[key] += 1;
+        i += 1;
+    }
+    (i, cursor)
+}
+fn reversals(a: &mut Vec<i64>, initial: i64) -> i64 {
+    let mut count = initial;
+    let mut k = a[0];
+    while k != 0 {
+        let last = k as usize;
+        let mut l: usize = 0;
+        let mut r: usize = last;
+        while l < r {
+            let t = a[l];
+            a[l] = a[r];
+            a[r] = t;
+            l += 1;
+            r -= 1;
+        }
+        count += 1;
+        k = a[0];
+    }
+    count
+}
+// End of shared kernels.
+fn row_cases() {
+    let mut v: Vec<f64> = vec![3.0, 1.0, 2.0, -1.0, 1.0e16, 1.0, -1.0e16, 4.0, 0.5, 7.0, 9.0];
+    let mut out: Vec<f64> = vec![99.0; 11];
+    for end in 0..12usize {
+        rows(&v, &mut out, 1, end, 1, end);
+        for q in 0..11usize { println!("{}", out[q].to_bits()); }
+    }
+    for bits in vec![0u64, 9223372036854775808u64, 1u64, 9218868437227405312u64, 9221120237041090602u64] {
+        for q in 0..11usize { v[q] = f64::from_bits(bits); }
+        affine_rows(&v, &mut out, 11, 0);
+        for q in 0..11usize { println!("{}", out[q].to_bits()); }
+        rows(&v, &mut out, 1, 10, 2, 1);
+        assert_eq!(out[5].to_bits(), 9223372036854775808u64);
+    }
+    // Writing the source invalidates independent rows.
+    let mut a: Vec<f64> = vec![1.0; 5];
+    for i in 0..5usize {
+        let mut sum: f64 = 0.0;
+        for j in 0..5usize { sum += a[j]; }
+        a[i] = sum;
+    }
+    assert_eq!(a[4], 65.0);
+}
+fn tile_cases() {
+    let mut dst: Vec<u64> = vec![99; 8];
+    let mut pos: Vec<usize> = vec![12; 4];
+    let src: Vec<u64> = vec![999, 513, 2, 771, 260, 5];
+    assert_eq!(tile(&src, &mut dst, &mut pos, 1, 4, 2), (5, 6));
+    assert_eq!(dst, vec![99, 99, 2, 260, 513, 771, 99, 99]);
+    assert_eq!(pos, vec![3, 4, 5, 6]);
+    let repeated: Vec<u64> = vec![513, 2, 515, 4, 5, 518];
+    assert_eq!(tile(&repeated, &mut dst, &mut pos, 0, 4, 1), (4, 5));
+    assert_eq!(pos, vec![3, 3, 5, 5]);
+    assert_eq!(dst, vec![99, 2, 4, 513, 515, 771, 99, 99]);
+    assert_eq!(tile(&repeated, &mut dst, &mut pos, 0, 6, 2), (6, 8));
+    assert_eq!(dst, vec![99, 2, 2, 4, 5, 513, 515, 518]);
+    assert_eq!(pos, vec![5, 5, 8, 8]);
+    assert_eq!(tile(&src, &mut dst, &mut pos, 3, 0, 8), (3, 8));
+    assert_eq!(pos, vec![8, 8, 8, 8]);
+    // In-place scattering changes the next source element.
+    let mut a: Vec<usize> = vec![1, 0, 2, 3, 99];
+    let mut i: usize = 0;
+    let buckets = pos.len();
+    while i < buckets { pos[i] = 0; i += 1; }
+    i = 0;
+    while i < buckets { let k = a[i]; pos[k] += 1; i += 1; }
+    let mut cursor: usize = 0;
+    i = 0;
+    while i < buckets { let s = pos[i]; pos[i] = cursor; cursor += s; i += 1; }
+    i = 0;
+    while i < buckets {
+        let x = a[i]; let key = x;
+        a[pos[key]] = x; pos[key] += 1; i += 1;
+    }
+    assert_eq!(a, vec![1, 1, 1, 1, 1]);
+    assert_eq!(pos[1], 5);
+}
+fn reversal_cases() {
+    for n in 1..19usize {
+        let mut v: Vec<i64> = Vec::new();
+        for i in 0..n { v.push((n - 1 - i) as i64); }
+        let count = reversals(&mut v, -1);
+        if n == 1 { assert_eq!(count, -1); } else { assert_eq!(count, 0); }
+        for i in 0..n { assert_eq!(v[i], i as i64); }
+    }
+    let mut v: Vec<i64> = vec![3, 0, 1, 2, 4];
+    println!("{} {:?}", reversals(&mut v, 0), v);
+    let mut extra: Vec<i64> = vec![1, 0, -99];
+    assert_eq!(reversals(&mut extra, 2), 3);
+    assert_eq!(extra[2], -99);
+}
 fn main() {
+    row_cases();
+    tile_cases();
+    reversal_cases();
     /* 1. Pairwise fission across n = 0, 1, 2, 3, 5, 8, 9 */
     for n in [0usize, 1, 2, 3, 5, 8, 9] {
         let mut pts: Vec<Pt> = Vec::new();

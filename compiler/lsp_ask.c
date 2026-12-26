@@ -1044,7 +1044,7 @@ static bool actions(Ask *q) {
     for (Project *p = lsp.projects; p && wanted; p = p->next) for (int i = 0; i < p->said_count && x.n < 40; ++i) {
         const Said *d = &p->said[i]; uint32_t a, b; if (p != q->p || strcmp(d->path, f->path) || d->start > to || d->end < from || d->end > f->len) continue;
         x.d = d;
-        if (d->fix_path && !strcmp(d->fix_path, f->path) && d->fix_end <= f->len && d->fix_start <= d->fix_end) put_action(&x, *d->fix_message ? d->fix_message : "Apply the fix that the compiler names", f, d->fix_start, d->fix_end, d->fix_text, strlen(d->fix_text), true, NULL);
+        if (d->fix_path && !strcmp(d->fix_path, f->path) && d->fix_end <= f->len && d->fix_start <= d->fix_end) put_action(&x, *d->fix_message ? d->fix_message : "Apply the fix that the compiler names", f, d->fix_start, d->fix_end, d->fix_text, strlen(d->fix_text), d->fix_applies, NULL);
         if (!strcmp(d->code, "CL3004")) missing_arms(&x);
         else if (!strcmp(d->message, "missing field")) missing_fields(&x);
         else if (strstr(d->message, "of the trait") && strstr(d->message, "is missing")) missing_methods(&x);

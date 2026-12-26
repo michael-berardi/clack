@@ -25,6 +25,7 @@ git archive --format=tar --prefix=source/ HEAD | tar -xf - -C "$WORK"
 MACOSX_DEPLOYMENT_TARGET=$MIN_MACOS "$WORK/source/build.sh"
 make -s -C "$WORK/source" -o all install PREFIX="$WORK/$NAME"
 BIN="$WORK/$NAME/bin/clack"
+strip -x "$BIN"
 codesign --force --options runtime --timestamp --identifier clack --sign "$CLACK_SIGN_IDENTITY" "$BIN"
 codesign --verify --strict "$BIN"
 # No release is slower than the one before: the programs of bench/suite, built by both and run in turns.

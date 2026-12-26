@@ -289,7 +289,7 @@ static void take_diags(Project *p, Reader *r) {
     p->said = arena_alloc(a, sizeof(Said) * (size_t)(n + 1)); p->said_count = 0;
     for (uint32_t i = 0; i < n && !r->bad; ++i) {
         Said d = {0}; d.level = (int)get_num(r); d.code = arena_strdup(a, get_text(r)); d.path = plain_in(a, get_text(r)); d.start = get_num(r); d.end = get_num(r); d.message = arena_strdup(a, get_text(r)); d.note = arena_strdup(a, get_text(r));
-        if (get_num(r)) { d.fix_path = plain_in(a, get_text(r)); d.fix_start = get_num(r); d.fix_end = get_num(r); d.fix_text = arena_strdup(a, get_text(r)); d.fix_message = arena_strdup(a, get_text(r)); }
+        if (get_num(r)) { d.fix_path = plain_in(a, get_text(r)); d.fix_start = get_num(r); d.fix_end = get_num(r); d.fix_text = arena_strdup(a, get_text(r)); d.fix_message = arena_strdup(a, get_text(r)); d.fix_applies = get_num(r) != 0; }
         if (!r->bad && *d.path) p->said[p->said_count++] = d; else if (!r->bad) { StrBuf m = {0}; sb_printf(&m, "%s%s%s", d.message, *d.note ? ": " : "", d.note); say_at_root(p, d.level, d.code, m.data); sb_free(&m); }
     }
 }

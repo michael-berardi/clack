@@ -70,7 +70,7 @@ typedef struct Link {
     int debug_count, debug_cap;
     Elf64_Rela *rela;
     int rela_count, rela_cap;
-    int import_count, stub_count, got_count, pointers;
+    int import_count, stub_count, got_count, pointers, plain;
     uint64_t got_at, stubs_at;
     uint64_t threads_at;  /* what a new thread's variables hold begins here, */
     int64_t thread_from;  /* and they are this far from the thread's own pointer */
@@ -369,6 +369,7 @@ static bool mark(Link *l, int obj, int sect) {
         if (type == T(R_AARCH64_ABS64, R_X86_64_64)) {
             if (s->out != O_RELRO && s->out != O_DATA && s->out != O_TDATA) return refuse(l, "a pointer in code", s->name);
             ++l->pointers;
+            if (t.global == NONE) ++l->plain;
         }
         if (t.global == NONE) {
             if (!reach(l, &t)) return false;
@@ -493,12 +494,15 @@ static bool relocate(Link *l, int obj, const Sect *s, uint8_t *out) {
 
 /* ---- The table that a backtrace is made with ---- */
 static bool copy_frames(Link *l, StrBuf *b) {
+    /* There are usually only one or two different common records in the whole program. */
+    uint32_t *cies = NULL;
+    int cie_count = 0, cie_cap = 0;
     for (int k = 0; k < l->obj_count; ++k) for (int i = 0; i < l->objs[k].sect_count; ++i) {
         Obj *o = &l->objs[k];
         const Sect *s = &o->sects[i];
         if (s->out != O_FRAME) continue;
         const uint8_t *d = o->d + s->h->sh_offset;
-        uint32_t *moved = zeroed(l, 4 * (s->h->sh_size / 4 + 1));  /* where a common part went, plus 1 */
+        uint32_t *moved = zeroed(l, 4 * (s->h->sh_size / 4 + 1));  /* 0: not a CIE, UINT32_MAX: validated, else output offset + 1 */
         int next = 0;
         for (uint64_t at = 0; at + 4 <= s->h->sh_size; ) {
             uint32_t len = word(d + at);
@@ -513,21 +517,27 @@ static bool copy_frames(Link *l, StrBuf *b) {
                 p += n + 2;
                 for (int skip = 0; skip < 4 && p < end; ++skip) while (p < end && *p++ & 0x80) {}  /* two factors, a register, a length */
                 if (p >= end || *p != 0x1b) return refuse(l, "a table of functions of an unknown form", o->in->name);
+                if (next < s->rel_count && s->rel[next].r_offset < at + size) return refuse(l, "a relocation in a common frame", o->in->name);
+                moved[at / 4] = UINT32_MAX;
                 at += size;
                 continue;
             }
-            while (next < s->rel_count && s->rel[next].r_offset < at) ++next;
             Target t;
             if (id > at + 4 || id % 4 || next == s->rel_count || s->rel[next].r_offset != at + 8 || ELF64_R_TYPE(s->rel[next].r_info) != T(R_AARCH64_PREL32, R_X86_64_PC32) ||
                 (next + 1 < s->rel_count && s->rel[next + 1].r_offset < at + size)) return refuse(l, "a table of functions of an unknown form", o->in->name);
             uint64_t common = at + 4 - id;
-            if (common + 8 > s->h->sh_size || word(d + common + 4) || !find_target(l, k, &s->rel[next], &t) || t.global != NONE) return refuse(l, "a table of functions of an unknown form", o->in->name);
+            if (!moved[common / 4] || !find_target(l, k, &s->rel[next], &t) || t.global != NONE) return refuse(l, "a table of functions of an unknown form", o->in->name);
+            ++next;
             if (l->objs[t.obj].sects[t.sect].live) {
-                if (!moved[common / 4]) {
+                if (moved[common / 4] == UINT32_MAX) {
                     uint32_t n = word(d + common) + 4;
-                    if (n > s->h->sh_size - common) return damaged(l, o);
-                    moved[common / 4] = (uint32_t)b->len + 1;
-                    sb_push_len(b, (const char *)d + common, n);
+                    int j = 0;
+                    while (j < cie_count && (word((const uint8_t *)b->data + cies[j]) + 4 != n || memcmp(b->data + cies[j], d + common, n))) ++j;
+                    if (j == cie_count) {
+                        PUSH(l, cies, cie_count, cie_cap, (uint32_t)b->len);
+                        sb_push_len(b, (const char *)d + common, n);
+                    }
+                    moved[common / 4] = cies[j] + 1;
                 }
                 uint32_t back = (uint32_t)b->len + 4 - (moved[common / 4] - 1);
                 PUSH(l, l->frames, l->frame_count, l->frame_cap, ((Frame){(uint32_t)b->len, t.obj, t.sect, t.off}));
@@ -597,7 +607,8 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
     dl_iterate_phdr(loader, &interp);
     if (l->globals[main_].obj == NONE) return refuse(l, "undefined symbol", "main");
     if (!interp || l->globals[start].obj != NONE || !from_library(l, start)) return refuse(l, "no C library for this", NULL);
-    l->globals[start].got = l->got_count++; l->globals[start].stub = l->stub_count++;
+    l->globals[start].got = l->got_count++;
+    if (ARM) l->globals[start].stub = l->stub_count++;  /* x86-64 starts with a call through the GOT */
     /* The library's own calls would not find it: only the system's linker offers it to them. */
     for (int g = 0; g < l->global_count; ++g) if (l->globals[g].obj != NONE && g != main_ && !starts(l->globals[g].name, "clack_"))
         for (int i = 0; i < LIBS; ++i) if (open_library(l, i) && version_in(&l->libs[i], l->globals[g].name)) return refuse(l, "it has a function of the C library", l->globals[g].name);
@@ -669,7 +680,8 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
     }
     uint32_t hash[] = {1, (uint32_t)l->import_count + 1, 1, 0, 0, 0, 0};  /* it gives nothing to others */
     int rela_count = l->pointers + l->got_count;
-    enum { DYNAMIC = 24 };
+    enum { DYNAMIC = 16 };  /* the fixed entries, including DT_NULL */
+    int dynamic = DYNAMIC + needed + !!l->plain;
     uint64_t threads = align[O_TDATA] > align[O_TBSS] ? align[O_TDATA] : align[O_TBSS];
     bool per_thread = size[O_TDATA] || size[O_TBSS];
 
@@ -691,7 +703,7 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
         [S_TDATA] = {".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, .size = size[O_TDATA], .align = threads},
         [S_TBSS] = {".tbss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, .size = size[O_TBSS], .align = threads},
         [S_RELRO] = {".data.rel.ro", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, .size = size[O_RELRO], .align = align[O_RELRO]},
-        [S_DYNAMIC] = {".dynamic", SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, .size = sizeof(Elf64_Dyn) * DYNAMIC, .align = 8, .entry = sizeof(Elf64_Dyn), .link = S_DYNSTR},
+        [S_DYNAMIC] = {".dynamic", SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, .size = sizeof(Elf64_Dyn) * (size_t)dynamic, .align = 8, .entry = sizeof(Elf64_Dyn), .link = S_DYNSTR},
         [S_GOT] = {".got", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, .size = 8 * (size_t)l->got_count, .align = 8, .entry = 8},
         [S_PAD] = {".relro_padding", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, .align = 1},  /* up to the end of the page: `strip` counts what the sections cover */
         [S_DATA] = {".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, .size = size[O_DATA], .align = align[O_DATA]},
@@ -758,8 +770,6 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
         PUSH(l, l->rela, l->rela_count, l->rela_cap, ((Elf64_Rela){l->got_at + 8u * (unsigned)l->globals[g].got, ELF64_R_INFO((uint64_t)l->globals[g].import + 1, T(R_AARCH64_GLOB_DAT, R_X86_64_GLOB_DAT)), 0}));
     if (l->rela_count != rela_count) { ok = refuse(l, "a count that is wrong", NULL); goto done; }
     qsort(l->rela, (size_t)l->rela_count, sizeof(*l->rela), by_kind);
-    int plain = 0;
-    while (plain < l->rela_count && !ELF64_R_SYM(l->rela[plain].r_info)) ++plain;
     PUT(S_INTERP, interp); PUT(S_HASH, hash); PUT(S_DYNSYM, dynsym); PUT(S_DYNSTR, dynstr.data); PUT(S_VERSYM, versym); PUT(S_VERNEED, verneed.data);
     PUT(S_RELA, l->rela);
 
@@ -810,13 +820,14 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
         PUT(S_FRAMES, frames.data);
     }
 
-    Elf64_Dyn dyn[DYNAMIC] = {{0}};
+    Elf64_Dyn dyn[DYNAMIC + LIBS + 1] = {{0}};
     int dn = 0;
 #define DYN(tag, value) dyn[dn++] = (Elf64_Dyn){tag, {value}}
     for (int i = 0; i < LIBS; ++i) if (uses[i]) DYN(DT_NEEDED, need_name[i]);
     DYN(DT_GNU_HASH, sec[S_HASH].addr); DYN(DT_STRTAB, sec[S_DYNSTR].addr); DYN(DT_SYMTAB, sec[S_DYNSYM].addr); DYN(DT_STRSZ, dynstr.len); DYN(DT_SYMENT, sizeof(Elf64_Sym)); DYN(DT_DEBUG, 0);
-    DYN(DT_PLTGOT, sec[S_GOT].addr); DYN(DT_RELA, sec[S_RELA].addr); DYN(DT_RELASZ, sec[S_RELA].size); DYN(DT_RELAENT, sizeof(Elf64_Rela)); if (plain) DYN(DT_RELACOUNT, (uint64_t)plain);
+    DYN(DT_PLTGOT, sec[S_GOT].addr); DYN(DT_RELA, sec[S_RELA].addr); DYN(DT_RELASZ, sec[S_RELA].size); DYN(DT_RELAENT, sizeof(Elf64_Rela)); if (l->plain) DYN(DT_RELACOUNT, (uint64_t)l->plain);
     DYN(DT_VERNEED, sec[S_VERNEED].addr); DYN(DT_VERNEEDNUM, (uint64_t)needed); DYN(DT_VERSYM, sec[S_VERSYM].addr); DYN(DT_FLAGS, DF_BIND_NOW); DYN(DT_FLAGS_1, DF_1_NOW | DF_1_PIE);
+    if (dn + 1 != dynamic) { ok = refuse(l, "a count that is wrong", NULL); goto done; }
     PUT(S_DYNAMIC, dyn);
 
     /* For tools: the names of functions, and a table of the sections. */

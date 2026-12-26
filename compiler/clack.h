@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CLACK_VERSION "0.9.1"
+#define CLACK_VERSION "0.10.0"
 #define CLACK_SCHEMA_VERSION "1.0.0"
 
 /* ---- Arena Allocator ---- */
@@ -124,6 +124,7 @@ typedef enum DiagLevel {
 
 typedef struct DiagFix {
     bool present;
+    bool applies;
     Span span;
     char *replacement;
     char *message;
@@ -153,6 +154,9 @@ void diag_add(DiagList *dl, DiagLevel level, const char *code, Span span,
 void diag_add_with_fix(DiagList *dl, DiagLevel level, const char *code, Span span,
                        const char *message, const char *note,
                        Span fix_span, const char *replacement, const char *fix_msg);
+void diag_add_with_suggestion(DiagList *dl, DiagLevel level, const char *code, Span span,
+                              const char *message, const char *note,
+                              Span fix_span, const char *replacement, const char *fix_msg);
 void diag_print_human(const DiagList *dl, const SourceSet *ss, FILE *out);
 void diag_print_json(const DiagList *dl, const SourceSet *ss, FILE *out);
 
@@ -194,6 +198,7 @@ typedef struct Token {
     int64_t int_val;
     double float_val;
     const char *num_suffix;
+    uint32_t end_line;
 } Token;
 
 typedef struct TokenList {
@@ -1097,7 +1102,42 @@ typedef struct CodegenOpts {
     struct ClackTests *tests;  /* filled in: what there is to run (testcache.c) */
     StrBuf *wasm;            /* for WebAssembly: what the module gives and takes comes here, for its loader */
     struct CUnits { StrBuf *v; int n; } *units;  /* a long program also in parts that are compiled side by side; none for a short one */
+    bool opt_size;           /* prefer smaller code over aggressive unrolling/inlining */
+    bool disable_opts;       /* skip optional fast-path loop transforms (used by --diff-opt) */
+    struct BuildFacts *facts; /* optional optimizer facts collector (--emit-facts) */
 } CodegenOpts;
+
+typedef struct PassRefusal {
+    char *pass;
+    char *reason;
+} PassRefusal;
+
+typedef struct FnFact {
+    char *name;
+    char *file;
+    uint32_t line;
+    size_t c_bytes;
+    int checks_kept;
+    int checks_elided;
+    char **passes;
+    int pass_count, pass_cap;
+    PassRefusal *refusals;
+    int refusal_count, refusal_cap;
+} FnFact;
+
+typedef struct BuildFacts {
+    FnFact *fns;
+    int fn_count, fn_cap;
+    int current_fn;
+} BuildFacts;
+
+void clack_facts_init(BuildFacts *f);
+void clack_facts_free(BuildFacts *f);
+int clack_facts_begin_fn(BuildFacts *f, const char *name, const char *file, uint32_t line);
+void clack_facts_end_fn(BuildFacts *f, int idx, size_t c_bytes);
+void clack_facts_add_pass(BuildFacts *f, const char *pass);
+void clack_facts_add_refusal(BuildFacts *f, const char *pass, const char *reason);
+void clack_facts_add_check(BuildFacts *f, bool elided);
 
 /* Whether a path (`std::json::parse`) names a function of the standard library. */
 int clack_library_method(const char *name);
@@ -1195,6 +1235,14 @@ typedef struct BuildRequest {
     void *seen_at;
     bool seen_parts;             /* it is enough to look at what the edits since the last such check can have changed */
     bool whole;                  /* go through the stage that knows all types, whatever the program looks like */
+    bool diff_opt;               /* run: compare unoptimized vs optimized execution */
+    bool opt_size;               /* build: optimize for binary size (-Oz/-Os) */
+    bool fix;                    /* check: apply unambiguous diagnostic fixes */
+    bool dry_run;                /* check --fix: show unified diff without writing */
+    bool pgo_train;              /* build: instrument, train with run_argv, rebuild with PGO */
+    bool no_opt;                 /* internal: disable backend and codegen optimizations */
+    const char *facts_path;      /* --emit-facts path */
+    const char *pgo_use;         /* --pgo-use profile path */
 } BuildRequest;
 
 int clack_cmd_new(const char *name);
@@ -1205,6 +1253,7 @@ int clack_cmd_test(const BuildRequest *req);
 int clack_bench_run(const BuildRequest *req, const char *program);  /* benchrun.c */
 int clack_cmd_bench(const BuildRequest *req);
 int clack_cmd_check(const BuildRequest *req);
+int clack_cmd_check_fix(const BuildRequest *req);
 int clack_cmd_verify(const BuildRequest *req);
 int clack_cmd_fmt(const char *path, bool check_only);
 int clack_cmd_doctor(bool json_out);

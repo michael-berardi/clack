@@ -23,6 +23,12 @@ static void help(FILE *out) {
           "Paths default to the current project. Build options:\n"
           "  -o PATH                  Output artifact\n"
           "  --release                Enable optimization\n"
+          "  --opt-size               Optimize for smaller binaries (-Oz/-Os)\n"
+          "  --pgo-train              Build instrumented, train (-- ...), rebuild with PGO\n"
+          "  --pgo-use PATH           Rebuild with a merged Clang PGO profile (.profdata)\n"
+          "  --diff-opt               run: compare unoptimized vs optimized output and exit\n"
+          "  --fix [--dry-run]        check: apply unambiguous fixes (or print diff)\n"
+          "  --emit-facts [PATH]      Write optimizer and build facts JSON\n"
           "  --features A,B           Turn on features, for #[cfg(feature = \"A\")]\n"
           "  --target TRIPLE          Select target (see doctor)\n"
           "  --crate-type TYPE        bin, staticlib or cdylib\n"
@@ -118,7 +124,14 @@ int main(int argc, char **argv) {
         build_opts = true;
         if (eq(a, "--emit-evidence") && (i + 1 == argc || argv[i + 1][0] == '-'))
             req.evidence_path = ".clack-evidence.json";
+        else if (eq(a, "--emit-facts") && (i + 1 == argc || argv[i + 1][0] == '-'))
+            req.facts_path = ".clack-facts.json";
         else if (eq(a, "--release")) req.release = true;
+        else if (eq(a, "--opt-size")) req.opt_size = true;
+        else if (eq(a, "--diff-opt")) req.diff_opt = true;
+        else if (eq(a, "--fix")) req.fix = true;
+        else if (eq(a, "--dry-run")) req.dry_run = true;
+        else if (eq(a, "--pgo-train")) req.pgo_train = true;
         else if (eq(a, "--locked")) req.locked = true;
         else if (eq(a, "--offline")) req.offline = true;
         else if (eq(a, "--strict")) req.verify_strict = true;
@@ -133,7 +146,9 @@ int main(int argc, char **argv) {
                 {"--crate-type", &req.crate_type}, {"--emit-evidence", &req.evidence_path},
                 {"--emit-antt", &req.antt_out_dir}, {"--emit-header", &req.header_out_path},
                 {"--features", &req.features}, {"--save", &req.save}, {"--compare", &req.compare}, {"--against", &req.against},
-                {"--emit-loader", &req.loader_out_path}
+                {"--emit-loader", &req.loader_out_path},
+                {"--emit-facts", &req.facts_path},
+                {"--pgo-use", &req.pgo_use}
             };
             size_t j;
             for (j = 0; j < sizeof(options) / sizeof(*options); ++j) {
@@ -151,7 +166,13 @@ int main(int argc, char **argv) {
     if (eq(cmd, "help")) { help(stdout); return 0; }
     bool runs = eq(cmd, "run") || eq(cmd, "test") || eq(cmd, "bench") || eq(cmd, "eval");
     bool builds = runs || eq(cmd, "build") || eq(cmd, "check") || eq(cmd, "verify");
-    if (req.run_argc && !runs) return usage_error("program arguments not accepted by", cmd);
+    if (req.run_argc && !runs && !(eq(cmd, "build") && req.pgo_train)) return usage_error("program arguments not accepted by", cmd);
+    if (req.diff_opt && !eq(cmd, "run")) return usage_error("--diff-opt is only valid for run", cmd);
+    if (req.fix && !eq(cmd, "check")) return usage_error("--fix is only valid for check", cmd);
+    if (req.dry_run && !req.fix) return usage_error("--dry-run is only valid with --fix", cmd);
+    if ((req.pgo_train || req.pgo_use) && !eq(cmd, "build")) return usage_error("--pgo-train and --pgo-use are only valid for build", cmd);
+    if (req.pgo_train && req.pgo_use) return usage_error("use either --pgo-train or --pgo-use, not both", cmd);
+    if (req.opt_size && !req.release) req.release = true;
     if (req.contracts && !eq(cmd, "test")) return usage_error("--contracts is only valid for test", cmd);
     if ((req.save || req.compare || req.against || req.fail_on_regression) && !eq(cmd, "bench")) return usage_error("--save, --compare, --against and --fail-on-regression are only valid for bench", cmd);
     if (req.fail_on_regression && !req.compare && !req.against) return usage_error("--fail-on-regression needs something to compare with", "--compare NAME or --against COMMAND");

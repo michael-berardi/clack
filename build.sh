@@ -8,7 +8,7 @@ CC="${CC:-cc}"
 CFLAGS="${CFLAGS:--O2 -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -pthread}"
 LDFLAGS="${LDFLAGS:--lm -pthread}"
 
-SRCS=(common diag lexer slice macro parser closures sema generic mir verify codegen_c cas testcache benchrun driver macho elf embed package fetch wasm jsonrpc lsp_tree lsp_names lsp_look lsp_ask lsp main)
+SRCS=(common diag lexer slice macro parser closures sema generic mir verify codegen_c cas testcache benchrun fix driver macho elf embed package fetch wasm jsonrpc lsp_tree lsp_names lsp_look lsp_ask lsp main)
 RUNTIME=(rt sim http net thread ml std check)
 
 # A cross compiler for Windows (CC=x86_64-w64-mingw32-gcc) makes clack.exe.

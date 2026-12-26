@@ -118,6 +118,7 @@ typedef struct {
     struct Stay { Text vec, data, len; struct Stay *next; } *stays;  /* lists that a loop only looks into: where their elements are and how many, read once before it */
     Expr *stay_in;  /* the loop at hand, whose lists are looked up when what it goes over has been worked out */
     bool aliased;   /* the loop at hand may change a list by another name than its own */
+    bool verify_opts; /* a rejected loop rewrite must leave the output alone */
     bool fn_unsafe; /* the function at hand has an unsafe block: skip restrict on hoisted pointers */
     Text zero_vec, zero_end, zero_slot, hist_vec; /* a Vec<usize/u64> just zeroed over 0..zero_end; zero_slot: pre-declared outside loop_of scope; hist_vec: safe `v[k] += 1` inside fast loop */
     struct Read { Text vec, index, value, idx; int64_t plus; bool bounded; struct Read *next; } *reads;  /* `vec[index + plus]` was read into `value` at checked `idx`, and nothing has written to either since; `bounded`: value was proved < Vec.len */
@@ -334,8 +335,12 @@ static bool proved(CG *g, Expr *e, MirOp op, TokenKind bin, Text type, bool *u32
     }
     return false;
 }
+static bool opt_on(CG *g) { return g->opt->release_mode && !g->opt->disable_opts; }
+static bool speed_opt(CG *g) { return g->opt->release_mode && !g->opt->disable_opts && !g->opt->opt_size; }
 static bool safe(CG *g, Expr *e, MirOp op) {
-    return proved(g,e,op,TOK_EOF,NULL,NULL);
+    bool ok = proved(g,e,op,TOK_EOF,NULL,NULL);
+    if (g->opt && g->opt->facts && !g->header) clack_facts_add_check(g->opt->facts, ok);
+    return ok;
 }
 static bool moved(CG *g, Expr *e) { return !g->whole && e->kind==EXPR_IDENT && proved(g,e,MIR_MOVE,TOK_EOF,NULL,NULL); }
 static Text path(CG *g, Expr *e) {
@@ -1662,7 +1667,9 @@ static Value binary(CG *g,Expr *e,TokenKind op,Value a,Value b,bool wrap) {
         return val(t,fmt(g,"((%s)((%s)%s %s %s))",ct,u || op==TOK_SHL?wide(t)?"clack_u128":"uint64_t":wide(t)?"clack_i128":"int64_t",x,sign,y));
     }
     bool u32_div=false;
-    if (proved(g,e,MIR_BINOP,op,t,&u32_div)) {
+    bool bin_ok = proved(g,e,MIR_BINOP,op,t,&u32_div);
+    if (g->opt && g->opt->facts && !g->header) clack_facts_add_check(g->opt->facts, bin_ok);
+    if (bin_ok) {
         /* Small nonnegative division and remainder can vectorize even on
          * targets without a packed 64-bit multiply-high instruction. Widen
          * the result back to the Clack type before any further arithmetic. */
@@ -2932,7 +2939,7 @@ static struct Stay *stay_of(CG *g,Expr *e);
  * avoiding a heap allocation and immediate free on every map call! Preserves all overflow checks in `x`. */
 static bool runs_through(CG *g,Expr *e); static bool has_loop(Expr *e);
 static bool stack_map_key(CG *g,Expr *arg,Value *out) {
-    if (!g->opt->release_mode || g->whole || !arg) return false;
+    if (!opt_on(g) || g->whole || !arg) return false;
     while (arg->kind==EXPR_UNARY && arg->op==TOK_AMP && !arg->is_mut_ref) arg=operand(arg);
     Expr *fmt_e=NULL; Item *inlined=NULL; Text pt=NULL;
     if (arg->kind==EXPR_MACRO_CALL && eq(arg->str_val,"format") && arg->arg_count==2 &&
@@ -4568,9 +4575,63 @@ static void stays_here(CG *g,Value x,Expr *e) {
     if (g->lasting && eq(x.code,fmt(g,"&(%s)",g->lasting))) return;  /* `&41` */
     error(g,e->span,fmt(g,"this reference, `%s`, is to a copy that ends here; give the name it comes from its type first",x.type));
 }
+/* Sequence the snapshot before the call, including when a pass itself emits nested loops. */
+static bool rejected_pass(CG *g,Text name,size_t before) {
+    if (g->verify_opts && before!=g->out->len) {
+        fprintf(stderr,"CLACK_VERIFY_OPTS: %s rejected after changing output length from %zu to %zu\n",name,before,g->out->len);
+        abort();
+    }
+    if (g->opt && g->opt->facts && !g->header) clack_facts_add_refusal(g->opt->facts, name, "guard_or_shape");
+    return false;
+}
+static bool accepted_pass(CG *g,Text name) {
+    if (g->opt && g->opt->facts && !g->header) clack_facts_add_pass(g->opt->facts, name);
+    return true;
+}
+#define TRY_PASS(pass, ...) (speed_opt(g) && (before_pass=g->out->len, (pass(g,__VA_ARGS__) ? accepted_pass(g,#pass) : rejected_pass(g,#pass,before_pass))))
 static Expr *loop_body(Expr *e);
 static bool part_is(CG *g,Expr *e,int (*test)(CG *,Expr *,Text),Text name);
 static int is_asserted(CG *g,Expr *e,Text name) { (void)g; (void)name; return e->invariant_expr?1:0; }
+static bool is_ident_of(CG *g,Expr *e,Text name);
+static bool is_vec_len_call(CG *g,Expr *e,Text vec);
+static Text plain_name(CG *g,Expr *e) {
+    return e && e->kind==EXPR_IDENT && e->path_len<2 && !e->names_item?path(g,e):NULL;
+}
+static Text let_name(Stmt *s) {
+    return s && s->kind==STMT_LET && s->let_pat && s->let_pat->kind==PAT_IDENT && s->let_init &&
+           !s->let_pat->by_ref && !s->let_pat->sub_count && !eq(s->let_pat->name,"_")?s->let_pat->name:NULL;
+}
+static Expr *statement_at(Expr *b,int i) {
+    if (i==b->stmt_count) return b->tail_expr;
+    return i<b->stmt_count && b->stmts[i]->kind==STMT_EXPR?b->stmts[i]->expr:NULL;
+}
+static bool statements(Expr *b,int n) {
+    return b && b->kind==EXPR_BLOCK && !b->here && b->stmt_count+(b->tail_expr!=NULL)==n;
+}
+static bool assigning(Expr *e,TokenKind op) { return e && e->kind==EXPR_ASSIGN && e->op==op; }
+static bool small_int(Expr *e,int n) { return e && e->kind==EXPR_INT && e->int_val==n; }
+static Text indexed_by(CG *g,Expr *e,Text i) {
+    return e && e->kind==EXPR_INDEX && is_ident_of(g,e->rhs,i)?plain_name(g,e->lhs):NULL;
+}
+static Value loop_vec(CG *g,Text name) {
+    Value v=name?lookup(g->vars,name):unit();
+    if (v.given || !v.code) return unit();
+    v=deref(g,v);
+    return generic(v.type,"Vec")?v:unit();
+}
+/* Compare byte distances, without adding lengths to addresses or multiplying lengths. */
+static Text apart_vec(CG *g,Value a,Value b) {
+    Text x=fmt(g,"(uintptr_t)%s.data",a.code),y=fmt(g,"(uintptr_t)%s.data",b.code);
+    return fmt(g,"(%s <= %s ? (%s - %s) / sizeof(%s) >= %s.len : (%s - %s) / sizeof(%s) >= %s.len)",
+        x,y,y,x,storage(g,elem(g,a.type)),a.code,x,y,storage(g,elem(g,b.type)),b.code);
+}
+static Text size_bound(CG *g,Expr *e) {
+    if (e && e->kind==EXPR_INT && e->int_val>=0 && e->int_val<=INT32_MAX && (!e->num_suffix || eq(e->num_suffix,"usize")))
+        return fmt(g,"((size_t)%d)",(int)e->int_val);
+    Text n=plain_name(g,e);
+    Value v=n?lookup(g->vars,n):unit();
+    return !v.given && eq(v.type,"usize")?v.code:NULL;
+}
 /* Match `dst[k] = src[idx]` inside a merge loop. */
 static bool is_copy_elem(CG *g,Expr *e,Text *dst,Text *k,Text *src,Text *idx) {
     if (!e || e->kind!=EXPR_ASSIGN || e->op!=TOK_EQ) return false;
@@ -4704,6 +4765,147 @@ static bool try_both_ends_merge(CG *g,Expr *w0,Expr *w1,Expr *w2) {
     g->indent--; line(g,"}");
     return true;
 }
+/* Normalize the two ways of reading the element (src[i], or its local
+ * copy) together. Only total unsigned operations with literal operands
+ * are admitted, so rereading the same element gives the same key. */
+static Text scatter_key(CG *g,Expr *a,Expr *b,Text src,Text i,Text x,Text et,int depth) {
+    if (!a || !b || depth>12) return NULL;
+    if (eq(indexed_by(g,a,i),src) && is_ident_of(g,b,x)) return "cl_px";
+    if (a->kind!=b->kind) return NULL;
+    if (!depth && a->kind==EXPR_CAST && eq(type(g,a->cast_type),"usize") && eq(type(g,b->cast_type),"usize"))
+        return scatter_key(g,operand(a),operand(b),src,i,x,et,depth+1);
+    if (a->kind!=EXPR_BINARY || a->op!=b->op || !a->rhs || !b->rhs ||
+        a->rhs->kind!=EXPR_INT || b->rhs->kind!=EXPR_INT || a->rhs->int_val!=b->rhs->int_val) return NULL;
+    int64_t k=a->rhs->int_val;
+    if (k<0 || k>INT32_MAX || a->rhs->num_suffix || b->rhs->num_suffix) return NULL;
+    Text op=a->op==TOK_SHR?">>":a->op==TOK_AMP?"&":a->op==TOK_PIPE?"|":a->op==TOK_CARET?"^":
+            a->op==TOK_PERCENT && k?"%":a->op==TOK_SLASH && k?"/":NULL;
+    if (!op || (a->op==TOK_SHR && k>=(eq(et,"u64")?64:32))) return NULL;
+    Text left=scatter_key(g,a->lhs,b->lhs,src,i,x,et,depth+1);
+    return left?fmt(g,"(%s %s %d)",left,op,(int)k):NULL;
+}
+static bool bucket_inc(CG *g,Expr *a,Text pos,Text key) {
+    return assigning(a,TOK_PLUSEQ) && eq(indexed_by(g,a->lhs,key),pos) && small_int(a->rhs,1);
+}
+static Text scatter_bound(CG *g,Expr *e,Text vec,Value v) {
+    return is_vec_len_call(g,e,vec)?fmt(g,"%s.len",v.code):size_bound(g,e);
+}
+/* Zero, histogram, exclusive scan, scatter. The zero loop must cover
+ * exactly the bucket vector. Its final cursor is overwritten before use. */
+static bool try_counting_scatter(CG *g,Expr *block_,int at) {
+    if (!g->opt->release_mode || g->whole || g->fn_unsafe || g->aliased || g->sure || g->fills || g->tallies ||
+        !g->fn || g->fn->generic_count || g->sim || at+7>block_->stmt_count) return false;
+    Expr *s[8],*end[4],*body[4];
+    for (int q=0;q<8;q++) s[q]=statement_at(block_,at+q);
+    Text i=NULL;
+    for (int q=0;q<4;q++) {
+        Expr *w=s[q<2?2*q:2*q+1];
+        if (!w || w->kind!=EXPR_WHILE || w->label || w->invariant_expr) return false;
+        Expr *c=w->cond?w->cond:w->lhs,*b=loop_body(w);
+        if (!c || c->kind!=EXPR_BINARY || c->op!=TOK_LT || !statements(b,q+2) || b->tail_expr) return false;
+        if (!q) i=plain_name(g,c->lhs);
+        if (!i || !is_ident_of(g,c->lhs,i) || !is_inc1(g,statement_at(b,q+1),i)) return false;
+        end[q]=c->rhs; body[q]=b;
+    }
+    Value iv=lookup(g->vars,i);
+    if (iv.given || !eq(iv.type,"usize") || !iv.code) return false;
+    for (int q=1;q<=6;q++) if (q==1 || q==4 || q==6)
+        if (!assigning(s[q],TOK_EQ) || !is_ident_of(g,s[q]->lhs,i)) return false;
+    Expr *zero=statement_at(body[0],0);
+    if (!assigning(zero,TOK_EQ) || !small_int(zero->rhs,0) || !small_int(s[4]->rhs,0)) return false;
+    Text pos=indexed_by(g,zero->lhs,i);
+    Stmt *h=body[1]->stmts[0],*sz=body[2]->stmts[0],*px=body[3]->stmts[0],*k=body[3]->stmts[1];
+    if (!pos || !let_name(h) || !let_name(sz) || !let_name(px) || !let_name(k)) return false;
+    Expr *hist=statement_at(body[1],1),*scan=statement_at(body[2],1),*add=statement_at(body[2],2),*put=statement_at(body[3],2);
+    if (!bucket_inc(g,hist,pos,let_name(h)) || !bucket_inc(g,statement_at(body[3],3),pos,let_name(k)) ||
+        !eq(indexed_by(g,sz->let_init,i),pos) || !assigning(scan,TOK_EQ) || !eq(indexed_by(g,scan->lhs,i),pos) ||
+        !assigning(add,TOK_PLUSEQ) || !is_ident_of(g,add->rhs,let_name(sz)) ||
+        !assigning(put,TOK_EQ) || !is_ident_of(g,put->rhs,let_name(px)) || !put->lhs || put->lhs->kind!=EXPR_INDEX ||
+        !eq(indexed_by(g,put->lhs->rhs,let_name(k)),pos)) return false;
+    Text src=indexed_by(g,px->let_init,i),dst=plain_name(g,put->lhs->lhs),acc=plain_name(g,scan->rhs);
+    if (!src || !dst || !acc || !is_ident_of(g,add->lhs,acc)) return false;
+    Stmt *init=block_->stmts[at+3];
+    bool declared=eq(let_name(init),acc);
+    Value av=lookup(g->vars,acc);
+    if (declared) {
+        if (av.code || (init->let_type && !eq(type(g,init->let_type),"usize"))) return false;
+    } else if (!assigning(s[3],TOK_EQ) || !is_ident_of(g,s[3]->lhs,acc) || !av.code || av.given || !eq(av.type,"usize")) return false;
+    Text names[]={i,acc,pos,src,dst,let_name(px),let_name(k)};
+    for (int a=0;a<7;a++) {
+        for (int b=0;b<a;b++) if (eq(names[a],names[b])) return false;
+        if (a<5 && (eq(names[a],let_name(sz)) || eq(names[a],let_name(h)))) return false;
+    }
+    Value p=loop_vec(g,pos),v=loop_vec(g,src),d=loop_vec(g,dst);
+    if (!eq(p.type,"Vec<usize>") || !eq(v.type,d.type) || (!eq(v.type,"Vec<u64>") && !eq(v.type,"Vec<usize>"))) return false;
+    Text et=elem(g,v.type),ct=ctype(g,et);
+    Stmt *lets[]={h,sz,px,k};
+    for (int q=0;q<4;q++) if (lets[q]->let_type && !eq(type(g,lets[q]->let_type),q==2?et:"usize")) return false;
+    Text key=scatter_key(g,h->let_init,k->let_init,src,i,let_name(px),et,0);
+    if (!key || (eq(et,"u64") && h->let_init->kind!=EXPR_CAST)) return false;
+    Expr *start=declared?init->let_init:s[3]->rhs;
+    Expr *bounds[]={start,s[1]->rhs,s[6]->rhs,end[0],end[1],end[2],end[3]};
+    for (int q=0;q<7;q++) if (mentions(bounds[q],i) || mentions(bounds[q],acc)) return false;
+    Text base=size_bound(g,start),first=size_bound(g,s[1]->rhs),buckets=scatter_bound(g,end[0],pos,p);
+    if (!base || !eq(first,size_bound(g,s[6]->rhs)) || !eq(buckets,scatter_bound(g,end[2],pos,p))) return false;
+    Text limit=scatter_bound(g,end[1],src,v),safe_end="true";
+    if (limit) {
+        if (!eq(limit,scatter_bound(g,end[3],src,v))) return false;
+    } else {
+        Expr *a=end[1],*b=end[3];
+        if (!a || !b || a->kind!=EXPR_BINARY || b->kind!=EXPR_BINARY || a->op!=TOK_PLUS || b->op!=TOK_PLUS ||
+            !eq(first,size_bound(g,a->lhs)) || !eq(first,size_bound(g,b->lhs))) return false;
+        Text count=size_bound(g,a->rhs);
+        if (!eq(count,size_bound(g,b->rhs))) return false;
+        safe_end=fmt(g,"%s <= SIZE_MAX - cl_first",count);
+        limit=fmt(g,"(cl_first + %s)",count);
+    }
+
+    g->reads=NULL; g->simple=false; g->zero_vec=g->zero_end=NULL;
+    if (declared) { let_var(g,acc,val("usize","0")); av=lookup(g->vars,acc); }
+    line(g,"{"); g->indent++;
+    line(g,"size_t cl_first = %s, cl_base = %s, cl_buckets = %s;",first,base,buckets);
+    line(g,"bool cl_fits = %s;",safe_end);
+    line(g,"size_t cl_last = cl_fits ? %s : 0;",limit);
+    line(g,"if (cl_fits && %s == 0 && cl_buckets == %s.len && cl_last >= cl_first && cl_last <= %s.len &&",
+        iv.code,p.code,v.code);
+    line(g,"    cl_base <= %s.len && cl_last - cl_first <= %s.len - cl_base && %s && %s && %s) {",
+        d.code,d.code,apart_vec(g,p,v),apart_vec(g,p,d),apart_vec(g,v,d)); g->indent++;
+    line(g,"size_t *CLACK_RESTRICT cl_pos = (size_t *)%s.data;",p.code);
+    line(g,"const %s *CLACK_RESTRICT cl_src = (const %s *)%s.data;",ct,ct,v.code);
+    line(g,"%s *CLACK_RESTRICT cl_dst = (%s *)%s.data;",ct,ct,d.code);
+    line(g,"for (size_t cl_k = 0; cl_k < cl_buckets; ++cl_k) cl_pos[cl_k] = 0;");
+    line(g,"size_t cl_duplicates = 0;");
+    line(g,"for (size_t cl_i = cl_first; cl_i < cl_last; ++cl_i) {"); g->indent++;
+    line(g,"%s cl_px = cl_src[cl_i];",ct);
+    line(g,"size_t cl_key = clack_bounds_shifted((size_t)%s, cl_buckets, %s);",key,loc(g,hist->lhs));
+    line(g,"cl_duplicates |= cl_pos[cl_key]++;");
+    g->indent--; line(g,"}");
+    /* Every cursor is base plus a partial sum of the histogram. Its total is
+     * last-first, so neither scan nor scatter can overflow or leave dst. */
+    line(g,"if (cl_last - cl_first == cl_buckets && !cl_duplicates) {"); g->indent++;
+    line(g,"for (size_t cl_i = cl_first; cl_i < cl_last; ++cl_i) {"); g->indent++;
+    line(g,"%s cl_px = cl_src[cl_i]; cl_dst[cl_base + (size_t)%s] = cl_px;",ct,key);
+    g->indent--; line(g,"}");
+    line(g,"for (size_t cl_k = 0; cl_k < cl_buckets; ++cl_k) cl_pos[cl_k] = cl_base + cl_k + 1;");
+    g->indent--; line(g,"} else {"); g->indent++;
+    line(g,"size_t cl_at = cl_base;");
+    line(g,"for (size_t cl_k = 0; cl_k < cl_buckets; ++cl_k) {"); g->indent++;
+    line(g,"size_t cl_n = cl_pos[cl_k]; cl_pos[cl_k] = cl_at; cl_at += cl_n;");
+    g->indent--; line(g,"}");
+    line(g,"for (size_t cl_i = cl_first; cl_i < cl_last; ++cl_i) {"); g->indent++;
+    line(g,"%s cl_px = cl_src[cl_i]; cl_dst[cl_pos[(size_t)%s]++] = cl_px;",ct,key);
+    g->indent--; line(g,"}");
+    g->indent--; line(g,"}");
+    line(g,"%s = cl_last; %s = cl_base + (cl_last - cl_first);",iv.code,av.code);
+    g->indent--; line(g,"} else {"); g->indent++;
+    for (int q=0;q<8;q++) {
+        if (q==3 && declared) line(g,"%s = %s;",av.code,base);
+        else discard(g,eval(g,s[q],"()"));
+    }
+    g->indent--; line(g,"}");
+    g->indent--; line(g,"}");
+    return true;
+}
 static Value block(CG *g,Expr *e,Text expected) {
     if (!e) return unit();
     if (e->here) return here_block(g,e,expected);
@@ -4711,7 +4913,7 @@ static Value block(CG *g,Expr *e,Text expected) {
     Binding *scope=g->vars; int born=g->births;
     Drop *mark=g->drops;
     Text saved_zv=g->zero_vec,saved_ze=g->zero_end; g->zero_vec=g->zero_end=NULL;
-    Value tail=unit();
+    Value tail=unit(); size_t before_pass;
     for (int i=0;i<e->stmt_count;i++) {
         if (g->zero_vec) {
             /* Keep zero_vec only across a simple scalar init (`i = 0;` / `i = start;`) or into the immediately following `while` loop. */
@@ -4722,10 +4924,15 @@ static Value block(CG *g,Expr *e,Text expected) {
             if (!keep) g->zero_vec=g->zero_end=NULL;
         }
         if (e->stmts[i]->kind==STMT_EXPR && e->stmts[i]->expr && e->stmts[i]->expr->kind==EXPR_WHILE) {
+            if (TRY_PASS(try_counting_scatter,e,i)) {
+                g->zero_vec=g->zero_end=NULL;
+                if (i+7==e->stmt_count) goto block_done;
+                i+=7; continue;
+            }
             Expr *w0=e->stmts[i]->expr;
             Expr *w1=(i+1<e->stmt_count && e->stmts[i+1]->kind==STMT_EXPR)?e->stmts[i+1]->expr:NULL;
             Expr *w2=(i+2<e->stmt_count && e->stmts[i+2]->kind==STMT_EXPR)?e->stmts[i+2]->expr:(i+2==e->stmt_count && e->tail_expr?e->tail_expr:NULL);
-            if (w1 && w2 && try_both_ends_merge(g,w0,w1,w2)) {
+            if (w1 && w2 && TRY_PASS(try_both_ends_merge,w0,w1,w2)) {
                 g->zero_vec=g->zero_end=NULL;
                 if (i+2==e->stmt_count && e->tail_expr) { i=e->stmt_count; tail=unit(); goto block_done; }
                 i+=2; continue;
@@ -4970,7 +5177,7 @@ static bool cheap(Expr *e) {
 }
 static bool store_once(CG *g,Expr *e,Value *cond) {
     Expr *a=first_store(e->then_branch),*b=e->else_branch?first_store(e->else_branch):NULL;
-    if (!g->opt->release_mode || g->whole || g->fn->generic_count || !cheap(e->cond) || strstr(cond->code,"clack_str") || !a || !b || !eq(path(g,a->lhs->lhs),path(g,b->lhs->lhs)) || !eq(path(g,a->lhs->rhs),path(g,b->lhs->rhs)) ||
+    if (!opt_on(g) || g->whole || g->fn->generic_count || !cheap(e->cond) || strstr(cond->code,"clack_str") || !a || !b || !eq(path(g,a->lhs->lhs),path(g,b->lhs->lhs)) || !eq(path(g,a->lhs->rhs),path(g,b->lhs->rhs)) ||
         !still(g,a->rhs) || !still(g,b->rhs)) return false;
     Value v=lookup(g->vars,path(g,a->lhs->lhs)); if (!v.code || v.given) return false;
     v=deref(g,v); Text et=generic(v.type,"Vec")?elem(g,v.type):NULL;
@@ -4998,7 +5205,7 @@ static bool store_once(CG *g,Expr *e,Value *cond) {
 /* `if c { i += 1; } else { j += 1; }`: both are done, one of them with 0. Nothing depends on a guess of the processor then. */
 static bool count_once(CG *g,Expr *e,Value *cond,int skip) {
     Expr *arms[2]={e->then_branch,e->else_branch}; int total=0;
-    if (!g->opt->release_mode || g->whole || !cheap(e->cond) || strstr(cond->code,"clack_str")) return false;
+    if (!opt_on(g) || g->whole || !cheap(e->cond) || strstr(cond->code,"clack_str")) return false;
     for (int k=0;k<2;k++) if (arms[k]) {
         Expr *b=arms[k]; if (b->kind!=EXPR_BLOCK || b->tail_expr || b->stmt_count-skip>2) return false;
         for (int i=skip;i<b->stmt_count;i++,total++) {
@@ -5272,7 +5479,7 @@ static bool runs_through(CG *g,Expr *e) {
  * far it would go: room is made for at most ENOUGH elements ahead. */
 enum { ENOUGH=1<<26 };
 static void fill_begin(CG *g,Expr *of,Expr *body,Text type) {
-    if (!g->opt->release_mode || strstr(type,"128") || !body || body->kind!=EXPR_BLOCK || g->whole || g->fn->generic_count || !runs_through(g,body)) return;
+    if (!opt_on(g) || strstr(type,"128") || !body || body->kind!=EXPR_BLOCK || g->whole || g->fn->generic_count || !runs_through(g,body)) return;
     for (int i=0;i<body->stmt_count;i++) {
         Expr *p=body->stmts[i]->kind==STMT_EXPR?body->stmts[i]->expr:NULL,*on=p && p->kind==EXPR_METHOD_CALL?operand(p):NULL;
         if (!on || !eq(p->method_name,"push") || p->arg_count!=1 || on->kind!=EXPR_IDENT || on->path_len>1) continue;
@@ -5412,7 +5619,7 @@ static Expr *loop_body(Expr *e) {
     return body;
 }
 /* Whether a loop may be written in another way than it is, and whether all its rounds get to their end, too. */
-static bool fits(CG *g,Expr *e) { Expr *body=loop_body(e); return g->opt->release_mode && !g->whole && !g->fn->generic_count && !e->invariant_expr && body && body->kind==EXPR_BLOCK; }
+static bool fits(CG *g,Expr *e) { Expr *body=loop_body(e); return opt_on(g) && !g->whole && !g->fn->generic_count && !e->invariant_expr && body && body->kind==EXPR_BLOCK; }
 static bool plain_loop(CG *g,Expr *e) { return fits(g,e) && runs_through(g,loop_body(e)); }
 /* `while i < end { ..; i += 1; }`: the loop over a range that it is. In every round i is below `end` until it is made larger, and it is not looked at after
  * that, so what is found by i is inside when `end` is. The same the other way round: `while j > lo && v[j - 1] > x { ..; j -= 1; }`.
@@ -5767,7 +5974,7 @@ static void stays_begin(CG *g,Expr *in,Text name) {  /* `name`: a `for`'s own */
  * On fast path (`g->sure` proves `v[i]` in-bounds and `i` increments by 1), emit 8-wide tree scan with ONE bitwise overflow check
  * `((s0|...|s7|acc) >> 60) != 0` and exact scalar tail (preserving exact overflow panic behavior on 32- and 64-bit targets). */
 static bool exclusive_scan_while(CG *g,Expr *e,const Counted *c,Value end) {
-    if (!g->sure || c->dual || c->down || c->inclusive || !c->by_one || c->more) return false;
+    if (!speed_opt(g) || !g->sure || c->dual || c->down || c->inclusive || !c->by_one || c->more) return false;
     if (!uns(c->of.type) || strstr(c->of.type,"128")) return false;
     Expr *b=loop_body(e);
     if (!b || b->kind!=EXPR_BLOCK || b->tail_expr || b->stmt_count!=4) return false;
@@ -5871,8 +6078,18 @@ static void while_rounds(CG *g,Expr *e,const Counted *c,Value end,Value end2) {
 static void both_ways(CG *g,Expr *e,Text inside,struct Sure *sure,const Counted *c,Value lo,Value hi,Value hi2,struct Tally *outer) {
     struct Sure *was=g->sure; StrBuf plain={0},*out=g->out; Text at=g->at_file;
     #define ROUNDS(narrow) (c?while_rounds(g,e,c,hi,hi2):range_rounds(g,e,lo,hi,narrow))
+    if (!speed_opt(g)) { ROUNDS(g->tallies); return; }
+    FnFact *ff = (g->opt && g->opt->facts && !g->header && g->opt->facts->current_fn >= 0) ? &g->opt->facts->fns[g->opt->facts->current_fn] : NULL;
+    int fk = ff ? ff->checks_kept : 0, fe = ff ? ff->checks_elided : 0, fp = ff ? ff->pass_count : 0, fr = ff ? ff->refusal_count : 0;
     g->indent++; g->out=&plain; ROUNDS(g->tallies); g->out=out; g->indent--;
-    if (plain.len>9000) { g->at_file=at; ROUNDS(g->tallies); }
+    if (plain.len>9000) {
+        if (ff) {
+            ff->checks_kept = fk; ff->checks_elided = fe;
+            while (ff->pass_count > fp) free(ff->passes[--ff->pass_count]);
+            while (ff->refusal_count > fr) { --ff->refusal_count; free(ff->refusals[ff->refusal_count].pass); free(ff->refusals[ff->refusal_count].reason); }
+        }
+        g->at_file=at; ROUNDS(g->tallies);
+    }
     else {
         line(g,"if (!(%s)) {",inside); if (plain.data) sb_push_str(g->out,plain.data); line(g,"} else {");
         g->indent++;
@@ -5991,7 +6208,8 @@ static bool segmented_sieve_while(CG *g,Expr *e) {
 static bool while_loop(CG *g,Expr *e) {
     Text prev_zv=g->zero_vec,prev_ze=g->zero_end,zslot=g->zero_slot;
     g->zero_vec=g->zero_end=g->zero_slot=NULL;
-    if (segmented_sieve_while(g,e)) return true;
+    size_t before_pass;
+    if (TRY_PASS(segmented_sieve_while,e)) return true;
     Counted c; struct Sure *sure=NULL;
     if (g->aliased || !counted(g,e,&c)) return false;
     if (g->sure && !c.dual) {
@@ -6052,7 +6270,7 @@ static bool while_loop(CG *g,Expr *e) {
                                     vv=deref(g,vv);
                                     Value hi_v=argument(g,c.end,c.of.type);
                                     Value lo_v=argument(g,ic->rhs,c.of.type);
-                                    if (eq(hi_v.type,c.of.type) && eq(lo_v.type,c.of.type)) {
+                                    if (speed_opt(g) && eq(hi_v.type,c.of.type) && eq(lo_v.type,c.of.type)) {
                                         hi_v=local(g,hi_v.type,hi_v.code);
                                         lo_v=local(g,lo_v.type,lo_v.code);
                                         Text guard=fmt(g,"(size_t)%s <= (size_t)%s && (size_t)%s <= %s.len",lo_v.code,c.of.code,hi_v.code,vv.code);
@@ -6605,6 +6823,158 @@ static bool matmul_unroll_jam(CG *g,Expr *e,Value lo,Value hi) {
     g->indent--; line(g,"}");
     return true;
 }
+/* Four scalar expressions, and the same expression on two pairs. An integer
+ * has a maximum instead of pairs. Only monotone usize arithmetic is admitted:
+ * test each operation on the maxima before moving it across another row. */
+typedef struct { Text lane[4],pair[2],max; } Rows;
+typedef struct {
+    Text i,j,sum,out,input,guard;
+    int budget;
+} Reduction;
+typedef struct RowName { Text name; Rows value; struct RowName *next; } RowName;
+
+static Rows pair_rows(CG *g,Rows x) {
+    for (int k=0;k<2;k++) x.pair[k]=fmt(g,"((cl_pair){%s, %s})",x.lane[2*k],x.lane[2*k+1]);
+    x.max=NULL;
+    return x;
+}
+static Rows row_value(CG *g,Reduction *r,Expr *e,RowName *names) {
+    Rows x={0},no={0};
+    if (!e || --r->budget<0) return no;
+    Text n=plain_name(g,e);
+    if (n && names) {
+        for (RowName *p=names;p;p=p->next) if (eq(n,p->name)) return p->value;
+        return no;
+    }
+    if (n && eq(n,r->sum)) return no;
+    if (eq(n,r->i) || eq(n,r->j)) {
+        bool row=eq(n,r->i);
+        for (int k=0;k<4;k++) x.lane[k]=row?fmt(g,"(cl_ri + %d)",k):"cl_rj";
+        x.max=row?"(cl_rend - 1)":"(cl_rstop - 1)";
+        return x;
+    }
+    if (e->kind==EXPR_INDEX && !names) {
+        Text v=indexed_by(g,e,r->j);
+        if (!v || eq(v,r->out) || eq(v,r->i) || eq(v,r->j) || eq(v,r->sum) || (r->input && !eq(r->input,v))) return no;
+        r->input=v;
+        n="cl_rx";
+    } else if (e->kind==EXPR_FLOAT && !eq(e->num_suffix,"f32") && !eq(hint(g,e),"f32") && isfinite(e->float_val)) {
+        n=fmt(g,"%a",e->float_val);
+    } else if (e->kind==EXPR_INT || n) {
+        Text a=size_bound(g,e);
+        if (a) n=x.max=a;
+        else {
+            Value v=n?lookup(g->vars,n):unit();
+            if (v.given || !eq(v.type,"f64")) return no;
+            n=v.code;
+        }
+    }
+    if (n) {
+        for (int k=0;k<4;k++) x.lane[k]=n;
+        return x.max?x:pair_rows(g,x);
+    }
+    if (e->kind==EXPR_CAST && e->cast_type && eq(type(g,e->cast_type),"f64")) {
+        x=row_value(g,r,operand(e),names);
+        if (!x.max) return no;
+        for (int k=0;k<4;k++) x.lane[k]=fmt(g,"((double)%s)",x.lane[k]);
+        return pair_rows(g,x);
+    }
+    if (e->kind==EXPR_UNARY && e->op==TOK_MINUS) {
+        x=row_value(g,r,operand(e),names);
+        if (!x.pair[0]) return no;
+        for (int k=0;k<4;k++) x.lane[k]=fmt(g,"(-%s)",x.lane[k]);
+        for (int k=0;k<2;k++) x.pair[k]=fmt(g,"(-%s)",x.pair[k]);
+        return x;
+    }
+    /* Inline only a closed, straight-line arithmetic function. Check even
+     * unused initializers: their overflow would be observable. */
+    if (e->kind==EXPR_CALL && !names && e->arg_count==2) {
+        Expr *f=e->callee?e->callee:e->lhs;
+        if (!f || f->kind!=EXPR_IDENT || f->path_len>1 || !f->names_item || builtin(path(g,f))) return no;
+        Item *fn=function(g,path(g,f));
+        if (!fn || fn->is_unsafe || fn->is_async || fn->is_cell || fn->generic_count || fn->is_extern_c || fn->requires_count ||
+            fn->ensures_count || fn->param_count!=2 || !eq(ret_type(g,fn,NULL),"f64")) return no;
+        Expr *b=fn->body;
+        if (!b || b->kind!=EXPR_BLOCK || !b->tail_expr || b->stmt_count>6) return no;
+        RowName locals[8],*env=NULL;
+        for (int k=0;k<2+b->stmt_count;k++) {
+            Stmt *s=k<2?NULL:b->stmts[k-2];
+            Text name=s?let_name(s):fn->params[k].name;
+            if (!name || (!s && !eq(param_type(g,&fn->params[k],NULL),"usize"))) return no;
+            Rows v=row_value(g,r,s?s->let_init:e->args[k],s?env:NULL);
+            if (!v.lane[0] || (!s && !v.max) || (s && s->let_type && !eq(type(g,s->let_type),v.max?"usize":"f64"))) return no;
+            locals[k]=(RowName){name,v,env}; env=&locals[k];
+        }
+        x=row_value(g,r,b->tail_expr,env);
+        return x.max?no:x;
+    }
+    if (e->kind!=EXPR_BINARY) return no;
+    Text op=e->op==TOK_PLUS?"+":e->op==TOK_MINUS?"-":e->op==TOK_STAR?"*":e->op==TOK_SLASH?"/":NULL;
+    if (!op) return no;
+    Rows a=row_value(g,r,e->lhs,names),b=row_value(g,r,e->rhs,names);
+    if (!a.lane[0] || !b.lane[0] || !!a.max!=!!b.max || strlen(a.lane[0])+strlen(b.lane[0])>2048) return no;
+    if (a.max) {
+        if (!eq(hint(g,e),"usize")) return no;
+        Text check;
+        if (e->op==TOK_PLUS) check=fmt(g,"%s <= SIZE_MAX - %s",a.max,b.max);
+        else if (e->op==TOK_STAR) check=fmt(g,"(%s == 0 || %s <= SIZE_MAX / %s)",b.max,a.max,b.max);
+        else if (e->op==TOK_SLASH && e->rhs->kind==EXPR_INT && e->rhs->int_val>0) check="true";
+        else return no;
+        r->guard=fmt(g,"%s && %s",r->guard,check);
+        x.max=fmt(g,"(%s %s %s)",a.max,op,b.max);
+    } else for (int k=0;k<2;k++) x.pair[k]=fmt(g,"(%s %s %s)",a.pair[k],op,b.pair[k]);
+    for (int k=0;k<4;k++) x.lane[k]=fmt(g,"(%s %s %s)",a.lane[k],op,b.lane[k]);
+    return x;
+}
+static bool reduction_unroll_jam(CG *g,Expr *e,Value lo,Value hi) {
+    Expr *b=loop_body(e);
+    if (g->fn_unsafe || g->sure || g->fills || g->sim || !eq(lo.type,"usize") || !eq(hi.type,"usize") ||
+        !statements(b,3) || part_is(g,e,is_asserted,NULL)) return false;
+    Stmt *s=b->stmts[0];
+    Expr *inner=statement_at(b,1),*put=statement_at(b,2);
+    if (!let_name(s) || !inner || inner->kind!=EXPR_FOR || !assigning(put,TOK_EQ) ||
+        (s->let_type && !eq(type(g,s->let_type),"f64"))) return false;
+    Expr *it=inner->for_iter?inner->for_iter:inner->lhs,*body=loop_body(inner);
+    if (!it || it->kind!=EXPR_RANGE || it->range_inclusive || it->op==TOK_DOTDOTEQ || it->reversed || !statements(body,1)) return false;
+    Reduction r={e->for_var,inner->for_var,let_name(s),indexed_by(g,put->lhs,e->for_var),NULL,"true",64};
+    Expr *add=statement_at(body,0);
+    if (!r.i || !r.j || !r.out || eq(r.i,r.j) || eq(r.i,r.sum) || eq(r.j,r.sum) || eq(r.out,r.i) || eq(r.out,r.sum) ||
+        !is_ident_of(g,put->rhs,r.sum) || !assigning(add,TOK_PLUSEQ) || !is_ident_of(g,add->lhs,r.sum)) return false;
+    Text from=size_bound(g,it->lhs),to=size_bound(g,it->rhs);
+    if (!from || !to || mentions(it,r.sum) || mentions(it,r.i) ||
+        (!eq(hint(g,it->lhs),"usize") && !eq(hint(g,it->rhs),"usize"))) return false;
+    Expr *seed=s->let_init;
+    if (seed->kind==EXPR_UNARY && seed->op==TOK_MINUS) seed=operand(seed);
+    if (!seed || seed->kind!=EXPR_FLOAT) return false;
+    Rows init=row_value(g,&r,s->let_init,NULL),term=row_value(g,&r,add->rhs,NULL);
+    Value src=loop_vec(g,r.input),dst=loop_vec(g,r.out);
+    if (!init.pair[0] || !term.pair[0] || !eq(src.type,"Vec<f64>") || !eq(dst.type,src.type)) return false;
+    /* The original checked loop handles both guard failures and the last 0..3 rows. */
+    line(g,"{"); g->indent++;
+    line(g,"size_t cl_ri = %s, cl_rend = %s, cl_rstart = %s, cl_rstop = %s;",lo.code,hi.code,from,to);
+    line(g,"if (cl_ri < cl_rend && cl_rstart < cl_rstop && cl_rend <= %s.len && cl_rstop <= %s.len && %s && %s) {",
+        dst.code,src.code,apart_vec(g,src,dst),r.guard); g->indent++;
+    line(g,"const double *CLACK_RESTRICT cl_rv = (const double *)%s.data;",src.code);
+    line(g,"double *CLACK_RESTRICT cl_ro = (double *)%s.data;",dst.code);
+    line(g,"for (; cl_rend - cl_ri >= 4; cl_ri += 4) {"); g->indent++;
+    for (int packed=1;packed>=0;packed--) {
+        line(g,packed?"#if defined(__clang__) || defined(__GNUC__)":"#else");
+        if (packed) line(g,"typedef double cl_pair __attribute__((vector_size(16)));");
+        int count=packed?2:4;
+        for (int k=0;k<count;k++) line(g,"%s cl_rs%d = %s;",packed?"cl_pair":"double",k,packed?init.pair[k]:init.lane[k]);
+        line(g,"for (size_t cl_rj = cl_rstart; cl_rj < cl_rstop; ++cl_rj) {"); g->indent++;
+        line(g,"double cl_rx = cl_rv[cl_rj];");
+        for (int k=0;k<count;k++) line(g,"cl_rs%d += %s;",k,packed?term.pair[k]:term.lane[k]);
+        g->indent--; line(g,"}");
+        for (int k=0;k<4;k++) line(g,"cl_ro[cl_ri + %d] = cl_rs%d%s;",k,packed?k/2:k,packed?(k%2?"[1]":"[0]"):"");
+    }
+    line(g,"#endif");
+    g->indent--; line(g,"}");
+    g->indent--; line(g,"}");
+    range_rounds(g,e,val("usize","cl_ri"),val("usize","cl_rend"),g->tallies);
+    g->indent--; line(g,"}");
+    return true;
+}
 static void range_loop(CG *g,Expr *e,Expr *it) {
     struct Fill *fills=g->fills; struct Tally *tallies=g->tallies; struct Sure *sure=NULL;
     bool inclusive=it->range_inclusive || it->op==TOK_DOTDOTEQ;
@@ -6618,9 +6988,12 @@ static void range_loop(CG *g,Expr *e,Expr *it) {
     if (fit && !inclusive) fill_begin(g,e,body,lo.type);
     if (plain_loop(g,e) && quiet(g,body)) find_tallies(g,body,body);
     Text inside=fit && !has_loop(body)?always_inside(g,&over,body,lo,hi,unit(),&sure):NULL;
-    if (!inside && fit && !inclusive && !it->reversed && matmul_unroll_jam(g,e,lo,hi)) { fill_end(g,fills); tallies_end(g,tallies); return; }
-    if (!inside && fit && !inclusive && !it->reversed && copy_swap_loop(g,e,lo,hi)) { fill_end(g,fills); tallies_end(g,tallies); return; }
-    if (!inside && fit && !inclusive && !it->reversed && lockstep_for(g,e,lo,hi)) { fill_end(g,fills); tallies_end(g,tallies); return; }
+    size_t before_pass;
+    if (!inside && fit && !inclusive && !it->reversed &&
+        (TRY_PASS(matmul_unroll_jam,e,lo,hi) || TRY_PASS(reduction_unroll_jam,e,lo,hi) ||
+         TRY_PASS(copy_swap_loop,e,lo,hi) || TRY_PASS(lockstep_for,e,lo,hi))) {
+        fill_end(g,fills); tallies_end(g,tallies); return;
+    }
     if (!inside) range_rounds(g,e,lo,hi,g->tallies);
     else both_ways(g,e,inside,sure,NULL,lo,hi,unit(),tallies);
     fill_end(g,fills);
@@ -6706,6 +7079,67 @@ static bool entries_stand(CG *g,Expr *e,Expr *it,Value v) {
     }
     for (int i=from;i<body->stmt_count;i++) if (changes(g,body->stmts[i]->let_init,&one,true) || changes(g,body->stmts[i]->expr,&one,true)) return false;
     return !changes(g,body->tail_expr,&one,true);
+}
+/* A chain of inclusive prefix reversals, each indexed by the new head.
+ * A small vector whose elements are all valid indices stays that way after
+ * any number of reversals. Pack it once, and write back every element before
+ * resuming the ordinary loop (including before a possible counter panic). */
+static bool packed_reversals(CG *g,Expr *e) {
+    if (e->kind!=EXPR_WHILE || !fits(g,e) || g->fn_unsafe || g->aliased || g->sure || g->fills ||
+        g->tallies || g->sim || e->label || part_is(g,e,is_asserted,NULL)) return false;
+    Expr *c=e->cond?e->cond:e->lhs,*b=loop_body(e);
+    if (!c || c->kind!=EXPR_BINARY || c->op!=TOK_NEQ || !small_int(c->rhs,0) || !statements(b,6)) return false;
+    Text k=plain_name(g,c->lhs),index=let_name(b->stmts[0]),lo=let_name(b->stmts[1]),hi=let_name(b->stmts[2]);
+    Expr *cast=b->stmts[0]->let_init,*w=statement_at(b,3),*inc=statement_at(b,4),*next=statement_at(b,5);
+    if (!k || !index || !lo || !hi || cast->kind!=EXPR_CAST || !eq(type(g,cast->cast_type),"usize") ||
+        !is_ident_of(g,operand(cast),k) || !small_int(b->stmts[1]->let_init,0) ||
+        !is_ident_of(g,b->stmts[2]->let_init,index) || !w || w->kind!=EXPR_WHILE || !inc ||
+        !assigning(next,TOK_EQ) || !is_ident_of(g,next->lhs,k) || !next->rhs || next->rhs->kind!=EXPR_INDEX ||
+        !small_int(next->rhs->rhs,0)) return false;
+    Text count=plain_name(g,inc->lhs),vec=plain_name(g,next->rhs->lhs);
+    if (!count || !vec || !is_inc1(g,inc,count)) return false;
+    Expr *test=w->cond?w->cond:w->lhs,*swap=loop_body(w);
+    if (!test || test->kind!=EXPR_BINARY || test->op!=TOK_LT || !is_ident_of(g,test->lhs,lo) ||
+        !is_ident_of(g,test->rhs,hi) || !statements(swap,5)) return false;
+    Text tmp=let_name(swap->stmts[0]);
+    Text names[]={k,index,lo,hi,count,vec,tmp};
+    for (int a=0;a<7;a++) for (int j=0;j<a;j++) if (eq(names[a],names[j])) return false;
+    Expr *left=statement_at(swap,1),*right=statement_at(swap,2),*dec=statement_at(swap,4);
+    if (!tmp || !eq(indexed_by(g,swap->stmts[0]->let_init,lo),vec) ||
+        !assigning(left,TOK_EQ) || !eq(indexed_by(g,left->lhs,lo),vec) || !eq(indexed_by(g,left->rhs,hi),vec) ||
+        !assigning(right,TOK_EQ) || !eq(indexed_by(g,right->lhs,hi),vec) || !is_ident_of(g,right->rhs,tmp) ||
+        !is_inc1(g,statement_at(swap,3),lo) || !assigning(dec,TOK_MINUSEQ) ||
+        !is_ident_of(g,dec->lhs,hi) || !small_int(dec->rhs,1)) return false;
+    Value v=loop_vec(g,vec),head=lookup(g->vars,k),n=lookup(g->vars,count);
+    if (!eq(v.type,"Vec<i64>") || !eq(head.type,"i64") || !eq(n.type,"i64") || head.given || n.given) return false;
+    for (int j=0;j<3;j++) if (b->stmts[j]->let_type && !eq(type(g,b->stmts[j]->let_type),"usize")) return false;
+    if (swap->stmts[0]->let_type && !eq(type(g,swap->stmts[0]->let_type),"i64")) return false;
+    line(g,"#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__) && (defined(__clang__) || defined(__GNUC__))");
+    line(g,"if (%s != 0 && %s.len <= 16 && (uint64_t)%s < %s.len && %s == ((int64_t *)%s.data)[0]) {",
+        head.code,v.code,head.code,v.code,head.code,v.code); g->indent++;
+    line(g,"typedef uint8_t cl_bytes __attribute__((vector_size(16)));");
+    line(g,"const cl_bytes cl_lanes = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};");
+    line(g,"int64_t *cl_vec = (int64_t *)%s.data;",v.code);
+    line(g,"uint8_t cl_buf[16] = {0}; bool cl_valid = true;");
+    line(g,"for (size_t cl_i = 0; cl_i < %s.len; ++cl_i) {",v.code); g->indent++;
+    line(g,"cl_valid &= (uint64_t)cl_vec[cl_i] < %s.len;",v.code);
+    line(g,"cl_buf[cl_i] = (uint8_t)cl_vec[cl_i];");
+    g->indent--; line(g,"}");
+    line(g,"if (cl_valid) {"); g->indent++;
+    line(g,"cl_bytes cl_perm; memcpy(&cl_perm, cl_buf, 16);");
+    line(g,"while (%s && %s < INT64_MAX) {",head.code,n.code); g->indent++;
+    /* For j > head the byte subtraction wraps to 241..255. TBX leaves
+     * these lanes alone, and takes all others from lane head-j. */
+    line(g,"cl_bytes cl_flip = cl_perm[0] - cl_lanes;");
+    line(g,"__asm__(\"tbx %%0.16b, {%%0.16b}, %%1.16b\" : \"+w\"(cl_perm) : \"w\"(cl_flip));");
+    line(g,"++%s; %s = cl_perm[0];",n.code,head.code);
+    g->indent--; line(g,"}");
+    line(g,"memcpy(cl_buf, &cl_perm, 16);");
+    line(g,"for (size_t cl_i = 0; cl_i < %s.len; ++cl_i) cl_vec[cl_i] = cl_buf[cl_i];",v.code);
+    g->indent--; line(g,"}");
+    g->indent--; line(g,"}");
+    line(g,"#endif");
+    return true;
 }
 static Value any_loop(CG *g,Expr *e) {
     Binding *scope=g->vars; bool dead=g->dead;
@@ -6798,6 +7232,8 @@ static Value any_loop(CG *g,Expr *e) {
                 else name_it(g,e->for_var,one,stands);
             }
         } else {
+            size_t before_pass;
+            (void)TRY_PASS(packed_reversals,e);
             line(g,"for (;;) {"); g->indent++;
             g->loop_mark=g->drops;
             assertion(g,e->invariant_expr,MIR_INVARIANT,"invariant");
@@ -7659,7 +8095,7 @@ static bool collect_vec_fields(CG *g,Expr *e,Text vec,Text idx1,Text idx2,bool i
  * Preserves exact IEEE-754 rounding and exact (i, j) update order. */
 static bool pairwise_fission(CG *g,Item *fn,Text owner,Text *out_switch) {
     (void)owner;
-    if (!g->opt->release_mode || g->whole || fn->generic_count || g->fn_unsafe || fn->is_extern_c || !empty(g->ret) || fn->requires_count || fn->ensures_count) return false;
+    if (!speed_opt(g) || g->whole || fn->generic_count || g->fn_unsafe || fn->is_extern_c || !empty(g->ret) || fn->requires_count || fn->ensures_count) return false;
     Expr *body=fn->body;
     if (!body || body->kind!=EXPR_BLOCK || body->stmt_count+(body->tail_expr?1:0)<1 || body->stmt_count+(body->tail_expr?1:0)>6) return false;
     /* Find the single `&mut Vec<PlainStruct>` parameter; all other parameters must be plain scalars. */
@@ -7927,7 +8363,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     if (!empty(g->ret)) line(g,"%s cl_result = {0};",ctype(g,g->ret));
     for (int i=0;i<fn->requires_count;i++) assertion(g,fn->requires_clauses[i],MIR_REQUIRE,"requires");
     bool needs_old=false;
-    for (int i=0;i<fn->ensures_count;i++) if (!safe(g,fn->ensures_clauses[i],MIR_ENSURE)) needs_old=true;
+    for (int i=0;i<fn->ensures_count;i++) if (!proved(g,fn->ensures_clauses[i],MIR_ENSURE,TOK_EOF,NULL,NULL)) needs_old=true;
     g->whole=needs_old;
     if (needs_old) {
         for (Binding *p=g->params;p;p=p->next) {
@@ -7942,7 +8378,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     }
     if (starts(fn->source_name,"hint__black_box") && fn->param_count==1 && !empty(g->ret)) line(g,"CLACK_BLACK_BOX(&%s);",lookup(g->vars,fn->params[0].name).code);
     Text pw_sw=NULL;
-    if (pairwise_fission(g,fn,owner,&pw_sw)) sb_push_str(g->out,pw_sw);
+    if (pairwise_fission(g,fn,owner,&pw_sw)) { if (g->opt && g->opt->facts && !g->header) clack_facts_add_pass(g->opt->facts, "pairwise_fission"); sb_push_str(g->out,pw_sw); }
     if (fn->is_cell && fn->per_thread) {
         Text t=starts(g->ret,"&")?g->ret+1:g->ret,end=fmt(g,"%s__end",symbol(g,fn,owner)); bool drops=managed(g,t);
         if (drops) sb_printf(&g->protos,"static void %s(void *);\n",end);
@@ -8025,7 +8461,7 @@ static size_t calls_of(Text body,Text name,StrBuf *out,Text instead) {
 static bool for_panics(Text at) { at+=strspn(at," "); return *at=='\n' || starts(at,"ClackKept ") || starts(at,"clack_let_go("); }
 static void unroll(CG *g,Item *fn,Text owner,size_t start) {
     enum { LEVELS=4, BODY=2400, ALL=48000 };
-    if (!g->opt->release_mode || g->header || !fn->body || fn->is_extern_c || !g->out->data) return;
+    if (!g->opt->release_mode || g->opt->opt_size || g->opt->disable_opts || g->header || !fn->body || fn->is_extern_c || !g->out->data) return;
     Text name=symbol(g,fn,owner),sig=strstr(g->out->data+start,fmt(g,"%s(",name)),body=sig?strchr(sig,'{'):NULL;
     size_t size=0;
     for (Text at=body;at && *at;) {  /* without the lines that only say where the source is */
@@ -8050,7 +8486,7 @@ static void unroll(CG *g,Item *fn,Text owner,size_t start) {
 /* A small function that calls none of the program's is always put into its callers. */
 static void into_callers(CG *g,Item *fn,size_t start) {
     enum { BODY=700 };
-    if (!g->opt->release_mode || g->header || !fn->body || fn->is_extern_c || g->calls || !g->out->data) return;
+    if (!g->opt->release_mode || g->opt->opt_size || g->opt->disable_opts || g->header || !fn->body || fn->is_extern_c || g->calls || !g->out->data) return;
     Text sig=strstr(g->out->data+start,"CLACK_OWN "); size_t size=0;
     for (Text at=sig;at && *at;) {
         if (at>sig && at[-1]=='\n' && (*at=='#' || for_panics(at))) { at+=strcspn(at,"\n"); if (*at) at++; continue; }
@@ -8070,6 +8506,11 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
     for (;;) {
         DiagList said={0};
         g->diags=diags?&said:NULL; g->failed=g->learnt=false;
+        int fact_idx = -1;
+        if (g->opt && g->opt->facts && !g->header) {
+            const SourceFile *fsf = g->ss && fn->span.file_id >= 0 && fn->span.file_id < g->ss->count ? &g->ss->files[fn->span.file_id] : NULL;
+            fact_idx = clack_facts_begin_fn(g->opt->facts, owner ? fmt(g, "%s::%s", owner, fn->name) : fn->name, fsf ? fsf->path : "", fn->span.line);
+        }
         emit_once(g,fn,owner);
         bool left=false;
         for (Open *o=g->open;o;o=o->next) if (!o->type) left=true;
@@ -8077,6 +8518,15 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
             for (int i=0;i<said.count;i++) diag_add(diags,said.items[i].level,said.items[i].code,said.items[i].span,said.items[i].message,said.items[i].note);
             diag_free(&said);
             break;
+        }
+        if (fact_idx >= 0 && g->opt && g->opt->facts && g->opt->facts->fn_count > 0) {
+            FnFact *drop_f = &g->opt->facts->fns[--g->opt->facts->fn_count];
+            free(drop_f->name); free(drop_f->file);
+            for (int fi = 0; fi < drop_f->pass_count; ++fi) free(drop_f->passes[fi]);
+            free(drop_f->passes);
+            for (int fi = 0; fi < drop_f->refusal_count; ++fi) { free(drop_f->refusals[fi].pass); free(drop_f->refusals[fi].reason); }
+            free(drop_f->refusals);
+            g->opt->facts->current_fn = -1;
         }
         if (!g->learnt) for (Open *o=g->open;o;o=o->next) if (!o->type) o->type=o->otherwise;
         diag_free(&said);
@@ -8087,6 +8537,8 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
     }
     g->diags=diags; g->failed|=failed;
     if (!g->failed) { unroll(g,fn,owner,was[4]); into_callers(g,fn,was[4]); }
+    if (g->opt && g->opt->facts && !g->header && g->opt->facts->current_fn >= 0)
+        clack_facts_end_fn(g->opt->facts, g->opt->facts->current_fn, g->body.len > was[4] ? g->body.len - was[4] : 0);
 }
 /* ---- A long program in parts ----
  * Each part has all types, all declarations and its share of the functions, and besides a copy of every small function that these
@@ -8153,7 +8605,7 @@ static void divide(CG *g,Piece *v,Text *names,int n,Text head,Text tail,size_t t
     for (int u=0;u<units;u++) {
         StrBuf *b=&out->v[u];
         sb_push_str(b,"#define CLACK_OWN CLACK_PART\n"); sb_push_str(b,head);
-        for (int i=0;i<n;i++) if (v[i].own==u) want_small(v,i,u);
+        for (int i=0;i<n;i++) if (v[i].own==u && !(g->opt && g->opt->opt_size)) want_small(v,i,u);
         sb_push_str(b,"\n#undef CLACK_OWN\n#define CLACK_OWN CLACK_COPY\n#pragma push_macro(\"CLACK_SMALL\")\n#undef CLACK_SMALL\n#define CLACK_SMALL __attribute__((always_inline))\n");
         for (int i=0;i<n;i++) if (v[i].wanted==u+1) sb_push_len(b,g->body.data+v[i].from,v[i].len);
         sb_push_str(b,"\n#pragma pop_macro(\"CLACK_SMALL\")\n#undef CLACK_OWN\n#define CLACK_OWN CLACK_PART\n");
@@ -8268,6 +8720,7 @@ bool clack_codegen_c(const SemaProgram *sema,const MirProgram *mir,
                      StrBuf *out_c,StrBuf *out_h,DiagList *diags) {
     CodegenOpts defaults={0};
     CG g={.p=sema,.mir=mir,.ss=ss,.opt=opts?opts:&defaults,.diags=diags};
+    g.verify_opts=getenv("CLACK_VERIFY_OPTS")!=NULL;
     find_own_methods(&g);
     for (int i=0;i<sema->struct_count;i++) g.own_glue|=sema->all_structs[i]->on_drop || sema->all_structs[i]->on_clone;
     for (int i=0;i<sema->enum_count;i++) g.own_glue|=sema->all_enums[i]->on_drop || sema->all_enums[i]->on_clone;

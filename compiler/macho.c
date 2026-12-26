@@ -23,7 +23,7 @@ typedef struct Atom {
     uint32_t from, size; /* within that section */
     int out;             /* the output section, or NONE */
     uint64_t addr;
-    int same;            /* the atom that stands for this one: equal string constants are kept once */
+    int same;            /* the atom that stands for this one: equal constants are kept once */
     bool live;
 } Atom;
 
@@ -479,22 +479,32 @@ static bool relocate(Link *l, Atom *a, uint8_t *out, const LinkOptions *opt) {
     return true;
 }
 
-static void merge_strings(Link *l) {
-    size_t cap = 64;
-    int strings = 0;
-    for (int i = 0; i < l->atom_count; ++i) strings += l->atoms[i].live && l->objs[l->atoms[i].obj].sects[l->atoms[i].sect].kind == O_CSTRING;
-    while (cap < (size_t)strings * 2) cap *= 2;
+static bool constant(const Atom *a) { return a->live && a->out >= O_CSTRING && a->out <= O_LIT16; }
+static void merge_constants(Link *l) {
+    size_t cap = 64, count = 0;
+    for (int i = 0; i < l->atom_count; ++i) count += constant(&l->atoms[i]);
+    while (cap < count * 2) cap *= 2;
     int *seen = arena_alloc(&l->a, cap * sizeof(int));
     for (size_t i = 0; i < cap; ++i) seen[i] = NONE;
     for (int i = 0; i < l->atom_count; ++i) {
         Atom *a = &l->atoms[i];
-        if (!a->live || l->objs[a->obj].sects[a->sect].kind != O_CSTRING) continue;
-        const char *text = (const char *)bytes_of(l, a);
-        if (!a->size || text[a->size - 1] || strlen(text) + 1 != a->size) continue;  /* not one string on its own */
-        size_t at = hash_name(text) & (cap - 1);
+        if (!constant(a) || !a->size) continue;
+        const Sect *s = &l->objs[a->obj].sects[a->sect];
+        int r = first_rel(s, a->from);
+        if (r < (int)s->h->nreloc && (uint32_t)s->rel[r].r_address < a->from + a->size) continue;
+        const uint8_t *text = bytes_of(l, a);
+        if (a->out == O_CSTRING) {
+            if (text[a->size - 1] || memchr(text, 0, a->size - 1)) continue;  /* one string on its own */
+        } else if (a->size != (4u << (a->out - O_LIT4))) continue;
+        uint32_t h = 2166136261u;
+        for (uint32_t n = 0; n < a->size; ++n) h = (h ^ text[n]) * 16777619u;
+        size_t at = (h ^ (h >> 15)) & (cap - 1);
         for (; seen[at] != NONE; at = (at + 1) & (cap - 1)) {
             Atom *b = &l->atoms[seen[at]];
-            if (b->size == a->size && !memcmp(bytes_of(l, b), text, a->size)) { a->same = seen[at]; break; }
+            if (b->out != a->out || b->size != a->size) continue;
+            /* Layout preserves the offset within the input section's alignment. */
+            if (l->objs[b->obj].sects[b->sect].h->align < s->h->align || ((a->from ^ b->from) & ((1u << s->h->align) - 1))) continue;
+            if (!memcmp(bytes_of(l, b), text, a->size)) { a->same = seen[at]; break; }
         }
         if (a->same == NONE) seen[at] = i;
     }
@@ -676,7 +686,9 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
         a->out = l->objs[a->obj].sects[a->sect].kind;
         if (!relocate(l, a, NULL, opt)) return false;
     }
-    merge_strings(l);
+    merge_constants(l);
+    bool curl = false;
+    for (int g = 0; g < l->global_count; ++g) if (l->globals[g].import != NONE && l->globals[g].lib == 2) curl = true;
 
     /* Sizes first: what each output section holds, and where. */
     uint64_t size[O_COUNT] = {0}, addr[O_COUNT] = {0}, seg_addr[4] = {0}, seg_size[4] = {0}, seg_file[4] = {0}, seg_off[4] = {0};
@@ -708,7 +720,7 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
         sizeof(struct linkedit_data_command) * 3 + sizeof(struct symtab_command) + sizeof(struct dysymtab_command) +
         up(sizeof(struct dylinker_command) + sizeof(dyld), 8) + sizeof(struct uuid_command) + sizeof(struct build_version_command) +
         sizeof(struct entry_point_command) + up(sizeof(struct dylib_command) + sizeof(libsystem), 8) +
-        (opt->curl ? up(sizeof(struct dylib_command) + sizeof(libcurl), 8) : 0);
+        (curl ? up(sizeof(struct dylib_command) + sizeof(libcurl), 8) : 0);
     uint64_t at = BASE + sizeof(struct mach_header_64) + commands + 64;  /* some room for tools that add to the header */
     for (int i = 0; i <= O_CONST; ++i) if (size[i]) { at = up(at, 1ull << align[i]); addr[i] = at; at += size[i]; }
     seg_addr[0] = BASE; seg_size[0] = up(at - BASE, PAGE); seg_file[0] = seg_size[0]; seg_off[0] = 0;
@@ -816,7 +828,7 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
 
     uint8_t *p = file;
 #define WRITE(...) do { __VA_ARGS__; memcpy(p, &c, sizeof(c)); p += sizeof(c); } while (0)
-    WRITE(struct mach_header_64 c = {MH_MAGIC_64, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL, MH_EXECUTE, (uint32_t)(segs + 2 + 10 + (opt->curl != 0)), (uint32_t)commands,
+    WRITE(struct mach_header_64 c = {MH_MAGIC_64, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL, MH_EXECUTE, (uint32_t)(segs + 2 + 10 + curl), (uint32_t)commands,
         MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE | (size[O_THREAD_VARS] ? MH_HAS_TLV_DESCRIPTORS : 0), 0});
     WRITE(struct segment_command_64 c = {.cmd = LC_SEGMENT_64, .cmdsize = sizeof(c), .segname = SEG_PAGEZERO, .vmsize = BASE});
     for (int g = 0; g <= 2; ++g) {
@@ -846,7 +858,7 @@ static bool link_all(Link *l, const LinkInput *in, int count, const LinkOptions 
     WRITE(struct build_version_command c = {LC_BUILD_VERSION, sizeof(c), PLATFORM_MACOS, l->objs[0].minos, l->objs[0].sdk ? l->objs[0].sdk : l->objs[0].minos, 0});
     WRITE(struct entry_point_command c = {LC_MAIN, sizeof(c), address(l, &start) - BASE, 0});
     NAMED(struct dylib_command, libsystem, {.cmd = LC_LOAD_DYLIB, .dylib = {.name.offset = sizeof(struct dylib_command), .timestamp = 2, .current_version = 0x05000000, .compatibility_version = 0x10000}});
-    if (opt->curl) NAMED(struct dylib_command, libcurl, {.cmd = LC_LOAD_DYLIB, .dylib = {.name.offset = sizeof(struct dylib_command), .timestamp = 2, .current_version = 0x90000, .compatibility_version = 0x70000}});
+    if (curl) NAMED(struct dylib_command, libcurl, {.cmd = LC_LOAD_DYLIB, .dylib = {.name.offset = sizeof(struct dylib_command), .timestamp = 2, .current_version = 0x90000, .compatibility_version = 0x70000}});
     WRITE(struct linkedit_data_command c = {LC_FUNCTION_STARTS, sizeof(c), e0 + fix_size, start_size});
     WRITE(struct linkedit_data_command c = {LC_CODE_SIGNATURE, sizeof(c), (uint32_t)signed_end, (uint32_t)(total - signed_end)});
     if ((size_t)(p - file) != sizeof(struct mach_header_64) + commands) { free(file); sb_free(&names); sb_free(&table); return refuse(l, "the header has the wrong size", NULL); }

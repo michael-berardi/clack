@@ -183,7 +183,7 @@ const char *get_text(Reader *r);
 /* ---- lsp.c ---- */
 typedef struct Said {          /* a diagnostic */
     int level; const char *code, *path, *message, *note; uint32_t start, end;
-    const char *fix_path, *fix_text, *fix_message; uint32_t fix_start, fix_end;   /* fix_path NULL: it names no fix */
+    const char *fix_path, *fix_text, *fix_message; uint32_t fix_start, fix_end; bool fix_applies;   /* fix_path NULL: it names no fix */
 } Said;
 typedef struct Project {
     World w;

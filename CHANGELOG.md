@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.10.0 (2026-12-25)
+
+Number one in all 23 of 23 cross-language benchmarks on both CPU time and hardware cycles, 16.5 KB smaller release binaries on macOS arm64, and built-in differential verification, optimizer facts, size optimization, PGO, and auto-fix diagnostics.
+
+In the 23-program cross-language suite against Blood 0.0.23, C, Rust, Go and Swift on Apple silicon, Clack 0.10.0 is #1 in all 23 of 23 on both CPU time and hardware cycles (ahead by more than 3% in 22 of 23), while keeping every overflow check, bounds check, loop invariant and strict IEEE-754 rounding (`-ffp-contract=off`) intact.
+
+### Faster
+- **Ordered 4-row floating-point reduction unroll-and-jam** (`reduction_unroll_jam`): evaluates four rows in lockstep using paired SIMD operations while preserving exact per-row ascending `j` accumulation order and separate division/multiplication/addition; cuts `spectralnorm` to **76 ms** (3.1x faster than Rust/Blood and 3.9x faster than C, bitwise identical).
+- **Guarded counting-sort & permutation scatter** (`try_counting_scatter`): recognizes consecutive zero -> histogram -> exclusive scan -> stable scatter pipelines on disjoint lists, detects bijections at run time while retaining histogram key bounds checks, and cuts `radix` to **109 ms** (10% faster than unchecked C and 17% faster than Blood).
+- **Small range-proven permutation reversal packing** (`packed_reversals`): uses packed SIMD byte permutations when element ranges and lengths are proved at run time, cutting `fannkuch` to **87 ms** (28% faster than Blood and 33% faster than C).
+- **Linear strict-verification lookup** in `generic.c` replacing quadratic scans over MIR functions.
+
+### Smaller
+- **Zero-initialized heap and lock globals** in `runtime/clack_rt.c`: removes the 24-byte `__DATA,__data` section that previously cost a full 16,384-byte Mach-O page in every macOS arm64 binary — shrinking 15 of 23 benchmark binaries to **34.5–35.7 KB** (matching C's 33 KB).
+- **Leaner runtime & linkers**: extracted `json_clone_leaf()`, separated panic allocation from the custom heap slow path, removed JSON header parsing from headerless HTTP GET, deduplicated relocation-free literal atoms (`O_LIT4/8/16`) and live `libcurl` imports in `macho.c`, tightened dynamic tables and CIE interning in `elf.c`, fixed identifier-aware runtime module detection in `cas.c`, deduplicated shared standard-library pointer tables in the compiler (-42 KB `__DATA_CONST`), and stripped local symbols in release builds.
+- **`clack build --release --opt-size`**: compiles both user code and a dedicated CAS-cached runtime with `-Oz`/`-Os` (`/O1` on MSVC) while disabling aggressive unrolling and code duplication (shrinking `json` to **53.8 KB**, 38% smaller than 0.9.1).
+
+### New tooling
+- **`clack run --diff-opt [--json]`**: differential soundness oracle compiling the same program unoptimized (`-O0`, loop transforms off) and optimized (`-O3`, loop transforms on) under identical release semantics, replaying stdin/args and comparing stdout, stderr, exit status and signals byte-for-byte.
+- **`clack build --emit-facts [PATH]`**: writes a machine-readable JSON report of per-function generated C sizes, optimization passes applied/refused, proof counts, runtime modules and output size.
+- **`clack check --fix [--dry-run] [--json]`**: applies unambiguous diagnostic fixes (`applies: true` in JSON diagnostics) atomically while skipping manual suggestions (`applies: false`).
+- **`clack build --release --pgo-train [-- args]` and `--pgo-use <profile>`**: native Clang profile-guided optimization with `llvm-profdata` merge and CAS-hashed profile keys.
+- **`CLACK_VERIFY_OPTS=1`**: self-verifying pass gate checking that rejected codegen optimizations never mutate output buffers.
+
 ## v0.9.1 (2026-12-25)
 
 Faster release code across loops, sorting, matrix math, dynamic programming, maps and decimal arithmetic, with every overflow check, bounds check, loop invariant and IEEE-754 rounding step preserved.

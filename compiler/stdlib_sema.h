@@ -5,12 +5,12 @@
  * function that both have, as fs::read_to_string, is Rust's.
  *
  * Every type of the library is `Name__std` in the program, and a function is `module__name`: what the program calls its own stays apart. */
-static const char *const std_text[]={
+const char *const std_text[]={
 #include "std_library.h"
     NULL
 };
 /* The methods of numbers, texts and lists that are written in Clack (runtime/clack_methods.cl). */
-static const char *const methods_text[]={
+const char *const methods_text[]={
 #include "methods_library.h"
     NULL
 };

@@ -4,6 +4,7 @@ cd "$(dirname "$0")/../.."
 clack="./build/clack"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+export CLACK_VERIFY_OPTS=1
 
 # Helper: assert a program traps in BOTH debug and release with the same panic message!
 check_trap_same() {
@@ -12,13 +13,18 @@ check_trap_same() {
     "$clack" build --release -o "$tmp/${name}_r" "$file" > /dev/null
     set +e
     local d_err r_err d_rc r_rc
-    d_err="$("$tmp/${name}_d" 2>&1 >/dev/null | head -n 1 | sed 's|^.*/||')"; d_rc=$?
-    r_err="$("$tmp/${name}_r" 2>&1 >/dev/null | head -n 1 | sed 's|^.*/||')"; r_rc=$?
+    d_err="$("$tmp/${name}_d" 2>&1 >/dev/null)"; d_rc=$?
+    r_err="$("$tmp/${name}_r" 2>&1 >/dev/null)"; r_rc=$?
     set -e
     if [ "$d_rc" -eq 0 ] || [ "$r_rc" -eq 0 ]; then
         echo "FAIL $name did not trap (debug rc=$d_rc, release rc=$r_rc)"; exit 1
     fi
-    if [ "$d_err" != "$r_err" ]; then
+    d_err="${d_err%%$'\n'*}"
+    r_err="${r_err%%$'\n'*}"
+    # Release strips the source root. Keep the file, line and full message.
+    d_err="${d_err#"$tmp/"}"
+    r_err="${r_err#"$tmp/"}"
+    if [ "$d_rc" != "$r_rc" ] || [ "$d_err" != "$r_err" ] || ! [[ "$d_err" =~ :[0-9]+:\ panic:\  ]]; then
         echo "FAIL $name panic mismatch!"
         echo "  debug:   $d_err"
         echo "  release: $r_err"
@@ -30,27 +36,88 @@ check_trap_same() {
 # 1. Verify bit-identical output between debug and release on opt_passes.cl AND assert all passes fired in generated C!
 cat > "$tmp/save_cc.sh" << 'SH'
 #!/usr/bin/env bash
+set -eu
+args=()
 for a in "$@"; do
-  case "$a" in *.c) cp "$a" "$SAVE_C_OUT" ;; esac
+  case "$a" in *.c)
+    # The backend may compile several translation units concurrently.
+    dir=$(mktemp -d "$SAVE_C_DIR/unit.XXXXXX")
+    if [ "${SCALAR:-0}" = 1 ]; then
+      sed -e 's/^ *#if defined(__clang__) || defined(__GNUC__)$/#if 0/' \
+          -e 's/^ *#if defined(__aarch64__) && defined(__ARM_NEON).*/#if 0/' "$a" > "$dir/unit.c"
+      a="$dir/unit.c"
+    else
+      cp "$a" "$dir/unit.c"
+    fi ;;
+  esac
+  args+=("$a")
 done
-exec "${REAL_CC:-cc}" "$@"
+exec "${REAL_CC:-cc}" "${args[@]}"
 SH
 chmod +x "$tmp/save_cc.sh"
 
 "$clack" build -o "$tmp/opt_debug" tests/trust/opt_passes.cl > /dev/null
-SAVE_C_OUT="$tmp/opt_release.c" CLACK_CACHE_DIR="$tmp/cache_r" CC="$tmp/save_cc.sh" "$clack" build --release -o "$tmp/opt_release" tests/trust/opt_passes.cl > /dev/null
+SAVE_C_DIR="$tmp" CC="$tmp/save_cc.sh" "$clack" build --no-cache --release -o "$tmp/opt_release" tests/trust/opt_passes.cl > /dev/null
+cat "$tmp"/unit.*/unit.c > "$tmp/opt_release.c"
 "$tmp/opt_debug" > "$tmp/out_debug"
 "$tmp/opt_release" > "$tmp/out_release"
 diff -u "$tmp/out_debug" "$tmp/out_release"
 echo "ok   opt_passes.cl debug == release"
 
-for marker in "CLACK_RESTRICT" "clack_put_i64" "cl_s7" "SIZE_MAX >> 1" "cl_bm_ok" "cl_ma" "ClackVec cl_sw" "cl_loc\[8\]" "cl_sr"; do
-    if ! grep -q "$marker" "$tmp/opt_release.c"; then
+for marker in "CLACK_RESTRICT" "clack_put_i64" "cl_s7" "SIZE_MAX >> 1" "cl_bm_ok" "cl_ma" "ClackVec cl_sw" "cl_loc\[8\]" "cl_sr" \
+              "cl_flip = cl_perm" "cl_duplicates |= cl_pos" "cl_dst\[cl_base +" "cl_dst\[cl_pos" "double cl_rs3"; do
+    if ! grep -aq "$marker" "$tmp/opt_release.c"; then
         echo "FAIL optimization pass marker '$marker' did not fire in opt_passes.cl!"
         exit 1
     fi
 done
+[ "$(grep -ac 'typedef double cl_pair' "$tmp/opt_release.c")" -eq 3 ]
+[ "$(grep -ac 'size_t cl_duplicates = 0' "$tmp/opt_release.c")" -eq 2 ]
+SAVE_C_DIR="$tmp" SCALAR=1 CC="$tmp/save_cc.sh" "$clack" build --no-cache --release -o "$tmp/scalar" tests/trust/opt_passes.cl > /dev/null
+"$tmp/scalar" > "$tmp/out_scalar"
+diff -u "$tmp/out_debug" "$tmp/out_scalar"
 echo "ok   all optimization passes verified active in generated C"
+
+# Exercise the same accepted kernels on both sides of their runtime guards.
+sed -n '/^fn coefficient(/,/^\/\/ End of shared kernels/p' tests/trust/opt_passes.cl > "$tmp/kernels"
+kernel_trap() {
+    local name="$1" code="$2" change="${3:-}"
+    sed "$change" "$tmp/kernels" > "$tmp/$name.cl"
+    printf 'fn main() { %s }\n' "$code" >> "$tmp/$name.cl"
+    check_trap_same "$name" "$tmp/$name.cl"
+}
+fp='let v: Vec<f64> = vec![1.0; 8]; let mut a: Vec<f64> = vec![0.0; 8];'
+kernel_trap rows-input "$fp rows(&v, &mut a, 1, 8, 0, 9);"
+kernel_trap rows-output "$fp rows(&v, &mut a, 1, 9, 0, 8);"
+kernel_trap rows-add "$fp affine_rows(&v, &mut a, 8, 18446744073709551615usize);"
+kernel_trap rows-invariant "$fp rows(&v, &mut a, 0, 8, 0, 8);" 's/for j in from\.\.end {/for j in from..end invariant { j < 2 } {/'
+kernel_trap rows-coefficient "$fp rows(&v, &mut a, 0, 8, 0, 8);" 's/let t = a + b;/let t = a + b + 2147483647usize;/;s/t \* (t + 1)/t * (t + 1) * 5/'
+tile='let mut dst: Vec<u64> = vec![0; 4]; let mut pos: Vec<usize> = vec![8; 3]; let src: Vec<u64> = vec![0, 256, 512, 768];'
+kernel_trap tile-key "$tile tile(&src, &mut dst, &mut pos, 1, 3, 0);"
+kernel_trap tile-source "$tile tile(&src, &mut dst, &mut pos, 4, 1, 0);"
+kernel_trap tile-destination "$tile tile(&src, &mut dst, &mut pos, 0, 3, 2);"
+kernel_trap tile-end-overflow "$tile tile(&src, &mut dst, &mut pos, 18446744073709551615usize, 1, 0);"
+kernel_trap tile-scan-overflow "$tile tile(&src, &mut dst, &mut pos, 0, 3, 18446744073709551615usize);"
+kernel_trap tile-invariant "$tile tile(&src, &mut dst, &mut pos, 0, 3, 0);" 's/while i < buckets { let size/while i < buckets invariant { i < 1 } { let size/'
+kernel_trap tile-changed-key "$tile tile(&src, &mut dst, &mut pos, 0, 3, 0);" 's/(x >> 8)/(x >> 7)/'
+kernel_trap tile-side-effect "$tile tile(&src, &mut dst, &mut pos, 0, 3, 0);" 's/let key = ((x >> 8) \& 7) as usize;/let key = { assert!(i < 2); ((x >> 8) \& 7) as usize }; /'
+kernel_trap flip-negative 'let mut a: Vec<i64> = vec![-1, 0]; reversals(&mut a, 0);'
+kernel_trap flip-later-oob 'let mut a: Vec<i64> = vec![2, 0, 3]; reversals(&mut a, 0);'
+kernel_trap flip-overflow 'let mut a: Vec<i64> = vec![3, 0, 1, 2]; reversals(&mut a, 9223372036854775806);'
+kernel_trap flip-invariant 'let mut a: Vec<i64> = vec![3, 0, 1, 2]; reversals(&mut a, 0);' 's/while l < r {/while l < r invariant { l == 0 } {/'
+
+# Only the two unused promises are unproved. Concrete copies can occur later in MIR.
+cat > "$tmp/promises.cl" <<'CL'
+fn first<T: Copy>(x: T) -> i64 ensures { result == 1 } { 1 }
+fn used<T: Copy>(x: T) -> i64 ensures { result == 2 } { 2 }
+fn last<T: Copy>(x: T) -> i64 ensures { result == 3 } { 3 }
+fn main() { println!("{} {}", used(5), used(true)); }
+CL
+if "$clack" verify --strict "$tmp/promises.cl" > "$tmp/promise.log" 2>&1; then exit 1; fi
+[ "$(grep -c 'error\[CL5010\]' "$tmp/promise.log")" -eq 2 ]
+grep -q 'promises.cl:1:' "$tmp/promise.log"
+grep -q 'promises.cl:3:' "$tmp/promise.log"
+echo "ok   strict unused generic diagnostics"
 
 # 2. Panic & soundness tests (all compare debug == release panic message and line!)
 cat > "$tmp/p_scan.cl" << 'CL'

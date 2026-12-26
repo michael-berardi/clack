@@ -5,16 +5,13 @@
  * renaming stops there. */
 #include "lsp.h"
 #include <ctype.h>
-#include "generic_library.h"
 #include "lsp_library.h"
-static const char *const std_text[] = {
-#include "std_library.h"
-    NULL
-};
-static const char *const methods_text[] = {
-#include "methods_library.h"
-    NULL
-};
+
+/* The same source lines that sema.c reads. */
+extern const char *const clack_generic_library[];
+extern const char *const std_text[];
+extern const char *const methods_text[];
+
 enum { DEEP = 40, STEPS = 200000 };
 
 static const char *text_of(const Node *n) { return n->file->text; }

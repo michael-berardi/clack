@@ -116,7 +116,7 @@ int clack_wasm_cc_args(const char **args, const char *cc, const char *target, in
     args[n++] = "--target=wasm32-unknown-unknown";
     args[n++] = "-std=gnu11";
     args[n++] = "-nostdlibinc";
-    args[n++] = opt >= 2 ? "-O3" : "-O1";
+    args[n++] = opt == 4 ? "-Oz" : opt >= 2 ? "-O3" : "-O1";
     if (opt >= 2 && clack_wasm_tools()->together) args[n++] = "-flto";
     args[n++] = "-ffp-contract=off";
     args[n++] = "-fno-math-errno";
@@ -348,7 +348,8 @@ bool clack_wasm_link(Arena *a, const char *target, const char *dir, const char *
     argv[n++] = "--gc-sections";
     argv[n++] = "--stack-first";  /* one that grows too far traps, and does not write over the data */
     argv[n++] = "-z"; argv[n++] = wasi(target) ? "stack-size=8388608" : "stack-size=1048576";
-    if (opt >= 2) { argv[n++] = "--lto-O3"; argv[n++] = "-O2"; }
+    if (opt == 4) { argv[n++] = "--lto-O2"; argv[n++] = "-O2"; }
+    else if (opt >= 2) { argv[n++] = "--lto-O3"; argv[n++] = "-O2"; }
     if (strip) argv[n++] = "--strip-all";
     /* Only what the program declares as a function of C is left to the host; anything else that is missing is an error. */
     StrBuf names = {0};

@@ -9,6 +9,7 @@
 #include "package.h"
 #include "wasm.h"
 #include <ctype.h>
+#include <inttypes.h>
 #include <errno.h>
 #include <sys/stat.h>
 #ifdef _WIN32
@@ -20,6 +21,11 @@
 #define rmdir _rmdir
 #else
 #include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -411,7 +417,94 @@ typedef struct Build {
     char key[65];
     char question[65];  /* what was asked for, without what the sources say; "" where the answer cannot be remembered */
     bool sliced;        /* a test program with only what the tests that are left reach; when it does not build, the whole one is made */
+    BuildFacts facts;
+    const char *linker_used;
+    const char *pgo_gen; /* internal: profile output path during --pgo-train instrumentation */
 } Build;
+
+static char *facts_dup(const char *t) {
+    if (!t) return NULL;
+    size_t n = strlen(t) + 1;
+    char *r = malloc(n);
+    if (!r) abort();
+    return memcpy(r, t, n);
+}
+
+void clack_facts_init(BuildFacts *f) { *f = (BuildFacts){.current_fn = -1}; }
+
+void clack_facts_free(BuildFacts *f) {
+    if (!f) return;
+    for (int i = 0; i < f->fn_count; ++i) {
+        FnFact *fn = &f->fns[i];
+        free(fn->name); free(fn->file);
+        for (int j = 0; j < fn->pass_count; ++j) free(fn->passes[j]);
+        free(fn->passes);
+        for (int j = 0; j < fn->refusal_count; ++j) {
+            free(fn->refusals[j].pass);
+            free(fn->refusals[j].reason);
+        }
+        free(fn->refusals);
+    }
+    free(f->fns);
+    *f = (BuildFacts){.current_fn = -1};
+}
+
+int clack_facts_begin_fn(BuildFacts *f, const char *name, const char *file, uint32_t line) {
+    if (!f) return -1;
+    if (f->fn_count == f->fn_cap) {
+        f->fn_cap = f->fn_cap ? f->fn_cap * 2 : 16;
+        f->fns = realloc(f->fns, (size_t)f->fn_cap * sizeof(FnFact));
+        if (!f->fns) abort();
+    }
+    int idx = f->fn_count++;
+    f->fns[idx] = (FnFact){
+        .name = facts_dup(name ? name : "<anon>"),
+        .file = facts_dup(file ? file : ""),
+        .line = line
+    };
+    f->current_fn = idx;
+    return idx;
+}
+
+void clack_facts_end_fn(BuildFacts *f, int idx, size_t c_bytes) {
+    if (!f || idx < 0 || idx >= f->fn_count) return;
+    f->fns[idx].c_bytes = c_bytes;
+    if (f->current_fn == idx) f->current_fn = -1;
+}
+
+void clack_facts_add_pass(BuildFacts *f, const char *pass) {
+    if (!f || f->current_fn < 0 || f->current_fn >= f->fn_count || !pass) return;
+    FnFact *fn = &f->fns[f->current_fn];
+    if (fn->pass_count == fn->pass_cap) {
+        fn->pass_cap = fn->pass_cap ? fn->pass_cap * 2 : 4;
+        fn->passes = realloc(fn->passes, (size_t)fn->pass_cap * sizeof(char *));
+        if (!fn->passes) abort();
+    }
+    fn->passes[fn->pass_count++] = facts_dup(pass);
+}
+
+void clack_facts_add_refusal(BuildFacts *f, const char *pass, const char *reason) {
+    if (!f || f->current_fn < 0 || f->current_fn >= f->fn_count || !pass) return;
+    FnFact *fn = &f->fns[f->current_fn];
+    const char *rsn = reason ? reason : "unspecified";
+    for (int i = 0; i < fn->refusal_count; ++i)
+        if (!strcmp(fn->refusals[i].pass, pass) && !strcmp(fn->refusals[i].reason, rsn)) return;
+    if (fn->refusal_count == fn->refusal_cap) {
+        fn->refusal_cap = fn->refusal_cap ? fn->refusal_cap * 2 : 4;
+        fn->refusals = realloc(fn->refusals, (size_t)fn->refusal_cap * sizeof(PassRefusal));
+        if (!fn->refusals) abort();
+    }
+    fn->refusals[fn->refusal_count++] = (PassRefusal){
+        .pass = facts_dup(pass),
+        .reason = facts_dup(reason ? reason : "unspecified")
+    };
+}
+
+void clack_facts_add_check(BuildFacts *f, bool elided) {
+    if (!f || f->current_fn < 0 || f->current_fn >= f->fn_count) return;
+    if (elided) ++f->fns[f->current_fn].checks_elided;
+    else ++f->fns[f->current_fn].checks_kept;
+}
 
 static char *temp_path(Build *b, const char *leaf) {
     char *path = join(&b->arena, b->scratch, leaf);
@@ -452,6 +545,7 @@ static void cleanup_build(Build *b) {
     free(b->units.v);
     sb_free(&b->h);
     sb_free(&b->wasm);
+    clack_facts_free(&b->facts);
     diag_free(&b->diags);
     sourceset_free(&b->ss);
     arena_free(&b->arena);
@@ -578,8 +672,12 @@ static bool generate_as_known(Build *b) {
         .header_out_path = r->header_out_path,
         .source_root = r->release ? b->project.root : NULL,
         .wasm = clack_is_wasm(b->target) ? &b->wasm : NULL,
-        .units = r->check_only || b->symbols || clack_is_wasm(b->target) || clack_is_msvc(b->cc) ? NULL : &b->units
+        .units = r->check_only || b->symbols || clack_is_wasm(b->target) || clack_is_msvc(b->cc) ? NULL : &b->units,
+        .opt_size = r->opt_size,
+        .disable_opts = r->no_opt,
+        .facts = r->facts_path ? &b->facts : NULL
     };
+    if (r->facts_path) { clack_facts_free(&b->facts); clack_facts_init(&b->facts); }
     b->wasm.len = 0;
     if (!clack_codegen_c(&b->sema, &b->mir, &b->ss, &opts, &b->c, &b->h, &b->diags) ||
         b->diags.error_count) return false;
@@ -772,6 +870,12 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
         n = m;
         argv[n++] = concat(a, "-I", rt_dir);
         if (lean(b)) argv[n++] = "-DCLACK_LEAN";
+        if (b->pgo_gen) argv[n++] = concat(a, "-fprofile-instr-generate=", b->pgo_gen);
+        if (b->req->pgo_use) {
+            argv[n++] = concat(a, "-fprofile-instr-use=", b->req->pgo_use);
+            argv[n++] = "-Wno-profile-instr-out-of-date";
+            argv[n++] = "-Wno-profile-instr-unprofiled";
+        }
         n = unnamed(b, argv, n);
         for (int k = 0; k < p->flags.n; ++k) argv[n++] = p->flags.v[k];
         for (int k = 0; k < p->pkg_cflags.n; ++k) argv[n++] = p->pkg_cflags.v[k];
@@ -833,6 +937,7 @@ static bool native_compile(Build *b, const char *result, const char *rt_dir,
             if (strstr(b->target, "darwin"))
                 argv[n++] = concat(a, "-Wl,-install_name,@rpath/", basename_of(b->output));
         }
+        if (b->pgo_gen && !msvc) argv[n++] = concat(a, "-fprofile-instr-generate=", b->pgo_gen);
         if (msvc) argv[n++] = concat(a, "/Fe:", result);
         else { argv[n++] = "-o"; argv[n++] = result; }
         for (int k = 0; k < p->flags.n; ++k) argv[n++] = p->flags.v[k];
@@ -882,6 +987,12 @@ static int unit_options(Build *b, const char **argv, int unit, const char *rt_di
     if (n < 0) return -1;
     argv[n++] = concat(a, msvc ? "/I" : "-I", rt_dir);
     if (!unit && !msvc && !clack_is_wasm(b->target) && lean(b)) argv[n++] = "-DCLACK_LEAN";
+    if (!unit && !msvc && b->pgo_gen) argv[n++] = concat(a, "-fprofile-instr-generate=", b->pgo_gen);
+    if (!unit && !msvc && b->req->pgo_use) {
+        argv[n++] = concat(a, "-fprofile-instr-use=", b->req->pgo_use);
+        argv[n++] = "-Wno-profile-instr-out-of-date";
+        argv[n++] = "-Wno-profile-instr-unprofiled";
+    }
     if (!unit && !msvc) n = unnamed(b, argv, n);
     if (unit) {
         const char *original = join(a, p->root, p->sources.v[unit - 1]);
@@ -1102,6 +1213,7 @@ static bool links_itself(Build *b) {
     const Project *p = &b->project;
     const char *with = getenv("CLACK_LINKER");
     if (with && eq(with, "system")) return false;
+    if (b->req->opt_size || b->req->no_opt || b->req->pgo_use || b->pgo_gen) return false;
     return clack_has_linker() && eq(b->target, clack_default_target()) && eq(p->crate, "bin") && !p->sources.n && lean(b) &&
         !p->libs.n && !p->frameworks.n && !p->packages.n && (b->prebuilt_count = clack_runtime_prebuilt(b->c.data, b->target, b->prebuilt + 1)) > 0;
 }
@@ -1222,14 +1334,14 @@ static void ask(Build *b, bool ephemeral) {
     const Project *p = &b->project;
     char cwd[PATH_CAP];
     const char *with = getenv("CLACK_LINKER"), *runtime = getenv("CLACK_ROOT_DIR");
-    if (r->no_cache || r->check_only || r->verbose || r->json_diag || r->evidence_path || r->antt_out_dir || r->header_out_path || !eq(p->crate, "bin") ||
+    if (r->no_cache || r->check_only || r->verbose || r->json_diag || r->evidence_path || r->facts_path || r->antt_out_dir || r->header_out_path || r->no_opt || r->pgo_use || b->pgo_gen || !eq(p->crate, "bin") ||
         p->sources.n || p->flags.n || p->libs.n || p->frameworks.n || p->packages.n || clack_is_wasm(b->target) || !lean(b) || !clack_cwd(cwd, sizeof(cwd))) return;
     StrBuf q = {0};
     const char *parts[] = {b->compiler_sha, b->target, b->cc, b->version, b->quick_version, cwd, p->entry, p->name, r->features ? r->features : "", ephemeral ? "" : b->output, with ? with : "", runtime ? runtime : "", p->manifest ? p->manifest : ""};
     for (size_t i = 0; i < COUNT(parts); ++i) key_part(&q, parts[i]);
     clack_cc_env_key(&q);
     clack_runtime_key(&q, b->target);
-    sb_printf(&q, "%d%d%d%d%d%d%d:", r->contracts, r->release, r->test_mode, r->bench_mode, r->verify_strict, r->strip_binary, b->symbols != NULL);
+    sb_printf(&q, "%d%d%d%d%d%d%d%d:", r->contracts, r->release, r->opt_size, r->test_mode, r->bench_mode, r->verify_strict, r->strip_binary, b->symbols != NULL);
     for (int i = 1; i < p->uses.n; ++i) {
         const Package *k = &p->uses.v[i];
         char sha[65] = "";
@@ -1303,7 +1415,7 @@ static bool compile_artifact(Build *b) {
     const BuildRequest *r = b->req;
     Arena *a = &b->arena;
     Project *p = &b->project;
-    int opt = r->release ? 3 : 0;
+    int opt = r->no_opt ? 0 : r->opt_size ? 4 : r->release ? 3 : 0;
     if (p->packages.n && (!pkg_flags(b, "--cflags", &p->pkg_cflags) ||
         !pkg_flags(b, "--libs", &p->pkg_libs) || !pkg_flags(b, "--modversion", &p->pkg_versions))) return false;
     clack_sweep_private(parent_dir(a, b->output));
@@ -1333,7 +1445,17 @@ static bool compile_artifact(Build *b) {
     char *key = b->key;
     clack_sha256_hex_buf((const uint8_t *)b->c.data, b->c.len, sha);
     key_part(&extra, sha);
-    sb_printf(&extra, "%d:%d:%d:%d:%d:", r->bench_mode, r->strip_binary, p->flags.n, p->libs.n, p->sources.n);
+    sb_printf(&extra, "%d:%d:%d:%d:%d:%d:%d:", r->bench_mode, r->strip_binary, r->opt_size, r->no_opt, p->flags.n, p->libs.n, p->sources.n);
+    if (r->pgo_use) {
+        if (clack_is_msvc(b->cc) || !strstr(b->version, "clang")) {
+            complain("--pgo-use requires a Clang C compiler", b->cc); sb_free(&extra); return false;
+        }
+        char psha[65];
+        if (!clack_sha256_file_hex(r->pgo_use, psha)) {
+            complain("cannot read PGO profile", r->pgo_use); sb_free(&extra); return false;
+        }
+        key_part(&extra, "pgo"); key_part(&extra, psha);
+    }
     const Strings *options[] = {&p->flags, &p->frameworks, &p->packages, &p->pkg_cflags, &p->pkg_libs, &p->pkg_versions};
     for (size_t k = 0; k < COUNT(options); ++k) {
         sb_printf(&extra, "%d:", options[k]->n);
@@ -1360,7 +1482,7 @@ static bool compile_artifact(Build *b) {
         key_part(&extra, src);
         key_part(&extra, sha);
     }
-    bool cache = !r->no_cache && !uncertain;
+    bool cache = !r->no_cache && !uncertain && !b->pgo_gen;
     const char *headers = alone ? "" : cache || p->sources.n > p->own_sources ? headers_key(b, sources, rt_dir, opt) : NULL;
     if (b->outside) {
         complain(concat(a, basename_of(b->reader), ": the C code of a package can only read files that are in it, or are the system's"), b->outside);
@@ -1388,8 +1510,10 @@ static bool compile_artifact(Build *b) {
         }
         if (alone) {
             alone = build_alone(b, result, dwarf, opt);
+            if (alone) b->linker_used = strstr(b->target, "darwin") ? "macho" : "elf";
             if (!alone && !prepare_runtime(b, opt)) return false;
         }
+        if (!alone) b->linker_used = clack_is_wasm(b->target) ? "wasm" : "system";
         if ((!alone && !native_compile(b, result, parent_dir(a, b->runtime), sources, opt)) ||
             !clack_install_artifact(result, b->output, executable)) {
             if (b->sliced && !r->verbose) return false;
@@ -1434,7 +1558,7 @@ static bool aliases(const char *a, const char *b) {
 
 static bool distinct_outputs(Build *b) {
     const BuildRequest *r = b->req;
-    const char *paths[] = {r->check_only ? NULL : b->output, r->header_out_path, r->evidence_path, b->symbols};
+    const char *paths[] = {r->check_only ? NULL : b->output, r->header_out_path, r->evidence_path, r->facts_path, b->symbols};
     for (size_t i = 0; i < COUNT(paths); ++i) {
         if (!paths[i]) continue;
         for (int j = 0; j < b->project.sources.n; ++j) {
@@ -1472,6 +1596,54 @@ static bool export_reports(Build *b) {
             &b->mir, &b->proofs, b->target, version, own_sha, b->binary_sha)) {
             complain("failed to write evidence", path); return false;
         }
+    }
+    if (r->facts_path) {
+        const char *path = r->facts_path;
+        if (clack_is_dir(path)) path = join(&b->arena, path, ".clack-facts.json");
+        StrBuf j = {0};
+        size_t bin_bytes = !r->check_only && b->output ? (size_t)clack_file_size_bytes(b->output) : 0;
+        int opt_lvl = r->no_opt ? 0 : r->opt_size ? 4 : r->release ? 3 : 0;
+        sb_push_str(&j, "{\"schema_version\":\"" CLACK_SCHEMA_VERSION "\",\"clack_version\":\"" CLACK_VERSION "\",\"target\":");
+        sb_push_json_str(&j, b->target ? b->target : "");
+        sb_printf(&j, ",\"release\":%s,\"opt_size\":%s,\"opt_level\":%d,\"linker\":",
+                  r->release ? "true" : "false", r->opt_size ? "true" : "false", opt_lvl);
+        sb_push_json_str(&j, b->linker_used ? b->linker_used : (r->check_only ? "none" : "cache"));
+        sb_printf(&j, ",\"c_bytes\":%zu,\"binary_bytes\":%zu,\"proofs\":{\"proved\":%d,\"runtime_checked\":%d,\"unproved\":%d}",
+                  b->c.len, bin_bytes, b->proofs.proved_count, b->proofs.runtime_checked_count, b->proofs.unproved_count);
+        sb_push_str(&j, ",\"runtime_mods\":[");
+        bool first_mod = true;
+        unsigned mods = b->mods | clack_runtime_mods_used(b->c.data ? b->c.data : "");
+        for (int i = 0; i < CLACK_RT_MOD_COUNT; ++i) {
+            if (!(mods & (1u << i))) continue;
+            if (!first_mod) sb_push_char(&j, ',');
+            first_mod = false;
+            sb_push_json_str(&j, clack_runtime_mod_name(i));
+        }
+        sb_push_str(&j, "],\"functions\":[");
+        for (int i = 0; i < b->facts.fn_count; ++i) {
+            const FnFact *fn = &b->facts.fns[i];
+            if (i) sb_push_char(&j, ',');
+            sb_push_str(&j, "{\"name\":"); sb_push_json_str(&j, fn->name);
+            sb_push_str(&j, ",\"file\":"); sb_push_json_str(&j, fn->file);
+            sb_printf(&j, ",\"line\":%" PRIu32 ",\"c_bytes\":%zu,\"checks_kept\":%d,\"checks_elided\":%d,\"passes\":[",
+                      (unsigned)fn->line, fn->c_bytes, fn->checks_kept, fn->checks_elided);
+            for (int k = 0; k < fn->pass_count; ++k) {
+                if (k) sb_push_char(&j, ',');
+                sb_push_json_str(&j, fn->passes[k]);
+            }
+            sb_push_str(&j, "],\"refusals\":[");
+            for (int k = 0; k < fn->refusal_count; ++k) {
+                if (k) sb_push_char(&j, ',');
+                sb_push_str(&j, "{\"pass\":"); sb_push_json_str(&j, fn->refusals[k].pass);
+                sb_push_str(&j, ",\"reason\":"); sb_push_json_str(&j, fn->refusals[k].reason);
+                sb_push_char(&j, '}');
+            }
+            sb_push_str(&j, "]}");
+        }
+        sb_push_str(&j, "]}\n");
+        bool wrote = make_parent(&b->arena, path) && clack_write_file_atomic(path, j.data, j.len);
+        sb_free(&j);
+        if (!wrote) { complain("failed to write facts", path); return false; }
     }
     return true;
 }
@@ -1550,9 +1722,10 @@ done:
 
 #include "testrun.h"
 
-static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verify, bool ephemeral) {
+static int build_impl_ex(const BuildRequest *req, char *out, size_t cap, bool verify, bool ephemeral, const char *pgo_gen) {
     Build b = {0};
     b.req = req;
+    b.pgo_gen = pgo_gen;
     arena_init(&b.arena);
     sourceset_init(&b.ss);
     diag_init(&b.diags);
@@ -1600,7 +1773,7 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
         ok = true; goto done;
     }
     if (!before && (!analyze(&b) || !distinct_outputs(&b))) goto done;
-    if ((!verify || req->header_out_path) && !generate(&b)) goto done;  /* a check does it, too: some faults show only there */
+    if ((!verify || req->header_out_path || req->facts_path) && !generate(&b)) goto done;  /* a check does it, too: some faults show only there */
     if (req->tests) { tests_found(&b, req->tests); if (tests_over(req, req->tests)) { ok = true; goto done; } }
     if (!req->check_only && starts_first(&b)) { b.cc = b.quick; strcpy(b.version, b.quick_version); }
     if (!req->check_only && !(req->tests ? compile_the_rest(&b, req->tests) : compile_artifact(&b))) goto done;
@@ -1622,7 +1795,12 @@ static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verif
     }
     if (req->verbose && !req->check_only) fprintf(stderr, "clack: built %s (%s)\n", b.output, b.binary_sha);
 done:
-    if (req->json_diag) {
+    if (!ok && !b.diags.error_count && (req->seen || req->json_diag))
+        diag_add(&b.diags, DIAG_ERROR, "E0001", (Span){0}, "build failed", "see driver messages on stderr");
+    if (req->seen) {
+        ClackSeen all = {&b.ss, &b.sema, &b.mir, &b.proofs, &b.diags, &b.project.uses, ok, 0};
+        req->seen(req->seen_at, &all);
+    } else if (req->json_diag) {
         if (!ok && !b.diags.error_count)
             diag_add(&b.diags, DIAG_ERROR, "E0001", (Span){0}, "build failed", "see driver messages on stderr");
         if (verify && ok && !b.diags.count) {
@@ -1638,7 +1816,128 @@ done:
     return ok ? 0 : 1;
 }
 
+static int build_impl(const BuildRequest *req, char *out, size_t cap, bool verify, bool ephemeral) {
+    return build_impl_ex(req, out, cap, verify, ephemeral, NULL);
+}
+
+static bool find_profdata(Arena *a, const char **argv, int *argc) {
+    StrBuf out = {0};
+#ifdef __APPLE__
+    const char *xc[] = {"xcrun", "-f", "llvm-profdata", NULL};
+    if (clack_spawn(xc, &out, SPAWN_DROP_ERRORS, false) == 0 && out.len > 0) {
+        while (out.len && (out.data[out.len - 1] == '\n' || out.data[out.len - 1] == '\r')) out.data[--out.len] = 0;
+        if (*out.data && clack_is_file(out.data)) {
+            argv[0] = arena_strdup(a, out.data);
+            *argc = 1;
+            sb_free(&out);
+            return true;
+        }
+    }
+    sb_free(&out);
+    sb_init(&out);
+#endif
+    const char *lp[] = {"llvm-profdata", "--version", NULL};
+    if (clack_spawn(lp, &out, SPAWN_DROP_ERRORS, false) == 0) {
+        sb_free(&out);
+        argv[0] = "llvm-profdata";
+        *argc = 1;
+        return true;
+    }
+    sb_free(&out);
+    return false;
+}
+
+static int pgo_fail(const BuildRequest *req, const char *msg, const char *arg) {
+    if (req->json_diag) {
+        DiagList dl; diag_init(&dl);
+        diag_add(&dl, DIAG_ERROR, "E0001", (Span){0}, msg, arg);
+        diag_print_json(&dl, NULL, stdout);
+        diag_free(&dl);
+        return 1;
+    }
+    return complain(msg, arg);
+}
+
+static int build_pgo_train(const BuildRequest *req, char *out_bin_path, size_t out_cap) {
+    Arena a;
+    arena_init(&a);
+    const char *target = resolve_target(req->target);
+    if (!target || clack_is_wasm(target)) { arena_free(&a); return pgo_fail(req, "--pgo-train is not supported for target", target ? target : ""); }
+    char ver[VERSION_CAP];
+    const char *cc = find_cc(target, ver);
+    if (!cc || !strstr(ver, "clang")) { arena_free(&a); return pgo_fail(req, "--pgo-train requires a Clang C compiler", cc ? cc : ""); }
+    const char *prof_argv[8];
+    int prof_n = 0;
+    if (!find_profdata(&a, prof_argv, &prof_n)) { arena_free(&a); return pgo_fail(req, "--pgo-train requires llvm-profdata in PATH (or Xcode Command Line Tools)", "llvm-profdata"); }
+
+    char cas_root[PATH_CAP], dir[PATH_CAP];
+    clack_cas_root(cas_root, sizeof(cas_root));
+    if (!*cas_root || !clack_mkdir_p(cas_root) || !clack_private_dir(cas_root, dir, sizeof(dir))) {
+        arena_free(&a); return pgo_fail(req, "cannot create PGO scratch directory", cas_root);
+    }
+    const char *inst_bin = join(&a, dir, strstr(target, "windows") ? "pgo_inst.exe" : "pgo_inst");
+    const char *raw_prof = join(&a, dir, "default.profraw");
+    const char *merged_prof = join(&a, dir, "merged.profdata");
+
+    BuildRequest r1 = *req;
+    r1.release = true;
+    r1.no_cache = true;
+    r1.pgo_train = false;
+    r1.pgo_use = NULL;
+    r1.facts_path = NULL;
+    r1.evidence_path = NULL;
+    r1.json_diag = false;
+    r1.output_path = inst_bin;
+    int rc = build_impl_ex(&r1, NULL, 0, false, true, raw_prof);
+    if (rc != 0) {
+        pgo_fail(req, "PGO instrumented build failed", req->input_path);
+        remove(inst_bin); remove(raw_prof); rmdir(dir); arena_free(&a);
+        return rc;
+    }
+
+    const char **run_argv = arena_alloc(&a, (size_t)(req->run_argc + 4) * sizeof(*run_argv));
+    int rn = 0;
+    run_argv[rn++] = inst_bin;
+    for (int i = 0; i < req->run_argc; ++i) run_argv[rn++] = req->run_argv[i];
+    run_argv[rn] = NULL;
+    if (req->verbose) fprintf(stderr, "clack: running PGO training binary %s\n", inst_bin);
+    StrBuf train_out = {0};
+    rc = clack_spawn(run_argv, req->json_diag ? &train_out : NULL, req->json_diag ? SPAWN_MERGE_ERRORS : SPAWN_ERRORS, req->verbose);
+    sb_free(&train_out);
+    if (rc != 0 || !clack_is_file(raw_prof)) {
+        pgo_fail(req, rc ? "PGO training run failed" : "PGO training produced no profile data", raw_prof);
+        remove(inst_bin); remove(raw_prof); rmdir(dir); arena_free(&a);
+        return 1;
+    }
+
+    prof_argv[prof_n++] = "merge";
+    prof_argv[prof_n++] = "-output";
+    prof_argv[prof_n++] = merged_prof;
+    prof_argv[prof_n++] = raw_prof;
+    prof_argv[prof_n] = NULL;
+    StrBuf merge_err = {0};
+    rc = clack_spawn(prof_argv, &merge_err, SPAWN_MERGE_ERRORS, req->verbose);
+    if (rc != 0 || !clack_is_file(merged_prof)) {
+        if (merge_err.len && !req->json_diag) fwrite(merge_err.data, 1, merge_err.len, stderr);
+        sb_free(&merge_err);
+        pgo_fail(req, "llvm-profdata merge failed", merged_prof);
+        remove(inst_bin); remove(raw_prof); remove(merged_prof); rmdir(dir); arena_free(&a);
+        return 1;
+    }
+    sb_free(&merge_err);
+
+    BuildRequest r2 = *req;
+    r2.release = true;
+    r2.pgo_train = false;
+    r2.pgo_use = merged_prof;
+    rc = build_impl_ex(&r2, out_bin_path, out_cap, false, false, NULL);
+    remove(inst_bin); remove(raw_prof); remove(merged_prof); rmdir(dir);
+    arena_free(&a);
+    return rc;
+}
+
 int clack_cmd_build(const BuildRequest *req, char *out_bin_path, size_t out_cap) {
+    if (req->pgo_train) return build_pgo_train(req, out_bin_path, out_cap);
     return build_impl(req, out_bin_path, out_cap, false, false);
 }
 
@@ -1711,7 +2010,324 @@ static int run_impl(const BuildRequest *req, bool test, bool bench) {
     return rc;
 }
 
-int clack_cmd_run(const BuildRequest *r) { return run_impl(r, false, false); }
+#ifndef _WIN32
+typedef struct DiffRun {
+    StrBuf out, err;
+    int exit_code;
+    int sig;
+    bool timed_out;
+    bool failed;
+} DiffRun;
+
+static int read_fd_into(int fd, StrBuf *buf) {
+    char tmp[4096];
+    ssize_t n = read(fd, tmp, sizeof(tmp));
+    if (n > 0) { sb_push_len(buf, tmp, (size_t)n); return 1; }
+    if (n == 0) return 0;
+    return (errno == EINTR || errno == EAGAIN) ? 1 : -1;
+}
+
+static long elapsed_since_ms(struct timespec t0) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - t0.tv_sec) * 1000L + (now.tv_nsec - t0.tv_nsec) / 1000000L;
+}
+
+static DiffRun exec_captured(const char *exe, const char *const *argv, bool use_path, const char *stdin_path, int timeout_ms) {
+    DiffRun r = {0};
+    int po[2], pe[2], px[2];
+    if (pipe(po) != 0) { r.failed = true; return r; }
+    if (pipe(pe) != 0) { close(po[0]); close(po[1]); r.failed = true; return r; }
+    if (pipe(px) != 0) { close(po[0]); close(po[1]); close(pe[0]); close(pe[1]); r.failed = true; return r; }
+    fcntl(px[1], F_SETFD, FD_CLOEXEC);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(po[0]); close(po[1]); close(pe[0]); close(pe[1]); close(px[0]); close(px[1]);
+        r.failed = true; return r;
+    }
+    if (pid == 0) {
+        close(px[0]);
+        dup2(po[1], STDOUT_FILENO);
+        dup2(pe[1], STDERR_FILENO);
+        close(po[0]); close(po[1]); close(pe[0]); close(pe[1]);
+        int in_fd = open(stdin_path ? stdin_path : "/dev/null", O_RDONLY);
+        if (in_fd < 0) { int e = errno; (void)write(px[1], &e, sizeof(e)); _exit(127); }
+        dup2(in_fd, STDIN_FILENO); close(in_fd);
+        setenv("CLACK_BACKTRACE", "0", 0);
+        if (use_path) execvp(exe, (char *const *)argv);
+        else execv(exe, (char *const *)argv);
+        int e = errno;
+        (void)write(px[1], &e, sizeof(e));
+        _exit(127);
+    }
+    close(po[1]); close(pe[1]); close(px[1]);
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    fcntl(px[0], F_SETFL, O_NONBLOCK);
+    for (;;) {
+        long elapsed_ms = elapsed_since_ms(t0);
+        if (timeout_ms > 0 && elapsed_ms >= timeout_ms) {
+            close(px[0]); close(po[0]); close(pe[0]);
+            kill(pid, SIGKILL);
+            int st0 = 0; while (waitpid(pid, &st0, 0) < 0 && errno == EINTR) {}
+            r.timed_out = true;
+            return r;
+        }
+        struct pollfd xpfd = {.fd = px[0], .events = POLLIN};
+        int wms = timeout_ms > 0 ? (int)(timeout_ms - elapsed_ms) : 100;
+        if (wms > 100) wms = 100;
+        int pr = poll(&xpfd, 1, wms);
+        if (pr == 0) continue;
+        if (pr < 0 && errno == EINTR) continue;
+        int exec_err = 0;
+        ssize_t xn = pr < 0 ? -1 : read(px[0], &exec_err, sizeof(exec_err));
+        if (xn < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        close(px[0]);
+        if (xn != 0) {
+            close(po[0]); close(pe[0]);
+            kill(pid, SIGKILL);
+            int st0 = 0; while (waitpid(pid, &st0, 0) < 0 && errno == EINTR) {}
+            r.failed = true;
+            return r;
+        }
+        break;
+    }
+    fcntl(po[0], F_SETFL, O_NONBLOCK);
+    fcntl(pe[0], F_SETFL, O_NONBLOCK);
+    bool o_open = true, e_open = true, exited = false;
+    int st = 0;
+    while (o_open || e_open || !exited) {
+        long elapsed_ms = elapsed_since_ms(t0);
+        if (timeout_ms > 0 && elapsed_ms >= timeout_ms) {
+            r.timed_out = true;
+            if (!exited) kill(pid, SIGKILL);
+            break;
+        }
+        if (o_open || e_open) {
+            struct pollfd fds[2];
+            int nfds = 0, oi = -1, ei = -1;
+            if (o_open) { oi = nfds; fds[nfds++] = (struct pollfd){.fd = po[0], .events = POLLIN}; }
+            if (e_open) { ei = nfds; fds[nfds++] = (struct pollfd){.fd = pe[0], .events = POLLIN}; }
+            int wait_ms = timeout_ms > 0 ? (int)(timeout_ms - elapsed_ms) : 100;
+            if (wait_ms > 100) wait_ms = 100;
+            if (wait_ms < 1) wait_ms = 1;
+            int pr = poll(fds, (nfds_t)nfds, wait_ms);
+            if (pr < 0 && errno != EINTR) { r.failed = true; if (!exited) kill(pid, SIGKILL); break; }
+            if (pr > 0) {
+                if (oi >= 0 && (fds[oi].revents & (POLLIN | POLLHUP | POLLERR))) {
+                    int rr = read_fd_into(po[0], &r.out);
+                    if (rr < 0) { r.failed = true; close(po[0]); o_open = false; }
+                    else if (rr == 0) { close(po[0]); o_open = false; }
+                }
+                if (ei >= 0 && (fds[ei].revents & (POLLIN | POLLHUP | POLLERR))) {
+                    int rr = read_fd_into(pe[0], &r.err);
+                    if (rr < 0) { r.failed = true; close(pe[0]); e_open = false; }
+                    else if (rr == 0) { close(pe[0]); e_open = false; }
+                }
+            }
+        }
+        if (!exited) {
+            pid_t wr = waitpid(pid, &st, WNOHANG);
+            if (wr == pid) exited = true;
+            else if (wr < 0 && errno != EINTR) { r.failed = true; break; }
+            else if (!o_open && !e_open) {
+                struct timespec sl = {.tv_sec = 0, .tv_nsec = 10000000L};
+                nanosleep(&sl, NULL);
+            }
+        }
+    }
+    if (o_open) close(po[0]);
+    if (e_open) close(pe[0]);
+    if (!exited) {
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    }
+    if (WIFEXITED(st)) r.exit_code = WEXITSTATUS(st);
+    else if (WIFSIGNALED(st)) { r.sig = WTERMSIG(st); r.exit_code = 128 + r.sig; }
+    return r;
+}
+
+static size_t first_diff_offset(const StrBuf *a, const StrBuf *b, size_t *out_line) {
+    size_t n = a->len < b->len ? a->len : b->len, line = 1;
+    for (size_t i = 0; i < n; ++i) {
+        if (a->data[i] != b->data[i]) { *out_line = line; return i; }
+        if (a->data[i] == '\n') ++line;
+    }
+    *out_line = line;
+    return n;
+}
+
+static int run_diff_opt(const BuildRequest *req) {
+    const char *target = resolve_target(req->target);
+    if (!target || clack_is_wasm(target) || !starts_here(target)) {
+        complain("--diff-opt requires a native runnable target", target ? target : "");
+        return 2;
+    }
+    char cas_root[PATH_CAP], dir[PATH_CAP];
+    clack_cas_root(cas_root, sizeof(cas_root));
+    if (!*cas_root || !clack_mkdir_p(cas_root) || !clack_private_dir(cas_root, dir, sizeof(dir))) {
+        complain("cannot create --diff-opt scratch directory", cas_root);
+        return 2;
+    }
+    Arena a;
+    arena_init(&a);
+    const char *ref_bin = join(&a, dir, "ref_bin");
+    const char *opt_bin = join(&a, dir, "opt_bin");
+    int timeout_ms = 30000;
+    const char *env_t = getenv("CLACK_DIFF_TIMEOUT");
+    if (env_t && atoi(env_t) > 0) timeout_ms = atoi(env_t) * 1000;
+
+    const char *stdin_file = NULL;
+    struct stat in_st;
+    if (!isatty(STDIN_FILENO) && fstat(STDIN_FILENO, &in_st) == 0 &&
+        !(S_ISCHR(in_st.st_mode) && in_st.st_size == 0)) {
+        StrBuf inbuf = {0};
+        struct timespec st0;
+        clock_gettime(CLOCK_MONOTONIC, &st0);
+        bool stdin_err = false;
+        int old_fl = fcntl(STDIN_FILENO, F_GETFL, 0);
+        if (old_fl >= 0 && !S_ISREG(in_st.st_mode)) fcntl(STDIN_FILENO, F_SETFL, old_fl | O_NONBLOCK);
+        for (;;) {
+            if (!S_ISREG(in_st.st_mode)) {
+                long rem = timeout_ms - elapsed_since_ms(st0);
+                if (rem <= 0) { stdin_err = true; break; }
+                struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
+                int pr = poll(&pfd, 1, (int)(rem > 250 ? 250 : rem));
+                if (pr == 0) continue;
+                if (pr < 0) { if (errno == EINTR) continue; stdin_err = true; break; }
+            }
+            char tmp[4096];
+            ssize_t got = read(STDIN_FILENO, tmp, sizeof(tmp));
+            if (got > 0) { sb_push_len(&inbuf, tmp, (size_t)got); continue; }
+            if (got == 0) break;
+            if (errno == EINTR || errno == EAGAIN) continue;
+            stdin_err = true;
+            break;
+        }
+        if (old_fl >= 0 && !S_ISREG(in_st.st_mode)) fcntl(STDIN_FILENO, F_SETFL, old_fl);
+        if (!stdin_err && inbuf.len > 0) {
+            stdin_file = join(&a, dir, "stdin.bin");
+            if (!clack_write_file_atomic(stdin_file, inbuf.data, inbuf.len)) stdin_err = true;
+        }
+        sb_free(&inbuf);
+        if (stdin_err) {
+            if (req->json_diag)
+                printf("{\"schema_version\":\"%s\",\"status\":\"inconclusive\",\"reason\":\"stdin capture failed or timed out\"}\n", CLACK_SCHEMA_VERSION);
+            else fprintf(stderr, "clack --diff-opt: INCONCLUSIVE (stdin capture failed or timed out)\n");
+            if (stdin_file) remove(stdin_file); rmdir(dir); arena_free(&a);
+            return 2;
+        }
+    }
+
+    BuildRequest r_ref = *req;
+    r_ref.release = true;
+    r_ref.crate_type = "bin";
+    r_ref.no_opt = true;
+    r_ref.opt_size = false;
+    r_ref.diff_opt = false;
+    r_ref.no_cache = true;
+    r_ref.json_diag = false;
+    r_ref.output_path = ref_bin;
+    int rc_ref = build_impl(&r_ref, NULL, 0, false, true);
+
+    BuildRequest r_opt = *req;
+    r_opt.release = true;
+    r_opt.crate_type = "bin";
+    r_opt.no_opt = false;
+    r_opt.diff_opt = false;
+    r_opt.json_diag = false;
+    r_opt.output_path = opt_bin;
+    int rc_opt = rc_ref == 0 ? build_impl(&r_opt, NULL, 0, false, true) : 1;
+
+    if (rc_ref != 0 || rc_opt != 0) {
+        if (req->json_diag)
+            printf("{\"schema_version\":\"%s\",\"status\":\"inconclusive\",\"reason\":\"build failed\"}\n", CLACK_SCHEMA_VERSION);
+        remove(ref_bin); remove(opt_bin); if (stdin_file) remove(stdin_file); rmdir(dir);
+        arena_free(&a);
+        return 2;
+    }
+
+    Strings runner = runner_words(&a);
+    const char *run_slot = join(&a, dir, "program");
+    const char **argv = arena_alloc(&a, (size_t)(req->run_argc + runner.n + 3) * sizeof(*argv));
+    int rn = 0;
+    if (runner.n) {
+        for (int i = 0; i < runner.n; ++i) argv[rn++] = runner.v[i];
+        argv[rn++] = run_slot;
+    } else {
+        argv[rn++] = "clack-diff-opt";
+    }
+    for (int i = 0; i < req->run_argc; ++i) argv[rn++] = req->run_argv[i];
+    argv[rn] = NULL;
+
+    DiffRun dref = {0}, dopt = {0};
+    if (rename(ref_bin, run_slot) != 0) dref.failed = true;
+    else dref = exec_captured(runner.n ? runner.v[0] : run_slot, argv, runner.n > 0, stdin_file, timeout_ms);
+    remove(run_slot);
+    if (rename(opt_bin, run_slot) != 0) dopt.failed = true;
+    else dopt = exec_captured(runner.n ? runner.v[0] : run_slot, argv, runner.n > 0, stdin_file, timeout_ms);
+    remove(run_slot);
+
+    int status_rc = 0;
+    const char *kind = "match";
+    const char *stream = NULL;
+    size_t diff_off = 0, diff_line = 1;
+    if (dref.failed || dopt.failed || dref.timed_out || dopt.timed_out) {
+        status_rc = 2;
+        kind = "inconclusive";
+    } else if (dref.exit_code != dopt.exit_code || dref.sig != dopt.sig) {
+        status_rc = 1; kind = "mismatch"; stream = "exit";
+    } else if (dref.out.len != dopt.out.len || (dref.out.len && memcmp(dref.out.data, dopt.out.data, dref.out.len))) {
+        status_rc = 1; kind = "mismatch"; stream = "stdout";
+        diff_off = first_diff_offset(&dref.out, &dopt.out, &diff_line);
+    } else if (dref.err.len != dopt.err.len || (dref.err.len && memcmp(dref.err.data, dopt.err.data, dref.err.len))) {
+        status_rc = 1; kind = "mismatch"; stream = "stderr";
+        diff_off = first_diff_offset(&dref.err, &dopt.err, &diff_line);
+    }
+
+    if (req->json_diag) {
+        StrBuf j = {0};
+        sb_printf(&j, "{\"schema_version\":\"%s\",\"status\":\"%s\",\"ref\":{\"exit\":%d,\"signal\":%d,\"timed_out\":%s,\"stdout_bytes\":%zu,\"stderr_bytes\":%zu},\"opt\":{\"exit\":%d,\"signal\":%d,\"timed_out\":%s,\"stdout_bytes\":%zu,\"stderr_bytes\":%zu}",
+                  CLACK_SCHEMA_VERSION, kind,
+                  dref.exit_code, dref.sig, dref.timed_out ? "true" : "false", dref.out.len, dref.err.len,
+                  dopt.exit_code, dopt.sig, dopt.timed_out ? "true" : "false", dopt.out.len, dopt.err.len);
+        if (stream) sb_printf(&j, ",\"diff\":{\"stream\":\"%s\",\"byte\":%zu,\"line\":%zu}", stream, diff_off, diff_line);
+        sb_push_str(&j, "}\n");
+        fwrite(j.data, 1, j.len, stdout);
+        sb_free(&j);
+    } else if (status_rc == 0) {
+        if (dopt.out.len) fwrite(dopt.out.data, 1, dopt.out.len, stdout);
+        if (dopt.err.len) fwrite(dopt.err.data, 1, dopt.err.len, stderr);
+        fprintf(stderr, "clack --diff-opt: OK (exit=%d, stdout=%zu B, stderr=%zu B)\n",
+                dopt.exit_code, dopt.out.len, dopt.err.len);
+    } else if (status_rc == 1) {
+        fprintf(stderr, "clack --diff-opt: MISMATCH in %s (ref exit=%d sig=%d stdout=%zuB stderr=%zuB; opt exit=%d sig=%d stdout=%zuB stderr=%zuB",
+                stream, dref.exit_code, dref.sig, dref.out.len, dref.err.len,
+                dopt.exit_code, dopt.sig, dopt.out.len, dopt.err.len);
+        if (!eq(stream, "exit")) fprintf(stderr, "; first diff at byte %zu line %zu", diff_off, diff_line);
+        fprintf(stderr, ")\n");
+    } else {
+        fprintf(stderr, "clack --diff-opt: INCONCLUSIVE (ref timed_out=%d failed=%d, opt timed_out=%d failed=%d)\n",
+                dref.timed_out, dref.failed, dopt.timed_out, dopt.failed);
+    }
+
+    sb_free(&dref.out); sb_free(&dref.err);
+    sb_free(&dopt.out); sb_free(&dopt.err);
+    remove(ref_bin); remove(opt_bin); if (stdin_file) remove(stdin_file); rmdir(dir);
+    arena_free(&a);
+    return status_rc;
+}
+#else
+static int run_diff_opt(const BuildRequest *req) {
+    (void)req;
+    complain("--diff-opt is not yet supported on Windows", "run");
+    return 2;
+}
+#endif
+
+int clack_cmd_run(const BuildRequest *r) {
+    if (r->diff_opt) return run_diff_opt(r);
+    return run_impl(r, false, false);
+}
 
 int clack_cmd_eval(const BuildRequest *req, const char *code) {
     char cas_root[512];
@@ -1746,9 +2362,10 @@ int clack_cmd_eval(const BuildRequest *req, const char *code) {
 int clack_cmd_test(const BuildRequest *r) { return run_impl(r, true, false); }
 int clack_cmd_bench(const BuildRequest *r) { return run_impl(r, false, true); }
 int clack_cmd_check(const BuildRequest *req) {
+    if (req->fix) return clack_cmd_check_fix(req);
     BuildRequest r = *req;
     r.check_only = true;
-    return r.verify_strict || r.evidence_path || r.antt_out_dir || r.header_out_path ? build_impl(&r, NULL, 0, false, false) : check_impl(&r, false);
+    return r.verify_strict || r.evidence_path || r.facts_path || r.antt_out_dir || r.header_out_path ? build_impl(&r, NULL, 0, false, false) : check_impl(&r, false);
 }
 int clack_cmd_verify(const BuildRequest *req) {
     BuildRequest r = *req;

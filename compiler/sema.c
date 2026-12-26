@@ -1071,7 +1071,7 @@ static void pattern(Sema *s,Pattern *p,char *t,TypeExpr *full,bool matching,bool
         if (v && p->field_names && !p->has_rest && p->sub_count<v->struct_field_count) error(s,"CL3007",p->span,"a field is missing from this pattern; write it, or `..`",variant(p));
         if (p->kind==PAT_IDENT || (p->kind==PAT_ENUM && !p->sub_count && !p->variant)) {
             if (matching && const_named(s,p->name)) {
-                diag_add_with_fix(s->d,DIAG_ERROR,"CL5001",p->span,
+                diag_add_with_suggestion(s->d,DIAG_ERROR,"CL5001",p->span,
                     "pattern binding shadows a constant", "This binds a fresh value, not a comparison. Use a guard to compare it.",
                     p->span,"matched_value","rename the binding, then compare it to the constant in a guard");
             }

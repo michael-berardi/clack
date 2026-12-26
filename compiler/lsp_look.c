@@ -169,7 +169,7 @@ static void send_diags(const ClackSeen *s) {  /* `Q` in place of the files and t
         put_num(&b, d->level); put_text(&b, d->code); put_text(&b, file_of(s->ss, d->span)); put_num(&b, d->span.start); put_num(&b, d->span.end);
         put_text(&b, d->message); put_text(&b, d->note ? d->note : "");
         put_num(&b, d->fix.present);
-        if (d->fix.present) { put_text(&b, file_of(s->ss, d->fix.span)); put_num(&b, d->fix.span.start); put_num(&b, d->fix.span.end); put_text(&b, d->fix.replacement ? d->fix.replacement : ""); put_text(&b, d->fix.message ? d->fix.message : ""); }
+        if (d->fix.present) { put_text(&b, file_of(s->ss, d->fix.span)); put_num(&b, d->fix.span.start); put_num(&b, d->fix.span.end); put_text(&b, d->fix.replacement ? d->fix.replacement : ""); put_text(&b, d->fix.message ? d->fix.message : ""); put_num(&b, d->fix.applies); }
     }
     part('D', &b);
     if (s->of) { part('Q', &b); sb_free(&b); return; }

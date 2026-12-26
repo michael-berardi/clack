@@ -394,31 +394,34 @@ static int own_socket(void *of, curl_socket_t s, curlsocktype what) {
 #endif
     return CURL_SOCKOPT_OK;
 }
+typedef struct {
+    struct curl_slist *list;
+    bool has_ct;
+    const char *error;
+} Headers;
+
+static Headers prepare(ClackString method, ClackString url) {
+    pthread_once(&curl_once, init_curl);
+    bool plain = url.len > 0;
+    for (size_t i = 0; i < url.len; ++i) plain &= (unsigned char)url.data[i] > 32 && url.data[i] != 127;
+    if (!valid_method(method) || !plain) return (Headers){.error = "invalid HTTP method or URL"};
+    return (Headers){0};
+}
+
 /* libcurl's certificate chain and host name verification stay on. TLS is 1.2 or newer. Redirects are followed only
  * when asked for, and only to HTTP and HTTPS; nothing else is allowed for caller-supplied URLs. */
-static ClackHttpResponse perform(ClackString method, ClackString url, ClackString headers,
-                                 ClackString body, const Options *o, bool json, Stream *stream) {
+static ClackHttpResponse perform(ClackString method, ClackString url, Headers headers,
+                                 ClackString body, const Options *o, Stream *stream) {
     Transfer t = {.stream = stream, .max_bytes = o->max_bytes, .follow_redirects = o->redirects > 0, .is_head = clack_str_eq(method, LIT("HEAD"))};
     t.response.body = clack_str_new();
     t.save_to = (char *)o->save_to;
-    struct curl_slist *list = NULL, *resolve = NULL;
+    struct curl_slist *list = headers.list, *resolve = NULL;
     ClackString full = clack_str_clone(url), fields = clack_str_new();
     const char *error = NULL, *kind = "invalid";
     bool stopped = false;
-    pthread_once(&curl_once, init_curl);
     CURLcode res = curl_init_result;
     if (res != CURLE_OK) goto done;
-    bool plain = url.len > 0;
-    for (size_t i = 0; i < url.len; ++i) plain &= (unsigned char)url.data[i] > 32 && url.data[i] != 127;
-    if (!valid_method(method) || !plain) {
-        error = "invalid HTTP method or URL";
-        goto done;
-    }
-    bool has_ct = false;
-    if (!request_headers(headers, &list, json, stream != NULL, &has_ct)) {
-        error = "invalid HTTP headers: expected a JSON object of string fields";
-        goto done;
-    }
+    if (headers.error) { error = headers.error; goto done; }
     t.easy = curl_easy_init();
     if (!t.easy) { res = CURLE_FAILED_INIT; goto done; }
 #define SETOPT(key, value) do { \
@@ -458,7 +461,7 @@ static ClackHttpResponse perform(ClackString method, ClackString url, ClackStrin
             goto done;
         }
         body = fields;
-    } else if (!has_ct && (body.len || clack_str_eq(method, LIT("POST")) || clack_str_eq(method, LIT("PUT")) || clack_str_eq(method, LIT("PATCH")))) {
+    } else if (!headers.has_ct && (body.len || clack_str_eq(method, LIT("POST")) || clack_str_eq(method, LIT("PUT")) || clack_str_eq(method, LIT("PATCH")))) {
         if (!add_header(&list, "Content-Type:")) { res = CURLE_OUT_OF_MEMORY; goto done; }
     }
     SETOPT(URL, full.data);
@@ -558,17 +561,26 @@ done:
     return t.response;
 }
 
+/* Only callers that supply headers need the JSON parser. perform frees even a partially built list. */
+static ClackHttpResponse with_headers(ClackString method, ClackString url, ClackString headers,
+                                      ClackString body, const Options *o, bool json, Stream *stream) {
+    Headers h = prepare(method, url);
+    if (curl_init_result == CURLE_OK && !h.error && !request_headers(headers, &h.list, json, stream != NULL, &h.has_ct))
+        h.error = "invalid HTTP headers: expected a JSON object of string fields";
+    return perform(method, url, h, body, o, stream);
+}
+
 static ClackHttpResponse simple(ClackString method, ClackString url, ClackString headers,
                                 ClackString body, int64_t timeout_ms, bool json, Stream *stream) {
     Options o = {.timeout_ms = timeout_ms > INT_MAX ? INT_MAX : timeout_ms, .max_bytes = -1};
-    return perform(method, url, headers, body, &o, json, stream);
+    return with_headers(method, url, headers, body, &o, json, stream);
 }
 
 ClackHttpResponse clack_http_send(ClackString method, ClackString url, ClackString headers_json,
                                   ClackString body, ClackString options_json) {
     Options o = {.timeout_ms = 30000, .max_bytes = -1};
     ClackHttpResponse r;
-    if (parse_options(options_json, &o)) r = perform(method, url, headers_json, body, &o, false, NULL);
+    if (parse_options(options_json, &o)) r = with_headers(method, url, headers_json, body, &o, false, NULL);
     else r = (ClackHttpResponse){0, clack_str_new(), clack_str_from_cstr("{}"),
                                  clack_str_from_cstr("invalid HTTP options"), false, clack_str_from_cstr("invalid")};
     clack_json_free(o.json);
@@ -581,7 +593,8 @@ ClackHttpResponse clack_http_request(ClackString method, ClackString url, ClackS
 }
 
 ClackHttpResponse clack_http_get(ClackString url) {
-    return clack_http_request(LIT("GET"), url, LIT("{}"), LIT(""), 30000);
+    Options o = {.timeout_ms = 30000, .max_bytes = -1};
+    return perform(LIT("GET"), url, prepare(LIT("GET"), url), LIT(""), &o, NULL);
 }
 
 ClackHttpResponse clack_http_post_json(ClackString url, ClackString headers_json, ClackString body) {

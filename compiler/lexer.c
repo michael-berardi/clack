@@ -110,6 +110,7 @@ static void emit(Lexer *l, TokenKind kind) {
     Token *t = &l->tok;
     t->kind = kind;
     t->span.end = (uint32_t)l->pos;
+    t->end_line = l->line;
     if (!t->text) {
         t->len = l->pos - t->span.start;
         t->text = l->sf->data ? l->sf->data + t->span.start : "";

@@ -1,5 +1,5 @@
 /* The traits of the language and what goes with them, in the language itself. Read only by a program that has traits or type parameters. */
-static const char *const clack_generic_library[] = {
+const char *const clack_generic_library[] = {
     "trait Sized {} trait Send {} trait Sync {} trait Copy: Clone {} trait Eq: PartialEq {} trait Hash {}\n",
     "trait Clone { fn clone(&self) -> Self; }\n",
     "trait Drop { fn drop(&mut self); }\n",

@@ -43,6 +43,7 @@ typedef struct Parser {
     const TokenList *tokens, *file;  /* `file`: all of the file, also where the tokens of a macro are read */
     int pos, depth;
     Span previous;
+    uint32_t prev_end_line;
     Token split;
     bool has_split;
     Inner *inner;
@@ -83,6 +84,7 @@ static const Token *take(Parser *p) {
     if (p->has_split) p->has_split = false;
     else if (t->kind != TOK_EOF) ++p->pos;
     p->previous = t->span;
+    p->prev_end_line = t->end_line ? t->end_line : t->span.line;
     return t;
 }
 static bool eat(Parser *p, TokenKind k) {
@@ -114,7 +116,11 @@ static const Token *expect(Parser *p, TokenKind k) {
         Span at = p->previous;
         at.col += at.end - at.start;
         at.start = at.end;
-        diag_add_with_fix(p->diags, DIAG_ERROR, "CL2001", here(p), msg, NULL, at, ";", "insert a semicolon");
+        uint32_t end_line = p->prev_end_line ? p->prev_end_line : at.line;
+        if (here(p).line > end_line || kind(p) == TOK_RBRACE || kind(p) == TOK_EOF)
+            diag_add_with_fix(p->diags, DIAG_ERROR, "CL2001", here(p), msg, NULL, at, ";", "insert a semicolon");
+        else
+            diag_add_with_suggestion(p->diags, DIAG_ERROR, "CL2001", here(p), msg, NULL, at, ";", "insert a semicolon");
         return NULL;
     }
     fail(p, msg);
