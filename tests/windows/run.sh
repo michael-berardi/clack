@@ -1,8 +1,7 @@
 #!/bin/bash
 # The trust suite's programs as Windows programs: built here for x86_64-pc-windows-gnu, run via PicoSoft by default
-# (native zero-VM execution) or wine/linack/docker fallback, and compared with the lines that rustc's programs print.
-# What Windows itself answers in another way is in <name>.windows.txt beside <name>.txt. What cannot apply is in SKIPPED, what PicoSoft
-# does not run yet in SKIPPED.picosoft. CLACK_WIN_RUNNER=picosoft|wine picks the runner.
+# (no VM required) or wine/linack/docker fallback, and compared with the lines that rustc's programs print.
+# What Windows itself answers in another way is in <name>.windows.txt beside <name>.txt. What cannot apply is in SKIPPED. CLACK_WIN_RUNNER=picosoft|wine selects the runner.
 #   tests/windows/run.sh [part of a name]
 # Needs x86_64-w64-mingw32-gcc, and picosoft (default), wine, linack, or docker.
 set -euo pipefail
@@ -28,7 +27,7 @@ elif command -v wine >/dev/null 2>&1 && wine --version >/dev/null 2>&1; then
 else
   export CLACK_WIN_RUNNER=wine
   [ -n "$ctr" ] || { echo "run.sh: no runner: install picosoft, wine, linack or docker" >&2; exit 2; }
-  if [ "$(basename "$ctr")" = linack ]; then  # linack has no `image inspect` and no `-q`
+  if [ "$(basename "$ctr")" = linack ]; then  # linack has no `image inspect`
     "$ctr" images | grep -q 'clack-windows-wine' || "$ctr" build --platform linux/amd64 -t clack-windows-wine "$root/tests/windows" > "$work/image.log" 2>&1 || { tail -20 "$work/image.log" >&2; exit 2; }
   else
     ctr_ image inspect clack-windows-wine > /dev/null 2>&1 || ctr_ build -q --platform linux/amd64 -t clack-windows-wine "$root/tests/windows" > /dev/null
@@ -44,7 +43,6 @@ else
 fi
 listed() { grep -v '^#' "$root/tests/windows/$2" | grep -qE "^$1( |\$)"; }
 if [ "$CLACK_WIN_RUNNER" = picosoft ] && [ -n "${UPDATE:-}" ]; then echo "run.sh: UPDATE needs CLACK_WIN_RUNNER=wine" >&2; exit 2; fi
-: > "$work/left"
 build() {
   local f=$1 name; name=${f#"$root"/tests/}; name=$(echo "${name#trust/}" | tr / +); name=${name%.cl}
   case "$name" in messages+*) { cat "$f"; echo 'fn said(p: String) -> String { p.strip_prefix("task panicked: ").unwrap_or("?").to_string() }'; } > "$3/$name.cl"; f=$3/$name.cl;; esac  # as in test_messages.sh
@@ -56,7 +54,6 @@ find "$root/tests/trust" "$root/tests/windows" -name '*.cl' | sort | while read 
   name=${f#"$root"/tests/}; name=${name%.cl}
   case "$name" in *"$want"*) ;; *) continue;; esac
   if listed "$name" SKIPPED; then continue; fi
-  if [ "$CLACK_WIN_RUNNER" = picosoft ] && [ -z "${CLACK_WIN_ALL:-}" ] && listed "$name" SKIPPED.picosoft; then echo "$name" >> "$work/left"; continue; fi
   printf '%s\0' "$f"
 done | xargs -0 -P "$jobs" -I{} bash -c 'build "$@"' _ {} "$clack" "$work" | tee "$work/unbuilt"
 x86_64-w64-mingw32-gcc -O1 -o "$work/tools.exe" "$root/tests/windows/tools.c"
@@ -64,5 +61,4 @@ code=0; "${inside[@]}" "$root/tests/windows/run.py" "$root" "$work/exe" "$jobs" 
 # UPDATE=1 writes what was printed as <name>.windows.txt: read each line of it before it is kept.
 for new in "$work"/exe/*.new; do [ -f "$new" ] || continue; at=$(basename "$new" .new | tr + /); [ -f "$root/tests/trust/$at.cl" ] && cp "$new" "$root/tests/trust/$at.windows.txt" || cp "$new" "$root/tests/$at.txt"; done
 [ ! -s "$work/unbuilt" ] || code=1
-if [ -s "$work/left" ]; then echo "not run, PicoSoft does not run them yet (tests/windows/SKIPPED.picosoft): $(tr '\n' ' ' < "$work/left")"; fi
 exit $code

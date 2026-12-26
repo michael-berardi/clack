@@ -1,5 +1,5 @@
 """Runs each compiled Windows program in a folder (via PicoSoft by default, or wine) and compares what it prints. See run.sh."""
-import concurrent.futures, os, pathlib, shutil, subprocess, sys, tempfile
+import concurrent.futures, os, pathlib, shutil, socket, subprocess, sys, tempfile
 
 root, exes, jobs = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), int(sys.argv[3])
 RUNNER = os.environ.get('CLACK_WIN_RUNNER', 'picosoft' if shutil.which('picosoft') else 'wine')
@@ -9,7 +9,11 @@ WORDS = {'File not found.': 'The system cannot find the file specified.', 'Path 
          'Connection refused.': 'No connection could be made because the target machine actively refused it.'}
 
 if RUNNER == 'picosoft':
-    disk = exes.parent / 'drive_c'
+    # Use the runner's actual C: drive, never the user's existing bottle or host tools.
+    home = exes.parent / 'picosoft'
+    os.environ.update(PICOSOFT_HOME=str(home), PICOSOFT_NO_UPDATE_CHECK='1')
+    subprocess.run(['picosoft', 'bottle', 'create', 'default'], check=True, stdout=subprocess.DEVNULL)
+    disk = home / 'bottles' / 'default' / 'drive_c'
     for folder in ('bin', 'usr/bin', 'windows'):
         (disk / folder).mkdir(parents=True, exist_ok=True)
         for tool in 'echo cat sleep env pwd true false'.split():
@@ -34,6 +38,12 @@ def serve(folder):  # the server of test_http_send.sh; its two ports
     server = subprocess.Popen([sys.executable, str(root / 'tests/trust/http_server.py'), str(cert), str(key)], stdout=subprocess.PIPE, text=True)
     return server, server.stdout.readline().split()
 
+def loopback_port():
+    # Each program binds its own listener. Sharing a fixed port races parallel runs.
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return str(s.getsockname()[1])
+
 def one(exe):
     name = exe.stem.replace('+', '/')
     base = root / 'tests/trust' / name
@@ -41,13 +51,12 @@ def one(exe):
     own = pathlib.Path(str(base) + '.windows.txt')
     want = (own if own.exists() else pathlib.Path(str(base) + '.txt')).read_text()
     with tempfile.TemporaryDirectory(dir=disk) as folder:
-        args = ['.', '47123'] if name.startswith(('tasks', 'runtime_clack')) else []
+        args = ['.', loopback_port()] if name.startswith(('tasks', 'runtime_clack')) else []
         server = None
         if name in ('http_send', 'windows/web'):
             server, args = serve(pathlib.Path(folder)); (pathlib.Path(folder) / 'run').mkdir(); args.append('run')
         if RUNNER == 'picosoft':
-            win_bin = 'Z:' + str(disk / 'bin').replace('/', '\\')
-            cmd = ['picosoft', 'run', '--cwd', folder, '-e', f'PATH={win_bin};C:\\Windows\\System32;C:\\Windows', str(exe), *args]
+            cmd = ['picosoft', 'run', '--headless', '--cwd', folder, '-e', r'PATH=C:\bin;C:\windows\system32;C:\windows', str(exe), *args]
         else:
             cmd = ['wine', str(exe), *args]
         try: r = subprocess.run(cmd, cwd=folder, input=STDIN.get(name, b''), capture_output=True, timeout=240)
