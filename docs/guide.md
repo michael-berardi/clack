@@ -157,7 +157,7 @@ A one-line program, from nothing:
 | Swift | 147.0 ms |
 | Go | 1,335.2 ms |
 
-- One Apple silicon Mac with macOS 27, Clack 0.10.0. The first table is processor time, the others are time on the clock (medians of a full `bench/bench.py` run).
+- One Apple silicon Mac with macOS 27, Clack 0.10.0. <!-- audit: older clack --> The first table is processor time, the others are time on the clock (medians of a full `bench/bench.py` run).
 - The first table uses Rust with link-time optimization, stripping and abort on panic. The second uses Cargo's default release profile.
 - "From nothing" is an empty cache for each language. The library that comes with a language is ready in Clack, C, Rust and Swift; Go builds its own first, and takes 42.2 ms for the one-line program once that is done.
 - Clack has JSON and SHA-256 built in. Rust builds `serde_json` and `sha2` from source, which is most of its time from nothing.
@@ -192,7 +192,7 @@ A one-line program, from nothing:
 | Mandelbrot set | 64 | 162 | 139 | 162 | 163 | 162 |
 | Orbits of planets | 103 | 148 | 104 | 164 | 159 | 191 |
 
-- Processor time, the median of 15 runs on the same Mac with Clack 0.10.0 and Blood 0.0.23. The languages took turns run by run, while the Mac did some other work: compare within a row.
+- Processor time, the median of 15 runs on the same Mac with Clack 0.10.0 and Blood 0.0.23. <!-- audit: older clack --> The languages took turns run by run, while the Mac did some other work: compare within a row.
 - Each language has its own release settings. For [Blood](https://github.com/anomalyco/blood) it is the better of `blood build` and `blood build --opt 3 --lto thin`, row by row. Every program has to print the same in all languages.
 - Clack is the fastest in all 23 of 23 on both CPU time and hardware cycles (ahead by more than 3% in 22 of 23, and ahead of C, Rust, Go, Swift and Blood in all 23). Small release binaries are 35 KB on Apple silicon (matching C's 33 KB and 4.7 to 6.2x smaller than Blood's 165 to 214 KB). Clack still rounds after every decimal step, as Rust does, so a program gives the same result everywhere (`a.mul_add(b, c)` is the one-step form).
 - Clack, Blood and Swift check for overflow and for the bounds of lists in these programs. Rust and Go check bounds only, and C neither.
