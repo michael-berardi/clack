@@ -31,6 +31,11 @@ clack migrate path/to/file.rs    # Rust/Rattle migration analyzer
 clack add args                   # use a package; also remove, update, install, tree, outdated, search, vendor, publish
 ```
 
+## `std::fs::read_dir` has two forms
+
+- Clack's own (the default): `Result<Vec<String>, String>`, the names in the folder.
+- Rust's, in a file that names something only Rust's library has (`use std::path::Path;`, `std::collections::HashMap`) or says `#![rust_std]`: `Result<ReadDir, io::Error>`, which yields `Result<DirEntry, io::Error>`. Use `entry?.file_name().to_string_lossy()` for the name.
+
 ## Syntax & Idioms
 
 - **Primitives**: `bool`, `i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, `f64`, `char`, `()`. Decimal arithmetic rounds after each step, as in Rust; `a.mul_add(b, c)` rounds once

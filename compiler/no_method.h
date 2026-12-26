@@ -64,12 +64,31 @@ static Nearest nearest_method(CG *g, Text type, Text name) {
         for (int k = 0; k < g->p->all_traits[i]->method_count; k++) { Item *f = g->p->all_traits[i]->methods[k]; Text called = f->source_name ? f->source_name : f->name; if (f->kind == ITEM_FN && called) nearer(g, &n, called, strlen(called)); }
     return n;
 }
+/* A method of a `DirEntry` asked of a name, which is what Clack's own read_dir gives; for sema.c, too. */
+const char *clack_std_dir_note(const char *name) {
+    return eq(name,"file_name") || eq(name,"path") || eq(name,"metadata") ? "Clack's built-in std::fs::read_dir returns Result<Vec<String>, String>; import std::path::Path or add #![rust_std] for Rust DirEntry" : NULL;
+}
 /* The nearest method of a text; for sema.c. */
 char *clack_near_text_method(Arena *a, const char *name) {
     CG g = {0}; arena_init(&g.mem); Nearest n = {name, NULL, 3}; nearer_of(&g, &n, library_takes[0].take);
     char *is = n.best ? arena_strndup(a, n.best, strlen(n.best)) : NULL; arena_free(&g.mem); return is;
 }
+/* `println(..)` without its `!`, or a function that a module of the library does not have. */
+static void cannot_lower(CG *g, Expr *e, Text full) {
+    static const char *const macros[]={"println","print","eprintln","eprint","panic","todo","unreachable","unimplemented","assert","assert_eq","assert_ne","format","vec"};
+    Text hint=NULL,path=starts(full,"std::")?full+5:full;
+    for (size_t i=0;i<sizeof(macros)/sizeof(macros[0]);i++) if (eq(full,macros[i])) hint=fmt(g,"Did you mean `%s!(...)`? `%s` is a macro",full,full);
+    for (size_t i=0;!hint && i<sizeof(library_takes)/sizeof(library_takes[0]);i++) {
+        Text of=library_takes[i].of;
+        if (!strstr(of,"::") || !starts(path,of) || strstr(path+strlen(of),"::")) continue;
+        Nearest n={path+strlen(of),NULL,3}; nearer_of(g,&n,library_takes[i].take);
+        if (n.best && !eq(n.best,n.name)) hint=fmt(g,"Did you mean `%s%s`?",of,n.best);
+    }
+    g->failed=true;
+    if (g->diags) diag_add(g->diags,DIAG_ERROR,"CL6001",e->span,fmt(g,"cannot lower name '%s' to C",full),hint);
+}
 static void no_method(CG *g, Expr *e, Text type, Text name) {
+    if (is_err_type(type)) { g->failed=true; return; }
     Nearest n = nearest_method(g, type, name); g->failed = true; while (*type == '&') type += starts(type, "&mut ") ? 5 : 1;
-    if (g->diags) diag_add(g->diags, DIAG_ERROR, "CL3009", e->span, fmt(g, "`%s` has no method `%s`", type_in_words(g, type), name), n.best && !eq(n.best, name) ? fmt(g, "Did you mean `%s`?", n.best) : NULL);
+    if (g->diags) diag_add(g->diags, DIAG_ERROR, "CL3009", e->span, fmt(g, "`%s` has no method `%s`", type_in_words(g, type), name), std_dir_type(type) ? STD_MODE_NOTE : n.best && !eq(n.best, name) ? fmt(g, "Did you mean `%s`?", n.best) : NULL);
 }

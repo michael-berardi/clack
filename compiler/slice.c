@@ -925,7 +925,7 @@ bool clack_slice_vouches(const DiagList *d,const SourceSet *ss) {
 }
 bool clack_slice_end(const DiagList *d,const SourceSet *ss) {
     bool learn=clack_slice==SLICE_LEARN; if (clack_slice==SLICE_OFF) return true;
-    if (d->count) return false;
+    if (d->count || !ss->count) return false;  /* nothing was read: there is nothing to remember */
     for (int i=0;i<ss->missing_count && learn;i++) clack_slice_outside("file",ss->missing[i],false);
     if (learn) for (int i=0;i<now.entries.n;i++) { now.h.functions+=now.entries.v[i].kind==E_FN && built(&now,i); if (now.entries.v[i].flags&PROMISES) now.h.aborts|=2; }
     if (!broken) index_write(&now,index_file); else remove(index_file);

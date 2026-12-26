@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CLACK_VERSION "0.10.0"
+#define CLACK_VERSION "0.10.1"
 #define CLACK_SCHEMA_VERSION "1.0.0"
 
 /* ---- Arena Allocator ---- */
@@ -1154,6 +1154,7 @@ bool clack_empty_list(const Expr *e);  /* `[]` */
 bool clack_lasts(const SemaProgram *p,const Expr *e,bool (*local)(void *,const Expr *),void *at);
 bool clack_type_lasts(const SemaProgram *p,const TypeExpr *t);
 bool clack_library_args(const char *of,const char *name,int *least,int *most);
+const char *clack_std_dir_note(const char *name);
 char *clack_near_text_method(Arena *a, const char *name);
 bool clack_is_library_method(const char *name);
 const char *clack_library_fn(const char *path);  /* the full name of the library function a path means, or NULL */

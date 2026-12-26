@@ -1102,5 +1102,64 @@ if [ "$(uname -s)" = Linux ] && command -v gcc >/dev/null && command -v clang >/
   if [ "$got" = "gcc clang clang clang clang " ]; then pass "v062/linux-picks-the-compiler-that-is-ready-first"; else echo "    got $got"; fail "v062/linux-picks-the-compiler-that-is-ready-first"; fi
 fi
 
+# A name or a method that is not there is one error: nothing that only follows from it is said.
+only_errors() {  # label, file, number of errors, texts that must be there
+  local label="$1" out rc=0; out="$("$CLACK" check "$2" 2>&1)" || rc=$?; local want="$3"; shift 3
+  local ok=1; [ "$rc" -ne 0 ] && [ "$(grep -c '^error\[' <<<"$out")" -eq "$want" ] || ok=0
+  for text in "$@"; do grep -qF -- "$text" <<<"$out" || ok=0; done
+  if [ "$ok" = 1 ]; then pass "$label"; else echo "$out"; fail "$label"; fi
+}
+cat << 'CL' > "$TMP/poison_call.cl"
+struct P { a: i64 }
+fn take(x: i64) -> i64 { x }
+fn main() {
+    let r = std::http::post("u", "b");
+    match r { Ok(x) => println!("{}", x), Err(e) => println!("{}", e) }
+    let v: Result<i64, String> = serde_json::from_str(&r).unwrap();
+    let a: i64 = r;
+    let b = r + 1;
+    let c = r.field;
+    let d = r[0];
+    for y in r { println!("{}", y); }
+    if r.is_ok() { take(r); }
+    let p = P { a: r };
+    let q = r?;
+    if let Ok(k) = r { k.zzz(); }
+    println!("{} {}", r.unwrap().foo().bar, r as u8);
+}
+CL
+only_errors "diag/unknown-call-does-not-cascade" "$TMP/poison_call.cl" 1 "Did you mean \`http::post_json\`?"
+printf 'fn main() {\n    println("hi");\n    panic("x");\n}\n' > "$TMP/poison_macro.cl"
+only_errors "diag/macro-without-bang" "$TMP/poison_macro.cl" 2 'Did you mean `println!(...)`? `println` is a macro' 'Did you mean `panic!(...)`? `panic` is a macro'
+printf 'fn main() {\n    let r = std::fs::write_file("a", "b");\n    match r { Ok(x) => println!("{}", x), Err(e) => println!("{}", e) }\n}\n' > "$TMP/poison_fs.cl"
+only_errors "diag/unknown-fs-function" "$TMP/poison_fs.cl" 1 'Did you mean `fs::write`?'
+cat << 'CL' > "$TMP/poison_chain.cl"
+fn main() {
+    let d = std::fs::read_dir(".").unwrap();
+    for e in d {
+        println!("{}", e.unwrap().path().display().to_lowercase().len());
+    }
+}
+CL
+only_errors "diag/missing-method-chain" "$TMP/poison_chain.cl" 1 "String has no method 'path'" "add #![rust_std] for Rust DirEntry"
+cat << 'CL' > "$TMP/std_dir.cl"
+use std::path::Path;
+fn take(s: String) {}
+fn main() {
+    for e in std::fs::read_dir(".").unwrap() {
+        take(e.unwrap());
+    }
+}
+CL
+only_errors "diag/rust-std-read-dir-mismatch" "$TMP/std_dir.cl" 1 "found DirEntry__std" "Rust std mode is active in this file"
+cat << 'CL' > "$TMP/poison_struct.cl"
+struct Node { a: i64 }
+fn main() {
+    let n = Node { a: 1 };
+    println!("{}", n.attr("x").unwrap_or("").to_lowercase());
+}
+CL
+only_errors "diag/missing-struct-method-chain" "$TMP/poison_struct.cl" 1 '`Node` has no method `attr`'
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

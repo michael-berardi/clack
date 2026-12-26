@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.10.1 (2026-12-26)
+
+Diagnostic precision, cascading-error suppression, and missing-file check cache fix.
+
+### Diagnostics
+- A name or a method that is not there is one error now: the `match`, the chained methods and the type checks that follow it say nothing.
+- A macro written without `!` (`println(..)`) and a function a library module does not have (`http::post`, `fs::write_file`) come with a suggestion.
+- A note names which `std::fs::read_dir` a file gets when a method or a type does not fit it.
+
 ## v0.10.0 (2026-12-25)
 
 Number one in all 23 of 23 cross-language benchmarks on both CPU time and hardware cycles, 16.5 KB smaller release binaries on macOS arm64, and built-in differential verification, optimizer facts, size optimization, PGO, and auto-fix diagnostics.

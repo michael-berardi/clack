@@ -167,9 +167,14 @@ static bool result(Text t) { return generic(t,"Result"); }
 static bool known(Text t) {
     return t && *t && !eq(t,"_") && !eq(t,"unknown") && !eq(t,"?") && !eq(t,"<unknown>") && !eq(t,"!");
 }
+/* The type of what could not be made sense of. Its error has been said: nothing that only follows from it is. */
+static bool is_err_type(Text t) { return t && strstr(t,"<err>"); }
+static Value err_val(void) { return val("<err>","0"); }
+#define STD_MODE_NOTE "Rust std mode is active in this file; std::fs::read_dir returns Result<ReadDir, Error> yielding Result<DirEntry, Error> (use entry?.file_name().to_string_lossy())"
+static bool std_dir_type(Text t) { return t && (strstr(t,"ReadDir__std") || strstr(t,"DirEntry__std")); }
 static void error(CG *g, Span sp, Text msg) {
     g->failed = true;
-    if (g->diags) diag_add(g->diags,DIAG_ERROR,"CL6001",sp,msg,NULL);
+    if (g->diags && !is_err_type(msg)) diag_add(g->diags,DIAG_ERROR,"CL6001",sp,msg,std_dir_type(msg) && strstr(msg,"type mismatch") && strstr(msg,"String")?STD_MODE_NOTE:NULL);
 }
 static Text vfmt(CG *g, Text fmt, va_list args) {
     va_list copy;
@@ -2666,8 +2671,8 @@ static Value named(CG *g,Expr *e,Text want) {
             }
         }
     }
-    error(g,e->span,fmt(g,"cannot lower name '%s' to C",full));
-    return val("i64","0");
+    cannot_lower(g,e,full);
+    return err_val();
 }
 
 /* `*>+#08.2x` in `{:*>+#08.2x}` */
@@ -3036,7 +3041,7 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
             return unit();
         }
     }
-    int least,most; if (!clack_library_args(map?"Map":"Vec",n,&least,&most)) { no_method(g,e,x.type,n); return unit(); }
+    int least,most; if (!clack_library_args(map?"Map":"Vec",n,&least,&most)) { no_method(g,e,x.type,n); return err_val(); }
     Value a=unit();
     if (open_itself(et) && e->arg_count && (eq(n,"push") || eq(n,"insert") || eq(n,"set") || eq(n,"resize"))) {  /* a `&x` that goes in stays a reference */
         Expr *in=e->args[e->arg_count-1];
@@ -3206,7 +3211,7 @@ static Value container_method(CG *g,Expr *e,Value x,Text n) {
         return opt;
     }
     no_method(g,e,x.type,n);
-    return unit();
+    return err_val();
 }
 static Value format_args(CG *g,Expr *e,int start,Text onto);
 static int mentions(Expr *e,Text name);
@@ -3228,7 +3233,11 @@ static Value string_method(CG *g,Expr *e,Value x,Text n,Text expected) {
     Text s=x.code;
     int takes,most;  /* the type checker has said so already, where it knew that this is a String */
     if (eq(n,"to_owned")) n="to_string";
-    if (!clack_library_args("String",n,&takes,&most)) { error(g,e->span,fmt(g,"String has no method '%s'",n)); return unit(); }
+    if (!clack_library_args("String",n,&takes,&most)) {
+        g->failed=true;
+        if (g->diags) diag_add(g->diags,DIAG_ERROR,"CL6001",e->span,fmt(g,"String has no method '%s'",n),clack_std_dir_note(n));
+        return err_val();
+    }
     if (e->arg_count<takes || e->arg_count>most) { error(g,e->span,fmt(g,"String method '%s' takes %d argument%s",n,takes,takes==1?"":"s")); return unit(); }
     if (eq(n,"len")) return val("usize",fmt(g,"%s.len",s));
     if (eq(n,"is_empty")) return val("bool",fmt(g,"(%s.len == 0)",s));
@@ -3344,7 +3353,7 @@ static Value json_method(CG *g,Expr *e,Value x,Text n,Text expected) {
     int takes,most;
     if (eq(n,"array_get")) n="at"; else if (eq(n,"object_get")) n="get";  /* their names in std::json */
     fn=n;
-    if (!clack_library_args("Json",n,&takes,&most)) { error(g,e->span,fmt(g,"Json has no method '%s'",n)); return unit(); }
+    if (!clack_library_args("Json",n,&takes,&most)) { error(g,e->span,fmt(g,"Json has no method '%s'",n)); return err_val(); }
     if (e->arg_count<takes || e->arg_count>most) { error(g,e->span,fmt(g,"Json method '%s' takes %d argument%s",n,takes,takes==1?"":"s")); return unit(); }
     for (int i=0;i<e->arg_count;i++) {
         Value a=reading(g,e->args[i],NULL,still_after(g,e,i));
@@ -3449,6 +3458,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
         }
     }
     Value on=expr(g,recv,context),x=deref(g,on);
+    if (is_err_type(x.type)) return err_val();
     if (bytes_of(recv) && !x.movable && clack_mutates_receiver(n)) x=on=copy(g,x);
     Text t=x.type,s=x.code;
     if (generic(t,"JoinHandle") && !e->arg_count && (eq(n,"abort") || eq(n,"is_finished") || eq(n,"raw__"))) {
@@ -3488,7 +3498,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
         return local(g,v,fmt(g,"%s.%s ? %s.%s : %s",s,option(t)?"is_some":"is_ok",s,option(t)?"val":"ok",a.code));
     }
     if ((option(t) || result(t)) && !eq(n,"clone")) {
-        Nearest near=nearest_method(g,t,n); if (!x.given && near.best && !eq(near.best,n) && !clack_is_library_method(n)) { no_method(g,e,t,n); return unit(); }
+        Nearest near=nearest_method(g,t,n); if (!x.given && near.best && !eq(near.best,n) && !clack_is_library_method(n)) { no_method(g,e,t,n); return err_val(); }
         x=eq(n,"to_string")?unwrapped(g,x,e,false):given(g,x,e,NULL); t=x.type; s=x.code;  /* their one method that is the value's own */
     }
     if (eq(n,"to_string") && !string(t)) return as_string(g,x,NULL);
@@ -3522,7 +3532,7 @@ static Value method_call(CG *g,Expr *e,Text want) {
         return binary(g,e,op,a,b,true);
     }
     no_method(g,e,t,n);
-    return open_itself(t)?val(open_type(g,e,90,"i64"),"0"):unit();  /* what it gives is known once its value is, in another turn */
+    return open_itself(t)?val(open_type(g,e,90,"i64"),"0"):err_val();  /* what it gives is known once its value is, in another turn */
 }
 
 /* Texts and whole numbers that go one after the other onto a String: room for all of them is made once. */
@@ -3638,7 +3648,7 @@ static Value macro_call(CG *g,Expr *e,Text expected) {
     }
     if (eq(n,"include_str")) {
         Text p=e->arg_count?e->args[0]->str_val:NULL;
-        if (!p) { error(g,e->span,"include_str! requires a literal path"); return unit(); }
+        if (!p) { error(g,e->span,"include_str! requires a literal path"); return err_val(); }
         char dir[4096], joined[8192];
         const SourceFile *from=&g->ss->files[e->span.file_id];
         if (from->in_memory) {  /* a package can only name its own files */
@@ -4188,6 +4198,15 @@ static Text slice_pattern(CG *g,Pattern *p,Value a,bool bindings) {
 }
 static Text pattern(CG *g,Pattern *p,Value a,bool bindings) {
     if (!p || p->kind==PAT_WILDCARD || p->kind==PAT_REST) return "true";
+    if (is_err_type(a.type) && p->kind!=PAT_IDENT) {  /* no complaint about its shape, and its names are there */
+        if (bindings && p->kind!=PAT_OR) {
+            if (p->kind==PAT_AT) let_part(g,p->name,err_val());
+            for (int i=0;i<p->sub_count;i++)
+                if (p->subpats && p->subpats[i]) pattern(g,p->subpats[i],err_val(),true);
+                else if (p->field_names) let_part(g,p->field_names[i],err_val());
+        }
+        return "true";
+    }
     if (p->kind==PAT_OR) {  /* without names: a `|` that gives some has been written out as arms of their own */
         if (bindings) return "true";
         Text any="false";
