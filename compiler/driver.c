@@ -2329,13 +2329,44 @@ int clack_cmd_run(const BuildRequest *r) {
     return run_impl(r, false, false);
 }
 
+/* A snippet may quote a whole program. Only a top-level `fn main` supplies
+ * the entry point; leave diagnostics to the build of the resulting file. */
+static bool eval_has_main(const char *code) {
+    if (!strstr(code, "main") || !strstr(code, "fn")) return false;
+    SourceFile file = {.data = (char *)code, .len = strlen(code)};
+    Arena arena;
+    DiagList diags;
+    TokenList tokens;
+    arena_init(&arena);
+    diag_init(&diags);
+    clack_lex(&arena, &file, false, &tokens, &diags);
+    bool found = false;
+    int depth = 0;
+    for (int i = 0; i + 1 < tokens.count; ++i) {
+        TokenKind k = tokens.items[i].kind;
+        if (k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE) ++depth;
+        if (k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_RBRACE) --depth;
+        if (!depth && k == TOK_FN) {
+            const Token *name = &tokens.items[i + 1];
+            if (name->kind == TOK_IDENT && name->len == 4 && !memcmp(name->text, "main", 4)) {
+                found = true;
+                break;
+            }
+        }
+    }
+    clack_token_list_free(&tokens);
+    diag_free(&diags);
+    arena_free(&arena);
+    return found;
+}
+
 int clack_cmd_eval(const BuildRequest *req, const char *code) {
     char cas_root[512];
     clack_cas_root(cas_root, sizeof(cas_root));
     if (!*cas_root) return complain("missing cache root", "set CLACK_CACHE_DIR");
     StrBuf src;
     sb_init(&src);
-    if (strstr(code, "fn main")) {
+    if (eval_has_main(code)) {
         sb_push_str(&src, code);
         sb_push_char(&src, '\n');
     } else {

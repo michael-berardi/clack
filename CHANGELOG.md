@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.10.2 (2026-12-26)
+
+- `clack -e` and `clack eval` now recognize a top-level `fn main` declaration even across whitespace or comments. Quoted code, comments and longer names like `main_text` no longer stop a snippet from getting its own entry point.
+
 ## v0.10.1 (2026-12-26)
 
 Diagnostic precision, cascading-error suppression, and missing-file check cache fix.

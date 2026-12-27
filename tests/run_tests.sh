@@ -579,6 +579,15 @@ else
   fail "v04/eval-inline-snippet"
 fi
 
+# The snippet can itself generate code, and the entry point need not have one space after `fn`.
+if [ "$("$CLACK" -e 'let text = format!("fn main() {{ {} }}", 42); println!("{}", text)')" = 'fn main() { 42 }' ] &&
+   [ "$("$CLACK" -e '/* fn main() */ fn main_text() -> i64 { 7 } println!("{}", main_text())')" = 7 ] &&
+   [ "$("$CLACK" eval 'fn /* entry */ main() { println!("entry"); }')" = entry ]; then
+  pass "eval/recognize-main-by-tokens"
+else
+  fail "eval/recognize-main-by-tokens"
+fi
+
 cat << EOF > "$TMP/script.clack"
 #!$CLACK
 fn main() {
