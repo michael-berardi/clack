@@ -106,4 +106,102 @@ grep -q '^said$' err && ! grep -q quiet out || fail "what the tests say"
 "$clack" test --target wasm32-wasi ../tests.cl -- adds > out || fail "one test by its name"
 "$clack" test --json --target wasm32-wasi ../tests.cl -- adds | python3 -I -c 'import json,sys; d=json.load(sys.stdin); assert (d["passed"],d["failed"])==(1,0) and d["tests"][0]["duration_ns"]>0' || fail "tests as JSON"
 ls -d "$CLACK_CACHE_DIR"/.clack-* 2> /dev/null && fail "folders of tests were left"
+
+# Bug #1 regression: bounded GC never partially evicts wasm-<sha>, and warm WASM builds refresh wasm-<sha>.
+python3 - "$clack" "$tmp/wasm-gc" <<'PY'
+import json, os, subprocess, sys, time
+from pathlib import Path
+
+clack = sys.argv[1]
+work = Path(sys.argv[2])
+work.mkdir(parents=True, exist_ok=True)
+cache = work / 'cache'
+env = dict(os.environ, CLACK_CACHE_DIR=str(cache), CLACK_CACHE_MAX_BYTES='0')
+
+def run(*args):
+    r = subprocess.run([clack, *args], env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, (args, r.returncode, r.stdout, r.stderr)
+    return r.stdout
+
+src1 = work / 'w1.cl'
+src1.write_text('fn main() { println!("w1"); }\n')
+src2 = work / 'w2.cl'
+src2.write_text('fn main() { println!("w2"); }\n')
+run('build', '--target', 'wasm32-wasi', str(src1), '-o', str(work / 'w1.wasm'))
+wasm_dirs = list(cache.glob('wasm-*'))
+assert len(wasm_dirs) == 1, wasm_dirs
+wdir = wasm_dirs[0]
+# Backdate all entries so --max-size can evict them, making clack_wasm.h oldest.
+now = time.time()
+for p in cache.rglob('*'):
+    if p.is_file() and not p.name.startswith('.clack') and p.name != 'CACHEDIR.TAG':
+        os.utime(p, (now - 3600, now - 3600))
+os.utime(wdir / 'clack_wasm.h', (now - 7200, now - 7200))
+total = json.loads(run('cache', 'stats', '--json'))['total_bytes']
+# Target just below total: wasm-* must be evicted atomically (never partially missing clack_wasm.h).
+run('cache', 'gc', '--max-size', str(max(1, total - 10000)), '--json')
+if wdir.exists():
+    assert (wdir / 'clack_wasm.h').is_file() and (wdir / 'clack_rt.h').is_file()
+# Rebuilding a new WASM program must always succeed.
+run('build', '--target', 'wasm32-wasi', str(src2), '-o', str(work / 'w2.wasm'))
+wasm_dirs = list(cache.glob('wasm-*'))
+assert len(wasm_dirs) == 1 and (wasm_dirs[0] / 'clack_wasm.h').is_file()
+# Warm WASM runtime hit must refresh wasm-* via clack_cas_used().
+old_t = now - 2*86400
+for p in cache.rglob('*'):
+    if not p.name.startswith('.clack') and p.name != 'CACHEDIR.TAG':
+        os.utime(p, (old_t, old_t))
+run('build', '--target', 'wasm32-wasi', str(src1), '-o', str(work / 'w1b.wasm'))
+run('cache', 'gc', '--older-than', '1d', '--json')
+assert wasm_dirs[0].is_dir() and (wasm_dirs[0] / 'clack_wasm.h').is_file()
+
+# Recovery from an already-incomplete runtime (missing clack_wasm.h and sys/stat.h while .o files still exist).
+wdir = wasm_dirs[0]
+(wdir / 'clack_wasm.h').unlink()
+(wdir / 'sys' / 'stat.h').unlink()
+assert (wdir / 'clack_rt.o').is_file()
+src3 = work / 'w3.cl'
+src3.write_text('fn main() { println!("w3"); }\n')
+run('build', '--target', 'wasm32-wasi', str(src3), '-o', str(work / 'w3.wasm'))
+assert (wdir / 'clack_wasm.h').is_file() and not (wdir / 'clack_wasm.h').is_symlink()
+assert (wdir / 'sys' / 'stat.h').is_file() and not (wdir / 'sys' / 'stat.h').is_symlink()
+
+# Atomic tree eviction refuses wasm-<sha> containing a symlink without partially deleting sibling files.
+outside_file = work / 'outside.txt'
+outside_file.write_text('keep\n')
+os.symlink(outside_file, wdir / 'sys' / 'evil.h')
+for p in cache.rglob('*'):
+    if not p.is_symlink() and not p.name.startswith('.clack') and p.name != 'CACHEDIR.TAG':
+        os.utime(p, (old_t, old_t))
+os.utime(wdir, (old_t, old_t))
+run('cache', 'gc', '--max-size', '1', '--json')
+run('cache', 'gc', '--older-than', '1d', '--json')
+assert (wdir / 'clack_wasm.h').is_file() and (wdir / 'clack_rt.o').is_file()
+assert (wdir / 'sys' / 'evil.h').is_symlink() and outside_file.read_text() == 'keep\n'
+(wdir / 'sys' / 'evil.h').unlink()
+
+# Symlinked subdir refusal: replacing wasm-<sha>/sys with a symlink fails closed and writes nothing into the target.
+import shutil
+victim_sub = work / 'victim_sub'
+victim_sub.mkdir()
+shutil.rmtree(wdir / 'sys')
+os.symlink(victim_sub, wdir / 'sys')
+src4 = work / 'w4.cl'
+src4.write_text('fn main() { println!("w4"); }\n')
+r_sub = subprocess.run([clack, 'build', '--target', 'wasm32-wasi', str(src4), '-o', str(work / 'w4.wasm')],
+                       env=env, capture_output=True, text=True, timeout=60)
+assert r_sub.returncode != 0, (r_sub.stdout, r_sub.stderr)
+assert list(victim_sub.iterdir()) == [], list(victim_sub.iterdir())
+
+# Symlinked runtime directory refusal: replacing wasm-<sha> itself with a symlink fails closed and writes nothing.
+victim_dir = work / 'victim_dir'
+victim_dir.mkdir()
+(wdir / 'sys').unlink()
+shutil.rmtree(wdir)
+os.symlink(victim_dir, wdir)
+r_dir = subprocess.run([clack, 'build', '--target', 'wasm32-wasi', str(src4), '-o', str(work / 'w4b.wasm')],
+                       env=env, capture_output=True, text=True, timeout=60)
+assert r_dir.returncode != 0, (r_dir.stdout, r_dir.stderr)
+assert list(victim_dir.iterdir()) == [], list(victim_dir.iterdir())
+PY
 echo "wasm: fine"

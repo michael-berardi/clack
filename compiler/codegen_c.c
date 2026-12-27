@@ -3647,7 +3647,7 @@ static Value macro_call(CG *g,Expr *e,Text expected) {
         return vector_literal(g,e,expected);
     }
     if (eq(n,"include_str")) {
-        Text p=e->arg_count?e->args[0]->str_val:NULL;
+        Text p=e->arg_count==1 && e->args[0] && e->args[0]->kind==EXPR_STR ? e->args[0]->str_val : NULL;
         if (!p) { error(g,e->span,"include_str! requires a literal path"); return err_val(); }
         char dir[4096], joined[8192];
         const SourceFile *from=&g->ss->files[e->span.file_id];
@@ -3655,7 +3655,7 @@ static Value macro_call(CG *g,Expr *e,Text expected) {
             size_t size=0;
             clack_dirname(from->path,dir,sizeof dir); clack_path_join_buf(dir,p,joined,sizeof joined);
             Text data=sourceset_find(g->ss,joined,&size);
-            if (!data) { error(g,e->span,fmt(g,"this package has no file %s",p)); return unit(); }
+            if (!data) { error(g,e->span,fmt(g,"this package has no file %s",p)); return err_val(); }
             Value whole_file=local(g,"String",fmt(g,"CLACK_STR(%s, %zu)",quote_n(g,data,size),size)); whole_file.fixed=true;
             return whole_file;
         }
@@ -3666,7 +3666,7 @@ static Value macro_call(CG *g,Expr *e,Text expected) {
         clack_slice_outside("file",p,clack_file_exists(p));
         size_t size=0;
         char *data=clack_read_file_all(p,&size);
-        if (!data) { error(g,e->span,fmt(g,"cannot include %s",p)); return unit(); }
+        if (!data) { error(g,e->span,fmt(g,"cannot include %s",p)); return err_val(); }
         Text lit=quote_n(g,data,size);
         free(data);
         Value whole_file=local(g,"String",fmt(g,"CLACK_STR(%s, %zu)",lit,size)); whole_file.fixed=true;

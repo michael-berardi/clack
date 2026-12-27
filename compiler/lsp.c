@@ -22,8 +22,8 @@ int clack_cmd_lsp(int argc, char **argv) { (void)argc; (void)argv; fputs("clack:
 #include <unistd.h>
 
 Server lsp;
-char lsp_library_path[1100];
-static char lsp_dir[1024];       /* where the texts go that no folder of the user has */
+char lsp_library_path[PATH_CAP];
+static char lsp_dir[PATH_CAP];   /* where the texts go that no folder of the user has */
 static int to_editor = 1;
 enum { SLOTS = 4096, AT_ONCE = 2, LONGEST = 120000, SOONEST = 40, LATEST = 400 };
 
@@ -127,16 +127,31 @@ void put_uri(StrBuf *b, const char *path) {
     js_str(b, u.data); sb_free(&u);
 }
 /* The library and the packages that came as one file have no file for each source: it is written when an editor wants to show it. */
+static bool lsp_target_path(const LspFile *f, char *room, size_t cap) {
+    if (f->library) {
+        if (!*lsp_library_path) return false;
+        return (size_t)snprintf(room, cap, "%s", lsp_library_path) < cap && *room;
+    }
+    if (!*lsp_dir) return false;
+    char pkg_root[PATH_CAP];
+    if ((size_t)snprintf(pkg_root, sizeof(pkg_root), "%s/packages", lsp_dir) >= sizeof(pkg_root)) return false;
+    path_plain(pkg_root);
+    size_t pkg_len = strlen(pkg_root);
+    if (!pkg_len || (size_t)snprintf(room, cap, "%s/packages/%s", lsp_dir, f->path) >= cap) return false;
+    path_plain(room);
+    return !strncmp(room, pkg_root, pkg_len) && room[pkg_len] == '/';
+}
 const char *file_place(LspFile *f) {
     if (!f->library && !f->bundled) return f->path;
-    static char room[2048]; struct stat st;
-    if (f->library) snprintf(room, sizeof(room), "%s", lsp_library_path); else { snprintf(room, sizeof(room), "%s/packages/%s", lsp_dir, f->path); path_plain(room); if (strncmp(room, lsp_dir, strlen(lsp_dir))) return f->path; }
+    static char room[PATH_CAP]; struct stat st;
+    if (!lsp_target_path(f, room, sizeof(room))) return f->path;
     if (!stat(room, &st) && st.st_size == (off_t)f->len) return room;
-    char dir[2048], part[2100]; clack_dirname(room, dir, sizeof(dir)); snprintf(part, sizeof(part), "%s.%d", room, (int)getpid());
-    if (!clack_mkdir_p(dir)) return room;
-    FILE *out = fopen(part, "wb"); if (!out) return room;
+    char dir[PATH_CAP], part[PATH_CAP + 32]; clack_dirname(room, dir, sizeof(dir));
+    if (!*dir || !strcmp(dir, ".") || (size_t)snprintf(part, sizeof(part), "%s.%d", room, (int)getpid()) >= sizeof(part)) return f->path;
+    if (!clack_mkdir_p(dir)) return f->path;
+    FILE *out = fopen(part, "wb"); if (!out) return f->path;
     bool ok = fwrite(f->text, 1, f->len, out) == f->len; ok = !fclose(out) && ok;
-    if (!ok || chmod(part, 0444) || rename(part, room)) remove(part);
+    if (!ok || chmod(part, 0444) || rename(part, room)) { remove(part); return f->path; }
     return room;
 }
 void put_location(StrBuf *b, const Node *n) {
@@ -606,9 +621,13 @@ int clack_cmd_lsp(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     to_editor = fcntl(1, F_DUPFD_CLOEXEC, 3); if (to_editor < 0) { fprintf(stderr, "clack: lsp has no standard output\n"); return 1; }
     dup2(2, 1);  /* nothing else may write between the messages */
-    char root[1000]; clack_cas_root(root, sizeof(root));
-    if (*root) { clack_cas_ensure_dir(root); snprintf(lsp_dir, sizeof(lsp_dir), "%s/lsp", root); }
-    snprintf(lsp_library_path, sizeof(lsp_library_path), "%s/library-%s.cl", lsp_dir, CLACK_VERSION);
+    lsp_dir[0] = 0;
+    lsp_library_path[0] = 0;
+    char root[PATH_CAP]; clack_cas_root(root, sizeof(root));
+    if (*root && clack_cas_ensure_dir(root)) {
+        if ((size_t)snprintf(lsp_dir, sizeof(lsp_dir), "%s/lsp", root) >= sizeof(lsp_dir)) lsp_dir[0] = 0;
+    }
+    if (*lsp_dir && (size_t)snprintf(lsp_library_path, sizeof(lsp_library_path), "%s/library-%s.cl", lsp_dir, CLACK_VERSION) >= sizeof(lsp_library_path)) lsp_library_path[0] = 0;
     clack_unsaved = unsaved; StrBuf in = {0}; bool open_ = true; int64_t looked_at = 0;
     while (leave < 0 && open_) {
         int64_t now = clack_now_ns(), until = -1; int running = 0;

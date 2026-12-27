@@ -6,9 +6,12 @@
 #include "wasm.h"
 #include <ctype.h>
 #ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <direct.h>
 #define rmdir _rmdir
 #else
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -141,9 +144,45 @@ static const char *const headers[] = {"dirent", "errno", "fcntl", "float", "grp"
     "arpa/inet", "netinet/in", "netinet/tcp", "sys/auxv", "sys/file", "sys/ioctl", "sys/mman", "sys/random", "sys/socket", "sys/stat", "sys/syscall", "sys/time",
     "sys/types", "sys/un", "sys/wait"};
 static const char *const folders[] = {"arpa", "netinet", "sys"};
+static bool plain_dir(const char *path) {
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_REPARSE_POINT) &&
+           (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+static bool ensure_plain_dir(const char *path) {
+    if (plain_dir(path)) return true;
+#ifdef _WIN32
+    if (_mkdir(path) != 0) return plain_dir(path);
+#else
+    if (mkdir(path, 0755) != 0) return plain_dir(path);
+#endif
+    return plain_dir(path);
+}
+static bool plain_file(const char *path, bool nonempty) {
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &data)) return false;
+    if (data.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) return false;
+    return !nonempty || data.nFileSizeHigh > 0 || data.nFileSizeLow > 0;
+#else
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISREG(st.st_mode) && (!nonempty || st.st_size > 0);
+#endif
+}
 static bool runtime_there(Arena *a, const char *dir) {
-    for (size_t i = 0; i < COUNT(units); ++i) if (clack_file_size_bytes(text(a, text(a, "%s/clack_%%s.o", dir, ""), units[i], "")) <= 0) return false;
-    return clack_is_file(text(a, "%s/clack_rt.h", dir, "")) && clack_is_file(text(a, "%s/sys/wait.h", dir, ""));
+    if (!plain_dir(dir)) return false;
+    for (size_t i = 0; i < COUNT(folders); ++i) if (!plain_dir(text(a, "%s/%s", dir, folders[i]))) return false;
+    for (size_t i = 0; i < COUNT(units); ++i) if (!plain_file(text(a, text(a, "%s/clack_%%s.o", dir, ""), units[i], ""), true)) return false;
+    if (!plain_file(text(a, "%s/clack_rt.h", dir, ""), false) ||
+        !plain_file(text(a, "%s/clack_wasm.h", dir, ""), false) ||
+        !plain_file(text(a, "%s/clack_wasm_tasks.h", dir, ""), false)) return false;
+    for (size_t i = 0; i < COUNT(headers); ++i) if (!plain_file(text(a, "%s/%s.h", dir, headers[i]), false)) return false;
+    return true;
 }
 bool clack_wasm_runtime(Arena *a, const char *root, const char *cc, const char *target, int opt, bool verbose, char *dir, size_t cap) {
     const char *source[COUNT(units)], *rt_h, *wasm_h, *tasks_h;
@@ -166,7 +205,7 @@ bool clack_wasm_runtime(Arena *a, const char *root, const char *cc, const char *
     clack_sha256_hex_buf((const uint8_t *)key.data, key.len, sha);
     sb_free(&key);
     if ((size_t)snprintf(dir, cap, "%s/wasm-%s", root, sha) >= cap) return false;
-    if (runtime_there(a, dir)) return true;
+    if (runtime_there(a, dir)) { clack_cas_used(text(a, "%s/clack_rt.o", dir, "")); return true; }
     if (!clack_cas_ensure_dir(root) || !clack_private_dir(root, tmp, sizeof(tmp))) return false;
     const char *made[COUNT(units) * 2 + COUNT(headers) + 3]; int n = 0;
     bool ok = true;
@@ -198,7 +237,14 @@ bool clack_wasm_runtime(Arena *a, const char *root, const char *cc, const char *
     if (ok && !rename(tmp, dir)) return true;
     if (ok && !runtime_there(a, dir)) {  /* a folder that something was taken out of: these are the same files */
         size_t at = strlen(tmp);
-        for (int i = 0; i < n; ++i) rename(made[i], text(a, "%s%s", dir, made[i] + at));
+        bool safe = plain_dir(dir);
+        for (size_t i = 0; safe && i < COUNT(folders); ++i)
+            safe = ensure_plain_dir(text(a, "%s/%s", dir, folders[i]));
+        if (safe) {
+            for (int i = 0; i < n; ++i) rename(made[i], text(a, "%s%s", dir, made[i] + at));
+        } else {
+            ok = false;
+        }
     }
     ok = ok && runtime_there(a, dir);  /* another build was first */
     while (n) remove(made[--n]);

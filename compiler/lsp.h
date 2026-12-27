@@ -203,7 +203,10 @@ typedef struct Server {
     char *roots[16]; int root_count;
 } Server;
 extern Server lsp;
-extern char lsp_library_path[1100];
+#ifndef PATH_CAP
+#define PATH_CAP 4096
+#endif
+extern char lsp_library_path[PATH_CAP];
 LspFile *lsp_document(const Js *params);                    /* the one that a request is about; NULL if there is none */
 LspFile *file_named(const char *path);                       /* read from the disk if no editor has it open; NULL if there is none */
 Project *project_of(LspFile *f);                             /* with all its trees read */

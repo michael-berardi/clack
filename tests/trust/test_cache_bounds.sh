@@ -137,14 +137,95 @@ with tempfile.TemporaryDirectory() as tmp:
     assert before == {p: p.stat().st_mtime_ns for p in kept}, 'a warm build wrote to the cache'
     print('ok   what is used stays, at most one timestamp an hour')
 
-    # A live build can still need old files. Automatic GC must neither unlink nor wait.
+    # A live build can still need old files. Automatic GC must neither unlink nor wait,
+    # and lock contention must not stamp .clack.prune and silence the next uncontended build.
     os.utime(stamp, (1, 1))
     with (auto / '.clack.use').open('r+') as f:
         fcntl.lockf(f, fcntl.LOCK_SH)
         evaluate(1)
         assert old[-1].exists()
-    os.utime(stamp, (1, 1))
     run(auto, 'build', source, '-o', home / 'out', cap=1)
     assert not old[-1].exists() and recent.exists()
-    print('ok   active builds take priority and a new store prunes safely')
+    fresh_auto = home / 'auto-contended'
+    fresh_auto.mkdir()
+    contended_old = entry(fresh_auto, 'bin-' + '7'*64, 2*1024*1024, 3600)
+    use_lock = fresh_auto / '.clack.use'
+    use_lock.write_bytes(b'')
+    with use_lock.open('r+') as f:
+        fcntl.lockf(f, fcntl.LOCK_SH)
+        assert run(fresh_auto, '-e', 'println!("contended")', cap=1000) == 'contended'
+        assert contended_old.exists()
+    assert run(fresh_auto, '-e', 'println!("uncontended")', cap=1000) == 'uncontended'
+    assert not contended_old.exists()
+    print('ok   active builds take priority and lock contention does not silence auto-GC')
+
+    # Bug #4: warm build refreshes rt-* (even with CLACK_LINKER=system and backdated dir) and warm test refreshes tst-*/tsl-*.
+    hot_rt = home / 'hot-rt'
+    out_rt = home / 'hot-rt-out'
+    env_sys = dict(os.environ, HOME=str(home), CLACK_CACHE_DIR=str(hot_rt), CLACK_CACHE_MAX_BYTES='0', CLACK_LINKER='system')
+    subprocess.run([sys.argv[1], 'build', str(source), '-o', str(out_rt)], env=env_sys, check=True, capture_output=True)
+    rt_dirs = list(hot_rt.glob('rt-*'))
+    assert rt_dirs, 'expected rt-* under CLACK_LINKER=system'
+    old_t = time.time() - 2*day
+    for p in list(hot_rt.rglob('*')):
+        if not p.name.startswith('.clack') and p.name != 'CACHEDIR.TAG':
+            os.utime(p, (old_t, old_t))
+    subprocess.run([sys.argv[1], 'build', str(source), '-o', str(out_rt)], env=env_sys, check=True, capture_output=True)
+    res_rt = stats(hot_rt, 'gc', '--older-than', '1d')
+    assert res_rt['removed'] == 0 and all(d.is_dir() for d in rt_dirs), (res_rt, rt_dirs)
+
+    hot_test = home / 'hot-test'
+    tsrc = home / 't.cl'
+    tsrc.write_text('#[test] fn one() { assert_eq!(1 + 1, 2); }\n')
+    run(hot_test, 'test', tsrc)
+    tst_files = list(hot_test.glob('tst-*')) + list(hot_test.glob('tsl-*'))
+    assert len(tst_files) == 2, tst_files
+    for p in list(hot_test.rglob('*')):
+        if not p.name.startswith('.clack') and p.name != 'CACHEDIR.TAG':
+            os.utime(p, (old_t, old_t))
+    out_t = run(hot_test, 'test', tsrc)
+    assert 'unchanged' in out_t, out_t
+    stats(hot_test, 'gc', '--older-than', '1d')
+    assert all(p.is_file() for p in tst_files), [p.exists() for p in tst_files]
+    assert 'unchanged' in run(hot_test, 'test', tsrc)
+    print('ok   warm build refreshes rt-* and warm test refreshes tst-*/tsl-*')
+
+    # Bug #1 (atomic wasm-* directory entry) and Bug #7 (dead scratch dirs + empty subdir pruning).
+    dirty = home / 'dirty'
+    wasm_dir = dirty / ('wasm-' + 'a'*64)
+    entry(dirty, f'{wasm_dir.name}/clack_wasm.h', 8000, 3*day)
+    entry(dirty, f'{wasm_dir.name}/clack_rt.h', 4000, 2*day)
+    entry(dirty, f'{wasm_dir.name}/sys/wait.h', 200, 2*day)
+    entry(dirty, f'{wasm_dir.name}/clack_rt.o', 20000, 2*day)
+    s = stats(dirty)
+    assert (s['entry_count'], s['total_bytes']) == (1, 32200), s
+    # Partial-budget eviction must remove the whole wasm-* dir atomically, never just clack_wasm.h.
+    after_wasm = stats(dirty, 'gc', '--max-size', '25000')
+    assert after_wasm['removed'] == 1 and not wasm_dir.exists(), after_wasm
+
+    dead_pid_proc = subprocess.Popen(['true']); dead_pid_proc.wait()
+    dead_dir = dirty / f'.clack-{dead_pid_proc.pid}-1000000000-0'
+    entry(dirty, f'{dead_dir.name}/big.bin', 5*1024*1024, 10*day)
+    alive_dir = dirty / f'.clack-{os.getpid()}-{time.time_ns()}-0'
+    entry(dirty, f'{alive_dir.name}/live.bin', 1024, 0)
+    own_dir = dirty / '.clack-mine'
+    entry(dirty, f'{own_dir.name}/keep.bin', 1024, 10*day)
+    st_dead = stats(dirty)
+    assert (st_dead['entry_count'], st_dead['total_bytes']) == (1, 5*1024*1024), st_dead
+    gc_dead = stats(dirty, 'gc', '--max-size', '1K')
+    assert gc_dead['removed'] == 1 and not dead_dir.exists() and alive_dir.exists() and own_dir.exists(), gc_dead
+    entry(dirty, f'{dead_dir.name}/big.bin', 5*1024*1024, 10*day)
+    gc_dead_age = stats(dirty, 'gc', '--older-than', '1d')
+    assert gc_dead_age['removed'] == 1 and not dead_dir.exists(), gc_dead_age
+
+    empty_check = home / 'empty-subdirs'
+    for rel in ['eval/e-' + '1'*64 + '.clack', 'check/' + '2'*64,
+                'lsp/packages/p/src/lib.cl', 'packages/files-' + '3'*64 + '/a.cl',
+                'wasm-' + '4'*64 + '/sys/wait.h']:
+        entry(empty_check, rel, 4096, 2*day)
+    gc_empty = stats(empty_check, 'gc', '--older-than', '1d')
+    assert gc_empty['entry_count'] == 0, gc_empty
+    leftover_dirs = [p for p in empty_check.rglob('*') if p.is_dir()]
+    assert not leftover_dirs, leftover_dirs
+    print('ok   atomic wasm-* eviction, dead scratch dir GC/stats, and empty subdir cleanup')
 PY

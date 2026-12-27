@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.10.4 (2026-12-27)
+
+Cache reliability, WASM eviction safety, and diagnostic polish.
+
+- Bounded and automatic cache GC now evicts `wasm-*` runtime directories atomically, refreshes WASM runtime, native runtime (`rt-*`) and `clack test` (`tst-*`/`tsl-*`) entries on cache hits, reclaims dead `.clack-<pid>-*` scratch directories and empty cache subdirectories, and stops stamping `.clack.prune` when lock contention skips a prune pass.
+- `clack_cas_used()` and WASM runtime repair now refuse symlinked directories/files and multiply hardlinked targets; `clack -e`, `clack run`, `clack test` and the LSP support `CLACK_CACHE_DIR` paths up to 4096 bytes and fail closed on unavailable cache paths.
+- `include_str!` now requires a string literal path and suppresses cascading errors on missing files; `clack -e` preserves the synthetic semicolon after trailing `//` comments.
+
 ## v0.10.3 (2026-12-27)
 
 The build cache keeps itself small.

@@ -30,6 +30,7 @@ static void read_passes(Build *b, TestRun *t) {
     if (strlen(path) >= sizeof(t->passes)) return;
     strcpy(t->passes, path);
     size_t len; char *text = clack_read_file_all(path, &len);
+    if (text) clack_cas_used(path);
     int lines = 0;
     for (char *s = text; s && *s; ++s) lines += *s == '\n';
     t->key = arena_alloc(&t->arena, sizeof(*t->key) * (size_t)(lines + 1)); t->cases = arena_alloc(&t->arena, sizeof(*t->cases) * (size_t)(lines + 1));
@@ -54,7 +55,8 @@ static bool same_sources(char **at) {
 }
 static bool tests_known(Build *b, TestRun *t) {
     size_t len;
-    char *text = *b->question ? clack_read_file_all(passes_path(b, "tsl-", b->question), &len) : NULL, *at = text;
+    const char *list_path = *b->question ? passes_path(b, "tsl-", b->question) : "";
+    char *text = *list_path ? clack_read_file_all(list_path, &len) : NULL, *at = text;
     bool ok = text && same_sources(&at);
     ClackTests *all = tests_fresh(t); ClackTest *test = NULL;
     Arena *a = &t->arena;
@@ -75,7 +77,7 @@ static bool tests_known(Build *b, TestRun *t) {
         else ok = false;
     }
     free(text);
-    if (ok) read_passes(b, t);
+    if (ok) { clack_cas_used(list_path); read_passes(b, t); }
     return ok;
 }
 static void keep_list(Build *b, const TestRun *t) {

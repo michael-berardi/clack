@@ -378,7 +378,7 @@ static const char *artifact_path(Arena *a, const BuildRequest *r, const Project 
                       win ? ".dll" : strstr(target, "darwin") ? ".dylib" : ".so");
     }
     if (r->test_mode || r->bench_mode) {
-        char cas_root[512];
+        char cas_root[PATH_CAP];
         clack_cas_root(cas_root, sizeof(cas_root));
         char *dir = join(a, arena_strdup(a, cas_root), "runs");
         return join(a, dir, name);
@@ -1355,21 +1355,71 @@ static void ask(Build *b, bool ephemeral) {
     clack_sha256_hex_buf((const uint8_t *)q.data, q.len, b->question);
     sb_free(&q);
 }
+static bool is_hex64_n(const char *s, size_t n) {
+    if (n != 64) return false;
+    for (size_t i = 0; i < 64; ++i)
+        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return false;
+    return true;
+}
+static bool valid_runtime_ref(const char *ref) {
+    if (!ref || strncmp(ref, "rt-", 3)) return false;
+    const char *slash = strchr(ref, '/');
+    if (!slash) return false;
+    const char *p = ref + 3;
+    size_t dlen = (size_t)(slash - p);
+    if (!is_hex64_n(p, dlen)) {
+        const char *dash = memchr(p, '-', dlen);
+        if (!dash || dash == p || (size_t)(dash - p) > 16) return false;
+        for (const char *c = p; c < dash; ++c) if (*c < 'a' || *c > 'z') return false;
+        if (!is_hex64_n(dash + 1, (size_t)(slash - (dash + 1)))) return false;
+    }
+    const char *leaf = slash + 1;
+    if (!*leaf || *leaf == '.' || strlen(leaf) > 64 || strstr(leaf, "..")) return false;
+    for (const char *c = leaf; *c; ++c) {
+        unsigned char u = (unsigned char)*c;
+        if (!(isalnum(u) || u == '.' || u == '_' || u == '-')) return false;
+    }
+    return true;
+}
 static bool answered(Build *b) {
     size_t len;
     char *text = *b->question ? clack_read_file_all(answer_path(b), &len) : NULL, sha[65];
+    const char *rt_refs[CLACK_RT_MOD_COUNT + 2];
+    int rt_count = 0;
     bool ok = text && len > 65 && text[64] == '\n';
     for (char *line = ok ? text + 65 : NULL; ok && *line; ) {
         char *end = strchr(line, '\n');
-        if (!end || end - line < 66) { ok = false; break; }
+        if (!end) { ok = false; break; }
         *end = 0;
+        if (*line == 'r' && line[1] == ' ') {
+            if (!valid_runtime_ref(line + 2)) { ok = false; break; }
+            if (rt_count < (int)COUNT(rt_refs)) rt_refs[rt_count++] = line + 2;
+            line = end + 1;
+            continue;
+        }
+        if (end - line < 66) { ok = false; break; }
         ok = *line == '-' ? !clack_file_exists(line + 66) : clack_sha256_file_hex(line + 66, sha) && !strncmp(sha, line + 1, 64);
         line = end + 1;
     }
     if (ok) { memcpy(b->key, text, 64); b->key[64] = 0; ok = from_cache(b); }
-    if (ok) clack_cas_used(answer_path(b));
+    if (ok) {
+        clack_cas_used(answer_path(b));
+        if (rt_count) {
+            char root[PATH_CAP];
+            clack_cas_root(root, sizeof(root));
+            for (int i = 0; *root && i < rt_count; ++i)
+                if (valid_runtime_ref(rt_refs[i]))
+                    clack_cas_used(join(&b->arena, root, rt_refs[i]));
+        }
+    }
     free(text);
     return ok;
+}
+static void remember_runtime(StrBuf *s, Arena *a, const char *lib_path) {
+    if (!lib_path || !*lib_path) return;
+    const char *dir = basename_of(parent_dir(a, lib_path)), *leaf = basename_of(lib_path);
+    const char *ref = concat(a, concat(a, dir, "/"), leaf);
+    if (valid_runtime_ref(ref)) sb_printf(s, "r %s\n", ref);
 }
 static void remember(Build *b) {
     if (!*b->question || b->diags.count || clack_cfg.read_outside) return;  /* the sources do not say all */
@@ -1377,6 +1427,8 @@ static void remember(Build *b) {
     sb_printf(&s, "%s\n", b->key);
     for (int i = 0; i < b->ss.count; ++i) if (!b->ss.files[i].in_memory) sb_printf(&s, "+%s %s\n", b->ss.files[i].sha256, b->ss.files[i].path);
     for (int i = 0; i < b->ss.missing_count; ++i) sb_printf(&s, "-%064d %s\n", 0, b->ss.missing[i]);
+    remember_runtime(&s, &b->arena, b->runtime);
+    for (int i = 0; i < CLACK_RT_MOD_COUNT; ++i) remember_runtime(&s, &b->arena, b->mod_libs[i]);
     clack_write_file_atomic(answer_path(b), s.data, s.len);
     sb_free(&s);
 }
@@ -1978,12 +2030,13 @@ static int run_impl(const BuildRequest *req, bool test, bool bench) {
     if (bench && r.against) r.bench_mode = false;  /* the program itself */
     char run_out[PATH_CAP];
     if (!r.output_path) {
-        char cas_root[512];
+        char cas_root[PATH_CAP];
         clack_cas_root(cas_root, sizeof(cas_root));
         if (!*cas_root) return complain("missing cache root", "set CLACK_CACHE_DIR");
-        snprintf(run_out, sizeof(run_out), "%s/runs/clack_run_%ld_%lld%s", cas_root,
-                 (long)getpid(), (long long)clack_now_ns(),
-                 target && strstr(target, "windows") ? ".exe" : "");
+        if ((size_t)snprintf(run_out, sizeof(run_out), "%s/runs/clack_run_%ld_%lld%s", cas_root,
+                             (long)getpid(), (long long)clack_now_ns(),
+                             target && strstr(target, "windows") ? ".exe" : "") >= sizeof(run_out))
+            return complain("cache path too long", cas_root);
         r.output_path = run_out;
     }
     char output[PATH_CAP];
@@ -2368,7 +2421,7 @@ static bool eval_has_main(const char *code) {
 }
 
 int clack_cmd_eval(const BuildRequest *req, const char *code) {
-    char cas_root[512];
+    char cas_root[PATH_CAP];
     clack_cas_root(cas_root, sizeof(cas_root));
     if (!*cas_root) return complain("missing cache root", "set CLACK_CACHE_DIR");
     StrBuf src;
@@ -2379,12 +2432,15 @@ int clack_cmd_eval(const BuildRequest *req, const char *code) {
     } else {
         sb_push_str(&src, "fn main() {\n");
         sb_push_str(&src, code);
-        sb_push_str(&src, ";\n}\n");
+        sb_push_str(&src, "\n;\n}\n");
     }
     char sha[65];
     clack_sha256_hex_buf((const uint8_t *)src.data, src.len, sha);
     char script_path[PATH_CAP];
-    snprintf(script_path, sizeof(script_path), "%s/eval/e-%s.clack", cas_root, sha);
+    if ((size_t)snprintf(script_path, sizeof(script_path), "%s/eval/e-%s.clack", cas_root, sha) >= sizeof(script_path)) {
+        sb_free(&src);
+        return complain("cache path too long", cas_root);
+    }
     BuildRequest r = *req;
     r.input_path = script_path;
     r.eval_source = src.data;

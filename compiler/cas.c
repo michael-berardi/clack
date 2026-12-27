@@ -1187,6 +1187,33 @@ typedef struct {
     bool dir;
 } CacheInfo;
 
+static bool is_sep(char c) {
+#ifdef _WIN32
+    return c == '/' || c == '\\';
+#else
+    return c == '/';
+#endif
+}
+
+#ifdef _WIN32
+static int64_t filetime_ns(FILETIME ft) {
+    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    uint64_t epoch = UINT64_C(116444736000000000);
+    if (ticks < epoch) ticks = epoch;
+    return ticks - epoch > INT64_MAX / 100 ? INT64_MAX : (int64_t)(ticks - epoch) * 100;
+}
+#else
+static int64_t stat_mtime_ns(const struct stat *st) {
+    if (st->st_mtime < 0) return 0;
+    if (st->st_mtime >= INT64_MAX / 1000000000) return INT64_MAX;
+#ifdef __APPLE__
+    return (int64_t)st->st_mtimespec.tv_sec * 1000000000 + st->st_mtimespec.tv_nsec;
+#else
+    return (int64_t)st->st_mtim.tv_sec * 1000000000 + st->st_mtim.tv_nsec;
+#endif
+}
+#endif
+
 /* Take size, type and modification time from a single non-following stat. */
 static bool cache_info(const char *path, CacheInfo *info) {
 #ifdef _WIN32
@@ -1194,22 +1221,13 @@ static bool cache_info(const char *path, CacheInfo *info) {
     if (!GetFileAttributesExA(path, GetFileExInfoStandard, &data) || (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
     info->dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     info->size = ((int64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow;
-    uint64_t ticks = ((uint64_t)data.ftLastWriteTime.dwHighDateTime << 32) | data.ftLastWriteTime.dwLowDateTime;
-    uint64_t epoch = UINT64_C(116444736000000000);
-    if (ticks < epoch) ticks = epoch;
-    info->mtime = ticks - epoch > INT64_MAX / 100 ? INT64_MAX : (int64_t)(ticks - epoch) * 100;
+    info->mtime = filetime_ns(data.ftLastWriteTime);
 #else
     struct stat st;
     if (lstat(path, &st) || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode))) return false;
     info->dir = S_ISDIR(st.st_mode);
     info->size = st.st_size;
-    if (st.st_mtime < 0) { info->mtime = 0; return true; }
-    if (st.st_mtime >= INT64_MAX / 1000000000) { info->mtime = INT64_MAX; return true; }
-#ifdef __APPLE__
-    info->mtime = (int64_t)st.st_mtimespec.tv_sec * 1000000000 + st.st_mtimespec.tv_nsec;
-#else
-    info->mtime = (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
-#endif
+    info->mtime = stat_mtime_ns(&st);
 #endif
     return true;
 }
@@ -1217,24 +1235,91 @@ static bool cache_info(const char *path, CacheInfo *info) {
 /* An entry in use is not old: pruning takes the oldest first. To the hour is close enough, and a warm build writes nothing. */
 #define SECOND_NS 1000000000LL
 void clack_cas_used(const char *path) {
-    CacheInfo info;
-    if (!cache_info(path, &info) || info.dir || info.mtime > clack_now_ns() - 3600 * SECOND_NS) return;
+    if (!path || !*path) return;
+    char root[PATH_CAP];
+    clack_cas_root(root, sizeof(root));
+    size_t rlen = strlen(root);
+    if (!rlen) return;
+    while (rlen > 1 && is_sep(root[rlen - 1])) --rlen;
+    root[rlen] = 0;
+    const char *rel = NULL;
+    if (rlen == 1 && is_sep(root[0])) {
+        if (is_sep(path[0])) rel = path + 1;
+    } else if (!strncmp(path, root, rlen) && is_sep(path[rlen])) {
+        rel = path + rlen + 1;
+    }
+    if (!rel) return;
+    while (is_sep(*rel)) ++rel;
+    if (!*rel) return;
 #ifdef _WIN32
+    if (!plain_file(root, true)) return;
+    char cur[PATH_CAP];
+    if (!fit(cur, sizeof(cur), root)) return;
+    for (;;) {
+        const char *sep = rel;
+        while (*sep && !is_sep(*sep)) ++sep;
+        size_t clen = (size_t)(sep - rel);
+        if (!clen || clen >= 256 || (clen == 1 && rel[0] == '.') || (clen == 2 && rel[0] == '.' && rel[1] == '.')) return;
+        if (!*sep) break;
+        char comp[256];
+        memcpy(comp, rel, clen);
+        comp[clen] = 0;
+        if (!join(cur, sizeof(cur), cur, comp) || !plain_file(cur, true)) return;
+        rel = sep + 1;
+    }
     HANDLE f = CreateFileA(path, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (f == INVALID_HANDLE_VALUE) return;
-    FILETIME t;
-    GetSystemTimeAsFileTime(&t);
-    SetFileTime(f, NULL, NULL, &t);
+    BY_HANDLE_FILE_INFORMATION meta;
+    if (GetFileInformationByHandle(f, &meta) &&
+        !(meta.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
+        meta.nNumberOfLinks == 1 &&
+        filetime_ns(meta.ftLastWriteTime) <= clack_now_ns() - 3600 * SECOND_NS) {
+        FILETIME t;
+        GetSystemTimeAsFileTime(&t);
+        SetFileTime(f, NULL, NULL, &t);
+    }
     CloseHandle(f);
 #else
-    utimensat(AT_FDCWD, path, NULL, AT_SYMLINK_NOFOLLOW);
+    int dirfd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dirfd < 0) return;
+    for (;;) {
+        const char *slash = strchr(rel, '/');
+        if (!slash) break;
+        size_t clen = (size_t)(slash - rel);
+        if (!clen || clen >= 256 || (clen == 1 && rel[0] == '.') || (clen == 2 && rel[0] == '.' && rel[1] == '.')) {
+            close(dirfd);
+            return;
+        }
+        char comp[256];
+        memcpy(comp, rel, clen);
+        comp[clen] = 0;
+        int next = openat(dirfd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(dirfd);
+        if (next < 0) return;
+        dirfd = next;
+        rel = slash + 1;
+    }
+    if (!*rel || !strcmp(rel, ".") || !strcmp(rel, "..")) { close(dirfd); return; }
+    struct stat st;
+    if (!fstatat(dirfd, rel, &st, AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
+        stat_mtime_ns(&st) <= clack_now_ns() - 3600 * SECOND_NS) {
+        utimensat(dirfd, rel, NULL, AT_SYMLINK_NOFOLLOW);
+    }
+    close(dirfd);
 #endif
 }
+
+typedef enum {
+    ENTRY_FILE = 0,
+    ENTRY_RUNTIME,
+    ENTRY_TREE,
+} EntryKind;
 
 typedef struct {
     char *path;
     const char *rt_stem;
+    EntryKind kind;
     int64_t size, mtime;
 } CasEntry;
 
@@ -1283,21 +1368,100 @@ static bool run_in_use(const char *name) {
 
 /* A runtime archive and its headers are one entry. A recent write to
  * any part protects the entire directory. Never remove unknown files. */
-static bool runtime_entry(const char *dir, const char *stem, CacheInfo *info, bool clear) {
+static bool runtime_entry(const char *dir, const char *stem, CacheInfo *info, bool clear, int64_t *freed) {
     char path[PATH_CAP], archive[64], object[64];
     snprintf(archive, sizeof(archive), "libclack_%s.a", stem);
     snprintf(object, sizeof(object), "clack_%s.o", stem);
     const char *files[] = {archive, RT_PCH, RT_HEADER, object};
     info->size = 0;
+    if (freed) *freed = 0;
+    bool has_file = false, ok = true;
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
         if (!join(path, sizeof(path), dir, files[i])) return false;
         CacheInfo part;
         if (!cache_info(path, &part) || part.dir) continue;
         info->size += part.size;
-        if (part.mtime > info->mtime) info->mtime = part.mtime;
-        if (clear && remove(path)) return false;
+        if (!has_file || part.mtime > info->mtime) { info->mtime = part.mtime; has_file = true; }
+        if (clear) {
+            if (remove(path)) ok = false;
+            else if (freed) *freed += part.size;
+        }
     }
-    return !clear || !rmdir(dir);
+    if (!clear) return true;
+    return !rmdir(dir) && ok;
+}
+
+/* An atomic directory tree (wasm-<sha> runtime or dead .clack-<pid>-* scratch).
+ * Never follows symlinks and never touches protected metadata files: if any
+ * entry inside the tree is a symlink, protected, or unreadable, refuse to
+ * evict the tree atomically rather than partially deleting it. */
+static bool tree_entry_walk(const char *dir, CacheInfo *info, bool clear, bool *has_file) {
+    char *path = malloc(PATH_CAP);
+    if (!path) return false;
+    bool ok = true;
+#ifdef _WIN32
+    WIN32_FIND_DATAA entry;
+    HANDLE d = join(path, PATH_CAP, dir, "*") ? FindFirstFileA(path, &entry) : INVALID_HANDLE_VALUE;
+    if (d == INVALID_HANDLE_VALUE) { free(path); return false; }
+    do {
+        const char *name = entry.cFileName;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        if (protected_name(name) || !join(path, PATH_CAP, dir, name)) { ok = false; if (!clear) break; continue; }
+        CacheInfo part;
+        if (!cache_info(path, &part)) { ok = false; if (!clear) break; continue; }
+        if (part.dir) {
+            if (!tree_entry_walk(path, info, clear, has_file)) { ok = false; if (!clear) break; }
+        } else {
+            if (!*has_file || part.mtime > info->mtime) { info->mtime = part.mtime; *has_file = true; }
+            if (clear) {
+                SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL);
+                if (remove(path)) ok = false;
+                else info->size += part.size;
+            } else {
+                info->size += part.size;
+            }
+        }
+    } while (FindNextFileA(d, &entry));
+    FindClose(d);
+#else
+    DIR *d = opendir(dir);
+    if (!d) { free(path); return false; }
+    for (struct dirent *e; (e = readdir(d)) != NULL; ) {
+        const char *name = e->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        if (protected_name(name) || !join(path, PATH_CAP, dir, name)) { ok = false; if (!clear) break; continue; }
+        CacheInfo part;
+        if (!cache_info(path, &part)) { ok = false; if (!clear) break; continue; }
+        if (part.dir) {
+            if (!tree_entry_walk(path, info, clear, has_file)) { ok = false; if (!clear) break; }
+        } else {
+            if (!*has_file || part.mtime > info->mtime) { info->mtime = part.mtime; *has_file = true; }
+            if (clear) {
+                if (remove(path)) ok = false;
+                else info->size += part.size;
+            } else {
+                info->size += part.size;
+            }
+        }
+    }
+    closedir(d);
+#endif
+    free(path);
+    if (clear && rmdir(dir)) ok = false;
+    return ok;
+}
+
+static bool tree_entry(const char *dir, CacheInfo *info, bool clear, int64_t *freed) {
+    if (freed) *freed = 0;
+    info->size = 0;
+    bool has_file = false;
+    if (!tree_entry_walk(dir, info, false, &has_file)) return false;
+    if (!clear) return true;
+    CacheInfo cleared = {.mtime = info->mtime};
+    has_file = false;
+    bool ok = tree_entry_walk(dir, &cleared, true, &has_file);
+    if (freed) *freed = cleared.size;
+    return ok;
 }
 
 static bool cache_file(Folder in, const char *name) {
@@ -1318,11 +1482,19 @@ static void visit_entry(CacheWalk *w, const char *path, const char *name, Folder
     CacheInfo info;
     if (protected_name(name) || !cache_info(path, &info)) return;
     const char *stem = NULL;
+    EntryKind kind = ENTRY_FILE;
     bool active = false;
     if (info.dir) {
-        if (w->clear && left_behind(name)) { remove_all(path); return; }
-        if (in == ENTRIES) stem = runtime_dir_stem(name);
-        if (!stem) {
+        if (left_behind(name)) {
+            kind = ENTRY_TREE;
+            if (!tree_entry(path, &info, w->clear, NULL)) return;
+        } else if (in == ENTRIES && (stem = runtime_dir_stem(name))) {
+            kind = ENTRY_RUNTIME;
+            if (!runtime_entry(path, stem, &info, w->clear, NULL)) return;
+        } else if (in == ENTRIES && !strncmp(name, "wasm-", 5) && is_hex64(name + 5)) {
+            kind = ENTRY_TREE;
+            if (!tree_entry(path, &info, w->clear, NULL)) return;
+        } else {
             Folder sub;
             if (in == ALL_OURS || (in == PACKAGES && ours(name)) || (in == LSP && !strcmp(name, "packages"))) sub = ALL_OURS;
             else if (in == RUNS) sub = RUNS;
@@ -1332,13 +1504,11 @@ static void visit_entry(CacheWalk *w, const char *path, const char *name, Folder
             else if (!strcmp(name, "eval")) sub = EVAL;
             else if (!strcmp(name, "check")) sub = CHECK;
             else if (!strcmp(name, "lsp")) sub = LSP;
-            else if (!strncmp(name, "wasm-", 5) && is_hex64(name + 5)) sub = ALL_OURS;
             else return;
             walk_dir(w, path, sub);
             if (w->clear) rmdir(path);
             return;
         }
-        if (!runtime_entry(path, stem, &info, w->clear)) return;
     } else {
         if (!cache_file(in, name)) return;
         active = in == RUNS && (w->clear || w->cutoff) && run_in_use(name);
@@ -1355,7 +1525,7 @@ static void visit_entry(CacheWalk *w, const char *path, const char *name, Folder
         w->cap = cap;
     }
     char *copy = malloc(strlen(path) + 1);
-    if (copy) w->items[w->count++] = (CasEntry){strcpy(copy, path), stem, info.size, info.mtime};
+    if (copy) w->items[w->count++] = (CasEntry){strcpy(copy, path), stem, kind, info.size, info.mtime};
 }
 
 static void walk_dir(CacheWalk *w, const char *dir, Folder in) {
@@ -1398,12 +1568,36 @@ static int cmp_entry_mtime(const void *a, const void *b) {
 
 /* The automatic scan does not hold the build locks. Recheck a candidate
  * under the locks before unlinking it: a build could have replaced it. */
-static bool evict(const CasEntry *e) {
+static bool evict(const CasEntry *e, int64_t *freed) {
+    *freed = 0;
     CacheInfo info;
-    if (!cache_info(e->path, &info) || info.dir != !!e->rt_stem) return false;
-    if (e->rt_stem && !runtime_entry(e->path, e->rt_stem, &info, false)) return false;
+    bool is_dir = e->kind != ENTRY_FILE;
+    if (!cache_info(e->path, &info) || info.dir != is_dir) return false;
+    if (e->kind == ENTRY_RUNTIME && !runtime_entry(e->path, e->rt_stem, &info, false, NULL)) return false;
+    if (e->kind == ENTRY_TREE && !tree_entry(e->path, &info, false, NULL)) return false;
     if (info.mtime != e->mtime || info.size != e->size) return false;
-    return e->rt_stem ? runtime_entry(e->path, e->rt_stem, &info, true) : !remove(e->path);
+    if (e->kind == ENTRY_RUNTIME) return runtime_entry(e->path, e->rt_stem, &info, true, freed);
+    if (e->kind == ENTRY_TREE) return tree_entry(e->path, &info, true, freed);
+    if (remove(e->path)) return false;
+    *freed = e->size;
+    return true;
+}
+
+static void prune_empty_parents(const char *root, const char *path) {
+    char dir[PATH_CAP];
+    size_t root_len = strlen(root);
+    while (root_len > 1 && is_sep(root[root_len - 1])) --root_len;
+    if (!fit(dir, sizeof(dir), path)) return;
+    for (;;) {
+        char *slash = NULL;
+        for (char *p = dir; *p; ++p) if (is_sep(*p)) slash = p;
+        if (!slash) break;
+        *slash = 0;
+        size_t len = (size_t)(slash - dir);
+        if (len <= root_len) break;
+        if (strncmp(dir, root, root_len) || !is_sep(dir[root_len])) break;
+        if (rmdir(dir)) break;
+    }
 }
 
 static bool gc_locks(const char *root, bool wait, Lock *all, Lock *lock) {
@@ -1417,7 +1611,7 @@ static bool gc_locks(const char *root, bool wait, Lock *all, Lock *lock) {
     return false;
 }
 
-static int prune_entries(const char *root, int64_t limit, int64_t age, bool automatic) {
+static int prune_entries(const char *root, int64_t limit, int64_t age, bool automatic, bool *contended) {
     int64_t now = clack_now_ns();
     if (now <= 0) return 0;
     CacheWalk w = {.cutoff = now - (automatic ? 600 : 60) * SECOND_NS};
@@ -1432,13 +1626,25 @@ static int prune_entries(const char *root, int64_t limit, int64_t age, bool auto
         size_t i = 0;
         bool done = false;
         while (!done && i < w.count) {
+            if (age < 0 && limit >= 0 && w.stats.total_bytes <= limit) break;
             Lock all, lock;
-            if (automatic && !gc_locks(root, false, &all, &lock)) break;
+            if (automatic && !gc_locks(root, false, &all, &lock)) {
+                if (contended) *contended = true;
+                break;
+            }
             for (int batch = 0; i < w.count && batch < 32; ++batch, ++i) {
                 CasEntry *e = &w.items[i];
                 bool too_old = age >= 0 && (now - e->mtime) / SECOND_NS >= age;
                 if (!too_old && (limit < 0 || w.stats.total_bytes <= limit)) { done = true; break; }
-                if (evict(e)) { ++removed; w.stats.total_bytes -= e->size; }
+                int64_t freed = 0;
+                if (evict(e, &freed)) {
+                    ++removed;
+                    w.stats.total_bytes -= freed;
+                    prune_empty_parents(root, e->path);
+                } else if (freed > 0) {
+                    w.stats.total_bytes -= freed;
+                }
+                if (w.stats.total_bytes < 0) w.stats.total_bytes = 0;
             }
             if (automatic) { cas_unlock(lock); cas_unlock(all); }
         }
@@ -1471,7 +1677,7 @@ int clack_cas_gc(const char *max_size, const char *older_than) {
     Lock all, lock;
     if (!gc_locks(root, true, &all, &lock)) return -1;
     int removed;
-    if (max_size || older_than) removed = prune_entries(root, limit, age, false);
+    if (max_size || older_than) removed = prune_entries(root, limit, age, false, NULL);
     else {
         CacheWalk w = {.clear = true};
         walk_dir(&w, root, ENTRIES);
@@ -1496,7 +1702,7 @@ static void maybe_prune(void) {
     if (!*root || !join(stamp, sizeof(stamp), root, PRUNE_STAMP)) return;
     int64_t now = clack_now_ns();
     CacheInfo info;
-    if (now <= 0 || (cache_info(stamp, &info) && (info.dir || info.mtime > now - PRUNE_INTERVAL))) return;
+    if (now <= 0 || (cache_info(stamp, &info) && (info.dir || (info.size > 0 && info.mtime > now - PRUNE_INTERVAL)))) return;
 #ifdef _WIN32
     HANDLE fd = CreateFileA(stamp, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                             NULL, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -1516,13 +1722,17 @@ static void maybe_prune(void) {
     }
 #endif
     if (cache_info(stamp, &info) && (!info.size || info.mtime <= now - PRUNE_INTERVAL)) {
+        bool contended = false;
+        prune_entries(root, cap, -1, true, &contended);
+        if (!contended) {
 #ifdef _WIN32
-        DWORD written;
-        bool stamped = WriteFile(fd, "1", 1, &written, NULL) && written == 1;
+            DWORD written;
+            (void)WriteFile(fd, "1", 1, &written, NULL);
 #else
-        bool stamped = write(fd, "1", 1) == 1;
+            ssize_t written = write(fd, "1", 1);
+            (void)written;
 #endif
-        if (stamped) prune_entries(root, cap, -1, true);
+        }
     }
     cas_unlock(fd);
 }
