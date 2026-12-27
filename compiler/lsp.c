@@ -606,7 +606,8 @@ int clack_cmd_lsp(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     to_editor = fcntl(1, F_DUPFD_CLOEXEC, 3); if (to_editor < 0) { fprintf(stderr, "clack: lsp has no standard output\n"); return 1; }
     dup2(2, 1);  /* nothing else may write between the messages */
-    char root[1000]; clack_cas_root(root, sizeof(root)); if (*root) snprintf(lsp_dir, sizeof(lsp_dir), "%s/lsp", root);
+    char root[1000]; clack_cas_root(root, sizeof(root));
+    if (*root) { clack_cas_ensure_dir(root); snprintf(lsp_dir, sizeof(lsp_dir), "%s/lsp", root); }
     snprintf(lsp_library_path, sizeof(lsp_library_path), "%s/library-%s.cl", lsp_dir, CLACK_VERSION);
     clack_unsaved = unsaved; StrBuf in = {0}; bool open_ = true; int64_t looked_at = 0;
     while (leave < 0 && open_) {

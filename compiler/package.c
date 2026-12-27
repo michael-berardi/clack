@@ -1082,6 +1082,7 @@ static int folder_of(Solver *s, Folders *f, const char *path, const char *manife
 static void place_of_cache(Solver *s) {
     char root[PATH_CAP], hash[33];
     clack_cas_root(root, sizeof(root));
+    if (*root) clack_cas_ensure_dir(root);
     clack_path_join_buf(root, "packages", s->store, sizeof(s->store));
     short_hash(s->registry, strlen(s->registry), hash);
     hash[16] = 0;

@@ -3,6 +3,7 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #endif
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700 /* realpath in glibc */
 #endif
@@ -25,6 +26,7 @@
 #include <poll.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -512,6 +514,63 @@ static bool plain_file(const char *path, bool directory) {
 #endif
 }
 
+#define PRUNE_STAMP ".clack.prune"
+#define CACHE_TAG "CACHEDIR.TAG"
+static bool protected_name(const char *name) {
+    return !strcmp(name, ".clack.lock") || !strcmp(name, ".clack.use") ||
+           !strcmp(name, PRUNE_STAMP) || !strcmp(name, CACHE_TAG);
+}
+
+static void write_cachedir_tag(const char *dir) {
+    static const char tag[] = "Signature: 8a477f597d28d172789f06886806bc55\n"
+                              "# This file is a cache directory tag created by Clack.\n";
+    char path[PATH_CAP];
+    if (join(path, sizeof(path), dir, CACHE_TAG) && !clack_file_exists(path))
+        clack_write_file_atomic(path, tag, sizeof(tag) - 1);
+}
+
+bool clack_cas_ensure_dir(const char *root) {
+    if (!*root || (!clack_is_dir(root) && !clack_mkdir_p(root))) return false;
+    write_cachedir_tag(root);
+    /* The parent of a custom cache need not belong to Clack. */
+    const char *custom = getenv("CLACK_CACHE_DIR");
+    if (!custom || !*custom) {
+        char parent[PATH_CAP];
+        clack_dirname(root, parent, sizeof(parent));
+        write_cachedir_tag(parent);
+    }
+    return true;
+}
+
+/* Both limits take unsigned whole numbers. Reject overflow rather than
+ * wrapping a large limit into a request to evict nearly everything. */
+static bool parse_limit(const char *text, bool bytes, int64_t *out) {
+    if (!text || !isdigit((unsigned char)*text)) return false;
+    char *end;
+    errno = 0;
+    unsigned long long value = strtoull(text, &end, 10), scale = 1;
+    if (errno) return false;
+    if (*end) {
+        int unit = tolower((unsigned char)*end++);
+        if (bytes) {
+            if (unit == 'k') scale = 1024;
+            else if (unit == 'm') scale = 1024 * 1024;
+            else if (unit == 'g') scale = 1024 * 1024 * 1024;
+            else if (unit != 'b') return false;
+            if (unit != 'b' && tolower((unsigned char)*end) == 'b') ++end;
+        } else {
+            if (unit == 'm') scale = 60;
+            else if (unit == 'h') scale = 3600;
+            else if (unit == 'd') scale = 86400;
+            else if (unit != 's') return false;
+        }
+        if (*end) return false;
+    }
+    if (value > INT64_MAX / scale) return false;
+    *out = (int64_t)(value * scale);
+    return true;
+}
+
 bool clack_private_dir(const char *parent, char *out, size_t cap) {
     for (int i = 0; i < 32; ++i) {
         char leaf[96];
@@ -550,7 +609,7 @@ static void remove_all(const char *dir) {
     if (d != INVALID_HANDLE_VALUE) {
         do {
             const char *name = entry.cFileName;
-            if (!strcmp(name, ".") || !strcmp(name, "..") || !join(path, PATH_CAP, dir, name)) continue;
+            if (!strcmp(name, ".") || !strcmp(name, "..") || protected_name(name) || !join(path, PATH_CAP, dir, name)) continue;
             if (plain_file(path, true)) remove_all(path); else { SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL); remove(path); }
         } while (FindNextFileA(d, &entry));
         FindClose(d);
@@ -559,7 +618,7 @@ static void remove_all(const char *dir) {
 #else
     DIR *d = opendir(dir);
     for (struct dirent *e; d && (e = readdir(d)); ) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !join(path, PATH_CAP, dir, e->d_name)) continue;
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || protected_name(e->d_name) || !join(path, PATH_CAP, dir, e->d_name)) continue;
         if (plain_file(path, true)) remove_all(path); else unlink(path);
     }
     if (d) closedir(d);
@@ -611,7 +670,7 @@ bool clack_install_artifact(const char *src, const char *dst, bool executable) {
 static bool bin_path(const char *key, char *out, size_t cap, bool create) {
     char root[PATH_CAP], name[80];
     clack_cas_root(root, sizeof(root));
-    if (!is_hex64(key) || !*root || (create && !clack_mkdir_p(root))) return false;
+    if (!is_hex64(key) || !*root || (create && !clack_cas_ensure_dir(root))) return false;
     snprintf(name, sizeof(name), "bin-%s", key);
     return join(out, cap, root, name);
 }
@@ -789,14 +848,22 @@ static void cas_unlock(Lock lock) {
 #define USE_LOCK ".clack.use"
 static Lock using;
 static int users;
-bool clack_cas_use(void) {
+bool clack_cas_use(bool create) {
     char root[PATH_CAP];
     if (users) { ++users; return true; }
     clack_cas_root(root, sizeof(root));
-    if (!*root || !clack_is_dir(root) || !lock_file(root, USE_LOCK, LOCK_SHARED, &using)) return false;  /* a cache that cannot be written is not emptied either */
+    if (!(create ? clack_cas_ensure_dir(root) : clack_is_dir(root))) return false;
+    if (!lock_file(root, USE_LOCK, LOCK_SHARED, &using)) return false;  /* a read-only cache cannot be emptied either */
     users = 1; return true;
 }
-void clack_cas_leave(void) { if (users && !--users) cas_unlock(using); }
+static void maybe_prune(void);
+void clack_cas_leave(bool prune) {
+    if (users && !--users) {
+        cas_unlock(using);
+        /* A build may still need even the oldest archive up to this point. */
+        if (prune) maybe_prune();
+    }
+}
 
 #define RT_HEADER "clack_rt.h"
 #define RT_PCH RT_HEADER ".pch"  /* before 0.6 a cache could hold one */
@@ -1110,10 +1177,55 @@ bool clack_cas_ensure_runtime_mod(const char *core_lib_path, int mod_index, cons
                                      out_lib_path, out_cap, out_deps);
 }
 
-/* CLACK_CACHE_DIR can point at a directory containing unrelated files. Walk
- * subdirectories without following links, but remove only Clack artifacts. */
-typedef enum { ENTRIES, RUNS, PACKAGES, ALL_OURS } Folder;
-static void walk_dir(CasStats *stats, const char *dir, Folder in, bool gc);
+/* CLACK_CACHE_DIR can contain unrelated files. Never follow links or
+ * descend into unrecognized folders. Stats, GC and eviction share a walker. */
+typedef enum { ENTRIES, RUNS, PACKAGES, EVAL, CHECK, LSP, ALL_OURS } Folder;
+typedef struct {
+    int64_t size, mtime;
+    bool dir;
+} CacheInfo;
+
+/* Take size, type and modification time from a single non-following stat. */
+static bool cache_info(const char *path, CacheInfo *info) {
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &data) || (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    info->dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    info->size = ((int64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+    uint64_t ticks = ((uint64_t)data.ftLastWriteTime.dwHighDateTime << 32) | data.ftLastWriteTime.dwLowDateTime;
+    uint64_t epoch = UINT64_C(116444736000000000);
+    if (ticks < epoch) ticks = epoch;
+    info->mtime = ticks - epoch > INT64_MAX / 100 ? INT64_MAX : (int64_t)(ticks - epoch) * 100;
+#else
+    struct stat st;
+    if (lstat(path, &st) || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode))) return false;
+    info->dir = S_ISDIR(st.st_mode);
+    info->size = st.st_size;
+    if (st.st_mtime < 0) { info->mtime = 0; return true; }
+    if (st.st_mtime >= INT64_MAX / 1000000000) { info->mtime = INT64_MAX; return true; }
+#ifdef __APPLE__
+    info->mtime = (int64_t)st.st_mtimespec.tv_sec * 1000000000 + st.st_mtimespec.tv_nsec;
+#else
+    info->mtime = (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
+#endif
+#endif
+    return true;
+}
+
+typedef struct {
+    char *path;
+    const char *rt_stem;
+    int64_t size, mtime;
+} CasEntry;
+
+typedef struct {
+    CasStats stats;
+    bool clear;             /* unbounded GC removes entries as it goes */
+    int64_t cutoff;         /* otherwise collect only candidates at least this old */
+    CasEntry *items;
+    size_t count, cap;
+} CacheWalk;
+static void walk_dir(CacheWalk *w, const char *dir, Folder in);
 
 /* What the last answers of a registry were, and the files of a package for the C compiler: all in it is Clack's. */
 static bool ours(const char *name) {
@@ -1149,48 +1261,84 @@ static bool run_in_use(const char *name) {
 #endif
 }
 
-static void visit_entry(CasStats *stats, char *path, const char *name, Folder in, bool gc) {
-    int64_t size;
-    if (gc && left_behind(name) && plain_file(path, true)) { remove_all(path); return; }
-    if (plain_file(path, true)) {
-        const char *stem = runtime_dir_stem(name);
-        bool runtime = stem != NULL;
-        bool run_dir = !strcmp(name, "runs");
-        Folder is = in == ALL_OURS || (in == PACKAGES && ours(name)) || (in == ENTRIES && !strncmp(name, "wasm-", 5) && is_hex64(name + 5)) ? ALL_OURS : run_dir || in == RUNS ? RUNS : in == ENTRIES && !strcmp(name, "packages") ? PACKAGES : ENTRIES;
-        walk_dir(stats, path, is, gc);
-        if (!runtime) {
-            if (gc && (is == ALL_OURS || is == PACKAGES || run_dir)) rmdir(path);
-            return;
-        }
-        char archive[64], object[64];
-        snprintf(archive, sizeof(archive), "libclack_%s.a", stem);
-        snprintf(object, sizeof(object), "clack_%s.o", stem);
-        const char *files[] = {archive, RT_PCH, RT_HEADER, object};
-        size = 0;
-        size_t len = strlen(path);
-        for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
-            if (len + strlen(files[i]) + 2 > PATH_CAP) return;
-            path[len] = '/';
-            strcpy(path + len + 1, files[i]);
-            if (plain_file(path, false)) {
-                size += clack_file_size_bytes(path);
-                if (gc && remove(path)) return;
-            }
-            path[len] = 0;
-        }
-        if (gc && rmdir(path)) return;
-    } else {
-        bool keyed = (!strncmp(name, "bin-", 4) || !strncmp(name, "sym-", 4) || !strncmp(name, "src-", 4) || !strncmp(name, "sum-", 4) || !strncmp(name, "tst-", 4) || !strncmp(name, "tsl-", 4)) && is_hex64(name + 4);
-        keyed |= in == ALL_OURS || (in == PACKAGES && is_hex64(name));
-        if ((!keyed && !(in == RUNS && run_artifact(name))) || !plain_file(path, false)) return;
-        size = clack_file_size_bytes(path);
-        if (gc && ((!keyed && run_in_use(name)) || remove(path))) return;
+/* A runtime archive and its headers are one entry. A recent write to
+ * any part protects the entire directory. Never remove unknown files. */
+static bool runtime_entry(const char *dir, const char *stem, CacheInfo *info, bool clear) {
+    char path[PATH_CAP], archive[64], object[64];
+    snprintf(archive, sizeof(archive), "libclack_%s.a", stem);
+    snprintf(object, sizeof(object), "clack_%s.o", stem);
+    const char *files[] = {archive, RT_PCH, RT_HEADER, object};
+    info->size = 0;
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+        if (!join(path, sizeof(path), dir, files[i])) return false;
+        CacheInfo part;
+        if (!cache_info(path, &part) || part.dir) continue;
+        info->size += part.size;
+        if (part.mtime > info->mtime) info->mtime = part.mtime;
+        if (clear && remove(path)) return false;
     }
-    ++stats->entry_count;
-    if (size > 0) stats->total_bytes += size;
+    return !clear || !rmdir(dir);
 }
 
-static void walk_dir(CasStats *stats, const char *dir, Folder in, bool gc) {
+static bool cache_file(Folder in, const char *name) {
+    switch (in) {
+    case ALL_OURS: return true;
+    case RUNS: return run_artifact(name);
+    case CHECK: case PACKAGES: return is_hex64(name);
+    case EVAL: return !strncmp(name, "e-", 2) && strspn(name + 2, "0123456789abcdef") == 64 && !strcmp(name + 66, ".clack");
+    case LSP: return !strncmp(name, "library-", 8) && strlen(name) > 11 && !strcmp(name + strlen(name) - 3, ".cl");
+    case ENTRIES:
+        return (!strncmp(name, "bin-", 4) || !strncmp(name, "sym-", 4) || !strncmp(name, "src-", 4) ||
+                !strncmp(name, "sum-", 4) || !strncmp(name, "tst-", 4) || !strncmp(name, "tsl-", 4)) && is_hex64(name + 4);
+    }
+    return false;
+}
+
+static void visit_entry(CacheWalk *w, const char *path, const char *name, Folder in) {
+    CacheInfo info;
+    if (protected_name(name) || !cache_info(path, &info)) return;
+    const char *stem = NULL;
+    bool active = false;
+    if (info.dir) {
+        if (w->clear && left_behind(name)) { remove_all(path); return; }
+        if (in == ENTRIES) stem = runtime_dir_stem(name);
+        if (!stem) {
+            Folder sub;
+            if (in == ALL_OURS || (in == PACKAGES && ours(name)) || (in == LSP && !strcmp(name, "packages"))) sub = ALL_OURS;
+            else if (in == RUNS) sub = RUNS;
+            else if (in != ENTRIES) return;
+            else if (!strcmp(name, "runs")) sub = RUNS;
+            else if (!strcmp(name, "packages")) sub = PACKAGES;
+            else if (!strcmp(name, "eval")) sub = EVAL;
+            else if (!strcmp(name, "check")) sub = CHECK;
+            else if (!strcmp(name, "lsp")) sub = LSP;
+            else if (!strncmp(name, "wasm-", 5) && is_hex64(name + 5)) sub = ALL_OURS;
+            else return;
+            walk_dir(w, path, sub);
+            if (w->clear) rmdir(path);
+            return;
+        }
+        if (!runtime_entry(path, stem, &info, w->clear)) return;
+    } else {
+        if (!cache_file(in, name)) return;
+        active = in == RUNS && (w->clear || w->cutoff) && run_in_use(name);
+        if (w->clear && (active || remove(path))) return;
+    }
+    ++w->stats.entry_count;
+    w->stats.total_bytes += info.size;
+    if (!w->cutoff || active || info.mtime > w->cutoff) return;
+    if (w->count == w->cap) {
+        size_t cap = w->cap ? w->cap * 2 : 128;
+        CasEntry *items = realloc(w->items, cap * sizeof(*items));
+        if (!items) return;
+        w->items = items;
+        w->cap = cap;
+    }
+    char *copy = malloc(strlen(path) + 1);
+    if (copy) w->items[w->count++] = (CasEntry){strcpy(copy, path), stem, info.size, info.mtime};
+}
+
+static void walk_dir(CacheWalk *w, const char *dir, Folder in) {
     char *path = malloc(PATH_CAP);
     if (!path) return;
 #ifdef _WIN32
@@ -1201,7 +1349,7 @@ static void walk_dir(CasStats *stats, const char *dir, Folder in, bool gc) {
             do {
                 const char *name = entry.cFileName;
                 if (strcmp(name, ".") && strcmp(name, "..") && join(path, PATH_CAP, dir, name))
-                    visit_entry(stats, path, name, in, gc);
+                    visit_entry(w, path, name, in);
             } while (FindNextFileA(d, &entry));
             FindClose(d);
         }
@@ -1213,7 +1361,7 @@ static void walk_dir(CasStats *stats, const char *dir, Folder in, bool gc) {
         while ((ent = readdir(d)) != NULL) {
             const char *name = ent->d_name;
             if (strcmp(name, ".") && strcmp(name, "..") && join(path, PATH_CAP, dir, name))
-                visit_entry(stats, path, name, in, gc);
+                visit_entry(w, path, name, in);
         }
         closedir(d);
     }
@@ -1221,20 +1369,141 @@ static void walk_dir(CasStats *stats, const char *dir, Folder in, bool gc) {
     free(path);
 }
 
-static CasStats walk_cache(bool gc) {
-    CasStats stats = {0};
-    clack_cas_root(stats.root_dir, sizeof(stats.root_dir));
-    if (!*stats.root_dir || !clack_is_dir(stats.root_dir)) return stats;
-    Lock lock, all;
-    if (gc && !lock_file(stats.root_dir, USE_LOCK, LOCK_TRY_ALONE, &all)) {
-        fprintf(stderr, "clack: waiting for the builds that use this cache\n");
-        if (!lock_file(stats.root_dir, USE_LOCK, LOCK_ALONE, &all)) { stats.entry_count = -1; return stats; }
-    }
-    if (gc && !cas_lock(stats.root_dir, &lock)) { cas_unlock(all); stats.entry_count = -1; return stats; }
-    walk_dir(&stats, stats.root_dir, ENTRIES, gc);
-    if (gc) { cas_unlock(lock); cas_unlock(all); }
-    return stats;
+static int cmp_entry_mtime(const void *a, const void *b) {
+    const CasEntry *ea = a, *eb = b;
+    if (ea->mtime < eb->mtime) return -1;
+    if (ea->mtime > eb->mtime) return 1;
+    return strcmp(ea->path, eb->path);
 }
 
-CasStats clack_cas_stats(void) { return walk_cache(false); }
-int clack_cas_gc(void) { return walk_cache(true).entry_count; }
+/* The automatic scan does not hold the build locks. Recheck a candidate
+ * under the locks before unlinking it: a build could have replaced it. */
+static bool evict(const CasEntry *e) {
+    CacheInfo info;
+    if (!cache_info(e->path, &info) || info.dir != !!e->rt_stem) return false;
+    if (e->rt_stem && !runtime_entry(e->path, e->rt_stem, &info, false)) return false;
+    if (info.mtime != e->mtime || info.size != e->size) return false;
+    return e->rt_stem ? runtime_entry(e->path, e->rt_stem, &info, true) : !remove(e->path);
+}
+
+static bool gc_locks(const char *root, bool wait, Lock *all, Lock *lock) {
+    if (!lock_file(root, USE_LOCK, LOCK_TRY_ALONE, all)) {
+        if (!wait) return false;
+        fprintf(stderr, "clack: waiting for the builds that use this cache\n");
+        if (!lock_file(root, USE_LOCK, LOCK_ALONE, all)) return false;
+    }
+    if (lock_file(root, ".clack.lock", wait ? LOCK_ALONE : LOCK_TRY_ALONE, lock)) return true;
+    cas_unlock(*all);
+    return false;
+}
+
+#define SECOND_NS 1000000000LL
+static int prune_entries(const char *root, int64_t limit, int64_t age, bool automatic) {
+    int64_t now = clack_now_ns();
+    if (now <= 0) return 0;
+    CacheWalk w = {.cutoff = now - (automatic ? 600 : 60) * SECOND_NS};
+    walk_dir(&w, root, ENTRIES);
+    int removed = 0;
+    if (w.count && (age >= 0 || (limit >= 0 && w.stats.total_bytes > limit))) {
+        /* Leave headroom so a build at the limit doesn't trigger eviction every time. */
+        if (automatic) limit -= limit / 4 + (limit % 4 != 0);
+        qsort(w.items, w.count, sizeof(*w.items), cmp_entry_mtime);
+        /* Never hold the build locks over a scan or a whole auto-GC. Yield
+         * between small batches and stop if a builder needs the cache. */
+        size_t i = 0;
+        bool done = false;
+        while (!done && i < w.count) {
+            Lock all, lock;
+            if (automatic && !gc_locks(root, false, &all, &lock)) break;
+            for (int batch = 0; i < w.count && batch < 32; ++batch, ++i) {
+                CasEntry *e = &w.items[i];
+                bool too_old = age >= 0 && (now - e->mtime) / SECOND_NS >= age;
+                if (!too_old && (limit < 0 || w.stats.total_bytes <= limit)) { done = true; break; }
+                if (evict(e)) { ++removed; w.stats.total_bytes -= e->size; }
+            }
+            if (automatic) { cas_unlock(lock); cas_unlock(all); }
+        }
+    }
+    for (size_t i = 0; i < w.count; ++i) free(w.items[i].path);
+    free(w.items);
+    return removed;
+}
+
+CasStats clack_cas_stats(void) {
+    CacheWalk w = {0};
+    clack_cas_root(w.stats.root_dir, sizeof(w.stats.root_dir));
+    if (*w.stats.root_dir) walk_dir(&w, w.stats.root_dir, ENTRIES);
+    return w.stats;
+}
+
+int clack_cas_gc(const char *max_size, const char *older_than) {
+    int64_t limit = -1, age = -1;
+    if (max_size && !parse_limit(max_size, true, &limit)) {
+        fprintf(stderr, "clack: invalid --max-size (expected bytes or K/M/G, e.g. 512M): %s\n", max_size);
+        return -1;
+    }
+    if (older_than && !parse_limit(older_than, false, &age)) {
+        fprintf(stderr, "clack: invalid --older-than (expected 7d, 24h, 30m or 3600s): %s\n", older_than);
+        return -1;
+    }
+    char root[PATH_CAP];
+    clack_cas_root(root, sizeof(root));
+    if (!*root || !clack_is_dir(root)) return 0;
+    Lock all, lock;
+    if (!gc_locks(root, true, &all, &lock)) return -1;
+    int removed;
+    if (max_size || older_than) removed = prune_entries(root, limit, age, false);
+    else {
+        CacheWalk w = {.clear = true};
+        walk_dir(&w, root, ENTRIES);
+        removed = w.stats.entry_count;
+    }
+    cas_unlock(lock);
+    cas_unlock(all);
+    return removed;
+}
+
+#define DEFAULT_CACHE_MAX_BYTES (1024LL * 1024 * 1024)
+#define PRUNE_INTERVAL (15 * 60 * SECOND_NS)
+
+/* A warm cache needs only a stat. The winner updates the stamp in place
+ * before scanning, never replacing the inode on which other pruners lock. */
+static void maybe_prune(void) {
+    int64_t cap = DEFAULT_CACHE_MAX_BYTES;
+    const char *env = getenv("CLACK_CACHE_MAX_BYTES");
+    if (env && *env && parse_limit(env, true, &cap) && !cap) return;
+    char root[PATH_CAP], stamp[PATH_CAP];
+    clack_cas_root(root, sizeof(root));
+    if (!*root || !join(stamp, sizeof(stamp), root, PRUNE_STAMP)) return;
+    int64_t now = clack_now_ns();
+    CacheInfo info;
+    if (now <= 0 || (cache_info(stamp, &info) && (info.dir || info.mtime > now - PRUNE_INTERVAL))) return;
+#ifdef _WIN32
+    HANDLE fd = CreateFileA(stamp, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            NULL, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (fd == INVALID_HANDLE_VALUE) return;
+    OVERLAPPED ov = {0};
+    BY_HANDLE_FILE_INFORMATION meta;
+    if (!LockFileEx(fd, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov) ||
+        !GetFileInformationByHandle(fd, &meta) || (meta.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || meta.nNumberOfLinks != 1) {
+        CloseHandle(fd); return;
+    }
+#else
+    int fd = open(stamp, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd < 0) return;
+    struct stat st;
+    if (flock(fd, LOCK_EX | LOCK_NB) || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
+        close(fd); return;
+    }
+#endif
+    if (cache_info(stamp, &info) && (!info.size || info.mtime <= now - PRUNE_INTERVAL)) {
+#ifdef _WIN32
+        DWORD written;
+        bool stamped = WriteFile(fd, "1", 1, &written, NULL) && written == 1;
+#else
+        bool stamped = write(fd, "1", 1) == 1;
+#endif
+        if (stamped) prune_entries(root, cap, -1, true);
+    }
+    cas_unlock(fd);
+}

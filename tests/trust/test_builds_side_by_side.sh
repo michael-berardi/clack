@@ -39,5 +39,5 @@ round "$n builds while the cache is emptied" 4
 round "$n more" 5 --release
 touch stop; wait "$gc"; [ ! -e gcbad ] || fail "clack cache gc"
 "$CLACK" cache gc > /dev/null
-[ -z "$(find cache -type f ! -name '.clack.*')" ] || { find cache -type f; fail "something is left in the cache"; }
+[ -z "$(find cache -type f ! -name '.clack.*' ! -name 'CACHEDIR.TAG')" ] || { find cache -type f; fail "something is left in the cache"; }
 echo "ok   an emptied cache is empty"

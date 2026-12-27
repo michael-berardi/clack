@@ -167,7 +167,7 @@ bool clack_wasm_runtime(Arena *a, const char *root, const char *cc, const char *
     sb_free(&key);
     if ((size_t)snprintf(dir, cap, "%s/wasm-%s", root, sha) >= cap) return false;
     if (runtime_there(a, dir)) return true;
-    if (!clack_mkdir_p(root) || !clack_private_dir(root, tmp, sizeof(tmp))) return false;
+    if (!clack_cas_ensure_dir(root) || !clack_private_dir(root, tmp, sizeof(tmp))) return false;
     const char *made[COUNT(units) * 2 + COUNT(headers) + 3]; int n = 0;
     bool ok = true;
     for (size_t i = 0; i < COUNT(folders); ++i) ok = ok && clack_mkdir_p(text(a, "%s/%s", tmp, folders[i]));
@@ -666,7 +666,7 @@ static void set_env(const char *name, const char *value) {
 int clack_wasm_test(Arena *a, const char **argv, int n, bool verbose) {
     char root[PATHS], dir[PATHS];
     clack_cas_root(root, sizeof(root));
-    if (!*root || !clack_mkdir_p(root) || !clack_private_dir(root, dir, sizeof(dir))) { fputs("clack: no folder for what the tests say; check CLACK_CACHE_DIR\n", stderr); return 1; }
+    if (!*root || !clack_cas_ensure_dir(root) || !clack_private_dir(root, dir, sizeof(dir))) { fputs("clack: no folder for what the tests say; check CLACK_CACHE_DIR\n", stderr); return 1; }
     const char *asks = text(a, "%s/ask", dir, "");
     StrBuf said = {0};
     set_env("CLACK_TEST_RUNS", dir);

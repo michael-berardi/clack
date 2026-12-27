@@ -14,6 +14,7 @@ static void help(FILE *out) {
           "  lsp               Language server for editors, over standard input and output\n"
           "  doctor            Inspect the native toolchain and cache\n"
           "  cache [stats|gc]  Inspect or clear cached artifacts\n"
+          "                    gc [--max-size 512M] [--older-than 7d] keeps recent entries\n"
           "  migrate           Import a Rust or Rattle file or Cargo project\n\n"
           "Packages (clack add --help says more):\n"
           "  add <name>...     Use a package; also remove, update, install\n"
@@ -81,6 +82,7 @@ int main(int argc, char **argv) {
     const char *cmd = NULL, *path = NULL, *eval_code = NULL;
     BuildRequest req = {0};
     bool fmt_check = false, build_opts = false;
+    const char *cache_max_size = NULL, *cache_older_than = NULL;
     /* Direct shebang/script invocation: clack path/to/file.clack [args...] */
     if (argc >= 2 && argv[1][0] != '-') {
         const char *ext = strrchr(argv[1], '.');
@@ -121,7 +123,7 @@ int main(int argc, char **argv) {
         }
         if (eq(a, "--json")) { req.json_diag = true; continue; }
         if (eq(a, "--check")) { fmt_check = true; continue; }
-        build_opts = true;
+        bool build_option = true;
         if (eq(a, "--emit-evidence") && (i + 1 == argc || argv[i + 1][0] == '-'))
             req.evidence_path = ".clack-evidence.json";
         else if (eq(a, "--emit-facts") && (i + 1 == argc || argv[i + 1][0] == '-'))
@@ -148,7 +150,8 @@ int main(int argc, char **argv) {
                 {"--features", &req.features}, {"--save", &req.save}, {"--compare", &req.compare}, {"--against", &req.against},
                 {"--emit-loader", &req.loader_out_path},
                 {"--emit-facts", &req.facts_path},
-                {"--pgo-use", &req.pgo_use}
+                {"--pgo-use", &req.pgo_use},
+                {"--max-size", &cache_max_size}, {"--older-than", &cache_older_than}
             };
             size_t j;
             for (j = 0; j < sizeof(options) / sizeof(*options); ++j) {
@@ -156,11 +159,13 @@ int main(int argc, char **argv) {
                 if (strncmp(a, options[j].flag, n) || (a[n] && a[n] != '=')) continue;
                 const char *value = a[n] ? a + n + 1 : (i + 1 < argc ? argv[++i] : NULL);
                 if (!value || !*value || (!a[n] && *value == '-')) return usage_error("expected a value for", a);
+                if (options[j].dest == &cache_max_size || options[j].dest == &cache_older_than) build_option = false;
                 *options[j].dest = value;
                 break;
             }
             if (j == sizeof(options) / sizeof(*options)) return usage_error("unknown option", a);
         }
+        if (build_option) build_opts = true;
     }
     if (!cmd) return usage_error("missing command", "clack");
     if (eq(cmd, "help")) { help(stdout); return 0; }
@@ -178,12 +183,14 @@ int main(int argc, char **argv) {
     if (req.fail_on_regression && !req.compare && !req.against) return usage_error("--fail-on-regression needs something to compare with", "--compare NAME or --against COMMAND");
     if (req.against && (req.save || req.compare)) return usage_error("--against compares whole programs, --save and --compare benchmarks", cmd);
     if (fmt_check && !eq(cmd, "fmt")) return usage_error("--check is only valid for fmt", cmd);
+    if ((cache_max_size || cache_older_than) && !eq(cmd, "cache"))
+        return usage_error("--max-size and --older-than are only valid for cache gc", cmd);
     if (build_opts && !builds) return usage_error("build option not accepted by", cmd);
     if (req.json_diag && !builds && !eq(cmd, "doctor") && !eq(cmd, "cache"))
         return usage_error("--json is not supported by", cmd);
     if (eq(cmd, "new")) return path ? clack_cmd_new(path) : usage_error("expected project name", cmd);
     if (eq(cmd, "doctor")) return path ? usage_error("unexpected argument", path) : clack_cmd_doctor(req.json_diag);
-    if (eq(cmd, "cache")) return clack_cmd_cache(path ? path : "stats", req.json_diag);
+    if (eq(cmd, "cache")) return clack_cmd_cache(path ? path : "stats", cache_max_size, cache_older_than, req.json_diag);
     req.input_path = path ? path : ".";
     if (eq(cmd, "fmt")) return clack_cmd_fmt(req.input_path, fmt_check);
     if (eq(cmd, "migrate")) return clack_cmd_migrate(req.input_path);

@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Cache accounting, manual limits and automatic pruning, in isolated caches.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+python3 - "${CLACK:-${1:-$root/build/clack}}" <<'PY'
+import fcntl, json, os, subprocess, sys, tempfile, time
+from pathlib import Path
+
+with tempfile.TemporaryDirectory() as tmp:
+    home = Path(tmp).resolve()
+    default = home / '.cache/clack/cas'
+    tag = (b'Signature: 8a477f597d28d172789f06886806bc55\n'
+           b'# This file is a cache directory tag created by Clack.\n')
+
+    def run(cache, *args, cap=0, ok=True):
+        env = dict(os.environ, HOME=str(home), CLACK_CACHE_MAX_BYTES=str(cap))
+        env.pop('CLACK_CACHE_DIR', None)
+        if cache: env['CLACK_CACHE_DIR'] = str(cache)
+        r = subprocess.run([sys.argv[1], *args], env=env, capture_output=True, text=True, timeout=30)
+        assert (r.returncode == 0) == ok, (args, r.returncode, r.stdout, r.stderr)
+        return r.stdout.strip()
+
+    def stats(cache, *args):
+        return json.loads(run(cache, 'cache', *(args or ('stats',)), '--json'))
+
+    def entry(cache, name, size, age=0):
+        p = cache / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open('wb') as f: f.truncate(size)
+        t = time.time() - age
+        os.utime(p, (t, t))
+        return p
+
+    snippet = 'println!("cache");'
+    assert run(None, '-e', snippet) == 'cache'
+    assert (default.parent / 'CACHEDIR.TAG').read_bytes() == tag
+    assert (default / 'CACHEDIR.TAG').read_bytes() == tag
+    cache = home / 'custom/cas'
+    source = home / 'a.cl'
+    source.write_text('fn main() { println!("check"); }\n')
+    run(cache, 'check', source)
+    assert (cache / 'CACHEDIR.TAG').read_bytes() == tag
+    assert not (cache.parent / 'CACHEDIR.TAG').exists()
+    assert run(cache, '-e', snippet) == 'cache'
+    assert (cache / 'eval').is_dir() and (cache / 'check').is_dir()
+    assert stats(cache, 'gc')['entry_count'] == 0
+    assert not (cache / 'eval').exists() and not (cache / 'check').exists()
+    print('ok   CACHEDIR.TAG in default parent and CAS, custom CAS only')
+
+    # Cache-specific names only. Neither a nested marker nor links are artifacts.
+    entries = ['eval/e-' + 'a'*64 + '.clack', 'check/' + 'b'*64,
+               'lsp/library-0.10.2.cl', 'lsp/packages/demo/src/lib.cl']
+    for i, name in enumerate(entries, 1): entry(cache, name, 1000*i)
+    markers = ['.clack.lock', '.clack.use', '.clack.prune', 'CACHEDIR.TAG']
+    for name in markers: entry(cache / 'lsp/packages/demo', name, 10)
+    entry(cache, '.clack.prune', 1)
+    entry(cache, 'notes', 50)
+    (cache / 'eval' / ('e-' + 'c'*64 + '.clack')).symlink_to(cache / 'notes')
+    (cache / 'lsp/packages/link').symlink_to(default, target_is_directory=True)
+    before = stats(cache)
+    assert (before['entry_count'], before['total_bytes']) == (4, 10000), before
+    after = stats(cache, 'gc')
+    assert (after['removed'], after['entry_count'], after['total_bytes']) == (4, 0, 0), after
+    assert all(not (cache / n).exists() for n in entries)
+    assert all((d / n).is_file() for n in markers for d in [cache, cache / 'lsp/packages/demo'])
+    assert (cache / 'notes').exists() and (cache / 'lsp/packages/link').is_symlink()
+    assert stats(default)['entry_count'] > 0
+    print('ok   eval/check/lsp stats and gc, metadata and symlinks preserved')
+
+    gc = home / 'gc'
+    day = 86400
+    def seed():
+        return [entry(gc, name, 10240, age) for name, age in zip(entries, [10*day, 2*day, 180, 0])]
+    a, b, c, fresh = seed()
+    assert stats(gc, 'gc', '--older-than', '7d')['removed'] == 1 and not a.exists() and b.exists()
+    assert stats(gc, 'gc', '--older-than=24h')['removed'] == 1 and not b.exists() and c.exists()
+    assert stats(gc, 'gc', '--older-than', '1s')['removed'] == 1 and not c.exists() and fresh.exists()
+    seed()
+    assert stats(gc, 'gc', '--max-size', '20K')['total_bytes'] == 20480
+    assert not a.exists() and not b.exists() and c.exists() and fresh.exists()
+    assert stats(gc, 'gc', '--max-size=0')['removed'] == 1 and fresh.exists()
+    seed()
+    assert stats(gc, 'gc', '--max-size', '2GB', '--older-than', '30m')['removed'] == 2
+    seed()
+    assert stats(gc, 'gc', '--max-size', '10240', '--older-than', '3600s')['removed'] == 3
+    assert stats(gc, 'gc', '--max-size', '512M')['removed'] == 0
+    for flag, value in [('--max-size', '1Z'), ('--max-size', '-1'), ('--max-size', '9223372036854775807G'),
+                        ('--older-than', 'foo'), ('--older-than', '9999999999999999999999d')]:
+        run(gc, 'cache', 'gc', flag, value, ok=False)
+    run(gc, 'cache', 'stats', '--max-size', '1G', ok=False)
+    assert fresh.exists() and stats(gc, 'gc')['removed'] == 1
+    print('ok   oldest first, size and age limits, combined limits and 60-second guard')
+
+    auto = home / 'auto'
+    stamp = auto / '.clack.prune'
+    def evaluate(cap): assert run(auto, '-e', snippet, cap=cap) == 'cache'
+    evaluate(0)
+    base = stats(auto)['total_bytes']
+    # Adapt to different native linkers. Sparse fixtures cost almost no disk space.
+    unit = max(1048576, 4*base)
+    old = [entry(auto, 'bin-' + str(i)*64, unit, 1000 - 50*i) for i in range(4)]
+    recent = entry(auto, 'check/' + 'f'*64, unit, 120)
+    evaluate(0)
+    assert not stamp.exists() and old[0].exists()
+    cap = 4*unit
+    evaluate(cap)
+    assert stamp.exists() and [p.exists() for p in old] == [False, False, False, True]
+    assert stats(auto)['total_bytes'] <= 3*cap//4 and recent.exists()
+    extra = entry(auto, 'sum-' + 'e'*64, 4*unit, 3600)
+    evaluate(cap)
+    assert extra.exists(), 'ignored the 15-minute throttle'
+    os.utime(stamp, (1, 1))
+    with stamp.open('r+') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        evaluate(cap)
+        assert extra.exists(), 'ignored the non-blocking prune lock'
+    evaluate(cap)
+    assert not extra.exists() and recent.exists()
+    print('ok   automatic 75% target, 10-minute guard, disable, throttle and non-blocking flock')
+
+    # A live build can still need old files. Automatic GC must neither unlink nor wait.
+    os.utime(stamp, (1, 1))
+    with (auto / '.clack.use').open('r+') as f:
+        fcntl.lockf(f, fcntl.LOCK_SH)
+        evaluate(1)
+        assert old[-1].exists()
+    os.utime(stamp, (1, 1))
+    run(auto, 'build', source, '-o', home / 'out', cap=1)
+    assert not old[-1].exists() and recent.exists()
+    print('ok   active builds take priority and a new store prunes safely')
+PY

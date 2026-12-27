@@ -1166,10 +1166,11 @@ bool clack_codegen_c(const SemaProgram *sema, const MirProgram *mir,
 typedef struct CasStats {
     int entry_count;
     int64_t total_bytes;
-    char root_dir[512];
+    char root_dir[4096];
 } CasStats;
 
 void clack_cas_root(char *out, size_t cap);
+bool clack_cas_ensure_dir(const char *root);
 void clack_cas_compute_key(const SourceSet *ss, const char *compiler_sha,
                            const char *target, const char *cc_ver,
                            int opt_level, bool test_mode, bool strict_verify,
@@ -1195,9 +1196,9 @@ bool clack_cas_is_whole(const char *key, const char *sha);  /* whether that is t
 bool clack_cas_store_bin(const char *key, const char *src_bin_path,
                          char *out_bin_path, size_t cap);
 CasStats clack_cas_stats(void);
-int clack_cas_gc(void);
-bool clack_cas_use(void);  /* until clack_cas_leave() nothing is removed from the cache */
-void clack_cas_leave(void);
+int clack_cas_gc(const char *max_size, const char *older_than);
+bool clack_cas_use(bool create);  /* until clack_cas_leave() nothing is removed from the cache */
+void clack_cas_leave(bool prune);
 
 /* ---- Driver & CLI ---- */
 /* What a check has found out, while all of it is still there. `diags` has what `clack check` would print. */
@@ -1209,6 +1210,7 @@ typedef struct ClackSeen {
 typedef struct BuildRequest {
     const char *input_path;      /* .cl/.rt/.rs file or project directory */
     const char *output_path;     /* explicit -o path or NULL */
+    const char *eval_source;     /* materialize input_path while protected by the cache lock */
     const char *target;          /* e.g. aarch64-apple-darwin, x86_64-unknown-linux-gnu */
     const char *crate_type;      /* bin | staticlib | cdylib */
     const char *evidence_path;   /* --emit-evidence path */
@@ -1258,7 +1260,7 @@ int clack_cmd_check_fix(const BuildRequest *req);
 int clack_cmd_verify(const BuildRequest *req);
 int clack_cmd_fmt(const char *path, bool check_only);
 int clack_cmd_doctor(bool json_out);
-int clack_cmd_cache(const char *subcmd, bool json_out);
+int clack_cmd_cache(const char *subcmd, const char *max_size, const char *older_than, bool json_out);
 int clack_cmd_migrate(const char *path);
 
 /* ---- Language server (lsp*.c) ---- */

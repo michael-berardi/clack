@@ -1683,7 +1683,7 @@ static int check_impl(const BuildRequest *req, bool again) {
     b.req = req;
     arena_init(&b.arena); sourceset_init(&b.ss); diag_init(&b.diags); sb_init(&b.c); sb_init(&b.h);
     b.target = resolve_target(req->target);
-    bool using = clack_cas_use(), ok = false, whole = false, more = false, keeps = false;
+    bool using = clack_cas_use(!req->no_cache), ok = false, whole = false, more = false, keeps = false;
     if (!b.target) { complain("unsupported target (see clack doctor)", req->target); goto done; }
     if (!load_project(&b.arena, &b.project, req, b.target) || !load_packages(&b.arena, &b.project, req, b.target, &b.ss)) goto done;
     b.output = artifact_path(&b.arena, req, &b.project, b.target);
@@ -1716,7 +1716,7 @@ done:
     clack_slice_again = more;
     clack_slice_stop();
     cleanup_build(&b);
-    if (using) clack_cas_leave();
+    if (using) clack_cas_leave(keeps && !whole && !more);
     return whole || more ? check_impl(req, whole) : ok ? 0 : 1;
 }
 
@@ -1734,8 +1734,11 @@ static int build_impl_ex(const BuildRequest *req, char *out, size_t cap, bool ve
     bool ok = false;
     if (out && cap) *out = 0;
     b.target = resolve_target(req->target);
-    if (!req->check_only && !req->no_cache) { char root[PATH_CAP]; clack_cas_root(root, sizeof(root)); if (*root) clack_mkdir_p(root); }
-    bool using = clack_cas_use();
+    bool using = clack_cas_use((!req->check_only && !req->no_cache) || ephemeral || req->eval_source);
+    if (req->eval_source && !clack_file_exists(req->input_path) &&
+        (!make_parent(&b.arena, req->input_path) || !clack_write_file_atomic(req->input_path, req->eval_source, strlen(req->eval_source)))) {
+        complain("cannot write eval script", req->input_path); goto done;
+    }
     if (!b.target) { complain("unsupported target (see clack doctor)", req->target); goto done; }
     if (!load_project(&b.arena, &b.project, req, b.target) || !load_packages(&b.arena, &b.project, req, b.target, &b.ss)) goto done;
     b.output = artifact_path(&b.arena, req, &b.project, b.target);
@@ -1781,7 +1784,7 @@ static int build_impl_ex(const BuildRequest *req, char *out, size_t cap, bool ve
     if (b.store_path) {
         char cached[PATH_CAP], root[PATH_CAP];
         clack_cas_root(root, sizeof(root));
-        if (!clack_mkdir_p(root) || (b.store_symbols && !clack_install_artifact(b.store_symbols, symbol_cache_path(&b), false)) ||
+        if (!clack_cas_ensure_dir(root) || (b.store_symbols && !clack_install_artifact(b.store_symbols, symbol_cache_path(&b), false)) ||
             !clack_cas_store_bin(b.key, b.store_path, cached, sizeof(cached)))
             fprintf(stderr, "clack: warning: failed to cache %s\n", b.output);
         else remember(&b);
@@ -1812,7 +1815,7 @@ done:
         else if (b.diags.count) diag_print_json(&b.diags, &b.ss, stderr);
     } else if (b.diags.count) diag_print_human(&b.diags, &b.ss, stderr);
     cleanup_build(&b);
-    if (using) clack_cas_leave();
+    if (using) clack_cas_leave(!req->no_cache && !req->check_only);
     return ok ? 0 : 1;
 }
 
@@ -1872,7 +1875,7 @@ static int build_pgo_train(const BuildRequest *req, char *out_bin_path, size_t o
 
     char cas_root[PATH_CAP], dir[PATH_CAP];
     clack_cas_root(cas_root, sizeof(cas_root));
-    if (!*cas_root || !clack_mkdir_p(cas_root) || !clack_private_dir(cas_root, dir, sizeof(dir))) {
+    if (!*cas_root || !clack_cas_ensure_dir(cas_root) || !clack_private_dir(cas_root, dir, sizeof(dir))) {
         arena_free(&a); return pgo_fail(req, "cannot create PGO scratch directory", cas_root);
     }
     const char *inst_bin = join(&a, dir, strstr(target, "windows") ? "pgo_inst.exe" : "pgo_inst");
@@ -2164,7 +2167,7 @@ static int run_diff_opt(const BuildRequest *req) {
     }
     char cas_root[PATH_CAP], dir[PATH_CAP];
     clack_cas_root(cas_root, sizeof(cas_root));
-    if (!*cas_root || !clack_mkdir_p(cas_root) || !clack_private_dir(cas_root, dir, sizeof(dir))) {
+    if (!*cas_root || !clack_cas_ensure_dir(cas_root) || !clack_private_dir(cas_root, dir, sizeof(dir))) {
         complain("cannot create --diff-opt scratch directory", cas_root);
         return 2;
     }
@@ -2376,18 +2379,14 @@ int clack_cmd_eval(const BuildRequest *req, const char *code) {
     }
     char sha[65];
     clack_sha256_hex_buf((const uint8_t *)src.data, src.len, sha);
-    char eval_dir[PATH_CAP], script_path[PATH_CAP + 80];
-    snprintf(eval_dir, sizeof(eval_dir), "%s/eval", cas_root);
-    if (!clack_mkdir_p(eval_dir)) { sb_free(&src); return complain("cannot create eval cache dir", eval_dir); }
-    snprintf(script_path, sizeof(script_path), "%s/e-%s.clack", eval_dir, sha);
-    if (!clack_file_exists(script_path) && !clack_write_file_atomic(script_path, src.data, src.len)) {
-        sb_free(&src);
-        return complain("cannot write eval script", script_path);
-    }
-    sb_free(&src);
+    char script_path[PATH_CAP];
+    snprintf(script_path, sizeof(script_path), "%s/eval/e-%s.clack", cas_root, sha);
     BuildRequest r = *req;
     r.input_path = script_path;
-    return run_impl(&r, false, false);
+    r.eval_source = src.data;
+    int rc = run_impl(&r, false, false);
+    sb_free(&src);
+    return rc;
 }
 
 int clack_cmd_test(const BuildRequest *r) { return run_impl(r, true, false); }
@@ -2452,10 +2451,12 @@ static void cache_json(StrBuf *s, CasStats stats) {
     sb_printf(s, ",\"entry_count\":%d,\"total_bytes\":%lld}", stats.entry_count, (long long)stats.total_bytes);
 }
 
-int clack_cmd_cache(const char *subcmd, bool json_out) {
+int clack_cmd_cache(const char *subcmd, const char *max_size, const char *older_than, bool json_out) {
     bool gc = subcmd && eq(subcmd, "gc");
     if (subcmd && !gc && !eq(subcmd, "stats")) return complain("expected cache stats or cache gc", subcmd);
-    int removed = gc ? clack_cas_gc() : 0;
+    if (!gc && (max_size || older_than)) return complain("--max-size and --older-than are only valid for cache gc", subcmd ? subcmd : "stats");
+    int removed = gc ? clack_cas_gc(max_size, older_than) : 0;
+    if (removed < 0) return 1;
     CasStats stats = clack_cas_stats();
     if (json_out) {
         StrBuf s;
@@ -2471,7 +2472,7 @@ int clack_cmd_cache(const char *subcmd, bool json_out) {
         if (gc) printf("Removed %d entries\n", removed);
         printf("Cache: %s\nEntries: %d\nBytes: %lld\n", stats.root_dir, stats.entry_count, (long long)stats.total_bytes);
     }
-    return removed < 0 || !stats.root_dir[0];
+    return !stats.root_dir[0];
 }
 
 static bool probe_tool(const char *tool, const char *flag) {
