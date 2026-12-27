@@ -876,7 +876,7 @@ done:
     free(other); arena_free(&a);
     if (answer==SLICE_ALL) clack_slice_learn(index_path,question);
     else if (answer==SLICE_SOME) clack_slice=SLICE_PART;
-    else { uint32_t n=was.h.functions; clack_slice_stop(); was.h.functions=n; }
+    else { uint32_t n=was.h.functions; clack_slice_stop(); was.h.functions=n; clack_cas_used(index_path); }
     return answer;
 }
 static bool in_checked(int file_id,uint32_t at) {

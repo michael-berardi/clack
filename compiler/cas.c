@@ -688,6 +688,7 @@ bool clack_cas_is_whole(const char *key, const char *sha) {
     char *kept = sum_path(key, path, sizeof(path)) ? clack_read_file_all(path, &len) : NULL;
     bool ok = kept && len == 64 && !memcmp(kept, sha, 64);
     free(kept);
+    if (ok) clack_cas_used(path);
     return ok;
 }
 
@@ -1053,6 +1054,7 @@ static bool publish_runtime(const char *root, const char *name, const char *stem
             rmdir(dest);
         }
     }
+    if (ok) clack_cas_used(out_lib_path);
     if (!ok) ok = compile_runtime(root, dest, cc, version, target, opt, stem, src, slen, hdr, hlen);
     cas_unlock(lock);
     return ok;
@@ -1210,6 +1212,24 @@ static bool cache_info(const char *path, CacheInfo *info) {
 #endif
 #endif
     return true;
+}
+
+/* An entry in use is not old: pruning takes the oldest first. To the hour is close enough, and a warm build writes nothing. */
+#define SECOND_NS 1000000000LL
+void clack_cas_used(const char *path) {
+    CacheInfo info;
+    if (!cache_info(path, &info) || info.dir || info.mtime > clack_now_ns() - 3600 * SECOND_NS) return;
+#ifdef _WIN32
+    HANDLE f = CreateFileA(path, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    FILETIME t;
+    GetSystemTimeAsFileTime(&t);
+    SetFileTime(f, NULL, NULL, &t);
+    CloseHandle(f);
+#else
+    utimensat(AT_FDCWD, path, NULL, AT_SYMLINK_NOFOLLOW);
+#endif
 }
 
 typedef struct {
@@ -1397,7 +1417,6 @@ static bool gc_locks(const char *root, bool wait, Lock *all, Lock *lock) {
     return false;
 }
 
-#define SECOND_NS 1000000000LL
 static int prune_entries(const char *root, int64_t limit, int64_t age, bool automatic) {
     int64_t now = clack_now_ns();
     if (now <= 0) return 0;

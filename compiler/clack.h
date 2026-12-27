@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CLACK_VERSION "0.10.2"
+#define CLACK_VERSION "0.10.3"
 #define CLACK_SCHEMA_VERSION "1.0.0"
 
 /* ---- Arena Allocator ---- */
@@ -1191,6 +1191,7 @@ unsigned clack_runtime_mods_used(const char *c_text); /* CLACK_RT_MOD_* bit set 
 bool clack_cas_ensure_runtime_mod(const char *core_lib_path, int mod_index, const char *cc,
                                   const char *cc_ver, const char *target, int opt_level,
                                   char *out_lib_path, size_t out_cap, unsigned *out_deps);
+void clack_cas_used(const char *path);
 bool clack_cas_lookup_bin(const char *key, char *out_bin_path, size_t cap);
 bool clack_cas_is_whole(const char *key, const char *sha);  /* whether that is the hash the program was kept with */
 bool clack_cas_store_bin(const char *key, const char *src_bin_path,

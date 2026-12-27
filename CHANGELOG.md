@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.10.3 (2026-12-27)
+
+The build cache keeps itself small.
+
+- The cache prunes itself: above 1 GiB, a finished build removes the entries that were not used for the longest time, down to 768 MiB. It looks at most every 15 minutes, never waits for another build and leaves anything of the last 10 minutes alone. `CLACK_CACHE_MAX_BYTES` sets another limit (`512M`, `4G`), `0` turns it off.
+- `clack cache gc --max-size 512M` and `--older-than 7d` keep recent entries. `clack cache gc` alone still removes them all.
+- `clack cache stats` and `gc` count what `clack -e`, `clack check` and the language server keep, which they had left out: one busy machine had 21 GB there.
+- The cache has a `CACHEDIR.TAG`, so backup programs can skip it.
+
 ## v0.10.2 (2026-12-26)
 
 - `clack -e` and `clack eval` now recognize a top-level `fn main` declaration even across whitespace or comments. Quoted code, comments and longer names like `main_text` no longer stop a snippet from getting its own entry point.

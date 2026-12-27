@@ -1319,10 +1319,13 @@ static bool prepare_runtime(Build *b, int opt) {
  * still the same, and what was looked for in vain is still not there, nothing has to be read, checked or generated again. */
 static bool from_cache(Build *b) {
     char cached[PATH_CAP];
-    return clack_cas_lookup_bin(b->key, cached, sizeof(cached)) &&
+    bool ok = clack_cas_lookup_bin(b->key, cached, sizeof(cached)) &&
         clack_install_artifact(cached, b->output, !eq(b->project.crate, "staticlib")) &&
         clack_sha256_file_hex(b->output, b->binary_sha) && clack_cas_is_whole(b->key, b->binary_sha) &&
         (!b->symbols || install_symbols(b, symbol_cache_path(b)));
+    if (ok) clack_cas_used(cached);
+    if (ok && b->symbols) clack_cas_used(symbol_cache_path(b));
+    return ok;
 }
 static char *answer_path(Build *b) {
     char root[PATH_CAP];
@@ -1364,6 +1367,7 @@ static bool answered(Build *b) {
         line = end + 1;
     }
     if (ok) { memcpy(b->key, text, 64); b->key[64] = 0; ok = from_cache(b); }
+    if (ok) clack_cas_used(answer_path(b));
     free(text);
     return ok;
 }

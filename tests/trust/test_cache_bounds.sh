@@ -118,6 +118,25 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not extra.exists() and recent.exists()
     print('ok   automatic 75% target, 10-minute guard, disable, throttle and non-blocking flock')
 
+    # What every build uses is not old, however long ago it was made: a hit refreshes it, and pruning takes the rest.
+    hot = home / 'hot'
+    out = home / 'hot-out'
+    run(hot, 'build', source, '-o', out)
+    run(hot, 'check', source)
+    kept = [p for p in hot.rglob('*') if p.is_file() and not p.name.startswith('.clack') and p.name != 'CACHEDIR.TAG']
+    for p in kept: os.utime(p, (1000, 1000))
+    idle = entry(hot, 'bin-' + '9'*64, 1000, 7*day)
+    run(hot, 'build', source, '-o', out)
+    run(hot, 'check', source)
+    old_left = [str(p.relative_to(hot)) for p in kept if p.name.split('-')[0] in ('bin', 'sum', 'src') or p.suffix in ('.a', '.lib') or p.parent.name == 'check'
+                if p.stat().st_mtime < time.time() - 3600]
+    assert not old_left, old_left
+    assert stats(hot, 'gc', '--older-than', '1d')['removed'] == 1 and not idle.exists()
+    before = {p: p.stat().st_mtime_ns for p in kept}
+    run(hot, 'build', source, '-o', out)
+    assert before == {p: p.stat().st_mtime_ns for p in kept}, 'a warm build wrote to the cache'
+    print('ok   what is used stays, at most one timestamp an hour')
+
     # A live build can still need old files. Automatic GC must neither unlink nor wait.
     os.utime(stamp, (1, 1))
     with (auto / '.clack.use').open('r+') as f:
