@@ -190,6 +190,11 @@ static inline void clack_sha_blocks(uint32_t *state, const uint8_t *block, size_
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#elif defined(__linux__)
+#include <sys/ioctl.h>
+#endif
 #if defined(__APPLE__) || defined(__GLIBC__)
 #include <execinfo.h>
 #define CLACK_HAS_BACKTRACE 1
@@ -4973,6 +4978,14 @@ bool clack_fs_copy_file(ClackString src, ClackString dst, ClackString *err_out) 
     bool ok = fstat(fileno(in), &a) == 0;
     ClackCStr dst_c;
     int fd = -1;
+#ifdef __APPLE__
+    /* A new file shares its blocks with the original until one of them changes; any failure leaves the copy below. */
+    if (ok && S_ISREG(a.st_mode) && !(a.st_mode & 07000) && clack_cstr_open(&dst_c, dst)) {
+        bool shared = !fclonefileat(fileno(in), AT_FDCWD, dst_c.p, 0);
+        clack_cstr_close(&dst_c);
+        if (shared) { fclose(in); return true; }
+    }
+#endif
     if (ok) {
         if (clack_cstr_open(&dst_c, dst)) {
             fd = open(dst_c.p, O_WRONLY | O_CREAT | O_CLOEXEC, a.st_mode & 0777);
@@ -4982,6 +4995,13 @@ bool clack_fs_copy_file(ClackString src, ClackString dst, ClackString *err_out) 
     ok = fd >= 0 && fstat(fd, &b) == 0;
     if (ok && (a.st_dev == b.st_dev && a.st_ino == b.st_ino)) { errno = EINVAL; ok = false; }
     if (ok) ok = ftruncate(fd, 0) == 0;
+#ifdef __linux__
+    if (ok && a.st_size > 0 && !ioctl(fd, _IOW(0x94, 9, int), fileno(in))) {  /* FICLONE: Btrfs, XFS */
+        ok = close(fd) == 0;
+        fclose(in);
+        return ok || fs_error(err_out, "copy to", dst);
+    }
+#endif
     FILE *out = ok ? fdopen(fd, "wb") : NULL;
     if (out) {
         uint8_t buf[16384];

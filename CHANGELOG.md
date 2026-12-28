@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **`std::fs::copy` shares blocks:** a copy to a new file on APFS is now a clone, and on Linux file systems with reflinks (Btrfs, XFS) every copy shares its blocks. Before, each copy took the full size on disk again. As in Rust on macOS, a clone keeps the modification time of the original. Other file systems and existing macOS targets get a plain copy as before.
+
 ## v0.10.9 (2026-12-28)
 
 ### Added

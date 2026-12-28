@@ -476,6 +476,9 @@ void clack_std_atom_fence(void) { atomic_thread_fence(memory_order_seq_cst); }
 #ifdef __APPLE__
 #include <copyfile.h>
 #include <mach-o/dyld.h>
+#include <sys/clonefile.h>
+#elif defined(__linux__)
+#include <sys/ioctl.h>
 #endif
 extern char **environ;
 #endif
@@ -924,6 +927,7 @@ int64_t clack_std_fs_two(ClackString a, ClackString b, int64_t what) {
     DONE(x); DONE(y);
     return r;
 }
+/* A copy shares its blocks with the original until one of them changes, where the file system can do that (APFS; Btrfs, XFS). */
 int64_t clack_std_fs_copy(ClackString a, ClackString b) {
     if (has_nul(b)) return HAS_NUL;
     PATH(x, a); PATH(y, b);
@@ -931,6 +935,9 @@ int64_t clack_std_fs_copy(ClackString a, ClackString b) {
     AGAIN(in, open(x, O_RDONLY | O_CLOEXEC));
     if (in < 0 || fstat(in, &st) < 0) r = FAIL;
     else if (!S_ISREG(st.st_mode)) r = -(int64_t)EINVAL;
+#ifdef __APPLE__
+    else if (!fclonefileat(in, AT_FDCWD, y, 0)) r = st.st_size;  /* only a new file; any failure leaves the copy below */
+#endif
     else {
         AGAIN(out, open(y, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, st.st_mode & 07777));
         if (out < 0) r = FAIL;
@@ -938,8 +945,13 @@ int64_t clack_std_fs_copy(ClackString a, ClackString b) {
             static const size_t room = 1 << 17;
             struct stat to;
             if (!fstat(out, &to) && S_ISREG(to.st_mode)) fchmod(out, st.st_mode & 07777);
+            bool shared = false;
+#ifdef __linux__
+            shared = st.st_size > 0 && !ioctl(out, _IOW(0x94, 9, int), in);  /* FICLONE */
+            if (shared) r = st.st_size;
+#endif
             char *b_ = clack_alloc(room); Fd to_ = {.fd = out};
-            for (int64_t n; r >= 0 && (n = read_some(in, b_, room)) != 0;) {
+            for (int64_t n; !shared && r >= 0 && (n = read_some(in, b_, room)) != 0;) {
                 int64_t w = n < 0 ? n : write_all(&to_, b_, (size_t)n);
                 r = w < 0 ? w : r + n;
             }
