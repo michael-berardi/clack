@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; font-size: 13px; line-height: 1.5; color: #1d1d1f; }
+  h1 { font-size: 18px; margin: 0 0 10px 0; }
+  code, pre { font-family: "SF Mono", Menlo, monospace; font-size: 12px; }
+  pre { padding: 8px 10px; border-radius: 6px; background: rgba(128,128,128,0.14); }
+  @media (prefers-color-scheme: dark) { body { color: #f5f5f7; } }
+</style>
+</head>
+<body>
+  <h1>Clack @VERSION@ Installed</h1>
+  <p>Clack for <strong>@ARCH_LABEL@</strong> is ready in <code>/usr/local/bin/clack</code>.</p>
+  <p>Verify in Terminal:</p>
+  <pre>clack --version
+clack -e 'println!("hello from clack");'</pre>
+</body>
+</html>
