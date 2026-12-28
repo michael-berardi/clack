@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CLACK_VERSION "0.10.8"
+#define CLACK_VERSION "0.10.9"
 #define CLACK_SCHEMA_VERSION "1.0.0"
 
 /* ---- Arena Allocator ---- */
@@ -65,6 +65,7 @@ bool clack_is_file(const char *path);
 bool clack_is_dir(const char *path);
 int64_t clack_file_size_bytes(const char *path);
 bool clack_write_file_atomic(const char *path, const char *data, size_t len);
+bool clack_read_stream(FILE *fp, StrBuf *buf);
 char *clack_read_file_all(const char *path, size_t *len_out);
 int64_t clack_now_ns(void);
 char *clack_home_dir(void);
@@ -878,6 +879,7 @@ bool clack_is_find(const Expr *e);
 bool clack_some_or_none(const Expr *e);
 /* What `block->stmts[at]` names is used as an Option further on. */
 bool clack_used_as_option(const Expr *block, int at);
+bool clack_char_predicate(const char *method,int args);
 /* Writes e out as plain code if it is a chain or gives a closure to the library or calls one. False when it is something else. */
 bool clack_expand(const ClosureEnv *env,Expr *e);
 Expr *clack_hold(const ClosureEnv *env,Expr *closure,bool mut,Stmt ***lets,int *count);
@@ -1155,6 +1157,9 @@ bool clack_lasts(const SemaProgram *p,const Expr *e,bool (*local)(void *,const E
 bool clack_type_lasts(const SemaProgram *p,const TypeExpr *t);
 bool clack_library_args(const char *of,const char *name,int *least,int *most);
 const char *clack_std_dir_note(const char *name);
+const char *clack_std_dir_hint(const char *type);
+const char *clack_call_name(void *sema,const Item *fn,const char *name);
+const char *clack_arity_message(Arena *a,const char *name,int least,int most,int given);
 char *clack_near_text_method(Arena *a, const char *name);
 bool clack_is_library_method(const char *name);
 const char *clack_library_fn(const char *path);  /* the full name of the library function a path means, or NULL */

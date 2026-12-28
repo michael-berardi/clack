@@ -733,13 +733,16 @@ static bool find_runtime(const char *rt_dir, char *src, char *hdr) {
 }
 
 /* The runtime's source: the one beside the compiler, or the one inside it when there is none. */
-static char *runtime_source(const char *rt_dir, const char *leaf, size_t *len) {
+static char *runtime_source(const char *rt_dir, const char *leaf, size_t *len, bool required) {
     char c[PATH_CAP], h[PATH_CAP], dir[PATH_CAP], path[PATH_CAP];
     if (find_runtime(rt_dir, c, h)) {
         clack_dirname(c, dir, sizeof(dir));
-        return join(path, sizeof(path), dir, leaf) ? clack_read_file_all(path, len) : NULL;
+        char *text = join(path, sizeof(path), dir, leaf) ? clack_read_file_all(path, len) : NULL;
+        if (!text && required) fprintf(stderr, "clack: cannot read runtime file %s/%s; check CLACK_ROOT_DIR\n", dir, leaf);
+        return text;
     }
     const uint8_t *in = clack_embedded(leaf, len);
+    if (!in && required) fprintf(stderr, "clack: missing embedded runtime file %s; check CLACK_ROOT_DIR\n", leaf);
     char *copy = in ? malloc(*len + 1) : NULL;
     if (copy) { memcpy(copy, in, *len); copy[*len] = 0; }
     return copy;
@@ -749,7 +752,7 @@ static const char *runtime_text(const char *leaf, size_t *len) {
     static struct { char leaf[32]; char *text; size_t len; } kept[2 * (CLACK_RT_MOD_COUNT + 5)];
     size_t i = 0;
     for (; i < sizeof(kept) / sizeof(*kept) && *kept[i].leaf; ++i) if (!strcmp(kept[i].leaf, leaf)) { *len = kept[i].len; return kept[i].text; }
-    char *text = runtime_source(NULL, leaf, len);
+    char *text = runtime_source(NULL, leaf, len, false);
     if (i < sizeof(kept) / sizeof(*kept)) { snprintf(kept[i].leaf, sizeof(kept[i].leaf), "%s", leaf); kept[i].text = text; kept[i].len = *len; }
     return text;
 }
@@ -1110,12 +1113,14 @@ bool clack_runtime_at_root(const char *root, const char *rt_dir, const char *cc,
                            size_t out_cap, char *cc_ver, size_t cc_ver_cap) {
     char key[65], sha[65], name[72];
     size_t slen = 0, hlen = 0;
-    char *src = *root ? runtime_source(rt_dir, "clack_rt.c", &slen) : NULL, *hdr = *root ? runtime_source(rt_dir, RT_HEADER, &hlen) : NULL;
-    if (!src || !hdr) {
-        free(src); free(hdr);
-        fprintf(stderr, "clack: missing cache root or runtime/clack_rt.{c,h}; check CLACK_CACHE_DIR and CLACK_ROOT_DIR\n");
+    if (!root || !*root) {
+        fprintf(stderr, "clack: missing cache root; set CLACK_CACHE_DIR to a writable directory\n");
         return false;
     }
+    char *src = runtime_source(rt_dir, "clack_rt.c", &slen, true);
+    if (!src) return false;
+    char *hdr = runtime_source(rt_dir, RT_HEADER, &hlen, true);
+    if (!hdr) { free(src); return false; }
     bool ok = false;
     if (*cc_ver || clack_cc_version(cc, cc_ver, cc_ver_cap)) {
         StrBuf b;
@@ -1151,7 +1156,7 @@ bool clack_runtime_mod_at_root(const char *root, const char *core_lib_path, int 
     clack_dirname(core_lib_path, dir, sizeof(dir));
     if (!join(h, sizeof(h), dir, RT_HEADER)) return false;
     size_t slen = 0, hlen = 0;
-    char *src = runtime_source(NULL, leaf, &slen), *hdr = clack_read_file_all(h, &hlen);
+    char *src = runtime_source(NULL, leaf, &slen, false), *hdr = clack_read_file_all(h, &hlen);
     if (!src) fprintf(stderr, "clack: missing runtime module source %s (required by std::%s)\n", leaf, mod);
     bool ok = false;
     if (src && hdr) {

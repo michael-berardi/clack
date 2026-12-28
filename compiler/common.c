@@ -321,7 +321,7 @@ void clack_path_join_buf(const char *a, const char *b, char *out, size_t cap) {
     sb_free(&path);
 }
 
-static bool read_stream(FILE *fp, StrBuf *buf) {
+bool clack_read_stream(FILE *fp, StrBuf *buf) {
     char chunk[16384];
     size_t n;
     while ((n = fread(chunk, 1, sizeof(chunk), fp))) sb_push_len(buf, chunk, n);
@@ -340,7 +340,7 @@ char *clack_read_file_all(const char *path, size_t *len_out) {
     FILE *fp = fopen(path, "rb");
     if (!fp) return NULL;
     StrBuf buf = {0};
-    bool ok = read_stream(fp, &buf);
+    bool ok = clack_read_stream(fp, &buf);
     if (fclose(fp) || !ok) { sb_free(&buf); return NULL; }
     if (len_out) *len_out = buf.len;
     return buf.data ? buf.data : duplicate("");
@@ -498,13 +498,13 @@ int clack_exec_cmd(const char *cmd, StrBuf *stdout_out, StrBuf *stderr_out) {
     }
     if (out) {
         rewind(out);
-        if (!read_stream(out, stdout_out)) rc = -1;
+        if (!clack_read_stream(out, stdout_out)) rc = -1;
         if (!stdout_out->data) sb_push_str(stdout_out, "");
         fclose(out);
     }
     if (err) {
         rewind(err);
-        if (!read_stream(err, stderr_out)) rc = -1;
+        if (!clack_read_stream(err, stderr_out)) rc = -1;
         if (!stderr_out->data) sb_push_str(stderr_out, "");
         fclose(err);
     }

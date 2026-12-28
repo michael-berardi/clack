@@ -170,11 +170,15 @@ static bool known(Text t) {
 /* The type of what could not be made sense of. Its error has been said: nothing that only follows from it is. */
 static bool is_err_type(Text t) { return t && strstr(t,"<err>"); }
 static Value err_val(void) { return val("<err>","0"); }
-#define STD_MODE_NOTE "Rust std mode is active in this file; std::fs::read_dir returns Result<ReadDir, Error> yielding Result<DirEntry, Error> (use entry?.file_name().to_string_lossy())"
-static bool std_dir_type(Text t) { return t && (strstr(t,"ReadDir__std") || strstr(t,"DirEntry__std")); }
+const char *clack_std_dir_hint(Text t) {
+    if (!t || (!strstr(t,"ReadDir__std") && !strstr(t,"DirEntry__std"))) return NULL;
+    return "Rust std mode is active in this file (e.g. importing std::path::Path or adding #![rust_std]). "
+           "This switches std::fs::read_dir to Result<ReadDir, Error> yielding Result<DirEntry, Error>. "
+           "Use std::fs::read_dir_names(...) for filenames or entry?.file_name().to_string_lossy() for each entry.";
+}
 static void error(CG *g, Span sp, Text msg) {
     g->failed = true;
-    if (g->diags && !is_err_type(msg)) diag_add(g->diags,DIAG_ERROR,"CL6001",sp,msg,std_dir_type(msg) && strstr(msg,"type mismatch") && strstr(msg,"String")?STD_MODE_NOTE:NULL);
+    if (g->diags && !is_err_type(msg)) diag_add(g->diags,DIAG_ERROR,"CL6001",sp,msg,clack_std_dir_hint(msg));
 }
 static Text vfmt(CG *g, Text fmt, va_list args) {
     va_list copy;
@@ -1923,6 +1927,7 @@ static const Builtin builtins[]={
     RT(fs,mmap_read_f32,"Vec<f32>"),RT(fs,mmap_read_f16_as_f32,"Vec<f32>"),RT(fs,mmap_read_bf16_as_f32,"Vec<f32>"),
     RT(fs,mmap_advise,"bool"),RT(fs,mmap_lock,"bool"),RT(fs,mmap_close,"()"),
     {"fs::read_dir","clack_fs_read_dir","Result<Vec<String>,String>",FLAG_OUT},
+    {"fs::read_dir_names","clack_fs_read_dir","Result<Vec<String>,String>",FLAG_OUT},
     RT(path,join,"String"),RT(path,parent,"String"),RT(path,file_name,"String"),RT(path,extension,"String"),RT(path,stem,"String"),
     RT(env,args,"Vec<String>"),RT(env,set_var,"()"),RT(env,current_dir,"String"),RT(env,home_dir,"String"),
     RT(env,temp_dir,"String"),RT(env,os,"String"),RT(env,arch,"String"),
@@ -2050,7 +2055,7 @@ static const struct { Text of,take; } library_takes[]={
     {"fs::","read_to_string:1 read_bytes:1 write:2 write_str:2 write_atomic:2 append:2 append_str:2 create_dir_all:1 remove_file:1 "
         "remove_dir_all:1 copy:2 rename:2 exists:1 is_file:1 is_dir:1 is_symlink:1 file_size:1 canonicalize:1 mmap_open:1 mmap_len:1 "
         "mmap_read_bytes:3 mmap_read_f32:3 mmap_read_f16_as_f32:3 mmap_read_bf16_as_f32:3 mmap_advise:2 mmap_lock:1 mmap_close:1 "
-        "read_dir:1"},
+        "read_dir:1 read_dir_names:1"},
     {"path::","join:2 parent:1 file_name:1 extension:1 stem:1"},
     {"env::","args:0 set_var:2 current_dir:0 home_dir:0 temp_dir:0 os:0 arch:0 var:1"},
     {"process::","run:1-3 shell:1 exit:1 run_timeout:4 run_batch:2 pipe_spawn:1-3 pipe_write:2 pipe_read_line:2 pipe_close_stdin:1 pipe_wait:1 "
@@ -2218,7 +2223,7 @@ static Value library_call(CG *g,Expr *e,const Builtin *b,Text expected) {
             line(g,"%s = %s(%s, %s);",v,name,args,err);
             line(g,"%s = (%s != NULL);",tag,v);
         }
-        if (!opt && eq(b->name,"fs::read_dir")) line(g,"if (!%s) %s.err = clack_fs_failed(\"read directory\", %s);",tag,r.code,x.code);
+        if (!opt && eq(name,"clack_fs_read_dir")) line(g,"if (!%s) %s.err = clack_fs_failed(\"read directory\", %s);",tag,r.code,x.code);
         else if (!opt && (b->abi==FLAG_OUT || b->abi==ENV_OUT))
             line(g,"if (!%s) %s.err = CLACK_STR(\"%s failed\", %zu);",tag,r.code,b->name,strlen(b->name)+7);
         if (eq(expected,"bool") || (eq(h,"bool") && !result(expected) && !option(expected))) return val("bool",tag);

@@ -1263,7 +1263,8 @@ static T *apply(G *g, Expr *e, Item *fn, Impl *im, Sub *up, T *self, int skip, T
     if (!hides && abstract && want && !has_dyn(want)) try_unify(g, ret, want);
     int params = fn->param_count - skip;
     int least, most;
-    if (abstract && params != e->arg_count && !(fn->is_variadic && e->arg_count > params) && !(im && im->library && im->of && clack_library_args(last(im->of->name), who, &least, &most) && e->arg_count >= least && e->arg_count <= most)) error(g, e->span, "CL3006", "wrong number of arguments", who);
+    if (abstract && params != e->arg_count && !(fn->is_variadic && e->arg_count > params) && !(im && im->library && im->of && clack_library_args(last(im->of->name), who, &least, &most) && e->arg_count >= least && e->arg_count <= most))
+        error(g, e->span, "CL3006", clack_arity_message(g->a, clack_call_name(g->h->sema, fn, who), params, params, e->arg_count), NULL);
     T **to = arena_alloc(g->a, sizeof(T *) * (size_t)(e->arg_count + 1));
     for (int late = 0; late < 2; ++late) {
         for (int i = 0; i < e->arg_count; ++i) {
@@ -1574,7 +1575,7 @@ static T *pair_or_one(G *g, T *a, T *b) { if (a && b) return pair(g, a, b); T *t
 static bool is_callable(G *g, T *t) { T *a, *r; return signature(g, plain(t), &a, &r); }
 /* `splitn(2, |c| ..)` of a text; the name of a constant is none. */
 static bool takes_last(G *g, Expr *e) {
-    if (!e->arg_count || eq(name_of(e), "retain")) return false;  /* `retain` of a text is a method like others (clack_methods.cl) */
+    if (!clack_char_predicate(name_of(e), e->arg_count)) return false;
     Expr *f = e->args[e->arg_count - 1]; while (f->kind == EXPR_UNARY && f->op == TOK_AMP) f = operand(f);
     if (f->kind == EXPR_CLOSURE) return true;
     if ((f->kind != EXPR_PATH && f->kind != EXPR_IDENT) || (f->kind == EXPR_IDENT && f->path_len < 2 && local(g, name_of(f)) && resolve(local(g, name_of(f)))->kind != TY_FN && !is_callable(g, local(g, name_of(f))))) return false;
@@ -1717,7 +1718,6 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
             }
             return NULL;
         }
-        if (IS("retain")) return NULL;  /* a method written in the library, like any other */
         T *letter = simple(g, "char");
         for (int i = 0; i + 1 < count; ++i) infer(g, a[i], size_);
         with(g, a[count - 1], letter, NULL, truth);
@@ -1728,7 +1728,7 @@ static T *chain(G *g, Expr *e, T *on, T *want) {
         if (IS("match_indices")) return vec(g, pair(g, size_, ref(g, simple(g, "str"), false)));
         if (IS("split_once") || IS("rsplit_once")) return maybe(g, pair(g, ref(g, simple(g, "str"), false), ref(g, simple(g, "str"), false)));
         if (IS("strip_prefix") || IS("strip_suffix")) return maybe(g, ref(g, simple(g, "str"), false));
-        return !strncmp(n, "trim", 4) ? ref(g, simple(g, "str"), false) : IS("replace") ? simple(g, "String") : open(g, NULL);
+        return ref(g, simple(g, "str"), false);  /* trim*_matches */
     }
     if (is(base, "Entry__") && count == 1) {
         if (IS("or_insert")) { give(g, a[0], base->args[0]); return ref(g, base->args[0], true); }
@@ -2757,7 +2757,7 @@ static T *call(G *g, Expr *e, T *want) {
         T *in = plain(t); if (box_of(in)) in = box_of(in);
         if (kept_of(g, in) || to_call(in) || pointer(in)) { struct Site *s = site(g, e); s->what = DO_CALLED; s->type = in; s->kept = kept_of(g, in); }
         if (!signature(g, t, &args, &ret)) { for (int i = 0; i < e->arg_count; ++i) infer(g, e->args[i], NULL); return open(g, NULL); }
-        if (args->arg_count != e->arg_count) error(g, e->span, "CL3006", "wrong number of arguments", n);
+        if (args->arg_count != e->arg_count) error(g, e->span, "CL3006", clack_arity_message(g->a, n, args->arg_count, args->arg_count, e->arg_count), NULL);
         for (int i = 0; i < e->arg_count; ++i) give(g, e->args[i], i < args->arg_count ? args->args[i] : NULL);
         if (plain(t)->kind == TY_FNITEM) { struct Site *s = site(g, e); s->what = DO_INDIRECT; s->type = plain(t); }
         return ret;
@@ -3299,7 +3299,8 @@ static T *infer_any(G *g, Expr *e, T *want) {
         const char *asked = name_of(e); T *t = method_on(g, e, a, want, &done);
         if (done && e->kind == EXPR_METHOD_CALL && eq(name_of(e), asked) && g->fn && !in_library(g, g->fn)) {  /* a method that code is generated for: the type checker, which counts for those, may never get to see this */
             T *on = plain(a); Found f; int least, most; const char *of = text(on) ? "String" : on && on->kind == TY_NAMED ? on->name : NULL;
-            if (of && clack_library_args(of, asked, &least, &most) && (e->arg_count < least || e->arg_count > most) && !would_find(g, on, asked, NULL, &f)) error(g, e->span, "CL3006", "wrong number of arguments", asked);
+            if (of && clack_library_args(of, asked, &least, &most) && (e->arg_count < least || e->arg_count > most) && !would_find(g, on, asked, NULL, &f))
+                error(g, e->span, "CL3006", clack_arity_message(g->a, asked, least, most, e->arg_count), NULL);
         }
         if (done) return want && number(resolve(want)) && found_text(e) ? want : t;
         if (!e->arg_count && in_json(callee(e)) && (eq(asked, "as_str") || eq(asked, "as_string"))) return named(g, "String", 0, NULL, NULL);

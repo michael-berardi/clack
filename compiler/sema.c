@@ -708,7 +708,14 @@ static void check_type(Sema *s,Expr *e,char *want,char *got) {
     }
     if (integer(got) && settle(s,e,want)) return;
     char msg[256]; snprintf(msg,sizeof(msg),"type mismatch: expected %s, found %s",want,got);
-    error(s,"CL3003",e->span,msg,NULL);
+    const char *hint=clack_std_dir_hint(got);
+    /* `got` only names the outer Result, not the entry it contains. */
+    if (!hint && eq(deref(got),"Result")) {
+        const TypeExpr *t=e->known;
+        while (t && (t->kind==TY_INFER || t->kind==TY_REF)) t=t->inner;
+        if (t && t->arg_count && t->args[0]) hint=clack_std_dir_hint(t->args[0]->name);
+    }
+    error(s,"CL3003",e->span,msg,hint);
 }
 /* What is a reference to a reference, where a function takes a `&T`: `f(&v)` of a `v` that is a `&T` already is `f(v)`, and `f(v)` of a `&mut &T` is `f(*v)`. */
 static char *one_less(Sema *s,Expr *e,const char *want,char *got) {
@@ -1912,11 +1919,31 @@ static char *goes_over(Sema *s,Expr *e,const char *name,Expr *on,char *t) {
     e->kind=EXPR_UNARY; e->op=TOK_AMP; e->is_mut_ref=mut; e->rhs=on; e->span=at;
     return t;
 }
+/* Both the generic and ordinary call checks see the library's internal names. */
+const char *clack_call_name(void *sema,const Item *fn,const char *name) {
+    Sema *s=sema;
+    if (fn && fn->span.file_id==s->library_file && !fn->is_method) {
+        for (int i=0;i<s->std_count;i++) {
+            const StdName *n=&s->std[i];
+            if (n->open && n->kind=='f' && n->name && eq(n->as,fn->source_name)) return join_path(s,n->mod,n->name);
+        }
+    }
+    return fn && fn->source_name?fn->source_name:name;
+}
+const char *clack_arity_message(Arena *a,const char *name,int least,int most,int given) {
+    if (!name) name="closure";
+    size_t cap=strlen(name)+112;
+    char *msg=arena_alloc(a,cap);
+    if (least==most) snprintf(msg,cap,"wrong number of arguments to `%s`: expected %d, got %d",name,least,given);
+    else snprintf(msg,cap,"wrong number of arguments to `%s`: expected %d to %d, got %d",name,least,most,given);
+    return msg;
+}
 /* Whether a method or a function of the library gets as many arguments as it takes, where its type is known here. The borrow checker
  * counts for the others. */
-static void count_args(Sema *s,Expr *e,const char *of,const char *name) {
+static void count_args(Sema *s,Expr *e,const char *of,const char *name,const char *called) {
     int least,most;
-    if (clack_library_args(of,name,&least,&most) && (e->arg_count<least || e->arg_count>most)) error(s,"CL3006",e->span,"wrong number of arguments",name);
+    if (clack_library_args(of,name,&least,&most) && (e->arg_count<least || e->arg_count>most))
+        error(s,"CL3006",e->span,clack_arity_message(s->a,called,least,most,e->arg_count),NULL);
 }
 static void count_function(Sema *s,Expr *e,Expr *target) {
     if (!target || target->path_len<2) return;
@@ -1925,7 +1952,7 @@ static void count_function(Sema *s,Expr *e,Expr *target) {
     const char *full=clack_library_fn(path),*at;
     if (!full) full=path;
     for (at=full+strlen(full);at>full && at[-1]!=':';) at--;
-    count_args(s,e,arena_strndup(s->a,full,(size_t)(at-full)),at);
+    count_args(s,e,arena_strndup(s->a,full,(size_t)(at-full)),at,path);
 }
 /* ---- raw pointers: a `*const T` is the address, a number. Only C reads or writes what is there. ---- */
 static Expr *made(Sema *s,ExprKind k,TokenKind op,Expr *rhs,Span at) {
@@ -2069,7 +2096,7 @@ static char *call(Sema *s,Expr *e) {
         written_to(target);
     }
     if (method && !f && !e->arg_count && (eq(name,"as_ptr") || eq(name,"as_mut_ptr"))) { error(s,"CL3003",e->span,"the address of a value can only be handed to a C function, right where it is called",NULL); return ADDRESS; }
-    if (method && !f && !vague) count_args(s,e,whole,name);
+    if (method && !f && !vague) count_args(s,e,whole,name,name);
     if (method && !f && !vague && (eq(whole,"String") || eq(whole,"str"))) {
         static const char *const any[]={"unwrap","expect","unwrap_err","unwrap_or","is_some","is_none","is_ok","is_err",NULL};  /* code generation answers for these */
         int least,most; bool known=clack_library_args("String",name,&least,&most);
@@ -2118,7 +2145,7 @@ static char *call(Sema *s,Expr *e) {
     }
     int off=method && f && f->param_count && f->params[0].is_self;
     if (f && f->param_count!=e->arg_count+off && !(f->is_variadic && e->arg_count>f->param_count) && !method && e->kind!=EXPR_MACRO_CALL)
-        error(s,"CL3006",e->span,"wrong number of arguments",name);
+        error(s,"CL3006",e->span,clack_arity_message(s->a,clack_call_name(s,f,name),f->param_count,f->param_count,e->arg_count),NULL);
     for (int i=0;i<e->arg_count;i++) {
         if (f && f->is_extern_c && !f->body && !method && i<f->param_count && f->params[i].type && f->params[i].type->kind==TY_FN) {
             Expr *in=e->args[i]; while (in && in->kind==EXPR_CAST) in=operand(in);  /* `f as *const () as sighandler_t`: the name of a callback */
@@ -2169,7 +2196,7 @@ static char *call(Sema *s,Expr *e) {
     if (eq(name,"panic") || eq(name,"todo") || eq(name,"unreachable") || eq(name,"unimplemented")) return "!";
     if (!method && target && (eq(target->str_val,"process::exit") || eq(target->str_val,"std::process::exit"))) return "!";
     if (eq(name,"old") && e->arg_count && (!target || target->path_len<2)) {  /* E::old(..) is a variant of yours */
-        if (!method && e->arg_count>1) error(s,"CL3006",e->span,"wrong number of arguments",name);  /* it takes one value */
+        if (!method && e->arg_count>1) error(s,"CL3006",e->span,clack_arity_message(s->a,name,1,1,e->arg_count),NULL);
         return e->args[0]->resolved_type;
     }
     if (target && target->path_len>1 && eq(target->path_segs[0],"serde_json")) {
@@ -2679,7 +2706,7 @@ static void as_literal(Sema *s,Expr *e) {
     if (of->path_len<2) for (Binding *b=s->env;b;b=b->next) if (eq(b->name,n)) return;
     Item *it=FIND(struct,n);
     if (!it || (call?!it->no_parts && (!it->field_count || *it->fields[0].name>'9'):it->field_count>0 || it->no_parts)) return;
-    if (call && e->arg_count!=it->field_count) { error(s,"CL3006",e->span,"wrong number of arguments",n); return; }
+    if (call && e->arg_count!=it->field_count) { error(s,"CL3006",e->span,clack_arity_message(s->a,n,it->field_count,it->field_count,e->arg_count),NULL); return; }
     FieldInit *fields=arena_alloc(s->a,sizeof(*fields)*(size_t)(e->arg_count+1));
     for (int i=0;i<e->arg_count;i++) fields[i]=(FieldInit){.name=it->fields[i].name,.value=e->args[i],.span=e->args[i]->span};
     Expr lit={.kind=EXPR_STRUCT_LIT,.span=e->span,.str_val=it->name,.fields=fields,.field_count=e->arg_count};

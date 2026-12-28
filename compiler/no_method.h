@@ -77,7 +77,10 @@ char *clack_near_text_method(Arena *a, const char *name) {
 static void cannot_lower(CG *g, Expr *e, Text full) {
     static const char *const macros[]={"println","print","eprintln","eprint","panic","todo","unreachable","unimplemented","assert","assert_eq","assert_ne","format","vec"};
     Text hint=NULL,path=starts(full,"std::")?full+5:full;
-    for (size_t i=0;i<sizeof(macros)/sizeof(macros[0]);i++) if (eq(full,macros[i])) hint=fmt(g,"Did you mean `%s!(...)`? `%s` is a macro",full,full);
+    for (size_t i=0;i<sizeof(macros)/sizeof(macros[0]);i++) if (eq(full,macros[i])) {
+        error(g,e->span,fmt(g,"Did you mean `%s!(...)`? `%s` is a macro",full,full));
+        return;
+    }
     for (size_t i=0;!hint && i<sizeof(library_takes)/sizeof(library_takes[0]);i++) {
         Text of=library_takes[i].of;
         if (!strstr(of,"::") || !starts(path,of) || strstr(path+strlen(of),"::")) continue;
@@ -90,5 +93,7 @@ static void cannot_lower(CG *g, Expr *e, Text full) {
 static void no_method(CG *g, Expr *e, Text type, Text name) {
     if (is_err_type(type)) { g->failed=true; return; }
     Nearest n = nearest_method(g, type, name); g->failed = true; while (*type == '&') type += starts(type, "&mut ") ? 5 : 1;
-    if (g->diags) diag_add(g->diags, DIAG_ERROR, "CL3009", e->span, fmt(g, "`%s` has no method `%s`", type_in_words(g, type), name), std_dir_type(type) ? STD_MODE_NOTE : n.best && !eq(n.best, name) ? fmt(g, "Did you mean `%s`?", n.best) : NULL);
+    Text hint = clack_std_dir_hint(type);
+    if (!hint && n.best && !eq(n.best, name)) hint = fmt(g, "Did you mean `%s`?", n.best);
+    if (g->diags) diag_add(g->diags, DIAG_ERROR, "CL3009", e->span, fmt(g, "`%s` has no method `%s`", type_in_words(g, type), name), hint);
 }

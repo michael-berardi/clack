@@ -6,7 +6,8 @@ static void help(FILE *out) {
     fputs("Clack " CLACK_VERSION " — verified systems programming\n"
           "Usage: clack <command> [path] [options] [-- program arguments ...]\n\n"
           "  new <name>       Create a project with a contract and test\n"
-          "  build             Compile a project or a .clack, .cl, .rt or .rs file\n  eval | -e CODE    Compile (CAS-cached) and run an inline Clack snippet\n"
+          "  build             Compile a project or a .clack, .cl, .rt or .rs file\n"
+          "  eval | -e CODE    Compile and run a snippet (use - to read code from stdin)\n"
           "  run               Build and run the program\n"
           "  test | bench      Build and run the test or benchmark harness\n"
           "  check | verify    Analyze without linking; verify reports proof status\n"
@@ -22,7 +23,7 @@ static void help(FILE *out) {
           "  search <words>    Look for a package\n"
           "  vendor | publish  Keep copies in the project; put a package in a registry\n\n"
           "Paths default to the current project. Build options:\n"
-          "  -o PATH                  Output artifact\n"
+          "  -o PATH                  Output artifact (native default: .clack-out/<name>)\n"
           "  --release                Enable optimization\n"
           "  --opt-size               Optimize for smaller binaries (-Oz/-Os)\n"
           "  --pgo-train              Build instrumented, train (-- ...), rebuild with PGO\n"
@@ -79,7 +80,7 @@ static int usage_error(const char *what, const char *arg) {
 
 int main(int argc, char **argv) {
     if (argc < 2) { help(stderr); return 2; }
-    const char *cmd = NULL, *path = NULL, *eval_code = NULL;
+    const char *cmd = NULL, *path = NULL;
     BuildRequest req = {0};
     bool fmt_check = false, build_opts = false;
     const char *cache_max_size = NULL, *cache_older_than = NULL;
@@ -100,8 +101,9 @@ int main(int argc, char **argv) {
         if (eq(a, "--version") || eq(a, "-V")) { puts("clack " CLACK_VERSION); return 0; }
         if (eq(a, "-e")) {
             if (i + 1 >= argc) return usage_error("expected Clack code after", "-e");
+            if (path) return usage_error("unexpected argument (use -- before program arguments)", a);
             cmd = "eval";
-            eval_code = argv[++i];
+            path = argv[++i];
             continue;
         }
         if (eq(a, "--")) {
@@ -109,7 +111,7 @@ int main(int argc, char **argv) {
             req.run_argv = argv + i + 1;
             break;
         }
-        if (*a != '-') {
+        if (*a != '-' || (cmd && eq(cmd, "eval") && eq(a, "-"))) {
             if (!cmd) {
                 cmd = a;
                 if (clack_is_package_command(cmd)) {
@@ -137,6 +139,7 @@ int main(int argc, char **argv) {
         else if (eq(a, "--locked")) req.locked = true;
         else if (eq(a, "--offline")) req.offline = true;
         else if (eq(a, "--strict")) req.verify_strict = true;
+        else if (eq(a, "--verify-strict")) return usage_error("unknown option (use --strict)", a);
         else if (eq(a, "--no-cache")) req.no_cache = true;
         else if (eq(a, "--strip")) req.strip_binary = true;
         else if (eq(a, "--contracts")) req.contracts = true;
@@ -198,10 +201,7 @@ int main(int argc, char **argv) {
         char output[4096];
         return clack_cmd_build(&req, output, sizeof(output));
     }
-    if (eq(cmd, "eval")) {
-        const char *code = eval_code ? eval_code : path;
-        return code ? clack_cmd_eval(&req, code) : usage_error("expected Clack code for", "eval");
-    }
+    if (eq(cmd, "eval")) return path ? clack_cmd_eval(&req, path) : usage_error("expected Clack code for", "eval");
     if (eq(cmd, "run")) return clack_cmd_run(&req);
     if (eq(cmd, "test")) return clack_cmd_test(&req);
     if (eq(cmd, "bench")) return clack_cmd_bench(&req);

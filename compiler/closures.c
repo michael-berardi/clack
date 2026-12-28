@@ -1973,11 +1973,16 @@ static Expr *any_of(X *x,Expr *f) {
     ADD(x->a,c->closure_params,c->closure_param_count,((Param){.name=n,.pat=pat(x,PAT_IDENT,n,false),.span=f->span})); c->rhs=c->then_branch=c->tail_expr=all; return c;
 }
 static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refers,const char *library);
+/* These text methods take a character predicate as their last argument. */
+bool clack_char_predicate(const char *method,int args) {
+    static const char *const names[]={"split","split_terminator","split_inclusive","rsplit","split_once","rsplit_once","matches","match_indices","find","rfind","contains","starts_with","ends_with","strip_prefix","strip_suffix",
+        "trim_start_matches","trim_end_matches","trim_matches",NULL};
+    return args==1 ? one_of(method,names) : args==2 && (eq(method,"splitn") || eq(method,"rsplitn"));
+}
 static bool expand_ready(const ClosureEnv *v,Expr *e) {
-    static const char *const names[]={"split","split_terminator","split_inclusive","rsplit","splitn","rsplitn","split_once","rsplit_once","matches","match_indices","find","rfind","contains","starts_with","ends_with","strip_prefix","strip_suffix",
-        "trim_start_matches","trim_end_matches","trim_matches","binary_search_by","binary_search_by_key","partition_point","get_or_insert_with","retain",NULL};
+    static const char *const names[]={"binary_search_by","binary_search_by_key","partition_point","get_or_insert_with","retain",NULL};
     const char *n=e->method_name; Expr *f=e->arg_count?e->args[e->arg_count-1]:NULL,*g;
-    if (e->kind!=EXPR_METHOD_CALL || !f || !one_of(n,names)) return false;
+    if (e->kind!=EXPR_METHOD_CALL || !f || (!clack_char_predicate(n,e->arg_count) && !one_of(n,names))) return false;
     X *x=start(v,e); g=any_of(x,f);
     Expr *c=closure_of(x,f); bool of_char=f->path_len>1 && eq(f->path_segs[f->path_len-2],"char"),is_fn=(f->kind==EXPR_IDENT || f->kind==EXPR_PATH) && v->is_fn(v->sema,f);
     if ((!g && !c && !of_char && !is_fn) || iterates(x,receiver(e)) || !from_library(x,e)) return false;
@@ -2008,7 +2013,7 @@ static bool expand_call(const ClosureEnv *v,Expr *e) {
     for (int i=0;i<e->arg_count;i++) args[i]=kept(x,(Elem){e->args[i],NULL,NULL},"value");
     Expr *c=closure_of(x,f);
     if (c->changes && plain_ident(f) && !f->passed_on) { fail(x,e->span,"CL3008","this closure changes what it names, so it needs `let mut`",c->changes); return true; }
-    if (c->closure_param_count!=e->arg_count) { fail(x,e->span,"CL3006","wrong number of arguments",plain_ident(f)?name_of(f):NULL); return true; }
+    if (c->closure_param_count!=e->arg_count) { fail(x,e->span,"CL3006",clack_arity_message(x->a,plain_ident(f)?name_of(f):NULL,c->closure_param_count,c->closure_param_count,e->arg_count),NULL); return true; }
     bool ends=c->takes_own;  /* what it was given ends with it: an `Rc` is counted, a guard lets go */
     if (c->gives_alone) for (int i=0;i<e->arg_count;i++) { TypeExpr *t=c->closure_params[i].type; ends|=t && t->kind==TY_NAMED && !eq(t->name,"String") && v->copied(v->sema,t->name)==0; }
     x->first.ahead->tail_expr=apply(x,f->kind==EXPR_CLOSURE?own_captures(x,f):f,args,e->arg_count,false);
@@ -2032,7 +2037,12 @@ static bool put_in(const ClosureEnv *v,X *x,Expr *e,Item *f,char *self,bool refe
     bool on_text=library && eq(library,"String");  /* `library`: the type a function of the library is one of, or NULL */
     int off=e->kind==EXPR_METHOD_CALL && f->param_count && f->params[0].is_self; const Subst *s=NULL;
     if (f->requires_count || f->ensures_count) { fail(x,f->span,"CL3003","a function that takes a closure has no contract",f->source_name); return true; }
-    if (f->param_count!=e->arg_count+off || (e->kind==EXPR_METHOD_CALL && !off)) { fail(x,e->span,"CL3006","wrong number of arguments",f->source_name); return true; }
+    if (f->param_count!=e->arg_count+off) {
+        int params=f->param_count-off;
+        fail(x,e->span,"CL3006",clack_arity_message(x->a,clack_call_name(v->sema,f,f->name),params,params,e->arg_count),NULL);
+        return true;
+    }
+    if (e->kind==EXPR_METHOD_CALL && !off) { fail(x,e->span,"CL3006","this function does not take a receiver",f->source_name); return true; }
     if (!f->body) { fail(x,e->span,"CL3003","only a function with a body can take a closure",f->source_name); return true; }
     for (int i=0;i<e->arg_count;i++) for (int j=0;j<i;j++) if (fn_type(f->params[i+off].type) && fn_type(f->params[j+off].type)) together(x,e->args[j],e->args[i]);
     for (int i=0;i<f->param_count;i++) {

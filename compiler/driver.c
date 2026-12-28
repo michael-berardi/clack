@@ -2453,8 +2453,8 @@ int clack_cmd_run(const BuildRequest *r) {
 
 /* A snippet may quote a whole program. Only a top-level `fn main` supplies
  * the entry point; leave diagnostics to the build of the resulting file. */
-static bool eval_has_main(const char *code) {
-    if (!strstr(code, "main") || !strstr(code, "fn")) return false;
+static bool eval_has_main(const char *code, size_t *attrs) {
+    if (!strchr(code, '#') && (!strstr(code, "main") || !strstr(code, "fn"))) return false;
     SourceFile file = {.data = (char *)code, .len = strlen(code)};
     Arena arena;
     DiagList diags;
@@ -2462,9 +2462,17 @@ static bool eval_has_main(const char *code) {
     arena_init(&arena);
     diag_init(&diags);
     clack_lex(&arena, &file, false, &tokens, &diags);
+    /* Inner attributes belong to the file, not the synthetic main. Keep
+     * their original bytes, including any leading comments and newlines. */
+    int body = 0;
+    while (body + 2 < tokens.count && tokens.items[body].kind == TOK_HASH &&
+           tokens.items[body + 1].kind == TOK_BANG && tokens.items[body + 2].kind == TOK_LBRACKET) {
+        body = clack_tree_end(tokens.items, body + 2);
+        *attrs = tokens.items[body - 1].span.end;
+    }
     bool found = false;
     int depth = 0;
-    for (int i = 0; i + 1 < tokens.count; ++i) {
+    for (int i = body; i + 1 < tokens.count; ++i) {
         TokenKind k = tokens.items[i].kind;
         if (k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE) ++depth;
         if (k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_RBRACE) --depth;
@@ -2486,16 +2494,29 @@ int clack_cmd_eval(const BuildRequest *req, const char *code) {
     char cas_root[PATH_CAP];
     clack_cas_root(cas_root, sizeof(cas_root));
     if (!*cas_root) return complain("missing cache root", "set CLACK_CACHE_DIR");
-    StrBuf src;
-    sb_init(&src);
-    if (eval_has_main(code)) {
+    StrBuf input = {0}, src = {0};
+    if (eq(code, "-")) {
+        if (!clack_read_stream(stdin, &input)) {
+            sb_free(&input);
+            return complain("cannot read eval source from stdin", strerror(errno));
+        }
+        if (input.len && memchr(input.data, 0, input.len)) {
+            sb_free(&input);
+            return complain("invalid eval source on stdin", "unexpected NUL byte");
+        }
+        code = input.data ? input.data : "";
+    }
+    size_t attrs = 0;
+    if (eval_has_main(code, &attrs)) {
         sb_push_str(&src, code);
         sb_push_char(&src, '\n');
     } else {
+        sb_push_len(&src, code, attrs);
         sb_push_str(&src, "fn main() { ");
-        sb_push_str(&src, code);
+        sb_push_str(&src, code + attrs);
         sb_push_str(&src, "\n;\n}\n");
     }
+    sb_free(&input);
     char sha[65];
     clack_sha256_hex_buf((const uint8_t *)src.data, src.len, sha);
     char script_path[PATH_CAP];

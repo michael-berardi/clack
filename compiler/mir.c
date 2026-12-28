@@ -2070,14 +2070,13 @@ static TypeExpr *part_type(Lower *l,Expr *e,int i,TypeExpr *want) {
     if (e->kind==EXPR_TUPLE) return want && want->kind==TY_TUPLE && i-e->field_count<want->arg_count?want->args[i-e->field_count]:NULL;
     return element_type(l,want);
 }
-/* Whether a method of the library is called with as many arguments as it takes. Also true when that is not known. */
-static bool counted(TypeExpr *t,const char *said,const char *n,int args) {
+/* How many arguments a method of the library takes, where that is known. */
+static bool method_args(TypeExpr *t,const char *said,const char *n,int *least,int *most) {
     t=behind_refs(t); while (*said=='&') said+=!strncmp(said,"&mut ",5)?5:1;
     const char *type=t && (t->kind==TY_ARRAY || t->kind==TY_SLICE)?"Vec":t && t->kind==TY_NAMED && t->name?t->name:said;
-    int least,most;
-    if (clack_library_args(type,n,&least,&most)) return args>=least && args<=most;
-    if (t && (eq(type,"Option") || eq(type,"Result")) && t->arg_count) return counted(t->args[0],"_",n,args);  /* unwrapped on the way */
-    return true;
+    if (clack_library_args(type,n,least,most)) return true;
+    if (t && (eq(type,"Option") || eq(type,"Result")) && t->arg_count) return method_args(t->args[0],"_",n,least,most);  /* unwrapped on the way */
+    return false;
 }
 /* Whether working this out may change something that has a name. */
 static bool may_act(Expr *e) {
@@ -2310,9 +2309,11 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         if (!i && borrow_receiver) a->bin_op=write_receiver?TOK_MUT:TOK_AMP;
     }
     /* Where the type checker did not know the type of the receiver, nobody has counted the arguments yet. */
-    if (method && !l->f->ast_item->generic_count) {
-        bool right=own?own->param_count-(own->params && own->param_count && own->params[0].is_self)==e->arg_count:!library || counted(target->full,ty(target),n,e->arg_count);
-        if (!right && !l->d->error_count) diag_add(l->d,DIAG_ERROR,"CL3006",e->span,"wrong number of arguments",n);
+    if (method && !l->f->ast_item->generic_count && !l->d->error_count) {
+        int least,most;
+        if (own) least=most=own->param_count-(own->params && own->param_count && own->params[0].is_self);
+        if ((own || (library && method_args(target->full,ty(target),n,&least,&most))) && (e->arg_count<least || e->arg_count>most))
+            diag_add(l->d,DIAG_ERROR,"CL3006",e->span,clack_arity_message(l->a,n,least,most,e->arg_count),NULL);
     }
     if (method && library && !l->f->ast_item->generic_count) {
         TypeExpr *on=behind_refs(full_type(l,args[0]));

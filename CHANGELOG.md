@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.10.9 (2026-12-28)
+
+### Added
+- **`std::fs::read_dir_names(path)`:** stable names-only directory listing (`Result<Vec<String>, String>`) that always returns filenames even when Rust `std` mode (`std::path::Path` / `#![rust_std]`) is active in the same file.
+- **Stdin eval (`clack -e -` / `clack eval -`):** read inline snippet or whole-program source from stdin so multiline and quote-heavy scripts work cleanly with heredocs without shell-escaping hazards.
+
+### Fixed
+- **Eval leading inner attributes:** `clack -e` / `clack eval` now hoists leading `#![...]` attributes (such as `#![rust_std]`) above the synthetic `fn main()`, preserving line numbers instead of failing with `CL2001`.
+- **Extra positional arguments in `clack -e`:** reject unexpected positional arguments after `-e <code>` with exit 2 and `--` guidance instead of silently dropping them.
+- **Unresolved identifier masking (`CL3005`):** restrict speculative char-predicate closure rewriting in `compiler/generic.c` to text methods that actually take a char predicate so unresolved identifiers like `out.push(n)` report `CL3005` instead of a spurious `CL3003` closure error.
+- **Clearer diagnostics:** include public function names and expected/actual counts in `CL3006` arity errors, promote `println!(...)` macro hints to the primary error, expand Rust-std `read_dir` mode hints to suggest `std::fs::read_dir_names(...)` and `entry?.file_name()`, suggest `--strict` on `--verify-strict`, note the `.clack-out/<name>` native default in `--help`, and distinguish missing cache roots from unreadable runtime files in `compiler/cas.c`.
+- **Bundled `libc` package sync:** bumped `library/libc` to `1.0.2` and republished `packages/` so bundled package checksums match `library/libc` after the `_exit -> !` update.
+
 ## v0.10.8 (2026-12-28)
 
 ### Fixed
