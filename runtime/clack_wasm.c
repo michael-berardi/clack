@@ -748,6 +748,7 @@ void clack_w_panicked(const char *message) {
 typedef struct Thread { struct Thread *next; void *(*run)(void *); void *of, *result; pthread_t id; bool over, runs, detached; } Thread;
 static Thread *threads;  /* all that nobody has joined, the oldest first */
 _Thread_local void *clack_w_values[8];
+static __attribute__((used, section("clack_own"))) volatile char clack_w_own_anchor;
 static void (*value_ends[8])(void *);
 static int keys;
 int clack_w_self = 1;
@@ -764,6 +765,7 @@ int pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), vo
 }
 static void forget(Thread *t) { Thread **at = &threads; while (*at != t) at = &(*at)->next; *at = t->next; clack_w_free(t); }
 static void run_thread(Thread *t) {
+    (void)clack_w_own_anchor;
     word n = (word)(__stop_clack_own - __start_clack_own); int me = clack_w_self;
     char *kept = clack_w_malloc(n);
     if (!kept) { clack_w_fputs("fatal: out of memory\n", stderr); abort(); }

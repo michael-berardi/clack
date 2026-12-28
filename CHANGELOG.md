@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.10.8 (2026-12-28)
+
+### Fixed
+- **WASM LTO `clack_own` section anchor:** keep a 1-byte anchor in the `clack_own` section referenced by `run_thread` in `runtime/clack_wasm.c` so `wasm-ld --gc-sections` under `--release` (`-flto`) always synthesizes `__start_clack_own` and `__stop_clack_own` when `serde_json` or runtime sync primitives are linked into a `wasm32-unknown-unknown` module.
+
 ## v0.10.7 (2026-12-27)
 
 ### Fixed

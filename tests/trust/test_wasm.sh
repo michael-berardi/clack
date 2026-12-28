@@ -39,6 +39,16 @@ if "$clack" build --target wasm32-unknown-unknown --crate-type cdylib --emit-loa
 node -e 'const b=require("fs").readFileSync("two.wasm"),m=new WebAssembly.Module(b);if(WebAssembly.Module.imports(m).length)throw "imports";const e=new WebAssembly.Instance(m,{}).exports;if(e.two()!==2||!e.memory||!e.clack_alloc||!e.clack_free)throw "exports"' || fail "a small module"
 size=$("$clack" build --release --strip --target wasm32-unknown-unknown two.cl -o small.wasm && wc -c < small.wasm)
 [ "$size" -lt 6000 ] || fail "a function that gives 2 takes $size bytes"
+# --release --strip with serde_json must link under LTO + --gc-sections without missing __start_clack_own.
+cat > json_lto.cl <<'CL'
+use serde_json::Value;
+#[no_mangle] pub extern "C" fn has_ok(raw: &str) -> bool {
+match serde_json::from_str::<Value>(raw) { Ok(v) => v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false), Err(_) => false }
+}
+CL
+"$clack" build --release --strip --target wasm32-unknown-unknown --crate-type cdylib --emit-loader json_lto.mjs json_lto.cl -o json_lto.wasm || fail "serde_json LTO wasm build"
+node --input-type=module -e 'import { load } from "./json_lto.mjs"; const m = await load(); if (!m.has_ok("{\"ok\":true}") || m.has_ok("{\"ok\":false}")) process.exit(1);' || fail "serde_json LTO wasm run"
+
 # A build with --no-cache leaves the runtime that others use.
 "$clack" build --no-cache --target wasm32-unknown-unknown two.cl -o two.wasm; "$clack" build --no-cache --target wasm32-unknown-unknown two.cl -o two.wasm || fail "the second build with --no-cache"
 
