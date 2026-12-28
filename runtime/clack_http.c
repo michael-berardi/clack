@@ -42,6 +42,9 @@ typedef struct Stream {
     Event *head, *tail;
     size_t readers;
     atomic_bool cancel;
+    atomic_bool idle_timed_out;
+    _Atomic int64_t last_activity_ns;
+    int64_t last_ul;
     bool done;
     int64_t status;
     ClackString error;
@@ -115,6 +118,7 @@ static bool request_headers(ClackString input, struct curl_slist **list, bool js
 static size_t receive_header(char *ptr, size_t size, size_t count, void *arg) {
     Transfer *t = arg;
     size_t n = size * count;
+    if (t->stream && n > 0) atomic_store_explicit(&t->stream->last_activity_ns, clack_time_monotonic_ns(), memory_order_relaxed);
     if (n >= 5 && !memcmp(ptr, "HTTP/", 5)) {
         /* Start fresh after proxy CONNECT or an interim 1xx response. */
         long status = 0;
@@ -221,6 +225,7 @@ static size_t receive_body(char *ptr, size_t size, size_t count, void *arg) {
     Stream *s = t->stream;
     size_t n = size * count;
     if (s && atomic_load(&s->cancel)) return 0;
+    if (s && n > 0) atomic_store_explicit(&s->last_activity_ns, clack_time_monotonic_ns(), memory_order_relaxed);
     if (!s && t->max_bytes >= 0 && (t->received > t->max_bytes || n > (size_t)(t->max_bytes - t->received))) {
         t->too_large = true;
         return 0;
@@ -248,8 +253,22 @@ static size_t receive_body(char *ptr, size_t size, size_t count, void *arg) {
 }
 
 static int check_cancel(void *arg, curl_off_t dl, curl_off_t got, curl_off_t ul, curl_off_t sent) {
-    (void)dl; (void)got; (void)ul; (void)sent;
-    return atomic_load(&((Stream *)arg)->cancel);
+    (void)dl; (void)got; (void)ul;
+    Stream *s = arg;
+    if (atomic_load(&s->cancel)) return 1;
+    if (sent > s->last_ul) {
+        s->last_ul = (int64_t)sent;
+        atomic_store_explicit(&s->last_activity_ns, clack_time_monotonic_ns(), memory_order_relaxed);
+    }
+    if (s->timeout_ms > 0) {
+        int64_t now = clack_time_monotonic_ns();
+        int64_t last = atomic_load_explicit(&s->last_activity_ns, memory_order_relaxed);
+        if (now - last >= s->timeout_ms * 1000000LL) {
+            atomic_store(&s->idle_timed_out, true);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static bool valid_method(ClackString m) {
@@ -470,8 +489,15 @@ static ClackHttpResponse perform(ClackString method, ClackString url, Headers he
     SETOPT(HEADERDATA, &t);
     SETOPT(WRITEFUNCTION, receive_body);
     SETOPT(WRITEDATA, &t);
-    if (o->timeout_ms > 0) SETOPT(TIMEOUT_MS, (long)o->timeout_ms);
-    if (o->connect_timeout_ms > 0) SETOPT(CONNECTTIMEOUT_MS, (long)o->connect_timeout_ms);
+    if (stream) {
+        atomic_store_explicit(&stream->last_activity_ns, clack_time_monotonic_ns(), memory_order_relaxed);
+        atomic_store(&stream->idle_timed_out, false);
+        int64_t ct = o->connect_timeout_ms > 0 ? o->connect_timeout_ms : o->timeout_ms;
+        if (ct > 0) SETOPT(CONNECTTIMEOUT_MS, (long)ct);
+    } else {
+        if (o->timeout_ms > 0) SETOPT(TIMEOUT_MS, (long)o->timeout_ms);
+        if (o->connect_timeout_ms > 0) SETOPT(CONNECTTIMEOUT_MS, (long)o->connect_timeout_ms);
+    }
     if (o->redirects > 0) {
         SETOPT(FOLLOWLOCATION, 1L);
         SETOPT(MAXREDIRS, (long)o->redirects);
@@ -526,6 +552,7 @@ static ClackHttpResponse perform(ClackString method, ClackString url, Headers he
     }
 #undef SETOPT
     res = transfer(t.easy, &stopped);
+    if (res == CURLE_ABORTED_BY_CALLBACK && stream && atomic_load(&stream->idle_timed_out)) res = CURLE_OPERATION_TIMEDOUT;
     long status = 0;
     curl_easy_getinfo(t.easy, CURLINFO_RESPONSE_CODE, &status);
     t.response.status = status;
@@ -660,11 +687,13 @@ int64_t clack_http_sse_open(ClackString method, ClackString url, ClackString hea
         return -1;
     }
     atomic_init(&s->cancel, false);
+    atomic_init(&s->idle_timed_out, false);
+    atomic_init(&s->last_activity_ns, clack_time_monotonic_ns());
     s->method = clack_str_clone(method);
     s->url = clack_str_clone(url);
     s->headers = clack_str_clone(headers_json);
     s->body = clack_str_clone(body);
-    s->timeout_ms = timeout_ms;
+    s->timeout_ms = timeout_ms > INT_MAX ? INT_MAX : timeout_ms;
     s->first_line = true;
     if (pthread_create(&s->worker, NULL, stream_worker, s)) {
         clack_str_drop(&s->method);

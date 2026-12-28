@@ -334,8 +334,12 @@ static TypeExpr *new_type(Lower *l,TypeKind kind,const char *name,TypeExpr *inne
     t->kind=kind; t->name=(char *)name; t->inner=inner; return t;
 }
 static TypeExpr *or_unsaid(Lower *l,TypeExpr *t) { return t?t:new_type(l,TY_INFER,NULL,NULL); }
+/* A library function that gives a `String`, or an `Option` or `Result` of one: a hole of the library as before, with that `String` in its
+ * args. It is carried only as far as the value itself goes; a part of it, or a `&` to it, is a plain hole again. */
+static bool own_text(const TypeExpr *t) { return t && t->kind==TY_INFER && t->name==LIBRARY && t->arg_count; }
+static TypeExpr *plain_hole(Lower *l,TypeExpr *t) { return own_text(t)?new_type(l,TY_INFER,LIBRARY,NULL):t; }
 static TypeExpr *container_of(Lower *l,const char *name,TypeExpr *a,TypeExpr *b) {
-    TypeExpr *t=new_type(l,TY_NAMED,name,NULL);
+    TypeExpr *t=new_type(l,TY_NAMED,name,NULL); a=plain_hole(l,a); b=plain_hole(l,b);
     t->args=arena_alloc(l->a,2*sizeof(*t->args)); t->args[t->arg_count++]=or_unsaid(l,a); if (b) t->args[t->arg_count++]=b;
     return t;
 }
@@ -519,7 +523,7 @@ static TypeExpr *serde_result(Lower *l,Expr *e,const char *n) {
 }
 static TypeExpr *element_type(Lower *l,TypeExpr *t) {
     t=behind_refs(t);
-    if (!t || hole(t,LIBRARY)) return t;
+    if (!t || hole(t,LIBRARY)) return plain_hole(l,t);
     if (t->kind==TY_ARRAY || t->kind==TY_SLICE) return t->inner;
     if (json_type(l,t)) return t;  /* `value["key"]` is one, too */
     if (t->kind==TY_NAMED && (eq(t->name,"String") || eq(t->name,"str") || eq(t->name,"Json"))) return new_type(l,TY_INFER,LIBRARY,NULL);
@@ -529,7 +533,7 @@ static TypeExpr *element_type(Lower *l,TypeExpr *t) {
 }
 static TypeExpr *field_type(Lower *l,TypeExpr *t,const char *field) {
     t=behind_refs(t);
-    if (hole(t,LIBRARY)) return t;
+    if (hole(t,LIBRARY)) return plain_hole(l,t);
     if (t && t->kind==TY_NAMED && (eq(t->name,"Option") || eq(t->name,"Result"))) return t->arg_count?field_type(l,t->args[0],field):NULL;
     if (t && t->kind==TY_TUPLE && field && isdigit((unsigned char)*field)) { int i=atoi(field); return i<t->arg_count?t->args[i]:NULL; }
     if (t && t->kind==TY_NAMED) NAMED(i,l->s->types,t->name) {
@@ -560,7 +564,7 @@ static TypeExpr *matched_type(Lower *l,TypeExpr *whole,Pattern *p,int i) {
         TypeExpr *part=p->field_names?field_type(l,t,p->field_names[i]):NULL;
         return part?part_of(l,whole,part):NULL;
     }
-    if (!t || hole(t,LIBRARY)) return t;
+    if (!t || hole(t,LIBRARY)) return whole==t && (eq(n,"Some") || eq(n,"Ok"))?t:plain_hole(l,t);
     if (eq(t->name,"Json")) return t;
     if (t->kind==TY_TUPLE) return i<t->arg_count?part_of(l,whole,t->args[i]):NULL;
     if (t->kind!=TY_NAMED) return NULL;
@@ -598,6 +602,7 @@ static TypeExpr *library_result(Lower *l,TypeExpr *on,const char *n) {
         for (int i=0;texts[i];i++) if (eq(n,texts[i])) { TypeExpr *t=new_type(l,TY_INFER,LIBRARY,NULL); t->text=true; return t; }
         if (of->text) return new_type(l,TY_INFER,LIBRARY,NULL);
     }
+    if (own_text(of)) return on==of && ((!strncmp(n,"unwrap",6) && !eq(n,"unwrap_err")) || eq(n,"expect"))?of:plain_hole(l,of);
     if (hole(of,LIBRARY) || (eq(of->name,"Json") && (eq(n,"get") || eq(n,"at") || !strncmp(n,"unwrap",6) || eq(n,"expect")))) return of;
     if (eq(of->name,"Vec") && (eq(n,"remove") || eq(n,"swap_remove"))) return element_type(l,of);
     if (eq(of->name,"Vec") && (eq(n,"join") || eq(n,"concat"))) { TypeExpr *one=behind_refs(element_type(l,of)); if (one && one->kind==TY_NAMED && (eq(one->name,"String") || eq(one->name,"str"))) return new_type(l,TY_NAMED,"String",NULL); }
@@ -627,7 +632,9 @@ static bool holds(TypeExpr *t,const TypeExpr *part) {
     return holds(t->inner,part);
 }
 static void fill(TypeExpr *nothing,TypeExpr *with) {
+    bool plain=own_text(with);
     if (with && !holds(with,nothing)) *nothing=*with; else nothing->name=NULL;
+    if (plain) { nothing->args=NULL; nothing->arg_count=0; }
 }
 /* Whether a type written like this says `&mut`; any `&`, where it must be the same exactly. */
 static bool lends(TypeExpr *t,bool exact) {
@@ -2338,6 +2345,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     if (known && !known->generic_count) { if (known->ret_type && complete(known->ret_type)) typed(l,dst,known->ret_type); }
     else if (method && library) {
         TypeExpr *r=library_result(l,full_type(l,args[0]),n);
+        if (own_text(r) && !strncmp(n,"unwrap_or",9) && count>1) { const TypeExpr *t=full_type(l,args[1]); if (!own_text(t) && !(t && t->kind==TY_NAMED && eq(t->name,"String"))) r=plain_hole(l,r); }  /* what it gives instead may be a `&` */
         const TypeExpr *said=(!r || (hole(r,LIBRARY) && !r->text)) && !looked_at(e)?found_out(e->known):NULL;
         if (said && said->kind==TY_NAMED && eq(said->name,"String")) r=new_type(l,TY_NAMED,"String",NULL);  /* `s.to_uppercase()`: a text of its own, that parts are cut from */
         if (e->wants_place && e->lends==LENDS_PLACE && r && eq(r->name,"Option") && r->arg_count && r->args[0]->kind!=TY_REF) r=container_of(l,"Option",new_type(l,TY_REF,NULL,r->args[0]),NULL);
@@ -2366,7 +2374,9 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         const char *t=path?clack_library_type(path):NULL;
         if (eq(n,"%partial_cmp")) typed(l,dst,container_of(l,"Option",new_type(l,TY_NAMED,"Ordering",NULL),NULL));
         TypeExpr *r=t?spelled(l,t):NULL,*other=new_type(l,TY_INFER,LIBRARY,NULL);
-        /* Only a Json matters: it is changed through a `&` as well. Of the rest it is enough that there is no reference in it. */
+        /* Only a Json matters: it is changed through a `&` as well. Of the rest it is enough that there is no reference in it, and none
+         * can be put into a `String`. */
+        if (r && (eq(r->name,"String") || ((eq(r->name,"Option") || eq(r->name,"Result")) && r->arg_count && eq(r->args[0]->name,"String")))) { other->args=arena_alloc(l->a,sizeof(*other->args)); other->args[0]=new_type(l,TY_NAMED,"String",NULL); other->arg_count=1; }
         if (r && r->arg_count && eq(r->args[0]->name,"Json")) r=container_of(l,r->name,r->args[0],r->arg_count>1?other:NULL);
         else if (!r || (!eq(r->name,"Json") && (!number_width(r->name) || *r->name=='f') && !eq(r->name,"bool"))) r=other;  /* a handle of a mutex is a number; a decimal one is as wide as is wanted */
         if (target && target->path_len==2 && eq(target->path_segs[0],"serde_json")) { TypeExpr *made=serde_result(l,e,n); if (made) r=made; }
@@ -2701,7 +2711,7 @@ static int lower_any(Lower *l,Expr *e) {
         else if (e->kind==EXPR_FIELD) result=field_type(l,of,name(e));
         else if (e->kind==EXPR_TRY && (of=behind_refs(of)) && of->kind==TY_NAMED && of->arg_count && (eq(of->name,"Option") || eq(of->name,"Result"))) result=of->args[0];
         else if (e->kind==EXPR_CAST) result=e->cast_type && e->cast_type->kind==TY_REF && complete(e->cast_type)?e->cast_type:NULL;
-        if (e->kind==EXPR_TRY && hole(of,LIBRARY)) result=of;
+        if (e->kind==EXPR_TRY && hole(of,LIBRARY)) result=of==full_type(l,x)?of:plain_hole(l,of);
         if (dst>=0 && dereference(e) && text_taken(e,of)) l->f->locals[dst].lent_text=true;
         if (dst>=0 && dereference(e) && text_taken(e,of) && l->f->locals[dst].type_name && *l->f->locals[dst].type_name!='&') l->f->locals[dst].type_name="&String";
         if (result && (result->kind!=TY_INFER || hole(result,LIBRARY) || hole(result,NOTHING))) typed(l,dst,result);
@@ -3276,9 +3286,16 @@ static bool has_room(Borrow *bc,int id) {
     if (t && t->kind!=TY_INFER) return type_refs(bc->l->s,t->kind==TY_REF?t->inner:t,&seen);
     return v->refs?v->refs>0:text_refs(bc->l->s,referent(v->type_name),true);
 }
+/* Whether this is a `String` that a library function gave, or a `&mut` to one: what is put into it is copied. That says nothing of the
+ * loans it has already, as after `s = &x`, so those still go where it goes. */
+static bool only_copies(Borrow *bc,int id) {
+    MirLocal *v=&bc->l->f->locals[id]; const TypeExpr *t=full_type(bc->l,id);
+    if (v->parts || v->refers || v->window || v->view || v->seen || v->lent || v->keeps) return false;
+    return t && t->kind==TY_REF?own_text(t->inner):own_text(t) && !is_ref(bc->l,id);
+}
 /* The same for what a loan of a place gives access to: the place itself, which may be a reference, or what it refers to. A
  * place outside this function already is what the parameter refers to. */
-static bool room_behind(Borrow *bc,LoanNode n) { return ((!n.through || n.origin>=bc->outside) && is_ref(bc->l,n.origin)) || has_room(bc,n.origin); }
+static bool room_behind(Borrow *bc,LoanNode n) { return ((!n.through || n.origin>=bc->outside) && is_ref(bc->l,n.origin)) || (has_room(bc,n.origin) && !only_copies(bc,n.origin)); }
 /* How many references deep a value of this type goes, up to DEEPEST: `Vec<&T>` 1, `&mut Vec<&T>` 2. */
 static int levels_of(Lower *l,TypeExpr *t,int steps);
 static int levels(Lower *l,TypeExpr *t,int steps) {
@@ -3604,7 +3621,7 @@ static void keep_given(Borrow *bc,Place *p,MirInst *call,Given *given,int count,
         bool cell=!stored && !writable && cell_at(bc,given[i].place);
         if (!stored && !writable && !cell) continue;
         Seen seen={.n=0};
-        if (param?!type_refs(bc->l->s,param->kind==TY_REF?param->inner:param,&seen):!has_room(bc,given[i].place)) continue;
+        if (param?!type_refs(bc->l->s,param->kind==TY_REF?param->inner:param,&seen):!has_room(bc,given[i].place) || only_copies(bc,given[i].place)) continue;
         int others=0; TypeExpr *lasting=library || keeps?static_target(bc,given[i].loans):NULL;
         if (!lasting && (library || keeps) && given[i].receiver && owner>=0) lasting=static_target(bc,owner_loans);
         bool keyed=library && given[i].receiver && (eq(call->str_val,"insert") || eq(call->str_val,"set"));

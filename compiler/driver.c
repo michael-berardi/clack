@@ -1,5 +1,8 @@
 /* Clack Stage 0: project loading, compilation, tooling and commands. */
 #ifndef _WIN32
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700 /* realpath in glibc */
 #endif
@@ -1314,17 +1317,69 @@ static bool prepare_runtime(Build *b, int opt) {
     return true;
 }
 
+/* ---- A program that macOS has checked ----
+ * macOS checks a program when it starts for the first time, which takes some 200 ms, and it knows the file again, not what is in it: each
+ * new copy is checked anew. So `clack run` keeps the copy that it started, one for each program, and the next run takes it by giving it a
+ * name of its own. Only one run can do that, any other makes a copy: no two runs have the same file, and none has the one in the cache.
+ * Its name is that of the runs of old, `clack_run_<number>`, which `clack cache gc` takes away. */
+static struct { bool wanted; char path[PATH_CAP], key[65]; } checked;
+#ifdef __APPLE__
+static bool checked_path(const Build *b, char *path) {
+    char root[PATH_CAP], part[17];
+    clack_cas_root(root, sizeof(root));
+    memcpy(part, b->key, 16); part[16] = 0;
+    return *root && snprintf(path, PATH_CAP, "%s/runs/clack_run_%llu", root, strtoull(part, NULL, 16)) < PATH_CAP;
+}
+static bool as_installed(const struct stat *st) {
+    return S_ISREG(st->st_mode) && (st->st_mode & 07777) == 0755 && st->st_nlink == 1 && st->st_uid == geteuid();
+}
+/* The caller compares the hash with that of the cache; here it is compared with the kept program itself, which may be damaged. */
+static bool claim_checked(Build *b, const char *cached) {
+    char path[PATH_CAP];
+    struct stat st;
+    if (!checked.wanted || !checked_path(b, path) || rename(path, b->output)) return false;
+    size_t n = 0, m = 0;
+    char *mine = !lstat(b->output, &st) && as_installed(&st) ? clack_read_file_all(b->output, &n) : NULL;
+    char *kept = mine ? clack_read_file_all(cached, &m) : NULL;
+    bool ok = kept && n == m && !memcmp(mine, kept, n);
+    free(mine); free(kept);
+    if (!ok) remove(b->output);
+    return ok;
+}
+static void may_keep_checked(const Build *b) {
+    if (checked.wanted && checked_path(b, checked.path)) strcpy(checked.key, b->key); else *checked.path = 0;
+}
+/* It is kept only if nothing has touched it since before it started: a change of any kind, also of its name or its mode, sets st_ctime.
+ * If the cache was emptied while it ran, it goes, too. */
+static bool keep_checked(const char *program, const struct stat *was) {
+    struct stat st;
+    char cached[PATH_CAP];
+    if (!*checked.path || !clack_cas_use(false)) return false;
+    bool kept = clack_cas_lookup_bin(checked.key, cached, sizeof(cached)) && !lstat(program, &st) && as_installed(&st) && st.st_dev == was->st_dev && st.st_ino == was->st_ino && st.st_size == was->st_size &&
+        st.st_ctimespec.tv_sec == was->st_ctimespec.tv_sec && st.st_ctimespec.tv_nsec == was->st_ctimespec.tv_nsec && !rename(program, checked.path);
+    clack_cas_leave(false);
+    return kept;
+}
+#else
+static bool claim_checked(Build *b, const char *cached) { (void)b; (void)cached; return false; }
+static void may_keep_checked(const Build *b) { (void)b; }
+static bool keep_checked(const char *program, const struct stat *was) { (void)program; (void)was; return false; }
+#endif
+
 /* ---- When nothing has changed ----
  * A file `src-<question>` says which artifact the same question had for an answer, and what each source was then. If all are
  * still the same, and what was looked for in vain is still not there, nothing has to be read, checked or generated again. */
 static bool from_cache(Build *b) {
     char cached[PATH_CAP];
     bool ok = clack_cas_lookup_bin(b->key, cached, sizeof(cached)) &&
-        clack_install_artifact(cached, b->output, !eq(b->project.crate, "staticlib")) &&
+        (claim_checked(b, cached) || clack_install_artifact(cached, b->output, !eq(b->project.crate, "staticlib"))) &&
         clack_sha256_file_hex(b->output, b->binary_sha) && clack_cas_is_whole(b->key, b->binary_sha) &&
         (!b->symbols || install_symbols(b, symbol_cache_path(b)));
-    if (ok) clack_cas_used(cached);
-    if (ok && b->symbols) clack_cas_used(symbol_cache_path(b));
+    if (ok) {
+        clack_cas_used(cached);
+        if (b->symbols) clack_cas_used(symbol_cache_path(b));
+        may_keep_checked(b);
+    }
     return ok;
 }
 static char *answer_path(Build *b) {
@@ -1843,7 +1898,7 @@ static int build_impl_ex(const BuildRequest *req, char *out, size_t cap, bool ve
         if (!clack_cas_ensure_dir(root) || (b.store_symbols && !clack_install_artifact(b.store_symbols, symbol_cache_path(&b), false)) ||
             !clack_cas_store_bin(b.key, b.store_path, cached, sizeof(cached)))
             fprintf(stderr, "clack: warning: failed to cache %s\n", b.output);
-        else remember(&b);
+        else { remember(&b); may_keep_checked(&b); }
     } else if (!req->check_only) remember(&b);
     if (!req->check_only && out) strcpy(out, b.output);
     ok = true;
@@ -2041,7 +2096,13 @@ static int run_impl(const BuildRequest *req, bool test, bool bench) {
     }
     char output[PATH_CAP];
     bool ephemeral = !req->output_path;
+    checked.wanted = ephemeral && !test && !bench && !r.no_cache && !clack_is_wasm(target);
+    *checked.path = 0;
     int rc = build_impl(&r, output, sizeof(output), false, ephemeral);
+    checked.wanted = false;
+    struct stat before = {0};
+    bool ran = false;
+    if (!rc && *checked.path && stat(output, &before)) *checked.path = 0;
     if (!rc && tests.over) rc = tests.code;
     else if (!rc && bench) rc = clack_bench_run(&r, output);
     else if (!rc) {
@@ -2060,12 +2121,12 @@ static int run_impl(const BuildRequest *req, bool test, bool bench) {
         for (int i = 0; i < r.run_argc; ++i) argv[n++] = r.run_argv[i];
         argv[n] = NULL;
         if (n && test && clack_is_wasm(target)) rc = clack_wasm_test(&a, argv, own, r.verbose);
-        else if (n) rc = clack_spawn(argv, NULL, false, r.verbose);
+        else if (n) { rc = clack_spawn(argv, NULL, false, r.verbose); ran = true; }
         if (plan) tests_done(&r, &tests, plan);
         arena_free(&a);
     }
     if (r.tests) arena_free(&tests.arena);
-    if (ephemeral && !tests.over && remove(run_out) && errno != ENOENT)
+    if (ephemeral && !tests.over && !(ran && keep_checked(run_out, &before)) && remove(run_out) && errno != ENOENT)
         fprintf(stderr, "clack: cannot remove temporary executable %s: %s\n", run_out, strerror(errno));
     return rc;
 }
@@ -2430,7 +2491,7 @@ int clack_cmd_eval(const BuildRequest *req, const char *code) {
         sb_push_str(&src, code);
         sb_push_char(&src, '\n');
     } else {
-        sb_push_str(&src, "fn main() {\n");
+        sb_push_str(&src, "fn main() { ");
         sb_push_str(&src, code);
         sb_push_str(&src, "\n;\n}\n");
     }

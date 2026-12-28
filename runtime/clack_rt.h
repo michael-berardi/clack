@@ -883,6 +883,8 @@ bool clack_fs_create_dir_all(ClackString path, ClackString *err_out);
 bool clack_fs_remove_file(ClackString path, ClackString *err_out);
 bool clack_fs_remove_dir_all(ClackString path, ClackString *err_out);
 ClackVec clack_fs_read_dir(ClackString path, bool *ok_out);
+ClackString clack_fs_failed(const char *what, ClackString path);
+static inline ClackString clack_bytes_text(ClackVec v) { return (ClackString){(char *)v.data, v.len, 0}; }
 bool clack_fs_copy_file(ClackString src, ClackString dst, ClackString *err_out);
 bool clack_fs_rename(ClackString src, ClackString dst, ClackString *err_out);
 int64_t clack_fs_file_size(ClackString path);

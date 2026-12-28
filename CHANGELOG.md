@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.10.5 (2026-12-27)
+
+Idle-based SSE stream timeouts, ~20x faster cached macOS runs, and compiler correctness fixes.
+
+- `std::http::sse_open` now enforces `timeout_ms` as an idle timeout reset on every received header or body chunk rather than a whole-transfer cap, while preserving connect timeouts on macOS, Linux, and Windows.
+- Cached `clack run` and `clack -e` invocations on macOS now reuse a verified executable per cache key (~10 ms warm runs instead of ~205 ms), with full concurrent isolation and `clack cache gc` cleanup.
+- Fixed user-defined `-> !` calls in codegen, rejected `-> !` functions that can fall through or `return` during `clack check`, kept inferred match arms open across early returns, accepted `Vec<u8>` in `fs::write`/`fs::append`, and fixed false `CL4005` rejections on owned built-in strings.
+- Eliminated cascading `<err>` element method diagnostics, preserved line 1 numbering in wrapped `clack -e` snippets, and aligned cache-hit mtime refresh (5 min) with the 10-minute auto-prune grace window.
+
 ## v0.10.4 (2026-12-27)
 
 Cache reliability, WASM eviction safety, and diagnostic polish.

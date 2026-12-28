@@ -4824,6 +4824,9 @@ static int str_compare(const void *a, const void *b) {
     return clack_str_cmp(*(const ClackString *)a, *(const ClackString *)b);
 }
 
+/* The text of the error that the last call left in errno. */
+ClackString clack_fs_failed(const char *what, ClackString path) { ClackString err = {0}; fs_error(&err, what, path); return err; }
+
 ClackVec clack_fs_read_dir(ClackString path, bool *ok_out) {
     ClackVec names = clack_vec_new(sizeof(ClackString));
     if (ok_out) *ok_out = false;

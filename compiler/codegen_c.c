@@ -552,6 +552,7 @@ static Text arg(CG *g,Text t,int i) {
     return NULL;
 }
 static Text elem(CG *g, Text t) {
+    if (is_err_type(t)) return "<err>";
     Text a=arg(g,t,generic(t,"Map")?1:0);
     return known(a)?a:"i64";
 }
@@ -1206,6 +1207,8 @@ static bool same_form(CG *g,Text a,Text b) {
     return true;
 }
 static Value adapt(CG *g,Value x,Text t,Expr *e);
+static bool goes_nowhere(const Expr *e);
+static bool gaps(Text t);
 static Value reform(CG *g,Value x,Text t,Expr *e);
 /* Whether a list has to be made anew for that. */
 static bool list_formed(CG *g,Text a,Text b) {
@@ -1298,6 +1301,7 @@ static Text lasting_ref(CG *g,Text type,Text code) { Text n=fresh(g); sb_printf(
 static Text local_ref(CG *g,Text type,Text code) { Text n=fresh(g); line(g,"%s %s = %s;",ctype(g,type),n,code); return n; }
 static Value adapt(CG *g,Value x,Text t,Expr *e) {
     if (empty(x.type) && t && *t=='&' && t[1]!='&' && empty(t+1)) return val(t,"((uint8_t *)(uintptr_t)\"\")");  /* there is nothing to read there */
+    if (empty(x.type) && known(t) && !gaps(t) && !empty(t) && e && goes_nowhere(e)) return tmp(g,t,NULL);  /* never gets there, but the C around it wants one */
     if (!known(t) || empty(t) || empty(x.type) || eq(t,x.type)) return x;
     bool lent=x.given && *t=='&' && *x.type!='&' && (option(x.type) || result(x.type));  /* a library value, without a `&` */
     /* The type checker took it for the plain value, and so does who only looks at one. */
@@ -2148,6 +2152,11 @@ static Value library_call(CG *g,Expr *e,const Builtin *b,Text expected) {
          * last input needs no snapshot against subsequent argument effects. */
         Value a=reading(g,e->args[i],want,still_after(g,e,i));
         if (a.given) a=unwrapped(g,a,e->args[i],false);
+        if (b->abi==WRITE_OUT && i==1 && (!strncmp(b->name,"fs::write",9) || !strncmp(b->name,"fs::append",10))) {  /* what is written: a text, or bytes as they are */
+            Value w=deref(g,a);
+            if (generic(w.type,"Vec") && eq(elem(g,w.type),"u8")) a=val("String",fmt(g,"clack_bytes_text(%s)",w.code));
+            else if (known(w.type) && !string(w.type)) { error(g,e->args[i]->span,fmt(g,"type mismatch: expected String or Vec<u8>, found %s",w.type)); return val(t,"0"); }
+        }
         args=join_arg(g,args,a.code);
         if (!i) x=a;
         if (i==1) y=a;
@@ -2209,7 +2218,8 @@ static Value library_call(CG *g,Expr *e,const Builtin *b,Text expected) {
             line(g,"%s = %s(%s, %s);",v,name,args,err);
             line(g,"%s = (%s != NULL);",tag,v);
         }
-        if (!opt && (b->abi==FLAG_OUT || b->abi==ENV_OUT))
+        if (!opt && eq(b->name,"fs::read_dir")) line(g,"if (!%s) %s.err = clack_fs_failed(\"read directory\", %s);",tag,r.code,x.code);
+        else if (!opt && (b->abi==FLAG_OUT || b->abi==ENV_OUT))
             line(g,"if (!%s) %s.err = CLACK_STR(\"%s failed\", %zu);",tag,r.code,b->name,strlen(b->name)+7);
         if (eq(expected,"bool") || (eq(h,"bool") && !result(expected) && !option(expected))) return val("bool",tag);
         if (!result(expected) && !option(expected) && !empty(ok) &&
@@ -2463,6 +2473,7 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
     g->calls=true;
     if (g->sim && fn->name && starts(last(fn->name),"try_") && g->fn->span.file_id!=g->p->library_file) g->tries|=eq(last(fn->name),"try_lock") || eq(last(fn->name),"try_read") || eq(last(fn->name),"try_write");
     if (g->sim && fn->is_extern_c && !fn->body && !starts(last(fn->name),"clack_")) line(g,"clack_sim_c_call(%s);",quote(g,fn->link_name?fn->link_name:last(fn->name)));
+    if (eq(ret_type(g,fn,owner),"!")) { line(g,"%s(%s);",symbol(g,fn,owner),args); return unit(); }  /* it does not come back: there is no value of any type */
     if (backs) {
         Value r=tmp(g,ret_type(g,fn,owner),empty(ret_type(g,fn,owner))?NULL:fmt(g,"%s(%s)",symbol(g,fn,owner),args));
         if (empty(r.type)) line(g,"%s(%s);",symbol(g,fn,owner),args);
@@ -7381,7 +7392,8 @@ static Value try_expr(CG *g,Expr *e) {
             else if (string(arg(g,g->ret,1))) line(g,"%s.err = CLACK_STR(\"expected Some\", 13);",fail.code);
         }
         do_return(g,fail);
-    } else line(g,"clack_panic(\"propagation outside Option or Result\", %s);",loc(g,e));
+    } else if (!opt) refused(g,x,e,false,NULL,NULL);  /* says what the error is */
+    else line(g,"clack_panic(\"propagation outside Option or Result\", %s);",loc(g,e));
     leave(g,mark); g->dead=dead; g->lends_from=from;
     g->indent--; line(g,"}");
     Text t=arg(g,x.type,0);
@@ -8456,6 +8468,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     for (int i=0;i<fn->ensures_count;i++) assertion(g,fn->ensures_clauses[i],MIR_ENSURE,"ensures");
     leave(g,NULL);
     g->return_mark=NULL;
+    if (eq(g->ret,"!")) line(g,"clack_panic(\"a function that never returns came to its end\", %s);",loc(g,fn->body));  /* who called it has no value to go on with */
     if (!empty(g->ret)) line(g,"return cl_result;");
     g->indent--; line(g,"}\n");
 }

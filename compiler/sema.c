@@ -2249,6 +2249,7 @@ static char *block(Sema *s,Expr *e) {
             bool turned=false;
             if (st->let_mut && (!st->let_type || st->type_found) && st->let_init && st->let_pat && st->let_pat->kind==PAT_IDENT) { ClosureEnv env=closure_env(s); turned=clack_hold_chain(&env,st->let_init,st->let_pat->name,e,i+1); }
             char *init=visit(s,st->let_init); Binding *before=s->env;
+            if (st->let_init && eq(init,"!")) t="!";
             chain=chain && st->let_init->kind==EXPR_BLOCK && eq(init,"Vec") && !st->let_init->want && !st->let_init->targ_count;
             if (!st->let_type && clack_is_find(st->let_init) && (eq(init,"i64") || eq(init,"Option") || eq(init,"_")) && clack_used_as_option(e,i)) {
                 Expr *on=st->let_init->callee?st->let_init->callee:st->let_init->lhs; const char *of=on->resolved_type?on->resolved_type:"";
@@ -2285,7 +2286,7 @@ static char *block(Sema *s,Expr *e) {
             if (eq(v,"!")) t=v;
         }
     }
-    if (e->tail_expr) t=visit(s,e->tail_expr);
+    if (e->tail_expr) { char *tail=visit(s,e->tail_expr); if (!eq(t,"!") || eq(tail,"!")) t=tail; }
     s->here=around; s->loop=loops; if (e->home) { s->inlined--; s->fn=fn; s->self=self; }
     if (e->here && (unknown(t) || eq(t,"!"))) t="_";  /* where its end is not reached, a `return` in it is */
     s->env=save; return t;
@@ -2431,8 +2432,13 @@ static char *infer(Sema *s,Expr *e) {
         return type(s,e->cast_type);
     case EXPR_METHOD_CALL:
         if (e->num_suffix && eq(e->num_suffix,"b")) { call(s,e); char *t=arena_alloc(s->a,32); snprintf(t,32,"[u8;%zu]",e->callee->str_len); return t; }  /* `*b"abc"` */
-        return call(s,e);
-    case EXPR_CALL: case EXPR_MACRO_CALL: return call(s,e);
+        { char *r=call(s,e); if (!eq(r,"!")) { Expr *on=e->callee?e->callee:e->lhs; if (on && eq(on->resolved_type,"!")) return "!"; for (int i=0;i<e->arg_count;i++) if (e->args[i] && eq(e->args[i]->resolved_type,"!")) return "!"; } return r; }
+    case EXPR_CALL: {
+        char *r=call(s,e);
+        if (!eq(r,"!")) { for (int i=0;i<e->arg_count;i++) if (e->args[i] && eq(e->args[i]->resolved_type,"!")) return "!"; }
+        return r;
+    }
+    case EXPR_MACRO_CALL: return call(s,e);
     case EXPR_FIELD: {
         a=visit(s,e->lhs?e->lhs:e->callee);
         if (s->contract==1 && eq(name,"new")) error(s,"CL5002",e->span,".new is not available inside requires","Use the entry value, not a post-state value.");
@@ -2635,7 +2641,11 @@ static char *infer(Sema *s,Expr *e) {
             }
         }
         if (e->kind==EXPR_RETURN && s->fn) to_make(s,v,s->fn->ret_type,false);
-        if (e->kind==EXPR_RETURN && s->fn) check_type(s,v?v:e,type(s,s->fn->ret_type),a);
+        if (e->kind==EXPR_RETURN && s->fn) {
+            char *ret=type(s,s->fn->ret_type);
+            check_type(s,v?v:e,ret,a);
+            if (eq(ret,"!") && a && !eq(a,"!") && !eq(a,"_")) error(s,"CL3003",e->span,"a function that never returns (`-> !`) cannot return",s->fn->name);
+        }
         return "!";
     }
     case EXPR_CLOSURE:
@@ -2805,7 +2815,9 @@ static void check_function(Sema *s,Item *f) {
         s->d->count=was.count; s->d->error_count=was.error_count; s->d->warning_count=was.warning_count;
         wanted(f->body,f->ret_type);
         char *made=visit(s,f->body); to_make(s,f->body,f->ret_type,false);
-        check_type(s,f->body,type(s,f->ret_type),made);
+        char *ret=type(s,f->ret_type);
+        check_type(s,f->body,ret,made);
+        if (eq(ret,"!") && made && !eq(made,"!") && !eq(made,"_")) error(s,"CL3003",f->body->span,"a function that never returns (`-> !`) can reach its end",f->name);
     } while (s->again && !s->too_deep);
 }
 /* Traverse by-value layout edges only: references and heap containers

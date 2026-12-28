@@ -25,7 +25,7 @@ struct curl_slist { char *data; struct curl_slist *next; };
 /* What the system writes to while a request runs. The request's handle holds it too, until the system says that it has closed. */
 typedef struct { LONG refs; HANDLE ready; volatile LONG connected; DWORD error, got; char data[65536]; } Wire;
 typedef struct {
-    long number[OPT_POINTERS]; void *pointer[OPT_SIZES]; curl_off_t body; char method[16];
+    long number[OPT_POINTERS]; void *pointer[OPT_SIZES]; curl_off_t body, sent; char method[16];
     long status; int64_t until, connect_until;  /* in ms; 0: none */
     bool stopped;
     Wire *wire;
@@ -240,7 +240,7 @@ static CURLcode await(CURL *c, BOOL begun, CURLcode otherwise) {
         if (c->connect_until && !w->connected && (!until || c->connect_until < until)) until = c->connect_until;
         if (until && now >= until) return CURLE_OPERATION_TIMEDOUT;
         if (stoppable && (clack_stopped() || clack_stop_ops->giving_up())) { c->stopped = true; return CURLE_ABORTED_BY_CALLBACK; }
-        if (look && look(c->pointer[CURLOPT_XFERINFODATA], 0, 0, 0, 0)) return CURLE_ABORTED_BY_CALLBACK;
+        if (look && look(c->pointer[CURLOPT_XFERINFODATA], 0, 0, 0, c->sent)) return CURLE_ABORTED_BY_CALLBACK;
         int64_t most = stoppable ? 10 : look ? 50 : 60000;
         if (until && until - now < most) most = until - now;
         if (stoppable) { int64_t left = clack_stop_ops->left_ms(); if (left >= 0 && left < most) most = left; }
@@ -413,6 +413,7 @@ static CURLcode one_request(CURL *c, const Address *a, bool first_place, bool fo
         if ((r = header_put(h, text.data, text.len, true))) goto done;
         clack_str_drop(&text); text = clack_str_new();
     }
+    c->sent = 0;
     if ((r = await(c, WinHttpSendRequest(h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, size, of), CURLE_SEND_ERROR))) goto done;
     w->connected = 1;
     for (curl_off_t sent = 0; body && sent < c->body;) {
@@ -420,6 +421,7 @@ static CURLcode one_request(CURL *c, const Address *a, bool first_place, bool fo
         memcpy(w->data, body + sent, n);
         if ((r = await(c, WinHttpWriteData(h, w->data, n, NULL), CURLE_SEND_ERROR))) goto done;
         sent += n;
+        c->sent = sent;
     }
     if ((r = await(c, WinHttpReceiveResponse(h, NULL), CURLE_RECV_ERROR))) goto done;
     DWORD status = 0, room = sizeof status;

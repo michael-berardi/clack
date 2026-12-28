@@ -1170,5 +1170,39 @@ fn main() {
 CL
 only_errors "diag/missing-struct-method-chain" "$TMP/poison_struct.cl" 1 '`Node` has no method `attr`'
 
+
+printf 'fn f() -> ! { println!("fell"); }\nfn main() { f(); }\n' > "$TMP/never_fall.cl"
+only_errors "diag/never-fallthrough" "$TMP/never_fall.cl" 1 "a function that never returns"
+printf 'fn f() -> ! { return; }\nfn main() { f(); }\n' > "$TMP/never_ret.cl"
+only_errors "diag/never-return-stmt" "$TMP/never_ret.cl" 1 "a function that never returns"
+cat << 'CL' > "$TMP/never_ok.cl"
+fn d() -> ! { panic!("boom"); }
+fn take(_x: i64) {}
+fn f1() -> ! { let _x: i64 = d(); }
+fn f2() -> ! { let _ = std::process::exit(4); }
+fn f3(n: i64) -> ! { let _c = match n { 0 => panic!("a"), _ => panic!("b") }; }
+fn f4() -> ! { take(d()); }
+fn main() {}
+CL
+if "$CLACK" check "$TMP/never_ok.cl" >/dev/null 2>&1; then
+  pass "diag/never-diverging-let-and-call"
+else
+  fail "diag/never-diverging-let-and-call"
+fi
+printf 'fn main() {\n    let v = unknown_fn();\n    for x in v { println!("{}", x.parse_i64().unwrap()); }\n}\n' > "$TMP/err_elem.cl"
+only_errors "diag/elem-err-no-cascade" "$TMP/err_elem.cl" 1 "undefined function"
+eval_err=$("$CLACK" -e 'let x: i64 = "bad";' 2>&1 || true)
+if printf '%s' "$eval_err" | grep -q '\.clack:1:'; then
+  pass "eval/line-number-preserved"
+else
+  fail "eval/line-number-preserved"
+fi
+if bash "$ROOT/tests/cached-run.sh" "$CLACK" >"$TMP/cached_run.log" 2>&1; then
+  pass "cached-run"
+else
+  fail "cached-run"
+  tail -8 "$TMP/cached_run.log" | sed 's/^/         /'
+fi
+
 echo "=== Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

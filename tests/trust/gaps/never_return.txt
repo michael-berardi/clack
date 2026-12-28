@@ -1,0 +1,28 @@
+arm: got 7
+arm: true
+arm first: got 7
+arm first: true
+branch: n7
+branch: true
+closure: got 7
+closure: true
+let else: got 7
+let else: true
+number: 2.5
+number: true
+list: ["7"]
+list: true
+held: got 7 7
+held: true
+maybe: None Some("got 17")
+maybe: true
+part: zero
+part: true
+tail: 7
+tail: true
+typed: 7
+typed: true
+given: 77
+given: true
+field: 7 7
+field: true

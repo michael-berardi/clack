@@ -1274,7 +1274,7 @@ void clack_cas_used(const char *path) {
     if (GetFileInformationByHandle(f, &meta) &&
         !(meta.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
         meta.nNumberOfLinks == 1 &&
-        filetime_ns(meta.ftLastWriteTime) <= clack_now_ns() - 3600 * SECOND_NS) {
+        filetime_ns(meta.ftLastWriteTime) <= clack_now_ns() - 300 * SECOND_NS) {
         FILETIME t;
         GetSystemTimeAsFileTime(&t);
         SetFileTime(f, NULL, NULL, &t);
@@ -1303,7 +1303,7 @@ void clack_cas_used(const char *path) {
     if (!*rel || !strcmp(rel, ".") || !strcmp(rel, "..")) { close(dirfd); return; }
     struct stat st;
     if (!fstatat(dirfd, rel, &st, AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
-        stat_mtime_ns(&st) <= clack_now_ns() - 3600 * SECOND_NS) {
+        stat_mtime_ns(&st) <= clack_now_ns() - 300 * SECOND_NS) {
         utimensat(dirfd, rel, NULL, AT_SYMLINK_NOFOLLOW);
     }
     close(dirfd);
