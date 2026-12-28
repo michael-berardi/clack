@@ -37,6 +37,9 @@ fn typed(n: i64) -> String { if n > 0 { return format!("{}", n); } let s: String
 fn both(s: String, n: i64) -> String { format!("{}{}", s, n) }
 fn given(n: i64) -> String { if n > 0 { return both(format!("{}", n), n); } both(die("given"), n) }
 fn field(n: i64) -> Held { if n > 0 { return Held { text: format!("{}", n), n }; } Held { text: die("field"), n } }
+fn index_div() -> ! { let v: Vec<i64> = vec![7]; v[die("idx")] }
+fn ret_index_div() -> ! { let v: Vec<i64> = vec![7]; return v[die("ret_idx")]; }
+fn eager_div(n: i64) -> String { if n > 0 { format!("{}", n) } else if n == 0 { index_div() } else { ret_index_div() } }
 
 fn ends(what: &str, f: fn(i64) -> String) {
     println!("{}: {}", what, f(7));
@@ -58,4 +61,5 @@ fn main() {
     ends("typed", typed);
     ends("given", given);
     ends("field", |n| { let h = field(n); format!("{} {}", h.text, h.n) });
+    ends("eager", eager_div);
 }

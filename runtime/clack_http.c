@@ -115,10 +115,33 @@ static bool request_headers(ClackString input, struct curl_slist **list, bool js
                  (!sse || add_header(list, "Accept: text/event-stream"));
 }
 
+static bool sse_idle_expired(Stream *s, int64_t now) {
+    if (!s || s->timeout_ms <= 0 || s->timeout_ms > INT64_MAX / 1000000LL) return false;
+    int64_t last = atomic_load_explicit(&s->last_activity_ns, memory_order_relaxed);
+    if (now - last >= s->timeout_ms * 1000000LL) {
+        atomic_store(&s->idle_timed_out, true);
+        return true;
+    }
+    return false;
+}
+
+static int64_t sse_idle_left_ms(Stream *s) {
+    if (!s || s->timeout_ms <= 0 || s->timeout_ms > INT64_MAX / 1000000LL) return -1;
+    int64_t now = clack_time_monotonic_ns();
+    int64_t last = atomic_load_explicit(&s->last_activity_ns, memory_order_relaxed);
+    int64_t rem_ns = s->timeout_ms * 1000000LL - (now - last);
+    if (rem_ns <= 0) return 0;
+    return (rem_ns + 999999LL) / 1000000LL;
+}
+
 static size_t receive_header(char *ptr, size_t size, size_t count, void *arg) {
     Transfer *t = arg;
     size_t n = size * count;
-    if (t->stream && n > 0) atomic_store_explicit(&t->stream->last_activity_ns, clack_time_monotonic_ns(), memory_order_relaxed);
+    if (t->stream && n > 0) {
+        int64_t now = clack_time_monotonic_ns();
+        if (sse_idle_expired(t->stream, now)) return 0;
+        atomic_store_explicit(&t->stream->last_activity_ns, now, memory_order_relaxed);
+    }
     if (n >= 5 && !memcmp(ptr, "HTTP/", 5)) {
         /* Start fresh after proxy CONNECT or an interim 1xx response. */
         long status = 0;
@@ -225,7 +248,11 @@ static size_t receive_body(char *ptr, size_t size, size_t count, void *arg) {
     Stream *s = t->stream;
     size_t n = size * count;
     if (s && atomic_load(&s->cancel)) return 0;
-    if (s && n > 0) atomic_store_explicit(&s->last_activity_ns, clack_time_monotonic_ns(), memory_order_relaxed);
+    if (s && n > 0) {
+        int64_t now = clack_time_monotonic_ns();
+        if (sse_idle_expired(s, now)) return 0;
+        atomic_store_explicit(&s->last_activity_ns, now, memory_order_relaxed);
+    }
     if (!s && t->max_bytes >= 0 && (t->received > t->max_bytes || n > (size_t)(t->max_bytes - t->received))) {
         t->too_large = true;
         return 0;
@@ -256,17 +283,11 @@ static int check_cancel(void *arg, curl_off_t dl, curl_off_t got, curl_off_t ul,
     (void)dl; (void)got; (void)ul;
     Stream *s = arg;
     if (atomic_load(&s->cancel)) return 1;
+    int64_t now = clack_time_monotonic_ns();
+    if (sse_idle_expired(s, now)) return 1;
     if (sent > s->last_ul) {
         s->last_ul = (int64_t)sent;
-        atomic_store_explicit(&s->last_activity_ns, clack_time_monotonic_ns(), memory_order_relaxed);
-    }
-    if (s->timeout_ms > 0) {
-        int64_t now = clack_time_monotonic_ns();
-        int64_t last = atomic_load_explicit(&s->last_activity_ns, memory_order_relaxed);
-        if (now - last >= s->timeout_ms * 1000000LL) {
-            atomic_store(&s->idle_timed_out, true);
-            return 1;
-        }
+        atomic_store_explicit(&s->last_activity_ns, now, memory_order_relaxed);
     }
     return 0;
 }
@@ -368,13 +389,16 @@ static const char *error_kind(CURLcode res) {
 }
 
 /* In a task, or under task::timeout, the transfer is watched so that it can be given up at once. */
-static CURLcode transfer(CURL *easy, bool *stopped) {
+static CURLcode transfer(CURL *easy, Stream *stream, bool *stopped) {
 #ifdef CLACK_OS_WINDOWS
+    (void)stream;
     CURLcode done = curl_easy_perform(easy);
     *stopped = easy->stopped;
     return done;
 #elif LIBCURL_VERSION_NUM >= 0x074200
-    if (clack_stoppable()) {
+    bool stoppable = clack_stoppable();
+    bool watch_idle = stream && stream->timeout_ms > 0;
+    if (stoppable || watch_idle) {
         CURLM *multi = curl_multi_init();
         if (!multi || curl_multi_add_handle(multi, easy) != CURLM_OK) {
             if (multi) curl_multi_cleanup(multi);
@@ -383,13 +407,25 @@ static CURLcode transfer(CURL *easy, bool *stopped) {
         CURLcode result = CURLE_FAILED_INIT;
         int running = 1;
         while (running) {
-            if (clack_stopped()) { *stopped = true; break; }
+            if (stoppable && clack_stopped()) { *stopped = true; break; }
+            if (stream && atomic_load(&stream->cancel)) { result = CURLE_ABORTED_BY_CALLBACK; break; }
+            if (watch_idle && sse_idle_expired(stream, clack_time_monotonic_ns())) { result = CURLE_OPERATION_TIMEDOUT; break; }
             if (curl_multi_perform(multi, &running) != CURLM_OK) break;
             if (!running) break;
-            if (clack_stop_ops->giving_up()) { *stopped = true; break; }
-            int64_t left = clack_stop_ops->left_ms();
-            struct curl_waitfd wake = {clack_stop_ops->wake_fd(), CURL_WAIT_POLLIN, 0};
-            if (curl_multi_poll(multi, &wake, wake.fd >= 0, left < 0 || left > 1000 ? 1000 : (int)left, NULL) != CURLM_OK) break;
+            if (stoppable && clack_stop_ops->giving_up()) { *stopped = true; break; }
+            if (stream && atomic_load(&stream->cancel)) { result = CURLE_ABORTED_BY_CALLBACK; break; }
+            if (watch_idle && sse_idle_expired(stream, clack_time_monotonic_ns())) { result = CURLE_OPERATION_TIMEDOUT; break; }
+            int64_t wait_ms = watch_idle ? 100 : 1000;
+            if (stoppable) {
+                int64_t left = clack_stop_ops->left_ms();
+                if (left >= 0 && left < wait_ms) wait_ms = left;
+            }
+            if (watch_idle) {
+                int64_t left = sse_idle_left_ms(stream);
+                if (left >= 0 && left < wait_ms) wait_ms = left;
+            }
+            struct curl_waitfd wake = {stoppable ? clack_stop_ops->wake_fd() : -1, CURL_WAIT_POLLIN, 0};
+            if (curl_multi_poll(multi, &wake, wake.fd >= 0 ? 1 : 0, (int)wait_ms, NULL) != CURLM_OK) break;
         }
         int pending;
         CURLMsg *message;
@@ -401,6 +437,7 @@ static CURLcode transfer(CURL *easy, bool *stopped) {
     }
     return curl_easy_perform(easy);
 #else
+    (void)stream;
     return curl_easy_perform(easy);
 #endif
 }
@@ -551,8 +588,8 @@ static ClackHttpResponse perform(ClackString method, ClackString url, Headers he
         SETOPT(NOPROGRESS, 0L);
     }
 #undef SETOPT
-    res = transfer(t.easy, &stopped);
-    if (res == CURLE_ABORTED_BY_CALLBACK && stream && atomic_load(&stream->idle_timed_out)) res = CURLE_OPERATION_TIMEDOUT;
+    res = transfer(t.easy, stream, &stopped);
+    if (stream && atomic_load(&stream->idle_timed_out) && (res == CURLE_ABORTED_BY_CALLBACK || res == CURLE_WRITE_ERROR)) res = CURLE_OPERATION_TIMEDOUT;
     long status = 0;
     curl_easy_getinfo(t.easy, CURLINFO_RESPONSE_CODE, &status);
     t.response.status = status;

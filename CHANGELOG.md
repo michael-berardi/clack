@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.10.6 (2026-12-27)
+
+### Fixed
+- **`never` return checking (`-> !`):** require demonstrated divergence (`!`) for both function bodies and explicit `return` statements instead of exempting unresolved `_` expressions (such as indexing or tuple field access).
+- **Short SSE idle timeouts:** `std::http::sse_open` now enforces idle deadlines before accepting late header, body, or upload activity, bounds `curl_multi_poll` by remaining idle time on libcurl platforms, and forwards WinHTTP send/receive progress notifications on Windows.
+- **Cached macOS executable freshness:** refresh the retained `clack_run_<hash>` file's mtime on cache reuse so hot snippets are not evicted early by cache pruning.
+
 ## v0.10.5 (2026-12-27)
 
 Idle-based SSE stream timeouts, ~20x faster cached macOS runs, and compiler correctness fixes.

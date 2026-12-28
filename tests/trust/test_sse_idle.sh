@@ -27,6 +27,15 @@ class SSEHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b"data: first\n\n")
             self.wfile.flush()
             time.sleep(3.5)
+        elif self.path == "/late":
+            self.wfile.write(b"data: first\n\n")
+            self.wfile.flush()
+            time.sleep(0.55)
+            try:
+                self.wfile.write(b"data: too_late\n\n")
+                self.wfile.flush()
+            except BrokenPipeError:
+                pass
 
 class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
@@ -82,7 +91,23 @@ fn main() {{
     assert_eq!(st3, 200);
     assert_eq!(err3, "");
 
-    println!("sse_idle_ok elapsed_ms={{}}", elapsed_ms);
+    let t4 = std::time::monotonic_ns();
+    let s4 = std::http::sse_open("POST", "http://127.0.0.1:{port}/late", "{{}}", "", 250);
+    let mut n4 = 0;
+    while true {{
+        match std::http::sse_next(s4) {{
+            Some(_) => {{ n4 = n4 + 1; }}
+            None => {{ break; }}
+        }}
+    }}
+    let elapsed4_ms = (std::time::monotonic_ns() - t4) / 1000000;
+    let err4 = std::http::sse_error(s4);
+    std::http::sse_close(s4);
+    assert_eq!(n4, 1);
+    assert!(elapsed4_ms >= 200 && elapsed4_ms < 500, "unexpected elapsed4_ms={{}}", elapsed4_ms);
+    assert!(err4.contains("Timeout") || err4.contains("timed out"), "unexpected err4={{}}", err4);
+
+    println!("sse_idle_ok elapsed_ms={{}} late_ms={{}}", elapsed_ms, elapsed4_ms);
 }}
 '''
 src = f"{tmp}/sse_idle.cl"

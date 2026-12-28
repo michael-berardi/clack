@@ -28,6 +28,8 @@ for n in "$one" "$two" "$three"; do [ ! -e "${n%%$'\n'*}" ] || fail "a run left 
 if [ -n "$mac" ]; then
     [ "$(runs)" = 1 ] && [ -n "$(kept)" ] || fail "one program is kept, not $(runs)"
     [ "${two##*$'\n'}" = "${three##*$'\n'}" ] && [ "${one##*$'\n'}" = "${two##*$'\n'}" ] || fail "the kept program was not used"
+    k="$(kept)"; touch -t 202001010000 "$k"; old_m="$(stat -f %m "$k")"; run > /dev/null; new_m="$(stat -f %m "$k")"
+    [ "$new_m" -gt "$old_m" ] || fail "kept program mtime was not refreshed ($old_m -> $new_m)"
 else [ "$(runs)" = 0 ] || fail "a run left a file"; fi
 for f in cache/bin-*; do [ "$(inode "$f")" != "${three##*$'\n'}" ] || fail "a run has the file of the cache"; done
 echo "ok   each run has a name of its own"

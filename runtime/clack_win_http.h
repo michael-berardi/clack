@@ -23,7 +23,7 @@ typedef int curlsocktype;
 struct curl_slist { char *data; struct curl_slist *next; };
 
 /* What the system writes to while a request runs. The request's handle holds it too, until the system says that it has closed. */
-typedef struct { LONG refs; HANDLE ready; volatile LONG connected; DWORD error, got; char data[65536]; } Wire;
+typedef struct { LONG refs; HANDLE ready; volatile LONG connected, progress; DWORD error, got; char data[65536]; } Wire;
 typedef struct {
     long number[OPT_POINTERS]; void *pointer[OPT_SIZES]; curl_off_t body, sent; char method[16];
     long status; int64_t until, connect_until;  /* in ms; 0: none */
@@ -202,7 +202,8 @@ static void CALLBACK wire_told(HINTERNET h, DWORD_PTR of, DWORD what, void *info
     (void)h;
     if (!w) return;
     switch (what) {
-    case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST: w->connected = 1; return;
+    case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST: w->connected = 1; InterlockedIncrement(&w->progress); return;
+    case WINHTTP_CALLBACK_STATUS_REQUEST_SENT: case WINHTTP_CALLBACK_STATUS_RECEIVING_RESPONSE: case WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED: InterlockedIncrement(&w->progress); return;
     case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR: w->error = ((WINHTTP_ASYNC_RESULT *)info)->dwError; if (!w->error) w->error = ERROR_WINHTTP_INTERNAL_ERROR; break;
     case WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE: w->got = *(DWORD *)info; break;
     case WINHTTP_CALLBACK_STATUS_READ_COMPLETE: w->got = n; break;
@@ -240,7 +241,9 @@ static CURLcode await(CURL *c, BOOL begun, CURLcode otherwise) {
         if (c->connect_until && !w->connected && (!until || c->connect_until < until)) until = c->connect_until;
         if (until && now >= until) return CURLE_OPERATION_TIMEDOUT;
         if (stoppable && (clack_stopped() || clack_stop_ops->giving_up())) { c->stopped = true; return CURLE_ABORTED_BY_CALLBACK; }
-        if (look && look(c->pointer[CURLOPT_XFERINFODATA], 0, 0, 0, c->sent)) return CURLE_ABORTED_BY_CALLBACK;
+        /* WinHTTP buffers response headers until WinHttpReceiveResponse completes; wire progress notifications
+         * still report request-sent and response-receive boundaries between write/read chunks. */
+        if (look && look(c->pointer[CURLOPT_XFERINFODATA], 0, 0, 0, c->sent + (curl_off_t)InterlockedCompareExchange(&w->progress, 0, 0))) return CURLE_ABORTED_BY_CALLBACK;
         int64_t most = stoppable ? 10 : look ? 50 : 60000;
         if (until && until - now < most) most = until - now;
         if (stoppable) { int64_t left = clack_stop_ops->left_ms(); if (left >= 0 && left < most) most = left; }

@@ -2385,12 +2385,13 @@ static char *infer(Sema *s,Expr *e) {
         else if (e->op==TOK_AMP && e->is_mut_ref && !s->too_deep && never_mut(s,operand(e)))
             error(s,"CL3008",e->span,"`&mut` of what is not `mut`","Use let mut or a mutable reference.");
         if (e->op==TOK_AMP && !e->is_mut_ref && eq(a,"String") && operand(e)->kind==EXPR_METHOD_CALL && operand(e)->of_range) return "&str";  /* `&text[a..b]` */
+        if (eq(a,"!")) return "!";
         if (e->op==TOK_AMP) return wrap(s,e->is_mut_ref?"&mut ":"&",a,"");
         if (e->op==TOK_STAR && a==ADDRESS) { clack_no_star(s->d,e); return "_"; }
         if (e->op==TOK_STAR) return eq(a,"String") && !refers(operand(e))?"str":deref(a);
         if (e->op==TOK_MINUS || e->op==TOK_BANG || e->op==TOK_TILDE) { Expr **of=e->rhs?&e->rhs:&e->lhs; return number_behind(s,of,a); }
         if (e->op==TOK_MINUS && eq(a,"bool")) error(s,"CL3003",e->span,"expected numeric operand",NULL);
-        return a;
+        return eq(a,"!")?"!":a;
     case EXPR_ASSIGN: case EXPR_BINARY: case EXPR_RANGE:
         a=visit(s,e->lhs); b=visit(s,e->rhs);
         if (e->kind==EXPR_ASSIGN) written_to(e->lhs);
@@ -2399,7 +2400,7 @@ static char *infer(Sema *s,Expr *e) {
         if (!s->too_deep && e->kind==EXPR_ASSIGN && (!(e->op==TOK_EQ && late(s,e->lhs)) && (!writable(s,e->lhs) || behind_shared(s,e->lhs))))
             error(s,"CL3008",e->span,"assignment to an immutable place","Use let mut or a mutable reference.");
         if (e->op==TOK_ANDAND || e->op==TOK_OROR) {
-            check_type(s,e->lhs,"bool",a); check_type(s,e->rhs,"bool",b); return "bool";
+            check_type(s,e->lhs,"bool",a); check_type(s,e->rhs,"bool",b); return eq(a,"!")?"!":"bool";
         }
         if (e->op!=TOK_SHL && e->op!=TOK_SHR && e->op!=TOK_SHLEQ && e->op!=TOK_SHREQ) {
             if (e->lhs && ((e->lhs->kind==EXPR_INT && (!e->lhs->num_suffix || (e->rhs && e->rhs->kind!=EXPR_INT))) || (e->lhs->kind==EXPR_BINARY && int_literals(e->lhs,NULL) && !int_literals(e->rhs,NULL))) && integer(b)) { check_type(s,e->lhs,b,a); a=b; }
@@ -2410,6 +2411,7 @@ static char *infer(Sema *s,Expr *e) {
                 if (s->d->error_count>was && integer(a)) settle(s,e->lhs,b);
             }
         }
+        if (eq(a,"!") || eq(b,"!")) return "!";
         if (e->kind==EXPR_ASSIGN) return "()";
         if (e->kind==EXPR_RANGE) return "Range";
         if (e->op>=TOK_LT && e->op<=TOK_GE && !unknown(a) && !e->any_order) {
@@ -2429,7 +2431,7 @@ static char *infer(Sema *s,Expr *e) {
             error(s,"CL3003",e->span,"the address of a value can only be handed to a C function, right where it is called","Write the cast in the argument: `f(&mut x as *mut T)`.");
         if (operand(e)->kind==EXPR_UNARY && operand(e)->op==TOK_AMP && e->cast_type && !e->cast_type->raw && integer(type(s,e->cast_type)))
             error(s,"CL3003",e->span,"a reference is not a number",NULL);
-        return type(s,e->cast_type);
+        return eq(a,"!")?"!":type(s,e->cast_type);
     case EXPR_METHOD_CALL:
         if (e->num_suffix && eq(e->num_suffix,"b")) { call(s,e); char *t=arena_alloc(s->a,32); snprintf(t,32,"[u8;%zu]",e->callee->str_len); return t; }  /* `*b"abc"` */
         { char *r=call(s,e); if (!eq(r,"!")) { Expr *on=e->callee?e->callee:e->lhs; if (on && eq(on->resolved_type,"!")) return "!"; for (int i=0;i<e->arg_count;i++) if (e->args[i] && eq(e->args[i]->resolved_type,"!")) return "!"; } return r; }
@@ -2441,6 +2443,7 @@ static char *infer(Sema *s,Expr *e) {
     case EXPR_MACRO_CALL: return call(s,e);
     case EXPR_FIELD: {
         a=visit(s,e->lhs?e->lhs:e->callee);
+        if (eq(a,"!")) return "!";
         if (s->contract==1 && eq(name,"new")) error(s,"CL5002",e->span,".new is not available inside requires","Use the entry value, not a post-state value.");
         if (s->contract && (eq(name,"new")||eq(name,"old"))) return deref(a);
         Item *it=FIND(struct,deref(a));
@@ -2452,6 +2455,7 @@ static char *infer(Sema *s,Expr *e) {
     }
     case EXPR_INDEX:
         a=plain(visit(s,e->lhs)); b=visit(s,e->rhs);
+        if (eq(a,"!") || eq(b,"!")) return "!";
         if (json_type(s,a)) return a;
         if (!unknown(b) && !integer(b)) {
             char *k=b; while (*k=='&') k=deref(k);
@@ -2466,10 +2470,11 @@ static char *infer(Sema *s,Expr *e) {
             if (en) {
                 EnumVariant *v=NULL;
                 for (int vi=0;vi<en->variant_count;vi++) if (eq(en->variants[vi].name,name)) { v=&en->variants[vi]; break; }
+                bool div=false;
                 for (int i=0;i<e->field_count;i++) {
                     FieldInit *f=&e->fields[i];
                     for (int j=0;v && j<v->struct_field_count;j++) if (eq(f->name,v->struct_fields[j].name)) wanted(f->value,v->struct_fields[j].type);
-                    a=visit(s,f->value);
+                    a=visit(s,f->value); if (eq(a,"!")) div=true;
                     if (!v) continue;
                     int j=0; while (j<v->struct_field_count && !eq(f->name,v->struct_fields[j].name)) j++;
                     if (j==v->struct_field_count) error(s,"CL3007",f->span,"unknown field",f->name);
@@ -2478,28 +2483,30 @@ static char *infer(Sema *s,Expr *e) {
                 }
                 if (e->rhs) error(s,"CL3007",e->rhs->span,"`..` takes the other fields of a struct, not those of an enum",NULL);
                 else if (v) all_given(s,e,v->struct_fields,v->struct_field_count);
-                return en->name;
+                return div?"!":en->name;
             }
         }
         Item *it=FIND(struct,name);
+        bool div=false;
         for (int i=0;i<e->field_count;i++) {
             FieldInit *f=&e->fields[i];
             for (int j=0;it && j<it->field_count;j++) if (eq(f->name,it->fields[j].name)) wanted(f->value,it->fields[j].type);
-            a=visit(s,f->value);
+            a=visit(s,f->value); if (eq(a,"!")) div=true;
             if (!it) continue;
             int j=0; while (j<it->field_count && !eq(f->name,it->fields[j].name)) j++;
             if (j==it->field_count) error(s,"CL3007",f->span,"unknown field",f->name);
             else { to_make(s,f->value,it->fields[j].type,false); check_type(s,f->value,type(s,it->fields[j].type),a); }
             for (int k=0;k<i;k++) if (eq(f->name,e->fields[k].name)) duplicate(s,f->span,f->name);
         }
-        if (e->rhs) { a=visit(s,e->rhs); if (it) check_type(s,e->rhs,it->name,a); }
+        if (e->rhs) { a=visit(s,e->rhs); if (eq(a,"!")) div=true; if (it) check_type(s,e->rhs,it->name,a); }
         else if (it) all_given(s,e,it->fields,it->field_count);
-        return name;
+        return div?"!":name;
     }
     case EXPR_ARRAY_LIT: case EXPR_ARRAY_REPEAT: case EXPR_TUPLE: {
-        a=visit(s,e->lhs); visit(s,e->rhs);
+        a=visit(s,e->lhs); char *rb=visit(s,e->rhs);
+        bool div=eq(a,"!") || eq(rb,"!");
         for (int i=0;i<e->arg_count;i++) {
-            b=visit(s,e->args[i]);
+            b=visit(s,e->args[i]); if (eq(b,"!")) div=true;
             if (!i) a=b;
             else if (e->kind==EXPR_ARRAY_LIT) {
                 if (unknown(b)||unknown(deref(b))) b=lent_slice(s,e->args[i],a,b);
@@ -2507,6 +2514,7 @@ static char *infer(Sema *s,Expr *e) {
                 check_type(s,e->args[i],a,b);
             }
         }
+        if (div) return "!";
         if (e->kind==EXPR_TUPLE) return e->arg_count?"tuple":"()";
         char end[40];
         Expr *len=e->rhs?e->rhs:e->arg_count>1?e->args[1]:NULL;
@@ -2516,15 +2524,18 @@ static char *infer(Sema *s,Expr *e) {
         else strcpy(end,"]");
         return wrap(s,"[",a,end);
     }
-    case EXPR_IF:
-        check_type(s,e->cond,"bool",visit(s,e->cond));
+    case EXPR_IF: {
+        char *ct=visit(s,e->cond); bool cdiv=eq(ct,"!");
+        check_type(s,e->cond,"bool",ct);
         a=visit(s,e->then_branch); b=visit(s,e->else_branch);
+        if (cdiv) return "!";
         if (!e->else_branch) return "()";
         if (integer(b) && gives_literal(e->then_branch) && !gives_literal(e->else_branch)) { check_type(s,e->then_branch,b,a); return b; }
         if (b && *b=='&' && !eq(a,b) && integer(deref(b)) && lent_literal(s,e->then_branch,b)) a=e->then_branch->resolved_type;
         if (also_ref(e->then_branch,a,b)) a=b;
         a=as_slices(s,a,b); if (!two_texts(a,b)) check_type(s,e->else_branch,a,b);
         return joined(s,a,b);
+    }
     case EXPR_MATCH: {
         bool has_guard=false, has_unguarded_catchall=false, open=true;
         a=visit(s,e->cond?e->cond:e->lhs); b="!";
@@ -2644,7 +2655,7 @@ static char *infer(Sema *s,Expr *e) {
         if (e->kind==EXPR_RETURN && s->fn) {
             char *ret=type(s,s->fn->ret_type);
             check_type(s,v?v:e,ret,a);
-            if (eq(ret,"!") && a && !eq(a,"!") && !eq(a,"_")) error(s,"CL3003",e->span,"a function that never returns (`-> !`) cannot return",s->fn->name);
+            if (eq(ret,"!") && (!a || !eq(a,"!"))) error(s,"CL3003",e->span,"a function that never returns (`-> !`) cannot return",s->fn->name);
         }
         return "!";
     }
@@ -2817,7 +2828,7 @@ static void check_function(Sema *s,Item *f) {
         char *made=visit(s,f->body); to_make(s,f->body,f->ret_type,false);
         char *ret=type(s,f->ret_type);
         check_type(s,f->body,ret,made);
-        if (eq(ret,"!") && made && !eq(made,"!") && !eq(made,"_")) error(s,"CL3003",f->body->span,"a function that never returns (`-> !`) can reach its end",f->name);
+        if (eq(ret,"!") && (!made || !eq(made,"!"))) error(s,"CL3003",f->body->span,"a function that never returns (`-> !`) can reach its end",f->name);
     } while (s->again && !s->too_deep);
 }
 /* Traverse by-value layout edges only: references and heap containers

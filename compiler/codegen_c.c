@@ -7348,7 +7348,7 @@ static void do_return(CG *g,Value x) {
     if (g->probing) g->probed=both(g,g->probed,x.type);
     lends_end(g,g->return_vars,g->return_born,x.type,g->fn->span,true); lent_to(g,g->in_here?g->result_name:NULL);
     if (!g->in_here && !g->probing) stays_here(g,x,g->fn->body);
-    if (!empty(g->ret) && !empty(x.type)) line(g,"%s = %s;",g->result_name,transfer(g,x).code);
+    if (!empty(g->ret) && !eq(g->ret,"!") && !empty(x.type)) line(g,"%s = %s;",g->result_name,transfer(g,x).code);
     else discard(g,x);
     if (g->drops!=g->return_mark) { line(g,"%s = true;",g->leaving); g->unwinds=true; }
     line(g,"goto %s;",next_out(g,g->drops));
@@ -8452,7 +8452,7 @@ static void emit_once(CG *g,Item *fn,Text owner) {
     Value tail=block(g,fn->body,g->probing?NULL:g->ret);
     if (g->probing) { if (!g->dead) g->probed=both(g,tail.type,g->probed); return; }
     if (!g->dead) tail=given_up(g,tail);
-    if (!empty(g->ret) && !empty(tail.type)) { stays_here(g,tail,fn->body->tail_expr?fn->body->tail_expr:fn->body); line(g,"cl_result = %s;",transfer(g,tail).code); }
+    if (!empty(g->ret) && !eq(g->ret,"!") && !empty(tail.type)) { stays_here(g,tail,fn->body->tail_expr?fn->body->tail_expr:fn->body); line(g,"cl_result = %s;",transfer(g,tail).code); }
     else discard(g,tail);
     leave(g,g->return_mark);
     g->dead=false;

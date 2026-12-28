@@ -1357,6 +1357,7 @@ static bool keep_checked(const char *program, const struct stat *was) {
     if (!*checked.path || !clack_cas_use(false)) return false;
     bool kept = clack_cas_lookup_bin(checked.key, cached, sizeof(cached)) && !lstat(program, &st) && as_installed(&st) && st.st_dev == was->st_dev && st.st_ino == was->st_ino && st.st_size == was->st_size &&
         st.st_ctimespec.tv_sec == was->st_ctimespec.tv_sec && st.st_ctimespec.tv_nsec == was->st_ctimespec.tv_nsec && !rename(program, checked.path);
+    if (kept) clack_cas_used(checked.path);
     clack_cas_leave(false);
     return kept;
 }
