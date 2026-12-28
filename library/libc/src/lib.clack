@@ -444,7 +444,7 @@ extern "C" {
     #[axiom] #[link_name("clackc_waitpid")] pub fn waitpid(pid: pid_t, status: &mut c_int, options: c_int) -> pid_t;
     #[axiom] #[link_name("clackc_kill")] pub fn kill(pid: pid_t, signal: c_int) -> c_int;
     #[axiom] #[link_name("clackc_signal")] pub fn signal(signum: c_int, handler: fn(c_int)) -> sighandler_t;
-    #[axiom] #[link_name("clackc__exit")] pub fn _exit(status: c_int);
+    #[axiom] #[link_name("clackc__exit")] pub fn _exit(status: c_int) -> !;
     #[axiom] #[link_name("clackc_umask")] pub fn umask(mask: mode_t) -> mode_t;
     #[axiom] #[link_name("clackc_pthread_self")] pub fn pthread_self() -> pthread_t;
     #[axiom] #[link_name("clackc_open")] pub fn open(path: &str, flags: c_int, ...) -> c_int;

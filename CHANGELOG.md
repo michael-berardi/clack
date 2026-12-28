@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.10.7 (2026-12-27)
+
+### Fixed
+- **Typed block tails after diverging `let` initializers:** blocks with an explicit tail expression (including monomorphized diverging closures returning `Result`/`Option`) now preserve the tail expression's type instead of overriding it with `!`, matching Rust and fixing `.and_then(...)` chains on diverging `impl FnOnce`/`&dyn Fn` mocks.
+- **`libc::_exit` return type:** declared `libc::_exit(status: c_int) -> !` in `library/libc` so functions ending in `unsafe { libc::_exit(...) }` satisfy strict `-> !` divergence checks.
+
 ## v0.10.6 (2026-12-27)
 
 ### Fixed

@@ -40,6 +40,7 @@ fn field(n: i64) -> Held { if n > 0 { return Held { text: format!("{}", n), n };
 fn index_div() -> ! { let v: Vec<i64> = vec![7]; v[die("idx")] }
 fn ret_index_div() -> ! { let v: Vec<i64> = vec![7]; return v[die("ret_idx")]; }
 fn eager_div(n: i64) -> String { if n > 0 { format!("{}", n) } else if n == 0 { index_div() } else { ret_index_div() } }
+fn chain_div(f: impl FnOnce(i64) -> Result<i64, String>) -> Result<i64, String> { match 1 { 1 => f(1).and_then(|v| Ok(v + 1)), _ => Err(String::new()) } }
 
 fn ends(what: &str, f: fn(i64) -> String) {
     println!("{}: {}", what, f(7));
@@ -62,4 +63,5 @@ fn main() {
     ends("given", given);
     ends("field", |n| { let h = field(n); format!("{} {}", h.text, h.n) });
     ends("eager", eager_div);
+    println!("chain: {} {}", chain_div(|x| Ok(x + 5)).unwrap(), std::thread::spawn(|| { let _ = chain_div(|_| die("chain")); }).join().is_err());
 }
