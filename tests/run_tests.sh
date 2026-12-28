@@ -1192,7 +1192,7 @@ fi
 printf 'fn main() {\n    let v = unknown_fn();\n    for x in v { println!("{}", x.parse_i64().unwrap()); }\n}\n' > "$TMP/err_elem.cl"
 only_errors "diag/elem-err-no-cascade" "$TMP/err_elem.cl" 1 "undefined function"
 eval_err=$("$CLACK" -e 'let x: i64 = "bad";' 2>&1 || true)
-if printf '%s' "$eval_err" | grep -q '\.clack:1:'; then
+if printf '%s' "$eval_err" | grep -q -- '--> <eval>:1:'; then
   pass "eval/line-number-preserved"
 else
   fail "eval/line-number-preserved"

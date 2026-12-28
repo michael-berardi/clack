@@ -574,6 +574,7 @@ static bool analyze_as_written(Build *b) {
     int id = sourceset_load(&b->ss, path);
     if (id < 0) { complain("cannot read source", path); return false; }
     SourceFile *root = &b->ss.files[id];
+    if (b->req->eval_source) root->shown = "<eval>";
     bool rust = root->is_rust_dialect || eq(extension(path), ".rs");
     TokenList tokens = {0};
     if (!clack_lex_file(a, &b->ss, id, rust, &tokens, &b->diags)) { clack_token_list_free(&tokens); return false; }
@@ -1400,6 +1401,7 @@ static void ask(Build *b, bool ephemeral) {
     for (size_t i = 0; i < COUNT(parts); ++i) key_part(&q, parts[i]);
     clack_cc_env_key(&q);
     clack_runtime_key(&q, b->target);
+    if (r->eval_source) key_part(&q, "<eval>");  /* the program says so when it panics */
     sb_printf(&q, "%d%d%d%d%d%d%d%d:", r->contracts, r->release, r->opt_size, r->test_mode, r->bench_mode, r->verify_strict, r->strip_binary, b->symbols != NULL);
     for (int i = 1; i < p->uses.n; ++i) {
         const Package *k = &p->uses.v[i];

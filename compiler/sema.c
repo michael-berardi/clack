@@ -25,6 +25,7 @@ static bool attr(Item *it, const char *name) {
 typedef struct Binding {
     char *name, *type;
     struct Binding *next;
+    Span at;     /* where it is written */
     bool mut;
     bool late;    /* `let x;`: it may get its value once, `mut` or not */
     bool shared;  /* part of what a shared reference refers to */
@@ -792,7 +793,7 @@ static void bind(Sema *s,char *name,char *t,Span sp,bool mut) {
         if (hides) error(s,"CL5004",sp,"contract binding shadows a parameter or constant",name);
     }
     Binding *b=arena_alloc(s->a,sizeof(*b));
-    *b=(Binding){.name=name,.type=t,.next=s->env,.mut=mut}; s->env=b;
+    *b=(Binding){.name=name,.type=t,.next=s->env,.at=sp,.mut=mut}; s->env=b;
 }
 static char *variant(Pattern *p) { return p ? (p->variant ? p->variant : p->name) : NULL; }
 static EnumVariant *lookup_variant(Item *en,const char *name) {
@@ -1938,12 +1939,33 @@ const char *clack_arity_message(Arena *a,const char *name,int least,int most,int
     else snprintf(msg,cap,"wrong number of arguments to `%s`: expected %d to %d, got %d",name,least,most,given);
     return msg;
 }
+const char *clack_arity_note(const char *name,int given) {
+    size_t n=name?strlen(name):0;
+    return !given && n>=18 && eq(name+n-18,"io::read_to_string")?"All of the standard input is `std::io::read_stdin()`; of a file it is `std::fs::read_to_string(path)`.":NULL;
+}
+/* Whether all that a function does is this call of itself, with arguments that end in nothing else: a name, a number or a calculation. */
+static bool plain_arg(const Expr *e) {
+    if (!e) return true;
+    if (e->kind==EXPR_IDENT || e->kind==EXPR_INT || e->kind==EXPR_FLOAT || e->kind==EXPR_BOOL || e->kind==EXPR_CHAR || e->kind==EXPR_STR) return true;
+    return (e->kind==EXPR_UNARY || e->kind==EXPR_BINARY) && plain_arg(e->lhs) && plain_arg(e->rhs);
+}
+static bool only_calls_itself(const Item *f,const Expr *e) {
+    const Expr *b=f->body; if (f->is_async || f->is_extern_c) return false;
+    while (b && b!=e) {
+        if (b->kind==EXPR_BLOCK && !b->stmt_count) b=b->tail_expr;
+        else if (b->kind==EXPR_BLOCK && b->stmt_count==1 && !b->tail_expr && b->stmts[0] && b->stmts[0]->kind==STMT_EXPR) b=b->stmts[0]->expr;
+        else if (b->kind==EXPR_RETURN) b=b->tail_expr?b->tail_expr:b->rhs?b->rhs:b->lhs;
+        else return false;
+    }
+    for (int i=0;b && i<e->arg_count;i++) if (!plain_arg(e->args[i])) return false;
+    return b!=NULL;
+}
 /* Whether a method or a function of the library gets as many arguments as it takes, where its type is known here. The borrow checker
  * counts for the others. */
 static void count_args(Sema *s,Expr *e,const char *of,const char *name,const char *called) {
     int least,most;
     if (clack_library_args(of,name,&least,&most) && (e->arg_count<least || e->arg_count>most))
-        error(s,"CL3006",e->span,clack_arity_message(s->a,called,least,most,e->arg_count),NULL);
+        error(s,"CL3006",e->span,clack_arity_message(s->a,called,least,most,e->arg_count),clack_arity_note(called,e->arg_count));
 }
 static void count_function(Sema *s,Expr *e,Expr *target) {
     if (!target || target->path_len<2) return;
@@ -2145,7 +2167,12 @@ static char *call(Sema *s,Expr *e) {
     }
     int off=method && f && f->param_count && f->params[0].is_self;
     if (f && f->param_count!=e->arg_count+off && !(f->is_variadic && e->arg_count>f->param_count) && !method && e->kind!=EXPR_MACRO_CALL)
-        error(s,"CL3006",e->span,clack_arity_message(s->a,clack_call_name(s,f,name),f->param_count,f->param_count,e->arg_count),NULL);
+        error(s,"CL3006",e->span,clack_arity_message(s->a,clack_call_name(s,f,name),f->param_count,f->param_count,e->arg_count),clack_arity_note(clack_call_name(s,f,name),e->arg_count));
+    if (f && f==s->fn && !method && !library && e->kind==EXPR_CALL && only_calls_itself(f,e)) {
+        bool said=false;  /* a function is looked at more than once, and a generic one for each type */
+        for (int i=0;i<s->d->count && !said;i++) said=eq(s->d->items[i].code,"CL3015") && s->d->items[i].span.start==e->span.start && s->d->items[i].span.file_id==e->span.file_id;
+        if (!said) diag_add(s->d,DIAG_WARNING,"CL3015",e->span,"this function only calls itself, and never comes to an end","There is no way through it that does anything else. Is another function meant, or a case missing where it stops?");
+    }
     for (int i=0;i<e->arg_count;i++) {
         if (f && f->is_extern_c && !f->body && !method && i<f->param_count && f->params[i].type && f->params[i].type->kind==TY_FN) {
             Expr *in=e->args[i]; while (in && in->kind==EXPR_CAST) in=operand(in);  /* `f as *const () as sighandler_t`: the name of a callback */
@@ -2322,6 +2349,13 @@ static bool late(Sema *s,Expr *e) {
     if (e && e->kind==EXPR_IDENT && e->path_len<2 && !e->names_item) for (Binding *b=s->env;b;b=b->next) if (eq(b->name,ename(e))) return b->late;
     return false;
 }
+/* What is changed there is a name, or in one, that a `let` made without `mut`: said with where that is. */
+static void not_writable(Sema *s,Span at,Expr *place,const char *msg) {
+    Expr *e=place; while (e && (e->kind==EXPR_FIELD || e->kind==EXPR_INDEX)) e=e->lhs?e->lhs:e->callee;
+    Binding *b=e && e->kind==EXPR_IDENT && !e->names_item?bound(s,ename(e)):NULL;
+    if (b && !b->mut && !(b->type && *b->type=='&') && clack_not_mut(s->d,s->ss,s->a,at,msg,b->name,b->at)) return;
+    error(s,"CL3008",at,msg,"Use let mut or a mutable reference.");
+}
 static bool writable(Sema *s,Expr *e) {
     if (!e || s->too_deep) return false;
     if (e->kind==EXPR_UNARY && e->op==TOK_STAR) {
@@ -2410,7 +2444,7 @@ static char *infer(Sema *s,Expr *e) {
         if (e->op==TOK_AMP && e->is_mut_ref && behind_shared(s,operand(e)))
             error(s,"CL3008",e->span,"cannot be changed through a shared reference","A &mut needs a mutable reference all the way.");
         else if (e->op==TOK_AMP && e->is_mut_ref && !s->too_deep && never_mut(s,operand(e)))
-            error(s,"CL3008",e->span,"`&mut` of what is not `mut`","Use let mut or a mutable reference.");
+            not_writable(s,e->span,operand(e),"`&mut` of what is not `mut`");
         if (e->op==TOK_AMP && !e->is_mut_ref && eq(a,"String") && operand(e)->kind==EXPR_METHOD_CALL && operand(e)->of_range) return "&str";  /* `&text[a..b]` */
         if (eq(a,"!")) return "!";
         if (e->op==TOK_AMP) return wrap(s,e->is_mut_ref?"&mut ":"&",a,"");
@@ -2425,7 +2459,7 @@ static char *infer(Sema *s,Expr *e) {
         if (calculates(e->op)) { if (e->kind==EXPR_BINARY) a=number_behind(s,&e->lhs,a); b=number_behind(s,&e->rhs,b); }
         if (e->kind==EXPR_BINARY && *a=='&' && unknown(deref(a))) a="_";  /* `&n * 2`: what n is comes out later */
         if (!s->too_deep && e->kind==EXPR_ASSIGN && (!(e->op==TOK_EQ && late(s,e->lhs)) && (!writable(s,e->lhs) || behind_shared(s,e->lhs))))
-            error(s,"CL3008",e->span,"assignment to an immutable place","Use let mut or a mutable reference.");
+            not_writable(s,e->span,e->lhs,"assignment to an immutable place");
         if (e->op==TOK_ANDAND || e->op==TOK_OROR) {
             check_type(s,e->lhs,"bool",a); check_type(s,e->rhs,"bool",b); return eq(a,"!")?"!":"bool";
         }
@@ -3637,7 +3671,7 @@ static void traits_of_language(Sema *s,bool methods) {
 }
 bool clack_sema_check(Arena *arena, SourceSet *ss, ModuleAst *root_mod,
                       const char *base_dir, const PackageSet *packages, SemaProgram *out_prog, DiagList *diags) {
-    *out_prog=(SemaProgram){.library_file=-2,.traits_file=-2};
+    *out_prog=(SemaProgram){.library_file=-2,.traits_file=-2,.ss=ss};
     if (!root_mod) return false;
     Sema s={.a=arena,.ss=ss,.d=diags,.p=out_prog,.current=-1,.base_dir=base_dir?base_dir:".",.library_file=-2,
         .packages=packages && packages->n?packages:NULL};

@@ -101,8 +101,15 @@ static char *text(Parser *p, const Token *t) {
 static bool is_name(TokenKind k) {
     return k == TOK_IDENT || k == TOK_SELF_LOWER || k == TOK_SELF_UPPER || k == TOK_NEW_KW || k == TOK_OLD || k == TOK_GHOST;
 }
+/* A raw string that ended too early, where the rest of its text is read as a program; NULL if that is not it. */
+static const char *raw_note(Parser *p) {
+    const Token *was = p->pos ? &p->tokens->items[p->pos - 1] : NULL;
+    if (!was || p->has_split || was->kind != TOK_STR_LIT || !was->raw || here(p).line != p->prev_end_line) return NULL;
+    TokenKind k = kind(p);
+    return k < TOK_LPAREN || (here(p).start == was->span.end && (k == TOK_HASH || k == TOK_SLASH || k == TOK_GT || k == TOK_LT)) ? clack_raw_note(was->raw, p->prev_end_line) : NULL;
+}
 static _Noreturn void fail(Parser *p, const char *msg) {
-    diag_add(p->diags, DIAG_ERROR, "CL2001", here(p), msg, NULL);
+    diag_add(p->diags, DIAG_ERROR, "CL2001", here(p), msg, raw_note(p));
     longjmp(p->recovery, 1);
 }
 static void enter(Parser *p) {
@@ -112,7 +119,7 @@ static const Token *expect(Parser *p, TokenKind k) {
     if (kind(p) == k) return take(p);
     char msg[128];
     snprintf(msg, sizeof(msg), "expected `%s`, found `%s`", token_kind_name(k), token_kind_name(kind(p)));
-    if (k == TOK_SEMI && p->previous.end <= here(p).start) {
+    if (k == TOK_SEMI && p->previous.end <= here(p).start && !raw_note(p)) {
         Span at = p->previous;
         at.col += at.end - at.start;
         at.start = at.end;
@@ -124,6 +131,18 @@ static const Token *expect(Parser *p, TokenKind k) {
         return NULL;
     }
     fail(p, msg);
+}
+/* `import std::fs;`, as in many other languages. */
+static void no_import(Parser *p) {
+    TokenKind next = look(p, 1)->kind;
+    if (kind(p) != TOK_IDENT || !text_is(look(p, 0), "import") || !(next == TOK_IDENT || next == TOK_SELF_LOWER || next == TOK_LBRACE || next == TOK_STR_LIT)) return;
+    int i = 1;
+    while (look(p, i)->kind == TOK_IDENT && look(p, i + 1)->kind == TOK_COLONCOLON) i += 2;
+    bool path = next != TOK_STR_LIT && next != TOK_LBRACE && (look(p, i)->kind == TOK_SEMI || look(p, i + 1)->kind == TOK_SEMI || look(p, i)->kind == TOK_LBRACE || look(p, i)->kind == TOK_STAR);
+    const char *note = "`use std::fs;` brings a name in, and `std::fs::write(..)` needs no `use` at all.";
+    if (path) diag_add_with_fix(p->diags, DIAG_ERROR, "CL2001", here(p), "this is `use` here, not `import`", note, here(p), "use", "write");
+    else diag_add(p->diags, DIAG_ERROR, "CL2001", here(p), "this is `use` here, not `import`", note);
+    longjmp(p->recovery, 1);
 }
 static char *name(Parser *p) {
     if (!is_name(kind(p))) fail(p, "expected an identifier");
@@ -1400,6 +1419,7 @@ static void statement(Parser *p, Expr *e) {
         else p->pos = was;
     }
     if (defines_macro(p)) { define_macro(p); return; }
+    no_import(p);
     int head = macro_head(p);
     if (head) {
         const ClackMacro *m = macro_called(p, head);
@@ -3012,6 +3032,7 @@ static Item *item(Parser *p, bool foreign) {
         if (kind(p) != TOK_FN) fail(p, "expected `fn` or an extern block");
     }
     TokenKind k = kind(p);
+    no_import(p);
     if (!item_start(p)) fail(p, "expected an item declaration");
     if (k != TOK_FN && contract) fail(p, "a contract attribute belongs on a function");
     take(p);

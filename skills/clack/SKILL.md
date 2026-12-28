@@ -58,6 +58,7 @@ clack add args                   # use a package; also remove, update, install, 
   }
   ```
   `#[requires(e)]` and `#[ensures(e)]` before the function mean the same.
+- **Panics**: one line, `file:line: panic: reason` (`<eval>:line` for `clack -e`), and exit status 134 without a crash report. `CLACK_BACKTRACE=1` prints the calls before it; `CLACK_ABORT_ON_PANIC=1` ends with `abort()` for a debugger.
 - **Effects**: `#[total]`, `#[never_panics]`, `#[pure]`, `#[unconfined]`
 - **Linearity**: `#[linear]` structs MUST be consumed exactly once on every path (`CL4001`/`CL4002`). Normal structs are affine (`Drop`) by default unless `#![strict_linear]` is active.
 - **Path-sensitive borrows**: Returning a borrow in one branch of `if`/`match` does not block borrowing in sibling branches.

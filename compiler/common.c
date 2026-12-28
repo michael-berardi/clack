@@ -532,6 +532,7 @@ static int snapshot(SourceSet *ss, const char *path, char *data, size_t len) {
     SourceFile *sf = &ss->files[id];
     sf->id = id;
     sf->path = duplicate(path);
+    sf->shown = NULL;
     sf->data = data;
     sf->len = len;
     sf->in_memory = sf->included = false;
@@ -566,6 +567,7 @@ int sourceset_again(SourceSet *ss, int id) {
     size_t len = ss->files[id].len; bool in_memory = ss->files[id].in_memory;
     char *copy = resize(NULL, len + 1); memcpy(copy, ss->files[id].data, len + 1);
     int again = snapshot(ss, ss->files[id].path, copy, len);
+    ss->files[again].shown = ss->files[id].shown;
     ss->files[again].in_memory = in_memory; ss->files[again].is_rust_dialect = ss->files[id].is_rust_dialect;
     return again;
 }

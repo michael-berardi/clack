@@ -233,6 +233,7 @@ static Text quote_n(CG *g, Text text, size_t len) {
 static Text quote(CG *g, Text text) { return quote_n(g,text,text?strlen(text):0); }
 static Text last_part(Text path) { for (Text p=path;*p;p++) if (*p=='/' || *p=='\\') path=p+1; return path; }
 static Text file(CG *g, Span s) {
+    if (g->ss && s.file_id>=0 && s.file_id<g->ss->count && g->ss->files[s.file_id].shown) return g->ss->files[s.file_id].shown;
     if (g->ss && s.file_id>=0 && s.file_id<g->ss->count && g->ss->files[s.file_id].path) {
         Text path=g->ss->files[s.file_id].path,root=g->opt->source_root;
         bool absolute=*path=='/' || *path=='\\' || (*path && path[1]==':');
@@ -5345,6 +5346,13 @@ static Value branch(CG *g,Expr *e,Text want) {
     Value x=match?eval(g,cond,parsed(e,cond)):reading(g,cond,"bool",true);
     g->simple=false; struct Read *known_there=g->reads;  /* in both arms, too */
     if (!match) x=condition_over(g,before,known_before,cond,x);
+    if (match && e->flattens && generic(deref(g,x).type,"Vec")) {
+        Text of=deref(g,x).type; g->failed=true;
+        if (g->diags) diag_add(g->diags,DIAG_ERROR,"CL3003",e->span,fmt(g,"`flatten` has nothing to take apart in a `%s`",of),
+            eq(of,"Vec<String>")?"Clack's built-in std::fs::read_dir returns Result<Vec<String>, String>: after `unwrap()` these are the names, so go over them without `.flatten()`; add #![rust_std] for Rust DirEntry":
+            "It is for lists in a list, or for an `Option` or a `Result` of another one. If this is one, write its type out: `let v: Vec<..> = ..`.");
+        return err_val();
+    }
     if (match && e->as_result && result(deref(g,x).type)) arms=e->as_result;
     bool lent=false,was=g->lent,stands=false,guards=false,part=false;
     if (match && eq(x.type,"i64") && is_found(g,cond)) {
@@ -8552,7 +8560,11 @@ static void emit_fn(CG *g,Item *fn,Text owner) {
         bool left=false;
         for (Open *o=g->open;o;o=o->next) if (!o->type) left=true;
         if (!left && !g->learnt) {
-            for (int i=0;i<said.count;i++) diag_add(diags,said.items[i].level,said.items[i].code,said.items[i].span,said.items[i].message,said.items[i].note);
+            for (int i=0;i<said.count;i++) {
+                const Diag *one=&said.items[i];
+                if (one->fix.present) (one->fix.applies?diag_add_with_fix:diag_add_with_suggestion)(diags,one->level,one->code,one->span,one->message,one->note,one->fix.span,one->fix.replacement,one->fix.message);
+                else diag_add(diags,one->level,one->code,one->span,one->message,one->note);
+            }
             diag_free(&said);
             break;
         }

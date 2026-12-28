@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CLACK_VERSION "0.10.9"
+#define CLACK_VERSION "0.10.10"
 #define CLACK_SCHEMA_VERSION "1.0.0"
 
 /* ---- Arena Allocator ---- */
@@ -78,6 +78,7 @@ void clack_path_join_buf(const char *a, const char *b, char *out, size_t out_cap
 typedef struct SourceFile {
     int id;
     char *path;
+    const char *shown;       /* what messages call it, where that is not `path`: `<eval>`; never freed */
     char *data;
     size_t len;
     char sha256[65];
@@ -200,6 +201,7 @@ typedef struct Token {
     double float_val;
     const char *num_suffix;
     uint32_t end_line;
+    uint8_t raw;             /* how many `#` a raw string has */
 } Token;
 
 typedef struct TokenList {
@@ -313,6 +315,8 @@ struct TypeExpr {
     bool any_size;          /* what `T: ?Sized` stands for, while that is found out */
     bool outlives;          /* a lifetime is written with it: `&'a T`, `Fn() + 'static` */
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
+    bool handed_out;        /* a `String` that a function of the library gave: a loan that is put into it goes where it goes */
+    bool in_list;           /* .. and it still lies in the list: `first()`, `last()` and `get(i)` give a `&` to it */
     bool bytes;             /* of the library, and a list of its own where Rust gives a `&[u8]` into the value: `as_bytes()` of an OsStr */
     bool stands;            /* a `&` that a type parameter stands for, in a copy of a generic function */
     unsigned char texts;    /* of a field: which texts have come there (views.h) */
@@ -447,6 +451,7 @@ struct Expr {
     bool is_mut_ref : 1;
     bool in_place : 1;          /* `&mut v[a..b]`: the part of v itself, to be changed */
     bool was_method : 1;        /* `x.f(a)` written as `f(&mut x, a)`: a may still look at x */
+    bool flattens : 1;   /* a match that `x.flatten()` became: x may turn out to be a list */
     bool looked_at : 1;  /* a shared `&` is expected here, and the type checker does not know what it is given */
     bool range_inclusive : 1;
     bool streamed : 1;  /* code generation: a loop goes over these parts of a text, and needs no list of them */
@@ -804,6 +809,7 @@ typedef struct NameIndex { const char **names; int *slots, *next, *tails; int ca
 int clack_named(const NameIndex *x, const char *name);
 typedef struct SemaProgram {
     bool whole;  /* generic.c has seen it */
+    const SourceSet *ss;
     ModuleAst **modules;
     int module_count;
     Item **all_fns;
@@ -942,6 +948,7 @@ typedef struct MirLocal {
     bool only_looked;       /* a name of a pattern while the condition of its arm is worked out: nothing can be taken out of it yet */
     bool lent;              /* a name for something with a `&mut` in it that is seen through a `&` */
     bool refers;            /* what is copied into it here is a reference in Rust: `Some(x)` of an `x` that is a `window` */
+    unsigned char bytes;    /* the bytes of a text that is lent, or one of them (views.h) */
     bool taken_out;         /* `&x` in a pattern: a copy in Rust, too */
     bool past;              /* a name in a call that was written out: nobody can use it after the statement of the call */
     bool parts;             /* it is or holds a view of a text (views.h), whatever its type says */
@@ -1157,6 +1164,11 @@ bool clack_lasts(const SemaProgram *p,const Expr *e,bool (*local)(void *,const E
 bool clack_type_lasts(const SemaProgram *p,const TypeExpr *t);
 bool clack_library_args(const char *of,const char *name,int *least,int *most);
 const char *clack_std_dir_note(const char *name);
+/* CL3008 about a name that a `let` made without `mut`, `made`: says where that is, and carries the fix. False, and nothing said, where it is no such name. */
+const char *clack_raw_note(int marks, uint32_t line);  /* lexer.c */
+bool clack_not_mut(DiagList *d, const SourceSet *ss, Arena *a, Span at, const char *message, const char *name, Span made);
+/* What to say with a wrong number of arguments; NULL for most. */
+const char *clack_arity_note(const char *name, int given);
 const char *clack_std_dir_hint(const char *type);
 const char *clack_call_name(void *sema,const Item *fn,const char *name);
 const char *clack_arity_message(Arena *a,const char *name,int least,int most,int given);

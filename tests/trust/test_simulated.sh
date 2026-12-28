@@ -3,6 +3,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 clack="${CLACK:-${1:-$root/build/clack}}"
+case "$clack" in /*) ;; *) clack="$PWD/$clack";; esac
 here="$root/tests/trust/simulated"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/clack-sim.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT

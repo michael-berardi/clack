@@ -1264,7 +1264,7 @@ static T *apply(G *g, Expr *e, Item *fn, Impl *im, Sub *up, T *self, int skip, T
     int params = fn->param_count - skip;
     int least, most;
     if (abstract && params != e->arg_count && !(fn->is_variadic && e->arg_count > params) && !(im && im->library && im->of && clack_library_args(last(im->of->name), who, &least, &most) && e->arg_count >= least && e->arg_count <= most))
-        error(g, e->span, "CL3006", clack_arity_message(g->a, clack_call_name(g->h->sema, fn, who), params, params, e->arg_count), NULL);
+        error(g, e->span, "CL3006", clack_arity_message(g->a, clack_call_name(g->h->sema, fn, who), params, params, e->arg_count), clack_arity_note(clack_call_name(g->h->sema, fn, who), e->arg_count));
     T **to = arena_alloc(g->a, sizeof(T *) * (size_t)(e->arg_count + 1));
     for (int late = 0; late < 2; ++late) {
         for (int i = 0; i < e->arg_count; ++i) {
@@ -4576,7 +4576,7 @@ static void function(G *g, Item *fn, T *self) {
     }
     ended(g);
     for (Wait *w = g->waits; w && g->d->error_count == errors; w = w->next) {
-        if (w->what == WAIT_BOUND) error(g, w->at, "CL3003", fmt(g, "it is not known here which type %s%s%s takes", w->who ? "`" : "", w->who ? w->who : "this", w->who ? "`" : ""), fmt(g, "It has to implement `%s`%s. Write the type out: `let x: T = ..`, or `f::<T>(..)`.", shown(g, w->trait), is_open(resolve(w->of)) ? "" : fmt(g, ", and all that is known is `%s`", shown(g, w->of))));
+        if (w->what == WAIT_BOUND) error(g, w->at, "CL3003", fmt(g, "it is not known here which type %s%s%s takes", w->who ? "`" : "", w->who ? w->who : "this", w->who ? "`" : ""), fmt(g, "It has to implement `%s`%s. Write the type out: `let x: T = ..`, or `f::<T>(..)`.%s", shown(g, w->trait), is_open(resolve(w->of)) ? "" : fmt(g, ", and all that is known is `%s`", shown(g, w->of)), !strncmp(shown(g, w->trait), "Deserialize", 11) ? " For any JSON: `let v: serde_json::Value = serde_json::from_str(..)?;`" : ""));
         else if (w->what == WAIT_METHOD && eq(name_of(w->e), "into")) error(g, w->at, "CL3003", "it is not known here what `into` is to make", "Give the result a type: `let x: T = a.into();`.");
     }
     if (g->d->error_count != errors) return;

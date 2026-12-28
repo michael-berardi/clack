@@ -485,6 +485,7 @@ void clack_cas_compute_key(const SourceSet *ss, const char *compiler_sha,
     key_field(&b, CLACK_VERSION);
     for (int i = 0; i < ss->count; ++i) {
         key_field(&b, ss->files[i].path);
+        if (ss->files[i].shown) key_field(&b, ss->files[i].shown);
         key_field(&b, ss->files[i].sha256);
     }
     key_field(&b, compiler_sha);

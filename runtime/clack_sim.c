@@ -829,6 +829,13 @@ void abort(void) {
     CALL(abort)();
     _exit(134);
 }
+/* A panic ends a program with 134 and without abort (stop_here in clack_rt.c). */
+REAL(void, exit_, "_exit", int)
+__attribute__((noreturn)) void _exit(int code) {
+    if (code == 134 && simulated()) over(PANICKED);
+    CALL(exit_)(code);
+    for (;;) {}
+}
 #if defined(__APPLE__) || defined(__linux__)
 /* A task that panics leaves what it was in the middle of. */
 REAL(void, longjmp_, "_longjmp", jmp_buf, int)
@@ -1667,7 +1674,7 @@ static bool run_over(Run *r, pid_t pid) {  /* whether it went as it should */
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     ++runs;
     if (!r->failure && WIFSIGNALED(status)) killed_by = WTERMSIG(status);
-    if (!r->failure && (WIFSIGNALED(status) || WEXITSTATUS(status))) r->failure = WIFSIGNALED(status) ? PANICKED : ENDED;
+    if (!r->failure && (WIFSIGNALED(status) || WEXITSTATUS(status))) r->failure = WIFSIGNALED(status) || WEXITSTATUS(status) == 134 ? PANICKED : ENDED;  /* 134: a panic (clack_rt.c) */
     if (!wants_panic || r->failure == STUCK || r->failure == ENDLESS || r->failure == REFUSED) return !r->failure;
     if (r->failure != PANICKED) return false;
     if (!*panic_text || !said_) return true;

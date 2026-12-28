@@ -66,6 +66,7 @@ static Nearest nearest_method(CG *g, Text type, Text name) {
 }
 /* A method of a `DirEntry` asked of a name, which is what Clack's own read_dir gives; for sema.c, too. */
 const char *clack_std_dir_note(const char *name) {
+    if (eq(name,"display") || eq(name,"to_string_lossy") || eq(name,"to_path_buf")) return "A path, as std::env::current_dir() or std::fs::read_dir gives it, is a `String` in Clack already: use it as it is";
     return eq(name,"file_name") || eq(name,"path") || eq(name,"metadata") ? "Clack's built-in std::fs::read_dir returns Result<Vec<String>, String>; import std::path::Path or add #![rust_std] for Rust DirEntry" : NULL;
 }
 /* The nearest method of a text; for sema.c. */
@@ -76,9 +77,18 @@ char *clack_near_text_method(Arena *a, const char *name) {
 /* `println(..)` without its `!`, or a function that a module of the library does not have. */
 static void cannot_lower(CG *g, Expr *e, Text full) {
     static const char *const macros[]={"println","print","eprintln","eprint","panic","todo","unreachable","unimplemented","assert","assert_eq","assert_ne","format","vec"};
+    static const struct { const char *from,*note; } others[]={  /* what is asked for by the name it has elsewhere */
+        {"regex::Regex::","Clack has no compiled `Regex`: use `std::regex::is_match(pattern, text)` or `std::regex::replace_all(pattern, text, with)`."},
+        {"io::read_all_stdin","All of the standard input is `std::io::read_stdin()`."},{"io::read_all","All of the standard input is `std::io::read_stdin()`."},{"io::stdin_to_string","All of the standard input is `std::io::read_stdin()`."}};
     Text hint=NULL,path=starts(full,"std::")?full+5:full;
     for (size_t i=0;i<sizeof(macros)/sizeof(macros[0]);i++) if (eq(full,macros[i])) {
-        error(g,e->span,fmt(g,"Did you mean `%s!(...)`? `%s` is a macro",full,full));
+        const SourceFile *sf=g->ss && e->span.file_id>=0 && e->span.file_id<g->ss->count?&g->ss->files[e->span.file_id]:NULL;
+        size_t len=strlen(full); Span at=e->span; at.end=at.start+(uint32_t)len; Text said=fmt(g,"Did you mean `%s!(...)`? `%s` is a macro",full,full);
+        g->failed=true; if (!g->diags) return;
+        /* The `!` is all that is missing, unless the first argument is no text to print. */
+        bool prints=i<5 || eq(full,"format"),plain=!prints || !e->arg_count || (e->args[0] && e->args[0]->kind==EXPR_STR),named=sf && sf->data && at.end<sf->len && !memcmp(sf->data+at.start,full,len) && sf->data[at.end]=='(';
+        if (named && plain && !eq(full,"vec")) diag_add_with_fix(g->diags,DIAG_ERROR,"CL6001",e->span,said,NULL,at,fmt(g,"%s!",full),"write");
+        else diag_add(g->diags,DIAG_ERROR,"CL6001",e->span,said,prints && e->arg_count==1?fmt(g,"To show a value: `%s!(\"{}\", value)`.",full):NULL);
         return;
     }
     for (size_t i=0;!hint && i<sizeof(library_takes)/sizeof(library_takes[0]);i++) {
@@ -87,8 +97,21 @@ static void cannot_lower(CG *g, Expr *e, Text full) {
         Nearest n={path+strlen(of),NULL,3}; nearer_of(g,&n,library_takes[i].take);
         if (n.best && !eq(n.best,n.name)) hint=fmt(g,"Did you mean `%s%s`?",of,n.best);
     }
+    for (size_t i=0;i<sizeof(others)/sizeof(others[0]);i++) { size_t len=strlen(others[i].from); if (others[i].from[len-1]==':'?starts(path,others[i].from):eq(path,others[i].from)) hint=others[i].note; }
+    for (size_t i=0;!hint && i<sizeof(library_takes)/sizeof(library_takes[0]);i++) {  /* nothing is near: what there is */
+        Text of=library_takes[i].of;
+        if (!strstr(of,"::") || !starts(path,of) || strstr(path+strlen(of),"::")) continue;
+        StrBuf all={0}; int n=0;
+        for (Text at=library_takes[i].take;at && *at;) {
+            size_t len=strcspn(at," :");
+            if (len && strncmp(at,"__",2)) { sb_printf(&all,"%s`%.*s`",n?", ":"",(int)len,at); n++; }
+            at+=strcspn(at," "); at+=strspn(at," ");
+        }
+        if (n) hint=fmt(g,"`std::%.*s` has %s.",(int)strlen(of)-2,of,all.data);
+        sb_free(&all);
+    }
     g->failed=true;
-    if (g->diags) diag_add(g->diags,DIAG_ERROR,"CL6001",e->span,fmt(g,"cannot lower name '%s' to C",full),hint);
+    if (g->diags) diag_add(g->diags,DIAG_ERROR,"CL6001",e->span,strstr(full,"::")?fmt(g,"'%s' is not in Clack's library",full):fmt(g,"'%s' is not known here",full),hint);
 }
 static void no_method(CG *g, Expr *e, Text type, Text name) {
     if (is_err_type(type)) { g->failed=true; return; }

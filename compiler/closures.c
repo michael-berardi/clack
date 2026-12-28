@@ -1753,6 +1753,7 @@ static bool expand_option(const ClosureEnv *v,Expr *e) {
     }
     if (x->failed) return true;
     Expr *m=mk(x,EXPR_MATCH); m->cond=on; m->arms=arena_alloc(x->a,sizeof(arms[0])); m->arm_count=2; memcpy(m->arms,arms[kind==2],sizeof(arms[0]));
+    m->flattens=eq(n,"flatten");
     if (!kind) { m->as_result=arena_alloc(x->a,sizeof(arms[1])); memcpy(m->as_result,arms[1],sizeof(arms[1])); }
     bool plain_as=as && !strstr(n,"deref") && !x->first.ahead->stmt_count;
     if (x->first.ahead->stmt_count) { x->first.ahead->tail_expr=m; m=x->first.ahead; }

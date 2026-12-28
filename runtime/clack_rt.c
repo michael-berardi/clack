@@ -198,6 +198,13 @@ static inline void clack_sha_blocks(uint32_t *state, const uint8_t *block, size_
 #if defined(__APPLE__) || defined(__GLIBC__)
 #include <execinfo.h>
 #define CLACK_HAS_BACKTRACE 1
+#ifdef __linux__
+#include <elf.h>
+#include <fcntl.h>
+#include <sys/auxv.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#endif
 #endif
 #if defined(__linux__)
 #include <sys/random.h>
@@ -225,30 +232,111 @@ void clack_panic(const char *msg, const char *file, int line) {
 }
 #endif
 
-/* What was printed before is seen: abort() writes it out on a Mac, but not with glibc or musl. Not if a thread is busy printing: this one may be it. */
+/* What was printed before is seen. Not if a thread is busy printing: this one may be it. A panic is no crash: the program ends with 134, as after
+ * abort(), but the system does not write a crash report about it. abort() is for who asks for it, or listens for SIGABRT. */
 static CLACK_NORETURN void stop_here(void) {
 #ifdef _WIN32
     fflush(stdout);  /* there is no asking; a thread that prints is done soon */
 #elif !defined(__wasm__)
     if (!ftrylockfile(stdout)) { fflush(stdout); funlockfile(stdout); }
+    fflush(stderr);
+    const char *asked = getenv("CLACK_ABORT_ON_PANIC");
+    struct sigaction now;
+    bool heard = !sigaction(SIGABRT, NULL, &now) && now.sa_handler != SIG_DFL && now.sa_handler != SIG_IGN;
+    if (!heard && (!asked || !*asked || !strcmp(asked, "0"))) _exit(134);
 #endif
     abort();
 }
-/* Says it, and ends the task or the program. The message is its own, from malloc. */
-static CLACK_NORETURN void stop_with(char *message, const char *file, int line) {
-    fprintf(stderr, "%s:%d: panic: %s\n", file ? file : "<unknown>", line, message);
 #ifdef CLACK_HAS_BACKTRACE
-    const char *bt = getenv("CLACK_BACKTRACE");
-    if (!bt || strcmp(bt, "0") != 0) {
-        void *frames[32];
-        int n = backtrace(frames, 32);
-        if (n > 1) {
-            fputs("stack backtrace:\n", stderr);
-            fflush(stderr);
-            backtrace_symbols_fd(frames + 1, n - 1, STDERR_FILENO);
+#ifdef __linux__
+/* glibc knows only the names that a program gives to others, and a program gives none: they are in the symbol table of its file, unless it was
+ * built with `--strip`. Copies the name of the function that `at` is in, and says how far in; -1 if there is none. */
+static long named_in_file(const char *at, char *name, size_t room) {
+    static const char *file;  /* stays there: the program is about to end, or a task of it is */
+    static size_t size;
+    if (!file) {
+        int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+        struct stat is;
+        void *all = fd >= 0 && !fstat(fd, &is) && is.st_size > (off_t)sizeof(Elf64_Ehdr) ? mmap(NULL, (size_t)is.st_size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+        if (fd >= 0) close(fd);
+        if (all == MAP_FAILED) return -1;
+        size = (size_t)is.st_size; file = all;
+    }
+    const Elf64_Ehdr *head = (const Elf64_Ehdr *)file;
+    if (head->e_ident[EI_CLASS] != ELFCLASS64 || head->e_shentsize != sizeof(Elf64_Shdr) || head->e_shoff > size || (size - head->e_shoff) / sizeof(Elf64_Shdr) < head->e_shnum) return -1;
+    uint64_t where = (uint64_t)(uintptr_t)at;
+    if (head->e_type == ET_DYN) where -= (uint64_t)getauxval(AT_PHDR) - head->e_phoff;
+    const Elf64_Shdr *parts = (const Elf64_Shdr *)(file + head->e_shoff);
+    for (int i = 0; i < head->e_shnum; ++i) {
+        const Elf64_Shdr *t = parts + i;
+        if (t->sh_type != SHT_SYMTAB || t->sh_link >= head->e_shnum || t->sh_offset > size || t->sh_size > size - t->sh_offset) continue;
+        const Elf64_Shdr *names = parts + t->sh_link;
+        if (names->sh_offset > size || names->sh_size > size - names->sh_offset) continue;
+        const Elf64_Sym *s = (const Elf64_Sym *)(file + t->sh_offset), *end = s + t->sh_size / sizeof *s;
+        for (; s < end; ++s) if (ELF64_ST_TYPE(s->st_info) == STT_FUNC && s->st_name < names->sh_size && where >= s->st_value && where - s->st_value < s->st_size) {
+            snprintf(name, room, "%.*s", (int)(names->sh_size - s->st_name > 4096 ? 4096 : names->sh_size - s->st_name), file + names->sh_offset + s->st_name);
+            return (long)(where - s->st_value);
         }
     }
+    return -1;
+}
 #endif
+/* The name of the function in a line of backtrace_symbols(): `3   a program   0x0000000100003f00 name + 12`, or `./program(name+0xc) [0x55..]`.
+ * What is before it is the name of the program, which may be anything. */
+static const char *name_in(const char *line) {
+#ifdef __APPLE__
+    const char *at = NULL;
+    for (const char *p = line; (p = strstr(p, " 0x")); ++p) at = p + 3;
+    return at ? at + strspn(at, "0123456789abcdef") + 1 : line + strlen(line);
+#else
+    const char *at = strrchr(line, '(');
+    return at ? at + 1 : line + strlen(line);
+#endif
+}
+/* Whether this is of the way to a panic, and not who called it. */
+static bool of_a_panic(const char *name) {
+    static const char *const own[] = {"stop_with", "print_backtrace", "clack_panic", "clack_fatal", "clack_fail", "clack_bounds_check", "clack_c_str", "clack_assert_",
+        "clack_add_", "clack_sub_", "clack_mul_", "clack_div_", "clack_mod_", "clack_neg_", "clack_shl_", "clack_shr_", "cl_fail_", "cl_sides_"};
+    for (size_t i = 0; i < sizeof own / sizeof *own; ++i) if (!strncmp(name, own[i], strlen(own[i]))) return true;
+    return !strncmp(name, "RefCell_", 8) && strstr(name, "__borrow");
+}
+/* A return address is of what comes after the call, which may be the next function: one less is in the call. */
+static void print_backtrace(void) {
+    const char *asked = getenv("CLACK_BACKTRACE");
+    if (!asked || !*asked || !strcmp(asked, "0")) return;
+    void *frames[40];
+    int n = backtrace(frames, 40);
+    for (int i = 1; i < n; ++i) frames[i] = (char *)frames[i] - 1;
+    char **lines = n > 1 ? backtrace_symbols(frames, n) : NULL;
+    if (!lines) return;
+    int from = 1;
+    for (int i = 1; i < n; ++i) {
+        const char *name = name_in(lines[i]);
+#ifdef __linux__
+        char own[256];
+        if (named_in_file(frames[i], own, sizeof own) >= 0) name = own;
+#endif
+        if (of_a_panic(name)) from = i + 1;
+        else if (*name && *name != '+') break;  /* one without a name is the runtime's if more of the runtime called it */
+    }
+    if (from < n) fputs("stack backtrace:\n", stderr);
+    for (int i = from; i < n; ++i) {
+#ifdef __linux__
+        char own[256];
+        long in = named_in_file(frames[i], own, sizeof own);
+        if (in >= 0) { fprintf(stderr, "%-3d %p %s + %ld\n", i, frames[i], own, in); continue; }
+#endif
+        fprintf(stderr, "%s\n", lines[i]);
+    }
+    free(lines);
+}
+#endif
+/* Says it, and ends the task or the program. The message is its own, from malloc. */
+static CLACK_NORETURN void stop_with(char *message, const char *file, int line) {
+#ifdef CLACK_HAS_BACKTRACE
+    print_backtrace();  /* before the reason, which then is the last thing to be seen */
+#endif
+    fprintf(stderr, "%s:%d: panic: %s\n", file ? file : "<unknown>", line, message);
     fflush(stderr);
     if (clack_stop_ops) clack_stop_ops->panicked(message);  /* a task takes ownership and does not return */
     free(message);

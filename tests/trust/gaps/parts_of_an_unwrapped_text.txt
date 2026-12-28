@@ -1,0 +1,21 @@
+abc
+[fir]
+[ab]
+[]
+[las]
+3 true
+2 false
+0 false
+3 false
+3 last
+first line Some(5) None
+w
+one 3
+<>
+<x>
+<y>
+<z>
+o
+q
+in a
+else

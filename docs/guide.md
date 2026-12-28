@@ -116,6 +116,14 @@ shop.cl:12: panic: assertion `left == right` failed
  right: 8
 ```
 
+The program ends with status 134. A program given with `clack -e` is called `<eval>` in messages. Two environment variables say more:
+
+- **`CLACK_BACKTRACE=1`** also prints which functions were being called, before the message. `0` or nothing: only the message. This works on macOS and
+  on Linux with glibc; with musl, on Windows and in WebAssembly there is no backtrace. A function that `--release` put into its caller is not listed. On
+  Linux, a program built with `--strip` has addresses in place of names, and then the runtime's own calls are among them.
+- **`CLACK_ABORT_ON_PANIC=1`** ends the program with `abort()` (`SIGABRT`), for a debugger, a core file or a crash report of the system. Without it a panic
+  leaves none. A program that handles `SIGABRT` itself still gets it.
+
 ## What "verified" means
 
 `clack verify` counts every contract and safety check, and reports one of two levels:

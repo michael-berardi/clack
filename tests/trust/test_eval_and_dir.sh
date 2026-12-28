@@ -37,7 +37,7 @@ fn main() { println!("whole"); }
 CL
 [ "$(cat out)" = whole ] || fail 'wrapped a whole program'
 refuse "$clack" -e $'#![rust_std]\nlet x: i64 = "bad";'
-has '.clack:2:'
+has '--> <eval>:2:'; lacks 'cas/eval'
 
 mkdir files; touch files/b files/a
 for mode in '' --release; do
@@ -75,10 +75,18 @@ done
 refuse "$clack" -e 'let a: String = "a".chars().collect(); let mut out = String::new(); out.push(n);'
 has 'error[CL3005]'; has 'note: n'; lacks CL3003
 "$clack" -e 'let a: String = "a".chars().collect(); assert_eq!("a b".splitn(2, char::is_whitespace).count(), 2);' >out 2>err || fail 'real char predicate'
-refuse env CLACK_BACKTRACE=0 "$clack" -e 'panic!("panic text");'
-has 'panic: panic text'; lacks 'stack backtrace:'
+for mode in '' --release; do
+    refuse "$clack" -e $'let v = vec![1];\nprintln!("{}", v[6]);' $mode
+    [ "$status" = 134 ] && [ "$(cat err)" = '<eval>:2: panic: index out of bounds: index 6 >= length 1' ] || fail "where a panic of eval $mode is"
+done
+# The same text as a file is another program: it says where that is.
+printf 'fn main() {\n    let v = vec![1];\n    println!("{}", v[6]);\n}\n' > whole.clack
+refuse "$clack" -e "$(cat whole.clack)"; has '<eval>:3: panic:'
+kept=$(grep -rlF 'let v = vec![1];' "$CLACK_CACHE_DIR" --include='*.clack' | while read -r f; do cmp -s <(cat whole.clack) <(sed '$d' "$f") && echo "$f"; cmp -s whole.clack "$f" && echo "$f"; done | head -1 || true)
+[ -n "$kept" ] || fail 'no kept source'
+refuse "$clack" run "$kept"; lacks '<eval>'
 refuse "$clack" -e 'std::io::read_to_string();'
-has 'error[CL3006]'; has 'std::io::read_to_string`: expected 1, got 0'; lacks 'io__read_to_string'
+has 'error[CL3006]'; has 'std::io::read_to_string`: expected 1, got 0'; lacks 'io__read_to_string'; has 'std::io::read_stdin()'
 refuse "$clack" -e 'std::fs::read_dir_names("files", "extra");'
 has 'error[CL3006]'; has 'std::fs::read_dir_names`: expected 1, got 2'
 refuse "$clack" -e 'println("hello");'

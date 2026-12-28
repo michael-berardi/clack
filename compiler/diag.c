@@ -88,6 +88,21 @@ void diag_add_with_suggestion(DiagList *dl, DiagLevel level, const char *code, S
                                          copy_str(fix_msg)};
 }
 
+bool clack_not_mut(DiagList *d, const SourceSet *ss, Arena *a, Span at, const char *message, const char *name, Span made) {
+    if (!ss || !name || made.file_id < 0 || made.file_id >= ss->count) return false;
+    const SourceFile *sf = &ss->files[made.file_id];
+    size_t len = strcspn(name, "'"), from = made.start, before = from;  /* what stands there says whether it is a `let`: a parameter has its span, too */
+    if (!len || !sf->data || from > sf->len || len > sf->len - from || memcmp(sf->data + from, name, len)) return false;
+    while (before && isspace((unsigned char)sf->data[before-1])) --before;
+    if (before == from || before < 3 || memcmp(sf->data + before - 3, "let", 3) || (before > 3 && (isalnum((unsigned char)sf->data[before-4]) || sf->data[before-4] == '_'))) return false;
+    char *note = arena_alloc(a, len + 96), *with = arena_alloc(a, len + 5);
+    snprintf(note, len + 96, "The `let` in line %" PRIu32 ", column %" PRIu32 " makes `%.*s` without `mut`.", made.line, made.col, (int)len, name);
+    snprintf(with, len + 5, "mut %.*s", (int)len, name);
+    made.end = made.start + (uint32_t)len;
+    diag_add_with_fix(d, DIAG_ERROR, "CL3008", at, message, note, made, with, "write `let mut` there");
+    return true;
+}
+
 static const char *level_name(DiagLevel level) {
     return level == DIAG_ERROR ? "error" : level == DIAG_WARNING ? "warning" : "note";
 }
@@ -124,7 +139,7 @@ void diag_print_human(const DiagList *dl, const SourceSet *ss, FILE *out) {
         const char *fg = !color ? "" : d->level == DIAG_ERROR ? "\033[1;31m" :
                          d->level == DIAG_WARNING ? "\033[1;33m" : "\033[1;36m";
         fprintf(out, "%s%s[%s]%s: %s\n", fg, level_name(d->level), d->code, reset, d->message);
-        if (sf) fprintf(out, " --> %s:%" PRIu32 ":%" PRIu32 "\n", sf->path, d->span.line, d->span.col);
+        if (sf) fprintf(out, " --> %s:%" PRIu32 ":%" PRIu32 "\n", sf->shown ? sf->shown : sf->path, d->span.line, d->span.col);
         excerpt(out, sf, d->span, fg, reset);
         if (d->note) fprintf(out, "  = note: %s\n", d->note);
         if (d->fix.present) fprintf(out, "  = help: %s: `%s`\n",
@@ -135,7 +150,7 @@ void diag_print_human(const DiagList *dl, const SourceSet *ss, FILE *out) {
 static void span_json(StrBuf *sb, const SourceSet *ss, Span sp) {
     const SourceFile *sf = source(ss, sp);
     sb_push_str(sb, "\"file\":");
-    sb_push_json_str(sb, sf ? sf->path : "<unknown>");
+    sb_push_json_str(sb, !sf ? "<unknown>" : sf->shown ? sf->shown : sf->path);
     sb_printf(sb, ",\"line\":%" PRIu32 ",\"col\":%" PRIu32 ",\"byte_start\":%" PRIu32
               ",\"byte_end\":%" PRIu32, sp.line, sp.col, sp.start, sp.end);
 }

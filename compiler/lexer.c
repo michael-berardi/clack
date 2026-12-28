@@ -1,4 +1,5 @@
 #include "slice.h"
+#include <inttypes.h>
 #include <limits.h>
 #include <errno.h>
 #include <math.h>
@@ -78,6 +79,9 @@ typedef struct Lexer {
     size_t pos;
     uint32_t line, col;
     Token tok;
+    uint32_t bad_line;       /* the last one with an error: what else is wrong there mostly comes of the first */
+    uint32_t raw_line;       /* where a raw string ended, and more of its text seems to follow */
+    uint8_t raw_marks;
 } Lexer;
 
 static unsigned char peek(Lexer *l, size_t ahead) {
@@ -92,11 +96,24 @@ static unsigned char next(Lexer *l) {
     return c;
 }
 
-static void error(Lexer *l, const char *msg) {
-    Span sp = l->tok.span;
-    sp.end = (uint32_t)l->pos;
-    diag_add(l->diags, DIAG_ERROR, "CL1001", sp, msg, NULL);
+/* `r#"<a href="#x">"#` ends at the first `"#`. */
+const char *clack_raw_note(int marks, uint32_t line) {
+    static char note[200];
+    char have[16] = {0}, more[16] = {0};
+    if (marks > 12) marks = 12;
+    memset(have, '#', (size_t)marks); memset(more, '#', (size_t)marks + 1);
+    snprintf(note, sizeof(note), "The raw string before this, in line %" PRIu32 ", ended at its first `\"%s`. For a text with `\"%s` in it, write `r%s\"..\"%s`.", line, have, have, more, more);
+    return note;
 }
+static void error_note(Lexer *l, const char *msg, const char *note) {
+    Span sp = l->tok.span;
+    if (l->bad_line == sp.line) return;
+    l->bad_line = sp.line;
+    sp.end = (uint32_t)l->pos;
+    if (!note && l->raw_marks) note = clack_raw_note(l->raw_marks, l->raw_line);
+    diag_add(l->diags, DIAG_ERROR, "CL1001", sp, msg, note);
+}
+static void error(Lexer *l, const char *msg) { error_note(l, msg, NULL); }
 
 static void emit(Lexer *l, TokenKind kind) {
     TokenList *out = l->out;
@@ -351,6 +368,20 @@ static void quoted(Lexer *l) {
     emit(l, quote == '\'' ? TOK_CHAR_LIT : TOK_STR_LIT);
 }
 
+/* Whether the end that a raw string was meant to have still comes: another `"#`, and no raw string that it could be of. Without one, as in
+ * `f(r#"a"# 1)`, something else is wrong there. */
+static bool reads_on(const Lexer *l, size_t marks) {
+    const char *at = l->sf->data + l->pos, *end = l->sf->data + l->sf->len;
+    if (end - at > 4096) end = at + 4096;
+    for (; at < end; ++at) {
+        if (*at != '"') continue;
+        if (at[-1] == '#' && at - 1 > l->sf->data + l->pos) { const char *r = at - 1; while (*r == '#') --r; if (*r == 'r') return false; }
+        size_t n = 0;
+        while (n < marks && at + 1 + n < end && at[1 + n] == '#') ++n;
+        if (n == marks) return true;
+    }
+    return false;
+}
 static bool raw_string(Lexer *l, size_t lead) {  /* `r".."`, or with lead 1 `br".."` */
     size_t marks = 0;
     while (peek(l, lead + 1 + marks) == '#') ++marks;
@@ -368,6 +399,12 @@ static bool raw_string(Lexer *l, size_t lead) {  /* `r".."`, or with lead 1 `br"
         if (lead) {
             for (size_t i = 0; i < l->tok.len; ++i) if ((unsigned char)l->tok.text[i] > 127) { error(l, "a byte string has ASCII characters only"); break; }
             l->tok.num_suffix = "b";
+        }
+        l->tok.raw = !marks || !reads_on(l, marks) ? 0 : marks > 255 ? 255 : (uint8_t)marks;
+        if (l->tok.raw && !l->raw_marks) {
+            size_t at = 0;
+            while (peek(l, at) == ' ' || peek(l, at) == '\t') ++at;
+            if (ident_char(peek(l, at)) || peek(l, at) == '"' || peek(l, at) == '\'' || peek(l, at) == '\\') { l->raw_line = l->line; l->raw_marks = l->tok.raw; }
         }
         emit(l, TOK_STR_LIT);
         return true;
@@ -398,7 +435,19 @@ static void punctuation(Lexer *l) {
             best = len;
         }
     }
-    if (!best) { next(l); error(l, "unexpected character"); return; }
+    if (!best) {
+        const char *note = NULL;
+        if (next(l) == '\\') {  /* `\x27`, `\"`, `\!`: what a shell would have made something else of */
+            unsigned char c = peek(l, 0);
+            bool quote = c == 'x' && peek(l, 1) == '2' && (peek(l, 2) == '7' || peek(l, 2) == '2');
+            if (quote) { next(l); next(l); next(l); }
+            else if (c && strchr("'\"`!$", c)) next(l);
+            else c = 0;
+            if (c) note = "This is an escape for a shell, and here it is outside of any text. Give the program on stdin, where nothing needs one: `clack -e - <<'CL'`, the program, and a line with `CL`.";
+        }
+        error_note(l, "unexpected character", note);
+        return;
+    }
     while (best--) next(l);
     emit(l, kind);
 }

@@ -46,7 +46,9 @@ done
 for t in std methods; do sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$/\\n",/' "$ROOT/runtime/clack_$t.cl" > "$OBJ/${t}_library.h"; done
 for s in "${SRCS[@]}"; do
   [ "$s" = embed ] && continue
-  "$CC" $CFLAGS -DCLACK_ROOT_DIR="\"$ROOT\"" -I"$ROOT/compiler" -I"$ROOT/runtime" -I"$OBJ" -c "$ROOT/compiler/$s.c" -o "$OBJ/$s.o" & pids+=($!)
+  # What waits for the network, a disk or another program gains nothing from being fast, so it is kept small.
+  small=(); case "$s" in package|fetch|benchrun|fix|wasm|jsonrpc) small=(-Os);; esac
+  "$CC" $CFLAGS ${small[@]+"${small[@]}"} -DCLACK_ROOT_DIR="\"$ROOT\"" -I"$ROOT/compiler" -I"$ROOT/runtime" -I"$OBJ" -c "$ROOT/compiler/$s.c" -o "$OBJ/$s.o" & pids+=($!)
 done
 finish
 [ "$SYSTEM" = Darwin ] || for r in "${READY[@]}"; do "$AR" rcs "$OBJ/runtime/libclack_$r.a" "$OBJ/runtime/clack_$r.o"; done

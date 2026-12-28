@@ -1,8 +1,21 @@
 # Changelog
 
-## Unreleased
+## v0.10.10 (2026-12-28)
+
+### Changed
+- **Panics end with status 134 without `SIGABRT`:** macOS no longer writes a crash report for each one. `CLACK_ABORT_ON_PANIC=1` brings `abort()` back, and a program that handles `SIGABRT` still gets it. Whoever starts a Clack program now sees an exit code of 134, not a signal. Windows and WebAssembly are as before.
+- **The backtrace is asked for:** `CLACK_BACKTRACE=1` prints it, before the message, so that the reason is always the last thing to be seen. It names the functions that called, not the ones that happen to follow them, and begins with the one that panicked, not with the runtime's checks. Linux with glibc has names now, too, unless the program was built with `--strip`. As before, there is no backtrace with musl, on Windows or in WebAssembly.
+- **`clack -e` is `<eval>` in messages:** `<eval>:2:` in place of the path of a file in the cache, in compiler messages (`--json`, too) and panics.
+
+### Added
+- **Fixes that `clack check --fix` applies:** the `!` of `println(..)`, `panic(..)`, `assert(..)` and the like, `let mut` where the `let` is without it (`CL3008`, which now names that line), and `use` for `import`.
+- **A warning (`CL3015`) for a function that only calls itself.**
 
 ### Fixed
+- **False `CL4005` on parts of an unwrapped text:** `let s = f().unwrap();`, with `?`, `expect`, `unwrap_or..`, `ok()`, `map_err(..)` or a pattern, of a function of the program or the library; `current_dir()`, `home_dir()` and `canonicalize(..)`, with or without `unwrap()`; an element of `args()` or `read_dir(..)`; and what `replace`, `to_uppercase`, `clone` or `+` makes of one: `s.as_str()`, `s.lines()`, `s.split(..)`, `&s[..n]` in an `if` or a `match`, and `rest = &rest[n..]` in a loop are accepted without a type on `s`. Such parts are now lent, not copied.
+- **Use after `drop`:** `let b = a.as_str(); drop(a);` and then `b` was accepted, and read freed memory, where `a` came out of the library without a type written: `current_dir()`, `args()` and the like. The same goes for `as_bytes()`, `bytes()`, and `first()`, `last()` and `get(i)` of such a list, also with `.unwrap()`; for `bytes()` with a type written, too. It is refused (`CL4004`).
+- **Clearer messages:** a name the library does not have says so, with what to use for `regex::Regex` and reading standard input, or what its module has. `read_dir(..).unwrap().flatten()` is one error, not three. Untyped `serde_json::from_str` shows `let v: serde_json::Value`. `.display()` on a path says that it is a `String` already. Only the first lexer error of a line is reported; a raw string that ended at a `"#` in its text, and `\x27` left over from a shell, are named as such.
+- **`make install` replaces the installed files in one step,** so macOS does not end the new `clack` with exit 137.
 - **`std::fs::copy` shares blocks:** a copy to a new file on APFS is now a clone, and on Linux file systems with reflinks (Btrfs, XFS) every copy shares its blocks. Before, each copy took the full size on disk again. As in Rust on macOS, a clone keeps the modification time of the original. Other file systems and existing macOS targets get a plain copy as before.
 
 ## v0.10.9 (2026-12-28)
