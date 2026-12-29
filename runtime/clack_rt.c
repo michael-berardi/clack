@@ -1350,6 +1350,18 @@ static size_t utf8_read(const char *p, size_t len, uint32_t *out) {
     return width;
 }
 
+/* Keep valid text intact. Copy a borrowed buffer only if it needs repair. */
+void clack_str_fix_utf8(ClackString *s) {
+    for (size_t i = 0; i < s->len;) {
+        if ((unsigned char)s->data[i] < 128) { ++i; continue; }
+        uint32_t cp;
+        size_t n = utf8_read(s->data + i, s->len - i, &cp);
+        if (n) { i += n; continue; }
+        if (!s->cap) *s = clack_str_clone(*s);
+        s->data[i++] = '?';
+    }
+}
+
 static size_t utf8_write(char *bytes, uint32_t cp) {
     if (cp < 128) { bytes[0] = (char)cp; return 1; }
     size_t n = cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;

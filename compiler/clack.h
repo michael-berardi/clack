@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CLACK_VERSION "0.10.10"
+#define CLACK_VERSION "0.10.11"
 #define CLACK_SCHEMA_VERSION "1.0.0"
 
 /* ---- Arena Allocator ---- */
@@ -317,6 +317,7 @@ struct TypeExpr {
     bool text;              /* of the library, and a text: what `trim()` gives, or `s[a..b]` */
     bool handed_out;        /* a `String` that a function of the library gave: a loan that is put into it goes where it goes */
     bool in_list;           /* .. and it still lies in the list: `first()`, `last()` and `get(i)` give a `&` to it */
+    bool library_owner;     /* an opaque library result that owns storage, e.g. Vec<u8> */
     bool bytes;             /* of the library, and a list of its own where Rust gives a `&[u8]` into the value: `as_bytes()` of an OsStr */
     bool stands;            /* a `&` that a type parameter stands for, in a copy of a generic function */
     unsigned char texts;    /* of a field: which texts have come there (views.h) */
@@ -447,6 +448,7 @@ struct Expr {
     bool arm_of_free : 1;       /* .. it is the arm of another one, whose type its arms decide */
     bool in_loop : 1;           /* `m.iter_mut()` that a `for` goes over */
     bool of_range : 1;        /* `x[a..b]`, which is written as x.slice(a, b): a new value, not the place */
+    bool intrinsic_drop : 1;    /* a call of the language's drop, including the library's generic mem::drop */
     bool names_item : 1;        /* the type checker found the function or constant this names: never a local of that name */
     bool is_mut_ref : 1;
     bool in_place : 1;          /* `&mut v[a..b]`: the part of v itself, to be changed */
@@ -1155,6 +1157,7 @@ bool clack_is_sync_type(const char *name);
 const char *clack_sync_returns(const char *of,const char *fn);  /* with T for what it carries; `of` ends in :: for a function */
 bool clack_is_library_fn(const char *path);
 const char *clack_library_type(const char *path);  /* what a library function returns; NULL when there is none of that name */
+bool clack_library_text_field(const TypeExpr *t, const char *field);
 /* How many arguments a method of a library type (`of` is its name, as `Vec` or `i64`) or a function (`of` is "Vec::", "fs::") takes; false when there is none of that name. */
 bool clack_constant(const Expr *e);  /* a number, a bool or a character that is written out */
 bool clack_trims(const char *name);  /* trim, trim_start or trim_end */

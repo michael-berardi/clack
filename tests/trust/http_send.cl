@@ -38,6 +38,24 @@ async fn main() {
     let r = http::send("DELETE", echo.clone(), "{}", "", "{}");
     println!("delete: {}", member(&r.body, "method"));
 
+    // The retry delay is only in the headers. The returned JSON outlives the stream.
+    let s = http::sse_open("GET", format!("{}/rate-limit", base), "{}", "", 5000);
+    assert!(http::sse_next(s).is_none());
+    assert_eq!(http::sse_status(s), 429);
+    assert!(http::sse_error(s).is_empty());
+    let headers = std::http::sse_headers(s);
+    http::sse_close(s);
+    assert!(std::json::parse(&headers).is_ok());
+    assert_eq!(member(&headers, "x-label"), "caf?");
+    assert_eq!(member(&headers, "retry-after"), "90");
+    assert_eq!(http::sse_headers(s), "{}");
+    assert_eq!(http::sse_headers(-1), "{}");
+    let r = get(&format!("{}/rate-limit", base), "{}".to_string());
+    assert_eq!(r.status, 429);
+    assert!(std::json::parse(&r.headers).is_ok());
+    assert_eq!(member(&r.headers, "retry-after"), "90");
+    assert_eq!(member(&r.headers, "x-label"), "caf?");
+
     let r = get(&format!("{}/missing", base), "{}".to_string());
     println!("status: {} {} {} {}", r.status, r.ok, r.error_kind, r.body);
     let start = time::monotonic_ns();

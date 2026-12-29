@@ -438,6 +438,8 @@ static CURLcode one_request(CURL *c, const Address *a, bool first_place, bool fo
         if (header(line, 1, n, c->pointer[CURLOPT_HEADERDATA]) != n) { r = CURLE_WRITE_ERROR; goto done; }
         i += n;
     }
+    /* As with curl, finish the header block before delivering any SSE events. */
+    if (text.len && !clack_str_ends_with(text, LIT("\r\n\r\n")) && header("\r\n", 1, 2, c->pointer[CURLOPT_HEADERDATA]) != 2) { r = CURLE_WRITE_ERROR; goto done; }
     if (follow && status >= 300 && status < 400) {
         *next = response_headers(h, WINHTTP_QUERY_LOCATION);
         if (next->len) goto done;

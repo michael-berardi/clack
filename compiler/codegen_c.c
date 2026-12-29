@@ -1956,7 +1956,7 @@ static const Builtin builtins[]={
     {"task::__select_begin","clack_task_select_begin","()",DIRECT},{"task::__select_wait","clack_task_select_wait","i64",DIRECT},
     RT(http,send,"ClackHttpResponse"),
     RT(http,request,"ClackHttpResponse"),RT(http,get,"ClackHttpResponse"),RT(http,post_json,"ClackHttpResponse"),
-    RT(http,sse_open,"i64"),RT(http,sse_status,"i64"),RT(http,sse_error,"String"),RT(http,sse_close,"()"),
+    RT(http,sse_open,"i64"),RT(http,sse_status,"i64"),RT(http,sse_headers,"String"),RT(http,sse_error,"String"),RT(http,sse_close,"()"),
     {"http::sse_next","clack_http_sse_next","Option<String>",ENV_OUT},
     RT(net,tcp_connect,"i64"),RT(net,tcp_listen,"i64"),RT(net,tcp_accept,"i64"),RT(net,unix_connect,"i64"),
     RT(net,unix_listen,"i64"),RT(net,read,"String"),RT(net,write,"i64"),RT(net,close,"()"),
@@ -2062,7 +2062,7 @@ static const struct { Text of,take; } library_takes[]={
     {"process::","run:1-3 shell:1 exit:1 run_timeout:4 run_batch:2 pipe_spawn:1-3 pipe_write:2 pipe_read_line:2 pipe_close_stdin:1 pipe_wait:1 "
         "pipe_kill:1"},
     {"term::","raw_enter:0 raw_exit:0 cols:0 rows:0 read_key:1"},
-    {"http::","send:5 request:5 get:1 post_json:3 sse_open:5 sse_status:1 sse_error:1 sse_close:1 sse_next:1"},
+    {"http::","send:5 request:5 get:1 post_json:3 sse_open:5 sse_status:1 sse_headers:1 sse_error:1 sse_close:1 sse_next:1"},
     {"task::","spawn:1 spawn_blocking:1 join:1 abort:1 is_finished:1 timeout:2 __deadline_push:1 __deadline_pop:0 __await:1 __output:1 __part:1 __select_begin:1 __select_wait:0"},
     {"task::mpsc::","channel:1 unbounded_channel:0"},{"task::oneshot::","channel:0"},{"task::broadcast::","channel:1"},{"task::watch::","channel:1"},
     {"task::Semaphore::","new:1 const_new:1"},
@@ -2567,6 +2567,7 @@ static Value drop_now(CG *g,Expr *e) {
     return unit();
 }
 static Value named(CG *g,Expr *e,Text want) {
+    if (e->intrinsic_drop) return drop_now(g,e);
     bool call=e->kind==EXPR_CALL;
     Text full=path(g,call && e->callee?e->callee:e),owner=NULL;
     if (!*full && call) full=path(g,e->lhs);
@@ -2676,7 +2677,6 @@ static Value named(CG *g,Expr *e,Text want) {
         Item *fn=owner?method(g,owner,n):NULL;
         if (!fn) { fn=function(g,full); owner=NULL; }
         if (fn) return user_call(g,e,fn,owner,val(NULL,NULL));
-        if (eq(full,"drop") && e->arg_count==1) return drop_now(g,e);
         for (int i=0;i<g->p->module_count;i++) {
             ModuleAst *m=g->p->modules[i];
             for (int j=0;j<m->item_count;j++) {
@@ -3756,6 +3756,7 @@ static bool in_a_box(CG *g,Expr *e) {
 }
 static Value field_expr(CG *g,Expr *e) {
     Value x=deref(g,expr(g,operand(e),NULL));
+    if (is_err_type(x.type)) return err_val();
     Text t=x.type,n=e->method_name?e->method_name:last(path(g,e));
     if (!*n && e->rhs) n=path(g,e->rhs);
     if (!*n) n=fmt(g,"%lld",(long long)e->int_val);
@@ -4311,7 +4312,12 @@ static Text pattern(CG *g,Pattern *p,Value a,bool bindings) {
         if (bindings) let_part(g,p->name,a);
         return "true";
     } else if (p->kind!=PAT_TUPLE) {
-        if (!bindings) error(g,p->span,fmt(g,"invalid variant pattern '%s' for %s",n,t));
+        if (bindings) pattern(g,p,err_val(),true);
+        else {
+            Text note=eq(t,"ClackHttpResponse") && (eq(n,"Ok") || eq(n,"Err")) ? "Use `.status`, `.body` and `.error` directly on the response." : NULL;
+            g->failed=true;
+            if (g->diags) diag_add(g->diags,DIAG_ERROR,"CL6001",p->span,fmt(g,"invalid variant pattern '%s' for %s",n,t),note);
+        }
         return "false";
     }
     if (p->sub_count && !member && !v && (!generic(t,"Tuple") || !arg(g,t,p->sub_count-1) || arg(g,t,p->sub_count))) {

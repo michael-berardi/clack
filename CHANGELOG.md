@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.10.11 (2026-12-29)
+
+### Added
+- **`std::http::sse_headers(stream)`:** returns captured SSE response headers as lowercase-keyed JSON (`"{}"` on closed/invalid handles) across both POSIX and Windows HTTP runtimes, with UTF-8 sanitization so malformed header bytes never corrupt JSON parsing.
+
+### Fixed
+- **Inferred-owner use-after-drop (`CL4003`):** dropping an inferred owning local (`std::env::args()`, cloned elements, `Json`, `ClackHttpResponse` / `ClackCmdOutput` string fields) via `drop`, `mem::drop`, `std::mem::drop`, or `core::mem::drop` now consistently rejects subsequent use with `CL4003`, while scalar copies (`status`, `code`, `ok`) remain Copy across all four spellings.
+- **SSE idle read timeout:** `std::http::sse_next` now uses `poll()` / `WSAPoll()` with an explicit idle timeout instead of blocking indefinitely on silent/half-open streams.
+- **Stage-0 compiler build (`build.sh`):** uses atomic rename for output binary swap and clean temporary staging so concurrent invocations cannot hit partial binaries or macOS code-signature kills.
+- **Diagnostics (`tests/trust/test_mistakes.sh`):** added regressions for qualified `drop`, shadowed local `drop`, inferred-owner use-after-drop, and non-UTF-8 HTTP/SSE response header sanitization.
+
 ## v0.10.10 (2026-12-28)
 
 ### Changed

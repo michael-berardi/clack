@@ -125,4 +125,6 @@ A JSON body is text with a `Content-Type` header, or use `http::post_json`. An u
 
 `error_kind` is empty, `status` (400 or higher), `timeout` (also while connecting), `connect`, `tls`, `redirect`, `protocol`, `too_large`, `cancelled`, `invalid` or `other`.
 
+For an event stream, `http::sse_headers(stream)` returns the response headers as JSON with lowercase keys, as in `response.headers`. Read it before `http::sse_close`, including when `sse_next` returns `None` without an event (for example, a 429 with `Retry-After`). It returns `"{}"` before headers arrive, for a closed or invalid stream, or if the header block or its JSON exceeds 64 KiB.
+
 Not there: compressed responses (none are asked for, and one that comes anyway is given as it is), multipart uploads, reading a response body piece by piece (use `save_to`, or `sse_open` for event streams), cookies, and a client that keeps connections open between requests.

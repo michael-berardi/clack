@@ -32,6 +32,13 @@ wrong 1 'expected 1, got 0' 'std::io::read_stdin()' <<< 'fn main() { let s = std
 wrong 1 "'std::time::yesterday' is not in Clack's library" '`std::time` has `unix_secs`, `unix_ms`, `monotonic_ns`, `sleep_ms`.' <<< 'fn main() { let t = std::time::yesterday(); }'
 wrong 1 'Did you mean `fs::write`?' <<< 'fn main() { std::fs::write_file("a", "b"); }'
 
+# Invalid variants poison their bindings, including field and method chains, not the other arms.
+wrong 2 "invalid variant pattern 'Ok' for ClackHttpResponse" "invalid variant pattern 'Err' for ClackHttpResponse" 'Use `.status`, `.body` and `.error` directly' <<< 'fn f() { match std::http::get("") { Ok(r) => println!("{} {}", r.status, r.body.len()), Err(e) => println!("{}", e) } } fn main() {}'
+quiet <<< 'fn f() { let r = std::http::get(""); println!("{} {} {}", r.status, r.body.len(), r.error); } fn main() {}'
+
+wrong 2 "invalid variant pattern 'Bogus' for i64" '`i64` has no method `bad_method`' <<< 'fn main() { match 3 { Bogus(x) => println!("{}", x.body.len()), _ => { let a = 1i64; println!("{}", a.bad_method()); } } }'
+wrong 1 'expected 1, got 0' <<< 'fn main() { std::http::sse_headers(); }'
+
 # Lists that `flatten` cannot take apart; those that it can.
 wrong 1 'error[CL3003]: `flatten` has nothing to take apart in a `Vec<String>`' "Clack's built-in std::fs::read_dir" <<< 'fn main() { for e in std::fs::read_dir(".").unwrap().flatten() { println!("{}", e); } }'
 wrong 1 'error[CL3003]: `flatten`' <<< 'fn main() { let d = std::fs::read_dir(".").unwrap(); for e in d.flatten() { println!("{}", e); } }'

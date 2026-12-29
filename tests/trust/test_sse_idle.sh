@@ -15,6 +15,8 @@ class SSEHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
+        if self.path == "/oversize":
+            self.send_header("X-Large", "a" * 65536)
         self.end_headers()
         if self.path == "/active":
             for i in range(6):
@@ -66,7 +68,10 @@ fn main() {{
     let mut n2 = 0;
     while true {{
         match std::http::sse_next(s2) {{
-            Some(_) => {{ n2 = n2 + 1; }}
+            Some(_) => {{
+                assert!(std::http::sse_headers(s2).contains("text/event-stream"));
+                n2 = n2 + 1;
+            }}
             None => {{ break; }}
         }}
     }}
@@ -106,6 +111,12 @@ fn main() {{
     assert_eq!(n4, 1);
     assert!(elapsed4_ms >= 200 && elapsed4_ms < 500, "unexpected elapsed4_ms={{}}", elapsed4_ms);
     assert!(err4.contains("Timeout") || err4.contains("timed out"), "unexpected err4={{}}", err4);
+
+    let large = std::http::sse_open("POST", "http://127.0.0.1:{port}/oversize", "{{}}", "", 5000);
+    assert!(std::http::sse_next(large).is_none());
+    assert_eq!(std::http::sse_status(large), 200);
+    assert_eq!(std::http::sse_headers(large), "{{}}");
+    std::http::sse_close(large);
 
     println!("sse_idle_ok elapsed_ms={{}} late_ms={{}}", elapsed_ms, elapsed4_ms);
 }}

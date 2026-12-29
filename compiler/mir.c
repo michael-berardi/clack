@@ -144,7 +144,7 @@ static void branch(Lower *l,int cond,Expr *e,int yes,int no) {
     b->cond_expr=e; b->target_true=yes; b->target_false=no;
 }
 /* ---- can a value of this type hold a reference? ---- */
-static bool type_refs(const SemaProgram *s,TypeExpr *t,Seen *seen);
+static bool type_refs(const SemaProgram *s,const TypeExpr *t,Seen *seen);
 static const char LIBRARY[]="of the library";  /* see `hole` */
 /* What was found for the types of this program, by name: a checker asks the same question for every loan of every place. */
 typedef struct { const char *name; signed char refs,levels,cells; } Known;
@@ -197,7 +197,7 @@ static bool named_refs_of(const SemaProgram *s,const char *name,Seen *seen) {
         }
     return false;
 }
-static bool type_refs(const SemaProgram *s,TypeExpr *t,Seen *seen) {
+static bool type_refs(const SemaProgram *s,const TypeExpr *t,Seen *seen) {
     static const char *const container[]={"Vec","Map","Option","Result",NULL};
     if (!t || (seen->mut && t->kind==TY_INFER && t->name==LIBRARY)) return false;
     if (t->kind==TY_REF && seen->own) return t->is_mut;
@@ -235,7 +235,7 @@ static bool celled(const SemaProgram *s,const TypeExpr *t,int steps) {
 }
 /* Whether a value of this type is or holds a `&mut`, so that there may be only one of it: 1 yes, 0 no, -1 not known. A `&` can be
  * copied whatever it refers to. */
-static int only_one(const SemaProgram *s,TypeExpr *t) {
+static int only_one(const SemaProgram *s,const TypeExpr *t) {
     Seen sure={.n=0,.mut=true,.own=true,.sure=true},may={.n=0,.mut=true,.own=true};
     return t && type_refs(s,t,&sure)?1:t && !type_refs(s,t,&may)?0:-1;
 }
@@ -337,7 +337,7 @@ static TypeExpr *or_unsaid(Lower *l,TypeExpr *t) { return t?t:new_type(l,TY_INFE
 /* A library function that gives a `String`, or an `Option` or `Result` of one: a hole of the library as before, with that `String` in its
  * args. It is carried only as far as the value itself goes; a part of it, or a `&` to it, is a plain hole again. */
 static bool own_text(const TypeExpr *t) { return t && t->kind==TY_INFER && t->name==LIBRARY && t->arg_count; }
-static TypeExpr *plain_hole(Lower *l,TypeExpr *t) { return own_text(t) || (t && t->handed_out)?new_type(l,TY_INFER,LIBRARY,NULL):t; }
+static TypeExpr *plain_hole(Lower *l,TypeExpr *t) { return own_text(t) || (t && (t->handed_out || t->library_owner))?new_type(l,TY_INFER,LIBRARY,NULL):t; }
 /* The `String` itself, once it is out of what the function gave: parts are cut from it as from any other. */
 static TypeExpr *text_out(Lower *l) { TypeExpr *t=new_type(l,TY_NAMED,"String",NULL); t->handed_out=true; return t; }
 /* Whether such a `String` is in a value of this type, as in the `Vec<String>` that `args()` gives. */
@@ -406,7 +406,7 @@ static bool complete(TypeExpr *t) {
 }
 /* Whether a value of this type is copied, not moved: 1 or 0, and -1 where that is not known. */
 static int number_width(const char *t);
-static int copied(Lower *l,TypeExpr *t) {
+static int copied(Lower *l,const TypeExpr *t) {
     if (!t || t->kind==TY_INFER || eq(t->name,"_")) return -1;
     if (t->kind==TY_REF) return !t->is_mut;
     if (t->kind==TY_ARRAY) return copied(l,t->inner);
@@ -561,6 +561,7 @@ static TypeExpr *field_type(Lower *l,TypeExpr *t,const char *field) {
     }
     if (t && t->kind==TY_NAMED) {
         if (clack_named(&l->s->types,t->name)>=0) return NULL;
+        if (clack_library_text_field(t,field)) return text_out(l);
         return new_type(l,TY_INFER,LIBRARY,NULL);
     }
     return NULL;
@@ -623,6 +624,7 @@ static TypeExpr *library_result(Lower *l,TypeExpr *on,const char *n) {
     if (of->kind==TY_NAMED && eq(of->name,"String")) for (int i=0;made[i];i++) if (eq(n,made[i])) return text_out(l);
     if (of->handed_out && on==of && ((!strncmp(n,"unwrap",6) && !eq(n,"unwrap_err")) || eq(n,"expect"))) return text_out(l);  /* `current_dir()` is the text already */
     if (own_text(of)) return on==of && ((!strncmp(n,"unwrap",6) && !eq(n,"unwrap_err")) || eq(n,"expect"))?text_out(l):plain_hole(l,of);
+    if (of->library_owner && !eq(n,"clone") && !consumes(n)) return plain_hole(l,of);
     if (hole(of,LIBRARY) || (eq(of->name,"Json") && (eq(n,"get") || eq(n,"at") || !strncmp(n,"unwrap",6) || eq(n,"expect")))) return of;
     if (eq(of->name,"Vec") && (eq(n,"remove") || eq(n,"swap_remove"))) return element_type(l,of);
     if (eq(of->name,"Vec") && (eq(n,"join") || eq(n,"concat"))) { TypeExpr *one=behind_refs(element_type(l,of)); if (one && one->kind==TY_NAMED && (eq(one->name,"String") || eq(one->name,"str"))) return new_type(l,TY_NAMED,"String",NULL); }
@@ -760,7 +762,7 @@ static bool copies_a_ref(Lower *l,const TypeExpr *t,bool *ref) {
     if (!t) return false;
     if (t->kind==TY_REF) { *ref=true; return !t->is_mut; }
     if (t->kind==TY_ARRAY) return copies_a_ref(l,t->inner,ref);
-    if (t->kind!=TY_TUPLE && !((eq(t->name,"Option") || eq(t->name,"Result")) && t->arg_count)) return copied(l,(TypeExpr *)t)==1;
+    if (t->kind!=TY_TUPLE && !((eq(t->name,"Option") || eq(t->name,"Result")) && t->arg_count)) return copied(l,t)==1;
     for (int i=0;i<t->arg_count;i++) if (!copies_a_ref(l,t->args[i],ref)) return false;
     return true;
 }
@@ -2190,7 +2192,15 @@ static bool looked_at(const Expr *e) {
     while (e && e->kind==EXPR_METHOD_CALL && one_of_these(e->method_name,out)) e=e->callee?e->callee:e->lhs;
     return e && e->kind==EXPR_METHOD_CALL && eq(e->method_name,"as_str") && !e->arg_count;
 }
-static bool last_is_drop(const Expr *f,const char *n) { return eq(n,"drop") && (!f || f->path_len<2 || eq(f->path_segs[f->path_len-2],"mem")); }
+/* A library value may be copied between names but still owns storage that drop releases.
+ * A view into a list, even inside an Option, does not own the underlying text. */
+static bool drop_owner(const TypeExpr *t) {
+    if (!t || t->kind==TY_REF || t->in_list) return false;
+    if (t->library_owner || own_text(t) || t->handed_out || eq(t->name,"Json")) return true;
+    if (t->kind==TY_NAMED && (eq(t->name,"Option") || eq(t->name,"Result") || eq(t->name,"Vec")))
+        for (int i=0;i<t->arg_count;i++) if (drop_owner(t->args[i])) return true;
+    return false;
+}
 static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     bool method=e->kind==EXPR_METHOD_CALL;
     Expr *target=e->callee?e->callee:e->lhs;
@@ -2250,7 +2260,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     if (!known && !method && !path) NAMED(i,l->s->externs,n) foreign=l->s->all_extern_fns[i];
     if (method && !own && !library) { int i=next_called(l,said(l,target),n,-1); if (i>=0) maybe=l->s->all_fns[i]; }
     /* What the library does not keep it only looks at, so a `&mut` with a name is lent to it. */
-    bool looks=method?library:e->kind==EXPR_CALL && !known && !foreign && !constructor(l,e,n) && !(eq(n,"drop") && !path);
+    bool looks=method?library:e->kind==EXPR_CALL && !known && !foreign && !constructor(l,e,n);
     int held=-1;  /* the list the receiver is in, until the arguments are there */
     bool given_up=false,unsure=false;  /* the receiver, for good; whether that is behind a reference and perhaps holds a `&mut` */
     Expr *seen=method?NULL:lent_later(l,e); int looked=-1;
@@ -2300,6 +2310,7 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
                 args[i]=lower(l,ref);
             } else args[i]=lower(l,arg);
         }
+        else if (e->intrinsic_drop) args[i]=lower_value(l,arg,NULL);
         else {
             Item *f=known?known:foreign?foreign:maybe;
             TypeExpr *into=f && !f->generic_count && i<f->param_count?f->params[i].type:known?NULL:kept_type(l,e,n,target,i-(int)method,want);
@@ -2363,9 +2374,14 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     if (!method && constructor(l,e,n)) wrap_linear(l,dst,args,count);
     MirInst *call=emit(l,ffi?MIR_FFI_CALL:MIR_CALL,dst,-1,-1,e);
     call->int_val=count; call->str_val=n;
-    if (!method && !known && !made_by && count==1 && args[0]>=0 && last_is_drop(target,n)) {  /* what the library gave goes by the name of a copy, and ends here all the same */
+    if (e->intrinsic_drop && args[0]>=0) {  /* what the library gave goes by the name of a copy, and ends here all the same */
         int root=place_root(l,e->args[0],&through); const TypeExpr *t=full_type(l,args[0]);
-        if (root>=0 && !through && l->f->locals[root].is_copy && (hole(t,LIBRARY) || carries(t))) emit(l,MIR_NOP,-1,root,-1,e)->str_val="dropped";
+        if (root>=0 && !through && l->f->locals[root].is_copy) {
+            bool moves=e->args[0]->kind==EXPR_IDENT && !is_ref(l,root) && drop_owner(t);
+            if (moves || hole(t,LIBRARY) || carries(t)) {
+                MirInst *end=emit(l,MIR_NOP,-1,root,-1,e); end->str_val="dropped"; end->int_val=moves;
+            }
+        }
     }
     if (library && unsure && !l->f->ast_item->generic_count) {  /* seen by what the result holds */
         MirInst *out=emit(l,MIR_NOP,-1,-1,dst,e); out->str_val="take"; out->int_val=HELD_FAST;
@@ -2375,6 +2391,11 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
     else if (method && library) {
         TypeExpr *r=library_result(l,full_type(l,args[0]),n);
         if ((own_text(full_type(l,args[0])) || (r && r->handed_out)) && !strncmp(n,"unwrap_or",9) && count>1) { const TypeExpr *t=full_type(l,args[1]); if (!own_text(t) && !(t && t->kind==TY_NAMED && eq(t->name,"String"))) r=new_type(l,TY_INFER,LIBRARY,NULL); }  /* what it gives instead may be a `&` */
+        /* Specialization lowers `&String` to `&str`. A clone of the String owns its text, unlike a copy of a `&str`. */
+        if (eq(n,"clone") && r && r->kind==TY_NAMED && eq(r->name,"str")) {
+            const TypeExpr *own=found_out(e->known);
+            if (own && own->kind==TY_NAMED && eq(own->name,"String")) r=text_out(l);
+        }
         const TypeExpr *said=(!r || (hole(r,LIBRARY) && !r->text)) && !looked_at(e)?found_out(e->known):NULL;
         if (said && said->kind==TY_NAMED && eq(said->name,"String")) r=new_type(l,TY_NAMED,"String",NULL);  /* `s.to_uppercase()`: a text of its own, that parts are cut from */
         if (e->wants_place && e->lends==LENDS_PLACE && r && eq(r->name,"Option") && r->arg_count && r->args[0]->kind!=TY_REF) r=container_of(l,"Option",new_type(l,TY_REF,NULL,r->args[0]),NULL);
@@ -2406,8 +2427,11 @@ static int lower_call(Lower *l,Expr *e,TypeExpr *want) {
         /* Only a Json matters: it is changed through a `&` as well. Of the rest it is enough that there is no reference in it, and none
          * can be put into a `String`. */
         if (r && (((eq(r->name,"Option") || eq(r->name,"Result")) && r->arg_count && eq(r->args[0]->name,"String")))) { other->args=arena_alloc(l->a,sizeof(*other->args)); other->args[0]=new_type(l,TY_NAMED,"String",NULL); other->arg_count=1; }
+        other->library_owner=r && copied(l,r)==0;
         TypeExpr *texts=r && r->arg_count && (eq(r->name,"Vec") || (r->args[0]->kind==TY_NAMED && eq(r->args[0]->name,"Vec")))?texts_out(l,r):NULL;  /* what is taken out of the list is a text like any other */
-        if (texts) r=texts;
+        /* Keep the runtime struct name even without generic inference: field_type needs it. */
+        if (eq(t,"ClackHttpResponse") || eq(t,"ClackCmdOutput")) { r=new_type(l,TY_NAMED,t,NULL); r->library_owner=true; }
+        else if (texts) r=texts;
         else if (r && r->arg_count && eq(r->args[0]->name,"Json")) r=container_of(l,r->name,r->args[0],r->arg_count>1?other:NULL);
         else if (!r || (!eq(r->name,"Json") && !eq(r->name,"String") && (!number_width(r->name) || *r->name=='f') && !eq(r->name,"bool"))) r=other;  /* a handle of a mutex is a number; a decimal one is as wide as is wanted */
         if (r && r!=other && !texts && eq(r->name,"String")) r=text_out(l);
@@ -2743,7 +2767,16 @@ static int lower_any(Lower *l,Expr *e) {
         if (op!=MIR_UNOP && !cut && x>=0 && l->f->locals[x].lent_text) result=of;
         else if (op!=MIR_UNOP) { result=new_type(l,TY_REF,NULL,or_unsaid(l,of)); result->is_mut=e->is_mut_ref; }
         else if (dereference(e)) { result=of && of->kind==TY_REF && !text_taken(e,of)?of->inner:of; if (result==of && of && of->raw && !l->d->error_count) clack_no_star(l->d,e); }
-        else if (e->kind==EXPR_FIELD) result=field_type(l,of,name(e));
+        else if (e->kind==EXPR_FIELD) {
+            result=field_type(l,of,name(e));
+            if (hole(result,LIBRARY) && !result->text && !result->library_owner) {
+                const TypeExpr *said=found_out(e->known);
+                if (said && said->kind==TY_NAMED && eq(said->name,"String")) result=text_out(l);
+                else if (said && copied(l,said)==0) { result=new_type(l,TY_INFER,LIBRARY,NULL); result->library_owner=true; }
+                else if (e->resolved_type && eq(e->resolved_type,"String")) result=text_out(l);
+                else if (e->resolved_type && (!strncmp(e->resolved_type,"Vec<",4) || !strncmp(e->resolved_type,"HashMap<",8) || !strncmp(e->resolved_type,"BTreeMap<",9) || eq(e->resolved_type,"Json"))) { result=new_type(l,TY_INFER,LIBRARY,NULL); result->library_owner=true; }
+            }
+        }
         else if (e->kind==EXPR_TRY && (of=behind_refs(of)) && of->kind==TY_NAMED && of->arg_count && (eq(of->name,"Option") || eq(of->name,"Result"))) result=of->args[0];
         else if (e->kind==EXPR_CAST) result=e->cast_type && e->cast_type->kind==TY_REF && complete(e->cast_type)?e->cast_type:NULL;
         if (e->kind==EXPR_TRY && of && of->handed_out && of==full_type(l,x)) result=text_out(l);  /* `current_dir()?` */
@@ -3777,7 +3810,11 @@ static void check_block(Borrow *bc,MirBlock *b,Place *p) {
         if (in->op==MIR_NOP && eq(in->str_val,"failed")) { p[x].loans=in->variant?of_variant(bc,p[x].loans,in->variant):0; continue; }
         if (in->op==MIR_NOP && eq(in->str_val,"past")) { if (x>=0 && !lent_directly(bc,p,x)) p[x].loans=0; continue; }
         if (in->op==MIR_NOP && eq(in->str_val,"ended")) { if (x>=0) { if (lent_directly(bc,p,x)) borrow_error(bc,x,in->span,4); p[x].loans=0; } continue; }
-        if (in->op==MIR_NOP && eq(in->str_val,"dropped")) { if (lent_directly(bc,p,x)) borrow_error(bc,x,in->span,3); continue; }
+        if (in->op==MIR_NOP && eq(in->str_val,"dropped")) {
+            if (lent_directly(bc,p,x)) borrow_error(bc,x,in->span,3);
+            else if (in->int_val) p[x]=(Place){.status=MOVED};
+            continue;
+        }
         if (in->op==MIR_NOP && eq(in->str_val,"declared")) { if (x>=0) { p[x]=(Place){.status=UNINIT}; off(bc->held,x); } continue; }
         if (in->op==MIR_NOP && eq(in->str_val,"stopped")) {
             for (int i=(int)in->int_val;i<bc->n;i++) if ((p[i].status==INIT || p[i].status==MIXED) && f->locals[i].is_linear && !emptied(bc,p,i)) { borrow_error(bc,i,in->span,5); break; }

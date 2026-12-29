@@ -8,6 +8,7 @@ fn main() {
     let s = http::sse_open("GET", format!("{}/events", base), "{}", "", 0);
     for _ in 0..3 { println!("{}", http::sse_next(s).unwrap()); }
     println!("status {}", http::sse_status(s));
+    assert!(http::sse_headers(s).contains("text/event-stream"));
     http::sse_close(s);
     println!("closed at once: {}", (time::monotonic_ns() - start) / 1000000 < 5000);
 

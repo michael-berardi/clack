@@ -26,6 +26,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                "type": seen.get("content-type", ""), "extra": seen.get("x-extra", ""),
                                "cookie": seen.get("cookie", ""), "length": seen.get("content-length", "")}).encode()
             self.reply(200, body, [("Content-Type", "application/json"), ("X-Reply", "yes"), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")])
+        elif path == "/rate-limit":
+            self.reply(429, headers=[("X-Label", "caf\xe9"), ("Retry-After", "90")])
         elif path == "/missing":
             self.reply(404, b"nothing here")
         elif path == "/slow":

@@ -564,6 +564,7 @@ static inline bool clack_cut_next(ClackCut *c, ClackString *part) {
 struct ClackVec clack_str_split_parts(ClackString s, ClackString delim);
 struct ClackVec clack_str_lines_parts(ClackString s);
 ClackString clack_str_zero(ClackString s);  /* as it is when there is a zero behind it, else a copy */
+void clack_str_fix_utf8(ClackString *s);
 ClackString clack_str_to_lower(ClackString s);
 ClackString clack_str_to_upper(ClackString s);
 ClackString clack_str_replace(ClackString s, ClackString from, ClackString to);
@@ -992,6 +993,7 @@ int64_t clack_http_sse_open(ClackString method, ClackString url,
                             int64_t timeout_ms);
 bool clack_http_sse_next(int64_t handle, ClackString *out);
 int64_t clack_http_sse_status(int64_t handle);
+ClackString clack_http_sse_headers(int64_t handle);
 ClackString clack_http_sse_error(int64_t handle);
 void clack_http_sse_close(int64_t handle);
 

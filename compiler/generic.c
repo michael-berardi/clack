@@ -1455,9 +1455,24 @@ static void loop_by_next(G *g, Expr *e) {
     e->tail_expr = again;
 }
 /* What the output of a command and an HTTP response have as a text: the runtime's structs, which no program declares. */
-static bool text_in_std(T *t, const char *n) {
-    if (is(t, "ClackCmdOutput")) return eq(n, "stdout") || eq(n, "stderr");
-    return is(t, "ClackHttpResponse") && (eq(n, "body") || eq(n, "headers") || eq(n, "error") || eq(n, "error_kind"));
+static const char *library_field_type(const TypeExpr *t, const char *n) {
+    if (!t || t->kind != TY_NAMED) return NULL;
+    if (eq(t->name, "ClackCmdOutput") || eq(t->name, "CmdOutput") || eq(t->name, "ProcessOutput")) {
+        if (eq(n, "stdout") || eq(n, "stderr") || eq(n, "stdout_str") || eq(n, "stderr_str")) return "String";
+        if (eq(n, "code") || eq(n, "status") || eq(n, "exit_code")) return "i64";
+        if (eq(n, "ok") || eq(n, "success")) return "bool";
+        return NULL;
+    }
+    if (eq(t->name, "ClackHttpResponse") || eq(t->name, "HttpResponse")) {
+        if (eq(n, "body") || eq(n, "headers") || eq(n, "headers_json") || eq(n, "error") || eq(n, "error_kind")) return "String";
+        if (eq(n, "status") || eq(n, "code")) return "i64";
+        if (eq(n, "ok") || eq(n, "success")) return "bool";
+    }
+    return NULL;
+}
+bool clack_library_text_field(const TypeExpr *t, const char *n) {
+    const char *ft = library_field_type(t, n);
+    return ft && eq(ft, "String");
 }
 /* A `Json`, or what is in one: `j.get("a")`, `j["a"]`. */
 static bool in_json(Expr *e) {
@@ -3317,7 +3332,8 @@ static T *infer_any(G *g, Expr *e, T *want) {
         if (b) return b;
         if ((b = base_dereferenced(g, e, a, false))) { if ((b = field_of(g, base_through_boxes(g, e, b), name_of(e)))) return b; }
         if (stand_in(g, plain(a))) error(g, e->span, "CL3007", fmt(g, "nothing is known of the fields of `%s`", shown(g, plain(a))), NULL);
-        if (text_in_std(plain(a), name_of(e))) return named(g, "String", 0, NULL, NULL);
+        const char *lib_ft = library_field_type(plain(a), name_of(e));
+        if (lib_ft) return named(g, lib_ft, 0, NULL, NULL);
         b = open(g, NULL);
         if (is_open(plain(a))) later(g, (Wait){.what = WAIT_FIELD, .of = a, .name = name_of(e), .result = b, .e = e, .at = e->span});
         return b;

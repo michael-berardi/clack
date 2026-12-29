@@ -47,7 +47,7 @@ typedef struct Stream {
     int64_t last_ul;
     bool done;
     int64_t status;
-    ClackString error;
+    ClackString error, headers_json;
     /* Owned request arguments and incremental framing state, worker only. */
     ClackString method, url, headers, body;
     int64_t timeout_ms;
@@ -59,6 +59,7 @@ typedef struct {
     CURL *easy;
     ClackHttpResponse response;
     ClackJson *headers;
+    size_t header_bytes;
     Stream *stream;
     /* Options of http::send. */
     int64_t max_bytes, received;
@@ -134,6 +135,16 @@ static int64_t sse_idle_left_ms(Stream *s) {
     return (rem_ns + 999999LL) / 1000000LL;
 }
 
+/* Bound both the input and its escaped JSON. Never publish a partial header block. */
+#define SSE_HEADER_LIMIT (64 * 1024)
+static ClackString response_headers_json(Transfer *t) {
+    ClackString json = clack_json_stringify(t->headers);
+    clack_json_free(t->headers);
+    t->headers = NULL;
+    if (t->stream && json.len > SSE_HEADER_LIMIT) clack_str_drop(&json);
+    return json;
+}
+
 static size_t receive_header(char *ptr, size_t size, size_t count, void *arg) {
     Transfer *t = arg;
     size_t n = size * count;
@@ -156,14 +167,31 @@ static size_t receive_header(char *ptr, size_t size, size_t count, void *arg) {
         if (t->stream) {
             pthread_mutex_lock(&t->stream->lock);
             t->stream->status = status;
+            clack_str_drop(&t->stream->headers_json);
             pthread_mutex_unlock(&t->stream->lock);
-        } else {
-            clack_json_free(t->headers);
-            t->headers = clack_json_object();
         }
+        clack_json_free(t->headers);
+        t->headers = clack_json_object();
+        t->header_bytes = 0;
         return n;
     }
-    if (t->stream || !t->headers) return n;
+    if (!t->headers) return n;
+    if (t->stream) {
+        if ((n == 2 && !memcmp(ptr, "\r\n", 2)) || (n == 1 && *ptr == '\n')) {
+            /* The stream may never end. Make its headers available before the first event. */
+            ClackString json = response_headers_json(t);
+            pthread_mutex_lock(&t->stream->lock);
+            t->stream->headers_json = json;
+            pthread_mutex_unlock(&t->stream->lock);
+            return n;
+        }
+        if (n > SSE_HEADER_LIMIT - t->header_bytes) {
+            clack_json_free(t->headers);
+            t->headers = NULL;
+            return n;
+        }
+        t->header_bytes += n;
+    }
     char *colon = memchr(ptr, ':', n);
     if (!colon || colon == ptr) return n;
     ClackString key = clack_str_to_lower((ClackString){ptr, (size_t)(colon - ptr), 0});
@@ -171,6 +199,9 @@ static size_t receive_header(char *ptr, size_t size, size_t count, void *arg) {
     while (start < end && (*start == ' ' || *start == '\t')) ++start;
     while (end > start && strchr(" \t\r\n", end[-1])) --end;
     ClackString val = (ClackString){start, (size_t)(end - start), 0};
+    /* HTTP allows opaque bytes, but both header maps promise UTF-8 JSON. */
+    clack_str_fix_utf8(&key);
+    clack_str_fix_utf8(&val);
     ClackJson *prev = clack_json_object_get(t->headers, key);
     if (prev && prev->kind == CLACK_JSON_STR) {
         ClackString joined = clack_str_clone(clack_json_text(prev));
@@ -181,6 +212,7 @@ static size_t receive_header(char *ptr, size_t size, size_t count, void *arg) {
     } else {
         clack_json_object_set(t->headers, key, clack_json_str(val));
     }
+    clack_str_drop(&val);
     clack_str_drop(&key);
     return n;
 }
@@ -620,8 +652,8 @@ done:
     }
     t.response.error = clack_str_from_cstr(error);
     t.response.error_kind = clack_str_from_cstr(kind);
-    t.response.headers_json = t.headers ? clack_json_stringify(t.headers) : clack_str_from_cstr("{}");
-    clack_json_free(t.headers);
+    if (stream) clack_json_free(t.headers);  /* an incomplete header block */
+    else t.response.headers_json = t.headers ? response_headers_json(&t) : clack_str_from_cstr("{}");
     return t.response;
 }
 
@@ -675,7 +707,6 @@ static void *stream_worker(void *arg) {
     clack_str_drop(&s->line);
     clack_str_drop(&s->event);
     clack_str_drop(&s->data);
-    clack_str_drop(&r.headers_json);
     clack_str_drop(&r.error_kind);
     if (r.status >= 400 && r.body.len) {
         clack_str_drop(&r.error);
@@ -803,6 +834,14 @@ int64_t clack_http_sse_status(int64_t handle) {
     return status;
 }
 
+ClackString clack_http_sse_headers(int64_t handle) {
+    Stream *s = stream_lock(handle, false);
+    if (!s) return clack_str_from_cstr("{}");
+    ClackString headers = s->headers_json.len ? clack_str_clone(s->headers_json) : clack_str_from_cstr("{}");
+    pthread_mutex_unlock(&s->lock);
+    return headers;
+}
+
 ClackString clack_http_sse_error(int64_t handle) {
     Stream *s = stream_lock(handle, false);
     if (!s) return clack_str_from_cstr("invalid SSE handle");
@@ -826,6 +865,7 @@ void clack_http_sse_close(int64_t handle) {
         free(node);
     }
     clack_str_drop(&s->error);
+    clack_str_drop(&s->headers_json);
     pthread_cond_destroy(&s->ready);
     pthread_mutex_destroy(&s->lock);
     free(s);

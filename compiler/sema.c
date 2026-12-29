@@ -2094,6 +2094,12 @@ static char *call(Sema *s,Expr *e) {
     bool of_local=false;  /* what a name of this function holds is called, whatever functions there are */
     if (!method && !macro && target && target->kind==EXPR_IDENT && target->path_len<2 && !target->names_item) for (Binding *b=s->env;b && !of_local;b=b->next) of_local=eq(b->name,name);
     Item *f=method?e->of_lists?NULL:e->means && eq(e->means->name,name)?e->means:named_method(s,name,recv,&vague):macro || before || of_local?NULL:named_fn(s,target?target:e,name,true),*ext=NULL;
+    /* Qualified calls may already name a specialization of mem__drop. Decide once, after resolving user functions. */
+    if (e->kind==EXPR_CALL && !of_local && e->arg_count==1) {
+        if (f) e->intrinsic_drop=f->span.file_id==s->library_file && eq(f->source_name?f->source_name:f->name,"mem__drop");
+        else if (eq(name,"drop")) e->intrinsic_drop=!target || target->path_len<2 || eq(target->str_val,"mem::drop") ||
+            eq(target->str_val,"std::mem::drop") || eq(target->str_val,"core::mem::drop");
+    }
     if (f && !method && f->is_method && f->param_count && f->params[0].is_self && e->arg_count==f->param_count && target->path_len>1) {  /* `Type::method(x, ..)` is `x.method(..)` */
         char *owner=target->path_segs[target->path_len-2];
         e->handed_over|=target->handed_over;
