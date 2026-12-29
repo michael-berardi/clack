@@ -31,6 +31,10 @@ clack migrate path/to/file.rs    # Rust/Rattle migration analyzer
 clack add args                   # use a package; also remove, update, install, tree, outdated, search, vendor, publish
 ```
 
+## `std::fs::replace_once`
+
+- `std::fs::replace_once(path, old, new) -> Result<(), String>` atomically replaces one exact occurrence in a file (preserving permissions) and fails cleanly with line numbers if 0 or >1 matches exist.
+
 ## `std::fs::read_dir` has two forms
 
 - Clack's own (the default): `Result<Vec<String>, String>`, the names in the folder.

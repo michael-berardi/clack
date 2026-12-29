@@ -667,6 +667,14 @@ static bool open_number(T *t) {
     return false;
 }
 static void require(G *g, T *of, T *trait, Span at, const char *who);
+static bool has_std_dir(T *t) {
+    t = resolve(t);
+    if (!t) return false;
+    if (t->kind == TY_NAMED && t->name && (eq(t->name, "ReadDir__std") || eq(t->name, "DirEntry__std"))) return true;
+    if (t->inner && has_std_dir(t->inner)) return true;
+    for (int i = 0; i < t->arg_count; ++i) if (has_std_dir(t->args[i])) return true;
+    return false;
+}
 static bool oblige(G *g, T *of, T *trait, Span at, const char *who) {
     of = resolve(of);
     const char *n = last(trait->name);
@@ -690,7 +698,7 @@ static bool oblige(G *g, T *of, T *trait, Span at, const char *who) {
     Sub *s = NULL; Impl *im = NULL;
     Answer a = implements(g, of, trait, &s, &im);
     if (a == NOT_KNOWN) return false;
-    if (a == NO) { error(g, at, "CL3003", fmt(g, "`%s` does not implement `%s`", shown(g, of), shown(g, trait)), who ? fmt(g, "`%s` asks for it", who) : NULL); return true; }
+    if (a == NO) { const char *dir = has_std_dir(of) ? clack_std_dir_hint("DirEntry__std") : NULL; error(g, at, "CL3003", fmt(g, "`%s` does not implement `%s`", shown(g, of), shown(g, trait)), dir ? dir : who ? fmt(g, "`%s` asks for it", who) : NULL); return true; }
     for (int i = 0; i < trait->arg_count; ++i) if (trait->args[i]->kind == TY_BIND) {
         T *have = project(g, of, trait->args[i]->name, trait, at);
         if (!try_unify(g, have, trait->args[i]->inner)) error(g, at, "CL3003", fmt(g, "type mismatch: expected %s, found %s", shown(g, trait->args[i]), shown(g, have)), who);

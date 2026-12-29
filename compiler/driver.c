@@ -574,7 +574,7 @@ static bool analyze_as_written(Build *b) {
     int id = sourceset_load(&b->ss, path);
     if (id < 0) { complain("cannot read source", path); return false; }
     SourceFile *root = &b->ss.files[id];
-    if (b->req->eval_source) root->shown = "<eval>";
+    if (b->req->eval_source) { root->shown = "<eval>"; root->from_eval_arg = b->req->eval_from_arg; }
     bool rust = root->is_rust_dialect || eq(extension(path), ".rs");
     TokenList tokens = {0};
     if (!clack_lex_file(a, &b->ss, id, rust, &tokens, &b->diags)) { clack_token_list_free(&tokens); return false; }
@@ -2497,7 +2497,8 @@ int clack_cmd_eval(const BuildRequest *req, const char *code) {
     clack_cas_root(cas_root, sizeof(cas_root));
     if (!*cas_root) return complain("missing cache root", "set CLACK_CACHE_DIR");
     StrBuf input = {0}, src = {0};
-    if (eq(code, "-")) {
+    bool from_arg = !eq(code, "-");
+    if (!from_arg) {
         if (!clack_read_stream(stdin, &input)) {
             sb_free(&input);
             return complain("cannot read eval source from stdin", strerror(errno));
@@ -2529,6 +2530,7 @@ int clack_cmd_eval(const BuildRequest *req, const char *code) {
     BuildRequest r = *req;
     r.input_path = script_path;
     r.eval_source = src.data;
+    r.eval_from_arg = from_arg;
     int rc = run_impl(&r, false, false);
     sb_free(&src);
     return rc;

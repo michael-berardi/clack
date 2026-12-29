@@ -1057,7 +1057,7 @@ static bool can_wait(CG *g,Expr *e);
 static void mark_sides(Expr *e);
 static Value argument(CG *g,Expr *e,Text t);
 static Value format_args(CG *g,Expr *e,int start,Text onto);
-static void refused(CG *g,Value x,Expr *e,bool err,Value *msg,Expr *late);
+static void refused(CG *g,Value x,Expr *e,bool err,Value *msg,Expr *late,Text fallback);
 static Value unwrapped(CG *g,Value x,Expr *e,bool err);
 /* `x.unwrap()`, `x.unwrap_err()` and `x.expect(..)`, as the program has them. */
 static Value unwrap_call(CG *g,Value x,Expr *e,bool err) {
@@ -1072,7 +1072,7 @@ static Value unwrapped(CG *g,Value x,Expr *e,bool err) {
         return x;
     }
     bool waits=!said || can_wait(g,said); Value msg=waits?unit():argument(g,said,NULL);
-    refused(g,x,e,err,waits?NULL:&msg,waits?said:NULL);
+    refused(g,x,e,err,waits?NULL:&msg,waits?said:NULL,NULL);
     Text t=arg(g,x.type,err?1:0);
     Value payload=empty(t)?unit():owned_by(x,val(t,fmt(g,"%s.%s",x.code,opt?"val":(err?"err":"ok"))));
     payload.movable=x.movable && managed(g,t);
@@ -1920,7 +1920,7 @@ static const Builtin builtins[]={
     {"io::read_line","clack_io_read_line","Option<String>",ENV_OUT},
     {"fs::read_to_string","clack_fs_read_to_string","Result<String,String>",READ_OUT},
     {"fs::read_bytes","clack_fs_read_bytes","Result<Vec<u8>,String>",READ_OUT},
-    FS_WRITE(write,write_str),FS_WRITE(write_str,write_str),FS_WRITE(write_atomic,write_atomic),FS_WRITE(append,append_str),FS_WRITE(append_str,append_str),
+    FS_WRITE(write,write_str),FS_WRITE(write_str,write_str),FS_WRITE(write_atomic,write_atomic),FS_WRITE(replace_once,replace_once),FS_WRITE(append,append_str),FS_WRITE(append_str,append_str),
     FS_WRITE(create_dir_all,create_dir_all),FS_WRITE(remove_file,remove_file),FS_WRITE(remove_dir_all,remove_dir_all),
     FS_WRITE(copy,copy_file),FS_WRITE(rename,rename),
     RT(fs,exists,"bool"),RT(fs,is_file,"bool"),RT(fs,is_dir,"bool"),RT(fs,is_symlink,"bool"),RT(fs,file_size,"i64"),RT(fs,canonicalize,"String"),
@@ -2053,7 +2053,7 @@ static const struct { Text of,take; } library_takes[]={
         "tanh:0 exp:0 exp2:0 ln:0 log2:0 log10:0 is_nan:0 is_finite:0 is_infinite:0 min:1 max:1 powi:1 powf:1 atan2:1 hypot:1 copysign:1 "
         "clamp:2 mul_add:2"},
     {"io::","read_stdin:0 print:1 println:1 eprintln:1 eprint:1 flush:0 is_tty:0 read_line:0 stdout_is_tty:0 stderr_is_tty:0"},
-    {"fs::","read_to_string:1 read_bytes:1 write:2 write_str:2 write_atomic:2 append:2 append_str:2 create_dir_all:1 remove_file:1 "
+    {"fs::","read_to_string:1 read_bytes:1 write:2 write_str:2 write_atomic:2 replace_once:3 append:2 append_str:2 create_dir_all:1 remove_file:1 "
         "remove_dir_all:1 copy:2 rename:2 exists:1 is_file:1 is_dir:1 is_symlink:1 file_size:1 canonicalize:1 mmap_open:1 mmap_len:1 "
         "mmap_read_bytes:3 mmap_read_f32:3 mmap_read_f16_as_f32:3 mmap_read_bf16_as_f32:3 mmap_advise:2 mmap_lock:1 mmap_close:1 "
         "read_dir:1 read_dir_names:1"},
@@ -7411,7 +7411,7 @@ static Value try_expr(CG *g,Expr *e) {
             else if (string(arg(g,g->ret,1))) line(g,"%s.err = CLACK_STR(\"expected Some\", 13);",fail.code);
         }
         do_return(g,fail);
-    } else if (!opt) refused(g,x,e,false,NULL,NULL);  /* says what the error is */
+    } else if (!opt) refused(g,x,e,false,NULL,NULL,"CLACK_ON_TRY");  /* says what the error is */
     else line(g,"clack_panic(\"propagation outside Option or Result\", %s);",loc(g,e));
     leave(g,mark); g->dead=dead; g->lends_from=from;
     g->indent--; line(g,"}");

@@ -47,7 +47,7 @@ for t in std methods; do sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$
 for s in "${SRCS[@]}"; do
   [ "$s" = embed ] && continue
   # What waits for the network, a disk or another program gains nothing from being fast, so it is kept small.
-  small=(); case "$s" in package|fetch|benchrun|fix|wasm|jsonrpc|lsp_names) small=(-Os);; esac
+  small=(); case "$s" in diag|package|fetch|benchrun|fix|wasm|jsonrpc|lsp|lsp_ask|lsp_look|lsp_names|lsp_tree) small=(-Os);; esac
   "$CC" $CFLAGS ${small[@]+"${small[@]}"} -DCLACK_ROOT_DIR="\"$ROOT\"" -I"$ROOT/compiler" -I"$ROOT/runtime" -I"$OBJ" -c "$ROOT/compiler/$s.c" -o "$OBJ/$s.o" & pids+=($!)
 done
 finish

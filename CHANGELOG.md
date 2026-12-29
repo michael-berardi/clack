@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.10.12 (2026-12-29)
+
+### Added
+- **`std::fs::replace_once(path, old, new)`:** atomically replaces one exact occurrence in a file while preserving POSIX file permissions, returning actionable errors with line numbers when 0 (including nearest first-line hint) or multiple matches exist.
+
+### Fixed
+- **Stdout ordering before `eprint!`/`eprintln!` and panics (`runtime/clack_rt.c`):** flush `stdout` safely (respecting the `ftrylockfile` guard on POSIX) before writing to `stderr`, panicking, or exiting on fatal errors so captured `2>&1` output never prints stderr or panic lines ahead of earlier `println!` text.
+- **`clack -e` shell-quote diagnostics (`compiler/driver.c`, `compiler/diag.c`):** syntax and undefined-name errors (`CL1001`, `CL2001`, `CL3005`, `CL3009`) on inline `clack -e '...'` arguments now suggest `clack -e - <<'CL'` when shell quoting may have stripped quotes or escapes.
+- **Rust std `DirEntry` / `ReadDir` trait-bound diagnostics (`compiler/codegen_c.c`, `compiler/generic.c`):** `CL3003` trait-bound errors (such as `AsRef<OsStr>` on `Result<DirEntry, Error>`) now attach the `std::fs::read_dir_names(...)` hint.
+- **`?` error message in `clack -e` and `fn main()` (`compiler/codegen_c.c`, `compiler/messages.h`, `runtime/clack_rt.h`):** propagating an `Err` with `?` outside a `Result`-returning function now panics with ``operator `?` on an `Err` value`` instead of misleadingly naming `Result::unwrap()`.
+- **Raw string early-end diagnostics (`compiler/lexer.c`):** broaden trailing-character detection (`#`, `$`, `@`, `` ` ``, `~`) after `"#` and clarify the primary `CL1001` message when a raw string likely ended early.
+
 ## v0.10.11 (2026-12-29)
 
 ### Added

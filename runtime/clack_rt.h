@@ -154,6 +154,7 @@ CLACK_NORETURN void clack_panic_unit(const char *what, size_t n, const char *fil
 /* What `unwrap` and `unwrap_err` say, and how long that is. */
 #define CLACK_ON_ERR "called `Result::unwrap()` on an `Err` value", 43
 #define CLACK_ON_OK "called `Result::unwrap_err()` on an `Ok` value", 46
+#define CLACK_ON_TRY "operator `?` on an `Err` value", 30
 #if defined(__GNUC__) || defined(__clang__)
   #define CLACK_APART static __attribute__((cold, noinline))  /* only for a panic: never in the way of its callers */
 #else
@@ -875,6 +876,7 @@ bool clack_fs_read_to_string(ClackString path, ClackString *out, ClackString *er
 bool clack_fs_read_bytes(ClackString path, ClackVec *out, ClackString *err_out);
 bool clack_fs_write_str(ClackString path, ClackString content, ClackString *err_out);
 bool clack_fs_write_atomic(ClackString path, ClackString content, ClackString *err_out);
+bool clack_fs_replace_once(ClackString path, ClackString old_text, ClackString new_text, ClackString *err_out);
 bool clack_fs_append_str(ClackString path, ClackString content, ClackString *err_out);
 bool clack_fs_exists(ClackString path);
 bool clack_fs_is_dir(ClackString path);

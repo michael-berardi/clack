@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CLACK_VERSION "0.10.11"
+#define CLACK_VERSION "0.10.12"
 #define CLACK_SCHEMA_VERSION "1.0.0"
 
 /* ---- Arena Allocator ---- */
@@ -84,6 +84,7 @@ typedef struct SourceFile {
     char sha256[65];
     bool is_rust_dialect;
     bool in_memory;          /* out of a package: there is no file of its own */
+    bool from_eval_arg;      /* passed as `clack -e '...'` on argv rather than stdin `-` */
     bool included;           /* by an `include!`, which stands at `within`: what is in it is in that file, too */
     struct { int file_id; uint32_t start; } within;
 } SourceFile;
@@ -1232,6 +1233,7 @@ typedef struct BuildRequest {
     const char *input_path;      /* .cl/.rt/.rs file or project directory */
     const char *output_path;     /* explicit -o path or NULL */
     const char *eval_source;     /* materialize input_path while protected by the cache lock */
+    bool eval_from_arg;          /* true for `clack -e '...'`, false for `clack -e -` */
     const char *target;          /* e.g. aarch64-apple-darwin, x86_64-unknown-linux-gnu */
     const char *crate_type;      /* bin | staticlib | cdylib */
     const char *evidence_path;   /* --emit-evidence path */

@@ -89,7 +89,7 @@ static Text sides_fail(CG *g,Text l,Text r) {
 /* The message that was given, as `text, length` in C. */
 static Text said_as(CG *g,Value msg) { msg=deref(g,msg); return fmt(g,"%s.data, %s.len",msg.code,msg.code); }
 /* The value was not what `unwrap` and its like take out of x. `msg`: the argument of `expect`, or that of it which is worked out only here. */
-static void refused(CG *g,Value x,Expr *e,bool err,Value *msg,Expr *late) {
+static void refused(CG *g,Value x,Expr *e,bool err,Value *msg,Expr *late,Text fallback) {
     bool opt=option(x.type); Text is=fmt(g,"%s.%s",x.code,opt?"is_some":"is_ok"),where=loc(g,e);
     if (opt && !msg && !late) { line(g,"if (CLACK_UNLIKELY(!%s)) clack_panic_none(%s);",is,where); return; }
     Text t=opt?NULL:canon(g,arg(g,x.type,err?0:1)); Value v=opt?unit():deref(g,val(t,fmt(g,"%s.%s",x.code,err?"ok":"err")));
@@ -100,7 +100,7 @@ static void refused(CG *g,Value x,Expr *e,bool err,Value *msg,Expr *late) {
     else { line(g,"if (CLACK_UNLIKELY(%s%s)) {",err?"":"!",is); }
     g->indent++;
     Drop *mark=g->drops; Value now=late?reading(g,late,NULL,true):msg?*msg:unit();
-    Text what=said?said:late || msg?said_as(g,now):err?"CLACK_ON_OK":"CLACK_ON_ERR";
+    Text what=said?said:late || msg?said_as(g,now):fallback?fallback:err?"CLACK_ON_OK":"CLACK_ON_ERR";
     if (none) line(g,"clack_panic_unit(%s, %s);",what,where);
     else if (shown) line(g,"%s(%s, %s, %s);",fails_with(g,v.type),v.code,what,where);
     else line(g,"clack_panic_len(%s, %s);",what,where);

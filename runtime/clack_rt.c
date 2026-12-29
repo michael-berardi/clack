@@ -234,11 +234,16 @@ void clack_panic(const char *msg, const char *file, int line) {
 
 /* What was printed before is seen. Not if a thread is busy printing: this one may be it. A panic is no crash: the program ends with 134, as after
  * abort(), but the system does not write a crash report about it. abort() is for who asks for it, or listens for SIGABRT. */
-static CLACK_NORETURN void stop_here(void) {
+static void flush_stdout_safe(void) {
 #ifdef _WIN32
     fflush(stdout);  /* there is no asking; a thread that prints is done soon */
 #elif !defined(__wasm__)
     if (!ftrylockfile(stdout)) { fflush(stdout); funlockfile(stdout); }
+#endif
+}
+static CLACK_NORETURN void stop_here(void) {
+    flush_stdout_safe();
+#if !defined(_WIN32) && !defined(__wasm__)
     fflush(stderr);
     const char *asked = getenv("CLACK_ABORT_ON_PANIC");
     struct sigaction now;
@@ -333,6 +338,7 @@ static void print_backtrace(void) {
 #endif
 /* Says it, and ends the task or the program. The message is its own, from malloc. */
 static CLACK_NORETURN void stop_with(char *message, const char *file, int line) {
+    flush_stdout_safe();
 #ifdef CLACK_HAS_BACKTRACE
     print_backtrace();  /* before the reason, which then is the last thing to be seen */
 #endif
@@ -414,6 +420,7 @@ void clack_panic_fmt(const char *file, int line, const char *fmt, ...) {
 
 /* What cannot be left behind, as a lock of the runtime that is held or no memory, ends the program. */
 void clack_fatal(const char *msg) {
+    flush_stdout_safe();
     fprintf(stderr, "fatal: %s\n", msg);
     fflush(stderr);
     stop_here();
@@ -4641,7 +4648,7 @@ static void ignore_sigpipe(void) {
 #endif
 void clack_io_print(ClackString s) { if (s.len) { fwrite(s.data, 1, s.len, stdout); nobody_reads(stdout); } }
 void clack_io_println(ClackString s) { clack_io_print(s); fputc('\n', stdout); nobody_reads(stdout); }
-void clack_io_eprint(ClackString s) { if (s.len) { fwrite(s.data, 1, s.len, stderr); nobody_reads(stderr); } }
+void clack_io_eprint(ClackString s) { flush_stdout_safe(); if (s.len) { fwrite(s.data, 1, s.len, stderr); nobody_reads(stderr); } }
 void clack_io_eprintln(ClackString s) { clack_io_eprint(s); fputc('\n', stderr); nobody_reads(stderr); }
 void clack_io_flush(void) { fflush(stdout); fflush(stderr); }
 
@@ -4792,7 +4799,8 @@ bool clack_fs_remove_file(ClackString path, ClackString *err_out) {
 #ifdef __linux__
 int mkostemp(char *name, int how);  /* its headers have it only where _GNU_SOURCE is asked for */
 #endif
-bool clack_fs_write_atomic(ClackString path, ClackString content, ClackString *err_out) {
+static bool write_atomic_mode(ClackString path, ClackString content, bool have_mode, unsigned mode, ClackString *err_out) {
+    (void)have_mode; (void)mode;
     if (!path_ok(path)) return fs_error(err_out, "atomic write", path);
     ClackString dir = clack_path_parent(path);
     if (!is_sep(dir.data[dir.len - 1])) clack_str_push_char(&dir, PATH_SEP);
@@ -4834,6 +4842,7 @@ bool clack_fs_write_atomic(ClackString path, ClackString content, ClackString *e
         FILE *f = fdopen(fd, "wb");
         if (f) {
             ok = !content.len || fwrite(content.data, 1, content.len, f) == content.len;
+            if (ok && have_mode && fchmod(fd, (mode_t)mode) != 0 && errno != ENOSYS) ok = false;
             if (ok && fflush(f) != 0) ok = false;
             if (ok && fsync(fileno(f)) != 0 && errno != EINVAL && errno != EROFS) ok = false;
             if (fclose(f) != 0) ok = false;
@@ -4845,6 +4854,73 @@ bool clack_fs_write_atomic(ClackString path, ClackString content, ClackString *e
     if (!ok && created) clack_fs_remove_file(temp, NULL);
     clack_str_drop(&temp);
     clack_str_drop(&dir);
+    return ok;
+}
+
+bool clack_fs_write_atomic(ClackString path, ClackString content, ClackString *err_out) {
+    return write_atomic_mode(path, content, false, 0, err_out);
+}
+
+static size_t line_at(const char *b, size_t off) { size_t n = 1; for (size_t i = 0; i < off; ++i) n += b[i] == '\n'; return n; }
+
+bool clack_fs_replace_once(ClackString path, ClackString old_t, ClackString new_t, ClackString *err_out) {
+    if (!old_t.len) { if (err_out) *err_out = clack_str_fmt("%.*s: replace_once search text must not be empty", (int)path.len, path.data ? path.data : ""); return false; }
+    ClackString src = {0};
+    if (!clack_fs_read_to_string(path, &src, err_out)) return false;
+    size_t n = 0, first = 0, pos = 0, ls[5] = {0};
+    for (size_t at; (at = find_from(src, old_t, pos)) != SIZE_MAX; pos = at + old_t.len) {
+        if (!n) first = at;
+        if (n < 5) ls[n] = line_at(src.data, at);
+        ++n;
+    }
+    if (n != 1) {
+        if (err_out) {
+            if (!n) {
+                const char *p = old_t.data, *e = p + old_t.len;
+                size_t hint = 0;
+                while (p < e) {
+                    const char *nl = memchr(p, '\n', (size_t)(e - p)), *ts = p, *te = nl ? nl : e;
+                    while (ts < te && (*ts == ' ' || *ts == '\t' || *ts == '\r')) ++ts;
+                    while (te > ts && (te[-1] == ' ' || te[-1] == '\t' || te[-1] == '\r')) --te;
+                    if (te > ts) { ClackString k = {(char *)ts, (size_t)(te - ts), 0}; size_t at = find_from(src, k, 0); if (at != SIZE_MAX) hint = line_at(src.data, at); break; }
+                    p = nl ? nl + 1 : e;
+                }
+                *err_out = hint ? clack_str_fmt("%.*s: replace_once expected 1 match, found 0 (first line at line %zu)", (int)path.len, path.data ? path.data : "", hint)
+                                : clack_str_fmt("%.*s: replace_once expected 1 match, found 0", (int)path.len, path.data ? path.data : "");
+            } else {
+                ClackString m = clack_str_fmt("%.*s: replace_once expected 1 match, found %zu (lines %zu", (int)path.len, path.data ? path.data : "", n, ls[0]);
+                for (size_t i = 1; i < (n < 5 ? n : 5); ++i) { ClackString q = clack_str_fmt(", %zu", ls[i]); clack_str_push_len(&m, q.data, q.len); clack_str_drop(&q); }
+                if (n > 5) clack_str_push_len(&m, ", ...", 5);
+                clack_str_push_char(&m, ')');
+                *err_out = m;
+            }
+        }
+        clack_str_drop(&src);
+        return false;
+    }
+    ClackString resolved = {0};
+    ClackString target = path;
+    if (clack_fs_is_symlink(path)) {
+        resolved = clack_fs_canonicalize(path);
+        if (resolved.len) target = resolved;
+    }
+    bool hm = false; unsigned mode = 0;
+#if !defined(CLACK_OS_WINDOWS) && !defined(__wasm__)
+    ClackCStr cs;
+    if (clack_cstr_open(&cs, target)) {
+        struct stat st;
+        if (stat(cs.p, &st) == 0) { hm = true; mode = (unsigned)(st.st_mode & 07777); }
+        clack_cstr_close(&cs);
+    }
+#endif
+    ClackString out = clack_str_with_cap(src.len - old_t.len + new_t.len);
+    if (first) clack_str_push_len(&out, src.data, first);
+    if (new_t.len) clack_str_push_len(&out, new_t.data, new_t.len);
+    if (first + old_t.len < src.len) clack_str_push_len(&out, src.data + first + old_t.len, src.len - first - old_t.len);
+    clack_str_drop(&src);
+    bool ok = write_atomic_mode(target, out, hm, mode, err_out);
+    clack_str_drop(&out);
+    if (resolved.data) clack_str_drop(&resolved);
     return ok;
 }
 

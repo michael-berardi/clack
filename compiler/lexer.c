@@ -110,7 +110,11 @@ static void error_note(Lexer *l, const char *msg, const char *note) {
     if (l->bad_line == sp.line) return;
     l->bad_line = sp.line;
     sp.end = (uint32_t)l->pos;
-    if (!note && l->raw_marks) note = clack_raw_note(l->raw_marks, l->raw_line);
+    if (!note && l->raw_marks) {
+        note = clack_raw_note(l->raw_marks, l->raw_line);
+        if (!strcmp(msg, "unexpected character")) msg = "unexpected character (raw string may have ended early)";
+        else if (!strcmp(msg, "unterminated string")) msg = "unterminated string (raw string may have ended early)";
+    }
     diag_add(l->diags, DIAG_ERROR, "CL1001", sp, msg, note);
 }
 static void error(Lexer *l, const char *msg) { error_note(l, msg, NULL); }
@@ -404,7 +408,8 @@ static bool raw_string(Lexer *l, size_t lead) {  /* `r".."`, or with lead 1 `br"
         if (l->tok.raw && !l->raw_marks) {
             size_t at = 0;
             while (peek(l, at) == ' ' || peek(l, at) == '\t') ++at;
-            if (ident_char(peek(l, at)) || peek(l, at) == '"' || peek(l, at) == '\'' || peek(l, at) == '\\') { l->raw_line = l->line; l->raw_marks = l->tok.raw; }
+            unsigned char nx = peek(l, at);
+            if (ident_char(nx) || nx == '"' || nx == '\'' || nx == '\\' || nx == '#' || nx == '$' || nx == '@' || nx == '`' || nx == '~') { l->raw_line = l->line; l->raw_marks = l->tok.raw; }
         }
         emit(l, TOK_STR_LIT);
         return true;
