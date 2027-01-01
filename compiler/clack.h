@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CLACK_VERSION "0.10.12"
+#define CLACK_VERSION "0.10.13"
 #define CLACK_SCHEMA_VERSION "1.0.0"
 
 /* ---- Arena Allocator ---- */

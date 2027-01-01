@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.10.13 (2027-01-01)
+
+### Fixed
+- **Prevent use-after-free in view-returning calls (`compiler/codegen_c.c`):** when a function returns text views (`clack_only_views(fn->texts)`) and a later argument is non-`still` or mutably borrows another place, `user_call` snapshots borrowed managed receivers and arguments (`&str`, `&String`, `&self`) into untracked descriptors (`cap = 0`) at their evaluation position instead of cloning and freeing temporary heap copies — fixing silent memory corruption in `splitn`/`rsplitn`, `strip_prefix`, `split_once`, and user/generic functions returning `&str` while preserving left-to-right evaluation order and `Json` protective copies.
+- **Exclude unsafe view-returning functions from `gives_views` (`compiler/views.h`):** functions with `ensures` contracts, more than 32 parameters, or parameters reaching `Json` (interior mutability) now return owned text copies instead of borrowed views into dropped parameters or mutated `Json` storage.
+
 ## v0.10.12 (2026-12-29)
 
 ### Added

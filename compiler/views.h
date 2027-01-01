@@ -249,7 +249,7 @@ static void part_goes(Views *v,Expr *e,Goes to,Root from,bool cut) {
         comes(v,to,views?A_VIEW:NOT_KNOWN);
         if (views && to.stays && !v->fn->stores_texts) v->fn->stores_texts=v->changed=true;
         if (views && only_views(to.texts)) mark(v,e,TEXT_VIEW); else if (!cut) mark(v,e,TEXT_COPY);
-    } else if (to.how==LOOKED_AT) { if (cut && from!=COPIED) mark(v,e,TEXT_VIEW); }
+    } else if (to.how==LOOKED_AT) { if (cut && from!=COPIED) mark(v,e,TEXT_VIEW); else if (!cut && from==COPIED) mark(v,e,TEXT_COPY); }
     else if (!cut && (to.how==TO_C || !as_before(v,e,to,from))) mark(v,e,to.how==TO_C?TEXT_ZERO:TEXT_COPY);
 }
 static void binds_texts(Views *v,Pattern *p,TypeExpr *t,unsigned char *from,bool mut) {
@@ -803,6 +803,22 @@ static void refers_of(Lower *l) {
         }
     } while (more);
 }
+static bool reaches_json(const SemaProgram *s,const TypeExpr *t,int deep) {
+    if (!t || deep>8) return false;
+    if (reaches_json(s,t->inner,deep+1)) return true;
+    for (int i=0;i<t->arg_count;i++) if (reaches_json(s,t->args[i],deep+1)) return true;
+    if (t->kind!=TY_NAMED || !t->name) return false;
+    if (eq(t->name,"Json")) return true;
+    NAMED(i,s->types,t->name) {
+        Item *it=type_at(s,i); if (!it) continue;
+        for (int j=0;j<it->field_count;j++) if (reaches_json(s,it->fields[j].type,deep+1)) return true;
+        for (int k=0;k<it->variant_count;k++) {
+            for (int j=0;j<it->variants[k].tuple_count;j++) if (reaches_json(s,it->variants[k].tuple_types[j],deep+1)) return true;
+            for (int j=0;j<it->variants[k].struct_field_count;j++) if (reaches_json(s,it->variants[k].struct_fields[j].type,deep+1)) return true;
+        }
+    }
+    return false;
+}
 static void find_views(Lower *fns,int count) {
     if (!count) return;
     unsigned char none=NOT_KNOWN; Views v={.none=&none}; clack_slice_places(fns[0].s);
@@ -815,7 +831,13 @@ static void find_views(Lower *fns,int count) {
             Goes own=to_place(&it->texts);
             /* What `next()` of an iterator of the library gives may lie in the iterator, which is changed while the text is in use. */
             bool within=it->param_count && it->params[0].is_self && it->params[0].self_mut && (it->span.file_id==fns[i].s->library_file || it->span.file_id==fns[i].s->traits_file);
-            if (outside || within) comes(&v,own,NOT_KNOWN);
+            bool mutates_json=false;
+            for (int k=0;k<it->param_count && !mutates_json;k++) {
+                Param *p=&it->params[k];
+                TypeExpr *pt=p->is_self && !p->type?full_type(&fns[i],k):p->type;
+                if (reaches_json(fns[i].s,pt,0)) mutates_json=true;
+            }
+            if (outside || within || it->ensures_count || it->param_count>32 || mutates_json) comes(&v,own,NOT_KNOWN);
             v.back=of_views(&v,it->ret_type)==1?own:kept;
             for (int k=0;k<it->param_count;k++) {
                 Param *p=&it->params[k];

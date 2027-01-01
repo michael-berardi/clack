@@ -125,6 +125,7 @@ typedef struct {
     bool simple;    /* the statement at hand does nothing but count, read and write elements: what `reads` says can be followed through it */
     struct Tally { const Expr *add; Text to, count, all; Value of; struct Tally *next; } *tallies;  /* `n += 1` in a loop that does nothing else with n */
     Expr *arm, *guard, *from;  /* what the names of the pattern at hand are for */
+    const Expr *text_expr; int text_as;  /* e->text while expr_as clears it for as_part() */
     Text put_back;  /* what a list has to get back when the guard says no */
     Text at_file;
     struct MirOf { const Item *item; const MirFunc *f; uint32_t asked, reads; /* per parameter; see only_reads() */ } *mir_of; size_t mir_cap;
@@ -1024,6 +1025,8 @@ static Value copy_as(CG *g,Value x,int how) {
     return v;
 }
 static Value copy(CG *g,Value x) { return copy_as(g,x,LOOK); }
+/* Save a borrowed value's descriptor at its evaluation position without allocating or dropping a copy. */
+static Value snapshot(CG *g,Value x) { Value v=local(g,x.type,x.code); if (string(x.type)) line(g,"%s.cap = 0;",v.code); v.given=x.given; v.views=true; return v; }
 /* Detach a value for a new owner. Clone lvalues before destroying the old
  * destination, including on self-assignment and assignments from a field. */
 static bool in_reach(Value x) { return x.boxed || (!strchr(x.code,'*') && !strchr(x.code,'(') && !strchr(x.code,'[')); }  /* a variable, or a part of one: not something behind a reference */
@@ -2324,6 +2327,22 @@ static bool named_here(Expr *e,bool items) {
         e=e->kind==EXPR_UNARY?operand(e):e->lhs?e->lhs:e->callee;
     return e && e->kind==EXPR_IDENT;
 }
+/* Same as named_here, stepping through statement-free blocks and String/str .as_str() (not Json .as_str()) just like views.h cut_from(). */
+static bool named_view_source(CG *g,Expr *e) {
+    for (;;) {
+        if (!e) return false;
+        if (e->kind==EXPR_UNARY && ((e->op==TOK_AMP && !e->is_mut_ref) || e->op==TOK_STAR)) { e=operand(e); continue; }
+        if (e->kind==EXPR_BLOCK && !e->stmt_count && !e->here && e->tail_expr) { e=e->tail_expr; continue; }
+        if (e->kind==EXPR_METHOD_CALL && !e->arg_count && eq(e->method_name,"as_str")) {
+            Expr *on=e->lhs?e->lhs:e->callee; Text ot=type_of(g,on);
+            while (ot && *ot=='&') ot++;
+            if (ot && string(ot)) { e=on; continue; }
+            return false;
+        }
+        break;
+    }
+    return named_here(e,true);
+}
 static Text symbol(CG *g,Item *fn,Text owner);
 static Item *function(CG *g,Text n);
 /* How a function with a `#[link_name]` takes a text, bytes or a callback: as C does. NULL where it takes what every function does. */
@@ -2422,13 +2441,20 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
     int count=skip+e->arg_count;
     Value *values=count?arena_alloc(&g->mem,sizeof(Value)*(size_t)count):NULL;
     int may_change=lets_change(g,fn);  /* this call can change something it is not given to keep, while it reads what it was given only to look at */
+    int call_text=g->text_expr==e?g->text_as:(int)e->text;
+    bool views_out=fn->body && clack_only_views(fn->texts) && call_text!=TEXT_COPY;  /* what it gives back may point into what it only reads, so those must not be temporary copies */
     if (skip) {
         Text t=param_type(g,&fn->params[0],owner);
         bool was=g->written; g->written=fn->gives_own;  /* `it.next()` gives what `it` refers to, and nothing of `it` */
         Value x=adapt(g,recv,t,e->lhs?e->lhs:e->callee); g->written=was;
         bool one=!x.movable && known(t) && *t!='&' && one_only(g,x.type); if (one && (in_reach(x) || in_a_box(g,e->lhs?e->lhs:e->callee))) x.boxed=x.movable=true;  /* `w.e.run()` takes the e of w, as `run(w.e)` does; what is not in reach is refused in transfer() */
         if (x.movable && !starts(x.code,"cl_t") && !still_after(g,e,-1)) { Value v=tmp(g,x.type,x.code); zero(g,x); x=v; }
-        values[0]=x.movable || one || (still_after(g,e,-1) && (*t=='&' || only_reads(g,fn,0)) && !(may_change && *t!='&'))?x:copy(g,x);
+        Expr *recv_e=e->lhs?e->lhs:e->callee;
+        bool recv_lent=(t && *t=='&') || given_text(&fn->params[0]) || (fn->params[0].is_self && fn->params[0].self_ref && !fn->params[0].self_mut);
+        bool keep_recv=views_out && only_reads(g,fn,0) && recv_lent && managed(g,x.type) && named_view_source(g,recv_e);
+        if (x.movable || one) values[0]=x;
+        else if (keep_recv) values[0]=!x.fixed && !still_after(g,e,-1)?snapshot(g,x):x;
+        else values[0]=(still_after(g,e,-1) && (*t=='&' || only_reads(g,fn,0)) && !(may_change && *t!='&'))?x:copy(g,x);
     }
     for (int i=0;i<e->arg_count;i++) {
         Text t=i+skip<fn->param_count?param_type(g,&fn->params[i+skip],owner):NULL;
@@ -2448,8 +2474,15 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
         a->to_call=t && !strncmp(t,"&&",2) && a->kind==EXPR_UNARY && !may_keep_two(g,fn,owner,i+skip); 
         /* A text is copied for a call that may change it on the way, and for no other: a copy each time makes a loop over a long one slow. */
         bool lent=looked && given_text(&fn->params[i+skip]),safe=looked && may_change && eq(t,"String") && (lent || !(may_change&BY_MUT)) && named_here(a,!(may_change&BY_JSON));
-        values[i+skip]=reading(g,a,t,still_after(g,e,i) && (!(looked && may_change) || safe));
-        if (safe && may_change&BY_JSON && values[i+skip].seen && !values[i+skip].param && !values[i+skip].movable) values[i+skip]=copy(g,values[i+skip]);
+        bool keep_arg=views_out && looked && (lent || (t && *t=='&')) && managed(g,t) && named_view_source(g,a);
+        if (keep_arg) {
+            Value v=reading(g,a,t,true);
+            if (!v.movable && !v.fixed && !still_after(g,e,i)) v=snapshot(g,v);
+            values[i+skip]=v;
+        } else {
+            values[i+skip]=reading(g,a,t,still_after(g,e,i) && (!(looked && may_change) || safe));
+            if (safe && may_change&BY_JSON && values[i+skip].seen && !values[i+skip].param && !values[i+skip].movable) values[i+skip]=copy(g,values[i+skip]);
+        }
     }
     Text *back=arena_alloc(&g->mem,sizeof(*back)*(size_t)(count+1)),*into=arena_alloc(&g->mem,sizeof(*into)*(size_t)(count+1)); TypeExpr **whose=arena_alloc(&g->mem,sizeof(*whose)*(size_t)(count+1)); int backs=0;  /* what C wrote, see in_c_form */
     /* Delay transfer until all arguments have succeeded (a later ? may exit). */
@@ -8015,7 +8048,7 @@ static Value expr_as(CG *g,Expr *e,Text want) {
     if (e && e->text==TEXT_SAME) return expr(g,e->callee?e->callee:e->lhs,want);
     if (e && cut_here(e)) { Value v=expr_here(g,e,want); v.views=true; return v; }
     if (e && (e->text==TEXT_VIEW || (e->text==TEXT_AS_IT_IS && !g->fn->generic_count && !all_places(e))) && (e->kind==EXPR_IF || e->kind==EXPR_MATCH || e->kind==EXPR_LOOP || e->kind==EXPR_BLOCK || e->kind==EXPR_UNSAFE) && want!=g->ret /* the result of a function outlives it: a pointer it is */ && as_itself(want) && said_text(e)) want="String";
-    if (e && e->text) { int as=e->text; e->text=TEXT_AS_IT_IS; Value v=expr_as(g,e,want); e->text=as; return as_part(g,e,v,as,want); }
+    if (e && e->text) { int as=e->text; const Expr *pe=g->text_expr; int pa=g->text_as; g->text_expr=e; g->text_as=as; e->text=TEXT_AS_IT_IS; Value v=expr_as(g,e,want); g->text_expr=pe; g->text_as=pa; e->text=as; return as_part(g,e,v,as,want); }
     if (!e || (!e->awaited && !e->stop_scope)) return expr_here(g,e,want);
     if (e->stop_scope) return scoped(g,e,want);
     Value v=expr_here(g,e,want);
