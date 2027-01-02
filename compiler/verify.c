@@ -1119,8 +1119,8 @@ bool clack_verify_mir(Arena *arena,const SemaProgram *sema,MirProgram *mir,
                     if (src->fix.present && diags->count>0) {
                         Diag *dst=&diags->items[diags->count-1];
                         dst->fix.present=true; dst->fix.applies=src->fix.applies; dst->fix.span=src->fix.span;
-                        dst->fix.replacement=src->fix.replacement?strdup(src->fix.replacement):NULL;
-                        dst->fix.message=src->fix.message?strdup(src->fix.message):NULL;
+                        if (src->fix.replacement) { size_t n=strlen(src->fix.replacement)+1; dst->fix.replacement=malloc(n); if (dst->fix.replacement) memcpy(dst->fix.replacement,src->fix.replacement,n); }
+                        if (src->fix.message) { size_t n=strlen(src->fix.message)+1; dst->fix.message=malloc(n); if (dst->fix.message) memcpy(dst->fix.message,src->fix.message,n); }
                     }
                 }
                 diag_free(&ds[i]);

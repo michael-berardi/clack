@@ -2358,7 +2358,14 @@ static Value library_call(CG *g,Expr *e,const Builtin *b,Text expected) {
         if (e->arg_count<2) args=join_arg(g,args,tmp(g,"Vec<String>","clack_vec_new(sizeof(ClackString))").code);
         if (e->arg_count<3) args=join_arg(g,args,tmp(g,"String","clack_str_new()").code);
         break;
-    case BYTES: args=fmt(g,"(const uint8_t *)%s.data, %s.len",x.code,x.code); break;
+    case BYTES: {
+        Value bw=deref(g,x);
+        if (is_arr(bw.type)) {
+            if (!eq(arg(g,bw.type,0),"u8")) { error(g,e->args[0]->span,fmt(g,"type mismatch: expected bytes ([u8; N] or &[u8]), found %s",bw.type)); return val(t,"0"); }
+            args=fmt(g,"(const uint8_t *)(%s).data, (size_t)%lld",bw.code,(long long)arr_len(g,bw.type));
+        } else args=fmt(g,"(const uint8_t *)%s.data, %s.len",bw.code,bw.code);
+        break;
+    }
     case EXIT_PROC: args=fmt(g,"(int)%s",x.code); break;
     case DIRECT: case RUN_TIMEOUT: case SPAWN: break;
     default: {
@@ -2630,7 +2637,9 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
         else if (keep_recv) values[0]=!x.fixed && !still_after(g,e,-1)?snapshot(g,x):x;
         else values[0]=(still_after(g,e,-1) && (*t=='&' || only_reads(g,fn,0)) && !(may_change && *t!='&'))?x:copy(g,x);
     }
+    bool fast_rec_call=g->fast_self && fn==g->fast_self && !owner && count==fn->param_count;
     for (int i=0;i<e->arg_count;i++) {
+        if (fast_rec_call && i+skip<32 && (g->fast_mask & (1u<<(i+skip)))) { values[i+skip]=unit(); continue; }
         Text t=i+skip<fn->param_count?param_type(g,&fn->params[i+skip],owner):NULL;
         TypeExpr *pt=i+skip<fn->param_count?fn->params[i+skip].type:NULL;
         if (pt && pt->kind==TY_REF && pt->inner && pt->inner->kind==TY_INFER) t="&_";  /* a C pointer to whatever it is */
@@ -2661,8 +2670,9 @@ static Value user_call(CG *g,Expr *e,Item *fn,Text owner,Value recv) {
     Text *back=arena_alloc(&g->mem,sizeof(*back)*(size_t)(count+1)),*into=arena_alloc(&g->mem,sizeof(*into)*(size_t)(count+1)); TypeExpr **whose=arena_alloc(&g->mem,sizeof(*whose)*(size_t)(count+1)); int backs=0;  /* what C wrote, see in_c_form */
     /* Delay transfer until all arguments have succeeded (a later ? may exit). */
     for (int i=0;i<count;i++) {
+        if (fast_rec_call && i<32 && (g->fast_mask & (1u<<i))) continue;
         Value v=values[i];
-        if (fn->body && !fn->is_extern_c && !only_reads(g,fn,i)) v=transfer(g,v);
+        if (fn->body && !fn->is_extern_c && !only_reads(g,fn,i)) { v=transfer(g,v); values[i]=v; }
         Text as=i<fn->param_count?c_param(g,fn,i):NULL;
         if (i>=fn->param_count && (managed(g,v.type) || *v.type=='&')) error(g,e->span,"C takes numbers and addresses after the parameters it names; use `as_ptr()`");
         if (eq(as,"const char *")) {
@@ -8939,7 +8949,7 @@ static bool pairwise_fission(CG *g,Item *fn,Text owner,Text *out_switch) {
     g->vars=saved_vars; g->drops=saved_drops; g->out=saved_out; g->indent=saved_indent;
     g->at_file=saved_at; g->dead=saved_dead; g->sure=saved_sure; g->stays=saved_stays;
     if (ok) {
-        sb_push_str(&g->protos,hbuf.data);
+        sb_push_str(&g->helpers,hbuf.data);
         Value vp=lookup(g->vars,vec_name);
         Text vd=deref(g,vp).code;
         StrBuf sw={0};
@@ -9007,7 +9017,7 @@ static bool for_panics(Text at);
  * and recursively unroll the hoisted helper so `.data`/`.len` stay in registers and duplicate bounds checks CSE cleanly! */
 static bool fast_vec_recurse(CG *g,Item *fn,Text owner) {
     if (!speed_opt(g) || g->header || owner || g->whole || g->probing || g->fn_unsafe || fn->is_extern_c || fn->generic_count ||
-        fn->is_cell || fn->is_async || fn->requires_count || fn->ensures_count || fn->swaps || fn->param_count<1 || fn->param_count>16) return false;
+        fn->is_cell || fn->is_async || fn->requires_count || fn->ensures_count || fn->swaps || fn->param_count<1 || fn->param_count>16 || g->drops) return false;
     uint32_t mask=0; Text elem_cts[16]={0};
     Text short_name=last(fn->name);
     for (int i=0;i<fn->param_count;i++) {
@@ -9026,7 +9036,8 @@ static bool fast_vec_recurse(CG *g,Item *fn,Text owner) {
     Text fname=fmt(g,"clack_fast_%s",symbol(g,fn,NULL));
     StrBuf hbuf={0},*saved_out=g->out;
     int saved_indent=g->indent; Drop *saved_drops=g->drops,*saved_rm=g->return_mark;
-    struct Stay *saved_stays=g->stays; bool saved_dead=g->dead,saved_hr=g->has_return;
+    struct Stay *saved_stays=g->stays; bool saved_dead=g->dead,saved_hr=g->has_return,saved_unwinds=g->unwinds;
+    int saved_keeps=g->keeps; StrBuf saved_tops=g->tops;
     Text saved_at=g->at_file;
     StrBuf fsig={0},call_a={0};
     Text rt=ctype(g,g->ret);
@@ -9046,11 +9057,12 @@ static bool fast_vec_recurse(CG *g,Item *fn,Text owner) {
         }
     }
     sb_push_str(&fsig,")");
-    g->out=&hbuf; g->indent=0; g->dead=false; g->has_return=false;
+    g->out=&hbuf; g->indent=0; g->dead=false; g->has_return=false; g->unwinds=false; g->keeps=0; g->tops=(StrBuf){0};
     g->fast_self=fn; g->fast_self_name=fname; g->fast_mask=mask;
     line(g,"static %s;",fsig.data);
     size_t body_start=hbuf.len;
     line(g,"static %s {",fsig.data); g->indent++;
+    size_t fast_top=hbuf.len;
     if (!empty(g->ret)) line(g,"%s cl_result = {0};",rt);
     g->return_mark=g->drops;
     Value tail=block(g,fn->body,g->ret);
@@ -9059,6 +9071,10 @@ static bool fast_vec_recurse(CG *g,Item *fn,Text owner) {
     else discard(g,tail);
     leave(g,g->return_mark);
     if (g->has_return) line(g,"cl_return: ;");
+    if (g->tops.len) sb_insert(&hbuf,fast_top,g->tops.data);
+    if (g->unwinds) sb_insert(&hbuf,fast_top,"    bool cl_leaving = false;\n");
+    if (g->keeps) sb_insert(&hbuf,fast_top,"    ClackKept **const cl_panic_at = &clack_kept;\n");
+    sb_free(&g->tops);
     if (!empty(g->ret)) line(g,"return cl_result;");
     g->indent--; line(g,"}\n");
     g->fast_self=NULL; g->fast_self_name=NULL; g->fast_mask=0;
@@ -9084,9 +9100,9 @@ static bool fast_vec_recurse(CG *g,Item *fn,Text owner) {
         }
     }
     g->out=saved_out; g->indent=saved_indent; g->drops=saved_drops; g->return_mark=saved_rm;
-    g->stays=saved_stays; g->dead=saved_dead; g->has_return=saved_hr; g->at_file=saved_at;
+    g->stays=saved_stays; g->dead=saved_dead; g->has_return=saved_hr; g->unwinds=saved_unwinds; g->keeps=saved_keeps; g->tops=saved_tops; g->at_file=saved_at;
     if (!g->failed && hbuf.data) {
-        sb_push_str(&g->protos,hbuf.data);
+        sb_push_str(&g->helpers,hbuf.data);
         if (empty(g->ret)) line(g,"%s(%s);",fname,call_a.data?call_a.data:"");
         else line(g,"return %s(%s);",fname,call_a.data?call_a.data:"");
         sb_free(&hbuf); sb_free(&fsig); sb_free(&call_a);

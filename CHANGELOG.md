@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.12.1 (2027-01-02)
+
+- **Codegen (`clack_fast_*` recursive `&Vec<T>` specialization):** Skip re-evaluating hoisted `&Vec<T>` parameters on direct recursive self-calls (fixing undeclared `p_*` errors in release builds) and save/emit `cl_leaving`, `cl_panic_at`, and hoisted top declarations inside specialized helpers.
+- **Codegen (fixed `[u8; N]` byte intrinsics):** Support stack-allocated `[u8; N]` and `&[u8; N]` arguments directly in `BYTES` intrinsics (`std::crypto::sha256::hex`, `std::encoding::hex::encode`, `std::encoding::base64::encode`).
+- **Strict C11 Linux portability (`compiler/verify.c`):** Replace `strdup` with portable `malloc`+`memcpy` so Clack compiles cleanly under strict `-std=c11` on Linux GCC without extra feature-test macros.
+
 ## v0.12.0 (2027-01-02)
 
 ### Added

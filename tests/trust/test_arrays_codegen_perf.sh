@@ -358,4 +358,39 @@ if (h === 0n) throw new Error("unexpected zero hash");
     fi
 fi
 
+cat > "$tmp/rec_own_and_bytes.cl" << 'CL'
+fn own(v: &Vec<i64>, i: usize, mut g: Vec<i64>) -> i64 {
+    if i >= v.len() { return g.len() as i64; }
+    g.push(v[i]);
+    own(v, i + 1, g)
+}
+fn sum_rec(v: &Vec<i64>, i: usize, acc: i64) -> i64 {
+    if i >= v.len() { return acc; }
+    let x = v[i];
+    if x < 0 { return -1; }
+    sum_rec(v, i + 1, acc + x)
+}
+fn walk(v: &Vec<i64>, i: usize, acc: i64) -> i64 {
+    if i >= v.len() { return acc; }
+    let n = step(acc, v[i]);
+    walk(v, i + 1, n)
+}
+fn step(a: i64, b: i64) -> i64 { a * 3 + b }
+fn main() {
+    let v: Vec<i64> = vec![5, 6];
+    assert_eq!(own(&v, 0, vec![1i64, 2, 3]), 5);
+    assert_eq!(sum_rec(&v, 0, 0), 11);
+    assert_eq!(walk(&vec![1i64, 2, 3], 0, 0), 18);
+    let arr: [u8; 4] = [1u8, 2u8, 3u8, 4u8];
+    assert_eq!(std::crypto::sha256::hex(&arr), "9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a");
+}
+CL
+"$clack" build "$tmp/rec_own_and_bytes.cl" -o "$tmp/rec_dbg"
+"$tmp/rec_dbg"
+"$clack" build --release "$tmp/rec_own_and_bytes.cl" -o "$tmp/rec_rel"
+"$tmp/rec_rel"
+if "$clack" -e 'let b: [u32; 2] = [1u32, 2u32]; println!("{}", std::crypto::sha256::hex(&b));' >/dev/null 2>&1; then
+    echo "FAIL: non-u8 fixed array accepted by sha256::hex" >&2; exit 1
+fi
+echo "ok   recursive owned-param & early-return & fixed-array BYTES"
 echo "PASS test_arrays_codegen_perf"
